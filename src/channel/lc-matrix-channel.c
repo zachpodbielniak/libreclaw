@@ -112,7 +112,7 @@ is_room_monitored(
  * @body: the message body text
  *
  * Checks whether the message body contains a mention of the bot.
- * Looks for the user_id (e.g. "@clawdbot:matrix.mcgoaty.com") or
+ * Looks for the user_id (e.g. "@clawdbot:matrix.notsuspicious.net") or
  * the local part without the leading '@' (e.g. "clawdbot").
  *
  * Returns: %TRUE if the body mentions the bot
