@@ -14,6 +14,6 @@ libreclaw-1.0.pc
 *~
 .nvimlog
 
-# Debug
-core
+# Debug (core dumps only, not src/core/)
+/core
 vgcore.*

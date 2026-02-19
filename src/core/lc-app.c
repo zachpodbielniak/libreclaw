@@ -1,0 +1,518 @@
+/*
+ * lc-app.c - Top-level application object
+ *
+ * Copyright (C) 2026
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ *
+ * This file is part of libreclaw.
+ */
+
+#include "libreclaw.h"
+
+#include <glib-unix.h>
+
+/* ------------------------------------------------------------------ */
+/* Private types                                                       */
+/* ------------------------------------------------------------------ */
+
+/**
+ * MessageHandlerData:
+ * @app: weak reference to the owning #LcApp
+ * @inbound: the inbound message being processed (owned)
+ * @channel_id: the originating channel identifier (owned)
+ *
+ * Context passed through the async message processing pipeline so
+ * the finish callback knows where to send the response.
+ */
+typedef struct {
+    GWeakRef          app;
+    LcInboundMessage *inbound;
+    gchar            *channel_id;
+} MessageHandlerData;
+
+static MessageHandlerData *
+message_handler_data_new(
+    LcApp                  *app,
+    const LcInboundMessage *inbound,
+    const gchar            *channel_id
+){
+    MessageHandlerData *data;
+
+    data = g_slice_new0(MessageHandlerData);
+    g_weak_ref_init(&data->app, app);
+    data->inbound    = lc_inbound_message_copy(inbound);
+    data->channel_id = g_strdup(channel_id);
+
+    return data;
+}
+
+static void
+message_handler_data_free(MessageHandlerData *data)
+{
+    if (data == NULL)
+        return;
+
+    g_weak_ref_clear(&data->app);
+    lc_inbound_message_free(data->inbound);
+    g_free(data->channel_id);
+    g_slice_free(MessageHandlerData, data);
+}
+
+/* ------------------------------------------------------------------ */
+/* Private instance structure                                          */
+/* ------------------------------------------------------------------ */
+
+/**
+ * _LcApp:
+ *
+ * Top-level application object that wires together configuration,
+ * agent context, session management, channel management, routing,
+ * and cron scheduling. Owns the GMainLoop.
+ */
+struct _LcApp {
+    GObject           parent_instance;
+
+    gchar            *config_path;
+    LcConfig         *config;
+    LcAgentContext   *agent_context;
+    LcSessionManager *session_manager;
+    LcChannelManager *channel_manager;
+    LcRouter         *router;
+    LcCronScheduler  *cron_scheduler;
+    GMainLoop        *main_loop;
+};
+
+G_DEFINE_FINAL_TYPE(LcApp, lc_app, G_TYPE_OBJECT)
+
+/* ------------------------------------------------------------------ */
+/* Forward declarations for callbacks                                  */
+/* ------------------------------------------------------------------ */
+
+static void on_message_received(LcChannelManager   *manager,
+                                LcChannel          *channel,
+                                LcInboundMessage   *msg,
+                                gpointer            user_data);
+
+static void on_process_message_finish(GObject      *source,
+                                      GAsyncResult *result,
+                                      gpointer      user_data);
+
+static void on_channels_connected(GObject      *source,
+                                  GAsyncResult *result,
+                                  gpointer      user_data);
+
+static gboolean on_signal_quit(gpointer user_data);
+
+/* ------------------------------------------------------------------ */
+/* GObject lifecycle                                                   */
+/* ------------------------------------------------------------------ */
+
+static void
+lc_app_dispose(GObject *object)
+{
+    LcApp *self = LC_APP(object);
+
+    if (self->cron_scheduler != NULL)
+        lc_cron_scheduler_stop(self->cron_scheduler);
+
+    g_clear_object(&self->config);
+    g_clear_object(&self->agent_context);
+    g_clear_object(&self->session_manager);
+    g_clear_object(&self->channel_manager);
+    g_clear_object(&self->router);
+    g_clear_object(&self->cron_scheduler);
+    g_clear_pointer(&self->main_loop, g_main_loop_unref);
+    g_clear_pointer(&self->config_path, g_free);
+
+    G_OBJECT_CLASS(lc_app_parent_class)->dispose(object);
+}
+
+static void
+lc_app_class_init(LcAppClass *klass)
+{
+    GObjectClass *object_class = G_OBJECT_CLASS(klass);
+    object_class->dispose = lc_app_dispose;
+}
+
+static void
+lc_app_init(LcApp *self)
+{
+    self->config_path    = NULL;
+    self->config         = NULL;
+    self->agent_context  = NULL;
+    self->session_manager = NULL;
+    self->channel_manager = NULL;
+    self->router         = NULL;
+    self->cron_scheduler = NULL;
+    self->main_loop      = NULL;
+}
+
+/* ------------------------------------------------------------------ */
+/* Public API                                                          */
+/* ------------------------------------------------------------------ */
+
+/**
+ * lc_app_new:
+ * @config_path: filesystem path to the YAML configuration file
+ *
+ * Creates a new application instance. The configuration is not
+ * loaded until lc_app_run() is called.
+ *
+ * Returns: (transfer full): a new #LcApp
+ */
+LcApp *
+lc_app_new(const gchar *config_path)
+{
+    LcApp *self;
+
+    g_return_val_if_fail(config_path != NULL, NULL);
+
+    self = (LcApp *)g_object_new(LC_TYPE_APP, NULL);
+    self->config_path = g_strdup(config_path);
+
+    return self;
+}
+
+/**
+ * lc_app_run:
+ * @self: an #LcApp
+ *
+ * Bootstraps the entire application:
+ *   1. Load YAML configuration
+ *   2. Build agent context from identity files
+ *   3. Create session manager, channel manager, router
+ *   4. Register configured channels (matrix, local)
+ *   5. Wire up "message-received" signal
+ *   6. Start cron scheduler
+ *   7. Connect channels asynchronously
+ *   8. Enter the GMainLoop (blocks until quit)
+ *
+ * Returns: 0 on clean shutdown, 1 on fatal startup error
+ */
+gint
+lc_app_run(LcApp *self)
+{
+    g_autoptr(GError)  error = NULL;
+    const gchar       *agent_name;
+    const gchar       *workspace;
+    GStrv              identity_files;
+    const gchar       *model;
+    gint               max_sessions;
+    gint               timeout_minutes;
+    GPtrArray         *cron_jobs;
+
+    g_return_val_if_fail(LC_IS_APP(self), 1);
+
+    /* ---- 1. Load configuration ---- */
+    self->config = lc_config_new();
+    if (!lc_config_load_from_path(self->config, self->config_path, &error)) {
+        g_critical("Failed to load config from '%s': %s",
+                   self->config_path, error->message);
+        return 1;
+    }
+
+    /* ---- 2. Create agent context ---- */
+    agent_name     = lc_config_get_agent_name(self->config);
+    workspace      = lc_config_get_agent_workspace(self->config);
+    identity_files = lc_config_get_identity_files(self->config);
+
+    if (agent_name == NULL || workspace == NULL) {
+        g_critical("Configuration missing required agent.name or agent.workspace");
+        return 1;
+    }
+
+    self->agent_context = lc_agent_context_new(agent_name, workspace);
+
+    if (identity_files != NULL) {
+        if (!lc_agent_context_load_identity(self->agent_context,
+                                            (const gchar *const *)identity_files,
+                                            &error))
+        {
+            g_warning("Failed to load identity files: %s", error->message);
+            g_clear_error(&error);
+            /* not fatal -- agent can still run without full identity */
+        }
+    }
+
+    /* ---- 3. Create session manager ---- */
+    model           = lc_config_get_ai_model(self->config);
+    max_sessions    = lc_config_get_max_sessions(self->config);
+    timeout_minutes = lc_config_get_session_timeout_minutes(self->config);
+
+    self->session_manager = lc_session_manager_new(
+        max_sessions,
+        timeout_minutes,
+        model,
+        lc_agent_context_get_system_prompt(self->agent_context),
+        workspace
+    );
+
+    /* ---- 4. Create channel manager ---- */
+    self->channel_manager = lc_channel_manager_new();
+
+    /* ---- 5. Create router ---- */
+    self->router = lc_router_new();
+
+    /* ---- 6. Set up channels based on config ---- */
+
+    /* Matrix channel */
+    if (lc_config_get_channel_enabled(self->config, "matrix")) {
+        const gchar    *homeserver;
+        const gchar    *user_id;
+        const gchar    *access_token;
+        const gchar    *token_file;
+        gboolean        require_mention;
+        GStrv           rooms;
+        LcMatrixChannel *matrix;
+
+        homeserver      = lc_config_get_channel_string(self->config, "matrix", "homeserver");
+        user_id         = lc_config_get_channel_string(self->config, "matrix", "user_id");
+        access_token    = lc_config_get_channel_string(self->config, "matrix", "access_token");
+        require_mention = lc_config_get_channel_boolean(self->config, "matrix",
+                                                        "require_mention", TRUE);
+
+        matrix = lc_matrix_channel_new(homeserver, user_id,
+                                       access_token, require_mention);
+
+        /* optional: access token from file (expand ~ to home dir) */
+        token_file = lc_config_get_channel_string(self->config, "matrix",
+                                                  "access_token_file");
+        if (token_file != NULL) {
+            g_autofree gchar *expanded = NULL;
+
+            if (token_file[0] == '~' &&
+                (token_file[1] == '/' || token_file[1] == '\0'))
+            {
+                expanded = g_build_filename(g_get_home_dir(),
+                                            token_file + 1, NULL);
+            } else {
+                expanded = g_strdup(token_file);
+            }
+            lc_matrix_channel_set_access_token_file(matrix, expanded);
+        }
+
+        /* optional: room filter */
+        rooms = lc_config_get_channel_string_list(self->config, "matrix", "rooms");
+        if (rooms != NULL)
+            lc_matrix_channel_set_rooms(matrix, (const gchar *const *)rooms);
+
+        lc_channel_manager_register(self->channel_manager,
+                                    LC_CHANNEL(matrix));
+        g_object_unref(matrix);
+
+        g_info("Matrix channel registered (homeserver=%s, user=%s)",
+               homeserver, user_id);
+    }
+
+    /* Local (stdin/stdout) channel */
+    if (lc_config_get_channel_enabled(self->config, "local")) {
+        LcLocalChannel *local;
+
+        local = lc_local_channel_new();
+        lc_channel_manager_register(self->channel_manager,
+                                    LC_CHANNEL(local));
+        g_object_unref(local);
+
+        g_info("Local channel registered");
+    }
+
+    /* ---- 7. Connect message-received signal ---- */
+    g_signal_connect(self->channel_manager, "message-received",
+                     G_CALLBACK(on_message_received), self);
+
+    /* ---- 8. Create and start cron scheduler ---- */
+    self->cron_scheduler = lc_cron_scheduler_new();
+
+    cron_jobs = lc_config_get_cron_jobs(self->config);
+    if (cron_jobs != NULL) {
+        guint i;
+        for (i = 0; i < cron_jobs->len; i++) {
+            LcCronJob *job = (LcCronJob *)g_ptr_array_index(cron_jobs, i);
+            lc_cron_scheduler_add_job(self->cron_scheduler, job);
+        }
+    }
+
+    lc_cron_scheduler_start(self->cron_scheduler);
+    g_info("Cron scheduler started with %u job(s)",
+           cron_jobs ? cron_jobs->len : 0);
+
+    /* ---- 9. Connect all channels asynchronously ---- */
+    lc_channel_manager_connect_all_async(self->channel_manager,
+                                         NULL,
+                                         on_channels_connected,
+                                         self);
+
+    /* ---- 10. Set up signal handlers and run main loop ---- */
+    g_unix_signal_add(SIGINT,  on_signal_quit, self);
+    g_unix_signal_add(SIGTERM, on_signal_quit, self);
+
+    self->main_loop = g_main_loop_new(NULL, FALSE);
+    g_info("Entering main loop");
+    g_main_loop_run(self->main_loop);
+    g_info("Main loop exited");
+
+    return 0;
+}
+
+/**
+ * lc_app_quit:
+ * @self: an #LcApp
+ *
+ * Requests a graceful shutdown. Stops the cron scheduler and
+ * quits the main loop so that lc_app_run() returns.
+ */
+void
+lc_app_quit(LcApp *self)
+{
+    g_return_if_fail(LC_IS_APP(self));
+
+    g_info("Shutdown requested");
+
+    if (self->cron_scheduler != NULL)
+        lc_cron_scheduler_stop(self->cron_scheduler);
+
+    if (self->main_loop != NULL && g_main_loop_is_running(self->main_loop))
+        g_main_loop_quit(self->main_loop);
+}
+
+/* ------------------------------------------------------------------ */
+/* Signal / callback handlers                                          */
+/* ------------------------------------------------------------------ */
+
+/**
+ * on_signal_quit:
+ * @user_data: the #LcApp instance
+ *
+ * SIGINT / SIGTERM handler. Calls lc_app_quit() for a clean shutdown.
+ *
+ * Returns: %G_SOURCE_REMOVE (signal handled once)
+ */
+static gboolean
+on_signal_quit(gpointer user_data)
+{
+    LcApp *self = LC_APP(user_data);
+    lc_app_quit(self);
+    return G_SOURCE_REMOVE;
+}
+
+/**
+ * on_channels_connected:
+ * @source: the #LcChannelManager (as GObject)
+ * @result: the async result
+ * @user_data: the #LcApp instance
+ *
+ * Completion callback for the connect-all-channels operation.
+ * Logs success or failure.
+ */
+static void
+on_channels_connected(
+    GObject      *source,
+    GAsyncResult *result,
+    gpointer      user_data
+){
+    LcChannelManager *manager = LC_CHANNEL_MANAGER(source);
+    GError           *error   = NULL;
+
+    (void)user_data;
+
+    if (!lc_channel_manager_connect_all_finish(manager, result, &error)) {
+        g_warning("Some channels failed to connect: %s", error->message);
+        g_error_free(error);
+    } else {
+        g_info("All channels connected successfully");
+    }
+}
+
+/**
+ * on_message_received:
+ * @manager: the channel manager that relayed the signal
+ * @channel: the originating channel
+ * @msg: the inbound message
+ * @user_data: the #LcApp instance
+ *
+ * Handles an inbound message from any channel:
+ *   1. Resolves a session key via the router
+ *   2. Gets or creates a session via the session manager
+ *   3. Dispatches the message for async AI processing
+ */
+static void
+on_message_received(
+    LcChannelManager *manager,
+    LcChannel        *channel,
+    LcInboundMessage *msg,
+    gpointer          user_data
+){
+    LcApp              *self = LC_APP(user_data);
+    g_autofree gchar   *session_key = NULL;
+    LcSession          *session;
+    MessageHandlerData *data;
+
+    (void)manager;
+
+    /* resolve which session should handle this message */
+    session_key = lc_router_resolve_session_key(self->router, msg);
+
+    session = lc_session_manager_get_or_create(self->session_manager,
+                                               session_key);
+    if (session == NULL) {
+        g_warning("Session limit reached; dropping message from '%s'",
+                  lc_inbound_message_get_sender_id(msg));
+        return;
+    }
+
+    /* build context for the async finish callback */
+    data = message_handler_data_new(self, msg,
+                                    lc_channel_get_id(channel));
+
+    lc_session_process_message_async(session, msg, NULL,
+                                     on_process_message_finish, data);
+}
+
+/**
+ * on_process_message_finish:
+ * @source: the #LcSession (as GObject)
+ * @result: the async result
+ * @user_data: a #MessageHandlerData
+ *
+ * Completion callback for AI message processing. Takes the outbound
+ * response and sends it back through the originating channel.
+ */
+static void
+on_process_message_finish(
+    GObject      *source,
+    GAsyncResult *result,
+    gpointer      user_data
+){
+    LcSession                   *session  = LC_SESSION(source);
+    MessageHandlerData          *data     = (MessageHandlerData *)user_data;
+    g_autoptr(LcApp)             app      = NULL;
+    g_autoptr(LcOutboundMessage) outbound = NULL;
+    GError                      *error    = NULL;
+    LcChannel                   *channel;
+
+    app = (LcApp *)g_weak_ref_get(&data->app);
+    if (app == NULL)
+        goto out;
+
+    outbound = lc_session_process_message_finish(session, result, &error);
+    if (outbound == NULL) {
+        g_warning("Message processing failed: %s",
+                  error ? error->message : "unknown error");
+        g_clear_error(&error);
+        goto out;
+    }
+
+    /* look up the originating channel and send the response */
+    channel = lc_channel_manager_get_channel(app->channel_manager,
+                                             data->channel_id);
+    if (channel == NULL) {
+        g_warning("Originating channel '%s' no longer registered",
+                  data->channel_id);
+        goto out;
+    }
+
+    lc_channel_send_message_async(channel, outbound, NULL, NULL, NULL);
+
+out:
+    message_handler_data_free(data);
+}
