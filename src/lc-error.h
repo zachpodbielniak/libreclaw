@@ -1,0 +1,61 @@
+/*
+ * lc-error.h - Error domain for libreclaw
+ *
+ * Copyright (C) 2026
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ *
+ * This file is part of libreclaw.
+ */
+
+#pragma once
+
+#if !defined(LC_INSIDE) && !defined(LC_COMPILATION)
+#error "Only <libreclaw.h> can be included directly."
+#endif
+
+#include <glib.h>
+
+G_BEGIN_DECLS
+
+/**
+ * LC_ERROR:
+ *
+ * Error domain for libreclaw operations.
+ */
+#define LC_ERROR (lc_error_quark())
+
+/**
+ * LcError:
+ * @LC_ERROR_CONFIG_PARSE: failed to parse configuration file
+ * @LC_ERROR_CONFIG_INVALID: configuration is invalid or incomplete
+ * @LC_ERROR_CONFIG_IO: I/O error reading configuration
+ * @LC_ERROR_CHANNEL_CONNECTION: channel connection failed
+ * @LC_ERROR_CHANNEL_SEND: failed to send message on channel
+ * @LC_ERROR_CHANNEL_AUTH: channel authentication failed
+ * @LC_ERROR_SESSION_LIMIT: maximum session count reached
+ * @LC_ERROR_SESSION_TIMEOUT: session has expired
+ * @LC_ERROR_AI_INVOCATION: failed to invoke AI provider
+ * @LC_ERROR_AI_PARSE: failed to parse AI response
+ * @LC_ERROR_CRON_SCHEDULE: invalid cron schedule
+ * @LC_ERROR_AGENT_IDENTITY: failed to load agent identity files
+ *
+ * Error codes for libreclaw operations.
+ */
+typedef enum {
+    LC_ERROR_CONFIG_PARSE = 1,
+    LC_ERROR_CONFIG_INVALID,
+    LC_ERROR_CONFIG_IO,
+    LC_ERROR_CHANNEL_CONNECTION,
+    LC_ERROR_CHANNEL_SEND,
+    LC_ERROR_CHANNEL_AUTH,
+    LC_ERROR_SESSION_LIMIT,
+    LC_ERROR_SESSION_TIMEOUT,
+    LC_ERROR_AI_INVOCATION,
+    LC_ERROR_AI_PARSE,
+    LC_ERROR_CRON_SCHEDULE,
+    LC_ERROR_AGENT_IDENTITY
+} LcError;
+
+GQuark lc_error_quark(void);
+
+G_END_DECLS

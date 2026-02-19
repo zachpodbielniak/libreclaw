@@ -1,0 +1,318 @@
+/*
+ * lc-channel.c - Interface for messaging channels
+ *
+ * Copyright (C) 2026
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ *
+ * This file is part of libreclaw.
+ */
+
+#include "libreclaw.h"
+
+/* Signal identifiers for the LcChannel interface */
+enum {
+    SIGNAL_MESSAGE_RECEIVED,
+    SIGNAL_CONNECTION_CHANGED,
+    SIGNAL_ERROR,
+    N_SIGNALS
+};
+
+static guint channel_signals[N_SIGNALS] = { 0 };
+
+/**
+ * lc_channel_default_init:
+ * @iface: the #LcChannelInterface being initialized
+ *
+ * Default initialization for the #LcChannel interface. Installs the
+ * "message-received", "connection-changed", and "error" signals on
+ * the interface type.
+ */
+static void
+lc_channel_default_init(LcChannelInterface *iface)
+{
+    /**
+     * LcChannel::message-received:
+     * @self: the channel that received the message
+     * @msg: (type LcInboundMessage): the inbound message
+     *
+     * Emitted when a new message arrives on this channel.
+     */
+    channel_signals[SIGNAL_MESSAGE_RECEIVED] =
+        g_signal_new("message-received",
+                      G_TYPE_FROM_INTERFACE(iface),
+                      G_SIGNAL_RUN_LAST,
+                      0,    /* class_offset */
+                      NULL, /* accumulator */
+                      NULL, /* accumulator data */
+                      NULL, /* C marshaller (use generic) */
+                      G_TYPE_NONE,
+                      1,
+                      LC_TYPE_INBOUND_MESSAGE);
+
+    /**
+     * LcChannel::connection-changed:
+     * @self: the channel whose connection state changed
+     * @connected: %TRUE if the channel is now connected
+     *
+     * Emitted when the channel's connection state changes.
+     */
+    channel_signals[SIGNAL_CONNECTION_CHANGED] =
+        g_signal_new("connection-changed",
+                      G_TYPE_FROM_INTERFACE(iface),
+                      G_SIGNAL_RUN_LAST,
+                      0,
+                      NULL,
+                      NULL,
+                      NULL,
+                      G_TYPE_NONE,
+                      1,
+                      G_TYPE_BOOLEAN);
+
+    /**
+     * LcChannel::error:
+     * @self: the channel that encountered an error
+     * @error: (type GError*): the error that occurred
+     *
+     * Emitted when the channel encounters an error during operation.
+     */
+    channel_signals[SIGNAL_ERROR] =
+        g_signal_new("error",
+                      G_TYPE_FROM_INTERFACE(iface),
+                      G_SIGNAL_RUN_LAST,
+                      0,
+                      NULL,
+                      NULL,
+                      NULL,
+                      G_TYPE_NONE,
+                      1,
+                      G_TYPE_POINTER);
+}
+
+G_DEFINE_INTERFACE(LcChannel, lc_channel, G_TYPE_OBJECT)
+
+/* ========================================================================= */
+/* Convenience wrappers that delegate to the interface vtable                 */
+/* ========================================================================= */
+
+/**
+ * lc_channel_get_id:
+ * @self: an object implementing #LcChannel
+ *
+ * Returns the unique identifier for this channel.
+ *
+ * Returns: (transfer none): the channel identifier
+ */
+const gchar *
+lc_channel_get_id(LcChannel *self)
+{
+    LcChannelInterface *iface;
+
+    g_return_val_if_fail(LC_IS_CHANNEL(self), NULL);
+
+    iface = LC_CHANNEL_GET_IFACE(self);
+    g_return_val_if_fail(iface->get_id != NULL, NULL);
+
+    return iface->get_id(self);
+}
+
+/**
+ * lc_channel_get_display_name:
+ * @self: an object implementing #LcChannel
+ *
+ * Returns a human-readable display name for this channel.
+ *
+ * Returns: (transfer none): the display name
+ */
+const gchar *
+lc_channel_get_display_name(LcChannel *self)
+{
+    LcChannelInterface *iface;
+
+    g_return_val_if_fail(LC_IS_CHANNEL(self), NULL);
+
+    iface = LC_CHANNEL_GET_IFACE(self);
+    g_return_val_if_fail(iface->get_display_name != NULL, NULL);
+
+    return iface->get_display_name(self);
+}
+
+/**
+ * lc_channel_is_connected:
+ * @self: an object implementing #LcChannel
+ *
+ * Checks whether the channel is currently connected and ready
+ * to send and receive messages.
+ *
+ * Returns: %TRUE if the channel is connected
+ */
+gboolean
+lc_channel_is_connected(LcChannel *self)
+{
+    LcChannelInterface *iface;
+
+    g_return_val_if_fail(LC_IS_CHANNEL(self), FALSE);
+
+    iface = LC_CHANNEL_GET_IFACE(self);
+    g_return_val_if_fail(iface->is_connected != NULL, FALSE);
+
+    return iface->is_connected(self);
+}
+
+/**
+ * lc_channel_connect_async:
+ * @self: an object implementing #LcChannel
+ * @cancellable: (nullable): a #GCancellable, or %NULL
+ * @cb: (scope async): the callback to invoke on completion
+ * @data: (closure): user data for @cb
+ *
+ * Asynchronously connects the channel to its backing service.
+ */
+void
+lc_channel_connect_async(
+    LcChannel          *self,
+    GCancellable       *cancellable,
+    GAsyncReadyCallback cb,
+    gpointer            data
+){
+    LcChannelInterface *iface;
+
+    g_return_if_fail(LC_IS_CHANNEL(self));
+
+    iface = LC_CHANNEL_GET_IFACE(self);
+    g_return_if_fail(iface->connect_async != NULL);
+
+    iface->connect_async(self, cancellable, cb, data);
+}
+
+/**
+ * lc_channel_connect_finish:
+ * @self: an object implementing #LcChannel
+ * @res: the #GAsyncResult from the callback
+ * @err: (nullable): return location for a #GError, or %NULL
+ *
+ * Completes an asynchronous connect operation.
+ *
+ * Returns: %TRUE on success, %FALSE on error
+ */
+gboolean
+lc_channel_connect_finish(
+    LcChannel    *self,
+    GAsyncResult *res,
+    GError      **err
+){
+    LcChannelInterface *iface;
+
+    g_return_val_if_fail(LC_IS_CHANNEL(self), FALSE);
+
+    iface = LC_CHANNEL_GET_IFACE(self);
+    g_return_val_if_fail(iface->connect_finish != NULL, FALSE);
+
+    return iface->connect_finish(self, res, err);
+}
+
+/**
+ * lc_channel_disconnect_async:
+ * @self: an object implementing #LcChannel
+ * @cancellable: (nullable): a #GCancellable, or %NULL
+ * @cb: (scope async): the callback to invoke on completion
+ * @data: (closure): user data for @cb
+ *
+ * Asynchronously disconnects the channel from its backing service.
+ */
+void
+lc_channel_disconnect_async(
+    LcChannel          *self,
+    GCancellable       *cancellable,
+    GAsyncReadyCallback cb,
+    gpointer            data
+){
+    LcChannelInterface *iface;
+
+    g_return_if_fail(LC_IS_CHANNEL(self));
+
+    iface = LC_CHANNEL_GET_IFACE(self);
+    g_return_if_fail(iface->disconnect_async != NULL);
+
+    iface->disconnect_async(self, cancellable, cb, data);
+}
+
+/**
+ * lc_channel_disconnect_finish:
+ * @self: an object implementing #LcChannel
+ * @res: the #GAsyncResult from the callback
+ * @err: (nullable): return location for a #GError, or %NULL
+ *
+ * Completes an asynchronous disconnect operation.
+ *
+ * Returns: %TRUE on success, %FALSE on error
+ */
+gboolean
+lc_channel_disconnect_finish(
+    LcChannel    *self,
+    GAsyncResult *res,
+    GError      **err
+){
+    LcChannelInterface *iface;
+
+    g_return_val_if_fail(LC_IS_CHANNEL(self), FALSE);
+
+    iface = LC_CHANNEL_GET_IFACE(self);
+    g_return_val_if_fail(iface->disconnect_finish != NULL, FALSE);
+
+    return iface->disconnect_finish(self, res, err);
+}
+
+/**
+ * lc_channel_send_message_async:
+ * @self: an object implementing #LcChannel
+ * @msg: the outbound message to send
+ * @cancellable: (nullable): a #GCancellable, or %NULL
+ * @cb: (scope async): the callback to invoke on completion
+ * @data: (closure): user data for @cb
+ *
+ * Asynchronously sends a message through the channel.
+ */
+void
+lc_channel_send_message_async(
+    LcChannel          *self,
+    LcOutboundMessage  *msg,
+    GCancellable       *cancellable,
+    GAsyncReadyCallback cb,
+    gpointer            data
+){
+    LcChannelInterface *iface;
+
+    g_return_if_fail(LC_IS_CHANNEL(self));
+    g_return_if_fail(msg != NULL);
+
+    iface = LC_CHANNEL_GET_IFACE(self);
+    g_return_if_fail(iface->send_message_async != NULL);
+
+    iface->send_message_async(self, msg, cancellable, cb, data);
+}
+
+/**
+ * lc_channel_send_message_finish:
+ * @self: an object implementing #LcChannel
+ * @res: the #GAsyncResult from the callback
+ * @err: (nullable): return location for a #GError, or %NULL
+ *
+ * Completes an asynchronous send operation.
+ *
+ * Returns: %TRUE on success, %FALSE on error
+ */
+gboolean
+lc_channel_send_message_finish(
+    LcChannel    *self,
+    GAsyncResult *res,
+    GError      **err
+){
+    LcChannelInterface *iface;
+
+    g_return_val_if_fail(LC_IS_CHANNEL(self), FALSE);
+
+    iface = LC_CHANNEL_GET_IFACE(self);
+    g_return_val_if_fail(iface->send_message_finish != NULL, FALSE);
+
+    return iface->send_message_finish(self, res, err);
+}

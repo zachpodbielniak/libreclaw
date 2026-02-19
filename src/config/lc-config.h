@@ -1,0 +1,225 @@
+/*
+ * lc-config.h - YAML configuration loader
+ *
+ * Copyright (C) 2026
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ *
+ * This file is part of libreclaw.
+ */
+
+#pragma once
+
+#if !defined(LC_INSIDE) && !defined(LC_COMPILATION)
+#error "Only <libreclaw.h> can be included directly."
+#endif
+
+#include <glib-object.h>
+
+G_BEGIN_DECLS
+
+#define LC_TYPE_CONFIG (lc_config_get_type())
+
+G_DECLARE_FINAL_TYPE(LcConfig, lc_config, LC, CONFIG, GObject)
+
+/**
+ * lc_config_new:
+ *
+ * Creates a new empty configuration object. Call
+ * lc_config_load_from_path() to populate it from a YAML file.
+ *
+ * Returns: (transfer full): a new #LcConfig
+ */
+LcConfig *
+lc_config_new(void);
+
+/**
+ * lc_config_load_from_path:
+ * @self: an #LcConfig
+ * @path: filesystem path to a YAML configuration file
+ * @error: (nullable): return location for a #GError, or %NULL
+ *
+ * Parses the YAML configuration file at @path and populates all
+ * sections of @self. Any previously loaded configuration is replaced.
+ *
+ * Returns: %TRUE on success, %FALSE if an error occurred
+ */
+gboolean
+lc_config_load_from_path(
+    LcConfig    *self,
+    const gchar *path,
+    GError     **error
+);
+
+/* ---- Agent section ---- */
+
+/**
+ * lc_config_get_agent_name:
+ * @self: an #LcConfig
+ *
+ * Returns the configured agent display name.
+ *
+ * Returns: (transfer none) (nullable): the agent name string
+ */
+const gchar *
+lc_config_get_agent_name(LcConfig *self);
+
+/**
+ * lc_config_get_agent_workspace:
+ * @self: an #LcConfig
+ *
+ * Returns the filesystem path to the agent's workspace directory.
+ *
+ * Returns: (transfer none) (nullable): the workspace path
+ */
+const gchar *
+lc_config_get_agent_workspace(LcConfig *self);
+
+/**
+ * lc_config_get_identity_files:
+ * @self: an #LcConfig
+ *
+ * Returns the list of identity file paths (e.g. SOUL.md, USER.md)
+ * that form the agent's system prompt.
+ *
+ * Returns: (transfer none) (nullable): a %NULL-terminated string array
+ */
+GStrv
+lc_config_get_identity_files(LcConfig *self);
+
+/* ---- AI section ---- */
+
+/**
+ * lc_config_get_ai_model:
+ * @self: an #LcConfig
+ *
+ * Returns the configured AI model identifier.
+ *
+ * Returns: (transfer none) (nullable): the model string
+ */
+const gchar *
+lc_config_get_ai_model(LcConfig *self);
+
+/* ---- Session section ---- */
+
+/**
+ * lc_config_get_max_sessions:
+ * @self: an #LcConfig
+ *
+ * Returns the maximum number of concurrent sessions allowed.
+ *
+ * Returns: the maximum session count, or -1 if unlimited
+ */
+gint
+lc_config_get_max_sessions(LcConfig *self);
+
+/**
+ * lc_config_get_session_timeout_minutes:
+ * @self: an #LcConfig
+ *
+ * Returns the session inactivity timeout in minutes.
+ *
+ * Returns: the timeout in minutes, or 0 if sessions never expire
+ */
+gint
+lc_config_get_session_timeout_minutes(LcConfig *self);
+
+/**
+ * lc_config_get_session_persist_dir:
+ * @self: an #LcConfig
+ *
+ * Returns the directory path where session state is persisted to disk.
+ *
+ * Returns: (transfer none) (nullable): the persistence directory path
+ */
+const gchar *
+lc_config_get_session_persist_dir(LcConfig *self);
+
+/* ---- Channel section ---- */
+
+/**
+ * lc_config_get_channel_enabled:
+ * @self: an #LcConfig
+ * @channel_id: identifier of the channel (e.g. "matrix", "local")
+ *
+ * Checks whether the specified channel is enabled in the configuration.
+ *
+ * Returns: %TRUE if the channel is enabled, %FALSE otherwise
+ */
+gboolean
+lc_config_get_channel_enabled(
+    LcConfig    *self,
+    const gchar *channel_id
+);
+
+/**
+ * lc_config_get_channel_string:
+ * @self: an #LcConfig
+ * @channel_id: identifier of the channel
+ * @key: the configuration key to look up
+ *
+ * Retrieves a string value from a channel's configuration section.
+ *
+ * Returns: (transfer none) (nullable): the string value, or %NULL
+ *   if the key is not set
+ */
+const gchar *
+lc_config_get_channel_string(
+    LcConfig    *self,
+    const gchar *channel_id,
+    const gchar *key
+);
+
+/**
+ * lc_config_get_channel_string_list:
+ * @self: an #LcConfig
+ * @channel_id: identifier of the channel
+ * @key: the configuration key to look up
+ *
+ * Retrieves a string list value from a channel's configuration section.
+ *
+ * Returns: (transfer none) (nullable): a %NULL-terminated string array,
+ *   or %NULL if the key is not set
+ */
+GStrv
+lc_config_get_channel_string_list(
+    LcConfig    *self,
+    const gchar *channel_id,
+    const gchar *key
+);
+
+/**
+ * lc_config_get_channel_boolean:
+ * @self: an #LcConfig
+ * @channel_id: identifier of the channel
+ * @key: the configuration key to look up
+ * @default_val: value to return if the key is not set
+ *
+ * Retrieves a boolean value from a channel's configuration section.
+ * If the key is not present, @default_val is returned.
+ *
+ * Returns: the boolean value, or @default_val if not set
+ */
+gboolean
+lc_config_get_channel_boolean(
+    LcConfig    *self,
+    const gchar *channel_id,
+    const gchar *key,
+    gboolean     default_val
+);
+
+/* ---- Cron section ---- */
+
+/**
+ * lc_config_get_cron_jobs:
+ * @self: an #LcConfig
+ *
+ * Returns the list of cron job definitions parsed from the
+ * configuration file.
+ *
+ * Returns: (transfer none) (element-type LcCronJob) (nullable): a
+ *   #GPtrArray of #LcCronJob, or %NULL if no cron jobs are configured
+ */
+GPtrArray *
+lc_config_get_cron_jobs(LcConfig *self);
+
+G_END_DECLS

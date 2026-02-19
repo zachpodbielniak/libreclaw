@@ -1,0 +1,452 @@
+/*
+ * lc-session.c - AI conversation session backed by AiClaudeCodeClient
+ *
+ * Copyright (C) 2026
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ *
+ * This file is part of libreclaw.
+ */
+
+#include "libreclaw.h"
+#include "ai-glib.h"
+
+/* ========================================================================= */
+/* LcSession private structure                                               */
+/* ========================================================================= */
+
+struct _LcSession
+{
+    GObject              parent_instance;
+
+    gchar               *session_key;
+    gchar               *model;
+    gchar               *system_prompt;
+    gchar               *workspace;
+    LcSessionState       state;
+    gint64               last_activity;
+    AiClaudeCodeClient  *ai_client;
+    GQueue              *message_queue;
+};
+
+/* Property identifiers */
+enum {
+    PROP_0,
+    PROP_SESSION_KEY,
+    PROP_STATE,
+    N_PROPERTIES
+};
+
+static GParamSpec *properties[N_PROPERTIES] = { NULL };
+
+G_DEFINE_FINAL_TYPE(LcSession, lc_session, G_TYPE_OBJECT)
+
+/* ========================================================================= */
+/* GObject property accessors                                                */
+/* ========================================================================= */
+
+static void
+lc_session_get_property(
+    GObject    *object,
+    guint       prop_id,
+    GValue     *value,
+    GParamSpec *pspec
+){
+    LcSession *self = LC_SESSION(object);
+
+    switch (prop_id) {
+    case PROP_SESSION_KEY:
+        g_value_set_string(value, self->session_key);
+        break;
+    case PROP_STATE:
+        g_value_set_enum(value, self->state);
+        break;
+    default:
+        G_OBJECT_WARN_INVALID_PROPERTY_ID(object, prop_id, pspec);
+        break;
+    }
+}
+
+static void
+lc_session_set_property(
+    GObject      *object,
+    guint         prop_id,
+    const GValue *value,
+    GParamSpec   *pspec
+){
+    LcSession *self = LC_SESSION(object);
+
+    switch (prop_id) {
+    case PROP_SESSION_KEY:
+        g_free(self->session_key);
+        self->session_key = g_value_dup_string(value);
+        break;
+    case PROP_STATE:
+        self->state = (LcSessionState)g_value_get_enum(value);
+        break;
+    default:
+        G_OBJECT_WARN_INVALID_PROPERTY_ID(object, prop_id, pspec);
+        break;
+    }
+}
+
+/* ========================================================================= */
+/* Dispose / finalize                                                        */
+/* ========================================================================= */
+
+static void
+lc_session_dispose(GObject *object)
+{
+    LcSession *self = LC_SESSION(object);
+
+    g_clear_object(&self->ai_client);
+
+    /* Drain and free the message queue */
+    if (self->message_queue != NULL) {
+        g_queue_free_full(self->message_queue,
+                          (GDestroyNotify)lc_inbound_message_free);
+        self->message_queue = NULL;
+    }
+
+    G_OBJECT_CLASS(lc_session_parent_class)->dispose(object);
+}
+
+static void
+lc_session_finalize(GObject *object)
+{
+    LcSession *self = LC_SESSION(object);
+
+    g_free(self->session_key);
+    g_free(self->model);
+    g_free(self->system_prompt);
+    g_free(self->workspace);
+
+    G_OBJECT_CLASS(lc_session_parent_class)->finalize(object);
+}
+
+/* ========================================================================= */
+/* Class / instance init                                                     */
+/* ========================================================================= */
+
+static void
+lc_session_class_init(LcSessionClass *klass)
+{
+    GObjectClass *object_class = G_OBJECT_CLASS(klass);
+
+    object_class->get_property = lc_session_get_property;
+    object_class->set_property = lc_session_set_property;
+    object_class->dispose      = lc_session_dispose;
+    object_class->finalize     = lc_session_finalize;
+
+    /**
+     * LcSession:session-key:
+     *
+     * The unique key identifying this session. Set at construction
+     * time and not changed afterwards.
+     */
+    properties[PROP_SESSION_KEY] =
+        g_param_spec_string("session-key",
+                            "Session Key",
+                            "Unique session key string",
+                            NULL,
+                            G_PARAM_READWRITE |
+                            G_PARAM_CONSTRUCT_ONLY |
+                            G_PARAM_STATIC_STRINGS);
+
+    /**
+     * LcSession:state:
+     *
+     * The current processing state of the session.
+     */
+    properties[PROP_STATE] =
+        g_param_spec_enum("state",
+                          "State",
+                          "Current session processing state",
+                          LC_TYPE_SESSION_STATE,
+                          LC_SESSION_STATE_IDLE,
+                          G_PARAM_READWRITE |
+                          G_PARAM_STATIC_STRINGS);
+
+    g_object_class_install_properties(object_class, N_PROPERTIES, properties);
+}
+
+static void
+lc_session_init(LcSession *self)
+{
+    self->state         = LC_SESSION_STATE_IDLE;
+    self->last_activity = 0;
+    self->ai_client     = NULL;
+    self->message_queue = g_queue_new();
+}
+
+/* ========================================================================= */
+/* Constructor                                                               */
+/* ========================================================================= */
+
+/**
+ * lc_session_new:
+ * @session_key: the unique key identifying this session
+ * @model: the AI model identifier to use (e.g. "claude-opus-4-6")
+ * @system_prompt: the system prompt to prime the AI session with
+ * @workspace: the filesystem path to use as the working directory
+ *
+ * Creates a new #LcSession that wraps an AiClaudeCodeClient instance.
+ * The AI client is configured with the specified model, system prompt,
+ * and session persistence enabled so that conversation state carries
+ * across multiple message exchanges.
+ *
+ * Returns: (transfer full): a new #LcSession
+ */
+LcSession *
+lc_session_new(
+    const gchar *session_key,
+    const gchar *model,
+    const gchar *system_prompt,
+    const gchar *workspace
+){
+    LcSession          *self;
+    AiClaudeCodeClient *client;
+
+    g_return_val_if_fail(session_key != NULL, NULL);
+    g_return_val_if_fail(model != NULL, NULL);
+
+    self = g_object_new(LC_TYPE_SESSION,
+                        "session-key", session_key,
+                        NULL);
+
+    self->model         = g_strdup(model);
+    self->system_prompt = g_strdup(system_prompt);
+    self->workspace     = g_strdup(workspace);
+
+    /* Create and configure the AI client */
+    client = ai_claude_code_client_new();
+    ai_cli_client_set_model(AI_CLI_CLIENT(client), model);
+    ai_cli_client_set_system_prompt(AI_CLI_CLIENT(client), system_prompt);
+    ai_cli_client_set_session_persistence(AI_CLI_CLIENT(client), TRUE);
+
+    self->ai_client     = client;
+    self->last_activity = g_get_real_time() / G_USEC_PER_SEC;
+
+    return self;
+}
+
+/* ========================================================================= */
+/* Async message processing                                                  */
+/* ========================================================================= */
+
+/*
+ * Thread function for processing a message synchronously via the
+ * AI CLI client. Runs in a GTask worker thread to avoid blocking
+ * the main loop.
+ */
+static void
+process_message_thread_func(
+    GTask        *task,
+    gpointer      source_object,
+    gpointer      task_data,
+    GCancellable *cancellable
+){
+    LcSession        *self = LC_SESSION(source_object);
+    LcInboundMessage *msg  = (LcInboundMessage *)task_data;
+    g_autoptr(AiMessage)  user_msg = NULL;
+    g_autoptr(AiResponse) response = NULL;
+    g_autofree gchar     *response_text = NULL;
+    LcOutboundMessage    *outbound = NULL;
+    GList                *messages = NULL;
+    GError               *error = NULL;
+
+    /* Build a single user message from the inbound body */
+    user_msg = ai_message_new_user(lc_inbound_message_get_body(msg));
+    messages = g_list_append(NULL, user_msg);
+
+    /* Perform the synchronous chat call */
+    response = ai_cli_client_chat_sync(
+        AI_CLI_CLIENT(self->ai_client),
+        messages,
+        cancellable,
+        &error
+    );
+
+    g_list_free(messages);
+
+    if (response == NULL) {
+        self->state = LC_SESSION_STATE_ERROR;
+        g_task_return_error(task, error);
+        return;
+    }
+
+    /* Extract text from the AI response */
+    response_text = ai_response_get_text(response);
+    if (response_text == NULL) {
+        self->state = LC_SESSION_STATE_ERROR;
+        g_task_return_new_error(task,
+                                LC_ERROR,
+                                LC_ERROR_AI_PARSE,
+                                "AI response contained no text content");
+        return;
+    }
+
+    /*
+     * Build the outbound message targeting the same channel, room,
+     * and sender as the inbound message.
+     */
+    outbound = lc_outbound_message_new(
+        lc_inbound_message_get_channel_id(msg),
+        lc_inbound_message_get_room_id(msg),
+        lc_inbound_message_get_sender_id(msg),
+        response_text,
+        NULL,
+        lc_inbound_message_get_thread_id(msg)
+    );
+
+    /* Update session bookkeeping */
+    self->last_activity = g_get_real_time() / G_USEC_PER_SEC;
+    self->state = LC_SESSION_STATE_IDLE;
+
+    g_task_return_pointer(task, outbound,
+                          (GDestroyNotify)lc_outbound_message_free);
+}
+
+/**
+ * lc_session_process_message_async:
+ * @self: an #LcSession
+ * @msg: the inbound message to process
+ * @cancellable: (nullable): a #GCancellable, or %NULL
+ * @cb: (scope async): the callback to invoke when processing completes
+ * @data: (closure): user data for @cb
+ *
+ * Asynchronously processes an inbound message through the AI backend.
+ * The session transitions to %LC_SESSION_STATE_PROCESSING while the
+ * request is in flight. The actual AI call runs in a worker thread
+ * via g_task_run_in_thread() so the main loop is not blocked.
+ */
+void
+lc_session_process_message_async(
+    LcSession          *self,
+    LcInboundMessage   *msg,
+    GCancellable       *cancellable,
+    GAsyncReadyCallback cb,
+    gpointer            data
+){
+    GTask *task;
+
+    g_return_if_fail(LC_IS_SESSION(self));
+    g_return_if_fail(msg != NULL);
+
+    self->state = LC_SESSION_STATE_PROCESSING;
+
+    task = g_task_new(self, cancellable, cb, data);
+
+    /*
+     * Copy the inbound message so the task owns its own reference.
+     * The copy is freed when the GTask is finalized.
+     */
+    g_task_set_task_data(task,
+                         lc_inbound_message_copy(msg),
+                         (GDestroyNotify)lc_inbound_message_free);
+
+    g_task_run_in_thread(task, process_message_thread_func);
+    g_object_unref(task);
+}
+
+/**
+ * lc_session_process_message_finish:
+ * @self: an #LcSession
+ * @result: the #GAsyncResult from the callback
+ * @error: (nullable): return location for a #GError, or %NULL
+ *
+ * Completes an asynchronous message processing operation started
+ * with lc_session_process_message_async().
+ *
+ * Returns: (transfer full) (nullable): the outbound response message,
+ *   or %NULL on error
+ */
+LcOutboundMessage *
+lc_session_process_message_finish(
+    LcSession    *self,
+    GAsyncResult *result,
+    GError      **error
+){
+    g_return_val_if_fail(LC_IS_SESSION(self), NULL);
+    g_return_val_if_fail(g_task_is_valid(result, self), NULL);
+
+    return (LcOutboundMessage *)g_task_propagate_pointer(
+        G_TASK(result), error
+    );
+}
+
+/* ========================================================================= */
+/* Accessors                                                                 */
+/* ========================================================================= */
+
+/**
+ * lc_session_get_session_key:
+ * @self: an #LcSession
+ *
+ * Retrieves the unique session key string that identifies this session.
+ *
+ * Returns: (transfer none): the session key
+ */
+const gchar *
+lc_session_get_session_key(LcSession *self)
+{
+    g_return_val_if_fail(LC_IS_SESSION(self), NULL);
+    return self->session_key;
+}
+
+/**
+ * lc_session_get_state:
+ * @self: an #LcSession
+ *
+ * Retrieves the current processing state of the session.
+ *
+ * Returns: the current #LcSessionState
+ */
+LcSessionState
+lc_session_get_state(LcSession *self)
+{
+    g_return_val_if_fail(LC_IS_SESSION(self), LC_SESSION_STATE_IDLE);
+    return self->state;
+}
+
+/**
+ * lc_session_get_last_activity:
+ * @self: an #LcSession
+ *
+ * Retrieves the unix timestamp (seconds since epoch) of the last
+ * message processed by this session.
+ *
+ * Returns: the last activity timestamp
+ */
+gint64
+lc_session_get_last_activity(LcSession *self)
+{
+    g_return_val_if_fail(LC_IS_SESSION(self), 0);
+    return self->last_activity;
+}
+
+/**
+ * lc_session_is_expired:
+ * @self: an #LcSession
+ * @timeout_minutes: the inactivity timeout in minutes
+ *
+ * Checks whether the session has been idle longer than the specified
+ * timeout by comparing the last activity timestamp against the current
+ * wall-clock time. An expired session should be reaped by the session
+ * manager.
+ *
+ * Returns: %TRUE if the session is expired
+ */
+gboolean
+lc_session_is_expired(LcSession *self,
+                      gint       timeout_minutes)
+{
+    gint64 now;
+    gint64 elapsed_seconds;
+
+    g_return_val_if_fail(LC_IS_SESSION(self), FALSE);
+
+    now = g_get_real_time() / G_USEC_PER_SEC;
+    elapsed_seconds = now - self->last_activity;
+
+    return elapsed_seconds > ((gint64)timeout_minutes * 60);
+}

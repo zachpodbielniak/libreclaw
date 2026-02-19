@@ -1,0 +1,45 @@
+/*
+ * libreclaw.h - LibreClaw umbrella header
+ *
+ * Copyright (C) 2026
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ *
+ * This file is part of libreclaw.
+ *
+ * Include this header to access all libreclaw public API.
+ */
+
+#pragma once
+
+#define LC_INSIDE
+
+#include <glib.h>
+#include <glib-object.h>
+#include <gio/gio.h>
+
+#include "lc-types.h"
+#include "lc-enums.h"
+#include "lc-error.h"
+
+#include "core/lc-message.h"
+#include "core/lc-router.h"
+#include "core/lc-app.h"
+
+#include "channel/lc-channel.h"
+#include "channel/lc-channel-info.h"
+#include "channel/lc-channel-manager.h"
+#include "channel/lc-matrix-channel.h"
+#include "channel/lc-local-channel.h"
+
+#include "session/lc-session-key.h"
+#include "session/lc-session.h"
+#include "session/lc-session-manager.h"
+
+#include "config/lc-config.h"
+
+#include "cron/lc-cron-job.h"
+#include "cron/lc-cron-scheduler.h"
+
+#include "agent/lc-agent-context.h"
+
+#undef LC_INSIDE

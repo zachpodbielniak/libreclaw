@@ -1,0 +1,126 @@
+/*
+ * lc-session-manager.h - Session lifecycle manager
+ *
+ * Copyright (C) 2026
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ *
+ * This file is part of libreclaw.
+ */
+
+#pragma once
+
+#if !defined(LC_INSIDE) && !defined(LC_COMPILATION)
+#error "Only <libreclaw.h> can be included directly."
+#endif
+
+#include <glib-object.h>
+
+G_BEGIN_DECLS
+
+#define LC_TYPE_SESSION_MANAGER (lc_session_manager_get_type())
+G_DECLARE_FINAL_TYPE(LcSessionManager, lc_session_manager, LC, SESSION_MANAGER, GObject)
+
+/**
+ * lc_session_manager_new:
+ * @max_sessions: the maximum number of concurrent sessions allowed
+ * @timeout_minutes: inactivity timeout in minutes before a session expires
+ * @model: the AI model identifier to pass to new sessions
+ * @system_prompt: the system prompt to prime new sessions with
+ * @workspace: the filesystem path used as the working directory for sessions
+ *
+ * Creates a new #LcSessionManager. The manager maintains a hash table
+ * of active sessions keyed by session key strings. It enforces the
+ * maximum session limit and provides expiration reaping.
+ *
+ * Returns: (transfer full): a new #LcSessionManager
+ */
+LcSessionManager *
+lc_session_manager_new(
+    gint         max_sessions,
+    gint         timeout_minutes,
+    const gchar *model,
+    const gchar *system_prompt,
+    const gchar *workspace
+);
+
+/**
+ * lc_session_manager_get_or_create:
+ * @self: an #LcSessionManager
+ * @session_key: the unique session key to look up or create
+ *
+ * Retrieves an existing session for @session_key, or creates a new one
+ * if none exists. If the maximum session count has been reached and no
+ * expired sessions can be reaped, returns %NULL.
+ *
+ * Returns: (transfer none) (nullable): the session, or %NULL if the
+ *   session limit has been reached
+ */
+LcSession *
+lc_session_manager_get_or_create(
+    LcSessionManager *self,
+    const gchar      *session_key
+);
+
+/**
+ * lc_session_manager_get:
+ * @self: an #LcSessionManager
+ * @session_key: the unique session key to look up
+ *
+ * Retrieves an existing session for @session_key without creating one.
+ *
+ * Returns: (transfer none) (nullable): the session, or %NULL if not found
+ */
+LcSession *
+lc_session_manager_get(
+    LcSessionManager *self,
+    const gchar      *session_key
+);
+
+/**
+ * lc_session_manager_remove:
+ * @self: an #LcSessionManager
+ * @session_key: the unique session key to remove
+ *
+ * Removes and unrefs the session identified by @session_key. If no
+ * session exists for the key, this function does nothing.
+ */
+void
+lc_session_manager_remove(
+    LcSessionManager *self,
+    const gchar      *session_key
+);
+
+/**
+ * lc_session_manager_reap_expired:
+ * @self: an #LcSessionManager
+ *
+ * Iterates over all managed sessions and removes any that have
+ * exceeded the inactivity timeout configured at construction time.
+ */
+void
+lc_session_manager_reap_expired(LcSessionManager *self);
+
+/**
+ * lc_session_manager_list_sessions:
+ * @self: an #LcSessionManager
+ *
+ * Returns a list of all currently managed sessions.
+ *
+ * Returns: (transfer container) (element-type LcSession): a #GList of
+ *   sessions. Free the list with g_list_free() when done.
+ */
+GList *
+lc_session_manager_list_sessions(LcSessionManager *self);
+
+/**
+ * lc_session_manager_get_count:
+ * @self: an #LcSessionManager
+ *
+ * Returns the number of currently active sessions.
+ *
+ * Returns: the session count
+ */
+guint
+lc_session_manager_get_count(LcSessionManager *self);
+
+G_END_DECLS

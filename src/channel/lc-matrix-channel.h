@@ -1,0 +1,99 @@
+/*
+ * lc-matrix-channel.h - Matrix messaging channel via libsoup
+ *
+ * Copyright (C) 2026
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ *
+ * This file is part of libreclaw.
+ */
+
+#pragma once
+
+#if !defined(LC_INSIDE) && !defined(LC_COMPILATION)
+#error "Only <libreclaw.h> can be included directly."
+#endif
+
+#include <glib-object.h>
+
+G_BEGIN_DECLS
+
+#define LC_TYPE_MATRIX_CHANNEL (lc_matrix_channel_get_type())
+G_DECLARE_FINAL_TYPE(LcMatrixChannel, lc_matrix_channel, LC, MATRIX_CHANNEL, GObject)
+
+/**
+ * lc_matrix_channel_new:
+ * @homeserver: the Matrix homeserver URL (e.g. "https://matrix.example.com")
+ * @user_id: the fully qualified Matrix user ID (e.g. "@bot:example.com")
+ * @access_token: the access token for authenticating with the homeserver
+ * @require_mention: whether to ignore messages that do not mention the bot
+ *
+ * Creates a new #LcMatrixChannel that implements the #LcChannel interface.
+ * The channel uses libsoup to communicate with the Matrix client-server
+ * API, performing long-poll /sync requests to receive messages and
+ * sending responses via the /send endpoint.
+ *
+ * Returns: (transfer full): a new #LcMatrixChannel
+ */
+LcMatrixChannel *
+lc_matrix_channel_new(
+    const gchar *homeserver,
+    const gchar *user_id,
+    const gchar *access_token,
+    gboolean     require_mention
+);
+
+/**
+ * lc_matrix_channel_set_rooms:
+ * @self: an #LcMatrixChannel
+ * @rooms: (array zero-terminated=1): a %NULL-terminated array of room
+ *   identifiers to listen on (e.g. "!abc:example.com")
+ *
+ * Sets the list of Matrix rooms this channel should monitor. Only
+ * messages from these rooms will be processed. If no rooms are set,
+ * the channel listens on all joined rooms.
+ */
+void
+lc_matrix_channel_set_rooms(
+    LcMatrixChannel   *self,
+    const gchar *const *rooms
+);
+
+/**
+ * lc_matrix_channel_set_access_token_file:
+ * @self: an #LcMatrixChannel
+ * @path: filesystem path to a file containing the access token
+ *
+ * Sets a file path from which the access token is read at connect
+ * time. This is an alternative to passing the token directly in
+ * lc_matrix_channel_new(), useful for credential rotation without
+ * restarting the application.
+ */
+void
+lc_matrix_channel_set_access_token_file(
+    LcMatrixChannel *self,
+    const gchar     *path
+);
+
+/**
+ * lc_matrix_channel_get_homeserver:
+ * @self: an #LcMatrixChannel
+ *
+ * Retrieves the Matrix homeserver URL configured for this channel.
+ *
+ * Returns: (transfer none): the homeserver URL
+ */
+const gchar *
+lc_matrix_channel_get_homeserver(LcMatrixChannel *self);
+
+/**
+ * lc_matrix_channel_get_user_id:
+ * @self: an #LcMatrixChannel
+ *
+ * Retrieves the Matrix user ID configured for this channel.
+ *
+ * Returns: (transfer none): the fully qualified Matrix user ID
+ */
+const gchar *
+lc_matrix_channel_get_user_id(LcMatrixChannel *self);
+
+G_END_DECLS

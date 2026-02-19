@@ -1,0 +1,723 @@
+/*
+ * lc-config.c - YAML configuration loader
+ *
+ * Copyright (C) 2026
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ *
+ * This file is part of libreclaw.
+ */
+
+#include "libreclaw.h"
+#include <yaml-glib.h>
+
+/**
+ * _LcConfig:
+ *
+ * Private instance structure for the YAML configuration loader.
+ * Holds the parsed root mapping and any cached data derived from it.
+ */
+struct _LcConfig {
+    GObject      parent_instance;
+
+    YamlMapping *root;
+    gchar       *config_path;
+
+    /* cached values that require allocation */
+    gchar       *agent_workspace;
+    GStrv        identity_files;
+    gchar       *session_persist_dir;
+    GPtrArray   *cron_jobs;
+
+    /* per-channel caches: channel_id -> GStrv */
+    GHashTable  *channel_string_list_cache;
+};
+
+G_DEFINE_FINAL_TYPE(LcConfig, lc_config, G_TYPE_OBJECT)
+
+/* ------------------------------------------------------------------ */
+/* Helpers                                                             */
+/* ------------------------------------------------------------------ */
+
+/**
+ * expand_tilde:
+ * @path: a filesystem path that may begin with '~'
+ *
+ * Expands a leading tilde to the user's home directory. If @path
+ * does not start with '~/' (or is just '~'), a plain g_strdup()
+ * is returned.
+ *
+ * Returns: (transfer full): a newly allocated expanded path
+ */
+static gchar *
+expand_tilde(const gchar *path)
+{
+    if (path && path[0] == '~' && (path[1] == '/' || path[1] == '\0'))
+        return g_build_filename(g_get_home_dir(), path + 1, NULL);
+    return g_strdup(path);
+}
+
+/**
+ * parse_payload_kind:
+ * @str: the string representation of a payload kind
+ *
+ * Converts the YAML string "shell_command" or "ai_prompt" into
+ * the corresponding #LcCronPayloadKind enum value.
+ *
+ * Returns: the parsed enum, defaulting to %LC_CRON_PAYLOAD_SHELL_COMMAND
+ */
+static LcCronPayloadKind
+parse_payload_kind(const gchar *str)
+{
+    if (str == NULL)
+        return LC_CRON_PAYLOAD_SHELL_COMMAND;
+    if (g_str_equal(str, "ai_prompt"))
+        return LC_CRON_PAYLOAD_AI_PROMPT;
+    return LC_CRON_PAYLOAD_SHELL_COMMAND;
+}
+
+/* ------------------------------------------------------------------ */
+/* GObject lifecycle                                                   */
+/* ------------------------------------------------------------------ */
+
+static void
+lc_config_dispose(GObject *object)
+{
+    LcConfig *self = LC_CONFIG(object);
+
+    g_clear_pointer(&self->root, yaml_mapping_unref);
+    g_clear_pointer(&self->config_path, g_free);
+    g_clear_pointer(&self->agent_workspace, g_free);
+    g_clear_pointer(&self->identity_files, g_strfreev);
+    g_clear_pointer(&self->session_persist_dir, g_free);
+    g_clear_pointer(&self->cron_jobs, g_ptr_array_unref);
+    g_clear_pointer(&self->channel_string_list_cache, g_hash_table_unref);
+
+    G_OBJECT_CLASS(lc_config_parent_class)->dispose(object);
+}
+
+static void
+lc_config_class_init(LcConfigClass *klass)
+{
+    GObjectClass *object_class = G_OBJECT_CLASS(klass);
+    object_class->dispose = lc_config_dispose;
+}
+
+static void
+lc_config_init(LcConfig *self)
+{
+    self->root                    = NULL;
+    self->config_path             = NULL;
+    self->agent_workspace         = NULL;
+    self->identity_files          = NULL;
+    self->session_persist_dir     = NULL;
+    self->cron_jobs               = NULL;
+    self->channel_string_list_cache = g_hash_table_new_full(
+        g_str_hash, g_str_equal, g_free, (GDestroyNotify)g_strfreev
+    );
+}
+
+/* ------------------------------------------------------------------ */
+/* Public API                                                          */
+/* ------------------------------------------------------------------ */
+
+/**
+ * lc_config_new:
+ *
+ * Creates a new empty configuration object. Call
+ * lc_config_load_from_path() to populate it from a YAML file.
+ *
+ * Returns: (transfer full): a new #LcConfig
+ */
+LcConfig *
+lc_config_new(void)
+{
+    return (LcConfig *)g_object_new(LC_TYPE_CONFIG, NULL);
+}
+
+/**
+ * lc_config_load_from_path:
+ * @self: an #LcConfig
+ * @path: filesystem path to a YAML configuration file
+ * @error: (nullable): return location for a #GError, or %NULL
+ *
+ * Parses the YAML configuration file at @path and stores the root
+ * mapping for later accessor calls. Any previously loaded data is
+ * replaced.
+ *
+ * Returns: %TRUE on success, %FALSE if an error occurred
+ */
+gboolean
+lc_config_load_from_path(
+    LcConfig    *self,
+    const gchar *path,
+    GError     **error
+){
+    g_autoptr(YamlParser)   parser   = NULL;
+    g_autoptr(YamlDocument) document = NULL;
+    YamlNode               *root_node;
+    YamlMapping            *mapping;
+
+    g_return_val_if_fail(LC_IS_CONFIG(self), FALSE);
+    g_return_val_if_fail(path != NULL, FALSE);
+
+    /* clear any previous state */
+    g_clear_pointer(&self->root, yaml_mapping_unref);
+    g_clear_pointer(&self->config_path, g_free);
+    g_clear_pointer(&self->agent_workspace, g_free);
+    g_clear_pointer(&self->identity_files, g_strfreev);
+    g_clear_pointer(&self->session_persist_dir, g_free);
+    g_clear_pointer(&self->cron_jobs, g_ptr_array_unref);
+
+    self->config_path = g_strdup(path);
+
+    /* parse the YAML file */
+    parser = yaml_parser_new();
+    if (!yaml_parser_load_from_file(parser, path, error))
+        return FALSE;
+
+    document = yaml_parser_dup_document(parser, 0);
+    if (document == NULL) {
+        g_set_error(error, LC_ERROR, LC_ERROR_CONFIG_PARSE,
+                    "No YAML document found in '%s'", path);
+        return FALSE;
+    }
+
+    root_node = yaml_document_get_root(document);
+    if (root_node == NULL ||
+        yaml_node_get_node_type(root_node) != YAML_NODE_MAPPING)
+    {
+        g_set_error(error, LC_ERROR, LC_ERROR_CONFIG_PARSE,
+                    "Root node in '%s' is not a YAML mapping", path);
+        return FALSE;
+    }
+
+    mapping = yaml_node_get_mapping(root_node);
+    self->root = yaml_mapping_ref(mapping);
+
+    return TRUE;
+}
+
+/* ---- Agent section ---- */
+
+/**
+ * lc_config_get_agent_name:
+ * @self: an #LcConfig
+ *
+ * Drills into the "agent" mapping to retrieve the "name" key.
+ *
+ * Returns: (transfer none) (nullable): the agent name string
+ */
+const gchar *
+lc_config_get_agent_name(LcConfig *self)
+{
+    YamlMapping *agent;
+
+    g_return_val_if_fail(LC_IS_CONFIG(self), NULL);
+    if (self->root == NULL)
+        return NULL;
+
+    agent = yaml_mapping_get_mapping_member(self->root, "agent");
+    if (agent == NULL)
+        return NULL;
+
+    return yaml_mapping_get_string_member(agent, "name");
+}
+
+/**
+ * lc_config_get_agent_workspace:
+ * @self: an #LcConfig
+ *
+ * Drills into the "agent" mapping to retrieve "workspace", expanding
+ * a leading tilde to the home directory.
+ *
+ * Returns: (transfer none) (nullable): the workspace path
+ */
+const gchar *
+lc_config_get_agent_workspace(LcConfig *self)
+{
+    YamlMapping *agent;
+    const gchar *raw;
+
+    g_return_val_if_fail(LC_IS_CONFIG(self), NULL);
+    if (self->root == NULL)
+        return NULL;
+
+    /* return cached value if we already expanded it */
+    if (self->agent_workspace != NULL)
+        return self->agent_workspace;
+
+    agent = yaml_mapping_get_mapping_member(self->root, "agent");
+    if (agent == NULL)
+        return NULL;
+
+    raw = yaml_mapping_get_string_member(agent, "workspace");
+    if (raw == NULL)
+        return NULL;
+
+    self->agent_workspace = expand_tilde(raw);
+    return self->agent_workspace;
+}
+
+/**
+ * lc_config_get_identity_files:
+ * @self: an #LcConfig
+ *
+ * Retrieves the "identity_files" sequence from the "agent" section
+ * and converts it to a %NULL-terminated string array.
+ *
+ * Returns: (transfer none) (nullable): a %NULL-terminated string array
+ */
+GStrv
+lc_config_get_identity_files(LcConfig *self)
+{
+    YamlMapping  *agent;
+    YamlSequence *seq;
+    guint         len;
+    guint         i;
+
+    g_return_val_if_fail(LC_IS_CONFIG(self), NULL);
+    if (self->root == NULL)
+        return NULL;
+
+    /* return cached value */
+    if (self->identity_files != NULL)
+        return self->identity_files;
+
+    agent = yaml_mapping_get_mapping_member(self->root, "agent");
+    if (agent == NULL)
+        return NULL;
+
+    seq = yaml_mapping_get_sequence_member(agent, "identity_files");
+    if (seq == NULL)
+        return NULL;
+
+    len = yaml_sequence_get_length(seq);
+    self->identity_files = g_new0(gchar *, len + 1);
+
+    for (i = 0; i < len; i++) {
+        YamlNode    *node;
+        const gchar *val;
+
+        node = yaml_sequence_get_element(seq, i);
+        val  = yaml_node_get_string(node);
+        self->identity_files[i] = g_strdup(val);
+    }
+    self->identity_files[len] = NULL;
+
+    return self->identity_files;
+}
+
+/* ---- AI section ---- */
+
+/**
+ * lc_config_get_ai_model:
+ * @self: an #LcConfig
+ *
+ * Drills into the "ai" mapping to retrieve the "model" key.
+ *
+ * Returns: (transfer none) (nullable): the model string
+ */
+const gchar *
+lc_config_get_ai_model(LcConfig *self)
+{
+    YamlMapping *ai;
+
+    g_return_val_if_fail(LC_IS_CONFIG(self), NULL);
+    if (self->root == NULL)
+        return NULL;
+
+    ai = yaml_mapping_get_mapping_member(self->root, "ai");
+    if (ai == NULL)
+        return NULL;
+
+    return yaml_mapping_get_string_member(ai, "model");
+}
+
+/* ---- Session section ---- */
+
+/**
+ * lc_config_get_max_sessions:
+ * @self: an #LcConfig
+ *
+ * Retrieves the "max_sessions" integer from the "session" section.
+ * Defaults to 10 if not present.
+ *
+ * Returns: the maximum session count
+ */
+gint
+lc_config_get_max_sessions(LcConfig *self)
+{
+    YamlMapping *session;
+    gint         val;
+
+    g_return_val_if_fail(LC_IS_CONFIG(self), 10);
+    if (self->root == NULL)
+        return 10;
+
+    session = yaml_mapping_get_mapping_member(self->root, "session");
+    if (session == NULL)
+        return 10;
+
+    val = (gint)yaml_mapping_get_int_member(session, "max_sessions");
+    return (val > 0) ? val : 10;
+}
+
+/**
+ * lc_config_get_session_timeout_minutes:
+ * @self: an #LcConfig
+ *
+ * Retrieves the "timeout_minutes" integer from the "session" section.
+ * Defaults to 30 if not present.
+ *
+ * Returns: the timeout in minutes
+ */
+gint
+lc_config_get_session_timeout_minutes(LcConfig *self)
+{
+    YamlMapping *session;
+    gint         val;
+
+    g_return_val_if_fail(LC_IS_CONFIG(self), 30);
+    if (self->root == NULL)
+        return 30;
+
+    session = yaml_mapping_get_mapping_member(self->root, "session");
+    if (session == NULL)
+        return 30;
+
+    val = (gint)yaml_mapping_get_int_member(session, "timeout_minutes");
+    return (val > 0) ? val : 30;
+}
+
+/**
+ * lc_config_get_session_persist_dir:
+ * @self: an #LcConfig
+ *
+ * Retrieves the "persist_dir" string from the "session" section,
+ * expanding a leading tilde to the home directory.
+ *
+ * Returns: (transfer none) (nullable): the persistence directory path
+ */
+const gchar *
+lc_config_get_session_persist_dir(LcConfig *self)
+{
+    YamlMapping *session;
+    const gchar *raw;
+
+    g_return_val_if_fail(LC_IS_CONFIG(self), NULL);
+    if (self->root == NULL)
+        return NULL;
+
+    if (self->session_persist_dir != NULL)
+        return self->session_persist_dir;
+
+    session = yaml_mapping_get_mapping_member(self->root, "session");
+    if (session == NULL)
+        return NULL;
+
+    raw = yaml_mapping_get_string_member(session, "persist_dir");
+    if (raw == NULL)
+        return NULL;
+
+    self->session_persist_dir = expand_tilde(raw);
+    return self->session_persist_dir;
+}
+
+/* ---- Channel section ---- */
+
+/**
+ * get_channel_mapping:
+ * @self: an #LcConfig
+ * @channel_id: identifier of the channel (e.g. "matrix", "local")
+ *
+ * Helper that navigates root -> "channels" -> @channel_id to
+ * retrieve the per-channel mapping.
+ *
+ * Returns: (transfer none) (nullable): the channel's YamlMapping
+ */
+static YamlMapping *
+get_channel_mapping(
+    LcConfig    *self,
+    const gchar *channel_id
+){
+    YamlMapping *channels;
+
+    if (self->root == NULL)
+        return NULL;
+
+    channels = yaml_mapping_get_mapping_member(self->root, "channels");
+    if (channels == NULL)
+        return NULL;
+
+    return yaml_mapping_get_mapping_member(channels, channel_id);
+}
+
+/**
+ * lc_config_get_channel_enabled:
+ * @self: an #LcConfig
+ * @channel_id: identifier of the channel
+ *
+ * Checks whether the specified channel has "enabled: true" in the
+ * configuration. A missing channel or missing key returns %FALSE.
+ *
+ * Returns: %TRUE if the channel is enabled
+ */
+gboolean
+lc_config_get_channel_enabled(
+    LcConfig    *self,
+    const gchar *channel_id
+){
+    YamlMapping *ch;
+    const gchar *val;
+
+    g_return_val_if_fail(LC_IS_CONFIG(self), FALSE);
+    g_return_val_if_fail(channel_id != NULL, FALSE);
+
+    ch = get_channel_mapping(self, channel_id);
+    if (ch == NULL)
+        return FALSE;
+
+    val = yaml_mapping_get_string_member(ch, "enabled");
+    if (val == NULL)
+        return FALSE;
+
+    return g_ascii_strcasecmp(val, "true") == 0;
+}
+
+/**
+ * lc_config_get_channel_string:
+ * @self: an #LcConfig
+ * @channel_id: identifier of the channel
+ * @key: the configuration key to look up
+ *
+ * Retrieves a string value from a channel's configuration section.
+ *
+ * Returns: (transfer none) (nullable): the string value
+ */
+const gchar *
+lc_config_get_channel_string(
+    LcConfig    *self,
+    const gchar *channel_id,
+    const gchar *key
+){
+    YamlMapping *ch;
+
+    g_return_val_if_fail(LC_IS_CONFIG(self), NULL);
+    g_return_val_if_fail(channel_id != NULL, NULL);
+    g_return_val_if_fail(key != NULL, NULL);
+
+    ch = get_channel_mapping(self, channel_id);
+    if (ch == NULL)
+        return NULL;
+
+    return yaml_mapping_get_string_member(ch, key);
+}
+
+/**
+ * lc_config_get_channel_string_list:
+ * @self: an #LcConfig
+ * @channel_id: identifier of the channel
+ * @key: the configuration key to look up
+ *
+ * Retrieves a sequence value from a channel's configuration and
+ * converts it to a %NULL-terminated string array. The result is
+ * cached internally.
+ *
+ * Returns: (transfer none) (nullable): a %NULL-terminated string array
+ */
+GStrv
+lc_config_get_channel_string_list(
+    LcConfig    *self,
+    const gchar *channel_id,
+    const gchar *key
+){
+    YamlMapping  *ch;
+    YamlSequence *seq;
+    guint         len;
+    guint         i;
+    GStrv         result;
+    g_autofree gchar *cache_key = NULL;
+
+    g_return_val_if_fail(LC_IS_CONFIG(self), NULL);
+    g_return_val_if_fail(channel_id != NULL, NULL);
+    g_return_val_if_fail(key != NULL, NULL);
+
+    /* build a composite cache key "channel_id::key" */
+    cache_key = g_strdup_printf("%s::%s", channel_id, key);
+
+    /* check cache first */
+    result = (GStrv)g_hash_table_lookup(self->channel_string_list_cache,
+                                        cache_key);
+    if (result != NULL)
+        return result;
+
+    ch = get_channel_mapping(self, channel_id);
+    if (ch == NULL)
+        return NULL;
+
+    seq = yaml_mapping_get_sequence_member(ch, key);
+    if (seq == NULL)
+        return NULL;
+
+    len    = yaml_sequence_get_length(seq);
+    result = g_new0(gchar *, len + 1);
+
+    for (i = 0; i < len; i++) {
+        YamlNode    *node;
+        const gchar *val;
+
+        node = yaml_sequence_get_element(seq, i);
+        val  = yaml_node_get_string(node);
+        result[i] = g_strdup(val);
+    }
+    result[len] = NULL;
+
+    /* transfer ownership of result into the cache */
+    g_hash_table_insert(self->channel_string_list_cache,
+                        g_strdup(cache_key), result);
+
+    return result;
+}
+
+/**
+ * lc_config_get_channel_boolean:
+ * @self: an #LcConfig
+ * @channel_id: identifier of the channel
+ * @key: the configuration key to look up
+ * @default_val: value to return if the key is not set
+ *
+ * Retrieves a boolean value from a channel's configuration section.
+ * Interprets "true"/"yes"/"1" as %TRUE (case-insensitive).
+ *
+ * Returns: the boolean value, or @default_val if not set
+ */
+gboolean
+lc_config_get_channel_boolean(
+    LcConfig    *self,
+    const gchar *channel_id,
+    const gchar *key,
+    gboolean     default_val
+){
+    YamlMapping *ch;
+    const gchar *val;
+
+    g_return_val_if_fail(LC_IS_CONFIG(self), default_val);
+    g_return_val_if_fail(channel_id != NULL, default_val);
+    g_return_val_if_fail(key != NULL, default_val);
+
+    ch = get_channel_mapping(self, channel_id);
+    if (ch == NULL)
+        return default_val;
+
+    val = yaml_mapping_get_string_member(ch, key);
+    if (val == NULL)
+        return default_val;
+
+    if (g_ascii_strcasecmp(val, "true") == 0 ||
+        g_ascii_strcasecmp(val, "yes") == 0  ||
+        g_str_equal(val, "1"))
+    {
+        return TRUE;
+    }
+
+    if (g_ascii_strcasecmp(val, "false") == 0 ||
+        g_ascii_strcasecmp(val, "no") == 0    ||
+        g_str_equal(val, "0"))
+    {
+        return FALSE;
+    }
+
+    return default_val;
+}
+
+/* ---- Cron section ---- */
+
+/**
+ * lc_config_get_cron_jobs:
+ * @self: an #LcConfig
+ *
+ * Parses the "cron" sequence from the configuration and builds a
+ * #GPtrArray of #LcCronJob objects. Each entry in the YAML sequence
+ * is a mapping with keys: name, interval_seconds, payload_kind,
+ * command (for shell) or prompt (for ai_prompt), and enabled.
+ *
+ * Returns: (transfer none) (element-type LcCronJob) (nullable): the
+ *   array of cron jobs, or %NULL if none are configured
+ */
+GPtrArray *
+lc_config_get_cron_jobs(LcConfig *self)
+{
+    YamlSequence *seq;
+    guint         len;
+    guint         i;
+
+    g_return_val_if_fail(LC_IS_CONFIG(self), NULL);
+    if (self->root == NULL)
+        return NULL;
+
+    /* return cached value */
+    if (self->cron_jobs != NULL)
+        return self->cron_jobs;
+
+    seq = yaml_mapping_get_sequence_member(self->root, "cron");
+    if (seq == NULL)
+        return NULL;
+
+    len = yaml_sequence_get_length(seq);
+    self->cron_jobs = g_ptr_array_new_with_free_func(
+        (GDestroyNotify)lc_cron_job_free
+    );
+
+    for (i = 0; i < len; i++) {
+        YamlNode          *node;
+        YamlMapping       *entry;
+        const gchar       *name;
+        gint64             interval;
+        const gchar       *kind_str;
+        LcCronPayloadKind  kind;
+        const gchar       *payload;
+        const gchar       *enabled_str;
+        gboolean           enabled;
+        LcCronJob         *job;
+
+        node = yaml_sequence_get_element(seq, i);
+        if (yaml_node_get_node_type(node) != YAML_NODE_MAPPING)
+            continue;
+
+        entry = yaml_node_get_mapping(node);
+
+        name = yaml_mapping_get_string_member(entry, "name");
+        if (name == NULL)
+            continue;
+
+        interval = yaml_mapping_get_int_member(entry, "interval_seconds");
+        if (interval <= 0)
+            continue;
+
+        kind_str = yaml_mapping_get_string_member(entry, "payload_kind");
+        kind     = parse_payload_kind(kind_str);
+
+        /* pick the right payload key based on kind */
+        if (kind == LC_CRON_PAYLOAD_AI_PROMPT)
+            payload = yaml_mapping_get_string_member(entry, "prompt");
+        else
+            payload = yaml_mapping_get_string_member(entry, "command");
+
+        if (payload == NULL)
+            continue;
+
+        /* "enabled" defaults to TRUE if not specified */
+        enabled_str = yaml_mapping_get_string_member(entry, "enabled");
+        if (enabled_str != NULL)
+            enabled = (g_ascii_strcasecmp(enabled_str, "true") == 0 ||
+                       g_ascii_strcasecmp(enabled_str, "yes") == 0  ||
+                       g_str_equal(enabled_str, "1"));
+        else
+            enabled = TRUE;
+
+        job = lc_cron_job_new(name, (guint)interval, kind, payload, enabled);
+        g_ptr_array_add(self->cron_jobs, job);
+    }
+
+    return self->cron_jobs;
+}

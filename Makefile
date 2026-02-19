@@ -1,0 +1,201 @@
+# Makefile - Main build file for libreclaw
+#
+# Copyright (C) 2026
+# SPDX-License-Identifier: AGPL-3.0-or-later
+#
+# Usage:
+#   make                 - Build library and CLI binary
+#   make DEBUG=1         - Debug build
+#   make test            - Run tests
+#   make install         - Install to PREFIX
+#   make help            - Show all targets
+
+include config.mk
+
+# Public headers (to be installed)
+PUBLIC_HEADERS = \
+	$(SRCDIR)/libreclaw.h \
+	$(SRCDIR)/lc-types.h \
+	$(SRCDIR)/lc-enums.h \
+	$(SRCDIR)/lc-error.h \
+	$(SRCDIR)/core/lc-app.h \
+	$(SRCDIR)/core/lc-router.h \
+	$(SRCDIR)/core/lc-message.h \
+	$(SRCDIR)/channel/lc-channel.h \
+	$(SRCDIR)/channel/lc-channel-manager.h \
+	$(SRCDIR)/channel/lc-channel-info.h \
+	$(SRCDIR)/channel/lc-matrix-channel.h \
+	$(SRCDIR)/channel/lc-local-channel.h \
+	$(SRCDIR)/session/lc-session.h \
+	$(SRCDIR)/session/lc-session-key.h \
+	$(SRCDIR)/session/lc-session-manager.h \
+	$(SRCDIR)/config/lc-config.h \
+	$(SRCDIR)/cron/lc-cron-scheduler.h \
+	$(SRCDIR)/cron/lc-cron-job.h \
+	$(SRCDIR)/agent/lc-agent-context.h
+
+# Library source files
+LIB_SOURCES = \
+	$(SRCDIR)/lc-enums.c \
+	$(SRCDIR)/lc-error.c \
+	$(SRCDIR)/core/lc-message.c \
+	$(SRCDIR)/core/lc-router.c \
+	$(SRCDIR)/core/lc-app.c \
+	$(SRCDIR)/channel/lc-channel.c \
+	$(SRCDIR)/channel/lc-channel-manager.c \
+	$(SRCDIR)/channel/lc-channel-info.c \
+	$(SRCDIR)/channel/lc-matrix-channel.c \
+	$(SRCDIR)/channel/lc-local-channel.c \
+	$(SRCDIR)/session/lc-session.c \
+	$(SRCDIR)/session/lc-session-key.c \
+	$(SRCDIR)/session/lc-session-manager.c \
+	$(SRCDIR)/config/lc-config.c \
+	$(SRCDIR)/cron/lc-cron-scheduler.c \
+	$(SRCDIR)/cron/lc-cron-job.c \
+	$(SRCDIR)/agent/lc-agent-context.c
+
+# Object files
+LIB_OBJECTS = $(patsubst $(SRCDIR)/%.c,$(OBJDIR)/%.o,$(LIB_SOURCES))
+
+# Test files
+TEST_SOURCES = $(wildcard $(TESTDIR)/test-*.c)
+TEST_BINARIES = $(patsubst $(TESTDIR)/%.c,$(BUILDDIR)/tests/%,$(TEST_SOURCES))
+
+# Include common rules
+include rules.mk
+
+# Build bundled dependencies
+$(AI_GLIB_STATIC):
+	@echo "Building ai-glib..."
+	$(MAKE) -C $(AI_GLIB_DIR) static
+
+$(YAML_GLIB_STATIC):
+	@echo "Building yaml-glib..."
+	@mkdir -p $(YAML_GLIB_DIR)/build
+	$(MAKE) -C $(YAML_GLIB_DIR) lib-static
+
+# Default target
+.PHONY: all
+all: $(BUILDDIR)/lc-version.h shared static binary $(PROJECT_NAME)-1.0.pc
+
+# Generate lc-version.h from template
+$(BUILDDIR)/lc-version.h: $(SRCDIR)/lc-version.h.in | $(BUILDDIR)
+	@echo "Generating lc-version.h..."
+	@sed -e 's/@VERSION_MAJOR@/$(VERSION_MAJOR)/g' \
+	     -e 's/@VERSION_MINOR@/$(VERSION_MINOR)/g' \
+	     -e 's/@VERSION_MICRO@/$(VERSION_MICRO)/g' \
+	     $< > $@
+
+# Shared library
+.PHONY: shared
+shared: $(LIB_SHARED)
+
+$(LIB_SHARED): $(LIB_OBJECTS) | $(BUILDDIR)
+	@echo "Linking shared library..."
+	$(CC) -shared -Wl,-soname,$(LIB_SONAME) -o $@ $(LIB_OBJECTS) $(LDFLAGS)
+	@cd $(BUILDDIR) && ln -sf $(notdir $(LIB_SHARED)) $(LIB_SONAME) 2>/dev/null || true
+	@cd $(BUILDDIR) && ln -sf $(LIB_SONAME) $(LIB_NAME).so 2>/dev/null || true
+
+# Static library
+.PHONY: static
+static: $(LIB_STATIC)
+
+$(LIB_STATIC): $(LIB_OBJECTS) | $(BUILDDIR)
+	@echo "Creating static library..."
+	$(AR) rcs $@ $(LIB_OBJECTS)
+
+# CLI binary
+.PHONY: binary
+binary: $(BIN_TARGET)
+
+$(BIN_TARGET): clients/cli/main.c $(LIB_STATIC) | $(BUILDDIR)
+	@echo "Building CLI binary..."
+	$(CC) $(CFLAGS) -I$(SRCDIR) $< -o $@ $(LIB_STATIC) $(LDFLAGS)
+
+# Ensure lc-version.h and deps exist before compiling
+$(LIB_OBJECTS): $(BUILDDIR)/lc-version.h $(AI_GLIB_STATIC) $(YAML_GLIB_STATIC)
+
+# pkg-config file
+$(PROJECT_NAME)-1.0.pc: $(PROJECT_NAME)-1.0.pc.in
+	@echo "Generating pkg-config file..."
+	@sed -e 's|@PREFIX@|$(PREFIX)|g' \
+	     -e 's|@LIBDIR@|$(LIBDIR)|g' \
+	     -e 's|@INCLUDEDIR@|$(INCLUDEDIR)|g' \
+	     -e 's|@VERSION@|$(VERSION)|g' \
+	     $< > $@
+
+# Tests
+.PHONY: test
+test: $(TEST_BINARIES)
+	@echo "Running tests..."
+	@for test in $(TEST_BINARIES); do \
+		echo "Running $$test..."; \
+		$$test || exit 1; \
+	done
+	@echo "All tests passed!"
+
+.PHONY: test-verbose
+test-verbose: $(TEST_BINARIES)
+	@echo "Running tests (verbose)..."
+	@for test in $(TEST_BINARIES); do \
+		echo "Running $$test..."; \
+		G_TEST_VERBOSE=1 $$test || exit 1; \
+	done
+	@echo "All tests passed!"
+
+# Installation
+.PHONY: install
+install: all
+	@echo "Installing to $(PREFIX)..."
+	install -d $(DESTDIR)$(LIBDIR)
+	install -d $(DESTDIR)$(INCLUDEDIR)/$(PROJECT_NAME)-1.0
+	install -d $(DESTDIR)$(INCLUDEDIR)/$(PROJECT_NAME)-1.0/core
+	install -d $(DESTDIR)$(INCLUDEDIR)/$(PROJECT_NAME)-1.0/channel
+	install -d $(DESTDIR)$(INCLUDEDIR)/$(PROJECT_NAME)-1.0/session
+	install -d $(DESTDIR)$(INCLUDEDIR)/$(PROJECT_NAME)-1.0/config
+	install -d $(DESTDIR)$(INCLUDEDIR)/$(PROJECT_NAME)-1.0/cron
+	install -d $(DESTDIR)$(INCLUDEDIR)/$(PROJECT_NAME)-1.0/agent
+	install -d $(DESTDIR)$(PKGCONFIGDIR)
+	install -d $(DESTDIR)$(PREFIX)/bin
+	install -m 644 $(LIB_SHARED) $(DESTDIR)$(LIBDIR)/
+	install -m 644 $(LIB_STATIC) $(DESTDIR)$(LIBDIR)/
+	cd $(DESTDIR)$(LIBDIR) && ln -sf $(notdir $(LIB_SHARED)) $(LIB_SONAME)
+	cd $(DESTDIR)$(LIBDIR) && ln -sf $(LIB_SONAME) $(LIB_NAME).so
+	install -m 755 $(BIN_TARGET) $(DESTDIR)$(PREFIX)/bin/
+	install -m 644 $(SRCDIR)/libreclaw.h $(DESTDIR)$(INCLUDEDIR)/$(PROJECT_NAME)-1.0/
+	install -m 644 $(SRCDIR)/lc-types.h $(DESTDIR)$(INCLUDEDIR)/$(PROJECT_NAME)-1.0/
+	install -m 644 $(BUILDDIR)/lc-version.h $(DESTDIR)$(INCLUDEDIR)/$(PROJECT_NAME)-1.0/
+	install -m 644 $(SRCDIR)/lc-enums.h $(DESTDIR)$(INCLUDEDIR)/$(PROJECT_NAME)-1.0/
+	install -m 644 $(SRCDIR)/lc-error.h $(DESTDIR)$(INCLUDEDIR)/$(PROJECT_NAME)-1.0/
+	install -m 644 $(SRCDIR)/core/*.h $(DESTDIR)$(INCLUDEDIR)/$(PROJECT_NAME)-1.0/core/
+	install -m 644 $(SRCDIR)/channel/*.h $(DESTDIR)$(INCLUDEDIR)/$(PROJECT_NAME)-1.0/channel/
+	install -m 644 $(SRCDIR)/session/*.h $(DESTDIR)$(INCLUDEDIR)/$(PROJECT_NAME)-1.0/session/
+	install -m 644 $(SRCDIR)/config/*.h $(DESTDIR)$(INCLUDEDIR)/$(PROJECT_NAME)-1.0/config/
+	install -m 644 $(SRCDIR)/cron/*.h $(DESTDIR)$(INCLUDEDIR)/$(PROJECT_NAME)-1.0/cron/
+	install -m 644 $(SRCDIR)/agent/*.h $(DESTDIR)$(INCLUDEDIR)/$(PROJECT_NAME)-1.0/agent/
+	install -m 644 $(PROJECT_NAME)-1.0.pc $(DESTDIR)$(PKGCONFIGDIR)/
+	@echo "Installation complete!"
+
+.PHONY: uninstall
+uninstall:
+	@echo "Uninstalling from $(PREFIX)..."
+	rm -f $(DESTDIR)$(LIBDIR)/$(LIB_NAME).so*
+	rm -f $(DESTDIR)$(LIBDIR)/$(LIB_NAME).a
+	rm -rf $(DESTDIR)$(INCLUDEDIR)/$(PROJECT_NAME)-1.0
+	rm -f $(DESTDIR)$(PKGCONFIGDIR)/$(PROJECT_NAME)-1.0.pc
+	rm -f $(DESTDIR)$(PREFIX)/bin/$(BIN_NAME)
+	@echo "Uninstallation complete!"
+
+# Print variables (for debugging)
+.PHONY: vars
+vars:
+	@echo "PROJECT_NAME  = $(PROJECT_NAME)"
+	@echo "VERSION       = $(VERSION)"
+	@echo "CC            = $(CC)"
+	@echo "CFLAGS        = $(CFLAGS)"
+	@echo "LDFLAGS       = $(LDFLAGS)"
+	@echo "PREFIX        = $(PREFIX)"
+	@echo "LIB_SOURCES   = $(LIB_SOURCES)"
+	@echo "LIB_OBJECTS   = $(LIB_OBJECTS)"
+	@echo "TEST_SOURCES  = $(TEST_SOURCES)"
+	@echo "TEST_BINARIES = $(TEST_BINARIES)"

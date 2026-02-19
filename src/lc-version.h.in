@@ -1,0 +1,20 @@
+/*
+ * lc-version.h - LibreClaw version information
+ *
+ * Copyright (C) 2026
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ *
+ * This file is part of libreclaw.
+ */
+
+#pragma once
+
+#define LC_VERSION_MAJOR @VERSION_MAJOR@
+#define LC_VERSION_MINOR @VERSION_MINOR@
+#define LC_VERSION_MICRO @VERSION_MICRO@
+
+#define LC_CHECK_VERSION(major, minor, micro) \
+    (LC_VERSION_MAJOR > (major) || \
+     (LC_VERSION_MAJOR == (major) && LC_VERSION_MINOR > (minor)) || \
+     (LC_VERSION_MAJOR == (major) && LC_VERSION_MINOR == (minor) && \
+      LC_VERSION_MICRO >= (micro)))

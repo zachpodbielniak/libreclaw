@@ -1,0 +1,1059 @@
+/*
+ * lc-matrix-channel.c - Matrix messaging channel via libsoup
+ *
+ * Copyright (C) 2026
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ *
+ * This file is part of libreclaw.
+ */
+
+#include "libreclaw.h"
+
+#include <libsoup/soup.h>
+#include <json-glib/json-glib.h>
+
+#define INITIAL_RECONNECT_DELAY_MS (1000)
+#define MAX_RECONNECT_DELAY_MS     (60000)
+#define SYNC_TIMEOUT_MS            (30000)
+
+static void lc_matrix_channel_iface_init(LcChannelInterface *iface);
+
+struct _LcMatrixChannel
+{
+    GObject         parent_instance;
+
+    /* Configuration */
+    gchar          *homeserver;
+    gchar          *user_id;
+    gchar          *access_token;
+    gchar          *access_token_file;
+    gboolean        require_mention;
+    GStrv           rooms;
+
+    /* Runtime state */
+    SoupSession    *soup;
+    gchar          *since_token;
+    LcChannelState  state;
+    guint           reconnect_timer_id;
+    gint            reconnect_delay_ms;
+
+    /* Cancellable for the sync loop so we can stop it on disconnect */
+    GCancellable   *sync_cancellable;
+};
+
+G_DEFINE_FINAL_TYPE_WITH_CODE(
+    LcMatrixChannel, lc_matrix_channel, G_TYPE_OBJECT,
+    G_IMPLEMENT_INTERFACE(LC_TYPE_CHANNEL, lc_matrix_channel_iface_init))
+
+/* ========================================================================= */
+/* Forward declarations                                                      */
+/* ========================================================================= */
+
+static void start_sync(LcMatrixChannel *self);
+
+/* ========================================================================= */
+/* Helpers                                                                   */
+/* ========================================================================= */
+
+/**
+ * add_auth_headers:
+ * @self: the matrix channel
+ * @msg: the soup message to add headers to
+ *
+ * Adds the Authorization and User-Agent headers required by the
+ * Matrix client-server API.
+ */
+static void
+add_auth_headers(
+    LcMatrixChannel *self,
+    SoupMessage     *msg
+){
+    SoupMessageHeaders *headers;
+    g_autofree gchar *auth_value = NULL;
+
+    headers = soup_message_get_request_headers(msg);
+    auth_value = g_strdup_printf("Bearer %s", self->access_token);
+    soup_message_headers_replace(headers, "Authorization", auth_value);
+    soup_message_headers_replace(headers, "User-Agent", "LibreClaw/1.0");
+}
+
+/**
+ * is_room_monitored:
+ * @self: the matrix channel
+ * @room_id: the room ID to check
+ *
+ * Returns %TRUE if the room is in the configured rooms list, or if
+ * no rooms list is configured (meaning all rooms are monitored).
+ *
+ * Returns: %TRUE if messages from this room should be processed
+ */
+static gboolean
+is_room_monitored(
+    LcMatrixChannel *self,
+    const gchar     *room_id
+){
+    guint i;
+
+    /* No filter set -- monitor all rooms */
+    if (self->rooms == NULL || self->rooms[0] == NULL)
+        return TRUE;
+
+    for (i = 0; self->rooms[i] != NULL; i++) {
+        if (g_strcmp0(self->rooms[i], room_id) == 0)
+            return TRUE;
+    }
+
+    return FALSE;
+}
+
+/**
+ * body_contains_mention:
+ * @self: the matrix channel
+ * @body: the message body text
+ *
+ * Checks whether the message body contains a mention of the bot.
+ * Looks for the user_id (e.g. "@clawdbot:matrix.mcgoaty.com") or
+ * the local part without the leading '@' (e.g. "clawdbot").
+ *
+ * Returns: %TRUE if the body mentions the bot
+ */
+static gboolean
+body_contains_mention(
+    LcMatrixChannel *self,
+    const gchar     *body
+){
+    const gchar *local_part;
+
+    if (body == NULL)
+        return FALSE;
+
+    /* Check for full user_id */
+    if (strstr(body, self->user_id) != NULL)
+        return TRUE;
+
+    /* Check for the local part (strip leading '@' up to ':') */
+    local_part = self->user_id;
+    if (local_part != NULL && local_part[0] == '@')
+        local_part++;
+
+    /* Find the colon separator and check just the localpart */
+    {
+        const gchar *colon = strchr(local_part, ':');
+        if (colon != NULL) {
+            g_autofree gchar *name = g_strndup(local_part,
+                                                (gsize)(colon - local_part));
+            if (strstr(body, name) != NULL)
+                return TRUE;
+        }
+    }
+
+    return FALSE;
+}
+
+/**
+ * read_access_token_from_file:
+ * @path: the file path to read
+ * @error: return location for a #GError
+ *
+ * Reads a JSON file at @path and extracts the "accessToken" field.
+ * The file is expected to contain a JSON object with at least the
+ * "accessToken" key.
+ *
+ * Returns: (transfer full) (nullable): the access token string, or
+ *   %NULL on error
+ */
+static gchar *
+read_access_token_from_file(
+    const gchar  *path,
+    GError      **error
+){
+    g_autofree gchar *contents = NULL;
+    gsize length;
+    g_autoptr(JsonParser) parser = NULL;
+    JsonNode *root;
+    JsonObject *obj;
+    const gchar *token;
+
+    if (!g_file_get_contents(path, &contents, &length, error))
+        return NULL;
+
+    parser = json_parser_new();
+    if (!json_parser_load_from_data(parser, contents, (gssize)length, error))
+        return NULL;
+
+    root = json_parser_get_root(parser);
+    if (root == NULL || !JSON_NODE_HOLDS_OBJECT(root)) {
+        g_set_error(error, LC_ERROR, LC_ERROR_CHANNEL_AUTH,
+                    "Access token file does not contain a JSON object");
+        return NULL;
+    }
+
+    obj = json_node_get_object(root);
+    if (!json_object_has_member(obj, "accessToken")) {
+        g_set_error(error, LC_ERROR, LC_ERROR_CHANNEL_AUTH,
+                    "Access token file missing 'accessToken' field");
+        return NULL;
+    }
+
+    token = json_object_get_string_member(obj, "accessToken");
+    return g_strdup(token);
+}
+
+/* ========================================================================= */
+/* Sync response processing                                                  */
+/* ========================================================================= */
+
+/**
+ * process_timeline_events:
+ * @self: the matrix channel
+ * @room_id: the room from which the events originated
+ * @events: a JSON array of timeline events
+ *
+ * Iterates over Matrix timeline events, filters for m.room.message
+ * events not sent by the bot itself, and emits "message-received"
+ * for each qualifying message.
+ */
+static void
+process_timeline_events(
+    LcMatrixChannel *self,
+    const gchar     *room_id,
+    JsonArray       *events
+){
+    guint i;
+    guint len;
+
+    len = json_array_get_length(events);
+
+    for (i = 0; i < len; i++) {
+        JsonObject *event;
+        const gchar *type;
+        const gchar *sender;
+        JsonObject *content;
+        const gchar *body;
+        const gchar *sender_name;
+        LcInboundMessage *msg;
+
+        event = json_array_get_object_element(events, i);
+        if (event == NULL)
+            continue;
+
+        type = json_object_get_string_member(event, "type");
+        if (g_strcmp0(type, "m.room.message") != 0)
+            continue;
+
+        sender = json_object_get_string_member(event, "sender");
+        if (sender == NULL)
+            continue;
+
+        /* Skip our own messages */
+        if (g_strcmp0(sender, self->user_id) == 0)
+            continue;
+
+        content = json_object_get_object_member(event, "content");
+        if (content == NULL)
+            continue;
+
+        body = json_object_get_string_member(content, "body");
+        if (body == NULL)
+            continue;
+
+        /* If require_mention is set, skip messages that don't mention us */
+        if (self->require_mention && !body_contains_mention(self, body))
+            continue;
+
+        /* Extract sender display name from unsigned.sender if available */
+        sender_name = sender;
+
+        msg = lc_inbound_message_new(
+            "matrix",     /* channel_id */
+            sender,       /* sender_id */
+            sender_name,  /* sender_name */
+            room_id,      /* room_id */
+            NULL,         /* thread_id */
+            body,         /* body */
+            0             /* timestamp -- use current time */
+        );
+
+        g_signal_emit_by_name(LC_CHANNEL(self), "message-received", msg);
+        lc_inbound_message_free(msg);
+    }
+}
+
+/**
+ * process_sync_response:
+ * @self: the matrix channel
+ * @root: the root JSON object of the /sync response
+ *
+ * Parses the /sync response, extracts the next_batch token and
+ * processes timeline events from all joined rooms.
+ */
+static void
+process_sync_response(
+    LcMatrixChannel *self,
+    JsonObject      *root
+){
+    const gchar *next_batch;
+    JsonObject *rooms_obj;
+    JsonObject *join_obj;
+    GList *room_ids;
+    GList *iter;
+
+    /* Store the pagination token */
+    next_batch = json_object_get_string_member(root, "next_batch");
+    if (next_batch != NULL) {
+        g_free(self->since_token);
+        self->since_token = g_strdup(next_batch);
+    }
+
+    /* Transition from CONNECTING to CONNECTED on first successful sync */
+    if (self->state == LC_CHANNEL_STATE_CONNECTING ||
+        self->state == LC_CHANNEL_STATE_RECONNECTING) {
+        self->state = LC_CHANNEL_STATE_CONNECTED;
+        g_signal_emit_by_name(LC_CHANNEL(self), "connection-changed", TRUE);
+    }
+
+    /* Parse rooms.join */
+    if (!json_object_has_member(root, "rooms"))
+        return;
+
+    rooms_obj = json_object_get_object_member(root, "rooms");
+    if (rooms_obj == NULL || !json_object_has_member(rooms_obj, "join"))
+        return;
+
+    join_obj = json_object_get_object_member(rooms_obj, "join");
+    if (join_obj == NULL)
+        return;
+
+    room_ids = json_object_get_members(join_obj);
+
+    for (iter = room_ids; iter != NULL; iter = iter->next) {
+        const gchar *room_id = (const gchar *)iter->data;
+        JsonObject *room_data;
+        JsonObject *timeline;
+        JsonArray *events;
+
+        /* Skip rooms we're not monitoring */
+        if (!is_room_monitored(self, room_id))
+            continue;
+
+        room_data = json_object_get_object_member(join_obj, room_id);
+        if (room_data == NULL || !json_object_has_member(room_data, "timeline"))
+            continue;
+
+        timeline = json_object_get_object_member(room_data, "timeline");
+        if (timeline == NULL || !json_object_has_member(timeline, "events"))
+            continue;
+
+        events = json_object_get_array_member(timeline, "events");
+        if (events == NULL)
+            continue;
+
+        process_timeline_events(self, room_id, events);
+    }
+
+    g_list_free(room_ids);
+}
+
+/* ========================================================================= */
+/* Sync loop                                                                 */
+/* ========================================================================= */
+
+/**
+ * schedule_reconnect:
+ * @self: the matrix channel
+ *
+ * Schedules a reconnection attempt with exponential backoff. Sets
+ * the state to RECONNECTING and emits "connection-changed" FALSE.
+ */
+static gboolean
+on_reconnect_timer(gpointer user_data)
+{
+    LcMatrixChannel *self = LC_MATRIX_CHANNEL(user_data);
+
+    self->reconnect_timer_id = 0;
+    start_sync(self);
+
+    return G_SOURCE_REMOVE;
+}
+
+static void
+schedule_reconnect(LcMatrixChannel *self)
+{
+    if (self->state != LC_CHANNEL_STATE_RECONNECTING) {
+        self->state = LC_CHANNEL_STATE_RECONNECTING;
+        g_signal_emit_by_name(LC_CHANNEL(self), "connection-changed", FALSE);
+    }
+
+    g_debug("matrix-channel: reconnecting in %d ms", self->reconnect_delay_ms);
+
+    self->reconnect_timer_id = g_timeout_add(
+        (guint)self->reconnect_delay_ms, on_reconnect_timer, self);
+
+    /* Exponential backoff, capped at MAX_RECONNECT_DELAY_MS */
+    self->reconnect_delay_ms *= 2;
+    if (self->reconnect_delay_ms > MAX_RECONNECT_DELAY_MS)
+        self->reconnect_delay_ms = MAX_RECONNECT_DELAY_MS;
+}
+
+/**
+ * on_sync_bytes_read:
+ *
+ * Callback for reading all bytes from the sync response stream.
+ * Parses the JSON and processes the sync data.
+ */
+static void
+on_sync_bytes_read(
+    GObject      *source,
+    GAsyncResult *res,
+    gpointer      user_data
+){
+    LcMatrixChannel *self = LC_MATRIX_CHANNEL(user_data);
+    GError *error = NULL;
+    g_autoptr(GBytes) bytes = NULL;
+    g_autoptr(JsonParser) parser = NULL;
+    JsonNode *root_node;
+    JsonObject *root_obj;
+    const gchar *data;
+    gsize data_len;
+
+    bytes = g_input_stream_read_bytes_finish(G_INPUT_STREAM(source),
+                                              res, &error);
+    if (error != NULL) {
+        if (g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED)) {
+            g_error_free(error);
+            return;
+        }
+        g_warning("matrix-channel: failed to read sync response: %s",
+                  error->message);
+        g_signal_emit_by_name(LC_CHANNEL(self), "error", error);
+        g_error_free(error);
+        schedule_reconnect(self);
+        return;
+    }
+
+    if (bytes == NULL || g_bytes_get_size(bytes) == 0) {
+        g_warning("matrix-channel: empty sync response");
+        schedule_reconnect(self);
+        return;
+    }
+
+    data = (const gchar *)g_bytes_get_data(bytes, &data_len);
+
+    parser = json_parser_new();
+    if (!json_parser_load_from_data(parser, data, (gssize)data_len, &error)) {
+        g_warning("matrix-channel: failed to parse sync JSON: %s",
+                  error->message);
+        g_error_free(error);
+        schedule_reconnect(self);
+        return;
+    }
+
+    root_node = json_parser_get_root(parser);
+    if (root_node == NULL || !JSON_NODE_HOLDS_OBJECT(root_node)) {
+        g_warning("matrix-channel: sync response is not a JSON object");
+        schedule_reconnect(self);
+        return;
+    }
+
+    root_obj = json_node_get_object(root_node);
+
+    /* Check for error responses from the server */
+    if (json_object_has_member(root_obj, "errcode")) {
+        const gchar *errcode = json_object_get_string_member(root_obj, "errcode");
+        const gchar *errmsg = json_object_get_string_member(root_obj, "error");
+        g_warning("matrix-channel: server error: %s: %s",
+                  errcode ? errcode : "unknown",
+                  errmsg ? errmsg : "no message");
+        schedule_reconnect(self);
+        return;
+    }
+
+    process_sync_response(self, root_obj);
+
+    /* Reset reconnect delay on successful sync */
+    self->reconnect_delay_ms = INITIAL_RECONNECT_DELAY_MS;
+
+    /* Chain the next sync request */
+    start_sync(self);
+}
+
+/**
+ * on_sync_response:
+ *
+ * Callback for soup_session_send_async(). Receives the response input
+ * stream and reads all bytes from it.
+ */
+static void
+on_sync_response(
+    GObject      *source,
+    GAsyncResult *res,
+    gpointer      user_data
+){
+    LcMatrixChannel *self = LC_MATRIX_CHANNEL(user_data);
+    GError *error = NULL;
+    g_autoptr(GInputStream) stream = NULL;
+
+    stream = soup_session_send_finish(SOUP_SESSION(source), res, &error);
+
+    if (error != NULL) {
+        if (g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED)) {
+            g_error_free(error);
+            return;
+        }
+        g_warning("matrix-channel: sync request failed: %s", error->message);
+        g_signal_emit_by_name(LC_CHANNEL(self), "error", error);
+        g_error_free(error);
+        schedule_reconnect(self);
+        return;
+    }
+
+    /* Read the entire response body */
+    g_input_stream_read_bytes_async(
+        stream,
+        (gsize)(10 * 1024 * 1024),  /* 10 MiB max */
+        G_PRIORITY_DEFAULT,
+        self->sync_cancellable,
+        on_sync_bytes_read,
+        self);
+}
+
+/**
+ * start_sync:
+ * @self: the matrix channel
+ *
+ * Builds the /sync URL with the current pagination token and sends
+ * a long-poll GET request. The response is handled in on_sync_response().
+ */
+static void
+start_sync(LcMatrixChannel *self)
+{
+    g_autofree gchar *url = NULL;
+    g_autoptr(SoupMessage) msg = NULL;
+
+    /* Don't sync if we've been cancelled / disconnected */
+    if (self->sync_cancellable != NULL &&
+        g_cancellable_is_cancelled(self->sync_cancellable))
+        return;
+
+    /* Build sync URL */
+    if (self->since_token != NULL) {
+        url = g_strdup_printf(
+            "%s/_matrix/client/v3/sync?timeout=%d&since=%s",
+            self->homeserver, SYNC_TIMEOUT_MS, self->since_token);
+    } else {
+        url = g_strdup_printf(
+            "%s/_matrix/client/v3/sync?timeout=%d",
+            self->homeserver, SYNC_TIMEOUT_MS);
+    }
+
+    msg = soup_message_new("GET", url);
+    if (msg == NULL) {
+        g_warning("matrix-channel: failed to create sync request for URL: %s", url);
+        schedule_reconnect(self);
+        return;
+    }
+
+    add_auth_headers(self, msg);
+
+    soup_session_send_async(
+        self->soup, msg,
+        G_PRIORITY_DEFAULT,
+        self->sync_cancellable,
+        on_sync_response,
+        self);
+}
+
+/* ========================================================================= */
+/* LcChannel interface: connect                                              */
+/* ========================================================================= */
+
+static void
+lc_matrix_channel_connect_async(
+    LcChannel          *channel,
+    GCancellable       *cancellable,
+    GAsyncReadyCallback cb,
+    gpointer            data
+){
+    LcMatrixChannel *self = LC_MATRIX_CHANNEL(channel);
+    g_autoptr(GTask) task = NULL;
+
+    (void)cancellable;
+
+    task = g_task_new(self, NULL, cb, data);
+    g_task_set_source_tag(task, lc_matrix_channel_connect_async);
+
+    /* If access_token_file is set, read the token from the file */
+    if (self->access_token_file != NULL) {
+        GError *error = NULL;
+        gchar *token;
+
+        token = read_access_token_from_file(self->access_token_file, &error);
+        if (token == NULL) {
+            g_task_return_error(task, error);
+            return;
+        }
+
+        g_free(self->access_token);
+        self->access_token = token;
+    }
+
+    if (self->access_token == NULL || self->access_token[0] == '\0') {
+        g_task_return_new_error(task, LC_ERROR, LC_ERROR_CHANNEL_AUTH,
+                                "No access token configured for Matrix channel");
+        return;
+    }
+
+    /* Create the HTTP session */
+    self->soup = soup_session_new();
+
+    /* Create a cancellable for the sync loop */
+    self->sync_cancellable = g_cancellable_new();
+
+    self->state = LC_CHANNEL_STATE_CONNECTING;
+    self->reconnect_delay_ms = INITIAL_RECONNECT_DELAY_MS;
+
+    /* Start the initial sync */
+    start_sync(self);
+
+    /* The task completes immediately -- actual connection state is tracked
+     * via the "connection-changed" signal emitted from the sync loop */
+    g_task_return_boolean(task, TRUE);
+}
+
+static gboolean
+lc_matrix_channel_connect_finish(
+    LcChannel    *channel,
+    GAsyncResult *res,
+    GError      **err
+){
+    (void)channel;
+    return g_task_propagate_boolean(G_TASK(res), err);
+}
+
+/* ========================================================================= */
+/* LcChannel interface: disconnect                                           */
+/* ========================================================================= */
+
+static void
+lc_matrix_channel_disconnect_async(
+    LcChannel          *channel,
+    GCancellable       *cancellable,
+    GAsyncReadyCallback cb,
+    gpointer            data
+){
+    LcMatrixChannel *self = LC_MATRIX_CHANNEL(channel);
+    g_autoptr(GTask) task = NULL;
+
+    (void)cancellable;
+
+    task = g_task_new(self, NULL, cb, data);
+    g_task_set_source_tag(task, lc_matrix_channel_disconnect_async);
+
+    /* Cancel any pending sync */
+    if (self->sync_cancellable != NULL) {
+        g_cancellable_cancel(self->sync_cancellable);
+        g_clear_object(&self->sync_cancellable);
+    }
+
+    /* Remove reconnect timer */
+    if (self->reconnect_timer_id != 0) {
+        g_source_remove(self->reconnect_timer_id);
+        self->reconnect_timer_id = 0;
+    }
+
+    /* Tear down the soup session */
+    g_clear_object(&self->soup);
+
+    self->state = LC_CHANNEL_STATE_DISCONNECTED;
+    g_signal_emit_by_name(LC_CHANNEL(self), "connection-changed", FALSE);
+
+    g_task_return_boolean(task, TRUE);
+}
+
+static gboolean
+lc_matrix_channel_disconnect_finish(
+    LcChannel    *channel,
+    GAsyncResult *res,
+    GError      **err
+){
+    (void)channel;
+    return g_task_propagate_boolean(G_TASK(res), err);
+}
+
+/* ========================================================================= */
+/* LcChannel interface: send_message                                         */
+/* ========================================================================= */
+
+static void
+on_send_response(
+    GObject      *source,
+    GAsyncResult *res,
+    gpointer      user_data
+){
+    GTask *task = G_TASK(user_data);
+    GError *error = NULL;
+    g_autoptr(GInputStream) stream = NULL;
+
+    stream = soup_session_send_finish(SOUP_SESSION(source), res, &error);
+
+    if (error != NULL) {
+        g_task_return_error(task, error);
+    } else {
+        g_task_return_boolean(task, TRUE);
+    }
+
+    g_object_unref(task);
+}
+
+static void
+lc_matrix_channel_send_message_async(
+    LcChannel          *channel,
+    LcOutboundMessage  *msg,
+    GCancellable       *cancellable,
+    GAsyncReadyCallback cb,
+    gpointer            data
+){
+    LcMatrixChannel *self = LC_MATRIX_CHANNEL(channel);
+    GTask *task;
+    const gchar *room;
+    const gchar *body;
+    const gchar *html_body;
+    GPtrArray *mentions;
+    g_autofree gchar *txn_id = NULL;
+    g_autofree gchar *encoded_room = NULL;
+    g_autofree gchar *url = NULL;
+    g_autoptr(JsonBuilder) builder = NULL;
+    g_autoptr(JsonGenerator) gen = NULL;
+    g_autoptr(JsonNode) root_node = NULL;
+    g_autofree gchar *json_str = NULL;
+    g_autoptr(SoupMessage) soup_msg = NULL;
+    g_autoptr(GBytes) request_body = NULL;
+
+    (void)cancellable;
+
+    task = g_task_new(self, NULL, cb, data);
+    g_task_set_source_tag(task, lc_matrix_channel_send_message_async);
+
+    if (self->soup == NULL || self->state != LC_CHANNEL_STATE_CONNECTED) {
+        g_task_return_new_error(task, LC_ERROR, LC_ERROR_CHANNEL_SEND,
+                                "Matrix channel is not connected");
+        g_object_unref(task);
+        return;
+    }
+
+    room = lc_outbound_message_get_target_room(msg);
+    body = lc_outbound_message_get_body(msg);
+    html_body = lc_outbound_message_get_html_body(msg);
+    mentions = lc_outbound_message_get_mentions(msg);
+
+    if (room == NULL || body == NULL) {
+        g_task_return_new_error(task, LC_ERROR, LC_ERROR_CHANNEL_SEND,
+                                "Message must have a target room and body");
+        g_object_unref(task);
+        return;
+    }
+
+    /* Generate a unique transaction ID */
+    txn_id = g_uuid_string_random();
+
+    /* URL-encode the room ID (it contains '!' and ':') */
+    encoded_room = g_uri_escape_string(room, NULL, FALSE);
+
+    url = g_strdup_printf(
+        "%s/_matrix/client/v3/rooms/%s/send/m.room.message/%s",
+        self->homeserver, encoded_room, txn_id);
+
+    /* Build the JSON body */
+    builder = json_builder_new();
+    json_builder_begin_object(builder);
+
+    json_builder_set_member_name(builder, "msgtype");
+    json_builder_add_string_value(builder, "m.text");
+
+    json_builder_set_member_name(builder, "body");
+    json_builder_add_string_value(builder, body);
+
+    /* Include HTML body if provided */
+    if (html_body != NULL && html_body[0] != '\0') {
+        json_builder_set_member_name(builder, "format");
+        json_builder_add_string_value(builder, "org.matrix.custom.html");
+
+        json_builder_set_member_name(builder, "formatted_body");
+        json_builder_add_string_value(builder, html_body);
+    }
+
+    /* Include mentions if any */
+    if (mentions != NULL && mentions->len > 0) {
+        guint i;
+
+        json_builder_set_member_name(builder, "m.mentions");
+        json_builder_begin_object(builder);
+        json_builder_set_member_name(builder, "user_ids");
+        json_builder_begin_array(builder);
+
+        for (i = 0; i < mentions->len; i++) {
+            const gchar *mention = (const gchar *)g_ptr_array_index(mentions, i);
+            json_builder_add_string_value(builder, mention);
+        }
+
+        json_builder_end_array(builder);
+        json_builder_end_object(builder);
+    }
+
+    json_builder_end_object(builder);
+
+    /* Serialize to string */
+    root_node = json_builder_get_root(builder);
+    gen = json_generator_new();
+    json_generator_set_root(gen, root_node);
+    json_str = json_generator_to_data(gen, NULL);
+
+    /* Build the HTTP request */
+    soup_msg = soup_message_new("PUT", url);
+    if (soup_msg == NULL) {
+        g_task_return_new_error(task, LC_ERROR, LC_ERROR_CHANNEL_SEND,
+                                "Failed to create HTTP request for URL: %s", url);
+        g_object_unref(task);
+        return;
+    }
+
+    add_auth_headers(self, soup_msg);
+
+    request_body = g_bytes_new(json_str, strlen(json_str));
+    soup_message_set_request_body_from_bytes(
+        soup_msg, "application/json", request_body);
+
+    soup_session_send_async(
+        self->soup, soup_msg,
+        G_PRIORITY_DEFAULT,
+        NULL,
+        on_send_response,
+        task);
+}
+
+static gboolean
+lc_matrix_channel_send_message_finish(
+    LcChannel    *channel,
+    GAsyncResult *res,
+    GError      **err
+){
+    (void)channel;
+    return g_task_propagate_boolean(G_TASK(res), err);
+}
+
+/* ========================================================================= */
+/* LcChannel interface: get_id / get_display_name / is_connected             */
+/* ========================================================================= */
+
+static const gchar *
+lc_matrix_channel_get_id(LcChannel *channel)
+{
+    (void)channel;
+    return "matrix";
+}
+
+static const gchar *
+lc_matrix_channel_get_display_name(LcChannel *channel)
+{
+    (void)channel;
+    return "Matrix";
+}
+
+static gboolean
+lc_matrix_channel_is_connected(LcChannel *channel)
+{
+    LcMatrixChannel *self = LC_MATRIX_CHANNEL(channel);
+
+    return self->state == LC_CHANNEL_STATE_CONNECTED;
+}
+
+/* ========================================================================= */
+/* Interface init                                                            */
+/* ========================================================================= */
+
+static void
+lc_matrix_channel_iface_init(LcChannelInterface *iface)
+{
+    iface->get_id              = lc_matrix_channel_get_id;
+    iface->get_display_name    = lc_matrix_channel_get_display_name;
+    iface->is_connected        = lc_matrix_channel_is_connected;
+    iface->connect_async       = lc_matrix_channel_connect_async;
+    iface->connect_finish      = lc_matrix_channel_connect_finish;
+    iface->disconnect_async    = lc_matrix_channel_disconnect_async;
+    iface->disconnect_finish   = lc_matrix_channel_disconnect_finish;
+    iface->send_message_async  = lc_matrix_channel_send_message_async;
+    iface->send_message_finish = lc_matrix_channel_send_message_finish;
+}
+
+/* ========================================================================= */
+/* GObject lifecycle                                                         */
+/* ========================================================================= */
+
+static void
+lc_matrix_channel_dispose(GObject *object)
+{
+    LcMatrixChannel *self = LC_MATRIX_CHANNEL(object);
+
+    /* Cancel any pending sync */
+    if (self->sync_cancellable != NULL) {
+        g_cancellable_cancel(self->sync_cancellable);
+        g_clear_object(&self->sync_cancellable);
+    }
+
+    /* Remove reconnect timer */
+    if (self->reconnect_timer_id != 0) {
+        g_source_remove(self->reconnect_timer_id);
+        self->reconnect_timer_id = 0;
+    }
+
+    g_clear_object(&self->soup);
+
+    G_OBJECT_CLASS(lc_matrix_channel_parent_class)->dispose(object);
+}
+
+static void
+lc_matrix_channel_finalize(GObject *object)
+{
+    LcMatrixChannel *self = LC_MATRIX_CHANNEL(object);
+
+    g_free(self->homeserver);
+    g_free(self->user_id);
+    g_free(self->access_token);
+    g_free(self->access_token_file);
+    g_free(self->since_token);
+    g_strfreev(self->rooms);
+
+    G_OBJECT_CLASS(lc_matrix_channel_parent_class)->finalize(object);
+}
+
+static void
+lc_matrix_channel_class_init(LcMatrixChannelClass *klass)
+{
+    GObjectClass *object_class = G_OBJECT_CLASS(klass);
+
+    object_class->dispose  = lc_matrix_channel_dispose;
+    object_class->finalize = lc_matrix_channel_finalize;
+}
+
+static void
+lc_matrix_channel_init(LcMatrixChannel *self)
+{
+    self->homeserver          = NULL;
+    self->user_id             = NULL;
+    self->access_token        = NULL;
+    self->access_token_file   = NULL;
+    self->require_mention     = FALSE;
+    self->rooms               = NULL;
+    self->soup                = NULL;
+    self->since_token         = NULL;
+    self->state               = LC_CHANNEL_STATE_DISCONNECTED;
+    self->reconnect_timer_id  = 0;
+    self->reconnect_delay_ms  = INITIAL_RECONNECT_DELAY_MS;
+    self->sync_cancellable    = NULL;
+}
+
+/* ========================================================================= */
+/* Public API                                                                */
+/* ========================================================================= */
+
+/**
+ * lc_matrix_channel_new:
+ * @homeserver: the Matrix homeserver URL
+ * @user_id: the fully qualified Matrix user ID
+ * @access_token: the access token for authentication
+ * @require_mention: whether to ignore messages that don't mention the bot
+ *
+ * Creates a new #LcMatrixChannel. The channel uses libsoup to
+ * communicate with the Matrix client-server API via long-poll /sync.
+ *
+ * Returns: (transfer full): a new #LcMatrixChannel
+ */
+LcMatrixChannel *
+lc_matrix_channel_new(
+    const gchar *homeserver,
+    const gchar *user_id,
+    const gchar *access_token,
+    gboolean     require_mention
+){
+    LcMatrixChannel *self;
+
+    g_return_val_if_fail(homeserver != NULL, NULL);
+    g_return_val_if_fail(user_id != NULL, NULL);
+
+    self = (LcMatrixChannel *)g_object_new(LC_TYPE_MATRIX_CHANNEL, NULL);
+    self->homeserver      = g_strdup(homeserver);
+    self->user_id         = g_strdup(user_id);
+    self->access_token    = g_strdup(access_token);
+    self->require_mention = require_mention;
+
+    return self;
+}
+
+/**
+ * lc_matrix_channel_set_rooms:
+ * @self: an #LcMatrixChannel
+ * @rooms: (array zero-terminated=1): a %NULL-terminated array of room IDs
+ *
+ * Sets the list of Matrix rooms this channel should monitor. Only
+ * messages from these rooms will be processed. If no rooms are set,
+ * all joined rooms are monitored.
+ */
+void
+lc_matrix_channel_set_rooms(
+    LcMatrixChannel    *self,
+    const gchar *const *rooms
+){
+    g_return_if_fail(LC_IS_MATRIX_CHANNEL(self));
+
+    g_strfreev(self->rooms);
+    self->rooms = g_strdupv((gchar **)rooms);
+}
+
+/**
+ * lc_matrix_channel_set_access_token_file:
+ * @self: an #LcMatrixChannel
+ * @path: filesystem path to a JSON file containing the access token
+ *
+ * Sets a file path from which the access token is read at connect
+ * time. The file must contain a JSON object with an "accessToken" key.
+ */
+void
+lc_matrix_channel_set_access_token_file(
+    LcMatrixChannel *self,
+    const gchar     *path
+){
+    g_return_if_fail(LC_IS_MATRIX_CHANNEL(self));
+
+    g_free(self->access_token_file);
+    self->access_token_file = g_strdup(path);
+}
+
+/**
+ * lc_matrix_channel_get_homeserver:
+ * @self: an #LcMatrixChannel
+ *
+ * Retrieves the Matrix homeserver URL.
+ *
+ * Returns: (transfer none): the homeserver URL
+ */
+const gchar *
+lc_matrix_channel_get_homeserver(LcMatrixChannel *self)
+{
+    g_return_val_if_fail(LC_IS_MATRIX_CHANNEL(self), NULL);
+    return self->homeserver;
+}
+
+/**
+ * lc_matrix_channel_get_user_id:
+ * @self: an #LcMatrixChannel
+ *
+ * Retrieves the Matrix user ID.
+ *
+ * Returns: (transfer none): the fully qualified Matrix user ID
+ */
+const gchar *
+lc_matrix_channel_get_user_id(LcMatrixChannel *self)
+{
+    g_return_val_if_fail(LC_IS_MATRIX_CHANNEL(self), NULL);
+    return self->user_id;
+}

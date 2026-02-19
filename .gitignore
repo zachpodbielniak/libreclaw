@@ -1,0 +1,19 @@
+# Build artifacts
+build/
+*.o
+*.a
+*.so
+*.so.*
+
+# Generated files
+libreclaw-1.0.pc
+
+# Editor files
+*.swp
+*.swo
+*~
+.nvimlog
+
+# Debug
+core
+vgcore.*

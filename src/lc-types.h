@@ -1,0 +1,49 @@
+/*
+ * lc-types.h - Forward type declarations for libreclaw
+ *
+ * Copyright (C) 2026
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ *
+ * This file is part of libreclaw.
+ */
+
+#pragma once
+
+#if !defined(LC_INSIDE) && !defined(LC_COMPILATION)
+#error "Only <libreclaw.h> can be included directly."
+#endif
+
+#include <glib-object.h>
+
+G_BEGIN_DECLS
+
+/* Core types */
+typedef struct _LcApp LcApp;
+typedef struct _LcRouter LcRouter;
+
+/* Boxed types */
+typedef struct _LcInboundMessage LcInboundMessage;
+typedef struct _LcOutboundMessage LcOutboundMessage;
+
+/* Channel types */
+typedef struct _LcChannelManager LcChannelManager;
+typedef struct _LcMatrixChannel LcMatrixChannel;
+typedef struct _LcLocalChannel LcLocalChannel;
+typedef struct _LcChannelInfo LcChannelInfo;
+
+/* Session types */
+typedef struct _LcSession LcSession;
+typedef struct _LcSessionKey LcSessionKey;
+typedef struct _LcSessionManager LcSessionManager;
+
+/* Config types */
+typedef struct _LcConfig LcConfig;
+
+/* Cron types */
+typedef struct _LcCronScheduler LcCronScheduler;
+typedef struct _LcCronJob LcCronJob;
+
+/* Agent types */
+typedef struct _LcAgentContext LcAgentContext;
+
+G_END_DECLS
