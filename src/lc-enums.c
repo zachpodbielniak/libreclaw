@@ -9,6 +9,13 @@
 
 #include "libreclaw.h"
 
+/*
+ * Suppress -Wdiscarded-qualifiers for this file. The g_once_init_enter
+ * pattern used by GLib's enum registration triggers a volatile qualifier
+ * warning in gatomic.h — this is a known GLib issue, not a bug in our code.
+ */
+#pragma GCC diagnostic ignored "-Wdiscarded-qualifiers"
+
 /* Register LcChannelState as a GLib enum type */
 GType
 lc_channel_state_get_type(void)

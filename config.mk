@@ -32,7 +32,7 @@ PKG_LIBS := $(shell pkg-config --libs $(PKG_DEPS))
 # ai-glib (bundled under deps/ai-glib, built as static lib)
 AI_GLIB_DIR = deps/ai-glib
 AI_GLIB_STATIC = $(AI_GLIB_DIR)/build/libai-glib-1.0.a
-AI_GLIB_CFLAGS = -I$(AI_GLIB_DIR)/src -I$(AI_GLIB_DIR)/build -DAI_GLIB_INSIDE
+AI_GLIB_CFLAGS = -I$(AI_GLIB_DIR)/src -I$(AI_GLIB_DIR)/build
 AI_GLIB_LIBS = $(AI_GLIB_STATIC)
 
 # yaml-glib (bundled under deps/yaml-glib, built as static lib)
