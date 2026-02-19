@@ -1,0 +1,275 @@
+/*
+ * lc-message.c - Inbound and outbound message boxed types
+ *
+ * Copyright (C) 2026
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ *
+ * This file is part of libreclaw.
+ */
+
+#include "libreclaw.h"
+
+/* ========================================================================= */
+/* LcInboundMessage                                                          */
+/* ========================================================================= */
+
+struct _LcInboundMessage
+{
+    gchar  *channel_id;
+    gchar  *sender_id;
+    gchar  *sender_name;
+    gchar  *room_id;
+    gchar  *thread_id;
+    gchar  *body;
+    gint64  timestamp;
+    gint    ref_count;
+};
+
+G_DEFINE_BOXED_TYPE(LcInboundMessage, lc_inbound_message,
+                    lc_inbound_message_copy, lc_inbound_message_free)
+
+LcInboundMessage *
+lc_inbound_message_new(
+    const gchar *channel_id,
+    const gchar *sender_id,
+    const gchar *sender_name,
+    const gchar *room_id,
+    const gchar *thread_id,
+    const gchar *body,
+    gint64       timestamp
+){
+    LcInboundMessage *msg;
+
+    g_return_val_if_fail(channel_id != NULL, NULL);
+    g_return_val_if_fail(sender_id != NULL, NULL);
+    g_return_val_if_fail(body != NULL, NULL);
+
+    msg = g_new0(LcInboundMessage, 1);
+    msg->channel_id  = g_strdup(channel_id);
+    msg->sender_id   = g_strdup(sender_id);
+    msg->sender_name = g_strdup(sender_name);
+    msg->room_id     = g_strdup(room_id);
+    msg->thread_id   = g_strdup(thread_id);
+    msg->body        = g_strdup(body);
+    msg->timestamp   = timestamp ? timestamp : g_get_real_time() / G_USEC_PER_SEC;
+    msg->ref_count   = 1;
+
+    return msg;
+}
+
+LcInboundMessage *
+lc_inbound_message_copy(const LcInboundMessage *msg)
+{
+    g_return_val_if_fail(msg != NULL, NULL);
+
+    return lc_inbound_message_new(
+        msg->channel_id, msg->sender_id, msg->sender_name,
+        msg->room_id, msg->thread_id, msg->body, msg->timestamp
+    );
+}
+
+void
+lc_inbound_message_free(LcInboundMessage *msg)
+{
+    if (msg == NULL)
+        return;
+
+    g_free(msg->channel_id);
+    g_free(msg->sender_id);
+    g_free(msg->sender_name);
+    g_free(msg->room_id);
+    g_free(msg->thread_id);
+    g_free(msg->body);
+    g_free(msg);
+}
+
+const gchar *
+lc_inbound_message_get_channel_id(const LcInboundMessage *msg)
+{
+    g_return_val_if_fail(msg != NULL, NULL);
+    return msg->channel_id;
+}
+
+const gchar *
+lc_inbound_message_get_sender_id(const LcInboundMessage *msg)
+{
+    g_return_val_if_fail(msg != NULL, NULL);
+    return msg->sender_id;
+}
+
+const gchar *
+lc_inbound_message_get_sender_name(const LcInboundMessage *msg)
+{
+    g_return_val_if_fail(msg != NULL, NULL);
+    return msg->sender_name;
+}
+
+const gchar *
+lc_inbound_message_get_room_id(const LcInboundMessage *msg)
+{
+    g_return_val_if_fail(msg != NULL, NULL);
+    return msg->room_id;
+}
+
+const gchar *
+lc_inbound_message_get_thread_id(const LcInboundMessage *msg)
+{
+    g_return_val_if_fail(msg != NULL, NULL);
+    return msg->thread_id;
+}
+
+const gchar *
+lc_inbound_message_get_body(const LcInboundMessage *msg)
+{
+    g_return_val_if_fail(msg != NULL, NULL);
+    return msg->body;
+}
+
+gint64
+lc_inbound_message_get_timestamp(const LcInboundMessage *msg)
+{
+    g_return_val_if_fail(msg != NULL, 0);
+    return msg->timestamp;
+}
+
+/* ========================================================================= */
+/* LcOutboundMessage                                                         */
+/* ========================================================================= */
+
+struct _LcOutboundMessage
+{
+    gchar     *channel_id;
+    gchar     *target_room;
+    gchar     *target_user;
+    gchar     *body;
+    gchar     *html_body;
+    gchar     *thread_id;
+    GPtrArray *mentions;
+    gint       ref_count;
+};
+
+G_DEFINE_BOXED_TYPE(LcOutboundMessage, lc_outbound_message,
+                    lc_outbound_message_copy, lc_outbound_message_free)
+
+LcOutboundMessage *
+lc_outbound_message_new(
+    const gchar *channel_id,
+    const gchar *target_room,
+    const gchar *target_user,
+    const gchar *body,
+    const gchar *html_body,
+    const gchar *thread_id
+){
+    LcOutboundMessage *msg;
+
+    g_return_val_if_fail(channel_id != NULL, NULL);
+    g_return_val_if_fail(body != NULL, NULL);
+
+    msg = g_new0(LcOutboundMessage, 1);
+    msg->channel_id  = g_strdup(channel_id);
+    msg->target_room = g_strdup(target_room);
+    msg->target_user = g_strdup(target_user);
+    msg->body        = g_strdup(body);
+    msg->html_body   = g_strdup(html_body);
+    msg->thread_id   = g_strdup(thread_id);
+    msg->mentions    = g_ptr_array_new_with_free_func(g_free);
+    msg->ref_count   = 1;
+
+    return msg;
+}
+
+LcOutboundMessage *
+lc_outbound_message_copy(const LcOutboundMessage *msg)
+{
+    LcOutboundMessage *copy;
+    guint i;
+
+    g_return_val_if_fail(msg != NULL, NULL);
+
+    copy = lc_outbound_message_new(
+        msg->channel_id, msg->target_room, msg->target_user,
+        msg->body, msg->html_body, msg->thread_id
+    );
+
+    /* Copy mentions */
+    for (i = 0; i < msg->mentions->len; i++) {
+        g_ptr_array_add(copy->mentions,
+                        g_strdup(g_ptr_array_index(msg->mentions, i)));
+    }
+
+    return copy;
+}
+
+void
+lc_outbound_message_free(LcOutboundMessage *msg)
+{
+    if (msg == NULL)
+        return;
+
+    g_free(msg->channel_id);
+    g_free(msg->target_room);
+    g_free(msg->target_user);
+    g_free(msg->body);
+    g_free(msg->html_body);
+    g_free(msg->thread_id);
+    g_ptr_array_unref(msg->mentions);
+    g_free(msg);
+}
+
+const gchar *
+lc_outbound_message_get_channel_id(const LcOutboundMessage *msg)
+{
+    g_return_val_if_fail(msg != NULL, NULL);
+    return msg->channel_id;
+}
+
+const gchar *
+lc_outbound_message_get_target_room(const LcOutboundMessage *msg)
+{
+    g_return_val_if_fail(msg != NULL, NULL);
+    return msg->target_room;
+}
+
+const gchar *
+lc_outbound_message_get_target_user(const LcOutboundMessage *msg)
+{
+    g_return_val_if_fail(msg != NULL, NULL);
+    return msg->target_user;
+}
+
+const gchar *
+lc_outbound_message_get_body(const LcOutboundMessage *msg)
+{
+    g_return_val_if_fail(msg != NULL, NULL);
+    return msg->body;
+}
+
+const gchar *
+lc_outbound_message_get_html_body(const LcOutboundMessage *msg)
+{
+    g_return_val_if_fail(msg != NULL, NULL);
+    return msg->html_body;
+}
+
+const gchar *
+lc_outbound_message_get_thread_id(const LcOutboundMessage *msg)
+{
+    g_return_val_if_fail(msg != NULL, NULL);
+    return msg->thread_id;
+}
+
+void
+lc_outbound_message_add_mention(LcOutboundMessage *msg, const gchar *user_id)
+{
+    g_return_if_fail(msg != NULL);
+    g_return_if_fail(user_id != NULL);
+
+    g_ptr_array_add(msg->mentions, g_strdup(user_id));
+}
+
+GPtrArray *
+lc_outbound_message_get_mentions(const LcOutboundMessage *msg)
+{
+    g_return_val_if_fail(msg != NULL, NULL);
+    return msg->mentions;
+}

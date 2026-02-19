@@ -1,0 +1,62 @@
+/*
+ * lc-app.h - Top-level application object
+ *
+ * Copyright (C) 2026
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ *
+ * This file is part of libreclaw.
+ */
+
+#pragma once
+
+#if !defined(LC_INSIDE) && !defined(LC_COMPILATION)
+#error "Only <libreclaw.h> can be included directly."
+#endif
+
+#include <glib-object.h>
+
+G_BEGIN_DECLS
+
+#define LC_TYPE_APP (lc_app_get_type())
+
+G_DECLARE_FINAL_TYPE(LcApp, lc_app, LC, APP, GObject)
+
+/**
+ * lc_app_new:
+ * @config_path: filesystem path to the YAML configuration file
+ *
+ * Creates a new application instance. The configuration file at
+ * @config_path is loaded during construction. Use lc_app_run() to
+ * start the main loop.
+ *
+ * Returns: (transfer full): a new #LcApp
+ */
+LcApp *
+lc_app_new(const gchar *config_path);
+
+/**
+ * lc_app_run:
+ * @self: an #LcApp
+ *
+ * Starts the application main loop. This call blocks until
+ * lc_app_quit() is called or a termination signal is received.
+ * Channels are connected, the cron scheduler is started, and
+ * inbound messages begin routing to sessions.
+ *
+ * Returns: an exit status code (0 on clean shutdown)
+ */
+gint
+lc_app_run(LcApp *self);
+
+/**
+ * lc_app_quit:
+ * @self: an #LcApp
+ *
+ * Requests a graceful shutdown of the application. All channels are
+ * disconnected, the cron scheduler is stopped, and the main loop
+ * exits. lc_app_run() will return shortly after this call.
+ */
+void
+lc_app_quit(LcApp *self);
+
+G_END_DECLS

@@ -1,0 +1,102 @@
+/*
+ * lc-message.h - Inbound and outbound message boxed types
+ *
+ * Copyright (C) 2026
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ *
+ * This file is part of libreclaw.
+ */
+
+#pragma once
+
+#if !defined(LC_INSIDE) && !defined(LC_COMPILATION)
+#error "Only <libreclaw.h> can be included directly."
+#endif
+
+#include <glib-object.h>
+
+G_BEGIN_DECLS
+
+#define LC_TYPE_INBOUND_MESSAGE  (lc_inbound_message_get_type())
+#define LC_TYPE_OUTBOUND_MESSAGE (lc_outbound_message_get_type())
+
+GType lc_inbound_message_get_type(void) G_GNUC_CONST;
+GType lc_outbound_message_get_type(void) G_GNUC_CONST;
+
+/**
+ * lc_inbound_message_new:
+ * @channel_id: the source channel identifier
+ * @sender_id: the sender's unique identifier
+ * @sender_name: (nullable): the sender's display name
+ * @room_id: (nullable): the room/group identifier
+ * @thread_id: (nullable): the thread identifier within a room
+ * @body: the message text body
+ * @timestamp: unix timestamp of the message, or 0 for current time
+ *
+ * Creates a new inbound message representing a message received
+ * from any channel.
+ *
+ * Returns: (transfer full): a new #LcInboundMessage
+ */
+LcInboundMessage *
+lc_inbound_message_new(
+    const gchar *channel_id,
+    const gchar *sender_id,
+    const gchar *sender_name,
+    const gchar *room_id,
+    const gchar *thread_id,
+    const gchar *body,
+    gint64       timestamp
+);
+
+LcInboundMessage * lc_inbound_message_copy(const LcInboundMessage *msg);
+void               lc_inbound_message_free(LcInboundMessage *msg);
+
+const gchar * lc_inbound_message_get_channel_id(const LcInboundMessage *msg);
+const gchar * lc_inbound_message_get_sender_id(const LcInboundMessage *msg);
+const gchar * lc_inbound_message_get_sender_name(const LcInboundMessage *msg);
+const gchar * lc_inbound_message_get_room_id(const LcInboundMessage *msg);
+const gchar * lc_inbound_message_get_thread_id(const LcInboundMessage *msg);
+const gchar * lc_inbound_message_get_body(const LcInboundMessage *msg);
+gint64        lc_inbound_message_get_timestamp(const LcInboundMessage *msg);
+
+/**
+ * lc_outbound_message_new:
+ * @channel_id: the target channel identifier
+ * @target_room: (nullable): the target room identifier
+ * @target_user: (nullable): the target user identifier
+ * @body: the plain text message body
+ * @html_body: (nullable): optional HTML-formatted body
+ * @thread_id: (nullable): the thread to reply in
+ *
+ * Creates a new outbound message for sending through a channel.
+ *
+ * Returns: (transfer full): a new #LcOutboundMessage
+ */
+LcOutboundMessage *
+lc_outbound_message_new(
+    const gchar *channel_id,
+    const gchar *target_room,
+    const gchar *target_user,
+    const gchar *body,
+    const gchar *html_body,
+    const gchar *thread_id
+);
+
+LcOutboundMessage * lc_outbound_message_copy(const LcOutboundMessage *msg);
+void                lc_outbound_message_free(LcOutboundMessage *msg);
+
+const gchar * lc_outbound_message_get_channel_id(const LcOutboundMessage *msg);
+const gchar * lc_outbound_message_get_target_room(const LcOutboundMessage *msg);
+const gchar * lc_outbound_message_get_target_user(const LcOutboundMessage *msg);
+const gchar * lc_outbound_message_get_body(const LcOutboundMessage *msg);
+const gchar * lc_outbound_message_get_html_body(const LcOutboundMessage *msg);
+const gchar * lc_outbound_message_get_thread_id(const LcOutboundMessage *msg);
+
+void          lc_outbound_message_add_mention(LcOutboundMessage *msg, const gchar *user_id);
+GPtrArray *   lc_outbound_message_get_mentions(const LcOutboundMessage *msg);
+
+G_DEFINE_AUTOPTR_CLEANUP_FUNC(LcInboundMessage, lc_inbound_message_free)
+G_DEFINE_AUTOPTR_CLEANUP_FUNC(LcOutboundMessage, lc_outbound_message_free)
+
+G_END_DECLS
