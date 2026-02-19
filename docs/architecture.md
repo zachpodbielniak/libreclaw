@@ -23,11 +23,13 @@ OpenClaw dependency with a purpose-built library and CLI tool.
 │  ┌──────┴──────────────┐ │  ┌──────────────────────┐ │
 │  │ LcMatrixChannel     │ │  │ LcCronScheduler      │ │
 │  │ LcLocalChannel      │ │  │ LcCronJob            │ │
-│  └─────────────────────┘ │  └──────────────────────┘ │
-│                          │                           │
-│  ┌───────────────┐  ┌────┴──────────┐               │
-│  │ LcConfig      │  │ LcAgentContext│               │
-│  │ (yaml-glib)   │  │ (identity)    │               │
+│  │ (+ plugin channels) │ │  └──────────────────────┘ │
+│  └─────────────────────┘ │                           │
+│                          │  ┌──────────────────────┐ │
+│  ┌───────────────┐  ┌────┴──┐ LcPluginManager     │ │
+│  │ LcConfig      │  │ Agent ││ (GModule loader)    │ │
+│  │ (yaml-glib)   │  │Context│└──────────────────────┘ │
+│  └───────────────┘  └───────┘                        │
 │  └───────────────┘  └───────────────┘               │
 └──────────────────────────────────────────────────────┘
 ```
@@ -202,6 +204,7 @@ make DEBUG=1            # Debug build with -O0 -g3
 make DEBUG=1 ASAN=1     # Debug build with AddressSanitizer
 make test               # Build and run all tests
 make install            # Install to PREFIX (default /usr/local)
+make plugins            # Build all plugins in plugins/*/
 make GIR=1 gir          # Generate .gir and .typelib (opt-in)
 make vars               # Print build variables for debugging
 make help               # Show all targets
@@ -219,8 +222,101 @@ build/
 │   ├── libreclaw       # CLI binary
 │   ├── lc-version.h
 │   ├── obj/            # Compiled .o files
-│   └── tests/          # Test binaries
+│   ├── tests/          # Test binaries
+│   └── plugins/        # Plugin .so files
 ```
+
+## Plugin System
+
+LibreClaw supports dynamically loaded plugins via GModule. Plugins are
+shared objects (`.so`) that export a single entry point and derive from
+the `LcPlugin` base class.
+
+### Architecture
+
+```
+LcPluginManager (owned by LcApp)
+  ├── Scans directories for *.so files
+  ├── g_module_open() + resolve "lc_plugin_register" symbol
+  ├── g_object_new(returned_GType) → LcPlugin instance
+  ├── lc_plugin_configure(plugin, config, id)
+  ├── Auto-detect interfaces via g_type_is_a():
+  │     LC_TYPE_CHANNEL         → register with LcChannelManager
+  │     LC_TYPE_MESSAGE_FILTER  → append to filter chain (priority-sorted)
+  │     LC_TYPE_COMMAND_HANDLER → append to command handlers
+  ├── lc_plugin_activate(plugin)
+  └── Signals: plugin-loaded, plugin-activated, plugin-deactivated, plugin-error
+```
+
+### Plugin Search Order
+
+Following the GST multi-directory scanning pattern:
+
+1. `$LC_PLUGIN_PATH` (colon-separated, highest priority)
+2. Directories from config `plugins.dirs` sequence
+3. `~/.config/libreclaw/plugins/` (XDG user config)
+4. `LC_PLUGIN_DIR` (compile-time system directory)
+5. `<exe_dir>/plugins/` (executable-relative)
+
+Missing directories are silently skipped.
+
+### Plugin .so Contract
+
+Every plugin must export exactly one symbol:
+
+```c
+G_MODULE_EXPORT GType lc_plugin_register(void);
+```
+
+The returned GType must derive from `LcPlugin` (`G_DECLARE_DERIVABLE_TYPE`).
+The plugin manager instantiates the type and calls the lifecycle vfuncs.
+
+### Plugin Interfaces
+
+Plugins auto-register for capabilities by implementing GInterfaces:
+
+| Interface | Purpose | Key vfuncs |
+|-----------|---------|------------|
+| `LcChannel` | New messaging channel | connect, disconnect, send_message |
+| `LcMessageFilter` | Pre/post AI message filtering | filter_inbound, filter_outbound, get_priority |
+| `LcCommandHandler` | Bot command handling (short-circuits AI) | get_command_prefix, handle_command |
+
+### Message Flow with Plugins
+
+```
+on_message_received:
+  1. Check command handlers → short-circuit if matched
+  2. Run inbound filters (priority-sorted chain)
+  3. Route to AI session (existing flow)
+
+on_process_message_finish:
+  4. Run outbound filters (priority-sorted chain)
+  5. Send to channel (existing flow)
+```
+
+### Plugin Configuration
+
+```yaml
+plugins:
+  enabled: true
+  dirs:
+    - "~/.config/libreclaw/plugins"
+    - "/usr/lib/libreclaw/plugins"
+  example:
+    some_key: "value"
+```
+
+Per-plugin config is accessed via `lc_config_get_plugin_string()` and
+`lc_config_get_plugin_boolean()` using the plugin's ID as the key.
+
+### Building Plugins
+
+```
+make plugins              # Build all plugins in plugins/*/
+make DEBUG=1 plugins      # Debug build of plugins
+```
+
+Plugins are output to `build/{release,debug}/plugins/`.
 
 ## Error Handling
 
@@ -240,16 +336,25 @@ All errors use the `LC_ERROR` GError domain with specific codes:
 | `LC_ERROR_AI_PARSE` | Failed to parse AI response JSON |
 | `LC_ERROR_CRON_SCHEDULE` | Cron job scheduling error |
 | `LC_ERROR_AGENT_IDENTITY` | Identity file loading failure |
+| `LC_ERROR_PLUGIN_LOAD` | Failed to load plugin .so |
+| `LC_ERROR_PLUGIN_REGISTER` | Plugin registration function failed |
+| `LC_ERROR_PLUGIN_ACTIVATE` | Plugin activation failed |
 
 ## GObject Type Summary
 
-### Interface
-- `LcChannel` (`G_DECLARE_INTERFACE`)
+### Interfaces (`G_DECLARE_INTERFACE`)
+- `LcChannel` - messaging channel
+- `LcMessageFilter` - pre/post AI message filtering
+- `LcCommandHandler` - bot command handling
+
+### Derivable Types (`G_DECLARE_DERIVABLE_TYPE`)
+- `LcPlugin` - plugin base class (subclassed by plugins)
 
 ### Final Types (`G_DECLARE_FINAL_TYPE`)
 - `LcApp`, `LcRouter`, `LcChannelManager`, `LcMatrixChannel`,
   `LcLocalChannel`, `LcSessionManager`, `LcSession`,
-  `LcCronScheduler`, `LcConfig`, `LcAgentContext`
+  `LcCronScheduler`, `LcConfig`, `LcAgentContext`,
+  `LcPluginManager`
 
 ### Boxed Types (`G_DEFINE_BOXED_TYPE`)
 - `LcInboundMessage`, `LcOutboundMessage`, `LcSessionKey`,

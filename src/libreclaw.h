@@ -42,4 +42,10 @@
 
 #include "agent/lc-agent-context.h"
 
+#include "interfaces/lc-message-filter.h"
+#include "interfaces/lc-command-handler.h"
+
+#include "plugin/lc-plugin.h"
+#include "plugin/lc-plugin-manager.h"
+
 #undef LC_INSIDE

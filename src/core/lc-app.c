@@ -79,6 +79,7 @@ struct _LcApp {
     LcSessionManager *session_manager;
     LcChannelManager *channel_manager;
     LcRouter         *router;
+    LcPluginManager  *plugin_manager;
     LcCronScheduler  *cron_scheduler;
     GMainLoop        *main_loop;
 };
@@ -133,6 +134,11 @@ lc_app_dispose(GObject *object)
     g_clear_object(&self->session_manager);
     g_clear_object(&self->channel_manager);
     g_clear_object(&self->router);
+
+    if (self->plugin_manager != NULL)
+        lc_plugin_manager_deactivate_all(self->plugin_manager);
+    g_clear_object(&self->plugin_manager);
+
     g_clear_object(&self->cron_scheduler);
     g_clear_pointer(&self->main_loop, g_main_loop_unref);
     g_clear_pointer(&self->config_path, g_free);
@@ -156,6 +162,7 @@ lc_app_init(LcApp *self)
     self->session_manager = NULL;
     self->channel_manager = NULL;
     self->router         = NULL;
+    self->plugin_manager = NULL;
     self->cron_scheduler = NULL;
     self->main_loop      = NULL;
 }
@@ -195,10 +202,11 @@ lc_app_new(const gchar *config_path)
  *   2. Build agent context from identity files
  *   3. Create session manager, channel manager, router
  *   4. Register configured channels (matrix, local)
- *   5. Wire up "message-received" signal
- *   6. Start cron scheduler
- *   7. Connect channels asynchronously
- *   8. Enter the GMainLoop (blocks until quit)
+ *   5. Load and activate plugins
+ *   6. Wire up "message-received" signal
+ *   7. Start cron scheduler
+ *   8. Connect channels asynchronously
+ *   9. Enter the GMainLoop (blocks until quit)
  *
  * Returns: 0 on clean shutdown, 1 on fatal startup error
  */
@@ -360,11 +368,49 @@ lc_app_run(LcApp *self)
         g_info("Local channel registered");
     }
 
-    /* ---- 7. Connect message-received signal ---- */
+    /* ---- 7. Load and activate plugins ---- */
+    if (lc_config_get_plugins_enabled(self->config)) {
+        GStrv      plugin_dirs;
+        GPtrArray *channel_plugins;
+        guint      pi;
+
+        self->plugin_manager = lc_plugin_manager_new();
+
+        /* Add config-specified plugin directories */
+        plugin_dirs = lc_config_get_plugins_dirs(self->config);
+        if (plugin_dirs != NULL) {
+            gchar **pd;
+            for (pd = plugin_dirs; *pd != NULL; pd++)
+                lc_plugin_manager_add_search_dir(self->plugin_manager, *pd);
+        }
+
+        /* Scan and load plugins (non-fatal) */
+        if (!lc_plugin_manager_scan(self->plugin_manager,
+                                     self->config, &error))
+        {
+            g_warning("Plugin scan failed: %s", error->message);
+            g_clear_error(&error);
+        }
+
+        /* Register any channel plugins with the channel manager */
+        channel_plugins = lc_plugin_manager_get_channel_plugins(
+            self->plugin_manager);
+        for (pi = 0; pi < channel_plugins->len; pi++) {
+            LcPlugin *pl;
+
+            pl = (LcPlugin *)g_ptr_array_index(channel_plugins, pi);
+            lc_channel_manager_register(self->channel_manager,
+                                        LC_CHANNEL(pl));
+            g_info("Plugin channel registered: '%s'",
+                   lc_plugin_get_name(pl));
+        }
+    }
+
+    /* ---- 8. Connect message-received signal ---- */
     g_signal_connect(self->channel_manager, "message-received",
                      G_CALLBACK(on_message_received), self);
 
-    /* ---- 8. Create and start cron scheduler ---- */
+    /* ---- 9. Create and start cron scheduler ---- */
     self->cron_scheduler = lc_cron_scheduler_new();
 
     cron_jobs = lc_config_get_cron_jobs(self->config);
@@ -383,13 +429,13 @@ lc_app_run(LcApp *self)
     g_info("Cron scheduler started with %u job(s)",
            cron_jobs ? cron_jobs->len : 0);
 
-    /* ---- 9. Connect all channels asynchronously ---- */
+    /* ---- 10. Connect all channels asynchronously ---- */
     lc_channel_manager_connect_all_async(self->channel_manager,
                                          NULL,
                                          on_channels_connected,
                                          self);
 
-    /* ---- 10. Set up signal handlers and run main loop ---- */
+    /* ---- 11. Set up signal handlers and run main loop ---- */
     g_unix_signal_add(SIGINT,  on_signal_quit, self);
     g_unix_signal_add(SIGTERM, on_signal_quit, self);
 
@@ -414,6 +460,9 @@ lc_app_quit(LcApp *self)
     g_return_if_fail(LC_IS_APP(self));
 
     g_info("Shutdown requested");
+
+    if (self->plugin_manager != NULL)
+        lc_plugin_manager_deactivate_all(self->plugin_manager);
 
     if (self->cron_scheduler != NULL)
         lc_cron_scheduler_stop(self->cron_scheduler);
@@ -478,9 +527,11 @@ on_channels_connected(
  * @user_data: the #LcApp instance
  *
  * Handles an inbound message from any channel:
- *   1. Resolves a session key via the router
- *   2. Gets or creates a session via the session manager
- *   3. Dispatches the message for async AI processing
+ *   1. Check command handlers — short-circuit if matched
+ *   2. Run inbound filters (priority-sorted chain)
+ *   3. Resolve a session key via the router
+ *   4. Get or create a session via the session manager
+ *   5. Dispatch the message for async AI processing
  */
 static void
 on_message_received(
@@ -493,26 +544,95 @@ on_message_received(
     g_autofree gchar   *session_key = NULL;
     LcSession          *session;
     MessageHandlerData *data;
+    LcInboundMessage   *filtered_msg = NULL;
 
     (void)manager;
 
-    /* resolve which session should handle this message */
-    session_key = lc_router_resolve_session_key(self->router, msg);
+    /* ---- 1. Check command handlers (short-circuit) ---- */
+    if (self->plugin_manager != NULL) {
+        GPtrArray   *cmd_plugins;
+        guint        ci;
+        const gchar *body;
+
+        cmd_plugins = lc_plugin_manager_get_command_plugins(
+            self->plugin_manager);
+        body = lc_inbound_message_get_body(msg);
+
+        for (ci = 0; ci < cmd_plugins->len; ci++) {
+            LcCommandHandler            *handler;
+            const gchar                 *prefix;
+            g_autoptr(LcOutboundMessage) response = NULL;
+
+            handler = LC_COMMAND_HANDLER(
+                g_ptr_array_index(cmd_plugins, ci));
+            prefix  = lc_command_handler_get_command_prefix(handler);
+
+            if (prefix != NULL && body != NULL &&
+                g_str_has_prefix(body, prefix))
+            {
+                response = lc_command_handler_handle_command(handler, msg);
+                if (response != NULL) {
+                    /* send response directly, skip AI */
+                    lc_channel_send_message_async(channel, response,
+                                                  NULL, NULL, NULL);
+                    return;
+                }
+            }
+        }
+    }
+
+    /* ---- 2. Run inbound filter chain ---- */
+    if (self->plugin_manager != NULL) {
+        GPtrArray *filters;
+        guint      fi;
+
+        filters = lc_plugin_manager_get_filter_plugins(
+            self->plugin_manager);
+
+        filtered_msg = lc_inbound_message_copy(msg);
+
+        for (fi = 0; fi < filters->len; fi++) {
+            LcMessageFilter  *filter;
+            LcInboundMessage *tmp;
+
+            filter = LC_MESSAGE_FILTER(
+                g_ptr_array_index(filters, fi));
+
+            tmp = lc_message_filter_filter_inbound(filter, filtered_msg);
+            lc_inbound_message_free(filtered_msg);
+            filtered_msg = tmp;
+
+            if (filtered_msg == NULL) {
+                g_debug("Message dropped by filter plugin");
+                return;
+            }
+        }
+    }
+
+    /* use filtered message if filters ran, otherwise original */
+    if (filtered_msg == NULL)
+        filtered_msg = lc_inbound_message_copy(msg);
+
+    /* ---- 3. Resolve session key ---- */
+    session_key = lc_router_resolve_session_key(self->router, filtered_msg);
 
     session = lc_session_manager_get_or_create(self->session_manager,
                                                session_key);
     if (session == NULL) {
         g_warning("Session limit reached; dropping message from '%s'",
-                  lc_inbound_message_get_sender_id(msg));
+                  lc_inbound_message_get_sender_id(filtered_msg));
+        lc_inbound_message_free(filtered_msg);
         return;
     }
 
     /* build context for the async finish callback */
-    data = message_handler_data_new(self, msg,
+    data = message_handler_data_new(self, filtered_msg,
                                     lc_channel_get_id(channel));
 
-    lc_session_process_message_async(session, msg, NULL,
+    lc_session_process_message_async(session, filtered_msg, NULL,
                                      on_process_message_finish, data);
+
+    lc_inbound_message_free(filtered_msg);
 }
 
 /**
@@ -559,6 +679,32 @@ on_process_message_finish(
             /* Non-fatal: log and continue */
             g_debug("Session save skipped: %s", save_error->message);
             g_error_free(save_error);
+        }
+    }
+
+    /* Run outbound filter chain */
+    if (app->plugin_manager != NULL) {
+        GPtrArray *filters;
+        guint      fi;
+
+        filters = lc_plugin_manager_get_filter_plugins(app->plugin_manager);
+
+        for (fi = 0; fi < filters->len; fi++) {
+            LcMessageFilter              *filter;
+            g_autoptr(LcOutboundMessage)  tmp = NULL;
+
+            filter = LC_MESSAGE_FILTER(g_ptr_array_index(filters, fi));
+
+            tmp = lc_message_filter_filter_outbound(filter, outbound);
+
+            /* swap: release old outbound, take ownership of tmp */
+            g_clear_pointer(&outbound, lc_outbound_message_free);
+            outbound = g_steal_pointer(&tmp);
+
+            if (outbound == NULL) {
+                g_debug("Outbound message suppressed by filter plugin");
+                goto out;
+            }
         }
     }
 

@@ -46,4 +46,8 @@ typedef struct _LcCronJob LcCronJob;
 /* Agent types */
 typedef struct _LcAgentContext LcAgentContext;
 
+/* Plugin types */
+typedef struct _LcPlugin LcPlugin;
+typedef struct _LcPluginManager LcPluginManager;
+
 G_END_DECLS

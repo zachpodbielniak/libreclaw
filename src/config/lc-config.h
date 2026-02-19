@@ -207,6 +207,72 @@ lc_config_get_channel_boolean(
     gboolean     default_val
 );
 
+/* ---- Plugin section ---- */
+
+/**
+ * lc_config_get_plugins_enabled:
+ * @self: an #LcConfig
+ *
+ * Checks whether the plugin system is enabled in the configuration.
+ * Defaults to %TRUE if the "plugins" section exists but has no
+ * "enabled" key.
+ *
+ * Returns: %TRUE if plugins are enabled
+ */
+gboolean
+lc_config_get_plugins_enabled(LcConfig *self);
+
+/**
+ * lc_config_get_plugins_dirs:
+ * @self: an #LcConfig
+ *
+ * Returns the list of plugin search directory paths from config.
+ * These are in addition to the default search paths used by the
+ * plugin manager ($LC_PLUGIN_PATH, XDG, exe-relative).
+ *
+ * Returns: (transfer none) (nullable): a %NULL-terminated string
+ *   array, or %NULL if not configured
+ */
+GStrv
+lc_config_get_plugins_dirs(LcConfig *self);
+
+/**
+ * lc_config_get_plugin_string:
+ * @self: an #LcConfig
+ * @plugin_id: identifier of the plugin
+ * @key: the configuration key to look up
+ *
+ * Retrieves a string value from a plugin's configuration section
+ * (plugins.<plugin_id>.<key>).
+ *
+ * Returns: (transfer none) (nullable): the string value
+ */
+const gchar *
+lc_config_get_plugin_string(
+    LcConfig    *self,
+    const gchar *plugin_id,
+    const gchar *key
+);
+
+/**
+ * lc_config_get_plugin_boolean:
+ * @self: an #LcConfig
+ * @plugin_id: identifier of the plugin
+ * @key: the configuration key to look up
+ * @default_val: value to return if the key is not set
+ *
+ * Retrieves a boolean value from a plugin's configuration section.
+ *
+ * Returns: the boolean value, or @default_val if not set
+ */
+gboolean
+lc_config_get_plugin_boolean(
+    LcConfig    *self,
+    const gchar *plugin_id,
+    const gchar *key,
+    gboolean     default_val
+);
+
 /* ---- Cron section ---- */
 
 /**

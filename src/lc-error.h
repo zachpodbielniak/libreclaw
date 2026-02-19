@@ -38,6 +38,9 @@ G_BEGIN_DECLS
  * @LC_ERROR_AI_PARSE: failed to parse AI response
  * @LC_ERROR_CRON_SCHEDULE: invalid cron schedule
  * @LC_ERROR_AGENT_IDENTITY: failed to load agent identity files
+ * @LC_ERROR_PLUGIN_LOAD: failed to load a plugin shared object
+ * @LC_ERROR_PLUGIN_REGISTER: plugin registration function failed
+ * @LC_ERROR_PLUGIN_ACTIVATE: plugin activation failed
  *
  * Error codes for libreclaw operations.
  */
@@ -53,7 +56,10 @@ typedef enum {
     LC_ERROR_AI_INVOCATION,
     LC_ERROR_AI_PARSE,
     LC_ERROR_CRON_SCHEDULE,
-    LC_ERROR_AGENT_IDENTITY
+    LC_ERROR_AGENT_IDENTITY,
+    LC_ERROR_PLUGIN_LOAD,
+    LC_ERROR_PLUGIN_REGISTER,
+    LC_ERROR_PLUGIN_ACTIVATE
 } LcError;
 
 GQuark lc_error_quark(void);

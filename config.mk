@@ -23,7 +23,7 @@ WARNINGS = -Wall -Wextra -Wno-unused-parameter -Wformat=2 -Wshadow
 CFLAGS_BASE = $(CSTD) $(WARNINGS) -fPIC
 
 # pkg-config dependencies
-PKG_DEPS = glib-2.0 gobject-2.0 gio-2.0 gio-unix-2.0 libsoup-3.0 json-glib-1.0
+PKG_DEPS = glib-2.0 gobject-2.0 gio-2.0 gio-unix-2.0 gmodule-2.0 libsoup-3.0 json-glib-1.0
 
 # Get flags from pkg-config
 PKG_CFLAGS := $(shell pkg-config --cflags $(PKG_DEPS))
@@ -89,6 +89,7 @@ CFLAGS = $(CFLAGS_BASE) $(CFLAGS_OPT) $(CFLAGS_SAN) $(PKG_CFLAGS) \
          -DLC_VERSION_MAJOR=$(VERSION_MAJOR) \
          -DLC_VERSION_MINOR=$(VERSION_MINOR) \
          -DLC_VERSION_MICRO=$(VERSION_MICRO) \
+         -DLC_PLUGIN_DIR=\"$(PLUGIN_SYSTEM_DIR)\" \
          -I$(SRCDIR) -I$(OUTDIR)
 
 LDFLAGS = $(LDFLAGS_SAN) $(AI_GLIB_LIBS) $(YAML_GLIB_LIBS) $(PKG_LIBS)
@@ -111,3 +112,11 @@ GIR_FILE = $(OUTDIR)/$(GIR_NAMESPACE)-$(GIR_VERSION).gir
 TYPELIB_FILE = $(OUTDIR)/$(GIR_NAMESPACE)-$(GIR_VERSION).typelib
 GIR_SCANNER = g-ir-scanner
 GIR_COMPILER = g-ir-compiler
+
+# Plugin system
+PLUGINS_SRCDIR = plugins
+PLUGIN_OUTDIR = $(OUTDIR)/plugins
+PLUGIN_SYSTEM_DIR = $(LIBDIR)/$(PROJECT_NAME)/plugins
+PLUGIN_CFLAGS = $(CFLAGS_BASE) $(CFLAGS_OPT) $(PKG_CFLAGS) \
+                -DLC_COMPILATION -I$(SRCDIR) -I$(OUTDIR)
+PLUGIN_LDFLAGS = -shared $(PKG_LIBS)

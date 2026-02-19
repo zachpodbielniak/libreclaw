@@ -30,6 +30,9 @@ struct _LcConfig {
 
     /* per-channel caches: channel_id -> GStrv */
     GHashTable  *channel_string_list_cache;
+
+    /* plugin caches */
+    GStrv        plugins_dirs;
 };
 
 G_DEFINE_FINAL_TYPE(LcConfig, lc_config, G_TYPE_OBJECT)
@@ -91,6 +94,7 @@ lc_config_dispose(GObject *object)
     g_clear_pointer(&self->session_persist_dir, g_free);
     g_clear_pointer(&self->cron_jobs, g_ptr_array_unref);
     g_clear_pointer(&self->channel_string_list_cache, g_hash_table_unref);
+    g_clear_pointer(&self->plugins_dirs, g_strfreev);
 
     G_OBJECT_CLASS(lc_config_parent_class)->dispose(object);
 }
@@ -114,6 +118,7 @@ lc_config_init(LcConfig *self)
     self->channel_string_list_cache = g_hash_table_new_full(
         g_str_hash, g_str_equal, g_free, (GDestroyNotify)g_strfreev
     );
+    self->plugins_dirs = NULL;
 }
 
 /* ------------------------------------------------------------------ */
@@ -167,6 +172,7 @@ lc_config_load_from_path(
     g_clear_pointer(&self->identity_files, g_strfreev);
     g_clear_pointer(&self->session_persist_dir, g_free);
     g_clear_pointer(&self->cron_jobs, g_ptr_array_unref);
+    g_clear_pointer(&self->plugins_dirs, g_strfreev);
 
     self->config_path = g_strdup(path);
 
@@ -610,6 +616,198 @@ lc_config_get_channel_boolean(
         return default_val;
 
     val = yaml_mapping_get_string_member(ch, key);
+    if (val == NULL)
+        return default_val;
+
+    if (g_ascii_strcasecmp(val, "true") == 0 ||
+        g_ascii_strcasecmp(val, "yes") == 0  ||
+        g_str_equal(val, "1"))
+    {
+        return TRUE;
+    }
+
+    if (g_ascii_strcasecmp(val, "false") == 0 ||
+        g_ascii_strcasecmp(val, "no") == 0    ||
+        g_str_equal(val, "0"))
+    {
+        return FALSE;
+    }
+
+    return default_val;
+}
+
+/* ---- Plugin section ---- */
+
+/**
+ * get_plugin_mapping:
+ * @self: an #LcConfig
+ * @plugin_id: identifier of the plugin
+ *
+ * Helper that navigates root -> "plugins" -> @plugin_id to
+ * retrieve the per-plugin mapping.
+ *
+ * Returns: (transfer none) (nullable): the plugin's YamlMapping
+ */
+static YamlMapping *
+get_plugin_mapping(
+    LcConfig    *self,
+    const gchar *plugin_id
+){
+    YamlMapping *plugins;
+
+    if (self->root == NULL)
+        return NULL;
+
+    plugins = yaml_mapping_get_mapping_member(self->root, "plugins");
+    if (plugins == NULL)
+        return NULL;
+
+    return yaml_mapping_get_mapping_member(plugins, plugin_id);
+}
+
+/**
+ * lc_config_get_plugins_enabled:
+ * @self: an #LcConfig
+ *
+ * Checks whether plugins are enabled in the configuration.
+ * If the "plugins" section exists and has "enabled: false", returns
+ * %FALSE. Otherwise defaults to %TRUE.
+ *
+ * Returns: %TRUE if plugins are enabled
+ */
+gboolean
+lc_config_get_plugins_enabled(LcConfig *self)
+{
+    YamlMapping *plugins;
+    const gchar *val;
+
+    g_return_val_if_fail(LC_IS_CONFIG(self), FALSE);
+    if (self->root == NULL)
+        return FALSE;
+
+    plugins = yaml_mapping_get_mapping_member(self->root, "plugins");
+    if (plugins == NULL)
+        return FALSE;
+
+    val = yaml_mapping_get_string_member(plugins, "enabled");
+    if (val == NULL)
+        return TRUE;
+
+    return g_ascii_strcasecmp(val, "true") == 0 ||
+           g_ascii_strcasecmp(val, "yes") == 0  ||
+           g_str_equal(val, "1");
+}
+
+/**
+ * lc_config_get_plugins_dirs:
+ * @self: an #LcConfig
+ *
+ * Retrieves the "dirs" sequence from the "plugins" section and
+ * converts it to a %NULL-terminated string array. Each path has
+ * leading tildes expanded.
+ *
+ * Returns: (transfer none) (nullable): a %NULL-terminated string array
+ */
+GStrv
+lc_config_get_plugins_dirs(LcConfig *self)
+{
+    YamlMapping  *plugins;
+    YamlSequence *seq;
+    guint         len;
+    guint         i;
+
+    g_return_val_if_fail(LC_IS_CONFIG(self), NULL);
+    if (self->root == NULL)
+        return NULL;
+
+    /* return cached value */
+    if (self->plugins_dirs != NULL)
+        return self->plugins_dirs;
+
+    plugins = yaml_mapping_get_mapping_member(self->root, "plugins");
+    if (plugins == NULL)
+        return NULL;
+
+    seq = yaml_mapping_get_sequence_member(plugins, "dirs");
+    if (seq == NULL)
+        return NULL;
+
+    len = yaml_sequence_get_length(seq);
+    self->plugins_dirs = g_new0(gchar *, len + 1);
+
+    for (i = 0; i < len; i++) {
+        YamlNode    *node;
+        const gchar *val;
+
+        node = yaml_sequence_get_element(seq, i);
+        val  = yaml_node_get_string(node);
+        self->plugins_dirs[i] = expand_tilde(val);
+    }
+    self->plugins_dirs[len] = NULL;
+
+    return self->plugins_dirs;
+}
+
+/**
+ * lc_config_get_plugin_string:
+ * @self: an #LcConfig
+ * @plugin_id: identifier of the plugin
+ * @key: the configuration key to look up
+ *
+ * Retrieves a string value from a plugin's configuration section.
+ *
+ * Returns: (transfer none) (nullable): the string value
+ */
+const gchar *
+lc_config_get_plugin_string(
+    LcConfig    *self,
+    const gchar *plugin_id,
+    const gchar *key
+){
+    YamlMapping *pl;
+
+    g_return_val_if_fail(LC_IS_CONFIG(self), NULL);
+    g_return_val_if_fail(plugin_id != NULL, NULL);
+    g_return_val_if_fail(key != NULL, NULL);
+
+    pl = get_plugin_mapping(self, plugin_id);
+    if (pl == NULL)
+        return NULL;
+
+    return yaml_mapping_get_string_member(pl, key);
+}
+
+/**
+ * lc_config_get_plugin_boolean:
+ * @self: an #LcConfig
+ * @plugin_id: identifier of the plugin
+ * @key: the configuration key to look up
+ * @default_val: value to return if the key is not set
+ *
+ * Retrieves a boolean value from a plugin's configuration section.
+ * Interprets "true"/"yes"/"1" as %TRUE (case-insensitive).
+ *
+ * Returns: the boolean value, or @default_val if not set
+ */
+gboolean
+lc_config_get_plugin_boolean(
+    LcConfig    *self,
+    const gchar *plugin_id,
+    const gchar *key,
+    gboolean     default_val
+){
+    YamlMapping *pl;
+    const gchar *val;
+
+    g_return_val_if_fail(LC_IS_CONFIG(self), default_val);
+    g_return_val_if_fail(plugin_id != NULL, default_val);
+    g_return_val_if_fail(key != NULL, default_val);
+
+    pl = get_plugin_mapping(self, plugin_id);
+    if (pl == NULL)
+        return default_val;
+
+    val = yaml_mapping_get_string_member(pl, key);
     if (val == NULL)
         return default_val;
 

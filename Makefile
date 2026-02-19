@@ -32,7 +32,11 @@ PUBLIC_HEADERS = \
 	$(SRCDIR)/config/lc-config.h \
 	$(SRCDIR)/cron/lc-cron-scheduler.h \
 	$(SRCDIR)/cron/lc-cron-job.h \
-	$(SRCDIR)/agent/lc-agent-context.h
+	$(SRCDIR)/agent/lc-agent-context.h \
+	$(SRCDIR)/interfaces/lc-message-filter.h \
+	$(SRCDIR)/interfaces/lc-command-handler.h \
+	$(SRCDIR)/plugin/lc-plugin.h \
+	$(SRCDIR)/plugin/lc-plugin-manager.h
 
 # Library source files
 LIB_SOURCES = \
@@ -52,7 +56,11 @@ LIB_SOURCES = \
 	$(SRCDIR)/config/lc-config.c \
 	$(SRCDIR)/cron/lc-cron-scheduler.c \
 	$(SRCDIR)/cron/lc-cron-job.c \
-	$(SRCDIR)/agent/lc-agent-context.c
+	$(SRCDIR)/agent/lc-agent-context.c \
+	$(SRCDIR)/interfaces/lc-message-filter.c \
+	$(SRCDIR)/interfaces/lc-command-handler.c \
+	$(SRCDIR)/plugin/lc-plugin.c \
+	$(SRCDIR)/plugin/lc-plugin-manager.c
 
 # Object files
 LIB_OBJECTS = $(patsubst $(SRCDIR)/%.c,$(OBJDIR)/%.o,$(LIB_SOURCES))
@@ -155,6 +163,8 @@ install: all
 	install -d $(DESTDIR)$(INCLUDEDIR)/$(PROJECT_NAME)-1.0/config
 	install -d $(DESTDIR)$(INCLUDEDIR)/$(PROJECT_NAME)-1.0/cron
 	install -d $(DESTDIR)$(INCLUDEDIR)/$(PROJECT_NAME)-1.0/agent
+	install -d $(DESTDIR)$(INCLUDEDIR)/$(PROJECT_NAME)-1.0/interfaces
+	install -d $(DESTDIR)$(INCLUDEDIR)/$(PROJECT_NAME)-1.0/plugin
 	install -d $(DESTDIR)$(PKGCONFIGDIR)
 	install -d $(DESTDIR)$(PREFIX)/bin
 	install -m 644 $(LIB_SHARED) $(DESTDIR)$(LIBDIR)/
@@ -173,6 +183,8 @@ install: all
 	install -m 644 $(SRCDIR)/config/*.h $(DESTDIR)$(INCLUDEDIR)/$(PROJECT_NAME)-1.0/config/
 	install -m 644 $(SRCDIR)/cron/*.h $(DESTDIR)$(INCLUDEDIR)/$(PROJECT_NAME)-1.0/cron/
 	install -m 644 $(SRCDIR)/agent/*.h $(DESTDIR)$(INCLUDEDIR)/$(PROJECT_NAME)-1.0/agent/
+	install -m 644 $(SRCDIR)/interfaces/*.h $(DESTDIR)$(INCLUDEDIR)/$(PROJECT_NAME)-1.0/interfaces/
+	install -m 644 $(SRCDIR)/plugin/*.h $(DESTDIR)$(INCLUDEDIR)/$(PROJECT_NAME)-1.0/plugin/
 	install -m 644 $(PROJECT_NAME)-1.0.pc $(DESTDIR)$(PKGCONFIGDIR)/
 	@echo "Installation complete!"
 
@@ -221,6 +233,21 @@ gir:
 	@echo "Requires gobject-introspection to be installed."
 
 endif
+
+# Plugins (build external plugin .so files)
+.PHONY: plugins
+plugins: $(LIB_STATIC)
+	@mkdir -p $(PLUGIN_OUTDIR)
+	@for dir in $(PLUGINS_SRCDIR)/*/; do \
+		name=$$(basename $$dir); \
+		srcs=$$(ls $$dir/*.c 2>/dev/null); \
+		if [ -n "$$srcs" ]; then \
+			echo "Building plugin: $$name..."; \
+			$(CC) $(PLUGIN_CFLAGS) -fPIC $$srcs -o $(PLUGIN_OUTDIR)/liblc-plugin-$$name.so \
+				$(PLUGIN_LDFLAGS) || exit 1; \
+		fi; \
+	done
+	@echo "Plugins built in $(PLUGIN_OUTDIR)/"
 
 # Print variables (for debugging)
 .PHONY: vars

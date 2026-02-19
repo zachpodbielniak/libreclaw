@@ -45,6 +45,23 @@ main(
         "LibreClaw connects AI agent sessions to messaging channels\n"
         "(Matrix, local CLI) using claude -p via ai-glib.\n"
         "\n"
+        "Configuration file search order:\n"
+        "  1. Path given via -c / --config\n"
+        "  2. ~/.libreclaw/config.yaml\n"
+        "\n"
+        "Plugin search order (first match wins):\n"
+        "  1. $LC_PLUGIN_PATH  (colon-separated list of directories)\n"
+        "  2. Directories listed in config YAML under plugins.dirs\n"
+        "  3. $XDG_CONFIG_HOME/libreclaw/plugins/  (~/.config/...)\n"
+#ifdef LC_PLUGIN_DIR
+        "  4. " LC_PLUGIN_DIR "\n"
+#endif
+        "  5. <exe_dir>/plugins/  (relative to the libreclaw binary)\n"
+        "\n"
+        "Environment variables:\n"
+        "  LC_PLUGIN_PATH    Colon-separated list of plugin directories\n"
+        "                    to search before all other paths.\n"
+        "\n"
         "License: AGPL-3.0-or-later\n"
     );
 
