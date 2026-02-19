@@ -1,0 +1,56 @@
+# LibreClaw default configuration
+#
+# Copy this to ~/.libreclaw/config.yaml and edit as needed.
+
+agent:
+  name: "libreclaw"
+  workspace: "~/Documents/libreclaw"
+  identity_files:
+    - SOUL.md
+    - IDENTITY.md
+    - AGENTS.md
+    - TOOLS.md
+    - USER.md
+
+ai:
+  model: "opus"
+
+channels:
+  matrix:
+    enabled: true
+    homeserver: "https://matrix.example.com"
+    user_id: "@libreclaw:matrix.example.com"
+    access_token_file: "~/.libreclaw/credentials/matrix_credentials.json"
+    rooms:
+      - "!<id>:matrix.example.com"
+      - "!<id>:matrix.example.com"
+      - "!<id>:matrix.example.com"
+    require_mention: true
+
+    # useful for DMs
+    allowed_without_mention:
+      - "!<id>:matrix.example.com"
+  local:
+    enabled: true
+
+plugins:
+  enabled: true
+  dirs:
+    - "~/.config/libreclaw/plugins"
+
+session:
+  max_sessions: 10
+  timeout_minutes: 30
+  persist_dir: "~/.libreclaw/sessions"
+
+cron:
+  - name: "vimban-check"
+    interval_seconds: 1800
+    payload_kind: "ai_prompt"
+    prompt: "Check vimban for any assigned tickets in ready status"
+    enabled: true
+  - name: "email-check"
+    interval_seconds: 1800
+    payload_kind: "ai_prompt"
+    prompt: "Check email for forwarded messages from user@example.com"
+    enabled: true

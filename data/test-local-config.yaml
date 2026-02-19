@@ -1,0 +1,21 @@
+# Test config - local channel only (no Matrix)
+
+agent:
+  name: "testbot"
+  workspace: "~/Documents/testbot"
+  identity_files:
+    - SOUL.md
+
+ai:
+  model: "opus"
+
+channels:
+  matrix:
+    enabled: false
+  local:
+    enabled: true
+
+session:
+  max_sessions: 1
+  timeout_minutes: 5
+  persist_dir: "~/.libreclaw/sessions"
