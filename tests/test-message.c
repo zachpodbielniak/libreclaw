@@ -190,14 +190,14 @@ test_outbound_message_mentions(void)
     );
     g_assert_nonnull(msg);
 
-    lc_outbound_message_add_mention(msg, "@fai:matrix.mcgoaty.com");
-    lc_outbound_message_add_mention(msg, "@zach:matrix.mcgoaty.com");
+    lc_outbound_message_add_mention(msg, "@fai:matrix.example.com");
+    lc_outbound_message_add_mention(msg, "@zach:matrix.example.com");
 
     mentions = lc_outbound_message_get_mentions(msg);
     g_assert_nonnull(mentions);
     g_assert_cmpuint(mentions->len, ==, 2);
-    g_assert_cmpstr(g_ptr_array_index(mentions, 0), ==, "@fai:matrix.mcgoaty.com");
-    g_assert_cmpstr(g_ptr_array_index(mentions, 1), ==, "@zach:matrix.mcgoaty.com");
+    g_assert_cmpstr(g_ptr_array_index(mentions, 0), ==, "@fai:matrix.example.com");
+    g_assert_cmpstr(g_ptr_array_index(mentions, 1), ==, "@zach:matrix.example.com");
 
     lc_outbound_message_free(msg);
 }
