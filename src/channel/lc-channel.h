@@ -33,9 +33,13 @@ G_DECLARE_INTERFACE(LcChannel, lc_channel, LC, CHANNEL, GObject)
  * @disconnect_finish: completes the asynchronous disconnection
  * @send_message_async: initiates an asynchronous message send
  * @send_message_finish: completes the asynchronous message send
+ * @set_typing: sends a typing indicator (optional, may be %NULL)
  *
  * The virtual table for the #LcChannel interface. Implementations must
- * provide all methods. The interface also defines the following signals:
+ * provide all required methods. The @set_typing vfunc is optional --
+ * channels that do not support typing indicators leave it %NULL.
+ *
+ * The interface also defines the following signals:
  *
  * - "message-received": emitted when a message arrives, with an
  *   #LcInboundMessage parameter.
@@ -75,8 +79,12 @@ struct _LcChannelInterface {
                                            GAsyncResult *res,
                                            GError      **err);
 
+    void           (*set_typing)          (LcChannel   *self,
+                                           const gchar *room_id,
+                                           gboolean     typing);
+
     /*< private >*/
-    gpointer _reserved[8];
+    gpointer _reserved[7];
 };
 
 /**
@@ -202,5 +210,20 @@ void          lc_channel_send_message_async(LcChannel          *self,
 gboolean      lc_channel_send_message_finish(LcChannel    *self,
                                              GAsyncResult *res,
                                              GError      **err);
+
+/**
+ * lc_channel_set_typing:
+ * @self: an object implementing #LcChannel
+ * @room_id: (nullable): the room identifier to set typing state in
+ * @typing: %TRUE to indicate the bot is typing, %FALSE to stop
+ *
+ * Sends a typing indicator to the channel. This is a best-effort,
+ * fire-and-forget operation -- failures are logged but not propagated.
+ * Channel implementations that do not support typing indicators may
+ * leave the vfunc %NULL, in which case this function is a no-op.
+ */
+void          lc_channel_set_typing(LcChannel   *self,
+                                    const gchar *room_id,
+                                    gboolean     typing);
 
 G_END_DECLS

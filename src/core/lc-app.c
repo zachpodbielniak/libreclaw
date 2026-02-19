@@ -12,6 +12,11 @@
 #include <glib-unix.h>
 #include <string.h>
 
+/* How often (ms) to refresh the typing indicator during AI processing.
+ * Matrix servers expire typing notifications after ~30s, so we refresh
+ * every 25s to keep the indicator visible. */
+#define TYPING_REFRESH_MS (25000)
+
 /* ------------------------------------------------------------------ */
 /* Private types                                                       */
 /* ------------------------------------------------------------------ */
@@ -21,14 +26,19 @@
  * @app: weak reference to the owning #LcApp
  * @inbound: the inbound message being processed (owned)
  * @channel_id: the originating channel identifier (owned)
+ * @room_id: the originating room identifier for typing (owned, nullable)
+ * @typing_timer_id: repeating timer that refreshes the typing indicator
  *
  * Context passed through the async message processing pipeline so
- * the finish callback knows where to send the response.
+ * the finish callback knows where to send the response and can
+ * manage the typing indicator lifecycle.
  */
 typedef struct {
     GWeakRef          app;
     LcInboundMessage *inbound;
     gchar            *channel_id;
+    gchar            *room_id;
+    guint             typing_timer_id;
 } MessageHandlerData;
 
 static MessageHandlerData *
@@ -41,8 +51,10 @@ message_handler_data_new(
 
     data = g_slice_new0(MessageHandlerData);
     g_weak_ref_init(&data->app, app);
-    data->inbound    = lc_inbound_message_copy(inbound);
-    data->channel_id = g_strdup(channel_id);
+    data->inbound         = lc_inbound_message_copy(inbound);
+    data->channel_id      = g_strdup(channel_id);
+    data->room_id         = g_strdup(lc_inbound_message_get_room_id(inbound));
+    data->typing_timer_id = 0;
 
     return data;
 }
@@ -53,9 +65,16 @@ message_handler_data_free(MessageHandlerData *data)
     if (data == NULL)
         return;
 
+    /* Stop typing timer if still running */
+    if (data->typing_timer_id != 0) {
+        g_source_remove(data->typing_timer_id);
+        data->typing_timer_id = 0;
+    }
+
     g_weak_ref_clear(&data->app);
     lc_inbound_message_free(data->inbound);
     g_free(data->channel_id);
+    g_free(data->room_id);
     g_slice_free(MessageHandlerData, data);
 }
 
@@ -116,6 +135,104 @@ static void on_cron_ai_finish(GObject      *source,
                               gpointer      user_data);
 
 static gboolean on_signal_quit(gpointer user_data);
+
+/* ------------------------------------------------------------------ */
+/* Typing indicator helpers                                            */
+/* ------------------------------------------------------------------ */
+
+/**
+ * on_typing_refresh:
+ * @user_data: a #MessageHandlerData (NOT owned)
+ *
+ * Repeating timer callback that re-sends the typing indicator to keep
+ * it visible during long AI processing. Matrix servers expire typing
+ * notifications after ~30 seconds, so this fires every 25s.
+ *
+ * Returns: %G_SOURCE_CONTINUE to keep the timer running
+ */
+static gboolean
+on_typing_refresh(gpointer user_data)
+{
+    MessageHandlerData *data = (MessageHandlerData *)user_data;
+    g_autoptr(LcApp) app = NULL;
+    LcChannel *channel;
+
+    app = (LcApp *)g_weak_ref_get(&data->app);
+    if (app == NULL) {
+        data->typing_timer_id = 0;
+        return G_SOURCE_REMOVE;
+    }
+
+    channel = lc_channel_manager_get_channel(app->channel_manager,
+                                             data->channel_id);
+    if (channel == NULL) {
+        data->typing_timer_id = 0;
+        return G_SOURCE_REMOVE;
+    }
+
+    lc_channel_set_typing(channel, data->room_id, TRUE);
+
+    return G_SOURCE_CONTINUE;
+}
+
+/**
+ * start_typing_indicator:
+ * @channel: the originating channel
+ * @data: the message handler data (timer ID stored here)
+ *
+ * Sends an initial typing=true notification and starts a repeating
+ * timer that refreshes the indicator every 25 seconds. The timer
+ * is stopped in stop_typing_indicator() or when the
+ * MessageHandlerData is freed.
+ */
+static void
+start_typing_indicator(
+    LcChannel          *channel,
+    MessageHandlerData *data
+){
+    if (data->room_id == NULL)
+        return;
+
+    /* Send initial typing notification */
+    lc_channel_set_typing(channel, data->room_id, TRUE);
+
+    /* Start repeating timer to refresh typing every 25s */
+    data->typing_timer_id = g_timeout_add(
+        TYPING_REFRESH_MS,
+        on_typing_refresh,
+        data);
+}
+
+/**
+ * stop_typing_indicator:
+ * @app: the #LcApp instance
+ * @data: the message handler data (timer ID cleared here)
+ *
+ * Cancels the typing refresh timer and sends a typing=false
+ * notification to the originating channel.
+ */
+static void
+stop_typing_indicator(
+    LcApp              *app,
+    MessageHandlerData *data
+){
+    LcChannel *channel;
+
+    /* Cancel the refresh timer */
+    if (data->typing_timer_id != 0) {
+        g_source_remove(data->typing_timer_id);
+        data->typing_timer_id = 0;
+    }
+
+    if (data->room_id == NULL)
+        return;
+
+    /* Send typing=false */
+    channel = lc_channel_manager_get_channel(app->channel_manager,
+                                             data->channel_id);
+    if (channel != NULL)
+        lc_channel_set_typing(channel, data->room_id, FALSE);
+}
 
 /* ------------------------------------------------------------------ */
 /* GObject lifecycle                                                   */
@@ -629,6 +746,9 @@ on_message_received(
     data = message_handler_data_new(self, filtered_msg,
                                     lc_channel_get_id(channel));
 
+    /* Show typing indicator while the AI processes the message */
+    start_typing_indicator(channel, data);
+
     lc_session_process_message_async(session, filtered_msg, NULL,
                                      on_process_message_finish, data);
 
@@ -660,6 +780,9 @@ on_process_message_finish(
     app = (LcApp *)g_weak_ref_get(&data->app);
     if (app == NULL)
         goto out;
+
+    /* Stop typing indicator -- response is ready or failed */
+    stop_typing_indicator(app, data);
 
     outbound = lc_session_process_message_finish(session, result, &error);
     if (outbound == NULL) {

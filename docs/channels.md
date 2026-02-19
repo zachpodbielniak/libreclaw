@@ -138,6 +138,26 @@ channels:
    exponential backoff before retrying. The connection state transitions
    through `CONNECTING -> CONNECTED -> RECONNECTING -> CONNECTED`.
 
+### Typing Indicators
+
+When the bot receives a message and begins AI processing, it
+automatically sends a typing notification to the Matrix room. Users
+see "ClawdBot is typing..." (or whatever the bot's display name is)
+while the AI generates a response.
+
+- The typing indicator is sent via `PUT /_matrix/client/v3/rooms/{roomId}/typing/{userId}`
+- Matrix servers expire typing notifications after ~30 seconds, so
+  LibreClaw automatically refreshes the indicator every 25 seconds
+  during long-running AI calls
+- When the AI response is ready (or if processing fails), a
+  `typing=false` notification is sent immediately
+- This is entirely automatic -- no configuration needed. If the
+  Matrix channel is enabled, typing indicators work out of the box.
+- Typing notifications are best-effort and fire-and-forget. Failures
+  are logged at debug level but do not affect message processing.
+
+The local CLI channel does not support typing indicators (no-op).
+
 ### Mention Filtering
 
 The `require_mention` option is useful in group rooms where you do not

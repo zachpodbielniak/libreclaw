@@ -15,6 +15,7 @@
 #define INITIAL_RECONNECT_DELAY_MS (1000)
 #define MAX_RECONNECT_DELAY_MS     (60000)
 #define SYNC_TIMEOUT_MS            (30000)
+#define TYPING_TIMEOUT_MS          (30000)
 
 static void lc_matrix_channel_iface_init(LcChannelInterface *iface);
 
@@ -972,6 +973,121 @@ lc_matrix_channel_send_message_finish(
 }
 
 /* ========================================================================= */
+/* LcChannel interface: set_typing                                           */
+/* ========================================================================= */
+
+/**
+ * on_typing_response:
+ * @source: the #SoupSession
+ * @res: the async result
+ * @user_data: unused
+ *
+ * Completion callback for the typing indicator PUT request. Logs
+ * any errors at debug level since typing is best-effort.
+ */
+static void
+on_typing_response(
+    GObject      *source,
+    GAsyncResult *res,
+    gpointer      user_data
+){
+    GError *error = NULL;
+    g_autoptr(GInputStream) stream = NULL;
+
+    (void)user_data;
+
+    stream = soup_session_send_finish(SOUP_SESSION(source), res, &error);
+    if (error != NULL) {
+        g_debug("matrix-channel: typing request failed: %s", error->message);
+        g_error_free(error);
+    }
+}
+
+/**
+ * lc_matrix_channel_set_typing_impl:
+ * @channel: the #LcChannel (actually #LcMatrixChannel)
+ * @room_id: the Matrix room ID to set typing state in
+ * @typing: %TRUE to start typing, %FALSE to stop
+ *
+ * Sends a PUT request to the Matrix typing endpoint. The request is
+ * fire-and-forget: errors are logged at debug level but not propagated,
+ * since typing notifications are best-effort.
+ */
+static void
+lc_matrix_channel_set_typing_impl(
+    LcChannel   *channel,
+    const gchar *room_id,
+    gboolean     typing
+){
+    LcMatrixChannel *self = LC_MATRIX_CHANNEL(channel);
+    g_autofree gchar *encoded_room = NULL;
+    g_autofree gchar *encoded_user = NULL;
+    g_autofree gchar *url = NULL;
+    g_autoptr(JsonBuilder) builder = NULL;
+    g_autoptr(JsonGenerator) gen = NULL;
+    g_autoptr(JsonNode) root_node = NULL;
+    g_autofree gchar *json_str = NULL;
+    g_autoptr(SoupMessage) soup_msg = NULL;
+    g_autoptr(GBytes) request_body = NULL;
+
+    if (self->soup == NULL || self->state != LC_CHANNEL_STATE_CONNECTED)
+        return;
+
+    if (room_id == NULL || self->user_id == NULL)
+        return;
+
+    /* URL-encode the room ID and user ID (both contain special chars) */
+    encoded_room = g_uri_escape_string(room_id, NULL, FALSE);
+    encoded_user = g_uri_escape_string(self->user_id, NULL, FALSE);
+
+    url = g_strdup_printf(
+        "%s/_matrix/client/v3/rooms/%s/typing/%s",
+        self->homeserver, encoded_room, encoded_user);
+
+    /* Build the JSON body */
+    builder = json_builder_new();
+    json_builder_begin_object(builder);
+
+    json_builder_set_member_name(builder, "typing");
+    json_builder_add_boolean_value(builder, typing);
+
+    if (typing) {
+        json_builder_set_member_name(builder, "timeout");
+        json_builder_add_int_value(builder, TYPING_TIMEOUT_MS);
+    }
+
+    json_builder_end_object(builder);
+
+    /* Serialize to string */
+    root_node = json_builder_get_root(builder);
+    gen = json_generator_new();
+    json_generator_set_root(gen, root_node);
+    json_str = json_generator_to_data(gen, NULL);
+
+    /* Build the HTTP request */
+    soup_msg = soup_message_new("PUT", url);
+    if (soup_msg == NULL) {
+        g_debug("matrix-channel: failed to create typing request for URL: %s",
+                url);
+        return;
+    }
+
+    add_auth_headers(self, soup_msg);
+
+    request_body = g_bytes_new(json_str, strlen(json_str));
+    soup_message_set_request_body_from_bytes(
+        soup_msg, "application/json", request_body);
+
+    /* Fire-and-forget: send async with a minimal callback */
+    soup_session_send_async(
+        self->soup, soup_msg,
+        G_PRIORITY_DEFAULT,
+        NULL,
+        on_typing_response,
+        NULL);
+}
+
+/* ========================================================================= */
 /* LcChannel interface: get_id / get_display_name / is_connected             */
 /* ========================================================================= */
 
@@ -1013,6 +1129,7 @@ lc_matrix_channel_iface_init(LcChannelInterface *iface)
     iface->disconnect_finish   = lc_matrix_channel_disconnect_finish;
     iface->send_message_async  = lc_matrix_channel_send_message_async;
     iface->send_message_finish = lc_matrix_channel_send_message_finish;
+    iface->set_typing          = lc_matrix_channel_set_typing_impl;
 }
 
 /* ========================================================================= */

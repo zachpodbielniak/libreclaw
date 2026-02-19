@@ -316,3 +316,32 @@ lc_channel_send_message_finish(
 
     return iface->send_message_finish(self, res, err);
 }
+
+/**
+ * lc_channel_set_typing:
+ * @self: an object implementing #LcChannel
+ * @room_id: (nullable): the room identifier to set typing state in
+ * @typing: %TRUE to indicate the bot is typing, %FALSE to stop
+ *
+ * Sends a typing indicator to the channel. This is best-effort and
+ * fire-and-forget. Implementations that do not support typing
+ * indicators leave the vfunc %NULL, and this function becomes a no-op.
+ */
+void
+lc_channel_set_typing(
+    LcChannel   *self,
+    const gchar *room_id,
+    gboolean     typing
+){
+    LcChannelInterface *iface;
+
+    g_return_if_fail(LC_IS_CHANNEL(self));
+
+    iface = LC_CHANNEL_GET_IFACE(self);
+
+    /* No-op if the implementation does not provide set_typing */
+    if (iface->set_typing == NULL)
+        return;
+
+    iface->set_typing(self, room_id, typing);
+}

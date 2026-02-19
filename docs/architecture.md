@@ -62,6 +62,8 @@ This is the complete path a message takes from arrival to response.
          │           │ 2. Run inbound LcMessageFilter chain
          │           │    (priority-sorted, may modify/drop)
          │           │
+         │           │ 3. Send typing=true (+ 25s refresh timer)
+         │           │
          │           ▼
          │       LcRouter
          │       (resolve session key)
@@ -83,7 +85,9 @@ This is the complete path a message takes from arrival to response.
          │       AI Response
          │    (markdown → HTML for Matrix)
          │           │
-         │           │ 3. Run outbound LcMessageFilter chain
+         │           │ 4. Send typing=false (cancel timer)
+         │           │
+         │           │ 5. Run outbound LcMessageFilter chain
          │           │    (priority-sorted, may modify/suppress)
          │           │
          ├───────────┘
@@ -151,6 +155,7 @@ Virtual methods:
 - `connect_async` / `connect_finish` -- async connection
 - `disconnect_async` / `disconnect_finish` -- async disconnection
 - `send_message_async` / `send_message_finish` -- async message send
+- `set_typing` -- send typing indicator (optional, NULL = no-op)
 
 Signals:
 - `"message-received"` -- emitted with an `LcInboundMessage`
