@@ -352,6 +352,30 @@ process_message_thread_func(
         &error
     );
 
+    /*
+     * If the session was being resumed but the conversation no longer
+     * exists (expired, deleted, etc.), clear the stale session ID and
+     * retry as a fresh session. This avoids permanent failure when
+     * persisted session IDs become invalid.
+     */
+    if (response == NULL && error != NULL &&
+        error->code == AI_ERROR_CLI_EXECUTION &&
+        strstr(error->message, "No conversation found") != NULL)
+    {
+        g_warning("Session '%s': stale session ID, retrying as new session",
+                  self->session_key);
+        g_clear_error(&error);
+
+        ai_cli_client_set_session_id(AI_CLI_CLIENT(self->ai_client), NULL);
+
+        response = ai_cli_client_chat_sync(
+            AI_CLI_CLIENT(self->ai_client),
+            messages,
+            cancellable,
+            &error
+        );
+    }
+
     g_list_free(messages);
 
     if (response == NULL) {
