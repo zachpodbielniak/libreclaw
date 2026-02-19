@@ -3,6 +3,17 @@
 LibreClaw uses a single YAML configuration file. All options, their
 types, defaults, and behavior are documented here.
 
+## Quick Start
+
+Generate a fully commented starter config:
+
+```bash
+mkdir -p ~/.libreclaw
+libreclaw --generate-config > ~/.libreclaw/config.yaml
+```
+
+Then open `~/.libreclaw/config.yaml` and edit to taste.
+
 ## Config File Location
 
 LibreClaw searches for configuration in this order:
@@ -350,6 +361,8 @@ AI prompt jobs get their own persistent session (keyed as
 | `-c` | `--config` | `FILE` | Path to the configuration YAML file. |
 | `-V` | `--version` | — | Print version and exit. |
 | `-h` | `--help` | — | Print help text and exit. |
+| — | `--generate-config` | — | Print a starter config YAML to stdout and exit. |
+| — | `--generate-systemd-service` | — | Print a systemd user service unit to stdout and exit. |
 
 ---
 

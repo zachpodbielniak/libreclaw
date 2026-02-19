@@ -79,37 +79,22 @@ All tests should pass. For verbose output: `make test-verbose`.
 The fastest way to try LibreClaw is with the local CLI channel, which
 reads from stdin and writes to stdout -- no Matrix server required.
 
-### 1. Create the Config Directory
+### 1. Generate a Starter Config
+
+LibreClaw can generate a fully commented config file for you:
 
 ```bash
 mkdir -p ~/.libreclaw
+libreclaw --generate-config > ~/.libreclaw/config.yaml
 ```
 
-### 2. Create a Minimal Config
+This produces a config with the local CLI channel enabled by default.
+Open `~/.libreclaw/config.yaml` in your editor and adjust as needed.
 
-Create `~/.libreclaw/config.yaml`:
+See the [Configuration Reference](configuration.md) for every option.
 
-```yaml
-agent:
-  name: "mybot"
-  workspace: "~/Documents/mybot"
-  identity_files:
-    - SOUL.md
-
-ai:
-  model: "sonnet"
-
-channels:
-  matrix:
-    enabled: false
-  local:
-    enabled: true
-
-session:
-  max_sessions: 1
-  timeout_minutes: 30
-  persist_dir: "~/.libreclaw/sessions"
-```
+> **Tip**: If you already know what you want, you can write a minimal
+> config by hand instead. See [Minimal Configs](configuration.md#minimal-configs).
 
 ### 3. Create the Agent Workspace
 
@@ -155,6 +140,41 @@ If your config is not at `~/.libreclaw/config.yaml`:
 
 ```bash
 ./build/release/libreclaw -c /path/to/my-config.yaml
+```
+
+## Running as a systemd Service
+
+For always-on operation (e.g., a Matrix bot), run LibreClaw as a
+systemd user service.
+
+### 1. Generate the Unit File
+
+```bash
+mkdir -p ~/.config/systemd/user
+libreclaw --generate-systemd-service > ~/.config/systemd/user/libreclaw.service
+```
+
+The generated unit file automatically uses the absolute path of the
+`libreclaw` binary that produced it. If you move the binary later,
+re-run the command to regenerate.
+
+### 2. Enable and Start
+
+```bash
+systemctl --user daemon-reload
+systemctl --user enable --now libreclaw
+```
+
+### 3. Check Logs
+
+```bash
+journalctl --user -u libreclaw -f
+```
+
+### 4. Restart After Config Changes
+
+```bash
+systemctl --user restart libreclaw
 ```
 
 ## Next Steps
