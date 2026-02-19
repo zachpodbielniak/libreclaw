@@ -39,6 +39,14 @@ struct _LcMatrixChannel
     guint           reconnect_timer_id;
     gint            reconnect_delay_ms;
 
+    /*
+     * Persistent display name cache: maps user_id (gchar*) to
+     * display_name (gchar*). Updated from m.room.member state events
+     * on each sync so display names are available even when state
+     * events are not re-sent in incremental syncs.
+     */
+    GHashTable     *display_name_cache;
+
     /* Cancellable for the sync loop so we can stop it on disconnect */
     GCancellable   *sync_cancellable;
 };
@@ -245,20 +253,81 @@ read_access_token_from_file(
 /* ========================================================================= */
 
 /**
+ * extract_member_display_names:
+ * @events: a JSON array of state or timeline events
+ * @table: (transfer none): a #GHashTable to populate with user_id -> display_name
+ *
+ * Scans a JSON array of Matrix events for m.room.member events and
+ * extracts the displayname from their content. Populates @table with
+ * user_id (state_key) as key and display name as value. If a user
+ * appears multiple times, the last occurrence wins.
+ */
+static void
+extract_member_display_names(
+    JsonArray  *events,
+    GHashTable *table
+){
+    guint i;
+    guint len;
+
+    if (events == NULL || table == NULL)
+        return;
+
+    len = json_array_get_length(events);
+
+    for (i = 0; i < len; i++) {
+        JsonObject *event;
+        const gchar *type;
+        const gchar *state_key;
+        JsonObject *content;
+        const gchar *displayname;
+
+        event = json_array_get_object_element(events, i);
+        if (event == NULL)
+            continue;
+
+        type = json_object_get_string_member(event, "type");
+        if (g_strcmp0(type, "m.room.member") != 0)
+            continue;
+
+        state_key = json_object_get_string_member(event, "state_key");
+        if (state_key == NULL)
+            continue;
+
+        content = json_object_get_object_member(event, "content");
+        if (content == NULL)
+            continue;
+
+        if (!json_object_has_member(content, "displayname"))
+            continue;
+
+        displayname = json_object_get_string_member(content, "displayname");
+        if (displayname != NULL && displayname[0] != '\0') {
+            g_hash_table_replace(table,
+                                 g_strdup(state_key),
+                                 g_strdup(displayname));
+        }
+    }
+}
+
+/**
  * process_timeline_events:
  * @self: the matrix channel
  * @room_id: the room from which the events originated
  * @events: a JSON array of timeline events
+ * @display_names: (nullable): a #GHashTable mapping user_id to display name
  *
  * Iterates over Matrix timeline events, filters for m.room.message
  * events not sent by the bot itself, and emits "message-received"
- * for each qualifying message.
+ * for each qualifying message. Uses @display_names to resolve
+ * human-readable sender names when available.
  */
 static void
 process_timeline_events(
     LcMatrixChannel *self,
     const gchar     *room_id,
-    JsonArray       *events
+    JsonArray       *events,
+    GHashTable      *display_names
 ){
     guint i;
     guint len;
@@ -343,8 +412,16 @@ process_timeline_events(
             }
         }
 
-        /* Extract sender display name from unsigned.sender if available */
-        sender_name = sender;
+        /*
+         * Resolve the sender's display name. First check the display_names
+         * table (populated from m.room.member state events), then fall back
+         * to the raw Matrix user ID.
+         */
+        sender_name = NULL;
+        if (display_names != NULL)
+            sender_name = (const gchar *)g_hash_table_lookup(display_names, sender);
+        if (sender_name == NULL)
+            sender_name = sender;
 
         g_debug("matrix-channel: message from %s in %s: %s\n",
                 sender, room_id, body);
@@ -405,11 +482,8 @@ process_sync_response(
         g_signal_emit_by_name(LC_CHANNEL(self), "connection-changed", TRUE);
     }
 
-    /* Skip processing events from the initial sync -- these are old messages */
-    if (is_initial_sync) {
-        g_debug("matrix-channel: initial sync complete, skipping historical events\n");
-        return;
-    }
+    if (is_initial_sync)
+        g_debug("matrix-channel: initial sync -- caching display names, skipping historical events\n");
 
     /* Parse rooms.join */
     if (!json_object_has_member(root, "rooms"))
@@ -449,7 +523,44 @@ process_sync_response(
         if (events == NULL)
             continue;
 
-        process_timeline_events(self, room_id, events);
+        /*
+         * Update the persistent display name cache from m.room.member
+         * state events. Check both the room's state block and the
+         * timeline itself, since membership events can appear in either.
+         * The cache persists across syncs so display names are available
+         * even when incremental syncs don't re-send member state.
+         */
+
+        /* State events (room member info from the sync state block) */
+        if (json_object_has_member(room_data, "state")) {
+            JsonObject *state_obj;
+
+            state_obj = json_object_get_object_member(room_data, "state");
+            if (state_obj != NULL &&
+                json_object_has_member(state_obj, "events"))
+            {
+                JsonArray *state_events;
+
+                state_events = json_object_get_array_member(
+                    state_obj, "events");
+                extract_member_display_names(
+                    state_events, self->display_name_cache);
+            }
+        }
+
+        /* Timeline events (membership changes within this sync batch) */
+        extract_member_display_names(events, self->display_name_cache);
+
+        /*
+         * Skip processing messages from the initial sync -- these are
+         * old messages. We still extract display names above so the
+         * cache is populated for subsequent incremental syncs.
+         */
+        if (is_initial_sync)
+            continue;
+
+        process_timeline_events(
+            self, room_id, events, self->display_name_cache);
     }
 
     g_list_free(room_ids);
@@ -1178,6 +1289,7 @@ lc_matrix_channel_finalize(GObject *object)
     g_free(self->since_token);
     g_strfreev(self->rooms);
     g_strfreev(self->allowed_without_mention);
+    g_hash_table_unref(self->display_name_cache);
 
     G_OBJECT_CLASS(lc_matrix_channel_parent_class)->finalize(object);
 }
@@ -1206,6 +1318,8 @@ lc_matrix_channel_init(LcMatrixChannel *self)
     self->state               = LC_CHANNEL_STATE_DISCONNECTED;
     self->reconnect_timer_id  = 0;
     self->reconnect_delay_ms  = INITIAL_RECONNECT_DELAY_MS;
+    self->display_name_cache  = g_hash_table_new_full(
+        g_str_hash, g_str_equal, g_free, g_free);
     self->sync_cancellable    = NULL;
 }
 

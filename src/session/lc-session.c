@@ -432,10 +432,26 @@ process_message_thread_func(
             );
         }
 
-        if (pre_output != NULL)
-            final_body = g_strdup_printf("%s\n%s", pre_output, body);
-        else
-            final_body = g_strdup(body);
+        /*
+         * Build the final message body. If a sender display name is
+         * available (e.g. from Matrix member state), prepend it so
+         * the AI knows who is speaking.
+         */
+        {
+            const gchar *sender_name;
+
+            sender_name = lc_inbound_message_get_sender_name(msg);
+
+            if (pre_output != NULL && sender_name != NULL)
+                final_body = g_strdup_printf(
+                    "%s\n[%s]: %s", pre_output, sender_name, body);
+            else if (pre_output != NULL)
+                final_body = g_strdup_printf("%s\n%s", pre_output, body);
+            else if (sender_name != NULL)
+                final_body = g_strdup_printf("[%s]: %s", sender_name, body);
+            else
+                final_body = g_strdup(body);
+        }
     }
 
     /* Build a single user message from the (possibly augmented) body */
