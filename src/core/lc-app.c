@@ -385,6 +385,18 @@ lc_app_run(LcApp *self)
         workspace
     );
 
+    /* Configure lifecycle hooks before loading persisted sessions,
+     * so that restored sessions receive hooks via get_or_create. */
+    {
+        LcHooks *hooks;
+
+        hooks = lc_config_get_hooks(self->config);
+        if (hooks != NULL) {
+            lc_session_manager_set_hooks(self->session_manager, hooks);
+            g_info("Lifecycle hooks enabled");
+        }
+    }
+
     /* Configure session persistence if persist_dir is set */
     {
         const gchar *persist_dir;
@@ -402,17 +414,6 @@ lc_app_run(LcApp *self)
                           error->message);
                 g_clear_error(&error);
             }
-        }
-    }
-
-    /* Configure lifecycle hooks if enabled */
-    {
-        LcHooks *hooks;
-
-        hooks = lc_config_get_hooks(self->config);
-        if (hooks != NULL) {
-            lc_session_manager_set_hooks(self->session_manager, hooks);
-            g_info("Lifecycle hooks enabled");
         }
     }
 
