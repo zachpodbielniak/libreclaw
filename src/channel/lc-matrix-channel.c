@@ -222,13 +222,21 @@ read_access_token_from_file(
     }
 
     obj = json_node_get_object(root);
-    if (!json_object_has_member(obj, "accessToken")) {
+
+    /*
+     * Prefer "access_token" (snake_case, consistent with YAML config)
+     * but also accept "accessToken" (camelCase) for compatibility.
+     */
+    if (json_object_has_member(obj, "access_token"))
+        token = json_object_get_string_member(obj, "access_token");
+    else if (json_object_has_member(obj, "accessToken"))
+        token = json_object_get_string_member(obj, "accessToken");
+    else {
         g_set_error(error, LC_ERROR, LC_ERROR_CHANNEL_AUTH,
-                    "Access token file missing 'accessToken' field");
+                    "Access token file missing 'access_token' field");
         return NULL;
     }
 
-    token = json_object_get_string_member(obj, "accessToken");
     return g_strdup(token);
 }
 

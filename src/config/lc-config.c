@@ -526,7 +526,9 @@ lc_config_get_channel_enabled(
     if (val == NULL)
         return FALSE;
 
-    return g_ascii_strcasecmp(val, "true") == 0;
+    return g_ascii_strcasecmp(val, "true") == 0 ||
+           g_ascii_strcasecmp(val, "yes") == 0  ||
+           g_str_equal(val, "1");
 }
 
 /**
