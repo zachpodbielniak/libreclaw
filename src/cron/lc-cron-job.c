@@ -21,6 +21,9 @@ struct _LcCronJob {
     LcCronPayloadKind  payload_kind;
     gchar             *payload;
     gboolean           enabled;
+    gchar             *output_channel;   /* nullable */
+    gchar             *output_room;      /* nullable */
+    gchar             *output_thread;    /* nullable */
 };
 
 G_DEFINE_BOXED_TYPE(LcCronJob, lc_cron_job,
@@ -34,9 +37,13 @@ G_DEFINE_BOXED_TYPE(LcCronJob, lc_cron_job,
  * @payload_kind: what kind of action the job performs
  * @payload: the shell command or AI prompt string
  * @enabled: whether the job should be scheduled immediately
+ * @output_channel: (nullable): channel ID to send results to
+ * @output_room: (nullable): target room within the channel
+ * @output_thread: (nullable): target thread within the room
  *
  * Creates a new cron job definition. All string parameters are
- * copied internally.
+ * copied internally. The output fields are optional -- when
+ * @output_channel is %NULL, job results are only logged.
  *
  * Returns: (transfer full): a newly allocated #LcCronJob
  */
@@ -46,7 +53,10 @@ lc_cron_job_new(
     guint              interval_seconds,
     LcCronPayloadKind  payload_kind,
     const gchar       *payload,
-    gboolean           enabled
+    gboolean           enabled,
+    const gchar       *output_channel,
+    const gchar       *output_room,
+    const gchar       *output_thread
 ){
     LcCronJob *job;
 
@@ -59,6 +69,9 @@ lc_cron_job_new(
     job->payload_kind     = payload_kind;
     job->payload          = g_strdup(payload);
     job->enabled          = enabled;
+    job->output_channel   = g_strdup(output_channel);
+    job->output_room      = g_strdup(output_room);
+    job->output_thread    = g_strdup(output_thread);
 
     return job;
 }
@@ -80,7 +93,10 @@ lc_cron_job_copy(const LcCronJob *job)
                            job->interval_seconds,
                            job->payload_kind,
                            job->payload,
-                           job->enabled);
+                           job->enabled,
+                           job->output_channel,
+                           job->output_room,
+                           job->output_thread);
 }
 
 /**
@@ -97,6 +113,9 @@ lc_cron_job_free(LcCronJob *job)
 
     g_free(job->name);
     g_free(job->payload);
+    g_free(job->output_channel);
+    g_free(job->output_room);
+    g_free(job->output_thread);
     g_slice_free(LcCronJob, job);
 }
 
@@ -174,4 +193,52 @@ lc_cron_job_get_enabled(const LcCronJob *job)
 {
     g_return_val_if_fail(job != NULL, FALSE);
     return job->enabled;
+}
+
+/**
+ * lc_cron_job_get_output_channel:
+ * @job: an #LcCronJob
+ *
+ * Returns the channel ID that this job's results should be sent to,
+ * or %NULL if results should only be logged.
+ *
+ * Returns: (transfer none) (nullable): the output channel ID
+ */
+const gchar *
+lc_cron_job_get_output_channel(const LcCronJob *job)
+{
+    g_return_val_if_fail(job != NULL, NULL);
+    return job->output_channel;
+}
+
+/**
+ * lc_cron_job_get_output_room:
+ * @job: an #LcCronJob
+ *
+ * Returns the target room ID within the output channel, or %NULL
+ * if no specific room is targeted.
+ *
+ * Returns: (transfer none) (nullable): the output room ID
+ */
+const gchar *
+lc_cron_job_get_output_room(const LcCronJob *job)
+{
+    g_return_val_if_fail(job != NULL, NULL);
+    return job->output_room;
+}
+
+/**
+ * lc_cron_job_get_output_thread:
+ * @job: an #LcCronJob
+ *
+ * Returns the target thread ID within the output room, or %NULL
+ * if no specific thread is targeted.
+ *
+ * Returns: (transfer none) (nullable): the output thread ID
+ */
+const gchar *
+lc_cron_job_get_output_thread(const LcCronJob *job)
+{
+    g_return_val_if_fail(job != NULL, NULL);
+    return job->output_thread;
 }

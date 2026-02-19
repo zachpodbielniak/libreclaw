@@ -10,7 +10,7 @@
  * test_cron_job_new:
  *
  * Creates a cron job with shell_command payload kind and verifies
- * every getter returns the expected value.
+ * every getter returns the expected value. Output fields are NULL.
  */
 static void
 test_cron_job_new(void)
@@ -22,7 +22,10 @@ test_cron_job_new(void)
         60,                             /* interval_seconds */
         LC_CRON_PAYLOAD_SHELL_COMMAND,  /* payload_kind     */
         "echo hello",                   /* payload          */
-        TRUE                            /* enabled          */
+        TRUE,                           /* enabled          */
+        NULL,                           /* output_channel   */
+        NULL,                           /* output_room      */
+        NULL                            /* output_thread    */
     );
     g_assert_nonnull(job);
 
@@ -32,6 +35,9 @@ test_cron_job_new(void)
                     LC_CRON_PAYLOAD_SHELL_COMMAND);
     g_assert_cmpstr(lc_cron_job_get_payload(job), ==, "echo hello");
     g_assert_true(lc_cron_job_get_enabled(job));
+    g_assert_null(lc_cron_job_get_output_channel(job));
+    g_assert_null(lc_cron_job_get_output_room(job));
+    g_assert_null(lc_cron_job_get_output_thread(job));
 
     lc_cron_job_free(job);
 }
@@ -52,7 +58,10 @@ test_cron_job_ai_prompt(void)
         3600,                       /* interval_seconds */
         LC_CRON_PAYLOAD_AI_PROMPT,  /* payload_kind     */
         "Summarise today's events", /* payload          */
-        FALSE                       /* enabled          */
+        FALSE,                      /* enabled          */
+        NULL,                       /* output_channel   */
+        NULL,                       /* output_room      */
+        NULL                        /* output_thread    */
     );
     g_assert_nonnull(job);
 
@@ -70,8 +79,8 @@ test_cron_job_ai_prompt(void)
 /**
  * test_cron_job_copy:
  *
- * Copies a cron job and verifies that the copy is an independent
- * allocation with identical field values.
+ * Copies a cron job with output fields set and verifies that the
+ * copy is an independent allocation with identical field values.
  */
 static void
 test_cron_job_copy(void)
@@ -83,7 +92,10 @@ test_cron_job_copy(void)
         "backup", 120,
         LC_CRON_PAYLOAD_SHELL_COMMAND,
         "tar czf /tmp/backup.tar.gz /data",
-        TRUE
+        TRUE,
+        "matrix",
+        "!room:example.com",
+        "thread-123"
     );
     g_assert_nonnull(orig);
 
@@ -101,9 +113,76 @@ test_cron_job_copy(void)
                     lc_cron_job_get_payload(orig));
     g_assert_cmpint(lc_cron_job_get_enabled(copy), ==,
                     lc_cron_job_get_enabled(orig));
+    g_assert_cmpstr(lc_cron_job_get_output_channel(copy), ==,
+                    lc_cron_job_get_output_channel(orig));
+    g_assert_cmpstr(lc_cron_job_get_output_room(copy), ==,
+                    lc_cron_job_get_output_room(orig));
+    g_assert_cmpstr(lc_cron_job_get_output_thread(copy), ==,
+                    lc_cron_job_get_output_thread(orig));
 
     lc_cron_job_free(orig);
     lc_cron_job_free(copy);
+}
+
+/**
+ * test_cron_job_output_routing:
+ *
+ * Creates a cron job with output routing fields set and verifies
+ * all output getters return the expected values.
+ */
+static void
+test_cron_job_output_routing(void)
+{
+    LcCronJob *job;
+
+    job = lc_cron_job_new(
+        "report",
+        1800,
+        LC_CRON_PAYLOAD_AI_PROMPT,
+        "Generate daily report",
+        TRUE,
+        "matrix",
+        "!reports:example.com",
+        "thread-abc"
+    );
+    g_assert_nonnull(job);
+
+    g_assert_cmpstr(lc_cron_job_get_output_channel(job), ==, "matrix");
+    g_assert_cmpstr(lc_cron_job_get_output_room(job), ==,
+                    "!reports:example.com");
+    g_assert_cmpstr(lc_cron_job_get_output_thread(job), ==, "thread-abc");
+
+    lc_cron_job_free(job);
+}
+
+/**
+ * test_cron_job_output_null:
+ *
+ * Creates a cron job without output routing and verifies all output
+ * getters return NULL.
+ */
+static void
+test_cron_job_output_null(void)
+{
+    LcCronJob *job;
+
+    job = lc_cron_job_new(
+        "silent-job",
+        300,
+        LC_CRON_PAYLOAD_SHELL_COMMAND,
+        "echo ping",
+        TRUE,
+        NULL,
+        NULL,
+        NULL
+    );
+    g_assert_nonnull(job);
+
+    g_assert_null(lc_cron_job_get_output_channel(job));
+    g_assert_null(lc_cron_job_get_output_room(job));
+    g_assert_null(lc_cron_job_get_output_thread(job));
+
+    lc_cron_job_free(job);
 }
 
 /* ========================================================================= */
@@ -118,6 +197,8 @@ main(int argc, char *argv[])
     g_test_add_func("/cron-job/new", test_cron_job_new);
     g_test_add_func("/cron-job/ai-prompt", test_cron_job_ai_prompt);
     g_test_add_func("/cron-job/copy", test_cron_job_copy);
+    g_test_add_func("/cron-job/output-routing", test_cron_job_output_routing);
+    g_test_add_func("/cron-job/output-null", test_cron_job_output_null);
 
     return g_test_run();
 }

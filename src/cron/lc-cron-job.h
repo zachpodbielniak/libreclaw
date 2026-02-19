@@ -31,11 +31,17 @@ GType lc_cron_job_get_type(void) G_GNUC_CONST;
  * @payload_kind: what kind of action the job performs
  * @payload: the shell command or AI prompt string
  * @enabled: whether the job should be scheduled immediately
+ * @output_channel: (nullable): channel ID to send results to
+ * @output_room: (nullable): target room within the channel
+ * @output_thread: (nullable): target thread within the room
  *
  * Creates a new cron job definition. The @payload is interpreted
  * according to @payload_kind: for %LC_CRON_PAYLOAD_SHELL_COMMAND it
  * is executed as a shell command, for %LC_CRON_PAYLOAD_AI_PROMPT it
  * is sent through an AI session.
+ *
+ * If @output_channel is non-%NULL, job results are sent to that
+ * channel after execution. If %NULL, results are only logged.
  *
  * Returns: (transfer full): a new #LcCronJob
  */
@@ -45,7 +51,10 @@ lc_cron_job_new(
     guint              interval_seconds,
     LcCronPayloadKind  payload_kind,
     const gchar       *payload,
-    gboolean           enabled
+    gboolean           enabled,
+    const gchar       *output_channel,
+    const gchar       *output_room,
+    const gchar       *output_thread
 );
 
 /**
@@ -124,6 +133,42 @@ lc_cron_job_get_payload(const LcCronJob *job);
  */
 gboolean
 lc_cron_job_get_enabled(const LcCronJob *job);
+
+/**
+ * lc_cron_job_get_output_channel:
+ * @job: an #LcCronJob
+ *
+ * Returns the channel ID that this job's results should be sent to,
+ * or %NULL if results should only be logged.
+ *
+ * Returns: (transfer none) (nullable): the output channel ID
+ */
+const gchar *
+lc_cron_job_get_output_channel(const LcCronJob *job);
+
+/**
+ * lc_cron_job_get_output_room:
+ * @job: an #LcCronJob
+ *
+ * Returns the target room ID within the output channel, or %NULL
+ * if no specific room is targeted.
+ *
+ * Returns: (transfer none) (nullable): the output room ID
+ */
+const gchar *
+lc_cron_job_get_output_room(const LcCronJob *job);
+
+/**
+ * lc_cron_job_get_output_thread:
+ * @job: an #LcCronJob
+ *
+ * Returns the target thread ID within the output room, or %NULL
+ * if no specific thread is targeted.
+ *
+ * Returns: (transfer none) (nullable): the output thread ID
+ */
+const gchar *
+lc_cron_job_get_output_thread(const LcCronJob *job);
 
 G_DEFINE_AUTOPTR_CLEANUP_FUNC(LcCronJob, lc_cron_job_free)
 

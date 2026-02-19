@@ -837,7 +837,11 @@ lc_config_get_plugin_boolean(
  * Parses the "cron" sequence from the configuration and builds a
  * #GPtrArray of #LcCronJob objects. Each entry in the YAML sequence
  * is a mapping with keys: name, interval_seconds, payload_kind,
- * command (for shell) or prompt (for ai_prompt), and enabled.
+ * command (for shell) or prompt (for ai_prompt), enabled, and an
+ * optional output sub-mapping (channel, room, thread).
+ *
+ * Invalid entries are skipped with a warning. Duplicate job names
+ * are rejected.
  *
  * Returns: (transfer none) (element-type LcCronJob) (nullable): the
  *   array of cron jobs, or %NULL if none are configured
@@ -876,24 +880,48 @@ lc_config_get_cron_jobs(LcConfig *self)
         const gchar       *payload;
         const gchar       *enabled_str;
         gboolean           enabled;
+        const gchar       *out_channel = NULL;
+        const gchar       *out_room    = NULL;
+        const gchar       *out_thread  = NULL;
+        YamlMapping       *output_map;
+        gboolean           duplicate;
+        guint              j;
         LcCronJob         *job;
 
         node = yaml_sequence_get_element(seq, i);
-        if (yaml_node_get_node_type(node) != YAML_NODE_MAPPING)
+        if (yaml_node_get_node_type(node) != YAML_NODE_MAPPING) {
+            g_warning("Cron entry %u: not a mapping, skipping", i);
             continue;
+        }
 
         entry = yaml_node_get_mapping(node);
 
         name = yaml_mapping_get_string_member(entry, "name");
-        if (name == NULL)
+        if (name == NULL) {
+            g_warning("Cron entry %u: missing 'name', skipping", i);
             continue;
+        }
 
         interval = yaml_mapping_get_int_member(entry, "interval_seconds");
-        if (interval <= 0)
+        if (interval <= 0) {
+            g_warning("Cron '%s': invalid interval_seconds "
+                      "(%" G_GINT64_FORMAT "), skipping",
+                      name, interval);
             continue;
+        }
 
         kind_str = yaml_mapping_get_string_member(entry, "payload_kind");
         kind     = parse_payload_kind(kind_str);
+
+        /* Warn on unrecognized payload_kind values */
+        if (kind_str != NULL &&
+            !g_str_equal(kind_str, "shell_command") &&
+            !g_str_equal(kind_str, "ai_prompt"))
+        {
+            g_warning("Cron '%s': unknown payload_kind '%s', "
+                      "defaulting to shell_command",
+                      name, kind_str);
+        }
 
         /* pick the right payload key based on kind */
         if (kind == LC_CRON_PAYLOAD_AI_PROMPT)
@@ -901,8 +929,13 @@ lc_config_get_cron_jobs(LcConfig *self)
         else
             payload = yaml_mapping_get_string_member(entry, "command");
 
-        if (payload == NULL)
+        if (payload == NULL) {
+            g_warning("Cron '%s': missing '%s' for payload_kind '%s', skipping",
+                      name,
+                      kind == LC_CRON_PAYLOAD_AI_PROMPT ? "prompt" : "command",
+                      kind_str ? kind_str : "shell_command");
             continue;
+        }
 
         /* "enabled" defaults to TRUE if not specified */
         enabled_str = yaml_mapping_get_string_member(entry, "enabled");
@@ -913,7 +946,31 @@ lc_config_get_cron_jobs(LcConfig *self)
         else
             enabled = TRUE;
 
-        job = lc_cron_job_new(name, (guint)interval, kind, payload, enabled);
+        /* Parse optional output routing sub-mapping */
+        output_map = yaml_mapping_get_mapping_member(entry, "output");
+        if (output_map != NULL) {
+            out_channel = yaml_mapping_get_string_member(output_map, "channel");
+            out_room    = yaml_mapping_get_string_member(output_map, "room");
+            out_thread  = yaml_mapping_get_string_member(output_map, "thread");
+        }
+
+        /* Reject duplicate names */
+        duplicate = FALSE;
+        for (j = 0; j < self->cron_jobs->len; j++) {
+            LcCronJob *existing = (LcCronJob *)g_ptr_array_index(
+                self->cron_jobs, j);
+            if (g_str_equal(lc_cron_job_get_name(existing), name)) {
+                g_warning("Cron '%s': duplicate name (entry %u), skipping",
+                          name, i);
+                duplicate = TRUE;
+                break;
+            }
+        }
+        if (duplicate)
+            continue;
+
+        job = lc_cron_job_new(name, (guint)interval, kind, payload, enabled,
+                              out_channel, out_room, out_thread);
         g_ptr_array_add(self->cron_jobs, job);
     }
 

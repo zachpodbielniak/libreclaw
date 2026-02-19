@@ -49,8 +49,14 @@ cron:
     payload_kind: "ai_prompt"
     prompt: "Check vimban for any assigned tickets in ready status"
     enabled: true
+    # output:
+    #   channel: "matrix"
+    #   room: "!roomid:matrix.example.com"
   - name: "email-check"
     interval_seconds: 1800
     payload_kind: "ai_prompt"
     prompt: "Check email for forwarded messages from user@example.com"
     enabled: true
+    # output:
+    #   channel: "matrix"
+    #   room: "!roomid:matrix.example.com"

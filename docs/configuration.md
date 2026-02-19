@@ -310,12 +310,19 @@ either a shell command or an AI prompt.
 
 | Key | Type | Required | Default | Description |
 |-----|------|----------|---------|-------------|
-| `name` | string | yes | — | Unique name for the job. Used as the session key suffix for AI prompt jobs (`cron::name`). |
+| `name` | string | yes | — | Unique name for the job. Must be unique across all cron entries. Used as the session key suffix for AI prompt jobs (`cron::name`). |
 | `interval_seconds` | integer | yes | — | How often the job fires, in seconds. Must be greater than 0. |
-| `payload_kind` | string | no | `"shell_command"` | Type of payload: `"shell_command"` or `"ai_prompt"`. |
+| `payload_kind` | string | no | `"shell_command"` | Type of payload: `"shell_command"` or `"ai_prompt"`. Unknown values produce a warning and default to `"shell_command"`. |
 | `command` | string | conditional | — | Shell command to execute. Required when `payload_kind` is `"shell_command"`. Executed via `/bin/sh -c`. |
 | `prompt` | string | conditional | — | AI prompt to send. Required when `payload_kind` is `"ai_prompt"`. Routed through a dedicated session keyed as `cron::name`. |
 | `enabled` | boolean | no | `true` | Enable or disable this job. |
+| `output` | mapping | no | — | Optional output routing. If set, job results are sent to the specified channel. |
+| `output.channel` | string | no | — | Channel ID to send results to (e.g., `"matrix"`, `"local"`). Required for output to work. |
+| `output.room` | string | no | — | Target room ID within the channel. Optional. |
+| `output.thread` | string | no | — | Target thread ID within the room. Optional. |
+
+Jobs with missing required fields, invalid `interval_seconds`, or
+duplicate names are skipped with a warning.
 
 ### Cron Job Examples
 
@@ -339,6 +346,20 @@ cron:
     payload_kind: "ai_prompt"
     prompt: "Check for any new tickets assigned to me"
     enabled: true
+```
+
+**AI prompt with output** -- send results to a Matrix room:
+
+```yaml
+cron:
+  - name: "daily-report"
+    interval_seconds: 86400
+    payload_kind: "ai_prompt"
+    prompt: "Generate a daily summary of activity"
+    enabled: true
+    output:
+      channel: "matrix"
+      room: "!reports:example.com"
 ```
 
 AI prompt jobs get their own persistent session (keyed as

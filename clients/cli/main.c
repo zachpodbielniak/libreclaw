@@ -165,11 +165,16 @@ static const gchar default_config_yaml[] =
     "# or an AI prompt.\n"
     "#\n"
     "# name:              Unique job name. Used as session key for AI prompts.\n"
+    "#                     Must be unique across all cron entries.\n"
     "# interval_seconds:  How often the job fires (must be > 0).\n"
     "# payload_kind:      \"shell_command\" or \"ai_prompt\" (default: shell_command).\n"
     "# command:           Shell command (required for shell_command).\n"
     "# prompt:            AI prompt text (required for ai_prompt).\n"
     "# enabled:           Enable/disable this job (default: true).\n"
+    "# output:            Optional. Route results to a channel.\n"
+    "#   channel:          Channel ID (e.g., \"matrix\", \"local\").\n"
+    "#   room:             Target room ID (optional).\n"
+    "#   thread:           Target thread ID (optional).\n"
     "#\n"
     "# cron:\n"
     "#   - name: \"health-check\"\n"
@@ -181,7 +186,10 @@ static const gchar default_config_yaml[] =
     "#     interval_seconds: 1800\n"
     "#     payload_kind: \"ai_prompt\"\n"
     "#     prompt: \"Check for any new tickets assigned to me\"\n"
-    "#     enabled: true\n";
+    "#     enabled: true\n"
+    "#     output:\n"
+    "#       channel: \"matrix\"\n"
+    "#       room: \"!roomid:matrix.example.com\"\n";
 
 /**
  * generate_systemd_service:

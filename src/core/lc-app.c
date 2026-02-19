@@ -543,6 +543,24 @@ lc_app_run(LcApp *self)
                      G_CALLBACK(on_cron_job_triggered), self);
 
     lc_cron_scheduler_start(self->cron_scheduler);
+
+    /* Per-job startup logging */
+    if (cron_jobs != NULL) {
+        guint ci;
+        for (ci = 0; ci < cron_jobs->len; ci++) {
+            LcCronJob   *cj = (LcCronJob *)g_ptr_array_index(cron_jobs, ci);
+            const gchar *out_ch = lc_cron_job_get_output_channel(cj);
+
+            g_info("  cron: '%s' every %us (%s)%s%s%s",
+                   lc_cron_job_get_name(cj),
+                   lc_cron_job_get_interval_seconds(cj),
+                   lc_cron_job_get_payload_kind(cj) == LC_CRON_PAYLOAD_AI_PROMPT
+                       ? "ai_prompt" : "shell_command",
+                   lc_cron_job_get_enabled(cj) ? "" : " [disabled]",
+                   out_ch ? " -> " : "",
+                   out_ch ? out_ch : "");
+        }
+    }
     g_info("Cron scheduler started with %u job(s)",
            cron_jobs ? cron_jobs->len : 0);
 
@@ -851,6 +869,108 @@ out:
 /* ------------------------------------------------------------------ */
 
 /**
+ * CronFinishData:
+ * @app_ref: weak reference to the owning #LcApp
+ * @name: the cron job name (owned)
+ * @out_channel: (nullable): target channel ID for results (owned)
+ * @out_room: (nullable): target room within the channel (owned)
+ * @out_thread: (nullable): target thread within the room (owned)
+ *
+ * Context carried through cron async callbacks so the finish handler
+ * can route results to the configured output channel.
+ */
+typedef struct {
+    GWeakRef  app_ref;
+    gchar    *name;
+    gchar    *out_channel;
+    gchar    *out_room;
+    gchar    *out_thread;
+} CronFinishData;
+
+static CronFinishData *
+cron_finish_data_new(
+    LcApp       *app,
+    const gchar *name,
+    const gchar *out_channel,
+    const gchar *out_room,
+    const gchar *out_thread
+){
+    CronFinishData *data;
+
+    data = g_slice_new0(CronFinishData);
+    g_weak_ref_init(&data->app_ref, app);
+    data->name        = g_strdup(name);
+    data->out_channel = g_strdup(out_channel);
+    data->out_room    = g_strdup(out_room);
+    data->out_thread  = g_strdup(out_thread);
+
+    return data;
+}
+
+static void
+cron_finish_data_free(CronFinishData *data)
+{
+    if (data == NULL)
+        return;
+
+    g_weak_ref_clear(&data->app_ref);
+    g_free(data->name);
+    g_free(data->out_channel);
+    g_free(data->out_room);
+    g_free(data->out_thread);
+    g_slice_free(CronFinishData, data);
+}
+
+/**
+ * cron_send_to_channel:
+ * @data: the cron finish context
+ * @body: the message body to send
+ *
+ * Sends a cron job result to the configured output channel.
+ * If no output channel is configured, this is a no-op.
+ * Fire-and-forget -- errors are logged but do not propagate.
+ */
+static void
+cron_send_to_channel(
+    CronFinishData *data,
+    const gchar    *body
+){
+    g_autoptr(LcApp)         app = NULL;
+    LcChannel               *channel;
+    LcOutboundMessage       *msg;
+
+    if (data->out_channel == NULL)
+        return;
+
+    if (body == NULL || body[0] == '\0')
+        return;
+
+    app = (LcApp *)g_weak_ref_get(&data->app_ref);
+    if (app == NULL)
+        return;
+
+    channel = lc_channel_manager_get_channel(app->channel_manager,
+                                             data->out_channel);
+    if (channel == NULL) {
+        g_warning("Cron '%s': output channel '%s' not found",
+                  data->name, data->out_channel);
+        return;
+    }
+
+    msg = lc_outbound_message_new(
+        data->out_channel,
+        data->out_room,
+        NULL,               /* target_user */
+        body,
+        NULL,               /* html_body   */
+        data->out_thread
+    );
+
+    lc_channel_send_message_async(channel, msg, NULL, NULL, NULL);
+    lc_outbound_message_free(msg);
+}
+
+/**
  * on_cron_job_triggered:
  * @scheduler: the cron scheduler that fired the job
  * @job: the cron job definition that triggered
@@ -858,7 +978,8 @@ out:
  *
  * Dispatches a cron job based on its payload kind. Shell commands are
  * executed via GSubprocess, AI prompts are routed through a dedicated
- * cron session in the session manager.
+ * cron session in the session manager. Results are sent to the
+ * configured output channel if one is set.
  */
 static void
 on_cron_job_triggered(
@@ -870,6 +991,7 @@ on_cron_job_triggered(
     LcCronPayloadKind  kind;
     const gchar       *payload;
     const gchar       *name;
+    CronFinishData    *data;
 
     (void)scheduler;
 
@@ -878,6 +1000,13 @@ on_cron_job_triggered(
     name    = lc_cron_job_get_name(job);
 
     g_info("Cron job triggered: '%s'", name);
+
+    data = cron_finish_data_new(
+        self, name,
+        lc_cron_job_get_output_channel(job),
+        lc_cron_job_get_output_room(job),
+        lc_cron_job_get_output_thread(job)
+    );
 
     if (kind == LC_CRON_PAYLOAD_SHELL_COMMAND) {
         /*
@@ -897,13 +1026,14 @@ on_cron_job_triggered(
             g_warning("Cron '%s': failed to spawn command: %s",
                       name, error->message);
             g_error_free(error);
+            cron_finish_data_free(data);
             return;
         }
 
         g_subprocess_communicate_utf8_async(
             proc, NULL, NULL,
             on_cron_shell_finish,
-            g_strdup(name)
+            data
         );
 
         g_object_unref(proc);
@@ -925,6 +1055,7 @@ on_cron_job_triggered(
 
         if (session == NULL) {
             g_warning("Cron '%s': session limit reached, skipping", name);
+            cron_finish_data_free(data);
             return;
         }
 
@@ -942,10 +1073,12 @@ on_cron_job_triggered(
         lc_session_process_message_async(
             session, msg, NULL,
             on_cron_ai_finish,
-            g_strdup(name)
+            data
         );
 
         lc_inbound_message_free(msg);
+    } else {
+        cron_finish_data_free(data);
     }
 }
 
@@ -953,9 +1086,10 @@ on_cron_job_triggered(
  * on_cron_shell_finish:
  * @source: the #GSubprocess
  * @result: the async result
- * @user_data: the job name string (owned, must be freed)
+ * @user_data: a #CronFinishData (owned, must be freed)
  *
- * Logs the result of a cron shell command execution.
+ * Logs the result of a cron shell command and sends output to the
+ * configured channel if one is set.
  */
 static void
 on_cron_shell_finish(
@@ -963,8 +1097,8 @@ on_cron_shell_finish(
     GAsyncResult *result,
     gpointer      user_data
 ){
-    GSubprocess  *proc = G_SUBPROCESS(source);
-    gchar        *name = (gchar *)user_data;
+    GSubprocess    *proc = G_SUBPROCESS(source);
+    CronFinishData *data = (CronFinishData *)user_data;
     g_autofree gchar *stdout_buf = NULL;
     GError       *error = NULL;
 
@@ -972,30 +1106,33 @@ on_cron_shell_finish(
                                          &stdout_buf, NULL, &error);
     if (error != NULL) {
         g_warning("Cron '%s': command communication failed: %s",
-                  name, error->message);
+                  data->name, error->message);
         g_error_free(error);
     } else if (g_subprocess_get_successful(proc)) {
-        if (stdout_buf != NULL && stdout_buf[0] != '\0')
-            g_info("Cron '%s' output: %s", name, g_strstrip(stdout_buf));
-        else
-            g_info("Cron '%s': completed successfully", name);
+        if (stdout_buf != NULL && stdout_buf[0] != '\0') {
+            g_info("Cron '%s' output: %s", data->name, g_strstrip(stdout_buf));
+            cron_send_to_channel(data, g_strstrip(stdout_buf));
+        } else {
+            g_info("Cron '%s': completed successfully", data->name);
+        }
     } else {
-        g_warning("Cron '%s': command exited with non-zero status", name);
+        g_warning("Cron '%s': command exited with non-zero status", data->name);
         if (stdout_buf != NULL && stdout_buf[0] != '\0')
-            g_warning("Cron '%s' output: %s", name, g_strstrip(stdout_buf));
+            g_warning("Cron '%s' output: %s", data->name,
+                      g_strstrip(stdout_buf));
     }
 
-    g_free(name);
+    cron_finish_data_free(data);
 }
 
 /**
  * on_cron_ai_finish:
  * @source: the #LcSession
  * @result: the async result
- * @user_data: the job name string (owned, must be freed)
+ * @user_data: a #CronFinishData (owned, must be freed)
  *
- * Logs the result of a cron AI prompt. The AI response is logged
- * but not sent to any channel since cron jobs are internal tasks.
+ * Logs the result of a cron AI prompt and sends the response to the
+ * configured output channel if one is set.
  */
 static void
 on_cron_ai_finish(
@@ -1004,19 +1141,21 @@ on_cron_ai_finish(
     gpointer      user_data
 ){
     LcSession                   *session  = LC_SESSION(source);
-    gchar                       *name     = (gchar *)user_data;
+    CronFinishData              *data     = (CronFinishData *)user_data;
     g_autoptr(LcOutboundMessage) outbound = NULL;
     GError                      *error    = NULL;
 
     outbound = lc_session_process_message_finish(session, result, &error);
     if (outbound == NULL) {
         g_warning("Cron '%s': AI processing failed: %s",
-                  name, error ? error->message : "unknown error");
+                  data->name, error ? error->message : "unknown error");
         g_clear_error(&error);
     } else {
+        const gchar *body = lc_outbound_message_get_body(outbound);
         g_info("Cron '%s': AI response received (%zu bytes)",
-               name, strlen(lc_outbound_message_get_body(outbound)));
+               data->name, strlen(body));
+        cron_send_to_channel(data, body);
     }
 
-    g_free(name);
+    cron_finish_data_free(data);
 }
