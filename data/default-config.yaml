@@ -46,6 +46,12 @@ session:
   #   "sender_room" (default) - one session per sender per room
   #   "room"                  - one shared session per room (all users share it)
 
+  # Shell commands to run when a new claude -p session starts.
+  # Their stdout is appended to the system prompt. Skipped on resume.
+  # on_new_session:
+  #   - "agent_memories bootstrap --format markdown"
+  #   - "/path/to/custom-bootstrap.sh"
+
 cron:
   - name: "vimban-check"
     interval_seconds: 1800

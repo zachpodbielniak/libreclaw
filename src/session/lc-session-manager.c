@@ -27,6 +27,7 @@ struct _LcSessionManager
     gchar       *system_prompt;
     gchar       *workspace;
     gchar       *persist_dir;
+    GStrv        on_new_commands;
     guint        reap_timer_id;
 };
 
@@ -78,6 +79,7 @@ lc_session_manager_finalize(GObject *object)
     g_free(self->system_prompt);
     g_free(self->workspace);
     g_free(self->persist_dir);
+    g_strfreev(self->on_new_commands);
 
     G_OBJECT_CLASS(lc_session_manager_parent_class)->finalize(object);
 }
@@ -200,6 +202,10 @@ lc_session_manager_get_or_create(
         self->system_prompt,
         self->workspace
     );
+
+    /* Pass on_new_session hooks to the session */
+    if (self->on_new_commands != NULL)
+        lc_session_set_on_new_commands(session, self->on_new_commands);
 
     g_hash_table_insert(self->sessions,
                         g_strdup(session_key),
@@ -330,6 +336,26 @@ lc_session_manager_set_persist_dir(
 
     g_free(self->persist_dir);
     self->persist_dir = g_strdup(persist_dir);
+}
+
+/**
+ * lc_session_manager_set_on_new_commands:
+ * @self: an #LcSessionManager
+ * @commands: (nullable): a %NULL-terminated array of shell commands
+ *
+ * Sets the list of shell commands that will be passed to each newly
+ * created session. Their stdout is appended to the system prompt
+ * before the first AI call. The array is deep-copied.
+ */
+void
+lc_session_manager_set_on_new_commands(
+    LcSessionManager *self,
+    GStrv             commands
+){
+    g_return_if_fail(LC_IS_SESSION_MANAGER(self));
+
+    g_strfreev(self->on_new_commands);
+    self->on_new_commands = g_strdupv(commands);
 }
 
 /**

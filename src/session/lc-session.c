@@ -76,7 +76,8 @@ struct _LcSession
     gint64               last_activity;
     AiClaudeCodeClient  *ai_client;
     GQueue              *message_queue;
-    gboolean             processing;  /* TRUE while an AI call is in-flight */
+    gboolean             processing;      /* TRUE while an AI call is in-flight */
+    GStrv                on_new_commands;  /* hooks to run on new session start */
 };
 
 /* Property identifiers */
@@ -170,6 +171,7 @@ lc_session_finalize(GObject *object)
     g_free(self->model);
     g_free(self->system_prompt);
     g_free(self->workspace);
+    g_strfreev(self->on_new_commands);
 
     G_OBJECT_CLASS(lc_session_parent_class)->finalize(object);
 }
@@ -223,11 +225,12 @@ lc_session_class_init(LcSessionClass *klass)
 static void
 lc_session_init(LcSession *self)
 {
-    self->state         = LC_SESSION_STATE_IDLE;
-    self->last_activity = 0;
-    self->ai_client     = NULL;
-    self->message_queue = g_queue_new();
-    self->processing    = FALSE;
+    self->state           = LC_SESSION_STATE_IDLE;
+    self->last_activity   = 0;
+    self->ai_client       = NULL;
+    self->message_queue   = g_queue_new();
+    self->processing      = FALSE;
+    self->on_new_commands = NULL;
 }
 
 /* ========================================================================= */
@@ -319,6 +322,81 @@ markdown_to_html(const gchar *text)
 /* Forward declaration for the queue drain function */
 static void drain_next_message(LcSession *self);
 
+/**
+ * run_on_new_session_hooks:
+ * @self: an #LcSession
+ *
+ * Executes each command in on_new_commands via /bin/sh, collects
+ * their stdout, and appends the combined output to the system
+ * prompt on the underlying AI client. Uses the original
+ * self->system_prompt as the base so that repeated calls (e.g.
+ * on stale session retry) always produce a clean rebuild.
+ *
+ * This runs in a worker thread so blocking is acceptable.
+ */
+static void
+run_on_new_session_hooks(LcSession *self)
+{
+    GString *output;
+    gchar  **cmd;
+
+    if (self->on_new_commands == NULL)
+        return;
+
+    output = g_string_new(NULL);
+
+    for (cmd = self->on_new_commands; *cmd != NULL; cmd++) {
+        gchar  *stdout_buf = NULL;
+        gchar  *stderr_buf = NULL;
+        gint    exit_status = 0;
+        GError *err = NULL;
+
+        g_info("Session '%s': running on_new_session hook: %s",
+               self->session_key, *cmd);
+
+        if (g_spawn_command_line_sync(*cmd, &stdout_buf, &stderr_buf,
+                                      &exit_status, &err))
+        {
+            if (exit_status == 0 && stdout_buf != NULL &&
+                stdout_buf[0] != '\0')
+            {
+                g_string_append(output, stdout_buf);
+                g_string_append_c(output, '\n');
+            } else if (exit_status != 0) {
+                g_warning("Session '%s': on_new_session hook "
+                          "exited with status %d: %s",
+                          self->session_key, exit_status, *cmd);
+            }
+            g_free(stdout_buf);
+            g_free(stderr_buf);
+        } else {
+            g_warning("Session '%s': failed to run on_new_session "
+                      "hook '%s': %s",
+                      self->session_key, *cmd, err->message);
+            g_error_free(err);
+        }
+    }
+
+    /* Rebuild the system prompt: original + hook output */
+    if (output->len > 0) {
+        g_autofree gchar *enhanced = NULL;
+
+        if (self->system_prompt != NULL)
+            enhanced = g_strdup_printf("%s\n\n%s",
+                                       self->system_prompt, output->str);
+        else
+            enhanced = g_strdup(output->str);
+
+        ai_cli_client_set_system_prompt(AI_CLI_CLIENT(self->ai_client),
+                                         enhanced);
+
+        g_info("Session '%s': injected %u bytes from on_new_session hooks",
+               self->session_key, (guint)output->len);
+    }
+
+    g_string_free(output, TRUE);
+}
+
 /*
  * Thread function for processing a message synchronously via the
  * AI CLI client. Runs in a GTask worker thread to avoid blocking
@@ -344,6 +422,19 @@ process_message_thread_func(
     user_msg = ai_message_new_user(lc_inbound_message_get_body(msg));
     messages = g_list_append(NULL, user_msg);
 
+    /*
+     * Run on_new_session hooks if this is a brand-new session
+     * (no existing AI session ID). The hook output is appended to
+     * the system prompt so the AI gets bootstrap context.
+     */
+    {
+        const gchar *sid;
+
+        sid = ai_cli_client_get_session_id(AI_CLI_CLIENT(self->ai_client));
+        if (sid == NULL || sid[0] == '\0')
+            run_on_new_session_hooks(self);
+    }
+
     /* Perform the synchronous chat call */
     response = ai_cli_client_chat_sync(
         AI_CLI_CLIENT(self->ai_client),
@@ -367,6 +458,9 @@ process_message_thread_func(
         g_clear_error(&error);
 
         ai_cli_client_set_session_id(AI_CLI_CLIENT(self->ai_client), NULL);
+
+        /* Re-run hooks for fresh bootstrap context in the new session */
+        run_on_new_session_hooks(self);
 
         response = ai_cli_client_chat_sync(
             AI_CLI_CLIENT(self->ai_client),
@@ -686,4 +780,24 @@ lc_session_set_ai_session_id(
         return;
 
     ai_cli_client_set_session_id(AI_CLI_CLIENT(self->ai_client), session_id);
+}
+
+/**
+ * lc_session_set_on_new_commands:
+ * @self: an #LcSession
+ * @commands: (nullable): a %NULL-terminated array of shell commands
+ *
+ * Sets the list of shell commands whose stdout will be appended to
+ * the system prompt before the first message in a new session.
+ * The array is deep-copied.
+ */
+void
+lc_session_set_on_new_commands(
+    LcSession *self,
+    GStrv      commands
+){
+    g_return_if_fail(LC_IS_SESSION(self));
+
+    g_strfreev(self->on_new_commands);
+    self->on_new_commands = g_strdupv(commands);
 }

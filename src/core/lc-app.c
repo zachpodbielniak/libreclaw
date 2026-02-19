@@ -405,6 +405,19 @@ lc_app_run(LcApp *self)
         }
     }
 
+    /* Configure on_new_session hooks if set */
+    {
+        GStrv on_new_commands;
+
+        on_new_commands = lc_config_get_session_on_new_commands(self->config);
+        if (on_new_commands != NULL) {
+            lc_session_manager_set_on_new_commands(self->session_manager,
+                                                    on_new_commands);
+            g_info("Registered %u on_new_session hook(s)",
+                   g_strv_length(on_new_commands));
+        }
+    }
+
     /* ---- 4. Create channel manager ---- */
     self->channel_manager = lc_channel_manager_new();
 

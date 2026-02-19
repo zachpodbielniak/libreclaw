@@ -285,6 +285,20 @@ lc_config_get_plugin_boolean(
     gboolean     default_val
 );
 
+/**
+ * lc_config_get_session_on_new_commands:
+ * @self: an #LcConfig
+ *
+ * Returns the list of shell commands to execute when a new AI session
+ * starts. The stdout of each command is appended to the system prompt
+ * before the first message is sent. Resumed sessions skip these hooks.
+ *
+ * Returns: (transfer none) (nullable): a %NULL-terminated string array,
+ *   or %NULL if no hooks are configured
+ */
+GStrv
+lc_config_get_session_on_new_commands(LcConfig *self);
+
 /* ---- Cron section ---- */
 
 /**

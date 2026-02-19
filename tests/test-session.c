@@ -138,6 +138,69 @@ test_session_key_property(void)
     g_assert_cmpstr(key, ==, lc_session_get_session_key(session));
 }
 
+/**
+ * test_session_on_new_commands_setter:
+ *
+ * Verifies that lc_session_set_on_new_commands() deep-copies the
+ * command array and that setting NULL clears it. Since the
+ * on_new_commands field is private, we verify by setting commands
+ * and then ensuring the session can be finalized without error
+ * (proving ownership was correctly transferred via deep copy).
+ */
+static void
+test_session_on_new_commands_setter(void)
+{
+    g_autoptr(LcSession) session = NULL;
+    const gchar *cmds[] = { "echo hello", "/bin/true", NULL };
+
+    session = lc_session_new(
+        "hooks:test:key",
+        "sonnet",
+        "test prompt",
+        "/tmp"
+    );
+    g_assert_nonnull(session);
+
+    /* Setting commands should not crash */
+    lc_session_set_on_new_commands(session, (GStrv)cmds);
+
+    /* Overwriting with new commands should not leak */
+    {
+        const gchar *cmds2[] = { "echo replaced", NULL };
+
+        lc_session_set_on_new_commands(session, (GStrv)cmds2);
+    }
+
+    /* Setting NULL clears the commands */
+    lc_session_set_on_new_commands(session, NULL);
+
+    /* Session should finalize cleanly with no leaks */
+}
+
+/**
+ * test_session_on_new_commands_null_initially:
+ *
+ * Verifies that a newly created session starts with no on_new_commands
+ * set. Since the field is private, we verify indirectly: calling
+ * set_on_new_commands(NULL) on a fresh session should not crash.
+ */
+static void
+test_session_on_new_commands_null_initially(void)
+{
+    g_autoptr(LcSession) session = NULL;
+
+    session = lc_session_new(
+        "hooks:null:test",
+        "sonnet",
+        NULL,
+        "/tmp"
+    );
+    g_assert_nonnull(session);
+
+    /* Clearing a never-set value should be safe (no double-free) */
+    lc_session_set_on_new_commands(session, NULL);
+}
+
 /* ========================================================================= */
 /* main                                                                      */
 /* ========================================================================= */
@@ -152,6 +215,10 @@ main(int argc, char *argv[])
     g_test_add_func("/session/not-expired", test_session_not_expired);
     g_test_add_func("/session/state-property", test_session_state_property);
     g_test_add_func("/session/key-property", test_session_key_property);
+    g_test_add_func("/session/on-new-commands-setter",
+                    test_session_on_new_commands_setter);
+    g_test_add_func("/session/on-new-commands-null-initially",
+                    test_session_on_new_commands_null_initially);
 
     return g_test_run();
 }

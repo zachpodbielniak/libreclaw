@@ -124,6 +124,22 @@ guint
 lc_session_manager_get_count(LcSessionManager *self);
 
 /**
+ * lc_session_manager_set_on_new_commands:
+ * @self: an #LcSessionManager
+ * @commands: (nullable): a %NULL-terminated array of shell commands
+ *   to execute when a new AI session starts
+ *
+ * Sets the list of shell commands that will be passed to each newly
+ * created session. Their stdout is appended to the system prompt
+ * before the first AI call. The array is copied.
+ */
+void
+lc_session_manager_set_on_new_commands(
+    LcSessionManager *self,
+    GStrv             commands
+);
+
+/**
  * lc_session_manager_set_persist_dir:
  * @self: an #LcSessionManager
  * @persist_dir: (nullable): directory to save/load session state,

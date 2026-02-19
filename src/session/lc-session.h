@@ -161,4 +161,17 @@ const gchar * lc_session_get_ai_session_id(LcSession *self);
 void          lc_session_set_ai_session_id(LcSession   *self,
                                            const gchar *session_id);
 
+/**
+ * lc_session_set_on_new_commands:
+ * @self: an #LcSession
+ * @commands: (nullable): a %NULL-terminated array of shell commands
+ *   to execute when a new AI session starts
+ *
+ * Sets the list of shell commands whose stdout will be appended to
+ * the system prompt before the first message in a new session. These
+ * hooks do not run for resumed sessions. The array is copied.
+ */
+void          lc_session_set_on_new_commands(LcSession   *self,
+                                             GStrv        commands);
+
 G_END_DECLS

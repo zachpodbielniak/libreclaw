@@ -28,6 +28,8 @@ struct _LcConfig {
     gchar       *session_persist_dir;
     GPtrArray   *cron_jobs;
 
+    GStrv        on_new_commands;
+
     /* per-channel caches: channel_id -> GStrv */
     GHashTable  *channel_string_list_cache;
 
@@ -92,6 +94,7 @@ lc_config_dispose(GObject *object)
     g_clear_pointer(&self->agent_workspace, g_free);
     g_clear_pointer(&self->identity_files, g_strfreev);
     g_clear_pointer(&self->session_persist_dir, g_free);
+    g_clear_pointer(&self->on_new_commands, g_strfreev);
     g_clear_pointer(&self->cron_jobs, g_ptr_array_unref);
     g_clear_pointer(&self->channel_string_list_cache, g_hash_table_unref);
     g_clear_pointer(&self->plugins_dirs, g_strfreev);
@@ -114,6 +117,7 @@ lc_config_init(LcConfig *self)
     self->agent_workspace         = NULL;
     self->identity_files          = NULL;
     self->session_persist_dir     = NULL;
+    self->on_new_commands         = NULL;
     self->cron_jobs               = NULL;
     self->channel_string_list_cache = g_hash_table_new_full(
         g_str_hash, g_str_equal, g_free, (GDestroyNotify)g_strfreev
@@ -171,6 +175,7 @@ lc_config_load_from_path(
     g_clear_pointer(&self->agent_workspace, g_free);
     g_clear_pointer(&self->identity_files, g_strfreev);
     g_clear_pointer(&self->session_persist_dir, g_free);
+    g_clear_pointer(&self->on_new_commands, g_strfreev);
     g_clear_pointer(&self->cron_jobs, g_ptr_array_unref);
     g_clear_pointer(&self->plugins_dirs, g_strfreev);
 
@@ -466,6 +471,57 @@ lc_config_get_routing_mode(LcConfig *self)
     g_warning("session.routing_mode: unknown value '%s', "
               "defaulting to 'sender_room'", raw);
     return LC_ROUTING_MODE_SENDER_ROOM;
+}
+
+/**
+ * lc_config_get_session_on_new_commands:
+ * @self: an #LcConfig
+ *
+ * Retrieves the "on_new_session" sequence from the "session" section
+ * and converts it to a %NULL-terminated string array. Each entry is
+ * a shell command whose stdout will be appended to the system prompt
+ * when a new AI session starts.
+ *
+ * Returns: (transfer none) (nullable): a %NULL-terminated string array
+ */
+GStrv
+lc_config_get_session_on_new_commands(LcConfig *self)
+{
+    YamlMapping  *session;
+    YamlSequence *seq;
+    guint         len;
+    guint         i;
+
+    g_return_val_if_fail(LC_IS_CONFIG(self), NULL);
+    if (self->root == NULL)
+        return NULL;
+
+    /* return cached value */
+    if (self->on_new_commands != NULL)
+        return self->on_new_commands;
+
+    session = yaml_mapping_get_mapping_member(self->root, "session");
+    if (session == NULL)
+        return NULL;
+
+    seq = yaml_mapping_get_sequence_member(session, "on_new_session");
+    if (seq == NULL)
+        return NULL;
+
+    len = yaml_sequence_get_length(seq);
+    self->on_new_commands = g_new0(gchar *, len + 1);
+
+    for (i = 0; i < len; i++) {
+        YamlNode    *node;
+        const gchar *val;
+
+        node = yaml_sequence_get_element(seq, i);
+        val  = yaml_node_get_string(node);
+        self->on_new_commands[i] = g_strdup(val);
+    }
+    self->on_new_commands[len] = NULL;
+
+    return self->on_new_commands;
 }
 
 /* ---- Channel section ---- */
