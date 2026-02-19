@@ -8,6 +8,9 @@
  */
 
 #include "libreclaw.h"
+#include <yaml-glib.h>
+
+#define SESSION_PERSIST_FILENAME "sessions.yaml"
 
 /* ========================================================================= */
 /* LcSessionManager private structure                                        */
@@ -23,6 +26,7 @@ struct _LcSessionManager
     gchar       *model;
     gchar       *system_prompt;
     gchar       *workspace;
+    gchar       *persist_dir;
     guint        reap_timer_id;
 };
 
@@ -73,6 +77,7 @@ lc_session_manager_finalize(GObject *object)
     g_free(self->model);
     g_free(self->system_prompt);
     g_free(self->workspace);
+    g_free(self->persist_dir);
 
     G_OBJECT_CLASS(lc_session_manager_parent_class)->finalize(object);
 }
@@ -303,4 +308,205 @@ lc_session_manager_get_count(LcSessionManager *self)
     g_return_val_if_fail(LC_IS_SESSION_MANAGER(self), 0);
 
     return g_hash_table_size(self->sessions);
+}
+
+/* ========================================================================= */
+/* Session persistence                                                       */
+/* ========================================================================= */
+
+/**
+ * lc_session_manager_set_persist_dir:
+ * @self: an #LcSessionManager
+ * @persist_dir: (nullable): the directory for session state files
+ *
+ * Sets the directory used for saving and loading session state.
+ */
+void
+lc_session_manager_set_persist_dir(
+    LcSessionManager *self,
+    const gchar      *persist_dir
+){
+    g_return_if_fail(LC_IS_SESSION_MANAGER(self));
+
+    g_free(self->persist_dir);
+    self->persist_dir = g_strdup(persist_dir);
+}
+
+/**
+ * lc_session_manager_save_sessions:
+ * @self: an #LcSessionManager
+ * @error: (nullable): return location for a #GError
+ *
+ * Saves the mapping of session keys to AI session IDs as a YAML
+ * file in the persist_dir. Only sessions that have an AI session
+ * ID (i.e. have had at least one successful AI call) are saved.
+ *
+ * The YAML format is:
+ *   sessions:
+ *     "matrix:!room:@user": "uuid-here"
+ *     "cron::heartbeat": "uuid-here"
+ *
+ * Returns: %TRUE on success
+ */
+gboolean
+lc_session_manager_save_sessions(
+    LcSessionManager *self,
+    GError          **error
+){
+    GHashTableIter  iter;
+    gpointer        key;
+    gpointer        value;
+    YamlMapping    *root;
+    YamlMapping    *sessions_map;
+    YamlDocument   *doc;
+    YamlGenerator  *gen;
+    YamlNode       *root_node;
+    g_autofree gchar *filepath = NULL;
+    gboolean         ret;
+
+    g_return_val_if_fail(LC_IS_SESSION_MANAGER(self), FALSE);
+
+    if (self->persist_dir == NULL) {
+        g_set_error_literal(error, LC_ERROR, LC_ERROR_CONFIG_INVALID,
+                            "No persist_dir configured");
+        return FALSE;
+    }
+
+    /* Ensure the directory exists */
+    if (g_mkdir_with_parents(self->persist_dir, 0755) != 0) {
+        g_set_error(error, LC_ERROR, LC_ERROR_CONFIG_IO,
+                    "Failed to create persist directory: %s",
+                    self->persist_dir);
+        return FALSE;
+    }
+
+    /* Build the YAML structure */
+    root = yaml_mapping_new();
+    sessions_map = yaml_mapping_new();
+
+    g_hash_table_iter_init(&iter, self->sessions);
+    while (g_hash_table_iter_next(&iter, &key, &value)) {
+        LcSession   *session    = LC_SESSION(value);
+        const gchar *session_id;
+
+        session_id = lc_session_get_ai_session_id(session);
+        if (session_id != NULL && session_id[0] != '\0') {
+            yaml_mapping_set_string_member(
+                sessions_map,
+                (const gchar *)key,
+                session_id
+            );
+        }
+    }
+
+    yaml_mapping_set_mapping_member(root, "sessions", sessions_map);
+    yaml_mapping_unref(sessions_map);
+
+    /* Write to file */
+    root_node = yaml_node_new_mapping(root);
+    doc = yaml_document_new_with_root(root_node);
+    yaml_node_unref(root_node);
+    yaml_mapping_unref(root);
+
+    gen = yaml_generator_new();
+    yaml_generator_set_document(gen, doc);
+
+    filepath = g_build_filename(self->persist_dir,
+                                SESSION_PERSIST_FILENAME, NULL);
+    ret = yaml_generator_to_file(gen, filepath, error);
+
+    g_object_unref(gen);
+    g_object_unref(doc);
+
+    if (ret)
+        g_debug("Saved %u session(s) to %s",
+                g_hash_table_size(self->sessions), filepath);
+
+    return ret;
+}
+
+/**
+ * lc_session_manager_load_sessions:
+ * @self: an #LcSessionManager
+ * @error: (nullable): return location for a #GError
+ *
+ * Loads session mappings from the persist_dir. For each stored
+ * mapping, creates a new session and sets its AI session ID so
+ * that the next AI call will use --resume.
+ *
+ * Returns: %TRUE on success (including when the file doesn't exist)
+ */
+gboolean
+lc_session_manager_load_sessions(
+    LcSessionManager *self,
+    GError          **error
+){
+    g_autofree gchar *filepath = NULL;
+    YamlParser       *parser;
+    YamlNode         *root_node;
+    YamlMapping      *root;
+    YamlMapping      *sessions_map;
+    GError           *local_error = NULL;
+    guint             i;
+    guint             count;
+
+    g_return_val_if_fail(LC_IS_SESSION_MANAGER(self), FALSE);
+
+    if (self->persist_dir == NULL)
+        return TRUE;  /* no persistence configured, nothing to load */
+
+    filepath = g_build_filename(self->persist_dir,
+                                SESSION_PERSIST_FILENAME, NULL);
+
+    /* If the file doesn't exist, that's fine -- first run */
+    if (!g_file_test(filepath, G_FILE_TEST_EXISTS))
+        return TRUE;
+
+    /* Parse the YAML file */
+    parser = yaml_parser_new();
+    if (!yaml_parser_load_from_file(parser, filepath, &local_error)) {
+        g_object_unref(parser);
+        g_propagate_error(error, local_error);
+        return FALSE;
+    }
+
+    /* Get the root node from the first (and only) document */
+    root_node = yaml_parser_get_root(parser);
+    if (root_node == NULL || yaml_node_get_node_type(root_node) != YAML_NODE_MAPPING) {
+        g_object_unref(parser);
+        return TRUE;  /* empty or invalid doc, skip */
+    }
+
+    root = yaml_node_get_mapping(root_node);
+    sessions_map = yaml_mapping_get_mapping_member(root, "sessions");
+
+    if (sessions_map == NULL) {
+        g_object_unref(parser);
+        return TRUE;
+    }
+
+    count = yaml_mapping_get_size(sessions_map);
+    for (i = 0; i < count; i++) {
+        const gchar *session_key;
+        const gchar *session_id;
+        LcSession   *session;
+
+        session_key = yaml_mapping_get_key(sessions_map, i);
+        session_id  = yaml_mapping_get_string_member(sessions_map,
+                                                      session_key);
+
+        if (session_key == NULL || session_id == NULL)
+            continue;
+
+        /* Create the session and restore its AI session ID */
+        session = lc_session_manager_get_or_create(self, session_key);
+        if (session != NULL)
+            lc_session_set_ai_session_id(session, session_id);
+    }
+
+    g_object_unref(parser);
+
+    g_debug("Loaded %u session(s) from %s", count, filepath);
+
+    return TRUE;
 }

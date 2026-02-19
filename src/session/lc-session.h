@@ -127,4 +127,38 @@ gint64        lc_session_get_last_activity(LcSession *self);
 gboolean      lc_session_is_expired(LcSession *self,
                                     gint       timeout_minutes);
 
+/**
+ * lc_session_get_queue_length:
+ * @self: an #LcSession
+ *
+ * Returns the number of messages waiting in the session's queue.
+ * Does not include the message currently being processed.
+ *
+ * Returns: the queue length
+ */
+guint         lc_session_get_queue_length(LcSession *self);
+
+/**
+ * lc_session_get_ai_session_id:
+ * @self: an #LcSession
+ *
+ * Returns the underlying AI provider's session identifier (e.g.
+ * the Claude Code --resume UUID). This is set automatically after
+ * the first successful AI call and can be used for persistence.
+ *
+ * Returns: (transfer none) (nullable): the AI session UUID, or %NULL
+ */
+const gchar * lc_session_get_ai_session_id(LcSession *self);
+
+/**
+ * lc_session_set_ai_session_id:
+ * @self: an #LcSession
+ * @session_id: the AI provider session identifier to restore
+ *
+ * Sets the underlying AI provider's session identifier, allowing
+ * a previously persisted session to be resumed on restart.
+ */
+void          lc_session_set_ai_session_id(LcSession   *self,
+                                           const gchar *session_id);
+
 G_END_DECLS

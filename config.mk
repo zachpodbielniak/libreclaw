@@ -103,8 +103,11 @@ LIB_STATIC = $(OUTDIR)/$(LIB_NAME).a
 BIN_NAME = libreclaw
 BIN_TARGET = $(OUTDIR)/$(BIN_NAME)
 
-# GObject Introspection (optional)
+# GObject Introspection (opt-in: make GIR=1)
+GIR ?= 0
 GIR_NAMESPACE = Lc
 GIR_VERSION = 1.0
 GIR_FILE = $(OUTDIR)/$(GIR_NAMESPACE)-$(GIR_VERSION).gir
 TYPELIB_FILE = $(OUTDIR)/$(GIR_NAMESPACE)-$(GIR_VERSION).typelib
+GIR_SCANNER = g-ir-scanner
+GIR_COMPILER = g-ir-compiler

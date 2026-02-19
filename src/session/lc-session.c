@@ -10,9 +10,58 @@
 #include "libreclaw.h"
 #include "ai-glib.h"
 
+#include <string.h>
+
 /* ========================================================================= */
 /* LcSession private structure                                               */
 /* ========================================================================= */
+
+/**
+ * QueuedMessage:
+ * @msg: the inbound message (owned copy)
+ * @cancellable: (nullable): optional cancellable for this request
+ * @cb: the async callback to invoke on completion
+ * @data: user_data for @cb
+ *
+ * An entry in the session message queue. Each queued message carries
+ * its own callback so the caller gets notified when its specific
+ * message finishes processing.
+ */
+typedef struct {
+    LcInboundMessage   *msg;
+    GCancellable       *cancellable;
+    GAsyncReadyCallback cb;
+    gpointer            data;
+} QueuedMessage;
+
+static QueuedMessage *
+queued_message_new(
+    LcInboundMessage   *msg,
+    GCancellable       *cancellable,
+    GAsyncReadyCallback cb,
+    gpointer            data
+){
+    QueuedMessage *qm;
+
+    qm = g_slice_new0(QueuedMessage);
+    qm->msg         = lc_inbound_message_copy(msg);
+    qm->cancellable = cancellable ? g_object_ref(cancellable) : NULL;
+    qm->cb          = cb;
+    qm->data        = data;
+
+    return qm;
+}
+
+static void
+queued_message_free(QueuedMessage *qm)
+{
+    if (qm == NULL)
+        return;
+
+    lc_inbound_message_free(qm->msg);
+    g_clear_object(&qm->cancellable);
+    g_slice_free(QueuedMessage, qm);
+}
 
 struct _LcSession
 {
@@ -26,6 +75,7 @@ struct _LcSession
     gint64               last_activity;
     AiClaudeCodeClient  *ai_client;
     GQueue              *message_queue;
+    gboolean             processing;  /* TRUE while an AI call is in-flight */
 };
 
 /* Property identifiers */
@@ -103,7 +153,7 @@ lc_session_dispose(GObject *object)
     /* Drain and free the message queue */
     if (self->message_queue != NULL) {
         g_queue_free_full(self->message_queue,
-                          (GDestroyNotify)lc_inbound_message_free);
+                          (GDestroyNotify)queued_message_free);
         self->message_queue = NULL;
     }
 
@@ -176,6 +226,7 @@ lc_session_init(LcSession *self)
     self->last_activity = 0;
     self->ai_client     = NULL;
     self->message_queue = g_queue_new();
+    self->processing    = FALSE;
 }
 
 /* ========================================================================= */
@@ -231,8 +282,187 @@ lc_session_new(
 }
 
 /* ========================================================================= */
+/* Markdown-to-HTML conversion                                               */
+/* ========================================================================= */
+
+/**
+ * escape_html_char:
+ * @str: the GString to append to
+ * @c: the character to escape
+ *
+ * Appends the HTML-escaped form of @c to @str.
+ */
+static void
+escape_html_char(GString *str, gchar c)
+{
+    switch (c) {
+    case '&':  g_string_append(str, "&amp;");  break;
+    case '<':  g_string_append(str, "&lt;");   break;
+    case '>':  g_string_append(str, "&gt;");   break;
+    case '"':  g_string_append(str, "&quot;"); break;
+    default:   g_string_append_c(str, c);      break;
+    }
+}
+
+/**
+ * markdown_to_html:
+ * @text: the markdown text to convert
+ *
+ * Converts a subset of markdown to HTML suitable for Matrix's
+ * org.matrix.custom.html format. Handles:
+ *   - Fenced code blocks (```lang ... ```)
+ *   - Inline code (`code`)
+ *   - Bold (**text**)
+ *   - Italic (*text*)
+ *   - Newlines to <br /> (outside code blocks)
+ *
+ * Returns: (transfer full): the HTML string. Free with g_free().
+ */
+static gchar *
+markdown_to_html(const gchar *text)
+{
+    GString    *html;
+    const gchar *p;
+    gboolean    in_code_block;
+    gboolean    in_inline_code;
+    gboolean    in_bold;
+    gboolean    in_italic;
+
+    if (text == NULL || text[0] == '\0')
+        return g_strdup("");
+
+    html = g_string_new(NULL);
+    p = text;
+    in_code_block  = FALSE;
+    in_inline_code = FALSE;
+    in_bold        = FALSE;
+    in_italic      = FALSE;
+
+    while (*p != '\0') {
+        /* Fenced code block: ``` at start of line */
+        if (!in_inline_code && strncmp(p, "```", 3) == 0) {
+            if (!in_code_block) {
+                const gchar *lang_start;
+                const gchar *lang_end;
+
+                in_code_block = TRUE;
+                p += 3;
+
+                /* Optional language specifier on the opening fence */
+                lang_start = p;
+                while (*p != '\0' && *p != '\n')
+                    p++;
+                lang_end = p;
+
+                if (lang_end > lang_start) {
+                    g_string_append(html, "<pre><code class=\"language-");
+                    g_string_append_len(html, lang_start,
+                                        (gssize)(lang_end - lang_start));
+                    g_string_append(html, "\">");
+                } else {
+                    g_string_append(html, "<pre><code>");
+                }
+
+                if (*p == '\n')
+                    p++;
+            } else {
+                in_code_block = FALSE;
+                p += 3;
+                g_string_append(html, "</code></pre>");
+                if (*p == '\n')
+                    p++;
+            }
+            continue;
+        }
+
+        /* Inside a code block: output verbatim with HTML escaping */
+        if (in_code_block) {
+            if (*p == '\n') {
+                g_string_append_c(html, '\n');
+            } else {
+                escape_html_char(html, *p);
+            }
+            p++;
+            continue;
+        }
+
+        /* Inline code: single backtick */
+        if (*p == '`') {
+            if (in_inline_code) {
+                g_string_append(html, "</code>");
+                in_inline_code = FALSE;
+            } else {
+                g_string_append(html, "<code>");
+                in_inline_code = TRUE;
+            }
+            p++;
+            continue;
+        }
+
+        /* Inside inline code: escape only */
+        if (in_inline_code) {
+            escape_html_char(html, *p);
+            p++;
+            continue;
+        }
+
+        /* Bold: ** */
+        if (p[0] == '*' && p[1] == '*') {
+            if (in_bold) {
+                g_string_append(html, "</strong>");
+                in_bold = FALSE;
+            } else {
+                g_string_append(html, "<strong>");
+                in_bold = TRUE;
+            }
+            p += 2;
+            continue;
+        }
+
+        /* Italic: single * (not preceded by another *) */
+        if (p[0] == '*' && p[1] != '*') {
+            if (in_italic) {
+                g_string_append(html, "</em>");
+                in_italic = FALSE;
+            } else {
+                g_string_append(html, "<em>");
+                in_italic = TRUE;
+            }
+            p++;
+            continue;
+        }
+
+        /* Newlines become <br /> */
+        if (*p == '\n') {
+            g_string_append(html, "<br />\n");
+            p++;
+            continue;
+        }
+
+        /* Regular character: HTML-escape it */
+        escape_html_char(html, *p);
+        p++;
+    }
+
+    /* Close any unclosed tags (defensive) */
+    if (in_inline_code)
+        g_string_append(html, "</code>");
+    if (in_bold)
+        g_string_append(html, "</strong>");
+    if (in_italic)
+        g_string_append(html, "</em>");
+    if (in_code_block)
+        g_string_append(html, "</code></pre>");
+
+    return g_string_free(html, FALSE);
+}
+
+/* ========================================================================= */
 /* Async message processing                                                  */
 /* ========================================================================= */
+
+/* Forward declaration for the queue drain function */
+static void drain_next_message(LcSession *self);
 
 /*
  * Thread function for processing a message synchronously via the
@@ -288,16 +518,23 @@ process_message_thread_func(
 
     /*
      * Build the outbound message targeting the same channel, room,
-     * and sender as the inbound message.
+     * and sender as the inbound message. Convert markdown to HTML
+     * so Matrix clients can render formatted content.
      */
-    outbound = lc_outbound_message_new(
-        lc_inbound_message_get_channel_id(msg),
-        lc_inbound_message_get_room_id(msg),
-        lc_inbound_message_get_sender_id(msg),
-        response_text,
-        NULL,
-        lc_inbound_message_get_thread_id(msg)
-    );
+    {
+        g_autofree gchar *html_body = NULL;
+
+        html_body = markdown_to_html(response_text);
+
+        outbound = lc_outbound_message_new(
+            lc_inbound_message_get_channel_id(msg),
+            lc_inbound_message_get_room_id(msg),
+            lc_inbound_message_get_sender_id(msg),
+            response_text,
+            html_body,
+            lc_inbound_message_get_thread_id(msg)
+        );
+    }
 
     /* Update session bookkeeping */
     self->last_activity = g_get_real_time() / G_USEC_PER_SEC;
@@ -305,6 +542,73 @@ process_message_thread_func(
 
     g_task_return_pointer(task, outbound,
                           (GDestroyNotify)lc_outbound_message_free);
+}
+
+/**
+ * on_internal_process_finish:
+ * @source: the #LcSession
+ * @result: the async result
+ * @user_data: the #QueuedMessage that was being processed (or %NULL)
+ *
+ * Internal callback used to chain queued messages. After completing
+ * the current AI call, invokes the original caller's callback and
+ * then drains the next message from the queue.
+ */
+static void
+on_internal_process_finish(
+    GObject      *source,
+    GAsyncResult *result,
+    gpointer      user_data
+){
+    LcSession     *self = LC_SESSION(source);
+    QueuedMessage *qm   = (QueuedMessage *)user_data;
+
+    /* Mark processing as done so drain_next_message can fire */
+    self->processing = FALSE;
+
+    /* Invoke the original caller's callback */
+    if (qm != NULL && qm->cb != NULL)
+        qm->cb(source, result, qm->data);
+
+    queued_message_free(qm);
+
+    /* Process the next queued message, if any */
+    drain_next_message(self);
+}
+
+/**
+ * drain_next_message:
+ * @self: an #LcSession
+ *
+ * Pops the next message from the queue and starts processing it.
+ * If the queue is empty or the session is already processing, this
+ * function does nothing.
+ */
+static void
+drain_next_message(LcSession *self)
+{
+    QueuedMessage *qm;
+    GTask         *task;
+
+    if (self->processing)
+        return;
+
+    qm = (QueuedMessage *)g_queue_pop_head(self->message_queue);
+    if (qm == NULL)
+        return;
+
+    self->processing = TRUE;
+    self->state      = LC_SESSION_STATE_PROCESSING;
+
+    task = g_task_new(self, qm->cancellable,
+                      on_internal_process_finish, qm);
+
+    g_task_set_task_data(task,
+                         lc_inbound_message_copy(qm->msg),
+                         (GDestroyNotify)lc_inbound_message_free);
+
+    g_task_run_in_thread(task, process_message_thread_func);
+    g_object_unref(task);
 }
 
 /**
@@ -316,9 +620,10 @@ process_message_thread_func(
  * @data: (closure): user data for @cb
  *
  * Asynchronously processes an inbound message through the AI backend.
- * The session transitions to %LC_SESSION_STATE_PROCESSING while the
- * request is in flight. The actual AI call runs in a worker thread
- * via g_task_run_in_thread() so the main loop is not blocked.
+ * If the session is already processing a message, this request is
+ * queued and will be processed sequentially after the current call
+ * completes. The actual AI call runs in a worker thread via
+ * g_task_run_in_thread() so the main loop is not blocked.
  */
 void
 lc_session_process_message_async(
@@ -328,25 +633,17 @@ lc_session_process_message_async(
     GAsyncReadyCallback cb,
     gpointer            data
 ){
-    GTask *task;
+    QueuedMessage *qm;
 
     g_return_if_fail(LC_IS_SESSION(self));
     g_return_if_fail(msg != NULL);
 
-    self->state = LC_SESSION_STATE_PROCESSING;
+    /* Enqueue the message */
+    qm = queued_message_new(msg, cancellable, cb, data);
+    g_queue_push_tail(self->message_queue, qm);
 
-    task = g_task_new(self, cancellable, cb, data);
-
-    /*
-     * Copy the inbound message so the task owns its own reference.
-     * The copy is freed when the GTask is finalized.
-     */
-    g_task_set_task_data(task,
-                         lc_inbound_message_copy(msg),
-                         (GDestroyNotify)lc_inbound_message_free);
-
-    g_task_run_in_thread(task, process_message_thread_func);
-    g_object_unref(task);
+    /* Try to drain immediately (no-op if already processing) */
+    drain_next_message(self);
 }
 
 /**
@@ -450,4 +747,61 @@ lc_session_is_expired(LcSession *self,
     elapsed_seconds = now - self->last_activity;
 
     return elapsed_seconds > ((gint64)timeout_minutes * 60);
+}
+
+/**
+ * lc_session_get_queue_length:
+ * @self: an #LcSession
+ *
+ * Returns the number of messages waiting in the session's queue.
+ * Does not include the message currently being processed.
+ *
+ * Returns: the queue length
+ */
+guint
+lc_session_get_queue_length(LcSession *self)
+{
+    g_return_val_if_fail(LC_IS_SESSION(self), 0);
+
+    return g_queue_get_length(self->message_queue);
+}
+
+/**
+ * lc_session_get_ai_session_id:
+ * @self: an #LcSession
+ *
+ * Returns the AI provider's session ID for resume support.
+ *
+ * Returns: (transfer none) (nullable): the session UUID
+ */
+const gchar *
+lc_session_get_ai_session_id(LcSession *self)
+{
+    g_return_val_if_fail(LC_IS_SESSION(self), NULL);
+
+    if (self->ai_client == NULL)
+        return NULL;
+
+    return ai_cli_client_get_session_id(AI_CLI_CLIENT(self->ai_client));
+}
+
+/**
+ * lc_session_set_ai_session_id:
+ * @self: an #LcSession
+ * @session_id: the session UUID to restore
+ *
+ * Sets the AI provider's session ID so that the next AI call will
+ * use --resume to continue the prior conversation.
+ */
+void
+lc_session_set_ai_session_id(
+    LcSession   *self,
+    const gchar *session_id
+){
+    g_return_if_fail(LC_IS_SESSION(self));
+
+    if (self->ai_client == NULL)
+        return;
+
+    ai_cli_client_set_session_id(AI_CLI_CLIENT(self->ai_client), session_id);
 }

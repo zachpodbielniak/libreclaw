@@ -10,6 +10,7 @@
 #include "libreclaw.h"
 
 #include <glib-unix.h>
+#include <string.h>
 
 /* ------------------------------------------------------------------ */
 /* Private types                                                       */
@@ -100,6 +101,18 @@ static void on_process_message_finish(GObject      *source,
 static void on_channels_connected(GObject      *source,
                                   GAsyncResult *result,
                                   gpointer      user_data);
+
+static void on_cron_job_triggered(LcCronScheduler *scheduler,
+                                  LcCronJob       *job,
+                                  gpointer         user_data);
+
+static void on_cron_shell_finish(GObject      *source,
+                                 GAsyncResult *result,
+                                 gpointer      user_data);
+
+static void on_cron_ai_finish(GObject      *source,
+                              GAsyncResult *result,
+                              gpointer      user_data);
 
 static gboolean on_signal_quit(gpointer user_data);
 
@@ -247,6 +260,26 @@ lc_app_run(LcApp *self)
         workspace
     );
 
+    /* Configure session persistence if persist_dir is set */
+    {
+        const gchar *persist_dir;
+
+        persist_dir = lc_config_get_session_persist_dir(self->config);
+        if (persist_dir != NULL) {
+            lc_session_manager_set_persist_dir(self->session_manager,
+                                               persist_dir);
+
+            /* Load any previously persisted sessions */
+            if (!lc_session_manager_load_sessions(self->session_manager,
+                                                   &error))
+            {
+                g_warning("Failed to load persisted sessions: %s",
+                          error->message);
+                g_clear_error(&error);
+            }
+        }
+    }
+
     /* ---- 4. Create channel manager ---- */
     self->channel_manager = lc_channel_manager_new();
 
@@ -342,6 +375,9 @@ lc_app_run(LcApp *self)
             lc_cron_scheduler_add_job(self->cron_scheduler, job);
         }
     }
+
+    g_signal_connect(self->cron_scheduler, "job-triggered",
+                     G_CALLBACK(on_cron_job_triggered), self);
 
     lc_cron_scheduler_start(self->cron_scheduler);
     g_info("Cron scheduler started with %u job(s)",
@@ -513,6 +549,19 @@ on_process_message_finish(
         goto out;
     }
 
+    /* Persist session state after successful AI call */
+    {
+        GError *save_error = NULL;
+
+        if (!lc_session_manager_save_sessions(app->session_manager,
+                                               &save_error))
+        {
+            /* Non-fatal: log and continue */
+            g_debug("Session save skipped: %s", save_error->message);
+            g_error_free(save_error);
+        }
+    }
+
     /* look up the originating channel and send the response */
     channel = lc_channel_manager_get_channel(app->channel_manager,
                                              data->channel_id);
@@ -526,4 +575,179 @@ on_process_message_finish(
 
 out:
     message_handler_data_free(data);
+}
+
+/* ------------------------------------------------------------------ */
+/* Cron job handlers                                                   */
+/* ------------------------------------------------------------------ */
+
+/**
+ * on_cron_job_triggered:
+ * @scheduler: the cron scheduler that fired the job
+ * @job: the cron job definition that triggered
+ * @user_data: the #LcApp instance
+ *
+ * Dispatches a cron job based on its payload kind. Shell commands are
+ * executed via GSubprocess, AI prompts are routed through a dedicated
+ * cron session in the session manager.
+ */
+static void
+on_cron_job_triggered(
+    LcCronScheduler *scheduler,
+    LcCronJob       *job,
+    gpointer         user_data
+){
+    LcApp             *self = LC_APP(user_data);
+    LcCronPayloadKind  kind;
+    const gchar       *payload;
+    const gchar       *name;
+
+    (void)scheduler;
+
+    kind    = lc_cron_job_get_payload_kind(job);
+    payload = lc_cron_job_get_payload(job);
+    name    = lc_cron_job_get_name(job);
+
+    g_info("Cron job triggered: '%s'", name);
+
+    if (kind == LC_CRON_PAYLOAD_SHELL_COMMAND) {
+        /*
+         * Execute shell command asynchronously via /bin/sh -c.
+         * stdout and stderr are piped so we can log the output.
+         */
+        GSubprocess *proc;
+        GError      *error = NULL;
+
+        proc = g_subprocess_new(
+            G_SUBPROCESS_FLAGS_STDOUT_PIPE | G_SUBPROCESS_FLAGS_STDERR_MERGE,
+            &error,
+            "/bin/sh", "-c", payload, NULL
+        );
+
+        if (proc == NULL) {
+            g_warning("Cron '%s': failed to spawn command: %s",
+                      name, error->message);
+            g_error_free(error);
+            return;
+        }
+
+        g_subprocess_communicate_utf8_async(
+            proc, NULL, NULL,
+            on_cron_shell_finish,
+            g_strdup(name)
+        );
+
+        g_object_unref(proc);
+
+    } else if (kind == LC_CRON_PAYLOAD_AI_PROMPT) {
+        /*
+         * Route the AI prompt through a dedicated cron session.
+         * Session key is "cron::job_name" so each cron job gets
+         * its own persistent conversation context.
+         */
+        g_autofree gchar *session_key = NULL;
+        LcSession        *session;
+        LcInboundMessage *msg;
+
+        session_key = g_strdup_printf("cron::%s", name);
+
+        session = lc_session_manager_get_or_create(
+            self->session_manager, session_key);
+
+        if (session == NULL) {
+            g_warning("Cron '%s': session limit reached, skipping", name);
+            return;
+        }
+
+        /* Build a synthetic inbound message for the AI session */
+        msg = lc_inbound_message_new(
+            "cron",        /* channel_id */
+            "cron",        /* sender_id  */
+            "Cron Job",    /* sender_name */
+            NULL,          /* room_id    */
+            NULL,          /* thread_id  */
+            payload,       /* body       */
+            0              /* timestamp  */
+        );
+
+        lc_session_process_message_async(
+            session, msg, NULL,
+            on_cron_ai_finish,
+            g_strdup(name)
+        );
+
+        lc_inbound_message_free(msg);
+    }
+}
+
+/**
+ * on_cron_shell_finish:
+ * @source: the #GSubprocess
+ * @result: the async result
+ * @user_data: the job name string (owned, must be freed)
+ *
+ * Logs the result of a cron shell command execution.
+ */
+static void
+on_cron_shell_finish(
+    GObject      *source,
+    GAsyncResult *result,
+    gpointer      user_data
+){
+    GSubprocess  *proc = G_SUBPROCESS(source);
+    gchar        *name = (gchar *)user_data;
+    g_autofree gchar *stdout_buf = NULL;
+    GError       *error = NULL;
+
+    g_subprocess_communicate_utf8_finish(proc, result,
+                                         &stdout_buf, NULL, &error);
+    if (error != NULL) {
+        g_warning("Cron '%s': command communication failed: %s",
+                  name, error->message);
+        g_error_free(error);
+    } else if (g_subprocess_get_successful(proc)) {
+        if (stdout_buf != NULL && stdout_buf[0] != '\0')
+            g_info("Cron '%s' output: %s", name, g_strstrip(stdout_buf));
+        else
+            g_info("Cron '%s': completed successfully", name);
+    } else {
+        g_warning("Cron '%s': command exited with non-zero status", name);
+        if (stdout_buf != NULL && stdout_buf[0] != '\0')
+            g_warning("Cron '%s' output: %s", name, g_strstrip(stdout_buf));
+    }
+
+    g_free(name);
+}
+
+/**
+ * on_cron_ai_finish:
+ * @source: the #LcSession
+ * @result: the async result
+ * @user_data: the job name string (owned, must be freed)
+ *
+ * Logs the result of a cron AI prompt. The AI response is logged
+ * but not sent to any channel since cron jobs are internal tasks.
+ */
+static void
+on_cron_ai_finish(
+    GObject      *source,
+    GAsyncResult *result,
+    gpointer      user_data
+){
+    LcSession                   *session  = LC_SESSION(source);
+    gchar                       *name     = (gchar *)user_data;
+    g_autoptr(LcOutboundMessage) outbound = NULL;
+    GError                      *error    = NULL;
+
+    outbound = lc_session_process_message_finish(session, result, &error);
+    if (outbound == NULL) {
+        g_warning("Cron '%s': AI processing failed: %s",
+                  name, error ? error->message : "unknown error");
+        g_clear_error(&error);
+    } else {
+        g_info("Cron '%s': AI response received (%zu bytes)",
+               name, strlen(lc_outbound_message_get_body(outbound)));
+    }
+
+    g_free(name);
 }

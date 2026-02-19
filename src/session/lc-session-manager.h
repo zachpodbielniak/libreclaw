@@ -123,4 +123,52 @@ lc_session_manager_list_sessions(LcSessionManager *self);
 guint
 lc_session_manager_get_count(LcSessionManager *self);
 
+/**
+ * lc_session_manager_set_persist_dir:
+ * @self: an #LcSessionManager
+ * @persist_dir: (nullable): directory to save/load session state,
+ *   or %NULL to disable persistence
+ *
+ * Sets the directory for session persistence. When set, session
+ * mappings (session key to AI session ID) can be saved and loaded
+ * across process restarts.
+ */
+void
+lc_session_manager_set_persist_dir(
+    LcSessionManager *self,
+    const gchar      *persist_dir
+);
+
+/**
+ * lc_session_manager_save_sessions:
+ * @self: an #LcSessionManager
+ * @error: (nullable): return location for a #GError, or %NULL
+ *
+ * Persists the current session-key-to-AI-session-ID mapping to disk
+ * as a YAML file in the configured persist_dir.
+ *
+ * Returns: %TRUE on success, %FALSE on error
+ */
+gboolean
+lc_session_manager_save_sessions(
+    LcSessionManager *self,
+    GError          **error
+);
+
+/**
+ * lc_session_manager_load_sessions:
+ * @self: an #LcSessionManager
+ * @error: (nullable): return location for a #GError, or %NULL
+ *
+ * Loads previously persisted session mappings from disk and restores
+ * each session with its AI session ID for resume support.
+ *
+ * Returns: %TRUE on success, %FALSE on error
+ */
+gboolean
+lc_session_manager_load_sessions(
+    LcSessionManager *self,
+    GError          **error
+);
+
 G_END_DECLS

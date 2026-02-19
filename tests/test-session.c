@@ -1,0 +1,157 @@
+/* SPDX-License-Identifier: AGPL-3.0-or-later
+ * Copyright (C) 2026
+ *
+ * test-session.c - Unit tests for LcSession
+ *
+ * These tests exercise session construction, state transitions,
+ * expiry checking, and the message queue accessor. The actual AI
+ * backend is not invoked; only the GObject lifecycle and bookkeeping
+ * logic is tested.
+ */
+
+#include "libreclaw.h"
+
+/**
+ * test_session_new:
+ *
+ * Verifies that a newly created session has the expected initial
+ * property values: idle state, non-NULL key, and zero-length queue.
+ */
+static void
+test_session_new(void)
+{
+    g_autoptr(LcSession) session = NULL;
+
+    session = lc_session_new(
+        "matrix:!room:@user",  /* session_key */
+        "claude-opus-4-6",            /* model       */
+        "You are a test bot.",        /* system_prompt */
+        "/tmp/test-workspace"         /* workspace    */
+    );
+    g_assert_nonnull(session);
+
+    g_assert_cmpstr(lc_session_get_session_key(session), ==,
+                    "matrix:!room:@user");
+    g_assert_cmpint(lc_session_get_state(session), ==,
+                    LC_SESSION_STATE_IDLE);
+    g_assert_cmpuint(lc_session_get_queue_length(session), ==, 0);
+}
+
+/**
+ * test_session_last_activity:
+ *
+ * Verifies that a new session's last_activity timestamp is set to
+ * approximately the current time (within 5 seconds tolerance).
+ */
+static void
+test_session_last_activity(void)
+{
+    g_autoptr(LcSession) session = NULL;
+    gint64 now;
+    gint64 activity;
+
+    now = g_get_real_time() / G_USEC_PER_SEC;
+
+    session = lc_session_new(
+        "local::user",
+        "sonnet",
+        NULL,
+        "/tmp"
+    );
+    g_assert_nonnull(session);
+
+    activity = lc_session_get_last_activity(session);
+    g_assert_cmpint(activity, >=, now - 5);
+    g_assert_cmpint(activity, <=, now + 5);
+}
+
+/**
+ * test_session_not_expired:
+ *
+ * Verifies that a freshly created session is not expired when
+ * checked with a reasonable timeout value.
+ */
+static void
+test_session_not_expired(void)
+{
+    g_autoptr(LcSession) session = NULL;
+
+    session = lc_session_new(
+        "test:key:1",
+        "sonnet",
+        NULL,
+        "/tmp"
+    );
+    g_assert_nonnull(session);
+
+    /* A 30-minute timeout should not expire a brand-new session */
+    g_assert_false(lc_session_is_expired(session, 30));
+}
+
+/**
+ * test_session_state_property:
+ *
+ * Exercises the GObject "state" property via g_object_get() and
+ * verifies it matches the accessor function.
+ */
+static void
+test_session_state_property(void)
+{
+    g_autoptr(LcSession) session = NULL;
+    gint state_val;
+
+    session = lc_session_new(
+        "prop:test:key",
+        "sonnet",
+        "test prompt",
+        "/tmp"
+    );
+    g_assert_nonnull(session);
+
+    g_object_get(session, "state", &state_val, NULL);
+    g_assert_cmpint(state_val, ==, LC_SESSION_STATE_IDLE);
+    g_assert_cmpint(state_val, ==, lc_session_get_state(session));
+}
+
+/**
+ * test_session_key_property:
+ *
+ * Exercises the GObject "session-key" property via g_object_get()
+ * and verifies it matches the accessor function.
+ */
+static void
+test_session_key_property(void)
+{
+    g_autoptr(LcSession) session = NULL;
+    g_autofree gchar *key = NULL;
+
+    session = lc_session_new(
+        "matrix:!abc:@bot",
+        "sonnet",
+        NULL,
+        "/tmp"
+    );
+    g_assert_nonnull(session);
+
+    g_object_get(session, "session-key", &key, NULL);
+    g_assert_cmpstr(key, ==, "matrix:!abc:@bot");
+    g_assert_cmpstr(key, ==, lc_session_get_session_key(session));
+}
+
+/* ========================================================================= */
+/* main                                                                      */
+/* ========================================================================= */
+
+int
+main(int argc, char *argv[])
+{
+    g_test_init(&argc, &argv, NULL);
+
+    g_test_add_func("/session/new", test_session_new);
+    g_test_add_func("/session/last-activity", test_session_last_activity);
+    g_test_add_func("/session/not-expired", test_session_not_expired);
+    g_test_add_func("/session/state-property", test_session_state_property);
+    g_test_add_func("/session/key-property", test_session_key_property);
+
+    return g_test_run();
+}

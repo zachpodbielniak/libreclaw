@@ -186,6 +186,42 @@ uninstall:
 	rm -f $(DESTDIR)$(PREFIX)/bin/$(BIN_NAME)
 	@echo "Uninstallation complete!"
 
+# GObject Introspection (opt-in: make GIR=1)
+ifeq ($(GIR),1)
+
+.PHONY: gir
+gir: $(GIR_FILE) $(TYPELIB_FILE)
+
+$(GIR_FILE): $(LIB_SHARED) $(PUBLIC_HEADERS) | $(OUTDIR)
+	@echo "Generating GIR file..."
+	$(GIR_SCANNER) \
+		--namespace=$(GIR_NAMESPACE) \
+		--nsversion=$(GIR_VERSION) \
+		--library=lc-1.0 \
+		--library-path=$(OUTDIR) \
+		--include=GLib-2.0 \
+		--include=GObject-2.0 \
+		--include=Gio-2.0 \
+		--pkg glib-2.0 --pkg gobject-2.0 --pkg gio-2.0 \
+		-I$(SRCDIR) -I$(OUTDIR) \
+		-DLC_COMPILATION \
+		--warn-all \
+		--output=$@ \
+		$(PUBLIC_HEADERS) $(LIB_SOURCES)
+
+$(TYPELIB_FILE): $(GIR_FILE)
+	@echo "Generating typelib..."
+	$(GIR_COMPILER) --output=$@ $<
+
+else
+
+.PHONY: gir
+gir:
+	@echo "GIR support is opt-in. Run 'make GIR=1 gir' to generate .gir and .typelib files."
+	@echo "Requires gobject-introspection to be installed."
+
+endif
+
 # Print variables (for debugging)
 .PHONY: vars
 vars:
@@ -198,6 +234,7 @@ vars:
 	@echo "OUTDIR        = $(OUTDIR)"
 	@echo "OBJDIR        = $(OBJDIR)"
 	@echo "PREFIX        = $(PREFIX)"
+	@echo "GIR           = $(GIR)"
 	@echo "LIB_SOURCES   = $(LIB_SOURCES)"
 	@echo "LIB_OBJECTS   = $(LIB_OBJECTS)"
 	@echo "TEST_SOURCES  = $(TEST_SOURCES)"
