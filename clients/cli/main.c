@@ -235,11 +235,22 @@ static gchar *
 generate_systemd_service(void)
 {
     g_autofree gchar *exe_path = NULL;
+    const gchar *current_path = NULL;
 
     /* Resolve the absolute path of the running binary */
     exe_path = g_file_read_link("/proc/self/exe", NULL);
     if (exe_path == NULL)
         exe_path = g_strdup("libreclaw");
+
+    /*
+     * Capture the current $PATH so the systemd unit can find
+     * binaries like `claude` that live in non-standard locations
+     * (distrobox exports, ~/.local/bin, homebrew, etc.).
+     * Systemd user services get a minimal PATH by default.
+     */
+    current_path = g_getenv("PATH");
+    if (current_path == NULL)
+        current_path = "/usr/local/bin:/usr/bin:/bin";
 
     return g_strdup_printf(
         "# LibreClaw systemd user service\n"
@@ -256,6 +267,8 @@ generate_systemd_service(void)
         "#   journalctl --user -u libreclaw -f\n"
         "#\n"
         "# %%h expands to $HOME in systemd user units.\n"
+        "# PATH is captured at generation time so child processes\n"
+        "# (claude, ai-glib providers) can be found.\n"
         "\n"
         "[Unit]\n"
         "Description=LibreClaw AI Agent Gateway\n"
@@ -267,11 +280,12 @@ generate_systemd_service(void)
         "ExecStart=%s -c %%h/.libreclaw/config.yaml\n"
         "Restart=on-failure\n"
         "RestartSec=10\n"
+        "Environment=PATH=%s\n"
         "Environment=LC_PLUGIN_PATH=%%h/.config/libreclaw/plugins\n"
         "\n"
         "[Install]\n"
         "WantedBy=default.target\n",
-        exe_path);
+        exe_path, current_path);
 }
 
 /* ── Entry point ──────────────────────────────────────────── */
