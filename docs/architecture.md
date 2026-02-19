@@ -1,10 +1,9 @@
-# LibreClaw Architecture
+# Architecture
 
-LibreClaw is an AGPL-3.0 licensed C/GLib/GObject gateway that connects
-AI sessions (via `claude -p`) to messaging channels. It replaces the
-OpenClaw dependency with a purpose-built library and CLI tool.
+LibreClaw is a C/GLib/GObject gateway that connects AI sessions (via
+`claude -p`) to messaging channels. This document covers the internals.
 
-## Overview
+## High-Level Overview
 
 ```
 ┌──────────────────────────────────────────────────────┐
@@ -26,15 +25,20 @@ OpenClaw dependency with a purpose-built library and CLI tool.
 │  │ (+ plugin channels) │ │  └──────────────────────┘ │
 │  └─────────────────────┘ │                           │
 │                          │  ┌──────────────────────┐ │
-│  ┌───────────────┐  ┌────┴──┐ LcPluginManager     │ │
-│  │ LcConfig      │  │ Agent ││ (GModule loader)    │ │
-│  │ (yaml-glib)   │  │Context│└──────────────────────┘ │
-│  └───────────────┘  └───────┘                        │
-│  └───────────────┘  └───────────────┘               │
+│  ┌───────────────┐       │  │ LcPluginManager      │ │
+│  │ LcConfig      │       │  │ (GModule loader)     │ │
+│  │ (yaml-glib)   │       │  └──────────────────────┘ │
+│  └───────────────┘       │                           │
+│                          │  ┌──────────────────────┐ │
+│  ┌───────────────┐       │  │ LcAgentContext       │ │
+│  │ LcChannelInfo │       │  │ (system prompt)      │ │
+│  └───────────────┘       │  └──────────────────────┘ │
 └──────────────────────────────────────────────────────┘
 ```
 
 ## Message Flow
+
+This is the complete path a message takes from arrival to response.
 
 ```
 [Matrix Homeserver]              [stdin]
@@ -47,134 +51,208 @@ OpenClaw dependency with a purpose-built library and CLI tool.
        │                            │
        └────► LcChannelManager ◄────┘
                      │
-                     ▼
-                 LcRouter
-               (resolve session key)
-                     │
-                     ▼
-              LcSessionManager
-              (get_or_create session)
-                     │
-                     ▼
-                LcSession
-              (queued, sequential processing)
-                     │
-                     ▼
-            AiClaudeCodeClient (ai-glib)
-            (claude -p --output-format json
-             --model opus --resume <session-id>)
-                     │
-                     ▼
-                 AI Response
-              (markdown → HTML)
-                     │
-                     ▼
-              LcChannelManager
-              (route to originating channel)
-                     │
               ┌──────┴──────┐
-              │              │
-              ▼              ▼
-       LcMatrixChannel  LcLocalChannel
-       (HTTP PUT)       (write stdout)
+              │  LcApp      │
+              │  callback   │
+              └──────┬──────┘
+                     │
+         ┌───────────┤ 1. Check LcCommandHandler plugins
+         │           │    (prefix match → short-circuit reply)
+         │           │
+         │           │ 2. Run inbound LcMessageFilter chain
+         │           │    (priority-sorted, may modify/drop)
+         │           │
+         │           ▼
+         │       LcRouter
+         │       (resolve session key)
+         │           │
+         │           ▼
+         │    LcSessionManager
+         │    (get_or_create session)
+         │           │
+         │           ▼
+         │      LcSession
+         │    (queued, sequential processing)
+         │           │
+         │           ▼
+         │  AiClaudeCodeClient (ai-glib)
+         │  (claude -p --output-format json
+         │   --model opus --resume <id>)
+         │           │
+         │           ▼
+         │       AI Response
+         │    (markdown → HTML for Matrix)
+         │           │
+         │           │ 3. Run outbound LcMessageFilter chain
+         │           │    (priority-sorted, may modify/suppress)
+         │           │
+         ├───────────┘
+         │
+         ▼
+  LcChannelManager
+  (route to originating channel)
+         │
+  ┌──────┴──────┐
+  │              │
+  ▼              ▼
+LcMatrixChannel  LcLocalChannel
+(HTTP PUT)       (write stdout)
 ```
 
-## Modules
+## Module Details
 
 ### Core (`src/core/`)
 
-**LcApp** — Top-level application coordinator. Owns the GMainLoop and
+**LcApp** -- Top-level application coordinator. Owns the GMainLoop and
 all manager objects. Wires up signal handlers between channels, router,
-session manager, and cron scheduler. Handles session persistence
-(load on startup, save after each successful AI response).
+session manager, and cron scheduler.
 
-**LcRouter** — Resolves an `LcInboundMessage` into a session key string.
-The key format is `"channel:room:sender"` for channel messages and
-`"cron::job_name"` for cron-originated prompts.
+Bootstrap sequence (`lc_app_run`):
 
-**LcMessage** — Boxed types for normalized messages:
+1. Load config YAML
+2. Build agent context (read identity files, assemble system prompt)
+3. Create session manager (with persistence directory)
+4. Create channel manager
+5. Register channels from config (Matrix and/or local)
+6. Start cron scheduler
+7. Load and activate plugins (scan dirs, register channel plugins,
+   categorize filter/command plugins)
+8. Connect all channels
+9. Run GMainLoop
+
+Shutdown sequence (`lc_app_quit`):
+
+1. Deactivate plugins (reverse load order)
+2. Clear cron scheduler
+3. Disconnect all channels
+4. Persist sessions to disk
+
+**LcRouter** -- Resolves an `LcInboundMessage` into a session key
+string. The key format is `"channel:room:sender"` for channel messages,
+`"channel:room:sender:thread"` when a thread is present, and
+`"cron::job_name"` for cron-originated prompts. When room is NULL
+(direct messages), the string `"dm"` is used.
+
+**LcMessage** -- Two boxed types for normalized messages:
+
 - `LcInboundMessage`: channel_id, sender_id, sender_name, room_id,
-  thread_id, body, timestamp, origin
+  thread_id, body, timestamp
 - `LcOutboundMessage`: channel_id, target_room, target_user, body,
-  html_body, mentions, thread_id
+  html_body, mentions (GPtrArray), thread_id
 
 ### Channel Abstraction (`src/channel/`)
 
-**LcChannel** — GInterface that all messaging backends implement.
-Methods: `get_id`, `get_display_name`, `is_connected`, `connect_async`,
-`disconnect_async`, `send_message_async`.
-Signals: `"message-received"`, `"connection-changed"`, `"error"`.
+**LcChannel** -- GInterface that all messaging backends implement.
 
-**LcChannelManager** — Registry of active channels. Routes inbound
-`"message-received"` signals to the application layer and dispatches
+Virtual methods:
+- `get_id` -- unique channel identifier string
+- `get_display_name` -- human-readable name
+- `is_connected` -- current connection state
+- `connect_async` / `connect_finish` -- async connection
+- `disconnect_async` / `disconnect_finish` -- async disconnection
+- `send_message_async` / `send_message_finish` -- async message send
+
+Signals:
+- `"message-received"` -- emitted with an `LcInboundMessage`
+- `"connection-changed"` -- emitted with an `LcChannelState` enum
+- `"error"` -- emitted with a `GError`
+
+**LcChannelManager** -- Registry of active channels. Aggregates
+`"message-received"` signals from all registered channels and dispatches
 outbound messages to the correct channel by ID.
 
-**LcMatrixChannel** — Matrix homeserver integration via libsoup3 HTTP.
-Implements the `/sync` long-poll loop, parses `m.room.message` events,
-sends responses with `m.mentions` and HTML `formatted_body`. Supports
+**LcMatrixChannel** -- Matrix homeserver integration via libsoup3 HTTP.
+Implements the `/sync` long-poll loop. Parses `m.room.message` events.
+Sends responses with `m.mentions` and HTML `formatted_body`. Features
 exponential-backoff reconnection and room/mention filtering.
 
-**LcLocalChannel** — stdin/stdout fallback channel using
-`GDataInputStream` for async readline and `GOutputStream` for output.
-Always available as a local CLI interface.
+**LcLocalChannel** -- stdin/stdout channel using `GDataInputStream` for
+async readline. Always available as a local CLI interface.
 
-**LcChannelInfo** — Boxed metadata type: id, display_name, connected.
+**LcChannelInfo** -- Read-only boxed snapshot: id, display_name,
+connected.
 
 ### Session Layer (`src/session/`)
 
-**LcSession** — Wraps `AiClaudeCodeClient` from ai-glib. Each session
+**LcSession** -- Wraps `AiClaudeCodeClient` from ai-glib. Each session
 represents one ongoing AI conversation. Features:
-- **Message queue**: Messages are enqueued in a `GQueue` and processed
+
+- **Message queue**: Messages enqueued in a `GQueue`, processed
   sequentially (one `claude -p` subprocess at a time per session).
-- **Session persistence**: AI session IDs are tracked for `--resume`
-  support across process restarts.
-- **Markdown-to-HTML**: AI responses are converted from markdown to
-  HTML for Matrix `formatted_body` rendering. Handles fenced code
-  blocks, inline code, bold, italic, and line breaks.
+- **Session persistence**: AI session IDs tracked for `--resume`.
+- **Markdown-to-HTML**: AI responses converted from markdown to HTML
+  for Matrix `formatted_body` (fenced code blocks, inline code, bold,
+  italic, line breaks).
 - **Inactivity tracking**: `last_activity` timestamp for timeout-based
   reaping.
 
-**LcSessionKey** — Boxed type that parses session key strings into
-their component parts: channel, room, sender, thread.
+GObject properties: `"state"` (LcSessionState), `"session-key"` (string).
 
-**LcSessionManager** — Hash table (`gchar* → LcSession*`) with:
+**LcSessionKey** -- Boxed type that parses session key strings into
+components: channel, room, sender, thread. Implements `GHashFunc` and
+`GEqualFunc` for use as hash table keys.
+
+**LcSessionManager** -- Hash table (`gchar* -> LcSession*`) with:
+
 - Maximum session limit enforcement
 - Periodic reap timer (every 60 seconds) for expired sessions
 - Persistence to/from `sessions.yaml` via yaml-glib
-- Thread-safe get-or-create semantics
+- Get-or-create semantics
 
 ### Configuration (`src/config/`)
 
-**LcConfig** — Loads YAML configuration via yaml-glib. Sections:
-- `agent`: name, workspace path, identity file list
-- `ai`: model identifier
-- `channels.matrix`: homeserver, user_id, access_token_file, rooms,
-  require_mention, allowed_without_mention
-- `channels.local`: enabled flag
-- `session`: max_sessions, timeout_minutes, persist_dir
-- `cron`: list of scheduled jobs with name, interval, payload_kind,
-  prompt/command
+**LcConfig** -- Loads YAML via yaml-glib. See
+[Configuration Reference](configuration.md) for all options.
+
+Accessor pattern: `lc_config_get_<section>_<field>()`. Channel and
+plugin config use generic accessors with ID parameters.
 
 ### Cron Scheduler (`src/cron/`)
 
-**LcCronScheduler** — GLib timer-based job scheduler using
-`g_timeout_add_seconds()`. Emits `"job-triggered"` signals when jobs
+**LcCronScheduler** -- GLib timer-based job scheduler using
+`g_timeout_add_seconds()`. Emits `"job-triggered"` signal when jobs
 fire. Start/stop lifecycle is idempotent.
 
-**LcCronJob** — Boxed type defining a scheduled task: name,
-interval_seconds, payload_kind (`SHELL_COMMAND` or `AI_PROMPT`),
-payload string, enabled flag.
+**LcCronJob** -- Boxed type: name, interval_seconds, payload_kind
+(`SHELL_COMMAND` or `AI_PROMPT`), payload string, enabled flag.
 
 Job execution (wired in LcApp):
+
 - **Shell commands**: Executed via `GSubprocess` with `/bin/sh -c`
-- **AI prompts**: Routed through dedicated sessions keyed as
-  `"cron::job_name"` using the standard session manager
+- **AI prompts**: Routed through sessions keyed as `"cron::job_name"`
 
 ### Agent Identity (`src/agent/`)
 
-**LcAgentContext** — Loads identity files (SOUL.md, IDENTITY.md, etc.)
-from the agent workspace and concatenates them into a system prompt
-for AI sessions.
+**LcAgentContext** -- Loads identity files from the workspace and
+concatenates them into a system prompt with `# filename.md` section
+headers.
+
+### Plugin System (`src/plugin/`, `src/interfaces/`)
+
+**LcPlugin** -- Derivable base class (`G_DECLARE_DERIVABLE_TYPE`).
+Lifecycle vfuncs: `get_name`, `get_version`, `get_description`,
+`configure`, `activate`, `deactivate`. Uses
+`G_DEFINE_TYPE_WITH_PRIVATE` for internal plugin_id storage.
+
+**LcPluginManager** -- Scans directories for `.so` files, loads them
+via `g_module_open(G_MODULE_BIND_LOCAL)`, resolves `lc_plugin_register`,
+validates the returned GType, instantiates, configures, auto-detects
+interfaces, and activates.
+
+Signals: `"plugin-loaded"`, `"plugin-activated"`,
+`"plugin-deactivated"`, `"plugin-error"`.
+
+**LcMessageFilter** (interface) -- `filter_inbound` / `filter_outbound`
+/ `get_priority`. Returning NULL from a filter drops/suppresses the
+message. Filters are sorted by priority (lower value = earlier in
+chain, default 100).
+
+**LcCommandHandler** (interface) -- `get_command_prefix` /
+`handle_command`. Command handlers are checked before the filter chain.
+If a handler matches the message prefix and returns a non-NULL response,
+the AI session is bypassed entirely.
+
+See [Plugin Development](plugins.md) for a full guide.
 
 ## Dependencies
 
@@ -183,144 +261,117 @@ for AI sessions.
 | glib-2.0 | System | Core utilities, main loop, data structures |
 | gobject-2.0 | System | Type system, signals, properties |
 | gio-2.0 | System | Async I/O, subprocess, file operations |
-| gio-unix-2.0 | System | Unix-specific GIO features |
+| gio-unix-2.0 | System | Unix-specific GIO (stdin channel) |
+| gmodule-2.0 | System | Dynamic module loading for plugins |
 | libsoup-3.0 | System | HTTP client for Matrix API |
 | json-glib-1.0 | System | JSON parsing for Matrix sync responses |
 | ai-glib | Bundled | Claude Code CLI wrapper (`AiClaudeCodeClient`) |
 | yaml-glib | Bundled | YAML config parsing and session persistence |
 
+### Bundled Submodules
+
+Both are under `deps/` and built as static libraries:
+
+**ai-glib** (`deps/ai-glib/`) -- GObject wrapper for AI CLI providers.
+LibreClaw uses `AiClaudeCodeClient` which invokes `claude -p` with
+JSON output, model selection, and session resume. Prompts are piped
+via stdin to avoid `ARG_MAX` limits. Built via `make -C deps/ai-glib
+static`.
+
+**yaml-glib** (`deps/yaml-glib/`) -- GObject YAML library built on
+libyaml. Provides `YamlParser`, `YamlDocument`, `YamlNode`,
+`YamlMapping`, `YamlSequence`. Built via `make -C deps/yaml-glib
+lib-static`.
+
 ## Build System
 
-GNU Make with gcc (gnu89 standard). Three files:
-- `config.mk`: Variables, compiler flags, pkg-config integration
-- `rules.mk`: Pattern rules, directory creation, clean/help targets
-- `Makefile`: Source lists, targets, install/uninstall
+GNU Make with gcc (`-std=gnu89`). Three files:
+
+- `config.mk` -- Variables, compiler flags, pkg-config integration
+- `rules.mk` -- Pattern rules, directory creation, clean/help targets
+- `Makefile` -- Source lists, targets, install/uninstall
+
+See [Building](getting-started.md#building) for build instructions.
 
 ### Build Targets
 
-```
-make                    # Release build (shared + static lib + CLI binary)
-make DEBUG=1            # Debug build with -O0 -g3
-make DEBUG=1 ASAN=1     # Debug build with AddressSanitizer
-make test               # Build and run all tests
-make install            # Install to PREFIX (default /usr/local)
-make plugins            # Build all plugins in plugins/*/
-make GIR=1 gir          # Generate .gir and .typelib (opt-in)
-make vars               # Print build variables for debugging
-make help               # Show all targets
-```
+| Target | Description |
+|--------|-------------|
+| `make` (default) | Release build: shared lib + static lib + CLI binary |
+| `make DEBUG=1` | Debug build with `-O0 -g3 -DDEBUG` |
+| `make test` | Build and run all GTest unit tests |
+| `make test-verbose` | Run tests with `G_TEST_VERBOSE=1` |
+| `make plugins` | Build all plugins in `plugins/*/` |
+| `make install` | Install to PREFIX (default `/usr/local`) |
+| `make uninstall` | Remove installed files |
+| `make GIR=1 gir` | Generate `.gir` and `.typelib` (opt-in) |
+| `make clean` | Remove current build type only |
+| `make clean-all` | Remove all build artifacts including dep builds |
+| `make vars` | Print build variable values |
+| `make help` | Show all targets |
+
+### Build Options
+
+| Option | Default | Description |
+|--------|---------|-------------|
+| `DEBUG` | `0` | Debug build (`build/debug/`) |
+| `ASAN` | `0` | Enable AddressSanitizer |
+| `UBSAN` | `0` | Enable UndefinedBehaviorSanitizer |
+| `GIR` | `0` | Enable GObject Introspection |
+| `PREFIX` | `/usr/local` | Installation prefix |
 
 ### Output Structure
 
 ```
 build/
-├── release/            # or debug/ with DEBUG=1
-│   ├── liblc-1.0.so.0.1.0
-│   ├── liblc-1.0.so.0 → liblc-1.0.so.0.1.0
-│   ├── liblc-1.0.so   → liblc-1.0.so.0
-│   ├── liblc-1.0.a
-│   ├── libreclaw       # CLI binary
-│   ├── lc-version.h
-│   ├── obj/            # Compiled .o files
-│   ├── tests/          # Test binaries
-│   └── plugins/        # Plugin .so files
+├── release/                    # or debug/ with DEBUG=1
+│   ├── liblc-1.0.so.0.1.0     # Shared library
+│   ├── liblc-1.0.so.0 →       # Soname symlink
+│   ├── liblc-1.0.so →         # Dev symlink
+│   ├── liblc-1.0.a            # Static library
+│   ├── libreclaw               # CLI binary
+│   ├── lc-version.h            # Generated version header
+│   ├── libreclaw-1.0.pc        # pkg-config file
+│   ├── obj/                    # Compiled .o files
+│   ├── tests/                  # Test binaries
+│   └── plugins/                # Plugin .so files
 ```
 
-## Plugin System
+## GObject Type Summary
 
-LibreClaw supports dynamically loaded plugins via GModule. Plugins are
-shared objects (`.so`) that export a single entry point and derive from
-the `LcPlugin` base class.
+### Interfaces (`G_DECLARE_INTERFACE`)
 
-### Architecture
+- `LcChannel` -- messaging channel
+- `LcMessageFilter` -- message filtering (priority-sorted)
+- `LcCommandHandler` -- bot command handling (short-circuits AI)
 
-```
-LcPluginManager (owned by LcApp)
-  ├── Scans directories for *.so files
-  ├── g_module_open() + resolve "lc_plugin_register" symbol
-  ├── g_object_new(returned_GType) → LcPlugin instance
-  ├── lc_plugin_configure(plugin, config, id)
-  ├── Auto-detect interfaces via g_type_is_a():
-  │     LC_TYPE_CHANNEL         → register with LcChannelManager
-  │     LC_TYPE_MESSAGE_FILTER  → append to filter chain (priority-sorted)
-  │     LC_TYPE_COMMAND_HANDLER → append to command handlers
-  ├── lc_plugin_activate(plugin)
-  └── Signals: plugin-loaded, plugin-activated, plugin-deactivated, plugin-error
-```
+### Derivable Types (`G_DECLARE_DERIVABLE_TYPE`)
 
-### Plugin Search Order
+- `LcPlugin` -- plugin base class (subclassed by plugin authors)
 
-Following the GST multi-directory scanning pattern:
+### Final Types (`G_DECLARE_FINAL_TYPE`)
 
-1. `$LC_PLUGIN_PATH` (colon-separated, highest priority)
-2. Directories from config `plugins.dirs` sequence
-3. `~/.config/libreclaw/plugins/` (XDG user config)
-4. `LC_PLUGIN_DIR` (compile-time system directory)
-5. `<exe_dir>/plugins/` (executable-relative)
+- `LcApp`, `LcRouter`, `LcChannelManager`, `LcMatrixChannel`,
+  `LcLocalChannel`, `LcSessionManager`, `LcSession`,
+  `LcCronScheduler`, `LcConfig`, `LcAgentContext`, `LcPluginManager`
 
-Missing directories are silently skipped.
+### Boxed Types (`G_DEFINE_BOXED_TYPE`)
 
-### Plugin .so Contract
+- `LcInboundMessage`, `LcOutboundMessage`, `LcSessionKey`,
+  `LcCronJob`, `LcChannelInfo`
 
-Every plugin must export exactly one symbol:
+### Enumerations
 
-```c
-G_MODULE_EXPORT GType lc_plugin_register(void);
-```
-
-The returned GType must derive from `LcPlugin` (`G_DECLARE_DERIVABLE_TYPE`).
-The plugin manager instantiates the type and calls the lifecycle vfuncs.
-
-### Plugin Interfaces
-
-Plugins auto-register for capabilities by implementing GInterfaces:
-
-| Interface | Purpose | Key vfuncs |
-|-----------|---------|------------|
-| `LcChannel` | New messaging channel | connect, disconnect, send_message |
-| `LcMessageFilter` | Pre/post AI message filtering | filter_inbound, filter_outbound, get_priority |
-| `LcCommandHandler` | Bot command handling (short-circuits AI) | get_command_prefix, handle_command |
-
-### Message Flow with Plugins
-
-```
-on_message_received:
-  1. Check command handlers → short-circuit if matched
-  2. Run inbound filters (priority-sorted chain)
-  3. Route to AI session (existing flow)
-
-on_process_message_finish:
-  4. Run outbound filters (priority-sorted chain)
-  5. Send to channel (existing flow)
-```
-
-### Plugin Configuration
-
-```yaml
-plugins:
-  enabled: true
-  dirs:
-    - "~/.config/libreclaw/plugins"
-    - "/usr/lib/libreclaw/plugins"
-  example:
-    some_key: "value"
-```
-
-Per-plugin config is accessed via `lc_config_get_plugin_string()` and
-`lc_config_get_plugin_boolean()` using the plugin's ID as the key.
-
-### Building Plugins
-
-```
-make plugins              # Build all plugins in plugins/*/
-make DEBUG=1 plugins      # Debug build of plugins
-```
-
-Plugins are output to `build/{release,debug}/plugins/`.
+| Enum | Values |
+|------|--------|
+| `LcChannelState` | `DISCONNECTED`, `CONNECTING`, `CONNECTED`, `RECONNECTING`, `ERROR` |
+| `LcSessionState` | `IDLE`, `PROCESSING`, `ERROR` |
+| `LcCronPayloadKind` | `SHELL_COMMAND`, `AI_PROMPT` |
+| `LcMessageOrigin` | `CHANNEL`, `CRON`, `INTERNAL` |
 
 ## Error Handling
 
-All errors use the `LC_ERROR` GError domain with specific codes:
+All errors use the `LC_ERROR` GError domain:
 
 | Code | Meaning |
 |------|---------|
@@ -332,68 +383,110 @@ All errors use the `LC_ERROR` GError domain with specific codes:
 | `LC_ERROR_CHANNEL_AUTH` | Authentication failure (bad token) |
 | `LC_ERROR_SESSION_LIMIT` | Maximum session count reached |
 | `LC_ERROR_SESSION_TIMEOUT` | Session expired due to inactivity |
-| `LC_ERROR_AI_INVOCATION` | claude -p subprocess failure |
+| `LC_ERROR_AI_INVOCATION` | `claude -p` subprocess failure |
 | `LC_ERROR_AI_PARSE` | Failed to parse AI response JSON |
 | `LC_ERROR_CRON_SCHEDULE` | Cron job scheduling error |
 | `LC_ERROR_AGENT_IDENTITY` | Identity file loading failure |
-| `LC_ERROR_PLUGIN_LOAD` | Failed to load plugin .so |
+| `LC_ERROR_PLUGIN_LOAD` | Failed to load plugin `.so` |
 | `LC_ERROR_PLUGIN_REGISTER` | Plugin registration function failed |
 | `LC_ERROR_PLUGIN_ACTIVATE` | Plugin activation failed |
 
-## GObject Type Summary
-
-### Interfaces (`G_DECLARE_INTERFACE`)
-- `LcChannel` - messaging channel
-- `LcMessageFilter` - pre/post AI message filtering
-- `LcCommandHandler` - bot command handling
-
-### Derivable Types (`G_DECLARE_DERIVABLE_TYPE`)
-- `LcPlugin` - plugin base class (subclassed by plugins)
-
-### Final Types (`G_DECLARE_FINAL_TYPE`)
-- `LcApp`, `LcRouter`, `LcChannelManager`, `LcMatrixChannel`,
-  `LcLocalChannel`, `LcSessionManager`, `LcSession`,
-  `LcCronScheduler`, `LcConfig`, `LcAgentContext`,
-  `LcPluginManager`
-
-### Boxed Types (`G_DEFINE_BOXED_TYPE`)
-- `LcInboundMessage`, `LcOutboundMessage`, `LcSessionKey`,
-  `LcCronJob`, `LcChannelInfo`
-
-### Enumerations
-- `LcChannelState`: DISCONNECTED, CONNECTING, CONNECTED,
-  RECONNECTING, ERROR
-- `LcSessionState`: IDLE, PROCESSING, ERROR
-- `LcCronPayloadKind`: SHELL_COMMAND, AI_PROMPT
-- `LcMessageOrigin`: CHANNEL, CRON, INTERNAL
-
-## Session Persistence
-
-Sessions survive process restarts via YAML-based persistence:
-
-1. On startup, `LcSessionManager` loads `sessions.yaml` from
-   `persist_dir` and recreates sessions with their stored AI
-   session IDs.
-2. After each successful AI response, the full session map is
-   saved back to disk.
-3. The YAML format maps session keys to AI session UUIDs:
-
-```yaml
-sessions:
-  "matrix:!room:@user": "uuid-here"
-  "cron::heartbeat": "uuid-here"
-```
-
-This allows `--resume` to pick up conversations where they left off.
-
 ## GObject Introspection
 
-GIR support is opt-in to avoid requiring `gobject-introspection` as
-a build dependency:
+GIR support is opt-in to avoid requiring `gobject-introspection` as a
+build dependency:
+
+```bash
+make GIR=1 gir
+```
+
+This generates `Lc-1.0.gir` and `Lc-1.0.typelib`, enabling language
+bindings (Python, JavaScript, Vala, etc.) via the standard GObject
+Introspection toolchain.
+
+## Testing
+
+13 test suites with 52+ test cases using GLib's GTest framework.
+Tests compile against the static library.
+
+| Test Suite | Tests | Coverage |
+|------------|-------|----------|
+| `test-message` | 5 | Inbound/outbound creation, copy, mentions |
+| `test-session-key` | 5 | Parsing, to_string, hash/equal, copy |
+| `test-router` | 3 | Resolve with room, DM, thread |
+| `test-channel-info` | 2 | Creation, copy |
+| `test-cron-job` | 3 | Shell command, AI prompt, copy |
+| `test-config` | 4 | Valid load, missing file, channel/cron settings |
+| `test-agent-context` | 3 | New, identity loading, missing files |
+| `test-plugin` | 9 | Type hierarchy, lifecycle, interfaces, manager |
+| `test-channel-manager` | 5 | Register, duplicate, unregister, list, lookup |
+| `test-cron-scheduler` | 5 | New, add/remove jobs, start/stop, multiple |
+| `test-local-channel` | 3 | Defaults, prompt, interface check |
+| `test-session` | 5 | Initial state, activity, expiry, properties |
+
+Run tests:
+
+```bash
+make test                       # release
+make DEBUG=1 test               # debug
+make DEBUG=1 ASAN=1 test        # with AddressSanitizer
+make test-verbose               # verbose output
+```
+
+## Project Structure
 
 ```
-make GIR=1 gir     # generates Lc-1.0.gir and Lc-1.0.typelib
+libreclaw/
+├── Makefile                    # Main build file
+├── config.mk                  # Build configuration
+├── rules.mk                   # Common build rules
+├── libreclaw-1.0.pc.in        # pkg-config template
+├── src/
+│   ├── libreclaw.h             # Umbrella header (include this)
+│   ├── lc-types.h              # Forward declarations
+│   ├── lc-enums.{h,c}         # Enumeration types
+│   ├── lc-error.{h,c}         # Error domain and codes
+│   ├── lc-version.h.in        # Version macros (generated)
+│   ├── core/
+│   │   ├── lc-app.{h,c}       # Application orchestrator
+│   │   ├── lc-message.{h,c}   # Inbound/outbound messages
+│   │   └── lc-router.{h,c}    # Session key resolver
+│   ├── channel/
+│   │   ├── lc-channel.{h,c}           # Channel interface
+│   │   ├── lc-channel-info.{h,c}      # Channel metadata
+│   │   ├── lc-channel-manager.{h,c}   # Channel registry
+│   │   ├── lc-matrix-channel.{h,c}    # Matrix implementation
+│   │   └── lc-local-channel.{h,c}     # stdin/stdout channel
+│   ├── session/
+│   │   ├── lc-session.{h,c}           # AI session wrapper
+│   │   ├── lc-session-key.{h,c}       # Session hash key
+│   │   └── lc-session-manager.{h,c}   # Session pool
+│   ├── config/
+│   │   └── lc-config.{h,c}            # YAML config loader
+│   ├── cron/
+│   │   ├── lc-cron-job.{h,c}          # Cron job definition
+│   │   └── lc-cron-scheduler.{h,c}    # Timer-based scheduler
+│   ├── agent/
+│   │   └── lc-agent-context.{h,c}     # Identity / system prompt
+│   ├── interfaces/
+│   │   ├── lc-message-filter.{h,c}    # Message filter interface
+│   │   └── lc-command-handler.{h,c}   # Command handler interface
+│   └── plugin/
+│       ├── lc-plugin.{h,c}            # Plugin base class
+│       └── lc-plugin-manager.{h,c}    # Plugin loader/manager
+├── clients/
+│   └── cli/
+│       └── main.c                      # CLI entry point
+├── plugins/
+│   └── example/                        # Example !ping plugin
+│       ├── lc-plugin-example.h
+│       └── lc-plugin-example.c
+├── tests/                              # GTest unit tests (13 suites)
+├── deps/
+│   ├── ai-glib/                        # AI provider library (submodule)
+│   └── yaml-glib/                      # YAML parser (submodule)
+├── data/
+│   ├── default-config.yaml             # Full example config
+│   └── test-local-config.yaml          # Minimal test config
+└── docs/                               # Documentation
 ```
-
-This enables language bindings (Python, JavaScript, Vala, etc.)
-via the standard GObject Introspection toolchain.

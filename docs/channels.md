@@ -1,0 +1,202 @@
+# Channel Setup
+
+LibreClaw ships with two built-in channels: Matrix and Local CLI.
+Additional channels can be added via [plugins](plugins.md).
+
+## Local CLI Channel
+
+The local channel provides a stdin/stdout interactive interface. It is
+the simplest way to test LibreClaw without any external services.
+
+### Configuration
+
+```yaml
+channels:
+  local:
+    enabled: true
+```
+
+That is the entire configuration. When enabled, LibreClaw presents a
+`> ` prompt and reads input line by line.
+
+### Behavior
+
+- Channel ID: `"local"`
+- Display name: `"Local CLI"`
+- Sender ID: `"local-user"`
+- Room ID: none (treated as a DM, session key uses `"dm"`)
+- Input: async readline via `GDataInputStream` on stdin
+- Output: writes to stdout
+
+The local channel is always available and requires no authentication.
+It is useful for development, testing, and local-only deployments.
+
+## Matrix Channel
+
+The Matrix channel connects to a Matrix homeserver using the
+Client-Server API over HTTP (libsoup3). It participates in rooms,
+handles mentions, and sends HTML-formatted responses.
+
+### Prerequisites
+
+1. A Matrix homeserver (self-hosted or public, e.g., matrix.org)
+2. A registered bot account on that homeserver
+3. An access token for the bot account
+
+### Getting a Matrix Access Token
+
+Using `curl`:
+
+```bash
+curl -X POST \
+    "https://matrix.example.com/_matrix/client/v3/login" \
+    -H "Content-Type: application/json" \
+    -d '{
+        "type": "m.login.password",
+        "identifier": {
+            "type": "m.id.user",
+            "user": "botusername"
+        },
+        "password": "your-password-here"
+    }'
+```
+
+The response contains an `access_token` field. Save this to a file:
+
+```bash
+mkdir -p ~/.libreclaw/credentials
+echo 'syt_your_token_here' > ~/.libreclaw/credentials/matrix_token
+chmod 600 ~/.libreclaw/credentials/matrix_token
+```
+
+### Joining Rooms
+
+The bot must be invited to (and join) rooms before it can monitor them.
+To join a room:
+
+```bash
+curl -X POST \
+    "https://matrix.example.com/_matrix/client/v3/join/%21roomid%3Aexample.com" \
+    -H "Authorization: Bearer syt_your_token_here" \
+    -H "Content-Type: application/json" \
+    -d '{}'
+```
+
+Note: The `!` in room IDs must be URL-encoded as `%21` and `:` as
+`%3A`.
+
+### Configuration
+
+```yaml
+channels:
+  matrix:
+    enabled: true
+    homeserver: "https://matrix.example.com"
+    user_id: "@mybot:example.com"
+    access_token_file: "~/.libreclaw/credentials/matrix_token"
+    rooms:
+      - "!abc123:example.com"
+      - "!def456:example.com"
+    require_mention: true
+    allowed_without_mention:
+      - "!dm-room:example.com"
+```
+
+### Configuration Options
+
+| Key | Type | Required | Default | Description |
+|-----|------|----------|---------|-------------|
+| `enabled` | boolean | no | `false` | Enable the Matrix channel |
+| `homeserver` | string | yes | — | Full URL of the homeserver |
+| `user_id` | string | yes | — | Bot's fully qualified Matrix user ID |
+| `access_token_file` | string | yes | — | Path to the access token file (tilde-expanded) |
+| `rooms` | list | no | — | Room IDs to monitor. If omitted, monitors all joined rooms. |
+| `require_mention` | boolean | no | `false` | Only respond to messages that mention the bot |
+| `allowed_without_mention` | list | no | — | Rooms where the bot responds to all messages regardless of mention |
+
+### How It Works
+
+1. **Initial sync**: On connect, the bot performs a Matrix `/sync`
+   call to establish a `since` token. Historical messages from this
+   initial sync are skipped (no backfill).
+
+2. **Long-poll loop**: After the initial sync, the bot enters a
+   long-poll loop using `/sync?since=<token>&timeout=30000`. New
+   `m.room.message` events are parsed and emitted as
+   `LcInboundMessage` signals.
+
+3. **Filtering**: If `require_mention` is `true`, messages that do not
+   contain the bot's user ID are silently dropped, except in rooms
+   listed in `allowed_without_mention`.
+
+4. **Sending responses**: Outbound messages are sent via HTTP PUT to
+   the Matrix `/send` endpoint. If `html_body` is present, the message
+   includes `formatted_body` with `org.matrix.custom.html` format.
+   User mentions are included in the `m.mentions` field.
+
+5. **Reconnection**: If the `/sync` request fails, the bot waits with
+   exponential backoff before retrying. The connection state transitions
+   through `CONNECTING -> CONNECTED -> RECONNECTING -> CONNECTED`.
+
+### Mention Filtering
+
+The `require_mention` option is useful in group rooms where you do not
+want the bot to respond to every message. When enabled:
+
+- The bot only processes messages containing its user ID (e.g.,
+  `@mybot:example.com`)
+- DM rooms can be added to `allowed_without_mention` so the bot
+  always responds there
+- The mention text is stripped from the message body before passing it
+  to the AI
+
+### Example: Full Matrix Setup
+
+```yaml
+agent:
+  name: "clawdbot"
+  workspace: "~/Documents/clawdbot"
+  identity_files:
+    - SOUL.md
+    - IDENTITY.md
+
+ai:
+  model: "opus"
+
+channels:
+  matrix:
+    enabled: true
+    homeserver: "https://matrix.notsuspicious.net"
+    user_id: "@clawdbot:matrix.notsuspicious.net"
+    access_token_file: "~/.libreclaw/credentials/matrix_credentials.json"
+    rooms:
+      - "!publicroom:matrix.notsuspicious.net"
+      - "!devroom:matrix.notsuspicious.net"
+    require_mention: true
+    allowed_without_mention:
+      - "!dm-room:matrix.notsuspicious.net"
+  local:
+    enabled: false
+
+session:
+  max_sessions: 10
+  timeout_minutes: 30
+  persist_dir: "~/.libreclaw/sessions"
+```
+
+## Channel Interface
+
+Both built-in channels implement the `LcChannel` GInterface. If you
+need a channel for a different protocol (IRC, Discord, Slack, etc.),
+you can implement one as a [plugin](plugins.md).
+
+The interface requires:
+- `get_id` / `get_display_name` -- identification
+- `is_connected` -- connection state query
+- `connect_async` / `disconnect_async` -- lifecycle
+- `send_message_async` -- outbound message delivery
+- `"message-received"` signal emission for inbound messages
+
+See `src/channel/lc-channel.h` for the full interface definition and
+`src/channel/lc-local-channel.c` for the simplest implementation
+reference.
