@@ -92,3 +92,21 @@ lc_message_origin_get_type(void)
     }
     return g_define_type_id__volatile;
 }
+
+/* Register LcRoutingMode as a GLib enum type */
+GType
+lc_routing_mode_get_type(void)
+{
+    static volatile gsize g_define_type_id__volatile = 0;
+
+    if (g_once_init_enter(&g_define_type_id__volatile)) {
+        static const GEnumValue values[] = {
+            { LC_ROUTING_MODE_SENDER_ROOM, "LC_ROUTING_MODE_SENDER_ROOM", "sender-room" },
+            { LC_ROUTING_MODE_ROOM, "LC_ROUTING_MODE_ROOM", "room" },
+            { 0, NULL, NULL }
+        };
+        GType g_define_type_id = g_enum_register_static("LcRoutingMode", values);
+        g_once_init_leave(&g_define_type_id__volatile, g_define_type_id);
+    }
+    return g_define_type_id__volatile;
+}

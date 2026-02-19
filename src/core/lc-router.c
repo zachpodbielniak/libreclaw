@@ -15,7 +15,8 @@
 
 struct _LcRouter
 {
-    GObject parent_instance;
+    GObject       parent_instance;
+    LcRoutingMode mode;
 };
 
 G_DEFINE_FINAL_TYPE(LcRouter, lc_router, G_TYPE_OBJECT)
@@ -34,8 +35,7 @@ lc_router_class_init(LcRouterClass *klass)
 static void
 lc_router_init(LcRouter *self)
 {
-    /* No instance state to initialise */
-    (void)self;
+    self->mode = LC_ROUTING_MODE_SENDER_ROOM;
 }
 
 /* ========================================================================= */
@@ -44,17 +44,20 @@ lc_router_init(LcRouter *self)
 
 /**
  * lc_router_new:
+ * @mode: the #LcRoutingMode that controls session key construction
  *
- * Creates a new message router. The router is responsible for
- * determining which session should handle an inbound message by
- * computing a session key from the message's metadata.
+ * Creates a new message router with the given routing mode.
  *
  * Returns: (transfer full): a new #LcRouter
  */
 LcRouter *
-lc_router_new(void)
+lc_router_new(LcRoutingMode mode)
 {
-    return g_object_new(LC_TYPE_ROUTER, NULL);
+    LcRouter *self;
+
+    self = g_object_new(LC_TYPE_ROUTER, NULL);
+    self->mode = mode;
+    return self;
 }
 
 /* ========================================================================= */
@@ -66,14 +69,19 @@ lc_router_new(void)
  * @self: an #LcRouter
  * @msg: the inbound message to resolve
  *
- * Derives a session key string from @msg. The key is constructed
- * from the message's channel, sender, and room/thread identifiers
- * so that related messages map to the same session.
+ * Derives a session key string from @msg. The key format depends on
+ * the routing mode set at construction time:
  *
- * Key format:
+ * LC_ROUTING_MODE_SENDER_ROOM (default):
  *   - With room:    "channel:room:sender"
  *   - Without room: "channel:dm:sender"
  *   - With thread:  append ":thread" to either of the above
+ *
+ * LC_ROUTING_MODE_ROOM:
+ *   - With room:    "channel:room"
+ *   - With thread:  "channel:room:thread"
+ *   - Without room: falls back to "channel:dm:sender" (DMs are
+ *     inherently per-sender)
  *
  * Returns: (transfer full): a newly allocated session key string;
  *   free with g_free()
@@ -97,19 +105,36 @@ lc_router_resolve_session_key(
     sender_id  = lc_inbound_message_get_sender_id(msg);
     thread_id  = lc_inbound_message_get_thread_id(msg);
 
-    /* Use "dm" as a placeholder when no room is present */
-    room_part = (room_id != NULL) ? room_id : "dm";
+    /* DMs always fall back to per-sender regardless of mode */
+    if (room_id == NULL) {
+        if (thread_id != NULL) {
+            return g_strdup_printf("%s:dm:%s:%s",
+                                   channel_id, sender_id, thread_id);
+        }
+        return g_strdup_printf("%s:dm:%s", channel_id, sender_id);
+    }
 
+    room_part = room_id;
+
+    /*
+     * In room mode, the sender is omitted so all users in a room
+     * share one AI session.
+     */
+    if (self->mode == LC_ROUTING_MODE_ROOM) {
+        if (thread_id != NULL) {
+            return g_strdup_printf("%s:%s:%s",
+                                   channel_id, room_part, thread_id);
+        }
+        return g_strdup_printf("%s:%s", channel_id, room_part);
+    }
+
+    /* sender_room mode (default): include sender in the key */
     if (thread_id != NULL) {
         return g_strdup_printf("%s:%s:%s:%s",
-                               channel_id,
-                               room_part,
-                               sender_id,
-                               thread_id);
+                               channel_id, room_part,
+                               sender_id, thread_id);
     }
 
     return g_strdup_printf("%s:%s:%s",
-                           channel_id,
-                           room_part,
-                           sender_id);
+                           channel_id, room_part, sender_id);
 }

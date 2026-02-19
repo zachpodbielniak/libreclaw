@@ -409,7 +409,7 @@ lc_app_run(LcApp *self)
     self->channel_manager = lc_channel_manager_new();
 
     /* ---- 5. Create router ---- */
-    self->router = lc_router_new();
+    self->router = lc_router_new(lc_config_get_routing_mode(self->config));
 
     /* ---- 6. Set up channels based on config ---- */
 

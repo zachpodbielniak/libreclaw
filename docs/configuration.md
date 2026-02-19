@@ -92,6 +92,7 @@ session:
   max_sessions: 10
   timeout_minutes: 30
   persist_dir: "~/.libreclaw/sessions"
+  # routing_mode: "sender_room"  # or "room" for shared per-room sessions
 
 # ──────────────────────────────────────────────────────────
 # Cron Jobs
@@ -221,6 +222,7 @@ Controls AI session lifecycle and persistence.
 | `max_sessions` | integer | no | `10` | Maximum number of concurrent AI sessions. New messages for a new session key are rejected with `LC_ERROR_SESSION_LIMIT` when the limit is reached. |
 | `timeout_minutes` | integer | no | `30` | Inactivity timeout in minutes. Sessions with no activity for this long are reaped (closed and removed). The reaper runs every 60 seconds. |
 | `persist_dir` | string | no | — | Directory where `sessions.yaml` is stored for session persistence across restarts. Tilde-expanded. If omitted, sessions are not persisted. |
+| `routing_mode` | string | no | `"sender_room"` | Controls how messages are mapped to AI sessions. `"sender_room"` creates one session per sender per room. `"room"` creates one shared session per room (all senders share it). DMs always fall back to per-sender regardless of mode. Unknown values warn and default to `"sender_room"`. |
 
 ### Session Persistence
 
@@ -240,17 +242,30 @@ sessions:
 
 ### Session Keys
 
-Sessions are identified by a composite key with the format:
+Sessions are identified by a composite key whose format depends on
+the `routing_mode`:
+
+**`sender_room`** (default):
 
 ```
 channel:room:sender[:thread]
 ```
 
+**`room`**:
+
+```
+channel:room[:thread]
+```
+
+Key components:
+
 - **channel**: The channel ID (e.g., `"matrix"`, `"local"`)
 - **room**: The room ID, or `"dm"` if no room (direct messages)
-- **sender**: The sender's user ID
+- **sender**: The sender's user ID (omitted in `room` mode for room
+  messages, always present for DMs)
 - **thread**: Optional thread ID (if the message is in a thread)
 
+DMs (no room_id) always include the sender regardless of routing mode.
 Cron-originated sessions use the format `"cron::job_name"`.
 
 ---

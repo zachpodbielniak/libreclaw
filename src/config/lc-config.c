@@ -429,6 +429,45 @@ lc_config_get_session_persist_dir(LcConfig *self)
     return self->session_persist_dir;
 }
 
+/**
+ * lc_config_get_routing_mode:
+ * @self: an #LcConfig
+ *
+ * Retrieves the "routing_mode" string from the "session" section.
+ * Recognized values are "sender_room" and "room". Defaults to
+ * LC_ROUTING_MODE_SENDER_ROOM if not present or unrecognized.
+ *
+ * Returns: the #LcRoutingMode value
+ */
+LcRoutingMode
+lc_config_get_routing_mode(LcConfig *self)
+{
+    YamlMapping *session;
+    const gchar *raw;
+
+    g_return_val_if_fail(LC_IS_CONFIG(self), LC_ROUTING_MODE_SENDER_ROOM);
+    if (self->root == NULL)
+        return LC_ROUTING_MODE_SENDER_ROOM;
+
+    session = yaml_mapping_get_mapping_member(self->root, "session");
+    if (session == NULL)
+        return LC_ROUTING_MODE_SENDER_ROOM;
+
+    raw = yaml_mapping_get_string_member(session, "routing_mode");
+    if (raw == NULL)
+        return LC_ROUTING_MODE_SENDER_ROOM;
+
+    if (g_str_equal(raw, "room"))
+        return LC_ROUTING_MODE_ROOM;
+
+    if (g_str_equal(raw, "sender_room"))
+        return LC_ROUTING_MODE_SENDER_ROOM;
+
+    g_warning("session.routing_mode: unknown value '%s', "
+              "defaulting to 'sender_room'", raw);
+    return LC_ROUTING_MODE_SENDER_ROOM;
+}
+
 /* ---- Channel section ---- */
 
 /**

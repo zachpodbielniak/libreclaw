@@ -23,15 +23,20 @@ G_DECLARE_FINAL_TYPE(LcRouter, lc_router, LC, ROUTER, GObject)
 
 /**
  * lc_router_new:
+ * @mode: the #LcRoutingMode that controls session key construction
  *
  * Creates a new message router. The router is responsible for
  * determining which session should handle an inbound message by
  * computing a session key from the message's metadata.
  *
+ * The @mode parameter controls whether the sender is included in the
+ * session key (LC_ROUTING_MODE_SENDER_ROOM) or omitted so that all
+ * senders in a room share one session (LC_ROUTING_MODE_ROOM).
+ *
  * Returns: (transfer full): a new #LcRouter
  */
 LcRouter *
-lc_router_new(void);
+lc_router_new(LcRoutingMode mode);
 
 /**
  * lc_router_resolve_session_key:

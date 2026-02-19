@@ -134,6 +134,18 @@ lc_config_get_session_timeout_minutes(LcConfig *self);
 const gchar *
 lc_config_get_session_persist_dir(LcConfig *self);
 
+/**
+ * lc_config_get_routing_mode:
+ * @self: an #LcConfig
+ *
+ * Returns the session routing mode. Controls whether sessions are
+ * keyed per-sender-per-room (default) or per-room (shared).
+ *
+ * Returns: the #LcRoutingMode value
+ */
+LcRoutingMode
+lc_config_get_routing_mode(LcConfig *self);
+
 /* ---- Channel section ---- */
 
 /**

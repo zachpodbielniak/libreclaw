@@ -42,6 +42,9 @@ session:
   max_sessions: 10
   timeout_minutes: 30
   persist_dir: "~/.libreclaw/sessions"
+  # routing_mode: "sender_room"
+  #   "sender_room" (default) - one session per sender per room
+  #   "room"                  - one shared session per room (all users share it)
 
 cron:
   - name: "vimban-check"

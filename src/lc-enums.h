@@ -75,14 +75,28 @@ typedef enum {
     LC_MESSAGE_ORIGIN_INTERNAL
 } LcMessageOrigin;
 
+/**
+ * LcRoutingMode:
+ * @LC_ROUTING_MODE_SENDER_ROOM: one session per sender per room (default)
+ * @LC_ROUTING_MODE_ROOM: one session per room, all senders share it
+ *
+ * Controls how inbound messages are mapped to AI sessions.
+ */
+typedef enum {
+    LC_ROUTING_MODE_SENDER_ROOM,
+    LC_ROUTING_MODE_ROOM
+} LcRoutingMode;
+
 GType lc_channel_state_get_type(void) G_GNUC_CONST;
 GType lc_session_state_get_type(void) G_GNUC_CONST;
 GType lc_cron_payload_kind_get_type(void) G_GNUC_CONST;
 GType lc_message_origin_get_type(void) G_GNUC_CONST;
+GType lc_routing_mode_get_type(void) G_GNUC_CONST;
 
 #define LC_TYPE_CHANNEL_STATE (lc_channel_state_get_type())
 #define LC_TYPE_SESSION_STATE (lc_session_state_get_type())
 #define LC_TYPE_CRON_PAYLOAD_KIND (lc_cron_payload_kind_get_type())
 #define LC_TYPE_MESSAGE_ORIGIN (lc_message_origin_get_type())
+#define LC_TYPE_ROUTING_MODE (lc_routing_mode_get_type())
 
 G_END_DECLS
