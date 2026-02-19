@@ -37,6 +37,7 @@ Required Fedora packages:
 - `gcc`, `make`
 - `glib2-devel`, `libsoup3-devel`, `json-glib-1.0-devel`
 - `libyaml-devel`
+- `cmark-devel`
 
 ## Build Output
 

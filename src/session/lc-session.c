@@ -10,6 +10,7 @@
 #include "libreclaw.h"
 #include "ai-glib.h"
 
+#include <cmark.h>
 #include <string.h>
 
 /* ========================================================================= */
@@ -286,175 +287,29 @@ lc_session_new(
 /* ========================================================================= */
 
 /**
- * escape_html_char:
- * @str: the GString to append to
- * @c: the character to escape
- *
- * Appends the HTML-escaped form of @c to @str.
- */
-static void
-escape_html_char(GString *str, gchar c)
-{
-    switch (c) {
-    case '&':  g_string_append(str, "&amp;");  break;
-    case '<':  g_string_append(str, "&lt;");   break;
-    case '>':  g_string_append(str, "&gt;");   break;
-    case '"':  g_string_append(str, "&quot;"); break;
-    default:   g_string_append_c(str, c);      break;
-    }
-}
-
-/**
  * markdown_to_html:
  * @text: the markdown text to convert
  *
- * Converts a subset of markdown to HTML suitable for Matrix's
- * org.matrix.custom.html format. Handles:
- *   - Fenced code blocks (```lang ... ```)
- *   - Inline code (`code`)
- *   - Bold (**text**)
- *   - Italic (*text*)
- *   - Newlines to <br /> (outside code blocks)
+ * Converts CommonMark markdown to HTML suitable for Matrix's
+ * org.matrix.custom.html format using the cmark library. Handles
+ * all standard markdown: headers, lists, code blocks, inline
+ * formatting, links, blockquotes, etc.
  *
  * Returns: (transfer full): the HTML string. Free with g_free().
  */
 static gchar *
 markdown_to_html(const gchar *text)
 {
-    GString    *html;
-    const gchar *p;
-    gboolean    in_code_block;
-    gboolean    in_inline_code;
-    gboolean    in_bold;
-    gboolean    in_italic;
+    gchar *html;
 
     if (text == NULL || text[0] == '\0')
         return g_strdup("");
 
-    html = g_string_new(NULL);
-    p = text;
-    in_code_block  = FALSE;
-    in_inline_code = FALSE;
-    in_bold        = FALSE;
-    in_italic      = FALSE;
+    html = cmark_markdown_to_html(text, strlen(text), CMARK_OPT_DEFAULT);
+    if (html == NULL)
+        return g_strdup("");
 
-    while (*p != '\0') {
-        /* Fenced code block: ``` at start of line */
-        if (!in_inline_code && strncmp(p, "```", 3) == 0) {
-            if (!in_code_block) {
-                const gchar *lang_start;
-                const gchar *lang_end;
-
-                in_code_block = TRUE;
-                p += 3;
-
-                /* Optional language specifier on the opening fence */
-                lang_start = p;
-                while (*p != '\0' && *p != '\n')
-                    p++;
-                lang_end = p;
-
-                if (lang_end > lang_start) {
-                    g_string_append(html, "<pre><code class=\"language-");
-                    g_string_append_len(html, lang_start,
-                                        (gssize)(lang_end - lang_start));
-                    g_string_append(html, "\">");
-                } else {
-                    g_string_append(html, "<pre><code>");
-                }
-
-                if (*p == '\n')
-                    p++;
-            } else {
-                in_code_block = FALSE;
-                p += 3;
-                g_string_append(html, "</code></pre>");
-                if (*p == '\n')
-                    p++;
-            }
-            continue;
-        }
-
-        /* Inside a code block: output verbatim with HTML escaping */
-        if (in_code_block) {
-            if (*p == '\n') {
-                g_string_append_c(html, '\n');
-            } else {
-                escape_html_char(html, *p);
-            }
-            p++;
-            continue;
-        }
-
-        /* Inline code: single backtick */
-        if (*p == '`') {
-            if (in_inline_code) {
-                g_string_append(html, "</code>");
-                in_inline_code = FALSE;
-            } else {
-                g_string_append(html, "<code>");
-                in_inline_code = TRUE;
-            }
-            p++;
-            continue;
-        }
-
-        /* Inside inline code: escape only */
-        if (in_inline_code) {
-            escape_html_char(html, *p);
-            p++;
-            continue;
-        }
-
-        /* Bold: ** */
-        if (p[0] == '*' && p[1] == '*') {
-            if (in_bold) {
-                g_string_append(html, "</strong>");
-                in_bold = FALSE;
-            } else {
-                g_string_append(html, "<strong>");
-                in_bold = TRUE;
-            }
-            p += 2;
-            continue;
-        }
-
-        /* Italic: single * (not preceded by another *) */
-        if (p[0] == '*' && p[1] != '*') {
-            if (in_italic) {
-                g_string_append(html, "</em>");
-                in_italic = FALSE;
-            } else {
-                g_string_append(html, "<em>");
-                in_italic = TRUE;
-            }
-            p++;
-            continue;
-        }
-
-        /* Newlines become <br /> */
-        if (*p == '\n') {
-            g_string_append(html, "<br />\n");
-            p++;
-            continue;
-        }
-
-        /* Regular character: HTML-escape it */
-        escape_html_char(html, *p);
-        p++;
-    }
-
-    /* Close any unclosed tags (defensive) */
-    if (in_inline_code)
-        g_string_append(html, "</code>");
-    if (in_bold)
-        g_string_append(html, "</strong>");
-    if (in_italic)
-        g_string_append(html, "</em>");
-    if (in_code_block)
-        g_string_append(html, "</code></pre>");
-
-    return g_string_free(html, FALSE);
+    return html;
 }
 
 /* ========================================================================= */
