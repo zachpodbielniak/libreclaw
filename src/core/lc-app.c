@@ -296,6 +296,17 @@ lc_app_run(LcApp *self)
         if (rooms != NULL)
             lc_matrix_channel_set_rooms(matrix, (const gchar *const *)rooms);
 
+        /* optional: rooms exempt from require_mention (e.g. DMs) */
+        {
+            GStrv exempt_rooms;
+
+            exempt_rooms = lc_config_get_channel_string_list(
+                self->config, "matrix", "allowed_without_mention");
+            if (exempt_rooms != NULL)
+                lc_matrix_channel_set_allowed_without_mention(
+                    matrix, (const gchar *const *)exempt_rooms);
+        }
+
         lc_channel_manager_register(self->channel_manager,
                                     LC_CHANNEL(matrix));
         g_object_unref(matrix);

@@ -59,6 +59,21 @@ lc_matrix_channel_set_rooms(
 );
 
 /**
+ * lc_matrix_channel_set_allowed_without_mention:
+ * @self: an #LcMatrixChannel
+ * @rooms: (array zero-terminated=1): a %NULL-terminated array of room
+ *   identifiers that bypass the require_mention filter
+ *
+ * Sets the list of rooms where messages are always processed
+ * regardless of whether they mention the bot. Useful for DM rooms.
+ */
+void
+lc_matrix_channel_set_allowed_without_mention(
+    LcMatrixChannel    *self,
+    const gchar *const *rooms
+);
+
+/**
  * lc_matrix_channel_set_access_token_file:
  * @self: an #LcMatrixChannel
  * @path: filesystem path to a file containing the access token

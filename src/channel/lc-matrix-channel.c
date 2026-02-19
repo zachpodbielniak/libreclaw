@@ -29,6 +29,7 @@ struct _LcMatrixChannel
     gchar          *access_token_file;
     gboolean        require_mention;
     GStrv           rooms;
+    GStrv           allowed_without_mention;
 
     /* Runtime state */
     SoupSession    *soup;
@@ -100,6 +101,37 @@ is_room_monitored(
 
     for (i = 0; self->rooms[i] != NULL; i++) {
         if (g_strcmp0(self->rooms[i], room_id) == 0)
+            return TRUE;
+    }
+
+    return FALSE;
+}
+
+/**
+ * is_mention_exempt:
+ * @self: the matrix channel
+ * @room_id: the room ID to check
+ *
+ * Returns %TRUE if the room is in the allowed_without_mention list,
+ * meaning messages from this room bypass the require_mention filter.
+ * Useful for DM rooms where every message is implicitly directed
+ * at the bot.
+ *
+ * Returns: %TRUE if the room is exempt from mention requirements
+ */
+static gboolean
+is_mention_exempt(
+    LcMatrixChannel *self,
+    const gchar     *room_id
+){
+    guint i;
+
+    if (self->allowed_without_mention == NULL ||
+        self->allowed_without_mention[0] == NULL)
+        return FALSE;
+
+    for (i = 0; self->allowed_without_mention[i] != NULL; i++) {
+        if (g_strcmp0(self->allowed_without_mention[i], room_id) == 0)
             return TRUE;
     }
 
@@ -238,6 +270,8 @@ process_timeline_events(
             continue;
 
         type = json_object_get_string_member(event, "type");
+        g_debug("matrix-channel: event type=%s in room=%s\n",
+                type ? type : "(null)", room_id);
         if (g_strcmp0(type, "m.room.message") != 0)
             continue;
 
@@ -246,8 +280,10 @@ process_timeline_events(
             continue;
 
         /* Skip our own messages */
-        if (g_strcmp0(sender, self->user_id) == 0)
+        if (g_strcmp0(sender, self->user_id) == 0) {
+            g_debug("matrix-channel: skipping own message from %s\n", sender);
             continue;
+        }
 
         content = json_object_get_object_member(event, "content");
         if (content == NULL)
@@ -257,12 +293,52 @@ process_timeline_events(
         if (body == NULL)
             continue;
 
-        /* If require_mention is set, skip messages that don't mention us */
-        if (self->require_mention && !body_contains_mention(self, body))
-            continue;
+        g_debug("matrix-channel: candidate msg from %s: \"%s\"\n", sender, body);
+
+        /*
+         * If require_mention is set, skip messages that don't mention us.
+         * Rooms in the allowed_without_mention list bypass this check
+         * (e.g. DM rooms where all messages are directed at the bot).
+         * Also checks the m.mentions.user_ids array for @-mentions.
+         */
+        if (self->require_mention && !is_mention_exempt(self, room_id)) {
+            gboolean mentioned = body_contains_mention(self, body);
+
+            /* Also check m.mentions.user_ids array */
+            if (!mentioned && json_object_has_member(content, "m.mentions")) {
+                JsonObject *mentions_obj;
+
+                mentions_obj = json_object_get_object_member(content, "m.mentions");
+                if (mentions_obj != NULL &&
+                    json_object_has_member(mentions_obj, "user_ids"))
+                {
+                    JsonArray *user_ids;
+                    guint j;
+                    guint uid_len;
+
+                    user_ids = json_object_get_array_member(mentions_obj, "user_ids");
+                    uid_len = json_array_get_length(user_ids);
+                    for (j = 0; j < uid_len; j++) {
+                        const gchar *uid = json_array_get_string_element(user_ids, j);
+                        if (g_strcmp0(uid, self->user_id) == 0) {
+                            mentioned = TRUE;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            if (!mentioned) {
+                g_debug("matrix-channel: dropped (no mention)\n");
+                continue;
+            }
+        }
 
         /* Extract sender display name from unsigned.sender if available */
         sender_name = sender;
+
+        g_debug("matrix-channel: message from %s in %s: %s\n",
+                sender, room_id, body);
 
         msg = lc_inbound_message_new(
             "matrix",     /* channel_id */
@@ -293,10 +369,18 @@ process_sync_response(
     JsonObject      *root
 ){
     const gchar *next_batch;
+    gboolean is_initial_sync;
     JsonObject *rooms_obj;
     JsonObject *join_obj;
     GList *room_ids;
     GList *iter;
+
+    /*
+     * Track whether this is the initial sync (no prior since_token).
+     * The initial sync returns historical messages that we should NOT
+     * process -- we only want new messages arriving after startup.
+     */
+    is_initial_sync = (self->since_token == NULL);
 
     /* Store the pagination token */
     next_batch = json_object_get_string_member(root, "next_batch");
@@ -310,6 +394,12 @@ process_sync_response(
         self->state == LC_CHANNEL_STATE_RECONNECTING) {
         self->state = LC_CHANNEL_STATE_CONNECTED;
         g_signal_emit_by_name(LC_CHANNEL(self), "connection-changed", TRUE);
+    }
+
+    /* Skip processing events from the initial sync -- these are old messages */
+    if (is_initial_sync) {
+        g_debug("matrix-channel: initial sync complete, skipping historical events\n");
+        return;
     }
 
     /* Parse rooms.join */
@@ -333,8 +423,10 @@ process_sync_response(
         JsonArray *events;
 
         /* Skip rooms we're not monitoring */
-        if (!is_room_monitored(self, room_id))
+        if (!is_room_monitored(self, room_id)) {
+            g_debug("matrix-channel: skipping unmonitored room %s\n", room_id);
             continue;
+        }
 
         room_data = json_object_get_object_member(join_obj, room_id);
         if (room_data == NULL || !json_object_has_member(room_data, "timeline"))
@@ -396,57 +488,73 @@ schedule_reconnect(LcMatrixChannel *self)
 }
 
 /**
- * on_sync_bytes_read:
+ * on_sync_body_spliced:
  *
- * Callback for reading all bytes from the sync response stream.
- * Parses the JSON and processes the sync data.
+ * Callback after the entire sync response body has been spliced
+ * into a GMemoryOutputStream. Extracts the buffered data, parses
+ * it as JSON, and processes the sync response.
  */
 static void
-on_sync_bytes_read(
+on_sync_body_spliced(
     GObject      *source,
     GAsyncResult *res,
     gpointer      user_data
 ){
     LcMatrixChannel *self = LC_MATRIX_CHANNEL(user_data);
     GError *error = NULL;
-    g_autoptr(GBytes) bytes = NULL;
+    GOutputStream *mem_stream = G_OUTPUT_STREAM(source);
     g_autoptr(JsonParser) parser = NULL;
     JsonNode *root_node;
     JsonObject *root_obj;
     const gchar *data;
     gsize data_len;
 
-    bytes = g_input_stream_read_bytes_finish(G_INPUT_STREAM(source),
-                                              res, &error);
+    g_output_stream_splice_finish(mem_stream, res, &error);
+
     if (error != NULL) {
         if (g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED)) {
             g_error_free(error);
+            g_object_unref(mem_stream);
             return;
         }
         g_warning("matrix-channel: failed to read sync response: %s",
                   error->message);
         g_signal_emit_by_name(LC_CHANNEL(self), "error", error);
         g_error_free(error);
+        g_object_unref(mem_stream);
         schedule_reconnect(self);
         return;
     }
 
-    if (bytes == NULL || g_bytes_get_size(bytes) == 0) {
+    /* Close the memory stream so we can read the buffered data */
+    g_output_stream_close(mem_stream, NULL, NULL);
+
+    data = (const gchar *)g_memory_output_stream_get_data(
+        G_MEMORY_OUTPUT_STREAM(mem_stream));
+    data_len = g_memory_output_stream_get_data_size(
+        G_MEMORY_OUTPUT_STREAM(mem_stream));
+
+    if (data == NULL || data_len == 0) {
         g_warning("matrix-channel: empty sync response");
+        g_object_unref(mem_stream);
         schedule_reconnect(self);
         return;
     }
 
-    data = (const gchar *)g_bytes_get_data(bytes, &data_len);
+    g_debug("matrix-channel: sync body received (%zu bytes)\n", data_len);
 
     parser = json_parser_new();
     if (!json_parser_load_from_data(parser, data, (gssize)data_len, &error)) {
         g_warning("matrix-channel: failed to parse sync JSON: %s",
                   error->message);
         g_error_free(error);
+        g_object_unref(mem_stream);
         schedule_reconnect(self);
         return;
     }
+
+    /* mem_stream data is no longer needed after JSON parsing */
+    g_object_unref(mem_stream);
 
     root_node = json_parser_get_root(parser);
     if (root_node == NULL || !JSON_NODE_HOLDS_OBJECT(root_node)) {
@@ -468,6 +576,7 @@ on_sync_bytes_read(
         return;
     }
 
+    g_debug("matrix-channel: sync parsed OK, processing events...\n");
     process_sync_response(self, root_obj);
 
     /* Reset reconnect delay on successful sync */
@@ -481,7 +590,9 @@ on_sync_bytes_read(
  * on_sync_response:
  *
  * Callback for soup_session_send_async(). Receives the response input
- * stream and reads all bytes from it.
+ * stream and splices it entirely into a memory buffer before parsing.
+ * This ensures the full JSON body is collected even if it arrives in
+ * multiple chunks.
  */
 static void
 on_sync_response(
@@ -492,6 +603,7 @@ on_sync_response(
     LcMatrixChannel *self = LC_MATRIX_CHANNEL(user_data);
     GError *error = NULL;
     g_autoptr(GInputStream) stream = NULL;
+    GOutputStream *mem_stream;
 
     stream = soup_session_send_finish(SOUP_SESSION(source), res, &error);
 
@@ -507,14 +619,29 @@ on_sync_response(
         return;
     }
 
-    /* Read the entire response body */
-    g_input_stream_read_bytes_async(
+    g_debug("matrix-channel: sync response received, splicing body...\n");
+
+    /*
+     * Splice the entire response body into a resizable memory buffer.
+     * g_input_stream_read_bytes_async only returns one chunk which may
+     * be incomplete for large /sync responses.
+     */
+    mem_stream = g_memory_output_stream_new_resizable();
+
+    g_output_stream_splice_async(
+        mem_stream,
         stream,
-        (gsize)(10 * 1024 * 1024),  /* 10 MiB max */
+        G_OUTPUT_STREAM_SPLICE_CLOSE_SOURCE,
         G_PRIORITY_DEFAULT,
         self->sync_cancellable,
-        on_sync_bytes_read,
+        on_sync_body_spliced,
         self);
+
+    /*
+     * Do NOT unref mem_stream here -- ownership is transferred to the
+     * splice callback (on_sync_body_spliced), which unrefs it after
+     * extracting the buffered data.
+     */
 }
 
 /**
@@ -611,6 +738,9 @@ lc_matrix_channel_connect_async(
 
     self->state = LC_CHANNEL_STATE_CONNECTING;
     self->reconnect_delay_ms = INITIAL_RECONNECT_DELAY_MS;
+
+    g_debug("matrix-channel: connecting to %s as %s\n",
+            self->homeserver, self->user_id);
 
     /* Start the initial sync */
     start_sync(self);
@@ -922,6 +1052,7 @@ lc_matrix_channel_finalize(GObject *object)
     g_free(self->access_token_file);
     g_free(self->since_token);
     g_strfreev(self->rooms);
+    g_strfreev(self->allowed_without_mention);
 
     G_OBJECT_CLASS(lc_matrix_channel_parent_class)->finalize(object);
 }
@@ -944,6 +1075,7 @@ lc_matrix_channel_init(LcMatrixChannel *self)
     self->access_token_file   = NULL;
     self->require_mention     = FALSE;
     self->rooms               = NULL;
+    self->allowed_without_mention = NULL;
     self->soup                = NULL;
     self->since_token         = NULL;
     self->state               = LC_CHANNEL_STATE_DISCONNECTED;
@@ -1007,6 +1139,27 @@ lc_matrix_channel_set_rooms(
 
     g_strfreev(self->rooms);
     self->rooms = g_strdupv((gchar **)rooms);
+}
+
+/**
+ * lc_matrix_channel_set_allowed_without_mention:
+ * @self: an #LcMatrixChannel
+ * @rooms: (array zero-terminated=1): a %NULL-terminated array of room IDs
+ *
+ * Sets a list of room IDs that bypass the require_mention filter.
+ * Messages from these rooms are always processed regardless of
+ * whether they mention the bot. Useful for DM rooms where every
+ * message is implicitly directed at the bot.
+ */
+void
+lc_matrix_channel_set_allowed_without_mention(
+    LcMatrixChannel    *self,
+    const gchar *const *rooms
+){
+    g_return_if_fail(LC_IS_MATRIX_CHANNEL(self));
+
+    g_strfreev(self->allowed_without_mention);
+    self->allowed_without_mention = g_strdupv((gchar **)rooms);
 }
 
 /**
