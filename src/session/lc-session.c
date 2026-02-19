@@ -516,6 +516,9 @@ process_message_thread_func(
         return;
     }
 
+    /* Strip leading/trailing whitespace from AI response */
+    g_strstrip(response_text);
+
     /*
      * Build the outbound message targeting the same channel, room,
      * and sender as the inbound message. Convert markdown to HTML
