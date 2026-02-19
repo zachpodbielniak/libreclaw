@@ -4,8 +4,8 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 #
 # Usage:
-#   make                 - Build library and CLI binary
-#   make DEBUG=1         - Debug build
+#   make                 - Release build to build/release/
+#   make DEBUG=1         - Debug build to build/debug/
 #   make test            - Run tests
 #   make install         - Install to PREFIX
 #   make help            - Show all targets
@@ -59,7 +59,7 @@ LIB_OBJECTS = $(patsubst $(SRCDIR)/%.c,$(OBJDIR)/%.o,$(LIB_SOURCES))
 
 # Test files
 TEST_SOURCES = $(wildcard $(TESTDIR)/test-*.c)
-TEST_BINARIES = $(patsubst $(TESTDIR)/%.c,$(BUILDDIR)/tests/%,$(TEST_SOURCES))
+TEST_BINARIES = $(patsubst $(TESTDIR)/%.c,$(OUTDIR)/tests/%,$(TEST_SOURCES))
 
 # Include common rules
 include rules.mk
@@ -76,10 +76,10 @@ $(YAML_GLIB_STATIC):
 
 # Default target
 .PHONY: all
-all: $(BUILDDIR)/lc-version.h shared static binary $(PROJECT_NAME)-1.0.pc
+all: $(OUTDIR)/lc-version.h shared static binary $(PROJECT_NAME)-1.0.pc
 
 # Generate lc-version.h from template
-$(BUILDDIR)/lc-version.h: $(SRCDIR)/lc-version.h.in | $(BUILDDIR)
+$(OUTDIR)/lc-version.h: $(SRCDIR)/lc-version.h.in | $(OUTDIR)
 	@echo "Generating lc-version.h..."
 	@sed -e 's/@VERSION_MAJOR@/$(VERSION_MAJOR)/g' \
 	     -e 's/@VERSION_MINOR@/$(VERSION_MINOR)/g' \
@@ -90,17 +90,17 @@ $(BUILDDIR)/lc-version.h: $(SRCDIR)/lc-version.h.in | $(BUILDDIR)
 .PHONY: shared
 shared: $(LIB_SHARED)
 
-$(LIB_SHARED): $(LIB_OBJECTS) | $(BUILDDIR)
+$(LIB_SHARED): $(LIB_OBJECTS) | $(OUTDIR)
 	@echo "Linking shared library..."
 	$(CC) -shared -Wl,-soname,$(LIB_SONAME) -o $@ $(LIB_OBJECTS) $(LDFLAGS)
-	@cd $(BUILDDIR) && ln -sf $(notdir $(LIB_SHARED)) $(LIB_SONAME) 2>/dev/null || true
-	@cd $(BUILDDIR) && ln -sf $(LIB_SONAME) $(LIB_NAME).so 2>/dev/null || true
+	@cd $(OUTDIR) && ln -sf $(notdir $(LIB_SHARED)) $(LIB_SONAME) 2>/dev/null || true
+	@cd $(OUTDIR) && ln -sf $(LIB_SONAME) $(LIB_NAME).so 2>/dev/null || true
 
 # Static library
 .PHONY: static
 static: $(LIB_STATIC)
 
-$(LIB_STATIC): $(LIB_OBJECTS) | $(BUILDDIR)
+$(LIB_STATIC): $(LIB_OBJECTS) | $(OUTDIR)
 	@echo "Creating static library..."
 	$(AR) rcs $@ $(LIB_OBJECTS)
 
@@ -108,12 +108,12 @@ $(LIB_STATIC): $(LIB_OBJECTS) | $(BUILDDIR)
 .PHONY: binary
 binary: $(BIN_TARGET)
 
-$(BIN_TARGET): clients/cli/main.c $(LIB_STATIC) | $(BUILDDIR)
+$(BIN_TARGET): clients/cli/main.c $(LIB_STATIC) | $(OUTDIR)
 	@echo "Building CLI binary..."
 	$(CC) $(CFLAGS) -I$(SRCDIR) $< -o $@ $(LIB_STATIC) $(LDFLAGS)
 
 # Ensure lc-version.h and deps exist before compiling
-$(LIB_OBJECTS): $(BUILDDIR)/lc-version.h $(AI_GLIB_STATIC) $(YAML_GLIB_STATIC)
+$(LIB_OBJECTS): $(OUTDIR)/lc-version.h $(AI_GLIB_STATIC) $(YAML_GLIB_STATIC)
 
 # pkg-config file
 $(PROJECT_NAME)-1.0.pc: $(PROJECT_NAME)-1.0.pc.in
@@ -164,7 +164,7 @@ install: all
 	install -m 755 $(BIN_TARGET) $(DESTDIR)$(PREFIX)/bin/
 	install -m 644 $(SRCDIR)/libreclaw.h $(DESTDIR)$(INCLUDEDIR)/$(PROJECT_NAME)-1.0/
 	install -m 644 $(SRCDIR)/lc-types.h $(DESTDIR)$(INCLUDEDIR)/$(PROJECT_NAME)-1.0/
-	install -m 644 $(BUILDDIR)/lc-version.h $(DESTDIR)$(INCLUDEDIR)/$(PROJECT_NAME)-1.0/
+	install -m 644 $(OUTDIR)/lc-version.h $(DESTDIR)$(INCLUDEDIR)/$(PROJECT_NAME)-1.0/
 	install -m 644 $(SRCDIR)/lc-enums.h $(DESTDIR)$(INCLUDEDIR)/$(PROJECT_NAME)-1.0/
 	install -m 644 $(SRCDIR)/lc-error.h $(DESTDIR)$(INCLUDEDIR)/$(PROJECT_NAME)-1.0/
 	install -m 644 $(SRCDIR)/core/*.h $(DESTDIR)$(INCLUDEDIR)/$(PROJECT_NAME)-1.0/core/
@@ -191,9 +191,12 @@ uninstall:
 vars:
 	@echo "PROJECT_NAME  = $(PROJECT_NAME)"
 	@echo "VERSION       = $(VERSION)"
+	@echo "BUILD_TYPE    = $(BUILD_TYPE)"
 	@echo "CC            = $(CC)"
 	@echo "CFLAGS        = $(CFLAGS)"
 	@echo "LDFLAGS       = $(LDFLAGS)"
+	@echo "OUTDIR        = $(OUTDIR)"
+	@echo "OBJDIR        = $(OBJDIR)"
 	@echo "PREFIX        = $(PREFIX)"
 	@echo "LIB_SOURCES   = $(LIB_SOURCES)"
 	@echo "LIB_OBJECTS   = $(LIB_OBJECTS)"

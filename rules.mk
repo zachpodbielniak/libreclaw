@@ -9,20 +9,26 @@ $(OBJDIR)/%.o: $(SRCDIR)/%.c | $(OBJDIR)
 	$(CC) $(CFLAGS) -c $< -o $@
 
 # Create build directories
-$(BUILDDIR):
-	mkdir -p $(BUILDDIR)
+$(OUTDIR):
+	mkdir -p $(OUTDIR)
 
 $(OBJDIR):
 	mkdir -p $(OBJDIR)
 
 # Test compilation rule
-$(BUILDDIR)/tests/%: $(TESTDIR)/%.c $(LIB_STATIC)
+$(OUTDIR)/tests/%: $(TESTDIR)/%.c $(LIB_STATIC)
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -I$(SRCDIR) $< -o $@ $(LIB_STATIC) $(LDFLAGS)
 
-# Clean rule
+# Clean current build type only
 .PHONY: clean
 clean:
+	rm -rf $(BUILDDIR)/$(BUILD_TYPE)
+	rm -f $(PROJECT_NAME)-1.0.pc
+
+# Clean everything including deps
+.PHONY: clean-all
+clean-all:
 	rm -rf $(BUILDDIR)
 	rm -f $(PROJECT_NAME)-1.0.pc
 	$(MAKE) -C $(AI_GLIB_DIR) clean 2>/dev/null || true
@@ -30,9 +36,7 @@ clean:
 
 # Distclean rule
 .PHONY: distclean
-distclean: clean
-	rm -f build/config.h
-	rm -f build/lc-version.h
+distclean: clean-all
 
 # Help
 .PHONY: help
@@ -48,8 +52,9 @@ help:
 	@echo "  test-verbose - Build and run tests with verbose output"
 	@echo "  install      - Install library, headers, and binary"
 	@echo "  uninstall    - Uninstall library, headers, and binary"
-	@echo "  clean        - Remove build artifacts"
-	@echo "  distclean    - Remove all generated files"
+	@echo "  clean        - Remove current build type ($(BUILD_TYPE))"
+	@echo "  clean-all    - Remove all build artifacts and dep builds"
+	@echo "  distclean    - Same as clean-all"
 	@echo "  help         - Show this help"
 	@echo ""
 	@echo "Build options:"
@@ -57,3 +62,7 @@ help:
 	@echo "  ASAN=1       - Enable address sanitizer"
 	@echo "  UBSAN=1      - Enable undefined behavior sanitizer"
 	@echo "  PREFIX=/path - Set installation prefix (default: /usr/local)"
+	@echo ""
+	@echo "Output directories:"
+	@echo "  make         -> build/release/"
+	@echo "  make DEBUG=1 -> build/debug/"

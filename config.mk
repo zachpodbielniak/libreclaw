@@ -41,22 +41,46 @@ YAML_GLIB_STATIC = $(YAML_GLIB_DIR)/build/libyaml-glib.a
 YAML_GLIB_CFLAGS = -I$(YAML_GLIB_DIR)/src
 YAML_GLIB_LIBS = $(YAML_GLIB_STATIC) $(shell pkg-config --libs yaml-0.1)
 
-# Build type configuration
-ifdef DEBUG
+# Build directories
+BUILDDIR := build
+OBJDIR_DEBUG := $(BUILDDIR)/debug/obj
+OBJDIR_RELEASE := $(BUILDDIR)/release/obj
+BINDIR_DEBUG := $(BUILDDIR)/debug
+BINDIR_RELEASE := $(BUILDDIR)/release
+
+# Build options (0 or 1)
+DEBUG ?= 0
+ASAN ?= 0
+UBSAN ?= 0
+
+# Select build directories based on DEBUG
+ifeq ($(DEBUG),1)
+    OBJDIR := $(OBJDIR_DEBUG)
+    OUTDIR := $(BINDIR_DEBUG)
+    BUILD_TYPE := debug
     CFLAGS_OPT = -O0 -g3 -DDEBUG
 else
+    OBJDIR := $(OBJDIR_RELEASE)
+    OUTDIR := $(BINDIR_RELEASE)
+    BUILD_TYPE := release
     CFLAGS_OPT = -O2 -DNDEBUG
 endif
 
-ifdef ASAN
+# Sanitizer flags
+ifeq ($(ASAN),1)
     CFLAGS_SAN = -fsanitize=address -fno-omit-frame-pointer
     LDFLAGS_SAN = -fsanitize=address
 endif
 
-ifdef UBSAN
+ifeq ($(UBSAN),1)
     CFLAGS_SAN += -fsanitize=undefined
     LDFLAGS_SAN += -fsanitize=undefined
 endif
+
+# Source and test directories
+SRCDIR = src
+TESTDIR = tests
+DOCSDIR = docs
 
 # Combined flags
 CFLAGS = $(CFLAGS_BASE) $(CFLAGS_OPT) $(CFLAGS_SAN) $(PKG_CFLAGS) \
@@ -65,29 +89,22 @@ CFLAGS = $(CFLAGS_BASE) $(CFLAGS_OPT) $(CFLAGS_SAN) $(PKG_CFLAGS) \
          -DLC_VERSION_MAJOR=$(VERSION_MAJOR) \
          -DLC_VERSION_MINOR=$(VERSION_MINOR) \
          -DLC_VERSION_MICRO=$(VERSION_MICRO) \
-         -I$(SRCDIR) -Ibuild
+         -I$(SRCDIR) -I$(OUTDIR)
 
 LDFLAGS = $(LDFLAGS_SAN) $(AI_GLIB_LIBS) $(YAML_GLIB_LIBS) $(PKG_LIBS)
 
-# Directory structure
-SRCDIR = src
-BUILDDIR = build
-OBJDIR = $(BUILDDIR)/obj
-TESTDIR = tests
-DOCSDIR = docs
-
 # Library names
 LIB_NAME = liblc-1.0
-LIB_SHARED = $(BUILDDIR)/$(LIB_NAME).so.$(VERSION)
+LIB_SHARED = $(OUTDIR)/$(LIB_NAME).so.$(VERSION)
 LIB_SONAME = $(LIB_NAME).so.$(VERSION_MAJOR)
-LIB_STATIC = $(BUILDDIR)/$(LIB_NAME).a
+LIB_STATIC = $(OUTDIR)/$(LIB_NAME).a
 
 # Binary name
 BIN_NAME = libreclaw
-BIN_TARGET = $(BUILDDIR)/$(BIN_NAME)
+BIN_TARGET = $(OUTDIR)/$(BIN_NAME)
 
 # GObject Introspection (optional)
 GIR_NAMESPACE = Lc
 GIR_VERSION = 1.0
-GIR_FILE = $(BUILDDIR)/$(GIR_NAMESPACE)-$(GIR_VERSION).gir
-TYPELIB_FILE = $(BUILDDIR)/$(GIR_NAMESPACE)-$(GIR_VERSION).typelib
+GIR_FILE = $(OUTDIR)/$(GIR_NAMESPACE)-$(GIR_VERSION).gir
+TYPELIB_FILE = $(OUTDIR)/$(GIR_NAMESPACE)-$(GIR_VERSION).typelib
