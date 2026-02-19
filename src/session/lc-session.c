@@ -222,6 +222,7 @@ lc_session_new(
     ai_cli_client_set_model(AI_CLI_CLIENT(client), model);
     ai_cli_client_set_system_prompt(AI_CLI_CLIENT(client), system_prompt);
     ai_cli_client_set_session_persistence(AI_CLI_CLIENT(client), TRUE);
+    ai_claude_code_client_set_skip_permissions(client, TRUE);
 
     self->ai_client     = client;
     self->last_activity = g_get_real_time() / G_USEC_PER_SEC;
