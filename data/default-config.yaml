@@ -46,11 +46,39 @@ session:
   #   "sender_room" (default) - one session per sender per room
   #   "room"                  - one shared session per room (all users share it)
 
-  # Shell commands to run when a new claude -p session starts.
-  # Their stdout is appended to the system prompt. Skipped on resume.
-  # on_new_session:
-  #   - "agent_memories bootstrap --format markdown"
-  #   - "/path/to/custom-bootstrap.sh"
+# ──────────────────────────────────────────────────────────
+# Hooks
+# ──────────────────────────────────────────────────────────
+#
+# Lifecycle hooks execute shell commands at specific points in
+# the message processing pipeline. Each hook point accepts a list
+# of commands that run sequentially; their stdout is captured and
+# used as described below. Commands receive context via LC_HOOK_*
+# environment variables (LC_HOOK_POINT, LC_HOOK_CHANNEL,
+# LC_HOOK_ROOM, LC_HOOK_SENDER, LC_HOOK_SESSION, LC_HOOK_BODY).
+#
+# Hook points:
+#   session_start  - New AI session created (not on resume).
+#                    stdout is appended to the system prompt.
+#   pre_receive    - Message arrives from channel, before filters.
+#                    stdout is prepended to the message body.
+#   post_receive   - After plugin filters, before routing to AI.
+#                    stdout is prepended to the message body.
+#   pre_prompt     - Just before the AI chat call.
+#                    stdout is prepended to the user message.
+#   post_prompt    - After AI response is received.
+#                    stdout is appended to the AI response.
+#
+# hooks:
+#   enabled: true
+#   session_start:
+#     - "agent_memories bootstrap --format markdown"
+#     - "/path/to/custom-bootstrap.sh"
+#   pre_prompt:
+#     - "echo 'Current time:' $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+#   # pre_receive: []
+#   # post_receive: []
+#   # post_prompt: []
 
 cron:
   - name: "vimban-check"

@@ -43,6 +43,9 @@ typedef struct _LcConfig LcConfig;
 typedef struct _LcCronScheduler LcCronScheduler;
 typedef struct _LcCronJob LcCronJob;
 
+/* Hooks types */
+typedef struct _LcHooks LcHooks;
+
 /* Agent types */
 typedef struct _LcAgentContext LcAgentContext;
 

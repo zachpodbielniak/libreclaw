@@ -1,0 +1,349 @@
+/*
+ * lc-hooks.c - Boxed type for lifecycle hook configuration
+ *
+ * Copyright (C) 2026
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ *
+ * This file is part of libreclaw.
+ */
+
+#include "libreclaw.h"
+
+#include <string.h>
+
+/* Number of hook points in the LcHookPoint enum */
+#define LC_HOOK_POINT_COUNT (5)
+
+/**
+ * _LcHooks:
+ *
+ * Private structure holding per-hook-point command arrays.
+ * Each field is a %NULL-terminated string array (GStrv) or %NULL.
+ */
+struct _LcHooks {
+	GStrv commands[LC_HOOK_POINT_COUNT];
+};
+
+G_DEFINE_BOXED_TYPE(LcHooks, lc_hooks,
+                    lc_hooks_copy,
+                    lc_hooks_free)
+
+/* ------------------------------------------------------------------ */
+/* Internal helpers                                                    */
+/* ------------------------------------------------------------------ */
+
+/**
+ * hook_point_valid:
+ * @point: a hook point value
+ *
+ * Validates that @point is within the valid range.
+ *
+ * Returns: %TRUE if valid
+ */
+static gboolean
+hook_point_valid(LcHookPoint point)
+{
+	return (gint)point >= 0 && (gint)point < LC_HOOK_POINT_COUNT;
+}
+
+/**
+ * hook_point_name:
+ * @point: the hook point
+ *
+ * Returns a human-readable name for the hook point, used in
+ * log messages and as the LC_HOOK_POINT environment variable value.
+ *
+ * Returns: (transfer none): a static string
+ */
+static const gchar *
+hook_point_name(LcHookPoint point)
+{
+	switch (point) {
+	case LC_HOOK_SESSION_START: return "session_start";
+	case LC_HOOK_PRE_RECEIVE:   return "pre_receive";
+	case LC_HOOK_POST_RECEIVE:  return "post_receive";
+	case LC_HOOK_PRE_PROMPT:    return "pre_prompt";
+	case LC_HOOK_POST_PROMPT:   return "post_prompt";
+	default:                    return "unknown";
+	}
+}
+
+/* ------------------------------------------------------------------ */
+/* Public API                                                          */
+/* ------------------------------------------------------------------ */
+
+/**
+ * lc_hooks_new:
+ *
+ * Creates a new empty #LcHooks with no commands configured for any
+ * hook point.
+ *
+ * Returns: (transfer full): a new #LcHooks
+ */
+LcHooks *
+lc_hooks_new(void)
+{
+	LcHooks *hooks;
+	gint     i;
+
+	hooks = g_slice_new0(LcHooks);
+	for (i = 0; i < LC_HOOK_POINT_COUNT; i++)
+		hooks->commands[i] = NULL;
+
+	return hooks;
+}
+
+/**
+ * lc_hooks_copy:
+ * @hooks: an #LcHooks
+ *
+ * Creates a deep copy of @hooks, including all command arrays.
+ *
+ * Returns: (transfer full): a new #LcHooks identical to @hooks
+ */
+LcHooks *
+lc_hooks_copy(const LcHooks *hooks)
+{
+	LcHooks *copy;
+	gint     i;
+
+	g_return_val_if_fail(hooks != NULL, NULL);
+
+	copy = g_slice_new0(LcHooks);
+	for (i = 0; i < LC_HOOK_POINT_COUNT; i++)
+		copy->commands[i] = g_strdupv(hooks->commands[i]);
+
+	return copy;
+}
+
+/**
+ * lc_hooks_free:
+ * @hooks: (nullable): an #LcHooks, or %NULL
+ *
+ * Frees all memory associated with @hooks. Safe to call with %NULL.
+ */
+void
+lc_hooks_free(LcHooks *hooks)
+{
+	gint i;
+
+	if (hooks == NULL)
+		return;
+
+	for (i = 0; i < LC_HOOK_POINT_COUNT; i++)
+		g_strfreev(hooks->commands[i]);
+
+	g_slice_free(LcHooks, hooks);
+}
+
+/**
+ * lc_hooks_get_commands:
+ * @hooks: an #LcHooks
+ * @point: the hook point to query
+ *
+ * Returns the list of shell commands registered for @point.
+ *
+ * Returns: (transfer none) (nullable): a %NULL-terminated string array,
+ *   or %NULL if no commands are set for this point
+ */
+GStrv
+lc_hooks_get_commands(
+    const LcHooks *hooks,
+    LcHookPoint    point
+){
+	g_return_val_if_fail(hooks != NULL, NULL);
+	g_return_val_if_fail(hook_point_valid(point), NULL);
+
+	return hooks->commands[point];
+}
+
+/**
+ * lc_hooks_set_commands:
+ * @hooks: an #LcHooks
+ * @point: the hook point to configure
+ * @commands: (nullable): a %NULL-terminated array of shell commands,
+ *   or %NULL to clear
+ *
+ * Sets the list of shell commands for the given hook point. The
+ * array is deep-copied.
+ */
+void
+lc_hooks_set_commands(
+    LcHooks     *hooks,
+    LcHookPoint  point,
+    GStrv        commands
+){
+	g_return_if_fail(hooks != NULL);
+	g_return_if_fail(hook_point_valid(point));
+
+	g_strfreev(hooks->commands[point]);
+	hooks->commands[point] = g_strdupv(commands);
+}
+
+/**
+ * lc_hooks_has_commands:
+ * @hooks: an #LcHooks
+ * @point: the hook point to check
+ *
+ * Checks whether any commands are registered for @point.
+ *
+ * Returns: %TRUE if at least one command is set
+ */
+gboolean
+lc_hooks_has_commands(
+    const LcHooks *hooks,
+    LcHookPoint    point
+){
+	g_return_val_if_fail(hooks != NULL, FALSE);
+	g_return_val_if_fail(hook_point_valid(point), FALSE);
+
+	return hooks->commands[point] != NULL &&
+	       hooks->commands[point][0] != NULL;
+}
+
+/**
+ * lc_hooks_run:
+ * @hooks: an #LcHooks
+ * @point: the hook point to execute
+ * @channel_id: (nullable): LC_HOOK_CHANNEL env var value
+ * @room_id: (nullable): LC_HOOK_ROOM env var value
+ * @sender_id: (nullable): LC_HOOK_SENDER env var value
+ * @session_key: (nullable): LC_HOOK_SESSION env var value
+ * @body: (nullable): LC_HOOK_BODY env var value
+ *
+ * Executes all commands registered for @point sequentially via
+ * /bin/sh -c, passing context as LC_HOOK_* environment variables.
+ * Commands that fail are logged but do not abort the sequence.
+ *
+ * This function blocks. Call from a worker thread only.
+ *
+ * Returns: (transfer full) (nullable): concatenated stdout, or %NULL
+ */
+gchar *
+lc_hooks_run(
+    const LcHooks *hooks,
+    LcHookPoint    point,
+    const gchar   *channel_id,
+    const gchar   *room_id,
+    const gchar   *sender_id,
+    const gchar   *session_key,
+    const gchar   *body
+){
+	GStrv    cmds;
+	gchar  **cmd;
+	GString *output;
+	gchar  **envp;
+
+	g_return_val_if_fail(hooks != NULL, NULL);
+	g_return_val_if_fail(hook_point_valid(point), NULL);
+
+	if (!lc_hooks_has_commands(hooks, point))
+		return NULL;
+
+	cmds = hooks->commands[point];
+
+	/*
+	 * Build the environment array. Start from the current process
+	 * environment and append LC_HOOK_* variables.
+	 */
+	{
+		GPtrArray *env_builder;
+		gchar    **inherited;
+		gchar    **ep;
+
+		env_builder = g_ptr_array_new();
+
+		/* Copy inherited environment */
+		inherited = g_get_environ();
+		for (ep = inherited; *ep != NULL; ep++)
+			g_ptr_array_add(env_builder, g_strdup(*ep));
+		g_strfreev(inherited);
+
+		/* Add LC_HOOK_* variables */
+		g_ptr_array_add(env_builder,
+		    g_strdup_printf("LC_HOOK_POINT=%s", hook_point_name(point)));
+
+		if (channel_id != NULL)
+			g_ptr_array_add(env_builder,
+			    g_strdup_printf("LC_HOOK_CHANNEL=%s", channel_id));
+
+		if (room_id != NULL)
+			g_ptr_array_add(env_builder,
+			    g_strdup_printf("LC_HOOK_ROOM=%s", room_id));
+
+		if (sender_id != NULL)
+			g_ptr_array_add(env_builder,
+			    g_strdup_printf("LC_HOOK_SENDER=%s", sender_id));
+
+		if (session_key != NULL)
+			g_ptr_array_add(env_builder,
+			    g_strdup_printf("LC_HOOK_SESSION=%s", session_key));
+
+		if (body != NULL)
+			g_ptr_array_add(env_builder,
+			    g_strdup_printf("LC_HOOK_BODY=%s", body));
+
+		g_ptr_array_add(env_builder, NULL);  /* NULL-terminate */
+
+		envp = (gchar **)g_ptr_array_free(env_builder, FALSE);
+	}
+
+	output = g_string_new(NULL);
+
+	for (cmd = cmds; *cmd != NULL; cmd++) {
+		gchar  *argv[] = { "/bin/sh", "-c", *cmd, NULL };
+		gchar  *stdout_buf = NULL;
+		gchar  *stderr_buf = NULL;
+		gint    exit_status = 0;
+		GError *err = NULL;
+
+		g_info("Hook [%s]: running: %s",
+		       hook_point_name(point), *cmd);
+
+		if (g_spawn_sync(NULL,           /* working_directory */
+		                 argv,
+		                 envp,
+		                 G_SPAWN_DEFAULT,
+		                 NULL, NULL,      /* child_setup */
+		                 &stdout_buf,
+		                 &stderr_buf,
+		                 &exit_status,
+		                 &err))
+		{
+			gboolean ok;
+
+			/*
+			 * g_spawn_check_wait_status decodes the raw waitpid
+			 * status and returns TRUE only for a clean exit(0).
+			 */
+			ok = g_spawn_check_wait_status(exit_status, NULL);
+
+			if (ok && stdout_buf != NULL &&
+			    stdout_buf[0] != '\0')
+			{
+				g_string_append(output, stdout_buf);
+				g_string_append_c(output, '\n');
+			} else if (!ok) {
+				g_info("Hook [%s]: command exited non-zero: %s",
+				       hook_point_name(point), *cmd);
+			}
+			g_free(stdout_buf);
+			g_free(stderr_buf);
+		} else {
+			g_warning("Hook [%s]: failed to spawn '%s': %s",
+			          hook_point_name(point), *cmd,
+			          err->message);
+			g_error_free(err);
+		}
+	}
+
+	g_strfreev(envp);
+
+	/* Return NULL if nothing was captured */
+	if (output->len == 0) {
+		g_string_free(output, TRUE);
+		return NULL;
+	}
+
+	return g_string_free(output, FALSE);
+}

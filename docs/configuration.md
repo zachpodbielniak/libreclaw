@@ -95,6 +95,16 @@ session:
   # routing_mode: "sender_room"  # or "room" for shared per-room sessions
 
 # ──────────────────────────────────────────────────────────
+# Hooks
+# ──────────────────────────────────────────────────────────
+# hooks:
+#   enabled: true
+#   session_start:
+#     - "agent_memories bootstrap --format markdown"
+#   pre_prompt:
+#     - "echo 'Current time:' $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+
+# ──────────────────────────────────────────────────────────
 # Cron Jobs
 # ──────────────────────────────────────────────────────────
 cron:
@@ -315,6 +325,25 @@ for duplicate filenames):
 5. `<exe_dir>/plugins/` (relative to the libreclaw binary)
 
 Missing directories are silently skipped.
+
+---
+
+## Section: `hooks`
+
+Lifecycle hooks execute shell commands at key points in the message
+pipeline. See [Hooks](hooks.md) for full documentation.
+
+| Key | Type | Required | Default | Description |
+|-----|------|----------|---------|-------------|
+| `enabled` | boolean | yes | — | Master switch. Must be `true` for any hooks to fire. |
+| `session_start` | list of strings | no | — | Commands run when a new AI session starts. stdout appended to system prompt. |
+| `pre_receive` | list of strings | no | — | Commands run when a message arrives, before plugin filters. stdout prepended to message body. |
+| `post_receive` | list of strings | no | — | Commands run after plugin filters, before routing. stdout prepended to message body. |
+| `pre_prompt` | list of strings | no | — | Commands run before the AI chat call. stdout prepended to user message. |
+| `post_prompt` | list of strings | no | — | Commands run after AI response. stdout appended to response. |
+
+All hook commands receive `LC_HOOK_*` environment variables with message
+context. See [Hooks - Environment Variables](hooks.md#environment-variables).
 
 ---
 

@@ -162,16 +162,16 @@ void          lc_session_set_ai_session_id(LcSession   *self,
                                            const gchar *session_id);
 
 /**
- * lc_session_set_on_new_commands:
+ * lc_session_set_hooks:
  * @self: an #LcSession
- * @commands: (nullable): a %NULL-terminated array of shell commands
- *   to execute when a new AI session starts
+ * @hooks: (nullable): an #LcHooks containing per-hook-point commands,
+ *   or %NULL to clear all hooks
  *
- * Sets the list of shell commands whose stdout will be appended to
- * the system prompt before the first message in a new session. These
- * hooks do not run for resumed sessions. The array is copied.
+ * Sets the lifecycle hooks for this session. The hooks object is
+ * deep-copied. session_start, pre_prompt, and post_prompt hooks
+ * are executed during message processing.
  */
-void          lc_session_set_on_new_commands(LcSession   *self,
-                                             GStrv        commands);
+void          lc_session_set_hooks(LcSession     *self,
+                                   const LcHooks *hooks);
 
 G_END_DECLS

@@ -285,19 +285,19 @@ lc_config_get_plugin_boolean(
     gboolean     default_val
 );
 
+/* ---- Hooks section ---- */
+
 /**
- * lc_config_get_session_on_new_commands:
+ * lc_config_get_hooks:
  * @self: an #LcConfig
  *
- * Returns the list of shell commands to execute when a new AI session
- * starts. The stdout of each command is appended to the system prompt
- * before the first message is sent. Resumed sessions skip these hooks.
+ * Parses the top-level "hooks" section from the configuration.
+ * Returns %NULL if the section is missing or has "enabled: false".
  *
- * Returns: (transfer none) (nullable): a %NULL-terminated string array,
- *   or %NULL if no hooks are configured
+ * Returns: (transfer none) (nullable): the parsed #LcHooks, or %NULL
  */
-GStrv
-lc_config_get_session_on_new_commands(LcConfig *self);
+LcHooks *
+lc_config_get_hooks(LcConfig *self);
 
 /* ---- Cron section ---- */
 

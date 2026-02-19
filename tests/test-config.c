@@ -42,7 +42,7 @@ static const gchar *TEST_CONFIG =
     "    command: echo hello\n"
     "    enabled: true\n";
 
-/* Config that includes on_new_session hooks */
+/* Config that includes lifecycle hooks */
 static const gchar *TEST_CONFIG_WITH_HOOKS =
     "agent:\n"
     "  name: hook-agent\n"
@@ -54,10 +54,15 @@ static const gchar *TEST_CONFIG_WITH_HOOKS =
     "session:\n"
     "  max_sessions: 5\n"
     "  timeout_minutes: 15\n"
-    "  on_new_session:\n"
+    "\n"
+    "hooks:\n"
+    "  enabled: true\n"
+    "  session_start:\n"
     "    - \"echo bootstrap-data\"\n"
     "    - \"/bin/true\"\n"
-    "    - \"echo extra-context\"\n";
+    "    - \"echo extra-context\"\n"
+    "  pre_prompt:\n"
+    "    - \"echo inject-context\"\n";
 
 /* ========================================================================= */
 /* Helper: write TEST_CONFIG to a temp file and load it into an LcConfig     */
@@ -315,19 +320,20 @@ test_config_cron_jobs(void)
 }
 
 /**
- * test_config_on_new_session_present:
+ * test_config_hooks_present:
  *
- * Loads a config with on_new_session hooks and verifies that
- * lc_config_get_session_on_new_commands() returns the correct
- * %NULL-terminated string array with all three commands.
+ * Loads a config with lifecycle hooks and verifies that
+ * lc_config_get_hooks() returns a valid LcHooks with the correct
+ * commands for each configured hook point.
  */
 static void
-test_config_on_new_session_present(void)
+test_config_hooks_present(void)
 {
     g_autoptr(LcConfig) config = NULL;
     g_autoptr(GError)   error  = NULL;
     g_autofree gchar   *path   = NULL;
     gboolean            ret;
+    LcHooks            *hooks;
     GStrv               cmds;
 
     ret = write_temp_config_str(TEST_CONFIG_WITH_HOOKS, &path, &error);
@@ -339,29 +345,44 @@ test_config_on_new_session_present(void)
     g_assert_no_error(error);
     g_assert_true(ret);
 
-    cmds = lc_config_get_session_on_new_commands(config);
-    g_assert_nonnull(cmds);
+    hooks = lc_config_get_hooks(config);
+    g_assert_nonnull(hooks);
 
-    /* Three commands in the sequence */
+    /* session_start has three commands */
+    g_assert_true(lc_hooks_has_commands(hooks, LC_HOOK_SESSION_START));
+    cmds = lc_hooks_get_commands(hooks, LC_HOOK_SESSION_START);
+    g_assert_nonnull(cmds);
     g_assert_cmpstr(cmds[0], ==, "echo bootstrap-data");
     g_assert_cmpstr(cmds[1], ==, "/bin/true");
     g_assert_cmpstr(cmds[2], ==, "echo extra-context");
     g_assert_null(cmds[3]);
 
+    /* pre_prompt has one command */
+    g_assert_true(lc_hooks_has_commands(hooks, LC_HOOK_PRE_PROMPT));
+    cmds = lc_hooks_get_commands(hooks, LC_HOOK_PRE_PROMPT);
+    g_assert_nonnull(cmds);
+    g_assert_cmpstr(cmds[0], ==, "echo inject-context");
+    g_assert_null(cmds[1]);
+
+    /* Other hook points should be empty */
+    g_assert_false(lc_hooks_has_commands(hooks, LC_HOOK_PRE_RECEIVE));
+    g_assert_false(lc_hooks_has_commands(hooks, LC_HOOK_POST_RECEIVE));
+    g_assert_false(lc_hooks_has_commands(hooks, LC_HOOK_POST_PROMPT));
+
     /* Calling again returns the same cached pointer */
-    g_assert_true(cmds == lc_config_get_session_on_new_commands(config));
+    g_assert_true(hooks == lc_config_get_hooks(config));
 
     g_unlink(path);
 }
 
 /**
- * test_config_on_new_session_absent:
+ * test_config_hooks_absent:
  *
- * Loads the default test config (no on_new_session key) and verifies
- * that lc_config_get_session_on_new_commands() returns %NULL.
+ * Loads the default test config (no hooks section) and verifies
+ * that lc_config_get_hooks() returns %NULL.
  */
 static void
-test_config_on_new_session_absent(void)
+test_config_hooks_absent(void)
 {
     g_autoptr(LcConfig) config = NULL;
     g_autoptr(GError)   error  = NULL;
@@ -377,8 +398,8 @@ test_config_on_new_session_absent(void)
     g_assert_no_error(error);
     g_assert_true(ret);
 
-    /* No on_new_session key -> NULL */
-    g_assert_null(lc_config_get_session_on_new_commands(config));
+    /* No hooks section -> NULL */
+    g_assert_null(lc_config_get_hooks(config));
 
     g_unlink(path);
 }
@@ -396,10 +417,10 @@ main(int argc, char *argv[])
     g_test_add_func("/config/load-missing", test_config_load_missing);
     g_test_add_func("/config/channel-settings", test_config_channel_settings);
     g_test_add_func("/config/cron-jobs", test_config_cron_jobs);
-    g_test_add_func("/config/on-new-session-present",
-                    test_config_on_new_session_present);
-    g_test_add_func("/config/on-new-session-absent",
-                    test_config_on_new_session_absent);
+    g_test_add_func("/config/hooks-present",
+                    test_config_hooks_present);
+    g_test_add_func("/config/hooks-absent",
+                    test_config_hooks_absent);
 
     return g_test_run();
 }

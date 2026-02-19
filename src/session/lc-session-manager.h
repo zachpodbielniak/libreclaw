@@ -124,19 +124,18 @@ guint
 lc_session_manager_get_count(LcSessionManager *self);
 
 /**
- * lc_session_manager_set_on_new_commands:
+ * lc_session_manager_set_hooks:
  * @self: an #LcSessionManager
- * @commands: (nullable): a %NULL-terminated array of shell commands
- *   to execute when a new AI session starts
+ * @hooks: (nullable): an #LcHooks to deep-copy, or %NULL to clear
  *
- * Sets the list of shell commands that will be passed to each newly
- * created session. Their stdout is appended to the system prompt
- * before the first AI call. The array is copied.
+ * Sets the lifecycle hooks that will be passed to each newly created
+ * session. The hooks object is deep-copied; the caller retains
+ * ownership of @hooks.
  */
 void
-lc_session_manager_set_on_new_commands(
+lc_session_manager_set_hooks(
     LcSessionManager *self,
-    GStrv             commands
+    const LcHooks    *hooks
 );
 
 /**

@@ -28,7 +28,7 @@ struct _LcConfig {
     gchar       *session_persist_dir;
     GPtrArray   *cron_jobs;
 
-    GStrv        on_new_commands;
+    LcHooks     *hooks;
 
     /* per-channel caches: channel_id -> GStrv */
     GHashTable  *channel_string_list_cache;
@@ -94,7 +94,7 @@ lc_config_dispose(GObject *object)
     g_clear_pointer(&self->agent_workspace, g_free);
     g_clear_pointer(&self->identity_files, g_strfreev);
     g_clear_pointer(&self->session_persist_dir, g_free);
-    g_clear_pointer(&self->on_new_commands, g_strfreev);
+    g_clear_pointer(&self->hooks, lc_hooks_free);
     g_clear_pointer(&self->cron_jobs, g_ptr_array_unref);
     g_clear_pointer(&self->channel_string_list_cache, g_hash_table_unref);
     g_clear_pointer(&self->plugins_dirs, g_strfreev);
@@ -117,7 +117,7 @@ lc_config_init(LcConfig *self)
     self->agent_workspace         = NULL;
     self->identity_files          = NULL;
     self->session_persist_dir     = NULL;
-    self->on_new_commands         = NULL;
+    self->hooks                   = NULL;
     self->cron_jobs               = NULL;
     self->channel_string_list_cache = g_hash_table_new_full(
         g_str_hash, g_str_equal, g_free, (GDestroyNotify)g_strfreev
@@ -175,7 +175,7 @@ lc_config_load_from_path(
     g_clear_pointer(&self->agent_workspace, g_free);
     g_clear_pointer(&self->identity_files, g_strfreev);
     g_clear_pointer(&self->session_persist_dir, g_free);
-    g_clear_pointer(&self->on_new_commands, g_strfreev);
+    g_clear_pointer(&self->hooks, lc_hooks_free);
     g_clear_pointer(&self->cron_jobs, g_ptr_array_unref);
     g_clear_pointer(&self->plugins_dirs, g_strfreev);
 
@@ -474,42 +474,31 @@ lc_config_get_routing_mode(LcConfig *self)
 }
 
 /**
- * lc_config_get_session_on_new_commands:
- * @self: an #LcConfig
+ * parse_hooks_sequence:
+ * @hooks_map: the "hooks" YamlMapping
+ * @key: the hook point key (e.g. "session_start")
  *
- * Retrieves the "on_new_session" sequence from the "session" section
- * and converts it to a %NULL-terminated string array. Each entry is
- * a shell command whose stdout will be appended to the system prompt
- * when a new AI session starts.
+ * Helper that reads a YAML sequence at @key within @hooks_map and
+ * converts it to a %NULL-terminated string array.
  *
- * Returns: (transfer none) (nullable): a %NULL-terminated string array
+ * Returns: (transfer full) (nullable): a newly allocated GStrv, or %NULL
  */
-GStrv
-lc_config_get_session_on_new_commands(LcConfig *self)
-{
-    YamlMapping  *session;
+static GStrv
+parse_hooks_sequence(
+    YamlMapping *hooks_map,
+    const gchar *key
+){
     YamlSequence *seq;
     guint         len;
     guint         i;
+    GStrv         result;
 
-    g_return_val_if_fail(LC_IS_CONFIG(self), NULL);
-    if (self->root == NULL)
-        return NULL;
-
-    /* return cached value */
-    if (self->on_new_commands != NULL)
-        return self->on_new_commands;
-
-    session = yaml_mapping_get_mapping_member(self->root, "session");
-    if (session == NULL)
-        return NULL;
-
-    seq = yaml_mapping_get_sequence_member(session, "on_new_session");
+    seq = yaml_mapping_get_sequence_member(hooks_map, key);
     if (seq == NULL)
         return NULL;
 
     len = yaml_sequence_get_length(seq);
-    self->on_new_commands = g_new0(gchar *, len + 1);
+    result = g_new0(gchar *, len + 1);
 
     for (i = 0; i < len; i++) {
         YamlNode    *node;
@@ -517,11 +506,103 @@ lc_config_get_session_on_new_commands(LcConfig *self)
 
         node = yaml_sequence_get_element(seq, i);
         val  = yaml_node_get_string(node);
-        self->on_new_commands[i] = g_strdup(val);
+        result[i] = g_strdup(val);
     }
-    self->on_new_commands[len] = NULL;
+    result[len] = NULL;
 
-    return self->on_new_commands;
+    return result;
+}
+
+/**
+ * lc_config_get_hooks:
+ * @self: an #LcConfig
+ *
+ * Parses the top-level "hooks" section from the configuration and
+ * builds an #LcHooks object. The hooks section must have
+ * "enabled: true" to be active. If the section is missing or
+ * disabled, returns %NULL.
+ *
+ * YAML format:
+ *   hooks:
+ *     enabled: true
+ *     session_start:
+ *       - "echo bootstrap"
+ *     pre_receive:
+ *       - "echo pre"
+ *     post_receive:
+ *       - "echo post"
+ *     pre_prompt:
+ *       - "echo before-ai"
+ *     post_prompt:
+ *       - "echo after-ai"
+ *
+ * Returns: (transfer none) (nullable): the parsed #LcHooks, or %NULL
+ */
+LcHooks *
+lc_config_get_hooks(LcConfig *self)
+{
+    YamlMapping *hooks_map;
+    const gchar *enabled_str;
+    GStrv        cmds;
+
+    g_return_val_if_fail(LC_IS_CONFIG(self), NULL);
+    if (self->root == NULL)
+        return NULL;
+
+    /* return cached value */
+    if (self->hooks != NULL)
+        return self->hooks;
+
+    hooks_map = yaml_mapping_get_mapping_member(self->root, "hooks");
+    if (hooks_map == NULL)
+        return NULL;
+
+    /* Check enabled flag -- defaults to false if missing */
+    enabled_str = yaml_mapping_get_string_member(hooks_map, "enabled");
+    if (enabled_str == NULL)
+        return NULL;
+
+    if (g_ascii_strcasecmp(enabled_str, "true") != 0 &&
+        g_ascii_strcasecmp(enabled_str, "yes") != 0  &&
+        !g_str_equal(enabled_str, "1"))
+    {
+        return NULL;
+    }
+
+    self->hooks = lc_hooks_new();
+
+    /* Parse each hook point */
+    cmds = parse_hooks_sequence(hooks_map, "session_start");
+    if (cmds != NULL) {
+        lc_hooks_set_commands(self->hooks, LC_HOOK_SESSION_START, cmds);
+        g_strfreev(cmds);
+    }
+
+    cmds = parse_hooks_sequence(hooks_map, "pre_receive");
+    if (cmds != NULL) {
+        lc_hooks_set_commands(self->hooks, LC_HOOK_PRE_RECEIVE, cmds);
+        g_strfreev(cmds);
+    }
+
+    cmds = parse_hooks_sequence(hooks_map, "post_receive");
+    if (cmds != NULL) {
+        lc_hooks_set_commands(self->hooks, LC_HOOK_POST_RECEIVE, cmds);
+        g_strfreev(cmds);
+    }
+
+    cmds = parse_hooks_sequence(hooks_map, "pre_prompt");
+    if (cmds != NULL) {
+        lc_hooks_set_commands(self->hooks, LC_HOOK_PRE_PROMPT, cmds);
+        g_strfreev(cmds);
+    }
+
+    cmds = parse_hooks_sequence(hooks_map, "post_prompt");
+    if (cmds != NULL) {
+        lc_hooks_set_commands(self->hooks, LC_HOOK_POST_PROMPT, cmds);
+        g_strfreev(cmds);
+    }
+
+    return self->hooks;
 }
 
 /* ---- Channel section ---- */

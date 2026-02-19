@@ -4,7 +4,7 @@
  * test-session-manager.c - Unit tests for LcSessionManager
  *
  * These tests exercise session creation, lookup, removal, the session
- * limit, and on_new_commands propagation. The actual AI backend is not
+ * limit, and hooks propagation. The actual AI backend is not
  * invoked; only the GObject lifecycle and bookkeeping logic is tested.
  */
 
@@ -164,18 +164,18 @@ test_session_manager_list_sessions(void)
 }
 
 /**
- * test_session_manager_on_new_commands_propagation:
+ * test_session_manager_hooks_propagation:
  *
- * Verifies that when on_new_commands is set on the session manager,
- * newly created sessions receive the commands. We test this
- * indirectly by verifying that the session is created successfully
- * after setting commands, and that the session manager's setter
- * does not crash or leak.
+ * Verifies that when hooks are set on the session manager, newly
+ * created sessions receive them. We test indirectly by verifying
+ * that the session is created successfully after setting hooks,
+ * and that the manager + session finalize cleanly.
  */
 static void
-test_session_manager_on_new_commands_propagation(void)
+test_session_manager_hooks_propagation(void)
 {
     g_autoptr(LcSessionManager) mgr = NULL;
+    g_autoptr(LcHooks) hooks = NULL;
     LcSession *session;
     const gchar *cmds[] = {
         "echo bootstrap-data",
@@ -185,40 +185,40 @@ test_session_manager_on_new_commands_propagation(void)
 
     mgr = create_test_manager(10);
 
-    /* Set on_new_commands on the manager */
-    lc_session_manager_set_on_new_commands(mgr, (GStrv)cmds);
+    /* Set hooks on the manager */
+    hooks = lc_hooks_new();
+    lc_hooks_set_commands(hooks, LC_HOOK_SESSION_START, (GStrv)cmds);
+    lc_session_manager_set_hooks(mgr, hooks);
 
-    /* Create a session — it should inherit the commands */
+    /* Create a session — it should inherit the hooks */
     session = lc_session_manager_get_or_create(mgr, "hooks-test-key");
     g_assert_nonnull(session);
 
-    /*
-     * We can't inspect the private on_new_commands field directly,
-     * but we verify the session was created successfully and the
-     * manager + session finalize cleanly without leaks or crashes.
-     */
     g_assert_cmpstr(lc_session_get_session_key(session), ==,
                     "hooks-test-key");
 }
 
 /**
- * test_session_manager_on_new_commands_null:
+ * test_session_manager_hooks_null:
  *
- * Verifies that set_on_new_commands(NULL) clears any previously
- * set hooks and that new sessions are created normally.
+ * Verifies that set_hooks(NULL) clears any previously set hooks
+ * and that new sessions are created normally.
  */
 static void
-test_session_manager_on_new_commands_null(void)
+test_session_manager_hooks_null(void)
 {
     g_autoptr(LcSessionManager) mgr = NULL;
+    g_autoptr(LcHooks) hooks = NULL;
     LcSession *session;
     const gchar *cmds[] = { "echo hello", NULL };
 
     mgr = create_test_manager(10);
 
     /* Set and then clear */
-    lc_session_manager_set_on_new_commands(mgr, (GStrv)cmds);
-    lc_session_manager_set_on_new_commands(mgr, NULL);
+    hooks = lc_hooks_new();
+    lc_hooks_set_commands(hooks, LC_HOOK_PRE_PROMPT, (GStrv)cmds);
+    lc_session_manager_set_hooks(mgr, hooks);
+    lc_session_manager_set_hooks(mgr, NULL);
 
     /* Session should still be created normally */
     session = lc_session_manager_get_or_create(mgr, "null-hooks-key");
@@ -226,16 +226,17 @@ test_session_manager_on_new_commands_null(void)
 }
 
 /**
- * test_session_manager_on_new_commands_existing_session:
+ * test_session_manager_hooks_existing_session:
  *
- * Verifies that setting on_new_commands after a session already
- * exists does not affect the existing session (commands are only
- * pushed to newly created sessions, not existing ones).
+ * Verifies that setting hooks after a session already exists does
+ * not affect the existing session (hooks are only pushed to newly
+ * created sessions, not existing ones).
  */
 static void
-test_session_manager_on_new_commands_existing_session(void)
+test_session_manager_hooks_existing_session(void)
 {
     g_autoptr(LcSessionManager) mgr = NULL;
+    g_autoptr(LcHooks) hooks = NULL;
     LcSession *s1;
     LcSession *s2;
     const gchar *cmds[] = { "echo late-hook", NULL };
@@ -247,7 +248,9 @@ test_session_manager_on_new_commands_existing_session(void)
     g_assert_nonnull(s1);
 
     /* Now set hooks */
-    lc_session_manager_set_on_new_commands(mgr, (GStrv)cmds);
+    hooks = lc_hooks_new();
+    lc_hooks_set_commands(hooks, LC_HOOK_SESSION_START, (GStrv)cmds);
+    lc_session_manager_set_hooks(mgr, hooks);
 
     /* Getting the existing session should return the same object */
     s2 = lc_session_manager_get_or_create(mgr, "early-key");
@@ -278,12 +281,12 @@ main(int argc, char *argv[])
                     test_session_manager_remove);
     g_test_add_func("/session-manager/list-sessions",
                     test_session_manager_list_sessions);
-    g_test_add_func("/session-manager/on-new-commands-propagation",
-                    test_session_manager_on_new_commands_propagation);
-    g_test_add_func("/session-manager/on-new-commands-null",
-                    test_session_manager_on_new_commands_null);
-    g_test_add_func("/session-manager/on-new-commands-existing-session",
-                    test_session_manager_on_new_commands_existing_session);
+    g_test_add_func("/session-manager/hooks-propagation",
+                    test_session_manager_hooks_propagation);
+    g_test_add_func("/session-manager/hooks-null",
+                    test_session_manager_hooks_null);
+    g_test_add_func("/session-manager/hooks-existing-session",
+                    test_session_manager_hooks_existing_session);
 
     return g_test_run();
 }

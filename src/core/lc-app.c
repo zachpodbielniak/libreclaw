@@ -405,16 +405,14 @@ lc_app_run(LcApp *self)
         }
     }
 
-    /* Configure on_new_session hooks if set */
+    /* Configure lifecycle hooks if enabled */
     {
-        GStrv on_new_commands;
+        LcHooks *hooks;
 
-        on_new_commands = lc_config_get_session_on_new_commands(self->config);
-        if (on_new_commands != NULL) {
-            lc_session_manager_set_on_new_commands(self->session_manager,
-                                                    on_new_commands);
-            g_info("Registered %u on_new_session hook(s)",
-                   g_strv_length(on_new_commands));
+        hooks = lc_config_get_hooks(self->config);
+        if (hooks != NULL) {
+            lc_session_manager_set_hooks(self->session_manager, hooks);
+            g_info("Lifecycle hooks enabled");
         }
     }
 
@@ -696,34 +694,85 @@ on_message_received(
 
     (void)manager;
 
+    /* ---- 0. Run pre_receive hooks ---- */
+    {
+        LcHooks *hooks;
+
+        hooks = lc_config_get_hooks(self->config);
+        if (hooks != NULL && lc_hooks_has_commands(hooks, LC_HOOK_PRE_RECEIVE)) {
+            g_autofree gchar *output = NULL;
+
+            output = lc_hooks_run(
+                hooks,
+                LC_HOOK_PRE_RECEIVE,
+                lc_inbound_message_get_channel_id(msg),
+                lc_inbound_message_get_room_id(msg),
+                lc_inbound_message_get_sender_id(msg),
+                NULL,  /* no session key yet */
+                lc_inbound_message_get_body(msg)
+            );
+
+            if (output != NULL) {
+                LcInboundMessage *augmented;
+                g_autofree gchar *new_body = NULL;
+
+                new_body = g_strdup_printf(
+                    "%s\n%s", output, lc_inbound_message_get_body(msg));
+
+                augmented = lc_inbound_message_new(
+                    lc_inbound_message_get_channel_id(msg),
+                    lc_inbound_message_get_sender_id(msg),
+                    lc_inbound_message_get_sender_name(msg),
+                    lc_inbound_message_get_room_id(msg),
+                    lc_inbound_message_get_thread_id(msg),
+                    new_body,
+                    lc_inbound_message_get_timestamp(msg)
+                );
+
+                /* Replace msg for downstream processing. We do not own
+                 * the original msg (it comes from the signal), so we
+                 * store the replacement in filtered_msg. */
+                filtered_msg = augmented;
+            }
+        }
+    }
+
     /* ---- 1. Check command handlers (short-circuit) ---- */
-    if (self->plugin_manager != NULL) {
-        GPtrArray   *cmd_plugins;
-        guint        ci;
-        const gchar *body;
+    {
+        /* Use pre_receive result if available, otherwise original msg */
+        const LcInboundMessage *check_msg;
 
-        cmd_plugins = lc_plugin_manager_get_command_plugins(
-            self->plugin_manager);
-        body = lc_inbound_message_get_body(msg);
+        check_msg = (filtered_msg != NULL) ? filtered_msg : msg;
 
-        for (ci = 0; ci < cmd_plugins->len; ci++) {
-            LcCommandHandler            *handler;
-            const gchar                 *prefix;
-            g_autoptr(LcOutboundMessage) response = NULL;
+        if (self->plugin_manager != NULL) {
+            GPtrArray   *cmd_plugins;
+            guint        ci;
+            const gchar *body;
 
-            handler = LC_COMMAND_HANDLER(
-                g_ptr_array_index(cmd_plugins, ci));
-            prefix  = lc_command_handler_get_command_prefix(handler);
+            cmd_plugins = lc_plugin_manager_get_command_plugins(
+                self->plugin_manager);
+            body = lc_inbound_message_get_body(check_msg);
 
-            if (prefix != NULL && body != NULL &&
-                g_str_has_prefix(body, prefix))
-            {
-                response = lc_command_handler_handle_command(handler, msg);
-                if (response != NULL) {
-                    /* send response directly, skip AI */
-                    lc_channel_send_message_async(channel, response,
-                                                  NULL, NULL, NULL);
-                    return;
+            for (ci = 0; ci < cmd_plugins->len; ci++) {
+                LcCommandHandler            *handler;
+                const gchar                 *prefix;
+                g_autoptr(LcOutboundMessage) response = NULL;
+
+                handler = LC_COMMAND_HANDLER(
+                    g_ptr_array_index(cmd_plugins, ci));
+                prefix  = lc_command_handler_get_command_prefix(handler);
+
+                if (prefix != NULL && body != NULL &&
+                    g_str_has_prefix(body, prefix))
+                {
+                    response = lc_command_handler_handle_command(
+                        handler, (LcInboundMessage *)check_msg);
+                    if (response != NULL) {
+                        lc_channel_send_message_async(channel, response,
+                                                      NULL, NULL, NULL);
+                        lc_inbound_message_free(filtered_msg);
+                        return;
+                    }
                 }
             }
         }
@@ -737,7 +786,9 @@ on_message_received(
         filters = lc_plugin_manager_get_filter_plugins(
             self->plugin_manager);
 
-        filtered_msg = lc_inbound_message_copy(msg);
+        /* Start from pre_receive result or original msg */
+        if (filtered_msg == NULL)
+            filtered_msg = lc_inbound_message_copy(msg);
 
         for (fi = 0; fi < filters->len; fi++) {
             LcMessageFilter  *filter;
@@ -761,7 +812,51 @@ on_message_received(
     if (filtered_msg == NULL)
         filtered_msg = lc_inbound_message_copy(msg);
 
-    /* ---- 3. Resolve session key ---- */
+    /* ---- 3. Run post_receive hooks ---- */
+    {
+        LcHooks *hooks;
+
+        hooks = lc_config_get_hooks(self->config);
+        if (hooks != NULL &&
+            lc_hooks_has_commands(hooks, LC_HOOK_POST_RECEIVE))
+        {
+            g_autofree gchar *output = NULL;
+
+            output = lc_hooks_run(
+                hooks,
+                LC_HOOK_POST_RECEIVE,
+                lc_inbound_message_get_channel_id(filtered_msg),
+                lc_inbound_message_get_room_id(filtered_msg),
+                lc_inbound_message_get_sender_id(filtered_msg),
+                NULL,  /* no session key yet */
+                lc_inbound_message_get_body(filtered_msg)
+            );
+
+            if (output != NULL) {
+                LcInboundMessage *augmented;
+                g_autofree gchar *new_body = NULL;
+
+                new_body = g_strdup_printf(
+                    "%s\n%s", output,
+                    lc_inbound_message_get_body(filtered_msg));
+
+                augmented = lc_inbound_message_new(
+                    lc_inbound_message_get_channel_id(filtered_msg),
+                    lc_inbound_message_get_sender_id(filtered_msg),
+                    lc_inbound_message_get_sender_name(filtered_msg),
+                    lc_inbound_message_get_room_id(filtered_msg),
+                    lc_inbound_message_get_thread_id(filtered_msg),
+                    new_body,
+                    lc_inbound_message_get_timestamp(filtered_msg)
+                );
+
+                lc_inbound_message_free(filtered_msg);
+                filtered_msg = augmented;
+            }
+        }
+    }
+
+    /* ---- 4. Resolve session key ---- */
     session_key = lc_router_resolve_session_key(self->router, filtered_msg);
 
     session = lc_session_manager_get_or_create(self->session_manager,

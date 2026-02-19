@@ -139,18 +139,20 @@ test_session_key_property(void)
 }
 
 /**
- * test_session_on_new_commands_setter:
+ * test_session_hooks_setter:
  *
- * Verifies that lc_session_set_on_new_commands() deep-copies the
- * command array and that setting NULL clears it. Since the
- * on_new_commands field is private, we verify by setting commands
- * and then ensuring the session can be finalized without error
- * (proving ownership was correctly transferred via deep copy).
+ * Verifies that lc_session_set_hooks() deep-copies the hooks and
+ * that setting NULL clears them. Since the hooks field is private,
+ * we verify by setting hooks and then ensuring the session can be
+ * finalized without error (proving ownership was correctly
+ * transferred via deep copy).
  */
 static void
-test_session_on_new_commands_setter(void)
+test_session_hooks_setter(void)
 {
     g_autoptr(LcSession) session = NULL;
+    g_autoptr(LcHooks)   hooks   = NULL;
+    g_autoptr(LcHooks)   hooks2  = NULL;
     const gchar *cmds[] = { "echo hello", "/bin/true", NULL };
 
     session = lc_session_new(
@@ -161,31 +163,30 @@ test_session_on_new_commands_setter(void)
     );
     g_assert_nonnull(session);
 
-    /* Setting commands should not crash */
-    lc_session_set_on_new_commands(session, (GStrv)cmds);
+    /* Setting hooks should not crash */
+    hooks = lc_hooks_new();
+    lc_hooks_set_commands(hooks, LC_HOOK_SESSION_START, (GStrv)cmds);
+    lc_session_set_hooks(session, hooks);
 
-    /* Overwriting with new commands should not leak */
-    {
-        const gchar *cmds2[] = { "echo replaced", NULL };
+    /* Overwriting with new hooks should not leak */
+    hooks2 = lc_hooks_new();
+    lc_hooks_set_commands(hooks2, LC_HOOK_PRE_PROMPT, (GStrv)cmds);
+    lc_session_set_hooks(session, hooks2);
 
-        lc_session_set_on_new_commands(session, (GStrv)cmds2);
-    }
-
-    /* Setting NULL clears the commands */
-    lc_session_set_on_new_commands(session, NULL);
+    /* Setting NULL clears the hooks */
+    lc_session_set_hooks(session, NULL);
 
     /* Session should finalize cleanly with no leaks */
 }
 
 /**
- * test_session_on_new_commands_null_initially:
+ * test_session_hooks_null_initially:
  *
- * Verifies that a newly created session starts with no on_new_commands
- * set. Since the field is private, we verify indirectly: calling
- * set_on_new_commands(NULL) on a fresh session should not crash.
+ * Verifies that a newly created session starts with no hooks set.
+ * Setting NULL on a fresh session should not crash.
  */
 static void
-test_session_on_new_commands_null_initially(void)
+test_session_hooks_null_initially(void)
 {
     g_autoptr(LcSession) session = NULL;
 
@@ -198,7 +199,7 @@ test_session_on_new_commands_null_initially(void)
     g_assert_nonnull(session);
 
     /* Clearing a never-set value should be safe (no double-free) */
-    lc_session_set_on_new_commands(session, NULL);
+    lc_session_set_hooks(session, NULL);
 }
 
 /* ========================================================================= */
@@ -215,10 +216,10 @@ main(int argc, char *argv[])
     g_test_add_func("/session/not-expired", test_session_not_expired);
     g_test_add_func("/session/state-property", test_session_state_property);
     g_test_add_func("/session/key-property", test_session_key_property);
-    g_test_add_func("/session/on-new-commands-setter",
-                    test_session_on_new_commands_setter);
-    g_test_add_func("/session/on-new-commands-null-initially",
-                    test_session_on_new_commands_null_initially);
+    g_test_add_func("/session/hooks-setter",
+                    test_session_hooks_setter);
+    g_test_add_func("/session/hooks-null-initially",
+                    test_session_hooks_null_initially);
 
     return g_test_run();
 }
