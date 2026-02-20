@@ -235,12 +235,21 @@ static gchar *
 generate_systemd_service(void)
 {
     g_autofree gchar *exe_path = NULL;
+    g_autofree gchar *cwd = NULL;
     const gchar *current_path = NULL;
 
     /* Resolve the absolute path of the running binary */
     exe_path = g_file_read_link("/proc/self/exe", NULL);
     if (exe_path == NULL)
         exe_path = g_strdup("libreclaw");
+
+    /*
+     * Capture the current working directory so the systemd unit
+     * can set WorkingDirectory for the build step (ExecStartPre)
+     * and the main process. This is the project root when running
+     * from a build directory like ./build/debug/libreclaw.
+     */
+    cwd = g_get_current_dir();
 
     /*
      * Capture the current $PATH so the systemd unit can find
@@ -269,6 +278,8 @@ generate_systemd_service(void)
         "# %%h expands to $HOME in systemd user units.\n"
         "# PATH is captured at generation time so child processes\n"
         "# (claude, ai-glib providers) can be found.\n"
+        "# WorkingDirectory is the CWD at generation time (project root).\n"
+        "# ExecStartPre rebuilds the debug binary on every (re)start.\n"
         "\n"
         "[Unit]\n"
         "Description=LibreClaw AI Agent Gateway\n"
@@ -277,6 +288,8 @@ generate_systemd_service(void)
         "\n"
         "[Service]\n"
         "Type=simple\n"
+        "WorkingDirectory=%s\n"
+        "ExecStartPre=make DEBUG=1 clean all\n"
         "ExecStart=%s -c %%h/.libreclaw/config.yaml\n"
         "Restart=on-failure\n"
         "RestartSec=10\n"
@@ -285,7 +298,7 @@ generate_systemd_service(void)
         "\n"
         "[Install]\n"
         "WantedBy=default.target\n",
-        exe_path, current_path);
+        cwd, exe_path, current_path);
 }
 
 /* ── Entry point ──────────────────────────────────────────── */
