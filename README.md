@@ -183,6 +183,16 @@ libreclaw/
 └── docs/                            # Full documentation
 ```
 
+## Related Projects
+
+- [mcp-matrix-glib](https://gitlab.com/zachpodbielniak/mcp-matrix-glib) --
+  Standalone MCP server for Matrix built with GObject/GLib. Provides
+  Matrix tools (send/read messages, reactions, media upload/download,
+  room management) directly to AI assistants via the Model Context
+  Protocol. Useful as a complement to LibreClaw when you want the AI
+  session itself to have native Matrix access through MCP rather than
+  routing through the gateway.
+
 ## License
 
 GNU Affero General Public License v3.0 or later. See [LICENSE](LICENSE).
