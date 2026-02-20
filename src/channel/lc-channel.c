@@ -345,3 +345,28 @@ lc_channel_set_typing(
 
     iface->set_typing(self, room_id, typing);
 }
+
+/**
+ * lc_channel_get_capabilities:
+ * @self: an object implementing #LcChannel
+ *
+ * Delegates to the interface vtable's get_capabilities vfunc.
+ * Returns %LC_CHANNEL_CAPABILITY_NONE if the implementation does
+ * not override this vfunc.
+ *
+ * Returns: a bitmask of #LcChannelCapability flags
+ */
+LcChannelCapability
+lc_channel_get_capabilities(LcChannel *self)
+{
+    LcChannelInterface *iface;
+
+    g_return_val_if_fail(LC_IS_CHANNEL(self), LC_CHANNEL_CAPABILITY_NONE);
+
+    iface = LC_CHANNEL_GET_IFACE(self);
+
+    if (iface->get_capabilities == NULL)
+        return LC_CHANNEL_CAPABILITY_NONE;
+
+    return iface->get_capabilities(self);
+}

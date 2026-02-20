@@ -26,6 +26,7 @@ GType lc_channel_info_get_type(void) G_GNUC_CONST;
  * @id: the unique channel identifier
  * @display_name: the human-readable channel name
  * @connected: whether the channel is currently connected
+ * @capabilities: bitmask of #LcChannelCapability flags
  *
  * Creates a new #LcChannelInfo snapshot capturing the current metadata
  * of a channel. This is a lightweight, immutable boxed type suitable
@@ -35,9 +36,10 @@ GType lc_channel_info_get_type(void) G_GNUC_CONST;
  */
 LcChannelInfo *
 lc_channel_info_new(
-    const gchar *id,
-    const gchar *display_name,
-    gboolean     connected
+    const gchar        *id,
+    const gchar        *display_name,
+    gboolean            connected,
+    LcChannelCapability capabilities
 );
 
 /**
@@ -89,6 +91,17 @@ const gchar *   lc_channel_info_get_display_name(const LcChannelInfo *info);
  * Returns: %TRUE if the channel was connected
  */
 gboolean        lc_channel_info_get_connected(const LcChannelInfo *info);
+
+/**
+ * lc_channel_info_get_capabilities:
+ * @info: an #LcChannelInfo
+ *
+ * Returns the capability flags that were captured when this info
+ * snapshot was created.
+ *
+ * Returns: a bitmask of #LcChannelCapability flags
+ */
+LcChannelCapability lc_channel_info_get_capabilities(const LcChannelInfo *info);
 
 G_DEFINE_AUTOPTR_CLEANUP_FUNC(LcChannelInfo, lc_channel_info_free)
 

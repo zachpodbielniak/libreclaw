@@ -87,16 +87,102 @@ typedef enum {
     LC_ROUTING_MODE_ROOM
 } LcRoutingMode;
 
+/**
+ * LcAttachmentKind:
+ * @LC_ATTACHMENT_KIND_FILE: generic file attachment
+ * @LC_ATTACHMENT_KIND_IMAGE: image (PNG, JPEG, GIF, etc.)
+ * @LC_ATTACHMENT_KIND_AUDIO: audio file or voice message
+ * @LC_ATTACHMENT_KIND_VIDEO: video file or clip
+ *
+ * Classifies the type of media attached to a message.
+ */
+typedef enum {
+    LC_ATTACHMENT_KIND_FILE,
+    LC_ATTACHMENT_KIND_IMAGE,
+    LC_ATTACHMENT_KIND_AUDIO,
+    LC_ATTACHMENT_KIND_VIDEO
+} LcAttachmentKind;
+
+/**
+ * LcMessageStatus:
+ * @LC_MESSAGE_STATUS_PENDING: message is queued for delivery
+ * @LC_MESSAGE_STATUS_SENT: message was sent to the channel
+ * @LC_MESSAGE_STATUS_DELIVERED: message was confirmed delivered
+ * @LC_MESSAGE_STATUS_FAILED: message delivery failed
+ * @LC_MESSAGE_STATUS_EDITED: message was edited after sending
+ *
+ * Tracks the delivery lifecycle of an outbound message.
+ */
+typedef enum {
+    LC_MESSAGE_STATUS_PENDING,
+    LC_MESSAGE_STATUS_SENT,
+    LC_MESSAGE_STATUS_DELIVERED,
+    LC_MESSAGE_STATUS_FAILED,
+    LC_MESSAGE_STATUS_EDITED
+} LcMessageStatus;
+
+/**
+ * LcChannelCapability:
+ * @LC_CHANNEL_CAPABILITY_NONE: no optional capabilities
+ * @LC_CHANNEL_CAPABILITY_ATTACHMENTS: channel supports file/media attachments
+ * @LC_CHANNEL_CAPABILITY_REACTIONS: channel supports emoji reactions
+ * @LC_CHANNEL_CAPABILITY_EDITING: channel supports editing sent messages
+ * @LC_CHANNEL_CAPABILITY_TYPING: channel supports typing indicators
+ * @LC_CHANNEL_CAPABILITY_PRESENCE: channel supports online/offline presence
+ * @LC_CHANNEL_CAPABILITY_THREADING: channel supports threaded replies
+ * @LC_CHANNEL_CAPABILITY_RICH_TEXT: channel supports HTML/markdown formatting
+ * @LC_CHANNEL_CAPABILITY_POLLS: channel supports message polls
+ *
+ * Bitfield flags declaring what optional features a channel supports.
+ * Channels return these from lc_channel_get_capabilities() so callers
+ * can adapt their behavior to the channel's feature set.
+ */
+typedef enum /*< flags >*/ {
+    LC_CHANNEL_CAPABILITY_NONE        = 0,
+    LC_CHANNEL_CAPABILITY_ATTACHMENTS = 1 << 0,
+    LC_CHANNEL_CAPABILITY_REACTIONS   = 1 << 1,
+    LC_CHANNEL_CAPABILITY_EDITING     = 1 << 2,
+    LC_CHANNEL_CAPABILITY_TYPING      = 1 << 3,
+    LC_CHANNEL_CAPABILITY_PRESENCE    = 1 << 4,
+    LC_CHANNEL_CAPABILITY_THREADING   = 1 << 5,
+    LC_CHANNEL_CAPABILITY_RICH_TEXT   = 1 << 6,
+    LC_CHANNEL_CAPABILITY_POLLS       = 1 << 7
+} LcChannelCapability;
+
+/**
+ * LcHealthStatus:
+ * @LC_HEALTH_STATUS_HEALTHY: component is fully operational
+ * @LC_HEALTH_STATUS_DEGRADED: component is operational with issues
+ * @LC_HEALTH_STATUS_UNHEALTHY: component is non-functional
+ * @LC_HEALTH_STATUS_UNKNOWN: health state cannot be determined
+ *
+ * Represents the operational health of a channel or component.
+ */
+typedef enum {
+    LC_HEALTH_STATUS_HEALTHY,
+    LC_HEALTH_STATUS_DEGRADED,
+    LC_HEALTH_STATUS_UNHEALTHY,
+    LC_HEALTH_STATUS_UNKNOWN
+} LcHealthStatus;
+
 GType lc_channel_state_get_type(void) G_GNUC_CONST;
 GType lc_session_state_get_type(void) G_GNUC_CONST;
 GType lc_cron_payload_kind_get_type(void) G_GNUC_CONST;
 GType lc_message_origin_get_type(void) G_GNUC_CONST;
 GType lc_routing_mode_get_type(void) G_GNUC_CONST;
+GType lc_attachment_kind_get_type(void) G_GNUC_CONST;
+GType lc_message_status_get_type(void) G_GNUC_CONST;
+GType lc_channel_capability_get_type(void) G_GNUC_CONST;
+GType lc_health_status_get_type(void) G_GNUC_CONST;
 
 #define LC_TYPE_CHANNEL_STATE (lc_channel_state_get_type())
 #define LC_TYPE_SESSION_STATE (lc_session_state_get_type())
 #define LC_TYPE_CRON_PAYLOAD_KIND (lc_cron_payload_kind_get_type())
 #define LC_TYPE_MESSAGE_ORIGIN (lc_message_origin_get_type())
 #define LC_TYPE_ROUTING_MODE (lc_routing_mode_get_type())
+#define LC_TYPE_ATTACHMENT_KIND (lc_attachment_kind_get_type())
+#define LC_TYPE_MESSAGE_STATUS (lc_message_status_get_type())
+#define LC_TYPE_CHANNEL_CAPABILITY (lc_channel_capability_get_type())
+#define LC_TYPE_HEALTH_STATUS (lc_health_status_get_type())
 
 G_END_DECLS

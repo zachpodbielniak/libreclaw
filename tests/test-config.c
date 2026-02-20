@@ -499,6 +499,154 @@ test_config_heartbeat_absent(void)
     g_unlink(path);
 }
 
+/* Config with heartbeat suppress_heartbeat_ok explicitly set to false */
+static const gchar *TEST_CONFIG_HEARTBEAT_NO_SUPPRESS =
+    "agent:\n"
+    "  name: hb-agent\n"
+    "  workspace: /tmp/test-workspace\n"
+    "\n"
+    "ai:\n"
+    "  model: sonnet\n"
+    "\n"
+    "session:\n"
+    "  max_sessions: 5\n"
+    "  timeout_minutes: 15\n"
+    "\n"
+    "heartbeat:\n"
+    "  enabled: true\n"
+    "  interval_seconds: 900\n"
+    "  suppress_heartbeat_ok: false\n"
+    "  output:\n"
+    "    channel: \"matrix\"\n"
+    "    room: \"!hb-room:example.com\"\n";
+
+/* Config with cron job that has suppress_heartbeat_ok */
+static const gchar *TEST_CONFIG_CRON_SUPPRESS =
+    "agent:\n"
+    "  name: cron-agent\n"
+    "  workspace: /tmp/test-workspace\n"
+    "\n"
+    "ai:\n"
+    "  model: sonnet\n"
+    "\n"
+    "session:\n"
+    "  max_sessions: 5\n"
+    "  timeout_minutes: 15\n"
+    "\n"
+    "cron:\n"
+    "  - name: job-with-suppress\n"
+    "    interval_seconds: 300\n"
+    "    payload_kind: ai_prompt\n"
+    "    prompt: \"check status\"\n"
+    "    suppress_heartbeat_ok: true\n"
+    "    output:\n"
+    "      channel: matrix\n"
+    "  - name: job-without-suppress\n"
+    "    interval_seconds: 600\n"
+    "    payload_kind: shell_command\n"
+    "    command: echo hello\n";
+
+/**
+ * test_config_heartbeat_suppress_default:
+ *
+ * Verifies that heartbeat suppress_heartbeat_ok defaults to TRUE
+ * when not explicitly set in the config (backward compatibility).
+ */
+static void
+test_config_heartbeat_suppress_default(void)
+{
+    g_autoptr(LcConfig) config = NULL;
+    g_autoptr(GError)   error  = NULL;
+    g_autofree gchar   *path   = NULL;
+    gboolean            ret;
+
+    ret = write_temp_config_str(TEST_CONFIG_WITH_HEARTBEAT, &path, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+
+    config = lc_config_new();
+    ret = lc_config_load_from_path(config, path, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+
+    /* Should default to TRUE when not specified */
+    g_assert_true(lc_config_get_heartbeat_suppress_ok(config));
+
+    g_unlink(path);
+}
+
+/**
+ * test_config_heartbeat_suppress_disabled:
+ *
+ * Verifies that heartbeat suppress_heartbeat_ok can be explicitly
+ * set to false.
+ */
+static void
+test_config_heartbeat_suppress_disabled(void)
+{
+    g_autoptr(LcConfig) config = NULL;
+    g_autoptr(GError)   error  = NULL;
+    g_autofree gchar   *path   = NULL;
+    gboolean            ret;
+
+    ret = write_temp_config_str(TEST_CONFIG_HEARTBEAT_NO_SUPPRESS,
+                                &path, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+
+    config = lc_config_new();
+    ret = lc_config_load_from_path(config, path, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+
+    /* Explicitly set to false */
+    g_assert_false(lc_config_get_heartbeat_suppress_ok(config));
+
+    g_unlink(path);
+}
+
+/**
+ * test_config_cron_suppress_heartbeat_ok:
+ *
+ * Verifies that per-cron-job suppress_heartbeat_ok is parsed
+ * correctly: TRUE when set, FALSE when omitted.
+ */
+static void
+test_config_cron_suppress_heartbeat_ok(void)
+{
+    g_autoptr(LcConfig) config = NULL;
+    g_autoptr(GError)   error  = NULL;
+    g_autofree gchar   *path   = NULL;
+    gboolean            ret;
+    GPtrArray          *jobs;
+    LcCronJob          *job;
+
+    ret = write_temp_config_str(TEST_CONFIG_CRON_SUPPRESS, &path, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+
+    config = lc_config_new();
+    ret = lc_config_load_from_path(config, path, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+
+    jobs = lc_config_get_cron_jobs(config);
+    g_assert_nonnull(jobs);
+    g_assert_cmpuint(jobs->len, ==, 2);
+
+    /* First job has suppress_heartbeat_ok: true */
+    job = (LcCronJob *)g_ptr_array_index(jobs, 0);
+    g_assert_cmpstr(lc_cron_job_get_name(job), ==, "job-with-suppress");
+    g_assert_true(lc_cron_job_get_suppress_heartbeat_ok(job));
+
+    /* Second job has no suppress_heartbeat_ok -> defaults to FALSE */
+    job = (LcCronJob *)g_ptr_array_index(jobs, 1);
+    g_assert_cmpstr(lc_cron_job_get_name(job), ==, "job-without-suppress");
+    g_assert_false(lc_cron_job_get_suppress_heartbeat_ok(job));
+
+    g_unlink(path);
+}
+
 /* ========================================================================= */
 /* main                                                                      */
 /* ========================================================================= */
@@ -520,6 +668,12 @@ main(int argc, char *argv[])
                     test_config_heartbeat_present);
     g_test_add_func("/config/heartbeat-absent",
                     test_config_heartbeat_absent);
+    g_test_add_func("/config/heartbeat-suppress-default",
+                    test_config_heartbeat_suppress_default);
+    g_test_add_func("/config/heartbeat-suppress-disabled",
+                    test_config_heartbeat_suppress_disabled);
+    g_test_add_func("/config/cron-suppress-heartbeat-ok",
+                    test_config_cron_suppress_heartbeat_ok);
 
     return g_test_run();
 }

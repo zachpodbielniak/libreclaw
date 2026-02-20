@@ -24,6 +24,7 @@ struct _LcCronJob {
     gchar             *output_channel;   /* nullable */
     gchar             *output_room;      /* nullable */
     gchar             *output_thread;    /* nullable */
+    gboolean           suppress_heartbeat_ok;
 };
 
 G_DEFINE_BOXED_TYPE(LcCronJob, lc_cron_job,
@@ -40,6 +41,9 @@ G_DEFINE_BOXED_TYPE(LcCronJob, lc_cron_job,
  * @output_channel: (nullable): channel ID to send results to
  * @output_room: (nullable): target room within the channel
  * @output_thread: (nullable): target thread within the room
+ * @suppress_heartbeat_ok: if %TRUE, responses starting with
+ *   "HEARTBEAT_OK" are suppressed and not forwarded to the output
+ *   channel
  *
  * Creates a new cron job definition. All string parameters are
  * copied internally. The output fields are optional -- when
@@ -56,7 +60,8 @@ lc_cron_job_new(
     gboolean           enabled,
     const gchar       *output_channel,
     const gchar       *output_room,
-    const gchar       *output_thread
+    const gchar       *output_thread,
+    gboolean           suppress_heartbeat_ok
 ){
     LcCronJob *job;
 
@@ -64,14 +69,15 @@ lc_cron_job_new(
     g_return_val_if_fail(payload != NULL, NULL);
 
     job = g_slice_new0(LcCronJob);
-    job->name             = g_strdup(name);
-    job->interval_seconds = interval_seconds;
-    job->payload_kind     = payload_kind;
-    job->payload          = g_strdup(payload);
-    job->enabled          = enabled;
-    job->output_channel   = g_strdup(output_channel);
-    job->output_room      = g_strdup(output_room);
-    job->output_thread    = g_strdup(output_thread);
+    job->name                  = g_strdup(name);
+    job->interval_seconds      = interval_seconds;
+    job->payload_kind          = payload_kind;
+    job->payload               = g_strdup(payload);
+    job->enabled               = enabled;
+    job->output_channel        = g_strdup(output_channel);
+    job->output_room           = g_strdup(output_room);
+    job->output_thread         = g_strdup(output_thread);
+    job->suppress_heartbeat_ok = suppress_heartbeat_ok;
 
     return job;
 }
@@ -96,7 +102,8 @@ lc_cron_job_copy(const LcCronJob *job)
                            job->enabled,
                            job->output_channel,
                            job->output_room,
-                           job->output_thread);
+                           job->output_thread,
+                           job->suppress_heartbeat_ok);
 }
 
 /**
@@ -241,4 +248,21 @@ lc_cron_job_get_output_thread(const LcCronJob *job)
 {
     g_return_val_if_fail(job != NULL, NULL);
     return job->output_thread;
+}
+
+/**
+ * lc_cron_job_get_suppress_heartbeat_ok:
+ * @job: an #LcCronJob
+ *
+ * Checks whether this job should suppress responses that start with
+ * "HEARTBEAT_OK". When enabled, such responses are logged but not
+ * forwarded to the output channel.
+ *
+ * Returns: %TRUE if HEARTBEAT_OK suppression is enabled
+ */
+gboolean
+lc_cron_job_get_suppress_heartbeat_ok(const LcCronJob *job)
+{
+    g_return_val_if_fail(job != NULL, FALSE);
+    return job->suppress_heartbeat_ok;
 }

@@ -110,3 +110,89 @@ lc_routing_mode_get_type(void)
     }
     return g_define_type_id__volatile;
 }
+
+/* Register LcAttachmentKind as a GLib enum type */
+GType
+lc_attachment_kind_get_type(void)
+{
+    static volatile gsize g_define_type_id__volatile = 0;
+
+    if (g_once_init_enter(&g_define_type_id__volatile)) {
+        static const GEnumValue values[] = {
+            { LC_ATTACHMENT_KIND_FILE, "LC_ATTACHMENT_KIND_FILE", "file" },
+            { LC_ATTACHMENT_KIND_IMAGE, "LC_ATTACHMENT_KIND_IMAGE", "image" },
+            { LC_ATTACHMENT_KIND_AUDIO, "LC_ATTACHMENT_KIND_AUDIO", "audio" },
+            { LC_ATTACHMENT_KIND_VIDEO, "LC_ATTACHMENT_KIND_VIDEO", "video" },
+            { 0, NULL, NULL }
+        };
+        GType g_define_type_id = g_enum_register_static("LcAttachmentKind", values);
+        g_once_init_leave(&g_define_type_id__volatile, g_define_type_id);
+    }
+    return g_define_type_id__volatile;
+}
+
+/* Register LcMessageStatus as a GLib enum type */
+GType
+lc_message_status_get_type(void)
+{
+    static volatile gsize g_define_type_id__volatile = 0;
+
+    if (g_once_init_enter(&g_define_type_id__volatile)) {
+        static const GEnumValue values[] = {
+            { LC_MESSAGE_STATUS_PENDING, "LC_MESSAGE_STATUS_PENDING", "pending" },
+            { LC_MESSAGE_STATUS_SENT, "LC_MESSAGE_STATUS_SENT", "sent" },
+            { LC_MESSAGE_STATUS_DELIVERED, "LC_MESSAGE_STATUS_DELIVERED", "delivered" },
+            { LC_MESSAGE_STATUS_FAILED, "LC_MESSAGE_STATUS_FAILED", "failed" },
+            { LC_MESSAGE_STATUS_EDITED, "LC_MESSAGE_STATUS_EDITED", "edited" },
+            { 0, NULL, NULL }
+        };
+        GType g_define_type_id = g_enum_register_static("LcMessageStatus", values);
+        g_once_init_leave(&g_define_type_id__volatile, g_define_type_id);
+    }
+    return g_define_type_id__volatile;
+}
+
+/* Register LcChannelCapability as a GLib flags type */
+GType
+lc_channel_capability_get_type(void)
+{
+    static volatile gsize g_define_type_id__volatile = 0;
+
+    if (g_once_init_enter(&g_define_type_id__volatile)) {
+        static const GFlagsValue values[] = {
+            { LC_CHANNEL_CAPABILITY_NONE, "LC_CHANNEL_CAPABILITY_NONE", "none" },
+            { LC_CHANNEL_CAPABILITY_ATTACHMENTS, "LC_CHANNEL_CAPABILITY_ATTACHMENTS", "attachments" },
+            { LC_CHANNEL_CAPABILITY_REACTIONS, "LC_CHANNEL_CAPABILITY_REACTIONS", "reactions" },
+            { LC_CHANNEL_CAPABILITY_EDITING, "LC_CHANNEL_CAPABILITY_EDITING", "editing" },
+            { LC_CHANNEL_CAPABILITY_TYPING, "LC_CHANNEL_CAPABILITY_TYPING", "typing" },
+            { LC_CHANNEL_CAPABILITY_PRESENCE, "LC_CHANNEL_CAPABILITY_PRESENCE", "presence" },
+            { LC_CHANNEL_CAPABILITY_THREADING, "LC_CHANNEL_CAPABILITY_THREADING", "threading" },
+            { LC_CHANNEL_CAPABILITY_RICH_TEXT, "LC_CHANNEL_CAPABILITY_RICH_TEXT", "rich-text" },
+            { LC_CHANNEL_CAPABILITY_POLLS, "LC_CHANNEL_CAPABILITY_POLLS", "polls" },
+            { 0, NULL, NULL }
+        };
+        GType g_define_type_id = g_flags_register_static("LcChannelCapability", values);
+        g_once_init_leave(&g_define_type_id__volatile, g_define_type_id);
+    }
+    return g_define_type_id__volatile;
+}
+
+/* Register LcHealthStatus as a GLib enum type */
+GType
+lc_health_status_get_type(void)
+{
+    static volatile gsize g_define_type_id__volatile = 0;
+
+    if (g_once_init_enter(&g_define_type_id__volatile)) {
+        static const GEnumValue values[] = {
+            { LC_HEALTH_STATUS_HEALTHY, "LC_HEALTH_STATUS_HEALTHY", "healthy" },
+            { LC_HEALTH_STATUS_DEGRADED, "LC_HEALTH_STATUS_DEGRADED", "degraded" },
+            { LC_HEALTH_STATUS_UNHEALTHY, "LC_HEALTH_STATUS_UNHEALTHY", "unhealthy" },
+            { LC_HEALTH_STATUS_UNKNOWN, "LC_HEALTH_STATUS_UNKNOWN", "unknown" },
+            { 0, NULL, NULL }
+        };
+        GType g_define_type_id = g_enum_register_static("LcHealthStatus", values);
+        g_once_init_leave(&g_define_type_id__volatile, g_define_type_id);
+    }
+    return g_define_type_id__volatile;
+}

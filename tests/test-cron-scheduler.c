@@ -48,7 +48,7 @@ test_cron_scheduler_add_job(void)
         "heartbeat", 60,
         LC_CRON_PAYLOAD_SHELL_COMMAND,
         "echo heartbeat",
-        TRUE, NULL, NULL, NULL
+        TRUE, NULL, NULL, NULL, FALSE
     );
 
     lc_cron_scheduler_add_job(sched, job);
@@ -81,7 +81,7 @@ test_cron_scheduler_remove_job(void)
         "cleanup", 120,
         LC_CRON_PAYLOAD_SHELL_COMMAND,
         "rm -f /tmp/stale",
-        TRUE, NULL, NULL, NULL
+        TRUE, NULL, NULL, NULL, FALSE
     );
 
     lc_cron_scheduler_add_job(sched, job);
@@ -116,7 +116,7 @@ test_cron_scheduler_start_stop(void)
         "test-timer", 300,
         LC_CRON_PAYLOAD_AI_PROMPT,
         "check status",
-        TRUE, NULL, NULL, NULL
+        TRUE, NULL, NULL, NULL, FALSE
     );
 
     lc_cron_scheduler_add_job(sched, job);
@@ -151,11 +151,11 @@ test_cron_scheduler_multiple_jobs(void)
     sched = lc_cron_scheduler_new();
 
     job1 = lc_cron_job_new("alpha", 60, LC_CRON_PAYLOAD_SHELL_COMMAND,
-                           "echo alpha", TRUE, NULL, NULL, NULL);
+                           "echo alpha", TRUE, NULL, NULL, NULL, FALSE);
     job2 = lc_cron_job_new("beta", 120, LC_CRON_PAYLOAD_AI_PROMPT,
-                           "check beta", FALSE, NULL, NULL, NULL);
+                           "check beta", FALSE, NULL, NULL, NULL, FALSE);
     job3 = lc_cron_job_new("gamma", 300, LC_CRON_PAYLOAD_SHELL_COMMAND,
-                           "echo gamma", TRUE, NULL, NULL, NULL);
+                           "echo gamma", TRUE, NULL, NULL, NULL, FALSE);
 
     lc_cron_scheduler_add_job(sched, job1);
     lc_cron_scheduler_add_job(sched, job2);

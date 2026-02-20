@@ -19,9 +19,10 @@
  */
 struct _LcChannelInfo
 {
-    gchar    *id;
-    gchar    *display_name;
-    gboolean  connected;
+    gchar              *id;
+    gchar              *display_name;
+    gboolean            connected;
+    LcChannelCapability capabilities;
 };
 
 G_DEFINE_BOXED_TYPE(LcChannelInfo, lc_channel_info,
@@ -32,6 +33,7 @@ G_DEFINE_BOXED_TYPE(LcChannelInfo, lc_channel_info,
  * @id: the unique channel identifier
  * @display_name: the human-readable channel name
  * @connected: whether the channel is currently connected
+ * @capabilities: bitmask of #LcChannelCapability flags
  *
  * Creates a new #LcChannelInfo snapshot. All string arguments are
  * copied internally so the caller retains ownership of the originals.
@@ -40,9 +42,10 @@ G_DEFINE_BOXED_TYPE(LcChannelInfo, lc_channel_info,
  */
 LcChannelInfo *
 lc_channel_info_new(
-    const gchar *id,
-    const gchar *display_name,
-    gboolean     connected
+    const gchar        *id,
+    const gchar        *display_name,
+    gboolean            connected,
+    LcChannelCapability capabilities
 ){
     LcChannelInfo *info;
 
@@ -53,6 +56,7 @@ lc_channel_info_new(
     info->id           = g_strdup(id);
     info->display_name = g_strdup(display_name);
     info->connected    = connected;
+    info->capabilities = capabilities;
 
     return info;
 }
@@ -70,7 +74,8 @@ lc_channel_info_copy(const LcChannelInfo *info)
 {
     g_return_val_if_fail(info != NULL, NULL);
 
-    return lc_channel_info_new(info->id, info->display_name, info->connected);
+    return lc_channel_info_new(info->id, info->display_name, info->connected,
+                               info->capabilities);
 }
 
 /**
@@ -135,4 +140,20 @@ lc_channel_info_get_connected(const LcChannelInfo *info)
 {
     g_return_val_if_fail(info != NULL, FALSE);
     return info->connected;
+}
+
+/**
+ * lc_channel_info_get_capabilities:
+ * @info: an #LcChannelInfo
+ *
+ * Returns the capability flags that were captured when this info
+ * snapshot was created.
+ *
+ * Returns: a bitmask of #LcChannelCapability flags
+ */
+LcChannelCapability
+lc_channel_info_get_capabilities(const LcChannelInfo *info)
+{
+    g_return_val_if_fail(info != NULL, LC_CHANNEL_CAPABILITY_NONE);
+    return info->capabilities;
 }

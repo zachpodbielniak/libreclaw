@@ -50,6 +50,52 @@ lc_command_handler_get_command_prefix(LcCommandHandler *self)
 }
 
 /**
+ * lc_command_handler_get_description:
+ * @self: an object implementing #LcCommandHandler
+ *
+ * Delegates to the interface vtable's get_description vfunc.
+ * Returns %NULL if the implementation does not provide one.
+ *
+ * Returns: (transfer none) (nullable): the description string
+ */
+const gchar *
+lc_command_handler_get_description(LcCommandHandler *self)
+{
+    LcCommandHandlerInterface *iface;
+
+    g_return_val_if_fail(LC_IS_COMMAND_HANDLER(self), NULL);
+
+    iface = LC_COMMAND_HANDLER_GET_IFACE(self);
+    if (iface->get_description == NULL)
+        return NULL;
+
+    return iface->get_description(self);
+}
+
+/**
+ * lc_command_handler_get_usage:
+ * @self: an object implementing #LcCommandHandler
+ *
+ * Delegates to the interface vtable's get_usage vfunc.
+ * Returns %NULL if the implementation does not provide one.
+ *
+ * Returns: (transfer none) (nullable): the usage string
+ */
+const gchar *
+lc_command_handler_get_usage(LcCommandHandler *self)
+{
+    LcCommandHandlerInterface *iface;
+
+    g_return_val_if_fail(LC_IS_COMMAND_HANDLER(self), NULL);
+
+    iface = LC_COMMAND_HANDLER_GET_IFACE(self);
+    if (iface->get_usage == NULL)
+        return NULL;
+
+    return iface->get_usage(self);
+}
+
+/**
  * lc_command_handler_handle_command:
  * @self: an object implementing #LcCommandHandler
  * @msg: the inbound message to handle

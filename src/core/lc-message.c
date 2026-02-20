@@ -15,14 +15,15 @@
 
 struct _LcInboundMessage
 {
-    gchar  *channel_id;
-    gchar  *sender_id;
-    gchar  *sender_name;
-    gchar  *room_id;
-    gchar  *thread_id;
-    gchar  *body;
-    gint64  timestamp;
-    gint    ref_count;
+    gchar     *channel_id;
+    gchar     *sender_id;
+    gchar     *sender_name;
+    gchar     *room_id;
+    gchar     *thread_id;
+    gchar     *body;
+    gint64     timestamp;
+    GPtrArray *attachments;
+    gint       ref_count;
 };
 
 G_DEFINE_BOXED_TYPE(LcInboundMessage, lc_inbound_message,
@@ -52,6 +53,8 @@ lc_inbound_message_new(
     msg->thread_id   = g_strdup(thread_id);
     msg->body        = g_strdup(body);
     msg->timestamp   = timestamp ? timestamp : g_get_real_time() / G_USEC_PER_SEC;
+    msg->attachments = g_ptr_array_new_with_free_func(
+                           (GDestroyNotify)lc_attachment_free);
     msg->ref_count   = 1;
 
     return msg;
@@ -60,12 +63,22 @@ lc_inbound_message_new(
 LcInboundMessage *
 lc_inbound_message_copy(const LcInboundMessage *msg)
 {
+    LcInboundMessage *copy;
+    guint i;
+
     g_return_val_if_fail(msg != NULL, NULL);
 
-    return lc_inbound_message_new(
+    copy = lc_inbound_message_new(
         msg->channel_id, msg->sender_id, msg->sender_name,
         msg->room_id, msg->thread_id, msg->body, msg->timestamp
     );
+
+    for (i = 0; i < msg->attachments->len; i++) {
+        g_ptr_array_add(copy->attachments,
+                        lc_attachment_copy(g_ptr_array_index(msg->attachments, i)));
+    }
+
+    return copy;
 }
 
 void
@@ -80,6 +93,7 @@ lc_inbound_message_free(LcInboundMessage *msg)
     g_free(msg->room_id);
     g_free(msg->thread_id);
     g_free(msg->body);
+    g_ptr_array_unref(msg->attachments);
     g_free(msg);
 }
 
@@ -132,6 +146,23 @@ lc_inbound_message_get_timestamp(const LcInboundMessage *msg)
     return msg->timestamp;
 }
 
+void
+lc_inbound_message_add_attachment(LcInboundMessage   *msg,
+                                  const LcAttachment *attachment)
+{
+    g_return_if_fail(msg != NULL);
+    g_return_if_fail(attachment != NULL);
+
+    g_ptr_array_add(msg->attachments, lc_attachment_copy(attachment));
+}
+
+GPtrArray *
+lc_inbound_message_get_attachments(const LcInboundMessage *msg)
+{
+    g_return_val_if_fail(msg != NULL, NULL);
+    return msg->attachments;
+}
+
 /* ========================================================================= */
 /* LcOutboundMessage                                                         */
 /* ========================================================================= */
@@ -145,6 +176,7 @@ struct _LcOutboundMessage
     gchar     *html_body;
     gchar     *thread_id;
     GPtrArray *mentions;
+    GPtrArray *attachments;
     gint       ref_count;
 };
 
@@ -173,6 +205,8 @@ lc_outbound_message_new(
     msg->html_body   = g_strdup(html_body);
     msg->thread_id   = g_strdup(thread_id);
     msg->mentions    = g_ptr_array_new_with_free_func(g_free);
+    msg->attachments = g_ptr_array_new_with_free_func(
+                           (GDestroyNotify)lc_attachment_free);
     msg->ref_count   = 1;
 
     return msg;
@@ -197,6 +231,12 @@ lc_outbound_message_copy(const LcOutboundMessage *msg)
                         g_strdup(g_ptr_array_index(msg->mentions, i)));
     }
 
+    /* Copy attachments */
+    for (i = 0; i < msg->attachments->len; i++) {
+        g_ptr_array_add(copy->attachments,
+                        lc_attachment_copy(g_ptr_array_index(msg->attachments, i)));
+    }
+
     return copy;
 }
 
@@ -213,6 +253,7 @@ lc_outbound_message_free(LcOutboundMessage *msg)
     g_free(msg->html_body);
     g_free(msg->thread_id);
     g_ptr_array_unref(msg->mentions);
+    g_ptr_array_unref(msg->attachments);
     g_free(msg);
 }
 
@@ -272,4 +313,21 @@ lc_outbound_message_get_mentions(const LcOutboundMessage *msg)
 {
     g_return_val_if_fail(msg != NULL, NULL);
     return msg->mentions;
+}
+
+void
+lc_outbound_message_add_attachment(LcOutboundMessage  *msg,
+                                   const LcAttachment *attachment)
+{
+    g_return_if_fail(msg != NULL);
+    g_return_if_fail(attachment != NULL);
+
+    g_ptr_array_add(msg->attachments, lc_attachment_copy(attachment));
+}
+
+GPtrArray *
+lc_outbound_message_get_attachments(const LcOutboundMessage *msg)
+{
+    g_return_val_if_fail(msg != NULL, NULL);
+    return msg->attachments;
 }

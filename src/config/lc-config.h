@@ -365,6 +365,19 @@ const gchar *
 lc_config_get_heartbeat_prompt(LcConfig *self);
 
 /**
+ * lc_config_get_heartbeat_suppress_ok:
+ * @self: an #LcConfig
+ *
+ * Checks whether heartbeat responses starting with "HEARTBEAT_OK"
+ * should be suppressed (logged but not forwarded to the output
+ * channel). Defaults to %TRUE if not specified.
+ *
+ * Returns: %TRUE if HEARTBEAT_OK suppression is enabled
+ */
+gboolean
+lc_config_get_heartbeat_suppress_ok(LcConfig *self);
+
+/**
  * lc_config_get_heartbeat_output_channel:
  * @self: an #LcConfig
  *

@@ -25,6 +25,10 @@ G_DECLARE_INTERFACE(LcCommandHandler, lc_command_handler, LC, COMMAND_HANDLER, G
  * @parent_iface: the parent interface
  * @get_command_prefix: returns the command prefix this handler
  *   responds to (e.g. "!ping", "!help"). Must not be %NULL.
+ * @get_description: returns a one-line human-readable description
+ *   of what the command does (optional, may be %NULL).
+ * @get_usage: returns a usage string showing the command syntax
+ *   (optional, may be %NULL). Example: "!remind <time> <message>".
  * @handle_command: processes a command message and returns an
  *   outbound response, or %NULL if the command was not applicable.
  *
@@ -37,11 +41,13 @@ struct _LcCommandHandlerInterface {
     GTypeInterface parent_iface;
 
     const gchar *       (*get_command_prefix) (LcCommandHandler *self);
+    const gchar *       (*get_description)    (LcCommandHandler *self);
+    const gchar *       (*get_usage)          (LcCommandHandler *self);
     LcOutboundMessage * (*handle_command)     (LcCommandHandler       *self,
                                                const LcInboundMessage *msg);
 
     /*< private >*/
-    gpointer _reserved[8];
+    gpointer _reserved[6];
 };
 
 /**
@@ -67,6 +73,30 @@ lc_command_handler_get_command_prefix(LcCommandHandler *self);
  *
  * Returns: (transfer full) (nullable): an outbound response, or %NULL
  */
+/**
+ * lc_command_handler_get_description:
+ * @self: an object implementing #LcCommandHandler
+ *
+ * Returns a one-line description of what this command does.
+ * Useful for building help listings.
+ *
+ * Returns: (transfer none) (nullable): a description string, or %NULL
+ */
+const gchar *
+lc_command_handler_get_description(LcCommandHandler *self);
+
+/**
+ * lc_command_handler_get_usage:
+ * @self: an object implementing #LcCommandHandler
+ *
+ * Returns a usage string showing the command syntax. Example:
+ * "!remind <time> <message>".
+ *
+ * Returns: (transfer none) (nullable): a usage string, or %NULL
+ */
+const gchar *
+lc_command_handler_get_usage(LcCommandHandler *self);
+
 LcOutboundMessage *
 lc_command_handler_handle_command(
     LcCommandHandler       *self,

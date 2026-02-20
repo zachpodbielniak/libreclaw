@@ -18,14 +18,15 @@ test_cron_job_new(void)
     LcCronJob *job;
 
     job = lc_cron_job_new(
-        "heartbeat",                    /* name             */
-        60,                             /* interval_seconds */
-        LC_CRON_PAYLOAD_SHELL_COMMAND,  /* payload_kind     */
-        "echo hello",                   /* payload          */
-        TRUE,                           /* enabled          */
-        NULL,                           /* output_channel   */
-        NULL,                           /* output_room      */
-        NULL                            /* output_thread    */
+        "heartbeat",                    /* name                  */
+        60,                             /* interval_seconds      */
+        LC_CRON_PAYLOAD_SHELL_COMMAND,  /* payload_kind          */
+        "echo hello",                   /* payload               */
+        TRUE,                           /* enabled               */
+        NULL,                           /* output_channel        */
+        NULL,                           /* output_room           */
+        NULL,                           /* output_thread         */
+        FALSE                           /* suppress_heartbeat_ok */
     );
     g_assert_nonnull(job);
 
@@ -38,6 +39,7 @@ test_cron_job_new(void)
     g_assert_null(lc_cron_job_get_output_channel(job));
     g_assert_null(lc_cron_job_get_output_room(job));
     g_assert_null(lc_cron_job_get_output_thread(job));
+    g_assert_false(lc_cron_job_get_suppress_heartbeat_ok(job));
 
     lc_cron_job_free(job);
 }
@@ -54,14 +56,15 @@ test_cron_job_ai_prompt(void)
     LcCronJob *job;
 
     job = lc_cron_job_new(
-        "daily-summary",            /* name             */
-        3600,                       /* interval_seconds */
-        LC_CRON_PAYLOAD_AI_PROMPT,  /* payload_kind     */
-        "Summarise today's events", /* payload          */
-        FALSE,                      /* enabled          */
-        NULL,                       /* output_channel   */
-        NULL,                       /* output_room      */
-        NULL                        /* output_thread    */
+        "daily-summary",            /* name                  */
+        3600,                       /* interval_seconds      */
+        LC_CRON_PAYLOAD_AI_PROMPT,  /* payload_kind          */
+        "Summarise today's events", /* payload               */
+        FALSE,                      /* enabled               */
+        NULL,                       /* output_channel        */
+        NULL,                       /* output_room           */
+        NULL,                       /* output_thread         */
+        FALSE                       /* suppress_heartbeat_ok */
     );
     g_assert_nonnull(job);
 
@@ -95,7 +98,8 @@ test_cron_job_copy(void)
         TRUE,
         "matrix",
         "!room:example.com",
-        "thread-123"
+        "thread-123",
+        TRUE                            /* suppress_heartbeat_ok */
     );
     g_assert_nonnull(orig);
 
@@ -119,6 +123,8 @@ test_cron_job_copy(void)
                     lc_cron_job_get_output_room(orig));
     g_assert_cmpstr(lc_cron_job_get_output_thread(copy), ==,
                     lc_cron_job_get_output_thread(orig));
+    g_assert_cmpint(lc_cron_job_get_suppress_heartbeat_ok(copy), ==,
+                    lc_cron_job_get_suppress_heartbeat_ok(orig));
 
     lc_cron_job_free(orig);
     lc_cron_job_free(copy);
@@ -143,7 +149,8 @@ test_cron_job_output_routing(void)
         TRUE,
         "matrix",
         "!reports:example.com",
-        "thread-abc"
+        "thread-abc",
+        FALSE                           /* suppress_heartbeat_ok */
     );
     g_assert_nonnull(job);
 
@@ -174,7 +181,8 @@ test_cron_job_output_null(void)
         TRUE,
         NULL,
         NULL,
-        NULL
+        NULL,
+        FALSE                           /* suppress_heartbeat_ok */
     );
     g_assert_nonnull(job);
 

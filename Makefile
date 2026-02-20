@@ -20,6 +20,7 @@ PUBLIC_HEADERS = \
 	$(SRCDIR)/lc-error.h \
 	$(SRCDIR)/core/lc-app.h \
 	$(SRCDIR)/core/lc-router.h \
+	$(SRCDIR)/core/lc-attachment.h \
 	$(SRCDIR)/core/lc-message.h \
 	$(SRCDIR)/channel/lc-channel.h \
 	$(SRCDIR)/channel/lc-channel-manager.h \
@@ -36,6 +37,7 @@ PUBLIC_HEADERS = \
 	$(SRCDIR)/agent/lc-agent-context.h \
 	$(SRCDIR)/interfaces/lc-message-filter.h \
 	$(SRCDIR)/interfaces/lc-command-handler.h \
+	$(SRCDIR)/interfaces/lc-health-monitor.h \
 	$(SRCDIR)/plugin/lc-plugin.h \
 	$(SRCDIR)/plugin/lc-plugin-manager.h
 
@@ -43,6 +45,7 @@ PUBLIC_HEADERS = \
 LIB_SOURCES = \
 	$(SRCDIR)/lc-enums.c \
 	$(SRCDIR)/lc-error.c \
+	$(SRCDIR)/core/lc-attachment.c \
 	$(SRCDIR)/core/lc-message.c \
 	$(SRCDIR)/core/lc-router.c \
 	$(SRCDIR)/core/lc-app.c \
@@ -61,6 +64,7 @@ LIB_SOURCES = \
 	$(SRCDIR)/agent/lc-agent-context.c \
 	$(SRCDIR)/interfaces/lc-message-filter.c \
 	$(SRCDIR)/interfaces/lc-command-handler.c \
+	$(SRCDIR)/interfaces/lc-health-monitor.c \
 	$(SRCDIR)/plugin/lc-plugin.c \
 	$(SRCDIR)/plugin/lc-plugin-manager.c
 

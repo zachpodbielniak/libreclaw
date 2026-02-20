@@ -21,6 +21,7 @@
 #include "lc-enums.h"
 #include "lc-error.h"
 
+#include "core/lc-attachment.h"
 #include "core/lc-message.h"
 #include "core/lc-router.h"
 #include "core/lc-app.h"
@@ -46,6 +47,7 @@
 
 #include "interfaces/lc-message-filter.h"
 #include "interfaces/lc-command-handler.h"
+#include "interfaces/lc-health-monitor.h"
 
 #include "plugin/lc-plugin.h"
 #include "plugin/lc-plugin-manager.h"

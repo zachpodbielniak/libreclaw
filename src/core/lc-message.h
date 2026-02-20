@@ -61,6 +61,27 @@ const gchar * lc_inbound_message_get_body(const LcInboundMessage *msg);
 gint64        lc_inbound_message_get_timestamp(const LcInboundMessage *msg);
 
 /**
+ * lc_inbound_message_add_attachment:
+ * @msg: an #LcInboundMessage
+ * @attachment: (transfer none): an #LcAttachment to add (will be copied)
+ *
+ * Appends a copy of @attachment to the message's attachment list.
+ */
+void          lc_inbound_message_add_attachment(LcInboundMessage     *msg,
+                                                const LcAttachment   *attachment);
+
+/**
+ * lc_inbound_message_get_attachments:
+ * @msg: an #LcInboundMessage
+ *
+ * Returns the array of attachments on this message. Each element is
+ * an #LcAttachment pointer owned by the message.
+ *
+ * Returns: (transfer none) (element-type LcAttachment): the attachments
+ */
+GPtrArray *   lc_inbound_message_get_attachments(const LcInboundMessage *msg);
+
+/**
  * lc_outbound_message_new:
  * @channel_id: the target channel identifier
  * @target_room: (nullable): the target room identifier
@@ -95,6 +116,27 @@ const gchar * lc_outbound_message_get_thread_id(const LcOutboundMessage *msg);
 
 void          lc_outbound_message_add_mention(LcOutboundMessage *msg, const gchar *user_id);
 GPtrArray *   lc_outbound_message_get_mentions(const LcOutboundMessage *msg);
+
+/**
+ * lc_outbound_message_add_attachment:
+ * @msg: an #LcOutboundMessage
+ * @attachment: (transfer none): an #LcAttachment to add (will be copied)
+ *
+ * Appends a copy of @attachment to the message's attachment list.
+ */
+void          lc_outbound_message_add_attachment(LcOutboundMessage    *msg,
+                                                 const LcAttachment   *attachment);
+
+/**
+ * lc_outbound_message_get_attachments:
+ * @msg: an #LcOutboundMessage
+ *
+ * Returns the array of attachments on this message. Each element is
+ * an #LcAttachment pointer owned by the message.
+ *
+ * Returns: (transfer none) (element-type LcAttachment): the attachments
+ */
+GPtrArray *   lc_outbound_message_get_attachments(const LcOutboundMessage *msg);
 
 G_DEFINE_AUTOPTR_CLEANUP_FUNC(LcInboundMessage, lc_inbound_message_free)
 G_DEFINE_AUTOPTR_CLEANUP_FUNC(LcOutboundMessage, lc_outbound_message_free)

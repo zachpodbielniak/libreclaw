@@ -41,6 +41,11 @@ G_BEGIN_DECLS
  * @LC_ERROR_PLUGIN_LOAD: failed to load a plugin shared object
  * @LC_ERROR_PLUGIN_REGISTER: plugin registration function failed
  * @LC_ERROR_PLUGIN_ACTIVATE: plugin activation failed
+ * @LC_ERROR_RATE_LIMITED: operation was rate-limited by the remote service
+ * @LC_ERROR_MESSAGE_TOO_LARGE: message exceeds the channel's size limit
+ * @LC_ERROR_UNSUPPORTED: requested feature is not supported by the channel
+ * @LC_ERROR_PERMISSION_DENIED: authorization check failed
+ * @LC_ERROR_NETWORK_TIMEOUT: network operation timed out
  *
  * Error codes for libreclaw operations.
  */
@@ -59,7 +64,12 @@ typedef enum {
     LC_ERROR_AGENT_IDENTITY,
     LC_ERROR_PLUGIN_LOAD,
     LC_ERROR_PLUGIN_REGISTER,
-    LC_ERROR_PLUGIN_ACTIVATE
+    LC_ERROR_PLUGIN_ACTIVATE,
+    LC_ERROR_RATE_LIMITED,
+    LC_ERROR_MESSAGE_TOO_LARGE,
+    LC_ERROR_UNSUPPORTED,
+    LC_ERROR_PERMISSION_DENIED,
+    LC_ERROR_NETWORK_TIMEOUT
 } LcError;
 
 GQuark lc_error_quark(void);

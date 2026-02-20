@@ -19,21 +19,29 @@ test_channel_info_new(void)
     LcChannelInfo *info_on;
     LcChannelInfo *info_off;
 
-    info_on = lc_channel_info_new("matrix", "Matrix Chat", TRUE);
+    info_on = lc_channel_info_new("matrix", "Matrix Chat", TRUE,
+                                   LC_CHANNEL_CAPABILITY_RICH_TEXT |
+                                   LC_CHANNEL_CAPABILITY_THREADING);
     g_assert_nonnull(info_on);
 
     g_assert_cmpstr(lc_channel_info_get_id(info_on), ==, "matrix");
     g_assert_cmpstr(lc_channel_info_get_display_name(info_on), ==, "Matrix Chat");
     g_assert_true(lc_channel_info_get_connected(info_on));
+    g_assert_cmphex(lc_channel_info_get_capabilities(info_on), ==,
+                    LC_CHANNEL_CAPABILITY_RICH_TEXT |
+                    LC_CHANNEL_CAPABILITY_THREADING);
 
     lc_channel_info_free(info_on);
 
-    info_off = lc_channel_info_new("local", "Local Channel", FALSE);
+    info_off = lc_channel_info_new("local", "Local Channel", FALSE,
+                                   LC_CHANNEL_CAPABILITY_NONE);
     g_assert_nonnull(info_off);
 
     g_assert_cmpstr(lc_channel_info_get_id(info_off), ==, "local");
     g_assert_cmpstr(lc_channel_info_get_display_name(info_off), ==, "Local Channel");
     g_assert_false(lc_channel_info_get_connected(info_off));
+    g_assert_cmphex(lc_channel_info_get_capabilities(info_off), ==,
+                    LC_CHANNEL_CAPABILITY_NONE);
 
     lc_channel_info_free(info_off);
 }
@@ -50,7 +58,8 @@ test_channel_info_copy(void)
     LcChannelInfo *orig;
     LcChannelInfo *copy;
 
-    orig = lc_channel_info_new("matrix", "Matrix Chat", TRUE);
+    orig = lc_channel_info_new("matrix", "Matrix Chat", TRUE,
+                               LC_CHANNEL_CAPABILITY_ATTACHMENTS);
     g_assert_nonnull(orig);
 
     copy = lc_channel_info_copy(orig);
@@ -63,6 +72,8 @@ test_channel_info_copy(void)
                     lc_channel_info_get_display_name(orig));
     g_assert_cmpint(lc_channel_info_get_connected(copy), ==,
                     lc_channel_info_get_connected(orig));
+    g_assert_cmphex(lc_channel_info_get_capabilities(copy), ==,
+                    lc_channel_info_get_capabilities(orig));
 
     lc_channel_info_free(orig);
     lc_channel_info_free(copy);

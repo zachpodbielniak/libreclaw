@@ -34,10 +34,14 @@ G_DECLARE_INTERFACE(LcChannel, lc_channel, LC, CHANNEL, GObject)
  * @send_message_async: initiates an asynchronous message send
  * @send_message_finish: completes the asynchronous message send
  * @set_typing: sends a typing indicator (optional, may be %NULL)
+ * @get_capabilities: returns the #LcChannelCapability flags declaring
+ *   what optional features this channel supports (optional, defaults
+ *   to %LC_CHANNEL_CAPABILITY_NONE)
  *
  * The virtual table for the #LcChannel interface. Implementations must
- * provide all required methods. The @set_typing vfunc is optional --
- * channels that do not support typing indicators leave it %NULL.
+ * provide all required methods. The @set_typing and @get_capabilities
+ * vfuncs are optional -- channels that do not override them get
+ * sensible defaults.
  *
  * The interface also defines the following signals:
  *
@@ -83,8 +87,10 @@ struct _LcChannelInterface {
                                            const gchar *room_id,
                                            gboolean     typing);
 
+    LcChannelCapability (*get_capabilities) (LcChannel *self);
+
     /*< private >*/
-    gpointer _reserved[7];
+    gpointer _reserved[6];
 };
 
 /**
@@ -225,5 +231,20 @@ gboolean      lc_channel_send_message_finish(LcChannel    *self,
 void          lc_channel_set_typing(LcChannel   *self,
                                     const gchar *room_id,
                                     gboolean     typing);
+
+/**
+ * lc_channel_get_capabilities:
+ * @self: an object implementing #LcChannel
+ *
+ * Returns the set of optional features supported by this channel.
+ * Callers can test individual capability bits to decide whether
+ * to attempt operations like sending attachments or reactions.
+ *
+ * Channel implementations that do not override this vfunc return
+ * %LC_CHANNEL_CAPABILITY_NONE.
+ *
+ * Returns: a bitmask of #LcChannelCapability flags
+ */
+LcChannelCapability lc_channel_get_capabilities(LcChannel *self);
 
 G_END_DECLS

@@ -42,6 +42,7 @@ struct _LcConfig {
     gchar       *heartbeat_out_channel;
     gchar       *heartbeat_out_room;
     gchar       *heartbeat_out_thread;
+    gboolean     heartbeat_suppress_ok;
     gboolean     heartbeat_parsed;
 };
 
@@ -1165,24 +1166,40 @@ lc_config_get_cron_jobs(LcConfig *self)
             out_thread  = yaml_mapping_get_string_member(output_map, "thread");
         }
 
-        /* Reject duplicate names */
-        duplicate = FALSE;
-        for (j = 0; j < self->cron_jobs->len; j++) {
-            LcCronJob *existing = (LcCronJob *)g_ptr_array_index(
-                self->cron_jobs, j);
-            if (g_str_equal(lc_cron_job_get_name(existing), name)) {
-                g_warning("Cron '%s': duplicate name (entry %u), skipping",
-                          name, i);
-                duplicate = TRUE;
-                break;
-            }
-        }
-        if (duplicate)
-            continue;
+        /* Parse suppress_heartbeat_ok (defaults to FALSE) */
+        {
+            const gchar *suppress_str;
+            gboolean     suppress_ok = FALSE;
 
-        job = lc_cron_job_new(name, (guint)interval, kind, payload, enabled,
-                              out_channel, out_room, out_thread);
-        g_ptr_array_add(self->cron_jobs, job);
+            suppress_str = yaml_mapping_get_string_member(
+                entry, "suppress_heartbeat_ok");
+            if (suppress_str != NULL) {
+                suppress_ok =
+                    (g_ascii_strcasecmp(suppress_str, "true") == 0 ||
+                     g_ascii_strcasecmp(suppress_str, "yes") == 0  ||
+                     g_str_equal(suppress_str, "1"));
+            }
+
+            /* Reject duplicate names */
+            duplicate = FALSE;
+            for (j = 0; j < self->cron_jobs->len; j++) {
+                LcCronJob *existing = (LcCronJob *)g_ptr_array_index(
+                    self->cron_jobs, j);
+                if (g_str_equal(lc_cron_job_get_name(existing), name)) {
+                    g_warning("Cron '%s': duplicate name (entry %u), skipping",
+                              name, i);
+                    duplicate = TRUE;
+                    break;
+                }
+            }
+            if (duplicate)
+                continue;
+
+            job = lc_cron_job_new(name, (guint)interval, kind, payload,
+                                  enabled, out_channel, out_room, out_thread,
+                                  suppress_ok);
+            g_ptr_array_add(self->cron_jobs, job);
+        }
     }
 
     return self->cron_jobs;
@@ -1233,6 +1250,17 @@ ensure_heartbeat_parsed(LcConfig *self)
     raw = yaml_mapping_get_string_member(hb_map, "prompt");
     self->heartbeat_prompt = g_strdup(raw != NULL
         ? raw : LC_HEARTBEAT_DEFAULT_PROMPT);
+
+    /* suppress_heartbeat_ok: defaults to TRUE for backward compat */
+    raw = yaml_mapping_get_string_member(hb_map, "suppress_heartbeat_ok");
+    if (raw != NULL) {
+        self->heartbeat_suppress_ok =
+            (g_ascii_strcasecmp(raw, "true") == 0 ||
+             g_ascii_strcasecmp(raw, "yes") == 0  ||
+             g_str_equal(raw, "1"));
+    } else {
+        self->heartbeat_suppress_ok = TRUE;
+    }
 
     /* output: optional routing sub-mapping */
     output_map = yaml_mapping_get_mapping_member(hb_map, "output");
@@ -1341,6 +1369,25 @@ lc_config_get_heartbeat_prompt(LcConfig *self)
     return self->heartbeat_prompt != NULL
         ? self->heartbeat_prompt
         : LC_HEARTBEAT_DEFAULT_PROMPT;
+}
+
+/**
+ * lc_config_get_heartbeat_suppress_ok:
+ * @self: an #LcConfig
+ *
+ * Checks whether heartbeat responses starting with "HEARTBEAT_OK"
+ * should be suppressed (logged but not forwarded to the output
+ * channel). Defaults to %TRUE if not specified, preserving the
+ * original hardcoded behavior.
+ *
+ * Returns: %TRUE if HEARTBEAT_OK suppression is enabled
+ */
+gboolean
+lc_config_get_heartbeat_suppress_ok(LcConfig *self)
+{
+    g_return_val_if_fail(LC_IS_CONFIG(self), TRUE);
+    ensure_heartbeat_parsed(self);
+    return self->heartbeat_suppress_ok;
 }
 
 /**

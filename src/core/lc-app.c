@@ -1067,12 +1067,23 @@ out:
 /* ------------------------------------------------------------------ */
 
 /**
+ * HEARTBEAT_OK_PREFIX:
+ *
+ * If a cron or heartbeat response starts with this string (after
+ * stripping whitespace), and suppress_heartbeat_ok is enabled, the
+ * response is only logged -- not forwarded to the output channel.
+ */
+#define HEARTBEAT_OK_PREFIX "HEARTBEAT_OK"
+
+/**
  * CronFinishData:
  * @app_ref: weak reference to the owning #LcApp
  * @name: the cron job name (owned)
  * @out_channel: (nullable): target channel ID for results (owned)
  * @out_room: (nullable): target room within the channel (owned)
  * @out_thread: (nullable): target thread within the room (owned)
+ * @suppress_heartbeat_ok: if %TRUE, responses starting with
+ *   "HEARTBEAT_OK" are suppressed and not forwarded
  *
  * Context carried through cron async callbacks so the finish handler
  * can route results to the configured output channel.
@@ -1083,6 +1094,7 @@ typedef struct {
     gchar    *out_channel;
     gchar    *out_room;
     gchar    *out_thread;
+    gboolean  suppress_heartbeat_ok;
 } CronFinishData;
 
 static CronFinishData *
@@ -1091,16 +1103,18 @@ cron_finish_data_new(
     const gchar *name,
     const gchar *out_channel,
     const gchar *out_room,
-    const gchar *out_thread
+    const gchar *out_thread,
+    gboolean     suppress_heartbeat_ok
 ){
     CronFinishData *data;
 
     data = g_slice_new0(CronFinishData);
     g_weak_ref_init(&data->app_ref, app);
-    data->name        = g_strdup(name);
-    data->out_channel = g_strdup(out_channel);
-    data->out_room    = g_strdup(out_room);
-    data->out_thread  = g_strdup(out_thread);
+    data->name                  = g_strdup(name);
+    data->out_channel           = g_strdup(out_channel);
+    data->out_room              = g_strdup(out_room);
+    data->out_thread            = g_strdup(out_thread);
+    data->suppress_heartbeat_ok = suppress_heartbeat_ok;
 
     return data;
 }
@@ -1203,7 +1217,8 @@ on_cron_job_triggered(
         self, name,
         lc_cron_job_get_output_channel(job),
         lc_cron_job_get_output_room(job),
-        lc_cron_job_get_output_thread(job)
+        lc_cron_job_get_output_thread(job),
+        lc_cron_job_get_suppress_heartbeat_ok(job)
     );
 
     if (kind == LC_CRON_PAYLOAD_SHELL_COMMAND) {
@@ -1309,7 +1324,17 @@ on_cron_shell_finish(
     } else if (g_subprocess_get_successful(proc)) {
         if (stdout_buf != NULL && stdout_buf[0] != '\0') {
             g_info("Cron '%s' output: %s", data->name, g_strstrip(stdout_buf));
-            cron_send_to_channel(data, g_strstrip(stdout_buf));
+
+            /* Suppress HEARTBEAT_OK responses when configured */
+            if (data->suppress_heartbeat_ok &&
+                g_str_has_prefix(g_strstrip(stdout_buf),
+                                 HEARTBEAT_OK_PREFIX))
+            {
+                g_info("Cron '%s': HEARTBEAT_OK -- nothing to report",
+                       data->name);
+            } else {
+                cron_send_to_channel(data, g_strstrip(stdout_buf));
+            }
         } else {
             g_info("Cron '%s': completed successfully", data->name);
         }
@@ -1352,24 +1377,27 @@ on_cron_ai_finish(
         const gchar *body = lc_outbound_message_get_body(outbound);
         g_info("Cron '%s': AI response received (%zu bytes)",
                data->name, strlen(body));
+
+        /* Suppress HEARTBEAT_OK responses when configured */
+        if (data->suppress_heartbeat_ok) {
+            g_autofree gchar *stripped = g_strstrip(g_strdup(body));
+            if (g_str_has_prefix(stripped, HEARTBEAT_OK_PREFIX)) {
+                g_info("Cron '%s': HEARTBEAT_OK -- nothing to report",
+                       data->name);
+                goto out;
+            }
+        }
+
         cron_send_to_channel(data, body);
     }
 
+out:
     cron_finish_data_free(data);
 }
 
 /* ------------------------------------------------------------------ */
 /* Heartbeat handlers                                                  */
 /* ------------------------------------------------------------------ */
-
-/**
- * HEARTBEAT_OK_PREFIX:
- *
- * If the AI response starts with this string (after stripping
- * whitespace), the heartbeat found nothing to report and the
- * response is only logged -- not forwarded to the output channel.
- */
-#define HEARTBEAT_OK_PREFIX "HEARTBEAT_OK"
 
 /**
  * on_heartbeat_timer:
@@ -1450,7 +1478,8 @@ on_heartbeat_timer(gpointer user_data)
         self, "heartbeat",
         lc_config_get_heartbeat_output_channel(self->config),
         lc_config_get_heartbeat_output_room(self->config),
-        lc_config_get_heartbeat_output_thread(self->config)
+        lc_config_get_heartbeat_output_thread(self->config),
+        lc_config_get_heartbeat_suppress_ok(self->config)
     );
 
     lc_session_process_message_async(
@@ -1502,11 +1531,13 @@ on_heartbeat_ai_finish(
         g_info("Heartbeat: AI response received (%zu bytes)",
                body ? strlen(body) : 0);
 
-        /* Suppress HEARTBEAT_OK responses -- nothing to report */
-        stripped = g_strstrip(g_strdup(body));
-        if (g_str_has_prefix(stripped, HEARTBEAT_OK_PREFIX)) {
-            g_info("Heartbeat: HEARTBEAT_OK -- nothing to report");
-            goto out;
+        /* Suppress HEARTBEAT_OK responses when configured */
+        if (data->suppress_heartbeat_ok) {
+            stripped = g_strstrip(g_strdup(body));
+            if (g_str_has_prefix(stripped, HEARTBEAT_OK_PREFIX)) {
+                g_info("Heartbeat: HEARTBEAT_OK -- nothing to report");
+                goto out;
+            }
         }
 
         cron_send_to_channel(data, body);

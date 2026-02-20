@@ -34,6 +34,9 @@ GType lc_cron_job_get_type(void) G_GNUC_CONST;
  * @output_channel: (nullable): channel ID to send results to
  * @output_room: (nullable): target room within the channel
  * @output_thread: (nullable): target thread within the room
+ * @suppress_heartbeat_ok: if %TRUE, responses starting with
+ *   "HEARTBEAT_OK" are suppressed and not forwarded to the output
+ *   channel
  *
  * Creates a new cron job definition. The @payload is interpreted
  * according to @payload_kind: for %LC_CRON_PAYLOAD_SHELL_COMMAND it
@@ -54,7 +57,8 @@ lc_cron_job_new(
     gboolean           enabled,
     const gchar       *output_channel,
     const gchar       *output_room,
-    const gchar       *output_thread
+    const gchar       *output_thread,
+    gboolean           suppress_heartbeat_ok
 );
 
 /**
@@ -169,6 +173,19 @@ lc_cron_job_get_output_room(const LcCronJob *job);
  */
 const gchar *
 lc_cron_job_get_output_thread(const LcCronJob *job);
+
+/**
+ * lc_cron_job_get_suppress_heartbeat_ok:
+ * @job: an #LcCronJob
+ *
+ * Checks whether this job should suppress responses that start with
+ * "HEARTBEAT_OK". When enabled, such responses are logged but not
+ * forwarded to the output channel.
+ *
+ * Returns: %TRUE if HEARTBEAT_OK suppression is enabled
+ */
+gboolean
+lc_cron_job_get_suppress_heartbeat_ok(const LcCronJob *job);
 
 G_DEFINE_AUTOPTR_CLEANUP_FUNC(LcCronJob, lc_cron_job_free)
 
