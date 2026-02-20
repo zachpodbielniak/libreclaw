@@ -27,6 +27,12 @@ channels:
       - "!<id>:matrix.example.com"
     require_mention: true
 
+    # allow_bang_passthrough: false
+    # When false (default), messages starting with '!' that don't
+    # match a known command are silently dropped instead of being
+    # forwarded to the AI. Set to true to allow unrecognized bang
+    # commands through to the AI session.
+
     # useful for DMs
     allowed_without_mention:
       - "!<id>:matrix.example.com"
@@ -104,6 +110,41 @@ session:
 #     channel: "matrix"
 #     room: "!roomid:matrix.example.com"
 #     # thread: null
+
+# ──────────────────────────────────────────────────────────
+# Commands
+# ──────────────────────────────────────────────────────────
+#
+# Config-defined commands that are dispatched when an inbound
+# message matches "!<name>". Commands short-circuit the AI
+# pipeline -- the response comes directly from the command
+# output, not from the AI.
+#
+# Each command has:
+#   name          - the trigger word (without '!'); e.g. "logs"
+#   description   - one-line description for !help (optional)
+#   payload_kind  - "shell_command" or "ai_prompt"
+#   command       - shell command string (when payload_kind = shell_command)
+#   prompt        - AI prompt string (when payload_kind = ai_prompt)
+#
+# Bang passthrough: Messages starting with '!' that don't match
+# any command or plugin are blocked by default. To allow them
+# through to the AI, set allow_bang_passthrough: true on the
+# channel (see channels section).
+
+# commands:
+#   - name: "healthcheck"
+#     description: "Check service health"
+#     payload_kind: "shell_command"
+#     command: "systemctl --user is-active libreclaw.service"
+#   - name: "logs"
+#     description: "Show recent service logs"
+#     payload_kind: "shell_command"
+#     command: "journalctl --user -u libreclaw.service --no-pager -n 50"
+#   - name: "status"
+#     description: "Ask AI for a system status report"
+#     payload_kind: "ai_prompt"
+#     prompt: "Give a brief status update on all running services and any recent errors"
 
 cron:
   - name: "vimban-check"

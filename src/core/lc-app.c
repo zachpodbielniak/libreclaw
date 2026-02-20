@@ -144,6 +144,116 @@ static void on_heartbeat_ai_finish(GObject      *source,
                                    GAsyncResult *result,
                                    gpointer      user_data);
 
+static void on_command_shell_finish(GObject      *source,
+                                    GAsyncResult *result,
+                                    gpointer      user_data);
+
+static void on_command_ai_finish(GObject      *source,
+                                 GAsyncResult *result,
+                                 gpointer      user_data);
+
+/* ------------------------------------------------------------------ */
+/* Custom command dispatch helpers                                     */
+/* ------------------------------------------------------------------ */
+
+/**
+ * CommandDispatchData:
+ * @app_ref: weak reference to the owning #LcApp
+ * @channel_id: the originating channel identifier (owned)
+ * @room_id: (nullable): the originating room (owned)
+ * @thread_id: (nullable): the originating thread (owned)
+ * @cmd_name: the command name for logging (owned)
+ *
+ * Context carried through custom command async callbacks so the
+ * finish handler can send the response back to the right place.
+ */
+typedef struct {
+    GWeakRef  app_ref;
+    gchar    *channel_id;
+    gchar    *room_id;
+    gchar    *thread_id;
+    gchar    *cmd_name;
+} CommandDispatchData;
+
+static CommandDispatchData *
+command_dispatch_data_new(
+    LcApp       *app,
+    const gchar *channel_id,
+    const gchar *room_id,
+    const gchar *thread_id,
+    const gchar *cmd_name
+){
+    CommandDispatchData *data;
+
+    data = g_slice_new0(CommandDispatchData);
+    g_weak_ref_init(&data->app_ref, app);
+    data->channel_id = g_strdup(channel_id);
+    data->room_id    = g_strdup(room_id);
+    data->thread_id  = g_strdup(thread_id);
+    data->cmd_name   = g_strdup(cmd_name);
+
+    return data;
+}
+
+static void
+command_dispatch_data_free(CommandDispatchData *data)
+{
+    if (data == NULL)
+        return;
+
+    g_weak_ref_clear(&data->app_ref);
+    g_free(data->channel_id);
+    g_free(data->room_id);
+    g_free(data->thread_id);
+    g_free(data->cmd_name);
+    g_slice_free(CommandDispatchData, data);
+}
+
+/**
+ * command_send_response:
+ * @data: the command dispatch context
+ * @body: the message body to send
+ *
+ * Sends a command response back to the originating channel/room/thread.
+ * Fire-and-forget -- errors are logged but do not propagate.
+ */
+static void
+command_send_response(
+    CommandDispatchData *data,
+    const gchar         *body
+){
+    g_autoptr(LcApp)    app = NULL;
+    LcChannel          *channel;
+    LcOutboundMessage  *msg;
+
+    if (body == NULL || body[0] == '\0')
+        return;
+
+    app = (LcApp *)g_weak_ref_get(&data->app_ref);
+    if (app == NULL)
+        return;
+
+    channel = lc_channel_manager_get_channel(app->channel_manager,
+                                             data->channel_id);
+    if (channel == NULL) {
+        g_warning("Command '%s': channel '%s' not found for response",
+                  data->cmd_name, data->channel_id);
+        return;
+    }
+
+    msg = lc_outbound_message_new(
+        data->channel_id,
+        data->room_id,
+        NULL,               /* target_user */
+        body,
+        NULL,               /* html_body   */
+        data->thread_id
+    );
+
+    lc_channel_send_message_async(channel, msg, NULL, NULL, NULL);
+    lc_outbound_message_free(msg);
+}
+
 /* ------------------------------------------------------------------ */
 /* Typing indicator helpers                                            */
 /* ------------------------------------------------------------------ */
@@ -836,6 +946,246 @@ on_message_received(
                         return;
                     }
                 }
+            }
+        }
+    }
+
+    /* ---- 1b. Config-defined commands + bang passthrough gate ---- */
+    {
+        const LcInboundMessage *check_msg;
+        const gchar            *body;
+
+        check_msg = (filtered_msg != NULL) ? filtered_msg : msg;
+        body = lc_inbound_message_get_body(check_msg);
+
+        if (body != NULL && body[0] == '!') {
+            const gchar *channel_id;
+            const gchar *room_id;
+            const gchar *thread_id;
+            GPtrArray   *commands;
+            const gchar *cmd_word;
+            gsize        cmd_word_len;
+            const gchar *space;
+
+            channel_id = lc_inbound_message_get_channel_id(check_msg);
+            room_id    = lc_inbound_message_get_room_id(check_msg);
+            thread_id  = lc_inbound_message_get_thread_id(check_msg);
+
+            /* extract command word: "!foo bar" -> "foo" */
+            space = strchr(body + 1, ' ');
+            if (space != NULL)
+                cmd_word_len = (gsize)(space - (body + 1));
+            else
+                cmd_word_len = strlen(body + 1);
+            cmd_word = body + 1;
+
+            /* ---- Built-in !help ---- */
+            if (cmd_word_len == 4 &&
+                strncmp(cmd_word, "help", 4) == 0)
+            {
+                GString *help;
+                guint    hi;
+
+                help = g_string_new("Available commands:\n");
+
+                /* Config-defined commands */
+                commands = lc_config_get_commands(self->config);
+                if (commands != NULL) {
+                    for (hi = 0; hi < commands->len; hi++) {
+                        LcCommand   *cmd_def;
+                        const gchar *desc;
+
+                        cmd_def = (LcCommand *)g_ptr_array_index(commands, hi);
+                        desc = lc_command_get_description(cmd_def);
+                        g_string_append_printf(
+                            help, "  !%s -- %s\n",
+                            lc_command_get_name(cmd_def),
+                            desc ? desc : "(no description)");
+                    }
+                }
+
+                /* Plugin-defined commands */
+                if (self->plugin_manager != NULL) {
+                    GPtrArray *cmd_plugins;
+
+                    cmd_plugins = lc_plugin_manager_get_command_plugins(
+                        self->plugin_manager);
+
+                    for (hi = 0; hi < cmd_plugins->len; hi++) {
+                        LcCommandHandler *handler;
+                        const gchar      *prefix;
+                        const gchar      *desc;
+
+                        handler = LC_COMMAND_HANDLER(
+                            g_ptr_array_index(cmd_plugins, hi));
+                        prefix = lc_command_handler_get_command_prefix(handler);
+                        desc   = lc_command_handler_get_description(handler);
+
+                        if (prefix != NULL) {
+                            g_string_append_printf(
+                                help, "  %s -- %s\n",
+                                prefix,
+                                desc ? desc : "(plugin command)");
+                        }
+                    }
+                }
+
+                g_string_append(help, "  !help -- Show this help message\n");
+
+                {
+                    gboolean passthrough;
+                    passthrough = lc_config_get_channel_boolean(
+                        self->config, channel_id,
+                        "allow_bang_passthrough", FALSE);
+                    if (passthrough) {
+                        g_string_append(
+                            help,
+                            "\nBang passthrough is ENABLED for this channel. "
+                            "Unrecognized !commands are forwarded to the AI.");
+                    } else {
+                        g_string_append(
+                            help,
+                            "\nBang passthrough is DISABLED for this channel. "
+                            "Only recognized commands are accepted.");
+                    }
+                }
+
+                {
+                    LcOutboundMessage *response;
+
+                    response = lc_outbound_message_new(
+                        channel_id, room_id, NULL,
+                        help->str, NULL, thread_id);
+                    lc_channel_send_message_async(channel, response,
+                                                  NULL, NULL, NULL);
+                    lc_outbound_message_free(response);
+                }
+
+                g_string_free(help, TRUE);
+                lc_inbound_message_free(filtered_msg);
+                return;
+            }
+
+            /* ---- Check config-defined commands ---- */
+            commands = lc_config_get_commands(self->config);
+            if (commands != NULL) {
+                guint ci;
+
+                for (ci = 0; ci < commands->len; ci++) {
+                    LcCommand   *cmd_def;
+                    const gchar *name;
+                    gsize        name_len;
+
+                    cmd_def  = (LcCommand *)g_ptr_array_index(commands, ci);
+                    name     = lc_command_get_name(cmd_def);
+                    name_len = strlen(name);
+
+                    if (cmd_word_len == name_len &&
+                        strncmp(cmd_word, name, name_len) == 0)
+                    {
+                        LcCronPayloadKind  kind;
+                        const gchar       *payload;
+                        CommandDispatchData *ddata;
+
+                        kind    = lc_command_get_payload_kind(cmd_def);
+                        payload = lc_command_get_payload(cmd_def);
+
+                        g_info("Command '!%s' matched, dispatching (%s)",
+                               name,
+                               kind == LC_CRON_PAYLOAD_AI_PROMPT
+                                   ? "ai_prompt" : "shell_command");
+
+                        ddata = command_dispatch_data_new(
+                            self, channel_id, room_id, thread_id, name);
+
+                        if (kind == LC_CRON_PAYLOAD_SHELL_COMMAND) {
+                            GSubprocess *proc;
+                            GError      *error = NULL;
+
+                            proc = g_subprocess_new(
+                                G_SUBPROCESS_FLAGS_STDOUT_PIPE |
+                                G_SUBPROCESS_FLAGS_STDERR_MERGE,
+                                &error,
+                                "/bin/sh", "-c", payload, NULL);
+
+                            if (proc == NULL) {
+                                g_autofree gchar *err_msg = NULL;
+
+                                g_warning("Command '!%s': spawn failed: %s",
+                                          name, error->message);
+                                err_msg = g_strdup_printf(
+                                    "Error running !%s: %s",
+                                    name, error->message);
+                                command_send_response(ddata, err_msg);
+                                g_error_free(error);
+                                command_dispatch_data_free(ddata);
+                            } else {
+                                g_subprocess_communicate_utf8_async(
+                                    proc, NULL, NULL,
+                                    on_command_shell_finish,
+                                    ddata);
+                                g_object_unref(proc);
+                            }
+                        } else {
+                            /* AI prompt command */
+                            g_autofree gchar *cmd_session_key = NULL;
+                            LcSession        *cmd_session;
+                            LcInboundMessage *ai_msg;
+
+                            cmd_session_key = g_strdup_printf(
+                                "command::%s", name);
+                            cmd_session = lc_session_manager_get_or_create(
+                                self->session_manager, cmd_session_key);
+
+                            if (cmd_session == NULL) {
+                                command_send_response(
+                                    ddata,
+                                    "Error: session limit reached");
+                                command_dispatch_data_free(ddata);
+                            } else {
+                                ai_msg = lc_inbound_message_new(
+                                    channel_id,
+                                    "command",
+                                    "Command",
+                                    room_id,
+                                    thread_id,
+                                    payload,
+                                    0);
+
+                                lc_session_process_message_async(
+                                    cmd_session, ai_msg, NULL,
+                                    on_command_ai_finish,
+                                    ddata);
+
+                                lc_inbound_message_free(ai_msg);
+                            }
+                        }
+
+                        lc_inbound_message_free(filtered_msg);
+                        return;
+                    }
+                }
+            }
+
+            /* ---- Bang passthrough gate ---- */
+            {
+                gboolean passthrough;
+
+                passthrough = lc_config_get_channel_boolean(
+                    self->config, channel_id,
+                    "allow_bang_passthrough", FALSE);
+
+                if (!passthrough) {
+                    g_info("Bang passthrough disabled for channel '%s', "
+                           "dropping '!%.*s'",
+                           channel_id, (int)cmd_word_len, cmd_word);
+                    lc_inbound_message_free(filtered_msg);
+                    return;
+                }
+
+                /* passthrough enabled -- fall through to AI */
+                g_debug("Bang passthrough enabled, forwarding '!%.*s' to AI",
+                        (int)cmd_word_len, cmd_word);
             }
         }
     }
@@ -1545,4 +1895,111 @@ on_heartbeat_ai_finish(
 
 out:
     cron_finish_data_free(data);
+}
+
+/* ------------------------------------------------------------------ */
+/* Custom command finish callbacks                                     */
+/* ------------------------------------------------------------------ */
+
+/**
+ * on_command_shell_finish:
+ * @source: the #GSubprocess
+ * @result: the async result
+ * @user_data: a #CommandDispatchData (owned, must be freed)
+ *
+ * Completion callback for a config-defined shell command. Sends the
+ * command's stdout back to the originating channel/room.
+ */
+static void
+on_command_shell_finish(
+    GObject      *source,
+    GAsyncResult *result,
+    gpointer      user_data
+){
+    GSubprocess         *proc = G_SUBPROCESS(source);
+    CommandDispatchData *data = (CommandDispatchData *)user_data;
+    g_autofree gchar    *stdout_buf = NULL;
+    GError              *error = NULL;
+
+    g_subprocess_communicate_utf8_finish(proc, result,
+                                         &stdout_buf, NULL, &error);
+
+    if (error != NULL) {
+        g_autofree gchar *err_msg = NULL;
+
+        g_warning("Command '!%s': communication failed: %s",
+                  data->cmd_name, error->message);
+        err_msg = g_strdup_printf("Error running !%s: %s",
+                                  data->cmd_name, error->message);
+        command_send_response(data, err_msg);
+        g_error_free(error);
+    } else if (g_subprocess_get_successful(proc)) {
+        if (stdout_buf != NULL && stdout_buf[0] != '\0') {
+            g_info("Command '!%s' output: %s",
+                   data->cmd_name, g_strstrip(stdout_buf));
+            command_send_response(data, g_strstrip(stdout_buf));
+        } else {
+            g_info("Command '!%s': completed with no output",
+                   data->cmd_name);
+            command_send_response(data, "(command completed, no output)");
+        }
+    } else {
+        g_autofree gchar *err_msg = NULL;
+
+        g_warning("Command '!%s': exited with non-zero status",
+                  data->cmd_name);
+        if (stdout_buf != NULL && stdout_buf[0] != '\0') {
+            err_msg = g_strdup_printf("!%s failed:\n%s",
+                                      data->cmd_name,
+                                      g_strstrip(stdout_buf));
+        } else {
+            err_msg = g_strdup_printf("!%s failed (non-zero exit)",
+                                      data->cmd_name);
+        }
+        command_send_response(data, err_msg);
+    }
+
+    command_dispatch_data_free(data);
+}
+
+/**
+ * on_command_ai_finish:
+ * @source: the #LcSession
+ * @result: the async result
+ * @user_data: a #CommandDispatchData (owned, must be freed)
+ *
+ * Completion callback for a config-defined AI prompt command. Sends
+ * the AI's response back to the originating channel/room.
+ */
+static void
+on_command_ai_finish(
+    GObject      *source,
+    GAsyncResult *result,
+    gpointer      user_data
+){
+    LcSession                   *session  = LC_SESSION(source);
+    CommandDispatchData         *data     = (CommandDispatchData *)user_data;
+    g_autoptr(LcOutboundMessage) outbound = NULL;
+    GError                      *error    = NULL;
+
+    outbound = lc_session_process_message_finish(session, result, &error);
+    if (outbound == NULL) {
+        g_autofree gchar *err_msg = NULL;
+
+        g_warning("Command '!%s': AI processing failed: %s",
+                  data->cmd_name,
+                  error ? error->message : "unknown error");
+        err_msg = g_strdup_printf("Error running !%s: %s",
+                                  data->cmd_name,
+                                  error ? error->message : "unknown error");
+        command_send_response(data, err_msg);
+        g_clear_error(&error);
+    } else {
+        const gchar *body = lc_outbound_message_get_body(outbound);
+        g_info("Command '!%s': AI response received (%zu bytes)",
+               data->cmd_name, body ? strlen(body) : (gsize)0);
+        command_send_response(data, body);
+    }
+
+    command_dispatch_data_free(data);
 }

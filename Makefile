@@ -33,6 +33,7 @@ PUBLIC_HEADERS = \
 	$(SRCDIR)/config/lc-config.h \
 	$(SRCDIR)/cron/lc-cron-scheduler.h \
 	$(SRCDIR)/cron/lc-cron-job.h \
+	$(SRCDIR)/command/lc-command.h \
 	$(SRCDIR)/hooks/lc-hooks.h \
 	$(SRCDIR)/agent/lc-agent-context.h \
 	$(SRCDIR)/interfaces/lc-message-filter.h \
@@ -60,6 +61,7 @@ LIB_SOURCES = \
 	$(SRCDIR)/config/lc-config.c \
 	$(SRCDIR)/cron/lc-cron-scheduler.c \
 	$(SRCDIR)/cron/lc-cron-job.c \
+	$(SRCDIR)/command/lc-command.c \
 	$(SRCDIR)/hooks/lc-hooks.c \
 	$(SRCDIR)/agent/lc-agent-context.c \
 	$(SRCDIR)/interfaces/lc-message-filter.c \
@@ -170,6 +172,7 @@ install: all
 	install -d $(DESTDIR)$(INCLUDEDIR)/$(PROJECT_NAME)-1.0/session
 	install -d $(DESTDIR)$(INCLUDEDIR)/$(PROJECT_NAME)-1.0/config
 	install -d $(DESTDIR)$(INCLUDEDIR)/$(PROJECT_NAME)-1.0/cron
+	install -d $(DESTDIR)$(INCLUDEDIR)/$(PROJECT_NAME)-1.0/command
 	install -d $(DESTDIR)$(INCLUDEDIR)/$(PROJECT_NAME)-1.0/hooks
 	install -d $(DESTDIR)$(INCLUDEDIR)/$(PROJECT_NAME)-1.0/agent
 	install -d $(DESTDIR)$(INCLUDEDIR)/$(PROJECT_NAME)-1.0/interfaces
@@ -191,6 +194,7 @@ install: all
 	install -m 644 $(SRCDIR)/session/*.h $(DESTDIR)$(INCLUDEDIR)/$(PROJECT_NAME)-1.0/session/
 	install -m 644 $(SRCDIR)/config/*.h $(DESTDIR)$(INCLUDEDIR)/$(PROJECT_NAME)-1.0/config/
 	install -m 644 $(SRCDIR)/cron/*.h $(DESTDIR)$(INCLUDEDIR)/$(PROJECT_NAME)-1.0/cron/
+	install -m 644 $(SRCDIR)/command/*.h $(DESTDIR)$(INCLUDEDIR)/$(PROJECT_NAME)-1.0/command/
 	install -m 644 $(SRCDIR)/hooks/*.h $(DESTDIR)$(INCLUDEDIR)/$(PROJECT_NAME)-1.0/hooks/
 	install -m 644 $(SRCDIR)/agent/*.h $(DESTDIR)$(INCLUDEDIR)/$(PROJECT_NAME)-1.0/agent/
 	install -m 644 $(SRCDIR)/interfaces/*.h $(DESTDIR)$(INCLUDEDIR)/$(PROJECT_NAME)-1.0/interfaces/

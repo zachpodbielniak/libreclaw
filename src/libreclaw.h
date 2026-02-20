@@ -41,6 +41,8 @@
 #include "cron/lc-cron-job.h"
 #include "cron/lc-cron-scheduler.h"
 
+#include "command/lc-command.h"
+
 #include "hooks/lc-hooks.h"
 
 #include "agent/lc-agent-context.h"

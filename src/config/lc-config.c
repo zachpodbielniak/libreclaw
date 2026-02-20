@@ -30,6 +30,9 @@ struct _LcConfig {
 
     LcHooks     *hooks;
 
+    /* command definitions */
+    GPtrArray   *commands;
+
     /* per-channel caches: channel_id -> GStrv */
     GHashTable  *channel_string_list_cache;
 
@@ -105,6 +108,7 @@ lc_config_dispose(GObject *object)
     g_clear_pointer(&self->session_persist_dir, g_free);
     g_clear_pointer(&self->hooks, lc_hooks_free);
     g_clear_pointer(&self->cron_jobs, g_ptr_array_unref);
+    g_clear_pointer(&self->commands, g_ptr_array_unref);
     g_clear_pointer(&self->channel_string_list_cache, g_hash_table_unref);
     g_clear_pointer(&self->plugins_dirs, g_strfreev);
     g_clear_pointer(&self->heartbeat_file, g_free);
@@ -133,6 +137,7 @@ lc_config_init(LcConfig *self)
     self->session_persist_dir     = NULL;
     self->hooks                   = NULL;
     self->cron_jobs               = NULL;
+    self->commands                = NULL;
     self->channel_string_list_cache = g_hash_table_new_full(
         g_str_hash, g_str_equal, g_free, (GDestroyNotify)g_strfreev
     );
@@ -197,6 +202,7 @@ lc_config_load_from_path(
     g_clear_pointer(&self->session_persist_dir, g_free);
     g_clear_pointer(&self->hooks, lc_hooks_free);
     g_clear_pointer(&self->cron_jobs, g_ptr_array_unref);
+    g_clear_pointer(&self->commands, g_ptr_array_unref);
     g_clear_pointer(&self->plugins_dirs, g_strfreev);
     g_clear_pointer(&self->heartbeat_file, g_free);
     g_clear_pointer(&self->heartbeat_prompt, g_free);
@@ -1203,6 +1209,136 @@ lc_config_get_cron_jobs(LcConfig *self)
     }
 
     return self->cron_jobs;
+}
+
+/* ---- Commands section ---- */
+
+/**
+ * lc_config_get_commands:
+ * @self: an #LcConfig
+ *
+ * Parses the "commands" sequence from the configuration and builds a
+ * #GPtrArray of #LcCommand objects. Each entry in the YAML sequence
+ * is a mapping with keys: name, description (optional), payload_kind,
+ * and command (for shell) or prompt (for ai_prompt).
+ *
+ * Invalid entries are skipped with a warning. Duplicate command names
+ * are rejected.
+ *
+ * YAML format:
+ *   commands:
+ *     - name: "healthcheck"
+ *       description: "Check service health"
+ *       payload_kind: "shell_command"
+ *       command: "systemctl --user is-active libreclaw.service"
+ *     - name: "status"
+ *       description: "Ask AI for a status report"
+ *       payload_kind: "ai_prompt"
+ *       prompt: "Give a brief status update on all systems"
+ *
+ * Returns: (transfer none) (element-type LcCommand) (nullable): the
+ *   array of commands, or %NULL if none are configured
+ */
+GPtrArray *
+lc_config_get_commands(LcConfig *self)
+{
+    YamlSequence *seq;
+    guint         len;
+    guint         i;
+
+    g_return_val_if_fail(LC_IS_CONFIG(self), NULL);
+    if (self->root == NULL)
+        return NULL;
+
+    /* return cached value */
+    if (self->commands != NULL)
+        return self->commands;
+
+    seq = yaml_mapping_get_sequence_member(self->root, "commands");
+    if (seq == NULL)
+        return NULL;
+
+    len = yaml_sequence_get_length(seq);
+    self->commands = g_ptr_array_new_with_free_func(
+        (GDestroyNotify)lc_command_free
+    );
+
+    for (i = 0; i < len; i++) {
+        YamlNode          *node;
+        YamlMapping       *entry;
+        const gchar       *name;
+        const gchar       *description;
+        const gchar       *kind_str;
+        LcCronPayloadKind  kind;
+        const gchar       *payload;
+        gboolean           duplicate;
+        guint              j;
+        LcCommand         *cmd;
+
+        node = yaml_sequence_get_element(seq, i);
+        if (yaml_node_get_node_type(node) != YAML_NODE_MAPPING) {
+            g_warning("Command entry %u: not a mapping, skipping", i);
+            continue;
+        }
+
+        entry = yaml_node_get_mapping(node);
+
+        name = yaml_mapping_get_string_member(entry, "name");
+        if (name == NULL) {
+            g_warning("Command entry %u: missing 'name', skipping", i);
+            continue;
+        }
+
+        description = yaml_mapping_get_string_member(entry, "description");
+
+        kind_str = yaml_mapping_get_string_member(entry, "payload_kind");
+        kind     = parse_payload_kind(kind_str);
+
+        /* Warn on unrecognized payload_kind values */
+        if (kind_str != NULL &&
+            !g_str_equal(kind_str, "shell_command") &&
+            !g_str_equal(kind_str, "ai_prompt"))
+        {
+            g_warning("Command '%s': unknown payload_kind '%s', "
+                      "defaulting to shell_command",
+                      name, kind_str);
+        }
+
+        /* pick the right payload key based on kind */
+        if (kind == LC_CRON_PAYLOAD_AI_PROMPT)
+            payload = yaml_mapping_get_string_member(entry, "prompt");
+        else
+            payload = yaml_mapping_get_string_member(entry, "command");
+
+        if (payload == NULL) {
+            g_warning("Command '%s': missing '%s' for payload_kind '%s', "
+                      "skipping",
+                      name,
+                      kind == LC_CRON_PAYLOAD_AI_PROMPT ? "prompt" : "command",
+                      kind_str ? kind_str : "shell_command");
+            continue;
+        }
+
+        /* Reject duplicate names */
+        duplicate = FALSE;
+        for (j = 0; j < self->commands->len; j++) {
+            LcCommand *existing = (LcCommand *)g_ptr_array_index(
+                self->commands, j);
+            if (g_str_equal(lc_command_get_name(existing), name)) {
+                g_warning("Command '%s': duplicate name (entry %u), skipping",
+                          name, i);
+                duplicate = TRUE;
+                break;
+            }
+        }
+        if (duplicate)
+            continue;
+
+        cmd = lc_command_new(name, description, kind, payload);
+        g_ptr_array_add(self->commands, cmd);
+    }
+
+    return self->commands;
 }
 
 /* ---- Heartbeat section ---- */

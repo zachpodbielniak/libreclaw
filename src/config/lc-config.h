@@ -314,6 +314,22 @@ lc_config_get_hooks(LcConfig *self);
 GPtrArray *
 lc_config_get_cron_jobs(LcConfig *self);
 
+/* ---- Commands section ---- */
+
+/**
+ * lc_config_get_commands:
+ * @self: an #LcConfig
+ *
+ * Returns the list of config-defined command definitions parsed from
+ * the "commands" section of the configuration file. Commands are
+ * dispatched when an inbound message starts with "!<name>".
+ *
+ * Returns: (transfer none) (element-type LcCommand) (nullable): a
+ *   #GPtrArray of #LcCommand, or %NULL if no commands are configured
+ */
+GPtrArray *
+lc_config_get_commands(LcConfig *self);
+
 /* ---- Heartbeat section ---- */
 
 /**
