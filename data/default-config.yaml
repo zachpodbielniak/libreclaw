@@ -68,6 +68,9 @@ session:
 #                    stdout is prepended to the user message.
 #   post_prompt    - After AI response is received.
 #                    stdout is appended to the AI response.
+#   compaction     - Context window was compacted (token count dropped).
+#                    stdout is discarded (fire-and-forget).
+#                    Extra env: LC_HOOK_PREV_TOKENS, LC_HOOK_CURR_TOKENS.
 #
 # hooks:
 #   enabled: true

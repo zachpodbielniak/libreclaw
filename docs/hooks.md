@@ -34,11 +34,12 @@ If the `hooks:` section is missing or has `enabled: false`, no hooks fire.
 | `post_receive`  | After plugin filters, before routing to AI session   | Prepended to the message body         |
 | `pre_prompt`    | Just before the AI chat call (in worker thread)      | Prepended to the user message         |
 | `post_prompt`   | After AI response is received (in worker thread)     | Appended to the AI response           |
+| `compaction`    | Context window compacted (token count dropped)       | Discarded (fire-and-forget)           |
 
 ### Execution context
 
-- `session_start`, `pre_prompt`, and `post_prompt` run in a **GTask worker
-  thread** inside the session. Blocking is safe.
+- `session_start`, `pre_prompt`, `post_prompt`, and `compaction` run in a
+  **GTask worker thread** inside the session. Blocking is safe.
 - `pre_receive` and `post_receive` run on the **main thread** in the
   `on_message_received` signal handler. Keep these commands fast to avoid
   blocking the event loop.
@@ -73,6 +74,9 @@ pre_prompt hooks   ← stdout prepended to user message
 AI chat call (claude -p)
   │
   ▼
+compaction hooks   ← if token count dropped (stdout discarded)
+  │
+  ▼
 post_prompt hooks  ← stdout appended to AI response
   │
   ▼
@@ -95,6 +99,8 @@ to the inherited process environment):
 | `LC_HOOK_SENDER`  | Sender user ID. Nullable.                                |
 | `LC_HOOK_SESSION` | Session key string. Nullable for `pre_receive`/`post_receive`. |
 | `LC_HOOK_BODY`    | Message body (or AI response for `post_prompt`). Nullable. |
+| `LC_HOOK_PREV_TOKENS` | Input token count before compaction. Only set for `compaction`. |
+| `LC_HOOK_CURR_TOKENS` | Input token count after compaction. Only set for `compaction`. |
 
 Nullable means the variable is omitted (not set) when the value is not
 available for the given hook point.
@@ -140,6 +146,21 @@ hooks:
 Note: `pre_receive` runs before plugin filters, so `logger` (which produces
 no stdout) has no effect on the message body.
 
+### Log context window compaction events
+
+```yaml
+hooks:
+  enabled: true
+  compaction:
+    - "echo \"COMPACTED: $LC_HOOK_PREV_TOKENS -> $LC_HOOK_CURR_TOKENS\" >> /tmp/compaction.log"
+```
+
+The `compaction` hook fires when the AI's context window is compacted
+(input token count drops between consecutive calls). The hook's stdout is
+discarded — use it for logging, notifications, or re-injection of context
+via other hooks. Detection is inference-based via the
+`AiClaudeCodeClient::context-compacted` signal from ai-glib.
+
 ## API Reference
 
 The hooks system is implemented by the `LcHooks` boxed type
@@ -152,7 +173,7 @@ The hooks system is implemented by the `LcHooks` boxed type
 - `lc_hooks_set_commands(hooks, point, commands)` - Set commands for a point
 - `lc_hooks_get_commands(hooks, point)` - Get commands for a point
 - `lc_hooks_has_commands(hooks, point)` - Check if any commands are set
-- `lc_hooks_run(hooks, point, channel, room, sender, session, body)` -
+- `lc_hooks_run(hooks, point, channel, room, sender, session, body, prev_tokens, curr_tokens)` -
   Execute all commands for a hook point and return concatenated stdout
 
 ### Config integration

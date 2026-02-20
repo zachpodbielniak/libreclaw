@@ -33,6 +33,9 @@ GType lc_hooks_get_type(void) G_GNUC_CONST;
  *   prepended to the user message.
  * @LC_HOOK_POST_PROMPT: runs after the AI response is received. stdout is
  *   appended to the AI response.
+ * @LC_HOOK_COMPACTION: runs when context window compaction is detected
+ *   (input token count dropped between consecutive calls). stdout is
+ *   discarded. Extra env: LC_HOOK_PREV_TOKENS, LC_HOOK_CURR_TOKENS.
  *
  * Identifies the lifecycle point at which a hook fires.
  */
@@ -41,7 +44,8 @@ typedef enum {
 	LC_HOOK_PRE_RECEIVE,
 	LC_HOOK_POST_RECEIVE,
 	LC_HOOK_PRE_PROMPT,
-	LC_HOOK_POST_PROMPT
+	LC_HOOK_POST_PROMPT,
+	LC_HOOK_COMPACTION
 } LcHookPoint;
 
 /**
@@ -134,6 +138,10 @@ lc_hooks_has_commands(
  * @sender_id: (nullable): LC_HOOK_SENDER env var value
  * @session_key: (nullable): LC_HOOK_SESSION env var value
  * @body: (nullable): LC_HOOK_BODY env var value
+ * @prev_tokens_str: (nullable): LC_HOOK_PREV_TOKENS env var value.
+ *   Only meaningful for %LC_HOOK_COMPACTION.
+ * @curr_tokens_str: (nullable): LC_HOOK_CURR_TOKENS env var value.
+ *   Only meaningful for %LC_HOOK_COMPACTION.
  *
  * Executes all commands registered for @point sequentially via
  * /bin/sh -c, passing context as LC_HOOK_* environment variables.
@@ -156,7 +164,9 @@ lc_hooks_run(
     const gchar   *room_id,
     const gchar   *sender_id,
     const gchar   *session_key,
-    const gchar   *body
+    const gchar   *body,
+    const gchar   *prev_tokens_str,
+    const gchar   *curr_tokens_str
 );
 
 G_DEFINE_AUTOPTR_CLEANUP_FUNC(LcHooks, lc_hooks_free)

@@ -710,7 +710,8 @@ on_message_received(
                 lc_inbound_message_get_room_id(msg),
                 lc_inbound_message_get_sender_id(msg),
                 NULL,  /* no session key yet */
-                lc_inbound_message_get_body(msg)
+                lc_inbound_message_get_body(msg),
+                NULL, NULL
             );
 
             if (output != NULL) {
@@ -830,7 +831,8 @@ on_message_received(
                 lc_inbound_message_get_room_id(filtered_msg),
                 lc_inbound_message_get_sender_id(filtered_msg),
                 NULL,  /* no session key yet */
-                lc_inbound_message_get_body(filtered_msg)
+                lc_inbound_message_get_body(filtered_msg),
+                NULL, NULL
             );
 
             if (output != NULL) {

@@ -78,6 +78,9 @@ struct _LcSession
     GQueue              *message_queue;
     gboolean             processing;      /* TRUE while an AI call is in-flight */
     LcHooks             *hooks;           /* lifecycle hooks */
+    gint                 compaction_prev;  /* stashed by signal handler, -1 = none */
+    gint                 compaction_curr;  /* stashed by signal handler */
+    gulong               compaction_handler_id;
 };
 
 /* Property identifiers */
@@ -149,6 +152,12 @@ static void
 lc_session_dispose(GObject *object)
 {
     LcSession *self = LC_SESSION(object);
+
+    if (self->compaction_handler_id > 0 && self->ai_client != NULL) {
+        g_signal_handler_disconnect(self->ai_client,
+                                    self->compaction_handler_id);
+        self->compaction_handler_id = 0;
+    }
 
     g_clear_object(&self->ai_client);
 
@@ -225,17 +234,47 @@ lc_session_class_init(LcSessionClass *klass)
 static void
 lc_session_init(LcSession *self)
 {
-    self->state           = LC_SESSION_STATE_IDLE;
-    self->last_activity   = 0;
-    self->ai_client       = NULL;
-    self->message_queue   = g_queue_new();
-    self->processing      = FALSE;
-    self->hooks           = NULL;
+    self->state                 = LC_SESSION_STATE_IDLE;
+    self->last_activity         = 0;
+    self->ai_client             = NULL;
+    self->message_queue         = g_queue_new();
+    self->processing            = FALSE;
+    self->hooks                 = NULL;
+    self->compaction_prev       = -1;
+    self->compaction_curr       = 0;
+    self->compaction_handler_id = 0;
 }
 
 /* ========================================================================= */
 /* Constructor                                                               */
 /* ========================================================================= */
+
+/*
+ * on_context_compacted:
+ * @client: the AI client that detected compaction
+ * @previous_tokens: input token count before compaction
+ * @current_tokens: input token count after compaction
+ * @user_data: the #LcSession
+ *
+ * Signal handler for the ai-glib "context-compacted" signal.
+ * Stashes the token counts so process_message_thread_func() can
+ * run the compaction hook with full message context after the
+ * sync call returns.
+ */
+static void
+on_context_compacted(
+    AiClaudeCodeClient *client,
+    gint                previous_tokens,
+    gint                current_tokens,
+    gpointer            user_data
+){
+    LcSession *self = LC_SESSION(user_data);
+
+    (void)client;
+
+    self->compaction_prev = previous_tokens;
+    self->compaction_curr = current_tokens;
+}
 
 /**
  * lc_session_new:
@@ -278,6 +317,11 @@ lc_session_new(
     ai_cli_client_set_system_prompt(AI_CLI_CLIENT(client), system_prompt);
     ai_cli_client_set_session_persistence(AI_CLI_CLIENT(client), TRUE);
     ai_claude_code_client_set_skip_permissions(client, TRUE);
+
+    /* Connect to the compaction detection signal */
+    self->compaction_handler_id = g_signal_connect(
+        client, "context-compacted",
+        G_CALLBACK(on_context_compacted), self);
 
     self->ai_client     = client;
     self->last_activity = g_get_real_time() / G_USEC_PER_SEC;
@@ -351,7 +395,8 @@ run_session_start_hooks(
         lc_inbound_message_get_room_id(msg),
         lc_inbound_message_get_sender_id(msg),
         self->session_key,
-        lc_inbound_message_get_body(msg)
+        lc_inbound_message_get_body(msg),
+        NULL, NULL
     );
 
     if (output == NULL)
@@ -428,7 +473,8 @@ process_message_thread_func(
                 lc_inbound_message_get_room_id(msg),
                 lc_inbound_message_get_sender_id(msg),
                 self->session_key,
-                body
+                body,
+                NULL, NULL
             );
         }
 
@@ -499,6 +545,7 @@ process_message_thread_func(
         g_clear_error(&error);
 
         ai_cli_client_set_session_id(AI_CLI_CLIENT(self->ai_client), NULL);
+        self->compaction_prev = -1;  /* reset for fresh session */
 
         /* Re-run session_start hooks for fresh bootstrap context */
         run_session_start_hooks(self, msg);
@@ -534,6 +581,37 @@ process_message_thread_func(
     g_strstrip(response_text);
 
     /*
+     * Check if the ai-glib client detected a context compaction
+     * during the sync call. If so, run the compaction hook with
+     * full message context. Stdout is discarded (fire-and-forget).
+     */
+    if (self->compaction_prev > 0 && self->hooks != NULL) {
+        g_autofree gchar *prev_str = NULL;
+        g_autofree gchar *curr_str = NULL;
+        g_autofree gchar *comp_body = NULL;
+
+        prev_str = g_strdup_printf("%d", self->compaction_prev);
+        curr_str = g_strdup_printf("%d", self->compaction_curr);
+        comp_body = g_strdup_printf(
+            "Context compacted: %d -> %d tokens",
+            self->compaction_prev, self->compaction_curr);
+
+        g_info("Session '%s': context compacted %d -> %d tokens",
+               self->session_key,
+               self->compaction_prev, self->compaction_curr);
+
+        g_free(lc_hooks_run(
+            self->hooks, LC_HOOK_COMPACTION,
+            lc_inbound_message_get_channel_id(msg),
+            lc_inbound_message_get_room_id(msg),
+            lc_inbound_message_get_sender_id(msg),
+            self->session_key, comp_body,
+            prev_str, curr_str));
+
+        self->compaction_prev = -1;
+    }
+
+    /*
      * Run post_prompt hooks. Their stdout is appended to the AI
      * response so the caller sees additional context.
      */
@@ -548,7 +626,8 @@ process_message_thread_func(
                 lc_inbound_message_get_room_id(msg),
                 lc_inbound_message_get_sender_id(msg),
                 self->session_key,
-                response_text
+                response_text,
+                NULL, NULL
             );
         }
 

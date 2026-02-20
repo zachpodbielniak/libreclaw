@@ -32,6 +32,7 @@ test_hooks_new_empty(void)
 	g_assert_false(lc_hooks_has_commands(hooks, LC_HOOK_POST_RECEIVE));
 	g_assert_false(lc_hooks_has_commands(hooks, LC_HOOK_PRE_PROMPT));
 	g_assert_false(lc_hooks_has_commands(hooks, LC_HOOK_POST_PROMPT));
+	g_assert_false(lc_hooks_has_commands(hooks, LC_HOOK_COMPACTION));
 
 	g_assert_null(lc_hooks_get_commands(hooks, LC_HOOK_SESSION_START));
 	g_assert_null(lc_hooks_get_commands(hooks, LC_HOOK_PRE_PROMPT));
@@ -154,7 +155,7 @@ test_hooks_run_echo(void)
 	output = lc_hooks_run(hooks, LC_HOOK_PRE_PROMPT,
 	                      "test-channel", "test-room",
 	                      "test-sender", "test-session",
-	                      "test-body");
+	                      "test-body", NULL, NULL);
 	g_assert_nonnull(output);
 	g_assert_true(g_str_has_prefix(output, "hello-hook"));
 }
@@ -181,7 +182,7 @@ test_hooks_run_env_vars(void)
 	output = lc_hooks_run(hooks, LC_HOOK_SESSION_START,
 	                      "matrix", NULL,
 	                      "user42", "sess-key",
-	                      NULL);
+	                      NULL, NULL, NULL);
 	g_assert_nonnull(output);
 	g_assert_true(g_str_has_prefix(output,
 	    "session_start:matrix:user42"));
@@ -203,7 +204,8 @@ test_hooks_run_multiple_commands(void)
 	lc_hooks_set_commands(hooks, LC_HOOK_POST_PROMPT, (GStrv)cmds);
 
 	output = lc_hooks_run(hooks, LC_HOOK_POST_PROMPT,
-	                      NULL, NULL, NULL, NULL, NULL);
+	                      NULL, NULL, NULL, NULL, NULL,
+	                      NULL, NULL);
 	g_assert_nonnull(output);
 	g_assert_true(strstr(output, "AAA") != NULL);
 	g_assert_true(strstr(output, "BBB") != NULL);
@@ -223,7 +225,8 @@ test_hooks_run_no_commands(void)
 	hooks = lc_hooks_new();
 
 	output = lc_hooks_run(hooks, LC_HOOK_PRE_RECEIVE,
-	                      NULL, NULL, NULL, NULL, NULL);
+	                      NULL, NULL, NULL, NULL, NULL,
+	                      NULL, NULL);
 	g_assert_null(output);
 }
 
@@ -244,7 +247,8 @@ test_hooks_run_failing_command(void)
 	lc_hooks_set_commands(hooks, LC_HOOK_PRE_PROMPT, (GStrv)cmds);
 
 	output = lc_hooks_run(hooks, LC_HOOK_PRE_PROMPT,
-	                      NULL, NULL, NULL, NULL, NULL);
+	                      NULL, NULL, NULL, NULL, NULL,
+	                      NULL, NULL);
 	g_assert_nonnull(output);
 	/* before-fail and after-fail should be present; "false" produces nothing */
 	g_assert_true(strstr(output, "before-fail") != NULL);
@@ -254,7 +258,7 @@ test_hooks_run_failing_command(void)
 /**
  * test_hooks_all_points:
  *
- * Verifies that commands can be set independently on all 5 hook points.
+ * Verifies that commands can be set independently on all 6 hook points.
  */
 static void
 test_hooks_all_points(void)
@@ -269,12 +273,67 @@ test_hooks_all_points(void)
 	lc_hooks_set_commands(hooks, LC_HOOK_POST_RECEIVE, (GStrv)cmds);
 	lc_hooks_set_commands(hooks, LC_HOOK_PRE_PROMPT, (GStrv)cmds);
 	lc_hooks_set_commands(hooks, LC_HOOK_POST_PROMPT, (GStrv)cmds);
+	lc_hooks_set_commands(hooks, LC_HOOK_COMPACTION, (GStrv)cmds);
 
 	g_assert_true(lc_hooks_has_commands(hooks, LC_HOOK_SESSION_START));
 	g_assert_true(lc_hooks_has_commands(hooks, LC_HOOK_PRE_RECEIVE));
 	g_assert_true(lc_hooks_has_commands(hooks, LC_HOOK_POST_RECEIVE));
 	g_assert_true(lc_hooks_has_commands(hooks, LC_HOOK_PRE_PROMPT));
 	g_assert_true(lc_hooks_has_commands(hooks, LC_HOOK_POST_PROMPT));
+	g_assert_true(lc_hooks_has_commands(hooks, LC_HOOK_COMPACTION));
+}
+
+/**
+ * test_hooks_compaction_point:
+ *
+ * Verifies that the compaction hook point works and receives the
+ * LC_HOOK_PREV_TOKENS and LC_HOOK_CURR_TOKENS environment variables.
+ */
+static void
+test_hooks_compaction_point(void)
+{
+	g_autoptr(LcHooks) hooks = NULL;
+	g_autofree gchar *output = NULL;
+	const gchar *cmds[] = {
+		"echo $LC_HOOK_POINT:$LC_HOOK_PREV_TOKENS:$LC_HOOK_CURR_TOKENS",
+		NULL
+	};
+
+	hooks = lc_hooks_new();
+	lc_hooks_set_commands(hooks, LC_HOOK_COMPACTION, (GStrv)cmds);
+
+	g_assert_true(lc_hooks_has_commands(hooks, LC_HOOK_COMPACTION));
+
+	output = lc_hooks_run(hooks, LC_HOOK_COMPACTION,
+	                      "matrix", "!room:example.com",
+	                      "@user:example.com", "sess-key",
+	                      "Context compacted: 150000 -> 80000 tokens",
+	                      "150000", "80000");
+	g_assert_nonnull(output);
+	g_assert_true(g_str_has_prefix(output, "compaction:150000:80000"));
+}
+
+/**
+ * test_hooks_compaction_no_tokens:
+ *
+ * Verifies that compaction hook works when token strings are NULL
+ * (for other hook points that don't use them).
+ */
+static void
+test_hooks_compaction_no_tokens(void)
+{
+	g_autoptr(LcHooks) hooks = NULL;
+	g_autofree gchar *output = NULL;
+	const gchar *cmds[] = { "echo $LC_HOOK_POINT", NULL };
+
+	hooks = lc_hooks_new();
+	lc_hooks_set_commands(hooks, LC_HOOK_COMPACTION, (GStrv)cmds);
+
+	output = lc_hooks_run(hooks, LC_HOOK_COMPACTION,
+	                      NULL, NULL, NULL, NULL, NULL,
+	                      NULL, NULL);
+	g_assert_nonnull(output);
+	g_assert_true(g_str_has_prefix(output, "compaction"));
 }
 
 /* ========================================================================= */
@@ -299,6 +358,10 @@ main(int argc, char *argv[])
 	g_test_add_func("/hooks/run-failing-command",
 	                test_hooks_run_failing_command);
 	g_test_add_func("/hooks/all-points", test_hooks_all_points);
+	g_test_add_func("/hooks/compaction-point",
+	                test_hooks_compaction_point);
+	g_test_add_func("/hooks/compaction-no-tokens",
+	                test_hooks_compaction_no_tokens);
 
 	return g_test_run();
 }

@@ -12,7 +12,7 @@
 #include <string.h>
 
 /* Number of hook points in the LcHookPoint enum */
-#define LC_HOOK_POINT_COUNT (5)
+#define LC_HOOK_POINT_COUNT (6)
 
 /**
  * _LcHooks:
@@ -64,6 +64,7 @@ hook_point_name(LcHookPoint point)
 	case LC_HOOK_POST_RECEIVE:  return "post_receive";
 	case LC_HOOK_PRE_PROMPT:    return "pre_prompt";
 	case LC_HOOK_POST_PROMPT:   return "post_prompt";
+	case LC_HOOK_COMPACTION:    return "compaction";
 	default:                    return "unknown";
 	}
 }
@@ -210,6 +211,10 @@ lc_hooks_has_commands(
  * @sender_id: (nullable): LC_HOOK_SENDER env var value
  * @session_key: (nullable): LC_HOOK_SESSION env var value
  * @body: (nullable): LC_HOOK_BODY env var value
+ * @prev_tokens_str: (nullable): LC_HOOK_PREV_TOKENS env var value.
+ *   Only meaningful for %LC_HOOK_COMPACTION.
+ * @curr_tokens_str: (nullable): LC_HOOK_CURR_TOKENS env var value.
+ *   Only meaningful for %LC_HOOK_COMPACTION.
  *
  * Executes all commands registered for @point sequentially via
  * /bin/sh -c, passing context as LC_HOOK_* environment variables.
@@ -227,7 +232,9 @@ lc_hooks_run(
     const gchar   *room_id,
     const gchar   *sender_id,
     const gchar   *session_key,
-    const gchar   *body
+    const gchar   *body,
+    const gchar   *prev_tokens_str,
+    const gchar   *curr_tokens_str
 ){
 	GStrv    cmds;
 	gchar  **cmd;
@@ -282,6 +289,16 @@ lc_hooks_run(
 		if (body != NULL)
 			g_ptr_array_add(env_builder,
 			    g_strdup_printf("LC_HOOK_BODY=%s", body));
+
+		if (prev_tokens_str != NULL)
+			g_ptr_array_add(env_builder,
+			    g_strdup_printf("LC_HOOK_PREV_TOKENS=%s",
+			                   prev_tokens_str));
+
+		if (curr_tokens_str != NULL)
+			g_ptr_array_add(env_builder,
+			    g_strdup_printf("LC_HOOK_CURR_TOKENS=%s",
+			                   curr_tokens_str));
 
 		g_ptr_array_add(env_builder, NULL);  /* NULL-terminate */
 

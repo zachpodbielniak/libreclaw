@@ -602,6 +602,12 @@ lc_config_get_hooks(LcConfig *self)
         g_strfreev(cmds);
     }
 
+    cmds = parse_hooks_sequence(hooks_map, "compaction");
+    if (cmds != NULL) {
+        lc_hooks_set_commands(self->hooks, LC_HOOK_COMPACTION, cmds);
+        g_strfreev(cmds);
+    }
+
     return self->hooks;
 }
 
