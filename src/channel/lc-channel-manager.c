@@ -296,8 +296,10 @@ lc_channel_manager_register(
     g_return_val_if_fail(id != NULL, FALSE);
 
     /* Reject duplicates */
-    if (g_hash_table_contains(self->channels, id))
+    if (g_hash_table_contains(self->channels, id)) {
+        g_warning("Channel '%s' already registered, rejecting duplicate", id);
         return FALSE;
+    }
 
     /* Insert channel into the registry (takes ownership of ref) */
     g_hash_table_insert(self->channels,
@@ -312,6 +314,9 @@ lc_channel_manager_register(
     g_hash_table_insert(self->handler_ids,
                         g_strdup(id),
                         GSIZE_TO_POINTER((gsize)handler_id));
+
+    g_info("Channel registered: '%s' (%s)",
+           id, lc_channel_get_display_name(channel));
 
     g_signal_emit(self, signals[SIGNAL_CHANNEL_REGISTERED], 0, channel);
 
@@ -351,6 +356,7 @@ lc_channel_manager_unregister(
         g_hash_table_remove(self->handler_ids, id);
     }
 
+    g_info("Channel unregistered: '%s'", id);
     g_hash_table_remove(self->channels, id);
 
     return TRUE;
@@ -430,6 +436,8 @@ lc_channel_manager_connect_all_async(
         g_task_return_boolean(task, TRUE);
         return;
     }
+
+    g_info("Connecting %u channel(s)...", count);
 
     bulk_data = bulk_op_data_new(task, count);
 

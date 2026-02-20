@@ -230,6 +230,8 @@ lc_config_load_from_path(
     mapping = yaml_node_get_mapping(root_node);
     self->root = yaml_mapping_ref(mapping);
 
+    g_info("Configuration loaded from '%s'", path);
+
     return TRUE;
 }
 

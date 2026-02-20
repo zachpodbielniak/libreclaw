@@ -140,6 +140,8 @@ lc_agent_context_load_identity(
         /* append a section header and the file contents */
         g_string_append_printf(prompt, "# %s\n\n%s\n\n", files[i], contents);
         files_loaded++;
+
+        g_info("Loaded identity file: '%s' (%zu bytes)", files[i], length);
     }
 
     if (files_loaded == 0) {
@@ -151,6 +153,10 @@ lc_agent_context_load_identity(
     }
 
     self->system_prompt = g_string_free(prompt, FALSE);
+
+    g_info("Agent identity assembled: %u file(s), %zu bytes total",
+           files_loaded, strlen(self->system_prompt));
+
     return TRUE;
 }
 

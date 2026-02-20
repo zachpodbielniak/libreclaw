@@ -54,7 +54,12 @@ test_channel_manager_duplicate(void)
     local2 = lc_local_channel_new();
 
     g_assert_true(lc_channel_manager_register(mgr, LC_CHANNEL(local1)));
+
+    /* duplicate registration emits a warning */
+    g_test_expect_message(G_LOG_DOMAIN, G_LOG_LEVEL_WARNING,
+                          "*already registered*");
     g_assert_false(lc_channel_manager_register(mgr, LC_CHANNEL(local2)));
+    g_test_assert_expected_messages();
 
     g_object_unref(local1);
     g_object_unref(local2);

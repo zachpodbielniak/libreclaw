@@ -111,8 +111,10 @@ test_agent_context_load_missing_files(void)
         const gchar *files[] = { "NONEXISTENT.md", "ALSO_MISSING.md", NULL };
 
         /* expect two g_warning calls for missing files */
-        g_test_expect_message(NULL, G_LOG_LEVEL_WARNING, "*NONEXISTENT.md*");
-        g_test_expect_message(NULL, G_LOG_LEVEL_WARNING, "*ALSO_MISSING.md*");
+        g_test_expect_message(G_LOG_DOMAIN, G_LOG_LEVEL_WARNING,
+                              "*NONEXISTENT.md*");
+        g_test_expect_message(G_LOG_DOMAIN, G_LOG_LEVEL_WARNING,
+                              "*ALSO_MISSING.md*");
 
         ret = lc_agent_context_load_identity(ctx, files, &error);
 

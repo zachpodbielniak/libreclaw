@@ -120,6 +120,7 @@ on_line_read(
 
     /* NULL means EOF -- the input stream has been closed */
     if (line == NULL) {
+        g_info("Local channel: EOF on stdin, disconnecting");
         self->connected = FALSE;
         g_signal_emit_by_name(LC_CHANNEL(self), "connection-changed", FALSE);
         return;
@@ -223,6 +224,8 @@ lc_local_channel_connect_async(
     self->connected = TRUE;
     g_signal_emit_by_name(LC_CHANNEL(self), "connection-changed", TRUE);
 
+    g_info("Local channel connected (stdin/stdout)");
+
     g_task_return_boolean(task, TRUE);
 
     /* Write initial prompt, then start the read loop */
@@ -272,6 +275,8 @@ lc_local_channel_disconnect_async(
 
     self->connected = FALSE;
     g_signal_emit_by_name(LC_CHANNEL(self), "connection-changed", FALSE);
+
+    g_info("Local channel disconnected");
 
     g_task_return_boolean(task, TRUE);
 }

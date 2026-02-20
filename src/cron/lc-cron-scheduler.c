@@ -171,6 +171,9 @@ start_timer_for_job(
     g_hash_table_insert(self->timer_ids,
                         g_strdup(name),
                         GUINT_TO_POINTER(source_id));
+
+    g_debug("Cron timer started for '%s' (every %us, source_id=%u)",
+            name, lc_cron_job_get_interval_seconds(job), source_id);
 }
 
 /**
@@ -290,6 +293,13 @@ lc_cron_scheduler_add_job(
     copy = lc_cron_job_copy(job);
     g_ptr_array_add(self->jobs, copy);
 
+    g_info("Cron job added: '%s' (every %us, %s)%s",
+           lc_cron_job_get_name(copy),
+           lc_cron_job_get_interval_seconds(copy),
+           lc_cron_job_get_payload_kind(copy) == LC_CRON_PAYLOAD_AI_PROMPT
+               ? "ai_prompt" : "shell_command",
+           lc_cron_job_get_enabled(copy) ? "" : " [disabled]");
+
     if (self->running && lc_cron_job_get_enabled(copy))
         start_timer_for_job(self, copy);
 }
@@ -319,6 +329,7 @@ lc_cron_scheduler_remove_job(
         LcCronJob *job = (LcCronJob *)g_ptr_array_index(self->jobs, i);
         if (g_str_equal(lc_cron_job_get_name(job), name)) {
             g_ptr_array_remove_index(self->jobs, i);
+            g_info("Cron job removed: '%s'", name);
             break;
         }
     }
@@ -348,6 +359,8 @@ lc_cron_scheduler_start(LcCronScheduler *self)
         if (lc_cron_job_get_enabled(job))
             start_timer_for_job(self, job);
     }
+
+    g_info("Cron scheduler started (%u job(s) registered)", self->jobs->len);
 }
 
 /**
@@ -378,6 +391,8 @@ lc_cron_scheduler_stop(LcCronScheduler *self)
         g_source_remove(source_id);
     }
     g_hash_table_remove_all(self->timer_ids);
+
+    g_info("Cron scheduler stopped");
 }
 
 /**

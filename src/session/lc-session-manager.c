@@ -211,6 +211,11 @@ lc_session_manager_get_or_create(
                         g_strdup(session_key),
                         session);
 
+    g_info("Session created: '%s' (%u/%d active)",
+           session_key,
+           g_hash_table_size(self->sessions),
+           self->max_sessions);
+
     return session;
 }
 
@@ -250,7 +255,10 @@ lc_session_manager_remove(
     g_return_if_fail(LC_IS_SESSION_MANAGER(self));
     g_return_if_fail(session_key != NULL);
 
-    g_hash_table_remove(self->sessions, session_key);
+    if (g_hash_table_remove(self->sessions, session_key)) {
+        g_info("Session removed: '%s' (%u remaining)",
+               session_key, g_hash_table_size(self->sessions));
+    }
 }
 
 /**
@@ -275,7 +283,7 @@ lc_session_manager_reap_expired(LcSessionManager *self)
         LcSession *session = LC_SESSION(value);
 
         if (lc_session_is_expired(session, self->timeout_minutes)) {
-            g_debug("Reaping expired session: %s", (const gchar *)key);
+            g_info("Reaping expired session: '%s'", (const gchar *)key);
             g_hash_table_iter_remove(&iter);
         }
     }
@@ -444,8 +452,8 @@ lc_session_manager_save_sessions(
     g_object_unref(doc);
 
     if (ret)
-        g_debug("Saved %u session(s) to %s",
-                g_hash_table_size(self->sessions), filepath);
+        g_info("Persisted %u session(s) to %s",
+               g_hash_table_size(self->sessions), filepath);
 
     return ret;
 }
@@ -531,7 +539,7 @@ lc_session_manager_load_sessions(
 
     g_object_unref(parser);
 
-    g_debug("Loaded %u session(s) from %s", count, filepath);
+    g_info("Restored %u session(s) from %s", count, filepath);
 
     return TRUE;
 }

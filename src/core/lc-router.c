@@ -107,11 +107,17 @@ lc_router_resolve_session_key(
 
     /* DMs always fall back to per-sender regardless of mode */
     if (room_id == NULL) {
+        g_autofree gchar *key = NULL;
+
         if (thread_id != NULL) {
-            return g_strdup_printf("%s:dm:%s:%s",
-                                   channel_id, sender_id, thread_id);
+            key = g_strdup_printf("%s:dm:%s:%s",
+                                  channel_id, sender_id, thread_id);
+        } else {
+            key = g_strdup_printf("%s:dm:%s", channel_id, sender_id);
         }
-        return g_strdup_printf("%s:dm:%s", channel_id, sender_id);
+
+        g_debug("Router: DM -> session key '%s'", key);
+        return g_steal_pointer(&key);
     }
 
     room_part = room_id;
@@ -121,20 +127,33 @@ lc_router_resolve_session_key(
      * share one AI session.
      */
     if (self->mode == LC_ROUTING_MODE_ROOM) {
+        g_autofree gchar *key = NULL;
+
         if (thread_id != NULL) {
-            return g_strdup_printf("%s:%s:%s",
-                                   channel_id, room_part, thread_id);
+            key = g_strdup_printf("%s:%s:%s",
+                                  channel_id, room_part, thread_id);
+        } else {
+            key = g_strdup_printf("%s:%s", channel_id, room_part);
         }
-        return g_strdup_printf("%s:%s", channel_id, room_part);
+
+        g_debug("Router: room mode -> session key '%s'", key);
+        return g_steal_pointer(&key);
     }
 
     /* sender_room mode (default): include sender in the key */
-    if (thread_id != NULL) {
-        return g_strdup_printf("%s:%s:%s:%s",
-                               channel_id, room_part,
-                               sender_id, thread_id);
-    }
+    {
+        g_autofree gchar *key = NULL;
 
-    return g_strdup_printf("%s:%s:%s",
-                           channel_id, room_part, sender_id);
+        if (thread_id != NULL) {
+            key = g_strdup_printf("%s:%s:%s:%s",
+                                  channel_id, room_part,
+                                  sender_id, thread_id);
+        } else {
+            key = g_strdup_printf("%s:%s:%s",
+                                  channel_id, room_part, sender_id);
+        }
+
+        g_debug("Router: sender_room mode -> session key '%s'", key);
+        return g_steal_pointer(&key);
+    }
 }

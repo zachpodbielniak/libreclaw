@@ -363,6 +363,8 @@ lc_app_run(LcApp *self)
         return 1;
     }
 
+    g_info("Configuration loaded successfully");
+
     /* ---- 2. Create agent context ---- */
     agent_name     = lc_config_get_agent_name(self->config);
     workspace      = lc_config_get_agent_workspace(self->config);
@@ -374,6 +376,9 @@ lc_app_run(LcApp *self)
     }
 
     self->agent_context = lc_agent_context_new(agent_name, workspace);
+
+    g_info("Agent context created: name='%s', workspace='%s'",
+           agent_name, workspace);
 
     if (identity_files != NULL) {
         if (!lc_agent_context_load_identity(self->agent_context,
@@ -399,6 +404,9 @@ lc_app_run(LcApp *self)
         workspace
     );
 
+    g_info("Session manager created: model='%s', max=%d, timeout=%dmin",
+           model, max_sessions, timeout_minutes);
+
     /* Configure lifecycle hooks before loading persisted sessions,
      * so that restored sessions receive hooks via get_or_create. */
     {
@@ -417,6 +425,7 @@ lc_app_run(LcApp *self)
 
         persist_dir = lc_config_get_session_persist_dir(self->config);
         if (persist_dir != NULL) {
+            g_info("Session persistence enabled: dir='%s'", persist_dir);
             lc_session_manager_set_persist_dir(self->session_manager,
                                                persist_dir);
 
@@ -435,7 +444,15 @@ lc_app_run(LcApp *self)
     self->channel_manager = lc_channel_manager_new();
 
     /* ---- 5. Create router ---- */
-    self->router = lc_router_new(lc_config_get_routing_mode(self->config));
+    {
+        LcRoutingMode rmode;
+
+        rmode = lc_config_get_routing_mode(self->config);
+        self->router = lc_router_new(rmode);
+
+        g_info("Router created: mode='%s'",
+               rmode == LC_ROUTING_MODE_ROOM ? "room" : "sender_room");
+    }
 
     /* ---- 6. Set up channels based on config ---- */
 
@@ -639,16 +656,21 @@ lc_app_quit(LcApp *self)
 
     g_info("Shutdown requested");
 
-    if (self->plugin_manager != NULL)
+    if (self->plugin_manager != NULL) {
+        g_info("Deactivating plugins...");
         lc_plugin_manager_deactivate_all(self->plugin_manager);
+    }
 
     if (self->heartbeat_timer_id != 0) {
+        g_info("Stopping heartbeat timer");
         g_source_remove(self->heartbeat_timer_id);
         self->heartbeat_timer_id = 0;
     }
 
-    if (self->cron_scheduler != NULL)
+    if (self->cron_scheduler != NULL) {
+        g_info("Stopping cron scheduler...");
         lc_cron_scheduler_stop(self->cron_scheduler);
+    }
 
     if (self->main_loop != NULL && g_main_loop_is_running(self->main_loop))
         g_main_loop_quit(self->main_loop);
@@ -670,6 +692,8 @@ static gboolean
 on_signal_quit(gpointer user_data)
 {
     LcApp *self = LC_APP(user_data);
+
+    g_info("Received termination signal, initiating shutdown");
     lc_app_quit(self);
     return G_SOURCE_REMOVE;
 }
@@ -898,6 +922,11 @@ on_message_received(
     /* ---- 4. Resolve session key ---- */
     session_key = lc_router_resolve_session_key(self->router, filtered_msg);
 
+    g_info("Message from '%s' on channel '%s' -> session '%s'",
+           lc_inbound_message_get_sender_name(filtered_msg),
+           lc_inbound_message_get_channel_id(filtered_msg),
+           session_key);
+
     session = lc_session_manager_get_or_create(self->session_manager,
                                                session_key);
     if (session == NULL) {
@@ -1022,6 +1051,10 @@ on_process_message_finish(
             );
         }
     }
+
+    g_info("Sending response to channel '%s' (%zu bytes)",
+           data->channel_id,
+           strlen(lc_outbound_message_get_body(outbound)));
 
     lc_channel_send_message_async(channel, outbound, NULL, NULL, NULL);
 

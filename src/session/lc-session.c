@@ -522,6 +522,9 @@ process_message_thread_func(
     user_msg = ai_message_new_user(final_body);
     messages = g_list_append(NULL, user_msg);
 
+    g_info("Session '%s': sending to AI (prompt=%zu bytes)",
+           self->session_key, strlen(final_body));
+
     /* Perform the synchronous chat call */
     response = ai_cli_client_chat_sync(
         AI_CLI_CLIENT(self->ai_client),
@@ -561,6 +564,9 @@ process_message_thread_func(
     g_list_free(messages);
 
     if (response == NULL) {
+        g_warning("Session '%s': AI call failed: %s",
+                  self->session_key,
+                  error ? error->message : "unknown error");
         self->state = LC_SESSION_STATE_ERROR;
         g_task_return_error(task, error);
         return;
@@ -579,6 +585,9 @@ process_message_thread_func(
 
     /* Strip leading/trailing whitespace from AI response */
     g_strstrip(response_text);
+
+    g_info("Session '%s': AI response received (%zu bytes)",
+           self->session_key, strlen(response_text));
 
     /*
      * Check if the ai-glib client detected a context compaction
@@ -725,6 +734,10 @@ drain_next_message(LcSession *self)
     self->processing = TRUE;
     self->state      = LC_SESSION_STATE_PROCESSING;
 
+    g_info("Session '%s': processing message (remaining in queue: %u)",
+           self->session_key,
+           g_queue_get_length(self->message_queue));
+
     task = g_task_new(self, qm->cancellable,
                       on_internal_process_finish, qm);
 
@@ -766,6 +779,11 @@ lc_session_process_message_async(
     /* Enqueue the message */
     qm = queued_message_new(msg, cancellable, cb, data);
     g_queue_push_tail(self->message_queue, qm);
+
+    g_info("Session '%s': message queued from '%s' (queue depth: %u)",
+           self->session_key,
+           lc_inbound_message_get_sender_id(msg),
+           g_queue_get_length(self->message_queue));
 
     /* Try to drain immediately (no-op if already processing) */
     drain_next_message(self);
