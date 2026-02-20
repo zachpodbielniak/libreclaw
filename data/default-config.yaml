@@ -27,12 +27,6 @@ channels:
       - "!<id>:matrix.example.com"
     require_mention: true
 
-    # allow_bang_passthrough: false
-    # When false (default), messages starting with '!' that don't
-    # match a known command are silently dropped instead of being
-    # forwarded to the AI. Set to true to allow unrecognized bang
-    # commands through to the AI session.
-
     # useful for DMs
     allowed_without_mention:
       - "!<id>:matrix.example.com"
@@ -129,8 +123,7 @@ session:
 #
 # Bang passthrough: Messages starting with '!' that don't match
 # any command or plugin are blocked by default. To allow them
-# through to the AI, set allow_bang_passthrough: true on the
-# channel (see channels section).
+# through to the AI, list the room IDs in allow_bang_passthrough.
 
 # commands:
 #   - name: "healthcheck"
@@ -145,6 +138,10 @@ session:
 #     description: "Ask AI for a system status report"
 #     payload_kind: "ai_prompt"
 #     prompt: "Give a brief status update on all running services and any recent errors"
+
+# allow_bang_passthrough:
+#   - "!roomid:matrix.example.com"
+#   - "!dmroom:matrix.example.com"
 
 cron:
   - name: "vimban-check"

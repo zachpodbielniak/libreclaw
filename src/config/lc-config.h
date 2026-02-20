@@ -330,6 +330,21 @@ lc_config_get_cron_jobs(LcConfig *self);
 GPtrArray *
 lc_config_get_commands(LcConfig *self);
 
+/* ---- Bang passthrough rooms ---- */
+
+/**
+ * lc_config_get_bang_passthrough_rooms:
+ * @self: an #LcConfig
+ *
+ * Returns the list of room IDs for which unrecognized !-prefixed
+ * messages are forwarded to the AI instead of being dropped.
+ *
+ * Returns: (transfer none) (nullable): a %NULL-terminated string
+ *   array of room IDs, or %NULL if not configured
+ */
+GStrv
+lc_config_get_bang_passthrough_rooms(LcConfig *self);
+
 /* ---- Heartbeat section ---- */
 
 /**

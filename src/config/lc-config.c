@@ -33,6 +33,10 @@ struct _LcConfig {
     /* command definitions */
     GPtrArray   *commands;
 
+    /* bang passthrough rooms (cached GStrv) */
+    GStrv        bang_passthrough_rooms;
+    gboolean     bang_passthrough_parsed;
+
     /* per-channel caches: channel_id -> GStrv */
     GHashTable  *channel_string_list_cache;
 
@@ -109,6 +113,7 @@ lc_config_dispose(GObject *object)
     g_clear_pointer(&self->hooks, lc_hooks_free);
     g_clear_pointer(&self->cron_jobs, g_ptr_array_unref);
     g_clear_pointer(&self->commands, g_ptr_array_unref);
+    g_clear_pointer(&self->bang_passthrough_rooms, g_strfreev);
     g_clear_pointer(&self->channel_string_list_cache, g_hash_table_unref);
     g_clear_pointer(&self->plugins_dirs, g_strfreev);
     g_clear_pointer(&self->heartbeat_file, g_free);
@@ -138,6 +143,8 @@ lc_config_init(LcConfig *self)
     self->hooks                   = NULL;
     self->cron_jobs               = NULL;
     self->commands                = NULL;
+    self->bang_passthrough_rooms  = NULL;
+    self->bang_passthrough_parsed = FALSE;
     self->channel_string_list_cache = g_hash_table_new_full(
         g_str_hash, g_str_equal, g_free, (GDestroyNotify)g_strfreev
     );
@@ -203,6 +210,8 @@ lc_config_load_from_path(
     g_clear_pointer(&self->hooks, lc_hooks_free);
     g_clear_pointer(&self->cron_jobs, g_ptr_array_unref);
     g_clear_pointer(&self->commands, g_ptr_array_unref);
+    g_clear_pointer(&self->bang_passthrough_rooms, g_strfreev);
+    self->bang_passthrough_parsed = FALSE;
     g_clear_pointer(&self->plugins_dirs, g_strfreev);
     g_clear_pointer(&self->heartbeat_file, g_free);
     g_clear_pointer(&self->heartbeat_prompt, g_free);
@@ -1339,6 +1348,57 @@ lc_config_get_commands(LcConfig *self)
     }
 
     return self->commands;
+}
+
+/* ---- Bang passthrough rooms ---- */
+
+/**
+ * lc_config_get_bang_passthrough_rooms:
+ * @self: an #LcConfig
+ *
+ * Returns the list of room IDs for which unrecognized `!`-prefixed
+ * messages are forwarded to the AI instead of being dropped.
+ * Reads from the top-level `allow_bang_passthrough` YAML sequence.
+ * The result is cached internally.
+ *
+ * Returns: (transfer none) (nullable): a %NULL-terminated string
+ *   array of room IDs, or %NULL if not configured
+ */
+GStrv
+lc_config_get_bang_passthrough_rooms(LcConfig *self)
+{
+    YamlSequence *seq;
+    guint         len;
+    guint         i;
+
+    g_return_val_if_fail(LC_IS_CONFIG(self), NULL);
+
+    if (self->bang_passthrough_parsed)
+        return self->bang_passthrough_rooms;
+
+    self->bang_passthrough_parsed = TRUE;
+
+    seq = yaml_mapping_get_sequence_member(self->root,
+                                           "allow_bang_passthrough");
+    if (seq == NULL)
+        return NULL;
+
+    len = yaml_sequence_get_length(seq);
+    if (len == 0)
+        return NULL;
+
+    self->bang_passthrough_rooms = g_new0(gchar *, len + 1);
+
+    for (i = 0; i < len; i++) {
+        YamlNode    *node;
+        const gchar *val;
+
+        node = yaml_sequence_get_element(seq, i);
+        val  = yaml_node_get_string(node);
+        self->bang_passthrough_rooms[i] = g_strdup(val);
+    }
+
+    return self->bang_passthrough_rooms;
 }
 
 /* ---- Heartbeat section ---- */

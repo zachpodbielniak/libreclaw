@@ -1033,19 +1033,29 @@ on_message_received(
                 g_string_append(help, "  !help -- Show this help message\n");
 
                 {
-                    gboolean passthrough;
-                    passthrough = lc_config_get_channel_boolean(
-                        self->config, channel_id,
-                        "allow_bang_passthrough", FALSE);
+                    GStrv    pt_rooms;
+                    gboolean passthrough = FALSE;
+
+                    pt_rooms = lc_config_get_bang_passthrough_rooms(
+                        self->config);
+                    if (pt_rooms != NULL && room_id != NULL) {
+                        guint ri;
+                        for (ri = 0; pt_rooms[ri] != NULL; ri++) {
+                            if (g_strcmp0(pt_rooms[ri], room_id) == 0) {
+                                passthrough = TRUE;
+                                break;
+                            }
+                        }
+                    }
                     if (passthrough) {
                         g_string_append(
                             help,
-                            "\nBang passthrough is ENABLED for this channel. "
+                            "\nBang passthrough is ENABLED for this room. "
                             "Unrecognized !commands are forwarded to the AI.");
                     } else {
                         g_string_append(
                             help,
-                            "\nBang passthrough is DISABLED for this channel. "
+                            "\nBang passthrough is DISABLED for this room. "
                             "Only recognized commands are accepted.");
                     }
                 }
@@ -1169,23 +1179,34 @@ on_message_received(
 
             /* ---- Bang passthrough gate ---- */
             {
-                gboolean passthrough;
+                GStrv    pt_rooms;
+                gboolean passthrough = FALSE;
 
-                passthrough = lc_config_get_channel_boolean(
-                    self->config, channel_id,
-                    "allow_bang_passthrough", FALSE);
+                pt_rooms = lc_config_get_bang_passthrough_rooms(
+                    self->config);
+                if (pt_rooms != NULL && room_id != NULL) {
+                    guint ri;
+                    for (ri = 0; pt_rooms[ri] != NULL; ri++) {
+                        if (g_strcmp0(pt_rooms[ri], room_id) == 0) {
+                            passthrough = TRUE;
+                            break;
+                        }
+                    }
+                }
 
                 if (!passthrough) {
-                    g_info("Bang passthrough disabled for channel '%s', "
+                    g_info("Bang passthrough disabled for room '%s', "
                            "dropping '!%.*s'",
-                           channel_id, (int)cmd_word_len, cmd_word);
+                           room_id ? room_id : channel_id,
+                           (int)cmd_word_len, cmd_word);
                     lc_inbound_message_free(filtered_msg);
                     return;
                 }
 
                 /* passthrough enabled -- fall through to AI */
-                g_debug("Bang passthrough enabled, forwarding '!%.*s' to AI",
-                        (int)cmd_word_len, cmd_word);
+                g_debug("Bang passthrough enabled for room '%s', "
+                        "forwarding '!%.*s' to AI",
+                        room_id, (int)cmd_word_len, cmd_word);
             }
         }
     }
