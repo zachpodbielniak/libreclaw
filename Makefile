@@ -118,9 +118,11 @@ $(LIB_STATIC): $(LIB_OBJECTS) | $(OUTDIR)
 .PHONY: binary
 binary: $(BIN_TARGET)
 
-$(BIN_TARGET): clients/cli/main.c $(LIB_STATIC) | $(OUTDIR)
+CLI_SOURCES = clients/cli/main.c clients/cli/lc-hatch.c
+
+$(BIN_TARGET): $(CLI_SOURCES) $(LIB_STATIC) | $(OUTDIR)
 	@echo "Building CLI binary..."
-	$(CC) $(CFLAGS) -I$(SRCDIR) $< -o $@ $(LIB_STATIC) $(LDFLAGS)
+	$(CC) $(CFLAGS) -I$(SRCDIR) $(CLI_SOURCES) -o $@ $(LIB_STATIC) $(LDFLAGS)
 
 # Ensure lc-version.h and deps exist before compiling
 $(LIB_OBJECTS): $(OUTDIR)/lc-version.h $(AI_GLIB_STATIC) $(YAML_GLIB_STATIC)

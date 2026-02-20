@@ -8,6 +8,7 @@
  */
 
 #include "libreclaw.h"
+#include "lc-hatch.h"
 #include <stdlib.h>
 
 /* ── CLI option variables ─────────────────────────────────── */
@@ -313,9 +314,21 @@ main(
     g_autoptr(LcApp) app = NULL;
     gint ret;
 
+    /*
+     * Subcommand dispatch -- check for a subcommand as the first
+     * positional argument BEFORE GOptionContext parsing.  Each
+     * subcommand maintains its own independent GOptionContext.
+     */
+    if (argc >= 2 && g_str_equal(argv[1], "hatch"))
+        return lc_hatch_run(argc - 1, argv + 1);
+
     context = g_option_context_new("- LibreClaw AI agent gateway");
     g_option_context_add_main_entries(context, entries, NULL);
     g_option_context_set_description(context,
+        "Subcommands:\n"
+        "  libreclaw hatch [-c config.yaml]    Scaffold a new agent workspace\n"
+        "  libreclaw hatch --help              Show hatch-specific options\n"
+        "\n"
         "Examples:\n"
         "  libreclaw -c config.yaml           Start with config file\n"
         "  libreclaw -c config.yaml --version  Show version\n"
