@@ -549,6 +549,39 @@ process_timeline_events(
         if (body == NULL)
             continue;
 
+        /* Skip messages whose body is empty or contains only
+         * whitespace / zero-width characters (U+200B..U+200F,
+         * U+FEFF, U+2060, etc.).  This prevents infinite loops
+         * when two bots echo empty replies with m.mentions. */
+        {
+            const gchar *p = body;
+            gboolean     has_visible = FALSE;
+
+            while (*p != '\0') {
+                gunichar ch = g_utf8_get_char(p);
+
+                if (!g_unichar_isspace(ch) &&
+                    ch != 0x200B &&  /* zero-width space */
+                    ch != 0x200C &&  /* zero-width non-joiner */
+                    ch != 0x200D &&  /* zero-width joiner */
+                    ch != 0x200E &&  /* left-to-right mark */
+                    ch != 0x200F &&  /* right-to-left mark */
+                    ch != 0x2060 &&  /* word joiner */
+                    ch != 0xFEFF)    /* BOM / zero-width no-break space */
+                {
+                    has_visible = TRUE;
+                    break;
+                }
+                p = g_utf8_next_char(p);
+            }
+
+            if (!has_visible) {
+                g_debug("matrix-channel: dropped empty/invisible msg from %s\n",
+                        sender);
+                continue;
+            }
+        }
+
         g_debug("matrix-channel: candidate msg from %s: \"%s\"\n", sender, body);
 
         /*
