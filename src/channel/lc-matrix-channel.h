@@ -111,4 +111,22 @@ lc_matrix_channel_get_homeserver(LcMatrixChannel *self);
 const gchar *
 lc_matrix_channel_get_user_id(LcMatrixChannel *self);
 
+/**
+ * lc_matrix_channel_resolve_mentions:
+ * @self: an #LcMatrixChannel
+ * @body: the message body to scan for @name mentions
+ *
+ * Scans @body for @display_name patterns and resolves them to Matrix
+ * user IDs using the channel's persistent display name cache. Matching
+ * is case-insensitive with word-boundary enforcement.
+ *
+ * Returns: (transfer full) (element-type utf8): a #GPtrArray of
+ *   matched Matrix user ID strings. May be empty but never %NULL.
+ */
+GPtrArray *
+lc_matrix_channel_resolve_mentions(
+    LcMatrixChannel *self,
+    const gchar     *body
+);
+
 G_END_DECLS

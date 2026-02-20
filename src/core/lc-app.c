@@ -967,6 +967,24 @@ on_process_message_finish(
         goto out;
     }
 
+    /* Resolve @name mentions in the response body for Matrix channels */
+    if (LC_IS_MATRIX_CHANNEL(channel)) {
+        g_autoptr(GPtrArray) user_ids = NULL;
+        guint mi;
+
+        user_ids = lc_matrix_channel_resolve_mentions(
+            LC_MATRIX_CHANNEL(channel),
+            lc_outbound_message_get_body(outbound)
+        );
+
+        for (mi = 0; mi < user_ids->len; mi++) {
+            lc_outbound_message_add_mention(
+                outbound,
+                (const gchar *)g_ptr_array_index(user_ids, mi)
+            );
+        }
+    }
+
     lc_channel_send_message_async(channel, outbound, NULL, NULL, NULL);
 
 out:

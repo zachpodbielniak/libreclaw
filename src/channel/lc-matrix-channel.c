@@ -1449,3 +1449,67 @@ lc_matrix_channel_get_user_id(LcMatrixChannel *self)
     g_return_val_if_fail(LC_IS_MATRIX_CHANNEL(self), NULL);
     return self->user_id;
 }
+
+/**
+ * lc_matrix_channel_resolve_mentions:
+ * @self: an #LcMatrixChannel
+ * @body: the message body to scan for @name mentions
+ *
+ * Scans @body for @display_name patterns and resolves them to Matrix
+ * user IDs using the channel's persistent display name cache. Matching
+ * is case-insensitive and requires a word boundary (non-alphanumeric
+ * character or end-of-string) after the display name.
+ *
+ * Returns: (transfer full) (element-type utf8): a #GPtrArray of
+ *   matched Matrix user ID strings. May be empty but never %NULL.
+ */
+GPtrArray *
+lc_matrix_channel_resolve_mentions(
+    LcMatrixChannel *self,
+    const gchar     *body
+){
+    GPtrArray       *result;
+    GHashTableIter   iter;
+    gpointer         key;
+    gpointer         value;
+    g_autofree gchar *lower_body = NULL;
+
+    g_return_val_if_fail(LC_IS_MATRIX_CHANNEL(self), NULL);
+    g_return_val_if_fail(body != NULL, NULL);
+
+    result = g_ptr_array_new_with_free_func(g_free);
+    lower_body = g_utf8_strdown(body, -1);
+
+    g_hash_table_iter_init(&iter, self->display_name_cache);
+
+    while (g_hash_table_iter_next(&iter, &key, &value)) {
+        const gchar      *user_id      = (const gchar *)key;
+        const gchar      *display_name = (const gchar *)value;
+        g_autofree gchar *pattern      = NULL;
+        g_autofree gchar *lower_pat    = NULL;
+        const gchar      *pos;
+        gsize             pat_len;
+
+        if (display_name == NULL || display_name[0] == '\0')
+            continue;
+
+        /* Build "@display_name" and lowercase it for matching */
+        pattern   = g_strdup_printf("@%s", display_name);
+        lower_pat = g_utf8_strdown(pattern, -1);
+        pat_len   = strlen(lower_pat);
+
+        /* Scan for the pattern with word-boundary check */
+        pos = lower_body;
+        while ((pos = strstr(pos, lower_pat)) != NULL) {
+            gchar next_ch = pos[pat_len];
+
+            if (next_ch == '\0' || !g_ascii_isalnum(next_ch)) {
+                g_ptr_array_add(result, g_strdup(user_id));
+                break;
+            }
+            pos++;
+        }
+    }
+
+    return result;
+}

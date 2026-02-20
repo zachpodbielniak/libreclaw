@@ -433,24 +433,42 @@ process_message_thread_func(
         }
 
         /*
-         * Build the final message body. If a sender display name is
-         * available (e.g. from Matrix member state), prepend it so
-         * the AI knows who is speaking.
+         * Build the final message body. Prepend sender metadata so
+         * the AI knows who is speaking, which channel, and their
+         * full identifier for mention resolution.
          */
         {
             const gchar *sender_name;
+            const gchar *channel_name;
+            const gchar *sender_id;
+            const gchar *room_id;
 
-            sender_name = lc_inbound_message_get_sender_name(msg);
+            sender_name  = lc_inbound_message_get_sender_name(msg);
+            sender_id    = lc_inbound_message_get_sender_id(msg);
+            channel_name = lc_inbound_message_get_channel_id(msg);
+            room_id      = lc_inbound_message_get_room_id(msg);
 
-            if (pre_output != NULL && sender_name != NULL)
-                final_body = g_strdup_printf(
-                    "%s\n[%s]: %s", pre_output, sender_name, body);
-            else if (pre_output != NULL)
-                final_body = g_strdup_printf("%s\n%s", pre_output, body);
-            else if (sender_name != NULL)
-                final_body = g_strdup_printf("[%s]: %s", sender_name, body);
-            else
-                final_body = g_strdup(body);
+            if (sender_name != NULL) {
+                g_autofree gchar *header = NULL;
+
+                header = g_strdup_printf(
+                    "[name: %s](matrix_id: %s)(channel_name: %s)(channel_id: %s)",
+                    sender_name, sender_id,
+                    channel_name, room_id ? room_id : "");
+
+                if (pre_output != NULL)
+                    final_body = g_strdup_printf(
+                        "%s\n%s: %s", pre_output, header, body);
+                else
+                    final_body = g_strdup_printf(
+                        "%s: %s", header, body);
+            } else {
+                if (pre_output != NULL)
+                    final_body = g_strdup_printf(
+                        "%s\n%s", pre_output, body);
+                else
+                    final_body = g_strdup(body);
+            }
         }
     }
 
@@ -560,6 +578,12 @@ process_message_thread_func(
             response_text,
             html_body,
             lc_inbound_message_get_thread_id(msg)
+        );
+
+        /* Add the original sender as a mention so they get notified */
+        lc_outbound_message_add_mention(
+            outbound,
+            lc_inbound_message_get_sender_id(msg)
         );
     }
 
