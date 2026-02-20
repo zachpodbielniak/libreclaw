@@ -318,6 +318,9 @@ lc_session_new(
     ai_cli_client_set_session_persistence(AI_CLI_CLIENT(client), TRUE);
     ai_claude_code_client_set_skip_permissions(client, TRUE);
 
+    if (workspace != NULL)
+        ai_cli_client_set_working_directory(AI_CLI_CLIENT(client), workspace);
+
     /* Connect to the compaction detection signal */
     self->compaction_handler_id = g_signal_connect(
         client, "context-compacted",
