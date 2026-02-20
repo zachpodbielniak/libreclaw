@@ -23,6 +23,7 @@ struct _LcCommand {
     gchar             *description;  /* nullable human-readable desc */
     LcCronPayloadKind  payload_kind; /* shell_command or ai_prompt */
     gchar             *payload;      /* the command string or AI prompt */
+    GStrv              channels;     /* nullable: restrict to these rooms */
 };
 
 G_DEFINE_BOXED_TYPE(LcCommand, lc_command,
@@ -35,6 +36,8 @@ G_DEFINE_BOXED_TYPE(LcCommand, lc_command,
  * @description: (nullable): a one-line human-readable description
  * @payload_kind: what kind of action the command performs
  * @payload: the shell command or AI prompt string
+ * @channels: (nullable) (array zero-terminated=1): optional list of
+ *   channel/room IDs, or %NULL for all channels
  *
  * Creates a new config-defined command definition. All string
  * parameters are copied internally.
@@ -46,7 +49,8 @@ lc_command_new(
     const gchar       *name,
     const gchar       *description,
     LcCronPayloadKind  payload_kind,
-    const gchar       *payload
+    const gchar       *payload,
+    const gchar *const *channels
 ){
     LcCommand *cmd;
 
@@ -58,6 +62,7 @@ lc_command_new(
     cmd->description  = g_strdup(description);
     cmd->payload_kind = payload_kind;
     cmd->payload      = g_strdup(payload);
+    cmd->channels     = channels ? g_strdupv((gchar **)channels) : NULL;
 
     return cmd;
 }
@@ -78,7 +83,8 @@ lc_command_copy(const LcCommand *cmd)
     return lc_command_new(cmd->name,
                           cmd->description,
                           cmd->payload_kind,
-                          cmd->payload);
+                          cmd->payload,
+                          (const gchar *const *)cmd->channels);
 }
 
 /**
@@ -96,6 +102,7 @@ lc_command_free(LcCommand *cmd)
     g_free(cmd->name);
     g_free(cmd->description);
     g_free(cmd->payload);
+    g_strfreev(cmd->channels);
     g_slice_free(LcCommand, cmd);
 }
 
@@ -158,4 +165,50 @@ lc_command_get_payload(const LcCommand *cmd)
 {
     g_return_val_if_fail(cmd != NULL, NULL);
     return cmd->payload;
+}
+
+/**
+ * lc_command_get_channels:
+ * @cmd: an #LcCommand
+ *
+ * Returns the list of channel/room IDs this command is restricted
+ * to, or %NULL if available everywhere.
+ *
+ * Returns: (transfer none) (nullable): a %NULL-terminated string array
+ */
+GStrv
+lc_command_get_channels(const LcCommand *cmd)
+{
+    g_return_val_if_fail(cmd != NULL, NULL);
+    return cmd->channels;
+}
+
+/**
+ * lc_command_is_available_in:
+ * @cmd: an #LcCommand
+ * @room_id: (nullable): the room ID to check
+ *
+ * Returns %TRUE if the command is available in @room_id.
+ */
+gboolean
+lc_command_is_available_in(const LcCommand *cmd, const gchar *room_id)
+{
+    guint i;
+
+    g_return_val_if_fail(cmd != NULL, FALSE);
+
+    /* no restriction -- available everywhere */
+    if (cmd->channels == NULL)
+        return TRUE;
+
+    /* no room context -- allow */
+    if (room_id == NULL)
+        return TRUE;
+
+    for (i = 0; cmd->channels[i] != NULL; i++) {
+        if (g_strcmp0(cmd->channels[i], room_id) == 0)
+            return TRUE;
+    }
+
+    return FALSE;
 }

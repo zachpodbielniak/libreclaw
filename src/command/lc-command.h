@@ -31,6 +31,8 @@ GType lc_command_get_type(void) G_GNUC_CONST;
  * @description: (nullable): a one-line human-readable description
  * @payload_kind: what kind of action the command performs
  * @payload: the shell command or AI prompt string
+ * @channels: (nullable) (array zero-terminated=1): optional list of
+ *   channel/room IDs this command is available in, or %NULL for all
  *
  * Creates a new config-defined command definition. Commands are
  * dispatched when an inbound message matches "!@name". The @payload
@@ -39,6 +41,9 @@ GType lc_command_get_type(void) G_GNUC_CONST;
  * (stdout sent as the response), for %LC_CRON_PAYLOAD_AI_PROMPT it
  * is sent through an AI session and the AI's response is returned.
  *
+ * If @channels is non-%NULL, the command is only available in the
+ * listed rooms/channels. Otherwise it is available everywhere.
+ *
  * Returns: (transfer full): a new #LcCommand
  */
 LcCommand *
@@ -46,7 +51,8 @@ lc_command_new(
     const gchar       *name,
     const gchar       *description,
     LcCronPayloadKind  payload_kind,
-    const gchar       *payload
+    const gchar       *payload,
+    const gchar *const *channels
 );
 
 /**
@@ -116,6 +122,33 @@ lc_command_get_payload_kind(const LcCommand *cmd);
  */
 const gchar *
 lc_command_get_payload(const LcCommand *cmd);
+
+/**
+ * lc_command_get_channels:
+ * @cmd: an #LcCommand
+ *
+ * Returns the list of channel/room IDs this command is restricted
+ * to, or %NULL if the command is available in all channels.
+ *
+ * Returns: (transfer none) (nullable): a %NULL-terminated string
+ *   array, or %NULL
+ */
+GStrv
+lc_command_get_channels(const LcCommand *cmd);
+
+/**
+ * lc_command_is_available_in:
+ * @cmd: an #LcCommand
+ * @room_id: (nullable): the room ID to check
+ *
+ * Returns %TRUE if the command is available in @room_id. A command
+ * with no channels restriction is available everywhere. If @room_id
+ * is %NULL the command is considered available (no room context).
+ *
+ * Returns: %TRUE if the command should be shown/dispatched
+ */
+gboolean
+lc_command_is_available_in(const LcCommand *cmd, const gchar *room_id);
 
 G_DEFINE_AUTOPTR_CLEANUP_FUNC(LcCommand, lc_command_free)
 

@@ -1343,7 +1343,33 @@ lc_config_get_commands(LcConfig *self)
         if (duplicate)
             continue;
 
-        cmd = lc_command_new(name, description, kind, payload);
+        /* optional channels restriction */
+        {
+            YamlSequence *ch_seq;
+            GStrv         ch_list = NULL;
+
+            ch_seq = yaml_mapping_get_sequence_member(entry, "channels");
+            if (ch_seq != NULL) {
+                guint ch_len;
+                guint ci;
+
+                ch_len  = yaml_sequence_get_length(ch_seq);
+                ch_list = g_new0(gchar *, ch_len + 1);
+
+                for (ci = 0; ci < ch_len; ci++) {
+                    YamlNode    *ch_node;
+                    const gchar *ch_val;
+
+                    ch_node = yaml_sequence_get_element(ch_seq, ci);
+                    ch_val  = yaml_node_get_string(ch_node);
+                    ch_list[ci] = g_strdup(ch_val);
+                }
+            }
+
+            cmd = lc_command_new(name, description, kind, payload,
+                                 (const gchar *const *)ch_list);
+            g_strfreev(ch_list);
+        }
         g_ptr_array_add(self->commands, cmd);
     }
 

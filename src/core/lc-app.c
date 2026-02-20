@@ -988,7 +988,7 @@ on_message_received(
 
                 help = g_string_new("Available commands:\n");
 
-                /* Config-defined commands */
+                /* Config-defined commands (filtered by room) */
                 commands = lc_config_get_commands(self->config);
                 if (commands != NULL) {
                     for (hi = 0; hi < commands->len; hi++) {
@@ -996,6 +996,10 @@ on_message_received(
                         const gchar *desc;
 
                         cmd_def = (LcCommand *)g_ptr_array_index(commands, hi);
+
+                        if (!lc_command_is_available_in(cmd_def, room_id))
+                            continue;
+
                         desc = lc_command_get_description(cmd_def);
                         g_string_append_printf(
                             help, "  !%s -- %s\n",
@@ -1091,7 +1095,8 @@ on_message_received(
                     name_len = strlen(name);
 
                     if (cmd_word_len == name_len &&
-                        strncmp(cmd_word, name, name_len) == 0)
+                        strncmp(cmd_word, name, name_len) == 0 &&
+                        lc_command_is_available_in(cmd_def, room_id))
                     {
                         LcCronPayloadKind  kind;
                         const gchar       *payload;

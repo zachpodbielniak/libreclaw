@@ -120,6 +120,9 @@ session:
 #   payload_kind  - "shell_command" or "ai_prompt"
 #   command       - shell command string (when payload_kind = shell_command)
 #   prompt        - AI prompt string (when payload_kind = ai_prompt)
+#   channels      - (optional) array of room IDs where this command is
+#                   available. Omit to make the command available everywhere.
+#                   !help only shows commands available in the current room.
 #
 # Bang passthrough: Messages starting with '!' that don't match
 # any command or plugin are blocked by default. To allow them
@@ -134,6 +137,8 @@ session:
 #     description: "Show recent service logs"
 #     payload_kind: "shell_command"
 #     command: "journalctl --user -u libreclaw.service --no-pager -n 50"
+#     channels:
+#       - "!dmroom:matrix.example.com"
 #   - name: "status"
 #     description: "Ask AI for a system status report"
 #     payload_kind: "ai_prompt"
