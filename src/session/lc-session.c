@@ -659,11 +659,6 @@ process_message_thread_func(
             lc_inbound_message_get_thread_id(msg)
         );
 
-        /* Add the original sender as a mention so they get notified */
-        lc_outbound_message_add_mention(
-            outbound,
-            lc_inbound_message_get_sender_id(msg)
-        );
     }
 
     /* Update session bookkeeping */
