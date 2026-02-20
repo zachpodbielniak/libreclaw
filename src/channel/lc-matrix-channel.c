@@ -153,8 +153,8 @@ is_mention_exempt(
  * @body: the message body text
  *
  * Checks whether the message body contains a mention of the bot.
- * Looks for the user_id (e.g. "@clawdbot:matrix.notsuspicious.net") or
- * the local part without the leading '@' (e.g. "clawdbot").
+ * Looks for the full user_id (e.g. "@clawdbot:matrix.notsuspicious.net")
+ * or an @-prefixed local part (e.g. "@clawdbot").
  *
  * Returns: %TRUE if the body mentions the bot
  */
@@ -177,13 +177,14 @@ body_contains_mention(
     if (local_part != NULL && local_part[0] == '@')
         local_part++;
 
-    /* Find the colon separator and check just the localpart */
+    /* Find the colon separator and check for @localpart mention */
     {
         const gchar *colon = strchr(local_part, ':');
         if (colon != NULL) {
-            g_autofree gchar *name = g_strndup(local_part,
-                                                (gsize)(colon - local_part));
-            if (strstr(body, name) != NULL)
+            g_autofree gchar *at_name = g_strdup_printf("@%.*s",
+                                            (int)(colon - local_part),
+                                            local_part);
+            if (strstr(body, at_name) != NULL)
                 return TRUE;
         }
     }
