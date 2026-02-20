@@ -310,6 +310,184 @@ extract_member_display_names(
     }
 }
 
+/* ========================================================================= */
+/* Room member pre-fetch                                                     */
+/* ========================================================================= */
+
+/**
+ * on_members_body_spliced:
+ * @source: the #GOutputStream (memory stream)
+ * @res: the async result
+ * @user_data: the #LcMatrixChannel
+ *
+ * Callback after the /members response body has been fully spliced
+ * into memory. Parses the JSON response, extracts the "chunk" array
+ * of m.room.member events, and feeds them to
+ * extract_member_display_names() to populate the display name cache.
+ */
+static void
+on_members_body_spliced(
+    GObject      *source,
+    GAsyncResult *res,
+    gpointer      user_data
+){
+    LcMatrixChannel *self = LC_MATRIX_CHANNEL(user_data);
+    GError *error = NULL;
+    GOutputStream *mem_stream = G_OUTPUT_STREAM(source);
+    g_autoptr(JsonParser) parser = NULL;
+    JsonNode *root_node;
+    JsonObject *root_obj;
+    const gchar *data;
+    gsize data_len;
+    guint cache_size;
+
+    g_output_stream_splice_finish(mem_stream, res, &error);
+
+    if (error != NULL) {
+        g_debug("matrix-channel: failed to read members response: %s",
+                error->message);
+        g_error_free(error);
+        g_object_unref(mem_stream);
+        return;
+    }
+
+    g_output_stream_close(mem_stream, NULL, NULL);
+
+    data = (const gchar *)g_memory_output_stream_get_data(
+        G_MEMORY_OUTPUT_STREAM(mem_stream));
+    data_len = g_memory_output_stream_get_data_size(
+        G_MEMORY_OUTPUT_STREAM(mem_stream));
+
+    if (data == NULL || data_len == 0) {
+        g_debug("matrix-channel: empty members response");
+        g_object_unref(mem_stream);
+        return;
+    }
+
+    parser = json_parser_new();
+    if (!json_parser_load_from_data(parser, data, (gssize)data_len, &error)) {
+        g_debug("matrix-channel: failed to parse members JSON: %s",
+                error->message);
+        g_error_free(error);
+        g_object_unref(mem_stream);
+        return;
+    }
+
+    g_object_unref(mem_stream);
+
+    root_node = json_parser_get_root(parser);
+    if (root_node == NULL || !JSON_NODE_HOLDS_OBJECT(root_node))
+        return;
+
+    root_obj = json_node_get_object(root_node);
+
+    /* The /members response has a "chunk" array of m.room.member events */
+    if (!json_object_has_member(root_obj, "chunk"))
+        return;
+
+    extract_member_display_names(
+        json_object_get_array_member(root_obj, "chunk"),
+        self->display_name_cache);
+
+    cache_size = g_hash_table_size(self->display_name_cache);
+    g_debug("matrix-channel: members pre-fetch complete, "
+            "display name cache now has %u entries\n", cache_size);
+}
+
+/**
+ * on_members_response:
+ * @source: the #SoupSession
+ * @res: the async result
+ * @user_data: the #LcMatrixChannel
+ *
+ * Callback for the /members GET request. Splices the response body
+ * into a memory buffer for JSON parsing.
+ */
+static void
+on_members_response(
+    GObject      *source,
+    GAsyncResult *res,
+    gpointer      user_data
+){
+    LcMatrixChannel *self = LC_MATRIX_CHANNEL(user_data);
+    GError *error = NULL;
+    g_autoptr(GInputStream) stream = NULL;
+    GOutputStream *mem_stream;
+
+    stream = soup_session_send_finish(SOUP_SESSION(source), res, &error);
+
+    if (error != NULL) {
+        if (!g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
+            g_debug("matrix-channel: members request failed: %s",
+                    error->message);
+        g_error_free(error);
+        return;
+    }
+
+    mem_stream = g_memory_output_stream_new_resizable();
+
+    g_output_stream_splice_async(
+        mem_stream,
+        stream,
+        G_OUTPUT_STREAM_SPLICE_CLOSE_SOURCE,
+        G_PRIORITY_DEFAULT,
+        NULL,
+        on_members_body_spliced,
+        self);
+}
+
+/**
+ * fetch_room_members:
+ * @self: the matrix channel
+ * @room_id: the Matrix room ID to fetch members for
+ *
+ * Sends a fire-and-forget GET request to the /members endpoint for
+ * the given room, filtered to joined members only. The response is
+ * parsed asynchronously and used to populate the display name cache
+ * so that resolve_mentions() can resolve @name patterns to Matrix
+ * user IDs.
+ */
+static void
+fetch_room_members(
+    LcMatrixChannel *self,
+    const gchar     *room_id
+){
+    g_autofree gchar *encoded_room = NULL;
+    g_autofree gchar *url = NULL;
+    g_autoptr(SoupMessage) msg = NULL;
+
+    if (self->soup == NULL)
+        return;
+
+    encoded_room = g_uri_escape_string(room_id, NULL, FALSE);
+
+    url = g_strdup_printf(
+        "%s/_matrix/client/v3/rooms/%s/members?membership=join",
+        self->homeserver, encoded_room);
+
+    msg = soup_message_new("GET", url);
+    if (msg == NULL) {
+        g_debug("matrix-channel: failed to create members request for: %s",
+                url);
+        return;
+    }
+
+    add_auth_headers(self, msg);
+
+    g_debug("matrix-channel: fetching room members for %s\n", room_id);
+
+    soup_session_send_async(
+        self->soup, msg,
+        G_PRIORITY_DEFAULT,
+        self->sync_cancellable,
+        on_members_response,
+        self);
+}
+
+/* ========================================================================= */
+/* Timeline event processing                                                 */
+/* ========================================================================= */
+
 /**
  * process_timeline_events:
  * @self: the matrix channel
@@ -556,8 +734,10 @@ process_sync_response(
          * old messages. We still extract display names above so the
          * cache is populated for subsequent incremental syncs.
          */
-        if (is_initial_sync)
+        if (is_initial_sync) {
+            fetch_room_members(self, room_id);
             continue;
+        }
 
         process_timeline_events(
             self, room_id, events, self->display_name_cache);
@@ -955,6 +1135,105 @@ on_send_response(
     g_object_unref(task);
 }
 
+/**
+ * inject_mention_pills:
+ * @html_body: the HTML body to modify
+ * @mentions: (element-type utf8): array of Matrix user IDs to pill-ify
+ * @display_name_cache: a #GHashTable mapping user_id to display_name
+ *
+ * Scans @html_body for @display_name patterns matching entries in
+ * @mentions and replaces them with Matrix mention pill links:
+ * <a href="https://matrix.to/#/@user:server">DisplayName</a>
+ *
+ * Matching is case-insensitive with word-boundary enforcement.
+ *
+ * Returns: (transfer full): a new HTML string with pills injected,
+ *   or a copy of the original if no replacements were made.
+ */
+static gchar *
+inject_mention_pills(
+    const gchar *html_body,
+    GPtrArray   *mentions,
+    GHashTable  *display_name_cache
+){
+    g_autoptr(GHashTable) seen = NULL;
+    gchar *result;
+    guint  i;
+
+    if (html_body == NULL || mentions == NULL || mentions->len == 0)
+        return g_strdup(html_body);
+
+    result = g_strdup(html_body);
+
+    /* Track processed user IDs to avoid double-replacement when the
+     * same user_id appears multiple times in the mentions array
+     * (e.g. sender mention + resolve_mentions both add the same ID).
+     * A second pass would match @name inside the already-injected
+     * href URL and corrupt the HTML. */
+    seen = g_hash_table_new(g_str_hash, g_str_equal);
+
+    for (i = 0; i < mentions->len; i++) {
+        const gchar      *user_id      = (const gchar *)g_ptr_array_index(mentions, i);
+        const gchar      *display_name = NULL;
+        g_autofree gchar *pattern      = NULL;
+        g_autofree gchar *lower_pat    = NULL;
+        g_autofree gchar *pill         = NULL;
+        g_autofree gchar *lower_result = NULL;
+        const gchar      *pos;
+        gsize             pat_len;
+        gsize             offset;
+
+        /* Skip if we already injected a pill for this user */
+        if (g_hash_table_contains(seen, user_id))
+            continue;
+
+        g_hash_table_add(seen, (gpointer)user_id);
+
+        display_name = (const gchar *)g_hash_table_lookup(
+            display_name_cache, user_id);
+
+        if (display_name == NULL || display_name[0] == '\0')
+            continue;
+
+        /* Build the @name pattern and pill replacement */
+        pattern   = g_strdup_printf("@%s", display_name);
+        lower_pat = g_utf8_strdown(pattern, -1);
+        pat_len   = strlen(lower_pat);
+
+        pill = g_strdup_printf(
+            "<a href=\"https://matrix.to/#/%s\">%s</a>",
+            user_id, display_name);
+
+        /*
+         * Search case-insensitively for the pattern in the HTML.
+         * Only replace the first occurrence to avoid double-replacing.
+         */
+        lower_result = g_utf8_strdown(result, -1);
+        pos = strstr(lower_result, lower_pat);
+
+        if (pos != NULL) {
+            gchar next_ch = pos[pat_len];
+
+            if (next_ch == '\0' || !g_ascii_isalnum(next_ch)) {
+                gchar *new_result;
+                gchar *before;
+
+                offset = (gsize)(pos - lower_result);
+                before = g_strndup(result, offset);
+
+                new_result = g_strdup_printf(
+                    "%s%s%s", before, pill, result + offset + pat_len);
+
+                g_free(before);
+                g_free(result);
+                result = new_result;
+            }
+        }
+    }
+
+    return result;
+}
+
 static void
 lc_matrix_channel_send_message_async(
     LcChannel          *channel,
@@ -969,6 +1248,7 @@ lc_matrix_channel_send_message_async(
     const gchar *body;
     const gchar *html_body;
     GPtrArray *mentions;
+    g_autofree gchar *pilled_html = NULL;
     g_autofree gchar *txn_id = NULL;
     g_autofree gchar *encoded_room = NULL;
     g_autofree gchar *url = NULL;
@@ -1023,13 +1303,19 @@ lc_matrix_channel_send_message_async(
     json_builder_set_member_name(builder, "body");
     json_builder_add_string_value(builder, body);
 
-    /* Include HTML body if provided */
+    /* Inject mention pill links into the HTML body */
     if (html_body != NULL && html_body[0] != '\0') {
+        pilled_html = inject_mention_pills(
+            html_body, mentions, self->display_name_cache);
+    }
+
+    /* Include HTML body if provided */
+    if (pilled_html != NULL && pilled_html[0] != '\0') {
         json_builder_set_member_name(builder, "format");
         json_builder_add_string_value(builder, "org.matrix.custom.html");
 
         json_builder_set_member_name(builder, "formatted_body");
-        json_builder_add_string_value(builder, html_body);
+        json_builder_add_string_value(builder, pilled_html);
     }
 
     /* Include mentions if any */
