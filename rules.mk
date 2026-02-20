@@ -3,9 +3,11 @@
 # Copyright (C) 2026
 # SPDX-License-Identifier: AGPL-3.0-or-later
 
-# Generic pattern rule for object files (handles subdirectories)
-$(OBJDIR)/%.o: $(SRCDIR)/%.c | $(OBJDIR)
-	@mkdir -p $(dir $@)
+# Object subdirectories (derived from source list)
+OBJ_DIRS := $(sort $(dir $(LIB_OBJECTS)))
+
+# Generic pattern rule for object files
+$(OBJDIR)/%.o: $(SRCDIR)/%.c | $(OBJ_DIRS)
 	$(CC) $(CFLAGS) -c $< -o $@
 
 # Create build directories
@@ -15,10 +17,15 @@ $(OUTDIR):
 $(OBJDIR):
 	mkdir -p $(OBJDIR)
 
+$(OBJ_DIRS): | $(OBJDIR)
+	mkdir -p $@
+
 # Test compilation rule
-$(OUTDIR)/tests/%: $(TESTDIR)/%.c $(LIB_STATIC)
-	@mkdir -p $(dir $@)
+$(OUTDIR)/tests/%: $(TESTDIR)/%.c $(LIB_STATIC) | $(OUTDIR)/tests
 	$(CC) $(CFLAGS) -I$(SRCDIR) $< -o $@ $(LIB_STATIC) $(LDFLAGS)
+
+$(OUTDIR)/tests: | $(OUTDIR)
+	mkdir -p $@
 
 # Clean current build type only
 .PHONY: clean
