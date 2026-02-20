@@ -105,6 +105,17 @@ session:
 #     - "echo 'Current time:' $(date -u +%Y-%m-%dT%H:%M:%SZ)"
 
 # ──────────────────────────────────────────────────────────
+# Heartbeat
+# ──────────────────────────────────────────────────────────
+# heartbeat:
+#   enabled: true
+#   interval_seconds: 1800
+#   file: "HEARTBEAT.md"
+#   output:
+#     channel: "matrix"
+#     room: "!ops-room:example.com"
+
+# ──────────────────────────────────────────────────────────
 # Cron Jobs
 # ──────────────────────────────────────────────────────────
 cron:
@@ -344,6 +355,76 @@ pipeline. See [Hooks](hooks.md) for full documentation.
 
 All hook commands receive `LC_HOOK_*` environment variables with message
 context. See [Hooks - Environment Variables](hooks.md#environment-variables).
+
+---
+
+## Section: `heartbeat`
+
+A periodic "check-in" where the agent reads a file from its workspace
+and acts on the instructions within it. Useful for leaving standing
+orders that the agent reviews at regular intervals.
+
+| Key | Type | Required | Default | Description |
+|-----|------|----------|---------|-------------|
+| `enabled` | boolean | yes | — | Master switch. Must be `true` for the heartbeat to fire. |
+| `interval_seconds` | integer | no | `1800` | How often the heartbeat fires, in seconds. Default is 30 minutes. |
+| `file` | string | no | `"HEARTBEAT.md"` | Filename to read, relative to `agent.workspace`. If the file does not exist at fire time, the heartbeat is silently skipped. |
+| `prompt` | string | no | *(see below)* | Prompt template sent to the AI. The file contents are appended after this prompt. |
+| `output` | mapping | no | — | Optional output routing. Same format as cron job output. |
+| `output.channel` | string | no | — | Channel ID to send results to. |
+| `output.room` | string | no | — | Target room within the channel. |
+| `output.thread` | string | no | — | Target thread within the room. |
+
+Default prompt:
+
+> Review the HEARTBEAT.md file in your workspace. Follow any
+> instructions strictly. Do not infer or repeat old tasks from prior
+> conversations. If nothing needs attention, reply with only: HEARTBEAT_OK
+
+### How It Works
+
+1. Every `interval_seconds`, the heartbeat timer fires.
+2. LibreClaw reads `file` from the agent workspace.
+3. If the file does not exist, the heartbeat is skipped with a debug log.
+4. The file contents are appended to the `prompt` and sent through a
+   dedicated AI session keyed as `"heartbeat::"`.
+5. If the AI responds with `HEARTBEAT_OK`, the response is logged but
+   **not** forwarded to the output channel.
+6. Any other response is forwarded to the configured output channel
+   (or just logged if no output is configured).
+
+The heartbeat session is persistent -- it maintains conversation context
+across invocations, just like cron AI sessions. If `persist_dir` is
+configured, the heartbeat session is saved and resumed across restarts.
+
+### Example
+
+```yaml
+heartbeat:
+  enabled: true
+  interval_seconds: 1800
+  file: "HEARTBEAT.md"
+  output:
+    channel: "matrix"
+    room: "!ops-room:example.com"
+```
+
+With a `HEARTBEAT.md` in the workspace:
+
+```markdown
+# Standing Orders
+
+1. Check if there are any unread messages from Alice
+2. Review the build pipeline status
+3. If anything needs attention, summarize it
+```
+
+### HEARTBEAT_OK Suppression
+
+When the AI determines nothing needs attention, it responds with
+`HEARTBEAT_OK`. This response is logged but **not** sent to the output
+channel, preventing noise. Any response that does not begin with
+`HEARTBEAT_OK` (after whitespace stripping) is forwarded normally.
 
 ---
 

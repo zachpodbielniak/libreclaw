@@ -314,4 +314,88 @@ lc_config_get_hooks(LcConfig *self);
 GPtrArray *
 lc_config_get_cron_jobs(LcConfig *self);
 
+/* ---- Heartbeat section ---- */
+
+/**
+ * lc_config_get_heartbeat_enabled:
+ * @self: an #LcConfig
+ *
+ * Checks whether the heartbeat feature is enabled. The "heartbeat"
+ * section must exist and have "enabled: true".
+ *
+ * Returns: %TRUE if the heartbeat is enabled
+ */
+gboolean
+lc_config_get_heartbeat_enabled(LcConfig *self);
+
+/**
+ * lc_config_get_heartbeat_interval_seconds:
+ * @self: an #LcConfig
+ *
+ * Returns the heartbeat interval in seconds. Defaults to 1800 (30
+ * minutes) if not specified.
+ *
+ * Returns: the interval in seconds
+ */
+guint
+lc_config_get_heartbeat_interval_seconds(LcConfig *self);
+
+/**
+ * lc_config_get_heartbeat_file:
+ * @self: an #LcConfig
+ *
+ * Returns the heartbeat filename relative to the agent workspace.
+ * Defaults to "HEARTBEAT.md".
+ *
+ * Returns: (transfer none): the filename string
+ */
+const gchar *
+lc_config_get_heartbeat_file(LcConfig *self);
+
+/**
+ * lc_config_get_heartbeat_prompt:
+ * @self: an #LcConfig
+ *
+ * Returns the heartbeat prompt template. The file contents are
+ * appended to this prompt when the heartbeat fires.
+ *
+ * Returns: (transfer none): the prompt string
+ */
+const gchar *
+lc_config_get_heartbeat_prompt(LcConfig *self);
+
+/**
+ * lc_config_get_heartbeat_output_channel:
+ * @self: an #LcConfig
+ *
+ * Returns the output channel ID for heartbeat responses, or %NULL
+ * if results should only be logged.
+ *
+ * Returns: (transfer none) (nullable): the channel ID
+ */
+const gchar *
+lc_config_get_heartbeat_output_channel(LcConfig *self);
+
+/**
+ * lc_config_get_heartbeat_output_room:
+ * @self: an #LcConfig
+ *
+ * Returns the output room for heartbeat responses, or %NULL.
+ *
+ * Returns: (transfer none) (nullable): the room ID
+ */
+const gchar *
+lc_config_get_heartbeat_output_room(LcConfig *self);
+
+/**
+ * lc_config_get_heartbeat_output_thread:
+ * @self: an #LcConfig
+ *
+ * Returns the output thread for heartbeat responses, or %NULL.
+ *
+ * Returns: (transfer none) (nullable): the thread ID
+ */
+const gchar *
+lc_config_get_heartbeat_output_thread(LcConfig *self);
+
 G_END_DECLS

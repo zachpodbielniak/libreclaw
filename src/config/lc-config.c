@@ -35,6 +35,14 @@ struct _LcConfig {
 
     /* plugin caches */
     GStrv        plugins_dirs;
+
+    /* heartbeat caches */
+    gchar       *heartbeat_file;
+    gchar       *heartbeat_prompt;
+    gchar       *heartbeat_out_channel;
+    gchar       *heartbeat_out_room;
+    gchar       *heartbeat_out_thread;
+    gboolean     heartbeat_parsed;
 };
 
 G_DEFINE_FINAL_TYPE(LcConfig, lc_config, G_TYPE_OBJECT)
@@ -98,6 +106,11 @@ lc_config_dispose(GObject *object)
     g_clear_pointer(&self->cron_jobs, g_ptr_array_unref);
     g_clear_pointer(&self->channel_string_list_cache, g_hash_table_unref);
     g_clear_pointer(&self->plugins_dirs, g_strfreev);
+    g_clear_pointer(&self->heartbeat_file, g_free);
+    g_clear_pointer(&self->heartbeat_prompt, g_free);
+    g_clear_pointer(&self->heartbeat_out_channel, g_free);
+    g_clear_pointer(&self->heartbeat_out_room, g_free);
+    g_clear_pointer(&self->heartbeat_out_thread, g_free);
 
     G_OBJECT_CLASS(lc_config_parent_class)->dispose(object);
 }
@@ -122,7 +135,13 @@ lc_config_init(LcConfig *self)
     self->channel_string_list_cache = g_hash_table_new_full(
         g_str_hash, g_str_equal, g_free, (GDestroyNotify)g_strfreev
     );
-    self->plugins_dirs = NULL;
+    self->plugins_dirs            = NULL;
+    self->heartbeat_file          = NULL;
+    self->heartbeat_prompt        = NULL;
+    self->heartbeat_out_channel   = NULL;
+    self->heartbeat_out_room      = NULL;
+    self->heartbeat_out_thread    = NULL;
+    self->heartbeat_parsed        = FALSE;
 }
 
 /* ------------------------------------------------------------------ */
@@ -178,6 +197,12 @@ lc_config_load_from_path(
     g_clear_pointer(&self->hooks, lc_hooks_free);
     g_clear_pointer(&self->cron_jobs, g_ptr_array_unref);
     g_clear_pointer(&self->plugins_dirs, g_strfreev);
+    g_clear_pointer(&self->heartbeat_file, g_free);
+    g_clear_pointer(&self->heartbeat_prompt, g_free);
+    g_clear_pointer(&self->heartbeat_out_channel, g_free);
+    g_clear_pointer(&self->heartbeat_out_room, g_free);
+    g_clear_pointer(&self->heartbeat_out_thread, g_free);
+    self->heartbeat_parsed = FALSE;
 
     self->config_path = g_strdup(path);
 
@@ -1159,4 +1184,208 @@ lc_config_get_cron_jobs(LcConfig *self)
     }
 
     return self->cron_jobs;
+}
+
+/* ---- Heartbeat section ---- */
+
+#define LC_HEARTBEAT_DEFAULT_INTERVAL   (1800)
+#define LC_HEARTBEAT_DEFAULT_FILE       "HEARTBEAT.md"
+#define LC_HEARTBEAT_DEFAULT_PROMPT \
+    "Review the HEARTBEAT.md file in your workspace. " \
+    "Follow any instructions strictly. Do not infer or repeat " \
+    "old tasks from prior conversations. If nothing needs " \
+    "attention, reply with only: HEARTBEAT_OK"
+
+/**
+ * ensure_heartbeat_parsed:
+ * @self: an #LcConfig
+ *
+ * Lazily parses the top-level "heartbeat" mapping from the YAML
+ * config and caches the results. Safe to call multiple times --
+ * parsing happens only once per config load.
+ */
+static void
+ensure_heartbeat_parsed(LcConfig *self)
+{
+    YamlMapping *hb_map;
+    YamlMapping *output_map;
+    const gchar *raw;
+
+    if (self->heartbeat_parsed)
+        return;
+    self->heartbeat_parsed = TRUE;
+
+    if (self->root == NULL)
+        return;
+
+    hb_map = yaml_mapping_get_mapping_member(self->root, "heartbeat");
+    if (hb_map == NULL)
+        return;
+
+    /* file: relative path to the heartbeat instructions file */
+    raw = yaml_mapping_get_string_member(hb_map, "file");
+    self->heartbeat_file = g_strdup(raw != NULL
+        ? raw : LC_HEARTBEAT_DEFAULT_FILE);
+
+    /* prompt: the template sent to the AI alongside file contents */
+    raw = yaml_mapping_get_string_member(hb_map, "prompt");
+    self->heartbeat_prompt = g_strdup(raw != NULL
+        ? raw : LC_HEARTBEAT_DEFAULT_PROMPT);
+
+    /* output: optional routing sub-mapping */
+    output_map = yaml_mapping_get_mapping_member(hb_map, "output");
+    if (output_map != NULL) {
+        self->heartbeat_out_channel = g_strdup(
+            yaml_mapping_get_string_member(output_map, "channel"));
+        self->heartbeat_out_room = g_strdup(
+            yaml_mapping_get_string_member(output_map, "room"));
+        self->heartbeat_out_thread = g_strdup(
+            yaml_mapping_get_string_member(output_map, "thread"));
+    }
+}
+
+/**
+ * lc_config_get_heartbeat_enabled:
+ * @self: an #LcConfig
+ *
+ * Checks whether the heartbeat feature is enabled. The "heartbeat"
+ * section must exist and have "enabled: true".
+ *
+ * Returns: %TRUE if the heartbeat is enabled
+ */
+gboolean
+lc_config_get_heartbeat_enabled(LcConfig *self)
+{
+    YamlMapping *hb_map;
+    const gchar *val;
+
+    g_return_val_if_fail(LC_IS_CONFIG(self), FALSE);
+    if (self->root == NULL)
+        return FALSE;
+
+    hb_map = yaml_mapping_get_mapping_member(self->root, "heartbeat");
+    if (hb_map == NULL)
+        return FALSE;
+
+    val = yaml_mapping_get_string_member(hb_map, "enabled");
+    if (val == NULL)
+        return FALSE;
+
+    return g_ascii_strcasecmp(val, "true") == 0 ||
+           g_ascii_strcasecmp(val, "yes") == 0  ||
+           g_str_equal(val, "1");
+}
+
+/**
+ * lc_config_get_heartbeat_interval_seconds:
+ * @self: an #LcConfig
+ *
+ * Returns the heartbeat interval in seconds. Defaults to 1800 (30
+ * minutes) if not specified.
+ *
+ * Returns: the interval in seconds
+ */
+guint
+lc_config_get_heartbeat_interval_seconds(LcConfig *self)
+{
+    YamlMapping *hb_map;
+    gint64       val;
+
+    g_return_val_if_fail(LC_IS_CONFIG(self), LC_HEARTBEAT_DEFAULT_INTERVAL);
+    if (self->root == NULL)
+        return LC_HEARTBEAT_DEFAULT_INTERVAL;
+
+    hb_map = yaml_mapping_get_mapping_member(self->root, "heartbeat");
+    if (hb_map == NULL)
+        return LC_HEARTBEAT_DEFAULT_INTERVAL;
+
+    val = yaml_mapping_get_int_member(hb_map, "interval_seconds");
+    return (val > 0) ? (guint)val : LC_HEARTBEAT_DEFAULT_INTERVAL;
+}
+
+/**
+ * lc_config_get_heartbeat_file:
+ * @self: an #LcConfig
+ *
+ * Returns the heartbeat filename relative to the agent workspace.
+ * Defaults to "HEARTBEAT.md".
+ *
+ * Returns: (transfer none): the filename string
+ */
+const gchar *
+lc_config_get_heartbeat_file(LcConfig *self)
+{
+    g_return_val_if_fail(LC_IS_CONFIG(self), LC_HEARTBEAT_DEFAULT_FILE);
+    ensure_heartbeat_parsed(self);
+    return self->heartbeat_file != NULL
+        ? self->heartbeat_file
+        : LC_HEARTBEAT_DEFAULT_FILE;
+}
+
+/**
+ * lc_config_get_heartbeat_prompt:
+ * @self: an #LcConfig
+ *
+ * Returns the heartbeat prompt template. The file contents are
+ * appended to this prompt when the heartbeat fires.
+ *
+ * Returns: (transfer none): the prompt string
+ */
+const gchar *
+lc_config_get_heartbeat_prompt(LcConfig *self)
+{
+    g_return_val_if_fail(LC_IS_CONFIG(self), LC_HEARTBEAT_DEFAULT_PROMPT);
+    ensure_heartbeat_parsed(self);
+    return self->heartbeat_prompt != NULL
+        ? self->heartbeat_prompt
+        : LC_HEARTBEAT_DEFAULT_PROMPT;
+}
+
+/**
+ * lc_config_get_heartbeat_output_channel:
+ * @self: an #LcConfig
+ *
+ * Returns the output channel ID for heartbeat responses, or %NULL
+ * if results should only be logged.
+ *
+ * Returns: (transfer none) (nullable): the channel ID
+ */
+const gchar *
+lc_config_get_heartbeat_output_channel(LcConfig *self)
+{
+    g_return_val_if_fail(LC_IS_CONFIG(self), NULL);
+    ensure_heartbeat_parsed(self);
+    return self->heartbeat_out_channel;
+}
+
+/**
+ * lc_config_get_heartbeat_output_room:
+ * @self: an #LcConfig
+ *
+ * Returns the output room for heartbeat responses, or %NULL.
+ *
+ * Returns: (transfer none) (nullable): the room ID
+ */
+const gchar *
+lc_config_get_heartbeat_output_room(LcConfig *self)
+{
+    g_return_val_if_fail(LC_IS_CONFIG(self), NULL);
+    ensure_heartbeat_parsed(self);
+    return self->heartbeat_out_room;
+}
+
+/**
+ * lc_config_get_heartbeat_output_thread:
+ * @self: an #LcConfig
+ *
+ * Returns the output thread for heartbeat responses, or %NULL.
+ *
+ * Returns: (transfer none) (nullable): the thread ID
+ */
+const gchar *
+lc_config_get_heartbeat_output_thread(LcConfig *self)
+{
+    g_return_val_if_fail(LC_IS_CONFIG(self), NULL);
+    ensure_heartbeat_parsed(self);
+    return self->heartbeat_out_thread;
 }

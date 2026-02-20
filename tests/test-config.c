@@ -404,6 +404,101 @@ test_config_hooks_absent(void)
     g_unlink(path);
 }
 
+/* Config that includes heartbeat with all fields */
+static const gchar *TEST_CONFIG_WITH_HEARTBEAT =
+    "agent:\n"
+    "  name: hb-agent\n"
+    "  workspace: /tmp/test-workspace\n"
+    "\n"
+    "ai:\n"
+    "  model: sonnet\n"
+    "\n"
+    "session:\n"
+    "  max_sessions: 5\n"
+    "  timeout_minutes: 15\n"
+    "\n"
+    "heartbeat:\n"
+    "  enabled: true\n"
+    "  interval_seconds: 900\n"
+    "  file: \"STATUS.md\"\n"
+    "  prompt: \"Check the status file\"\n"
+    "  output:\n"
+    "    channel: \"matrix\"\n"
+    "    room: \"!hb-room:example.com\"\n";
+
+/**
+ * test_config_heartbeat_present:
+ *
+ * Loads a config with a heartbeat section and verifies all getters
+ * return the configured values.
+ */
+static void
+test_config_heartbeat_present(void)
+{
+    g_autoptr(LcConfig) config = NULL;
+    g_autoptr(GError)   error  = NULL;
+    g_autofree gchar   *path   = NULL;
+    gboolean            ret;
+
+    ret = write_temp_config_str(TEST_CONFIG_WITH_HEARTBEAT, &path, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+
+    config = lc_config_new();
+    ret = lc_config_load_from_path(config, path, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+
+    g_assert_true(lc_config_get_heartbeat_enabled(config));
+    g_assert_cmpuint(lc_config_get_heartbeat_interval_seconds(config),
+                     ==, 900);
+    g_assert_cmpstr(lc_config_get_heartbeat_file(config), ==, "STATUS.md");
+    g_assert_cmpstr(lc_config_get_heartbeat_prompt(config), ==,
+                    "Check the status file");
+    g_assert_cmpstr(lc_config_get_heartbeat_output_channel(config), ==,
+                    "matrix");
+    g_assert_cmpstr(lc_config_get_heartbeat_output_room(config), ==,
+                    "!hb-room:example.com");
+    g_assert_null(lc_config_get_heartbeat_output_thread(config));
+
+    g_unlink(path);
+}
+
+/**
+ * test_config_heartbeat_absent:
+ *
+ * Loads the default test config (no heartbeat section) and verifies
+ * that heartbeat is disabled and getters return defaults.
+ */
+static void
+test_config_heartbeat_absent(void)
+{
+    g_autoptr(LcConfig) config = NULL;
+    g_autoptr(GError)   error  = NULL;
+    g_autofree gchar   *path   = NULL;
+    gboolean            ret;
+
+    ret = write_temp_config(&path, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+
+    config = lc_config_new();
+    ret = lc_config_load_from_path(config, path, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+
+    g_assert_false(lc_config_get_heartbeat_enabled(config));
+    g_assert_cmpuint(lc_config_get_heartbeat_interval_seconds(config),
+                     ==, 1800);
+    g_assert_cmpstr(lc_config_get_heartbeat_file(config), ==,
+                    "HEARTBEAT.md");
+    g_assert_null(lc_config_get_heartbeat_output_channel(config));
+    g_assert_null(lc_config_get_heartbeat_output_room(config));
+    g_assert_null(lc_config_get_heartbeat_output_thread(config));
+
+    g_unlink(path);
+}
+
 /* ========================================================================= */
 /* main                                                                      */
 /* ========================================================================= */
@@ -421,6 +516,10 @@ main(int argc, char *argv[])
                     test_config_hooks_present);
     g_test_add_func("/config/hooks-absent",
                     test_config_hooks_absent);
+    g_test_add_func("/config/heartbeat-present",
+                    test_config_heartbeat_present);
+    g_test_add_func("/config/heartbeat-absent",
+                    test_config_heartbeat_absent);
 
     return g_test_run();
 }

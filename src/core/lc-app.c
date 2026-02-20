@@ -101,6 +101,8 @@ struct _LcApp {
     LcPluginManager  *plugin_manager;
     LcCronScheduler  *cron_scheduler;
     GMainLoop        *main_loop;
+
+    guint             heartbeat_timer_id;
 };
 
 G_DEFINE_FINAL_TYPE(LcApp, lc_app, G_TYPE_OBJECT)
@@ -135,6 +137,12 @@ static void on_cron_ai_finish(GObject      *source,
                               gpointer      user_data);
 
 static gboolean on_signal_quit(gpointer user_data);
+
+static gboolean on_heartbeat_timer(gpointer user_data);
+
+static void on_heartbeat_ai_finish(GObject      *source,
+                                   GAsyncResult *result,
+                                   gpointer      user_data);
 
 /* ------------------------------------------------------------------ */
 /* Typing indicator helpers                                            */
@@ -243,6 +251,11 @@ lc_app_dispose(GObject *object)
 {
     LcApp *self = LC_APP(object);
 
+    if (self->heartbeat_timer_id != 0) {
+        g_source_remove(self->heartbeat_timer_id);
+        self->heartbeat_timer_id = 0;
+    }
+
     if (self->cron_scheduler != NULL)
         lc_cron_scheduler_stop(self->cron_scheduler);
 
@@ -280,8 +293,9 @@ lc_app_init(LcApp *self)
     self->channel_manager = NULL;
     self->router         = NULL;
     self->plugin_manager = NULL;
-    self->cron_scheduler = NULL;
-    self->main_loop      = NULL;
+    self->cron_scheduler    = NULL;
+    self->main_loop         = NULL;
+    self->heartbeat_timer_id = 0;
 }
 
 /* ------------------------------------------------------------------ */
@@ -576,6 +590,23 @@ lc_app_run(LcApp *self)
     g_info("Cron scheduler started with %u job(s)",
            cron_jobs ? cron_jobs->len : 0);
 
+    /* ---- 9b. Start heartbeat timer ---- */
+    if (lc_config_get_heartbeat_enabled(self->config)) {
+        guint hb_interval;
+
+        hb_interval = lc_config_get_heartbeat_interval_seconds(self->config);
+
+        self->heartbeat_timer_id = g_timeout_add_seconds(
+            hb_interval,
+            on_heartbeat_timer,
+            self
+        );
+
+        g_info("Heartbeat enabled: every %us, file='%s'",
+               hb_interval,
+               lc_config_get_heartbeat_file(self->config));
+    }
+
     /* ---- 10. Connect all channels asynchronously ---- */
     lc_channel_manager_connect_all_async(self->channel_manager,
                                          NULL,
@@ -610,6 +641,11 @@ lc_app_quit(LcApp *self)
 
     if (self->plugin_manager != NULL)
         lc_plugin_manager_deactivate_all(self->plugin_manager);
+
+    if (self->heartbeat_timer_id != 0) {
+        g_source_remove(self->heartbeat_timer_id);
+        self->heartbeat_timer_id = 0;
+    }
 
     if (self->cron_scheduler != NULL)
         lc_cron_scheduler_stop(self->cron_scheduler);
@@ -1286,5 +1322,163 @@ on_cron_ai_finish(
         cron_send_to_channel(data, body);
     }
 
+    cron_finish_data_free(data);
+}
+
+/* ------------------------------------------------------------------ */
+/* Heartbeat handlers                                                  */
+/* ------------------------------------------------------------------ */
+
+/**
+ * HEARTBEAT_OK_PREFIX:
+ *
+ * If the AI response starts with this string (after stripping
+ * whitespace), the heartbeat found nothing to report and the
+ * response is only logged -- not forwarded to the output channel.
+ */
+#define HEARTBEAT_OK_PREFIX "HEARTBEAT_OK"
+
+/**
+ * on_heartbeat_timer:
+ * @user_data: the #LcApp instance
+ *
+ * Timer callback that fires every heartbeat interval. Reads the
+ * configured heartbeat file from the workspace (if it exists),
+ * constructs a prompt including the file contents, and routes it
+ * through a dedicated "heartbeat::" session. If the file does not
+ * exist, the heartbeat is skipped with a debug log.
+ *
+ * Returns: %G_SOURCE_CONTINUE to keep the timer firing
+ */
+static gboolean
+on_heartbeat_timer(gpointer user_data)
+{
+    LcApp              *self = LC_APP(user_data);
+    const gchar        *workspace;
+    const gchar        *hb_filename;
+    const gchar        *hb_prompt;
+    g_autofree gchar   *hb_path = NULL;
+    g_autofree gchar   *file_contents = NULL;
+    g_autofree gchar   *full_prompt = NULL;
+    GError             *error = NULL;
+    LcSession          *session;
+    LcInboundMessage   *msg;
+    CronFinishData     *data;
+
+    workspace   = lc_config_get_agent_workspace(self->config);
+    hb_filename = lc_config_get_heartbeat_file(self->config);
+    hb_prompt   = lc_config_get_heartbeat_prompt(self->config);
+
+    /* Build full path to the heartbeat file */
+    hb_path = g_build_filename(workspace, hb_filename, NULL);
+
+    /* Read the heartbeat file; skip silently if missing */
+    if (!g_file_get_contents(hb_path, &file_contents, NULL, &error)) {
+        g_debug("Heartbeat: file '%s' not found, skipping (%s)",
+                hb_path, error->message);
+        g_error_free(error);
+        return G_SOURCE_CONTINUE;
+    }
+
+    /* Build the full prompt: configured prompt + file contents */
+    if (file_contents != NULL && file_contents[0] != '\0') {
+        full_prompt = g_strdup_printf(
+            "%s\n\n--- %s contents ---\n%s",
+            hb_prompt, hb_filename, file_contents);
+    } else {
+        full_prompt = g_strdup(hb_prompt);
+    }
+
+    g_info("Heartbeat: firing (file=%s, prompt=%zu bytes)",
+           hb_filename, strlen(full_prompt));
+
+    /* Get or create the dedicated heartbeat session */
+    session = lc_session_manager_get_or_create(
+        self->session_manager, "heartbeat::");
+
+    if (session == NULL) {
+        g_warning("Heartbeat: session limit reached, skipping");
+        return G_SOURCE_CONTINUE;
+    }
+
+    /* Build a synthetic inbound message */
+    msg = lc_inbound_message_new(
+        "heartbeat",       /* channel_id  */
+        "heartbeat",       /* sender_id   */
+        "Heartbeat",       /* sender_name */
+        NULL,              /* room_id     */
+        NULL,              /* thread_id   */
+        full_prompt,       /* body        */
+        0                  /* timestamp   */
+    );
+
+    /* Reuse CronFinishData for output routing -- identical semantics */
+    data = cron_finish_data_new(
+        self, "heartbeat",
+        lc_config_get_heartbeat_output_channel(self->config),
+        lc_config_get_heartbeat_output_room(self->config),
+        lc_config_get_heartbeat_output_thread(self->config)
+    );
+
+    lc_session_process_message_async(
+        session, msg, NULL,
+        on_heartbeat_ai_finish,
+        data
+    );
+
+    lc_inbound_message_free(msg);
+
+    return G_SOURCE_CONTINUE;
+}
+
+/**
+ * on_heartbeat_ai_finish:
+ * @source: the #LcSession
+ * @result: the async result
+ * @user_data: a #CronFinishData (owned, must be freed)
+ *
+ * Completion callback for heartbeat AI processing. If the AI
+ * responds with "HEARTBEAT_OK" (nothing to report), the response
+ * is only logged. Otherwise the response is forwarded to the
+ * configured output channel (if any).
+ */
+static void
+on_heartbeat_ai_finish(
+    GObject      *source,
+    GAsyncResult *result,
+    gpointer      user_data
+){
+    LcSession                   *session  = LC_SESSION(source);
+    CronFinishData              *data     = (CronFinishData *)user_data;
+    g_autoptr(LcOutboundMessage) outbound = NULL;
+    GError                      *error    = NULL;
+
+    outbound = lc_session_process_message_finish(session, result, &error);
+    if (outbound == NULL) {
+        g_warning("Heartbeat: AI processing failed: %s",
+                  error ? error->message : "unknown error");
+        g_clear_error(&error);
+        goto out;
+    }
+
+    {
+        const gchar      *body;
+        g_autofree gchar *stripped = NULL;
+
+        body = lc_outbound_message_get_body(outbound);
+        g_info("Heartbeat: AI response received (%zu bytes)",
+               body ? strlen(body) : 0);
+
+        /* Suppress HEARTBEAT_OK responses -- nothing to report */
+        stripped = g_strstrip(g_strdup(body));
+        if (g_str_has_prefix(stripped, HEARTBEAT_OK_PREFIX)) {
+            g_info("Heartbeat: HEARTBEAT_OK -- nothing to report");
+            goto out;
+        }
+
+        cron_send_to_channel(data, body);
+    }
+
+out:
     cron_finish_data_free(data);
 }

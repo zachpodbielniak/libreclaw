@@ -83,6 +83,28 @@ session:
 #   # post_receive: []
 #   # post_prompt: []
 
+# ──────────────────────────────────────────────────────────
+# Heartbeat
+# ──────────────────────────────────────────────────────────
+#
+# Periodic "check-in" where the agent reads a file from its
+# workspace and acts on the instructions within it. Useful for
+# leaving standing orders that the agent reviews on a schedule.
+#
+# If the file does not exist at fire time, the heartbeat is
+# silently skipped. If the AI responds with "HEARTBEAT_OK",
+# the response is logged but not sent to the output channel.
+#
+# heartbeat:
+#   enabled: true
+#   interval_seconds: 1800        # default: 30 minutes
+#   file: "HEARTBEAT.md"          # relative to agent.workspace
+#   prompt: "Review the HEARTBEAT.md file in your workspace. Follow any instructions strictly. Do not infer or repeat old tasks from prior conversations. If nothing needs attention, reply with only: HEARTBEAT_OK"
+#   output:
+#     channel: "matrix"
+#     room: "!roomid:matrix.example.com"
+#     # thread: null
+
 cron:
   - name: "vimban-check"
     interval_seconds: 1800
