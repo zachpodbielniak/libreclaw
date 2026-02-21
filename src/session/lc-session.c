@@ -905,12 +905,14 @@ lc_session_get_last_activity(LcSession *self)
 /**
  * lc_session_is_expired:
  * @self: an #LcSession
- * @timeout_minutes: the inactivity timeout in minutes
+ * @timeout_minutes: the inactivity timeout in minutes, or -1 for never
  *
  * Checks whether the session has been idle longer than the specified
  * timeout by comparing the last activity timestamp against the current
  * wall-clock time. An expired session should be reaped by the session
  * manager.
+ *
+ * If @timeout_minutes is -1, the session never expires.
  *
  * Returns: %TRUE if the session is expired
  */
@@ -922,6 +924,9 @@ lc_session_is_expired(LcSession *self,
     gint64 elapsed_seconds;
 
     g_return_val_if_fail(LC_IS_SESSION(self), FALSE);
+
+    if (timeout_minutes == -1)
+        return FALSE;
 
     now = g_get_real_time() / G_USEC_PER_SEC;
     elapsed_seconds = now - self->last_activity;

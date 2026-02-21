@@ -23,7 +23,7 @@ G_DECLARE_FINAL_TYPE(LcSessionManager, lc_session_manager, LC, SESSION_MANAGER, 
 /**
  * lc_session_manager_new:
  * @max_sessions: the maximum number of concurrent sessions allowed
- * @timeout_minutes: inactivity timeout in minutes before a session expires
+ * @timeout_minutes: inactivity timeout in minutes, or -1 for no expiration
  * @model: the AI model identifier to pass to new sessions
  * @system_prompt: the system prompt to prime new sessions with
  * @workspace: the filesystem path used as the working directory for sessions

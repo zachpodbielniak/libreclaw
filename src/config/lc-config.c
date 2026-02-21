@@ -437,9 +437,10 @@ lc_config_get_max_sessions(LcConfig *self)
  * @self: an #LcConfig
  *
  * Retrieves the "timeout_minutes" integer from the "session" section.
- * Defaults to 30 if not present.
+ * Defaults to 30 if not present. A value of -1 means sessions never
+ * expire.
  *
- * Returns: the timeout in minutes
+ * Returns: the timeout in minutes, or -1 for no expiration
  */
 gint
 lc_config_get_session_timeout_minutes(LcConfig *self)
@@ -456,6 +457,8 @@ lc_config_get_session_timeout_minutes(LcConfig *self)
         return 30;
 
     val = (gint)yaml_mapping_get_int_member(session, "timeout_minutes");
+    if (val == -1)
+        return -1;
     return (val > 0) ? val : 30;
 }
 

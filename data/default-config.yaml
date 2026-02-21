@@ -42,7 +42,7 @@ plugins:
 
 session:
   max_sessions: 10
-  timeout_minutes: 30
+  timeout_minutes: 30          # set to -1 to disable session expiration
   persist_dir: "~/.libreclaw/sessions"
   # routing_mode: "sender_room"
   #   "sender_room" (default) - one session per sender per room

@@ -116,9 +116,10 @@ lc_config_get_max_sessions(LcConfig *self);
  * lc_config_get_session_timeout_minutes:
  * @self: an #LcConfig
  *
- * Returns the session inactivity timeout in minutes.
+ * Returns the session inactivity timeout in minutes. A value of -1
+ * means sessions never expire.
  *
- * Returns: the timeout in minutes, or 0 if sessions never expire
+ * Returns: the timeout in minutes, or -1 for no expiration
  */
 gint
 lc_config_get_session_timeout_minutes(LcConfig *self);

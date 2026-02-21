@@ -187,7 +187,7 @@ lc_session_manager_new(
     LcSessionManager *self;
 
     g_return_val_if_fail(max_sessions > 0, NULL);
-    g_return_val_if_fail(timeout_minutes > 0, NULL);
+    g_return_val_if_fail(timeout_minutes > 0 || timeout_minutes == -1, NULL);
     g_return_val_if_fail(model != NULL, NULL);
 
     self = g_object_new(LC_TYPE_SESSION_MANAGER, NULL);

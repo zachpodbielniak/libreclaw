@@ -117,10 +117,11 @@ gint64        lc_session_get_last_activity(LcSession *self);
 /**
  * lc_session_is_expired:
  * @self: an #LcSession
- * @timeout_minutes: the inactivity timeout in minutes
+ * @timeout_minutes: the inactivity timeout in minutes, or -1 for never
  *
  * Checks whether the session has been idle longer than the specified
  * timeout. An expired session should be reaped by the session manager.
+ * If @timeout_minutes is -1, the session never expires.
  *
  * Returns: %TRUE if the session is expired
  */

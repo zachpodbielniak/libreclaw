@@ -268,7 +268,7 @@ Controls AI session lifecycle and persistence.
 | Key | Type | Required | Default | Description |
 |-----|------|----------|---------|-------------|
 | `max_sessions` | integer | no | `10` | Maximum number of concurrent AI sessions. New messages for a new session key are rejected with `LC_ERROR_SESSION_LIMIT` when the limit is reached. |
-| `timeout_minutes` | integer | no | `30` | Inactivity timeout in minutes. Sessions with no activity for this long are reaped (closed and removed). The reaper runs every 60 seconds. |
+| `timeout_minutes` | integer | no | `30` | Inactivity timeout in minutes. Sessions with no activity for this long are reaped (closed and removed). The reaper runs every 60 seconds. Set to `-1` to disable expiration (sessions never timeout). |
 | `persist_dir` | string | no | — | Directory where `sessions.yaml` is stored for session persistence across restarts. Tilde-expanded. If omitted, sessions are not persisted. |
 | `routing_mode` | string | no | `"sender_room"` | Controls how messages are mapped to AI sessions. `"sender_room"` creates one session per sender per room. `"room"` creates one shared session per room (all senders share it). DMs always fall back to per-sender regardless of mode. Unknown values warn and default to `"sender_room"`. |
 | `command_allowed_users` | list of strings | no | — | Matrix user IDs allowed to run session management commands (`!list_sessions`, `!close_session`, `!switch_session`, `!rm_session`). If omitted, these commands are hidden and unavailable to all users. |
