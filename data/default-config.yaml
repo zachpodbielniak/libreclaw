@@ -26,12 +26,14 @@ channels:
       - "!<id>:matrix.example.com"
       - "!<id>:matrix.example.com"
     require_mention: true
+    # track_messages: true           # enable in-flight message tracking for this channel
 
     # useful for DMs
     allowed_without_mention:
       - "!<id>:matrix.example.com"
   local:
     enabled: true
+    # track_messages: true
 
 plugins:
   enabled: true
@@ -45,6 +47,36 @@ session:
   # routing_mode: "sender_room"
   #   "sender_room" (default) - one session per sender per room
   #   "room"                  - one shared session per room (all users share it)
+
+  # Users allowed to run session management commands:
+  #   !list_sessions, !close_session, !switch_session, !rm_session
+  # Default: nobody (commands hidden from !help)
+  # command_allowed_users:
+  #   - "@admin:matrix.example.com"
+  #   - "@zach:matrix.example.com"
+
+# ──────────────────────────────────────────────────────────
+# Messages (in-flight message tracking)
+# ──────────────────────────────────────────────────────────
+#
+# Tracks individual messages from "received" to "AI response
+# delivered". If LibreClaw restarts while a message is in-flight,
+# it resumes the Claude session with "continue" and routes the
+# response back to the original channel/room.
+#
+# Per-channel opt-in: set track_messages: true on each channel
+# that should be tracked (see channels section above).
+#
+# Built-in commands (gated by command_allowed_users):
+#   !messages       - list all in-flight messages across all channels
+#   !rm_message <id> - cancel an in-flight message
+#
+# CLI: libreclaw --messages (list from state file without starting)
+
+# messages:
+#   command_allowed_users:
+#     - "@admin:matrix.example.com"
+#     - "@zach:matrix.example.com"
 
 # ──────────────────────────────────────────────────────────
 # Hooks

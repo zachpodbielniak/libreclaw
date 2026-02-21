@@ -647,6 +647,120 @@ test_config_cron_suppress_heartbeat_ok(void)
     g_unlink(path);
 }
 
+/* Config with permission whitelists */
+static const gchar *TEST_CONFIG_WITH_PERMISSIONS =
+    "agent:\n"
+    "  name: perm-agent\n"
+    "  workspace: /tmp/test-workspace\n"
+    "\n"
+    "ai:\n"
+    "  model: sonnet\n"
+    "\n"
+    "session:\n"
+    "  max_sessions: 5\n"
+    "  timeout_minutes: 15\n"
+    "  command_allowed_users:\n"
+    "    - \"@admin:example.com\"\n"
+    "    - \"@zach:example.com\"\n"
+    "\n"
+    "messages:\n"
+    "  command_allowed_users:\n"
+    "    - \"@admin:example.com\"\n";
+
+/**
+ * test_config_session_permissions:
+ *
+ * Verifies that session command_allowed_users are parsed correctly
+ * from the session section.
+ */
+static void
+test_config_session_permissions(void)
+{
+    g_autoptr(LcConfig) config = NULL;
+    g_autoptr(GError)   error  = NULL;
+    g_autofree gchar   *path   = NULL;
+    gboolean            ret;
+    GStrv               users;
+
+    ret = write_temp_config_str(TEST_CONFIG_WITH_PERMISSIONS, &path, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+
+    config = lc_config_new();
+    ret = lc_config_load_from_path(config, path, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+
+    users = lc_config_get_session_command_allowed_users(config);
+    g_assert_nonnull(users);
+    g_assert_cmpstr(users[0], ==, "@admin:example.com");
+    g_assert_cmpstr(users[1], ==, "@zach:example.com");
+    g_assert_null(users[2]);
+
+    g_unlink(path);
+}
+
+/**
+ * test_config_message_permissions:
+ *
+ * Verifies that message command_allowed_users are parsed correctly
+ * from the messages section.
+ */
+static void
+test_config_message_permissions(void)
+{
+    g_autoptr(LcConfig) config = NULL;
+    g_autoptr(GError)   error  = NULL;
+    g_autofree gchar   *path   = NULL;
+    gboolean            ret;
+    GStrv               users;
+
+    ret = write_temp_config_str(TEST_CONFIG_WITH_PERMISSIONS, &path, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+
+    config = lc_config_new();
+    ret = lc_config_load_from_path(config, path, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+
+    users = lc_config_get_message_command_allowed_users(config);
+    g_assert_nonnull(users);
+    g_assert_cmpstr(users[0], ==, "@admin:example.com");
+    g_assert_null(users[1]);
+
+    g_unlink(path);
+}
+
+/**
+ * test_config_permissions_absent:
+ *
+ * Verifies that when no permission sections are configured, the
+ * accessors return NULL (nobody allowed).
+ */
+static void
+test_config_permissions_absent(void)
+{
+    g_autoptr(LcConfig) config = NULL;
+    g_autoptr(GError)   error  = NULL;
+    g_autofree gchar   *path   = NULL;
+    gboolean            ret;
+
+    ret = write_temp_config(&path, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+
+    config = lc_config_new();
+    ret = lc_config_load_from_path(config, path, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+
+    g_assert_null(lc_config_get_session_command_allowed_users(config));
+    g_assert_null(lc_config_get_message_command_allowed_users(config));
+
+    g_unlink(path);
+}
+
 /* ========================================================================= */
 /* main                                                                      */
 /* ========================================================================= */
@@ -674,6 +788,12 @@ main(int argc, char *argv[])
                     test_config_heartbeat_suppress_disabled);
     g_test_add_func("/config/cron-suppress-heartbeat-ok",
                     test_config_cron_suppress_heartbeat_ok);
+    g_test_add_func("/config/session-permissions",
+                    test_config_session_permissions);
+    g_test_add_func("/config/message-permissions",
+                    test_config_message_permissions);
+    g_test_add_func("/config/permissions-absent",
+                    test_config_permissions_absent);
 
     return g_test_run();
 }

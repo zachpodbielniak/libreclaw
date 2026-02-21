@@ -180,6 +180,87 @@ test_session_hooks_setter(void)
 }
 
 /**
+ * test_session_metadata:
+ *
+ * Verifies that the conversation metadata getters/setters work
+ * correctly (sender, channel, room, prompt_preview, created_at).
+ */
+static void
+test_session_metadata(void)
+{
+    g_autoptr(LcSession) session = NULL;
+
+    session = lc_session_new(
+        "meta:test:key",
+        "sonnet",
+        "test prompt",
+        "/tmp"
+    );
+    g_assert_nonnull(session);
+
+    /* Initially all metadata should be NULL/0 */
+    g_assert_null(lc_session_get_sender(session));
+    g_assert_null(lc_session_get_channel(session));
+    g_assert_null(lc_session_get_room(session));
+    g_assert_null(lc_session_get_prompt_preview(session));
+
+    /* Set and verify sender */
+    lc_session_set_sender(session, "@alice:example.com");
+    g_assert_cmpstr(lc_session_get_sender(session), ==,
+                    "@alice:example.com");
+
+    /* Set and verify channel */
+    lc_session_set_channel(session, "matrix");
+    g_assert_cmpstr(lc_session_get_channel(session), ==, "matrix");
+
+    /* Set and verify room */
+    lc_session_set_room(session, "!abc:example.com");
+    g_assert_cmpstr(lc_session_get_room(session), ==,
+                    "!abc:example.com");
+
+    /* Set and verify prompt preview */
+    lc_session_set_prompt_preview(session, "Can you help me...");
+    g_assert_cmpstr(lc_session_get_prompt_preview(session), ==,
+                    "Can you help me...");
+
+    /* Set and verify created_at */
+    lc_session_set_created_at(session, 1740000000);
+    g_assert_cmpint(lc_session_get_created_at(session), ==, 1740000000);
+}
+
+/**
+ * test_session_metadata_overwrite:
+ *
+ * Verifies that metadata setters correctly overwrite previous values
+ * and that setting NULL clears them.
+ */
+static void
+test_session_metadata_overwrite(void)
+{
+    g_autoptr(LcSession) session = NULL;
+
+    session = lc_session_new(
+        "overwrite:test",
+        "sonnet",
+        NULL,
+        "/tmp"
+    );
+
+    /* Set initial values */
+    lc_session_set_sender(session, "@alice:example.com");
+    lc_session_set_channel(session, "matrix");
+
+    /* Overwrite with new values */
+    lc_session_set_sender(session, "@bob:example.com");
+    g_assert_cmpstr(lc_session_get_sender(session), ==,
+                    "@bob:example.com");
+
+    /* Set to NULL should clear */
+    lc_session_set_sender(session, NULL);
+    g_assert_null(lc_session_get_sender(session));
+}
+
+/**
  * test_session_hooks_null_initially:
  *
  * Verifies that a newly created session starts with no hooks set.
@@ -220,6 +301,10 @@ main(int argc, char *argv[])
                     test_session_hooks_setter);
     g_test_add_func("/session/hooks-null-initially",
                     test_session_hooks_null_initially);
+    g_test_add_func("/session/metadata",
+                    test_session_metadata);
+    g_test_add_func("/session/metadata-overwrite",
+                    test_session_metadata_overwrite);
 
     return g_test_run();
 }

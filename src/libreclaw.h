@@ -35,6 +35,7 @@
 #include "session/lc-session-key.h"
 #include "session/lc-session.h"
 #include "session/lc-session-manager.h"
+#include "session/lc-message-tracker.h"
 
 #include "config/lc-config.h"
 

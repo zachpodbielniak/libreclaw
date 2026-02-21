@@ -72,8 +72,10 @@ channels:
     require_mention: true
     allowed_without_mention:
       - "!dm-room:matrix.example.com"
+    # track_messages: true
   local:
     enabled: true
+    # track_messages: true
 
 # ──────────────────────────────────────────────────────────
 # Plugins
@@ -93,6 +95,29 @@ session:
   timeout_minutes: 30
   persist_dir: "~/.libreclaw/sessions"
   # routing_mode: "sender_room"  # or "room" for shared per-room sessions
+  # command_allowed_users:
+  #   - "@admin:matrix.example.com"
+
+# ──────────────────────────────────────────────────────────
+# Messages (in-flight tracking)
+# ──────────────────────────────────────────────────────────
+# messages:
+#   command_allowed_users:
+#     - "@admin:matrix.example.com"
+
+# ──────────────────────────────────────────────────────────
+# Commands
+# ──────────────────────────────────────────────────────────
+# commands:
+#   - name: "healthcheck"
+#     description: "Check service health"
+#     payload_kind: "shell_command"
+#     command: "systemctl --user is-active libreclaw.service"
+#     channels:
+#       - "!dmroom:matrix.example.com"
+
+# allow_bang_passthrough:
+#   - "!roomid:matrix.example.com"
 
 # ──────────────────────────────────────────────────────────
 # Hooks
@@ -197,6 +222,7 @@ HTTP).
 | `rooms` | list of strings | no | — | List of Matrix room IDs to monitor (e.g., `!abc123:example.com`). If omitted, the bot monitors all joined rooms. |
 | `require_mention` | boolean | no | `false` | When `true`, only process messages that mention the bot's user ID. |
 | `allowed_without_mention` | list of strings | no | — | Room IDs that bypass `require_mention`. Useful for DM rooms where you always want the bot to respond. |
+| `track_messages` | boolean | no | `false` | Enable in-flight message tracking for this channel. See [Messages](#section-messages). |
 
 #### Access Token File Format
 
@@ -227,6 +253,7 @@ Provides a stdin/stdout interactive CLI channel.
 | Key | Type | Required | Default | Description |
 |-----|------|----------|---------|-------------|
 | `enabled` | boolean | no | `false` | Enable or disable the local CLI channel. |
+| `track_messages` | boolean | no | `false` | Enable in-flight message tracking. See [Messages](#section-messages). |
 
 When enabled, LibreClaw presents a `> ` prompt on stdout and reads
 lines from stdin. Each line is treated as an inbound message. The
@@ -244,6 +271,7 @@ Controls AI session lifecycle and persistence.
 | `timeout_minutes` | integer | no | `30` | Inactivity timeout in minutes. Sessions with no activity for this long are reaped (closed and removed). The reaper runs every 60 seconds. |
 | `persist_dir` | string | no | — | Directory where `sessions.yaml` is stored for session persistence across restarts. Tilde-expanded. If omitted, sessions are not persisted. |
 | `routing_mode` | string | no | `"sender_room"` | Controls how messages are mapped to AI sessions. `"sender_room"` creates one session per sender per room. `"room"` creates one shared session per room (all senders share it). DMs always fall back to per-sender regardless of mode. Unknown values warn and default to `"sender_room"`. |
+| `command_allowed_users` | list of strings | no | — | Matrix user IDs allowed to run session management commands (`!list_sessions`, `!close_session`, `!switch_session`, `!rm_session`). If omitted, these commands are hidden and unavailable to all users. |
 
 ### Session Persistence
 
@@ -252,14 +280,41 @@ When `persist_dir` is set, LibreClaw saves the session map to
 loads this file and recreates sessions with their stored AI session IDs,
 enabling `claude -p --resume` to continue conversations.
 
-The file format:
+The file format (enriched with conversation metadata):
 
 ```yaml
 sessions:
-  "matrix:!room:@user": "session-uuid-here"
-  "local:dm:local-user": "another-uuid"
-  "cron::heartbeat": "cron-session-uuid"
+  "matrix:!room:@user":
+    ai_session_id: "session-uuid-here"
+    sender: "@user:example.com"
+    channel: "matrix"
+    room: "!room:example.com"
+    prompt_preview: "Can you help me with..."
+    created_at: 1740000000
+  "cron::heartbeat":
+    ai_session_id: "cron-session-uuid"
+
+session_archive:
+  - key: "matrix:!room:@user"
+    ai_session_id: "old-session-uuid"
+    prompt_preview: "Previous conversation about..."
+    created_at: 1739000000
+    closed_at: 1740000000
 ```
+
+The old format (plain scalar `session_key: "uuid"`) is still supported
+for backward compatibility and is transparently upgraded on next save.
+
+### Session Archive
+
+Closed sessions are preserved in the archive section of `sessions.yaml`.
+Archived sessions can be switched back to via `!switch_session`, which
+swaps the active AI session ID with the archived one. The session
+management commands (`!list_sessions`, `!close_session`,
+`!switch_session`, `!rm_session`) are gated by `command_allowed_users`.
+
+Use `libreclaw --sessions` to inspect session state from the CLI without
+starting the application.
 
 ### Session Keys
 
@@ -288,6 +343,82 @@ Key components:
 
 DMs (no room_id) always include the sender regardless of routing mode.
 Cron-originated sessions use the format `"cron::job_name"`.
+
+---
+
+## Section: `messages`
+
+Controls in-flight message tracking. When a channel has `track_messages:
+true`, each message is tracked from "received" through "AI response
+delivered". If LibreClaw restarts while messages are in-flight, it
+resumes each Claude session and routes the response back to the original
+channel/room.
+
+| Key | Type | Required | Default | Description |
+|-----|------|----------|---------|-------------|
+| `command_allowed_users` | list of strings | no | — | User IDs allowed to run message tracking commands (`!messages`, `!rm_message`). If omitted, these commands are hidden and unavailable. |
+
+### How It Works
+
+1. When a message arrives on a channel with `track_messages: true`, it
+   is registered in the message tracker with a unique ID (e.g.,
+   `msg-1-1740000000`).
+2. The tracker persists to `messages.yaml` in the `persist_dir`.
+3. When the AI response is delivered (or fails), the message is
+   removed from the tracker.
+4. On restart, any messages still in the tracker are resumed: LibreClaw
+   sets the AI session ID, sends `"continue"` to the session, and
+   routes the response back to the original channel/room.
+
+### Tracked Message State
+
+Messages are persisted to `messages.yaml`:
+
+```yaml
+messages:
+  - id: "msg-1-1740000000"
+    session_key: "matrix:!room:@alice"
+    ai_session_id: "uuid-abc-123"
+    channel: "matrix"
+    room: "!room:example.com"
+    sender: "@alice:example.com"
+    body_preview: "Can you help me with..."
+    received_at: 1740000000
+```
+
+Use `libreclaw --messages` to inspect in-flight messages from the CLI
+without starting the application.
+
+---
+
+## Section: `commands`
+
+Config-defined commands that are dispatched when an inbound message
+matches `!<name>`. Commands short-circuit the AI pipeline -- the
+response comes directly from the command output, not from the AI.
+
+See [Commands](commands.md) for the full reference.
+
+| Key | Type | Required | Default | Description |
+|-----|------|----------|---------|-------------|
+| `name` | string | yes | — | Trigger word (without `!`). |
+| `description` | string | no | — | One-line description shown in `!help`. |
+| `payload_kind` | string | yes | — | `"shell_command"` or `"ai_prompt"`. |
+| `command` | string | conditional | — | Shell command (when `payload_kind` is `"shell_command"`). |
+| `prompt` | string | conditional | — | AI prompt (when `payload_kind` is `"ai_prompt"`). |
+| `channels` | list of strings | no | — | Room IDs where this command is available. Omit for everywhere. |
+
+### `allow_bang_passthrough`
+
+Top-level list of room IDs where unrecognized `!`-prefixed messages are
+allowed through to the AI instead of being blocked. By default, messages
+starting with `!` that don't match any command or plugin are silently
+dropped.
+
+```yaml
+allow_bang_passthrough:
+  - "!roomid:matrix.example.com"
+```
 
 ---
 
@@ -509,6 +640,8 @@ AI prompt jobs get their own persistent session (keyed as
 | `-h` | `--help` | — | Print help text and exit. |
 | — | `--generate-config` | — | Print a starter config YAML to stdout and exit. |
 | — | `--generate-systemd-service` | — | Print a systemd user service unit to stdout and exit. |
+| — | `--messages` | — | List in-flight tracked messages from `messages.yaml` and exit. Requires config (for `persist_dir`). |
+| — | `--sessions` | — | List active and archived sessions from `sessions.yaml` and exit. Requires config (for `persist_dir`). |
 
 ---
 

@@ -186,4 +186,66 @@ lc_session_manager_load_sessions(
     GError          **error
 );
 
+/* ---- Session archive & listing ---- */
+
+/**
+ * lc_session_manager_archive_session:
+ * @self: an #LcSessionManager
+ * @session_key: the session key to archive
+ *
+ * Moves the current session's AI session ID into the archive and
+ * clears it from the active session. The next message on this
+ * session key will start a fresh AI conversation.
+ */
+void
+lc_session_manager_archive_session(
+    LcSessionManager *self,
+    const gchar      *session_key
+);
+
+/**
+ * lc_session_manager_restore_archived:
+ * @self: an #LcSessionManager
+ * @session_key: the session key to restore into
+ * @ai_session_id: the archived AI session UUID to restore
+ *
+ * Swaps the current session's AI session ID with the specified
+ * archived one. The previously active ID is archived.
+ *
+ * Returns: %TRUE if the UUID was found and restored
+ */
+gboolean
+lc_session_manager_restore_archived(
+    LcSessionManager *self,
+    const gchar      *session_key,
+    const gchar      *ai_session_id
+);
+
+/**
+ * lc_session_manager_remove_archived:
+ * @self: an #LcSessionManager
+ * @ai_session_id: the archived AI session UUID to remove
+ *
+ * Removes an archived session by its AI session UUID.
+ *
+ * Returns: %TRUE if found and removed
+ */
+gboolean
+lc_session_manager_remove_archived(
+    LcSessionManager *self,
+    const gchar      *ai_session_id
+);
+
+/**
+ * lc_session_manager_format_sessions:
+ * @self: an #LcSessionManager
+ *
+ * Builds a human-readable listing of all active sessions and
+ * archived sessions.
+ *
+ * Returns: (transfer full): a formatted string. Free with g_free().
+ */
+gchar *
+lc_session_manager_format_sessions(LcSessionManager *self);
+
 G_END_DECLS

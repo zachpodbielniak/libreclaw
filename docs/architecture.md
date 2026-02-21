@@ -201,8 +201,22 @@ components: channel, room, sender, thread. Implements `GHashFunc` and
 
 - Maximum session limit enforcement
 - Periodic reap timer (every 60 seconds) for expired sessions
-- Persistence to/from `sessions.yaml` via yaml-glib
+- Persistence to/from `sessions.yaml` via yaml-glib (enriched format
+  with conversation metadata: sender, channel, room, prompt preview,
+  creation time)
+- Session archive for closed sessions (archive/restore/remove)
 - Get-or-create semantics
+
+**LcMessageTracker** -- Tracks in-flight messages from "received" to
+"AI response delivered". Persists to `messages.yaml` via yaml-glib.
+Features:
+
+- Per-channel opt-in via `track_messages: true`
+- Auto-generated message IDs (`msg-<seq>-<timestamp>`)
+- Body preview truncation (~50 chars at word boundary)
+- Auto-save on add/remove
+- Resume-on-startup: resends "continue" for messages still in-flight
+  after a restart
 
 ### Configuration (`src/config/`)
 
@@ -349,6 +363,7 @@ build/
 - `LcChannel` -- messaging channel
 - `LcMessageFilter` -- message filtering (priority-sorted)
 - `LcCommandHandler` -- bot command handling (short-circuits AI)
+- `LcHealthMonitor` -- health status reporting
 
 ### Derivable Types (`G_DECLARE_DERIVABLE_TYPE`)
 
@@ -358,12 +373,13 @@ build/
 
 - `LcApp`, `LcRouter`, `LcChannelManager`, `LcMatrixChannel`,
   `LcLocalChannel`, `LcSessionManager`, `LcSession`,
-  `LcCronScheduler`, `LcConfig`, `LcAgentContext`, `LcPluginManager`
+  `LcMessageTracker`, `LcCronScheduler`, `LcConfig`,
+  `LcAgentContext`, `LcPluginManager`
 
 ### Boxed Types (`G_DEFINE_BOXED_TYPE`)
 
 - `LcInboundMessage`, `LcOutboundMessage`, `LcSessionKey`,
-  `LcCronJob`, `LcChannelInfo`
+  `LcCronJob`, `LcChannelInfo`, `LcAttachment`, `LcHooks`
 
 ### Enumerations
 
@@ -373,6 +389,9 @@ build/
 | `LcSessionState` | `IDLE`, `PROCESSING`, `ERROR` |
 | `LcCronPayloadKind` | `SHELL_COMMAND`, `AI_PROMPT` |
 | `LcMessageOrigin` | `CHANNEL`, `CRON`, `INTERNAL` |
+| `LcAttachmentKind` | `IMAGE`, `FILE`, `AUDIO`, `VIDEO` |
+| `LcHealthStatus` | `HEALTHY`, `DEGRADED`, `UNHEALTHY` |
+| `LcChannelCapability` | `SEND_TEXT`, `SEND_HTML`, `TYPING_INDICATOR`, `THREADS`, `REACTIONS`, `ATTACHMENTS` (bitmask) |
 
 ## Error Handling
 
@@ -411,23 +430,28 @@ Introspection toolchain.
 
 ## Testing
 
-13 test suites with 52+ test cases using GLib's GTest framework.
+16 test suites with 113 test cases using GLib's GTest framework.
 Tests compile against the static library.
 
 | Test Suite | Tests | Coverage |
 |------------|-------|----------|
 | `test-message` | 5 | Inbound/outbound creation, copy, mentions |
 | `test-session-key` | 5 | Parsing, to_string, hash/equal, copy |
-| `test-router` | 3 | Resolve with room, DM, thread |
+| `test-router` | 6 | Resolve with room, DM, thread, room mode |
 | `test-channel-info` | 2 | Creation, copy |
-| `test-cron-job` | 3 | Shell command, AI prompt, copy |
-| `test-config` | 4 | Valid load, missing file, channel/cron settings |
+| `test-attachment` | 7 | New, nulls, copy, boxed type, message integration |
+| `test-enums` | 6 | Channel state, attachment kind, message status, capabilities |
+| `test-cron-job` | 5 | Shell command, AI prompt, copy, output routing |
+| `test-cron-scheduler` | 5 | New, add/remove jobs, start/stop, multiple |
+| `test-config` | 14 | Valid load, missing file, channels, cron, hooks, heartbeat, permissions |
 | `test-agent-context` | 3 | New, identity loading, missing files |
 | `test-plugin` | 9 | Type hierarchy, lifecycle, interfaces, manager |
 | `test-channel-manager` | 5 | Register, duplicate, unregister, list, lookup |
-| `test-cron-scheduler` | 5 | New, add/remove jobs, start/stop, multiple |
 | `test-local-channel` | 3 | Defaults, prompt, interface check |
-| `test-session` | 5 | Initial state, activity, expiry, properties |
+| `test-hooks` | 13 | New, set/get, copy, run, env vars, multiple commands, hook points |
+| `test-session` | 9 | Initial state, activity, expiry, properties, hooks, metadata |
+| `test-session-manager` | 18 | Create, lookup, limit, remove, list, hooks, persistence, archive, restore, format |
+| `test-message-tracker` | 13 | New, add/remove, list, body preview, format, persistence, null handling |
 
 Run tests:
 
@@ -465,17 +489,23 @@ libreclaw/
 │   ├── session/
 │   │   ├── lc-session.{h,c}           # AI session wrapper
 │   │   ├── lc-session-key.{h,c}       # Session hash key
-│   │   └── lc-session-manager.{h,c}   # Session pool
+│   │   ├── lc-session-manager.{h,c}   # Session pool with archive
+│   │   └── lc-message-tracker.{h,c}   # In-flight message tracker
 │   ├── config/
 │   │   └── lc-config.{h,c}            # YAML config loader
 │   ├── cron/
 │   │   ├── lc-cron-job.{h,c}          # Cron job definition
 │   │   └── lc-cron-scheduler.{h,c}    # Timer-based scheduler
+│   ├── command/
+│   │   └── lc-command.{h,c}           # Config-defined bot commands
+│   ├── hooks/
+│   │   └── lc-hooks.{h,c}            # Lifecycle hooks
 │   ├── agent/
 │   │   └── lc-agent-context.{h,c}     # Identity / system prompt
 │   ├── interfaces/
 │   │   ├── lc-message-filter.{h,c}    # Message filter interface
-│   │   └── lc-command-handler.{h,c}   # Command handler interface
+│   │   ├── lc-command-handler.{h,c}   # Command handler interface
+│   │   └── lc-health-monitor.{h,c}    # Health monitoring interface
 │   └── plugin/
 │       ├── lc-plugin.{h,c}            # Plugin base class
 │       └── lc-plugin-manager.{h,c}    # Plugin loader/manager

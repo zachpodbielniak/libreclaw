@@ -1,0 +1,493 @@
+/* SPDX-License-Identifier: AGPL-3.0-or-later
+ * Copyright (C) 2026
+ *
+ * test-message-tracker.c - Unit tests for LcMessageTracker
+ *
+ * These tests exercise the in-flight message tracker: creation,
+ * add/remove, listing, formatting, and YAML persistence. The actual
+ * AI backend is not invoked.
+ */
+
+#include "libreclaw.h"
+#include <glib/gstdio.h>
+
+/* ========================================================================= */
+/* Helper: create a temp directory for persistence tests                     */
+/* ========================================================================= */
+
+static gchar *
+create_temp_dir(void)
+{
+    gchar *dir;
+
+    dir = g_dir_make_tmp("lc-test-tracker-XXXXXX", NULL);
+    g_assert_nonnull(dir);
+    return dir;
+}
+
+static void
+remove_temp_dir(const gchar *dir)
+{
+    g_autofree gchar *filepath = NULL;
+
+    filepath = g_build_filename(dir, "messages.yaml", NULL);
+    g_unlink(filepath);
+    g_rmdir(dir);
+}
+
+/* ========================================================================= */
+/* Tests                                                                     */
+/* ========================================================================= */
+
+/**
+ * test_tracker_new:
+ *
+ * Verifies that a newly created tracker starts with zero messages.
+ */
+static void
+test_tracker_new(void)
+{
+    g_autoptr(LcMessageTracker) tracker = NULL;
+
+    tracker = lc_message_tracker_new(NULL);
+    g_assert_nonnull(tracker);
+    g_assert_cmpuint(lc_message_tracker_get_count(tracker), ==, 0);
+}
+
+/**
+ * test_tracker_add_and_count:
+ *
+ * Verifies that adding messages increments the count and returns
+ * non-NULL message IDs.
+ */
+static void
+test_tracker_add_and_count(void)
+{
+    g_autoptr(LcMessageTracker) tracker = NULL;
+    g_autofree gchar *dir = NULL;
+    const gchar *id1;
+    const gchar *id2;
+
+    dir = create_temp_dir();
+    tracker = lc_message_tracker_new(dir);
+
+    id1 = lc_message_tracker_add(
+        tracker, "matrix:!room:@alice",
+        "uuid-1", "matrix", "!room:server.com",
+        "@alice:server.com", "Hello world");
+    g_assert_nonnull(id1);
+    g_assert_cmpuint(lc_message_tracker_get_count(tracker), ==, 1);
+
+    id2 = lc_message_tracker_add(
+        tracker, "matrix:!room:@bob",
+        "uuid-2", "matrix", "!room:server.com",
+        "@bob:server.com", "Another message");
+    g_assert_nonnull(id2);
+    g_assert_cmpuint(lc_message_tracker_get_count(tracker), ==, 2);
+
+    /* IDs should be unique */
+    g_assert_cmpstr(id1, !=, id2);
+
+    remove_temp_dir(dir);
+}
+
+/**
+ * test_tracker_remove:
+ *
+ * Verifies that removing a tracked message decrements the count
+ * and that removing a nonexistent ID returns FALSE.
+ */
+static void
+test_tracker_remove(void)
+{
+    g_autoptr(LcMessageTracker) tracker = NULL;
+    g_autofree gchar *dir = NULL;
+    const gchar *id;
+    g_autofree gchar *id_copy = NULL;
+    gboolean removed;
+
+    dir = create_temp_dir();
+    tracker = lc_message_tracker_new(dir);
+
+    id = lc_message_tracker_add(
+        tracker, "key-1", NULL, "local", NULL,
+        "user1", "Test message");
+    g_assert_nonnull(id);
+    id_copy = g_strdup(id);
+
+    g_assert_cmpuint(lc_message_tracker_get_count(tracker), ==, 1);
+
+    removed = lc_message_tracker_remove(tracker, id_copy);
+    g_assert_true(removed);
+    g_assert_cmpuint(lc_message_tracker_get_count(tracker), ==, 0);
+
+    /* Removing again should return FALSE */
+    removed = lc_message_tracker_remove(tracker, id_copy);
+    g_assert_false(removed);
+
+    /* Removing a nonexistent ID */
+    removed = lc_message_tracker_remove(tracker, "nonexistent-id");
+    g_assert_false(removed);
+
+    remove_temp_dir(dir);
+}
+
+/**
+ * test_tracker_list:
+ *
+ * Verifies that lc_message_tracker_list returns all tracked messages
+ * and that accessors return the expected values.
+ */
+static void
+test_tracker_list(void)
+{
+    g_autoptr(LcMessageTracker) tracker = NULL;
+    g_autofree gchar *dir = NULL;
+    GList *list;
+    const LcTrackedMessage *msg;
+
+    dir = create_temp_dir();
+    tracker = lc_message_tracker_new(dir);
+
+    lc_message_tracker_add(
+        tracker, "matrix:!room:@alice",
+        "uuid-abc", "matrix", "!room:example.com",
+        "@alice:example.com", "First message");
+
+    lc_message_tracker_add(
+        tracker, "local:dm:bob",
+        NULL, "local", NULL,
+        "bob", "Second message");
+
+    list = lc_message_tracker_list(tracker);
+    g_assert_cmpuint(g_list_length(list), ==, 2);
+
+    /* Check first message accessors */
+    msg = (const LcTrackedMessage *)list->data;
+    g_assert_nonnull(lc_tracked_message_get_id(msg));
+    g_assert_cmpstr(lc_tracked_message_get_session_key(msg), ==,
+                    "matrix:!room:@alice");
+    g_assert_cmpstr(lc_tracked_message_get_ai_session_id(msg), ==,
+                    "uuid-abc");
+    g_assert_cmpstr(lc_tracked_message_get_channel(msg), ==, "matrix");
+    g_assert_cmpstr(lc_tracked_message_get_room(msg), ==,
+                    "!room:example.com");
+    g_assert_cmpstr(lc_tracked_message_get_sender(msg), ==,
+                    "@alice:example.com");
+    g_assert_cmpstr(lc_tracked_message_get_body_preview(msg), ==,
+                    "First message");
+    g_assert_cmpint(lc_tracked_message_get_received_at(msg), >, 0);
+
+    /* Check second message - NULL ai_session_id and room */
+    msg = (const LcTrackedMessage *)list->next->data;
+    g_assert_null(lc_tracked_message_get_ai_session_id(msg));
+    g_assert_null(lc_tracked_message_get_room(msg));
+    g_assert_cmpstr(lc_tracked_message_get_sender(msg), ==, "bob");
+
+    g_list_free(list);
+    remove_temp_dir(dir);
+}
+
+/**
+ * test_tracker_body_preview_truncation:
+ *
+ * Verifies that long message bodies are truncated to ~50 characters
+ * at a word boundary, and that short bodies are kept as-is.
+ */
+static void
+test_tracker_body_preview_truncation(void)
+{
+    g_autoptr(LcMessageTracker) tracker = NULL;
+    g_autofree gchar *dir = NULL;
+    GList *list;
+    const LcTrackedMessage *msg;
+    const gchar *long_body =
+        "This is a very long message body that should be truncated "
+        "at approximately fifty characters at a word boundary";
+    const gchar *short_body = "Short message";
+
+    dir = create_temp_dir();
+    tracker = lc_message_tracker_new(dir);
+
+    lc_message_tracker_add(tracker, "key-1", NULL, "local",
+                           NULL, "user", long_body);
+    lc_message_tracker_add(tracker, "key-2", NULL, "local",
+                           NULL, "user", short_body);
+
+    list = lc_message_tracker_list(tracker);
+
+    /* Long body should be truncated */
+    msg = (const LcTrackedMessage *)list->data;
+    g_assert_cmpuint(strlen(lc_tracked_message_get_body_preview(msg)),
+                     <=, 50);
+
+    /* Short body should be kept as-is */
+    msg = (const LcTrackedMessage *)list->next->data;
+    g_assert_cmpstr(lc_tracked_message_get_body_preview(msg), ==,
+                    "Short message");
+
+    g_list_free(list);
+    remove_temp_dir(dir);
+}
+
+/**
+ * test_tracker_null_body:
+ *
+ * Verifies that a NULL body is handled gracefully with "(empty)".
+ */
+static void
+test_tracker_null_body(void)
+{
+    g_autoptr(LcMessageTracker) tracker = NULL;
+    g_autofree gchar *dir = NULL;
+    GList *list;
+    const LcTrackedMessage *msg;
+
+    dir = create_temp_dir();
+    tracker = lc_message_tracker_new(dir);
+
+    lc_message_tracker_add(tracker, "key-1", NULL, "local",
+                           NULL, "user", NULL);
+
+    list = lc_message_tracker_list(tracker);
+    msg = (const LcTrackedMessage *)list->data;
+    g_assert_cmpstr(lc_tracked_message_get_body_preview(msg), ==,
+                    "(empty)");
+
+    g_list_free(list);
+    remove_temp_dir(dir);
+}
+
+/**
+ * test_tracker_format_empty:
+ *
+ * Verifies that formatting an empty tracker produces a sensible string.
+ */
+static void
+test_tracker_format_empty(void)
+{
+    g_autoptr(LcMessageTracker) tracker = NULL;
+    g_autofree gchar *dir = NULL;
+    g_autofree gchar *output = NULL;
+
+    dir = create_temp_dir();
+    tracker = lc_message_tracker_new(dir);
+
+    output = lc_message_tracker_format(tracker);
+    g_assert_nonnull(output);
+    g_assert_nonnull(strstr(output, "(none)"));
+
+    g_rmdir(dir);
+}
+
+/**
+ * test_tracker_format_with_messages:
+ *
+ * Verifies that formatting with messages includes expected fields.
+ */
+static void
+test_tracker_format_with_messages(void)
+{
+    g_autoptr(LcMessageTracker) tracker = NULL;
+    g_autofree gchar *dir = NULL;
+    g_autofree gchar *output = NULL;
+
+    dir = create_temp_dir();
+    tracker = lc_message_tracker_new(dir);
+
+    lc_message_tracker_add(tracker, "matrix:!room:@alice",
+        "uuid-123", "matrix", "!room:server.com",
+        "@alice:server.com", "Hello world");
+
+    output = lc_message_tracker_format(tracker);
+    g_assert_nonnull(output);
+    g_assert_nonnull(strstr(output, "In-flight messages (1)"));
+    g_assert_nonnull(strstr(output, "matrix:!room:@alice"));
+    g_assert_nonnull(strstr(output, "uuid-123"));
+    g_assert_nonnull(strstr(output, "@alice:server.com"));
+    g_assert_nonnull(strstr(output, "Hello world"));
+
+    remove_temp_dir(dir);
+}
+
+/**
+ * test_tracker_persistence_save_load:
+ *
+ * Verifies that saving and loading round-trips all tracked messages
+ * correctly through YAML persistence.
+ */
+static void
+test_tracker_persistence_save_load(void)
+{
+    g_autoptr(LcMessageTracker) tracker = NULL;
+    g_autoptr(LcMessageTracker) tracker2 = NULL;
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *dir = NULL;
+    GList *list;
+    const LcTrackedMessage *msg;
+    gboolean ret;
+
+    dir = create_temp_dir();
+
+    /* Create tracker and add messages */
+    tracker = lc_message_tracker_new(dir);
+    lc_message_tracker_add(
+        tracker, "matrix:!room:@alice",
+        "uuid-abc", "matrix", "!room:example.com",
+        "@alice:example.com", "Hello world");
+    lc_message_tracker_add(
+        tracker, "local:dm:bob",
+        "uuid-def", "local", NULL,
+        "bob", "Another message");
+
+    /* Load into a fresh tracker */
+    tracker2 = lc_message_tracker_new(dir);
+    ret = lc_message_tracker_load(tracker2, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+
+    g_assert_cmpuint(lc_message_tracker_get_count(tracker2), ==, 2);
+
+    list = lc_message_tracker_list(tracker2);
+    msg = (const LcTrackedMessage *)list->data;
+    g_assert_cmpstr(lc_tracked_message_get_session_key(msg), ==,
+                    "matrix:!room:@alice");
+    g_assert_cmpstr(lc_tracked_message_get_ai_session_id(msg), ==,
+                    "uuid-abc");
+    g_assert_cmpstr(lc_tracked_message_get_channel(msg), ==, "matrix");
+    g_assert_cmpstr(lc_tracked_message_get_room(msg), ==,
+                    "!room:example.com");
+    g_assert_cmpstr(lc_tracked_message_get_sender(msg), ==,
+                    "@alice:example.com");
+    g_assert_cmpstr(lc_tracked_message_get_body_preview(msg), ==,
+                    "Hello world");
+
+    msg = (const LcTrackedMessage *)list->next->data;
+    g_assert_cmpstr(lc_tracked_message_get_session_key(msg), ==,
+                    "local:dm:bob");
+    g_assert_null(lc_tracked_message_get_room(msg));
+
+    g_list_free(list);
+    remove_temp_dir(dir);
+}
+
+/**
+ * test_tracker_load_nonexistent:
+ *
+ * Verifies that loading from a directory with no messages.yaml
+ * succeeds silently (first run scenario).
+ */
+static void
+test_tracker_load_nonexistent(void)
+{
+    g_autoptr(LcMessageTracker) tracker = NULL;
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *dir = NULL;
+    gboolean ret;
+
+    dir = create_temp_dir();
+    tracker = lc_message_tracker_new(dir);
+
+    ret = lc_message_tracker_load(tracker, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+    g_assert_cmpuint(lc_message_tracker_get_count(tracker), ==, 0);
+
+    g_rmdir(dir);
+}
+
+/**
+ * test_tracker_load_null_persist_dir:
+ *
+ * Verifies that loading with no persist_dir configured returns
+ * TRUE without error.
+ */
+static void
+test_tracker_load_null_persist_dir(void)
+{
+    g_autoptr(LcMessageTracker) tracker = NULL;
+    g_autoptr(GError) error = NULL;
+    gboolean ret;
+
+    tracker = lc_message_tracker_new(NULL);
+
+    ret = lc_message_tracker_load(tracker, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+}
+
+/**
+ * test_tracker_save_null_persist_dir:
+ *
+ * Verifies that saving with no persist_dir returns FALSE with error.
+ */
+static void
+test_tracker_save_null_persist_dir(void)
+{
+    g_autoptr(LcMessageTracker) tracker = NULL;
+    g_autoptr(GError) error = NULL;
+    gboolean ret;
+
+    tracker = lc_message_tracker_new(NULL);
+
+    ret = lc_message_tracker_save(tracker, &error);
+    g_assert_false(ret);
+    g_assert_nonnull(error);
+}
+
+/**
+ * test_tracker_null_accessors:
+ *
+ * Verifies that accessors return NULL/0 for a NULL message pointer.
+ */
+static void
+test_tracker_null_accessors(void)
+{
+    g_assert_null(lc_tracked_message_get_id(NULL));
+    g_assert_null(lc_tracked_message_get_session_key(NULL));
+    g_assert_null(lc_tracked_message_get_ai_session_id(NULL));
+    g_assert_null(lc_tracked_message_get_channel(NULL));
+    g_assert_null(lc_tracked_message_get_room(NULL));
+    g_assert_null(lc_tracked_message_get_sender(NULL));
+    g_assert_null(lc_tracked_message_get_body_preview(NULL));
+    g_assert_cmpint(lc_tracked_message_get_received_at(NULL), ==, 0);
+}
+
+/* ========================================================================= */
+/* main                                                                      */
+/* ========================================================================= */
+
+int
+main(int argc, char *argv[])
+{
+    g_test_init(&argc, &argv, NULL);
+
+    g_test_add_func("/message-tracker/new",
+                    test_tracker_new);
+    g_test_add_func("/message-tracker/add-and-count",
+                    test_tracker_add_and_count);
+    g_test_add_func("/message-tracker/remove",
+                    test_tracker_remove);
+    g_test_add_func("/message-tracker/list",
+                    test_tracker_list);
+    g_test_add_func("/message-tracker/body-preview-truncation",
+                    test_tracker_body_preview_truncation);
+    g_test_add_func("/message-tracker/null-body",
+                    test_tracker_null_body);
+    g_test_add_func("/message-tracker/format-empty",
+                    test_tracker_format_empty);
+    g_test_add_func("/message-tracker/format-with-messages",
+                    test_tracker_format_with_messages);
+    g_test_add_func("/message-tracker/persistence-save-load",
+                    test_tracker_persistence_save_load);
+    g_test_add_func("/message-tracker/load-nonexistent",
+                    test_tracker_load_nonexistent);
+    g_test_add_func("/message-tracker/load-null-persist-dir",
+                    test_tracker_load_null_persist_dir);
+    g_test_add_func("/message-tracker/save-null-persist-dir",
+                    test_tracker_save_null_persist_dir);
+    g_test_add_func("/message-tracker/null-accessors",
+                    test_tracker_null_accessors);
+
+    return g_test_run();
+}

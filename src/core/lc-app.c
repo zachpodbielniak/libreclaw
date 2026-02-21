@@ -38,6 +38,7 @@ typedef struct {
     LcInboundMessage *inbound;
     gchar            *channel_id;
     gchar            *room_id;
+    gchar            *tracked_message_id;
     guint             typing_timer_id;
 } MessageHandlerData;
 
@@ -51,10 +52,11 @@ message_handler_data_new(
 
     data = g_slice_new0(MessageHandlerData);
     g_weak_ref_init(&data->app, app);
-    data->inbound         = lc_inbound_message_copy(inbound);
-    data->channel_id      = g_strdup(channel_id);
-    data->room_id         = g_strdup(lc_inbound_message_get_room_id(inbound));
-    data->typing_timer_id = 0;
+    data->inbound            = lc_inbound_message_copy(inbound);
+    data->channel_id         = g_strdup(channel_id);
+    data->room_id            = g_strdup(lc_inbound_message_get_room_id(inbound));
+    data->tracked_message_id = NULL;
+    data->typing_timer_id    = 0;
 
     return data;
 }
@@ -75,6 +77,7 @@ message_handler_data_free(MessageHandlerData *data)
     lc_inbound_message_free(data->inbound);
     g_free(data->channel_id);
     g_free(data->room_id);
+    g_free(data->tracked_message_id);
     g_slice_free(MessageHandlerData, data);
 }
 
@@ -97,6 +100,7 @@ struct _LcApp {
     LcAgentContext   *agent_context;
     LcSessionManager *session_manager;
     LcChannelManager *channel_manager;
+    LcMessageTracker *message_tracker;
     LcRouter         *router;
     LcPluginManager  *plugin_manager;
     LcCronScheduler  *cron_scheduler;
@@ -151,6 +155,10 @@ static void on_command_shell_finish(GObject      *source,
 static void on_command_ai_finish(GObject      *source,
                                  GAsyncResult *result,
                                  gpointer      user_data);
+
+static void on_resume_message_finish(GObject      *source,
+                                     GAsyncResult *result,
+                                     gpointer      user_data);
 
 /* ------------------------------------------------------------------ */
 /* Custom command dispatch helpers                                     */
@@ -252,6 +260,102 @@ command_send_response(
 
     lc_channel_send_message_async(channel, msg, NULL, NULL, NULL);
     lc_outbound_message_free(msg);
+}
+
+/* ------------------------------------------------------------------ */
+/* Resume message data                                                 */
+/* ------------------------------------------------------------------ */
+
+/**
+ * ResumeData:
+ * @app_ref: weak reference to the owning #LcApp
+ * @tracked_message_id: the message tracker entry to clean up (owned)
+ * @channel_id: the channel to route the response to (owned)
+ * @room_id: (nullable): the room to route the response to (owned)
+ *
+ * Context for resuming an in-flight message after restart.
+ */
+typedef struct {
+    GWeakRef  app_ref;
+    gchar    *tracked_message_id;
+    gchar    *channel_id;
+    gchar    *room_id;
+} ResumeData;
+
+static ResumeData *
+resume_data_new(
+    LcApp       *app,
+    const gchar *tracked_message_id,
+    const gchar *channel_id,
+    const gchar *room_id
+){
+    ResumeData *data;
+
+    data = g_slice_new0(ResumeData);
+    g_weak_ref_init(&data->app_ref, app);
+    data->tracked_message_id = g_strdup(tracked_message_id);
+    data->channel_id         = g_strdup(channel_id);
+    data->room_id            = g_strdup(room_id);
+
+    return data;
+}
+
+static void
+resume_data_free(ResumeData *data)
+{
+    if (data == NULL)
+        return;
+
+    g_weak_ref_clear(&data->app_ref);
+    g_free(data->tracked_message_id);
+    g_free(data->channel_id);
+    g_free(data->room_id);
+    g_slice_free(ResumeData, data);
+}
+
+/* ------------------------------------------------------------------ */
+/* Permission check helper                                             */
+/* ------------------------------------------------------------------ */
+
+/**
+ * is_user_allowed_for:
+ * @self: the #LcApp instance
+ * @command_group: "session" or "messages"
+ * @sender_id: the user ID to check
+ *
+ * Checks whether a sender is in the allowed users list for the given
+ * command group. Default: nobody is allowed (returns %FALSE).
+ *
+ * Returns: %TRUE if the user is allowed
+ */
+static gboolean
+is_user_allowed_for(
+    LcApp       *self,
+    const gchar *command_group,
+    const gchar *sender_id
+){
+    GStrv allowed;
+    guint i;
+
+    if (sender_id == NULL)
+        return FALSE;
+
+    if (g_strcmp0(command_group, "session") == 0)
+        allowed = lc_config_get_session_command_allowed_users(self->config);
+    else if (g_strcmp0(command_group, "messages") == 0)
+        allowed = lc_config_get_message_command_allowed_users(self->config);
+    else
+        return FALSE;
+
+    if (allowed == NULL)
+        return FALSE;
+
+    for (i = 0; allowed[i] != NULL; i++) {
+        if (g_strcmp0(allowed[i], sender_id) == 0)
+            return TRUE;
+    }
+
+    return FALSE;
 }
 
 /* ------------------------------------------------------------------ */
@@ -373,6 +477,7 @@ lc_app_dispose(GObject *object)
     g_clear_object(&self->agent_context);
     g_clear_object(&self->session_manager);
     g_clear_object(&self->channel_manager);
+    g_clear_object(&self->message_tracker);
     g_clear_object(&self->router);
 
     if (self->plugin_manager != NULL)
@@ -401,6 +506,7 @@ lc_app_init(LcApp *self)
     self->agent_context  = NULL;
     self->session_manager = NULL;
     self->channel_manager = NULL;
+    self->message_tracker = NULL;
     self->router         = NULL;
     self->plugin_manager = NULL;
     self->cron_scheduler    = NULL;
@@ -546,6 +652,24 @@ lc_app_run(LcApp *self)
                 g_warning("Failed to load persisted sessions: %s",
                           error->message);
                 g_clear_error(&error);
+            }
+        }
+    }
+
+    /* ---- 3b. Create message tracker ---- */
+    {
+        const gchar *persist_dir;
+
+        persist_dir = lc_config_get_session_persist_dir(self->config);
+        self->message_tracker = lc_message_tracker_new(persist_dir);
+
+        if (persist_dir != NULL) {
+            GError *mt_error = NULL;
+
+            if (!lc_message_tracker_load(self->message_tracker, &mt_error)) {
+                g_warning("Failed to load message tracker: %s",
+                          mt_error->message);
+                g_error_free(mt_error);
             }
         }
     }
@@ -823,16 +947,96 @@ on_channels_connected(
     GAsyncResult *result,
     gpointer      user_data
 ){
+    LcApp            *self    = LC_APP(user_data);
     LcChannelManager *manager = LC_CHANNEL_MANAGER(source);
     GError           *error   = NULL;
-
-    (void)user_data;
 
     if (!lc_channel_manager_connect_all_finish(manager, result, &error)) {
         g_warning("Some channels failed to connect: %s", error->message);
         g_error_free(error);
     } else {
         g_info("All channels connected successfully");
+    }
+
+    /* ---- Resume in-flight messages from previous run ---- */
+    {
+        GList *pending;
+        GList *iter;
+        guint  resumed = 0;
+
+        pending = lc_message_tracker_list(self->message_tracker);
+
+        for (iter = pending; iter != NULL; iter = iter->next) {
+            LcTrackedMessage *tmsg;
+            const gchar      *msg_session_key;
+            const gchar      *msg_ai_session_id;
+            const gchar      *msg_channel;
+            const gchar      *msg_room;
+            const gchar      *msg_id;
+            LcChannel        *chan;
+            LcSession        *session;
+            LcInboundMessage *resume_msg;
+            ResumeData       *rdata;
+
+            tmsg = (LcTrackedMessage *)iter->data;
+            msg_session_key  = lc_tracked_message_get_session_key(tmsg);
+            msg_ai_session_id = lc_tracked_message_get_ai_session_id(tmsg);
+            msg_channel      = lc_tracked_message_get_channel(tmsg);
+            msg_room         = lc_tracked_message_get_room(tmsg);
+            msg_id           = lc_tracked_message_get_id(tmsg);
+
+            /* Look up the originating channel */
+            chan = lc_channel_manager_get_channel(self->channel_manager,
+                                                  msg_channel);
+            if (chan == NULL) {
+                g_warning("Resume '%s': channel '%s' not available, skipping",
+                          msg_id, msg_channel ? msg_channel : "(null)");
+                continue;
+            }
+
+            /* Get or create the session */
+            session = lc_session_manager_get_or_create(
+                self->session_manager, msg_session_key);
+            if (session == NULL) {
+                g_warning("Resume '%s': session limit reached, skipping",
+                          msg_id);
+                continue;
+            }
+
+            /* Restore the AI session UUID for --resume */
+            if (msg_ai_session_id != NULL)
+                lc_session_set_ai_session_id(session, msg_ai_session_id);
+
+            /* Send "continue" as a synthetic inbound message */
+            resume_msg = lc_inbound_message_new(
+                msg_channel,
+                "resume",
+                "Resume",
+                msg_room,
+                NULL,       /* thread_id */
+                "continue",
+                0           /* timestamp */
+            );
+
+            rdata = resume_data_new(self, msg_id, msg_channel, msg_room);
+
+            g_info("Resume '%s': sending 'continue' to session '%s'",
+                   msg_id, msg_session_key);
+
+            lc_session_process_message_async(
+                session, resume_msg, NULL,
+                on_resume_message_finish,
+                rdata);
+
+            lc_inbound_message_free(resume_msg);
+            resumed++;
+        }
+
+        g_list_free(pending);
+
+        if (resumed > 0)
+            g_info("Resumed %u in-flight message(s) from previous run",
+                   resumed);
     }
 }
 
@@ -1036,6 +1240,27 @@ on_message_received(
 
                 g_string_append(help, "  !help -- Show this help message\n");
 
+                /* Add built-in session/message commands if user has access */
+                {
+                    const gchar *sid;
+
+                    sid = lc_inbound_message_get_sender_id(check_msg);
+
+                    if (is_user_allowed_for(self, "messages", sid)) {
+                        g_string_append(help,
+                            "  !messages -- List all in-flight messages\n"
+                            "  !rm_message <id> -- Cancel an in-flight message\n");
+                    }
+
+                    if (is_user_allowed_for(self, "session", sid)) {
+                        g_string_append(help,
+                            "  !list_sessions -- List active and archived sessions\n"
+                            "  !close_session -- Archive current session, start fresh\n"
+                            "  !switch_session <uuid> -- Restore an archived session\n"
+                            "  !rm_session <uuid> -- Remove a session permanently\n");
+                    }
+                }
+
                 {
                     GStrv    pt_rooms;
                     gboolean passthrough = FALSE;
@@ -1076,6 +1301,272 @@ on_message_received(
                 }
 
                 g_string_free(help, TRUE);
+                lc_inbound_message_free(filtered_msg);
+                return;
+            }
+
+            /* ---- Built-in !messages ---- */
+            if (cmd_word_len == 8 &&
+                strncmp(cmd_word, "messages", 8) == 0)
+            {
+                const gchar *sender_id;
+
+                sender_id = lc_inbound_message_get_sender_id(check_msg);
+
+                if (is_user_allowed_for(self, "messages", sender_id)) {
+                    g_autofree gchar  *listing = NULL;
+                    LcOutboundMessage *response;
+
+                    listing = lc_message_tracker_format(self->message_tracker);
+
+                    response = lc_outbound_message_new(
+                        channel_id, room_id, NULL,
+                        listing, NULL, thread_id);
+                    lc_channel_send_message_async(channel, response,
+                                                  NULL, NULL, NULL);
+                    lc_outbound_message_free(response);
+                }
+                /* silently ignore if not authorized */
+                lc_inbound_message_free(filtered_msg);
+                return;
+            }
+
+            /* ---- Built-in !rm_message <id> ---- */
+            if (cmd_word_len == 10 &&
+                strncmp(cmd_word, "rm_message", 10) == 0)
+            {
+                const gchar *sender_id;
+
+                sender_id = lc_inbound_message_get_sender_id(check_msg);
+
+                if (is_user_allowed_for(self, "messages", sender_id)) {
+                    const gchar       *arg = NULL;
+                    LcOutboundMessage *response;
+
+                    if (space != NULL) {
+                        arg = space + 1;
+                        while (*arg == ' ')
+                            arg++;
+                    }
+
+                    if (arg != NULL && arg[0] != '\0') {
+                        if (lc_message_tracker_remove(self->message_tracker,
+                                                       arg))
+                        {
+                            g_autofree gchar *reply = NULL;
+                            reply = g_strdup_printf(
+                                "Message '%s' removed.", arg);
+                            response = lc_outbound_message_new(
+                                channel_id, room_id, NULL,
+                                reply, NULL, thread_id);
+                        } else {
+                            g_autofree gchar *reply = NULL;
+                            reply = g_strdup_printf(
+                                "Message '%s' not found.", arg);
+                            response = lc_outbound_message_new(
+                                channel_id, room_id, NULL,
+                                reply, NULL, thread_id);
+                        }
+                    } else {
+                        response = lc_outbound_message_new(
+                            channel_id, room_id, NULL,
+                            "Usage: !rm_message <id>", NULL, thread_id);
+                    }
+
+                    lc_channel_send_message_async(channel, response,
+                                                  NULL, NULL, NULL);
+                    lc_outbound_message_free(response);
+                }
+                lc_inbound_message_free(filtered_msg);
+                return;
+            }
+
+            /* ---- Built-in !list_sessions ---- */
+            if (cmd_word_len == 13 &&
+                strncmp(cmd_word, "list_sessions", 13) == 0)
+            {
+                const gchar *sender_id;
+
+                sender_id = lc_inbound_message_get_sender_id(check_msg);
+
+                if (is_user_allowed_for(self, "session", sender_id)) {
+                    g_autofree gchar  *listing = NULL;
+                    LcOutboundMessage *response;
+
+                    listing = lc_session_manager_format_sessions(
+                        self->session_manager);
+
+                    response = lc_outbound_message_new(
+                        channel_id, room_id, NULL,
+                        listing, NULL, thread_id);
+                    lc_channel_send_message_async(channel, response,
+                                                  NULL, NULL, NULL);
+                    lc_outbound_message_free(response);
+                }
+                lc_inbound_message_free(filtered_msg);
+                return;
+            }
+
+            /* ---- Built-in !close_session ---- */
+            if (cmd_word_len == 13 &&
+                strncmp(cmd_word, "close_session", 13) == 0)
+            {
+                const gchar *sender_id;
+
+                sender_id = lc_inbound_message_get_sender_id(check_msg);
+
+                if (is_user_allowed_for(self, "session", sender_id)) {
+                    g_autofree gchar  *s_key = NULL;
+                    LcOutboundMessage *response;
+
+                    s_key = lc_router_resolve_session_key(self->router,
+                                (LcInboundMessage *)check_msg);
+
+                    lc_session_manager_archive_session(
+                        self->session_manager, s_key);
+
+                    /* Save after archive */
+                    {
+                        GError *err = NULL;
+                        if (!lc_session_manager_save_sessions(
+                                self->session_manager, &err))
+                        {
+                            g_warning("Save after close: %s", err->message);
+                            g_error_free(err);
+                        }
+                    }
+
+                    response = lc_outbound_message_new(
+                        channel_id, room_id, NULL,
+                        "Session closed. Next message starts a fresh conversation.",
+                        NULL, thread_id);
+                    lc_channel_send_message_async(channel, response,
+                                                  NULL, NULL, NULL);
+                    lc_outbound_message_free(response);
+                }
+                lc_inbound_message_free(filtered_msg);
+                return;
+            }
+
+            /* ---- Built-in !switch_session <uuid> ---- */
+            if (cmd_word_len == 14 &&
+                strncmp(cmd_word, "switch_session", 14) == 0)
+            {
+                const gchar *sender_id;
+
+                sender_id = lc_inbound_message_get_sender_id(check_msg);
+
+                if (is_user_allowed_for(self, "session", sender_id)) {
+                    const gchar       *arg = NULL;
+                    LcOutboundMessage *response;
+
+                    if (space != NULL) {
+                        arg = space + 1;
+                        while (*arg == ' ')
+                            arg++;
+                    }
+
+                    if (arg != NULL && arg[0] != '\0') {
+                        g_autofree gchar *s_key = NULL;
+
+                        s_key = lc_router_resolve_session_key(self->router,
+                                    (LcInboundMessage *)check_msg);
+
+                        if (lc_session_manager_restore_archived(
+                                self->session_manager, s_key, arg))
+                        {
+                            GError *err = NULL;
+                            if (!lc_session_manager_save_sessions(
+                                    self->session_manager, &err))
+                            {
+                                g_warning("Save after switch: %s",
+                                          err->message);
+                                g_error_free(err);
+                            }
+
+                            g_autofree gchar *reply = NULL;
+                            reply = g_strdup_printf(
+                                "Switched to session %.8s...", arg);
+                            response = lc_outbound_message_new(
+                                channel_id, room_id, NULL,
+                                reply, NULL, thread_id);
+                        } else {
+                            g_autofree gchar *reply = NULL;
+                            reply = g_strdup_printf(
+                                "Session '%.8s...' not found in archive.",
+                                arg);
+                            response = lc_outbound_message_new(
+                                channel_id, room_id, NULL,
+                                reply, NULL, thread_id);
+                        }
+                    } else {
+                        response = lc_outbound_message_new(
+                            channel_id, room_id, NULL,
+                            "Usage: !switch_session <uuid>", NULL, thread_id);
+                    }
+
+                    lc_channel_send_message_async(channel, response,
+                                                  NULL, NULL, NULL);
+                    lc_outbound_message_free(response);
+                }
+                lc_inbound_message_free(filtered_msg);
+                return;
+            }
+
+            /* ---- Built-in !rm_session <uuid> ---- */
+            if (cmd_word_len == 10 &&
+                strncmp(cmd_word, "rm_session", 10) == 0)
+            {
+                const gchar *sender_id;
+
+                sender_id = lc_inbound_message_get_sender_id(check_msg);
+
+                if (is_user_allowed_for(self, "session", sender_id)) {
+                    const gchar       *arg = NULL;
+                    LcOutboundMessage *response;
+
+                    if (space != NULL) {
+                        arg = space + 1;
+                        while (*arg == ' ')
+                            arg++;
+                    }
+
+                    if (arg != NULL && arg[0] != '\0') {
+                        if (lc_session_manager_remove_archived(
+                                self->session_manager, arg))
+                        {
+                            GError *err = NULL;
+                            if (!lc_session_manager_save_sessions(
+                                    self->session_manager, &err))
+                            {
+                                g_warning("Save after rm: %s", err->message);
+                                g_error_free(err);
+                            }
+
+                            g_autofree gchar *reply = NULL;
+                            reply = g_strdup_printf(
+                                "Session '%.8s...' removed.", arg);
+                            response = lc_outbound_message_new(
+                                channel_id, room_id, NULL,
+                                reply, NULL, thread_id);
+                        } else {
+                            g_autofree gchar *reply = NULL;
+                            reply = g_strdup_printf(
+                                "Session '%.8s...' not found.", arg);
+                            response = lc_outbound_message_new(
+                                channel_id, room_id, NULL,
+                                reply, NULL, thread_id);
+                        }
+                    } else {
+                        response = lc_outbound_message_new(
+                            channel_id, room_id, NULL,
+                            "Usage: !rm_session <uuid>", NULL, thread_id);
+                    }
+
+                    lc_channel_send_message_async(channel, response,
+                                                  NULL, NULL, NULL);
+                    lc_outbound_message_free(response);
+                }
                 lc_inbound_message_free(filtered_msg);
                 return;
             }
@@ -1312,9 +1803,43 @@ on_message_received(
         return;
     }
 
+    /* Populate session metadata on first use */
+    if (lc_session_get_sender(session) == NULL) {
+        lc_session_set_sender(session,
+            lc_inbound_message_get_sender_id(filtered_msg));
+        lc_session_set_channel(session,
+            lc_inbound_message_get_channel_id(filtered_msg));
+        lc_session_set_room(session,
+            lc_inbound_message_get_room_id(filtered_msg));
+    }
+
     /* build context for the async finish callback */
     data = message_handler_data_new(self, filtered_msg,
                                     lc_channel_get_id(channel));
+
+    /* Track in-flight message if channel has tracking enabled */
+    {
+        const gchar *ch_id;
+
+        ch_id = lc_inbound_message_get_channel_id(filtered_msg);
+        if (lc_config_get_channel_boolean(self->config, ch_id,
+                                           "track_messages", FALSE))
+        {
+            const gchar *msg_id;
+
+            msg_id = lc_message_tracker_add(
+                self->message_tracker,
+                session_key,
+                lc_session_get_ai_session_id(session),
+                ch_id,
+                lc_inbound_message_get_room_id(filtered_msg),
+                lc_inbound_message_get_sender_id(filtered_msg),
+                lc_inbound_message_get_body(filtered_msg));
+
+            if (msg_id != NULL)
+                data->tracked_message_id = g_strdup(msg_id);
+        }
+    }
 
     /* Show typing indicator while the AI processes the message */
     start_typing_indicator(channel, data);
@@ -1353,6 +1878,12 @@ on_process_message_finish(
 
     /* Stop typing indicator -- response is ready or failed */
     stop_typing_indicator(app, data);
+
+    /* Remove from in-flight message tracker (regardless of outcome) */
+    if (data->tracked_message_id != NULL) {
+        lc_message_tracker_remove(app->message_tracker,
+                                   data->tracked_message_id);
+    }
 
     outbound = lc_session_process_message_finish(session, result, &error);
     if (outbound == NULL) {
@@ -2028,4 +2559,94 @@ on_command_ai_finish(
     }
 
     command_dispatch_data_free(data);
+}
+
+/* ------------------------------------------------------------------ */
+/* Resume in-flight message handler                                    */
+/* ------------------------------------------------------------------ */
+
+/**
+ * on_resume_message_finish:
+ * @source: the #LcSession (as GObject)
+ * @result: the async result
+ * @user_data: a #ResumeData (owned, must be freed)
+ *
+ * Completion callback for a resumed in-flight message. Routes the AI
+ * response back to the original channel/room and removes the message
+ * from the tracker.
+ */
+static void
+on_resume_message_finish(
+    GObject      *source,
+    GAsyncResult *result,
+    gpointer      user_data
+){
+    LcSession                   *session  = LC_SESSION(source);
+    ResumeData                  *data     = (ResumeData *)user_data;
+    g_autoptr(LcApp)             app      = NULL;
+    g_autoptr(LcOutboundMessage) outbound = NULL;
+    GError                      *error    = NULL;
+    LcChannel                   *channel;
+
+    app = (LcApp *)g_weak_ref_get(&data->app_ref);
+    if (app == NULL)
+        goto out;
+
+    /* Remove from tracker regardless of success/failure */
+    lc_message_tracker_remove(app->message_tracker,
+                               data->tracked_message_id);
+
+    outbound = lc_session_process_message_finish(session, result, &error);
+    if (outbound == NULL) {
+        g_warning("Resume '%s': AI processing failed: %s",
+                  data->tracked_message_id,
+                  error ? error->message : "unknown error");
+        g_clear_error(&error);
+        goto out;
+    }
+
+    /* Persist session state */
+    {
+        GError *save_error = NULL;
+        if (!lc_session_manager_save_sessions(app->session_manager,
+                                               &save_error))
+        {
+            g_debug("Session save after resume: %s", save_error->message);
+            g_error_free(save_error);
+        }
+    }
+
+    /* Route response back to the original channel/room */
+    channel = lc_channel_manager_get_channel(app->channel_manager,
+                                             data->channel_id);
+    if (channel == NULL) {
+        g_warning("Resume '%s': channel '%s' no longer available",
+                  data->tracked_message_id, data->channel_id);
+        goto out;
+    }
+
+    {
+        LcOutboundMessage *msg;
+
+        msg = lc_outbound_message_new(
+            data->channel_id,
+            data->room_id,
+            NULL,           /* target_user */
+            lc_outbound_message_get_body(outbound),
+            NULL,           /* html_body */
+            NULL            /* thread_id */
+        );
+
+        g_info("Resume '%s': sending response to %s/%s (%zu bytes)",
+               data->tracked_message_id,
+               data->channel_id,
+               data->room_id ? data->room_id : "(no room)",
+               strlen(lc_outbound_message_get_body(outbound)));
+
+        lc_channel_send_message_async(channel, msg, NULL, NULL, NULL);
+        lc_outbound_message_free(msg);
+    }
+
+out:
+    resume_data_free(data);
 }

@@ -17,6 +17,8 @@ static gchar *config_path = NULL;
 static gboolean show_version = FALSE;
 static gboolean opt_generate_config = FALSE;
 static gboolean opt_generate_systemd = FALSE;
+static gboolean opt_messages = FALSE;
+static gboolean opt_sessions = FALSE;
 
 static GOptionEntry entries[] = {
     {
@@ -34,6 +36,14 @@ static GOptionEntry entries[] = {
     {
         "generate-systemd-service", 0, 0, G_OPTION_ARG_NONE, &opt_generate_systemd,
         "Print a systemd user service unit to stdout and exit", NULL
+    },
+    {
+        "messages", 0, 0, G_OPTION_ARG_NONE, &opt_messages,
+        "List in-flight messages from the state file and exit", NULL
+    },
+    {
+        "sessions", 0, 0, G_OPTION_ARG_NONE, &opt_sessions,
+        "List active and archived sessions from the state file and exit", NULL
     },
     { NULL }
 };
@@ -99,6 +109,8 @@ static const gchar default_config_yaml[] =
     "  #                          If omitted, all joined rooms are monitored.\n"
     "  # require_mention:         Only respond to messages that @-mention the bot.\n"
     "  # allowed_without_mention: Room IDs that bypass require_mention (e.g., DMs).\n"
+    "  # track_messages:         Track in-flight messages for resume-on-restart.\n"
+    "  #                          Requires session.persist_dir. Default: false.\n"
     "  matrix:\n"
     "    enabled: false\n"
     "    homeserver: \"https://matrix.example.com\"\n"
@@ -107,6 +119,7 @@ static const gchar default_config_yaml[] =
     "    rooms:\n"
     "      - \"!roomid:matrix.example.com\"\n"
     "    require_mention: true\n"
+    "    # track_messages: true\n"
     "    # allowed_without_mention:\n"
     "    #   - \"!dm-room:matrix.example.com\"\n"
     "\n"
@@ -162,6 +175,27 @@ static const gchar default_config_yaml[] =
     "  timeout_minutes: 30\n"
     "  persist_dir: \"~/.libreclaw/sessions\"\n"
     "  # routing_mode: \"sender_room\"\n"
+    "\n"
+    "  # command_allowed_users: Users allowed to run session management\n"
+    "  #   commands (!list_sessions, !close_session, !switch_session, !rm_session).\n"
+    "  #   Default: nobody.\n"
+    "  # command_allowed_users:\n"
+    "  #   - \"@admin:matrix.example.com\"\n"
+    "\n"
+    "# ──────────────────────────────────────────────────────────\n"
+    "# Message Tracking\n"
+    "# ──────────────────────────────────────────────────────────\n"
+    "#\n"
+    "# In-flight message tracking. Enable per-channel with track_messages.\n"
+    "# Messages persisted to messages.yaml in session.persist_dir.\n"
+    "# On restart, in-flight messages are resumed with \"continue\".\n"
+    "#\n"
+    "# command_allowed_users: Users allowed to run !messages and !rm_message.\n"
+    "#   Default: nobody.\n"
+    "#\n"
+    "# messages:\n"
+    "#   command_allowed_users:\n"
+    "#     - \"@admin:matrix.example.com\"\n"
     "\n"
     "# ──────────────────────────────────────────────────────────\n"
     "# Hooks\n"
@@ -378,6 +412,72 @@ main(
     if (opt_generate_systemd) {
         g_autofree gchar *unit = generate_systemd_service();
         g_print("%s", unit);
+        return EXIT_SUCCESS;
+    }
+
+    /* --messages and --sessions: load config to find persist_dir, then print */
+    if (opt_messages || opt_sessions) {
+        g_autoptr(LcConfig) cfg = NULL;
+        const gchar        *persist_dir;
+
+        /* Need config to find persist_dir */
+        if (config_path == NULL) {
+            g_autofree gchar *dp = g_build_filename(
+                g_get_home_dir(), ".libreclaw", "config.yaml", NULL);
+            if (g_file_test(dp, G_FILE_TEST_EXISTS))
+                config_path = g_strdup(dp);
+            else {
+                g_printerr("Error: no config file specified.\n");
+                return EXIT_FAILURE;
+            }
+        }
+
+        cfg = lc_config_new();
+        if (!lc_config_load_from_path(cfg, config_path, &error)) {
+            g_printerr("Error loading config: %s\n", error->message);
+            return EXIT_FAILURE;
+        }
+
+        persist_dir = lc_config_get_session_persist_dir(cfg);
+        if (persist_dir == NULL) {
+            g_printerr("Error: no session.persist_dir configured.\n");
+            return EXIT_FAILURE;
+        }
+
+        if (opt_messages) {
+            g_autoptr(LcMessageTracker) tracker = NULL;
+
+            tracker = lc_message_tracker_new(persist_dir);
+            if (!lc_message_tracker_load(tracker, &error)) {
+                g_printerr("Error loading messages: %s\n", error->message);
+                return EXIT_FAILURE;
+            }
+
+            {
+                g_autofree gchar *output = NULL;
+                output = lc_message_tracker_format(tracker);
+                g_print("%s", output);
+            }
+        }
+
+        if (opt_sessions) {
+            g_autoptr(LcSessionManager) mgr = NULL;
+
+            mgr = lc_session_manager_new(10, 30, "sonnet", "", "");
+            lc_session_manager_set_persist_dir(mgr, persist_dir);
+            if (!lc_session_manager_load_sessions(mgr, &error)) {
+                g_printerr("Error loading sessions: %s\n", error->message);
+                return EXIT_FAILURE;
+            }
+
+            {
+                g_autofree gchar *output = NULL;
+                output = lc_session_manager_format_sessions(mgr);
+                g_print("%s", output);
+            }
+        }
+
+        g_free(config_path);
         return EXIT_SUCCESS;
     }
 

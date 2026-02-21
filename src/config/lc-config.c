@@ -43,6 +43,12 @@ struct _LcConfig {
     /* plugin caches */
     GStrv        plugins_dirs;
 
+    /* permission caches */
+    GStrv        session_allowed_users;
+    gboolean     session_allowed_parsed;
+    GStrv        message_allowed_users;
+    gboolean     message_allowed_parsed;
+
     /* heartbeat caches */
     gchar       *heartbeat_file;
     gchar       *heartbeat_prompt;
@@ -116,6 +122,8 @@ lc_config_dispose(GObject *object)
     g_clear_pointer(&self->bang_passthrough_rooms, g_strfreev);
     g_clear_pointer(&self->channel_string_list_cache, g_hash_table_unref);
     g_clear_pointer(&self->plugins_dirs, g_strfreev);
+    g_clear_pointer(&self->session_allowed_users, g_strfreev);
+    g_clear_pointer(&self->message_allowed_users, g_strfreev);
     g_clear_pointer(&self->heartbeat_file, g_free);
     g_clear_pointer(&self->heartbeat_prompt, g_free);
     g_clear_pointer(&self->heartbeat_out_channel, g_free);
@@ -149,6 +157,10 @@ lc_config_init(LcConfig *self)
         g_str_hash, g_str_equal, g_free, (GDestroyNotify)g_strfreev
     );
     self->plugins_dirs            = NULL;
+    self->session_allowed_users   = NULL;
+    self->session_allowed_parsed  = FALSE;
+    self->message_allowed_users   = NULL;
+    self->message_allowed_parsed  = FALSE;
     self->heartbeat_file          = NULL;
     self->heartbeat_prompt        = NULL;
     self->heartbeat_out_channel   = NULL;
@@ -213,6 +225,10 @@ lc_config_load_from_path(
     g_clear_pointer(&self->bang_passthrough_rooms, g_strfreev);
     self->bang_passthrough_parsed = FALSE;
     g_clear_pointer(&self->plugins_dirs, g_strfreev);
+    g_clear_pointer(&self->session_allowed_users, g_strfreev);
+    self->session_allowed_parsed = FALSE;
+    g_clear_pointer(&self->message_allowed_users, g_strfreev);
+    self->message_allowed_parsed = FALSE;
     g_clear_pointer(&self->heartbeat_file, g_free);
     g_clear_pointer(&self->heartbeat_prompt, g_free);
     g_clear_pointer(&self->heartbeat_out_channel, g_free);
@@ -1425,6 +1441,93 @@ lc_config_get_bang_passthrough_rooms(LcConfig *self)
     }
 
     return self->bang_passthrough_rooms;
+}
+
+/* ---- Permission section ---- */
+
+/**
+ * parse_allowed_users:
+ * @section: a YamlMapping containing a "command_allowed_users" sequence
+ *
+ * Helper that reads the "command_allowed_users" YAML sequence and
+ * converts it to a %NULL-terminated string array.
+ *
+ * Returns: (transfer full) (nullable): a newly allocated GStrv
+ */
+static GStrv
+parse_allowed_users(YamlMapping *section)
+{
+    YamlSequence *seq;
+    guint         len;
+    guint         i;
+    GStrv         result;
+
+    if (section == NULL)
+        return NULL;
+
+    seq = yaml_mapping_get_sequence_member(section, "command_allowed_users");
+    if (seq == NULL)
+        return NULL;
+
+    len = yaml_sequence_get_length(seq);
+    if (len == 0)
+        return NULL;
+
+    result = g_new0(gchar *, len + 1);
+
+    for (i = 0; i < len; i++) {
+        YamlNode    *node;
+        const gchar *val;
+
+        node = yaml_sequence_get_element(seq, i);
+        val  = yaml_node_get_string(node);
+        result[i] = g_strdup(val);
+    }
+    result[len] = NULL;
+
+    return result;
+}
+
+GStrv
+lc_config_get_session_command_allowed_users(LcConfig *self)
+{
+    YamlMapping *session;
+
+    g_return_val_if_fail(LC_IS_CONFIG(self), NULL);
+
+    if (self->session_allowed_parsed)
+        return self->session_allowed_users;
+
+    self->session_allowed_parsed = TRUE;
+
+    if (self->root == NULL)
+        return NULL;
+
+    session = yaml_mapping_get_mapping_member(self->root, "session");
+    self->session_allowed_users = parse_allowed_users(session);
+
+    return self->session_allowed_users;
+}
+
+GStrv
+lc_config_get_message_command_allowed_users(LcConfig *self)
+{
+    YamlMapping *messages;
+
+    g_return_val_if_fail(LC_IS_CONFIG(self), NULL);
+
+    if (self->message_allowed_parsed)
+        return self->message_allowed_users;
+
+    self->message_allowed_parsed = TRUE;
+
+    if (self->root == NULL)
+        return NULL;
+
+    messages = yaml_mapping_get_mapping_member(self->root, "messages");
+    self->message_allowed_users = parse_allowed_users(messages);
+
+    return self->message_allowed_users;
 }
 
 /* ---- Heartbeat section ---- */

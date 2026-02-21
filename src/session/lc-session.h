@@ -174,4 +174,97 @@ void          lc_session_set_ai_session_id(LcSession   *self,
 void          lc_session_set_hooks(LcSession     *self,
                                    const LcHooks *hooks);
 
+/* ---- Conversation metadata ---- */
+
+/**
+ * lc_session_get_sender:
+ * @self: an #LcSession
+ *
+ * Returns the user ID of whoever initiated this conversation.
+ *
+ * Returns: (transfer none) (nullable): the sender ID
+ */
+const gchar * lc_session_get_sender(LcSession *self);
+
+/**
+ * lc_session_set_sender:
+ * @self: an #LcSession
+ * @sender: the sender user ID
+ */
+void          lc_session_set_sender(LcSession   *self,
+                                    const gchar *sender);
+
+/**
+ * lc_session_get_channel:
+ * @self: an #LcSession
+ *
+ * Returns the channel name this conversation originated from.
+ *
+ * Returns: (transfer none) (nullable): the channel name
+ */
+const gchar * lc_session_get_channel(LcSession *self);
+
+/**
+ * lc_session_set_channel:
+ * @self: an #LcSession
+ * @channel: the channel name
+ */
+void          lc_session_set_channel(LcSession   *self,
+                                     const gchar *channel);
+
+/**
+ * lc_session_get_room:
+ * @self: an #LcSession
+ *
+ * Returns the room ID this conversation originated from.
+ *
+ * Returns: (transfer none) (nullable): the room ID
+ */
+const gchar * lc_session_get_room(LcSession *self);
+
+/**
+ * lc_session_set_room:
+ * @self: an #LcSession
+ * @room: the room ID
+ */
+void          lc_session_set_room(LcSession   *self,
+                                  const gchar *room);
+
+/**
+ * lc_session_get_prompt_preview:
+ * @self: an #LcSession
+ *
+ * Returns a short preview of the initial prompt that started this
+ * conversation (first ~50 characters).
+ *
+ * Returns: (transfer none) (nullable): the prompt preview
+ */
+const gchar * lc_session_get_prompt_preview(LcSession *self);
+
+/**
+ * lc_session_set_prompt_preview:
+ * @self: an #LcSession
+ * @preview: the prompt preview text
+ */
+void          lc_session_set_prompt_preview(LcSession   *self,
+                                            const gchar *preview);
+
+/**
+ * lc_session_get_created_at:
+ * @self: an #LcSession
+ *
+ * Returns the unix timestamp when this session was created.
+ *
+ * Returns: the creation timestamp
+ */
+gint64        lc_session_get_created_at(LcSession *self);
+
+/**
+ * lc_session_set_created_at:
+ * @self: an #LcSession
+ * @created_at: the unix timestamp
+ */
+void          lc_session_set_created_at(LcSession *self,
+                                        gint64     created_at);
+
 G_END_DECLS

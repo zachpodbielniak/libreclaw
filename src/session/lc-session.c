@@ -81,6 +81,13 @@ struct _LcSession
     gint                 compaction_prev;  /* stashed by signal handler, -1 = none */
     gint                 compaction_curr;  /* stashed by signal handler */
     gulong               compaction_handler_id;
+
+    /* Conversation metadata */
+    gchar               *sender;          /* who started this conversation */
+    gchar               *channel;         /* channel name (e.g. "matrix") */
+    gchar               *room;            /* room ID */
+    gchar               *prompt_preview;  /* first ~50 chars of initial prompt */
+    gint64               created_at;      /* unix timestamp of session creation */
 };
 
 /* Property identifiers */
@@ -181,6 +188,10 @@ lc_session_finalize(GObject *object)
     g_free(self->system_prompt);
     g_free(self->workspace);
     lc_hooks_free(self->hooks);
+    g_free(self->sender);
+    g_free(self->channel);
+    g_free(self->room);
+    g_free(self->prompt_preview);
 
     G_OBJECT_CLASS(lc_session_parent_class)->finalize(object);
 }
@@ -328,6 +339,7 @@ lc_session_new(
 
     self->ai_client     = client;
     self->last_activity = g_get_real_time() / G_USEC_PER_SEC;
+    self->created_at    = self->last_activity;
 
     return self;
 }
@@ -779,6 +791,28 @@ lc_session_process_message_async(
     g_return_if_fail(LC_IS_SESSION(self));
     g_return_if_fail(msg != NULL);
 
+    /* Capture prompt preview from the first message */
+    if (self->prompt_preview == NULL) {
+        const gchar *body;
+
+        body = lc_inbound_message_get_body(msg);
+        if (body != NULL) {
+            gsize len = strlen(body);
+
+            if (len > 50) {
+                gsize cut = 50;
+
+                while (cut > 0 && body[cut] != ' ')
+                    cut--;
+                if (cut == 0)
+                    cut = 50;
+                self->prompt_preview = g_strndup(body, cut);
+            } else {
+                self->prompt_preview = g_strdup(body);
+            }
+        }
+    }
+
     /* Enqueue the message */
     qm = queued_message_new(msg, cancellable, cb, data);
     g_queue_push_tail(self->message_queue, qm);
@@ -969,4 +1003,82 @@ lc_session_set_hooks(
 
     lc_hooks_free(self->hooks);
     self->hooks = (hooks != NULL) ? lc_hooks_copy(hooks) : NULL;
+}
+
+/* ========================================================================= */
+/* Conversation metadata accessors                                           */
+/* ========================================================================= */
+
+const gchar *
+lc_session_get_sender(LcSession *self)
+{
+    g_return_val_if_fail(LC_IS_SESSION(self), NULL);
+    return self->sender;
+}
+
+void
+lc_session_set_sender(LcSession *self, const gchar *sender)
+{
+    g_return_if_fail(LC_IS_SESSION(self));
+    g_free(self->sender);
+    self->sender = g_strdup(sender);
+}
+
+const gchar *
+lc_session_get_channel(LcSession *self)
+{
+    g_return_val_if_fail(LC_IS_SESSION(self), NULL);
+    return self->channel;
+}
+
+void
+lc_session_set_channel(LcSession *self, const gchar *channel)
+{
+    g_return_if_fail(LC_IS_SESSION(self));
+    g_free(self->channel);
+    self->channel = g_strdup(channel);
+}
+
+const gchar *
+lc_session_get_room(LcSession *self)
+{
+    g_return_val_if_fail(LC_IS_SESSION(self), NULL);
+    return self->room;
+}
+
+void
+lc_session_set_room(LcSession *self, const gchar *room)
+{
+    g_return_if_fail(LC_IS_SESSION(self));
+    g_free(self->room);
+    self->room = g_strdup(room);
+}
+
+const gchar *
+lc_session_get_prompt_preview(LcSession *self)
+{
+    g_return_val_if_fail(LC_IS_SESSION(self), NULL);
+    return self->prompt_preview;
+}
+
+void
+lc_session_set_prompt_preview(LcSession *self, const gchar *preview)
+{
+    g_return_if_fail(LC_IS_SESSION(self));
+    g_free(self->prompt_preview);
+    self->prompt_preview = g_strdup(preview);
+}
+
+gint64
+lc_session_get_created_at(LcSession *self)
+{
+    g_return_val_if_fail(LC_IS_SESSION(self), 0);
+    return self->created_at;
+}
+
+void
+lc_session_set_created_at(LcSession *self, gint64 created_at)
+{
+    g_return_if_fail(LC_IS_SESSION(self));
+    self->created_at = created_at;
 }

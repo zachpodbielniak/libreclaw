@@ -9,6 +9,7 @@
  */
 
 #include "libreclaw.h"
+#include <glib/gstdio.h>
 
 /* ========================================================================= */
 /* Helper: create a session manager with sensible defaults                   */
@@ -263,6 +264,377 @@ test_session_manager_hooks_existing_session(void)
 }
 
 /* ========================================================================= */
+/* Helper: create a temp directory for persistence tests                     */
+/* ========================================================================= */
+
+static gchar *
+create_temp_dir(void)
+{
+    gchar *dir;
+
+    dir = g_dir_make_tmp("lc-test-sm-XXXXXX", NULL);
+    g_assert_nonnull(dir);
+    return dir;
+}
+
+static void
+remove_temp_dir(const gchar *dir)
+{
+    g_autofree gchar *filepath = NULL;
+
+    filepath = g_build_filename(dir, "sessions.yaml", NULL);
+    g_unlink(filepath);
+    g_rmdir(dir);
+}
+
+/* ========================================================================= */
+/* Session persistence tests                                                 */
+/* ========================================================================= */
+
+/**
+ * test_session_manager_save_load_enriched:
+ *
+ * Verifies that saving and loading sessions round-trips the enriched
+ * metadata (sender, channel, room, prompt_preview, created_at).
+ */
+static void
+test_session_manager_save_load_enriched(void)
+{
+    g_autoptr(LcSessionManager) mgr1 = NULL;
+    g_autoptr(LcSessionManager) mgr2 = NULL;
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *dir = NULL;
+    LcSession *session;
+    gboolean ret;
+
+    dir = create_temp_dir();
+
+    /* Create manager, add a session with metadata */
+    mgr1 = create_test_manager(10);
+    lc_session_manager_set_persist_dir(mgr1, dir);
+
+    session = lc_session_manager_get_or_create(mgr1, "matrix:!room:@alice");
+    g_assert_nonnull(session);
+    lc_session_set_ai_session_id(session, "uuid-abc-123");
+    lc_session_set_sender(session, "@alice:example.com");
+    lc_session_set_channel(session, "matrix");
+    lc_session_set_room(session, "!room:example.com");
+    lc_session_set_prompt_preview(session, "Can you help me...");
+    lc_session_set_created_at(session, 1740000000);
+
+    ret = lc_session_manager_save_sessions(mgr1, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+
+    /* Load into a fresh manager and verify */
+    mgr2 = create_test_manager(10);
+    lc_session_manager_set_persist_dir(mgr2, dir);
+
+    ret = lc_session_manager_load_sessions(mgr2, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+
+    g_assert_cmpuint(lc_session_manager_get_count(mgr2), ==, 1);
+
+    session = lc_session_manager_get(mgr2, "matrix:!room:@alice");
+    g_assert_nonnull(session);
+    g_assert_cmpstr(lc_session_get_ai_session_id(session), ==,
+                    "uuid-abc-123");
+    g_assert_cmpstr(lc_session_get_sender(session), ==,
+                    "@alice:example.com");
+    g_assert_cmpstr(lc_session_get_channel(session), ==, "matrix");
+    g_assert_cmpstr(lc_session_get_room(session), ==,
+                    "!room:example.com");
+    g_assert_cmpstr(lc_session_get_prompt_preview(session), ==,
+                    "Can you help me...");
+    g_assert_cmpint(lc_session_get_created_at(session), ==, 1740000000);
+
+    remove_temp_dir(dir);
+}
+
+/**
+ * test_session_manager_load_no_file:
+ *
+ * Verifies that loading with no sessions.yaml (first run) succeeds.
+ */
+static void
+test_session_manager_load_no_file(void)
+{
+    g_autoptr(LcSessionManager) mgr = NULL;
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *dir = NULL;
+    gboolean ret;
+
+    dir = create_temp_dir();
+    mgr = create_test_manager(10);
+    lc_session_manager_set_persist_dir(mgr, dir);
+
+    ret = lc_session_manager_load_sessions(mgr, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+    g_assert_cmpuint(lc_session_manager_get_count(mgr), ==, 0);
+
+    g_rmdir(dir);
+}
+
+/**
+ * test_session_manager_archive:
+ *
+ * Verifies that archiving a session clears its AI session ID
+ * and that the archive can be listed via format_sessions.
+ */
+static void
+test_session_manager_archive(void)
+{
+    g_autoptr(LcSessionManager) mgr = NULL;
+    g_autofree gchar *formatted = NULL;
+    LcSession *session;
+
+    mgr = create_test_manager(10);
+
+    session = lc_session_manager_get_or_create(mgr, "matrix:!room:@alice");
+    g_assert_nonnull(session);
+    lc_session_set_ai_session_id(session, "uuid-first");
+    lc_session_set_prompt_preview(session, "First conversation");
+    lc_session_set_created_at(session, 1740000000);
+
+    /* Archive it */
+    lc_session_manager_archive_session(mgr, "matrix:!room:@alice");
+
+    /* AI session ID should be cleared */
+    g_assert_null(lc_session_get_ai_session_id(session));
+
+    /* Format should mention the archived session */
+    formatted = lc_session_manager_format_sessions(mgr);
+    g_assert_nonnull(formatted);
+    g_assert_nonnull(strstr(formatted, "uuid-first"));
+    g_assert_nonnull(strstr(formatted, "Archived sessions"));
+}
+
+/**
+ * test_session_manager_archive_no_session_id:
+ *
+ * Verifies that archiving a session with no AI session ID is a no-op.
+ */
+static void
+test_session_manager_archive_no_session_id(void)
+{
+    g_autoptr(LcSessionManager) mgr = NULL;
+    g_autofree gchar *formatted = NULL;
+    LcSession *session;
+
+    mgr = create_test_manager(10);
+
+    session = lc_session_manager_get_or_create(mgr, "key-1");
+    g_assert_nonnull(session);
+
+    /* Don't set an AI session ID */
+    lc_session_manager_archive_session(mgr, "key-1");
+
+    /* No archive entry should be created */
+    formatted = lc_session_manager_format_sessions(mgr);
+    g_assert_null(strstr(formatted, "Archived sessions"));
+}
+
+/**
+ * test_session_manager_restore_archived:
+ *
+ * Verifies that restoring an archived session swaps it back to the
+ * active session and archives the previously active one.
+ */
+static void
+test_session_manager_restore_archived(void)
+{
+    g_autoptr(LcSessionManager) mgr = NULL;
+    LcSession *session;
+    gboolean ret;
+
+    mgr = create_test_manager(10);
+
+    session = lc_session_manager_get_or_create(mgr, "matrix:!room:@alice");
+    lc_session_set_ai_session_id(session, "uuid-first");
+    lc_session_set_prompt_preview(session, "First conversation");
+
+    /* Archive first, start a new conversation */
+    lc_session_manager_archive_session(mgr, "matrix:!room:@alice");
+    lc_session_set_ai_session_id(session, "uuid-second");
+    lc_session_set_prompt_preview(session, "Second conversation");
+
+    /* Restore the first conversation */
+    ret = lc_session_manager_restore_archived(
+        mgr, "matrix:!room:@alice", "uuid-first");
+    g_assert_true(ret);
+
+    /* Active session should now have uuid-first */
+    g_assert_cmpstr(lc_session_get_ai_session_id(session), ==,
+                    "uuid-first");
+    g_assert_cmpstr(lc_session_get_prompt_preview(session), ==,
+                    "First conversation");
+
+    /* uuid-second should now be in archive - try restoring it */
+    ret = lc_session_manager_restore_archived(
+        mgr, "matrix:!room:@alice", "uuid-second");
+    g_assert_true(ret);
+    g_assert_cmpstr(lc_session_get_ai_session_id(session), ==,
+                    "uuid-second");
+}
+
+/**
+ * test_session_manager_restore_nonexistent:
+ *
+ * Verifies that restoring a nonexistent archive entry returns FALSE.
+ */
+static void
+test_session_manager_restore_nonexistent(void)
+{
+    g_autoptr(LcSessionManager) mgr = NULL;
+    gboolean ret;
+
+    mgr = create_test_manager(10);
+
+    lc_session_manager_get_or_create(mgr, "key-1");
+
+    ret = lc_session_manager_restore_archived(
+        mgr, "key-1", "nonexistent-uuid");
+    g_assert_false(ret);
+}
+
+/**
+ * test_session_manager_remove_archived:
+ *
+ * Verifies that removing an archived session by UUID works correctly.
+ */
+static void
+test_session_manager_remove_archived(void)
+{
+    g_autoptr(LcSessionManager) mgr = NULL;
+    LcSession *session;
+    gboolean ret;
+
+    mgr = create_test_manager(10);
+
+    session = lc_session_manager_get_or_create(mgr, "key-1");
+    lc_session_set_ai_session_id(session, "uuid-to-archive");
+
+    lc_session_manager_archive_session(mgr, "key-1");
+
+    /* Remove the archived session */
+    ret = lc_session_manager_remove_archived(mgr, "uuid-to-archive");
+    g_assert_true(ret);
+
+    /* Removing again should return FALSE */
+    ret = lc_session_manager_remove_archived(mgr, "uuid-to-archive");
+    g_assert_false(ret);
+}
+
+/**
+ * test_session_manager_remove_archived_active:
+ *
+ * Verifies that removing an active session's UUID via remove_archived
+ * clears it from the active session.
+ */
+static void
+test_session_manager_remove_archived_active(void)
+{
+    g_autoptr(LcSessionManager) mgr = NULL;
+    LcSession *session;
+    gboolean ret;
+
+    mgr = create_test_manager(10);
+
+    session = lc_session_manager_get_or_create(mgr, "key-1");
+    lc_session_set_ai_session_id(session, "uuid-active");
+
+    ret = lc_session_manager_remove_archived(mgr, "uuid-active");
+    g_assert_true(ret);
+    g_assert_null(lc_session_get_ai_session_id(session));
+}
+
+/**
+ * test_session_manager_archive_persistence:
+ *
+ * Verifies that the session archive is saved and loaded correctly
+ * through YAML persistence.
+ */
+static void
+test_session_manager_archive_persistence(void)
+{
+    g_autoptr(LcSessionManager) mgr1 = NULL;
+    g_autoptr(LcSessionManager) mgr2 = NULL;
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *dir = NULL;
+    g_autofree gchar *formatted = NULL;
+    LcSession *session;
+    gboolean ret;
+
+    dir = create_temp_dir();
+
+    /* Create manager, add a session, archive it */
+    mgr1 = create_test_manager(10);
+    lc_session_manager_set_persist_dir(mgr1, dir);
+
+    session = lc_session_manager_get_or_create(mgr1, "key-1");
+    lc_session_set_ai_session_id(session, "uuid-archived");
+    lc_session_set_prompt_preview(session, "Old conversation");
+    lc_session_set_created_at(session, 1740000000);
+    lc_session_manager_archive_session(mgr1, "key-1");
+
+    ret = lc_session_manager_save_sessions(mgr1, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+
+    /* Load into a fresh manager */
+    mgr2 = create_test_manager(10);
+    lc_session_manager_set_persist_dir(mgr2, dir);
+
+    ret = lc_session_manager_load_sessions(mgr2, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+
+    /* Verify the archive was loaded by trying to restore it */
+    session = lc_session_manager_get_or_create(mgr2, "key-1");
+    g_assert_nonnull(session);
+
+    ret = lc_session_manager_restore_archived(
+        mgr2, "key-1", "uuid-archived");
+    g_assert_true(ret);
+    g_assert_cmpstr(lc_session_get_ai_session_id(session), ==,
+                    "uuid-archived");
+    g_assert_cmpstr(lc_session_get_prompt_preview(session), ==,
+                    "Old conversation");
+
+    remove_temp_dir(dir);
+}
+
+/**
+ * test_session_manager_format_sessions:
+ *
+ * Verifies that format_sessions produces output with expected content.
+ */
+static void
+test_session_manager_format(void)
+{
+    g_autoptr(LcSessionManager) mgr = NULL;
+    g_autofree gchar *formatted = NULL;
+    LcSession *session;
+
+    mgr = create_test_manager(10);
+
+    session = lc_session_manager_get_or_create(mgr, "matrix:!room:@alice");
+    lc_session_set_ai_session_id(session, "uuid-123");
+    lc_session_set_sender(session, "@alice:example.com");
+    lc_session_set_channel(session, "matrix");
+    lc_session_set_prompt_preview(session, "Hello world");
+
+    formatted = lc_session_manager_format_sessions(mgr);
+    g_assert_nonnull(formatted);
+    g_assert_nonnull(strstr(formatted, "Active sessions (1)"));
+    g_assert_nonnull(strstr(formatted, "uuid-123"));
+    g_assert_nonnull(strstr(formatted, "@alice:example.com"));
+    g_assert_nonnull(strstr(formatted, "Hello world"));
+}
+
+/* ========================================================================= */
 /* main                                                                      */
 /* ========================================================================= */
 
@@ -287,6 +659,26 @@ main(int argc, char *argv[])
                     test_session_manager_hooks_null);
     g_test_add_func("/session-manager/hooks-existing-session",
                     test_session_manager_hooks_existing_session);
+    g_test_add_func("/session-manager/save-load-enriched",
+                    test_session_manager_save_load_enriched);
+    g_test_add_func("/session-manager/load-no-file",
+                    test_session_manager_load_no_file);
+    g_test_add_func("/session-manager/archive",
+                    test_session_manager_archive);
+    g_test_add_func("/session-manager/archive-no-session-id",
+                    test_session_manager_archive_no_session_id);
+    g_test_add_func("/session-manager/restore-archived",
+                    test_session_manager_restore_archived);
+    g_test_add_func("/session-manager/restore-nonexistent",
+                    test_session_manager_restore_nonexistent);
+    g_test_add_func("/session-manager/remove-archived",
+                    test_session_manager_remove_archived);
+    g_test_add_func("/session-manager/remove-archived-active",
+                    test_session_manager_remove_archived_active);
+    g_test_add_func("/session-manager/archive-persistence",
+                    test_session_manager_archive_persistence);
+    g_test_add_func("/session-manager/format",
+                    test_session_manager_format);
 
     return g_test_run();
 }

@@ -14,6 +14,8 @@ agent sessions to messaging channels (Matrix, local CLI) using
   configuration
 - [Plugin Development](docs/plugins.md) -- write command handlers,
   message filters, and channel backends
+- [Commands](docs/commands.md) -- built-in and config-defined bot
+  commands
 - [Architecture](docs/architecture.md) -- internals, message flow,
   type system, and build system
 
@@ -89,7 +91,8 @@ AI processing).
 | `LcChannelManager` | GObject | Channel registry and message dispatch |
 | `LcRouter` | GObject | Resolves inbound messages to session keys |
 | `LcSession` | GObject | Wraps `AiClaudeCodeClient` for one conversation |
-| `LcSessionManager` | GObject | Session pool with expiry and persistence |
+| `LcSessionManager` | GObject | Session pool with expiry, persistence, and archive |
+| `LcMessageTracker` | GObject | In-flight message tracking with resume-on-restart |
 | `LcConfig` | GObject | YAML configuration loader |
 | `LcCronScheduler` | GObject | Timer-based periodic task runner |
 | `LcAgentContext` | GObject | Identity file loader and system prompt builder |
@@ -151,7 +154,7 @@ Output goes to `build/release/` or `build/debug/`. Both can coexist.
 
 ## Testing
 
-13 test suites, 52+ test cases using GLib GTest:
+16 test suites, 113 test cases using GLib GTest:
 
 ```bash
 make test                       # Release tests
@@ -169,11 +172,13 @@ libreclaw/
 │   ├── libreclaw.h                  # Umbrella header
 │   ├── core/                        # LcApp, LcRouter, LcMessage
 │   ├── channel/                     # LcChannel, Matrix, Local
-│   ├── session/                     # LcSession, SessionManager
+│   ├── session/                     # LcSession, SessionManager, MessageTracker
 │   ├── config/                      # LcConfig (YAML)
 │   ├── cron/                        # LcCronScheduler, LcCronJob
 │   ├── agent/                       # LcAgentContext
-│   ├── interfaces/                  # LcMessageFilter, LcCommandHandler
+│   ├── command/                     # Config-defined bot commands
+│   ├── hooks/                       # Lifecycle hooks
+│   ├── interfaces/                  # LcMessageFilter, LcCommandHandler, LcHealthMonitor
 │   └── plugin/                      # LcPlugin, LcPluginManager
 ├── clients/cli/                     # CLI entry point
 ├── plugins/example/                 # Example !ping plugin

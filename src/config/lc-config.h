@@ -345,6 +345,34 @@ lc_config_get_commands(LcConfig *self);
 GStrv
 lc_config_get_bang_passthrough_rooms(LcConfig *self);
 
+/* ---- Permission section ---- */
+
+/**
+ * lc_config_get_session_command_allowed_users:
+ * @self: an #LcConfig
+ *
+ * Returns the list of user IDs allowed to run session management
+ * commands (!list_sessions, !close_session, !switch_session, !rm_session).
+ * If not configured, returns %NULL (nobody can run them).
+ *
+ * Returns: (transfer none) (nullable): a %NULL-terminated string array
+ */
+GStrv
+lc_config_get_session_command_allowed_users(LcConfig *self);
+
+/**
+ * lc_config_get_message_command_allowed_users:
+ * @self: an #LcConfig
+ *
+ * Returns the list of user IDs allowed to run message tracking
+ * commands (!messages, !rm_message).
+ * If not configured, returns %NULL (nobody can run them).
+ *
+ * Returns: (transfer none) (nullable): a %NULL-terminated string array
+ */
+GStrv
+lc_config_get_message_command_allowed_users(LcConfig *self);
+
 /* ---- Heartbeat section ---- */
 
 /**
