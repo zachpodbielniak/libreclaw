@@ -169,7 +169,9 @@ outbound messages to the correct channel by ID.
 **LcMatrixChannel** -- Matrix homeserver integration via libsoup3 HTTP.
 Implements the `/sync` long-poll loop. Parses `m.room.message` events.
 Sends responses with `m.mentions` and HTML `formatted_body`. Features
-exponential-backoff reconnection and room/mention filtering.
+exponential-backoff reconnection, room/mention filtering, and automatic
+reply context fetching (fetches the original event for Matrix replies
+and prepends it to the message body).
 
 **LcLocalChannel** -- stdin/stdout channel using `GDataInputStream` for
 async readline. Always available as a local CLI interface.

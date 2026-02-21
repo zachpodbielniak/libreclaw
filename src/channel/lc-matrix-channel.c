@@ -486,6 +486,142 @@ fetch_room_members(
 }
 
 /* ========================================================================= */
+/* Reply context fetching                                                    */
+/* ========================================================================= */
+
+/**
+ * fetch_reply_context:
+ * @self: the matrix channel
+ * @room_id: the room containing the event
+ * @event_id: the event ID to fetch
+ *
+ * Synchronously fetches a Matrix event by ID and returns a formatted
+ * string with the original sender and body for use as reply context.
+ * Returns %NULL on any failure (network, parse, missing fields).
+ *
+ * Returns: (transfer full) (nullable): a context string, or %NULL
+ */
+static gchar *
+fetch_reply_context(
+    LcMatrixChannel *self,
+    const gchar     *room_id,
+    const gchar     *event_id
+)
+{
+    g_autofree gchar       *encoded_room  = NULL;
+    g_autofree gchar       *encoded_event = NULL;
+    g_autofree gchar       *url           = NULL;
+    g_autoptr(SoupMessage)  msg           = NULL;
+    g_autoptr(GInputStream) stream        = NULL;
+    g_autoptr(JsonParser)   parser        = NULL;
+    GError                 *error         = NULL;
+    GOutputStream          *mem_stream    = NULL;
+    const gchar            *data;
+    gsize                   data_len;
+    JsonNode               *root_node;
+    JsonObject             *root_obj;
+    JsonObject             *content;
+    const gchar            *sender;
+    const gchar            *body;
+    const gchar            *display_name;
+    gchar                  *result;
+
+    if (self->soup == NULL || room_id == NULL || event_id == NULL)
+        return NULL;
+
+    encoded_room  = g_uri_escape_string(room_id, NULL, FALSE);
+    encoded_event = g_uri_escape_string(event_id, NULL, FALSE);
+
+    url = g_strdup_printf(
+        "%s/_matrix/client/v3/rooms/%s/event/%s",
+        self->homeserver, encoded_room, encoded_event);
+
+    msg = soup_message_new("GET", url);
+    if (msg == NULL)
+        return NULL;
+
+    add_auth_headers(self, msg);
+
+    stream = soup_session_send(self->soup, msg, NULL, &error);
+    if (stream == NULL) {
+        g_debug("matrix-channel: reply context fetch failed: %s",
+                error ? error->message : "unknown");
+        g_clear_error(&error);
+        return NULL;
+    }
+
+    /* Splice response into memory buffer */
+    mem_stream = g_memory_output_stream_new_resizable();
+    g_output_stream_splice(
+        mem_stream, stream,
+        G_OUTPUT_STREAM_SPLICE_CLOSE_SOURCE |
+        G_OUTPUT_STREAM_SPLICE_CLOSE_TARGET,
+        NULL, &error);
+
+    if (error != NULL) {
+        g_debug("matrix-channel: reply context read failed: %s",
+                error->message);
+        g_error_free(error);
+        g_object_unref(mem_stream);
+        return NULL;
+    }
+
+    data = (const gchar *)g_memory_output_stream_get_data(
+        G_MEMORY_OUTPUT_STREAM(mem_stream));
+    data_len = g_memory_output_stream_get_data_size(
+        G_MEMORY_OUTPUT_STREAM(mem_stream));
+
+    if (data == NULL || data_len == 0) {
+        g_object_unref(mem_stream);
+        return NULL;
+    }
+
+    parser = json_parser_new();
+    if (!json_parser_load_from_data(parser, data, (gssize)data_len, NULL)) {
+        g_object_unref(mem_stream);
+        return NULL;
+    }
+
+    g_object_unref(mem_stream);
+
+    root_node = json_parser_get_root(parser);
+    if (root_node == NULL || !JSON_NODE_HOLDS_OBJECT(root_node))
+        return NULL;
+
+    root_obj = json_node_get_object(root_node);
+
+    sender = json_object_get_string_member(root_obj, "sender");
+    content = json_object_has_member(root_obj, "content")
+        ? json_object_get_object_member(root_obj, "content")
+        : NULL;
+
+    if (content == NULL)
+        return NULL;
+
+    body = json_object_has_member(content, "body")
+        ? json_object_get_string_member(content, "body")
+        : NULL;
+
+    if (body == NULL)
+        return NULL;
+
+    /* Resolve display name if available */
+    display_name = NULL;
+    if (sender != NULL && self->display_name_cache != NULL)
+        display_name = (const gchar *)g_hash_table_lookup(
+            self->display_name_cache, sender);
+    if (display_name == NULL)
+        display_name = sender;
+
+    result = g_strdup_printf("[reply to %s: %s]\n\n",
+                             display_name ? display_name : "unknown",
+                             body);
+
+    g_debug("matrix-channel: fetched reply context for %s", event_id);
+    return result;
+}
+
+/* ========================================================================= */
 /* Timeline event processing                                                 */
 /* ========================================================================= */
 
@@ -635,18 +771,89 @@ process_timeline_events(
         if (sender_name == NULL)
             sender_name = sender;
 
-        g_debug("matrix-channel: message from %s in %s: %s\n",
-                sender, room_id, body);
+        /*
+         * Reply context: if this message is a reply to another event,
+         * fetch the original message and prepend it as context so the
+         * AI knows what is being replied to.
+         */
+        {
+            g_autofree gchar *augmented_body  = NULL;
+            g_autofree gchar *reply_context   = NULL;
+            const gchar      *effective_body  = body;
+            const gchar      *reply_event_id  = NULL;
 
-        msg = lc_inbound_message_new(
-            "matrix",     /* channel_id */
-            sender,       /* sender_id */
-            sender_name,  /* sender_name */
-            room_id,      /* room_id */
-            NULL,         /* thread_id */
-            body,         /* body */
-            0             /* timestamp -- use current time */
-        );
+            if (json_object_has_member(content, "m.relates_to")) {
+                JsonObject *relates_to;
+
+                relates_to = json_object_get_object_member(
+                    content, "m.relates_to");
+
+                if (relates_to != NULL &&
+                    json_object_has_member(relates_to, "m.in_reply_to"))
+                {
+                    JsonObject *in_reply_to;
+
+                    in_reply_to = json_object_get_object_member(
+                        relates_to, "m.in_reply_to");
+
+                    if (in_reply_to != NULL &&
+                        json_object_has_member(in_reply_to, "event_id"))
+                    {
+                        reply_event_id = json_object_get_string_member(
+                            in_reply_to, "event_id");
+                    }
+                }
+            }
+
+            if (reply_event_id != NULL) {
+                /* Strip legacy Matrix reply fallback ("> " quoted lines
+                 * followed by a blank line) from the body */
+                const gchar *stripped = body;
+
+                if (stripped[0] == '>') {
+                    while (*stripped == '>') {
+                        const gchar *nl = strchr(stripped, '\n');
+                        if (nl != NULL)
+                            stripped = nl + 1;
+                        else {
+                            stripped = body;  /* malformed, keep original */
+                            break;
+                        }
+                    }
+                    /* skip the blank separator line */
+                    if (*stripped == '\n')
+                        stripped++;
+
+                    /* If stripping left nothing, keep original body */
+                    if (*stripped == '\0')
+                        stripped = body;
+                }
+
+                reply_context = fetch_reply_context(
+                    self, room_id, reply_event_id);
+
+                if (reply_context != NULL) {
+                    augmented_body = g_strdup_printf(
+                        "%s%s", reply_context, stripped);
+                    effective_body = augmented_body;
+                } else {
+                    effective_body = stripped;
+                }
+            }
+
+            g_debug("matrix-channel: message from %s in %s: %s\n",
+                    sender, room_id, effective_body);
+
+            msg = lc_inbound_message_new(
+                "matrix",         /* channel_id */
+                sender,           /* sender_id */
+                sender_name,      /* sender_name */
+                room_id,          /* room_id */
+                NULL,             /* thread_id */
+                effective_body,   /* body */
+                0                 /* timestamp -- use current time */
+            );
+        }
 
         g_signal_emit_by_name(LC_CHANNEL(self), "message-received", msg);
         lc_inbound_message_free(msg);

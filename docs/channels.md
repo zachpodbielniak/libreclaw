@@ -158,6 +158,31 @@ while the AI generates a response.
 
 The local CLI channel does not support typing indicators (no-op).
 
+### Reply Context
+
+When a user replies to a message in Matrix, the bot automatically
+fetches the original message and prepends it as context. This allows
+the AI to see what is being replied to, even if the original message
+was sent long ago or by a different user.
+
+For example, if someone replies to "What's the weather today?", the
+AI receives:
+
+```
+[reply to zach: What's the weather today?]
+
+It's sunny and 72F!
+```
+
+- The original event is fetched via
+  `GET /_matrix/client/v3/rooms/{roomId}/event/{eventId}`
+- The legacy Matrix reply fallback (`> ` quoted lines) is stripped
+  from the reply body to avoid duplication
+- Display names are resolved from the room member cache when
+  available
+- If the fetch fails (deleted message, network error), the message
+  is processed normally without context -- no error is raised
+
 ### Mention Filtering
 
 The `require_mention` option is useful in group rooms where you do not
