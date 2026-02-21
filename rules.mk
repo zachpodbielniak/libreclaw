@@ -8,6 +8,7 @@ OBJ_DIRS := $(sort $(dir $(LIB_OBJECTS)))
 
 # Generic pattern rule for object files
 $(OBJDIR)/%.o: $(SRCDIR)/%.c | $(OBJ_DIRS)
+	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -c $< -o $@
 
 # Create build directories
