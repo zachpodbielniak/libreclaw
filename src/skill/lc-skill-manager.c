@@ -49,11 +49,9 @@ on_skills_dir_changed(
     {
         g_autofree gchar *path = g_file_get_path(file);
 
-        if (path != NULL && g_str_has_suffix(path, ".md")) {
-            g_info("Skills directory changed (%s), rescanning...",
-                   g_file_get_basename(file));
-            lc_skill_manager_scan(self);
-        }
+        g_info("Skills directory changed (%s), rescanning...",
+               path ? path : "(unknown)");
+        lc_skill_manager_scan(self);
     }
 }
 
@@ -120,7 +118,7 @@ lc_skill_manager_new(const gchar *skills_dir)
         GError          *error = NULL;
 
         self->monitor = g_file_monitor_directory(
-            dir, G_FILE_MONITOR_NONE, NULL, &error);
+            dir, G_FILE_MONITOR_WATCH_MOVES, NULL, &error);
 
         if (self->monitor != NULL) {
             g_signal_connect(self->monitor, "changed",
@@ -136,13 +134,76 @@ lc_skill_manager_new(const gchar *skills_dir)
     return self;
 }
 
+/**
+ * scan_directory_recursive:
+ * @self: the skill manager (for appending skills)
+ * @dir_path: directory to scan
+ * @loaded: (inout): counter of successfully loaded skills
+ *
+ * Scans @dir_path for .md skill files, recursing into
+ * subdirectories.
+ */
+static void
+scan_directory_recursive(
+    LcSkillManager *self,
+    const gchar    *dir_path,
+    guint          *loaded
+){
+    GDir        *dir;
+    const gchar *entry;
+    GError      *error = NULL;
+
+    dir = g_dir_open(dir_path, 0, &error);
+    if (dir == NULL) {
+        g_warning("Could not open skills directory '%s': %s",
+                  dir_path,
+                  error ? error->message : "unknown error");
+        g_clear_error(&error);
+        return;
+    }
+
+    while ((entry = g_dir_read_name(dir)) != NULL) {
+        g_autofree gchar *path = NULL;
+
+        /* skip hidden files/dirs */
+        if (entry[0] == '.')
+            continue;
+
+        path = g_build_filename(dir_path, entry, NULL);
+
+        if (g_file_test(path, G_FILE_TEST_IS_DIR)) {
+            scan_directory_recursive(self, path, loaded);
+            continue;
+        }
+
+        if (!g_str_has_suffix(entry, ".md"))
+            continue;
+
+        {
+            LcSkill *skill;
+
+            skill = lc_skill_new_from_file(path, &error);
+            if (skill != NULL) {
+                g_ptr_array_add(self->skills, skill);
+                (*loaded)++;
+                g_debug("Loaded skill: '%s' from %s",
+                        lc_skill_get_name(skill), entry);
+            } else {
+                g_warning("Failed to load skill '%s': %s",
+                          entry,
+                          error ? error->message : "unknown error");
+                g_clear_error(&error);
+            }
+        }
+    }
+
+    g_dir_close(dir);
+}
+
 void
 lc_skill_manager_scan(LcSkillManager *self)
 {
-    GDir        *dir;
-    const gchar *filename;
-    GError      *error = NULL;
-    guint        loaded = 0;
+    guint loaded = 0;
 
     g_return_if_fail(LC_IS_SKILL_MANAGER(self));
 
@@ -157,39 +218,7 @@ lc_skill_manager_scan(LcSkillManager *self)
         return;
     }
 
-    dir = g_dir_open(self->skills_dir, 0, &error);
-    if (dir == NULL) {
-        g_warning("Could not open skills directory '%s': %s",
-                  self->skills_dir,
-                  error ? error->message : "unknown error");
-        g_clear_error(&error);
-        return;
-    }
-
-    while ((filename = g_dir_read_name(dir)) != NULL) {
-        g_autofree gchar *path = NULL;
-        LcSkill          *skill;
-
-        if (!g_str_has_suffix(filename, ".md"))
-            continue;
-
-        path = g_build_filename(self->skills_dir, filename, NULL);
-        skill = lc_skill_new_from_file(path, &error);
-
-        if (skill != NULL) {
-            g_ptr_array_add(self->skills, skill);
-            loaded++;
-            g_debug("Loaded skill: '%s' from %s",
-                    lc_skill_get_name(skill), filename);
-        } else {
-            g_warning("Failed to load skill '%s': %s",
-                      filename,
-                      error ? error->message : "unknown error");
-            g_clear_error(&error);
-        }
-    }
-
-    g_dir_close(dir);
+    scan_directory_recursive(self, self->skills_dir, &loaded);
 
     g_info("Skills: loaded %u skill(s) from %s", loaded, self->skills_dir);
 }

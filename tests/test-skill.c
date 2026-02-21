@@ -271,7 +271,10 @@ cleanup_temp_dir(const gchar *dir)
             g_autofree gchar *path = NULL;
 
             path = g_build_filename(dir, name, NULL);
-            g_unlink(path);
+            if (g_file_test(path, G_FILE_TEST_IS_DIR))
+                cleanup_temp_dir(path);
+            else
+                g_unlink(path);
         }
         g_dir_close(d);
     }
@@ -354,6 +357,75 @@ test_skill_manager_empty_dir(void)
     g_rmdir(dir);
 }
 
+static void
+test_skill_manager_recursive_scan(void)
+{
+    g_autofree gchar *dir    = NULL;
+    g_autofree gchar *subdir = NULL;
+    gchar            *path;
+    LcSkillManager   *mgr;
+    g_autofree gchar *result = NULL;
+    GError           *error  = NULL;
+
+    /* Create top-level dir with one skill */
+    dir = create_temp_skills_dir();   /* 2 .md files + 1 .txt */
+
+    /* Create a subdirectory with another skill */
+    subdir = g_build_filename(dir, "advanced", NULL);
+    g_mkdir_with_parents(subdir, 0755);
+
+    path = g_build_filename(subdir, "docker.md", NULL);
+    g_file_set_contents(path,
+        "---\n"
+        "name: docker\n"
+        "triggers:\n"
+        "  - docker\n"
+        "  - container\n"
+        "---\n"
+        "# Docker\n"
+        "Use multi-stage builds.\n",
+        -1, &error);
+    g_assert_no_error(error);
+    g_free(path);
+
+    /* Create a nested subdirectory with another skill */
+    {
+        g_autofree gchar *nested = NULL;
+
+        nested = g_build_filename(subdir, "deep", NULL);
+        g_mkdir_with_parents(nested, 0755);
+
+        path = g_build_filename(nested, "k8s.md", NULL);
+        g_file_set_contents(path,
+            "---\n"
+            "name: kubernetes\n"
+            "triggers:\n"
+            "  - kubernetes\n"
+            "  - k8s\n"
+            "---\n"
+            "# Kubernetes\n"
+            "Use namespaces.\n",
+            -1, &error);
+        g_assert_no_error(error);
+        g_free(path);
+    }
+
+    mgr = lc_skill_manager_new(dir);
+    g_assert_nonnull(mgr);
+
+    /* 2 from top-level + 1 from advanced/ + 1 from advanced/deep/ */
+    g_assert_cmpuint(lc_skill_manager_get_skill_count(mgr), ==, 4);
+
+    /* Match the subdirectory skill */
+    result = lc_skill_manager_match(mgr, "How do I use docker?");
+    g_assert_nonnull(result);
+    g_assert_true(strstr(result, "# Skill: docker") != NULL);
+    g_assert_true(strstr(result, "multi-stage") != NULL);
+
+    g_object_unref(mgr);
+    cleanup_temp_dir(dir);
+}
+
 /* ================================================================= */
 /* Main                                                               */
 /* ================================================================= */
@@ -390,6 +462,8 @@ main(int argc, char *argv[])
                     test_skill_manager_no_match);
     g_test_add_func("/skill-manager/empty-dir",
                     test_skill_manager_empty_dir);
+    g_test_add_func("/skill-manager/recursive-scan",
+                    test_skill_manager_recursive_scan);
 
     return g_test_run();
 }
