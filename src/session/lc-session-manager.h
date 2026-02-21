@@ -249,6 +249,34 @@ gchar *
 lc_session_manager_format_sessions(LcSessionManager *self);
 
 /**
+ * lc_session_manager_set_max_sessions:
+ * @self: an #LcSessionManager
+ * @max_sessions: the new maximum session count, or -1 for unlimited
+ *
+ * Updates the maximum number of concurrent sessions allowed.
+ * Takes effect on the next session creation attempt.
+ */
+void
+lc_session_manager_set_max_sessions(
+    LcSessionManager *self,
+    gint              max_sessions
+);
+
+/**
+ * lc_session_manager_set_timeout_minutes:
+ * @self: an #LcSessionManager
+ * @timeout_minutes: the new timeout in minutes, or -1 for no expiration
+ *
+ * Updates the session inactivity timeout. Takes effect on the
+ * next reap cycle.
+ */
+void
+lc_session_manager_set_timeout_minutes(
+    LcSessionManager *self,
+    gint              timeout_minutes
+);
+
+/**
  * lc_session_manager_set_model_chain:
  * @self: an #LcSessionManager
  * @models: (nullable): a %NULL-terminated array of model identifiers,

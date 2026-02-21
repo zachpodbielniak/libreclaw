@@ -440,6 +440,30 @@ lc_session_manager_set_hooks(
 }
 
 /**
+ * lc_session_manager_set_max_sessions:
+ */
+void
+lc_session_manager_set_max_sessions(
+    LcSessionManager *self,
+    gint              max_sessions
+){
+    g_return_if_fail(LC_IS_SESSION_MANAGER(self));
+    self->max_sessions = max_sessions;
+}
+
+/**
+ * lc_session_manager_set_timeout_minutes:
+ */
+void
+lc_session_manager_set_timeout_minutes(
+    LcSessionManager *self,
+    gint              timeout_minutes
+){
+    g_return_if_fail(LC_IS_SESSION_MANAGER(self));
+    self->timeout_minutes = timeout_minutes;
+}
+
+/**
  * lc_session_manager_set_model_chain:
  * @self: an #LcSessionManager
  * @models: (nullable): fallback model chain, or %NULL

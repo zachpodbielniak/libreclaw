@@ -110,6 +110,8 @@ struct _LcApp {
     LcSkillManager   *skill_manager;
     LcDashboard      *dashboard;
     GMainLoop        *main_loop;
+    GFileMonitor     *config_monitor;
+    gint64            config_reload_time;  /* monotonic usec of last reload */
 
     guint             heartbeat_timer_id;
     gint64            start_time;
@@ -165,6 +167,14 @@ static void on_command_ai_finish(GObject      *source,
 static void on_resume_message_finish(GObject      *source,
                                      GAsyncResult *result,
                                      gpointer      user_data);
+
+static void on_config_file_changed(GFileMonitor      *monitor,
+                                   GFile             *file,
+                                   GFile             *other_file,
+                                   GFileMonitorEvent  event_type,
+                                   gpointer           user_data);
+
+static void apply_config_reload(LcApp *self);
 
 /* ------------------------------------------------------------------ */
 /* Custom command dispatch helpers                                     */
@@ -471,6 +481,11 @@ lc_app_dispose(GObject *object)
 {
     LcApp *self = LC_APP(object);
 
+    if (self->config_monitor != NULL) {
+        g_file_monitor_cancel(self->config_monitor);
+        g_clear_object(&self->config_monitor);
+    }
+
     if (self->heartbeat_timer_id != 0) {
         g_source_remove(self->heartbeat_timer_id);
         self->heartbeat_timer_id = 0;
@@ -531,6 +546,8 @@ lc_app_init(LcApp *self)
     self->skill_manager     = NULL;
     self->dashboard         = NULL;
     self->main_loop         = NULL;
+    self->config_monitor     = NULL;
+    self->config_reload_time = 0;
     self->heartbeat_timer_id = 0;
     self->start_time         = g_get_real_time() / G_USEC_PER_SEC;
 }
@@ -559,6 +576,162 @@ lc_app_new(const gchar *config_path)
     self->config_path = g_strdup(config_path);
 
     return self;
+}
+
+/* ------------------------------------------------------------------ */
+/* Config hot-reload                                                   */
+/* ------------------------------------------------------------------ */
+
+/**
+ * apply_config_reload:
+ * @self: an #LcApp
+ *
+ * Pushes updated configuration values into live subsystems.
+ * Only reloads sections that can be safely changed at runtime.
+ */
+static void
+apply_config_reload(LcApp *self)
+{
+    GStrv      models;
+    LcHooks   *hooks;
+    gint       max_sessions;
+    gint       timeout_minutes;
+    GPtrArray *new_jobs;
+    GPtrArray *old_jobs_cfg;
+
+    g_warning("Config file changed, applying hot-reload...");
+
+    /* ---- Model fallback chain ---- */
+    models = lc_config_get_ai_models(self->config);
+    if (models != NULL && models[0] != NULL && models[1] != NULL) {
+        lc_session_manager_set_model_chain(self->session_manager,
+                                           models);
+        g_warning("  Reloaded: model fallback chain (%u model(s))",
+                  g_strv_length(models));
+    } else {
+        lc_session_manager_set_model_chain(self->session_manager, NULL);
+    }
+
+    /* ---- Hooks ---- */
+    hooks = lc_config_get_hooks(self->config);
+    lc_session_manager_set_hooks(self->session_manager, hooks);
+    g_warning("  Reloaded: lifecycle hooks%s",
+              hooks != NULL ? "" : " (cleared)");
+
+    /* ---- Session limits ---- */
+    max_sessions    = lc_config_get_max_sessions(self->config);
+    timeout_minutes = lc_config_get_session_timeout_minutes(self->config);
+    lc_session_manager_set_max_sessions(self->session_manager,
+                                        max_sessions);
+    lc_session_manager_set_timeout_minutes(self->session_manager,
+                                           timeout_minutes);
+    g_warning("  Reloaded: session limits (max=%d, timeout=%dmin)",
+              max_sessions, timeout_minutes);
+
+    /* ---- Cron jobs ---- */
+    if (self->cron_scheduler != NULL) {
+        GList *old_jobs;
+        GList *l;
+
+        /* Remove all existing jobs */
+        lc_cron_scheduler_stop(self->cron_scheduler);
+        old_jobs = lc_cron_scheduler_list_jobs(self->cron_scheduler);
+        for (l = old_jobs; l != NULL; l = l->next) {
+            LcCronJob *job = (LcCronJob *)l->data;
+            lc_cron_scheduler_remove_job(self->cron_scheduler,
+                                         lc_cron_job_get_name(job));
+        }
+        g_list_free(old_jobs);
+
+        /* Add new jobs from config */
+        new_jobs = lc_config_get_cron_jobs(self->config);
+        if (new_jobs != NULL) {
+            guint i;
+            for (i = 0; i < new_jobs->len; i++) {
+                LcCronJob *job;
+                job = (LcCronJob *)g_ptr_array_index(new_jobs, i);
+                lc_cron_scheduler_add_job(self->cron_scheduler, job);
+            }
+        }
+        lc_cron_scheduler_start(self->cron_scheduler);
+        g_warning("  Reloaded: cron jobs (%u job(s))",
+                  new_jobs ? new_jobs->len : 0);
+    }
+
+    /* ---- Heartbeat timer ---- */
+    if (self->heartbeat_timer_id != 0) {
+        g_source_remove(self->heartbeat_timer_id);
+        self->heartbeat_timer_id = 0;
+    }
+    if (lc_config_get_heartbeat_enabled(self->config)) {
+        guint hb_interval;
+
+        hb_interval = lc_config_get_heartbeat_interval_seconds(
+            self->config);
+        self->heartbeat_timer_id = g_timeout_add_seconds(
+            hb_interval, on_heartbeat_timer, self);
+        g_warning("  Reloaded: heartbeat (every %us)", hb_interval);
+    } else {
+        g_warning("  Reloaded: heartbeat (disabled)");
+    }
+
+    /* ---- Commands (re-read from config on each dispatch) ---- */
+    /* Force the config cache to refresh by accessing it */
+    old_jobs_cfg = lc_config_get_commands(self->config);
+    g_warning("  Reloaded: commands (%u command(s))",
+              old_jobs_cfg ? old_jobs_cfg->len : 0);
+
+    /* ---- Sections that require restart ---- */
+    g_warning("  Skipped (require restart): channels, dashboard, "
+              "database, plugins, routing_mode, agent identity");
+
+    g_warning("Config hot-reload complete");
+}
+
+/**
+ * on_config_file_changed:
+ *
+ * GFileMonitor callback; fires when config.yaml is modified.
+ */
+static void
+on_config_file_changed(
+    GFileMonitor      *monitor,
+    GFile             *file,
+    GFile             *other_file,
+    GFileMonitorEvent  event_type,
+    gpointer           user_data
+){
+    LcApp  *self = LC_APP(user_data);
+    GError *error = NULL;
+    gint64  now;
+
+    /* Only act on write-complete events */
+    if (event_type != G_FILE_MONITOR_EVENT_CHANGED &&
+        event_type != G_FILE_MONITOR_EVENT_CHANGES_DONE_HINT)
+    {
+        return;
+    }
+
+    /* Debounce: ignore events within 2 seconds of last reload.
+     * Editors often trigger multiple events per save (write temp,
+     * rename, chmod, etc.). */
+    now = g_get_monotonic_time();
+    if (now - self->config_reload_time < 2 * G_USEC_PER_SEC) {
+        g_debug("Config change debounced (<%ds since last reload)",
+                2);
+        return;
+    }
+    self->config_reload_time = now;
+
+    g_info("Config file change detected, reloading...");
+
+    if (!lc_config_reload(self->config, &error)) {
+        g_warning("Config reload failed: %s", error->message);
+        g_error_free(error);
+        return;
+    }
+
+    apply_config_reload(self);
 }
 
 /**
@@ -1123,6 +1296,27 @@ lc_app_run(LcApp *self)
         g_info("Heartbeat enabled: every %us, file='%s'",
                hb_interval,
                lc_config_get_heartbeat_file(self->config));
+    }
+
+    /* ---- 9c. Watch config file for hot-reload ---- */
+    {
+        g_autoptr(GFile) config_file = NULL;
+        GError          *mon_error   = NULL;
+
+        config_file = g_file_new_for_path(self->config_path);
+        self->config_monitor = g_file_monitor_file(
+            config_file, G_FILE_MONITOR_NONE, NULL, &mon_error);
+
+        if (self->config_monitor != NULL) {
+            g_signal_connect(self->config_monitor, "changed",
+                             G_CALLBACK(on_config_file_changed), self);
+            g_info("Config hot-reload enabled: watching '%s'",
+                   self->config_path);
+        } else {
+            g_warning("Could not watch config file: %s",
+                      mon_error->message);
+            g_error_free(mon_error);
+        }
     }
 
     /* ---- 10. Connect all channels asynchronously ---- */

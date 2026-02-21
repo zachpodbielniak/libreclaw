@@ -67,6 +67,13 @@ struct _LcConfig {
 
 G_DEFINE_FINAL_TYPE(LcConfig, lc_config, G_TYPE_OBJECT)
 
+enum {
+    SIGNAL_CONFIG_RELOADED,
+    N_SIGNALS
+};
+
+static guint config_signals[N_SIGNALS];
+
 /* ------------------------------------------------------------------ */
 /* Helpers                                                             */
 /* ------------------------------------------------------------------ */
@@ -148,6 +155,23 @@ lc_config_class_init(LcConfigClass *klass)
 {
     GObjectClass *object_class = G_OBJECT_CLASS(klass);
     object_class->dispose = lc_config_dispose;
+
+    /**
+     * LcConfig::config-reloaded:
+     *
+     * Emitted after the configuration file has been successfully
+     * re-parsed by lc_config_reload().
+     */
+    config_signals[SIGNAL_CONFIG_RELOADED] = g_signal_new(
+        "config-reloaded",
+        G_TYPE_FROM_CLASS(klass),
+        G_SIGNAL_RUN_LAST,
+        0,                          /* class_offset */
+        NULL, NULL,                 /* accumulator, accu_data */
+        NULL,                       /* c_marshaller */
+        G_TYPE_NONE,                /* return type */
+        0                           /* n_params */
+    );
 }
 
 static void
@@ -277,6 +301,44 @@ lc_config_load_from_path(
 
     g_info("Configuration loaded from '%s'", path);
 
+    return TRUE;
+}
+
+/**
+ * lc_config_get_path:
+ */
+const gchar *
+lc_config_get_path(LcConfig *self)
+{
+    g_return_val_if_fail(LC_IS_CONFIG(self), NULL);
+    return self->config_path;
+}
+
+/**
+ * lc_config_reload:
+ */
+gboolean
+lc_config_reload(
+    LcConfig *self,
+    GError  **error
+){
+    g_autofree gchar *path_copy = NULL;
+
+    g_return_val_if_fail(LC_IS_CONFIG(self), FALSE);
+
+    if (self->config_path == NULL) {
+        g_set_error_literal(error, LC_ERROR, LC_ERROR_CONFIG_PARSE,
+                            "No config path set; cannot reload");
+        return FALSE;
+    }
+
+    /* config_path is freed inside load_from_path, so copy it */
+    path_copy = g_strdup(self->config_path);
+
+    if (!lc_config_load_from_path(self, path_copy, error))
+        return FALSE;
+
+    g_signal_emit(self, config_signals[SIGNAL_CONFIG_RELOADED], 0);
     return TRUE;
 }
 

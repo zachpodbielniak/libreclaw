@@ -33,6 +33,35 @@ LcConfig *
 lc_config_new(void);
 
 /**
+ * lc_config_get_path:
+ * @self: an #LcConfig
+ *
+ * Returns the filesystem path that was last loaded via
+ * lc_config_load_from_path().
+ *
+ * Returns: (transfer none) (nullable): the config file path
+ */
+const gchar *
+lc_config_get_path(LcConfig *self);
+
+/**
+ * lc_config_reload:
+ * @self: an #LcConfig
+ * @error: (nullable): return location for a #GError, or %NULL
+ *
+ * Re-reads and re-parses the configuration file from the path that
+ * was used in the most recent lc_config_load_from_path() call. On
+ * success, emits the "config-reloaded" signal.
+ *
+ * Returns: %TRUE on success, %FALSE if an error occurred
+ */
+gboolean
+lc_config_reload(
+    LcConfig *self,
+    GError  **error
+);
+
+/**
  * lc_config_load_from_path:
  * @self: an #LcConfig
  * @path: filesystem path to a YAML configuration file
@@ -552,5 +581,17 @@ lc_config_get_heartbeat_output_room(LcConfig *self);
  */
 const gchar *
 lc_config_get_heartbeat_output_thread(LcConfig *self);
+
+/*
+ * Signals:
+ *
+ * "config-reloaded":
+ *   void user_function(LcConfig *config,
+ *                      gpointer  user_data);
+ *
+ *   Emitted after lc_config_reload() successfully re-parses the
+ *   configuration file. Subscribers should re-read any values they
+ *   care about via the normal getter API.
+ */
 
 G_END_DECLS

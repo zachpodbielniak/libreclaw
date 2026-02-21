@@ -1095,6 +1095,279 @@ test_config_ai_models_chain(void)
 }
 
 /* ========================================================================= */
+/* Config hot-reload                                                         */
+/* ========================================================================= */
+
+/**
+ * test_config_get_path:
+ *
+ * After loading from a path, lc_config_get_path() must return
+ * that same path.
+ */
+static void
+test_config_get_path(void)
+{
+    g_autoptr(LcConfig) config = NULL;
+    g_autoptr(GError)   error  = NULL;
+    g_autofree gchar   *path   = NULL;
+    gboolean            ret;
+
+    ret = write_temp_config(&path, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+
+    config = lc_config_new();
+    g_assert_null(lc_config_get_path(config));
+
+    ret = lc_config_load_from_path(config, path, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+
+    g_assert_cmpstr(lc_config_get_path(config), ==, path);
+
+    g_unlink(path);
+}
+
+/**
+ * test_config_reload_updates_values:
+ *
+ * Loads config, modifies the file on disk, calls lc_config_reload(),
+ * and verifies that getters return the updated values.
+ */
+static void
+test_config_reload_updates_values(void)
+{
+    g_autoptr(LcConfig) config = NULL;
+    g_autoptr(GError)   error  = NULL;
+    g_autofree gchar   *path   = NULL;
+    gboolean            ret;
+
+    static const gchar *UPDATED_CONFIG =
+        "agent:\n"
+        "  name: updated-agent\n"
+        "  workspace: /tmp/updated-workspace\n"
+        "\n"
+        "ai:\n"
+        "  model:\n"
+        "    - opus\n"
+        "    - haiku\n"
+        "\n"
+        "session:\n"
+        "  max_sessions: 20\n"
+        "  timeout_minutes: 60\n";
+
+    /* Load initial config */
+    ret = write_temp_config(&path, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+
+    config = lc_config_new();
+    ret = lc_config_load_from_path(config, path, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+
+    /* Verify initial values */
+    g_assert_cmpstr(lc_config_get_agent_name(config), ==, "test-agent");
+    g_assert_cmpint(lc_config_get_max_sessions(config), ==, 5);
+    g_assert_cmpint(lc_config_get_session_timeout_minutes(config), ==, 15);
+    g_assert_cmpstr(lc_config_get_ai_model(config), ==, "sonnet");
+
+    /* Overwrite the file with new values */
+    ret = g_file_set_contents(path, UPDATED_CONFIG, -1, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+
+    /* Reload */
+    ret = lc_config_reload(config, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+
+    /* Verify updated values */
+    g_assert_cmpstr(lc_config_get_agent_name(config), ==, "updated-agent");
+    g_assert_cmpstr(lc_config_get_agent_workspace(config), ==,
+                    "/tmp/updated-workspace");
+    g_assert_cmpint(lc_config_get_max_sessions(config), ==, 20);
+    g_assert_cmpint(lc_config_get_session_timeout_minutes(config), ==, 60);
+
+    /* Model chain updated */
+    {
+        GStrv models;
+
+        models = lc_config_get_ai_models(config);
+        g_assert_nonnull(models);
+        g_assert_cmpstr(models[0], ==, "opus");
+        g_assert_cmpstr(models[1], ==, "haiku");
+        g_assert_null(models[2]);
+    }
+
+    /* Path is preserved after reload */
+    g_assert_cmpstr(lc_config_get_path(config), ==, path);
+
+    g_unlink(path);
+}
+
+/* Counter for signal emission test */
+static gint reload_signal_count = 0;
+
+static void
+on_config_reloaded_count(LcConfig *config, gpointer user_data)
+{
+    (void)config;
+    (void)user_data;
+    reload_signal_count++;
+}
+
+/**
+ * test_config_reload_emits_signal:
+ *
+ * Verifies that lc_config_reload() emits "config-reloaded" on
+ * success.
+ */
+static void
+test_config_reload_emits_signal(void)
+{
+    g_autoptr(LcConfig) config = NULL;
+    g_autoptr(GError)   error  = NULL;
+    g_autofree gchar   *path   = NULL;
+    gboolean            ret;
+
+    ret = write_temp_config(&path, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+
+    config = lc_config_new();
+    ret = lc_config_load_from_path(config, path, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+
+    reload_signal_count = 0;
+    g_signal_connect(config, "config-reloaded",
+                     G_CALLBACK(on_config_reloaded_count), NULL);
+
+    /* Reload successfully -> signal emitted */
+    ret = lc_config_reload(config, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+    g_assert_cmpint(reload_signal_count, ==, 1);
+
+    /* Reload again -> signal emitted again */
+    ret = lc_config_reload(config, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+    g_assert_cmpint(reload_signal_count, ==, 2);
+
+    g_unlink(path);
+}
+
+/**
+ * test_config_reload_bad_yaml:
+ *
+ * If the file is overwritten with invalid YAML, lc_config_reload()
+ * should return FALSE and set an error. The old config values should
+ * be cleared (not partially loaded).
+ */
+static void
+test_config_reload_bad_yaml(void)
+{
+    g_autoptr(LcConfig) config = NULL;
+    g_autoptr(GError)   error  = NULL;
+    g_autofree gchar   *path   = NULL;
+    gboolean            ret;
+
+    ret = write_temp_config(&path, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+
+    config = lc_config_new();
+    ret = lc_config_load_from_path(config, path, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+
+    reload_signal_count = 0;
+    g_signal_connect(config, "config-reloaded",
+                     G_CALLBACK(on_config_reloaded_count), NULL);
+
+    /* Overwrite with invalid YAML */
+    ret = g_file_set_contents(path, "{{{{not yaml!!", -1, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+
+    /* Reload should fail */
+    ret = lc_config_reload(config, &error);
+    g_assert_false(ret);
+    g_assert_nonnull(error);
+
+    /* Signal should NOT have been emitted */
+    g_assert_cmpint(reload_signal_count, ==, 0);
+
+    g_unlink(path);
+}
+
+/**
+ * test_config_reload_no_path:
+ *
+ * Calling lc_config_reload() on a config that was never loaded
+ * should fail gracefully.
+ */
+static void
+test_config_reload_no_path(void)
+{
+    g_autoptr(LcConfig) config = NULL;
+    g_autoptr(GError)   error  = NULL;
+    gboolean            ret;
+
+    config = lc_config_new();
+
+    ret = lc_config_reload(config, &error);
+    g_assert_false(ret);
+    g_assert_nonnull(error);
+}
+
+/**
+ * test_session_manager_set_limits:
+ *
+ * Verifies that the new set_max_sessions() and set_timeout_minutes()
+ * setters work correctly on the session manager.
+ */
+static void
+test_session_manager_set_limits(void)
+{
+    g_autoptr(LcSessionManager) mgr = NULL;
+
+    mgr = lc_session_manager_new(5, 15, "sonnet",
+                                  "You are a test bot.", "/tmp");
+
+    /* Initial values: create sessions up to limit */
+    g_assert_nonnull(lc_session_manager_get_or_create(mgr, "s1"));
+    g_assert_nonnull(lc_session_manager_get_or_create(mgr, "s2"));
+    g_assert_nonnull(lc_session_manager_get_or_create(mgr, "s3"));
+    g_assert_nonnull(lc_session_manager_get_or_create(mgr, "s4"));
+    g_assert_nonnull(lc_session_manager_get_or_create(mgr, "s5"));
+    g_assert_cmpuint(lc_session_manager_get_count(mgr), ==, 5);
+
+    /* At max=5, creating a 6th should fail (no expired to reap) */
+    g_assert_null(lc_session_manager_get_or_create(mgr, "s6"));
+
+    /* Raise the limit */
+    lc_session_manager_set_max_sessions(mgr, 10);
+
+    /* Now we can create more */
+    g_assert_nonnull(lc_session_manager_get_or_create(mgr, "s6"));
+    g_assert_cmpuint(lc_session_manager_get_count(mgr), ==, 6);
+
+    /* Lower the limit: existing sessions are kept, but no new ones */
+    lc_session_manager_set_max_sessions(mgr, 3);
+    g_assert_null(lc_session_manager_get_or_create(mgr, "s7"));
+
+    /* Existing sessions still accessible */
+    g_assert_nonnull(lc_session_manager_get(mgr, "s1"));
+
+    /* Timeout setter doesn't crash (functional test requires reap) */
+    lc_session_manager_set_timeout_minutes(mgr, 60);
+    lc_session_manager_set_timeout_minutes(mgr, -1);
+}
+
+/* ========================================================================= */
 /* main                                                                      */
 /* ========================================================================= */
 
@@ -1147,6 +1420,20 @@ main(int argc, char *argv[])
                     test_config_ai_models_single);
     g_test_add_func("/config/ai-models-chain",
                     test_config_ai_models_chain);
+
+    /* hot-reload */
+    g_test_add_func("/config/get-path",
+                    test_config_get_path);
+    g_test_add_func("/config/reload-updates-values",
+                    test_config_reload_updates_values);
+    g_test_add_func("/config/reload-emits-signal",
+                    test_config_reload_emits_signal);
+    g_test_add_func("/config/reload-bad-yaml",
+                    test_config_reload_bad_yaml);
+    g_test_add_func("/config/reload-no-path",
+                    test_config_reload_no_path);
+    g_test_add_func("/config/session-manager-set-limits",
+                    test_session_manager_set_limits);
 
     return g_test_run();
 }
