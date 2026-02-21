@@ -1,0 +1,83 @@
+/*
+ * lc-dashboard.h - Embedded web dashboard for monitoring
+ *
+ * Copyright (C) 2026
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ *
+ * This file is part of libreclaw.
+ *
+ * LcDashboard provides a lightweight HTTP server (via libsoup3) that
+ * exposes JSON API endpoints and a single-page HTML dashboard for
+ * monitoring active sessions, message stats, and the audit log.
+ */
+
+#pragma once
+
+#if !defined(LC_INSIDE) && !defined(LC_COMPILATION)
+#error "Only <libreclaw.h> can be included directly."
+#endif
+
+#include <glib-object.h>
+
+G_BEGIN_DECLS
+
+#define LC_TYPE_DASHBOARD (lc_dashboard_get_type())
+G_DECLARE_FINAL_TYPE(LcDashboard, lc_dashboard, LC, DASHBOARD, GObject)
+
+/**
+ * lc_dashboard_new:
+ * @database: (nullable): the #LcDatabase for queries
+ * @session_manager: (nullable): the #LcSessionManager
+ * @audit_log: (nullable): the #LcAuditLog
+ * @config: (nullable): the #LcConfig for commands
+ * @workspace: (nullable): agent workspace path for JSONL history
+ *
+ * Creates a new dashboard instance. The database, session manager,
+ * audit log, and config are borrowed (not owned). The workspace
+ * string is copied.
+ *
+ * Returns: (transfer full): a new #LcDashboard
+ */
+LcDashboard *
+lc_dashboard_new(gpointer     database,
+                 gpointer     session_manager,
+                 gpointer     audit_log,
+                 gpointer     config,
+                 const gchar *workspace);
+
+/**
+ * lc_dashboard_start:
+ * @self: an #LcDashboard
+ * @bind_address: the address to bind to (e.g. "127.0.0.1")
+ * @port: the port to listen on
+ * @error: (nullable): return location for a #GError
+ *
+ * Starts the HTTP server. Returns %FALSE on failure.
+ *
+ * Returns: %TRUE on success
+ */
+gboolean
+lc_dashboard_start(LcDashboard *self,
+                   const gchar *bind_address,
+                   guint        port,
+                   GError     **error);
+
+/**
+ * lc_dashboard_stop:
+ * @self: an #LcDashboard
+ *
+ * Stops the HTTP server and disconnects all listeners.
+ */
+void
+lc_dashboard_stop(LcDashboard *self);
+
+/**
+ * lc_dashboard_is_running:
+ * @self: an #LcDashboard
+ *
+ * Returns: %TRUE if the server is currently listening
+ */
+gboolean
+lc_dashboard_is_running(LcDashboard *self);
+
+G_END_DECLS

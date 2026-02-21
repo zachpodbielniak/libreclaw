@@ -11,9 +11,19 @@ agent:
     - AGENTS.md
     - TOOLS.md
     - USER.md
+  # skills_dir: "skills/"              # directory of .md skill files (relative to workspace)
 
 ai:
+  # Single model (backward compatible):
   model: "opus"
+
+  # Model fallback chain (optional): if the primary model fails with a
+  # retryable error (rate limit, server error, timeout), subsequent
+  # models are tried in order.
+  # model:
+  #   - "opus"
+  #   - "sonnet"
+  #   - "haiku"
 
 channels:
   matrix:
@@ -198,3 +208,73 @@ cron:
     # output:
     #   channel: "matrix"
     #   room: "!roomid:matrix.example.com"
+
+  # Report template example (payload_kind: report):
+  # Renders a template with {{placeholders}} and sends to the output channel.
+  # Available variables: {{session_count}}, {{message_count}},
+  #                      {{uptime}}, {{audit_summary}}
+  #
+  # - name: "daily-report"
+  #   interval_seconds: 86400
+  #   payload_kind: "report"
+  #   template: |
+  #     # Daily Report
+  #     **Sessions:** {{session_count}}
+  #     **Messages:** {{message_count}}
+  #     **Uptime:** {{uptime}}
+  #     ## Recent Activity
+  #     {{audit_summary}}
+  #   output:
+  #     channel: "matrix"
+  #     room: "!reports:matrix.example.com"
+
+# ──────────────────────────────────────────────────────────
+# Dashboard
+# ──────────────────────────────────────────────────────────
+#
+# Embedded web dashboard that provides JSON APIs and a simple
+# HTML UI for monitoring sessions, messages, and audit logs.
+#
+# Endpoints:
+#   GET /             - HTML dashboard
+#   GET /api/stats    - JSON: active sessions, messages, uptime
+#   GET /api/sessions - JSON: active session list
+#   GET /api/audit    - JSON: audit log entries (?limit=N&action=X)
+
+# dashboard:
+#   enabled: false
+#   port: 8484
+#   bind_address: "127.0.0.1"
+
+# ──────────────────────────────────────────────────────────
+# Skills
+# ──────────────────────────────────────────────────────────
+#
+# Skill files are markdown documents with YAML frontmatter
+# that get injected into the AI prompt when trigger keywords
+# match an inbound message. Files are loaded from the skills
+# directory (agent.skills_dir) and hot-reloaded on change.
+#
+# Skill file format:
+#   ---
+#   name: git-workflow
+#   description: Git branching and merge best practices
+#   triggers:
+#     - git
+#     - branch
+#     - merge
+#   ---
+#   # Git Workflow
+#   Always use feature branches...
+
+# ──────────────────────────────────────────────────────────
+# Audit Log
+# ──────────────────────────────────────────────────────────
+#
+# All actions (message_received, ai_response_sent, command_executed,
+# cron_job_run, session_created, session_archived, session_closed,
+# error) are logged to the SQLite database automatically when
+# persist_dir is configured.
+#
+# CLI: libreclaw audit [--since DATE] [--action TYPE]
+#      [--channel CHANNEL] [--session KEY] [--limit N]

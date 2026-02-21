@@ -1,0 +1,859 @@
+/*
+ * lc-sqlite-database.c - SQLite backend for LcDatabase interface
+ *
+ * Copyright (C) 2026
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ *
+ * This file is part of libreclaw.
+ */
+
+#include "libreclaw.h"
+#include <sqlite3.h>
+#include <string.h>
+
+/* ================================================================= */
+/* Schema                                                             */
+/* ================================================================= */
+
+static const gchar *SCHEMA_SQL =
+    "CREATE TABLE IF NOT EXISTS sessions (\n"
+    "    session_key    TEXT PRIMARY KEY,\n"
+    "    ai_session_id  TEXT,\n"
+    "    sender         TEXT,\n"
+    "    channel        TEXT,\n"
+    "    room           TEXT,\n"
+    "    prompt_preview TEXT,\n"
+    "    created_at     INTEGER,\n"
+    "    active         INTEGER DEFAULT 1\n"
+    ");\n"
+    "\n"
+    "CREATE TABLE IF NOT EXISTS archived_sessions (\n"
+    "    id             INTEGER PRIMARY KEY AUTOINCREMENT,\n"
+    "    key            TEXT NOT NULL,\n"
+    "    ai_session_id  TEXT NOT NULL,\n"
+    "    prompt_preview TEXT,\n"
+    "    created_at     INTEGER,\n"
+    "    closed_at      INTEGER\n"
+    ");\n"
+    "\n"
+    "CREATE TABLE IF NOT EXISTS messages (\n"
+    "    id             TEXT PRIMARY KEY,\n"
+    "    session_key    TEXT NOT NULL,\n"
+    "    ai_session_id  TEXT,\n"
+    "    channel        TEXT,\n"
+    "    room           TEXT,\n"
+    "    sender         TEXT,\n"
+    "    body_preview   TEXT,\n"
+    "    received_at    INTEGER\n"
+    ");\n"
+    "\n"
+    "CREATE TABLE IF NOT EXISTS metadata (\n"
+    "    key   TEXT PRIMARY KEY,\n"
+    "    value TEXT\n"
+    ");\n"
+    "\n"
+    "CREATE TABLE IF NOT EXISTS audit_log (\n"
+    "    id          INTEGER PRIMARY KEY AUTOINCREMENT,\n"
+    "    timestamp   INTEGER NOT NULL,\n"
+    "    action      TEXT NOT NULL,\n"
+    "    channel     TEXT,\n"
+    "    room        TEXT,\n"
+    "    sender      TEXT,\n"
+    "    session_key TEXT,\n"
+    "    detail      TEXT\n"
+    ");\n"
+    "\n"
+    "CREATE INDEX IF NOT EXISTS idx_audit_timestamp ON audit_log(timestamp);\n"
+    "CREATE INDEX IF NOT EXISTS idx_audit_action    ON audit_log(action);\n"
+    "CREATE INDEX IF NOT EXISTS idx_audit_sender    ON audit_log(sender);\n";
+
+/* ================================================================= */
+/* Private structure                                                  */
+/* ================================================================= */
+
+struct _LcSqliteDatabase
+{
+    GObject   parent_instance;
+    sqlite3  *db;
+};
+
+static void lc_sqlite_database_iface_init(LcDatabaseInterface *iface);
+
+G_DEFINE_FINAL_TYPE_WITH_CODE(LcSqliteDatabase, lc_sqlite_database,
+    G_TYPE_OBJECT,
+    G_IMPLEMENT_INTERFACE(LC_TYPE_DATABASE, lc_sqlite_database_iface_init))
+
+/* ================================================================= */
+/* Helpers                                                            */
+/* ================================================================= */
+
+static gboolean
+set_sqlite_error(GError **error, sqlite3 *db, const gchar *context)
+{
+    g_set_error(error, LC_ERROR, LC_ERROR_CONFIG_IO,
+                "%s: %s", context, sqlite3_errmsg(db));
+    return FALSE;
+}
+
+static const gchar *
+null_safe(const gchar *s)
+{
+    return s ? s : "";
+}
+
+/* ================================================================= */
+/* Interface implementation: lifecycle                                */
+/* ================================================================= */
+
+static gboolean
+sqlite_open(LcDatabase *base, const gchar *path, GError **error)
+{
+    LcSqliteDatabase *self = LC_SQLITE_DATABASE(base);
+    gint              rc;
+    gchar            *errmsg = NULL;
+
+    if (self->db != NULL) {
+        g_set_error_literal(error, LC_ERROR, LC_ERROR_CONFIG_INVALID,
+                            "Database already open");
+        return FALSE;
+    }
+
+    rc = sqlite3_open_v2(path, &self->db,
+                         SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE |
+                         SQLITE_OPEN_FULLMUTEX,
+                         NULL);
+    if (rc != SQLITE_OK) {
+        g_set_error(error, LC_ERROR, LC_ERROR_CONFIG_IO,
+                    "Failed to open database '%s': %s",
+                    path, sqlite3_errmsg(self->db));
+        sqlite3_close(self->db);
+        self->db = NULL;
+        return FALSE;
+    }
+
+    /* Enable WAL mode for concurrent readers */
+    rc = sqlite3_exec(self->db, "PRAGMA journal_mode=WAL;", NULL, NULL, &errmsg);
+    if (rc != SQLITE_OK) {
+        g_warning("Failed to set WAL mode: %s", errmsg);
+        sqlite3_free(errmsg);
+    }
+
+    /* Set busy timeout to 5 seconds */
+    sqlite3_busy_timeout(self->db, 5000);
+
+    /* Create schema */
+    rc = sqlite3_exec(self->db, SCHEMA_SQL, NULL, NULL, &errmsg);
+    if (rc != SQLITE_OK) {
+        g_set_error(error, LC_ERROR, LC_ERROR_CONFIG_IO,
+                    "Failed to create schema: %s", errmsg);
+        sqlite3_free(errmsg);
+        sqlite3_close(self->db);
+        self->db = NULL;
+        return FALSE;
+    }
+
+    g_info("SQLite database opened: %s", path);
+    return TRUE;
+}
+
+static void
+sqlite_close(LcDatabase *base)
+{
+    LcSqliteDatabase *self = LC_SQLITE_DATABASE(base);
+
+    if (self->db != NULL) {
+        sqlite3_close(self->db);
+        self->db = NULL;
+    }
+}
+
+static gboolean
+sqlite_is_open(LcDatabase *base)
+{
+    LcSqliteDatabase *self = LC_SQLITE_DATABASE(base);
+    return self->db != NULL;
+}
+
+static gboolean
+sqlite_exec(LcDatabase *base, const gchar *sql, GError **error)
+{
+    LcSqliteDatabase *self = LC_SQLITE_DATABASE(base);
+    gchar            *errmsg = NULL;
+    gint              rc;
+
+    g_return_val_if_fail(self->db != NULL, FALSE);
+
+    rc = sqlite3_exec(self->db, sql, NULL, NULL, &errmsg);
+    if (rc != SQLITE_OK) {
+        g_set_error(error, LC_ERROR, LC_ERROR_CONFIG_IO,
+                    "SQL exec failed: %s", errmsg);
+        sqlite3_free(errmsg);
+        return FALSE;
+    }
+
+    return TRUE;
+}
+
+/* ================================================================= */
+/* Interface implementation: sessions                                 */
+/* ================================================================= */
+
+static gboolean
+sqlite_save_session(
+    LcDatabase  *base,
+    const gchar *session_key,
+    const gchar *ai_session_id,
+    const gchar *sender,
+    const gchar *channel,
+    const gchar *room,
+    const gchar *prompt_preview,
+    gint64       created_at,
+    GError     **error
+){
+    LcSqliteDatabase *self = LC_SQLITE_DATABASE(base);
+    sqlite3_stmt     *stmt = NULL;
+    gint              rc;
+
+    g_return_val_if_fail(self->db != NULL, FALSE);
+
+    rc = sqlite3_prepare_v2(self->db,
+        "INSERT OR REPLACE INTO sessions "
+        "(session_key, ai_session_id, sender, channel, room, "
+        " prompt_preview, created_at, active) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, 1)",
+        -1, &stmt, NULL);
+    if (rc != SQLITE_OK)
+        return set_sqlite_error(error, self->db, "save_session prepare");
+
+    sqlite3_bind_text(stmt, 1, null_safe(session_key), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 2, null_safe(ai_session_id), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 3, null_safe(sender), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 4, null_safe(channel), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 5, null_safe(room), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 6, null_safe(prompt_preview), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(stmt, 7, created_at);
+
+    rc = sqlite3_step(stmt);
+    sqlite3_finalize(stmt);
+
+    if (rc != SQLITE_DONE)
+        return set_sqlite_error(error, self->db, "save_session step");
+
+    return TRUE;
+}
+
+static GPtrArray *
+sqlite_load_sessions(LcDatabase *base, GError **error)
+{
+    LcSqliteDatabase *self = LC_SQLITE_DATABASE(base);
+    sqlite3_stmt     *stmt = NULL;
+    GPtrArray        *rows;
+    gint              rc;
+
+    g_return_val_if_fail(self->db != NULL, NULL);
+
+    rc = sqlite3_prepare_v2(self->db,
+        "SELECT session_key, ai_session_id, sender, channel, room, "
+        "       prompt_preview, created_at "
+        "FROM sessions WHERE active = 1",
+        -1, &stmt, NULL);
+    if (rc != SQLITE_OK) {
+        set_sqlite_error(error, self->db, "load_sessions prepare");
+        return NULL;
+    }
+
+    rows = g_ptr_array_new_with_free_func(
+        (GDestroyNotify)lc_db_session_free);
+
+    while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
+        g_ptr_array_add(rows, lc_db_session_new(
+            (const gchar *)sqlite3_column_text(stmt, 0),
+            (const gchar *)sqlite3_column_text(stmt, 1),
+            (const gchar *)sqlite3_column_text(stmt, 2),
+            (const gchar *)sqlite3_column_text(stmt, 3),
+            (const gchar *)sqlite3_column_text(stmt, 4),
+            (const gchar *)sqlite3_column_text(stmt, 5),
+            sqlite3_column_int64(stmt, 6)));
+    }
+
+    sqlite3_finalize(stmt);
+
+    if (rc != SQLITE_DONE) {
+        set_sqlite_error(error, self->db, "load_sessions step");
+        g_ptr_array_unref(rows);
+        return NULL;
+    }
+
+    return rows;
+}
+
+static gboolean
+sqlite_remove_session(
+    LcDatabase  *base,
+    const gchar *session_key,
+    GError     **error
+){
+    LcSqliteDatabase *self = LC_SQLITE_DATABASE(base);
+    sqlite3_stmt     *stmt = NULL;
+    gint              rc;
+
+    g_return_val_if_fail(self->db != NULL, FALSE);
+
+    /* Mark inactive instead of deleting to preserve history */
+    rc = sqlite3_prepare_v2(self->db,
+        "UPDATE sessions SET active = 0 WHERE session_key = ?",
+        -1, &stmt, NULL);
+    if (rc != SQLITE_OK)
+        return set_sqlite_error(error, self->db, "remove_session prepare");
+
+    sqlite3_bind_text(stmt, 1, session_key, -1, SQLITE_TRANSIENT);
+
+    rc = sqlite3_step(stmt);
+    sqlite3_finalize(stmt);
+
+    if (rc != SQLITE_DONE)
+        return set_sqlite_error(error, self->db, "remove_session step");
+
+    return TRUE;
+}
+
+/* ================================================================= */
+/* Interface implementation: archived sessions                        */
+/* ================================================================= */
+
+static gboolean
+sqlite_save_archived_session(
+    LcDatabase  *base,
+    const gchar *key,
+    const gchar *ai_session_id,
+    const gchar *prompt_preview,
+    gint64       created_at,
+    gint64       closed_at,
+    GError     **error
+){
+    LcSqliteDatabase *self = LC_SQLITE_DATABASE(base);
+    sqlite3_stmt     *stmt = NULL;
+    gint              rc;
+
+    g_return_val_if_fail(self->db != NULL, FALSE);
+
+    rc = sqlite3_prepare_v2(self->db,
+        "INSERT INTO archived_sessions "
+        "(key, ai_session_id, prompt_preview, created_at, closed_at) "
+        "VALUES (?, ?, ?, ?, ?)",
+        -1, &stmt, NULL);
+    if (rc != SQLITE_OK)
+        return set_sqlite_error(error, self->db,
+                                "save_archived_session prepare");
+
+    sqlite3_bind_text(stmt, 1, null_safe(key), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 2, null_safe(ai_session_id), -1,
+                      SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 3, null_safe(prompt_preview), -1,
+                      SQLITE_TRANSIENT);
+    sqlite3_bind_int64(stmt, 4, created_at);
+    sqlite3_bind_int64(stmt, 5, closed_at);
+
+    rc = sqlite3_step(stmt);
+    sqlite3_finalize(stmt);
+
+    if (rc != SQLITE_DONE)
+        return set_sqlite_error(error, self->db,
+                                "save_archived_session step");
+
+    return TRUE;
+}
+
+static GPtrArray *
+sqlite_load_archived_sessions(LcDatabase *base, GError **error)
+{
+    LcSqliteDatabase *self = LC_SQLITE_DATABASE(base);
+    sqlite3_stmt     *stmt = NULL;
+    GPtrArray        *rows;
+    gint              rc;
+
+    g_return_val_if_fail(self->db != NULL, NULL);
+
+    rc = sqlite3_prepare_v2(self->db,
+        "SELECT key, ai_session_id, prompt_preview, created_at, closed_at "
+        "FROM archived_sessions ORDER BY closed_at DESC",
+        -1, &stmt, NULL);
+    if (rc != SQLITE_OK) {
+        set_sqlite_error(error, self->db,
+                         "load_archived_sessions prepare");
+        return NULL;
+    }
+
+    rows = g_ptr_array_new_with_free_func(
+        (GDestroyNotify)lc_db_archived_session_free);
+
+    while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
+        g_ptr_array_add(rows, lc_db_archived_session_new(
+            (const gchar *)sqlite3_column_text(stmt, 0),
+            (const gchar *)sqlite3_column_text(stmt, 1),
+            (const gchar *)sqlite3_column_text(stmt, 2),
+            sqlite3_column_int64(stmt, 3),
+            sqlite3_column_int64(stmt, 4)));
+    }
+
+    sqlite3_finalize(stmt);
+
+    if (rc != SQLITE_DONE) {
+        set_sqlite_error(error, self->db,
+                         "load_archived_sessions step");
+        g_ptr_array_unref(rows);
+        return NULL;
+    }
+
+    return rows;
+}
+
+static gboolean
+sqlite_remove_archived_session(
+    LcDatabase  *base,
+    const gchar *ai_session_id,
+    GError     **error
+){
+    LcSqliteDatabase *self = LC_SQLITE_DATABASE(base);
+    sqlite3_stmt     *stmt = NULL;
+    gint              rc;
+
+    g_return_val_if_fail(self->db != NULL, FALSE);
+
+    rc = sqlite3_prepare_v2(self->db,
+        "DELETE FROM archived_sessions WHERE ai_session_id = ?",
+        -1, &stmt, NULL);
+    if (rc != SQLITE_OK)
+        return set_sqlite_error(error, self->db,
+                                "remove_archived_session prepare");
+
+    sqlite3_bind_text(stmt, 1, ai_session_id, -1, SQLITE_TRANSIENT);
+
+    rc = sqlite3_step(stmt);
+    sqlite3_finalize(stmt);
+
+    if (rc != SQLITE_DONE)
+        return set_sqlite_error(error, self->db,
+                                "remove_archived_session step");
+
+    return TRUE;
+}
+
+/* ================================================================= */
+/* Interface implementation: messages                                 */
+/* ================================================================= */
+
+static gboolean
+sqlite_save_message(
+    LcDatabase  *base,
+    const gchar *id,
+    const gchar *session_key,
+    const gchar *ai_session_id,
+    const gchar *channel,
+    const gchar *room,
+    const gchar *sender,
+    const gchar *body_preview,
+    gint64       received_at,
+    GError     **error
+){
+    LcSqliteDatabase *self = LC_SQLITE_DATABASE(base);
+    sqlite3_stmt     *stmt = NULL;
+    gint              rc;
+
+    g_return_val_if_fail(self->db != NULL, FALSE);
+
+    rc = sqlite3_prepare_v2(self->db,
+        "INSERT OR REPLACE INTO messages "
+        "(id, session_key, ai_session_id, channel, room, sender, "
+        " body_preview, received_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        -1, &stmt, NULL);
+    if (rc != SQLITE_OK)
+        return set_sqlite_error(error, self->db, "save_message prepare");
+
+    sqlite3_bind_text(stmt, 1, null_safe(id), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 2, null_safe(session_key), -1,
+                      SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 3, null_safe(ai_session_id), -1,
+                      SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 4, null_safe(channel), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 5, null_safe(room), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 6, null_safe(sender), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 7, null_safe(body_preview), -1,
+                      SQLITE_TRANSIENT);
+    sqlite3_bind_int64(stmt, 8, received_at);
+
+    rc = sqlite3_step(stmt);
+    sqlite3_finalize(stmt);
+
+    if (rc != SQLITE_DONE)
+        return set_sqlite_error(error, self->db, "save_message step");
+
+    return TRUE;
+}
+
+static GPtrArray *
+sqlite_load_messages(LcDatabase *base, GError **error)
+{
+    LcSqliteDatabase *self = LC_SQLITE_DATABASE(base);
+    sqlite3_stmt     *stmt = NULL;
+    GPtrArray        *rows;
+    gint              rc;
+
+    g_return_val_if_fail(self->db != NULL, NULL);
+
+    rc = sqlite3_prepare_v2(self->db,
+        "SELECT id, session_key, ai_session_id, channel, room, "
+        "       sender, body_preview, received_at "
+        "FROM messages ORDER BY received_at ASC",
+        -1, &stmt, NULL);
+    if (rc != SQLITE_OK) {
+        set_sqlite_error(error, self->db, "load_messages prepare");
+        return NULL;
+    }
+
+    rows = g_ptr_array_new_with_free_func(
+        (GDestroyNotify)lc_db_message_free);
+
+    while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
+        g_ptr_array_add(rows, lc_db_message_new(
+            (const gchar *)sqlite3_column_text(stmt, 0),
+            (const gchar *)sqlite3_column_text(stmt, 1),
+            (const gchar *)sqlite3_column_text(stmt, 2),
+            (const gchar *)sqlite3_column_text(stmt, 3),
+            (const gchar *)sqlite3_column_text(stmt, 4),
+            (const gchar *)sqlite3_column_text(stmt, 5),
+            (const gchar *)sqlite3_column_text(stmt, 6),
+            sqlite3_column_int64(stmt, 7)));
+    }
+
+    sqlite3_finalize(stmt);
+
+    if (rc != SQLITE_DONE) {
+        set_sqlite_error(error, self->db, "load_messages step");
+        g_ptr_array_unref(rows);
+        return NULL;
+    }
+
+    return rows;
+}
+
+static gboolean
+sqlite_remove_message(
+    LcDatabase  *base,
+    const gchar *id,
+    GError     **error
+){
+    LcSqliteDatabase *self = LC_SQLITE_DATABASE(base);
+    sqlite3_stmt     *stmt = NULL;
+    gint              rc;
+
+    g_return_val_if_fail(self->db != NULL, FALSE);
+
+    rc = sqlite3_prepare_v2(self->db,
+        "DELETE FROM messages WHERE id = ?",
+        -1, &stmt, NULL);
+    if (rc != SQLITE_OK)
+        return set_sqlite_error(error, self->db, "remove_message prepare");
+
+    sqlite3_bind_text(stmt, 1, id, -1, SQLITE_TRANSIENT);
+
+    rc = sqlite3_step(stmt);
+    sqlite3_finalize(stmt);
+
+    if (rc != SQLITE_DONE)
+        return set_sqlite_error(error, self->db, "remove_message step");
+
+    return TRUE;
+}
+
+static guint
+sqlite_load_next_seq(LcDatabase *base)
+{
+    LcSqliteDatabase *self = LC_SQLITE_DATABASE(base);
+    sqlite3_stmt     *stmt = NULL;
+    guint             val = 1;
+    gint              rc;
+
+    if (self->db == NULL)
+        return 1;
+
+    rc = sqlite3_prepare_v2(self->db,
+        "SELECT value FROM metadata WHERE key = 'next_seq'",
+        -1, &stmt, NULL);
+    if (rc != SQLITE_OK)
+        return 1;
+
+    rc = sqlite3_step(stmt);
+    if (rc == SQLITE_ROW) {
+        const gchar *text;
+
+        text = (const gchar *)sqlite3_column_text(stmt, 0);
+        if (text != NULL) {
+            gint64 v;
+
+            v = g_ascii_strtoll(text, NULL, 10);
+            if (v > 0)
+                val = (guint)v;
+        }
+    }
+
+    sqlite3_finalize(stmt);
+    return val;
+}
+
+static gboolean
+sqlite_save_next_seq(LcDatabase *base, guint seq, GError **error)
+{
+    LcSqliteDatabase *self = LC_SQLITE_DATABASE(base);
+    sqlite3_stmt     *stmt = NULL;
+    gint              rc;
+    g_autofree gchar *val = NULL;
+
+    g_return_val_if_fail(self->db != NULL, FALSE);
+
+    rc = sqlite3_prepare_v2(self->db,
+        "INSERT OR REPLACE INTO metadata (key, value) VALUES ('next_seq', ?)",
+        -1, &stmt, NULL);
+    if (rc != SQLITE_OK)
+        return set_sqlite_error(error, self->db, "save_next_seq prepare");
+
+    val = g_strdup_printf("%u", seq);
+    sqlite3_bind_text(stmt, 1, val, -1, SQLITE_TRANSIENT);
+
+    rc = sqlite3_step(stmt);
+    sqlite3_finalize(stmt);
+
+    if (rc != SQLITE_DONE)
+        return set_sqlite_error(error, self->db, "save_next_seq step");
+
+    return TRUE;
+}
+
+/* ================================================================= */
+/* Interface implementation: audit                                    */
+/* ================================================================= */
+
+static gboolean
+sqlite_add_audit_entry(
+    LcDatabase  *base,
+    const gchar *action,
+    const gchar *channel,
+    const gchar *room,
+    const gchar *sender,
+    const gchar *session_key,
+    const gchar *detail,
+    GError     **error
+){
+    LcSqliteDatabase *self = LC_SQLITE_DATABASE(base);
+    sqlite3_stmt     *stmt = NULL;
+    gint              rc;
+    gint64            now;
+
+    g_return_val_if_fail(self->db != NULL, FALSE);
+
+    now = g_get_real_time() / G_USEC_PER_SEC;
+
+    rc = sqlite3_prepare_v2(self->db,
+        "INSERT INTO audit_log "
+        "(timestamp, action, channel, room, sender, session_key, detail) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?)",
+        -1, &stmt, NULL);
+    if (rc != SQLITE_OK)
+        return set_sqlite_error(error, self->db,
+                                "add_audit_entry prepare");
+
+    sqlite3_bind_int64(stmt, 1, now);
+    sqlite3_bind_text(stmt, 2, null_safe(action), -1, SQLITE_TRANSIENT);
+
+    if (channel != NULL)
+        sqlite3_bind_text(stmt, 3, channel, -1, SQLITE_TRANSIENT);
+    else
+        sqlite3_bind_null(stmt, 3);
+
+    if (room != NULL)
+        sqlite3_bind_text(stmt, 4, room, -1, SQLITE_TRANSIENT);
+    else
+        sqlite3_bind_null(stmt, 4);
+
+    if (sender != NULL)
+        sqlite3_bind_text(stmt, 5, sender, -1, SQLITE_TRANSIENT);
+    else
+        sqlite3_bind_null(stmt, 5);
+
+    if (session_key != NULL)
+        sqlite3_bind_text(stmt, 6, session_key, -1, SQLITE_TRANSIENT);
+    else
+        sqlite3_bind_null(stmt, 6);
+
+    if (detail != NULL)
+        sqlite3_bind_text(stmt, 7, detail, -1, SQLITE_TRANSIENT);
+    else
+        sqlite3_bind_null(stmt, 7);
+
+    rc = sqlite3_step(stmt);
+    sqlite3_finalize(stmt);
+
+    if (rc != SQLITE_DONE)
+        return set_sqlite_error(error, self->db, "add_audit_entry step");
+
+    return TRUE;
+}
+
+static GPtrArray *
+sqlite_query_audit(
+    LcDatabase  *base,
+    const gchar *action,
+    const gchar *channel,
+    const gchar *sender,
+    gint64       since,
+    gint         limit,
+    GError     **error
+){
+    LcSqliteDatabase *self = LC_SQLITE_DATABASE(base);
+    GString          *sql;
+    GPtrArray        *params;
+    sqlite3_stmt     *stmt = NULL;
+    GPtrArray        *rows;
+    gint              rc;
+    gint              bind_idx;
+    guint             pi;
+
+    g_return_val_if_fail(self->db != NULL, NULL);
+
+    sql = g_string_new(
+        "SELECT id, timestamp, action, channel, room, sender, "
+        "       session_key, detail "
+        "FROM audit_log WHERE 1=1");
+    params = g_ptr_array_new();
+
+    if (action != NULL) {
+        g_string_append(sql, " AND action = ?");
+        g_ptr_array_add(params, (gpointer)action);
+    }
+    if (channel != NULL) {
+        g_string_append(sql, " AND channel = ?");
+        g_ptr_array_add(params, (gpointer)channel);
+    }
+    if (sender != NULL) {
+        g_string_append(sql, " AND sender = ?");
+        g_ptr_array_add(params, (gpointer)sender);
+    }
+    if (since > 0) {
+        g_string_append(sql, " AND timestamp >= ?");
+        /* handled specially below */
+    }
+
+    g_string_append(sql, " ORDER BY timestamp DESC");
+
+    if (limit > 0)
+        g_string_append_printf(sql, " LIMIT %d", limit);
+
+    rc = sqlite3_prepare_v2(self->db, sql->str, -1, &stmt, NULL);
+    g_string_free(sql, TRUE);
+
+    if (rc != SQLITE_OK) {
+        g_ptr_array_unref(params);
+        set_sqlite_error(error, self->db, "query_audit prepare");
+        return NULL;
+    }
+
+    bind_idx = 1;
+    for (pi = 0; pi < params->len; pi++) {
+        sqlite3_bind_text(stmt, bind_idx++,
+                          (const gchar *)g_ptr_array_index(params, pi),
+                          -1, SQLITE_TRANSIENT);
+    }
+    if (since > 0)
+        sqlite3_bind_int64(stmt, bind_idx++, since);
+
+    g_ptr_array_unref(params);
+
+    rows = g_ptr_array_new_with_free_func(
+        (GDestroyNotify)lc_db_audit_entry_free);
+
+    while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
+        g_ptr_array_add(rows, lc_db_audit_entry_new(
+            sqlite3_column_int64(stmt, 0),
+            sqlite3_column_int64(stmt, 1),
+            (const gchar *)sqlite3_column_text(stmt, 2),
+            (const gchar *)sqlite3_column_text(stmt, 3),
+            (const gchar *)sqlite3_column_text(stmt, 4),
+            (const gchar *)sqlite3_column_text(stmt, 5),
+            (const gchar *)sqlite3_column_text(stmt, 6),
+            (const gchar *)sqlite3_column_text(stmt, 7)));
+    }
+
+    sqlite3_finalize(stmt);
+
+    if (rc != SQLITE_DONE) {
+        set_sqlite_error(error, self->db, "query_audit step");
+        g_ptr_array_unref(rows);
+        return NULL;
+    }
+
+    return rows;
+}
+
+/* ================================================================= */
+/* GObject boilerplate                                                */
+/* ================================================================= */
+
+static void
+lc_sqlite_database_dispose(GObject *object)
+{
+    LcSqliteDatabase *self = LC_SQLITE_DATABASE(object);
+
+    if (self->db != NULL) {
+        sqlite3_close(self->db);
+        self->db = NULL;
+    }
+
+    G_OBJECT_CLASS(lc_sqlite_database_parent_class)->dispose(object);
+}
+
+static void
+lc_sqlite_database_class_init(LcSqliteDatabaseClass *klass)
+{
+    GObjectClass *object_class = G_OBJECT_CLASS(klass);
+
+    object_class->dispose = lc_sqlite_database_dispose;
+}
+
+static void
+lc_sqlite_database_init(LcSqliteDatabase *self)
+{
+    self->db = NULL;
+}
+
+static void
+lc_sqlite_database_iface_init(LcDatabaseInterface *iface)
+{
+    iface->open     = sqlite_open;
+    iface->close    = sqlite_close;
+    iface->is_open  = sqlite_is_open;
+    iface->exec     = sqlite_exec;
+
+    iface->save_session    = sqlite_save_session;
+    iface->load_sessions   = sqlite_load_sessions;
+    iface->remove_session  = sqlite_remove_session;
+
+    iface->save_archived_session    = sqlite_save_archived_session;
+    iface->load_archived_sessions   = sqlite_load_archived_sessions;
+    iface->remove_archived_session  = sqlite_remove_archived_session;
+
+    iface->save_message    = sqlite_save_message;
+    iface->load_messages   = sqlite_load_messages;
+    iface->remove_message  = sqlite_remove_message;
+    iface->load_next_seq   = sqlite_load_next_seq;
+    iface->save_next_seq   = sqlite_save_next_seq;
+
+    iface->add_audit_entry = sqlite_add_audit_entry;
+    iface->query_audit     = sqlite_query_audit;
+}
+
+LcSqliteDatabase *
+lc_sqlite_database_new(void)
+{
+    return g_object_new(LC_TYPE_SQLITE_DATABASE, NULL);
+}

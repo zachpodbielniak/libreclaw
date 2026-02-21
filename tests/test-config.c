@@ -997,6 +997,104 @@ test_config_unloaded_returns_defaults(void)
 }
 
 /* ========================================================================= */
+/* Model fallback chain                                                      */
+/* ========================================================================= */
+
+/* Config with ai.model as a single string (backward compat) */
+static const gchar *TEST_CONFIG_SINGLE_MODEL =
+    "agent:\n"
+    "  name: single-model\n"
+    "\n"
+    "ai:\n"
+    "  model: opus\n";
+
+/**
+ * test_config_ai_models_single:
+ *
+ * When ai.model is a scalar string, lc_config_get_ai_models() should
+ * return a 1-element array. lc_config_get_ai_model() still works.
+ */
+static void
+test_config_ai_models_single(void)
+{
+    g_autoptr(LcConfig) config = NULL;
+    g_autoptr(GError)   error  = NULL;
+    g_autofree gchar   *path   = NULL;
+    gboolean            ret;
+    GStrv               models;
+
+    ret = write_temp_config_str(TEST_CONFIG_SINGLE_MODEL, &path, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+
+    config = lc_config_new();
+    ret = lc_config_load_from_path(config, path, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+
+    /* Single scalar still works via get_ai_model */
+    g_assert_cmpstr(lc_config_get_ai_model(config), ==, "opus");
+
+    /* get_ai_models wraps it in a 1-element array */
+    models = lc_config_get_ai_models(config);
+    g_assert_nonnull(models);
+    g_assert_cmpstr(models[0], ==, "opus");
+    g_assert_null(models[1]);
+
+    g_unlink(path);
+}
+
+/* Config with ai.model as a sequence (fallback chain) */
+static const gchar *TEST_CONFIG_MODEL_CHAIN =
+    "agent:\n"
+    "  name: chain-model\n"
+    "\n"
+    "ai:\n"
+    "  model:\n"
+    "    - opus\n"
+    "    - sonnet\n"
+    "    - haiku\n";
+
+/**
+ * test_config_ai_models_chain:
+ *
+ * When ai.model is a YAML sequence, lc_config_get_ai_models() returns
+ * all models in order. lc_config_get_ai_model() still returns the
+ * first entry (primary model) for backward compatibility.
+ */
+static void
+test_config_ai_models_chain(void)
+{
+    g_autoptr(LcConfig) config = NULL;
+    g_autoptr(GError)   error  = NULL;
+    g_autofree gchar   *path   = NULL;
+    gboolean            ret;
+    GStrv               models;
+
+    ret = write_temp_config_str(TEST_CONFIG_MODEL_CHAIN, &path, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+
+    config = lc_config_new();
+    ret = lc_config_load_from_path(config, path, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+
+    /* get_ai_model returns the first (primary) model */
+    g_assert_cmpstr(lc_config_get_ai_model(config), ==, "opus");
+
+    /* get_ai_models returns all three */
+    models = lc_config_get_ai_models(config);
+    g_assert_nonnull(models);
+    g_assert_cmpstr(models[0], ==, "opus");
+    g_assert_cmpstr(models[1], ==, "sonnet");
+    g_assert_cmpstr(models[2], ==, "haiku");
+    g_assert_null(models[3]);
+
+    g_unlink(path);
+}
+
+/* ========================================================================= */
 /* main                                                                      */
 /* ========================================================================= */
 
@@ -1043,6 +1141,12 @@ main(int argc, char *argv[])
                     test_config_tilde_expansion);
     g_test_add_func("/config/unloaded-returns-defaults",
                     test_config_unloaded_returns_defaults);
+
+    /* model fallback chain */
+    g_test_add_func("/config/ai-models-single",
+                    test_config_ai_models_single);
+    g_test_add_func("/config/ai-models-chain",
+                    test_config_ai_models_chain);
 
     return g_test_run();
 }

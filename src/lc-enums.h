@@ -58,7 +58,8 @@ typedef enum {
  */
 typedef enum {
     LC_CRON_PAYLOAD_SHELL_COMMAND,
-    LC_CRON_PAYLOAD_AI_PROMPT
+    LC_CRON_PAYLOAD_AI_PROMPT,
+    LC_CRON_PAYLOAD_REPORT
 } LcCronPayloadKind;
 
 /**

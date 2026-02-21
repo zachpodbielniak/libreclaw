@@ -46,6 +46,7 @@ G_BEGIN_DECLS
  * @LC_ERROR_UNSUPPORTED: requested feature is not supported by the channel
  * @LC_ERROR_PERMISSION_DENIED: authorization check failed
  * @LC_ERROR_NETWORK_TIMEOUT: network operation timed out
+ * @LC_ERROR_DATABASE: database operation failed
  *
  * Error codes for libreclaw operations.
  */
@@ -69,7 +70,8 @@ typedef enum {
     LC_ERROR_MESSAGE_TOO_LARGE,
     LC_ERROR_UNSUPPORTED,
     LC_ERROR_PERMISSION_DENIED,
-    LC_ERROR_NETWORK_TIMEOUT
+    LC_ERROR_NETWORK_TIMEOUT,
+    LC_ERROR_DATABASE
 } LcError;
 
 GQuark lc_error_quark(void);

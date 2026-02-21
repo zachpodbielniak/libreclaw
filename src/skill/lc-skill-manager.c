@@ -1,0 +1,249 @@
+/*
+ * lc-skill-manager.c - Manager for skill files with live reload
+ *
+ * Copyright (C) 2026
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ *
+ * This file is part of libreclaw.
+ */
+
+#include "libreclaw.h"
+
+#include <string.h>
+
+/* ------------------------------------------------------------------ */
+/* Private instance structure                                          */
+/* ------------------------------------------------------------------ */
+
+struct _LcSkillManager {
+    GObject        parent_instance;
+    gchar         *skills_dir;
+    GPtrArray     *skills;      /* LcSkill* array */
+    GFileMonitor  *monitor;     /* watches skills_dir for changes */
+};
+
+G_DEFINE_FINAL_TYPE(LcSkillManager, lc_skill_manager, G_TYPE_OBJECT)
+
+/* ------------------------------------------------------------------ */
+/* File monitor callback                                               */
+/* ------------------------------------------------------------------ */
+
+static void
+on_skills_dir_changed(
+    GFileMonitor      *monitor,
+    GFile             *file,
+    GFile             *other_file,
+    GFileMonitorEvent  event_type,
+    gpointer           user_data
+)
+{
+    LcSkillManager *self = LC_SKILL_MANAGER(user_data);
+
+    (void)monitor;
+    (void)other_file;
+
+    if (event_type == G_FILE_MONITOR_EVENT_CREATED ||
+        event_type == G_FILE_MONITOR_EVENT_DELETED ||
+        event_type == G_FILE_MONITOR_EVENT_CHANGED ||
+        event_type == G_FILE_MONITOR_EVENT_CHANGES_DONE_HINT)
+    {
+        g_autofree gchar *path = g_file_get_path(file);
+
+        if (path != NULL && g_str_has_suffix(path, ".md")) {
+            g_info("Skills directory changed (%s), rescanning...",
+                   g_file_get_basename(file));
+            lc_skill_manager_scan(self);
+        }
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* GObject lifecycle                                                   */
+/* ------------------------------------------------------------------ */
+
+static void
+lc_skill_manager_dispose(GObject *object)
+{
+    LcSkillManager *self = LC_SKILL_MANAGER(object);
+
+    if (self->monitor != NULL) {
+        g_file_monitor_cancel(self->monitor);
+        g_clear_object(&self->monitor);
+    }
+
+    if (self->skills != NULL) {
+        g_ptr_array_unref(self->skills);
+        self->skills = NULL;
+    }
+
+    g_clear_pointer(&self->skills_dir, g_free);
+
+    G_OBJECT_CLASS(lc_skill_manager_parent_class)->dispose(object);
+}
+
+static void
+lc_skill_manager_class_init(LcSkillManagerClass *klass)
+{
+    GObjectClass *object_class = G_OBJECT_CLASS(klass);
+    object_class->dispose = lc_skill_manager_dispose;
+}
+
+static void
+lc_skill_manager_init(LcSkillManager *self)
+{
+    self->skills_dir = NULL;
+    self->skills = g_ptr_array_new_with_free_func(
+        (GDestroyNotify)lc_skill_free);
+    self->monitor = NULL;
+}
+
+/* ------------------------------------------------------------------ */
+/* Public API                                                          */
+/* ------------------------------------------------------------------ */
+
+LcSkillManager *
+lc_skill_manager_new(const gchar *skills_dir)
+{
+    LcSkillManager *self;
+
+    g_return_val_if_fail(skills_dir != NULL, NULL);
+
+    self = g_object_new(LC_TYPE_SKILL_MANAGER, NULL);
+    self->skills_dir = g_strdup(skills_dir);
+
+    /* Initial scan */
+    lc_skill_manager_scan(self);
+
+    /* Set up file monitor for live reload */
+    {
+        g_autoptr(GFile) dir = g_file_new_for_path(skills_dir);
+        GError          *error = NULL;
+
+        self->monitor = g_file_monitor_directory(
+            dir, G_FILE_MONITOR_NONE, NULL, &error);
+
+        if (self->monitor != NULL) {
+            g_signal_connect(self->monitor, "changed",
+                             G_CALLBACK(on_skills_dir_changed), self);
+            g_info("Skills file monitor watching: %s", skills_dir);
+        } else {
+            g_debug("Could not watch skills directory: %s",
+                    error ? error->message : "unknown error");
+            g_clear_error(&error);
+        }
+    }
+
+    return self;
+}
+
+void
+lc_skill_manager_scan(LcSkillManager *self)
+{
+    GDir        *dir;
+    const gchar *filename;
+    GError      *error = NULL;
+    guint        loaded = 0;
+
+    g_return_if_fail(LC_IS_SKILL_MANAGER(self));
+
+    /* Clear existing skills */
+    g_ptr_array_set_size(self->skills, 0);
+
+    if (self->skills_dir == NULL)
+        return;
+
+    if (!g_file_test(self->skills_dir, G_FILE_TEST_IS_DIR)) {
+        g_debug("Skills directory does not exist: %s", self->skills_dir);
+        return;
+    }
+
+    dir = g_dir_open(self->skills_dir, 0, &error);
+    if (dir == NULL) {
+        g_warning("Could not open skills directory '%s': %s",
+                  self->skills_dir,
+                  error ? error->message : "unknown error");
+        g_clear_error(&error);
+        return;
+    }
+
+    while ((filename = g_dir_read_name(dir)) != NULL) {
+        g_autofree gchar *path = NULL;
+        LcSkill          *skill;
+
+        if (!g_str_has_suffix(filename, ".md"))
+            continue;
+
+        path = g_build_filename(self->skills_dir, filename, NULL);
+        skill = lc_skill_new_from_file(path, &error);
+
+        if (skill != NULL) {
+            g_ptr_array_add(self->skills, skill);
+            loaded++;
+            g_debug("Loaded skill: '%s' from %s",
+                    lc_skill_get_name(skill), filename);
+        } else {
+            g_warning("Failed to load skill '%s': %s",
+                      filename,
+                      error ? error->message : "unknown error");
+            g_clear_error(&error);
+        }
+    }
+
+    g_dir_close(dir);
+
+    g_info("Skills: loaded %u skill(s) from %s", loaded, self->skills_dir);
+}
+
+guint
+lc_skill_manager_get_skill_count(LcSkillManager *self)
+{
+    g_return_val_if_fail(LC_IS_SKILL_MANAGER(self), 0);
+    return self->skills->len;
+}
+
+gchar *
+lc_skill_manager_match(LcSkillManager *self, const gchar *body)
+{
+    GString *result;
+    guint    i;
+    guint    matched = 0;
+
+    g_return_val_if_fail(LC_IS_SKILL_MANAGER(self), NULL);
+
+    if (body == NULL || self->skills->len == 0)
+        return NULL;
+
+    result = g_string_new(NULL);
+
+    for (i = 0; i < self->skills->len; i++) {
+        LcSkill     *skill;
+        const gchar *content;
+
+        skill = (LcSkill *)g_ptr_array_index(self->skills, i);
+
+        if (!lc_skill_matches_message(skill, body))
+            continue;
+
+        content = lc_skill_get_content(skill);
+        if (content == NULL || content[0] == '\0')
+            continue;
+
+        if (matched > 0)
+            g_string_append_c(result, '\n');
+
+        g_string_append_printf(result, "# Skill: %s\n",
+                               lc_skill_get_name(skill));
+        g_string_append(result, content);
+
+        matched++;
+    }
+
+    if (matched == 0) {
+        g_string_free(result, TRUE);
+        return NULL;
+    }
+
+    g_debug("Skills: %u skill(s) matched message", matched);
+
+    return g_string_free(result, FALSE);
+}

@@ -132,6 +132,20 @@ lc_message_tracker_load(
     GError          **error
 );
 
+/**
+ * lc_message_tracker_set_database:
+ * @self: an #LcMessageTracker
+ * @db: (nullable): an #LcDatabase for persistence, or %NULL
+ *
+ * Sets the database backend. When set, save/load use the DB
+ * instead of YAML.
+ */
+void
+lc_message_tracker_set_database(
+    LcMessageTracker *self,
+    LcDatabase       *db
+);
+
 /* ---- Tracked message accessors ---- */
 
 const gchar * lc_tracked_message_get_id(const LcTrackedMessage *msg);

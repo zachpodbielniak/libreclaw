@@ -248,4 +248,36 @@ lc_session_manager_remove_archived(
 gchar *
 lc_session_manager_format_sessions(LcSessionManager *self);
 
+/**
+ * lc_session_manager_set_model_chain:
+ * @self: an #LcSessionManager
+ * @models: (nullable): a %NULL-terminated array of model identifiers,
+ *   or %NULL to disable fallback
+ *
+ * Sets the model fallback chain. When set, newly created sessions
+ * receive this chain so they can fall back to secondary models on
+ * transient errors. The array is deep-copied.
+ */
+void
+lc_session_manager_set_model_chain(
+    LcSessionManager *self,
+    const GStrv       models
+);
+
+/**
+ * lc_session_manager_set_database:
+ * @self: an #LcSessionManager
+ * @db: (nullable): an #LcDatabase for persistence, or %NULL to
+ *   fall back to YAML
+ *
+ * Sets the database backend used for session persistence.  When
+ * set, save and load operations use the database instead of YAML
+ * files.  The manager takes a reference on @db.
+ */
+void
+lc_session_manager_set_database(
+    LcSessionManager *self,
+    LcDatabase       *db
+);
+
 G_END_DECLS

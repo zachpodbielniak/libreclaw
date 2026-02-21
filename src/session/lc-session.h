@@ -175,6 +175,20 @@ void          lc_session_set_ai_session_id(LcSession   *self,
 void          lc_session_set_hooks(LcSession     *self,
                                    const LcHooks *hooks);
 
+/**
+ * lc_session_set_model_chain:
+ * @self: an #LcSession
+ * @models: (nullable): a %NULL-terminated array of model identifiers,
+ *   or %NULL to use the single model set at construction
+ *
+ * Sets the fallback model chain for this session. When the primary
+ * model fails with a retryable error (rate limit, server error,
+ * timeout, etc.), subsequent models in the chain are tried in order.
+ * The array is deep-copied.
+ */
+void lc_session_set_model_chain(LcSession   *self,
+                                const GStrv  models);
+
 /* ---- Conversation metadata ---- */
 
 /**

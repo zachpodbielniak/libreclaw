@@ -86,6 +86,17 @@ lc_config_get_agent_workspace(LcConfig *self);
 GStrv
 lc_config_get_identity_files(LcConfig *self);
 
+/**
+ * lc_config_get_agent_skills_dir:
+ * @self: an #LcConfig
+ *
+ * Returns the path to the skills directory. Tilde is expanded.
+ *
+ * Returns: (transfer none) (nullable): the skills directory path
+ */
+const gchar *
+lc_config_get_agent_skills_dir(LcConfig *self);
+
 /* ---- AI section ---- */
 
 /**
@@ -98,6 +109,21 @@ lc_config_get_identity_files(LcConfig *self);
  */
 const gchar *
 lc_config_get_ai_model(LcConfig *self);
+
+/**
+ * lc_config_get_ai_models:
+ * @self: an #LcConfig
+ *
+ * Returns the configured AI model chain as a %NULL-terminated string
+ * array. If "ai.model" is a scalar string, returns a single-element
+ * array. If it is a YAML sequence, returns all entries in order.
+ * The first element is the primary model; subsequent elements are
+ * fallbacks tried on retryable errors.
+ *
+ * Returns: (transfer none) (nullable): a %NULL-terminated string array
+ */
+GStrv
+lc_config_get_ai_models(LcConfig *self);
 
 /* ---- Session section ---- */
 
@@ -393,6 +419,42 @@ lc_config_get_session_command_allowed_users(LcConfig *self);
  */
 GStrv
 lc_config_get_message_command_allowed_users(LcConfig *self);
+
+/* ---- Dashboard section ---- */
+
+/**
+ * lc_config_get_dashboard_enabled:
+ * @self: an #LcConfig
+ *
+ * Checks whether the web dashboard is enabled. The "dashboard"
+ * section must exist and have "enabled: true".
+ *
+ * Returns: %TRUE if the dashboard is enabled
+ */
+gboolean
+lc_config_get_dashboard_enabled(LcConfig *self);
+
+/**
+ * lc_config_get_dashboard_port:
+ * @self: an #LcConfig
+ *
+ * Returns the dashboard HTTP port. Defaults to 8484.
+ *
+ * Returns: the port number
+ */
+guint
+lc_config_get_dashboard_port(LcConfig *self);
+
+/**
+ * lc_config_get_dashboard_bind_address:
+ * @self: an #LcConfig
+ *
+ * Returns the dashboard bind address. Defaults to "127.0.0.1".
+ *
+ * Returns: (transfer none): the bind address string
+ */
+const gchar *
+lc_config_get_dashboard_bind_address(LcConfig *self);
 
 /* ---- Heartbeat section ---- */
 

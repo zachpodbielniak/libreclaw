@@ -82,6 +82,9 @@ struct _LcSession
     gint                 compaction_curr;  /* stashed by signal handler */
     gulong               compaction_handler_id;
 
+    /* Model fallback chain */
+    GStrv                model_chain;     /* NULL = use single model only */
+
     /* Conversation metadata */
     gchar               *sender;          /* who started this conversation */
     gchar               *channel;         /* channel name (e.g. "matrix") */
@@ -188,6 +191,7 @@ lc_session_finalize(GObject *object)
     g_free(self->system_prompt);
     g_free(self->workspace);
     lc_hooks_free(self->hooks);
+    g_strfreev(self->model_chain);
     g_free(self->sender);
     g_free(self->channel);
     g_free(self->room);
@@ -342,6 +346,52 @@ lc_session_new(
     self->created_at    = self->last_activity;
 
     return self;
+}
+
+/**
+ * lc_session_set_model_chain:
+ * @self: an #LcSession
+ * @models: (nullable): a %NULL-terminated model array, or %NULL
+ *
+ * Sets the fallback model chain. Deep-copied.
+ */
+void
+lc_session_set_model_chain(
+    LcSession   *self,
+    const GStrv  models
+){
+    g_return_if_fail(LC_IS_SESSION(self));
+
+    g_strfreev(self->model_chain);
+    self->model_chain = (models != NULL) ? g_strdupv(models) : NULL;
+}
+
+/*
+ * is_retryable_error:
+ * @error: the error from an AI call
+ *
+ * Returns TRUE if the error is transient and the request should be
+ * retried with the next model in the fallback chain.
+ */
+static gboolean
+is_retryable_error(const GError *error)
+{
+    if (error == NULL)
+        return FALSE;
+
+    if (error->domain != AI_ERROR)
+        return FALSE;
+
+    switch (error->code) {
+    case AI_ERROR_RATE_LIMITED:
+    case AI_ERROR_SERVER_ERROR:
+    case AI_ERROR_SERVICE_UNAVAILABLE:
+    case AI_ERROR_NETWORK_ERROR:
+    case AI_ERROR_TIMEOUT:
+        return TRUE;
+    default:
+        return FALSE;
+    }
 }
 
 /* ========================================================================= */
@@ -574,6 +624,56 @@ process_message_thread_func(
             cancellable,
             &error
         );
+    }
+
+    /*
+     * Model fallback chain: if the primary model failed with a
+     * retryable error and we have fallback models configured, try
+     * each one in sequence.
+     */
+    if (response == NULL && self->model_chain != NULL &&
+        is_retryable_error(error))
+    {
+        guint mi;
+
+        /*
+         * Start at index 1 (index 0 is the primary model that just
+         * failed). Try each fallback until one succeeds or we run out.
+         */
+        for (mi = 1; self->model_chain[mi] != NULL; mi++) {
+            g_warning("Session '%s': model '%s' failed (%s), "
+                      "falling back to '%s'",
+                      self->session_key,
+                      ai_cli_client_get_model(
+                          AI_CLI_CLIENT(self->ai_client)),
+                      error->message,
+                      self->model_chain[mi]);
+            g_clear_error(&error);
+
+            ai_cli_client_set_model(AI_CLI_CLIENT(self->ai_client),
+                                    self->model_chain[mi]);
+
+            response = ai_cli_client_chat_sync(
+                AI_CLI_CLIENT(self->ai_client),
+                messages,
+                cancellable,
+                &error
+            );
+
+            if (response != NULL)
+                break;
+
+            /* If this fallback failed with a non-retryable error, stop */
+            if (!is_retryable_error(error))
+                break;
+        }
+
+        /*
+         * Restore the primary model for the next message so we always
+         * try the preferred model first.
+         */
+        ai_cli_client_set_model(AI_CLI_CLIENT(self->ai_client),
+                                self->model_chain[0]);
     }
 
     g_list_free(messages);

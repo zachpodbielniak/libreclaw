@@ -50,12 +50,15 @@ agent:
     - AGENTS.md
     - TOOLS.md
     - USER.md
+  # skills_dir: "skills/"
 
 # ──────────────────────────────────────────────────────────
 # AI Provider
 # ──────────────────────────────────────────────────────────
 ai:
-  model: "opus"
+  model:
+    - "opus"
+    - "sonnet"    # fallback if opus is rate-limited or unavailable
 
 # ──────────────────────────────────────────────────────────
 # Channels
@@ -168,6 +171,7 @@ Defines the agent's identity and workspace.
 | `name` | string | yes | — | Display name for the agent. Used in logging. |
 | `workspace` | string | yes | — | Path to the agent's workspace directory. Tilde-expanded. Identity files are loaded relative to this path. |
 | `identity_files` | list of strings | yes | — | Filenames (relative to `workspace`) that are concatenated into the AI system prompt. Each file gets a `# filename.md` section header. |
+| `skills_dir` | string | no | — | Path to the directory containing `.md` skill files. Tilde-expanded. When set, skills are loaded at startup and hot-reloaded on file changes. |
 
 ### How Identity Files Work
 
@@ -197,10 +201,32 @@ Configures the AI backend.
 
 | Key | Type | Required | Default | Description |
 |-----|------|----------|---------|-------------|
-| `model` | string | yes | — | Model identifier passed to `claude -p --model`. Common values: `"opus"`, `"sonnet"`, `"haiku"`. |
+| `model` | string or list | yes | — | Model identifier(s) passed to `claude -p --model`. Can be a single string (e.g., `"opus"`) or a YAML sequence for fallback chain. |
 
 The model string is passed directly to ai-glib's `AiClaudeCodeClient`,
 which maps it to the appropriate `--model` flag for the `claude` CLI.
+
+### Model Fallback Chain
+
+When `model` is a YAML sequence, the first entry is the primary model.
+If the primary model fails with a retryable error (rate limit, server
+error, service unavailable, network error, or timeout), subsequent
+models are tried in order. Non-retryable errors (invalid API key,
+CLI not found, etc.) are not retried.
+
+After a successful fallback, the primary model is restored for the next
+message so the preferred model is always tried first.
+
+```yaml
+ai:
+  model:
+    - "opus"
+    - "sonnet"
+    - "haiku"
+```
+
+For backward compatibility, `lc_config_get_ai_model()` returns the
+first model in the chain (or the scalar string if not a list).
 
 ---
 
@@ -277,12 +303,19 @@ Controls AI session lifecycle and persistence.
 
 ### Session Persistence
 
-When `persist_dir` is set, LibreClaw saves the session map to
-`sessions.yaml` after every successful AI response. On startup, it
-loads this file and recreates sessions with their stored AI session IDs,
-enabling `claude -p --resume` to continue conversations.
+When `persist_dir` is set, LibreClaw opens a SQLite database
+(`libreclaw.db`) in the persist directory for storing sessions,
+messages, and audit log entries. If the database does not exist but
+`sessions.yaml` or `messages.yaml` files do, they are automatically
+migrated to SQLite on first run (the YAML files are left as backups).
 
-The file format (enriched with conversation metadata):
+The database uses WAL mode for concurrent read/write access and
+stores sessions, messages, and audit entries in indexed tables.
+
+For backward compatibility, the YAML format is still supported as a
+fallback when no database is available.
+
+YAML file format (enriched with conversation metadata):
 
 ```yaml
 sessions:
@@ -570,9 +603,10 @@ either a shell command or an AI prompt.
 |-----|------|----------|---------|-------------|
 | `name` | string | yes | — | Unique name for the job. Must be unique across all cron entries. Used as the session key suffix for AI prompt jobs (`cron::name`). |
 | `interval_seconds` | integer | yes | — | How often the job fires, in seconds. Must be greater than 0. |
-| `payload_kind` | string | no | `"shell_command"` | Type of payload: `"shell_command"` or `"ai_prompt"`. Unknown values produce a warning and default to `"shell_command"`. |
+| `payload_kind` | string | no | `"shell_command"` | Type of payload: `"shell_command"`, `"ai_prompt"`, or `"report"`. Unknown values produce a warning and default to `"shell_command"`. |
 | `command` | string | conditional | — | Shell command to execute. Required when `payload_kind` is `"shell_command"`. Executed via `/bin/sh -c`. |
 | `prompt` | string | conditional | — | AI prompt to send. Required when `payload_kind` is `"ai_prompt"`. Routed through a dedicated session keyed as `cron::name`. |
+| `template` | string | conditional | — | Report template with `{{placeholder}}` variables. Required when `payload_kind` is `"report"`. See Report Templates below. |
 | `enabled` | boolean | no | `true` | Enable or disable this job. |
 | `output` | mapping | no | — | Optional output routing. If set, job results are sent to the specified channel. |
 | `output.channel` | string | no | — | Channel ID to send results to (e.g., `"matrix"`, `"local"`). Required for output to work. |
@@ -623,6 +657,136 @@ cron:
 AI prompt jobs get their own persistent session (keyed as
 `cron::job_name`), so the AI maintains context across invocations.
 
+**Report template** -- render a status template and send to a channel:
+
+```yaml
+cron:
+  - name: "daily-report"
+    interval_seconds: 86400
+    payload_kind: "report"
+    template: |
+      # Daily Report
+      **Sessions:** {{session_count}}
+      **Messages:** {{message_count}}
+      **Uptime:** {{uptime}}
+      ## Recent Activity
+      {{audit_summary}}
+    output:
+      channel: "matrix"
+      room: "!reports:example.com"
+```
+
+Template variables:
+
+| Variable | Description |
+|----------|-------------|
+| `{{session_count}}` | Number of active sessions |
+| `{{message_count}}` | Number of tracked messages |
+| `{{uptime}}` | Time since application start (e.g., "2h 15m") |
+| `{{audit_summary}}` | Last 10 audit log entries, formatted as text |
+
+---
+
+## Section: `dashboard`
+
+Embedded web dashboard for monitoring sessions, messages, and audit
+logs. Provides both a simple HTML UI and JSON APIs.
+
+| Key | Type | Required | Default | Description |
+|-----|------|----------|---------|-------------|
+| `enabled` | boolean | yes | `false` | Enable or disable the dashboard. |
+| `port` | integer | no | `8484` | HTTP port to listen on. |
+| `bind_address` | string | no | `"127.0.0.1"` | Network address to bind to. Use `"0.0.0.0"` for external access (not recommended without a reverse proxy). |
+
+### Dashboard Endpoints
+
+| Endpoint | Method | Description |
+|----------|--------|-------------|
+| `/` | GET | HTML dashboard with auto-refresh (15 seconds) |
+| `/api/stats` | GET | JSON: `active_sessions`, `total_messages`, `pending_messages`, `audit_entries`, `uptime_seconds` |
+| `/api/sessions` | GET | JSON array of active sessions |
+| `/api/audit` | GET | JSON array of audit entries. Query params: `limit` (int), `action` (string filter). |
+
+### Example
+
+```yaml
+dashboard:
+  enabled: true
+  port: 8484
+  bind_address: "127.0.0.1"
+```
+
+Then visit `http://127.0.0.1:8484/` in a browser.
+
+---
+
+## Skills
+
+Skill files are markdown documents with YAML frontmatter that get
+injected into the AI prompt when trigger keywords match an inbound
+message. Set `agent.skills_dir` to enable.
+
+### Skill File Format
+
+```markdown
+---
+name: git-workflow
+description: Git branching and merge best practices
+triggers:
+  - git
+  - branch
+  - merge
+  - rebase
+---
+# Git Workflow
+
+Always use feature branches...
+```
+
+### How It Works
+
+1. All `.md` files in `skills_dir` are parsed at startup.
+2. A `GFileMonitor` watches for file changes and hot-reloads skills.
+3. For each inbound message, trigger keywords are matched
+   (case-insensitive substring match).
+4. Matching skill content is prepended to the message body before
+   it reaches the AI, similar to how hooks augment messages.
+
+---
+
+## Audit Log
+
+When `persist_dir` is configured, all significant actions are logged
+to the SQLite database automatically. The audit log provides a
+queryable history of all agent activity.
+
+### Logged Actions
+
+| Action | Description |
+|--------|-------------|
+| `message_received` | Inbound message from a channel |
+| `ai_response_sent` | AI response delivered to a channel |
+| `command_executed` | A `!command` was dispatched |
+| `cron_job_run` | A cron job fired |
+| `session_created` | A new AI session was created |
+| `session_archived` | A session was archived via `!close_session` |
+| `session_closed` | A session was removed |
+| `error` | An error occurred during processing |
+
+### CLI
+
+```bash
+libreclaw audit [OPTIONS]
+```
+
+| Flag | Description |
+|------|-------------|
+| `--since DATE` | Show entries after this ISO 8601 date |
+| `--action TYPE` | Filter by action type (e.g., `message_received`) |
+| `--channel CHANNEL` | Filter by channel ID |
+| `--session KEY` | Filter by session key |
+| `--limit N` | Maximum entries to show (default: 50) |
+
 ---
 
 ## Environment Variables
@@ -644,6 +808,13 @@ AI prompt jobs get their own persistent session (keyed as
 | — | `--generate-systemd-service` | — | Print a systemd user service unit to stdout and exit. |
 | — | `--messages` | — | List in-flight tracked messages from `messages.yaml` and exit. Requires config (for `persist_dir`). |
 | — | `--sessions` | — | List active and archived sessions from `sessions.yaml` and exit. Requires config (for `persist_dir`). |
+
+### Subcommands
+
+| Subcommand | Description |
+|------------|-------------|
+| `audit` | Query the audit log. See [Audit Log](#audit-log) for options. |
+| `hatch` | Initialize a new LibreClaw workspace. |
 
 ---
 

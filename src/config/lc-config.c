@@ -49,6 +49,12 @@ struct _LcConfig {
     GStrv        message_allowed_users;
     gboolean     message_allowed_parsed;
 
+    /* AI model chain cache */
+    GStrv        ai_models;
+
+    /* skills cache */
+    gchar       *agent_skills_dir;
+
     /* heartbeat caches */
     gchar       *heartbeat_file;
     gchar       *heartbeat_prompt;
@@ -99,6 +105,8 @@ parse_payload_kind(const gchar *str)
         return LC_CRON_PAYLOAD_SHELL_COMMAND;
     if (g_str_equal(str, "ai_prompt"))
         return LC_CRON_PAYLOAD_AI_PROMPT;
+    if (g_str_equal(str, "report"))
+        return LC_CRON_PAYLOAD_REPORT;
     return LC_CRON_PAYLOAD_SHELL_COMMAND;
 }
 
@@ -124,6 +132,8 @@ lc_config_dispose(GObject *object)
     g_clear_pointer(&self->plugins_dirs, g_strfreev);
     g_clear_pointer(&self->session_allowed_users, g_strfreev);
     g_clear_pointer(&self->message_allowed_users, g_strfreev);
+    g_clear_pointer(&self->ai_models, g_strfreev);
+    g_clear_pointer(&self->agent_skills_dir, g_free);
     g_clear_pointer(&self->heartbeat_file, g_free);
     g_clear_pointer(&self->heartbeat_prompt, g_free);
     g_clear_pointer(&self->heartbeat_out_channel, g_free);
@@ -161,6 +171,8 @@ lc_config_init(LcConfig *self)
     self->session_allowed_parsed  = FALSE;
     self->message_allowed_users   = NULL;
     self->message_allowed_parsed  = FALSE;
+    self->ai_models               = NULL;
+    self->agent_skills_dir        = NULL;
     self->heartbeat_file          = NULL;
     self->heartbeat_prompt        = NULL;
     self->heartbeat_out_channel   = NULL;
@@ -235,6 +247,7 @@ lc_config_load_from_path(
     g_clear_pointer(&self->heartbeat_out_room, g_free);
     g_clear_pointer(&self->heartbeat_out_thread, g_free);
     self->heartbeat_parsed = FALSE;
+    g_clear_pointer(&self->ai_models, g_strfreev);
 
     self->config_path = g_strdup(path);
 
@@ -377,6 +390,31 @@ lc_config_get_identity_files(LcConfig *self)
     return self->identity_files;
 }
 
+const gchar *
+lc_config_get_agent_skills_dir(LcConfig *self)
+{
+    YamlMapping *agent;
+    const gchar *raw;
+
+    g_return_val_if_fail(LC_IS_CONFIG(self), NULL);
+    if (self->root == NULL)
+        return NULL;
+
+    if (self->agent_skills_dir != NULL)
+        return self->agent_skills_dir;
+
+    agent = yaml_mapping_get_mapping_member(self->root, "agent");
+    if (agent == NULL)
+        return NULL;
+
+    raw = yaml_mapping_get_string_member(agent, "skills_dir");
+    if (raw == NULL)
+        return NULL;
+
+    self->agent_skills_dir = expand_tilde(raw);
+    return self->agent_skills_dir;
+}
+
 /* ---- AI section ---- */
 
 /**
@@ -391,6 +429,8 @@ const gchar *
 lc_config_get_ai_model(LcConfig *self)
 {
     YamlMapping *ai;
+    const gchar *val;
+    GStrv        models;
 
     g_return_val_if_fail(LC_IS_CONFIG(self), NULL);
     if (self->root == NULL)
@@ -400,7 +440,89 @@ lc_config_get_ai_model(LcConfig *self)
     if (ai == NULL)
         return NULL;
 
-    return yaml_mapping_get_string_member(ai, "model");
+    /* Try scalar first (backward compat) */
+    val = yaml_mapping_get_string_member(ai, "model");
+    if (val != NULL)
+        return val;
+
+    /* Fall back to first element of sequence */
+    models = lc_config_get_ai_models(self);
+    if (models != NULL && models[0] != NULL)
+        return models[0];
+
+    return NULL;
+}
+
+/**
+ * lc_config_get_ai_models:
+ * @self: an #LcConfig
+ *
+ * Returns the model chain. If ai.model is a scalar, wraps it in a
+ * single-element GStrv. If it is a YAML sequence, converts all
+ * entries. The result is cached.
+ *
+ * Returns: (transfer none) (nullable): a %NULL-terminated string array
+ */
+GStrv
+lc_config_get_ai_models(LcConfig *self)
+{
+    YamlMapping *ai;
+    YamlNode    *model_node;
+
+    g_return_val_if_fail(LC_IS_CONFIG(self), NULL);
+    if (self->root == NULL)
+        return NULL;
+
+    /* return cached value */
+    if (self->ai_models != NULL)
+        return self->ai_models;
+
+    ai = yaml_mapping_get_mapping_member(self->root, "ai");
+    if (ai == NULL)
+        return NULL;
+
+    model_node = yaml_mapping_get_member(ai, "model");
+    if (model_node == NULL)
+        return NULL;
+
+    if (yaml_node_get_node_type(model_node) == YAML_NODE_SCALAR) {
+        /* Single model string -> 1-element array */
+        const gchar *val;
+
+        val = yaml_node_get_string(model_node);
+        if (val == NULL)
+            return NULL;
+
+        self->ai_models = g_new0(gchar *, 2);
+        self->ai_models[0] = g_strdup(val);
+        self->ai_models[1] = NULL;
+    } else if (yaml_node_get_node_type(model_node) == YAML_NODE_SEQUENCE) {
+        /* Sequence of model strings */
+        YamlSequence *seq;
+        guint         len;
+        guint         i;
+
+        seq = yaml_node_get_sequence(model_node);
+        if (seq == NULL)
+            return NULL;
+
+        len = yaml_sequence_get_length(seq);
+        if (len == 0)
+            return NULL;
+
+        self->ai_models = g_new0(gchar *, len + 1);
+        for (i = 0; i < len; i++) {
+            YamlNode    *elem;
+            const gchar *val;
+
+            elem = yaml_sequence_get_element(seq, i);
+            val  = yaml_node_get_string(elem);
+            self->ai_models[i] = g_strdup(val);
+        }
+        self->ai_models[len] = NULL;
+    }
+
+    return self->ai_models;
 }
 
 /* ---- Session section ---- */
@@ -1199,7 +1321,8 @@ lc_config_get_cron_jobs(LcConfig *self)
         /* Warn on unrecognized payload_kind values */
         if (kind_str != NULL &&
             !g_str_equal(kind_str, "shell_command") &&
-            !g_str_equal(kind_str, "ai_prompt"))
+            !g_str_equal(kind_str, "ai_prompt") &&
+            !g_str_equal(kind_str, "report"))
         {
             g_warning("Cron '%s': unknown payload_kind '%s', "
                       "defaulting to shell_command",
@@ -1209,13 +1332,21 @@ lc_config_get_cron_jobs(LcConfig *self)
         /* pick the right payload key based on kind */
         if (kind == LC_CRON_PAYLOAD_AI_PROMPT)
             payload = yaml_mapping_get_string_member(entry, "prompt");
+        else if (kind == LC_CRON_PAYLOAD_REPORT)
+            payload = yaml_mapping_get_string_member(entry, "template");
         else
             payload = yaml_mapping_get_string_member(entry, "command");
 
         if (payload == NULL) {
+            const gchar *key_name;
+            if (kind == LC_CRON_PAYLOAD_AI_PROMPT)
+                key_name = "prompt";
+            else if (kind == LC_CRON_PAYLOAD_REPORT)
+                key_name = "template";
+            else
+                key_name = "command";
             g_warning("Cron '%s': missing '%s' for payload_kind '%s', skipping",
-                      name,
-                      kind == LC_CRON_PAYLOAD_AI_PROMPT ? "prompt" : "command",
+                      name, key_name,
                       kind_str ? kind_str : "shell_command");
             continue;
         }
@@ -1638,6 +1769,69 @@ ensure_heartbeat_parsed(LcConfig *self)
             yaml_mapping_get_string_member(output_map, "thread"));
     }
 }
+
+/* ---- Dashboard section ---- */
+
+gboolean
+lc_config_get_dashboard_enabled(LcConfig *self)
+{
+    YamlMapping *dash;
+    const gchar *val;
+
+    g_return_val_if_fail(LC_IS_CONFIG(self), FALSE);
+    if (self->root == NULL)
+        return FALSE;
+
+    dash = yaml_mapping_get_mapping_member(self->root, "dashboard");
+    if (dash == NULL)
+        return FALSE;
+
+    val = yaml_mapping_get_string_member(dash, "enabled");
+    if (val == NULL)
+        return FALSE;
+
+    return g_ascii_strcasecmp(val, "true") == 0 ||
+           g_ascii_strcasecmp(val, "yes") == 0  ||
+           g_str_equal(val, "1");
+}
+
+guint
+lc_config_get_dashboard_port(LcConfig *self)
+{
+    YamlMapping *dash;
+    gint64       val;
+
+    g_return_val_if_fail(LC_IS_CONFIG(self), 8484);
+    if (self->root == NULL)
+        return 8484;
+
+    dash = yaml_mapping_get_mapping_member(self->root, "dashboard");
+    if (dash == NULL)
+        return 8484;
+
+    val = yaml_mapping_get_int_member(dash, "port");
+    return (val > 0 && val <= 65535) ? (guint)val : 8484;
+}
+
+const gchar *
+lc_config_get_dashboard_bind_address(LcConfig *self)
+{
+    YamlMapping *dash;
+    const gchar *val;
+
+    g_return_val_if_fail(LC_IS_CONFIG(self), "127.0.0.1");
+    if (self->root == NULL)
+        return "127.0.0.1";
+
+    dash = yaml_mapping_get_mapping_member(self->root, "dashboard");
+    if (dash == NULL)
+        return "127.0.0.1";
+
+    val = yaml_mapping_get_string_member(dash, "bind_address");
+    return (val != NULL && val[0] != '\0') ? val : "127.0.0.1";
+}
+
+/* ---- Heartbeat section ---- */
 
 /**
  * lc_config_get_heartbeat_enabled:

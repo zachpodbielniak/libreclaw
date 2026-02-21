@@ -628,6 +628,222 @@ test_tracker_add_many_sequential_ids(void)
 }
 
 /* ========================================================================= */
+/* SQLite-backed persistence tests                                           */
+/* ========================================================================= */
+
+/**
+ * test_tracker_db_save_load:
+ *
+ * Verifies that messages round-trip through SQLite.
+ */
+static void
+test_tracker_db_save_load(void)
+{
+    g_autoptr(LcMessageTracker) tracker1 = NULL;
+    g_autoptr(LcMessageTracker) tracker2 = NULL;
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *dir = NULL;
+    g_autofree gchar *db_path = NULL;
+    LcSqliteDatabase *sqlite_db;
+    GList *list;
+    const LcTrackedMessage *msg;
+    gboolean ret;
+
+    dir = create_temp_dir();
+    db_path = g_build_filename(dir, "test.db", NULL);
+
+    sqlite_db = lc_sqlite_database_new();
+    ret = lc_database_open(LC_DATABASE(sqlite_db), db_path, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+
+    /* Add messages with DB backend */
+    tracker1 = lc_message_tracker_new(dir);
+    lc_message_tracker_set_database(tracker1, LC_DATABASE(sqlite_db));
+
+    lc_message_tracker_add(tracker1, "matrix:!room:@alice",
+        "uuid-abc", "matrix", "!room:example.com",
+        "@alice:example.com", "Hello world");
+    lc_message_tracker_add(tracker1, "local:dm:bob",
+        "uuid-def", "local", NULL,
+        "bob", "Another message");
+
+    /* Load into a fresh tracker */
+    tracker2 = lc_message_tracker_new(dir);
+    lc_message_tracker_set_database(tracker2, LC_DATABASE(sqlite_db));
+
+    ret = lc_message_tracker_load(tracker2, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+    g_assert_cmpuint(lc_message_tracker_get_count(tracker2), ==, 2);
+
+    list = lc_message_tracker_list(tracker2);
+    msg = (const LcTrackedMessage *)list->data;
+    g_assert_cmpstr(lc_tracked_message_get_session_key(msg), ==,
+                    "matrix:!room:@alice");
+    g_assert_cmpstr(lc_tracked_message_get_ai_session_id(msg), ==,
+                    "uuid-abc");
+    g_assert_cmpstr(lc_tracked_message_get_channel(msg), ==, "matrix");
+    g_assert_cmpstr(lc_tracked_message_get_sender(msg), ==,
+                    "@alice:example.com");
+
+    g_list_free(list);
+    g_object_unref(sqlite_db);
+    g_unlink(db_path);
+    g_rmdir(dir);
+}
+
+/**
+ * test_tracker_db_next_seq:
+ *
+ * Verifies that next_seq round-trips through SQLite to prevent
+ * ID collisions after reload.
+ */
+static void
+test_tracker_db_next_seq(void)
+{
+    g_autoptr(LcMessageTracker) tracker1 = NULL;
+    g_autoptr(LcMessageTracker) tracker2 = NULL;
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *dir = NULL;
+    g_autofree gchar *db_path = NULL;
+    LcSqliteDatabase *sqlite_db;
+    const gchar *id;
+    gboolean ret;
+
+    dir = create_temp_dir();
+    db_path = g_build_filename(dir, "test.db", NULL);
+
+    sqlite_db = lc_sqlite_database_new();
+    ret = lc_database_open(LC_DATABASE(sqlite_db), db_path, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+
+    /* Add 3 messages to advance next_seq */
+    tracker1 = lc_message_tracker_new(dir);
+    lc_message_tracker_set_database(tracker1, LC_DATABASE(sqlite_db));
+
+    lc_message_tracker_add(tracker1, "k-1", NULL, "local",
+                           NULL, "user", "m1");
+    lc_message_tracker_add(tracker1, "k-2", NULL, "local",
+                           NULL, "user", "m2");
+    lc_message_tracker_add(tracker1, "k-3", NULL, "local",
+                           NULL, "user", "m3");
+
+    /* Load fresh tracker */
+    tracker2 = lc_message_tracker_new(dir);
+    lc_message_tracker_set_database(tracker2, LC_DATABASE(sqlite_db));
+
+    ret = lc_message_tracker_load(tracker2, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+
+    /* Next ID should use seq >= 4 */
+    id = lc_message_tracker_add(tracker2, "k-4", NULL, "local",
+                                 NULL, "user", "m4");
+    g_assert_nonnull(id);
+    g_assert_true(g_str_has_prefix(id, "msg-4-"));
+
+    g_object_unref(sqlite_db);
+    g_unlink(db_path);
+    g_rmdir(dir);
+}
+
+/**
+ * test_tracker_db_empty_load:
+ *
+ * Loading from an empty database should succeed with zero messages.
+ */
+static void
+test_tracker_db_empty_load(void)
+{
+    g_autoptr(LcMessageTracker) tracker = NULL;
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *dir = NULL;
+    g_autofree gchar *db_path = NULL;
+    LcSqliteDatabase *sqlite_db;
+    gboolean ret;
+
+    dir = create_temp_dir();
+    db_path = g_build_filename(dir, "test.db", NULL);
+
+    sqlite_db = lc_sqlite_database_new();
+    ret = lc_database_open(LC_DATABASE(sqlite_db), db_path, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+
+    tracker = lc_message_tracker_new(dir);
+    lc_message_tracker_set_database(tracker, LC_DATABASE(sqlite_db));
+
+    ret = lc_message_tracker_load(tracker, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+    g_assert_cmpuint(lc_message_tracker_get_count(tracker), ==, 0);
+
+    g_object_unref(sqlite_db);
+    g_unlink(db_path);
+    g_rmdir(dir);
+}
+
+/**
+ * test_tracker_db_remove:
+ *
+ * Verifies that removing a message via DB path works correctly
+ * and that the auto-save updates the DB.
+ */
+static void
+test_tracker_db_remove(void)
+{
+    g_autoptr(LcMessageTracker) tracker1 = NULL;
+    g_autoptr(LcMessageTracker) tracker2 = NULL;
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *dir = NULL;
+    g_autofree gchar *db_path = NULL;
+    LcSqliteDatabase *sqlite_db;
+    const gchar *id;
+    g_autofree gchar *id_copy = NULL;
+    gboolean ret;
+
+    dir = create_temp_dir();
+    db_path = g_build_filename(dir, "test.db", NULL);
+
+    sqlite_db = lc_sqlite_database_new();
+    ret = lc_database_open(LC_DATABASE(sqlite_db), db_path, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+
+    tracker1 = lc_message_tracker_new(dir);
+    lc_message_tracker_set_database(tracker1, LC_DATABASE(sqlite_db));
+
+    id = lc_message_tracker_add(tracker1, "key-1", "uuid-1",
+        "matrix", "!room", "@alice", "Test");
+    g_assert_nonnull(id);
+    id_copy = g_strdup(id);
+
+    lc_message_tracker_add(tracker1, "key-2", "uuid-2",
+        "local", NULL, "bob", "Another");
+    g_assert_cmpuint(lc_message_tracker_get_count(tracker1), ==, 2);
+
+    /* Remove first message */
+    ret = lc_message_tracker_remove(tracker1, id_copy);
+    g_assert_true(ret);
+    g_assert_cmpuint(lc_message_tracker_get_count(tracker1), ==, 1);
+
+    /* Load into fresh tracker -- should only have 1 message */
+    tracker2 = lc_message_tracker_new(dir);
+    lc_message_tracker_set_database(tracker2, LC_DATABASE(sqlite_db));
+
+    ret = lc_message_tracker_load(tracker2, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+    g_assert_cmpuint(lc_message_tracker_get_count(tracker2), ==, 1);
+
+    g_object_unref(sqlite_db);
+    g_unlink(db_path);
+    g_rmdir(dir);
+}
+
+/* ========================================================================= */
 /* main                                                                      */
 /* ========================================================================= */
 
@@ -674,6 +890,16 @@ main(int argc, char *argv[])
                     test_tracker_empty_string_body);
     g_test_add_func("/message-tracker/add-many-sequential-ids",
                     test_tracker_add_many_sequential_ids);
+
+    /* SQLite-backed tests */
+    g_test_add_func("/message-tracker/db-save-load",
+                    test_tracker_db_save_load);
+    g_test_add_func("/message-tracker/db-next-seq",
+                    test_tracker_db_next_seq);
+    g_test_add_func("/message-tracker/db-empty-load",
+                    test_tracker_db_empty_load);
+    g_test_add_func("/message-tracker/db-remove",
+                    test_tracker_db_remove);
 
     return g_test_run();
 }

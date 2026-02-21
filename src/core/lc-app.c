@@ -10,6 +10,7 @@
 #include "libreclaw.h"
 
 #include <glib-unix.h>
+#include <glib/gstdio.h>
 #include <string.h>
 
 /* How often (ms) to refresh the typing indicator during AI processing.
@@ -104,9 +105,14 @@ struct _LcApp {
     LcRouter         *router;
     LcPluginManager  *plugin_manager;
     LcCronScheduler  *cron_scheduler;
+    LcDatabase       *database;
+    LcAuditLog       *audit_log;
+    LcSkillManager   *skill_manager;
+    LcDashboard      *dashboard;
     GMainLoop        *main_loop;
 
     guint             heartbeat_timer_id;
+    gint64            start_time;
 };
 
 G_DEFINE_FINAL_TYPE(LcApp, lc_app, G_TYPE_OBJECT)
@@ -485,6 +491,16 @@ lc_app_dispose(GObject *object)
     g_clear_object(&self->plugin_manager);
 
     g_clear_object(&self->cron_scheduler);
+
+    g_clear_object(&self->dashboard);
+    g_clear_object(&self->audit_log);
+    g_clear_object(&self->skill_manager);
+
+    if (self->database != NULL) {
+        lc_database_close(self->database);
+        g_clear_object(&self->database);
+    }
+
     g_clear_pointer(&self->main_loop, g_main_loop_unref);
     g_clear_pointer(&self->config_path, g_free);
 
@@ -510,8 +526,13 @@ lc_app_init(LcApp *self)
     self->router         = NULL;
     self->plugin_manager = NULL;
     self->cron_scheduler    = NULL;
+    self->database          = NULL;
+    self->audit_log         = NULL;
+    self->skill_manager     = NULL;
+    self->dashboard         = NULL;
     self->main_loop         = NULL;
     self->heartbeat_timer_id = 0;
+    self->start_time         = g_get_real_time() / G_USEC_PER_SEC;
 }
 
 /* ------------------------------------------------------------------ */
@@ -635,6 +656,19 @@ lc_app_run(LcApp *self)
         }
     }
 
+    /* Set model fallback chain if config has multiple models */
+    {
+        GStrv models;
+
+        models = lc_config_get_ai_models(self->config);
+        if (models != NULL && models[0] != NULL && models[1] != NULL) {
+            lc_session_manager_set_model_chain(self->session_manager,
+                                               models);
+            g_info("Model fallback chain: %u model(s)",
+                   g_strv_length(models));
+        }
+    }
+
     /* Configure session persistence if persist_dir is set */
     {
         const gchar *persist_dir;
@@ -645,14 +679,160 @@ lc_app_run(LcApp *self)
             lc_session_manager_set_persist_dir(self->session_manager,
                                                persist_dir);
 
-            /* Load any previously persisted sessions */
-            if (!lc_session_manager_load_sessions(self->session_manager,
-                                                   &error))
+            /* Open SQLite database for persistent storage */
             {
-                g_warning("Failed to load persisted sessions: %s",
-                          error->message);
-                g_clear_error(&error);
+                g_autofree gchar *db_path = NULL;
+                LcSqliteDatabase *sqlite_db;
+
+                if (g_mkdir_with_parents(persist_dir, 0755) != 0) {
+                    g_warning("Failed to create persist directory: %s",
+                              persist_dir);
+                } else {
+                    db_path = g_build_filename(persist_dir,
+                                               "libreclaw.db", NULL);
+                    sqlite_db = lc_sqlite_database_new();
+
+                    if (!lc_database_open(LC_DATABASE(sqlite_db),
+                                          db_path, &error))
+                    {
+                        g_warning("Failed to open database '%s': %s",
+                                  db_path, error->message);
+                        g_clear_error(&error);
+                        g_object_unref(sqlite_db);
+                    } else {
+                        gboolean     need_migration = FALSE;
+                        GPtrArray   *existing;
+
+                        self->database = LC_DATABASE(sqlite_db);
+
+                        /* Check for YAML -> SQLite migration */
+                        existing = lc_database_load_sessions(
+                            self->database, NULL);
+                        if (existing != NULL) {
+                            need_migration = (existing->len == 0);
+                            g_ptr_array_unref(existing);
+                        }
+
+                        if (need_migration) {
+                            g_autofree gchar *yaml_path = NULL;
+
+                            yaml_path = g_build_filename(persist_dir,
+                                "sessions.yaml", NULL);
+                            if (g_file_test(yaml_path, G_FILE_TEST_EXISTS)) {
+                                /* Load from YAML first (no DB set yet) */
+                                if (lc_session_manager_load_sessions(
+                                        self->session_manager, &error))
+                                {
+                                    /* Now set DB and save to migrate */
+                                    lc_session_manager_set_database(
+                                        self->session_manager,
+                                        self->database);
+                                    if (lc_session_manager_save_sessions(
+                                            self->session_manager, &error))
+                                    {
+                                        g_warning("Migrated %u session(s) "
+                                                  "from YAML to SQLite",
+                                                  lc_session_manager_get_count(
+                                                      self->session_manager));
+                                        {
+                                            g_autofree gchar *bak = NULL;
+                                            bak = g_strconcat(yaml_path,
+                                                ".not-needed", NULL);
+                                            if (g_rename(yaml_path, bak) == 0)
+                                                g_warning("Renamed %s -> %s",
+                                                          yaml_path, bak);
+                                        }
+                                    } else {
+                                        g_warning("Session migration save "
+                                                  "failed: %s",
+                                                  error->message);
+                                        g_clear_error(&error);
+                                    }
+                                } else {
+                                    g_warning("Session migration load "
+                                              "failed: %s",
+                                              error->message);
+                                    g_clear_error(&error);
+                                    lc_session_manager_set_database(
+                                        self->session_manager,
+                                        self->database);
+                                }
+                            } else {
+                                /* No YAML, just set DB (first run) */
+                                lc_session_manager_set_database(
+                                    self->session_manager,
+                                    self->database);
+                            }
+                        } else {
+                            /* DB has data, use it directly */
+                            lc_session_manager_set_database(
+                                self->session_manager,
+                                self->database);
+                            if (!lc_session_manager_load_sessions(
+                                    self->session_manager, &error))
+                            {
+                                g_warning("Failed to load sessions "
+                                          "from database: %s",
+                                          error->message);
+                                g_clear_error(&error);
+                            }
+                        }
+
+                        g_info("Database opened: %s", db_path);
+                    }
+                }
             }
+
+            /* YAML fallback: load if no database is available */
+            if (self->database == NULL) {
+                if (!lc_session_manager_load_sessions(
+                        self->session_manager, &error))
+                {
+                    g_warning("Failed to load persisted sessions: %s",
+                              error->message);
+                    g_clear_error(&error);
+                }
+            }
+        }
+    }
+
+    /* ---- 3a-2. Create audit log (requires database) ---- */
+    if (self->database != NULL)
+        self->audit_log = lc_audit_log_new(self->database);
+
+    /* ---- 3a-3. Create skill manager ---- */
+    {
+        const gchar *skills_dir;
+
+        skills_dir = lc_config_get_agent_skills_dir(self->config);
+        if (skills_dir != NULL) {
+            self->skill_manager = lc_skill_manager_new(skills_dir);
+            g_info("Skill manager: loaded %u skill(s) from %s",
+                   lc_skill_manager_get_skill_count(self->skill_manager),
+                   skills_dir);
+        }
+    }
+
+    /* ---- 3a-4. Start dashboard if enabled ---- */
+    if (lc_config_get_dashboard_enabled(self->config)) {
+        const gchar *bind_addr;
+        guint        port;
+        GError      *dash_error = NULL;
+
+        bind_addr = lc_config_get_dashboard_bind_address(self->config);
+        port      = lc_config_get_dashboard_port(self->config);
+
+        self->dashboard = lc_dashboard_new(
+            self->database, self->session_manager, self->audit_log,
+            self->config, workspace);
+
+        if (!lc_dashboard_start(self->dashboard, bind_addr, port,
+                                &dash_error))
+        {
+            g_warning("Failed to start dashboard: %s",
+                      dash_error->message);
+            g_error_free(dash_error);
+            g_clear_object(&self->dashboard);
         }
     }
 
@@ -663,7 +843,83 @@ lc_app_run(LcApp *self)
         persist_dir = lc_config_get_session_persist_dir(self->config);
         self->message_tracker = lc_message_tracker_new(persist_dir);
 
-        if (persist_dir != NULL) {
+        if (self->database != NULL) {
+            /* Use the same database for message tracking */
+            gboolean     need_migration = FALSE;
+            GPtrArray   *existing;
+
+            existing = lc_database_load_messages(self->database, NULL);
+            if (existing != NULL) {
+                need_migration = (existing->len == 0);
+                g_ptr_array_unref(existing);
+            }
+
+            if (need_migration && persist_dir != NULL) {
+                g_autofree gchar *yaml_path = NULL;
+
+                yaml_path = g_build_filename(persist_dir,
+                    "messages.yaml", NULL);
+                if (g_file_test(yaml_path, G_FILE_TEST_EXISTS)) {
+                    GError *mt_error = NULL;
+
+                    /* Load from YAML first */
+                    if (lc_message_tracker_load(
+                            self->message_tracker, &mt_error))
+                    {
+                        /* Set DB and save to migrate */
+                        lc_message_tracker_set_database(
+                            self->message_tracker, self->database);
+                        if (lc_message_tracker_save(
+                                self->message_tracker, &mt_error))
+                        {
+                            g_warning("Migrated %u message(s) "
+                                      "from YAML to SQLite",
+                                      lc_message_tracker_get_count(
+                                          self->message_tracker));
+                            {
+                                g_autofree gchar *bak = NULL;
+                                bak = g_strconcat(yaml_path,
+                                    ".not-needed", NULL);
+                                if (g_rename(yaml_path, bak) == 0)
+                                    g_warning("Renamed %s -> %s",
+                                              yaml_path, bak);
+                            }
+                        } else {
+                            g_warning("Message migration save "
+                                      "failed: %s",
+                                      mt_error->message);
+                            g_error_free(mt_error);
+                        }
+                    } else {
+                        g_warning("Message migration load "
+                                  "failed: %s",
+                                  mt_error->message);
+                        g_error_free(mt_error);
+                        lc_message_tracker_set_database(
+                            self->message_tracker, self->database);
+                    }
+                } else {
+                    lc_message_tracker_set_database(
+                        self->message_tracker, self->database);
+                }
+            } else {
+                lc_message_tracker_set_database(
+                    self->message_tracker, self->database);
+                {
+                    GError *mt_error = NULL;
+
+                    if (!lc_message_tracker_load(
+                            self->message_tracker, &mt_error))
+                    {
+                        g_warning("Failed to load messages "
+                                  "from database: %s",
+                                  mt_error->message);
+                        g_error_free(mt_error);
+                    }
+                }
+            }
+        } else if (persist_dir != NULL) {
+            /* YAML fallback */
             GError *mt_error = NULL;
 
             if (!lc_message_tracker_load(self->message_tracker, &mt_error)) {
@@ -917,6 +1173,11 @@ lc_app_quit(LcApp *self)
         lc_cron_scheduler_stop(self->cron_scheduler);
     }
 
+    if (self->dashboard != NULL) {
+        g_info("Stopping dashboard...");
+        lc_dashboard_stop(self->dashboard);
+    }
+
     if (self->main_loop != NULL && g_main_loop_is_running(self->main_loop))
         g_main_loop_quit(self->main_loop);
 }
@@ -1101,6 +1362,15 @@ on_message_received(
     LcInboundMessage   *filtered_msg = NULL;
 
     (void)manager;
+
+    /* Audit: record inbound message */
+    if (self->audit_log != NULL) {
+        lc_audit_log_record(self->audit_log, "message_received",
+                             lc_inbound_message_get_channel_id(msg),
+                             lc_inbound_message_get_room_id(msg),
+                             lc_inbound_message_get_sender_id(msg),
+                             NULL, NULL);
+    }
 
     /* ---- 0. Run pre_receive hooks ---- */
     {
@@ -1289,13 +1559,13 @@ on_message_received(
 
                     if (is_user_allowed_for(self, "messages", sid)) {
                         g_string_append(help,
-                            "  !messages -- List all in-flight messages\n"
+                            "  !messages (!list_messages) -- List all in-flight messages\n"
                             "  !rm_message <id> -- Cancel an in-flight message\n");
                     }
 
                     if (is_user_allowed_for(self, "session", sid)) {
                         g_string_append(help,
-                            "  !list_sessions -- List active and archived sessions\n"
+                            "  !sessions (!list_sessions) -- List active and archived sessions\n"
                             "  !close_session -- Archive current session, start fresh\n"
                             "  !switch_session <uuid> -- Restore an archived session\n"
                             "  !rm_session <uuid> -- Remove a session permanently\n");
@@ -1346,9 +1616,11 @@ on_message_received(
                 return;
             }
 
-            /* ---- Built-in !messages ---- */
-            if (cmd_word_len == 8 &&
-                strncmp(cmd_word, "messages", 8) == 0)
+            /* ---- Built-in !messages / !list_messages ---- */
+            if ((cmd_word_len == 8 &&
+                 strncmp(cmd_word, "messages", 8) == 0) ||
+                (cmd_word_len == 13 &&
+                 strncmp(cmd_word, "list_messages", 13) == 0))
             {
                 const gchar *sender_id;
 
@@ -1422,9 +1694,11 @@ on_message_received(
                 return;
             }
 
-            /* ---- Built-in !list_sessions ---- */
-            if (cmd_word_len == 13 &&
-                strncmp(cmd_word, "list_sessions", 13) == 0)
+            /* ---- Built-in !list_sessions / !sessions ---- */
+            if ((cmd_word_len == 13 &&
+                 strncmp(cmd_word, "list_sessions", 13) == 0) ||
+                (cmd_word_len == 8 &&
+                 strncmp(cmd_word, "sessions", 8) == 0))
             {
                 const gchar *sender_id;
 
@@ -1465,6 +1739,14 @@ on_message_received(
 
                     lc_session_manager_archive_session(
                         self->session_manager, s_key);
+
+                    /* Audit: session archived */
+                    if (self->audit_log != NULL) {
+                        lc_audit_log_record(
+                            self->audit_log, "session_archived",
+                            channel_id, room_id, sender_id,
+                            s_key, NULL);
+                    }
 
                     /* Save after archive */
                     {
@@ -1523,6 +1805,14 @@ on_message_received(
                                 g_warning("Save after switch: %s",
                                           err->message);
                                 g_error_free(err);
+                            }
+
+                            /* Audit: session restored */
+                            if (self->audit_log != NULL) {
+                                lc_audit_log_record(
+                                    self->audit_log, "session_restored",
+                                    channel_id, room_id, sender_id,
+                                    s_key, arg);
                             }
 
                             g_autofree gchar *reply = NULL;
@@ -1584,6 +1874,14 @@ on_message_received(
                                 g_error_free(err);
                             }
 
+                            /* Audit: session removed */
+                            if (self->audit_log != NULL) {
+                                lc_audit_log_record(
+                                    self->audit_log, "session_removed",
+                                    channel_id, room_id, sender_id,
+                                    NULL, arg);
+                            }
+
                             g_autofree gchar *reply = NULL;
                             reply = g_strdup_printf(
                                 "Session '%.8s...' removed.", arg);
@@ -1641,6 +1939,17 @@ on_message_received(
                                name,
                                kind == LC_CRON_PAYLOAD_AI_PROMPT
                                    ? "ai_prompt" : "shell_command");
+
+                        /* Audit: record command execution */
+                        if (self->audit_log != NULL) {
+                            g_autofree gchar *cmd_detail = NULL;
+                            cmd_detail = g_strdup_printf("!%s", name);
+                            lc_audit_log_record(
+                                self->audit_log, "command_executed",
+                                channel_id, room_id,
+                                lc_inbound_message_get_sender_id(check_msg),
+                                NULL, cmd_detail);
+                        }
 
                         ddata = command_dispatch_data_new(
                             self, channel_id, room_id, thread_id, name);
@@ -1827,6 +2136,37 @@ on_message_received(
         }
     }
 
+    /* ---- 3b. Skill matching ---- */
+    if (self->skill_manager != NULL) {
+        g_autofree gchar *skill_content = NULL;
+
+        skill_content = lc_skill_manager_match(
+            self->skill_manager,
+            lc_inbound_message_get_body(filtered_msg));
+
+        if (skill_content != NULL) {
+            LcInboundMessage *augmented;
+            g_autofree gchar *new_body = NULL;
+
+            new_body = g_strdup_printf(
+                "%s\n%s", skill_content,
+                lc_inbound_message_get_body(filtered_msg));
+
+            augmented = lc_inbound_message_new(
+                lc_inbound_message_get_channel_id(filtered_msg),
+                lc_inbound_message_get_sender_id(filtered_msg),
+                lc_inbound_message_get_sender_name(filtered_msg),
+                lc_inbound_message_get_room_id(filtered_msg),
+                lc_inbound_message_get_thread_id(filtered_msg),
+                new_body,
+                lc_inbound_message_get_timestamp(filtered_msg)
+            );
+
+            lc_inbound_message_free(filtered_msg);
+            filtered_msg = augmented;
+        }
+    }
+
     /* ---- 4. Resolve session key ---- */
     session_key = lc_router_resolve_session_key(self->router, filtered_msg);
 
@@ -1852,6 +2192,15 @@ on_message_received(
             lc_inbound_message_get_channel_id(filtered_msg));
         lc_session_set_room(session,
             lc_inbound_message_get_room_id(filtered_msg));
+
+        /* Audit: new session created */
+        if (self->audit_log != NULL) {
+            lc_audit_log_record(self->audit_log, "session_created",
+                                 lc_inbound_message_get_channel_id(filtered_msg),
+                                 lc_inbound_message_get_room_id(filtered_msg),
+                                 lc_inbound_message_get_sender_id(filtered_msg),
+                                 session_key, NULL);
+        }
     }
 
     /* build context for the async finish callback */
@@ -1930,6 +2279,15 @@ on_process_message_finish(
     if (outbound == NULL) {
         g_warning("Message processing failed: %s",
                   error ? error->message : "unknown error");
+
+        /* Audit: record processing error */
+        if (app->audit_log != NULL) {
+            lc_audit_log_record(app->audit_log, "error",
+                                 data->channel_id, data->room_id,
+                                 NULL, NULL,
+                                 error ? error->message : "unknown error");
+        }
+
         g_clear_error(&error);
         goto out;
     }
@@ -2005,6 +2363,13 @@ on_process_message_finish(
            strlen(lc_outbound_message_get_body(outbound)));
 
     lc_channel_send_message_async(channel, outbound, NULL, NULL, NULL);
+
+    /* Audit: record AI response sent */
+    if (app->audit_log != NULL) {
+        lc_audit_log_record(app->audit_log, "ai_response_sent",
+                             data->channel_id, data->room_id,
+                             NULL, NULL, NULL);
+    }
 
 out:
     message_handler_data_free(data);
@@ -2161,6 +2526,12 @@ on_cron_job_triggered(
 
     g_info("Cron job triggered: '%s'", name);
 
+    /* Audit: cron job run */
+    if (self->audit_log != NULL) {
+        lc_audit_log_record(self->audit_log, "cron_job_run",
+                             NULL, NULL, NULL, NULL, name);
+    }
+
     data = cron_finish_data_new(
         self, name,
         lc_cron_job_get_output_channel(job),
@@ -2198,6 +2569,90 @@ on_cron_job_triggered(
         );
 
         g_object_unref(proc);
+
+    } else if (kind == LC_CRON_PAYLOAD_REPORT) {
+        /*
+         * Render a report template and send the result directly.
+         * Supported placeholders:
+         *   {{session_count}} - active sessions
+         *   {{message_count}} - total tracked messages
+         *   {{uptime}}        - formatted uptime string
+         *   {{audit_summary}} - recent audit entries summary
+         */
+        g_autofree gchar *rendered = NULL;
+        GString          *result;
+        const gchar      *p;
+
+        result = g_string_new(NULL);
+        p = payload;
+
+        while (*p != '\0') {
+            if (p[0] == '{' && p[1] == '{') {
+                const gchar *end;
+
+                end = strstr(p + 2, "}}");
+                if (end != NULL) {
+                    g_autofree gchar *var = NULL;
+                    gsize             vlen;
+
+                    vlen = (gsize)(end - (p + 2));
+                    var = g_strndup(p + 2, vlen);
+
+                    if (g_str_equal(var, "session_count")) {
+                        guint count;
+                        count = lc_session_manager_get_count(
+                            self->session_manager);
+                        g_string_append_printf(result, "%u", count);
+                    } else if (g_str_equal(var, "message_count")) {
+                        guint count;
+                        count = lc_message_tracker_get_count(
+                            self->message_tracker);
+                        g_string_append_printf(result, "%u", count);
+                    } else if (g_str_equal(var, "uptime")) {
+                        gint64 now;
+                        gint64 start;
+                        gint64 secs;
+                        gint   hours;
+                        gint   mins;
+
+                        now = g_get_real_time() / G_USEC_PER_SEC;
+                        start = self->start_time;
+                        secs = now - start;
+                        hours = (gint)(secs / 3600);
+                        mins  = (gint)((secs % 3600) / 60);
+                        g_string_append_printf(result, "%dh %dm",
+                                               hours, mins);
+                    } else if (g_str_equal(var, "audit_summary")) {
+                        if (self->audit_log != NULL) {
+                            g_autofree gchar *summary = NULL;
+                            summary = lc_audit_log_query_formatted(
+                                self->audit_log, NULL, NULL, NULL,
+                                0, 10);
+                            if (summary != NULL)
+                                g_string_append(result, summary);
+                            else
+                                g_string_append(result,
+                                    "(no audit entries)");
+                        } else {
+                            g_string_append(result,
+                                "(audit not available)");
+                        }
+                    } else {
+                        /* Unknown placeholder -- keep as-is */
+                        g_string_append_printf(result, "{{%s}}", var);
+                    }
+
+                    p = end + 2;
+                    continue;
+                }
+            }
+            g_string_append_c(result, *p);
+            p++;
+        }
+
+        rendered = g_string_free(result, FALSE);
+        cron_send_to_channel(data, rendered);
+        cron_finish_data_free(data);
 
     } else if (kind == LC_CRON_PAYLOAD_AI_PROMPT) {
         /*

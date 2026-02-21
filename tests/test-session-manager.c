@@ -775,6 +775,272 @@ test_session_manager_archive_twice(void)
 }
 
 /* ========================================================================= */
+/* SQLite-backed persistence tests                                           */
+/* ========================================================================= */
+
+/**
+ * test_session_manager_db_save_load:
+ *
+ * Verifies that sessions round-trip through SQLite (save -> load
+ * into a fresh manager with the same database).
+ */
+static void
+test_session_manager_db_save_load(void)
+{
+    g_autoptr(LcSessionManager) mgr1 = NULL;
+    g_autoptr(LcSessionManager) mgr2 = NULL;
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *dir = NULL;
+    g_autofree gchar *db_path = NULL;
+    LcSqliteDatabase *sqlite_db;
+    LcSession *session;
+    gboolean ret;
+
+    dir = create_temp_dir();
+    db_path = g_build_filename(dir, "test.db", NULL);
+
+    /* Create DB, save sessions through it */
+    sqlite_db = lc_sqlite_database_new();
+    ret = lc_database_open(LC_DATABASE(sqlite_db), db_path, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+
+    mgr1 = create_test_manager(10);
+    lc_session_manager_set_database(mgr1, LC_DATABASE(sqlite_db));
+
+    session = lc_session_manager_get_or_create(mgr1, "db:!room:@bob");
+    g_assert_nonnull(session);
+    lc_session_set_ai_session_id(session, "uuid-db-001");
+    lc_session_set_sender(session, "@bob:example.com");
+    lc_session_set_channel(session, "matrix");
+    lc_session_set_room(session, "!room:example.com");
+    lc_session_set_prompt_preview(session, "Database test");
+    lc_session_set_created_at(session, 1750000000);
+
+    ret = lc_session_manager_save_sessions(mgr1, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+
+    /* Load into a fresh manager using the same DB */
+    mgr2 = create_test_manager(10);
+    lc_session_manager_set_database(mgr2, LC_DATABASE(sqlite_db));
+
+    ret = lc_session_manager_load_sessions(mgr2, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+    g_assert_cmpuint(lc_session_manager_get_count(mgr2), ==, 1);
+
+    session = lc_session_manager_get(mgr2, "db:!room:@bob");
+    g_assert_nonnull(session);
+    g_assert_cmpstr(lc_session_get_ai_session_id(session), ==,
+                    "uuid-db-001");
+    g_assert_cmpstr(lc_session_get_sender(session), ==,
+                    "@bob:example.com");
+    g_assert_cmpstr(lc_session_get_channel(session), ==, "matrix");
+    g_assert_cmpstr(lc_session_get_room(session), ==,
+                    "!room:example.com");
+    g_assert_cmpstr(lc_session_get_prompt_preview(session), ==,
+                    "Database test");
+    g_assert_cmpint(lc_session_get_created_at(session), ==, 1750000000);
+
+    g_object_unref(sqlite_db);
+    g_unlink(db_path);
+    g_rmdir(dir);
+}
+
+/**
+ * test_session_manager_db_archive:
+ *
+ * Verifies that archived sessions round-trip through SQLite.
+ */
+static void
+test_session_manager_db_archive(void)
+{
+    g_autoptr(LcSessionManager) mgr1 = NULL;
+    g_autoptr(LcSessionManager) mgr2 = NULL;
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *dir = NULL;
+    g_autofree gchar *db_path = NULL;
+    LcSqliteDatabase *sqlite_db;
+    LcSession *session;
+    gboolean ret;
+
+    dir = create_temp_dir();
+    db_path = g_build_filename(dir, "test.db", NULL);
+
+    sqlite_db = lc_sqlite_database_new();
+    ret = lc_database_open(LC_DATABASE(sqlite_db), db_path, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+
+    mgr1 = create_test_manager(10);
+    lc_session_manager_set_database(mgr1, LC_DATABASE(sqlite_db));
+
+    session = lc_session_manager_get_or_create(mgr1, "key-1");
+    lc_session_set_ai_session_id(session, "uuid-archive-db");
+    lc_session_set_prompt_preview(session, "To be archived");
+    lc_session_set_created_at(session, 1740000000);
+    lc_session_manager_archive_session(mgr1, "key-1");
+
+    ret = lc_session_manager_save_sessions(mgr1, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+
+    /* Load into fresh manager */
+    mgr2 = create_test_manager(10);
+    lc_session_manager_set_database(mgr2, LC_DATABASE(sqlite_db));
+
+    ret = lc_session_manager_load_sessions(mgr2, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+
+    /* Verify archive was loaded by restoring it */
+    session = lc_session_manager_get_or_create(mgr2, "key-1");
+    g_assert_nonnull(session);
+
+    ret = lc_session_manager_restore_archived(
+        mgr2, "key-1", "uuid-archive-db");
+    g_assert_true(ret);
+    g_assert_cmpstr(lc_session_get_ai_session_id(session), ==,
+                    "uuid-archive-db");
+    g_assert_cmpstr(lc_session_get_prompt_preview(session), ==,
+                    "To be archived");
+
+    g_object_unref(sqlite_db);
+    g_unlink(db_path);
+    g_rmdir(dir);
+}
+
+/**
+ * test_session_manager_db_empty_load:
+ *
+ * Loading from an empty database should succeed with zero sessions.
+ */
+static void
+test_session_manager_db_empty_load(void)
+{
+    g_autoptr(LcSessionManager) mgr = NULL;
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *dir = NULL;
+    g_autofree gchar *db_path = NULL;
+    LcSqliteDatabase *sqlite_db;
+    gboolean ret;
+
+    dir = create_temp_dir();
+    db_path = g_build_filename(dir, "test.db", NULL);
+
+    sqlite_db = lc_sqlite_database_new();
+    ret = lc_database_open(LC_DATABASE(sqlite_db), db_path, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+
+    mgr = create_test_manager(10);
+    lc_session_manager_set_database(mgr, LC_DATABASE(sqlite_db));
+
+    ret = lc_session_manager_load_sessions(mgr, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+    g_assert_cmpuint(lc_session_manager_get_count(mgr), ==, 0);
+
+    g_object_unref(sqlite_db);
+    g_unlink(db_path);
+    g_rmdir(dir);
+}
+
+/**
+ * test_session_manager_yaml_migration:
+ *
+ * Saves sessions via YAML, then loads them into a manager with a
+ * database set -- simulating the migration path in lc-app.c.
+ */
+static void
+test_session_manager_yaml_migration(void)
+{
+    g_autoptr(LcSessionManager) mgr_yaml = NULL;
+    g_autoptr(LcSessionManager) mgr_migrate = NULL;
+    g_autoptr(LcSessionManager) mgr_verify = NULL;
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *dir = NULL;
+    g_autofree gchar *db_path = NULL;
+    LcSqliteDatabase *sqlite_db;
+    LcSession *session;
+    gboolean ret;
+
+    dir = create_temp_dir();
+    db_path = g_build_filename(dir, "test.db", NULL);
+
+    /* Step 1: Save sessions via YAML */
+    mgr_yaml = create_test_manager(10);
+    lc_session_manager_set_persist_dir(mgr_yaml, dir);
+
+    session = lc_session_manager_get_or_create(mgr_yaml,
+        "matrix:!room:@alice");
+    lc_session_set_ai_session_id(session, "uuid-yaml-001");
+    lc_session_set_sender(session, "@alice:example.com");
+    lc_session_set_channel(session, "matrix");
+    lc_session_set_room(session, "!room:example.com");
+    lc_session_set_prompt_preview(session, "YAML migration test");
+    lc_session_set_created_at(session, 1740000000);
+
+    ret = lc_session_manager_save_sessions(mgr_yaml, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+
+    /* Step 2: Simulate the migration path:
+     *   - Load from YAML (no DB set)
+     *   - Set DB
+     *   - Save to DB */
+    sqlite_db = lc_sqlite_database_new();
+    ret = lc_database_open(LC_DATABASE(sqlite_db), db_path, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+
+    mgr_migrate = create_test_manager(10);
+    lc_session_manager_set_persist_dir(mgr_migrate, dir);
+
+    /* Load from YAML (no database set) */
+    ret = lc_session_manager_load_sessions(mgr_migrate, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+    g_assert_cmpuint(lc_session_manager_get_count(mgr_migrate), ==, 1);
+
+    /* Set database and save to migrate data */
+    lc_session_manager_set_database(mgr_migrate, LC_DATABASE(sqlite_db));
+    ret = lc_session_manager_save_sessions(mgr_migrate, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+
+    /* Step 3: Verify the data was migrated to DB */
+    mgr_verify = create_test_manager(10);
+    lc_session_manager_set_database(mgr_verify, LC_DATABASE(sqlite_db));
+
+    ret = lc_session_manager_load_sessions(mgr_verify, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+    g_assert_cmpuint(lc_session_manager_get_count(mgr_verify), ==, 1);
+
+    session = lc_session_manager_get(mgr_verify,
+        "matrix:!room:@alice");
+    g_assert_nonnull(session);
+    g_assert_cmpstr(lc_session_get_ai_session_id(session), ==,
+                    "uuid-yaml-001");
+    g_assert_cmpstr(lc_session_get_sender(session), ==,
+                    "@alice:example.com");
+    g_assert_cmpstr(lc_session_get_prompt_preview(session), ==,
+                    "YAML migration test");
+    g_assert_cmpint(lc_session_get_created_at(session), ==, 1740000000);
+
+    g_object_unref(sqlite_db);
+    {
+        g_autofree gchar *yaml_path = NULL;
+        yaml_path = g_build_filename(dir, "sessions.yaml", NULL);
+        g_unlink(yaml_path);
+    }
+    g_unlink(db_path);
+    g_rmdir(dir);
+}
+
+/* ========================================================================= */
 /* main                                                                      */
 /* ========================================================================= */
 
@@ -833,6 +1099,16 @@ main(int argc, char *argv[])
                     test_session_manager_format_empty);
     g_test_add_func("/session-manager/archive-twice",
                     test_session_manager_archive_twice);
+
+    /* SQLite-backed tests */
+    g_test_add_func("/session-manager/db-save-load",
+                    test_session_manager_db_save_load);
+    g_test_add_func("/session-manager/db-archive",
+                    test_session_manager_db_archive);
+    g_test_add_func("/session-manager/db-empty-load",
+                    test_session_manager_db_empty_load);
+    g_test_add_func("/session-manager/yaml-migration",
+                    test_session_manager_yaml_migration);
 
     return g_test_run();
 }

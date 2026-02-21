@@ -126,11 +126,12 @@ lc_tracked_message_get_received_at(const LcTrackedMessage *msg)
 
 struct _LcMessageTracker
 {
-    GObject    parent_instance;
+    GObject     parent_instance;
 
-    GPtrArray *messages;     /* array of LcTrackedMessage* */
-    gchar     *persist_dir;
-    guint      next_seq;     /* monotonic sequence for ID generation */
+    GPtrArray  *messages;     /* array of LcTrackedMessage* */
+    gchar      *persist_dir;
+    LcDatabase *database;     /* optional SQLite backend */
+    guint       next_seq;     /* monotonic sequence for ID generation */
 };
 
 G_DEFINE_FINAL_TYPE(LcMessageTracker, lc_message_tracker, G_TYPE_OBJECT)
@@ -144,6 +145,7 @@ lc_message_tracker_dispose(GObject *object)
         g_ptr_array_unref(self->messages);
         self->messages = NULL;
     }
+    g_clear_object(&self->database);
 
     G_OBJECT_CLASS(lc_message_tracker_parent_class)->dispose(object);
 }
@@ -275,9 +277,26 @@ lc_message_tracker_remove(
         msg = (LcTrackedMessage *)g_ptr_array_index(self->messages, i);
         if (g_strcmp0(msg->id, message_id) == 0) {
             g_info("Message completed: '%s'", message_id);
+
+            /* Remove from DB directly if available */
+            if (self->database != NULL &&
+                lc_database_is_open(self->database))
+            {
+                GError *error = NULL;
+                if (!lc_database_remove_message(self->database,
+                        message_id, &error))
+                {
+                    g_warning("Failed to remove message from DB: %s",
+                              error->message);
+                    g_error_free(error);
+                }
+            }
+
             g_ptr_array_remove_index(self->messages, i);
 
-            /* Auto-save */
+            /* Auto-save (YAML fallback) */
+            if (self->database == NULL ||
+                !lc_database_is_open(self->database))
             {
                 GError *error = NULL;
                 if (!lc_message_tracker_save(self, &error)) {
@@ -370,6 +389,80 @@ lc_message_tracker_format(LcMessageTracker *self)
 }
 
 /* ========================================================================= */
+/* Database backend                                                          */
+/* ========================================================================= */
+
+void
+lc_message_tracker_set_database(
+    LcMessageTracker *self,
+    LcDatabase       *db
+){
+    g_return_if_fail(LC_IS_MESSAGE_TRACKER(self));
+
+    g_clear_object(&self->database);
+    if (db != NULL)
+        self->database = g_object_ref(db);
+}
+
+static gboolean
+save_messages_to_db(LcMessageTracker *self, GError **error)
+{
+    guint i;
+
+    for (i = 0; i < self->messages->len; i++) {
+        LcTrackedMessage *msg;
+
+        msg = (LcTrackedMessage *)g_ptr_array_index(self->messages, i);
+        if (!lc_database_save_message(self->database,
+                msg->id, msg->session_key, msg->ai_session_id,
+                msg->channel, msg->room, msg->sender,
+                msg->body_preview, msg->received_at, error))
+            return FALSE;
+    }
+
+    if (!lc_database_save_next_seq(self->database, self->next_seq, error))
+        return FALSE;
+
+    return TRUE;
+}
+
+static gboolean
+load_messages_from_db(LcMessageTracker *self, GError **error)
+{
+    GPtrArray *rows;
+    guint      i;
+
+    rows = lc_database_load_messages(self->database, error);
+    if (rows == NULL)
+        return FALSE;
+
+    for (i = 0; i < rows->len; i++) {
+        LcDbMessage *row;
+
+        row = (LcDbMessage *)g_ptr_array_index(rows, i);
+        g_ptr_array_add(self->messages,
+            lc_tracked_message_new(
+                row->id, row->session_key, row->ai_session_id,
+                row->channel, row->room, row->sender,
+                row->body_preview, row->received_at));
+    }
+
+    g_info("Loaded %u in-flight message(s) from database", rows->len);
+    g_ptr_array_unref(rows);
+
+    /* Restore sequence counter */
+    {
+        guint restored;
+
+        restored = lc_database_load_next_seq(self->database);
+        if (restored > self->next_seq)
+            self->next_seq = restored;
+    }
+
+    return TRUE;
+}
+
+/* ========================================================================= */
 /* Persistence                                                               */
 /* ========================================================================= */
 
@@ -389,6 +482,11 @@ lc_message_tracker_save(
 
     g_return_val_if_fail(LC_IS_MESSAGE_TRACKER(self), FALSE);
 
+    /* Database path: use SQLite when available */
+    if (self->database != NULL && lc_database_is_open(self->database))
+        return save_messages_to_db(self, error);
+
+    /* YAML fallback */
     if (self->persist_dir == NULL) {
         g_set_error_literal(error, LC_ERROR, LC_ERROR_CONFIG_INVALID,
                             "No persist_dir configured");
@@ -475,6 +573,11 @@ lc_message_tracker_load(
 
     g_return_val_if_fail(LC_IS_MESSAGE_TRACKER(self), FALSE);
 
+    /* Database path: use SQLite when available */
+    if (self->database != NULL && lc_database_is_open(self->database))
+        return load_messages_from_db(self, error);
+
+    /* YAML fallback */
     if (self->persist_dir == NULL)
         return TRUE;
 

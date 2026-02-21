@@ -52,6 +52,16 @@
 #include "interfaces/lc-command-handler.h"
 #include "interfaces/lc-health-monitor.h"
 
+#include "db/lc-database.h"
+#include "db/lc-sqlite-database.h"
+
+#include "audit/lc-audit-log.h"
+
+#include "skill/lc-skill.h"
+#include "skill/lc-skill-manager.h"
+
+#include "dashboard/lc-dashboard.h"
+
 #include "plugin/lc-plugin.h"
 #include "plugin/lc-plugin-manager.h"
 

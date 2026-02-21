@@ -66,6 +66,7 @@ lc_cron_payload_kind_get_type(void)
         static const GEnumValue values[] = {
             { LC_CRON_PAYLOAD_SHELL_COMMAND, "LC_CRON_PAYLOAD_SHELL_COMMAND", "shell-command" },
             { LC_CRON_PAYLOAD_AI_PROMPT, "LC_CRON_PAYLOAD_AI_PROMPT", "ai-prompt" },
+            { LC_CRON_PAYLOAD_REPORT, "LC_CRON_PAYLOAD_REPORT", "report" },
             { 0, NULL, NULL }
         };
         GType g_define_type_id = g_enum_register_static("LcCronPayloadKind", values);

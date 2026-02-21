@@ -75,6 +75,8 @@ struct _LcSessionManager
     gchar       *workspace;
     gchar       *persist_dir;
     LcHooks     *hooks;
+    GStrv        model_chain;      /* fallback model chain (deep copy) */
+    LcDatabase  *database;         /* optional SQLite backend */
     guint        reap_timer_id;
 };
 
@@ -117,6 +119,7 @@ lc_session_manager_dispose(GObject *object)
         g_ptr_array_unref(self->session_archive);
         self->session_archive = NULL;
     }
+    g_clear_object(&self->database);
 
     G_OBJECT_CLASS(lc_session_manager_parent_class)->dispose(object);
 }
@@ -131,6 +134,7 @@ lc_session_manager_finalize(GObject *object)
     g_free(self->workspace);
     g_free(self->persist_dir);
     lc_hooks_free(self->hooks);
+    g_strfreev(self->model_chain);
 
     G_OBJECT_CLASS(lc_session_manager_parent_class)->finalize(object);
 }
@@ -260,6 +264,10 @@ lc_session_manager_get_or_create(
     /* Pass lifecycle hooks to the session */
     if (self->hooks != NULL)
         lc_session_set_hooks(session, self->hooks);
+
+    /* Pass model fallback chain to the session */
+    if (self->model_chain != NULL)
+        lc_session_set_model_chain(session, self->model_chain);
 
     g_hash_table_insert(self->sessions,
                         g_strdup(session_key),
@@ -432,15 +440,159 @@ lc_session_manager_set_hooks(
 }
 
 /**
+ * lc_session_manager_set_model_chain:
+ * @self: an #LcSessionManager
+ * @models: (nullable): fallback model chain, or %NULL
+ *
+ * Sets the model fallback chain. Deep-copied.
+ */
+void
+lc_session_manager_set_model_chain(
+    LcSessionManager *self,
+    const GStrv       models
+){
+    g_return_if_fail(LC_IS_SESSION_MANAGER(self));
+
+    g_strfreev(self->model_chain);
+    self->model_chain = (models != NULL) ? g_strdupv(models) : NULL;
+}
+
+/**
+ * lc_session_manager_set_database:
+ * @self: an #LcSessionManager
+ * @db: (nullable): an #LcDatabase for persistence, or %NULL
+ *
+ * Sets the database backend. When set, save/load use the DB
+ * instead of YAML.
+ */
+void
+lc_session_manager_set_database(
+    LcSessionManager *self,
+    LcDatabase       *db
+){
+    g_return_if_fail(LC_IS_SESSION_MANAGER(self));
+
+    g_clear_object(&self->database);
+    if (db != NULL)
+        self->database = g_object_ref(db);
+}
+
+/* ========================================================================= */
+/* Database-backed persistence                                               */
+/* ========================================================================= */
+
+static gboolean
+save_sessions_to_db(LcSessionManager *self, GError **error)
+{
+    GHashTableIter iter;
+    gpointer       key;
+    gpointer       value;
+    guint          ai;
+
+    g_hash_table_iter_init(&iter, self->sessions);
+    while (g_hash_table_iter_next(&iter, &key, &value)) {
+        LcSession   *session = LC_SESSION(value);
+        const gchar *sid;
+
+        sid = lc_session_get_ai_session_id(session);
+        if (sid == NULL || sid[0] == '\0')
+            continue;
+
+        if (!lc_database_save_session(self->database,
+                (const gchar *)key, sid,
+                lc_session_get_sender(session),
+                lc_session_get_channel(session),
+                lc_session_get_room(session),
+                lc_session_get_prompt_preview(session),
+                lc_session_get_created_at(session),
+                error))
+            return FALSE;
+    }
+
+    for (ai = 0; ai < self->session_archive->len; ai++) {
+        LcArchivedSession *a;
+
+        a = (LcArchivedSession *)g_ptr_array_index(
+            self->session_archive, ai);
+
+        if (!lc_database_save_archived_session(self->database,
+                a->key, a->ai_session_id, a->prompt_preview,
+                a->created_at, a->closed_at, error))
+            return FALSE;
+    }
+
+    return TRUE;
+}
+
+static gboolean
+load_sessions_from_db(LcSessionManager *self, GError **error)
+{
+    GPtrArray *rows;
+    guint      i;
+
+    rows = lc_database_load_sessions(self->database, error);
+    if (rows == NULL)
+        return FALSE;
+
+    for (i = 0; i < rows->len; i++) {
+        LcDbSession *row;
+        LcSession   *session;
+
+        row = (LcDbSession *)g_ptr_array_index(rows, i);
+        session = lc_session_manager_get_or_create(self, row->session_key);
+        if (session == NULL)
+            continue;
+
+        if (row->ai_session_id != NULL && row->ai_session_id[0] != '\0')
+            lc_session_set_ai_session_id(session, row->ai_session_id);
+        if (row->sender != NULL && row->sender[0] != '\0')
+            lc_session_set_sender(session, row->sender);
+        if (row->channel != NULL && row->channel[0] != '\0')
+            lc_session_set_channel(session, row->channel);
+        if (row->room != NULL && row->room[0] != '\0')
+            lc_session_set_room(session, row->room);
+        if (row->prompt_preview != NULL && row->prompt_preview[0] != '\0')
+            lc_session_set_prompt_preview(session, row->prompt_preview);
+        if (row->created_at > 0)
+            lc_session_set_created_at(session, row->created_at);
+    }
+
+    g_info("Restored %u session(s) from database", rows->len);
+    g_ptr_array_unref(rows);
+
+    /* Load archived sessions */
+    {
+        GPtrArray *archived;
+
+        archived = lc_database_load_archived_sessions(self->database, error);
+        if (archived == NULL)
+            return FALSE;
+
+        for (i = 0; i < archived->len; i++) {
+            LcDbArchivedSession *a;
+
+            a = (LcDbArchivedSession *)g_ptr_array_index(archived, i);
+            g_ptr_array_add(self->session_archive,
+                lc_archived_session_new(
+                    a->key, a->ai_session_id, a->prompt_preview,
+                    a->created_at, a->closed_at));
+        }
+
+        g_info("Restored %u archived session(s) from database",
+               archived->len);
+        g_ptr_array_unref(archived);
+    }
+
+    return TRUE;
+}
+
+/**
  * lc_session_manager_save_sessions:
  * @self: an #LcSessionManager
  * @error: (nullable): return location for a #GError
  *
- * Saves active sessions and the session archive as a YAML file in
- * the persist_dir. Active sessions include conversation metadata
- * (sender, channel, room, prompt preview, creation time). The
- * session archive stores previously closed sessions that can be
- * restored via !switch_session.
+ * Saves active sessions and the session archive. When a database
+ * is configured, uses it; otherwise falls back to YAML.
  *
  * Returns: %TRUE on success
  */
@@ -462,6 +614,11 @@ lc_session_manager_save_sessions(
 
     g_return_val_if_fail(LC_IS_SESSION_MANAGER(self), FALSE);
 
+    /* Database path: use SQLite when available */
+    if (self->database != NULL && lc_database_is_open(self->database))
+        return save_sessions_to_db(self, error);
+
+    /* YAML fallback */
     if (self->persist_dir == NULL) {
         g_set_error_literal(error, LC_ERROR, LC_ERROR_CONFIG_INVALID,
                             "No persist_dir configured");
@@ -609,6 +766,11 @@ lc_session_manager_load_sessions(
 
     g_return_val_if_fail(LC_IS_SESSION_MANAGER(self), FALSE);
 
+    /* Database path: use SQLite when available */
+    if (self->database != NULL && lc_database_is_open(self->database))
+        return load_sessions_from_db(self, error);
+
+    /* YAML fallback */
     if (self->persist_dir == NULL)
         return TRUE;  /* no persistence configured, nothing to load */
 

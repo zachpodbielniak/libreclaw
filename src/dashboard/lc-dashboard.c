@@ -1,0 +1,1378 @@
+/*
+ * lc-dashboard.c - Embedded web dashboard for monitoring and chat
+ *
+ * Copyright (C) 2026
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ *
+ * This file is part of libreclaw.
+ */
+
+#include "libreclaw.h"
+#include "lc-dashboard-html.h"
+
+#include <libsoup/soup.h>
+#include <json-glib/json-glib.h>
+#include <string.h>
+
+/* ------------------------------------------------------------------ */
+/* Private instance structure                                          */
+/* ------------------------------------------------------------------ */
+
+struct _LcDashboard {
+    GObject           parent_instance;
+    SoupServer       *server;
+    LcDatabase       *database;         /* borrowed */
+    LcSessionManager *session_manager;  /* borrowed */
+    LcAuditLog       *audit_log;        /* borrowed */
+    LcConfig         *config;           /* borrowed */
+    gchar            *workspace;        /* owned */
+    gchar            *active_session_key; /* owned */
+    gint64            start_time;
+    gboolean          running;
+};
+
+G_DEFINE_FINAL_TYPE(LcDashboard, lc_dashboard, G_TYPE_OBJECT)
+
+/* ------------------------------------------------------------------ */
+/* Async callback context structs                                      */
+/* ------------------------------------------------------------------ */
+
+typedef struct {
+    LcDashboard       *dashboard;  /* borrowed */
+    SoupServerMessage  *msg;       /* borrowed, held by pause */
+    gchar              *session_key; /* owned */
+} DashboardChatData;
+
+typedef struct {
+    LcDashboard       *dashboard;  /* borrowed */
+    SoupServerMessage  *msg;       /* borrowed, held by pause */
+    gchar              *cmd_name;  /* owned */
+} DashboardCommandData;
+
+/* ------------------------------------------------------------------ */
+/* JSON helpers                                                        */
+/* ------------------------------------------------------------------ */
+
+static gchar *
+json_node_to_string(JsonNode *node)
+{
+    JsonGenerator *gen;
+    gchar         *str;
+
+    gen = json_generator_new();
+    json_generator_set_root(gen, node);
+    str = json_generator_to_data(gen, NULL);
+    g_object_unref(gen);
+
+    return str;
+}
+
+static void
+send_json_response(SoupServerMessage *msg,
+                   guint              status_code,
+                   const gchar       *json_str)
+{
+    soup_server_message_set_status(msg, status_code, NULL);
+    soup_server_message_set_response(msg,
+        "application/json",
+        SOUP_MEMORY_COPY,
+        json_str, strlen(json_str));
+}
+
+static void
+send_json_error(SoupServerMessage *msg,
+                guint              status_code,
+                const gchar       *message)
+{
+    JsonBuilder *b;
+    JsonNode    *root;
+    g_autofree gchar *json_str = NULL;
+
+    b = json_builder_new();
+    json_builder_begin_object(b);
+    json_builder_set_member_name(b, "error");
+    json_builder_add_string_value(b, message);
+    json_builder_end_object(b);
+
+    root = json_builder_get_root(b);
+    json_str = json_node_to_string(root);
+    json_node_unref(root);
+    g_object_unref(b);
+
+    send_json_response(msg, status_code, json_str);
+}
+
+/* Parse JSON request body. Caller must unref the returned parser. */
+static JsonParser *
+parse_request_body(SoupServerMessage *msg)
+{
+    SoupMessageBody *body;
+    g_autoptr(GBytes) body_bytes = NULL;
+    const char *data;
+    gsize       len;
+    JsonParser *parser;
+
+    body = soup_server_message_get_request_body(msg);
+    if (body == NULL)
+        return NULL;
+
+    body_bytes = soup_message_body_flatten(body);
+    if (body_bytes == NULL)
+        return NULL;
+
+    data = g_bytes_get_data(body_bytes, &len);
+    if (data == NULL || len == 0)
+        return NULL;
+
+    parser = json_parser_new();
+    if (!json_parser_load_from_data(parser, data, (gssize)len, NULL)) {
+        g_object_unref(parser);
+        return NULL;
+    }
+
+    return parser;
+}
+
+/* ------------------------------------------------------------------ */
+/* Conversation history from JSONL files                               */
+/* ------------------------------------------------------------------ */
+
+static gchar *
+load_conversation_history(const gchar *workspace,
+                          const gchar *ai_session_id)
+{
+    g_autofree gchar *encoded_ws = NULL;
+    g_autofree gchar *projects_dir = NULL;
+    g_autofree gchar *jsonl_path = NULL;
+    g_autofree gchar *jsonl_name = NULL;
+    g_autofree gchar *contents = NULL;
+    gchar **lines;
+    JsonBuilder *b;
+    JsonNode *root;
+    gchar *result;
+    guint i;
+
+    if (workspace == NULL || ai_session_id == NULL ||
+        ai_session_id[0] == '\0')
+    {
+        return g_strdup("[]");
+    }
+
+    /* Encode workspace path: /var/home/zach/foo -> -var-home-zach-foo */
+    {
+        GString *enc;
+        const gchar *p;
+
+        enc = g_string_new(NULL);
+        for (p = workspace; *p != '\0'; p++) {
+            if (*p == '/')
+                g_string_append_c(enc, '-');
+            else
+                g_string_append_c(enc, *p);
+        }
+        encoded_ws = g_string_free(enc, FALSE);
+    }
+
+    projects_dir = g_build_filename(g_get_home_dir(),
+                                     ".claude", "projects",
+                                     encoded_ws, NULL);
+    jsonl_name = g_strdup_printf("%s.jsonl", ai_session_id);
+    jsonl_path = g_build_filename(projects_dir, jsonl_name, NULL);
+
+    if (!g_file_get_contents(jsonl_path, &contents, NULL, NULL))
+        return g_strdup("[]");
+
+    b = json_builder_new();
+    json_builder_begin_array(b);
+
+    lines = g_strsplit(contents, "\n", -1);
+    for (i = 0; lines[i] != NULL; i++) {
+        JsonParser  *lp;
+        JsonObject  *obj;
+        const gchar *type_str;
+        JsonObject  *msg_obj;
+        JsonNode    *content_node;
+
+        if (lines[i][0] == '\0')
+            continue;
+
+        lp = json_parser_new();
+        if (!json_parser_load_from_data(lp, lines[i],
+                                         (gssize)strlen(lines[i]),
+                                         NULL))
+        {
+            g_object_unref(lp);
+            continue;
+        }
+
+        obj = json_node_get_object(json_parser_get_root(lp));
+        if (obj == NULL) {
+            g_object_unref(lp);
+            continue;
+        }
+
+        type_str = json_object_get_string_member_with_default(
+            obj, "type", "");
+
+        if (g_strcmp0(type_str, "user") != 0 &&
+            g_strcmp0(type_str, "assistant") != 0)
+        {
+            g_object_unref(lp);
+            continue;
+        }
+
+        if (!json_object_has_member(obj, "message")) {
+            g_object_unref(lp);
+            continue;
+        }
+
+        msg_obj = json_object_get_object_member(obj, "message");
+        if (msg_obj == NULL) {
+            g_object_unref(lp);
+            continue;
+        }
+
+        content_node = json_object_get_member(msg_obj, "content");
+        if (content_node == NULL) {
+            g_object_unref(lp);
+            continue;
+        }
+
+        /* User message: content is a string (skip tool_result arrays) */
+        if (g_strcmp0(type_str, "user") == 0) {
+            if (JSON_NODE_HOLDS_VALUE(content_node)) {
+                const gchar *text;
+
+                text = json_node_get_string(content_node);
+                if (text != NULL && text[0] != '\0') {
+                    json_builder_begin_object(b);
+                    json_builder_set_member_name(b, "role");
+                    json_builder_add_string_value(b, "user");
+                    json_builder_set_member_name(b, "content");
+                    json_builder_add_string_value(b, text);
+                    json_builder_end_object(b);
+                }
+            }
+        }
+
+        /* Assistant message: content is an array of blocks */
+        if (g_strcmp0(type_str, "assistant") == 0) {
+            if (JSON_NODE_HOLDS_ARRAY(content_node)) {
+                JsonArray *blocks;
+                GString   *text_buf;
+                guint      bi;
+
+                blocks = json_node_get_array(content_node);
+                text_buf = g_string_new(NULL);
+
+                for (bi = 0; bi < json_array_get_length(blocks); bi++) {
+                    JsonObject  *block;
+                    const gchar *btype;
+
+                    block = json_array_get_object_element(blocks, bi);
+                    if (block == NULL)
+                        continue;
+
+                    btype = json_object_get_string_member_with_default(
+                        block, "type", "");
+                    if (g_strcmp0(btype, "text") == 0) {
+                        const gchar *t;
+
+                        t = json_object_get_string_member_with_default(
+                            block, "text", "");
+                        if (t[0] != '\0') {
+                            if (text_buf->len > 0)
+                                g_string_append_c(text_buf, '\n');
+                            g_string_append(text_buf, t);
+                        }
+                    }
+                }
+
+                if (text_buf->len > 0) {
+                    json_builder_begin_object(b);
+                    json_builder_set_member_name(b, "role");
+                    json_builder_add_string_value(b, "assistant");
+                    json_builder_set_member_name(b, "content");
+                    json_builder_add_string_value(b, text_buf->str);
+                    json_builder_end_object(b);
+                }
+
+                g_string_free(text_buf, TRUE);
+            }
+        }
+
+        g_object_unref(lp);
+    }
+    g_strfreev(lines);
+
+    json_builder_end_array(b);
+    root = json_builder_get_root(b);
+    result = json_node_to_string(root);
+    json_node_unref(root);
+    g_object_unref(b);
+
+    return result;
+}
+
+/* ------------------------------------------------------------------ */
+/* Route handlers: existing monitoring endpoints                       */
+/* ------------------------------------------------------------------ */
+
+static void
+handle_root(
+    SoupServer        *server,
+    SoupServerMessage *msg,
+    const char        *path,
+    GHashTable        *query,
+    gpointer           user_data
+){
+    (void)server;
+    (void)path;
+    (void)query;
+    (void)user_data;
+
+    soup_server_message_set_status(msg, 200, NULL);
+    soup_server_message_set_response(msg,
+        "text/html; charset=utf-8",
+        SOUP_MEMORY_STATIC,
+        DASHBOARD_HTML,
+        sizeof(DASHBOARD_HTML) - 1);
+}
+
+static void
+handle_api_stats(
+    SoupServer        *server,
+    SoupServerMessage *msg,
+    const char        *path,
+    GHashTable        *query,
+    gpointer           user_data
+){
+    LcDashboard *self = LC_DASHBOARD(user_data);
+    JsonBuilder *b;
+    JsonNode    *root;
+    g_autofree gchar *json_str = NULL;
+    gint64       now;
+    guint        active_sessions = 0;
+    gint64       total_messages  = 0;
+    guint        pending_messages = 0;
+    gint64       audit_entries   = 0;
+
+    (void)server;
+    (void)path;
+    (void)query;
+
+    now = g_get_real_time() / G_USEC_PER_SEC;
+
+    if (self->session_manager != NULL)
+        active_sessions = lc_session_manager_get_count(
+            self->session_manager);
+
+    if (self->database != NULL) {
+        {
+            GPtrArray *msgs;
+            msgs = lc_database_load_messages(self->database, NULL);
+            if (msgs != NULL) {
+                total_messages = (gint64)msgs->len;
+                g_ptr_array_unref(msgs);
+            }
+        }
+
+        {
+            GPtrArray *entries;
+            entries = lc_database_query_audit(self->database,
+                                              NULL, NULL, NULL, 0, 0, NULL);
+            if (entries != NULL) {
+                audit_entries = (gint64)entries->len;
+                g_ptr_array_unref(entries);
+            }
+        }
+    }
+
+    b = json_builder_new();
+    json_builder_begin_object(b);
+
+    json_builder_set_member_name(b, "active_sessions");
+    json_builder_add_int_value(b, (gint64)active_sessions);
+
+    json_builder_set_member_name(b, "total_messages");
+    json_builder_add_int_value(b, total_messages);
+
+    json_builder_set_member_name(b, "pending_messages");
+    json_builder_add_int_value(b, (gint64)pending_messages);
+
+    json_builder_set_member_name(b, "audit_entries");
+    json_builder_add_int_value(b, audit_entries);
+
+    json_builder_set_member_name(b, "uptime_seconds");
+    json_builder_add_int_value(b, now - self->start_time);
+
+    json_builder_end_object(b);
+
+    root = json_builder_get_root(b);
+    json_str = json_node_to_string(root);
+    json_node_unref(root);
+    g_object_unref(b);
+
+    send_json_response(msg, 200, json_str);
+}
+
+static void
+handle_api_sessions(
+    SoupServer        *server,
+    SoupServerMessage *msg,
+    const char        *path,
+    GHashTable        *query,
+    gpointer           user_data
+){
+    LcDashboard *self = LC_DASHBOARD(user_data);
+    JsonBuilder *b;
+    JsonNode    *root;
+    g_autofree gchar *json_str = NULL;
+
+    (void)server;
+    (void)path;
+    (void)query;
+
+    b = json_builder_new();
+    json_builder_begin_array(b);
+
+    if (self->database != NULL) {
+        GPtrArray *sessions;
+
+        sessions = lc_database_load_sessions(self->database, NULL);
+        if (sessions != NULL) {
+            guint i;
+
+            for (i = 0; i < sessions->len; i++) {
+                LcDbSession *s;
+
+                s = (LcDbSession *)g_ptr_array_index(sessions, i);
+
+                json_builder_begin_object(b);
+
+                json_builder_set_member_name(b, "key");
+                json_builder_add_string_value(b,
+                    s->session_key ? s->session_key : "");
+
+                json_builder_set_member_name(b, "sender");
+                json_builder_add_string_value(b,
+                    s->sender ? s->sender : "");
+
+                json_builder_set_member_name(b, "channel");
+                json_builder_add_string_value(b,
+                    s->channel ? s->channel : "");
+
+                json_builder_set_member_name(b, "room");
+                json_builder_add_string_value(b,
+                    s->room ? s->room : "");
+
+                json_builder_set_member_name(b, "status");
+                json_builder_add_string_value(b, "active");
+
+                json_builder_set_member_name(b, "created_at");
+                json_builder_add_int_value(b, s->created_at);
+
+                json_builder_end_object(b);
+            }
+
+            g_ptr_array_unref(sessions);
+        }
+    }
+
+    json_builder_end_array(b);
+
+    root = json_builder_get_root(b);
+    json_str = json_node_to_string(root);
+    json_node_unref(root);
+    g_object_unref(b);
+
+    send_json_response(msg, 200, json_str);
+}
+
+static void
+handle_api_audit(
+    SoupServer        *server,
+    SoupServerMessage *msg,
+    const char        *path,
+    GHashTable        *query,
+    gpointer           user_data
+){
+    LcDashboard *self = LC_DASHBOARD(user_data);
+    JsonBuilder *b;
+    JsonNode    *root;
+    g_autofree gchar *json_str = NULL;
+    gint         limit = 25;
+    const gchar *action_filter = NULL;
+
+    (void)server;
+    (void)path;
+
+    if (query != NULL) {
+        const gchar *limit_str;
+        const gchar *action_str;
+
+        limit_str = (const gchar *)g_hash_table_lookup(query, "limit");
+        if (limit_str != NULL) {
+            gint64 v = g_ascii_strtoll(limit_str, NULL, 10);
+            if (v > 0 && v <= 1000)
+                limit = (gint)v;
+        }
+
+        action_str = (const gchar *)g_hash_table_lookup(query, "action");
+        if (action_str != NULL && action_str[0] != '\0')
+            action_filter = action_str;
+    }
+
+    b = json_builder_new();
+    json_builder_begin_array(b);
+
+    if (self->database != NULL) {
+        GPtrArray *entries;
+
+        entries = lc_database_query_audit(self->database,
+                                          action_filter,
+                                          NULL, NULL,
+                                          0, limit, NULL);
+        if (entries != NULL) {
+            guint i;
+
+            for (i = 0; i < entries->len; i++) {
+                LcDbAuditEntry *e;
+
+                e = (LcDbAuditEntry *)g_ptr_array_index(entries, i);
+
+                json_builder_begin_object(b);
+
+                json_builder_set_member_name(b, "timestamp");
+                json_builder_add_int_value(b, e->timestamp);
+
+                json_builder_set_member_name(b, "action");
+                json_builder_add_string_value(b,
+                    e->action ? e->action : "");
+
+                json_builder_set_member_name(b, "channel");
+                json_builder_add_string_value(b,
+                    e->channel ? e->channel : "");
+
+                json_builder_set_member_name(b, "sender");
+                json_builder_add_string_value(b,
+                    e->sender ? e->sender : "");
+
+                json_builder_set_member_name(b, "details");
+                json_builder_add_string_value(b,
+                    e->detail ? e->detail : "");
+
+                json_builder_end_object(b);
+            }
+
+            g_ptr_array_unref(entries);
+        }
+    }
+
+    json_builder_end_array(b);
+
+    root = json_builder_get_root(b);
+    json_str = json_node_to_string(root);
+    json_node_unref(root);
+    g_object_unref(b);
+
+    send_json_response(msg, 200, json_str);
+}
+
+/* ------------------------------------------------------------------ */
+/* Route handlers: chat endpoints                                      */
+/* ------------------------------------------------------------------ */
+
+static void
+on_dashboard_chat_finish(GObject      *source,
+                         GAsyncResult *result,
+                         gpointer      user_data)
+{
+    DashboardChatData          *data    = (DashboardChatData *)user_data;
+    LcSession                  *session = LC_SESSION(source);
+    LcOutboundMessage          *outbound = NULL;
+    GError                     *error = NULL;
+    JsonBuilder                *b;
+    JsonNode                   *root;
+    g_autofree gchar           *json_str = NULL;
+
+    outbound = lc_session_process_message_finish(session, result, &error);
+
+    b = json_builder_new();
+    json_builder_begin_object(b);
+
+    if (outbound != NULL) {
+        const gchar *body;
+        const gchar *html;
+
+        body = lc_outbound_message_get_body(outbound);
+        html = lc_outbound_message_get_html_body(outbound);
+
+        json_builder_set_member_name(b, "response");
+        json_builder_add_string_value(b, body ? body : "");
+
+        json_builder_set_member_name(b, "html");
+        json_builder_add_string_value(b, html ? html : "");
+
+        json_builder_set_member_name(b, "session_key");
+        json_builder_add_string_value(b,
+            data->session_key ? data->session_key : "");
+
+        lc_outbound_message_free(outbound);
+    } else {
+        json_builder_set_member_name(b, "error");
+        json_builder_add_string_value(b,
+            error ? error->message : "Unknown error");
+        g_clear_error(&error);
+    }
+
+    json_builder_end_object(b);
+    root = json_builder_get_root(b);
+    json_str = json_node_to_string(root);
+    json_node_unref(root);
+    g_object_unref(b);
+
+    send_json_response(data->msg, 200, json_str);
+    soup_server_message_unpause(data->msg);
+
+    g_free(data->session_key);
+    g_slice_free(DashboardChatData, data);
+}
+
+static void
+handle_api_chat_send(
+    SoupServer        *server,
+    SoupServerMessage *msg,
+    const char        *path,
+    GHashTable        *query,
+    gpointer           user_data
+){
+    LcDashboard      *self = LC_DASHBOARD(user_data);
+    g_autoptr(JsonParser) parser = NULL;
+    JsonObject        *body_obj;
+    const gchar       *message_text;
+    const gchar       *session_key;
+    LcSession         *session;
+    LcInboundMessage  *inbound;
+    DashboardChatData *data;
+
+    (void)server;
+    (void)path;
+    (void)query;
+
+    if (self->session_manager == NULL) {
+        send_json_error(msg, 503, "Session manager not available");
+        return;
+    }
+
+    parser = parse_request_body(msg);
+    if (parser == NULL) {
+        send_json_error(msg, 400, "Invalid JSON body");
+        return;
+    }
+
+    body_obj = json_node_get_object(json_parser_get_root(parser));
+    message_text = json_object_get_string_member_with_default(
+        body_obj, "message", NULL);
+    if (message_text == NULL || message_text[0] == '\0') {
+        send_json_error(msg, 400, "Missing 'message' field");
+        return;
+    }
+
+    session_key = json_object_get_string_member_with_default(
+        body_obj, "session_key", NULL);
+    if (session_key == NULL || session_key[0] == '\0')
+        session_key = self->active_session_key;
+
+    session = lc_session_manager_get_or_create(
+        self->session_manager, session_key);
+    if (session == NULL) {
+        send_json_error(msg, 503, "Session limit reached");
+        return;
+    }
+
+    inbound = lc_inbound_message_new(
+        "dashboard", "dashboard-user", "Dashboard User",
+        "dashboard", NULL, message_text, 0);
+
+    /* Pause HTTP response until AI finishes */
+    soup_server_message_pause(msg);
+
+    data = g_slice_new0(DashboardChatData);
+    data->dashboard   = self;
+    data->msg         = msg;
+    data->session_key = g_strdup(session_key);
+
+    lc_session_process_message_async(session, inbound, NULL,
+                                     on_dashboard_chat_finish, data);
+    lc_inbound_message_free(inbound);
+}
+
+static void
+handle_api_chat_history(
+    SoupServer        *server,
+    SoupServerMessage *msg,
+    const char        *path,
+    GHashTable        *query,
+    gpointer           user_data
+){
+    LcDashboard *self = LC_DASHBOARD(user_data);
+    const gchar *session_key = NULL;
+    const gchar *ai_session_id = NULL;
+    g_autofree gchar *history = NULL;
+
+    (void)server;
+    (void)path;
+
+    if (query != NULL)
+        session_key = (const gchar *)g_hash_table_lookup(
+            query, "session_key");
+    if (session_key == NULL || session_key[0] == '\0')
+        session_key = self->active_session_key;
+
+    /* Look up ai_session_id from session manager */
+    if (self->session_manager != NULL) {
+        LcSession *session;
+
+        session = lc_session_manager_get(
+            self->session_manager, session_key);
+        if (session != NULL)
+            ai_session_id = lc_session_get_ai_session_id(session);
+    }
+
+    /* Also try database if session manager didn't have it */
+    if (ai_session_id == NULL && self->database != NULL) {
+        GPtrArray *sessions;
+
+        sessions = lc_database_load_sessions(self->database, NULL);
+        if (sessions != NULL) {
+            guint i;
+
+            for (i = 0; i < sessions->len; i++) {
+                LcDbSession *s;
+
+                s = (LcDbSession *)g_ptr_array_index(sessions, i);
+                if (g_strcmp0(s->session_key, session_key) == 0) {
+                    ai_session_id = s->ai_session_id;
+                    break;
+                }
+            }
+
+            /* ai_session_id is borrowed from the GPtrArray, so we
+             * must call load_conversation_history before unreffing.
+             * We pass it directly since the function copies what
+             * it needs. */
+            history = load_conversation_history(
+                self->workspace, ai_session_id);
+            g_ptr_array_unref(sessions);
+
+            send_json_response(msg, 200, history);
+            return;
+        }
+    }
+
+    history = load_conversation_history(self->workspace, ai_session_id);
+    send_json_response(msg, 200, history);
+}
+
+static void
+handle_api_chat_sessions(
+    SoupServer        *server,
+    SoupServerMessage *msg,
+    const char        *path,
+    GHashTable        *query,
+    gpointer           user_data
+){
+    LcDashboard *self = LC_DASHBOARD(user_data);
+    JsonBuilder *b;
+    JsonNode    *root;
+    g_autofree gchar *json_str = NULL;
+
+    (void)server;
+    (void)path;
+    (void)query;
+
+    b = json_builder_new();
+    json_builder_begin_array(b);
+
+    if (self->database != NULL) {
+        GPtrArray *sessions;
+
+        sessions = lc_database_load_sessions(self->database, NULL);
+        if (sessions != NULL) {
+            guint i;
+
+            for (i = 0; i < sessions->len; i++) {
+                LcDbSession *s;
+
+                s = (LcDbSession *)g_ptr_array_index(sessions, i);
+
+                json_builder_begin_object(b);
+
+                json_builder_set_member_name(b, "key");
+                json_builder_add_string_value(b,
+                    s->session_key ? s->session_key : "");
+
+                json_builder_set_member_name(b, "ai_session_id");
+                json_builder_add_string_value(b,
+                    s->ai_session_id ? s->ai_session_id : "");
+
+                json_builder_set_member_name(b, "sender");
+                json_builder_add_string_value(b,
+                    s->sender ? s->sender : "");
+
+                json_builder_set_member_name(b, "channel");
+                json_builder_add_string_value(b,
+                    s->channel ? s->channel : "");
+
+                json_builder_set_member_name(b, "room");
+                json_builder_add_string_value(b,
+                    s->room ? s->room : "");
+
+                json_builder_set_member_name(b, "prompt_preview");
+                json_builder_add_string_value(b,
+                    s->prompt_preview ? s->prompt_preview : "");
+
+                json_builder_set_member_name(b, "created_at");
+                json_builder_add_int_value(b, s->created_at);
+
+                json_builder_set_member_name(b, "status");
+                json_builder_add_string_value(b, "active");
+
+                json_builder_end_object(b);
+            }
+
+            g_ptr_array_unref(sessions);
+        }
+    }
+
+    /* Also include active_session_key info */
+    json_builder_end_array(b);
+
+    root = json_builder_get_root(b);
+    json_str = json_node_to_string(root);
+    json_node_unref(root);
+    g_object_unref(b);
+
+    send_json_response(msg, 200, json_str);
+}
+
+static void
+handle_api_chat_switch(
+    SoupServer        *server,
+    SoupServerMessage *msg,
+    const char        *path,
+    GHashTable        *query,
+    gpointer           user_data
+){
+    LcDashboard       *self = LC_DASHBOARD(user_data);
+    g_autoptr(JsonParser) parser = NULL;
+    JsonObject        *body_obj;
+    const gchar       *new_key;
+    JsonBuilder       *b;
+    JsonNode          *root;
+    g_autofree gchar  *json_str = NULL;
+
+    (void)server;
+    (void)path;
+    (void)query;
+
+    parser = parse_request_body(msg);
+    if (parser == NULL) {
+        send_json_error(msg, 400, "Invalid JSON body");
+        return;
+    }
+
+    body_obj = json_node_get_object(json_parser_get_root(parser));
+    new_key = json_object_get_string_member_with_default(
+        body_obj, "session_key", NULL);
+    if (new_key == NULL || new_key[0] == '\0') {
+        send_json_error(msg, 400, "Missing 'session_key' field");
+        return;
+    }
+
+    g_free(self->active_session_key);
+    self->active_session_key = g_strdup(new_key);
+
+    b = json_builder_new();
+    json_builder_begin_object(b);
+    json_builder_set_member_name(b, "ok");
+    json_builder_add_boolean_value(b, TRUE);
+    json_builder_set_member_name(b, "session_key");
+    json_builder_add_string_value(b, self->active_session_key);
+    json_builder_end_object(b);
+
+    root = json_builder_get_root(b);
+    json_str = json_node_to_string(root);
+    json_node_unref(root);
+    g_object_unref(b);
+
+    send_json_response(msg, 200, json_str);
+}
+
+/* ------------------------------------------------------------------ */
+/* Route handlers: command endpoints                                   */
+/* ------------------------------------------------------------------ */
+
+static void
+handle_api_commands(
+    SoupServer        *server,
+    SoupServerMessage *msg,
+    const char        *path,
+    GHashTable        *query,
+    gpointer           user_data
+){
+    LcDashboard *self = LC_DASHBOARD(user_data);
+    JsonBuilder *b;
+    JsonNode    *root;
+    g_autofree gchar *json_str = NULL;
+
+    (void)server;
+    (void)path;
+    (void)query;
+
+    b = json_builder_new();
+    json_builder_begin_array(b);
+
+    if (self->config != NULL) {
+        GPtrArray *commands;
+
+        commands = lc_config_get_commands(self->config);
+        if (commands != NULL) {
+            guint i;
+
+            for (i = 0; i < commands->len; i++) {
+                LcCommand       *cmd;
+                LcCronPayloadKind kind;
+
+                cmd = (LcCommand *)g_ptr_array_index(commands, i);
+                kind = lc_command_get_payload_kind(cmd);
+
+                json_builder_begin_object(b);
+
+                json_builder_set_member_name(b, "name");
+                json_builder_add_string_value(b,
+                    lc_command_get_name(cmd));
+
+                json_builder_set_member_name(b, "description");
+                json_builder_add_string_value(b,
+                    lc_command_get_description(cmd)
+                        ? lc_command_get_description(cmd) : "");
+
+                json_builder_set_member_name(b, "kind");
+                json_builder_add_string_value(b,
+                    kind == LC_CRON_PAYLOAD_SHELL_COMMAND
+                        ? "shell_command" : "ai_prompt");
+
+                json_builder_end_object(b);
+            }
+        }
+    }
+
+    json_builder_end_array(b);
+
+    root = json_builder_get_root(b);
+    json_str = json_node_to_string(root);
+    json_node_unref(root);
+    g_object_unref(b);
+
+    send_json_response(msg, 200, json_str);
+}
+
+static void
+on_command_shell_finish(GObject      *source,
+                        GAsyncResult *result,
+                        gpointer      user_data)
+{
+    DashboardCommandData *data = (DashboardCommandData *)user_data;
+    GSubprocess          *proc = G_SUBPROCESS(source);
+    g_autofree gchar     *stdout_buf = NULL;
+    GError               *error = NULL;
+    JsonBuilder          *b;
+    JsonNode             *root;
+    g_autofree gchar     *json_str = NULL;
+    gboolean              success;
+
+    g_subprocess_communicate_utf8_finish(proc, result,
+                                         &stdout_buf, NULL, &error);
+
+    success = (error == NULL) && g_subprocess_get_successful(proc);
+
+    b = json_builder_new();
+    json_builder_begin_object(b);
+
+    json_builder_set_member_name(b, "command");
+    json_builder_add_string_value(b, data->cmd_name);
+
+    if (error != NULL) {
+        json_builder_set_member_name(b, "error");
+        json_builder_add_string_value(b, error->message);
+        json_builder_set_member_name(b, "exit_code");
+        json_builder_add_int_value(b, -1);
+        g_clear_error(&error);
+    } else {
+        json_builder_set_member_name(b, "output");
+        json_builder_add_string_value(b,
+            stdout_buf ? g_strstrip(stdout_buf) : "");
+        json_builder_set_member_name(b, "exit_code");
+        json_builder_add_int_value(b, success ? 0 : 1);
+    }
+
+    json_builder_end_object(b);
+    root = json_builder_get_root(b);
+    json_str = json_node_to_string(root);
+    json_node_unref(root);
+    g_object_unref(b);
+
+    send_json_response(data->msg, 200, json_str);
+    soup_server_message_unpause(data->msg);
+
+    g_free(data->cmd_name);
+    g_slice_free(DashboardCommandData, data);
+}
+
+static void
+on_command_ai_finish(GObject      *source,
+                     GAsyncResult *result,
+                     gpointer      user_data)
+{
+    DashboardCommandData       *data    = (DashboardCommandData *)user_data;
+    LcSession                  *session = LC_SESSION(source);
+    LcOutboundMessage          *outbound = NULL;
+    GError                     *error = NULL;
+    JsonBuilder                *b;
+    JsonNode                   *root;
+    g_autofree gchar           *json_str = NULL;
+
+    outbound = lc_session_process_message_finish(session, result, &error);
+
+    b = json_builder_new();
+    json_builder_begin_object(b);
+
+    json_builder_set_member_name(b, "command");
+    json_builder_add_string_value(b, data->cmd_name);
+
+    if (outbound != NULL) {
+        const gchar *body;
+
+        body = lc_outbound_message_get_body(outbound);
+        json_builder_set_member_name(b, "response");
+        json_builder_add_string_value(b, body ? body : "");
+        lc_outbound_message_free(outbound);
+    } else {
+        json_builder_set_member_name(b, "error");
+        json_builder_add_string_value(b,
+            error ? error->message : "Unknown error");
+        g_clear_error(&error);
+    }
+
+    json_builder_end_object(b);
+    root = json_builder_get_root(b);
+    json_str = json_node_to_string(root);
+    json_node_unref(root);
+    g_object_unref(b);
+
+    send_json_response(data->msg, 200, json_str);
+    soup_server_message_unpause(data->msg);
+
+    g_free(data->cmd_name);
+    g_slice_free(DashboardCommandData, data);
+}
+
+static void
+handle_api_commands_run(
+    SoupServer        *server,
+    SoupServerMessage *msg,
+    const char        *path,
+    GHashTable        *query,
+    gpointer           user_data
+){
+    LcDashboard       *self = LC_DASHBOARD(user_data);
+    g_autoptr(JsonParser) parser = NULL;
+    JsonObject        *body_obj;
+    const gchar       *cmd_name;
+    GPtrArray         *commands;
+    LcCommand         *found = NULL;
+    guint              i;
+
+    (void)server;
+    (void)path;
+    (void)query;
+
+    if (self->config == NULL) {
+        send_json_error(msg, 503, "Config not available");
+        return;
+    }
+
+    parser = parse_request_body(msg);
+    if (parser == NULL) {
+        send_json_error(msg, 400, "Invalid JSON body");
+        return;
+    }
+
+    body_obj = json_node_get_object(json_parser_get_root(parser));
+    cmd_name = json_object_get_string_member_with_default(
+        body_obj, "command", NULL);
+    if (cmd_name == NULL || cmd_name[0] == '\0') {
+        send_json_error(msg, 400, "Missing 'command' field");
+        return;
+    }
+
+    commands = lc_config_get_commands(self->config);
+    if (commands == NULL) {
+        send_json_error(msg, 404, "No commands configured");
+        return;
+    }
+
+    for (i = 0; i < commands->len; i++) {
+        LcCommand *cmd;
+
+        cmd = (LcCommand *)g_ptr_array_index(commands, i);
+        if (g_strcmp0(lc_command_get_name(cmd), cmd_name) == 0) {
+            found = cmd;
+            break;
+        }
+    }
+
+    if (found == NULL) {
+        send_json_error(msg, 404, "Unknown command");
+        return;
+    }
+
+    if (lc_command_get_payload_kind(found) ==
+        LC_CRON_PAYLOAD_SHELL_COMMAND)
+    {
+        GSubprocess          *proc;
+        GError               *error = NULL;
+        DashboardCommandData *data;
+
+        proc = g_subprocess_new(
+            G_SUBPROCESS_FLAGS_STDOUT_PIPE |
+            G_SUBPROCESS_FLAGS_STDERR_MERGE,
+            &error,
+            "/bin/sh", "-c", lc_command_get_payload(found), NULL);
+
+        if (proc == NULL) {
+            g_autofree gchar *err_msg = NULL;
+            err_msg = g_strdup_printf("Failed to spawn: %s",
+                                       error->message);
+            send_json_error(msg, 500, err_msg);
+            g_error_free(error);
+            return;
+        }
+
+        soup_server_message_pause(msg);
+
+        data = g_slice_new0(DashboardCommandData);
+        data->dashboard = self;
+        data->msg       = msg;
+        data->cmd_name  = g_strdup(cmd_name);
+
+        g_subprocess_communicate_utf8_async(proc, NULL, NULL,
+                                             on_command_shell_finish,
+                                             data);
+        g_object_unref(proc);
+    } else {
+        /* AI prompt command */
+        g_autofree gchar  *sess_key = NULL;
+        LcSession         *session;
+        LcInboundMessage  *inbound;
+        DashboardCommandData *data;
+
+        if (self->session_manager == NULL) {
+            send_json_error(msg, 503, "Session manager not available");
+            return;
+        }
+
+        sess_key = g_strdup_printf("command::%s", cmd_name);
+        session = lc_session_manager_get_or_create(
+            self->session_manager, sess_key);
+        if (session == NULL) {
+            send_json_error(msg, 503, "Session limit reached");
+            return;
+        }
+
+        inbound = lc_inbound_message_new(
+            "dashboard", "dashboard-user", "Dashboard User",
+            "dashboard", NULL, lc_command_get_payload(found), 0);
+
+        soup_server_message_pause(msg);
+
+        data = g_slice_new0(DashboardCommandData);
+        data->dashboard = self;
+        data->msg       = msg;
+        data->cmd_name  = g_strdup(cmd_name);
+
+        lc_session_process_message_async(session, inbound, NULL,
+                                         on_command_ai_finish, data);
+        lc_inbound_message_free(inbound);
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* GObject lifecycle                                                   */
+/* ------------------------------------------------------------------ */
+
+static void
+lc_dashboard_dispose(GObject *object)
+{
+    LcDashboard *self = LC_DASHBOARD(object);
+
+    lc_dashboard_stop(self);
+    g_clear_object(&self->server);
+
+    G_OBJECT_CLASS(lc_dashboard_parent_class)->dispose(object);
+}
+
+static void
+lc_dashboard_finalize(GObject *object)
+{
+    LcDashboard *self = LC_DASHBOARD(object);
+
+    g_free(self->workspace);
+    g_free(self->active_session_key);
+
+    G_OBJECT_CLASS(lc_dashboard_parent_class)->finalize(object);
+}
+
+static void
+lc_dashboard_class_init(LcDashboardClass *klass)
+{
+    GObjectClass *object_class = G_OBJECT_CLASS(klass);
+    object_class->dispose  = lc_dashboard_dispose;
+    object_class->finalize = lc_dashboard_finalize;
+}
+
+static void
+lc_dashboard_init(LcDashboard *self)
+{
+    self->server              = NULL;
+    self->database            = NULL;
+    self->session_manager     = NULL;
+    self->audit_log           = NULL;
+    self->config              = NULL;
+    self->workspace           = NULL;
+    self->active_session_key  = NULL;
+    self->start_time          = g_get_real_time() / G_USEC_PER_SEC;
+    self->running             = FALSE;
+}
+
+/* ------------------------------------------------------------------ */
+/* Public API                                                          */
+/* ------------------------------------------------------------------ */
+
+LcDashboard *
+lc_dashboard_new(gpointer     database,
+                 gpointer     session_manager,
+                 gpointer     audit_log,
+                 gpointer     config,
+                 const gchar *workspace)
+{
+    LcDashboard *self;
+
+    self = g_object_new(LC_TYPE_DASHBOARD, NULL);
+
+    if (database != NULL)
+        self->database = LC_DATABASE(database);
+    if (session_manager != NULL)
+        self->session_manager = LC_SESSION_MANAGER(session_manager);
+    if (audit_log != NULL)
+        self->audit_log = LC_AUDIT_LOG(audit_log);
+    if (config != NULL)
+        self->config = LC_CONFIG(config);
+
+    self->workspace = g_strdup(workspace);
+    self->active_session_key = g_strdup(
+        "dashboard:local:dashboard-user");
+
+    return self;
+}
+
+gboolean
+lc_dashboard_start(LcDashboard *self,
+                   const gchar *bind_address,
+                   guint        port,
+                   GError     **error)
+{
+    g_return_val_if_fail(LC_IS_DASHBOARD(self), FALSE);
+
+    if (self->running) {
+        g_set_error(error, LC_ERROR, LC_ERROR_CONFIG_INVALID,
+                    "Dashboard server is already running");
+        return FALSE;
+    }
+
+    self->server = soup_server_new(NULL, NULL);
+
+    /* Existing routes */
+    soup_server_add_handler(self->server, "/",
+                            handle_root, self, NULL);
+    soup_server_add_handler(self->server, "/api/stats",
+                            handle_api_stats, self, NULL);
+    soup_server_add_handler(self->server, "/api/sessions",
+                            handle_api_sessions, self, NULL);
+    soup_server_add_handler(self->server, "/api/audit",
+                            handle_api_audit, self, NULL);
+
+    /* Chat routes */
+    soup_server_add_handler(self->server, "/api/chat/send",
+                            handle_api_chat_send, self, NULL);
+    soup_server_add_handler(self->server, "/api/chat/history",
+                            handle_api_chat_history, self, NULL);
+    soup_server_add_handler(self->server, "/api/chat/sessions",
+                            handle_api_chat_sessions, self, NULL);
+    soup_server_add_handler(self->server, "/api/chat/switch",
+                            handle_api_chat_switch, self, NULL);
+
+    /* Command routes */
+    soup_server_add_handler(self->server, "/api/commands",
+                            handle_api_commands, self, NULL);
+    soup_server_add_handler(self->server, "/api/commands/run",
+                            handle_api_commands_run, self, NULL);
+
+    {
+        g_autoptr(GSocketAddress) addr = NULL;
+        g_autoptr(GInetAddress) inet_addr = NULL;
+
+        inet_addr = g_inet_address_new_from_string(bind_address);
+        if (inet_addr == NULL) {
+            g_set_error(error, LC_ERROR, LC_ERROR_CONFIG_INVALID,
+                        "Invalid bind address: %s", bind_address);
+            g_clear_object(&self->server);
+            return FALSE;
+        }
+
+        addr = g_inet_socket_address_new(inet_addr, (guint16) port);
+        if (!soup_server_listen(self->server, addr, 0, error)) {
+            g_clear_object(&self->server);
+            return FALSE;
+        }
+    }
+
+    self->running = TRUE;
+    g_info("Dashboard listening on %s:%u", bind_address, port);
+
+    return TRUE;
+}
+
+void
+lc_dashboard_stop(LcDashboard *self)
+{
+    g_return_if_fail(LC_IS_DASHBOARD(self));
+
+    if (!self->running)
+        return;
+
+    if (self->server != NULL)
+        soup_server_disconnect(self->server);
+
+    self->running = FALSE;
+    g_info("Dashboard stopped");
+}
+
+gboolean
+lc_dashboard_is_running(LcDashboard *self)
+{
+    g_return_val_if_fail(LC_IS_DASHBOARD(self), FALSE);
+    return self->running;
+}

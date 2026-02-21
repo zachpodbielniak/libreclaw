@@ -9,7 +9,9 @@
 
 #include "libreclaw.h"
 #include "lc-hatch.h"
+#include "lc-audit.h"
 #include <stdlib.h>
+#include <sys/wait.h>
 
 /* ── CLI option variables ─────────────────────────────────── */
 
@@ -19,6 +21,7 @@ static gboolean opt_generate_config = FALSE;
 static gboolean opt_generate_systemd = FALSE;
 static gboolean opt_messages = FALSE;
 static gboolean opt_sessions = FALSE;
+static gchar   *opt_command = NULL;
 
 static GOptionEntry entries[] = {
     {
@@ -44,6 +47,10 @@ static GOptionEntry entries[] = {
     {
         "sessions", 0, 0, G_OPTION_ARG_NONE, &opt_sessions,
         "List active and archived sessions from the state file and exit", NULL
+    },
+    {
+        "command", 0, 0, G_OPTION_ARG_STRING, &opt_command,
+        "Run a named command from the config and exit", "NAME"
     },
     { NULL }
 };
@@ -355,6 +362,8 @@ main(
      */
     if (argc >= 2 && g_str_equal(argv[1], "hatch"))
         return lc_hatch_run(argc - 1, argv + 1);
+    if (argc >= 2 && g_str_equal(argv[1], "audit"))
+        return lc_audit_run(argc - 1, argv + 1);
 
     context = g_option_context_new("- LibreClaw AI agent gateway");
     g_option_context_add_main_entries(context, entries, NULL);
@@ -362,6 +371,8 @@ main(
         "Subcommands:\n"
         "  libreclaw hatch [-c config.yaml]    Scaffold a new agent workspace\n"
         "  libreclaw hatch --help              Show hatch-specific options\n"
+        "  libreclaw audit [-c config.yaml]    Query the audit log\n"
+        "  libreclaw audit --help              Show audit-specific options\n"
         "\n"
         "Examples:\n"
         "  libreclaw -c config.yaml           Start with config file\n"
@@ -444,41 +455,154 @@ main(
             return EXIT_FAILURE;
         }
 
-        if (opt_messages) {
-            g_autoptr(LcMessageTracker) tracker = NULL;
+        /* Try SQLite first, fall back to YAML */
+        {
+            g_autofree gchar *db_path = NULL;
+            g_autoptr(LcSqliteDatabase) sqlite_db = NULL;
+            LcDatabase *db = NULL;
 
-            tracker = lc_message_tracker_new(persist_dir);
-            if (!lc_message_tracker_load(tracker, &error)) {
-                g_printerr("Error loading messages: %s\n", error->message);
-                return EXIT_FAILURE;
+            db_path = g_build_filename(persist_dir,
+                                       "libreclaw.db", NULL);
+            if (g_file_test(db_path, G_FILE_TEST_EXISTS)) {
+                GError *db_error = NULL;
+
+                sqlite_db = lc_sqlite_database_new();
+                if (lc_database_open(LC_DATABASE(sqlite_db),
+                                     db_path, &db_error))
+                {
+                    db = LC_DATABASE(sqlite_db);
+                } else {
+                    g_printerr("Warning: could not open %s: %s "
+                               "(falling back to YAML)\n",
+                               db_path, db_error->message);
+                    g_error_free(db_error);
+                }
             }
 
-            {
-                g_autofree gchar *output = NULL;
-                output = lc_message_tracker_format(tracker);
-                g_print("%s", output);
+            if (opt_messages) {
+                g_autoptr(LcMessageTracker) tracker = NULL;
+
+                tracker = lc_message_tracker_new(persist_dir);
+                if (db != NULL)
+                    lc_message_tracker_set_database(tracker, db);
+                if (!lc_message_tracker_load(tracker, &error)) {
+                    g_printerr("Error loading messages: %s\n",
+                               error->message);
+                    return EXIT_FAILURE;
+                }
+
+                {
+                    g_autofree gchar *output = NULL;
+                    output = lc_message_tracker_format(tracker);
+                    g_print("%s", output);
+                }
             }
-        }
 
-        if (opt_sessions) {
-            g_autoptr(LcSessionManager) mgr = NULL;
+            if (opt_sessions) {
+                g_autoptr(LcSessionManager) mgr = NULL;
 
-            mgr = lc_session_manager_new(10, 30, "sonnet", "", "");
-            lc_session_manager_set_persist_dir(mgr, persist_dir);
-            if (!lc_session_manager_load_sessions(mgr, &error)) {
-                g_printerr("Error loading sessions: %s\n", error->message);
-                return EXIT_FAILURE;
-            }
+                mgr = lc_session_manager_new(10, 30, "sonnet", "", "");
+                lc_session_manager_set_persist_dir(mgr, persist_dir);
+                if (db != NULL)
+                    lc_session_manager_set_database(mgr, db);
+                if (!lc_session_manager_load_sessions(mgr, &error)) {
+                    g_printerr("Error loading sessions: %s\n",
+                               error->message);
+                    return EXIT_FAILURE;
+                }
 
-            {
-                g_autofree gchar *output = NULL;
-                output = lc_session_manager_format_sessions(mgr);
-                g_print("%s", output);
+                {
+                    g_autofree gchar *output = NULL;
+                    output = lc_session_manager_format_sessions(mgr);
+                    g_print("%s", output);
+                }
             }
         }
 
         g_free(config_path);
         return EXIT_SUCCESS;
+    }
+
+    /* --command: run a named command and exit */
+    if (opt_command != NULL) {
+        g_autoptr(LcConfig) cfg = NULL;
+        GPtrArray          *commands;
+        guint               ci;
+
+        if (config_path == NULL) {
+            g_autofree gchar *dp = g_build_filename(
+                g_get_home_dir(), ".libreclaw", "config.yaml", NULL);
+            if (g_file_test(dp, G_FILE_TEST_EXISTS))
+                config_path = g_strdup(dp);
+            else {
+                g_printerr("Error: no config file specified.\n");
+                return EXIT_FAILURE;
+            }
+        }
+
+        cfg = lc_config_new();
+        if (!lc_config_load_from_path(cfg, config_path, &error)) {
+            g_printerr("Error loading config: %s\n", error->message);
+            return EXIT_FAILURE;
+        }
+
+        commands = lc_config_get_commands(cfg);
+        if (commands == NULL || commands->len == 0) {
+            g_printerr("No commands configured.\n");
+            return EXIT_FAILURE;
+        }
+
+        for (ci = 0; ci < commands->len; ci++) {
+            LcCommand *cmd;
+
+            cmd = (LcCommand *)g_ptr_array_index(commands, ci);
+            if (g_strcmp0(lc_command_get_name(cmd), opt_command) == 0) {
+                if (lc_command_get_payload_kind(cmd) ==
+                    LC_CRON_PAYLOAD_SHELL_COMMAND)
+                {
+                    gchar *stdout_buf = NULL;
+                    gchar *stderr_buf = NULL;
+                    gint   exit_status = 0;
+                    gchar *sh_argv[] = {
+                        "/bin/sh", "-c",
+                        (gchar *)lc_command_get_payload(cmd), NULL
+                    };
+
+                    if (!g_spawn_sync(NULL, sh_argv, NULL,
+                                      G_SPAWN_DEFAULT,
+                                      NULL, NULL,
+                                      &stdout_buf, &stderr_buf,
+                                      &exit_status, &error))
+                    {
+                        g_printerr("Error: %s\n", error->message);
+                        return EXIT_FAILURE;
+                    }
+
+                    if (stdout_buf != NULL && stdout_buf[0] != '\0')
+                        g_print("%s", stdout_buf);
+                    g_free(stdout_buf);
+                    g_free(stderr_buf);
+                    g_free(config_path);
+                    g_free(opt_command);
+
+                    if (WIFEXITED(exit_status))
+                        return WEXITSTATUS(exit_status);
+                    return EXIT_FAILURE;
+                } else {
+                    g_printerr("AI prompt commands require the "
+                               "full app. Run libreclaw normally "
+                               "instead.\n");
+                    g_free(config_path);
+                    g_free(opt_command);
+                    return EXIT_FAILURE;
+                }
+            }
+        }
+
+        g_printerr("Unknown command: %s\n", opt_command);
+        g_free(config_path);
+        g_free(opt_command);
+        return EXIT_FAILURE;
     }
 
     if (config_path == NULL) {

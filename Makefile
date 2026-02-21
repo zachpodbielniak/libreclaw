@@ -40,6 +40,12 @@ PUBLIC_HEADERS = \
 	$(SRCDIR)/interfaces/lc-message-filter.h \
 	$(SRCDIR)/interfaces/lc-command-handler.h \
 	$(SRCDIR)/interfaces/lc-health-monitor.h \
+	$(SRCDIR)/db/lc-database.h \
+	$(SRCDIR)/db/lc-sqlite-database.h \
+	$(SRCDIR)/audit/lc-audit-log.h \
+	$(SRCDIR)/skill/lc-skill.h \
+	$(SRCDIR)/skill/lc-skill-manager.h \
+	$(SRCDIR)/dashboard/lc-dashboard.h \
 	$(SRCDIR)/plugin/lc-plugin.h \
 	$(SRCDIR)/plugin/lc-plugin-manager.h
 
@@ -69,6 +75,12 @@ LIB_SOURCES = \
 	$(SRCDIR)/interfaces/lc-message-filter.c \
 	$(SRCDIR)/interfaces/lc-command-handler.c \
 	$(SRCDIR)/interfaces/lc-health-monitor.c \
+	$(SRCDIR)/db/lc-database.c \
+	$(SRCDIR)/db/lc-sqlite-database.c \
+	$(SRCDIR)/audit/lc-audit-log.c \
+	$(SRCDIR)/skill/lc-skill.c \
+	$(SRCDIR)/skill/lc-skill-manager.c \
+	$(SRCDIR)/dashboard/lc-dashboard.c \
 	$(SRCDIR)/plugin/lc-plugin.c \
 	$(SRCDIR)/plugin/lc-plugin-manager.c
 
@@ -126,7 +138,7 @@ $(LIB_STATIC): $(LIB_OBJECTS) | $(OUTDIR)
 .PHONY: binary
 binary: $(BIN_TARGET)
 
-CLI_SOURCES = clients/cli/main.c clients/cli/lc-hatch.c
+CLI_SOURCES = clients/cli/main.c clients/cli/lc-hatch.c clients/cli/lc-audit.c
 
 $(BIN_TARGET): $(CLI_SOURCES) $(LIB_STATIC) | $(OUTDIR)
 	@echo "Building CLI binary..."
@@ -178,6 +190,10 @@ install: all
 	install -d $(DESTDIR)$(INCLUDEDIR)/$(PROJECT_NAME)-1.0/hooks
 	install -d $(DESTDIR)$(INCLUDEDIR)/$(PROJECT_NAME)-1.0/agent
 	install -d $(DESTDIR)$(INCLUDEDIR)/$(PROJECT_NAME)-1.0/interfaces
+	install -d $(DESTDIR)$(INCLUDEDIR)/$(PROJECT_NAME)-1.0/db
+	install -d $(DESTDIR)$(INCLUDEDIR)/$(PROJECT_NAME)-1.0/audit
+	install -d $(DESTDIR)$(INCLUDEDIR)/$(PROJECT_NAME)-1.0/skill
+	install -d $(DESTDIR)$(INCLUDEDIR)/$(PROJECT_NAME)-1.0/dashboard
 	install -d $(DESTDIR)$(INCLUDEDIR)/$(PROJECT_NAME)-1.0/plugin
 	install -d $(DESTDIR)$(PKGCONFIGDIR)
 	install -d $(DESTDIR)$(PREFIX)/bin
@@ -200,6 +216,10 @@ install: all
 	install -m 644 $(SRCDIR)/hooks/*.h $(DESTDIR)$(INCLUDEDIR)/$(PROJECT_NAME)-1.0/hooks/
 	install -m 644 $(SRCDIR)/agent/*.h $(DESTDIR)$(INCLUDEDIR)/$(PROJECT_NAME)-1.0/agent/
 	install -m 644 $(SRCDIR)/interfaces/*.h $(DESTDIR)$(INCLUDEDIR)/$(PROJECT_NAME)-1.0/interfaces/
+	install -m 644 $(SRCDIR)/db/*.h $(DESTDIR)$(INCLUDEDIR)/$(PROJECT_NAME)-1.0/db/
+	install -m 644 $(SRCDIR)/audit/*.h $(DESTDIR)$(INCLUDEDIR)/$(PROJECT_NAME)-1.0/audit/
+	install -m 644 $(SRCDIR)/skill/*.h $(DESTDIR)$(INCLUDEDIR)/$(PROJECT_NAME)-1.0/skill/
+	install -m 644 $(SRCDIR)/dashboard/lc-dashboard.h $(DESTDIR)$(INCLUDEDIR)/$(PROJECT_NAME)-1.0/dashboard/
 	install -m 644 $(SRCDIR)/plugin/*.h $(DESTDIR)$(INCLUDEDIR)/$(PROJECT_NAME)-1.0/plugin/
 	install -m 644 $(PROJECT_NAME)-1.0.pc $(DESTDIR)$(PKGCONFIGDIR)/
 	@echo "Installation complete!"

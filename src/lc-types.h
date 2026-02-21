@@ -57,4 +57,16 @@ typedef struct _LcAgentContext LcAgentContext;
 typedef struct _LcPlugin LcPlugin;
 typedef struct _LcPluginManager LcPluginManager;
 
+/* Database types (LcDatabase is an interface) */
+typedef struct _LcDatabase LcDatabase;
+
+/* Audit types */
+typedef struct _LcAuditLog LcAuditLog;
+
+/* Skill types */
+typedef struct _LcSkillManager LcSkillManager;
+
+/* Dashboard types */
+typedef struct _LcDashboard LcDashboard;
+
 G_END_DECLS
