@@ -90,6 +90,20 @@ lc_matrix_channel_set_access_token_file(
 );
 
 /**
+ * lc_matrix_channel_set_reply_context_limit:
+ * @self: an #LcMatrixChannel
+ * @limit: maximum number of characters to include from the original
+ *   message body when constructing reply context. Use 0 for unlimited.
+ *
+ * Sets the truncation limit for reply context bodies.
+ */
+void
+lc_matrix_channel_set_reply_context_limit(
+    LcMatrixChannel *self,
+    gsize            limit
+);
+
+/**
  * lc_matrix_channel_get_homeserver:
  * @self: an #LcMatrixChannel
  *

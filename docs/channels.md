@@ -98,6 +98,7 @@ channels:
       - "!abc123:example.com"
       - "!def456:example.com"
     require_mention: true
+    reply_context_limit: 500       # max chars of quoted message in replies (0 = unlimited)
     allowed_without_mention:
       - "!dm-room:example.com"
 ```
@@ -112,6 +113,7 @@ channels:
 | `access_token_file` | string | yes | — | Path to the access token file (tilde-expanded) |
 | `rooms` | list | no | — | Room IDs to monitor. If omitted, monitors all joined rooms. |
 | `require_mention` | boolean | no | `false` | Only respond to messages that mention the bot |
+| `reply_context_limit` | integer | no | `500` | Max characters of the original message to include when a user replies. Set to `0` for unlimited. See [Reply Context](#reply-context). |
 | `allowed_without_mention` | list | no | — | Rooms where the bot responds to all messages regardless of mention |
 
 ### How It Works
@@ -174,6 +176,18 @@ AI receives:
 It's sunny and 72F!
 ```
 
+The original message body is truncated to `reply_context_limit`
+characters (default: 500) to prevent very long messages from
+dominating the AI prompt. If the original message exceeds the limit,
+it is cut and `...` is appended. Set `reply_context_limit: 0` to
+disable truncation and always include the full original body.
+
+```yaml
+channels:
+  matrix:
+    reply_context_limit: 1000  # include up to 1000 chars of the original message
+```
+
 - The original event is fetched via
   `GET /_matrix/client/v3/rooms/{roomId}/event/{eventId}`
 - The legacy Matrix reply fallback (`> ` quoted lines) is stripped
@@ -218,6 +232,7 @@ channels:
       - "!publicroom:matrix.notsuspicious.net"
       - "!devroom:matrix.notsuspicious.net"
     require_mention: true
+    reply_context_limit: 500
     allowed_without_mention:
       - "!dm-room:matrix.notsuspicious.net"
   local:

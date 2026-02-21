@@ -454,6 +454,180 @@ test_tracker_null_accessors(void)
 }
 
 /* ========================================================================= */
+/* edge case tests                                                           */
+/* ========================================================================= */
+
+/**
+ * test_tracker_body_preview_exact_boundary:
+ *
+ * A body of exactly BODY_PREVIEW_LEN (50) characters must be kept as-is,
+ * not truncated.
+ */
+static void
+test_tracker_body_preview_exact_boundary(void)
+{
+    g_autoptr(LcMessageTracker) tracker = NULL;
+    g_autofree gchar *dir = NULL;
+    GList *list;
+    const LcTrackedMessage *msg;
+    /* Exactly 50 characters */
+    const gchar *body_50 = "12345678901234567890123456789012345678901234567890";
+
+    dir = create_temp_dir();
+    tracker = lc_message_tracker_new(dir);
+
+    lc_message_tracker_add(tracker, "key-1", NULL, "local",
+                           NULL, "user", body_50);
+
+    list = lc_message_tracker_list(tracker);
+    msg = (const LcTrackedMessage *)list->data;
+    g_assert_cmpstr(lc_tracked_message_get_body_preview(msg), ==, body_50);
+    g_assert_cmpuint(strlen(lc_tracked_message_get_body_preview(msg)), ==, 50);
+
+    g_list_free(list);
+    remove_temp_dir(dir);
+}
+
+/**
+ * test_tracker_body_preview_no_spaces:
+ *
+ * A long body with no spaces at all should still truncate to
+ * BODY_PREVIEW_LEN characters (falls back to hard cut).
+ */
+static void
+test_tracker_body_preview_no_spaces(void)
+{
+    g_autoptr(LcMessageTracker) tracker = NULL;
+    g_autofree gchar *dir = NULL;
+    GList *list;
+    const LcTrackedMessage *msg;
+    /* 70 chars, no spaces */
+    const gchar *body =
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+    dir = create_temp_dir();
+    tracker = lc_message_tracker_new(dir);
+
+    lc_message_tracker_add(tracker, "key-1", NULL, "local",
+                           NULL, "user", body);
+
+    list = lc_message_tracker_list(tracker);
+    msg = (const LcTrackedMessage *)list->data;
+    /* Must truncate to exactly 50 chars since no word boundary */
+    g_assert_cmpuint(strlen(lc_tracked_message_get_body_preview(msg)), ==, 50);
+
+    g_list_free(list);
+    remove_temp_dir(dir);
+}
+
+/**
+ * test_tracker_persistence_next_seq_roundtrip:
+ *
+ * Verifies that next_seq is persisted and restored, preventing
+ * ID collisions after a tracker reload.
+ */
+static void
+test_tracker_persistence_next_seq_roundtrip(void)
+{
+    g_autoptr(LcMessageTracker) tracker1 = NULL;
+    g_autoptr(LcMessageTracker) tracker2 = NULL;
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *dir = NULL;
+    const gchar *id1;
+    const gchar *id2;
+    gboolean ret;
+
+    dir = create_temp_dir();
+
+    /* Add 3 messages to advance next_seq to 4 */
+    tracker1 = lc_message_tracker_new(dir);
+    lc_message_tracker_add(tracker1, "key-1", NULL, "local",
+                           NULL, "user", "msg1");
+    lc_message_tracker_add(tracker1, "key-2", NULL, "local",
+                           NULL, "user", "msg2");
+    id1 = lc_message_tracker_add(tracker1, "key-3", NULL, "local",
+                                  NULL, "user", "msg3");
+    g_assert_nonnull(id1);
+    /* id1 should start with "msg-3-" */
+    g_assert_true(g_str_has_prefix(id1, "msg-3-"));
+
+    /* Load into a fresh tracker */
+    tracker2 = lc_message_tracker_new(dir);
+    ret = lc_message_tracker_load(tracker2, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+
+    /* New message should use seq >= 4, not restart at 1 */
+    id2 = lc_message_tracker_add(tracker2, "key-4", NULL, "local",
+                                  NULL, "user", "msg4");
+    g_assert_nonnull(id2);
+    g_assert_true(g_str_has_prefix(id2, "msg-4-"));
+
+    remove_temp_dir(dir);
+}
+
+/**
+ * test_tracker_empty_string_body:
+ *
+ * An empty string body (not NULL) should be stored as-is.
+ */
+static void
+test_tracker_empty_string_body(void)
+{
+    g_autoptr(LcMessageTracker) tracker = NULL;
+    g_autofree gchar *dir = NULL;
+    GList *list;
+    const LcTrackedMessage *msg;
+
+    dir = create_temp_dir();
+    tracker = lc_message_tracker_new(dir);
+
+    lc_message_tracker_add(tracker, "key-1", NULL, "local",
+                           NULL, "user", "");
+
+    list = lc_message_tracker_list(tracker);
+    msg = (const LcTrackedMessage *)list->data;
+    g_assert_cmpstr(lc_tracked_message_get_body_preview(msg), ==, "");
+
+    g_list_free(list);
+    remove_temp_dir(dir);
+}
+
+/**
+ * test_tracker_add_many_sequential_ids:
+ *
+ * Adding multiple messages must produce strictly unique IDs.
+ */
+static void
+test_tracker_add_many_sequential_ids(void)
+{
+    g_autoptr(LcMessageTracker) tracker = NULL;
+    g_autofree gchar *dir = NULL;
+    const gchar *ids[5];
+    guint i, j;
+
+    dir = create_temp_dir();
+    tracker = lc_message_tracker_new(dir);
+
+    for (i = 0; i < 5; i++) {
+        ids[i] = lc_message_tracker_add(tracker, "key-1", NULL,
+                                         "local", NULL, "user", "msg");
+        g_assert_nonnull(ids[i]);
+    }
+
+    /* All IDs must be unique */
+    for (i = 0; i < 5; i++) {
+        for (j = i + 1; j < 5; j++) {
+            g_assert_cmpstr(ids[i], !=, ids[j]);
+        }
+    }
+
+    g_assert_cmpuint(lc_message_tracker_get_count(tracker), ==, 5);
+    remove_temp_dir(dir);
+}
+
+/* ========================================================================= */
 /* main                                                                      */
 /* ========================================================================= */
 
@@ -488,6 +662,18 @@ main(int argc, char *argv[])
                     test_tracker_save_null_persist_dir);
     g_test_add_func("/message-tracker/null-accessors",
                     test_tracker_null_accessors);
+
+    /* edge cases */
+    g_test_add_func("/message-tracker/body-preview-exact-boundary",
+                    test_tracker_body_preview_exact_boundary);
+    g_test_add_func("/message-tracker/body-preview-no-spaces",
+                    test_tracker_body_preview_no_spaces);
+    g_test_add_func("/message-tracker/persistence-next-seq-roundtrip",
+                    test_tracker_persistence_next_seq_roundtrip);
+    g_test_add_func("/message-tracker/empty-string-body",
+                    test_tracker_empty_string_body);
+    g_test_add_func("/message-tracker/add-many-sequential-ids",
+                    test_tracker_add_many_sequential_ids);
 
     return g_test_run();
 }

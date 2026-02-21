@@ -882,6 +882,43 @@ lc_config_get_channel_boolean(
     return default_val;
 }
 
+/**
+ * lc_config_get_channel_int:
+ * @self: an #LcConfig
+ * @channel_id: identifier of the channel
+ * @key: the configuration key to look up
+ * @default_val: value to return if the key is not set
+ *
+ * Retrieves an integer value from a channel's configuration section.
+ * If the key is not present, @default_val is returned.
+ *
+ * Returns: the integer value, or @default_val if not set
+ */
+gint
+lc_config_get_channel_int(
+    LcConfig    *self,
+    const gchar *channel_id,
+    const gchar *key,
+    gint         default_val
+){
+    YamlMapping *ch;
+    gint64       val;
+
+    g_return_val_if_fail(LC_IS_CONFIG(self), default_val);
+    g_return_val_if_fail(channel_id != NULL, default_val);
+    g_return_val_if_fail(key != NULL, default_val);
+
+    ch = get_channel_mapping(self, channel_id);
+    if (ch == NULL)
+        return default_val;
+
+    if (!yaml_mapping_has_member(ch, key))
+        return default_val;
+
+    val = yaml_mapping_get_int_member(ch, key);
+    return (gint)val;
+}
+
 /* ---- Plugin section ---- */
 
 /**

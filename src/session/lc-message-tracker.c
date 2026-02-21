@@ -441,6 +441,8 @@ lc_message_tracker_save(
     yaml_mapping_set_sequence_member(root, "messages", messages_seq);
     yaml_sequence_unref(messages_seq);
 
+    yaml_mapping_set_int_member(root, "next_seq", (gint64)self->next_seq);
+
     root_node = yaml_node_new_mapping(root);
     doc = yaml_document_new_with_root(root_node);
     yaml_node_unref(root_node);
@@ -544,6 +546,13 @@ lc_message_tracker_load(
 
         g_info("Loaded %u in-flight message(s) from %s",
                self->messages->len, filepath);
+    }
+
+    /* Restore the sequence counter to prevent ID collisions */
+    if (yaml_mapping_has_member(root, "next_seq")) {
+        guint restored = (guint)yaml_mapping_get_int_member(root, "next_seq");
+        if (restored > self->next_seq)
+            self->next_seq = restored;
     }
 
     g_object_unref(parser);

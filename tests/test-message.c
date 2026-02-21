@@ -260,6 +260,162 @@ test_outbound_message_copy(void)
 }
 
 /* ========================================================================= */
+/* edge case tests                                                           */
+/* ========================================================================= */
+
+/**
+ * test_inbound_message_unicode_body:
+ *
+ * Messages with multibyte UTF-8 characters must round-trip correctly.
+ */
+static void
+test_inbound_message_unicode_body(void)
+{
+    LcInboundMessage *msg;
+    LcInboundMessage *copy;
+    const gchar *body = "\xf0\x9f\xa6\x9e hello w\xc3\xb6rld \xe4\xb8\xad\xe6\x96\x87";
+
+    msg = lc_inbound_message_new("matrix", "@user:s.com", NULL,
+                                  NULL, NULL, body, 0);
+    g_assert_nonnull(msg);
+    g_assert_cmpstr(lc_inbound_message_get_body(msg), ==, body);
+
+    copy = lc_inbound_message_copy(msg);
+    g_assert_cmpstr(lc_inbound_message_get_body(copy), ==, body);
+
+    lc_inbound_message_free(msg);
+    lc_inbound_message_free(copy);
+}
+
+/**
+ * test_inbound_message_free_null:
+ *
+ * lc_inbound_message_free(NULL) must be a no-op.
+ */
+static void
+test_inbound_message_free_null(void)
+{
+    lc_inbound_message_free(NULL);
+}
+
+/**
+ * test_outbound_message_free_null:
+ *
+ * lc_outbound_message_free(NULL) must be a no-op.
+ */
+static void
+test_outbound_message_free_null(void)
+{
+    lc_outbound_message_free(NULL);
+}
+
+/**
+ * test_inbound_message_long_body:
+ *
+ * Very long message bodies must be stored and retrieved correctly
+ * without truncation (the message type stores the full body;
+ * truncation only happens in the message tracker preview).
+ */
+static void
+test_inbound_message_long_body(void)
+{
+    LcInboundMessage *msg;
+    g_autofree gchar *long_body = NULL;
+    gsize len = 10000;
+    gsize i;
+
+    long_body = g_malloc(len + 1);
+    for (i = 0; i < len; i++)
+        long_body[i] = 'x';
+    long_body[len] = '\0';
+
+    msg = lc_inbound_message_new("local", "user1", NULL,
+                                  NULL, NULL, long_body, 0);
+    g_assert_nonnull(msg);
+    g_assert_cmpuint(strlen(lc_inbound_message_get_body(msg)), ==, len);
+
+    lc_inbound_message_free(msg);
+}
+
+/**
+ * test_outbound_message_copy_no_mentions:
+ *
+ * Copying an outbound message with zero mentions must produce an
+ * empty (not NULL) mentions array.
+ */
+static void
+test_outbound_message_copy_no_mentions(void)
+{
+    LcOutboundMessage *orig;
+    LcOutboundMessage *copy;
+    GPtrArray *mentions;
+
+    orig = lc_outbound_message_new("local", NULL, NULL,
+                                    "body", NULL, NULL);
+    g_assert_nonnull(orig);
+
+    copy = lc_outbound_message_copy(orig);
+    g_assert_nonnull(copy);
+
+    mentions = lc_outbound_message_get_mentions(copy);
+    g_assert_nonnull(mentions);
+    g_assert_cmpuint(mentions->len, ==, 0);
+
+    lc_outbound_message_free(orig);
+    lc_outbound_message_free(copy);
+}
+
+/**
+ * test_inbound_message_boxed_type:
+ *
+ * Verifies that the GType is registered and the type name is correct.
+ */
+static void
+test_inbound_message_boxed_type(void)
+{
+    GType type;
+
+    type = LC_TYPE_INBOUND_MESSAGE;
+    g_assert_true(type != G_TYPE_INVALID);
+    g_assert_cmpstr(g_type_name(type), ==, "LcInboundMessage");
+}
+
+/**
+ * test_outbound_message_boxed_type:
+ *
+ * Verifies that the GType is registered and the type name is correct.
+ */
+static void
+test_outbound_message_boxed_type(void)
+{
+    GType type;
+
+    type = LC_TYPE_OUTBOUND_MESSAGE;
+    g_assert_true(type != G_TYPE_INVALID);
+    g_assert_cmpstr(g_type_name(type), ==, "LcOutboundMessage");
+}
+
+/**
+ * test_inbound_message_empty_body:
+ *
+ * An empty string body must be stored as-is (not treated as NULL).
+ */
+static void
+test_inbound_message_empty_body(void)
+{
+    LcInboundMessage *msg;
+
+    /* Note: the constructor requires body != NULL, but empty is valid */
+    msg = lc_inbound_message_new("local", "user1", NULL,
+                                  NULL, NULL, "", 0);
+    g_assert_nonnull(msg);
+    g_assert_cmpstr(lc_inbound_message_get_body(msg), ==, "");
+    g_assert_cmpuint(strlen(lc_inbound_message_get_body(msg)), ==, 0);
+
+    lc_inbound_message_free(msg);
+}
+
+/* ========================================================================= */
 /* main                                                                      */
 /* ========================================================================= */
 
@@ -273,6 +429,24 @@ main(int argc, char *argv[])
     g_test_add_func("/message/outbound/new", test_outbound_message_new);
     g_test_add_func("/message/outbound/mentions", test_outbound_message_mentions);
     g_test_add_func("/message/outbound/copy", test_outbound_message_copy);
+
+    /* edge cases */
+    g_test_add_func("/message/inbound/unicode-body",
+                    test_inbound_message_unicode_body);
+    g_test_add_func("/message/inbound/free-null",
+                    test_inbound_message_free_null);
+    g_test_add_func("/message/outbound/free-null",
+                    test_outbound_message_free_null);
+    g_test_add_func("/message/inbound/long-body",
+                    test_inbound_message_long_body);
+    g_test_add_func("/message/outbound/copy-no-mentions",
+                    test_outbound_message_copy_no_mentions);
+    g_test_add_func("/message/inbound/boxed-type",
+                    test_inbound_message_boxed_type);
+    g_test_add_func("/message/outbound/boxed-type",
+                    test_outbound_message_boxed_type);
+    g_test_add_func("/message/inbound/empty-body",
+                    test_inbound_message_empty_body);
 
     return g_test_run();
 }

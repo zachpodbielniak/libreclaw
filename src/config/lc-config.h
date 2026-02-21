@@ -220,6 +220,26 @@ lc_config_get_channel_boolean(
     gboolean     default_val
 );
 
+/**
+ * lc_config_get_channel_int:
+ * @self: an #LcConfig
+ * @channel_id: identifier of the channel
+ * @key: the configuration key to look up
+ * @default_val: value to return if the key is not set
+ *
+ * Retrieves an integer value from a channel's configuration section.
+ * If the key is not present, @default_val is returned.
+ *
+ * Returns: the integer value, or @default_val if not set
+ */
+gint
+lc_config_get_channel_int(
+    LcConfig    *self,
+    const gchar *channel_id,
+    const gchar *key,
+    gint         default_val
+);
+
 /* ---- Plugin section ---- */
 
 /**

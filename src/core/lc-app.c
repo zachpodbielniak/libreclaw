@@ -742,6 +742,17 @@ lc_app_run(LcApp *self)
                     matrix, (const gchar *const *)exempt_rooms);
         }
 
+        /* optional: reply context truncation limit */
+        {
+            gint limit;
+
+            limit = lc_config_get_channel_int(self->config, "matrix",
+                                              "reply_context_limit", 500);
+            if (limit >= 0)
+                lc_matrix_channel_set_reply_context_limit(
+                    matrix, (gsize)limit);
+        }
+
         lc_channel_manager_register(self->channel_manager,
                                     LC_CHANNEL(matrix));
         g_object_unref(matrix);

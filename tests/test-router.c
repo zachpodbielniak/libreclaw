@@ -215,6 +215,158 @@ test_router_room_mode_dm_fallback(void)
 }
 
 /* ========================================================================= */
+/* edge case tests                                                           */
+/* ========================================================================= */
+
+/**
+ * test_router_same_key_same_context:
+ *
+ * Two identical messages must resolve to the same session key.
+ */
+static void
+test_router_same_key_same_context(void)
+{
+    g_autoptr(LcRouter) router = NULL;
+    LcInboundMessage   *msg1;
+    LcInboundMessage   *msg2;
+    g_autofree gchar   *key1 = NULL;
+    g_autofree gchar   *key2 = NULL;
+
+    router = lc_router_new(LC_ROUTING_MODE_SENDER_ROOM);
+
+    msg1 = lc_inbound_message_new("matrix", "@u:s.com", NULL,
+                                   "!r:s.com", NULL, "a", 0);
+    msg2 = lc_inbound_message_new("matrix", "@u:s.com", NULL,
+                                   "!r:s.com", NULL, "b", 0);
+
+    key1 = lc_router_resolve_session_key(router, msg1);
+    key2 = lc_router_resolve_session_key(router, msg2);
+    g_assert_cmpstr(key1, ==, key2);
+
+    lc_inbound_message_free(msg1);
+    lc_inbound_message_free(msg2);
+}
+
+/**
+ * test_router_different_senders_different_keys:
+ *
+ * Different senders in the same room must produce different keys
+ * in sender_room mode.
+ */
+static void
+test_router_different_senders_different_keys(void)
+{
+    g_autoptr(LcRouter) router = NULL;
+    LcInboundMessage   *msg1;
+    LcInboundMessage   *msg2;
+    g_autofree gchar   *key1 = NULL;
+    g_autofree gchar   *key2 = NULL;
+
+    router = lc_router_new(LC_ROUTING_MODE_SENDER_ROOM);
+
+    msg1 = lc_inbound_message_new("matrix", "@alice:s.com", NULL,
+                                   "!r:s.com", NULL, "hi", 0);
+    msg2 = lc_inbound_message_new("matrix", "@bob:s.com", NULL,
+                                   "!r:s.com", NULL, "hi", 0);
+
+    key1 = lc_router_resolve_session_key(router, msg1);
+    key2 = lc_router_resolve_session_key(router, msg2);
+    g_assert_cmpstr(key1, !=, key2);
+
+    lc_inbound_message_free(msg1);
+    lc_inbound_message_free(msg2);
+}
+
+/**
+ * test_router_room_mode_same_room_same_key:
+ *
+ * In room mode, different senders in the same room must get the
+ * same session key.
+ */
+static void
+test_router_room_mode_same_room_same_key(void)
+{
+    g_autoptr(LcRouter) router = NULL;
+    LcInboundMessage   *msg1;
+    LcInboundMessage   *msg2;
+    g_autofree gchar   *key1 = NULL;
+    g_autofree gchar   *key2 = NULL;
+
+    router = lc_router_new(LC_ROUTING_MODE_ROOM);
+
+    msg1 = lc_inbound_message_new("matrix", "@alice:s.com", NULL,
+                                   "!room:s.com", NULL, "hi", 0);
+    msg2 = lc_inbound_message_new("matrix", "@bob:s.com", NULL,
+                                   "!room:s.com", NULL, "hi", 0);
+
+    key1 = lc_router_resolve_session_key(router, msg1);
+    key2 = lc_router_resolve_session_key(router, msg2);
+    g_assert_cmpstr(key1, ==, key2);
+
+    lc_inbound_message_free(msg1);
+    lc_inbound_message_free(msg2);
+}
+
+/**
+ * test_router_special_chars_in_ids:
+ *
+ * Matrix IDs contain colons. Verify the router produces a key
+ * that doesn't break when IDs already contain the separator.
+ */
+static void
+test_router_special_chars_in_ids(void)
+{
+    g_autoptr(LcRouter) router = NULL;
+    LcInboundMessage   *msg;
+    g_autofree gchar   *key = NULL;
+
+    router = lc_router_new(LC_ROUTING_MODE_SENDER_ROOM);
+
+    msg = lc_inbound_message_new(
+        "matrix",
+        "@user:matrix.org",
+        NULL,
+        "!abc123:matrix.org",
+        NULL,
+        "hello",
+        0);
+
+    key = lc_router_resolve_session_key(router, msg);
+    g_assert_nonnull(key);
+    g_assert_true(strlen(key) > 0);
+    /* Key should contain all components */
+    g_assert_nonnull(strstr(key, "matrix"));
+    g_assert_nonnull(strstr(key, "@user:matrix.org"));
+    g_assert_nonnull(strstr(key, "!abc123:matrix.org"));
+
+    lc_inbound_message_free(msg);
+}
+
+/**
+ * test_router_empty_room_treated_as_dm:
+ *
+ * An empty-string room_id should be treated the same as NULL
+ * (DM fallback).
+ */
+static void
+test_router_empty_room_treated_as_dm(void)
+{
+    g_autoptr(LcRouter) router = NULL;
+    LcInboundMessage   *msg;
+    g_autofree gchar   *key = NULL;
+
+    router = lc_router_new(LC_ROUTING_MODE_SENDER_ROOM);
+
+    msg = lc_inbound_message_new("local", "user1", NULL,
+                                  NULL, NULL, "hi", 0);
+
+    key = lc_router_resolve_session_key(router, msg);
+    g_assert_cmpstr(key, ==, "local:dm:user1");
+
+    lc_inbound_message_free(msg);
+}
+
+/* ========================================================================= */
 /* main                                                                      */
 /* ========================================================================= */
 
@@ -238,6 +390,18 @@ main(int argc, char *argv[])
                     test_router_room_mode_with_thread);
     g_test_add_func("/router/room-mode-dm-fallback",
                     test_router_room_mode_dm_fallback);
+
+    /* edge cases */
+    g_test_add_func("/router/same-key-same-context",
+                    test_router_same_key_same_context);
+    g_test_add_func("/router/different-senders-different-keys",
+                    test_router_different_senders_different_keys);
+    g_test_add_func("/router/room-mode-same-room-same-key",
+                    test_router_room_mode_same_room_same_key);
+    g_test_add_func("/router/special-chars-in-ids",
+                    test_router_special_chars_in_ids);
+    g_test_add_func("/router/empty-room-treated-as-dm",
+                    test_router_empty_room_treated_as_dm);
 
     return g_test_run();
 }

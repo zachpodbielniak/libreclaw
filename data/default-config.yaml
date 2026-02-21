@@ -26,6 +26,7 @@ channels:
       - "!<id>:matrix.example.com"
       - "!<id>:matrix.example.com"
     require_mention: true
+    reply_context_limit: 500         # max chars of original message to include in reply context (0 = unlimited)
     # track_messages: true           # enable in-flight message tracking for this channel
 
     # useful for DMs

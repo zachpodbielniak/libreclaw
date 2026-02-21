@@ -241,6 +241,135 @@ test_message_outbound_attachments(void)
 }
 
 /* ========================================================================= */
+/* edge case tests                                                           */
+/* ========================================================================= */
+
+/**
+ * test_attachment_copy_all_nulls:
+ *
+ * Copying an attachment where all optional fields are NULL must work
+ * and produce an identical copy.
+ */
+static void
+test_attachment_copy_all_nulls(void)
+{
+    LcAttachment *orig;
+    LcAttachment *copy;
+
+    orig = lc_attachment_new(LC_ATTACHMENT_KIND_FILE,
+                              NULL, NULL, NULL, NULL, -1);
+    g_assert_nonnull(orig);
+
+    copy = lc_attachment_copy(orig);
+    g_assert_nonnull(copy);
+    g_assert_true(orig != copy);
+
+    g_assert_cmpint(lc_attachment_get_kind(copy), ==, LC_ATTACHMENT_KIND_FILE);
+    g_assert_null(lc_attachment_get_filename(copy));
+    g_assert_null(lc_attachment_get_mime_type(copy));
+    g_assert_null(lc_attachment_get_url(copy));
+    g_assert_null(lc_attachment_get_file_path(copy));
+    g_assert_cmpint(lc_attachment_get_size(copy), ==, -1);
+
+    lc_attachment_free(orig);
+    lc_attachment_free(copy);
+}
+
+/**
+ * test_attachment_all_kinds:
+ *
+ * Verifies that all LcAttachmentKind values can be stored and
+ * retrieved correctly.
+ */
+static void
+test_attachment_all_kinds(void)
+{
+    LcAttachment *att;
+
+    att = lc_attachment_new(LC_ATTACHMENT_KIND_FILE, NULL, NULL, NULL, NULL, 0);
+    g_assert_cmpint(lc_attachment_get_kind(att), ==, LC_ATTACHMENT_KIND_FILE);
+    lc_attachment_free(att);
+
+    att = lc_attachment_new(LC_ATTACHMENT_KIND_IMAGE, NULL, NULL, NULL, NULL, 0);
+    g_assert_cmpint(lc_attachment_get_kind(att), ==, LC_ATTACHMENT_KIND_IMAGE);
+    lc_attachment_free(att);
+
+    att = lc_attachment_new(LC_ATTACHMENT_KIND_AUDIO, NULL, NULL, NULL, NULL, 0);
+    g_assert_cmpint(lc_attachment_get_kind(att), ==, LC_ATTACHMENT_KIND_AUDIO);
+    lc_attachment_free(att);
+
+    att = lc_attachment_new(LC_ATTACHMENT_KIND_VIDEO, NULL, NULL, NULL, NULL, 0);
+    g_assert_cmpint(lc_attachment_get_kind(att), ==, LC_ATTACHMENT_KIND_VIDEO);
+    lc_attachment_free(att);
+}
+
+/**
+ * test_attachment_special_chars:
+ *
+ * Filenames and paths with special characters (spaces, unicode,
+ * colons) must be stored and retrieved verbatim.
+ */
+static void
+test_attachment_special_chars(void)
+{
+    LcAttachment *att;
+
+    att = lc_attachment_new(
+        LC_ATTACHMENT_KIND_FILE,
+        "my file (2).tar.gz",
+        "application/gzip",
+        "https://example.com/files/my%20file%20(2).tar.gz",
+        "/tmp/path with spaces/my file (2).tar.gz",
+        999999
+    );
+    g_assert_nonnull(att);
+
+    g_assert_cmpstr(lc_attachment_get_filename(att), ==,
+                    "my file (2).tar.gz");
+    g_assert_cmpstr(lc_attachment_get_file_path(att), ==,
+                    "/tmp/path with spaces/my file (2).tar.gz");
+    g_assert_cmpint(lc_attachment_get_size(att), ==, 999999);
+
+    lc_attachment_free(att);
+}
+
+/**
+ * test_attachment_autoptr:
+ *
+ * Verifies that g_autoptr(LcAttachment) works without leaks or
+ * crashes.
+ */
+static void
+test_attachment_autoptr(void)
+{
+    g_autoptr(LcAttachment) att = NULL;
+
+    att = lc_attachment_new(LC_ATTACHMENT_KIND_IMAGE,
+                             "autoptr.png", "image/png",
+                             NULL, "/tmp/autoptr.png", 512);
+    g_assert_nonnull(att);
+    g_assert_cmpstr(lc_attachment_get_filename(att), ==, "autoptr.png");
+    /* att is freed automatically at scope exit */
+}
+
+/**
+ * test_attachment_zero_size:
+ *
+ * A size of 0 should be stored as 0, not confused with -1 (unknown).
+ */
+static void
+test_attachment_zero_size(void)
+{
+    LcAttachment *att;
+
+    att = lc_attachment_new(LC_ATTACHMENT_KIND_FILE,
+                             "empty.txt", "text/plain",
+                             NULL, NULL, 0);
+    g_assert_cmpint(lc_attachment_get_size(att), ==, 0);
+    lc_attachment_free(att);
+}
+
+/* ========================================================================= */
 /* main                                                                      */
 /* ========================================================================= */
 
@@ -256,6 +385,18 @@ main(int argc, char *argv[])
     g_test_add_func("/attachment/boxed-type", test_attachment_boxed_type);
     g_test_add_func("/attachment/inbound-message", test_message_inbound_attachments);
     g_test_add_func("/attachment/outbound-message", test_message_outbound_attachments);
+
+    /* edge cases */
+    g_test_add_func("/attachment/copy-all-nulls",
+                    test_attachment_copy_all_nulls);
+    g_test_add_func("/attachment/all-kinds",
+                    test_attachment_all_kinds);
+    g_test_add_func("/attachment/special-chars",
+                    test_attachment_special_chars);
+    g_test_add_func("/attachment/autoptr",
+                    test_attachment_autoptr);
+    g_test_add_func("/attachment/zero-size",
+                    test_attachment_zero_size);
 
     return g_test_run();
 }

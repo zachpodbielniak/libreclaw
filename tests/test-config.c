@@ -762,6 +762,241 @@ test_config_permissions_absent(void)
 }
 
 /* ========================================================================= */
+/* edge case tests                                                           */
+/* ========================================================================= */
+
+/* Minimal config: only required sections */
+static const gchar *TEST_CONFIG_MINIMAL =
+    "agent:\n"
+    "  name: minimal\n";
+
+/**
+ * test_config_minimal:
+ *
+ * A minimal config with only agent.name set must load successfully
+ * and return sane defaults for everything else.
+ */
+static void
+test_config_minimal(void)
+{
+    g_autoptr(LcConfig) config = NULL;
+    g_autoptr(GError)   error  = NULL;
+    g_autofree gchar   *path   = NULL;
+    gboolean            ret;
+
+    ret = write_temp_config_str(TEST_CONFIG_MINIMAL, &path, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+
+    config = lc_config_new();
+    ret = lc_config_load_from_path(config, path, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+
+    g_assert_cmpstr(lc_config_get_agent_name(config), ==, "minimal");
+    g_assert_null(lc_config_get_agent_workspace(config));
+    g_assert_null(lc_config_get_ai_model(config));
+    g_assert_null(lc_config_get_identity_files(config));
+    g_assert_null(lc_config_get_session_persist_dir(config));
+
+    /* session defaults */
+    g_assert_cmpint(lc_config_get_max_sessions(config), ==, 10);
+    g_assert_cmpint(lc_config_get_session_timeout_minutes(config), ==, 30);
+    g_assert_cmpint(lc_config_get_routing_mode(config), ==,
+                    LC_ROUTING_MODE_SENDER_ROOM);
+
+    /* channel lookups on missing channels section */
+    g_assert_false(lc_config_get_channel_enabled(config, "matrix"));
+    g_assert_null(lc_config_get_channel_string(config, "matrix", "homeserver"));
+
+    /* hooks, cron, commands, permissions all absent */
+    g_assert_null(lc_config_get_hooks(config));
+    g_assert_null(lc_config_get_cron_jobs(config));
+    g_assert_null(lc_config_get_commands(config));
+    g_assert_null(lc_config_get_bang_passthrough_rooms(config));
+    g_assert_null(lc_config_get_session_command_allowed_users(config));
+    g_assert_null(lc_config_get_message_command_allowed_users(config));
+
+    /* heartbeat defaults */
+    g_assert_false(lc_config_get_heartbeat_enabled(config));
+    g_assert_cmpuint(lc_config_get_heartbeat_interval_seconds(config),
+                     ==, 1800);
+
+    g_unlink(path);
+}
+
+/* Config with timeout_minutes: -1 */
+static const gchar *TEST_CONFIG_TIMEOUT_NEVER =
+    "agent:\n"
+    "  name: timeout-test\n"
+    "\n"
+    "session:\n"
+    "  timeout_minutes: -1\n";
+
+/**
+ * test_config_timeout_never_expire:
+ *
+ * timeout_minutes: -1 must pass through as -1 (never expire).
+ */
+static void
+test_config_timeout_never_expire(void)
+{
+    g_autoptr(LcConfig) config = NULL;
+    g_autoptr(GError)   error  = NULL;
+    g_autofree gchar   *path   = NULL;
+    gboolean            ret;
+
+    ret = write_temp_config_str(TEST_CONFIG_TIMEOUT_NEVER, &path, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+
+    config = lc_config_new();
+    ret = lc_config_load_from_path(config, path, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+
+    g_assert_cmpint(lc_config_get_session_timeout_minutes(config), ==, -1);
+
+    g_unlink(path);
+}
+
+/* Config with timeout_minutes: 0 (should clamp to default 30) */
+static const gchar *TEST_CONFIG_TIMEOUT_ZERO =
+    "agent:\n"
+    "  name: timeout-zero\n"
+    "\n"
+    "session:\n"
+    "  timeout_minutes: 0\n";
+
+/**
+ * test_config_timeout_zero_defaults:
+ *
+ * timeout_minutes: 0 must default to 30, not 0.
+ */
+static void
+test_config_timeout_zero_defaults(void)
+{
+    g_autoptr(LcConfig) config = NULL;
+    g_autoptr(GError)   error  = NULL;
+    g_autofree gchar   *path   = NULL;
+    gboolean            ret;
+
+    ret = write_temp_config_str(TEST_CONFIG_TIMEOUT_ZERO, &path, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+
+    config = lc_config_new();
+    ret = lc_config_load_from_path(config, path, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+
+    g_assert_cmpint(lc_config_get_session_timeout_minutes(config), ==, 30);
+
+    g_unlink(path);
+}
+
+/* Config with routing_mode: room */
+static const gchar *TEST_CONFIG_ROOM_MODE =
+    "agent:\n"
+    "  name: room-mode\n"
+    "\n"
+    "session:\n"
+    "  routing_mode: room\n";
+
+/**
+ * test_config_routing_mode_room:
+ *
+ * routing_mode: room must parse to LC_ROUTING_MODE_ROOM.
+ */
+static void
+test_config_routing_mode_room(void)
+{
+    g_autoptr(LcConfig) config = NULL;
+    g_autoptr(GError)   error  = NULL;
+    g_autofree gchar   *path   = NULL;
+    gboolean            ret;
+
+    ret = write_temp_config_str(TEST_CONFIG_ROOM_MODE, &path, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+
+    config = lc_config_new();
+    ret = lc_config_load_from_path(config, path, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+
+    g_assert_cmpint(lc_config_get_routing_mode(config), ==,
+                    LC_ROUTING_MODE_ROOM);
+
+    g_unlink(path);
+}
+
+/* Config with workspace containing tilde */
+static const gchar *TEST_CONFIG_TILDE =
+    "agent:\n"
+    "  name: tilde-test\n"
+    "  workspace: ~/my-workspace\n"
+    "\n"
+    "session:\n"
+    "  persist_dir: ~/my-sessions\n";
+
+/**
+ * test_config_tilde_expansion:
+ *
+ * Paths with ~ should be expanded to the home directory.
+ */
+static void
+test_config_tilde_expansion(void)
+{
+    g_autoptr(LcConfig) config = NULL;
+    g_autoptr(GError)   error  = NULL;
+    g_autofree gchar   *path   = NULL;
+    g_autofree gchar   *expected_ws  = NULL;
+    g_autofree gchar   *expected_dir = NULL;
+    gboolean            ret;
+
+    ret = write_temp_config_str(TEST_CONFIG_TILDE, &path, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+
+    config = lc_config_new();
+    ret = lc_config_load_from_path(config, path, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+
+    expected_ws = g_build_filename(g_get_home_dir(), "my-workspace", NULL);
+    expected_dir = g_build_filename(g_get_home_dir(), "my-sessions", NULL);
+
+    g_assert_cmpstr(lc_config_get_agent_workspace(config), ==, expected_ws);
+    g_assert_cmpstr(lc_config_get_session_persist_dir(config), ==, expected_dir);
+
+    g_unlink(path);
+}
+
+/**
+ * test_config_unloaded_returns_defaults:
+ *
+ * An LcConfig that was never loaded must return safe defaults,
+ * not crash.
+ */
+static void
+test_config_unloaded_returns_defaults(void)
+{
+    g_autoptr(LcConfig) config = NULL;
+
+    config = lc_config_new();
+
+    g_assert_null(lc_config_get_agent_name(config));
+    g_assert_null(lc_config_get_agent_workspace(config));
+    g_assert_null(lc_config_get_ai_model(config));
+    g_assert_cmpint(lc_config_get_max_sessions(config), ==, 10);
+    g_assert_cmpint(lc_config_get_session_timeout_minutes(config), ==, 30);
+    g_assert_false(lc_config_get_channel_enabled(config, "matrix"));
+    g_assert_null(lc_config_get_hooks(config));
+    g_assert_false(lc_config_get_heartbeat_enabled(config));
+}
+
+/* ========================================================================= */
 /* main                                                                      */
 /* ========================================================================= */
 
@@ -794,6 +1029,20 @@ main(int argc, char *argv[])
                     test_config_message_permissions);
     g_test_add_func("/config/permissions-absent",
                     test_config_permissions_absent);
+
+    /* edge cases */
+    g_test_add_func("/config/minimal",
+                    test_config_minimal);
+    g_test_add_func("/config/timeout-never-expire",
+                    test_config_timeout_never_expire);
+    g_test_add_func("/config/timeout-zero-defaults",
+                    test_config_timeout_zero_defaults);
+    g_test_add_func("/config/routing-mode-room",
+                    test_config_routing_mode_room);
+    g_test_add_func("/config/tilde-expansion",
+                    test_config_tilde_expansion);
+    g_test_add_func("/config/unloaded-returns-defaults",
+                    test_config_unloaded_returns_defaults);
 
     return g_test_run();
 }

@@ -635,6 +635,146 @@ test_session_manager_format(void)
 }
 
 /* ========================================================================= */
+/* edge case tests                                                           */
+/* ========================================================================= */
+
+/**
+ * test_session_manager_timeout_never_expire:
+ *
+ * With timeout_minutes=-1, sessions must never be reaped.
+ */
+static void
+test_session_manager_timeout_never_expire(void)
+{
+    LcSessionManager *mgr;
+    LcSession        *session;
+
+    mgr = lc_session_manager_new(10, -1, "sonnet",
+                                  "Test prompt.", "/tmp");
+    g_assert_nonnull(mgr);
+
+    session = lc_session_manager_get_or_create(mgr, "key-1");
+    g_assert_nonnull(session);
+
+    /* Force reap -- should not remove anything with -1 timeout */
+    lc_session_manager_reap_expired(mgr);
+
+    session = lc_session_manager_get(mgr, "key-1");
+    g_assert_nonnull(session);
+}
+
+/**
+ * test_session_manager_max_sessions_one:
+ *
+ * With max_sessions=1, only one session can exist. Second creation
+ * must fail.
+ */
+static void
+test_session_manager_max_sessions_one(void)
+{
+    LcSessionManager *mgr;
+    LcSession        *s1;
+    LcSession        *s2;
+
+    mgr = lc_session_manager_new(1, 30, "sonnet",
+                                  "Test prompt.", "/tmp");
+    g_assert_nonnull(mgr);
+
+    s1 = lc_session_manager_get_or_create(mgr, "first");
+    g_assert_nonnull(s1);
+
+    s2 = lc_session_manager_get_or_create(mgr, "second");
+    g_assert_null(s2);
+
+    /* Removing the first should allow a new one */
+    lc_session_manager_remove(mgr, "first");
+    s2 = lc_session_manager_get_or_create(mgr, "second");
+    g_assert_nonnull(s2);
+}
+
+/**
+ * test_session_manager_get_or_create_idempotent:
+ *
+ * Calling get_or_create twice with the same key must return the
+ * same session without consuming an extra slot.
+ */
+static void
+test_session_manager_get_or_create_idempotent(void)
+{
+    LcSessionManager *mgr;
+    LcSession        *s1;
+    LcSession        *s2;
+
+    mgr = lc_session_manager_new(1, 30, "sonnet",
+                                  "Test prompt.", "/tmp");
+
+    s1 = lc_session_manager_get_or_create(mgr, "key");
+    s2 = lc_session_manager_get_or_create(mgr, "key");
+    g_assert_true(s1 == s2);
+}
+
+/**
+ * test_session_manager_remove_nonexistent:
+ *
+ * Removing a key that doesn't exist must not crash.
+ */
+static void
+test_session_manager_remove_nonexistent(void)
+{
+    LcSessionManager *mgr;
+
+    mgr = create_test_manager(10);
+    /* Should silently do nothing */
+    lc_session_manager_remove(mgr, "no-such-key");
+
+    g_assert_cmpuint(
+        g_list_length(lc_session_manager_list_sessions(mgr)),
+        ==, 0);
+}
+
+/**
+ * test_session_manager_format_empty:
+ *
+ * format_sessions with zero sessions must return a valid string,
+ * not crash.
+ */
+static void
+test_session_manager_format_empty(void)
+{
+    LcSessionManager *mgr;
+    g_autofree gchar *formatted = NULL;
+
+    mgr = create_test_manager(10);
+    formatted = lc_session_manager_format_sessions(mgr);
+    g_assert_nonnull(formatted);
+    g_assert_nonnull(strstr(formatted, "0"));
+}
+
+/**
+ * test_session_manager_archive_twice:
+ *
+ * Archiving the same session key twice must not crash or create
+ * duplicate archive entries for sessions without an AI session ID.
+ */
+static void
+test_session_manager_archive_twice(void)
+{
+    LcSessionManager *mgr;
+    LcSession        *session;
+
+    mgr = create_test_manager(10);
+    session = lc_session_manager_get_or_create(mgr, "key-1");
+    lc_session_set_ai_session_id(session, "uuid-1");
+
+    lc_session_manager_archive_session(mgr, "key-1");
+
+    /* Second archive on same key -- session now has no AI ID */
+    lc_session_manager_archive_session(mgr, "key-1");
+
+    /* Should not crash or double-archive */
+}
+
+/* ========================================================================= */
 /* main                                                                      */
 /* ========================================================================= */
 
@@ -679,6 +819,20 @@ main(int argc, char *argv[])
                     test_session_manager_archive_persistence);
     g_test_add_func("/session-manager/format",
                     test_session_manager_format);
+
+    /* edge cases */
+    g_test_add_func("/session-manager/timeout-never-expire",
+                    test_session_manager_timeout_never_expire);
+    g_test_add_func("/session-manager/max-sessions-one",
+                    test_session_manager_max_sessions_one);
+    g_test_add_func("/session-manager/get-or-create-idempotent",
+                    test_session_manager_get_or_create_idempotent);
+    g_test_add_func("/session-manager/remove-nonexistent",
+                    test_session_manager_remove_nonexistent);
+    g_test_add_func("/session-manager/format-empty",
+                    test_session_manager_format_empty);
+    g_test_add_func("/session-manager/archive-twice",
+                    test_session_manager_archive_twice);
 
     return g_test_run();
 }

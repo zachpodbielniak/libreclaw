@@ -31,6 +31,7 @@ struct _LcMatrixChannel
     gboolean        require_mention;
     GStrv           rooms;
     GStrv           allowed_without_mention;
+    gsize           reply_context_limit;
 
     /* Runtime state */
     SoupSession    *soup;
@@ -613,9 +614,24 @@ fetch_reply_context(
     if (display_name == NULL)
         display_name = sender;
 
-    result = g_strdup_printf("[reply to %s: %s]\n\n",
-                             display_name ? display_name : "unknown",
-                             body);
+    /* Truncate very long original bodies to prevent unbounded growth.
+     * The limit is configurable via reply_context_limit (default 500).
+     * A limit of 0 disables truncation entirely. */
+    {
+        gsize body_len = strlen(body);
+        gsize limit    = self->reply_context_limit;
+
+        if (limit > 0 && body_len > limit) {
+            g_autofree gchar *truncated = g_strndup(body, limit);
+            result = g_strdup_printf("[reply to %s: %s...]\n\n",
+                                     display_name ? display_name : "unknown",
+                                     truncated);
+        } else {
+            result = g_strdup_printf("[reply to %s: %s]\n\n",
+                                     display_name ? display_name : "unknown",
+                                     body);
+        }
+    }
 
     g_debug("matrix-channel: fetched reply context for %s", event_id);
     return result;
@@ -1879,10 +1895,11 @@ lc_matrix_channel_new(
     g_return_val_if_fail(user_id != NULL, NULL);
 
     self = (LcMatrixChannel *)g_object_new(LC_TYPE_MATRIX_CHANNEL, NULL);
-    self->homeserver      = g_strdup(homeserver);
-    self->user_id         = g_strdup(user_id);
-    self->access_token    = g_strdup(access_token);
-    self->require_mention = require_mention;
+    self->homeserver           = g_strdup(homeserver);
+    self->user_id              = g_strdup(user_id);
+    self->access_token         = g_strdup(access_token);
+    self->require_mention      = require_mention;
+    self->reply_context_limit  = 500;
 
     return self;
 }
@@ -1945,6 +1962,27 @@ lc_matrix_channel_set_access_token_file(
 
     g_free(self->access_token_file);
     self->access_token_file = g_strdup(path);
+}
+
+/**
+ * lc_matrix_channel_set_reply_context_limit:
+ * @self: an #LcMatrixChannel
+ * @limit: maximum number of characters to include from the original
+ *   message body when constructing reply context. Use 0 for unlimited.
+ *
+ * Sets the truncation limit for reply context bodies. When a message
+ * is a reply, the original message body is included as context for the
+ * AI. This limit prevents excessively long original messages from
+ * dominating the prompt.
+ */
+void
+lc_matrix_channel_set_reply_context_limit(
+    LcMatrixChannel *self,
+    gsize            limit
+){
+    g_return_if_fail(LC_IS_MATRIX_CHANNEL(self));
+
+    self->reply_context_limit = limit;
 }
 
 /**

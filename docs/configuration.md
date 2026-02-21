@@ -70,6 +70,7 @@ channels:
       - "!abc123:matrix.example.com"
       - "!def456:matrix.example.com"
     require_mention: true
+    reply_context_limit: 500       # max chars of quoted message in replies (0 = unlimited)
     allowed_without_mention:
       - "!dm-room:matrix.example.com"
     # track_messages: true
@@ -222,6 +223,7 @@ HTTP).
 | `rooms` | list of strings | no | — | List of Matrix room IDs to monitor (e.g., `!abc123:example.com`). If omitted, the bot monitors all joined rooms. |
 | `require_mention` | boolean | no | `false` | When `true`, only process messages that mention the bot's user ID. |
 | `allowed_without_mention` | list of strings | no | — | Room IDs that bypass `require_mention`. Useful for DM rooms where you always want the bot to respond. |
+| `reply_context_limit` | integer | no | `500` | Maximum number of characters to include from the original message body when constructing reply context. When a user replies to a message, the original body is truncated to this length before being prepended as context for the AI. Set to `0` to disable truncation (include the full original body). |
 | `track_messages` | boolean | no | `false` | Enable in-flight message tracking for this channel. See [Messages](#section-messages). |
 
 #### Access Token File Format
