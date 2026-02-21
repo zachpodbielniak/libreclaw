@@ -1054,6 +1054,28 @@ on_channels_connected(
  *   4. Get or create a session via the session manager
  *   5. Dispatch the message for async AI processing
  */
+
+/* ------------------------------------------------------------------ */
+/* Reply context helper                                                */
+/* ------------------------------------------------------------------ */
+
+const gchar *
+lc_app_skip_reply_context(const gchar *body)
+{
+    const gchar *end;
+
+    if (body == NULL)
+        return NULL;
+
+    if (g_str_has_prefix(body, "[reply to ")) {
+        end = strstr(body, "]\n\n");
+        if (end != NULL)
+            return end + 3;
+    }
+
+    return body;
+}
+
 static void
 on_message_received(
     LcChannelManager *manager,
@@ -1124,10 +1146,14 @@ on_message_received(
             GPtrArray   *cmd_plugins;
             guint        ci;
             const gchar *body;
+            const gchar *cmd_body;
 
             cmd_plugins = lc_plugin_manager_get_command_plugins(
                 self->plugin_manager);
             body = lc_inbound_message_get_body(check_msg);
+
+            /* Skip reply context prefix so commands work in replies */
+            cmd_body = lc_app_skip_reply_context(body);
 
             for (ci = 0; ci < cmd_plugins->len; ci++) {
                 LcCommandHandler            *handler;
@@ -1138,8 +1164,8 @@ on_message_received(
                     g_ptr_array_index(cmd_plugins, ci));
                 prefix  = lc_command_handler_get_command_prefix(handler);
 
-                if (prefix != NULL && body != NULL &&
-                    g_str_has_prefix(body, prefix))
+                if (prefix != NULL && cmd_body != NULL &&
+                    g_str_has_prefix(cmd_body, prefix))
                 {
                     response = lc_command_handler_handle_command(
                         handler, (LcInboundMessage *)check_msg);
@@ -1158,11 +1184,15 @@ on_message_received(
     {
         const LcInboundMessage *check_msg;
         const gchar            *body;
+        const gchar            *cmd_body;
 
         check_msg = (filtered_msg != NULL) ? filtered_msg : msg;
         body = lc_inbound_message_get_body(check_msg);
 
-        if (body != NULL && body[0] == '!') {
+        /* Skip reply context prefix so commands work in replies */
+        cmd_body = lc_app_skip_reply_context(body);
+
+        if (cmd_body != NULL && cmd_body[0] == '!') {
             const gchar *channel_id;
             const gchar *room_id;
             const gchar *thread_id;
@@ -1176,12 +1206,12 @@ on_message_received(
             thread_id  = lc_inbound_message_get_thread_id(check_msg);
 
             /* extract command word: "!foo bar" -> "foo" */
-            space = strchr(body + 1, ' ');
+            space = strchr(cmd_body + 1, ' ');
             if (space != NULL)
-                cmd_word_len = (gsize)(space - (body + 1));
+                cmd_word_len = (gsize)(space - (cmd_body + 1));
             else
-                cmd_word_len = strlen(body + 1);
-            cmd_word = body + 1;
+                cmd_word_len = strlen(cmd_body + 1);
+            cmd_word = cmd_body + 1;
 
             /* ---- Built-in !help ---- */
             if (cmd_word_len == 4 &&

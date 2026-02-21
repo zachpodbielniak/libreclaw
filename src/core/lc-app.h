@@ -59,4 +59,21 @@ lc_app_run(LcApp *self);
 void
 lc_app_quit(LcApp *self);
 
+/**
+ * lc_app_skip_reply_context:
+ * @body: message body that may contain a reply context prefix
+ *
+ * If @body begins with a reply context prefix of the form
+ * "[reply to ...]\n\n", returns a pointer past the prefix.
+ * Otherwise returns @body unchanged. If @body is %NULL,
+ * returns %NULL.
+ *
+ * The returned pointer points into the original @body string;
+ * no allocation is performed.
+ *
+ * Returns: (transfer none): pointer past the reply prefix, or @body
+ */
+const gchar *
+lc_app_skip_reply_context(const gchar *body);
+
 G_END_DECLS
