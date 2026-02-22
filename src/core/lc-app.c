@@ -2852,15 +2852,42 @@ on_process_message_finish(
 
     outbound = lc_session_process_message_finish(session, result, &error);
     if (outbound == NULL) {
-        g_warning("Message processing failed: %s",
-                  error ? error->message : "unknown error");
+        const gchar *err_msg;
+
+        err_msg = error ? error->message : "unknown error";
+
+        g_warning("Message processing failed: %s", err_msg);
 
         /* Audit: record processing error */
         if (app->audit_log != NULL) {
             lc_audit_log_record(app->audit_log, "error",
                                  data->channel_id, data->room_id,
-                                 NULL, NULL,
-                                 error ? error->message : "unknown error");
+                                 NULL, NULL, err_msg);
+        }
+
+        /* Notify the originating room about the failure */
+        {
+            LcChannel         *err_channel;
+            LcOutboundMessage *err_reply;
+
+            err_channel = lc_channel_manager_get_channel(
+                app->channel_manager, data->channel_id);
+
+            if (err_channel != NULL) {
+                err_reply = lc_outbound_message_new(
+                    data->channel_id,
+                    data->room_id,
+                    NULL,           /* target_user */
+                    "Sorry, I ran into an error processing that message. "
+                    "Please try again.",
+                    NULL,           /* html_body   */
+                    lc_inbound_message_get_thread_id(data->inbound)
+                );
+
+                lc_channel_send_message_async(err_channel, err_reply,
+                                               NULL, NULL, NULL);
+                lc_outbound_message_free(err_reply);
+            }
         }
 
         g_clear_error(&error);
