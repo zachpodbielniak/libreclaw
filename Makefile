@@ -12,8 +12,10 @@
 
 include config.mk
 
-# Capture git commit SHA for version info
-GIT_SHA := $(shell git rev-parse --short=12 HEAD 2>/dev/null || echo "unknown")
+# Capture git commit SHA for version info; append -UNSTAGED if working tree is dirty
+GIT_SHA_BASE := $(shell git rev-parse --short=12 HEAD 2>/dev/null || echo "unknown")
+GIT_DIRTY    := $(shell git diff --quiet && git diff --cached --quiet || echo "-UNSTAGED")
+GIT_SHA      := $(GIT_SHA_BASE)$(GIT_DIRTY)
 CFLAGS_VERSION := -DLC_GIT_SHA=\"$(GIT_SHA)\"
 
 # Public headers (to be installed)
