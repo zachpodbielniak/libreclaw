@@ -848,12 +848,6 @@ process_message_thread_func(
         response_text = ai_response_get_text(response);
     }
 
-    if (response_text == NULL && error == NULL) {
-        /* CLI response returned NULL text without an error */
-        g_set_error_literal(&error, LC_ERROR, LC_ERROR_AI_PARSE,
-                            "AI response contained no text content");
-    }
-
     if (error != NULL) {
         g_warning("Session '%s': AI call failed: %s",
                   self->session_key, error->message);
@@ -862,7 +856,29 @@ process_message_thread_func(
         return;
     }
 
+    if (response_text == NULL && response != NULL &&
+        ai_response_has_tool_use(response))
+    {
+        /*
+         * The response contained tool_use blocks but no text content.
+         * This is valid behavior -- the AI may be performing tool calls
+         * (e.g., reading files) before producing a text response.
+         * Return success with no outbound message.
+         */
+        g_info("Session '%s': response contained tool use but no text "
+               "(stop_reason=%s)",
+               self->session_key,
+               ai_stop_reason_to_string(
+                   ai_response_get_stop_reason(response)));
+
+        self->last_activity = g_get_real_time() / G_USEC_PER_SEC;
+        self->state = LC_SESSION_STATE_IDLE;
+        g_task_return_pointer(task, NULL, NULL);
+        return;
+    }
+
     if (response_text == NULL) {
+        /* Response had neither text nor tool_use -- genuinely empty */
         self->state = LC_SESSION_STATE_ERROR;
         g_task_return_new_error(task,
                                 LC_ERROR,
