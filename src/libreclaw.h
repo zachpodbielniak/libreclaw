@@ -38,6 +38,7 @@
 #include "session/lc-message-tracker.h"
 
 #include "config/lc-config.h"
+#include "config/lc-room-config.h"
 
 #include "cron/lc-cron-job.h"
 #include "cron/lc-cron-scheduler.h"

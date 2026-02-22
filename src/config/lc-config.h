@@ -594,6 +594,22 @@ lc_config_get_heartbeat_output_thread(LcConfig *self);
 const gchar *
 lc_config_get_heartbeat_model(LcConfig *self);
 
+/* ---- Per-room configuration ---- */
+
+/**
+ * lc_config_get_matrix_room_configs:
+ * @self: an #LcConfig
+ *
+ * Parses the channels.matrix.rooms YAML sequence as an array of
+ * room config objects. Each element must be a mapping with "room_id"
+ * (required) and "model" (optional).
+ *
+ * Returns: (transfer none) (element-type LcRoomConfig) (nullable): a
+ *   #GPtrArray of #LcRoomConfig, or %NULL if not configured
+ */
+GPtrArray *
+lc_config_get_matrix_room_configs(LcConfig *self);
+
 /*
  * Signals:
  *

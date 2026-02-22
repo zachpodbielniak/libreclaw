@@ -64,6 +64,10 @@ struct _LcConfig {
     gchar       *heartbeat_model;       /* nullable: per-heartbeat model */
     gboolean     heartbeat_suppress_ok;
     gboolean     heartbeat_parsed;
+
+    /* per-room config cache */
+    GPtrArray   *room_configs;          /* (element-type LcRoomConfig) */
+    gboolean     room_configs_parsed;
 };
 
 G_DEFINE_FINAL_TYPE(LcConfig, lc_config, G_TYPE_OBJECT)
@@ -148,6 +152,7 @@ lc_config_dispose(GObject *object)
     g_clear_pointer(&self->heartbeat_out_room, g_free);
     g_clear_pointer(&self->heartbeat_out_thread, g_free);
     g_clear_pointer(&self->heartbeat_model, g_free);
+    g_clear_pointer(&self->room_configs, g_ptr_array_unref);
 
     G_OBJECT_CLASS(lc_config_parent_class)->dispose(object);
 }
@@ -206,6 +211,8 @@ lc_config_init(LcConfig *self)
     self->heartbeat_out_thread    = NULL;
     self->heartbeat_model         = NULL;
     self->heartbeat_parsed        = FALSE;
+    self->room_configs            = NULL;
+    self->room_configs_parsed     = FALSE;
 }
 
 /* ------------------------------------------------------------------ */
@@ -275,6 +282,8 @@ lc_config_load_from_path(
     g_clear_pointer(&self->heartbeat_out_thread, g_free);
     g_clear_pointer(&self->heartbeat_model, g_free);
     self->heartbeat_parsed = FALSE;
+    g_clear_pointer(&self->room_configs, g_ptr_array_unref);
+    self->room_configs_parsed = FALSE;
     g_clear_pointer(&self->ai_models, g_strfreev);
 
     self->config_path = g_strdup(path);
@@ -2091,4 +2100,73 @@ lc_config_get_heartbeat_model(LcConfig *self)
     g_return_val_if_fail(LC_IS_CONFIG(self), NULL);
     ensure_heartbeat_parsed(self);
     return self->heartbeat_model;
+}
+
+/* ---- Per-room configuration ---- */
+
+/**
+ * lc_config_get_matrix_room_configs:
+ * @self: an #LcConfig
+ *
+ * Parses the channels.matrix.rooms YAML sequence as an array of
+ * room config objects. Each element is a mapping with "room_id"
+ * (required) and "model" (optional).
+ *
+ * Returns: (transfer none) (element-type LcRoomConfig) (nullable):
+ *   a #GPtrArray of #LcRoomConfig, or %NULL if not configured
+ */
+GPtrArray *
+lc_config_get_matrix_room_configs(LcConfig *self)
+{
+    YamlMapping  *ch;
+    YamlSequence *seq;
+    guint         len;
+    guint         ri;
+
+    g_return_val_if_fail(LC_IS_CONFIG(self), NULL);
+
+    if (self->room_configs_parsed)
+        return self->room_configs;
+
+    self->room_configs_parsed = TRUE;
+
+    ch = get_channel_mapping(self, "matrix");
+    if (ch == NULL)
+        return NULL;
+
+    seq = yaml_mapping_get_sequence_member(ch, "rooms");
+    if (seq == NULL)
+        return NULL;
+
+    len = yaml_sequence_get_length(seq);
+    self->room_configs = g_ptr_array_new_with_free_func(
+        (GDestroyNotify)lc_room_config_free);
+
+    for (ri = 0; ri < len; ri++) {
+        YamlNode    *node;
+        YamlMapping *entry;
+        const gchar *room_id;
+        const gchar *model;
+
+        node = yaml_sequence_get_element(seq, ri);
+        if (yaml_node_get_node_type(node) != YAML_NODE_MAPPING) {
+            g_warning("Room entry %u: not a mapping, skipping", ri);
+            continue;
+        }
+
+        entry = yaml_node_get_mapping(node);
+
+        room_id = yaml_mapping_get_string_member(entry, "room_id");
+        if (room_id == NULL) {
+            g_warning("Room entry %u: missing 'room_id', skipping", ri);
+            continue;
+        }
+
+        model = yaml_mapping_get_string_member(entry, "model");
+
+        g_ptr_array_add(self->room_configs,
+                        lc_room_config_new(room_id, model));
+    }
+
+    return self->room_configs;
 }

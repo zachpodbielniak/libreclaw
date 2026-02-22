@@ -1514,6 +1514,110 @@ test_config_heartbeat_model_absent(void)
     g_unlink(path);
 }
 
+/* ---- Per-room configuration tests ---- */
+
+static const gchar *TEST_CONFIG_ROOM_CONFIGS =
+    "agent:\n"
+    "  name: test-agent\n"
+    "  workspace: /tmp/test-workspace\n"
+    "\n"
+    "ai:\n"
+    "  model: opus\n"
+    "\n"
+    "channels:\n"
+    "  matrix:\n"
+    "    enabled: true\n"
+    "    homeserver: https://matrix.example.com\n"
+    "    user_id: \"@bot:example.com\"\n"
+    "    rooms:\n"
+    "      - room_id: \"!room1:example.com\"\n"
+    "        model: \"sonnet\"\n"
+    "      - room_id: \"!room2:example.com\"\n"
+    "      - room_id: \"!room3:example.com\"\n"
+    "        model: \"haiku\"\n"
+    "\n"
+    "session:\n"
+    "  max_sessions: 5\n"
+    "  timeout_minutes: 15\n";
+
+/**
+ * test_config_room_configs:
+ *
+ * Loads a config with three room entries (two with model overrides,
+ * one without) and verifies parsing.
+ */
+static void
+test_config_room_configs(void)
+{
+    g_autoptr(LcConfig) config = NULL;
+    g_autoptr(GError)   error  = NULL;
+    g_autofree gchar   *path   = NULL;
+    gboolean            ret;
+    GPtrArray          *rooms;
+    LcRoomConfig       *rc0;
+    LcRoomConfig       *rc1;
+    LcRoomConfig       *rc2;
+
+    ret = write_temp_config_str(TEST_CONFIG_ROOM_CONFIGS, &path, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+
+    config = lc_config_new();
+    ret = lc_config_load_from_path(config, path, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+
+    rooms = lc_config_get_matrix_room_configs(config);
+    g_assert_nonnull(rooms);
+    g_assert_cmpuint(rooms->len, ==, 3);
+
+    rc0 = (LcRoomConfig *)g_ptr_array_index(rooms, 0);
+    g_assert_cmpstr(lc_room_config_get_room_id(rc0), ==,
+                    "!room1:example.com");
+    g_assert_cmpstr(lc_room_config_get_model(rc0), ==, "sonnet");
+
+    rc1 = (LcRoomConfig *)g_ptr_array_index(rooms, 1);
+    g_assert_cmpstr(lc_room_config_get_room_id(rc1), ==,
+                    "!room2:example.com");
+    g_assert_null(lc_room_config_get_model(rc1));
+
+    rc2 = (LcRoomConfig *)g_ptr_array_index(rooms, 2);
+    g_assert_cmpstr(lc_room_config_get_room_id(rc2), ==,
+                    "!room3:example.com");
+    g_assert_cmpstr(lc_room_config_get_model(rc2), ==, "haiku");
+
+    g_unlink(path);
+}
+
+/**
+ * test_config_room_configs_absent:
+ *
+ * Loads a minimal config without a rooms section and verifies
+ * the getter returns NULL.
+ */
+static void
+test_config_room_configs_absent(void)
+{
+    g_autoptr(LcConfig) config = NULL;
+    g_autoptr(GError)   error  = NULL;
+    g_autofree gchar   *path   = NULL;
+    gboolean            ret;
+
+    ret = write_temp_config(&path, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+
+    config = lc_config_new();
+    ret = lc_config_load_from_path(config, path, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+
+    /* No matrix rooms section => NULL */
+    g_assert_null(lc_config_get_matrix_room_configs(config));
+
+    g_unlink(path);
+}
+
 /* ========================================================================= */
 /* main                                                                      */
 /* ========================================================================= */
@@ -1589,6 +1693,12 @@ main(int argc, char *argv[])
                     test_config_heartbeat_model);
     g_test_add_func("/config/heartbeat-model-absent",
                     test_config_heartbeat_model_absent);
+
+    /* per-room configuration */
+    g_test_add_func("/config/room-configs",
+                    test_config_room_configs);
+    g_test_add_func("/config/room-configs-absent",
+                    test_config_room_configs_absent);
 
     return g_test_run();
 }

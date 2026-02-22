@@ -70,8 +70,9 @@ channels:
     user_id: "@libreclaw:matrix.example.com"
     access_token_file: "~/.libreclaw/credentials/matrix_credentials.json"
     rooms:
-      - "!abc123:matrix.example.com"
-      - "!def456:matrix.example.com"
+      - room_id: "!abc123:matrix.example.com"
+      - room_id: "!def456:matrix.example.com"
+        model: "sonnet"            # optional: override global model for this room
     require_mention: true
     reply_context_limit: 500       # max chars of quoted message in replies (0 = unlimited)
     allowed_without_mention:
@@ -246,7 +247,7 @@ HTTP).
 | `homeserver` | string | yes (if enabled) | — | Full URL of the Matrix homeserver (e.g., `https://matrix.example.com`). |
 | `user_id` | string | yes (if enabled) | — | Fully qualified Matrix user ID for the bot (e.g., `@bot:example.com`). |
 | `access_token_file` | string | yes (if enabled) | — | Path to a file containing the Matrix access token. Tilde-expanded. |
-| `rooms` | list of strings | no | — | List of Matrix room IDs to monitor (e.g., `!abc123:example.com`). If omitted, the bot monitors all joined rooms. |
+| `rooms` | list of objects | no | — | List of rooms to monitor. Each entry is an object with `room_id` (required) and `model` (optional). If omitted, the bot monitors all joined rooms. See [Per-Room Configuration](#per-room-configuration) below. |
 | `require_mention` | boolean | no | `false` | When `true`, only process messages that mention the bot's user ID. |
 | `allowed_without_mention` | list of strings | no | — | Room IDs that bypass `require_mention`. Useful for DM rooms where you always want the bot to respond. |
 | `reply_context_limit` | integer | no | `500` | Maximum number of characters to include from the original message body when constructing reply context. When a user replies to a message, the original body is truncated to this length before being prepended as context for the AI. Set to `0` to disable truncation (include the full original body). |
@@ -273,6 +274,31 @@ first connect, it performs an initial sync (backfill is skipped) to
 establish a `since` token, then long-polls for incremental updates.
 Only `m.room.message` events are processed. Connection failures trigger
 exponential-backoff reconnection.
+
+#### Per-Room Configuration
+
+Each entry in `rooms` is an object with the following fields:
+
+| Field | Type | Required | Description |
+|-------|------|----------|-------------|
+| `room_id` | string | yes | Matrix room ID to monitor (e.g., `!abc123:example.com`). |
+| `model` | string | no | AI model to use for sessions in this room. Overrides the global `ai.model`. Useful for running cheaper models in low-priority rooms. |
+
+```yaml
+channels:
+  matrix:
+    rooms:
+      - room_id: "!main-chat:example.com"         # uses global ai.model
+      - room_id: "!ops-room:example.com"
+        model: "sonnet"                            # overrides to sonnet
+      - room_id: "!low-priority:example.com"
+        model: "haiku"                             # cheapest model
+```
+
+The model override applies to every message in that room. If a user runs
+`!swap_model` to change the session model, it will be reset to the
+room's configured model on the next message. Rooms without a `model:`
+field use the global `ai.model` as normal.
 
 ### `channels.local`
 
@@ -536,6 +562,7 @@ orders that the agent reviews at regular intervals.
 | `interval_seconds` | integer | no | `1800` | How often the heartbeat fires, in seconds. Default is 30 minutes. |
 | `file` | string | no | `"HEARTBEAT.md"` | Filename to read, relative to `agent.workspace`. If the file does not exist at fire time, the heartbeat is silently skipped. |
 | `prompt` | string | no | *(see below)* | Prompt template sent to the AI. The file contents are appended after this prompt. |
+| `model` | string | no | — | AI model to use for the heartbeat session. Overrides the global `ai.model`. Useful for running the heartbeat on a cheaper model. |
 | `output` | mapping | no | — | Optional output routing. Same format as cron job output. |
 | `output.channel` | string | no | — | Channel ID to send results to. |
 | `output.room` | string | no | — | Target room within the channel. |
@@ -608,6 +635,7 @@ either a shell command or an AI prompt.
 | `prompt` | string | conditional | — | AI prompt to send. Required when `payload_kind` is `"ai_prompt"`. Routed through a dedicated session keyed as `cron::name`. |
 | `template` | string | conditional | — | Report template with `{{placeholder}}` variables. Required when `payload_kind` is `"report"`. See Report Templates below. |
 | `enabled` | boolean | no | `true` | Enable or disable this job. |
+| `model` | string | no | — | AI model to use for this job's session. Overrides the global `ai.model`. Useful for running routine checks on a cheaper model. Only applies to `ai_prompt` and `report` jobs. |
 | `output` | mapping | no | — | Optional output routing. If set, job results are sent to the specified channel. |
 | `output.channel` | string | no | — | Channel ID to send results to (e.g., `"matrix"`, `"local"`). Required for output to work. |
 | `output.room` | string | no | — | Target room ID within the channel. Optional. |
@@ -652,6 +680,18 @@ cron:
     output:
       channel: "matrix"
       room: "!reports:example.com"
+```
+
+**AI prompt with model override** -- use a cheaper model for routine checks:
+
+```yaml
+cron:
+  - name: "email-check"
+    interval_seconds: 1800
+    payload_kind: "ai_prompt"
+    prompt: "Check for any forwarded emails that need attention"
+    model: "haiku"                 # use haiku instead of global model
+    enabled: true
 ```
 
 AI prompt jobs get their own persistent session (keyed as
@@ -864,7 +904,7 @@ channels:
     user_id: "@matrixbot:example.com"
     access_token_file: "~/.libreclaw/matrix-token"
     rooms:
-      - "!abc123:example.com"
+      - room_id: "!abc123:example.com"
     require_mention: true
     allowed_without_mention:
       - "!dm-room:example.com"

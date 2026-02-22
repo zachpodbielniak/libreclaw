@@ -102,6 +102,33 @@ close + remove).
 
 **Usage:** `!rm_session a1b2c3d4-e5f6-7890-abcd-ef1234567890`
 
+### `!model`
+
+Shows the AI model currently in use for the caller's active session.
+
+**Permission:** `session.command_allowed_users`
+
+**Example response:** `Current model: claude-sonnet-4-6`
+
+### `!swap_model <model> [session_key]`
+
+Changes the AI model for a session at runtime.
+
+- `!swap_model sonnet` -- changes the model for the caller's current
+  session.
+- `!swap_model haiku cron::email-check` -- changes the model for a
+  specific session by key.
+
+**Permission:** `session.command_allowed_users`
+
+**Notes:**
+
+- The new model takes effect immediately for the next AI call.
+- If the room has a `model:` override in `channels.matrix.rooms`, the
+  per-room model is re-applied on each incoming message and will
+  reset any `!swap_model` change.
+- Session keys can be found via `!list_sessions`.
+
 ---
 
 ## Permissions
@@ -123,7 +150,7 @@ messages:
 
 | Config key | Gates |
 |------------|-------|
-| `session.command_allowed_users` | `!list_sessions`, `!close_session`, `!switch_session`, `!rm_session` |
+| `session.command_allowed_users` | `!list_sessions`, `!close_session`, `!switch_session`, `!rm_session`, `!model`, `!swap_model` |
 | `messages.command_allowed_users` | `!messages`, `!rm_message` |
 
 Sender IDs are matched exactly. For Matrix, this is the full MXID

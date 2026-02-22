@@ -1126,7 +1126,6 @@ lc_app_run(LcApp *self)
         const gchar    *access_token;
         const gchar    *token_file;
         gboolean        require_mention;
-        GStrv           rooms;
         LcMatrixChannel *matrix;
 
         homeserver      = lc_config_get_channel_string(self->config, "matrix", "homeserver");
@@ -1155,10 +1154,30 @@ lc_app_run(LcApp *self)
             lc_matrix_channel_set_access_token_file(matrix, expanded);
         }
 
-        /* optional: room filter */
-        rooms = lc_config_get_channel_string_list(self->config, "matrix", "rooms");
-        if (rooms != NULL)
-            lc_matrix_channel_set_rooms(matrix, (const gchar *const *)rooms);
+        /* optional: room filter (from room config objects) */
+        {
+            GPtrArray *room_cfgs;
+
+            room_cfgs = lc_config_get_matrix_room_configs(self->config);
+            if (room_cfgs != NULL && room_cfgs->len > 0) {
+                GStrv room_ids;
+                guint ri;
+
+                room_ids = g_new0(gchar *, room_cfgs->len + 1);
+                for (ri = 0; ri < room_cfgs->len; ri++) {
+                    LcRoomConfig *rc;
+
+                    rc = (LcRoomConfig *)g_ptr_array_index(room_cfgs, ri);
+                    room_ids[ri] = g_strdup(
+                        lc_room_config_get_room_id(rc));
+                }
+                room_ids[room_cfgs->len] = NULL;
+
+                lc_matrix_channel_set_rooms(
+                    matrix, (const gchar *const *)room_ids);
+                g_strfreev(room_ids);
+            }
+        }
 
         /* optional: rooms exempt from require_mention (e.g. DMs) */
         {
@@ -2523,6 +2542,39 @@ on_message_received(
                                  lc_inbound_message_get_room_id(filtered_msg),
                                  lc_inbound_message_get_sender_id(filtered_msg),
                                  session_key, NULL);
+        }
+    }
+
+    /* Apply per-room model override if configured */
+    {
+        GPtrArray   *room_cfgs;
+        const gchar *msg_room_id;
+
+        msg_room_id = lc_inbound_message_get_room_id(filtered_msg);
+        room_cfgs   = lc_config_get_matrix_room_configs(self->config);
+
+        if (room_cfgs != NULL && msg_room_id != NULL) {
+            guint ri;
+
+            for (ri = 0; ri < room_cfgs->len; ri++) {
+                LcRoomConfig *rc;
+
+                rc = (LcRoomConfig *)g_ptr_array_index(room_cfgs, ri);
+                if (g_strcmp0(lc_room_config_get_room_id(rc),
+                              msg_room_id) == 0)
+                {
+                    const gchar *room_model;
+
+                    room_model = lc_room_config_get_model(rc);
+                    if (room_model != NULL) {
+                        lc_session_set_model(session, room_model);
+                        g_debug("Per-room model override: '%s' for "
+                                "room '%s'",
+                                room_model, msg_room_id);
+                    }
+                    break;
+                }
+            }
         }
     }
 
