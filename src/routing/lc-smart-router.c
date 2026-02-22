@@ -96,12 +96,12 @@ lc_route_decision_format_debug(const LcRouteDecision *d)
 
     scoring_debug = ai_scoring_result_format_debug(d->scoring);
 
-    s = g_string_new("\n---\nRouted: ");
+    s = g_string_new("\n\n---\nRouted: ");
     g_string_append_printf(s,
-        "profile=%s provider=%s %s",
+        "profile=%s provider=%s\n",
         lc_routing_profile_to_string(d->profile),
-        d->provider_name,
-        scoring_debug);
+        d->provider_name);
+    g_string_append(s, scoring_debug);
 
     /* Cost savings line */
     if (d->default_model != NULL) {
