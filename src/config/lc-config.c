@@ -299,6 +299,10 @@ lc_config_load_from_path(
     g_clear_pointer(&self->ai_models, g_strfreev);
     g_clear_pointer(&self->ai_providers, g_ptr_array_unref);
     self->ai_providers_parsed = FALSE;
+    g_clear_pointer(&self->routing_config, lc_routing_config_free);
+    self->routing_parsed = FALSE;
+    if (self->channel_string_list_cache != NULL)
+        g_hash_table_remove_all(self->channel_string_list_cache);
 
     self->config_path = g_strdup(path);
 

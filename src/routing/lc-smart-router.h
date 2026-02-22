@@ -100,6 +100,8 @@ G_DEFINE_AUTOPTR_CLEANUP_FUNC(LcRouteDecision, lc_route_decision_free)
  * @system_prompt: (nullable): the system prompt
  * @routing_config: the routing configuration
  * @profile: the active routing profile for this request
+ * @default_model: (nullable): name of the default model (e.g. "opus"),
+ *   used only for cost-savings display in the debug footer
  *
  * Scores @prompt using the ai-glib prompt scorer and selects a
  * provider name based on the tier mapping for @profile.
@@ -114,6 +116,7 @@ LcRouteDecision *
 lc_smart_router_route(const gchar           *prompt,
                       const gchar           *system_prompt,
                       const LcRoutingConfig *routing_config,
-                      LcRoutingProfile       profile);
+                      LcRoutingProfile       profile,
+                      const gchar           *default_model);
 
 G_END_DECLS

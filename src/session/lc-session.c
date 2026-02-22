@@ -442,6 +442,25 @@ lc_session_swap_cli_client(
     g_return_if_fail(model != NULL);
 
     /*
+     * Skip the swap if the model and client type already match.
+     * This avoids destroying and recreating the client on every
+     * message when per-room overrides or routing pick the same
+     * model, and prevents a race window where a concurrent
+     * message's worker thread could reference a freed client.
+     */
+    if (self->ai_client != NULL && g_strcmp0(self->model, model) == 0) {
+        gboolean type_matches;
+
+        if (cli_type == NULL || g_strcmp0(cli_type, "claude-code") == 0)
+            type_matches = AI_IS_CLAUDE_CODE_CLIENT(self->ai_client);
+        else
+            type_matches = AI_IS_OPENCODE_CLIENT(self->ai_client);
+
+        if (type_matches)
+            return;
+    }
+
+    /*
      * Preserve the AI session ID before destroying the old client.
      * Per-room provider overrides call this on every message, so
      * without this the session ID captured from the first response

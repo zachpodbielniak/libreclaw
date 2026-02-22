@@ -18,6 +18,9 @@ struct _LcRouteDecision {
     AiPromptTier      tier;
     LcRoutingProfile  profile;
     AiScoringResult  *scoring;
+    gchar            *default_model;      /* name of default model (for cost display) */
+    gdouble           cost_selected_usd;  /* estimated cost for selected model */
+    gdouble           cost_default_usd;   /* estimated cost for default model */
 };
 
 G_DEFINE_BOXED_TYPE(LcRouteDecision, lc_route_decision,
@@ -32,10 +35,13 @@ lc_route_decision_copy(const LcRouteDecision *d)
     g_return_val_if_fail(d != NULL, NULL);
 
     c = g_slice_new0(LcRouteDecision);
-    c->provider_name = g_strdup(d->provider_name);
-    c->tier          = d->tier;
-    c->profile       = d->profile;
-    c->scoring       = ai_scoring_result_copy(d->scoring);
+    c->provider_name     = g_strdup(d->provider_name);
+    c->tier              = d->tier;
+    c->profile           = d->profile;
+    c->scoring           = ai_scoring_result_copy(d->scoring);
+    c->default_model     = g_strdup(d->default_model);
+    c->cost_selected_usd = d->cost_selected_usd;
+    c->cost_default_usd  = d->cost_default_usd;
 
     return c;
 }
@@ -47,6 +53,7 @@ lc_route_decision_free(LcRouteDecision *d)
         return;
 
     g_free(d->provider_name);
+    g_free(d->default_model);
     ai_scoring_result_free(d->scoring);
     g_slice_free(LcRouteDecision, d);
 }
@@ -96,7 +103,72 @@ lc_route_decision_format_debug(const LcRouteDecision *d)
         d->provider_name,
         scoring_debug);
 
+    /* Cost savings line */
+    if (d->default_model != NULL) {
+        guint tokens = ai_scoring_result_get_estimated_tokens(d->scoring);
+
+        if (d->cost_default_usd > 0.0 &&
+            g_ascii_strcasecmp(d->provider_name, d->default_model) != 0)
+        {
+            gdouble savings_pct =
+                (d->cost_default_usd - d->cost_selected_usd) /
+                d->cost_default_usd * 100.0;
+            g_string_append_printf(s,
+                "\nCost: ~$%.5f vs $%.5f %s (~%.0f%% savings, ~%u tokens)",
+                d->cost_selected_usd,
+                d->cost_default_usd,
+                d->default_model,
+                savings_pct,
+                tokens);
+        } else {
+            g_string_append_printf(s,
+                "\nCost: ~$%.5f (~%u tokens)",
+                d->cost_selected_usd,
+                tokens);
+        }
+    }
+
     return g_string_free(s, FALSE);
+}
+
+/* ================================================================== */
+/* Pricing table                                                       */
+/* ================================================================== */
+
+typedef struct {
+    const gchar *name;       /* matches provider alias (e.g. "haiku") */
+    gdouble      in_per_m;   /* USD per million input tokens           */
+    gdouble      out_per_m;  /* USD per million output tokens          */
+} ModelPrice;
+
+static const ModelPrice MODEL_PRICES[] = {
+    { "haiku",   0.80,  4.00 },
+    { "sonnet",  3.00, 15.00 },
+    { "opus",   15.00, 75.00 },
+};
+
+/* Estimate cost in USD for @model_name given @input_tokens.
+ * Output tokens are approximated as 1.5× input tokens.
+ * Returns 0.0 for unknown models. */
+static gdouble
+model_cost_usd(const gchar *model_name, guint input_tokens)
+{
+    guint output_tokens;
+    gsize i;
+
+    if (model_name == NULL || input_tokens == 0)
+        return 0.0;
+
+    output_tokens = input_tokens + (input_tokens / 2);  /* ~1.5× */
+
+    for (i = 0; i < G_N_ELEMENTS(MODEL_PRICES); i++) {
+        if (g_ascii_strcasecmp(model_name, MODEL_PRICES[i].name) == 0) {
+            return (input_tokens  / 1e6) * MODEL_PRICES[i].in_per_m
+                 + (output_tokens / 1e6) * MODEL_PRICES[i].out_per_m;
+        }
+    }
+
+    return 0.0;  /* unknown model — no price data */
 }
 
 /* ================================================================== */
@@ -107,7 +179,8 @@ LcRouteDecision *
 lc_smart_router_route(const gchar           *prompt,
                       const gchar           *system_prompt,
                       const LcRoutingConfig *routing_config,
-                      LcRoutingProfile       profile)
+                      LcRoutingProfile       profile,
+                      const gchar           *default_model)
 {
     const AiScorerConfig *scorer_config;
     const LcTierMapping  *mapping;
@@ -154,6 +227,15 @@ lc_smart_router_route(const gchar           *prompt,
     decision->tier          = ai_scoring_result_get_tier(scoring);
     decision->profile       = profile;
     decision->scoring       = scoring;  /* takes ownership */
+
+    /* Cost savings vs default model */
+    {
+        guint tokens = ai_scoring_result_get_estimated_tokens(scoring);
+
+        decision->default_model     = g_strdup(default_model);
+        decision->cost_selected_usd = model_cost_usd(provider_name,   tokens);
+        decision->cost_default_usd  = model_cost_usd(default_model,   tokens);
+    }
 
     g_info("Smart router: %s -> tier=%s provider=%s (confidence=%.2f)",
            lc_routing_profile_to_string(profile),

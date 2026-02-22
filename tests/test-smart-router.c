@@ -224,7 +224,7 @@ test_router_returns_null_when_disabled(void)
     /* enabled defaults to FALSE */
 
     d = lc_smart_router_route("hello", NULL, rc,
-                               LC_ROUTING_PROFILE_AUTO);
+                               LC_ROUTING_PROFILE_AUTO, NULL);
     g_assert_null(d);
 }
 
@@ -237,7 +237,7 @@ test_router_returns_null_when_off(void)
     rc = make_test_routing_config();
 
     d = lc_smart_router_route("hello", NULL, rc,
-                               LC_ROUTING_PROFILE_OFF);
+                               LC_ROUTING_PROFILE_OFF, NULL);
     g_assert_null(d);
 }
 
@@ -250,7 +250,7 @@ test_router_simple_prompt_routes_to_haiku(void)
     rc = make_test_routing_config();
 
     d = lc_smart_router_route("hi there!", NULL, rc,
-                               LC_ROUTING_PROFILE_AUTO);
+                               LC_ROUTING_PROFILE_AUTO, NULL);
     g_assert_nonnull(d);
     g_assert_cmpstr(lc_route_decision_get_provider_name(d), ==, "haiku");
     g_assert_cmpint(lc_route_decision_get_tier(d), ==,
@@ -269,14 +269,14 @@ test_router_complex_prompt_routes_higher(void)
     rc = make_test_routing_config();
 
     simple = lc_smart_router_route("hi", NULL, rc,
-                                    LC_ROUTING_PROFILE_AUTO);
+                                    LC_ROUTING_PROFILE_AUTO, NULL);
     complex = lc_smart_router_route(
         "Design a distributed system with event sourcing, CQRS, "
         "database sharding, and implement the core API gateway in "
         "Go with proper error handling, authentication middleware, "
         "rate limiting, and circuit breaker patterns. Include "
         "comprehensive tests and deployment configuration.",
-        NULL, rc, LC_ROUTING_PROFILE_AUTO);
+        NULL, rc, LC_ROUTING_PROFILE_AUTO, NULL);
     g_assert_nonnull(simple);
     g_assert_nonnull(complex);
     /* Complex prompt should route to same or higher tier */
@@ -297,7 +297,7 @@ test_router_eco_profile_caps_providers(void)
         "Design a microservices architecture with full implementation "
         "including database schema, API endpoints, authentication, "
         "deployment pipelines, monitoring, and scaling strategy.",
-        NULL, rc, LC_ROUTING_PROFILE_ECO);
+        NULL, rc, LC_ROUTING_PROFILE_ECO, NULL);
     g_assert_nonnull(d);
     /* Eco maps: simple=haiku, moderate=haiku, complex=sonnet, reasoning=sonnet */
     g_assert_true(
@@ -316,7 +316,7 @@ test_router_returns_null_no_mapping(void)
     /* No mappings configured for FREE profile */
 
     d = lc_smart_router_route("hello", NULL, rc,
-                               LC_ROUTING_PROFILE_FREE);
+                               LC_ROUTING_PROFILE_FREE, NULL);
     g_assert_null(d);
 }
 
@@ -333,7 +333,7 @@ test_route_decision_copy(void)
 
     rc = make_test_routing_config();
     d  = lc_smart_router_route("hello", NULL, rc,
-                                LC_ROUTING_PROFILE_AUTO);
+                                LC_ROUTING_PROFILE_AUTO, "opus");
     g_assert_nonnull(d);
 
     c = lc_route_decision_copy(d);
@@ -355,7 +355,7 @@ test_route_decision_format_debug(void)
 
     rc = make_test_routing_config();
     d  = lc_smart_router_route("hello", NULL, rc,
-                                LC_ROUTING_PROFILE_AUTO);
+                                LC_ROUTING_PROFILE_AUTO, "opus");
     g_assert_nonnull(d);
 
     debug = lc_route_decision_format_debug(d);
@@ -375,7 +375,7 @@ test_route_decision_scoring_result(void)
 
     rc = make_test_routing_config();
     d  = lc_smart_router_route("explain monads in haskell",
-                                NULL, rc, LC_ROUTING_PROFILE_AUTO);
+                                NULL, rc, LC_ROUTING_PROFILE_AUTO, "opus");
     g_assert_nonnull(d);
 
     scoring = lc_route_decision_get_scoring_result(d);
@@ -414,7 +414,7 @@ test_session_route_decision_roundtrip(void)
     rc = make_test_routing_config();
 
     d = lc_smart_router_route("hello", NULL, rc,
-                               LC_ROUTING_PROFILE_AUTO);
+                               LC_ROUTING_PROFILE_AUTO, "opus");
     g_assert_nonnull(d);
 
     lc_session_set_last_route_decision(session, d);
@@ -436,7 +436,7 @@ test_session_route_decision_clear(void)
     rc = make_test_routing_config();
 
     d = lc_smart_router_route("hello", NULL, rc,
-                               LC_ROUTING_PROFILE_AUTO);
+                               LC_ROUTING_PROFILE_AUTO, "opus");
     lc_session_set_last_route_decision(session, d);
 
     /* Clear it */

@@ -528,6 +528,12 @@ save_sessions_to_db(LcSessionManager *self, GError **error)
             return FALSE;
     }
 
+    /* Clear stale archived rows before re-inserting the full set.
+     * Without this, every save cycle duplicates all entries. */
+    if (!lc_database_exec(self->database,
+                          "DELETE FROM archived_sessions", error))
+        return FALSE;
+
     for (ai = 0; ai < self->session_archive->len; ai++) {
         LcArchivedSession *a;
 
@@ -712,6 +718,19 @@ save_snapshot_thread_func(
                 row->session_key, row->ai_session_id,
                 row->sender, row->channel, row->room,
                 row->prompt_preview, row->created_at, &error))
+        {
+            g_task_return_error(task, error);
+            return;
+        }
+    }
+
+    /* Clear stale archived rows before re-inserting the full set.
+     * Without this, every save cycle duplicates all entries. */
+    {
+        GError *error = NULL;
+
+        if (!lc_database_exec(snap->database,
+                              "DELETE FROM archived_sessions", &error))
         {
             g_task_return_error(task, error);
             return;

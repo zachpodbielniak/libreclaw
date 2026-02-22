@@ -820,6 +820,19 @@ apply_config_reload(LcApp *self)
     g_warning("  Reloaded: commands (%u command(s))",
               old_jobs_cfg ? old_jobs_cfg->len : 0);
 
+    /* ---- Routing ---- */
+    {
+        const LcRoutingConfig *rc;
+        rc = lc_config_get_routing_config(self->config);
+        g_warning("  Reloaded: routing (%s, profile=%s)",
+                  (rc != NULL && lc_routing_config_get_enabled(rc))
+                      ? "enabled" : "disabled",
+                  rc != NULL
+                      ? lc_routing_profile_to_string(
+                          lc_routing_config_get_default_profile(rc))
+                      : "n/a");
+    }
+
     /* ---- Sections that require restart ---- */
     g_warning("  Skipped (require restart): channels, dashboard, "
               "database, plugins, routing_mode, agent identity");
@@ -2827,14 +2840,24 @@ on_message_received(
             /* Score the prompt and route */
             body = lc_inbound_message_get_body(filtered_msg);
             decision = lc_smart_router_route(
-                body, NULL, routing_config, effective_profile);
+                body, NULL, routing_config, effective_profile,
+                lc_config_get_ai_default_provider_name(self->config));
 
             if (decision != NULL) {
+                g_warning("Smart routing: profile=%s tier=%s -> provider='%s'",
+                          lc_routing_profile_to_string(
+                              lc_route_decision_get_profile(decision)),
+                          ai_prompt_tier_to_string(
+                              lc_route_decision_get_tier(decision)),
+                          lc_route_decision_get_provider_name(decision));
                 apply_provider_to_session(
                     self, session,
                     lc_route_decision_get_provider_name(decision));
                 lc_session_set_last_route_decision(session, decision);
                 lc_route_decision_free(decision);
+            } else {
+                g_warning("Smart routing: no decision (profile=%s)",
+                          lc_routing_profile_to_string(effective_profile));
             }
         }
     }
