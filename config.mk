@@ -7,7 +7,7 @@
 PROJECT_NAME = libreclaw
 VERSION_MAJOR = 0
 VERSION_MINOR = 8
-VERSION_MICRO = 4
+VERSION_MICRO = 5
 VERSION = $(VERSION_MAJOR).$(VERSION_MINOR).$(VERSION_MICRO)
 
 # Installation paths
@@ -69,7 +69,7 @@ endif
 # Sanitizer flags
 ifeq ($(ASAN),1)
     CFLAGS_SAN = -fsanitize=address -fno-omit-frame-pointer
-    LDFLAGS_SAN = -fsanitize=address
+    LDFLAGS_SAN = -fsanitize=address -lasan
 endif
 
 ifeq ($(UBSAN),1)

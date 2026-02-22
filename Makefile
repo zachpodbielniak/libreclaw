@@ -10,6 +10,23 @@
 #   make install         - Install to PREFIX
 #   make help            - Show all targets
 
+# When clean and build targets appear together (e.g. make clean all -j),
+# serialize them via sub-make so clean finishes before the build starts.
+ifneq ($(filter clean clean-all distclean,$(MAKECMDGOALS)),)
+ifneq ($(filter-out clean clean-all distclean,$(MAKECMDGOALS)),)
+
+.PHONY: $(MAKECMDGOALS) __serialize
+$(MAKECMDGOALS): __serialize ;
+__serialize:
+	$(MAKE) --no-print-directory $(filter clean clean-all distclean,$(MAKECMDGOALS))
+	$(MAKE) --no-print-directory $(filter-out clean clean-all distclean,$(MAKECMDGOALS))
+
+__MIXED := 1
+endif
+endif
+
+ifndef __MIXED
+
 include config.mk
 
 # Capture git commit SHA for version info; append -UNSTAGED if working tree is dirty
@@ -314,3 +331,5 @@ vars:
 	@echo "LIB_OBJECTS   = $(LIB_OBJECTS)"
 	@echo "TEST_SOURCES  = $(TEST_SOURCES)"
 	@echo "TEST_BINARIES = $(TEST_BINARIES)"
+
+endif # ifndef __MIXED

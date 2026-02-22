@@ -333,7 +333,7 @@ generate_systemd_service(void)
         "[Service]\n"
         "Type=simple\n"
         "WorkingDirectory=%s\n"
-        "ExecStartPre=make DEBUG=1 clean all\n"
+        "ExecStartPre=make -j DEBUG=1 ASAN=1 clean all\n"
         "ExecStart=/usr/bin/bash -c 'source %%h/.bashrc && exec %s -c %%h/.libreclaw/config.yaml'\n"
         "Restart=on-failure\n"
         "RestartSec=10\n"
