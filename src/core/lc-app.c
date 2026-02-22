@@ -3103,10 +3103,8 @@ on_process_message_finish(
     }
 
     outbound = lc_session_process_message_finish(session, result, &error);
-    if (outbound == NULL) {
-        const gchar *err_msg;
-
-        err_msg = error ? error->message : "unknown error";
+    if (outbound == NULL && error != NULL) {
+        const gchar *err_msg = error->message;
 
         g_warning("Message processing failed: %s", err_msg);
 
@@ -3143,6 +3141,11 @@ on_process_message_finish(
         }
 
         g_clear_error(&error);
+        goto out;
+    }
+
+    if (outbound == NULL) {
+        /* Tool-only response -- no text to send, not an error */
         goto out;
     }
 
@@ -3630,10 +3633,13 @@ on_cron_ai_finish(
     GError                      *error    = NULL;
 
     outbound = lc_session_process_message_finish(session, result, &error);
-    if (outbound == NULL) {
+    if (outbound == NULL && error != NULL) {
         g_warning("Cron '%s': AI processing failed: %s",
-                  data->name, error ? error->message : "unknown error");
+                  data->name, error->message);
         g_clear_error(&error);
+    } else if (outbound == NULL) {
+        /* Tool-only response -- nothing to send */
+        goto out;
     } else {
         const gchar *body = lc_outbound_message_get_body(outbound);
         g_info("Cron '%s': AI response received (%zu bytes)",
@@ -3786,10 +3792,15 @@ on_heartbeat_ai_finish(
     GError                      *error    = NULL;
 
     outbound = lc_session_process_message_finish(session, result, &error);
-    if (outbound == NULL) {
+    if (outbound == NULL && error != NULL) {
         g_warning("Heartbeat: AI processing failed: %s",
-                  error ? error->message : "unknown error");
+                  error->message);
         g_clear_error(&error);
+        goto out;
+    }
+
+    if (outbound == NULL) {
+        /* Tool-only response -- nothing to send */
         goto out;
     }
 
@@ -3903,18 +3914,16 @@ on_command_ai_finish(
     GError                      *error    = NULL;
 
     outbound = lc_session_process_message_finish(session, result, &error);
-    if (outbound == NULL) {
+    if (outbound == NULL && error != NULL) {
         g_autofree gchar *err_msg = NULL;
 
         g_warning("Command '!%s': AI processing failed: %s",
-                  data->cmd_name,
-                  error ? error->message : "unknown error");
+                  data->cmd_name, error->message);
         err_msg = g_strdup_printf("Error running !%s: %s",
-                                  data->cmd_name,
-                                  error ? error->message : "unknown error");
+                                  data->cmd_name, error->message);
         command_send_response(data, err_msg);
         g_clear_error(&error);
-    } else {
+    } else if (outbound != NULL) {
         const gchar *body = lc_outbound_message_get_body(outbound);
         g_info("Command '!%s': AI response received (%zu bytes)",
                data->cmd_name, body ? strlen(body) : (gsize)0);
@@ -3960,11 +3969,15 @@ on_resume_message_finish(
                                data->tracked_message_id);
 
     outbound = lc_session_process_message_finish(session, result, &error);
-    if (outbound == NULL) {
+    if (outbound == NULL && error != NULL) {
         g_warning("Resume '%s': AI processing failed: %s",
-                  data->tracked_message_id,
-                  error ? error->message : "unknown error");
+                  data->tracked_message_id, error->message);
         g_clear_error(&error);
+        goto out;
+    }
+
+    if (outbound == NULL) {
+        /* Tool-only response -- nothing to send */
         goto out;
     }
 

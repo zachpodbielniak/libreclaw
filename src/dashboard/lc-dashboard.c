@@ -619,11 +619,14 @@ on_dashboard_chat_finish(GObject      *source,
             data->session_key ? data->session_key : "");
 
         lc_outbound_message_free(outbound);
-    } else {
+    } else if (error != NULL) {
         json_builder_set_member_name(b, "error");
-        json_builder_add_string_value(b,
-            error ? error->message : "Unknown error");
+        json_builder_add_string_value(b, error->message);
         g_clear_error(&error);
+    } else {
+        /* Tool-only response -- no text content, not an error */
+        json_builder_set_member_name(b, "response");
+        json_builder_add_string_value(b, "");
     }
 
     json_builder_end_object(b);
@@ -1059,11 +1062,14 @@ on_command_ai_finish(GObject      *source,
         json_builder_set_member_name(b, "response");
         json_builder_add_string_value(b, body ? body : "");
         lc_outbound_message_free(outbound);
-    } else {
+    } else if (error != NULL) {
         json_builder_set_member_name(b, "error");
-        json_builder_add_string_value(b,
-            error ? error->message : "Unknown error");
+        json_builder_add_string_value(b, error->message);
         g_clear_error(&error);
+    } else {
+        /* Tool-only response -- no text content, not an error */
+        json_builder_set_member_name(b, "response");
+        json_builder_add_string_value(b, "");
     }
 
     json_builder_end_object(b);
