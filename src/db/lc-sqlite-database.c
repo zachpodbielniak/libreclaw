@@ -138,6 +138,13 @@ sqlite_open(LcDatabase *base, const gchar *path, GError **error)
         sqlite3_free(errmsg);
     }
 
+    /* NORMAL sync is safe with WAL (no fdatasync per frame write) */
+    rc = sqlite3_exec(self->db, "PRAGMA synchronous=NORMAL;", NULL, NULL, &errmsg);
+    if (rc != SQLITE_OK) {
+        g_warning("Failed to set synchronous=NORMAL: %s", errmsg);
+        sqlite3_free(errmsg);
+    }
+
     /* Set busy timeout to 5 seconds */
     sqlite3_busy_timeout(self->db, 5000);
 

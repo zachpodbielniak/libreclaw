@@ -9,6 +9,7 @@
 
 #include "libreclaw.h"
 
+#include <cmark.h>
 #include <glib-unix.h>
 #include <glib/gstdio.h>
 #include <string.h>
@@ -162,6 +163,10 @@ static void on_channels_connected(GObject      *source,
                                   GAsyncResult *result,
                                   gpointer      user_data);
 
+static void on_save_sessions_finish(GObject      *source,
+                                    GAsyncResult *result,
+                                    gpointer      user_data);
+
 static void on_cron_job_triggered(LcCronScheduler *scheduler,
                                   LcCronJob       *job,
                                   gpointer         user_data);
@@ -273,6 +278,7 @@ command_send_response(
     const gchar         *body
 ){
     g_autoptr(LcApp)    app = NULL;
+    g_autofree gchar   *html_body = NULL;
     LcChannel          *channel;
     LcOutboundMessage  *msg;
 
@@ -291,12 +297,15 @@ command_send_response(
         return;
     }
 
+    html_body = cmark_markdown_to_html(body, strlen(body),
+                                       CMARK_OPT_DEFAULT);
+
     msg = lc_outbound_message_new(
         data->channel_id,
         data->room_id,
         NULL,               /* target_user */
         body,
-        NULL,               /* html_body   */
+        html_body,
         data->thread_id
     );
 
@@ -2096,16 +2105,10 @@ on_message_received(
                             s_key, NULL);
                     }
 
-                    /* Save after archive */
-                    {
-                        GError *err = NULL;
-                        if (!lc_session_manager_save_sessions(
-                                self->session_manager, &err))
-                        {
-                            g_warning("Save after close: %s", err->message);
-                            g_error_free(err);
-                        }
-                    }
+                    /* Save after archive (async) */
+                    lc_session_manager_save_sessions_async(
+                        self->session_manager, NULL,
+                        on_save_sessions_finish, NULL);
 
                     response = lc_outbound_message_new(
                         channel_id, room_id, NULL,
@@ -2146,14 +2149,9 @@ on_message_received(
                         if (lc_session_manager_restore_archived(
                                 self->session_manager, s_key, arg))
                         {
-                            GError *err = NULL;
-                            if (!lc_session_manager_save_sessions(
-                                    self->session_manager, &err))
-                            {
-                                g_warning("Save after switch: %s",
-                                          err->message);
-                                g_error_free(err);
-                            }
+                            lc_session_manager_save_sessions_async(
+                                self->session_manager, NULL,
+                                on_save_sessions_finish, NULL);
 
                             /* Audit: session restored */
                             if (self->audit_log != NULL) {
@@ -2214,13 +2212,9 @@ on_message_received(
                         if (lc_session_manager_remove_archived(
                                 self->session_manager, arg))
                         {
-                            GError *err = NULL;
-                            if (!lc_session_manager_save_sessions(
-                                    self->session_manager, &err))
-                            {
-                                g_warning("Save after rm: %s", err->message);
-                                g_error_free(err);
-                            }
+                            lc_session_manager_save_sessions_async(
+                                self->session_manager, NULL,
+                                on_save_sessions_finish, NULL);
 
                             /* Audit: session removed */
                             if (self->audit_log != NULL) {
@@ -2815,6 +2809,30 @@ on_message_received(
     lc_inbound_message_free(filtered_msg);
 }
 
+/*
+ * on_save_sessions_finish:
+ *
+ * Shared callback for fire-and-forget async session saves.
+ * Logs a warning on failure; success is silently ignored.
+ */
+static void
+on_save_sessions_finish(
+    GObject      *source,
+    GAsyncResult *result,
+    gpointer      user_data
+){
+    GError *error = NULL;
+
+    (void)user_data;
+
+    if (!lc_session_manager_save_sessions_finish(
+            LC_SESSION_MANAGER(source), result, &error))
+    {
+        g_warning("Async session save failed: %s", error->message);
+        g_error_free(error);
+    }
+}
+
 /**
  * on_process_message_finish:
  * @source: the #LcSession (as GObject)
@@ -2894,18 +2912,10 @@ on_process_message_finish(
         goto out;
     }
 
-    /* Persist session state after successful AI call */
-    {
-        GError *save_error = NULL;
-
-        if (!lc_session_manager_save_sessions(app->session_manager,
-                                               &save_error))
-        {
-            /* Non-fatal: log and continue */
-            g_debug("Session save skipped: %s", save_error->message);
-            g_error_free(save_error);
-        }
-    }
+    /* Persist session state after successful AI call (async) */
+    lc_session_manager_save_sessions_async(app->session_manager,
+                                           NULL, on_save_sessions_finish,
+                                           NULL);
 
     /* Run outbound filter chain */
     if (app->plugin_manager != NULL) {
@@ -3724,16 +3734,10 @@ on_resume_message_finish(
         goto out;
     }
 
-    /* Persist session state */
-    {
-        GError *save_error = NULL;
-        if (!lc_session_manager_save_sessions(app->session_manager,
-                                               &save_error))
-        {
-            g_debug("Session save after resume: %s", save_error->message);
-            g_error_free(save_error);
-        }
-    }
+    /* Persist session state (async) */
+    lc_session_manager_save_sessions_async(app->session_manager,
+                                           NULL, on_save_sessions_finish,
+                                           NULL);
 
     /* Route response back to the original channel/room */
     channel = lc_channel_manager_get_channel(app->channel_manager,

@@ -352,14 +352,9 @@ lc_session_manager_reap_expired(LcSessionManager *self)
         }
     }
 
-    /* Persist removal of reaped sessions */
-    if (reaped > 0 && self->persist_dir != NULL) {
-        GError *save_error = NULL;
-
-        if (!lc_session_manager_save_sessions(self, &save_error)) {
-            g_warning("Failed to save after reap: %s", save_error->message);
-            g_error_free(save_error);
-        }
+    /* Persist removal of reaped sessions (async) */
+    if (reaped > 0) {
+        lc_session_manager_save_sessions_async(self, NULL, NULL, NULL);
     }
 }
 
@@ -610,6 +605,137 @@ load_sessions_from_db(LcSessionManager *self, GError **error)
     return TRUE;
 }
 
+/* ========================================================================= */
+/* Async save snapshot                                                       */
+/* ========================================================================= */
+
+/**
+ * LcSaveSnapshot:
+ *
+ * Deep copy of all session state captured on the main thread.
+ * Consumed by the worker thread to write to SQLite without
+ * touching any main-thread-only objects.
+ */
+typedef struct {
+    LcDatabase  *database;    /* ref-counted */
+    GPtrArray   *sessions;    /* LcDbSession* (owned) */
+    GPtrArray   *archived;    /* LcDbArchivedSession* (owned) */
+} LcSaveSnapshot;
+
+static void
+lc_save_snapshot_free(LcSaveSnapshot *snap)
+{
+    if (snap == NULL)
+        return;
+
+    g_clear_object(&snap->database);
+    if (snap->sessions != NULL)
+        g_ptr_array_unref(snap->sessions);
+    if (snap->archived != NULL)
+        g_ptr_array_unref(snap->archived);
+    g_slice_free(LcSaveSnapshot, snap);
+}
+
+static LcSaveSnapshot *
+lc_save_snapshot_new(LcSessionManager *self)
+{
+    LcSaveSnapshot *snap;
+    GHashTableIter  iter;
+    gpointer        key;
+    gpointer        value;
+    guint           ai;
+
+    snap = g_slice_new0(LcSaveSnapshot);
+    snap->database = g_object_ref(self->database);
+
+    snap->sessions = g_ptr_array_new_with_free_func(
+        (GDestroyNotify)lc_db_session_free);
+    snap->archived = g_ptr_array_new_with_free_func(
+        (GDestroyNotify)lc_db_archived_session_free);
+
+    /* Snapshot active sessions */
+    g_hash_table_iter_init(&iter, self->sessions);
+    while (g_hash_table_iter_next(&iter, &key, &value)) {
+        LcSession   *session = LC_SESSION(value);
+        const gchar *sid;
+
+        sid = lc_session_get_ai_session_id(session);
+        if (sid == NULL || sid[0] == '\0')
+            continue;
+
+        g_ptr_array_add(snap->sessions,
+            lc_db_session_new(
+                (const gchar *)key, sid,
+                lc_session_get_sender(session),
+                lc_session_get_channel(session),
+                lc_session_get_room(session),
+                lc_session_get_prompt_preview(session),
+                lc_session_get_created_at(session)));
+    }
+
+    /* Snapshot archived sessions */
+    for (ai = 0; ai < self->session_archive->len; ai++) {
+        LcArchivedSession *a;
+
+        a = (LcArchivedSession *)g_ptr_array_index(
+            self->session_archive, ai);
+
+        g_ptr_array_add(snap->archived,
+            lc_db_archived_session_new(
+                a->key, a->ai_session_id, a->prompt_preview,
+                a->created_at, a->closed_at));
+    }
+
+    return snap;
+}
+
+static void
+save_snapshot_thread_func(
+    GTask        *task,
+    gpointer      source_object,
+    gpointer      task_data,
+    GCancellable *cancellable
+){
+    LcSaveSnapshot *snap = (LcSaveSnapshot *)task_data;
+    guint           i;
+
+    (void)source_object;
+    (void)cancellable;
+
+    for (i = 0; i < snap->sessions->len; i++) {
+        LcDbSession *row;
+        GError      *error = NULL;
+
+        row = (LcDbSession *)g_ptr_array_index(snap->sessions, i);
+
+        if (!lc_database_save_session(snap->database,
+                row->session_key, row->ai_session_id,
+                row->sender, row->channel, row->room,
+                row->prompt_preview, row->created_at, &error))
+        {
+            g_task_return_error(task, error);
+            return;
+        }
+    }
+
+    for (i = 0; i < snap->archived->len; i++) {
+        LcDbArchivedSession *row;
+        GError              *error = NULL;
+
+        row = (LcDbArchivedSession *)g_ptr_array_index(snap->archived, i);
+
+        if (!lc_database_save_archived_session(snap->database,
+                row->key, row->ai_session_id, row->prompt_preview,
+                row->created_at, row->closed_at, &error))
+        {
+            g_task_return_error(task, error);
+            return;
+        }
+    }
+
+    g_task_return_boolean(task, TRUE);
+}
+
 /**
  * lc_session_manager_save_sessions:
  * @self: an #LcSessionManager
@@ -759,6 +885,80 @@ lc_session_manager_save_sessions(
                self->session_archive->len, filepath);
 
     return ret;
+}
+
+/**
+ * lc_session_manager_save_sessions_async:
+ * @self: an #LcSessionManager
+ * @cancellable: (nullable): a #GCancellable, or %NULL
+ * @callback: (scope async): callback to invoke when done
+ * @user_data: (closure): user data for @callback
+ *
+ * Asynchronously saves sessions. When a database is configured the
+ * SQLite writes run in a worker thread. YAML saves are performed
+ * synchronously (rare fallback path).
+ */
+void
+lc_session_manager_save_sessions_async(
+    LcSessionManager    *self,
+    GCancellable        *cancellable,
+    GAsyncReadyCallback  callback,
+    gpointer             user_data
+){
+    GTask *task;
+
+    g_return_if_fail(LC_IS_SESSION_MANAGER(self));
+
+    task = g_task_new(self, cancellable, callback, user_data);
+
+    /* Fast path: database available -> snapshot + thread */
+    if (self->database != NULL && lc_database_is_open(self->database)) {
+        LcSaveSnapshot *snap;
+
+        snap = lc_save_snapshot_new(self);
+        g_task_set_task_data(task, snap,
+                             (GDestroyNotify)lc_save_snapshot_free);
+        g_task_run_in_thread(task, save_snapshot_thread_func);
+        g_object_unref(task);
+        return;
+    }
+
+    /* Slow path: YAML fallback (synchronous, one-shot) */
+    {
+        GError   *error = NULL;
+        gboolean  ok;
+
+        ok = lc_session_manager_save_sessions(self, &error);
+        if (ok)
+            g_task_return_boolean(task, TRUE);
+        else
+            g_task_return_error(task, error);
+    }
+
+    g_object_unref(task);
+}
+
+/**
+ * lc_session_manager_save_sessions_finish:
+ * @self: an #LcSessionManager
+ * @result: the #GAsyncResult from the callback
+ * @error: (nullable): return location for a #GError
+ *
+ * Finishes an asynchronous save started with
+ * lc_session_manager_save_sessions_async().
+ *
+ * Returns: %TRUE on success
+ */
+gboolean
+lc_session_manager_save_sessions_finish(
+    LcSessionManager *self,
+    GAsyncResult     *result,
+    GError          **error
+){
+    g_return_val_if_fail(LC_IS_SESSION_MANAGER(self), FALSE);
+    g_return_val_if_fail(g_task_is_valid(result, self), FALSE);
+
+    return g_task_propagate_boolean(G_TASK(result), error);
 }
 
 /**

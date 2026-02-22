@@ -171,6 +171,43 @@ lc_session_manager_save_sessions(
 );
 
 /**
+ * lc_session_manager_save_sessions_async:
+ * @self: an #LcSessionManager
+ * @cancellable: (nullable): a #GCancellable, or %NULL
+ * @callback: (scope async): callback to invoke when done
+ * @user_data: (closure): user data for @callback
+ *
+ * Asynchronously persists sessions. When a database is configured
+ * the SQLite writes run in a worker thread so the main loop is not
+ * blocked. Falls back to synchronous YAML when no database is set.
+ */
+void
+lc_session_manager_save_sessions_async(
+    LcSessionManager    *self,
+    GCancellable        *cancellable,
+    GAsyncReadyCallback  callback,
+    gpointer             user_data
+);
+
+/**
+ * lc_session_manager_save_sessions_finish:
+ * @self: an #LcSessionManager
+ * @result: the #GAsyncResult from the callback
+ * @error: (nullable): return location for a #GError, or %NULL
+ *
+ * Finishes an asynchronous save started with
+ * lc_session_manager_save_sessions_async().
+ *
+ * Returns: %TRUE on success, %FALSE on error
+ */
+gboolean
+lc_session_manager_save_sessions_finish(
+    LcSessionManager *self,
+    GAsyncResult     *result,
+    GError          **error
+);
+
+/**
  * lc_session_manager_load_sessions:
  * @self: an #LcSessionManager
  * @error: (nullable): return location for a #GError, or %NULL
