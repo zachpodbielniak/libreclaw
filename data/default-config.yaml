@@ -142,6 +142,7 @@ session:
 #   enabled: true
 #   interval_seconds: 1800        # default: 30 minutes
 #   file: "HEARTBEAT.md"          # relative to agent.workspace
+#   model: "sonnet"               # optional: override global model for heartbeat
 #   prompt: "Review the HEARTBEAT.md file in your workspace. Follow any instructions strictly. Do not infer or repeat old tasks from prior conversations. If nothing needs attention, reply with only: HEARTBEAT_OK"
 #   output:
 #     channel: "matrix"
@@ -197,6 +198,7 @@ cron:
     payload_kind: "ai_prompt"
     prompt: "Check vimban for any assigned tickets in ready status"
     enabled: true
+    # model: "haiku"          # optional: override global model for this job
     # output:
     #   channel: "matrix"
     #   room: "!roomid:matrix.example.com"
@@ -205,6 +207,7 @@ cron:
     payload_kind: "ai_prompt"
     prompt: "Check email for forwarded messages from user@example.com"
     enabled: true
+    # model: "haiku"          # optional: override global model for this job
     # output:
     #   channel: "matrix"
     #   room: "!roomid:matrix.example.com"

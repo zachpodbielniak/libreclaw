@@ -1367,6 +1367,153 @@ test_session_manager_set_limits(void)
     lc_session_manager_set_timeout_minutes(mgr, -1);
 }
 
+/* ---- Cron & heartbeat model override tests ---- */
+
+static const gchar *TEST_CONFIG_CRON_MODEL =
+    "agent:\n"
+    "  name: test-agent\n"
+    "  workspace: /tmp/test-workspace\n"
+    "\n"
+    "ai:\n"
+    "  model: opus\n"
+    "\n"
+    "session:\n"
+    "  max_sessions: 5\n"
+    "  timeout_minutes: 15\n"
+    "\n"
+    "cron:\n"
+    "  - name: cheap-check\n"
+    "    interval_seconds: 300\n"
+    "    payload_kind: ai_prompt\n"
+    "    prompt: Quick check\n"
+    "    model: haiku\n"
+    "    enabled: true\n"
+    "  - name: expensive-task\n"
+    "    interval_seconds: 3600\n"
+    "    payload_kind: ai_prompt\n"
+    "    prompt: Deep analysis\n"
+    "    enabled: true\n";
+
+/**
+ * test_config_cron_model_override:
+ *
+ * Loads a config with two cron jobs: one with a model override and
+ * one without. Verifies that the override is parsed correctly and
+ * the default returns NULL.
+ */
+static void
+test_config_cron_model_override(void)
+{
+    g_autoptr(LcConfig) config = NULL;
+    g_autoptr(GError)   error  = NULL;
+    g_autofree gchar   *path   = NULL;
+    gboolean            ret;
+    GPtrArray          *jobs;
+    LcCronJob          *job0;
+    LcCronJob          *job1;
+
+    ret = write_temp_config_str(TEST_CONFIG_CRON_MODEL, &path, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+
+    config = lc_config_new();
+    ret = lc_config_load_from_path(config, path, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+
+    jobs = lc_config_get_cron_jobs(config);
+    g_assert_nonnull(jobs);
+    g_assert_cmpuint(jobs->len, ==, 2);
+
+    job0 = (LcCronJob *)g_ptr_array_index(jobs, 0);
+    job1 = (LcCronJob *)g_ptr_array_index(jobs, 1);
+
+    /* First job has model override */
+    g_assert_cmpstr(lc_cron_job_get_name(job0), ==, "cheap-check");
+    g_assert_cmpstr(lc_cron_job_get_model(job0), ==, "haiku");
+
+    /* Second job has no model override -- uses global */
+    g_assert_cmpstr(lc_cron_job_get_name(job1), ==, "expensive-task");
+    g_assert_null(lc_cron_job_get_model(job1));
+
+    g_unlink(path);
+}
+
+static const gchar *TEST_CONFIG_HEARTBEAT_MODEL =
+    "agent:\n"
+    "  name: test-agent\n"
+    "  workspace: /tmp/test-workspace\n"
+    "\n"
+    "ai:\n"
+    "  model: opus\n"
+    "\n"
+    "session:\n"
+    "  max_sessions: 5\n"
+    "  timeout_minutes: 15\n"
+    "\n"
+    "heartbeat:\n"
+    "  enabled: true\n"
+    "  interval_seconds: 900\n"
+    "  file: HEARTBEAT.md\n"
+    "  model: sonnet\n";
+
+/**
+ * test_config_heartbeat_model:
+ *
+ * Loads a config with a heartbeat model override and verifies
+ * the getter returns the correct value.
+ */
+static void
+test_config_heartbeat_model(void)
+{
+    g_autoptr(LcConfig) config = NULL;
+    g_autoptr(GError)   error  = NULL;
+    g_autofree gchar   *path   = NULL;
+    gboolean            ret;
+
+    ret = write_temp_config_str(TEST_CONFIG_HEARTBEAT_MODEL, &path, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+
+    config = lc_config_new();
+    ret = lc_config_load_from_path(config, path, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+
+    g_assert_cmpstr(lc_config_get_heartbeat_model(config), ==, "sonnet");
+
+    g_unlink(path);
+}
+
+/**
+ * test_config_heartbeat_model_absent:
+ *
+ * Loads a config with heartbeat but no model field. Verifies the
+ * getter returns NULL (uses global model).
+ */
+static void
+test_config_heartbeat_model_absent(void)
+{
+    g_autoptr(LcConfig) config = NULL;
+    g_autoptr(GError)   error  = NULL;
+    g_autofree gchar   *path   = NULL;
+    gboolean            ret;
+
+    ret = write_temp_config(&path, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+
+    config = lc_config_new();
+    ret = lc_config_load_from_path(config, path, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+
+    /* No heartbeat section => model is NULL */
+    g_assert_null(lc_config_get_heartbeat_model(config));
+
+    g_unlink(path);
+}
+
 /* ========================================================================= */
 /* main                                                                      */
 /* ========================================================================= */
@@ -1434,6 +1581,14 @@ main(int argc, char *argv[])
                     test_config_reload_no_path);
     g_test_add_func("/config/session-manager-set-limits",
                     test_session_manager_set_limits);
+
+    /* per-job model override */
+    g_test_add_func("/config/cron-model-override",
+                    test_config_cron_model_override);
+    g_test_add_func("/config/heartbeat-model",
+                    test_config_heartbeat_model);
+    g_test_add_func("/config/heartbeat-model-absent",
+                    test_config_heartbeat_model_absent);
 
     return g_test_run();
 }

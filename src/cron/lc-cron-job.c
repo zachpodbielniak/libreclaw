@@ -25,6 +25,7 @@ struct _LcCronJob {
     gchar             *output_room;      /* nullable */
     gchar             *output_thread;    /* nullable */
     gboolean           suppress_heartbeat_ok;
+    gchar             *model;            /* nullable: per-job model override */
 };
 
 G_DEFINE_BOXED_TYPE(LcCronJob, lc_cron_job,
@@ -61,7 +62,8 @@ lc_cron_job_new(
     const gchar       *output_channel,
     const gchar       *output_room,
     const gchar       *output_thread,
-    gboolean           suppress_heartbeat_ok
+    gboolean           suppress_heartbeat_ok,
+    const gchar       *model
 ){
     LcCronJob *job;
 
@@ -78,6 +80,7 @@ lc_cron_job_new(
     job->output_room           = g_strdup(output_room);
     job->output_thread         = g_strdup(output_thread);
     job->suppress_heartbeat_ok = suppress_heartbeat_ok;
+    job->model                 = g_strdup(model);
 
     return job;
 }
@@ -103,7 +106,8 @@ lc_cron_job_copy(const LcCronJob *job)
                            job->output_channel,
                            job->output_room,
                            job->output_thread,
-                           job->suppress_heartbeat_ok);
+                           job->suppress_heartbeat_ok,
+                           job->model);
 }
 
 /**
@@ -123,6 +127,7 @@ lc_cron_job_free(LcCronJob *job)
     g_free(job->output_channel);
     g_free(job->output_room);
     g_free(job->output_thread);
+    g_free(job->model);
     g_slice_free(LcCronJob, job);
 }
 
@@ -265,4 +270,20 @@ lc_cron_job_get_suppress_heartbeat_ok(const LcCronJob *job)
 {
     g_return_val_if_fail(job != NULL, FALSE);
     return job->suppress_heartbeat_ok;
+}
+
+/**
+ * lc_cron_job_get_model:
+ * @job: an #LcCronJob
+ *
+ * Returns the per-job model override, or %NULL if the job should
+ * use the global model configured in the AI section.
+ *
+ * Returns: (transfer none) (nullable): the model identifier
+ */
+const gchar *
+lc_cron_job_get_model(const LcCronJob *job)
+{
+    g_return_val_if_fail(job != NULL, NULL);
+    return job->model;
 }

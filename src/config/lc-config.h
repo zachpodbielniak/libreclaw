@@ -582,6 +582,18 @@ lc_config_get_heartbeat_output_room(LcConfig *self);
 const gchar *
 lc_config_get_heartbeat_output_thread(LcConfig *self);
 
+/**
+ * lc_config_get_heartbeat_model:
+ * @self: an #LcConfig
+ *
+ * Returns the per-heartbeat model override, or %NULL if the heartbeat
+ * should use the global model configured in the AI section.
+ *
+ * Returns: (transfer none) (nullable): the model identifier
+ */
+const gchar *
+lc_config_get_heartbeat_model(LcConfig *self);
+
 /*
  * Signals:
  *

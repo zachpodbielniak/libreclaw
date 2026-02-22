@@ -61,6 +61,7 @@ struct _LcConfig {
     gchar       *heartbeat_out_channel;
     gchar       *heartbeat_out_room;
     gchar       *heartbeat_out_thread;
+    gchar       *heartbeat_model;       /* nullable: per-heartbeat model */
     gboolean     heartbeat_suppress_ok;
     gboolean     heartbeat_parsed;
 };
@@ -146,6 +147,7 @@ lc_config_dispose(GObject *object)
     g_clear_pointer(&self->heartbeat_out_channel, g_free);
     g_clear_pointer(&self->heartbeat_out_room, g_free);
     g_clear_pointer(&self->heartbeat_out_thread, g_free);
+    g_clear_pointer(&self->heartbeat_model, g_free);
 
     G_OBJECT_CLASS(lc_config_parent_class)->dispose(object);
 }
@@ -202,6 +204,7 @@ lc_config_init(LcConfig *self)
     self->heartbeat_out_channel   = NULL;
     self->heartbeat_out_room      = NULL;
     self->heartbeat_out_thread    = NULL;
+    self->heartbeat_model         = NULL;
     self->heartbeat_parsed        = FALSE;
 }
 
@@ -270,6 +273,7 @@ lc_config_load_from_path(
     g_clear_pointer(&self->heartbeat_out_channel, g_free);
     g_clear_pointer(&self->heartbeat_out_room, g_free);
     g_clear_pointer(&self->heartbeat_out_thread, g_free);
+    g_clear_pointer(&self->heartbeat_model, g_free);
     self->heartbeat_parsed = FALSE;
     g_clear_pointer(&self->ai_models, g_strfreev);
 
@@ -1459,9 +1463,17 @@ lc_config_get_cron_jobs(LcConfig *self)
             if (duplicate)
                 continue;
 
-            job = lc_cron_job_new(name, (guint)interval, kind, payload,
-                                  enabled, out_channel, out_room, out_thread,
-                                  suppress_ok);
+            {
+                const gchar *model_override;
+
+                model_override = yaml_mapping_get_string_member(
+                    entry, "model");
+
+                job = lc_cron_job_new(name, (guint)interval, kind, payload,
+                                      enabled, out_channel, out_room,
+                                      out_thread, suppress_ok,
+                                      model_override);
+            }
             g_ptr_array_add(self->cron_jobs, job);
         }
     }
@@ -1820,6 +1832,10 @@ ensure_heartbeat_parsed(LcConfig *self)
         self->heartbeat_suppress_ok = TRUE;
     }
 
+    /* model: optional per-heartbeat AI model override */
+    raw = yaml_mapping_get_string_member(hb_map, "model");
+    self->heartbeat_model = g_strdup(raw);   /* NULL if not specified */
+
     /* output: optional routing sub-mapping */
     output_map = yaml_mapping_get_mapping_member(hb_map, "output");
     if (output_map != NULL) {
@@ -2058,4 +2074,21 @@ lc_config_get_heartbeat_output_thread(LcConfig *self)
     g_return_val_if_fail(LC_IS_CONFIG(self), NULL);
     ensure_heartbeat_parsed(self);
     return self->heartbeat_out_thread;
+}
+
+/**
+ * lc_config_get_heartbeat_model:
+ * @self: an #LcConfig
+ *
+ * Returns the per-heartbeat model override, or %NULL if the heartbeat
+ * should use the global model configured in the AI section.
+ *
+ * Returns: (transfer none) (nullable): the model identifier
+ */
+const gchar *
+lc_config_get_heartbeat_model(LcConfig *self)
+{
+    g_return_val_if_fail(LC_IS_CONFIG(self), NULL);
+    ensure_heartbeat_parsed(self);
+    return self->heartbeat_model;
 }

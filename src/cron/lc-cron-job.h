@@ -37,6 +37,8 @@ GType lc_cron_job_get_type(void) G_GNUC_CONST;
  * @suppress_heartbeat_ok: if %TRUE, responses starting with
  *   "HEARTBEAT_OK" are suppressed and not forwarded to the output
  *   channel
+ * @model: (nullable): AI model override for this job, or %NULL
+ *   to use the global model
  *
  * Creates a new cron job definition. The @payload is interpreted
  * according to @payload_kind: for %LC_CRON_PAYLOAD_SHELL_COMMAND it
@@ -58,7 +60,8 @@ lc_cron_job_new(
     const gchar       *output_channel,
     const gchar       *output_room,
     const gchar       *output_thread,
-    gboolean           suppress_heartbeat_ok
+    gboolean           suppress_heartbeat_ok,
+    const gchar       *model
 );
 
 /**
@@ -186,6 +189,18 @@ lc_cron_job_get_output_thread(const LcCronJob *job);
  */
 gboolean
 lc_cron_job_get_suppress_heartbeat_ok(const LcCronJob *job);
+
+/**
+ * lc_cron_job_get_model:
+ * @job: an #LcCronJob
+ *
+ * Returns the per-job model override, or %NULL if the job should
+ * use the global model configured in the AI section.
+ *
+ * Returns: (transfer none) (nullable): the model identifier
+ */
+const gchar *
+lc_cron_job_get_model(const LcCronJob *job);
 
 G_DEFINE_AUTOPTR_CLEANUP_FUNC(LcCronJob, lc_cron_job_free)
 

@@ -349,6 +349,51 @@ lc_session_new(
 }
 
 /**
+ * lc_session_get_model:
+ * @self: an #LcSession
+ *
+ * Returns the primary AI model identifier for this session.
+ *
+ * Returns: (transfer none): the model identifier
+ */
+const gchar *
+lc_session_get_model(LcSession *self)
+{
+    g_return_val_if_fail(LC_IS_SESSION(self), NULL);
+    return self->model;
+}
+
+/**
+ * lc_session_set_model:
+ * @self: an #LcSession
+ * @model: the new AI model identifier
+ *
+ * Changes the primary model for this session. Updates both the
+ * internal model string and the underlying AI client. If a model
+ * fallback chain is set, the first entry is also updated so the
+ * chain stays consistent.
+ */
+void
+lc_session_set_model(
+    LcSession   *self,
+    const gchar *model
+){
+    g_return_if_fail(LC_IS_SESSION(self));
+    g_return_if_fail(model != NULL);
+
+    g_free(self->model);
+    self->model = g_strdup(model);
+
+    ai_cli_client_set_model(AI_CLI_CLIENT(self->ai_client), model);
+
+    /* Keep the fallback chain consistent: update index 0 */
+    if (self->model_chain != NULL && self->model_chain[0] != NULL) {
+        g_free(self->model_chain[0]);
+        self->model_chain[0] = g_strdup(model);
+    }
+}
+
+/**
  * lc_session_set_model_chain:
  * @self: an #LcSession
  * @models: (nullable): a %NULL-terminated model array, or %NULL

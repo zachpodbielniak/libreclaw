@@ -26,7 +26,8 @@ test_cron_job_new(void)
         NULL,                           /* output_channel        */
         NULL,                           /* output_room           */
         NULL,                           /* output_thread         */
-        FALSE                           /* suppress_heartbeat_ok */
+        FALSE,                          /* suppress_heartbeat_ok */
+        NULL                            /* model                 */
     );
     g_assert_nonnull(job);
 
@@ -40,6 +41,7 @@ test_cron_job_new(void)
     g_assert_null(lc_cron_job_get_output_room(job));
     g_assert_null(lc_cron_job_get_output_thread(job));
     g_assert_false(lc_cron_job_get_suppress_heartbeat_ok(job));
+    g_assert_null(lc_cron_job_get_model(job));
 
     lc_cron_job_free(job);
 }
@@ -64,7 +66,8 @@ test_cron_job_ai_prompt(void)
         NULL,                       /* output_channel        */
         NULL,                       /* output_room           */
         NULL,                       /* output_thread         */
-        FALSE                       /* suppress_heartbeat_ok */
+        FALSE,                      /* suppress_heartbeat_ok */
+        NULL                        /* model                 */
     );
     g_assert_nonnull(job);
 
@@ -99,7 +102,8 @@ test_cron_job_copy(void)
         "matrix",
         "!room:example.com",
         "thread-123",
-        TRUE                            /* suppress_heartbeat_ok */
+        TRUE,                           /* suppress_heartbeat_ok */
+        NULL                            /* model */
     );
     g_assert_nonnull(orig);
 
@@ -125,6 +129,7 @@ test_cron_job_copy(void)
                     lc_cron_job_get_output_thread(orig));
     g_assert_cmpint(lc_cron_job_get_suppress_heartbeat_ok(copy), ==,
                     lc_cron_job_get_suppress_heartbeat_ok(orig));
+    g_assert_null(lc_cron_job_get_model(copy));
 
     lc_cron_job_free(orig);
     lc_cron_job_free(copy);
@@ -150,7 +155,8 @@ test_cron_job_output_routing(void)
         "matrix",
         "!reports:example.com",
         "thread-abc",
-        FALSE                           /* suppress_heartbeat_ok */
+        FALSE,                          /* suppress_heartbeat_ok */
+        NULL                            /* model */
     );
     g_assert_nonnull(job);
 
@@ -182,7 +188,8 @@ test_cron_job_output_null(void)
         NULL,
         NULL,
         NULL,
-        FALSE                           /* suppress_heartbeat_ok */
+        FALSE,                          /* suppress_heartbeat_ok */
+        NULL                            /* model */
     );
     g_assert_nonnull(job);
 
@@ -191,6 +198,97 @@ test_cron_job_output_null(void)
     g_assert_null(lc_cron_job_get_output_thread(job));
 
     lc_cron_job_free(job);
+}
+
+/**
+ * test_cron_job_model_override:
+ *
+ * Creates a cron job with a model override and verifies the getter
+ * returns the expected value.
+ */
+static void
+test_cron_job_model_override(void)
+{
+    LcCronJob *job;
+
+    job = lc_cron_job_new(
+        "cheap-task",
+        300,
+        LC_CRON_PAYLOAD_AI_PROMPT,
+        "Quick check",
+        TRUE,
+        NULL, NULL, NULL,
+        FALSE,
+        "haiku"                         /* model override */
+    );
+    g_assert_nonnull(job);
+
+    g_assert_cmpstr(lc_cron_job_get_model(job), ==, "haiku");
+
+    lc_cron_job_free(job);
+}
+
+/**
+ * test_cron_job_model_null:
+ *
+ * Creates a cron job without a model override and verifies the
+ * getter returns NULL (uses global model).
+ */
+static void
+test_cron_job_model_null(void)
+{
+    LcCronJob *job;
+
+    job = lc_cron_job_new(
+        "default-model",
+        600,
+        LC_CRON_PAYLOAD_AI_PROMPT,
+        "Standard task",
+        TRUE,
+        NULL, NULL, NULL,
+        FALSE,
+        NULL                            /* no model override */
+    );
+    g_assert_nonnull(job);
+
+    g_assert_null(lc_cron_job_get_model(job));
+
+    lc_cron_job_free(job);
+}
+
+/**
+ * test_cron_job_copy_with_model:
+ *
+ * Copies a cron job that has a model override and verifies the
+ * copy preserves the model field.
+ */
+static void
+test_cron_job_copy_with_model(void)
+{
+    LcCronJob *orig;
+    LcCronJob *copy;
+
+    orig = lc_cron_job_new(
+        "model-test", 120,
+        LC_CRON_PAYLOAD_AI_PROMPT,
+        "test prompt",
+        TRUE,
+        "matrix", "!room:ex.com", NULL,
+        FALSE,
+        "sonnet"
+    );
+    g_assert_nonnull(orig);
+
+    copy = lc_cron_job_copy(orig);
+    g_assert_nonnull(copy);
+    g_assert_true(orig != copy);
+
+    g_assert_cmpstr(lc_cron_job_get_model(copy), ==, "sonnet");
+    g_assert_cmpstr(lc_cron_job_get_model(copy), ==,
+                    lc_cron_job_get_model(orig));
+
+    lc_cron_job_free(orig);
+    lc_cron_job_free(copy);
 }
 
 /* ========================================================================= */
@@ -207,6 +305,10 @@ main(int argc, char *argv[])
     g_test_add_func("/cron-job/copy", test_cron_job_copy);
     g_test_add_func("/cron-job/output-routing", test_cron_job_output_routing);
     g_test_add_func("/cron-job/output-null", test_cron_job_output_null);
+    g_test_add_func("/cron-job/model-override", test_cron_job_model_override);
+    g_test_add_func("/cron-job/model-null", test_cron_job_model_null);
+    g_test_add_func("/cron-job/copy-with-model",
+                    test_cron_job_copy_with_model);
 
     return g_test_run();
 }

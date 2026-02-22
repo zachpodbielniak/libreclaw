@@ -1762,7 +1762,9 @@ on_message_received(
                             "  !sessions (!list_sessions) -- List active and archived sessions\n"
                             "  !close_session -- Archive current session, start fresh\n"
                             "  !switch_session <uuid> -- Restore an archived session\n"
-                            "  !rm_session <uuid> -- Remove a session permanently\n");
+                            "  !rm_session <uuid> -- Remove a session permanently\n"
+                            "  !model -- Show the current session's AI model\n"
+                            "  !swap_model <model> [session_key] -- Change the AI model\n");
                     }
                 }
 
@@ -2094,6 +2096,133 @@ on_message_received(
                         response = lc_outbound_message_new(
                             channel_id, room_id, NULL,
                             "Usage: !rm_session <uuid>", NULL, thread_id);
+                    }
+
+                    lc_channel_send_message_async(channel, response,
+                                                  NULL, NULL, NULL);
+                    lc_outbound_message_free(response);
+                }
+                lc_inbound_message_free(filtered_msg);
+                return;
+            }
+
+            /* ---- Built-in !model ---- */
+            if (cmd_word_len == 5 &&
+                strncmp(cmd_word, "model", 5) == 0)
+            {
+                const gchar *sender_id;
+
+                sender_id = lc_inbound_message_get_sender_id(check_msg);
+
+                if (is_user_allowed_for(self, "session", sender_id)) {
+                    g_autofree gchar  *s_key = NULL;
+                    LcSession         *cmd_sess;
+                    LcOutboundMessage *response;
+
+                    s_key = lc_router_resolve_session_key(self->router,
+                                (LcInboundMessage *)check_msg);
+                    cmd_sess = lc_session_manager_get(
+                        self->session_manager, s_key);
+
+                    if (cmd_sess != NULL) {
+                        g_autofree gchar *reply = NULL;
+                        reply = g_strdup_printf(
+                            "Current model: %s",
+                            lc_session_get_model(cmd_sess));
+                        response = lc_outbound_message_new(
+                            channel_id, room_id, NULL,
+                            reply, NULL, thread_id);
+                    } else {
+                        response = lc_outbound_message_new(
+                            channel_id, room_id, NULL,
+                            "No active session.",
+                            NULL, thread_id);
+                    }
+
+                    lc_channel_send_message_async(channel, response,
+                                                  NULL, NULL, NULL);
+                    lc_outbound_message_free(response);
+                }
+                lc_inbound_message_free(filtered_msg);
+                return;
+            }
+
+            /* ---- Built-in !swap_model <model> [session_key] ---- */
+            if (cmd_word_len == 10 &&
+                strncmp(cmd_word, "swap_model", 10) == 0)
+            {
+                const gchar *sender_id;
+
+                sender_id = lc_inbound_message_get_sender_id(check_msg);
+
+                if (is_user_allowed_for(self, "session", sender_id)) {
+                    const gchar       *arg = NULL;
+                    LcOutboundMessage *response;
+
+                    if (space != NULL) {
+                        arg = space + 1;
+                        while (*arg == ' ')
+                            arg++;
+                    }
+
+                    if (arg != NULL && arg[0] != '\0') {
+                        g_autofree gchar *model_name = NULL;
+                        const gchar      *sess_arg = NULL;
+                        const gchar      *sp;
+                        g_autofree gchar *s_key = NULL;
+                        LcSession        *cmd_sess;
+
+                        /* Split: first word is model, optional second
+                         * word is session key */
+                        sp = strchr(arg, ' ');
+                        if (sp != NULL) {
+                            model_name = g_strndup(arg, (gsize)(sp - arg));
+                            sess_arg = sp + 1;
+                            while (*sess_arg == ' ')
+                                sess_arg++;
+                            if (*sess_arg == '\0')
+                                sess_arg = NULL;
+                        } else {
+                            model_name = g_strdup(arg);
+                        }
+
+                        /* Resolve session */
+                        if (sess_arg != NULL) {
+                            cmd_sess = lc_session_manager_get(
+                                self->session_manager, sess_arg);
+                        } else {
+                            s_key = lc_router_resolve_session_key(
+                                self->router,
+                                (LcInboundMessage *)check_msg);
+                            cmd_sess = lc_session_manager_get(
+                                self->session_manager, s_key);
+                        }
+
+                        if (cmd_sess != NULL) {
+                            g_autofree gchar *reply = NULL;
+
+                            lc_session_set_model(cmd_sess, model_name);
+                            reply = g_strdup_printf(
+                                "Model changed to '%s' for %s",
+                                model_name,
+                                sess_arg ? sess_arg
+                                    : "current session");
+                            response = lc_outbound_message_new(
+                                channel_id, room_id, NULL,
+                                reply, NULL, thread_id);
+                        } else {
+                            response = lc_outbound_message_new(
+                                channel_id, room_id, NULL,
+                                sess_arg
+                                    ? "Session not found."
+                                    : "No active session.",
+                                NULL, thread_id);
+                        }
+                    } else {
+                        response = lc_outbound_message_new(
+                            channel_id, room_id, NULL,
+                            "Usage: !swap_model <model> [session_key]",
+                            NULL, thread_id);
                     }
 
                     lc_channel_send_message_async(channel, response,
@@ -2869,6 +2998,18 @@ on_cron_job_triggered(
             return;
         }
 
+        /* Apply per-job model override if configured */
+        {
+            const gchar *job_model;
+
+            job_model = lc_cron_job_get_model(job);
+            if (job_model != NULL) {
+                lc_session_set_model(session, job_model);
+                g_info("Cron '%s': using model override '%s'",
+                       name, job_model);
+            }
+        }
+
         /* Build a synthetic inbound message for the AI session */
         msg = lc_inbound_message_new(
             "cron",        /* channel_id */
@@ -3057,6 +3198,15 @@ on_heartbeat_timer(gpointer user_data)
     if (session == NULL) {
         g_warning("Heartbeat: session limit reached, skipping");
         return G_SOURCE_CONTINUE;
+    }
+
+    /* Apply per-heartbeat model override if configured */
+    {
+        const gchar *hb_model;
+
+        hb_model = lc_config_get_heartbeat_model(self->config);
+        if (hb_model != NULL)
+            lc_session_set_model(session, hb_model);
     }
 
     /* Build a synthetic inbound message */

@@ -176,6 +176,28 @@ void          lc_session_set_hooks(LcSession     *self,
                                    const LcHooks *hooks);
 
 /**
+ * lc_session_get_model:
+ * @self: an #LcSession
+ *
+ * Returns the primary AI model identifier for this session.
+ *
+ * Returns: (transfer none): the model identifier
+ */
+const gchar * lc_session_get_model(LcSession *self);
+
+/**
+ * lc_session_set_model:
+ * @self: an #LcSession
+ * @model: the new AI model identifier
+ *
+ * Changes the primary model for this session. Updates both the
+ * internal model string and the underlying AI client. If a model
+ * fallback chain is set, the first entry is also updated.
+ */
+void          lc_session_set_model(LcSession   *self,
+                                   const gchar *model);
+
+/**
  * lc_session_set_model_chain:
  * @self: an #LcSession
  * @models: (nullable): a %NULL-terminated array of model identifiers,

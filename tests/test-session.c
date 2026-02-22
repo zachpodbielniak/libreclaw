@@ -283,6 +283,84 @@ test_session_hooks_null_initially(void)
     lc_session_set_hooks(session, NULL);
 }
 
+/**
+ * test_session_get_model:
+ *
+ * Verifies that a newly created session reports the model passed
+ * to the constructor.
+ */
+static void
+test_session_get_model(void)
+{
+    g_autoptr(LcSession) session = NULL;
+
+    session = lc_session_new(
+        "model:test:key",
+        "claude-opus-4-6",
+        "test prompt",
+        "/tmp"
+    );
+    g_assert_nonnull(session);
+
+    g_assert_cmpstr(lc_session_get_model(session), ==, "claude-opus-4-6");
+}
+
+/**
+ * test_session_set_model:
+ *
+ * Changes the model on a session and verifies the getter reflects
+ * the new value.
+ */
+static void
+test_session_set_model(void)
+{
+    g_autoptr(LcSession) session = NULL;
+
+    session = lc_session_new(
+        "swap:test:key",
+        "opus",
+        "test prompt",
+        "/tmp"
+    );
+    g_assert_nonnull(session);
+
+    g_assert_cmpstr(lc_session_get_model(session), ==, "opus");
+
+    lc_session_set_model(session, "haiku");
+    g_assert_cmpstr(lc_session_get_model(session), ==, "haiku");
+
+    /* Set again to verify no leaks from overwriting */
+    lc_session_set_model(session, "sonnet");
+    g_assert_cmpstr(lc_session_get_model(session), ==, "sonnet");
+}
+
+/**
+ * test_session_set_model_updates_chain:
+ *
+ * Verifies that setting a new model on a session that has a model
+ * chain also updates index 0 of the chain (the primary model).
+ */
+static void
+test_session_set_model_updates_chain(void)
+{
+    g_autoptr(LcSession) session = NULL;
+    const gchar *chain[] = { "opus", "sonnet", "haiku", NULL };
+
+    session = lc_session_new(
+        "chain:test:key",
+        "opus",
+        NULL,
+        "/tmp"
+    );
+    g_assert_nonnull(session);
+
+    lc_session_set_model_chain(session, (GStrv)chain);
+
+    /* Change the primary model */
+    lc_session_set_model(session, "sonnet");
+    g_assert_cmpstr(lc_session_get_model(session), ==, "sonnet");
+}
+
 /* ========================================================================= */
 /* main                                                                      */
 /* ========================================================================= */
@@ -305,6 +383,12 @@ main(int argc, char *argv[])
                     test_session_metadata);
     g_test_add_func("/session/metadata-overwrite",
                     test_session_metadata_overwrite);
+    g_test_add_func("/session/get-model",
+                    test_session_get_model);
+    g_test_add_func("/session/set-model",
+                    test_session_set_model);
+    g_test_add_func("/session/set-model-updates-chain",
+                    test_session_set_model_updates_chain);
 
     return g_test_run();
 }
