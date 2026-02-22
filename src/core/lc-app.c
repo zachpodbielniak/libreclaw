@@ -1696,6 +1696,87 @@ on_channels_connected(
  */
 
 /* ------------------------------------------------------------------ */
+/* $OVERRIDE directive parser                                          */
+/* ------------------------------------------------------------------ */
+
+/**
+ * parse_message_override:
+ * @body: full message body
+ * @stripped_body: (out): body with the $OVERRIDE(...) prefix removed.
+ *   Only set when a non-NULL table is returned; caller owns the string.
+ *
+ * Parses an optional "$OVERRIDE(key=val,...)" directive at the very
+ * start of @body (case-sensitive). Keys and values are trimmed of
+ * whitespace; neither may contain ',' or ')'.
+ *
+ * Returns: (transfer full) (nullable): GHashTable of gchar*→gchar*
+ *   pairs, or %NULL if the directive is absent or malformed.
+ */
+static GHashTable *
+parse_message_override(const gchar *body, gchar **stripped_body)
+{
+    const gchar  *p;
+    const gchar  *end;
+    g_autofree gchar *params_str = NULL;
+    g_auto(GStrv)     pairs      = NULL;
+    GHashTable   *overrides;
+    guint         i;
+
+    g_return_val_if_fail(body != NULL, NULL);
+    g_return_val_if_fail(stripped_body != NULL, NULL);
+
+    *stripped_body = NULL;
+
+    if (!g_str_has_prefix(body, "$OVERRIDE("))
+        return NULL;
+
+    p   = body + strlen("$OVERRIDE(");
+    end = strchr(p, ')');
+    if (end == NULL)
+        return NULL;
+
+    params_str = g_strndup(p, end - p);
+    pairs      = g_strsplit(params_str, ",", -1);
+
+    overrides = g_hash_table_new_full(g_str_hash, g_str_equal,
+                                      g_free, g_free);
+
+    for (i = 0; pairs[i] != NULL; i++) {
+        gchar *key, *val, *eq;
+
+        g_strstrip(pairs[i]);
+        eq = strchr(pairs[i], '=');
+        if (eq == NULL)
+            continue;
+
+        key = g_strndup(pairs[i], (gsize)(eq - pairs[i]));
+        val = g_strdup(eq + 1);
+        g_strstrip(key);
+        g_strstrip(val);
+
+        if (*key != '\0') {
+            g_hash_table_insert(overrides, key, val);
+        } else {
+            g_free(key);
+            g_free(val);
+        }
+    }
+
+    if (g_hash_table_size(overrides) == 0) {
+        g_hash_table_unref(overrides);
+        return NULL;
+    }
+
+    /* Rest of body after ')'; skip leading whitespace/newlines */
+    p = end + 1;
+    while (*p == '\n' || *p == '\r' || *p == ' ' || *p == '\t')
+        p++;
+
+    *stripped_body = g_strdup(p);
+    return overrides;
+}
+
+/* ------------------------------------------------------------------ */
 /* Reply context helper                                                */
 /* ------------------------------------------------------------------ */
 
@@ -1728,6 +1809,8 @@ on_message_received(
     LcSession          *session;
     MessageHandlerData *data;
     LcInboundMessage   *filtered_msg = NULL;
+    gboolean            has_prompt_override = FALSE;
+    g_autofree gchar   *prompt_override_model = NULL;
 
     (void)manager;
 
@@ -2715,6 +2798,59 @@ on_message_received(
         }
     }
 
+    /* ---- 3c. Parse $OVERRIDE(...) directive ---- */
+    {
+        g_autofree gchar *stripped_body = NULL;
+        GHashTable *overrides;
+
+        overrides = parse_message_override(
+            lc_inbound_message_get_body(filtered_msg), &stripped_body);
+
+        if (overrides != NULL) {
+            LcInboundMessage *stripped_msg;
+            GPtrArray        *atts;
+            guint             ai;
+            const gchar      *model_val;
+            GHashTableIter    it;
+            gpointer          k, v;
+
+            /* Log all overrides */
+            g_hash_table_iter_init(&it, overrides);
+            while (g_hash_table_iter_next(&it, &k, &v))
+                g_warning("$OVERRIDE: %s='%s'", (gchar *)k, (gchar *)v);
+
+            /* Save model for application after session is resolved */
+            model_val = g_hash_table_lookup(overrides, "model");
+            if (model_val != NULL)
+                prompt_override_model = g_strdup(model_val);
+
+            /* Replace filtered_msg with the stripped body, preserving attachments */
+            stripped_msg = lc_inbound_message_new(
+                lc_inbound_message_get_channel_id(filtered_msg),
+                lc_inbound_message_get_sender_id(filtered_msg),
+                lc_inbound_message_get_sender_name(filtered_msg),
+                lc_inbound_message_get_room_id(filtered_msg),
+                lc_inbound_message_get_thread_id(filtered_msg),
+                stripped_body,
+                lc_inbound_message_get_timestamp(filtered_msg)
+            );
+            atts = lc_inbound_message_get_attachments(filtered_msg);
+            if (atts != NULL) {
+                for (ai = 0; ai < atts->len; ai++) {
+                    lc_inbound_message_add_attachment(
+                        stripped_msg,
+                        lc_attachment_copy(
+                            (LcAttachment *)g_ptr_array_index(atts, ai)));
+                }
+            }
+            lc_inbound_message_free(filtered_msg);
+            filtered_msg = stripped_msg;
+
+            has_prompt_override = TRUE;
+            g_hash_table_unref(overrides);
+        }
+    }
+
     /* ---- 4. Resolve session key ---- */
     session_key = lc_router_resolve_session_key(self->router, filtered_msg);
 
@@ -2785,13 +2921,21 @@ on_message_received(
         }
     }
 
+    /* Apply $OVERRIDE model (supersedes per-room config; skips routing) */
+    if (prompt_override_model != NULL) {
+        apply_provider_to_session(self, session, prompt_override_model);
+        g_warning("$OVERRIDE applied: model='%s' (routing skipped)",
+                  prompt_override_model);
+    }
+
     /* ---- Apply smart routing ---- */
     {
         const LcRoutingConfig *routing_config;
 
         routing_config = lc_config_get_routing_config(self->config);
 
-        if (routing_config != NULL &&
+        if (!has_prompt_override &&
+            routing_config != NULL &&
             lc_routing_config_get_enabled(routing_config))
         {
             LcRoutingProfile  effective_profile;
