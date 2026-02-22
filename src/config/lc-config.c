@@ -52,6 +52,10 @@ struct _LcConfig {
     /* AI model chain cache */
     GStrv        ai_models;
 
+    /* AI provider array cache */
+    GPtrArray   *ai_providers;      /* (element-type LcProviderConfig) */
+    gboolean     ai_providers_parsed;
+
     /* skills cache */
     gchar       *agent_skills_dir;
 
@@ -145,6 +149,7 @@ lc_config_dispose(GObject *object)
     g_clear_pointer(&self->session_allowed_users, g_strfreev);
     g_clear_pointer(&self->message_allowed_users, g_strfreev);
     g_clear_pointer(&self->ai_models, g_strfreev);
+    g_clear_pointer(&self->ai_providers, g_ptr_array_unref);
     g_clear_pointer(&self->agent_skills_dir, g_free);
     g_clear_pointer(&self->heartbeat_file, g_free);
     g_clear_pointer(&self->heartbeat_prompt, g_free);
@@ -203,6 +208,8 @@ lc_config_init(LcConfig *self)
     self->message_allowed_users   = NULL;
     self->message_allowed_parsed  = FALSE;
     self->ai_models               = NULL;
+    self->ai_providers            = NULL;
+    self->ai_providers_parsed     = FALSE;
     self->agent_skills_dir        = NULL;
     self->heartbeat_file          = NULL;
     self->heartbeat_prompt        = NULL;
@@ -285,6 +292,8 @@ lc_config_load_from_path(
     g_clear_pointer(&self->room_configs, g_ptr_array_unref);
     self->room_configs_parsed = FALSE;
     g_clear_pointer(&self->ai_models, g_strfreev);
+    g_clear_pointer(&self->ai_providers, g_ptr_array_unref);
+    self->ai_providers_parsed = FALSE;
 
     self->config_path = g_strdup(path);
 
@@ -493,21 +502,60 @@ lc_config_get_agent_skills_dir(LcConfig *self)
 /* ---- AI section ---- */
 
 /**
- * lc_config_get_ai_model:
- * @self: an #LcConfig
+ * lc_config_get_ai_provider:
  *
- * Drills into the "ai" mapping to retrieve the "model" key.
- *
- * Returns: (transfer none) (nullable): the model string
+ * Returns the backend type of the default AI provider. When
+ * "ai.providers" is configured, reflects the default entry's type.
+ * Falls back to the legacy "ai.provider" flat key, then "claude-code".
  */
 const gchar *
-lc_config_get_ai_model(LcConfig *self)
+lc_config_get_ai_provider(LcConfig *self)
 {
+    GPtrArray   *providers;
+    const gchar *def_name;
     YamlMapping *ai;
     const gchar *val;
-    GStrv        models;
+    guint        i;
+
+    g_return_val_if_fail(LC_IS_CONFIG(self), "claude-code");
+
+    if (self->root == NULL)
+        return "claude-code";
+
+    /* Prefer ai.providers */
+    providers = lc_config_get_ai_providers(self);
+    if (providers != NULL && providers->len > 0) {
+        def_name = lc_config_get_ai_default_provider_name(self);
+        if (def_name != NULL) {
+            for (i = 0; i < providers->len; i++) {
+                LcProviderConfig *pc = g_ptr_array_index(providers, i);
+                if (g_str_equal(lc_provider_config_get_name(pc), def_name))
+                    return lc_provider_config_get_provider_type(pc);
+            }
+        }
+        return lc_provider_config_get_provider_type(
+            g_ptr_array_index(providers, 0));
+    }
+
+    /* Legacy flat key */
+    ai = yaml_mapping_get_mapping_member(self->root, "ai");
+    if (ai == NULL)
+        return "claude-code";
+
+    val = yaml_mapping_get_string_member(ai, "provider");
+    return (val != NULL) ? val : "claude-code";
+}
+
+/**
+ * lc_config_get_ai_api_key:
+ */
+const gchar *
+lc_config_get_ai_api_key(LcConfig *self)
+{
+    YamlMapping *ai;
 
     g_return_val_if_fail(LC_IS_CONFIG(self), NULL);
+
     if (self->root == NULL)
         return NULL;
 
@@ -515,12 +563,118 @@ lc_config_get_ai_model(LcConfig *self)
     if (ai == NULL)
         return NULL;
 
-    /* Try scalar first (backward compat) */
+    return yaml_mapping_get_string_member(ai, "api_key");
+}
+
+/**
+ * lc_config_get_ai_base_url:
+ */
+const gchar *
+lc_config_get_ai_base_url(LcConfig *self)
+{
+    YamlMapping *ai;
+
+    g_return_val_if_fail(LC_IS_CONFIG(self), NULL);
+
+    if (self->root == NULL)
+        return NULL;
+
+    ai = yaml_mapping_get_mapping_member(self->root, "ai");
+    if (ai == NULL)
+        return NULL;
+
+    return yaml_mapping_get_string_member(ai, "base_url");
+}
+
+/* ---- Search section ---- */
+
+/**
+ * lc_config_get_search_provider:
+ */
+const gchar *
+lc_config_get_search_provider(LcConfig *self)
+{
+    YamlMapping *search;
+
+    g_return_val_if_fail(LC_IS_CONFIG(self), NULL);
+
+    if (self->root == NULL)
+        return NULL;
+
+    search = yaml_mapping_get_mapping_member(self->root, "search");
+    if (search == NULL)
+        return NULL;
+
+    return yaml_mapping_get_string_member(search, "provider");
+}
+
+/**
+ * lc_config_get_search_api_key:
+ */
+const gchar *
+lc_config_get_search_api_key(LcConfig *self)
+{
+    YamlMapping *search;
+
+    g_return_val_if_fail(LC_IS_CONFIG(self), NULL);
+
+    if (self->root == NULL)
+        return NULL;
+
+    search = yaml_mapping_get_mapping_member(self->root, "search");
+    if (search == NULL)
+        return NULL;
+
+    return yaml_mapping_get_string_member(search, "api_key");
+}
+
+/**
+ * lc_config_get_ai_model:
+ * @self: an #LcConfig
+ *
+ * Returns the model identifier for the default AI provider. When
+ * "ai.providers" is configured, this is the default entry's model.
+ * Otherwise reads the legacy "ai.model" scalar or first sequence entry.
+ *
+ * Returns: (transfer none) (nullable): the model string
+ */
+const gchar *
+lc_config_get_ai_model(LcConfig *self)
+{
+    GPtrArray   *providers;
+    const gchar *def_name;
+    YamlMapping *ai;
+    const gchar *val;
+    GStrv        models;
+    guint        i;
+
+    g_return_val_if_fail(LC_IS_CONFIG(self), NULL);
+    if (self->root == NULL)
+        return NULL;
+
+    /* Prefer ai.providers */
+    providers = lc_config_get_ai_providers(self);
+    if (providers != NULL && providers->len > 0) {
+        def_name = lc_config_get_ai_default_provider_name(self);
+        if (def_name != NULL) {
+            for (i = 0; i < providers->len; i++) {
+                LcProviderConfig *pc = g_ptr_array_index(providers, i);
+                if (g_str_equal(lc_provider_config_get_name(pc), def_name))
+                    return lc_provider_config_get_model(pc);
+            }
+        }
+        return lc_provider_config_get_model(g_ptr_array_index(providers, 0));
+    }
+
+    /* Legacy flat key */
+    ai = yaml_mapping_get_mapping_member(self->root, "ai");
+    if (ai == NULL)
+        return NULL;
+
     val = yaml_mapping_get_string_member(ai, "model");
     if (val != NULL)
         return val;
 
-    /* Fall back to first element of sequence */
     models = lc_config_get_ai_models(self);
     if (models != NULL && models[0] != NULL)
         return models[0];
@@ -598,6 +752,153 @@ lc_config_get_ai_models(LcConfig *self)
     }
 
     return self->ai_models;
+}
+
+/**
+ * lc_config_get_ai_providers:
+ * @self: an #LcConfig
+ *
+ * Parses the "ai.providers" YAML sequence into a #GPtrArray of
+ * #LcProviderConfig. Each entry is a mapping with the keys:
+ *   name (required), provider (optional, defaults to "claude-code"),
+ *   model (optional), api_key_env (optional), base_url (optional).
+ *
+ * If "ai.providers" is absent, synthesizes a single "default" entry
+ * from the legacy "ai.model" / "ai.provider" / "ai.base_url" flat keys.
+ * The result is cached and invalidated on reload.
+ *
+ * Returns: (transfer none) (element-type LcProviderConfig) (nullable):
+ *   a #GPtrArray of #LcProviderConfig, or %NULL if nothing configured
+ */
+GPtrArray *
+lc_config_get_ai_providers(LcConfig *self)
+{
+    YamlMapping  *ai;
+    YamlSequence *seq;
+    guint         len;
+    guint         i;
+
+    g_return_val_if_fail(LC_IS_CONFIG(self), NULL);
+    if (self->root == NULL)
+        return NULL;
+
+    /* Return cached value */
+    if (self->ai_providers_parsed)
+        return self->ai_providers;
+
+    self->ai_providers_parsed = TRUE;
+
+    ai = yaml_mapping_get_mapping_member(self->root, "ai");
+    if (ai == NULL)
+        return NULL;
+
+    seq = yaml_mapping_get_sequence_member(ai, "providers");
+    if (seq == NULL) {
+        /* Synthesize a single entry from legacy flat keys */
+        const gchar      *type  = yaml_mapping_get_string_member(ai, "provider");
+        const gchar      *model = yaml_mapping_get_string_member(ai, "model");
+        const gchar      *url   = yaml_mapping_get_string_member(ai, "base_url");
+        LcProviderConfig *pc;
+
+        if (type == NULL && model == NULL)
+            return NULL;
+
+        self->ai_providers = g_ptr_array_new_with_free_func(
+            (GDestroyNotify)lc_provider_config_free);
+
+        pc = lc_provider_config_new(
+            "default",
+            type != NULL ? type : "claude-code",
+            model,
+            NULL,   /* api_key_env: legacy used api_key directly */
+            url);
+        g_ptr_array_add(self->ai_providers, pc);
+        return self->ai_providers;
+    }
+
+    len = yaml_sequence_get_length(seq);
+    if (len == 0)
+        return NULL;
+
+    self->ai_providers = g_ptr_array_new_with_free_func(
+        (GDestroyNotify)lc_provider_config_free);
+
+    for (i = 0; i < len; i++) {
+        YamlNode         *node;
+        YamlMapping      *entry;
+        const gchar      *name;
+        const gchar      *type;
+        const gchar      *model;
+        const gchar      *api_key_env;
+        const gchar      *base_url;
+        LcProviderConfig *pc;
+
+        node = yaml_sequence_get_element(seq, i);
+        if (yaml_node_get_node_type(node) != YAML_NODE_MAPPING) {
+            g_warning("ai.providers entry %u: not a mapping, skipping", i);
+            continue;
+        }
+
+        entry = yaml_node_get_mapping(node);
+
+        name = yaml_mapping_get_string_member(entry, "name");
+        if (name == NULL) {
+            g_warning("ai.providers entry %u: missing 'name', skipping", i);
+            continue;
+        }
+
+        type        = yaml_mapping_get_string_member(entry, "provider");
+        model       = yaml_mapping_get_string_member(entry, "model");
+        api_key_env = yaml_mapping_get_string_member(entry, "api_key_env");
+        base_url    = yaml_mapping_get_string_member(entry, "base_url");
+
+        pc = lc_provider_config_new(name, type, model, api_key_env, base_url);
+        g_ptr_array_add(self->ai_providers, pc);
+    }
+
+    if (self->ai_providers->len == 0) {
+        g_clear_pointer(&self->ai_providers, g_ptr_array_unref);
+        return NULL;
+    }
+
+    return self->ai_providers;
+}
+
+/**
+ * lc_config_get_ai_default_provider_name:
+ * @self: an #LcConfig
+ *
+ * Returns the name of the default AI provider. The explicit "ai.default"
+ * key takes priority; otherwise the first provider's name is returned.
+ *
+ * Returns: (transfer none) (nullable): the default provider name
+ */
+const gchar *
+lc_config_get_ai_default_provider_name(LcConfig *self)
+{
+    YamlMapping *ai;
+    const gchar *val;
+    GPtrArray   *providers;
+
+    g_return_val_if_fail(LC_IS_CONFIG(self), NULL);
+    if (self->root == NULL)
+        return NULL;
+
+    ai = yaml_mapping_get_mapping_member(self->root, "ai");
+    if (ai == NULL)
+        return NULL;
+
+    /* Explicit ai.default key */
+    val = yaml_mapping_get_string_member(ai, "default");
+    if (val != NULL)
+        return val;
+
+    /* Fall back to first provider's name */
+    providers = lc_config_get_ai_providers(self);
+    if (providers != NULL && providers->len > 0)
+        return lc_provider_config_get_name(g_ptr_array_index(providers, 0));
+
+    return NULL;
 }
 
 /* ---- Session section ---- */

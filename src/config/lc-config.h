@@ -129,10 +129,87 @@ lc_config_get_agent_skills_dir(LcConfig *self);
 /* ---- AI section ---- */
 
 /**
+ * lc_config_get_ai_providers:
+ * @self: an #LcConfig
+ *
+ * Returns the array of AI provider definitions parsed from the
+ * "ai.providers" YAML sequence. Each entry is an #LcProviderConfig
+ * with a user-defined name (alias), provider type, model, optional
+ * api_key_env, and optional base_url.
+ *
+ * If "ai.providers" is absent, a single synthetic entry is built from
+ * the legacy flat keys ("ai.model", "ai.provider", "ai.api_key",
+ * "ai.base_url") with name "default".
+ *
+ * The returned array is owned by the config and invalidated on reload.
+ *
+ * Returns: (transfer none) (element-type LcProviderConfig) (nullable):
+ *   a #GPtrArray of #LcProviderConfig, or %NULL if nothing configured
+ */
+GPtrArray *
+lc_config_get_ai_providers(LcConfig *self);
+
+/**
+ * lc_config_get_ai_default_provider_name:
+ * @self: an #LcConfig
+ *
+ * Returns the name of the default AI provider. When the "ai.default"
+ * key is set, that value is returned. Otherwise the name of the first
+ * entry in "ai.providers" is returned. Falls back to %NULL if no
+ * providers are configured.
+ *
+ * Returns: (transfer none) (nullable): the default provider name
+ */
+const gchar *
+lc_config_get_ai_default_provider_name(LcConfig *self);
+
+/**
+ * lc_config_get_ai_provider:
+ * @self: an #LcConfig
+ *
+ * Returns the backend type of the default AI provider (e.g.
+ * "claude-code", "claude", "openai"). When "ai.providers" is
+ * configured, this reflects the default provider's type. Falls back
+ * to "claude-code" if nothing is set.
+ *
+ * Returns: (transfer none): the provider type string
+ */
+const gchar *
+lc_config_get_ai_provider(LcConfig *self);
+
+/**
+ * lc_config_get_ai_api_key:
+ * @self: an #LcConfig
+ *
+ * Returns the literal API key from "ai.api_key" (legacy flat format),
+ * or %NULL if not set. When using "ai.providers", use
+ * lc_provider_config_get_resolved_api_key() on the relevant
+ * #LcProviderConfig instead.
+ *
+ * Returns: (transfer none) (nullable): the API key string
+ */
+const gchar *
+lc_config_get_ai_api_key(LcConfig *self);
+
+/**
+ * lc_config_get_ai_base_url:
+ * @self: an #LcConfig
+ *
+ * Returns the legacy "ai.base_url" value, or %NULL. When using
+ * "ai.providers", use lc_provider_config_get_base_url() instead.
+ *
+ * Returns: (transfer none) (nullable): the base URL string
+ */
+const gchar *
+lc_config_get_ai_base_url(LcConfig *self);
+
+/**
  * lc_config_get_ai_model:
  * @self: an #LcConfig
  *
- * Returns the configured AI model identifier.
+ * Returns the model identifier for the default AI provider. When
+ * "ai.providers" is configured, this is the model of the default
+ * provider entry. Otherwise it reads "ai.model" directly.
  *
  * Returns: (transfer none) (nullable): the model string
  */
@@ -143,16 +220,43 @@ lc_config_get_ai_model(LcConfig *self);
  * lc_config_get_ai_models:
  * @self: an #LcConfig
  *
- * Returns the configured AI model chain as a %NULL-terminated string
- * array. If "ai.model" is a scalar string, returns a single-element
- * array. If it is a YAML sequence, returns all entries in order.
- * The first element is the primary model; subsequent elements are
- * fallbacks tried on retryable errors.
+ * Returns the AI model chain as a %NULL-terminated string array for
+ * use as a CLI fallback chain. When "ai.providers" is configured and
+ * all providers use the "claude-code" backend, the model strings from
+ * the providers list are returned in order. Otherwise falls back to
+ * parsing the legacy "ai.model" scalar or sequence.
  *
  * Returns: (transfer none) (nullable): a %NULL-terminated string array
  */
 GStrv
 lc_config_get_ai_models(LcConfig *self);
+
+/* ---- Search section ---- */
+
+/**
+ * lc_config_get_search_provider:
+ * @self: an #LcConfig
+ *
+ * Returns the configured web search provider type, or %NULL if web
+ * search is disabled. Recognized values are "bing" and "brave".
+ * The web_search tool is only available to sessions when this is set.
+ *
+ * Returns: (transfer none) (nullable): the search provider string
+ */
+const gchar *
+lc_config_get_search_provider(LcConfig *self);
+
+/**
+ * lc_config_get_search_api_key:
+ * @self: an #LcConfig
+ *
+ * Returns the API key for the configured web search provider,
+ * or %NULL if not set.
+ *
+ * Returns: (transfer none) (nullable): the search API key string
+ */
+const gchar *
+lc_config_get_search_api_key(LcConfig *self);
 
 /* ---- Session section ---- */
 

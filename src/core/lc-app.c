@@ -23,6 +23,31 @@
 /* ------------------------------------------------------------------ */
 
 /**
+ * LcActiveProvider:
+ *
+ * A live provider entry built from one #LcProviderConfig entry.
+ * All providers are now CLI-based (claude-code or opencode).
+ * The cli_type field determines which AiCliClient subclass to use.
+ */
+typedef struct {
+    gchar          *name;      /* provider alias (owned) */
+    gchar          *model;     /* model string (owned, nullable) */
+    gchar          *cli_type;  /* "claude-code" or "opencode" (owned) */
+} LcActiveProvider;
+
+static void
+lc_active_provider_free(LcActiveProvider *ap)
+{
+    if (ap == NULL)
+        return;
+
+    g_free(ap->name);
+    g_free(ap->model);
+    g_free(ap->cli_type);
+    g_slice_free(LcActiveProvider, ap);
+}
+
+/**
  * MessageHandlerData:
  * @app: weak reference to the owning #LcApp
  * @inbound: the inbound message being processed (owned)
@@ -109,6 +134,7 @@ struct _LcApp {
     LcAuditLog       *audit_log;
     LcSkillManager   *skill_manager;
     LcDashboard      *dashboard;
+    GHashTable       *provider_table;  /* name -> LcActiveProvider (owned) */
     GMainLoop        *main_loop;
     GFileMonitor     *config_monitor;
     gint64            config_reload_time;  /* monotonic usec of last reload */
@@ -516,6 +542,7 @@ lc_app_dispose(GObject *object)
         g_clear_object(&self->database);
     }
 
+    g_clear_pointer(&self->provider_table, g_hash_table_unref);
     g_clear_pointer(&self->main_loop, g_main_loop_unref);
     g_clear_pointer(&self->config_path, g_free);
 
@@ -579,6 +606,105 @@ lc_app_new(const gchar *config_path)
 }
 
 /* ------------------------------------------------------------------ */
+/* Provider table                                                      */
+/* ------------------------------------------------------------------ */
+
+/**
+ * build_provider_table:
+ * @self: an #LcApp
+ *
+ * Reads "ai.providers" from the current config and populates
+ * self->provider_table. All providers are now CLI-based: either
+ * "claude-code" (wrapping the claude CLI) or "opencode" (wrapping
+ * the opencode CLI, supporting xAI/Google/OpenAI/Perplexity/etc.).
+ */
+static void
+build_provider_table(LcApp *self)
+{
+    GPtrArray   *providers;
+    const gchar *def_name;
+    guint        i;
+
+    g_clear_pointer(&self->provider_table, g_hash_table_unref);
+    self->provider_table = g_hash_table_new_full(
+        g_str_hash, g_str_equal,
+        NULL,   /* keys are owned by LcActiveProvider */
+        (GDestroyNotify)lc_active_provider_free
+    );
+
+    providers = lc_config_get_ai_providers(self->config);
+    if (providers == NULL || providers->len == 0)
+        return;
+
+    for (i = 0; i < providers->len; i++) {
+        LcProviderConfig *pc  = g_ptr_array_index(providers, i);
+        LcActiveProvider *ap  = g_slice_new0(LcActiveProvider);
+        const gchar      *mdl = lc_provider_config_get_model(pc);
+        const gchar      *typ = lc_provider_config_get_provider_type(pc);
+
+        ap->name  = g_strdup(lc_provider_config_get_name(pc));
+        ap->model = g_strdup(mdl);
+
+        if (g_strcmp0(typ, "opencode") == 0) {
+            ap->cli_type = g_strdup("opencode");
+        } else {
+            /* Default to claude-code for "claude-code" and legacy types */
+            ap->cli_type = g_strdup("claude-code");
+        }
+
+        g_hash_table_insert(self->provider_table, ap->name, ap);
+        g_info("Provider '%s': cli_type='%s', model='%s'",
+               ap->name, ap->cli_type,
+               mdl ? mdl : "(default)");
+    }
+
+    /* Log default provider */
+    def_name = lc_config_get_ai_default_provider_name(self->config);
+    if (def_name != NULL)
+        g_info("Default provider: '%s'", def_name);
+}
+
+/**
+ * apply_provider_to_session:
+ * @self: an #LcApp
+ * @session: the session to configure
+ * @name: a provider name from the provider table, or a raw model string
+ *
+ * Looks up @name in the provider table. If found, swaps the session's
+ * CLI client to the appropriate type (claude-code or opencode) with
+ * the configured model. If not found, treats @name as a raw model
+ * string and just updates the current client's model.
+ */
+static void
+apply_provider_to_session(
+    LcApp       *self,
+    LcSession   *session,
+    const gchar *name
+){
+    LcActiveProvider *ap;
+
+    if (name == NULL || session == NULL)
+        return;
+
+    ap = (self->provider_table != NULL)
+        ? g_hash_table_lookup(self->provider_table, name)
+        : NULL;
+
+    if (ap == NULL) {
+        /* Not a named provider — treat as raw model string */
+        g_info("apply_provider: '%s' not in table, using as raw model", name);
+        lc_session_set_model(session, name);
+        return;
+    }
+
+    g_info("apply_provider: '%s' found (cli_type='%s')", name, ap->cli_type);
+
+    lc_session_swap_cli_client(session,
+                               ap->model != NULL ? ap->model : "sonnet",
+                               ap->cli_type);
+}
+
+/* ------------------------------------------------------------------ */
 /* Config hot-reload                                                   */
 /* ------------------------------------------------------------------ */
 
@@ -600,6 +726,10 @@ apply_config_reload(LcApp *self)
     GPtrArray *old_jobs_cfg;
 
     g_warning("Config file changed, applying hot-reload...");
+
+    /* ---- Provider table ---- */
+    build_provider_table(self);
+    g_warning("  Reloaded: provider table");
 
     /* ---- Model fallback chain ---- */
     models = lc_config_get_ai_models(self->config);
@@ -841,6 +971,9 @@ lc_app_run(LcApp *self)
                    g_strv_length(models));
         }
     }
+
+    /* Build the named provider table and configure the session manager */
+    build_provider_table(self);
 
     /* Configure session persistence if persist_dir is set */
     {
@@ -2125,6 +2258,71 @@ on_message_received(
                 return;
             }
 
+            /* ---- Built-in !list_models ---- */
+            if (cmd_word_len == 11 &&
+                strncmp(cmd_word, "list_models", 11) == 0)
+            {
+                const gchar *sender_id;
+
+                sender_id = lc_inbound_message_get_sender_id(check_msg);
+
+                if (is_user_allowed_for(self, "session", sender_id)) {
+                    GPtrArray         *providers;
+                    LcOutboundMessage *response;
+                    GString           *reply;
+                    const gchar       *def_name;
+
+                    providers = lc_config_get_ai_providers(self->config);
+                    def_name  = lc_config_get_ai_default_provider_name(
+                        self->config);
+
+                    reply = g_string_new("Configured providers:\n");
+
+                    if (providers != NULL && providers->len > 0) {
+                        guint pi;
+
+                        for (pi = 0; pi < providers->len; pi++) {
+                            LcProviderConfig *pc;
+                            const gchar      *name;
+                            const gchar      *type;
+                            const gchar      *model;
+
+                            pc    = g_ptr_array_index(providers, pi);
+                            name  = lc_provider_config_get_name(pc);
+                            type  = lc_provider_config_get_provider_type(pc);
+                            model = lc_provider_config_get_model(pc);
+
+                            g_string_append_printf(
+                                reply, "  %s%s — %s/%s\n",
+                                name,
+                                (g_strcmp0(name, def_name) == 0)
+                                    ? " (default)" : "",
+                                type  != NULL ? type  : "claude-code",
+                                model != NULL ? model : "(unset)");
+                        }
+                    } else {
+                        g_string_append(reply, "  (none configured)\n");
+                    }
+
+                    /* Trim trailing newline */
+                    if (reply->len > 0 &&
+                        reply->str[reply->len - 1] == '\n')
+                    {
+                        g_string_truncate(reply, reply->len - 1);
+                    }
+
+                    response = lc_outbound_message_new(
+                        channel_id, room_id, NULL,
+                        reply->str, NULL, thread_id);
+                    lc_channel_send_message_async(channel, response,
+                                                  NULL, NULL, NULL);
+                    lc_outbound_message_free(response);
+                    g_string_free(reply, TRUE);
+                }
+                lc_inbound_message_free(filtered_msg);
+                return;
+            }
+
             /* ---- Built-in !model ---- */
             if (cmd_word_len == 5 &&
                 strncmp(cmd_word, "model", 5) == 0)
@@ -2220,9 +2418,10 @@ on_message_received(
                         if (cmd_sess != NULL) {
                             g_autofree gchar *reply = NULL;
 
-                            lc_session_set_model(cmd_sess, model_name);
+                            apply_provider_to_session(self, cmd_sess,
+                                                      model_name);
                             reply = g_strdup_printf(
-                                "Model changed to '%s' for %s",
+                                "Model/provider changed to '%s' for %s",
                                 model_name,
                                 sess_arg ? sess_arg
                                     : "current session");
@@ -2567,8 +2766,9 @@ on_message_received(
 
                     room_model = lc_room_config_get_model(rc);
                     if (room_model != NULL) {
-                        lc_session_set_model(session, room_model);
-                        g_debug("Per-room model override: '%s' for "
+                        apply_provider_to_session(self, session,
+                                                  room_model);
+                        g_debug("Per-room provider/model override: '%s' for "
                                 "room '%s'",
                                 room_model, msg_room_id);
                     }
@@ -3056,8 +3256,8 @@ on_cron_job_triggered(
 
             job_model = lc_cron_job_get_model(job);
             if (job_model != NULL) {
-                lc_session_set_model(session, job_model);
-                g_info("Cron '%s': using model override '%s'",
+                apply_provider_to_session(self, session, job_model);
+                g_info("Cron '%s': using provider/model override '%s'",
                        name, job_model);
             }
         }
@@ -3258,7 +3458,7 @@ on_heartbeat_timer(gpointer user_data)
 
         hb_model = lc_config_get_heartbeat_model(self->config);
         if (hb_model != NULL)
-            lc_session_set_model(session, hb_model);
+            apply_provider_to_session(self, session, hb_model);
     }
 
     /* Build a synthetic inbound message */

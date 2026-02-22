@@ -1,5 +1,5 @@
 /*
- * lc-session.c - AI conversation session backed by AiClaudeCodeClient
+ * lc-session.c - AI conversation session backed by AiCliClient
  *
  * Copyright (C) 2026
  * SPDX-License-Identifier: AGPL-3.0-or-later
@@ -74,7 +74,7 @@ struct _LcSession
     gchar               *workspace;
     LcSessionState       state;
     gint64               last_activity;
-    AiClaudeCodeClient  *ai_client;
+    AiCliClient         *ai_client;
     GQueue              *message_queue;
     gboolean             processing;      /* TRUE while an AI call is in-flight */
     LcHooks             *hooks;           /* lifecycle hooks */
@@ -336,12 +336,12 @@ lc_session_new(
     if (workspace != NULL)
         ai_cli_client_set_working_directory(AI_CLI_CLIENT(client), workspace);
 
-    /* Connect to the compaction detection signal */
+    /* Connect to the compaction detection signal (Claude-code only) */
     self->compaction_handler_id = g_signal_connect(
         client, "context-compacted",
         G_CALLBACK(on_context_compacted), self);
 
-    self->ai_client     = client;
+    self->ai_client     = AI_CLI_CLIENT(client);
     self->last_activity = g_get_real_time() / G_USEC_PER_SEC;
     self->created_at    = self->last_activity;
 
@@ -384,7 +384,8 @@ lc_session_set_model(
     g_free(self->model);
     self->model = g_strdup(model);
 
-    ai_cli_client_set_model(AI_CLI_CLIENT(self->ai_client), model);
+    if (self->ai_client != NULL)
+        ai_cli_client_set_model(self->ai_client, model);
 
     /* Keep the fallback chain consistent: update index 0 */
     if (self->model_chain != NULL && self->model_chain[0] != NULL) {
@@ -409,6 +410,99 @@ lc_session_set_model_chain(
 
     g_strfreev(self->model_chain);
     self->model_chain = (models != NULL) ? g_strdupv(models) : NULL;
+}
+
+/**
+ * lc_session_swap_cli_client:
+ * @self: an #LcSession
+ * @model: the model identifier to use
+ * @cli_type: (nullable): "claude-code" or "opencode". NULL defaults to "claude-code".
+ *
+ * Replaces the current CLI client with a new one of the specified type.
+ * Used when switching between provider types (e.g. via !swap_model) or
+ * when the per-room config requires a different CLI backend.
+ */
+void
+lc_session_swap_cli_client(
+    LcSession   *self,
+    const gchar *model,
+    const gchar *cli_type
+){
+    AiCliClient *new_client;
+    g_autofree gchar *saved_session_id = NULL;
+
+    g_return_if_fail(LC_IS_SESSION(self));
+    g_return_if_fail(model != NULL);
+
+    /*
+     * Preserve the AI session ID before destroying the old client.
+     * Per-room provider overrides call this on every message, so
+     * without this the session ID captured from the first response
+     * would be lost on the second message.
+     */
+    if (self->ai_client != NULL) {
+        const gchar *sid;
+
+        sid = ai_cli_client_get_session_id(self->ai_client);
+        if (sid != NULL && sid[0] != '\0')
+            saved_session_id = g_strdup(sid);
+    }
+
+    /* Disconnect old compaction signal if any */
+    if (self->compaction_handler_id > 0 && self->ai_client != NULL) {
+        g_signal_handler_disconnect(self->ai_client,
+                                    self->compaction_handler_id);
+        self->compaction_handler_id = 0;
+    }
+    g_clear_object(&self->ai_client);
+
+    if (cli_type != NULL && g_strcmp0(cli_type, "opencode") == 0)
+    {
+        AiOpenCodeClient *oc = ai_opencode_client_new();
+        ai_cli_client_set_model(AI_CLI_CLIENT(oc), model);
+        if (self->system_prompt != NULL)
+            ai_cli_client_set_system_prompt(AI_CLI_CLIENT(oc),
+                                            self->system_prompt);
+        ai_cli_client_set_session_persistence(AI_CLI_CLIENT(oc), TRUE);
+        if (self->workspace != NULL)
+            ai_cli_client_set_working_directory(AI_CLI_CLIENT(oc),
+                                                self->workspace);
+        new_client = AI_CLI_CLIENT(oc);
+    }
+    else
+    {
+        AiClaudeCodeClient *cc = ai_claude_code_client_new();
+        ai_cli_client_set_model(AI_CLI_CLIENT(cc), model);
+        if (self->system_prompt != NULL)
+            ai_cli_client_set_system_prompt(AI_CLI_CLIENT(cc),
+                                            self->system_prompt);
+        ai_cli_client_set_session_persistence(AI_CLI_CLIENT(cc), TRUE);
+        ai_claude_code_client_set_skip_permissions(cc, TRUE);
+        if (self->workspace != NULL)
+            ai_cli_client_set_working_directory(AI_CLI_CLIENT(cc),
+                                                self->workspace);
+
+        /* Claude-code specific: compaction signal */
+        self->compaction_handler_id = g_signal_connect(
+            cc, "context-compacted",
+            G_CALLBACK(on_context_compacted), self);
+
+        new_client = AI_CLI_CLIENT(cc);
+    }
+
+    self->ai_client = new_client;
+    g_free(self->model);
+    self->model = g_strdup(model);
+
+    /* Restore the session ID so subsequent calls resume the conversation */
+    if (saved_session_id != NULL)
+        ai_cli_client_set_session_id(new_client, saved_session_id);
+
+    g_info("Session '%s': swapped to %s CLI (model='%s', session='%s')",
+           self->session_key,
+           (cli_type != NULL) ? cli_type : "claude-code",
+           model,
+           saved_session_id != NULL ? saved_session_id : "(new)");
 }
 
 /*
@@ -522,8 +616,10 @@ run_session_start_hooks(
         else
             enhanced = g_strdup(output);
 
-        ai_cli_client_set_system_prompt(AI_CLI_CLIENT(self->ai_client),
-                                         enhanced);
+        if (self->ai_client != NULL) {
+            ai_cli_client_set_system_prompt(self->ai_client,
+                                             enhanced);
+        }
 
         g_info("Session '%s': injected %zu bytes from session_start hooks",
                self->session_key, strlen(output));
@@ -553,15 +649,21 @@ process_message_thread_func(
     GError               *error = NULL;
 
     /*
-     * Run session_start hooks if this is a brand-new session
-     * (no existing AI session ID). The hook output is appended to
-     * the system prompt so the AI gets bootstrap context.
+     * Run session_start hooks if this is a brand-new session.
+     * For CLI: check for an existing session ID.
+     * For HTTP: check if the conversation history is empty.
      */
     {
-        const gchar *sid;
+        gboolean is_new_session = FALSE;
 
-        sid = ai_cli_client_get_session_id(AI_CLI_CLIENT(self->ai_client));
-        if (sid == NULL || sid[0] == '\0')
+        if (self->ai_client != NULL) {
+            const gchar *sid;
+
+            sid = ai_cli_client_get_session_id(self->ai_client);
+            is_new_session = (sid == NULL || sid[0] == '\0');
+        }
+
+        if (is_new_session)
             run_session_start_hooks(self, msg);
     }
 
@@ -628,16 +730,18 @@ process_message_thread_func(
         }
     }
 
+    /*
+     * CLI path: all providers (claude-code, opencode) use stateful
+     * subprocess that manages conversation history internally.
+     */
+
     /* Build a single user message from the (possibly augmented) body */
     user_msg = ai_message_new_user(final_body);
     messages = g_list_append(NULL, user_msg);
 
-    g_info("Session '%s': sending to AI (prompt=%zu bytes)",
-           self->session_key, strlen(final_body));
-
     /* Perform the synchronous chat call */
     response = ai_cli_client_chat_sync(
-        AI_CLI_CLIENT(self->ai_client),
+        self->ai_client,
         messages,
         cancellable,
         &error
@@ -646,10 +750,10 @@ process_message_thread_func(
     /*
      * If the session was being resumed but the conversation no longer
      * exists (expired, deleted, etc.), clear the stale session ID and
-     * retry as a fresh session. This avoids permanent failure when
-     * persisted session IDs become invalid.
+     * retry as a fresh session. Claude-code specific retry.
      */
     if (response == NULL && error != NULL &&
+        AI_IS_CLAUDE_CODE_CLIENT(self->ai_client) &&
         error->code == AI_ERROR_CLI_EXECUTION &&
         strstr(error->message, "No conversation found") != NULL)
     {
@@ -657,14 +761,14 @@ process_message_thread_func(
                   self->session_key);
         g_clear_error(&error);
 
-        ai_cli_client_set_session_id(AI_CLI_CLIENT(self->ai_client), NULL);
+        ai_cli_client_set_session_id(self->ai_client, NULL);
         self->compaction_prev = -1;  /* reset for fresh session */
 
         /* Re-run session_start hooks for fresh bootstrap context */
         run_session_start_hooks(self, msg);
 
         response = ai_cli_client_chat_sync(
-            AI_CLI_CLIENT(self->ai_client),
+            self->ai_client,
             messages,
             cancellable,
             &error
@@ -681,25 +785,20 @@ process_message_thread_func(
     {
         guint mi;
 
-        /*
-         * Start at index 1 (index 0 is the primary model that just
-         * failed). Try each fallback until one succeeds or we run out.
-         */
         for (mi = 1; self->model_chain[mi] != NULL; mi++) {
             g_warning("Session '%s': model '%s' failed (%s), "
                       "falling back to '%s'",
                       self->session_key,
-                      ai_cli_client_get_model(
-                          AI_CLI_CLIENT(self->ai_client)),
+                      ai_cli_client_get_model(self->ai_client),
                       error->message,
                       self->model_chain[mi]);
             g_clear_error(&error);
 
-            ai_cli_client_set_model(AI_CLI_CLIENT(self->ai_client),
+            ai_cli_client_set_model(self->ai_client,
                                     self->model_chain[mi]);
 
             response = ai_cli_client_chat_sync(
-                AI_CLI_CLIENT(self->ai_client),
+                self->ai_client,
                 messages,
                 cancellable,
                 &error
@@ -708,32 +807,35 @@ process_message_thread_func(
             if (response != NULL)
                 break;
 
-            /* If this fallback failed with a non-retryable error, stop */
             if (!is_retryable_error(error))
                 break;
         }
 
-        /*
-         * Restore the primary model for the next message so we always
-         * try the preferred model first.
-         */
-        ai_cli_client_set_model(AI_CLI_CLIENT(self->ai_client),
+        /* Restore the primary model for the next message */
+        ai_cli_client_set_model(self->ai_client,
                                 self->model_chain[0]);
     }
 
     g_list_free(messages);
 
-    if (response == NULL) {
+    if (response != NULL) {
+        response_text = ai_response_get_text(response);
+    }
+
+    if (response_text == NULL && error == NULL) {
+        /* CLI response returned NULL text without an error */
+        g_set_error_literal(&error, LC_ERROR, LC_ERROR_AI_PARSE,
+                            "AI response contained no text content");
+    }
+
+    if (error != NULL) {
         g_warning("Session '%s': AI call failed: %s",
-                  self->session_key,
-                  error ? error->message : "unknown error");
+                  self->session_key, error->message);
         self->state = LC_SESSION_STATE_ERROR;
         g_task_return_error(task, error);
         return;
     }
 
-    /* Extract text from the AI response */
-    response_text = ai_response_get_text(response);
     if (response_text == NULL) {
         self->state = LC_SESSION_STATE_ERROR;
         g_task_return_new_error(task,
@@ -1112,7 +1214,7 @@ lc_session_get_ai_session_id(LcSession *self)
     if (self->ai_client == NULL)
         return NULL;
 
-    return ai_cli_client_get_session_id(AI_CLI_CLIENT(self->ai_client));
+    return ai_cli_client_get_session_id(self->ai_client);
 }
 
 /**
@@ -1133,7 +1235,7 @@ lc_session_set_ai_session_id(
     if (self->ai_client == NULL)
         return;
 
-    ai_cli_client_set_session_id(AI_CLI_CLIENT(self->ai_client), session_id);
+    ai_cli_client_set_session_id(self->ai_client, session_id);
 }
 
 /**

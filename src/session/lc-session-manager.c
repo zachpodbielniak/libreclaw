@@ -76,8 +76,8 @@ struct _LcSessionManager
     gchar       *persist_dir;
     LcHooks     *hooks;
     GStrv        model_chain;      /* fallback model chain (deep copy) */
-    LcDatabase  *database;         /* optional SQLite backend */
-    guint        reap_timer_id;
+    LcDatabase     *database;         /* optional SQLite backend */
+    guint           reap_timer_id;
 };
 
 G_DEFINE_FINAL_TYPE(LcSessionManager, lc_session_manager, G_TYPE_OBJECT)

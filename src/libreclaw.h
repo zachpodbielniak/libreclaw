@@ -21,6 +21,8 @@
 #include "lc-enums.h"
 #include "lc-error.h"
 
+#include <ai-glib.h>
+
 #include "core/lc-attachment.h"
 #include "core/lc-message.h"
 #include "core/lc-router.h"
@@ -39,6 +41,7 @@
 
 #include "config/lc-config.h"
 #include "config/lc-room-config.h"
+#include "config/lc-provider-config.h"
 
 #include "cron/lc-cron-job.h"
 #include "cron/lc-cron-scheduler.h"

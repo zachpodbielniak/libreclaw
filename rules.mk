@@ -28,11 +28,13 @@ $(OUTDIR)/tests/%: $(TESTDIR)/%.c $(LIB_STATIC) | $(OUTDIR)/tests
 $(OUTDIR)/tests: | $(OUTDIR)
 	mkdir -p $@
 
-# Clean current build type only
+# Clean current build type and deps
 .PHONY: clean
 clean:
 	rm -rf $(BUILDDIR)/$(BUILD_TYPE)
 	rm -f $(PROJECT_NAME)-1.0.pc
+	$(MAKE) -C $(AI_GLIB_DIR) clean 2>/dev/null || true
+	$(MAKE) -C $(YAML_GLIB_DIR) clean 2>/dev/null || true
 
 # Clean everything including deps
 .PHONY: clean-all
@@ -60,7 +62,7 @@ help:
 	@echo "  test-verbose - Build and run tests with verbose output"
 	@echo "  install      - Install library, headers, and binary"
 	@echo "  uninstall    - Uninstall library, headers, and binary"
-	@echo "  clean        - Remove current build type ($(BUILD_TYPE))"
+	@echo "  clean        - Remove current build type ($(BUILD_TYPE)) and dep builds"
 	@echo "  clean-all    - Remove all build artifacts and dep builds"
 	@echo "  distclean    - Same as clean-all"
 	@echo "  help         - Show this help"

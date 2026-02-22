@@ -33,6 +33,7 @@ PUBLIC_HEADERS = \
 	$(SRCDIR)/session/lc-message-tracker.h \
 	$(SRCDIR)/config/lc-config.h \
 	$(SRCDIR)/config/lc-room-config.h \
+	$(SRCDIR)/config/lc-provider-config.h \
 	$(SRCDIR)/cron/lc-cron-scheduler.h \
 	$(SRCDIR)/cron/lc-cron-job.h \
 	$(SRCDIR)/command/lc-command.h \
@@ -69,6 +70,7 @@ LIB_SOURCES = \
 	$(SRCDIR)/session/lc-message-tracker.c \
 	$(SRCDIR)/config/lc-config.c \
 	$(SRCDIR)/config/lc-room-config.c \
+	$(SRCDIR)/config/lc-provider-config.c \
 	$(SRCDIR)/cron/lc-cron-scheduler.c \
 	$(SRCDIR)/cron/lc-cron-job.c \
 	$(SRCDIR)/command/lc-command.c \

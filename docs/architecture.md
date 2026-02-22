@@ -1,7 +1,8 @@
 # Architecture
 
 LibreClaw is a C/GLib/GObject gateway that connects AI sessions (via
-`claude -p`) to messaging channels. This document covers the internals.
+`claude -p` or `opencode run`) to messaging channels. This document
+covers the internals.
 
 ## High-Level Overview
 
@@ -77,9 +78,9 @@ This is the complete path a message takes from arrival to response.
          │    (queued, sequential processing)
          │           │
          │           ▼
-         │  AiClaudeCodeClient (ai-glib)
-         │  (claude -p --output-format json
-         │   --model opus --resume <id>)
+         │  AiClaudeCodeClient / AiOpenCodeClient
+         │  (claude -p / opencode run
+         │   --model <model> --resume <id>)
          │           │
          │           ▼
          │       AI Response
@@ -181,11 +182,13 @@ connected.
 
 ### Session Layer (`src/session/`)
 
-**LcSession** -- Wraps `AiClaudeCodeClient` from ai-glib. Each session
-represents one ongoing AI conversation. Features:
+**LcSession** -- Wraps an ai-glib CLI client (`AiClaudeCodeClient` or
+`AiOpenCodeClient`) from ai-glib. Each session represents one ongoing
+AI conversation. The underlying client can be swapped at runtime (e.g.,
+via `!swap_model` or per-room config). Features:
 
 - **Message queue**: Messages enqueued in a `GQueue`, processed
-  sequentially (one `claude -p` subprocess at a time per session).
+  sequentially (one CLI subprocess at a time per session).
 - **Session persistence**: AI session IDs tracked for `--resume`.
 - **Markdown-to-HTML**: AI responses converted from markdown to HTML
   for Matrix `formatted_body` (fenced code blocks, inline code, bold,
@@ -286,7 +289,7 @@ See [Plugin Development](plugins.md) for a full guide.
 | gmodule-2.0 | System | Dynamic module loading for plugins |
 | libsoup-3.0 | System | HTTP client for Matrix API |
 | json-glib-1.0 | System | JSON parsing for Matrix sync responses |
-| ai-glib | Bundled | Claude Code CLI wrapper (`AiClaudeCodeClient`) |
+| ai-glib | Bundled | AI CLI wrappers (`AiClaudeCodeClient`, `AiOpenCodeClient`) |
 | yaml-glib | Bundled | YAML config parsing and session persistence |
 
 ### Bundled Submodules
@@ -294,10 +297,11 @@ See [Plugin Development](plugins.md) for a full guide.
 Both are under `deps/` and built as static libraries:
 
 **ai-glib** (`deps/ai-glib/`) -- GObject wrapper for AI CLI providers.
-LibreClaw uses `AiClaudeCodeClient` which invokes `claude -p` with
-JSON output, model selection, and session resume. Prompts are piped
-via stdin to avoid `ARG_MAX` limits. Built via `make -C deps/ai-glib
-static`.
+LibreClaw uses `AiClaudeCodeClient` (wrapping `claude -p`) and
+`AiOpenCodeClient` (wrapping `opencode run`) for multi-provider
+support (Anthropic, OpenAI, Google). Both use JSON output, model
+selection, and session resume. Prompts are piped via stdin to avoid
+`ARG_MAX` limits. Built via `make -C deps/ai-glib static`.
 
 **yaml-glib** (`deps/yaml-glib/`) -- GObject YAML library built on
 libyaml. Provides `YamlParser`, `YamlDocument`, `YamlNode`,
@@ -326,8 +330,8 @@ See [Building](getting-started.md#building) for build instructions.
 | `make install` | Install to PREFIX (default `/usr/local`) |
 | `make uninstall` | Remove installed files |
 | `make GIR=1 gir` | Generate `.gir` and `.typelib` (opt-in) |
-| `make clean` | Remove current build type only |
-| `make clean-all` | Remove all build artifacts including dep builds |
+| `make clean` | Remove current build type and rebuild deps |
+| `make clean-all` | Remove all build artifacts and rebuild deps |
 | `make vars` | Print build variable values |
 | `make help` | Show all targets |
 

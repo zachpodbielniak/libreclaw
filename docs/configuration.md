@@ -198,22 +198,127 @@ but do not prevent startup (remaining files are still loaded).
 
 ## Section: `ai`
 
-Configures the AI backend.
+Configures the AI backend. LibreClaw supports two CLI-based providers:
+**Claude Code** (`claude -p`) and **OpenCode** (`opencode run`). The
+provider is configured either via the legacy flat keys or the newer
+`ai.providers` list.
+
+### Legacy Flat Keys
+
+The simplest configuration uses flat keys under `ai`:
 
 | Key | Type | Required | Default | Description |
 |-----|------|----------|---------|-------------|
-| `model` | string or list | yes | — | Model identifier(s) passed to `claude -p --model`. Can be a single string (e.g., `"opus"`) or a YAML sequence for fallback chain. |
+| `model` | string or list | yes | — | Model identifier(s). Can be a single string (e.g., `"opus"`) or a YAML sequence for fallback chain. |
+| `provider` | string | no | `"claude-code"` | Backend type: `"claude-code"` or `"opencode"`. |
+| `base_url` | string | no | — | Optional base URL override (useful for API proxies). |
 
-The model string is passed directly to ai-glib's `AiClaudeCodeClient`,
-which maps it to the appropriate `--model` flag for the `claude` CLI.
+When `provider` is omitted or `"claude-code"`, the model string is
+passed to `claude -p --model`. When set to `"opencode"`, the model
+string is passed to `opencode run --model`.
+
+```yaml
+ai:
+  model: "opus"
+```
+
+### Named Providers (`ai.providers`)
+
+For multi-provider setups, use `ai.providers` — a list of named
+provider configurations. Each entry can use a different CLI backend
+and model. The first entry (or the one named in `ai.default`) becomes
+the default provider.
+
+| Key | Type | Required | Default | Description |
+|-----|------|----------|---------|-------------|
+| `providers` | list of objects | no | — | Named provider configurations. Overrides flat `model`/`provider` keys if present. |
+| `default` | string | no | *(first entry)* | Name of the default provider from the list. |
+
+Each entry in `providers`:
+
+| Field | Type | Required | Default | Description |
+|-------|------|----------|---------|-------------|
+| `name` | string | yes | — | User-defined alias (e.g., `"opus"`, `"gpt4"`, `"gemini"`). Used in `model` overrides and `!swap_model`. |
+| `provider` | string | no | `"claude-code"` | Backend type: `"claude-code"` or `"opencode"`. |
+| `model` | string | no | — | Model identifier passed to the CLI. |
+| `api_key_env` | string | no | — | Environment variable holding the API key. When omitted, the provider's built-in lookup is used. |
+| `base_url` | string | no | — | Base URL override for the provider endpoint. |
+
+```yaml
+ai:
+  default: "opus"
+  providers:
+    - name: "opus"
+      provider: "claude-code"
+      model: "opus"
+    - name: "sonnet"
+      provider: "claude-code"
+      model: "sonnet"
+    - name: "gpt4"
+      provider: "opencode"
+      model: "openai/gpt-4o"
+    - name: "gemini"
+      provider: "opencode"
+      model: "google/gemini-2.5-pro-preview-05-06"
+```
+
+With this configuration, rooms or cron jobs can reference providers
+by name in their `model` field (e.g., `model: "gpt4"`), and users
+can switch at runtime with `!swap_model gpt4`.
+
+### Available Models
+
+#### Claude Code (`provider: "claude-code"`)
+
+Model strings are passed to `claude -p --model`. Common values:
+
+| Model String | Description |
+|-------------|-------------|
+| `"opus"` | Claude Opus (most capable) |
+| `"sonnet"` | Claude Sonnet (balanced) |
+| `"haiku"` | Claude Haiku (fastest, cheapest) |
+
+#### OpenCode (`provider: "opencode"`)
+
+Model strings are passed to `opencode run --model` in
+`provider/model-id` format:
+
+**Anthropic:**
+
+| Model String | Description |
+|-------------|-------------|
+| `"anthropic/claude-sonnet-4-20250514"` | Claude Sonnet 4 |
+| `"anthropic/claude-opus-4-20250514"` | Claude Opus 4 |
+| `"anthropic/claude-opus-4-5-20251101"` | Claude Opus 4.5 |
+| `"anthropic/claude-3-5-haiku-20241022"` | Claude 3.5 Haiku |
+
+**OpenAI:**
+
+| Model String | Description |
+|-------------|-------------|
+| `"openai/gpt-4o"` | GPT-4o |
+| `"openai/gpt-4o-mini"` | GPT-4o Mini |
+| `"openai/o3"` | o3 |
+| `"openai/o3-mini"` | o3 Mini |
+
+**Google:**
+
+| Model String | Description |
+|-------------|-------------|
+| `"google/gemini-2.0-flash"` | Gemini 2.0 Flash |
+| `"google/gemini-2.5-pro-preview-05-06"` | Gemini 2.5 Pro |
+
+OpenCode requires the `opencode` CLI to be installed and configured
+with API keys for the desired providers. Set `OPENCODE_PATH` to
+override the executable location.
 
 ### Model Fallback Chain
 
-When `model` is a YAML sequence, the first entry is the primary model.
-If the primary model fails with a retryable error (rate limit, server
-error, service unavailable, network error, or timeout), subsequent
-models are tried in order. Non-retryable errors (invalid API key,
-CLI not found, etc.) are not retried.
+When using legacy flat keys, `model` can be a YAML sequence. The first
+entry is the primary model. If it fails with a retryable error (rate
+limit, server error, service unavailable, network error, or timeout),
+subsequent models are tried in order. Non-retryable errors (invalid
+API key, CLI not found, etc.) are not retried.
 
 After a successful fallback, the primary model is restored for the next
 message so the preferred model is always tried first.

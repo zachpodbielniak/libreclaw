@@ -40,6 +40,7 @@ typedef struct _LcSessionManager LcSessionManager;
 /* Config types */
 typedef struct _LcConfig LcConfig;
 typedef struct _LcRoomConfig LcRoomConfig;
+typedef struct _LcProviderConfig LcProviderConfig;
 
 /* Cron types */
 typedef struct _LcCronScheduler LcCronScheduler;

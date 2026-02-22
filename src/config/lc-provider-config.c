@@ -1,0 +1,134 @@
+/*
+ * lc-provider-config.c - Boxed type for AI provider configuration
+ *
+ * Copyright (C) 2026
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ *
+ * This file is part of libreclaw.
+ */
+
+#include "libreclaw.h"
+
+/**
+ * _LcProviderConfig:
+ *
+ * A plain struct holding the configuration for one named AI provider.
+ * Registered as a GBoxed type for GValue / GObject Introspection.
+ */
+struct _LcProviderConfig {
+    gchar *name;           /* user alias, e.g. "opus"            */
+    gchar *provider_type;  /* "claude-code", "claude", "openai"… */
+    gchar *model;          /* model identifier (nullable)         */
+    gchar *api_key_env;    /* env var name for API key (nullable) */
+    gchar *base_url;       /* base URL override (nullable)        */
+};
+
+G_DEFINE_BOXED_TYPE(LcProviderConfig, lc_provider_config,
+                    lc_provider_config_copy,
+                    lc_provider_config_free)
+
+/**
+ * lc_provider_config_new:
+ */
+LcProviderConfig *
+lc_provider_config_new(
+    const gchar *name,
+    const gchar *provider_type,
+    const gchar *model,
+    const gchar *api_key_env,
+    const gchar *base_url
+){
+    LcProviderConfig *pc;
+
+    g_return_val_if_fail(name != NULL, NULL);
+
+    pc = g_slice_new0(LcProviderConfig);
+    pc->name          = g_strdup(name);
+    pc->provider_type = g_strdup(provider_type != NULL
+                                    ? provider_type : "claude-code");
+    pc->model         = g_strdup(model);
+    pc->api_key_env   = g_strdup(api_key_env);
+    pc->base_url      = g_strdup(base_url);
+
+    return pc;
+}
+
+/**
+ * lc_provider_config_copy:
+ */
+LcProviderConfig *
+lc_provider_config_copy(const LcProviderConfig *pc)
+{
+    g_return_val_if_fail(pc != NULL, NULL);
+
+    return lc_provider_config_new(
+        pc->name,
+        pc->provider_type,
+        pc->model,
+        pc->api_key_env,
+        pc->base_url
+    );
+}
+
+/**
+ * lc_provider_config_free:
+ */
+void
+lc_provider_config_free(LcProviderConfig *pc)
+{
+    if (pc == NULL)
+        return;
+
+    g_free(pc->name);
+    g_free(pc->provider_type);
+    g_free(pc->model);
+    g_free(pc->api_key_env);
+    g_free(pc->base_url);
+    g_slice_free(LcProviderConfig, pc);
+}
+
+const gchar *
+lc_provider_config_get_name(const LcProviderConfig *pc)
+{
+    g_return_val_if_fail(pc != NULL, NULL);
+    return pc->name;
+}
+
+const gchar *
+lc_provider_config_get_provider_type(const LcProviderConfig *pc)
+{
+    g_return_val_if_fail(pc != NULL, "claude-code");
+    return pc->provider_type;
+}
+
+const gchar *
+lc_provider_config_get_model(const LcProviderConfig *pc)
+{
+    g_return_val_if_fail(pc != NULL, NULL);
+    return pc->model;
+}
+
+const gchar *
+lc_provider_config_get_api_key_env(const LcProviderConfig *pc)
+{
+    g_return_val_if_fail(pc != NULL, NULL);
+    return pc->api_key_env;
+}
+
+const gchar *
+lc_provider_config_get_resolved_api_key(const LcProviderConfig *pc)
+{
+    g_return_val_if_fail(pc != NULL, NULL);
+
+    if (pc->api_key_env == NULL)
+        return NULL;
+
+    return g_getenv(pc->api_key_env);
+}
+
+const gchar *
+lc_provider_config_get_base_url(const LcProviderConfig *pc)
+{
+    g_return_val_if_fail(pc != NULL, NULL);
+    return pc->base_url;
+}

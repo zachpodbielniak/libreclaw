@@ -2,7 +2,9 @@
 
 AGPL-3.0 AI agent gateway written in C with GLib/GObject. Connects AI
 agent sessions to messaging channels (Matrix, local CLI) using
-`claude -p` via [ai-glib](https://gitlab.com/zachpodbielniak/ai-glib).
+`claude -p` and `opencode run` via
+[ai-glib](https://gitlab.com/zachpodbielniak/ai-glib). Supports
+Anthropic, OpenAI, and Google models through configurable providers.
 
 ## Documentation
 
@@ -115,7 +117,7 @@ sudo dnf install gcc make \
 ### Bundled (git submodules)
 
 - [ai-glib](https://gitlab.com/zachpodbielniak/ai-glib) -- GObject
-  wrapper for AI CLI providers
+  wrapper for AI CLI providers (Claude Code, OpenCode)
 - [yaml-glib](https://gitlab.com/copyleft-games/yaml-glib) -- GObject
   YAML parser
 

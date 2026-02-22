@@ -1,5 +1,5 @@
 /*
- * lc-session.h - AI conversation session backed by AiClaudeCodeClient
+ * lc-session.h - AI conversation session backed by AiCliClient
  *
  * Copyright (C) 2026
  * SPDX-License-Identifier: AGPL-3.0-or-later
@@ -210,6 +210,20 @@ void          lc_session_set_model(LcSession   *self,
  */
 void lc_session_set_model_chain(LcSession   *self,
                                 const GStrv  models);
+
+/**
+ * lc_session_swap_cli_client:
+ * @self: an #LcSession
+ * @model: the model identifier to use
+ * @cli_type: (nullable): "claude-code" or "opencode". NULL = "claude-code".
+ *
+ * Replaces the session's CLI client with a new instance of the
+ * specified type. Used when switching between provider types
+ * (e.g. via !swap_model) or per-room config overrides.
+ */
+void lc_session_swap_cli_client(LcSession   *self,
+                                const gchar *model,
+                                const gchar *cli_type);
 
 /* ---- Conversation metadata ---- */
 
