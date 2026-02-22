@@ -16,7 +16,7 @@ test_room_config_new(void)
 {
     LcRoomConfig *rc;
 
-    rc = lc_room_config_new("!room1:example.com", "sonnet");
+    rc = lc_room_config_new("!room1:example.com", "sonnet", NULL);
     g_assert_nonnull(rc);
 
     g_assert_cmpstr(lc_room_config_get_room_id(rc), ==,
@@ -37,7 +37,7 @@ test_room_config_null_model(void)
 {
     LcRoomConfig *rc;
 
-    rc = lc_room_config_new("!room2:example.com", NULL);
+    rc = lc_room_config_new("!room2:example.com", NULL, NULL);
     g_assert_nonnull(rc);
 
     g_assert_cmpstr(lc_room_config_get_room_id(rc), ==,
@@ -59,7 +59,7 @@ test_room_config_copy(void)
     LcRoomConfig *orig;
     LcRoomConfig *copy;
 
-    orig = lc_room_config_new("!room3:example.com", "haiku");
+    orig = lc_room_config_new("!room3:example.com", "haiku", "eco");
     copy = lc_room_config_copy(orig);
 
     g_assert_nonnull(copy);
@@ -89,7 +89,7 @@ test_room_config_copy_null_model(void)
     LcRoomConfig *orig;
     LcRoomConfig *copy;
 
-    orig = lc_room_config_new("!room4:example.com", NULL);
+    orig = lc_room_config_new("!room4:example.com", NULL, NULL);
     copy = lc_room_config_copy(orig);
 
     g_assert_nonnull(copy);

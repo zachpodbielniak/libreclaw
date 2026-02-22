@@ -34,6 +34,9 @@
 #include "channel/lc-matrix-channel.h"
 #include "channel/lc-local-channel.h"
 
+#include "routing/lc-routing-config.h"
+#include "routing/lc-smart-router.h"
+
 #include "session/lc-session-key.h"
 #include "session/lc-session.h"
 #include "session/lc-session-manager.h"

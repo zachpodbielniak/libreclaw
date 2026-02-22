@@ -318,4 +318,44 @@ gint64        lc_session_get_created_at(LcSession *self);
 void          lc_session_set_created_at(LcSession *self,
                                         gint64     created_at);
 
+/* ---- Smart routing ---- */
+
+/**
+ * lc_session_set_routing:
+ * @self: an #LcSession
+ * @routing_config: (nullable): the routing configuration
+ * @profile: the active routing profile for this session
+ *
+ * Configures smart routing for this session.  When set, the session
+ * will score each inbound prompt and potentially swap the underlying
+ * provider before the AI call.
+ */
+void lc_session_set_routing(LcSession             *self,
+                            const LcRoutingConfig *routing_config,
+                            LcRoutingProfile       profile);
+
+/**
+ * lc_session_get_last_route_decision:
+ * @self: an #LcSession
+ *
+ * Returns the route decision from the most recent message processing,
+ * or %NULL if routing was not active or no message has been processed.
+ *
+ * Returns: (transfer none) (nullable): the last route decision
+ */
+const LcRouteDecision *
+lc_session_get_last_route_decision(LcSession *self);
+
+/**
+ * lc_session_set_last_route_decision:
+ * @self: an #LcSession
+ * @decision: (nullable): the route decision to store, or %NULL to clear
+ *
+ * Stores the route decision from the most recent routing pass.
+ * The decision is deep-copied; the caller retains ownership of @decision.
+ */
+void
+lc_session_set_last_route_decision(LcSession             *self,
+                                   const LcRouteDecision *decision);
+
 G_END_DECLS

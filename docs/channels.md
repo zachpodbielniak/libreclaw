@@ -95,8 +95,10 @@ channels:
     user_id: "@mybot:example.com"
     access_token_file: "~/.libreclaw/credentials/matrix_token"
     rooms:
-      - "!abc123:example.com"
-      - "!def456:example.com"
+      - room_id: "!abc123:example.com"
+      - room_id: "!def456:example.com"
+        model: "sonnet"                  # optional: use sonnet for this room
+        routing_profile: "eco"           # optional: use eco routing profile
     require_mention: true
     reply_context_limit: 500       # max chars of quoted message in replies (0 = unlimited)
     allowed_without_mention:
@@ -111,7 +113,7 @@ channels:
 | `homeserver` | string | yes | — | Full URL of the homeserver |
 | `user_id` | string | yes | — | Bot's fully qualified Matrix user ID |
 | `access_token_file` | string | yes | — | Path to the access token file (tilde-expanded) |
-| `rooms` | list | no | — | Room IDs to monitor. If omitted, monitors all joined rooms. |
+| `rooms` | list of objects | no | — | Rooms to monitor. Each entry has `room_id` (required), `model` (optional), and `routing_profile` (optional). If omitted, monitors all joined rooms. See [Per-Room Configuration](configuration.md#per-room-configuration). |
 | `require_mention` | boolean | no | `false` | Only respond to messages that mention the bot |
 | `reply_context_limit` | integer | no | `500` | Max characters of the original message to include when a user replies. Set to `0` for unlimited. See [Reply Context](#reply-context). |
 | `allowed_without_mention` | list | no | — | Rooms where the bot responds to all messages regardless of mention |
@@ -229,8 +231,9 @@ channels:
     user_id: "@clawdbot:matrix.notsuspicious.net"
     access_token_file: "~/.libreclaw/credentials/matrix_credentials.json"
     rooms:
-      - "!publicroom:matrix.notsuspicious.net"
-      - "!devroom:matrix.notsuspicious.net"
+      - room_id: "!publicroom:matrix.notsuspicious.net"
+      - room_id: "!devroom:matrix.notsuspicious.net"
+        routing_profile: "eco"         # save costs in dev room
     require_mention: true
     reply_context_limit: 500
     allowed_without_mention:

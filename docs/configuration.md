@@ -73,6 +73,7 @@ channels:
       - room_id: "!abc123:matrix.example.com"
       - room_id: "!def456:matrix.example.com"
         model: "sonnet"            # optional: override global model for this room
+        routing_profile: "eco"     # optional: override routing profile for this room
     require_mention: true
     reply_context_limit: 500       # max chars of quoted message in replies (0 = unlimited)
     allowed_without_mention:
@@ -102,6 +103,30 @@ session:
   # routing_mode: "sender_room"  # or "room" for shared per-room sessions
   # command_allowed_users:
   #   - "@admin:matrix.example.com"
+
+# ──────────────────────────────────────────────────────────
+# Smart Routing
+# ──────────────────────────────────────────────────────────
+# routing:
+#   enabled: true
+#   default_profile: "auto"
+#   debug_output: false
+#   profiles:
+#     eco:
+#       simple: "haiku"
+#       moderate: "haiku"
+#       complex: "sonnet"
+#       reasoning: "sonnet"
+#     auto:
+#       simple: "haiku"
+#       moderate: "sonnet"
+#       complex: "opus"
+#       reasoning: "opus"
+#     premium:
+#       simple: "sonnet"
+#       moderate: "opus"
+#       complex: "opus"
+#       reasoning: "opus"
 
 # ──────────────────────────────────────────────────────────
 # Messages (in-flight tracking)
@@ -388,6 +413,7 @@ Each entry in `rooms` is an object with the following fields:
 |-------|------|----------|-------------|
 | `room_id` | string | yes | Matrix room ID to monitor (e.g., `!abc123:example.com`). |
 | `model` | string | no | AI model to use for sessions in this room. Overrides the global `ai.model`. Useful for running cheaper models in low-priority rooms. |
+| `routing_profile` | string | no | Routing profile override for this room. One of `"off"`, `"eco"`, `"auto"`, `"premium"`, `"free"`. Overrides the global `routing.default_profile`. See [Routing](#section-routing). |
 
 ```yaml
 channels:
@@ -398,12 +424,19 @@ channels:
         model: "sonnet"                            # overrides to sonnet
       - room_id: "!low-priority:example.com"
         model: "haiku"                             # cheapest model
+      - room_id: "!smart-room:example.com"
+        routing_profile: "eco"                     # use eco routing in this room
 ```
 
 The model override applies to every message in that room. If a user runs
 `!swap_model` to change the session model, it will be reset to the
 room's configured model on the next message. Rooms without a `model:`
 field use the global `ai.model` as normal.
+
+When `routing_profile` is set, smart routing overrides the static
+`model` for that room -- each message is scored and routed to the
+appropriate provider based on the profile's tier mapping. See
+[Routing](#section-routing) for details.
 
 ### `channels.local`
 
@@ -509,6 +542,177 @@ Key components:
 
 DMs (no room_id) always include the sender regardless of routing mode.
 Cron-originated sessions use the format `"cron::job_name"`.
+
+---
+
+## Section: `routing`
+
+Configures per-message smart routing. When enabled, each inbound message
+is scored across 14 weighted dimensions (code complexity, reasoning,
+creativity, technical depth, etc.) and classified into a tier. The tier
+is then mapped to a provider from the `ai.providers` list based on the
+active routing profile.
+
+This runs entirely in-process (< 1 ms, no external API calls) and
+allows automatic cost optimization -- simple messages go to cheaper
+models, complex ones go to more capable models.
+
+**Requires `ai.providers`**: Smart routing references providers by name
+(e.g., `"haiku"`, `"sonnet"`, `"opus"`). These must be defined in
+`ai.providers`. See [Named Providers](#named-providers-aiproviders).
+
+| Key | Type | Required | Default | Description |
+|-----|------|----------|---------|-------------|
+| `enabled` | boolean | no | `false` | Master switch for smart routing. When `false`, all messages use the default provider. |
+| `default_profile` | string | no | `"off"` | Default routing profile. One of: `"off"`, `"eco"`, `"auto"`, `"premium"`, `"free"`. Can be overridden per room via `routing_profile` in the room config. |
+| `debug_output` | boolean | no | `false` | When `true`, a debug footer is appended to every AI response showing the scoring details, tier classification, and selected provider. Useful for tuning. |
+| `profiles` | mapping | no | — | Named profile definitions. Each key is a profile name (`eco`, `auto`, `premium`, `free`) mapping tiers to provider names. |
+| `scorer` | mapping | no | — | Optional overrides for the prompt scorer's configuration. |
+
+### Routing Profiles
+
+A routing profile maps each complexity tier to a provider name. The
+profile determines how aggressively the router optimizes for cost vs.
+quality.
+
+| Profile | Strategy | Description |
+|---------|----------|-------------|
+| `off` | No routing | Messages use the default provider. Same as disabling routing for this room. |
+| `eco` | Maximum savings | Routes most messages to the cheapest model. Only complex/reasoning prompts get upgraded. |
+| `auto` | Balanced | Simple messages go cheap, complex ones go premium. Good default. |
+| `premium` | Maximum quality | All messages go to high-capability models. Simple messages still get a slightly cheaper model. |
+| `free` | Free models only | Routes all tiers to free/cheapest-tier models. |
+
+Each profile is defined as a mapping of tiers to provider names:
+
+```yaml
+routing:
+  profiles:
+    eco:
+      simple: "haiku"        # greetings, lookups, trivial questions
+      moderate: "haiku"       # moderate code, summaries
+      complex: "sonnet"       # architecture, debugging, multi-file
+      reasoning: "sonnet"     # proofs, formal logic, chain-of-thought
+    auto:
+      simple: "haiku"
+      moderate: "sonnet"
+      complex: "opus"
+      reasoning: "opus"
+    premium:
+      simple: "sonnet"
+      moderate: "opus"
+      complex: "opus"
+      reasoning: "opus"
+```
+
+Provider names must match entries in `ai.providers`. If a provider name
+is not found, the default provider is used as a fallback.
+
+### Complexity Tiers
+
+The prompt scorer classifies messages into four tiers:
+
+| Tier | Examples |
+|------|----------|
+| **SIMPLE** | "hello", "what time is it?", "thanks" |
+| **MEDIUM** | "write a function that sorts a list", "summarize this article" |
+| **COMPLEX** | "debug this segfault", "design a database schema for...", multi-file refactoring |
+| **REASONING** | "prove that P = NP", formal logic, chain-of-thought analysis |
+
+The scorer evaluates 14 dimensions including code complexity, reasoning
+depth, technical vocabulary, creative requirements, constraint count,
+and more. The aggregate score is mapped to a tier using
+sigmoid-calibrated confidence boundaries.
+
+### Scorer Configuration
+
+Optional overrides for the scorer's internal parameters:
+
+```yaml
+routing:
+  scorer:
+    tier_boundaries:
+      simple_medium: 0.0       # score threshold between SIMPLE and MEDIUM
+      medium_complex: 0.3      # score threshold between MEDIUM and COMPLEX
+      complex_reasoning: 0.5   # score threshold between COMPLEX and REASONING
+    confidence_threshold: 0.6  # minimum confidence to trust tier assignment
+    confidence_steepness: 8.0  # sigmoid steepness (higher = sharper transitions)
+    max_tokens_force_complex: 2000  # prompts longer than this are forced COMPLEX
+```
+
+Most users should not need to change these. The defaults are tuned for
+general-purpose AI assistant workloads.
+
+### Interaction with Per-Room Model Override
+
+When both `model` and `routing_profile` are set on a room, smart
+routing takes priority. The `model` field is effectively ignored when
+routing is active for that room. To use a static model override without
+routing, either omit `routing_profile` or set it to `"off"`.
+
+### Debug Output
+
+When `debug_output` is `true`, every AI response includes a footer like:
+
+```
+───
+routing: tier=MEDIUM score=0.24 confidence=0.85 profile=auto → sonnet
+signals: [code, technical]
+```
+
+This is useful for verifying that the scorer is classifying prompts
+correctly and that the tier-to-provider mapping makes sense. Disable
+in production.
+
+### Example: Full Routing Configuration
+
+```yaml
+ai:
+  default: "opus"
+  providers:
+    - name: "haiku"
+      provider: "claude-code"
+      model: "haiku"
+    - name: "sonnet"
+      provider: "claude-code"
+      model: "sonnet"
+    - name: "opus"
+      provider: "claude-code"
+      model: "opus"
+
+routing:
+  enabled: true
+  default_profile: "auto"
+  debug_output: false
+  profiles:
+    eco:
+      simple: "haiku"
+      moderate: "haiku"
+      complex: "sonnet"
+      reasoning: "sonnet"
+    auto:
+      simple: "haiku"
+      moderate: "sonnet"
+      complex: "opus"
+      reasoning: "opus"
+    premium:
+      simple: "sonnet"
+      moderate: "opus"
+      complex: "opus"
+      reasoning: "opus"
+
+channels:
+  matrix:
+    rooms:
+      - room_id: "!general:example.com"               # uses default_profile (auto)
+      - room_id: "!ops-room:example.com"
+        routing_profile: "eco"                         # save costs in ops room
+      - room_id: "!important:example.com"
+        routing_profile: "premium"                     # max quality here
+      - room_id: "!legacy:example.com"
+        routing_profile: "off"                         # no routing, use default model
+        model: "sonnet"
+```
 
 ---
 

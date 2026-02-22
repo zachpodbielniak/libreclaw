@@ -35,6 +35,7 @@ channels:
       - room_id: "!<id>:matrix.example.com"
       - room_id: "!<id>:matrix.example.com"
         model: "sonnet"               # optional: override global model for this room
+        # routing_profile: "eco"      # optional: override routing profile for this room
       - room_id: "!<id>:matrix.example.com"
     require_mention: true
     reply_context_limit: 500         # max chars of original message to include in reply context (0 = unlimited)
@@ -66,6 +67,53 @@ session:
   # command_allowed_users:
   #   - "@admin:matrix.example.com"
   #   - "@zach:matrix.example.com"
+
+# ──────────────────────────────────────────────────────────
+# Smart Routing
+# ──────────────────────────────────────────────────────────
+#
+# Per-message smart routing: scores each prompt across 14
+# weighted dimensions and selects a provider based on the
+# complexity tier. Runs entirely in-process (< 1 ms, no API
+# calls). Requires ai.providers to be configured.
+#
+# Profiles map complexity tiers to provider names:
+#   simple    - greetings, lookups, trivial questions
+#   moderate  - moderate code, summaries
+#   complex   - architecture, debugging, multi-file
+#   reasoning - proofs, formal logic, chain-of-thought
+#
+# Available profiles: off, eco, auto, premium, free
+# Per-room override: set routing_profile on room entries above.
+
+# routing:
+#   enabled: true
+#   default_profile: "auto"        # default profile for all rooms
+#   debug_output: false             # append scoring details to responses
+#   profiles:
+#     eco:
+#       simple: "haiku"
+#       moderate: "haiku"
+#       complex: "sonnet"
+#       reasoning: "sonnet"
+#     auto:
+#       simple: "haiku"
+#       moderate: "sonnet"
+#       complex: "opus"
+#       reasoning: "opus"
+#     premium:
+#       simple: "sonnet"
+#       moderate: "opus"
+#       complex: "opus"
+#       reasoning: "opus"
+#   # scorer:                       # optional: override scorer defaults
+#   #   tier_boundaries:
+#   #     simple_medium: 0.0
+#   #     medium_complex: 0.3
+#   #     complex_reasoning: 0.5
+#   #   confidence_threshold: 0.6
+#   #   confidence_steepness: 8.0
+#   #   max_tokens_force_complex: 2000
 
 # ──────────────────────────────────────────────────────────
 # Messages (in-flight message tracking)

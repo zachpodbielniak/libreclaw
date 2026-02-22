@@ -4,7 +4,9 @@ AGPL-3.0 AI agent gateway written in C with GLib/GObject. Connects AI
 agent sessions to messaging channels (Matrix, local CLI) using
 `claude -p` and `opencode run` via
 [ai-glib](https://gitlab.com/zachpodbielniak/ai-glib). Supports
-Anthropic, OpenAI, and Google models through configurable providers.
+Anthropic, OpenAI, and Google models through configurable providers
+with smart per-message routing that automatically selects the optimal
+model based on prompt complexity.
 
 ## Documentation
 
@@ -72,15 +74,18 @@ messages between messaging channels and AI sessions.
 Channel (Matrix/Local)
     │
     ▼
-ChannelManager ──► Router ──► SessionManager ──► Session (ai-glib)
-    ▲                                               │
-    │                                               ▼
-    └──────────────── Response ◄──────────── claude -p (CLI)
+ChannelManager ──► Router ──► SmartRouter ──► SessionManager ──► Session
+    ▲                         (score prompt,       │            (ai-glib)
+    │                          pick provider)      │               │
+    │                                              │               ▼
+    └─────────────────── Response ◄────────────────┘◄──── claude -p (CLI)
 ```
 
 Plugins hook into the pipeline as command handlers (short-circuit
 before AI) or message filters (modify/drop messages before and after
-AI processing).
+AI processing). Smart routing scores each prompt (< 1 ms, in-process)
+and selects the optimal provider based on configurable tier-to-model
+mappings.
 
 ### Core Types
 
@@ -156,7 +161,7 @@ Output goes to `build/release/` or `build/debug/`. Both can coexist.
 
 ## Testing
 
-16 test suites, 113 test cases using GLib GTest:
+18 test suites, 151 test cases using GLib GTest:
 
 ```bash
 make test                       # Release tests
@@ -178,6 +183,7 @@ libreclaw/
 │   ├── config/                      # LcConfig (YAML)
 │   ├── cron/                        # LcCronScheduler, LcCronJob
 │   ├── agent/                       # LcAgentContext
+│   ├── routing/                     # Smart per-message routing (LcSmartRouter, LcRoutingConfig)
 │   ├── command/                     # Config-defined bot commands
 │   ├── hooks/                       # Lifecycle hooks
 │   ├── interfaces/                  # LcMessageFilter, LcCommandHandler, LcHealthMonitor

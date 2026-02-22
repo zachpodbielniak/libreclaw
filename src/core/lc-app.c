@@ -2772,6 +2772,73 @@ on_message_received(
         }
     }
 
+    /* ---- Apply smart routing ---- */
+    {
+        const LcRoutingConfig *routing_config;
+
+        routing_config = lc_config_get_routing_config(self->config);
+
+        if (routing_config != NULL &&
+            lc_routing_config_get_enabled(routing_config))
+        {
+            LcRoutingProfile  effective_profile;
+            LcRouteDecision  *decision;
+            const gchar      *body;
+
+            /* Default profile from global config */
+            effective_profile =
+                lc_routing_config_get_default_profile(routing_config);
+
+            /* Check for per-room routing_profile override */
+            {
+                GPtrArray   *room_cfgs;
+                const gchar *msg_room_id;
+
+                msg_room_id = lc_inbound_message_get_room_id(filtered_msg);
+                room_cfgs   = lc_config_get_matrix_room_configs(self->config);
+
+                if (room_cfgs != NULL && msg_room_id != NULL) {
+                    guint ri;
+
+                    for (ri = 0; ri < room_cfgs->len; ri++) {
+                        LcRoomConfig *rc;
+
+                        rc = (LcRoomConfig *)g_ptr_array_index(
+                            room_cfgs, ri);
+                        if (g_strcmp0(lc_room_config_get_room_id(rc),
+                                      msg_room_id) == 0)
+                        {
+                            const gchar *rp;
+
+                            rp = lc_room_config_get_routing_profile(rc);
+                            if (rp != NULL)
+                                effective_profile =
+                                    lc_routing_profile_from_string(rp);
+                            break;
+                        }
+                    }
+                }
+            }
+
+            /* Set routing config on session for debug footer */
+            lc_session_set_routing(session, routing_config,
+                                   effective_profile);
+
+            /* Score the prompt and route */
+            body = lc_inbound_message_get_body(filtered_msg);
+            decision = lc_smart_router_route(
+                body, NULL, routing_config, effective_profile);
+
+            if (decision != NULL) {
+                apply_provider_to_session(
+                    self, session,
+                    lc_route_decision_get_provider_name(decision));
+                lc_session_set_last_route_decision(session, decision);
+                lc_route_decision_free(decision);
+            }
+        }
+    }
+
     /* build context for the async finish callback */
     data = message_handler_data_new(self, filtered_msg,
                                     lc_channel_get_id(channel));

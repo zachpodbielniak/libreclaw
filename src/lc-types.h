@@ -62,6 +62,11 @@ typedef struct _LcPluginManager LcPluginManager;
 /* Database types (LcDatabase is an interface) */
 typedef struct _LcDatabase LcDatabase;
 
+/* Routing types */
+typedef struct _LcRoutingConfig LcRoutingConfig;
+typedef struct _LcTierMapping LcTierMapping;
+typedef struct _LcRouteDecision LcRouteDecision;
+
 /* Audit types */
 typedef struct _LcAuditLog LcAuditLog;
 

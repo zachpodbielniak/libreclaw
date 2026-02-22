@@ -91,6 +91,11 @@ struct _LcSession
     gchar               *room;            /* room ID */
     gchar               *prompt_preview;  /* first ~50 chars of initial prompt */
     gint64               created_at;      /* unix timestamp of session creation */
+
+    /* Smart routing */
+    LcRoutingConfig     *routing_config;  /* nullable: owned copy */
+    LcRoutingProfile     routing_profile;
+    LcRouteDecision     *last_route;      /* nullable: from last processing */
 };
 
 /* Property identifiers */
@@ -196,6 +201,8 @@ lc_session_finalize(GObject *object)
     g_free(self->channel);
     g_free(self->room);
     g_free(self->prompt_preview);
+    lc_routing_config_free(self->routing_config);
+    lc_route_decision_free(self->last_route);
 
     G_OBJECT_CLASS(lc_session_parent_class)->finalize(object);
 }
@@ -912,6 +919,24 @@ process_message_thread_func(
     }
 
     /*
+     * Append routing debug footer if routing ran and debug_output
+     * is enabled. This lets operators see which model was selected,
+     * the scoring breakdown, and the routing profile used.
+     */
+    if (self->routing_config != NULL &&
+        lc_routing_config_get_debug_output(self->routing_config) &&
+        self->last_route != NULL)
+    {
+        g_autofree gchar *debug_footer = NULL;
+        gchar *augmented;
+
+        debug_footer = lc_route_decision_format_debug(self->last_route);
+        augmented = g_strdup_printf("%s%s", response_text, debug_footer);
+        g_free(response_text);
+        response_text = augmented;
+    }
+
+    /*
      * Build the outbound message targeting the same channel, room,
      * and sender as the inbound message. Convert markdown to HTML
      * so Matrix clients can render formatted content.
@@ -1333,4 +1358,39 @@ lc_session_set_created_at(LcSession *self, gint64 created_at)
 {
     g_return_if_fail(LC_IS_SESSION(self));
     self->created_at = created_at;
+}
+
+/* ---- Smart routing ---- */
+
+void
+lc_session_set_routing(LcSession             *self,
+                       const LcRoutingConfig *routing_config,
+                       LcRoutingProfile       profile)
+{
+    g_return_if_fail(LC_IS_SESSION(self));
+
+    lc_routing_config_free(self->routing_config);
+    self->routing_config  = routing_config
+                              ? lc_routing_config_copy(routing_config)
+                              : NULL;
+    self->routing_profile = profile;
+}
+
+const LcRouteDecision *
+lc_session_get_last_route_decision(LcSession *self)
+{
+    g_return_val_if_fail(LC_IS_SESSION(self), NULL);
+    return self->last_route;
+}
+
+void
+lc_session_set_last_route_decision(LcSession             *self,
+                                   const LcRouteDecision *decision)
+{
+    g_return_if_fail(LC_IS_SESSION(self));
+
+    lc_route_decision_free(self->last_route);
+    self->last_route = decision
+                         ? lc_route_decision_copy(decision)
+                         : NULL;
 }

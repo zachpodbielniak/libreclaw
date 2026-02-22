@@ -34,7 +34,8 @@ GType lc_room_config_get_type(void) G_GNUC_CONST;
 LcRoomConfig *
 lc_room_config_new(
     const gchar *room_id,
-    const gchar *model
+    const gchar *model,
+    const gchar *routing_profile
 );
 
 /**
@@ -80,6 +81,18 @@ lc_room_config_get_room_id(const LcRoomConfig *rc);
  */
 const gchar *
 lc_room_config_get_model(const LcRoomConfig *rc);
+
+/**
+ * lc_room_config_get_routing_profile:
+ * @rc: an #LcRoomConfig
+ *
+ * Returns the per-room routing profile override, or %NULL if the room
+ * should use the global default routing profile.
+ *
+ * Returns: (transfer none) (nullable): the profile string
+ */
+const gchar *
+lc_room_config_get_routing_profile(const LcRoomConfig *rc);
 
 G_DEFINE_AUTOPTR_CLEANUP_FUNC(LcRoomConfig, lc_room_config_free)
 

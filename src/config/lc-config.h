@@ -698,6 +698,23 @@ lc_config_get_heartbeat_output_thread(LcConfig *self);
 const gchar *
 lc_config_get_heartbeat_model(LcConfig *self);
 
+/* ---- Smart routing configuration ---- */
+
+/**
+ * lc_config_get_routing_config:
+ * @self: an #LcConfig
+ *
+ * Parses the "routing:" YAML section and returns the routing
+ * configuration.  Returns %NULL if the routing section is absent.
+ *
+ * The result is cached after first parse and returned on subsequent
+ * calls until the config is reloaded.
+ *
+ * Returns: (transfer none) (nullable): the routing config
+ */
+const LcRoutingConfig *
+lc_config_get_routing_config(LcConfig *self);
+
 /* ---- Per-room configuration ---- */
 
 /**

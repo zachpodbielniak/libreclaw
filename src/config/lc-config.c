@@ -72,6 +72,10 @@ struct _LcConfig {
     /* per-room config cache */
     GPtrArray   *room_configs;          /* (element-type LcRoomConfig) */
     gboolean     room_configs_parsed;
+
+    /* smart routing config cache */
+    LcRoutingConfig *routing_config;
+    gboolean         routing_parsed;
 };
 
 G_DEFINE_FINAL_TYPE(LcConfig, lc_config, G_TYPE_OBJECT)
@@ -158,6 +162,7 @@ lc_config_dispose(GObject *object)
     g_clear_pointer(&self->heartbeat_out_thread, g_free);
     g_clear_pointer(&self->heartbeat_model, g_free);
     g_clear_pointer(&self->room_configs, g_ptr_array_unref);
+    g_clear_pointer(&self->routing_config, lc_routing_config_free);
 
     G_OBJECT_CLASS(lc_config_parent_class)->dispose(object);
 }
@@ -2416,6 +2421,151 @@ lc_config_get_heartbeat_model(LcConfig *self)
  * Returns: (transfer none) (element-type LcRoomConfig) (nullable):
  *   a #GPtrArray of #LcRoomConfig, or %NULL if not configured
  */
+/* ---- Smart routing configuration ---- */
+
+/**
+ * parse_bool_string:
+ *
+ * Parses "true"/"yes"/"1" as TRUE, everything else FALSE.
+ */
+static gboolean
+parse_bool_string(const gchar *val)
+{
+    if (val == NULL)
+        return FALSE;
+    return g_ascii_strcasecmp(val, "true") == 0 ||
+           g_ascii_strcasecmp(val, "yes")  == 0 ||
+           g_str_equal(val, "1");
+}
+
+/**
+ * parse_tier_mapping:
+ *
+ * Parses a profile mapping from a YAML mapping with keys
+ * "simple", "moderate", "complex", "reasoning".
+ */
+static LcTierMapping *
+parse_tier_mapping(YamlMapping *map)
+{
+    if (map == NULL)
+        return NULL;
+
+    return lc_tier_mapping_new(
+        yaml_mapping_get_string_member(map, "simple"),
+        yaml_mapping_get_string_member(map, "moderate"),
+        yaml_mapping_get_string_member(map, "complex"),
+        yaml_mapping_get_string_member(map, "reasoning"));
+}
+
+const LcRoutingConfig *
+lc_config_get_routing_config(LcConfig *self)
+{
+    YamlMapping      *routing;
+    YamlMapping      *profiles;
+    YamlMapping      *scoring;
+    LcRoutingConfig  *rc;
+
+    g_return_val_if_fail(LC_IS_CONFIG(self), NULL);
+
+    if (self->routing_parsed)
+        return self->routing_config;
+    self->routing_parsed = TRUE;
+
+    if (self->root == NULL)
+        return NULL;
+
+    routing = yaml_mapping_get_mapping_member(self->root, "routing");
+    if (routing == NULL)
+        return NULL;
+
+    rc = lc_routing_config_new();
+
+    /* enabled (default false) */
+    lc_routing_config_set_enabled(
+        rc, parse_bool_string(
+            yaml_mapping_get_string_member(routing, "enabled")));
+
+    /* default_profile */
+    lc_routing_config_set_default_profile(
+        rc, lc_routing_profile_from_string(
+            yaml_mapping_get_string_member(routing, "default_profile")));
+
+    /* debug_output (default false) */
+    lc_routing_config_set_debug_output(
+        rc, parse_bool_string(
+            yaml_mapping_get_string_member(routing, "debug_output")));
+
+    /* profiles sub-mapping */
+    profiles = yaml_mapping_get_mapping_member(routing, "profiles");
+    if (profiles != NULL) {
+        LcTierMapping *m;
+
+        m = parse_tier_mapping(
+            yaml_mapping_get_mapping_member(profiles, "eco"));
+        if (m != NULL) {
+            lc_routing_config_set_profile_mapping(rc, LC_ROUTING_PROFILE_ECO, m);
+            lc_tier_mapping_free(m);
+        }
+
+        m = parse_tier_mapping(
+            yaml_mapping_get_mapping_member(profiles, "auto"));
+        if (m != NULL) {
+            lc_routing_config_set_profile_mapping(rc, LC_ROUTING_PROFILE_AUTO, m);
+            lc_tier_mapping_free(m);
+        }
+
+        m = parse_tier_mapping(
+            yaml_mapping_get_mapping_member(profiles, "premium"));
+        if (m != NULL) {
+            lc_routing_config_set_profile_mapping(rc, LC_ROUTING_PROFILE_PREMIUM, m);
+            lc_tier_mapping_free(m);
+        }
+
+        m = parse_tier_mapping(
+            yaml_mapping_get_mapping_member(profiles, "free"));
+        if (m != NULL) {
+            lc_routing_config_set_profile_mapping(rc, LC_ROUTING_PROFILE_FREE, m);
+            lc_tier_mapping_free(m);
+        }
+    }
+
+    /* scorer overrides */
+    scoring = yaml_mapping_get_mapping_member(routing, "scoring");
+    if (scoring != NULL) {
+        g_autoptr(AiScorerConfig) sc = ai_scorer_config_new_defaults();
+        YamlMapping *boundaries;
+        const gchar *val;
+
+        boundaries = yaml_mapping_get_mapping_member(scoring, "tier_boundaries");
+        if (boundaries != NULL) {
+            const gchar *sm, *mc, *cr;
+            sm = yaml_mapping_get_string_member(boundaries, "simple_medium");
+            mc = yaml_mapping_get_string_member(boundaries, "medium_complex");
+            cr = yaml_mapping_get_string_member(boundaries, "complex_reasoning");
+            ai_scorer_config_set_tier_boundaries(
+                sc,
+                sm ? g_ascii_strtod(sm, NULL) : 0.0,
+                mc ? g_ascii_strtod(mc, NULL) : 0.3,
+                cr ? g_ascii_strtod(cr, NULL) : 0.5);
+        }
+
+        val = yaml_mapping_get_string_member(scoring, "confidence_threshold");
+        if (val != NULL)
+            ai_scorer_config_set_confidence_threshold(sc, g_ascii_strtod(val, NULL));
+
+        val = yaml_mapping_get_string_member(scoring, "max_tokens_force_complex");
+        if (val != NULL)
+            ai_scorer_config_set_max_tokens_force_complex(sc, (guint)g_ascii_strtoull(val, NULL, 10));
+
+        lc_routing_config_set_scorer_config(rc, sc);
+    }
+
+    self->routing_config = rc;
+    return self->routing_config;
+}
+
+/* ---- Per-room configuration ---- */
+
 GPtrArray *
 lc_config_get_matrix_room_configs(LcConfig *self)
 {
@@ -2466,7 +2616,9 @@ lc_config_get_matrix_room_configs(LcConfig *self)
         model = yaml_mapping_get_string_member(entry, "model");
 
         g_ptr_array_add(self->room_configs,
-                        lc_room_config_new(room_id, model));
+                        lc_room_config_new(room_id, model,
+                            yaml_mapping_get_string_member(
+                                entry, "routing_profile")));
     }
 
     return self->room_configs;

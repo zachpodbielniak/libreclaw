@@ -21,19 +21,25 @@ covers the internals.
 │  └──────┬───────┘        │          └──────────────┘ │
 │         │                │                           │
 │  ┌──────┴──────────────┐ │  ┌──────────────────────┐ │
-│  │ LcMatrixChannel     │ │  │ LcCronScheduler      │ │
-│  │ LcLocalChannel      │ │  │ LcCronJob            │ │
-│  │ (+ plugin channels) │ │  └──────────────────────┘ │
-│  └─────────────────────┘ │                           │
-│                          │  ┌──────────────────────┐ │
-│  ┌───────────────┐       │  │ LcPluginManager      │ │
-│  │ LcConfig      │       │  │ (GModule loader)     │ │
-│  │ (yaml-glib)   │       │  └──────────────────────┘ │
-│  └───────────────┘       │                           │
-│                          │  ┌──────────────────────┐ │
-│  ┌───────────────┐       │  │ LcAgentContext       │ │
-│  │ LcChannelInfo │       │  │ (system prompt)      │ │
+│  │ LcMatrixChannel     │ │  │ LcSmartRouter        │ │
+│  │ LcLocalChannel      │ │  │ LcRoutingConfig      │ │
+│  │ (+ plugin channels) │ │  │ (prompt scoring)     │ │
+│  └─────────────────────┘ │  └──────────────────────┘ │
+│                          │                           │
+│  ┌───────────────┐       │  ┌──────────────────────┐ │
+│  │ LcConfig      │       │  │ LcCronScheduler      │ │
+│  │ (yaml-glib)   │       │  │ LcCronJob            │ │
 │  └───────────────┘       │  └──────────────────────┘ │
+│                          │                           │
+│  ┌───────────────┐       │  ┌──────────────────────┐ │
+│  │ LcChannelInfo │       │  │ LcPluginManager      │ │
+│  └───────────────┘       │  │ (GModule loader)     │ │
+│                          │  └──────────────────────┘ │
+│                          │                           │
+│                          │  ┌──────────────────────┐ │
+│                          │  │ LcAgentContext       │ │
+│                          │  │ (system prompt)      │ │
+│                          │  └──────────────────────┘ │
 └──────────────────────────────────────────────────────┘
 ```
 
@@ -72,6 +78,11 @@ This is the complete path a message takes from arrival to response.
          │           ▼
          │    LcSessionManager
          │    (get_or_create session)
+         │           │
+         │           │ 3b. Smart routing (if enabled):
+         │           │     score prompt → classify tier →
+         │           │     select provider from profile mapping
+         │           │     (LcSmartRouter, < 1 ms, in-process)
          │           │
          │           ▼
          │      LcSession
@@ -222,6 +233,33 @@ Features:
 - Auto-save on add/remove
 - Resume-on-startup: resends "continue" for messages still in-flight
   after a restart
+
+### Smart Routing (`src/routing/`)
+
+**LcSmartRouter** -- Per-message routing function. Given a prompt and
+routing config, scores the prompt using ai-glib's `AiPromptScorer`
+(14 weighted dimensions, sigmoid-calibrated confidence, < 1 ms) and
+selects the appropriate provider from the tier mapping for the active
+profile. Returns an `LcRouteDecision` or NULL if routing is disabled
+or the profile is OFF.
+
+Routing runs in the main thread (`on_message_received` in LcApp) because
+it needs access to the provider table to resolve provider names to
+model+cli_type. The route decision is stored on the session before the
+worker thread is spawned.
+
+**LcRoutingConfig** -- Boxed type holding the parsed `routing:` YAML
+section. Contains: enabled flag, default profile, debug_output flag,
+per-profile tier mappings (`LcTierMapping`), and optional scorer config
+overrides (`AiScorerConfig`).
+
+**LcTierMapping** -- Boxed type mapping four complexity tiers
+(simple, moderate, complex, reasoning) to provider name strings.
+
+**LcRouteDecision** -- Boxed type returned by `lc_smart_router_route()`.
+Contains: selected provider name, assigned tier, active profile, full
+`AiScoringResult`, and a `format_debug()` method for response footer
+injection.
 
 ### Configuration (`src/config/`)
 
@@ -385,7 +423,8 @@ build/
 ### Boxed Types (`G_DEFINE_BOXED_TYPE`)
 
 - `LcInboundMessage`, `LcOutboundMessage`, `LcSessionKey`,
-  `LcCronJob`, `LcChannelInfo`, `LcAttachment`, `LcHooks`
+  `LcCronJob`, `LcChannelInfo`, `LcAttachment`, `LcHooks`,
+  `LcRoutingConfig`, `LcTierMapping`, `LcRouteDecision`
 
 ### Enumerations
 
@@ -398,6 +437,8 @@ build/
 | `LcAttachmentKind` | `IMAGE`, `FILE`, `AUDIO`, `VIDEO` |
 | `LcHealthStatus` | `HEALTHY`, `DEGRADED`, `UNHEALTHY` |
 | `LcChannelCapability` | `SEND_TEXT`, `SEND_HTML`, `TYPING_INDICATOR`, `THREADS`, `REACTIONS`, `ATTACHMENTS` (bitmask) |
+| `LcRoutingProfile` | `OFF`, `ECO`, `AUTO`, `PREMIUM`, `FREE` |
+| `LcRoutingMode` | `SENDER_ROOM`, `ROOM` |
 
 ## Error Handling
 
@@ -436,7 +477,7 @@ Introspection toolchain.
 
 ## Testing
 
-16 test suites with 113 test cases using GLib's GTest framework.
+18 test suites with 151 test cases using GLib's GTest framework.
 Tests compile against the static library.
 
 | Test Suite | Tests | Coverage |
@@ -458,6 +499,8 @@ Tests compile against the static library.
 | `test-session` | 9 | Initial state, activity, expiry, properties, hooks, metadata |
 | `test-session-manager` | 18 | Create, lookup, limit, remove, list, hooks, persistence, archive, restore, format |
 | `test-message-tracker` | 13 | New, add/remove, list, body preview, format, persistence, null handling |
+| `test-prompt-scorer` | 17 | Tier classification, scoring, confidence, signals, config, copy, debug format |
+| `test-smart-router` | 21 | Profiles, tier mappings, routing config, route decisions, session integration |
 
 Run tests:
 
@@ -508,6 +551,9 @@ libreclaw/
 │   │   └── lc-hooks.{h,c}            # Lifecycle hooks
 │   ├── agent/
 │   │   └── lc-agent-context.{h,c}     # Identity / system prompt
+│   ├── routing/
+│   │   ├── lc-routing-config.{h,c}    # Routing config, profiles, tier mappings
+│   │   └── lc-smart-router.{h,c}      # Per-message prompt scoring and routing
 │   ├── interfaces/
 │   │   ├── lc-message-filter.{h,c}    # Message filter interface
 │   │   ├── lc-command-handler.{h,c}   # Command handler interface

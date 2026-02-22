@@ -81,6 +81,8 @@ LIB_SOURCES = \
 	$(SRCDIR)/interfaces/lc-health-monitor.c \
 	$(SRCDIR)/db/lc-database.c \
 	$(SRCDIR)/db/lc-sqlite-database.c \
+	$(SRCDIR)/routing/lc-routing-config.c \
+	$(SRCDIR)/routing/lc-smart-router.c \
 	$(SRCDIR)/audit/lc-audit-log.c \
 	$(SRCDIR)/skill/lc-skill.c \
 	$(SRCDIR)/skill/lc-skill-manager.c \
