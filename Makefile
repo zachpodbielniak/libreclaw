@@ -12,6 +12,10 @@
 
 include config.mk
 
+# Capture git commit SHA for version info
+GIT_SHA := $(shell git rev-parse --short=12 HEAD 2>/dev/null || echo "unknown")
+CFLAGS_VERSION := -DLC_GIT_SHA=\"$(GIT_SHA)\"
+
 # Public headers (to be installed)
 PUBLIC_HEADERS = \
 	$(SRCDIR)/libreclaw.h \
@@ -148,7 +152,7 @@ CLI_SOURCES = clients/cli/main.c clients/cli/lc-hatch.c clients/cli/lc-audit.c
 
 $(BIN_TARGET): $(CLI_SOURCES) $(LIB_STATIC) | $(OUTDIR)
 	@echo "Building CLI binary..."
-	$(CC) $(CFLAGS) -I$(SRCDIR) $(CLI_SOURCES) -o $@ $(LIB_STATIC) $(LDFLAGS)
+	$(CC) $(CFLAGS) $(CFLAGS_VERSION) -I$(SRCDIR) $(CLI_SOURCES) -o $@ $(LIB_STATIC) $(LDFLAGS)
 
 # Ensure lc-version.h and deps exist before compiling
 $(LIB_OBJECTS): $(OUTDIR)/lc-version.h $(AI_GLIB_STATIC) $(YAML_GLIB_STATIC)

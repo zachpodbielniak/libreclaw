@@ -412,8 +412,10 @@ main(
     }
 
     if (show_version) {
-        g_print("libreclaw %d.%d.%d (built " __DATE__ " " __TIME__ ")\n",
-                LC_VERSION_MAJOR, LC_VERSION_MINOR, LC_VERSION_MICRO);
+        g_print("libreclaw %d.%d.%d\n"
+                "  git: %s (built " __DATE__ " " __TIME__ ")\n",
+                LC_VERSION_MAJOR, LC_VERSION_MINOR, LC_VERSION_MICRO,
+                LC_GIT_SHA);
         return EXIT_SUCCESS;
     }
 
@@ -627,8 +629,8 @@ main(
         }
     }
 
-    g_print("LibreClaw v%d.%d.%d (built " __DATE__ " " __TIME__ ") starting...\n",
-            LC_VERSION_MAJOR, LC_VERSION_MINOR, LC_VERSION_MICRO);
+    g_print("LibreClaw v%d.%d.%d (git: %s, built " __DATE__ " " __TIME__ ") starting...\n",
+            LC_VERSION_MAJOR, LC_VERSION_MINOR, LC_VERSION_MICRO, LC_GIT_SHA);
     g_print("Config: %s\n", config_path);
 
     app = lc_app_new(config_path);
