@@ -14,6 +14,7 @@
 #endif
 
 #include <glib-object.h>
+#include <time.h>
 
 G_BEGIN_DECLS
 
@@ -97,6 +98,21 @@ lc_cron_scheduler_stop(LcCronScheduler *self);
  */
 GList *
 lc_cron_scheduler_list_jobs(LcCronScheduler *self);
+
+/**
+ * lc_cron_expression_matches:
+ * @schedule: a 5-field cron expression ("MIN HOUR DOM MON DOW")
+ * @when: the time to test against (local time)
+ *
+ * Returns %TRUE if all five fields of @schedule match @when.
+ * This is a public utility suitable for any code that needs to
+ * test wall-clock time against a cron expression (e.g. heartbeat).
+ *
+ * Returns: %TRUE if the expression matches
+ */
+gboolean
+lc_cron_expression_matches(const gchar     *schedule,
+                           const struct tm *when);
 
 /*
  * Signals:

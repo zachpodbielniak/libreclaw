@@ -17,7 +17,8 @@
  */
 struct _LcCronJob {
     gchar             *name;
-    guint              interval_seconds;
+    guint              interval_seconds; /* 0 when schedule is set */
+    gchar             *schedule;         /* nullable: 5-field cron expression */
     LcCronPayloadKind  payload_kind;
     gchar             *payload;
     gboolean           enabled;
@@ -35,7 +36,10 @@ G_DEFINE_BOXED_TYPE(LcCronJob, lc_cron_job,
 /**
  * lc_cron_job_new:
  * @name: a unique human-readable name for the job
- * @interval_seconds: how often the job fires, in seconds
+ * @interval_seconds: how often the job fires in seconds; 0 when @schedule
+ *   is set
+ * @schedule: (nullable): 5-field cron expression for calendar-based firing;
+ *   %NULL when @interval_seconds is set
  * @payload_kind: what kind of action the job performs
  * @payload: the shell command or AI prompt string
  * @enabled: whether the job should be scheduled immediately
@@ -45,6 +49,7 @@ G_DEFINE_BOXED_TYPE(LcCronJob, lc_cron_job,
  * @suppress_heartbeat_ok: if %TRUE, responses starting with
  *   "HEARTBEAT_OK" are suppressed and not forwarded to the output
  *   channel
+ * @model: (nullable): per-job AI model override
  *
  * Creates a new cron job definition. All string parameters are
  * copied internally. The output fields are optional -- when
@@ -56,6 +61,7 @@ LcCronJob *
 lc_cron_job_new(
     const gchar       *name,
     guint              interval_seconds,
+    const gchar       *schedule,
     LcCronPayloadKind  payload_kind,
     const gchar       *payload,
     gboolean           enabled,
@@ -73,6 +79,7 @@ lc_cron_job_new(
     job = g_slice_new0(LcCronJob);
     job->name                  = g_strdup(name);
     job->interval_seconds      = interval_seconds;
+    job->schedule              = g_strdup(schedule);
     job->payload_kind          = payload_kind;
     job->payload               = g_strdup(payload);
     job->enabled               = enabled;
@@ -100,6 +107,7 @@ lc_cron_job_copy(const LcCronJob *job)
 
     return lc_cron_job_new(job->name,
                            job->interval_seconds,
+                           job->schedule,
                            job->payload_kind,
                            job->payload,
                            job->enabled,
@@ -123,6 +131,7 @@ lc_cron_job_free(LcCronJob *job)
         return;
 
     g_free(job->name);
+    g_free(job->schedule);
     g_free(job->payload);
     g_free(job->output_channel);
     g_free(job->output_room);
@@ -150,15 +159,32 @@ lc_cron_job_get_name(const LcCronJob *job)
  * lc_cron_job_get_interval_seconds:
  * @job: an #LcCronJob
  *
- * Returns the interval between successive firings.
+ * Returns the interval between successive firings, or 0 for
+ * schedule-mode jobs.
  *
- * Returns: the interval in seconds
+ * Returns: the interval in seconds, or 0
  */
 guint
 lc_cron_job_get_interval_seconds(const LcCronJob *job)
 {
     g_return_val_if_fail(job != NULL, 0);
     return job->interval_seconds;
+}
+
+/**
+ * lc_cron_job_get_schedule:
+ * @job: an #LcCronJob
+ *
+ * Returns the 5-field cron expression, or %NULL for interval-mode
+ * jobs.
+ *
+ * Returns: (transfer none) (nullable): the cron expression
+ */
+const gchar *
+lc_cron_job_get_schedule(const LcCronJob *job)
+{
+    g_return_val_if_fail(job != NULL, NULL);
+    return job->schedule;
 }
 
 /**

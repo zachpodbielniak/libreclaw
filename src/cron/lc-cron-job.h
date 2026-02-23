@@ -27,7 +27,12 @@ GType lc_cron_job_get_type(void) G_GNUC_CONST;
 /**
  * lc_cron_job_new:
  * @name: a unique human-readable name for the job
- * @interval_seconds: how often the job fires, in seconds
+ * @interval_seconds: how often the job fires in seconds (interval mode);
+ *   pass 0 when @schedule is set
+ * @schedule: (nullable): a standard 5-field cron expression
+ *   ("MIN HOUR DOM MON DOW") for calendar-based scheduling; pass %NULL
+ *   when @interval_seconds is set.  Exactly one of @interval_seconds or
+ *   @schedule must be non-zero / non-%NULL.
  * @payload_kind: what kind of action the job performs
  * @payload: the shell command or AI prompt string
  * @enabled: whether the job should be scheduled immediately
@@ -45,6 +50,10 @@ GType lc_cron_job_get_type(void) G_GNUC_CONST;
  * is executed as a shell command, for %LC_CRON_PAYLOAD_AI_PROMPT it
  * is sent through an AI session.
  *
+ * When @schedule is set the scheduler fires the job by checking all
+ * registered schedule-mode jobs once per minute at the top of each
+ * minute, using standard cron field matching (* / ranges / lists / steps).
+ *
  * If @output_channel is non-%NULL, job results are sent to that
  * channel after execution. If %NULL, results are only logged.
  *
@@ -54,6 +63,7 @@ LcCronJob *
 lc_cron_job_new(
     const gchar       *name,
     guint              interval_seconds,
+    const gchar       *schedule,
     LcCronPayloadKind  payload_kind,
     const gchar       *payload,
     gboolean           enabled,
@@ -100,12 +110,26 @@ lc_cron_job_get_name(const LcCronJob *job);
  * lc_cron_job_get_interval_seconds:
  * @job: an #LcCronJob
  *
- * Returns the interval between successive firings.
+ * Returns the interval between successive firings, or 0 if the job
+ * uses a cron @schedule expression instead.
  *
- * Returns: the interval in seconds
+ * Returns: the interval in seconds, or 0 for schedule-mode jobs
  */
 guint
 lc_cron_job_get_interval_seconds(const LcCronJob *job);
+
+/**
+ * lc_cron_job_get_schedule:
+ * @job: an #LcCronJob
+ *
+ * Returns the 5-field cron expression used for calendar-based
+ * scheduling (e.g. "0 9 * * 1-5" for 9am on weekdays), or %NULL
+ * if the job uses a fixed @interval_seconds instead.
+ *
+ * Returns: (transfer none) (nullable): the cron expression, or %NULL
+ */
+const gchar *
+lc_cron_job_get_schedule(const LcCronJob *job);
 
 /**
  * lc_cron_job_get_payload_kind:

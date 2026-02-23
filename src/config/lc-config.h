@@ -687,6 +687,18 @@ const gchar *
 lc_config_get_heartbeat_output_thread(LcConfig *self);
 
 /**
+ * lc_config_get_heartbeat_schedule:
+ * @self: an #LcConfig
+ *
+ * Returns the per-heartbeat cron schedule, or %NULL if the heartbeat
+ * uses a fixed interval instead.
+ *
+ * Returns: (transfer none) (nullable): the 5-field cron expression
+ */
+const gchar *
+lc_config_get_heartbeat_schedule(LcConfig *self);
+
+/**
  * lc_config_get_heartbeat_model:
  * @self: an #LcConfig
  *

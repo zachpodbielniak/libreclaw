@@ -865,13 +865,49 @@ A periodic "check-in" where the agent reads a file from its workspace
 and acts on the instructions within it. Useful for leaving standing
 orders that the agent reviews at regular intervals.
 
+### Scheduling modes
+
+Two scheduling modes are supported — specify exactly one per heartbeat:
+
+| Mode | Key | Description |
+|------|-----|-------------|
+| **Interval** | `interval_seconds` | Fire every N seconds, starting when the heartbeat starts. |
+| **Schedule** | `schedule` | Fire when the current wall-clock time matches a 5-field cron expression (`MIN HOUR DOM MON DOW`). Checked at the top of every minute. |
+
+`interval_seconds` and `schedule` are mutually exclusive. If both are
+present, `schedule` wins and a warning is logged.
+
+### Cron expression syntax
+
+A `schedule` value is a space-separated string of five fields:
+
+```
+MIN   HOUR   DOM   MON   DOW
+0-59  0-23   1-31  1-12  0-6 (0=Sun, 6=Sat)
+```
+
+Each field supports:
+
+| Syntax | Example | Meaning |
+|--------|---------|---------|
+| `*` | `*` | Any value |
+| `N` | `30` | Exact value |
+| `N-M` | `1-5` | Inclusive range |
+| `*/N` | `*/15` | Every N steps across the full range |
+| `N-M/S` | `0-30/5` | Every S steps within range N–M |
+| `N,M,...` | `1,3,5` | Comma-separated list |
+
+### Field reference
+
 | Key | Type | Required | Default | Description |
 |-----|------|----------|---------|-------------|
 | `enabled` | boolean | yes | — | Master switch. Must be `true` for the heartbeat to fire. |
-| `interval_seconds` | integer | no | `1800` | How often the heartbeat fires, in seconds. Default is 30 minutes. |
+| `interval_seconds` | integer | conditional | `1800` | Interval mode: fire every N seconds (must be > 0). Default is 30 minutes. Mutually exclusive with `schedule`. |
+| `schedule` | string | conditional | — | Schedule mode: 5-field cron expression (`"MIN HOUR DOM MON DOW"`). Mutually exclusive with `interval_seconds`. |
 | `file` | string | no | `"HEARTBEAT.md"` | Filename to read, relative to `agent.workspace`. If the file does not exist at fire time, the heartbeat is silently skipped. |
 | `prompt` | string | no | *(see below)* | Prompt template sent to the AI. The file contents are appended after this prompt. |
 | `model` | string | no | — | AI model to use for the heartbeat session. Overrides the global `ai.model`. Useful for running the heartbeat on a cheaper model. |
+| `suppress_heartbeat_ok` | boolean | no | `true` | When `true`, responses that begin with `HEARTBEAT_OK` are logged but not forwarded to the output channel. |
 | `output` | mapping | no | — | Optional output routing. Same format as cron job output. |
 | `output.channel` | string | no | — | Channel ID to send results to. |
 | `output.room` | string | no | — | Target room within the channel. |
@@ -885,13 +921,13 @@ Default prompt:
 
 ### How It Works
 
-1. Every `interval_seconds`, the heartbeat timer fires.
+1. On a fixed `interval_seconds` or when a cron `schedule` matches, the heartbeat fires.
 2. LibreClaw reads `file` from the agent workspace.
 3. If the file does not exist, the heartbeat is skipped with a debug log.
 4. The file contents are appended to the `prompt` and sent through a
    dedicated AI session keyed as `"heartbeat::"`.
 5. If the AI responds with `HEARTBEAT_OK`, the response is logged but
-   **not** forwarded to the output channel.
+   **not** forwarded to the output channel (when `suppress_heartbeat_ok` is true).
 6. Any other response is forwarded to the configured output channel
    (or just logged if no output is configured).
 
@@ -899,7 +935,11 @@ The heartbeat session is persistent -- it maintains conversation context
 across invocations, just like cron AI sessions. If `persist_dir` is
 configured, the heartbeat session is saved and resumed across restarts.
 
-### Example
+### Examples
+
+#### Interval mode
+
+**Every 30 minutes (default):**
 
 ```yaml
 heartbeat:
@@ -909,6 +949,30 @@ heartbeat:
   output:
     channel: "matrix"
     room: "!ops-room:example.com"
+```
+
+#### Schedule mode
+
+**Daily at 9am on weekdays** — `"0 9 * * 1-5"`:
+
+```yaml
+heartbeat:
+  enabled: true
+  schedule: "0 9 * * 1-5"
+  file: "HEARTBEAT.md"
+  output:
+    channel: "matrix"
+    room: "!ops-room:example.com"
+```
+
+**Every 15 minutes during business hours** — `"*/15 9-17 * * 1-5"`:
+
+```yaml
+heartbeat:
+  enabled: true
+  schedule: "*/15 9-17 * * 1-5"
+  file: "HEARTBEAT.md"
+  model: "haiku"
 ```
 
 With a `HEARTBEAT.md` in the workspace:
@@ -924,38 +988,78 @@ With a `HEARTBEAT.md` in the workspace:
 ### HEARTBEAT_OK Suppression
 
 When the AI determines nothing needs attention, it responds with
-`HEARTBEAT_OK`. This response is logged but **not** sent to the output
-channel, preventing noise. Any response that does not begin with
-`HEARTBEAT_OK` (after whitespace stripping) is forwarded normally.
+`HEARTBEAT_OK`. By default, this response is logged but **not** sent to the output
+channel, preventing noise. Set `suppress_heartbeat_ok: false` to forward all responses
+including `HEARTBEAT_OK`. Any response that does not begin with
+`HEARTBEAT_OK` (after whitespace stripping) is always forwarded normally.
 
 ---
 
 ## Section: `cron`
 
-A list of scheduled jobs that fire at fixed intervals. Each job is
-either a shell command or an AI prompt.
+A list of scheduled jobs. Each job fires either on a fixed interval
+or on a calendar schedule (standard cron expression), and runs either
+a shell command or an AI prompt.
+
+### Scheduling modes
+
+Two scheduling modes are supported — specify exactly one per job:
+
+| Mode | Key | Description |
+|------|-----|-------------|
+| **Interval** | `interval_seconds` | Fire every N seconds, starting when the scheduler starts. |
+| **Schedule** | `schedule` | Fire when the current wall-clock time matches a 5-field cron expression (`MIN HOUR DOM MON DOW`). Checked at the top of every minute. |
+
+`interval_seconds` and `schedule` are mutually exclusive. If both are
+present, `schedule` wins and a warning is logged.
+
+### Cron expression syntax
+
+A `schedule` value is a space-separated string of five fields:
+
+```
+MIN   HOUR   DOM   MON   DOW
+0-59  0-23   1-31  1-12  0-6 (0=Sun, 6=Sat)
+```
+
+Each field supports:
+
+| Syntax | Example | Meaning |
+|--------|---------|---------|
+| `*` | `*` | Any value |
+| `N` | `30` | Exact value |
+| `N-M` | `1-5` | Inclusive range |
+| `*/N` | `*/15` | Every N steps across the full range |
+| `N-M/S` | `0-30/5` | Every S steps within range N–M |
+| `N,M,...` | `1,3,5` | Comma-separated list |
+
+### Field reference
 
 | Key | Type | Required | Default | Description |
 |-----|------|----------|---------|-------------|
 | `name` | string | yes | — | Unique name for the job. Must be unique across all cron entries. Used as the session key suffix for AI prompt jobs (`cron::name`). |
-| `interval_seconds` | integer | yes | — | How often the job fires, in seconds. Must be greater than 0. |
+| `interval_seconds` | integer | conditional | — | Interval mode: fire every N seconds (must be > 0). Mutually exclusive with `schedule`. |
+| `schedule` | string | conditional | — | Schedule mode: 5-field cron expression (`"MIN HOUR DOM MON DOW"`). Mutually exclusive with `interval_seconds`. |
 | `payload_kind` | string | no | `"shell_command"` | Type of payload: `"shell_command"`, `"ai_prompt"`, or `"report"`. Unknown values produce a warning and default to `"shell_command"`. |
 | `command` | string | conditional | — | Shell command to execute. Required when `payload_kind` is `"shell_command"`. Executed via `/bin/sh -c`. |
 | `prompt` | string | conditional | — | AI prompt to send. Required when `payload_kind` is `"ai_prompt"`. Routed through a dedicated session keyed as `cron::name`. |
 | `template` | string | conditional | — | Report template with `{{placeholder}}` variables. Required when `payload_kind` is `"report"`. See Report Templates below. |
 | `enabled` | boolean | no | `true` | Enable or disable this job. |
 | `model` | string | no | — | AI model to use for this job's session. Overrides the global `ai.model`. Useful for running routine checks on a cheaper model. Only applies to `ai_prompt` and `report` jobs. |
+| `suppress_heartbeat_ok` | boolean | no | `false` | When `true`, responses that begin with `HEARTBEAT_OK` are logged but not forwarded to the output channel. |
 | `output` | mapping | no | — | Optional output routing. If set, job results are sent to the specified channel. |
 | `output.channel` | string | no | — | Channel ID to send results to (e.g., `"matrix"`, `"local"`). Required for output to work. |
 | `output.room` | string | no | — | Target room ID within the channel. Optional. |
 | `output.thread` | string | no | — | Target thread ID within the room. Optional. |
 
-Jobs with missing required fields, invalid `interval_seconds`, or
-duplicate names are skipped with a warning.
+Jobs with missing required fields, conflicting or invalid scheduling
+config, or duplicate names are skipped with a warning.
 
 ### Cron Job Examples
 
-**Shell command** -- run a health check every hour:
+#### Interval mode
+
+**Shell command** — run a health check every hour:
 
 ```yaml
 cron:
@@ -966,7 +1070,7 @@ cron:
     enabled: true
 ```
 
-**AI prompt** -- have the agent check something every 30 minutes:
+**AI prompt** — check for new tickets every 30 minutes:
 
 ```yaml
 cron:
@@ -977,21 +1081,7 @@ cron:
     enabled: true
 ```
 
-**AI prompt with output** -- send results to a Matrix room:
-
-```yaml
-cron:
-  - name: "daily-report"
-    interval_seconds: 86400
-    payload_kind: "ai_prompt"
-    prompt: "Generate a daily summary of activity"
-    enabled: true
-    output:
-      channel: "matrix"
-      room: "!reports:example.com"
-```
-
-**AI prompt with model override** -- use a cheaper model for routine checks:
+**AI prompt with model override** — routine check on a cheaper model:
 
 ```yaml
 cron:
@@ -999,19 +1089,107 @@ cron:
     interval_seconds: 1800
     payload_kind: "ai_prompt"
     prompt: "Check for any forwarded emails that need attention"
-    model: "haiku"                 # use haiku instead of global model
+    model: "haiku"
     enabled: true
 ```
 
-AI prompt jobs get their own persistent session (keyed as
-`cron::job_name`), so the AI maintains context across invocations.
+#### Schedule mode
 
-**Report template** -- render a status template and send to a channel:
+**Daily at midnight** — `"0 0 * * *"`:
+
+```yaml
+cron:
+  - name: "midnight-cleanup"
+    schedule: "0 0 * * *"
+    payload_kind: "shell_command"
+    command: "find /tmp -name 'lc-*' -mtime +1 -delete"
+    enabled: true
+```
+
+**Weekdays at 9am** — `"0 9 * * 1-5"`:
+
+```yaml
+cron:
+  - name: "morning-brief"
+    schedule: "0 9 * * 1-5"
+    payload_kind: "ai_prompt"
+    prompt: "Good morning. What's on the calendar today? Any urgent emails?"
+    model: "sonnet"
+    output:
+      channel: "matrix"
+      room: "!yourroomid:example.com"
+    enabled: true
+```
+
+**Every 15 minutes** — `"*/15 * * * *"`:
+
+```yaml
+cron:
+  - name: "heartbeat"
+    schedule: "*/15 * * * *"
+    payload_kind: "ai_prompt"
+    prompt: "Read HEARTBEAT.md if it exists. Follow it strictly. If nothing needs attention, reply HEARTBEAT_OK."
+    suppress_heartbeat_ok: true
+    model: "haiku"
+    output:
+      channel: "matrix"
+      room: "!yourroomid:example.com"
+    enabled: true
+```
+
+**Monday and Friday at 5pm** — `"0 17 * * 1,5"`:
+
+```yaml
+cron:
+  - name: "weekly-wrap"
+    schedule: "0 17 * * 1,5"
+    payload_kind: "ai_prompt"
+    prompt: "Summarise what happened this week so far and flag anything that needs follow-up."
+    output:
+      channel: "matrix"
+      room: "!reports:example.com"
+    enabled: true
+```
+
+**First day of every month at 8am** — `"0 8 1 * *"`:
+
+```yaml
+cron:
+  - name: "monthly-report"
+    schedule: "0 8 1 * *"
+    payload_kind: "ai_prompt"
+    prompt: "Generate a monthly activity summary."
+    output:
+      channel: "matrix"
+      room: "!reports:example.com"
+    enabled: true
+```
+
+**Business hours check every 30 minutes (9am–5pm weekdays)** — combine
+schedule with a prompt that knows the context:
+
+```yaml
+cron:
+  - name: "office-hours-check"
+    schedule: "*/30 9-17 * * 1-5"
+    payload_kind: "ai_prompt"
+    prompt: "Quick check — any messages or alerts that need immediate attention?"
+    suppress_heartbeat_ok: true
+    model: "haiku"
+    output:
+      channel: "matrix"
+      room: "!alerts:example.com"
+    enabled: true
+```
+
+#### Report template
+
+**Render a status template on a schedule and send to a channel:**
 
 ```yaml
 cron:
   - name: "daily-report"
-    interval_seconds: 86400
+    schedule: "0 7 * * *"          # 7am daily
     payload_kind: "report"
     template: |
       # Daily Report

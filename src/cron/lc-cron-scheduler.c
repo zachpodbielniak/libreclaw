@@ -9,6 +9,8 @@
 
 #include "libreclaw.h"
 
+#include <time.h>
+
 /* ------------------------------------------------------------------ */
 /* Helper struct for timer callbacks                                   */
 /* ------------------------------------------------------------------ */
@@ -69,9 +71,10 @@ cron_timer_data_free(gpointer ptr)
 struct _LcCronScheduler {
     GObject     parent_instance;
 
-    GPtrArray  *jobs;       /* element-type LcCronJob (owned copies) */
-    GHashTable *timer_ids;  /* gchar* job_name -> GUINT_TO_POINTER(source_id) */
+    GPtrArray  *jobs;           /* element-type LcCronJob (owned copies) */
+    GHashTable *timer_ids;      /* gchar* job_name -> GUINT_TO_POINTER(source_id) */
     gboolean    running;
+    guint       cron_timer_id;  /* minute-tick timer for schedule-mode jobs; 0 if inactive */
 };
 
 /* Signal IDs */
@@ -145,8 +148,9 @@ on_job_timer(gpointer user_data)
  * @self: an #LcCronScheduler
  * @job: the #LcCronJob to schedule
  *
- * Creates a g_timeout_add_seconds timer for @job and records the
- * source ID in the timer_ids hash table.
+ * Creates a g_timeout_add_seconds timer for interval-mode jobs and
+ * records the source ID in the timer_ids hash table.  Schedule-mode
+ * jobs are handled by the shared minute-tick timer instead.
  */
 static void
 start_timer_for_job(
@@ -156,6 +160,10 @@ start_timer_for_job(
     CronTimerData *data;
     guint          source_id;
     const gchar   *name;
+
+    /* Schedule-mode jobs are fired by the shared minute-tick timer */
+    if (lc_cron_job_get_schedule(job) != NULL)
+        return;
 
     name = lc_cron_job_get_name(job);
 
@@ -195,6 +203,229 @@ stop_timer_for_job(
         g_source_remove(source_id);
         g_hash_table_remove(self->timer_ids, name);
     }
+}
+
+/* ------------------------------------------------------------------ */
+/* Cron expression matching                                            */
+/* ------------------------------------------------------------------ */
+
+/* Forward declaration: on_cron_minute_tick calls schedule_cron_minute_timer */
+static void schedule_cron_minute_timer(LcCronScheduler *self);
+
+/**
+ * cron_field_matches:
+ * @field: a single cron field string
+ * @value: current value to test
+ * @vmin: minimum valid value for this field
+ * @vmax: maximum valid value for this field
+ *
+ * Evaluates one field of a cron expression against @value.
+ * Supports: * (any), N (exact), N-M (range), *\/N and N-M/S (step),
+ * and N,M,... (comma list).
+ */
+static gboolean
+cron_field_matches(const gchar *field, int value, int vmin, int vmax)
+{
+    const gchar *slash;
+    const gchar *dash;
+    gchar      **parts;
+    guint        i;
+    gboolean     match;
+
+    if (field == NULL || g_str_equal(field, "*"))
+        return TRUE;
+
+    /* Comma-separated list: "1,3,5" */
+    if (strchr(field, ',') != NULL) {
+        parts = g_strsplit(field, ",", -1);
+        match = FALSE;
+        for (i = 0; parts[i] != NULL && !match; i++)
+            match = cron_field_matches(parts[i], value, vmin, vmax);
+        g_strfreev(parts);
+        return match;
+    }
+
+    /* Step: star/N or M-N/S or M/S */
+    slash = strchr(field, '/');
+    if (slash != NULL) {
+        int    step  = (int)g_ascii_strtoll(slash + 1, NULL, 10);
+        gchar *base  = g_strndup(field, (gsize)(slash - field));
+        int    start, end, v;
+
+        if (step <= 0) {
+            g_free(base);
+            return FALSE;
+        }
+
+        dash = strchr(base, '-');
+        if (g_str_equal(base, "*")) {
+            start = vmin;
+            end   = vmax;
+        } else if (dash != NULL) {
+            start = (int)g_ascii_strtoll(base,      NULL, 10);
+            end   = (int)g_ascii_strtoll(dash + 1,  NULL, 10);
+        } else {
+            start = (int)g_ascii_strtoll(base,      NULL, 10);
+            end   = vmax;
+        }
+        g_free(base);
+
+        match = FALSE;
+        for (v = start; v <= end && !match; v += step)
+            if (v == value)
+                match = TRUE;
+        return match;
+    }
+
+    /* Range: "M-N" */
+    dash = strchr(field, '-');
+    if (dash != NULL) {
+        int lo = (int)g_ascii_strtoll(field,      NULL, 10);
+        int hi = (int)g_ascii_strtoll(dash + 1,   NULL, 10);
+        return value >= lo && value <= hi;
+    }
+
+    /* Plain number */
+    return (int)g_ascii_strtoll(field, NULL, 10) == value;
+}
+
+/**
+ * cron_expression_matches:
+ * @schedule: 5-field cron string "MIN HOUR DOM MON DOW"
+ * @tm: broken-down local time to test against
+ *
+ * Returns %TRUE if all five fields of @schedule match @tm.
+ * DOW: 0 = Sunday … 6 = Saturday (matching system cron convention).
+ */
+static gboolean
+cron_expression_matches(const gchar *schedule, const struct tm *tm)
+{
+    gchar    **fields;
+    gboolean   match;
+
+    fields = g_strsplit(schedule, " ", -1);
+    if (g_strv_length(fields) != 5) {
+        g_warning("Cron: invalid schedule expression '%s' (need 5 fields)",
+                  schedule);
+        g_strfreev(fields);
+        return FALSE;
+    }
+
+    match = cron_field_matches(fields[0], tm->tm_min,       0, 59) &&
+            cron_field_matches(fields[1], tm->tm_hour,      0, 23) &&
+            cron_field_matches(fields[2], tm->tm_mday,      1, 31) &&
+            cron_field_matches(fields[3], tm->tm_mon + 1,   1, 12) &&
+            cron_field_matches(fields[4], tm->tm_wday,      0,  6);
+
+    g_strfreev(fields);
+    return match;
+}
+
+/**
+ * lc_cron_expression_matches:
+ *
+ * Public wrapper around cron_expression_matches() for use outside the
+ * scheduler (e.g. heartbeat timer in lc-app).
+ */
+gboolean
+lc_cron_expression_matches(const gchar     *schedule,
+                           const struct tm *when)
+{
+    return cron_expression_matches(schedule, when);
+}
+
+/**
+ * has_schedule_jobs:
+ *
+ * Returns %TRUE if at least one enabled schedule-mode job is registered.
+ */
+static gboolean
+has_schedule_jobs(LcCronScheduler *self)
+{
+    guint i;
+
+    for (i = 0; i < self->jobs->len; i++) {
+        LcCronJob *job = (LcCronJob *)g_ptr_array_index(self->jobs, i);
+        if (lc_cron_job_get_schedule(job) != NULL &&
+            lc_cron_job_get_enabled(job))
+            return TRUE;
+    }
+    return FALSE;
+}
+
+/**
+ * on_cron_minute_tick:
+ *
+ * Fired once per minute (aligned to minute boundaries). Checks every
+ * schedule-mode job against the current local time and emits
+ * "job-triggered" for those that match.
+ */
+static gboolean
+on_cron_minute_tick(gpointer user_data)
+{
+    LcCronScheduler *self = LC_CRON_SCHEDULER(user_data);
+    time_t           now;
+    struct tm        tm_now;
+    guint            i;
+
+    self->cron_timer_id = 0; /* one-shot: we reschedule ourselves below */
+
+    if (!self->running)
+        return G_SOURCE_REMOVE;
+
+    now = time(NULL);
+    localtime_r(&now, &tm_now);
+
+    for (i = 0; i < self->jobs->len; i++) {
+        LcCronJob   *job      = (LcCronJob *)g_ptr_array_index(self->jobs, i);
+        const gchar *schedule = lc_cron_job_get_schedule(job);
+
+        if (schedule == NULL || !lc_cron_job_get_enabled(job))
+            continue;
+
+        if (cron_expression_matches(schedule, &tm_now)) {
+            g_debug("Cron schedule '%s' matched at %02d:%02d — firing",
+                    lc_cron_job_get_name(job),
+                    tm_now.tm_hour, tm_now.tm_min);
+            g_signal_emit(self, signals[SIGNAL_JOB_TRIGGERED], 0, job);
+        }
+    }
+
+    /* Reschedule for the next minute boundary */
+    schedule_cron_minute_timer(self);
+    return G_SOURCE_REMOVE;
+}
+
+/**
+ * schedule_cron_minute_timer:
+ *
+ * Installs a one-shot timeout that fires at the top of the next
+ * calendar minute, then calls on_cron_minute_tick which reschedules
+ * itself. This keeps the tick aligned to minute boundaries regardless
+ * of when the scheduler was started.
+ */
+static void
+schedule_cron_minute_timer(LcCronScheduler *self)
+{
+    time_t    now;
+    struct tm tm_now;
+    guint     delay;
+
+    now = time(NULL);
+    localtime_r(&now, &tm_now);
+
+    /* Seconds until the top of the next minute (at least 1) */
+    delay = (guint)(60 - tm_now.tm_sec);
+    if (delay == 0)
+        delay = 60;
+
+    self->cron_timer_id = g_timeout_add_seconds(
+        delay,
+        on_cron_minute_tick,
+        self
+    );
+
+    g_debug("Cron minute-tick timer armed (%us until next minute)", delay);
 }
 
 /* ------------------------------------------------------------------ */
@@ -251,7 +482,8 @@ lc_cron_scheduler_init(LcCronScheduler *self)
     self->timer_ids = g_hash_table_new_full(
         g_str_hash, g_str_equal, g_free, NULL
     );
-    self->running = FALSE;
+    self->running       = FALSE;
+    self->cron_timer_id = 0;
 }
 
 /* ------------------------------------------------------------------ */
@@ -293,15 +525,29 @@ lc_cron_scheduler_add_job(
     copy = lc_cron_job_copy(job);
     g_ptr_array_add(self->jobs, copy);
 
-    g_info("Cron job added: '%s' (every %us, %s)%s",
-           lc_cron_job_get_name(copy),
-           lc_cron_job_get_interval_seconds(copy),
-           lc_cron_job_get_payload_kind(copy) == LC_CRON_PAYLOAD_AI_PROMPT
-               ? "ai_prompt" : "shell_command",
-           lc_cron_job_get_enabled(copy) ? "" : " [disabled]");
+    if (lc_cron_job_get_schedule(copy) != NULL) {
+        g_info("Cron job added: '%s' (schedule='%s', %s)%s",
+               lc_cron_job_get_name(copy),
+               lc_cron_job_get_schedule(copy),
+               lc_cron_job_get_payload_kind(copy) == LC_CRON_PAYLOAD_AI_PROMPT
+                   ? "ai_prompt" : "shell_command",
+               lc_cron_job_get_enabled(copy) ? "" : " [disabled]");
+    } else {
+        g_info("Cron job added: '%s' (every %us, %s)%s",
+               lc_cron_job_get_name(copy),
+               lc_cron_job_get_interval_seconds(copy),
+               lc_cron_job_get_payload_kind(copy) == LC_CRON_PAYLOAD_AI_PROMPT
+                   ? "ai_prompt" : "shell_command",
+               lc_cron_job_get_enabled(copy) ? "" : " [disabled]");
+    }
 
-    if (self->running && lc_cron_job_get_enabled(copy))
+    if (self->running && lc_cron_job_get_enabled(copy)) {
         start_timer_for_job(self, copy);
+        /* If this is the first schedule-mode job, arm the minute-tick timer */
+        if (lc_cron_job_get_schedule(copy) != NULL &&
+            self->cron_timer_id == 0)
+            schedule_cron_minute_timer(self);
+    }
 }
 
 /**
@@ -360,6 +606,10 @@ lc_cron_scheduler_start(LcCronScheduler *self)
             start_timer_for_job(self, job);
     }
 
+    /* Arm the shared minute-tick timer if any schedule-mode jobs exist */
+    if (has_schedule_jobs(self))
+        schedule_cron_minute_timer(self);
+
     g_info("Cron scheduler started (%u job(s) registered)", self->jobs->len);
 }
 
@@ -384,7 +634,13 @@ lc_cron_scheduler_stop(LcCronScheduler *self)
 
     self->running = FALSE;
 
-    /* cancel every active timer */
+    /* Cancel the shared minute-tick timer for schedule-mode jobs */
+    if (self->cron_timer_id != 0) {
+        g_source_remove(self->cron_timer_id);
+        self->cron_timer_id = 0;
+    }
+
+    /* Cancel every per-job interval timer */
     g_hash_table_iter_init(&iter, self->timer_ids);
     while (g_hash_table_iter_next(&iter, &key, &val)) {
         guint source_id = GPOINTER_TO_UINT(val);

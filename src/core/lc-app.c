@@ -182,6 +182,8 @@ static void on_cron_ai_finish(GObject      *source,
 static gboolean on_signal_quit(gpointer user_data);
 
 static gboolean on_heartbeat_timer(gpointer user_data);
+static gboolean on_heartbeat_schedule_tick(gpointer user_data);
+static void     schedule_heartbeat_minute_timer(LcApp *self);
 
 static void on_heartbeat_ai_finish(GObject      *source,
                                    GAsyncResult *result,
@@ -803,13 +805,22 @@ apply_config_reload(LcApp *self)
         self->heartbeat_timer_id = 0;
     }
     if (lc_config_get_heartbeat_enabled(self->config)) {
-        guint hb_interval;
+        const gchar *hb_schedule;
 
-        hb_interval = lc_config_get_heartbeat_interval_seconds(
-            self->config);
-        self->heartbeat_timer_id = g_timeout_add_seconds(
-            hb_interval, on_heartbeat_timer, self);
-        g_warning("  Reloaded: heartbeat (every %us)", hb_interval);
+        hb_schedule = lc_config_get_heartbeat_schedule(self->config);
+
+        if (hb_schedule != NULL) {
+            schedule_heartbeat_minute_timer(self);
+            g_warning("  Reloaded: heartbeat (schedule='%s')", hb_schedule);
+        } else {
+            guint hb_interval;
+
+            hb_interval = lc_config_get_heartbeat_interval_seconds(
+                self->config);
+            self->heartbeat_timer_id = g_timeout_add_seconds(
+                hb_interval, on_heartbeat_timer, self);
+            g_warning("  Reloaded: heartbeat (every %us)", hb_interval);
+        }
     } else {
         g_warning("  Reloaded: heartbeat (disabled)");
     }
@@ -1457,19 +1468,31 @@ lc_app_run(LcApp *self)
 
     /* ---- 9b. Start heartbeat timer ---- */
     if (lc_config_get_heartbeat_enabled(self->config)) {
-        guint hb_interval;
+        const gchar *hb_schedule;
 
-        hb_interval = lc_config_get_heartbeat_interval_seconds(self->config);
+        hb_schedule = lc_config_get_heartbeat_schedule(self->config);
 
-        self->heartbeat_timer_id = g_timeout_add_seconds(
-            hb_interval,
-            on_heartbeat_timer,
-            self
-        );
+        if (hb_schedule != NULL) {
+            /* Schedule mode: fire at minute boundaries, check expression */
+            schedule_heartbeat_minute_timer(self);
+            g_info("Heartbeat enabled: schedule='%s', file='%s'",
+                   hb_schedule,
+                   lc_config_get_heartbeat_file(self->config));
+        } else {
+            /* Interval mode: fire every N seconds */
+            guint hb_interval;
 
-        g_info("Heartbeat enabled: every %us, file='%s'",
-               hb_interval,
-               lc_config_get_heartbeat_file(self->config));
+            hb_interval = lc_config_get_heartbeat_interval_seconds(
+                self->config);
+            self->heartbeat_timer_id = g_timeout_add_seconds(
+                hb_interval,
+                on_heartbeat_timer,
+                self
+            );
+            g_info("Heartbeat enabled: every %us, file='%s'",
+                   hb_interval,
+                   lc_config_get_heartbeat_file(self->config));
+        }
     }
 
     /* ---- 9c. Watch config file for hot-reload ---- */
@@ -3767,6 +3790,82 @@ on_heartbeat_timer(gpointer user_data)
     lc_inbound_message_free(msg);
 
     return G_SOURCE_CONTINUE;
+}
+
+/**
+ * schedule_heartbeat_minute_timer:
+ * @self: the #LcApp instance
+ *
+ * Installs a one-shot timeout that fires at the top of the next
+ * calendar minute, then calls on_heartbeat_schedule_tick which
+ * reschedules itself. Mirrors the cron scheduler's minute-tick
+ * approach.
+ */
+static void
+schedule_heartbeat_minute_timer(LcApp *self)
+{
+    time_t    now;
+    struct tm tm_now;
+    guint     delay;
+
+    now = time(NULL);
+    localtime_r(&now, &tm_now);
+
+    /* Seconds until the top of the next minute (at least 1) */
+    delay = (guint)(60 - tm_now.tm_sec);
+    if (delay == 0)
+        delay = 60;
+
+    self->heartbeat_timer_id = g_timeout_add_seconds(
+        delay,
+        on_heartbeat_schedule_tick,
+        self
+    );
+
+    g_debug("Heartbeat minute-tick timer armed (%us until next minute)",
+            delay);
+}
+
+/**
+ * on_heartbeat_schedule_tick:
+ * @user_data: the #LcApp instance
+ *
+ * Fired once per minute (aligned to minute boundaries). Checks the
+ * heartbeat cron schedule against the current local time and fires
+ * on_heartbeat_timer() if the expression matches. Always reschedules
+ * itself for the next minute.
+ *
+ * Returns: %G_SOURCE_REMOVE (one-shot; reschedules via
+ *   schedule_heartbeat_minute_timer())
+ */
+static gboolean
+on_heartbeat_schedule_tick(gpointer user_data)
+{
+    LcApp       *self = LC_APP(user_data);
+    const gchar *schedule;
+    time_t       now;
+    struct tm    tm_now;
+
+    self->heartbeat_timer_id = 0; /* one-shot: clear before reschedule */
+
+    schedule = lc_config_get_heartbeat_schedule(self->config);
+    if (schedule == NULL) {
+        /* Config was reloaded to interval mode; stop ticking */
+        return G_SOURCE_REMOVE;
+    }
+
+    now = time(NULL);
+    localtime_r(&now, &tm_now);
+
+    if (lc_cron_expression_matches(schedule, &tm_now)) {
+        g_debug("Heartbeat schedule '%s' matched at %02d:%02d — firing",
+                schedule, tm_now.tm_hour, tm_now.tm_min);
+        on_heartbeat_timer(user_data);
+    }
+
+    /* Reschedule for the next minute boundary */
+    schedule_heartbeat_minute_timer(self);
+    return G_SOURCE_REMOVE;
 }
 
 /**

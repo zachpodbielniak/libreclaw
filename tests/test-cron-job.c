@@ -20,6 +20,7 @@ test_cron_job_new(void)
     job = lc_cron_job_new(
         "heartbeat",                    /* name                  */
         60,                             /* interval_seconds      */
+        NULL,                           /* schedule              */
         LC_CRON_PAYLOAD_SHELL_COMMAND,  /* payload_kind          */
         "echo hello",                   /* payload               */
         TRUE,                           /* enabled               */
@@ -60,6 +61,7 @@ test_cron_job_ai_prompt(void)
     job = lc_cron_job_new(
         "daily-summary",            /* name                  */
         3600,                       /* interval_seconds      */
+        NULL,                       /* schedule              */
         LC_CRON_PAYLOAD_AI_PROMPT,  /* payload_kind          */
         "Summarise today's events", /* payload               */
         FALSE,                      /* enabled               */
@@ -95,7 +97,7 @@ test_cron_job_copy(void)
     LcCronJob *copy;
 
     orig = lc_cron_job_new(
-        "backup", 120,
+        "backup", 120, NULL,
         LC_CRON_PAYLOAD_SHELL_COMMAND,
         "tar czf /tmp/backup.tar.gz /data",
         TRUE,
@@ -148,7 +150,7 @@ test_cron_job_output_routing(void)
 
     job = lc_cron_job_new(
         "report",
-        1800,
+        1800, NULL,
         LC_CRON_PAYLOAD_AI_PROMPT,
         "Generate daily report",
         TRUE,
@@ -181,7 +183,7 @@ test_cron_job_output_null(void)
 
     job = lc_cron_job_new(
         "silent-job",
-        300,
+        300, NULL,
         LC_CRON_PAYLOAD_SHELL_COMMAND,
         "echo ping",
         TRUE,
@@ -213,7 +215,7 @@ test_cron_job_model_override(void)
 
     job = lc_cron_job_new(
         "cheap-task",
-        300,
+        300, NULL,
         LC_CRON_PAYLOAD_AI_PROMPT,
         "Quick check",
         TRUE,
@@ -241,7 +243,7 @@ test_cron_job_model_null(void)
 
     job = lc_cron_job_new(
         "default-model",
-        600,
+        600, NULL,
         LC_CRON_PAYLOAD_AI_PROMPT,
         "Standard task",
         TRUE,
@@ -269,7 +271,7 @@ test_cron_job_copy_with_model(void)
     LcCronJob *copy;
 
     orig = lc_cron_job_new(
-        "model-test", 120,
+        "model-test", 120, NULL,
         LC_CRON_PAYLOAD_AI_PROMPT,
         "test prompt",
         TRUE,
@@ -291,6 +293,53 @@ test_cron_job_copy_with_model(void)
     lc_cron_job_free(copy);
 }
 
+/**
+ * test_cron_job_schedule:
+ *
+ * Creates a schedule-mode cron job using a 5-field cron expression and
+ * verifies that the schedule getter returns the expression while
+ * interval_seconds returns 0.
+ */
+static void
+test_cron_job_schedule(void)
+{
+    LcCronJob *job;
+    LcCronJob *copy;
+
+    job = lc_cron_job_new(
+        "morning-brief",                /* name                  */
+        0,                              /* interval_seconds (0)  */
+        "0 9 * * 1-5",                  /* schedule: 9am weekdays */
+        LC_CRON_PAYLOAD_AI_PROMPT,      /* payload_kind          */
+        "Good morning, what's on today?",
+        TRUE,                           /* enabled               */
+        "matrix",                       /* output_channel        */
+        "!room:example.com",            /* output_room           */
+        NULL,                           /* output_thread         */
+        FALSE,                          /* suppress_heartbeat_ok */
+        NULL                            /* model                 */
+    );
+    g_assert_nonnull(job);
+
+    g_assert_cmpstr(lc_cron_job_get_name(job), ==, "morning-brief");
+    g_assert_cmpuint(lc_cron_job_get_interval_seconds(job), ==, 0);
+    g_assert_cmpstr(lc_cron_job_get_schedule(job), ==, "0 9 * * 1-5");
+    g_assert_cmpint(lc_cron_job_get_payload_kind(job), ==,
+                    LC_CRON_PAYLOAD_AI_PROMPT);
+    g_assert_true(lc_cron_job_get_enabled(job));
+    g_assert_null(lc_cron_job_get_model(job));
+
+    /* Verify copy preserves schedule */
+    copy = lc_cron_job_copy(job);
+    g_assert_nonnull(copy);
+    g_assert_cmpstr(lc_cron_job_get_schedule(copy), ==, "0 9 * * 1-5");
+    g_assert_cmpuint(lc_cron_job_get_interval_seconds(copy), ==, 0);
+    g_assert_true(copy != job);
+
+    lc_cron_job_free(job);
+    lc_cron_job_free(copy);
+}
+
 /* ========================================================================= */
 /* main                                                                      */
 /* ========================================================================= */
@@ -309,6 +358,8 @@ main(int argc, char *argv[])
     g_test_add_func("/cron-job/model-null", test_cron_job_model_null);
     g_test_add_func("/cron-job/copy-with-model",
                     test_cron_job_copy_with_model);
+    g_test_add_func("/cron-job/schedule",
+                    test_cron_job_schedule);
 
     return g_test_run();
 }

@@ -271,12 +271,20 @@ plugin config use generic accessors with ID parameters.
 
 ### Cron Scheduler (`src/cron/`)
 
-**LcCronScheduler** -- GLib timer-based job scheduler using
-`g_timeout_add_seconds()`. Emits `"job-triggered"` signal when jobs
-fire. Start/stop lifecycle is idempotent.
+**LcCronScheduler** -- GLib timer-based job scheduler. Emits
+`"job-triggered"` signal when jobs fire. Start/stop lifecycle is
+idempotent. Supports two scheduling modes:
 
-**LcCronJob** -- Boxed type: name, interval_seconds, payload_kind
-(`SHELL_COMMAND` or `AI_PROMPT`), payload string, enabled flag.
+- **Interval mode**: one `g_timeout_add_seconds()` timer per job.
+- **Schedule mode**: a single shared one-shot timer fires at the top
+  of each minute (aligned to the minute boundary). The callback checks
+  all schedule-mode jobs against the current local time using standard
+  5-field cron expression matching, then reschedules itself.
+
+**LcCronJob** -- Boxed type: name, `interval_seconds` (interval mode)
+or `schedule` cron expression (schedule mode), `payload_kind`
+(`SHELL_COMMAND`, `AI_PROMPT`, or `REPORT`), payload string, enabled
+flag, optional output routing, optional model override.
 
 Job execution (wired in LcApp):
 
@@ -488,7 +496,7 @@ Tests compile against the static library.
 | `test-channel-info` | 2 | Creation, copy |
 | `test-attachment` | 7 | New, nulls, copy, boxed type, message integration |
 | `test-enums` | 6 | Channel state, attachment kind, message status, capabilities |
-| `test-cron-job` | 5 | Shell command, AI prompt, copy, output routing |
+| `test-cron-job` | 9 | Shell command, AI prompt, copy, output routing, model override, schedule mode |
 | `test-cron-scheduler` | 5 | New, add/remove jobs, start/stop, multiple |
 | `test-config` | 14 | Valid load, missing file, channels, cron, hooks, heartbeat, permissions |
 | `test-agent-context` | 3 | New, identity loading, missing files |

@@ -66,6 +66,7 @@ struct _LcConfig {
     gchar       *heartbeat_out_room;
     gchar       *heartbeat_out_thread;
     gchar       *heartbeat_model;       /* nullable: per-heartbeat model */
+    gchar       *heartbeat_schedule;    /* nullable: 5-field cron expression */
     gboolean     heartbeat_suppress_ok;
     gboolean     heartbeat_parsed;
 
@@ -161,6 +162,7 @@ lc_config_dispose(GObject *object)
     g_clear_pointer(&self->heartbeat_out_room, g_free);
     g_clear_pointer(&self->heartbeat_out_thread, g_free);
     g_clear_pointer(&self->heartbeat_model, g_free);
+    g_clear_pointer(&self->heartbeat_schedule, g_free);
     g_clear_pointer(&self->room_configs, g_ptr_array_unref);
     g_clear_pointer(&self->routing_config, lc_routing_config_free);
 
@@ -222,6 +224,7 @@ lc_config_init(LcConfig *self)
     self->heartbeat_out_room      = NULL;
     self->heartbeat_out_thread    = NULL;
     self->heartbeat_model         = NULL;
+    self->heartbeat_schedule      = NULL;
     self->heartbeat_parsed        = FALSE;
     self->room_configs            = NULL;
     self->room_configs_parsed     = FALSE;
@@ -1665,6 +1668,7 @@ lc_config_get_cron_jobs(LcConfig *self)
         YamlMapping       *entry;
         const gchar       *name;
         gint64             interval;
+        const gchar       *schedule;
         const gchar       *kind_str;
         LcCronPayloadKind  kind;
         const gchar       *payload;
@@ -1692,12 +1696,20 @@ lc_config_get_cron_jobs(LcConfig *self)
             continue;
         }
 
+        /* Accept either interval_seconds (interval mode) or schedule
+         * (5-field cron expression).  Exactly one must be set. */
+        schedule = yaml_mapping_get_string_member(entry, "schedule");
         interval = yaml_mapping_get_int_member(entry, "interval_seconds");
-        if (interval <= 0) {
-            g_warning("Cron '%s': invalid interval_seconds "
-                      "(%" G_GINT64_FORMAT "), skipping",
-                      name, interval);
+
+        if (schedule == NULL && interval <= 0) {
+            g_warning("Cron '%s': must specify either 'schedule' or a "
+                      "positive 'interval_seconds', skipping", name);
             continue;
+        }
+        if (schedule != NULL && interval > 0) {
+            g_warning("Cron '%s': 'schedule' and 'interval_seconds' are "
+                      "mutually exclusive; using 'schedule'", name);
+            interval = 0;
         }
 
         kind_str = yaml_mapping_get_string_member(entry, "payload_kind");
@@ -1788,7 +1800,8 @@ lc_config_get_cron_jobs(LcConfig *self)
                 model_override = yaml_mapping_get_string_member(
                     entry, "model");
 
-                job = lc_cron_job_new(name, (guint)interval, kind, payload,
+                job = lc_cron_job_new(name, (guint)interval, schedule,
+                                      kind, payload,
                                       enabled, out_channel, out_room,
                                       out_thread, suppress_ok,
                                       model_override);
@@ -2155,6 +2168,10 @@ ensure_heartbeat_parsed(LcConfig *self)
     raw = yaml_mapping_get_string_member(hb_map, "model");
     self->heartbeat_model = g_strdup(raw);   /* NULL if not specified */
 
+    /* schedule: optional 5-field cron expression; mutually exclusive with interval_seconds */
+    raw = yaml_mapping_get_string_member(hb_map, "schedule");
+    self->heartbeat_schedule = g_strdup(raw);   /* NULL if not specified */
+
     /* output: optional routing sub-mapping */
     output_map = yaml_mapping_get_mapping_member(hb_map, "output");
     if (output_map != NULL) {
@@ -2393,6 +2410,23 @@ lc_config_get_heartbeat_output_thread(LcConfig *self)
     g_return_val_if_fail(LC_IS_CONFIG(self), NULL);
     ensure_heartbeat_parsed(self);
     return self->heartbeat_out_thread;
+}
+
+/**
+ * lc_config_get_heartbeat_schedule:
+ * @self: an #LcConfig
+ *
+ * Returns the per-heartbeat cron schedule, or %NULL if the heartbeat
+ * uses a fixed interval instead.
+ *
+ * Returns: (transfer none) (nullable): the 5-field cron expression
+ */
+const gchar *
+lc_config_get_heartbeat_schedule(LcConfig *self)
+{
+    g_return_val_if_fail(LC_IS_CONFIG(self), NULL);
+    ensure_heartbeat_parsed(self);
+    return self->heartbeat_schedule;
 }
 
 /**
