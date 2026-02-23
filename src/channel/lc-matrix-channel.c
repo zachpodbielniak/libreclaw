@@ -1945,6 +1945,16 @@ lc_matrix_channel_set_allowed_without_mention(
     self->allowed_without_mention = g_strdupv((gchar **)rooms);
 }
 
+void
+lc_matrix_channel_set_require_mention(
+    LcMatrixChannel *self,
+    gboolean         require_mention
+){
+    g_return_if_fail(LC_IS_MATRIX_CHANNEL(self));
+
+    self->require_mention = require_mention;
+}
+
 /**
  * lc_matrix_channel_set_access_token_file:
  * @self: an #LcMatrixChannel

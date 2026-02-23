@@ -74,6 +74,21 @@ lc_matrix_channel_set_allowed_without_mention(
 );
 
 /**
+ * lc_matrix_channel_set_require_mention:
+ * @self: an #LcMatrixChannel
+ * @require_mention: %TRUE to only process messages that mention the bot
+ *
+ * Updates the require_mention filter at runtime. When %TRUE, only messages
+ * that @-mention the bot's user ID are processed; rooms listed in
+ * allowed_without_mention are always processed regardless of this setting.
+ */
+void
+lc_matrix_channel_set_require_mention(
+    LcMatrixChannel *self,
+    gboolean         require_mention
+);
+
+/**
  * lc_matrix_channel_set_access_token_file:
  * @self: an #LcMatrixChannel
  * @path: filesystem path to a file containing the access token

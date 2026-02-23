@@ -844,8 +844,68 @@ apply_config_reload(LcApp *self)
                       : "n/a");
     }
 
+    /* ---- Matrix channel: room list, mention filter, exempt rooms ---- */
+    /*
+     * The Matrix connection itself (homeserver, user_id, access_token)
+     * cannot change at runtime.  However, the room whitelist,
+     * require_mention flag, allowed_without_mention list, and
+     * reply_context_limit are all safe to update on the live channel.
+     */
+    if (self->channel_manager != NULL) {
+        LcChannel *ch;
+
+        ch = lc_channel_manager_get_channel(self->channel_manager, "matrix");
+        if (ch != NULL) {
+            LcMatrixChannel *matrix  = LC_MATRIX_CHANNEL(ch);
+            gboolean         req_mention;
+            GPtrArray       *room_cfgs;
+            GStrv            exempt;
+            gint             limit;
+
+            req_mention = lc_config_get_channel_boolean(
+                self->config, "matrix", "require_mention", TRUE);
+            lc_matrix_channel_set_require_mention(matrix, req_mention);
+
+            room_cfgs = lc_config_get_matrix_room_configs(self->config);
+            if (room_cfgs != NULL && room_cfgs->len > 0) {
+                GStrv room_ids;
+                guint ri;
+
+                room_ids = g_new0(gchar *, room_cfgs->len + 1);
+                for (ri = 0; ri < room_cfgs->len; ri++) {
+                    LcRoomConfig *rc;
+                    rc = (LcRoomConfig *)g_ptr_array_index(room_cfgs, ri);
+                    room_ids[ri] = g_strdup(lc_room_config_get_room_id(rc));
+                }
+                room_ids[room_cfgs->len] = NULL;
+                lc_matrix_channel_set_rooms(
+                    matrix, (const gchar *const *)room_ids);
+                g_strfreev(room_ids);
+            } else {
+                /* No room filter — monitor all joined rooms */
+                lc_matrix_channel_set_rooms(matrix, NULL);
+            }
+
+            exempt = lc_config_get_channel_string_list(
+                self->config, "matrix", "allowed_without_mention");
+            lc_matrix_channel_set_allowed_without_mention(
+                matrix, (const gchar *const *)exempt);
+
+            limit = lc_config_get_channel_int(
+                self->config, "matrix", "reply_context_limit", 500);
+            if (limit >= 0)
+                lc_matrix_channel_set_reply_context_limit(
+                    matrix, (gsize)limit);
+
+            g_warning("  Reloaded: matrix channel "
+                      "(rooms=%u, mention=%s)",
+                      room_cfgs ? room_cfgs->len : 0,
+                      req_mention ? "required" : "not required");
+        }
+    }
+
     /* ---- Sections that require restart ---- */
-    g_warning("  Skipped (require restart): channels, dashboard, "
+    g_warning("  Skipped (require restart): dashboard, "
               "database, plugins, routing_mode, agent identity");
 
     g_warning("Config hot-reload complete");
