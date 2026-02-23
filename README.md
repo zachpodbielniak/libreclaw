@@ -12,6 +12,7 @@ model based on prompt complexity.
 
 - [Getting Started](docs/getting-started.md) -- build, configure, and
   run your first session
+- [Hatch](docs/hatch.md) -- AI-guided workspace scaffolding wizard
 - [Configuration Reference](docs/configuration.md) -- every config
   option with types, defaults, and examples
 - [Channel Setup](docs/channels.md) -- Matrix and local CLI channel
@@ -34,36 +35,69 @@ cd libreclaw
 distrobox enter dev
 make
 
-# Create minimal config
-mkdir -p ~/.libreclaw ~/Documents/mybot
-cat > ~/.libreclaw/config.yaml << 'EOF'
-agent:
-  name: "mybot"
-  workspace: "~/Documents/mybot"
-  identity_files:
-    - SOUL.md
-ai:
-  model: "sonnet"
-channels:
-  matrix:
-    enabled: false
-  local:
-    enabled: true
-session:
-  max_sessions: 1
-  timeout_minutes: 30
-  persist_dir: "~/.libreclaw/sessions"
-EOF
+# Generate a starter config
+mkdir -p ~/.libreclaw
+./build/release/libreclaw --generate-config > ~/.libreclaw/config.yaml
+# Edit agent.workspace in config.yaml to point at your workspace directory
 
-# Create identity file
-echo "# Identity\nYou are a helpful assistant." > ~/Documents/mybot/SOUL.md
-mkdir -p ~/.libreclaw/sessions
+# Use hatch to scaffold the workspace interactively
+./build/release/libreclaw hatch
+# An AI session opens and guides you through creating:
+#   SOUL.md, IDENTITY.md, USER.md, TOOLS.md, HEARTBEAT.md
 
 # Run
 ./build/release/libreclaw
 ```
 
 See [Getting Started](docs/getting-started.md) for the full walkthrough.
+
+## Subcommands
+
+LibreClaw has three subcommands:
+
+| Subcommand | Description |
+|------------|-------------|
+| `libreclaw` | Run the AI gateway daemon (default) |
+| `libreclaw hatch` | Interactive AI-guided workspace scaffolding wizard |
+| `libreclaw audit` | Query the audit log database |
+
+### `libreclaw hatch`
+
+Creates and populates an agent workspace by opening an AI session that
+guides you through writing each identity file. Reads `agent.workspace`
+from your config, creates the directory, and launches a REPL where the
+AI asks questions and writes the files directly to disk.
+
+```bash
+libreclaw hatch                        # Interactive setup from config
+libreclaw hatch --soul-md ~/my-soul.md # Pre-supply a file, AI fills the rest
+libreclaw hatch --overwrite-in-place   # Modify an existing workspace (2x YES required)
+```
+
+Identity files it creates:
+
+| File | Purpose |
+|------|---------|
+| `SOUL.md` | Core personality, values, and purpose |
+| `IDENTITY.md` | Operational role, channels, how to introduce itself |
+| `USER.md` | Operator profile (name, expertise, preferences) |
+| `TOOLS.md` | Tool and command capabilities |
+| `HEARTBEAT.md` | Periodic self-check instructions |
+
+See [docs/hatch.md](docs/hatch.md) for the full reference.
+
+### `libreclaw audit`
+
+Query the SQLite audit log stored in `session.persist_dir`:
+
+```bash
+libreclaw audit                             # Last 50 entries
+libreclaw audit -n 100                      # Last 100 entries
+libreclaw audit --action message_received   # Filter by action
+libreclaw audit --sender @user:server.com   # Filter by sender
+libreclaw audit --since 2026-01-01          # Since a date
+libreclaw audit --channel matrix            # Filter by channel
+```
 
 ## Architecture
 
@@ -78,7 +112,7 @@ ChannelManager ──► Router ──► SmartRouter ──► SessionManager �
     ▲                         (score prompt,       │            (ai-glib)
     │                          pick provider)      │               │
     │                                              │               ▼
-    └─────────────────── Response ◄────────────────┘◄──── claude -p (CLI)
+    └─────────────────── Response ◄────────────────┘◄──── claude -p / opencode
 ```
 
 Plugins hook into the pipeline as command handlers (short-circuit
@@ -97,10 +131,12 @@ mappings.
 | `LcLocalChannel` | GObject | stdin/stdout interactive channel |
 | `LcChannelManager` | GObject | Channel registry and message dispatch |
 | `LcRouter` | GObject | Resolves inbound messages to session keys |
-| `LcSession` | GObject | Wraps `AiClaudeCodeClient` for one conversation |
+| `LcSession` | GObject | Wraps `AiCliClient` (Claude Code or OpenCode) for one conversation |
 | `LcSessionManager` | GObject | Session pool with expiry, persistence, and archive |
 | `LcMessageTracker` | GObject | In-flight message tracking with resume-on-restart |
 | `LcConfig` | GObject | YAML configuration loader |
+| `LcSmartRouter` | GObject | Per-message prompt scoring and provider selection (< 1 ms) |
+| `LcRoutingConfig` | GObject | Routing profile configuration (tier → model mappings) |
 | `LcCronScheduler` | GObject | Timer-based periodic task runner |
 | `LcAgentContext` | GObject | Identity file loader and system prompt builder |
 | `LcPlugin` | GObject (derivable) | Plugin base class |
@@ -116,7 +152,7 @@ All public symbols use the `lc_` prefix (types: `Lc`, macros: `LC_`).
 
 ```bash
 sudo dnf install gcc make \
-    glib2-devel libsoup3-devel json-glib-1.0-devel libyaml-devel
+    glib2-devel libsoup3-devel json-glib-1.0-devel libyaml-devel cmark-devel
 ```
 
 ### Bundled (git submodules)
@@ -153,15 +189,23 @@ Output goes to `build/release/` or `build/debug/`. Both can coexist.
 ## Usage
 
 ```bash
-./build/release/libreclaw                       # Default config (~/.libreclaw/config.yaml)
+./build/release/libreclaw                         # Default config (~/.libreclaw/config.yaml)
 ./build/release/libreclaw -c path/to/config.yaml  # Custom config
-./build/release/libreclaw -V                    # Show version
-./build/release/libreclaw -h                    # Show help
+./build/release/libreclaw --generate-config       # Print annotated starter config
+./build/release/libreclaw --generate-systemd-service  # Print systemd unit file
+./build/release/libreclaw -V                      # Show version
+./build/release/libreclaw -h                      # Show help
+
+./build/release/libreclaw hatch                   # Scaffold agent workspace
+./build/release/libreclaw hatch --help            # Hatch options
+
+./build/release/libreclaw audit                   # Query audit log
+./build/release/libreclaw audit --help            # Audit options
 ```
 
 ## Testing
 
-18 test suites, 151 test cases using GLib GTest:
+24 test suites using GLib GTest:
 
 ```bash
 make test                       # Release tests
@@ -183,14 +227,15 @@ libreclaw/
 │   ├── config/                      # LcConfig (YAML)
 │   ├── cron/                        # LcCronScheduler, LcCronJob
 │   ├── agent/                       # LcAgentContext
-│   ├── routing/                     # Smart per-message routing (LcSmartRouter, LcRoutingConfig)
+│   ├── routing/                     # LcSmartRouter, LcRoutingConfig
 │   ├── command/                     # Config-defined bot commands
 │   ├── hooks/                       # Lifecycle hooks
+│   ├── audit/                       # Audit log (SQLite)
 │   ├── interfaces/                  # LcMessageFilter, LcCommandHandler, LcHealthMonitor
 │   └── plugin/                      # LcPlugin, LcPluginManager
-├── clients/cli/                     # CLI entry point
+├── clients/cli/                     # CLI entry point, hatch, audit subcommands
 ├── plugins/example/                 # Example !ping plugin
-├── tests/                           # GTest unit tests
+├── tests/                           # GTest unit tests (24 suites)
 ├── deps/                            # ai-glib, yaml-glib (submodules)
 ├── data/                            # Example config files
 └── docs/                            # Full documentation

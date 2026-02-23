@@ -1,7 +1,8 @@
 # Getting Started
 
 This guide walks you through building LibreClaw from source, creating a
-configuration file, and running your first AI session.
+configuration file, scaffolding an agent workspace, and running your
+first AI session.
 
 ## Prerequisites
 
@@ -13,13 +14,19 @@ system with development headers). The immutable host typically lacks
 
 ```bash
 sudo dnf install gcc make \
-    glib2-devel libsoup3-devel json-glib-1.0-devel libyaml-devel
+    glib2-devel libsoup3-devel json-glib-1.0-devel libyaml-devel cmark-devel
 ```
 
 ### Required Tools
 
-- `claude` CLI (Anthropic's Claude Code) must be installed and
-  authenticated. LibreClaw invokes it via `claude -p`.
+At least one of:
+
+- `claude` CLI (Anthropic's Claude Code) — installed and authenticated.
+  LibreClaw invokes it via `claude -p`.
+- `opencode` CLI — as an alternative AI provider via `opencode run`.
+
+Also:
+
 - `git` for cloning and submodule initialization.
 
 ## Building
@@ -64,7 +71,7 @@ Both build types can coexist. Output goes to `build/release/` or
 ./build/release/libreclaw -V
 ```
 
-You should see the version string (e.g., `libreclaw 0.1.0`).
+You should see the version string (e.g., `libreclaw 0.9.8`).
 
 ### 5. Run Tests
 
@@ -77,7 +84,7 @@ All tests should pass. For verbose output: `make test-verbose`.
 ## First Run: Local CLI Mode
 
 The fastest way to try LibreClaw is with the local CLI channel, which
-reads from stdin and writes to stdout -- no Matrix server required.
+reads from stdin and writes to stdout — no Matrix server required.
 
 ### 1. Generate a Starter Config
 
@@ -85,56 +92,87 @@ LibreClaw can generate a fully commented config file for you:
 
 ```bash
 mkdir -p ~/.libreclaw
-libreclaw --generate-config > ~/.libreclaw/config.yaml
+./build/release/libreclaw --generate-config > ~/.libreclaw/config.yaml
 ```
 
-This produces a config with the local CLI channel enabled by default.
-Open `~/.libreclaw/config.yaml` in your editor and adjust as needed.
+Open `~/.libreclaw/config.yaml` in your editor. At minimum, set:
+
+```yaml
+agent:
+  name: "mybot"
+  workspace: "~/Documents/mybot"   # where identity files live
+ai:
+  model: "sonnet"
+  # provider: "opencode"           # uncomment to use OpenCode instead
+```
 
 See the [Configuration Reference](configuration.md) for every option.
 
-> **Tip**: If you already know what you want, you can write a minimal
-> config by hand instead. See [Minimal Configs](configuration.md#minimal-configs).
+### 2. Scaffold the Agent Workspace with `hatch`
 
-### 3. Create the Agent Workspace
+Rather than writing identity files by hand, use `libreclaw hatch`. It
+opens an interactive AI session that guides you through creating each
+file, then writes them directly to `agent.workspace`.
 
-The workspace directory holds identity files that define the AI agent's
-personality and system prompt.
+```bash
+./build/release/libreclaw hatch
+```
+
+The AI will walk you through:
+
+| File | Purpose |
+|------|---------|
+| `SOUL.md` | Core personality, values, and purpose |
+| `IDENTITY.md` | Operational role and channels |
+| `USER.md` | Operator profile (name, expertise, communication style) |
+| `TOOLS.md` | Tool and command capabilities |
+| `HEARTBEAT.md` | Periodic self-check instructions |
+
+Type `exit` or `quit` (or press Ctrl+D) to end the hatch session once
+the files are written.
+
+> **Pre-supply files:** If you already have a SOUL.md or other
+> identity file, pass it with a flag and hatch will copy it in
+> automatically, then let the AI fill in the rest:
+>
+> ```bash
+> libreclaw hatch --soul-md ~/templates/my-soul.md
+> ```
+
+See [Hatch](hatch.md) for the full reference.
+
+#### Manual Alternative
+
+If you prefer to skip hatch and write files by hand:
 
 ```bash
 mkdir -p ~/Documents/mybot
-```
-
-Create `~/Documents/mybot/SOUL.md`:
-
-```markdown
+cat > ~/Documents/mybot/SOUL.md << 'EOF'
 # Identity
 
 You are a helpful assistant. You respond concisely and accurately.
+EOF
 ```
 
-LibreClaw concatenates all identity files listed in the config into a
-single system prompt, with each file separated by a `# filename.md`
-header.
-
-### 4. Create the Sessions Directory
+### 3. Create the Sessions Directory
 
 ```bash
 mkdir -p ~/.libreclaw/sessions
 ```
 
-### 5. Run It
+### 4. Run It
 
 ```bash
 ./build/release/libreclaw
 ```
 
 You should see a `> ` prompt. Type a message and press Enter. The AI
-will respond via `claude -p` and print the result to stdout.
+will respond via `claude -p` (or `opencode run`) and print the result
+to stdout.
 
 Press `Ctrl+C` to quit.
 
-### 6. Using a Custom Config Path
+### 5. Using a Custom Config Path
 
 If your config is not at `~/.libreclaw/config.yaml`:
 
@@ -151,7 +189,7 @@ systemd user service.
 
 ```bash
 mkdir -p ~/.config/systemd/user
-libreclaw --generate-systemd-service > ~/.config/systemd/user/libreclaw.service
+./build/release/libreclaw --generate-systemd-service > ~/.config/systemd/user/libreclaw.service
 ```
 
 The generated unit file automatically uses the absolute path of the
@@ -177,8 +215,24 @@ journalctl --user -u libreclaw -f
 systemctl --user restart libreclaw
 ```
 
+## Querying the Audit Log
+
+LibreClaw writes an audit trail to a SQLite database in
+`session.persist_dir`. Use the `audit` subcommand to query it:
+
+```bash
+./build/release/libreclaw audit               # Last 50 entries
+./build/release/libreclaw audit -n 200        # Last 200 entries
+./build/release/libreclaw audit --action message_received
+./build/release/libreclaw audit --sender @user:server.com
+./build/release/libreclaw audit --since 2026-01-01
+./build/release/libreclaw audit --channel matrix
+./build/release/libreclaw audit --help        # All options
+```
+
 ## Next Steps
 
+- [Hatch](hatch.md) -- full reference for the workspace scaffolding wizard
 - [Configuration Reference](configuration.md) -- every config option
   explained with examples
 - [Matrix Channel Setup](channels.md#matrix) -- connect to a Matrix
