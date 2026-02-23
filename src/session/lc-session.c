@@ -490,6 +490,7 @@ lc_session_swap_cli_client(
             ai_cli_client_set_system_prompt(AI_CLI_CLIENT(oc),
                                             self->system_prompt);
         ai_cli_client_set_session_persistence(AI_CLI_CLIENT(oc), TRUE);
+        ai_opencode_client_set_skip_permissions(oc, TRUE);
         if (self->workspace != NULL)
             ai_cli_client_set_working_directory(AI_CLI_CLIENT(oc),
                                                 self->workspace);

@@ -740,6 +740,7 @@ lc_hatch_run(
         AiOpenCodeClient *oc = ai_opencode_client_new();
         ai_cli_client_set_model(AI_CLI_CLIENT(oc), model);
         ai_cli_client_set_session_persistence(AI_CLI_CLIENT(oc), TRUE);
+        ai_opencode_client_set_skip_permissions(oc, TRUE);
         client = AI_CLI_CLIENT(oc);
     } else {
         AiClaudeCodeClient *cc = ai_claude_code_client_new();
