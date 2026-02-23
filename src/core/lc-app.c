@@ -2910,6 +2910,14 @@ on_message_received(
         }
     }
 
+    /* Apply the configured default provider as the baseline.
+     * lc_session_new() always creates a claude-code client.
+     * This ensures the right backend is used when no per-room or
+     * routing override applies (e.g. local channel with no routing). */
+    apply_provider_to_session(
+        self, session,
+        lc_config_get_ai_default_provider_name(self->config));
+
     /* Apply per-room model override if configured */
     {
         GPtrArray   *room_cfgs;

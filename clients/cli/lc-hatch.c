@@ -16,6 +16,57 @@
 #include <string.h>
 #include <unistd.h>
 
+/* ── Spinner ──────────────────────────────────────────────── */
+
+typedef struct {
+    gint      stop;   /* atomic flag: non-zero = stop */
+    GThread  *thread;
+    const gchar *label;
+} HatchSpinner;
+
+static gpointer
+spinner_thread_func(gpointer user_data)
+{
+    HatchSpinner      *sp     = (HatchSpinner *)user_data;
+    static const char *frames[] = {
+        "⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"
+    };
+    int i = 0;
+
+    while (!g_atomic_int_get(&sp->stop)) {
+        fprintf(stderr, "\r\033[2m[hatch]\033[0m %s  %s ",
+                sp->label, frames[i % G_N_ELEMENTS(frames)]);
+        fflush(stderr);
+        g_usleep(80000); /* 80 ms per frame */
+        i++;
+    }
+
+    /* Erase the spinner line */
+    fprintf(stderr, "\r\033[K");
+    fflush(stderr);
+    return NULL;
+}
+
+static HatchSpinner *
+spinner_start(const gchar *label)
+{
+    HatchSpinner *sp = g_new0(HatchSpinner, 1);
+    sp->label = label;
+    g_atomic_int_set(&sp->stop, 0);
+    sp->thread = g_thread_new("hatch-spinner", spinner_thread_func, sp);
+    return sp;
+}
+
+static void
+spinner_stop(HatchSpinner *sp)
+{
+    if (sp == NULL)
+        return;
+    g_atomic_int_set(&sp->stop, 1);
+    g_thread_join(sp->thread); /* waits for thread to erase its line */
+    g_free(sp);
+}
+
 /* ── CLI option variables ─────────────────────────────────── */
 
 static gchar   *hatch_config_path    = NULL;
@@ -400,16 +451,18 @@ run_hatch_repl(
     GList                *msg_list  = NULL;
     gchar                 buf[4096];
     gint                  ret       = EXIT_SUCCESS;
+    HatchSpinner         *spinner   = NULL;
 
     /* ---- First turn: send the scaffolding prompt ---- */
     g_print("\n[hatch] Starting scaffolding session...\n\n");
 
-    init_msg  = ai_message_new_user(initial_prompt);
-    msg_list  = g_list_append(NULL, init_msg);
+    init_msg = ai_message_new_user(initial_prompt);
+    msg_list = g_list_append(NULL, init_msg);
 
-    init_resp = ai_cli_client_chat_sync(
-        client, msg_list, NULL, &init_err
-    );
+    spinner   = spinner_start("Thinking");
+    init_resp = ai_cli_client_chat_sync(client, msg_list, NULL, &init_err);
+    spinner_stop(spinner);
+    spinner = NULL;
 
     g_list_free(msg_list);
     msg_list = NULL;
@@ -453,18 +506,19 @@ run_hatch_repl(
             continue;
         }
 
-        turn_msg  = ai_message_new_user(buf);
-        msg_list  = g_list_append(NULL, turn_msg);
+        turn_msg = ai_message_new_user(buf);
+        msg_list = g_list_append(NULL, turn_msg);
 
-        turn_resp = ai_cli_client_chat_sync(
-            client, msg_list, NULL, &turn_err
-        );
+        spinner   = spinner_start("Thinking");
+        turn_resp = ai_cli_client_chat_sync(client, msg_list, NULL, &turn_err);
+        spinner_stop(spinner);
+        spinner = NULL;
 
         g_list_free(msg_list);
         msg_list = NULL;
 
         if (turn_resp == NULL) {
-            g_printerr("\n[hatch] AI call failed: %s\n",
+            g_printerr("[hatch] AI call failed: %s\n",
                         turn_err != NULL ? turn_err->message
                                          : "unknown error");
             ret = EXIT_FAILURE;

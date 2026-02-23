@@ -11,6 +11,56 @@
 
 #include <gio/gunixinputstream.h>
 #include <gio/gunixoutputstream.h>
+#include <stdio.h>
+
+/* ── Spinner ──────────────────────────────────────────────── */
+
+typedef struct {
+    gint      stop;   /* atomic flag: non-zero = stop */
+    GThread  *thread;
+} LocalSpinner;
+
+static gpointer
+spinner_thread_func(gpointer user_data)
+{
+    LocalSpinner      *sp     = (LocalSpinner *)user_data;
+    static const char *frames[] = {
+        "⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"
+    };
+    int i = 0;
+
+    while (!g_atomic_int_get(&sp->stop)) {
+        fprintf(stderr, "\r\033[2m…\033[0m %s ",
+                frames[i % G_N_ELEMENTS(frames)]);
+        fflush(stderr);
+        g_usleep(80000); /* 80 ms per frame */
+        i++;
+    }
+
+    /* Erase the spinner line */
+    fprintf(stderr, "\r\033[K");
+    fflush(stderr);
+    return NULL;
+}
+
+static LocalSpinner *
+spinner_start(void)
+{
+    LocalSpinner *sp = g_new0(LocalSpinner, 1);
+    g_atomic_int_set(&sp->stop, 0);
+    sp->thread = g_thread_new("local-spinner", spinner_thread_func, sp);
+    return sp;
+}
+
+static void
+spinner_stop(LocalSpinner *sp)
+{
+    if (sp == NULL)
+        return;
+    g_atomic_int_set(&sp->stop, 1);
+    g_thread_join(sp->thread); /* waits for thread to erase its line */
+    g_free(sp);
+}
 
 static void lc_local_channel_iface_init(LcChannelInterface *iface);
 
@@ -21,6 +71,7 @@ struct _LcLocalChannel
     GDataInputStream  *stdin_stream;
     GOutputStream     *stdout_stream;
     gboolean           connected;
+    LocalSpinner      *spinner;     /* active spinner, if any */
 };
 
 G_DEFINE_FINAL_TYPE_WITH_CODE(
@@ -158,6 +209,9 @@ on_line_read(
 
     lc_inbound_message_free(msg);
     g_free(line);
+
+    /* Start spinner while AI processes the message */
+    self->spinner = spinner_start();
 
     /* Write the prompt and read the next line */
     if (self->prompt != NULL && self->stdout_stream != NULL) {
@@ -358,7 +412,14 @@ lc_local_channel_send_message_finish(
     GAsyncResult *res,
     GError      **err
 ){
-    (void)channel;
+    LcLocalChannel *self = LC_LOCAL_CHANNEL(channel);
+
+    /* Stop spinner if it's running */
+    if (self->spinner != NULL) {
+        spinner_stop(self->spinner);
+        self->spinner = NULL;
+    }
+
     return g_task_propagate_boolean(G_TASK(res), err);
 }
 
