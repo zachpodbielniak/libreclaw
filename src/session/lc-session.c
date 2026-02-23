@@ -611,7 +611,8 @@ static void drain_next_message(LcSession *self);
 static void
 run_session_start_hooks(
     LcSession              *self,
-    const LcInboundMessage *msg
+    const LcInboundMessage *msg,
+    AiCliClient            *cli_client
 ){
     g_autofree gchar *output = NULL;
 
@@ -642,9 +643,8 @@ run_session_start_hooks(
         else
             enhanced = g_strdup(output);
 
-        if (self->ai_client != NULL) {
-            ai_cli_client_set_system_prompt(self->ai_client,
-                                             enhanced);
+        if (cli_client != NULL) {
+            ai_cli_client_set_system_prompt(cli_client, enhanced);
         }
 
         g_info("Session '%s': injected %zu bytes from session_start hooks",
@@ -675,6 +675,15 @@ process_message_thread_func(
     GError               *error = NULL;
 
     /*
+     * Take a strong reference to the AI client for the duration of this
+     * thread. The main thread may call lc_session_swap_cli_client() in
+     * response to a new message arriving while we're still processing,
+     * which drops self->ai_client via g_clear_object(). Without our own
+     * ref the client would be freed under us (heap-use-after-free).
+     */
+    g_autoptr(AiCliClient) cli_client = g_object_ref(self->ai_client);
+
+    /*
      * Run session_start hooks if this is a brand-new session.
      * For CLI: check for an existing session ID.
      * For HTTP: check if the conversation history is empty.
@@ -682,15 +691,15 @@ process_message_thread_func(
     {
         gboolean is_new_session = FALSE;
 
-        if (self->ai_client != NULL) {
+        if (cli_client != NULL) {
             const gchar *sid;
 
-            sid = ai_cli_client_get_session_id(self->ai_client);
+            sid = ai_cli_client_get_session_id(cli_client);
             is_new_session = (sid == NULL || sid[0] == '\0');
         }
 
         if (is_new_session)
-            run_session_start_hooks(self, msg);
+            run_session_start_hooks(self, msg, cli_client);
     }
 
     /*
@@ -767,7 +776,7 @@ process_message_thread_func(
 
     /* Perform the synchronous chat call */
     response = ai_cli_client_chat_sync(
-        self->ai_client,
+        cli_client,
         messages,
         cancellable,
         &error
@@ -779,7 +788,7 @@ process_message_thread_func(
      * retry as a fresh session. Claude-code specific retry.
      */
     if (response == NULL && error != NULL &&
-        AI_IS_CLAUDE_CODE_CLIENT(self->ai_client) &&
+        AI_IS_CLAUDE_CODE_CLIENT(cli_client) &&
         error->code == AI_ERROR_CLI_EXECUTION &&
         strstr(error->message, "No conversation found") != NULL)
     {
@@ -787,14 +796,14 @@ process_message_thread_func(
                   self->session_key);
         g_clear_error(&error);
 
-        ai_cli_client_set_session_id(self->ai_client, NULL);
+        ai_cli_client_set_session_id(cli_client, NULL);
         self->compaction_prev = -1;  /* reset for fresh session */
 
         /* Re-run session_start hooks for fresh bootstrap context */
-        run_session_start_hooks(self, msg);
+        run_session_start_hooks(self, msg, cli_client);
 
         response = ai_cli_client_chat_sync(
-            self->ai_client,
+            cli_client,
             messages,
             cancellable,
             &error
@@ -815,16 +824,16 @@ process_message_thread_func(
             g_warning("Session '%s': model '%s' failed (%s), "
                       "falling back to '%s'",
                       self->session_key,
-                      ai_cli_client_get_model(self->ai_client),
+                      ai_cli_client_get_model(cli_client),
                       error->message,
                       self->model_chain[mi]);
             g_clear_error(&error);
 
-            ai_cli_client_set_model(self->ai_client,
+            ai_cli_client_set_model(cli_client,
                                     self->model_chain[mi]);
 
             response = ai_cli_client_chat_sync(
-                self->ai_client,
+                cli_client,
                 messages,
                 cancellable,
                 &error
@@ -838,7 +847,7 @@ process_message_thread_func(
         }
 
         /* Restore the primary model for the next message */
-        ai_cli_client_set_model(self->ai_client,
+        ai_cli_client_set_model(cli_client,
                                 self->model_chain[0]);
     }
 
