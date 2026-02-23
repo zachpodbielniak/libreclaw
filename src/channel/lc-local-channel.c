@@ -210,8 +210,9 @@ on_line_read(
     lc_inbound_message_free(msg);
     g_free(line);
 
-    /* Start spinner while AI processes the message */
+    /* Start spinner — defer prompt and read until after AI responds */
     self->spinner = spinner_start();
+    return;
 
     /* Write the prompt and read the next line */
     if (self->prompt != NULL && self->stdout_stream != NULL) {
@@ -355,8 +356,9 @@ on_message_written(
     GAsyncResult *res,
     gpointer      user_data
 ){
-    GTask *task = G_TASK(user_data);
-    GError *error = NULL;
+    GTask          *task = G_TASK(user_data);
+    LcLocalChannel *self = LC_LOCAL_CHANNEL(g_task_get_source_object(task));
+    GError         *error = NULL;
 
     g_output_stream_write_all_finish(G_OUTPUT_STREAM(source),
                                      res, NULL, &error);
@@ -367,6 +369,17 @@ on_message_written(
     }
 
     g_object_unref(task);
+
+    /* After sending the response, show prompt and read next input */
+    if (self->prompt != NULL && self->stdout_stream != NULL) {
+        g_output_stream_write_all_async(
+            self->stdout_stream,
+            self->prompt, strlen(self->prompt),
+            G_PRIORITY_DEFAULT, NULL,
+            on_prompt_written, self);
+    } else {
+        read_next_line(self);
+    }
 }
 
 static void
@@ -386,6 +399,12 @@ lc_local_channel_send_message_async(
 
     task = g_task_new(self, NULL, cb, data);
     g_task_set_source_tag(task, lc_local_channel_send_message_async);
+
+    /* Stop spinner before writing the response */
+    if (self->spinner != NULL) {
+        spinner_stop(self->spinner);
+        self->spinner = NULL;
+    }
 
     if (self->stdout_stream == NULL || !self->connected) {
         g_task_return_new_error(task, LC_ERROR, LC_ERROR_CHANNEL_SEND,
@@ -412,14 +431,7 @@ lc_local_channel_send_message_finish(
     GAsyncResult *res,
     GError      **err
 ){
-    LcLocalChannel *self = LC_LOCAL_CHANNEL(channel);
-
-    /* Stop spinner if it's running */
-    if (self->spinner != NULL) {
-        spinner_stop(self->spinner);
-        self->spinner = NULL;
-    }
-
+    (void)channel;
     return g_task_propagate_boolean(G_TASK(res), err);
 }
 
