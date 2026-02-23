@@ -204,8 +204,8 @@ build_scaffolding_prompt(
         "\n"
         "Workspace path: %s\n"
         "\n"
-        "LibreClaw is a C/GObject AI agent gateway that uses Claude Code CLI\n"
-        "(`claude -p`) as its AI backend.  The agent workspace contains\n"
+        "LibreClaw is a C/GObject AI agent gateway that uses CLI-based AI\n"
+        "providers (Claude Code, OpenCode, etc.) as its backend.  The agent workspace contains\n"
         "identity documents (markdown files) that are loaded at startup and\n"
         "concatenated into the system prompt that every AI session receives.\n"
         "These files define who the AI agent is, how it behaves, and what it\n"
@@ -374,7 +374,7 @@ build_scaffolding_prompt(
 
 /**
  * run_hatch_repl:
- * @client:         a fully configured #AiClaudeCodeClient
+ * @client:         a fully configured #AiCliClient
  * @workspace:      the workspace path (for the exit message)
  * @initial_prompt: the first message to send to the AI
  *
@@ -389,7 +389,7 @@ build_scaffolding_prompt(
  */
 static gint
 run_hatch_repl(
-    AiClaudeCodeClient *client,
+    AiCliClient *client,
     const gchar        *workspace,
     const gchar        *initial_prompt
 ){
@@ -408,7 +408,7 @@ run_hatch_repl(
     msg_list  = g_list_append(NULL, init_msg);
 
     init_resp = ai_cli_client_chat_sync(
-        AI_CLI_CLIENT(client), msg_list, NULL, &init_err
+        client, msg_list, NULL, &init_err
     );
 
     g_list_free(msg_list);
@@ -457,7 +457,7 @@ run_hatch_repl(
         msg_list  = g_list_append(NULL, turn_msg);
 
         turn_resp = ai_cli_client_chat_sync(
-            AI_CLI_CLIENT(client), msg_list, NULL, &turn_err
+            client, msg_list, NULL, &turn_err
         );
 
         g_list_free(msg_list);
@@ -493,7 +493,7 @@ lc_hatch_run(
     g_autoptr(GOptionContext)      ctx              = NULL;
     g_autoptr(GError)              error            = NULL;
     g_autoptr(LcConfig)            config           = NULL;
-    g_autoptr(AiClaudeCodeClient)  client           = NULL;
+    g_autoptr(AiCliClient)         client           = NULL;
     g_autofree gchar              *config_path      = NULL;
     g_autofree gchar              *soul_dest        = NULL;
     g_autofree gchar              *identity_dest    = NULL;
@@ -503,6 +503,7 @@ lc_hatch_run(
     g_autofree gchar              *initial_prompt   = NULL;
     const gchar                   *workspace        = NULL;
     const gchar                   *model            = NULL;
+    const gchar                   *provider_type    = NULL;
     gboolean                       need_soul        = TRUE;
     gboolean                       need_identity    = TRUE;
     gboolean                       need_tools       = TRUE;
@@ -658,10 +659,10 @@ lc_hatch_run(
     /*
      * ---- 7. chdir to workspace ----
      *
-     * AiClaudeCodeClient spawns claude -p via GSubprocess, which
-     * inherits the process CWD.  By changing CWD to the workspace
-     * before starting the REPL, claude runs with the workspace as
-     * its working directory, giving it direct access to read and
+     * The AI CLI client spawns a subprocess which inherits the
+     * process CWD.  By changing CWD to the workspace before
+     * starting the REPL, the AI runs with the workspace as its
+     * working directory, giving it direct access to read and
      * write identity files.  This is safe here because hatch is
      * single-threaded with no GMainLoop.
      */
@@ -678,14 +679,23 @@ lc_hatch_run(
     );
 
     /* ---- 9. Create and configure AI client ---- */
-    model = lc_config_get_ai_model(config);
-    if (model == NULL)
-        model = AI_CLAUDE_CODE_DEFAULT_MODEL;
+    model         = lc_config_get_ai_model(config);
+    provider_type = lc_config_get_ai_provider(config);
 
-    client = ai_claude_code_client_new();
-    ai_cli_client_set_model(AI_CLI_CLIENT(client), model);
-    ai_cli_client_set_session_persistence(AI_CLI_CLIENT(client), TRUE);
-    ai_claude_code_client_set_skip_permissions(client, TRUE);
+    if (provider_type != NULL && g_strcmp0(provider_type, "opencode") == 0) {
+        AiOpenCodeClient *oc = ai_opencode_client_new();
+        ai_cli_client_set_model(AI_CLI_CLIENT(oc), model);
+        ai_cli_client_set_session_persistence(AI_CLI_CLIENT(oc), TRUE);
+        client = AI_CLI_CLIENT(oc);
+    } else {
+        AiClaudeCodeClient *cc = ai_claude_code_client_new();
+        if (model == NULL)
+            model = AI_CLAUDE_CODE_DEFAULT_MODEL;
+        ai_cli_client_set_model(AI_CLI_CLIENT(cc), model);
+        ai_cli_client_set_session_persistence(AI_CLI_CLIENT(cc), TRUE);
+        ai_claude_code_client_set_skip_permissions(cc, TRUE);
+        client = AI_CLI_CLIENT(cc);
+    }
 
     /* ---- 10. Run the interactive REPL ---- */
     return run_hatch_repl(client, workspace, initial_prompt);
