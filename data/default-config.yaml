@@ -13,17 +13,47 @@ agent:
     - USER.md
   # skills_dir: "skills/"              # directory of .md skill files (relative to workspace)
 
+# ──────────────────────────────────────────────────────────
+# AI Provider
+# ──────────────────────────────────────────────────────────
+#
+# provider:  Backend to use. "claude-code" (default) or "opencode".
+# model:     Model identifier passed to the CLI backend.
+#            Common values: "opus", "sonnet", "haiku"
+#
+# Model fallback chain (optional): if the primary model fails with a
+# retryable error (rate limit, server error, timeout), subsequent
+# models are tried in order.
+# model:
+#   - "opus"
+#   - "sonnet"
+#   - "haiku"
+#
+# Multi-provider setup (optional): define named providers to use
+# with smart routing or per-room/per-cron overrides.
+# providers:
+#   - name: "claude-opus"
+#     provider: "claude-code"
+#     model: "opus"
+#   - name: "opencode-sonnet"
+#     provider: "opencode"
+#     model: "sonnet"
+# default: "claude-opus"              # default provider from the list above
+
 ai:
-  # Single model (backward compatible):
+  # provider: "claude-code"           # "claude-code" (default) or "opencode"
   model: "opus"
 
-  # Model fallback chain (optional): if the primary model fails with a
-  # retryable error (rate limit, server error, timeout), subsequent
-  # models are tried in order.
-  # model:
-  #   - "opus"
-  #   - "sonnet"
-  #   - "haiku"
+# ──────────────────────────────────────────────────────────
+# Web Search
+# ──────────────────────────────────────────────────────────
+#
+# Enables web search capability for the agent.
+# Supported providers: "brave", "bing"
+#
+# search:
+#   provider: "brave"
+#   api_key: "YOUR_API_KEY_HERE"
 
 channels:
   matrix:
@@ -42,8 +72,8 @@ channels:
     # track_messages: true           # enable in-flight message tracking for this channel
 
     # useful for DMs
-    allowed_without_mention:
-      - "!<id>:matrix.example.com"
+    # allowed_without_mention:
+    #   - "!<id>:matrix.example.com"
   local:
     enabled: true
     # track_messages: true
@@ -171,6 +201,8 @@ session:
 #     - "/path/to/custom-bootstrap.sh"
 #   pre_prompt:
 #     - "echo 'Current time:' $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+#   compaction:
+#     - "agent_memories bootstrap-slim --format markdown"
 #   # pre_receive: []
 #   # post_receive: []
 #   # post_prompt: []
@@ -185,11 +217,16 @@ session:
 #
 # If the file does not exist at fire time, the heartbeat is
 # silently skipped. If the AI responds with "HEARTBEAT_OK",
-# the response is logged but not sent to the output channel.
+# the response is suppressed (not sent to the output channel).
+#
+# Scheduling: use either interval_seconds OR schedule (not both).
+#   interval_seconds: fire every N seconds from startup
+#   schedule:         5-field cron expression (min hour dom mon dow)
 #
 # heartbeat:
 #   enabled: true
-#   interval_seconds: 1800        # default: 30 minutes
+#   interval_seconds: 1800        # every 30 minutes
+#   # schedule: "*/30 * * * *"   # alternative: cron expression
 #   file: "HEARTBEAT.md"          # relative to agent.workspace
 #   model: "sonnet"               # optional: override global model for heartbeat
 #   prompt: "Review the HEARTBEAT.md file in your workspace. Follow any instructions strictly. Do not infer or repeat old tasks from prior conversations. If nothing needs attention, reply with only: HEARTBEAT_OK"
@@ -241,44 +278,80 @@ session:
 #   - "!roomid:matrix.example.com"
 #   - "!dmroom:matrix.example.com"
 
-cron:
-  - name: "vimban-check"
-    interval_seconds: 1800
-    payload_kind: "ai_prompt"
-    prompt: "Check vimban for any assigned tickets in ready status"
-    enabled: true
-    # model: "haiku"          # optional: override global model for this job
-    # output:
-    #   channel: "matrix"
-    #   room: "!roomid:matrix.example.com"
-  - name: "email-check"
-    interval_seconds: 1800
-    payload_kind: "ai_prompt"
-    prompt: "Check email for forwarded messages from user@example.com"
-    enabled: true
-    # model: "haiku"          # optional: override global model for this job
-    # output:
-    #   channel: "matrix"
-    #   room: "!roomid:matrix.example.com"
+# ──────────────────────────────────────────────────────────
+# Cron Jobs
+# ──────────────────────────────────────────────────────────
+#
+# A list of periodic tasks. Each job runs a shell command or AI prompt.
+#
+# Fields:
+#   name              - Unique job name. Used as session key for AI prompts.
+#   interval_seconds  - Interval-based scheduling (mutually exclusive with schedule).
+#   schedule          - 5-field cron expression: "min hour dom mon dow"
+#                       Use either interval_seconds OR schedule, not both.
+#   payload_kind      - "shell_command", "ai_prompt", or "report"
+#   command           - Shell command (required for shell_command)
+#   prompt            - AI prompt text (required for ai_prompt)
+#   template          - Report template with {{placeholders}} (required for report)
+#                       Available: {{session_count}}, {{message_count}},
+#                                  {{uptime}}, {{audit_summary}}
+#   enabled           - Enable/disable this job (default: true)
+#   model             - Optional: override global model for this job
+#   output            - Optional: route results to a channel
+#     channel         - Channel ID (e.g., "matrix", "local")
+#     room            - Target room ID
+#     thread          - Target thread ID (optional)
+#
+# Cron expression syntax:
+#   *       - every value
+#   N       - exact value
+#   N-M     - range
+#   */N     - every N steps
+#   N-M/S   - range with step
+#   N,M,... - list of values
+#
+# Field order: minute  hour  day-of-month  month  day-of-week
+# Ranges:        0-59   0-23     1-31       1-12      0-6 (0=Sun)
 
-  # Report template example (payload_kind: report):
-  # Renders a template with {{placeholders}} and sends to the output channel.
-  # Available variables: {{session_count}}, {{message_count}},
-  #                      {{uptime}}, {{audit_summary}}
-  #
-  # - name: "daily-report"
-  #   interval_seconds: 86400
-  #   payload_kind: "report"
-  #   template: |
-  #     # Daily Report
-  #     **Sessions:** {{session_count}}
-  #     **Messages:** {{message_count}}
-  #     **Uptime:** {{uptime}}
-  #     ## Recent Activity
-  #     {{audit_summary}}
-  #   output:
-  #     channel: "matrix"
-  #     room: "!reports:matrix.example.com"
+# cron:
+#   - name: "health-check"
+#     interval_seconds: 3600
+#     payload_kind: "shell_command"
+#     command: "curl -s https://example.com/health | logger -t libreclaw"
+#     enabled: true
+#
+#   - name: "ticket-check"
+#     interval_seconds: 1800
+#     payload_kind: "ai_prompt"
+#     prompt: "Check for any new tickets assigned to me"
+#     enabled: true
+#     # model: "haiku"
+#     output:
+#       channel: "matrix"
+#       room: "!roomid:matrix.example.com"
+#
+#   - name: "morning-briefing"
+#     schedule: "0 9 * * 1-5"           # 9:00 AM weekdays
+#     payload_kind: "ai_prompt"
+#     prompt: "Check email and calendar for the day"
+#     enabled: true
+#     output:
+#       channel: "matrix"
+#       room: "!roomid:matrix.example.com"
+#
+#   - name: "daily-report"
+#     schedule: "0 18 * * *"            # 6:00 PM every day
+#     payload_kind: "report"
+#     template: |
+#       # Daily Report
+#       **Sessions:** {{session_count}}
+#       **Messages:** {{message_count}}
+#       **Uptime:** {{uptime}}
+#       ## Recent Activity
+#       {{audit_summary}}
+#     output:
+#       channel: "matrix"
+#       room: "!reports:matrix.example.com"
 
 # ──────────────────────────────────────────────────────────
 # Dashboard

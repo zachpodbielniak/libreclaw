@@ -169,7 +169,19 @@ binary: $(BIN_TARGET)
 
 CLI_SOURCES = clients/cli/main.c clients/cli/lc-hatch.c clients/cli/lc-audit.c
 
-$(BIN_TARGET): $(CLI_SOURCES) $(LIB_STATIC) | $(OUTDIR)
+# Embed data/default-config.yaml into a generated C header at build time.
+# The awk script escapes backslashes and double-quotes, then wraps each line
+# in a C string literal so main.c can #include it directly.
+DEFAULT_CONFIG_SRC = data/default-config.yaml
+DEFAULT_CONFIG_H   = $(OUTDIR)/lc-default-config.h
+
+$(DEFAULT_CONFIG_H): $(DEFAULT_CONFIG_SRC) | $(OUTDIR)
+	@echo "Generating $(notdir $@) from $(DEFAULT_CONFIG_SRC)..."
+	@printf 'static const gchar default_config_yaml[] =\n' > $@
+	@awk '{ gsub(/\\/, "\\\\"); gsub(/"/, "\\\""); printf "    \"%s\\n\"\n", $$0 }' $< >> $@
+	@printf '    ;\n' >> $@
+
+$(BIN_TARGET): $(CLI_SOURCES) $(LIB_STATIC) $(DEFAULT_CONFIG_H) | $(OUTDIR)
 	@echo "Building CLI binary..."
 	$(CC) $(CFLAGS) $(CFLAGS_VERSION) -I$(SRCDIR) $(CLI_SOURCES) -o $@ $(LIB_STATIC) $(LDFLAGS)
 
