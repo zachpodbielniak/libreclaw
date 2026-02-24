@@ -7,7 +7,7 @@
 PROJECT_NAME = libreclaw
 VERSION_MAJOR = 0
 VERSION_MINOR = 10
-VERSION_MICRO = 1
+VERSION_MICRO = 2
 VERSION = $(VERSION_MAJOR).$(VERSION_MINOR).$(VERSION_MICRO)
 
 # Installation paths
@@ -23,7 +23,7 @@ WARNINGS = -Wall -Wextra -Wno-unused-parameter -Wformat=2 -Wshadow
 CFLAGS_BASE = $(CSTD) $(WARNINGS) -fPIC
 
 # pkg-config dependencies
-PKG_DEPS = glib-2.0 gobject-2.0 gio-2.0 gio-unix-2.0 gmodule-2.0 libsoup-3.0 json-glib-1.0 libcmark sqlite3 libcurl
+PKG_DEPS = glib-2.0 gobject-2.0 gio-2.0 gio-unix-2.0 gmodule-2.0 libsoup-3.0 json-glib-1.0 libcmark sqlite3 libetpan
 
 # Get flags from pkg-config
 PKG_CFLAGS := $(shell pkg-config --cflags $(PKG_DEPS))

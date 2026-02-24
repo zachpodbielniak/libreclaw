@@ -29,8 +29,8 @@ G_DECLARE_FINAL_TYPE(LcEmailChannel, lc_email_channel, LC, EMAIL_CHANNEL, GObjec
  * @from_address: the email address to send from (e.g. "bot@example.com")
  *
  * Creates a new #LcEmailChannel that implements the #LcChannel interface.
- * The channel uses libcurl to communicate with IMAP for receiving emails
- * and SMTP for sending AI responses.
+ * The channel uses libetpan for both IMAP (receiving emails) and
+ * SMTP (sending AI responses).
  *
  * Returns: (transfer full): a new #LcEmailChannel
  */

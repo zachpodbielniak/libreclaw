@@ -9,8 +9,8 @@
 
 #include "libreclaw.h"
 
-#include <curl/curl.h>
 #include <json-glib/json-glib.h>
+#include <libetpan/libetpan.h>
 #include <string.h>
 
 #define DEFAULT_POLL_INTERVAL 30
@@ -54,7 +54,6 @@ struct _LcEmailChannel
 
     /* Runtime state */
     LcChannelState state;
-    CURL *curl;
     GCancellable *cancellable;
     guint poll_timer_id;
 
@@ -185,6 +184,54 @@ check_sender_allowed(
 }
 
 /**
+ * find_header_value:
+ * @headers: the raw header block text
+ * @name: the header name to find (e.g. "From")
+ *
+ * Finds the value of a header by matching only at the start of a line.
+ * This avoids false matches inside DKIM-Signature h= fields and similar.
+ *
+ * Returns: pointer into @headers at the start of the value (after the colon+space),
+ *          or %NULL if not found. Does NOT allocate memory.
+ */
+static const gchar *
+find_header_value(const gchar *headers, const gchar *name)
+{
+    gchar *prefix;
+    const gchar *p;
+
+    if (headers == NULL || name == NULL)
+        return NULL;
+
+    /* Check if it starts the very first line */
+    prefix = g_strdup_printf("%s:", name);
+    if (g_ascii_strncasecmp(headers, prefix, strlen(prefix)) == 0) {
+        g_free(prefix);
+        p = headers + strlen(name) + 1;
+        while (*p == ' ' || *p == '\t')
+            p++;
+        return p;
+    }
+
+    /* Search for \n<name>: */
+    {
+        gchar *nl_prefix = g_strdup_printf("\n%s:", name);
+        p = strcasestr(headers, nl_prefix);
+        g_free(nl_prefix);
+        g_free(prefix);
+        if (p != NULL) {
+            p++;  /* skip the \n */
+            p += strlen(name) + 1;  /* skip name and colon */
+            while (*p == ' ' || *p == '\t')
+                p++;
+            return p;
+        }
+    }
+
+    return NULL;
+}
+
+/**
  * extract_email_address:
  * @header: the From header value
  *
@@ -296,13 +343,13 @@ convert_html_to_text(
                                 NULL);
 
         if (proc == NULL || error != NULL) {
-            g_warning("Email: Failed to start HTML converter: %s",
+            g_info("Email: Failed to start HTML converter: %s",
                       error ? error->message : "unknown error");
             return convert_html_to_text(self, html);  /* Recursive fallback */
         }
 
         if (!g_subprocess_communicate_utf8(proc, html, NULL, &stdout_data, NULL, &error)) {
-            g_warning("Email: HTML conversion failed: %s",
+            g_info("Email: HTML conversion failed: %s",
                       error ? error->message : "unknown error");
             return convert_html_to_text(self, html);  /* Recursive fallback */
         }
@@ -346,13 +393,13 @@ parse_email_body(
     /* Get From header */
     from_header = g_hash_table_lookup(headers, "from");
     if (from_header == NULL) {
-        g_warning("Email: No From header found");
+        g_info("Email: No From header found");
         return FALSE;
     }
 
     sender = extract_email_address(from_header);
     if (sender == NULL) {
-        g_warning("Email: Could not extract sender from header");
+        g_info("Email: Could not extract sender from header");
         return FALSE;
     }
 
@@ -398,125 +445,397 @@ parse_email_body(
 }
 
 /* ========================================================================= */
-/* IMAP Implementation                                                      */
+/* IMAP Implementation (libetpan)                                           */
 /* ========================================================================= */
+
+/**
+ * imap_connect:
+ * @self: the email channel
+ * @error: return location for a #GError
+ *
+ * Creates a libetpan IMAP session and connects to the server.
+ * Uses SSL for port 993, STARTTLS for port 143.
+ *
+ * Returns: (transfer full): new mailimap session, or %NULL on error
+ */
+static mailimap *
+imap_connect(LcEmailChannel *self, GError **error)
+{
+    mailimap *imap;
+    int r;
+
+    imap = mailimap_new(0, NULL);
+    if (imap == NULL) {
+        g_set_error(error, LC_ERROR, LC_ERROR_CHANNEL_CONNECTION,
+                    "Failed to create IMAP session");
+        return NULL;
+    }
+
+    /* Connect: SSL for 993, plain+STARTTLS for 143 */
+    if (self->imap_port == 993) {
+        r = mailimap_ssl_connect(imap, self->imap_host,
+                                 (uint16_t)self->imap_port);
+    } else {
+        r = mailimap_socket_connect(imap, self->imap_host,
+                                    (uint16_t)self->imap_port);
+        /* Accept both authenticated (1) and non-authenticated (2) as success */
+        if ((r == MAILIMAP_NO_ERROR ||
+             r == MAILIMAP_NO_ERROR_NON_AUTHENTICATED) &&
+            self->imap_port == 143) {
+            r = mailimap_socket_starttls(imap);
+            if (r != MAILIMAP_NO_ERROR &&
+                r != MAILIMAP_NO_ERROR_NON_AUTHENTICATED)
+                g_info("Email: STARTTLS failed (code %d), continuing unencrypted", r);
+        }
+    }
+
+    /* Accept 0 (success) or 2 (success, non-authenticated) as valid connection states */
+    if (r != MAILIMAP_NO_ERROR &&
+        r != MAILIMAP_NO_ERROR_NON_AUTHENTICATED) {
+        g_set_error(error, LC_ERROR, LC_ERROR_CHANNEL_CONNECTION,
+                    "IMAP connect to %s:%u failed (code %d)",
+                    self->imap_host, self->imap_port, r);
+        mailimap_free(imap);
+        return NULL;
+    }
+
+    /* Login */
+    r = mailimap_login(imap, self->imap_username, self->imap_password);
+    if (r != MAILIMAP_NO_ERROR) {
+        g_set_error(error, LC_ERROR, LC_ERROR_CHANNEL_CONNECTION,
+                    "IMAP login failed for %s (code %d)",
+                    self->imap_username, r);
+        mailimap_free(imap);
+        return NULL;
+    }
+
+    return imap;
+}
+
+/**
+ * imap_disconnect:
+ * @imap: the mailimap session to close
+ *
+ * Logs out and frees the IMAP session.
+ */
+static void
+imap_disconnect(mailimap *imap)
+{
+    if (imap == NULL)
+        return;
+    mailimap_logout(imap);
+    mailimap_free(imap);
+}
 
 /**
  * fetch_new_emails:
  * @self: the email channel
  *
- * Checks each configured folder for new emails and emits message-received
- * signals for any new messages.
+ * Connects via libetpan, checks each configured folder for new emails
+ * using UID SEARCH, fetches headers for new messages, and emits
+ * "message-received" signals.
  */
 static void
 fetch_new_emails(LcEmailChannel *self)
 {
-    CURL *curl = NULL;
-    CURLcode res;
-    struct curl_slist *headers = NULL;
-    g_autofree gchar *username = NULL;
-    g_autofree gchar *password = NULL;
+    mailimap *imap = NULL;
     g_autoptr(GError) error = NULL;
     guint i;
 
-    if (self->imap_host == NULL || self->imap_username == NULL) {
-        g_debug("Email: IMAP not configured, skipping fetch");
+    g_info("Email: fetch_new_emails() called");
+
+    if (self->imap_host == NULL) {
+        g_info("Email: IMAP not configured (imap_host is NULL), skipping fetch");
         return;
     }
 
+    g_info("Email: imap_host=%s, imap_port=%u", self->imap_host, self->imap_port);
+
     /* Load credentials if not already loaded */
     if (self->imap_username == NULL && self->imap_credentials_file != NULL) {
+        g_info("Email: Loading IMAP credentials from %s", self->imap_credentials_file);
         if (!read_credentials_file(self->imap_credentials_file,
                                    &self->imap_username,
                                    &self->imap_password,
                                    &error)) {
-            g_warning("Email: Failed to load IMAP credentials: %s", error->message);
+            g_info("Email: Failed to load IMAP credentials: %s", error->message);
             return;
         }
+        g_info("Email: Credentials loaded for user %s", self->imap_username);
     }
 
-    curl = curl_easy_init();
-    if (curl == NULL) {
-        g_warning("Email: Failed to initialize curl");
+    if (self->imap_username == NULL) {
+        g_info("Email: IMAP credentials not available (username is NULL, creds_file=%s), skipping fetch",
+                  self->imap_credentials_file ? self->imap_credentials_file : "(null)");
         return;
     }
 
-    /* Build IMAP URL */
-    {
-        g_autofree gchar *url = g_strdup_printf("imap%s://%s:%u/",
-                                                self->imap_port == 993 ? "s" : "",
-                                                self->imap_host,
-                                                self->imap_port);
-        curl_easy_setopt(curl, CURLOPT_URL, url);
+    /* Connect to IMAP server */
+    g_info("Email: Connecting to %s:%u as %s...", self->imap_host, self->imap_port, self->imap_username);
+    imap = imap_connect(self, &error);
+    if (imap == NULL) {
+        g_info("Email: Connection failed: %s", error->message);
+        return;
     }
 
-    /* Authentication */
-    {
-        g_autofree gchar *userpwd = g_strdup_printf("%s:%s",
-                                                    self->imap_username,
-                                                    self->imap_password);
-        curl_easy_setopt(curl, CURLOPT_USERPWD, userpwd);
-    }
+    g_info("Email: Connected to %s:%u successfully", self->imap_host, self->imap_port);
 
-    /* Enable SSL/TLS if using port 993 */
-    if (self->imap_port == 993) {
-        curl_easy_setopt(curl, CURLOPT_USE_SSL, (long)CURLUSESSL_ALL);
-    }
-
-    curl_easy_setopt(curl, CURLOPT_VERBOSE, 0L);
+    /* If no folders configured, default to INBOX */
+    gchar *default_folders[] = { "INBOX", NULL };
+    gchar **folders_to_check = self->folders != NULL ? self->folders : default_folders;
+    g_info("Email: folders configured=%s, checking %s",
+              self->folders != NULL ? "yes" : "no (using default INBOX)",
+              folders_to_check[0]);
 
     /* For each folder, check for new messages */
-    for (i = 0; self->folders != NULL && self->folders[i] != NULL; i++) {
-        const gchar *folder = self->folders[i];
-        g_autofree gchar *select_cmd = NULL;
-        g_autofree gchar *fetch_cmd = NULL;
-        g_autoptr(GString) response = g_string_new("");
-        gchar *response_str = NULL;
+    for (i = 0; folders_to_check != NULL && folders_to_check[i] != NULL; i++) {
+        const gchar *folder = folders_to_check[i];
+        const gchar *last_uid_str;
+        guint32 last_uid;
+        struct mailimap_search_key *search_key;
+        clist *search_result = NULL;
+        clistiter *cur;
+        int r;
 
         /* SELECT folder */
-        select_cmd = g_strdup_printf("SELECT %s", folder);
-        headers = curl_slist_append(headers, select_cmd);
-        curl_easy_setopt(curl, CURLOPT_CUSTOMREQUEST, select_cmd);
-        curl_easy_setopt(curl, CURLOPT_WRITEDATA, response);
-        curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, NULL);
-
-        res = curl_easy_perform(curl);
-        if (res != CURLE_OK) {
-            g_warning("Email: IMAP SELECT failed for folder %s: %s",
-                      folder, curl_easy_strerror(res));
+        g_info("Email: Selecting folder '%s'...", folder);
+        r = mailimap_select(imap, folder);
+        if (r != MAILIMAP_NO_ERROR) {
+            g_info("Email: SELECT '%s' failed (code %d)", folder, r);
             continue;
         }
 
-        response_str = g_string_free(response, FALSE);
-        g_string_append(response, response_str);
+        g_info("Email: Selected folder '%s' OK, searching for messages...", folder);
 
-        /* TODO: Parse SELECT response to get message count and UIDs */
-        /* TODO: Compare with last seen UIDs */
-        /* TODO: Fetch new messages */
-        /* TODO: Emit message-received signals */
+        /* Get last seen UID for this folder (0 = first run) */
+        last_uid_str = g_hash_table_lookup(self->folder_last_uid, folder);
+        last_uid = last_uid_str != NULL
+            ? (guint32)g_ascii_strtoull(last_uid_str, NULL, 10) : 0;
+        g_info("Email: last_uid for '%s' = %u (first_run=%s)",
+                  folder, last_uid, last_uid == 0 ? "yes" : "no");
 
-        g_free(response_str);
+        /* Build search key: UID range or UNSEEN for first run */
+        if (last_uid > 0) {
+            struct mailimap_set *uid_set;
+            struct mailimap_set_item *item;
+
+            item = mailimap_set_item_new(last_uid + 1, 0);  /* 0 = * */
+            uid_set = mailimap_set_new(clist_new());
+            clist_append(uid_set->set_list, item);
+            search_key = mailimap_search_key_new(MAILIMAP_SEARCH_KEY_UID,
+                NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
+                NULL, NULL, NULL, NULL, NULL, 0, NULL, NULL, NULL,
+                NULL, NULL, NULL, 0, uid_set, NULL, NULL);
+        } else {
+            /* Use UNSEEN instead of RECENT - RECENT is unreliable when
+             * other clients (web, phone) access the mailbox */
+            search_key = mailimap_search_key_new(MAILIMAP_SEARCH_KEY_UNSEEN,
+                NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
+                NULL, NULL, NULL, NULL, NULL, 0, NULL, NULL, NULL,
+                NULL, NULL, NULL, 0, NULL, NULL, NULL);
+        }
+
+        /* UID SEARCH */
+        g_info("Email: Running UID SEARCH on '%s' (search_type=%s)...",
+                  folder, last_uid > 0 ? "UID range" : "UNSEEN");
+        r = mailimap_uid_search(imap, NULL, search_key, &search_result);
+        if (r != MAILIMAP_NO_ERROR) {
+            g_info("Email: UID SEARCH failed for '%s' (code %d)", folder, r);
+            continue;
+        }
+
+        if (search_result == NULL || clist_count(search_result) == 0) {
+            g_info("Email: No new messages in '%s' (search returned empty)", folder);
+            if (search_result != NULL)
+                mailimap_search_result_free(search_result);
+            continue;
+        }
+
+        g_info("Email: Found %u new message(s) in '%s'",
+                  clist_count(search_result), folder);
+
+        /* For each UID, fetch RFC822.HEADER via UID FETCH */
+        for (cur = clist_begin(search_result); cur != NULL;
+             cur = clist_next(cur)) {
+            uint32_t uid = *(uint32_t *)clist_content(cur);
+            char *header_text = NULL;
+            g_autofree gchar *from = NULL;
+            g_autofree gchar *subject = NULL;
+            g_autofree gchar *body = NULL;
+            g_autofree gchar *uid_str = NULL;
+
+            g_info("Email: Processing UID %u (last_uid=%u)", uid, last_uid);
+
+            if (uid <= last_uid) {
+                g_info("Email: Skipping UID %u (already seen)", uid);
+                continue;  /* Already seen (UID SEARCH N:* includes N) */
+            }
+
+            /* UID FETCH for RFC822.HEADER (must use uid_fetch, not the
+             * helper mailimap_fetch_rfc822_header which uses seq numbers) */
+            {
+                struct mailimap_set *fetch_set = mailimap_set_new_single(uid);
+                struct mailimap_fetch_att *fetch_att =
+                    mailimap_fetch_att_new(MAILIMAP_FETCH_ATT_RFC822_HEADER,
+                                          NULL, 0, 0, NULL);
+                struct mailimap_fetch_type *fetch_type =
+                    mailimap_fetch_type_new(MAILIMAP_FETCH_TYPE_FETCH_ATT,
+                                           fetch_att, NULL);
+                clist *fetch_result = NULL;
+                int att_count = 0;
+
+                g_info("Email: UID FETCH RFC822.HEADER for UID %u...", uid);
+                r = mailimap_uid_fetch(imap, fetch_set, fetch_type,
+                                       &fetch_result);
+                mailimap_fetch_type_free(fetch_type);
+                mailimap_set_free(fetch_set);
+
+                if (r != MAILIMAP_NO_ERROR || fetch_result == NULL) {
+                    g_info("Email: UID FETCH failed for UID %u (code %d, result=%s)",
+                              uid, r, fetch_result == NULL ? "null" : "non-null");
+                    if (fetch_result != NULL)
+                        mailimap_fetch_list_free(fetch_result);
+                    continue;
+                }
+
+                g_info("Email: UID FETCH OK, parsing %d msg_att items",
+                          clist_count(fetch_result));
+
+                /* Extract header text from fetch result */
+                clistiter *fit;
+                for (fit = clist_begin(fetch_result); fit != NULL;
+                     fit = clist_next(fit)) {
+                    struct mailimap_msg_att *msg_att = clist_content(fit);
+                    clistiter *ait;
+                    att_count += clist_count(msg_att->att_list);
+                    for (ait = clist_begin(msg_att->att_list); ait != NULL;
+                         ait = clist_next(ait)) {
+                        struct mailimap_msg_att_item *item = clist_content(ait);
+                        g_info("Email: msg_att_item type=%d (static=%d att_type=%d)",
+                                  item->att_type,
+                                  MAILIMAP_MSG_ATT_ITEM_STATIC,
+                                  item->att_type == MAILIMAP_MSG_ATT_ITEM_STATIC
+                                      ? item->att_data.att_static->att_type : -1);
+                        if (item->att_type == MAILIMAP_MSG_ATT_ITEM_STATIC &&
+                            item->att_data.att_static->att_type ==
+                                MAILIMAP_MSG_ATT_RFC822_HEADER) {
+                            header_text = g_strdup(
+                                item->att_data.att_static->att_data
+                                    .att_rfc822_header.att_content);
+                            g_info("Email: Got header_text (%zu bytes)",
+                                      header_text ? strlen(header_text) : 0);
+                            break;
+                        }
+                    }
+                    if (header_text != NULL)
+                        break;
+                }
+                g_info("Email: Parsed %d att items, header_text=%s",
+                          att_count, header_text != NULL ? "found" : "NOT FOUND");
+                mailimap_fetch_list_free(fetch_result);
+            }
+
+            if (header_text == NULL) {
+                g_info("Email: No RFC822.HEADER in fetch result for UID %u", uid);
+                continue;
+            }
+
+            /* Parse From header — use line-start search to avoid matching
+             * "From:" inside DKIM-Signature h= fields */
+            {
+                const gchar *val = find_header_value(header_text, "From");
+                if (val != NULL) {
+                    const gchar *hdr_end = strchr(val, '\n');
+                    gchar *hdr_line = hdr_end != NULL
+                        ? g_strndup(val, hdr_end - val)
+                        : g_strdup(val);
+                    g_strstrip(hdr_line);
+                    g_info("Email: Raw From line: '%s'", hdr_line);
+                    from = extract_email_address(hdr_line);
+                    g_free(hdr_line);
+                }
+            }
+
+            g_info("Email: Extracted from='%s'", from ? from : "(null)");
+
+            if (from == NULL)
+                from = g_strdup("unknown@example.com");
+
+            if (!check_sender_allowed(self, from)) {
+                g_info("Email: Sender '%s' not in allowlist, skipping UID %u",
+                          from, uid);
+                g_free(header_text);
+                continue;
+            }
+
+            g_info("Email: Sender '%s' allowed, processing message UID %u", from, uid);
+
+            /* Parse Subject header — same line-start search to be safe */
+            {
+                const gchar *val = find_header_value(header_text, "Subject");
+                if (val != NULL) {
+                    const gchar *hdr_end = strchr(val, '\n');
+                    subject = hdr_end != NULL
+                        ? g_strndup(val, hdr_end - val)
+                        : g_strdup(val);
+                    g_strstrip(subject);
+                }
+            }
+
+            if (subject == NULL)
+                subject = g_strdup("(no subject)");
+
+            g_free(header_text);
+
+            /* Build message body and emit signal */
+            body = g_strdup_printf(
+                "Email from %s: %s\n\n"
+                "(Use 'email info' to see full message)",
+                from, subject);
+
+            {
+                g_autoptr(LcInboundMessage) msg = lc_inbound_message_new(
+                    "email",    /* channel_id */
+                    from,       /* sender_id */
+                    from,       /* sender_name */
+                    folder,     /* room_id */
+                    NULL,       /* thread_id */
+                    body,       /* body */
+                    0           /* timestamp - use current */
+                );
+
+                g_signal_emit_by_name(LC_CHANNEL(self), "message-received", msg);
+            }
+
+            /* Update last seen UID */
+            uid_str = g_strdup_printf("%u", uid);
+            g_hash_table_insert(self->folder_last_uid,
+                                g_strdup(folder), g_strdup(uid_str));
+            g_info("Email: Emitted message-received for '%s' in '%s' (UID %u)",
+                      from, folder, uid);
+        }
+
+        mailimap_search_result_free(search_result);
     }
 
-    if (headers)
-        curl_slist_free_all(headers);
-    curl_easy_cleanup(curl);
+    imap_disconnect(imap);
 }
 
 /**
- * imap_idle_loop:
- * @self: the email channel
+ * email_poll_callback:
+ * @user_data: the LcEmailChannel pointer
  *
- * Enters IDLE mode for the first configured folder.
- * Note: This is a simplified implementation - full IDLE would need
- * curl_multi and async handling.
+ * Timer callback for periodic email polling. Calls fetch_new_emails and
+ * returns TRUE to reschedule.
+ *
+ * Returns: %TRUE to reschedule, %FALSE to stop
  */
-static __attribute__((unused)) void
-imap_idle_loop(LcEmailChannel *self)
+static gboolean
+email_poll_callback(gpointer user_data)
 {
-    /* TODO: Implement full IDLE with curl_multi */
-    /* For now, fall back to polling */
-    start_poll(self);
+    LcEmailChannel *self = user_data;
+    fetch_new_emails(self);
+    return TRUE;  /* Reschedule */
 }
 
 /**
@@ -528,14 +847,19 @@ imap_idle_loop(LcEmailChannel *self)
 static void
 start_poll(LcEmailChannel *self)
 {
-    if (self->poll_timer_id > 0)
+    if (self->poll_timer_id > 0) {
+        g_info("Email: start_poll() called but timer already running (id=%u)", self->poll_timer_id);
         return;
+    }
 
+    g_info("Email: Starting poll timer (interval=%u seconds)",
+              self->poll_interval > 0 ? self->poll_interval : DEFAULT_POLL_INTERVAL);
     self->poll_timer_id = g_timeout_add_seconds(
         self->poll_interval > 0 ? self->poll_interval : DEFAULT_POLL_INTERVAL,
-        (GSourceFunc)(void*)fetch_new_emails, self);
+        email_poll_callback, self);
 
     /* Fetch immediately */
+    g_info("Email: Performing initial fetch...");
     fetch_new_emails(self);
 }
 
@@ -580,12 +904,12 @@ send_email_smtp(
     const gchar    *html_body,
     GError       **error
 ){
-    CURL *curl = NULL;
-    CURLcode res;
-    struct curl_slist *headers = NULL;
-    g_autofree gchar *username = NULL;
-    g_autofree gchar *password = NULL;
+    mailsmtp *smtp = NULL;
+    int r;
     g_autoptr(GError) local_error = NULL;
+    g_autofree gchar *message = NULL;
+    clist *rcpt_list = NULL;
+    gboolean ret = FALSE;
 
     if (self->smtp_host == NULL || self->smtp_username == NULL) {
         g_set_error(error, LC_ERROR, LC_ERROR_CHANNEL_SEND,
@@ -605,96 +929,128 @@ send_email_smtp(
         }
     }
 
-    curl = curl_easy_init();
-    if (curl == NULL) {
-        g_set_error(error, LC_ERROR, LC_ERROR_CHANNEL_SEND,
-                    "Failed to initialize curl");
-        return FALSE;
-    }
-
-    /* Build SMTP URL */
-    {
-        g_autofree gchar *url = g_strdup_printf("smtp%s://%s:%u/",
-                                                self->smtp_port == 465 ? "s" : "",
-                                                self->smtp_host,
-                                                self->smtp_port);
-        curl_easy_setopt(curl, CURLOPT_URL, url);
-    }
-
-    /* Authentication */
-    {
-        g_autofree gchar *userpwd = g_strdup_printf("%s:%s",
-                                                    self->smtp_username,
-                                                    self->smtp_password);
-        curl_easy_setopt(curl, CURLOPT_USERPWD, userpwd);
-    }
-
-    /* Enable SSL/TLS */
-    if (self->smtp_port == 465) {
-        curl_easy_setopt(curl, CURLOPT_USE_SSL, (long)CURLUSESSL_ALL);
-    } else if (self->smtp_port == 587) {
-        /* Use STARTTLS */
-        curl_easy_setopt(curl, CURLOPT_USE_SSL, (long)CURLUSESSL_TRY);
-    }
-
-    /* MAIL FROM */
-    {
-        g_autofree gchar *from = g_strdup_printf("<%s>", self->from_address);
-        headers = curl_slist_append(headers, g_strdup_printf("MAIL FROM:%s", from));
-    }
-
-    /* RCPT TO */
-    headers = curl_slist_append(headers, g_strdup_printf("RCPT TO:<%s>", to));
-
-    /* Custom headers */
-    headers = curl_slist_append(headers, "MIME-Version: 1.0");
-    headers = curl_slist_append(headers, g_strdup_printf("From: %s <%s>",
-                                                          self->from_address,
-                                                          self->from_address));
-    headers = curl_slist_append(headers, g_strdup_printf("To: %s", to));
-    headers = curl_slist_append(headers, g_strdup_printf("Subject: %s", subject));
-
+    /* Build RFC822 message */
     if (html_body != NULL) {
-        /* multipart/alternative */
-        headers = curl_slist_append(headers,
-                                    "Content-Type: multipart/alternative; boundary=boundary");
-        headers = curl_slist_append(headers, "--boundary");
-        headers = curl_slist_append(headers, "Content-Type: text/plain; charset=UTF-8");
-        headers = curl_slist_append(headers, "");
-        headers = curl_slist_append(headers, body);
-        headers = curl_slist_append(headers, "--boundary");
-        headers = curl_slist_append(headers, "Content-Type: text/html; charset=UTF-8");
-        headers = curl_slist_append(headers, "");
-        headers = curl_slist_append(headers, html_body);
-        headers = curl_slist_append(headers, "--boundary--");
+        message = g_strdup_printf(
+            "From: %s\r\n"
+            "To: %s\r\n"
+            "Subject: %s\r\n"
+            "MIME-Version: 1.0\r\n"
+            "Content-Type: multipart/alternative; boundary=\"lc-boundary\"\r\n"
+            "\r\n"
+            "--lc-boundary\r\n"
+            "Content-Type: text/plain; charset=UTF-8\r\n"
+            "\r\n"
+            "%s\r\n"
+            "--lc-boundary\r\n"
+            "Content-Type: text/html; charset=UTF-8\r\n"
+            "\r\n"
+            "%s\r\n"
+            "--lc-boundary--\r\n",
+            self->from_address, to, subject, body, html_body);
     } else {
-        headers = curl_slist_append(headers, "Content-Type: text/plain; charset=UTF-8");
-        headers = curl_slist_append(headers, "");
-        headers = curl_slist_append(headers, body);
+        message = g_strdup_printf(
+            "From: %s\r\n"
+            "To: %s\r\n"
+            "Subject: %s\r\n"
+            "MIME-Version: 1.0\r\n"
+            "Content-Type: text/plain; charset=UTF-8\r\n"
+            "\r\n"
+            "%s\r\n",
+            self->from_address, to, subject, body);
     }
 
-    curl_easy_setopt(curl, CURLOPT_MAIL_RCPT, headers);
-    curl_easy_setopt(curl, CURLOPT_VERBOSE, 0L);
+    g_warning("Email SMTP: connecting to %s:%u", self->smtp_host, self->smtp_port);
 
-    res = curl_easy_perform(curl);
-
-    if (headers) {
-        struct curl_slist *h = headers;
-        while (h) {
-            g_free(h->data);
-            h = h->next;
-        }
-        curl_slist_free_all(headers);
-    }
-    curl_easy_cleanup(curl);
-
-    if (res != CURLE_OK) {
+    smtp = mailsmtp_new(0, NULL);
+    if (smtp == NULL) {
         g_set_error(error, LC_ERROR, LC_ERROR_CHANNEL_SEND,
-                    "SMTP send failed: %s", curl_easy_strerror(res));
+                    "Failed to create SMTP session");
         return FALSE;
     }
 
-    return TRUE;
+    mailsmtp_set_timeout(smtp, 30);
+
+    /* Connect — SSL for port 465, plain for others (STARTTLS after) */
+    if (self->smtp_port == 465) {
+        r = mailsmtp_ssl_connect(smtp, self->smtp_host, self->smtp_port);
+    } else {
+        r = mailsmtp_socket_connect(smtp, self->smtp_host, self->smtp_port);
+    }
+    if (r != MAILSMTP_NO_ERROR) {
+        g_set_error(error, LC_ERROR, LC_ERROR_CHANNEL_SEND,
+                    "SMTP connect failed: %s (code %d)",
+                    mailsmtp_strerror(r), r);
+        goto out;
+    }
+
+    /* EHLO */
+    r = mailesmtp_ehlo(smtp);
+    if (r != MAILSMTP_NO_ERROR) {
+        /* Fall back to HELO */
+        r = mailsmtp_helo(smtp);
+    }
+    if (r != MAILSMTP_NO_ERROR) {
+        g_set_error(error, LC_ERROR, LC_ERROR_CHANNEL_SEND,
+                    "SMTP EHLO failed: %s (code %d)",
+                    mailsmtp_strerror(r), r);
+        goto out;
+    }
+
+    /* STARTTLS for port 587 */
+    if (self->smtp_port == 587) {
+        r = mailsmtp_socket_starttls(smtp);
+        if (r != MAILSMTP_NO_ERROR) {
+            g_set_error(error, LC_ERROR, LC_ERROR_CHANNEL_SEND,
+                        "SMTP STARTTLS failed: %s (code %d)",
+                        mailsmtp_strerror(r), r);
+            goto out;
+        }
+        /* Re-EHLO after STARTTLS */
+        r = mailesmtp_ehlo(smtp);
+        if (r != MAILSMTP_NO_ERROR) {
+            g_set_error(error, LC_ERROR, LC_ERROR_CHANNEL_SEND,
+                        "SMTP EHLO after STARTTLS failed: %s (code %d)",
+                        mailsmtp_strerror(r), r);
+            goto out;
+        }
+    }
+
+    /* Authenticate */
+    g_warning("Email SMTP: authenticating as %s", self->smtp_username);
+    r = mailsmtp_auth(smtp, self->smtp_username, self->smtp_password);
+    if (r != MAILSMTP_NO_ERROR) {
+        g_set_error(error, LC_ERROR, LC_ERROR_CHANNEL_SEND,
+                    "SMTP auth failed: %s (code %d)",
+                    mailsmtp_strerror(r), r);
+        goto out;
+    }
+
+    /* Build recipient list and send */
+    rcpt_list = smtp_address_list_new();
+    smtp_address_list_add(rcpt_list, (char *)to);
+
+    g_warning("Email SMTP: sending %zu bytes to %s", strlen(message), to);
+    r = mailsmtp_send(smtp, self->from_address, rcpt_list, message,
+                      strlen(message));
+    if (r != MAILSMTP_NO_ERROR) {
+        g_set_error(error, LC_ERROR, LC_ERROR_CHANNEL_SEND,
+                    "SMTP send failed: %s (code %d)",
+                    mailsmtp_strerror(r), r);
+        goto out;
+    }
+
+    g_warning("Email SMTP: send succeeded");
+    ret = TRUE;
+
+out:
+    if (rcpt_list != NULL)
+        smtp_address_list_free(rcpt_list);
+    if (smtp != NULL) {
+        mailsmtp_quit(smtp);
+        mailsmtp_free(smtp);
+    }
+    return ret;
 }
 
 /* ========================================================================= */
@@ -740,7 +1096,7 @@ lc_email_channel_connect_async(
                                    &email->imap_username,
                                    &email->imap_password,
                                    &error)) {
-            g_task_return_error(task, error);
+            g_task_return_error(task, g_steal_pointer(&error));
             g_object_unref(task);
             return;
         }
@@ -752,7 +1108,7 @@ lc_email_channel_connect_async(
                                    &email->smtp_username,
                                    &email->smtp_password,
                                    &error)) {
-            g_task_return_error(task, error);
+            g_task_return_error(task, g_steal_pointer(&error));
             g_object_unref(task);
             return;
         }
@@ -760,11 +1116,14 @@ lc_email_channel_connect_async(
 
     /* Check allowed_senders is configured */
     if (email->allowed_senders == NULL || email->allowed_senders[0] == NULL) {
+        g_info("Email: connect_async FAILED - allowed_senders not configured");
         g_task_return_new_error(task, LC_ERROR, LC_ERROR_CONFIG_INVALID,
                                 "Email channel requires allowed_senders to be configured");
         g_object_unref(task);
         return;
     }
+
+    g_info("Email: connect_async - allowed_senders OK, starting poll...");
 
     /* Start polling for emails */
     email->state = LC_CHANNEL_STATE_CONNECTED;
@@ -827,7 +1186,7 @@ lc_email_channel_send_message_async(
     LcEmailChannel *email = LC_EMAIL_CHANNEL(self);
     GTask *task;
     const gchar *to;
-    const gchar *subject;
+    g_autofree gchar *subject = NULL;
     const gchar *body;
     const gchar *html_body;
     g_autoptr(GError) error = NULL;
@@ -836,7 +1195,9 @@ lc_email_channel_send_message_async(
     g_task_set_source_tag(task, lc_email_channel_send_message_async);
 
     /* Determine recipient based on reply mode */
+    g_info("Email: send_message_async called, reply_mode=%d", email->reply_mode);
     if (email->reply_mode == LC_EMAIL_REPLY_OFF) {
+        g_info("Email: reply mode is OFF, cannot send");
         g_task_return_new_error(task, LC_ERROR, LC_ERROR_CHANNEL_SEND,
                                 "Email reply mode is off");
         g_object_unref(task);
@@ -845,10 +1206,13 @@ lc_email_channel_send_message_async(
 
     if (email->reply_mode == LC_EMAIL_REPLY_FIXED_ADDRESS) {
         to = email->output_address;
+        g_info("Email: using fixed output address: %s", to);
     } else {
         /* REPLY_TO_SENDER - check if we have a sender to reply to */
         to = lc_outbound_message_get_target_user(msg);
+        g_info("Email: reply-to-sender mode, target_user=%s", to);
         if (to == NULL || *to == '\0') {
+            g_info("Email: target_user is NULL/empty, cannot send");
             g_task_return_new_error(task, LC_ERROR, LC_ERROR_CHANNEL_SEND,
                                     "No recipient specified and reply mode is not fixed-address");
             g_object_unref(task);
@@ -857,6 +1221,7 @@ lc_email_channel_send_message_async(
 
         /* Verify sender is in allowlist */
         if (!check_sender_allowed(email, to)) {
+            g_info("Email: sender %s not in allowlist", to);
             g_task_return_new_error(task, LC_ERROR, LC_ERROR_CHANNEL_SEND,
                                     "Cannot reply to sender not in allowlist");
             g_object_unref(task);
@@ -865,22 +1230,55 @@ lc_email_channel_send_message_async(
     }
 
     if (to == NULL || *to == '\0') {
+        g_info("Email: recipient is NULL/empty after determination");
         g_task_return_new_error(task, LC_ERROR, LC_ERROR_CHANNEL_SEND,
                                 "No recipient address available");
         g_object_unref(task);
         return;
     }
 
-    subject = lc_outbound_message_get_body(msg);  /* Use body as subject for now */
+    g_info("Email: sending response to %s", to);
+
     body = lc_outbound_message_get_body(msg);
     html_body = lc_outbound_message_get_html_body(msg);
+    g_info("Email: body length=%zu, html_body=%s", body ? strlen(body) : 0, html_body ? "yes" : "no");
 
+    /* Create a subject line from the first line of the response,
+     * truncated to 60 chars at a word boundary if needed */
+    {
+        gchar *first_line;
+        gchar *newline = strchr(body, '\n');
+        if (newline != NULL) {
+            first_line = g_strndup(body, newline - body);
+        } else {
+            first_line = g_strdup(body);
+        }
+        g_strstrip(first_line);
+
+        if (strlen(first_line) > 60) {
+            subject = g_strndup(first_line, 60);
+            {
+                gchar *space = strrchr(subject, ' ');
+                if (space != NULL && space > subject)
+                    *space = '\0';
+            }
+        } else {
+            subject = g_strdup(first_line);
+        }
+        g_free(first_line);
+    }
+    g_info("Email: created subject: '%s'", subject);
+
+    g_info("Email: calling send_email_smtp to=%s subject=%s", to, subject);
     if (!send_email_smtp(email, to, subject, body, html_body, &error)) {
-        g_task_return_error(task, error);
+        g_info("Email: send_email_smtp failed: %s", error ? error->message : "unknown error");
+        /* g_task_return_error takes ownership — steal so g_autoptr doesn't double-free */
+        g_task_return_error(task, g_steal_pointer(&error));
         g_object_unref(task);
         return;
     }
 
+    g_info("Email: send_email_smtp succeeded");
     g_task_return_boolean(task, TRUE);
     g_object_unref(task);
 }
@@ -1027,10 +1425,20 @@ lc_email_channel_set_credentials_files(
     g_return_if_fail(LC_IS_EMAIL_CHANNEL(self));
 
     g_free(self->imap_credentials_file);
-    self->imap_credentials_file = g_strdup(imap_credentials_file);
+    if (imap_credentials_file != NULL && imap_credentials_file[0] == '~')
+        self->imap_credentials_file = g_build_filename(g_get_home_dir(),
+                                                       imap_credentials_file + 1,
+                                                       NULL);
+    else
+        self->imap_credentials_file = g_strdup(imap_credentials_file);
 
     g_free(self->smtp_credentials_file);
-    self->smtp_credentials_file = g_strdup(smtp_credentials_file);
+    if (smtp_credentials_file != NULL && smtp_credentials_file[0] == '~')
+        self->smtp_credentials_file = g_build_filename(g_get_home_dir(),
+                                                       smtp_credentials_file + 1,
+                                                       NULL);
+    else
+        self->smtp_credentials_file = g_strdup(smtp_credentials_file);
 }
 
 /**
