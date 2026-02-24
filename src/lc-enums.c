@@ -197,3 +197,41 @@ lc_health_status_get_type(void)
     }
     return g_define_type_id__volatile;
 }
+
+/* Register LcEmailHtmlHandling as a GLib enum type */
+GType
+lc_email_html_handling_get_type(void)
+{
+    static volatile gsize g_define_type_id__volatile = 0;
+
+    if (g_once_init_enter(&g_define_type_id__volatile)) {
+        static const GEnumValue values[] = {
+            { LC_EMAIL_HTML_RAW_TEXT, "LC_EMAIL_HTML_RAW_TEXT", "raw-text" },
+            { LC_EMAIL_HTML_RAW_HTML, "LC_EMAIL_HTML_RAW_HTML", "raw-html" },
+            { LC_EMAIL_HTML_CONVERT, "LC_EMAIL_HTML_CONVERT", "convert" },
+            { 0, NULL, NULL }
+        };
+        GType g_define_type_id = g_enum_register_static("LcEmailHtmlHandling", values);
+        g_once_init_leave(&g_define_type_id__volatile, g_define_type_id);
+    }
+    return g_define_type_id__volatile;
+}
+
+/* Register LcEmailReplyMode as a GLib enum type */
+GType
+lc_email_reply_mode_get_type(void)
+{
+    static volatile gsize g_define_type_id__volatile = 0;
+
+    if (g_once_init_enter(&g_define_type_id__volatile)) {
+        static const GEnumValue values[] = {
+            { LC_EMAIL_REPLY_OFF, "LC_EMAIL_REPLY_OFF", "off" },
+            { LC_EMAIL_REPLY_TO_SENDER, "LC_EMAIL_REPLY_TO_SENDER", "reply-to-sender" },
+            { LC_EMAIL_REPLY_FIXED_ADDRESS, "LC_EMAIL_REPLY_FIXED_ADDRESS", "fixed-address" },
+            { 0, NULL, NULL }
+        };
+        GType g_define_type_id = g_enum_register_static("LcEmailReplyMode", values);
+        g_once_init_leave(&g_define_type_id__volatile, g_define_type_id);
+    }
+    return g_define_type_id__volatile;
+}

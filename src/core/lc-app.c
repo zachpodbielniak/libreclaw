@@ -1447,6 +1447,121 @@ lc_app_run(LcApp *self)
         g_info("Local channel registered");
     }
 
+    /* Email channel */
+    if (lc_config_get_channel_enabled(self->config, "email")) {
+        const gchar *imap_host;
+        guint imap_port;
+        const gchar *smtp_host;
+        guint smtp_port;
+        const gchar *from_address;
+        LcEmailChannel *email;
+        const gchar *imap_creds_file;
+        const gchar *smtp_creds_file;
+        GStrv folders;
+        GStrv allowed_senders;
+        gint poll_interval;
+        const gchar *reply_mode_str;
+        LcEmailReplyMode reply_mode;
+        const gchar *output_address;
+        const gchar *attachment_dir;
+        gint max_email_size;
+        const gchar *html_handling_str;
+        LcEmailHtmlHandling html_handling;
+        const gchar *html_converter;
+
+        imap_host = lc_config_get_channel_string(self->config, "email", "imap_host");
+        imap_port = lc_config_get_channel_int(self->config, "email", "imap_port", 993);
+        smtp_host = lc_config_get_channel_string(self->config, "email", "smtp_host");
+        smtp_port = lc_config_get_channel_int(self->config, "email", "smtp_port", 587);
+        from_address = lc_config_get_channel_string(self->config, "email", "from_address");
+
+        email = lc_email_channel_new(imap_host, imap_port, smtp_host, smtp_port, from_address);
+
+        /* Credentials files */
+        imap_creds_file = lc_config_get_channel_string(self->config, "email", "imap_credentials_file");
+        smtp_creds_file = lc_config_get_channel_string(self->config, "email", "smtp_credentials_file");
+        if (imap_creds_file != NULL || smtp_creds_file != NULL) {
+            lc_email_channel_set_credentials_files(email, imap_creds_file, smtp_creds_file);
+        }
+
+        /* Folders */
+        folders = lc_config_get_channel_string_list(self->config, "email", "folders");
+        if (folders != NULL)
+            lc_email_channel_set_folders(email, (const gchar *const *)folders);
+
+        /* Allowed senders (REQUIRED) */
+        allowed_senders = lc_config_get_channel_string_list(self->config, "email", "allowed_senders");
+        if (allowed_senders != NULL)
+            lc_email_channel_set_allowed_senders(email, (const gchar *const *)allowed_senders);
+
+        /* Poll interval */
+        poll_interval = lc_config_get_channel_int(self->config, "email", "poll_interval_seconds", 30);
+        lc_email_channel_set_poll_interval(email, (guint)poll_interval);
+
+        /* Reply mode */
+        reply_mode_str = lc_config_get_channel_string(self->config, "email", "reply_mode");
+        if (reply_mode_str != NULL) {
+            if (g_strcmp0(reply_mode_str, "off") == 0)
+                reply_mode = LC_EMAIL_REPLY_OFF;
+            else if (g_strcmp0(reply_mode_str, "reply-to-sender") == 0)
+                reply_mode = LC_EMAIL_REPLY_TO_SENDER;
+            else if (g_strcmp0(reply_mode_str, "fixed-address") == 0)
+                reply_mode = LC_EMAIL_REPLY_FIXED_ADDRESS;
+            else {
+                g_warning("Unknown email reply mode '%s', using reply-to-sender", reply_mode_str);
+                reply_mode = LC_EMAIL_REPLY_TO_SENDER;
+            }
+        } else {
+            reply_mode = LC_EMAIL_REPLY_TO_SENDER;
+        }
+        lc_email_channel_set_reply_mode(email, reply_mode);
+
+        /* Output address (for fixed-address mode) */
+        output_address = lc_config_get_channel_string(self->config, "email", "output_address");
+        if (output_address != NULL)
+            lc_email_channel_set_output_address(email, output_address);
+
+        /* Attachment directory */
+        attachment_dir = lc_config_get_channel_string(self->config, "email", "attachment_dir");
+        if (attachment_dir != NULL)
+            lc_email_channel_set_attachment_dir(email, attachment_dir);
+
+        /* Max email size */
+        max_email_size = lc_config_get_channel_int(self->config, "email", "max_email_size", 10485760);
+        lc_email_channel_set_max_email_size(email, (gsize)max_email_size);
+
+        /* HTML handling */
+        html_handling_str = lc_config_get_channel_string(self->config, "email", "html_handling");
+        if (html_handling_str != NULL) {
+            if (g_strcmp0(html_handling_str, "raw-text") == 0)
+                html_handling = LC_EMAIL_HTML_RAW_TEXT;
+            else if (g_strcmp0(html_handling_str, "raw-html") == 0)
+                html_handling = LC_EMAIL_HTML_RAW_HTML;
+            else if (g_strcmp0(html_handling_str, "convert") == 0)
+                html_handling = LC_EMAIL_HTML_CONVERT;
+            else {
+                g_warning("Unknown email html_handling '%s', using raw-text", html_handling_str);
+                html_handling = LC_EMAIL_HTML_RAW_TEXT;
+            }
+        } else {
+            html_handling = LC_EMAIL_HTML_RAW_TEXT;
+        }
+        lc_email_channel_set_html_handling(email, html_handling);
+
+        /* HTML converter command */
+        html_converter = lc_config_get_channel_string(self->config, "email", "html_converter_command");
+        if (html_converter != NULL)
+            lc_email_channel_set_html_converter_command(email, html_converter);
+
+        lc_channel_manager_register(self->channel_manager, LC_CHANNEL(email));
+        g_object_unref(email);
+
+        g_info("Email channel registered (imap=%s, smtp=%s, from=%s)",
+               imap_host ? imap_host : "(none)",
+               smtp_host ? smtp_host : "(none)",
+               from_address ? from_address : "(none)");
+    }
+
     /* ---- 7. Load and activate plugins ---- */
     if (lc_config_get_plugins_enabled(self->config)) {
         GStrv      plugin_dirs;

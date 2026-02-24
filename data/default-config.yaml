@@ -78,6 +78,52 @@ channels:
     enabled: true
     # track_messages: true
 
+  # Email channel (IMAP + SMTP)
+  # email:
+  #   enabled: false
+  #
+  #   # IMAP (receive emails)
+  #   imap_host: "imap.gmail.com"
+  #   imap_port: 993
+  #   imap_credentials_file: "~/.libreclaw/credentials/imap_credentials.json"
+  #
+  #   # Folders to monitor (default: INBOX)
+  #   folders:
+  #     - "INBOX"
+  #
+  #   # Polling interval in seconds (used if IDLE not available)
+  #   poll_interval_seconds: 30
+  #
+  #   # SMTP (send responses)
+  #   smtp_host: "smtp.gmail.com"
+  #   smtp_port: 587
+  #   smtp_credentials_file: "~/.libreclaw/credentials/smtp_credentials.json"
+  #   from_address: "mybot@gmail.com"
+  #
+  #   # Reply routing: off, reply-to-sender, fixed-address
+  #   reply_mode: "reply-to-sender"
+  #
+  #   # Only used when reply_mode is "fixed-address"
+  #   # output_address: "inbox@company.com"
+  #
+  #   # SECURITY (REQUIRED): Only process emails from these senders/domains
+  #   # No emails processed without this!
+  #   allowed_senders:
+  #     - "@company.com"
+  #
+  #   # Attachment directory (relative to workspace, or absolute path)
+  #   attachment_dir: "attachments"
+  #
+  #   # Max email size in bytes (default: 10485760 = 10MB)
+  #   # max_email_size: 10485760
+  #
+  #   # How to handle HTML emails: raw-text, raw-html, convert
+  #   html_handling: "raw-text"
+  #
+  #   # Command to convert HTML to plain text (used when html_handling=convert)
+  #   # The HTML is piped to stdin, plain text expected on stdout
+  #   # html_converter_command: "w3m -T text/html"
+
 plugins:
   enabled: true
   dirs:

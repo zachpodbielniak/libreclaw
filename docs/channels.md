@@ -247,6 +247,165 @@ session:
   persist_dir: "~/.libreclaw/sessions"
 ```
 
+## Email Channel
+
+The email channel connects to an IMAP server to receive emails and an
+SMTP server to send AI responses. It provides a unified messaging
+interface for email-based workflows.
+
+### Prerequisites
+
+1. An IMAP-enabled email account (Gmail, Outlook, self-hosted, etc.)
+2. An SMTP-enabled email account (usually the same provider)
+3. App-specific passwords or regular credentials (depending on provider)
+
+### Credentials File Format
+
+Create JSON files for IMAP and SMTP credentials:
+
+```json
+/* ~/.libreclaw/credentials/imap_credentials.json */
+{
+  "username": "mybot@gmail.com",
+  "password": "app-specific-password"
+}
+
+/* ~/.libreclaw/credentials/smtp_credentials.json */
+{
+  "username": "mybot@gmail.com",
+  "password": "app-specific-password"
+}
+```
+
+For Gmail, you'll need to use an [App Password](https://support.google.com/accounts/answer/185833).
+For other providers, use regular credentials or generate an app-specific password.
+
+### Security: Sender Allowlist
+
+**CRITICAL**: The email channel requires an `allowed_senders` configuration.
+Only emails from senders matching these patterns are processed. This
+prevents prompt injection from unknown senders.
+
+```yaml
+channels:
+  email:
+    allowed_senders:
+      - "@company.com"        # matches anyone@company.com
+      - "alerts@github.com"   # specific address
+```
+
+### Configuration
+
+```yaml
+channels:
+  email:
+    enabled: true
+    
+    # IMAP (receive emails)
+    imap_host: "imap.gmail.com"
+    imap_port: 993
+    imap_credentials_file: "~/.libreclaw/credentials/imap_credentials.json"
+    folders:
+      - "INBOX"
+    poll_interval_seconds: 30
+    
+    # SMTP (send responses)
+    smtp_host: "smtp.gmail.com"
+    smtp_port: 587
+    smtp_credentials_file: "~/.libreclaw/credentials/smtp_credentials.json"
+    from_address: "mybot@gmail.com"
+    
+    # Reply routing
+    # Options: off, reply-to-sender, fixed-address
+    reply_mode: "reply-to-sender"
+    # output_address: "inbox@company.com"  # only for fixed-address mode
+    
+    # Security (REQUIRED)
+    allowed_senders:
+      - "@company.com"
+    
+    # Optional
+    attachment_dir: "attachments"
+    max_email_size: 10485760
+    html_handling: "raw-text"
+    # html_converter_command: "w3m -T text/html"
+```
+
+### Configuration Options
+
+| Key | Type | Required | Default | Description |
+|-----|------|----------|---------|-------------|
+| `enabled` | boolean | no | `false` | Enable the email channel |
+| `imap_host` | string | yes (if enabled) | — | IMAP server hostname |
+| `imap_port` | integer | no | `993` | IMAP server port |
+| `imap_credentials_file` | string | yes (if enabled) | — | Path to IMAP credentials JSON |
+| `folders` | list | no | `["INBOX"]` | IMAP folders to monitor |
+| `poll_interval_seconds` | integer | no | `30` | Polling interval for folders |
+| `smtp_host` | string | yes (if enabled) | — | SMTP server hostname |
+| `smtp_port` | integer | no | `587` | SMTP server port |
+| `smtp_credentials_file` | string | yes (if enabled) | — | Path to SMTP credentials JSON |
+| `from_address` | string | yes (if enabled) | — | Email address to send from |
+| `reply_mode` | string | no | `reply-to-sender` | How to route AI responses: `off`, `reply-to-sender`, `fixed-address` |
+| `output_address` | string | no | — | Fixed address for responses (when reply_mode=`fixed-address`) |
+| `allowed_senders` | list | **yes** | — | Allowed sender patterns (domain prefixes or full addresses) |
+| `attachment_dir` | string | no | `attachments` | Directory for saved attachments |
+| `max_email_size` | integer | no | `10485760` | Maximum email size in bytes |
+| `html_handling` | string | no | `raw-text` | How to handle HTML: `raw-text`, `raw-html`, `convert` |
+| `html_converter_command` | string | no | — | Command for HTML conversion (e.g., `w3m -T text/html`) |
+
+### How It Works
+
+1. **Receiving emails**: The channel connects to the IMAP server and
+   monitors the configured folders for new messages. It uses IDLE when
+   available, falling back to polling at the configured interval.
+
+2. **Security filtering**: Only emails from senders matching
+   `allowed_senders` are processed. This is critical for preventing
+   prompt injection attacks.
+
+3. **Email parsing**: The email subject becomes message context, and
+   the body (processed according to `html_handling`) becomes the message
+   content passed to the AI.
+
+4. **Sending responses**: Based on `reply_mode`:
+   - `off`: No responses sent (listen-only)
+   - `reply-to-sender`: Reply to the original sender (only if they are
+     in `allowed_senders`)
+   - `fixed-address`: Always reply to `output_address`
+
+5. **Attachments**: Email attachments are downloaded and saved to the
+   configured `attachment_dir` (relative to the workspace).
+
+### HTML Handling
+
+| Mode | Behavior |
+|------|----------|
+| `raw-text` | Strip all HTML tags, keep plain text |
+| `raw-html` | Keep original HTML (passed to AI as-is) |
+| `convert` | Pipe HTML through `html_converter_command` |
+
+For `convert` mode, the HTML is piped to stdin of the configured command,
+and stdout is used as the plain text result. Example with w3m:
+
+```yaml
+html_handling: "convert"
+html_converter_command: "w3m -T text/html"
+```
+
+If the command fails or is not configured, it falls back to `raw-text`.
+
+### Session Keys
+
+Emails are routed to AI sessions using the following key format:
+
+```
+email:folder:sender
+```
+
+For example:
+- `email:INBOX:alice@company.com` - email from Alice in INBOX
+- `email:INBOX:newsletter@reddit.com` - newsletter in INBOX
+
 ## Channel Interface
 
 Both built-in channels implement the `LcChannel` GInterface. If you

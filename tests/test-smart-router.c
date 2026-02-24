@@ -73,7 +73,7 @@ test_tier_mapping_get_for_tier(void)
         lc_tier_mapping_get_for_tier(m, AI_PROMPT_TIER_SIMPLE),
         ==, "haiku");
     g_assert_cmpstr(
-        lc_tier_mapping_get_for_tier(m, AI_PROMPT_TIER_MEDIUM),
+        lc_tier_mapping_get_for_tier(m, AI_PROMPT_TIER_MODERATE),
         ==, "sonnet");
     g_assert_cmpstr(
         lc_tier_mapping_get_for_tier(m, AI_PROMPT_TIER_COMPLEX),
@@ -381,8 +381,8 @@ test_route_decision_scoring_result(void)
     scoring = lc_route_decision_get_scoring_result(d);
     g_assert_nonnull(scoring);
     /* Score is a weighted sum; verify it's a finite value */
-    g_assert_cmpfloat(ai_scoring_result_get_score(scoring), <, 100.0);
-    g_assert_cmpfloat(ai_scoring_result_get_score(scoring), >, -100.0);
+    g_assert_cmpfloat(ai_scoring_result_get_confidence(scoring), <=, 1.0);
+    g_assert_cmpfloat(ai_scoring_result_get_confidence(scoring), >=, 0.0);
 }
 
 /* ================================================================== */

@@ -50,6 +50,7 @@ PUBLIC_HEADERS = \
 	$(SRCDIR)/channel/lc-channel-info.h \
 	$(SRCDIR)/channel/lc-matrix-channel.h \
 	$(SRCDIR)/channel/lc-local-channel.h \
+	$(SRCDIR)/channel/lc-email-channel.h \
 	$(SRCDIR)/session/lc-session.h \
 	$(SRCDIR)/session/lc-session-key.h \
 	$(SRCDIR)/session/lc-session-manager.h \
@@ -87,6 +88,7 @@ LIB_SOURCES = \
 	$(SRCDIR)/channel/lc-channel-info.c \
 	$(SRCDIR)/channel/lc-matrix-channel.c \
 	$(SRCDIR)/channel/lc-local-channel.c \
+	$(SRCDIR)/channel/lc-email-channel.c \
 	$(SRCDIR)/session/lc-session.c \
 	$(SRCDIR)/session/lc-session-key.c \
 	$(SRCDIR)/session/lc-session-manager.c \

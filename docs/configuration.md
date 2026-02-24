@@ -451,6 +451,31 @@ When enabled, LibreClaw presents a `> ` prompt on stdout and reads
 lines from stdin. Each line is treated as an inbound message. The
 channel ID is `"local"` and the display name is `"Local CLI"`.
 
+### `channels.email`
+
+Provides IMAP/SMTP email integration for receiving and sending emails.
+See [Channel Setup](channels.md#email-channel) for full documentation.
+
+| Key | Type | Required | Default | Description |
+|-----|------|----------|---------|-------------|
+| `enabled` | boolean | no | `false` | Enable or disable the email channel. |
+| `imap_host` | string | yes (if enabled) | — | IMAP server hostname. |
+| `imap_port` | integer | no | `993` | IMAP server port. |
+| `imap_credentials_file` | string | yes (if enabled) | — | Path to JSON credentials file. |
+| `folders` | list of strings | no | `["INBOX"]` | IMAP folders to monitor. |
+| `poll_interval_seconds` | integer | no | `30` | Polling interval in seconds. |
+| `smtp_host` | string | yes (if enabled) | — | SMTP server hostname. |
+| `smtp_port` | integer | no | `587` | SMTP server port. |
+| `smtp_credentials_file` | string | yes (if enabled) | — | Path to JSON credentials file. |
+| `from_address` | string | yes (if enabled) | — | Email address to send from. |
+| `reply_mode` | string | no | `reply-to-sender` | Response routing: `off`, `reply-to-sender`, `fixed-address`. |
+| `output_address` | string | no | — | Fixed output address for `fixed-address` mode. |
+| `allowed_senders` | list of strings | **yes** | — | Allowed sender patterns (domains or addresses). |
+| `attachment_dir` | string | no | `attachments` | Directory for saved attachments. |
+| `max_email_size` | integer | no | `10485760` | Maximum email size in bytes. |
+| `html_handling` | string | no | `raw-text` | HTML handling: `raw-text`, `raw-html`, `convert`. |
+| `html_converter_command` | string | no | — | Command for HTML conversion (e.g., `w3m -T text/html`). |
+
 ---
 
 ## Section: `session`

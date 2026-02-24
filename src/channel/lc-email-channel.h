@@ -1,0 +1,232 @@
+/*
+ * lc-email-channel.h - Email messaging channel via IMAP/SMTP
+ *
+ * Copyright (C) 2026
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ *
+ * This file is part of libreclaw.
+ */
+
+#pragma once
+
+#if !defined(LC_INSIDE) && !defined(LC_COMPILATION)
+#error "Only <libreclaw.h> can be included directly."
+#endif
+
+#include <glib-object.h>
+
+G_BEGIN_DECLS
+
+#define LC_TYPE_EMAIL_CHANNEL (lc_email_channel_get_type())
+G_DECLARE_FINAL_TYPE(LcEmailChannel, lc_email_channel, LC, EMAIL_CHANNEL, GObject)
+
+/**
+ * lc_email_channel_new:
+ * @imap_host: the IMAP server hostname (e.g. "imap.gmail.com")
+ * @imap_port: the IMAP server port (e.g. 993)
+ * @smtp_host: the SMTP server hostname (e.g. "smtp.gmail.com")
+ * @smtp_port: the SMTP server port (e.g. 587)
+ * @from_address: the email address to send from (e.g. "bot@example.com")
+ *
+ * Creates a new #LcEmailChannel that implements the #LcChannel interface.
+ * The channel uses libcurl to communicate with IMAP for receiving emails
+ * and SMTP for sending AI responses.
+ *
+ * Returns: (transfer full): a new #LcEmailChannel
+ */
+LcEmailChannel *
+lc_email_channel_new(
+    const gchar *imap_host,
+    guint        imap_port,
+    const gchar *smtp_host,
+    guint        smtp_port,
+    const gchar *from_address
+);
+
+/**
+ * lc_email_channel_set_credentials_files:
+ * @self: an #LcEmailChannel
+ * @imap_credentials_file: path to JSON file with imap username/password
+ * @smtp_credentials_file: path to JSON file with smtp username/password
+ *
+ * Sets the credentials files for IMAP and SMTP authentication.
+ * The files should be JSON with "username" and "password" fields.
+ */
+void
+lc_email_channel_set_credentials_files(
+    LcEmailChannel *self,
+    const gchar    *imap_credentials_file,
+    const gchar    *smtp_credentials_file
+);
+
+/**
+ * lc_email_channel_set_folders:
+ * @self: an #LcEmailChannel
+ * @folders: (array zero-terminated=1): a %NULL-terminated array of
+ *   IMAP folder names to monitor (e.g. {"INBOX", "Sent"})
+ *
+ * Sets the list of IMAP folders this channel should monitor for new emails.
+ * Only emails from these folders will be processed.
+ */
+void
+lc_email_channel_set_folders(
+    LcEmailChannel    *self,
+    const gchar *const *folders
+);
+
+/**
+ * lc_email_channel_set_poll_interval:
+ * @self: an #LcEmailChannel
+ * @interval_seconds: the polling interval in seconds
+ *
+ * Sets how often to poll for new emails when IDLE is not available.
+ * Default is 30 seconds.
+ */
+void
+lc_email_channel_set_poll_interval(
+    LcEmailChannel *self,
+    guint           interval_seconds
+);
+
+/**
+ * lc_email_channel_set_allowed_senders:
+ * @self: an #LcEmailChannel
+ * @senders: (array zero-terminated=1): a %NULL-terminated array of
+ *   allowed sender patterns (e.g. {"@company.com", "alerts@github.com"})
+ *
+ * Sets the list of allowed sender patterns. Only emails from senders
+ * matching these patterns will be processed. This is a REQUIRED setting
+ * for security - without it, no emails will be processed.
+ *
+ * Patterns can be:
+ * - Full email addresses: "user@example.com"
+ * - Domain prefixes: "@example.com" (matches anyone@example.com)
+ */
+void
+lc_email_channel_set_allowed_senders(
+    LcEmailChannel    *self,
+    const gchar *const *senders
+);
+
+/**
+ * lc_email_channel_set_reply_mode:
+ * @self: an #LcEmailChannel
+ * @mode: the reply mode (#LcEmailReplyMode)
+ *
+ * Sets how the channel routes AI responses for incoming emails.
+ * See #LcEmailReplyMode for available modes.
+ */
+void
+lc_email_channel_set_reply_mode(
+    LcEmailChannel    *self,
+    LcEmailReplyMode  mode
+);
+
+/**
+ * lc_email_channel_set_output_address:
+ * @self: an #LcEmailChannel
+ * @address: the fixed output email address
+ *
+ * Sets the fixed email address to send AI responses to.
+ * Only used when reply_mode is LC_EMAIL_REPLY_FIXED_ADDRESS.
+ */
+void
+lc_email_channel_set_output_address(
+    LcEmailChannel *self,
+    const gchar    *address
+);
+
+/**
+ * lc_email_channel_set_attachment_dir:
+ * @self: an #LcEmailChannel
+ * @dir: the directory path to save attachments
+ *
+ * Sets the directory where email attachments are saved.
+ * Can be relative to the agent workspace or an absolute path.
+ * Default is "attachments" in the workspace.
+ */
+void
+lc_email_channel_set_attachment_dir(
+    LcEmailChannel *self,
+    const gchar    *dir
+);
+
+/**
+ * lc_email_channel_set_max_email_size:
+ * @self: an #LcEmailChannel
+ * @size: maximum email size in bytes
+ *
+ * Sets the maximum size for incoming emails. Emails larger than this
+ * will be skipped. Default is 10MB (10485760 bytes).
+ */
+void
+lc_email_channel_set_max_email_size(
+    LcEmailChannel *self,
+    gsize           size
+);
+
+/**
+ * lc_email_channel_set_html_handling:
+ * @self: an #LcEmailChannel
+ * @handling: how to handle HTML emails (#LcEmailHtmlHandling)
+ *
+ * Sets how the channel handles HTML emails.
+ */
+void
+lc_email_channel_set_html_handling(
+    LcEmailChannel       *self,
+    LcEmailHtmlHandling  handling
+);
+
+/**
+ * lc_email_channel_set_html_converter_command:
+ * @self: an #LcEmailChannel
+ * @command: the command to convert HTML to plain text
+ *
+ * Sets the command to use for converting HTML to plain text.
+ * The HTML content will be piped to stdin, plain text expected on stdout.
+ * Example: "w3m -T text/html"
+ *
+ * Only used when html_handling is LC_EMAIL_HTML_CONVERT.
+ * If not set or the command fails, falls back to raw-text stripping.
+ */
+void
+lc_email_channel_set_html_converter_command(
+    LcEmailChannel *self,
+    const gchar    *command
+);
+
+/**
+ * lc_email_channel_get_imap_host:
+ * @self: an #LcEmailChannel
+ *
+ * Returns the configured IMAP server hostname.
+ *
+ * Returns: (transfer none): the IMAP host
+ */
+const gchar *
+lc_email_channel_get_imap_host(LcEmailChannel *self);
+
+/**
+ * lc_email_channel_get_smtp_host:
+ * @self: an #LcEmailChannel
+ *
+ * Returns the configured SMTP server hostname.
+ *
+ * Returns: (transfer none): the SMTP host
+ */
+const gchar *
+lc_email_channel_get_smtp_host(LcEmailChannel *self);
+
+/**
+ * lc_email_channel_get_from_address:
+ * @self: an #LcEmailChannel
+ *
+ * Returns the configured from email address.
+ *
+ * Returns: (transfer none): the from address
+ */
+const gchar *
+lc_email_channel_get_from_address(LcEmailChannel *self);
+
+G_END_DECLS

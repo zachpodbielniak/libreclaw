@@ -126,7 +126,7 @@ lc_tier_mapping_get_for_tier(const LcTierMapping *m,
 
     switch (tier) {
     case AI_PROMPT_TIER_SIMPLE:    return m->simple;
-    case AI_PROMPT_TIER_MEDIUM:    return m->moderate;
+    case AI_PROMPT_TIER_MODERATE:    return m->moderate;
     case AI_PROMPT_TIER_COMPLEX:   return m->complex;
     case AI_PROMPT_TIER_REASONING: return m->reasoning;
     default:                       return m->moderate;

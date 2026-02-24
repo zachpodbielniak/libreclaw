@@ -132,9 +132,11 @@ typedef enum {
  * @LC_CHANNEL_CAPABILITY_PRESENCE: channel supports online/offline presence
  * @LC_CHANNEL_CAPABILITY_THREADING: channel supports threaded replies
  * @LC_CHANNEL_CAPABILITY_RICH_TEXT: channel supports HTML/markdown formatting
- * @LC_CHANNEL_CAPABILITY_POLLS: channel supports message polls
- *
- * Bitfield flags declaring what optional features a channel supports.
+  * @LC_CHANNEL_CAPABILITY_POLLS: channel supports message polls
+  * @LC_CHANNEL_CAPABILITY_SEND_TEXT: channel supports sending plain text
+  * @LC_CHANNEL_CAPABILITY_SEND_HTML: channel supports sending HTML
+  *
+  * Bitfield flags declaring what optional features a channel supports.
  * Channels return these from lc_channel_get_capabilities() so callers
  * can adapt their behavior to the channel's feature set.
  */
@@ -147,7 +149,9 @@ typedef enum /*< flags >*/ {
     LC_CHANNEL_CAPABILITY_PRESENCE    = 1 << 4,
     LC_CHANNEL_CAPABILITY_THREADING   = 1 << 5,
     LC_CHANNEL_CAPABILITY_RICH_TEXT   = 1 << 6,
-    LC_CHANNEL_CAPABILITY_POLLS       = 1 << 7
+    LC_CHANNEL_CAPABILITY_POLLS       = 1 << 7,
+    LC_CHANNEL_CAPABILITY_SEND_TEXT   = 1 << 8,
+    LC_CHANNEL_CAPABILITY_SEND_HTML   = 1 << 9
 } LcChannelCapability;
 
 /**
@@ -166,6 +170,34 @@ typedef enum {
     LC_HEALTH_STATUS_UNKNOWN
 } LcHealthStatus;
 
+/**
+ * LcEmailHtmlHandling:
+ * @LC_EMAIL_HTML_RAW_TEXT: strip all HTML tags, keep plain text
+ * @LC_EMAIL_HTML_RAW_HTML: keep original HTML
+ * @LC_EMAIL_HTML_CONVERT: convert HTML to plain text using converter command
+ *
+ * Controls how incoming HTML emails are processed before being passed to the AI.
+ */
+typedef enum {
+    LC_EMAIL_HTML_RAW_TEXT,
+    LC_EMAIL_HTML_RAW_HTML,
+    LC_EMAIL_HTML_CONVERT
+} LcEmailHtmlHandling;
+
+/**
+ * LcEmailReplyMode:
+ * @LC_EMAIL_REPLY_OFF: do not reply to incoming emails
+ * @LC_EMAIL_REPLY_TO_SENDER: reply to the original sender (only if whitelisted)
+ * @LC_EMAIL_RE: always reply toPLY_FIXED_ADDRESS a fixed address
+ *
+ * Controls how the channel routes AI responses for incoming emails.
+ */
+typedef enum {
+    LC_EMAIL_REPLY_OFF,
+    LC_EMAIL_REPLY_TO_SENDER,
+    LC_EMAIL_REPLY_FIXED_ADDRESS
+} LcEmailReplyMode;
+
 GType lc_channel_state_get_type(void) G_GNUC_CONST;
 GType lc_session_state_get_type(void) G_GNUC_CONST;
 GType lc_cron_payload_kind_get_type(void) G_GNUC_CONST;
@@ -175,6 +207,8 @@ GType lc_attachment_kind_get_type(void) G_GNUC_CONST;
 GType lc_message_status_get_type(void) G_GNUC_CONST;
 GType lc_channel_capability_get_type(void) G_GNUC_CONST;
 GType lc_health_status_get_type(void) G_GNUC_CONST;
+GType lc_email_html_handling_get_type(void) G_GNUC_CONST;
+GType lc_email_reply_mode_get_type(void) G_GNUC_CONST;
 
 #define LC_TYPE_CHANNEL_STATE (lc_channel_state_get_type())
 #define LC_TYPE_SESSION_STATE (lc_session_state_get_type())
@@ -185,5 +219,7 @@ GType lc_health_status_get_type(void) G_GNUC_CONST;
 #define LC_TYPE_MESSAGE_STATUS (lc_message_status_get_type())
 #define LC_TYPE_CHANNEL_CAPABILITY (lc_channel_capability_get_type())
 #define LC_TYPE_HEALTH_STATUS (lc_health_status_get_type())
+#define LC_TYPE_EMAIL_HTML_HANDLING (lc_email_html_handling_get_type())
+#define LC_TYPE_EMAIL_REPLY_MODE (lc_email_reply_mode_get_type())
 
 G_END_DECLS

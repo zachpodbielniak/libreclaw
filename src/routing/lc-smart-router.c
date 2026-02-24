@@ -68,7 +68,7 @@ lc_route_decision_get_provider_name(const LcRouteDecision *d)
 AiPromptTier
 lc_route_decision_get_tier(const LcRouteDecision *d)
 {
-    g_return_val_if_fail(d != NULL, AI_PROMPT_TIER_MEDIUM);
+    g_return_val_if_fail(d != NULL, AI_PROMPT_TIER_MODERATE);
     return d->tier;
 }
 

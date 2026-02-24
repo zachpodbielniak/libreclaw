@@ -33,6 +33,7 @@
 #include "channel/lc-channel-manager.h"
 #include "channel/lc-matrix-channel.h"
 #include "channel/lc-local-channel.h"
+#include "channel/lc-email-channel.h"
 
 #include "routing/lc-routing-config.h"
 #include "routing/lc-smart-router.h"
