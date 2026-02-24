@@ -230,6 +230,105 @@ LibreClaw writes an audit trail to a SQLite database in
 ./build/release/libreclaw audit --help        # All options
 ```
 
+## Setting Up Credential Files
+
+Channels that require authentication (Matrix, email) read credentials from
+separate files rather than embedding secrets in the main config. Both YAML
+and JSON formats are accepted; YAML (`.yaml` / `.yml` extension) is
+recommended for new setups.
+
+### Generating Templates
+
+Use `--generate-credential-yaml` to create a pre-commented starter file:
+
+```bash
+mkdir -p ~/.libreclaw
+
+# Matrix access token
+libreclaw --generate-credential-yaml matrix \
+    > ~/.libreclaw/matrix-credentials.yaml
+
+# IMAP credentials (email receiving)
+libreclaw --generate-credential-yaml imap \
+    > ~/.libreclaw/imap-credentials.yaml
+
+# SMTP credentials (email sending)
+libreclaw --generate-credential-yaml smtp \
+    > ~/.libreclaw/smtp-credentials.yaml
+```
+
+Then open each file and fill in your real values.
+
+### Matrix
+
+```yaml
+# ~/.libreclaw/matrix-credentials.yaml
+access_token: syt_your_access_token_here
+```
+
+Obtain a token from Element Web: **Settings → Help & About → Access Token**,
+or via the login API:
+
+```bash
+curl -XPOST 'https://matrix.example.com/_matrix/client/v3/login' \
+     -H 'Content-Type: application/json' \
+     -d '{"type":"m.login.password","user":"@bot:server","password":"pass"}'
+```
+
+Reference it in `config.yaml`:
+
+```yaml
+channels:
+  - type: matrix
+    credentials_file: ~/.libreclaw/matrix-credentials.yaml
+    homeserver: https://matrix.example.com
+    user_id: "@mybot:example.com"
+```
+
+### Email (IMAP + SMTP)
+
+```yaml
+# ~/.libreclaw/imap-credentials.yaml  (and smtp-credentials.yaml)
+username: mybot@gmail.com
+password: abcd efgh ijkl mnop   # Gmail App Password
+```
+
+> **Gmail:** Use an App Password, not your account password.
+> Google Account → Security → 2-Step Verification → App passwords.
+
+Reference them in `config.yaml`:
+
+```yaml
+channels:
+  - type: email
+    imap_host: imap.gmail.com
+    imap_port: 993
+    smtp_host: smtp.gmail.com
+    smtp_port: 587
+    from_address: mybot@gmail.com
+    imap_credentials_file: ~/.libreclaw/imap-credentials.yaml
+    smtp_credentials_file: ~/.libreclaw/smtp-credentials.yaml
+```
+
+### File Permissions
+
+Keep credential files readable only by your user:
+
+```bash
+chmod 600 ~/.libreclaw/*-credentials.yaml
+```
+
+### Legacy JSON Format
+
+Existing JSON credential files continue to work — the format is auto-detected
+from the file extension. Files without a `.yaml` or `.yml` extension are
+treated as JSON.
+
+```json
+{ "access_token": "syt_your_token" }
+{ "username": "user@example.com", "password": "app_password" }
+```
+
 ## Next Steps
 
 - [Hatch](hatch.md) -- full reference for the workspace scaffolding wizard

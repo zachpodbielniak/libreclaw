@@ -11,6 +11,7 @@
 
 #include <libsoup/soup.h>
 #include <json-glib/json-glib.h>
+#include <yaml-glib.h>
 
 #define INITIAL_RECONNECT_DELAY_MS (1000)
 #define MAX_RECONNECT_DELAY_MS     (60000)
@@ -195,12 +196,14 @@ body_contains_mention(
 
 /**
  * read_access_token_from_file:
- * @path: the file path to read
+ * @path: the file path to read (.yaml/.yml or .json)
  * @error: return location for a #GError
  *
- * Reads a JSON file at @path and extracts the "accessToken" field.
- * The file is expected to contain a JSON object with at least the
- * "accessToken" key.
+ * Reads a credentials file at @path and extracts the access token.
+ * Supports both YAML (.yaml/.yml) and JSON formats.
+ *
+ * YAML format:
+ *   access_token: syt_your_token_here
  *
  * Returns: (transfer full) (nullable): the access token string, or
  *   %NULL on error
@@ -210,44 +213,86 @@ read_access_token_from_file(
     const gchar  *path,
     GError      **error
 ){
-    g_autofree gchar *contents = NULL;
-    gsize length;
-    g_autoptr(JsonParser) parser = NULL;
-    JsonNode *root;
-    JsonObject *obj;
-    const gchar *token;
+    /* YAML branch — detected by file extension */
+    if (g_str_has_suffix(path, ".yaml") || g_str_has_suffix(path, ".yml")) {
+        g_autoptr(YamlParser)   parser   = NULL;
+        g_autoptr(YamlDocument) document = NULL;
+        YamlNode    *root_node;
+        YamlMapping *mapping;
+        const gchar *token;
 
-    if (!g_file_get_contents(path, &contents, &length, error))
-        return NULL;
+        parser = yaml_parser_new();
+        if (!yaml_parser_load_from_file(parser, path, error))
+            return NULL;
 
-    parser = json_parser_new();
-    if (!json_parser_load_from_data(parser, contents, (gssize)length, error))
-        return NULL;
+        document = yaml_parser_dup_document(parser, 0);
+        if (document == NULL) {
+            g_set_error(error, LC_ERROR, LC_ERROR_CHANNEL_AUTH,
+                        "Credentials YAML file is empty or invalid");
+            return NULL;
+        }
 
-    root = json_parser_get_root(parser);
-    if (root == NULL || !JSON_NODE_HOLDS_OBJECT(root)) {
-        g_set_error(error, LC_ERROR, LC_ERROR_CHANNEL_AUTH,
-                    "Access token file does not contain a JSON object");
-        return NULL;
+        root_node = yaml_document_get_root(document);
+        if (root_node == NULL ||
+            yaml_node_get_node_type(root_node) != YAML_NODE_MAPPING) {
+            g_set_error(error, LC_ERROR, LC_ERROR_CHANNEL_AUTH,
+                        "Credentials YAML must be a mapping at the root");
+            return NULL;
+        }
+
+        mapping = yaml_node_get_mapping(root_node);
+        token = yaml_mapping_get_string_member(mapping, "access_token");
+
+        if (token == NULL) {
+            g_set_error(error, LC_ERROR, LC_ERROR_CHANNEL_AUTH,
+                        "Credentials YAML missing 'access_token' field");
+            return NULL;
+        }
+
+        return g_strdup(token);
     }
 
-    obj = json_node_get_object(root);
+    /* JSON branch (legacy / default) */
+    {
+        g_autofree gchar     *contents = NULL;
+        gsize                 length;
+        g_autoptr(JsonParser) parser   = NULL;
+        JsonNode   *root;
+        JsonObject *obj;
+        const gchar *token;
 
-    /*
-     * Prefer "access_token" (snake_case, consistent with YAML config)
-     * but also accept "accessToken" (camelCase) for compatibility.
-     */
-    if (json_object_has_member(obj, "access_token"))
-        token = json_object_get_string_member(obj, "access_token");
-    else if (json_object_has_member(obj, "accessToken"))
-        token = json_object_get_string_member(obj, "accessToken");
-    else {
-        g_set_error(error, LC_ERROR, LC_ERROR_CHANNEL_AUTH,
-                    "Access token file missing 'access_token' field");
-        return NULL;
+        if (!g_file_get_contents(path, &contents, &length, error))
+            return NULL;
+
+        parser = json_parser_new();
+        if (!json_parser_load_from_data(parser, contents, (gssize)length, error))
+            return NULL;
+
+        root = json_parser_get_root(parser);
+        if (root == NULL || !JSON_NODE_HOLDS_OBJECT(root)) {
+            g_set_error(error, LC_ERROR, LC_ERROR_CHANNEL_AUTH,
+                        "Access token file does not contain a JSON object");
+            return NULL;
+        }
+
+        obj = json_node_get_object(root);
+
+        /*
+         * Prefer "access_token" (snake_case) but also accept "accessToken"
+         * (camelCase) for compatibility with older credential files.
+         */
+        if (json_object_has_member(obj, "access_token"))
+            token = json_object_get_string_member(obj, "access_token");
+        else if (json_object_has_member(obj, "accessToken"))
+            token = json_object_get_string_member(obj, "accessToken");
+        else {
+            g_set_error(error, LC_ERROR, LC_ERROR_CHANNEL_AUTH,
+                        "Access token file missing 'access_token' field");
+            return NULL;
+        }
+
+        return g_strdup(token);
     }
-
-    return g_strdup(token);
 }
 
 /* ========================================================================= */

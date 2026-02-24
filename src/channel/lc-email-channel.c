@@ -11,6 +11,7 @@
 
 #include <json-glib/json-glib.h>
 #include <libetpan/libetpan.h>
+#include <yaml-glib.h>
 #include <string.h>
 
 #define DEFAULT_POLL_INTERVAL 30
@@ -83,12 +84,17 @@ static gboolean send_email_smtp(LcEmailChannel *self, const gchar *to,
 
 /**
  * read_credentials_file:
- * @path: the file path to read
+ * @path: the file path to read (.yaml/.yml or .json)
  * @username: (out): location to store username
  * @password: (out): location to store password
  * @error: return location for a #GError
  *
- * Reads a JSON credentials file and extracts username and password.
+ * Reads a credentials file and extracts username and password.
+ * Supports both YAML (.yaml/.yml) and JSON formats.
+ *
+ * YAML format:
+ *   username: user@example.com
+ *   password: app_password
  *
  * Returns: %TRUE on success
  */
@@ -99,46 +105,90 @@ read_credentials_file(
     gchar       **password,
     GError     **error
 ){
-    g_autoptr(GFile) file = NULL;
-    g_autofree gchar *contents = NULL;
-    g_autoptr(JsonParser) parser = NULL;
-    JsonNode *root;
-    JsonObject *obj;
-
     if (path == NULL) {
         g_set_error(error, LC_ERROR, LC_ERROR_CONFIG_IO,
                     "Credentials file path is NULL");
         return FALSE;
     }
 
-    file = g_file_new_for_path(path);
-    if (!g_file_load_contents(file, NULL, &contents, NULL, NULL, error))
-        return FALSE;
+    /* YAML branch — detected by file extension */
+    if (g_str_has_suffix(path, ".yaml") || g_str_has_suffix(path, ".yml")) {
+        g_autoptr(YamlParser)   parser   = NULL;
+        g_autoptr(YamlDocument) document = NULL;
+        YamlNode    *root_node;
+        YamlMapping *mapping;
+        const gchar *u, *p;
 
-    parser = json_parser_new();
-    if (!json_parser_load_from_data(parser, contents, -1, error))
-        return FALSE;
+        parser = yaml_parser_new();
+        if (!yaml_parser_load_from_file(parser, path, error))
+            return FALSE;
 
-    root = json_parser_get_root(parser);
-    if (root == NULL || !JSON_NODE_HOLDS_OBJECT(root)) {
-        g_set_error(error, LC_ERROR, LC_ERROR_CONFIG_INVALID,
-                    "Credentials file is not a JSON object");
-        return FALSE;
+        document = yaml_parser_dup_document(parser, 0);
+        if (document == NULL) {
+            g_set_error(error, LC_ERROR, LC_ERROR_CONFIG_INVALID,
+                        "Credentials YAML file is empty or invalid");
+            return FALSE;
+        }
+
+        root_node = yaml_document_get_root(document);
+        if (root_node == NULL ||
+            yaml_node_get_node_type(root_node) != YAML_NODE_MAPPING) {
+            g_set_error(error, LC_ERROR, LC_ERROR_CONFIG_INVALID,
+                        "Credentials YAML must be a mapping at the root");
+            return FALSE;
+        }
+
+        mapping = yaml_node_get_mapping(root_node);
+        u = yaml_mapping_get_string_member(mapping, "username");
+        p = yaml_mapping_get_string_member(mapping, "password");
+
+        if (u == NULL || p == NULL) {
+            g_set_error(error, LC_ERROR, LC_ERROR_CONFIG_INVALID,
+                        "Credentials YAML missing 'username' or 'password'");
+            return FALSE;
+        }
+
+        *username = g_strdup(u);
+        *password = g_strdup(p);
+        return TRUE;
     }
 
-    obj = json_node_get_object(root);
+    /* JSON branch (legacy / default) */
+    {
+        g_autoptr(GFile)      file     = NULL;
+        g_autofree gchar     *contents = NULL;
+        g_autoptr(JsonParser) parser   = NULL;
+        JsonNode   *root;
+        JsonObject *obj;
 
-    if (!json_object_has_member(obj, "username") ||
-        !json_object_has_member(obj, "password")) {
-        g_set_error(error, LC_ERROR, LC_ERROR_CONFIG_INVALID,
-                    "Credentials file missing username or password");
-        return FALSE;
+        file = g_file_new_for_path(path);
+        if (!g_file_load_contents(file, NULL, &contents, NULL, NULL, error))
+            return FALSE;
+
+        parser = json_parser_new();
+        if (!json_parser_load_from_data(parser, contents, -1, error))
+            return FALSE;
+
+        root = json_parser_get_root(parser);
+        if (root == NULL || !JSON_NODE_HOLDS_OBJECT(root)) {
+            g_set_error(error, LC_ERROR, LC_ERROR_CONFIG_INVALID,
+                        "Credentials file is not a JSON object");
+            return FALSE;
+        }
+
+        obj = json_node_get_object(root);
+
+        if (!json_object_has_member(obj, "username") ||
+            !json_object_has_member(obj, "password")) {
+            g_set_error(error, LC_ERROR, LC_ERROR_CONFIG_INVALID,
+                        "Credentials file missing username or password");
+            return FALSE;
+        }
+
+        *username = g_strdup(json_object_get_string_member(obj, "username"));
+        *password = g_strdup(json_object_get_string_member(obj, "password"));
+        return TRUE;
     }
-
-    *username = g_strdup(json_object_get_string_member(obj, "username"));
-    *password = g_strdup(json_object_get_string_member(obj, "password"));
-
-    return TRUE;
 }
 
 /**
