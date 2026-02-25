@@ -17,7 +17,7 @@
  * test_hooks_new_empty:
  *
  * Verifies that a newly created LcHooks has no commands for any
- * hook point.
+ * hook point, including all 10 points.
  */
 static void
 test_hooks_new_empty(void)
@@ -33,9 +33,15 @@ test_hooks_new_empty(void)
 	g_assert_false(lc_hooks_has_commands(hooks, LC_HOOK_PRE_PROMPT));
 	g_assert_false(lc_hooks_has_commands(hooks, LC_HOOK_POST_PROMPT));
 	g_assert_false(lc_hooks_has_commands(hooks, LC_HOOK_COMPACTION));
+	g_assert_false(lc_hooks_has_commands(hooks, LC_HOOK_PRE_STT));
+	g_assert_false(lc_hooks_has_commands(hooks, LC_HOOK_POST_STT));
+	g_assert_false(lc_hooks_has_commands(hooks, LC_HOOK_PRE_TTS));
+	g_assert_false(lc_hooks_has_commands(hooks, LC_HOOK_POST_TTS));
 
 	g_assert_null(lc_hooks_get_commands(hooks, LC_HOOK_SESSION_START));
 	g_assert_null(lc_hooks_get_commands(hooks, LC_HOOK_PRE_PROMPT));
+	g_assert_null(lc_hooks_get_commands(hooks, LC_HOOK_PRE_STT));
+	g_assert_null(lc_hooks_get_commands(hooks, LC_HOOK_POST_TTS));
 }
 
 /**
@@ -155,7 +161,7 @@ test_hooks_run_echo(void)
 	output = lc_hooks_run(hooks, LC_HOOK_PRE_PROMPT,
 	                      "test-channel", "test-room",
 	                      "test-sender", "test-session",
-	                      "test-body", NULL, NULL);
+	                      "test-body", NULL, NULL, NULL, NULL);
 	g_assert_nonnull(output);
 	g_assert_true(g_str_has_prefix(output, "hello-hook"));
 }
@@ -182,7 +188,7 @@ test_hooks_run_env_vars(void)
 	output = lc_hooks_run(hooks, LC_HOOK_SESSION_START,
 	                      "matrix", NULL,
 	                      "user42", "sess-key",
-	                      NULL, NULL, NULL);
+	                      NULL, NULL, NULL, NULL, NULL);
 	g_assert_nonnull(output);
 	g_assert_true(g_str_has_prefix(output,
 	    "session_start:matrix:user42"));
@@ -205,7 +211,7 @@ test_hooks_run_multiple_commands(void)
 
 	output = lc_hooks_run(hooks, LC_HOOK_POST_PROMPT,
 	                      NULL, NULL, NULL, NULL, NULL,
-	                      NULL, NULL);
+	                      NULL, NULL, NULL, NULL);
 	g_assert_nonnull(output);
 	g_assert_true(strstr(output, "AAA") != NULL);
 	g_assert_true(strstr(output, "BBB") != NULL);
@@ -226,7 +232,7 @@ test_hooks_run_no_commands(void)
 
 	output = lc_hooks_run(hooks, LC_HOOK_PRE_RECEIVE,
 	                      NULL, NULL, NULL, NULL, NULL,
-	                      NULL, NULL);
+	                      NULL, NULL, NULL, NULL);
 	g_assert_null(output);
 }
 
@@ -248,7 +254,7 @@ test_hooks_run_failing_command(void)
 
 	output = lc_hooks_run(hooks, LC_HOOK_PRE_PROMPT,
 	                      NULL, NULL, NULL, NULL, NULL,
-	                      NULL, NULL);
+	                      NULL, NULL, NULL, NULL);
 	g_assert_nonnull(output);
 	/* before-fail and after-fail should be present; "false" produces nothing */
 	g_assert_true(strstr(output, "before-fail") != NULL);
@@ -258,7 +264,8 @@ test_hooks_run_failing_command(void)
 /**
  * test_hooks_all_points:
  *
- * Verifies that commands can be set independently on all 6 hook points.
+ * Verifies that commands can be set independently on all 10 hook points,
+ * including the 4 audio hook points added for STT/TTS support.
  */
 static void
 test_hooks_all_points(void)
@@ -274,6 +281,10 @@ test_hooks_all_points(void)
 	lc_hooks_set_commands(hooks, LC_HOOK_PRE_PROMPT, (GStrv)cmds);
 	lc_hooks_set_commands(hooks, LC_HOOK_POST_PROMPT, (GStrv)cmds);
 	lc_hooks_set_commands(hooks, LC_HOOK_COMPACTION, (GStrv)cmds);
+	lc_hooks_set_commands(hooks, LC_HOOK_PRE_STT, (GStrv)cmds);
+	lc_hooks_set_commands(hooks, LC_HOOK_POST_STT, (GStrv)cmds);
+	lc_hooks_set_commands(hooks, LC_HOOK_PRE_TTS, (GStrv)cmds);
+	lc_hooks_set_commands(hooks, LC_HOOK_POST_TTS, (GStrv)cmds);
 
 	g_assert_true(lc_hooks_has_commands(hooks, LC_HOOK_SESSION_START));
 	g_assert_true(lc_hooks_has_commands(hooks, LC_HOOK_PRE_RECEIVE));
@@ -281,6 +292,10 @@ test_hooks_all_points(void)
 	g_assert_true(lc_hooks_has_commands(hooks, LC_HOOK_PRE_PROMPT));
 	g_assert_true(lc_hooks_has_commands(hooks, LC_HOOK_POST_PROMPT));
 	g_assert_true(lc_hooks_has_commands(hooks, LC_HOOK_COMPACTION));
+	g_assert_true(lc_hooks_has_commands(hooks, LC_HOOK_PRE_STT));
+	g_assert_true(lc_hooks_has_commands(hooks, LC_HOOK_POST_STT));
+	g_assert_true(lc_hooks_has_commands(hooks, LC_HOOK_PRE_TTS));
+	g_assert_true(lc_hooks_has_commands(hooks, LC_HOOK_POST_TTS));
 }
 
 /**
@@ -308,7 +323,7 @@ test_hooks_compaction_point(void)
 	                      "matrix", "!room:example.com",
 	                      "@user:example.com", "sess-key",
 	                      "Context compacted: 150000 -> 80000 tokens",
-	                      "150000", "80000");
+	                      "150000", "80000", NULL, NULL);
 	g_assert_nonnull(output);
 	g_assert_true(g_str_has_prefix(output, "compaction:150000:80000"));
 }
@@ -331,9 +346,179 @@ test_hooks_compaction_no_tokens(void)
 
 	output = lc_hooks_run(hooks, LC_HOOK_COMPACTION,
 	                      NULL, NULL, NULL, NULL, NULL,
-	                      NULL, NULL);
+	                      NULL, NULL, NULL, NULL);
 	g_assert_nonnull(output);
 	g_assert_true(g_str_has_prefix(output, "compaction"));
+}
+
+/**
+ * test_hooks_run_pre_stt:
+ *
+ * Verifies that LC_HOOK_PRE_STT fires and exposes LC_HOOK_AUDIO_PATH
+ * and LC_HOOK_AUDIO_MIME environment variables.
+ */
+static void
+test_hooks_run_pre_stt(void)
+{
+	g_autoptr(LcHooks) hooks = NULL;
+	g_autofree gchar *output = NULL;
+	const gchar *cmds[] = {
+		"echo $LC_HOOK_POINT:$LC_HOOK_AUDIO_MIME",
+		NULL
+	};
+
+	hooks = lc_hooks_new();
+	lc_hooks_set_commands(hooks, LC_HOOK_PRE_STT, (GStrv)cmds);
+
+	output = lc_hooks_run(hooks, LC_HOOK_PRE_STT,
+	                      "matrix", "!room:example.com",
+	                      "@user:example.com", "sess-key",
+	                      NULL, NULL, NULL,
+	                      "/tmp/audio.ogg", "audio/ogg");
+	g_assert_nonnull(output);
+	g_assert_true(g_str_has_prefix(output, "pre_stt:audio/ogg"));
+}
+
+/**
+ * test_hooks_run_pre_stt_audio_path:
+ *
+ * Verifies that LC_HOOK_AUDIO_PATH is exposed to PRE_STT hook commands.
+ */
+static void
+test_hooks_run_pre_stt_audio_path(void)
+{
+	g_autoptr(LcHooks) hooks = NULL;
+	g_autofree gchar *output = NULL;
+	const gchar *cmds[] = {
+		"echo $LC_HOOK_AUDIO_PATH",
+		NULL
+	};
+
+	hooks = lc_hooks_new();
+	lc_hooks_set_commands(hooks, LC_HOOK_PRE_STT, (GStrv)cmds);
+
+	output = lc_hooks_run(hooks, LC_HOOK_PRE_STT,
+	                      NULL, NULL, NULL, NULL, NULL,
+	                      NULL, NULL,
+	                      "/tmp/voice-clip.ogg", "audio/ogg");
+	g_assert_nonnull(output);
+	g_assert_true(g_str_has_prefix(output, "/tmp/voice-clip.ogg"));
+}
+
+/**
+ * test_hooks_run_post_stt:
+ *
+ * Verifies that LC_HOOK_POST_STT fires and exposes LC_HOOK_BODY
+ * with the transcribed text.  Stdout is the replacement text.
+ */
+static void
+test_hooks_run_post_stt(void)
+{
+	g_autoptr(LcHooks) hooks = NULL;
+	g_autofree gchar *output = NULL;
+	const gchar *cmds[] = {
+		"echo $LC_HOOK_POINT:$LC_HOOK_BODY",
+		NULL
+	};
+
+	hooks = lc_hooks_new();
+	lc_hooks_set_commands(hooks, LC_HOOK_POST_STT, (GStrv)cmds);
+
+	output = lc_hooks_run(hooks, LC_HOOK_POST_STT,
+	                      "matrix", "!room:example.com",
+	                      "@user:example.com", "sess-key",
+	                      "hello world", NULL, NULL, NULL, NULL);
+	g_assert_nonnull(output);
+	g_assert_true(g_str_has_prefix(output, "post_stt:hello world"));
+}
+
+/**
+ * test_hooks_run_pre_tts:
+ *
+ * Verifies that LC_HOOK_PRE_TTS fires and exposes LC_HOOK_BODY
+ * with the text to synthesize.  Stdout replaces the synthesis input.
+ */
+static void
+test_hooks_run_pre_tts(void)
+{
+	g_autoptr(LcHooks) hooks = NULL;
+	g_autofree gchar *output = NULL;
+	const gchar *cmds[] = {
+		"echo $LC_HOOK_POINT:$LC_HOOK_BODY",
+		NULL
+	};
+
+	hooks = lc_hooks_new();
+	lc_hooks_set_commands(hooks, LC_HOOK_PRE_TTS, (GStrv)cmds);
+
+	output = lc_hooks_run(hooks, LC_HOOK_PRE_TTS,
+	                      "matrix", "!room:example.com",
+	                      "@user:example.com", "sess-key",
+	                      "response text", NULL, NULL, NULL, NULL);
+	g_assert_nonnull(output);
+	g_assert_true(g_str_has_prefix(output, "pre_tts:response text"));
+}
+
+/**
+ * test_hooks_run_post_tts:
+ *
+ * Verifies that LC_HOOK_POST_TTS fires and exposes LC_HOOK_AUDIO_PATH
+ * with the path to the synthesized audio file.
+ */
+static void
+test_hooks_run_post_tts(void)
+{
+	g_autoptr(LcHooks) hooks = NULL;
+	g_autofree gchar *output = NULL;
+	const gchar *cmds[] = {
+		"echo $LC_HOOK_POINT:$LC_HOOK_AUDIO_PATH",
+		NULL
+	};
+
+	hooks = lc_hooks_new();
+	lc_hooks_set_commands(hooks, LC_HOOK_POST_TTS, (GStrv)cmds);
+
+	output = lc_hooks_run(hooks, LC_HOOK_POST_TTS,
+	                      "matrix", "!room:example.com",
+	                      "@user:example.com", "sess-key",
+	                      NULL, NULL, NULL,
+	                      "/tmp/tts-output.mp3", NULL);
+	g_assert_nonnull(output);
+	g_assert_true(g_str_has_prefix(output, "post_tts:/tmp/tts-output.mp3"));
+}
+
+/**
+ * test_hooks_audio_no_commands:
+ *
+ * Verifies that audio hook points with no commands registered return NULL.
+ */
+static void
+test_hooks_audio_no_commands(void)
+{
+	g_autoptr(LcHooks) hooks = NULL;
+	gchar *output;
+
+	hooks = lc_hooks_new();
+
+	output = lc_hooks_run(hooks, LC_HOOK_PRE_STT,
+	                      NULL, NULL, NULL, NULL, NULL,
+	                      NULL, NULL, "/tmp/audio.ogg", "audio/ogg");
+	g_assert_null(output);
+
+	output = lc_hooks_run(hooks, LC_HOOK_POST_STT,
+	                      NULL, NULL, NULL, NULL, "transcribed",
+	                      NULL, NULL, NULL, NULL);
+	g_assert_null(output);
+
+	output = lc_hooks_run(hooks, LC_HOOK_PRE_TTS,
+	                      NULL, NULL, NULL, NULL, "synthesize me",
+	                      NULL, NULL, NULL, NULL);
+	g_assert_null(output);
+
+	output = lc_hooks_run(hooks, LC_HOOK_POST_TTS,
+	                      NULL, NULL, NULL, NULL, NULL,
+	                      NULL, NULL, "/tmp/tts.mp3", NULL);
+	g_assert_null(output);
 }
 
 /* ========================================================================= */
@@ -362,6 +547,14 @@ main(int argc, char *argv[])
 	                test_hooks_compaction_point);
 	g_test_add_func("/hooks/compaction-no-tokens",
 	                test_hooks_compaction_no_tokens);
+	g_test_add_func("/hooks/run-pre-stt", test_hooks_run_pre_stt);
+	g_test_add_func("/hooks/run-pre-stt-audio-path",
+	                test_hooks_run_pre_stt_audio_path);
+	g_test_add_func("/hooks/run-post-stt", test_hooks_run_post_stt);
+	g_test_add_func("/hooks/run-pre-tts", test_hooks_run_pre_tts);
+	g_test_add_func("/hooks/run-post-tts", test_hooks_run_post_tts);
+	g_test_add_func("/hooks/audio-no-commands",
+	                test_hooks_audio_no_commands);
 
 	return g_test_run();
 }

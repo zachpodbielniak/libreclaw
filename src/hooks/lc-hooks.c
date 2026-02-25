@@ -12,7 +12,7 @@
 #include <string.h>
 
 /* Number of hook points in the LcHookPoint enum */
-#define LC_HOOK_POINT_COUNT (6)
+#define LC_HOOK_POINT_COUNT (10)
 
 /**
  * _LcHooks:
@@ -65,6 +65,10 @@ hook_point_name(LcHookPoint point)
 	case LC_HOOK_PRE_PROMPT:    return "pre_prompt";
 	case LC_HOOK_POST_PROMPT:   return "post_prompt";
 	case LC_HOOK_COMPACTION:    return "compaction";
+	case LC_HOOK_PRE_STT:      return "pre_stt";
+	case LC_HOOK_POST_STT:     return "post_stt";
+	case LC_HOOK_PRE_TTS:      return "pre_tts";
+	case LC_HOOK_POST_TTS:     return "post_tts";
 	default:                    return "unknown";
 	}
 }
@@ -234,7 +238,9 @@ lc_hooks_run(
     const gchar   *session_key,
     const gchar   *body,
     const gchar   *prev_tokens_str,
-    const gchar   *curr_tokens_str
+    const gchar   *curr_tokens_str,
+    const gchar   *audio_path,
+    const gchar   *audio_mime
 ){
 	GStrv    cmds;
 	gchar  **cmd;
@@ -299,6 +305,16 @@ lc_hooks_run(
 			g_ptr_array_add(env_builder,
 			    g_strdup_printf("LC_HOOK_CURR_TOKENS=%s",
 			                   curr_tokens_str));
+
+		if (audio_path != NULL)
+			g_ptr_array_add(env_builder,
+			    g_strdup_printf("LC_HOOK_AUDIO_PATH=%s",
+			                   audio_path));
+
+		if (audio_mime != NULL)
+			g_ptr_array_add(env_builder,
+			    g_strdup_printf("LC_HOOK_AUDIO_MIME=%s",
+			                   audio_mime));
 
 		g_ptr_array_add(env_builder, NULL);  /* NULL-terminate */
 

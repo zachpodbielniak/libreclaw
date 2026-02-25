@@ -2,6 +2,28 @@
 #
 # Copy this to ~/.libreclaw/config.yaml and edit as needed.
 
+# ──────────────────────────────────────────────────────────
+# Startup Notifications
+# ──────────────────────────────────────────────────────────
+#
+# Send messages to channels when LibreClaw comes online.
+# Fires on every startup (not just after !restart).
+#
+# Fields:
+#   channel  - channel ID (required): "matrix", "local", etc.
+#   room     - room ID (optional, required for Matrix)
+#   message  - message body (required)
+#   thread   - thread ID to reply into (optional)
+#
+# startup:
+#   notify:
+#     - channel: "matrix"
+#       room: "!yourDMroom:matrix.example.com"
+#       message: "LibreClaw back online."
+#     - channel: "matrix"
+#       room: "!teamroom:matrix.example.com"
+#       message: "Service restarted and ready."
+
 agent:
   name: "libreclaw"
   workspace: "~/Documents/libreclaw"
@@ -252,6 +274,113 @@ session:
 #   # pre_receive: []
 #   # post_receive: []
 #   # post_prompt: []
+
+# ──────────────────────────────────────────────────────────
+# Audio (STT / TTS)
+# ──────────────────────────────────────────────────────────
+#
+# Speech-to-text (STT) transcribes inbound voice messages before
+# they reach the AI. Text-to-speech (TTS) synthesizes an audio
+# attachment alongside the outbound text response.
+#
+# Config inherits: global -> channel -> room -> $OVERRIDE()
+#
+# STT providers: "whisper" (OpenAI API), "whisper-cpp" (local HTTP),
+#                "whisper-cli" (subprocess)
+# TTS providers: "elevenlabs", "command" (pipe to local binary)
+#
+# Per-message override:
+#   $OVERRIDE(stt=whisper-cpp,tts=elevenlabs,voice=adam) your message
+#   $OVERRIDE(stt=off,tts=off) disable audio for this message
+
+# audio:
+#   stt:
+#     enabled: true
+#     provider: "whisper"
+#     options:
+#       api_key_env: "OPENAI_API_KEY"
+#       model: "whisper-1"
+#       # base_url: "https://api.openai.com/v1"
+#   tts:
+#     enabled: false
+#     provider: "elevenlabs"
+#     voice: "rachel"
+#     options:
+#       api_key_env: "ELEVENLABS_API_KEY"
+#       # voice_id: "21m00Tcm4TlvDq8ikWAM"
+#       # model_id: "eleven_monolingual_v1"
+
+# Alternative STT providers:
+#
+# whisper-cpp (local HTTP server — requires whisper-server running):
+#   audio:
+#     stt:
+#       enabled: true
+#       provider: "whisper-cpp"
+#       options:
+#         host: "localhost"
+#         port: "8080"
+#         language: "en"         # optional, auto-detect if omitted
+#         translate: "false"     # translate to English if true
+#
+# whisper-cli (subprocess — no server needed):
+#   audio:
+#     stt:
+#       enabled: true
+#       provider: "whisper-cli"
+#       options:
+#         binary: "whisper-cli"                        # or absolute path
+#         model: "/var/lib/whisper/ggml-base.en.bin"   # required
+#         language: "en"
+#         translate: "false"
+#         threads: "4"
+
+# Alternative TTS providers:
+#
+# command (pipe text to a local command):
+#   audio:
+#     tts:
+#       enabled: true
+#       provider: "command"
+#       options:
+#         command_template: "piper --model /path/to/model.onnx --output-raw"
+#         output_mime_type: "audio/wav"
+
+# Per-channel and per-room audio overrides:
+#
+# channels:
+#   matrix:
+#     audio:                       # channel-level override
+#       stt:
+#         provider: "whisper-cpp"
+#         options:
+#           host: "localhost"
+#           port: "8080"
+#       tts:
+#         voice: "adam"            # override voice; inherit rest
+#     rooms:
+#       - room_id: "!quiet:matrix.example.com"
+#         audio:
+#           stt:
+#             enabled: false       # no STT in this room
+#           tts:
+#             enabled: false       # no TTS in this room
+#       - room_id: "!voice:matrix.example.com"
+#         audio:
+#           tts:
+#             enabled: true
+#             voice: "bella"
+
+# Audio hooks (shell commands):
+# hooks:
+#   pre_stt:
+#     - "/usr/local/bin/pre-stt-hook.sh"
+#   post_stt:
+#     - "/usr/local/bin/post-stt-hook.sh"
+#   pre_tts:
+#     - "/usr/local/bin/pre-tts-hook.sh"
+#   post_tts:
+#     - "/usr/local/bin/post-tts-hook.sh"
 
 # ──────────────────────────────────────────────────────────
 # Heartbeat

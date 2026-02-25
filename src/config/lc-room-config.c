@@ -16,9 +16,10 @@
  * boxed type -- no GObject overhead.
  */
 struct _LcRoomConfig {
-    gchar *room_id;
-    gchar *model;             /* nullable: per-room model override     */
-    gchar *routing_profile;   /* nullable: per-room routing profile    */
+    gchar         *room_id;
+    gchar         *model;             /* nullable: per-room model override     */
+    gchar         *routing_profile;   /* nullable: per-room routing profile    */
+    LcAudioConfig *audio_override;    /* nullable: per-room audio override     */
 };
 
 G_DEFINE_BOXED_TYPE(LcRoomConfig, lc_room_config,
@@ -39,7 +40,8 @@ LcRoomConfig *
 lc_room_config_new(
     const gchar *room_id,
     const gchar *model,
-    const gchar *routing_profile
+    const gchar *routing_profile,
+    const LcAudioConfig *audio_override
 ){
     LcRoomConfig *rc;
 
@@ -49,6 +51,8 @@ lc_room_config_new(
     rc->room_id         = g_strdup(room_id);
     rc->model           = g_strdup(model);
     rc->routing_profile = g_strdup(routing_profile);
+    rc->audio_override  = audio_override != NULL
+                            ? lc_audio_config_copy(audio_override) : NULL;
 
     return rc;
 }
@@ -65,7 +69,8 @@ LcRoomConfig *
 lc_room_config_copy(const LcRoomConfig *rc)
 {
     g_return_val_if_fail(rc != NULL, NULL);
-    return lc_room_config_new(rc->room_id, rc->model, rc->routing_profile);
+    return lc_room_config_new(rc->room_id, rc->model, rc->routing_profile,
+                              rc->audio_override);
 }
 
 /**
@@ -83,6 +88,8 @@ lc_room_config_free(LcRoomConfig *rc)
     g_free(rc->room_id);
     g_free(rc->model);
     g_free(rc->routing_profile);
+    if (rc->audio_override != NULL)
+        lc_audio_config_free(rc->audio_override);
     g_slice_free(LcRoomConfig, rc);
 }
 
@@ -122,4 +129,11 @@ lc_room_config_get_routing_profile(const LcRoomConfig *rc)
 {
     g_return_val_if_fail(rc != NULL, NULL);
     return rc->routing_profile;
+}
+
+const LcAudioConfig *
+lc_room_config_get_audio_override(const LcRoomConfig *rc)
+{
+    g_return_val_if_fail(rc != NULL, NULL);
+    return rc->audio_override;
 }

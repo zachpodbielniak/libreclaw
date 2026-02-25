@@ -41,6 +41,7 @@ typedef struct _LcSessionManager LcSessionManager;
 typedef struct _LcConfig LcConfig;
 typedef struct _LcRoomConfig LcRoomConfig;
 typedef struct _LcProviderConfig LcProviderConfig;
+typedef struct _LcStartupNotify LcStartupNotify;
 
 /* Cron types */
 typedef struct _LcCronScheduler LcCronScheduler;
@@ -61,6 +62,13 @@ typedef struct _LcPluginManager LcPluginManager;
 
 /* Database types (LcDatabase is an interface) */
 typedef struct _LcDatabase LcDatabase;
+
+/* Audio types (STT/TTS interfaces and manager) */
+typedef struct _LcAudioConfig LcAudioConfig;
+typedef struct _LcSttProvider LcSttProvider;
+typedef struct _LcTtsProvider LcTtsProvider;
+typedef struct _LcAudioFilter LcAudioFilter;
+typedef struct _LcAudioManager LcAudioManager;
 
 /* Routing types */
 typedef struct _LcRoutingConfig LcRoutingConfig;

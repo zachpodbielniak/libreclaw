@@ -628,7 +628,7 @@ run_session_start_hooks(
         lc_inbound_message_get_sender_id(msg),
         self->session_key,
         lc_inbound_message_get_body(msg),
-        NULL, NULL
+        NULL, NULL, NULL, NULL
     );
 
     if (output == NULL)
@@ -722,7 +722,7 @@ process_message_thread_func(
                 lc_inbound_message_get_sender_id(msg),
                 self->session_key,
                 body,
-                NULL, NULL
+                NULL, NULL, NULL, NULL
             );
         }
 
@@ -929,7 +929,7 @@ process_message_thread_func(
             lc_inbound_message_get_room_id(msg),
             lc_inbound_message_get_sender_id(msg),
             self->session_key, comp_body,
-            prev_str, curr_str));
+            prev_str, curr_str, NULL, NULL));
 
         self->compaction_prev = -1;
     }
@@ -950,7 +950,7 @@ process_message_thread_func(
                 lc_inbound_message_get_sender_id(msg),
                 self->session_key,
                 response_text,
-                NULL, NULL
+                NULL, NULL, NULL, NULL
             );
         }
 

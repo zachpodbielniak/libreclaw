@@ -67,6 +67,8 @@ typedef struct {
     gchar            *room_id;
     gchar            *tracked_message_id;
     guint             typing_timer_id;
+    gchar            *tts_override;
+    gchar            *voice_override;
 } MessageHandlerData;
 
 static MessageHandlerData *
@@ -84,6 +86,8 @@ message_handler_data_new(
     data->room_id            = g_strdup(lc_inbound_message_get_room_id(inbound));
     data->tracked_message_id = NULL;
     data->typing_timer_id    = 0;
+    data->tts_override       = NULL;
+    data->voice_override     = NULL;
 
     return data;
 }
@@ -105,6 +109,8 @@ message_handler_data_free(MessageHandlerData *data)
     g_free(data->channel_id);
     g_free(data->room_id);
     g_free(data->tracked_message_id);
+    g_free(data->tts_override);
+    g_free(data->voice_override);
     g_slice_free(MessageHandlerData, data);
 }
 
@@ -135,6 +141,7 @@ struct _LcApp {
     LcAuditLog       *audit_log;
     LcSkillManager   *skill_manager;
     LcDashboard      *dashboard;
+    LcAudioManager   *audio_manager;
     GHashTable       *provider_table;  /* name -> LcActiveProvider (owned) */
     GMainLoop        *main_loop;
     GFileMonitor     *config_monitor;
@@ -547,6 +554,7 @@ lc_app_dispose(GObject *object)
     g_clear_object(&self->dashboard);
     g_clear_object(&self->audit_log);
     g_clear_object(&self->skill_manager);
+    g_clear_object(&self->audio_manager);
 
     if (self->database != NULL) {
         lc_database_close(self->database);
@@ -583,6 +591,7 @@ lc_app_init(LcApp *self)
     self->audit_log         = NULL;
     self->skill_manager     = NULL;
     self->dashboard         = NULL;
+    self->audio_manager     = NULL;
     self->main_loop         = NULL;
     self->config_monitor     = NULL;
     self->config_reload_time = 0;
@@ -1600,6 +1609,167 @@ lc_app_run(LcApp *self)
         }
     }
 
+    /* ---- 7b. Set up audio manager from config ---- */
+    {
+        LcAudioConfig *resolved_ac;
+
+        resolved_ac = lc_config_resolve_audio_config(self->config,
+                                                      NULL, NULL);
+        self->audio_manager = lc_audio_manager_new(resolved_ac);
+        lc_audio_config_free(resolved_ac);
+
+        /* Register built-in STT providers based on config options */
+        {
+            const LcAudioConfig *global_ac;
+
+            global_ac = lc_config_get_audio_config(self->config);
+            if (global_ac != NULL) {
+                GHashTable  *stt_opts;
+                GHashTable  *tts_opts;
+                const gchar *stt_name;
+                const gchar *tts_name;
+
+                stt_name = lc_audio_config_get_stt_provider_name(global_ac);
+                tts_name = lc_audio_config_get_tts_provider_name(global_ac);
+                stt_opts = lc_audio_config_get_stt_options(global_ac);
+                tts_opts = lc_audio_config_get_tts_options(global_ac);
+
+                /* STT providers */
+                if (g_strcmp0(stt_name, "whisper") == 0) {
+                    const gchar *w_api_key = NULL;
+                    const gchar *w_model   = NULL;
+                    const gchar *w_base    = NULL;
+                    LcWhisperStt *ws;
+
+                    if (stt_opts != NULL) {
+                        w_api_key = g_hash_table_lookup(stt_opts,
+                                                        "api_key_env");
+                        w_model   = g_hash_table_lookup(stt_opts,
+                                                        "model");
+                        w_base    = g_hash_table_lookup(stt_opts,
+                                                        "base_url");
+                    }
+                    ws = lc_whisper_stt_new(w_api_key, w_model, w_base);
+                    lc_audio_manager_register_stt(self->audio_manager,
+                                                  LC_STT_PROVIDER(ws));
+                    g_object_unref(ws);
+                }
+                else if (g_strcmp0(stt_name, "whisper-cpp") == 0) {
+                    const gchar *host     = NULL;
+                    const gchar *port_str = NULL;
+                    const gchar *lang     = NULL;
+                    const gchar *xlate    = NULL;
+                    guint port_val = 0;
+                    LcWhisperCppStt *wc;
+
+                    if (stt_opts != NULL) {
+                        host     = g_hash_table_lookup(stt_opts, "host");
+                        port_str = g_hash_table_lookup(stt_opts, "port");
+                        lang     = g_hash_table_lookup(stt_opts, "language");
+                        xlate    = g_hash_table_lookup(stt_opts, "translate");
+                    }
+                    if (port_str != NULL)
+                        port_val = (guint)g_ascii_strtoull(port_str, NULL, 10);
+                    wc = lc_whisper_cpp_stt_new(
+                        host, port_val, lang,
+                        g_strcmp0(xlate, "true") == 0);
+                    lc_audio_manager_register_stt(self->audio_manager,
+                                                  LC_STT_PROVIDER(wc));
+                    g_object_unref(wc);
+                }
+                else if (g_strcmp0(stt_name, "whisper-cli") == 0) {
+                    const gchar *wl_bin     = NULL;
+                    const gchar *wl_model   = NULL;
+                    const gchar *wl_lang    = NULL;
+                    const gchar *wl_xlate   = NULL;
+                    const gchar *wl_thr_s   = NULL;
+                    guint wl_thr_val = 0;
+                    LcWhisperCliStt *wl;
+
+                    if (stt_opts != NULL) {
+                        wl_bin    = g_hash_table_lookup(stt_opts, "binary");
+                        wl_model  = g_hash_table_lookup(stt_opts, "model");
+                        wl_lang   = g_hash_table_lookup(stt_opts, "language");
+                        wl_xlate  = g_hash_table_lookup(stt_opts, "translate");
+                        wl_thr_s  = g_hash_table_lookup(stt_opts, "threads");
+                    }
+                    if (wl_thr_s != NULL)
+                        wl_thr_val = (guint)g_ascii_strtoull(
+                            wl_thr_s, NULL, 10);
+                    wl = lc_whisper_cli_stt_new(
+                        wl_bin, wl_model, wl_lang,
+                        g_strcmp0(wl_xlate, "true") == 0,
+                        wl_thr_val);
+                    lc_audio_manager_register_stt(self->audio_manager,
+                                                  LC_STT_PROVIDER(wl));
+                    g_object_unref(wl);
+                }
+
+                /* TTS providers */
+                if (g_strcmp0(tts_name, "elevenlabs") == 0) {
+                    const gchar *api_key_env = NULL;
+                    const gchar *voice_id    = NULL;
+                    const gchar *model_id    = NULL;
+                    LcElevenlabsTts *el;
+
+                    if (tts_opts != NULL) {
+                        api_key_env = g_hash_table_lookup(tts_opts,
+                                                          "api_key_env");
+                        voice_id    = g_hash_table_lookup(tts_opts,
+                                                          "voice_id");
+                        model_id    = g_hash_table_lookup(tts_opts,
+                                                          "model_id");
+                    }
+                    el = lc_elevenlabs_tts_new(api_key_env, voice_id,
+                                               model_id);
+                    lc_audio_manager_register_tts(self->audio_manager,
+                                                  LC_TTS_PROVIDER(el));
+                    g_object_unref(el);
+                }
+                else if (g_strcmp0(tts_name, "command") == 0) {
+                    const gchar *command   = NULL;
+                    const gchar *mime_type = NULL;
+                    LcCommandTts *ct;
+
+                    if (tts_opts != NULL) {
+                        command   = g_hash_table_lookup(tts_opts,
+                                                        "command_template");
+                        mime_type = g_hash_table_lookup(tts_opts,
+                                                        "output_mime_type");
+                    }
+                    ct = lc_command_tts_new(command, mime_type);
+                    lc_audio_manager_register_tts(self->audio_manager,
+                                                  LC_TTS_PROVIDER(ct));
+                    g_object_unref(ct);
+                }
+            }
+        }
+
+        /* Register audio filter plugins (if any) */
+        if (self->plugin_manager != NULL) {
+            GPtrArray *af_plugins;
+            guint      afi;
+
+            af_plugins = lc_plugin_manager_get_audio_filter_plugins(
+                self->plugin_manager);
+            for (afi = 0; afi < af_plugins->len; afi++) {
+                lc_audio_manager_add_filter(
+                    self->audio_manager,
+                    LC_AUDIO_FILTER(
+                        g_ptr_array_index(af_plugins, afi)));
+            }
+        }
+
+        if (lc_audio_manager_is_stt_enabled(self->audio_manager))
+            g_info("Audio: STT enabled (provider=%s)",
+                   lc_audio_config_get_stt_provider_name(
+                       lc_config_get_audio_config(self->config)));
+        if (lc_audio_manager_is_tts_enabled(self->audio_manager))
+            g_info("Audio: TTS enabled (provider=%s)",
+                   lc_audio_config_get_tts_provider_name(
+                       lc_config_get_audio_config(self->config)));
+    }
+
     /* ---- 8. Connect message-received signal ---- */
     g_signal_connect(self->channel_manager, "message-received",
                      G_CALLBACK(on_message_received), self);
@@ -1876,6 +2046,47 @@ on_channels_connected(
             g_info("Resumed %u in-flight message(s) from previous run",
                    resumed);
     }
+
+    /* ---- Send startup notifications ---- */
+    {
+        GPtrArray *notify_list;
+        guint      ni;
+
+        notify_list = lc_config_get_startup_notify(self->config);
+        if (notify_list != NULL) {
+            for (ni = 0; ni < notify_list->len; ni++) {
+                LcStartupNotify   *sn;
+                LcChannel         *chan;
+                LcOutboundMessage *note;
+
+                sn = (LcStartupNotify *)g_ptr_array_index(notify_list, ni);
+
+                chan = lc_channel_manager_get_channel(
+                    self->channel_manager, sn->channel);
+                if (chan == NULL) {
+                    g_warning("startup.notify[%u]: channel '%s' not found",
+                              ni, sn->channel);
+                    continue;
+                }
+
+                note = lc_outbound_message_new(
+                    sn->channel,
+                    sn->room,
+                    NULL,           /* target_user */
+                    sn->message,
+                    NULL,           /* html_body   */
+                    sn->thread
+                );
+
+                lc_channel_send_message_async(chan, note, NULL, NULL, NULL);
+                lc_outbound_message_free(note);
+
+                g_info("Sent startup notification to channel '%s' room '%s'",
+                       sn->channel,
+                       sn->room != NULL ? sn->room : "(none)");
+            }
+        }
+    }
 }
 
 /**
@@ -2009,6 +2220,9 @@ on_message_received(
     LcInboundMessage   *filtered_msg = NULL;
     gboolean            has_prompt_override = FALSE;
     g_autofree gchar   *prompt_override_model = NULL;
+    g_autofree gchar   *stt_override = NULL;
+    g_autofree gchar   *tts_override = NULL;
+    g_autofree gchar   *voice_override = NULL;
 
     (void)manager;
 
@@ -2037,7 +2251,7 @@ on_message_received(
                 lc_inbound_message_get_sender_id(msg),
                 NULL,  /* no session key yet */
                 lc_inbound_message_get_body(msg),
-                NULL, NULL
+                NULL, NULL, NULL, NULL
             );
 
             if (output != NULL) {
@@ -2938,7 +3152,7 @@ on_message_received(
                 lc_inbound_message_get_sender_id(filtered_msg),
                 NULL,  /* no session key yet */
                 lc_inbound_message_get_body(filtered_msg),
-                NULL, NULL
+                NULL, NULL, NULL, NULL
             );
 
             if (output != NULL) {
@@ -3022,6 +3236,23 @@ on_message_received(
             if (model_val != NULL)
                 prompt_override_model = g_strdup(model_val);
 
+            /* Audio overrides */
+            {
+                const gchar *sv;
+
+                sv = g_hash_table_lookup(overrides, "stt");
+                if (sv != NULL)
+                    stt_override = g_strdup(sv);
+
+                sv = g_hash_table_lookup(overrides, "tts");
+                if (sv != NULL)
+                    tts_override = g_strdup(sv);
+
+                sv = g_hash_table_lookup(overrides, "voice");
+                if (sv != NULL)
+                    voice_override = g_strdup(sv);
+            }
+
             /* Replace filtered_msg with the stripped body, preserving attachments */
             stripped_msg = lc_inbound_message_new(
                 lc_inbound_message_get_channel_id(filtered_msg),
@@ -3047,6 +3278,204 @@ on_message_received(
             has_prompt_override = TRUE;
             g_hash_table_unref(overrides);
         }
+    }
+
+    /* ---- 3d. Inbound STT: transcribe audio attachments ---- */
+    if (self->audio_manager != NULL
+        && g_strcmp0(stt_override, "off") != 0)
+    {
+        GPtrArray   *atts;
+        gboolean     stt_active;
+        LcAudioConfig *msg_ac = NULL;
+
+        /* Resolve per-channel/room audio config */
+        msg_ac = lc_config_resolve_audio_config(
+            self->config,
+            lc_inbound_message_get_channel_id(filtered_msg),
+            lc_inbound_message_get_room_id(filtered_msg));
+
+        stt_active = (stt_override != NULL)
+            ? TRUE
+            : (msg_ac != NULL
+               && lc_audio_config_get_stt_enabled(msg_ac) == 1);
+
+        if (stt_active) {
+            atts = lc_inbound_message_get_attachments(filtered_msg);
+            if (atts != NULL) {
+                guint aidx;
+
+                for (aidx = 0; aidx < atts->len; aidx++) {
+                    LcAttachment *att;
+                    const gchar  *att_path;
+                    const gchar  *att_mime;
+                    GBytes       *audio_bytes = NULL;
+
+                    att = (LcAttachment *)g_ptr_array_index(atts, aidx);
+                    if (lc_attachment_get_kind(att) != LC_ATTACHMENT_KIND_AUDIO)
+                        continue;
+
+                    att_mime = lc_attachment_get_mime_type(att);
+                    att_path = lc_attachment_get_file_path(att);
+
+                    /* Load audio data from local file path */
+                    if (att_path != NULL) {
+                        gchar  *contents = NULL;
+                        gsize   len = 0;
+                        GError *ferr = NULL;
+
+                        if (g_file_get_contents(att_path, &contents,
+                                                &len, &ferr))
+                        {
+                            audio_bytes = g_bytes_new_take(contents, len);
+                        } else {
+                            g_warning("STT: failed to read %s: %s",
+                                      att_path, ferr->message);
+                            g_error_free(ferr);
+                        }
+                    }
+
+                    if (audio_bytes != NULL) {
+                        GError *stt_err  = NULL;
+                        gchar  *transcript;
+                        LcHooks *hooks;
+
+                        /* Pre-STT shell hooks */
+                        hooks = lc_config_get_hooks(self->config);
+                        if (hooks != NULL
+                            && lc_hooks_has_commands(hooks,
+                                                    LC_HOOK_PRE_STT))
+                        {
+                            lc_hooks_run(
+                                hooks, LC_HOOK_PRE_STT,
+                                lc_inbound_message_get_channel_id(
+                                    filtered_msg),
+                                lc_inbound_message_get_room_id(
+                                    filtered_msg),
+                                lc_inbound_message_get_sender_id(
+                                    filtered_msg),
+                                NULL,
+                                lc_inbound_message_get_body(
+                                    filtered_msg),
+                                NULL, NULL,
+                                att_path, att_mime);
+                        }
+
+                        transcript =
+                            lc_audio_manager_transcribe_sync(
+                                self->audio_manager,
+                                audio_bytes,
+                                att_mime,
+                                lc_inbound_message_get_channel_id(
+                                    filtered_msg),
+                                lc_inbound_message_get_room_id(
+                                    filtered_msg),
+                                lc_inbound_message_get_sender_id(
+                                    filtered_msg),
+                                stt_override,
+                                &stt_err);
+
+                        g_bytes_unref(audio_bytes);
+
+                        if (transcript != NULL) {
+                            LcInboundMessage *stt_msg;
+                            g_autofree gchar *new_body = NULL;
+                            GPtrArray        *old_atts;
+                            guint             si;
+
+                            /* Post-STT shell hooks (may replace text) */
+                            if (hooks != NULL
+                                && lc_hooks_has_commands(hooks,
+                                                        LC_HOOK_POST_STT))
+                            {
+                                g_autofree gchar *hook_out = NULL;
+
+                                hook_out = lc_hooks_run(
+                                    hooks, LC_HOOK_POST_STT,
+                                    lc_inbound_message_get_channel_id(
+                                        filtered_msg),
+                                    lc_inbound_message_get_room_id(
+                                        filtered_msg),
+                                    lc_inbound_message_get_sender_id(
+                                        filtered_msg),
+                                    NULL, transcript,
+                                    NULL, NULL, NULL, NULL);
+
+                                if (hook_out != NULL
+                                    && hook_out[0] != '\0')
+                                {
+                                    g_free(transcript);
+                                    transcript = g_strdup(hook_out);
+                                }
+                            }
+
+                            /* Prepend transcript to body */
+                            if (lc_inbound_message_get_body(
+                                    filtered_msg) != NULL
+                                && lc_inbound_message_get_body(
+                                    filtered_msg)[0] != '\0')
+                            {
+                                new_body = g_strdup_printf(
+                                    "[Transcribed audio]: %s\n%s",
+                                    transcript,
+                                    lc_inbound_message_get_body(
+                                        filtered_msg));
+                            } else {
+                                new_body = g_strdup_printf(
+                                    "[Transcribed audio]: %s",
+                                    transcript);
+                            }
+
+                            g_free(transcript);
+
+                            stt_msg = lc_inbound_message_new(
+                                lc_inbound_message_get_channel_id(
+                                    filtered_msg),
+                                lc_inbound_message_get_sender_id(
+                                    filtered_msg),
+                                lc_inbound_message_get_sender_name(
+                                    filtered_msg),
+                                lc_inbound_message_get_room_id(
+                                    filtered_msg),
+                                lc_inbound_message_get_thread_id(
+                                    filtered_msg),
+                                new_body,
+                                lc_inbound_message_get_timestamp(
+                                    filtered_msg)
+                            );
+                            old_atts = lc_inbound_message_get_attachments(
+                                filtered_msg);
+                            if (old_atts != NULL) {
+                                for (si = 0; si < old_atts->len; si++) {
+                                    lc_inbound_message_add_attachment(
+                                        stt_msg,
+                                        lc_attachment_copy(
+                                            (LcAttachment *)
+                                            g_ptr_array_index(
+                                                old_atts, si)));
+                                }
+                            }
+                            lc_inbound_message_free(filtered_msg);
+                            filtered_msg = stt_msg;
+
+                            g_info("STT: transcribed audio "
+                                   "attachment (%s)",
+                                   att_mime != NULL
+                                       ? att_mime : "unknown");
+
+                            /* Only transcribe the first audio
+                             * attachment per message */
+                            break;
+                        } else if (stt_err != NULL) {
+                            g_warning("STT: transcription failed: %s",
+                                      stt_err->message);
+                            g_error_free(stt_err);
+                        }
+                    }
+                }
+            }
+        }
+
+        lc_audio_config_free(msg_ac);
     }
 
     /* ---- 4. Resolve session key ---- */
@@ -3215,6 +3644,8 @@ on_message_received(
     /* build context for the async finish callback */
     data = message_handler_data_new(self, filtered_msg,
                                     lc_channel_get_id(channel));
+    data->tts_override   = g_strdup(tts_override);
+    data->voice_override = g_strdup(voice_override);
 
     /* Track in-flight message if channel has tracking enabled */
     {
@@ -3384,6 +3815,139 @@ on_process_message_finish(
                 goto out;
             }
         }
+    }
+
+    /* Outbound TTS: synthesize audio from response text */
+    if (app->audio_manager != NULL
+        && g_strcmp0(data->tts_override, "off") != 0)
+    {
+        LcAudioConfig *tts_ac;
+        gboolean       tts_active;
+
+        tts_ac = lc_config_resolve_audio_config(
+            app->config, data->channel_id, data->room_id);
+
+        tts_active = (data->tts_override != NULL)
+            ? TRUE
+            : (tts_ac != NULL
+               && lc_audio_config_get_tts_enabled(tts_ac) == 1);
+
+        if (tts_active) {
+            GError *tts_err = NULL;
+            gchar  *out_mime = NULL;
+            GBytes *tts_audio;
+            LcHooks *hooks;
+
+            hooks = lc_config_get_hooks(app->config);
+
+            /* Pre-TTS shell hooks (may replace text) */
+            {
+                const gchar *tts_text;
+                g_autofree gchar *hook_text = NULL;
+
+                tts_text = lc_outbound_message_get_body(outbound);
+
+                if (hooks != NULL
+                    && lc_hooks_has_commands(hooks, LC_HOOK_PRE_TTS))
+                {
+                    hook_text = lc_hooks_run(
+                        hooks, LC_HOOK_PRE_TTS,
+                        data->channel_id, data->room_id,
+                        NULL, NULL, tts_text,
+                        NULL, NULL, NULL, NULL);
+
+                    if (hook_text != NULL && hook_text[0] != '\0')
+                        tts_text = hook_text;
+                }
+
+                tts_audio = lc_audio_manager_synthesize_sync(
+                    app->audio_manager,
+                    tts_text,
+                    data->channel_id,
+                    data->room_id,
+                    data->tts_override,
+                    data->voice_override,
+                    &out_mime,
+                    &tts_err);
+            }
+
+            if (tts_audio != NULL) {
+                LcAttachment *tts_att;
+                g_autofree gchar *tmp_path = NULL;
+                GError *ferr = NULL;
+                const gchar *ext;
+                gint fd;
+
+                /* Determine file extension from MIME type */
+                if (g_strcmp0(out_mime, "audio/mpeg") == 0)
+                    ext = ".mp3";
+                else if (g_strcmp0(out_mime, "audio/ogg") == 0)
+                    ext = ".ogg";
+                else if (g_strcmp0(out_mime, "audio/wav") == 0
+                         || g_strcmp0(out_mime, "audio/x-wav") == 0)
+                    ext = ".wav";
+                else
+                    ext = ".audio";
+
+                /* Write to a temp file for the channel to upload */
+                {
+                    gchar *tmpl;
+                    tmpl = g_strconcat("lc-tts-XXXXXX", ext, NULL);
+                    fd = g_file_open_tmp(tmpl, &tmp_path, &ferr);
+                    g_free(tmpl);
+                }
+
+                if (fd >= 0) {
+                    gconstpointer data_ptr;
+                    gsize         data_len;
+
+                    data_ptr = g_bytes_get_data(tts_audio, &data_len);
+                    if (write(fd, data_ptr, data_len) < 0)
+                        g_warning("TTS: failed to write temp file");
+                    close(fd);
+
+                    tts_att = lc_attachment_new(
+                        LC_ATTACHMENT_KIND_AUDIO,
+                        "tts-response",
+                        out_mime,
+                        NULL,       /* url */
+                        tmp_path,
+                        (gint64)data_len);
+                    lc_outbound_message_add_attachment(outbound,
+                                                       tts_att);
+
+                    /* Post-TTS shell hooks */
+                    if (hooks != NULL
+                        && lc_hooks_has_commands(hooks,
+                                                LC_HOOK_POST_TTS))
+                    {
+                        lc_hooks_run(
+                            hooks, LC_HOOK_POST_TTS,
+                            data->channel_id, data->room_id,
+                            NULL, NULL, NULL,
+                            NULL, NULL,
+                            tmp_path, out_mime);
+                    }
+
+                    g_info("TTS: synthesized %zu bytes (%s)",
+                           data_len, out_mime);
+                } else {
+                    g_warning("TTS: failed to create temp file: %s",
+                              ferr->message);
+                    g_error_free(ferr);
+                }
+
+                g_bytes_unref(tts_audio);
+            } else if (tts_err != NULL) {
+                g_warning("TTS: synthesis failed: %s",
+                          tts_err->message);
+                g_error_free(tts_err);
+            }
+
+            g_free(out_mime);
+        }
+
+        lc_audio_config_free(tts_ac);
     }
 
     /* look up the originating channel and send the response */

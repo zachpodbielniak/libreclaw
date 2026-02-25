@@ -80,6 +80,7 @@ struct _LcPluginManager {
     GPtrArray *filter_plugins;    /* (element-type LcPlugin*) weak refs */
     GPtrArray *command_plugins;   /* (element-type LcPlugin*) weak refs */
     GPtrArray *channel_plugins;   /* (element-type LcPlugin*) weak refs */
+    GPtrArray *audio_filter_plugins; /* (element-type LcPlugin*) weak refs */
 };
 
 G_DEFINE_FINAL_TYPE(LcPluginManager, lc_plugin_manager, G_TYPE_OBJECT)
@@ -113,6 +114,7 @@ lc_plugin_manager_dispose(GObject *object)
     g_clear_pointer(&self->filter_plugins, g_ptr_array_unref);
     g_clear_pointer(&self->command_plugins, g_ptr_array_unref);
     g_clear_pointer(&self->channel_plugins, g_ptr_array_unref);
+    g_clear_pointer(&self->audio_filter_plugins, g_ptr_array_unref);
 
     G_OBJECT_CLASS(lc_plugin_manager_parent_class)->dispose(object);
 }
@@ -194,10 +196,11 @@ lc_plugin_manager_init(LcPluginManager *self)
     self->loaded_modules = g_ptr_array_new_with_free_func(
         (GDestroyNotify)loaded_module_free
     );
-    self->all_plugins     = g_ptr_array_new();
-    self->filter_plugins  = g_ptr_array_new();
-    self->command_plugins = g_ptr_array_new();
-    self->channel_plugins = g_ptr_array_new();
+    self->all_plugins           = g_ptr_array_new();
+    self->filter_plugins        = g_ptr_array_new();
+    self->command_plugins       = g_ptr_array_new();
+    self->channel_plugins       = g_ptr_array_new();
+    self->audio_filter_plugins  = g_ptr_array_new();
 }
 
 /* ------------------------------------------------------------------ */
@@ -364,6 +367,9 @@ load_plugin_from_path(
 
     if (g_type_is_a(plugin_type, LC_TYPE_CHANNEL))
         g_ptr_array_add(self->channel_plugins, plugin);
+
+    if (g_type_is_a(plugin_type, LC_TYPE_AUDIO_FILTER))
+        g_ptr_array_add(self->audio_filter_plugins, plugin);
 
     /* activate the plugin */
     if (!lc_plugin_activate(plugin)) {
@@ -644,6 +650,21 @@ lc_plugin_manager_get_channel_plugins(LcPluginManager *self)
 {
     g_return_val_if_fail(LC_IS_PLUGIN_MANAGER(self), NULL);
     return self->channel_plugins;
+}
+
+/**
+ * lc_plugin_manager_get_audio_filter_plugins:
+ * @self: an #LcPluginManager
+ *
+ * Returns plugins implementing LcAudioFilter.
+ *
+ * Returns: (transfer none) (element-type LcPlugin): the audio filter plugins
+ */
+GPtrArray *
+lc_plugin_manager_get_audio_filter_plugins(LcPluginManager *self)
+{
+    g_return_val_if_fail(LC_IS_PLUGIN_MANAGER(self), NULL);
+    return self->audio_filter_plugins;
 }
 
 /**

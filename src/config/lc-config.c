@@ -77,6 +77,15 @@ struct _LcConfig {
     /* smart routing config cache */
     LcRoutingConfig *routing_config;
     gboolean         routing_parsed;
+
+    /* audio config caches */
+    LcAudioConfig   *audio_config;          /* global defaults */
+    gboolean         audio_config_parsed;
+    GHashTable      *channel_audio_configs;  /* channel_id -> LcAudioConfig* */
+    gboolean         channel_audio_parsed;
+
+    /* startup notify cache */
+    GPtrArray       *startup_notify;         /* (element-type LcStartupNotify) */
 };
 
 G_DEFINE_FINAL_TYPE(LcConfig, lc_config, G_TYPE_OBJECT)
@@ -87,6 +96,9 @@ enum {
 };
 
 static guint config_signals[N_SIGNALS];
+
+/* forward declarations for internal helpers */
+static LcAudioConfig *parse_audio_config_from_mapping(YamlMapping *audio_map);
 
 /* ------------------------------------------------------------------ */
 /* Helpers                                                             */
@@ -165,6 +177,9 @@ lc_config_dispose(GObject *object)
     g_clear_pointer(&self->heartbeat_schedule, g_free);
     g_clear_pointer(&self->room_configs, g_ptr_array_unref);
     g_clear_pointer(&self->routing_config, lc_routing_config_free);
+    g_clear_pointer(&self->audio_config, lc_audio_config_free);
+    g_clear_pointer(&self->channel_audio_configs, g_hash_table_unref);
+    g_clear_pointer(&self->startup_notify, g_ptr_array_unref);
 
     G_OBJECT_CLASS(lc_config_parent_class)->dispose(object);
 }
@@ -228,6 +243,7 @@ lc_config_init(LcConfig *self)
     self->heartbeat_parsed        = FALSE;
     self->room_configs            = NULL;
     self->room_configs_parsed     = FALSE;
+    self->startup_notify          = NULL;
 }
 
 /* ------------------------------------------------------------------ */
@@ -304,6 +320,10 @@ lc_config_load_from_path(
     self->ai_providers_parsed = FALSE;
     g_clear_pointer(&self->routing_config, lc_routing_config_free);
     self->routing_parsed = FALSE;
+    g_clear_pointer(&self->audio_config, lc_audio_config_free);
+    self->audio_config_parsed = FALSE;
+    g_clear_pointer(&self->channel_audio_configs, g_hash_table_unref);
+    g_clear_pointer(&self->startup_notify, g_ptr_array_unref);
     if (self->channel_string_list_cache != NULL)
         g_hash_table_remove_all(self->channel_string_list_cache);
 
@@ -1177,6 +1197,30 @@ lc_config_get_hooks(LcConfig *self)
     cmds = parse_hooks_sequence(hooks_map, "compaction");
     if (cmds != NULL) {
         lc_hooks_set_commands(self->hooks, LC_HOOK_COMPACTION, cmds);
+        g_strfreev(cmds);
+    }
+
+    cmds = parse_hooks_sequence(hooks_map, "pre_stt");
+    if (cmds != NULL) {
+        lc_hooks_set_commands(self->hooks, LC_HOOK_PRE_STT, cmds);
+        g_strfreev(cmds);
+    }
+
+    cmds = parse_hooks_sequence(hooks_map, "post_stt");
+    if (cmds != NULL) {
+        lc_hooks_set_commands(self->hooks, LC_HOOK_POST_STT, cmds);
+        g_strfreev(cmds);
+    }
+
+    cmds = parse_hooks_sequence(hooks_map, "pre_tts");
+    if (cmds != NULL) {
+        lc_hooks_set_commands(self->hooks, LC_HOOK_PRE_TTS, cmds);
+        g_strfreev(cmds);
+    }
+
+    cmds = parse_hooks_sequence(hooks_map, "post_tts");
+    if (cmds != NULL) {
+        lc_hooks_set_commands(self->hooks, LC_HOOK_POST_TTS, cmds);
         g_strfreev(cmds);
     }
 
@@ -2653,11 +2697,362 @@ lc_config_get_matrix_room_configs(LcConfig *self)
 
         model = yaml_mapping_get_string_member(entry, "model");
 
-        g_ptr_array_add(self->room_configs,
-                        lc_room_config_new(room_id, model,
-                            yaml_mapping_get_string_member(
-                                entry, "routing_profile")));
+        {
+            LcAudioConfig *room_audio = NULL;
+            YamlNode      *audio_node;
+
+            audio_node = yaml_mapping_get_member(entry, "audio");
+            if (audio_node != NULL &&
+                yaml_node_get_node_type(audio_node) == YAML_NODE_MAPPING)
+            {
+                room_audio = parse_audio_config_from_mapping(
+                    yaml_node_get_mapping(audio_node));
+            }
+
+            g_ptr_array_add(self->room_configs,
+                            lc_room_config_new(room_id, model,
+                                yaml_mapping_get_string_member(
+                                    entry, "routing_profile"),
+                                room_audio));
+            if (room_audio != NULL)
+                lc_audio_config_free(room_audio);
+        }
     }
 
     return self->room_configs;
+}
+
+/* ---- Audio configuration ---- */
+
+/**
+ * parse_audio_config_from_mapping:
+ * @audio_map: YAML mapping for an "audio:" section
+ *
+ * Parses an audio config from a YAML mapping with optional stt and
+ * tts sub-sections.
+ *
+ * Returns: (transfer full): a new #LcAudioConfig
+ */
+static GHashTable *
+parse_options_mapping(YamlMapping *parent, const gchar *key)
+{
+    YamlNode    *node;
+    YamlMapping *opts;
+    GHashTable  *ht;
+    guint        i;
+    guint        len;
+
+    node = yaml_mapping_get_member(parent, key);
+    if (node == NULL ||
+        yaml_node_get_node_type(node) != YAML_NODE_MAPPING)
+        return NULL;
+
+    opts = yaml_node_get_mapping(node);
+    len  = yaml_mapping_get_size(opts);
+    if (len == 0)
+        return NULL;
+
+    ht = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
+    for (i = 0; i < len; i++) {
+        const gchar *k;
+        const gchar *v;
+
+        k = yaml_mapping_get_key(opts, i);
+        v = yaml_mapping_get_string_member(opts, k);
+        if (k != NULL && v != NULL)
+            g_hash_table_insert(ht, g_strdup(k), g_strdup(v));
+    }
+
+    return ht;
+}
+
+static gint
+parse_bool_tristate(const gchar *val)
+{
+    if (val == NULL)
+        return LC_AUDIO_CONFIG_INHERIT;
+    if (g_ascii_strcasecmp(val, "true") == 0 ||
+        g_ascii_strcasecmp(val, "yes") == 0)
+        return 1;
+    return 0;
+}
+
+static LcAudioConfig *
+parse_audio_config_from_mapping(YamlMapping *audio_map)
+{
+    gint         stt_enabled = LC_AUDIO_CONFIG_INHERIT;
+    const gchar *stt_provider = NULL;
+    gint         tts_enabled = LC_AUDIO_CONFIG_INHERIT;
+    const gchar *tts_provider = NULL;
+    const gchar *tts_voice = NULL;
+    GHashTable  *stt_options = NULL;
+    GHashTable  *tts_options = NULL;
+    YamlNode    *node;
+    LcAudioConfig *ac;
+
+    /* Parse stt sub-section */
+    node = yaml_mapping_get_member(audio_map, "stt");
+    if (node != NULL &&
+        yaml_node_get_node_type(node) == YAML_NODE_MAPPING)
+    {
+        YamlMapping *stt_map = yaml_node_get_mapping(node);
+
+        stt_enabled  = parse_bool_tristate(
+            yaml_mapping_get_string_member(stt_map, "enabled"));
+        stt_provider = yaml_mapping_get_string_member(stt_map, "provider");
+        stt_options  = parse_options_mapping(stt_map, "options");
+    }
+
+    /* Parse tts sub-section */
+    node = yaml_mapping_get_member(audio_map, "tts");
+    if (node != NULL &&
+        yaml_node_get_node_type(node) == YAML_NODE_MAPPING)
+    {
+        YamlMapping *tts_map = yaml_node_get_mapping(node);
+
+        tts_enabled  = parse_bool_tristate(
+            yaml_mapping_get_string_member(tts_map, "enabled"));
+        tts_provider = yaml_mapping_get_string_member(tts_map, "provider");
+        tts_voice    = yaml_mapping_get_string_member(tts_map, "voice");
+        tts_options  = parse_options_mapping(tts_map, "options");
+    }
+
+    ac = lc_audio_config_new(stt_enabled, stt_provider,
+                              tts_enabled, tts_provider, tts_voice,
+                              stt_options, tts_options);
+
+    if (stt_options != NULL)
+        g_hash_table_unref(stt_options);
+    if (tts_options != NULL)
+        g_hash_table_unref(tts_options);
+
+    return ac;
+}
+
+const LcAudioConfig *
+lc_config_get_audio_config(LcConfig *self)
+{
+    YamlNode *node;
+
+    g_return_val_if_fail(LC_IS_CONFIG(self), NULL);
+
+    if (self->audio_config_parsed)
+        return self->audio_config;
+
+    self->audio_config_parsed = TRUE;
+
+    if (self->root == NULL)
+        return NULL;
+
+    node = yaml_mapping_get_member(self->root, "audio");
+    if (node == NULL ||
+        yaml_node_get_node_type(node) != YAML_NODE_MAPPING)
+        return NULL;
+
+    self->audio_config = parse_audio_config_from_mapping(
+        yaml_node_get_mapping(node));
+
+    return self->audio_config;
+}
+
+const LcAudioConfig *
+lc_config_get_channel_audio_config(LcConfig    *self,
+                                   const gchar *channel_id)
+{
+    LcAudioConfig *cached;
+    YamlMapping   *ch;
+    YamlNode      *node;
+
+    g_return_val_if_fail(LC_IS_CONFIG(self), NULL);
+    g_return_val_if_fail(channel_id != NULL, NULL);
+
+    /* Lazy-init cache */
+    if (self->channel_audio_configs == NULL) {
+        self->channel_audio_configs = g_hash_table_new_full(
+            g_str_hash, g_str_equal, g_free,
+            (GDestroyNotify)lc_audio_config_free);
+    }
+
+    cached = g_hash_table_lookup(self->channel_audio_configs, channel_id);
+    if (cached != NULL)
+        return cached;
+
+    ch = get_channel_mapping(self, channel_id);
+    if (ch == NULL)
+        return NULL;
+
+    node = yaml_mapping_get_member(ch, "audio");
+    if (node == NULL ||
+        yaml_node_get_node_type(node) != YAML_NODE_MAPPING)
+        return NULL;
+
+    cached = parse_audio_config_from_mapping(yaml_node_get_mapping(node));
+    g_hash_table_insert(self->channel_audio_configs,
+                        g_strdup(channel_id), cached);
+
+    return cached;
+}
+
+LcAudioConfig *
+lc_config_resolve_audio_config(LcConfig    *self,
+                               const gchar *channel_id,
+                               const gchar *room_id)
+{
+    const LcAudioConfig *global_ac;
+    const LcAudioConfig *channel_ac;
+    const LcAudioConfig *room_ac = NULL;
+    LcAudioConfig       *merged;
+
+    g_return_val_if_fail(LC_IS_CONFIG(self), NULL);
+
+    /* Start with global */
+    global_ac = lc_config_get_audio_config(self);
+    if (global_ac == NULL) {
+        /* No global audio config at all -- create empty base */
+        merged = lc_audio_config_new(LC_AUDIO_CONFIG_INHERIT, NULL,
+                                         LC_AUDIO_CONFIG_INHERIT, NULL,
+                                         NULL, NULL, NULL);
+    } else {
+        merged = lc_audio_config_copy(global_ac);
+    }
+
+    /* Merge channel-level override */
+    if (channel_id != NULL) {
+        channel_ac = lc_config_get_channel_audio_config(self, channel_id);
+        if (channel_ac != NULL) {
+            LcAudioConfig *tmp;
+            tmp = lc_audio_config_merge(merged, channel_ac);
+            lc_audio_config_free(merged);
+            merged = tmp;
+        }
+    }
+
+    /* Merge room-level override */
+    if (room_id != NULL) {
+        GPtrArray *room_cfgs;
+        guint      ri;
+
+        room_cfgs = lc_config_get_matrix_room_configs(self);
+        if (room_cfgs != NULL) {
+            for (ri = 0; ri < room_cfgs->len; ri++) {
+                const LcRoomConfig *rc;
+                rc = g_ptr_array_index(room_cfgs, ri);
+                if (g_strcmp0(lc_room_config_get_room_id(rc),
+                              room_id) == 0)
+                {
+                    room_ac = lc_room_config_get_audio_override(rc);
+                    break;
+                }
+            }
+        }
+
+        if (room_ac != NULL) {
+            LcAudioConfig *tmp;
+            tmp = lc_audio_config_merge(merged, room_ac);
+            lc_audio_config_free(merged);
+            merged = tmp;
+        }
+    }
+
+    return merged;
+}
+
+/* ------------------------------------------------------------------ */
+/* Startup notify                                                       */
+/* ------------------------------------------------------------------ */
+
+static void
+startup_notify_free(gpointer data)
+{
+    LcStartupNotify *sn = (LcStartupNotify *)data;
+
+    if (sn == NULL)
+        return;
+
+    g_free(sn->channel);
+    g_free(sn->room);
+    g_free(sn->thread);
+    g_free(sn->message);
+    g_slice_free(LcStartupNotify, sn);
+}
+
+/**
+ * lc_config_get_startup_notify:
+ * @self: an #LcConfig
+ *
+ * Parses the "startup.notify" YAML sequence and returns the list of
+ * startup notification entries.  The list is cached; subsequent calls
+ * return the same array.
+ *
+ * Returns: (transfer none) (element-type LcStartupNotify) (nullable):
+ *   the notify entries, or %NULL if none are configured
+ */
+GPtrArray *
+lc_config_get_startup_notify(LcConfig *self)
+{
+    YamlMapping  *startup_map;
+    YamlSequence *notify_seq;
+    guint         len;
+    guint         i;
+
+    g_return_val_if_fail(LC_IS_CONFIG(self), NULL);
+
+    if (self->root == NULL)
+        return NULL;
+
+    if (self->startup_notify != NULL)
+        return self->startup_notify;
+
+    startup_map = yaml_mapping_get_mapping_member(self->root, "startup");
+    if (startup_map == NULL)
+        return NULL;
+
+    notify_seq = yaml_mapping_get_sequence_member(startup_map, "notify");
+    if (notify_seq == NULL)
+        return NULL;
+
+    len = yaml_sequence_get_length(notify_seq);
+    if (len == 0)
+        return NULL;
+
+    self->startup_notify = g_ptr_array_new_with_free_func(startup_notify_free);
+
+    for (i = 0; i < len; i++) {
+        YamlNode        *node;
+        YamlMapping     *entry;
+        const gchar     *channel;
+        const gchar     *message;
+        LcStartupNotify *sn;
+
+        node = yaml_sequence_get_element(notify_seq, i);
+        if (yaml_node_get_node_type(node) != YAML_NODE_MAPPING) {
+            g_warning("startup.notify[%u]: not a mapping, skipping", i);
+            continue;
+        }
+
+        entry   = yaml_node_get_mapping(node);
+        channel = yaml_mapping_get_string_member(entry, "channel");
+        message = yaml_mapping_get_string_member(entry, "message");
+
+        if (channel == NULL || message == NULL) {
+            g_warning("startup.notify[%u]: missing 'channel' or 'message'",
+                      i);
+            continue;
+        }
+
+        sn          = g_slice_new0(LcStartupNotify);
+        sn->channel = g_strdup(channel);
+        sn->room    = g_strdup(yaml_mapping_get_string_member(entry, "room"));
+        sn->thread  = g_strdup(yaml_mapping_get_string_member(entry, "thread"));
+        sn->message = g_strdup(message);
+
+        g_ptr_array_add(self->startup_notify, sn);
+    }
+
+    if (self->startup_notify->len == 0) {
+        g_clear_pointer(&self->startup_notify, g_ptr_array_unref);
+        return NULL;
+    }
+
+    return self->startup_notify;
 }

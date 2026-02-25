@@ -16,7 +16,7 @@ test_room_config_new(void)
 {
     LcRoomConfig *rc;
 
-    rc = lc_room_config_new("!room1:example.com", "sonnet", NULL);
+    rc = lc_room_config_new("!room1:example.com", "sonnet", NULL, NULL);
     g_assert_nonnull(rc);
 
     g_assert_cmpstr(lc_room_config_get_room_id(rc), ==,
@@ -37,7 +37,7 @@ test_room_config_null_model(void)
 {
     LcRoomConfig *rc;
 
-    rc = lc_room_config_new("!room2:example.com", NULL, NULL);
+    rc = lc_room_config_new("!room2:example.com", NULL, NULL, NULL);
     g_assert_nonnull(rc);
 
     g_assert_cmpstr(lc_room_config_get_room_id(rc), ==,
@@ -59,7 +59,7 @@ test_room_config_copy(void)
     LcRoomConfig *orig;
     LcRoomConfig *copy;
 
-    orig = lc_room_config_new("!room3:example.com", "haiku", "eco");
+    orig = lc_room_config_new("!room3:example.com", "haiku", "eco", NULL);
     copy = lc_room_config_copy(orig);
 
     g_assert_nonnull(copy);
@@ -89,7 +89,7 @@ test_room_config_copy_null_model(void)
     LcRoomConfig *orig;
     LcRoomConfig *copy;
 
-    orig = lc_room_config_new("!room4:example.com", NULL, NULL);
+    orig = lc_room_config_new("!room4:example.com", NULL, NULL, NULL);
     copy = lc_room_config_copy(orig);
 
     g_assert_nonnull(copy);
@@ -110,6 +110,108 @@ test_room_config_free_null(void)
     lc_room_config_free(NULL);
 }
 
+/**
+ * test_room_config_audio_override_null:
+ *
+ * Verifies that a room config created with no audio override returns
+ * NULL from lc_room_config_get_audio_override().
+ */
+static void
+test_room_config_audio_override_null(void)
+{
+    LcRoomConfig *rc;
+
+    rc = lc_room_config_new("!room5:example.com", "sonnet", NULL, NULL);
+    g_assert_nonnull(rc);
+    g_assert_null(lc_room_config_get_audio_override(rc));
+
+    lc_room_config_free(rc);
+}
+
+/**
+ * test_room_config_audio_override_set:
+ *
+ * Verifies that a room config created with an audio override stores
+ * it correctly and the getter returns valid data.
+ */
+static void
+test_room_config_audio_override_set(void)
+{
+    LcRoomConfig *rc;
+    LcAudioConfig *audio;
+    const LcAudioConfig *got;
+
+    audio = lc_audio_config_new(1, "whisper", 0, NULL, NULL, NULL, NULL);
+    g_assert_nonnull(audio);
+
+    rc = lc_room_config_new("!room6:example.com", NULL, NULL, audio);
+    lc_audio_config_free(audio);
+
+    g_assert_nonnull(rc);
+    got = lc_room_config_get_audio_override(rc);
+    g_assert_nonnull(got);
+    g_assert_cmpint(lc_audio_config_get_stt_enabled(got), ==, 1);
+    g_assert_cmpstr(lc_audio_config_get_stt_provider_name(got), ==, "whisper");
+    g_assert_cmpint(lc_audio_config_get_tts_enabled(got), ==, 0);
+
+    lc_room_config_free(rc);
+}
+
+/**
+ * test_room_config_audio_override_copy:
+ *
+ * Verifies that copying a room config with an audio override produces
+ * an independent copy — freeing the original does not corrupt the copy.
+ */
+static void
+test_room_config_audio_override_copy(void)
+{
+    LcRoomConfig *orig;
+    LcRoomConfig *copy;
+    LcAudioConfig *audio;
+    const LcAudioConfig *got;
+
+    audio = lc_audio_config_new(LC_AUDIO_CONFIG_INHERIT, "whisper-cpp",
+                                 1, "elevenlabs", "rachel", NULL, NULL);
+    orig = lc_room_config_new("!room7:example.com", "haiku", NULL, audio);
+    lc_audio_config_free(audio);
+
+    copy = lc_room_config_copy(orig);
+    g_assert_nonnull(copy);
+
+    lc_room_config_free(orig);
+
+    got = lc_room_config_get_audio_override(copy);
+    g_assert_nonnull(got);
+    g_assert_cmpstr(lc_audio_config_get_stt_provider_name(got), ==, "whisper-cpp");
+    g_assert_cmpint(lc_audio_config_get_tts_enabled(got), ==, 1);
+    g_assert_cmpstr(lc_audio_config_get_tts_provider_name(got), ==, "elevenlabs");
+    g_assert_cmpstr(lc_audio_config_get_tts_voice(got), ==, "rachel");
+
+    lc_room_config_free(copy);
+}
+
+/**
+ * test_room_config_copy_null_audio:
+ *
+ * Verifies that copying a room config with no audio override preserves
+ * the NULL audio override in the copy.
+ */
+static void
+test_room_config_copy_null_audio(void)
+{
+    LcRoomConfig *orig;
+    LcRoomConfig *copy;
+
+    orig = lc_room_config_new("!room8:example.com", "sonnet", NULL, NULL);
+    copy = lc_room_config_copy(orig);
+
+    g_assert_null(lc_room_config_get_audio_override(copy));
+
+    lc_room_config_free(orig);
+    lc_room_config_free(copy);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -123,6 +225,14 @@ main(int argc, char *argv[])
                     test_room_config_copy_null_model);
     g_test_add_func("/room-config/free-null",
                     test_room_config_free_null);
+    g_test_add_func("/room-config/audio-override-null",
+                    test_room_config_audio_override_null);
+    g_test_add_func("/room-config/audio-override-set",
+                    test_room_config_audio_override_set);
+    g_test_add_func("/room-config/audio-override-copy",
+                    test_room_config_audio_override_copy);
+    g_test_add_func("/room-config/copy-null-audio",
+                    test_room_config_copy_null_audio);
 
     return g_test_run();
 }

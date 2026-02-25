@@ -26,6 +26,8 @@ GType lc_room_config_get_type(void) G_GNUC_CONST;
  * @room_id: the Matrix room ID (e.g. "!abc:server.com")
  * @model: (nullable): AI model override for this room, or %NULL
  *   to use the global model
+ * @routing_profile: (nullable): routing profile override
+ * @audio_override: (nullable): audio config override for this room
  *
  * Creates a new per-room configuration entry.
  *
@@ -35,7 +37,8 @@ LcRoomConfig *
 lc_room_config_new(
     const gchar *room_id,
     const gchar *model,
-    const gchar *routing_profile
+    const gchar *routing_profile,
+    const LcAudioConfig *audio_override
 );
 
 /**
@@ -93,6 +96,18 @@ lc_room_config_get_model(const LcRoomConfig *rc);
  */
 const gchar *
 lc_room_config_get_routing_profile(const LcRoomConfig *rc);
+
+/**
+ * lc_room_config_get_audio_override:
+ * @rc: an #LcRoomConfig
+ *
+ * Returns the per-room audio config override, or %NULL if the room
+ * should inherit from the channel or global audio config.
+ *
+ * Returns: (transfer none) (nullable): the audio config override
+ */
+const LcAudioConfig *
+lc_room_config_get_audio_override(const LcRoomConfig *rc);
 
 G_DEFINE_AUTOPTR_CLEANUP_FUNC(LcRoomConfig, lc_room_config_free)
 

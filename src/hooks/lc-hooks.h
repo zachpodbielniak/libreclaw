@@ -36,6 +36,18 @@ GType lc_hooks_get_type(void) G_GNUC_CONST;
  * @LC_HOOK_COMPACTION: runs when context window compaction is detected
  *   (input token count dropped between consecutive calls). stdout is
  *   discarded. Extra env: LC_HOOK_PREV_TOKENS, LC_HOOK_CURR_TOKENS.
+ * @LC_HOOK_PRE_STT: runs before speech-to-text transcription.
+ *   Extra env: LC_HOOK_AUDIO_PATH (temp file), LC_HOOK_AUDIO_MIME.
+ *   stdout is ignored (use LcAudioFilter to modify data).
+ * @LC_HOOK_POST_STT: runs after STT transcription.
+ *   LC_HOOK_BODY contains the transcribed text. stdout replaces it
+ *   (empty stdout = use original).
+ * @LC_HOOK_PRE_TTS: runs before text-to-speech synthesis.
+ *   LC_HOOK_BODY contains text to synthesize. stdout replaces it
+ *   (empty stdout = use original).
+ * @LC_HOOK_POST_TTS: runs after TTS synthesis.
+ *   Extra env: LC_HOOK_AUDIO_PATH (temp file of synthesized audio).
+ *   stdout is ignored.
  *
  * Identifies the lifecycle point at which a hook fires.
  */
@@ -45,7 +57,11 @@ typedef enum {
 	LC_HOOK_POST_RECEIVE,
 	LC_HOOK_PRE_PROMPT,
 	LC_HOOK_POST_PROMPT,
-	LC_HOOK_COMPACTION
+	LC_HOOK_COMPACTION,
+	LC_HOOK_PRE_STT,
+	LC_HOOK_POST_STT,
+	LC_HOOK_PRE_TTS,
+	LC_HOOK_POST_TTS
 } LcHookPoint;
 
 /**
@@ -142,6 +158,10 @@ lc_hooks_has_commands(
  *   Only meaningful for %LC_HOOK_COMPACTION.
  * @curr_tokens_str: (nullable): LC_HOOK_CURR_TOKENS env var value.
  *   Only meaningful for %LC_HOOK_COMPACTION.
+ * @audio_path: (nullable): LC_HOOK_AUDIO_PATH env var value.
+ *   Only meaningful for %LC_HOOK_PRE_STT and %LC_HOOK_POST_TTS.
+ * @audio_mime: (nullable): LC_HOOK_AUDIO_MIME env var value.
+ *   Only meaningful for %LC_HOOK_PRE_STT.
  *
  * Executes all commands registered for @point sequentially via
  * /bin/sh -c, passing context as LC_HOOK_* environment variables.
@@ -166,7 +186,9 @@ lc_hooks_run(
     const gchar   *session_key,
     const gchar   *body,
     const gchar   *prev_tokens_str,
-    const gchar   *curr_tokens_str
+    const gchar   *curr_tokens_str,
+    const gchar   *audio_path,
+    const gchar   *audio_mime
 );
 
 G_DEFINE_AUTOPTR_CLEANUP_FUNC(LcHooks, lc_hooks_free)

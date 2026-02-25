@@ -43,6 +43,7 @@ PUBLIC_HEADERS = \
 	$(SRCDIR)/lc-error.h \
 	$(SRCDIR)/core/lc-app.h \
 	$(SRCDIR)/core/lc-router.h \
+	$(SRCDIR)/core/lc-audio-manager.h \
 	$(SRCDIR)/core/lc-attachment.h \
 	$(SRCDIR)/core/lc-message.h \
 	$(SRCDIR)/channel/lc-channel.h \
@@ -58,6 +59,7 @@ PUBLIC_HEADERS = \
 	$(SRCDIR)/config/lc-config.h \
 	$(SRCDIR)/config/lc-room-config.h \
 	$(SRCDIR)/config/lc-provider-config.h \
+	$(SRCDIR)/config/lc-audio-config.h \
 	$(SRCDIR)/cron/lc-cron-scheduler.h \
 	$(SRCDIR)/cron/lc-cron-job.h \
 	$(SRCDIR)/command/lc-command.h \
@@ -66,12 +68,20 @@ PUBLIC_HEADERS = \
 	$(SRCDIR)/interfaces/lc-message-filter.h \
 	$(SRCDIR)/interfaces/lc-command-handler.h \
 	$(SRCDIR)/interfaces/lc-health-monitor.h \
+	$(SRCDIR)/interfaces/lc-stt-provider.h \
+	$(SRCDIR)/interfaces/lc-tts-provider.h \
+	$(SRCDIR)/interfaces/lc-audio-filter.h \
 	$(SRCDIR)/db/lc-database.h \
 	$(SRCDIR)/db/lc-sqlite-database.h \
 	$(SRCDIR)/audit/lc-audit-log.h \
 	$(SRCDIR)/skill/lc-skill.h \
 	$(SRCDIR)/skill/lc-skill-manager.h \
 	$(SRCDIR)/dashboard/lc-dashboard.h \
+	$(SRCDIR)/providers/lc-whisper-stt.h \
+	$(SRCDIR)/providers/lc-whisper-cpp-stt.h \
+	$(SRCDIR)/providers/lc-whisper-cli-stt.h \
+	$(SRCDIR)/providers/lc-elevenlabs-tts.h \
+	$(SRCDIR)/providers/lc-command-tts.h \
 	$(SRCDIR)/plugin/lc-plugin.h \
 	$(SRCDIR)/plugin/lc-plugin-manager.h
 
@@ -83,6 +93,7 @@ LIB_SOURCES = \
 	$(SRCDIR)/core/lc-message.c \
 	$(SRCDIR)/core/lc-router.c \
 	$(SRCDIR)/core/lc-app.c \
+	$(SRCDIR)/core/lc-audio-manager.c \
 	$(SRCDIR)/channel/lc-channel.c \
 	$(SRCDIR)/channel/lc-channel-manager.c \
 	$(SRCDIR)/channel/lc-channel-info.c \
@@ -96,6 +107,7 @@ LIB_SOURCES = \
 	$(SRCDIR)/config/lc-config.c \
 	$(SRCDIR)/config/lc-room-config.c \
 	$(SRCDIR)/config/lc-provider-config.c \
+	$(SRCDIR)/config/lc-audio-config.c \
 	$(SRCDIR)/cron/lc-cron-scheduler.c \
 	$(SRCDIR)/cron/lc-cron-job.c \
 	$(SRCDIR)/command/lc-command.c \
@@ -104,6 +116,9 @@ LIB_SOURCES = \
 	$(SRCDIR)/interfaces/lc-message-filter.c \
 	$(SRCDIR)/interfaces/lc-command-handler.c \
 	$(SRCDIR)/interfaces/lc-health-monitor.c \
+	$(SRCDIR)/interfaces/lc-stt-provider.c \
+	$(SRCDIR)/interfaces/lc-tts-provider.c \
+	$(SRCDIR)/interfaces/lc-audio-filter.c \
 	$(SRCDIR)/db/lc-database.c \
 	$(SRCDIR)/db/lc-sqlite-database.c \
 	$(SRCDIR)/routing/lc-routing-config.c \
@@ -112,6 +127,11 @@ LIB_SOURCES = \
 	$(SRCDIR)/skill/lc-skill.c \
 	$(SRCDIR)/skill/lc-skill-manager.c \
 	$(SRCDIR)/dashboard/lc-dashboard.c \
+	$(SRCDIR)/providers/lc-whisper-stt.c \
+	$(SRCDIR)/providers/lc-whisper-cpp-stt.c \
+	$(SRCDIR)/providers/lc-whisper-cli-stt.c \
+	$(SRCDIR)/providers/lc-elevenlabs-tts.c \
+	$(SRCDIR)/providers/lc-command-tts.c \
 	$(SRCDIR)/plugin/lc-plugin.c \
 	$(SRCDIR)/plugin/lc-plugin-manager.c
 
@@ -237,6 +257,7 @@ install: all
 	install -d $(DESTDIR)$(INCLUDEDIR)/$(PROJECT_NAME)-1.0/audit
 	install -d $(DESTDIR)$(INCLUDEDIR)/$(PROJECT_NAME)-1.0/skill
 	install -d $(DESTDIR)$(INCLUDEDIR)/$(PROJECT_NAME)-1.0/dashboard
+	install -d $(DESTDIR)$(INCLUDEDIR)/$(PROJECT_NAME)-1.0/providers
 	install -d $(DESTDIR)$(INCLUDEDIR)/$(PROJECT_NAME)-1.0/plugin
 	install -d $(DESTDIR)$(PKGCONFIGDIR)
 	install -d $(DESTDIR)$(PREFIX)/bin
@@ -263,6 +284,7 @@ install: all
 	install -m 644 $(SRCDIR)/audit/*.h $(DESTDIR)$(INCLUDEDIR)/$(PROJECT_NAME)-1.0/audit/
 	install -m 644 $(SRCDIR)/skill/*.h $(DESTDIR)$(INCLUDEDIR)/$(PROJECT_NAME)-1.0/skill/
 	install -m 644 $(SRCDIR)/dashboard/lc-dashboard.h $(DESTDIR)$(INCLUDEDIR)/$(PROJECT_NAME)-1.0/dashboard/
+	install -m 644 $(SRCDIR)/providers/*.h $(DESTDIR)$(INCLUDEDIR)/$(PROJECT_NAME)-1.0/providers/
 	install -m 644 $(SRCDIR)/plugin/*.h $(DESTDIR)$(INCLUDEDIR)/$(PROJECT_NAME)-1.0/plugin/
 	install -m 644 $(PROJECT_NAME)-1.0.pc $(DESTDIR)$(PKGCONFIGDIR)/
 	@echo "Installation complete!"

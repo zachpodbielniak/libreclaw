@@ -47,6 +47,8 @@ G_BEGIN_DECLS
  * @LC_ERROR_PERMISSION_DENIED: authorization check failed
  * @LC_ERROR_NETWORK_TIMEOUT: network operation timed out
  * @LC_ERROR_DATABASE: database operation failed
+ * @LC_ERROR_STT_FAILED: speech-to-text transcription failed
+ * @LC_ERROR_TTS_FAILED: text-to-speech synthesis failed
  *
  * Error codes for libreclaw operations.
  */
@@ -71,7 +73,9 @@ typedef enum {
     LC_ERROR_UNSUPPORTED,
     LC_ERROR_PERMISSION_DENIED,
     LC_ERROR_NETWORK_TIMEOUT,
-    LC_ERROR_DATABASE
+    LC_ERROR_DATABASE,
+    LC_ERROR_STT_FAILED,
+    LC_ERROR_TTS_FAILED
 } LcError;
 
 GQuark lc_error_quark(void);

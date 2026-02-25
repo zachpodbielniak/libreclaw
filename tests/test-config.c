@@ -1619,6 +1619,529 @@ test_config_room_configs_absent(void)
 }
 
 /* ========================================================================= */
+/* Audio configuration parsing                                               */
+/* ========================================================================= */
+
+/* Config with a global audio section */
+static const gchar *TEST_CONFIG_AUDIO_GLOBAL =
+    "agent:\n"
+    "  name: audio-agent\n"
+    "  workspace: /tmp/test-workspace\n"
+    "\n"
+    "ai:\n"
+    "  model: sonnet\n"
+    "\n"
+    "session:\n"
+    "  max_sessions: 5\n"
+    "  timeout_minutes: 15\n"
+    "\n"
+    "audio:\n"
+    "  stt:\n"
+    "    enabled: true\n"
+    "    provider: whisper\n"
+    "    options:\n"
+    "      model: whisper-1\n"
+    "      api_key_env: OPENAI_API_KEY\n"
+    "  tts:\n"
+    "    enabled: false\n"
+    "    provider: elevenlabs\n"
+    "    voice: rachel\n"
+    "    options:\n"
+    "      api_key_env: ELEVENLABS_API_KEY\n";
+
+/**
+ * test_config_audio_global:
+ *
+ * Loads a config with a global audio section and verifies all fields
+ * are parsed correctly.
+ */
+static void
+test_config_audio_global(void)
+{
+    g_autoptr(LcConfig) config = NULL;
+    g_autoptr(GError)   error  = NULL;
+    g_autofree gchar   *path   = NULL;
+    gboolean            ret;
+    const LcAudioConfig *ac;
+    GHashTable          *opts;
+
+    ret = write_temp_config_str(TEST_CONFIG_AUDIO_GLOBAL, &path, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+
+    config = lc_config_new();
+    ret = lc_config_load_from_path(config, path, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+
+    ac = lc_config_get_audio_config(config);
+    g_assert_nonnull(ac);
+
+    g_assert_cmpint(lc_audio_config_get_stt_enabled(ac), ==, 1);
+    g_assert_cmpstr(lc_audio_config_get_stt_provider_name(ac), ==, "whisper");
+
+    opts = lc_audio_config_get_stt_options(ac);
+    g_assert_nonnull(opts);
+    g_assert_cmpstr(g_hash_table_lookup(opts, "model"), ==, "whisper-1");
+    g_assert_cmpstr(g_hash_table_lookup(opts, "api_key_env"), ==,
+                    "OPENAI_API_KEY");
+
+    g_assert_cmpint(lc_audio_config_get_tts_enabled(ac), ==, 0);
+    g_assert_cmpstr(lc_audio_config_get_tts_provider_name(ac), ==, "elevenlabs");
+    g_assert_cmpstr(lc_audio_config_get_tts_voice(ac), ==, "rachel");
+
+    opts = lc_audio_config_get_tts_options(ac);
+    g_assert_nonnull(opts);
+    g_assert_cmpstr(g_hash_table_lookup(opts, "api_key_env"), ==,
+                    "ELEVENLABS_API_KEY");
+
+    /* Calling again returns the same cached pointer */
+    g_assert_true(ac == lc_config_get_audio_config(config));
+
+    g_unlink(path);
+}
+
+/**
+ * test_config_audio_absent:
+ *
+ * Loads a config without an audio section and verifies the getter
+ * returns NULL.
+ */
+static void
+test_config_audio_absent(void)
+{
+    g_autoptr(LcConfig) config = NULL;
+    g_autoptr(GError)   error  = NULL;
+    g_autofree gchar   *path   = NULL;
+    gboolean            ret;
+
+    ret = write_temp_config(&path, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+
+    config = lc_config_new();
+    ret = lc_config_load_from_path(config, path, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+
+    g_assert_null(lc_config_get_audio_config(config));
+
+    g_unlink(path);
+}
+
+/* Config with per-channel audio override and per-room audio override */
+static const gchar *TEST_CONFIG_AUDIO_CHANNEL =
+    "agent:\n"
+    "  name: audio-channel-agent\n"
+    "  workspace: /tmp/test-workspace\n"
+    "\n"
+    "ai:\n"
+    "  model: sonnet\n"
+    "\n"
+    "session:\n"
+    "  max_sessions: 5\n"
+    "  timeout_minutes: 15\n"
+    "\n"
+    "audio:\n"
+    "  stt:\n"
+    "    enabled: true\n"
+    "    provider: whisper\n"
+    "  tts:\n"
+    "    enabled: true\n"
+    "    provider: elevenlabs\n"
+    "    voice: adam\n"
+    "\n"
+    "channels:\n"
+    "  matrix:\n"
+    "    enabled: true\n"
+    "    homeserver: https://matrix.example.com\n"
+    "    user_id: \"@bot:example.com\"\n"
+    "    audio:\n"
+    "      stt:\n"
+    "        provider: whisper-cpp\n"
+    "      tts:\n"
+    "        voice: rachel\n"
+    "    rooms:\n"
+    "      - room_id: \"!quiet:example.com\"\n"
+    "        audio:\n"
+    "          stt:\n"
+    "            enabled: false\n"
+    "          tts:\n"
+    "            enabled: false\n"
+    "      - room_id: \"!loud:example.com\"\n"
+    "        model: haiku\n";
+
+/**
+ * test_config_audio_channel_override:
+ *
+ * Loads a config with channel-level audio override and verifies that
+ * lc_config_get_channel_audio_config() returns the channel settings.
+ */
+static void
+test_config_audio_channel_override(void)
+{
+    g_autoptr(LcConfig) config = NULL;
+    g_autoptr(GError)   error  = NULL;
+    g_autofree gchar   *path   = NULL;
+    gboolean            ret;
+    const LcAudioConfig *ac;
+
+    ret = write_temp_config_str(TEST_CONFIG_AUDIO_CHANNEL, &path, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+
+    config = lc_config_new();
+    ret = lc_config_load_from_path(config, path, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+
+    /* Channel-level override: provider changed to whisper-cpp, voice to rachel */
+    ac = lc_config_get_channel_audio_config(config, "matrix");
+    g_assert_nonnull(ac);
+    g_assert_cmpstr(lc_audio_config_get_stt_provider_name(ac), ==, "whisper-cpp");
+    g_assert_cmpstr(lc_audio_config_get_tts_voice(ac), ==, "rachel");
+
+    /* No override for unknown channel */
+    g_assert_null(lc_config_get_channel_audio_config(config, "local"));
+
+    g_unlink(path);
+}
+
+/**
+ * test_config_audio_resolve:
+ *
+ * Verifies that lc_config_resolve_audio_config() applies the
+ * three-level merge: global <- channel <- room.
+ */
+static void
+test_config_audio_resolve(void)
+{
+    g_autoptr(LcConfig)      config = NULL;
+    g_autoptr(GError)        error  = NULL;
+    g_autofree gchar        *path   = NULL;
+    g_autoptr(LcAudioConfig) ac     = NULL;
+    gboolean                 ret;
+
+    ret = write_temp_config_str(TEST_CONFIG_AUDIO_CHANNEL, &path, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+
+    config = lc_config_new();
+    ret = lc_config_load_from_path(config, path, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+
+    /* Resolve for the quiet room: STT and TTS should both be disabled */
+    ac = lc_config_resolve_audio_config(config, "matrix", "!quiet:example.com");
+    g_assert_nonnull(ac);
+    g_assert_cmpint(lc_audio_config_get_stt_enabled(ac), ==, 0);
+    g_assert_cmpint(lc_audio_config_get_tts_enabled(ac), ==, 0);
+    /* Provider from channel override should still flow through */
+    g_assert_cmpstr(lc_audio_config_get_stt_provider_name(ac), ==, "whisper-cpp");
+
+    g_unlink(path);
+}
+
+/**
+ * test_config_audio_resolve_no_room_override:
+ *
+ * Verifies that resolve for a room with no audio override returns the
+ * channel-level config (merged with global).
+ */
+static void
+test_config_audio_resolve_no_room_override(void)
+{
+    g_autoptr(LcConfig)      config = NULL;
+    g_autoptr(GError)        error  = NULL;
+    g_autofree gchar        *path   = NULL;
+    g_autoptr(LcAudioConfig) ac     = NULL;
+    gboolean                 ret;
+
+    ret = write_temp_config_str(TEST_CONFIG_AUDIO_CHANNEL, &path, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+
+    config = lc_config_new();
+    ret = lc_config_load_from_path(config, path, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+
+    /* Resolve for the loud room: no audio override, so channel settings apply */
+    ac = lc_config_resolve_audio_config(config, "matrix", "!loud:example.com");
+    g_assert_nonnull(ac);
+    /* Channel override: whisper-cpp for STT */
+    g_assert_cmpstr(lc_audio_config_get_stt_provider_name(ac), ==, "whisper-cpp");
+    /* Global: STT enabled=true */
+    g_assert_cmpint(lc_audio_config_get_stt_enabled(ac), ==, 1);
+
+    g_unlink(path);
+}
+
+/**
+ * test_config_audio_reload_clears_cache:
+ *
+ * Verifies that after lc_config_reload(), the audio config is re-parsed
+ * from the new file contents.
+ */
+static void
+test_config_audio_reload_clears_cache(void)
+{
+    g_autoptr(LcConfig)   config  = NULL;
+    g_autoptr(GError)     error   = NULL;
+    g_autofree gchar     *path    = NULL;
+    gboolean              ret;
+    const LcAudioConfig  *ac_before;
+    const LcAudioConfig  *ac_after;
+
+    static const gchar *UPDATED =
+        "agent:\n"
+        "  name: updated\n"
+        "\n"
+        "audio:\n"
+        "  stt:\n"
+        "    enabled: false\n"
+        "    provider: whisper-cli\n";
+
+    ret = write_temp_config_str(TEST_CONFIG_AUDIO_GLOBAL, &path, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+
+    config = lc_config_new();
+    ret = lc_config_load_from_path(config, path, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+
+    ac_before = lc_config_get_audio_config(config);
+    g_assert_nonnull(ac_before);
+    g_assert_cmpint(lc_audio_config_get_stt_enabled(ac_before), ==, 1);
+
+    /* Overwrite file and reload */
+    ret = g_file_set_contents(path, UPDATED, -1, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+
+    ret = lc_config_reload(config, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+
+    ac_after = lc_config_get_audio_config(config);
+    g_assert_nonnull(ac_after);
+    g_assert_cmpint(lc_audio_config_get_stt_enabled(ac_after), ==, 0);
+    g_assert_cmpstr(lc_audio_config_get_stt_provider_name(ac_after), ==,
+                    "whisper-cli");
+
+    g_unlink(path);
+}
+
+/* ========================================================================= */
+/* Startup notify configuration parsing                                      */
+/* ========================================================================= */
+
+/* Config with two startup notify entries */
+static const gchar *TEST_CONFIG_STARTUP_NOTIFY =
+    "agent:\n"
+    "  name: startup-agent\n"
+    "  workspace: /tmp/test-workspace\n"
+    "\n"
+    "ai:\n"
+    "  model: sonnet\n"
+    "\n"
+    "session:\n"
+    "  max_sessions: 5\n"
+    "  timeout_minutes: 15\n"
+    "\n"
+    "startup:\n"
+    "  notify:\n"
+    "    - channel: matrix\n"
+    "      room: \"!dm:example.com\"\n"
+    "      message: \"LibreClaw is back online!\"\n"
+    "    - channel: matrix\n"
+    "      room: \"!status:example.com\"\n"
+    "      thread: \"$thread-id:example.com\"\n"
+    "      message: \"Restart complete.\"\n";
+
+/**
+ * test_config_startup_notify_present:
+ *
+ * Loads a config with a startup.notify section and verifies that
+ * lc_config_get_startup_notify() returns the correct entries.
+ */
+static void
+test_config_startup_notify_present(void)
+{
+    g_autoptr(LcConfig) config = NULL;
+    g_autoptr(GError)   error  = NULL;
+    g_autofree gchar   *path   = NULL;
+    gboolean            ret;
+    GPtrArray          *notify;
+    LcStartupNotify    *sn;
+
+    ret = write_temp_config_str(TEST_CONFIG_STARTUP_NOTIFY, &path, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+
+    config = lc_config_new();
+    ret = lc_config_load_from_path(config, path, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+
+    notify = lc_config_get_startup_notify(config);
+    g_assert_nonnull(notify);
+    g_assert_cmpuint(notify->len, ==, 2);
+
+    /* First entry: no thread */
+    sn = (LcStartupNotify *)g_ptr_array_index(notify, 0);
+    g_assert_nonnull(sn);
+    g_assert_cmpstr(sn->channel, ==, "matrix");
+    g_assert_cmpstr(sn->room, ==, "!dm:example.com");
+    g_assert_null(sn->thread);
+    g_assert_cmpstr(sn->message, ==, "LibreClaw is back online!");
+
+    /* Second entry: with thread */
+    sn = (LcStartupNotify *)g_ptr_array_index(notify, 1);
+    g_assert_nonnull(sn);
+    g_assert_cmpstr(sn->channel, ==, "matrix");
+    g_assert_cmpstr(sn->room, ==, "!status:example.com");
+    g_assert_cmpstr(sn->thread, ==, "$thread-id:example.com");
+    g_assert_cmpstr(sn->message, ==, "Restart complete.");
+
+    /* Calling again returns the same cached array */
+    g_assert_true(notify == lc_config_get_startup_notify(config));
+
+    g_unlink(path);
+}
+
+/**
+ * test_config_startup_notify_absent:
+ *
+ * Loads a config without a startup section and verifies the getter
+ * returns NULL.
+ */
+static void
+test_config_startup_notify_absent(void)
+{
+    g_autoptr(LcConfig) config = NULL;
+    g_autoptr(GError)   error  = NULL;
+    g_autofree gchar   *path   = NULL;
+    gboolean            ret;
+
+    ret = write_temp_config(&path, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+
+    config = lc_config_new();
+    ret = lc_config_load_from_path(config, path, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+
+    g_assert_null(lc_config_get_startup_notify(config));
+
+    g_unlink(path);
+}
+
+/* Config with startup section but no notify entries */
+static const gchar *TEST_CONFIG_STARTUP_EMPTY_NOTIFY =
+    "agent:\n"
+    "  name: startup-empty\n"
+    "\n"
+    "startup:\n"
+    "  notify: []\n";
+
+/**
+ * test_config_startup_notify_empty_list:
+ *
+ * Loads a config with an empty startup.notify list and verifies
+ * the getter returns NULL (no entries to dispatch).
+ */
+static void
+test_config_startup_notify_empty_list(void)
+{
+    g_autoptr(LcConfig) config = NULL;
+    g_autoptr(GError)   error  = NULL;
+    g_autofree gchar   *path   = NULL;
+    gboolean            ret;
+    GPtrArray          *notify;
+
+    ret = write_temp_config_str(TEST_CONFIG_STARTUP_EMPTY_NOTIFY,
+                                &path, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+
+    config = lc_config_new();
+    ret = lc_config_load_from_path(config, path, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+
+    notify = lc_config_get_startup_notify(config);
+    /* Empty list: either NULL or zero-length array */
+    if (notify != NULL)
+        g_assert_cmpuint(notify->len, ==, 0);
+
+    g_unlink(path);
+}
+
+/**
+ * test_config_startup_notify_reload_clears_cache:
+ *
+ * Verifies that after lc_config_reload(), the startup notify list
+ * is re-parsed from the updated file.
+ */
+static void
+test_config_startup_notify_reload_clears_cache(void)
+{
+    g_autoptr(LcConfig) config = NULL;
+    g_autoptr(GError)   error  = NULL;
+    g_autofree gchar   *path   = NULL;
+    gboolean            ret;
+    GPtrArray          *notify;
+    LcStartupNotify    *sn;
+
+    static const gchar *UPDATED =
+        "agent:\n"
+        "  name: updated\n"
+        "\n"
+        "startup:\n"
+        "  notify:\n"
+        "    - channel: local\n"
+        "      message: \"Restarted with new config.\"\n";
+
+    ret = write_temp_config_str(TEST_CONFIG_STARTUP_NOTIFY, &path, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+
+    config = lc_config_new();
+    ret = lc_config_load_from_path(config, path, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+
+    /* Initial: 2 entries */
+    notify = lc_config_get_startup_notify(config);
+    g_assert_nonnull(notify);
+    g_assert_cmpuint(notify->len, ==, 2);
+
+    /* Overwrite file and reload */
+    ret = g_file_set_contents(path, UPDATED, -1, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+
+    ret = lc_config_reload(config, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+
+    /* After reload: 1 entry with updated content */
+    notify = lc_config_get_startup_notify(config);
+    g_assert_nonnull(notify);
+    g_assert_cmpuint(notify->len, ==, 1);
+
+    sn = (LcStartupNotify *)g_ptr_array_index(notify, 0);
+    g_assert_cmpstr(sn->channel, ==, "local");
+    g_assert_null(sn->room);
+    g_assert_cmpstr(sn->message, ==, "Restarted with new config.");
+
+    g_unlink(path);
+}
+
+/* ========================================================================= */
 /* main                                                                      */
 /* ========================================================================= */
 
@@ -1699,6 +2222,30 @@ main(int argc, char *argv[])
                     test_config_room_configs);
     g_test_add_func("/config/room-configs-absent",
                     test_config_room_configs_absent);
+
+    /* audio configuration */
+    g_test_add_func("/config/audio-global",
+                    test_config_audio_global);
+    g_test_add_func("/config/audio-absent",
+                    test_config_audio_absent);
+    g_test_add_func("/config/audio-channel-override",
+                    test_config_audio_channel_override);
+    g_test_add_func("/config/audio-resolve",
+                    test_config_audio_resolve);
+    g_test_add_func("/config/audio-resolve-no-room-override",
+                    test_config_audio_resolve_no_room_override);
+    g_test_add_func("/config/audio-reload-clears-cache",
+                    test_config_audio_reload_clears_cache);
+
+    /* startup notify */
+    g_test_add_func("/config/startup-notify-present",
+                    test_config_startup_notify_present);
+    g_test_add_func("/config/startup-notify-absent",
+                    test_config_startup_notify_absent);
+    g_test_add_func("/config/startup-notify-empty-list",
+                    test_config_startup_notify_empty_list);
+    g_test_add_func("/config/startup-notify-reload-clears-cache",
+                    test_config_startup_notify_reload_clears_cache);
 
     return g_test_run();
 }

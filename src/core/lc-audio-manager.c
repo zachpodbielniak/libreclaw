@@ -1,0 +1,415 @@
+/*
+ * lc-audio-manager.c - Audio pipeline manager for STT/TTS
+ *
+ * Copyright (C) 2026
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ *
+ * This file is part of libreclaw.
+ */
+
+#include "libreclaw.h"
+
+struct _LcAudioManager {
+    GObject       parent_instance;
+    LcAudioConfig *config;          /* owned */
+    GHashTable    *stt_providers;   /* name(string) -> LcSttProvider */
+    GHashTable    *tts_providers;   /* name(string) -> LcTtsProvider */
+    GPtrArray     *audio_filters;   /* LcAudioFilter *, sorted by prio */
+};
+
+G_DEFINE_FINAL_TYPE(LcAudioManager, lc_audio_manager, G_TYPE_OBJECT)
+
+static void
+lc_audio_manager_finalize(GObject *object)
+{
+    LcAudioManager *self = LC_AUDIO_MANAGER(object);
+
+    lc_audio_config_free(self->config);
+    g_hash_table_unref(self->stt_providers);
+    g_hash_table_unref(self->tts_providers);
+    g_ptr_array_unref(self->audio_filters);
+
+    G_OBJECT_CLASS(lc_audio_manager_parent_class)->finalize(object);
+}
+
+static void
+lc_audio_manager_class_init(LcAudioManagerClass *klass)
+{
+    GObjectClass *object_class = G_OBJECT_CLASS(klass);
+    object_class->finalize = lc_audio_manager_finalize;
+}
+
+static void
+lc_audio_manager_init(LcAudioManager *self)
+{
+    self->stt_providers = g_hash_table_new_full(g_str_hash, g_str_equal,
+                                                 g_free, g_object_unref);
+    self->tts_providers = g_hash_table_new_full(g_str_hash, g_str_equal,
+                                                 g_free, g_object_unref);
+    self->audio_filters = g_ptr_array_new_with_free_func(g_object_unref);
+}
+
+LcAudioManager *
+lc_audio_manager_new(const LcAudioConfig *config)
+{
+    LcAudioManager *self;
+
+    self = g_object_new(LC_TYPE_AUDIO_MANAGER, NULL);
+    self->config = lc_audio_config_copy(config);
+
+    return self;
+}
+
+/* ---- Provider registration ---- */
+
+void
+lc_audio_manager_register_stt(LcAudioManager *self,
+                               LcSttProvider  *provider)
+{
+    const gchar *name;
+
+    g_return_if_fail(LC_IS_AUDIO_MANAGER(self));
+    g_return_if_fail(LC_IS_STT_PROVIDER(provider));
+
+    name = lc_stt_provider_get_name(provider);
+    g_return_if_fail(name != NULL);
+
+    g_info("Audio: registered STT provider '%s'", name);
+    g_hash_table_insert(self->stt_providers,
+                        g_strdup(name),
+                        g_object_ref(provider));
+}
+
+void
+lc_audio_manager_register_tts(LcAudioManager *self,
+                               LcTtsProvider  *provider)
+{
+    const gchar *name;
+
+    g_return_if_fail(LC_IS_AUDIO_MANAGER(self));
+    g_return_if_fail(LC_IS_TTS_PROVIDER(provider));
+
+    name = lc_tts_provider_get_name(provider);
+    g_return_if_fail(name != NULL);
+
+    g_info("Audio: registered TTS provider '%s'", name);
+    g_hash_table_insert(self->tts_providers,
+                        g_strdup(name),
+                        g_object_ref(provider));
+}
+
+/* ---- Provider lookup ---- */
+
+LcSttProvider *
+lc_audio_manager_get_stt(LcAudioManager *self,
+                          const gchar    *name)
+{
+    g_return_val_if_fail(LC_IS_AUDIO_MANAGER(self), NULL);
+    g_return_val_if_fail(name != NULL, NULL);
+
+    return g_hash_table_lookup(self->stt_providers, name);
+}
+
+LcTtsProvider *
+lc_audio_manager_get_tts(LcAudioManager *self,
+                          const gchar    *name)
+{
+    g_return_val_if_fail(LC_IS_AUDIO_MANAGER(self), NULL);
+    g_return_val_if_fail(name != NULL, NULL);
+
+    return g_hash_table_lookup(self->tts_providers, name);
+}
+
+LcSttProvider *
+lc_audio_manager_get_default_stt(LcAudioManager *self)
+{
+    const gchar *name;
+
+    g_return_val_if_fail(LC_IS_AUDIO_MANAGER(self), NULL);
+
+    if (self->config == NULL)
+        return NULL;
+
+    name = lc_audio_config_get_stt_provider_name(self->config);
+    if (name == NULL)
+        return NULL;
+
+    return lc_audio_manager_get_stt(self, name);
+}
+
+LcTtsProvider *
+lc_audio_manager_get_default_tts(LcAudioManager *self)
+{
+    const gchar *name;
+
+    g_return_val_if_fail(LC_IS_AUDIO_MANAGER(self), NULL);
+
+    if (self->config == NULL)
+        return NULL;
+
+    name = lc_audio_config_get_tts_provider_name(self->config);
+    if (name == NULL)
+        return NULL;
+
+    return lc_audio_manager_get_tts(self, name);
+}
+
+/* ---- Audio filter chain ---- */
+
+static gint
+filter_compare_priority(gconstpointer a, gconstpointer b)
+{
+    LcAudioFilter *fa = *(LcAudioFilter * const *)a;
+    LcAudioFilter *fb = *(LcAudioFilter * const *)b;
+
+    return lc_audio_filter_get_priority(fa)
+         - lc_audio_filter_get_priority(fb);
+}
+
+void
+lc_audio_manager_add_filter(LcAudioManager *self,
+                             LcAudioFilter  *filter)
+{
+    g_return_if_fail(LC_IS_AUDIO_MANAGER(self));
+    g_return_if_fail(LC_IS_AUDIO_FILTER(filter));
+
+    g_ptr_array_add(self->audio_filters, g_object_ref(filter));
+    g_ptr_array_sort(self->audio_filters, filter_compare_priority);
+}
+
+/* ---- Synchronous helpers using nested GMainContext ---- */
+
+typedef struct {
+    gchar  *text;
+    GBytes *bytes;
+    GError *error;
+    gboolean done;
+} SyncResult;
+
+static void
+transcribe_cb(GObject *source, GAsyncResult *result, gpointer user_data)
+{
+    SyncResult *sr = user_data;
+    sr->text = lc_stt_provider_transcribe_finish(
+        LC_STT_PROVIDER(source), result, &sr->error);
+    sr->done = TRUE;
+}
+
+static void
+synthesize_cb(GObject *source, GAsyncResult *result, gpointer user_data)
+{
+    SyncResult *sr = user_data;
+    sr->bytes = lc_tts_provider_synthesize_finish(
+        LC_TTS_PROVIDER(source), result, &sr->error);
+    sr->done = TRUE;
+}
+
+/* ---- High-level operations ---- */
+
+gchar *
+lc_audio_manager_transcribe_sync(LcAudioManager  *self,
+                                 GBytes          *audio_data,
+                                 const gchar     *mime_type,
+                                 const gchar     *channel_id,
+                                 const gchar     *room_id,
+                                 const gchar     *sender_id,
+                                 const gchar     *stt_override,
+                                 GError         **error)
+{
+    LcSttProvider *provider;
+    GBytes        *filtered_audio;
+    gchar         *text;
+    gchar         *filtered_text;
+    SyncResult     sr = { NULL, NULL, NULL, FALSE };
+    guint          i;
+    GMainContext  *ctx;
+
+    g_return_val_if_fail(LC_IS_AUDIO_MANAGER(self), NULL);
+    g_return_val_if_fail(audio_data != NULL, NULL);
+
+    /* Resolve provider */
+    if (stt_override != NULL)
+        provider = lc_audio_manager_get_stt(self, stt_override);
+    else
+        provider = lc_audio_manager_get_default_stt(self);
+
+    if (provider == NULL) {
+        g_set_error(error, LC_ERROR, LC_ERROR_STT_FAILED,
+                    "No STT provider available (requested: %s)",
+                    stt_override != NULL ? stt_override : "(default)");
+        return NULL;
+    }
+
+    /* Run before_transcribe filter chain */
+    filtered_audio = g_bytes_ref(audio_data);
+    for (i = 0; i < self->audio_filters->len; i++) {
+        LcAudioFilter *f = g_ptr_array_index(self->audio_filters, i);
+        GBytes *next = lc_audio_filter_before_transcribe(
+            f, filtered_audio, mime_type, channel_id, room_id, sender_id);
+        g_bytes_unref(filtered_audio);
+        if (next == NULL) {
+            g_info("Audio: before_transcribe filter blocked STT");
+            return NULL;
+        }
+        filtered_audio = next;
+    }
+
+    /* Transcribe using a nested GMainContext */
+    ctx = g_main_context_new();
+    g_main_context_push_thread_default(ctx);
+
+    lc_stt_provider_transcribe_async(provider, filtered_audio, mime_type,
+                                     lc_audio_config_get_stt_options(self->config),
+                                     NULL, transcribe_cb, &sr);
+
+    while (!sr.done)
+        g_main_context_iteration(ctx, TRUE);
+
+    g_main_context_pop_thread_default(ctx);
+    g_main_context_unref(ctx);
+    g_bytes_unref(filtered_audio);
+
+    if (sr.error != NULL) {
+        g_propagate_error(error, sr.error);
+        return NULL;
+    }
+
+    text = sr.text;
+
+    /* Run after_transcribe filter chain */
+    for (i = 0; i < self->audio_filters->len; i++) {
+        LcAudioFilter *f = g_ptr_array_index(self->audio_filters, i);
+        filtered_text = lc_audio_filter_after_transcribe(
+            f, text, channel_id, room_id, sender_id);
+        g_free(text);
+        if (filtered_text == NULL) {
+            g_info("Audio: after_transcribe filter blocked text");
+            return NULL;
+        }
+        text = filtered_text;
+    }
+
+    return text;
+}
+
+GBytes *
+lc_audio_manager_synthesize_sync(LcAudioManager  *self,
+                                 const gchar     *text,
+                                 const gchar     *channel_id,
+                                 const gchar     *room_id,
+                                 const gchar     *tts_override,
+                                 const gchar     *voice_override,
+                                 gchar          **out_mime_type,
+                                 GError         **error)
+{
+    LcTtsProvider *provider;
+    const gchar   *voice;
+    const gchar   *mime_type;
+    gchar         *filtered_text;
+    GBytes        *audio;
+    GBytes        *filtered_audio;
+    SyncResult     sr = { NULL, NULL, NULL, FALSE };
+    guint          i;
+    GMainContext  *ctx;
+
+    g_return_val_if_fail(LC_IS_AUDIO_MANAGER(self), NULL);
+    g_return_val_if_fail(text != NULL, NULL);
+
+    /* Resolve provider */
+    if (tts_override != NULL)
+        provider = lc_audio_manager_get_tts(self, tts_override);
+    else
+        provider = lc_audio_manager_get_default_tts(self);
+
+    if (provider == NULL) {
+        g_set_error(error, LC_ERROR, LC_ERROR_TTS_FAILED,
+                    "No TTS provider available (requested: %s)",
+                    tts_override != NULL ? tts_override : "(default)");
+        return NULL;
+    }
+
+    /* Resolve voice */
+    voice = voice_override;
+    if (voice == NULL && self->config != NULL)
+        voice = lc_audio_config_get_tts_voice(self->config);
+
+    mime_type = lc_tts_provider_get_output_mime_type(provider);
+
+    /* Run before_synthesize filter chain */
+    filtered_text = g_strdup(text);
+    for (i = 0; i < self->audio_filters->len; i++) {
+        LcAudioFilter *f = g_ptr_array_index(self->audio_filters, i);
+        gchar *next = lc_audio_filter_before_synthesize(
+            f, filtered_text, voice, channel_id, room_id);
+        g_free(filtered_text);
+        if (next == NULL) {
+            g_info("Audio: before_synthesize filter blocked TTS");
+            return NULL;
+        }
+        filtered_text = next;
+    }
+
+    /* Synthesize using a nested GMainContext */
+    ctx = g_main_context_new();
+    g_main_context_push_thread_default(ctx);
+
+    lc_tts_provider_synthesize_async(provider, filtered_text, voice,
+                                     lc_audio_config_get_tts_options(self->config),
+                                     NULL, synthesize_cb, &sr);
+
+    while (!sr.done)
+        g_main_context_iteration(ctx, TRUE);
+
+    g_main_context_pop_thread_default(ctx);
+    g_main_context_unref(ctx);
+    g_free(filtered_text);
+
+    if (sr.error != NULL) {
+        g_propagate_error(error, sr.error);
+        return NULL;
+    }
+
+    audio = sr.bytes;
+
+    /* Run after_synthesize filter chain */
+    for (i = 0; i < self->audio_filters->len; i++) {
+        LcAudioFilter *f = g_ptr_array_index(self->audio_filters, i);
+        filtered_audio = lc_audio_filter_after_synthesize(
+            f, audio, mime_type, channel_id, room_id);
+        g_bytes_unref(audio);
+        if (filtered_audio == NULL) {
+            g_info("Audio: after_synthesize filter blocked audio");
+            return NULL;
+        }
+        audio = filtered_audio;
+    }
+
+    if (out_mime_type != NULL)
+        *out_mime_type = g_strdup(mime_type);
+
+    return audio;
+}
+
+/* ---- Query state ---- */
+
+gboolean
+lc_audio_manager_is_stt_enabled(LcAudioManager *self)
+{
+    g_return_val_if_fail(LC_IS_AUDIO_MANAGER(self), FALSE);
+
+    if (self->config == NULL)
+        return FALSE;
+
+    return lc_audio_config_get_stt_enabled(self->config) == 1;
+}
+
+gboolean
+lc_audio_manager_is_tts_enabled(LcAudioManager *self)
+{
+    g_return_val_if_fail(LC_IS_AUDIO_MANAGER(self), FALSE);
+
+    if (self->config == NULL)
+        return FALSE;
+
+    return lc_audio_config_get_tts_enabled(self->config) == 1;
+}

@@ -131,6 +131,9 @@ lc_plugin_manager_get_command_plugins(LcPluginManager *self);
 GPtrArray *
 lc_plugin_manager_get_channel_plugins(LcPluginManager *self);
 
+GPtrArray *
+lc_plugin_manager_get_audio_filter_plugins(LcPluginManager *self);
+
 /**
  * lc_plugin_manager_deactivate_all:
  * @self: an #LcPluginManager

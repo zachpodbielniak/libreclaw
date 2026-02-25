@@ -26,6 +26,7 @@
 #include "core/lc-attachment.h"
 #include "core/lc-message.h"
 #include "core/lc-router.h"
+#include "core/lc-audio-manager.h"
 #include "core/lc-app.h"
 
 #include "channel/lc-channel.h"
@@ -46,6 +47,7 @@
 #include "config/lc-config.h"
 #include "config/lc-room-config.h"
 #include "config/lc-provider-config.h"
+#include "config/lc-audio-config.h"
 
 #include "cron/lc-cron-job.h"
 #include "cron/lc-cron-scheduler.h"
@@ -59,6 +61,15 @@
 #include "interfaces/lc-message-filter.h"
 #include "interfaces/lc-command-handler.h"
 #include "interfaces/lc-health-monitor.h"
+#include "interfaces/lc-stt-provider.h"
+#include "interfaces/lc-tts-provider.h"
+#include "interfaces/lc-audio-filter.h"
+
+#include "providers/lc-whisper-stt.h"
+#include "providers/lc-whisper-cpp-stt.h"
+#include "providers/lc-whisper-cli-stt.h"
+#include "providers/lc-elevenlabs-tts.h"
+#include "providers/lc-command-tts.h"
 
 #include "db/lc-database.h"
 #include "db/lc-sqlite-database.h"

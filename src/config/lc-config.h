@@ -743,6 +743,53 @@ lc_config_get_routing_config(LcConfig *self);
 GPtrArray *
 lc_config_get_matrix_room_configs(LcConfig *self);
 
+/* ---- Audio configuration ---- */
+
+const LcAudioConfig *
+lc_config_get_audio_config(LcConfig *self);
+
+const LcAudioConfig *
+lc_config_get_channel_audio_config(LcConfig    *self,
+                                   const gchar *channel_id);
+
+LcAudioConfig *
+lc_config_resolve_audio_config(LcConfig    *self,
+                               const gchar *channel_id,
+                               const gchar *room_id);
+
+/* ---- Startup notify configuration ---- */
+
+/**
+ * LcStartupNotify:
+ * @channel: target channel ID (e.g. "matrix")
+ * @room: (nullable): target room ID
+ * @thread: (nullable): target thread ID
+ * @message: message body to send
+ *
+ * A single entry from the startup.notify list.  Owned by the
+ * #LcConfig object; do not free directly.
+ */
+struct _LcStartupNotify {
+    gchar *channel;
+    gchar *room;
+    gchar *thread;
+    gchar *message;
+};
+
+/**
+ * lc_config_get_startup_notify:
+ * @self: an #LcConfig
+ *
+ * Returns the list of startup notifications parsed from the
+ * "startup.notify" YAML sequence, or %NULL if none are configured.
+ * The returned array is owned by the config object.
+ *
+ * Returns: (transfer none) (element-type LcStartupNotify) (nullable):
+ *   array of #LcStartupNotify entries, or %NULL
+ */
+GPtrArray *
+lc_config_get_startup_notify(LcConfig *self);
+
 /*
  * Signals:
  *
