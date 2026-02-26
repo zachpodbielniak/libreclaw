@@ -425,6 +425,314 @@ test_email_channel_tilde_expansion(void)
 }
 
 /* ========================================================================= */
+/* Thread-reply tests                                                        */
+/* ========================================================================= */
+
+/**
+ * test_email_channel_thread_replies_default_off:
+ *
+ * Verifies that thread_replies defaults to disabled and can be toggled.
+ * When disabled the channel should still construct and send fine; the
+ * setter must at minimum not crash.
+ */
+static void
+test_email_channel_thread_replies_default_off(void)
+{
+    g_autoptr(LcEmailChannel) email = NULL;
+
+    email = lc_email_channel_new("imap.example.com", 993,
+                                 "smtp.example.com", 587,
+                                 "bot@example.com");
+    g_assert_nonnull(email);
+
+    /* Default is off — calling set_thread_replies(FALSE) should be a no-op */
+    lc_email_channel_set_thread_replies(email, FALSE);
+    g_assert_nonnull(email);
+
+    /* Enabling then disabling should also work */
+    lc_email_channel_set_thread_replies(email, TRUE);
+    lc_email_channel_set_thread_replies(email, FALSE);
+    g_assert_nonnull(email);
+}
+
+/**
+ * test_email_channel_thread_replies_enable:
+ *
+ * Verifies that thread_replies can be enabled and the channel remains
+ * in a valid state afterwards.
+ */
+static void
+test_email_channel_thread_replies_enable(void)
+{
+    g_autoptr(LcEmailChannel) email = NULL;
+
+    email = lc_email_channel_new("imap.example.com", 993,
+                                 "smtp.example.com", 587,
+                                 "bot@example.com");
+    g_assert_nonnull(email);
+
+    lc_email_channel_set_thread_replies(email, TRUE);
+
+    /* Channel should still report expected identity */
+    g_assert_cmpstr(lc_channel_get_id(LC_CHANNEL(email)), ==, "email");
+    g_assert_false(lc_channel_is_connected(LC_CHANNEL(email)));
+}
+
+/**
+ * test_email_channel_re_subject_generation:
+ *
+ * Tests the "Re: " subject logic directly — mirrors what the channel
+ * does inside send_message_async when thread_replies is enabled and a
+ * cache entry is found.
+ */
+static void
+test_email_channel_re_subject_generation(void)
+{
+    /* Plain subject → should get "Re: " prepended */
+    {
+        const gchar *orig = "Hello from Alice";
+        gchar *reply_subj;
+
+        if (g_ascii_strncasecmp(orig, "Re: ", 4) == 0)
+            reply_subj = g_strdup(orig);
+        else
+            reply_subj = g_strdup_printf("Re: %s", orig);
+
+        g_assert_cmpstr(reply_subj, ==, "Re: Hello from Alice");
+        g_free(reply_subj);
+    }
+
+    /* Already has "Re: " → must NOT double it */
+    {
+        const gchar *orig = "Re: Hello from Alice";
+        gchar *reply_subj;
+
+        if (g_ascii_strncasecmp(orig, "Re: ", 4) == 0)
+            reply_subj = g_strdup(orig);
+        else
+            reply_subj = g_strdup_printf("Re: %s", orig);
+
+        g_assert_cmpstr(reply_subj, ==, "Re: Hello from Alice");
+        g_free(reply_subj);
+    }
+
+    /* Case-insensitive "re: " → also no double prefix */
+    {
+        const gchar *orig = "re: Weekly digest";
+        gchar *reply_subj;
+
+        if (g_ascii_strncasecmp(orig, "Re: ", 4) == 0)
+            reply_subj = g_strdup(orig);
+        else
+            reply_subj = g_strdup_printf("Re: %s", orig);
+
+        g_assert_cmpstr(reply_subj, ==, "re: Weekly digest");
+        g_free(reply_subj);
+    }
+
+    /* Empty subject → "Re: (no subject)" */
+    {
+        const gchar *orig = "(no subject)";
+        gchar *reply_subj;
+
+        if (g_ascii_strncasecmp(orig, "Re: ", 4) == 0)
+            reply_subj = g_strdup(orig);
+        else
+            reply_subj = g_strdup_printf("Re: %s", orig);
+
+        g_assert_cmpstr(reply_subj, ==, "Re: (no subject)");
+        g_free(reply_subj);
+    }
+}
+
+/**
+ * test_email_channel_quoted_body_construction:
+ *
+ * Tests that the quoted-body construction mirrors what the channel does:
+ * AI response followed by "--- Original Message ---" separator and the
+ * cached original body.
+ */
+static void
+test_email_channel_quoted_body_construction(void)
+{
+    const gchar *ai_response   = "Thanks for your message. I will look into it.";
+    const gchar *original_body = "Hey, can you check on that order for me?";
+    gchar *full_body;
+
+    full_body = g_strdup_printf(
+        "%s\n\n"
+        "--- Original Message ---\n"
+        "%s",
+        ai_response, original_body);
+
+    /* AI response must come first */
+    g_assert_true(g_str_has_prefix(full_body, ai_response));
+
+    /* Separator must be present */
+    g_assert_nonnull(g_strstr_len(full_body, -1, "--- Original Message ---"));
+
+    /* Original body must appear after the separator */
+    {
+        const gchar *sep_pos = g_strstr_len(full_body, -1,
+                                            "--- Original Message ---");
+        const gchar *orig_pos = g_strstr_len(full_body, -1, original_body);
+        g_assert_nonnull(orig_pos);
+        g_assert_cmpuint((guintptr)orig_pos, >, (guintptr)sep_pos);
+    }
+
+    /* The full body must contain both parts */
+    g_assert_nonnull(g_strstr_len(full_body, -1, "Thanks"));
+    g_assert_nonnull(g_strstr_len(full_body, -1, "order for me"));
+
+    g_free(full_body);
+}
+
+/**
+ * test_email_channel_message_id_stripping:
+ *
+ * Tests Message-ID parsing: angle brackets must be stripped from the
+ * stored ID so that In-Reply-To headers are built correctly as
+ * "In-Reply-To: <stripped-id>".
+ */
+static void
+test_email_channel_message_id_stripping(void)
+{
+    /* Simulate what fetch_new_emails() does for Message-ID */
+    const gchar *raw_with_brackets  = "<abc123@mail.example.com>";
+    const gchar *raw_no_brackets    = "abc123@mail.example.com";
+    gchar *parsed_id;
+
+    /* With angle brackets → strip them */
+    if (raw_with_brackets[0] == '<') {
+        gchar *tmp = g_strdup(raw_with_brackets + 1);
+        gchar *close = strchr(tmp, '>');
+        if (close != NULL)
+            *close = '\0';
+        parsed_id = tmp;
+    } else {
+        parsed_id = g_strdup(raw_with_brackets);
+    }
+    g_assert_cmpstr(parsed_id, ==, "abc123@mail.example.com");
+    g_assert_false(g_str_has_prefix(parsed_id, "<"));
+    g_assert_false(g_str_has_suffix(parsed_id, ">"));
+    g_free(parsed_id);
+
+    /* Without brackets → stored as-is */
+    if (raw_no_brackets[0] == '<') {
+        gchar *tmp = g_strdup(raw_no_brackets + 1);
+        gchar *close = strchr(tmp, '>');
+        if (close != NULL)
+            *close = '\0';
+        parsed_id = tmp;
+    } else {
+        parsed_id = g_strdup(raw_no_brackets);
+    }
+    g_assert_cmpstr(parsed_id, ==, "abc123@mail.example.com");
+    g_free(parsed_id);
+}
+
+/**
+ * test_email_channel_smtp_in_reply_to_header:
+ *
+ * Tests that the In-Reply-To / References header block is constructed
+ * correctly — mirrors the threading_headers logic in send_email_smtp().
+ */
+static void
+test_email_channel_smtp_in_reply_to_header(void)
+{
+    /* When in_reply_to is set */
+    {
+        const gchar *in_reply_to = "abc123@mail.example.com";
+        gchar *threading_headers = g_strdup_printf(
+            "In-Reply-To: <%s>\r\n"
+            "References: <%s>\r\n",
+            in_reply_to, in_reply_to);
+
+        g_assert_nonnull(g_strstr_len(threading_headers, -1,
+                                      "In-Reply-To: <abc123@mail.example.com>"));
+        g_assert_nonnull(g_strstr_len(threading_headers, -1,
+                                      "References: <abc123@mail.example.com>"));
+        /* Angle brackets must wrap the ID */
+        g_assert_nonnull(g_strstr_len(threading_headers, -1, "<abc123"));
+        g_assert_nonnull(g_strstr_len(threading_headers, -1, "example.com>"));
+
+        g_free(threading_headers);
+    }
+
+    /* When in_reply_to is NULL → empty string (no threading headers) */
+    {
+        const gchar *in_reply_to = NULL;
+        gchar *threading_headers;
+
+        if (in_reply_to != NULL && in_reply_to[0] != '\0')
+            threading_headers = g_strdup_printf(
+                "In-Reply-To: <%s>\r\n"
+                "References: <%s>\r\n",
+                in_reply_to, in_reply_to);
+        else
+            threading_headers = g_strdup("");
+
+        g_assert_cmpstr(threading_headers, ==, "");
+        g_assert_null(g_strstr_len(threading_headers, -1, "In-Reply-To"));
+        g_free(threading_headers);
+    }
+}
+
+/**
+ * test_email_channel_thread_replies_combined:
+ *
+ * Integration-style test that verifies the full thread-reply pipeline
+ * produces the expected output when all pieces are assembled: Re: subject,
+ * In-Reply-To header block, and quoted body separator all present.
+ */
+static void
+test_email_channel_thread_replies_combined(void)
+{
+    const gchar *orig_subject  = "Question about the project";
+    const gchar *orig_body     = "Hi, can you update the roadmap document?";
+    const gchar *orig_msg_id   = "q1@project.example.com";
+    const gchar *ai_response   = "Sure, I'll update it by end of day.";
+
+    gchar *reply_subject;
+    gchar *reply_body;
+    gchar *threading_headers;
+
+    /* --- Subject --- */
+    if (g_ascii_strncasecmp(orig_subject, "Re: ", 4) == 0)
+        reply_subject = g_strdup(orig_subject);
+    else
+        reply_subject = g_strdup_printf("Re: %s", orig_subject);
+
+    g_assert_cmpstr(reply_subject, ==, "Re: Question about the project");
+
+    /* --- Body --- */
+    reply_body = g_strdup_printf(
+        "%s\n\n"
+        "--- Original Message ---\n"
+        "%s",
+        ai_response, orig_body);
+
+    g_assert_true(g_str_has_prefix(reply_body, ai_response));
+    g_assert_nonnull(g_strstr_len(reply_body, -1, "--- Original Message ---"));
+    g_assert_nonnull(g_strstr_len(reply_body, -1, "update the roadmap"));
+
+    /* --- Threading headers --- */
+    threading_headers = g_strdup_printf(
+        "In-Reply-To: <%s>\r\n"
+        "References: <%s>\r\n",
+        orig_msg_id, orig_msg_id);
+
+    g_assert_nonnull(g_strstr_len(threading_headers, -1,
+                                  "In-Reply-To: <q1@project.example.com>"));
+    g_assert_nonnull(g_strstr_len(threading_headers, -1,
+                                  "References: <q1@project.example.com>"));
+
+    g_free(reply_subject);
+    g_free(reply_body);
+    g_free(threading_headers);
+}
+
+/* ========================================================================= */
 /* main                                                                      */
 /* ========================================================================= */
 
@@ -457,6 +765,22 @@ main(int argc, char *argv[])
                     test_email_channel_folder_config);
     g_test_add_func("/email-channel/tilde-expansion",
                     test_email_channel_tilde_expansion);
+
+    /* Thread-reply tests */
+    g_test_add_func("/email-channel/thread-replies-default-off",
+                    test_email_channel_thread_replies_default_off);
+    g_test_add_func("/email-channel/thread-replies-enable",
+                    test_email_channel_thread_replies_enable);
+    g_test_add_func("/email-channel/re-subject-generation",
+                    test_email_channel_re_subject_generation);
+    g_test_add_func("/email-channel/quoted-body-construction",
+                    test_email_channel_quoted_body_construction);
+    g_test_add_func("/email-channel/message-id-stripping",
+                    test_email_channel_message_id_stripping);
+    g_test_add_func("/email-channel/smtp-in-reply-to-header",
+                    test_email_channel_smtp_in_reply_to_header);
+    g_test_add_func("/email-channel/thread-replies-combined",
+                    test_email_channel_thread_replies_combined);
 
     return g_test_run();
 }

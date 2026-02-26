@@ -329,6 +329,9 @@ channels:
     max_email_size: 10485760
     html_handling: "raw-text"
     # html_converter_command: "w3m -T text/html"
+
+    # Thread replies: prepend "Re:" to subject, quote original body, set threading headers
+    # thread_replies: false
 ```
 
 ### Configuration Options
@@ -352,6 +355,7 @@ channels:
 | `max_email_size` | integer | no | `10485760` | Maximum email size in bytes |
 | `html_handling` | string | no | `raw-text` | How to handle HTML: `raw-text`, `raw-html`, `convert` |
 | `html_converter_command` | string | no | — | Command for HTML conversion (e.g., `w3m -T text/html`) |
+| `thread_replies` | boolean | no | `false` | When enabled, replies prepend "Re:" to the original subject, quote the original email body below the AI response, and add `In-Reply-To` / `References` headers so mail clients group messages into threads |
 
 ### How It Works
 
@@ -375,6 +379,14 @@ channels:
 
 5. **Attachments**: Email attachments are downloaded and saved to the
    configured `attachment_dir` (relative to the workspace).
+
+6. **Thread replies** (when `thread_replies: true`): The channel fetches
+   the original email body alongside the headers. When replying, the
+   subject is prefixed with "Re:" (unless already present), the original
+   body is quoted below the AI response with a separator line, and the
+   outgoing email includes `In-Reply-To` and `References` headers pointing
+   to the original `Message-ID`. This lets mail clients (Thunderbird,
+   Apple Mail, Gmail, etc.) group messages into conversations.
 
 ### HTML Handling
 

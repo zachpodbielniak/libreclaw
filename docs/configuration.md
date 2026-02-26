@@ -475,6 +475,7 @@ See [Channel Setup](channels.md#email-channel) for full documentation.
 | `max_email_size` | integer | no | `10485760` | Maximum email size in bytes. |
 | `html_handling` | string | no | `raw-text` | HTML handling: `raw-text`, `raw-html`, `convert`. |
 | `html_converter_command` | string | no | — | Command for HTML conversion (e.g., `w3m -T text/html`). |
+| `thread_replies` | boolean | no | `false` | Prepend "Re:" to subject, quote original email body below AI response, and add `In-Reply-To`/`References` headers for mail client threading. |
 
 ---
 
