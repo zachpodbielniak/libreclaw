@@ -83,6 +83,7 @@ PUBLIC_HEADERS = \
 	$(SRCDIR)/providers/lc-whisper-cli-stt.h \
 	$(SRCDIR)/providers/lc-elevenlabs-tts.h \
 	$(SRCDIR)/providers/lc-command-tts.h \
+	$(SRCDIR)/providers/lc-http-tts.h \
 	$(SRCDIR)/plugin/lc-plugin.h \
 	$(SRCDIR)/plugin/lc-plugin-manager.h
 
@@ -134,6 +135,7 @@ LIB_SOURCES = \
 	$(SRCDIR)/providers/lc-whisper-cli-stt.c \
 	$(SRCDIR)/providers/lc-elevenlabs-tts.c \
 	$(SRCDIR)/providers/lc-command-tts.c \
+	$(SRCDIR)/providers/lc-http-tts.c \
 	$(SRCDIR)/plugin/lc-plugin.c \
 	$(SRCDIR)/plugin/lc-plugin-manager.c
 

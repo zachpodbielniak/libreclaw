@@ -1742,6 +1742,35 @@ lc_app_run(LcApp *self)
                                                   LC_TTS_PROVIDER(ct));
                     g_object_unref(ct);
                 }
+                else if (g_strcmp0(tts_name, "http") == 0) {
+                    const gchar *url         = NULL;
+                    const gchar *method      = NULL;
+                    const gchar *text_field  = NULL;
+                    const gchar *mime_type   = NULL;
+                    const gchar *api_key_env = NULL;
+                    LcHttpTts   *ht;
+
+                    if (tts_opts != NULL) {
+                        url         = g_hash_table_lookup(tts_opts, "url");
+                        method      = g_hash_table_lookup(tts_opts, "method");
+                        text_field  = g_hash_table_lookup(tts_opts,
+                                                          "text_field");
+                        mime_type   = g_hash_table_lookup(tts_opts,
+                                                          "output_mime_type");
+                        api_key_env = g_hash_table_lookup(tts_opts,
+                                                          "api_key_env");
+                    }
+                    if (url == NULL) {
+                        g_warning("HTTP TTS provider: 'url' option is required"
+                                  " but not set — skipping");
+                    } else {
+                        ht = lc_http_tts_new(url, method, text_field,
+                                             mime_type, api_key_env);
+                        lc_audio_manager_register_tts(self->audio_manager,
+                                                      LC_TTS_PROVIDER(ht));
+                        g_object_unref(ht);
+                    }
+                }
             }
         }
 

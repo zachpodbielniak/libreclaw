@@ -71,6 +71,7 @@
 #include "providers/lc-whisper-cli-stt.h"
 #include "providers/lc-elevenlabs-tts.h"
 #include "providers/lc-command-tts.h"
+#include "providers/lc-http-tts.h"
 
 #include "db/lc-database.h"
 #include "db/lc-sqlite-database.h"
