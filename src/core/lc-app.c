@@ -3753,6 +3753,66 @@ on_save_sessions_finish(
     }
 }
 
+/*
+ * tts_strip_code_blocks:
+ *
+ * Returns a copy of @text with markdown code blocks removed so that
+ * TTS does not literally read out source code.  Fenced blocks
+ * (```lang\n...\n```) are replaced with the spoken marker "code
+ * block"; inline backticks are stripped and the inner text is kept.
+ * Returns a newly-allocated string the caller must g_free().
+ */
+static gchar *
+tts_strip_code_blocks(const gchar *text)
+{
+    GRegex *re;
+    GError *err;
+    gchar  *result;
+    gchar  *tmp;
+
+    if (text == NULL || text[0] == '\0')
+        return g_strdup(text != NULL ? text : "");
+
+    err = NULL;
+
+    /* Replace fenced code blocks with a brief spoken marker */
+    re = g_regex_new("```[^\\n]*\\n[\\s\\S]*?```",
+                     G_REGEX_MULTILINE, 0, &err);
+    if (re == NULL) {
+        g_warning("TTS strip: fenced regex compile failed: %s",
+                  err != NULL ? err->message : "unknown");
+        g_clear_error(&err);
+        return g_strdup(text);
+    }
+
+    result = g_regex_replace_literal(re, text, -1, 0,
+                                     "code block", 0, &err);
+    g_regex_unref(re);
+    if (result == NULL) {
+        g_clear_error(&err);
+        return g_strdup(text);
+    }
+
+    /* Strip inline backtick pairs, keeping the inner text */
+    re = g_regex_new("`([^`\\n]+)`", 0, 0, &err);
+    if (re == NULL) {
+        g_warning("TTS strip: inline regex compile failed: %s",
+                  err != NULL ? err->message : "unknown");
+        g_clear_error(&err);
+        return result;
+    }
+
+    tmp = g_regex_replace(re, result, -1, 0, "\\1", 0, &err);
+    g_regex_unref(re);
+    g_free(result);
+    if (tmp == NULL) {
+        g_clear_error(&err);
+        return g_strdup(text);
+    }
+
+    return tmp;
+}
+
 /**
  * on_process_message_finish:
  * @source: the #LcSession (as GObject)
@@ -3891,8 +3951,9 @@ on_process_message_finish(
 
             /* Pre-TTS shell hooks (may replace text) */
             {
-                const gchar *tts_text;
-                g_autofree gchar *hook_text = NULL;
+                const gchar     *tts_text;
+                g_autofree gchar *hook_text     = NULL;
+                g_autofree gchar *stripped_text = NULL;
 
                 tts_text = lc_outbound_message_get_body(outbound);
 
@@ -3907,6 +3968,13 @@ on_process_message_finish(
 
                     if (hook_text != NULL && hook_text[0] != '\0')
                         tts_text = hook_text;
+                }
+
+                /* Strip markdown code blocks before synthesis */
+                if (lc_config_get_tts_strip_code_blocks(app->config)) {
+                    stripped_text = tts_strip_code_blocks(tts_text);
+                    if (stripped_text != NULL && stripped_text[0] != '\0')
+                        tts_text = stripped_text;
                 }
 
                 tts_audio = lc_audio_manager_synthesize_sync(

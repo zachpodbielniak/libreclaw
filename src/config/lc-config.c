@@ -3104,3 +3104,37 @@ lc_config_get_audit_log_responses(LcConfig *self)
            g_ascii_strcasecmp(val, "yes") == 0  ||
            g_str_equal(val, "1");
 }
+
+gboolean
+lc_config_get_tts_strip_code_blocks(LcConfig *self)
+{
+    YamlNode    *audio_node;
+    YamlNode    *tts_node;
+    YamlMapping *tts_map;
+    const gchar *val;
+
+    g_return_val_if_fail(LC_IS_CONFIG(self), TRUE);
+
+    if (self->root == NULL)
+        return TRUE;
+
+    audio_node = yaml_mapping_get_member(self->root, "audio");
+    if (audio_node == NULL ||
+        yaml_node_get_node_type(audio_node) != YAML_NODE_MAPPING)
+        return TRUE;
+
+    tts_node = yaml_mapping_get_member(
+        yaml_node_get_mapping(audio_node), "tts");
+    if (tts_node == NULL ||
+        yaml_node_get_node_type(tts_node) != YAML_NODE_MAPPING)
+        return TRUE;
+
+    tts_map = yaml_node_get_mapping(tts_node);
+    val = yaml_mapping_get_string_member(tts_map, "strip_code_blocks");
+    if (val == NULL)
+        return TRUE;
+
+    return !(g_ascii_strcasecmp(val, "false") == 0 ||
+             g_ascii_strcasecmp(val, "no") == 0     ||
+             g_str_equal(val, "0"));
+}

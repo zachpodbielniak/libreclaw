@@ -826,4 +826,18 @@ gboolean lc_config_get_audit_log_messages(LcConfig *self);
  */
 gboolean lc_config_get_audit_log_responses(LcConfig *self);
 
+/**
+ * lc_config_get_tts_strip_code_blocks:
+ * @self: an #LcConfig
+ *
+ * Returns whether markdown code blocks should be stripped from TTS
+ * text before synthesis. Fenced blocks (```...```) are replaced with
+ * a brief spoken marker; inline backticks are removed. Controlled by
+ * `audio.tts.strip_code_blocks` in the YAML config. Defaults to
+ * %TRUE when the key is absent.
+ *
+ * Returns: %TRUE if code blocks should be stripped before TTS
+ */
+gboolean lc_config_get_tts_strip_code_blocks(LcConfig *self);
+
 G_END_DECLS

@@ -305,6 +305,7 @@ session:
 #     enabled: false
 #     provider: "elevenlabs"
 #     voice: "rachel"
+#     strip_code_blocks: true    # Strip markdown code blocks before TTS (default: true)
 #     options:
 #       api_key_env: "ELEVENLABS_API_KEY"
 #       # voice_id: "21m00Tcm4TlvDq8ikWAM"
