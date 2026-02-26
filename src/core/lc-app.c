@@ -142,7 +142,8 @@ struct _LcApp {
     LcSkillManager   *skill_manager;
     LcDashboard      *dashboard;
     LcAudioManager   *audio_manager;
-    GHashTable       *provider_table;  /* name -> LcActiveProvider (owned) */
+    GHashTable       *provider_table;       /* name -> LcActiveProvider (owned) */
+    GHashTable       *session_cancellables; /* session_key -> GCancellable (owned) */
     GMainLoop        *main_loop;
     GFileMonitor     *config_monitor;
     gint64            config_reload_time;  /* monotonic usec of last reload */
@@ -562,6 +563,7 @@ lc_app_dispose(GObject *object)
     }
 
     g_clear_pointer(&self->provider_table, g_hash_table_unref);
+    g_clear_pointer(&self->session_cancellables, g_hash_table_unref);
     g_clear_pointer(&self->main_loop, g_main_loop_unref);
     g_clear_pointer(&self->config_path, g_free);
 
@@ -592,11 +594,14 @@ lc_app_init(LcApp *self)
     self->skill_manager     = NULL;
     self->dashboard         = NULL;
     self->audio_manager     = NULL;
-    self->main_loop         = NULL;
-    self->config_monitor     = NULL;
-    self->config_reload_time = 0;
-    self->heartbeat_timer_id = 0;
-    self->start_time         = g_get_real_time() / G_USEC_PER_SEC;
+    self->main_loop             = NULL;
+    self->config_monitor         = NULL;
+    self->config_reload_time     = 0;
+    self->heartbeat_timer_id     = 0;
+    self->start_time             = g_get_real_time() / G_USEC_PER_SEC;
+    self->session_cancellables   = g_hash_table_new_full(
+                                       g_str_hash, g_str_equal,
+                                       g_free, g_object_unref);
 }
 
 /* ------------------------------------------------------------------ */
@@ -2497,7 +2502,8 @@ on_message_received(
                             "  !switch_session <uuid> -- Restore an archived session\n"
                             "  !rm_session <uuid> -- Remove a session permanently\n"
                             "  !model -- Show the current session's AI model\n"
-                            "  !swap_model <model> [session_key] -- Change the AI model\n");
+                            "  !swap_model <model> [session_key] -- Change the AI model\n"
+                            "  !stop / !kill -- Cancel the current in-flight AI task\n");
                     }
                 }
 
@@ -2690,6 +2696,44 @@ on_message_received(
                                                   NULL, NULL, NULL);
                     lc_outbound_message_free(response);
                 }
+                lc_inbound_message_free(filtered_msg);
+                return;
+            }
+
+            /* ---- Built-in !stop / !kill — cancel in-flight AI task ---- */
+            if ((cmd_word_len == 4 && strncmp(cmd_word, "stop", 4) == 0) ||
+                (cmd_word_len == 4 && strncmp(cmd_word, "kill", 4) == 0))
+            {
+                const gchar *sender_id;
+
+                sender_id = lc_inbound_message_get_sender_id(check_msg);
+
+                if (is_user_allowed_for(self, "session", sender_id)) {
+                    g_autofree gchar  *s_key     = NULL;
+                    GCancellable      *pending;
+                    LcOutboundMessage *response;
+                    const gchar       *reply_text;
+
+                    s_key   = lc_router_resolve_session_key(self->router,
+                                  (LcInboundMessage *)check_msg);
+                    pending = (GCancellable *)g_hash_table_lookup(
+                                  self->session_cancellables, s_key);
+
+                    if (pending != NULL) {
+                        g_cancellable_cancel(pending);
+                        reply_text = "Stopped.";
+                    } else {
+                        reply_text = "No active task to stop.";
+                    }
+
+                    response = lc_outbound_message_new(
+                        channel_id, room_id, NULL,
+                        reply_text, NULL, thread_id);
+                    lc_channel_send_message_async(channel, response,
+                                                  NULL, NULL, NULL);
+                    lc_outbound_message_free(response);
+                }
+
                 lc_inbound_message_free(filtered_msg);
                 return;
             }
@@ -3738,8 +3782,18 @@ on_message_received(
     /* Show typing indicator while the AI processes the message */
     start_typing_indicator(channel, data);
 
-    lc_session_process_message_async(session, filtered_msg, NULL,
-                                     on_process_message_finish, data);
+    /* Create a per-session cancellable so !stop / !kill can abort this call */
+    {
+        GCancellable *cancellable;
+
+        cancellable = g_cancellable_new();
+        g_hash_table_replace(self->session_cancellables,
+                             g_strdup(session_key),
+                             cancellable); /* hash table takes ownership */
+
+        lc_session_process_message_async(session, filtered_msg, cancellable,
+                                         on_process_message_finish, data);
+    }
 
     lc_inbound_message_free(filtered_msg);
 }
@@ -3863,9 +3917,19 @@ on_process_message_finish(
                                    data->tracked_message_id);
     }
 
+    /* Remove the per-session cancellable now that the call is done */
+    g_hash_table_remove(app->session_cancellables,
+                        lc_session_get_session_key(session));
+
     outbound = lc_session_process_message_finish(session, result, &error);
     if (outbound == NULL && error != NULL) {
         const gchar *err_msg = error->message;
+
+        /* Cancellation is intentional (!stop / !kill) -- drop silently */
+        if (g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED)) {
+            g_clear_error(&error);
+            goto out;
+        }
 
         g_warning("Message processing failed: %s", err_msg);
 

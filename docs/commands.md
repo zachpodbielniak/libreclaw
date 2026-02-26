@@ -102,6 +102,27 @@ close + remove).
 
 **Usage:** `!rm_session a1b2c3d4-e5f6-7890-abcd-ef1234567890`
 
+### `!stop` / `!kill`
+
+Cancels the in-flight AI task for the caller's current session.
+Sends "Stopped." if a task was running, or "No active task to stop."
+if the session was idle. The AI response is silently discarded --
+no error message is sent to the room.
+
+**Permission:** `session.command_allowed_users`
+
+**Notes:**
+
+- Only cancels the AI call in progress for the session associated
+  with the current room and sender. It does not affect other users'
+  sessions.
+- After cancellation the session remains open; the next message
+  continues the conversation normally.
+- Uses `GCancellable` under the hood, so cancellation propagates
+  into the underlying CLI process.
+
+---
+
 ### `!model`
 
 Shows the AI model currently in use for the caller's active session.
@@ -150,7 +171,7 @@ messages:
 
 | Config key | Gates |
 |------------|-------|
-| `session.command_allowed_users` | `!list_sessions`, `!close_session`, `!switch_session`, `!rm_session`, `!model`, `!swap_model` |
+| `session.command_allowed_users` | `!list_sessions`, `!close_session`, `!switch_session`, `!rm_session`, `!model`, `!swap_model`, `!stop`, `!kill` |
 | `messages.command_allowed_users` | `!messages`, `!rm_message` |
 
 Sender IDs are matched exactly. For Matrix, this is the full MXID
