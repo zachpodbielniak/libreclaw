@@ -145,6 +145,10 @@ channels:
   #   # Command to convert HTML to plain text (used when html_handling=convert)
   #   # The HTML is piped to stdin, plain text expected on stdout
   #   # html_converter_command: "w3m -T text/html"
+  #
+  #   # Thread replies: prepend "Re: " to subject, quote original email in reply,
+  #   # and set In-Reply-To / References headers for proper mail client threading.
+  #   # thread_replies: false
 
 plugins:
   enabled: true

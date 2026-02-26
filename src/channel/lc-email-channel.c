@@ -18,6 +18,32 @@
 #define DEFAULT_MAX_EMAIL_SIZE (10 * 1024 * 1024)  /* 10MB */
 #define IDLE_TIMEOUT_SECONDS (29 * 60)  /* 29 minutes - server timeout */
 #define ATTACHMENT_DIR_DEFAULT "attachments"
+#define EMAIL_CACHE_MAX_SIZE 50         /* max cached original emails */
+
+/* ========================================================================= */
+/* EmailCacheEntry — stores original email data for thread-reply support      */
+/* ========================================================================= */
+
+typedef struct {
+    gchar  *message_id; /* Message-ID header value (without angle brackets) */
+    gchar  *subject;    /* original subject line */
+    gchar  *body;       /* plain-text body of original email */
+    gint64  timestamp;  /* g_get_monotonic_time() for LRU eviction */
+} EmailCacheEntry;
+
+static void
+email_cache_entry_free(gpointer data)
+{
+    EmailCacheEntry *e = (EmailCacheEntry *)data;
+
+    if (e == NULL)
+        return;
+
+    g_free(e->message_id);
+    g_free(e->subject);
+    g_free(e->body);
+    g_slice_free(EmailCacheEntry, e);
+}
 
 static void lc_email_channel_iface_init(LcChannelInterface *iface);
 
@@ -60,6 +86,10 @@ struct _LcEmailChannel
 
     /* Folder tracking: folder name -> last seen UID */
     GHashTable *folder_last_uid;
+
+    /* Thread reply support */
+    gboolean    thread_replies; /* if TRUE, reply with Re: subject + quoted body */
+    GHashTable *email_cache;    /* message_id -> EmailCacheEntry* (LRU, max 50) */
 };
 
 G_DEFINE_FINAL_TYPE_WITH_CODE(
@@ -76,7 +106,10 @@ static gboolean check_sender_allowed(LcEmailChannel *self, const gchar *sender);
 static gchar *convert_html_to_text(LcEmailChannel *self, const gchar *html);
 static gboolean send_email_smtp(LcEmailChannel *self, const gchar *to,
                                 const gchar *subject, const gchar *body,
-                                const gchar *html_body, GError **error);
+                                const gchar *html_body,
+                                const gchar *in_reply_to, GError **error);
+static void email_cache_put(LcEmailChannel *self, const gchar *message_id,
+                             const gchar *subject, const gchar *body);
 
 /* ========================================================================= */
 /* Helpers                                                                   */
@@ -244,6 +277,57 @@ check_sender_allowed(
  * Returns: pointer into @headers at the start of the value (after the colon+space),
  *          or %NULL if not found. Does NOT allocate memory.
  */
+
+/**
+ * email_cache_put:
+ * @self: the email channel
+ * @message_id: Message-ID header value (without angle brackets)
+ * @subject: original subject line
+ * @body: plain-text body of the original email
+ *
+ * Inserts an entry into the thread-reply cache. If the cache is at
+ * %EMAIL_CACHE_MAX_SIZE the oldest entry (by monotonic timestamp) is
+ * evicted first.
+ */
+static void
+email_cache_put(LcEmailChannel *self,
+                const gchar    *message_id,
+                const gchar    *subject,
+                const gchar    *body)
+{
+    EmailCacheEntry *entry;
+
+    if (message_id == NULL || message_id[0] == '\0')
+        return;
+
+    /* Evict oldest entry when cache is full */
+    if (g_hash_table_size(self->email_cache) >= EMAIL_CACHE_MAX_SIZE) {
+        GHashTableIter  iter;
+        gpointer        key, value;
+        const gchar    *oldest_key  = NULL;
+        gint64          oldest_time = G_MAXINT64;
+
+        g_hash_table_iter_init(&iter, self->email_cache);
+        while (g_hash_table_iter_next(&iter, &key, &value)) {
+            EmailCacheEntry *e = (EmailCacheEntry *)value;
+            if (e->timestamp < oldest_time) {
+                oldest_time = e->timestamp;
+                oldest_key  = (const gchar *)key;
+            }
+        }
+        if (oldest_key != NULL)
+            g_hash_table_remove(self->email_cache, oldest_key);
+    }
+
+    entry            = g_slice_new0(EmailCacheEntry);
+    entry->message_id = g_strdup(message_id);
+    entry->subject    = g_strdup(subject != NULL ? subject : "(no subject)");
+    entry->body       = g_strdup(body != NULL ? body : "");
+    entry->timestamp  = g_get_monotonic_time();
+
+    g_hash_table_insert(self->email_cache, g_strdup(message_id), entry);
+}
+
 static const gchar *
 find_header_value(const gchar *headers, const gchar *name)
 {
@@ -709,10 +793,12 @@ fetch_new_emails(LcEmailChannel *self)
              cur = clist_next(cur)) {
             uint32_t uid = *(uint32_t *)clist_content(cur);
             char *header_text = NULL;
-            g_autofree gchar *from = NULL;
-            g_autofree gchar *subject = NULL;
-            g_autofree gchar *body = NULL;
-            g_autofree gchar *uid_str = NULL;
+            g_autofree gchar *from       = NULL;
+            g_autofree gchar *subject    = NULL;
+            g_autofree gchar *body       = NULL;
+            g_autofree gchar *uid_str    = NULL;
+            g_autofree gchar *message_id = NULL;
+            g_autofree gchar *email_body = NULL;
 
             g_info("Email: Processing UID %u (last_uid=%u)", uid, last_uid);
 
@@ -835,7 +921,83 @@ fetch_new_emails(LcEmailChannel *self)
             if (subject == NULL)
                 subject = g_strdup("(no subject)");
 
+            /* Extract Message-ID for threading */
+            {
+                const gchar *val = find_header_value(header_text, "Message-ID");
+                if (val == NULL)
+                    val = find_header_value(header_text, "Message-Id");
+                if (val != NULL) {
+                    const gchar *hdr_end = strchr(val, '\n');
+                    gchar *raw = hdr_end != NULL
+                        ? g_strndup(val, hdr_end - val)
+                        : g_strdup(val);
+                    g_strstrip(raw);
+                    /* Strip surrounding angle brackets if present */
+                    if (raw[0] == '<') {
+                        gchar *close = strchr(raw, '>');
+                        if (close != NULL) {
+                            *close = '\0';
+                            message_id = g_strdup(raw + 1);
+                        } else {
+                            message_id = g_strdup(raw + 1);
+                        }
+                    } else {
+                        message_id = g_strdup(raw);
+                    }
+                    g_free(raw);
+                }
+            }
+
             g_free(header_text);
+
+            /* Fetch RFC822.TEXT body when thread_replies is enabled */
+            if (self->thread_replies && message_id != NULL) {
+                struct mailimap_set       *body_set;
+                struct mailimap_fetch_att *body_att;
+                struct mailimap_fetch_type *body_fetch_type;
+                clist *body_result = NULL;
+                int    br;
+
+                body_set        = mailimap_set_new_single(uid);
+                body_att        = mailimap_fetch_att_new(
+                    MAILIMAP_FETCH_ATT_RFC822_TEXT, NULL, 0, 0, NULL);
+                body_fetch_type = mailimap_fetch_type_new(
+                    MAILIMAP_FETCH_TYPE_FETCH_ATT, body_att, NULL);
+
+                br = mailimap_uid_fetch(imap, body_set, body_fetch_type,
+                                        &body_result);
+                mailimap_fetch_type_free(body_fetch_type);
+                mailimap_set_free(body_set);
+
+                if (br == MAILIMAP_NO_ERROR && body_result != NULL) {
+                    clistiter *bfit;
+                    for (bfit = clist_begin(body_result); bfit != NULL;
+                         bfit = clist_next(bfit)) {
+                        struct mailimap_msg_att *batt = clist_content(bfit);
+                        clistiter *bait;
+                        for (bait = clist_begin(batt->att_list); bait != NULL;
+                             bait = clist_next(bait)) {
+                            struct mailimap_msg_att_item *item =
+                                clist_content(bait);
+                            if (item->att_type == MAILIMAP_MSG_ATT_ITEM_STATIC
+                                && item->att_data.att_static->att_type
+                                       == MAILIMAP_MSG_ATT_RFC822_TEXT) {
+                                const char *raw_body =
+                                    item->att_data.att_static->att_data
+                                        .att_rfc822_text.att_content;
+                                if (raw_body != NULL)
+                                    email_body = g_strdup(raw_body);
+                                break;
+                            }
+                        }
+                        if (email_body != NULL)
+                            break;
+                    }
+                    mailimap_fetch_list_free(body_result);
+                }
+
+                email_cache_put(self, message_id, subject, email_body);
+            }
 
             /* Build message body and emit signal */
             body = g_strdup_printf(
@@ -845,13 +1007,13 @@ fetch_new_emails(LcEmailChannel *self)
 
             {
                 g_autoptr(LcInboundMessage) msg = lc_inbound_message_new(
-                    "email",    /* channel_id */
-                    from,       /* sender_id */
-                    from,       /* sender_name */
-                    folder,     /* room_id */
-                    NULL,       /* thread_id */
-                    body,       /* body */
-                    0           /* timestamp - use current */
+                    "email",        /* channel_id */
+                    from,           /* sender_id */
+                    from,           /* sender_name */
+                    folder,         /* room_id */
+                    message_id,     /* thread_id — Message-ID for reply threading */
+                    body,           /* body */
+                    0               /* timestamp - use current */
                 );
 
                 g_signal_emit_by_name(LC_CHANNEL(self), "message-received", msg);
@@ -952,6 +1114,7 @@ send_email_smtp(
     const gchar    *subject,
     const gchar    *body,
     const gchar    *html_body,
+    const gchar    *in_reply_to,
     GError       **error
 ){
     mailsmtp *smtp = NULL;
@@ -979,35 +1142,55 @@ send_email_smtp(
         }
     }
 
-    /* Build RFC822 message */
-    if (html_body != NULL) {
-        message = g_strdup_printf(
-            "From: %s\r\n"
-            "To: %s\r\n"
-            "Subject: %s\r\n"
-            "MIME-Version: 1.0\r\n"
-            "Content-Type: multipart/alternative; boundary=\"lc-boundary\"\r\n"
-            "\r\n"
-            "--lc-boundary\r\n"
-            "Content-Type: text/plain; charset=UTF-8\r\n"
-            "\r\n"
-            "%s\r\n"
-            "--lc-boundary\r\n"
-            "Content-Type: text/html; charset=UTF-8\r\n"
-            "\r\n"
-            "%s\r\n"
-            "--lc-boundary--\r\n",
-            self->from_address, to, subject, body, html_body);
-    } else {
-        message = g_strdup_printf(
-            "From: %s\r\n"
-            "To: %s\r\n"
-            "Subject: %s\r\n"
-            "MIME-Version: 1.0\r\n"
-            "Content-Type: text/plain; charset=UTF-8\r\n"
-            "\r\n"
-            "%s\r\n",
-            self->from_address, to, subject, body);
+    /* Build RFC822 message.
+     * Threading headers are added when in_reply_to is non-NULL. */
+    {
+        g_autofree gchar *threading_headers = NULL;
+
+        if (in_reply_to != NULL && in_reply_to[0] != '\0') {
+            threading_headers = g_strdup_printf(
+                "In-Reply-To: <%s>\r\n"
+                "References: <%s>\r\n",
+                in_reply_to, in_reply_to);
+        } else {
+            threading_headers = g_strdup("");
+        }
+
+        if (html_body != NULL) {
+            message = g_strdup_printf(
+                "From: %s\r\n"
+                "To: %s\r\n"
+                "Subject: %s\r\n"
+                "%s"
+                "MIME-Version: 1.0\r\n"
+                "Content-Type: multipart/alternative; boundary=\"lc-boundary\"\r\n"
+                "\r\n"
+                "--lc-boundary\r\n"
+                "Content-Type: text/plain; charset=UTF-8\r\n"
+                "\r\n"
+                "%s\r\n"
+                "--lc-boundary\r\n"
+                "Content-Type: text/html; charset=UTF-8\r\n"
+                "\r\n"
+                "%s\r\n"
+                "--lc-boundary--\r\n",
+                self->from_address, to, subject,
+                threading_headers,
+                body, html_body);
+        } else {
+            message = g_strdup_printf(
+                "From: %s\r\n"
+                "To: %s\r\n"
+                "Subject: %s\r\n"
+                "%s"
+                "MIME-Version: 1.0\r\n"
+                "Content-Type: text/plain; charset=UTF-8\r\n"
+                "\r\n"
+                "%s\r\n",
+                self->from_address, to, subject,
+                threading_headers,
+                body);
+        }
     }
 
     g_warning("Email SMTP: connecting to %s:%u", self->smtp_host, self->smtp_port);
@@ -1233,13 +1416,18 @@ lc_email_channel_send_message_async(
     GAsyncReadyCallback cb,
     gpointer           data
 ){
-    LcEmailChannel *email = LC_EMAIL_CHANNEL(self);
-    GTask *task;
-    const gchar *to;
-    g_autofree gchar *subject = NULL;
-    const gchar *body;
-    const gchar *html_body;
-    g_autoptr(GError) error = NULL;
+    LcEmailChannel    *email = LC_EMAIL_CHANNEL(self);
+    GTask             *task;
+    const gchar       *to;
+    g_autofree gchar  *subject          = NULL;
+    const gchar       *body;
+    const gchar       *html_body;
+    const gchar       *orig_thread_id;
+    EmailCacheEntry   *cached            = NULL;
+    g_autofree gchar  *reply_body        = NULL;
+    const gchar       *send_body;
+    const gchar       *in_reply_to       = NULL;
+    g_autoptr(GError)  error             = NULL;
 
     task = g_task_new(self, cancellable, cb, data);
     g_task_set_source_tag(task, lc_email_channel_send_message_async);
@@ -1289,13 +1477,33 @@ lc_email_channel_send_message_async(
 
     g_info("Email: sending response to %s", to);
 
-    body = lc_outbound_message_get_body(msg);
+    body      = lc_outbound_message_get_body(msg);
     html_body = lc_outbound_message_get_html_body(msg);
-    g_info("Email: body length=%zu, html_body=%s", body ? strlen(body) : 0, html_body ? "yes" : "no");
+    g_info("Email: body length=%zu, html_body=%s",
+           body ? strlen(body) : 0, html_body ? "yes" : "no");
 
-    /* Create a subject line from the first line of the response,
-     * truncated to 60 chars at a word boundary if needed */
-    {
+    /* Look up original email from cache when thread_replies is enabled */
+    orig_thread_id = lc_outbound_message_get_thread_id(msg);
+    if (email->thread_replies && orig_thread_id != NULL) {
+        cached = (EmailCacheEntry *)g_hash_table_lookup(
+            email->email_cache, orig_thread_id);
+        if (cached != NULL)
+            g_info("Email: thread cache hit for Message-ID '%s'", orig_thread_id);
+        else
+            g_info("Email: thread cache miss for Message-ID '%s'", orig_thread_id);
+    }
+
+    /* Build subject:
+     *  - thread_replies + cache hit → "Re: <original subject>" (avoid "Re: Re:")
+     *  - otherwise → first line of AI response, truncated to 60 chars */
+    if (email->thread_replies && cached != NULL) {
+        const gchar *orig_subj = cached->subject;
+        if (g_ascii_strncasecmp(orig_subj, "Re: ", 4) == 0)
+            subject = g_strdup(orig_subj);
+        else
+            subject = g_strdup_printf("Re: %s", orig_subj);
+        in_reply_to = cached->message_id;
+    } else {
         gchar *first_line;
         gchar *newline = strchr(body, '\n');
         if (newline != NULL) {
@@ -1319,8 +1527,23 @@ lc_email_channel_send_message_async(
     }
     g_info("Email: created subject: '%s'", subject);
 
-    g_info("Email: calling send_email_smtp to=%s subject=%s", to, subject);
-    if (!send_email_smtp(email, to, subject, body, html_body, &error)) {
+    /* Build body: when thread_replies + cache hit, append quoted original */
+    if (email->thread_replies && cached != NULL
+        && cached->body != NULL && cached->body[0] != '\0') {
+        reply_body = g_strdup_printf(
+            "%s\n\n"
+            "--- Original Message ---\n"
+            "%s",
+            body, cached->body);
+        send_body = reply_body;
+    } else {
+        send_body = body;
+    }
+
+    g_info("Email: calling send_email_smtp to=%s subject=%s in_reply_to=%s",
+           to, subject, in_reply_to != NULL ? in_reply_to : "(none)");
+    if (!send_email_smtp(email, to, subject, send_body, html_body,
+                         in_reply_to, &error)) {
         g_info("Email: send_email_smtp failed: %s", error ? error->message : "unknown error");
         /* g_task_return_error takes ownership — steal so g_autoptr doesn't double-free */
         g_task_return_error(task, g_steal_pointer(&error));
@@ -1397,6 +1620,9 @@ lc_email_channel_finalize(GObject *object)
     if (self->folder_last_uid != NULL)
         g_hash_table_unref(self->folder_last_uid);
 
+    if (self->email_cache != NULL)
+        g_hash_table_unref(self->email_cache);
+
     G_OBJECT_CLASS(lc_email_channel_parent_class)->finalize(object);
 }
 
@@ -1421,6 +1647,10 @@ lc_email_channel_init(LcEmailChannel *self)
     self->state = LC_CHANNEL_STATE_DISCONNECTED;
     self->folder_last_uid = g_hash_table_new_full(g_str_hash, g_str_equal,
                                                   g_free, g_free);
+    self->thread_replies  = FALSE;
+    self->email_cache     = g_hash_table_new_full(g_str_hash, g_str_equal,
+                                                  g_free,
+                                                  email_cache_entry_free);
 }
 
 /* ========================================================================= */
@@ -1629,6 +1859,31 @@ lc_email_channel_set_html_converter_command(
 
     g_free(self->html_converter_command);
     self->html_converter_command = g_strdup(command);
+}
+
+/**
+ * lc_email_channel_set_thread_replies:
+ * @self: an #LcEmailChannel
+ * @enabled: %TRUE to enable thread reply mode
+ *
+ * When enabled, outgoing replies will:
+ *   - Use "Re: {original subject}" as the email subject
+ *   - Append the original email body below the AI response
+ *   - Set In-Reply-To and References headers so mail clients thread correctly
+ *
+ * The original email subject and body are cached when the email is
+ * received. If the cache has no entry for the outbound thread_id the
+ * channel falls back to the default subject-generation behavior.
+ *
+ * Defaults to %FALSE (current behavior).
+ */
+void
+lc_email_channel_set_thread_replies(
+    LcEmailChannel *self,
+    gboolean        enabled
+){
+    g_return_if_fail(LC_IS_EMAIL_CHANNEL(self));
+    self->thread_replies = enabled;
 }
 
 /**

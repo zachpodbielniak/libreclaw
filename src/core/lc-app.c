@@ -1562,6 +1562,21 @@ lc_app_run(LcApp *self)
         if (html_converter != NULL)
             lc_email_channel_set_html_converter_command(email, html_converter);
 
+        /* Thread reply mode: prepend "Re:" to subject, quote original body */
+        {
+            const gchar *tr_str;
+            gboolean     thread_replies = FALSE;
+
+            tr_str = lc_config_get_channel_string(self->config, "email",
+                                                  "thread_replies");
+            if (tr_str != NULL)
+                thread_replies = g_ascii_strcasecmp(tr_str, "true") == 0 ||
+                                 g_ascii_strcasecmp(tr_str, "yes")  == 0 ||
+                                 g_str_equal(tr_str, "1");
+
+            lc_email_channel_set_thread_replies(email, thread_replies);
+        }
+
         lc_channel_manager_register(self->channel_manager, LC_CHANNEL(email));
         g_object_unref(email);
 

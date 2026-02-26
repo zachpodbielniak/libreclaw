@@ -197,6 +197,22 @@ lc_email_channel_set_html_converter_command(
 );
 
 /**
+ * lc_email_channel_set_thread_replies:
+ * @self: an #LcEmailChannel
+ * @enabled: %TRUE to enable email thread reply mode
+ *
+ * When enabled, outgoing replies prepend "Re: " to the original
+ * subject, quote the original email body below the AI response, and
+ * add In-Reply-To / References headers so mail clients group
+ * messages into threads. Defaults to %FALSE (current behavior).
+ */
+void
+lc_email_channel_set_thread_replies(
+    LcEmailChannel *self,
+    gboolean        enabled
+);
+
+/**
  * lc_email_channel_get_imap_host:
  * @self: an #LcEmailChannel
  *
