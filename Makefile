@@ -71,6 +71,7 @@ PUBLIC_HEADERS = \
 	$(SRCDIR)/interfaces/lc-stt-provider.h \
 	$(SRCDIR)/interfaces/lc-tts-provider.h \
 	$(SRCDIR)/interfaces/lc-audio-filter.h \
+	$(SRCDIR)/interfaces/lc-audit-hook.h \
 	$(SRCDIR)/db/lc-database.h \
 	$(SRCDIR)/db/lc-sqlite-database.h \
 	$(SRCDIR)/audit/lc-audit-log.h \
@@ -119,6 +120,7 @@ LIB_SOURCES = \
 	$(SRCDIR)/interfaces/lc-stt-provider.c \
 	$(SRCDIR)/interfaces/lc-tts-provider.c \
 	$(SRCDIR)/interfaces/lc-audio-filter.c \
+	$(SRCDIR)/interfaces/lc-audit-hook.c \
 	$(SRCDIR)/db/lc-database.c \
 	$(SRCDIR)/db/lc-sqlite-database.c \
 	$(SRCDIR)/routing/lc-routing-config.c \

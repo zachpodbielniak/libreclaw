@@ -64,6 +64,7 @@
 #include "interfaces/lc-stt-provider.h"
 #include "interfaces/lc-tts-provider.h"
 #include "interfaces/lc-audio-filter.h"
+#include "interfaces/lc-audit-hook.h"
 
 #include "providers/lc-whisper-stt.h"
 #include "providers/lc-whisper-cpp-stt.h"

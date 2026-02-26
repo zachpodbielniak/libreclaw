@@ -135,6 +135,17 @@ GPtrArray *
 lc_plugin_manager_get_audio_filter_plugins(LcPluginManager *self);
 
 /**
+ * lc_plugin_manager_get_audit_hook_plugins:
+ * @self: an #LcPluginManager
+ *
+ * Returns the array of plugins that implement #LcAuditHook.
+ *
+ * Returns: (transfer none) (element-type LcPlugin): the audit hook plugins
+ */
+GPtrArray *
+lc_plugin_manager_get_audit_hook_plugins(LcPluginManager *self);
+
+/**
  * lc_plugin_manager_deactivate_all:
  * @self: an #LcPluginManager
  *

@@ -578,3 +578,10 @@ session:
 #
 # CLI: libreclaw audit [--since DATE] [--action TYPE]
 #      [--channel CHANNEL] [--session KEY] [--limit N]
+#
+# Optional: include message/response bodies in the audit log detail field.
+# Both default to false (only metadata is logged).
+#
+# audit:
+#   log_messages: false    # Log inbound message bodies in audit trail
+#   log_responses: false   # Log AI response bodies in audit trail

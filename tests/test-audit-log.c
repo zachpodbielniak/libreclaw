@@ -59,7 +59,8 @@ test_audit_record_and_query(void)
                          "!help");
 
     /* Query all */
-    output = lc_audit_log_query_formatted(audit, NULL, NULL, NULL, 0, 0);
+    output = lc_audit_log_query_formatted(audit, NULL, NULL, NULL, 0, 0,
+                                           FALSE, FALSE);
     g_assert_nonnull(output);
     g_assert_true(strstr(output, "3 entries") != NULL);
     g_assert_true(strstr(output, "message_received") != NULL);
@@ -95,7 +96,8 @@ test_audit_filter_by_action(void)
 
     /* Filter to only message_received */
     output = lc_audit_log_query_formatted(
-        audit, "message_received", NULL, NULL, 0, 0);
+        audit, "message_received", NULL, NULL, 0, 0,
+        FALSE, FALSE);
     g_assert_nonnull(output);
     g_assert_true(strstr(output, "2 entries") != NULL);
     g_assert_true(strstr(output, "command_executed") == NULL);
@@ -129,7 +131,8 @@ test_audit_filter_by_sender(void)
 
     /* Filter to only alice */
     output = lc_audit_log_query_formatted(
-        audit, NULL, NULL, "@alice:test.com", 0, 0);
+        audit, NULL, NULL, "@alice:test.com", 0, 0,
+        FALSE, FALSE);
     g_assert_nonnull(output);
     g_assert_true(strstr(output, "2 entries") != NULL);
 
@@ -153,7 +156,8 @@ test_audit_empty(void)
 
     audit = lc_audit_log_new(db);
 
-    output = lc_audit_log_query_formatted(audit, NULL, NULL, NULL, 0, 0);
+    output = lc_audit_log_query_formatted(audit, NULL, NULL, NULL, 0, 0,
+                                           FALSE, FALSE);
     g_assert_nonnull(output);
     g_assert_true(strstr(output, "no entries") != NULL);
 
@@ -187,7 +191,8 @@ test_audit_limit(void)
     }
 
     /* Query with limit 3 */
-    output = lc_audit_log_query_formatted(audit, NULL, NULL, NULL, 0, 3);
+    output = lc_audit_log_query_formatted(audit, NULL, NULL, NULL, 0, 3,
+                                           FALSE, FALSE);
     g_assert_nonnull(output);
     g_assert_true(strstr(output, "3 entries") != NULL);
 

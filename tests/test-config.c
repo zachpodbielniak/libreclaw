@@ -2142,6 +2142,219 @@ test_config_startup_notify_reload_clears_cache(void)
 }
 
 /* ========================================================================= */
+/* Audit configuration parsing                                               */
+/* ========================================================================= */
+
+static const gchar *TEST_CONFIG_AUDIT_BOTH =
+    "agent:\n"
+    "  name: audit-agent\n"
+    "  workspace: /tmp/test-workspace\n"
+    "\n"
+    "ai:\n"
+    "  model: sonnet\n"
+    "\n"
+    "audit:\n"
+    "  log_messages: true\n"
+    "  log_responses: true\n";
+
+static const gchar *TEST_CONFIG_AUDIT_LOG_MESSAGES_ONLY =
+    "agent:\n"
+    "  name: audit-agent\n"
+    "  workspace: /tmp/test-workspace\n"
+    "\n"
+    "ai:\n"
+    "  model: sonnet\n"
+    "\n"
+    "audit:\n"
+    "  log_messages: true\n"
+    "  log_responses: false\n";
+
+static const gchar *TEST_CONFIG_AUDIT_LOG_RESPONSES_ONLY =
+    "agent:\n"
+    "  name: audit-agent\n"
+    "  workspace: /tmp/test-workspace\n"
+    "\n"
+    "ai:\n"
+    "  model: sonnet\n"
+    "\n"
+    "audit:\n"
+    "  log_messages: false\n"
+    "  log_responses: true\n";
+
+/**
+ * test_config_audit_defaults:
+ *
+ * No audit section => both getters return FALSE.
+ */
+static void
+test_config_audit_defaults(void)
+{
+    g_autoptr(LcConfig) config = NULL;
+    g_autoptr(GError)   error  = NULL;
+    g_autofree gchar   *path   = NULL;
+    gboolean            ret;
+
+    static const gchar *YAML =
+        "agent:\n"
+        "  name: no-audit\n"
+        "  workspace: /tmp/test\n"
+        "\n"
+        "ai:\n"
+        "  model: sonnet\n";
+
+    ret = write_temp_config_str(YAML, &path, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+
+    config = lc_config_new();
+    ret = lc_config_load_from_path(config, path, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+
+    g_assert_false(lc_config_get_audit_log_messages(config));
+    g_assert_false(lc_config_get_audit_log_responses(config));
+
+    g_unlink(path);
+}
+
+/**
+ * test_config_audit_log_messages_true:
+ *
+ * audit.log_messages: true => lc_config_get_audit_log_messages() == TRUE.
+ * audit.log_responses: false => lc_config_get_audit_log_responses() == FALSE.
+ */
+static void
+test_config_audit_log_messages_true(void)
+{
+    g_autoptr(LcConfig) config = NULL;
+    g_autoptr(GError)   error  = NULL;
+    g_autofree gchar   *path   = NULL;
+    gboolean            ret;
+
+    ret = write_temp_config_str(TEST_CONFIG_AUDIT_LOG_MESSAGES_ONLY,
+                                &path, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+
+    config = lc_config_new();
+    ret = lc_config_load_from_path(config, path, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+
+    g_assert_true(lc_config_get_audit_log_messages(config));
+    g_assert_false(lc_config_get_audit_log_responses(config));
+
+    g_unlink(path);
+}
+
+/**
+ * test_config_audit_log_responses_true:
+ *
+ * audit.log_responses: true => lc_config_get_audit_log_responses() == TRUE.
+ * audit.log_messages: false => lc_config_get_audit_log_messages() == FALSE.
+ */
+static void
+test_config_audit_log_responses_true(void)
+{
+    g_autoptr(LcConfig) config = NULL;
+    g_autoptr(GError)   error  = NULL;
+    g_autofree gchar   *path   = NULL;
+    gboolean            ret;
+
+    ret = write_temp_config_str(TEST_CONFIG_AUDIT_LOG_RESPONSES_ONLY,
+                                &path, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+
+    config = lc_config_new();
+    ret = lc_config_load_from_path(config, path, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+
+    g_assert_false(lc_config_get_audit_log_messages(config));
+    g_assert_true(lc_config_get_audit_log_responses(config));
+
+    g_unlink(path);
+}
+
+/**
+ * test_config_audit_both_enabled:
+ *
+ * Both audit options true => both getters return TRUE.
+ */
+static void
+test_config_audit_both_enabled(void)
+{
+    g_autoptr(LcConfig) config = NULL;
+    g_autoptr(GError)   error  = NULL;
+    g_autofree gchar   *path   = NULL;
+    gboolean            ret;
+
+    ret = write_temp_config_str(TEST_CONFIG_AUDIT_BOTH, &path, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+
+    config = lc_config_new();
+    ret = lc_config_load_from_path(config, path, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+
+    g_assert_true(lc_config_get_audit_log_messages(config));
+    g_assert_true(lc_config_get_audit_log_responses(config));
+
+    g_unlink(path);
+}
+
+/**
+ * test_config_audit_reload:
+ *
+ * After reload with a config that lacks the audit section,
+ * both getters revert to FALSE.
+ */
+static void
+test_config_audit_reload(void)
+{
+    g_autoptr(LcConfig) config = NULL;
+    g_autoptr(GError)   error  = NULL;
+    g_autofree gchar   *path   = NULL;
+    gboolean            ret;
+
+    static const gchar *MINIMAL =
+        "agent:\n"
+        "  name: reloaded\n"
+        "  workspace: /tmp/test\n"
+        "\n"
+        "ai:\n"
+        "  model: sonnet\n";
+
+    ret = write_temp_config_str(TEST_CONFIG_AUDIT_BOTH, &path, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+
+    config = lc_config_new();
+    ret = lc_config_load_from_path(config, path, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+
+    g_assert_true(lc_config_get_audit_log_messages(config));
+    g_assert_true(lc_config_get_audit_log_responses(config));
+
+    /* Overwrite file with a config lacking audit section */
+    ret = g_file_set_contents(path, MINIMAL, -1, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+
+    ret = lc_config_reload(config, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+
+    g_assert_false(lc_config_get_audit_log_messages(config));
+    g_assert_false(lc_config_get_audit_log_responses(config));
+
+    g_unlink(path);
+}
+
+/* ========================================================================= */
 /* main                                                                      */
 /* ========================================================================= */
 
@@ -2246,6 +2459,18 @@ main(int argc, char *argv[])
                     test_config_startup_notify_empty_list);
     g_test_add_func("/config/startup-notify-reload-clears-cache",
                     test_config_startup_notify_reload_clears_cache);
+
+    /* audit configuration */
+    g_test_add_func("/config/audit-defaults",
+                    test_config_audit_defaults);
+    g_test_add_func("/config/audit-log-messages-true",
+                    test_config_audit_log_messages_true);
+    g_test_add_func("/config/audit-log-responses-true",
+                    test_config_audit_log_responses_true);
+    g_test_add_func("/config/audit-both-enabled",
+                    test_config_audit_both_enabled);
+    g_test_add_func("/config/audit-reload",
+                    test_config_audit_reload);
 
     return g_test_run();
 }

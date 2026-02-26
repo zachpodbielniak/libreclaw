@@ -3056,3 +3056,51 @@ lc_config_get_startup_notify(LcConfig *self)
 
     return self->startup_notify;
 }
+
+/* ---- Audit section ---- */
+
+gboolean
+lc_config_get_audit_log_messages(LcConfig *self)
+{
+    YamlMapping *audit;
+    const gchar *val;
+
+    g_return_val_if_fail(LC_IS_CONFIG(self), FALSE);
+    if (self->root == NULL)
+        return FALSE;
+
+    audit = yaml_mapping_get_mapping_member(self->root, "audit");
+    if (audit == NULL)
+        return FALSE;
+
+    val = yaml_mapping_get_string_member(audit, "log_messages");
+    if (val == NULL)
+        return FALSE;
+
+    return g_ascii_strcasecmp(val, "true") == 0 ||
+           g_ascii_strcasecmp(val, "yes") == 0  ||
+           g_str_equal(val, "1");
+}
+
+gboolean
+lc_config_get_audit_log_responses(LcConfig *self)
+{
+    YamlMapping *audit;
+    const gchar *val;
+
+    g_return_val_if_fail(LC_IS_CONFIG(self), FALSE);
+    if (self->root == NULL)
+        return FALSE;
+
+    audit = yaml_mapping_get_mapping_member(self->root, "audit");
+    if (audit == NULL)
+        return FALSE;
+
+    val = yaml_mapping_get_string_member(audit, "log_responses");
+    if (val == NULL)
+        return FALSE;
+
+    return g_ascii_strcasecmp(val, "true") == 0 ||
+           g_ascii_strcasecmp(val, "yes") == 0  ||
+           g_str_equal(val, "1");
+}

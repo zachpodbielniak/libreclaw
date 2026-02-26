@@ -19,6 +19,7 @@
 struct _LcAuditLog {
     GObject      parent_instance;
     LcDatabase  *database;      /* borrowed, not owned */
+    GPtrArray   *hooks;         /* (element-type LcAuditHook) borrowed refs */
 };
 
 G_DEFINE_FINAL_TYPE(LcAuditLog, lc_audit_log, G_TYPE_OBJECT)
@@ -32,8 +33,9 @@ lc_audit_log_dispose(GObject *object)
 {
     LcAuditLog *self = LC_AUDIT_LOG(object);
 
-    /* database is borrowed -- do not unref */
+    /* database and hooks are borrowed -- do not unref */
     self->database = NULL;
+    g_clear_pointer(&self->hooks, g_ptr_array_unref);
 
     G_OBJECT_CLASS(lc_audit_log_parent_class)->dispose(object);
 }
@@ -49,6 +51,7 @@ static void
 lc_audit_log_init(LcAuditLog *self)
 {
     self->database = NULL;
+    self->hooks    = g_ptr_array_new();
 }
 
 /* ------------------------------------------------------------------ */
@@ -69,6 +72,15 @@ lc_audit_log_new(LcDatabase *db)
 }
 
 void
+lc_audit_log_add_hook(LcAuditLog *self, LcAuditHook *hook)
+{
+    g_return_if_fail(LC_IS_AUDIT_LOG(self));
+    g_return_if_fail(LC_IS_AUDIT_HOOK(hook));
+
+    g_ptr_array_add(self->hooks, hook);
+}
+
+void
 lc_audit_log_record(
     LcAuditLog  *self,
     const gchar *action,
@@ -80,9 +92,17 @@ lc_audit_log_record(
 )
 {
     GError *error = NULL;
+    guint   i;
 
     g_return_if_fail(LC_IS_AUDIT_LOG(self));
     g_return_if_fail(action != NULL);
+
+    /* Notify all registered hooks before persisting */
+    for (i = 0; i < self->hooks->len; i++) {
+        lc_audit_hook_on_audit_event(
+            LC_AUDIT_HOOK(g_ptr_array_index(self->hooks, i)),
+            action, channel, room, sender, session_key, detail);
+    }
 
     if (self->database == NULL ||
         !lc_database_is_open(self->database))
@@ -135,7 +155,9 @@ lc_audit_log_query_formatted(
     const gchar *channel,
     const gchar *sender,
     gint64       since,
-    gint         limit
+    gint         limit,
+    gboolean     show_messages,
+    gboolean     show_responses
 )
 {
     GPtrArray *entries;
@@ -191,8 +213,21 @@ lc_audit_log_query_formatted(
                 g_string_append_printf(out, " sender=%s", entry->sender);
             if (entry->session_key != NULL)
                 g_string_append_printf(out, " session=%s", entry->session_key);
-            if (entry->detail != NULL && entry->detail[0] != '\0')
-                g_string_append_printf(out, " | %s", entry->detail);
+
+            /* Include detail body only if appropriate flags are set */
+            if (entry->detail != NULL && entry->detail[0] != '\0') {
+                gboolean show_detail = FALSE;
+
+                if (g_strcmp0(entry->action, "message_received") == 0)
+                    show_detail = show_messages;
+                else if (g_strcmp0(entry->action, "ai_response_sent") == 0)
+                    show_detail = show_responses;
+                else
+                    show_detail = TRUE;  /* Other actions always show detail */
+
+                if (show_detail)
+                    g_string_append_printf(out, " | %s", entry->detail);
+            }
 
             g_string_append_c(out, '\n');
         }

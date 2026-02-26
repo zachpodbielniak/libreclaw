@@ -76,7 +76,8 @@ typedef struct _LcTierMapping LcTierMapping;
 typedef struct _LcRouteDecision LcRouteDecision;
 
 /* Audit types */
-typedef struct _LcAuditLog LcAuditLog;
+typedef struct _LcAuditLog  LcAuditLog;
+typedef struct _LcAuditHook LcAuditHook;
 
 /* Skill types */
 typedef struct _LcSkillManager LcSkillManager;

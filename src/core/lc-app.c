@@ -1770,6 +1770,21 @@ lc_app_run(LcApp *self)
                        lc_config_get_audio_config(self->config)));
     }
 
+    /* Register audit hook plugins with the audit log */
+    if (self->plugin_manager != NULL && self->audit_log != NULL) {
+        GPtrArray *ah_plugins;
+        guint      ahi;
+
+        ah_plugins = lc_plugin_manager_get_audit_hook_plugins(
+            self->plugin_manager);
+        for (ahi = 0; ahi < ah_plugins->len; ahi++) {
+            lc_audit_log_add_hook(
+                self->audit_log,
+                LC_AUDIT_HOOK(
+                    g_ptr_array_index(ah_plugins, ahi)));
+        }
+    }
+
     /* ---- 8. Connect message-received signal ---- */
     g_signal_connect(self->channel_manager, "message-received",
                      G_CALLBACK(on_message_received), self);
@@ -2228,11 +2243,16 @@ on_message_received(
 
     /* Audit: record inbound message */
     if (self->audit_log != NULL) {
+        const gchar *msg_detail = NULL;
+
+        if (lc_config_get_audit_log_messages(self->config))
+            msg_detail = lc_inbound_message_get_body(msg);
+
         lc_audit_log_record(self->audit_log, "message_received",
                              lc_inbound_message_get_channel_id(msg),
                              lc_inbound_message_get_room_id(msg),
                              lc_inbound_message_get_sender_id(msg),
-                             NULL, NULL);
+                             NULL, msg_detail);
     }
 
     /* ---- 0. Run pre_receive hooks ---- */
@@ -3985,9 +4005,14 @@ on_process_message_finish(
 
     /* Audit: record AI response sent */
     if (app->audit_log != NULL) {
+        const gchar *resp_detail = NULL;
+
+        if (lc_config_get_audit_log_responses(app->config))
+            resp_detail = lc_outbound_message_get_body(outbound);
+
         lc_audit_log_record(app->audit_log, "ai_response_sent",
                              data->channel_id, data->room_id,
-                             NULL, NULL, NULL);
+                             NULL, NULL, resp_detail);
     }
 
 out:
@@ -4246,7 +4271,9 @@ on_cron_job_triggered(
                             g_autofree gchar *summary = NULL;
                             summary = lc_audit_log_query_formatted(
                                 self->audit_log, NULL, NULL, NULL,
-                                0, 10);
+                                0, 10,
+                                lc_config_get_audit_log_messages(self->config),
+                                lc_config_get_audit_log_responses(self->config));
                             if (summary != NULL)
                                 g_string_append(result, summary);
                             else

@@ -23,6 +23,8 @@ static gchar   *audit_channel      = NULL;
 static gchar   *audit_sender       = NULL;
 static gchar   *audit_since        = NULL;
 static gint     audit_limit        = 50;
+static gboolean audit_messages     = FALSE;
+static gboolean audit_responses    = FALSE;
 
 static GOptionEntry audit_entries[] = {
     {
@@ -50,6 +52,14 @@ static GOptionEntry audit_entries[] = {
     {
         "limit", 'n', 0, G_OPTION_ARG_INT, &audit_limit,
         "Maximum number of entries to show (default: 50)", "N"
+    },
+    {
+        "messages", 0, 0, G_OPTION_ARG_NONE, &audit_messages,
+        "Include inbound message bodies (message_received entries)", NULL
+    },
+    {
+        "responses", 0, 0, G_OPTION_ARG_NONE, &audit_responses,
+        "Include AI response bodies (ai_response_sent entries)", NULL
     },
     { NULL }
 };
@@ -243,7 +253,9 @@ lc_audit_run(
         audit_channel,
         audit_sender,
         since_ts,
-        audit_limit
+        audit_limit,
+        audit_messages,
+        audit_responses
     );
 
     g_print("%s", output);

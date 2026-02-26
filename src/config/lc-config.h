@@ -802,4 +802,28 @@ lc_config_get_startup_notify(LcConfig *self);
  *   care about via the normal getter API.
  */
 
+/**
+ * lc_config_get_audit_log_messages:
+ * @self: an #LcConfig
+ *
+ * Returns whether inbound message bodies should be written to the
+ * audit log detail field. Controlled by `audit.log_messages` in the
+ * YAML config. Defaults to %FALSE when the key is absent.
+ *
+ * Returns: %TRUE if message bodies should be logged
+ */
+gboolean lc_config_get_audit_log_messages(LcConfig *self);
+
+/**
+ * lc_config_get_audit_log_responses:
+ * @self: an #LcConfig
+ *
+ * Returns whether AI response bodies should be written to the
+ * audit log detail field. Controlled by `audit.log_responses` in the
+ * YAML config. Defaults to %FALSE when the key is absent.
+ *
+ * Returns: %TRUE if response bodies should be logged
+ */
+gboolean lc_config_get_audit_log_responses(LcConfig *self);
+
 G_END_DECLS

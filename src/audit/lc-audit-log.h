@@ -66,8 +66,13 @@ lc_audit_log_record(
  * @sender: (nullable): filter by sender
  * @since: filter entries after this Unix timestamp (0 for no filter)
  * @limit: maximum entries to return (0 for default of 50)
+ * @show_messages: whether to include message bodies (message_received detail)
+ * @show_responses: whether to include response bodies (ai_response_sent detail)
  *
  * Queries the audit log and returns a human-readable formatted string.
+ * By default, message and response bodies are omitted from the output.
+ * Pass @show_messages=TRUE to include inbound message bodies, and/or
+ * @show_responses=TRUE to include AI response bodies.
  *
  * Returns: (transfer full): formatted output. Free with g_free().
  */
@@ -78,8 +83,25 @@ lc_audit_log_query_formatted(
     const gchar *channel,
     const gchar *sender,
     gint64       since,
-    gint         limit
+    gint         limit,
+    gboolean     show_messages,
+    gboolean     show_responses
 );
+
+/**
+ * lc_audit_log_add_hook:
+ * @self: an #LcAuditLog
+ * @hook: an object implementing #LcAuditHook (borrowed, must outlive @self)
+ *
+ * Registers a hook that will be notified of every audit event before it
+ * is persisted to the database. Hooks are called in the order they are
+ * registered. Typically called once during application setup after plugins
+ * are loaded (see lc_plugin_manager_get_audit_hook_plugins()).
+ *
+ * The hook reference is borrowed — the audit log does not take ownership.
+ */
+void
+lc_audit_log_add_hook(LcAuditLog *self, LcAuditHook *hook);
 
 /**
  * lc_audit_log_get_database:
