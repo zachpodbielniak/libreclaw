@@ -593,6 +593,53 @@ test_skip_mention_mention_only(void)
 }
 
 /**
+ * test_skip_mention_mixed_case_at_localpart:
+ *
+ * "@Fai !stop" must be stripped even though user_id is "@fai:server.com".
+ * Matrix users often type display names with mixed case.
+ */
+static void
+test_skip_mention_mixed_case_at_localpart(void)
+{
+    const gchar *body   = "@Fai !stop";
+    const gchar *result = lc_app_skip_mention_prefix(
+                              "@fai:matrix.mcgoaty.com", body);
+
+    g_assert_cmpstr(result, ==, "!stop");
+}
+
+/**
+ * test_skip_mention_mixed_case_full_user_id:
+ *
+ * "@FAI:matrix.mcgoaty.com !stop" matches case-insensitively.
+ */
+static void
+test_skip_mention_mixed_case_full_user_id(void)
+{
+    const gchar *body   = "@FAI:matrix.mcgoaty.com !stop";
+    const gchar *result = lc_app_skip_mention_prefix(
+                              "@fai:matrix.mcgoaty.com", body);
+
+    g_assert_cmpstr(result, ==, "!stop");
+}
+
+/**
+ * test_skip_mention_mixed_case_bare_name:
+ *
+ * "Fai !messages" (capital F, no @) is stripped.
+ * This was the exact real-world failure case.
+ */
+static void
+test_skip_mention_mixed_case_bare_name(void)
+{
+    const gchar *body   = "Fai !messages";
+    const gchar *result = lc_app_skip_mention_prefix(
+                              "@fai:matrix.mcgoaty.com", body);
+
+    g_assert_cmpstr(result, ==, "!messages");
+}
+
+/**
  * test_skip_mention_bare_name:
  *
  * "clawdbot " (bare name without '@') is stripped.
@@ -797,6 +844,12 @@ main(int argc, char *argv[])
                     test_skip_mention_partial_name_no_boundary);
     g_test_add_func("/app/skip-mention-prefix/mention-only",
                     test_skip_mention_mention_only);
+    g_test_add_func("/app/skip-mention-prefix/mixed-case-at-localpart",
+                    test_skip_mention_mixed_case_at_localpart);
+    g_test_add_func("/app/skip-mention-prefix/mixed-case-full-user-id",
+                    test_skip_mention_mixed_case_full_user_id);
+    g_test_add_func("/app/skip-mention-prefix/mixed-case-bare-name",
+                    test_skip_mention_mixed_case_bare_name);
     g_test_add_func("/app/skip-mention-prefix/bare-name",
                     test_skip_mention_bare_name);
     g_test_add_func("/app/skip-mention-prefix/bare-name-with-colon",

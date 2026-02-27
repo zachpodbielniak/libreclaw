@@ -2533,8 +2533,12 @@ lc_app_skip_mention_prefix(const gchar *user_id, const gchar *body)
 
     uid_len = strlen(user_id);
 
+    /* All comparisons are case-insensitive: Matrix user IDs are lowercase
+     * by spec, but users often type display names with mixed case
+     * (e.g. "@Fai !stop" when user_id is "@fai:server.com"). */
+
     /* Try full user_id (e.g. "@bot:server.com ..." or "@bot:server.com: ...") */
-    if (strncmp(body, user_id, uid_len) == 0) {
+    if (g_ascii_strncasecmp(body, user_id, uid_len) == 0) {
         const gchar *after = body + uid_len;
 
         if (*after == '\0' || *after == ':' || *after == ' ' || *after == '\t') {
@@ -2544,12 +2548,12 @@ lc_app_skip_mention_prefix(const gchar *user_id, const gchar *body)
         }
     }
 
-    /* Try @localpart only (e.g. "@bot ..." or "@bot: ...") */
+    /* Try @localpart only (e.g. "@Bot ..." or "@bot: ...") */
     colon = strchr(user_id, ':');
     if (colon != NULL) {
         local_len = (gsize)(colon - user_id);
 
-        if (local_len > 0 && strncmp(body, user_id, local_len) == 0) {
+        if (local_len > 0 && g_ascii_strncasecmp(body, user_id, local_len) == 0) {
             const gchar *after = body + local_len;
 
             if (*after == '\0' || *after == ':' || *after == ' ' || *after == '\t') {
@@ -2559,13 +2563,13 @@ lc_app_skip_mention_prefix(const gchar *user_id, const gchar *body)
             }
         }
 
-        /* Try bare name without '@' (e.g. "bot ..." or "bot: ...").
-         * Covers the common case: "clawdbot !stop" */
+        /* Try bare name without '@' (e.g. "Bot ..." or "bot: ...").
+         * Covers "clawdbot !stop", "Fai !stop", "Fai: !stop" etc. */
         if (user_id[0] == '@' && local_len > 1) {
             const gchar *bare     = user_id + 1;
             gsize        bare_len = local_len - 1;
 
-            if (strncmp(body, bare, bare_len) == 0) {
+            if (g_ascii_strncasecmp(body, bare, bare_len) == 0) {
                 const gchar *after = body + bare_len;
 
                 if (*after == '\0' || *after == ':' ||
