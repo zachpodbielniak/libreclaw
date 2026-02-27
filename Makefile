@@ -27,13 +27,12 @@ endif
 
 ifndef __MIXED
 
-include config.mk
-
 # Capture git commit SHA for version info; append -UNSTAGED if working tree is dirty
 GIT_SHA_BASE := $(shell git rev-parse --short=12 HEAD 2>/dev/null || echo "unknown")
 GIT_DIRTY    := $(shell git diff --quiet && git diff --cached --quiet || echo "-UNSTAGED")
 GIT_SHA      := $(GIT_SHA_BASE)$(GIT_DIRTY)
-CFLAGS_VERSION := -DLC_GIT_SHA=\"$(GIT_SHA)\"
+
+include config.mk
 
 # Public headers (to be installed)
 PUBLIC_HEADERS = \
@@ -209,7 +208,7 @@ $(DEFAULT_CONFIG_H): $(DEFAULT_CONFIG_SRC) | $(OUTDIR)
 
 $(BIN_TARGET): $(CLI_SOURCES) $(LIB_STATIC) $(DEFAULT_CONFIG_H) | $(OUTDIR)
 	@echo "Building CLI binary..."
-	$(CC) $(CFLAGS) $(CFLAGS_VERSION) -I$(SRCDIR) $(CLI_SOURCES) -o $@ $(LIB_STATIC) $(LDFLAGS)
+	$(CC) $(CFLAGS) -I$(SRCDIR) $(CLI_SOURCES) -o $@ $(LIB_STATIC) $(LDFLAGS)
 
 # Ensure lc-version.h and deps exist before compiling
 $(LIB_OBJECTS): $(OUTDIR)/lc-version.h $(AI_GLIB_STATIC) $(YAML_GLIB_STATIC)

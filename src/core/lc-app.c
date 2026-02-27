@@ -207,6 +207,16 @@ static void on_cron_ai_finish(GObject      *source,
                               GAsyncResult *result,
                               gpointer      user_data);
 
+static void on_check_upgrade_finish(GObject      *source,
+                                    GAsyncResult *result,
+                                    gpointer      user_data);
+
+static void on_upgrade_finish(GObject      *source,
+                              GAsyncResult *result,
+                              gpointer      user_data);
+
+static gboolean restart_timeout_cb(gpointer user_data);
+
 static gboolean on_signal_quit(gpointer user_data);
 
 static gboolean on_heartbeat_timer(gpointer user_data);
@@ -224,6 +234,16 @@ static void on_command_shell_finish(GObject      *source,
 static void on_command_ai_finish(GObject      *source,
                                  GAsyncResult *result,
                                  gpointer      user_data);
+
+static void on_check_upgrade_finish(GObject      *source,
+                                     GAsyncResult *result,
+                                     gpointer      user_data);
+
+static void on_upgrade_finish(GObject      *source,
+                               GAsyncResult *result,
+                               gpointer      user_data);
+
+static gboolean restart_timeout_cb(gpointer user_data);
 
 static void on_resume_message_finish(GObject      *source,
                                      GAsyncResult *result,
@@ -2586,6 +2606,58 @@ lc_app_skip_mention_prefix(const gchar *user_id, const gchar *body)
     return body;
 }
 
+/* ------------------------------------------------------------------ */
+/* Source root resolution for built-in commands                        */
+/* ------------------------------------------------------------------ */
+
+/**
+ * resolve_source_root:
+ *
+ * Walk up the directory tree from /proc/self/exe looking for a .git/
+ * directory. This is used by !version, !check-upgrade, and !upgrade
+ * commands to locate the libreclaw source code (which may be different
+ * from the agent.workspace due to early chdir()).
+ *
+ * Returns: (transfer full) (nullable): The path to the source root
+ * directory containing .git/, or NULL if not found.
+ */
+static gchar *
+resolve_source_root(void)
+{
+    g_autofree gchar *exe_path = NULL;
+    g_autofree gchar *parent_dir = NULL;
+    gchar *current_dir;
+    GError *error = NULL;
+
+    exe_path = g_file_read_link("/proc/self/exe", &error);
+    if (exe_path == NULL) {
+        g_warning("resolve_source_root: Failed to read /proc/self/exe: %s",
+                  error ? error->message : "unknown error");
+        if (error)
+            g_error_free(error);
+        return NULL;
+    }
+
+    current_dir = g_path_get_dirname(exe_path);
+
+    while (current_dir != NULL && strcmp(current_dir, "/") != 0) {
+        g_autofree gchar *git_dir = g_build_filename(current_dir, ".git", NULL);
+
+        if (g_file_test(git_dir, G_FILE_TEST_IS_DIR)) {
+            return current_dir;  /* Caller must free */
+        }
+
+        parent_dir = g_path_get_dirname(current_dir);
+        g_free(current_dir);
+        current_dir = parent_dir;
+        parent_dir = NULL;
+    }
+
+    g_free(current_dir);
+    g_warning("resolve_source_root: No .git/ directory found");
+    return NULL;
+}
+
 static void
 on_message_received(
     LcChannelManager *manager,
@@ -2806,6 +2878,7 @@ on_message_received(
                 }
 
                 g_string_append(help, "  !help -- Show this help message\n");
+                g_string_append(help, "  !version -- Show version and build info\n");
 
                 /* Add built-in session/message commands if user has access */
                 {
@@ -2827,7 +2900,10 @@ on_message_received(
                             "  !rm_session <uuid> -- Remove a session permanently\n"
                             "  !model -- Show the current session's AI model\n"
                             "  !swap_model <model> [session_key] -- Change the AI model\n"
-                            "  !stop / !kill -- Cancel the current in-flight AI task\n");
+                            "  !stop / !kill -- Cancel the current in-flight AI task\n"
+                            "  !check-upgrade -- Check for available updates\n"
+                            "  !upgrade -- Pull latest code and rebuild\n"
+                            "  !restart -- Restart the service\n");
                     }
                 }
 
@@ -3380,6 +3456,157 @@ on_message_received(
                     lc_channel_send_message_async(channel, response,
                                                   NULL, NULL, NULL);
                     lc_outbound_message_free(response);
+                }
+                lc_inbound_message_free(filtered_msg);
+                return;
+            }
+
+            /* ---- Built-in !version ---- */
+            if (cmd_word_len == 7 &&
+                strncmp(cmd_word, "version", 7) == 0)
+            {
+                g_autofree gchar *reply = NULL;
+                LcOutboundMessage *response;
+
+                reply = g_strdup_printf("libreclaw %d.%d.%d (git: %s, built " __DATE__ " " __TIME__ ")",
+                                        LC_VERSION_MAJOR, LC_VERSION_MINOR, LC_VERSION_MICRO,
+                                        LC_GIT_SHA);
+
+                response = lc_outbound_message_new(
+                    channel_id, room_id, NULL, reply, NULL, thread_id);
+                lc_channel_send_message_async(channel, response, NULL, NULL, NULL);
+                lc_outbound_message_free(response);
+                lc_inbound_message_free(filtered_msg);
+                return;
+            }
+
+            /* ---- Built-in !check-upgrade ---- */
+            if ((cmd_word_len == 13 && strncmp(cmd_word, "check-upgrade", 13) == 0) ||
+                (cmd_word_len == 13 && strncmp(cmd_word, "check_upgrade", 13) == 0))
+            {
+                const gchar *sender_id = lc_inbound_message_get_sender_id(check_msg);
+                if (is_user_allowed_for(self, "session", sender_id)) {
+                    g_autofree gchar *source_root = NULL;
+                    CommandDispatchData *ddata;
+                    GSubprocessLauncher *launcher;
+                    GSubprocess *proc;
+                    GError *error = NULL;
+
+                    source_root = resolve_source_root();
+                    if (source_root == NULL) {
+                        LcOutboundMessage *response = lc_outbound_message_new(
+                            channel_id, room_id, NULL,
+                            "Error: Could not find libreclaw source directory",
+                            NULL, thread_id);
+                        lc_channel_send_message_async(channel, response, NULL, NULL, NULL);
+                        lc_outbound_message_free(response);
+                        lc_inbound_message_free(filtered_msg);
+                        return;
+                    }
+
+                    ddata = command_dispatch_data_new(self, channel_id, room_id, thread_id, "check-upgrade");
+
+                    launcher = g_subprocess_launcher_new(
+                        G_SUBPROCESS_FLAGS_STDOUT_PIPE | G_SUBPROCESS_FLAGS_STDERR_MERGE);
+                    g_subprocess_launcher_set_cwd(launcher, source_root);
+
+                    proc = g_subprocess_launcher_spawnv(launcher,
+                        (const gchar * const[]){
+                            "/bin/sh", "-c",
+                            "git fetch origin 2>&1 && git log --oneline HEAD..origin/master",
+                            NULL
+                        },
+                        &error);
+                    g_object_unref(launcher);
+
+                    if (proc == NULL) {
+                        g_autofree gchar *err_msg = g_strdup_printf("Failed to check for updates: %s",
+                                                                     error ? error->message : "unknown error");
+                        command_send_response(ddata, err_msg);
+                        command_dispatch_data_free(ddata);
+                        if (error) g_error_free(error);
+                    } else {
+                        g_subprocess_communicate_utf8_async(proc, NULL, NULL,
+                                                            on_check_upgrade_finish, ddata);
+                        g_object_unref(proc);
+                    }
+                }
+                lc_inbound_message_free(filtered_msg);
+                return;
+            }
+
+            /* ---- Built-in !upgrade ---- */
+            if (cmd_word_len == 7 &&
+                strncmp(cmd_word, "upgrade", 7) == 0)
+            {
+                const gchar *sender_id = lc_inbound_message_get_sender_id(check_msg);
+                if (is_user_allowed_for(self, "session", sender_id)) {
+                    g_autofree gchar *source_root = NULL;
+                    CommandDispatchData *ddata;
+                    GSubprocessLauncher *launcher;
+                    GSubprocess *proc;
+                    GError *error = NULL;
+
+                    source_root = resolve_source_root();
+                    if (source_root == NULL) {
+                        LcOutboundMessage *response = lc_outbound_message_new(
+                            channel_id, room_id, NULL,
+                            "Error: Could not find libreclaw source directory",
+                            NULL, thread_id);
+                        lc_channel_send_message_async(channel, response, NULL, NULL, NULL);
+                        lc_outbound_message_free(response);
+                        lc_inbound_message_free(filtered_msg);
+                        return;
+                    }
+
+                    ddata = command_dispatch_data_new(self, channel_id, room_id, thread_id, "upgrade");
+
+                    launcher = g_subprocess_launcher_new(
+                        G_SUBPROCESS_FLAGS_STDOUT_PIPE | G_SUBPROCESS_FLAGS_STDERR_MERGE);
+                    g_subprocess_launcher_set_cwd(launcher, source_root);
+
+                    proc = g_subprocess_launcher_spawnv(launcher,
+                        (const gchar * const[]){
+                            "/bin/sh", "-c",
+                            "git pull && git submodule update --init --recursive && make clean && make all",
+                            NULL
+                        },
+                        &error);
+                    g_object_unref(launcher);
+
+                    if (proc == NULL) {
+                        g_autofree gchar *err_msg = g_strdup_printf("Failed to start upgrade: %s",
+                                                                     error ? error->message : "unknown error");
+                        command_send_response(ddata, err_msg);
+                        command_dispatch_data_free(ddata);
+                        if (error) g_error_free(error);
+                    } else {
+                        g_subprocess_communicate_utf8_async(proc, NULL, NULL,
+                                                            on_upgrade_finish, ddata);
+                        g_object_unref(proc);
+                    }
+                }
+                lc_inbound_message_free(filtered_msg);
+                return;
+            }
+
+            /* ---- Built-in !restart ---- */
+            if (cmd_word_len == 7 &&
+                strncmp(cmd_word, "restart", 7) == 0)
+            {
+                const gchar *sender_id = lc_inbound_message_get_sender_id(check_msg);
+                if (is_user_allowed_for(self, "session", sender_id)) {
+                    LcOutboundMessage *response;
+
+                    response = lc_outbound_message_new(
+                        channel_id, room_id, NULL,
+                        "Restarting libreclaw service...",
+                        NULL, thread_id);
+                    lc_channel_send_message_async(channel, response, NULL, NULL, NULL);
+                    lc_outbound_message_free(response);
+
+                    /* Schedule restart after brief delay to allow message to be sent */
+                    g_timeout_add(500, restart_timeout_cb, NULL);
                 }
                 lc_inbound_message_free(filtered_msg);
                 return;
@@ -5238,6 +5465,156 @@ out:
 /* ------------------------------------------------------------------ */
 /* Custom command finish callbacks                                     */
 /* ------------------------------------------------------------------ */
+
+/**
+ * on_check_upgrade_finish:
+ * @source: the #GSubprocess
+ * @result: the async result
+ * @user_data: a #CommandDispatchData (owned, must be freed)
+ *
+ * Completion callback for !check-upgrade command. Parses git log output
+ * and sends formatted response back to the user.
+ */
+static void
+on_check_upgrade_finish(
+    GObject      *source,
+    GAsyncResult *result,
+    gpointer      user_data
+)
+{
+    GSubprocess         *proc = G_SUBPROCESS(source);
+    CommandDispatchData *data = (CommandDispatchData *)user_data;
+    g_autofree gchar    *stdout_buf = NULL;
+    GError              *error = NULL;
+
+    g_subprocess_communicate_utf8_finish(proc, result,
+                                         &stdout_buf, NULL, &error);
+
+    if (error != NULL) {
+        g_autofree gchar *err_msg = NULL;
+
+        g_warning("Command '!check-upgrade': communication failed: %s",
+                  error->message);
+        err_msg = g_strdup_printf("Error checking for upgrades: %s",
+                                  error->message);
+        command_send_response(data, err_msg);
+        g_error_free(error);
+    } else if (g_subprocess_get_successful(proc)) {
+        g_autofree gchar *reply = NULL;
+
+        if (stdout_buf != NULL && stdout_buf[0] != '\0') {
+            g_autofree gchar *stripped = g_strstrip(g_strdup(stdout_buf));
+            reply = g_strdup_printf("Updates available:\n```\n%s\n```", stripped);
+        } else {
+            reply = g_strdup("Already up to date");
+        }
+
+        command_send_response(data, reply);
+    } else {
+        g_autofree gchar *err_msg = NULL;
+
+        g_warning("Command '!check-upgrade': exited with non-zero status");
+        if (stdout_buf != NULL && stdout_buf[0] != '\0') {
+            err_msg = g_strdup_printf("check-upgrade failed:\n%s",
+                                      g_strstrip(stdout_buf));
+        } else {
+            err_msg = g_strdup("check-upgrade failed (non-zero exit)");
+        }
+        command_send_response(data, err_msg);
+    }
+
+    command_dispatch_data_free(data);
+}
+
+/**
+ * on_upgrade_finish:
+ * @source: the #GSubprocess
+ * @result: the async result
+ * @user_data: a #CommandDispatchData (owned, must be freed)
+ *
+ * Completion callback for !upgrade command. Reports success or failure,
+ * and suggests using !restart if successful.
+ */
+static void
+on_upgrade_finish(
+    GObject      *source,
+    GAsyncResult *result,
+    gpointer      user_data
+)
+{
+    GSubprocess         *proc = G_SUBPROCESS(source);
+    CommandDispatchData *data = (CommandDispatchData *)user_data;
+    g_autofree gchar    *stdout_buf = NULL;
+    GError              *error = NULL;
+
+    g_subprocess_communicate_utf8_finish(proc, result,
+                                         &stdout_buf, NULL, &error);
+
+    if (error != NULL) {
+        g_autofree gchar *err_msg = NULL;
+
+        g_warning("Command '!upgrade': communication failed: %s",
+                  error->message);
+        err_msg = g_strdup_printf("Error running upgrade: %s",
+                                  error->message);
+        command_send_response(data, err_msg);
+        g_error_free(error);
+    } else if (g_subprocess_get_successful(proc)) {
+        g_autofree gchar *reply = NULL;
+
+        reply = g_strdup("Upgrade complete. Use !restart to apply changes.");
+        command_send_response(data, reply);
+    } else {
+        g_autofree gchar *err_msg = NULL;
+
+        g_warning("Command '!upgrade': exited with non-zero status");
+        if (stdout_buf != NULL && stdout_buf[0] != '\0') {
+            err_msg = g_strdup_printf("Upgrade failed:\n```\n%s\n```",
+                                      g_strstrip(stdout_buf));
+        } else {
+            err_msg = g_strdup("Upgrade failed (non-zero exit)");
+        }
+        command_send_response(data, err_msg);
+    }
+
+    command_dispatch_data_free(data);
+}
+
+/**
+ * restart_timeout_cb:
+ * @user_data: unused
+ *
+ * Timer callback that actually restarts the service.
+ * Gives the "Restarting..." message time to be sent before
+ * the restart kills the process.
+ *
+ * Returns: %G_SOURCE_REMOVE (one-shot timer)
+ */
+static gboolean
+restart_timeout_cb(gpointer user_data)
+{
+    GSubprocess *proc;
+    GError *error = NULL;
+
+    (void)user_data;  /* unused */
+
+    proc = g_subprocess_new(
+        G_SUBPROCESS_FLAGS_NONE,
+        &error,
+        "systemctl", "--user", "restart", "libreclaw.service",
+        NULL);
+
+    if (proc == NULL) {
+        g_warning("restart_timeout_cb: Failed to start systemctl: %s",
+                  error ? error->message : "unknown error");
+        if (error)
+            g_error_free(error);
+    } else {
+        g_object_unref(proc);
+    }
+
+    return G_SOURCE_REMOVE;
+}
 
 /**
  * on_command_shell_finish:

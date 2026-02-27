@@ -7,7 +7,7 @@
 PROJECT_NAME = libreclaw
 VERSION_MAJOR = 0
 VERSION_MINOR = 12
-VERSION_MICRO = 8
+VERSION_MICRO = 9
 VERSION = $(VERSION_MAJOR).$(VERSION_MINOR).$(VERSION_MICRO)
 
 # Installation paths
@@ -82,6 +82,9 @@ SRCDIR = src
 TESTDIR = tests
 DOCSDIR = docs
 
+# Git version info (computed in Makefile, will be defined there)
+GIT_SHA ?= unknown
+
 # Combined flags
 CFLAGS = $(CFLAGS_BASE) $(CFLAGS_OPT) $(CFLAGS_SAN) $(PKG_CFLAGS) \
          $(AI_GLIB_CFLAGS) $(YAML_GLIB_CFLAGS) \
@@ -89,6 +92,7 @@ CFLAGS = $(CFLAGS_BASE) $(CFLAGS_OPT) $(CFLAGS_SAN) $(PKG_CFLAGS) \
          -DLC_VERSION_MAJOR=$(VERSION_MAJOR) \
          -DLC_VERSION_MINOR=$(VERSION_MINOR) \
          -DLC_VERSION_MICRO=$(VERSION_MICRO) \
+         -DLC_GIT_SHA=\"$(GIT_SHA)\" \
          -DLC_PLUGIN_DIR=\"$(PLUGIN_SYSTEM_DIR)\" \
          -DG_LOG_DOMAIN=\"LibreClaw\" \
          -I$(SRCDIR) -I$(OUTDIR)
