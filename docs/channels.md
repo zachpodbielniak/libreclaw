@@ -94,11 +94,15 @@ channels:
     homeserver: "https://matrix.example.com"
     user_id: "@mybot:example.com"
     access_token_file: "~/.libreclaw/credentials/matrix_token"
+    progress_enabled: true             # send "still working" messages (default: true)
+    progress_interval: 300             # seconds between progress messages (default: 300)
     rooms:
       - room_id: "!abc123:example.com"
       - room_id: "!def456:example.com"
         model: "sonnet"                  # optional: use sonnet for this room
         routing_profile: "eco"           # optional: use eco routing profile
+      - room_id: "!quiet:example.com"
+        progress_enabled: false          # disable progress for this room
     require_mention: true
     reply_context_limit: 500       # max chars of quoted message in replies (0 = unlimited)
     allowed_without_mention:
@@ -113,7 +117,9 @@ channels:
 | `homeserver` | string | yes | — | Full URL of the homeserver |
 | `user_id` | string | yes | — | Bot's fully qualified Matrix user ID |
 | `access_token_file` | string | yes | — | Path to the access token file (tilde-expanded) |
-| `rooms` | list of objects | no | — | Rooms to monitor. Each entry has `room_id` (required), `model` (optional), and `routing_profile` (optional). If omitted, monitors all joined rooms. See [Per-Room Configuration](configuration.md#per-room-configuration). |
+| `progress_enabled` | boolean | no | `true` | Send periodic "still working" messages while the AI processes long requests. Defaults to `true` for matrix, `false` for email. |
+| `progress_interval` | integer | no | `300` | Seconds between progress messages. |
+| `rooms` | list of objects | no | — | Rooms to monitor. Each entry has `room_id` (required), `model` (optional), `routing_profile` (optional), `progress_enabled` (optional), and `progress_interval` (optional). Per-room settings override the channel-level defaults. See [Per-Room Configuration](configuration.md#per-room-configuration). |
 | `require_mention` | boolean | no | `false` | Only respond to messages that mention the bot |
 | `reply_context_limit` | integer | no | `500` | Max characters of the original message to include when a user replies. Set to `0` for unlimited. See [Reply Context](#reply-context). |
 | `allowed_without_mention` | list | no | — | Rooms where the bot responds to all messages regardless of mention |
@@ -161,6 +167,33 @@ while the AI generates a response.
   are logged at debug level but do not affect message processing.
 
 The local CLI channel does not support typing indicators (no-op).
+
+### Progress Messages
+
+When an AI task runs for a long time, users can't tell whether the
+bot is stuck or actually working. Progress messages solve this by
+sending periodic status updates while processing is in-flight:
+
+```
+⏳ Still working... (5m elapsed)
+Task: "Can you analyze the entire libreclaw source and tell me..."
+```
+
+**Resolution hierarchy** (highest priority wins):
+
+1. **Per-room config** -- `progress_enabled` / `progress_interval` in a
+   room entry under `channels.matrix.rooms[]`
+2. **Channel-level config** -- `progress_enabled` / `progress_interval`
+   at the channel level (e.g. `channels.matrix.progress_enabled`)
+3. **Channel-type default** -- Matrix defaults to **enabled** at 300 s.
+   Email defaults to **disabled** (progress spam in a mailbox would be
+   annoying).
+
+If the original message was sent in a thread, the progress message
+replies in the same thread to keep noise contained.
+
+The timer is cancelled the moment the AI response completes, errors
+out, or is stopped via `!stop` / `!kill`.
 
 ### Reply Context
 

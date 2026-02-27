@@ -20,6 +20,8 @@ struct _LcRoomConfig {
     gchar         *model;             /* nullable: per-room model override     */
     gchar         *routing_profile;   /* nullable: per-room routing profile    */
     LcAudioConfig *audio_override;    /* nullable: per-room audio override     */
+    gboolean       progress_enabled;  /* send "still working" messages         */
+    guint          progress_interval; /* seconds between progress messages     */
 };
 
 G_DEFINE_BOXED_TYPE(LcRoomConfig, lc_room_config,
@@ -41,18 +43,22 @@ lc_room_config_new(
     const gchar *room_id,
     const gchar *model,
     const gchar *routing_profile,
-    const LcAudioConfig *audio_override
+    const LcAudioConfig *audio_override,
+    gboolean     progress_enabled,
+    guint        progress_interval
 ){
     LcRoomConfig *rc;
 
     g_return_val_if_fail(room_id != NULL, NULL);
 
     rc = g_slice_new0(LcRoomConfig);
-    rc->room_id         = g_strdup(room_id);
-    rc->model           = g_strdup(model);
-    rc->routing_profile = g_strdup(routing_profile);
-    rc->audio_override  = audio_override != NULL
-                            ? lc_audio_config_copy(audio_override) : NULL;
+    rc->room_id           = g_strdup(room_id);
+    rc->model             = g_strdup(model);
+    rc->routing_profile   = g_strdup(routing_profile);
+    rc->audio_override    = audio_override != NULL
+                              ? lc_audio_config_copy(audio_override) : NULL;
+    rc->progress_enabled  = progress_enabled;
+    rc->progress_interval = progress_interval > 0 ? progress_interval : 300;
 
     return rc;
 }
@@ -70,7 +76,8 @@ lc_room_config_copy(const LcRoomConfig *rc)
 {
     g_return_val_if_fail(rc != NULL, NULL);
     return lc_room_config_new(rc->room_id, rc->model, rc->routing_profile,
-                              rc->audio_override);
+                              rc->audio_override, rc->progress_enabled,
+                              rc->progress_interval);
 }
 
 /**
@@ -136,4 +143,18 @@ lc_room_config_get_audio_override(const LcRoomConfig *rc)
 {
     g_return_val_if_fail(rc != NULL, NULL);
     return rc->audio_override;
+}
+
+gboolean
+lc_room_config_get_progress_enabled(const LcRoomConfig *rc)
+{
+    g_return_val_if_fail(rc != NULL, TRUE);
+    return rc->progress_enabled;
+}
+
+guint
+lc_room_config_get_progress_interval(const LcRoomConfig *rc)
+{
+    g_return_val_if_fail(rc != NULL, 300);
+    return rc->progress_interval;
 }

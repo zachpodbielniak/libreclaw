@@ -382,6 +382,8 @@ HTTP).
 | `allowed_without_mention` | list of strings | no | — | Room IDs that bypass `require_mention`. Useful for DM rooms where you always want the bot to respond. |
 | `reply_context_limit` | integer | no | `500` | Maximum number of characters to include from the original message body when constructing reply context. When a user replies to a message, the original body is truncated to this length before being prepended as context for the AI. Set to `0` to disable truncation (include the full original body). |
 | `track_messages` | boolean | no | `false` | Enable in-flight message tracking for this channel. See [Messages](#section-messages). |
+| `progress_enabled` | boolean | no | `true` | Send periodic "still working" messages while the AI processes long requests. Defaults to `true` for matrix, `false` for email. Per-room overrides available in `rooms[]`. See [Progress Messages](channels.md#progress-messages). |
+| `progress_interval` | integer | no | `300` | Seconds between progress messages. Per-room overrides available. |
 
 #### Access Token File Format
 
@@ -414,6 +416,8 @@ Each entry in `rooms` is an object with the following fields:
 | `room_id` | string | yes | Matrix room ID to monitor (e.g., `!abc123:example.com`). |
 | `model` | string | no | AI model to use for sessions in this room. Overrides the global `ai.model`. Useful for running cheaper models in low-priority rooms. |
 | `routing_profile` | string | no | Routing profile override for this room. One of `"off"`, `"eco"`, `"auto"`, `"premium"`, `"free"`. Overrides the global `routing.default_profile`. See [Routing](#section-routing). |
+| `progress_enabled` | boolean | no | Inherits from channel | Override whether "still working" progress messages are sent for this room. |
+| `progress_interval` | integer | no | Inherits from channel | Override the interval (seconds) between progress messages for this room. |
 
 ```yaml
 channels:
@@ -426,6 +430,10 @@ channels:
         model: "haiku"                             # cheapest model
       - room_id: "!smart-room:example.com"
         routing_profile: "eco"                     # use eco routing in this room
+      - room_id: "!quiet-room:example.com"
+        progress_enabled: false                    # no "still working" messages
+      - room_id: "!fast-room:example.com"
+        progress_interval: 60                      # progress every 60 s
 ```
 
 The model override applies to every message in that room. If a user runs
@@ -476,6 +484,8 @@ See [Channel Setup](channels.md#email-channel) for full documentation.
 | `html_handling` | string | no | `raw-text` | HTML handling: `raw-text`, `raw-html`, `convert`. |
 | `html_converter_command` | string | no | — | Command for HTML conversion (e.g., `w3m -T text/html`). |
 | `thread_replies` | boolean | no | `false` | Prepend "Re:" to subject, quote original email body below AI response, and add `In-Reply-To`/`References` headers for mail client threading. |
+| `progress_enabled` | boolean | no | `false` | Send periodic "still working" messages. Defaults to `false` for email (progress spam in a mailbox is annoying). |
+| `progress_interval` | integer | no | `300` | Seconds between progress messages if enabled. |
 
 ---
 

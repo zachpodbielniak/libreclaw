@@ -28,6 +28,9 @@ GType lc_room_config_get_type(void) G_GNUC_CONST;
  *   to use the global model
  * @routing_profile: (nullable): routing profile override
  * @audio_override: (nullable): audio config override for this room
+ * @progress_enabled: whether to send periodic progress messages
+ *   while AI is working (default: %TRUE)
+ * @progress_interval: seconds between progress messages (default: 300)
  *
  * Creates a new per-room configuration entry.
  *
@@ -38,7 +41,9 @@ lc_room_config_new(
     const gchar *room_id,
     const gchar *model,
     const gchar *routing_profile,
-    const LcAudioConfig *audio_override
+    const LcAudioConfig *audio_override,
+    gboolean     progress_enabled,
+    guint        progress_interval
 );
 
 /**
@@ -108,6 +113,28 @@ lc_room_config_get_routing_profile(const LcRoomConfig *rc);
  */
 const LcAudioConfig *
 lc_room_config_get_audio_override(const LcRoomConfig *rc);
+
+/**
+ * lc_room_config_get_progress_enabled:
+ * @rc: an #LcRoomConfig
+ *
+ * Returns whether periodic progress messages are enabled for this room.
+ *
+ * Returns: %TRUE if progress messages should be sent
+ */
+gboolean
+lc_room_config_get_progress_enabled(const LcRoomConfig *rc);
+
+/**
+ * lc_room_config_get_progress_interval:
+ * @rc: an #LcRoomConfig
+ *
+ * Returns the interval in seconds between progress messages.
+ *
+ * Returns: the interval in seconds
+ */
+guint
+lc_room_config_get_progress_interval(const LcRoomConfig *rc);
 
 G_DEFINE_AUTOPTR_CLEANUP_FUNC(LcRoomConfig, lc_room_config_free)
 

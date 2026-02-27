@@ -55,6 +55,10 @@ lc_active_provider_free(LcActiveProvider *ap)
  * @channel_id: the originating channel identifier (owned)
  * @room_id: the originating room identifier for typing (owned, nullable)
  * @typing_timer_id: repeating timer that refreshes the typing indicator
+ * @progress_timer_id: repeating timer for "still working" messages
+ * @progress_start: monotonic time (usec) when processing began
+ * @progress_preview: truncated prompt text for status messages (owned)
+ * @progress_thread_id: thread to reply in, if any (owned, nullable)
  *
  * Context passed through the async message processing pipeline so
  * the finish callback knows where to send the response and can
@@ -69,6 +73,10 @@ typedef struct {
     guint             typing_timer_id;
     gchar            *tts_override;
     gchar            *voice_override;
+    guint             progress_timer_id;
+    gint64            progress_start;
+    gchar            *progress_preview;
+    gchar            *progress_thread_id;
 } MessageHandlerData;
 
 static MessageHandlerData *
@@ -88,6 +96,10 @@ message_handler_data_new(
     data->typing_timer_id    = 0;
     data->tts_override       = NULL;
     data->voice_override     = NULL;
+    data->progress_timer_id  = 0;
+    data->progress_start     = 0;
+    data->progress_preview   = NULL;
+    data->progress_thread_id = NULL;
 
     return data;
 }
@@ -104,6 +116,12 @@ message_handler_data_free(MessageHandlerData *data)
         data->typing_timer_id = 0;
     }
 
+    /* Stop progress timer if still running */
+    if (data->progress_timer_id != 0) {
+        g_source_remove(data->progress_timer_id);
+        data->progress_timer_id = 0;
+    }
+
     g_weak_ref_clear(&data->app);
     lc_inbound_message_free(data->inbound);
     g_free(data->channel_id);
@@ -111,6 +129,8 @@ message_handler_data_free(MessageHandlerData *data)
     g_free(data->tracked_message_id);
     g_free(data->tts_override);
     g_free(data->voice_override);
+    g_free(data->progress_preview);
+    g_free(data->progress_thread_id);
     g_slice_free(MessageHandlerData, data);
 }
 
@@ -515,6 +535,192 @@ stop_typing_indicator(
                                              data->channel_id);
     if (channel != NULL)
         lc_channel_set_typing(channel, data->room_id, FALSE);
+}
+
+/* ------------------------------------------------------------------ */
+/* Progress ("still working") timer                                    */
+/* ------------------------------------------------------------------ */
+
+/**
+ * on_progress_tick:
+ *
+ * Fires periodically while the AI is processing a message. Sends a
+ * brief status update to the originating channel/room/thread so the
+ * user knows the bot is still alive.
+ *
+ * Returns: %G_SOURCE_CONTINUE to keep the timer running
+ */
+static gboolean
+on_progress_tick(gpointer user_data)
+{
+    MessageHandlerData *data = (MessageHandlerData *)user_data;
+    g_autoptr(LcApp)    app  = NULL;
+    LcChannel          *channel;
+    gint64              elapsed_sec;
+    g_autofree gchar   *body = NULL;
+    LcOutboundMessage  *msg;
+
+    app = (LcApp *)g_weak_ref_get(&data->app);
+    if (app == NULL) {
+        data->progress_timer_id = 0;
+        return G_SOURCE_REMOVE;
+    }
+
+    channel = lc_channel_manager_get_channel(app->channel_manager,
+                                             data->channel_id);
+    if (channel == NULL) {
+        data->progress_timer_id = 0;
+        return G_SOURCE_REMOVE;
+    }
+
+    elapsed_sec = (g_get_monotonic_time() - data->progress_start)
+                  / G_USEC_PER_SEC;
+
+    if (data->progress_preview != NULL && data->progress_preview[0] != '\0') {
+        body = g_strdup_printf(
+            "\xe2\x8f\xb3 Still working... (%ldm elapsed)\n"
+            "Task: \"%s\"",
+            (long)(elapsed_sec / 60),
+            data->progress_preview);
+    } else {
+        body = g_strdup_printf(
+            "\xe2\x8f\xb3 Still working... (%ldm elapsed)",
+            (long)(elapsed_sec / 60));
+    }
+
+    msg = lc_outbound_message_new(
+        data->channel_id,
+        data->room_id,
+        NULL,                       /* target_user */
+        body,
+        NULL,                       /* html_body   */
+        data->progress_thread_id    /* thread_id   */
+    );
+
+    lc_channel_send_message_async(channel, msg, NULL, NULL, NULL);
+    lc_outbound_message_free(msg);
+
+    return G_SOURCE_CONTINUE;
+}
+
+/**
+ * start_progress_timer:
+ * @app: the #LcApp instance
+ * @data: the message handler data (timer ID stored here)
+ *
+ * Resolves progress ("still working") settings using a three-layer
+ * hierarchy and, if enabled, starts a repeating timer:
+ *
+ *   1. **Channel-type default** -- email channels default to disabled,
+ *      all other channels default to enabled with a 300 s interval.
+ *   2. **Channel-level config** -- `progress_enabled` / `progress_interval`
+ *      keys in the channel YAML section override the type default.
+ *   3. **Per-room config** -- room entries in `channels.matrix.rooms[]`
+ *      override the channel-level setting for that specific room.
+ */
+static void
+start_progress_timer(
+    LcApp              *app,
+    MessageHandlerData *data
+){
+    gboolean     enabled;
+    guint        interval;
+    const gchar *body;
+
+    /*
+     * Layer 1: channel-type defaults.
+     * Email channels are disabled by default (progress spam into a
+     * mailbox would be annoying).  Everything else is enabled.
+     */
+    if (g_strcmp0(data->channel_id, "email") == 0) {
+        enabled  = FALSE;
+        interval = 300;
+    } else {
+        enabled  = TRUE;
+        interval = 300;
+    }
+
+    /*
+     * Layer 2: channel-level config overrides.
+     * e.g.  channels.matrix.progress_enabled: false
+     */
+    if (app->config != NULL) {
+        enabled  = lc_config_get_channel_boolean(app->config,
+                       data->channel_id, "progress_enabled", enabled);
+        {
+            gint val;
+
+            val = lc_config_get_channel_int(app->config,
+                      data->channel_id, "progress_interval", (gint)interval);
+            if (val > 0)
+                interval = (guint)val;
+        }
+    }
+
+    /*
+     * Layer 3: per-room config overrides (Matrix rooms only).
+     */
+    {
+        GPtrArray *room_cfgs;
+        guint      i;
+
+        room_cfgs = lc_config_get_matrix_room_configs(app->config);
+        if (room_cfgs != NULL && data->room_id != NULL) {
+            for (i = 0; i < room_cfgs->len; i++) {
+                LcRoomConfig *rc = g_ptr_array_index(room_cfgs, i);
+
+                if (g_strcmp0(lc_room_config_get_room_id(rc),
+                              data->room_id) == 0)
+                {
+                    enabled  = lc_room_config_get_progress_enabled(rc);
+                    interval = lc_room_config_get_progress_interval(rc);
+                    break;
+                }
+            }
+        }
+    }
+
+    if (!enabled || interval == 0)
+        return;
+
+    /* Capture truncated prompt preview (max 60 chars) */
+    body = lc_inbound_message_get_body(data->inbound);
+    if (body != NULL && body[0] != '\0') {
+        glong len = g_utf8_strlen(body, -1);
+
+        if (len > 60) {
+            gchar *end = g_utf8_offset_to_pointer(body, 57);
+
+            data->progress_preview = g_strdup_printf(
+                "%.*s...", (int)(end - body), body);
+        } else {
+            data->progress_preview = g_strdup(body);
+        }
+    }
+
+    /* Capture thread ID for in-thread replies */
+    data->progress_thread_id = g_strdup(
+        lc_inbound_message_get_thread_id(data->inbound));
+
+    data->progress_start = g_get_monotonic_time();
+
+    data->progress_timer_id = g_timeout_add_seconds(
+        interval, on_progress_tick, data);
+}
+
+/**
+ * stop_progress_timer:
+ * @data: the message handler data (timer ID cleared here)
+ *
+ * Cancels the progress timer if running.
+ */
+static void
+stop_progress_timer(MessageHandlerData *data)
+{
+    if (data->progress_timer_id != 0) {
+        g_source_remove(data->progress_timer_id);
+        data->progress_timer_id = 0;
+    }
 }
 
 /* ------------------------------------------------------------------ */
@@ -3810,6 +4016,9 @@ on_message_received(
     /* Show typing indicator while the AI processes the message */
     start_typing_indicator(channel, data);
 
+    /* Start "still working" progress timer (respects per-room config) */
+    start_progress_timer(self, data);
+
     /* Create a per-session cancellable so !stop / !kill can abort this call */
     {
         GCancellable *cancellable;
@@ -3938,6 +4147,9 @@ on_process_message_finish(
 
     /* Stop typing indicator -- response is ready or failed */
     stop_typing_indicator(app, data);
+
+    /* Stop progress timer */
+    stop_progress_timer(data);
 
     /* Remove from in-flight message tracker (regardless of outcome) */
     if (data->tracked_message_id != NULL) {

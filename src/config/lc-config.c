@@ -2700,6 +2700,8 @@ lc_config_get_matrix_room_configs(LcConfig *self)
         {
             LcAudioConfig *room_audio = NULL;
             YamlNode      *audio_node;
+            gboolean       progress_on;
+            guint          progress_sec;
 
             audio_node = yaml_mapping_get_member(entry, "audio");
             if (audio_node != NULL &&
@@ -2709,11 +2711,25 @@ lc_config_get_matrix_room_configs(LcConfig *self)
                     yaml_node_get_mapping(audio_node));
             }
 
+            /* Progress messages: default enabled at 300 s */
+            progress_on = yaml_mapping_get_member(entry,
+                              "progress_enabled") != NULL
+                          ? yaml_mapping_get_boolean_member(
+                                entry, "progress_enabled")
+                          : TRUE;
+            progress_sec = yaml_mapping_get_member(entry,
+                               "progress_interval") != NULL
+                           ? (guint)yaml_mapping_get_int_member(
+                                 entry, "progress_interval")
+                           : 300;
+
             g_ptr_array_add(self->room_configs,
                             lc_room_config_new(room_id, model,
                                 yaml_mapping_get_string_member(
                                     entry, "routing_profile"),
-                                room_audio));
+                                room_audio,
+                                progress_on,
+                                progress_sec));
             if (room_audio != NULL)
                 lc_audio_config_free(room_audio);
         }

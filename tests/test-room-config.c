@@ -16,7 +16,7 @@ test_room_config_new(void)
 {
     LcRoomConfig *rc;
 
-    rc = lc_room_config_new("!room1:example.com", "sonnet", NULL, NULL);
+    rc = lc_room_config_new("!room1:example.com", "sonnet", NULL, NULL, TRUE, 300);
     g_assert_nonnull(rc);
 
     g_assert_cmpstr(lc_room_config_get_room_id(rc), ==,
@@ -37,7 +37,7 @@ test_room_config_null_model(void)
 {
     LcRoomConfig *rc;
 
-    rc = lc_room_config_new("!room2:example.com", NULL, NULL, NULL);
+    rc = lc_room_config_new("!room2:example.com", NULL, NULL, NULL, TRUE, 300);
     g_assert_nonnull(rc);
 
     g_assert_cmpstr(lc_room_config_get_room_id(rc), ==,
@@ -59,7 +59,7 @@ test_room_config_copy(void)
     LcRoomConfig *orig;
     LcRoomConfig *copy;
 
-    orig = lc_room_config_new("!room3:example.com", "haiku", "eco", NULL);
+    orig = lc_room_config_new("!room3:example.com", "haiku", "eco", NULL, TRUE, 300);
     copy = lc_room_config_copy(orig);
 
     g_assert_nonnull(copy);
@@ -89,7 +89,7 @@ test_room_config_copy_null_model(void)
     LcRoomConfig *orig;
     LcRoomConfig *copy;
 
-    orig = lc_room_config_new("!room4:example.com", NULL, NULL, NULL);
+    orig = lc_room_config_new("!room4:example.com", NULL, NULL, NULL, TRUE, 300);
     copy = lc_room_config_copy(orig);
 
     g_assert_nonnull(copy);
@@ -121,7 +121,7 @@ test_room_config_audio_override_null(void)
 {
     LcRoomConfig *rc;
 
-    rc = lc_room_config_new("!room5:example.com", "sonnet", NULL, NULL);
+    rc = lc_room_config_new("!room5:example.com", "sonnet", NULL, NULL, TRUE, 300);
     g_assert_nonnull(rc);
     g_assert_null(lc_room_config_get_audio_override(rc));
 
@@ -144,7 +144,7 @@ test_room_config_audio_override_set(void)
     audio = lc_audio_config_new(1, "whisper", 0, NULL, NULL, NULL, NULL);
     g_assert_nonnull(audio);
 
-    rc = lc_room_config_new("!room6:example.com", NULL, NULL, audio);
+    rc = lc_room_config_new("!room6:example.com", NULL, NULL, audio, TRUE, 300);
     lc_audio_config_free(audio);
 
     g_assert_nonnull(rc);
@@ -173,7 +173,7 @@ test_room_config_audio_override_copy(void)
 
     audio = lc_audio_config_new(LC_AUDIO_CONFIG_INHERIT, "whisper-cpp",
                                  1, "elevenlabs", "rachel", NULL, NULL);
-    orig = lc_room_config_new("!room7:example.com", "haiku", NULL, audio);
+    orig = lc_room_config_new("!room7:example.com", "haiku", NULL, audio, TRUE, 300);
     lc_audio_config_free(audio);
 
     copy = lc_room_config_copy(orig);
@@ -203,13 +203,92 @@ test_room_config_copy_null_audio(void)
     LcRoomConfig *orig;
     LcRoomConfig *copy;
 
-    orig = lc_room_config_new("!room8:example.com", "sonnet", NULL, NULL);
+    orig = lc_room_config_new("!room8:example.com", "sonnet", NULL, NULL, TRUE, 300);
     copy = lc_room_config_copy(orig);
 
     g_assert_null(lc_room_config_get_audio_override(copy));
 
     lc_room_config_free(orig);
     lc_room_config_free(copy);
+}
+
+/**
+ * test_room_config_progress_defaults:
+ *
+ * Verifies default progress settings (enabled, 300s).
+ */
+static void
+test_room_config_progress_defaults(void)
+{
+    LcRoomConfig *rc;
+
+    rc = lc_room_config_new("!room9:example.com", NULL, NULL, NULL,
+                            TRUE, 300);
+    g_assert_nonnull(rc);
+    g_assert_true(lc_room_config_get_progress_enabled(rc));
+    g_assert_cmpuint(lc_room_config_get_progress_interval(rc), ==, 300);
+
+    lc_room_config_free(rc);
+}
+
+/**
+ * test_room_config_progress_disabled:
+ *
+ * Verifies that progress can be disabled.
+ */
+static void
+test_room_config_progress_disabled(void)
+{
+    LcRoomConfig *rc;
+
+    rc = lc_room_config_new("!room10:example.com", NULL, NULL, NULL,
+                            FALSE, 600);
+    g_assert_nonnull(rc);
+    g_assert_false(lc_room_config_get_progress_enabled(rc));
+    g_assert_cmpuint(lc_room_config_get_progress_interval(rc), ==, 600);
+
+    lc_room_config_free(rc);
+}
+
+/**
+ * test_room_config_progress_copy:
+ *
+ * Verifies that progress settings survive a deep copy.
+ */
+static void
+test_room_config_progress_copy(void)
+{
+    LcRoomConfig *orig;
+    LcRoomConfig *copy;
+
+    orig = lc_room_config_new("!room11:example.com", NULL, NULL, NULL,
+                              FALSE, 120);
+    copy = lc_room_config_copy(orig);
+
+    g_assert_nonnull(copy);
+    g_assert_false(lc_room_config_get_progress_enabled(copy));
+    g_assert_cmpuint(lc_room_config_get_progress_interval(copy), ==, 120);
+
+    lc_room_config_free(orig);
+    lc_room_config_free(copy);
+}
+
+/**
+ * test_room_config_progress_zero_interval:
+ *
+ * Verifies that a zero interval is clamped to the default (300).
+ */
+static void
+test_room_config_progress_zero_interval(void)
+{
+    LcRoomConfig *rc;
+
+    rc = lc_room_config_new("!room12:example.com", NULL, NULL, NULL,
+                            TRUE, 0);
+    g_assert_nonnull(rc);
+    g_assert_cmpuint(lc_room_config_get_progress_interval(rc), ==, 300);
+
+    lc_room_config_free(rc);
 }
 
 int
@@ -233,6 +312,14 @@ main(int argc, char *argv[])
                     test_room_config_audio_override_copy);
     g_test_add_func("/room-config/copy-null-audio",
                     test_room_config_copy_null_audio);
+    g_test_add_func("/room-config/progress-defaults",
+                    test_room_config_progress_defaults);
+    g_test_add_func("/room-config/progress-disabled",
+                    test_room_config_progress_disabled);
+    g_test_add_func("/room-config/progress-copy",
+                    test_room_config_progress_copy);
+    g_test_add_func("/room-config/progress-zero-interval",
+                    test_room_config_progress_zero_interval);
 
     return g_test_run();
 }

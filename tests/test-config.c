@@ -2355,6 +2355,237 @@ test_config_audit_reload(void)
 }
 
 /* ========================================================================= */
+/* Progress configuration                                                    */
+/* ========================================================================= */
+
+/* YAML with channel-level progress config */
+static const gchar *TEST_CONFIG_PROGRESS_CHANNEL =
+    "agent:\n"
+    "  name: test-agent\n"
+    "  workspace: /tmp/test-workspace\n"
+    "\n"
+    "ai:\n"
+    "  model: sonnet\n"
+    "\n"
+    "channels:\n"
+    "  matrix:\n"
+    "    enabled: true\n"
+    "    homeserver: https://matrix.example.com\n"
+    "    user_id: \"@bot:example.com\"\n"
+    "    progress_enabled: false\n"
+    "    progress_interval: 600\n"
+    "  email:\n"
+    "    enabled: true\n"
+    "    progress_enabled: true\n"
+    "    progress_interval: 120\n"
+    "\n"
+    "session:\n"
+    "  max_sessions: 5\n"
+    "  timeout_minutes: 15\n";
+
+/* YAML with per-room progress overrides */
+static const gchar *TEST_CONFIG_PROGRESS_ROOM =
+    "agent:\n"
+    "  name: test-agent\n"
+    "  workspace: /tmp/test-workspace\n"
+    "\n"
+    "ai:\n"
+    "  model: sonnet\n"
+    "\n"
+    "channels:\n"
+    "  matrix:\n"
+    "    enabled: true\n"
+    "    homeserver: https://matrix.example.com\n"
+    "    user_id: \"@bot:example.com\"\n"
+    "    progress_enabled: true\n"
+    "    progress_interval: 300\n"
+    "    rooms:\n"
+    "      - room_id: \"!quiet:example.com\"\n"
+    "        progress_enabled: false\n"
+    "      - room_id: \"!fast:example.com\"\n"
+    "        progress_interval: 60\n"
+    "      - room_id: \"!default:example.com\"\n"
+    "\n"
+    "session:\n"
+    "  max_sessions: 5\n"
+    "  timeout_minutes: 15\n";
+
+/**
+ * test_config_progress_channel_level:
+ *
+ * Verifies channel-level progress_enabled and progress_interval
+ * are readable through the channel config accessors.
+ */
+static void
+test_config_progress_channel_level(void)
+{
+    g_autoptr(LcConfig) config = NULL;
+    g_autoptr(GError)   error  = NULL;
+    g_autofree gchar   *path   = NULL;
+    gboolean            ret;
+
+    ret = write_temp_config_str(TEST_CONFIG_PROGRESS_CHANNEL, &path, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+
+    config = lc_config_new();
+    ret = lc_config_load_from_path(config, path, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+
+    /* matrix: explicitly disabled, 600 s */
+    g_assert_false(lc_config_get_channel_boolean(
+        config, "matrix", "progress_enabled", TRUE));
+    g_assert_cmpint(lc_config_get_channel_int(
+        config, "matrix", "progress_interval", 300), ==, 600);
+
+    /* email: explicitly enabled, 120 s */
+    g_assert_true(lc_config_get_channel_boolean(
+        config, "email", "progress_enabled", FALSE));
+    g_assert_cmpint(lc_config_get_channel_int(
+        config, "email", "progress_interval", 300), ==, 120);
+
+    /* nonexistent channel: falls through to defaults */
+    g_assert_true(lc_config_get_channel_boolean(
+        config, "discord", "progress_enabled", TRUE));
+    g_assert_cmpint(lc_config_get_channel_int(
+        config, "discord", "progress_interval", 300), ==, 300);
+
+    g_unlink(path);
+}
+
+/**
+ * test_config_progress_room_override:
+ *
+ * Verifies per-room progress settings parsed from rooms[].
+ */
+static void
+test_config_progress_room_override(void)
+{
+    g_autoptr(LcConfig) config = NULL;
+    g_autoptr(GError)   error  = NULL;
+    g_autofree gchar   *path   = NULL;
+    gboolean            ret;
+    GPtrArray          *rooms;
+    LcRoomConfig       *quiet;
+    LcRoomConfig       *fast;
+    LcRoomConfig       *dflt;
+
+    ret = write_temp_config_str(TEST_CONFIG_PROGRESS_ROOM, &path, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+
+    config = lc_config_new();
+    ret = lc_config_load_from_path(config, path, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+
+    rooms = lc_config_get_matrix_room_configs(config);
+    g_assert_nonnull(rooms);
+    g_assert_cmpuint(rooms->len, ==, 3);
+
+    /* !quiet: explicitly disabled */
+    quiet = (LcRoomConfig *)g_ptr_array_index(rooms, 0);
+    g_assert_cmpstr(lc_room_config_get_room_id(quiet), ==,
+                    "!quiet:example.com");
+    g_assert_false(lc_room_config_get_progress_enabled(quiet));
+
+    /* !fast: enabled (default), custom 60 s interval */
+    fast = (LcRoomConfig *)g_ptr_array_index(rooms, 1);
+    g_assert_cmpstr(lc_room_config_get_room_id(fast), ==,
+                    "!fast:example.com");
+    g_assert_true(lc_room_config_get_progress_enabled(fast));
+    g_assert_cmpuint(lc_room_config_get_progress_interval(fast), ==, 60);
+
+    /* !default: inherits defaults (enabled, 300 s) */
+    dflt = (LcRoomConfig *)g_ptr_array_index(rooms, 2);
+    g_assert_cmpstr(lc_room_config_get_room_id(dflt), ==,
+                    "!default:example.com");
+    g_assert_true(lc_room_config_get_progress_enabled(dflt));
+    g_assert_cmpuint(lc_room_config_get_progress_interval(dflt), ==, 300);
+
+    g_unlink(path);
+}
+
+/**
+ * test_config_progress_defaults_no_key:
+ *
+ * When no progress_enabled / progress_interval keys exist at any
+ * level the accessors should return the caller-supplied defaults.
+ */
+static void
+test_config_progress_defaults_no_key(void)
+{
+    g_autoptr(LcConfig) config = NULL;
+    g_autoptr(GError)   error  = NULL;
+    g_autofree gchar   *path   = NULL;
+    gboolean            ret;
+
+    /* Load the base test config (no progress keys at all) */
+    ret = write_temp_config(&path, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+
+    config = lc_config_new();
+    ret = lc_config_load_from_path(config, path, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+
+    /* Should fall through to defaults */
+    g_assert_true(lc_config_get_channel_boolean(
+        config, "matrix", "progress_enabled", TRUE));
+    g_assert_cmpint(lc_config_get_channel_int(
+        config, "matrix", "progress_interval", 300), ==, 300);
+
+    g_unlink(path);
+}
+
+/**
+ * test_config_progress_existing_rooms_get_defaults:
+ *
+ * Room entries that don't set progress fields should receive the
+ * defaults (enabled=TRUE, interval=300).
+ */
+static void
+test_config_progress_existing_rooms_get_defaults(void)
+{
+    g_autoptr(LcConfig) config = NULL;
+    g_autoptr(GError)   error  = NULL;
+    g_autofree gchar   *path   = NULL;
+    gboolean            ret;
+    GPtrArray          *rooms;
+    LcRoomConfig       *rc;
+
+    ret = write_temp_config_str(TEST_CONFIG_ROOM_CONFIGS, &path, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+
+    config = lc_config_new();
+    ret = lc_config_load_from_path(config, path, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+
+    rooms = lc_config_get_matrix_room_configs(config);
+    g_assert_nonnull(rooms);
+    g_assert_cmpuint(rooms->len, ==, 3);
+
+    /* All three rooms have no progress keys -- they get defaults */
+    rc = (LcRoomConfig *)g_ptr_array_index(rooms, 0);
+    g_assert_true(lc_room_config_get_progress_enabled(rc));
+    g_assert_cmpuint(lc_room_config_get_progress_interval(rc), ==, 300);
+
+    rc = (LcRoomConfig *)g_ptr_array_index(rooms, 1);
+    g_assert_true(lc_room_config_get_progress_enabled(rc));
+    g_assert_cmpuint(lc_room_config_get_progress_interval(rc), ==, 300);
+
+    rc = (LcRoomConfig *)g_ptr_array_index(rooms, 2);
+    g_assert_true(lc_room_config_get_progress_enabled(rc));
+    g_assert_cmpuint(lc_room_config_get_progress_interval(rc), ==, 300);
+
+    g_unlink(path);
+}
+
+/* ========================================================================= */
 /* main                                                                      */
 /* ========================================================================= */
 
@@ -2471,6 +2702,16 @@ main(int argc, char *argv[])
                     test_config_audit_both_enabled);
     g_test_add_func("/config/audit-reload",
                     test_config_audit_reload);
+
+    /* progress configuration */
+    g_test_add_func("/config/progress-channel-level",
+                    test_config_progress_channel_level);
+    g_test_add_func("/config/progress-room-override",
+                    test_config_progress_room_override);
+    g_test_add_func("/config/progress-defaults-no-key",
+                    test_config_progress_defaults_no_key);
+    g_test_add_func("/config/progress-existing-rooms-get-defaults",
+                    test_config_progress_existing_rooms_get_defaults);
 
     return g_test_run();
 }
