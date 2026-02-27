@@ -351,62 +351,101 @@ test_override_stripped_body_newline(void)
 }
 
 /**
- * test_override_not_at_start:
+ * test_override_anywhere_in_body:
  *
- * $OVERRIDE not at the very start of the body — not matched.
- * (The reply prefix must be stripped first by skip_reply_context.)
+ * $OVERRIDE anywhere in the body is matched.  The directive no longer
+ * needs to appear at position 0.  Covers the common real-world case
+ * where a Matrix client prepends the bot mention before the user's text.
  */
 static void
-test_override_not_at_start(void)
+test_override_anywhere_in_body(void)
 {
-    gchar *stripped = NULL;
-    GHashTable *tbl;
+    g_autofree gchar     *stripped = NULL;
+    g_autoptr(GHashTable) tbl      = NULL;
+
+    /* mention prefix before $OVERRIDE */
+    tbl = lc_app_parse_message_override(
+        "@clawdbot $OVERRIDE(model=opus) my prompt", &stripped);
+    g_assert_nonnull(tbl);
+    g_assert_cmpstr(g_hash_table_lookup(tbl, "model"), ==, "opus");
+    /* stripped body should contain mention + actual text, without directive */
+    g_assert_cmpstr(stripped, ==, "@clawdbot my prompt");
+}
+
+/**
+ * test_override_at_end:
+ *
+ * $OVERRIDE at the very end of the body (no text after it).
+ */
+static void
+test_override_at_end(void)
+{
+    g_autofree gchar     *stripped = NULL;
+    g_autoptr(GHashTable) tbl      = NULL;
 
     tbl = lc_app_parse_message_override(
-        "hello $OVERRIDE(model=opus) world", &stripped);
-    g_assert_null(tbl);
+        "my prompt $OVERRIDE(model=haiku)", &stripped);
+    g_assert_nonnull(tbl);
+    g_assert_cmpstr(g_hash_table_lookup(tbl, "model"), ==, "haiku");
+    g_assert_cmpstr(stripped, ==, "my prompt");
+}
+
+/**
+ * test_override_middle_of_body:
+ *
+ * $OVERRIDE in the middle; text before AND after are preserved in
+ * stripped_body joined by a single space.
+ */
+static void
+test_override_middle_of_body(void)
+{
+    g_autofree gchar     *stripped = NULL;
+    g_autoptr(GHashTable) tbl      = NULL;
+
+    tbl = lc_app_parse_message_override(
+        "hello $OVERRIDE(model=sonnet) world", &stripped);
+    g_assert_nonnull(tbl);
+    g_assert_cmpstr(g_hash_table_lookup(tbl, "model"), ==, "sonnet");
+    g_assert_cmpstr(stripped, ==, "hello world");
 }
 
 /**
  * test_override_reply_context_integration:
  *
- * End-to-end: skip_reply_context + parse_message_override correctly
- * handles $OVERRIDE inside a Matrix reply message.  This is the exact
- * bug scenario — the raw body starts with "[reply to ...]" so a
- * direct parse_message_override call on the raw body would return NULL.
+ * End-to-end: skip_reply_context MUST be applied before
+ * parse_message_override when handling replies whose quoted text
+ * might itself contain a $OVERRIDE directive.  Without stripping,
+ * the scanner picks up the directive from the quoted (old) message
+ * rather than from the user's new text.
  */
 static void
 test_override_reply_context_integration(void)
 {
-    const gchar  *raw    = "[reply to zach: previous message]\n\n"
-                           "$OVERRIDE(model=opus)\nactual prompt";
+    /* Quoted text contains an old $OVERRIDE; user's new message does not */
+    const gchar  *raw_misleading =
+        "[reply to zach: $OVERRIDE(model=opus)]\n\nwhat did you mean?";
     const gchar  *eff;
     gsize         prefix_len;
-    g_autofree gchar      *stripped  = NULL;
-    g_autofree gchar      *final_body = NULL;
-    g_autoptr(GHashTable)  tbl       = NULL;
+    g_autofree gchar     *stripped_bad  = NULL;
+    g_autofree gchar     *stripped_good = NULL;
+    g_autoptr(GHashTable) tbl_misleading = NULL;
+    g_autoptr(GHashTable) tbl_correct    = NULL;
 
-    /* Step 1: raw body fails without stripping */
-    {
-        gchar *s = NULL;
-        GHashTable *t = lc_app_parse_message_override(raw, &s);
-        g_assert_null(t);
-    }
+    /* Without stripping: scanner finds the $OVERRIDE in the quoted text —
+     * this is the WRONG directive (from the old message). */
+    tbl_misleading = lc_app_parse_message_override(
+                         raw_misleading, &stripped_bad);
+    g_assert_nonnull(tbl_misleading); /* found, but from wrong place */
 
-    /* Step 2: strip reply prefix first */
-    eff        = lc_app_skip_reply_context(raw);
-    prefix_len = (gsize)(eff - raw);
+    /* With stripping: reply prefix is removed first so the scanner only
+     * sees the user's actual new text, which has no $OVERRIDE. */
+    eff        = lc_app_skip_reply_context(raw_misleading);
+    prefix_len = (gsize)(eff - raw_misleading);
     g_assert_cmpuint(prefix_len, >, 0);
 
-    /* Step 3: parse on effective body succeeds */
-    tbl = lc_app_parse_message_override(eff, &stripped);
-    g_assert_nonnull(tbl);
-    g_assert_cmpstr(g_hash_table_lookup(tbl, "model"), ==, "opus");
-
-    /* Step 4: reconstruct final body (reply prefix + post-override text) */
-    final_body = g_strdup_printf("%.*s%s", (int)prefix_len, raw, stripped);
-    g_assert_cmpstr(final_body, ==,
-                    "[reply to zach: previous message]\n\nactual prompt");
+    tbl_correct = lc_app_parse_message_override(eff, &stripped_good);
+    g_assert_null(tbl_correct); /* no directive in the new text */
+    (void)prefix_len;
 }
 
 /**
@@ -430,6 +469,185 @@ test_override_reply_context_no_prefix(void)
     g_assert_nonnull(tbl);
     g_assert_cmpstr(g_hash_table_lookup(tbl, "model"), ==, "sonnet");
     g_assert_cmpstr(stripped, ==, "my prompt");
+}
+
+/* ========================================================================= */
+/* lc_app_skip_mention_prefix tests                                          */
+/* ========================================================================= */
+
+/**
+ * test_skip_mention_null_body:
+ *
+ * NULL body returns NULL.
+ */
+static void
+test_skip_mention_null_body(void)
+{
+    g_assert_null(lc_app_skip_mention_prefix("@bot:server.com", NULL));
+}
+
+/**
+ * test_skip_mention_null_user_id:
+ *
+ * NULL user_id returns body unchanged.
+ */
+static void
+test_skip_mention_null_user_id(void)
+{
+    const gchar *body   = "$OVERRIDE(model=opus) hello";
+    const gchar *result = lc_app_skip_mention_prefix(NULL, body);
+
+    g_assert_true(result == body);
+}
+
+/**
+ * test_skip_mention_no_mention:
+ *
+ * Body that doesn't start with the bot mention is unchanged.
+ */
+static void
+test_skip_mention_no_mention(void)
+{
+    const gchar *body   = "$OVERRIDE(model=opus) hello";
+    const gchar *result = lc_app_skip_mention_prefix(
+                              "@bot:server.com", body);
+
+    g_assert_true(result == body);
+}
+
+/**
+ * test_skip_mention_full_user_id:
+ *
+ * Full "@bot:server.com " prefix is stripped.
+ */
+static void
+test_skip_mention_full_user_id(void)
+{
+    const gchar *body   = "@bot:server.com $OVERRIDE(model=opus) hello";
+    const gchar *result = lc_app_skip_mention_prefix(
+                              "@bot:server.com", body);
+
+    g_assert_cmpstr(result, ==, "$OVERRIDE(model=opus) hello");
+}
+
+/**
+ * test_skip_mention_localpart_only:
+ *
+ * "@localpart " prefix (without server) is stripped.
+ */
+static void
+test_skip_mention_localpart_only(void)
+{
+    const gchar *body   = "@bot $OVERRIDE(model=opus) hello";
+    const gchar *result = lc_app_skip_mention_prefix(
+                              "@bot:server.com", body);
+
+    g_assert_cmpstr(result, ==, "$OVERRIDE(model=opus) hello");
+}
+
+/**
+ * test_skip_mention_with_colon_separator:
+ *
+ * "@bot: " prefix (colon after name, IRC-style) is stripped.
+ */
+static void
+test_skip_mention_with_colon_separator(void)
+{
+    const gchar *body   = "@bot: $OVERRIDE(model=opus) hello";
+    const gchar *result = lc_app_skip_mention_prefix(
+                              "@bot:server.com", body);
+
+    g_assert_cmpstr(result, ==, "$OVERRIDE(model=opus) hello");
+}
+
+/**
+ * test_skip_mention_partial_name_no_boundary:
+ *
+ * "@botother" must NOT be stripped — the boundary check prevents
+ * false-positive prefix matches.
+ */
+static void
+test_skip_mention_partial_name_no_boundary(void)
+{
+    const gchar *body   = "@botother $OVERRIDE(model=opus) hello";
+    const gchar *result = lc_app_skip_mention_prefix(
+                              "@bot:server.com", body);
+
+    /* No strip — "@botother" != "@bot" at the boundary */
+    g_assert_true(result == body);
+}
+
+/**
+ * test_skip_mention_mention_only:
+ *
+ * Body that is just the mention with nothing after returns an empty string.
+ */
+static void
+test_skip_mention_mention_only(void)
+{
+    const gchar *body   = "@bot:server.com";
+    const gchar *result = lc_app_skip_mention_prefix(
+                              "@bot:server.com", body);
+
+    g_assert_cmpstr(result, ==, "");
+}
+
+/**
+ * test_skip_mention_override_integration:
+ *
+ * End-to-end: skip_reply_context + skip_mention_prefix + parse_message_override
+ * correctly handles "$OVERRIDE(model=opus)" when the user prefixed the
+ * message with their bot's mention — the exact real-world bug scenario.
+ */
+static void
+test_skip_mention_override_integration(void)
+{
+    const gchar  *raw    = "@clawdbot:matrix.example.com "
+                           "$OVERRIDE(model=opus)\nmy actual prompt";
+    const gchar  *after_reply;
+    const gchar  *after_mention;
+    g_autofree gchar     *stripped = NULL;
+    g_autoptr(GHashTable) tbl      = NULL;
+
+    /* Step 1: skip_reply_context is a no-op (no reply prefix) */
+    after_reply = lc_app_skip_reply_context(raw);
+    g_assert_true(after_reply == raw);
+
+    /* Step 2: skip_mention_prefix strips "@clawdbot:matrix.example.com " */
+    after_mention = lc_app_skip_mention_prefix(
+                        "@clawdbot:matrix.example.com", after_reply);
+    g_assert_cmpstr(after_mention, ==, "$OVERRIDE(model=opus)\nmy actual prompt");
+
+    /* Step 3: $OVERRIDE is now at position 0 and parses correctly */
+    tbl = lc_app_parse_message_override(after_mention, &stripped);
+    g_assert_nonnull(tbl);
+    g_assert_cmpstr(g_hash_table_lookup(tbl, "model"), ==, "opus");
+    g_assert_cmpstr(stripped, ==, "my actual prompt");
+}
+
+/**
+ * test_skip_mention_override_localpart_integration:
+ *
+ * Same as above but using only the @localpart (no server suffix) —
+ * the pattern common in Matrix mobile clients.
+ */
+static void
+test_skip_mention_override_localpart_integration(void)
+{
+    const gchar  *raw    = "@clawdbot $OVERRIDE(model=haiku) quick question";
+    const gchar  *after_mention;
+    g_autofree gchar     *stripped = NULL;
+    g_autoptr(GHashTable) tbl      = NULL;
+
+    after_mention = lc_app_skip_mention_prefix(
+                        "@clawdbot:matrix.example.com", raw);
+    g_assert_cmpstr(after_mention, ==,
+                    "$OVERRIDE(model=haiku) quick question");
+
+    tbl = lc_app_parse_message_override(after_mention, &stripped);
+    g_assert_nonnull(tbl);
+    g_assert_cmpstr(g_hash_table_lookup(tbl, "model"), ==, "haiku");
+    g_assert_cmpstr(stripped, ==, "quick question");
 }
 
 /* ========================================================================= */
@@ -484,12 +702,37 @@ main(int argc, char *argv[])
                     test_override_stripped_body_empty);
     g_test_add_func("/app/parse-override/stripped-body-newline",
                     test_override_stripped_body_newline);
-    g_test_add_func("/app/parse-override/not-at-start",
-                    test_override_not_at_start);
+    g_test_add_func("/app/parse-override/anywhere-in-body",
+                    test_override_anywhere_in_body);
+    g_test_add_func("/app/parse-override/at-end",
+                    test_override_at_end);
+    g_test_add_func("/app/parse-override/middle-of-body",
+                    test_override_middle_of_body);
     g_test_add_func("/app/parse-override/reply-context-integration",
                     test_override_reply_context_integration);
     g_test_add_func("/app/parse-override/reply-context-no-prefix",
                     test_override_reply_context_no_prefix);
+
+    g_test_add_func("/app/skip-mention-prefix/null-body",
+                    test_skip_mention_null_body);
+    g_test_add_func("/app/skip-mention-prefix/null-user-id",
+                    test_skip_mention_null_user_id);
+    g_test_add_func("/app/skip-mention-prefix/no-mention",
+                    test_skip_mention_no_mention);
+    g_test_add_func("/app/skip-mention-prefix/full-user-id",
+                    test_skip_mention_full_user_id);
+    g_test_add_func("/app/skip-mention-prefix/localpart-only",
+                    test_skip_mention_localpart_only);
+    g_test_add_func("/app/skip-mention-prefix/with-colon-separator",
+                    test_skip_mention_with_colon_separator);
+    g_test_add_func("/app/skip-mention-prefix/partial-name-no-boundary",
+                    test_skip_mention_partial_name_no_boundary);
+    g_test_add_func("/app/skip-mention-prefix/mention-only",
+                    test_skip_mention_mention_only);
+    g_test_add_func("/app/skip-mention-prefix/override-integration",
+                    test_skip_mention_override_integration);
+    g_test_add_func("/app/skip-mention-prefix/override-localpart-integration",
+                    test_skip_mention_override_localpart_integration);
 
     return g_test_run();
 }

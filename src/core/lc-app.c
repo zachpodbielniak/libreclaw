@@ -2380,17 +2380,21 @@ on_channels_connected(
 
 /**
  * lc_app_parse_message_override:
- * @body: message body starting at the $OVERRIDE directive (reply prefix
- *   already stripped if present)
- * @stripped_body: (out): body with the $OVERRIDE(...) prefix removed.
- *   Only set when a non-NULL table is returned; caller owns the string.
+ * @body: message body to scan for a $OVERRIDE directive; the reply
+ *   context prefix should be stripped before calling (see
+ *   lc_app_skip_reply_context()) so that quoted text from prior
+ *   messages is not mistaken for a new directive.
+ * @stripped_body: (out): body with the $OVERRIDE(...) directive
+ *   removed.  Text before and after the directive are joined (with
+ *   surrounding whitespace trimmed at the splice point).  Only set
+ *   when a non-NULL table is returned; caller owns the string.
  *
- * Parses an optional "$OVERRIDE(key=val,...)" directive at the very
- * start of @body (case-sensitive). Keys and values are trimmed of
- * whitespace; neither may contain ',' or ')'.
- *
- * This function is exposed for unit testing; production code uses it
- * via on_message_received() after applying lc_app_skip_reply_context().
+ * Scans @body for a "$OVERRIDE(key=val,...)" directive anywhere in
+ * the text (case-sensitive).  The directive does not have to appear
+ * at position 0 — it is found with strstr(), so it works regardless
+ * of whether the message begins with a bot mention or other prefix.
+ * Keys and values are trimmed of whitespace; neither may contain
+ * ',' or ')'.
  *
  * Returns: (transfer full) (nullable): GHashTable of gchar*→gchar*
  *   pairs, or %NULL if the directive is absent or malformed.
@@ -2398,12 +2402,16 @@ on_channels_connected(
 GHashTable *
 lc_app_parse_message_override(const gchar *body, gchar **stripped_body)
 {
+    const gchar  *directive;
     const gchar  *p;
     const gchar  *end;
     g_autofree gchar *params_str = NULL;
     g_auto(GStrv)     pairs      = NULL;
     GHashTable   *overrides;
     guint         i;
+    gsize         before_len;
+    const gchar  *after;
+    const gchar  *before_end;
 
     if (body == NULL)
         return NULL;
@@ -2412,10 +2420,12 @@ lc_app_parse_message_override(const gchar *body, gchar **stripped_body)
 
     *stripped_body = NULL;
 
-    if (!g_str_has_prefix(body, "$OVERRIDE("))
+    /* Find the directive anywhere in the body */
+    directive = strstr(body, "$OVERRIDE(");
+    if (directive == NULL)
         return NULL;
 
-    p   = body + strlen("$OVERRIDE(");
+    p   = directive + strlen("$OVERRIDE(");
     end = strchr(p, ')');
     if (end == NULL)
         return NULL;
@@ -2452,12 +2462,34 @@ lc_app_parse_message_override(const gchar *body, gchar **stripped_body)
         return NULL;
     }
 
-    /* Rest of body after ')'; skip leading whitespace/newlines */
-    p = end + 1;
-    while (*p == '\n' || *p == '\r' || *p == ' ' || *p == '\t')
-        p++;
+    /* Build stripped body: (text before directive) + (text after ')').
+     * Trim trailing whitespace from the before-part and leading
+     * whitespace/newlines from the after-part at the splice point. */
+    after = end + 1;
+    while (*after == '\n' || *after == '\r' || *after == ' ' || *after == '\t')
+        after++;
 
-    *stripped_body = g_strdup(p);
+    /* Trim trailing whitespace from before-part */
+    before_end = directive;
+    while (before_end > body &&
+           (before_end[-1] == ' '  || before_end[-1] == '\t' ||
+            before_end[-1] == '\n' || before_end[-1] == '\r'))
+        before_end--;
+
+    before_len = (gsize)(before_end - body);
+
+    if (before_len > 0 && *after != '\0') {
+        /* Both parts present — join with a single space */
+        *stripped_body = g_strdup_printf("%.*s %s",
+                                         (int)before_len, body, after);
+    } else if (before_len > 0) {
+        /* Only a before-part */
+        *stripped_body = g_strndup(body, before_len);
+    } else {
+        /* Only an after-part (directive was at the start) */
+        *stripped_body = g_strdup(after);
+    }
+
     return overrides;
 }
 
@@ -2482,6 +2514,55 @@ lc_app_skip_reply_context(const gchar *body)
     return body;
 }
 
+/* ------------------------------------------------------------------ */
+/* Bot-mention prefix helper                                           */
+/* ------------------------------------------------------------------ */
+
+const gchar *
+lc_app_skip_mention_prefix(const gchar *user_id, const gchar *body)
+{
+    const gchar *colon;
+    gsize        uid_len;
+    gsize        local_len;
+
+    if (body == NULL)
+        return NULL;
+
+    if (user_id == NULL || user_id[0] == '\0')
+        return body;
+
+    uid_len = strlen(user_id);
+
+    /* Try full user_id (e.g. "@bot:server.com ..." or "@bot:server.com: ...") */
+    if (strncmp(body, user_id, uid_len) == 0) {
+        const gchar *after = body + uid_len;
+
+        if (*after == '\0' || *after == ':' || *after == ' ' || *after == '\t') {
+            if (*after == ':') after++;
+            while (*after == ' ' || *after == '\t') after++;
+            return after;
+        }
+    }
+
+    /* Try @localpart only (e.g. "@bot ..." or "@bot: ...") */
+    colon = strchr(user_id, ':');
+    if (colon != NULL) {
+        local_len = (gsize)(colon - user_id);
+
+        if (local_len > 0 && strncmp(body, user_id, local_len) == 0) {
+            const gchar *after = body + local_len;
+
+            if (*after == '\0' || *after == ':' || *after == ' ' || *after == '\t') {
+                if (*after == ':') after++;
+                while (*after == ' ' || *after == '\t') after++;
+                return after;
+            }
+        }
+    }
+
+    return body;
+}
+
 static void
 on_message_received(
     LcChannelManager *manager,
@@ -2499,8 +2580,14 @@ on_message_received(
     g_autofree gchar   *stt_override = NULL;
     g_autofree gchar   *tts_override = NULL;
     g_autofree gchar   *voice_override = NULL;
+    const gchar        *channel_user_id = NULL;
 
     (void)manager;
+
+    /* Get the bot's user_id for mention-stripping (Matrix only) */
+    if (LC_IS_MATRIX_CHANNEL(channel))
+        channel_user_id = lc_matrix_channel_get_user_id(
+                              LC_MATRIX_CHANNEL(channel));
 
     /* Audit: record inbound message */
     if (self->audit_log != NULL) {
@@ -2577,8 +2664,9 @@ on_message_received(
                 self->plugin_manager);
             body = lc_inbound_message_get_body(check_msg);
 
-            /* Skip reply context prefix so commands work in replies */
+            /* Skip reply context prefix, then bot mention prefix */
             cmd_body = lc_app_skip_reply_context(body);
+            cmd_body = lc_app_skip_mention_prefix(channel_user_id, cmd_body);
 
             for (ci = 0; ci < cmd_plugins->len; ci++) {
                 LcCommandHandler            *handler;
@@ -2614,8 +2702,9 @@ on_message_received(
         check_msg = (filtered_msg != NULL) ? filtered_msg : msg;
         body = lc_inbound_message_get_body(check_msg);
 
-        /* Skip reply context prefix so commands work in replies */
+        /* Skip reply context prefix, then bot mention prefix */
         cmd_body = lc_app_skip_reply_context(body);
+        cmd_body = lc_app_skip_mention_prefix(channel_user_id, cmd_body);
 
         if (cmd_body != NULL && cmd_body[0] == '!') {
             const gchar *channel_id;
@@ -3543,6 +3632,12 @@ on_message_received(
         /* Skip any "[reply to ...]" prefix so $OVERRIDE works in replies */
         effective_body   = lc_app_skip_reply_context(raw_body);
         reply_prefix_len = (gsize)(effective_body - raw_body);
+
+        /* Skip bot mention prefix so "$OVERRIDE works when prefixed with
+         * "@bot:server.com $OVERRIDE(...)".  The mention is not preserved
+         * in the reconstructed body (it is noise for the AI). */
+        effective_body   = lc_app_skip_mention_prefix(channel_user_id,
+                                                       effective_body);
 
         overrides = lc_app_parse_message_override(effective_body, &stripped_body);
 

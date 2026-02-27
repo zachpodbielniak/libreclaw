@@ -77,14 +77,39 @@ const gchar *
 lc_app_skip_reply_context(const gchar *body);
 
 /**
+ * lc_app_skip_mention_prefix:
+ * @user_id: (nullable): the bot's fully-qualified Matrix user ID
+ *   (e.g. "@bot:server.com"), or %NULL
+ * @body: (nullable): message body that may begin with a bot mention
+ *
+ * If @body begins with @user_id (full) or the @localpart portion of
+ * @user_id (the part before the first ":"), optionally followed by
+ * ":" and/or whitespace, returns a pointer past that prefix.
+ * Otherwise returns @body unchanged.
+ *
+ * If @user_id or @body is %NULL, returns @body unchanged (or %NULL
+ * when @body is %NULL).
+ *
+ * The returned pointer points into the original @body string; no
+ * allocation is performed.
+ *
+ * Returns: (transfer none): pointer past the mention prefix, or @body
+ */
+const gchar *
+lc_app_skip_mention_prefix(const gchar *user_id, const gchar *body);
+
+/**
  * lc_app_parse_message_override:
- * @body: message body starting at the $OVERRIDE directive (reply prefix
- *   already stripped if present)
- * @stripped_body: (out): body with the $OVERRIDE(...) prefix removed.
+ * @body: message body to scan for a $OVERRIDE directive; strip the reply
+ *   context prefix first (lc_app_skip_reply_context()) to avoid matching
+ *   quoted text from prior messages.
+ * @stripped_body: (out): body with the $OVERRIDE(...) directive removed;
+ *   text before and after are joined with surrounding whitespace trimmed.
  *   Only set when a non-NULL table is returned; caller owns the string.
  *
- * Parses an optional "$OVERRIDE(key=val,...)" directive at the very start
- * of @body (case-sensitive). Keys and values are trimmed of whitespace.
+ * Scans @body for a "$OVERRIDE(key=val,...)" directive anywhere in the
+ * text — it does not need to appear at position 0.  Keys and values are
+ * trimmed of whitespace.
  *
  * Returns: (transfer full) (nullable): GHashTable of gchar*->gchar* pairs,
  *   or %NULL if the directive is absent or malformed.
