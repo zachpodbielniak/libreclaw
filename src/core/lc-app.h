@@ -76,4 +76,20 @@ lc_app_quit(LcApp *self);
 const gchar *
 lc_app_skip_reply_context(const gchar *body);
 
+/**
+ * lc_app_parse_message_override:
+ * @body: message body starting at the $OVERRIDE directive (reply prefix
+ *   already stripped if present)
+ * @stripped_body: (out): body with the $OVERRIDE(...) prefix removed.
+ *   Only set when a non-NULL table is returned; caller owns the string.
+ *
+ * Parses an optional "$OVERRIDE(key=val,...)" directive at the very start
+ * of @body (case-sensitive). Keys and values are trimmed of whitespace.
+ *
+ * Returns: (transfer full) (nullable): GHashTable of gchar*->gchar* pairs,
+ *   or %NULL if the directive is absent or malformed.
+ */
+GHashTable *
+lc_app_parse_message_override(const gchar *body, gchar **stripped_body);
+
 G_END_DECLS

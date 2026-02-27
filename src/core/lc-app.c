@@ -2173,8 +2173,9 @@ on_channels_connected(
 /* ------------------------------------------------------------------ */
 
 /**
- * parse_message_override:
- * @body: full message body
+ * lc_app_parse_message_override:
+ * @body: message body starting at the $OVERRIDE directive (reply prefix
+ *   already stripped if present)
  * @stripped_body: (out): body with the $OVERRIDE(...) prefix removed.
  *   Only set when a non-NULL table is returned; caller owns the string.
  *
@@ -2182,11 +2183,14 @@ on_channels_connected(
  * start of @body (case-sensitive). Keys and values are trimmed of
  * whitespace; neither may contain ',' or ')'.
  *
+ * This function is exposed for unit testing; production code uses it
+ * via on_message_received() after applying lc_app_skip_reply_context().
+ *
  * Returns: (transfer full) (nullable): GHashTable of gchar*→gchar*
  *   pairs, or %NULL if the directive is absent or malformed.
  */
-static GHashTable *
-parse_message_override(const gchar *body, gchar **stripped_body)
+GHashTable *
+lc_app_parse_message_override(const gchar *body, gchar **stripped_body)
 {
     const gchar  *p;
     const gchar  *end;
@@ -2195,7 +2199,9 @@ parse_message_override(const gchar *body, gchar **stripped_body)
     GHashTable   *overrides;
     guint         i;
 
-    g_return_val_if_fail(body != NULL, NULL);
+    if (body == NULL)
+        return NULL;
+
     g_return_val_if_fail(stripped_body != NULL, NULL);
 
     *stripped_body = NULL;
@@ -3321,10 +3327,18 @@ on_message_received(
     /* ---- 3c. Parse $OVERRIDE(...) directive ---- */
     {
         g_autofree gchar *stripped_body = NULL;
-        GHashTable *overrides;
+        GHashTable       *overrides;
+        const gchar      *raw_body;
+        const gchar      *effective_body;
+        gsize             reply_prefix_len;
 
-        overrides = parse_message_override(
-            lc_inbound_message_get_body(filtered_msg), &stripped_body);
+        raw_body         = lc_inbound_message_get_body(filtered_msg);
+
+        /* Skip any "[reply to ...]" prefix so $OVERRIDE works in replies */
+        effective_body   = lc_app_skip_reply_context(raw_body);
+        reply_prefix_len = (gsize)(effective_body - raw_body);
+
+        overrides = lc_app_parse_message_override(effective_body, &stripped_body);
 
         if (overrides != NULL) {
             LcInboundMessage *stripped_msg;
@@ -3333,6 +3347,7 @@ on_message_received(
             const gchar      *model_val;
             GHashTableIter    it;
             gpointer          k, v;
+            gchar            *final_body;
 
             /* Log all overrides */
             g_hash_table_iter_init(&it, overrides);
@@ -3361,6 +3376,17 @@ on_message_received(
                     voice_override = g_strdup(sv);
             }
 
+            /* Reconstruct body: preserve reply prefix (if any) + post-override text.
+             * This ensures the AI still sees the reply context when $OVERRIDE is
+             * used inside a Matrix reply. */
+            if (reply_prefix_len > 0) {
+                final_body = g_strdup_printf("%.*s%s",
+                                             (int)reply_prefix_len, raw_body,
+                                             stripped_body);
+            } else {
+                final_body = g_strdup(stripped_body);
+            }
+
             /* Replace filtered_msg with the stripped body, preserving attachments */
             stripped_msg = lc_inbound_message_new(
                 lc_inbound_message_get_channel_id(filtered_msg),
@@ -3368,9 +3394,11 @@ on_message_received(
                 lc_inbound_message_get_sender_name(filtered_msg),
                 lc_inbound_message_get_room_id(filtered_msg),
                 lc_inbound_message_get_thread_id(filtered_msg),
-                stripped_body,
+                final_body,
                 lc_inbound_message_get_timestamp(filtered_msg)
             );
+            g_free(final_body);
+
             atts = lc_inbound_message_get_attachments(filtered_msg);
             if (atts != NULL) {
                 for (ai = 0; ai < atts->len; ai++) {
