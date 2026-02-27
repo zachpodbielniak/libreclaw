@@ -905,15 +905,23 @@ process_timeline_events(
             g_debug("matrix-channel: message from %s in %s: %s\n",
                     sender, room_id, effective_body);
 
-            msg = lc_inbound_message_new(
-                "matrix",         /* channel_id */
-                sender,           /* sender_id */
-                sender_name,      /* sender_name */
-                room_id,          /* room_id */
-                NULL,             /* thread_id */
-                effective_body,   /* body */
-                0                 /* timestamp -- use current time */
-            );
+            {
+                gint64 origin_ts = 0;
+
+                if (json_object_has_member(event, "origin_server_ts"))
+                    origin_ts = json_object_get_int_member(
+                        event, "origin_server_ts") / 1000;
+
+                msg = lc_inbound_message_new(
+                    "matrix",         /* channel_id */
+                    sender,           /* sender_id */
+                    sender_name,      /* sender_name */
+                    room_id,          /* room_id */
+                    NULL,             /* thread_id */
+                    effective_body,   /* body */
+                    origin_ts         /* epoch seconds from server */
+                );
+            }
         }
 
         g_signal_emit_by_name(LC_CHANNEL(self), "message-received", msg);

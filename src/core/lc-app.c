@@ -13,6 +13,7 @@
 #include <glib-unix.h>
 #include <glib/gstdio.h>
 #include <string.h>
+#include <yaml-glib.h>
 
 /* How often (ms) to refresh the typing indicator during AI processing.
  * Matrix servers expire typing notifications after ~30s, so we refresh
@@ -256,6 +257,21 @@ static void on_config_file_changed(GFileMonitor      *monitor,
                                    gpointer           user_data);
 
 static void apply_config_reload(LcApp *self);
+
+static void write_restart_marker(const gchar *config_path,
+                                  const gchar *channel_id,
+                                  const gchar *room_id,
+                                  const gchar *thread_id);
+static void check_restart_marker(LcApp *self);
+
+/* Data for deferred restart notification when channel isn't connected yet */
+typedef struct {
+    gchar     *channel_id;
+    gchar     *room_id;
+    gchar     *thread_id;
+    gchar     *marker_path;
+    gulong     handler_id;
+} RestartMarkerDeferred;
 
 /* ------------------------------------------------------------------ */
 /* Custom command dispatch helpers                                     */
@@ -2377,6 +2393,9 @@ on_channels_connected(
             }
         }
     }
+
+    /* ---- Check for restart marker (from !restart command) ---- */
+    check_restart_marker(self);
 }
 
 /**
@@ -2656,6 +2675,243 @@ resolve_source_root(void)
     g_free(current_dir);
     g_warning("resolve_source_root: No .git/ directory found");
     return NULL;
+}
+
+/* ------------------------------------------------------------------ */
+/* Restart marker helpers                                              */
+/* ------------------------------------------------------------------ */
+
+/**
+ * write_restart_marker:
+ * @config_path: the config file path (used to derive the marker directory)
+ * @channel_id: channel to notify after restart
+ * @room_id: (nullable): room to notify
+ * @thread_id: (nullable): thread to reply in
+ *
+ * Writes a small marker file next to the config file so that on the
+ * next startup we can send a "back online" message to the channel
+ * where !restart was invoked.
+ */
+static void
+write_restart_marker(
+    const gchar *config_path,
+    const gchar *channel_id,
+    const gchar *room_id,
+    const gchar *thread_id
+)
+{
+    g_autofree gchar *dir = NULL;
+    g_autofree gchar *marker_path = NULL;
+    YamlMapping  *root;
+    YamlNode     *root_node;
+    YamlDocument *doc;
+    YamlGenerator *gen;
+    GError *error = NULL;
+
+    dir = g_path_get_dirname(config_path);
+    marker_path = g_build_filename(dir, "restart-marker.yaml", NULL);
+
+    root = yaml_mapping_new();
+    yaml_mapping_set_string_member(root, "channel_id", channel_id);
+    if (room_id != NULL)
+        yaml_mapping_set_string_member(root, "room_id", room_id);
+    if (thread_id != NULL)
+        yaml_mapping_set_string_member(root, "thread_id", thread_id);
+
+    root_node = yaml_node_new_mapping(root);
+    doc = yaml_document_new_with_root(root_node);
+    yaml_node_unref(root_node);
+    yaml_mapping_unref(root);
+
+    gen = yaml_generator_new();
+    yaml_generator_set_document(gen, doc);
+
+    if (!yaml_generator_to_file(gen, marker_path, &error)) {
+        g_warning("RESTART: Failed to write marker to '%s': %s",
+                  marker_path, error->message);
+        g_error_free(error);
+    } else {
+        g_message("RESTART: Marker written to '%s' (channel=%s room=%s thread=%s)",
+                  marker_path, channel_id,
+                  room_id != NULL ? room_id : "(none)",
+                  thread_id != NULL ? thread_id : "(none)");
+    }
+
+    g_object_unref(gen);
+    g_object_unref(doc);
+}
+
+/**
+ * send_restart_notification:
+ *
+ * Actually sends the "Back online!" message and cleans up.
+ */
+static void
+send_restart_notification(
+    LcChannel   *chan,
+    const gchar *channel_id,
+    const gchar *room_id,
+    const gchar *thread_id,
+    const gchar *marker_path
+)
+{
+    LcOutboundMessage *note;
+    g_autofree gchar *reply = NULL;
+
+    reply = g_strdup_printf("Back online! (v%d.%d.%d, git: %s)",
+                            LC_VERSION_MAJOR, LC_VERSION_MINOR,
+                            LC_VERSION_MICRO, LC_GIT_SHA);
+
+    note = lc_outbound_message_new(
+        channel_id, room_id, NULL, reply, NULL, thread_id);
+    lc_channel_send_message_async(chan, note, NULL, NULL, NULL);
+    lc_outbound_message_free(note);
+
+    g_message("RESTART: Sent '%s' to channel '%s' room '%s'",
+              reply, channel_id,
+              room_id != NULL ? room_id : "(none)");
+
+    g_unlink(marker_path);
+}
+
+/**
+ * on_restart_channel_connected:
+ *
+ * Callback for "connection-changed" signal.  Fires the deferred
+ * restart notification once the channel actually reaches CONNECTED.
+ */
+static void
+on_restart_channel_connected(
+    LcChannel *chan,
+    gboolean   connected,
+    gpointer   user_data
+)
+{
+    RestartMarkerDeferred *d = (RestartMarkerDeferred *)user_data;
+
+    if (!connected)
+        return;
+
+    g_message("RESTART: Channel '%s' now connected, sending deferred notification",
+              d->channel_id);
+
+    send_restart_notification(chan, d->channel_id, d->room_id,
+                              d->thread_id, d->marker_path);
+
+    /* Disconnect ourselves and free */
+    g_signal_handler_disconnect(chan, d->handler_id);
+    g_free(d->channel_id);
+    g_free(d->room_id);
+    g_free(d->thread_id);
+    g_free(d->marker_path);
+    g_free(d);
+}
+
+/**
+ * check_restart_marker:
+ * @self: the #LcApp instance
+ *
+ * Checks for a restart marker file. If found, sends a "back online"
+ * message to the saved channel/room/thread and deletes the marker.
+ *
+ * If the target channel is not yet connected (e.g. Matrix hasn't
+ * completed its initial sync), the notification is deferred until
+ * the channel's "connection-changed" signal fires with connected=TRUE.
+ */
+static void
+check_restart_marker(LcApp *self)
+{
+    g_autofree gchar *dir = NULL;
+    g_autofree gchar *marker_path = NULL;
+    YamlParser   *parser;
+    YamlNode     *root_node;
+    YamlMapping  *root;
+    const gchar  *channel_id;
+    const gchar  *room_id = NULL;
+    const gchar  *thread_id = NULL;
+    LcChannel    *chan;
+    GError *error = NULL;
+
+    g_message("RESTART: check_restart_marker() called");
+
+    dir = g_path_get_dirname(self->config_path);
+    marker_path = g_build_filename(dir, "restart-marker.yaml", NULL);
+
+    if (!g_file_test(marker_path, G_FILE_TEST_EXISTS)) {
+        g_message("RESTART: No marker file at '%s'", marker_path);
+        return;
+    }
+
+    g_message("RESTART: Marker file found, parsing YAML");
+    parser = yaml_parser_new();
+    if (!yaml_parser_load_from_file(parser, marker_path, &error)) {
+        g_warning("RESTART: Failed to read restart marker: %s", error->message);
+        g_error_free(error);
+        g_object_unref(parser);
+        g_unlink(marker_path);
+        return;
+    }
+
+    root_node = yaml_parser_get_root(parser);
+    if (root_node == NULL ||
+        yaml_node_get_node_type(root_node) != YAML_NODE_MAPPING)
+    {
+        g_warning("RESTART: Invalid YAML structure (root is not mapping)");
+        g_object_unref(parser);
+        g_unlink(marker_path);
+        return;
+    }
+
+    root = yaml_node_get_mapping(root_node);
+    channel_id = yaml_mapping_get_string_member(root, "channel_id");
+    room_id    = yaml_mapping_get_string_member(root, "room_id");
+    thread_id  = yaml_mapping_get_string_member(root, "thread_id");
+
+    g_message("RESTART: marker channel=%s room=%s thread=%s",
+              channel_id != NULL ? channel_id : "(null)",
+              room_id != NULL ? room_id : "(null)",
+              thread_id != NULL ? thread_id : "(null)");
+
+    if (channel_id == NULL) {
+        g_warning("RESTART: Missing channel_id in marker");
+        g_object_unref(parser);
+        g_unlink(marker_path);
+        return;
+    }
+
+    chan = lc_channel_manager_get_channel(self->channel_manager, channel_id);
+    if (chan == NULL) {
+        g_warning("RESTART: Channel '%s' not found in manager", channel_id);
+        g_object_unref(parser);
+        g_unlink(marker_path);
+        return;
+    }
+
+    if (lc_channel_is_connected(chan)) {
+        /* Channel is already connected -- send immediately */
+        g_message("RESTART: Channel '%s' already connected, sending now",
+                  channel_id);
+        send_restart_notification(chan, channel_id, room_id,
+                                  thread_id, marker_path);
+        g_object_unref(parser);
+    } else {
+        /* Channel not connected yet -- defer until connection-changed */
+        RestartMarkerDeferred *d;
+
+        g_message("RESTART: Channel '%s' not connected yet, deferring notification",
+                  channel_id);
+
+        d = g_new0(RestartMarkerDeferred, 1);
+        d->channel_id  = g_strdup(channel_id);
+        d->room_id     = g_strdup(room_id);
+        d->thread_id   = g_strdup(thread_id);
+        d->marker_path = g_strdup(marker_path);
+        d->handler_id  = g_signal_connect(
+            chan, "connection-changed",
+            G_CALLBACK(on_restart_channel_connected), d);
+
+        g_object_unref(parser);
+    }
 }
 
 static void
@@ -3595,6 +3851,23 @@ on_message_received(
                 strncmp(cmd_word, "restart", 7) == 0)
             {
                 const gchar *sender_id = lc_inbound_message_get_sender_id(check_msg);
+
+                /* Guard: skip stale !restart events that predate this
+                 * process to prevent infinite restart loops with systemd
+                 * Restart=always. */
+                {
+                    gint64 msg_ts;
+
+                    msg_ts = lc_inbound_message_get_timestamp(check_msg);
+                    if (msg_ts > 0 && msg_ts < self->start_time) {
+                        g_info("Ignoring stale !restart (event ts=%" G_GINT64_FORMAT
+                               " < start=%" G_GINT64_FORMAT ")",
+                               msg_ts, self->start_time);
+                        lc_inbound_message_free(filtered_msg);
+                        return;
+                    }
+                }
+
                 if (is_user_allowed_for(self, "session", sender_id)) {
                     LcOutboundMessage *response;
 
@@ -3604,6 +3877,14 @@ on_message_received(
                         NULL, thread_id);
                     lc_channel_send_message_async(channel, response, NULL, NULL, NULL);
                     lc_outbound_message_free(response);
+
+                    /* Write marker so we can notify this channel after restart */
+                    write_restart_marker(self->config_path,
+                                         channel_id, room_id, thread_id);
+
+                    /* Clear in-flight messages so they are not resumed on
+                     * the next startup (avoids re-processing !restart). */
+                    lc_message_tracker_clear(self->message_tracker);
 
                     /* Schedule restart after brief delay to allow message to be sent */
                     g_timeout_add(500, restart_timeout_cb, NULL);

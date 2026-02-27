@@ -312,6 +312,48 @@ lc_message_tracker_remove(
     return FALSE;
 }
 
+void
+lc_message_tracker_clear(LcMessageTracker *self)
+{
+    guint i;
+
+    g_return_if_fail(LC_IS_MESSAGE_TRACKER(self));
+
+    if (self->messages->len == 0)
+        return;
+
+    /* Remove each entry from the DB if available */
+    if (self->database != NULL && lc_database_is_open(self->database)) {
+        for (i = 0; i < self->messages->len; i++) {
+            LcTrackedMessage *msg;
+            GError *error = NULL;
+
+            msg = (LcTrackedMessage *)g_ptr_array_index(self->messages, i);
+            if (!lc_database_remove_message(self->database, msg->id, &error)) {
+                g_warning("Failed to remove message '%s' from DB: %s",
+                          msg->id, error->message);
+                g_error_free(error);
+            }
+        }
+    }
+
+    g_info("Message tracker cleared (%u entr%s discarded before restart)",
+           self->messages->len,
+           self->messages->len == 1 ? "y" : "ies");
+
+    g_ptr_array_set_size(self->messages, 0);
+
+    /* Persist the empty state (YAML fallback) */
+    if (self->database == NULL || !lc_database_is_open(self->database)) {
+        GError *error = NULL;
+        if (!lc_message_tracker_save(self, &error)) {
+            g_warning("Failed to save cleared message tracker: %s",
+                      error->message);
+            g_error_free(error);
+        }
+    }
+}
+
 guint
 lc_message_tracker_get_count(LcMessageTracker *self)
 {

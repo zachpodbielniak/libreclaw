@@ -158,6 +158,17 @@ const gchar * lc_tracked_message_get_body_preview(const LcTrackedMessage *msg);
 gint64        lc_tracked_message_get_received_at(const LcTrackedMessage *msg);
 
 /**
+ * lc_message_tracker_clear:
+ * @self: an #LcMessageTracker
+ *
+ * Removes all in-flight messages from the tracker and persists the
+ * empty state. Call this before an intentional restart so that no
+ * messages are resumed on the next startup.
+ */
+void
+lc_message_tracker_clear(LcMessageTracker *self);
+
+/**
  * lc_message_tracker_list:
  * @self: an #LcMessageTracker
  *
