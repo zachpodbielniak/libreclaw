@@ -2558,6 +2558,25 @@ lc_app_skip_mention_prefix(const gchar *user_id, const gchar *body)
                 return after;
             }
         }
+
+        /* Try bare name without '@' (e.g. "bot ..." or "bot: ...").
+         * Covers the common case: "clawdbot !stop" */
+        if (user_id[0] == '@' && local_len > 1) {
+            const gchar *bare     = user_id + 1;
+            gsize        bare_len = local_len - 1;
+
+            if (strncmp(body, bare, bare_len) == 0) {
+                const gchar *after = body + bare_len;
+
+                if (*after == '\0' || *after == ':' ||
+                    *after == ' '  || *after == '\t')
+                {
+                    if (*after == ':') after++;
+                    while (*after == ' ' || *after == '\t') after++;
+                    return after;
+                }
+            }
+        }
     }
 
     return body;

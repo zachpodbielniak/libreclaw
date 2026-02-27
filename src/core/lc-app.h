@@ -82,10 +82,11 @@ lc_app_skip_reply_context(const gchar *body);
  *   (e.g. "@bot:server.com"), or %NULL
  * @body: (nullable): message body that may begin with a bot mention
  *
- * If @body begins with @user_id (full) or the @localpart portion of
- * @user_id (the part before the first ":"), optionally followed by
- * ":" and/or whitespace, returns a pointer past that prefix.
- * Otherwise returns @body unchanged.
+ * If @body begins with @user_id (full), its @localpart portion
+ * (the part before the first ":"), or the bare name (localpart
+ * without the leading "@"), optionally followed by ":" and/or
+ * whitespace, returns a pointer past that prefix.  Otherwise
+ * returns @body unchanged.
  *
  * If @user_id or @body is %NULL, returns @body unchanged (or %NULL
  * when @body is %NULL).

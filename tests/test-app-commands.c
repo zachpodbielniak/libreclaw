@@ -593,6 +593,74 @@ test_skip_mention_mention_only(void)
 }
 
 /**
+ * test_skip_mention_bare_name:
+ *
+ * "clawdbot " (bare name without '@') is stripped.
+ * This is the common pattern: "clawdbot !messages"
+ */
+static void
+test_skip_mention_bare_name(void)
+{
+    const gchar *body   = "clawdbot !messages";
+    const gchar *result = lc_app_skip_mention_prefix(
+                              "@clawdbot:matrix.example.com", body);
+
+    g_assert_cmpstr(result, ==, "!messages");
+}
+
+/**
+ * test_skip_mention_bare_name_with_colon:
+ *
+ * "clawdbot: " (bare name with IRC-style colon) is stripped.
+ */
+static void
+test_skip_mention_bare_name_with_colon(void)
+{
+    const gchar *body   = "clawdbot: !stop";
+    const gchar *result = lc_app_skip_mention_prefix(
+                              "@clawdbot:matrix.example.com", body);
+
+    g_assert_cmpstr(result, ==, "!stop");
+}
+
+/**
+ * test_skip_mention_bare_name_no_boundary:
+ *
+ * "clawdbots" must NOT be stripped — boundary check prevents false match.
+ */
+static void
+test_skip_mention_bare_name_no_boundary(void)
+{
+    const gchar *body   = "clawdbots are cool";
+    const gchar *result = lc_app_skip_mention_prefix(
+                              "@clawdbot:matrix.example.com", body);
+
+    g_assert_true(result == body);
+}
+
+/**
+ * test_skip_mention_bare_name_command_integration:
+ *
+ * End-to-end: "clawdbot !messages" is correctly handled by
+ * skip_mention_prefix so the bang command handler sees "!messages".
+ */
+static void
+test_skip_mention_bare_name_command_integration(void)
+{
+    const gchar *raw         = "clawdbot !messages";
+    const gchar *after_reply;
+    const gchar *after_mention;
+
+    after_reply   = lc_app_skip_reply_context(raw);
+    g_assert_true(after_reply == raw);
+
+    after_mention = lc_app_skip_mention_prefix(
+                        "@clawdbot:matrix.notsuspicious.net", after_reply);
+    g_assert_cmpstr(after_mention, ==, "!messages");
+    g_assert_true(after_mention[0] == '!');
+}
+
+/**
  * test_skip_mention_override_integration:
  *
  * End-to-end: skip_reply_context + skip_mention_prefix + parse_message_override
@@ -729,6 +797,14 @@ main(int argc, char *argv[])
                     test_skip_mention_partial_name_no_boundary);
     g_test_add_func("/app/skip-mention-prefix/mention-only",
                     test_skip_mention_mention_only);
+    g_test_add_func("/app/skip-mention-prefix/bare-name",
+                    test_skip_mention_bare_name);
+    g_test_add_func("/app/skip-mention-prefix/bare-name-with-colon",
+                    test_skip_mention_bare_name_with_colon);
+    g_test_add_func("/app/skip-mention-prefix/bare-name-no-boundary",
+                    test_skip_mention_bare_name_no_boundary);
+    g_test_add_func("/app/skip-mention-prefix/bare-name-command-integration",
+                    test_skip_mention_bare_name_command_integration);
     g_test_add_func("/app/skip-mention-prefix/override-integration",
                     test_skip_mention_override_integration);
     g_test_add_func("/app/skip-mention-prefix/override-localpart-integration",
