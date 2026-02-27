@@ -950,8 +950,9 @@ fetch_new_emails(LcEmailChannel *self)
 
             g_free(header_text);
 
-            /* Fetch RFC822.TEXT body when thread_replies is enabled */
-            if (self->thread_replies && message_id != NULL) {
+            /* Fetch RFC822.TEXT body so the AI sees full email content.
+             * Also used for reply quoting when thread_replies is enabled. */
+            {
                 struct mailimap_set       *body_set;
                 struct mailimap_fetch_att *body_att;
                 struct mailimap_fetch_type *body_fetch_type;
@@ -996,14 +997,21 @@ fetch_new_emails(LcEmailChannel *self)
                     mailimap_fetch_list_free(body_result);
                 }
 
-                email_cache_put(self, message_id, subject, email_body);
+                if (self->thread_replies && message_id != NULL)
+                    email_cache_put(self, message_id, subject, email_body);
             }
 
-            /* Build message body and emit signal */
-            body = g_strdup_printf(
-                "Email from %s: %s\n\n"
-                "(Use 'email info' to see full message)",
-                from, subject);
+            /* Build message body — include full email text when available */
+            if (email_body != NULL && email_body[0] != '\0') {
+                body = g_strdup_printf(
+                    "Email from %s\nSubject: %s\n\n%s",
+                    from, subject, email_body);
+            } else {
+                body = g_strdup_printf(
+                    "Email from %s\nSubject: %s\n\n"
+                    "(No body text available)",
+                    from, subject);
+            }
 
             {
                 g_autoptr(LcInboundMessage) msg = lc_inbound_message_new(
