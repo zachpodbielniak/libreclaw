@@ -86,6 +86,10 @@
 
 #include "dashboard/lc-dashboard.h"
 
+#include "api/lc-api-key.h"
+#include "api/lc-api-alias.h"
+#include "api/lc-api-server.h"
+
 #include "plugin/lc-plugin.h"
 #include "plugin/lc-plugin-manager.h"
 

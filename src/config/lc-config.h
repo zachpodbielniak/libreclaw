@@ -615,6 +615,62 @@ lc_config_get_dashboard_port(LcConfig *self);
 const gchar *
 lc_config_get_dashboard_bind_address(LcConfig *self);
 
+/* ---- API section ---- */
+
+/**
+ * lc_config_get_api_enabled:
+ * @self: an #LcConfig
+ *
+ * Checks whether the REST API server is enabled.
+ *
+ * Returns: %TRUE if the API is enabled
+ */
+gboolean
+lc_config_get_api_enabled(LcConfig *self);
+
+/**
+ * lc_config_get_api_port:
+ * @self: an #LcConfig
+ *
+ * Returns the API server port. Defaults to 8081.
+ *
+ * Returns: the port number
+ */
+guint
+lc_config_get_api_port(LcConfig *self);
+
+/**
+ * lc_config_get_api_bind_address:
+ * @self: an #LcConfig
+ *
+ * Returns the API bind address. Defaults to "127.0.0.1".
+ *
+ * Returns: (transfer none): the bind address string
+ */
+const gchar *
+lc_config_get_api_bind_address(LcConfig *self);
+
+/**
+ * lc_config_get_api_credentials_file:
+ * @self: an #LcConfig
+ *
+ * Returns the path to the API credentials YAML file, with ~ expanded.
+ *
+ * Returns: (transfer none) (nullable): the credentials file path
+ */
+const gchar *
+lc_config_get_api_credentials_file(LcConfig *self);
+
+/**
+ * lc_config_get_api_aliases:
+ * @self: an #LcConfig
+ *
+ * Returns: (transfer none) (element-type LcApiAlias) (nullable):
+ *   a #GPtrArray of #LcApiAlias, or %NULL if not configured
+ */
+GPtrArray *
+lc_config_get_api_aliases(LcConfig *self);
+
 /* ---- Heartbeat section ---- */
 
 /**

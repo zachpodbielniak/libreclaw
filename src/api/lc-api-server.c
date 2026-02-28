@@ -1,0 +1,2537 @@
+/*
+ * lc-api-server.c - REST API server for programmatic access
+ *
+ * Copyright (C) 2026
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ *
+ * This file is part of libreclaw.
+ */
+
+#include "libreclaw.h"
+
+#include <libsoup/soup.h>
+#include <json-glib/json-glib.h>
+#include <yaml-glib.h>
+#include <string.h>
+
+/* ------------------------------------------------------------------ */
+/* Rate-limit bucket                                                   */
+/* ------------------------------------------------------------------ */
+
+typedef struct {
+    gint64  window_start;    /* monotonic seconds */
+    guint   count;           /* requests in current window */
+    guint   limit;           /* max per window */
+    guint   window_seconds;  /* window duration */
+} RateBucket;
+
+static RateBucket *
+rate_bucket_new(guint limit, guint window_seconds)
+{
+    RateBucket *b;
+
+    b = g_slice_new0(RateBucket);
+    b->limit          = limit;
+    b->window_seconds = window_seconds;
+    b->window_start   = g_get_monotonic_time() / G_USEC_PER_SEC;
+    b->count          = 0;
+
+    return b;
+}
+
+static void
+rate_bucket_free(gpointer p)
+{
+    if (p != NULL)
+        g_slice_free(RateBucket, p);
+}
+
+/* Returns TRUE if the request is allowed. */
+static gboolean
+rate_bucket_check(RateBucket *b)
+{
+    gint64 now;
+
+    now = g_get_monotonic_time() / G_USEC_PER_SEC;
+
+    /* Reset window if expired */
+    if (now - b->window_start >= (gint64)b->window_seconds) {
+        b->window_start = now;
+        b->count = 0;
+    }
+
+    if (b->count >= b->limit)
+        return FALSE;
+
+    b->count++;
+    return TRUE;
+}
+
+/* Parse "60/min" or "1000/hour" → (limit, window_seconds). */
+static gboolean
+parse_rate_limit(const gchar *spec, guint *out_limit, guint *out_window)
+{
+    gchar **parts;
+    gboolean ok = FALSE;
+
+    if (spec == NULL || spec[0] == '\0')
+        return FALSE;
+
+    parts = g_strsplit(spec, "/", 2);
+    if (parts[0] != NULL && parts[1] != NULL) {
+        gint64 n;
+
+        n = g_ascii_strtoll(parts[0], NULL, 10);
+        if (n > 0) {
+            *out_limit = (guint)n;
+            if (g_str_equal(parts[1], "min")) {
+                *out_window = 60;
+                ok = TRUE;
+            } else if (g_str_equal(parts[1], "hour")) {
+                *out_window = 3600;
+                ok = TRUE;
+            } else if (g_str_equal(parts[1], "sec")) {
+                *out_window = 1;
+                ok = TRUE;
+            }
+        }
+    }
+    g_strfreev(parts);
+    return ok;
+}
+
+/* ------------------------------------------------------------------ */
+/* Scheduled send context                                              */
+/* ------------------------------------------------------------------ */
+
+typedef struct {
+    LcApiServer *self;         /* borrowed */
+    gchar       *channel_id;  /* owned */
+    gchar       *room_id;     /* owned, nullable */
+    gchar       *body;        /* owned */
+    gchar       *thread_id;   /* owned, nullable */
+    guint        source_id;   /* for cancellation */
+} ScheduledSend;
+
+static void
+scheduled_send_free(ScheduledSend *ss)
+{
+    if (ss == NULL)
+        return;
+    g_free(ss->channel_id);
+    g_free(ss->room_id);
+    g_free(ss->body);
+    g_free(ss->thread_id);
+    g_slice_free(ScheduledSend, ss);
+}
+
+/* ------------------------------------------------------------------ */
+/* Private instance structure                                          */
+/* ------------------------------------------------------------------ */
+
+struct _LcApiServer {
+    GObject           parent_instance;
+    SoupServer       *server;
+
+    /* borrowed references */
+    LcDatabase       *database;
+    LcSessionManager *session_manager;
+    LcChannelManager *channel_manager;
+    LcMessageTracker *message_tracker;
+    LcCronScheduler  *cron_scheduler;
+    LcAuditLog       *audit_log;
+    LcConfig         *config;
+
+    GPtrArray        *api_keys;        /* element-type LcApiKey */
+    GHashTable       *aliases;         /* name -> LcApiAlias* (owned copies) */
+    GHashTable       *rate_buckets;    /* key_name -> RateBucket* */
+    GPtrArray        *sse_clients;     /* element-type SoupServerMessage* */
+    GHashTable       *scheduled_sends; /* id -> ScheduledSend* */
+    guint             next_sched_id;
+
+    gint64            start_time;
+    gboolean          running;
+
+    /* Metrics counters */
+    guint64           total_requests;
+    GHashTable       *endpoint_counts; /* path -> guint64 (boxed) */
+
+    /* SSE: signal handler IDs for cleanup */
+    gulong            sse_msg_handler_id;
+};
+
+G_DEFINE_FINAL_TYPE(LcApiServer, lc_api_server, G_TYPE_OBJECT)
+
+/* ------------------------------------------------------------------ */
+/* JSON helpers (same pattern as lc-dashboard.c)                       */
+/* ------------------------------------------------------------------ */
+
+static gchar *
+json_node_to_string(JsonNode *node)
+{
+    JsonGenerator *gen;
+    gchar         *str;
+
+    gen = json_generator_new();
+    json_generator_set_root(gen, node);
+    str = json_generator_to_data(gen, NULL);
+    g_object_unref(gen);
+
+    return str;
+}
+
+static void
+send_json_response(SoupServerMessage *msg,
+                   guint              status_code,
+                   const gchar       *json_str)
+{
+    SoupMessageHeaders *hdrs;
+
+    soup_server_message_set_status(msg, status_code, NULL);
+    soup_server_message_set_response(msg,
+        "application/json",
+        SOUP_MEMORY_COPY,
+        json_str, strlen(json_str));
+
+    hdrs = soup_server_message_get_response_headers(msg);
+    soup_message_headers_replace(hdrs, "Access-Control-Allow-Origin", "*");
+}
+
+static void
+send_json_error(SoupServerMessage *msg,
+                guint              status_code,
+                const gchar       *message)
+{
+    JsonBuilder *b;
+    JsonNode    *root;
+    g_autofree gchar *json_str = NULL;
+
+    b = json_builder_new();
+    json_builder_begin_object(b);
+    json_builder_set_member_name(b, "error");
+    json_builder_add_string_value(b, message);
+    json_builder_end_object(b);
+
+    root = json_builder_get_root(b);
+    json_str = json_node_to_string(root);
+    json_node_unref(root);
+    g_object_unref(b);
+
+    send_json_response(msg, status_code, json_str);
+}
+
+static void
+send_json_ok(SoupServerMessage *msg,
+             const gchar       *message)
+{
+    JsonBuilder *b;
+    JsonNode    *root;
+    g_autofree gchar *json_str = NULL;
+
+    b = json_builder_new();
+    json_builder_begin_object(b);
+    json_builder_set_member_name(b, "status");
+    json_builder_add_string_value(b, message ? message : "ok");
+    json_builder_end_object(b);
+
+    root = json_builder_get_root(b);
+    json_str = json_node_to_string(root);
+    json_node_unref(root);
+    g_object_unref(b);
+
+    send_json_response(msg, 200, json_str);
+}
+
+static JsonParser *
+parse_request_body(SoupServerMessage *msg)
+{
+    SoupMessageBody *body;
+    g_autoptr(GBytes) body_bytes = NULL;
+    const char *data;
+    gsize       len;
+    JsonParser *parser;
+
+    body = soup_server_message_get_request_body(msg);
+    if (body == NULL)
+        return NULL;
+
+    body_bytes = soup_message_body_flatten(body);
+    if (body_bytes == NULL)
+        return NULL;
+
+    data = g_bytes_get_data(body_bytes, &len);
+    if (data == NULL || len == 0)
+        return NULL;
+
+    parser = json_parser_new();
+    if (!json_parser_load_from_data(parser, data, (gssize)len, NULL)) {
+        g_object_unref(parser);
+        return NULL;
+    }
+
+    return parser;
+}
+
+/* ------------------------------------------------------------------ */
+/* Request ID                                                          */
+/* ------------------------------------------------------------------ */
+
+static gchar *
+get_or_generate_request_id(SoupServerMessage *msg)
+{
+    SoupMessageHeaders *hdrs;
+    const gchar *rid;
+
+    hdrs = soup_server_message_get_request_headers(msg);
+    rid = soup_message_headers_get_one(hdrs, "X-Request-Id");
+    if (rid != NULL && rid[0] != '\0')
+        return g_strdup(rid);
+
+    return g_uuid_string_random();
+}
+
+static void
+set_response_request_id(SoupServerMessage *msg, const gchar *request_id)
+{
+    SoupMessageHeaders *hdrs;
+
+    hdrs = soup_server_message_get_response_headers(msg);
+    soup_message_headers_replace(hdrs, "X-Request-Id", request_id);
+}
+
+/* ------------------------------------------------------------------ */
+/* Authentication                                                      */
+/* ------------------------------------------------------------------ */
+
+static const LcApiKey *
+authenticate_request(LcApiServer       *self,
+                     SoupServerMessage  *msg,
+                     GHashTable         *query)
+{
+    SoupMessageHeaders *hdrs;
+    const gchar *auth_header;
+    const gchar *token = NULL;
+    guint i;
+
+    hdrs = soup_server_message_get_request_headers(msg);
+    auth_header = soup_message_headers_get_one(hdrs, "Authorization");
+
+    if (auth_header != NULL &&
+        g_ascii_strncasecmp(auth_header, "Bearer ", 7) == 0)
+    {
+        token = auth_header + 7;
+    }
+
+    if (token == NULL && query != NULL)
+        token = (const gchar *)g_hash_table_lookup(query, "token");
+
+    if (token == NULL || token[0] == '\0')
+        return NULL;
+
+    if (self->api_keys == NULL)
+        return NULL;
+
+    for (i = 0; i < self->api_keys->len; i++) {
+        const LcApiKey *ak;
+
+        ak = (const LcApiKey *)g_ptr_array_index(self->api_keys, i);
+        if (g_str_equal(lc_api_key_get_key(ak), token))
+            return ak;
+    }
+
+    return NULL;
+}
+
+/* ------------------------------------------------------------------ */
+/* IP allowlist                                                        */
+/* ------------------------------------------------------------------ */
+
+static gboolean
+check_ip_allowlist(const LcApiKey    *ak,
+                   SoupServerMessage *msg)
+{
+    GStrv       allowed;
+    GSocketAddress *remote_addr;
+    GInetAddress   *inet_addr;
+    guint i;
+
+    allowed = lc_api_key_get_allowed_ips(ak);
+    if (allowed == NULL || allowed[0] == NULL)
+        return TRUE;     /* no allowlist = allow all */
+
+    remote_addr = soup_server_message_get_remote_address(msg);
+    if (remote_addr == NULL || !G_IS_INET_SOCKET_ADDRESS(remote_addr))
+        return FALSE;
+
+    inet_addr = g_inet_socket_address_get_address(
+        G_INET_SOCKET_ADDRESS(remote_addr));
+
+    for (i = 0; allowed[i] != NULL; i++) {
+        g_autoptr(GInetAddressMask) mask = NULL;
+
+        mask = g_inet_address_mask_new_from_string(allowed[i], NULL);
+        if (mask != NULL && g_inet_address_mask_matches(mask, inet_addr))
+            return TRUE;
+    }
+
+    return FALSE;
+}
+
+/* ------------------------------------------------------------------ */
+/* Rate limiting                                                       */
+/* ------------------------------------------------------------------ */
+
+static gboolean
+check_rate_limit(LcApiServer *self, const LcApiKey *ak)
+{
+    const gchar *spec;
+    const gchar *name;
+    RateBucket  *bucket;
+
+    spec = lc_api_key_get_rate_limit(ak);
+    if (spec == NULL)
+        return TRUE;     /* no limit configured */
+
+    name = lc_api_key_get_name(ak);
+    bucket = (RateBucket *)g_hash_table_lookup(self->rate_buckets, name);
+
+    if (bucket == NULL) {
+        guint limit, window;
+
+        if (!parse_rate_limit(spec, &limit, &window))
+            return TRUE;     /* unparseable = no limit */
+
+        bucket = rate_bucket_new(limit, window);
+        g_hash_table_insert(self->rate_buckets, g_strdup(name), bucket);
+    }
+
+    return rate_bucket_check(bucket);
+}
+
+/* ------------------------------------------------------------------ */
+/* Audit logging                                                       */
+/* ------------------------------------------------------------------ */
+
+static void
+audit_api_request(LcApiServer       *self,
+                  const gchar       *key_name,
+                  const gchar       *path,
+                  const gchar       *method,
+                  guint              status_code,
+                  const gchar       *request_id)
+{
+    g_autofree gchar *detail = NULL;
+
+    if (self->audit_log == NULL)
+        return;
+
+    detail = g_strdup_printf(
+        "%s %s -> %u (key=%s, rid=%s)",
+        method, path, status_code,
+        key_name ? key_name : "none",
+        request_id ? request_id : "none");
+
+    lc_audit_log_record(self->audit_log,
+                        "api_request",
+                        NULL,       /* channel */
+                        NULL,       /* room */
+                        key_name,   /* sender (use key name) */
+                        NULL,       /* session_key */
+                        detail);
+}
+
+/* ------------------------------------------------------------------ */
+/* Metrics helpers                                                     */
+/* ------------------------------------------------------------------ */
+
+static void
+increment_endpoint_count(LcApiServer *self, const gchar *path)
+{
+    gpointer existing;
+    guint64  count;
+
+    self->total_requests++;
+
+    existing = g_hash_table_lookup(self->endpoint_counts, path);
+    count = existing ? GPOINTER_TO_SIZE(existing) : 0;
+    count++;
+    g_hash_table_insert(self->endpoint_counts,
+                        g_strdup(path),
+                        GSIZE_TO_POINTER((gsize)count));
+}
+
+/* ------------------------------------------------------------------ */
+/* Alias resolution                                                    */
+/* ------------------------------------------------------------------ */
+
+static const LcApiAlias *
+resolve_alias(LcApiServer *self, const gchar *name)
+{
+    if (name == NULL || self->aliases == NULL)
+        return NULL;
+    return (const LcApiAlias *)g_hash_table_lookup(self->aliases, name);
+}
+
+/* ------------------------------------------------------------------ */
+/* SSE helpers                                                         */
+/* ------------------------------------------------------------------ */
+
+static void
+on_sse_client_finished(SoupServerMessage *msg, gpointer user_data)
+{
+    LcApiServer *self = LC_API_SERVER(user_data);
+
+    g_ptr_array_remove(self->sse_clients, msg);
+}
+
+static void
+broadcast_sse_event(LcApiServer *self,
+                    const gchar *event_type,
+                    const gchar *json_data)
+{
+    guint i;
+    g_autofree gchar *payload = NULL;
+
+    if (self->sse_clients == NULL || self->sse_clients->len == 0)
+        return;
+
+    payload = g_strdup_printf("event: %s\ndata: %s\n\n",
+                              event_type, json_data);
+
+    for (i = 0; i < self->sse_clients->len; i++) {
+        SoupServerMessage *client;
+        SoupMessageBody   *body;
+
+        client = (SoupServerMessage *)g_ptr_array_index(
+            self->sse_clients, i);
+        body = soup_server_message_get_response_body(client);
+        soup_message_body_append(body, SOUP_MEMORY_COPY,
+                                 payload, strlen(payload));
+        soup_server_message_unpause(client);
+    }
+}
+
+/* Callback for channel-manager message-received signal → SSE broadcast */
+static void
+on_channel_message_for_sse(LcChannelManager  *manager,
+                           LcChannel         *channel,
+                           LcInboundMessage  *msg,
+                           gpointer           user_data)
+{
+    LcApiServer *self = LC_API_SERVER(user_data);
+    JsonBuilder *b;
+    JsonNode    *root;
+    g_autofree gchar *json_str = NULL;
+
+    (void)manager;
+
+    if (self->sse_clients == NULL || self->sse_clients->len == 0)
+        return;
+
+    b = json_builder_new();
+    json_builder_begin_object(b);
+
+    json_builder_set_member_name(b, "channel");
+    json_builder_add_string_value(b, lc_channel_get_id(channel));
+    json_builder_set_member_name(b, "sender");
+    json_builder_add_string_value(b,
+        lc_inbound_message_get_sender_id(msg));
+    json_builder_set_member_name(b, "room");
+    json_builder_add_string_value(b,
+        lc_inbound_message_get_room_id(msg));
+    json_builder_set_member_name(b, "body");
+    json_builder_add_string_value(b,
+        lc_inbound_message_get_body(msg));
+    json_builder_set_member_name(b, "timestamp");
+    json_builder_add_int_value(b,
+        lc_inbound_message_get_timestamp(msg));
+
+    json_builder_end_object(b);
+    root = json_builder_get_root(b);
+    json_str = json_node_to_string(root);
+    json_node_unref(root);
+    g_object_unref(b);
+
+    broadcast_sse_event(self, "message", json_str);
+}
+
+/* ------------------------------------------------------------------ */
+/* Scheduled send callback                                             */
+/* ------------------------------------------------------------------ */
+
+static gboolean
+on_scheduled_send_fire(gpointer user_data)
+{
+    ScheduledSend *ss = (ScheduledSend *)user_data;
+    LcChannel     *ch;
+
+    if (ss->self->channel_manager != NULL) {
+        ch = lc_channel_manager_get_channel(
+            ss->self->channel_manager, ss->channel_id);
+        if (ch != NULL) {
+            LcOutboundMessage *out;
+
+            out = lc_outbound_message_new(
+                ss->channel_id, ss->room_id, NULL,
+                ss->body, NULL, ss->thread_id);
+            lc_channel_send_message_async(ch, out, NULL, NULL, NULL);
+            lc_outbound_message_free(out);
+        }
+    }
+
+    g_hash_table_remove(ss->self->scheduled_sends,
+                        GUINT_TO_POINTER(ss->source_id));
+    return G_SOURCE_REMOVE;
+}
+
+/* ------------------------------------------------------------------ */
+/* Endpoint handlers: health / ready (no auth)                         */
+/* ------------------------------------------------------------------ */
+
+static void
+handle_health(SoupServer        *server,
+              SoupServerMessage *msg,
+              const char        *path,
+              GHashTable        *query,
+              gpointer           user_data)
+{
+    (void)server; (void)path; (void)query; (void)user_data;
+    send_json_ok(msg, "ok");
+}
+
+static void
+handle_ready(SoupServer        *server,
+             SoupServerMessage *msg,
+             const char        *path,
+             GHashTable        *query,
+             gpointer           user_data)
+{
+    LcApiServer *self = LC_API_SERVER(user_data);
+    JsonBuilder *b;
+    JsonNode    *root;
+    g_autofree gchar *json_str = NULL;
+    gboolean ready = TRUE;
+
+    (void)server; (void)path; (void)query;
+
+    if (self->channel_manager != NULL) {
+        GList *clist, *it;
+
+        clist = lc_channel_manager_list_channels(self->channel_manager);
+        for (it = clist; it != NULL; it = it->next) {
+            if (!lc_channel_is_connected(LC_CHANNEL(it->data))) {
+                ready = FALSE;
+                break;
+            }
+        }
+        g_list_free(clist);
+    }
+
+    b = json_builder_new();
+    json_builder_begin_object(b);
+    json_builder_set_member_name(b, "ready");
+    json_builder_add_boolean_value(b, ready);
+    json_builder_end_object(b);
+
+    root = json_builder_get_root(b);
+    json_str = json_node_to_string(root);
+    json_node_unref(root);
+    g_object_unref(b);
+
+    send_json_response(msg, ready ? 200 : 503, json_str);
+}
+
+/* ------------------------------------------------------------------ */
+/* Endpoint handlers: status / stats                                   */
+/* ------------------------------------------------------------------ */
+
+static void
+handle_status(LcApiServer *self, SoupServerMessage *msg)
+{
+    JsonBuilder *b;
+    JsonNode    *root;
+    g_autofree gchar *json_str = NULL;
+    gint64 now, uptime;
+    guint ch_total = 0, ch_connected = 0, sessions = 0;
+    guint inflight = 0;
+
+    now = g_get_real_time() / G_USEC_PER_SEC;
+    uptime = now - self->start_time;
+
+    if (self->channel_manager != NULL) {
+        GList *cl, *it;
+        cl = lc_channel_manager_list_channels(self->channel_manager);
+        for (it = cl; it != NULL; it = it->next) {
+            ch_total++;
+            if (lc_channel_is_connected(LC_CHANNEL(it->data)))
+                ch_connected++;
+        }
+        g_list_free(cl);
+    }
+
+    if (self->session_manager != NULL)
+        sessions = lc_session_manager_get_count(self->session_manager);
+
+    if (self->message_tracker != NULL)
+        inflight = lc_message_tracker_get_count(self->message_tracker);
+
+    b = json_builder_new();
+    json_builder_begin_object(b);
+
+    json_builder_set_member_name(b, "uptime_seconds");
+    json_builder_add_int_value(b, uptime);
+    json_builder_set_member_name(b, "version");
+    json_builder_add_string_value(b, LC_GIT_SHA);
+    json_builder_set_member_name(b, "sessions");
+    json_builder_add_int_value(b, (gint64)sessions);
+    json_builder_set_member_name(b, "channels_connected");
+    json_builder_add_int_value(b, (gint64)ch_connected);
+    json_builder_set_member_name(b, "channels_total");
+    json_builder_add_int_value(b, (gint64)ch_total);
+    json_builder_set_member_name(b, "messages_inflight");
+    json_builder_add_int_value(b, (gint64)inflight);
+
+    json_builder_end_object(b);
+
+    root = json_builder_get_root(b);
+    json_str = json_node_to_string(root);
+    json_node_unref(root);
+    g_object_unref(b);
+
+    send_json_response(msg, 200, json_str);
+}
+
+static void
+handle_stats(LcApiServer *self, SoupServerMessage *msg)
+{
+    JsonBuilder *b;
+    JsonNode    *root;
+    g_autofree gchar *json_str = NULL;
+    gint64  now, uptime;
+    guint   sess_idle = 0, sess_proc = 0, sess_err = 0;
+    guint   ch_total = 0, ch_connected = 0;
+    guint   cron_count = 0, cmd_count = 0, plugin_count = 0;
+    const gchar *db_provider = "sqlite";
+
+    now = g_get_real_time() / G_USEC_PER_SEC;
+    uptime = now - self->start_time;
+
+    if (self->session_manager != NULL) {
+        GList *slist, *it;
+        slist = lc_session_manager_list_sessions(self->session_manager);
+        for (it = slist; it != NULL; it = it->next) {
+            LcSessionState st = lc_session_get_state(LC_SESSION(it->data));
+            if (st == LC_SESSION_STATE_IDLE)         sess_idle++;
+            else if (st == LC_SESSION_STATE_PROCESSING) sess_proc++;
+            else if (st == LC_SESSION_STATE_ERROR)      sess_err++;
+        }
+        g_list_free(slist);
+    }
+
+    if (self->channel_manager != NULL) {
+        GList *cl, *it;
+        cl = lc_channel_manager_list_channels(self->channel_manager);
+        for (it = cl; it != NULL; it = it->next) {
+            ch_total++;
+            if (lc_channel_is_connected(LC_CHANNEL(it->data)))
+                ch_connected++;
+        }
+        g_list_free(cl);
+    }
+
+    if (self->config != NULL) {
+        GPtrArray *cj = lc_config_get_cron_jobs(self->config);
+        GPtrArray *cd = lc_config_get_commands(self->config);
+        const gchar *dbp = lc_config_get_database_provider(self->config);
+
+        if (cj != NULL) cron_count = cj->len;
+        if (cd != NULL) cmd_count  = cd->len;
+        if (dbp != NULL) db_provider = dbp;
+    }
+
+    b = json_builder_new();
+    json_builder_begin_object(b);
+
+    json_builder_set_member_name(b, "uptime_seconds");
+    json_builder_add_int_value(b, uptime);
+
+    json_builder_set_member_name(b, "sessions");
+    json_builder_begin_object(b);
+    json_builder_set_member_name(b, "idle");
+    json_builder_add_int_value(b, (gint64)sess_idle);
+    json_builder_set_member_name(b, "processing");
+    json_builder_add_int_value(b, (gint64)sess_proc);
+    json_builder_set_member_name(b, "error");
+    json_builder_add_int_value(b, (gint64)sess_err);
+    json_builder_set_member_name(b, "total");
+    json_builder_add_int_value(b, (gint64)(sess_idle + sess_proc + sess_err));
+    json_builder_end_object(b);
+
+    json_builder_set_member_name(b, "channels");
+    json_builder_begin_object(b);
+    json_builder_set_member_name(b, "connected");
+    json_builder_add_int_value(b, (gint64)ch_connected);
+    json_builder_set_member_name(b, "total");
+    json_builder_add_int_value(b, (gint64)ch_total);
+    json_builder_end_object(b);
+
+    json_builder_set_member_name(b, "cron_jobs");
+    json_builder_add_int_value(b, (gint64)cron_count);
+    json_builder_set_member_name(b, "commands");
+    json_builder_add_int_value(b, (gint64)cmd_count);
+    json_builder_set_member_name(b, "plugins");
+    json_builder_add_int_value(b, (gint64)plugin_count);
+    json_builder_set_member_name(b, "database_provider");
+    json_builder_add_string_value(b, db_provider);
+    json_builder_set_member_name(b, "messages_inflight");
+    json_builder_add_int_value(b, (gint64)(
+        self->message_tracker ?
+            lc_message_tracker_get_count(self->message_tracker) : 0));
+
+    json_builder_end_object(b);
+
+    root = json_builder_get_root(b);
+    json_str = json_node_to_string(root);
+    json_node_unref(root);
+    g_object_unref(b);
+
+    send_json_response(msg, 200, json_str);
+}
+
+/* ------------------------------------------------------------------ */
+/* Endpoint handlers: channels                                         */
+/* ------------------------------------------------------------------ */
+
+static void
+handle_channels(LcApiServer *self, SoupServerMessage *msg)
+{
+    JsonBuilder *b;
+    JsonNode    *root;
+    g_autofree gchar *json_str = NULL;
+
+    b = json_builder_new();
+    json_builder_begin_array(b);
+
+    if (self->channel_manager != NULL) {
+        GList *cl, *it;
+        cl = lc_channel_manager_list_channels(self->channel_manager);
+        for (it = cl; it != NULL; it = it->next) {
+            LcChannel *ch = LC_CHANNEL(it->data);
+
+            json_builder_begin_object(b);
+            json_builder_set_member_name(b, "id");
+            json_builder_add_string_value(b, lc_channel_get_id(ch));
+            json_builder_set_member_name(b, "display_name");
+            json_builder_add_string_value(b,
+                lc_channel_get_display_name(ch));
+            json_builder_set_member_name(b, "connected");
+            json_builder_add_boolean_value(b,
+                lc_channel_is_connected(ch));
+
+            if (LC_IS_HEALTH_MONITOR(ch)) {
+                LcHealthStatus hs;
+
+                hs = lc_health_monitor_get_status(
+                    LC_HEALTH_MONITOR(ch));
+                json_builder_set_member_name(b, "health_status");
+                json_builder_add_int_value(b, (gint64)hs);
+                json_builder_set_member_name(b, "health_message");
+                json_builder_add_string_value(b,
+                    lc_health_monitor_get_status_message(
+                        LC_HEALTH_MONITOR(ch)));
+            }
+
+            json_builder_end_object(b);
+        }
+        g_list_free(cl);
+    }
+
+    json_builder_end_array(b);
+    root = json_builder_get_root(b);
+    json_str = json_node_to_string(root);
+    json_node_unref(root);
+    g_object_unref(b);
+
+    send_json_response(msg, 200, json_str);
+}
+
+/* ------------------------------------------------------------------ */
+/* Endpoint handlers: sessions                                         */
+/* ------------------------------------------------------------------ */
+
+static void
+handle_sessions_list(LcApiServer *self, SoupServerMessage *msg)
+{
+    JsonBuilder *b;
+    JsonNode    *root;
+    g_autofree gchar *json_str = NULL;
+
+    b = json_builder_new();
+    json_builder_begin_array(b);
+
+    if (self->session_manager != NULL) {
+        GList *slist, *it;
+        slist = lc_session_manager_list_sessions(self->session_manager);
+        for (it = slist; it != NULL; it = it->next) {
+            LcSession *s = LC_SESSION(it->data);
+
+            json_builder_begin_object(b);
+            json_builder_set_member_name(b, "key");
+            json_builder_add_string_value(b,
+                lc_session_get_session_key(s));
+            json_builder_set_member_name(b, "state");
+            json_builder_add_int_value(b,
+                (gint64)lc_session_get_state(s));
+            json_builder_set_member_name(b, "model");
+            json_builder_add_string_value(b,
+                lc_session_get_model(s));
+            json_builder_set_member_name(b, "queue_length");
+            json_builder_add_int_value(b,
+                (gint64)lc_session_get_queue_length(s));
+            json_builder_set_member_name(b, "last_activity");
+            json_builder_add_int_value(b,
+                lc_session_get_last_activity(s));
+            json_builder_set_member_name(b, "sender");
+            json_builder_add_string_value(b,
+                lc_session_get_sender(s));
+            json_builder_set_member_name(b, "channel");
+            json_builder_add_string_value(b,
+                lc_session_get_channel(s));
+            json_builder_set_member_name(b, "room");
+            json_builder_add_string_value(b,
+                lc_session_get_room(s));
+            json_builder_end_object(b);
+        }
+        g_list_free(slist);
+    }
+
+    json_builder_end_array(b);
+    root = json_builder_get_root(b);
+    json_str = json_node_to_string(root);
+    json_node_unref(root);
+    g_object_unref(b);
+
+    send_json_response(msg, 200, json_str);
+}
+
+static void
+handle_sessions_get(LcApiServer *self, SoupServerMessage *msg,
+                    const gchar *session_key)
+{
+    LcSession   *s;
+    JsonBuilder *b;
+    JsonNode    *root;
+    g_autofree gchar *json_str = NULL;
+
+    if (self->session_manager == NULL) {
+        send_json_error(msg, 404, "Session manager not available");
+        return;
+    }
+
+    s = lc_session_manager_get(self->session_manager, session_key);
+    if (s == NULL) {
+        send_json_error(msg, 404, "Session not found");
+        return;
+    }
+
+    b = json_builder_new();
+    json_builder_begin_object(b);
+
+    json_builder_set_member_name(b, "key");
+    json_builder_add_string_value(b, lc_session_get_session_key(s));
+    json_builder_set_member_name(b, "state");
+    json_builder_add_int_value(b, (gint64)lc_session_get_state(s));
+    json_builder_set_member_name(b, "model");
+    json_builder_add_string_value(b, lc_session_get_model(s));
+    json_builder_set_member_name(b, "queue_length");
+    json_builder_add_int_value(b,
+        (gint64)lc_session_get_queue_length(s));
+    json_builder_set_member_name(b, "last_activity");
+    json_builder_add_int_value(b, lc_session_get_last_activity(s));
+    json_builder_set_member_name(b, "sender");
+    json_builder_add_string_value(b, lc_session_get_sender(s));
+    json_builder_set_member_name(b, "channel");
+    json_builder_add_string_value(b, lc_session_get_channel(s));
+    json_builder_set_member_name(b, "room");
+    json_builder_add_string_value(b, lc_session_get_room(s));
+    json_builder_set_member_name(b, "ai_session_id");
+    json_builder_add_string_value(b,
+        lc_session_get_ai_session_id(s));
+
+    json_builder_end_object(b);
+    root = json_builder_get_root(b);
+    json_str = json_node_to_string(root);
+    json_node_unref(root);
+    g_object_unref(b);
+
+    send_json_response(msg, 200, json_str);
+}
+
+static void
+handle_sessions_delete_history(LcApiServer *self,
+                               SoupServerMessage *msg,
+                               const gchar *session_key)
+{
+    if (self->session_manager == NULL) {
+        send_json_error(msg, 404, "Session manager not available");
+        return;
+    }
+
+    lc_session_manager_archive_session(self->session_manager,
+                                       session_key);
+    send_json_ok(msg, "archived");
+}
+
+/* ------------------------------------------------------------------ */
+/* Endpoint handlers: messages                                         */
+/* ------------------------------------------------------------------ */
+
+static void
+handle_messages(LcApiServer *self, SoupServerMessage *msg)
+{
+    JsonBuilder *b;
+    JsonNode    *root;
+    g_autofree gchar *json_str = NULL;
+
+    b = json_builder_new();
+    json_builder_begin_array(b);
+
+    if (self->message_tracker != NULL) {
+        GList *mlist, *it;
+        mlist = lc_message_tracker_list(self->message_tracker);
+        for (it = mlist; it != NULL; it = it->next) {
+            LcTrackedMessage *tm = (LcTrackedMessage *)it->data;
+
+            json_builder_begin_object(b);
+            json_builder_set_member_name(b, "id");
+            json_builder_add_string_value(b,
+                lc_tracked_message_get_id(tm));
+            json_builder_set_member_name(b, "session_key");
+            json_builder_add_string_value(b,
+                lc_tracked_message_get_session_key(tm));
+            json_builder_set_member_name(b, "channel");
+            json_builder_add_string_value(b,
+                lc_tracked_message_get_channel(tm));
+            json_builder_set_member_name(b, "room");
+            json_builder_add_string_value(b,
+                lc_tracked_message_get_room(tm));
+            json_builder_set_member_name(b, "sender");
+            json_builder_add_string_value(b,
+                lc_tracked_message_get_sender(tm));
+            json_builder_set_member_name(b, "body_preview");
+            json_builder_add_string_value(b,
+                lc_tracked_message_get_body_preview(tm));
+            json_builder_set_member_name(b, "received_at");
+            json_builder_add_int_value(b,
+                lc_tracked_message_get_received_at(tm));
+            json_builder_end_object(b);
+        }
+        g_list_free(mlist);
+    }
+
+    json_builder_end_array(b);
+    root = json_builder_get_root(b);
+    json_str = json_node_to_string(root);
+    json_node_unref(root);
+    g_object_unref(b);
+
+    send_json_response(msg, 200, json_str);
+}
+
+/* ------------------------------------------------------------------ */
+/* Endpoint handlers: cron                                             */
+/* ------------------------------------------------------------------ */
+
+static void
+handle_cron_list(LcApiServer *self, SoupServerMessage *msg)
+{
+    JsonBuilder *b;
+    JsonNode    *root;
+    g_autofree gchar *json_str = NULL;
+
+    b = json_builder_new();
+    json_builder_begin_array(b);
+
+    if (self->config != NULL) {
+        GPtrArray *jobs = lc_config_get_cron_jobs(self->config);
+        if (jobs != NULL) {
+            guint i;
+            for (i = 0; i < jobs->len; i++) {
+                const LcCronJob *j;
+
+                j = (const LcCronJob *)g_ptr_array_index(jobs, i);
+
+                json_builder_begin_object(b);
+                json_builder_set_member_name(b, "name");
+                json_builder_add_string_value(b,
+                    lc_cron_job_get_name(j));
+                json_builder_set_member_name(b, "enabled");
+                json_builder_add_boolean_value(b,
+                    lc_cron_job_get_enabled(j));
+                json_builder_set_member_name(b, "interval_seconds");
+                json_builder_add_int_value(b,
+                    (gint64)lc_cron_job_get_interval_seconds(j));
+
+                if (lc_cron_job_get_schedule(j) != NULL) {
+                    json_builder_set_member_name(b, "schedule");
+                    json_builder_add_string_value(b,
+                        lc_cron_job_get_schedule(j));
+                }
+
+                json_builder_set_member_name(b, "payload_kind");
+                json_builder_add_int_value(b,
+                    (gint64)lc_cron_job_get_payload_kind(j));
+                json_builder_end_object(b);
+            }
+        }
+    }
+
+    json_builder_end_array(b);
+    root = json_builder_get_root(b);
+    json_str = json_node_to_string(root);
+    json_node_unref(root);
+    g_object_unref(b);
+
+    send_json_response(msg, 200, json_str);
+}
+
+static void
+handle_cron_run(LcApiServer *self, SoupServerMessage *msg,
+                const gchar *job_name)
+{
+    GList *jobs;
+    GList *it;
+    gboolean found = FALSE;
+
+    if (self->cron_scheduler == NULL) {
+        send_json_error(msg, 404, "Cron scheduler not available");
+        return;
+    }
+
+    jobs = lc_cron_scheduler_list_jobs(self->cron_scheduler);
+    for (it = jobs; it != NULL; it = it->next) {
+        LcCronJob *j = (LcCronJob *)it->data;
+
+        if (g_str_equal(lc_cron_job_get_name(j), job_name)) {
+            /* Re-emit the job-triggered signal to fire it */
+            g_signal_emit_by_name(self->cron_scheduler,
+                                  "job-triggered", j);
+            found = TRUE;
+            break;
+        }
+    }
+    g_list_free(jobs);
+
+    if (found)
+        send_json_ok(msg, "triggered");
+    else
+        send_json_error(msg, 404, "Cron job not found");
+}
+
+/* ------------------------------------------------------------------ */
+/* Endpoint handlers: aliases                                          */
+/* ------------------------------------------------------------------ */
+
+static void
+handle_aliases_list(LcApiServer *self, SoupServerMessage *msg)
+{
+    JsonBuilder *b;
+    JsonNode    *root;
+    g_autofree gchar *json_str = NULL;
+    GHashTableIter iter;
+    gpointer key, value;
+
+    b = json_builder_new();
+    json_builder_begin_array(b);
+
+    if (self->aliases != NULL) {
+        g_hash_table_iter_init(&iter, self->aliases);
+        while (g_hash_table_iter_next(&iter, &key, &value)) {
+            const LcApiAlias *a = (const LcApiAlias *)value;
+
+            json_builder_begin_object(b);
+            json_builder_set_member_name(b, "name");
+            json_builder_add_string_value(b, lc_api_alias_get_name(a));
+            json_builder_set_member_name(b, "channel");
+            json_builder_add_string_value(b,
+                lc_api_alias_get_channel(a));
+
+            if (lc_api_alias_get_room(a) != NULL) {
+                json_builder_set_member_name(b, "room");
+                json_builder_add_string_value(b,
+                    lc_api_alias_get_room(a));
+            }
+
+            json_builder_end_object(b);
+        }
+    }
+
+    json_builder_end_array(b);
+    root = json_builder_get_root(b);
+    json_str = json_node_to_string(root);
+    json_node_unref(root);
+    g_object_unref(b);
+
+    send_json_response(msg, 200, json_str);
+}
+
+static void
+handle_aliases_get(LcApiServer *self, SoupServerMessage *msg,
+                   const gchar *name)
+{
+    const LcApiAlias *a;
+    JsonBuilder *b;
+    JsonNode    *root;
+    g_autofree gchar *json_str = NULL;
+
+    a = resolve_alias(self, name);
+    if (a == NULL) {
+        send_json_error(msg, 404, "Alias not found");
+        return;
+    }
+
+    b = json_builder_new();
+    json_builder_begin_object(b);
+    json_builder_set_member_name(b, "name");
+    json_builder_add_string_value(b, lc_api_alias_get_name(a));
+    json_builder_set_member_name(b, "channel");
+    json_builder_add_string_value(b, lc_api_alias_get_channel(a));
+    if (lc_api_alias_get_room(a) != NULL) {
+        json_builder_set_member_name(b, "room");
+        json_builder_add_string_value(b, lc_api_alias_get_room(a));
+    }
+    json_builder_end_object(b);
+
+    root = json_builder_get_root(b);
+    json_str = json_node_to_string(root);
+    json_node_unref(root);
+    g_object_unref(b);
+
+    send_json_response(msg, 200, json_str);
+}
+
+static void
+handle_aliases_create(LcApiServer *self, SoupServerMessage *msg)
+{
+    g_autoptr(JsonParser) parser = NULL;
+    JsonObject *obj;
+    const gchar *name, *channel, *room;
+    LcApiAlias *alias;
+
+    parser = parse_request_body(msg);
+    if (parser == NULL) {
+        send_json_error(msg, 400, "Invalid JSON body");
+        return;
+    }
+
+    obj = json_node_get_object(json_parser_get_root(parser));
+    name    = json_object_get_string_member_with_default(obj, "name", NULL);
+    channel = json_object_get_string_member_with_default(obj, "channel", NULL);
+    room    = json_object_get_string_member_with_default(obj, "room", NULL);
+
+    if (name == NULL || channel == NULL) {
+        send_json_error(msg, 400, "Missing required fields: name, channel");
+        return;
+    }
+
+    if (g_hash_table_contains(self->aliases, name)) {
+        send_json_error(msg, 409, "Alias already exists");
+        return;
+    }
+
+    alias = lc_api_alias_new(name, channel, room);
+    g_hash_table_insert(self->aliases, g_strdup(name), alias);
+
+    send_json_ok(msg, "created");
+}
+
+static void
+handle_aliases_update(LcApiServer *self, SoupServerMessage *msg,
+                      const gchar *name)
+{
+    g_autoptr(JsonParser) parser = NULL;
+    JsonObject *obj;
+    const gchar *channel, *room;
+    LcApiAlias *alias;
+
+    if (!g_hash_table_contains(self->aliases, name)) {
+        send_json_error(msg, 404, "Alias not found");
+        return;
+    }
+
+    parser = parse_request_body(msg);
+    if (parser == NULL) {
+        send_json_error(msg, 400, "Invalid JSON body");
+        return;
+    }
+
+    obj = json_node_get_object(json_parser_get_root(parser));
+    channel = json_object_get_string_member_with_default(obj, "channel", NULL);
+    room    = json_object_get_string_member_with_default(obj, "room", NULL);
+
+    if (channel == NULL) {
+        send_json_error(msg, 400, "Missing required field: channel");
+        return;
+    }
+
+    alias = lc_api_alias_new(name, channel, room);
+    g_hash_table_replace(self->aliases, g_strdup(name), alias);
+
+    send_json_ok(msg, "updated");
+}
+
+static void
+handle_aliases_delete(LcApiServer *self, SoupServerMessage *msg,
+                      const gchar *name)
+{
+    if (!g_hash_table_remove(self->aliases, name))
+        send_json_error(msg, 404, "Alias not found");
+    else
+        send_json_ok(msg, "deleted");
+}
+
+/* ------------------------------------------------------------------ */
+/* Endpoint handlers: send / broadcast                                 */
+/* ------------------------------------------------------------------ */
+
+static void
+handle_send(LcApiServer *self, SoupServerMessage *msg)
+{
+    g_autoptr(JsonParser) parser = NULL;
+    JsonObject *obj;
+    const gchar *alias_name, *channel_id, *room_id, *body;
+    const gchar *thread_id, *send_at_str;
+    LcChannel   *ch;
+
+    parser = parse_request_body(msg);
+    if (parser == NULL) {
+        send_json_error(msg, 400, "Invalid JSON body");
+        return;
+    }
+
+    obj = json_node_get_object(json_parser_get_root(parser));
+    alias_name = json_object_get_string_member_with_default(
+        obj, "alias", NULL);
+    channel_id = json_object_get_string_member_with_default(
+        obj, "channel", NULL);
+    room_id    = json_object_get_string_member_with_default(
+        obj, "room", NULL);
+    body       = json_object_get_string_member_with_default(
+        obj, "message", NULL);
+    thread_id  = json_object_get_string_member_with_default(
+        obj, "thread", NULL);
+    send_at_str = json_object_get_string_member_with_default(
+        obj, "send_at", NULL);
+
+    if (body == NULL) {
+        send_json_error(msg, 400, "Missing required field: message");
+        return;
+    }
+
+    /* Resolve alias to channel+room */
+    if (alias_name != NULL) {
+        const LcApiAlias *a = resolve_alias(self, alias_name);
+        if (a == NULL) {
+            send_json_error(msg, 404, "Alias not found");
+            return;
+        }
+        channel_id = lc_api_alias_get_channel(a);
+        room_id    = lc_api_alias_get_room(a);
+    }
+
+    if (channel_id == NULL) {
+        send_json_error(msg, 400,
+            "Must specify alias or channel");
+        return;
+    }
+
+    if (self->channel_manager == NULL) {
+        send_json_error(msg, 503, "Channel manager not available");
+        return;
+    }
+
+    ch = lc_channel_manager_get_channel(
+        self->channel_manager, channel_id);
+    if (ch == NULL) {
+        send_json_error(msg, 404, "Channel not found");
+        return;
+    }
+
+    /* Scheduled send? */
+    if (send_at_str != NULL) {
+        g_autoptr(GDateTime) send_at = NULL;
+        g_autoptr(GDateTime) now_dt  = NULL;
+        GTimeSpan delta;
+        ScheduledSend *ss;
+
+        send_at = g_date_time_new_from_iso8601(send_at_str, NULL);
+        if (send_at == NULL) {
+            send_json_error(msg, 400,
+                "Invalid send_at format (use ISO 8601)");
+            return;
+        }
+
+        now_dt = g_date_time_new_now_utc();
+        delta  = g_date_time_difference(send_at, now_dt);
+
+        if (delta <= 0) {
+            send_json_error(msg, 400, "send_at must be in the future");
+            return;
+        }
+
+        ss = g_slice_new0(ScheduledSend);
+        ss->self       = self;
+        ss->channel_id = g_strdup(channel_id);
+        ss->room_id    = g_strdup(room_id);
+        ss->body       = g_strdup(body);
+        ss->thread_id  = g_strdup(thread_id);
+        ss->source_id  = g_timeout_add_seconds(
+            (guint)(delta / G_USEC_PER_SEC),
+            on_scheduled_send_fire, ss);
+
+        g_hash_table_insert(self->scheduled_sends,
+                            GUINT_TO_POINTER(ss->source_id), ss);
+
+        send_json_ok(msg, "scheduled");
+        return;
+    }
+
+    /* Immediate send */
+    {
+        LcOutboundMessage *out;
+
+        out = lc_outbound_message_new(
+            channel_id, room_id, NULL, body, NULL, thread_id);
+        lc_channel_send_message_async(ch, out, NULL, NULL, NULL);
+        lc_outbound_message_free(out);
+    }
+
+    send_json_ok(msg, "sent");
+}
+
+static void
+handle_broadcast(LcApiServer *self, SoupServerMessage *msg)
+{
+    g_autoptr(JsonParser) parser = NULL;
+    JsonObject *obj;
+    JsonArray  *aliases_arr;
+    const gchar *body;
+    guint i, sent = 0;
+
+    parser = parse_request_body(msg);
+    if (parser == NULL) {
+        send_json_error(msg, 400, "Invalid JSON body");
+        return;
+    }
+
+    obj = json_node_get_object(json_parser_get_root(parser));
+    body = json_object_get_string_member_with_default(
+        obj, "message", NULL);
+
+    if (body == NULL) {
+        send_json_error(msg, 400, "Missing required field: message");
+        return;
+    }
+
+    if (!json_object_has_member(obj, "aliases")) {
+        send_json_error(msg, 400, "Missing required field: aliases");
+        return;
+    }
+
+    aliases_arr = json_object_get_array_member(obj, "aliases");
+    if (aliases_arr == NULL || json_array_get_length(aliases_arr) == 0) {
+        send_json_error(msg, 400, "aliases must be a non-empty array");
+        return;
+    }
+
+    for (i = 0; i < json_array_get_length(aliases_arr); i++) {
+        const gchar      *aname;
+        const LcApiAlias *a;
+        LcChannel        *ch;
+
+        aname = json_array_get_string_element(aliases_arr, i);
+        if (aname == NULL)
+            continue;
+
+        a = resolve_alias(self, aname);
+        if (a == NULL)
+            continue;
+
+        if (self->channel_manager == NULL)
+            continue;
+
+        ch = lc_channel_manager_get_channel(
+            self->channel_manager, lc_api_alias_get_channel(a));
+        if (ch != NULL) {
+            LcOutboundMessage *out;
+
+            out = lc_outbound_message_new(
+                lc_api_alias_get_channel(a),
+                lc_api_alias_get_room(a),
+                NULL, body, NULL, NULL);
+            lc_channel_send_message_async(ch, out, NULL, NULL, NULL);
+            lc_outbound_message_free(out);
+            sent++;
+        }
+    }
+
+    {
+        JsonBuilder *b;
+        JsonNode    *root;
+        g_autofree gchar *json_str = NULL;
+
+        b = json_builder_new();
+        json_builder_begin_object(b);
+        json_builder_set_member_name(b, "status");
+        json_builder_add_string_value(b, "sent");
+        json_builder_set_member_name(b, "count");
+        json_builder_add_int_value(b, (gint64)sent);
+        json_builder_end_object(b);
+
+        root = json_builder_get_root(b);
+        json_str = json_node_to_string(root);
+        json_node_unref(root);
+        g_object_unref(b);
+
+        send_json_response(msg, 200, json_str);
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* Endpoint handlers: inject                                           */
+/* ------------------------------------------------------------------ */
+
+typedef struct {
+    LcApiServer       *self;       /* borrowed */
+    SoupServerMessage  *msg;       /* borrowed, paused */
+    gchar              *reply_channel;  /* owned, nullable */
+    gchar              *reply_room;     /* owned, nullable */
+} InjectFinishData;
+
+static void
+on_inject_finished(GObject      *source,
+                   GAsyncResult *result,
+                   gpointer      user_data)
+{
+    InjectFinishData *ifd = (InjectFinishData *)user_data;
+    LcSession        *session = LC_SESSION(source);
+    g_autoptr(GError) error = NULL;
+    LcOutboundMessage *response;
+
+    response = lc_session_process_message_finish(session, result, &error);
+
+    if (response != NULL) {
+        /* If reply routing is specified, send there */
+        if (ifd->reply_channel != NULL && ifd->self->channel_manager != NULL) {
+            LcChannel *ch;
+
+            ch = lc_channel_manager_get_channel(
+                ifd->self->channel_manager, ifd->reply_channel);
+            if (ch != NULL) {
+                LcOutboundMessage *routed;
+
+                routed = lc_outbound_message_new(
+                    ifd->reply_channel, ifd->reply_room, NULL,
+                    lc_outbound_message_get_body(response),
+                    NULL, NULL);
+                lc_channel_send_message_async(ch, routed,
+                                               NULL, NULL, NULL);
+                lc_outbound_message_free(routed);
+            }
+        }
+
+        /* Return the AI response in the HTTP response */
+        {
+            JsonBuilder *b;
+            JsonNode    *root;
+            g_autofree gchar *json_str = NULL;
+
+            b = json_builder_new();
+            json_builder_begin_object(b);
+            json_builder_set_member_name(b, "status");
+            json_builder_add_string_value(b, "completed");
+            json_builder_set_member_name(b, "response");
+            json_builder_add_string_value(b,
+                lc_outbound_message_get_body(response));
+            json_builder_end_object(b);
+
+            root = json_builder_get_root(b);
+            json_str = json_node_to_string(root);
+            json_node_unref(root);
+            g_object_unref(b);
+
+            send_json_response(ifd->msg, 200, json_str);
+        }
+
+        lc_outbound_message_free(response);
+    } else {
+        send_json_error(ifd->msg, 500,
+            error ? error->message : "AI processing failed");
+    }
+
+    soup_server_message_unpause(ifd->msg);
+
+    g_free(ifd->reply_channel);
+    g_free(ifd->reply_room);
+    g_slice_free(InjectFinishData, ifd);
+}
+
+static void
+handle_inject(LcApiServer *self, SoupServerMessage *msg,
+              const gchar *key_name)
+{
+    g_autoptr(JsonParser) parser = NULL;
+    JsonObject  *obj;
+    const gchar *alias_name, *channel_id, *room_id;
+    const gchar *body, *sender;
+    const gchar *reply_alias_name;
+    LcSession   *session;
+    LcInboundMessage *imsg;
+    g_autofree gchar *session_key = NULL;
+    g_autofree gchar *effective_sender = NULL;
+    InjectFinishData *ifd;
+
+    parser = parse_request_body(msg);
+    if (parser == NULL) {
+        send_json_error(msg, 400, "Invalid JSON body");
+        return;
+    }
+
+    obj = json_node_get_object(json_parser_get_root(parser));
+    alias_name = json_object_get_string_member_with_default(
+        obj, "alias", NULL);
+    channel_id = json_object_get_string_member_with_default(
+        obj, "channel", NULL);
+    room_id    = json_object_get_string_member_with_default(
+        obj, "room", NULL);
+    body       = json_object_get_string_member_with_default(
+        obj, "message", NULL);
+    sender     = json_object_get_string_member_with_default(
+        obj, "sender", NULL);
+    reply_alias_name = json_object_get_string_member_with_default(
+        obj, "reply_alias", NULL);
+
+    if (body == NULL) {
+        send_json_error(msg, 400, "Missing required field: message");
+        return;
+    }
+
+    /* Resolve alias */
+    if (alias_name != NULL) {
+        const LcApiAlias *a = resolve_alias(self, alias_name);
+        if (a == NULL) {
+            send_json_error(msg, 404, "Alias not found");
+            return;
+        }
+        channel_id = lc_api_alias_get_channel(a);
+        room_id    = lc_api_alias_get_room(a);
+    }
+
+    if (channel_id == NULL) {
+        send_json_error(msg, 400,
+            "Must specify alias or channel");
+        return;
+    }
+
+    if (self->session_manager == NULL) {
+        send_json_error(msg, 503, "Session manager not available");
+        return;
+    }
+
+    effective_sender = g_strdup_printf("api:%s",
+        sender ? sender : key_name);
+
+    /* Build session key using the channel+room pattern */
+    session_key = g_strdup_printf("%s:%s",
+        channel_id, room_id ? room_id : "");
+
+    session = lc_session_manager_get_or_create(
+        self->session_manager, session_key);
+    if (session == NULL) {
+        send_json_error(msg, 503, "Could not create session");
+        return;
+    }
+
+    imsg = lc_inbound_message_new(
+        channel_id, effective_sender, effective_sender,
+        room_id, NULL, body, g_get_real_time() / G_USEC_PER_SEC);
+
+    /* Pause the HTTP response — we'll resume in the callback */
+    soup_server_message_pause(msg);
+
+    ifd = g_slice_new0(InjectFinishData);
+    ifd->self = self;
+    ifd->msg  = msg;
+
+    /* Resolve reply routing */
+    if (reply_alias_name != NULL) {
+        const LcApiAlias *ra = resolve_alias(self, reply_alias_name);
+        if (ra != NULL) {
+            ifd->reply_channel = g_strdup(lc_api_alias_get_channel(ra));
+            ifd->reply_room    = g_strdup(lc_api_alias_get_room(ra));
+        }
+    }
+
+    lc_session_process_message_async(
+        session, imsg, NULL, on_inject_finished, ifd);
+    lc_inbound_message_free(imsg);
+}
+
+/* ------------------------------------------------------------------ */
+/* Endpoint handlers: metrics (Prometheus text format)                  */
+/* ------------------------------------------------------------------ */
+
+static void
+handle_metrics(LcApiServer *self, SoupServerMessage *msg)
+{
+    GString *out;
+    gint64   uptime;
+    guint    sessions = 0, inflight = 0;
+    guint    ch_connected = 0, ch_total = 0;
+    SoupMessageHeaders *hdrs;
+
+    uptime = (g_get_real_time() / G_USEC_PER_SEC) - self->start_time;
+
+    if (self->session_manager)
+        sessions = lc_session_manager_get_count(self->session_manager);
+    if (self->message_tracker)
+        inflight = lc_message_tracker_get_count(self->message_tracker);
+    if (self->channel_manager) {
+        GList *cl, *it;
+        cl = lc_channel_manager_list_channels(self->channel_manager);
+        for (it = cl; it != NULL; it = it->next) {
+            ch_total++;
+            if (lc_channel_is_connected(LC_CHANNEL(it->data)))
+                ch_connected++;
+        }
+        g_list_free(cl);
+    }
+
+    out = g_string_new(NULL);
+
+    g_string_append(out,
+        "# HELP libreclaw_uptime_seconds Process uptime in seconds\n"
+        "# TYPE libreclaw_uptime_seconds counter\n");
+    g_string_append_printf(out,
+        "libreclaw_uptime_seconds %"G_GINT64_FORMAT"\n", uptime);
+
+    g_string_append(out,
+        "# HELP libreclaw_sessions_active Number of active sessions\n"
+        "# TYPE libreclaw_sessions_active gauge\n");
+    g_string_append_printf(out,
+        "libreclaw_sessions_active %u\n", sessions);
+
+    g_string_append(out,
+        "# HELP libreclaw_messages_inflight In-flight messages\n"
+        "# TYPE libreclaw_messages_inflight gauge\n");
+    g_string_append_printf(out,
+        "libreclaw_messages_inflight %u\n", inflight);
+
+    g_string_append(out,
+        "# HELP libreclaw_channels_connected Connected channels\n"
+        "# TYPE libreclaw_channels_connected gauge\n");
+    g_string_append_printf(out,
+        "libreclaw_channels_connected %u\n", ch_connected);
+
+    g_string_append(out,
+        "# HELP libreclaw_channels_total Total registered channels\n"
+        "# TYPE libreclaw_channels_total gauge\n");
+    g_string_append_printf(out,
+        "libreclaw_channels_total %u\n", ch_total);
+
+    g_string_append(out,
+        "# HELP libreclaw_api_requests_total Total API requests\n"
+        "# TYPE libreclaw_api_requests_total counter\n");
+    g_string_append_printf(out,
+        "libreclaw_api_requests_total %"G_GUINT64_FORMAT"\n",
+        self->total_requests);
+
+    soup_server_message_set_status(msg, 200, NULL);
+    hdrs = soup_server_message_get_response_headers(msg);
+    soup_message_headers_replace(hdrs,
+        "Access-Control-Allow-Origin", "*");
+    soup_server_message_set_response(msg,
+        "text/plain; version=0.0.4; charset=utf-8",
+        SOUP_MEMORY_COPY,
+        out->str, out->len);
+    g_string_free(out, TRUE);
+}
+
+/* ------------------------------------------------------------------ */
+/* Endpoint handlers: config reload                                    */
+/* ------------------------------------------------------------------ */
+
+static void
+handle_reload(LcApiServer *self, SoupServerMessage *msg)
+{
+    GError *err = NULL;
+
+    if (self->config == NULL) {
+        send_json_error(msg, 503, "Config not available");
+        return;
+    }
+
+    if (!lc_config_reload(self->config, &err)) {
+        g_autofree gchar *emsg = g_strdup(err->message);
+        g_error_free(err);
+        send_json_error(msg, 500, emsg);
+        return;
+    }
+
+    send_json_ok(msg, "reloaded");
+}
+
+/* ------------------------------------------------------------------ */
+/* Endpoint handlers: typing                                           */
+/* ------------------------------------------------------------------ */
+
+static void
+handle_typing(LcApiServer *self, SoupServerMessage *msg,
+              const gchar *alias_name)
+{
+    const LcApiAlias *a;
+    LcChannel *ch;
+    g_autoptr(JsonParser) parser = NULL;
+    JsonObject *obj;
+    gboolean typing;
+
+    a = resolve_alias(self, alias_name);
+    if (a == NULL) {
+        send_json_error(msg, 404, "Alias not found");
+        return;
+    }
+
+    parser = parse_request_body(msg);
+    if (parser == NULL) {
+        send_json_error(msg, 400, "Invalid JSON body");
+        return;
+    }
+
+    obj = json_node_get_object(json_parser_get_root(parser));
+    typing = json_object_get_boolean_member_with_default(
+        obj, "typing", TRUE);
+
+    if (self->channel_manager == NULL) {
+        send_json_error(msg, 503, "Channel manager not available");
+        return;
+    }
+
+    ch = lc_channel_manager_get_channel(
+        self->channel_manager, lc_api_alias_get_channel(a));
+    if (ch == NULL) {
+        send_json_error(msg, 404, "Channel not found");
+        return;
+    }
+
+    lc_channel_set_typing(ch, lc_api_alias_get_room(a), typing);
+    send_json_ok(msg, typing ? "typing" : "stopped");
+}
+
+/* ------------------------------------------------------------------ */
+/* Endpoint handlers: SSE events stream                                */
+/* ------------------------------------------------------------------ */
+
+static void
+handle_events(LcApiServer *self, SoupServerMessage *msg)
+{
+    SoupMessageHeaders *hdrs;
+
+    soup_server_message_set_status(msg, 200, NULL);
+    hdrs = soup_server_message_get_response_headers(msg);
+    soup_message_headers_replace(hdrs, "Content-Type",
+        "text/event-stream");
+    soup_message_headers_replace(hdrs, "Cache-Control", "no-cache");
+    soup_message_headers_replace(hdrs, "Connection", "keep-alive");
+    soup_message_headers_replace(hdrs,
+        "Access-Control-Allow-Origin", "*");
+
+    /* Send initial heartbeat */
+    {
+        SoupMessageBody *body;
+        const gchar *hello = "event: connected\ndata: {}\n\n";
+
+        body = soup_server_message_get_response_body(msg);
+        soup_message_body_append(body, SOUP_MEMORY_COPY,
+                                 hello, strlen(hello));
+    }
+
+    /* Keep connection open; track for broadcast */
+    g_ptr_array_add(self->sse_clients, msg);
+    g_signal_connect(msg, "finished",
+                     G_CALLBACK(on_sse_client_finished), self);
+    soup_server_message_pause(msg);
+}
+
+/* ------------------------------------------------------------------ */
+/* Main API v1 dispatcher                                              */
+/* ------------------------------------------------------------------ */
+
+static void
+handle_api_v1(SoupServer        *server,
+              SoupServerMessage *msg,
+              const char        *path,
+              GHashTable        *query,
+              gpointer           user_data)
+{
+    LcApiServer    *self = LC_API_SERVER(user_data);
+    const gchar    *method;
+    const gchar    *sub;         /* path after "/api/v1/" */
+    const LcApiKey *ak;
+    g_autofree gchar *request_id = NULL;
+
+    (void)server;
+
+    method = soup_server_message_get_method(msg);
+    request_id = get_or_generate_request_id(msg);
+
+    /* Strip prefix */
+    if (g_str_has_prefix(path, "/api/v1/"))
+        sub = path + 8;
+    else
+        sub = path;
+
+    /* CORS preflight */
+    if (g_str_equal(method, "OPTIONS")) {
+        SoupMessageHeaders *hdrs;
+
+        soup_server_message_set_status(msg, 204, NULL);
+        hdrs = soup_server_message_get_response_headers(msg);
+        soup_message_headers_replace(hdrs,
+            "Access-Control-Allow-Origin", "*");
+        soup_message_headers_replace(hdrs,
+            "Access-Control-Allow-Methods",
+            "GET, POST, PUT, DELETE, OPTIONS");
+        soup_message_headers_replace(hdrs,
+            "Access-Control-Allow-Headers",
+            "Authorization, Content-Type, X-Request-Id");
+        set_response_request_id(msg, request_id);
+        return;
+    }
+
+    /* Authenticate */
+    ak = authenticate_request(self, msg, query);
+    if (ak == NULL) {
+        send_json_error(msg, 401, "Invalid or missing API key");
+        set_response_request_id(msg, request_id);
+        increment_endpoint_count(self, sub);
+        audit_api_request(self, NULL, sub, method, 401, request_id);
+        return;
+    }
+
+    /* IP allowlist */
+    if (!check_ip_allowlist(ak, msg)) {
+        send_json_error(msg, 403, "IP not in allowlist");
+        set_response_request_id(msg, request_id);
+        increment_endpoint_count(self, sub);
+        audit_api_request(self, lc_api_key_get_name(ak),
+                          sub, method, 403, request_id);
+        return;
+    }
+
+    /* Rate limit */
+    if (!check_rate_limit(self, ak)) {
+        send_json_error(msg, 429, "Rate limit exceeded");
+        set_response_request_id(msg, request_id);
+        increment_endpoint_count(self, sub);
+        audit_api_request(self, lc_api_key_get_name(ak),
+                          sub, method, 429, request_id);
+        return;
+    }
+
+    increment_endpoint_count(self, sub);
+
+    /* Route to handlers */
+
+    /* GET /api/v1/status */
+    if (g_str_equal(method, "GET") && g_str_equal(sub, "status")) {
+        if (!lc_api_key_has_scope(ak, "read")) {
+            send_json_error(msg, 403, "Scope 'read' required");
+            goto done;
+        }
+        handle_status(self, msg);
+        goto done;
+    }
+
+    /* GET /api/v1/stats */
+    if (g_str_equal(method, "GET") && g_str_equal(sub, "stats")) {
+        if (!lc_api_key_has_scope(ak, "read")) {
+            send_json_error(msg, 403, "Scope 'read' required");
+            goto done;
+        }
+        handle_stats(self, msg);
+        goto done;
+    }
+
+    /* GET /api/v1/channels */
+    if (g_str_equal(method, "GET") && g_str_equal(sub, "channels")) {
+        if (!lc_api_key_has_scope(ak, "read")) {
+            send_json_error(msg, 403, "Scope 'read' required");
+            goto done;
+        }
+        handle_channels(self, msg);
+        goto done;
+    }
+
+    /* GET /api/v1/sessions */
+    if (g_str_equal(method, "GET") && g_str_equal(sub, "sessions")) {
+        if (!lc_api_key_has_scope(ak, "read")) {
+            send_json_error(msg, 403, "Scope 'read' required");
+            goto done;
+        }
+        handle_sessions_list(self, msg);
+        goto done;
+    }
+
+    /* GET /api/v1/sessions/{key} or DELETE /api/v1/sessions/{key}/history */
+    if (g_str_has_prefix(sub, "sessions/")) {
+        const gchar *rest = sub + 9;  /* after "sessions/" */
+
+        if (g_str_equal(method, "GET") &&
+            !g_str_has_suffix(rest, "/history"))
+        {
+            if (!lc_api_key_has_scope(ak, "read")) {
+                send_json_error(msg, 403, "Scope 'read' required");
+                goto done;
+            }
+            handle_sessions_get(self, msg, rest);
+            goto done;
+        }
+
+        if (g_str_equal(method, "DELETE") &&
+            g_str_has_suffix(rest, "/history"))
+        {
+            g_autofree gchar *skey = NULL;
+            gsize len;
+
+            if (!lc_api_key_has_scope(ak, "sessions.manage")) {
+                send_json_error(msg, 403,
+                    "Scope 'sessions.manage' required");
+                goto done;
+            }
+
+            len = strlen(rest) - 8;  /* strip "/history" */
+            skey = g_strndup(rest, len);
+            handle_sessions_delete_history(self, msg, skey);
+            goto done;
+        }
+    }
+
+    /* GET /api/v1/messages */
+    if (g_str_equal(method, "GET") && g_str_equal(sub, "messages")) {
+        if (!lc_api_key_has_scope(ak, "read")) {
+            send_json_error(msg, 403, "Scope 'read' required");
+            goto done;
+        }
+        handle_messages(self, msg);
+        goto done;
+    }
+
+    /* GET /api/v1/cron */
+    if (g_str_equal(method, "GET") && g_str_equal(sub, "cron")) {
+        if (!lc_api_key_has_scope(ak, "read")) {
+            send_json_error(msg, 403, "Scope 'read' required");
+            goto done;
+        }
+        handle_cron_list(self, msg);
+        goto done;
+    }
+
+    /* POST /api/v1/cron/{name}/run */
+    if (g_str_equal(method, "POST") &&
+        g_str_has_prefix(sub, "cron/") &&
+        g_str_has_suffix(sub, "/run"))
+    {
+        g_autofree gchar *jname = NULL;
+        gsize len;
+
+        if (!lc_api_key_has_scope(ak, "cron.run")) {
+            send_json_error(msg, 403,
+                "Scope 'cron.run' required");
+            goto done;
+        }
+
+        /* Extract job name from "cron/{name}/run" */
+        len = strlen(sub) - 5 - 4;  /* strip "cron/" and "/run" */
+        jname = g_strndup(sub + 5, len);
+        handle_cron_run(self, msg, jname);
+        goto done;
+    }
+
+    /* GET /api/v1/aliases */
+    if (g_str_equal(method, "GET") && g_str_equal(sub, "aliases")) {
+        if (!lc_api_key_has_scope(ak, "read")) {
+            send_json_error(msg, 403, "Scope 'read' required");
+            goto done;
+        }
+        handle_aliases_list(self, msg);
+        goto done;
+    }
+
+    /* POST /api/v1/aliases */
+    if (g_str_equal(method, "POST") && g_str_equal(sub, "aliases")) {
+        if (!lc_api_key_has_scope(ak, "aliases.manage")) {
+            send_json_error(msg, 403,
+                "Scope 'aliases.manage' required");
+            goto done;
+        }
+        handle_aliases_create(self, msg);
+        goto done;
+    }
+
+    /* GET/PUT/DELETE /api/v1/aliases/{name} */
+    if (g_str_has_prefix(sub, "aliases/")) {
+        const gchar *aname = sub + 8;
+
+        if (g_str_equal(method, "GET")) {
+            if (!lc_api_key_has_scope(ak, "read")) {
+                send_json_error(msg, 403, "Scope 'read' required");
+                goto done;
+            }
+            handle_aliases_get(self, msg, aname);
+            goto done;
+        }
+
+        if (g_str_equal(method, "PUT")) {
+            if (!lc_api_key_has_scope(ak, "aliases.manage")) {
+                send_json_error(msg, 403,
+                    "Scope 'aliases.manage' required");
+                goto done;
+            }
+            handle_aliases_update(self, msg, aname);
+            goto done;
+        }
+
+        if (g_str_equal(method, "DELETE")) {
+            if (!lc_api_key_has_scope(ak, "aliases.manage")) {
+                send_json_error(msg, 403,
+                    "Scope 'aliases.manage' required");
+                goto done;
+            }
+            handle_aliases_delete(self, msg, aname);
+            goto done;
+        }
+    }
+
+    /* POST /api/v1/send */
+    if (g_str_equal(method, "POST") && g_str_equal(sub, "send")) {
+        if (!lc_api_key_has_scope(ak, "send")) {
+            send_json_error(msg, 403, "Scope 'send' required");
+            goto done;
+        }
+        handle_send(self, msg);
+        goto done;
+    }
+
+    /* POST /api/v1/broadcast */
+    if (g_str_equal(method, "POST") && g_str_equal(sub, "broadcast")) {
+        if (!lc_api_key_has_scope(ak, "broadcast")) {
+            send_json_error(msg, 403, "Scope 'broadcast' required");
+            goto done;
+        }
+        handle_broadcast(self, msg);
+        goto done;
+    }
+
+    /* POST /api/v1/inject */
+    if (g_str_equal(method, "POST") && g_str_equal(sub, "inject")) {
+        if (!lc_api_key_has_scope(ak, "inject")) {
+            send_json_error(msg, 403, "Scope 'inject' required");
+            goto done;
+        }
+        handle_inject(self, msg, lc_api_key_get_name(ak));
+        /* Note: response is deferred (paused) */
+        set_response_request_id(msg, request_id);
+        audit_api_request(self, lc_api_key_get_name(ak),
+                          sub, method, 200, request_id);
+        return;   /* skip done: label — inject handles its own response */
+    }
+
+    /* GET /api/v1/metrics */
+    if (g_str_equal(method, "GET") && g_str_equal(sub, "metrics")) {
+        if (!lc_api_key_has_scope(ak, "metrics")) {
+            send_json_error(msg, 403, "Scope 'metrics' required");
+            goto done;
+        }
+        handle_metrics(self, msg);
+        goto done;
+    }
+
+    /* POST /api/v1/reload */
+    if (g_str_equal(method, "POST") && g_str_equal(sub, "reload")) {
+        if (!lc_api_key_has_scope(ak, "admin")) {
+            send_json_error(msg, 403, "Scope 'admin' required");
+            goto done;
+        }
+        handle_reload(self, msg);
+        goto done;
+    }
+
+    /* GET /api/v1/events (SSE) */
+    if (g_str_equal(method, "GET") && g_str_equal(sub, "events")) {
+        if (!lc_api_key_has_scope(ak, "read")) {
+            send_json_error(msg, 403, "Scope 'read' required");
+            goto done;
+        }
+        handle_events(self, msg);
+        /* SSE is paused, don't set request_id on it */
+        audit_api_request(self, lc_api_key_get_name(ak),
+                          sub, method, 200, request_id);
+        return;
+    }
+
+    /* POST /api/v1/channels/{alias}/typing */
+    if (g_str_equal(method, "POST") &&
+        g_str_has_prefix(sub, "channels/") &&
+        g_str_has_suffix(sub, "/typing"))
+    {
+        g_autofree gchar *aname = NULL;
+        gsize len;
+
+        if (!lc_api_key_has_scope(ak, "send")) {
+            send_json_error(msg, 403, "Scope 'send' required");
+            goto done;
+        }
+
+        len = strlen(sub) - 9 - 7;  /* strip "channels/" and "/typing" */
+        aname = g_strndup(sub + 9, len);
+        handle_typing(self, msg, aname);
+        goto done;
+    }
+
+    /* 404 */
+    send_json_error(msg, 404, "Endpoint not found");
+
+done:
+    set_response_request_id(msg, request_id);
+    audit_api_request(self, lc_api_key_get_name(ak),
+                      sub, method, 0, request_id);
+}
+
+/* ------------------------------------------------------------------ */
+/* YAML credential loading                                             */
+/* ------------------------------------------------------------------ */
+
+gboolean
+lc_api_server_load_credentials(LcApiServer *self,
+                                const gchar *path,
+                                GError     **error)
+{
+    g_autoptr(YamlParser)   parser   = NULL;
+    g_autoptr(YamlDocument) document = NULL;
+    YamlNode     *root_node;
+    YamlMapping  *root_map;
+    YamlSequence *keys_seq;
+    guint         i, n;
+    g_autofree gchar *expanded = NULL;
+
+    g_return_val_if_fail(LC_IS_API_SERVER(self), FALSE);
+    g_return_val_if_fail(path != NULL, FALSE);
+
+    /* Expand ~ */
+    if (path[0] == '~' && (path[1] == '/' || path[1] == '\0')) {
+        expanded = g_build_filename(g_get_home_dir(), path + 2, NULL);
+        path = expanded;
+    }
+
+    parser = yaml_parser_new();
+    if (!yaml_parser_load_from_file(parser, path, error))
+        return FALSE;
+
+    document = yaml_parser_dup_document(parser, 0);
+    if (document == NULL) {
+        g_set_error(error, LC_ERROR, LC_ERROR_CONFIG_INVALID,
+                    "API credentials file is empty or invalid");
+        return FALSE;
+    }
+
+    root_node = yaml_document_get_root(document);
+    if (root_node == NULL ||
+        yaml_node_get_node_type(root_node) != YAML_NODE_MAPPING)
+    {
+        g_set_error(error, LC_ERROR, LC_ERROR_CONFIG_INVALID,
+                    "API credentials file has no root mapping");
+        return FALSE;
+    }
+
+    root_map = yaml_node_get_mapping(root_node);
+    keys_seq = yaml_mapping_get_sequence_member(root_map, "keys");
+    if (keys_seq == NULL) {
+        g_set_error(error, LC_ERROR, LC_ERROR_CONFIG_INVALID,
+                    "API credentials file has no 'keys' sequence");
+        return FALSE;
+    }
+
+    /* Clear existing keys */
+    g_ptr_array_set_size(self->api_keys, 0);
+
+    n = yaml_sequence_get_length(keys_seq);
+    for (i = 0; i < n; i++) {
+        YamlMapping *entry;
+        const gchar *name, *key, *rate_limit;
+        GStrv        scopes = NULL;
+        GStrv        allowed_ips = NULL;
+        LcApiKey    *ak;
+
+        entry = yaml_sequence_get_mapping_element(keys_seq, i);
+        if (entry == NULL)
+            continue;
+
+        name = yaml_mapping_get_string_member(entry, "name");
+        key  = yaml_mapping_get_string_member(entry, "key");
+        if (name == NULL || key == NULL) {
+            g_warning("API credentials: skipping entry %u "
+                      "(missing name/key)", i);
+            continue;
+        }
+
+        rate_limit = yaml_mapping_get_string_member(entry, "rate_limit");
+
+        /* Parse scopes array */
+        {
+            YamlSequence *scope_seq;
+
+            scope_seq = yaml_mapping_get_sequence_member(entry, "scopes");
+            if (scope_seq != NULL) {
+                guint j, slen;
+                slen = yaml_sequence_get_length(scope_seq);
+                scopes = g_new0(gchar *, slen + 1);
+                for (j = 0; j < slen; j++) {
+                    scopes[j] = g_strdup(
+                        yaml_sequence_get_string_element(scope_seq, j));
+                }
+            }
+        }
+
+        /* Parse allowed_ips array */
+        {
+            YamlSequence *ip_seq;
+
+            ip_seq = yaml_mapping_get_sequence_member(entry,
+                                                       "allowed_ips");
+            if (ip_seq != NULL) {
+                guint j, ilen;
+                ilen = yaml_sequence_get_length(ip_seq);
+                allowed_ips = g_new0(gchar *, ilen + 1);
+                for (j = 0; j < ilen; j++) {
+                    allowed_ips[j] = g_strdup(
+                        yaml_sequence_get_string_element(ip_seq, j));
+                }
+            }
+        }
+
+        if (scopes == NULL) {
+            /* Default to read-only if no scopes specified */
+            scopes = g_new0(gchar *, 2);
+            scopes[0] = g_strdup("read");
+        }
+
+        ak = lc_api_key_new(name, key, scopes, rate_limit, allowed_ips);
+        g_ptr_array_add(self->api_keys, ak);
+
+        g_strfreev(scopes);
+        g_strfreev(allowed_ips);
+    }
+
+    g_info("Loaded %u API key(s) from %s", self->api_keys->len, path);
+    return TRUE;
+}
+
+/* ------------------------------------------------------------------ */
+/* Public: set_aliases                                                 */
+/* ------------------------------------------------------------------ */
+
+void
+lc_api_server_set_aliases(LcApiServer *self,
+                          GPtrArray   *aliases)
+{
+    guint i;
+
+    g_return_if_fail(LC_IS_API_SERVER(self));
+
+    g_hash_table_remove_all(self->aliases);
+
+    if (aliases == NULL)
+        return;
+
+    for (i = 0; i < aliases->len; i++) {
+        const LcApiAlias *src;
+
+        src = (const LcApiAlias *)g_ptr_array_index(aliases, i);
+        g_hash_table_insert(
+            self->aliases,
+            g_strdup(lc_api_alias_get_name(src)),
+            lc_api_alias_copy(src));
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* GObject lifecycle                                                   */
+/* ------------------------------------------------------------------ */
+
+static void
+lc_api_server_dispose(GObject *object)
+{
+    LcApiServer *self = LC_API_SERVER(object);
+
+    lc_api_server_stop(self);
+
+    g_clear_pointer(&self->api_keys, g_ptr_array_unref);
+    g_clear_pointer(&self->aliases, g_hash_table_unref);
+    g_clear_pointer(&self->rate_buckets, g_hash_table_unref);
+    g_clear_pointer(&self->sse_clients, g_ptr_array_unref);
+    g_clear_pointer(&self->scheduled_sends, g_hash_table_unref);
+    g_clear_pointer(&self->endpoint_counts, g_hash_table_unref);
+
+    G_OBJECT_CLASS(lc_api_server_parent_class)->dispose(object);
+}
+
+static void
+lc_api_server_init(LcApiServer *self)
+{
+    self->api_keys = g_ptr_array_new_with_free_func(
+        (GDestroyNotify)lc_api_key_free);
+    self->aliases = g_hash_table_new_full(
+        g_str_hash, g_str_equal, g_free,
+        (GDestroyNotify)lc_api_alias_free);
+    self->rate_buckets = g_hash_table_new_full(
+        g_str_hash, g_str_equal, g_free, rate_bucket_free);
+    self->sse_clients = g_ptr_array_new();
+    self->scheduled_sends = g_hash_table_new_full(
+        g_direct_hash, g_direct_equal, NULL,
+        (GDestroyNotify)scheduled_send_free);
+    self->endpoint_counts = g_hash_table_new_full(
+        g_str_hash, g_str_equal, g_free, NULL);
+    self->start_time = g_get_real_time() / G_USEC_PER_SEC;
+}
+
+static void
+lc_api_server_class_init(LcApiServerClass *klass)
+{
+    G_OBJECT_CLASS(klass)->dispose = lc_api_server_dispose;
+}
+
+LcApiServer *
+lc_api_server_new(
+    gpointer     database,
+    gpointer     session_manager,
+    gpointer     channel_manager,
+    gpointer     message_tracker,
+    gpointer     cron_scheduler,
+    gpointer     audit_log,
+    gpointer     config
+){
+    LcApiServer *self;
+
+    self = g_object_new(LC_TYPE_API_SERVER, NULL);
+    self->database        = database;
+    self->session_manager = session_manager;
+    self->channel_manager = channel_manager;
+    self->message_tracker = message_tracker;
+    self->cron_scheduler  = cron_scheduler;
+    self->audit_log       = audit_log;
+    self->config          = config;
+
+    return self;
+}
+
+gboolean
+lc_api_server_start(LcApiServer *self,
+                    const gchar *bind_address,
+                    guint        port,
+                    GError     **error)
+{
+    GInetAddress   *addr;
+    GSocketAddress *sockaddr;
+    gboolean        ok;
+
+    g_return_val_if_fail(LC_IS_API_SERVER(self), FALSE);
+    g_return_val_if_fail(!self->running, FALSE);
+
+    self->server = soup_server_new(NULL, NULL);
+
+    /* Register handlers */
+    soup_server_add_handler(self->server, "/health",
+                            handle_health, self, NULL);
+    soup_server_add_handler(self->server, "/ready",
+                            handle_ready, self, NULL);
+    soup_server_add_handler(self->server, "/api/v1/",
+                            handle_api_v1, self, NULL);
+
+    /* Listen */
+    addr = g_inet_address_new_from_string(
+        bind_address ? bind_address : "127.0.0.1");
+    if (addr == NULL)
+        addr = g_inet_address_new_any(G_SOCKET_FAMILY_IPV4);
+
+    sockaddr = g_inet_socket_address_new(addr, (guint16)port);
+    g_object_unref(addr);
+
+    ok = soup_server_listen(self->server, sockaddr, 0, error);
+    g_object_unref(sockaddr);
+
+    if (!ok) {
+        g_clear_object(&self->server);
+        return FALSE;
+    }
+
+    /* Hook up SSE message broadcast if channel manager is available */
+    if (self->channel_manager != NULL) {
+        self->sse_msg_handler_id = g_signal_connect(
+            self->channel_manager, "message-received",
+            G_CALLBACK(on_channel_message_for_sse), self);
+    }
+
+    self->running = TRUE;
+    g_info("API server listening on %s:%u",
+           bind_address ? bind_address : "127.0.0.1", port);
+
+    return TRUE;
+}
+
+void
+lc_api_server_stop(LcApiServer *self)
+{
+    g_return_if_fail(LC_IS_API_SERVER(self));
+
+    if (!self->running)
+        return;
+
+    /* Disconnect SSE signal */
+    if (self->channel_manager != NULL &&
+        self->sse_msg_handler_id != 0)
+    {
+        g_signal_handler_disconnect(self->channel_manager,
+                                    self->sse_msg_handler_id);
+        self->sse_msg_handler_id = 0;
+    }
+
+    /* Close SSE connections */
+    if (self->sse_clients != NULL)
+        g_ptr_array_set_size(self->sse_clients, 0);
+
+    /* Cancel scheduled sends */
+    if (self->scheduled_sends != NULL) {
+        GHashTableIter iter;
+        gpointer key, value;
+
+        g_hash_table_iter_init(&iter, self->scheduled_sends);
+        while (g_hash_table_iter_next(&iter, &key, &value)) {
+            g_source_remove(GPOINTER_TO_UINT(key));
+        }
+        g_hash_table_remove_all(self->scheduled_sends);
+    }
+
+    if (self->server != NULL) {
+        soup_server_disconnect(self->server);
+        g_clear_object(&self->server);
+    }
+
+    self->running = FALSE;
+}
+
+gboolean
+lc_api_server_is_running(LcApiServer *self)
+{
+    g_return_val_if_fail(LC_IS_API_SERVER(self), FALSE);
+    return self->running;
+}

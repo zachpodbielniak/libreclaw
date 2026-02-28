@@ -94,6 +94,14 @@ struct _LcConfig {
 
     /* startup notify cache */
     GPtrArray       *startup_notify;         /* (element-type LcStartupNotify) */
+
+    /* API server caches */
+    gchar           *api_bind_address;
+    gchar           *api_credentials_file;
+    GPtrArray       *api_aliases;            /* (element-type LcApiAlias) */
+    guint            api_port;
+    gboolean         api_enabled;
+    gboolean         api_parsed;
 };
 
 G_DEFINE_FINAL_TYPE(LcConfig, lc_config, G_TYPE_OBJECT)
@@ -193,6 +201,9 @@ lc_config_dispose(GObject *object)
     g_clear_pointer(&self->audio_config, lc_audio_config_free);
     g_clear_pointer(&self->channel_audio_configs, g_hash_table_unref);
     g_clear_pointer(&self->startup_notify, g_ptr_array_unref);
+    g_clear_pointer(&self->api_bind_address, g_free);
+    g_clear_pointer(&self->api_credentials_file, g_free);
+    g_clear_pointer(&self->api_aliases, g_ptr_array_unref);
 
     G_OBJECT_CLASS(lc_config_parent_class)->dispose(object);
 }
@@ -261,6 +272,12 @@ lc_config_init(LcConfig *self)
     self->webhook_endpoints       = NULL;
     self->webhook_endpoints_parsed = FALSE;
     self->startup_notify          = NULL;
+    self->api_bind_address        = NULL;
+    self->api_credentials_file    = NULL;
+    self->api_aliases             = NULL;
+    self->api_port                = 0;
+    self->api_enabled             = FALSE;
+    self->api_parsed              = FALSE;
 }
 
 /* ------------------------------------------------------------------ */
@@ -345,6 +362,10 @@ lc_config_load_from_path(
     self->audio_config_parsed = FALSE;
     g_clear_pointer(&self->channel_audio_configs, g_hash_table_unref);
     g_clear_pointer(&self->startup_notify, g_ptr_array_unref);
+    g_clear_pointer(&self->api_bind_address, g_free);
+    g_clear_pointer(&self->api_credentials_file, g_free);
+    g_clear_pointer(&self->api_aliases, g_ptr_array_unref);
+    self->api_parsed = FALSE;
     if (self->channel_string_list_cache != NULL)
         g_hash_table_remove_all(self->channel_string_list_cache);
 
@@ -2390,6 +2411,128 @@ lc_config_get_dashboard_bind_address(LcConfig *self)
 
     val = yaml_mapping_get_string_member(dash, "bind_address");
     return (val != NULL && val[0] != '\0') ? val : "127.0.0.1";
+}
+
+/* ---- API server section ---- */
+
+static void
+ensure_api_parsed(LcConfig *self)
+{
+    YamlMapping  *api_map;
+    YamlSequence *alias_seq;
+    const gchar  *raw;
+    gint64        val;
+    guint         i, n;
+
+    if (self->api_parsed)
+        return;
+    self->api_parsed = TRUE;
+
+    if (self->root == NULL)
+        return;
+
+    api_map = yaml_mapping_get_mapping_member(self->root, "api");
+    if (api_map == NULL)
+        return;
+
+    /* enabled: boolean */
+    raw = yaml_mapping_get_string_member(api_map, "enabled");
+    self->api_enabled = (raw != NULL &&
+        (g_ascii_strcasecmp(raw, "true") == 0 ||
+         g_ascii_strcasecmp(raw, "yes") == 0  ||
+         g_str_equal(raw, "1")));
+
+    /* port: integer (default 8081) */
+    val = yaml_mapping_get_int_member(api_map, "port");
+    self->api_port = (val > 0 && val <= 65535) ? (guint)val : 8081;
+
+    /* bind_address: string */
+    raw = yaml_mapping_get_string_member(api_map, "bind_address");
+    self->api_bind_address = g_strdup(
+        (raw != NULL && raw[0] != '\0') ? raw : "127.0.0.1");
+
+    /* credentials_file: nullable, tilde-expanded */
+    raw = yaml_mapping_get_string_member(api_map, "credentials_file");
+    if (raw != NULL && raw[0] != '\0') {
+        if (raw[0] == '~' && raw[1] == '/') {
+            const gchar *home = g_get_home_dir();
+            self->api_credentials_file = g_build_filename(home, raw + 2, NULL);
+        } else {
+            self->api_credentials_file = g_strdup(raw);
+        }
+    }
+
+    /* aliases: optional sequence of {name, channel, room} */
+    alias_seq = yaml_mapping_get_sequence_member(api_map, "aliases");
+    if (alias_seq != NULL) {
+        n = yaml_sequence_get_length(alias_seq);
+        self->api_aliases = g_ptr_array_new_with_free_func(
+            (GDestroyNotify)lc_api_alias_free);
+
+        for (i = 0; i < n; i++) {
+            YamlMapping *entry;
+            const gchar *name, *channel, *room;
+
+            entry = yaml_sequence_get_mapping_element(alias_seq, i);
+            if (entry == NULL)
+                continue;
+
+            name    = yaml_mapping_get_string_member(entry, "name");
+            channel = yaml_mapping_get_string_member(entry, "channel");
+            if (name == NULL || channel == NULL)
+                continue;
+
+            room = yaml_mapping_get_string_member(entry, "room");
+
+            g_ptr_array_add(self->api_aliases,
+                            lc_api_alias_new(name, channel, room));
+        }
+
+        if (self->api_aliases->len == 0)
+            g_clear_pointer(&self->api_aliases, g_ptr_array_unref);
+    }
+}
+
+gboolean
+lc_config_get_api_enabled(LcConfig *self)
+{
+    g_return_val_if_fail(LC_IS_CONFIG(self), FALSE);
+    ensure_api_parsed(self);
+    return self->api_enabled;
+}
+
+guint
+lc_config_get_api_port(LcConfig *self)
+{
+    g_return_val_if_fail(LC_IS_CONFIG(self), 8081);
+    ensure_api_parsed(self);
+    return self->api_port > 0 ? self->api_port : 8081;
+}
+
+const gchar *
+lc_config_get_api_bind_address(LcConfig *self)
+{
+    g_return_val_if_fail(LC_IS_CONFIG(self), "127.0.0.1");
+    ensure_api_parsed(self);
+    return self->api_bind_address != NULL
+        ? self->api_bind_address
+        : "127.0.0.1";
+}
+
+const gchar *
+lc_config_get_api_credentials_file(LcConfig *self)
+{
+    g_return_val_if_fail(LC_IS_CONFIG(self), NULL);
+    ensure_api_parsed(self);
+    return self->api_credentials_file;
+}
+
+GPtrArray *
+lc_config_get_api_aliases(LcConfig *self)
+{
+    g_return_val_if_fail(LC_IS_CONFIG(self), NULL);
+    ensure_api_parsed(self);
+    return self->api_aliases;
 }
 
 /* ---- Heartbeat section ---- */

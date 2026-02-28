@@ -174,6 +174,7 @@ struct _LcApp {
     LcAuditLog       *audit_log;
     LcSkillManager   *skill_manager;
     LcDashboard      *dashboard;
+    LcApiServer      *api_server;
     LcAudioManager   *audio_manager;
     GHashTable       *provider_table;       /* name -> LcActiveProvider (owned) */
     GHashTable       *session_cancellables; /* session_key -> GCancellable (owned) */
@@ -832,6 +833,7 @@ lc_app_dispose(GObject *object)
     g_clear_object(&self->cron_scheduler);
 
     g_clear_object(&self->dashboard);
+    g_clear_object(&self->api_server);
     g_clear_object(&self->audit_log);
     g_clear_object(&self->skill_manager);
     g_clear_object(&self->audio_manager);
@@ -872,6 +874,7 @@ lc_app_init(LcApp *self)
     self->audit_log         = NULL;
     self->skill_manager     = NULL;
     self->dashboard         = NULL;
+    self->api_server        = NULL;
     self->audio_manager     = NULL;
     self->main_loop             = NULL;
     self->config_monitor         = NULL;
@@ -2470,7 +2473,50 @@ lc_app_run(LcApp *self)
         }
     }
 
-    /* ---- 9c. Watch config file for hot-reload ---- */
+    /* ---- 9c. Start API server if enabled ---- */
+    if (lc_config_get_api_enabled(self->config)) {
+        const gchar *bind_addr;
+        guint        port;
+        const gchar *creds_file;
+        GPtrArray   *aliases;
+        GError      *api_error = NULL;
+
+        bind_addr  = lc_config_get_api_bind_address(self->config);
+        port       = lc_config_get_api_port(self->config);
+        creds_file = lc_config_get_api_credentials_file(self->config);
+        aliases    = lc_config_get_api_aliases(self->config);
+
+        self->api_server = lc_api_server_new(
+            self->database, self->session_manager,
+            self->channel_manager, self->message_tracker,
+            self->cron_scheduler, self->audit_log, self->config);
+
+        if (!lc_api_server_start(self->api_server, bind_addr, port,
+                                 &api_error))
+        {
+            g_warning("Failed to start API server: %s",
+                      api_error->message);
+            g_error_free(api_error);
+            g_clear_object(&self->api_server);
+        } else {
+            if (creds_file != NULL) {
+                GError *creds_error = NULL;
+
+                if (!lc_api_server_load_credentials(self->api_server,
+                                                    creds_file,
+                                                    &creds_error))
+                {
+                    g_warning("Failed to load API credentials: %s",
+                              creds_error->message);
+                    g_error_free(creds_error);
+                }
+            }
+            if (aliases != NULL)
+                lc_api_server_set_aliases(self->api_server, aliases);
+        }
+    }
+
+    /* ---- 9d. Watch config file for hot-reload ---- */
     {
         g_autoptr(GFile) config_file = NULL;
         GError          *mon_error   = NULL;
@@ -2543,6 +2589,11 @@ lc_app_quit(LcApp *self)
     if (self->dashboard != NULL) {
         g_info("Stopping dashboard...");
         lc_dashboard_stop(self->dashboard);
+    }
+
+    if (self->api_server != NULL) {
+        g_info("Stopping API server...");
+        lc_api_server_stop(self->api_server);
     }
 
     if (self->main_loop != NULL && g_main_loop_is_running(self->main_loop))

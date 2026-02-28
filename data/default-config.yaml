@@ -608,6 +608,60 @@ session:
 #   bind_address: "127.0.0.1"
 
 # ──────────────────────────────────────────────────────────
+# REST API
+# ──────────────────────────────────────────────────────────
+#
+# Programmatic REST API for external integrations (Home Assistant,
+# monitoring, automation scripts).  Runs on its own port with
+# bearer-token authentication and scoped permissions.
+#
+# Endpoints (all under /api/v1/ unless noted):
+#   GET  /health               - Liveness probe (no auth)
+#   GET  /ready                - Readiness probe (no auth)
+#   GET  /api/v1/status        - Uptime, version, counts
+#   GET  /api/v1/stats         - Detailed breakdown
+#   GET  /api/v1/channels      - Channel list with state
+#   GET  /api/v1/sessions      - Session list
+#   GET  /api/v1/sessions/{k}  - Single session detail
+#   GET  /api/v1/messages      - In-flight messages
+#   GET  /api/v1/cron          - Cron job list
+#   GET  /api/v1/aliases       - Alias list
+#   GET  /api/v1/events        - SSE real-time stream
+#   GET  /api/v1/metrics       - Prometheus metrics
+#   POST /api/v1/send          - Send message
+#   POST /api/v1/broadcast     - Send to multiple aliases
+#   POST /api/v1/inject        - Submit for AI processing
+#   POST /api/v1/cron/{n}/run  - Trigger cron job
+#   POST /api/v1/aliases       - Create alias
+#   PUT  /api/v1/aliases/{n}   - Update alias
+#   DELETE /api/v1/aliases/{n} - Delete alias
+#   POST /api/v1/reload        - Hot-reload config
+#
+# Scopes: read, send, broadcast, inject, sessions.manage,
+#         cron.run, aliases.manage, metrics, admin, *
+#
+# Credentials file format (YAML):
+#   keys:
+#     - name: "homeassistant"
+#       key: "secret-key-here"
+#       scopes: ["send", "inject", "read"]
+#       rate_limit: "60/min"
+#       allowed_ips: ["192.168.1.0/24"]
+
+# api:
+#   enabled: false
+#   port: 8081
+#   bind_address: "127.0.0.1"
+#   credentials_file: "~/.libreclaw/api-credentials.yaml"
+#   aliases:
+#     - name: "main"
+#       channel: "matrix"
+#       room: "!roomid:server.com"
+#     - name: "dm"
+#       channel: "matrix"
+#       room: "!dmroom:server.com"
+
+# ──────────────────────────────────────────────────────────
 # Skills
 # ──────────────────────────────────────────────────────────
 #

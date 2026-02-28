@@ -88,4 +88,9 @@ typedef struct _LcSkillManager LcSkillManager;
 /* Dashboard types */
 typedef struct _LcDashboard LcDashboard;
 
+/* API types */
+typedef struct _LcApiKey LcApiKey;
+typedef struct _LcApiAlias LcApiAlias;
+typedef struct _LcApiServer LcApiServer;
+
 G_END_DECLS

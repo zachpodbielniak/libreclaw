@@ -80,6 +80,9 @@ PUBLIC_HEADERS = \
 	$(SRCDIR)/skill/lc-skill.h \
 	$(SRCDIR)/skill/lc-skill-manager.h \
 	$(SRCDIR)/dashboard/lc-dashboard.h \
+	$(SRCDIR)/api/lc-api-key.h \
+	$(SRCDIR)/api/lc-api-alias.h \
+	$(SRCDIR)/api/lc-api-server.h \
 	$(SRCDIR)/providers/lc-whisper-stt.h \
 	$(SRCDIR)/providers/lc-whisper-cpp-stt.h \
 	$(SRCDIR)/providers/lc-whisper-cli-stt.h \
@@ -135,6 +138,9 @@ LIB_SOURCES = \
 	$(SRCDIR)/skill/lc-skill.c \
 	$(SRCDIR)/skill/lc-skill-manager.c \
 	$(SRCDIR)/dashboard/lc-dashboard.c \
+	$(SRCDIR)/api/lc-api-key.c \
+	$(SRCDIR)/api/lc-api-alias.c \
+	$(SRCDIR)/api/lc-api-server.c \
 	$(SRCDIR)/providers/lc-whisper-stt.c \
 	$(SRCDIR)/providers/lc-whisper-cpp-stt.c \
 	$(SRCDIR)/providers/lc-whisper-cli-stt.c \

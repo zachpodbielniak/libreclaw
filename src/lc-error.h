@@ -49,6 +49,11 @@ G_BEGIN_DECLS
  * @LC_ERROR_DATABASE: database operation failed
  * @LC_ERROR_STT_FAILED: speech-to-text transcription failed
  * @LC_ERROR_TTS_FAILED: text-to-speech synthesis failed
+ * @LC_ERROR_API_AUTH: API authentication failed
+ * @LC_ERROR_API_RATE_LIMITED: API rate limit exceeded
+ * @LC_ERROR_API_FORBIDDEN: API scope insufficient
+ * @LC_ERROR_API_NOT_FOUND: API endpoint or resource not found
+ * @LC_ERROR_API_BAD_REQUEST: malformed API request
  *
  * Error codes for libreclaw operations.
  */
@@ -75,7 +80,12 @@ typedef enum {
     LC_ERROR_NETWORK_TIMEOUT,
     LC_ERROR_DATABASE,
     LC_ERROR_STT_FAILED,
-    LC_ERROR_TTS_FAILED
+    LC_ERROR_TTS_FAILED,
+    LC_ERROR_API_AUTH,           /* API authentication failed */
+    LC_ERROR_API_RATE_LIMITED,   /* API rate limit exceeded */
+    LC_ERROR_API_FORBIDDEN,      /* API scope insufficient */
+    LC_ERROR_API_NOT_FOUND,      /* API endpoint/resource not found */
+    LC_ERROR_API_BAD_REQUEST     /* malformed API request */
 } LcError;
 
 GQuark lc_error_quark(void);
