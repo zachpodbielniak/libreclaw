@@ -150,6 +150,43 @@ channels:
   #   # and set In-Reply-To / References headers for proper mail client threading.
   #   # thread_replies: false
 
+  # ── Webhook channel (HTTP POST → libreclaw) ──────────────
+  # Receives HTTP POST webhook requests, authenticates via bearer tokens,
+  # and routes output to one or more target channels/rooms/users.
+  #
+  # webhook:
+  #   enabled: false
+  #   listen_port: 9100
+  #   credentials_file: "~/.libreclaw/webhook-credentials.yaml"
+  #
+  #   endpoints:
+  #     # Simple example: forward to a single Matrix room
+  #     - name: "my-webhook"
+  #       path: "/webhook/my-service"
+  #       mode: "raw"                # raw | shell_command | prompt
+  #       targets:
+  #         - channel: "matrix"
+  #           rooms:
+  #             - "!roomid:server.com"
+  #       # shell_command: "process-webhook.sh '{{body}}'"
+  #       # prompt: "Summarize this event: {{body}}"
+  #       # credentials_file: ...    # per-endpoint token override
+  #
+  #     # Multi-target example: send to Matrix rooms AND email recipients
+  #     - name: "alert-broadcast"
+  #       path: "/webhook/alerts"
+  #       mode: "prompt"
+  #       prompt: "Summarize this alert: {{body}}"
+  #       targets:
+  #         - channel: "matrix"
+  #           rooms:
+  #             - "!alerts:server.com"
+  #             - "!ops:server.com"
+  #         - channel: "email"
+  #           users:
+  #             - alice@example.com
+  #             - bob@example.com
+
 plugins:
   enabled: true
   dirs:

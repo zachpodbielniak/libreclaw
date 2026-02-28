@@ -210,6 +210,20 @@ static void on_cron_ai_finish(GObject      *source,
                               GAsyncResult *result,
                               gpointer      user_data);
 
+static void on_webhook_request_received(LcWebhookChannel  *channel,
+                                        LcWebhookEndpoint *endpoint,
+                                        const gchar       *body,
+                                        const gchar       *token_name,
+                                        gpointer           user_data);
+
+static void on_webhook_shell_finish(GObject      *source,
+                                    GAsyncResult *result,
+                                    gpointer      user_data);
+
+static void on_webhook_ai_finish(GObject      *source,
+                                 GAsyncResult *result,
+                                 gpointer      user_data);
+
 static void on_check_upgrade_finish(GObject      *source,
                                     GAsyncResult *result,
                                     gpointer      user_data);
@@ -2085,6 +2099,41 @@ lc_app_run(LcApp *self)
                imap_host ? imap_host : "(none)",
                smtp_host ? smtp_host : "(none)",
                from_address ? from_address : "(none)");
+    }
+
+    /* Webhook channel */
+    if (lc_config_get_channel_enabled(self->config, "webhook")) {
+        LcWebhookChannel *webhook;
+        const gchar      *creds_file;
+        GPtrArray        *endpoints;
+        guint             port;
+
+        port = (guint)lc_config_get_channel_int(self->config, "webhook",
+                                                 "listen_port", 9100);
+        webhook = lc_webhook_channel_new(port);
+
+        creds_file = lc_config_get_channel_string(self->config, "webhook",
+                                                   "credentials_file");
+        if (creds_file != NULL)
+            lc_webhook_channel_set_credentials_file(webhook, creds_file);
+
+        endpoints = lc_config_get_webhook_endpoints(self->config);
+        if (endpoints != NULL) {
+            guint ei;
+            for (ei = 0; ei < endpoints->len; ei++)
+                lc_webhook_channel_add_endpoint(webhook,
+                    g_ptr_array_index(endpoints, ei));
+        }
+
+        g_signal_connect(webhook, "request-received",
+                         G_CALLBACK(on_webhook_request_received), self);
+
+        lc_channel_manager_register(self->channel_manager,
+                                    LC_CHANNEL(webhook));
+        g_object_unref(webhook);
+
+        g_info("Webhook channel registered on port %u with %u endpoint(s)",
+               port, endpoints ? endpoints->len : 0);
     }
 
     /* ---- 7. Load and activate plugins ---- */
@@ -5753,6 +5802,356 @@ on_cron_ai_finish(
 
 out:
     cron_finish_data_free(data);
+}
+
+/* ------------------------------------------------------------------ */
+/* Webhook handlers                                                    */
+/* ------------------------------------------------------------------ */
+
+/**
+ * WebhookFinishData:
+ * @app_ref: weak reference to the owning #LcApp
+ * @name: the webhook endpoint name (owned)
+ * @targets: (element-type LcWebhookTarget): routing targets (owned)
+ *
+ * Context carried through webhook async callbacks so the finish
+ * handler can route results to all configured targets.
+ */
+typedef struct {
+    GWeakRef  app_ref;
+    gchar    *name;
+    GPtrArray *targets;     /* (element-type LcWebhookTarget) */
+} WebhookFinishData;
+
+static WebhookFinishData *
+webhook_finish_data_new(
+    LcApp       *app,
+    const gchar *name,
+    GPtrArray   *targets
+){
+    WebhookFinishData *data;
+    guint i;
+
+    data = g_slice_new0(WebhookFinishData);
+    g_weak_ref_init(&data->app_ref, app);
+    data->name = g_strdup(name);
+
+    /* Deep-copy targets */
+    data->targets = g_ptr_array_new_with_free_func(
+        (GDestroyNotify)lc_webhook_target_free);
+    for (i = 0; i < targets->len; i++) {
+        g_ptr_array_add(data->targets,
+                        lc_webhook_target_copy(
+                            (LcWebhookTarget *)g_ptr_array_index(targets, i)));
+    }
+
+    return data;
+}
+
+static void
+webhook_finish_data_free(WebhookFinishData *data)
+{
+    if (data == NULL)
+        return;
+
+    g_weak_ref_clear(&data->app_ref);
+    g_free(data->name);
+    g_clear_pointer(&data->targets, g_ptr_array_unref);
+    g_slice_free(WebhookFinishData, data);
+}
+
+/**
+ * webhook_send_to_channel:
+ * @data: the webhook finish context
+ * @body: the message body to send
+ *
+ * Sends a webhook result to all configured targets. For each target,
+ * sends to all rooms and all users on that channel.
+ * Fire-and-forget -- errors are logged but do not propagate.
+ */
+static void
+webhook_send_to_channel(
+    WebhookFinishData *data,
+    const gchar       *body
+){
+    g_autoptr(LcApp)    app = NULL;
+    guint ti;
+
+    if (body == NULL || body[0] == '\0')
+        return;
+
+    app = (LcApp *)g_weak_ref_get(&data->app_ref);
+    if (app == NULL)
+        return;
+
+    for (ti = 0; ti < data->targets->len; ti++) {
+        LcWebhookTarget   *target;
+        const gchar       *channel_id;
+        GPtrArray          *rooms;
+        GPtrArray          *users;
+        LcChannel          *channel;
+        LcOutboundMessage  *msg;
+        guint ri;
+        guint ui;
+
+        target     = (LcWebhookTarget *)g_ptr_array_index(data->targets, ti);
+        channel_id = lc_webhook_target_get_channel(target);
+        rooms      = lc_webhook_target_get_rooms(target);
+        users      = lc_webhook_target_get_users(target);
+
+        channel = lc_channel_manager_get_channel(app->channel_manager,
+                                                 channel_id);
+        if (channel == NULL) {
+            g_warning("Webhook '%s': target channel '%s' not found",
+                      data->name, channel_id);
+            continue;
+        }
+
+        /* Send to each room */
+        if (rooms != NULL) {
+            for (ri = 0; ri < rooms->len; ri++) {
+                const gchar *room = (const gchar *)g_ptr_array_index(rooms, ri);
+                msg = lc_outbound_message_new(
+                    channel_id, room, NULL, body, NULL, NULL);
+                lc_channel_send_message_async(channel, msg, NULL, NULL, NULL);
+                lc_outbound_message_free(msg);
+            }
+        }
+
+        /* Send to each user */
+        if (users != NULL) {
+            for (ui = 0; ui < users->len; ui++) {
+                const gchar *user = (const gchar *)g_ptr_array_index(users, ui);
+                msg = lc_outbound_message_new(
+                    channel_id, NULL, user, body, NULL, NULL);
+                lc_channel_send_message_async(channel, msg, NULL, NULL, NULL);
+                lc_outbound_message_free(msg);
+            }
+        }
+    }
+}
+
+/**
+ * on_webhook_shell_finish:
+ * @source: the #GSubprocess
+ * @result: the async result
+ * @user_data: a #WebhookFinishData (owned, must be freed)
+ *
+ * Callback for webhook shell_command mode. Sends the subprocess
+ * stdout to the target channel.
+ */
+static void
+on_webhook_shell_finish(
+    GObject      *source,
+    GAsyncResult *result,
+    gpointer      user_data
+){
+    GSubprocess       *proc = G_SUBPROCESS(source);
+    WebhookFinishData *data = (WebhookFinishData *)user_data;
+    g_autofree gchar  *stdout_buf = NULL;
+    GError            *error = NULL;
+
+    g_subprocess_communicate_utf8_finish(proc, result,
+                                         &stdout_buf, NULL, &error);
+    if (error != NULL) {
+        g_warning("Webhook '%s': shell command failed: %s",
+                  data->name, error->message);
+        g_clear_error(&error);
+    } else if (stdout_buf != NULL && stdout_buf[0] != '\0') {
+        g_info("Webhook '%s': shell output (%zu bytes)",
+               data->name, strlen(stdout_buf));
+        webhook_send_to_channel(data, stdout_buf);
+    }
+
+    webhook_finish_data_free(data);
+}
+
+/**
+ * on_webhook_ai_finish:
+ * @source: the #LcSession
+ * @result: the async result
+ * @user_data: a #WebhookFinishData (owned, must be freed)
+ *
+ * Callback for webhook prompt mode. Sends the AI response to
+ * the target channel.
+ */
+static void
+on_webhook_ai_finish(
+    GObject      *source,
+    GAsyncResult *result,
+    gpointer      user_data
+){
+    LcSession                   *session  = LC_SESSION(source);
+    WebhookFinishData           *data     = (WebhookFinishData *)user_data;
+    g_autoptr(LcOutboundMessage) outbound = NULL;
+    GError                      *error    = NULL;
+
+    outbound = lc_session_process_message_finish(session, result, &error);
+    if (outbound == NULL && error != NULL) {
+        g_warning("Webhook '%s': AI processing failed: %s",
+                  data->name, error->message);
+        g_clear_error(&error);
+    } else if (outbound == NULL) {
+        /* Tool-only response -- nothing to send */
+        goto out;
+    } else {
+        const gchar *body = lc_outbound_message_get_body(outbound);
+        g_info("Webhook '%s': AI response (%zu bytes)",
+               data->name, strlen(body));
+        webhook_send_to_channel(data, body);
+    }
+
+out:
+    webhook_finish_data_free(data);
+}
+
+/**
+ * on_webhook_request_received:
+ * @channel: the webhook channel that received the request
+ * @endpoint: the matched endpoint definition
+ * @body: the HTTP request body
+ * @token_name: name of the token used for authentication
+ * @user_data: the #LcApp instance
+ *
+ * Main handler for webhook requests. Routes processing based on
+ * the endpoint's mode:
+ *   - "raw": sends body directly to target channel
+ *   - "shell_command": spawns subprocess, sends stdout to target
+ *   - "prompt": sends rendered prompt through AI, routes response
+ */
+static void
+on_webhook_request_received(
+    LcWebhookChannel  *channel,
+    LcWebhookEndpoint *endpoint,
+    const gchar       *body,
+    const gchar       *token_name,
+    gpointer           user_data
+){
+    LcApp             *self = LC_APP(user_data);
+    const gchar       *name;
+    const gchar       *mode;
+    GPtrArray         *targets;
+    WebhookFinishData *data;
+
+    (void)channel;
+    (void)token_name;
+
+    name    = lc_webhook_endpoint_get_name(endpoint);
+    mode    = lc_webhook_endpoint_get_mode(endpoint);
+    targets = lc_webhook_endpoint_get_targets(endpoint);
+
+    data = webhook_finish_data_new(self, name, targets);
+
+    if (g_str_equal(mode, "raw")) {
+        /* Raw mode: forward body directly to target */
+        webhook_send_to_channel(data, body);
+        webhook_finish_data_free(data);
+
+    } else if (g_str_equal(mode, "shell_command")) {
+        /* Shell command mode: substitute {{body}}, spawn, send stdout */
+        const gchar *cmd_template;
+        g_autofree gchar *cmd = NULL;
+        GSubprocessLauncher *launcher;
+        GSubprocess *proc;
+        GError *error = NULL;
+
+        cmd_template = lc_webhook_endpoint_get_shell_command(endpoint);
+        if (cmd_template == NULL) {
+            g_warning("Webhook '%s': shell_command mode but no command configured",
+                      name);
+            webhook_finish_data_free(data);
+            return;
+        }
+
+        /* Replace {{body}} placeholder */
+        {
+            g_auto(GStrv) parts = g_strsplit(cmd_template, "{{body}}", -1);
+            cmd = g_strjoinv(body, parts);
+        }
+
+        launcher = g_subprocess_launcher_new(
+            G_SUBPROCESS_FLAGS_STDOUT_PIPE | G_SUBPROCESS_FLAGS_STDERR_MERGE);
+
+        /* Use agent workspace as cwd if available */
+        {
+            const gchar *workspace;
+            workspace = lc_config_get_agent_workspace(self->config);
+            if (workspace != NULL)
+                g_subprocess_launcher_set_cwd(launcher, workspace);
+        }
+
+        proc = g_subprocess_launcher_spawn(launcher, &error,
+                                            "/bin/sh", "-c", cmd, NULL);
+        g_object_unref(launcher);
+
+        if (proc == NULL) {
+            g_warning("Webhook '%s': failed to spawn: %s",
+                      name, error->message);
+            g_clear_error(&error);
+            webhook_finish_data_free(data);
+            return;
+        }
+
+        g_subprocess_communicate_utf8_async(proc, NULL, NULL,
+                                             on_webhook_shell_finish, data);
+        g_object_unref(proc);
+
+    } else if (g_str_equal(mode, "prompt")) {
+        /* Prompt mode: substitute {{body}}, process through AI session */
+        const gchar      *prompt_template;
+        g_autofree gchar *rendered = NULL;
+        g_autofree gchar *session_key = NULL;
+        LcSession        *session;
+        LcInboundMessage *msg;
+
+        prompt_template = lc_webhook_endpoint_get_prompt(endpoint);
+        if (prompt_template == NULL) {
+            g_warning("Webhook '%s': prompt mode but no prompt configured",
+                      name);
+            webhook_finish_data_free(data);
+            return;
+        }
+
+        /* Replace {{body}} placeholder */
+        {
+            g_auto(GStrv) parts = g_strsplit(prompt_template, "{{body}}", -1);
+            rendered = g_strjoinv(body, parts);
+        }
+
+        session_key = g_strdup_printf("webhook::%s", name);
+
+        session = lc_session_manager_get_or_create(
+            self->session_manager, session_key);
+
+        if (session == NULL) {
+            g_warning("Webhook '%s': session limit reached, skipping", name);
+            webhook_finish_data_free(data);
+            return;
+        }
+
+        /* Build synthetic inbound message for the AI session */
+        msg = lc_inbound_message_new(
+            "webhook",     /* channel_id */
+            "webhook",     /* sender_id  */
+            name,          /* sender_name */
+            NULL,          /* room_id    */
+            NULL,          /* thread_id  */
+            rendered,      /* body       */
+            0              /* timestamp  */
+        );
+
+        lc_session_process_message_async(
+            session, msg, NULL,
+            on_webhook_ai_finish,
+            data
+        );
+
+        lc_inbound_message_free(msg);
+
+    } else {
+        g_warning("Webhook '%s': unknown mode '%s'", name, mode);
+        webhook_finish_data_free(data);
+    }
 }
 
 /* ------------------------------------------------------------------ */

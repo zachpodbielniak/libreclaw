@@ -30,6 +30,9 @@ typedef struct _LcAttachment LcAttachment;
 typedef struct _LcChannelManager LcChannelManager;
 typedef struct _LcMatrixChannel LcMatrixChannel;
 typedef struct _LcLocalChannel LcLocalChannel;
+typedef struct _LcWebhookChannel LcWebhookChannel;
+typedef struct _LcWebhookTarget LcWebhookTarget;
+typedef struct _LcWebhookEndpoint LcWebhookEndpoint;
 typedef struct _LcChannelInfo LcChannelInfo;
 
 /* Session types */

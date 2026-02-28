@@ -78,6 +78,10 @@ struct _LcConfig {
     GPtrArray   *room_configs;          /* (element-type LcRoomConfig) */
     gboolean     room_configs_parsed;
 
+    /* webhook endpoint cache */
+    GPtrArray   *webhook_endpoints;     /* (element-type LcWebhookEndpoint) */
+    gboolean     webhook_endpoints_parsed;
+
     /* smart routing config cache */
     LcRoutingConfig *routing_config;
     gboolean         routing_parsed;
@@ -182,6 +186,7 @@ lc_config_dispose(GObject *object)
     g_clear_pointer(&self->heartbeat_model, g_free);
     g_clear_pointer(&self->heartbeat_schedule, g_free);
     g_clear_pointer(&self->room_configs, g_ptr_array_unref);
+    g_clear_pointer(&self->webhook_endpoints, g_ptr_array_unref);
     g_clear_pointer(&self->routing_config, lc_routing_config_free);
     g_clear_pointer(&self->audio_config, lc_audio_config_free);
     g_clear_pointer(&self->channel_audio_configs, g_hash_table_unref);
@@ -251,6 +256,8 @@ lc_config_init(LcConfig *self)
     self->heartbeat_parsed        = FALSE;
     self->room_configs            = NULL;
     self->room_configs_parsed     = FALSE;
+    self->webhook_endpoints       = NULL;
+    self->webhook_endpoints_parsed = FALSE;
     self->startup_notify          = NULL;
 }
 
@@ -325,6 +332,8 @@ lc_config_load_from_path(
     self->heartbeat_parsed = FALSE;
     g_clear_pointer(&self->room_configs, g_ptr_array_unref);
     self->room_configs_parsed = FALSE;
+    g_clear_pointer(&self->webhook_endpoints, g_ptr_array_unref);
+    self->webhook_endpoints_parsed = FALSE;
     g_clear_pointer(&self->ai_models, g_strfreev);
     g_clear_pointer(&self->ai_providers, g_ptr_array_unref);
     self->ai_providers_parsed = FALSE;
@@ -2816,6 +2825,189 @@ lc_config_get_matrix_room_configs(LcConfig *self)
     }
 
     return self->room_configs;
+}
+
+/* ---- Webhook endpoint configuration ---- */
+
+/**
+ * lc_config_get_webhook_endpoints:
+ * @self: an #LcConfig
+ *
+ * Parses the channels.webhook.endpoints YAML sequence.
+ *
+ * Returns: (transfer none) (element-type LcWebhookEndpoint) (nullable):
+ *   array of #LcWebhookEndpoint, or %NULL if not configured
+ */
+GPtrArray *
+lc_config_get_webhook_endpoints(LcConfig *self)
+{
+    YamlMapping  *ch;
+    YamlSequence *seq;
+    guint         len;
+    guint         i;
+
+    g_return_val_if_fail(LC_IS_CONFIG(self), NULL);
+
+    if (self->webhook_endpoints_parsed)
+        return self->webhook_endpoints;
+
+    self->webhook_endpoints_parsed = TRUE;
+
+    ch = get_channel_mapping(self, "webhook");
+    if (ch == NULL)
+        return NULL;
+
+    seq = yaml_mapping_get_sequence_member(ch, "endpoints");
+    if (seq == NULL)
+        return NULL;
+
+    len = yaml_sequence_get_length(seq);
+    self->webhook_endpoints = g_ptr_array_new_with_free_func(
+        (GDestroyNotify)lc_webhook_endpoint_free);
+
+    for (i = 0; i < len; i++) {
+        YamlNode     *node;
+        YamlMapping  *entry;
+        const gchar  *name;
+        const gchar  *path;
+        const gchar  *mode;
+        const gchar  *shell_command;
+        const gchar  *prompt;
+        const gchar  *credentials_file;
+        YamlNode     *targets_node;
+        YamlSequence *targets_seq;
+        GPtrArray    *targets = NULL;
+        guint         ti;
+        guint         tlen;
+
+        node = yaml_sequence_get_element(seq, i);
+        if (yaml_node_get_node_type(node) != YAML_NODE_MAPPING) {
+            g_warning("Webhook endpoint entry %u: not a mapping, skipping", i);
+            continue;
+        }
+
+        entry = yaml_node_get_mapping(node);
+
+        name = yaml_mapping_get_string_member(entry, "name");
+        path = yaml_mapping_get_string_member(entry, "path");
+        mode = yaml_mapping_get_string_member(entry, "mode");
+
+        if (name == NULL || path == NULL || mode == NULL) {
+            g_warning("Webhook endpoint entry %u: missing required field "
+                      "(name/path/mode), skipping", i);
+            continue;
+        }
+
+        shell_command    = yaml_mapping_get_string_member(entry, "shell_command");
+        prompt           = yaml_mapping_get_string_member(entry, "prompt");
+        credentials_file = yaml_mapping_get_string_member(entry, "credentials_file");
+
+        /* Parse targets array */
+        targets_node = yaml_mapping_get_member(entry, "targets");
+        if (targets_node == NULL ||
+            yaml_node_get_node_type(targets_node) != YAML_NODE_SEQUENCE)
+        {
+            g_warning("Webhook endpoint '%s': missing or invalid 'targets' array, "
+                      "skipping", name);
+            continue;
+        }
+
+        targets_seq = yaml_node_get_sequence(targets_node);
+        tlen = yaml_sequence_get_length(targets_seq);
+        if (tlen == 0) {
+            g_warning("Webhook endpoint '%s': empty 'targets' array, skipping",
+                      name);
+            continue;
+        }
+
+        targets = g_ptr_array_new_with_free_func(
+            (GDestroyNotify)lc_webhook_target_free);
+
+        for (ti = 0; ti < tlen; ti++) {
+            YamlNode     *tnode;
+            YamlMapping  *tentry;
+            const gchar  *channel;
+            GPtrArray    *rooms = NULL;
+            GPtrArray    *users = NULL;
+            YamlNode     *arr_node;
+            YamlSequence *arr_seq;
+            guint         ai;
+            guint         alen;
+
+            tnode = yaml_sequence_get_element(targets_seq, ti);
+            if (yaml_node_get_node_type(tnode) != YAML_NODE_MAPPING) {
+                g_warning("Webhook endpoint '%s': target %u is not a mapping, "
+                          "skipping", name, ti);
+                continue;
+            }
+
+            tentry  = yaml_node_get_mapping(tnode);
+            channel = yaml_mapping_get_string_member(tentry, "channel");
+            if (channel == NULL) {
+                g_warning("Webhook endpoint '%s': target %u missing 'channel', "
+                          "skipping", name, ti);
+                continue;
+            }
+
+            /* Parse rooms array */
+            arr_node = yaml_mapping_get_member(tentry, "rooms");
+            if (arr_node != NULL &&
+                yaml_node_get_node_type(arr_node) == YAML_NODE_SEQUENCE)
+            {
+                arr_seq = yaml_node_get_sequence(arr_node);
+                alen = yaml_sequence_get_length(arr_seq);
+                if (alen > 0) {
+                    rooms = g_ptr_array_new_with_free_func(g_free);
+                    for (ai = 0; ai < alen; ai++) {
+                        const gchar *s = yaml_node_get_string(
+                            yaml_sequence_get_element(arr_seq, ai));
+                        if (s != NULL)
+                            g_ptr_array_add(rooms, g_strdup(s));
+                    }
+                }
+            }
+
+            /* Parse users array */
+            arr_node = yaml_mapping_get_member(tentry, "users");
+            if (arr_node != NULL &&
+                yaml_node_get_node_type(arr_node) == YAML_NODE_SEQUENCE)
+            {
+                arr_seq = yaml_node_get_sequence(arr_node);
+                alen = yaml_sequence_get_length(arr_seq);
+                if (alen > 0) {
+                    users = g_ptr_array_new_with_free_func(g_free);
+                    for (ai = 0; ai < alen; ai++) {
+                        const gchar *s = yaml_node_get_string(
+                            yaml_sequence_get_element(arr_seq, ai));
+                        if (s != NULL)
+                            g_ptr_array_add(users, g_strdup(s));
+                    }
+                }
+            }
+
+            g_ptr_array_add(targets,
+                            lc_webhook_target_new(channel, rooms, users));
+
+            if (rooms != NULL)
+                g_ptr_array_unref(rooms);
+            if (users != NULL)
+                g_ptr_array_unref(users);
+        }
+
+        if (targets->len > 0) {
+            g_ptr_array_add(self->webhook_endpoints,
+                            lc_webhook_endpoint_new(name, path, targets,
+                                                    mode, shell_command,
+                                                    prompt, credentials_file));
+        } else {
+            g_warning("Webhook endpoint '%s': no valid targets, skipping",
+                      name);
+        }
+
+        g_ptr_array_unref(targets);
+    }
+
+    return self->webhook_endpoints;
 }
 
 /* ---- Audio configuration ---- */

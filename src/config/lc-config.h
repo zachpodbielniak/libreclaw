@@ -769,6 +769,23 @@ lc_config_get_routing_config(LcConfig *self);
 GPtrArray *
 lc_config_get_matrix_room_configs(LcConfig *self);
 
+/* ---- Webhook endpoint configuration ---- */
+
+/**
+ * lc_config_get_webhook_endpoints:
+ * @self: an #LcConfig
+ *
+ * Parses the channels.webhook.endpoints YAML sequence as an array of
+ * webhook endpoint objects. Each element must be a mapping with "name",
+ * "path", "target_channel", and "mode" (required), plus optional
+ * "target_room", "shell_command", "prompt", and "credentials_file".
+ *
+ * Returns: (transfer none) (element-type LcWebhookEndpoint) (nullable):
+ *   a #GPtrArray of #LcWebhookEndpoint, or %NULL if not configured
+ */
+GPtrArray *
+lc_config_get_webhook_endpoints(LcConfig *self);
+
 /* ---- Audio configuration ---- */
 
 const LcAudioConfig *
