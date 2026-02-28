@@ -10,12 +10,22 @@
 #include "libreclaw.h"
 
 #include <cmark.h>
+#include <execinfo.h>
 #include <glib-unix.h>
 #include <glib/gstdio.h>
 #include <json-glib/json-glib.h>
 #include <libpq-fe.h>
 #include <string.h>
+#include <sys/prctl.h>
+#include <unistd.h>
 #include <yaml-glib.h>
+
+#ifndef PR_SET_PTRACER
+#define PR_SET_PTRACER      0x59616d61
+#endif
+#ifndef PR_SET_PTRACER_ANY
+#define PR_SET_PTRACER_ANY  ((unsigned long)-1)
+#endif
 
 /* How often (ms) to refresh the typing indicator during AI processing.
  * Matrix servers expire typing notifications after ~30s, so we refresh
@@ -235,6 +245,17 @@ static void on_upgrade_finish(GObject      *source,
 static gboolean restart_timeout_cb(gpointer user_data);
 
 static gboolean on_signal_quit(gpointer user_data);
+static gboolean on_signal_thread_dump(gpointer user_data);
+static gchar       *capture_thread_dump(void);
+static GSubprocess *try_spawn_gdb_thread_dump(void);
+
+static void on_cmd_thread_dump_gdb_finish(GObject      *source,
+                                          GAsyncResult *result,
+                                          gpointer      user_data);
+
+static void on_cron_thread_dump_gdb_finish(GObject      *source,
+                                           GAsyncResult *result,
+                                           gpointer      user_data);
 
 static gboolean on_heartbeat_timer(gpointer user_data);
 static gboolean on_heartbeat_schedule_tick(gpointer user_data);
@@ -2479,6 +2500,7 @@ lc_app_run(LcApp *self)
     /* ---- 11. Set up signal handlers and run main loop ---- */
     g_unix_signal_add(SIGINT,  on_signal_quit, self);
     g_unix_signal_add(SIGTERM, on_signal_quit, self);
+    g_unix_signal_add(SIGUSR1, on_signal_thread_dump, self);
 
     self->main_loop = g_main_loop_new(NULL, FALSE);
     g_info("Entering main loop");
@@ -2547,6 +2569,194 @@ on_signal_quit(gpointer user_data)
     g_info("Received termination signal, initiating shutdown");
     lc_app_quit(self);
     return G_SOURCE_REMOVE;
+}
+
+/**
+ * capture_thread_dump:
+ *
+ * Captures a backtrace of the current thread using backtrace() and
+ * backtrace_symbols() from execinfo.h. Returns the result as a
+ * markdown-formatted string suitable for posting to a chat channel.
+ *
+ * Returns: (transfer full): a newly allocated string; free with g_free()
+ */
+static gchar *
+capture_thread_dump(void)
+{
+    void   *frames[128];
+    char  **symbols;
+    int     depth;
+    int     i;
+    GString *buf;
+
+    depth   = backtrace(frames, G_N_ELEMENTS(frames));
+    symbols = backtrace_symbols(frames, depth);
+
+    buf = g_string_new(NULL);
+    g_string_append_printf(buf,
+        "**Thread dump** — PID %d, %d frames\n\n```\n",
+        (int)getpid(), depth);
+
+    if (symbols != NULL) {
+        for (i = 0; i < depth; i++)
+            g_string_append_printf(buf, "#%-3d  %s\n", i, symbols[i]);
+        free(symbols);
+    } else {
+        g_string_append(buf, "(backtrace_symbols returned NULL)\n");
+    }
+
+    g_string_append(buf, "```");
+
+    return g_string_free(buf, FALSE);
+}
+
+/**
+ * try_spawn_gdb_thread_dump:
+ *
+ * Attempts to spawn gdb to capture a full thread dump (all threads)
+ * of the current process. Uses prctl(PR_SET_PTRACER) to allow gdb
+ * to attach without sudo on systems with Yama LSM (ptrace_scope=1).
+ *
+ * Returns: (transfer full) (nullable): a #GSubprocess on success,
+ *   or %NULL if gdb is not in PATH or spawning failed.
+ */
+static GSubprocess *
+try_spawn_gdb_thread_dump(void)
+{
+    g_autofree gchar *gdb_path = NULL;
+    g_autofree gchar *pid_str  = NULL;
+    GSubprocess      *proc;
+    GError           *error = NULL;
+
+    gdb_path = g_find_program_in_path("gdb");
+    if (gdb_path == NULL)
+        return NULL;
+
+    pid_str = g_strdup_printf("%d", (int)getpid());
+
+    /* Allow gdb to attach without sudo (Yama ptrace_scope=1).
+     * Re-restricted in the finish callback after gdb detaches. */
+    prctl(PR_SET_PTRACER, PR_SET_PTRACER_ANY, 0, 0, 0);
+
+    proc = g_subprocess_new(
+        G_SUBPROCESS_FLAGS_STDOUT_PIPE | G_SUBPROCESS_FLAGS_STDERR_MERGE,
+        &error,
+        gdb_path, "--batch", "-q",
+        "-p", pid_str,
+        "-ex", "thread apply all bt full",
+        NULL);
+
+    if (proc == NULL) {
+        g_warning("thread_dump: gdb spawn failed: %s", error->message);
+        g_error_free(error);
+        prctl(PR_SET_PTRACER, 0, 0, 0, 0);
+        return NULL;
+    }
+
+    return proc;
+}
+
+/**
+ * on_cmd_thread_dump_gdb_finish:
+ * @source: the gdb #GSubprocess
+ * @result: the async result
+ * @user_data: a #CommandDispatchData (owned, must be freed)
+ *
+ * Completion callback for gdb-based thread dump from a command.
+ * Falls back to backtrace() if gdb failed.
+ */
+static void
+on_cmd_thread_dump_gdb_finish(
+    GObject      *source,
+    GAsyncResult *result,
+    gpointer      user_data
+){
+    GSubprocess         *proc = G_SUBPROCESS(source);
+    CommandDispatchData *data = (CommandDispatchData *)user_data;
+    g_autofree gchar    *stdout_buf = NULL;
+    GError              *error = NULL;
+
+    /* Re-restrict ptrace now that gdb has detached */
+    prctl(PR_SET_PTRACER, 0, 0, 0, 0);
+
+    g_subprocess_communicate_utf8_finish(proc, result,
+                                         &stdout_buf, NULL, &error);
+
+    if (error != NULL) {
+        g_autofree gchar *dump = NULL;
+
+        g_warning("thread_dump: gdb failed: %s, using backtrace() fallback",
+                  error->message);
+        g_error_free(error);
+        dump = capture_thread_dump();
+        command_send_response(data, dump);
+
+    } else if (!g_subprocess_get_successful(proc)) {
+        g_autofree gchar *dump = NULL;
+
+        g_warning("thread_dump: gdb exited non-zero, using backtrace() fallback");
+        dump = capture_thread_dump();
+        command_send_response(data, dump);
+
+    } else if (stdout_buf != NULL && stdout_buf[0] != '\0') {
+        g_autofree gchar *formatted = NULL;
+
+        formatted = g_strdup_printf(
+            "**Thread dump** (gdb, PID %d)\n\n```\n%s\n```",
+            (int)getpid(), g_strstrip(stdout_buf));
+        command_send_response(data, formatted);
+
+    } else {
+        g_autofree gchar *dump = NULL;
+
+        dump = capture_thread_dump();
+        command_send_response(data, dump);
+    }
+
+    command_dispatch_data_free(data);
+}
+
+
+/**
+ * on_signal_thread_dump:
+ * @user_data: the #LcApp instance (unused)
+ *
+ * SIGUSR1 handler. Dumps a backtrace of the current thread to stderr
+ * via g_warning() so each frame appears as a separate journalctl entry.
+ * No sudo or external tools required.
+ *
+ * Trigger with: kill -USR1 $(pidof libreclaw)
+ *
+ * Returns: %G_SOURCE_CONTINUE (handler stays registered)
+ */
+static gboolean
+on_signal_thread_dump(gpointer user_data)
+{
+    void   *frames[128];
+    char  **symbols;
+    int     depth;
+    int     i;
+
+    (void)user_data;
+
+    depth   = backtrace(frames, G_N_ELEMENTS(frames));
+    symbols = backtrace_symbols(frames, depth);
+
+    g_warning("===== THREAD DUMP (SIGUSR1) =====");
+    g_warning("PID: %d  |  Frames: %d", (int)getpid(), depth);
+
+    if (symbols != NULL) {
+        for (i = 0; i < depth; i++)
+            g_warning("  #%d  %s", i, symbols[i]);
+        free(symbols);
+    } else {
+        g_warning("  (backtrace_symbols returned NULL)");
+        backtrace_symbols_fd(frames, depth, STDERR_FILENO);
+    }
+
+    g_warning("===== END THREAD DUMP =====");
+
+    return G_SOURCE_CONTINUE;
 }
 
 /**
@@ -4268,6 +4478,27 @@ on_message_received(
                                     ddata);
                                 g_object_unref(proc);
                             }
+                        } else if (kind == LC_CRON_PAYLOAD_THREAD_DUMP) {
+                            /* Try gdb for all-thread dump; fall back to
+                             * backtrace() if gdb is unavailable or fails. */
+                            GSubprocess *proc;
+
+                            g_info("Command '!%s': capturing thread dump", name);
+                            proc = try_spawn_gdb_thread_dump();
+                            if (proc != NULL) {
+                                g_subprocess_communicate_utf8_async(
+                                    proc, NULL, NULL,
+                                    on_cmd_thread_dump_gdb_finish,
+                                    ddata);
+                                g_object_unref(proc);
+                            } else {
+                                g_autofree gchar *dump = NULL;
+
+                                dump = capture_thread_dump();
+                                command_send_response(ddata, dump);
+                                command_dispatch_data_free(ddata);
+                            }
+
                         } else {
                             /* AI prompt command */
                             g_autofree gchar *cmd_session_key = NULL;
@@ -5699,6 +5930,26 @@ on_cron_job_triggered(
         );
 
         lc_inbound_message_free(msg);
+    } else if (kind == LC_CRON_PAYLOAD_THREAD_DUMP) {
+        /* Try gdb for all-thread dump; fall back to backtrace()
+         * if gdb is unavailable or fails. */
+        GSubprocess *proc;
+
+        g_info("Cron '%s': capturing thread dump", name);
+        proc = try_spawn_gdb_thread_dump();
+        if (proc != NULL) {
+            g_subprocess_communicate_utf8_async(
+                proc, NULL, NULL,
+                on_cron_thread_dump_gdb_finish,
+                data);
+            g_object_unref(proc);
+        } else {
+            g_autofree gchar *dump = NULL;
+
+            dump = capture_thread_dump();
+            cron_send_to_channel(data, dump);
+            cron_finish_data_free(data);
+        }
     } else {
         cron_finish_data_free(data);
     }
@@ -5752,6 +6003,67 @@ on_cron_shell_finish(
         if (stdout_buf != NULL && stdout_buf[0] != '\0')
             g_warning("Cron '%s' output: %s", data->name,
                       g_strstrip(stdout_buf));
+    }
+
+    cron_finish_data_free(data);
+}
+
+/**
+ * on_cron_thread_dump_gdb_finish:
+ * @source: the gdb #GSubprocess
+ * @result: the async result
+ * @user_data: a #CronFinishData (owned, must be freed)
+ *
+ * Completion callback for gdb-based thread dump from a cron job.
+ * Falls back to backtrace() if gdb failed.
+ */
+static void
+on_cron_thread_dump_gdb_finish(
+    GObject      *source,
+    GAsyncResult *result,
+    gpointer      user_data
+){
+    GSubprocess    *proc = G_SUBPROCESS(source);
+    CronFinishData *data = (CronFinishData *)user_data;
+    g_autofree gchar *stdout_buf = NULL;
+    GError           *error = NULL;
+
+    /* Re-restrict ptrace now that gdb has detached */
+    prctl(PR_SET_PTRACER, 0, 0, 0, 0);
+
+    g_subprocess_communicate_utf8_finish(proc, result,
+                                         &stdout_buf, NULL, &error);
+
+    if (error != NULL) {
+        g_autofree gchar *dump = NULL;
+
+        g_warning("Cron '%s': gdb failed: %s, using backtrace() fallback",
+                  data->name, error->message);
+        g_error_free(error);
+        dump = capture_thread_dump();
+        cron_send_to_channel(data, dump);
+
+    } else if (!g_subprocess_get_successful(proc)) {
+        g_autofree gchar *dump = NULL;
+
+        g_warning("Cron '%s': gdb exited non-zero, using backtrace() fallback",
+                  data->name);
+        dump = capture_thread_dump();
+        cron_send_to_channel(data, dump);
+
+    } else if (stdout_buf != NULL && stdout_buf[0] != '\0') {
+        g_autofree gchar *formatted = NULL;
+
+        formatted = g_strdup_printf(
+            "**Thread dump** (gdb, PID %d)\n\n```\n%s\n```",
+            (int)getpid(), g_strstrip(stdout_buf));
+        cron_send_to_channel(data, formatted);
+
+    } else {
+        g_autofree gchar *dump = NULL;
+
+        dump = capture_thread_dump();
+        cron_send_to_channel(data, dump);
     }
 
     cron_finish_data_free(data);

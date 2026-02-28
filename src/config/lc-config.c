@@ -134,8 +134,8 @@ expand_tilde(const gchar *path)
  * parse_payload_kind:
  * @str: the string representation of a payload kind
  *
- * Converts the YAML string "shell_command" or "ai_prompt" into
- * the corresponding #LcCronPayloadKind enum value.
+ * Converts a YAML payload_kind string into the corresponding
+ * #LcCronPayloadKind enum value.
  *
  * Returns: the parsed enum, defaulting to %LC_CRON_PAYLOAD_SHELL_COMMAND
  */
@@ -148,6 +148,8 @@ parse_payload_kind(const gchar *str)
         return LC_CRON_PAYLOAD_AI_PROMPT;
     if (g_str_equal(str, "report"))
         return LC_CRON_PAYLOAD_REPORT;
+    if (g_str_equal(str, "thread_dump"))
+        return LC_CRON_PAYLOAD_THREAD_DUMP;
     return LC_CRON_PAYLOAD_SHELL_COMMAND;
 }
 
@@ -1852,7 +1854,8 @@ lc_config_get_cron_jobs(LcConfig *self)
         if (kind_str != NULL &&
             !g_str_equal(kind_str, "shell_command") &&
             !g_str_equal(kind_str, "ai_prompt") &&
-            !g_str_equal(kind_str, "report"))
+            !g_str_equal(kind_str, "report") &&
+            !g_str_equal(kind_str, "thread_dump"))
         {
             g_warning("Cron '%s': unknown payload_kind '%s', "
                       "defaulting to shell_command",
@@ -1860,12 +1863,17 @@ lc_config_get_cron_jobs(LcConfig *self)
         }
 
         /* pick the right payload key based on kind */
-        if (kind == LC_CRON_PAYLOAD_AI_PROMPT)
+        if (kind == LC_CRON_PAYLOAD_THREAD_DUMP) {
+            /* thread_dump is self-contained; pass empty string to satisfy
+             * the non-null assertion in lc_cron_job_new(). */
+            payload = "";
+        } else if (kind == LC_CRON_PAYLOAD_AI_PROMPT) {
             payload = yaml_mapping_get_string_member(entry, "prompt");
-        else if (kind == LC_CRON_PAYLOAD_REPORT)
+        } else if (kind == LC_CRON_PAYLOAD_REPORT) {
             payload = yaml_mapping_get_string_member(entry, "template");
-        else
+        } else {
             payload = yaml_mapping_get_string_member(entry, "command");
+        }
 
         if (payload == NULL) {
             const gchar *key_name;
@@ -2032,7 +2040,8 @@ lc_config_get_commands(LcConfig *self)
         /* Warn on unrecognized payload_kind values */
         if (kind_str != NULL &&
             !g_str_equal(kind_str, "shell_command") &&
-            !g_str_equal(kind_str, "ai_prompt"))
+            !g_str_equal(kind_str, "ai_prompt") &&
+            !g_str_equal(kind_str, "thread_dump"))
         {
             g_warning("Command '%s': unknown payload_kind '%s', "
                       "defaulting to shell_command",
@@ -2040,10 +2049,15 @@ lc_config_get_commands(LcConfig *self)
         }
 
         /* pick the right payload key based on kind */
-        if (kind == LC_CRON_PAYLOAD_AI_PROMPT)
+        if (kind == LC_CRON_PAYLOAD_THREAD_DUMP) {
+            /* thread_dump is self-contained; pass empty string to satisfy
+             * the non-null assertion in lc_command_new(). */
+            payload = "";
+        } else if (kind == LC_CRON_PAYLOAD_AI_PROMPT) {
             payload = yaml_mapping_get_string_member(entry, "prompt");
-        else
+        } else {
             payload = yaml_mapping_get_string_member(entry, "command");
+        }
 
         if (payload == NULL) {
             g_warning("Command '%s': missing '%s' for payload_kind '%s', "

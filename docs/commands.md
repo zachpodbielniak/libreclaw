@@ -214,7 +214,7 @@ commands:
 |-------|------|----------|-------------|
 | `name` | string | yes | Trigger word without the `!` prefix |
 | `description` | string | no | One-line description shown in `!help` |
-| `payload_kind` | string | yes | `"shell_command"` or `"ai_prompt"` |
+| `payload_kind` | string | yes | `"shell_command"`, `"ai_prompt"`, or `"thread_dump"` |
 | `command` | string | conditional | Shell command (when `payload_kind` is `shell_command`) |
 | `prompt` | string | conditional | AI prompt (when `payload_kind` is `ai_prompt`) |
 | `channels` | string[] | no | Room IDs where this command is available. Omit for all rooms. |
@@ -230,12 +230,73 @@ session (session key: `command::<name>`). The AI's response is
 returned. This session is separate from the user's conversation
 session.
 
+**`thread_dump`** -- Captures a stack trace of all threads in the
+LibreClaw process and returns it as a markdown codeblock. This is a
+built-in diagnostic command that requires no `command` or `prompt`
+field. See the `!thread_dump` section below.
+
 ### Room Restriction
 
 If `channels` is set, the command is only available in the listed
 rooms. It is hidden from `!help` in other rooms and will not match
 if invoked there. If `channels` is omitted, the command is available
 everywhere.
+
+### `!thread_dump` Command
+
+The `thread_dump` command captures an in-process stack backtrace of all
+threads in LibreClaw and returns it as a markdown codeblock response.
+
+**Configuration:**
+
+```yaml
+commands:
+  - name: "thread_dump"
+    description: "Capture in-process stack backtrace"
+    payload_kind: "thread_dump"
+    channels:
+      - "!admin-room:matrix.example.com"
+```
+
+**Behavior:**
+
+1. **Prefers gdb**: If `gdb` is found in PATH, it spawns `gdb --batch -q`
+   to attach to the LibreClaw process and runs `thread apply all bt full`
+   to get a full stack backtrace of all threads.
+
+2. **Fallback to backtrace()**: If gdb is not available or fails to spawn,
+   LibreClaw falls back to the in-process `backtrace()` function from
+   libc. This captures only the current thread's stack.
+
+3. **Ptrace permissions**: On systems with Yama LSM (ptrace_scope=1),
+   gdb normally requires `sudo` or CAP_SYS_PTRACE. The thread_dump
+   command uses `prctl(PR_SET_PTRACER, PR_SET_PTRACER_ANY)` to allow
+   gdb to attach without elevated privileges.
+
+4. **Output**: The result is formatted as a markdown codeblock and posted
+   back to the channel where the command was requested.
+
+**Journalctl logging:**
+
+When the SIGUSR1 signal is sent to LibreClaw (e.g., from the command
+line), a thread dump is also logged to journalctl via the GLib logging
+system.
+
+```bash
+kill -USR1 $(pgrep libreclaw)
+journalctl --user -u libreclaw.service | grep "Thread dump"
+```
+
+**Example configuration:**
+
+```yaml
+commands:
+  - name: "thread_dump"
+    description: "Capture LibreClaw stack backtrace (all threads via gdb, fallback to current thread)"
+    payload_kind: "thread_dump"
+    channels:
+      - "!admin-room:matrix.example.com"
+```
 
 ---
 

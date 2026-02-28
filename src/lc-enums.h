@@ -53,13 +53,16 @@ typedef enum {
  * LcCronPayloadKind:
  * @LC_CRON_PAYLOAD_SHELL_COMMAND: execute a shell command
  * @LC_CRON_PAYLOAD_AI_PROMPT: send a prompt through an AI session
+ * @LC_CRON_PAYLOAD_REPORT: render a template-based report
+ * @LC_CRON_PAYLOAD_THREAD_DUMP: capture an in-process stack backtrace
  *
- * Specifies what action a cron job performs when triggered.
+ * Specifies what action a cron job or command performs when triggered.
  */
 typedef enum {
     LC_CRON_PAYLOAD_SHELL_COMMAND,
     LC_CRON_PAYLOAD_AI_PROMPT,
-    LC_CRON_PAYLOAD_REPORT
+    LC_CRON_PAYLOAD_REPORT,
+    LC_CRON_PAYLOAD_THREAD_DUMP
 } LcCronPayloadKind;
 
 /**
