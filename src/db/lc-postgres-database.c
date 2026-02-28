@@ -75,6 +75,7 @@ struct _LcPostgresDatabase
 {
     GObject   parent_instance;
     PGconn   *conn;
+    GMutex    lock;   /* serialize all PGconn access (not thread-safe) */
 };
 
 static void lc_postgres_database_iface_init(LcDatabaseInterface *iface);
@@ -122,10 +123,14 @@ postgres_open(LcDatabase *base, const gchar *connstr, GError **error)
 {
     LcPostgresDatabase *self = LC_POSTGRES_DATABASE(base);
     PGresult           *res;
+    gboolean            ok = TRUE;
+
+    g_mutex_lock(&self->lock);
 
     if (self->conn != NULL) {
         g_set_error_literal(error, LC_ERROR, LC_ERROR_DATABASE,
                             "Database already open");
+        g_mutex_unlock(&self->lock);
         return FALSE;
     }
 
@@ -136,6 +141,7 @@ postgres_open(LcDatabase *base, const gchar *connstr, GError **error)
                     PQerrorMessage(self->conn));
         PQfinish(self->conn);
         self->conn = NULL;
+        g_mutex_unlock(&self->lock);
         return FALSE;
     }
 
@@ -148,13 +154,16 @@ postgres_open(LcDatabase *base, const gchar *connstr, GError **error)
         PQclear(res);
         PQfinish(self->conn);
         self->conn = NULL;
+        g_mutex_unlock(&self->lock);
         return FALSE;
     }
     PQclear(res);
 
     g_info("PostgreSQL database opened: %s",
            PQhost(self->conn) ? PQhost(self->conn) : "(local)");
-    return TRUE;
+
+    g_mutex_unlock(&self->lock);
+    return ok;
 }
 
 static void
@@ -162,17 +171,24 @@ postgres_close(LcDatabase *base)
 {
     LcPostgresDatabase *self = LC_POSTGRES_DATABASE(base);
 
+    g_mutex_lock(&self->lock);
     if (self->conn != NULL) {
         PQfinish(self->conn);
         self->conn = NULL;
     }
+    g_mutex_unlock(&self->lock);
 }
 
 static gboolean
 postgres_is_open(LcDatabase *base)
 {
     LcPostgresDatabase *self = LC_POSTGRES_DATABASE(base);
-    return self->conn != NULL;
+    gboolean            open;
+
+    g_mutex_lock(&self->lock);
+    open = self->conn != NULL;
+    g_mutex_unlock(&self->lock);
+    return open;
 }
 
 /*
@@ -194,6 +210,7 @@ postgres_exec(LcDatabase *base, const gchar *sql, GError **error)
 
     g_return_val_if_fail(self->conn != NULL, FALSE);
 
+    g_mutex_lock(&self->lock);
     res = PQexec(self->conn, sql);
     if (PQresultStatus(res) != PGRES_COMMAND_OK &&
         PQresultStatus(res) != PGRES_TUPLES_OK)
@@ -201,10 +218,12 @@ postgres_exec(LcDatabase *base, const gchar *sql, GError **error)
         g_set_error(error, LC_ERROR, LC_ERROR_DATABASE,
                     "SQL exec failed: %s", PQerrorMessage(self->conn));
         PQclear(res);
+        g_mutex_unlock(&self->lock);
         return FALSE;
     }
 
     PQclear(res);
+    g_mutex_unlock(&self->lock);
     return TRUE;
 }
 
@@ -241,6 +260,7 @@ postgres_save_session(
     params[5] = null_safe(prompt_preview);
     params[6] = created_str;
 
+    g_mutex_lock(&self->lock);
     res = PQexecParams(self->conn,
         "INSERT INTO sessions "
         "(session_key, ai_session_id, sender, channel, room, "
@@ -259,10 +279,12 @@ postgres_save_session(
     if (PQresultStatus(res) != PGRES_COMMAND_OK) {
         set_pg_error(error, self->conn, "save_session");
         PQclear(res);
+        g_mutex_unlock(&self->lock);
         return FALSE;
     }
 
     PQclear(res);
+    g_mutex_unlock(&self->lock);
     return TRUE;
 }
 
@@ -276,6 +298,7 @@ postgres_load_sessions(LcDatabase *base, GError **error)
 
     g_return_val_if_fail(self->conn != NULL, NULL);
 
+    g_mutex_lock(&self->lock);
     res = PQexecParams(self->conn,
         "SELECT session_key, ai_session_id, sender, channel, room, "
         "       prompt_preview, created_at "
@@ -285,6 +308,7 @@ postgres_load_sessions(LcDatabase *base, GError **error)
     if (PQresultStatus(res) != PGRES_TUPLES_OK) {
         set_pg_error(error, self->conn, "load_sessions");
         PQclear(res);
+        g_mutex_unlock(&self->lock);
         return NULL;
     }
 
@@ -304,6 +328,7 @@ postgres_load_sessions(LcDatabase *base, GError **error)
     }
 
     PQclear(res);
+    g_mutex_unlock(&self->lock);
     return rows;
 }
 
@@ -321,6 +346,8 @@ postgres_remove_session(
 
     /* Mark inactive instead of deleting to preserve history */
     params[0] = session_key;
+
+    g_mutex_lock(&self->lock);
     res = PQexecParams(self->conn,
         "UPDATE sessions SET active = 0 WHERE session_key = $1",
         1, NULL, params, NULL, NULL, 0);
@@ -328,10 +355,12 @@ postgres_remove_session(
     if (PQresultStatus(res) != PGRES_COMMAND_OK) {
         set_pg_error(error, self->conn, "remove_session");
         PQclear(res);
+        g_mutex_unlock(&self->lock);
         return FALSE;
     }
 
     PQclear(res);
+    g_mutex_unlock(&self->lock);
     return TRUE;
 }
 
@@ -366,6 +395,7 @@ postgres_save_archived_session(
     params[3] = created_str;
     params[4] = closed_str;
 
+    g_mutex_lock(&self->lock);
     res = PQexecParams(self->conn,
         "INSERT INTO archived_sessions "
         "(key, ai_session_id, prompt_preview, created_at, closed_at) "
@@ -375,10 +405,12 @@ postgres_save_archived_session(
     if (PQresultStatus(res) != PGRES_COMMAND_OK) {
         set_pg_error(error, self->conn, "save_archived_session");
         PQclear(res);
+        g_mutex_unlock(&self->lock);
         return FALSE;
     }
 
     PQclear(res);
+    g_mutex_unlock(&self->lock);
     return TRUE;
 }
 
@@ -392,6 +424,7 @@ postgres_load_archived_sessions(LcDatabase *base, GError **error)
 
     g_return_val_if_fail(self->conn != NULL, NULL);
 
+    g_mutex_lock(&self->lock);
     res = PQexecParams(self->conn,
         "SELECT key, ai_session_id, prompt_preview, created_at, closed_at "
         "FROM archived_sessions ORDER BY closed_at DESC",
@@ -400,6 +433,7 @@ postgres_load_archived_sessions(LcDatabase *base, GError **error)
     if (PQresultStatus(res) != PGRES_TUPLES_OK) {
         set_pg_error(error, self->conn, "load_archived_sessions");
         PQclear(res);
+        g_mutex_unlock(&self->lock);
         return NULL;
     }
 
@@ -417,6 +451,7 @@ postgres_load_archived_sessions(LcDatabase *base, GError **error)
     }
 
     PQclear(res);
+    g_mutex_unlock(&self->lock);
     return rows;
 }
 
@@ -433,6 +468,8 @@ postgres_remove_archived_session(
     g_return_val_if_fail(self->conn != NULL, FALSE);
 
     params[0] = ai_session_id;
+
+    g_mutex_lock(&self->lock);
     res = PQexecParams(self->conn,
         "DELETE FROM archived_sessions WHERE ai_session_id = $1",
         1, NULL, params, NULL, NULL, 0);
@@ -440,10 +477,12 @@ postgres_remove_archived_session(
     if (PQresultStatus(res) != PGRES_COMMAND_OK) {
         set_pg_error(error, self->conn, "remove_archived_session");
         PQclear(res);
+        g_mutex_unlock(&self->lock);
         return FALSE;
     }
 
     PQclear(res);
+    g_mutex_unlock(&self->lock);
     return TRUE;
 }
 
@@ -482,6 +521,7 @@ postgres_save_message(
     params[6] = null_safe(body_preview);
     params[7] = received_str;
 
+    g_mutex_lock(&self->lock);
     res = PQexecParams(self->conn,
         "INSERT INTO messages "
         "(id, session_key, ai_session_id, channel, room, sender, "
@@ -500,10 +540,12 @@ postgres_save_message(
     if (PQresultStatus(res) != PGRES_COMMAND_OK) {
         set_pg_error(error, self->conn, "save_message");
         PQclear(res);
+        g_mutex_unlock(&self->lock);
         return FALSE;
     }
 
     PQclear(res);
+    g_mutex_unlock(&self->lock);
     return TRUE;
 }
 
@@ -517,6 +559,7 @@ postgres_load_messages(LcDatabase *base, GError **error)
 
     g_return_val_if_fail(self->conn != NULL, NULL);
 
+    g_mutex_lock(&self->lock);
     res = PQexecParams(self->conn,
         "SELECT id, session_key, ai_session_id, channel, room, "
         "       sender, body_preview, received_at "
@@ -526,6 +569,7 @@ postgres_load_messages(LcDatabase *base, GError **error)
     if (PQresultStatus(res) != PGRES_TUPLES_OK) {
         set_pg_error(error, self->conn, "load_messages");
         PQclear(res);
+        g_mutex_unlock(&self->lock);
         return NULL;
     }
 
@@ -546,6 +590,7 @@ postgres_load_messages(LcDatabase *base, GError **error)
     }
 
     PQclear(res);
+    g_mutex_unlock(&self->lock);
     return rows;
 }
 
@@ -562,6 +607,8 @@ postgres_remove_message(
     g_return_val_if_fail(self->conn != NULL, FALSE);
 
     params[0] = id;
+
+    g_mutex_lock(&self->lock);
     res = PQexecParams(self->conn,
         "DELETE FROM messages WHERE id = $1",
         1, NULL, params, NULL, NULL, 0);
@@ -569,10 +616,12 @@ postgres_remove_message(
     if (PQresultStatus(res) != PGRES_COMMAND_OK) {
         set_pg_error(error, self->conn, "remove_message");
         PQclear(res);
+        g_mutex_unlock(&self->lock);
         return FALSE;
     }
 
     PQclear(res);
+    g_mutex_unlock(&self->lock);
     return TRUE;
 }
 
@@ -586,12 +635,14 @@ postgres_load_next_seq(LcDatabase *base)
     if (self->conn == NULL)
         return 1;
 
+    g_mutex_lock(&self->lock);
     res = PQexecParams(self->conn,
         "SELECT value FROM metadata WHERE key = 'next_seq'",
         0, NULL, NULL, NULL, NULL, 0);
 
     if (PQresultStatus(res) != PGRES_TUPLES_OK || PQntuples(res) == 0) {
         PQclear(res);
+        g_mutex_unlock(&self->lock);
         return 1;
     }
 
@@ -609,6 +660,7 @@ postgres_load_next_seq(LcDatabase *base)
     }
 
     PQclear(res);
+    g_mutex_unlock(&self->lock);
     return val;
 }
 
@@ -625,6 +677,7 @@ postgres_save_next_seq(LcDatabase *base, guint seq, GError **error)
     val = g_strdup_printf("%u", seq);
     params[0] = val;
 
+    g_mutex_lock(&self->lock);
     res = PQexecParams(self->conn,
         "INSERT INTO metadata (key, value) VALUES ('next_seq', $1) "
         "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
@@ -633,10 +686,12 @@ postgres_save_next_seq(LcDatabase *base, guint seq, GError **error)
     if (PQresultStatus(res) != PGRES_COMMAND_OK) {
         set_pg_error(error, self->conn, "save_next_seq");
         PQclear(res);
+        g_mutex_unlock(&self->lock);
         return FALSE;
     }
 
     PQclear(res);
+    g_mutex_unlock(&self->lock);
     return TRUE;
 }
 
@@ -674,6 +729,7 @@ postgres_add_audit_entry(
     params[5] = session_key;
     params[6] = detail;
 
+    g_mutex_lock(&self->lock);
     res = PQexecParams(self->conn,
         "INSERT INTO audit_log "
         "(timestamp, action, channel, room, sender, session_key, detail) "
@@ -683,10 +739,12 @@ postgres_add_audit_entry(
     if (PQresultStatus(res) != PGRES_COMMAND_OK) {
         set_pg_error(error, self->conn, "add_audit_entry");
         PQclear(res);
+        g_mutex_unlock(&self->lock);
         return FALSE;
     }
 
     PQclear(res);
+    g_mutex_unlock(&self->lock);
     return TRUE;
 }
 
@@ -744,6 +802,7 @@ postgres_query_audit(
         g_ptr_array_add(param_values, limit_str);
     }
 
+    g_mutex_lock(&self->lock);
     res = PQexecParams(self->conn, sql->str,
                        (gint)param_values->len, NULL,
                        (const gchar * const *)param_values->pdata,
@@ -755,6 +814,7 @@ postgres_query_audit(
     if (PQresultStatus(res) != PGRES_TUPLES_OK) {
         set_pg_error(error, self->conn, "query_audit");
         PQclear(res);
+        g_mutex_unlock(&self->lock);
         return NULL;
     }
 
@@ -775,6 +835,7 @@ postgres_query_audit(
     }
 
     PQclear(res);
+    g_mutex_unlock(&self->lock);
     return rows;
 }
 
@@ -787,10 +848,13 @@ lc_postgres_database_dispose(GObject *object)
 {
     LcPostgresDatabase *self = LC_POSTGRES_DATABASE(object);
 
+    g_mutex_lock(&self->lock);
     if (self->conn != NULL) {
         PQfinish(self->conn);
         self->conn = NULL;
     }
+    g_mutex_unlock(&self->lock);
+    g_mutex_clear(&self->lock);
 
     G_OBJECT_CLASS(lc_postgres_database_parent_class)->dispose(object);
 }
@@ -807,6 +871,7 @@ static void
 lc_postgres_database_init(LcPostgresDatabase *self)
 {
     self->conn = NULL;
+    g_mutex_init(&self->lock);
 }
 
 static void
