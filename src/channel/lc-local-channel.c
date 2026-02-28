@@ -210,20 +210,20 @@ on_line_read(
     lc_inbound_message_free(msg);
     g_free(line);
 
-    /* Start spinner — defer prompt and read until after AI responds */
+    /*
+     * Security/correctness: start the spinner and return here.  The read
+     * loop is intentionally NOT resumed at this point.  Resuming here
+     * would allow a second user input to arrive while the AI is still
+     * processing the first, interleaving messages and corrupting session
+     * state.
+     *
+     * The read loop re-enters via on_message_written() once the AI
+     * response has been written to stdout (see send_message_async below).
+     * The dead code block that previously followed this return has been
+     * removed to prevent future maintainers from accidentally un-deferring
+     * the read loop and re-introducing the race condition.
+     */
     self->spinner = spinner_start();
-    return;
-
-    /* Write the prompt and read the next line */
-    if (self->prompt != NULL && self->stdout_stream != NULL) {
-        g_output_stream_write_all_async(
-            self->stdout_stream,
-            self->prompt, strlen(self->prompt),
-            G_PRIORITY_DEFAULT, NULL,
-            on_prompt_written, self);
-    } else {
-        read_next_line(self);
-    }
 }
 
 /**

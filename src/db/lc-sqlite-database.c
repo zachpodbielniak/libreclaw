@@ -181,6 +181,17 @@ sqlite_is_open(LcDatabase *base)
     return self->db != NULL;
 }
 
+/*
+ * sqlite_exec — execute a compile-time constant SQL statement.
+ *
+ * Security: this function MUST only ever be called with a compile-time
+ * constant SQL literal (schema DDL, PRAGMA, etc.).  It passes the
+ * string directly to sqlite3_exec() without parameter binding, so any
+ * call that constructs the SQL from runtime data would introduce SQL
+ * injection.  For queries that include runtime values use
+ * sqlite3_prepare_v2() + sqlite3_bind_*() instead, as is done for every
+ * other statement in this file.
+ */
 static gboolean
 sqlite_exec(LcDatabase *base, const gchar *sql, GError **error)
 {

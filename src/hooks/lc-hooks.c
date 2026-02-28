@@ -258,6 +258,16 @@ lc_hooks_run(
 	/*
 	 * Build the environment array. Start from the current process
 	 * environment and append LC_HOOK_* variables.
+	 *
+	 * Security: filter out any LC_HOOK_* variables from the inherited
+	 * environment before appending our own.  POSIX execve() does not
+	 * deduplicate environment entries; glibc getenv() returns the FIRST
+	 * match it finds in the envp array.  If the parent process (or a
+	 * wrapper script) had LC_HOOK_BODY=attacker_value set before libreclaw
+	 * started, that entry would appear first in the array and shadow the
+	 * real message body we append below.  Stripping LC_HOOK_* from the
+	 * inherited environment ensures that only values we set are visible to
+	 * hook scripts, regardless of what the parent environment contained.
 	 */
 	{
 		GPtrArray *env_builder;
@@ -266,10 +276,13 @@ lc_hooks_run(
 
 		env_builder = g_ptr_array_new();
 
-		/* Copy inherited environment */
+		/* Copy inherited environment, skipping any LC_HOOK_* entries */
 		inherited = g_get_environ();
-		for (ep = inherited; *ep != NULL; ep++)
+		for (ep = inherited; *ep != NULL; ep++) {
+			if (g_str_has_prefix(*ep, "LC_HOOK_"))
+				continue; /* stripped — we set these ourselves below */
 			g_ptr_array_add(env_builder, g_strdup(*ep));
+		}
 		g_strfreev(inherited);
 
 		/* Add LC_HOOK_* variables */

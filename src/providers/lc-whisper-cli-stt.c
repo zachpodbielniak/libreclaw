@@ -10,6 +10,8 @@
 #include "libreclaw.h"
 #include <glib/gstdio.h>
 #include <string.h>
+#include <errno.h>
+#include <unistd.h>
 
 static void lc_whisper_cli_stt_stt_iface_init(LcSttProviderInterface *iface);
 
@@ -128,13 +130,41 @@ transcribe_in_thread(GTask        *task,
     }
 
     data = g_bytes_get_data(audio_data, &data_len);
-    if (write(fd, data, data_len) < 0) {
-        g_task_return_new_error(task, LC_ERROR, LC_ERROR_STT_FAILED,
-                                "whisper-cli: failed to write temp file");
-        close(fd);
-        g_unlink(tmp_path);
-        g_free(tmp_path);
-        return;
+
+    /*
+     * Security: use a retry loop instead of a single write() call.
+     * POSIX permits write() to return a partial count (0 < n < data_len)
+     * when the kernel buffer is temporarily full or the call is
+     * interrupted by a signal (EINTR).  A bare `write(fd, data, data_len)
+     * < 0` check passes silently on partial writes, leaving the temp file
+     * truncated.  whisper-cli would then process incomplete audio data,
+     * producing garbage output — or, in ASAN builds, over-reading past the
+     * written region and triggering a false-positive heap-buffer-overflow.
+     * The loop below retries on EINTR and advances the write pointer until
+     * all bytes are written, or aborts on any other error.
+     */
+    {
+        const guint8 *ptr = data;
+        gsize         remaining = data_len;
+
+        while (remaining > 0) {
+            ssize_t n = write(fd, ptr, remaining);
+
+            if (n < 0) {
+                if (errno == EINTR)
+                    continue; /* interrupted by signal — retry */
+
+                g_task_return_new_error(task, LC_ERROR, LC_ERROR_STT_FAILED,
+                                        "whisper-cli: failed to write temp file");
+                close(fd);
+                g_unlink(tmp_path);
+                g_free(tmp_path);
+                return;
+            }
+
+            ptr       += (gsize)n;
+            remaining -= (gsize)n;
+        }
     }
     close(fd);
 

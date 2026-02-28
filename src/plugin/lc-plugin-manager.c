@@ -547,7 +547,17 @@ lc_plugin_manager_scan(
 
     scan_order = g_ptr_array_new_with_free_func(g_free);
 
-    /* 1. Environment variable (colon-separated, highest priority) */
+    /* 1. Environment variable (colon-separated, highest priority)
+     *
+     * Security: only absolute paths are accepted from LC_PLUGIN_PATH.
+     * A relative path would be resolved against the process CWD at
+     * g_module_open() time.  If an attacker can influence either the
+     * env var or the CWD they could load a malicious .so as a plugin
+     * and achieve arbitrary code execution.  Requiring absolute paths
+     * eliminates the CWD dependency and makes the attack surface
+     * explicit (the attacker must control a known filesystem location
+     * rather than a transient working directory).
+     */
     env_path = g_getenv(LC_PLUGIN_PATH_ENV);
     if (env_path != NULL && env_path[0] != '\0') {
         gchar **parts;
@@ -555,8 +565,18 @@ lc_plugin_manager_scan(
 
         parts = g_strsplit(env_path, ":", -1);
         for (p = parts; *p != NULL; p++) {
-            if ((*p)[0] != '\0')
-                g_ptr_array_add(scan_order, g_strdup(*p));
+            if ((*p)[0] == '\0')
+                continue;
+
+            if (!g_path_is_absolute(*p)) {
+                g_warning("LC_PLUGIN_PATH entry '%s' is not an absolute path "
+                          "and will be skipped (security: relative paths are "
+                          "rejected to prevent CWD-based plugin injection)",
+                          *p);
+                continue;
+            }
+
+            g_ptr_array_add(scan_order, g_strdup(*p));
         }
         g_strfreev(parts);
     }

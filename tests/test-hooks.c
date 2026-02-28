@@ -488,6 +488,45 @@ test_hooks_run_post_tts(void)
 }
 
 /**
+ * test_hooks_run_inherited_env_filtered:
+ *
+ * Regression test for the LC_HOOK_* env var shadowing fix.
+ *
+ * lc_hooks_run() builds the child environment by copying the process
+ * environment and appending LC_HOOK_* variables at the end.  Before the
+ * fix, glibc getenv() in the child would return the FIRST match it found,
+ * meaning a pre-set LC_HOOK_BODY=INJECTED would take priority over the
+ * real message body.  After the fix, inherited LC_HOOK_* entries are
+ * stripped before our values are appended, so only our values are visible.
+ */
+static void
+test_hooks_run_inherited_env_filtered(void)
+{
+	g_autoptr(LcHooks) hooks = NULL;
+	g_autofree gchar *output = NULL;
+	const gchar *cmds[] = { "echo $LC_HOOK_BODY", NULL };
+
+	/* Simulate an attacker or wrapper script pre-setting LC_HOOK_BODY */
+	g_setenv("LC_HOOK_BODY", "INJECTED_VALUE", TRUE);
+
+	hooks = lc_hooks_new();
+	lc_hooks_set_commands(hooks, LC_HOOK_PRE_PROMPT, (GStrv)cmds);
+
+	/* Pass the real body value through lc_hooks_run() */
+	output = lc_hooks_run(hooks, LC_HOOK_PRE_PROMPT,
+	                      "ch", "room", "sender", "session",
+	                      "real-body", NULL, NULL, NULL, NULL);
+
+	/* Always clean up the env var, even if assertions below fail */
+	g_unsetenv("LC_HOOK_BODY");
+
+	g_assert_nonnull(output);
+	/* Hook must see "real-body", not the injected "INJECTED_VALUE" */
+	g_assert_nonnull(strstr(output, "real-body"));
+	g_assert_null(strstr(output, "INJECTED_VALUE"));
+}
+
+/**
  * test_hooks_audio_no_commands:
  *
  * Verifies that audio hook points with no commands registered return NULL.
@@ -555,6 +594,8 @@ main(int argc, char *argv[])
 	g_test_add_func("/hooks/run-post-tts", test_hooks_run_post_tts);
 	g_test_add_func("/hooks/audio-no-commands",
 	                test_hooks_audio_no_commands);
+	g_test_add_func("/hooks/run-inherited-env-filtered",
+	                test_hooks_run_inherited_env_filtered);
 
 	return g_test_run();
 }

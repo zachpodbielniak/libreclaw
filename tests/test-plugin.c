@@ -381,6 +381,77 @@ test_plugin_error_codes(void)
     g_assert_cmpint(LC_ERROR_PLUGIN_ACTIVATE, >, LC_ERROR_PLUGIN_REGISTER);
 }
 
+/**
+ * test_plugin_manager_env_path_relative_rejected:
+ *
+ * Regression test for the LC_PLUGIN_PATH absolute-path validation fix.
+ *
+ * Before the fix, any path from LC_PLUGIN_PATH was added to the scan
+ * order verbatim.  A relative path like "../evil_plugins" would be
+ * resolved against the process CWD, letting an attacker load a malicious
+ * .so by controlling either the env var or the working directory.
+ *
+ * After the fix, non-absolute paths are silently skipped with a warning.
+ * Scan must still succeed (relative paths are not a fatal error) and must
+ * load zero plugins.
+ */
+static void
+test_plugin_manager_env_path_relative_rejected(void)
+{
+    g_autoptr(LcPluginManager) mgr = NULL;
+
+    /* Set LC_PLUGIN_PATH to relative paths only */
+    g_setenv("LC_PLUGIN_PATH", "../relative_plugins:relative_too", TRUE);
+
+    /*
+     * The security fix emits a g_warning() for each rejected relative path.
+     * Declare them here so the GLib test harness does not treat them as
+     * fatal assertions.  The wildcard "*" matches both the domain name and
+     * the detailed message text produced by the plugin manager.
+     */
+    g_test_expect_message("LibreClaw", G_LOG_LEVEL_WARNING,
+                          "*'../relative_plugins'*not an absolute path*");
+    g_test_expect_message("LibreClaw", G_LOG_LEVEL_WARNING,
+                          "*'relative_too'*not an absolute path*");
+
+    mgr = lc_plugin_manager_new();
+
+    /* Scan must succeed (relative dirs are silently skipped, not fatal) */
+    g_assert_true(lc_plugin_manager_scan(mgr, NULL, NULL));
+
+    /* No plugins should be loaded from rejected relative paths */
+    g_assert_cmpuint(lc_plugin_manager_get_plugins(mgr)->len, ==, 0);
+
+    g_unsetenv("LC_PLUGIN_PATH");
+
+    /* Confirm the two warnings were actually emitted */
+    g_test_assert_expected_messages();
+}
+
+/**
+ * test_plugin_manager_env_path_absolute_accepted:
+ *
+ * Verifies that absolute paths in LC_PLUGIN_PATH are accepted and
+ * passed to the scanner (nonexistent absolute dirs are already silently
+ * skipped, so this should produce zero plugins without error).
+ */
+static void
+test_plugin_manager_env_path_absolute_accepted(void)
+{
+    g_autoptr(LcPluginManager) mgr = NULL;
+
+    /* Use a guaranteed-nonexistent absolute path */
+    g_setenv("LC_PLUGIN_PATH", "/nonexistent/absolute/plugin/dir", TRUE);
+
+    mgr = lc_plugin_manager_new();
+    g_assert_true(lc_plugin_manager_scan(mgr, NULL, NULL));
+
+    /* Zero plugins (dir does not exist), but the scan must not fail */
+    g_assert_cmpuint(lc_plugin_manager_get_plugins(mgr)->len, ==, 0);
+
+    g_unsetenv("LC_PLUGIN_PATH");
+}
+
 /* ================================================================= */
 /* main                                                               */
 /* ================================================================= */
@@ -399,6 +470,10 @@ main(int argc, char *argv[])
     g_test_add_func("/plugin/manager-empty", test_plugin_manager_empty);
     g_test_add_func("/plugin/manager-search-dirs", test_plugin_manager_search_dirs);
     g_test_add_func("/plugin/error-codes", test_plugin_error_codes);
+    g_test_add_func("/plugin/manager-env-path-relative-rejected",
+                    test_plugin_manager_env_path_relative_rejected);
+    g_test_add_func("/plugin/manager-env-path-absolute-accepted",
+                    test_plugin_manager_env_path_absolute_accepted);
 
     return g_test_run();
 }
