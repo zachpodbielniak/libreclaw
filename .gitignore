@@ -17,3 +17,15 @@ libreclaw-1.0.pc
 # Debug (core dumps only, not src/core/)
 /core
 vgcore.*
+
+# cwarm runtime files
+.cwarm/cwarm.db
+.cwarm/cwarm.db-wal
+.cwarm/cwarm.db-shm
+.cwarm/cwarm.log
+.cwarm/cwarm*.sock
+.cwarm/worktrees/
+.cwarm/agents/
+.cwarm/modules/
+.cwarm/cwarm.pid
+.cwarm/
