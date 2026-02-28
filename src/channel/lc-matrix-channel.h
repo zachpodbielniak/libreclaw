@@ -105,6 +105,22 @@ lc_matrix_channel_set_access_token_file(
 );
 
 /**
+ * lc_matrix_channel_set_sync_token_file:
+ * @self: an #LcMatrixChannel
+ * @path: filesystem path where the sync pagination token is persisted
+ *
+ * Sets the file path used to persist the Matrix /sync pagination
+ * token across restarts. When set, the token is saved after each
+ * successful sync and restored on the next connect, preventing
+ * replay of already-processed messages.
+ */
+void
+lc_matrix_channel_set_sync_token_file(
+    LcMatrixChannel *self,
+    const gchar     *path
+);
+
+/**
  * lc_matrix_channel_set_reply_context_limit:
  * @self: an #LcMatrixChannel
  * @limit: maximum number of characters to include from the original

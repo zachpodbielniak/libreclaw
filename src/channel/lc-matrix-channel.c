@@ -34,6 +34,9 @@ struct _LcMatrixChannel
     GStrv           allowed_without_mention;
     gsize           reply_context_limit;
 
+    /* Sync token persistence */
+    gchar          *sync_token_file;
+
     /* Runtime state */
     SoupSession    *soup;
     gchar          *since_token;
@@ -87,6 +90,66 @@ add_auth_headers(
     auth_value = g_strdup_printf("Bearer %s", self->access_token);
     soup_message_headers_replace(headers, "Authorization", auth_value);
     soup_message_headers_replace(headers, "User-Agent", "LibreClaw/1.0");
+}
+
+/**
+ * save_sync_token:
+ * @self: the matrix channel
+ *
+ * Persists the current since_token to disk so that after a restart
+ * the sync resumes from where it left off instead of replaying
+ * the entire room history.
+ */
+static void
+save_sync_token(LcMatrixChannel *self)
+{
+    GError *error = NULL;
+
+    if (self->sync_token_file == NULL || self->since_token == NULL)
+        return;
+
+    if (!g_file_set_contents(self->sync_token_file,
+                             self->since_token, -1, &error))
+    {
+        g_warning("matrix-channel: failed to persist sync token to '%s': %s",
+                  self->sync_token_file, error->message);
+        g_error_free(error);
+    }
+}
+
+/**
+ * load_sync_token:
+ * @self: the matrix channel
+ *
+ * Loads a previously saved sync token from disk so that the
+ * first /sync resumes from where the previous session stopped.
+ */
+static void
+load_sync_token(LcMatrixChannel *self)
+{
+    g_autofree gchar *contents = NULL;
+    GError *error = NULL;
+
+    if (self->sync_token_file == NULL)
+        return;
+
+    if (!g_file_test(self->sync_token_file, G_FILE_TEST_EXISTS))
+        return;
+
+    if (!g_file_get_contents(self->sync_token_file, &contents, NULL, &error)) {
+        g_warning("matrix-channel: failed to read sync token from '%s': %s",
+                  self->sync_token_file, error->message);
+        g_error_free(error);
+        return;
+    }
+
+    g_strstrip(contents);
+    if (contents[0] != '\0') {
+        g_free(self->since_token);
+        self->since_token = g_steal_pointer(&contents);
+        g_info("matrix-channel: restored sync token from '%s'",
+               self->sync_token_file);
+    }
 }
 
 /**
@@ -956,11 +1019,12 @@ process_sync_response(
      */
     is_initial_sync = (self->since_token == NULL);
 
-    /* Store the pagination token */
+    /* Store the pagination token and persist to disk */
     next_batch = json_object_get_string_member(root, "next_batch");
     if (next_batch != NULL) {
         g_free(self->since_token);
         self->since_token = g_strdup(next_batch);
+        save_sync_token(self);
     }
 
     /* Transition from CONNECTING to CONNECTED on first successful sync */
@@ -1351,6 +1415,9 @@ lc_matrix_channel_connect_async(
 
     g_debug("matrix-channel: connecting to %s as %s\n",
             self->homeserver, self->user_id);
+
+    /* Restore sync token from previous session (if available) */
+    load_sync_token(self);
 
     /* Start the initial sync */
     start_sync(self);
@@ -1882,6 +1949,7 @@ lc_matrix_channel_finalize(GObject *object)
     g_free(self->user_id);
     g_free(self->access_token);
     g_free(self->access_token_file);
+    g_free(self->sync_token_file);
     g_free(self->since_token);
     g_strfreev(self->rooms);
     g_strfreev(self->allowed_without_mention);
@@ -1906,6 +1974,7 @@ lc_matrix_channel_init(LcMatrixChannel *self)
     self->user_id             = NULL;
     self->access_token        = NULL;
     self->access_token_file   = NULL;
+    self->sync_token_file     = NULL;
     self->require_mention     = FALSE;
     self->rooms               = NULL;
     self->allowed_without_mention = NULL;
@@ -2025,6 +2094,28 @@ lc_matrix_channel_set_access_token_file(
 
     g_free(self->access_token_file);
     self->access_token_file = g_strdup(path);
+}
+
+/**
+ * lc_matrix_channel_set_sync_token_file:
+ * @self: an #LcMatrixChannel
+ * @path: filesystem path where the sync pagination token is persisted
+ *
+ * Sets the file path used to persist the Matrix /sync pagination
+ * token across restarts. When set, the token is saved after each
+ * successful sync and restored on the next connect, preventing
+ * replay of already-processed messages.
+ */
+void
+lc_matrix_channel_set_sync_token_file(
+    LcMatrixChannel *self,
+    const gchar     *path
+)
+{
+    g_return_if_fail(LC_IS_MATRIX_CHANNEL(self));
+
+    g_free(self->sync_token_file);
+    self->sync_token_file = g_strdup(path);
 }
 
 /**

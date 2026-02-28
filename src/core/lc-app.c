@@ -1636,6 +1636,16 @@ lc_app_run(LcApp *self)
             lc_matrix_channel_set_access_token_file(matrix, expanded);
         }
 
+        /* sync token persistence: store next to config file */
+        {
+            g_autofree gchar *cfg_dir = NULL;
+            g_autofree gchar *token_path = NULL;
+
+            cfg_dir    = g_path_get_dirname(self->config_path);
+            token_path = g_build_filename(cfg_dir, "matrix-sync-token", NULL);
+            lc_matrix_channel_set_sync_token_file(matrix, token_path);
+        }
+
         /* optional: room filter (from room config objects) */
         {
             GPtrArray *room_cfgs;
