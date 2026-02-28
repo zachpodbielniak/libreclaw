@@ -3672,7 +3672,10 @@ on_message_received(
                             "  !stop / !kill -- Cancel the current in-flight AI task\n"
                             "  !check-upgrade -- Check for available updates\n"
                             "  !upgrade -- Pull latest code and rebuild\n"
-                            "  !restart -- Restart the service\n");
+                            "  !restart -- Restart the service\n"
+                            "  !status -- Service health and resource summary\n"
+                            "  !stats -- Detailed session/channel/message statistics\n"
+                            "  !debug -- Per-channel and per-session diagnostic details\n");
                     }
                 }
 
@@ -4245,6 +4248,290 @@ on_message_received(
                     channel_id, room_id, NULL, reply, NULL, thread_id);
                 lc_channel_send_message_async(channel, response, NULL, NULL, NULL);
                 lc_outbound_message_free(response);
+                lc_inbound_message_free(filtered_msg);
+                return;
+            }
+
+            /* ---- Built-in !status ---- */
+            if (cmd_word_len == 6 &&
+                strncmp(cmd_word, "status", 6) == 0)
+            {
+                const gchar *sender_id;
+
+                sender_id = lc_inbound_message_get_sender_id(check_msg);
+
+                if (is_user_allowed_for(self, "session", sender_id)) {
+                    GString    *reply;
+                    gint64      now, uptime_s, d, h, m, s;
+                    GList      *clist, *it;
+                    guint       ch_total = 0, ch_connected = 0;
+                    guint       plugin_count = 0;
+                    GPtrArray  *cron_jobs;
+                    LcOutboundMessage *response;
+
+                    now      = g_get_real_time() / G_USEC_PER_SEC;
+                    uptime_s = now - self->start_time;
+                    d        = uptime_s / 86400;
+                    h        = (uptime_s % 86400) / 3600;
+                    m        = (uptime_s % 3600)  / 60;
+                    s        = uptime_s % 60;
+
+                    clist = lc_channel_manager_list_channels(self->channel_manager);
+                    for (it = clist; it != NULL; it = it->next) {
+                        ch_total++;
+                        if (lc_channel_is_connected(LC_CHANNEL(it->data)))
+                            ch_connected++;
+                    }
+                    g_list_free(clist);
+
+                    if (self->plugin_manager != NULL) {
+                        GPtrArray *cp = lc_plugin_manager_get_command_plugins(
+                            self->plugin_manager);
+                        if (cp != NULL)
+                            plugin_count = cp->len;
+                    }
+
+                    cron_jobs = lc_config_get_cron_jobs(self->config);
+
+                    reply = g_string_new(NULL);
+                    g_string_append_printf(reply,
+                        "**libreclaw %d.%d.%d** — up",
+                        LC_VERSION_MAJOR, LC_VERSION_MINOR, LC_VERSION_MICRO);
+                    if (d > 0)
+                        g_string_append_printf(reply, " %"G_GINT64_FORMAT"d", d);
+                    if (h > 0 || d > 0)
+                        g_string_append_printf(reply, " %"G_GINT64_FORMAT"h", h);
+                    if (m > 0 || h > 0 || d > 0)
+                        g_string_append_printf(reply, " %"G_GINT64_FORMAT"m", m);
+                    g_string_append_printf(reply, " %"G_GINT64_FORMAT"s", s);
+                    g_string_append_printf(reply,
+                        "\n**Channels:** %u connected / %u registered"
+                        "\n**Sessions:** %u active"
+                        "\n**Messages:** %u in-flight"
+                        "\n**Cron:**     %u jobs"
+                        "\n**Plugins:**  %u loaded",
+                        ch_connected, ch_total,
+                        (guint)lc_session_manager_get_count(self->session_manager),
+                        (guint)lc_message_tracker_get_count(self->message_tracker),
+                        cron_jobs != NULL ? cron_jobs->len : 0,
+                        plugin_count);
+
+                    response = lc_outbound_message_new(
+                        channel_id, room_id, NULL, reply->str, NULL, thread_id);
+                    lc_channel_send_message_async(channel, response, NULL, NULL, NULL);
+                    lc_outbound_message_free(response);
+                    g_string_free(reply, TRUE);
+                }
+                lc_inbound_message_free(filtered_msg);
+                return;
+            }
+
+            /* ---- Built-in !stats ---- */
+            if (cmd_word_len == 5 &&
+                strncmp(cmd_word, "stats", 5) == 0)
+            {
+                const gchar *sender_id;
+
+                sender_id = lc_inbound_message_get_sender_id(check_msg);
+
+                if (is_user_allowed_for(self, "session", sender_id)) {
+                    GString     *reply;
+                    gint64       now, uptime_s, d, h, m, s;
+                    GList       *clist, *slist, *it;
+                    guint        ch_total = 0, ch_connected = 0;
+                    guint        sess_idle = 0, sess_proc = 0, sess_err = 0;
+                    guint        plugin_count = 0;
+                    GPtrArray   *cron_jobs, *cmd_defs;
+                    const gchar *db_provider;
+                    LcOutboundMessage *response;
+
+                    now      = g_get_real_time() / G_USEC_PER_SEC;
+                    uptime_s = now - self->start_time;
+                    d        = uptime_s / 86400;
+                    h        = (uptime_s % 86400) / 3600;
+                    m        = (uptime_s % 3600)  / 60;
+                    s        = uptime_s % 60;
+
+                    clist = lc_channel_manager_list_channels(self->channel_manager);
+                    for (it = clist; it != NULL; it = it->next) {
+                        ch_total++;
+                        if (lc_channel_is_connected(LC_CHANNEL(it->data)))
+                            ch_connected++;
+                    }
+                    g_list_free(clist);
+
+                    slist = lc_session_manager_list_sessions(self->session_manager);
+                    for (it = slist; it != NULL; it = it->next) {
+                        LcSessionState st = lc_session_get_state(LC_SESSION(it->data));
+                        if      (st == LC_SESSION_STATE_IDLE)       sess_idle++;
+                        else if (st == LC_SESSION_STATE_PROCESSING)  sess_proc++;
+                        else if (st == LC_SESSION_STATE_ERROR)       sess_err++;
+                    }
+                    g_list_free(slist);
+
+                    cron_jobs  = lc_config_get_cron_jobs(self->config);
+                    cmd_defs   = lc_config_get_commands(self->config);
+                    db_provider = lc_config_get_database_provider(self->config);
+                    if (db_provider == NULL)
+                        db_provider = "sqlite";
+
+                    if (self->plugin_manager != NULL) {
+                        GPtrArray *cp = lc_plugin_manager_get_command_plugins(
+                            self->plugin_manager);
+                        if (cp != NULL)
+                            plugin_count = cp->len;
+                    }
+
+                    reply = g_string_new("**Uptime:** ");
+                    if (d > 0)
+                        g_string_append_printf(reply, "%"G_GINT64_FORMAT"d ", d);
+                    if (h > 0 || d > 0)
+                        g_string_append_printf(reply, "%"G_GINT64_FORMAT"h ", h);
+                    if (m > 0 || h > 0 || d > 0)
+                        g_string_append_printf(reply, "%"G_GINT64_FORMAT"m ", m);
+                    g_string_append_printf(reply, "%"G_GINT64_FORMAT"s", s);
+                    g_string_append_printf(reply,
+                        "\n**Sessions:** %u active (%u idle, %u processing, %u error)"
+                        "\n**Messages:** %u in-flight"
+                        "\n**Channels:** %u / %u connected"
+                        "\n**Cron jobs:** %u"
+                        "\n**Commands:** %u defined"
+                        "\n**Database:** %s"
+                        "\n**Plugins:**  %u loaded",
+                        sess_idle + sess_proc + sess_err,
+                        sess_idle, sess_proc, sess_err,
+                        (guint)lc_message_tracker_get_count(self->message_tracker),
+                        ch_connected, ch_total,
+                        cron_jobs != NULL ? cron_jobs->len : 0,
+                        cmd_defs  != NULL ? cmd_defs->len  : 0,
+                        db_provider,
+                        plugin_count);
+
+                    response = lc_outbound_message_new(
+                        channel_id, room_id, NULL, reply->str, NULL, thread_id);
+                    lc_channel_send_message_async(channel, response, NULL, NULL, NULL);
+                    lc_outbound_message_free(response);
+                    g_string_free(reply, TRUE);
+                }
+                lc_inbound_message_free(filtered_msg);
+                return;
+            }
+
+            /* ---- Built-in !debug ---- */
+            if (cmd_word_len == 5 &&
+                strncmp(cmd_word, "debug", 5) == 0)
+            {
+                const gchar *sender_id;
+
+                sender_id = lc_inbound_message_get_sender_id(check_msg);
+
+                if (is_user_allowed_for(self, "session", sender_id)) {
+                    GString *reply;
+                    GList   *clist, *slist, *it;
+                    gint64   now;
+                    LcOutboundMessage *response;
+
+                    now   = g_get_real_time() / G_USEC_PER_SEC;
+                    reply = g_string_new(NULL);
+
+                    /* Channels */
+                    g_string_append(reply, "**Channels:**\n");
+                    clist = lc_channel_manager_list_channels(self->channel_manager);
+                    if (clist == NULL) {
+                        g_string_append(reply, "  (none)\n");
+                    } else {
+                        for (it = clist; it != NULL; it = it->next) {
+                            LcChannel   *ch   = LC_CHANNEL(it->data);
+                            const gchar *cid  = lc_channel_get_id(ch);
+                            gboolean     conn = lc_channel_is_connected(ch);
+
+                            g_string_append_printf(reply,
+                                "  %-14s  [%s]",
+                                cid != NULL ? cid : "?",
+                                conn ? "connected" : "disconnected");
+
+                            if (LC_IS_HEALTH_MONITOR(ch)) {
+                                LcHealthMonitor *hm  = LC_HEALTH_MONITOR(ch);
+                                LcHealthStatus   hst = lc_health_monitor_get_status(hm);
+                                gint64           up  = lc_health_monitor_get_uptime_seconds(hm);
+                                const gchar     *hmsg = lc_health_monitor_get_status_message(hm);
+                                const gchar     *hstr;
+
+                                switch (hst) {
+                                    case LC_HEALTH_STATUS_HEALTHY:   hstr = "healthy";   break;
+                                    case LC_HEALTH_STATUS_DEGRADED:  hstr = "degraded";  break;
+                                    case LC_HEALTH_STATUS_UNHEALTHY: hstr = "unhealthy"; break;
+                                    default:                          hstr = "unknown";   break;
+                                }
+                                g_string_append_printf(reply, "  %s", hstr);
+                                if (up >= 0)
+                                    g_string_append_printf(reply,
+                                        "  up %"G_GINT64_FORMAT"s", up);
+                                if (hmsg != NULL)
+                                    g_string_append_printf(reply, "  (%s)", hmsg);
+                            }
+                            g_string_append_c(reply, '\n');
+                        }
+                    }
+                    g_list_free(clist);
+
+                    /* Sessions */
+                    g_string_append(reply, "\n**Sessions:**\n");
+                    slist = lc_session_manager_list_sessions(self->session_manager);
+                    if (slist == NULL) {
+                        g_string_append(reply, "  (none)\n");
+                    } else {
+                        for (it = slist; it != NULL; it = it->next) {
+                            LcSession      *sess  = LC_SESSION(it->data);
+                            const gchar    *skey  = lc_session_get_session_key(sess);
+                            LcSessionState  state = lc_session_get_state(sess);
+                            const gchar    *model = lc_session_get_model(sess);
+                            guint           qlen  = lc_session_get_queue_length(sess);
+                            gint64          last  = lc_session_get_last_activity(sess);
+                            gint64          age   = (last > 0) ? (now - last) : -1;
+                            const gchar    *sstr;
+
+                            switch (state) {
+                                case LC_SESSION_STATE_IDLE:       sstr = "idle";       break;
+                                case LC_SESSION_STATE_PROCESSING: sstr = "processing"; break;
+                                case LC_SESSION_STATE_ERROR:      sstr = "error";      break;
+                                default:                           sstr = "?";          break;
+                            }
+                            g_string_append_printf(reply,
+                                "  %-42s  %-10s  model: %-10s  q: %u",
+                                skey  != NULL ? skey  : "?",
+                                sstr,
+                                model != NULL ? model : "?",
+                                qlen);
+                            if (age >= 0)
+                                g_string_append_printf(reply,
+                                    "  last: %"G_GINT64_FORMAT"s ago", age);
+                            g_string_append_c(reply, '\n');
+                        }
+                    }
+                    g_list_free(slist);
+
+                    /* In-flight messages */
+                    {
+                        guint           msg_count = (guint)lc_message_tracker_get_count(
+                                                        self->message_tracker);
+                        g_autofree gchar *msg_listing = NULL;
+
+                        g_string_append_printf(reply,
+                            "\n**In-flight messages:** %u\n", msg_count);
+                        if (msg_count > 0) {
+                            msg_listing = lc_message_tracker_format(
+                                self->message_tracker);
+                            g_string_append(reply, msg_listing);
+                        }
+                    }
+
+                    response = lc_outbound_message_new(
+                        channel_id, room_id, NULL, reply->str, NULL, thread_id);
+                    lc_channel_send_message_async(channel, response, NULL, NULL, NULL);
+                    lc_outbound_message_free(response);
+                    g_string_free(reply, TRUE);
+                }
                 lc_inbound_message_free(filtered_msg);
                 return;
             }
