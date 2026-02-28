@@ -4830,6 +4830,9 @@ on_message_received(
     /* Apply $OVERRIDE model (supersedes per-room config; skips routing) */
     if (prompt_override_model != NULL) {
         apply_provider_to_session(self, session, prompt_override_model);
+        /* Clear any cached route decision so the debug footer doesn't
+         * show stale routing info from the previous message. */
+        lc_session_set_last_route_decision(session, NULL);
         g_warning("$OVERRIDE applied: model='%s' (routing skipped)",
                   prompt_override_model);
     }
