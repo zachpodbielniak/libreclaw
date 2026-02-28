@@ -73,6 +73,7 @@ PUBLIC_HEADERS = \
 	$(SRCDIR)/interfaces/lc-audit-hook.h \
 	$(SRCDIR)/db/lc-database.h \
 	$(SRCDIR)/db/lc-sqlite-database.h \
+	$(SRCDIR)/db/lc-postgres-database.h \
 	$(SRCDIR)/audit/lc-audit-log.h \
 	$(SRCDIR)/skill/lc-skill.h \
 	$(SRCDIR)/skill/lc-skill-manager.h \
@@ -123,6 +124,7 @@ LIB_SOURCES = \
 	$(SRCDIR)/interfaces/lc-audit-hook.c \
 	$(SRCDIR)/db/lc-database.c \
 	$(SRCDIR)/db/lc-sqlite-database.c \
+	$(SRCDIR)/db/lc-postgres-database.c \
 	$(SRCDIR)/routing/lc-routing-config.c \
 	$(SRCDIR)/routing/lc-smart-router.c \
 	$(SRCDIR)/audit/lc-audit-log.c \
@@ -192,7 +194,7 @@ $(LIB_STATIC): $(LIB_OBJECTS) | $(OUTDIR)
 .PHONY: binary
 binary: $(BIN_TARGET)
 
-CLI_SOURCES = clients/cli/main.c clients/cli/lc-hatch.c clients/cli/lc-audit.c
+CLI_SOURCES = clients/cli/main.c clients/cli/lc-hatch.c clients/cli/lc-audit.c clients/cli/lc-migrate.c
 
 # Embed data/default-config.yaml into a generated C header at build time.
 # The awk script escapes backslashes and double-quotes, then wraps each line

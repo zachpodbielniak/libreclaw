@@ -1,0 +1,842 @@
+/*
+ * lc-postgres-database.c - PostgreSQL backend for LcDatabase interface
+ *
+ * Copyright (C) 2026
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ *
+ * This file is part of libreclaw.
+ */
+
+#include "libreclaw.h"
+#include <libpq-fe.h>
+#include <string.h>
+
+/* ================================================================= */
+/* Schema                                                             */
+/* ================================================================= */
+
+static const gchar *SCHEMA_SQL =
+    "CREATE TABLE IF NOT EXISTS sessions (\n"
+    "    session_key    TEXT PRIMARY KEY,\n"
+    "    ai_session_id  TEXT,\n"
+    "    sender         TEXT,\n"
+    "    channel        TEXT,\n"
+    "    room           TEXT,\n"
+    "    prompt_preview TEXT,\n"
+    "    created_at     BIGINT,\n"
+    "    active         INTEGER DEFAULT 1\n"
+    ");\n"
+    "\n"
+    "CREATE TABLE IF NOT EXISTS archived_sessions (\n"
+    "    id             BIGSERIAL PRIMARY KEY,\n"
+    "    key            TEXT NOT NULL,\n"
+    "    ai_session_id  TEXT NOT NULL,\n"
+    "    prompt_preview TEXT,\n"
+    "    created_at     BIGINT,\n"
+    "    closed_at      BIGINT\n"
+    ");\n"
+    "\n"
+    "CREATE TABLE IF NOT EXISTS messages (\n"
+    "    id             TEXT PRIMARY KEY,\n"
+    "    session_key    TEXT NOT NULL,\n"
+    "    ai_session_id  TEXT,\n"
+    "    channel        TEXT,\n"
+    "    room           TEXT,\n"
+    "    sender         TEXT,\n"
+    "    body_preview   TEXT,\n"
+    "    received_at    BIGINT\n"
+    ");\n"
+    "\n"
+    "CREATE TABLE IF NOT EXISTS metadata (\n"
+    "    key   TEXT PRIMARY KEY,\n"
+    "    value TEXT\n"
+    ");\n"
+    "\n"
+    "CREATE TABLE IF NOT EXISTS audit_log (\n"
+    "    id          BIGSERIAL PRIMARY KEY,\n"
+    "    timestamp   BIGINT NOT NULL,\n"
+    "    action      TEXT NOT NULL,\n"
+    "    channel     TEXT,\n"
+    "    room        TEXT,\n"
+    "    sender      TEXT,\n"
+    "    session_key TEXT,\n"
+    "    detail      TEXT\n"
+    ");\n"
+    "\n"
+    "CREATE INDEX IF NOT EXISTS idx_audit_timestamp ON audit_log(timestamp);\n"
+    "CREATE INDEX IF NOT EXISTS idx_audit_action    ON audit_log(action);\n"
+    "CREATE INDEX IF NOT EXISTS idx_audit_sender    ON audit_log(sender);\n";
+
+/* ================================================================= */
+/* Private structure                                                  */
+/* ================================================================= */
+
+struct _LcPostgresDatabase
+{
+    GObject   parent_instance;
+    PGconn   *conn;
+};
+
+static void lc_postgres_database_iface_init(LcDatabaseInterface *iface);
+
+G_DEFINE_FINAL_TYPE_WITH_CODE(LcPostgresDatabase, lc_postgres_database,
+    G_TYPE_OBJECT,
+    G_IMPLEMENT_INTERFACE(LC_TYPE_DATABASE, lc_postgres_database_iface_init))
+
+/* ================================================================= */
+/* Helpers                                                            */
+/* ================================================================= */
+
+static gboolean
+set_pg_error(GError **error, PGconn *conn, const gchar *context)
+{
+    g_set_error(error, LC_ERROR, LC_ERROR_DATABASE,
+                "%s: %s", context, PQerrorMessage(conn));
+    return FALSE;
+}
+
+static const gchar *
+null_safe(const gchar *s)
+{
+    return s ? s : "";
+}
+
+/*
+ * pg_getval — retrieve a text column from a PGresult, returning NULL
+ * for SQL NULL values.
+ */
+static const gchar *
+pg_getval(PGresult *res, int row, int col)
+{
+    if (PQgetisnull(res, row, col))
+        return NULL;
+    return PQgetvalue(res, row, col);
+}
+
+/* ================================================================= */
+/* Interface implementation: lifecycle                                */
+/* ================================================================= */
+
+static gboolean
+postgres_open(LcDatabase *base, const gchar *connstr, GError **error)
+{
+    LcPostgresDatabase *self = LC_POSTGRES_DATABASE(base);
+    PGresult           *res;
+
+    if (self->conn != NULL) {
+        g_set_error_literal(error, LC_ERROR, LC_ERROR_DATABASE,
+                            "Database already open");
+        return FALSE;
+    }
+
+    self->conn = PQconnectdb(connstr);
+    if (PQstatus(self->conn) != CONNECTION_OK) {
+        g_set_error(error, LC_ERROR, LC_ERROR_DATABASE,
+                    "Failed to connect to PostgreSQL: %s",
+                    PQerrorMessage(self->conn));
+        PQfinish(self->conn);
+        self->conn = NULL;
+        return FALSE;
+    }
+
+    /* Create schema */
+    res = PQexec(self->conn, SCHEMA_SQL);
+    if (PQresultStatus(res) != PGRES_COMMAND_OK) {
+        g_set_error(error, LC_ERROR, LC_ERROR_DATABASE,
+                    "Failed to create schema: %s",
+                    PQerrorMessage(self->conn));
+        PQclear(res);
+        PQfinish(self->conn);
+        self->conn = NULL;
+        return FALSE;
+    }
+    PQclear(res);
+
+    g_info("PostgreSQL database opened: %s",
+           PQhost(self->conn) ? PQhost(self->conn) : "(local)");
+    return TRUE;
+}
+
+static void
+postgres_close(LcDatabase *base)
+{
+    LcPostgresDatabase *self = LC_POSTGRES_DATABASE(base);
+
+    if (self->conn != NULL) {
+        PQfinish(self->conn);
+        self->conn = NULL;
+    }
+}
+
+static gboolean
+postgres_is_open(LcDatabase *base)
+{
+    LcPostgresDatabase *self = LC_POSTGRES_DATABASE(base);
+    return self->conn != NULL;
+}
+
+/*
+ * postgres_exec — execute a compile-time constant SQL statement.
+ *
+ * Security: this function MUST only ever be called with a compile-time
+ * constant SQL literal (schema DDL, PRAGMA, etc.).  It passes the
+ * string directly to PQexec() without parameter binding, so any
+ * call that constructs the SQL from runtime data would introduce SQL
+ * injection.  For queries that include runtime values use
+ * PQexecParams() instead, as is done for every other statement in
+ * this file.
+ */
+static gboolean
+postgres_exec(LcDatabase *base, const gchar *sql, GError **error)
+{
+    LcPostgresDatabase *self = LC_POSTGRES_DATABASE(base);
+    PGresult           *res;
+
+    g_return_val_if_fail(self->conn != NULL, FALSE);
+
+    res = PQexec(self->conn, sql);
+    if (PQresultStatus(res) != PGRES_COMMAND_OK &&
+        PQresultStatus(res) != PGRES_TUPLES_OK)
+    {
+        g_set_error(error, LC_ERROR, LC_ERROR_DATABASE,
+                    "SQL exec failed: %s", PQerrorMessage(self->conn));
+        PQclear(res);
+        return FALSE;
+    }
+
+    PQclear(res);
+    return TRUE;
+}
+
+/* ================================================================= */
+/* Interface implementation: sessions                                 */
+/* ================================================================= */
+
+static gboolean
+postgres_save_session(
+    LcDatabase  *base,
+    const gchar *session_key,
+    const gchar *ai_session_id,
+    const gchar *sender,
+    const gchar *channel,
+    const gchar *room,
+    const gchar *prompt_preview,
+    gint64       created_at,
+    GError     **error
+){
+    LcPostgresDatabase *self = LC_POSTGRES_DATABASE(base);
+    PGresult           *res;
+    g_autofree gchar   *created_str = NULL;
+    const gchar        *params[7];
+
+    g_return_val_if_fail(self->conn != NULL, FALSE);
+
+    created_str = g_strdup_printf("%" G_GINT64_FORMAT, created_at);
+
+    params[0] = null_safe(session_key);
+    params[1] = null_safe(ai_session_id);
+    params[2] = null_safe(sender);
+    params[3] = null_safe(channel);
+    params[4] = null_safe(room);
+    params[5] = null_safe(prompt_preview);
+    params[6] = created_str;
+
+    res = PQexecParams(self->conn,
+        "INSERT INTO sessions "
+        "(session_key, ai_session_id, sender, channel, room, "
+        " prompt_preview, created_at, active) "
+        "VALUES ($1, $2, $3, $4, $5, $6, $7, 1) "
+        "ON CONFLICT (session_key) DO UPDATE SET "
+        "  ai_session_id  = EXCLUDED.ai_session_id, "
+        "  sender         = EXCLUDED.sender, "
+        "  channel        = EXCLUDED.channel, "
+        "  room           = EXCLUDED.room, "
+        "  prompt_preview = EXCLUDED.prompt_preview, "
+        "  created_at     = EXCLUDED.created_at, "
+        "  active         = 1",
+        7, NULL, params, NULL, NULL, 0);
+
+    if (PQresultStatus(res) != PGRES_COMMAND_OK) {
+        set_pg_error(error, self->conn, "save_session");
+        PQclear(res);
+        return FALSE;
+    }
+
+    PQclear(res);
+    return TRUE;
+}
+
+static GPtrArray *
+postgres_load_sessions(LcDatabase *base, GError **error)
+{
+    LcPostgresDatabase *self = LC_POSTGRES_DATABASE(base);
+    PGresult           *res;
+    GPtrArray          *rows;
+    gint                ntuples, ri;
+
+    g_return_val_if_fail(self->conn != NULL, NULL);
+
+    res = PQexecParams(self->conn,
+        "SELECT session_key, ai_session_id, sender, channel, room, "
+        "       prompt_preview, created_at "
+        "FROM sessions WHERE active = 1",
+        0, NULL, NULL, NULL, NULL, 0);
+
+    if (PQresultStatus(res) != PGRES_TUPLES_OK) {
+        set_pg_error(error, self->conn, "load_sessions");
+        PQclear(res);
+        return NULL;
+    }
+
+    ntuples = PQntuples(res);
+    rows = g_ptr_array_new_with_free_func(
+        (GDestroyNotify)lc_db_session_free);
+
+    for (ri = 0; ri < ntuples; ri++) {
+        g_ptr_array_add(rows, lc_db_session_new(
+            pg_getval(res, ri, 0),
+            pg_getval(res, ri, 1),
+            pg_getval(res, ri, 2),
+            pg_getval(res, ri, 3),
+            pg_getval(res, ri, 4),
+            pg_getval(res, ri, 5),
+            g_ascii_strtoll(PQgetvalue(res, ri, 6), NULL, 10)));
+    }
+
+    PQclear(res);
+    return rows;
+}
+
+static gboolean
+postgres_remove_session(
+    LcDatabase  *base,
+    const gchar *session_key,
+    GError     **error
+){
+    LcPostgresDatabase *self = LC_POSTGRES_DATABASE(base);
+    PGresult           *res;
+    const gchar        *params[1];
+
+    g_return_val_if_fail(self->conn != NULL, FALSE);
+
+    /* Mark inactive instead of deleting to preserve history */
+    params[0] = session_key;
+    res = PQexecParams(self->conn,
+        "UPDATE sessions SET active = 0 WHERE session_key = $1",
+        1, NULL, params, NULL, NULL, 0);
+
+    if (PQresultStatus(res) != PGRES_COMMAND_OK) {
+        set_pg_error(error, self->conn, "remove_session");
+        PQclear(res);
+        return FALSE;
+    }
+
+    PQclear(res);
+    return TRUE;
+}
+
+/* ================================================================= */
+/* Interface implementation: archived sessions                        */
+/* ================================================================= */
+
+static gboolean
+postgres_save_archived_session(
+    LcDatabase  *base,
+    const gchar *key,
+    const gchar *ai_session_id,
+    const gchar *prompt_preview,
+    gint64       created_at,
+    gint64       closed_at,
+    GError     **error
+){
+    LcPostgresDatabase *self = LC_POSTGRES_DATABASE(base);
+    PGresult           *res;
+    g_autofree gchar   *created_str = NULL;
+    g_autofree gchar   *closed_str  = NULL;
+    const gchar        *params[5];
+
+    g_return_val_if_fail(self->conn != NULL, FALSE);
+
+    created_str = g_strdup_printf("%" G_GINT64_FORMAT, created_at);
+    closed_str  = g_strdup_printf("%" G_GINT64_FORMAT, closed_at);
+
+    params[0] = null_safe(key);
+    params[1] = null_safe(ai_session_id);
+    params[2] = null_safe(prompt_preview);
+    params[3] = created_str;
+    params[4] = closed_str;
+
+    res = PQexecParams(self->conn,
+        "INSERT INTO archived_sessions "
+        "(key, ai_session_id, prompt_preview, created_at, closed_at) "
+        "VALUES ($1, $2, $3, $4, $5)",
+        5, NULL, params, NULL, NULL, 0);
+
+    if (PQresultStatus(res) != PGRES_COMMAND_OK) {
+        set_pg_error(error, self->conn, "save_archived_session");
+        PQclear(res);
+        return FALSE;
+    }
+
+    PQclear(res);
+    return TRUE;
+}
+
+static GPtrArray *
+postgres_load_archived_sessions(LcDatabase *base, GError **error)
+{
+    LcPostgresDatabase *self = LC_POSTGRES_DATABASE(base);
+    PGresult           *res;
+    GPtrArray          *rows;
+    gint                ntuples, ri;
+
+    g_return_val_if_fail(self->conn != NULL, NULL);
+
+    res = PQexecParams(self->conn,
+        "SELECT key, ai_session_id, prompt_preview, created_at, closed_at "
+        "FROM archived_sessions ORDER BY closed_at DESC",
+        0, NULL, NULL, NULL, NULL, 0);
+
+    if (PQresultStatus(res) != PGRES_TUPLES_OK) {
+        set_pg_error(error, self->conn, "load_archived_sessions");
+        PQclear(res);
+        return NULL;
+    }
+
+    ntuples = PQntuples(res);
+    rows = g_ptr_array_new_with_free_func(
+        (GDestroyNotify)lc_db_archived_session_free);
+
+    for (ri = 0; ri < ntuples; ri++) {
+        g_ptr_array_add(rows, lc_db_archived_session_new(
+            pg_getval(res, ri, 0),
+            pg_getval(res, ri, 1),
+            pg_getval(res, ri, 2),
+            g_ascii_strtoll(PQgetvalue(res, ri, 3), NULL, 10),
+            g_ascii_strtoll(PQgetvalue(res, ri, 4), NULL, 10)));
+    }
+
+    PQclear(res);
+    return rows;
+}
+
+static gboolean
+postgres_remove_archived_session(
+    LcDatabase  *base,
+    const gchar *ai_session_id,
+    GError     **error
+){
+    LcPostgresDatabase *self = LC_POSTGRES_DATABASE(base);
+    PGresult           *res;
+    const gchar        *params[1];
+
+    g_return_val_if_fail(self->conn != NULL, FALSE);
+
+    params[0] = ai_session_id;
+    res = PQexecParams(self->conn,
+        "DELETE FROM archived_sessions WHERE ai_session_id = $1",
+        1, NULL, params, NULL, NULL, 0);
+
+    if (PQresultStatus(res) != PGRES_COMMAND_OK) {
+        set_pg_error(error, self->conn, "remove_archived_session");
+        PQclear(res);
+        return FALSE;
+    }
+
+    PQclear(res);
+    return TRUE;
+}
+
+/* ================================================================= */
+/* Interface implementation: messages                                 */
+/* ================================================================= */
+
+static gboolean
+postgres_save_message(
+    LcDatabase  *base,
+    const gchar *id,
+    const gchar *session_key,
+    const gchar *ai_session_id,
+    const gchar *channel,
+    const gchar *room,
+    const gchar *sender,
+    const gchar *body_preview,
+    gint64       received_at,
+    GError     **error
+){
+    LcPostgresDatabase *self = LC_POSTGRES_DATABASE(base);
+    PGresult           *res;
+    g_autofree gchar   *received_str = NULL;
+    const gchar        *params[8];
+
+    g_return_val_if_fail(self->conn != NULL, FALSE);
+
+    received_str = g_strdup_printf("%" G_GINT64_FORMAT, received_at);
+
+    params[0] = null_safe(id);
+    params[1] = null_safe(session_key);
+    params[2] = null_safe(ai_session_id);
+    params[3] = null_safe(channel);
+    params[4] = null_safe(room);
+    params[5] = null_safe(sender);
+    params[6] = null_safe(body_preview);
+    params[7] = received_str;
+
+    res = PQexecParams(self->conn,
+        "INSERT INTO messages "
+        "(id, session_key, ai_session_id, channel, room, sender, "
+        " body_preview, received_at) "
+        "VALUES ($1, $2, $3, $4, $5, $6, $7, $8) "
+        "ON CONFLICT (id) DO UPDATE SET "
+        "  session_key    = EXCLUDED.session_key, "
+        "  ai_session_id  = EXCLUDED.ai_session_id, "
+        "  channel        = EXCLUDED.channel, "
+        "  room           = EXCLUDED.room, "
+        "  sender         = EXCLUDED.sender, "
+        "  body_preview   = EXCLUDED.body_preview, "
+        "  received_at    = EXCLUDED.received_at",
+        8, NULL, params, NULL, NULL, 0);
+
+    if (PQresultStatus(res) != PGRES_COMMAND_OK) {
+        set_pg_error(error, self->conn, "save_message");
+        PQclear(res);
+        return FALSE;
+    }
+
+    PQclear(res);
+    return TRUE;
+}
+
+static GPtrArray *
+postgres_load_messages(LcDatabase *base, GError **error)
+{
+    LcPostgresDatabase *self = LC_POSTGRES_DATABASE(base);
+    PGresult           *res;
+    GPtrArray          *rows;
+    gint                ntuples, ri;
+
+    g_return_val_if_fail(self->conn != NULL, NULL);
+
+    res = PQexecParams(self->conn,
+        "SELECT id, session_key, ai_session_id, channel, room, "
+        "       sender, body_preview, received_at "
+        "FROM messages ORDER BY received_at ASC",
+        0, NULL, NULL, NULL, NULL, 0);
+
+    if (PQresultStatus(res) != PGRES_TUPLES_OK) {
+        set_pg_error(error, self->conn, "load_messages");
+        PQclear(res);
+        return NULL;
+    }
+
+    ntuples = PQntuples(res);
+    rows = g_ptr_array_new_with_free_func(
+        (GDestroyNotify)lc_db_message_free);
+
+    for (ri = 0; ri < ntuples; ri++) {
+        g_ptr_array_add(rows, lc_db_message_new(
+            pg_getval(res, ri, 0),
+            pg_getval(res, ri, 1),
+            pg_getval(res, ri, 2),
+            pg_getval(res, ri, 3),
+            pg_getval(res, ri, 4),
+            pg_getval(res, ri, 5),
+            pg_getval(res, ri, 6),
+            g_ascii_strtoll(PQgetvalue(res, ri, 7), NULL, 10)));
+    }
+
+    PQclear(res);
+    return rows;
+}
+
+static gboolean
+postgres_remove_message(
+    LcDatabase  *base,
+    const gchar *id,
+    GError     **error
+){
+    LcPostgresDatabase *self = LC_POSTGRES_DATABASE(base);
+    PGresult           *res;
+    const gchar        *params[1];
+
+    g_return_val_if_fail(self->conn != NULL, FALSE);
+
+    params[0] = id;
+    res = PQexecParams(self->conn,
+        "DELETE FROM messages WHERE id = $1",
+        1, NULL, params, NULL, NULL, 0);
+
+    if (PQresultStatus(res) != PGRES_COMMAND_OK) {
+        set_pg_error(error, self->conn, "remove_message");
+        PQclear(res);
+        return FALSE;
+    }
+
+    PQclear(res);
+    return TRUE;
+}
+
+static guint
+postgres_load_next_seq(LcDatabase *base)
+{
+    LcPostgresDatabase *self = LC_POSTGRES_DATABASE(base);
+    PGresult           *res;
+    guint               val = 1;
+
+    if (self->conn == NULL)
+        return 1;
+
+    res = PQexecParams(self->conn,
+        "SELECT value FROM metadata WHERE key = 'next_seq'",
+        0, NULL, NULL, NULL, NULL, 0);
+
+    if (PQresultStatus(res) != PGRES_TUPLES_OK || PQntuples(res) == 0) {
+        PQclear(res);
+        return 1;
+    }
+
+    {
+        const gchar *text;
+
+        text = PQgetvalue(res, 0, 0);
+        if (text != NULL) {
+            gint64 v;
+
+            v = g_ascii_strtoll(text, NULL, 10);
+            if (v > 0)
+                val = (guint)v;
+        }
+    }
+
+    PQclear(res);
+    return val;
+}
+
+static gboolean
+postgres_save_next_seq(LcDatabase *base, guint seq, GError **error)
+{
+    LcPostgresDatabase *self = LC_POSTGRES_DATABASE(base);
+    PGresult           *res;
+    g_autofree gchar   *val = NULL;
+    const gchar        *params[1];
+
+    g_return_val_if_fail(self->conn != NULL, FALSE);
+
+    val = g_strdup_printf("%u", seq);
+    params[0] = val;
+
+    res = PQexecParams(self->conn,
+        "INSERT INTO metadata (key, value) VALUES ('next_seq', $1) "
+        "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+        1, NULL, params, NULL, NULL, 0);
+
+    if (PQresultStatus(res) != PGRES_COMMAND_OK) {
+        set_pg_error(error, self->conn, "save_next_seq");
+        PQclear(res);
+        return FALSE;
+    }
+
+    PQclear(res);
+    return TRUE;
+}
+
+/* ================================================================= */
+/* Interface implementation: audit                                    */
+/* ================================================================= */
+
+static gboolean
+postgres_add_audit_entry(
+    LcDatabase  *base,
+    const gchar *action,
+    const gchar *channel,
+    const gchar *room,
+    const gchar *sender,
+    const gchar *session_key,
+    const gchar *detail,
+    GError     **error
+){
+    LcPostgresDatabase *self = LC_POSTGRES_DATABASE(base);
+    PGresult           *res;
+    g_autofree gchar   *ts_str = NULL;
+    const gchar        *params[7];
+    gint64              now;
+
+    g_return_val_if_fail(self->conn != NULL, FALSE);
+
+    now = g_get_real_time() / G_USEC_PER_SEC;
+    ts_str = g_strdup_printf("%" G_GINT64_FORMAT, now);
+
+    params[0] = ts_str;
+    params[1] = null_safe(action);
+    params[2] = channel;    /* NULL passes SQL NULL */
+    params[3] = room;
+    params[4] = sender;
+    params[5] = session_key;
+    params[6] = detail;
+
+    res = PQexecParams(self->conn,
+        "INSERT INTO audit_log "
+        "(timestamp, action, channel, room, sender, session_key, detail) "
+        "VALUES ($1, $2, $3, $4, $5, $6, $7)",
+        7, NULL, params, NULL, NULL, 0);
+
+    if (PQresultStatus(res) != PGRES_COMMAND_OK) {
+        set_pg_error(error, self->conn, "add_audit_entry");
+        PQclear(res);
+        return FALSE;
+    }
+
+    PQclear(res);
+    return TRUE;
+}
+
+static GPtrArray *
+postgres_query_audit(
+    LcDatabase  *base,
+    const gchar *action,
+    const gchar *channel,
+    const gchar *sender,
+    gint64       since,
+    gint         limit,
+    GError     **error
+){
+    LcPostgresDatabase *self = LC_POSTGRES_DATABASE(base);
+    GString            *sql;
+    GPtrArray          *param_values;
+    g_autofree gchar   *since_str = NULL;
+    g_autofree gchar   *limit_str = NULL;
+    PGresult           *res;
+    GPtrArray          *rows;
+    gint                ntuples, ri;
+    gint                param_idx = 1;
+
+    g_return_val_if_fail(self->conn != NULL, NULL);
+
+    sql = g_string_new(
+        "SELECT id, timestamp, action, channel, room, sender, "
+        "       session_key, detail "
+        "FROM audit_log WHERE 1=1");
+    param_values = g_ptr_array_new();
+
+    if (action != NULL) {
+        g_string_append_printf(sql, " AND action = $%d", param_idx++);
+        g_ptr_array_add(param_values, (gpointer)action);
+    }
+    if (channel != NULL) {
+        g_string_append_printf(sql, " AND channel = $%d", param_idx++);
+        g_ptr_array_add(param_values, (gpointer)channel);
+    }
+    if (sender != NULL) {
+        g_string_append_printf(sql, " AND sender = $%d", param_idx++);
+        g_ptr_array_add(param_values, (gpointer)sender);
+    }
+    if (since > 0) {
+        since_str = g_strdup_printf("%" G_GINT64_FORMAT, since);
+        g_string_append_printf(sql, " AND timestamp >= $%d", param_idx++);
+        g_ptr_array_add(param_values, since_str);
+    }
+
+    g_string_append(sql, " ORDER BY timestamp DESC");
+
+    if (limit > 0) {
+        limit_str = g_strdup_printf("%d", limit);
+        g_string_append_printf(sql, " LIMIT $%d", param_idx++);
+        g_ptr_array_add(param_values, limit_str);
+    }
+
+    res = PQexecParams(self->conn, sql->str,
+                       (gint)param_values->len, NULL,
+                       (const gchar * const *)param_values->pdata,
+                       NULL, NULL, 0);
+
+    g_string_free(sql, TRUE);
+    g_ptr_array_unref(param_values);
+
+    if (PQresultStatus(res) != PGRES_TUPLES_OK) {
+        set_pg_error(error, self->conn, "query_audit");
+        PQclear(res);
+        return NULL;
+    }
+
+    ntuples = PQntuples(res);
+    rows = g_ptr_array_new_with_free_func(
+        (GDestroyNotify)lc_db_audit_entry_free);
+
+    for (ri = 0; ri < ntuples; ri++) {
+        g_ptr_array_add(rows, lc_db_audit_entry_new(
+            g_ascii_strtoll(PQgetvalue(res, ri, 0), NULL, 10),
+            g_ascii_strtoll(PQgetvalue(res, ri, 1), NULL, 10),
+            pg_getval(res, ri, 2),
+            pg_getval(res, ri, 3),
+            pg_getval(res, ri, 4),
+            pg_getval(res, ri, 5),
+            pg_getval(res, ri, 6),
+            pg_getval(res, ri, 7)));
+    }
+
+    PQclear(res);
+    return rows;
+}
+
+/* ================================================================= */
+/* GObject boilerplate                                                */
+/* ================================================================= */
+
+static void
+lc_postgres_database_dispose(GObject *object)
+{
+    LcPostgresDatabase *self = LC_POSTGRES_DATABASE(object);
+
+    if (self->conn != NULL) {
+        PQfinish(self->conn);
+        self->conn = NULL;
+    }
+
+    G_OBJECT_CLASS(lc_postgres_database_parent_class)->dispose(object);
+}
+
+static void
+lc_postgres_database_class_init(LcPostgresDatabaseClass *klass)
+{
+    GObjectClass *object_class = G_OBJECT_CLASS(klass);
+
+    object_class->dispose = lc_postgres_database_dispose;
+}
+
+static void
+lc_postgres_database_init(LcPostgresDatabase *self)
+{
+    self->conn = NULL;
+}
+
+static void
+lc_postgres_database_iface_init(LcDatabaseInterface *iface)
+{
+    iface->open     = postgres_open;
+    iface->close    = postgres_close;
+    iface->is_open  = postgres_is_open;
+    iface->exec     = postgres_exec;
+
+    iface->save_session    = postgres_save_session;
+    iface->load_sessions   = postgres_load_sessions;
+    iface->remove_session  = postgres_remove_session;
+
+    iface->save_archived_session    = postgres_save_archived_session;
+    iface->load_archived_sessions   = postgres_load_archived_sessions;
+    iface->remove_archived_session  = postgres_remove_archived_session;
+
+    iface->save_message    = postgres_save_message;
+    iface->load_messages   = postgres_load_messages;
+    iface->remove_message  = postgres_remove_message;
+    iface->load_next_seq   = postgres_load_next_seq;
+    iface->save_next_seq   = postgres_save_next_seq;
+
+    iface->add_audit_entry = postgres_add_audit_entry;
+    iface->query_audit     = postgres_query_audit;
+}
+
+LcPostgresDatabase *
+lc_postgres_database_new(void)
+{
+    return g_object_new(LC_TYPE_POSTGRES_DATABASE, NULL);
+}

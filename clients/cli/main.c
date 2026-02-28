@@ -10,8 +10,13 @@
 #include "libreclaw.h"
 #include "lc-hatch.h"
 #include "lc-audit.h"
+#include "lc-migrate.h"
+
+#include <json-glib/json-glib.h>
+#include <libpq-fe.h>
 #include <stdlib.h>
 #include <sys/wait.h>
+#include <yaml-glib.h>
 
 /* ── CLI option variables ─────────────────────────────────── */
 
@@ -45,7 +50,7 @@ static GOptionEntry entries[] = {
         "generate-credential-yaml", 0, 0, G_OPTION_ARG_STRING,
         &opt_generate_credential_yaml,
         "Print a starter credentials YAML template to stdout and exit. "
-        "TYPE must be one of: matrix, imap, smtp", "TYPE"
+        "TYPE must be one of: matrix, imap, smtp, postgres", "TYPE"
     },
     {
         "messages", 0, 0, G_OPTION_ARG_NONE, &opt_messages,
@@ -64,6 +69,122 @@ static GOptionEntry entries[] = {
 
 /* ── Default config (generated from data/default-config.yaml at build time) ── */
 #include "lc-default-config.h"
+
+/* ── Postgres credential helpers ─────────────────────────── */
+
+static gchar *
+escape_pg_value(const gchar *val)
+{
+    GString *out;
+
+    if (val == NULL)
+        return g_strdup("''");
+
+    out = g_string_new("'");
+    while (*val) {
+        if (*val == '\'' || *val == '\\')
+            g_string_append_c(out, '\\');
+        g_string_append_c(out, *val);
+        val++;
+    }
+    g_string_append_c(out, '\'');
+    return g_string_free(out, FALSE);
+}
+
+static void
+pg_connstr_field(GString *cs, const gchar *key, const gchar *val)
+{
+    if (val != NULL) {
+        g_autofree gchar *ev = escape_pg_value(val);
+        g_string_append_printf(cs, "%s=%s ", key, ev);
+    }
+}
+
+static gchar *
+read_pg_connstr_from_file(const gchar *path, GError **err)
+{
+    GString     *connstr;
+    const gchar *fields[] = {
+        "host", "port", "dbname", "user", "password", "sslmode"
+    };
+
+    if (path == NULL) {
+        g_set_error_literal(err, LC_ERROR, LC_ERROR_CONFIG_IO,
+                            "PostgreSQL credentials file path is NULL");
+        return NULL;
+    }
+
+    if (g_str_has_suffix(path, ".yaml") || g_str_has_suffix(path, ".yml")) {
+        g_autoptr(YamlParser)   parser   = NULL;
+        g_autoptr(YamlDocument) document = NULL;
+        YamlNode    *root_node;
+        YamlMapping *mapping;
+        guint        i;
+
+        parser = yaml_parser_new();
+        if (!yaml_parser_load_from_file(parser, path, err))
+            return NULL;
+
+        document = yaml_parser_dup_document(parser, 0);
+        if (document == NULL) {
+            g_set_error(err, LC_ERROR, LC_ERROR_CONFIG_INVALID,
+                        "PostgreSQL credentials YAML is empty");
+            return NULL;
+        }
+
+        root_node = yaml_document_get_root(document);
+        if (root_node == NULL ||
+            yaml_node_get_node_type(root_node) != YAML_NODE_MAPPING)
+        {
+            g_set_error(err, LC_ERROR, LC_ERROR_CONFIG_INVALID,
+                        "PostgreSQL credentials must be a YAML mapping");
+            return NULL;
+        }
+
+        mapping = yaml_node_get_mapping(root_node);
+        connstr = g_string_new("");
+        for (i = 0; i < G_N_ELEMENTS(fields); i++)
+            pg_connstr_field(connstr, fields[i],
+                yaml_mapping_get_string_member(mapping, fields[i]));
+
+        return g_string_free(connstr, FALSE);
+    }
+
+    /* JSON branch */
+    {
+        g_autoptr(GFile)      file     = NULL;
+        g_autofree gchar     *contents = NULL;
+        g_autoptr(JsonParser) parser   = NULL;
+        JsonNode   *root;
+        JsonObject *obj;
+        guint       i;
+
+        file = g_file_new_for_path(path);
+        if (!g_file_load_contents(file, NULL, &contents, NULL, NULL, err))
+            return NULL;
+
+        parser = json_parser_new();
+        if (!json_parser_load_from_data(parser, contents, -1, err))
+            return NULL;
+
+        root = json_parser_get_root(parser);
+        if (root == NULL || !JSON_NODE_HOLDS_OBJECT(root)) {
+            g_set_error(err, LC_ERROR, LC_ERROR_CONFIG_INVALID,
+                        "PostgreSQL credentials is not a JSON object");
+            return NULL;
+        }
+
+        obj = json_node_get_object(root);
+        connstr = g_string_new("");
+        for (i = 0; i < G_N_ELEMENTS(fields); i++) {
+            if (json_object_has_member(obj, fields[i]))
+                pg_connstr_field(connstr, fields[i],
+                    json_object_get_string_member(obj, fields[i]));
+        }
+
+        return g_string_free(connstr, FALSE);
+    }
+}
 
 /**
  * generate_systemd_service:
@@ -167,6 +288,8 @@ main(
         return lc_hatch_run(argc - 1, argv + 1);
     if (argc >= 2 && g_str_equal(argv[1], "audit"))
         return lc_audit_run(argc - 1, argv + 1);
+    if (argc >= 2 && g_str_equal(argv[1], "migrate"))
+        return lc_migrate_run(argc - 1, argv + 1);
 
     context = g_option_context_new("- LibreClaw AI agent gateway");
     g_option_context_add_main_entries(context, entries, NULL);
@@ -176,6 +299,9 @@ main(
         "  libreclaw hatch --help              Show hatch-specific options\n"
         "  libreclaw audit [-c config.yaml]    Query the audit log\n"
         "  libreclaw audit --help              Show audit-specific options\n"
+        "  libreclaw migrate --from sqlite --to postgres\n"
+        "                                      Migrate data between backends\n"
+        "  libreclaw migrate --help            Show migrate-specific options\n"
         "\n"
         "Examples:\n"
         "  libreclaw -c config.yaml           Start with config file\n"
@@ -183,9 +309,10 @@ main(
         "\n"
         "  libreclaw --generate-config > ~/.libreclaw/config.yaml\n"
         "  libreclaw --generate-systemd-service > ~/.config/systemd/user/libreclaw.service\n"
-        "  libreclaw --generate-credential-yaml matrix > ~/.libreclaw/matrix-credentials.yaml\n"
-        "  libreclaw --generate-credential-yaml imap   > ~/.libreclaw/imap-credentials.yaml\n"
-        "  libreclaw --generate-credential-yaml smtp   > ~/.libreclaw/smtp-credentials.yaml\n"
+        "  libreclaw --generate-credential-yaml matrix   > ~/.libreclaw/matrix-credentials.yaml\n"
+        "  libreclaw --generate-credential-yaml imap     > ~/.libreclaw/imap-credentials.yaml\n"
+        "  libreclaw --generate-credential-yaml smtp     > ~/.libreclaw/smtp-credentials.yaml\n"
+        "  libreclaw --generate-credential-yaml postgres > ~/.libreclaw/postgres-credentials.yaml\n"
         "\n"
         "LibreClaw connects AI agent sessions to messaging channels\n"
         "(Matrix, local CLI) using claude -p via ai-glib.\n"
@@ -271,9 +398,26 @@ main(
                 "password: your_app_password_here\n",
                 type, type, type, type
             );
+        } else if (g_str_equal(opt_generate_credential_yaml, "postgres")) {
+            g_print(
+                "# PostgreSQL credentials file\n"
+                "# Generated by: libreclaw --generate-credential-yaml postgres\n"
+                "#\n"
+                "# Reference this file from config.yaml:\n"
+                "#   database:\n"
+                "#     provider: postgres\n"
+                "#     credentials_file: ~/.libreclaw/credentials/postgres-credentials.yaml\n"
+                "#\n"
+                "host: localhost\n"
+                "port: 5432\n"
+                "dbname: libreclaw\n"
+                "user: libreclaw\n"
+                "password: your_password_here\n"
+                "# sslmode: prefer\n"
+            );
         } else {
             g_printerr("Error: unknown credential type '%s'.\n"
-                       "Must be one of: matrix, imap, smtp\n",
+                       "Must be one of: matrix, imap, smtp, postgres\n",
                        opt_generate_credential_yaml);
             g_free(opt_generate_credential_yaml);
             return EXIT_FAILURE;
@@ -311,27 +455,64 @@ main(
             return EXIT_FAILURE;
         }
 
-        /* Try SQLite first, fall back to YAML */
+        /* Open database (provider-aware) */
         {
-            g_autofree gchar *db_path = NULL;
-            g_autoptr(LcSqliteDatabase) sqlite_db = NULL;
+            GObject    *db_obj = NULL;
             LcDatabase *db = NULL;
+            const gchar *provider;
 
-            db_path = g_build_filename(persist_dir,
-                                       "libreclaw.db", NULL);
-            if (g_file_test(db_path, G_FILE_TEST_EXISTS)) {
+            provider = lc_config_get_database_provider(cfg);
+            if (g_strcmp0(provider, "postgres") == 0) {
+                const gchar *creds_file;
+                g_autofree gchar *connstr = NULL;
                 GError *db_error = NULL;
 
-                sqlite_db = lc_sqlite_database_new();
-                if (lc_database_open(LC_DATABASE(sqlite_db),
-                                     db_path, &db_error))
-                {
-                    db = LC_DATABASE(sqlite_db);
-                } else {
-                    g_printerr("Warning: could not open %s: %s "
-                               "(falling back to YAML)\n",
-                               db_path, db_error->message);
+                creds_file = lc_config_get_database_credentials_file(cfg);
+                if (creds_file != NULL) {
+                    connstr = read_pg_connstr_from_file(creds_file,
+                                                        &db_error);
+                }
+                if (connstr != NULL) {
+                    db_obj = G_OBJECT(lc_postgres_database_new());
+                    if (lc_database_open(LC_DATABASE(db_obj),
+                                         connstr, &db_error))
+                    {
+                        db = LC_DATABASE(db_obj);
+                    } else {
+                        g_printerr("Warning: could not connect to "
+                                   "postgres: %s\n",
+                                   db_error->message);
+                        g_error_free(db_error);
+                        g_object_unref(db_obj);
+                        db_obj = NULL;
+                    }
+                } else if (db_error != NULL) {
+                    g_printerr("Warning: could not read postgres "
+                               "credentials: %s\n",
+                               db_error->message);
                     g_error_free(db_error);
+                }
+            } else {
+                /* SQLite (default) — try file, fall back to YAML */
+                g_autofree gchar *db_path = NULL;
+                GError *db_error = NULL;
+
+                db_path = g_build_filename(persist_dir,
+                                           "libreclaw.db", NULL);
+                if (g_file_test(db_path, G_FILE_TEST_EXISTS)) {
+                    db_obj = G_OBJECT(lc_sqlite_database_new());
+                    if (lc_database_open(LC_DATABASE(db_obj),
+                                         db_path, &db_error))
+                    {
+                        db = LC_DATABASE(db_obj);
+                    } else {
+                        g_printerr("Warning: could not open %s: %s "
+                                   "(falling back to YAML)\n",
+                                   db_path, db_error->message);
+                        g_error_free(db_error);
+                        g_object_unref(db_obj);
+                        db_obj = NULL;
+                    }
                 }
             }
 
@@ -344,6 +525,8 @@ main(
                 if (!lc_message_tracker_load(tracker, &error)) {
                     g_printerr("Error loading messages: %s\n",
                                error->message);
+                    if (db_obj != NULL)
+                        g_object_unref(db_obj);
                     return EXIT_FAILURE;
                 }
 
@@ -364,6 +547,8 @@ main(
                 if (!lc_session_manager_load_sessions(mgr, &error)) {
                     g_printerr("Error loading sessions: %s\n",
                                error->message);
+                    if (db_obj != NULL)
+                        g_object_unref(db_obj);
                     return EXIT_FAILURE;
                 }
 
@@ -373,6 +558,9 @@ main(
                     g_print("%s", output);
                 }
             }
+
+            if (db_obj != NULL)
+                g_object_unref(db_obj);
         }
 
         g_free(config_path);

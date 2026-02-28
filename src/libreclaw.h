@@ -75,6 +75,7 @@
 
 #include "db/lc-database.h"
 #include "db/lc-sqlite-database.h"
+#include "db/lc-postgres-database.h"
 
 #include "audit/lc-audit-log.h"
 

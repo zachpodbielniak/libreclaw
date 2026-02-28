@@ -258,6 +258,32 @@ lc_config_get_search_provider(LcConfig *self);
 const gchar *
 lc_config_get_search_api_key(LcConfig *self);
 
+/* ---- Database section ---- */
+
+/**
+ * lc_config_get_database_provider:
+ * @self: an #LcConfig
+ *
+ * Returns the database provider type from the "database" config
+ * section. Recognized values are "sqlite" (default) and "postgres".
+ *
+ * Returns: (transfer none): the provider string (never %NULL)
+ */
+const gchar *
+lc_config_get_database_provider(LcConfig *self);
+
+/**
+ * lc_config_get_database_credentials_file:
+ * @self: an #LcConfig
+ *
+ * Returns the path to the database credentials file from the
+ * "database" config section, with tilde expansion applied.
+ *
+ * Returns: (transfer none) (nullable): the credentials file path
+ */
+const gchar *
+lc_config_get_database_credentials_file(LcConfig *self);
+
 /* ---- Session section ---- */
 
 /**

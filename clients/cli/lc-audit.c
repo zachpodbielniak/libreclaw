@@ -10,10 +10,13 @@
 #include "libreclaw.h"
 #include "lc-audit.h"
 
+#include <json-glib/json-glib.h>
+#include <libpq-fe.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <yaml-glib.h>
 
 /* ── CLI option variables ─────────────────────────────────── */
 
@@ -138,6 +141,140 @@ resolve_config_path(const gchar *override)
     return NULL;
 }
 
+static gchar *
+escape_connstr_value(const gchar *val)
+{
+    GString *out;
+
+    if (val == NULL)
+        return g_strdup("''");
+
+    out = g_string_new("'");
+    while (*val) {
+        if (*val == '\'' || *val == '\\')
+            g_string_append_c(out, '\\');
+        g_string_append_c(out, *val);
+        val++;
+    }
+    g_string_append_c(out, '\'');
+    return g_string_free(out, FALSE);
+}
+
+static void
+append_connstr_field(GString *connstr, const gchar *key, const gchar *val)
+{
+    if (val != NULL) {
+        g_autofree gchar *ev = escape_connstr_value(val);
+        g_string_append_printf(connstr, "%s=%s ", key, ev);
+    }
+}
+
+/**
+ * read_pg_connstr:
+ * @path: path to YAML or JSON credentials file
+ * @error: return location for #GError
+ *
+ * Reads a PostgreSQL credentials file and builds a libpq connection
+ * string.
+ *
+ * Returns: (transfer full) (nullable): connection string
+ */
+static gchar *
+read_pg_connstr(const gchar *path, GError **error)
+{
+    GString *connstr;
+
+    if (path == NULL) {
+        g_set_error_literal(error, LC_ERROR, LC_ERROR_CONFIG_IO,
+                            "PostgreSQL credentials file path is NULL");
+        return NULL;
+    }
+
+    /* YAML branch */
+    if (g_str_has_suffix(path, ".yaml") || g_str_has_suffix(path, ".yml")) {
+        g_autoptr(YamlParser)   parser   = NULL;
+        g_autoptr(YamlDocument) document = NULL;
+        YamlNode    *root_node;
+        YamlMapping *mapping;
+
+        parser = yaml_parser_new();
+        if (!yaml_parser_load_from_file(parser, path, error))
+            return NULL;
+
+        document = yaml_parser_dup_document(parser, 0);
+        if (document == NULL) {
+            g_set_error(error, LC_ERROR, LC_ERROR_CONFIG_INVALID,
+                        "PostgreSQL credentials YAML is empty");
+            return NULL;
+        }
+
+        root_node = yaml_document_get_root(document);
+        if (root_node == NULL ||
+            yaml_node_get_node_type(root_node) != YAML_NODE_MAPPING)
+        {
+            g_set_error(error, LC_ERROR, LC_ERROR_CONFIG_INVALID,
+                        "PostgreSQL credentials must be a YAML mapping");
+            return NULL;
+        }
+
+        mapping = yaml_node_get_mapping(root_node);
+        connstr = g_string_new("");
+        append_connstr_field(connstr, "host",
+            yaml_mapping_get_string_member(mapping, "host"));
+        append_connstr_field(connstr, "port",
+            yaml_mapping_get_string_member(mapping, "port"));
+        append_connstr_field(connstr, "dbname",
+            yaml_mapping_get_string_member(mapping, "dbname"));
+        append_connstr_field(connstr, "user",
+            yaml_mapping_get_string_member(mapping, "user"));
+        append_connstr_field(connstr, "password",
+            yaml_mapping_get_string_member(mapping, "password"));
+        append_connstr_field(connstr, "sslmode",
+            yaml_mapping_get_string_member(mapping, "sslmode"));
+
+        return g_string_free(connstr, FALSE);
+    }
+
+    /* JSON branch */
+    {
+        g_autoptr(GFile)      file     = NULL;
+        g_autofree gchar     *contents = NULL;
+        g_autoptr(JsonParser) parser   = NULL;
+        JsonNode   *root;
+        JsonObject *obj;
+        const gchar *keys[] = {
+            "host", "port", "dbname", "user", "password", "sslmode"
+        };
+        guint i;
+
+        file = g_file_new_for_path(path);
+        if (!g_file_load_contents(file, NULL, &contents, NULL, NULL, error))
+            return NULL;
+
+        parser = json_parser_new();
+        if (!json_parser_load_from_data(parser, contents, -1, error))
+            return NULL;
+
+        root = json_parser_get_root(parser);
+        if (root == NULL || !JSON_NODE_HOLDS_OBJECT(root)) {
+            g_set_error(error, LC_ERROR, LC_ERROR_CONFIG_INVALID,
+                        "PostgreSQL credentials is not a JSON object");
+            return NULL;
+        }
+
+        obj = json_node_get_object(root);
+        connstr = g_string_new("");
+
+        for (i = 0; i < G_N_ELEMENTS(keys); i++) {
+            if (json_object_has_member(obj, keys[i]))
+                append_connstr_field(connstr, keys[i],
+                    json_object_get_string_member(obj, keys[i]));
+        }
+
+        return g_string_free(connstr, FALSE);
+    }
+}
+
 /* ── Entry point ──────────────────────────────────────────── */
 
 gint
@@ -149,19 +286,18 @@ lc_audit_run(
     g_autoptr(GOptionContext)     ctx          = NULL;
     g_autoptr(GError)            error        = NULL;
     g_autoptr(LcConfig)          config       = NULL;
-    g_autoptr(LcSqliteDatabase)  sqlite       = NULL;
+    GObject                     *db_obj       = NULL;
+    LcDatabase                  *db           = NULL;
     g_autoptr(LcAuditLog)        audit_log    = NULL;
     g_autofree gchar            *config_path  = NULL;
-    g_autofree gchar            *db_path      = NULL;
     g_autofree gchar            *output       = NULL;
-    const gchar                 *persist_dir;
     gint64                       since_ts     = 0;
 
     /* ---- 1. Parse audit-specific options ---- */
     ctx = g_option_context_new("- query the LibreClaw audit log");
     g_option_context_add_main_entries(ctx, audit_entries, NULL);
     g_option_context_set_summary(ctx,
-        "Queries the SQLite audit log and prints matching entries.\n"
+        "Queries the audit log and prints matching entries.\n"
         "\n"
         "The audit log records messages received, AI responses sent,\n"
         "commands executed, cron jobs run, and session lifecycle events."
@@ -213,26 +349,64 @@ lc_audit_run(
         return EXIT_FAILURE;
     }
 
-    /* ---- 3. Find persist_dir and open database ---- */
-    persist_dir = lc_config_get_session_persist_dir(config);
-    if (persist_dir == NULL) {
-        g_printerr("audit: no session.persist_dir configured.\n");
-        return EXIT_FAILURE;
-    }
+    /* ---- 3. Open database (provider-aware) ---- */
+    {
+        const gchar *provider = lc_config_get_database_provider(config);
 
-    db_path = g_build_filename(persist_dir, "libreclaw.db", NULL);
-    if (!g_file_test(db_path, G_FILE_TEST_EXISTS)) {
-        g_printerr("audit: database not found: %s\n", db_path);
-        g_printerr("  The audit log requires SQLite persistence.\n");
-        g_printerr("  Run libreclaw normally first to create the database.\n");
-        return EXIT_FAILURE;
-    }
+        if (g_strcmp0(provider, "postgres") == 0) {
+            const gchar *creds_file;
+            g_autofree gchar *connstr = NULL;
 
-    sqlite = lc_sqlite_database_new();
-    if (!lc_database_open(LC_DATABASE(sqlite), db_path, &error)) {
-        g_printerr("audit: failed to open database '%s': %s\n",
-                    db_path, error->message);
-        return EXIT_FAILURE;
+            creds_file = lc_config_get_database_credentials_file(config);
+            if (creds_file == NULL) {
+                g_printerr("audit: database.provider is 'postgres' but "
+                           "database.credentials_file is not set.\n");
+                return EXIT_FAILURE;
+            }
+
+            connstr = read_pg_connstr(creds_file, &error);
+            if (connstr == NULL) {
+                g_printerr("audit: failed to read postgres credentials "
+                           "'%s': %s\n", creds_file, error->message);
+                return EXIT_FAILURE;
+            }
+
+            db_obj = G_OBJECT(lc_postgres_database_new());
+            db = LC_DATABASE(db_obj);
+            if (!lc_database_open(db, connstr, &error)) {
+                g_printerr("audit: failed to connect to postgres: %s\n",
+                            error->message);
+                g_object_unref(db_obj);
+                return EXIT_FAILURE;
+            }
+        } else {
+            /* SQLite (default) */
+            const gchar *persist_dir;
+            g_autofree gchar *db_path = NULL;
+
+            persist_dir = lc_config_get_session_persist_dir(config);
+            if (persist_dir == NULL) {
+                g_printerr("audit: no session.persist_dir configured.\n");
+                return EXIT_FAILURE;
+            }
+
+            db_path = g_build_filename(persist_dir, "libreclaw.db", NULL);
+            if (!g_file_test(db_path, G_FILE_TEST_EXISTS)) {
+                g_printerr("audit: database not found: %s\n", db_path);
+                g_printerr("  Run libreclaw normally first to create "
+                           "the database.\n");
+                return EXIT_FAILURE;
+            }
+
+            db_obj = G_OBJECT(lc_sqlite_database_new());
+            db = LC_DATABASE(db_obj);
+            if (!lc_database_open(db, db_path, &error)) {
+                g_printerr("audit: failed to open database '%s': %s\n",
+                            db_path, error->message);
+                g_object_unref(db_obj);
+                return EXIT_FAILURE;
+            }
+        }
     }
 
     /* ---- 4. Parse --since date ---- */
@@ -246,7 +420,7 @@ lc_audit_run(
     }
 
     /* ---- 5. Query and print ---- */
-    audit_log = lc_audit_log_new(LC_DATABASE(sqlite));
+    audit_log = lc_audit_log_new(db);
     output = lc_audit_log_query_formatted(
         audit_log,
         audit_action,
@@ -261,7 +435,8 @@ lc_audit_run(
     g_print("%s", output);
 
     /* ---- 6. Cleanup ---- */
-    lc_database_close(LC_DATABASE(sqlite));
+    lc_database_close(db);
+    g_object_unref(db_obj);
 
     /* Free static option strings */
     g_free(audit_config_path);

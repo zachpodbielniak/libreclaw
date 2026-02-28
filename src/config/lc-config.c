@@ -56,6 +56,10 @@ struct _LcConfig {
     GPtrArray   *ai_providers;      /* (element-type LcProviderConfig) */
     gboolean     ai_providers_parsed;
 
+    /* database backend cache */
+    gchar       *database_provider;         /* "sqlite" or "postgres" */
+    gchar       *database_credentials_file; /* tilde-expanded path */
+
     /* skills cache */
     gchar       *agent_skills_dir;
 
@@ -168,6 +172,8 @@ lc_config_dispose(GObject *object)
     g_clear_pointer(&self->ai_models, g_strfreev);
     g_clear_pointer(&self->ai_providers, g_ptr_array_unref);
     g_clear_pointer(&self->agent_skills_dir, g_free);
+    g_clear_pointer(&self->database_provider, g_free);
+    g_clear_pointer(&self->database_credentials_file, g_free);
     g_clear_pointer(&self->heartbeat_file, g_free);
     g_clear_pointer(&self->heartbeat_prompt, g_free);
     g_clear_pointer(&self->heartbeat_out_channel, g_free);
@@ -233,6 +239,8 @@ lc_config_init(LcConfig *self)
     self->ai_providers            = NULL;
     self->ai_providers_parsed     = FALSE;
     self->agent_skills_dir        = NULL;
+    self->database_provider       = NULL;
+    self->database_credentials_file = NULL;
     self->heartbeat_file          = NULL;
     self->heartbeat_prompt        = NULL;
     self->heartbeat_out_channel   = NULL;
@@ -306,6 +314,8 @@ lc_config_load_from_path(
     self->session_allowed_parsed = FALSE;
     g_clear_pointer(&self->message_allowed_users, g_strfreev);
     self->message_allowed_parsed = FALSE;
+    g_clear_pointer(&self->database_provider, g_free);
+    g_clear_pointer(&self->database_credentials_file, g_free);
     g_clear_pointer(&self->heartbeat_file, g_free);
     g_clear_pointer(&self->heartbeat_prompt, g_free);
     g_clear_pointer(&self->heartbeat_out_channel, g_free);
@@ -1024,6 +1034,76 @@ lc_config_get_session_persist_dir(LcConfig *self)
 
     self->session_persist_dir = expand_tilde(raw);
     return self->session_persist_dir;
+}
+
+/* ---- Database section ---- */
+
+/**
+ * lc_config_get_database_provider:
+ * @self: an #LcConfig
+ *
+ * Returns the database provider type from the "database" config
+ * section. Recognized values are "sqlite" (default) and "postgres".
+ *
+ * Returns: (transfer none): the provider string (never %NULL)
+ */
+const gchar *
+lc_config_get_database_provider(LcConfig *self)
+{
+    YamlMapping *db_section;
+    const gchar *raw;
+
+    g_return_val_if_fail(LC_IS_CONFIG(self), "sqlite");
+    if (self->root == NULL)
+        return "sqlite";
+
+    if (self->database_provider != NULL)
+        return self->database_provider;
+
+    db_section = yaml_mapping_get_mapping_member(self->root, "database");
+    if (db_section == NULL)
+        return "sqlite";
+
+    raw = yaml_mapping_get_string_member(db_section, "provider");
+    if (raw == NULL)
+        return "sqlite";
+
+    self->database_provider = g_strdup(raw);
+    return self->database_provider;
+}
+
+/**
+ * lc_config_get_database_credentials_file:
+ * @self: an #LcConfig
+ *
+ * Returns the path to the database credentials file from the
+ * "database" config section, with tilde expansion applied.
+ *
+ * Returns: (transfer none) (nullable): the credentials file path
+ */
+const gchar *
+lc_config_get_database_credentials_file(LcConfig *self)
+{
+    YamlMapping *db_section;
+    const gchar *raw;
+
+    g_return_val_if_fail(LC_IS_CONFIG(self), NULL);
+    if (self->root == NULL)
+        return NULL;
+
+    if (self->database_credentials_file != NULL)
+        return self->database_credentials_file;
+
+    db_section = yaml_mapping_get_mapping_member(self->root, "database");
+    if (db_section == NULL)
+        return NULL;
+
+    raw = yaml_mapping_get_string_member(db_section, "credentials_file");
+    if (raw == NULL)
+        return NULL;
+
+    self->database_credentials_file = expand_tilde(raw);
+    return self->database_credentials_file;
 }
 
 /**

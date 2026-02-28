@@ -12,6 +12,8 @@
 #include <cmark.h>
 #include <glib-unix.h>
 #include <glib/gstdio.h>
+#include <json-glib/json-glib.h>
+#include <libpq-fe.h>
 #include <string.h>
 #include <yaml-glib.h>
 
@@ -873,6 +875,191 @@ lc_app_new(const gchar *config_path)
 }
 
 /* ------------------------------------------------------------------ */
+/* PostgreSQL credential helpers                                       */
+/* ------------------------------------------------------------------ */
+
+/*
+ * escape_connstr_value — PQescapeLiteral-style quoting for a connection
+ * string value.  libpq uses single quotes with backslash escaping inside
+ * connection strings (keyword=value pairs).
+ */
+static gchar *
+escape_connstr_value(const gchar *val)
+{
+    GString *out;
+
+    if (val == NULL)
+        return g_strdup("''");
+
+    out = g_string_new("'");
+    while (*val) {
+        if (*val == '\'' || *val == '\\')
+            g_string_append_c(out, '\\');
+        g_string_append_c(out, *val);
+        val++;
+    }
+    g_string_append_c(out, '\'');
+    return g_string_free(out, FALSE);
+}
+
+/**
+ * build_pg_connstr_from_credentials:
+ * @path: filesystem path to a YAML or JSON credentials file
+ * @error: return location for a #GError, or %NULL
+ *
+ * Reads a PostgreSQL credentials file and builds a libpq connection
+ * string from its fields: host, port, dbname, user, password, sslmode.
+ *
+ * Returns: (transfer full) (nullable): a newly-allocated connection
+ *   string, or %NULL on error.  Free with g_free().
+ */
+static gchar *
+build_pg_connstr_from_credentials(const gchar *path, GError **error)
+{
+    const gchar *host = NULL, *port = NULL, *dbname = NULL;
+    const gchar *user = NULL, *password = NULL, *sslmode = NULL;
+    GString     *connstr;
+
+    if (path == NULL) {
+        g_set_error_literal(error, LC_ERROR, LC_ERROR_CONFIG_IO,
+                            "PostgreSQL credentials file path is NULL");
+        return NULL;
+    }
+
+    /* YAML branch */
+    if (g_str_has_suffix(path, ".yaml") || g_str_has_suffix(path, ".yml")) {
+        g_autoptr(YamlParser)   parser   = NULL;
+        g_autoptr(YamlDocument) document = NULL;
+        YamlNode    *root_node;
+        YamlMapping *mapping;
+
+        parser = yaml_parser_new();
+        if (!yaml_parser_load_from_file(parser, path, error))
+            return NULL;
+
+        document = yaml_parser_dup_document(parser, 0);
+        if (document == NULL) {
+            g_set_error(error, LC_ERROR, LC_ERROR_CONFIG_INVALID,
+                        "PostgreSQL credentials YAML is empty or invalid");
+            return NULL;
+        }
+
+        root_node = yaml_document_get_root(document);
+        if (root_node == NULL ||
+            yaml_node_get_node_type(root_node) != YAML_NODE_MAPPING)
+        {
+            g_set_error(error, LC_ERROR, LC_ERROR_CONFIG_INVALID,
+                        "PostgreSQL credentials YAML must be a mapping");
+            return NULL;
+        }
+
+        mapping  = yaml_node_get_mapping(root_node);
+        host     = yaml_mapping_get_string_member(mapping, "host");
+        port     = yaml_mapping_get_string_member(mapping, "port");
+        dbname   = yaml_mapping_get_string_member(mapping, "dbname");
+        user     = yaml_mapping_get_string_member(mapping, "user");
+        password = yaml_mapping_get_string_member(mapping, "password");
+        sslmode  = yaml_mapping_get_string_member(mapping, "sslmode");
+
+        /* Build connstr while YamlDocument is still alive */
+        connstr = g_string_new("");
+        if (host != NULL) {
+            g_autofree gchar *ev = escape_connstr_value(host);
+            g_string_append_printf(connstr, "host=%s ", ev);
+        }
+        if (port != NULL)
+            g_string_append_printf(connstr, "port=%s ", port);
+        if (dbname != NULL) {
+            g_autofree gchar *ev = escape_connstr_value(dbname);
+            g_string_append_printf(connstr, "dbname=%s ", ev);
+        }
+        if (user != NULL) {
+            g_autofree gchar *ev = escape_connstr_value(user);
+            g_string_append_printf(connstr, "user=%s ", ev);
+        }
+        if (password != NULL) {
+            g_autofree gchar *ev = escape_connstr_value(password);
+            g_string_append_printf(connstr, "password=%s ", ev);
+        }
+        if (sslmode != NULL) {
+            g_autofree gchar *ev = escape_connstr_value(sslmode);
+            g_string_append_printf(connstr, "sslmode=%s ", ev);
+        }
+
+        return g_string_free(connstr, FALSE);
+    }
+
+    /* JSON branch */
+    {
+        g_autoptr(GFile)      file     = NULL;
+        g_autofree gchar     *contents = NULL;
+        g_autoptr(JsonParser) parser   = NULL;
+        JsonNode   *root;
+        JsonObject *obj;
+
+        file = g_file_new_for_path(path);
+        if (!g_file_load_contents(file, NULL, &contents, NULL, NULL, error))
+            return NULL;
+
+        parser = json_parser_new();
+        if (!json_parser_load_from_data(parser, contents, -1, error))
+            return NULL;
+
+        root = json_parser_get_root(parser);
+        if (root == NULL || !JSON_NODE_HOLDS_OBJECT(root)) {
+            g_set_error(error, LC_ERROR, LC_ERROR_CONFIG_INVALID,
+                        "PostgreSQL credentials file is not a JSON object");
+            return NULL;
+        }
+
+        obj = json_node_get_object(root);
+
+        connstr = g_string_new("");
+
+        if (json_object_has_member(obj, "host")) {
+            g_autofree gchar *ev = escape_connstr_value(
+                json_object_get_string_member(obj, "host"));
+            g_string_append_printf(connstr, "host=%s ", ev);
+        }
+        if (json_object_has_member(obj, "port")) {
+            /* port may be integer or string */
+            JsonNode *pn = json_object_get_member(obj, "port");
+            if (JSON_NODE_HOLDS_VALUE(pn) &&
+                json_node_get_value_type(pn) == G_TYPE_INT64)
+            {
+                g_string_append_printf(connstr, "port=%" G_GINT64_FORMAT " ",
+                                       json_node_get_int(pn));
+            } else {
+                g_string_append_printf(connstr, "port=%s ",
+                    json_object_get_string_member(obj, "port"));
+            }
+        }
+        if (json_object_has_member(obj, "dbname")) {
+            g_autofree gchar *ev = escape_connstr_value(
+                json_object_get_string_member(obj, "dbname"));
+            g_string_append_printf(connstr, "dbname=%s ", ev);
+        }
+        if (json_object_has_member(obj, "user")) {
+            g_autofree gchar *ev = escape_connstr_value(
+                json_object_get_string_member(obj, "user"));
+            g_string_append_printf(connstr, "user=%s ", ev);
+        }
+        if (json_object_has_member(obj, "password")) {
+            g_autofree gchar *ev = escape_connstr_value(
+                json_object_get_string_member(obj, "password"));
+            g_string_append_printf(connstr, "password=%s ", ev);
+        }
+        if (json_object_has_member(obj, "sslmode")) {
+            g_autofree gchar *ev = escape_connstr_value(
+                json_object_get_string_member(obj, "sslmode"));
+            g_string_append_printf(connstr, "sslmode=%s ", ev);
+        }
+
+        return g_string_free(connstr, FALSE);
+    }
+}
+
+/* ------------------------------------------------------------------ */
 /* Provider table                                                      */
 /* ------------------------------------------------------------------ */
 
@@ -1334,106 +1521,163 @@ lc_app_run(LcApp *self)
             lc_session_manager_set_persist_dir(self->session_manager,
                                                persist_dir);
 
-            /* Open SQLite database for persistent storage */
+            /* Open database for persistent storage */
             {
-                g_autofree gchar *db_path = NULL;
-                LcSqliteDatabase *sqlite_db;
+                const gchar *db_provider;
 
-                if (g_mkdir_with_parents(persist_dir, 0755) != 0) {
-                    g_warning("Failed to create persist directory: %s",
-                              persist_dir);
-                } else {
-                    db_path = g_build_filename(persist_dir,
-                                               "libreclaw.db", NULL);
-                    sqlite_db = lc_sqlite_database_new();
+                db_provider = lc_config_get_database_provider(self->config);
 
-                    if (!lc_database_open(LC_DATABASE(sqlite_db),
-                                          db_path, &error))
-                    {
-                        g_warning("Failed to open database '%s': %s",
-                                  db_path, error->message);
-                        g_clear_error(&error);
-                        g_object_unref(sqlite_db);
+                if (g_strcmp0(db_provider, "postgres") == 0) {
+                    /* ---- PostgreSQL backend ---- */
+                    const gchar        *cred_file;
+                    g_autofree gchar   *connstr = NULL;
+                    LcPostgresDatabase *pg_db;
+
+                    cred_file = lc_config_get_database_credentials_file(
+                        self->config);
+                    if (cred_file == NULL) {
+                        g_warning("database.provider is 'postgres' but "
+                                  "no credentials_file configured");
                     } else {
-                        gboolean     need_migration = FALSE;
-                        GPtrArray   *existing;
-
-                        self->database = LC_DATABASE(sqlite_db);
-
-                        /* Check for YAML -> SQLite migration */
-                        existing = lc_database_load_sessions(
-                            self->database, NULL);
-                        if (existing != NULL) {
-                            need_migration = (existing->len == 0);
-                            g_ptr_array_unref(existing);
-                        }
-
-                        if (need_migration) {
-                            g_autofree gchar *yaml_path = NULL;
-
-                            yaml_path = g_build_filename(persist_dir,
-                                "sessions.yaml", NULL);
-                            if (g_file_test(yaml_path, G_FILE_TEST_EXISTS)) {
-                                /* Load from YAML first (no DB set yet) */
-                                if (lc_session_manager_load_sessions(
+                        connstr = build_pg_connstr_from_credentials(
+                            cred_file, &error);
+                        if (connstr == NULL) {
+                            g_warning("Failed to load postgres "
+                                      "credentials: %s",
+                                      error->message);
+                            g_clear_error(&error);
+                        } else {
+                            pg_db = lc_postgres_database_new();
+                            if (!lc_database_open(LC_DATABASE(pg_db),
+                                                   connstr, &error))
+                            {
+                                g_warning("Failed to open PostgreSQL: %s",
+                                          error->message);
+                                g_clear_error(&error);
+                                g_object_unref(pg_db);
+                            } else {
+                                self->database = LC_DATABASE(pg_db);
+                                lc_session_manager_set_database(
+                                    self->session_manager,
+                                    self->database);
+                                if (!lc_session_manager_load_sessions(
                                         self->session_manager, &error))
                                 {
-                                    /* Now set DB and save to migrate */
-                                    lc_session_manager_set_database(
-                                        self->session_manager,
-                                        self->database);
-                                    if (lc_session_manager_save_sessions(
-                                            self->session_manager, &error))
-                                    {
-                                        g_warning("Migrated %u session(s) "
-                                                  "from YAML to SQLite",
-                                                  lc_session_manager_get_count(
-                                                      self->session_manager));
-                                        {
-                                            g_autofree gchar *bak = NULL;
-                                            bak = g_strconcat(yaml_path,
-                                                ".not-needed", NULL);
-                                            if (g_rename(yaml_path, bak) == 0)
-                                                g_warning("Renamed %s -> %s",
-                                                          yaml_path, bak);
-                                        }
-                                    } else {
-                                        g_warning("Session migration save "
-                                                  "failed: %s",
-                                                  error->message);
-                                        g_clear_error(&error);
-                                    }
-                                } else {
-                                    g_warning("Session migration load "
-                                              "failed: %s",
+                                    g_warning("Failed to load sessions "
+                                              "from database: %s",
                                               error->message);
                                     g_clear_error(&error);
+                                }
+                                g_info("PostgreSQL database opened");
+                            }
+                        }
+                    }
+                } else {
+                    /* ---- SQLite backend (default) ---- */
+                    g_autofree gchar *db_path = NULL;
+                    LcSqliteDatabase *sqlite_db;
+
+                    if (g_mkdir_with_parents(persist_dir, 0755) != 0) {
+                        g_warning("Failed to create persist directory: %s",
+                                  persist_dir);
+                    } else {
+                        db_path = g_build_filename(persist_dir,
+                                                   "libreclaw.db", NULL);
+                        sqlite_db = lc_sqlite_database_new();
+
+                        if (!lc_database_open(LC_DATABASE(sqlite_db),
+                                              db_path, &error))
+                        {
+                            g_warning("Failed to open database '%s': %s",
+                                      db_path, error->message);
+                            g_clear_error(&error);
+                            g_object_unref(sqlite_db);
+                        } else {
+                            gboolean     need_migration = FALSE;
+                            GPtrArray   *existing;
+
+                            self->database = LC_DATABASE(sqlite_db);
+
+                            /* Check for YAML -> SQLite migration */
+                            existing = lc_database_load_sessions(
+                                self->database, NULL);
+                            if (existing != NULL) {
+                                need_migration = (existing->len == 0);
+                                g_ptr_array_unref(existing);
+                            }
+
+                            if (need_migration) {
+                                g_autofree gchar *yaml_path = NULL;
+
+                                yaml_path = g_build_filename(persist_dir,
+                                    "sessions.yaml", NULL);
+                                if (g_file_test(yaml_path,
+                                                G_FILE_TEST_EXISTS))
+                                {
+                                    if (lc_session_manager_load_sessions(
+                                            self->session_manager, &error))
+                                    {
+                                        lc_session_manager_set_database(
+                                            self->session_manager,
+                                            self->database);
+                                        if (lc_session_manager_save_sessions(
+                                                self->session_manager,
+                                                &error))
+                                        {
+                                            g_warning(
+                                                "Migrated %u session(s) "
+                                                "from YAML to SQLite",
+                                                lc_session_manager_get_count(
+                                                    self->session_manager));
+                                            {
+                                                g_autofree gchar *bak = NULL;
+                                                bak = g_strconcat(
+                                                    yaml_path,
+                                                    ".not-needed", NULL);
+                                                if (g_rename(yaml_path,
+                                                             bak) == 0)
+                                                    g_warning(
+                                                        "Renamed %s -> %s",
+                                                        yaml_path, bak);
+                                            }
+                                        } else {
+                                            g_warning(
+                                                "Session migration save "
+                                                "failed: %s",
+                                                error->message);
+                                            g_clear_error(&error);
+                                        }
+                                    } else {
+                                        g_warning(
+                                            "Session migration load "
+                                            "failed: %s",
+                                            error->message);
+                                        g_clear_error(&error);
+                                        lc_session_manager_set_database(
+                                            self->session_manager,
+                                            self->database);
+                                    }
+                                } else {
                                     lc_session_manager_set_database(
                                         self->session_manager,
                                         self->database);
                                 }
                             } else {
-                                /* No YAML, just set DB (first run) */
                                 lc_session_manager_set_database(
                                     self->session_manager,
                                     self->database);
+                                if (!lc_session_manager_load_sessions(
+                                        self->session_manager, &error))
+                                {
+                                    g_warning("Failed to load sessions "
+                                              "from database: %s",
+                                              error->message);
+                                    g_clear_error(&error);
+                                }
                             }
-                        } else {
-                            /* DB has data, use it directly */
-                            lc_session_manager_set_database(
-                                self->session_manager,
-                                self->database);
-                            if (!lc_session_manager_load_sessions(
-                                    self->session_manager, &error))
-                            {
-                                g_warning("Failed to load sessions "
-                                          "from database: %s",
-                                          error->message);
-                                g_clear_error(&error);
-                            }
-                        }
 
-                        g_info("Database opened: %s", db_path);
+                            g_info("Database opened: %s", db_path);
+                        }
                     }
                 }
             }

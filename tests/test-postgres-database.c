@@ -1,0 +1,615 @@
+/* SPDX-License-Identifier: AGPL-3.0-or-later
+ * Copyright (C) 2026
+ *
+ * test-postgres-database.c - Unit tests for LcPostgresDatabase backend
+ *
+ * These tests require a running PostgreSQL instance.  Set the
+ * environment variable LIBRECLAW_TEST_PG_CONNSTR to a libpq
+ * connection string to enable them, e.g.:
+ *
+ *   LIBRECLAW_TEST_PG_CONNSTR="host=localhost dbname=test_libreclaw" \
+ *       make DEBUG=1 test
+ *
+ * When the variable is unset every test is skipped automatically.
+ */
+
+#include "libreclaw.h"
+#include <string.h>
+#include <libpq-fe.h>
+
+/* ================================================================= */
+/* Helper: get connstr or skip the test                               */
+/* ================================================================= */
+
+static const gchar *
+get_connstr(void)
+{
+    const gchar *cs = g_getenv("LIBRECLAW_TEST_PG_CONNSTR");
+    if (cs == NULL || cs[0] == '\0')
+        g_test_skip("LIBRECLAW_TEST_PG_CONNSTR not set");
+    return cs;
+}
+
+/* ================================================================= */
+/* Helper: create a connected postgres database for testing           */
+/* ================================================================= */
+
+static LcDatabase *
+create_test_db(void)
+{
+    const gchar          *cs;
+    LcPostgresDatabase   *pg;
+    GError               *error = NULL;
+    gboolean              ok;
+
+    cs = get_connstr();
+    if (cs == NULL)
+        return NULL;
+
+    pg = lc_postgres_database_new();
+    ok = lc_database_open(LC_DATABASE(pg), cs, &error);
+    g_assert_no_error(error);
+    g_assert_true(ok);
+    g_assert_true(lc_database_is_open(LC_DATABASE(pg)));
+
+    /* Clean tables before each test so state is fresh */
+    lc_database_exec(LC_DATABASE(pg), "DELETE FROM in_flight_messages", NULL);
+    lc_database_exec(LC_DATABASE(pg), "DELETE FROM sessions", NULL);
+    lc_database_exec(LC_DATABASE(pg), "DELETE FROM archived_sessions", NULL);
+    lc_database_exec(LC_DATABASE(pg), "DELETE FROM audit_log", NULL);
+    lc_database_exec(LC_DATABASE(pg), "DELETE FROM next_seq", NULL);
+
+    return LC_DATABASE(pg);
+}
+
+/* ================================================================= */
+/* Tests: lifecycle                                                   */
+/* ================================================================= */
+
+static void
+test_postgres_open_close(void)
+{
+    const gchar          *cs;
+    LcPostgresDatabase   *pg;
+    GError               *error = NULL;
+
+    cs = get_connstr();
+    if (cs == NULL) return;
+
+    pg = lc_postgres_database_new();
+    g_assert_nonnull(pg);
+    g_assert_false(lc_database_is_open(LC_DATABASE(pg)));
+
+    g_assert_true(lc_database_open(LC_DATABASE(pg), cs, &error));
+    g_assert_no_error(error);
+    g_assert_true(lc_database_is_open(LC_DATABASE(pg)));
+
+    lc_database_close(LC_DATABASE(pg));
+    g_assert_false(lc_database_is_open(LC_DATABASE(pg)));
+
+    g_object_unref(pg);
+}
+
+static void
+test_postgres_double_open_fails(void)
+{
+    LcDatabase *db;
+    GError     *error = NULL;
+    gboolean    ok;
+
+    db = create_test_db();
+    if (db == NULL) return;
+
+    ok = lc_database_open(db, get_connstr(), &error);
+    g_assert_false(ok);
+    g_assert_nonnull(error);
+    g_error_free(error);
+
+    g_object_unref(db);
+}
+
+static void
+test_postgres_implements_interface(void)
+{
+    LcPostgresDatabase *pg;
+
+    pg = lc_postgres_database_new();
+    g_assert_true(LC_IS_DATABASE(pg));
+    g_object_unref(pg);
+}
+
+/* ================================================================= */
+/* Tests: sessions                                                    */
+/* ================================================================= */
+
+static void
+test_pg_save_load_sessions(void)
+{
+    LcDatabase  *db;
+    GPtrArray   *rows;
+    GError      *error = NULL;
+    LcDbSession *row;
+
+    db = create_test_db();
+    if (db == NULL) return;
+
+    g_assert_true(lc_database_save_session(db, "key1", "uuid-1",
+        "alice", "matrix", "!room1", "hello world", 1000, &error));
+    g_assert_no_error(error);
+
+    g_assert_true(lc_database_save_session(db, "key2", "uuid-2",
+        "bob", "local", NULL, "goodbye", 2000, &error));
+    g_assert_no_error(error);
+
+    rows = lc_database_load_sessions(db, &error);
+    g_assert_no_error(error);
+    g_assert_nonnull(rows);
+    g_assert_cmpuint(rows->len, ==, 2);
+
+    row = (LcDbSession *)g_ptr_array_index(rows, 0);
+    g_assert_cmpstr(row->session_key, ==, "key1");
+    g_assert_cmpstr(row->ai_session_id, ==, "uuid-1");
+    g_assert_cmpstr(row->sender, ==, "alice");
+    g_assert_cmpstr(row->channel, ==, "matrix");
+    g_assert_cmpint(row->created_at, ==, 1000);
+
+    g_ptr_array_unref(rows);
+    g_object_unref(db);
+}
+
+static void
+test_pg_save_session_upsert(void)
+{
+    LcDatabase  *db;
+    GPtrArray   *rows;
+    GError      *error = NULL;
+    LcDbSession *row;
+
+    db = create_test_db();
+    if (db == NULL) return;
+
+    /* Insert then update the same key */
+    lc_database_save_session(db, "key1", "uuid-1", "alice",
+                             "matrix", "!room1", "first", 1000, &error);
+    lc_database_save_session(db, "key1", "uuid-2", "alice",
+                             "matrix", "!room1", "second", 1001, &error);
+
+    rows = lc_database_load_sessions(db, &error);
+    g_assert_cmpuint(rows->len, ==, 1);
+
+    row = (LcDbSession *)g_ptr_array_index(rows, 0);
+    g_assert_cmpstr(row->ai_session_id, ==, "uuid-2");
+    g_assert_cmpstr(row->prompt_preview, ==, "second");
+
+    g_ptr_array_unref(rows);
+    g_object_unref(db);
+}
+
+static void
+test_pg_remove_session(void)
+{
+    LcDatabase *db;
+    GPtrArray  *rows;
+    GError     *error = NULL;
+
+    db = create_test_db();
+    if (db == NULL) return;
+
+    lc_database_save_session(db, "key1", "uuid-1", "alice",
+                             "matrix", "!room1", "hello", 1000, &error);
+    g_assert_true(lc_database_remove_session(db, "key1", &error));
+    g_assert_no_error(error);
+
+    rows = lc_database_load_sessions(db, &error);
+    g_assert_cmpuint(rows->len, ==, 0);
+    g_ptr_array_unref(rows);
+
+    g_object_unref(db);
+}
+
+/* ================================================================= */
+/* Tests: archived sessions                                           */
+/* ================================================================= */
+
+static void
+test_pg_archived_sessions(void)
+{
+    LcDatabase          *db;
+    GPtrArray           *rows;
+    GError              *error = NULL;
+    LcDbArchivedSession *row;
+
+    db = create_test_db();
+    if (db == NULL) return;
+
+    g_assert_true(lc_database_save_archived_session(db, "key1", "uuid-1",
+        "preview1", 1000, 2000, &error));
+    g_assert_true(lc_database_save_archived_session(db, "key2", "uuid-2",
+        "preview2", 1500, 2500, &error));
+
+    rows = lc_database_load_archived_sessions(db, &error);
+    g_assert_no_error(error);
+    g_assert_cmpuint(rows->len, ==, 2);
+
+    /* Ordered by closed_at DESC */
+    row = (LcDbArchivedSession *)g_ptr_array_index(rows, 0);
+    g_assert_cmpstr(row->ai_session_id, ==, "uuid-2");
+    g_assert_cmpint(row->closed_at, ==, 2500);
+
+    g_ptr_array_unref(rows);
+
+    /* Remove one */
+    g_assert_true(lc_database_remove_archived_session(db, "uuid-1", &error));
+    rows = lc_database_load_archived_sessions(db, &error);
+    g_assert_cmpuint(rows->len, ==, 1);
+    g_ptr_array_unref(rows);
+
+    g_object_unref(db);
+}
+
+/* ================================================================= */
+/* Tests: messages                                                    */
+/* ================================================================= */
+
+static void
+test_pg_save_load_messages(void)
+{
+    LcDatabase  *db;
+    GPtrArray   *rows;
+    GError      *error = NULL;
+    LcDbMessage *msg;
+
+    db = create_test_db();
+    if (db == NULL) return;
+
+    g_assert_true(lc_database_save_message(db, "msg-1", "key1", "uuid-1",
+        "matrix", "!room1", "alice", "hello world", 1000, &error));
+    g_assert_true(lc_database_save_message(db, "msg-2", "key2", "uuid-2",
+        "local", NULL, "bob", "goodbye", 2000, &error));
+
+    rows = lc_database_load_messages(db, &error);
+    g_assert_no_error(error);
+    g_assert_cmpuint(rows->len, ==, 2);
+
+    msg = (LcDbMessage *)g_ptr_array_index(rows, 0);
+    g_assert_cmpstr(msg->id, ==, "msg-1");
+    g_assert_cmpstr(msg->session_key, ==, "key1");
+
+    g_ptr_array_unref(rows);
+    g_object_unref(db);
+}
+
+static void
+test_pg_remove_message(void)
+{
+    LcDatabase *db;
+    GPtrArray  *rows;
+    GError     *error = NULL;
+
+    db = create_test_db();
+    if (db == NULL) return;
+
+    lc_database_save_message(db, "msg-1", "key1", "uuid-1",
+        "matrix", "!room1", "alice", "hello", 1000, &error);
+    g_assert_true(lc_database_remove_message(db, "msg-1", &error));
+
+    rows = lc_database_load_messages(db, &error);
+    g_assert_cmpuint(rows->len, ==, 0);
+    g_ptr_array_unref(rows);
+
+    g_object_unref(db);
+}
+
+/* ================================================================= */
+/* Tests: next_seq                                                    */
+/* ================================================================= */
+
+static void
+test_pg_next_seq(void)
+{
+    LcDatabase *db;
+    GError     *error = NULL;
+
+    db = create_test_db();
+    if (db == NULL) return;
+
+    /* Default is 1 */
+    g_assert_cmpuint(lc_database_load_next_seq(db), ==, 1);
+
+    g_assert_true(lc_database_save_next_seq(db, 42, &error));
+    g_assert_cmpuint(lc_database_load_next_seq(db), ==, 42);
+
+    /* Overwrite */
+    g_assert_true(lc_database_save_next_seq(db, 100, &error));
+    g_assert_cmpuint(lc_database_load_next_seq(db), ==, 100);
+
+    g_object_unref(db);
+}
+
+/* ================================================================= */
+/* Tests: audit log                                                   */
+/* ================================================================= */
+
+static void
+test_pg_audit_add_and_query(void)
+{
+    LcDatabase     *db;
+    GPtrArray      *rows;
+    GError         *error = NULL;
+    LcDbAuditEntry *entry;
+
+    db = create_test_db();
+    if (db == NULL) return;
+
+    g_assert_true(lc_database_add_audit_entry(db,
+        "session_created", "matrix", "!room1", "alice",
+        "key1", "Created session key1", &error));
+    g_assert_true(lc_database_add_audit_entry(db,
+        "message_received", "matrix", "!room1", "bob",
+        "key2", "Message from bob", &error));
+    g_assert_true(lc_database_add_audit_entry(db,
+        "session_created", "local", NULL, "carol",
+        "key3", "Local session", &error));
+
+    /* Query all */
+    rows = lc_database_query_audit(db, NULL, NULL, NULL, 0, 0, &error);
+    g_assert_no_error(error);
+    g_assert_cmpuint(rows->len, ==, 3);
+    g_ptr_array_unref(rows);
+
+    /* Filter by action */
+    rows = lc_database_query_audit(db, "session_created", NULL, NULL,
+                                   0, 0, &error);
+    g_assert_cmpuint(rows->len, ==, 2);
+    g_ptr_array_unref(rows);
+
+    /* Filter by sender */
+    rows = lc_database_query_audit(db, NULL, NULL, "bob", 0, 0, &error);
+    g_assert_cmpuint(rows->len, ==, 1);
+    entry = (LcDbAuditEntry *)g_ptr_array_index(rows, 0);
+    g_assert_cmpstr(entry->action, ==, "message_received");
+    g_assert_cmpstr(entry->sender, ==, "bob");
+    g_ptr_array_unref(rows);
+
+    /* Limit */
+    rows = lc_database_query_audit(db, NULL, NULL, NULL, 0, 1, &error);
+    g_assert_cmpuint(rows->len, ==, 1);
+    g_ptr_array_unref(rows);
+
+    g_object_unref(db);
+}
+
+static void
+test_pg_audit_nullable_fields(void)
+{
+    LcDatabase     *db;
+    GPtrArray      *rows;
+    GError         *error = NULL;
+    LcDbAuditEntry *entry;
+
+    db = create_test_db();
+    if (db == NULL) return;
+
+    /* All nullable fields as NULL */
+    g_assert_true(lc_database_add_audit_entry(db,
+        "test_action", NULL, NULL, NULL, NULL, NULL, &error));
+
+    rows = lc_database_query_audit(db, NULL, NULL, NULL, 0, 0, &error);
+    g_assert_cmpuint(rows->len, ==, 1);
+    entry = (LcDbAuditEntry *)g_ptr_array_index(rows, 0);
+    g_assert_cmpstr(entry->action, ==, "test_action");
+    g_assert_null(entry->channel);
+    g_assert_null(entry->room);
+    g_assert_null(entry->sender);
+    g_ptr_array_unref(rows);
+
+    g_object_unref(db);
+}
+
+/* ================================================================= */
+/* Tests: edge cases                                                  */
+/* ================================================================= */
+
+static void
+test_pg_load_sessions_empty(void)
+{
+    LcDatabase *db;
+    GPtrArray  *rows;
+    GError     *error = NULL;
+
+    db = create_test_db();
+    if (db == NULL) return;
+
+    rows = lc_database_load_sessions(db, &error);
+    g_assert_no_error(error);
+    g_assert_cmpuint(rows->len, ==, 0);
+    g_ptr_array_unref(rows);
+    g_object_unref(db);
+}
+
+static void
+test_pg_load_messages_empty(void)
+{
+    LcDatabase *db;
+    GPtrArray  *rows;
+    GError     *error = NULL;
+
+    db = create_test_db();
+    if (db == NULL) return;
+
+    rows = lc_database_load_messages(db, &error);
+    g_assert_no_error(error);
+    g_assert_cmpuint(rows->len, ==, 0);
+    g_ptr_array_unref(rows);
+    g_object_unref(db);
+}
+
+static void
+test_pg_load_archived_empty(void)
+{
+    LcDatabase *db;
+    GPtrArray  *rows;
+    GError     *error = NULL;
+
+    db = create_test_db();
+    if (db == NULL) return;
+
+    rows = lc_database_load_archived_sessions(db, &error);
+    g_assert_no_error(error);
+    g_assert_cmpuint(rows->len, ==, 0);
+    g_ptr_array_unref(rows);
+    g_object_unref(db);
+}
+
+static void
+test_pg_query_audit_empty(void)
+{
+    LcDatabase *db;
+    GPtrArray  *rows;
+    GError     *error = NULL;
+
+    db = create_test_db();
+    if (db == NULL) return;
+
+    rows = lc_database_query_audit(db, NULL, NULL, NULL, 0, 0, &error);
+    g_assert_no_error(error);
+    g_assert_cmpuint(rows->len, ==, 0);
+    g_ptr_array_unref(rows);
+    g_object_unref(db);
+}
+
+static void
+test_pg_save_session_null_fields(void)
+{
+    LcDatabase  *db;
+    GPtrArray   *rows;
+    GError      *error = NULL;
+    LcDbSession *row;
+
+    db = create_test_db();
+    if (db == NULL) return;
+
+    /* NULL optional fields should store as empty strings */
+    g_assert_true(lc_database_save_session(db, "key1", NULL,
+        NULL, NULL, NULL, NULL, 0, &error));
+
+    rows = lc_database_load_sessions(db, &error);
+    g_assert_cmpuint(rows->len, ==, 1);
+    row = (LcDbSession *)g_ptr_array_index(rows, 0);
+    g_assert_cmpstr(row->session_key, ==, "key1");
+    g_ptr_array_unref(rows);
+
+    g_object_unref(db);
+}
+
+/* ================================================================= */
+/* Tests: exec                                                        */
+/* ================================================================= */
+
+static void
+test_pg_exec_raw_sql(void)
+{
+    LcDatabase *db;
+    GError     *error = NULL;
+
+    db = create_test_db();
+    if (db == NULL) return;
+
+    g_assert_true(lc_database_exec(db,
+        "CREATE TABLE IF NOT EXISTS test_table "
+        "(id BIGSERIAL PRIMARY KEY, val TEXT)",
+        &error));
+    g_assert_no_error(error);
+
+    g_assert_true(lc_database_exec(db,
+        "INSERT INTO test_table (val) VALUES ('hello')",
+        &error));
+    g_assert_no_error(error);
+
+    /* Clean up */
+    lc_database_exec(db, "DROP TABLE test_table", NULL);
+
+    g_object_unref(db);
+}
+
+static void
+test_pg_exec_bad_sql(void)
+{
+    LcDatabase *db;
+    GError     *error = NULL;
+    gboolean    ok;
+
+    db = create_test_db();
+    if (db == NULL) return;
+
+    ok = lc_database_exec(db, "THIS IS NOT VALID SQL", &error);
+    g_assert_false(ok);
+    g_assert_nonnull(error);
+    g_error_free(error);
+
+    g_object_unref(db);
+}
+
+/* ================================================================= */
+/* main                                                               */
+/* ================================================================= */
+
+int
+main(int argc, char *argv[])
+{
+    g_test_init(&argc, &argv, NULL);
+
+    /* lifecycle */
+    g_test_add_func("/database/postgres/open-close",
+                    test_postgres_open_close);
+    g_test_add_func("/database/postgres/double-open-fails",
+                    test_postgres_double_open_fails);
+    g_test_add_func("/database/postgres/implements-interface",
+                    test_postgres_implements_interface);
+
+    /* sessions */
+    g_test_add_func("/database/postgres/sessions/save-load",
+                    test_pg_save_load_sessions);
+    g_test_add_func("/database/postgres/sessions/upsert",
+                    test_pg_save_session_upsert);
+    g_test_add_func("/database/postgres/sessions/remove",
+                    test_pg_remove_session);
+    g_test_add_func("/database/postgres/sessions/load-empty",
+                    test_pg_load_sessions_empty);
+    g_test_add_func("/database/postgres/sessions/null-fields",
+                    test_pg_save_session_null_fields);
+
+    /* archived sessions */
+    g_test_add_func("/database/postgres/archived/save-load-remove",
+                    test_pg_archived_sessions);
+    g_test_add_func("/database/postgres/archived/load-empty",
+                    test_pg_load_archived_empty);
+
+    /* messages */
+    g_test_add_func("/database/postgres/messages/save-load",
+                    test_pg_save_load_messages);
+    g_test_add_func("/database/postgres/messages/remove",
+                    test_pg_remove_message);
+    g_test_add_func("/database/postgres/messages/load-empty",
+                    test_pg_load_messages_empty);
+
+    /* next_seq */
+    g_test_add_func("/database/postgres/next-seq",
+                    test_pg_next_seq);
+
+    /* audit */
+    g_test_add_func("/database/postgres/audit/add-and-query",
+                    test_pg_audit_add_and_query);
+    g_test_add_func("/database/postgres/audit/nullable-fields",
+                    test_pg_audit_nullable_fields);
+    g_test_add_func("/database/postgres/audit/query-empty",
+                    test_pg_query_audit_empty);
+
+    /* exec */
+    g_test_add_func("/database/postgres/exec/raw-sql",
+                    test_pg_exec_raw_sql);
+    g_test_add_func("/database/postgres/exec/bad-sql",
+                    test_pg_exec_bad_sql);
+
+    return g_test_run();
+}

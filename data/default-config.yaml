@@ -171,6 +171,25 @@ session:
   #   - "@zach:matrix.example.com"
 
 # ──────────────────────────────────────────────────────────
+# Database Backend
+# ──────────────────────────────────────────────────────────
+#
+# By default, LibreClaw uses SQLite (stored in session.persist_dir).
+# Set provider to "postgres" to use PostgreSQL instead.
+#
+# PostgreSQL requires a credentials file:
+#   libreclaw --generate-credential-yaml postgres > \
+#       ~/.libreclaw/credentials/postgres-credentials.yaml
+#
+# Migration between backends:
+#   libreclaw migrate --from sqlite --to postgres
+#   libreclaw migrate --from postgres --to sqlite
+#
+# database:
+#   provider: postgres
+#   credentials_file: "~/.libreclaw/credentials/postgres-credentials.yaml"
+
+# ──────────────────────────────────────────────────────────
 # Smart Routing
 # ──────────────────────────────────────────────────────────
 #
