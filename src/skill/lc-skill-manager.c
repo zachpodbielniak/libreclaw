@@ -25,6 +25,39 @@ struct _LcSkillManager {
 G_DEFINE_FINAL_TYPE(LcSkillManager, lc_skill_manager, G_TYPE_OBJECT)
 
 /* ------------------------------------------------------------------ */
+/* Async helpers for file-monitor rescan                               */
+/* ------------------------------------------------------------------ */
+
+static void
+skill_scan_thread(
+    GTask        *task,
+    gpointer      source_obj,
+    gpointer      task_data,
+    GCancellable *cancellable
+)
+{
+    LcSkillManager *self = LC_SKILL_MANAGER(source_obj);
+
+    (void)task_data;
+    (void)cancellable;
+
+    lc_skill_manager_scan(self);
+    g_task_return_boolean(task, TRUE);
+}
+
+static void
+skill_scan_done(
+    GObject      *source_obj,
+    GAsyncResult *res,
+    gpointer      user_data
+)
+{
+    (void)source_obj;
+    (void)res;
+    (void)user_data;
+}
+
+/* ------------------------------------------------------------------ */
 /* File monitor callback                                               */
 /* ------------------------------------------------------------------ */
 
@@ -51,7 +84,12 @@ on_skills_dir_changed(
 
         g_info("Skills directory changed (%s), rescanning...",
                path ? path : "(unknown)");
-        lc_skill_manager_scan(self);
+        {
+            GTask *task;
+            task = g_task_new(self, NULL, skill_scan_done, NULL);
+            g_task_run_in_thread(task, skill_scan_thread);
+            g_object_unref(task);
+        }
     }
 }
 

@@ -49,6 +49,24 @@ typedef struct {
     gchar              *cmd_name;  /* owned */
 } DashboardCommandData;
 
+typedef struct {
+    SoupServerMessage *msg;        /* borrowed, held by pause */
+    gchar             *workspace;  /* owned */
+    gchar             *ai_session_id; /* owned */
+} DashboardHistoryData;
+
+typedef struct {
+    SoupServerMessage *msg;        /* borrowed, held by pause */
+    LcDatabase        *database;   /* borrowed */
+} DashboardSessionsData;
+
+typedef struct {
+    SoupServerMessage *msg;        /* borrowed, held by pause */
+    LcDatabase        *database;   /* borrowed */
+    gint               limit;
+    gchar             *action_filter; /* owned, may be NULL */
+} DashboardAuditData;
+
 /* ------------------------------------------------------------------ */
 /* JSON helpers                                                        */
 /* ------------------------------------------------------------------ */
@@ -416,67 +434,67 @@ handle_api_stats(
     send_json_response(msg, 200, json_str);
 }
 
+/*
+ * load_sessions_thread:
+ * GTaskThreadFunc — runs lc_database_load_sessions() and builds the
+ * JSON response on a worker thread so it doesn't block the main loop.
+ */
 static void
-handle_api_sessions(
-    SoupServer        *server,
-    SoupServerMessage *msg,
-    const char        *path,
-    GHashTable        *query,
-    gpointer           user_data
+load_sessions_thread(
+    GTask        *task,
+    gpointer      source_obj,
+    gpointer      task_data,
+    GCancellable *cancellable
 ){
-    LcDashboard *self = LC_DASHBOARD(user_data);
+    DashboardSessionsData *sd = (DashboardSessionsData *)task_data;
+    GPtrArray   *sessions;
     JsonBuilder *b;
     JsonNode    *root;
-    g_autofree gchar *json_str = NULL;
+    gchar       *json_str;
 
-    (void)server;
-    (void)path;
-    (void)query;
+    (void)source_obj;
+    (void)cancellable;
 
     b = json_builder_new();
     json_builder_begin_array(b);
 
-    if (self->database != NULL) {
-        GPtrArray *sessions;
+    sessions = lc_database_load_sessions(sd->database, NULL);
+    if (sessions != NULL) {
+        guint i;
 
-        sessions = lc_database_load_sessions(self->database, NULL);
-        if (sessions != NULL) {
-            guint i;
+        for (i = 0; i < sessions->len; i++) {
+            LcDbSession *s;
 
-            for (i = 0; i < sessions->len; i++) {
-                LcDbSession *s;
+            s = (LcDbSession *)g_ptr_array_index(sessions, i);
 
-                s = (LcDbSession *)g_ptr_array_index(sessions, i);
+            json_builder_begin_object(b);
 
-                json_builder_begin_object(b);
+            json_builder_set_member_name(b, "key");
+            json_builder_add_string_value(b,
+                s->session_key ? s->session_key : "");
 
-                json_builder_set_member_name(b, "key");
-                json_builder_add_string_value(b,
-                    s->session_key ? s->session_key : "");
+            json_builder_set_member_name(b, "sender");
+            json_builder_add_string_value(b,
+                s->sender ? s->sender : "");
 
-                json_builder_set_member_name(b, "sender");
-                json_builder_add_string_value(b,
-                    s->sender ? s->sender : "");
+            json_builder_set_member_name(b, "channel");
+            json_builder_add_string_value(b,
+                s->channel ? s->channel : "");
 
-                json_builder_set_member_name(b, "channel");
-                json_builder_add_string_value(b,
-                    s->channel ? s->channel : "");
+            json_builder_set_member_name(b, "room");
+            json_builder_add_string_value(b,
+                s->room ? s->room : "");
 
-                json_builder_set_member_name(b, "room");
-                json_builder_add_string_value(b,
-                    s->room ? s->room : "");
+            json_builder_set_member_name(b, "status");
+            json_builder_add_string_value(b, "active");
 
-                json_builder_set_member_name(b, "status");
-                json_builder_add_string_value(b, "active");
+            json_builder_set_member_name(b, "created_at");
+            json_builder_add_int_value(b, s->created_at);
 
-                json_builder_set_member_name(b, "created_at");
-                json_builder_add_int_value(b, s->created_at);
-
-                json_builder_end_object(b);
-            }
-
-            g_ptr_array_unref(sessions);
+            json_builder_end_object(b);
         }
+
+        g_ptr_array_unref(sessions);
     }
 
     json_builder_end_array(b);
@@ -486,7 +504,174 @@ handle_api_sessions(
     json_node_unref(root);
     g_object_unref(b);
 
-    send_json_response(msg, 200, json_str);
+    g_task_return_pointer(task, json_str, g_free);
+}
+
+/*
+ * load_sessions_done:
+ * GAsyncReadyCallback — sends the rendered sessions JSON back on the
+ * paused HTTP response and unpauses it.
+ */
+static void
+load_sessions_done(
+    GObject      *source_obj,
+    GAsyncResult *res,
+    gpointer      user_data
+){
+    DashboardSessionsData *sd = (DashboardSessionsData *)user_data;
+    GError *error = NULL;
+    gchar  *json_str;
+
+    (void)source_obj;
+
+    json_str = (gchar *)g_task_propagate_pointer(G_TASK(res), &error);
+    if (error != NULL) {
+        send_json_error(sd->msg, 500, error->message);
+        g_error_free(error);
+    } else {
+        send_json_response(sd->msg, 200, json_str);
+        g_free(json_str);
+    }
+
+    soup_server_message_unpause(sd->msg);
+    g_slice_free(DashboardSessionsData, sd);
+}
+
+static void
+handle_api_sessions(
+    SoupServer        *server,
+    SoupServerMessage *msg,
+    const char        *path,
+    GHashTable        *query,
+    gpointer           user_data
+){
+    LcDashboard           *self = LC_DASHBOARD(user_data);
+    DashboardSessionsData *sd;
+    GTask                 *task;
+
+    (void)server;
+    (void)path;
+    (void)query;
+
+    if (self->database == NULL) {
+        send_json_response(msg, 200, "[]");
+        return;
+    }
+
+    sd = g_slice_new0(DashboardSessionsData);
+    sd->msg      = msg;
+    sd->database = self->database;
+
+    soup_server_message_pause(msg);
+
+    task = g_task_new(NULL, NULL, load_sessions_done, sd);
+    g_task_set_task_data(task, sd, NULL); /* freed in done cb */
+    g_task_run_in_thread(task, load_sessions_thread);
+    g_object_unref(task);
+}
+
+/*
+ * query_audit_thread:
+ * GTaskThreadFunc — runs lc_database_query_audit() and builds the
+ * JSON response on a worker thread so it doesn't block the main loop.
+ */
+static void
+query_audit_thread(
+    GTask        *task,
+    gpointer      source_obj,
+    gpointer      task_data,
+    GCancellable *cancellable
+){
+    DashboardAuditData *ad = (DashboardAuditData *)task_data;
+    GPtrArray   *entries;
+    JsonBuilder *b;
+    JsonNode    *root;
+    gchar       *json_str;
+
+    (void)source_obj;
+    (void)cancellable;
+
+    b = json_builder_new();
+    json_builder_begin_array(b);
+
+    entries = lc_database_query_audit(ad->database,
+                                      ad->action_filter,
+                                      NULL, NULL,
+                                      0, ad->limit, NULL);
+    if (entries != NULL) {
+        guint i;
+
+        for (i = 0; i < entries->len; i++) {
+            LcDbAuditEntry *e;
+
+            e = (LcDbAuditEntry *)g_ptr_array_index(entries, i);
+
+            json_builder_begin_object(b);
+
+            json_builder_set_member_name(b, "timestamp");
+            json_builder_add_int_value(b, e->timestamp);
+
+            json_builder_set_member_name(b, "action");
+            json_builder_add_string_value(b,
+                e->action ? e->action : "");
+
+            json_builder_set_member_name(b, "channel");
+            json_builder_add_string_value(b,
+                e->channel ? e->channel : "");
+
+            json_builder_set_member_name(b, "sender");
+            json_builder_add_string_value(b,
+                e->sender ? e->sender : "");
+
+            json_builder_set_member_name(b, "details");
+            json_builder_add_string_value(b,
+                e->detail ? e->detail : "");
+
+            json_builder_end_object(b);
+        }
+
+        g_ptr_array_unref(entries);
+    }
+
+    json_builder_end_array(b);
+
+    root = json_builder_get_root(b);
+    json_str = json_node_to_string(root);
+    json_node_unref(root);
+    g_object_unref(b);
+
+    g_task_return_pointer(task, json_str, g_free);
+}
+
+/*
+ * query_audit_done:
+ * GAsyncReadyCallback — sends the rendered audit JSON back on the
+ * paused HTTP response and unpauses it.
+ */
+static void
+query_audit_done(
+    GObject      *source_obj,
+    GAsyncResult *res,
+    gpointer      user_data
+){
+    DashboardAuditData *ad = (DashboardAuditData *)user_data;
+    GError *error = NULL;
+    gchar  *json_str;
+
+    (void)source_obj;
+
+    json_str = (gchar *)g_task_propagate_pointer(G_TASK(res), &error);
+    if (error != NULL) {
+        send_json_error(ad->msg, 500, error->message);
+        g_error_free(error);
+    } else {
+        send_json_response(ad->msg, 200, json_str);
+        g_free(json_str);
+    }
+
+    soup_server_message_unpause(ad->msg);
+    g_free(ad->action_filter);
+    g_slice_free(DashboardAuditData, ad);
 }
 
 static void
@@ -497,15 +682,19 @@ handle_api_audit(
     GHashTable        *query,
     gpointer           user_data
 ){
-    LcDashboard *self = LC_DASHBOARD(user_data);
-    JsonBuilder *b;
-    JsonNode    *root;
-    g_autofree gchar *json_str = NULL;
-    gint         limit = 25;
-    const gchar *action_filter = NULL;
+    LcDashboard        *self = LC_DASHBOARD(user_data);
+    DashboardAuditData *ad;
+    GTask              *task;
+    gint                limit = 25;
+    const gchar        *action_filter = NULL;
 
     (void)server;
     (void)path;
+
+    if (self->database == NULL) {
+        send_json_response(msg, 200, "[]");
+        return;
+    }
 
     if (query != NULL) {
         const gchar *limit_str;
@@ -523,60 +712,18 @@ handle_api_audit(
             action_filter = action_str;
     }
 
-    b = json_builder_new();
-    json_builder_begin_array(b);
+    ad = g_slice_new0(DashboardAuditData);
+    ad->msg           = msg;
+    ad->database      = self->database;
+    ad->limit         = limit;
+    ad->action_filter = g_strdup(action_filter);
 
-    if (self->database != NULL) {
-        GPtrArray *entries;
+    soup_server_message_pause(msg);
 
-        entries = lc_database_query_audit(self->database,
-                                          action_filter,
-                                          NULL, NULL,
-                                          0, limit, NULL);
-        if (entries != NULL) {
-            guint i;
-
-            for (i = 0; i < entries->len; i++) {
-                LcDbAuditEntry *e;
-
-                e = (LcDbAuditEntry *)g_ptr_array_index(entries, i);
-
-                json_builder_begin_object(b);
-
-                json_builder_set_member_name(b, "timestamp");
-                json_builder_add_int_value(b, e->timestamp);
-
-                json_builder_set_member_name(b, "action");
-                json_builder_add_string_value(b,
-                    e->action ? e->action : "");
-
-                json_builder_set_member_name(b, "channel");
-                json_builder_add_string_value(b,
-                    e->channel ? e->channel : "");
-
-                json_builder_set_member_name(b, "sender");
-                json_builder_add_string_value(b,
-                    e->sender ? e->sender : "");
-
-                json_builder_set_member_name(b, "details");
-                json_builder_add_string_value(b,
-                    e->detail ? e->detail : "");
-
-                json_builder_end_object(b);
-            }
-
-            g_ptr_array_unref(entries);
-        }
-    }
-
-    json_builder_end_array(b);
-
-    root = json_builder_get_root(b);
-    json_str = json_node_to_string(root);
-    json_node_unref(root);
-    g_object_unref(b);
-
-    send_json_response(msg, 200, json_str);
+    task = g_task_new(NULL, NULL, query_audit_done, ad);
+    g_task_set_task_data(task, ad, NULL); /* freed in done cb */
+    g_task_run_in_thread(task, query_audit_thread);
+    g_object_unref(task);
 }
 
 /* ------------------------------------------------------------------ */
@@ -711,6 +858,86 @@ handle_api_chat_send(
     lc_inbound_message_free(inbound);
 }
 
+/*
+ * load_history_thread:
+ * GTaskThreadFunc — reads and parses a JSONL conversation file on a
+ * worker thread so large files don't block the main loop.
+ */
+static void
+load_history_thread(
+    GTask        *task,
+    gpointer      source_obj,
+    gpointer      task_data,
+    GCancellable *cancellable
+){
+    DashboardHistoryData *hd = (DashboardHistoryData *)task_data;
+    gchar *history;
+
+    (void)source_obj;
+    (void)cancellable;
+
+    history = load_conversation_history(hd->workspace, hd->ai_session_id);
+    g_task_return_pointer(task, history, g_free);
+}
+
+/*
+ * load_history_done:
+ * GAsyncReadyCallback — sends the rendered history JSON back on the
+ * paused HTTP response and unpauses it.
+ */
+static void
+load_history_done(
+    GObject      *source_obj,
+    GAsyncResult *res,
+    gpointer      user_data
+){
+    DashboardHistoryData *hd = (DashboardHistoryData *)user_data;
+    GError *error = NULL;
+    gchar  *history;
+
+    (void)source_obj;
+
+    history = (gchar *)g_task_propagate_pointer(G_TASK(res), &error);
+    if (error != NULL) {
+        send_json_error(hd->msg, 500, error->message);
+        g_error_free(error);
+    } else {
+        send_json_response(hd->msg, 200, history);
+        g_free(history);
+    }
+
+    soup_server_message_unpause(hd->msg);
+    g_free(hd->workspace);
+    g_free(hd->ai_session_id);
+    g_slice_free(DashboardHistoryData, hd);
+}
+
+/*
+ * dispatch_history_async:
+ * Pauses the HTTP response, dispatches JSONL load to a worker thread.
+ */
+static void
+dispatch_history_async(
+    SoupServerMessage *msg,
+    const gchar       *workspace,
+    const gchar       *ai_session_id
+){
+    DashboardHistoryData *hd;
+    GTask                *task;
+
+    hd = g_slice_new0(DashboardHistoryData);
+    hd->msg           = msg;
+    hd->workspace     = g_strdup(workspace);
+    hd->ai_session_id = g_strdup(ai_session_id);
+
+    soup_server_message_pause(msg);
+
+    task = g_task_new(NULL, NULL, load_history_done, hd);
+    g_task_set_task_data(task, hd, NULL); /* freed in done cb */
+    g_task_run_in_thread(task, load_history_thread);
+    g_object_unref(task);
+}
+
 static void
 handle_api_chat_history(
     SoupServer        *server,
@@ -722,7 +949,6 @@ handle_api_chat_history(
     LcDashboard *self = LC_DASHBOARD(user_data);
     const gchar *session_key = NULL;
     const gchar *ai_session_id = NULL;
-    g_autofree gchar *history = NULL;
 
     (void)server;
     (void)path;
@@ -733,7 +959,7 @@ handle_api_chat_history(
     if (session_key == NULL || session_key[0] == '\0')
         session_key = self->active_session_key;
 
-    /* Look up ai_session_id from session manager */
+    /* Look up ai_session_id from session manager (fast, in-memory) */
     if (self->session_manager != NULL) {
         LcSession *session;
 
@@ -743,7 +969,7 @@ handle_api_chat_history(
             ai_session_id = lc_session_get_ai_session_id(session);
     }
 
-    /* Also try database if session manager didn't have it */
+    /* Fall back to database if session manager didn't have it */
     if (ai_session_id == NULL && self->database != NULL) {
         GPtrArray *sessions;
 
@@ -761,92 +987,89 @@ handle_api_chat_history(
                 }
             }
 
-            /* ai_session_id is borrowed from the GPtrArray, so we
-             * must call load_conversation_history before unreffing.
-             * We pass it directly since the function copies what
-             * it needs. */
-            history = load_conversation_history(
-                self->workspace, ai_session_id);
+            /* Dispatch async before unreffing -- ai_session_id is
+             * borrowed from the GPtrArray, but dispatch_history_async
+             * copies it via g_strdup. */
+            dispatch_history_async(msg, self->workspace, ai_session_id);
             g_ptr_array_unref(sessions);
-
-            send_json_response(msg, 200, history);
             return;
         }
     }
 
-    history = load_conversation_history(self->workspace, ai_session_id);
-    send_json_response(msg, 200, history);
+    /* Common path: ai_session_id found in session manager or NULL */
+    dispatch_history_async(msg, self->workspace, ai_session_id);
 }
 
+/*
+ * load_chat_sessions_thread:
+ * GTaskThreadFunc — runs lc_database_load_sessions() and builds the
+ * chat-sessions JSON (with ai_session_id, prompt_preview) on a worker
+ * thread so it doesn't block the main loop.
+ */
 static void
-handle_api_chat_sessions(
-    SoupServer        *server,
-    SoupServerMessage *msg,
-    const char        *path,
-    GHashTable        *query,
-    gpointer           user_data
+load_chat_sessions_thread(
+    GTask        *task,
+    gpointer      source_obj,
+    gpointer      task_data,
+    GCancellable *cancellable
 ){
-    LcDashboard *self = LC_DASHBOARD(user_data);
+    DashboardSessionsData *sd = (DashboardSessionsData *)task_data;
+    GPtrArray   *sessions;
     JsonBuilder *b;
     JsonNode    *root;
-    g_autofree gchar *json_str = NULL;
+    gchar       *json_str;
 
-    (void)server;
-    (void)path;
-    (void)query;
+    (void)source_obj;
+    (void)cancellable;
 
     b = json_builder_new();
     json_builder_begin_array(b);
 
-    if (self->database != NULL) {
-        GPtrArray *sessions;
+    sessions = lc_database_load_sessions(sd->database, NULL);
+    if (sessions != NULL) {
+        guint i;
 
-        sessions = lc_database_load_sessions(self->database, NULL);
-        if (sessions != NULL) {
-            guint i;
+        for (i = 0; i < sessions->len; i++) {
+            LcDbSession *s;
 
-            for (i = 0; i < sessions->len; i++) {
-                LcDbSession *s;
+            s = (LcDbSession *)g_ptr_array_index(sessions, i);
 
-                s = (LcDbSession *)g_ptr_array_index(sessions, i);
+            json_builder_begin_object(b);
 
-                json_builder_begin_object(b);
+            json_builder_set_member_name(b, "key");
+            json_builder_add_string_value(b,
+                s->session_key ? s->session_key : "");
 
-                json_builder_set_member_name(b, "key");
-                json_builder_add_string_value(b,
-                    s->session_key ? s->session_key : "");
+            json_builder_set_member_name(b, "ai_session_id");
+            json_builder_add_string_value(b,
+                s->ai_session_id ? s->ai_session_id : "");
 
-                json_builder_set_member_name(b, "ai_session_id");
-                json_builder_add_string_value(b,
-                    s->ai_session_id ? s->ai_session_id : "");
+            json_builder_set_member_name(b, "sender");
+            json_builder_add_string_value(b,
+                s->sender ? s->sender : "");
 
-                json_builder_set_member_name(b, "sender");
-                json_builder_add_string_value(b,
-                    s->sender ? s->sender : "");
+            json_builder_set_member_name(b, "channel");
+            json_builder_add_string_value(b,
+                s->channel ? s->channel : "");
 
-                json_builder_set_member_name(b, "channel");
-                json_builder_add_string_value(b,
-                    s->channel ? s->channel : "");
+            json_builder_set_member_name(b, "room");
+            json_builder_add_string_value(b,
+                s->room ? s->room : "");
 
-                json_builder_set_member_name(b, "room");
-                json_builder_add_string_value(b,
-                    s->room ? s->room : "");
+            json_builder_set_member_name(b, "prompt_preview");
+            json_builder_add_string_value(b,
+                s->prompt_preview ? s->prompt_preview : "");
 
-                json_builder_set_member_name(b, "prompt_preview");
-                json_builder_add_string_value(b,
-                    s->prompt_preview ? s->prompt_preview : "");
+            json_builder_set_member_name(b, "created_at");
+            json_builder_add_int_value(b, s->created_at);
 
-                json_builder_set_member_name(b, "created_at");
-                json_builder_add_int_value(b, s->created_at);
+            json_builder_set_member_name(b, "status");
+            json_builder_add_string_value(b, "active");
 
-                json_builder_set_member_name(b, "status");
-                json_builder_add_string_value(b, "active");
-
-                json_builder_end_object(b);
-            }
-
-            g_ptr_array_unref(sessions);
+            json_builder_end_object(b);
         }
+
+        g_ptr_array_unref(sessions);
     }
 
     /* Also include active_session_key info */
@@ -857,7 +1080,70 @@ handle_api_chat_sessions(
     json_node_unref(root);
     g_object_unref(b);
 
-    send_json_response(msg, 200, json_str);
+    g_task_return_pointer(task, json_str, g_free);
+}
+
+/*
+ * load_chat_sessions_done:
+ * GAsyncReadyCallback — sends the rendered chat-sessions JSON back on
+ * the paused HTTP response and unpauses it.
+ */
+static void
+load_chat_sessions_done(
+    GObject      *source_obj,
+    GAsyncResult *res,
+    gpointer      user_data
+){
+    DashboardSessionsData *sd = (DashboardSessionsData *)user_data;
+    GError *error = NULL;
+    gchar  *json_str;
+
+    (void)source_obj;
+
+    json_str = (gchar *)g_task_propagate_pointer(G_TASK(res), &error);
+    if (error != NULL) {
+        send_json_error(sd->msg, 500, error->message);
+        g_error_free(error);
+    } else {
+        send_json_response(sd->msg, 200, json_str);
+        g_free(json_str);
+    }
+
+    soup_server_message_unpause(sd->msg);
+    g_slice_free(DashboardSessionsData, sd);
+}
+
+static void
+handle_api_chat_sessions(
+    SoupServer        *server,
+    SoupServerMessage *msg,
+    const char        *path,
+    GHashTable        *query,
+    gpointer           user_data
+){
+    LcDashboard           *self = LC_DASHBOARD(user_data);
+    DashboardSessionsData *sd;
+    GTask                 *task;
+
+    (void)server;
+    (void)path;
+    (void)query;
+
+    if (self->database == NULL) {
+        send_json_response(msg, 200, "[]");
+        return;
+    }
+
+    sd = g_slice_new0(DashboardSessionsData);
+    sd->msg      = msg;
+    sd->database = self->database;
+
+    soup_server_message_pause(msg);
+
+    task = g_task_new(NULL, NULL, load_chat_sessions_done, sd);
+    g_task_set_task_data(task, sd, NULL); /* freed in done cb */
+    g_task_run_in_thread(task, load_chat_sessions_thread);
+    g_object_unref(task);
 }
 
 static void

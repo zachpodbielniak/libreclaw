@@ -45,6 +45,37 @@ email_cache_entry_free(gpointer data)
     g_slice_free(EmailCacheEntry, e);
 }
 
+/* ========================================================================= */
+/* FetchedEmail — result of one email collected by the poll thread            */
+/* ========================================================================= */
+
+typedef struct {
+    gchar    *from;
+    gchar    *folder;
+    gchar    *subject;
+    gchar    *message_id;
+    gchar    *body;       /* formatted body for LcInboundMessage */
+    gchar    *email_body; /* raw body text kept for email_cache_put */
+    guint32   uid;
+} FetchedEmail;
+
+static void
+fetched_email_free(gpointer data)
+{
+    FetchedEmail *fe = (FetchedEmail *)data;
+
+    if (fe == NULL)
+        return;
+
+    g_free(fe->from);
+    g_free(fe->folder);
+    g_free(fe->subject);
+    g_free(fe->message_id);
+    g_free(fe->body);
+    g_free(fe->email_body);
+    g_slice_free(FetchedEmail, fe);
+}
+
 static void lc_email_channel_iface_init(LcChannelInterface *iface);
 
 struct _LcEmailChannel
@@ -90,6 +121,9 @@ struct _LcEmailChannel
     /* Thread reply support */
     gboolean    thread_replies; /* if TRUE, reply with Re: subject + quoted body */
     GHashTable *email_cache;    /* message_id -> EmailCacheEntry* (LRU, max 50) */
+
+    /* Async poll state */
+    gboolean    is_polling;     /* TRUE while a poll GTask is in flight */
 };
 
 G_DEFINE_FINAL_TYPE_WITH_CODE(
@@ -103,6 +137,11 @@ G_DEFINE_FINAL_TYPE_WITH_CODE(
 static void start_poll(LcEmailChannel *self);
 static void stop_poll(LcEmailChannel *self);
 static gboolean check_sender_allowed(LcEmailChannel *self, const gchar *sender);
+static void fetch_new_emails_thread(GTask *task, gpointer source_obj,
+                                    gpointer task_data, GCancellable *cancellable);
+static void fetch_new_emails_done(GObject *source_obj, GAsyncResult *res,
+                                  gpointer user_data);
+static void dispatch_email_poll(LcEmailChannel *self);
 static gchar *convert_html_to_text(LcEmailChannel *self, const gchar *html);
 static gboolean send_email_smtp(LcEmailChannel *self, const gchar *to,
                                 const gchar *subject, const gchar *body,
@@ -662,61 +701,60 @@ imap_disconnect(mailimap *imap)
 }
 
 /**
- * fetch_new_emails:
- * @self: the email channel
+ * fetch_new_emails_thread:
+ * @task: the GTask
+ * @source_obj: the LcEmailChannel (strong ref held by GTask)
+ * @task_data: GHashTable* uid_snapshot — folder→uid_str, owned by task
+ * @cancellable: unused
  *
- * Connects via libetpan, checks each configured folder for new emails
- * using UID SEARCH, fetches headers for new messages, and emits
- * "message-received" signals.
+ * Thread function: performs all blocking IMAP work and collects results
+ * into a GPtrArray of FetchedEmail*. Returns the array via
+ * g_task_return_pointer(). Never touches main-thread-only state
+ * (folder_last_uid, email_cache, signals).
+ *
+ * imap_host/port/username/password and allowed_senders are read-only after
+ * construction, so accessing them from the thread is safe.
  */
 static void
-fetch_new_emails(LcEmailChannel *self)
+fetch_new_emails_thread(GTask        *task,
+                        gpointer      source_obj,
+                        gpointer      task_data,
+                        GCancellable *cancellable)
 {
+    LcEmailChannel *self         = LC_EMAIL_CHANNEL(source_obj);
+    GHashTable     *uid_snapshot = task_data;
+    GPtrArray      *results;
+
+    (void)cancellable;
+
+    results = g_ptr_array_new_with_free_func(fetched_email_free);
+
+    g_info("Email: fetch_new_emails_thread() starting");
+
+    /* credentials pre-loaded and validated by dispatch_email_poll on main thread */
+    {
     mailimap *imap = NULL;
-    g_autoptr(GError) error = NULL;
-    guint i;
+    GError   *error = NULL;
+    guint     i;
+    gchar *default_folders[] = { "INBOX", NULL };
+    gchar **folders_to_check;
 
-    g_info("Email: fetch_new_emails() called");
-
-    if (self->imap_host == NULL) {
-        g_info("Email: IMAP not configured (imap_host is NULL), skipping fetch");
-        return;
-    }
-
-    g_info("Email: imap_host=%s, imap_port=%u", self->imap_host, self->imap_port);
-
-    /* Load credentials if not already loaded */
-    if (self->imap_username == NULL && self->imap_credentials_file != NULL) {
-        g_info("Email: Loading IMAP credentials from %s", self->imap_credentials_file);
-        if (!read_credentials_file(self->imap_credentials_file,
-                                   &self->imap_username,
-                                   &self->imap_password,
-                                   &error)) {
-            g_info("Email: Failed to load IMAP credentials: %s", error->message);
-            return;
-        }
-        g_info("Email: Credentials loaded for user %s", self->imap_username);
-    }
-
-    if (self->imap_username == NULL) {
-        g_info("Email: IMAP credentials not available (username is NULL, creds_file=%s), skipping fetch",
-                  self->imap_credentials_file ? self->imap_credentials_file : "(null)");
-        return;
-    }
-
-    /* Connect to IMAP server */
-    g_info("Email: Connecting to %s:%u as %s...", self->imap_host, self->imap_port, self->imap_username);
+    /* Connect to IMAP server (blocking) */
+    g_info("Email: Connecting to %s:%u as %s...",
+              self->imap_host, self->imap_port, self->imap_username);
     imap = imap_connect(self, &error);
     if (imap == NULL) {
         g_info("Email: Connection failed: %s", error->message);
+        g_error_free(error);
+        g_task_return_pointer(task, results,
+                              (GDestroyNotify)g_ptr_array_unref);
         return;
     }
 
-    g_info("Email: Connected to %s:%u successfully", self->imap_host, self->imap_port);
+    g_info("Email: Connected to %s:%u successfully",
+              self->imap_host, self->imap_port);
 
-    /* If no folders configured, default to INBOX */
-    gchar *default_folders[] = { "INBOX", NULL };
-    gchar **folders_to_check = self->folders != NULL ? self->folders : default_folders;
+    folders_to_check = self->folders != NULL ? self->folders : default_folders;
     g_info("Email: folders configured=%s, checking %s",
               self->folders != NULL ? "yes" : "no (using default INBOX)",
               folders_to_check[0]);
@@ -741,8 +779,8 @@ fetch_new_emails(LcEmailChannel *self)
 
         g_info("Email: Selected folder '%s' OK, searching for messages...", folder);
 
-        /* Get last seen UID for this folder (0 = first run) */
-        last_uid_str = g_hash_table_lookup(self->folder_last_uid, folder);
+        /* Get last seen UID from snapshot (not self->folder_last_uid) */
+        last_uid_str = g_hash_table_lookup(uid_snapshot, folder);
         last_uid = last_uid_str != NULL
             ? (guint32)g_ascii_strtoull(last_uid_str, NULL, 10) : 0;
         g_info("Email: last_uid for '%s' = %u (first_run=%s)",
@@ -788,15 +826,13 @@ fetch_new_emails(LcEmailChannel *self)
         g_info("Email: Found %u new message(s) in '%s'",
                   clist_count(search_result), folder);
 
-        /* For each UID, fetch RFC822.HEADER via UID FETCH */
+        /* For each UID, fetch RFC822.HEADER and RFC822.TEXT */
         for (cur = clist_begin(search_result); cur != NULL;
              cur = clist_next(cur)) {
             uint32_t uid = *(uint32_t *)clist_content(cur);
             char *header_text = NULL;
             g_autofree gchar *from       = NULL;
             g_autofree gchar *subject    = NULL;
-            g_autofree gchar *body       = NULL;
-            g_autofree gchar *uid_str    = NULL;
             g_autofree gchar *message_id = NULL;
             g_autofree gchar *email_body = NULL;
 
@@ -997,55 +1033,183 @@ fetch_new_emails(LcEmailChannel *self)
                     mailimap_fetch_list_free(body_result);
                 }
 
-                if (self->thread_replies && message_id != NULL)
-                    email_cache_put(self, message_id, subject, email_body);
-            }
+            }   /* end RFC822.TEXT fetch */
 
-            /* Build message body — include full email text when available */
-            if (email_body != NULL && email_body[0] != '\0') {
-                body = g_strdup_printf(
-                    "Email from %s\nSubject: %s\n\n%s",
-                    from, subject, email_body);
-            } else {
-                body = g_strdup_printf(
-                    "Email from %s\nSubject: %s\n\n"
-                    "(No body text available)",
-                    from, subject);
-            }
-
+            /* Collect result — signal/cache/uid updates done on main thread */
             {
-                g_autoptr(LcInboundMessage) msg = lc_inbound_message_new(
-                    "email",        /* channel_id */
-                    from,           /* sender_id */
-                    from,           /* sender_name */
-                    folder,         /* room_id */
-                    message_id,     /* thread_id — Message-ID for reply threading */
-                    body,           /* body */
-                    0               /* timestamp - use current */
-                );
+                FetchedEmail *fe = g_slice_new0(FetchedEmail);
+                fe->uid        = uid;
+                fe->from       = g_steal_pointer(&from);
+                fe->folder     = g_strdup(folder);
+                fe->subject    = g_steal_pointer(&subject);
+                fe->message_id = g_steal_pointer(&message_id);
+                fe->email_body = g_steal_pointer(&email_body);
 
-                g_signal_emit_by_name(LC_CHANNEL(self), "message-received", msg);
+                if (fe->email_body != NULL && fe->email_body[0] != '\0') {
+                    fe->body = g_strdup_printf(
+                        "Email from %s\nSubject: %s\n\n%s",
+                        fe->from, fe->subject, fe->email_body);
+                } else {
+                    fe->body = g_strdup_printf(
+                        "Email from %s\nSubject: %s\n\n"
+                        "(No body text available)",
+                        fe->from, fe->subject);
+                }
+
+                g_ptr_array_add(results, fe);
+                g_info("Email: Collected message from '%s' in '%s' (UID %u)",
+                          fe->from, folder, uid);
             }
-
-            /* Update last seen UID */
-            uid_str = g_strdup_printf("%u", uid);
-            g_hash_table_insert(self->folder_last_uid,
-                                g_strdup(folder), g_strdup(uid_str));
-            g_info("Email: Emitted message-received for '%s' in '%s' (UID %u)",
-                      from, folder, uid);
         }
 
         mailimap_search_result_free(search_result);
     }
 
     imap_disconnect(imap);
+    }   /* end inner block */
+
+    g_info("Email: fetch_new_emails_thread() done, %u message(s) collected",
+              results->len);
+    g_task_return_pointer(task, results, (GDestroyNotify)g_ptr_array_unref);
+}
+
+/**
+ * fetch_new_emails_done:
+ * @source_obj: the LcEmailChannel
+ * @res: the GAsyncResult from the thread
+ * @user_data: unused
+ *
+ * Completion callback, runs on the GLib main context. Picks up collected
+ * emails, updates folder_last_uid, caches for thread replies, and emits
+ * "message-received" signals — all safely on the main thread.
+ */
+static void
+fetch_new_emails_done(GObject      *source_obj,
+                      GAsyncResult *res,
+                      gpointer      user_data)
+{
+    LcEmailChannel *self = LC_EMAIL_CHANNEL(source_obj);
+    GError         *error = NULL;
+    GPtrArray      *fetched;
+    guint           i;
+
+    (void)user_data;
+
+    self->is_polling = FALSE;
+
+    fetched = g_task_propagate_pointer(G_TASK(res), &error);
+    if (error != NULL) {
+        g_info("Email: poll thread returned error: %s", error->message);
+        g_error_free(error);
+        return;
+    }
+
+    if (fetched == NULL) {
+        g_info("Email: poll thread returned NULL results");
+        return;
+    }
+
+    g_info("Email: fetch_new_emails_done(), processing %u message(s)",
+              fetched->len);
+
+    for (i = 0; i < fetched->len; i++) {
+        FetchedEmail *fe = g_ptr_array_index(fetched, i);
+        gchar uid_str[32];
+        g_autoptr(LcInboundMessage) msg = NULL;
+
+        /* Update last seen UID (main thread only) */
+        g_snprintf(uid_str, sizeof(uid_str), "%u", fe->uid);
+        g_hash_table_insert(self->folder_last_uid,
+                            g_strdup(fe->folder), g_strdup(uid_str));
+
+        /* Cache for thread reply quoting (main thread only) */
+        if (self->thread_replies && fe->message_id != NULL)
+            email_cache_put(self, fe->message_id, fe->subject, fe->email_body);
+
+        /* Emit signal (main thread only) */
+        msg = lc_inbound_message_new(
+            "email",        /* channel_id */
+            fe->from,       /* sender_id */
+            fe->from,       /* sender_name */
+            fe->folder,     /* room_id */
+            fe->message_id, /* thread_id — Message-ID for reply threading */
+            fe->body,       /* body */
+            0               /* timestamp - use current */
+        );
+
+        g_signal_emit_by_name(LC_CHANNEL(self), "message-received", msg);
+        g_info("Email: Emitted message-received for '%s' in '%s' (UID %u)",
+                  fe->from, fe->folder, fe->uid);
+    }
+
+    g_ptr_array_unref(fetched);
+}
+
+/**
+ * dispatch_email_poll:
+ * @self: the email channel
+ *
+ * Called on the main thread. Validates preconditions, snapshots
+ * folder_last_uid, and dispatches fetch_new_emails_thread to a GLib
+ * thread-pool thread via GTask. Sets is_polling to prevent re-entrancy.
+ */
+static void
+dispatch_email_poll(LcEmailChannel *self)
+{
+    GHashTable      *uid_snapshot;
+    GHashTableIter   iter;
+    gpointer         key, value;
+    GTask           *task;
+    g_autoptr(GError) error = NULL;
+
+    if (self->is_polling) {
+        g_info("Email: Poll skipped — previous poll still in flight");
+        return;
+    }
+
+    if (self->imap_host == NULL)
+        return;
+
+    /* Load credentials on the main thread if not yet loaded */
+    if (self->imap_username == NULL && self->imap_credentials_file != NULL) {
+        g_info("Email: Loading IMAP credentials from %s",
+                  self->imap_credentials_file);
+        if (!read_credentials_file(self->imap_credentials_file,
+                                   &self->imap_username,
+                                   &self->imap_password,
+                                   &error)) {
+            g_info("Email: Failed to load IMAP credentials: %s", error->message);
+            return;
+        }
+        g_info("Email: Credentials loaded for user %s", self->imap_username);
+    }
+
+    if (self->imap_username == NULL) {
+        g_info("Email: IMAP credentials not available, skipping poll");
+        return;
+    }
+
+    /* Snapshot folder_last_uid so the thread has a consistent view */
+    uid_snapshot = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
+    g_hash_table_iter_init(&iter, self->folder_last_uid);
+    while (g_hash_table_iter_next(&iter, &key, &value))
+        g_hash_table_insert(uid_snapshot, g_strdup(key), g_strdup(value));
+
+    self->is_polling = TRUE;
+
+    task = g_task_new(self, self->cancellable, fetch_new_emails_done, NULL);
+    g_task_set_task_data(task, uid_snapshot, (GDestroyNotify)g_hash_table_unref);
+    g_task_run_in_thread(task, fetch_new_emails_thread);
+    g_object_unref(task);
+
+    g_info("Email: Dispatched email poll to background thread");
 }
 
 /**
  * email_poll_callback:
  * @user_data: the LcEmailChannel pointer
  *
- * Timer callback for periodic email polling. Calls fetch_new_emails and
+ * Timer callback for periodic email polling. Calls dispatch_email_poll and
  * returns TRUE to reschedule.
  *
  * Returns: %TRUE to reschedule, %FALSE to stop
@@ -1054,8 +1218,8 @@ static gboolean
 email_poll_callback(gpointer user_data)
 {
     LcEmailChannel *self = user_data;
-    fetch_new_emails(self);
-    return TRUE;  /* Reschedule */
+    dispatch_email_poll(self);
+    return G_SOURCE_CONTINUE;
 }
 
 /**
@@ -1063,6 +1227,7 @@ email_poll_callback(gpointer user_data)
  * @self: the email channel
  *
  * Starts polling for new emails at the configured interval.
+ * The initial poll is dispatched asynchronously so it doesn't block startup.
  */
 static void
 start_poll(LcEmailChannel *self)
@@ -1078,9 +1243,9 @@ start_poll(LcEmailChannel *self)
         self->poll_interval > 0 ? self->poll_interval : DEFAULT_POLL_INTERVAL,
         email_poll_callback, self);
 
-    /* Fetch immediately */
-    g_info("Email: Performing initial fetch...");
-    fetch_new_emails(self);
+    /* Kick off first poll asynchronously — does not block the main loop */
+    g_info("Email: Dispatching initial fetch...");
+    dispatch_email_poll(self);
 }
 
 /**

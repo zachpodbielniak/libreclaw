@@ -393,3 +393,112 @@ lc_hooks_run(
 
 	return g_string_free(output, FALSE);
 }
+
+/* ------------------------------------------------------------------ */
+/* Async variant                                                       */
+/* ------------------------------------------------------------------ */
+
+typedef struct {
+	LcHooks     *hooks;           /* deep copy, owned */
+	LcHookPoint  point;
+	gchar       *channel_id;
+	gchar       *room_id;
+	gchar       *sender_id;
+	gchar       *session_key;
+	gchar       *body;
+	gchar       *prev_tokens_str;
+	gchar       *curr_tokens_str;
+	gchar       *audio_path;
+	gchar       *audio_mime;
+} HooksRunData;
+
+static void
+hooks_run_data_free(gpointer ptr)
+{
+	HooksRunData *d = (HooksRunData *)ptr;
+
+	if (d == NULL)
+		return;
+
+	lc_hooks_free(d->hooks);
+	g_free(d->channel_id);
+	g_free(d->room_id);
+	g_free(d->sender_id);
+	g_free(d->session_key);
+	g_free(d->body);
+	g_free(d->prev_tokens_str);
+	g_free(d->curr_tokens_str);
+	g_free(d->audio_path);
+	g_free(d->audio_mime);
+	g_slice_free(HooksRunData, d);
+}
+
+static void
+hooks_run_thread(
+    GTask        *task,
+    gpointer      source_obj,
+    gpointer      task_data,
+    GCancellable *cancellable
+){
+	HooksRunData *d = (HooksRunData *)task_data;
+	gchar        *result;
+
+	(void)source_obj;
+	(void)cancellable;
+
+	result = lc_hooks_run(
+	    d->hooks, d->point,
+	    d->channel_id, d->room_id, d->sender_id,
+	    d->session_key, d->body,
+	    d->prev_tokens_str, d->curr_tokens_str,
+	    d->audio_path, d->audio_mime);
+
+	g_task_return_pointer(task, result, g_free);
+}
+
+void
+lc_hooks_run_async(
+    const LcHooks       *hooks,
+    LcHookPoint          point,
+    const gchar         *channel_id,
+    const gchar         *room_id,
+    const gchar         *sender_id,
+    const gchar         *session_key,
+    const gchar         *body,
+    const gchar         *prev_tokens_str,
+    const gchar         *curr_tokens_str,
+    const gchar         *audio_path,
+    const gchar         *audio_mime,
+    GCancellable        *cancellable,
+    GAsyncReadyCallback  callback,
+    gpointer             user_data
+){
+	GTask        *task;
+	HooksRunData *d;
+
+	d = g_slice_new0(HooksRunData);
+	d->hooks           = lc_hooks_copy(hooks);
+	d->point           = point;
+	d->channel_id      = g_strdup(channel_id);
+	d->room_id         = g_strdup(room_id);
+	d->sender_id       = g_strdup(sender_id);
+	d->session_key     = g_strdup(session_key);
+	d->body            = g_strdup(body);
+	d->prev_tokens_str = g_strdup(prev_tokens_str);
+	d->curr_tokens_str = g_strdup(curr_tokens_str);
+	d->audio_path      = g_strdup(audio_path);
+	d->audio_mime      = g_strdup(audio_mime);
+
+	task = g_task_new(NULL, cancellable, callback, user_data);
+	g_task_set_task_data(task, d, hooks_run_data_free);
+	g_task_run_in_thread(task, hooks_run_thread);
+	g_object_unref(task);
+}
+
+gchar *
+lc_hooks_run_finish(
+    GAsyncResult  *result,
+    GError       **error
+){
+	return (gchar *)g_task_propagate_pointer(G_TASK(result), error);
+}

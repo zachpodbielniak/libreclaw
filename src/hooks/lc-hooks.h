@@ -191,6 +191,60 @@ lc_hooks_run(
     const gchar   *audio_mime
 );
 
+/**
+ * lc_hooks_run_async:
+ * @hooks: an #LcHooks (deep-copied internally for thread safety)
+ * @point: the hook point to execute
+ * @channel_id: (nullable): LC_HOOK_CHANNEL env var value
+ * @room_id: (nullable): LC_HOOK_ROOM env var value
+ * @sender_id: (nullable): LC_HOOK_SENDER env var value
+ * @session_key: (nullable): LC_HOOK_SESSION env var value
+ * @body: (nullable): LC_HOOK_BODY env var value
+ * @prev_tokens_str: (nullable): LC_HOOK_PREV_TOKENS env var value
+ * @curr_tokens_str: (nullable): LC_HOOK_CURR_TOKENS env var value
+ * @audio_path: (nullable): LC_HOOK_AUDIO_PATH env var value
+ * @audio_mime: (nullable): LC_HOOK_AUDIO_MIME env var value
+ * @cancellable: (nullable): a #GCancellable
+ * @callback: callback to invoke on the main thread when done
+ * @user_data: data for @callback
+ *
+ * Asynchronous variant of lc_hooks_run(). Dispatches the blocking
+ * hook execution to a GLib thread-pool worker. All string parameters
+ * are deep-copied. Retrieve the result with lc_hooks_run_finish().
+ */
+void
+lc_hooks_run_async(
+    const LcHooks       *hooks,
+    LcHookPoint          point,
+    const gchar         *channel_id,
+    const gchar         *room_id,
+    const gchar         *sender_id,
+    const gchar         *session_key,
+    const gchar         *body,
+    const gchar         *prev_tokens_str,
+    const gchar         *curr_tokens_str,
+    const gchar         *audio_path,
+    const gchar         *audio_mime,
+    GCancellable        *cancellable,
+    GAsyncReadyCallback  callback,
+    gpointer             user_data
+);
+
+/**
+ * lc_hooks_run_finish:
+ * @result: the #GAsyncResult from the callback
+ * @error: (out) (optional): return location for error
+ *
+ * Retrieves the result of lc_hooks_run_async().
+ *
+ * Returns: (transfer full) (nullable): concatenated stdout, or %NULL
+ */
+gchar *
+lc_hooks_run_finish(
+    GAsyncResult  *result,
+    GError       **error
+);
+
 G_DEFINE_AUTOPTR_CLEANUP_FUNC(LcHooks, lc_hooks_free)
 
 G_END_DECLS

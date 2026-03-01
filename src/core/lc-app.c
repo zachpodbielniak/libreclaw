@@ -61,6 +61,54 @@ lc_active_provider_free(LcActiveProvider *ap)
     g_slice_free(LcActiveProvider, ap);
 }
 
+/*
+ * PreRecvCtx:
+ *
+ * Carries state across the async pre_receive hooks boundary so the
+ * continuation (process_msg_after_hooks) can resume message processing
+ * on the main thread after hooks complete on a worker thread.
+ */
+typedef struct {
+    LcApp            *self;     /* borrowed — app outlives msg processing */
+    LcChannel        *channel;  /* owned ref */
+    LcInboundMessage *msg;      /* owned copy */
+} PreRecvCtx;
+
+/*
+ * SttCtx:
+ *
+ * Carries state across the async STT boundary so that session routing
+ * can resume on the main thread after transcription completes on a
+ * worker thread.
+ */
+typedef struct {
+    LcApp            *self;                  /* borrowed */
+    LcChannel        *channel;               /* owned ref */
+    LcInboundMessage *filtered_msg;          /* owned */
+    gboolean          has_prompt_override;
+    gchar            *prompt_override_model; /* owned */
+    gchar            *tts_override;          /* owned */
+    gchar            *voice_override;        /* owned */
+} SttCtx;
+
+/*
+ * SttThreadData:
+ *
+ * All data needed to perform STT on a worker thread: file read,
+ * pre/post-STT hooks, and the transcribe call itself.
+ */
+typedef struct {
+    LcAudioManager *audio_manager; /* borrowed — stable after construction */
+    LcHooks        *hooks;         /* owned deep copy */
+    gchar          *att_path;      /* owned */
+    gchar          *att_mime;      /* owned */
+    gchar          *channel_id;    /* owned */
+    gchar          *room_id;       /* owned */
+    gchar          *sender_id;     /* owned */
+    gchar          *body;          /* owned */
+    gchar          *stt_override;  /* owned */
+} SttThreadData;
+
 /**
  * MessageHandlerData:
  * @app: weak reference to the owning #LcApp
@@ -197,6 +245,26 @@ static void on_message_received(LcChannelManager   *manager,
                                 LcInboundMessage   *msg,
                                 gpointer            user_data);
 
+static void process_msg_after_hooks(LcApp            *self,
+                                    LcChannel        *channel,
+                                    LcInboundMessage *msg,
+                                    const gchar      *hook_output);
+
+static void on_pre_receive_done(GObject      *source,
+                                GAsyncResult *res,
+                                gpointer      user_data);
+
+static void process_msg_after_stt(SttCtx *ctx, gchar *transcript);
+
+static void stt_transcribe_thread(GTask        *task,
+                                  gpointer      source_obj,
+                                  gpointer      task_data,
+                                  GCancellable *cancellable);
+
+static void on_stt_done(GObject      *source,
+                        GAsyncResult *res,
+                        gpointer      user_data);
+
 static void on_process_message_finish(GObject      *source,
                                       GAsyncResult *result,
                                       gpointer      user_data);
@@ -257,6 +325,14 @@ static void on_cmd_thread_dump_gdb_finish(GObject      *source,
 static void on_cron_thread_dump_gdb_finish(GObject      *source,
                                            GAsyncResult *result,
                                            gpointer      user_data);
+
+static void render_report_thread(GTask        *task,
+                                 gpointer      source_obj,
+                                 gpointer      task_data,
+                                 GCancellable *cancellable);
+static void render_report_done(GObject      *source_obj,
+                               GAsyncResult *res,
+                               gpointer      user_data);
 
 static gboolean on_heartbeat_timer(gpointer user_data);
 static gboolean on_heartbeat_schedule_tick(gpointer user_data);
@@ -3485,24 +3561,10 @@ on_message_received(
     LcInboundMessage *msg,
     gpointer          user_data
 ){
-    LcApp              *self = LC_APP(user_data);
-    g_autofree gchar   *session_key = NULL;
-    LcSession          *session;
-    MessageHandlerData *data;
-    LcInboundMessage   *filtered_msg = NULL;
-    gboolean            has_prompt_override = FALSE;
-    g_autofree gchar   *prompt_override_model = NULL;
-    g_autofree gchar   *stt_override = NULL;
-    g_autofree gchar   *tts_override = NULL;
-    g_autofree gchar   *voice_override = NULL;
-    const gchar        *channel_user_id = NULL;
+    LcApp   *self = LC_APP(user_data);
+    LcHooks *hooks;
 
     (void)manager;
-
-    /* Get the bot's user_id for mention-stripping (Matrix only) */
-    if (LC_IS_MATRIX_CHANNEL(channel))
-        channel_user_id = lc_matrix_channel_get_user_id(
-                              LC_MATRIX_CHANNEL(channel));
 
     /* Audit: record inbound message */
     if (self->audit_log != NULL) {
@@ -3518,48 +3580,567 @@ on_message_received(
                              NULL, msg_detail);
     }
 
-    /* ---- 0. Run pre_receive hooks ---- */
+    /* ---- 0. Run pre_receive hooks (async — off main thread) ---- */
+    hooks = lc_config_get_hooks(self->config);
+    if (hooks != NULL && lc_hooks_has_commands(hooks, LC_HOOK_PRE_RECEIVE)) {
+        PreRecvCtx *ctx;
+
+        ctx = g_slice_new0(PreRecvCtx);
+        ctx->self    = self;
+        ctx->channel = g_object_ref(channel);
+        ctx->msg     = lc_inbound_message_copy(msg);
+
+        lc_hooks_run_async(
+            hooks,
+            LC_HOOK_PRE_RECEIVE,
+            lc_inbound_message_get_channel_id(msg),
+            lc_inbound_message_get_room_id(msg),
+            lc_inbound_message_get_sender_id(msg),
+            NULL,  /* no session key yet */
+            lc_inbound_message_get_body(msg),
+            NULL, NULL, NULL, NULL,
+            NULL,
+            on_pre_receive_done,
+            ctx
+        );
+        return;
+    }
+
+    /* No hooks — proceed directly */
+    process_msg_after_hooks(self, channel, msg, NULL);
+}
+
+/**
+ * on_pre_receive_done:
+ *
+ * Completion callback for async pre_receive hooks. Retrieves the hook
+ * output and continues message processing on the main thread.
+ */
+static void
+on_pre_receive_done(
+    GObject      *source,
+    GAsyncResult *res,
+    gpointer      user_data
+){
+    PreRecvCtx *ctx = (PreRecvCtx *)user_data;
+    gchar      *output;
+
+    (void)source;
+
+    output = lc_hooks_run_finish(res, NULL);
+    process_msg_after_hooks(ctx->self, ctx->channel, ctx->msg, output);
+
+    g_free(output);
+    g_object_unref(ctx->channel);
+    lc_inbound_message_free(ctx->msg);
+    g_slice_free(PreRecvCtx, ctx);
+}
+
+/* ------------------------------------------------------------------ */
+/* STT async dispatch                                                  */
+/* ------------------------------------------------------------------ */
+
+static void
+stt_thread_data_free(gpointer ptr)
+{
+    SttThreadData *d = (SttThreadData *)ptr;
+
+    if (d == NULL)
+        return;
+
+    lc_hooks_free(d->hooks);
+    g_free(d->att_path);
+    g_free(d->att_mime);
+    g_free(d->channel_id);
+    g_free(d->room_id);
+    g_free(d->sender_id);
+    g_free(d->body);
+    g_free(d->stt_override);
+    g_slice_free(SttThreadData, d);
+}
+
+/*
+ * stt_transcribe_thread:
+ *
+ * GTask thread function that performs all blocking STT work:
+ *   1. reads the audio file from disk
+ *   2. runs pre_stt hooks
+ *   3. calls lc_audio_manager_transcribe_sync()
+ *   4. runs post_stt hooks (may replace transcript)
+ *
+ * Returns the transcript string (or NULL) via g_task_return_pointer.
+ */
+static void
+stt_transcribe_thread(
+    GTask        *task,
+    gpointer      source_obj,
+    gpointer      task_data,
+    GCancellable *cancellable
+){
+    SttThreadData *d = (SttThreadData *)task_data;
+    gchar         *contents = NULL;
+    gsize          len = 0;
+    GError        *ferr = NULL;
+    GBytes        *audio_bytes = NULL;
+    gchar         *transcript = NULL;
+
+    (void)source_obj;
+    (void)cancellable;
+
+    /* 1. Read audio file */
+    if (!g_file_get_contents(d->att_path, &contents, &len, &ferr)) {
+        g_warning("STT: failed to read %s: %s",
+                  d->att_path, ferr->message);
+        g_error_free(ferr);
+        g_task_return_pointer(task, NULL, NULL);
+        return;
+    }
+    audio_bytes = g_bytes_new_take(contents, len);
+
+    /* 2. Pre-STT hooks */
+    if (d->hooks != NULL
+        && lc_hooks_has_commands(d->hooks, LC_HOOK_PRE_STT))
     {
-        LcHooks *hooks;
+        lc_hooks_run(
+            d->hooks, LC_HOOK_PRE_STT,
+            d->channel_id, d->room_id, d->sender_id,
+            NULL, d->body,
+            NULL, NULL,
+            d->att_path, d->att_mime);
+    }
 
-        hooks = lc_config_get_hooks(self->config);
-        if (hooks != NULL && lc_hooks_has_commands(hooks, LC_HOOK_PRE_RECEIVE)) {
-            g_autofree gchar *output = NULL;
+    /* 3. Transcribe */
+    {
+        GError *stt_err = NULL;
 
-            output = lc_hooks_run(
-                hooks,
-                LC_HOOK_PRE_RECEIVE,
-                lc_inbound_message_get_channel_id(msg),
-                lc_inbound_message_get_room_id(msg),
-                lc_inbound_message_get_sender_id(msg),
-                NULL,  /* no session key yet */
-                lc_inbound_message_get_body(msg),
-                NULL, NULL, NULL, NULL
-            );
+        transcript = lc_audio_manager_transcribe_sync(
+            d->audio_manager,
+            audio_bytes,
+            d->att_mime,
+            d->channel_id,
+            d->room_id,
+            d->sender_id,
+            d->stt_override,
+            &stt_err);
 
-            if (output != NULL) {
-                LcInboundMessage *augmented;
-                g_autofree gchar *new_body = NULL;
+        if (transcript == NULL && stt_err != NULL) {
+            g_warning("STT: transcription failed: %s",
+                      stt_err->message);
+            g_error_free(stt_err);
+        }
+    }
 
-                new_body = g_strdup_printf(
-                    "%s\n%s", output, lc_inbound_message_get_body(msg));
+    g_bytes_unref(audio_bytes);
 
-                augmented = lc_inbound_message_new(
-                    lc_inbound_message_get_channel_id(msg),
-                    lc_inbound_message_get_sender_id(msg),
-                    lc_inbound_message_get_sender_name(msg),
-                    lc_inbound_message_get_room_id(msg),
-                    lc_inbound_message_get_thread_id(msg),
-                    new_body,
-                    lc_inbound_message_get_timestamp(msg)
-                );
+    /* 4. Post-STT hooks (may replace transcript) */
+    if (transcript != NULL
+        && d->hooks != NULL
+        && lc_hooks_has_commands(d->hooks, LC_HOOK_POST_STT))
+    {
+        gchar *hook_out;
 
-                /* Replace msg for downstream processing. We do not own
-                 * the original msg (it comes from the signal), so we
-                 * store the replacement in filtered_msg. */
-                filtered_msg = augmented;
+        hook_out = lc_hooks_run(
+            d->hooks, LC_HOOK_POST_STT,
+            d->channel_id, d->room_id, d->sender_id,
+            NULL, transcript,
+            NULL, NULL, NULL, NULL);
+
+        if (hook_out != NULL && hook_out[0] != '\0') {
+            g_free(transcript);
+            transcript = hook_out;
+        } else {
+            g_free(hook_out);
+        }
+    }
+
+    if (transcript != NULL) {
+        g_info("STT: transcribed audio attachment (%s)",
+               d->att_mime != NULL ? d->att_mime : "unknown");
+    }
+
+    g_task_return_pointer(task, transcript, g_free);
+}
+
+/*
+ * on_stt_done:
+ *
+ * Completion callback for the async STT task. Retrieves the transcript
+ * and continues message processing on the main thread via
+ * process_msg_after_stt().
+ */
+static void
+on_stt_done(
+    GObject      *source,
+    GAsyncResult *res,
+    gpointer      user_data
+){
+    SttCtx *ctx = (SttCtx *)user_data;
+    gchar  *transcript;
+
+    (void)source;
+
+    transcript = (gchar *)g_task_propagate_pointer(G_TASK(res), NULL);
+    process_msg_after_stt(ctx, transcript);
+    g_free(transcript);
+}
+
+/*
+ * stt_ctx_free:
+ *
+ * Frees an SttCtx and all owned resources.
+ */
+static void
+stt_ctx_free(SttCtx *ctx)
+{
+    if (ctx == NULL)
+        return;
+
+    g_object_unref(ctx->channel);
+    lc_inbound_message_free(ctx->filtered_msg);
+    g_free(ctx->prompt_override_model);
+    g_free(ctx->tts_override);
+    g_free(ctx->voice_override);
+    g_slice_free(SttCtx, ctx);
+}
+
+/*
+ * process_msg_after_stt:
+ * @ctx: (transfer full): the STT context, freed by this function
+ * @transcript: (nullable): the transcribed text, or NULL if no STT
+ *
+ * Continuation after (optional) async STT completes. If @transcript is
+ * non-NULL, prepends "[Transcribed audio]: ..." to the message body.
+ * Then performs session routing, provider overrides, smart routing,
+ * message tracking, typing indicator, and dispatches the AI call.
+ */
+static void
+process_msg_after_stt(SttCtx *ctx, gchar *transcript)
+{
+    LcApp              *self = ctx->self;
+    LcChannel          *channel = ctx->channel;
+    LcInboundMessage   *filtered_msg = ctx->filtered_msg;
+    gboolean            has_prompt_override = ctx->has_prompt_override;
+    g_autofree gchar   *prompt_override_model = g_steal_pointer(&ctx->prompt_override_model);
+    g_autofree gchar   *tts_override = g_steal_pointer(&ctx->tts_override);
+    g_autofree gchar   *voice_override = g_steal_pointer(&ctx->voice_override);
+    g_autofree gchar   *session_key = NULL;
+    LcSession          *session;
+    MessageHandlerData *data;
+
+    /* Apply transcript to the message body if present */
+    if (transcript != NULL) {
+        LcInboundMessage *stt_msg;
+        gchar            *new_body;
+        GPtrArray        *old_atts;
+        guint             si;
+
+        if (lc_inbound_message_get_body(filtered_msg) != NULL
+            && lc_inbound_message_get_body(filtered_msg)[0] != '\0')
+        {
+            new_body = g_strdup_printf(
+                "[Transcribed audio]: %s\n%s",
+                transcript,
+                lc_inbound_message_get_body(filtered_msg));
+        } else {
+            new_body = g_strdup_printf(
+                "[Transcribed audio]: %s",
+                transcript);
+        }
+
+        stt_msg = lc_inbound_message_new(
+            lc_inbound_message_get_channel_id(filtered_msg),
+            lc_inbound_message_get_sender_id(filtered_msg),
+            lc_inbound_message_get_sender_name(filtered_msg),
+            lc_inbound_message_get_room_id(filtered_msg),
+            lc_inbound_message_get_thread_id(filtered_msg),
+            new_body,
+            lc_inbound_message_get_timestamp(filtered_msg)
+        );
+        g_free(new_body);
+
+        old_atts = lc_inbound_message_get_attachments(filtered_msg);
+        if (old_atts != NULL) {
+            for (si = 0; si < old_atts->len; si++) {
+                lc_inbound_message_add_attachment(
+                    stt_msg,
+                    lc_attachment_copy(
+                        (LcAttachment *)g_ptr_array_index(
+                            old_atts, si)));
             }
         }
+        lc_inbound_message_free(filtered_msg);
+        filtered_msg = stt_msg;
+        ctx->filtered_msg = stt_msg;  /* keep ctx in sync */
+    }
+
+    /* ---- 4. Resolve session key ---- */
+    session_key = lc_router_resolve_session_key(self->router, filtered_msg);
+
+    g_info("Message from '%s' on channel '%s' -> session '%s'",
+           lc_inbound_message_get_sender_name(filtered_msg),
+           lc_inbound_message_get_channel_id(filtered_msg),
+           session_key);
+
+    session = lc_session_manager_get_or_create(self->session_manager,
+                                               session_key);
+    if (session == NULL) {
+        g_warning("Session limit reached; dropping message from '%s'",
+                  lc_inbound_message_get_sender_id(filtered_msg));
+        /* ctx still owns filtered_msg; stt_ctx_free handles cleanup */
+        stt_ctx_free(ctx);
+        return;
+    }
+
+    /* Populate session metadata on first use */
+    if (lc_session_get_sender(session) == NULL) {
+        lc_session_set_sender(session,
+            lc_inbound_message_get_sender_id(filtered_msg));
+        lc_session_set_channel(session,
+            lc_inbound_message_get_channel_id(filtered_msg));
+        lc_session_set_room(session,
+            lc_inbound_message_get_room_id(filtered_msg));
+
+        /* Audit: new session created */
+        if (self->audit_log != NULL) {
+            lc_audit_log_record(self->audit_log, "session_created",
+                                 lc_inbound_message_get_channel_id(filtered_msg),
+                                 lc_inbound_message_get_room_id(filtered_msg),
+                                 lc_inbound_message_get_sender_id(filtered_msg),
+                                 session_key, NULL);
+        }
+    }
+
+    /* Apply the configured default provider as the baseline */
+    apply_provider_to_session(
+        self, session,
+        lc_config_get_ai_default_provider_name(self->config));
+
+    /* Apply per-room model override if configured */
+    {
+        GPtrArray   *room_cfgs;
+        const gchar *msg_room_id;
+
+        msg_room_id = lc_inbound_message_get_room_id(filtered_msg);
+        room_cfgs   = lc_config_get_matrix_room_configs(self->config);
+
+        if (room_cfgs != NULL && msg_room_id != NULL) {
+            guint ri;
+
+            for (ri = 0; ri < room_cfgs->len; ri++) {
+                LcRoomConfig *rc;
+
+                rc = (LcRoomConfig *)g_ptr_array_index(room_cfgs, ri);
+                if (g_strcmp0(lc_room_config_get_room_id(rc),
+                              msg_room_id) == 0)
+                {
+                    const gchar *room_model;
+
+                    room_model = lc_room_config_get_model(rc);
+                    if (room_model != NULL) {
+                        apply_provider_to_session(self, session,
+                                                  room_model);
+                        g_debug("Per-room provider/model override: '%s' for "
+                                "room '%s'",
+                                room_model, msg_room_id);
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    /* Apply $OVERRIDE model (supersedes per-room config; skips routing) */
+    if (prompt_override_model != NULL) {
+        apply_provider_to_session(self, session, prompt_override_model);
+        lc_session_set_last_route_decision(session, NULL);
+        g_warning("$OVERRIDE applied: model='%s' (routing skipped)",
+                  prompt_override_model);
+    }
+
+    /* ---- Apply smart routing ---- */
+    {
+        const LcRoutingConfig *routing_config;
+
+        routing_config = lc_config_get_routing_config(self->config);
+
+        if (!has_prompt_override &&
+            routing_config != NULL &&
+            lc_routing_config_get_enabled(routing_config))
+        {
+            LcRoutingProfile  effective_profile;
+            LcRouteDecision  *decision;
+            const gchar      *body;
+
+            effective_profile =
+                lc_routing_config_get_default_profile(routing_config);
+
+            /* Check for per-room routing_profile override */
+            {
+                GPtrArray   *room_cfgs;
+                const gchar *msg_room_id;
+
+                msg_room_id = lc_inbound_message_get_room_id(filtered_msg);
+                room_cfgs   = lc_config_get_matrix_room_configs(self->config);
+
+                if (room_cfgs != NULL && msg_room_id != NULL) {
+                    guint ri;
+
+                    for (ri = 0; ri < room_cfgs->len; ri++) {
+                        LcRoomConfig *rc;
+
+                        rc = (LcRoomConfig *)g_ptr_array_index(
+                            room_cfgs, ri);
+                        if (g_strcmp0(lc_room_config_get_room_id(rc),
+                                      msg_room_id) == 0)
+                        {
+                            const gchar *rp;
+
+                            rp = lc_room_config_get_routing_profile(rc);
+                            if (rp != NULL)
+                                effective_profile =
+                                    lc_routing_profile_from_string(rp);
+                            break;
+                        }
+                    }
+                }
+            }
+
+            lc_session_set_routing(session, routing_config,
+                                   effective_profile);
+
+            body = lc_inbound_message_get_body(filtered_msg);
+            decision = lc_smart_router_route(
+                body, NULL, routing_config, effective_profile,
+                lc_config_get_ai_default_provider_name(self->config));
+
+            if (decision != NULL) {
+                g_warning("Smart routing: profile=%s tier=%s -> provider='%s'",
+                          lc_routing_profile_to_string(
+                              lc_route_decision_get_profile(decision)),
+                          ai_prompt_tier_to_string(
+                              lc_route_decision_get_tier(decision)),
+                          lc_route_decision_get_provider_name(decision));
+                apply_provider_to_session(
+                    self, session,
+                    lc_route_decision_get_provider_name(decision));
+                lc_session_set_last_route_decision(session, decision);
+                lc_route_decision_free(decision);
+            } else {
+                g_warning("Smart routing: no decision (profile=%s)",
+                          lc_routing_profile_to_string(effective_profile));
+            }
+        }
+    }
+
+    /* build context for the async finish callback */
+    data = message_handler_data_new(self, filtered_msg,
+                                    lc_channel_get_id(channel));
+    data->tts_override   = g_strdup(tts_override);
+    data->voice_override = g_strdup(voice_override);
+
+    /* Track in-flight message if channel has tracking enabled */
+    {
+        const gchar *ch_id;
+
+        ch_id = lc_inbound_message_get_channel_id(filtered_msg);
+        if (lc_config_get_channel_boolean(self->config, ch_id,
+                                           "track_messages", FALSE))
+        {
+            const gchar *msg_id;
+
+            msg_id = lc_message_tracker_add(
+                self->message_tracker,
+                session_key,
+                lc_session_get_ai_session_id(session),
+                ch_id,
+                lc_inbound_message_get_room_id(filtered_msg),
+                lc_inbound_message_get_sender_id(filtered_msg),
+                lc_inbound_message_get_body(filtered_msg));
+
+            if (msg_id != NULL)
+                data->tracked_message_id = g_strdup(msg_id);
+        }
+    }
+
+    /* Show typing indicator while the AI processes the message */
+    start_typing_indicator(channel, data);
+
+    /* Start "still working" progress timer (respects per-room config) */
+    start_progress_timer(self, data);
+
+    /* Create a per-session cancellable so !stop / !kill can abort this call */
+    {
+        GCancellable *cancellable;
+
+        cancellable = g_cancellable_new();
+        g_hash_table_replace(self->session_cancellables,
+                             g_strdup(session_key),
+                             cancellable);
+
+        lc_session_process_message_async(session, filtered_msg, cancellable,
+                                         on_process_message_finish, data);
+    }
+
+    lc_inbound_message_free(filtered_msg);
+
+    /* Prevent stt_ctx_free from double-freeing resources we consumed */
+    ctx->filtered_msg = NULL;
+    ctx->prompt_override_model = NULL;
+    ctx->tts_override = NULL;
+    ctx->voice_override = NULL;
+    stt_ctx_free(ctx);
+}
+
+/**
+ * process_msg_after_hooks:
+ * @self: the #LcApp instance
+ * @channel: the originating channel (borrowed)
+ * @msg: the inbound message (borrowed)
+ * @hook_output: (nullable): concatenated pre_receive hook output
+ *
+ * Continues message processing after pre_receive hooks have completed.
+ * If @hook_output is non-%NULL, the hook output is prepended to the
+ * message body.
+ */
+static void
+process_msg_after_hooks(
+    LcApp            *self,
+    LcChannel        *channel,
+    LcInboundMessage *msg,
+    const gchar      *hook_output
+){
+    LcInboundMessage   *filtered_msg = NULL;
+    gboolean            has_prompt_override = FALSE;
+    g_autofree gchar   *prompt_override_model = NULL;
+    g_autofree gchar   *stt_override = NULL;
+    g_autofree gchar   *tts_override = NULL;
+    g_autofree gchar   *voice_override = NULL;
+    const gchar        *channel_user_id = NULL;
+
+    /* Get the bot's user_id for mention-stripping (Matrix only) */
+    if (LC_IS_MATRIX_CHANNEL(channel))
+        channel_user_id = lc_matrix_channel_get_user_id(
+                              LC_MATRIX_CHANNEL(channel));
+
+    /* Apply pre_receive hook output if any */
+    if (hook_output != NULL) {
+        LcInboundMessage *augmented;
+        g_autofree gchar *new_body = NULL;
+
+        new_body = g_strdup_printf(
+            "%s\n%s", hook_output, lc_inbound_message_get_body(msg));
+
+        augmented = lc_inbound_message_new(
+            lc_inbound_message_get_channel_id(msg),
+            lc_inbound_message_get_sender_id(msg),
+            lc_inbound_message_get_sender_name(msg),
+            lc_inbound_message_get_room_id(msg),
+            lc_inbound_message_get_thread_id(msg),
+            new_body,
+            lc_inbound_message_get_timestamp(msg)
+        );
+
+        filtered_msg = augmented;
     }
 
     /* ---- 1. Check command handlers (short-circuit) ---- */
@@ -5120,420 +5701,98 @@ on_message_received(
         }
     }
 
-    /* ---- 3d. Inbound STT: transcribe audio attachments ---- */
-    if (self->audio_manager != NULL
-        && g_strcmp0(stt_override, "off") != 0)
+    /* ---- 3d. Inbound STT: dispatch to worker thread ---- */
     {
-        GPtrArray   *atts;
-        gboolean     stt_active;
-        LcAudioConfig *msg_ac = NULL;
+        SttCtx       *stt_ctx;
+        gboolean      need_stt = FALSE;
+        const gchar  *found_att_path = NULL;
+        const gchar  *found_att_mime = NULL;
 
-        /* Resolve per-channel/room audio config */
-        msg_ac = lc_config_resolve_audio_config(
-            self->config,
-            lc_inbound_message_get_channel_id(filtered_msg),
-            lc_inbound_message_get_room_id(filtered_msg));
-
-        stt_active = (stt_override != NULL)
-            ? TRUE
-            : (msg_ac != NULL
-               && lc_audio_config_get_stt_enabled(msg_ac) == 1);
-
-        if (stt_active) {
-            atts = lc_inbound_message_get_attachments(filtered_msg);
-            if (atts != NULL) {
-                guint aidx;
-
-                for (aidx = 0; aidx < atts->len; aidx++) {
-                    LcAttachment *att;
-                    const gchar  *att_path;
-                    const gchar  *att_mime;
-                    GBytes       *audio_bytes = NULL;
-
-                    att = (LcAttachment *)g_ptr_array_index(atts, aidx);
-                    if (lc_attachment_get_kind(att) != LC_ATTACHMENT_KIND_AUDIO)
-                        continue;
-
-                    att_mime = lc_attachment_get_mime_type(att);
-                    att_path = lc_attachment_get_file_path(att);
-
-                    /* Load audio data from local file path */
-                    if (att_path != NULL) {
-                        gchar  *contents = NULL;
-                        gsize   len = 0;
-                        GError *ferr = NULL;
-
-                        if (g_file_get_contents(att_path, &contents,
-                                                &len, &ferr))
-                        {
-                            audio_bytes = g_bytes_new_take(contents, len);
-                        } else {
-                            g_warning("STT: failed to read %s: %s",
-                                      att_path, ferr->message);
-                            g_error_free(ferr);
-                        }
-                    }
-
-                    if (audio_bytes != NULL) {
-                        GError *stt_err  = NULL;
-                        gchar  *transcript;
-                        LcHooks *hooks;
-
-                        /* Pre-STT shell hooks */
-                        hooks = lc_config_get_hooks(self->config);
-                        if (hooks != NULL
-                            && lc_hooks_has_commands(hooks,
-                                                    LC_HOOK_PRE_STT))
-                        {
-                            lc_hooks_run(
-                                hooks, LC_HOOK_PRE_STT,
-                                lc_inbound_message_get_channel_id(
-                                    filtered_msg),
-                                lc_inbound_message_get_room_id(
-                                    filtered_msg),
-                                lc_inbound_message_get_sender_id(
-                                    filtered_msg),
-                                NULL,
-                                lc_inbound_message_get_body(
-                                    filtered_msg),
-                                NULL, NULL,
-                                att_path, att_mime);
-                        }
-
-                        transcript =
-                            lc_audio_manager_transcribe_sync(
-                                self->audio_manager,
-                                audio_bytes,
-                                att_mime,
-                                lc_inbound_message_get_channel_id(
-                                    filtered_msg),
-                                lc_inbound_message_get_room_id(
-                                    filtered_msg),
-                                lc_inbound_message_get_sender_id(
-                                    filtered_msg),
-                                stt_override,
-                                &stt_err);
-
-                        g_bytes_unref(audio_bytes);
-
-                        if (transcript != NULL) {
-                            LcInboundMessage *stt_msg;
-                            g_autofree gchar *new_body = NULL;
-                            GPtrArray        *old_atts;
-                            guint             si;
-
-                            /* Post-STT shell hooks (may replace text) */
-                            if (hooks != NULL
-                                && lc_hooks_has_commands(hooks,
-                                                        LC_HOOK_POST_STT))
-                            {
-                                g_autofree gchar *hook_out = NULL;
-
-                                hook_out = lc_hooks_run(
-                                    hooks, LC_HOOK_POST_STT,
-                                    lc_inbound_message_get_channel_id(
-                                        filtered_msg),
-                                    lc_inbound_message_get_room_id(
-                                        filtered_msg),
-                                    lc_inbound_message_get_sender_id(
-                                        filtered_msg),
-                                    NULL, transcript,
-                                    NULL, NULL, NULL, NULL);
-
-                                if (hook_out != NULL
-                                    && hook_out[0] != '\0')
-                                {
-                                    g_free(transcript);
-                                    transcript = g_strdup(hook_out);
-                                }
-                            }
-
-                            /* Prepend transcript to body */
-                            if (lc_inbound_message_get_body(
-                                    filtered_msg) != NULL
-                                && lc_inbound_message_get_body(
-                                    filtered_msg)[0] != '\0')
-                            {
-                                new_body = g_strdup_printf(
-                                    "[Transcribed audio]: %s\n%s",
-                                    transcript,
-                                    lc_inbound_message_get_body(
-                                        filtered_msg));
-                            } else {
-                                new_body = g_strdup_printf(
-                                    "[Transcribed audio]: %s",
-                                    transcript);
-                            }
-
-                            g_free(transcript);
-
-                            stt_msg = lc_inbound_message_new(
-                                lc_inbound_message_get_channel_id(
-                                    filtered_msg),
-                                lc_inbound_message_get_sender_id(
-                                    filtered_msg),
-                                lc_inbound_message_get_sender_name(
-                                    filtered_msg),
-                                lc_inbound_message_get_room_id(
-                                    filtered_msg),
-                                lc_inbound_message_get_thread_id(
-                                    filtered_msg),
-                                new_body,
-                                lc_inbound_message_get_timestamp(
-                                    filtered_msg)
-                            );
-                            old_atts = lc_inbound_message_get_attachments(
-                                filtered_msg);
-                            if (old_atts != NULL) {
-                                for (si = 0; si < old_atts->len; si++) {
-                                    lc_inbound_message_add_attachment(
-                                        stt_msg,
-                                        lc_attachment_copy(
-                                            (LcAttachment *)
-                                            g_ptr_array_index(
-                                                old_atts, si)));
-                                }
-                            }
-                            lc_inbound_message_free(filtered_msg);
-                            filtered_msg = stt_msg;
-
-                            g_info("STT: transcribed audio "
-                                   "attachment (%s)",
-                                   att_mime != NULL
-                                       ? att_mime : "unknown");
-
-                            /* Only transcribe the first audio
-                             * attachment per message */
-                            break;
-                        } else if (stt_err != NULL) {
-                            g_warning("STT: transcription failed: %s",
-                                      stt_err->message);
-                            g_error_free(stt_err);
-                        }
-                    }
-                }
-            }
-        }
-
-        lc_audio_config_free(msg_ac);
-    }
-
-    /* ---- 4. Resolve session key ---- */
-    session_key = lc_router_resolve_session_key(self->router, filtered_msg);
-
-    g_info("Message from '%s' on channel '%s' -> session '%s'",
-           lc_inbound_message_get_sender_name(filtered_msg),
-           lc_inbound_message_get_channel_id(filtered_msg),
-           session_key);
-
-    session = lc_session_manager_get_or_create(self->session_manager,
-                                               session_key);
-    if (session == NULL) {
-        g_warning("Session limit reached; dropping message from '%s'",
-                  lc_inbound_message_get_sender_id(filtered_msg));
-        lc_inbound_message_free(filtered_msg);
-        return;
-    }
-
-    /* Populate session metadata on first use */
-    if (lc_session_get_sender(session) == NULL) {
-        lc_session_set_sender(session,
-            lc_inbound_message_get_sender_id(filtered_msg));
-        lc_session_set_channel(session,
-            lc_inbound_message_get_channel_id(filtered_msg));
-        lc_session_set_room(session,
-            lc_inbound_message_get_room_id(filtered_msg));
-
-        /* Audit: new session created */
-        if (self->audit_log != NULL) {
-            lc_audit_log_record(self->audit_log, "session_created",
-                                 lc_inbound_message_get_channel_id(filtered_msg),
-                                 lc_inbound_message_get_room_id(filtered_msg),
-                                 lc_inbound_message_get_sender_id(filtered_msg),
-                                 session_key, NULL);
-        }
-    }
-
-    /* Apply the configured default provider as the baseline.
-     * lc_session_new() always creates a claude-code client.
-     * This ensures the right backend is used when no per-room or
-     * routing override applies (e.g. local channel with no routing). */
-    apply_provider_to_session(
-        self, session,
-        lc_config_get_ai_default_provider_name(self->config));
-
-    /* Apply per-room model override if configured */
-    {
-        GPtrArray   *room_cfgs;
-        const gchar *msg_room_id;
-
-        msg_room_id = lc_inbound_message_get_room_id(filtered_msg);
-        room_cfgs   = lc_config_get_matrix_room_configs(self->config);
-
-        if (room_cfgs != NULL && msg_room_id != NULL) {
-            guint ri;
-
-            for (ri = 0; ri < room_cfgs->len; ri++) {
-                LcRoomConfig *rc;
-
-                rc = (LcRoomConfig *)g_ptr_array_index(room_cfgs, ri);
-                if (g_strcmp0(lc_room_config_get_room_id(rc),
-                              msg_room_id) == 0)
-                {
-                    const gchar *room_model;
-
-                    room_model = lc_room_config_get_model(rc);
-                    if (room_model != NULL) {
-                        apply_provider_to_session(self, session,
-                                                  room_model);
-                        g_debug("Per-room provider/model override: '%s' for "
-                                "room '%s'",
-                                room_model, msg_room_id);
-                    }
-                    break;
-                }
-            }
-        }
-    }
-
-    /* Apply $OVERRIDE model (supersedes per-room config; skips routing) */
-    if (prompt_override_model != NULL) {
-        apply_provider_to_session(self, session, prompt_override_model);
-        /* Clear any cached route decision so the debug footer doesn't
-         * show stale routing info from the previous message. */
-        lc_session_set_last_route_decision(session, NULL);
-        g_warning("$OVERRIDE applied: model='%s' (routing skipped)",
-                  prompt_override_model);
-    }
-
-    /* ---- Apply smart routing ---- */
-    {
-        const LcRoutingConfig *routing_config;
-
-        routing_config = lc_config_get_routing_config(self->config);
-
-        if (!has_prompt_override &&
-            routing_config != NULL &&
-            lc_routing_config_get_enabled(routing_config))
+        if (self->audio_manager != NULL
+            && g_strcmp0(stt_override, "off") != 0)
         {
-            LcRoutingProfile  effective_profile;
-            LcRouteDecision  *decision;
-            const gchar      *body;
+            LcAudioConfig *msg_ac;
+            gboolean       stt_active;
 
-            /* Default profile from global config */
-            effective_profile =
-                lc_routing_config_get_default_profile(routing_config);
+            msg_ac = lc_config_resolve_audio_config(
+                self->config,
+                lc_inbound_message_get_channel_id(filtered_msg),
+                lc_inbound_message_get_room_id(filtered_msg));
 
-            /* Check for per-room routing_profile override */
-            {
-                GPtrArray   *room_cfgs;
-                const gchar *msg_room_id;
+            stt_active = (stt_override != NULL)
+                ? TRUE
+                : (msg_ac != NULL
+                   && lc_audio_config_get_stt_enabled(msg_ac) == 1);
 
-                msg_room_id = lc_inbound_message_get_room_id(filtered_msg);
-                room_cfgs   = lc_config_get_matrix_room_configs(self->config);
+            if (stt_active) {
+                GPtrArray *atts;
 
-                if (room_cfgs != NULL && msg_room_id != NULL) {
-                    guint ri;
+                atts = lc_inbound_message_get_attachments(filtered_msg);
+                if (atts != NULL) {
+                    guint aidx;
 
-                    for (ri = 0; ri < room_cfgs->len; ri++) {
-                        LcRoomConfig *rc;
+                    for (aidx = 0; aidx < atts->len; aidx++) {
+                        LcAttachment *att;
 
-                        rc = (LcRoomConfig *)g_ptr_array_index(
-                            room_cfgs, ri);
-                        if (g_strcmp0(lc_room_config_get_room_id(rc),
-                                      msg_room_id) == 0)
-                        {
-                            const gchar *rp;
+                        att = (LcAttachment *)g_ptr_array_index(atts, aidx);
+                        if (lc_attachment_get_kind(att)
+                            != LC_ATTACHMENT_KIND_AUDIO)
+                            continue;
 
-                            rp = lc_room_config_get_routing_profile(rc);
-                            if (rp != NULL)
-                                effective_profile =
-                                    lc_routing_profile_from_string(rp);
-                            break;
-                        }
+                        found_att_path = lc_attachment_get_file_path(att);
+                        found_att_mime = lc_attachment_get_mime_type(att);
+                        if (found_att_path != NULL)
+                            need_stt = TRUE;
+                        break;  /* first audio attachment only */
                     }
                 }
             }
 
-            /* Set routing config on session for debug footer */
-            lc_session_set_routing(session, routing_config,
-                                   effective_profile);
-
-            /* Score the prompt and route */
-            body = lc_inbound_message_get_body(filtered_msg);
-            decision = lc_smart_router_route(
-                body, NULL, routing_config, effective_profile,
-                lc_config_get_ai_default_provider_name(self->config));
-
-            if (decision != NULL) {
-                g_warning("Smart routing: profile=%s tier=%s -> provider='%s'",
-                          lc_routing_profile_to_string(
-                              lc_route_decision_get_profile(decision)),
-                          ai_prompt_tier_to_string(
-                              lc_route_decision_get_tier(decision)),
-                          lc_route_decision_get_provider_name(decision));
-                apply_provider_to_session(
-                    self, session,
-                    lc_route_decision_get_provider_name(decision));
-                lc_session_set_last_route_decision(session, decision);
-                lc_route_decision_free(decision);
-            } else {
-                g_warning("Smart routing: no decision (profile=%s)",
-                          lc_routing_profile_to_string(effective_profile));
-            }
+            lc_audio_config_free(msg_ac);
         }
-    }
 
-    /* build context for the async finish callback */
-    data = message_handler_data_new(self, filtered_msg,
-                                    lc_channel_get_id(channel));
-    data->tts_override   = g_strdup(tts_override);
-    data->voice_override = g_strdup(voice_override);
+        /* Build the SttCtx that carries state to process_msg_after_stt */
+        stt_ctx = g_slice_new0(SttCtx);
+        stt_ctx->self                 = self;
+        stt_ctx->channel              = g_object_ref(channel);
+        stt_ctx->filtered_msg         = filtered_msg;
+        stt_ctx->has_prompt_override  = has_prompt_override;
+        stt_ctx->prompt_override_model = g_steal_pointer(&prompt_override_model);
+        stt_ctx->tts_override         = g_steal_pointer(&tts_override);
+        stt_ctx->voice_override       = g_steal_pointer(&voice_override);
 
-    /* Track in-flight message if channel has tracking enabled */
-    {
-        const gchar *ch_id;
+        if (need_stt) {
+            SttThreadData *td;
+            GTask         *task;
+            LcHooks       *hooks;
 
-        ch_id = lc_inbound_message_get_channel_id(filtered_msg);
-        if (lc_config_get_channel_boolean(self->config, ch_id,
-                                           "track_messages", FALSE))
-        {
-            const gchar *msg_id;
+            hooks = lc_config_get_hooks(self->config);
 
-            msg_id = lc_message_tracker_add(
-                self->message_tracker,
-                session_key,
-                lc_session_get_ai_session_id(session),
-                ch_id,
-                lc_inbound_message_get_room_id(filtered_msg),
-                lc_inbound_message_get_sender_id(filtered_msg),
+            td = g_slice_new0(SttThreadData);
+            td->audio_manager = self->audio_manager;
+            td->hooks         = (hooks != NULL) ? lc_hooks_copy(hooks) : NULL;
+            td->att_path      = g_strdup(found_att_path);
+            td->att_mime      = g_strdup(found_att_mime);
+            td->channel_id    = g_strdup(
+                lc_inbound_message_get_channel_id(filtered_msg));
+            td->room_id       = g_strdup(
+                lc_inbound_message_get_room_id(filtered_msg));
+            td->sender_id     = g_strdup(
+                lc_inbound_message_get_sender_id(filtered_msg));
+            td->body          = g_strdup(
                 lc_inbound_message_get_body(filtered_msg));
+            td->stt_override  = g_strdup(stt_override);
 
-            if (msg_id != NULL)
-                data->tracked_message_id = g_strdup(msg_id);
+            task = g_task_new(NULL, NULL, on_stt_done, stt_ctx);
+            g_task_set_task_data(task, td, stt_thread_data_free);
+            g_task_run_in_thread(task, stt_transcribe_thread);
+            g_object_unref(task);
+            return;  /* process_msg_after_stt runs from callback */
         }
+
+        /* No STT needed — continue synchronously */
+        process_msg_after_stt(stt_ctx, NULL);
     }
-
-    /* Show typing indicator while the AI processes the message */
-    start_typing_indicator(channel, data);
-
-    /* Start "still working" progress timer (respects per-room config) */
-    start_progress_timer(self, data);
-
-    /* Create a per-session cancellable so !stop / !kill can abort this call */
-    {
-        GCancellable *cancellable;
-
-        cancellable = g_cancellable_new();
-        g_hash_table_replace(self->session_cancellables,
-                             g_strdup(session_key),
-                             cancellable); /* hash table takes ownership */
-
-        lc_session_process_message_async(session, filtered_msg, cancellable,
-                                         on_process_message_finish, data);
-    }
-
-    lc_inbound_message_free(filtered_msg);
 }
 
 /*
@@ -6056,6 +6315,172 @@ cron_send_to_channel(
     lc_outbound_message_free(msg);
 }
 
+/*
+ * CronReportTaskData:
+ * @payload: the report template string (owned)
+ * @data: the CronFinishData for routing the result (owned)
+ * @session_count: snapshot of active session count
+ * @message_count: snapshot of tracked message count
+ * @start_time: app start timestamp (seconds since epoch)
+ * @audit_log: (nullable): borrowed audit log for querying
+ * @audit_messages: whether to include messages in audit summary
+ * @audit_responses: whether to include responses in audit summary
+ *
+ * Context for rendering a cron report template on a worker thread.
+ * All mutable values are snapshotted on the main thread before dispatch.
+ */
+typedef struct {
+    gchar          *payload;
+    CronFinishData *data;
+    guint           session_count;
+    guint           message_count;
+    gint64          start_time;
+    LcAuditLog     *audit_log;
+    gboolean        audit_messages;
+    gboolean        audit_responses;
+} CronReportTaskData;
+
+static void
+cron_report_task_data_free(gpointer ptr)
+{
+    CronReportTaskData *rd = (CronReportTaskData *)ptr;
+
+    if (rd == NULL)
+        return;
+
+    g_free(rd->payload);
+    /* data is freed separately in the done callback */
+    g_slice_free(CronReportTaskData, rd);
+}
+
+/**
+ * render_report_thread:
+ * @task: the #GTask
+ * @source_obj: the #LcApp (unused)
+ * @task_data: a #CronReportTaskData
+ * @cancellable: (nullable): a #GCancellable
+ *
+ * GTaskThreadFunc that renders a cron report template, including the
+ * potentially blocking audit_summary placeholder which queries SQLite.
+ * Runs on a GLib thread-pool worker.
+ */
+static void
+render_report_thread(
+    GTask        *task,
+    gpointer      source_obj,
+    gpointer      task_data,
+    GCancellable *cancellable
+){
+    CronReportTaskData *rd = (CronReportTaskData *)task_data;
+    GString            *result;
+    const gchar        *p;
+
+    (void)source_obj;
+    (void)cancellable;
+
+    result = g_string_new(NULL);
+    p = rd->payload;
+
+    while (*p != '\0') {
+        if (p[0] == '{' && p[1] == '{') {
+            const gchar *end;
+
+            end = strstr(p + 2, "}}");
+            if (end != NULL) {
+                g_autofree gchar *var = NULL;
+                gsize             vlen;
+
+                vlen = (gsize)(end - (p + 2));
+                var = g_strndup(p + 2, vlen);
+
+                if (g_str_equal(var, "session_count")) {
+                    g_string_append_printf(result, "%u",
+                                           rd->session_count);
+                } else if (g_str_equal(var, "message_count")) {
+                    g_string_append_printf(result, "%u",
+                                           rd->message_count);
+                } else if (g_str_equal(var, "uptime")) {
+                    gint64 now;
+                    gint64 secs;
+                    gint   hours;
+                    gint   mins;
+
+                    now  = g_get_real_time() / G_USEC_PER_SEC;
+                    secs = now - rd->start_time;
+                    hours = (gint)(secs / 3600);
+                    mins  = (gint)((secs % 3600) / 60);
+                    g_string_append_printf(result, "%dh %dm",
+                                           hours, mins);
+                } else if (g_str_equal(var, "audit_summary")) {
+                    /* This is the blocking call -- safe on worker */
+                    if (rd->audit_log != NULL) {
+                        g_autofree gchar *summary = NULL;
+
+                        summary = lc_audit_log_query_formatted(
+                            rd->audit_log, NULL, NULL, NULL,
+                            0, 10,
+                            rd->audit_messages,
+                            rd->audit_responses);
+                        if (summary != NULL)
+                            g_string_append(result, summary);
+                        else
+                            g_string_append(result,
+                                "(no audit entries)");
+                    } else {
+                        g_string_append(result,
+                            "(audit not available)");
+                    }
+                } else {
+                    /* Unknown placeholder -- keep as-is */
+                    g_string_append_printf(result, "{{%s}}", var);
+                }
+
+                p = end + 2;
+                continue;
+            }
+        }
+        g_string_append_c(result, *p);
+        p++;
+    }
+
+    g_task_return_pointer(task, g_string_free(result, FALSE), g_free);
+}
+
+/**
+ * render_report_done:
+ * @source_obj: the #LcApp
+ * @res: the async result from render_report_thread
+ * @user_data: the #CronFinishData (owned, freed here)
+ *
+ * Completion callback for async report rendering. Sends the rendered
+ * report to the output channel and frees the CronFinishData.
+ */
+static void
+render_report_done(
+    GObject      *source_obj,
+    GAsyncResult *res,
+    gpointer      user_data
+){
+    CronFinishData *data = (CronFinishData *)user_data;
+    GError         *error = NULL;
+    gchar          *rendered;
+
+    (void)source_obj;
+
+    rendered = (gchar *)g_task_propagate_pointer(G_TASK(res), &error);
+    if (error != NULL) {
+        g_warning("Cron report '%s': render failed: %s",
+                  data->name, error->message);
+        g_error_free(error);
+        cron_finish_data_free(data);
+        return;
+    }
+
+    cron_send_to_channel(data, rendered);
+    g_free(rendered);
+    cron_finish_data_free(data);
+}
+
 /**
  * on_cron_job_triggered:
  * @scheduler: the cron scheduler that fired the job
@@ -6133,89 +6558,31 @@ on_cron_job_triggered(
 
     } else if (kind == LC_CRON_PAYLOAD_REPORT) {
         /*
-         * Render a report template and send the result directly.
-         * Supported placeholders:
-         *   {{session_count}} - active sessions
-         *   {{message_count}} - total tracked messages
-         *   {{uptime}}        - formatted uptime string
-         *   {{audit_summary}} - recent audit entries summary
+         * Render a report template on a worker thread.  The
+         * {{audit_summary}} placeholder queries SQLite, which can
+         * block -- so the entire render runs off the main loop.
          */
-        g_autofree gchar *rendered = NULL;
-        GString          *result;
-        const gchar      *p;
+        GTask              *task;
+        CronReportTaskData *rd;
 
-        result = g_string_new(NULL);
-        p = payload;
+        rd = g_slice_new0(CronReportTaskData);
+        rd->payload         = g_strdup(payload);
+        rd->data            = data; /* ownership transfers to done cb */
+        rd->session_count   = lc_session_manager_get_count(
+                                  self->session_manager);
+        rd->message_count   = lc_message_tracker_get_count(
+                                  self->message_tracker);
+        rd->start_time      = self->start_time;
+        rd->audit_log       = self->audit_log;
+        rd->audit_messages  = lc_config_get_audit_log_messages(
+                                  self->config);
+        rd->audit_responses = lc_config_get_audit_log_responses(
+                                  self->config);
 
-        while (*p != '\0') {
-            if (p[0] == '{' && p[1] == '{') {
-                const gchar *end;
-
-                end = strstr(p + 2, "}}");
-                if (end != NULL) {
-                    g_autofree gchar *var = NULL;
-                    gsize             vlen;
-
-                    vlen = (gsize)(end - (p + 2));
-                    var = g_strndup(p + 2, vlen);
-
-                    if (g_str_equal(var, "session_count")) {
-                        guint count;
-                        count = lc_session_manager_get_count(
-                            self->session_manager);
-                        g_string_append_printf(result, "%u", count);
-                    } else if (g_str_equal(var, "message_count")) {
-                        guint count;
-                        count = lc_message_tracker_get_count(
-                            self->message_tracker);
-                        g_string_append_printf(result, "%u", count);
-                    } else if (g_str_equal(var, "uptime")) {
-                        gint64 now;
-                        gint64 start;
-                        gint64 secs;
-                        gint   hours;
-                        gint   mins;
-
-                        now = g_get_real_time() / G_USEC_PER_SEC;
-                        start = self->start_time;
-                        secs = now - start;
-                        hours = (gint)(secs / 3600);
-                        mins  = (gint)((secs % 3600) / 60);
-                        g_string_append_printf(result, "%dh %dm",
-                                               hours, mins);
-                    } else if (g_str_equal(var, "audit_summary")) {
-                        if (self->audit_log != NULL) {
-                            g_autofree gchar *summary = NULL;
-                            summary = lc_audit_log_query_formatted(
-                                self->audit_log, NULL, NULL, NULL,
-                                0, 10,
-                                lc_config_get_audit_log_messages(self->config),
-                                lc_config_get_audit_log_responses(self->config));
-                            if (summary != NULL)
-                                g_string_append(result, summary);
-                            else
-                                g_string_append(result,
-                                    "(no audit entries)");
-                        } else {
-                            g_string_append(result,
-                                "(audit not available)");
-                        }
-                    } else {
-                        /* Unknown placeholder -- keep as-is */
-                        g_string_append_printf(result, "{{%s}}", var);
-                    }
-
-                    p = end + 2;
-                    continue;
-                }
-            }
-            g_string_append_c(result, *p);
-            p++;
-        }
-
-        rendered = g_string_free(result, FALSE);
-        cron_send_to_channel(data, rendered);
-        cron_finish_data_free(data);
+        task = g_task_new(self, NULL, render_report_done, data);
+        g_task_set_task_data(task, rd, cron_report_task_data_free);
+        g_task_run_in_thread(task, render_report_thread);
+        g_object_unref(task);
 
     } else if (kind == LC_CRON_PAYLOAD_AI_PROMPT) {
         /*
@@ -6811,59 +7178,92 @@ on_webhook_request_received(
 /* Heartbeat handlers                                                  */
 /* ------------------------------------------------------------------ */
 
-/**
- * on_heartbeat_timer:
- * @user_data: the #LcApp instance
+/*
+ * HeartbeatReadData:
  *
- * Timer callback that fires every heartbeat interval. Reads the
- * configured heartbeat file from the workspace (if it exists),
- * constructs a prompt including the file contents, and routes it
- * through a dedicated "heartbeat::" session. If the file does not
- * exist, the heartbeat is skipped with a debug log.
- *
- * Returns: %G_SOURCE_CONTINUE to keep the timer firing
+ * Data for the async heartbeat file read.
  */
-static gboolean
-on_heartbeat_timer(gpointer user_data)
+typedef struct {
+    LcApp  *self;        /* borrowed — app outlives heartbeat */
+    gchar  *hb_path;     /* owned */
+    gchar  *hb_filename; /* owned */
+    gchar  *hb_prompt;   /* owned */
+} HeartbeatReadData;
+
+static void
+heartbeat_read_data_free(gpointer ptr)
 {
-    LcApp              *self = LC_APP(user_data);
-    const gchar        *workspace;
-    const gchar        *hb_filename;
-    const gchar        *hb_prompt;
-    g_autofree gchar   *hb_path = NULL;
-    g_autofree gchar   *file_contents = NULL;
+    HeartbeatReadData *d = (HeartbeatReadData *)ptr;
+
+    if (d == NULL)
+        return;
+
+    g_free(d->hb_path);
+    g_free(d->hb_filename);
+    g_free(d->hb_prompt);
+    g_slice_free(HeartbeatReadData, d);
+}
+
+static void
+heartbeat_read_file_thread(
+    GTask        *task,
+    gpointer      source_obj,
+    gpointer      task_data,
+    GCancellable *cancellable
+){
+    HeartbeatReadData *d = (HeartbeatReadData *)task_data;
+    gchar             *contents = NULL;
+    GError            *err = NULL;
+
+    (void)source_obj;
+    (void)cancellable;
+
+    if (!g_file_get_contents(d->hb_path, &contents, NULL, &err)) {
+        g_debug("Heartbeat: file '%s' not found, skipping (%s)",
+                d->hb_path, err->message);
+        g_error_free(err);
+        g_task_return_pointer(task, NULL, NULL);
+        return;
+    }
+
+    g_task_return_pointer(task, contents, g_free);
+}
+
+static void
+on_heartbeat_file_read_done(
+    GObject      *source,
+    GAsyncResult *res,
+    gpointer      user_data
+){
+    HeartbeatReadData  *d = (HeartbeatReadData *)user_data;
+    LcApp              *self = d->self;
+    gchar              *file_contents;
     g_autofree gchar   *full_prompt = NULL;
-    GError             *error = NULL;
     LcSession          *session;
     LcInboundMessage   *msg;
     CronFinishData     *data;
 
-    workspace   = lc_config_get_agent_workspace(self->config);
-    hb_filename = lc_config_get_heartbeat_file(self->config);
-    hb_prompt   = lc_config_get_heartbeat_prompt(self->config);
+    (void)source;
 
-    /* Build full path to the heartbeat file */
-    hb_path = g_build_filename(workspace, hb_filename, NULL);
-
-    /* Read the heartbeat file; skip silently if missing */
-    if (!g_file_get_contents(hb_path, &file_contents, NULL, &error)) {
-        g_debug("Heartbeat: file '%s' not found, skipping (%s)",
-                hb_path, error->message);
-        g_error_free(error);
-        return G_SOURCE_CONTINUE;
+    file_contents = (gchar *)g_task_propagate_pointer(G_TASK(res), NULL);
+    if (file_contents == NULL) {
+        /* File not found — skip this heartbeat */
+        heartbeat_read_data_free(d);
+        return;
     }
 
     /* Build the full prompt: configured prompt + file contents */
-    if (file_contents != NULL && file_contents[0] != '\0') {
+    if (file_contents[0] != '\0') {
         full_prompt = g_strdup_printf(
             "%s\n\n--- %s contents ---\n%s",
-            hb_prompt, hb_filename, file_contents);
+            d->hb_prompt, d->hb_filename, file_contents);
     } else {
-        full_prompt = g_strdup(hb_prompt);
+        full_prompt = g_strdup(d->hb_prompt);
     }
+    g_free(file_contents);
 
     g_info("Heartbeat: firing (file=%s, prompt=%zu bytes)",
-           hb_filename, strlen(full_prompt));
+           d->hb_filename, strlen(full_prompt));
 
     /* Get or create the dedicated heartbeat session */
     session = lc_session_manager_get_or_create(
@@ -6871,7 +7271,8 @@ on_heartbeat_timer(gpointer user_data)
 
     if (session == NULL) {
         g_warning("Heartbeat: session limit reached, skipping");
-        return G_SOURCE_CONTINUE;
+        heartbeat_read_data_free(d);
+        return;
     }
 
     /* Apply per-heartbeat model override if configured */
@@ -6910,6 +7311,43 @@ on_heartbeat_timer(gpointer user_data)
     );
 
     lc_inbound_message_free(msg);
+    heartbeat_read_data_free(d);
+}
+
+/**
+ * on_heartbeat_timer:
+ * @user_data: the #LcApp instance
+ *
+ * Timer callback that fires every heartbeat interval. Dispatches
+ * the heartbeat file read to a worker thread; the completion callback
+ * constructs the prompt and routes it through the heartbeat session.
+ *
+ * Returns: %G_SOURCE_CONTINUE to keep the timer firing
+ */
+static gboolean
+on_heartbeat_timer(gpointer user_data)
+{
+    LcApp             *self = LC_APP(user_data);
+    const gchar       *workspace;
+    const gchar       *hb_filename;
+    const gchar       *hb_prompt;
+    HeartbeatReadData *d;
+    GTask             *task;
+
+    workspace   = lc_config_get_agent_workspace(self->config);
+    hb_filename = lc_config_get_heartbeat_file(self->config);
+    hb_prompt   = lc_config_get_heartbeat_prompt(self->config);
+
+    d = g_slice_new0(HeartbeatReadData);
+    d->self        = self;
+    d->hb_path     = g_build_filename(workspace, hb_filename, NULL);
+    d->hb_filename = g_strdup(hb_filename);
+    d->hb_prompt   = g_strdup(hb_prompt);
+
+    task = g_task_new(NULL, NULL, on_heartbeat_file_read_done, d);
+    g_task_set_task_data(task, d, NULL);  /* freed in callback, not here */
+    g_task_run_in_thread(task, heartbeat_read_file_thread);
+    g_object_unref(task);
 
     return G_SOURCE_CONTINUE;
 }
