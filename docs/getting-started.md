@@ -329,6 +329,25 @@ treated as JSON.
 { "username": "user@example.com", "password": "app_password" }
 ```
 
+## Programmatic Access (Optional)
+
+If you want to send messages or query the gateway from scripts, automation, or other programs, enable the REST API in your config and use the client:
+
+```yaml
+api:
+  enabled: true
+  port: 8081
+  bind_address: "127.0.0.1"
+  credentials_file: "~/.libreclaw/api-credentials.yaml"
+```
+
+Then use either:
+- **CLI binary** — `libreclaw_client send -m "Hello"`
+- **C library** — `liblc-client-1.0` GObject bindings
+- **Raw HTTP** — `curl` with bearer token auth
+
+See [REST API Documentation](api.md) and [Client Library and CLI Guide](client.md) for details.
+
 ## Next Steps
 
 - [Hatch](hatch.md) -- full reference for the workspace scaffolding wizard
@@ -339,3 +358,5 @@ treated as JSON.
 - [Plugin Development](plugins.md) -- write your own command handlers
   and message filters
 - [Architecture](architecture.md) -- understand the internals
+- [REST API](api.md) -- enable and use the HTTP API
+- [Client Library and CLI](client.md) -- programmatic access options

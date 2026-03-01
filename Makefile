@@ -170,9 +170,81 @@ $(YAML_GLIB_STATIC):
 	@mkdir -p $(YAML_GLIB_DIR)/build
 	$(MAKE) -C $(YAML_GLIB_DIR) lib-static
 
+# ============================================================
+# Client library + binary (liblc-client-1.0 + libreclaw_client)
+# ============================================================
+
+# mcp-glib bundled dependency
+MCP_GLIB_DIR    = deps/mcp-glib
+MCP_GLIB_STATIC = $(MCP_GLIB_DIR)/build/libmcp-glib-1.0.a
+MCP_GLIB_CFLAGS = -I$(MCP_GLIB_DIR)/src
+
+# Minimal client library deps (no sqlite, libetpan, libpq, yaml-glib, ai-glib)
+CLIENT_PKG_DEPS    = glib-2.0 gobject-2.0 gio-2.0 libsoup-3.0 json-glib-1.0
+CLIENT_PKG_CFLAGS := $(shell pkg-config --cflags $(CLIENT_PKG_DEPS))
+CLIENT_PKG_LIBS   := $(shell pkg-config --libs   $(CLIENT_PKG_DEPS))
+
+# Binary deps = client deps + mcp-glib deps (superset)
+CLBIN_PKG_DEPS    = glib-2.0 gobject-2.0 gio-2.0 gio-unix-2.0 libsoup-3.0 json-glib-1.0 libdex-1
+CLBIN_PKG_CFLAGS := $(shell pkg-config --cflags $(CLBIN_PKG_DEPS))
+CLBIN_PKG_LIBS   := $(shell pkg-config --libs   $(CLBIN_PKG_DEPS))
+
+CLIENT_SRCDIR  = clients/client
+CLIENT_OBJDIR  = $(OBJDIR)/client
+
+CLIENT_CFLAGS  = $(CFLAGS_BASE) $(CFLAGS_OPT) $(CFLAGS_SAN) $(CLIENT_PKG_CFLAGS) \
+                 -DG_LOG_DOMAIN=\"LcClient\" \
+                 -I$(CLIENT_SRCDIR)
+
+CLBIN_CFLAGS   = $(CFLAGS_BASE) $(CFLAGS_OPT) $(CFLAGS_SAN) $(CLBIN_PKG_CFLAGS) \
+                 $(MCP_GLIB_CFLAGS) \
+                 -DG_LOG_DOMAIN=\"libreclaw_client\" \
+                 -I$(CLIENT_SRCDIR)
+
+CLIENT_LIB_NAME   = liblc-client-1.0
+CLIENT_LIB_TARGET = $(OUTDIR)/$(CLIENT_LIB_NAME).a
+
+CLIENT_BIN_NAME   = libreclaw_client
+CLIENT_BIN_TARGET = $(OUTDIR)/$(CLIENT_BIN_NAME)
+
+CLIENT_SOURCES = \
+	$(CLIENT_SRCDIR)/lc-client-error.c \
+	$(CLIENT_SRCDIR)/lc-client.c
+
+CLIENT_OBJECTS = $(patsubst $(CLIENT_SRCDIR)/%.c,$(CLIENT_OBJDIR)/%.o,$(CLIENT_SOURCES))
+
+# Build mcp-glib (default target builds both shared + static)
+$(MCP_GLIB_STATIC):
+	@echo "Building mcp-glib..."
+	$(MAKE) -C $(MCP_GLIB_DIR)
+
+# Compile client library sources
+$(CLIENT_OBJDIR)/%.o: $(CLIENT_SRCDIR)/%.c | $(CLIENT_OBJDIR)
+	$(CC) $(CLIENT_CFLAGS) -c $< -o $@
+
+$(CLIENT_OBJDIR):
+	@mkdir -p $@
+
+# Client static library
+$(CLIENT_LIB_TARGET): $(CLIENT_OBJECTS) | $(OUTDIR)
+	@echo "Creating $(CLIENT_LIB_NAME)..."
+	$(AR) rcs $@ $(CLIENT_OBJECTS)
+
+# Client binary (links client lib + mcp-glib)
+$(CLIENT_BIN_TARGET): $(CLIENT_SRCDIR)/main.c $(CLIENT_LIB_TARGET) $(MCP_GLIB_STATIC) | $(OUTDIR)
+	@echo "Building $(CLIENT_BIN_NAME)..."
+	$(CC) $(CLBIN_CFLAGS) $< -o $@ \
+		$(CLIENT_LIB_TARGET) $(MCP_GLIB_STATIC) \
+		$(CLBIN_PKG_LIBS) $(LDFLAGS_SAN)
+
+.PHONY: client-lib client-binary client
+client-lib:    $(CLIENT_LIB_TARGET)
+client-binary: $(CLIENT_LIB_TARGET) $(MCP_GLIB_STATIC) $(CLIENT_BIN_TARGET)
+client:        client-binary
+
 # Default target
 .PHONY: all
-all: $(OUTDIR)/lc-version.h shared static binary $(PROJECT_NAME)-1.0.pc
+all: $(OUTDIR)/lc-version.h shared static binary $(PROJECT_NAME)-1.0.pc client
 
 # Generate lc-version.h from template
 $(OUTDIR)/lc-version.h: $(SRCDIR)/lc-version.h.in | $(OUTDIR)

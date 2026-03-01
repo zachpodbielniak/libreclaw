@@ -1502,10 +1502,10 @@ handle_broadcast(LcApiServer *self, SoupServerMessage *msg)
 /* ------------------------------------------------------------------ */
 
 typedef struct {
-    LcApiServer       *self;       /* borrowed */
-    SoupServerMessage  *msg;       /* borrowed, paused */
-    gchar              *reply_channel;  /* owned, nullable */
-    gchar              *reply_room;     /* owned, nullable */
+    LcApiServer       *self;           /* borrowed */
+    SoupServerMessage  *msg;           /* borrowed, paused; NULL in fire-and-forget mode */
+    gchar              *reply_channel; /* owned, nullable */
+    gchar              *reply_room;    /* owned, nullable */
 } InjectFinishData;
 
 static void
@@ -1540,8 +1540,8 @@ on_inject_finished(GObject      *source,
             }
         }
 
-        /* Return the AI response in the HTTP response */
-        {
+        /* Return the AI response in the HTTP response (sync mode only) */
+        if (ifd->msg != NULL) {
             JsonBuilder *b;
             JsonNode    *root;
             g_autofree gchar *json_str = NULL;
@@ -1564,12 +1564,13 @@ on_inject_finished(GObject      *source,
         }
 
         lc_outbound_message_free(response);
-    } else {
+    } else if (ifd->msg != NULL) {
         send_json_error(ifd->msg, 500,
             error ? error->message : "AI processing failed");
     }
 
-    soup_server_message_unpause(ifd->msg);
+    if (ifd->msg != NULL)
+        soup_server_message_unpause(ifd->msg);
 
     g_free(ifd->reply_channel);
     g_free(ifd->reply_room);
@@ -1656,20 +1657,28 @@ handle_inject(LcApiServer *self, SoupServerMessage *msg,
         channel_id, effective_sender, effective_sender,
         room_id, NULL, body, g_get_real_time() / G_USEC_PER_SEC);
 
-    /* Pause the HTTP response — we'll resume in the callback */
-    soup_server_message_pause(msg);
-
     ifd = g_slice_new0(InjectFinishData);
     ifd->self = self;
-    ifd->msg  = msg;
 
-    /* Resolve reply routing */
     if (reply_alias_name != NULL) {
+        /* Fire-and-forget mode: resolve alias, return 202 immediately,
+         * and let AI work finish in the background. */
         const LcApiAlias *ra = resolve_alias(self, reply_alias_name);
-        if (ra != NULL) {
-            ifd->reply_channel = g_strdup(lc_api_alias_get_channel(ra));
-            ifd->reply_room    = g_strdup(lc_api_alias_get_room(ra));
+        if (ra == NULL) {
+            lc_inbound_message_free(imsg);
+            g_slice_free(InjectFinishData, ifd);
+            send_json_error(msg, 404, "reply_alias not found");
+            return;
         }
+        ifd->reply_channel = g_strdup(lc_api_alias_get_channel(ra));
+        ifd->reply_room    = g_strdup(lc_api_alias_get_room(ra));
+        ifd->msg           = NULL; /* do not touch HTTP msg in callback */
+
+        send_json_response(msg, 202, "{\"status\":\"accepted\"}");
+    } else {
+        /* Synchronous mode: pause HTTP response, return AI reply inline. */
+        ifd->msg = msg;
+        soup_server_message_pause(msg);
     }
 
     lc_session_process_message_async(

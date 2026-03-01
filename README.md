@@ -17,6 +17,9 @@ model based on prompt complexity.
   option with types, defaults, and examples
 - [Channel Setup](docs/channels.md) -- Matrix and local CLI channel
   configuration
+- [REST API](docs/api.md) -- HTTP API for programmatic access
+- [Client Library and CLI](docs/client.md) -- standalone C library and
+  CLI binary (`libreclaw_client`) for convenient API access
 - [Plugin Development](docs/plugins.md) -- write command handlers,
   message filters, and channel backends
 - [Commands](docs/commands.md) -- built-in and config-defined bot
@@ -50,6 +53,30 @@ mkdir -p ~/.libreclaw
 ```
 
 See [Getting Started](docs/getting-started.md) for the full walkthrough.
+
+## REST API and CLI Client
+
+LibreClaw includes a REST API (enabled via config) for programmatic access to send messages, inject AI prompts, manage sessions, and more. The `libreclaw_client` binary provides a convenient CLI wrapper around the REST API with support for both synchronous calls and fire-and-forget operations.
+
+See [REST API Documentation](docs/api.md) and [Client CLI Guide](docs/client.md) for full details.
+
+Example:
+```bash
+# Create a config file for the client
+mkdir -p ~/.libreclaw
+cat > ~/.libreclaw/client.yaml << EOF
+url: http://localhost:8081
+key: mysecretkey
+alias: dm
+reply_alias: dm
+EOF
+
+# Use the client
+./build/release/libreclaw_client status
+./build/release/libreclaw_client send -m "Hello!"
+./build/release/libreclaw_client inject -m "What time is it?" --reply-alias dm
+libreclaw_client mcp  # Start MCP stdio server for AI assistants
+```
 
 ## Subcommands
 
@@ -233,7 +260,9 @@ libreclaw/
 │   ├── audit/                       # Audit log (SQLite)
 │   ├── interfaces/                  # LcMessageFilter, LcCommandHandler, LcHealthMonitor
 │   └── plugin/                      # LcPlugin, LcPluginManager
-├── clients/cli/                     # CLI entry point, hatch, audit subcommands
+├── clients/
+│   ├── cli/                         # Main daemon CLI entry point, hatch, audit
+│   └── client/                      # Client library (liblc-client-1.0) and libreclaw_client binary
 ├── plugins/example/                 # Example !ping plugin
 ├── tests/                           # GTest unit tests (24 suites)
 ├── deps/                            # ai-glib, yaml-glib (submodules)

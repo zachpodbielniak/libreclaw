@@ -7,7 +7,13 @@ monitoring dashboards, automation scripts, and custom tooling.
 The API server runs on its own port, authenticates via bearer tokens, and
 enforces scoped permissions per key.
 
-## Quick Start
+## Quick Start (REST API)
+
+For programmatic access to the REST API from any language, use the raw HTTP endpoints below.
+
+For a more convenient C client library and CLI wrapper, see the [Client Library and CLI Guide](client.md).
+
+### Quick Start (Raw HTTP)
 
 1. Enable the API in your config:
 
@@ -511,3 +517,20 @@ All authenticated requests are logged to the audit trail with:
 - HTTP method
 - Response status
 - Request ID (if provided)
+
+## CLI Client Wrapper
+
+For convenience, LibreClaw includes a standalone `libreclaw_client` command-line binary that wraps the REST API. This eliminates the need to manually construct HTTP requests or parse JSON.
+
+See the [Client Library and CLI Guide](client.md) for full documentation of:
+- **CLI binary** — all subcommands with examples
+- **Configuration file** — `~/.libreclaw/client.yaml` for defaults
+- **C library** — `liblc-client-1.0` GObject bindings for programmatic access
+- **Async/streaming** — handling fire-and-forget operations and server-sent events
+
+Quick example:
+```bash
+libreclaw_client send -m "Hello from the CLI"
+libreclaw_client inject -m "What time is it?" --reply-alias dm
+libreclaw_client status
+```
