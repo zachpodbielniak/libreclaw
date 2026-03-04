@@ -80,13 +80,17 @@ lc_route_decision_get_scoring_result(const LcRouteDecision *d);
 /**
  * lc_route_decision_format_debug:
  * @d: an #LcRouteDecision
+ * @actual_usage: (nullable): actual token usage from the API response
  *
  * Returns a human-readable debug footer string for appending to
- * responses when debug_output is enabled.
+ * responses when debug_output is enabled.  When @actual_usage is
+ * provided, the footer includes actual cost computed from real token
+ * counts alongside the pre-routing estimate.
  *
  * Returns: (transfer full): debug string. Free with g_free().
  */
-gchar * lc_route_decision_format_debug(const LcRouteDecision *d);
+gchar * lc_route_decision_format_debug(const LcRouteDecision *d,
+                                       const AiUsage         *actual_usage);
 
 G_DEFINE_AUTOPTR_CLEANUP_FUNC(LcRouteDecision, lc_route_decision_free)
 

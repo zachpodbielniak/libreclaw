@@ -973,9 +973,14 @@ process_message_thread_func(
         self->last_route != NULL)
     {
         g_autofree gchar *debug_footer = NULL;
+        AiUsage *actual_usage = NULL;
         gchar *augmented;
 
-        debug_footer = lc_route_decision_format_debug(self->last_route);
+        if (response != NULL)
+            actual_usage = ai_response_get_usage(response);
+
+        debug_footer = lc_route_decision_format_debug(self->last_route,
+                                                       actual_usage);
         augmented = g_strdup_printf("%s%s", response_text, debug_footer);
         g_free(response_text);
         response_text = augmented;

@@ -86,51 +86,6 @@ lc_route_decision_get_scoring_result(const LcRouteDecision *d)
     return d->scoring;
 }
 
-gchar *
-lc_route_decision_format_debug(const LcRouteDecision *d)
-{
-    g_autofree gchar *scoring_debug = NULL;
-    GString *s;
-
-    g_return_val_if_fail(d != NULL, g_strdup(""));
-
-    scoring_debug = ai_scoring_result_format_debug(d->scoring);
-
-    s = g_string_new("\n\n---\nRouted: ");
-    g_string_append_printf(s,
-        "profile=%s provider=%s\n",
-        lc_routing_profile_to_string(d->profile),
-        d->provider_name);
-    g_string_append(s, scoring_debug);
-
-    /* Cost savings line */
-    if (d->default_model != NULL) {
-        guint tokens = ai_scoring_result_get_estimated_tokens(d->scoring);
-
-        if (d->cost_default_usd > 0.0 &&
-            g_ascii_strcasecmp(d->provider_name, d->default_model) != 0)
-        {
-            gdouble savings_pct =
-                (d->cost_default_usd - d->cost_selected_usd) /
-                d->cost_default_usd * 100.0;
-            g_string_append_printf(s,
-                "\nCost: ~$%.5f vs $%.5f %s (~%.0f%% savings, ~%u tokens)",
-                d->cost_selected_usd,
-                d->cost_default_usd,
-                d->default_model,
-                savings_pct,
-                tokens);
-        } else {
-            g_string_append_printf(s,
-                "\nCost: ~$%.5f (~%u tokens)",
-                d->cost_selected_usd,
-                tokens);
-        }
-    }
-
-    return g_string_free(s, FALSE);
-}
-
 /* ================================================================== */
 /* Pricing table                                                       */
 /* ================================================================== */
@@ -146,6 +101,26 @@ static const ModelPrice MODEL_PRICES[] = {
     { "sonnet",  3.00, 15.00 },
     { "opus",   15.00, 75.00 },
 };
+
+/* Compute actual cost in USD for @model_name given real token counts.
+ * Returns 0.0 for unknown models. */
+static gdouble
+actual_cost_usd(const gchar *model_name, guint input_tokens, guint output_tokens)
+{
+    gsize i;
+
+    if (model_name == NULL)
+        return 0.0;
+
+    for (i = 0; i < G_N_ELEMENTS(MODEL_PRICES); i++) {
+        if (g_ascii_strcasecmp(model_name, MODEL_PRICES[i].name) == 0) {
+            return (input_tokens  / 1e6) * MODEL_PRICES[i].in_per_m
+                 + (output_tokens / 1e6) * MODEL_PRICES[i].out_per_m;
+        }
+    }
+
+    return 0.0;
+}
 
 /* Estimate cost in USD for @model_name given @input_tokens.
  * Output tokens are approximated as 1.5× input tokens.
@@ -169,6 +144,83 @@ model_cost_usd(const gchar *model_name, guint input_tokens)
     }
 
     return 0.0;  /* unknown model — no price data */
+}
+
+/* ================================================================== */
+/* Debug formatting                                                    */
+/* ================================================================== */
+
+gchar *
+lc_route_decision_format_debug(const LcRouteDecision *d,
+                                const AiUsage         *actual_usage)
+{
+    g_autofree gchar *scoring_debug = NULL;
+    GString *s;
+
+    g_return_val_if_fail(d != NULL, g_strdup(""));
+
+    scoring_debug = ai_scoring_result_format_debug(d->scoring);
+
+    s = g_string_new("\n\n---\nRouted: ");
+    g_string_append_printf(s,
+        "profile=%s provider=%s\n",
+        lc_routing_profile_to_string(d->profile),
+        d->provider_name);
+    g_string_append(s, scoring_debug);
+
+    /*
+     * Show actual cost from the API response when available.
+     * This uses real token counts and is accurate for providers
+     * like claude-code where the session context is large.
+     * Falls back to the pre-routing estimate when no usage data.
+     */
+    if (actual_usage != NULL && d->default_model != NULL) {
+        guint in_tok  = (guint)ai_usage_get_input_tokens(actual_usage);
+        guint out_tok = (guint)ai_usage_get_output_tokens(actual_usage);
+        gdouble actual_cost  = actual_cost_usd(d->provider_name, in_tok, out_tok);
+        gdouble default_cost = actual_cost_usd(d->default_model, in_tok, out_tok);
+
+        if (default_cost > 0.0 &&
+            g_ascii_strcasecmp(d->provider_name, d->default_model) != 0)
+        {
+            gdouble savings_pct =
+                (default_cost - actual_cost) / default_cost * 100.0;
+            g_string_append_printf(s,
+                "\nCost: $%.5f vs $%.5f %s (%.0f%% savings, %u in + %u out tokens)",
+                actual_cost, default_cost,
+                d->default_model, savings_pct,
+                in_tok, out_tok);
+        } else {
+            g_string_append_printf(s,
+                "\nCost: $%.5f (%u in + %u out tokens)",
+                actual_cost, in_tok, out_tok);
+        }
+    } else if (d->default_model != NULL) {
+        /* Fallback: pre-routing estimate (no actual usage available) */
+        guint tokens = ai_scoring_result_get_estimated_tokens(d->scoring);
+
+        if (d->cost_default_usd > 0.0 &&
+            g_ascii_strcasecmp(d->provider_name, d->default_model) != 0)
+        {
+            gdouble savings_pct =
+                (d->cost_default_usd - d->cost_selected_usd) /
+                d->cost_default_usd * 100.0;
+            g_string_append_printf(s,
+                "\nCost: ~$%.5f vs $%.5f %s (~%.0f%% savings, ~%u tokens est.)",
+                d->cost_selected_usd,
+                d->cost_default_usd,
+                d->default_model,
+                savings_pct,
+                tokens);
+        } else {
+            g_string_append_printf(s,
+                "\nCost: ~$%.5f (~%u tokens est.)",
+                d->cost_selected_usd,
+                tokens);
+        }
+    }
+
+    return g_string_free(s, FALSE);
 }
 
 /* ================================================================== */
