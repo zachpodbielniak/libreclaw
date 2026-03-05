@@ -86,6 +86,10 @@ struct _LcConfig {
     LcRoutingConfig *routing_config;
     gboolean         routing_parsed;
 
+    /* guardian config cache */
+    LcGuardianConfig *guardian_config;
+    gboolean          guardian_parsed;
+
     /* audio config caches */
     LcAudioConfig   *audio_config;          /* global defaults */
     gboolean         audio_config_parsed;
@@ -198,6 +202,7 @@ lc_config_dispose(GObject *object)
     g_clear_pointer(&self->room_configs, g_ptr_array_unref);
     g_clear_pointer(&self->webhook_endpoints, g_ptr_array_unref);
     g_clear_pointer(&self->routing_config, lc_routing_config_free);
+    g_clear_pointer(&self->guardian_config, lc_guardian_config_free);
     g_clear_pointer(&self->audio_config, lc_audio_config_free);
     g_clear_pointer(&self->channel_audio_configs, g_hash_table_unref);
     g_clear_pointer(&self->startup_notify, g_ptr_array_unref);
@@ -358,6 +363,8 @@ lc_config_load_from_path(
     self->ai_providers_parsed = FALSE;
     g_clear_pointer(&self->routing_config, lc_routing_config_free);
     self->routing_parsed = FALSE;
+    g_clear_pointer(&self->guardian_config, lc_guardian_config_free);
+    self->guardian_parsed = FALSE;
     g_clear_pointer(&self->audio_config, lc_audio_config_free);
     self->audio_config_parsed = FALSE;
     g_clear_pointer(&self->channel_audio_configs, g_hash_table_unref);
@@ -2890,6 +2897,189 @@ lc_config_get_routing_config(LcConfig *self)
 
     self->routing_config = rc;
     return self->routing_config;
+}
+
+/* ---- Guardian configuration ---- */
+
+static void
+guardian_room_override_cb(YamlMapping *mapping,
+                          const gchar *member_name,
+                          YamlNode    *member_node,
+                          gpointer     user_data)
+{
+    LcGuardianConfig *gc = (LcGuardianConfig *)user_data;
+    YamlMapping      *room_map;
+    const gchar      *ge_str;
+
+    (void)mapping;
+
+    if (member_name == NULL ||
+        yaml_node_get_node_type(member_node) != YAML_NODE_MAPPING)
+        return;
+
+    room_map = yaml_node_get_mapping(member_node);
+    ge_str   = yaml_mapping_get_string_member(room_map, "guardian_enabled");
+
+    if (ge_str != NULL)
+        lc_guardian_config_set_room_override(
+            gc, member_name, parse_bool_string(ge_str));
+}
+
+static LcGuardianVerdict
+guardian_severity_from_string(const gchar *str)
+{
+    if (str == NULL)
+        return LC_GUARDIAN_VERDICT_WARN;
+    if (g_ascii_strcasecmp(str, "block") == 0)
+        return LC_GUARDIAN_VERDICT_BLOCK;
+    if (g_ascii_strcasecmp(str, "warn") == 0)
+        return LC_GUARDIAN_VERDICT_WARN;
+    return LC_GUARDIAN_VERDICT_WARN;
+}
+
+const LcGuardianConfig *
+lc_config_get_guardian_config(LcConfig *self)
+{
+    YamlMapping      *guardian;
+    YamlMapping      *model_sec;
+    YamlSequence     *constraints_seq;
+    YamlSequence     *whitelist_seq;
+    YamlMapping      *rooms_sec;
+    LcGuardianConfig *gc;
+
+    g_return_val_if_fail(LC_IS_CONFIG(self), NULL);
+
+    if (self->guardian_parsed)
+        return self->guardian_config;
+    self->guardian_parsed = TRUE;
+
+    if (self->root == NULL)
+        return NULL;
+
+    guardian = yaml_mapping_get_mapping_member(self->root, "guardian");
+    if (guardian == NULL)
+        return NULL;
+
+    gc = lc_guardian_config_new();
+
+    /* enabled (default false) */
+    lc_guardian_config_set_enabled(
+        gc, parse_bool_string(
+            yaml_mapping_get_string_member(guardian, "enabled")));
+
+    /* constraints sequence */
+    constraints_seq = yaml_mapping_get_sequence_member(guardian, "constraints");
+    if (constraints_seq != NULL) {
+        guint len;
+        guint ci;
+
+        len = yaml_sequence_get_length(constraints_seq);
+        for (ci = 0; ci < len; ci++) {
+            YamlMapping  *cm;
+            const gchar  *name;
+            const gchar  *pattern;
+            const gchar  *severity_str;
+            const gchar  *priority_str;
+            const gchar  *desc;
+            GError       *err = NULL;
+            LcGuardianConstraint *c;
+
+            cm = yaml_sequence_get_mapping_element(constraints_seq, ci);
+            if (cm == NULL)
+                continue;
+
+            name         = yaml_mapping_get_string_member(cm, "name");
+            pattern      = yaml_mapping_get_string_member(cm, "pattern");
+            severity_str = yaml_mapping_get_string_member(cm, "severity");
+            priority_str = yaml_mapping_get_string_member(cm, "priority");
+            desc         = yaml_mapping_get_string_member(cm, "description");
+
+            if (name == NULL || pattern == NULL)
+                continue;
+
+            c = lc_guardian_constraint_new(
+                name, pattern,
+                guardian_severity_from_string(severity_str),
+                priority_str != NULL ? (gint)g_ascii_strtoll(priority_str, NULL, 10) : 100,
+                desc != NULL ? desc : name,
+                &err);
+
+            if (c != NULL) {
+                GPtrArray *arr;
+                arr = lc_guardian_config_get_constraints(gc);
+                g_ptr_array_add(arr, c);
+            } else {
+                g_warning("Guardian: failed to compile constraint '%s': %s",
+                          name, err ? err->message : "unknown");
+                g_clear_error(&err);
+            }
+        }
+    }
+
+    /* model sub-section */
+    model_sec = yaml_mapping_get_mapping_member(guardian, "model");
+    if (model_sec != NULL) {
+        const gchar *provider_str;
+        const gchar *model_name;
+        const gchar *sys_prompt;
+        const gchar *timeout_str;
+
+        lc_guardian_config_set_model_enabled(
+            gc, parse_bool_string(
+                yaml_mapping_get_string_member(model_sec, "enabled")));
+
+        provider_str = yaml_mapping_get_string_member(model_sec, "provider");
+        if (provider_str != NULL)
+            lc_guardian_config_set_model_provider(
+                gc, ai_provider_type_from_string(provider_str));
+
+        model_name = yaml_mapping_get_string_member(model_sec, "model");
+        if (model_name != NULL)
+            lc_guardian_config_set_model_name(gc, model_name);
+
+        sys_prompt = yaml_mapping_get_string_member(model_sec, "system_prompt");
+        if (sys_prompt != NULL)
+            lc_guardian_config_set_system_prompt(gc, sys_prompt);
+
+        timeout_str = yaml_mapping_get_string_member(model_sec, "timeout");
+        if (timeout_str != NULL)
+            lc_guardian_config_set_timeout(
+                gc, (guint)g_ascii_strtoull(timeout_str, NULL, 10));
+    }
+
+    /* override_whitelist */
+    whitelist_seq = yaml_mapping_get_sequence_member(guardian, "override_whitelist");
+    if (whitelist_seq != NULL) {
+        guint   wlen;
+        guint   wi;
+        GPtrArray *wl;
+
+        wlen = yaml_sequence_get_length(whitelist_seq);
+        wl   = g_ptr_array_new();
+
+        for (wi = 0; wi < wlen; wi++) {
+            const gchar *uid;
+
+            uid = yaml_sequence_get_string_element(whitelist_seq, wi);
+            if (uid != NULL)
+                g_ptr_array_add(wl, g_strdup(uid));
+        }
+
+        g_ptr_array_add(wl, NULL);  /* NULL-terminate */
+        lc_guardian_config_set_override_whitelist(
+            gc, (GStrv)wl->pdata);
+        g_ptr_array_unref(wl);
+    }
+
+    /* per-room overrides */
+    rooms_sec = yaml_mapping_get_mapping_member(guardian, "rooms");
+    if (rooms_sec != NULL) {
+        yaml_mapping_foreach_member(rooms_sec,
+            guardian_room_override_cb, gc);
+    }
+
+    self->guardian_config = gc;
+    return self->guardian_config;
 }
 
 /* ---- Per-room configuration ---- */

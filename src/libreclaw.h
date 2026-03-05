@@ -41,6 +41,14 @@
 #include "routing/lc-routing-config.h"
 #include "routing/lc-smart-router.h"
 
+#include "guardian/lc-guardian-result.h"
+#include "guardian/lc-guardian-constraint.h"
+#include "guardian/lc-guardian.h"
+#include "guardian/lc-guardian-config.h"
+#include "guardian/lc-constraint-guardian.h"
+#include "guardian/lc-model-guardian.h"
+#include "guardian/lc-guardian-manager.h"
+
 #include "session/lc-session-key.h"
 #include "session/lc-session.h"
 #include "session/lc-session-manager.h"

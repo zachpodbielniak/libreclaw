@@ -93,4 +93,10 @@ typedef struct _LcApiKey LcApiKey;
 typedef struct _LcApiAlias LcApiAlias;
 typedef struct _LcApiServer LcApiServer;
 
+/* Guardian types */
+typedef struct _LcGuardianResult LcGuardianResult;
+typedef struct _LcGuardianConstraint LcGuardianConstraint;
+typedef struct _LcGuardianConfig LcGuardianConfig;
+typedef struct _LcGuardianManager LcGuardianManager;
+
 G_END_DECLS

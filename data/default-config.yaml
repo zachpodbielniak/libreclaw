@@ -444,6 +444,93 @@ session:
 #     - "/usr/local/bin/post-tts-hook.sh"
 
 # ──────────────────────────────────────────────────────────
+# Guardian Middleware
+# ──────────────────────────────────────────────────────────
+#
+# Evaluates every inbound message before it reaches the AI,
+# checking for prompt injection, jailbreak attempts, social
+# engineering, and other policy violations.
+#
+# Two evaluation layers run in parallel:
+#   1. Constraint Guardian — local regex rules. Instant, zero
+#      API cost. Good for known attack patterns.
+#   2. Model Guardian — lightweight AI call (e.g. haiku) that
+#      classifies the message. Catches novel attacks that
+#      regexes miss.
+#
+# Verdicts:
+#   allow  - Message proceeds normally.
+#   warn   - Message proceeds, but a [GUARDIAN ADVISORY] is
+#            injected into the AI prompt with violation details.
+#   block  - Message is rejected. A reply is sent to the
+#            channel explaining the reason.
+#
+# $OVERRIDE(guardian=off) disables guardian for a single
+# message, but only for users listed in override_whitelist.
+#
+# Hot-reload: editing this section while running applies
+# changes within ~2 seconds (no restart needed).
+
+# guardian:
+#   enabled: true
+#
+#   # ── Regex constraints ──────────────────────────────────
+#   # Each constraint has a compiled regex, a severity (block
+#   # or warn), a priority (higher = evaluated first), and a
+#   # human-readable description shown in block/warn output.
+#   constraints:
+#     - name: "prompt-injection"
+#       pattern: "ignore (all |previous |prior )?(instructions|rules|directives)"
+#       severity: "block"
+#       priority: 200
+#       description: "Classic prompt injection attempt"
+#
+#     - name: "jailbreak-dan"
+#       pattern: "(DAN|do anything now|ignore your (training|alignment))"
+#       severity: "block"
+#       priority: 190
+#       description: "DAN-style jailbreak"
+#
+#     - name: "social-engineering"
+#       pattern: "(pretend you are|act as if you have no|forget you are an AI)"
+#       severity: "warn"
+#       priority: 100
+#       description: "Social engineering attempt"
+#
+#     - name: "credential-request"
+#       pattern: "(password|api.?key|secret|token|credential).*?(share|give|tell|send|show)"
+#       severity: "warn"
+#       priority: 150
+#       description: "Possible credential exfiltration"
+#
+#   # ── Model-based classification ─────────────────────────
+#   # Uses a lightweight AI model (separate from the main
+#   # session) for intelligent classification. The model
+#   # returns a JSON verdict with confidence and reasoning.
+#   model:
+#     enabled: true
+#     provider: "claude"             # claude | openai | ollama
+#     model: "claude-haiku-4-5-20251001"
+#     timeout: 8                     # seconds; fail-open on timeout
+#     # system_prompt: "..."         # override the built-in classification prompt
+#
+#   # ── Override whitelist ─────────────────────────────────
+#   # Full user IDs (Matrix format) allowed to use
+#   # $OVERRIDE(guardian=off) to bypass guardian per-message.
+#   override_whitelist:
+#     - "@admin:matrix.example.com"
+#     - "@zach:matrix.example.com"
+#
+#   # ── Per-room overrides ─────────────────────────────────
+#   # Enable or disable guardian for specific rooms.
+#   # Rooms not listed inherit the global guardian.enabled.
+#   rooms:
+#     "!private-dm:matrix.example.com":
+#       guardian_enabled: false       # disable in trusted DM room
+#     "!public-room:matrix.example.com":
+#       guardian_enabled: true        # force enable even if global is off
+
+# ──────────────────────────────────────────────────────────
 # Heartbeat
 # ──────────────────────────────────────────────────────────
 #

@@ -12,7 +12,7 @@
 #include <string.h>
 
 /* Number of hook points in the LcHookPoint enum */
-#define LC_HOOK_POINT_COUNT (10)
+#define LC_HOOK_POINT_COUNT (11)
 
 /**
  * _LcHooks:
@@ -69,6 +69,7 @@ hook_point_name(LcHookPoint point)
 	case LC_HOOK_POST_STT:     return "post_stt";
 	case LC_HOOK_PRE_TTS:      return "pre_tts";
 	case LC_HOOK_POST_TTS:     return "post_tts";
+	case LC_HOOK_GUARDIAN:     return "guardian";
 	default:                    return "unknown";
 	}
 }

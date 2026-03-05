@@ -48,6 +48,8 @@ GType lc_hooks_get_type(void) G_GNUC_CONST;
  * @LC_HOOK_POST_TTS: runs after TTS synthesis.
  *   Extra env: LC_HOOK_AUDIO_PATH (temp file of synthesized audio).
  *   stdout is ignored.
+ * @LC_HOOK_GUARDIAN: runs when the guardian middleware evaluates a message.
+ *   LC_HOOK_BODY contains the message text. stdout is ignored.
  *
  * Identifies the lifecycle point at which a hook fires.
  */
@@ -61,7 +63,8 @@ typedef enum {
 	LC_HOOK_PRE_STT,
 	LC_HOOK_POST_STT,
 	LC_HOOK_PRE_TTS,
-	LC_HOOK_POST_TTS
+	LC_HOOK_POST_TTS,
+	LC_HOOK_GUARDIAN
 } LcHookPoint;
 
 /**

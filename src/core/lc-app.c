@@ -89,6 +89,7 @@ typedef struct {
     gchar            *prompt_override_model; /* owned */
     gchar            *tts_override;          /* owned */
     gchar            *voice_override;        /* owned */
+    gboolean          guardian_override;     /* $OVERRIDE(guardian=off) */
 } SttCtx;
 
 /*
@@ -229,6 +230,7 @@ struct _LcApp {
     GMainLoop        *main_loop;
     GFileMonitor     *config_monitor;
     gint64            config_reload_time;  /* monotonic usec of last reload */
+    LcGuardianManager *guardian_manager;   /* nullable: guardian middleware */
 
     guint             heartbeat_timer_id;
     gint64            start_time;
@@ -913,6 +915,7 @@ lc_app_dispose(GObject *object)
     g_clear_object(&self->audit_log);
     g_clear_object(&self->skill_manager);
     g_clear_object(&self->audio_manager);
+    g_clear_object(&self->guardian_manager);
 
     if (self->database != NULL) {
         lc_database_close(self->database);
@@ -1399,6 +1402,25 @@ apply_config_reload(LcApp *self)
                       ? lc_routing_profile_to_string(
                           lc_routing_config_get_default_profile(rc))
                       : "n/a");
+    }
+
+    /* ---- Guardian ---- */
+    {
+        const LcGuardianConfig *gc;
+
+        gc = lc_config_get_guardian_config(self->config);
+        if (gc != NULL && lc_guardian_config_get_enabled(gc)) {
+            if (self->guardian_manager != NULL) {
+                lc_guardian_manager_reload(self->guardian_manager, gc);
+                g_warning("  Reloaded: guardian (constraints + model prompt)");
+            } else {
+                self->guardian_manager = lc_guardian_manager_new(gc);
+                g_warning("  Reloaded: guardian (newly enabled)");
+            }
+        } else {
+            g_clear_object(&self->guardian_manager);
+            g_warning("  Reloaded: guardian (disabled)");
+        }
     }
 
     /* ---- Matrix channel: room list, mention filter, exempt rooms ---- */
@@ -2476,6 +2498,19 @@ lc_app_run(LcApp *self)
                 self->audit_log,
                 LC_AUDIT_HOOK(
                     g_ptr_array_index(ah_plugins, ahi)));
+        }
+    }
+
+    /* ---- 7c. Set up guardian manager from config ---- */
+    {
+        const LcGuardianConfig *gc;
+
+        gc = lc_config_get_guardian_config(self->config);
+        if (gc != NULL && lc_guardian_config_get_enabled(gc)) {
+            self->guardian_manager = lc_guardian_manager_new(gc);
+            g_info("Guardian: manager initialized");
+        } else {
+            g_info("Guardian: disabled or not configured");
         }
     }
 
@@ -3804,6 +3839,291 @@ stt_ctx_free(SttCtx *ctx)
 }
 
 /*
+ * GuardianDispatchCtx:
+ *
+ * Carries state across the async guardian evaluation boundary so
+ * the AI session dispatch can resume once the guardian verdict is
+ * available.
+ */
+typedef struct {
+	GWeakRef          app;
+	LcChannel        *channel;       /* owned ref */
+	LcInboundMessage *filtered_msg;  /* owned */
+	LcSession        *session;       /* owned ref */
+	gchar            *session_key;   /* owned */
+	gchar            *tts_override;  /* owned */
+	gchar            *voice_override;/* owned */
+} GuardianDispatchCtx;
+
+static GuardianDispatchCtx *
+guardian_dispatch_ctx_new(
+    LcApp                  *app,
+    LcChannel              *channel,
+    LcInboundMessage       *filtered_msg,
+    LcSession              *session,
+    const gchar            *session_key,
+    const gchar            *tts_override,
+    const gchar            *voice_override
+){
+	GuardianDispatchCtx *ctx;
+
+	ctx = g_slice_new0(GuardianDispatchCtx);
+	g_weak_ref_init(&ctx->app, app);
+	ctx->channel       = g_object_ref(channel);
+	ctx->filtered_msg  = lc_inbound_message_copy(filtered_msg);
+	ctx->session       = g_object_ref(session);
+	ctx->session_key   = g_strdup(session_key);
+	ctx->tts_override  = g_strdup(tts_override);
+	ctx->voice_override = g_strdup(voice_override);
+
+	return ctx;
+}
+
+static void
+guardian_dispatch_ctx_free(GuardianDispatchCtx *ctx)
+{
+	if (ctx == NULL)
+		return;
+
+	g_weak_ref_clear(&ctx->app);
+	g_object_unref(ctx->channel);
+	lc_inbound_message_free(ctx->filtered_msg);
+	g_object_unref(ctx->session);
+	g_free(ctx->session_key);
+	g_free(ctx->tts_override);
+	g_free(ctx->voice_override);
+	g_slice_free(GuardianDispatchCtx, ctx);
+}
+
+/*
+ * dispatch_to_ai_session:
+ *
+ * Common path that sets up message tracking, typing indicators,
+ * progress timers, and fires lc_session_process_message_async.
+ * Optionally prepends @guardian_context to the message body (WARN).
+ */
+static void
+dispatch_to_ai_session(
+    LcApp              *self,
+    LcChannel          *channel,
+    LcInboundMessage   *filtered_msg,
+    LcSession          *session,
+    const gchar        *session_key,
+    const gchar        *tts_override,
+    const gchar        *voice_override,
+    const gchar        *guardian_context
+){
+	MessageHandlerData *data;
+	LcInboundMessage   *final_msg;
+
+	/* If guardian produced advisory context, inject it into the message */
+	if (guardian_context != NULL) {
+		gchar *new_body;
+
+		new_body = g_strdup_printf(
+		    "%s\n\n%s", guardian_context,
+		    lc_inbound_message_get_body(filtered_msg));
+
+		final_msg = lc_inbound_message_new(
+		    lc_inbound_message_get_channel_id(filtered_msg),
+		    lc_inbound_message_get_sender_id(filtered_msg),
+		    lc_inbound_message_get_sender_name(filtered_msg),
+		    lc_inbound_message_get_room_id(filtered_msg),
+		    lc_inbound_message_get_thread_id(filtered_msg),
+		    new_body,
+		    lc_inbound_message_get_timestamp(filtered_msg)
+		);
+		g_free(new_body);
+
+		/* Copy attachments */
+		{
+			GPtrArray *atts;
+			guint      ai;
+
+			atts = lc_inbound_message_get_attachments(filtered_msg);
+			if (atts != NULL) {
+				for (ai = 0; ai < atts->len; ai++) {
+					lc_inbound_message_add_attachment(
+					    final_msg,
+					    lc_attachment_copy(
+					        (LcAttachment *)g_ptr_array_index(
+					            atts, ai)));
+				}
+			}
+		}
+	} else {
+		final_msg = lc_inbound_message_copy(filtered_msg);
+	}
+
+	/* Build context for the async finish callback */
+	data = message_handler_data_new(self, final_msg,
+	                                lc_channel_get_id(channel));
+	data->tts_override   = g_strdup(tts_override);
+	data->voice_override = g_strdup(voice_override);
+
+	/* Track in-flight message if channel has tracking enabled */
+	{
+		const gchar *ch_id;
+
+		ch_id = lc_inbound_message_get_channel_id(final_msg);
+		if (lc_config_get_channel_boolean(self->config, ch_id,
+		                                   "track_messages", FALSE))
+		{
+			const gchar *msg_id;
+
+			msg_id = lc_message_tracker_add(
+			    self->message_tracker,
+			    session_key,
+			    lc_session_get_ai_session_id(session),
+			    ch_id,
+			    lc_inbound_message_get_room_id(final_msg),
+			    lc_inbound_message_get_sender_id(final_msg),
+			    lc_inbound_message_get_body(final_msg));
+
+			if (msg_id != NULL)
+				data->tracked_message_id = g_strdup(msg_id);
+		}
+	}
+
+	/* Show typing indicator while the AI processes the message */
+	start_typing_indicator(channel, data);
+
+	/* Start "still working" progress timer (respects per-room config) */
+	start_progress_timer(self, data);
+
+	/* Create a per-session cancellable so !stop / !kill can abort */
+	{
+		GCancellable *cancellable;
+
+		cancellable = g_cancellable_new();
+		g_hash_table_replace(self->session_cancellables,
+		                     g_strdup(session_key),
+		                     cancellable);
+
+		lc_session_process_message_async(session, final_msg, cancellable,
+		                                 on_process_message_finish, data);
+	}
+
+	lc_inbound_message_free(final_msg);
+}
+
+/*
+ * on_guardian_evaluate_done:
+ *
+ * Async callback from guardian manager. Checks the verdict and either
+ * blocks the message (sending a reply), injects advisory context (WARN),
+ * or allows the message through to the AI session.
+ */
+static void
+on_guardian_evaluate_done(
+    GObject      *source,
+    GAsyncResult *result,
+    gpointer      user_data
+){
+	GuardianDispatchCtx *ctx = (GuardianDispatchCtx *)user_data;
+	LcGuardianManager   *manager = LC_GUARDIAN_MANAGER(source);
+	g_autoptr(LcApp)     app     = NULL;
+	LcGuardianResult    *gresult;
+	GError              *error   = NULL;
+
+	app = (LcApp *)g_weak_ref_get(&ctx->app);
+	if (app == NULL) {
+		guardian_dispatch_ctx_free(ctx);
+		return;
+	}
+
+	gresult = lc_guardian_manager_evaluate_finish(manager, result, &error);
+
+	if (error != NULL) {
+		g_warning("Guardian evaluation failed: %s — allowing message",
+		          error->message);
+		g_clear_error(&error);
+		/* Fail open: allow the message through */
+		dispatch_to_ai_session(app, ctx->channel, ctx->filtered_msg,
+		                       ctx->session, ctx->session_key,
+		                       ctx->tts_override, ctx->voice_override,
+		                       NULL);
+		guardian_dispatch_ctx_free(ctx);
+		return;
+	}
+
+	if (gresult == NULL) {
+		/* No result — allow */
+		dispatch_to_ai_session(app, ctx->channel, ctx->filtered_msg,
+		                       ctx->session, ctx->session_key,
+		                       ctx->tts_override, ctx->voice_override,
+		                       NULL);
+		guardian_dispatch_ctx_free(ctx);
+		return;
+	}
+
+	switch (lc_guardian_result_get_verdict(gresult)) {
+	case LC_GUARDIAN_VERDICT_BLOCK:
+	{
+		g_autofree gchar  *reason = NULL;
+		LcOutboundMessage *block_reply;
+
+		reason = lc_guardian_result_format_block_reason(gresult);
+		g_warning("Guardian BLOCKED message from '%s' in '%s': %s",
+		          lc_inbound_message_get_sender_id(ctx->filtered_msg),
+		          lc_inbound_message_get_room_id(ctx->filtered_msg),
+		          reason);
+
+		/* Send the block reason back to the channel */
+		block_reply = lc_outbound_message_new(
+		    lc_inbound_message_get_channel_id(ctx->filtered_msg),
+		    lc_inbound_message_get_room_id(ctx->filtered_msg),
+		    NULL,   /* target_user */
+		    reason,
+		    NULL,   /* html_body */
+		    lc_inbound_message_get_thread_id(ctx->filtered_msg)
+		);
+
+		lc_channel_send_message_async(ctx->channel, block_reply,
+		                               NULL, NULL, NULL);
+		lc_outbound_message_free(block_reply);
+
+		/* Audit: record guardian block */
+		if (app->audit_log != NULL) {
+			lc_audit_log_record(
+			    app->audit_log, "guardian_block",
+			    lc_inbound_message_get_channel_id(ctx->filtered_msg),
+			    lc_inbound_message_get_room_id(ctx->filtered_msg),
+			    lc_inbound_message_get_sender_id(ctx->filtered_msg),
+			    ctx->session_key, reason);
+		}
+		break;
+	}
+
+	case LC_GUARDIAN_VERDICT_WARN:
+	{
+		g_autofree gchar *advisory = NULL;
+
+		advisory = lc_guardian_result_format_context(gresult);
+		g_warning("Guardian WARN for message from '%s' — injecting context",
+		          lc_inbound_message_get_sender_id(ctx->filtered_msg));
+
+		dispatch_to_ai_session(app, ctx->channel, ctx->filtered_msg,
+		                       ctx->session, ctx->session_key,
+		                       ctx->tts_override, ctx->voice_override,
+		                       advisory);
+		break;
+	}
+
+	case LC_GUARDIAN_VERDICT_ALLOW:
+	default:
+		dispatch_to_ai_session(app, ctx->channel, ctx->filtered_msg,
+		                       ctx->session, ctx->session_key,
+		                       ctx->tts_override, ctx->voice_override,
+		                       NULL);
+		break;
+	}
+
+	lc_guardian_result_free(gresult);
+	guardian_dispatch_ctx_free(ctx);
+}
+
+/*
  * process_msg_after_stt:
  * @ctx: (transfer full): the STT context, freed by this function
  * @transcript: (nullable): the transcribed text, or NULL if no STT
@@ -3825,7 +4145,6 @@ process_msg_after_stt(SttCtx *ctx, gchar *transcript)
     g_autofree gchar   *voice_override = g_steal_pointer(&ctx->voice_override);
     g_autofree gchar   *session_key = NULL;
     LcSession          *session;
-    MessageHandlerData *data;
 
     /* Apply transcript to the message body if present */
     if (transcript != NULL) {
@@ -4032,54 +4351,62 @@ process_msg_after_stt(SttCtx *ctx, gchar *transcript)
         }
     }
 
-    /* build context for the async finish callback */
-    data = message_handler_data_new(self, filtered_msg,
-                                    lc_channel_get_id(channel));
-    data->tts_override   = g_strdup(tts_override);
-    data->voice_override = g_strdup(voice_override);
-
-    /* Track in-flight message if channel has tracking enabled */
+    /* ---- Guardian evaluation gate ---- */
     {
-        const gchar *ch_id;
+        const gchar *room_id;
+        gboolean     run_guardian;
 
-        ch_id = lc_inbound_message_get_channel_id(filtered_msg);
-        if (lc_config_get_channel_boolean(self->config, ch_id,
-                                           "track_messages", FALSE))
-        {
-            const gchar *msg_id;
+        room_id = lc_inbound_message_get_room_id(filtered_msg);
 
-            msg_id = lc_message_tracker_add(
-                self->message_tracker,
-                session_key,
-                lc_session_get_ai_session_id(session),
-                ch_id,
-                lc_inbound_message_get_room_id(filtered_msg),
+        run_guardian = (self->guardian_manager != NULL &&
+                        !ctx->guardian_override &&
+                        lc_guardian_manager_is_enabled_for_room(
+                            self->guardian_manager, room_id));
+
+        if (run_guardian) {
+            GuardianDispatchCtx *gctx;
+            LcHooks             *hooks;
+
+            gctx = guardian_dispatch_ctx_new(
+                self, channel, filtered_msg, session,
+                session_key, tts_override, voice_override);
+
+            /* Fire LC_HOOK_GUARDIAN */
+            hooks = lc_config_get_hooks(self->config);
+            if (hooks != NULL) {
+                lc_hooks_run(hooks, LC_HOOK_GUARDIAN,
+                             lc_inbound_message_get_channel_id(filtered_msg),
+                             room_id,
+                             lc_inbound_message_get_sender_id(filtered_msg),
+                             session_key,
+                             lc_inbound_message_get_body(filtered_msg),
+                             NULL, NULL, NULL, NULL);
+            }
+
+            lc_guardian_manager_evaluate_async(
+                self->guardian_manager,
+                lc_inbound_message_get_body(filtered_msg),
                 lc_inbound_message_get_sender_id(filtered_msg),
-                lc_inbound_message_get_body(filtered_msg));
+                room_id, NULL,
+                on_guardian_evaluate_done, gctx);
 
-            if (msg_id != NULL)
-                data->tracked_message_id = g_strdup(msg_id);
+            g_info("Guardian evaluation dispatched for '%s'",
+                   lc_inbound_message_get_sender_id(filtered_msg));
+
+            lc_inbound_message_free(filtered_msg);
+            ctx->filtered_msg = NULL;
+            ctx->prompt_override_model = NULL;
+            ctx->tts_override = NULL;
+            ctx->voice_override = NULL;
+            stt_ctx_free(ctx);
+            return;
         }
     }
 
-    /* Show typing indicator while the AI processes the message */
-    start_typing_indicator(channel, data);
-
-    /* Start "still working" progress timer (respects per-room config) */
-    start_progress_timer(self, data);
-
-    /* Create a per-session cancellable so !stop / !kill can abort this call */
-    {
-        GCancellable *cancellable;
-
-        cancellable = g_cancellable_new();
-        g_hash_table_replace(self->session_cancellables,
-                             g_strdup(session_key),
-                             cancellable);
-
-        lc_session_process_message_async(session, filtered_msg, cancellable,
-                                         on_process_message_finish, data);
-    }
+    /* No guardian needed — dispatch directly to AI session */
+    dispatch_to_ai_session(self, channel, filtered_msg, session,
+                           session_key, tts_override, voice_override,
+                           NULL);
 
     lc_inbound_message_free(filtered_msg);
 
@@ -4111,6 +4438,7 @@ process_msg_after_hooks(
 ){
     LcInboundMessage   *filtered_msg = NULL;
     gboolean            has_prompt_override = FALSE;
+    gboolean            guardian_override = FALSE;
     g_autofree gchar   *prompt_override_model = NULL;
     g_autofree gchar   *stt_override = NULL;
     g_autofree gchar   *tts_override = NULL;
@@ -5661,6 +5989,31 @@ process_msg_after_hooks(
                     voice_override = g_strdup(sv);
             }
 
+            /* Guardian override */
+            {
+                const gchar *gv;
+
+                gv = g_hash_table_lookup(overrides, "guardian");
+                if (g_strcmp0(gv, "off") == 0) {
+                    const gchar *sender_id;
+
+                    sender_id = lc_inbound_message_get_sender_id(
+                        (filtered_msg != NULL) ? filtered_msg : msg);
+
+                    if (self->guardian_manager != NULL &&
+                        lc_guardian_manager_is_user_whitelisted(
+                            self->guardian_manager, sender_id))
+                    {
+                        guardian_override = TRUE;
+                        g_warning("$OVERRIDE: guardian=off "
+                                  "(authorized user '%s')", sender_id);
+                    } else {
+                        g_warning("$OVERRIDE: guardian=off DENIED "
+                                  "(user '%s' not whitelisted)", sender_id);
+                    }
+                }
+            }
+
             /* Reconstruct body: preserve reply prefix (if any) + post-override text.
              * This ensures the AI still sees the reply context when $OVERRIDE is
              * used inside a Matrix reply. */
@@ -5760,6 +6113,7 @@ process_msg_after_hooks(
         stt_ctx->prompt_override_model = g_steal_pointer(&prompt_override_model);
         stt_ctx->tts_override         = g_steal_pointer(&tts_override);
         stt_ctx->voice_override       = g_steal_pointer(&voice_override);
+        stt_ctx->guardian_override    = guardian_override;
 
         if (need_stt) {
             SttThreadData *td;

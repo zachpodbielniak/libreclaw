@@ -201,6 +201,20 @@ typedef enum {
     LC_EMAIL_REPLY_FIXED_ADDRESS
 } LcEmailReplyMode;
 
+/**
+ * LcGuardianVerdict:
+ * @LC_GUARDIAN_VERDICT_ALLOW: no issues detected, proceed normally
+ * @LC_GUARDIAN_VERDICT_WARN: suspicious content, inject advisory context
+ * @LC_GUARDIAN_VERDICT_BLOCK: refuse to process, send block reason
+ *
+ * Verdict returned by guardian evaluators after analyzing a message.
+ */
+typedef enum {
+    LC_GUARDIAN_VERDICT_ALLOW,
+    LC_GUARDIAN_VERDICT_WARN,
+    LC_GUARDIAN_VERDICT_BLOCK
+} LcGuardianVerdict;
+
 GType lc_channel_state_get_type(void) G_GNUC_CONST;
 GType lc_session_state_get_type(void) G_GNUC_CONST;
 GType lc_cron_payload_kind_get_type(void) G_GNUC_CONST;
@@ -212,6 +226,7 @@ GType lc_channel_capability_get_type(void) G_GNUC_CONST;
 GType lc_health_status_get_type(void) G_GNUC_CONST;
 GType lc_email_html_handling_get_type(void) G_GNUC_CONST;
 GType lc_email_reply_mode_get_type(void) G_GNUC_CONST;
+GType lc_guardian_verdict_get_type(void) G_GNUC_CONST;
 
 #define LC_TYPE_CHANNEL_STATE (lc_channel_state_get_type())
 #define LC_TYPE_SESSION_STATE (lc_session_state_get_type())
@@ -224,5 +239,6 @@ GType lc_email_reply_mode_get_type(void) G_GNUC_CONST;
 #define LC_TYPE_HEALTH_STATUS (lc_health_status_get_type())
 #define LC_TYPE_EMAIL_HTML_HANDLING (lc_email_html_handling_get_type())
 #define LC_TYPE_EMAIL_REPLY_MODE (lc_email_reply_mode_get_type())
+#define LC_TYPE_GUARDIAN_VERDICT (lc_guardian_verdict_get_type())
 
 G_END_DECLS

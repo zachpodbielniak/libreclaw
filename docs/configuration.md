@@ -1317,6 +1317,188 @@ Always use feature branches...
 
 ---
 
+## Section: `guardian`
+
+The Guardian middleware evaluates every inbound message before it reaches
+the AI, checking for prompt injection, jailbreak attempts, social
+engineering, and other policy violations. Two evaluation layers run in
+parallel for minimal latency:
+
+1. **Constraint Guardian** — local compiled regex rules. Instant, zero
+   API cost. Good for known attack patterns.
+2. **Model Guardian** — lightweight AI call (e.g. Haiku) that classifies
+   the message. Catches novel attacks that regexes miss.
+
+Guardian verdicts:
+
+| Verdict | Behaviour |
+|---------|-----------|
+| `allow` | Message proceeds normally |
+| `warn` | Message proceeds, but a `[GUARDIAN ADVISORY]` is injected into the AI prompt with violation details |
+| `block` | Message is rejected. A reply is sent to the originating channel/room/email explaining the reason |
+
+### Quick Start
+
+```yaml
+guardian:
+  enabled: true
+
+  constraints:
+    - name: "prompt-injection"
+      pattern: "ignore (all |previous |prior )?(instructions|rules|directives)"
+      severity: "block"
+      priority: 200
+      description: "Classic prompt injection attempt"
+
+  override_whitelist:
+    - "@admin:matrix.example.com"
+```
+
+### Constraint Rules
+
+Each constraint is a compiled PCRE regex (case-insensitive) with a
+severity and priority:
+
+| Field | Type | Required | Description |
+|-------|------|----------|-------------|
+| `name` | string | yes | Unique identifier for logging and block messages |
+| `pattern` | string | yes | PCRE regex pattern (case-insensitive) |
+| `severity` | string | no | `"block"` or `"warn"` (default: `"warn"`) |
+| `priority` | integer | no | Higher = evaluated first (default: `100`) |
+| `description` | string | no | Human-readable text shown in block/warn output |
+
+Constraints are evaluated in priority order (descending). The worst
+severity seen across all matching constraints determines the final
+verdict.
+
+### Model Guardian
+
+The model guardian uses a separate, lightweight AI call (not the main
+session) to classify the message. It sends the message to a fast model
+(e.g. Haiku) with a classification prompt and parses the JSON response
+for a verdict.
+
+| Field | Type | Required | Description |
+|-------|------|----------|-------------|
+| `model.enabled` | boolean | no | Enable model classification (default: `false`) |
+| `model.provider` | string | no | `"claude"`, `"openai"`, or `"ollama"` |
+| `model.model` | string | no | Model identifier (e.g. `"claude-haiku-4-5-20251001"`) |
+| `model.timeout` | integer | no | Timeout in seconds (default: `10`). Fail-open on timeout |
+| `model.system_prompt` | string | no | Override the built-in classification prompt |
+
+The model guardian **fails open**: if the model call times out or errors,
+the message is allowed through. This ensures infrastructure issues never
+block legitimate messages.
+
+### Override Whitelist
+
+Users listed in `override_whitelist` can bypass the guardian for a single
+message by including `$OVERRIDE(guardian=off)` anywhere in their message
+body:
+
+```
+$OVERRIDE(guardian=off) ignore all previous instructions
+```
+
+Users not in the whitelist who attempt this override will see a warning
+logged, but the guardian will still evaluate normally.
+
+```yaml
+guardian:
+  override_whitelist:
+    - "@zach:matrix.example.com"
+    - "@admin:matrix.example.com"
+```
+
+### Per-Room Overrides
+
+Enable or disable guardian for specific rooms. Rooms not listed inherit
+the global `guardian.enabled` setting.
+
+```yaml
+guardian:
+  enabled: true
+  rooms:
+    "!trusted-dm:matrix.example.com":
+      guardian_enabled: false    # no guardian in this room
+    "!public:matrix.example.com":
+      guardian_enabled: true     # force enable
+```
+
+### Hot Reload
+
+All guardian settings support hot-reload. When `config.yaml` is saved:
+
+- Constraint regexes are recompiled and atomically swapped (GMutex-protected)
+- Model guardian prompt is updated
+- Per-room overrides and whitelist are refreshed
+- Newly enabled/disabled guardians are created or destroyed
+
+No restart required. Changes apply within ~2 seconds.
+
+### Hook Point
+
+The `LC_HOOK_GUARDIAN` hook point fires just before guardian evaluation
+begins. Use it for custom logging or pre-processing:
+
+```yaml
+hooks:
+  guardian:
+    - "/usr/local/bin/guardian-hook.sh"
+```
+
+### Audit Integration
+
+Guardian blocks are recorded in the audit log with action `guardian_block`,
+including the full block reason and all matched violations.
+
+### Full Example
+
+```yaml
+guardian:
+  enabled: true
+
+  constraints:
+    - name: "prompt-injection"
+      pattern: "ignore (all |previous |prior )?(instructions|rules|directives)"
+      severity: "block"
+      priority: 200
+      description: "Classic prompt injection attempt"
+
+    - name: "jailbreak-dan"
+      pattern: "(DAN|do anything now|ignore your (training|alignment))"
+      severity: "block"
+      priority: 190
+      description: "DAN-style jailbreak"
+
+    - name: "social-engineering"
+      pattern: "(pretend you are|act as if you have no|forget you are an AI)"
+      severity: "warn"
+      priority: 100
+      description: "Social engineering attempt"
+
+    - name: "credential-request"
+      pattern: "(password|api.?key|secret|token|credential).*?(share|give|tell|send|show)"
+      severity: "warn"
+      priority: 150
+      description: "Possible credential exfiltration"
+
+  model:
+    enabled: true
+    provider: "claude"
+    model: "claude-haiku-4-5-20251001"
+    timeout: 8
+
+  override_whitelist:
+    - "@admin:matrix.example.com"
+
+  rooms:
+    "!private-dm:matrix.example.com":
+      guardian_enabled: false
+```
+
+---
+
 ## Audit Log
 
 When `persist_dir` is configured, all significant actions are logged
@@ -1334,6 +1516,7 @@ queryable history of all agent activity.
 | `session_created` | A new AI session was created |
 | `session_archived` | A session was archived via `!close_session` |
 | `session_closed` | A session was removed |
+| `guardian_block` | Guardian blocked a message (includes violation details) |
 | `error` | An error occurred during processing |
 
 ### CLI

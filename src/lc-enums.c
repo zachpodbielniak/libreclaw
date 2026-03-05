@@ -235,3 +235,22 @@ lc_email_reply_mode_get_type(void)
     }
     return g_define_type_id__volatile;
 }
+
+/* Register LcGuardianVerdict as a GLib enum type */
+GType
+lc_guardian_verdict_get_type(void)
+{
+    static volatile gsize g_define_type_id__volatile = 0;
+
+    if (g_once_init_enter(&g_define_type_id__volatile)) {
+        static const GEnumValue values[] = {
+            { LC_GUARDIAN_VERDICT_ALLOW, "LC_GUARDIAN_VERDICT_ALLOW", "allow" },
+            { LC_GUARDIAN_VERDICT_WARN, "LC_GUARDIAN_VERDICT_WARN", "warn" },
+            { LC_GUARDIAN_VERDICT_BLOCK, "LC_GUARDIAN_VERDICT_BLOCK", "block" },
+            { 0, NULL, NULL }
+        };
+        GType g_define_type_id = g_enum_register_static("LcGuardianVerdict", values);
+        g_once_init_leave(&g_define_type_id__volatile, g_define_type_id);
+    }
+    return g_define_type_id__volatile;
+}

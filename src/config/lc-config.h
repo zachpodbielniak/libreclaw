@@ -809,6 +809,23 @@ lc_config_get_heartbeat_model(LcConfig *self);
 const LcRoutingConfig *
 lc_config_get_routing_config(LcConfig *self);
 
+/* ---- Guardian configuration ---- */
+
+/**
+ * lc_config_get_guardian_config:
+ * @self: an #LcConfig
+ *
+ * Parses the "guardian:" YAML section and returns the guardian
+ * configuration. Returns %NULL if the guardian section is absent.
+ *
+ * The result is cached after first parse and returned on subsequent
+ * calls until the config is reloaded.
+ *
+ * Returns: (transfer none) (nullable): the guardian config
+ */
+const LcGuardianConfig *
+lc_config_get_guardian_config(LcConfig *self);
+
 /* ---- Per-room configuration ---- */
 
 /**

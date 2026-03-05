@@ -134,6 +134,13 @@ LIB_SOURCES = \
 	$(SRCDIR)/db/lc-postgres-database.c \
 	$(SRCDIR)/routing/lc-routing-config.c \
 	$(SRCDIR)/routing/lc-smart-router.c \
+	$(SRCDIR)/guardian/lc-guardian.c \
+	$(SRCDIR)/guardian/lc-guardian-result.c \
+	$(SRCDIR)/guardian/lc-guardian-constraint.c \
+	$(SRCDIR)/guardian/lc-constraint-guardian.c \
+	$(SRCDIR)/guardian/lc-model-guardian.c \
+	$(SRCDIR)/guardian/lc-guardian-config.c \
+	$(SRCDIR)/guardian/lc-guardian-manager.c \
 	$(SRCDIR)/audit/lc-audit-log.c \
 	$(SRCDIR)/skill/lc-skill.c \
 	$(SRCDIR)/skill/lc-skill-manager.c \
