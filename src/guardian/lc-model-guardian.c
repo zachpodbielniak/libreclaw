@@ -162,6 +162,37 @@ parse_model_response(const gchar *response_text)
 	return result;
 }
 
+/* ---- Timeout helpers ---- */
+
+/**
+ * propagate_cancel:
+ *
+ * GCancellable "cancelled" callback: forwards cancellation from a
+ * caller-provided cancellable to our local timeout cancellable.
+ */
+static void
+propagate_cancel(GCancellable *parent,
+                 gpointer      user_data)
+{
+	(void)parent;
+	g_cancellable_cancel(G_CANCELLABLE(user_data));
+}
+
+/**
+ * guardian_timeout_cb:
+ *
+ * One-shot timer that cancels the model guardian request after the
+ * configured timeout.  The user_data is a ref'd GCancellable; the
+ * source's destroy-notify (g_object_unref) handles the lifecycle.
+ */
+static gboolean
+guardian_timeout_cb(gpointer user_data)
+{
+	g_warning("Model guardian: timeout reached, cancelling request");
+	g_cancellable_cancel(G_CANCELLABLE(user_data));
+	return G_SOURCE_REMOVE;
+}
+
 /* ---- Sync evaluate ---- */
 
 static LcGuardianResult *
@@ -177,6 +208,7 @@ model_evaluate(
 	g_autofree gchar *prompt = NULL;
 	g_autofree gchar *response_text = NULL;
 	g_autofree gchar *sys_prompt = NULL;
+	GCancellable     *timeout_cancel;
 
 	(void)room_id;
 
@@ -194,9 +226,38 @@ model_evaluate(
 		prompt = g_strdup_printf("Message: %s", message);
 	}
 
-	response_text = ai_simple_prompt(ai, prompt, NULL, error);
-	if (response_text == NULL)
+	/* Arm a timeout so the model call cannot hang forever.
+	 * NOTE: requires a running GMainLoop (works from GTask threads;
+	 * if called directly from the main thread the timeout won't fire,
+	 * but that's no worse than the previous no-timeout behaviour). */
+	timeout_cancel = g_cancellable_new();
+	if (self->timeout_seconds > 0) {
+		g_timeout_add_seconds_full(
+		    G_PRIORITY_DEFAULT,
+		    self->timeout_seconds,
+		    guardian_timeout_cb,
+		    g_object_ref(timeout_cancel),
+		    g_object_unref);
+	}
+
+	response_text = ai_simple_prompt(ai, prompt, timeout_cancel, error);
+	g_object_unref(timeout_cancel);
+
+	if (response_text == NULL) {
+		/* On timeout, default to ALLOW rather than blocking the
+		 * message pipeline.  Replace the cancellation error. */
+		if (error != NULL && *error != NULL &&
+		    g_error_matches(*error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
+		{
+			g_warning("Model guardian: sync call timed out after "
+			          "%u seconds, defaulting to ALLOW",
+			          self->timeout_seconds);
+			g_clear_error(error);
+			return lc_guardian_result_new(
+			    LC_GUARDIAN_VERDICT_ALLOW, "model", 0.0);
+		}
 		return NULL;
+	}
 
 	return parse_model_response(response_text);
 }
@@ -215,9 +276,30 @@ model_evaluate_thread(GTask        *task,
 	g_autofree gchar *response_text = NULL;
 	LcGuardianResult *result;
 	GError           *error = NULL;
+	GCancellable     *timeout_cancel;
+	gulong            connect_id = 0;
 
 	(void)source_obj;
-	(void)cancellable;
+
+	/* Create a dedicated cancellable wired to a timeout so the model
+	 * call cannot hang forever.  If the caller also provided one,
+	 * chain it so external cancellation propagates to our local one. */
+	timeout_cancel = g_cancellable_new();
+
+	if (cancellable != NULL) {
+		connect_id = g_cancellable_connect(
+		    cancellable, G_CALLBACK(propagate_cancel),
+		    timeout_cancel, NULL);
+	}
+
+	if (d->timeout_seconds > 0) {
+		g_timeout_add_seconds_full(
+		    G_PRIORITY_DEFAULT,
+		    d->timeout_seconds,
+		    guardian_timeout_cb,
+		    g_object_ref(timeout_cancel),
+		    g_object_unref);
+	}
 
 	ai = ai_simple_new_with_provider(d->provider, d->model);
 	ai_simple_set_system_prompt(ai, d->system_prompt);
@@ -229,11 +311,32 @@ model_evaluate_thread(GTask        *task,
 		prompt = g_strdup_printf("Message: %s", d->message);
 	}
 
-	response_text = ai_simple_prompt(ai, prompt, cancellable, &error);
+	response_text = ai_simple_prompt(ai, prompt, timeout_cancel, &error);
+
+	/* Disconnect from caller's cancellable and drop our ref */
+	if (connect_id > 0)
+		g_cancellable_disconnect(cancellable, connect_id);
+	g_object_unref(timeout_cancel);
+
 	if (response_text == NULL) {
 		if (error != NULL) {
-			g_warning("Model guardian call failed: %s", error->message);
-			g_task_return_error(task, error);
+			if (g_error_matches(error, G_IO_ERROR,
+			                     G_IO_ERROR_CANCELLED))
+			{
+				g_warning("Model guardian: timed out after "
+				          "%u seconds, defaulting to ALLOW",
+				          d->timeout_seconds);
+				g_error_free(error);
+				result = lc_guardian_result_new(
+				    LC_GUARDIAN_VERDICT_ALLOW, "model", 0.0);
+				g_task_return_pointer(
+				    task, result,
+				    (GDestroyNotify)lc_guardian_result_free);
+			} else {
+				g_warning("Model guardian call failed: %s",
+				          error->message);
+				g_task_return_error(task, error);
+			}
 		} else {
 			result = lc_guardian_result_new(LC_GUARDIAN_VERDICT_ALLOW,
 			                                "model", 0.0);
