@@ -5924,6 +5924,23 @@ process_msg_after_hooks(
     if (filtered_msg == NULL)
         filtered_msg = lc_inbound_message_copy(msg);
 
+    /* ---- 2b. Podomation inbound filter ---- */
+    if (self->podomation != NULL &&
+        lc_podomation_is_running(self->podomation))
+    {
+        LcInboundMessage *pod_result;
+
+        pod_result = lc_podomation_filter_inbound(self->podomation,
+                                                   filtered_msg);
+        lc_inbound_message_free(filtered_msg);
+        filtered_msg = pod_result;
+
+        if (filtered_msg == NULL) {
+            g_info("Message dropped by podomation filter");
+            return;
+        }
+    }
+
     /* ---- 3. Run post_receive hooks ---- */
     {
         LcHooks *hooks;
@@ -6425,6 +6442,23 @@ on_process_message_finish(
                 g_debug("Outbound message suppressed by filter plugin");
                 goto out;
             }
+        }
+    }
+
+    /* Podomation outbound filter */
+    if (app->podomation != NULL &&
+        lc_podomation_is_running(app->podomation))
+    {
+        LcOutboundMessage *pod_result;
+
+        pod_result = lc_podomation_filter_outbound(app->podomation,
+                                                    outbound);
+        g_clear_pointer(&outbound, lc_outbound_message_free);
+        outbound = pod_result;
+
+        if (outbound == NULL) {
+            g_info("Outbound message suppressed by podomation filter");
+            goto out;
         }
     }
 

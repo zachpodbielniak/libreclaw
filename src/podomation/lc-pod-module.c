@@ -409,6 +409,29 @@ lc_pod_module_event_source_iface_init(PodEventSourceInterface *iface)
  * borrowed app pointer.
  */
 
+/*
+ * Positional-arg helper: the podomation DSL engine passes handler args
+ * as a GVariant tuple of strings.  Extract child @index as a string,
+ * returning NULL if out of range.
+ */
+static const gchar *
+tuple_get_string(GVariant *params, guint index)
+{
+	const gchar *val = NULL;
+
+	if (params == NULL)
+		return NULL;
+
+	if (!g_variant_is_of_type(params, G_VARIANT_TYPE_TUPLE))
+		return NULL;
+
+	if (index >= g_variant_n_children(params))
+		return NULL;
+
+	g_variant_get_child(params, index, "&s", &val);
+	return val;
+}
+
 static gboolean
 handler_block_message(LcPodModule *self,
                       GVariant    *params,
@@ -423,8 +446,7 @@ handler_block_message(LcPodModule *self,
 		return FALSE;
 	}
 
-	if (params != NULL)
-		g_variant_lookup(params, "reason", "&s", &reason);
+	reason = tuple_get_string(params, 0);
 
 	self->intercept_ctx->verdict = LC_POD_VERDICT_BLOCK;
 	g_free(self->intercept_ctx->block_reason);
@@ -447,7 +469,8 @@ handler_modify_message(LcPodModule *self,
 		return FALSE;
 	}
 
-	if (params == NULL || !g_variant_lookup(params, "new_body", "&s", &new_body)) {
+	new_body = tuple_get_string(params, 0);
+	if (new_body == NULL) {
 		g_warning("LcPodModule: modify_message requires 'new_body' parameter");
 		return FALSE;
 	}
@@ -476,14 +499,10 @@ handler_send_message(LcPodModule *self,
 
 	(void)result;
 
-	if (params == NULL) {
-		g_warning("LcPodModule: send_message requires params");
-		return FALSE;
-	}
-
-	g_variant_lookup(params, "channel", "&s", &channel);
-	g_variant_lookup(params, "room",    "&s", &room);
-	g_variant_lookup(params, "body",    "&s", &body);
+	/* Args: channel, room, body (positional from DSL) */
+	channel = tuple_get_string(params, 0);
+	room    = tuple_get_string(params, 1);
+	body    = tuple_get_string(params, 2);
 
 	if (channel == NULL || body == NULL) {
 		g_warning("LcPodModule: send_message requires 'channel' and 'body'");
@@ -520,14 +539,10 @@ handler_send_notice(LcPodModule *self,
 
 	(void)result;
 
-	if (params == NULL) {
-		g_warning("LcPodModule: send_notice requires params");
-		return FALSE;
-	}
-
-	g_variant_lookup(params, "channel", "&s", &channel);
-	g_variant_lookup(params, "room",    "&s", &room);
-	g_variant_lookup(params, "body",    "&s", &body);
+	/* Args: channel, room, body (positional from DSL) */
+	channel = tuple_get_string(params, 0);
+	room    = tuple_get_string(params, 1);
+	body    = tuple_get_string(params, 2);
 
 	if (channel == NULL || body == NULL) {
 		g_warning("LcPodModule: send_notice requires 'channel' and 'body'");
@@ -563,13 +578,9 @@ handler_set_model(LcPodModule *self,
 
 	(void)result;
 
-	if (params == NULL) {
-		g_warning("LcPodModule: set_model requires params");
-		return FALSE;
-	}
-
-	g_variant_lookup(params, "session_key", "&s", &session_key);
-	g_variant_lookup(params, "model",       "&s", &model);
+	/* Args: session_key, model (positional from DSL) */
+	session_key = tuple_get_string(params, 0);
+	model       = tuple_get_string(params, 1);
 
 	if (session_key == NULL || model == NULL) {
 		g_warning("LcPodModule: set_model requires 'session_key' and 'model'");
@@ -600,7 +611,9 @@ handler_session_reset(LcPodModule *self,
 
 	(void)result;
 
-	if (params == NULL || !g_variant_lookup(params, "session_key", "&s", &session_key)) {
+	/* Args: session_key (positional from DSL) */
+	session_key = tuple_get_string(params, 0);
+	if (session_key == NULL) {
 		g_warning("LcPodModule: session_reset requires 'session_key'");
 		return FALSE;
 	}
@@ -641,10 +654,9 @@ handler_get_budget(LcPodModule *self,
 	gint64 used;
 	gint64 remaining;
 
-	if (params != NULL) {
-		g_variant_lookup(params, "channel", "&s", &channel);
-		g_variant_lookup(params, "room",    "&s", &room);
-	}
+	/* Args: channel, room (positional from DSL, both optional) */
+	channel = tuple_get_string(params, 0);
+	room    = tuple_get_string(params, 1);
 
 	budget = lc_app_get_cost_budget(self->app);
 	if (budget == NULL) {
@@ -745,7 +757,9 @@ handler_reset_provider(LcPodModule *self,
 
 	(void)result;
 
-	if (params == NULL || !g_variant_lookup(params, "provider", "&s", &provider)) {
+	/* Args: provider (positional from DSL) */
+	provider = tuple_get_string(params, 0);
+	if (provider == NULL) {
 		g_warning("LcPodModule: reset_provider requires 'provider'");
 		return FALSE;
 	}

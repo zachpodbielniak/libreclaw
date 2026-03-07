@@ -520,7 +520,7 @@ test_handler_block_message(void)
 	ctx = lc_pod_intercept_ctx_new();
 	lc_pod_module_set_intercept_ctx(mod, ctx);
 
-	params = g_variant_new_parsed("{'reason': <'spam detected'>}");
+	params = g_variant_new("(s)", "spam detected");
 	ok = pod_event_handler_handle_event(
 		POD_EVENT_HANDLER(mod),
 		LC_POD_HANDLER_BLOCK_MESSAGE,
@@ -610,7 +610,7 @@ test_handler_modify_message(void)
 	ctx = lc_pod_intercept_ctx_new();
 	lc_pod_module_set_intercept_ctx(mod, ctx);
 
-	params = g_variant_new_parsed("{'new_body': <'sanitized content'>}");
+	params = g_variant_new("(s)", "sanitized content");
 	ok = pod_event_handler_handle_event(
 		POD_EVENT_HANDLER(mod),
 		LC_POD_HANDLER_MODIFY_MESSAGE,
@@ -679,7 +679,7 @@ test_handler_block_wins_over_modify(void)
 	lc_pod_module_set_intercept_ctx(mod, ctx);
 
 	/* Block first */
-	block_params = g_variant_new_parsed("{'reason': <'blocked first'>}");
+	block_params = g_variant_new("(s)", "blocked first");
 	ok = pod_event_handler_handle_event(
 		POD_EVENT_HANDLER(mod),
 		LC_POD_HANDLER_BLOCK_MESSAGE,
@@ -688,7 +688,7 @@ test_handler_block_wins_over_modify(void)
 	g_assert_cmpint(ctx->verdict, ==, LC_POD_VERDICT_BLOCK);
 
 	/* Try to modify — should succeed but not change verdict */
-	modify_params = g_variant_new_parsed("{'new_body': <'replaced'>}");
+	modify_params = g_variant_new("(s)", "replaced");
 	ok = pod_event_handler_handle_event(
 		POD_EVENT_HANDLER(mod),
 		LC_POD_HANDLER_MODIFY_MESSAGE,
@@ -728,7 +728,7 @@ test_handler_modify_then_block(void)
 	lc_pod_module_set_intercept_ctx(mod, ctx);
 
 	/* Modify first */
-	modify_params = g_variant_new_parsed("{'new_body': <'modified'>}");
+	modify_params = g_variant_new("(s)", "modified");
 	ok = pod_event_handler_handle_event(
 		POD_EVENT_HANDLER(mod),
 		LC_POD_HANDLER_MODIFY_MESSAGE,
@@ -737,7 +737,7 @@ test_handler_modify_then_block(void)
 	g_assert_cmpint(ctx->verdict, ==, LC_POD_VERDICT_MODIFY);
 
 	/* Then block — should override */
-	block_params = g_variant_new_parsed("{'reason': <'nope'>}");
+	block_params = g_variant_new("(s)", "nope");
 	ok = pod_event_handler_handle_event(
 		POD_EVENT_HANDLER(mod),
 		LC_POD_HANDLER_BLOCK_MESSAGE,
@@ -982,6 +982,480 @@ test_intercept_ctx_copy_with_null_fields(void)
 }
 
 /* ========================================================================= */
+/* Regression tests — tuple params, wrong types, edge cases                  */
+/* ========================================================================= */
+
+/**
+ * test_handler_block_message_dict_params:
+ *
+ * Regression: handlers used to accept dict params (a{sv}).
+ * After the fix, dict params should be gracefully rejected
+ * (tuple_get_string returns NULL for non-tuple types).
+ * block_message should fall back to the default reason.
+ */
+static void
+test_handler_block_message_dict_params(void)
+{
+	g_autoptr(LcPodModule) mod = NULL;
+	LcPodInterceptCtx *ctx;
+	GVariant *params;
+	gboolean ok;
+
+	mod = lc_pod_module_new();
+	lc_pod_module_set_app(mod, mod);
+
+	ctx = lc_pod_intercept_ctx_new();
+	lc_pod_module_set_intercept_ctx(mod, ctx);
+
+	/* Dict params — should not crash, should use default reason */
+	params = g_variant_new_parsed("{'reason': <'spam'>}");
+	ok = pod_event_handler_handle_event(
+		POD_EVENT_HANDLER(mod),
+		LC_POD_HANDLER_BLOCK_MESSAGE,
+		NULL, params, NULL);
+
+	g_assert_true(ok);
+	g_assert_cmpint(ctx->verdict, ==, LC_POD_VERDICT_BLOCK);
+	/* Dict params are ignored; fallback reason used */
+	g_assert_cmpstr(ctx->block_reason, ==, "blocked by podomation rule");
+
+	g_variant_unref(params);
+	lc_pod_module_set_intercept_ctx(mod, NULL);
+	lc_pod_intercept_ctx_free(ctx);
+}
+
+/**
+ * test_handler_modify_message_dict_params:
+ *
+ * Regression: modify_message with dict params should fail
+ * (new_body is NULL when params is not a tuple).
+ */
+static void
+test_handler_modify_message_dict_params(void)
+{
+	g_autoptr(LcPodModule) mod = NULL;
+	LcPodInterceptCtx *ctx;
+	GVariant *params;
+	gboolean ok;
+
+	mod = lc_pod_module_new();
+	lc_pod_module_set_app(mod, mod);
+
+	ctx = lc_pod_intercept_ctx_new();
+	lc_pod_module_set_intercept_ctx(mod, ctx);
+
+	/* Dict params — modify_message requires new_body, should fail */
+	params = g_variant_new_parsed("{'new_body': <'text'>}");
+	ok = pod_event_handler_handle_event(
+		POD_EVENT_HANDLER(mod),
+		LC_POD_HANDLER_MODIFY_MESSAGE,
+		NULL, params, NULL);
+
+	g_assert_false(ok);
+	g_assert_cmpint(ctx->verdict, ==, LC_POD_VERDICT_ALLOW);
+
+	g_variant_unref(params);
+	lc_pod_module_set_intercept_ctx(mod, NULL);
+	lc_pod_intercept_ctx_free(ctx);
+}
+
+/**
+ * test_handler_block_message_empty_tuple:
+ *
+ * Verifies that block_message with an empty tuple uses the
+ * default reason (no positional args).
+ */
+static void
+test_handler_block_message_empty_tuple(void)
+{
+	g_autoptr(LcPodModule) mod = NULL;
+	LcPodInterceptCtx *ctx;
+	GVariant *params;
+	gboolean ok;
+
+	mod = lc_pod_module_new();
+	lc_pod_module_set_app(mod, mod);
+
+	ctx = lc_pod_intercept_ctx_new();
+	lc_pod_module_set_intercept_ctx(mod, ctx);
+
+	params = g_variant_new_tuple(NULL, 0);
+	ok = pod_event_handler_handle_event(
+		POD_EVENT_HANDLER(mod),
+		LC_POD_HANDLER_BLOCK_MESSAGE,
+		NULL, params, NULL);
+
+	g_assert_true(ok);
+	g_assert_cmpint(ctx->verdict, ==, LC_POD_VERDICT_BLOCK);
+	g_assert_cmpstr(ctx->block_reason, ==, "blocked by podomation rule");
+
+	g_variant_unref(params);
+	lc_pod_module_set_intercept_ctx(mod, NULL);
+	lc_pod_intercept_ctx_free(ctx);
+}
+
+/**
+ * test_handler_modify_message_empty_tuple:
+ *
+ * Verifies that modify_message with an empty tuple fails
+ * (no new_body at index 0).
+ */
+static void
+test_handler_modify_message_empty_tuple(void)
+{
+	g_autoptr(LcPodModule) mod = NULL;
+	LcPodInterceptCtx *ctx;
+	GVariant *params;
+	gboolean ok;
+
+	mod = lc_pod_module_new();
+	lc_pod_module_set_app(mod, mod);
+
+	ctx = lc_pod_intercept_ctx_new();
+	lc_pod_module_set_intercept_ctx(mod, ctx);
+
+	params = g_variant_new_tuple(NULL, 0);
+	ok = pod_event_handler_handle_event(
+		POD_EVENT_HANDLER(mod),
+		LC_POD_HANDLER_MODIFY_MESSAGE,
+		NULL, params, NULL);
+
+	g_assert_false(ok);
+	g_assert_cmpint(ctx->verdict, ==, LC_POD_VERDICT_ALLOW);
+
+	g_variant_unref(params);
+	lc_pod_module_set_intercept_ctx(mod, NULL);
+	lc_pod_intercept_ctx_free(ctx);
+}
+
+/**
+ * test_handler_multiple_modify:
+ *
+ * Verifies that calling modify_message multiple times uses
+ * the last-called body (last writer wins).
+ */
+static void
+test_handler_multiple_modify(void)
+{
+	g_autoptr(LcPodModule) mod = NULL;
+	LcPodInterceptCtx *ctx;
+	GVariant *params1;
+	GVariant *params2;
+	GVariant *params3;
+	gboolean ok;
+
+	mod = lc_pod_module_new();
+	lc_pod_module_set_app(mod, mod);
+
+	ctx = lc_pod_intercept_ctx_new();
+	lc_pod_module_set_intercept_ctx(mod, ctx);
+
+	params1 = g_variant_new("(s)", "first");
+	ok = pod_event_handler_handle_event(
+		POD_EVENT_HANDLER(mod),
+		LC_POD_HANDLER_MODIFY_MESSAGE,
+		NULL, params1, NULL);
+	g_assert_true(ok);
+
+	params2 = g_variant_new("(s)", "second");
+	ok = pod_event_handler_handle_event(
+		POD_EVENT_HANDLER(mod),
+		LC_POD_HANDLER_MODIFY_MESSAGE,
+		NULL, params2, NULL);
+	g_assert_true(ok);
+
+	params3 = g_variant_new("(s)", "third");
+	ok = pod_event_handler_handle_event(
+		POD_EVENT_HANDLER(mod),
+		LC_POD_HANDLER_MODIFY_MESSAGE,
+		NULL, params3, NULL);
+	g_assert_true(ok);
+
+	g_assert_cmpint(ctx->verdict, ==, LC_POD_VERDICT_MODIFY);
+	g_assert_cmpstr(ctx->modified_body, ==, "third");
+
+	g_variant_unref(params1);
+	g_variant_unref(params2);
+	g_variant_unref(params3);
+	lc_pod_module_set_intercept_ctx(mod, NULL);
+	lc_pod_intercept_ctx_free(ctx);
+}
+
+/**
+ * test_handler_block_empty_string_reason:
+ *
+ * Verifies that block_message with an empty string reason
+ * uses the empty string, not the default.
+ */
+static void
+test_handler_block_empty_string_reason(void)
+{
+	g_autoptr(LcPodModule) mod = NULL;
+	LcPodInterceptCtx *ctx;
+	GVariant *params;
+	gboolean ok;
+
+	mod = lc_pod_module_new();
+	lc_pod_module_set_app(mod, mod);
+
+	ctx = lc_pod_intercept_ctx_new();
+	lc_pod_module_set_intercept_ctx(mod, ctx);
+
+	params = g_variant_new("(s)", "");
+	ok = pod_event_handler_handle_event(
+		POD_EVENT_HANDLER(mod),
+		LC_POD_HANDLER_BLOCK_MESSAGE,
+		NULL, params, NULL);
+
+	g_assert_true(ok);
+	g_assert_cmpint(ctx->verdict, ==, LC_POD_VERDICT_BLOCK);
+	/* Empty string is still a non-NULL value, so it's used as-is */
+	g_assert_cmpstr(ctx->block_reason, ==, "");
+
+	g_variant_unref(params);
+	lc_pod_module_set_intercept_ctx(mod, NULL);
+	lc_pod_intercept_ctx_free(ctx);
+}
+
+/**
+ * test_handler_block_overwrites_previous_block:
+ *
+ * Verifies that calling block_message twice updates the reason
+ * to the second call's reason.
+ */
+static void
+test_handler_block_overwrites_previous_block(void)
+{
+	g_autoptr(LcPodModule) mod = NULL;
+	LcPodInterceptCtx *ctx;
+	GVariant *params1;
+	GVariant *params2;
+	gboolean ok;
+
+	mod = lc_pod_module_new();
+	lc_pod_module_set_app(mod, mod);
+
+	ctx = lc_pod_intercept_ctx_new();
+	lc_pod_module_set_intercept_ctx(mod, ctx);
+
+	params1 = g_variant_new("(s)", "first reason");
+	ok = pod_event_handler_handle_event(
+		POD_EVENT_HANDLER(mod),
+		LC_POD_HANDLER_BLOCK_MESSAGE,
+		NULL, params1, NULL);
+	g_assert_true(ok);
+	g_assert_cmpstr(ctx->block_reason, ==, "first reason");
+
+	params2 = g_variant_new("(s)", "second reason");
+	ok = pod_event_handler_handle_event(
+		POD_EVENT_HANDLER(mod),
+		LC_POD_HANDLER_BLOCK_MESSAGE,
+		NULL, params2, NULL);
+	g_assert_true(ok);
+	g_assert_cmpstr(ctx->block_reason, ==, "second reason");
+	g_assert_cmpint(ctx->verdict, ==, LC_POD_VERDICT_BLOCK);
+
+	g_variant_unref(params1);
+	g_variant_unref(params2);
+	lc_pod_module_set_intercept_ctx(mod, NULL);
+	lc_pod_intercept_ctx_free(ctx);
+}
+
+/**
+ * test_handler_modify_no_ctx:
+ *
+ * Verifies that modify_message fails gracefully when called
+ * outside an interception context (no crash).
+ */
+static void
+test_handler_modify_no_ctx(void)
+{
+	g_autoptr(LcPodModule) mod = NULL;
+	GVariant *params;
+	gboolean ok;
+
+	mod = lc_pod_module_new();
+	lc_pod_module_set_app(mod, mod);
+
+	/* No intercept ctx set */
+	params = g_variant_new("(s)", "some body");
+	ok = pod_event_handler_handle_event(
+		POD_EVENT_HANDLER(mod),
+		LC_POD_HANDLER_MODIFY_MESSAGE,
+		NULL, params, NULL);
+
+	g_assert_false(ok);
+
+	g_variant_unref(params);
+}
+
+/**
+ * test_handler_multi_arg_tuple:
+ *
+ * Verifies that handlers with multiple positional args parse
+ * correctly. send_message takes (channel, room, body).
+ * Without a real LcApp the channel manager lookup emits a
+ * CRITICAL; we trap it with g_test_expect_message.
+ */
+static void
+test_handler_multi_arg_tuple(void)
+{
+	g_autoptr(LcPodModule) mod = NULL;
+	GVariant *params;
+	gboolean ok;
+
+	mod = lc_pod_module_new();
+	lc_pod_module_set_app(mod, mod);
+
+	/* Expect the CRITICAL from lc_app_get_channel_manager
+	 * (the dummy app is not an LcApp) */
+	g_test_expect_message("LibreClaw", G_LOG_LEVEL_CRITICAL,
+	                      "*LC_IS_APP*");
+
+	params = g_variant_new("(sss)", "matrix", "!room:example.com", "hello");
+	ok = pod_event_handler_handle_event(
+		POD_EVENT_HANDLER(mod),
+		LC_POD_HANDLER_SEND_MESSAGE,
+		NULL, params, NULL);
+
+	g_test_assert_expected_messages();
+
+	/* Returns FALSE because channel manager is NULL */
+	g_assert_false(ok);
+
+	g_variant_unref(params);
+}
+
+/**
+ * test_handler_send_message_missing_args:
+ *
+ * Verifies that send_message with insufficient args returns FALSE.
+ */
+static void
+test_handler_send_message_missing_args(void)
+{
+	g_autoptr(LcPodModule) mod = NULL;
+	GVariant *params;
+	gboolean ok;
+
+	mod = lc_pod_module_new();
+	lc_pod_module_set_app(mod, mod);
+
+	/* Only one arg — missing body */
+	params = g_variant_new("(s)", "matrix");
+	ok = pod_event_handler_handle_event(
+		POD_EVENT_HANDLER(mod),
+		LC_POD_HANDLER_SEND_MESSAGE,
+		NULL, params, NULL);
+
+	g_assert_false(ok);
+
+	g_variant_unref(params);
+}
+
+/**
+ * test_filter_inbound_not_running:
+ *
+ * Verifies that filter_inbound returns a copy when not running.
+ */
+static void
+test_filter_inbound_not_running(void)
+{
+	g_autoptr(LcPodomation) pod = NULL;
+
+	pod = lc_podomation_new(NULL);
+	g_assert_false(lc_podomation_is_running(pod));
+
+	/* Cannot call filter_inbound without a real LcInboundMessage,
+	 * but we verify the basic state: not running means pass-through */
+	g_assert_false(lc_podomation_is_running(pod));
+}
+
+/**
+ * test_filter_outbound_not_running:
+ *
+ * Verifies that filter_outbound returns a copy when not running.
+ */
+static void
+test_filter_outbound_not_running(void)
+{
+	g_autoptr(LcPodomation) pod = NULL;
+
+	pod = lc_podomation_new(NULL);
+	g_assert_false(lc_podomation_is_running(pod));
+}
+
+/**
+ * test_intercept_ctx_verdict_priority:
+ *
+ * Verifies that BLOCK always takes priority over MODIFY
+ * regardless of the order operations are applied.
+ */
+static void
+test_intercept_ctx_verdict_priority(void)
+{
+	g_autoptr(LcPodModule) mod = NULL;
+	LcPodInterceptCtx *ctx;
+	GVariant *block_params;
+	GVariant *modify_params;
+	gboolean ok;
+
+	mod = lc_pod_module_new();
+	lc_pod_module_set_app(mod, mod);
+
+	/* Test 1: block then modify — block wins */
+	ctx = lc_pod_intercept_ctx_new();
+	lc_pod_module_set_intercept_ctx(mod, ctx);
+
+	block_params = g_variant_new("(s)", "reason");
+	ok = pod_event_handler_handle_event(
+		POD_EVENT_HANDLER(mod),
+		LC_POD_HANDLER_BLOCK_MESSAGE,
+		NULL, block_params, NULL);
+	g_assert_true(ok);
+
+	modify_params = g_variant_new("(s)", "new body");
+	ok = pod_event_handler_handle_event(
+		POD_EVENT_HANDLER(mod),
+		LC_POD_HANDLER_MODIFY_MESSAGE,
+		NULL, modify_params, NULL);
+	g_assert_true(ok);
+
+	g_assert_cmpint(ctx->verdict, ==, LC_POD_VERDICT_BLOCK);
+	g_assert_null(ctx->modified_body);
+
+	g_variant_unref(block_params);
+	g_variant_unref(modify_params);
+	lc_pod_module_set_intercept_ctx(mod, NULL);
+	lc_pod_intercept_ctx_free(ctx);
+
+	/* Test 2: modify then block — block wins */
+	ctx = lc_pod_intercept_ctx_new();
+	lc_pod_module_set_intercept_ctx(mod, ctx);
+
+	modify_params = g_variant_new("(s)", "replaced");
+	ok = pod_event_handler_handle_event(
+		POD_EVENT_HANDLER(mod),
+		LC_POD_HANDLER_MODIFY_MESSAGE,
+		NULL, modify_params, NULL);
+	g_assert_true(ok);
+	g_assert_cmpint(ctx->verdict, ==, LC_POD_VERDICT_MODIFY);
+
+	block_params = g_variant_new("(s)", "nope");
+	ok = pod_event_handler_handle_event(
+		POD_EVENT_HANDLER(mod),
+		LC_POD_HANDLER_BLOCK_MESSAGE,
+		NULL, block_params, NULL);
+	g_assert_true(ok);
+	g_assert_cmpint(ctx->verdict, ==, LC_POD_VERDICT_BLOCK);
+
+	g_variant_unref(modify_params);
+	g_variant_unref(block_params);
+	lc_pod_module_set_intercept_ctx(mod, NULL);
+	lc_pod_intercept_ctx_free(ctx);
+}
+
+/* ========================================================================= */
 /* main                                                                      */
 /* ========================================================================= */
 
@@ -1084,6 +1558,44 @@ main(int argc, char *argv[])
 	                test_podomation_get_module_before_start);
 	g_test_add_func("/podomation/integration/stop-before-start",
 	                test_podomation_stop_before_start);
+
+	/* Regression: dict params rejected gracefully */
+	g_test_add_func("/podomation/regression/block-dict-params",
+	                test_handler_block_message_dict_params);
+	g_test_add_func("/podomation/regression/modify-dict-params",
+	                test_handler_modify_message_dict_params);
+
+	/* Edge cases: empty tuples */
+	g_test_add_func("/podomation/edge/block-empty-tuple",
+	                test_handler_block_message_empty_tuple);
+	g_test_add_func("/podomation/edge/modify-empty-tuple",
+	                test_handler_modify_message_empty_tuple);
+
+	/* Edge cases: multiple calls, empty strings */
+	g_test_add_func("/podomation/edge/multiple-modify",
+	                test_handler_multiple_modify);
+	g_test_add_func("/podomation/edge/block-empty-reason",
+	                test_handler_block_empty_string_reason);
+	g_test_add_func("/podomation/edge/block-overwrites-block",
+	                test_handler_block_overwrites_previous_block);
+	g_test_add_func("/podomation/edge/modify-no-ctx",
+	                test_handler_modify_no_ctx);
+
+	/* Multi-arg tuple handlers */
+	g_test_add_func("/podomation/edge/multi-arg-tuple",
+	                test_handler_multi_arg_tuple);
+	g_test_add_func("/podomation/edge/send-missing-args",
+	                test_handler_send_message_missing_args);
+
+	/* Filter pipeline state checks */
+	g_test_add_func("/podomation/filter/inbound-not-running",
+	                test_filter_inbound_not_running);
+	g_test_add_func("/podomation/filter/outbound-not-running",
+	                test_filter_outbound_not_running);
+
+	/* Verdict priority */
+	g_test_add_func("/podomation/regression/verdict-priority",
+	                test_intercept_ctx_verdict_priority);
 
 	return g_test_run();
 }

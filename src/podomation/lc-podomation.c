@@ -78,31 +78,12 @@ build_event_dict(const gchar *first_key, ...)
 /* into a podomation event via lc_pod_module_emit_event().              */
 /* ------------------------------------------------------------------ */
 
-static void
-on_channel_message_received(LcChannelManager *manager,
-                            LcChannel        *channel,
-                            LcInboundMessage *msg,
-                            gpointer          user_data)
-{
-	LcPodomation *self = user_data;
-	GVariant *data;
-
-	(void)manager;
-
-	if (!self->running || self->module == NULL)
-		return;
-
-	data = build_event_dict(
-		"sender",    g_variant_new_string(S(lc_inbound_message_get_sender_id(msg))),
-		"channel",   g_variant_new_string(S(lc_channel_get_id(channel))),
-		"room",      g_variant_new_string(S(lc_inbound_message_get_room_id(msg))),
-		"body",      g_variant_new_string(S(lc_inbound_message_get_body(msg))),
-		"thread_id", g_variant_new_string(S(lc_inbound_message_get_thread_id(msg))),
-		NULL);
-
-	lc_pod_module_emit_event(self->module,
-	                         LC_POD_EVENT_MESSAGE_RECEIVED, data);
-}
+/*
+ * on_channel_message_received removed: on_message events are now
+ * emitted exclusively by lc_podomation_filter_inbound(), which
+ * provides the intercept context needed for block_message / modify_message.
+ * This avoids double-emission and ensures handlers can filter messages.
+ */
 
 static void
 on_connection_changed(LcChannel *channel,
@@ -291,13 +272,10 @@ wire_signals(LcPodomation *self)
 	if (self->app == NULL)
 		return;
 
-	/* Channel manager — message-received and channel-registered */
+	/* Channel manager — channel-registered (message-received is
+	 * handled via lc_podomation_filter_inbound in the pipeline) */
 	chan_mgr = lc_app_get_channel_manager(self->app);
 	if (chan_mgr != NULL) {
-		id = g_signal_connect(chan_mgr, "message-received",
-		                      G_CALLBACK(on_channel_message_received), self);
-		lc_pod_module_track_signal(self->module, chan_mgr, id);
-
 		id = g_signal_connect(chan_mgr, "channel-registered",
 		                      G_CALLBACK(on_channel_registered), self);
 		lc_pod_module_track_signal(self->module, chan_mgr, id);
@@ -444,6 +422,15 @@ lc_podomation_start(LcPodomation *self, GError **error)
 
 	/* Create engine */
 	self->engine = pod_engine_new();
+
+	/*
+	 * Force synchronous handler dispatch.  The default
+	 * handler_timeout_seconds (30) wraps every handler in a GTask
+	 * thread + nested g_main_loop_run, which re-enters the main
+	 * context inside a signal handler and breaks message delivery.
+	 */
+	pod_config_set_handler_timeout_seconds(
+		pod_engine_get_config(self->engine), 0);
 
 	/* Load embedded podomation config if present */
 	if (self->config_yaml != NULL && self->config_yaml[0] != '\0') {
