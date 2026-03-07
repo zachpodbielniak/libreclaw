@@ -35,7 +35,7 @@ clean:
 	rm -f $(PROJECT_NAME)-1.0.pc
 	$(MAKE) -C $(AI_GLIB_DIR) clean 2>/dev/null || true
 	$(MAKE) -C $(YAML_GLIB_DIR) clean 2>/dev/null || true
-	$(MAKE) -C $(PODOMATION_DIR) clean 2>/dev/null || true
+	$(MAKE) -C $(PODOMATION_DIR) clean DEBUG=0 2>/dev/null || true
 
 # Clean everything including deps
 .PHONY: clean-all
@@ -44,7 +44,7 @@ clean-all:
 	rm -f $(PROJECT_NAME)-1.0.pc
 	$(MAKE) -C $(AI_GLIB_DIR) clean 2>/dev/null || true
 	$(MAKE) -C $(YAML_GLIB_DIR) clean 2>/dev/null || true
-	$(MAKE) -C $(PODOMATION_DIR) clean 2>/dev/null || true
+	$(MAKE) -C $(PODOMATION_DIR) clean DEBUG=0 2>/dev/null || true
 
 # Distclean rule
 .PHONY: distclean

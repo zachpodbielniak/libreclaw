@@ -189,7 +189,7 @@ $(YAML_GLIB_STATIC):
 
 $(PODOMATION_STATIC):
 	@echo "Building podomation..."
-	$(MAKE) -C $(PODOMATION_DIR) static
+	$(MAKE) -C $(PODOMATION_DIR) static DEBUG=0
 
 # ============================================================
 # Client library + binary (liblc-client-1.0 + libreclaw_client)
