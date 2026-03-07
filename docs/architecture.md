@@ -40,6 +40,11 @@ covers the internals.
 │                          │  │ LcAgentContext       │ │
 │                          │  │ (system prompt)      │ │
 │                          │  └──────────────────────┘ │
+│                          │                           │
+│                          │  ┌──────────────────────┐ │
+│                          │  │ LcPodomation         │ │
+│                          │  │ (DSL event pipeline) │ │
+│                          │  └──────────────────────┘ │
 └──────────────────────────────────────────────────────┘
 ```
 
@@ -133,15 +138,18 @@ Bootstrap sequence (`lc_app_run`):
 6. Start cron scheduler
 7. Load and activate plugins (scan dirs, register channel plugins,
    categorize filter/command plugins)
-8. Connect all channels
-9. Run GMainLoop
+8. Start podomation engine (if enabled): load embedded config,
+   register lc_event module, parse DSL, connect signals
+9. Connect all channels
+10. Run GMainLoop
 
 Shutdown sequence (`lc_app_quit`):
 
-1. Deactivate plugins (reverse load order)
-2. Clear cron scheduler
-3. Disconnect all channels
-4. Persist sessions to disk
+1. Stop podomation engine (disconnect signals, graceful shutdown)
+2. Deactivate plugins (reverse load order)
+3. Clear cron scheduler
+4. Disconnect all channels
+5. Persist sessions to disk
 
 **LcRouter** -- Resolves an `LcInboundMessage` into a session key
 string. The key format is `"channel:room:sender"` for channel messages,
@@ -324,6 +332,29 @@ the AI session is bypassed entirely.
 
 See [Plugin Development](plugins.md) for a full guide.
 
+### Podomation Integration (`src/podomation/`)
+
+**LcPodomation** -- Embeds a `PodEngine` into the application, bridging
+libreclaw's GObject signals into podomation's DSL-driven event pipeline.
+When enabled, creates a PodEngine from the embedded config, registers
+the `lc_event` module, connects to component signals, and starts the
+engine alongside the application lifecycle. Provides synchronous
+in-flight message filtering (block or modify messages before processing).
+
+**LcPodModule** -- The `lc_event` module implementation. Implements both
+`PodEventSource` and `PodEventHandler` interfaces. Emits 20 event types
+(messages, provider health, sessions, channels, cron, etc.) and handles
+12 actions (send messages, block/modify in-flight messages, set models,
+reset sessions, etc.).
+
+**LcPodInterceptCtx** -- Mutable context for synchronous in-flight
+message interception. Shared between the message filter and the
+podomation handler during event dispatch. Carries the verdict (ALLOW,
+BLOCK, MODIFY) and any modified body or block reason.
+
+See [Podomation Integration](podomation.md) for configuration and DSL
+usage.
+
 ## Dependencies
 
 | Dependency | Type | Purpose |
@@ -337,6 +368,7 @@ See [Plugin Development](plugins.md) for a full guide.
 | json-glib-1.0 | System | JSON parsing for Matrix sync responses |
 | ai-glib | Bundled | AI CLI wrappers (`AiClaudeCodeClient`, `AiOpenCodeClient`) |
 | yaml-glib | Bundled | YAML config parsing and session persistence |
+| podomation | Bundled | DSL-driven event pipeline engine |
 
 ### Bundled Submodules
 
@@ -353,6 +385,13 @@ selection, and session resume. Prompts are piped via stdin to avoid
 libyaml. Provides `YamlParser`, `YamlDocument`, `YamlNode`,
 `YamlMapping`, `YamlSequence`. Built via `make -C deps/yaml-glib
 lib-static`.
+
+**podomation** (`deps/podomation/`) -- DSL-driven event pipeline engine.
+Provides `PodEngine`, `PodPod`, `PodBinding`, DSL parser, and module
+interfaces (`PodEventSource`, `PodEventHandler`). LibreClaw embeds its
+config directly in `config.yaml` under `podomation.config` and registers
+the `lc_event` module for bidirectional signal bridging. Built via
+`make -C deps/podomation static`.
 
 ## Build System
 
@@ -426,13 +465,15 @@ build/
 - `LcApp`, `LcRouter`, `LcChannelManager`, `LcMatrixChannel`,
   `LcLocalChannel`, `LcSessionManager`, `LcSession`,
   `LcMessageTracker`, `LcCronScheduler`, `LcConfig`,
-  `LcAgentContext`, `LcPluginManager`
+  `LcAgentContext`, `LcPluginManager`, `LcPodomation`,
+  `LcPodModule`
 
 ### Boxed Types (`G_DEFINE_BOXED_TYPE`)
 
 - `LcInboundMessage`, `LcOutboundMessage`, `LcSessionKey`,
   `LcCronJob`, `LcChannelInfo`, `LcAttachment`, `LcHooks`,
-  `LcRoutingConfig`, `LcTierMapping`, `LcRouteDecision`
+  `LcRoutingConfig`, `LcTierMapping`, `LcRouteDecision`,
+  `LcPodInterceptCtx`
 
 ### Enumerations
 
@@ -447,6 +488,7 @@ build/
 | `LcChannelCapability` | `SEND_TEXT`, `SEND_HTML`, `TYPING_INDICATOR`, `THREADS`, `REACTIONS`, `ATTACHMENTS` (bitmask) |
 | `LcRoutingProfile` | `OFF`, `ECO`, `AUTO`, `PREMIUM`, `FREE` |
 | `LcRoutingMode` | `SENDER_ROOM`, `ROOM` |
+| `LcPodVerdict` | `ALLOW`, `BLOCK`, `MODIFY` |
 
 ## Error Handling
 
@@ -566,9 +608,13 @@ libreclaw/
 │   │   ├── lc-message-filter.{h,c}    # Message filter interface
 │   │   ├── lc-command-handler.{h,c}   # Command handler interface
 │   │   └── lc-health-monitor.{h,c}    # Health monitoring interface
-│   └── plugin/
-│       ├── lc-plugin.{h,c}            # Plugin base class
-│       └── lc-plugin-manager.{h,c}    # Plugin loader/manager
+│   ├── plugin/
+│   │   ├── lc-plugin.{h,c}            # Plugin base class
+│   │   └── lc-plugin-manager.{h,c}    # Plugin loader/manager
+│   └── podomation/
+│       ├── lc-podomation.{h,c}        # Engine integration
+│       ├── lc-pod-module.{h,c}        # lc_event source/handler module
+│       └── lc-pod-event-types.{h,c}   # Event names, handler names, verdict
 ├── clients/
 │   └── cli/
 │       └── main.c                      # CLI entry point
@@ -579,7 +625,8 @@ libreclaw/
 ├── tests/                              # GTest unit tests (13 suites)
 ├── deps/
 │   ├── ai-glib/                        # AI provider library (submodule)
-│   └── yaml-glib/                      # YAML parser (submodule)
+│   ├── yaml-glib/                      # YAML parser (submodule)
+│   └── podomation/                     # DSL event pipeline (submodule)
 ├── data/
 │   ├── default-config.yaml             # Full example config
 │   └── test-local-config.yaml          # Minimal test config

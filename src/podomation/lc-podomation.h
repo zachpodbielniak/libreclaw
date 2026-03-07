@@ -19,12 +19,20 @@
  *      DSL rules to block or modify messages before processing
  *   5. Starts/stops the engine with the application lifecycle
  *
- * Usage from LcApp:
+ * C usage from LcApp:
  *   LcPodomation *pod = lc_podomation_new(config);
  *   lc_podomation_set_app(pod, app);
  *   lc_podomation_start(pod, &error);
  *   ...
  *   lc_podomation_stop(pod);
+ *
+ * DSL usage (in config.yaml under podomation.config.pods):
+ *   pod lc = lc_event->new();
+ *   lc->on_message where event->sender == "spambot"
+ *       => lc_event->block_message("Blocked sender");
+ *   lc->on_provider_unhealthy
+ *       => lc_event->send_message("matrix", "!ops:server.com",
+ *              "Provider {event->provider} is UNHEALTHY");
  */
 
 #pragma once

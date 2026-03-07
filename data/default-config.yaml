@@ -961,80 +961,71 @@ session:
 # podomation:
 #   enabled: true
 #
-#   # Embedded podomation engine configuration.
-#   # This is the same structure as podomation's own config.yaml,
-#   # nested directly under "podomation.config" so everything
-#   # lives in one file.
+#   # The pods: section contains DSL rules. The lc_event module
+#   # is automatically registered; declare a pod to bind to it:
+#   #
+#   #   pod lc = lc_event->new();
+#   #
+#   # Then use lc->event_name to react to libreclaw events and
+#   # lc_event->handler_name() to invoke actions.
+#   #
+#   # See the podomation DSL reference for full syntax:
+#   #   pod name = module->new(args);
+#   #   name->event => module->handler(args);
+#   #   name->event where event->field == "value" => handler();
+#   #   {event->field} for event data interpolation
+#   #   ${ENV_VAR} for environment variable interpolation
 #   config:
 #     engine:
 #       log_level: info
 #       graceful_shutdown_timeout: 5
-#     # module_paths:
-#     #   - /usr/lib64/podomation/modules
-#     pods: |
-#       # Define your automation pods here (DSL rules)
-#       # Example:
-#       # pod timer1 = timer_event->new(1000);
-#       # timer1->on_tick => print->string_line("hello world");
 #     modules:
 #       lc_event:
 #         enabled: true
+#     pods: |
+#       # Declare a pod bound to the lc_event module
+#       pod lc = lc_event->new();
 #
-#   # Inline DSL text — parsed into the engine after config.
-#   # This is a convenience shorthand; it is equivalent to
-#   # putting the same text in config.pods above.
-#   dsl: |
-#     # Block messages containing banned patterns
-#     # on on_message {
-#     #   if body contains "SPAM" {
-#     #     block_message("Spam detected")
-#     #   }
-#     # }
+#       # --- Message filtering ---
 #
-#     # Notify admin room when a provider goes unhealthy
-#     # on on_provider_unhealthy {
-#     #   send_message(
-#     #     channel: "matrix",
-#     #     room: "!ops:matrix.example.com",
-#     #     body: "Provider ${provider} is UNHEALTHY"
-#     #   )
-#     # }
+#       # Block messages from a specific sender
+#       lc->on_message where event->sender == "spambot"
+#           => lc_event->block_message("Blocked sender");
 #
-#     # Auto-reset sessions that exceed a model threshold
-#     # on on_session_created {
-#     #   set_model(session_key: session_key, model: "sonnet")
-#     # }
+#       # Rewrite outbound responses containing sensitive text
+#       lc->on_response where event->body == "CONFIDENTIAL"
+#           => lc_event->modify_message("[REDACTED]");
 #
-#     # Log all delivery failures
-#     # on on_message_failed {
-#     #   send_notice(
-#     #     channel: "matrix",
-#     #     room: "!logs:matrix.example.com",
-#     #     body: "Delivery failed for ${channel}/${room}: ${error}"
-#     #   )
-#     # }
+#       # --- Provider health monitoring ---
 #
-#     # Content filtering: rewrite outbound responses
-#     # on on_response {
-#     #   if body contains "CONFIDENTIAL" {
-#     #     modify_message("[REDACTED]")
-#     #   }
-#     # }
+#       # Notify admin room when a provider goes unhealthy
+#       lc->on_provider_unhealthy
+#           => lc_event->send_message("matrix", "!ops:matrix.example.com",
+#                  "Provider {event->provider} is UNHEALTHY");
 #
-#     # Budget alerting
-#     # on on_budget_exceeded {
-#     #   send_message(
-#     #     channel: "matrix",
-#     #     room: "!admin:matrix.example.com",
-#     #     body: "Budget exceeded for ${channel}/${room}: ${consumed}/${limit} tokens"
-#     #   )
-#     # }
+#       # --- Session management ---
 #
-#     # DLQ monitoring
-#     # on on_dlq_exhausted {
-#     #   send_notice(
-#     #     channel: "matrix",
-#     #     room: "!ops:matrix.example.com",
-#     #     body: "DLQ: message ${message_id} exhausted after ${attempt_count} retries: ${last_error}"
-#     #   )
-#     # }
+#       # Set default model for new sessions
+#       lc->on_session_created
+#           => lc_event->set_model("{event->session_key}", "sonnet");
+#
+#       # --- Delivery failure logging ---
+#
+#       # Log delivery failures as notices
+#       lc->on_message_failed
+#           => lc_event->send_notice("matrix", "!logs:matrix.example.com",
+#                  "Delivery failed: {event->channel}/{event->room} - {event->error}");
+#
+#       # --- Budget alerting ---
+#
+#       # Alert when cost budget is exceeded
+#       lc->on_budget_exceeded
+#           => lc_event->send_message("matrix", "!admin:matrix.example.com",
+#                  "Budget exceeded: {event->channel}/{event->room} - {event->consumed}/{event->limit} tokens");
+#
+#       # --- DLQ monitoring ---
+#
+#       # Alert when dead letter exhausts retries
+#       lc->on_dlq_exhausted
+#           => lc_event->send_notice("matrix", "!ops:matrix.example.com",
+#                  "DLQ: msg {event->message_id} exhausted after {event->attempt_count} retries: {event->last_error}");

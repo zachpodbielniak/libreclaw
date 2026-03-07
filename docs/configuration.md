@@ -1499,6 +1499,158 @@ guardian:
 
 ---
 
+## Section: `podomation`
+
+Integrates the [podomation](https://github.com/example/podomation) DSL-driven
+event pipeline into libreclaw. When enabled, a `PodEngine` runs alongside the
+application, bridging libreclaw signals into podomation's declarative automation
+rules. This allows you to write DSL rules that react to events (messages,
+provider health changes, session lifecycle, etc.) and invoke actions (send
+messages, block/modify in-flight messages, change models) without code changes.
+
+See [Podomation Integration](podomation.md) for a full guide.
+
+### Top-Level Keys
+
+| Key | Type | Default | Description |
+|-----|------|---------|-------------|
+| `enabled` | boolean | `false` | Enable the podomation engine |
+
+### Embedded Config (`podomation.config`)
+
+The `config` sub-key holds a standard podomation engine configuration,
+embedded directly in libreclaw's config file. This is the same structure
+as podomation's standalone `config.yaml`.
+
+| Key | Type | Default | Description |
+|-----|------|---------|-------------|
+| `config.engine.log_level` | string | `"info"` | Engine log level (`debug`, `info`, `warning`, `error`) |
+| `config.engine.graceful_shutdown_timeout` | integer | `5` | Seconds to wait for graceful shutdown |
+| `config.modules.lc_event.enabled` | boolean | `true` | Enable the `lc_event` bridge module |
+| `config.pods` | string (block scalar) | `""` | DSL rules (see below) |
+
+### The `lc_event` Module
+
+The `lc_event` module is automatically registered by libreclaw. It implements
+both event source and event handler interfaces, bridging libreclaw's GObject
+signals into podomation's DSL.
+
+**Event sources** (libreclaw signals that trigger DSL rules):
+
+| Event | Payload Fields | Description |
+|-------|---------------|-------------|
+| `on_message` | `sender`, `channel`, `room`, `body`, `thread_id`, `origin` | Inbound message received (before AI) |
+| `on_response` | `session_key`, `body`, `html_body`, `model`, `channel`, `room` | AI response generated (before delivery) |
+| `on_message_delivered` | `channel`, `room`, `body` | Message successfully delivered |
+| `on_message_failed` | `channel`, `room`, `body`, `error` | Message delivery failed |
+| `on_provider_healthy` | `provider` | Provider recovered to HEALTHY |
+| `on_provider_degraded` | `provider`, `consecutive_failures` | Provider entered DEGRADED state |
+| `on_provider_unhealthy` | `provider`, `consecutive_failures` | Provider entered UNHEALTHY state |
+| `on_session_created` | `session_key`, `model` | New session created |
+| `on_session_destroyed` | `session_key` | Session expired or removed |
+| `on_channel_connected` | `channel_id` | Channel connected |
+| `on_channel_disconnected` | `channel_id` | Channel disconnected |
+| `on_channel_error` | `channel_id`, `error` | Channel error occurred |
+| `on_config_reloaded` | `config_path` | Configuration hot-reloaded |
+| `on_hook_error` | `hook_point`, `channel`, `room`, `error`, `failed_count` | Hook execution failed |
+| `on_budget_exceeded` | `channel`, `room`, `limit`, `consumed` | Cost budget limit exceeded |
+| `on_loop_detected` | `body`, `sender`, `room`, `count` | Loop detection triggered |
+| `on_cron_fired` | `job_name`, `schedule`, `payload_kind` | Cron job fired |
+| `on_queue_overflow` | `session_key`, `queue_depth`, `overflow_behavior` | Session queue backpressure |
+| `on_dlq_exhausted` | `message_id`, `channel`, `room`, `attempt_count`, `last_error` | Dead letter exhausted retries |
+| `on_dlq_retry` | `message_id`, `channel`, `room`, `attempt_count` | Dead letter ready for retry |
+
+**Handler actions** (actions DSL rules can invoke on libreclaw):
+
+| Handler | Arguments | Description |
+|---------|-----------|-------------|
+| `send_message` | `channel`, `room`, `body` | Send a message to a channel/room |
+| `send_notice` | `channel`, `room`, `body` | Send a system notice |
+| `block_message` | `reason` | Block in-flight message (on_message/on_response only) |
+| `modify_message` | `new_body` | Replace in-flight message body |
+| `set_model` | `session_key`, `model` | Change AI model for a session |
+| `session_reset` | `session_key` | Clear a session's conversation |
+| `reload_config` | *(none)* | Trigger config hot-reload |
+| `get_budget` | `channel`, `room` | Query budget usage (returns percent, used, remaining, limit) |
+| `inject_system_prompt` | `session_key`, `text` | Inject text into session system prompt |
+| `dump_sessions` | *(none)* | Get active sessions as JSON |
+| `dump_providers` | *(none)* | Get provider health as JSON |
+| `reset_provider` | `provider` | Reset provider health state |
+
+### In-Flight Message Filtering
+
+The `on_message` and `on_response` events support synchronous interception.
+DSL rules bound to these events can call `block_message("reason")` to drop
+a message, or `modify_message("new body")` to rewrite it before AI processing
+or delivery. If both block and modify are called, block takes priority.
+
+### DSL Syntax
+
+DSL rules are written in the `pods:` block scalar using podomation's DSL.
+The `lc_event` module must be declared as a pod before binding events:
+
+```
+pod lc = lc_event->new();
+```
+
+Then bind events to handlers:
+
+```
+# Simple binding
+lc->on_provider_unhealthy
+    => lc_event->send_message("matrix", "!ops:example.com",
+           "Provider {event->provider} is UNHEALTHY");
+
+# With where clause for filtering
+lc->on_message where event->sender == "spambot"
+    => lc_event->block_message("Blocked sender");
+
+# Event data interpolation uses {event->field}
+lc->on_message_failed
+    => lc_event->send_notice("matrix", "!logs:example.com",
+           "Failed: {event->channel}/{event->room} - {event->error}");
+```
+
+See the [Podomation DSL Reference](../deps/podomation/docs/dsl-reference.md)
+for full syntax including variables, result capture, conditionals, pipe
+chains, where clauses, and circuit breakers.
+
+### Full Example
+
+```yaml
+podomation:
+  enabled: true
+  config:
+    engine:
+      log_level: info
+      graceful_shutdown_timeout: 5
+    modules:
+      lc_event:
+        enabled: true
+    pods: |
+      pod lc = lc_event->new();
+
+      # Block messages from a specific sender
+      lc->on_message where event->sender == "spambot"
+          => lc_event->block_message("Blocked sender");
+
+      # Notify admin room when a provider goes unhealthy
+      lc->on_provider_unhealthy
+          => lc_event->send_message("matrix", "!ops:example.com",
+                 "Provider {event->provider} is UNHEALTHY");
+
+      # Set default model for new sessions
+      lc->on_session_created
+          => lc_event->set_model("{event->session_key}", "sonnet");
+
+      # Alert when cost budget is exceeded
+      lc->on_budget_exceeded
+          => lc_event->send_message("matrix", "!admin:example.com",
+                 "Budget exceeded: {event->consumed}/{event->limit} tokens");
+```
+
+---
+
 ## Audit Log
 
 When `persist_dir` is configured, all significant actions are logged
