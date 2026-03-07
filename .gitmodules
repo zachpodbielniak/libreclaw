@@ -9,4 +9,4 @@
 	url = git@gitlab.com:copyleft-games/mcp-glib.git
 [submodule "deps/podomation"]
 	path = deps/podomation
-	url = /var/home/zach/source/projects/podomation
+	url = git@gitlab.com:zachpodbielniak/podomation.git
