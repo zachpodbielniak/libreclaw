@@ -134,6 +134,10 @@ LIB_SOURCES = \
 	$(SRCDIR)/db/lc-postgres-database.c \
 	$(SRCDIR)/routing/lc-routing-config.c \
 	$(SRCDIR)/routing/lc-smart-router.c \
+	$(SRCDIR)/routing/lc-provider-health.c \
+	$(SRCDIR)/routing/lc-cost-budget.c \
+	$(SRCDIR)/core/lc-delivery-queue.c \
+	$(SRCDIR)/core/lc-loop-detector.c \
 	$(SRCDIR)/guardian/lc-guardian.c \
 	$(SRCDIR)/guardian/lc-guardian-result.c \
 	$(SRCDIR)/guardian/lc-guardian-constraint.c \

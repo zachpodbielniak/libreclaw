@@ -27,6 +27,7 @@ struct _LcCronJob {
     gchar             *output_thread;    /* nullable */
     gboolean           suppress_heartbeat_ok;
     gchar             *model;            /* nullable: per-job model override */
+    guint              max_concurrent;   /* 0 = unlimited */
 };
 
 G_DEFINE_BOXED_TYPE(LcCronJob, lc_cron_job,
@@ -105,17 +106,23 @@ lc_cron_job_copy(const LcCronJob *job)
 {
     g_return_val_if_fail(job != NULL, NULL);
 
-    return lc_cron_job_new(job->name,
-                           job->interval_seconds,
-                           job->schedule,
-                           job->payload_kind,
-                           job->payload,
-                           job->enabled,
-                           job->output_channel,
-                           job->output_room,
-                           job->output_thread,
-                           job->suppress_heartbeat_ok,
-                           job->model);
+    {
+        LcCronJob *copy;
+
+        copy = lc_cron_job_new(job->name,
+                               job->interval_seconds,
+                               job->schedule,
+                               job->payload_kind,
+                               job->payload,
+                               job->enabled,
+                               job->output_channel,
+                               job->output_room,
+                               job->output_thread,
+                               job->suppress_heartbeat_ok,
+                               job->model);
+        copy->max_concurrent = job->max_concurrent;
+        return copy;
+    }
 }
 
 /**
@@ -312,4 +319,19 @@ lc_cron_job_get_model(const LcCronJob *job)
 {
     g_return_val_if_fail(job != NULL, NULL);
     return job->model;
+}
+
+guint
+lc_cron_job_get_max_concurrent(const LcCronJob *job)
+{
+    g_return_val_if_fail(job != NULL, 0);
+    return job->max_concurrent;
+}
+
+void
+lc_cron_job_set_max_concurrent(LcCronJob *job,
+                               guint      max_concurrent)
+{
+    g_return_if_fail(job != NULL);
+    job->max_concurrent = max_concurrent;
 }

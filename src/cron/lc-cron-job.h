@@ -226,6 +226,30 @@ lc_cron_job_get_suppress_heartbeat_ok(const LcCronJob *job);
 const gchar *
 lc_cron_job_get_model(const LcCronJob *job);
 
+/**
+ * lc_cron_job_get_max_concurrent:
+ * @job: an #LcCronJob
+ *
+ * Returns the maximum number of concurrent executions allowed for
+ * this job. When the limit is reached, further triggers are skipped
+ * until a running instance finishes. A value of 0 means unlimited.
+ *
+ * Returns: the max concurrent count (0 = unlimited)
+ */
+guint
+lc_cron_job_get_max_concurrent(const LcCronJob *job);
+
+/**
+ * lc_cron_job_set_max_concurrent:
+ * @job: an #LcCronJob
+ * @max_concurrent: maximum concurrent executions (0 = unlimited)
+ *
+ * Sets the overlap prevention limit for this job.
+ */
+void
+lc_cron_job_set_max_concurrent(LcCronJob *job,
+                               guint      max_concurrent);
+
 G_DEFINE_AUTOPTR_CLEANUP_FUNC(LcCronJob, lc_cron_job_free)
 
 G_END_DECLS

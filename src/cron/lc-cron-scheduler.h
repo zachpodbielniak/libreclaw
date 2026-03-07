@@ -114,6 +114,43 @@ gboolean
 lc_cron_expression_matches(const gchar     *schedule,
                            const struct tm *when);
 
+/**
+ * lc_cron_scheduler_job_started:
+ * @self: an #LcCronScheduler
+ * @job_name: the name of the job that started executing
+ *
+ * Increments the running count for the named job. Call this from
+ * the "job-triggered" signal handler when execution begins.
+ */
+void
+lc_cron_scheduler_job_started(LcCronScheduler *self,
+                              const gchar     *job_name);
+
+/**
+ * lc_cron_scheduler_job_finished:
+ * @self: an #LcCronScheduler
+ * @job_name: the name of the job that finished
+ *
+ * Decrements the running count for the named job. Call this when
+ * the job execution completes (success or failure).
+ */
+void
+lc_cron_scheduler_job_finished(LcCronScheduler *self,
+                               const gchar     *job_name);
+
+/**
+ * lc_cron_scheduler_get_running_count:
+ * @self: an #LcCronScheduler
+ * @job_name: the name of the job
+ *
+ * Returns the current number of running instances of the named job.
+ *
+ * Returns: the running count
+ */
+guint
+lc_cron_scheduler_get_running_count(LcCronScheduler *self,
+                                    const gchar     *job_name);
+
 /*
  * Signals:
  *

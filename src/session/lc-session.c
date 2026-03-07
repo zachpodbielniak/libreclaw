@@ -92,6 +92,10 @@ struct _LcSession
     gchar               *prompt_preview;  /* first ~50 chars of initial prompt */
     gint64               created_at;      /* unix timestamp of session creation */
 
+    /* Backpressure */
+    guint                max_queue_depth;  /* 0 = unlimited */
+    LcQueueOverflowBehavior overflow_behavior;
+
     /* Smart routing */
     LcRoutingConfig     *routing_config;  /* nullable: owned copy */
     LcRoutingProfile     routing_profile;
@@ -1135,6 +1139,48 @@ lc_session_process_message_async(
         }
     }
 
+    /* Backpressure: enforce max queue depth */
+    if (self->max_queue_depth > 0 &&
+        g_queue_get_length(self->message_queue) >= self->max_queue_depth)
+    {
+        if (self->overflow_behavior == LC_QUEUE_OVERFLOW_DROP_OLDEST) {
+            QueuedMessage *oldest;
+            GTask         *reject_task;
+
+            oldest = (QueuedMessage *)g_queue_pop_head(self->message_queue);
+            if (oldest != NULL) {
+                g_warning("Session '%s': queue full (%u), dropping oldest message",
+                          self->session_key, self->max_queue_depth);
+
+                /* Notify the dropped message's caller with an error */
+                reject_task = g_task_new(self, oldest->cancellable,
+                                         oldest->cb, oldest->data);
+                g_task_return_new_error(reject_task,
+                                        LC_ERROR,
+                                        LC_ERROR_QUEUE_FULL,
+                                        "Message dropped: queue overflow "
+                                        "(depth %u)", self->max_queue_depth);
+                g_object_unref(reject_task);
+                queued_message_free(oldest);
+            }
+        } else {
+            /* LC_QUEUE_OVERFLOW_REJECT: reject the new message */
+            GTask *reject_task;
+
+            g_warning("Session '%s': queue full (%u), rejecting new message",
+                      self->session_key, self->max_queue_depth);
+
+            reject_task = g_task_new(self, cancellable, cb, data);
+            g_task_return_new_error(reject_task,
+                                    LC_ERROR,
+                                    LC_ERROR_QUEUE_FULL,
+                                    "Message rejected: queue full "
+                                    "(depth %u)", self->max_queue_depth);
+            g_object_unref(reject_task);
+            return;
+        }
+    }
+
     /* Enqueue the message */
     qm = queued_message_new(msg, cancellable, cb, data);
     g_queue_push_tail(self->message_queue, qm);
@@ -1408,6 +1454,34 @@ lc_session_set_created_at(LcSession *self, gint64 created_at)
 {
     g_return_if_fail(LC_IS_SESSION(self));
     self->created_at = created_at;
+}
+
+/* ---- Backpressure ---- */
+
+void
+lc_session_set_max_queue_depth(LcSession               *self,
+                               guint                     max_depth,
+                               LcQueueOverflowBehavior   overflow)
+{
+    g_return_if_fail(LC_IS_SESSION(self));
+
+    self->max_queue_depth   = max_depth;
+    self->overflow_behavior = overflow;
+
+    if (max_depth > 0) {
+        g_info("Session '%s': backpressure set to depth=%u, overflow=%s",
+               self->session_key, max_depth,
+               overflow == LC_QUEUE_OVERFLOW_DROP_OLDEST
+                   ? "drop-oldest" : "reject");
+    }
+}
+
+guint
+lc_session_get_max_queue_depth(LcSession *self)
+{
+    g_return_val_if_fail(LC_IS_SESSION(self), 0);
+
+    return self->max_queue_depth;
 }
 
 /* ---- Smart routing ---- */

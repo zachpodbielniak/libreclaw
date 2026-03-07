@@ -40,6 +40,11 @@
 
 #include "routing/lc-routing-config.h"
 #include "routing/lc-smart-router.h"
+#include "routing/lc-provider-health.h"
+#include "routing/lc-cost-budget.h"
+
+#include "core/lc-delivery-queue.h"
+#include "core/lc-loop-detector.h"
 
 #include "guardian/lc-guardian-result.h"
 #include "guardian/lc-guardian-constraint.h"

@@ -73,6 +73,7 @@ struct _LcCronScheduler {
 
     GPtrArray  *jobs;           /* element-type LcCronJob (owned copies) */
     GHashTable *timer_ids;      /* gchar* job_name -> GUINT_TO_POINTER(source_id) */
+    GHashTable *running_counts; /* gchar* job_name -> GUINT_TO_POINTER(count) */
     gboolean    running;
     guint       cron_timer_id;  /* minute-tick timer for schedule-mode jobs; 0 if inactive */
 };
@@ -116,6 +117,34 @@ find_job_by_name(
 }
 
 /**
+ * job_can_run:
+ *
+ * Checks overlap prevention: returns %TRUE if the job is allowed to
+ * run given its max_concurrent setting and current running count.
+ */
+static gboolean
+job_can_run(LcCronScheduler *self, LcCronJob *job)
+{
+    guint max_concurrent;
+    guint running;
+
+    max_concurrent = lc_cron_job_get_max_concurrent(job);
+    if (max_concurrent == 0)
+        return TRUE;
+
+    running = GPOINTER_TO_UINT(g_hash_table_lookup(
+        self->running_counts, lc_cron_job_get_name(job)));
+
+    if (running >= max_concurrent) {
+        g_info("Cron: skipping '%s' — %u/%u instances already running",
+               lc_cron_job_get_name(job), running, max_concurrent);
+        return FALSE;
+    }
+
+    return TRUE;
+}
+
+/**
  * on_job_timer:
  * @user_data: a #CronTimerData pointer
  *
@@ -138,6 +167,9 @@ on_job_timer(gpointer user_data)
     job = find_job_by_name(scheduler, data->job_name);
     if (job == NULL)
         return G_SOURCE_REMOVE;
+
+    if (!job_can_run(scheduler, job))
+        return G_SOURCE_CONTINUE;
 
     g_signal_emit(scheduler, signals[SIGNAL_JOB_TRIGGERED], 0, job);
     return G_SOURCE_CONTINUE;
@@ -384,6 +416,9 @@ on_cron_minute_tick(gpointer user_data)
             continue;
 
         if (cron_expression_matches(schedule, &tm_now)) {
+            if (!job_can_run(self, job))
+                continue;
+
             g_debug("Cron schedule '%s' matched at %02d:%02d — firing",
                     lc_cron_job_get_name(job),
                     tm_now.tm_hour, tm_now.tm_min);
@@ -442,6 +477,7 @@ lc_cron_scheduler_dispose(GObject *object)
 
     g_clear_pointer(&self->jobs, g_ptr_array_unref);
     g_clear_pointer(&self->timer_ids, g_hash_table_unref);
+    g_clear_pointer(&self->running_counts, g_hash_table_unref);
 
     G_OBJECT_CLASS(lc_cron_scheduler_parent_class)->dispose(object);
 }
@@ -480,6 +516,9 @@ lc_cron_scheduler_init(LcCronScheduler *self)
         (GDestroyNotify)lc_cron_job_free
     );
     self->timer_ids = g_hash_table_new_full(
+        g_str_hash, g_str_equal, g_free, NULL
+    );
+    self->running_counts = g_hash_table_new_full(
         g_str_hash, g_str_equal, g_free, NULL
     );
     self->running       = FALSE;
@@ -676,4 +715,83 @@ lc_cron_scheduler_list_jobs(LcCronScheduler *self)
     }
 
     return g_list_reverse(list);
+}
+
+/**
+ * lc_cron_scheduler_job_started:
+ * @self: an #LcCronScheduler
+ * @job_name: the name of the job that started executing
+ *
+ * Increments the running count for the named job. Call this when
+ * a job-triggered handler begins execution so that the overlap
+ * prevention logic can track concurrency.
+ */
+void
+lc_cron_scheduler_job_started(LcCronScheduler *self,
+                              const gchar     *job_name)
+{
+    guint count;
+
+    g_return_if_fail(LC_IS_CRON_SCHEDULER(self));
+    g_return_if_fail(job_name != NULL);
+
+    count = GPOINTER_TO_UINT(g_hash_table_lookup(
+        self->running_counts, job_name));
+    g_hash_table_insert(self->running_counts,
+                        g_strdup(job_name),
+                        GUINT_TO_POINTER(count + 1));
+
+    g_debug("Cron: '%s' started (running=%u)", job_name, count + 1);
+}
+
+/**
+ * lc_cron_scheduler_job_finished:
+ * @self: an #LcCronScheduler
+ * @job_name: the name of the job that finished executing
+ *
+ * Decrements the running count for the named job. Call this when
+ * a job-triggered handler completes so the overlap prevention
+ * logic knows a slot has freed up.
+ */
+void
+lc_cron_scheduler_job_finished(LcCronScheduler *self,
+                               const gchar     *job_name)
+{
+    guint count;
+
+    g_return_if_fail(LC_IS_CRON_SCHEDULER(self));
+    g_return_if_fail(job_name != NULL);
+
+    count = GPOINTER_TO_UINT(g_hash_table_lookup(
+        self->running_counts, job_name));
+
+    if (count <= 1) {
+        g_hash_table_remove(self->running_counts, job_name);
+        g_debug("Cron: '%s' finished (running=0)", job_name);
+    } else {
+        g_hash_table_insert(self->running_counts,
+                            g_strdup(job_name),
+                            GUINT_TO_POINTER(count - 1));
+        g_debug("Cron: '%s' finished (running=%u)", job_name, count - 1);
+    }
+}
+
+/**
+ * lc_cron_scheduler_get_running_count:
+ * @self: an #LcCronScheduler
+ * @job_name: the name of the job
+ *
+ * Returns the number of currently running instances of the named job.
+ *
+ * Returns: the running count
+ */
+guint
+lc_cron_scheduler_get_running_count(LcCronScheduler *self,
+                                    const gchar     *job_name)
+{
+    g_return_val_if_fail(LC_IS_CRON_SCHEDULER(self), 0);
+    g_return_val_if_fail(job_name != NULL, 0);
+
+    return GPOINTER_TO_UINT(g_hash_table_lookup(
+        self->running_counts, job_name));
 }

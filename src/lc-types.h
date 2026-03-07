@@ -93,6 +93,14 @@ typedef struct _LcApiKey LcApiKey;
 typedef struct _LcApiAlias LcApiAlias;
 typedef struct _LcApiServer LcApiServer;
 
+/* Resilience types */
+typedef struct _LcDeliveryQueue LcDeliveryQueue;
+typedef struct _LcDeliveryEntry LcDeliveryEntry;
+typedef struct _LcProviderHealth LcProviderHealth;
+typedef struct _LcLoopDetector LcLoopDetector;
+typedef struct _LcCostBudget LcCostBudget;
+typedef struct _LcHookResult LcHookResult;
+
 /* Guardian types */
 typedef struct _LcGuardianResult LcGuardianResult;
 typedef struct _LcGuardianConstraint LcGuardianConstraint;

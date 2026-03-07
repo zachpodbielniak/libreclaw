@@ -199,6 +199,8 @@ session:
   # routing_mode: "sender_room"
   #   "sender_room" (default) - one session per sender per room
   #   "room"                  - one shared session per room (all users share it)
+  # max_queue_depth: 0         # max messages queued per session (0 = unlimited)
+  # queue_overflow: "reject"   # "reject" (drop new) or "drop_oldest"
 
   # Users allowed to run session management commands:
   #   !list_sessions, !close_session, !switch_session, !rm_session
@@ -787,3 +789,116 @@ session:
 # audit:
 #   log_messages: false    # Log inbound message bodies in audit trail
 #   log_responses: false   # Log AI response bodies in audit trail
+
+# ──────────────────────────────────────────────────────────
+# Delivery Queue (Dead Letter Queue)
+# ──────────────────────────────────────────────────────────
+#
+# When outbound message delivery to a channel fails (channel
+# down, rate limited, network error), the message is placed in
+# a retry queue with exponential backoff. Messages that exhaust
+# all retries remain as dead letters for diagnostic purposes
+# until TTL expiry.
+#
+# Signals:
+#   "retry-ready" - emitted when messages are due for retry
+#
+# delivery_queue:
+#   max_retries: 5                 # retries before giving up (dead letter)
+#   retry_base_seconds: 30         # base delay for exponential backoff
+#   ttl_hours: 24                  # hours to keep dead letters before pruning
+
+# ──────────────────────────────────────────────────────────
+# Provider Health Tracking
+# ──────────────────────────────────────────────────────────
+#
+# Monitors AI provider reliability with a circuit breaker
+# state machine: HEALTHY → DEGRADED → UNHEALTHY → cooldown.
+# When a provider goes UNHEALTHY, it is blocked from receiving
+# requests until the cooldown period expires, then allowed a
+# single probe request. A success resets to HEALTHY.
+#
+# Signals:
+#   "status-changed" - emitted when a provider transitions
+#
+# provider_health:
+#   failure_threshold: 5           # consecutive failures to mark UNHEALTHY
+#   cooldown_seconds: 60           # seconds to wait before probing again
+
+# ──────────────────────────────────────────────────────────
+# Session Backpressure
+# ──────────────────────────────────────────────────────────
+#
+# Limits how many messages can queue up per session while
+# the AI is processing. Prevents unbounded memory growth
+# from fast senders.
+#
+# session:
+#   max_queue_depth: 0             # 0 = unlimited (default)
+#   queue_overflow: "reject"       # "reject" (drop new) or "drop_oldest"
+
+# ──────────────────────────────────────────────────────────
+# Loop Detection
+# ──────────────────────────────────────────────────────────
+#
+# Detects when the same message content is sent repeatedly
+# within a sliding time window (e.g. from recursive triggers,
+# webhook loops, or misbehaving integrations). When triggered,
+# emits a "loop-detected" signal and subsequent duplicates are
+# flagged.
+#
+# Uses SHA-256 of (body + sender + room) for deduplication.
+#
+# loop_detection:
+#   window_seconds: 60             # sliding window size
+#   max_duplicates: 3              # duplicates allowed before flagging
+
+# ──────────────────────────────────────────────────────────
+# Cost Budget (Per-Channel / Per-Room Token Limits)
+# ──────────────────────────────────────────────────────────
+#
+# DISABLED BY DEFAULT. Opt-in per-channel and per-room daily
+# token spending limits. When a budget is exceeded, the
+# "budget-exceeded" signal fires and further requests are
+# blocked until the daily counter resets (midnight local time).
+#
+# Room-specific limits take precedence over channel-wide limits.
+# A limit of 0 means unlimited (effectively disabling the budget
+# for that channel/room).
+#
+# Signals:
+#   "budget-exceeded" - emitted when a channel/room exceeds its limit
+#
+# cost_budget:
+#   matrix:
+#     daily_limit_tokens: 0        # 0 = unlimited (default)
+#     rooms:
+#       "!expensive:matrix.example.com":
+#         daily_limit_tokens: 100000
+#       "!cheap:matrix.example.com":
+#         daily_limit_tokens: 10000
+#   local:
+#     daily_limit_tokens: 0        # 0 = unlimited
+
+# ──────────────────────────────────────────────────────────
+# Cron Overlap Prevention
+# ──────────────────────────────────────────────────────────
+#
+# Prevents cron jobs from overlapping with themselves. When a
+# job fires but max_concurrent instances are already running,
+# the new trigger is silently skipped. The running count is
+# tracked via job_started() / job_finished() calls.
+#
+# Global default for all cron jobs (override per-job with
+# max_concurrent on individual job entries):
+#
+# cron:
+#   default_max_concurrent: 1      # 1 = no overlap (default)
+#                                  # 0 = unlimited concurrent
+#
+# Per-job override:
+#   - name: "heavy-report"
+#     schedule: "0 */6 * * *"
+#     payload_kind: "ai_prompt"
+#     prompt: "Generate quarterly report"
+#     max_concurrent: 1            # only one instance at a time

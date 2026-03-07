@@ -318,6 +318,29 @@ gint64        lc_session_get_created_at(LcSession *self);
 void          lc_session_set_created_at(LcSession *self,
                                         gint64     created_at);
 
+/* ---- Backpressure ---- */
+
+/**
+ * lc_session_set_max_queue_depth:
+ * @self: an #LcSession
+ * @max_depth: maximum queue depth (0 = unlimited)
+ * @overflow: behavior when queue is full
+ *
+ * Configures session backpressure. When the queue reaches @max_depth,
+ * new messages are handled according to @overflow.
+ */
+void lc_session_set_max_queue_depth(LcSession               *self,
+                                    guint                     max_depth,
+                                    LcQueueOverflowBehavior   overflow);
+
+/**
+ * lc_session_get_max_queue_depth:
+ * @self: an #LcSession
+ *
+ * Returns: the configured maximum queue depth (0 = unlimited)
+ */
+guint lc_session_get_max_queue_depth(LcSession *self);
+
 /* ---- Smart routing ---- */
 
 /**

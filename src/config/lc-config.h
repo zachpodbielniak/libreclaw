@@ -956,4 +956,129 @@ gboolean lc_config_get_audit_log_responses(LcConfig *self);
  */
 gboolean lc_config_get_tts_strip_code_blocks(LcConfig *self);
 
+/* ---- Delivery queue (dead letter queue) ---- */
+
+/**
+ * lc_config_get_delivery_queue_max_retries:
+ * @self: an #LcConfig
+ *
+ * Returns the maximum retry count for failed message deliveries.
+ * Read from "delivery_queue.max_retries". Defaults to 5.
+ *
+ * Returns: the max retry count
+ */
+guint lc_config_get_delivery_queue_max_retries(LcConfig *self);
+
+/**
+ * lc_config_get_delivery_queue_retry_base_seconds:
+ * @self: an #LcConfig
+ *
+ * Returns the base delay (seconds) for exponential backoff retries.
+ * Read from "delivery_queue.retry_base_seconds". Defaults to 30.
+ *
+ * Returns: the base delay in seconds
+ */
+guint lc_config_get_delivery_queue_retry_base_seconds(LcConfig *self);
+
+/**
+ * lc_config_get_delivery_queue_ttl_hours:
+ * @self: an #LcConfig
+ *
+ * Returns the TTL in hours after which dead-letter entries are pruned.
+ * Read from "delivery_queue.ttl_hours". Defaults to 24.
+ *
+ * Returns: the TTL in hours
+ */
+guint lc_config_get_delivery_queue_ttl_hours(LcConfig *self);
+
+/* ---- Provider health ---- */
+
+/**
+ * lc_config_get_provider_health_failure_threshold:
+ * @self: an #LcConfig
+ *
+ * Returns the number of consecutive failures before a provider is
+ * marked UNHEALTHY. Read from "provider_health.failure_threshold".
+ * Defaults to 5.
+ *
+ * Returns: the failure threshold
+ */
+guint lc_config_get_provider_health_failure_threshold(LcConfig *self);
+
+/**
+ * lc_config_get_provider_health_cooldown_seconds:
+ * @self: an #LcConfig
+ *
+ * Returns the cooldown period in seconds after a provider goes
+ * UNHEALTHY before it can be retried. Read from
+ * "provider_health.cooldown_seconds". Defaults to 60.
+ *
+ * Returns: the cooldown in seconds
+ */
+guint lc_config_get_provider_health_cooldown_seconds(LcConfig *self);
+
+/* ---- Session backpressure ---- */
+
+/**
+ * lc_config_get_session_max_queue_depth:
+ * @self: an #LcConfig
+ *
+ * Returns the maximum message queue depth per session. 0 = unlimited.
+ * Read from "session.max_queue_depth". Defaults to 0 (unlimited).
+ *
+ * Returns: the max queue depth
+ */
+guint lc_config_get_session_max_queue_depth(LcConfig *self);
+
+/**
+ * lc_config_get_session_queue_overflow:
+ * @self: an #LcConfig
+ *
+ * Returns the queue overflow behavior ("reject" or "drop_oldest").
+ * Read from "session.queue_overflow". Defaults to "reject".
+ *
+ * Returns: (transfer none): "reject" or "drop_oldest"
+ */
+const gchar * lc_config_get_session_queue_overflow(LcConfig *self);
+
+/* ---- Loop detection ---- */
+
+/**
+ * lc_config_get_loop_detection_window_seconds:
+ * @self: an #LcConfig
+ *
+ * Returns the sliding window size in seconds for duplicate message
+ * detection. Read from "loop_detection.window_seconds". Defaults
+ * to 60.
+ *
+ * Returns: the window in seconds
+ */
+guint lc_config_get_loop_detection_window_seconds(LcConfig *self);
+
+/**
+ * lc_config_get_loop_detection_max_duplicates:
+ * @self: an #LcConfig
+ *
+ * Returns the maximum number of duplicate messages allowed within
+ * the detection window before triggering. Read from
+ * "loop_detection.max_duplicates". Defaults to 3.
+ *
+ * Returns: the max duplicate count
+ */
+guint lc_config_get_loop_detection_max_duplicates(LcConfig *self);
+
+/* ---- Cron overlap prevention ---- */
+
+/**
+ * lc_config_get_cron_default_max_concurrent:
+ * @self: an #LcConfig
+ *
+ * Returns the default max_concurrent value for cron jobs that don't
+ * specify their own. Read from "cron.default_max_concurrent".
+ * Defaults to 1 (no overlap). Use 0 for unlimited.
+ *
+ * Returns: the default max concurrent
+ */
+guint lc_config_get_cron_default_max_concurrent(LcConfig *self);
+
 G_END_DECLS

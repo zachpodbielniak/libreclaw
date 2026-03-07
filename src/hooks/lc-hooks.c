@@ -396,6 +396,240 @@ lc_hooks_run(
 }
 
 /* ------------------------------------------------------------------ */
+/* LcHookResult boxed type                                             */
+/* ------------------------------------------------------------------ */
+
+struct _LcHookResult {
+	gchar    *output;
+	gchar    *first_error;
+	guint     total_count;
+	guint     failed_count;
+	gboolean  success;
+};
+
+LcHookResult *
+lc_hook_result_copy(const LcHookResult *result)
+{
+	LcHookResult *copy;
+
+	g_return_val_if_fail(result != NULL, NULL);
+
+	copy = g_slice_new0(LcHookResult);
+	copy->output       = g_strdup(result->output);
+	copy->first_error  = g_strdup(result->first_error);
+	copy->total_count  = result->total_count;
+	copy->failed_count = result->failed_count;
+	copy->success      = result->success;
+
+	return copy;
+}
+
+void
+lc_hook_result_free(LcHookResult *result)
+{
+	if (result == NULL)
+		return;
+
+	g_free(result->output);
+	g_free(result->first_error);
+	g_slice_free(LcHookResult, result);
+}
+
+G_DEFINE_BOXED_TYPE(LcHookResult, lc_hook_result,
+                    lc_hook_result_copy,
+                    lc_hook_result_free)
+
+const gchar *
+lc_hook_result_get_output(const LcHookResult *result)
+{
+	g_return_val_if_fail(result != NULL, NULL);
+	return result->output;
+}
+
+gboolean
+lc_hook_result_get_success(const LcHookResult *result)
+{
+	g_return_val_if_fail(result != NULL, FALSE);
+	return result->success;
+}
+
+guint
+lc_hook_result_get_total_count(const LcHookResult *result)
+{
+	g_return_val_if_fail(result != NULL, 0);
+	return result->total_count;
+}
+
+guint
+lc_hook_result_get_failed_count(const LcHookResult *result)
+{
+	g_return_val_if_fail(result != NULL, 0);
+	return result->failed_count;
+}
+
+const gchar *
+lc_hook_result_get_first_error(const LcHookResult *result)
+{
+	g_return_val_if_fail(result != NULL, NULL);
+	return result->first_error;
+}
+
+LcHookResult *
+lc_hooks_run_with_result(
+    const LcHooks *hooks,
+    LcHookPoint    point,
+    const gchar   *channel_id,
+    const gchar   *room_id,
+    const gchar   *sender_id,
+    const gchar   *session_key,
+    const gchar   *body,
+    const gchar   *prev_tokens_str,
+    const gchar   *curr_tokens_str,
+    const gchar   *audio_path,
+    const gchar   *audio_mime
+)
+{
+	LcHookResult *result;
+	GStrv         cmds;
+	gchar       **cmd;
+	GString      *output;
+	gchar       **envp;
+
+	result = g_slice_new0(LcHookResult);
+	result->success = TRUE;
+
+	if (hooks == NULL || !hook_point_valid(point) ||
+	    !lc_hooks_has_commands(hooks, point))
+	{
+		return result;
+	}
+
+	cmds = hooks->commands[point];
+
+	/* Build environment (same logic as lc_hooks_run) */
+	{
+		GPtrArray *env_builder;
+		gchar    **inherited;
+		gchar    **ep;
+
+		env_builder = g_ptr_array_new();
+
+		inherited = g_get_environ();
+		for (ep = inherited; *ep != NULL; ep++) {
+			if (g_str_has_prefix(*ep, "LC_HOOK_"))
+				continue;
+			g_ptr_array_add(env_builder, g_strdup(*ep));
+		}
+		g_strfreev(inherited);
+
+		g_ptr_array_add(env_builder,
+		    g_strdup_printf("LC_HOOK_POINT=%s",
+		                    hook_point_name(point)));
+		if (channel_id != NULL)
+			g_ptr_array_add(env_builder,
+			    g_strdup_printf("LC_HOOK_CHANNEL=%s", channel_id));
+		if (room_id != NULL)
+			g_ptr_array_add(env_builder,
+			    g_strdup_printf("LC_HOOK_ROOM=%s", room_id));
+		if (sender_id != NULL)
+			g_ptr_array_add(env_builder,
+			    g_strdup_printf("LC_HOOK_SENDER=%s", sender_id));
+		if (session_key != NULL)
+			g_ptr_array_add(env_builder,
+			    g_strdup_printf("LC_HOOK_SESSION=%s", session_key));
+		if (body != NULL)
+			g_ptr_array_add(env_builder,
+			    g_strdup_printf("LC_HOOK_BODY=%s", body));
+		if (prev_tokens_str != NULL)
+			g_ptr_array_add(env_builder,
+			    g_strdup_printf("LC_HOOK_PREV_TOKENS=%s",
+			                   prev_tokens_str));
+		if (curr_tokens_str != NULL)
+			g_ptr_array_add(env_builder,
+			    g_strdup_printf("LC_HOOK_CURR_TOKENS=%s",
+			                   curr_tokens_str));
+		if (audio_path != NULL)
+			g_ptr_array_add(env_builder,
+			    g_strdup_printf("LC_HOOK_AUDIO_PATH=%s",
+			                   audio_path));
+		if (audio_mime != NULL)
+			g_ptr_array_add(env_builder,
+			    g_strdup_printf("LC_HOOK_AUDIO_MIME=%s",
+			                   audio_mime));
+
+		g_ptr_array_add(env_builder, NULL);
+		envp = (gchar **)g_ptr_array_free(env_builder, FALSE);
+	}
+
+	output = g_string_new(NULL);
+
+	for (cmd = cmds; *cmd != NULL; cmd++) {
+		gchar  *argv[] = { "/bin/sh", "-c", *cmd, NULL };
+		gchar  *stdout_buf = NULL;
+		gchar  *stderr_buf = NULL;
+		gint    exit_status = 0;
+		GError *err = NULL;
+
+		result->total_count++;
+
+		g_info("Hook [%s]: running: %s",
+		       hook_point_name(point), *cmd);
+
+		if (g_spawn_sync(NULL, argv, envp,
+		                 G_SPAWN_DEFAULT,
+		                 NULL, NULL,
+		                 &stdout_buf, &stderr_buf,
+		                 &exit_status, &err))
+		{
+			gboolean ok;
+
+			ok = g_spawn_check_wait_status(exit_status, NULL);
+
+			if (ok && stdout_buf != NULL &&
+			    stdout_buf[0] != '\0')
+			{
+				g_string_append(output, stdout_buf);
+				g_string_append_c(output, '\n');
+			} else if (!ok) {
+				result->failed_count++;
+				result->success = FALSE;
+				if (result->first_error == NULL) {
+					result->first_error = g_strdup_printf(
+					    "Hook [%s] command exited non-zero: %s",
+					    hook_point_name(point), *cmd);
+				}
+				g_warning("Hook [%s]: command exited non-zero: %s",
+				          hook_point_name(point), *cmd);
+			}
+			g_free(stdout_buf);
+			g_free(stderr_buf);
+		} else {
+			result->failed_count++;
+			result->success = FALSE;
+			if (result->first_error == NULL) {
+				result->first_error = g_strdup_printf(
+				    "Hook [%s] spawn failed for '%s': %s",
+				    hook_point_name(point), *cmd,
+				    err->message);
+			}
+			g_warning("Hook [%s]: failed to spawn '%s': %s",
+			          hook_point_name(point), *cmd,
+			          err->message);
+			g_error_free(err);
+		}
+	}
+
+	g_strfreev(envp);
+
+	if (output->len > 0)
+		result->output = g_string_free(output, FALSE);
+	else
+		g_string_free(output, TRUE);
+
+	return result;
+}
+
+/* ------------------------------------------------------------------ */
 /* Async variant                                                       */
 /* ------------------------------------------------------------------ */
 

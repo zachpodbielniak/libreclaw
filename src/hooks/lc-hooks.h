@@ -250,4 +250,107 @@ lc_hooks_run_finish(
 
 G_DEFINE_AUTOPTR_CLEANUP_FUNC(LcHooks, lc_hooks_free)
 
+/* ------------------------------------------------------------------ */
+/* LcHookResult - execution result with error details                  */
+/* ------------------------------------------------------------------ */
+
+#define LC_TYPE_HOOK_RESULT (lc_hook_result_get_type())
+
+GType lc_hook_result_get_type(void) G_GNUC_CONST;
+
+/**
+ * lc_hook_result_copy:
+ * @result: an #LcHookResult
+ *
+ * Deep-copies @result.
+ *
+ * Returns: (transfer full): a new #LcHookResult
+ */
+LcHookResult *lc_hook_result_copy(const LcHookResult *result);
+
+/**
+ * lc_hook_result_free:
+ * @result: (nullable): an #LcHookResult, or %NULL
+ *
+ * Frees @result.
+ */
+void lc_hook_result_free(LcHookResult *result);
+
+/**
+ * lc_hook_result_get_output:
+ * @result: an #LcHookResult
+ *
+ * Returns: (transfer none) (nullable): concatenated stdout from all
+ *   commands, or %NULL if no output
+ */
+const gchar *lc_hook_result_get_output(const LcHookResult *result);
+
+/**
+ * lc_hook_result_get_success:
+ * @result: an #LcHookResult
+ *
+ * Returns: %TRUE if all commands succeeded (exit 0)
+ */
+gboolean lc_hook_result_get_success(const LcHookResult *result);
+
+/**
+ * lc_hook_result_get_total_count:
+ * @result: an #LcHookResult
+ *
+ * Returns: total number of commands that ran
+ */
+guint lc_hook_result_get_total_count(const LcHookResult *result);
+
+/**
+ * lc_hook_result_get_failed_count:
+ * @result: an #LcHookResult
+ *
+ * Returns: number of commands that failed (non-zero exit or spawn error)
+ */
+guint lc_hook_result_get_failed_count(const LcHookResult *result);
+
+/**
+ * lc_hook_result_get_first_error:
+ * @result: an #LcHookResult
+ *
+ * Returns: (transfer none) (nullable): the first error message, or %NULL
+ */
+const gchar *lc_hook_result_get_first_error(const LcHookResult *result);
+
+G_DEFINE_AUTOPTR_CLEANUP_FUNC(LcHookResult, lc_hook_result_free)
+
+/**
+ * lc_hooks_run_with_result:
+ * @hooks: an #LcHooks
+ * @point: the hook point to execute
+ * @channel_id: (nullable): LC_HOOK_CHANNEL env var value
+ * @room_id: (nullable): LC_HOOK_ROOM env var value
+ * @sender_id: (nullable): LC_HOOK_SENDER env var value
+ * @session_key: (nullable): LC_HOOK_SESSION env var value
+ * @body: (nullable): LC_HOOK_BODY env var value
+ * @prev_tokens_str: (nullable): LC_HOOK_PREV_TOKENS env var value
+ * @curr_tokens_str: (nullable): LC_HOOK_CURR_TOKENS env var value
+ * @audio_path: (nullable): LC_HOOK_AUDIO_PATH env var value
+ * @audio_mime: (nullable): LC_HOOK_AUDIO_MIME env var value
+ *
+ * Like lc_hooks_run(), but returns a full #LcHookResult with error
+ * details instead of just the stdout output.
+ *
+ * Returns: (transfer full): an #LcHookResult
+ */
+LcHookResult *
+lc_hooks_run_with_result(
+    const LcHooks *hooks,
+    LcHookPoint    point,
+    const gchar   *channel_id,
+    const gchar   *room_id,
+    const gchar   *sender_id,
+    const gchar   *session_key,
+    const gchar   *body,
+    const gchar   *prev_tokens_str,
+    const gchar   *curr_tokens_str,
+    const gchar   *audio_path,
+    const gchar   *audio_mime
+);
+
 G_END_DECLS

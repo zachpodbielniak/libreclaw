@@ -236,6 +236,24 @@ lc_email_reply_mode_get_type(void)
     return g_define_type_id__volatile;
 }
 
+/* Register LcQueueOverflowBehavior as a GLib enum type */
+GType
+lc_queue_overflow_behavior_get_type(void)
+{
+    static volatile gsize g_define_type_id__volatile = 0;
+
+    if (g_once_init_enter(&g_define_type_id__volatile)) {
+        static const GEnumValue values[] = {
+            { LC_QUEUE_OVERFLOW_REJECT, "LC_QUEUE_OVERFLOW_REJECT", "reject" },
+            { LC_QUEUE_OVERFLOW_DROP_OLDEST, "LC_QUEUE_OVERFLOW_DROP_OLDEST", "drop-oldest" },
+            { 0, NULL, NULL }
+        };
+        GType g_define_type_id = g_enum_register_static("LcQueueOverflowBehavior", values);
+        g_once_init_leave(&g_define_type_id__volatile, g_define_type_id);
+    }
+    return g_define_type_id__volatile;
+}
+
 /* Register LcGuardianVerdict as a GLib enum type */
 GType
 lc_guardian_verdict_get_type(void)

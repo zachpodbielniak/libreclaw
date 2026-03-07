@@ -202,6 +202,18 @@ typedef enum {
 } LcEmailReplyMode;
 
 /**
+ * LcQueueOverflowBehavior:
+ * @LC_QUEUE_OVERFLOW_REJECT: reject new messages when queue is full (default)
+ * @LC_QUEUE_OVERFLOW_DROP_OLDEST: drop oldest queued message to make room
+ *
+ * Controls what happens when a session's message queue reaches max depth.
+ */
+typedef enum {
+    LC_QUEUE_OVERFLOW_REJECT,
+    LC_QUEUE_OVERFLOW_DROP_OLDEST
+} LcQueueOverflowBehavior;
+
+/**
  * LcGuardianVerdict:
  * @LC_GUARDIAN_VERDICT_ALLOW: no issues detected, proceed normally
  * @LC_GUARDIAN_VERDICT_WARN: suspicious content, inject advisory context
@@ -215,6 +227,7 @@ typedef enum {
     LC_GUARDIAN_VERDICT_BLOCK
 } LcGuardianVerdict;
 
+GType lc_queue_overflow_behavior_get_type(void) G_GNUC_CONST;
 GType lc_channel_state_get_type(void) G_GNUC_CONST;
 GType lc_session_state_get_type(void) G_GNUC_CONST;
 GType lc_cron_payload_kind_get_type(void) G_GNUC_CONST;
@@ -228,6 +241,7 @@ GType lc_email_html_handling_get_type(void) G_GNUC_CONST;
 GType lc_email_reply_mode_get_type(void) G_GNUC_CONST;
 GType lc_guardian_verdict_get_type(void) G_GNUC_CONST;
 
+#define LC_TYPE_QUEUE_OVERFLOW_BEHAVIOR (lc_queue_overflow_behavior_get_type())
 #define LC_TYPE_CHANNEL_STATE (lc_channel_state_get_type())
 #define LC_TYPE_SESSION_STATE (lc_session_state_get_type())
 #define LC_TYPE_CRON_PAYLOAD_KIND (lc_cron_payload_kind_get_type())

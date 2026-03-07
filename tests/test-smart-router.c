@@ -358,7 +358,7 @@ test_route_decision_format_debug(void)
                                 LC_ROUTING_PROFILE_AUTO, "opus");
     g_assert_nonnull(d);
 
-    debug = lc_route_decision_format_debug(d);
+    debug = lc_route_decision_format_debug(d, NULL);
     g_assert_nonnull(debug);
     g_assert_true(strlen(debug) > 0);
     /* Should contain profile and provider info */

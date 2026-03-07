@@ -3773,3 +3773,197 @@ lc_config_get_tts_strip_code_blocks(LcConfig *self)
              g_ascii_strcasecmp(val, "no") == 0     ||
              g_str_equal(val, "0"));
 }
+
+/* ---- Delivery queue (dead letter queue) ---- */
+
+guint
+lc_config_get_delivery_queue_max_retries(LcConfig *self)
+{
+    YamlMapping *dq;
+    gint         val;
+
+    g_return_val_if_fail(LC_IS_CONFIG(self), 5);
+    if (self->root == NULL)
+        return 5;
+
+    dq = yaml_mapping_get_mapping_member(self->root, "delivery_queue");
+    if (dq == NULL)
+        return 5;
+
+    val = (gint)yaml_mapping_get_int_member(dq, "max_retries");
+    return (val > 0) ? (guint)val : 5;
+}
+
+guint
+lc_config_get_delivery_queue_retry_base_seconds(LcConfig *self)
+{
+    YamlMapping *dq;
+    gint         val;
+
+    g_return_val_if_fail(LC_IS_CONFIG(self), 30);
+    if (self->root == NULL)
+        return 30;
+
+    dq = yaml_mapping_get_mapping_member(self->root, "delivery_queue");
+    if (dq == NULL)
+        return 30;
+
+    val = (gint)yaml_mapping_get_int_member(dq, "retry_base_seconds");
+    return (val > 0) ? (guint)val : 30;
+}
+
+guint
+lc_config_get_delivery_queue_ttl_hours(LcConfig *self)
+{
+    YamlMapping *dq;
+    gint         val;
+
+    g_return_val_if_fail(LC_IS_CONFIG(self), 24);
+    if (self->root == NULL)
+        return 24;
+
+    dq = yaml_mapping_get_mapping_member(self->root, "delivery_queue");
+    if (dq == NULL)
+        return 24;
+
+    val = (gint)yaml_mapping_get_int_member(dq, "ttl_hours");
+    return (val > 0) ? (guint)val : 24;
+}
+
+/* ---- Provider health ---- */
+
+guint
+lc_config_get_provider_health_failure_threshold(LcConfig *self)
+{
+    YamlMapping *ph;
+    gint         val;
+
+    g_return_val_if_fail(LC_IS_CONFIG(self), 5);
+    if (self->root == NULL)
+        return 5;
+
+    ph = yaml_mapping_get_mapping_member(self->root, "provider_health");
+    if (ph == NULL)
+        return 5;
+
+    val = (gint)yaml_mapping_get_int_member(ph, "failure_threshold");
+    return (val > 0) ? (guint)val : 5;
+}
+
+guint
+lc_config_get_provider_health_cooldown_seconds(LcConfig *self)
+{
+    YamlMapping *ph;
+    gint         val;
+
+    g_return_val_if_fail(LC_IS_CONFIG(self), 60);
+    if (self->root == NULL)
+        return 60;
+
+    ph = yaml_mapping_get_mapping_member(self->root, "provider_health");
+    if (ph == NULL)
+        return 60;
+
+    val = (gint)yaml_mapping_get_int_member(ph, "cooldown_seconds");
+    return (val > 0) ? (guint)val : 60;
+}
+
+/* ---- Session backpressure ---- */
+
+guint
+lc_config_get_session_max_queue_depth(LcConfig *self)
+{
+    YamlMapping *session;
+    gint         val;
+
+    g_return_val_if_fail(LC_IS_CONFIG(self), 0);
+    if (self->root == NULL)
+        return 0;
+
+    session = yaml_mapping_get_mapping_member(self->root, "session");
+    if (session == NULL)
+        return 0;
+
+    val = (gint)yaml_mapping_get_int_member(session, "max_queue_depth");
+    return (val > 0) ? (guint)val : 0;
+}
+
+const gchar *
+lc_config_get_session_queue_overflow(LcConfig *self)
+{
+    YamlMapping *session;
+    const gchar *val;
+
+    g_return_val_if_fail(LC_IS_CONFIG(self), "reject");
+    if (self->root == NULL)
+        return "reject";
+
+    session = yaml_mapping_get_mapping_member(self->root, "session");
+    if (session == NULL)
+        return "reject";
+
+    val = yaml_mapping_get_string_member(session, "queue_overflow");
+    if (val == NULL)
+        return "reject";
+
+    return val;
+}
+
+/* ---- Loop detection ---- */
+
+guint
+lc_config_get_loop_detection_window_seconds(LcConfig *self)
+{
+    YamlMapping *ld;
+    gint         val;
+
+    g_return_val_if_fail(LC_IS_CONFIG(self), 60);
+    if (self->root == NULL)
+        return 60;
+
+    ld = yaml_mapping_get_mapping_member(self->root, "loop_detection");
+    if (ld == NULL)
+        return 60;
+
+    val = (gint)yaml_mapping_get_int_member(ld, "window_seconds");
+    return (val > 0) ? (guint)val : 60;
+}
+
+guint
+lc_config_get_loop_detection_max_duplicates(LcConfig *self)
+{
+    YamlMapping *ld;
+    gint         val;
+
+    g_return_val_if_fail(LC_IS_CONFIG(self), 3);
+    if (self->root == NULL)
+        return 3;
+
+    ld = yaml_mapping_get_mapping_member(self->root, "loop_detection");
+    if (ld == NULL)
+        return 3;
+
+    val = (gint)yaml_mapping_get_int_member(ld, "max_duplicates");
+    return (val > 0) ? (guint)val : 3;
+}
+
+/* ---- Cron overlap prevention ---- */
+
+guint
+lc_config_get_cron_default_max_concurrent(LcConfig *self)
+{
+    YamlMapping *cron;
+    gint         val;
+
+    g_return_val_if_fail(LC_IS_CONFIG(self), 1);
+    if (self->root == NULL)
+        return 1;
+
+    cron = yaml_mapping_get_mapping_member(self->root, "cron");
+    if (cron == NULL)
+        return 1;
+
+    val = (gint)yaml_mapping_get_int_member(cron, "default_max_concurrent");
+    /* 0 = unlimited is valid, so only treat negative as default */
+    return (val >= 0) ? (guint)val : 1;
+}
