@@ -145,6 +145,170 @@ lc_pod_module_get_description(PodModule *base)
 	       "podomation events and provides handlers for in-process actions.";
 }
 
+static const gchar *
+lc_pod_module_get_config_example(PodModule *base)
+{
+	(void)base;
+	return
+		"  lc_event:\n"
+		"    enabled: true\n";
+}
+
+static const gchar *
+lc_pod_module_get_help(PodModule *base)
+{
+	(void)base;
+	return
+		"CONFIG\n"
+		"  lc_event:\n"
+		"    enabled: true\n"
+		"\n"
+		"  No module-level configuration. The module bridges libreclaw's\n"
+		"  GObject signals automatically. Enable it, declare a pod, and\n"
+		"  write bindings.\n"
+		"\n"
+		"EVENTS (source)\n"
+		"  on_message         Inbound message received (before AI processing)\n"
+		"    Data: sender, channel, room, body, thread_id, origin\n"
+		"\n"
+		"  on_response        AI response generated (before delivery)\n"
+		"    Data: session_key, body, html_body, model, channel, room\n"
+		"\n"
+		"  on_message_delivered  Message successfully delivered to channel\n"
+		"    Data: channel, room, body\n"
+		"\n"
+		"  on_message_failed  Message delivery failed\n"
+		"    Data: channel, room, body, error\n"
+		"\n"
+		"  on_provider_healthy   Provider recovered to HEALTHY\n"
+		"    Data: provider\n"
+		"\n"
+		"  on_provider_degraded  Provider entered DEGRADED state\n"
+		"    Data: provider, consecutive_failures\n"
+		"\n"
+		"  on_provider_unhealthy Provider entered UNHEALTHY state\n"
+		"    Data: provider, consecutive_failures\n"
+		"\n"
+		"  on_session_created    New session created\n"
+		"    Data: session_key, model\n"
+		"\n"
+		"  on_session_destroyed  Session expired or removed\n"
+		"    Data: session_key\n"
+		"\n"
+		"  on_channel_connected    Channel connected\n"
+		"    Data: channel_id\n"
+		"\n"
+		"  on_channel_disconnected Channel disconnected\n"
+		"    Data: channel_id\n"
+		"\n"
+		"  on_channel_error      Channel error occurred\n"
+		"    Data: channel_id, error\n"
+		"\n"
+		"  on_config_reloaded    Configuration hot-reloaded\n"
+		"    Data: config_path\n"
+		"\n"
+		"  on_hook_error         Hook execution failed\n"
+		"    Data: hook_point, channel, room, error, failed_count\n"
+		"\n"
+		"  on_budget_exceeded    Cost budget limit exceeded\n"
+		"    Data: channel, room, limit, consumed\n"
+		"\n"
+		"  on_loop_detected      Loop detection triggered\n"
+		"    Data: body, sender, room, count\n"
+		"\n"
+		"  on_cron_fired         Cron job fired\n"
+		"    Data: job_name, schedule, payload_kind\n"
+		"\n"
+		"  on_queue_overflow     Session queue backpressure\n"
+		"    Data: session_key, queue_depth, overflow_behavior\n"
+		"\n"
+		"  on_dlq_exhausted      Dead letter exhausted all retries\n"
+		"    Data: message_id, channel, room, attempt_count, last_error\n"
+		"\n"
+		"  on_dlq_retry          Dead letter ready for retry\n"
+		"    Data: message_id, channel, room, attempt_count\n"
+		"\n"
+		"HANDLERS\n"
+		"  send_message       Send a message to a channel/room\n"
+		"    Params: channel (string, required), room (string), body (string, required)\n"
+		"\n"
+		"  send_notice        Send a system notice to a channel/room\n"
+		"    Params: channel (string, required), room (string), body (string, required)\n"
+		"\n"
+		"  block_message      Block the current in-flight message\n"
+		"    Params: reason (string)\n"
+		"    Only valid during on_message or on_response events.\n"
+		"\n"
+		"  modify_message     Replace the current in-flight message body\n"
+		"    Params: new_body (string, required)\n"
+		"    Only valid during on_message or on_response events.\n"
+		"    BLOCK takes priority over MODIFY if both are called.\n"
+		"\n"
+		"  set_model          Change the AI model for a session\n"
+		"    Params: session_key (string, required), model (string, required)\n"
+		"\n"
+		"  session_reset      Clear a session's conversation history\n"
+		"    Params: session_key (string, required)\n"
+		"\n"
+		"  reload_config      Trigger a configuration hot-reload\n"
+		"    Params: (none)\n"
+		"\n"
+		"  get_budget         Query budget usage for a channel/room\n"
+		"    Params: channel (string), room (string)\n"
+		"    Returns: (used int64, remaining int64, percent int32)\n"
+		"\n"
+		"  inject_system_prompt  Inject text into session system prompt\n"
+		"    Params: session_key (string, required), text (string, required)\n"
+		"    Note: not yet implemented.\n"
+		"\n"
+		"  dump_sessions      Get active sessions as a formatted string\n"
+		"    Params: (none)\n"
+		"    Returns: string\n"
+		"\n"
+		"  dump_providers     Get provider health status\n"
+		"    Params: (none)\n"
+		"    Returns: string\n"
+		"\n"
+		"  reset_provider     Reset a provider's health state to HEALTHY\n"
+		"    Params: provider (string, required)\n"
+		"\n"
+		"EXAMPLES\n"
+		"  # Declare the lc_event pod (required)\n"
+		"  pod lc = lc_event->new();\n"
+		"\n"
+		"  # Block messages from a known bad sender\n"
+		"  lc->on_message where event->sender == \"spambot\"\n"
+		"      => lc_event->block_message(\"Blocked sender\");\n"
+		"\n"
+		"  # Alert when a provider goes unhealthy\n"
+		"  lc->on_provider_unhealthy\n"
+		"      => lc_event->send_message(\"matrix\", \"!ops:example.com\",\n"
+		"             \"Provider {event->provider} is UNHEALTHY\");\n"
+		"\n"
+		"  # Set default model for new sessions\n"
+		"  lc->on_session_created\n"
+		"      => lc_event->set_model(\"{event->session_key}\", \"sonnet\");\n"
+		"\n"
+		"  # Log delivery failures\n"
+		"  lc->on_message_failed\n"
+		"      => lc_event->send_notice(\"matrix\", \"!logs:example.com\",\n"
+		"             \"Failed: {event->channel}/{event->room} - {event->error}\");\n"
+		"\n"
+		"  # Budget alerting\n"
+		"  lc->on_budget_exceeded\n"
+		"      => lc_event->send_message(\"matrix\", \"!admin:example.com\",\n"
+		"             \"Budget exceeded: {event->consumed}/{event->limit} tokens\");\n"
+		"\n"
+		"NOTES\n"
+		"  - Constructor takes no arguments: lc_event->new().\n"
+		"  - A pod declaration is required before binding events.\n"
+		"  - on_message and on_response are synchronous; block_message\n"
+		"    and modify_message only work during these events.\n"
+		"  - Event data is accessible via {event->field} interpolation.\n"
+		"  - This module is registered automatically by libreclaw and\n"
+		"    does not need to be loaded as an external .so.\n";
+}
+
 static gboolean
 lc_pod_module_activate(PodModule *base)
 {
@@ -693,11 +857,13 @@ lc_pod_module_class_init(LcPodModuleClass *klass)
 
 	object_class->finalize = lc_pod_module_finalize;
 
-	module_class->activate        = lc_pod_module_activate;
-	module_class->deactivate      = lc_pod_module_deactivate;
-	module_class->get_name        = lc_pod_module_get_name;
-	module_class->get_description = lc_pod_module_get_description;
-	module_class->configure       = lc_pod_module_configure;
+	module_class->activate           = lc_pod_module_activate;
+	module_class->deactivate         = lc_pod_module_deactivate;
+	module_class->get_name           = lc_pod_module_get_name;
+	module_class->get_description    = lc_pod_module_get_description;
+	module_class->configure          = lc_pod_module_configure;
+	module_class->get_config_example = lc_pod_module_get_config_example;
+	module_class->get_help           = lc_pod_module_get_help;
 }
 
 /* ------------------------------------------------------------------ */
