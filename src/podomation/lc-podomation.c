@@ -1,0 +1,671 @@
+/*
+ * lc-podomation.c - Podomation engine integration for libreclaw
+ *
+ * Copyright (C) 2026
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ *
+ * This file is part of libreclaw.
+ *
+ * LcPodomation owns a PodEngine and the LcPodModule (lc_event).
+ * It wires libreclaw signals to podomation events via the module,
+ * and provides synchronous in-flight message filtering through the
+ * intercept context pattern.
+ */
+
+#include "libreclaw.h"
+
+/* ------------------------------------------------------------------ */
+/* Private structure                                                    */
+/* ------------------------------------------------------------------ */
+
+struct _LcPodomation {
+	GObject       parent_instance;
+
+	gpointer      app;           /* borrowed LcApp* — no ref */
+	PodEngine    *engine;        /* owned */
+	LcPodModule  *module;        /* owned; registered with engine */
+	gboolean      running;
+
+	/* Configuration copied from LcConfig */
+	gchar        *config_yaml;   /* serialized podomation config YAML */
+	gchar        *dsl_text;      /* inline DSL from libreclaw config */
+	gboolean      enabled;       /* master enable switch */
+};
+
+G_DEFINE_FINAL_TYPE(LcPodomation, lc_podomation, G_TYPE_OBJECT)
+
+/* ------------------------------------------------------------------ */
+/* Variant builder helper                                               */
+/*                                                                      */
+/* Builds an a{sv} dict from a NULL-terminated list of key, GVariant*   */
+/* pairs. Callers pass (const gchar *, GVariant *) pairs ending with    */
+/* NULL.                                                                */
+/* ------------------------------------------------------------------ */
+
+static GVariant *
+build_event_dict(const gchar *first_key, ...)
+{
+	GVariantBuilder builder;
+	va_list args;
+	const gchar *key;
+
+	g_variant_builder_init(&builder, G_VARIANT_TYPE("a{sv}"));
+
+	key = first_key;
+	va_start(args, first_key);
+
+	while (key != NULL) {
+		GVariant *val = va_arg(args, GVariant *);
+
+		g_variant_builder_add(&builder, "{sv}", key, val);
+		key = va_arg(args, const gchar *);
+	}
+
+	va_end(args);
+
+	return g_variant_builder_end(&builder);
+}
+
+/*
+ * Convenience: return non-NULL string for variant insertion.
+ */
+#define S(x) ((x) != NULL ? (x) : "")
+
+/* ------------------------------------------------------------------ */
+/* Signal bridge callbacks                                              */
+/*                                                                      */
+/* Each callback is connected to a libreclaw signal and translates it   */
+/* into a podomation event via lc_pod_module_emit_event().              */
+/* ------------------------------------------------------------------ */
+
+static void
+on_channel_message_received(LcChannelManager *manager,
+                            LcChannel        *channel,
+                            LcInboundMessage *msg,
+                            gpointer          user_data)
+{
+	LcPodomation *self = user_data;
+	GVariant *data;
+
+	(void)manager;
+
+	if (!self->running || self->module == NULL)
+		return;
+
+	data = build_event_dict(
+		"sender",    g_variant_new_string(S(lc_inbound_message_get_sender_id(msg))),
+		"channel",   g_variant_new_string(S(lc_channel_get_id(channel))),
+		"room",      g_variant_new_string(S(lc_inbound_message_get_room_id(msg))),
+		"body",      g_variant_new_string(S(lc_inbound_message_get_body(msg))),
+		"thread_id", g_variant_new_string(S(lc_inbound_message_get_thread_id(msg))),
+		NULL);
+
+	lc_pod_module_emit_event(self->module,
+	                         LC_POD_EVENT_MESSAGE_RECEIVED, data);
+}
+
+static void
+on_connection_changed(LcChannel *channel,
+                      gboolean   connected,
+                      gpointer   user_data)
+{
+	LcPodomation *self = user_data;
+	GVariant *data;
+	const gchar *event_name;
+
+	if (!self->running || self->module == NULL)
+		return;
+
+	event_name = connected ? LC_POD_EVENT_CHANNEL_CONNECTED
+	                       : LC_POD_EVENT_CHANNEL_DISCONNECTED;
+
+	data = build_event_dict(
+		"channel_id", g_variant_new_string(S(lc_channel_get_id(channel))),
+		NULL);
+
+	lc_pod_module_emit_event(self->module, event_name, data);
+}
+
+static void
+on_channel_error(LcChannel   *channel,
+                 const gchar *error_message,
+                 gpointer     user_data)
+{
+	LcPodomation *self = user_data;
+	GVariant *data;
+
+	if (!self->running || self->module == NULL)
+		return;
+
+	data = build_event_dict(
+		"channel_id", g_variant_new_string(S(lc_channel_get_id(channel))),
+		"error",      g_variant_new_string(S(error_message)),
+		NULL);
+
+	lc_pod_module_emit_event(self->module,
+	                         LC_POD_EVENT_CHANNEL_ERROR, data);
+}
+
+static void
+on_config_reloaded(LcConfig *config,
+                   gpointer  user_data)
+{
+	LcPodomation *self = user_data;
+	GVariant *data;
+
+	(void)config;
+
+	if (!self->running || self->module == NULL)
+		return;
+
+	data = build_event_dict(
+		"source", g_variant_new_string("embedded"),
+		NULL);
+
+	lc_pod_module_emit_event(self->module,
+	                         LC_POD_EVENT_CONFIG_RELOADED, data);
+}
+
+static void
+on_cron_job_triggered(LcCronScheduler *scheduler,
+                      const gchar     *job_name,
+                      gpointer         user_data)
+{
+	LcPodomation *self = user_data;
+	GVariant *data;
+
+	(void)scheduler;
+
+	if (!self->running || self->module == NULL)
+		return;
+
+	data = build_event_dict(
+		"job_name", g_variant_new_string(S(job_name)),
+		NULL);
+
+	lc_pod_module_emit_event(self->module,
+	                         LC_POD_EVENT_CRON_FIRED, data);
+}
+
+static void
+on_budget_exceeded(LcCostBudget *budget,
+                   const gchar  *channel,
+                   const gchar  *room,
+                   gpointer      user_data)
+{
+	LcPodomation *self = user_data;
+	GVariant *data;
+
+	(void)budget;
+
+	if (!self->running || self->module == NULL)
+		return;
+
+	data = build_event_dict(
+		"channel", g_variant_new_string(S(channel)),
+		"room",    g_variant_new_string(S(room)),
+		NULL);
+
+	lc_pod_module_emit_event(self->module,
+	                         LC_POD_EVENT_BUDGET_EXCEEDED, data);
+}
+
+static void
+on_provider_status_changed(LcProviderHealth *health,
+                           const gchar      *provider,
+                           gint              old_status,
+                           gint              new_status,
+                           gpointer          user_data)
+{
+	LcPodomation *self = user_data;
+	GVariant *data;
+	const gchar *event_name;
+
+	(void)health;
+	(void)old_status;
+
+	if (!self->running || self->module == NULL)
+		return;
+
+	switch ((LcHealthStatus)new_status) {
+	case LC_HEALTH_STATUS_HEALTHY:
+		event_name = LC_POD_EVENT_PROVIDER_HEALTHY;
+		break;
+	case LC_HEALTH_STATUS_DEGRADED:
+		event_name = LC_POD_EVENT_PROVIDER_DEGRADED;
+		break;
+	case LC_HEALTH_STATUS_UNHEALTHY:
+		event_name = LC_POD_EVENT_PROVIDER_UNHEALTHY;
+		break;
+	default:
+		return;
+	}
+
+	data = build_event_dict(
+		"provider", g_variant_new_string(S(provider)),
+		NULL);
+
+	lc_pod_module_emit_event(self->module, event_name, data);
+}
+
+/* ------------------------------------------------------------------ */
+/* Signal wiring helpers                                                */
+/* ------------------------------------------------------------------ */
+
+static void
+connect_channel_signals(LcPodomation *self, LcChannel *channel)
+{
+	gulong id;
+
+	id = g_signal_connect(channel, "connection-changed",
+	                      G_CALLBACK(on_connection_changed), self);
+	lc_pod_module_track_signal(self->module, channel, id);
+
+	id = g_signal_connect(channel, "error",
+	                      G_CALLBACK(on_channel_error), self);
+	lc_pod_module_track_signal(self->module, channel, id);
+}
+
+static void
+on_channel_registered(LcChannelManager *manager,
+                      LcChannel        *channel,
+                      gpointer          user_data)
+{
+	LcPodomation *self = user_data;
+
+	(void)manager;
+
+	connect_channel_signals(self, channel);
+}
+
+static void
+wire_signals(LcPodomation *self)
+{
+	LcChannelManager *chan_mgr;
+	LcConfig         *config;
+	LcCronScheduler  *cron;
+	LcCostBudget     *budget;
+	LcProviderHealth *health;
+	gulong            id;
+
+	if (self->app == NULL)
+		return;
+
+	/* Channel manager — message-received and channel-registered */
+	chan_mgr = lc_app_get_channel_manager(self->app);
+	if (chan_mgr != NULL) {
+		id = g_signal_connect(chan_mgr, "message-received",
+		                      G_CALLBACK(on_channel_message_received), self);
+		lc_pod_module_track_signal(self->module, chan_mgr, id);
+
+		id = g_signal_connect(chan_mgr, "channel-registered",
+		                      G_CALLBACK(on_channel_registered), self);
+		lc_pod_module_track_signal(self->module, chan_mgr, id);
+
+		/* Wire existing channels */
+		{
+			GList *channels;
+			GList *l;
+
+			channels = lc_channel_manager_list_channels(chan_mgr);
+			for (l = channels; l != NULL; l = l->next)
+				connect_channel_signals(self, l->data);
+			g_list_free(channels);
+		}
+	}
+
+	/* Config — config-reloaded */
+	config = lc_app_get_config(self->app);
+	if (config != NULL) {
+		id = g_signal_connect(config, "config-reloaded",
+		                      G_CALLBACK(on_config_reloaded), self);
+		lc_pod_module_track_signal(self->module, config, id);
+	}
+
+	/* Cron scheduler — job-triggered */
+	cron = lc_app_get_cron_scheduler(self->app);
+	if (cron != NULL) {
+		id = g_signal_connect(cron, "job-triggered",
+		                      G_CALLBACK(on_cron_job_triggered), self);
+		lc_pod_module_track_signal(self->module, cron, id);
+	}
+
+	/* Cost budget — budget-exceeded */
+	budget = lc_app_get_cost_budget(self->app);
+	if (budget != NULL) {
+		id = g_signal_connect(budget, "budget-exceeded",
+		                      G_CALLBACK(on_budget_exceeded), self);
+		lc_pod_module_track_signal(self->module, budget, id);
+	}
+
+	/* Provider health — status-changed */
+	health = lc_app_get_provider_health(self->app);
+	if (health != NULL) {
+		id = g_signal_connect(health, "status-changed",
+		                      G_CALLBACK(on_provider_status_changed), self);
+		lc_pod_module_track_signal(self->module, health, id);
+	}
+}
+
+/* ------------------------------------------------------------------ */
+/* GObject lifecycle                                                    */
+/* ------------------------------------------------------------------ */
+
+static void
+lc_podomation_finalize(GObject *object)
+{
+	LcPodomation *self = LC_PODOMATION(object);
+
+	lc_podomation_stop(self);
+
+	g_clear_object(&self->engine);
+	g_clear_object(&self->module);
+	g_free(self->config_yaml);
+	g_free(self->dsl_text);
+
+	G_OBJECT_CLASS(lc_podomation_parent_class)->finalize(object);
+}
+
+static void
+lc_podomation_init(LcPodomation *self)
+{
+	self->app         = NULL;
+	self->engine      = NULL;
+	self->module      = NULL;
+	self->running     = FALSE;
+	self->config_yaml = NULL;
+	self->dsl_text    = NULL;
+	self->enabled     = FALSE;
+}
+
+static void
+lc_podomation_class_init(LcPodomationClass *klass)
+{
+	GObjectClass *object_class = G_OBJECT_CLASS(klass);
+
+	object_class->finalize = lc_podomation_finalize;
+}
+
+/* ------------------------------------------------------------------ */
+/* Public API                                                           */
+/* ------------------------------------------------------------------ */
+
+LcPodomation *
+lc_podomation_new(gpointer config)
+{
+	LcPodomation *self;
+	LcConfig *lc_config = config;
+
+	self = g_object_new(LC_TYPE_PODOMATION, NULL);
+
+	/* Read podomation settings from libreclaw config */
+	if (lc_config != NULL) {
+		self->enabled = lc_config_get_podomation_enabled(lc_config);
+		self->config_yaml =
+			lc_config_get_podomation_config_yaml(lc_config);
+		self->dsl_text = g_strdup(
+			lc_config_get_podomation_dsl(lc_config));
+	}
+
+	return self;
+}
+
+void
+lc_podomation_set_app(LcPodomation *self, gpointer app)
+{
+	g_return_if_fail(LC_IS_PODOMATION(self));
+
+	self->app = app;
+}
+
+gboolean
+lc_podomation_start(LcPodomation *self, GError **error)
+{
+	PodModuleManager *mgr;
+
+	g_return_val_if_fail(LC_IS_PODOMATION(self), FALSE);
+
+	if (self->running) {
+		g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_FAILED,
+		                    "Podomation already running");
+		return FALSE;
+	}
+
+	if (!self->enabled) {
+		g_debug("Podomation disabled by configuration");
+		return TRUE;
+	}
+
+	if (self->app == NULL) {
+		g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_FAILED,
+		                    "LcPodomation: app not set");
+		return FALSE;
+	}
+
+	/* Create engine */
+	self->engine = pod_engine_new();
+
+	/* Load embedded podomation config if present */
+	if (self->config_yaml != NULL && self->config_yaml[0] != '\0') {
+		PodConfig *cfg;
+
+		cfg = pod_engine_get_config(self->engine);
+		if (!pod_config_load_from_string(cfg, self->config_yaml,
+		                                 error)) {
+			g_prefix_error(error, "Podomation config: ");
+			g_clear_object(&self->engine);
+			return FALSE;
+		}
+	}
+
+	/* Create and register the lc_event module */
+	self->module = lc_pod_module_new();
+	lc_pod_module_set_app(self->module, self->app);
+
+	mgr = pod_engine_get_module_manager(self->engine);
+	if (!pod_module_manager_register(mgr, POD_MODULE(self->module))) {
+		g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_FAILED,
+		                    "Failed to register lc_event module");
+		g_clear_object(&self->module);
+		g_clear_object(&self->engine);
+		return FALSE;
+	}
+
+	/* Load any additional modules from config */
+	if (!pod_engine_load_modules(self->engine, error)) {
+		g_prefix_error(error, "Podomation modules: ");
+		g_clear_object(&self->module);
+		g_clear_object(&self->engine);
+		return FALSE;
+	}
+
+	/* Parse inline DSL if provided */
+	if (self->dsl_text != NULL && self->dsl_text[0] != '\0') {
+		if (!pod_engine_parse_dsl(self->engine, self->dsl_text, error)) {
+			g_prefix_error(error, "Podomation DSL: ");
+			g_clear_object(&self->module);
+			g_clear_object(&self->engine);
+			return FALSE;
+		}
+	}
+
+	/* Start the engine (activates modules, starts event sources) */
+	if (!pod_engine_start(self->engine, error)) {
+		g_prefix_error(error, "Podomation engine: ");
+		g_clear_object(&self->module);
+		g_clear_object(&self->engine);
+		return FALSE;
+	}
+
+	/* Wire libreclaw signals to podomation events */
+	wire_signals(self);
+
+	self->running = TRUE;
+	g_info("Podomation engine started (module: lc_event)");
+
+	return TRUE;
+}
+
+void
+lc_podomation_stop(LcPodomation *self)
+{
+	g_return_if_fail(LC_IS_PODOMATION(self));
+
+	if (!self->running)
+		return;
+
+	self->running = FALSE;
+
+	/* Deactivate the module (disconnects all tracked signals) */
+	if (self->module != NULL)
+		pod_module_deactivate(POD_MODULE(self->module));
+
+	/* Stop the engine */
+	if (self->engine != NULL)
+		pod_engine_stop(self->engine);
+
+	g_info("Podomation engine stopped");
+}
+
+gboolean
+lc_podomation_is_running(LcPodomation *self)
+{
+	g_return_val_if_fail(LC_IS_PODOMATION(self), FALSE);
+
+	return self->running;
+}
+
+LcInboundMessage *
+lc_podomation_filter_inbound(LcPodomation           *self,
+                             const LcInboundMessage *msg)
+{
+	LcPodInterceptCtx *ctx;
+	GVariant *data;
+	LcInboundMessage *result;
+
+	g_return_val_if_fail(LC_IS_PODOMATION(self), NULL);
+	g_return_val_if_fail(msg != NULL, NULL);
+
+	if (!self->running || self->module == NULL)
+		return lc_inbound_message_copy(msg);
+
+	/* Set up intercept context */
+	ctx = lc_pod_intercept_ctx_new();
+	lc_pod_module_set_intercept_ctx(self->module, ctx);
+
+	/* Build event data and emit synchronously */
+	data = build_event_dict(
+		"sender",    g_variant_new_string(S(lc_inbound_message_get_sender_id(msg))),
+		"channel",   g_variant_new_string(S(lc_inbound_message_get_channel_id(msg))),
+		"room",      g_variant_new_string(S(lc_inbound_message_get_room_id(msg))),
+		"body",      g_variant_new_string(S(lc_inbound_message_get_body(msg))),
+		"thread_id", g_variant_new_string(S(lc_inbound_message_get_thread_id(msg))),
+		NULL);
+
+	lc_pod_module_emit_event(self->module,
+	                         LC_POD_EVENT_MESSAGE_RECEIVED, data);
+
+	/* Clear intercept context from module */
+	lc_pod_module_set_intercept_ctx(self->module, NULL);
+
+	/* Evaluate verdict */
+	switch (ctx->verdict) {
+	case LC_POD_VERDICT_BLOCK:
+		g_info("Podomation blocked inbound message: %s",
+		       ctx->block_reason ? ctx->block_reason : "(no reason)");
+		result = NULL;
+		break;
+
+	case LC_POD_VERDICT_MODIFY:
+		g_info("Podomation modified inbound message body");
+		result = lc_inbound_message_new(
+			lc_inbound_message_get_channel_id(msg),
+			lc_inbound_message_get_sender_id(msg),
+			lc_inbound_message_get_sender_name(msg),
+			lc_inbound_message_get_room_id(msg),
+			lc_inbound_message_get_thread_id(msg),
+			ctx->modified_body,
+			lc_inbound_message_get_timestamp(msg));
+		break;
+
+	case LC_POD_VERDICT_ALLOW:
+	default:
+		result = lc_inbound_message_copy(msg);
+		break;
+	}
+
+	lc_pod_intercept_ctx_free(ctx);
+
+	return result;
+}
+
+LcOutboundMessage *
+lc_podomation_filter_outbound(LcPodomation            *self,
+                              const LcOutboundMessage *msg)
+{
+	LcPodInterceptCtx *ctx;
+	GVariant *data;
+	LcOutboundMessage *result;
+
+	g_return_val_if_fail(LC_IS_PODOMATION(self), NULL);
+	g_return_val_if_fail(msg != NULL, NULL);
+
+	if (!self->running || self->module == NULL)
+		return lc_outbound_message_copy(msg);
+
+	/* Set up intercept context */
+	ctx = lc_pod_intercept_ctx_new();
+	lc_pod_module_set_intercept_ctx(self->module, ctx);
+
+	/* Build event data and emit synchronously */
+	data = build_event_dict(
+		"channel",   g_variant_new_string(S(lc_outbound_message_get_channel_id(msg))),
+		"room",      g_variant_new_string(S(lc_outbound_message_get_target_room(msg))),
+		"body",      g_variant_new_string(S(lc_outbound_message_get_body(msg))),
+		"html_body", g_variant_new_string(S(lc_outbound_message_get_html_body(msg))),
+		"thread_id", g_variant_new_string(S(lc_outbound_message_get_thread_id(msg))),
+		NULL);
+
+	lc_pod_module_emit_event(self->module,
+	                         LC_POD_EVENT_RESPONSE_GENERATED, data);
+
+	/* Clear intercept context */
+	lc_pod_module_set_intercept_ctx(self->module, NULL);
+
+	/* Evaluate verdict */
+	switch (ctx->verdict) {
+	case LC_POD_VERDICT_BLOCK:
+		g_info("Podomation blocked outbound message: %s",
+		       ctx->block_reason ? ctx->block_reason : "(no reason)");
+		result = NULL;
+		break;
+
+	case LC_POD_VERDICT_MODIFY:
+		g_info("Podomation modified outbound message body");
+		result = lc_outbound_message_new(
+			lc_outbound_message_get_channel_id(msg),
+			lc_outbound_message_get_target_room(msg),
+			lc_outbound_message_get_target_user(msg),
+			ctx->modified_body,
+			NULL,   /* html_body cleared on modify */
+			lc_outbound_message_get_thread_id(msg));
+		break;
+
+	case LC_POD_VERDICT_ALLOW:
+	default:
+		result = lc_outbound_message_copy(msg);
+		break;
+	}
+
+	lc_pod_intercept_ctx_free(ctx);
+
+	return result;
+}
+
+LcPodModule *
+lc_podomation_get_module(LcPodomation *self)
+{
+	g_return_val_if_fail(LC_IS_PODOMATION(self), NULL);
+
+	return self->module;
+}

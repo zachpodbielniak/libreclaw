@@ -106,4 +106,8 @@
 #include "plugin/lc-plugin.h"
 #include "plugin/lc-plugin-manager.h"
 
+#include "podomation/lc-pod-event-types.h"
+#include "podomation/lc-pod-module.h"
+#include "podomation/lc-podomation.h"
+
 #undef LC_INSIDE

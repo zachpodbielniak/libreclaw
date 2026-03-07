@@ -902,3 +902,139 @@ session:
 #     payload_kind: "ai_prompt"
 #     prompt: "Generate quarterly report"
 #     max_concurrent: 1            # only one instance at a time
+
+# ──────────────────────────────────────────────────────────
+# Podomation (DSL-Driven Event Pipeline)
+# ──────────────────────────────────────────────────────────
+#
+# Integrates the podomation automation engine into libreclaw.
+# When enabled, a PodEngine runs alongside the application,
+# bridging libreclaw signals into podomation's DSL-driven
+# event pipeline. This allows you to write declarative rules
+# that react to events and invoke actions without code changes.
+#
+# The `lc_event` module is automatically registered and provides
+# the following event sources and handler actions:
+#
+# Event sources (libreclaw → podomation):
+#   on_message           - Inbound message received (before AI)
+#   on_response          - AI response generated (before delivery)
+#   on_message_delivered - Message successfully delivered
+#   on_message_failed    - Message delivery failed
+#   on_provider_healthy  - Provider recovered to HEALTHY
+#   on_provider_degraded - Provider entered DEGRADED state
+#   on_provider_unhealthy- Provider entered UNHEALTHY state
+#   on_session_created   - New session created
+#   on_session_destroyed - Session expired or removed
+#   on_channel_connected - Channel connected
+#   on_channel_disconnected - Channel disconnected
+#   on_channel_error     - Channel error occurred
+#   on_config_reloaded   - Configuration hot-reloaded
+#   on_hook_error        - Hook execution failed
+#   on_budget_exceeded   - Cost budget limit exceeded
+#   on_loop_detected     - Loop detection triggered
+#   on_cron_fired        - Cron job fired
+#   on_queue_overflow    - Session queue backpressure
+#   on_dlq_exhausted     - Dead letter exhausted retries
+#   on_dlq_retry         - Dead letter ready for retry
+#
+# Handler actions (podomation → libreclaw):
+#   send_message         - Send message to a channel/room
+#   send_notice          - Send a system notice
+#   block_message        - Block in-flight message (on_message/on_response only)
+#   modify_message       - Replace in-flight message body
+#   set_model            - Change AI model for a session
+#   session_reset        - Clear a session's conversation
+#   reload_config        - Trigger config hot-reload
+#   get_budget           - Query budget usage
+#   inject_system_prompt - Inject text into session system prompt
+#   dump_sessions        - Get active sessions as JSON
+#   dump_providers       - Get provider health as JSON
+#   reset_provider       - Reset provider health state
+#
+# In-flight message filtering:
+#   on_message and on_response events support synchronous interception.
+#   DSL rules can call block_message("reason") to drop a message, or
+#   modify_message("new body") to rewrite it before AI processing.
+#   If both block and modify are called, block takes priority.
+
+# podomation:
+#   enabled: true
+#
+#   # Embedded podomation engine configuration.
+#   # This is the same structure as podomation's own config.yaml,
+#   # nested directly under "podomation.config" so everything
+#   # lives in one file.
+#   config:
+#     engine:
+#       log_level: info
+#       graceful_shutdown_timeout: 5
+#     # module_paths:
+#     #   - /usr/lib64/podomation/modules
+#     pods: |
+#       # Define your automation pods here (DSL rules)
+#       # Example:
+#       # pod timer1 = timer_event->new(1000);
+#       # timer1->on_tick => print->string_line("hello world");
+#     modules:
+#       lc_event:
+#         enabled: true
+#
+#   # Inline DSL text — parsed into the engine after config.
+#   # This is a convenience shorthand; it is equivalent to
+#   # putting the same text in config.pods above.
+#   dsl: |
+#     # Block messages containing banned patterns
+#     # on on_message {
+#     #   if body contains "SPAM" {
+#     #     block_message("Spam detected")
+#     #   }
+#     # }
+#
+#     # Notify admin room when a provider goes unhealthy
+#     # on on_provider_unhealthy {
+#     #   send_message(
+#     #     channel: "matrix",
+#     #     room: "!ops:matrix.example.com",
+#     #     body: "Provider ${provider} is UNHEALTHY"
+#     #   )
+#     # }
+#
+#     # Auto-reset sessions that exceed a model threshold
+#     # on on_session_created {
+#     #   set_model(session_key: session_key, model: "sonnet")
+#     # }
+#
+#     # Log all delivery failures
+#     # on on_message_failed {
+#     #   send_notice(
+#     #     channel: "matrix",
+#     #     room: "!logs:matrix.example.com",
+#     #     body: "Delivery failed for ${channel}/${room}: ${error}"
+#     #   )
+#     # }
+#
+#     # Content filtering: rewrite outbound responses
+#     # on on_response {
+#     #   if body contains "CONFIDENTIAL" {
+#     #     modify_message("[REDACTED]")
+#     #   }
+#     # }
+#
+#     # Budget alerting
+#     # on on_budget_exceeded {
+#     #   send_message(
+#     #     channel: "matrix",
+#     #     room: "!admin:matrix.example.com",
+#     #     body: "Budget exceeded for ${channel}/${room}: ${consumed}/${limit} tokens"
+#     #   )
+#     # }
+#
+#     # DLQ monitoring
+#     # on on_dlq_exhausted {
+#     #   send_notice(
+#     #     channel: "matrix",
+#     #     room: "!ops:matrix.example.com",
+#     #     body: "DLQ: message ${message_id} exhausted after ${attempt_count} retries: ${last_error}"
+#     #   )
+#     # }

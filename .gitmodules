@@ -7,3 +7,6 @@
 [submodule "deps/mcp-glib"]
 	path = deps/mcp-glib
 	url = git@gitlab.com:copyleft-games/mcp-glib.git
+[submodule "deps/podomation"]
+	path = deps/podomation
+	url = /var/home/zach/source/projects/podomation

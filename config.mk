@@ -6,8 +6,8 @@
 # Project information
 PROJECT_NAME = libreclaw
 VERSION_MAJOR = 0
-VERSION_MINOR = 16
-VERSION_MICRO = 3
+VERSION_MINOR = 17
+VERSION_MICRO = 0
 VERSION = $(VERSION_MAJOR).$(VERSION_MINOR).$(VERSION_MICRO)
 
 # Installation paths
@@ -40,6 +40,14 @@ YAML_GLIB_DIR = deps/yaml-glib
 YAML_GLIB_STATIC = $(YAML_GLIB_DIR)/build/libyaml-glib.a
 YAML_GLIB_CFLAGS = -I$(YAML_GLIB_DIR)/src
 YAML_GLIB_LIBS = $(YAML_GLIB_STATIC) $(shell pkg-config --libs yaml-0.1)
+
+# podomation (bundled under deps/podomation, built as static lib)
+PODOMATION_DIR = deps/podomation
+PODOMATION_STATIC = $(PODOMATION_DIR)/build/release/libpodomation-1.0.a
+PODOMATION_CFLAGS = -I$(PODOMATION_DIR)/src -I$(PODOMATION_DIR)/src/module \
+                    -I$(PODOMATION_DIR)/src/interfaces -I$(PODOMATION_DIR)/src/core \
+                    -I$(PODOMATION_DIR)/build/release
+PODOMATION_LIBS = $(PODOMATION_STATIC)
 
 # Build directories
 BUILDDIR := build
@@ -87,7 +95,7 @@ GIT_SHA ?= unknown
 
 # Combined flags
 CFLAGS = $(CFLAGS_BASE) $(CFLAGS_OPT) $(CFLAGS_SAN) $(PKG_CFLAGS) \
-         $(AI_GLIB_CFLAGS) $(YAML_GLIB_CFLAGS) \
+         $(AI_GLIB_CFLAGS) $(YAML_GLIB_CFLAGS) $(PODOMATION_CFLAGS) \
          -DLC_COMPILATION \
          -DLC_VERSION_MAJOR=$(VERSION_MAJOR) \
          -DLC_VERSION_MINOR=$(VERSION_MINOR) \
@@ -97,7 +105,7 @@ CFLAGS = $(CFLAGS_BASE) $(CFLAGS_OPT) $(CFLAGS_SAN) $(PKG_CFLAGS) \
          -DG_LOG_DOMAIN=\"LibreClaw\" \
          -I$(SRCDIR) -I$(OUTDIR)
 
-LDFLAGS = $(LDFLAGS_SAN) $(AI_GLIB_LIBS) $(YAML_GLIB_LIBS) $(PKG_LIBS) -lm
+LDFLAGS = $(LDFLAGS_SAN) $(AI_GLIB_LIBS) $(YAML_GLIB_LIBS) $(PODOMATION_LIBS) $(PKG_LIBS) -lm
 
 # Library names
 LIB_NAME = liblc-1.0

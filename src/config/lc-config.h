@@ -1081,4 +1081,37 @@ guint lc_config_get_loop_detection_max_duplicates(LcConfig *self);
  */
 guint lc_config_get_cron_default_max_concurrent(LcConfig *self);
 
+/* ---- Podomation section ---- */
+
+/**
+ * lc_config_get_podomation_enabled:
+ * @self: an #LcConfig
+ *
+ * Returns: %TRUE if the podomation integration is enabled
+ */
+gboolean lc_config_get_podomation_enabled(LcConfig *self);
+
+/**
+ * lc_config_get_podomation_config_yaml:
+ * @self: an #LcConfig
+ *
+ * Extracts the "podomation.config" mapping from the parsed config
+ * and serializes it back to a YAML string suitable for passing to
+ * pod_config_load_from_string(). The caller must free the result.
+ *
+ * Returns: (transfer full) (nullable): the serialized YAML, or
+ *   %NULL if no "config" sub-mapping exists under "podomation"
+ */
+gchar *lc_config_get_podomation_config_yaml(LcConfig *self);
+
+/**
+ * lc_config_get_podomation_dsl:
+ * @self: an #LcConfig
+ *
+ * Returns inline DSL text to parse directly into the podomation engine.
+ *
+ * Returns: (nullable): the DSL text, or %NULL if not set
+ */
+const gchar *lc_config_get_podomation_dsl(LcConfig *self);
+
 G_END_DECLS

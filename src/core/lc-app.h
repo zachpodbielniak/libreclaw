@@ -118,4 +118,26 @@ lc_app_skip_mention_prefix(const gchar *user_id, const gchar *body);
 GHashTable *
 lc_app_parse_message_override(const gchar *body, gchar **stripped_body);
 
+/* ------------------------------------------------------------------ */
+/* Component accessors (for podomation and plugin integration)         */
+/* ------------------------------------------------------------------ */
+
+LcConfig *
+lc_app_get_config(LcApp *self);
+
+LcChannelManager *
+lc_app_get_channel_manager(LcApp *self);
+
+LcSessionManager *
+lc_app_get_session_manager(LcApp *self);
+
+LcCronScheduler *
+lc_app_get_cron_scheduler(LcApp *self);
+
+LcCostBudget *
+lc_app_get_cost_budget(LcApp *self);
+
+LcProviderHealth *
+lc_app_get_provider_health(LcApp *self);
+
 G_END_DECLS

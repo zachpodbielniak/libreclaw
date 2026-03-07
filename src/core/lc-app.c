@@ -231,6 +231,9 @@ struct _LcApp {
     GFileMonitor     *config_monitor;
     gint64            config_reload_time;  /* monotonic usec of last reload */
     LcGuardianManager *guardian_manager;   /* nullable: guardian middleware */
+    LcPodomation     *podomation;         /* nullable: podomation integration */
+    LcCostBudget     *cost_budget;        /* nullable: cost tracking */
+    LcProviderHealth *provider_health;    /* nullable: provider health tracking */
 
     guint             heartbeat_timer_id;
     gint64            start_time;
@@ -916,6 +919,14 @@ lc_app_dispose(GObject *object)
     g_clear_object(&self->skill_manager);
     g_clear_object(&self->audio_manager);
     g_clear_object(&self->guardian_manager);
+
+    if (self->podomation != NULL) {
+        lc_podomation_stop(self->podomation);
+        g_clear_object(&self->podomation);
+    }
+
+    g_clear_object(&self->cost_budget);
+    g_clear_object(&self->provider_health);
 
     if (self->database != NULL) {
         lc_database_close(self->database);
@@ -2514,6 +2525,18 @@ lc_app_run(LcApp *self)
         }
     }
 
+    /* ---- 7d. Set up podomation integration ---- */
+    {
+        self->podomation = lc_podomation_new(self->config);
+        lc_podomation_set_app(self->podomation, self);
+
+        if (!lc_podomation_start(self->podomation, &error)) {
+            g_warning("Podomation: failed to start: %s", error->message);
+            g_clear_error(&error);
+            /* Not fatal — app continues without podomation */
+        }
+    }
+
     /* ---- 8. Connect message-received signal ---- */
     g_signal_connect(self->channel_manager, "message-received",
                      G_CALLBACK(on_message_received), self);
@@ -3298,6 +3321,52 @@ lc_app_skip_mention_prefix(const gchar *user_id, const gchar *body)
     }
 
     return body;
+}
+
+/* ------------------------------------------------------------------ */
+/* Component accessors for podomation integration                      */
+/* ------------------------------------------------------------------ */
+
+LcConfig *
+lc_app_get_config(LcApp *self)
+{
+    g_return_val_if_fail(LC_IS_APP(self), NULL);
+    return self->config;
+}
+
+LcChannelManager *
+lc_app_get_channel_manager(LcApp *self)
+{
+    g_return_val_if_fail(LC_IS_APP(self), NULL);
+    return self->channel_manager;
+}
+
+LcSessionManager *
+lc_app_get_session_manager(LcApp *self)
+{
+    g_return_val_if_fail(LC_IS_APP(self), NULL);
+    return self->session_manager;
+}
+
+LcCronScheduler *
+lc_app_get_cron_scheduler(LcApp *self)
+{
+    g_return_val_if_fail(LC_IS_APP(self), NULL);
+    return self->cron_scheduler;
+}
+
+LcCostBudget *
+lc_app_get_cost_budget(LcApp *self)
+{
+    g_return_val_if_fail(LC_IS_APP(self), NULL);
+    return self->cost_budget;
+}
+
+LcProviderHealth *
+lc_app_get_provider_health(LcApp *self)
+{
+    g_return_val_if_fail(LC_IS_APP(self), NULL);
+    return self->provider_health;
 }
 
 /* ------------------------------------------------------------------ */

@@ -3967,3 +3967,76 @@ lc_config_get_cron_default_max_concurrent(LcConfig *self)
     /* 0 = unlimited is valid, so only treat negative as default */
     return (val >= 0) ? (guint)val : 1;
 }
+
+/* ---- Podomation section ---- */
+
+gboolean
+lc_config_get_podomation_enabled(LcConfig *self)
+{
+    YamlMapping *pod;
+    const gchar *val;
+
+    g_return_val_if_fail(LC_IS_CONFIG(self), FALSE);
+    if (self->root == NULL)
+        return FALSE;
+
+    pod = yaml_mapping_get_mapping_member(self->root, "podomation");
+    if (pod == NULL)
+        return FALSE;
+
+    val = yaml_mapping_get_string_member(pod, "enabled");
+    if (val == NULL)
+        return FALSE;
+
+    return (g_ascii_strcasecmp(val, "true") == 0 ||
+            g_strcmp0(val, "1") == 0);
+}
+
+gchar *
+lc_config_get_podomation_config_yaml(LcConfig *self)
+{
+    YamlMapping *pod;
+    YamlMapping *cfg_map;
+    YamlNode *node;
+    YamlGenerator *gen;
+    gchar *yaml_text;
+
+    g_return_val_if_fail(LC_IS_CONFIG(self), NULL);
+    if (self->root == NULL)
+        return NULL;
+
+    pod = yaml_mapping_get_mapping_member(self->root, "podomation");
+    if (pod == NULL)
+        return NULL;
+
+    cfg_map = yaml_mapping_get_mapping_member(pod, "config");
+    if (cfg_map == NULL)
+        return NULL;
+
+    /* Wrap the mapping in a YamlNode and serialize it */
+    node = yaml_node_new_mapping(cfg_map);
+    gen = yaml_generator_new();
+    yaml_generator_set_root(gen, node);
+    yaml_text = yaml_generator_to_data(gen, NULL, NULL);
+
+    g_object_unref(gen);
+    yaml_node_unref(node);
+
+    return yaml_text;
+}
+
+const gchar *
+lc_config_get_podomation_dsl(LcConfig *self)
+{
+    YamlMapping *pod;
+
+    g_return_val_if_fail(LC_IS_CONFIG(self), NULL);
+    if (self->root == NULL)
+        return NULL;
+
+    pod = yaml_mapping_get_mapping_member(self->root, "podomation");
+    if (pod == NULL)
+        return NULL;
+
+    return yaml_mapping_get_string_member(pod, "dsl");
+}

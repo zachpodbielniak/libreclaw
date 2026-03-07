@@ -90,7 +90,10 @@ PUBLIC_HEADERS = \
 	$(SRCDIR)/providers/lc-command-tts.h \
 	$(SRCDIR)/providers/lc-http-tts.h \
 	$(SRCDIR)/plugin/lc-plugin.h \
-	$(SRCDIR)/plugin/lc-plugin-manager.h
+	$(SRCDIR)/plugin/lc-plugin-manager.h \
+	$(SRCDIR)/podomation/lc-pod-event-types.h \
+	$(SRCDIR)/podomation/lc-pod-module.h \
+	$(SRCDIR)/podomation/lc-podomation.h
 
 # Library source files
 LIB_SOURCES = \
@@ -159,7 +162,10 @@ LIB_SOURCES = \
 	$(SRCDIR)/providers/lc-command-tts.c \
 	$(SRCDIR)/providers/lc-http-tts.c \
 	$(SRCDIR)/plugin/lc-plugin.c \
-	$(SRCDIR)/plugin/lc-plugin-manager.c
+	$(SRCDIR)/plugin/lc-plugin-manager.c \
+	$(SRCDIR)/podomation/lc-pod-event-types.c \
+	$(SRCDIR)/podomation/lc-pod-module.c \
+	$(SRCDIR)/podomation/lc-podomation.c
 
 # Object files
 LIB_OBJECTS = $(patsubst $(SRCDIR)/%.c,$(OBJDIR)/%.o,$(LIB_SOURCES))
@@ -180,6 +186,10 @@ $(YAML_GLIB_STATIC):
 	@echo "Building yaml-glib..."
 	@mkdir -p $(YAML_GLIB_DIR)/build
 	$(MAKE) -C $(YAML_GLIB_DIR) lib-static
+
+$(PODOMATION_STATIC):
+	@echo "Building podomation..."
+	$(MAKE) -C $(PODOMATION_DIR) static
 
 # ============================================================
 # Client library + binary (liblc-client-1.0 + libreclaw_client)
@@ -306,7 +316,7 @@ $(BIN_TARGET): $(CLI_SOURCES) $(LIB_STATIC) $(DEFAULT_CONFIG_H) | $(OUTDIR)
 	$(CC) $(CFLAGS) -I$(SRCDIR) $(CLI_SOURCES) -o $@ $(LIB_STATIC) $(LDFLAGS)
 
 # Ensure lc-version.h and deps exist before compiling
-$(LIB_OBJECTS): $(OUTDIR)/lc-version.h $(AI_GLIB_STATIC) $(YAML_GLIB_STATIC)
+$(LIB_OBJECTS): $(OUTDIR)/lc-version.h $(AI_GLIB_STATIC) $(YAML_GLIB_STATIC) $(PODOMATION_STATIC)
 
 # pkg-config file
 $(PROJECT_NAME)-1.0.pc: $(PROJECT_NAME)-1.0.pc.in
@@ -357,6 +367,7 @@ install: all
 	install -d $(DESTDIR)$(INCLUDEDIR)/$(PROJECT_NAME)-1.0/dashboard
 	install -d $(DESTDIR)$(INCLUDEDIR)/$(PROJECT_NAME)-1.0/providers
 	install -d $(DESTDIR)$(INCLUDEDIR)/$(PROJECT_NAME)-1.0/plugin
+	install -d $(DESTDIR)$(INCLUDEDIR)/$(PROJECT_NAME)-1.0/podomation
 	install -d $(DESTDIR)$(PKGCONFIGDIR)
 	install -d $(DESTDIR)$(PREFIX)/bin
 	install -m 644 $(LIB_SHARED) $(DESTDIR)$(LIBDIR)/
@@ -384,6 +395,7 @@ install: all
 	install -m 644 $(SRCDIR)/dashboard/lc-dashboard.h $(DESTDIR)$(INCLUDEDIR)/$(PROJECT_NAME)-1.0/dashboard/
 	install -m 644 $(SRCDIR)/providers/*.h $(DESTDIR)$(INCLUDEDIR)/$(PROJECT_NAME)-1.0/providers/
 	install -m 644 $(SRCDIR)/plugin/*.h $(DESTDIR)$(INCLUDEDIR)/$(PROJECT_NAME)-1.0/plugin/
+	install -m 644 $(SRCDIR)/podomation/*.h $(DESTDIR)$(INCLUDEDIR)/$(PROJECT_NAME)-1.0/podomation/
 	install -m 644 $(PROJECT_NAME)-1.0.pc $(DESTDIR)$(PKGCONFIGDIR)/
 	@echo "Installation complete!"
 
