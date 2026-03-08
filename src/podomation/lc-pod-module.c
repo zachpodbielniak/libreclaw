@@ -863,6 +863,29 @@ lc_pod_module_init(LcPodModule *self)
 	self->signal_ids     = g_ptr_array_new_with_free_func(signal_connection_free);
 }
 
+/*
+ * create_instance override: propagate the app reference to per-pod
+ * instances created by the DSL's lc_event->new() constructor.
+ * The default PodModule implementation uses g_object_new() which
+ * creates a bare instance without the app pointer.
+ */
+static PodModule *
+lc_pod_module_create_instance(PodModule   *base,
+                              const gchar *constructor_name,
+                              GPtrArray   *constructor_args)
+{
+	LcPodModule *self = LC_POD_MODULE(base);
+	LcPodModule *instance;
+
+	(void)constructor_name;
+	(void)constructor_args;
+
+	instance = lc_pod_module_new();
+	instance->app = self->app;
+
+	return POD_MODULE(instance);
+}
+
 static void
 lc_pod_module_class_init(LcPodModuleClass *klass)
 {
@@ -878,6 +901,7 @@ lc_pod_module_class_init(LcPodModuleClass *klass)
 	module_class->configure          = lc_pod_module_configure;
 	module_class->get_config_example = lc_pod_module_get_config_example;
 	module_class->get_help           = lc_pod_module_get_help;
+	module_class->create_instance    = lc_pod_module_create_instance;
 }
 
 /* ------------------------------------------------------------------ */
