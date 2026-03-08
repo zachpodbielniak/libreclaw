@@ -8137,7 +8137,11 @@ on_upgrade_pull_finish(
     build_proc = g_subprocess_launcher_spawnv(launcher,
         (const gchar * const[]){
             "/bin/sh", "-c",
-            "make clean all",
+#ifdef NDEBUG
+            "make -j clean all",
+#else
+            "make -j DEBUG=1 ASAN=1 clean all",
+#endif
             NULL
         },
         &error);

@@ -243,7 +243,7 @@ generate_systemd_service(void)
         "# PATH is captured at generation time so child processes\n"
         "# (claude, ai-glib providers) can be found.\n"
         "# WorkingDirectory is the CWD at generation time (project root).\n"
-        "# ExecStartPre rebuilds the debug binary on every (re)start.\n"
+        "# ExecStartPre recompiles if recompile_on_restart: true in config.\n"
         "# ExecStart sources ~/.bashrc to pick up environment variables\n"
         "# (API keys, secrets) before launching the daemon.\n"
         "\n"
@@ -255,7 +255,11 @@ generate_systemd_service(void)
         "[Service]\n"
         "Type=simple\n"
         "WorkingDirectory=%s\n"
-        "ExecStartPre=make -j DEBUG=1 ASAN=1 clean all\n"
+#ifdef NDEBUG
+        "ExecStartPre=/bin/sh -c 'if yq -e \".recompile_on_restart == true\" %%h/.libreclaw/config.yaml 2>/dev/null; then make -j clean all; fi'\n"
+#else
+        "ExecStartPre=/bin/sh -c 'if yq -e \".recompile_on_restart == true\" %%h/.libreclaw/config.yaml 2>/dev/null; then make -j DEBUG=1 ASAN=1 clean all; fi'\n"
+#endif
         "ExecStart=/usr/bin/bash -c 'source %%h/.bashrc && exec %s -c %%h/.libreclaw/config.yaml'\n"
         "Restart=on-failure\n"
         "RestartSec=10\n"
