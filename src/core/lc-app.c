@@ -312,9 +312,13 @@ static void on_check_upgrade_finish(GObject      *source,
                                     GAsyncResult *result,
                                     gpointer      user_data);
 
-static void on_upgrade_finish(GObject      *source,
-                              GAsyncResult *result,
-                              gpointer      user_data);
+static void on_upgrade_pull_finish(GObject      *source,
+                                   GAsyncResult *result,
+                                   gpointer      user_data);
+
+static void on_upgrade_build_finish(GObject      *source,
+                                    GAsyncResult *result,
+                                    gpointer      user_data);
 
 static gboolean restart_timeout_cb(gpointer user_data);
 
@@ -447,6 +451,44 @@ command_dispatch_data_free(CommandDispatchData *data)
     g_free(data->thread_id);
     g_free(data->cmd_name);
     g_slice_free(CommandDispatchData, data);
+}
+
+/*
+ * UpgradeData:
+ * Extended context for the multi-stage !upgrade command.
+ * Carries routing info plus the resolved source root path.
+ */
+typedef struct {
+    CommandDispatchData *base;
+    gchar               *source_root;
+} UpgradeData;
+
+static UpgradeData *
+upgrade_data_new(LcApp       *app,
+                 const gchar *channel_id,
+                 const gchar *room_id,
+                 const gchar *thread_id,
+                 const gchar *source_root)
+{
+    UpgradeData *data;
+
+    data              = g_slice_new0(UpgradeData);
+    data->base        = command_dispatch_data_new(app, channel_id, room_id,
+                                                  thread_id, "upgrade");
+    data->source_root = g_strdup(source_root);
+
+    return data;
+}
+
+static void
+upgrade_data_free(UpgradeData *data)
+{
+    if (data == NULL)
+        return;
+
+    command_dispatch_data_free(data->base);
+    g_free(data->source_root);
+    g_slice_free(UpgradeData, data);
 }
 
 /**
@@ -5644,31 +5686,46 @@ process_msg_after_hooks(
                         return;
                     }
 
-                    ddata = command_dispatch_data_new(self, channel_id, room_id, thread_id, "upgrade");
+                    {
+                        UpgradeData *udata;
+                        CommandDispatchData *tmp;
 
-                    launcher = g_subprocess_launcher_new(
-                        G_SUBPROCESS_FLAGS_STDOUT_PIPE | G_SUBPROCESS_FLAGS_STDERR_MERGE);
-                    g_subprocess_launcher_set_cwd(launcher, source_root);
+                        /* Create a temporary dispatch context just to send the
+                         * initial status message, then hand off to udata. */
+                        tmp = command_dispatch_data_new(self, channel_id, room_id,
+                                                        thread_id, "upgrade");
+                        command_send_response(tmp, "Pulling latest code...");
+                        command_dispatch_data_free(tmp);
 
-                    proc = g_subprocess_launcher_spawnv(launcher,
-                        (const gchar * const[]){
-                            "/bin/sh", "-c",
-                            "git pull && git submodule update --init --recursive && make clean && make all",
-                            NULL
-                        },
-                        &error);
-                    g_object_unref(launcher);
+                        udata = upgrade_data_new(self, channel_id, room_id,
+                                                 thread_id, source_root);
 
-                    if (proc == NULL) {
-                        g_autofree gchar *err_msg = g_strdup_printf("Failed to start upgrade: %s",
-                                                                     error ? error->message : "unknown error");
-                        command_send_response(ddata, err_msg);
-                        command_dispatch_data_free(ddata);
-                        if (error) g_error_free(error);
-                    } else {
-                        g_subprocess_communicate_utf8_async(proc, NULL, NULL,
-                                                            on_upgrade_finish, ddata);
-                        g_object_unref(proc);
+                        launcher = g_subprocess_launcher_new(
+                            G_SUBPROCESS_FLAGS_STDOUT_PIPE | G_SUBPROCESS_FLAGS_STDERR_MERGE);
+                        g_subprocess_launcher_set_cwd(launcher, source_root);
+
+                        proc = g_subprocess_launcher_spawnv(launcher,
+                            (const gchar * const[]){
+                                "/bin/sh", "-c",
+                                "git pull && git submodule update --init --recursive",
+                                NULL
+                            },
+                            &error);
+                        g_object_unref(launcher);
+
+                        if (proc == NULL) {
+                            g_autofree gchar *err_msg = g_strdup_printf(
+                                "Failed to start upgrade: %s",
+                                error ? error->message : "unknown error");
+                            command_send_response(udata->base, err_msg);
+                            upgrade_data_free(udata);
+                            if (error) g_error_free(error);
+                        } else {
+                            g_subprocess_communicate_utf8_async(proc, NULL, NULL,
+                                                                on_upgrade_pull_finish,
+                                                                udata);
+                            g_object_unref(proc);
+                        }
                     }
                 }
                 lc_inbound_message_free(filtered_msg);
@@ -8009,23 +8066,115 @@ on_check_upgrade_finish(
 }
 
 /**
- * on_upgrade_finish:
+ * on_upgrade_pull_finish:
  * @source: the #GSubprocess
  * @result: the async result
- * @user_data: a #CommandDispatchData (owned, must be freed)
+ * @user_data: an #UpgradeData (owned, must be freed on error)
  *
- * Completion callback for !upgrade command. Reports success or failure,
- * and suggests using !restart if successful.
+ * Stage 1 of !upgrade: git pull + submodule update finished.
+ * Reports pull status, then starts the build stage.
  */
 static void
-on_upgrade_finish(
+on_upgrade_pull_finish(
     GObject      *source,
     GAsyncResult *result,
     gpointer      user_data
 )
 {
     GSubprocess         *proc = G_SUBPROCESS(source);
-    CommandDispatchData *data = (CommandDispatchData *)user_data;
+    UpgradeData         *data = (UpgradeData *)user_data;
+    g_autofree gchar    *stdout_buf = NULL;
+    GError              *error = NULL;
+    GSubprocessLauncher *launcher;
+    GSubprocess         *build_proc;
+
+    g_subprocess_communicate_utf8_finish(proc, result,
+                                         &stdout_buf, NULL, &error);
+
+    if (error != NULL) {
+        g_autofree gchar *err_msg = g_strdup_printf(
+            "Pull failed: %s", error->message);
+        g_warning("Command '!upgrade' (pull): communication failed: %s",
+                  error->message);
+        command_send_response(data->base, err_msg);
+        g_error_free(error);
+        upgrade_data_free(data);
+        return;
+    }
+
+    if (!g_subprocess_get_successful(proc)) {
+        g_autofree gchar *err_msg = NULL;
+
+        g_warning("Command '!upgrade' (pull): exited with non-zero status");
+        if (stdout_buf != NULL && stdout_buf[0] != '\0') {
+            err_msg = g_strdup_printf("Pull failed:\n```\n%s\n```",
+                                      g_strstrip(stdout_buf));
+        } else {
+            err_msg = g_strdup("Pull failed (non-zero exit)");
+        }
+        command_send_response(data->base, err_msg);
+        upgrade_data_free(data);
+        return;
+    }
+
+    /* Report what was pulled */
+    if (stdout_buf != NULL && stdout_buf[0] != '\0') {
+        g_autofree gchar *stripped = g_strstrip(g_strdup(stdout_buf));
+        g_autofree gchar *pull_msg = g_strdup_printf("Pulled:\n```\n%s\n```",
+                                                      stripped);
+        command_send_response(data->base, pull_msg);
+    } else {
+        command_send_response(data->base, "Already up to date.");
+    }
+
+    /* Stage 2: build */
+    command_send_response(data->base, "Rebuilding...");
+
+    launcher = g_subprocess_launcher_new(
+        G_SUBPROCESS_FLAGS_STDOUT_PIPE | G_SUBPROCESS_FLAGS_STDERR_MERGE);
+    g_subprocess_launcher_set_cwd(launcher, data->source_root);
+
+    build_proc = g_subprocess_launcher_spawnv(launcher,
+        (const gchar * const[]){
+            "/bin/sh", "-c",
+            "make clean all",
+            NULL
+        },
+        &error);
+    g_object_unref(launcher);
+
+    if (build_proc == NULL) {
+        g_autofree gchar *err_msg = g_strdup_printf(
+            "Failed to start build: %s",
+            error ? error->message : "unknown error");
+        command_send_response(data->base, err_msg);
+        if (error) g_error_free(error);
+        upgrade_data_free(data);
+        return;
+    }
+
+    g_subprocess_communicate_utf8_async(build_proc, NULL, NULL,
+                                        on_upgrade_build_finish, data);
+    g_object_unref(build_proc);
+}
+
+/**
+ * on_upgrade_build_finish:
+ * @source: the #GSubprocess
+ * @result: the async result
+ * @user_data: an #UpgradeData (owned, must be freed)
+ *
+ * Stage 2 of !upgrade: make finished. Reports success or failure.
+ */
+static void
+on_upgrade_build_finish(
+    GObject      *source,
+    GAsyncResult *result,
+    gpointer      user_data
+)
+{
+    GSubprocess         *proc = G_SUBPROCESS(source);
+    UpgradeData         *data = (UpgradeData *)user_data;
     g_autofree gchar    *stdout_buf = NULL;
     GError              *error = NULL;
 
@@ -8033,33 +8182,43 @@ on_upgrade_finish(
                                          &stdout_buf, NULL, &error);
 
     if (error != NULL) {
-        g_autofree gchar *err_msg = NULL;
-
-        g_warning("Command '!upgrade': communication failed: %s",
+        g_autofree gchar *err_msg = g_strdup_printf(
+            "Build error: %s", error->message);
+        g_warning("Command '!upgrade' (build): communication failed: %s",
                   error->message);
-        err_msg = g_strdup_printf("Error running upgrade: %s",
-                                  error->message);
-        command_send_response(data, err_msg);
+        command_send_response(data->base, err_msg);
         g_error_free(error);
     } else if (g_subprocess_get_successful(proc)) {
-        g_autofree gchar *reply = NULL;
-
-        reply = g_strdup("Upgrade complete. Use !restart to apply changes.");
-        command_send_response(data, reply);
+        command_send_response(data->base,
+            "Build succeeded! Ready for restart — use !restart to apply.");
     } else {
         g_autofree gchar *err_msg = NULL;
 
-        g_warning("Command '!upgrade': exited with non-zero status");
+        g_warning("Command '!upgrade' (build): exited with non-zero status");
         if (stdout_buf != NULL && stdout_buf[0] != '\0') {
-            err_msg = g_strdup_printf("Upgrade failed:\n```\n%s\n```",
-                                      g_strstrip(stdout_buf));
+            /* Show last 20 lines of build output on failure */
+            gchar **lines = g_strsplit(g_strstrip(stdout_buf), "\n", -1);
+            guint   nlines = g_strv_length(lines);
+            guint   start = nlines > 20 ? nlines - 20 : 0;
+            GString *tail = g_string_new(NULL);
+            guint   i;
+
+            for (i = start; i < nlines; i++) {
+                g_string_append(tail, lines[i]);
+                if (i + 1 < nlines)
+                    g_string_append_c(tail, '\n');
+            }
+            g_strfreev(lines);
+
+            err_msg = g_strdup_printf("Build failed:\n```\n%s\n```", tail->str);
+            g_string_free(tail, TRUE);
         } else {
-            err_msg = g_strdup("Upgrade failed (non-zero exit)");
+            err_msg = g_strdup("Build failed (non-zero exit, no output)");
         }
-        command_send_response(data, err_msg);
+        command_send_response(data->base, err_msg);
     }
 
-    command_dispatch_data_free(data);
+    upgrade_data_free(data);
 }
 
 /**
