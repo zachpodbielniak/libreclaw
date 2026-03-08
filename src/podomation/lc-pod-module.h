@@ -68,6 +68,17 @@ void
 lc_pod_module_set_app(LcPodModule *self, gpointer app);
 
 /**
+ * lc_pod_module_enable_emit:
+ * @self: an #LcPodModule
+ *
+ * Enables event emission on this module instance. Call this on the
+ * template module after the engine has started so that events emitted
+ * via lc_pod_module_emit_event() are forwarded to per-pod instances.
+ */
+void
+lc_pod_module_enable_emit(LcPodModule *self);
+
+/**
  * lc_pod_module_emit_event:
  * @self: an #LcPodModule
  * @event_name: the event name (one of the LC_POD_EVENT_* constants)

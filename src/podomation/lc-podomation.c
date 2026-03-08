@@ -506,6 +506,15 @@ lc_podomation_start(LcPodomation *self, GError **error)
 		return FALSE;
 	}
 
+	/*
+	 * Enable event emission on the template module.  The engine
+	 * only starts the per-pod instance's event source; the template
+	 * is never started.  This flag lets lc_pod_module_emit_event()
+	 * fire on the template, which forwards to per-pod instances
+	 * via create_instance's signal connection.
+	 */
+	lc_pod_module_enable_emit(self->module);
+
 	/* Wire libreclaw signals to podomation events */
 	wire_signals(self);
 

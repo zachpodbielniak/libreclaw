@@ -864,10 +864,31 @@ lc_pod_module_init(LcPodModule *self)
 }
 
 /*
+ * Forward events from the template module to a per-pod instance.
+ *
+ * The engine connects "event-fired" on per-pod instances, but
+ * libreclaw emits events on the template (self->module).  This
+ * signal handler bridges the gap by re-emitting on each instance.
+ */
+static void
+forward_event_to_instance(PodEventSource *source,
+                          const gchar    *event_name,
+                          GVariant       *event_data,
+                          gpointer        user_data)
+{
+	LcPodModule *instance = LC_POD_MODULE(user_data);
+
+	(void)source;
+
+	if (instance->source_started)
+		g_signal_emit_by_name(instance, "event-fired",
+		                      event_name, event_data);
+}
+
+/*
  * create_instance override: propagate the app reference to per-pod
- * instances created by the DSL's lc_event->new() constructor.
- * The default PodModule implementation uses g_object_new() which
- * creates a bare instance without the app pointer.
+ * instances created by the DSL's lc_event->new() constructor and
+ * set up event forwarding from template to instance.
  */
 static PodModule *
 lc_pod_module_create_instance(PodModule   *base,
@@ -882,6 +903,14 @@ lc_pod_module_create_instance(PodModule   *base,
 
 	instance = lc_pod_module_new();
 	instance->app = self->app;
+
+	/*
+	 * Forward events from template to this instance.
+	 * The engine listens on per-pod instances; libreclaw emits
+	 * on the template.  This bridges the two.
+	 */
+	g_signal_connect(base, "event-fired",
+	                 G_CALLBACK(forward_event_to_instance), instance);
 
 	return POD_MODULE(instance);
 }
@@ -920,6 +949,14 @@ lc_pod_module_set_app(LcPodModule *self, gpointer app)
 	g_return_if_fail(LC_IS_POD_MODULE(self));
 
 	self->app = app;
+}
+
+void
+lc_pod_module_enable_emit(LcPodModule *self)
+{
+	g_return_if_fail(LC_IS_POD_MODULE(self));
+
+	self->source_started = TRUE;
 }
 
 void
