@@ -476,8 +476,13 @@ lc_podomation_start(LcPodomation *self, GError **error)
 		}
 	}
 
-	/* Start the engine (activates modules, starts event sources) */
-	if (!pod_engine_start(self->engine, error)) {
+	/*
+	 * Start the engine in embedded mode — activates modules and
+	 * starts event sources, but does NOT run its own GMainLoop.
+	 * The app's main loop drives the default GMainContext and
+	 * dispatches podomation's event sources automatically.
+	 */
+	if (!pod_engine_start_embedded(self->engine, error)) {
 		g_prefix_error(error, "Podomation engine: ");
 		g_clear_object(&self->module);
 		g_clear_object(&self->engine);
