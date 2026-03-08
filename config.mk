@@ -42,11 +42,13 @@ YAML_GLIB_CFLAGS = -I$(YAML_GLIB_DIR)/src
 YAML_GLIB_LIBS = $(YAML_GLIB_STATIC) $(shell pkg-config --libs yaml-0.1)
 
 # podomation (bundled under deps/podomation, built as static lib)
+# Always built with DEBUG=0 — deps use release output regardless of parent DEBUG.
 PODOMATION_DIR = deps/podomation
-PODOMATION_STATIC = $(PODOMATION_DIR)/build/release/libpodomation-1.0.a
+PODOMATION_OUTDIR = $(PODOMATION_DIR)/build/release
+PODOMATION_STATIC = $(PODOMATION_OUTDIR)/libpodomation-1.0.a
 PODOMATION_CFLAGS = -I$(PODOMATION_DIR)/src -I$(PODOMATION_DIR)/src/module \
                     -I$(PODOMATION_DIR)/src/interfaces -I$(PODOMATION_DIR)/src/core \
-                    -I$(PODOMATION_DIR)/build/release
+                    -I$(PODOMATION_OUTDIR)
 PODOMATION_LIBS = $(PODOMATION_STATIC)
 
 # Build directories
