@@ -466,7 +466,24 @@ lc_podomation_start(LcPodomation *self, GError **error)
 		return FALSE;
 	}
 
-	/* Parse inline DSL if provided */
+	/* Parse DSL from config pods: key (podomation.config.pods) */
+	{
+		const gchar *cfg_dsl;
+
+		cfg_dsl = pod_config_get_pods_dsl(
+			pod_engine_get_config(self->engine));
+		if (cfg_dsl != NULL && cfg_dsl[0] != '\0') {
+			if (!pod_engine_parse_dsl(self->engine, cfg_dsl,
+			                          error)) {
+				g_prefix_error(error, "Podomation DSL: ");
+				g_clear_object(&self->module);
+				g_clear_object(&self->engine);
+				return FALSE;
+			}
+		}
+	}
+
+	/* Parse additional inline DSL from podomation.dsl key */
 	if (self->dsl_text != NULL && self->dsl_text[0] != '\0') {
 		if (!pod_engine_parse_dsl(self->engine, self->dsl_text, error)) {
 			g_prefix_error(error, "Podomation DSL: ");
