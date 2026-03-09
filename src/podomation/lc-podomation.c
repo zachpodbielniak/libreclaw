@@ -458,6 +458,36 @@ lc_podomation_start(LcPodomation *self, GError **error)
 		return FALSE;
 	}
 
+	/*
+	 * Override module search paths to use the directory next to the
+	 * running binary (build/debug/modules/ or build/release/modules/)
+	 * instead of the system-wide /usr/lib64/podomation/modules/.
+	 * This prevents ABI mismatches between the locally-built
+	 * podomation core and system-installed module .so files.
+	 */
+	{
+		g_autofree gchar *exe = NULL;
+		g_autofree gchar *dir = NULL;
+
+		exe = g_file_read_link("/proc/self/exe", NULL);
+		if (exe != NULL) {
+			g_autofree gchar *mod_dir = NULL;
+
+			dir = g_path_get_dirname(exe);
+			mod_dir = g_build_filename(dir, "modules", NULL);
+			if (g_file_test(mod_dir, G_FILE_TEST_IS_DIR)) {
+				const gchar *paths[] = { NULL, NULL };
+				PodConfig   *cfg;
+
+				paths[0] = mod_dir;
+				cfg = pod_engine_get_config(self->engine);
+				pod_config_set_module_paths(cfg, paths);
+				g_debug("Podomation module path: %s",
+				        mod_dir);
+			}
+		}
+	}
+
 	/* Load any additional modules from config */
 	if (!pod_engine_load_modules(self->engine, error)) {
 		g_prefix_error(error, "Podomation modules: ");

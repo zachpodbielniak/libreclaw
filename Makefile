@@ -191,6 +191,16 @@ $(PODOMATION_STATIC):
 	@echo "Building podomation..."
 	$(MAKE) -C $(PODOMATION_DIR) static DEBUG=0
 
+# Build podomation loadable modules into $(OUTDIR)/modules/ so the
+# locally-built binary finds them instead of system-installed ones.
+.PHONY: pod-modules
+pod-modules: $(PODOMATION_STATIC)
+	@echo "Building podomation modules..."
+	$(MAKE) -C $(PODOMATION_DIR) deps version modules DEBUG=0
+	@mkdir -p $(OUTDIR)/modules
+	@cp -u $(PODOMATION_OUTDIR)/modules/*.so $(OUTDIR)/modules/ 2>/dev/null || true
+	@echo "Podomation modules copied to $(OUTDIR)/modules/"
+
 # ============================================================
 # Client library + binary (liblc-client-1.0 + libreclaw_client)
 # ============================================================
@@ -265,7 +275,7 @@ client:        client-binary
 
 # Default target
 .PHONY: all
-all: $(OUTDIR)/lc-version.h shared static binary $(PROJECT_NAME)-1.0.pc client
+all: $(OUTDIR)/lc-version.h shared static binary pod-modules $(PROJECT_NAME)-1.0.pc client
 
 # Generate lc-version.h from template
 $(OUTDIR)/lc-version.h: $(SRCDIR)/lc-version.h.in | $(OUTDIR)
