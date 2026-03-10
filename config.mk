@@ -7,7 +7,7 @@
 PROJECT_NAME = libreclaw
 VERSION_MAJOR = 0
 VERSION_MINOR = 17
-VERSION_MICRO = 15
+VERSION_MICRO = 16
 VERSION = $(VERSION_MAJOR).$(VERSION_MINOR).$(VERSION_MICRO)
 
 # Installation paths
@@ -89,9 +89,6 @@ endif
 
 # OpenTelemetry OTLP/HTTP exporter (opt-in: make OTEL=1)
 OTEL ?= 0
-ifeq ($(OTEL),1)
-    CFLAGS += -DLC_OTEL_ENABLED
-endif
 
 # Source and test directories
 SRCDIR = src
@@ -114,6 +111,11 @@ CFLAGS = $(CFLAGS_BASE) $(CFLAGS_OPT) $(CFLAGS_SAN) $(PKG_CFLAGS) \
          -I$(SRCDIR) -I$(OUTDIR)
 
 LDFLAGS = $(LDFLAGS_SAN) $(AI_GLIB_LIBS) $(YAML_GLIB_LIBS) $(PODOMATION_LIBS) $(PKG_LIBS) -lm
+
+# Append OTEL flag after CFLAGS is fully defined (ifeq before = would be overwritten)
+ifeq ($(OTEL),1)
+    CFLAGS += -DLC_OTEL_ENABLED
+endif
 
 # Library names
 LIB_NAME = liblc-1.0

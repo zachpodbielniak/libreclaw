@@ -28,15 +28,90 @@
 # OpenTelemetry (OTel)
 # ──────────────────────────────────────────────────────────
 #
-# Exports traces to an OTLP/HTTP collector (e.g. Grafana Alloy,
-# OpenTelemetry Collector, Jaeger, Tempo).  Disabled by default;
-# set enabled: true to activate.  Also requires OTEL=1 at build
-# time to compile the exporter in.
+# Exports distributed traces to an OTLP/HTTP collector.
+# Compatible with Grafana Alloy, OpenTelemetry Collector,
+# Jaeger, Tempo, Honeycomb, and any OTLP/HTTP-compatible backend.
+#
+# Prerequisites:
+#   - Build with OTEL=1 to compile the exporter into the binary:
+#       make OTEL=1 all
+#   - Set enabled: true in the config below.
+#   - Run a collector that accepts OTLP/HTTP on the configured port.
+#
+# When OTEL=0 (the default build), all OTel functions are compiled
+# as silent no-ops — zero overhead, safe to leave enabled: true
+# in a non-OTEL binary (it simply won't export anything).
+#
+# Trace structure:
+#   One root span is created per inbound message:
+#     Name:        libreclaw.message.process
+#     Start:       when message enters dispatch
+#     End:         when AI response is delivered (or error path exits)
+#
+#   Attributes set on the root span:
+#
+#   Channel / session context:
+#     channel.id        — channel name ("matrix", "local", etc.)
+#     room.id           — Matrix room ID or equivalent
+#     sender            — sender user ID
+#     session_key       — composite session key (room@sender)
+#
+#   Smart routing decision (when routing is enabled):
+#     routing.provider        — chosen provider name ("claude-opus", etc.)
+#     routing.tier            — complexity tier ("simple", "moderate",
+#                               "complex", "reasoning")
+#     routing.profile         — routing profile ("eco", "auto", "premium")
+#     routing.score           — raw scorer output (0.0–1.0)
+#     routing.confidence      — scorer confidence (0.0–1.0)
+#     routing.estimated_tokens — scorer token estimate
+#
+#   Guardian verdict (when guardian middleware is enabled):
+#     guardian.verdict    — "allow", "warn", "block", or "none"
+#     guardian.confidence — model guardian confidence (0.0–1.0)
+#
+#   AI call results (set when response arrives):
+#     ai.model          — actual model used (may differ from routing
+#                         selection after fallback)
+#     ai.tokens.input   — input tokens consumed
+#     ai.tokens.output  — output tokens generated
+#     ai.tokens.total   — sum of input + output
+#     ai.stop_reason    — "end_turn", "max_tokens", etc.
+#
+#   On error paths:
+#     status.code       — OTLP status ERROR (2) instead of OK (1)
+#     status.message    — error description
+#
+# Span export is asynchronous and fire-and-forget.  Collector
+# unavailability is logged at DEBUG level and never surfaces to
+# the application or users.
 #
 # otel:
-#   enabled: false                      # opt-in; default false
-#   endpoint: "http://localhost:4318"   # OTLP/HTTP receiver
-#   service_name: "libreclaw"           # service.name resource attr
+#   enabled: false                        # set true to activate
+#   endpoint: "http://localhost:4318"     # OTLP/HTTP receiver base URL
+#                                         # do not include /v1/traces —
+#                                         # it is appended automatically
+#   service_name: "libreclaw"             # service.name resource attribute
+#                                         # shown in Grafana / Jaeger UI
+#
+# Examples:
+#
+#   # Grafana Alloy on the same host (default OTLP port):
+#   otel:
+#     enabled: true
+#     endpoint: "http://localhost:4318"
+#     service_name: "my-clawdbot"
+#
+#   # Remote OpenTelemetry Collector:
+#   otel:
+#     enabled: true
+#     endpoint: "http://otel-collector.internal:4318"
+#     service_name: "prod-clawdbot"
+#
+#   # Grafana Cloud (direct OTLP ingest):
+#   otel:
+#     enabled: true
+#     endpoint: "https://otlp-gateway-prod-us-east-0.grafana.net/otlp"
+#     service_name: "clawdbot-prod"
 
 agent:
   name: "libreclaw"

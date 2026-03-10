@@ -95,15 +95,19 @@ random_bytes(guint8 *buf, gsize len)
             return;
     }
     /* Fallback: GRand (not cryptographic, but acceptable for trace IDs) */
-    for (gsize i = 0; i < len; i++)
-        buf[i] = (guint8)g_random_int_range(0, 256);
+    {
+        gsize i;
+        for (i = 0; i < len; i++)
+            buf[i] = (guint8)g_random_int_range(0, 256);
+    }
 }
 
 static gchar *
 bytes_to_hex(const guint8 *buf, gsize len)
 {
     GString *s = g_string_sized_new(len * 2);
-    for (gsize i = 0; i < len; i++)
+    gsize    i;
+    for (i = 0; i < len; i++)
         g_string_append_printf(s, "%02x", buf[i]);
     return g_string_free(s, FALSE);
 }
@@ -255,9 +259,12 @@ span_to_otlp_json(const LcOtelSpan *span)
                 /* attributes */
                 json_builder_set_member_name(b, "attributes");
                 json_builder_begin_array(b);
-                  for (guint i = 0; i < span->attrs->len; i++) {
-                      const LcOtelAttr *a = &g_array_index(span->attrs, LcOtelAttr, i);
-                      build_attr_node(b, a);
+                  {
+                      guint i;
+                      for (i = 0; i < span->attrs->len; i++) {
+                          const LcOtelAttr *a = &g_array_index(span->attrs, LcOtelAttr, i);
+                          build_attr_node(b, a);
+                      }
                   }
                 json_builder_end_array(b);
 

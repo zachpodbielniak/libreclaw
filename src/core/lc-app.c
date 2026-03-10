@@ -365,10 +365,6 @@ static void on_check_upgrade_finish(GObject      *source,
                                      GAsyncResult *result,
                                      gpointer      user_data);
 
-static void on_upgrade_finish(GObject      *source,
-                               GAsyncResult *result,
-                               gpointer      user_data);
-
 static gboolean restart_timeout_cb(gpointer user_data);
 
 static void on_resume_message_finish(GObject      *source,
@@ -4017,11 +4013,28 @@ guardian_dispatch_ctx_free(GuardianDispatchCtx *ctx)
 }
 
 /*
+ * guardian_verdict_str:
+ *
+ * Returns a static string for a guardian verdict suitable for OTel attributes.
+ */
+static const gchar *
+guardian_verdict_str(LcGuardianVerdict v)
+{
+    switch (v) {
+    case LC_GUARDIAN_VERDICT_ALLOW: return "allow";
+    case LC_GUARDIAN_VERDICT_WARN:  return "warn";
+    case LC_GUARDIAN_VERDICT_BLOCK: return "block";
+    default:                        return "unknown";
+    }
+}
+
+/*
  * dispatch_to_ai_session:
  *
  * Common path that sets up message tracking, typing indicators,
  * progress timers, and fires lc_session_process_message_async.
  * Optionally prepends @guardian_context to the message body (WARN).
+ * @guardian_result is borrowed (read-only) and may be NULL.
  */
 static void
 dispatch_to_ai_session(
@@ -4032,7 +4045,8 @@ dispatch_to_ai_session(
     const gchar        *session_key,
     const gchar        *tts_override,
     const gchar        *voice_override,
-    const gchar        *guardian_context
+    const gchar        *guardian_context,
+    LcGuardianResult   *guardian_result
 ){
 	MessageHandlerData *data;
 	LcInboundMessage   *final_msg;
@@ -4093,6 +4107,46 @@ dispatch_to_ai_session(
 		                lc_inbound_message_get_sender_id(final_msg));
 		lc_otel_set_str(data->otel_span, "messaging.session_key",
 		                lc_session_get_session_key(session));
+
+		/* Routing decision attributes */
+		{
+			const LcRouteDecision *route;
+
+			route = lc_session_get_last_route_decision(session);
+			if (route != NULL) {
+				const AiScoringResult *sr;
+
+				lc_otel_set_str(data->otel_span, "routing.provider",
+				                lc_route_decision_get_provider_name(route));
+				lc_otel_set_str(data->otel_span, "routing.tier",
+				                ai_prompt_tier_to_string(
+				                    lc_route_decision_get_tier(route)));
+				lc_otel_set_str(data->otel_span, "routing.profile",
+				                lc_routing_profile_to_string(
+				                    lc_route_decision_get_profile(route)));
+
+				sr = lc_route_decision_get_scoring_result(route);
+				if (sr != NULL) {
+					lc_otel_set_dbl(data->otel_span, "routing.score",
+					                ai_scoring_result_get_score(sr));
+					lc_otel_set_dbl(data->otel_span, "routing.confidence",
+					                ai_scoring_result_get_confidence(sr));
+					lc_otel_set_int(data->otel_span, "routing.estimated_tokens",
+					                (gint64)ai_scoring_result_get_estimated_tokens(sr));
+				}
+			}
+		}
+
+		/* Guardian verdict attributes */
+		if (guardian_result != NULL) {
+			lc_otel_set_str(data->otel_span, "guardian.verdict",
+			                guardian_verdict_str(
+			                    lc_guardian_result_get_verdict(guardian_result)));
+			lc_otel_set_dbl(data->otel_span, "guardian.confidence",
+			                lc_guardian_result_get_confidence(guardian_result));
+		} else {
+			lc_otel_set_str(data->otel_span, "guardian.verdict", "none");
+		}
 	}
 
 	/* Track in-flight message if channel has tracking enabled */
@@ -4176,7 +4230,7 @@ on_guardian_evaluate_done(
 		dispatch_to_ai_session(app, ctx->channel, ctx->filtered_msg,
 		                       ctx->session, ctx->session_key,
 		                       ctx->tts_override, ctx->voice_override,
-		                       NULL);
+		                       NULL, NULL);
 		guardian_dispatch_ctx_free(ctx);
 		return;
 	}
@@ -4186,7 +4240,7 @@ on_guardian_evaluate_done(
 		dispatch_to_ai_session(app, ctx->channel, ctx->filtered_msg,
 		                       ctx->session, ctx->session_key,
 		                       ctx->tts_override, ctx->voice_override,
-		                       NULL);
+		                       NULL, NULL);
 		guardian_dispatch_ctx_free(ctx);
 		return;
 	}
@@ -4240,7 +4294,7 @@ on_guardian_evaluate_done(
 		dispatch_to_ai_session(app, ctx->channel, ctx->filtered_msg,
 		                       ctx->session, ctx->session_key,
 		                       ctx->tts_override, ctx->voice_override,
-		                       advisory);
+		                       advisory, gresult);
 		break;
 	}
 
@@ -4249,7 +4303,7 @@ on_guardian_evaluate_done(
 		dispatch_to_ai_session(app, ctx->channel, ctx->filtered_msg,
 		                       ctx->session, ctx->session_key,
 		                       ctx->tts_override, ctx->voice_override,
-		                       NULL);
+		                       NULL, gresult);
 		break;
 	}
 
@@ -4540,7 +4594,7 @@ process_msg_after_stt(SttCtx *ctx, gchar *transcript)
     /* No guardian needed — dispatch directly to AI session */
     dispatch_to_ai_session(self, channel, filtered_msg, session,
                            session_key, tts_override, voice_override,
-                           NULL);
+                           NULL, NULL);
 
     lc_inbound_message_free(filtered_msg);
 
@@ -5692,7 +5746,6 @@ process_msg_after_hooks(
                 const gchar *sender_id = lc_inbound_message_get_sender_id(check_msg);
                 if (is_user_allowed_for(self, "session", sender_id)) {
                     g_autofree gchar *source_root = NULL;
-                    CommandDispatchData *ddata;
                     GSubprocessLauncher *launcher;
                     GSubprocess *proc;
                     GError *error = NULL;
@@ -6502,6 +6555,27 @@ on_process_message_finish(
     if (outbound == NULL) {
         /* Tool-only response -- no text to send, not an error */
         goto out;
+    }
+
+    /* Add AI call metadata to the root OTel span */
+    if (data->otel_span != NULL) {
+        const gchar *ai_model     = lc_session_get_last_ai_model(session);
+        gint         input_tokens  = lc_session_get_last_input_tokens(session);
+        gint         output_tokens = lc_session_get_last_output_tokens(session);
+        gint         stop_reason   = lc_session_get_last_stop_reason(session);
+
+        if (ai_model != NULL)
+            lc_otel_set_str(data->otel_span, "ai.model", ai_model);
+        if (input_tokens > 0 || output_tokens > 0) {
+            lc_otel_set_int(data->otel_span, "ai.tokens.input",
+                            (gint64)input_tokens);
+            lc_otel_set_int(data->otel_span, "ai.tokens.output",
+                            (gint64)output_tokens);
+            lc_otel_set_int(data->otel_span, "ai.tokens.total",
+                            (gint64)(input_tokens + output_tokens));
+        }
+        lc_otel_set_str(data->otel_span, "ai.stop_reason",
+                        ai_stop_reason_to_string((AiStopReason)stop_reason));
     }
 
     /* Persist session state after successful AI call (async) */

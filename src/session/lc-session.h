@@ -381,4 +381,51 @@ void
 lc_session_set_last_route_decision(LcSession             *self,
                                    const LcRouteDecision *decision);
 
+/* ---- Last AI call metadata (OTel / observability) ---- */
+
+/**
+ * lc_session_get_last_ai_model:
+ * @self: an #LcSession
+ *
+ * Returns the model identifier actually used for the last AI call.
+ * After model fallback, this reflects the fallback model, not the
+ * primary.  Returns %NULL if no call has been made yet.
+ *
+ * Returns: (transfer none) (nullable): the model string
+ */
+const gchar *lc_session_get_last_ai_model(LcSession *self);
+
+/**
+ * lc_session_get_last_input_tokens:
+ * @self: an #LcSession
+ *
+ * Returns the input token count from the last AI call, or 0 if
+ * not available or no call has been made.
+ *
+ * Returns: the input token count
+ */
+gint lc_session_get_last_input_tokens(LcSession *self);
+
+/**
+ * lc_session_get_last_output_tokens:
+ * @self: an #LcSession
+ *
+ * Returns the output token count from the last AI call, or 0 if
+ * not available or no call has been made.
+ *
+ * Returns: the output token count
+ */
+gint lc_session_get_last_output_tokens(LcSession *self);
+
+/**
+ * lc_session_get_last_stop_reason:
+ * @self: an #LcSession
+ *
+ * Returns the #AiStopReason (cast to gint) from the last AI call.
+ * Returns 0 (AI_STOP_REASON_NONE) if no call has been made.
+ *
+ * Returns: the stop reason as gint
+ */
+gint lc_session_get_last_stop_reason(LcSession *self);
+
 G_END_DECLS

@@ -100,6 +100,12 @@ struct _LcSession
     LcRoutingConfig     *routing_config;  /* nullable: owned copy */
     LcRoutingProfile     routing_profile;
     LcRouteDecision     *last_route;      /* nullable: from last processing */
+
+    /* Last AI call metadata (for OTel / observability) */
+    gchar               *last_ai_model;      /* model used for last call (owned) */
+    gint                 last_input_tokens;  /* input tokens from last call */
+    gint                 last_output_tokens; /* output tokens from last call */
+    gint                 last_stop_reason;   /* AiStopReason cast to gint */
 };
 
 /* Property identifiers */
@@ -207,6 +213,7 @@ lc_session_finalize(GObject *object)
     g_free(self->prompt_preview);
     lc_routing_config_free(self->routing_config);
     lc_route_decision_free(self->last_route);
+    g_free(self->last_ai_model);
 
     G_OBJECT_CLASS(lc_session_parent_class)->finalize(object);
 }
@@ -675,6 +682,7 @@ process_message_thread_func(
     g_autoptr(AiResponse) response = NULL;
     g_autofree gchar     *response_text = NULL;
     g_autofree gchar     *final_body = NULL;
+    g_autofree gchar     *used_model = NULL;
     LcOutboundMessage    *outbound = NULL;
     GList                *messages = NULL;
     GError               *error = NULL;
@@ -851,10 +859,17 @@ process_message_thread_func(
                 break;
         }
 
+        /* Record which model was actually used before restoring primary */
+        used_model = g_strdup(ai_cli_client_get_model(cli_client));
+
         /* Restore the primary model for the next message */
         ai_cli_client_set_model(cli_client,
                                 self->model_chain[0]);
     }
+
+    /* For the non-fallback path, capture the model now (no restore occurred) */
+    if (used_model == NULL)
+        used_model = g_strdup(ai_cli_client_get_model(cli_client));
 
     g_list_free(messages);
 
@@ -988,6 +1003,21 @@ process_message_thread_func(
         augmented = g_strdup_printf("%s%s", response_text, debug_footer);
         g_free(response_text);
         response_text = augmented;
+    }
+
+    /* Store last AI call metadata for OTel/observability */
+    if (response != NULL) {
+        AiUsage *usage = ai_response_get_usage(response);
+        g_free(self->last_ai_model);
+        self->last_ai_model = g_steal_pointer(&used_model);
+        self->last_stop_reason = (gint)ai_response_get_stop_reason(response);
+        if (usage != NULL) {
+            self->last_input_tokens  = ai_usage_get_input_tokens(usage);
+            self->last_output_tokens = ai_usage_get_output_tokens(usage);
+        } else {
+            self->last_input_tokens  = 0;
+            self->last_output_tokens = 0;
+        }
     }
 
     /*
@@ -1517,4 +1547,32 @@ lc_session_set_last_route_decision(LcSession             *self,
     self->last_route = decision
                          ? lc_route_decision_copy(decision)
                          : NULL;
+}
+
+const gchar *
+lc_session_get_last_ai_model(LcSession *self)
+{
+    g_return_val_if_fail(LC_IS_SESSION(self), NULL);
+    return self->last_ai_model;
+}
+
+gint
+lc_session_get_last_input_tokens(LcSession *self)
+{
+    g_return_val_if_fail(LC_IS_SESSION(self), 0);
+    return self->last_input_tokens;
+}
+
+gint
+lc_session_get_last_output_tokens(LcSession *self)
+{
+    g_return_val_if_fail(LC_IS_SESSION(self), 0);
+    return self->last_output_tokens;
+}
+
+gint
+lc_session_get_last_stop_reason(LcSession *self)
+{
+    g_return_val_if_fail(LC_IS_SESSION(self), 0);
+    return self->last_stop_reason;
 }
