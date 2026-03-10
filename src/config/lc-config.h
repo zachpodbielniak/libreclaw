@@ -1081,6 +1081,38 @@ guint lc_config_get_loop_detection_max_duplicates(LcConfig *self);
  */
 guint lc_config_get_cron_default_max_concurrent(LcConfig *self);
 
+/* ---- OTel section ---- */
+
+/**
+ * lc_config_get_otel_enabled:
+ * @self: an #LcConfig
+ *
+ * Returns: %TRUE if the OTel exporter is enabled ("otel.enabled: true")
+ */
+gboolean lc_config_get_otel_enabled(LcConfig *self);
+
+/**
+ * lc_config_get_otel_endpoint:
+ * @self: an #LcConfig
+ *
+ * Returns the OTLP/HTTP collector endpoint. Defaults to
+ * "http://localhost:4318".
+ *
+ * Returns: (transfer none): the endpoint string
+ */
+const gchar *lc_config_get_otel_endpoint(LcConfig *self);
+
+/**
+ * lc_config_get_otel_service_name:
+ * @self: an #LcConfig
+ *
+ * Returns the OTel service.name resource attribute. Defaults to
+ * "libreclaw".
+ *
+ * Returns: (transfer none): the service name string
+ */
+const gchar *lc_config_get_otel_service_name(LcConfig *self);
+
 /* ---- Podomation section ---- */
 
 /**

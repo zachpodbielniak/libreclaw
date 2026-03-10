@@ -139,6 +139,7 @@ typedef struct {
     gint64            progress_start;
     gchar            *progress_preview;
     gchar            *progress_thread_id;
+    LcOtelSpan       *otel_span; /* root message processing span (nullable) */
 } MessageHandlerData;
 
 static MessageHandlerData *
@@ -193,6 +194,7 @@ message_handler_data_free(MessageHandlerData *data)
     g_free(data->voice_override);
     g_free(data->progress_preview);
     g_free(data->progress_thread_id);
+    lc_otel_span_unref(data->otel_span);
     g_slice_free(MessageHandlerData, data);
 }
 
@@ -1630,6 +1632,12 @@ lc_app_run(LcApp *self)
 
     g_info("Configuration loaded successfully");
 
+    /* ---- 1b. Initialize OTel exporter if enabled ---- */
+    if (lc_config_get_otel_enabled(self->config)) {
+        lc_otel_init(lc_config_get_otel_endpoint(self->config),
+                     lc_config_get_otel_service_name(self->config));
+    }
+
     /* ---- 2. Create agent context ---- */
     agent_name     = lc_config_get_agent_name(self->config);
     workspace      = lc_config_get_agent_workspace(self->config);
@@ -2728,6 +2736,8 @@ lc_app_run(LcApp *self)
     g_info("Entering main loop");
     g_main_loop_run(self->main_loop);
     g_info("Main loop exited");
+
+    lc_otel_shutdown();
 
     return 0;
 }
@@ -4071,6 +4081,19 @@ dispatch_to_ai_session(
 	                                lc_channel_get_id(channel));
 	data->tts_override   = g_strdup(tts_override);
 	data->voice_override = g_strdup(voice_override);
+
+	/* Begin root OTel span for the full message processing lifecycle */
+	data->otel_span = lc_otel_span_begin("libreclaw.message.process", NULL);
+	if (data->otel_span != NULL) {
+		lc_otel_set_str(data->otel_span, "messaging.channel",
+		                lc_inbound_message_get_channel_id(final_msg));
+		lc_otel_set_str(data->otel_span, "messaging.room",
+		                lc_inbound_message_get_room_id(final_msg));
+		lc_otel_set_str(data->otel_span, "messaging.sender",
+		                lc_inbound_message_get_sender_id(final_msg));
+		lc_otel_set_str(data->otel_span, "messaging.session_key",
+		                lc_session_get_session_key(session));
+	}
 
 	/* Track in-flight message if channel has tracking enabled */
 	{
@@ -6438,6 +6461,9 @@ on_process_message_finish(
 
         g_warning("Message processing failed: %s", err_msg);
 
+        /* OTel: mark span as error */
+        lc_otel_set_error(data->otel_span, err_msg);
+
         /* Audit: record processing error */
         if (app->audit_log != NULL) {
             lc_audit_log_record(app->audit_log, "error",
@@ -6713,6 +6739,9 @@ on_process_message_finish(
     }
 
 out:
+    /* End root OTel span (no-op when OTel disabled or span is NULL) */
+    lc_otel_span_end(data->otel_span);
+    data->otel_span = NULL; /* prevent double-end in data_free */
     message_handler_data_free(data);
 }
 

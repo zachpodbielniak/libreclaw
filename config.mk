@@ -7,7 +7,7 @@
 PROJECT_NAME = libreclaw
 VERSION_MAJOR = 0
 VERSION_MINOR = 17
-VERSION_MICRO = 14
+VERSION_MICRO = 15
 VERSION = $(VERSION_MAJOR).$(VERSION_MINOR).$(VERSION_MICRO)
 
 # Installation paths
@@ -85,6 +85,12 @@ endif
 ifeq ($(UBSAN),1)
     CFLAGS_SAN += -fsanitize=undefined
     LDFLAGS_SAN += -fsanitize=undefined
+endif
+
+# OpenTelemetry OTLP/HTTP exporter (opt-in: make OTEL=1)
+OTEL ?= 0
+ifeq ($(OTEL),1)
+    CFLAGS += -DLC_OTEL_ENABLED
 endif
 
 # Source and test directories

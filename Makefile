@@ -93,7 +93,8 @@ PUBLIC_HEADERS = \
 	$(SRCDIR)/plugin/lc-plugin-manager.h \
 	$(SRCDIR)/podomation/lc-pod-event-types.h \
 	$(SRCDIR)/podomation/lc-pod-module.h \
-	$(SRCDIR)/podomation/lc-podomation.h
+	$(SRCDIR)/podomation/lc-podomation.h \
+	$(SRCDIR)/otel/lc-otel.h
 
 # Library source files
 LIB_SOURCES = \
@@ -165,7 +166,8 @@ LIB_SOURCES = \
 	$(SRCDIR)/plugin/lc-plugin-manager.c \
 	$(SRCDIR)/podomation/lc-pod-event-types.c \
 	$(SRCDIR)/podomation/lc-pod-module.c \
-	$(SRCDIR)/podomation/lc-podomation.c
+	$(SRCDIR)/podomation/lc-podomation.c \
+	$(SRCDIR)/otel/lc-otel.c
 
 # Object files
 LIB_OBJECTS = $(patsubst $(SRCDIR)/%.c,$(OBJDIR)/%.o,$(LIB_SOURCES))

@@ -110,4 +110,6 @@
 #include "podomation/lc-pod-module.h"
 #include "podomation/lc-podomation.h"
 
+#include "otel/lc-otel.h"
+
 #undef LC_INSIDE

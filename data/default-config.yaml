@@ -24,6 +24,20 @@
 #       room: "!teamroom:matrix.example.com"
 #       message: "Service restarted and ready."
 
+# ──────────────────────────────────────────────────────────
+# OpenTelemetry (OTel)
+# ──────────────────────────────────────────────────────────
+#
+# Exports traces to an OTLP/HTTP collector (e.g. Grafana Alloy,
+# OpenTelemetry Collector, Jaeger, Tempo).  Disabled by default;
+# set enabled: true to activate.  Also requires OTEL=1 at build
+# time to compile the exporter in.
+#
+# otel:
+#   enabled: false                      # opt-in; default false
+#   endpoint: "http://localhost:4318"   # OTLP/HTTP receiver
+#   service_name: "libreclaw"           # service.name resource attr
+
 agent:
   name: "libreclaw"
   workspace: "~/Documents/libreclaw"

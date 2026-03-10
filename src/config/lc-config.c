@@ -4040,3 +4040,63 @@ lc_config_get_podomation_dsl(LcConfig *self)
 
     return yaml_mapping_get_string_member(pod, "dsl");
 }
+
+/* ---- OTel section ---- */
+
+gboolean
+lc_config_get_otel_enabled(LcConfig *self)
+{
+    YamlMapping *otel;
+    const gchar *val;
+
+    g_return_val_if_fail(LC_IS_CONFIG(self), FALSE);
+    if (self->root == NULL)
+        return FALSE;
+
+    otel = yaml_mapping_get_mapping_member(self->root, "otel");
+    if (otel == NULL)
+        return FALSE;
+
+    val = yaml_mapping_get_string_member(otel, "enabled");
+    if (val == NULL)
+        return FALSE;
+
+    return (g_ascii_strcasecmp(val, "true") == 0 ||
+            g_strcmp0(val, "1") == 0);
+}
+
+const gchar *
+lc_config_get_otel_endpoint(LcConfig *self)
+{
+    YamlMapping *otel;
+    const gchar *val;
+
+    g_return_val_if_fail(LC_IS_CONFIG(self), "http://localhost:4318");
+    if (self->root == NULL)
+        return "http://localhost:4318";
+
+    otel = yaml_mapping_get_mapping_member(self->root, "otel");
+    if (otel == NULL)
+        return "http://localhost:4318";
+
+    val = yaml_mapping_get_string_member(otel, "endpoint");
+    return (val != NULL) ? val : "http://localhost:4318";
+}
+
+const gchar *
+lc_config_get_otel_service_name(LcConfig *self)
+{
+    YamlMapping *otel;
+    const gchar *val;
+
+    g_return_val_if_fail(LC_IS_CONFIG(self), "libreclaw");
+    if (self->root == NULL)
+        return "libreclaw";
+
+    otel = yaml_mapping_get_mapping_member(self->root, "otel");
+    if (otel == NULL)
+        return "libreclaw";
+
+    val = yaml_mapping_get_string_member(otel, "service_name");
+    return (val != NULL) ? val : "libreclaw";
+}
