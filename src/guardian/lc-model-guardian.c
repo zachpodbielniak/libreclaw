@@ -193,6 +193,67 @@ guardian_timeout_cb(gpointer user_data)
 	return G_SOURCE_REMOVE;
 }
 
+/* ---- Temp dir helpers ---- */
+
+/*
+ * create_isolated_tmpdir:
+ *
+ * Creates a temporary directory with no agent config files in it.
+ * Used as the working directory for CLI provider subprocesses so that
+ * tools like claude-code don't find CLAUDE.md / AGENTS.md and waste
+ * time bootstrapping instead of answering the classification prompt.
+ *
+ * Returns: (transfer full) (nullable): path to the newly created directory,
+ *   or %NULL on error (a warning is emitted).  Free with g_free().
+ */
+static gchar *
+create_isolated_tmpdir(void)
+{
+	GError *err = NULL;
+	gchar  *dir;
+
+	dir = g_dir_make_tmp("lc-guardian-XXXXXX", &err);
+	if (dir == NULL) {
+		g_warning("Model guardian: failed to create isolated tmpdir: %s",
+		          err->message);
+		g_error_free(err);
+	}
+	return dir;
+}
+
+/*
+ * remove_tmpdir:
+ *
+ * Best-effort recursive removal of @dir.  Spawns "rm -rf" so that any
+ * files written by the CLI subprocess are also cleaned up.  Errors are
+ * logged but not propagated — a leftover temp dir is not fatal.
+ */
+static void
+remove_tmpdir(const gchar *dir)
+{
+	gchar  *argv[4];
+	GError *err = NULL;
+
+	if (dir == NULL)
+		return;
+
+	argv[0] = "rm";
+	argv[1] = "-rf";
+	argv[2] = (gchar *)dir;
+	argv[3] = NULL;
+
+	if (!g_spawn_sync(NULL, argv, NULL,
+	                  G_SPAWN_SEARCH_PATH |
+	                  G_SPAWN_STDOUT_TO_DEV_NULL |
+	                  G_SPAWN_STDERR_TO_DEV_NULL,
+	                  NULL, NULL, NULL, NULL, NULL, &err))
+	{
+		g_warning("Model guardian: failed to remove tmpdir %s: %s",
+		          dir, err->message);
+		g_error_free(err);
+	}
+}
+
 /* ---- Sync evaluate ---- */
 
 static LcGuardianResult *
@@ -210,6 +271,7 @@ model_evaluate(
 	g_autofree gchar *sys_prompt = NULL;
 	GCancellable     *timeout_cancel;
 	guint             timeout_source_id = 0;
+	gchar            *tmpdir = NULL;
 
 	(void)room_id;
 
@@ -220,6 +282,13 @@ model_evaluate(
 
 	ai = ai_simple_new_with_provider(self->provider, self->model);
 	ai_simple_set_system_prompt(ai, sys_prompt);
+
+	/* Run the CLI subprocess in an isolated temp dir so it doesn't
+	 * see CLAUDE.md / AGENTS.md from the process working directory
+	 * and waste the timeout bootstrapping itself. */
+	tmpdir = create_isolated_tmpdir();
+	if (tmpdir != NULL)
+		ai_simple_set_working_directory(ai, tmpdir);
 
 	if (sender != NULL) {
 		prompt = g_strdup_printf("Sender: %s\nMessage: %s", sender, message);
@@ -242,6 +311,10 @@ model_evaluate(
 	}
 
 	response_text = ai_simple_prompt(ai, prompt, timeout_cancel, error);
+
+	/* Subprocess finished — clean up the isolated tmpdir now. */
+	remove_tmpdir(tmpdir);
+	g_free(tmpdir);
 
 	/* Remove the timeout source before dropping our ref on the
 	 * cancellable.  If the timeout already fired this is a no-op. */
@@ -285,6 +358,7 @@ model_evaluate_thread(GTask        *task,
 	GCancellable     *timeout_cancel;
 	gulong            connect_id = 0;
 	guint             timeout_source_id = 0;
+	gchar            *tmpdir = NULL;
 
 	(void)source_obj;
 
@@ -311,6 +385,13 @@ model_evaluate_thread(GTask        *task,
 	ai = ai_simple_new_with_provider(d->provider, d->model);
 	ai_simple_set_system_prompt(ai, d->system_prompt);
 
+	/* Run the CLI subprocess in an isolated temp dir so it doesn't
+	 * see CLAUDE.md / AGENTS.md from the process working directory
+	 * and waste the timeout bootstrapping itself. */
+	tmpdir = create_isolated_tmpdir();
+	if (tmpdir != NULL)
+		ai_simple_set_working_directory(ai, tmpdir);
+
 	if (d->sender != NULL) {
 		prompt = g_strdup_printf("Sender: %s\nMessage: %s",
 		                         d->sender, d->message);
@@ -319,6 +400,10 @@ model_evaluate_thread(GTask        *task,
 	}
 
 	response_text = ai_simple_prompt(ai, prompt, timeout_cancel, &error);
+
+	/* Subprocess finished — clean up the isolated tmpdir now. */
+	remove_tmpdir(tmpdir);
+	g_free(tmpdir);
 
 	/* Remove the timeout source before dropping our ref on the
 	 * cancellable.  If the timeout already fired this is a no-op. */
