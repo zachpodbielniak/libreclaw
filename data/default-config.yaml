@@ -182,6 +182,16 @@ channels:
     reply_context_limit: 500         # max chars of original message to include in reply context (0 = unlimited)
     # track_messages: true           # enable in-flight message tracking for this channel
 
+    # Smart reply: when require_mention is true and the bot is
+    # @-mentioned in a group room, the response is sent as a Matrix
+    # m.relates_to / m.in_reply_to reply anchored to the triggering
+    # event. This ensures the reply visually threads back to the exact
+    # message being addressed, not just the most recent one.
+    #
+    # Smart reply is DISABLED in rooms listed in allowed_without_mention
+    # (because those rooms already have an implicit context — every
+    # message is directed at the bot, so threading adds no clarity).
+
     # useful for DMs
     # allowed_without_mention:
     #   - "!<id>:matrix.example.com"
@@ -338,7 +348,10 @@ session:
 # routing:
 #   enabled: true
 #   default_profile: "auto"        # default profile for all rooms
-#   debug_output: false             # append scoring details to responses
+#   debug_output: false             # append routing scores to responses
+#                                   # WARNING: set to false in production —
+#                                   # true leaks "Routed: profile=... Cost: $..."
+#                                   # metadata into Matrix / email replies.
 #   profiles:
 #     eco:
 #       simple: "haiku"
@@ -604,6 +617,14 @@ session:
 #     model: "claude-haiku-4-5-20251001"
 #     timeout: 8                     # seconds; fail-open on timeout
 #     # system_prompt: "..."         # override the built-in classification prompt
+#
+#   # Subprocess isolation: the model guardian spawns the AI provider
+#   # as a subprocess (via AiCliClient). To prevent the subprocess from
+#   # bootstrapping itself when the workspace contains a CLAUDE.md or
+#   # AGENTS.md file, LibreClaw automatically creates an isolated
+#   # temporary directory (via mkdtemp) and sets it as the subprocess
+#   # working directory. The tmpdir is removed after each call.
+#   # No configuration is required; this runs automatically.
 #
 #   # ── Override whitelist ─────────────────────────────────
 #   # Full user IDs (Matrix format) allowed to use

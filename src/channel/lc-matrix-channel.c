@@ -777,15 +777,19 @@ process_timeline_events(
         JsonObject *event;
         const gchar *type;
         const gchar *sender;
+        const gchar *event_id;
         JsonObject *content;
         const gchar *body;
         const gchar *sender_name;
+        gboolean     use_reply_to;
         LcInboundMessage *msg;
 
         event = json_array_get_object_element(events, i);
         if (event == NULL)
             continue;
 
+        event_id     = json_object_get_string_member(event, "event_id");
+        use_reply_to = FALSE;
         type = json_object_get_string_member(event, "type");
         g_debug("matrix-channel: event type=%s in room=%s\n",
                 type ? type : "(null)", room_id);
@@ -882,6 +886,11 @@ process_timeline_events(
                 g_debug("matrix-channel: dropped (no mention)\n");
                 continue;
             }
+
+            /* Bot was directly @-mentioned in a group room: anchor the
+             * response back to this specific message so it's clear which
+             * message the bot is replying to (smart reply). */
+            use_reply_to = (event_id != NULL);
         }
 
         /*
@@ -976,13 +985,13 @@ process_timeline_events(
                         event, "origin_server_ts") / 1000;
 
                 msg = lc_inbound_message_new(
-                    "matrix",         /* channel_id */
-                    sender,           /* sender_id */
-                    sender_name,      /* sender_name */
-                    room_id,          /* room_id */
-                    NULL,             /* thread_id */
-                    effective_body,   /* body */
-                    origin_ts         /* epoch seconds from server */
+                    "matrix",                               /* channel_id  */
+                    sender,                                 /* sender_id   */
+                    sender_name,                            /* sender_name */
+                    room_id,                                /* room_id     */
+                    use_reply_to ? event_id : NULL,         /* thread_id   */
+                    effective_body,                         /* body        */
+                    origin_ts                               /* timestamp   */
                 );
             }
         }
@@ -1624,6 +1633,7 @@ lc_matrix_channel_send_message_async(
     const gchar *room;
     const gchar *body;
     const gchar *html_body;
+    const gchar *thread_id;
     GPtrArray *mentions;
     g_autofree gchar *pilled_html = NULL;
     g_autofree gchar *txn_id = NULL;
@@ -1648,10 +1658,11 @@ lc_matrix_channel_send_message_async(
         return;
     }
 
-    room = lc_outbound_message_get_target_room(msg);
-    body = lc_outbound_message_get_body(msg);
+    room      = lc_outbound_message_get_target_room(msg);
+    body      = lc_outbound_message_get_body(msg);
     html_body = lc_outbound_message_get_html_body(msg);
-    mentions = lc_outbound_message_get_mentions(msg);
+    thread_id = lc_outbound_message_get_thread_id(msg);
+    mentions  = lc_outbound_message_get_mentions(msg);
 
     if (room == NULL || body == NULL) {
         g_task_return_new_error(task, LC_ERROR, LC_ERROR_CHANNEL_SEND,
@@ -1711,6 +1722,20 @@ lc_matrix_channel_send_message_async(
 
         json_builder_end_array(builder);
         json_builder_end_object(builder);
+    }
+
+    /* Smart reply: when thread_id is set (bot was @-mentioned in a group
+     * room), anchor the response to the triggering event so readers can
+     * see exactly which message is being answered. */
+    if (thread_id != NULL && thread_id[0] != '\0') {
+        json_builder_set_member_name(builder, "m.relates_to");
+        json_builder_begin_object(builder);
+        json_builder_set_member_name(builder, "m.in_reply_to");
+        json_builder_begin_object(builder);
+        json_builder_set_member_name(builder, "event_id");
+        json_builder_add_string_value(builder, thread_id);
+        json_builder_end_object(builder);  /* m.in_reply_to */
+        json_builder_end_object(builder);  /* m.relates_to  */
     }
 
     json_builder_end_object(builder);
