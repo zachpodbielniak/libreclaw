@@ -182,7 +182,8 @@ All public symbols use the `lc_` prefix (types: `Lc`, macros: `LC_`).
 ```bash
 sudo dnf install gcc make \
     glib2-devel libsoup3-devel json-glib-devel libyaml-devel cmark-devel \
-    sqlite-devel libetpan-devel libpq-devel libdex-devel
+    sqlite-devel libetpan-devel libpq-devel libdex-devel \
+    libssh2-devel libvirt-devel
 ```
 
 **Ubuntu/Debian:**
@@ -190,7 +191,8 @@ sudo dnf install gcc make \
 ```bash
 sudo apt install build-essential \
     libglib2.0-dev libsoup-3.0-dev libjson-glib-dev libyaml-dev libcmark-dev \
-    libsqlite3-dev libetpan-dev libpq-dev libdex-1-dev
+    libsqlite3-dev libetpan-dev libpq-dev libdex-1-dev \
+    libssh2-1-dev libvirt-dev
 ```
 
 **Arch:**
@@ -198,7 +200,8 @@ sudo apt install build-essential \
 ```bash
 sudo pacman -S base-devel \
     glib2 libsoup3 json-glib libyaml cmark \
-    sqlite libetpan postgresql-libs libdex
+    sqlite libetpan postgresql-libs libdex \
+    libssh2 libvirt
 ```
 
 ### Bundled (git submodules)
