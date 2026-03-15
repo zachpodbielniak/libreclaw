@@ -79,9 +79,9 @@ test_router_resolve_without_room(void)
 /**
  * test_router_resolve_with_thread:
  *
- * When the inbound message carries a thread_id, the resolved key
- * must append the thread as a fourth colon-separated component:
- * "channel:room:sender:thread".
+ * thread_id is used only for Matrix reply anchoring (m.in_reply_to),
+ * NOT for session routing.  The session key must be the same with or
+ * without a thread_id: "channel:room:sender".
  */
 static void
 test_router_resolve_with_thread(void)
@@ -106,7 +106,7 @@ test_router_resolve_with_thread(void)
 
     key = lc_router_resolve_session_key(router, msg);
     g_assert_cmpstr(key, ==,
-                    "matrix:!room:example.com:@bob:example.com:$thread42");
+                    "matrix:!room:example.com:@bob:example.com");
 
     lc_inbound_message_free(msg);
 }
@@ -151,8 +151,8 @@ test_router_room_mode_with_room(void)
 /**
  * test_router_room_mode_with_thread:
  *
- * In room mode with a thread, the key is "channel:room:thread"
- * (sender omitted).
+ * In room mode, thread_id must be ignored for routing.  The key
+ * stays "channel:room" regardless of whether a thread_id is set.
  */
 static void
 test_router_room_mode_with_thread(void)
@@ -176,7 +176,7 @@ test_router_room_mode_with_thread(void)
     g_assert_nonnull(msg);
 
     key = lc_router_resolve_session_key(router, msg);
-    g_assert_cmpstr(key, ==, "matrix:!room:example.com:$thread99");
+    g_assert_cmpstr(key, ==, "matrix:!room:example.com");
 
     lc_inbound_message_free(msg);
 }

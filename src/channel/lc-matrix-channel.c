@@ -258,6 +258,46 @@ body_contains_mention(
 }
 
 /**
+ * strip_reply_fallback:
+ * @body: the message body text
+ *
+ * Strips the legacy Matrix reply fallback (lines starting with ">",
+ * followed by an optional blank separator line) from the beginning
+ * of a message body.  Returns a pointer into the original string
+ * past the fallback, or @body itself if no fallback is present or
+ * stripping would leave an empty string.
+ *
+ * Returns: a pointer into @body past the fallback (not newly allocated)
+ */
+static const gchar *
+strip_reply_fallback(const gchar *body)
+{
+    const gchar *p;
+
+    if (body == NULL || body[0] != '>')
+        return body;
+
+    p = body;
+    while (*p == '>') {
+        const gchar *nl = strchr(p, '\n');
+        if (nl != NULL)
+            p = nl + 1;
+        else
+            return body;  /* malformed, keep original */
+    }
+
+    /* skip the blank separator line */
+    if (*p == '\n')
+        p++;
+
+    /* If stripping left nothing, keep original body */
+    if (*p == '\0')
+        return body;
+
+    return p;
+}
+
+/**
  * read_access_token_from_file:
  * @path: the file path to read (.yaml/.yml or .json)
  * @error: return location for a #GError
@@ -780,6 +820,7 @@ process_timeline_events(
         const gchar *event_id;
         JsonObject *content;
         const gchar *body;
+        const gchar *mention_body;
         const gchar *sender_name;
         gboolean     use_reply_to;
         LcInboundMessage *msg;
@@ -850,13 +891,24 @@ process_timeline_events(
         g_debug("matrix-channel: candidate msg from %s: \"%s\"\n", sender, body);
 
         /*
+         * When the message is a Matrix reply, the body starts with a
+         * legacy fallback ("> <@sender:server> ...") that often echoes
+         * the bot's own user-id.  Strip those lines before checking
+         * for mentions so we only match genuine @-mentions in the
+         * actual message text — not artefacts of the quoting format.
+         */
+        mention_body = body;
+        if (json_object_has_member(content, "m.relates_to"))
+            mention_body = strip_reply_fallback(body);
+
+        /*
          * If require_mention is set, skip messages that don't mention us.
          * Rooms in the allowed_without_mention list bypass this check
          * (e.g. DM rooms where all messages are directed at the bot).
          * Also checks the m.mentions.user_ids array for @-mentions.
          */
         if (self->require_mention && !is_mention_exempt(self, room_id)) {
-            gboolean mentioned = body_contains_mention(self, body);
+            gboolean mentioned = body_contains_mention(self, mention_body);
 
             /* Also check m.mentions.user_ids array */
             if (!mentioned && json_object_has_member(content, "m.mentions")) {
@@ -939,28 +991,7 @@ process_timeline_events(
             }
 
             if (reply_event_id != NULL) {
-                /* Strip legacy Matrix reply fallback ("> " quoted lines
-                 * followed by a blank line) from the body */
-                const gchar *stripped = body;
-
-                if (stripped[0] == '>') {
-                    while (*stripped == '>') {
-                        const gchar *nl = strchr(stripped, '\n');
-                        if (nl != NULL)
-                            stripped = nl + 1;
-                        else {
-                            stripped = body;  /* malformed, keep original */
-                            break;
-                        }
-                    }
-                    /* skip the blank separator line */
-                    if (*stripped == '\n')
-                        stripped++;
-
-                    /* If stripping left nothing, keep original body */
-                    if (*stripped == '\0')
-                        stripped = body;
-                }
+                const gchar *stripped = strip_reply_fallback(body);
 
                 reply_context = fetch_reply_context(
                     self, room_id, reply_event_id);

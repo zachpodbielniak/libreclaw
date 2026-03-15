@@ -735,6 +735,238 @@ test_mention_detect_full_id_embedded(void)
 }
 
 /* ========================================================================= */
+/* /matrix-channel/reply-fallback                                            */
+/*                                                                           */
+/* Mirrors the strip_reply_fallback() + mention-after-strip logic from      */
+/* lc-matrix-channel.c.  These regression tests ensure that the bot's own   */
+/* user-id appearing inside the legacy Matrix reply fallback ("> <@bot:…>"  */
+/* lines) does NOT cause a false-positive mention detection.                 */
+/* ========================================================================= */
+
+/*
+ * Mirror of strip_reply_fallback() from lc-matrix-channel.c.
+ * Returns a pointer into the original string past the fallback.
+ */
+static const gchar *
+mirror_strip_reply_fallback(const gchar *body)
+{
+    const gchar *p;
+
+    if (body == NULL || body[0] != '>')
+        return body;
+
+    p = body;
+    while (*p == '>') {
+        const gchar *nl = strchr(p, '\n');
+        if (nl != NULL)
+            p = nl + 1;
+        else
+            return body;  /* malformed, keep original */
+    }
+
+    /* skip the blank separator line */
+    if (*p == '\n')
+        p++;
+
+    /* If stripping left nothing, keep original body */
+    if (*p == '\0')
+        return body;
+
+    return p;
+}
+
+/*
+ * Mirror of the full mention-detection path that first strips the reply
+ * fallback when m.relates_to is present, then calls body_contains_mention.
+ *
+ *   mention_body = body;
+ *   if (has_relates_to)
+ *       mention_body = strip_reply_fallback(body);
+ *   mentioned = body_contains_mention(mention_body);
+ *   if (!mentioned) ... check m.mentions.user_ids ...
+ */
+static gboolean
+mirror_mention_after_strip(
+    const gchar *user_id,
+    const gchar *body,
+    gboolean     has_relates_to,
+    gboolean     in_m_mentions_user_ids
+){
+    const gchar *mention_body;
+    gboolean mentioned;
+
+    mention_body = body;
+    if (has_relates_to)
+        mention_body = mirror_strip_reply_fallback(body);
+
+    mentioned = mirror_body_contains_mention(user_id, mention_body);
+
+    if (!mentioned && in_m_mentions_user_ids)
+        mentioned = TRUE;
+
+    return mentioned;
+}
+
+/* ---- strip_reply_fallback unit tests ------------------------------------ */
+
+static void
+test_strip_fallback_no_fallback(void)
+{
+    /* Plain message — no stripping */
+    const gchar *body = "@bot help me please";
+    g_assert_cmpstr(mirror_strip_reply_fallback(body), ==, body);
+}
+
+static void
+test_strip_fallback_single_quoted_line(void)
+{
+    /* One "> " line plus separator + actual text */
+    const gchar *body = "> <@bot:server> old message\n\nnew reply text";
+    g_assert_cmpstr(mirror_strip_reply_fallback(body), ==, "new reply text");
+}
+
+static void
+test_strip_fallback_multi_quoted_lines(void)
+{
+    /* Two "> " lines plus separator + actual text */
+    const gchar *body = "> <@bot:server> line 1\n> more context\n\nactual text";
+    g_assert_cmpstr(mirror_strip_reply_fallback(body), ==, "actual text");
+}
+
+static void
+test_strip_fallback_malformed_no_newline(void)
+{
+    /* Quoted line with no newline — keep original */
+    const gchar *body = "> this line has no newline";
+    g_assert_cmpstr(mirror_strip_reply_fallback(body), ==, body);
+}
+
+static void
+test_strip_fallback_empty_after_strip(void)
+{
+    /* After stripping, nothing remains — keep original */
+    const gchar *body = "> <@bot:server> text\n\n";
+    g_assert_cmpstr(mirror_strip_reply_fallback(body), ==, body);
+}
+
+static void
+test_strip_fallback_null_body(void)
+{
+    g_assert_null(mirror_strip_reply_fallback(NULL));
+}
+
+/* ---- Regression: reply fallback must not cause false mention ------------ */
+
+static void
+test_reply_fallback_bot_in_fallback_no_false_positive(void)
+{
+    /*
+     * Scenario: user replies to the bot's message WITHOUT @-mentioning
+     * the bot.  The reply fallback echoes the bot's user-id, but the
+     * actual reply text does not contain it.
+     *
+     * Before the fix: body_contains_mention checked the raw body
+     * (including fallback) and returned TRUE — false positive.
+     * After the fix: the fallback is stripped first, so the check
+     * correctly returns FALSE.
+     */
+    const gchar *user_id = "@clawdbot:matrix.example.com";
+    const gchar *body    = "> <@clawdbot:matrix.example.com> Here is my answer\n\n"
+                           "thanks!";
+
+    g_assert_false(mirror_mention_after_strip(
+        user_id, body, TRUE, FALSE));
+}
+
+static void
+test_reply_fallback_bot_localpart_in_fallback_no_false_positive(void)
+{
+    /*
+     * Same scenario but fallback contains the @localpart form.
+     */
+    const gchar *user_id = "@clawdbot:matrix.example.com";
+    const gchar *body    = "> <@clawdbot> Previous response\n\n"
+                           "ok cool";
+
+    g_assert_false(mirror_mention_after_strip(
+        user_id, body, TRUE, FALSE));
+}
+
+static void
+test_reply_with_genuine_mention_after_fallback(void)
+{
+    /*
+     * User replies to the bot's message AND genuinely @-mentions
+     * the bot in the reply text.  Should be detected as a mention.
+     */
+    const gchar *user_id = "@clawdbot:matrix.example.com";
+    const gchar *body    = "> <@clawdbot:matrix.example.com> Old reply\n\n"
+                           "@clawdbot can you elaborate?";
+
+    g_assert_true(mirror_mention_after_strip(
+        user_id, body, TRUE, FALSE));
+}
+
+static void
+test_reply_with_m_mentions_still_detected(void)
+{
+    /*
+     * User replies and the body doesn't textually mention the bot
+     * after stripping, but m.mentions.user_ids includes the bot.
+     * Should still be detected via the structured mention check.
+     */
+    const gchar *user_id = "@clawdbot:matrix.example.com";
+    const gchar *body    = "> <@clawdbot:matrix.example.com> Previous\n\n"
+                           "please help";
+
+    g_assert_true(mirror_mention_after_strip(
+        user_id, body, TRUE, TRUE));
+}
+
+static void
+test_non_reply_mention_still_works(void)
+{
+    /*
+     * Regular (non-reply) @-mention — no m.relates_to, so no
+     * stripping should occur.  Mention should be detected normally.
+     */
+    const gchar *user_id = "@clawdbot:matrix.example.com";
+    const gchar *body    = "hey @clawdbot help";
+
+    g_assert_true(mirror_mention_after_strip(
+        user_id, body, FALSE, FALSE));
+}
+
+static void
+test_non_reply_no_mention_dropped(void)
+{
+    /*
+     * Regular (non-reply) message with no mention at all.
+     */
+    const gchar *user_id = "@clawdbot:matrix.example.com";
+    const gchar *body    = "hey everyone what's up";
+
+    g_assert_false(mirror_mention_after_strip(
+        user_id, body, FALSE, FALSE));
+}
+
+static void
+test_reply_to_third_party_containing_bot_name(void)
+{
+    /*
+     * User A said "@clawdbot help me".  User B replies to User A's
+     * message (not the bot's).  The fallback quotes User A's text,
+     * which contains the bot's name.  This should NOT be a mention.
+     */
+    const gchar *user_id = "@clawdbot:matrix.example.com";
+    const gchar *body    = "> <@alice:example.com> @clawdbot help me\n\n"
+                           "great question alice!";
+
+    g_assert_false(mirror_mention_after_strip(
+        user_id, body, TRUE, FALSE));
+}
+
+/* ========================================================================= */
 /* /matrix-channel/m-relates-to                                              */
 /*                                                                           */
 /* The JSON m.relates_to construction is tested by mirroring the logic      */
@@ -1110,6 +1342,34 @@ main(int argc, char *argv[])
                     test_mention_detect_at_different_localpart);
     g_test_add_func("/matrix-channel/mention-detect/full-id-embedded",
                     test_mention_detect_full_id_embedded);
+
+    /* Reply fallback stripping + false-positive regression */
+    g_test_add_func("/matrix-channel/reply-fallback/no-fallback",
+                    test_strip_fallback_no_fallback);
+    g_test_add_func("/matrix-channel/reply-fallback/single-quoted-line",
+                    test_strip_fallback_single_quoted_line);
+    g_test_add_func("/matrix-channel/reply-fallback/multi-quoted-lines",
+                    test_strip_fallback_multi_quoted_lines);
+    g_test_add_func("/matrix-channel/reply-fallback/malformed-no-newline",
+                    test_strip_fallback_malformed_no_newline);
+    g_test_add_func("/matrix-channel/reply-fallback/empty-after-strip",
+                    test_strip_fallback_empty_after_strip);
+    g_test_add_func("/matrix-channel/reply-fallback/null-body",
+                    test_strip_fallback_null_body);
+    g_test_add_func("/matrix-channel/reply-fallback/bot-in-fallback-no-false-positive",
+                    test_reply_fallback_bot_in_fallback_no_false_positive);
+    g_test_add_func("/matrix-channel/reply-fallback/bot-localpart-in-fallback-no-false-positive",
+                    test_reply_fallback_bot_localpart_in_fallback_no_false_positive);
+    g_test_add_func("/matrix-channel/reply-fallback/genuine-mention-after-fallback",
+                    test_reply_with_genuine_mention_after_fallback);
+    g_test_add_func("/matrix-channel/reply-fallback/m-mentions-still-detected",
+                    test_reply_with_m_mentions_still_detected);
+    g_test_add_func("/matrix-channel/reply-fallback/non-reply-mention-still-works",
+                    test_non_reply_mention_still_works);
+    g_test_add_func("/matrix-channel/reply-fallback/non-reply-no-mention-dropped",
+                    test_non_reply_no_mention_dropped);
+    g_test_add_func("/matrix-channel/reply-fallback/third-party-reply-no-false-positive",
+                    test_reply_to_third_party_containing_bot_name);
 
     /* m.relates_to JSON construction */
     g_test_add_func("/matrix-channel/m-relates-to/present-when-thread-id-set",

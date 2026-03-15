@@ -94,7 +94,6 @@ lc_router_resolve_session_key(
     const gchar *channel_id;
     const gchar *room_id;
     const gchar *sender_id;
-    const gchar *thread_id;
     const gchar *room_part;
 
     g_return_val_if_fail(LC_IS_ROUTER(self), NULL);
@@ -103,18 +102,20 @@ lc_router_resolve_session_key(
     channel_id = lc_inbound_message_get_channel_id(msg);
     room_id    = lc_inbound_message_get_room_id(msg);
     sender_id  = lc_inbound_message_get_sender_id(msg);
-    thread_id  = lc_inbound_message_get_thread_id(msg);
+
+    /*
+     * NOTE: thread_id is intentionally NOT used in session keys.
+     * It exists solely to anchor Matrix replies (m.in_reply_to) back
+     * to the triggering event.  Routing is always per-sender-per-room
+     * (or per-room) so that all messages from a user in a room share
+     * one AI session regardless of which event triggered them.
+     */
 
     /* DMs always fall back to per-sender regardless of mode */
     if (room_id == NULL) {
         g_autofree gchar *key = NULL;
 
-        if (thread_id != NULL) {
-            key = g_strdup_printf("%s:dm:%s:%s",
-                                  channel_id, sender_id, thread_id);
-        } else {
-            key = g_strdup_printf("%s:dm:%s", channel_id, sender_id);
-        }
+        key = g_strdup_printf("%s:dm:%s", channel_id, sender_id);
 
         g_debug("Router: DM -> session key '%s'", key);
         return g_steal_pointer(&key);
@@ -129,12 +130,7 @@ lc_router_resolve_session_key(
     if (self->mode == LC_ROUTING_MODE_ROOM) {
         g_autofree gchar *key = NULL;
 
-        if (thread_id != NULL) {
-            key = g_strdup_printf("%s:%s:%s",
-                                  channel_id, room_part, thread_id);
-        } else {
-            key = g_strdup_printf("%s:%s", channel_id, room_part);
-        }
+        key = g_strdup_printf("%s:%s", channel_id, room_part);
 
         g_debug("Router: room mode -> session key '%s'", key);
         return g_steal_pointer(&key);
@@ -144,14 +140,8 @@ lc_router_resolve_session_key(
     {
         g_autofree gchar *key = NULL;
 
-        if (thread_id != NULL) {
-            key = g_strdup_printf("%s:%s:%s:%s",
-                                  channel_id, room_part,
-                                  sender_id, thread_id);
-        } else {
-            key = g_strdup_printf("%s:%s:%s",
-                                  channel_id, room_part, sender_id);
-        }
+        key = g_strdup_printf("%s:%s:%s",
+                              channel_id, room_part, sender_id);
 
         g_debug("Router: sender_room mode -> session key '%s'", key);
         return g_steal_pointer(&key);
