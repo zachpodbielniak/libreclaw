@@ -175,11 +175,30 @@ All public symbols use the `lc_` prefix (types: `Lc`, macros: `LC_`).
 
 ## Dependencies
 
-### System packages (Fedora)
+### System packages
+
+**Fedora:**
 
 ```bash
 sudo dnf install gcc make \
-    glib2-devel libsoup3-devel json-glib-1.0-devel libyaml-devel cmark-devel
+    glib2-devel libsoup3-devel json-glib-devel libyaml-devel cmark-devel \
+    sqlite-devel libetpan-devel libpq-devel
+```
+
+**Ubuntu/Debian:**
+
+```bash
+sudo apt install build-essential \
+    libglib2.0-dev libsoup-3.0-dev libjson-glib-dev libyaml-dev libcmark-dev \
+    libsqlite3-dev libetpan-dev libpq-dev
+```
+
+**Arch:**
+
+```bash
+sudo pacman -S base-devel \
+    glib2 libsoup3 json-glib libyaml cmark \
+    sqlite libetpan postgresql-libs
 ```
 
 ### Bundled (git submodules)

@@ -6,15 +6,34 @@ first AI session.
 
 ## Prerequisites
 
-LibreClaw must be built inside a Fedora-based distrobox (or any Fedora
-system with development headers). The immutable host typically lacks
-`libsoup3-devel`.
+LibreClaw must be built on a system with the required development
+headers. A Fedora-based distrobox works well on immutable hosts that
+lack `libsoup3-devel` natively.
 
-### Required Packages (Fedora)
+### Required Packages
+
+**Fedora:**
 
 ```bash
 sudo dnf install gcc make \
-    glib2-devel libsoup3-devel json-glib-1.0-devel libyaml-devel cmark-devel
+    glib2-devel libsoup3-devel json-glib-devel libyaml-devel cmark-devel \
+    sqlite-devel libetpan-devel libpq-devel
+```
+
+**Ubuntu/Debian:**
+
+```bash
+sudo apt install build-essential \
+    libglib2.0-dev libsoup-3.0-dev libjson-glib-dev libyaml-dev libcmark-dev \
+    libsqlite3-dev libetpan-dev libpq-dev
+```
+
+**Arch:**
+
+```bash
+sudo pacman -S base-devel \
+    glib2 libsoup3 json-glib libyaml cmark \
+    sqlite libetpan postgresql-libs
 ```
 
 ### Required Tools
