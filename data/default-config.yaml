@@ -805,6 +805,9 @@ session:
 #   enabled: false
 #   port: 8484
 #   bind_address: "127.0.0.1"
+#   # visualizer_path: /usr/share/libreclaw/visualizer
+#   #   Override the filesystem path to the visualizer/ directory.
+#   #   Defaults to a directory named "visualizer" next to the binary.
 
 # ──────────────────────────────────────────────────────────
 # REST API

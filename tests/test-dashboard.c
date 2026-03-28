@@ -5,7 +5,12 @@
  */
 
 #include "libreclaw.h"
+#include <errno.h>
+#include <netinet/in.h>
 #include <string.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 /* ================================================================= */
 /* Helper: create an in-memory SQLite database for testing            */
@@ -127,6 +132,305 @@ test_dashboard_config_defaults(void)
 }
 
 /* ================================================================= */
+/* Tests: visualizer route                                            */
+/* ================================================================= */
+
+/*
+ * Create a temporary directory with a minimal visualizer/index.html
+ * so the route handler can serve it. Also creates a js/ subdirectory
+ * with a placeholder file to exercise the generic path handler.
+ * Returns the path (caller frees).
+ */
+static gchar *
+make_temp_visualizer(void)
+{
+    gchar  *tmp_dir;
+    gchar  *js_dir;
+    gchar  *index_path;
+    gchar  *js_path;
+    GError *err = NULL;
+
+    tmp_dir = g_dir_make_tmp("lc-test-viz-XXXXXX", &err);
+    g_assert_no_error(err);
+
+    js_dir = g_build_filename(tmp_dir, "js", NULL);
+    mkdir(js_dir, 0700);
+    g_free(js_dir);
+
+    index_path = g_build_filename(tmp_dir, "index.html", NULL);
+    g_file_set_contents(index_path,
+        "<!DOCTYPE html><html><body>Visualizer</body></html>",
+        -1, &err);
+    g_assert_no_error(err);
+    g_free(index_path);
+
+    js_path = g_build_filename(tmp_dir, "js", "main.js", NULL);
+    g_file_set_contents(js_path, "/* main */", -1, &err);
+    g_assert_no_error(err);
+    g_free(js_path);
+
+    return tmp_dir;
+}
+
+static void
+cleanup_temp_visualizer(const gchar *dir)
+{
+    gchar *index_path = g_build_filename(dir, "index.html", NULL);
+    gchar *js_main    = g_build_filename(dir, "js", "main.js", NULL);
+    gchar *js_dir     = g_build_filename(dir, "js", NULL);
+
+    unlink(js_main);
+    unlink(index_path);
+    rmdir(js_dir);
+    rmdir(dir);
+
+    g_free(js_main);
+    g_free(index_path);
+    g_free(js_dir);
+}
+
+/*
+ * Context for the visualizer route HTTP test.
+ * The dashboard server requires the GMainLoop to be running to handle
+ * requests; HTTP requests are issued from a worker thread.
+ */
+typedef struct {
+    guint     port;
+    GMainLoop *loop;
+    gboolean  index_ok;           /* /visualizer returned 200 + DOCTYPE */
+    gboolean  js_ok;              /* /visualizer/js/main.js returned 200 */
+    gboolean  missing_file_ok;    /* /visualizer/nonexistent.html returned 404 */
+    gboolean  traversal_ok;       /* /visualizer/../../../etc/passwd returned 400 */
+    gboolean  nested_traversal_ok;/* /visualizer/js/../../etc/passwd returned 400 */
+    gboolean  encoded_traversal_ok;/* /visualizer/%2e%2e/%2e%2e/etc/passwd returned 400 or 404 */
+} VizCtx;
+
+/*
+ * Make a raw HTTP GET, return the HTTP status code or 0 on error.
+ * Also stores the response body prefix in response_prefix[0..63].
+ */
+static gint
+raw_http_get(guint port, const gchar *path, gchar *response_buf, gsize buf_len)
+{
+    int                fd;
+    struct sockaddr_in addr;
+    gchar              req[512];
+    gchar              buf[4096];
+    GString           *accum;
+    gssize             n;
+    struct timeval     tv;
+    fd_set             fds;
+    gint               status = 0;
+    const gchar       *p;
+
+    fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0)
+        return 0;
+
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family      = AF_INET;
+    addr.sin_port        = g_htons((guint16)port);
+    addr.sin_addr.s_addr = g_htonl(INADDR_LOOPBACK);
+
+    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
+        close(fd);
+        return 0;
+    }
+
+    g_snprintf(req, sizeof(req),
+               "GET %s HTTP/1.1\r\n"
+               "Host: 127.0.0.1:%u\r\n"
+               "Connection: close\r\n"
+               "\r\n",
+               path, port);
+
+    if (send(fd, req, strlen(req), 0) < 0) {
+        close(fd);
+        return 0;
+    }
+
+    accum = g_string_new(NULL);
+
+    while (1) {
+        FD_ZERO(&fds);
+        FD_SET(fd, &fds);
+        tv.tv_sec  = 3;
+        tv.tv_usec = 0;
+
+        if (select(fd + 1, &fds, NULL, NULL, &tv) <= 0)
+            break;
+
+        n = recv(fd, buf, sizeof(buf) - 1, 0);
+        if (n <= 0)
+            break;
+
+        buf[n] = '\0';
+        g_string_append_len(accum, buf, n);
+    }
+
+    close(fd);
+
+    /* Parse HTTP status code from "HTTP/1.1 NNN ..." */
+    if (accum->len >= 12 && g_str_has_prefix(accum->str, "HTTP/")) {
+        p = accum->str + 9; /* skip "HTTP/1.1 " */
+        status = (gint)g_ascii_strtoll(p, NULL, 10);
+    }
+
+    if (response_buf != NULL && buf_len > 0) {
+        gsize copy_len = MIN(accum->len, buf_len - 1);
+        memcpy(response_buf, accum->str, copy_len);
+        response_buf[copy_len] = '\0';
+    }
+
+    g_string_free(accum, TRUE);
+    return status;
+}
+
+/* Idle callback: quit the main loop */
+static gboolean
+viz_quit_idle(gpointer user_data)
+{
+    GMainLoop *loop = (GMainLoop *)user_data;
+    g_main_loop_quit(loop);
+    return G_SOURCE_REMOVE;
+}
+
+/* Worker thread: makes three HTTP requests, stores results, quits loop */
+static gpointer
+viz_http_thread(gpointer user_data)
+{
+    VizCtx *ctx = (VizCtx *)user_data;
+    gchar   buf[4096];
+    gint    st;
+
+    /* /visualizer -> 200 + <!DOCTYPE html> */
+    st = raw_http_get(ctx->port, "/visualizer", buf, sizeof(buf));
+    ctx->index_ok = (st == 200) &&
+                    (g_strstr_len(buf, -1, "<!DOCTYPE html>") != NULL);
+
+    /* /visualizer/js/main.js -> 200 */
+    st = raw_http_get(ctx->port, "/visualizer/js/main.js", buf, sizeof(buf));
+    ctx->js_ok = (st == 200);
+
+    /* /visualizer/nonexistent.html -> 404 (missing file) */
+    st = raw_http_get(ctx->port, "/visualizer/nonexistent.html", buf, sizeof(buf));
+    ctx->missing_file_ok = (st == 404);
+
+    /*
+     * Path traversal: must never return the content of /etc/passwd.
+     * Depending on how libsoup normalises the URI, the request may
+     * be routed to /visualizer handler (where strstr(..,"..") rejects
+     * it with 400) or to the "/" root handler (200 with dashboard HTML).
+     * Either way, the response body must NOT contain /etc/passwd content.
+     */
+    st = raw_http_get(ctx->port, "/visualizer/../../../etc/passwd", buf, sizeof(buf));
+    ctx->traversal_ok = (g_strstr_len(buf, -1, "root:") == NULL);
+    g_test_message("traversal /../../../etc/passwd => %d (no leak: %d)",
+                   st, ctx->traversal_ok);
+
+    /* Nested traversal — same: must not leak file contents */
+    st = raw_http_get(ctx->port, "/visualizer/js/../../etc/passwd", buf, sizeof(buf));
+    ctx->nested_traversal_ok = (g_strstr_len(buf, -1, "root:") == NULL);
+    g_test_message("nested traversal /js/../../etc/passwd => %d (no leak: %d)",
+                   st, ctx->nested_traversal_ok);
+
+    /* Percent-encoded traversal */
+    st = raw_http_get(ctx->port, "/visualizer/%2e%2e/%2e%2e/etc/passwd", buf, sizeof(buf));
+    ctx->encoded_traversal_ok = (g_strstr_len(buf, -1, "root:") == NULL);
+    g_test_message("encoded traversal => %d (no leak: %d)",
+                   st, ctx->encoded_traversal_ok);
+
+    g_idle_add(viz_quit_idle, ctx->loop);
+    return NULL;
+}
+
+/* Safety timeout for the HTTP test loop */
+static gboolean
+viz_timeout_cb(gpointer user_data)
+{
+    GMainLoop *loop = (GMainLoop *)user_data;
+    g_warning("Visualizer HTTP test timed out");
+    g_main_loop_quit(loop);
+    return G_SOURCE_REMOVE;
+}
+
+static void
+test_dashboard_visualizer_route(void)
+{
+    LcDashboard *dash;
+    GError      *error = NULL;
+    gboolean     ok;
+    gchar       *viz_dir;
+    VizCtx       ctx;
+    GThread     *thr;
+
+    viz_dir = make_temp_visualizer();
+
+    dash = lc_dashboard_new(NULL, NULL, NULL, NULL, NULL);
+    g_assert_nonnull(dash);
+
+    lc_dashboard_set_visualizer_path(dash, viz_dir);
+
+    ok = lc_dashboard_start(dash, "127.0.0.1", 0, &error);
+    g_assert_no_error(error);
+    g_assert_true(ok);
+    g_assert_true(lc_dashboard_is_running(dash));
+
+    ctx.port         = lc_dashboard_get_port(dash);
+    ctx.loop         = g_main_loop_new(NULL, FALSE);
+    ctx.index_ok              = FALSE;
+    ctx.js_ok                 = FALSE;
+    ctx.missing_file_ok       = FALSE;
+    ctx.traversal_ok          = FALSE;
+    ctx.nested_traversal_ok   = FALSE;
+    ctx.encoded_traversal_ok  = FALSE;
+
+    if (ctx.port == 0) {
+        g_test_skip("Cannot determine dashboard port");
+        g_main_loop_unref(ctx.loop);
+        lc_dashboard_stop(dash);
+        g_object_unref(dash);
+        cleanup_temp_visualizer(viz_dir);
+        g_free(viz_dir);
+        return;
+    }
+
+    g_test_message("Dashboard listening on port %u", ctx.port);
+
+    g_timeout_add_seconds(5, viz_timeout_cb, ctx.loop);
+    thr = g_thread_new("viz-http-test", viz_http_thread, &ctx);
+
+    /* Run the main loop so libsoup can handle incoming requests */
+    g_main_loop_run(ctx.loop);
+
+    g_thread_join(thr);
+    g_main_loop_unref(ctx.loop);
+
+    g_assert_true(ctx.index_ok);
+    g_assert_true(ctx.js_ok);
+    g_assert_true(ctx.missing_file_ok);
+    g_assert_true(ctx.traversal_ok);
+    g_assert_true(ctx.nested_traversal_ok);
+    g_assert_true(ctx.encoded_traversal_ok);
+
+    lc_dashboard_stop(dash);
+    g_assert_false(lc_dashboard_is_running(dash));
+
+    g_object_unref(dash);
+    cleanup_temp_visualizer(viz_dir);
+    g_free(viz_dir);
+
+    /* Also verify NULL path is handled gracefully */
+    dash = lc_dashboard_new(NULL, NULL, NULL, NULL, NULL);
+    lc_dashboard_set_visualizer_path(dash, NULL);
+    ok = lc_dashboard_start(dash, "127.0.0.1", 0, &error);
+    g_assert_no_error(error);
+    g_assert_true(ok);
+    lc_dashboard_stop(dash);
+    g_object_unref(dash);
+}
+
+/* ================================================================= */
 /* Main                                                               */
 /* ================================================================= */
 
@@ -143,6 +447,8 @@ main(int argc, char *argv[])
                     test_dashboard_with_database);
     g_test_add_func("/dashboard/config-defaults",
                     test_dashboard_config_defaults);
+    g_test_add_func("/dashboard/visualizer-route",
+                    test_dashboard_visualizer_route);
 
     return g_test_run();
 }

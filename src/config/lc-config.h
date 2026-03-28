@@ -615,6 +615,19 @@ lc_config_get_dashboard_port(LcConfig *self);
 const gchar *
 lc_config_get_dashboard_bind_address(LcConfig *self);
 
+/**
+ * lc_config_get_dashboard_visualizer_path:
+ * @self: an #LcConfig
+ *
+ * Returns the configured filesystem path to the visualizer directory,
+ * or %NULL if not set in config (the dashboard will use its binary-
+ * relative default in that case).
+ *
+ * Returns: (transfer none) (nullable): the visualizer path or %NULL
+ */
+const gchar *
+lc_config_get_dashboard_visualizer_path(LcConfig *self);
+
 /* ---- API section ---- */
 
 /**

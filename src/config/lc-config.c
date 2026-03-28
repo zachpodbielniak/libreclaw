@@ -2420,6 +2420,24 @@ lc_config_get_dashboard_bind_address(LcConfig *self)
     return (val != NULL && val[0] != '\0') ? val : "127.0.0.1";
 }
 
+const gchar *
+lc_config_get_dashboard_visualizer_path(LcConfig *self)
+{
+    YamlMapping *dash;
+    const gchar *val;
+
+    g_return_val_if_fail(LC_IS_CONFIG(self), NULL);
+    if (self->root == NULL)
+        return NULL;
+
+    dash = yaml_mapping_get_mapping_member(self->root, "dashboard");
+    if (dash == NULL)
+        return NULL;
+
+    val = yaml_mapping_get_string_member(dash, "visualizer_path");
+    return (val != NULL && val[0] != '\0') ? val : NULL;
+}
+
 /* ---- API server section ---- */
 
 static void

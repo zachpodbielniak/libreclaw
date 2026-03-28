@@ -411,6 +411,24 @@ install: all
 	install -m 644 $(PROJECT_NAME)-1.0.pc $(DESTDIR)$(PKGCONFIGDIR)/
 	@echo "Installation complete!"
 
+# VISUALIZER_DIR: install destination for the mission-control UI.
+# Served by libreclaw at /visualizer when dashboard.visualizer_path is set.
+# Override at build time: make install-visualizer VISUALIZER_DIR=/srv/www
+VISUALIZER_DIR ?= $(DESTDIR)$(PREFIX)/share/$(PROJECT_NAME)/visualizer
+
+.PHONY: install-visualizer
+install-visualizer:
+	@echo "Installing visualizer to $(VISUALIZER_DIR)..."
+	install -d $(VISUALIZER_DIR)
+	install -d $(VISUALIZER_DIR)/js
+	install -d $(VISUALIZER_DIR)/js/modules
+	install -d $(VISUALIZER_DIR)/LICENSES
+	install -m 644 visualizer/index.html $(VISUALIZER_DIR)/
+	install -m 644 visualizer/js/*.js $(VISUALIZER_DIR)/js/
+	install -m 644 visualizer/js/modules/*.js $(VISUALIZER_DIR)/js/modules/
+	install -m 644 visualizer/LICENSES/* $(VISUALIZER_DIR)/LICENSES/
+	@echo "Visualizer installed.  Point dashboard.visualizer_path at $(VISUALIZER_DIR)"
+
 .PHONY: uninstall
 uninstall:
 	@echo "Uninstalling from $(PREFIX)..."
@@ -489,5 +507,37 @@ vars:
 	@echo "LIB_OBJECTS   = $(LIB_OBJECTS)"
 	@echo "TEST_SOURCES  = $(TEST_SOURCES)"
 	@echo "TEST_BINARIES = $(TEST_BINARIES)"
+
+# Download Three.js vendor deps for offline/air-gapped visualizer deployments.
+# After fetching, use rewrite-importmap-local to point the HTML at local copies.
+VISUALIZER_VENDOR ?= visualizer/vendor
+UNPKG_CDN        := https://unpkg.com/three@0.152.0
+
+.PHONY: fetch-visualizer-deps
+fetch-visualizer-deps:
+	@mkdir -p $(VISUALIZER_VENDOR)/postprocessing
+	@mkdir -p $(VISUALIZER_VENDOR)/shaders
+	curl -sL "$(UNPKG_CDN)/build/three.module.js" -o $(VISUALIZER_VENDOR)/three.module.js
+	curl -sL "$(UNPKG_CDN)/examples/jsm/controls/OrbitControls.js" -o $(VISUALIZER_VENDOR)/OrbitControls.js
+	curl -sL "$(UNPKG_CDN)/examples/jsm/postprocessing/EffectComposer.js" -o $(VISUALIZER_VENDOR)/postprocessing/EffectComposer.js
+	curl -sL "$(UNPKG_CDN)/examples/jsm/postprocessing/RenderPass.js" -o $(VISUALIZER_VENDOR)/postprocessing/RenderPass.js
+	curl -sL "$(UNPKG_CDN)/examples/jsm/postprocessing/UnrealBloomPass.js" -o $(VISUALIZER_VENDOR)/postprocessing/UnrealBloomPass.js
+	curl -sL "$(UNPKG_CDN)/examples/jsm/postprocessing/ShaderPass.js" -o $(VISUALIZER_VENDOR)/postprocessing/ShaderPass.js
+	curl -sL "$(UNPKG_CDN)/examples/jsm/postprocessing/Pass.js" -o $(VISUALIZER_VENDOR)/postprocessing/Pass.js
+	curl -sL "$(UNPKG_CDN)/examples/jsm/postprocessing/MaskPass.js" -o $(VISUALIZER_VENDOR)/postprocessing/MaskPass.js
+	curl -sL "$(UNPKG_CDN)/examples/jsm/shaders/CopyShader.js" -o $(VISUALIZER_VENDOR)/shaders/CopyShader.js
+	curl -sL "$(UNPKG_CDN)/examples/jsm/shaders/LuminosityHighPassShader.js" -o $(VISUALIZER_VENDOR)/shaders/LuminosityHighPassShader.js
+	@echo "Vendor deps downloaded to $(VISUALIZER_VENDOR)/"
+
+# Rewrite the import map in index.html to use local vendor paths instead of CDN.
+.PHONY: rewrite-importmap-local
+rewrite-importmap-local:
+	sed -i 's|$(UNPKG_CDN)/build/three.module.js|/visualizer/vendor/three.module.js|g' visualizer/index.html
+	sed -i 's|$(UNPKG_CDN)/examples/jsm/controls/OrbitControls.js|/visualizer/vendor/OrbitControls.js|g' visualizer/index.html
+	sed -i 's|$(UNPKG_CDN)/examples/jsm/postprocessing/EffectComposer.js|/visualizer/vendor/postprocessing/EffectComposer.js|g' visualizer/index.html
+	sed -i 's|$(UNPKG_CDN)/examples/jsm/postprocessing/RenderPass.js|/visualizer/vendor/postprocessing/RenderPass.js|g' visualizer/index.html
+	sed -i 's|$(UNPKG_CDN)/examples/jsm/postprocessing/UnrealBloomPass.js|/visualizer/vendor/postprocessing/UnrealBloomPass.js|g' visualizer/index.html
+	sed -i 's|$(UNPKG_CDN)/examples/jsm/postprocessing/ShaderPass.js|/visualizer/vendor/postprocessing/ShaderPass.js|g' visualizer/index.html
+	@echo "Import map rewritten to use local vendor paths."
 
 endif # ifndef __MIXED

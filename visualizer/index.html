@@ -1,0 +1,574 @@
+<!--
+  SPDX-License-Identifier: AGPL-3.0-or-later
+  Copyright (C) 2026 libreclaw contributors
+
+  This file is part of libreclaw.
+
+  libreclaw is free software: you can redistribute it and/or modify
+  it under the terms of the GNU Affero General Public License as
+  published by the Free Software Foundation, either version 3 of the
+  License, or (at your option) any later version.
+
+  libreclaw is distributed in the hope that it will be useful,
+  but WITHOUT ANY WARRANTY; without even the implied warranty of
+  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+  GNU Affero General Public License for more details.
+
+  You should have received a copy of the GNU Affero General Public
+  License along with libreclaw.  If not, see
+  <https://www.gnu.org/licenses/>.
+
+  Three.js dependency (CDN, pinned r152):
+    - Three.js r152  —  MIT License  (https://threejs.org)
+      Copyright (c) 2010-2023 three.js authors
+      Full license text: visualizer/LICENSES/three.js-MIT.txt
+-->
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>LIBRECLAW MISSION CONTROL</title>
+<!-- fonts loaded async so they never block render -->
+<link rel="preconnect" href="https://fonts.bunny.net">
+<link href="https://fonts.bunny.net/css?family=share-tech-mono:400" rel="stylesheet" media="print" onload="this.media='all'">
+<style>
+  *, *::before, *::after { margin: 0; padding: 0; box-sizing: border-box; }
+
+  :root {
+    --cyan: #00ffff;
+    --amber: #ffaa00;
+    --green: #00ff41;
+    --red: #ff0044;
+    --purple: #9945ff;
+    --bg: #000000;
+    --panel-bg: rgba(0, 20, 30, 0.85);
+    --border: rgba(0, 255, 255, 0.15);
+    --font: 'Share Tech Mono', monospace;
+  }
+
+  html, body {
+    width: 100%; height: 100%;
+    overflow: hidden;
+    background: var(--bg);
+    font-family: var(--font);
+    color: var(--cyan);
+    user-select: none;
+  }
+
+  /* ---------- scanline overlay ---------- */
+  #scanlines {
+    position: fixed; inset: 0;
+    pointer-events: none;
+    z-index: 9999;
+    background: repeating-linear-gradient(
+      0deg,
+      rgba(0,0,0,0.06) 0px,
+      rgba(0,0,0,0.06) 1px,
+      transparent 1px,
+      transparent 3px
+    );
+    mix-blend-mode: overlay;
+  }
+
+  /* ---------- vignette ---------- */
+  #vignette {
+    position: fixed; inset: 0;
+    pointer-events: none;
+    z-index: 9998;
+    background: radial-gradient(ellipse at center, transparent 55%, rgba(0,0,0,0.7) 100%);
+  }
+
+  /* ---------- layout grid ---------- */
+  #app {
+    display: grid;
+    width: 100%; height: 100%;
+    grid-template-rows: 36px 1fr 32px;
+    grid-template-columns: 15% 1fr 15%;
+    grid-template-areas:
+      "top    top    top"
+      "left   center right"
+      "bottom bottom bottom";
+  }
+
+  /* ---------- top bar ---------- */
+  #top-bar {
+    grid-area: top;
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 0 16px;
+    background: var(--panel-bg);
+    border-bottom: 1px solid var(--border);
+    font-size: 13px;
+    letter-spacing: 2px;
+    text-transform: uppercase;
+    z-index: 10;
+  }
+  #top-bar .title {
+    font-size: 15px;
+    text-shadow: 0 0 8px var(--cyan);
+  }
+  #top-bar .status { display: flex; gap: 20px; align-items: center; }
+  .status-dot {
+    display: inline-block; width: 8px; height: 8px; border-radius: 50%;
+    margin-right: 6px; vertical-align: middle;
+  }
+  .status-dot.connected { background: var(--green); box-shadow: 0 0 6px var(--green); }
+  .status-dot.disconnected { background: var(--red); box-shadow: 0 0 6px var(--red); }
+
+  /* ---------- bottom bar ---------- */
+  #bottom-bar {
+    grid-area: bottom;
+    display: flex; align-items: center; justify-content: space-around;
+    padding: 0 16px;
+    background: var(--panel-bg);
+    border-top: 1px solid var(--border);
+    font-size: 12px;
+    letter-spacing: 1px;
+    z-index: 10;
+  }
+  .counter { display: flex; align-items: center; gap: 8px; }
+  .counter .label { color: rgba(0,255,255,0.5); text-transform: uppercase; }
+  .counter .value { color: var(--cyan); text-shadow: 0 0 6px var(--cyan); font-size: 14px; }
+
+  /* ---------- left sidebar ---------- */
+  #left-sidebar {
+    grid-area: left;
+    display: flex; flex-direction: column;
+    background: var(--panel-bg);
+    border-right: 1px solid var(--border);
+    overflow: hidden;
+    z-index: 10;
+  }
+  .sidebar-header {
+    padding: 8px 12px;
+    font-size: 11px;
+    letter-spacing: 2px;
+    text-transform: uppercase;
+    border-bottom: 1px solid var(--border);
+    color: rgba(0,255,255,0.6);
+  }
+  #session-list {
+    flex: 1; overflow-y: auto; padding: 6px;
+    scrollbar-width: thin;
+    scrollbar-color: rgba(0,255,255,0.2) transparent;
+  }
+  .session-entry {
+    padding: 6px 8px; margin-bottom: 4px;
+    border: 1px solid rgba(0,255,255,0.08);
+    border-radius: 3px;
+    font-size: 11px;
+    cursor: pointer;
+    transition: border-color 0.3s, background 0.3s;
+  }
+  .session-entry:hover {
+    border-color: var(--cyan);
+    background: rgba(0,255,255,0.05);
+  }
+  .session-entry .sid { color: var(--cyan); }
+  .session-entry .meta { color: rgba(0,255,255,0.4); font-size: 10px; margin-top: 2px; }
+  .session-entry.active { border-color: rgba(0,255,255,0.4); }
+  .session-entry.active .sid::before {
+    content: ''; display: inline-block; width: 5px; height: 5px;
+    background: var(--cyan); border-radius: 50%;
+    margin-right: 6px; box-shadow: 0 0 4px var(--cyan);
+  }
+
+  #stats-panel {
+    padding: 8px 12px; font-size: 11px;
+    border-top: 1px solid var(--border);
+  }
+  #stats-panel .row { display: flex; justify-content: space-between; margin-bottom: 3px; }
+  #stats-panel .row .k { color: rgba(0,255,255,0.4); }
+  #stats-panel .row .v { color: var(--cyan); }
+
+  /* ---------- right sidebar ---------- */
+  #right-sidebar {
+    grid-area: right;
+    display: flex; flex-direction: column;
+    background: var(--panel-bg);
+    border-left: 1px solid var(--border);
+    overflow: hidden;
+    z-index: 10;
+  }
+  #event-feed {
+    flex: 1; overflow-y: auto; padding: 6px;
+    font-size: 10px; line-height: 1.5;
+    scrollbar-width: thin;
+    scrollbar-color: rgba(0,255,255,0.2) transparent;
+  }
+  .event-line { margin-bottom: 2px; word-break: break-all; }
+  .event-line .ts { color: rgba(0,255,255,0.3); }
+  .event-line.tool_call { color: var(--green); }
+  .event-line.guardian_verdict { color: var(--amber); }
+  .event-line.guardian_block { color: var(--red); }
+  .event-line.memory_op { color: var(--purple); }
+  .event-line.session_start { color: var(--cyan); }
+  .event-line.session_end { color: rgba(0,255,255,0.4); }
+  .event-line.agent_spawn { color: var(--amber); }
+  .event-line.message { color: var(--green); }
+
+  /* ---------- center canvas ---------- */
+  #center {
+    grid-area: center;
+    position: relative;
+    overflow: visible;
+    background: #000000;
+  }
+  #center canvas { display: block; width: 100%; height: 100%; position: absolute; top: 0; left: 0; }
+
+  /* ---- control panel ---- */
+  #ctrl-panel {
+    position: absolute;
+    bottom: 1.2rem;
+    left: 50%;
+    transform: translateX(-50%);
+    display: flex;
+    gap: 0.5rem;
+    align-items: center;
+    background: rgba(0,0,0,0.75);
+    border: 1px solid rgba(0,255,255,0.25);
+    padding: 0.4rem 0.8rem;
+    border-radius: 2px;
+    z-index: 50;
+    pointer-events: all;
+  }
+  .ctrl-btn {
+    font-family: var(--font);
+    font-size: 0.65rem;
+    letter-spacing: 0.08em;
+    padding: 0.25rem 0.55rem;
+    border: 1px solid currentColor;
+    background: transparent;
+    cursor: pointer;
+    border-radius: 1px;
+    transition: background 0.1s, opacity 0.1s;
+    text-transform: uppercase;
+  }
+  .ctrl-btn:hover  { opacity: 0.75; background: rgba(255,255,255,0.06); }
+  .ctrl-btn:active { opacity: 1.0;  transform: scale(0.96); }
+  .ctrl-btn.cyan   { color: var(--cyan); }
+  .ctrl-btn.green  { color: var(--green); }
+  .ctrl-btn.amber  { color: var(--amber); }
+  .ctrl-btn.red    { color: var(--red); }
+  .ctrl-sep { color: rgba(0,255,255,0.2); font-size: 0.8rem; user-select:none; }
+  #ctrl-hint {
+    position: absolute;
+    bottom: 4.5rem;
+    left: 50%;
+    transform: translateX(-50%);
+    font-family: var(--font);
+    font-size: 0.55rem;
+    color: rgba(0,255,255,0.3);
+    letter-spacing: 0.1em;
+    white-space: nowrap;
+    pointer-events: none;
+    z-index: 50;
+  }
+  /* selected session highlight */
+  .session-item.selected { border-color: var(--amber); color: var(--amber); }
+
+  /* tooltip */
+  #tooltip {
+    position: fixed;
+    pointer-events: none;
+    background: rgba(0,10,20,0.9);
+    border: 1px solid var(--cyan);
+    color: var(--cyan);
+    padding: 4px 10px;
+    font-size: 11px;
+    font-family: var(--font);
+    border-radius: 3px;
+    display: none;
+    z-index: 10000;
+    text-shadow: 0 0 4px var(--cyan);
+  }
+
+  /* ---------- boot overlay ---------- */
+  #boot-overlay {
+    position: fixed; inset: 0;
+    background: #000;
+    z-index: 20000;
+    display: flex; align-items: center; justify-content: center;
+    font-family: var(--font);
+    color: var(--cyan);
+    transition: opacity 0.5s ease-out;
+  }
+  #boot-overlay.fade-out { opacity: 0; }
+  #boot-text {
+    font-size: 14px;
+    line-height: 1.8;
+    white-space: pre;
+    text-shadow: 0 0 8px var(--cyan);
+    max-width: 90vw;
+  }
+
+  /* ---------- command terminal ---------- */
+  #cmd-terminal {
+    position: absolute;
+    bottom: 4rem;
+    left: 50%; transform: translateX(-50%);
+    width: min(600px, 80%);
+    background: rgba(0,5,10,0.92);
+    border: 1px solid rgba(0,255,255,0.3);
+    border-radius: 3px;
+    font-family: var(--font);
+    font-size: 13px;
+    color: var(--cyan);
+    z-index: 100;
+    display: none;
+    flex-direction: column;
+    box-shadow: 0 0 20px rgba(0,255,255,0.1);
+  }
+  #cmd-terminal.visible { display: flex; }
+  #cmd-output {
+    max-height: 160px;
+    overflow-y: auto;
+    padding: 8px 12px;
+    scrollbar-width: thin;
+    scrollbar-color: rgba(0,255,255,0.2) transparent;
+    white-space: pre-wrap;
+    line-height: 1.6;
+    font-size: 12px;
+  }
+  #cmd-output .cmd-line { margin-bottom: 2px; }
+  #cmd-output .cmd-line.error { color: var(--red); }
+  #cmd-output .cmd-line.success { color: var(--green); }
+  #cmd-output .cmd-line.info { color: var(--amber); }
+  #cmd-input-row {
+    display: flex; align-items: center;
+    padding: 6px 12px;
+    border-top: 1px solid rgba(0,255,255,0.15);
+  }
+  #cmd-prompt {
+    color: var(--amber);
+    margin-right: 6px;
+    white-space: nowrap;
+    font-size: 12px;
+  }
+  #cmd-input {
+    flex: 1;
+    background: transparent;
+    border: none;
+    outline: none;
+    color: var(--cyan);
+    font-family: var(--font);
+    font-size: 13px;
+    caret-color: var(--cyan);
+  }
+
+  /* ---------- red alert overlay ---------- */
+  #red-alert-overlay {
+    position: fixed; inset: 0;
+    background: rgba(255,0,68,0.15);
+    z-index: 9997;
+    pointer-events: none;
+    opacity: 0;
+  }
+  @keyframes red-pulse {
+    0%   { opacity: 0.3; }
+    50%  { opacity: 0; }
+    100% { opacity: 0.3; }
+  }
+  #red-alert-overlay.active {
+    animation: red-pulse 0.27s ease-in-out 3;
+  }
+
+  /* ---------- consciousness gauge ---------- */
+  #consciousness-gauge {
+    position: absolute;
+    left: 8px; bottom: 60px;
+    width: 28px;
+    height: 180px;
+    display: flex; flex-direction: column; align-items: center;
+    z-index: 50;
+    pointer-events: none;
+  }
+  #cg-bar-bg {
+    width: 12px; height: 130px;
+    border: 1px solid rgba(0,255,255,0.2);
+    border-radius: 2px;
+    position: relative;
+    overflow: hidden;
+    background: rgba(0,5,10,0.8);
+  }
+  #cg-bar-fill {
+    position: absolute; bottom: 0; left: 0; right: 0;
+    background: var(--cyan);
+    transition: height 0.8s ease, background-color 0.5s ease;
+    box-shadow: 0 0 6px currentColor;
+  }
+  #cg-label {
+    font-family: var(--font);
+    font-size: 8px;
+    letter-spacing: 1px;
+    color: var(--cyan);
+    writing-mode: vertical-rl;
+    text-orientation: mixed;
+    margin-top: 6px;
+    text-shadow: 0 0 4px currentColor;
+  }
+  #cg-level {
+    font-family: var(--font);
+    font-size: 7px;
+    color: var(--cyan);
+    margin-bottom: 4px;
+    text-shadow: 0 0 4px currentColor;
+    white-space: nowrap;
+  }
+  @keyframes cg-pulse {
+    0%, 100% { opacity: 0.7; }
+    50%      { opacity: 1; }
+  }
+  #consciousness-gauge.pulsing #cg-bar-fill {
+    animation: cg-pulse 1s ease-in-out infinite;
+  }
+
+  /* ---------- glitch effect ---------- */
+  @keyframes glitch-shift {
+    0%   { transform: translate(0,0); filter: none; }
+    20%  { transform: translate(-2px,1px); filter: hue-rotate(90deg); }
+    40%  { transform: translate(2px,-1px); filter: hue-rotate(-90deg); }
+    60%  { transform: translate(-1px,-2px); filter: hue-rotate(45deg); }
+    80%  { transform: translate(3px,0px); filter: none; }
+    100% { transform: translate(0,0); filter: none; }
+  }
+  #center canvas.glitching {
+    animation: glitch-shift 0.1s steps(3) 1;
+  }
+  #center canvas.glitch-intense {
+    animation: glitch-shift 0.08s steps(5) 3;
+  }
+
+  /* ---------- mute button ---------- */
+  #btn-mute {
+    font-family: var(--font);
+    font-size: 0.65rem;
+    letter-spacing: 0.08em;
+    padding: 0.25rem 0.55rem;
+    border: 1px solid var(--cyan);
+    background: transparent;
+    cursor: pointer;
+    border-radius: 1px;
+    color: var(--cyan);
+    text-transform: uppercase;
+    transition: background 0.1s, opacity 0.1s;
+  }
+  #btn-mute:hover { opacity: 0.75; background: rgba(255,255,255,0.06); }
+</style>
+</head>
+<body>
+
+<div id="boot-overlay"><div id="boot-text"></div></div>
+<div id="red-alert-overlay"></div>
+<div id="scanlines"></div>
+<div id="vignette"></div>
+<div id="tooltip"></div>
+
+<div id="app">
+  <!-- top bar -->
+  <div id="top-bar">
+    <span class="title">&#9670; LIBRECLAW MISSION CONTROL &#9670;</span>
+    <div class="status">
+      <span id="uptime-display">UPTIME 00:00:00</span>
+      <span id="conn-status"><span class="status-dot disconnected" id="conn-dot"></span>DISCONNECTED</span>
+    </div>
+  </div>
+
+  <!-- left sidebar -->
+  <div id="left-sidebar">
+    <div class="sidebar-header">Active Sessions</div>
+    <div id="session-list"></div>
+    <div id="stats-panel">
+      <div class="sidebar-header" style="padding:4px 0; border:none;">System Stats</div>
+      <div class="row"><span class="k">Sessions</span><span class="v" id="stat-sessions">0</span></div>
+      <div class="row"><span class="k">Agents</span><span class="v" id="stat-agents">0</span></div>
+      <div class="row"><span class="k">Events/min</span><span class="v" id="stat-epm">0</span></div>
+      <div class="row"><span class="k">Uptime</span><span class="v" id="stat-uptime">0s</span></div>
+    </div>
+  </div>
+
+  <!-- center (canvas appended here by Three.js) -->
+  <div id="center">
+    <div id="ctrl-hint">CLICK OBJECTS · S=SESSION  G=GUARDIAN  M=MESSAGE  T=TOOL  K=KILL  SPACE=PAUSE  `=TERMINAL</div>
+    <div id="consciousness-gauge">
+      <div id="cg-level">DORMANT</div>
+      <div id="cg-bar-bg"><div id="cg-bar-fill" style="height:5%"></div></div>
+      <div id="cg-label">CONSCIOUSNESS</div>
+    </div>
+    <div id="cmd-terminal">
+      <div id="cmd-output"></div>
+      <div id="cmd-input-row">
+        <span id="cmd-prompt">LIBRECLAW://</span>
+        <input id="cmd-input" type="text" autocomplete="off" spellcheck="false" placeholder="type HELP for commands">
+      </div>
+    </div>
+    <div id="ctrl-panel">
+      <button class="ctrl-btn cyan"  id="btn-spawn-session">+ SESSION</button>
+      <span class="ctrl-sep">|</span>
+      <button class="ctrl-btn green" id="btn-guardian-allow">&#10003; ALLOW</button>
+      <button class="ctrl-btn amber" id="btn-guardian-warn">&#9888; WARN</button>
+      <button class="ctrl-btn red"   id="btn-guardian-block">&#10005; BLOCK</button>
+      <span class="ctrl-sep">|</span>
+      <button class="ctrl-btn cyan"  id="btn-tool-call">TOOL CALL</button>
+      <button class="ctrl-btn cyan"  id="btn-message">MESSAGE</button>
+      <button class="ctrl-btn cyan"  id="btn-memory">MEMORY OP</button>
+      <span class="ctrl-sep">|</span>
+      <button class="ctrl-btn amber" id="btn-kill-session">KILL SESSION</button>
+      <span class="ctrl-sep">|</span>
+      <button class="ctrl-btn amber" id="btn-pause">&#9208; PAUSE</button>
+      <span class="ctrl-sep">|</span>
+      <button id="btn-mute">&#9834; SOUND</button>
+    </div>
+  </div>
+
+  <!-- right sidebar -->
+  <div id="right-sidebar">
+    <div class="sidebar-header">Event Feed</div>
+    <div id="event-feed"></div>
+  </div>
+
+  <!-- bottom bar -->
+  <div id="bottom-bar">
+    <div class="counter">
+      <span class="label">Tokens</span>
+      <span class="value" id="cnt-tokens">0</span>
+    </div>
+    <div class="counter">
+      <span class="label">Memory Ops</span>
+      <span class="value" id="cnt-memory">0</span>
+    </div>
+    <div class="counter">
+      <span class="label">Guardian Verdicts</span>
+      <span class="value" id="cnt-guardian">0</span>
+    </div>
+    <div class="counter">
+      <span class="label">Tool Calls</span>
+      <span class="value" id="cnt-tools">0</span>
+    </div>
+  </div>
+
+</div>
+
+<!--
+  Import map: maps Three.js bare specifiers to esm.sh CDN.
+  For air-gapped/offline deployments, run:
+    make fetch-visualizer-deps
+  This downloads vendor files locally, then run:
+    make rewrite-importmap-local
+  to rewrite the import map below to use /visualizer/vendor/ paths.
+-->
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://unpkg.com/three@0.152.0/build/three.module.js",
+    "three/examples/jsm/controls/OrbitControls.js": "https://unpkg.com/three@0.152.0/examples/jsm/controls/OrbitControls.js",
+    "three/examples/jsm/postprocessing/EffectComposer.js": "https://unpkg.com/three@0.152.0/examples/jsm/postprocessing/EffectComposer.js",
+    "three/examples/jsm/postprocessing/RenderPass.js": "https://unpkg.com/three@0.152.0/examples/jsm/postprocessing/RenderPass.js",
+    "three/examples/jsm/postprocessing/UnrealBloomPass.js": "https://unpkg.com/three@0.152.0/examples/jsm/postprocessing/UnrealBloomPass.js",
+    "three/examples/jsm/postprocessing/ShaderPass.js": "https://unpkg.com/three@0.152.0/examples/jsm/postprocessing/ShaderPass.js"
+  }
+}
+</script>
+<script type="module" src="js/main.js"></script>
+</body>
+</html>

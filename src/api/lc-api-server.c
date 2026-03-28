@@ -158,6 +158,9 @@ struct _LcApiServer {
 
     /* SSE: signal handler IDs for cleanup */
     gulong            sse_msg_handler_id;
+
+    /* Bind address (owned) — used to gate unauthenticated SSE */
+    gchar            *bind_address;
 };
 
 G_DEFINE_FINAL_TYPE(LcApiServer, lc_api_server, G_TYPE_OBJECT)
@@ -509,6 +512,24 @@ broadcast_sse_event(LcApiServer *self,
                                  payload, strlen(payload));
         soup_server_message_unpause(client);
     }
+}
+
+/**
+ * lc_api_server_broadcast_event:
+ *
+ * Public wrapper around broadcast_sse_event so other modules
+ * (lc-app, lc-session) can emit visualizer events.
+ */
+void
+lc_api_server_broadcast_event(LcApiServer *self,
+                               const gchar *event_type,
+                               const gchar *json_data)
+{
+    g_return_if_fail(LC_IS_API_SERVER(self));
+    g_return_if_fail(event_type != NULL);
+    g_return_if_fail(json_data != NULL);
+
+    broadcast_sse_event(self, event_type, json_data);
 }
 
 /* Callback for channel-manager message-received signal → SSE broadcast */
@@ -1917,6 +1938,36 @@ handle_api_v1(SoupServer        *server,
         return;
     }
 
+    /*
+     * GET /api/v1/events (SSE stream).
+     * When bound to localhost/127.0.0.1, allow unauthenticated access
+     * (EventSource cannot send custom headers).  On non-localhost binds,
+     * require a valid API token via ?token= query parameter.
+     */
+    if (g_str_equal(method, "GET") && g_str_equal(sub, "events")) {
+        const gchar *sse_user = "anonymous";
+        gboolean is_localhost = (self->bind_address != NULL &&
+            (g_str_equal(self->bind_address, "127.0.0.1") ||
+             g_str_equal(self->bind_address, "::1") ||
+             g_str_equal(self->bind_address, "localhost")));
+
+        if (!is_localhost) {
+            const LcApiKey *sse_ak = authenticate_request(self, msg, query);
+            if (sse_ak == NULL) {
+                send_json_error(msg, 401,
+                    "SSE requires ?token= on non-localhost binds");
+                set_response_request_id(msg, request_id);
+                audit_api_request(self, NULL, sub, method, 401, request_id);
+                return;
+            }
+            sse_user = lc_api_key_get_name(sse_ak);
+        }
+
+        handle_events(self, msg);
+        audit_api_request(self, sse_user, sub, method, 200, request_id);
+        return;
+    }
+
     /* Authenticate */
     ak = authenticate_request(self, msg, query);
     if (ak == NULL) {
@@ -2175,19 +2226,6 @@ handle_api_v1(SoupServer        *server,
         goto done;
     }
 
-    /* GET /api/v1/events (SSE) */
-    if (g_str_equal(method, "GET") && g_str_equal(sub, "events")) {
-        if (!lc_api_key_has_scope(ak, "read")) {
-            send_json_error(msg, 403, "Scope 'read' required");
-            goto done;
-        }
-        handle_events(self, msg);
-        /* SSE is paused, don't set request_id on it */
-        audit_api_request(self, lc_api_key_get_name(ak),
-                          sub, method, 200, request_id);
-        return;
-    }
-
     /* POST /api/v1/channels/{alias}/typing */
     if (g_str_equal(method, "POST") &&
         g_str_has_prefix(sub, "channels/") &&
@@ -2390,6 +2428,7 @@ lc_api_server_dispose(GObject *object)
     g_clear_pointer(&self->sse_clients, g_ptr_array_unref);
     g_clear_pointer(&self->scheduled_sends, g_hash_table_unref);
     g_clear_pointer(&self->endpoint_counts, g_hash_table_unref);
+    g_clear_pointer(&self->bind_address, g_free);
 
     G_OBJECT_CLASS(lc_api_server_parent_class)->dispose(object);
 }
@@ -2457,6 +2496,9 @@ lc_api_server_start(LcApiServer *self,
     g_return_val_if_fail(!self->running, FALSE);
 
     self->server = soup_server_new(NULL, NULL);
+
+    g_free(self->bind_address);
+    self->bind_address = g_strdup(bind_address ? bind_address : "127.0.0.1");
 
     /* Register handlers */
     soup_server_add_handler(self->server, "/health",
@@ -2543,4 +2585,27 @@ lc_api_server_is_running(LcApiServer *self)
 {
     g_return_val_if_fail(LC_IS_API_SERVER(self), FALSE);
     return self->running;
+}
+
+guint
+lc_api_server_get_port(LcApiServer *self)
+{
+    GSList *uris;
+    guint   port = 0;
+
+    g_return_val_if_fail(LC_IS_API_SERVER(self), 0);
+
+    if (self->server == NULL)
+        return 0;
+
+    uris = soup_server_get_uris(self->server);
+    if (uris != NULL) {
+        GUri *uri = (GUri *)uris->data;
+        gint raw_port = g_uri_get_port(uri);
+        if (raw_port > 0)
+            port = (guint)raw_port;
+        g_slist_free_full(uris, (GDestroyNotify)g_uri_unref);
+    }
+
+    return port;
 }
