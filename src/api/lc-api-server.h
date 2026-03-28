@@ -112,4 +112,30 @@ void
 lc_api_server_set_aliases(LcApiServer *self,
                           GPtrArray   *aliases);
 
+/**
+ * lc_api_server_get_port:
+ * @self: an #LcApiServer
+ *
+ * Returns the TCP port the server is currently listening on, or 0 if
+ * the server is not running.  Useful for tests that bind to port 0.
+ *
+ * Returns: the bound port number, or 0
+ */
+guint
+lc_api_server_get_port(LcApiServer *self);
+
+/**
+ * lc_api_server_broadcast_event:
+ * @self: an #LcApiServer
+ * @event_type: SSE event name (e.g. "guardian_verdict", "session_start")
+ * @json_data: JSON-encoded event payload
+ *
+ * Broadcasts an SSE event to all connected /api/v1/events clients.
+ * Safe to call when no clients are connected (no-op).
+ */
+void
+lc_api_server_broadcast_event(LcApiServer *self,
+                               const gchar *event_type,
+                               const gchar *json_data);
+
 G_END_DECLS

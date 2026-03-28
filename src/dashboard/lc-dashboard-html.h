@@ -26,6 +26,8 @@ static const char DASHBOARD_HTML[] =
 ".tab{background:none;color:#888;border:none;padding:0.5rem 1.25rem;cursor:pointer;font-size:0.9rem;border-bottom:2px solid transparent}\n"
 ".tab:hover{color:#e0e0e0}\n"
 ".tab.active{color:#e94560;border-bottom-color:#e94560}\n"
+".tab-link{color:#888;text-decoration:none;padding:0.5rem 1.25rem;font-size:0.9rem;border-bottom:2px solid transparent;display:inline-block}\n"
+".tab-link:hover{color:#e0e0e0}\n"
 ".tab-content{display:none;flex:1;overflow:auto;padding:1rem}\n"
 ".tab-content.active{display:flex;flex-direction:column}\n"
 /* Stats */
@@ -77,6 +79,7 @@ static const char DASHBOARD_HTML[] =
 "    <button class=\"tab active\" onclick=\"switchTab('overview')\">Overview</button>\n"
 "    <button class=\"tab\" onclick=\"switchTab('chat')\">Chat</button>\n"
 "    <button class=\"tab\" onclick=\"switchTab('commands')\">Commands</button>\n"
+"    <a class=\"tab-link\" href=\"/visualizer\" target=\"_blank\">Visualizer</a>\n"
 "  </div>\n"
 "</div>\n"
 "\n"

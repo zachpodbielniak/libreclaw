@@ -27,6 +27,7 @@ struct _LcDashboard {
     LcConfig         *config;           /* borrowed */
     gchar            *workspace;        /* owned */
     gchar            *active_session_key; /* owned */
+    gchar            *visualizer_path;  /* owned, directory containing visualizer/ */
     gint64            start_time;
     gboolean          running;
 };
@@ -1502,6 +1503,158 @@ handle_api_commands_run(
 }
 
 /* ------------------------------------------------------------------ */
+/* Visualizer route handlers                                           */
+/* ------------------------------------------------------------------ */
+
+/*
+ * Serve a file from the filesystem. Sets appropriate Content-Type
+ * based on file extension. Returns 404 if file cannot be read.
+ */
+static void
+serve_static_file(SoupServerMessage *msg,
+                  const gchar       *file_path,
+                  const gchar       *content_type)
+{
+    g_autofree gchar *contents = NULL;
+    gsize             length   = 0;
+    GError           *error    = NULL;
+
+    if (!g_file_get_contents(file_path, &contents, &length, &error)) {
+        static const gchar err_body[] = "Not found";
+        soup_server_message_set_status(msg, 404, NULL);
+        soup_server_message_set_response(msg,
+            "text/plain",
+            SOUP_MEMORY_STATIC,
+            err_body, sizeof(err_body) - 1);
+        g_clear_error(&error);
+        return;
+    }
+
+    soup_server_message_set_status(msg, 200, NULL);
+    soup_server_message_set_response(msg,
+        content_type,
+        SOUP_MEMORY_COPY,
+        contents, length);
+}
+
+/*
+ * Map a URL path suffix (e.g. "three.module.js") to a MIME type.
+ * Returns "application/octet-stream" for unknown extensions.
+ */
+static const gchar *
+mime_for_path(const gchar *path)
+{
+    if (g_str_has_suffix(path, ".html"))
+        return "text/html; charset=utf-8";
+    if (g_str_has_suffix(path, ".js"))
+        return "application/javascript";
+    if (g_str_has_suffix(path, ".css"))
+        return "text/css";
+    if (g_str_has_suffix(path, ".json"))
+        return "application/json";
+    if (g_str_has_suffix(path, ".png"))
+        return "image/png";
+    if (g_str_has_suffix(path, ".svg"))
+        return "image/svg+xml";
+    return "application/octet-stream";
+}
+
+/*
+ * handle_visualizer — serves GET /visualizer (→ index.html) or any
+ * static file under /visualizer/ including js/ and js/modules/.
+ * Path traversal (.. segments) and null bytes are rejected with 400.
+ */
+static void
+handle_visualizer(
+    SoupServer        *server,
+    SoupServerMessage *msg,
+    const char        *path,
+    GHashTable        *query,
+    gpointer           user_data
+){
+    LcDashboard     *self = LC_DASHBOARD(user_data);
+    g_autofree gchar *file_path = NULL;
+    const gchar      *content_type;
+    const gchar      *method;
+
+    (void)server;
+    (void)query;
+
+    method = soup_server_message_get_method(msg);
+    if (g_strcmp0(method, "GET") != 0) {
+        soup_server_message_set_status(msg, 405, NULL);
+        return;
+    }
+
+    if (self->visualizer_path == NULL) {
+        soup_server_message_set_status(msg, 503, NULL);
+        soup_server_message_set_response(msg,
+            "text/plain", SOUP_MEMORY_STATIC,
+            "Visualizer path not configured", 30);
+        return;
+    }
+
+    /*
+     * Map URL paths:
+     *   /visualizer          → <visualizer_path>/index.html
+     *   /visualizer/         → <visualizer_path>/index.html
+     *   /visualizer/<rel>    → <visualizer_path>/<rel>
+     *
+     * Reject any path containing ".." to block directory traversal.
+     * Also verify the resolved path stays within the visualizer root.
+     */
+    if (strstr(path, "..") != NULL) {
+        soup_server_message_set_status(msg, 400, NULL);
+        return;
+    }
+
+    if (g_strcmp0(path, "/visualizer") == 0 ||
+        g_strcmp0(path, "/visualizer/") == 0)
+    {
+        file_path = g_build_filename(self->visualizer_path,
+                                     "index.html", NULL);
+        content_type = "text/html; charset=utf-8";
+    } else if (g_str_has_prefix(path, "/visualizer/")) {
+        const gchar *rel = path + strlen("/visualizer/");
+        if (rel[0] == '\0') {
+            file_path = g_build_filename(self->visualizer_path,
+                                         "index.html", NULL);
+            content_type = "text/html; charset=utf-8";
+        } else {
+            file_path = g_build_filename(self->visualizer_path, rel, NULL);
+            content_type = mime_for_path(rel);
+        }
+    } else {
+        soup_server_message_set_status(msg, 404, NULL);
+        return;
+    }
+
+    /* Belt-and-suspenders: ensure the resolved path is still under the
+     * visualizer root, even after symlink/normalisation resolution. */
+    {
+        gchar *real_root = realpath(self->visualizer_path, NULL);
+        gchar *real_file = realpath(file_path, NULL);
+
+        if (real_root != NULL && real_file != NULL) {
+            gsize root_len = strlen(real_root);
+            if (strncmp(real_file, real_root, root_len) != 0 ||
+                (real_file[root_len] != '/' &&
+                 real_file[root_len] != '\0'))
+            {
+                free(real_root);
+                free(real_file);
+                soup_server_message_set_status(msg, 400, NULL);
+                return;
+            }
+        }
+        free(real_root);
+        free(real_file);
+    }
+
+    serve_static_file(msg, file_path, content_type);
+}
+
+/* ------------------------------------------------------------------ */
 /* GObject lifecycle                                                   */
 /* ------------------------------------------------------------------ */
 
@@ -1523,6 +1676,7 @@ lc_dashboard_finalize(GObject *object)
 
     g_free(self->workspace);
     g_free(self->active_session_key);
+    g_free(self->visualizer_path);
 
     G_OBJECT_CLASS(lc_dashboard_parent_class)->finalize(object);
 }
@@ -1545,6 +1699,7 @@ lc_dashboard_init(LcDashboard *self)
     self->config              = NULL;
     self->workspace           = NULL;
     self->active_session_key  = NULL;
+    self->visualizer_path     = NULL;
     self->start_time          = g_get_real_time() / G_USEC_PER_SEC;
     self->running             = FALSE;
 }
@@ -1577,7 +1732,47 @@ lc_dashboard_new(gpointer     database,
     self->active_session_key = g_strdup(
         "dashboard:local:dashboard-user");
 
+    /*
+     * Resolve visualizer path.  Priority order:
+     *   1. dashboard.visualizer_path in config.yaml
+     *   2. visualizer/ directory relative to the running binary
+     *   3. visualizer/ relative to current working directory
+     */
+    {
+        const gchar *cfg_path = NULL;
+
+        if (self->config != NULL)
+            cfg_path = lc_config_get_dashboard_visualizer_path(self->config);
+
+        if (cfg_path != NULL && cfg_path[0] != '\0') {
+            self->visualizer_path = g_strdup(cfg_path);
+        } else {
+            g_autofree gchar *exe_path = NULL;
+            g_autofree gchar *exe_dir  = NULL;
+            g_autofree gchar *candidate = NULL;
+
+            exe_path = g_file_read_link("/proc/self/exe", NULL);
+            if (exe_path != NULL)
+                exe_dir = g_path_get_dirname(exe_path);
+            else
+                exe_dir = g_get_current_dir();
+
+            candidate = g_build_filename(exe_dir, "visualizer", NULL);
+            self->visualizer_path = g_steal_pointer(&candidate);
+        }
+    }
+
     return self;
+}
+
+void
+lc_dashboard_set_visualizer_path(LcDashboard *self,
+                                  const gchar *path)
+{
+    g_return_if_fail(LC_IS_DASHBOARD(self));
+
+    g_free(self->visualizer_path);
+    self->visualizer_path = g_strdup(path);
 }
 
 gboolean
@@ -1621,6 +1816,10 @@ lc_dashboard_start(LcDashboard *self,
                             handle_api_commands, self, NULL);
     soup_server_add_handler(self->server, "/api/commands/run",
                             handle_api_commands_run, self, NULL);
+
+    /* Visualizer route — serves visualizer/index.html and vendor files */
+    soup_server_add_handler(self->server, "/visualizer",
+                            handle_visualizer, self, NULL);
 
     {
         g_autoptr(GSocketAddress) addr = NULL;
@@ -1667,4 +1866,27 @@ lc_dashboard_is_running(LcDashboard *self)
 {
     g_return_val_if_fail(LC_IS_DASHBOARD(self), FALSE);
     return self->running;
+}
+
+guint
+lc_dashboard_get_port(LcDashboard *self)
+{
+    GSList *uris;
+    guint   port = 0;
+
+    g_return_val_if_fail(LC_IS_DASHBOARD(self), 0);
+
+    if (self->server == NULL)
+        return 0;
+
+    uris = soup_server_get_uris(self->server);
+    if (uris != NULL) {
+        GUri *uri = (GUri *)uris->data;
+        gint raw_port = g_uri_get_port(uri);
+        if (raw_port > 0)
+            port = (guint)raw_port;
+        g_slist_free_full(uris, (GDestroyNotify)g_uri_unref);
+    }
+
+    return port;
 }

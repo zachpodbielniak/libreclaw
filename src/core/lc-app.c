@@ -4173,6 +4173,35 @@ dispatch_to_ai_session(
 		}
 	}
 
+	/* SSE: broadcast session dispatch event */
+	if (self->api_server != NULL) {
+		JsonBuilder  *b;
+		JsonNode     *root;
+		g_autofree gchar *evt = NULL;
+
+		b = json_builder_new();
+		json_builder_begin_object(b);
+		json_builder_set_member_name(b, "session");
+		json_builder_add_string_value(b, session_key);
+		json_builder_set_member_name(b, "sender");
+		json_builder_add_string_value(b,
+		    lc_inbound_message_get_sender_id(final_msg));
+		json_builder_set_member_name(b, "room");
+		json_builder_add_string_value(b,
+		    lc_inbound_message_get_room_id(final_msg));
+		json_builder_set_member_name(b, "channel");
+		json_builder_add_string_value(b,
+		    lc_inbound_message_get_channel_id(final_msg));
+		json_builder_end_object(b);
+		root = json_builder_get_root(b);
+		evt  = json_to_string(root, FALSE);
+		json_node_free(root);
+		g_object_unref(b);
+
+		lc_api_server_broadcast_event(self->api_server,
+		                               "session_dispatch", evt);
+	}
+
 	/* Show typing indicator while the AI processes the message */
 	start_typing_indicator(channel, data);
 
@@ -4193,6 +4222,52 @@ dispatch_to_ai_session(
 	}
 
 	lc_inbound_message_free(final_msg);
+}
+
+/*
+ * broadcast_guardian_verdict:
+ *
+ * Emit a guardian_verdict SSE event using JsonBuilder so that
+ * sender/room/reason are properly escaped and cannot inject JSON.
+ *
+ * @verdict_str: "block", "warn", or "allow"
+ * @msg:         the inbound message being evaluated
+ * @reason:      (nullable) human-readable reason string
+ */
+static void
+broadcast_guardian_verdict(LcApp             *app,
+                            const gchar       *verdict_str,
+                            LcInboundMessage  *msg,
+                            const gchar       *reason)
+{
+	JsonBuilder  *b;
+	JsonNode     *root;
+	g_autofree gchar *evt = NULL;
+
+	if (app->api_server == NULL)
+		return;
+
+	b = json_builder_new();
+	json_builder_begin_object(b);
+	json_builder_set_member_name(b, "verdict");
+	json_builder_add_string_value(b, verdict_str);
+	json_builder_set_member_name(b, "sender");
+	json_builder_add_string_value(b,
+	    lc_inbound_message_get_sender_id(msg));
+	json_builder_set_member_name(b, "room");
+	json_builder_add_string_value(b,
+	    lc_inbound_message_get_room_id(msg));
+	if (reason != NULL) {
+		json_builder_set_member_name(b, "reason");
+		json_builder_add_string_value(b, reason);
+	}
+	json_builder_end_object(b);
+	root = json_builder_get_root(b);
+	evt  = json_to_string(root, FALSE);
+	json_node_free(root);
+	g_object_unref(b);
+
+	lc_api_server_broadcast_event(app->api_server, "guardian_verdict", evt);
 }
 
 /*
@@ -4257,6 +4332,10 @@ on_guardian_evaluate_done(
 		          lc_inbound_message_get_room_id(ctx->filtered_msg),
 		          reason);
 
+		/* SSE: broadcast guardian block verdict */
+		broadcast_guardian_verdict(app, "block",
+		                           ctx->filtered_msg, reason);
+
 		/* Send the block reason back to the channel */
 		block_reply = lc_outbound_message_new(
 		    lc_inbound_message_get_channel_id(ctx->filtered_msg),
@@ -4291,6 +4370,10 @@ on_guardian_evaluate_done(
 		g_warning("Guardian WARN for message from '%s' — injecting context",
 		          lc_inbound_message_get_sender_id(ctx->filtered_msg));
 
+		/* SSE: broadcast guardian warn verdict */
+		broadcast_guardian_verdict(app, "warn",
+		                           ctx->filtered_msg, NULL);
+
 		dispatch_to_ai_session(app, ctx->channel, ctx->filtered_msg,
 		                       ctx->session, ctx->session_key,
 		                       ctx->tts_override, ctx->voice_override,
@@ -4300,6 +4383,10 @@ on_guardian_evaluate_done(
 
 	case LC_GUARDIAN_VERDICT_ALLOW:
 	default:
+		/* SSE: broadcast guardian allow verdict */
+		broadcast_guardian_verdict(app, "allow",
+		                           ctx->filtered_msg, NULL);
+
 		dispatch_to_ai_session(app, ctx->channel, ctx->filtered_msg,
 		                       ctx->session, ctx->session_key,
 		                       ctx->tts_override, ctx->voice_override,
@@ -6554,6 +6641,32 @@ on_process_message_finish(
 
     if (outbound == NULL) {
         /* Tool-only response -- no text to send, not an error */
+
+        /* SSE: broadcast tool_call event (response was tool-use only) */
+        if (app->api_server != NULL) {
+            JsonBuilder  *b;
+            JsonNode     *root;
+            g_autofree gchar *evt = NULL;
+
+            b = json_builder_new();
+            json_builder_begin_object(b);
+            json_builder_set_member_name(b, "channel");
+            json_builder_add_string_value(b, data->channel_id);
+            json_builder_set_member_name(b, "room");
+            json_builder_add_string_value(b,
+                data->room_id ? data->room_id : "");
+            json_builder_set_member_name(b, "type");
+            json_builder_add_string_value(b, "tool_only");
+            json_builder_end_object(b);
+            root = json_builder_get_root(b);
+            evt  = json_to_string(root, FALSE);
+            json_node_free(root);
+            g_object_unref(b);
+
+            lc_api_server_broadcast_event(app->api_server,
+                                           "tool_call", evt);
+        }
+
         goto out;
     }
 
@@ -6797,6 +6910,37 @@ on_process_message_finish(
     g_info("Sending response to channel '%s' (%zu bytes)",
            data->channel_id,
            strlen(lc_outbound_message_get_body(outbound)));
+
+    /* SSE: broadcast session response event */
+    if (app->api_server != NULL) {
+        JsonBuilder  *b;
+        JsonNode     *root;
+        g_autofree gchar *evt = NULL;
+        gint input_tokens  = lc_session_get_last_input_tokens(session);
+        gint output_tokens = lc_session_get_last_output_tokens(session);
+
+        b = json_builder_new();
+        json_builder_begin_object(b);
+        json_builder_set_member_name(b, "channel");
+        json_builder_add_string_value(b, data->channel_id);
+        json_builder_set_member_name(b, "room");
+        json_builder_add_string_value(b,
+            data->room_id ? data->room_id : "");
+        json_builder_set_member_name(b, "bytes");
+        json_builder_add_int_value(b,
+            (gint64)strlen(lc_outbound_message_get_body(outbound)));
+        json_builder_set_member_name(b, "tokens_used");
+        json_builder_add_int_value(b,
+            (gint64)(input_tokens + output_tokens));
+        json_builder_end_object(b);
+        root = json_builder_get_root(b);
+        evt  = json_to_string(root, FALSE);
+        json_node_free(root);
+        g_object_unref(b);
+
+        lc_api_server_broadcast_event(app->api_server,
+                                       "session_response", evt);
+    }
 
     lc_channel_send_message_async(channel, outbound, NULL, NULL, NULL);
 

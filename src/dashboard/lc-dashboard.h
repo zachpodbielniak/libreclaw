@@ -80,4 +80,31 @@ lc_dashboard_stop(LcDashboard *self);
 gboolean
 lc_dashboard_is_running(LcDashboard *self);
 
+/**
+ * lc_dashboard_set_visualizer_path:
+ * @self: an #LcDashboard
+ * @path: filesystem path to the directory containing visualizer/index.html
+ *
+ * Overrides the default visualizer path (which is derived from the binary
+ * location). Call this before lc_dashboard_start() if the visualizer files
+ * are installed in a non-default location (e.g. /usr/share/libreclaw/).
+ */
+void
+lc_dashboard_set_visualizer_path(LcDashboard *self,
+                                  const gchar *path);
+
+/**
+ * lc_dashboard_get_port:
+ * @self: an #LcDashboard
+ *
+ * Returns the port number the dashboard HTTP server is listening on.
+ * Returns 0 if the server is not running or the port cannot be determined.
+ * When the server was started with port 0 (OS-assigned), this returns the
+ * actual port assigned by the kernel.
+ *
+ * Returns: the listening port, or 0 on error
+ */
+guint
+lc_dashboard_get_port(LcDashboard *self);
+
 G_END_DECLS
