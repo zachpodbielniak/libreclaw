@@ -231,6 +231,19 @@ lc_config_get_ai_model(LcConfig *self);
 GStrv
 lc_config_get_ai_models(LcConfig *self);
 
+/**
+ * lc_config_get_ai_default_effort:
+ * @self: an #LcConfig
+ *
+ * Returns the global default reasoning effort level from the
+ * "ai.default_effort" key, or %NULL if not configured.
+ * Valid values: "low", "medium", "high", "max".
+ *
+ * Returns: (transfer none) (nullable): the effort level string
+ */
+const gchar *
+lc_config_get_ai_default_effort(LcConfig *self);
+
 /* ---- Search section ---- */
 
 /**

@@ -198,6 +198,27 @@ void          lc_session_set_model(LcSession   *self,
                                    const gchar *model);
 
 /**
+ * lc_session_get_effort_level:
+ * @self: an #LcSession
+ *
+ * Returns the current reasoning effort level.
+ *
+ * Returns: (transfer none) (nullable): the effort level string
+ */
+const gchar * lc_session_get_effort_level(LcSession *self);
+
+/**
+ * lc_session_set_effort_level:
+ * @self: an #LcSession
+ * @effort_level: (nullable): effort level (low/medium/high/max),
+ *   or %NULL to use the provider default
+ *
+ * Sets the reasoning effort level. Updates the underlying AI client.
+ */
+void          lc_session_set_effort_level(LcSession   *self,
+                                          const gchar *effort_level);
+
+/**
  * lc_session_set_model_chain:
  * @self: an #LcSession
  * @models: (nullable): a %NULL-terminated array of model identifiers,

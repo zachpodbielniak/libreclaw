@@ -154,6 +154,7 @@ agent:
 ai:
   # provider: "claude-code"           # "claude-code" (default) or "opencode"
   model: "opus"
+  default_effort: "medium"            # reasoning effort: low, medium, high, max
 
 # ──────────────────────────────────────────────────────────
 # Web Search
@@ -177,6 +178,7 @@ channels:
       - room_id: "!<id>:matrix.example.com"
         model: "sonnet"               # optional: override global model for this room
         # routing_profile: "eco"      # optional: override routing profile for this room
+        # effort_level: "high"        # optional: override effort level for this room
       - room_id: "!<id>:matrix.example.com"
     require_mention: true
     reply_context_limit: 500         # max chars of original message to include in reply context (0 = unlimited)

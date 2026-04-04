@@ -41,6 +41,7 @@ lc_room_config_new(
     const gchar *room_id,
     const gchar *model,
     const gchar *routing_profile,
+    const gchar *effort_level,
     const LcAudioConfig *audio_override,
     gboolean     progress_enabled,
     guint        progress_interval
@@ -89,6 +90,18 @@ lc_room_config_get_room_id(const LcRoomConfig *rc);
  */
 const gchar *
 lc_room_config_get_model(const LcRoomConfig *rc);
+
+/**
+ * lc_room_config_get_effort_level:
+ * @rc: an #LcRoomConfig
+ *
+ * Returns the per-room effort level override, or %NULL if the room
+ * should use the global default effort level.
+ *
+ * Returns: (transfer none) (nullable): the effort level string
+ */
+const gchar *
+lc_room_config_get_effort_level(const LcRoomConfig *rc);
 
 /**
  * lc_room_config_get_routing_profile:

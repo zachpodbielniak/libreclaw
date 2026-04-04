@@ -16,7 +16,7 @@ test_room_config_new(void)
 {
     LcRoomConfig *rc;
 
-    rc = lc_room_config_new("!room1:example.com", "sonnet", NULL, NULL, TRUE, 300);
+    rc = lc_room_config_new("!room1:example.com", "sonnet", NULL, NULL, NULL, TRUE, 300);
     g_assert_nonnull(rc);
 
     g_assert_cmpstr(lc_room_config_get_room_id(rc), ==,
@@ -37,7 +37,7 @@ test_room_config_null_model(void)
 {
     LcRoomConfig *rc;
 
-    rc = lc_room_config_new("!room2:example.com", NULL, NULL, NULL, TRUE, 300);
+    rc = lc_room_config_new("!room2:example.com", NULL, NULL, NULL, NULL, TRUE, 300);
     g_assert_nonnull(rc);
 
     g_assert_cmpstr(lc_room_config_get_room_id(rc), ==,
@@ -59,7 +59,7 @@ test_room_config_copy(void)
     LcRoomConfig *orig;
     LcRoomConfig *copy;
 
-    orig = lc_room_config_new("!room3:example.com", "haiku", "eco", NULL, TRUE, 300);
+    orig = lc_room_config_new("!room3:example.com", "haiku", "eco", NULL, NULL, TRUE, 300);
     copy = lc_room_config_copy(orig);
 
     g_assert_nonnull(copy);
@@ -89,7 +89,7 @@ test_room_config_copy_null_model(void)
     LcRoomConfig *orig;
     LcRoomConfig *copy;
 
-    orig = lc_room_config_new("!room4:example.com", NULL, NULL, NULL, TRUE, 300);
+    orig = lc_room_config_new("!room4:example.com", NULL, NULL, NULL, NULL, TRUE, 300);
     copy = lc_room_config_copy(orig);
 
     g_assert_nonnull(copy);
@@ -121,7 +121,7 @@ test_room_config_audio_override_null(void)
 {
     LcRoomConfig *rc;
 
-    rc = lc_room_config_new("!room5:example.com", "sonnet", NULL, NULL, TRUE, 300);
+    rc = lc_room_config_new("!room5:example.com", "sonnet", NULL, NULL, NULL, TRUE, 300);
     g_assert_nonnull(rc);
     g_assert_null(lc_room_config_get_audio_override(rc));
 
@@ -144,7 +144,7 @@ test_room_config_audio_override_set(void)
     audio = lc_audio_config_new(1, "whisper", 0, NULL, NULL, NULL, NULL);
     g_assert_nonnull(audio);
 
-    rc = lc_room_config_new("!room6:example.com", NULL, NULL, audio, TRUE, 300);
+    rc = lc_room_config_new("!room6:example.com", NULL, NULL, NULL, audio, TRUE, 300);
     lc_audio_config_free(audio);
 
     g_assert_nonnull(rc);
@@ -173,7 +173,7 @@ test_room_config_audio_override_copy(void)
 
     audio = lc_audio_config_new(LC_AUDIO_CONFIG_INHERIT, "whisper-cpp",
                                  1, "elevenlabs", "rachel", NULL, NULL);
-    orig = lc_room_config_new("!room7:example.com", "haiku", NULL, audio, TRUE, 300);
+    orig = lc_room_config_new("!room7:example.com", "haiku", NULL, NULL, audio, TRUE, 300);
     lc_audio_config_free(audio);
 
     copy = lc_room_config_copy(orig);
@@ -203,7 +203,7 @@ test_room_config_copy_null_audio(void)
     LcRoomConfig *orig;
     LcRoomConfig *copy;
 
-    orig = lc_room_config_new("!room8:example.com", "sonnet", NULL, NULL, TRUE, 300);
+    orig = lc_room_config_new("!room8:example.com", "sonnet", NULL, NULL, NULL, TRUE, 300);
     copy = lc_room_config_copy(orig);
 
     g_assert_null(lc_room_config_get_audio_override(copy));
@@ -223,7 +223,7 @@ test_room_config_progress_defaults(void)
     LcRoomConfig *rc;
 
     rc = lc_room_config_new("!room9:example.com", NULL, NULL, NULL,
-                            TRUE, 300);
+                            NULL, TRUE, 300);
     g_assert_nonnull(rc);
     g_assert_true(lc_room_config_get_progress_enabled(rc));
     g_assert_cmpuint(lc_room_config_get_progress_interval(rc), ==, 300);
@@ -242,7 +242,7 @@ test_room_config_progress_disabled(void)
     LcRoomConfig *rc;
 
     rc = lc_room_config_new("!room10:example.com", NULL, NULL, NULL,
-                            FALSE, 600);
+                            NULL, FALSE, 600);
     g_assert_nonnull(rc);
     g_assert_false(lc_room_config_get_progress_enabled(rc));
     g_assert_cmpuint(lc_room_config_get_progress_interval(rc), ==, 600);
@@ -262,7 +262,7 @@ test_room_config_progress_copy(void)
     LcRoomConfig *copy;
 
     orig = lc_room_config_new("!room11:example.com", NULL, NULL, NULL,
-                              FALSE, 120);
+                              NULL, FALSE, 120);
     copy = lc_room_config_copy(orig);
 
     g_assert_nonnull(copy);
@@ -284,7 +284,7 @@ test_room_config_progress_zero_interval(void)
     LcRoomConfig *rc;
 
     rc = lc_room_config_new("!room12:example.com", NULL, NULL, NULL,
-                            TRUE, 0);
+                            NULL, TRUE, 0);
     g_assert_nonnull(rc);
     g_assert_cmpuint(lc_room_config_get_progress_interval(rc), ==, 300);
 

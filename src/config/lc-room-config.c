@@ -19,6 +19,7 @@ struct _LcRoomConfig {
     gchar         *room_id;
     gchar         *model;             /* nullable: per-room model override     */
     gchar         *routing_profile;   /* nullable: per-room routing profile    */
+    gchar         *effort_level;      /* nullable: per-room effort override    */
     LcAudioConfig *audio_override;    /* nullable: per-room audio override     */
     gboolean       progress_enabled;  /* send "still working" messages         */
     guint          progress_interval; /* seconds between progress messages     */
@@ -43,6 +44,7 @@ lc_room_config_new(
     const gchar *room_id,
     const gchar *model,
     const gchar *routing_profile,
+    const gchar *effort_level,
     const LcAudioConfig *audio_override,
     gboolean     progress_enabled,
     guint        progress_interval
@@ -55,6 +57,7 @@ lc_room_config_new(
     rc->room_id           = g_strdup(room_id);
     rc->model             = g_strdup(model);
     rc->routing_profile   = g_strdup(routing_profile);
+    rc->effort_level      = g_strdup(effort_level);
     rc->audio_override    = audio_override != NULL
                               ? lc_audio_config_copy(audio_override) : NULL;
     rc->progress_enabled  = progress_enabled;
@@ -76,8 +79,8 @@ lc_room_config_copy(const LcRoomConfig *rc)
 {
     g_return_val_if_fail(rc != NULL, NULL);
     return lc_room_config_new(rc->room_id, rc->model, rc->routing_profile,
-                              rc->audio_override, rc->progress_enabled,
-                              rc->progress_interval);
+                              rc->effort_level, rc->audio_override,
+                              rc->progress_enabled, rc->progress_interval);
 }
 
 /**
@@ -95,6 +98,7 @@ lc_room_config_free(LcRoomConfig *rc)
     g_free(rc->room_id);
     g_free(rc->model);
     g_free(rc->routing_profile);
+    g_free(rc->effort_level);
     if (rc->audio_override != NULL)
         lc_audio_config_free(rc->audio_override);
     g_slice_free(LcRoomConfig, rc);
@@ -129,6 +133,13 @@ lc_room_config_get_model(const LcRoomConfig *rc)
 {
     g_return_val_if_fail(rc != NULL, NULL);
     return rc->model;
+}
+
+const gchar *
+lc_room_config_get_effort_level(const LcRoomConfig *rc)
+{
+    g_return_val_if_fail(rc != NULL, NULL);
+    return rc->effort_level;
 }
 
 const gchar *

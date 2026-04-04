@@ -764,6 +764,32 @@ lc_config_get_ai_model(LcConfig *self)
 }
 
 /**
+ * lc_config_get_ai_default_effort:
+ * @self: an #LcConfig
+ *
+ * Returns the global default reasoning effort level from the
+ * "ai.default_effort" key, or %NULL if not configured.
+ *
+ * Returns: (transfer none) (nullable): the effort level string
+ */
+const gchar *
+lc_config_get_ai_default_effort(LcConfig *self)
+{
+    YamlMapping *ai;
+
+    g_return_val_if_fail(LC_IS_CONFIG(self), NULL);
+
+    if (self->root == NULL)
+        return NULL;
+
+    ai = yaml_mapping_get_mapping_member(self->root, "ai");
+    if (ai == NULL)
+        return NULL;
+
+    return yaml_mapping_get_string_member(ai, "default_effort");
+}
+
+/**
  * lc_config_get_ai_models:
  * @self: an #LcConfig
  *
@@ -3181,6 +3207,8 @@ lc_config_get_matrix_room_configs(LcConfig *self)
                             lc_room_config_new(room_id, model,
                                 yaml_mapping_get_string_member(
                                     entry, "routing_profile"),
+                                yaml_mapping_get_string_member(
+                                    entry, "effort_level"),
                                 room_audio,
                                 progress_on,
                                 progress_sec));

@@ -90,6 +90,7 @@ struct _LcSession
     gchar               *channel;         /* channel name (e.g. "matrix") */
     gchar               *room;            /* room ID */
     gchar               *prompt_preview;  /* first ~50 chars of initial prompt */
+    gchar               *effort_level;    /* reasoning effort (low/medium/high/max) */
     gint64               created_at;      /* unix timestamp of session creation */
 
     /* Backpressure */
@@ -211,6 +212,7 @@ lc_session_finalize(GObject *object)
     g_free(self->channel);
     g_free(self->room);
     g_free(self->prompt_preview);
+    g_free(self->effort_level);
     lc_routing_config_free(self->routing_config);
     lc_route_decision_free(self->last_route);
     g_free(self->last_ai_model);
@@ -413,6 +415,44 @@ lc_session_set_model(
 }
 
 /**
+ * lc_session_get_effort_level:
+ * @self: an #LcSession
+ *
+ * Returns the current reasoning effort level for this session.
+ *
+ * Returns: (transfer none) (nullable): the effort level string
+ */
+const gchar *
+lc_session_get_effort_level(LcSession *self)
+{
+    g_return_val_if_fail(LC_IS_SESSION(self), NULL);
+    return self->effort_level;
+}
+
+/**
+ * lc_session_set_effort_level:
+ * @self: an #LcSession
+ * @effort_level: (nullable): effort level (low/medium/high/max),
+ *   or %NULL to use the provider default
+ *
+ * Sets the reasoning effort level for this session. Updates the
+ * underlying AI client.
+ */
+void
+lc_session_set_effort_level(
+    LcSession   *self,
+    const gchar *effort_level
+){
+    g_return_if_fail(LC_IS_SESSION(self));
+
+    g_free(self->effort_level);
+    self->effort_level = g_strdup(effort_level);
+
+    if (self->ai_client != NULL)
+        ai_cli_client_set_effort_level(self->ai_client, effort_level);
+}
+
+/**
  * lc_session_set_model_chain:
  * @self: an #LcSession
  * @models: (nullable): a %NULL-terminated model array, or %NULL
@@ -531,6 +571,10 @@ lc_session_swap_cli_client(
     self->ai_client = new_client;
     g_free(self->model);
     self->model = g_strdup(model);
+
+    /* Apply effort level if set */
+    if (self->effort_level != NULL)
+        ai_cli_client_set_effort_level(new_client, self->effort_level);
 
     /* Restore the session ID so subsequent calls resume the conversation */
     if (saved_session_id != NULL)

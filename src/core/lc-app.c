@@ -89,6 +89,7 @@ typedef struct {
     gchar            *prompt_override_model; /* owned */
     gchar            *tts_override;          /* owned */
     gchar            *voice_override;        /* owned */
+    gchar            *effort_override;       /* owned */
     gboolean          guardian_override;     /* $OVERRIDE(guardian=off) */
 } SttCtx;
 
@@ -3952,6 +3953,7 @@ stt_ctx_free(SttCtx *ctx)
     g_free(ctx->prompt_override_model);
     g_free(ctx->tts_override);
     g_free(ctx->voice_override);
+    g_free(ctx->effort_override);
     g_slice_free(SttCtx, ctx);
 }
 
@@ -4418,6 +4420,7 @@ process_msg_after_stt(SttCtx *ctx, gchar *transcript)
     g_autofree gchar   *prompt_override_model = g_steal_pointer(&ctx->prompt_override_model);
     g_autofree gchar   *tts_override = g_steal_pointer(&ctx->tts_override);
     g_autofree gchar   *voice_override = g_steal_pointer(&ctx->voice_override);
+    g_autofree gchar   *effort_override = g_steal_pointer(&ctx->effort_override);
     g_autofree gchar   *session_key = NULL;
     LcSession          *session;
 
@@ -4626,6 +4629,48 @@ process_msg_after_stt(SttCtx *ctx, gchar *transcript)
         }
     }
 
+    /* ---- Apply effort level ---- */
+    {
+        const gchar *effort;
+
+        effort = effort_override;
+
+        /* Fall back to per-room effort if no override */
+        if (effort == NULL) {
+            GPtrArray   *room_cfgs;
+            const gchar *msg_room_id;
+
+            msg_room_id = lc_inbound_message_get_room_id(filtered_msg);
+            room_cfgs   = lc_config_get_matrix_room_configs(self->config);
+
+            if (room_cfgs != NULL && msg_room_id != NULL) {
+                guint ri;
+
+                for (ri = 0; ri < room_cfgs->len; ri++) {
+                    LcRoomConfig *rc;
+
+                    rc = (LcRoomConfig *)g_ptr_array_index(room_cfgs, ri);
+                    if (g_strcmp0(lc_room_config_get_room_id(rc),
+                                  msg_room_id) == 0)
+                    {
+                        effort = lc_room_config_get_effort_level(rc);
+                        break;
+                    }
+                }
+            }
+        }
+
+        /* Fall back to global default effort */
+        if (effort == NULL)
+            effort = lc_config_get_ai_default_effort(self->config);
+
+        if (effort != NULL) {
+            lc_session_set_effort_level(session, effort);
+            g_debug("Effort level set to '%s'%s", effort,
+                    effort_override != NULL ? " ($OVERRIDE)" : "");
+        }
+    }
+
     /* ---- Guardian evaluation gate ---- */
     {
         const gchar *room_id;
@@ -4673,6 +4718,7 @@ process_msg_after_stt(SttCtx *ctx, gchar *transcript)
             ctx->prompt_override_model = NULL;
             ctx->tts_override = NULL;
             ctx->voice_override = NULL;
+            ctx->effort_override = NULL;
             stt_ctx_free(ctx);
             return;
         }
@@ -4690,6 +4736,7 @@ process_msg_after_stt(SttCtx *ctx, gchar *transcript)
     ctx->prompt_override_model = NULL;
     ctx->tts_override = NULL;
     ctx->voice_override = NULL;
+    ctx->effort_override = NULL;
     stt_ctx_free(ctx);
 }
 
@@ -4718,6 +4765,7 @@ process_msg_after_hooks(
     g_autofree gchar   *stt_override = NULL;
     g_autofree gchar   *tts_override = NULL;
     g_autofree gchar   *voice_override = NULL;
+    g_autofree gchar   *effort_override = NULL;
     const gchar        *channel_user_id = NULL;
 
     /* Get the bot's user_id for mention-stripping (Matrix only) */
@@ -6320,6 +6368,17 @@ process_msg_after_hooks(
                 }
             }
 
+            /* Effort level override ("effort" or "variant" alias) */
+            {
+                const gchar *ev;
+
+                ev = g_hash_table_lookup(overrides, "effort");
+                if (ev == NULL)
+                    ev = g_hash_table_lookup(overrides, "variant");
+                if (ev != NULL)
+                    effort_override = g_strdup(ev);
+            }
+
             /* Reconstruct body: preserve reply prefix (if any) + post-override text.
              * This ensures the AI still sees the reply context when $OVERRIDE is
              * used inside a Matrix reply. */
@@ -6419,6 +6478,7 @@ process_msg_after_hooks(
         stt_ctx->prompt_override_model = g_steal_pointer(&prompt_override_model);
         stt_ctx->tts_override         = g_steal_pointer(&tts_override);
         stt_ctx->voice_override       = g_steal_pointer(&voice_override);
+        stt_ctx->effort_override      = g_steal_pointer(&effort_override);
         stt_ctx->guardian_override    = guardian_override;
 
         if (need_stt) {
