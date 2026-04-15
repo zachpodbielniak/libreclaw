@@ -17,6 +17,9 @@
 
 G_BEGIN_DECLS
 
+/* Forward declaration — full type lives in <podomation.h>. */
+typedef struct _PodEngine PodEngine;
+
 #define LC_TYPE_APP (lc_app_get_type())
 
 G_DECLARE_FINAL_TYPE(LcApp, lc_app, LC, APP, GObject)
@@ -33,6 +36,58 @@ G_DECLARE_FINAL_TYPE(LcApp, lc_app, LC, APP, GObject)
  */
 LcApp *
 lc_app_new(const gchar *config_path);
+
+/**
+ * lc_app_new_embedded:
+ * @config_path: filesystem path to the YAML configuration file
+ * @main_context: (transfer none) (nullable): the #GMainContext to
+ *   attach event sources to, or %NULL for the default context
+ * @shared_pod_engine: (transfer none) (nullable): an externally-owned
+ *   #PodEngine to share, or %NULL to create one internally
+ *
+ * Creates an #LcApp in embedded mode for use inside a host process
+ * (for example, cmacs) that owns the main loop.  Unlike lc_app_run(),
+ * the embedded path does not block on g_main_loop_run() and does not
+ * install UNIX signal handlers — the host is responsible for both.
+ *
+ * Use lc_app_start_embedded() to bring components up, and
+ * lc_app_stop_embedded() to tear them down.
+ *
+ * Returns: (transfer full): a new #LcApp configured for embed mode
+ *
+ * Since: 0.18.0
+ */
+LcApp *
+lc_app_new_embedded(const gchar  *config_path,
+                    GMainContext *main_context,
+                    PodEngine    *shared_pod_engine);
+
+/**
+ * lc_app_start_embedded:
+ * @self: an #LcApp created via lc_app_new_embedded()
+ * @error: (out) (optional): return location for a #GError
+ *
+ * Runs the full component-bringup sequence (config, managers,
+ * channels, cron, plugins, podomation) and returns once setup is
+ * complete.  Does not enter a main loop.
+ *
+ * Returns: %TRUE on success, %FALSE on fatal setup failure
+ *
+ * Since: 0.18.0
+ */
+gboolean
+lc_app_start_embedded(LcApp *self, GError **error);
+
+/**
+ * lc_app_stop_embedded:
+ * @self: an #LcApp created via lc_app_new_embedded()
+ *
+ * Tears down components brought up by lc_app_start_embedded().
+ *
+ * Since: 0.18.0
+ */
+void
+lc_app_stop_embedded(LcApp *self);
 
 /**
  * lc_app_run:

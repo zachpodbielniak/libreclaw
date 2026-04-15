@@ -6,8 +6,8 @@
 # Project information
 PROJECT_NAME = libreclaw
 VERSION_MAJOR = 0
-VERSION_MINOR = 17
-VERSION_MICRO = 20
+VERSION_MINOR = 18
+VERSION_MICRO = 0
 VERSION = $(VERSION_MAJOR).$(VERSION_MINOR).$(VERSION_MICRO)
 
 # Installation paths
@@ -127,8 +127,9 @@ LIB_STATIC = $(OUTDIR)/$(LIB_NAME).a
 BIN_NAME = libreclaw
 BIN_TARGET = $(OUTDIR)/$(BIN_NAME)
 
-# GObject Introspection (opt-in: make GIR=1)
-GIR ?= 0
+# GObject Introspection (Since 0.18.0: on by default).  Set GIR=0
+# to disable in environments that lack gobject-introspection.
+GIR ?= 1
 GIR_NAMESPACE = Lc
 GIR_VERSION = 1.0
 GIR_FILE = $(OUTDIR)/$(GIR_NAMESPACE)-$(GIR_VERSION).gir

@@ -34,6 +34,7 @@
 #include "channel/lc-channel-manager.h"
 #include "channel/lc-matrix-channel.h"
 #include "channel/lc-local-channel.h"
+#include "channel/lc-cmacs-channel.h"
 #include "channel/lc-email-channel.h"
 #include "channel/lc-webhook-endpoint.h"
 #include "channel/lc-webhook-channel.h"
@@ -109,6 +110,8 @@
 #include "podomation/lc-pod-event-types.h"
 #include "podomation/lc-pod-module.h"
 #include "podomation/lc-podomation.h"
+
+#include "hatch/lc-hatch.h"
 
 #include "otel/lc-otel.h"
 

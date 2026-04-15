@@ -50,6 +50,7 @@ PUBLIC_HEADERS = \
 	$(SRCDIR)/channel/lc-channel-info.h \
 	$(SRCDIR)/channel/lc-matrix-channel.h \
 	$(SRCDIR)/channel/lc-local-channel.h \
+	$(SRCDIR)/channel/lc-cmacs-channel.h \
 	$(SRCDIR)/channel/lc-email-channel.h \
 	$(SRCDIR)/channel/lc-webhook-endpoint.h \
 	$(SRCDIR)/channel/lc-webhook-channel.h \
@@ -94,6 +95,7 @@ PUBLIC_HEADERS = \
 	$(SRCDIR)/podomation/lc-pod-event-types.h \
 	$(SRCDIR)/podomation/lc-pod-module.h \
 	$(SRCDIR)/podomation/lc-podomation.h \
+	$(SRCDIR)/hatch/lc-hatch.h \
 	$(SRCDIR)/otel/lc-otel.h
 
 # Library source files
@@ -110,6 +112,7 @@ LIB_SOURCES = \
 	$(SRCDIR)/channel/lc-channel-info.c \
 	$(SRCDIR)/channel/lc-matrix-channel.c \
 	$(SRCDIR)/channel/lc-local-channel.c \
+	$(SRCDIR)/channel/lc-cmacs-channel.c \
 	$(SRCDIR)/channel/lc-email-channel.c \
 	$(SRCDIR)/channel/lc-webhook-endpoint.c \
 	$(SRCDIR)/channel/lc-webhook-channel.c \
@@ -167,6 +170,7 @@ LIB_SOURCES = \
 	$(SRCDIR)/podomation/lc-pod-event-types.c \
 	$(SRCDIR)/podomation/lc-pod-module.c \
 	$(SRCDIR)/podomation/lc-podomation.c \
+	$(SRCDIR)/hatch/lc-hatch.c \
 	$(SRCDIR)/otel/lc-otel.c
 
 # Object files
@@ -277,7 +281,7 @@ client:        client-binary
 
 # Default target
 .PHONY: all
-all: $(OUTDIR)/lc-version.h shared static binary pod-modules $(PROJECT_NAME)-1.0.pc client
+all: $(OUTDIR)/lc-version.h shared static binary pod-modules $(PROJECT_NAME)-1.0.pc client gir
 
 # Generate lc-version.h from template
 $(OUTDIR)/lc-version.h: $(SRCDIR)/lc-version.h.in | $(OUTDIR)
@@ -360,7 +364,7 @@ test-verbose: $(TEST_BINARIES)
 
 # Installation
 .PHONY: install
-install: all
+install: all install-gir
 	@echo "Installing to $(PREFIX)..."
 	install -d $(DESTDIR)$(LIBDIR)
 	install -d $(DESTDIR)$(INCLUDEDIR)/$(PROJECT_NAME)-1.0
@@ -380,6 +384,7 @@ install: all
 	install -d $(DESTDIR)$(INCLUDEDIR)/$(PROJECT_NAME)-1.0/providers
 	install -d $(DESTDIR)$(INCLUDEDIR)/$(PROJECT_NAME)-1.0/plugin
 	install -d $(DESTDIR)$(INCLUDEDIR)/$(PROJECT_NAME)-1.0/podomation
+	install -d $(DESTDIR)$(INCLUDEDIR)/$(PROJECT_NAME)-1.0/hatch
 	install -d $(DESTDIR)$(PKGCONFIGDIR)
 	install -d $(DESTDIR)$(PREFIX)/bin
 	install -m 644 $(LIB_SHARED) $(DESTDIR)$(LIBDIR)/
@@ -408,6 +413,7 @@ install: all
 	install -m 644 $(SRCDIR)/providers/*.h $(DESTDIR)$(INCLUDEDIR)/$(PROJECT_NAME)-1.0/providers/
 	install -m 644 $(SRCDIR)/plugin/*.h $(DESTDIR)$(INCLUDEDIR)/$(PROJECT_NAME)-1.0/plugin/
 	install -m 644 $(SRCDIR)/podomation/*.h $(DESTDIR)$(INCLUDEDIR)/$(PROJECT_NAME)-1.0/podomation/
+	install -m 644 $(SRCDIR)/hatch/*.h $(DESTDIR)$(INCLUDEDIR)/$(PROJECT_NAME)-1.0/hatch/
 	install -m 644 $(PROJECT_NAME)-1.0.pc $(DESTDIR)$(PKGCONFIGDIR)/
 	@echo "Installation complete!"
 
@@ -439,7 +445,13 @@ uninstall:
 	rm -f $(DESTDIR)$(PREFIX)/bin/$(BIN_NAME)
 	@echo "Uninstallation complete!"
 
-# GObject Introspection (opt-in: make GIR=1)
+# GObject Introspection (Since 0.18.0: built by default)
+#
+# Set GIR=0 to disable (for environments lacking gobject-introspection
+# at build time, for example minimal containers).  Embedders like cmacs
+# rely on this being on by default so `(gi-require "Lc" "1.0")` works
+# without an explicit opt-in.
+GIR ?= 1
 ifeq ($(GIR),1)
 
 .PHONY: gir
@@ -456,7 +468,14 @@ $(GIR_FILE): $(LIB_SHARED) $(PUBLIC_HEADERS) | $(OUTDIR)
 		--include=GObject-2.0 \
 		--include=Gio-2.0 \
 		--pkg glib-2.0 --pkg gobject-2.0 --pkg gio-2.0 \
+		--pkg json-glib-1.0 --pkg libsoup-3.0 \
 		-I$(SRCDIR) -I$(OUTDIR) \
+		-I$(AI_GLIB_DIR)/src -I$(AI_GLIB_DIR)/build \
+		-I$(YAML_GLIB_DIR)/src \
+		-I$(PODOMATION_DIR)/src -I$(PODOMATION_OUTDIR) \
+		-I$(PODOMATION_DIR)/src/module \
+		-I$(PODOMATION_DIR)/src/interfaces \
+		-I$(PODOMATION_DIR)/src/core \
 		-DLC_COMPILATION \
 		--warn-all \
 		--output=$@ \
@@ -466,12 +485,22 @@ $(TYPELIB_FILE): $(GIR_FILE)
 	@echo "Generating typelib..."
 	$(GIR_COMPILER) --output=$@ $<
 
+# Install the .gir and .typelib into PREFIX so system consumers
+# (cmacs, python-gi, gjs) can find them via standard GI search paths.
+.PHONY: install-gir
+install-gir: gir
+	install -d $(DESTDIR)$(LIBDIR)/girepository-1.0
+	install -m 644 $(TYPELIB_FILE) \
+		$(DESTDIR)$(LIBDIR)/girepository-1.0/$(GIR_NAMESPACE)-$(GIR_VERSION).typelib
+	install -d $(DESTDIR)$(PREFIX)/share/gir-1.0
+	install -m 644 $(GIR_FILE) \
+		$(DESTDIR)$(PREFIX)/share/gir-1.0/$(GIR_NAMESPACE)-$(GIR_VERSION).gir
+
 else
 
-.PHONY: gir
-gir:
-	@echo "GIR support is opt-in. Run 'make GIR=1 gir' to generate .gir and .typelib files."
-	@echo "Requires gobject-introspection to be installed."
+.PHONY: gir install-gir
+gir install-gir:
+	@echo "GIR disabled (GIR=0). Re-build with GIR=1 to produce .gir/.typelib."
 
 endif
 

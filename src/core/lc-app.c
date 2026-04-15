@@ -240,6 +240,27 @@ struct _LcApp {
 
     guint             heartbeat_timer_id;
     gint64            start_time;
+
+    /* Embedded-mode state (Since 0.18.0).
+     *
+     * When lc_app_new_embedded() is used instead of lc_app_new(),
+     * these fields are populated and embedded_mode is TRUE.  In this
+     * mode lc_app_run() performs the full component setup but skips
+     * main-loop creation, signal handling, and the blocking
+     * g_main_loop_run().  The host process (e.g. cmacs) drives the
+     * main context and calls lc_app_stop_embedded() at shutdown.
+     *
+     * main_context is the context sources attach to, pushed as the
+     * thread-default during setup so any g_*_source_attach(src, NULL)
+     * call inside component constructors picks it up.  NULL means
+     * default context.
+     *
+     * shared_pod_engine is passed through to
+     * lc_podomation_new_with_engine() so libreclaw shares the host's
+     * engine instead of creating its own. */
+    gboolean          embedded_mode;
+    GMainContext     *main_context;       /* borrowed; caller owns */
+    PodEngine        *shared_pod_engine;  /* borrowed; caller owns */
 };
 
 G_DEFINE_FINAL_TYPE(LcApp, lc_app, G_TYPE_OBJECT)
@@ -1015,6 +1036,9 @@ lc_app_init(LcApp *self)
     self->session_cancellables   = g_hash_table_new_full(
                                        g_str_hash, g_str_equal,
                                        g_free, g_object_unref);
+    self->embedded_mode          = FALSE;
+    self->main_context           = NULL;
+    self->shared_pod_engine      = NULL;
 }
 
 /* ------------------------------------------------------------------ */
@@ -1041,6 +1065,146 @@ lc_app_new(const gchar *config_path)
     self->config_path = g_strdup(config_path);
 
     return self;
+}
+
+/**
+ * lc_app_new_embedded:
+ * @config_path: filesystem path to the YAML configuration file
+ * @main_context: (transfer none) (nullable): the #GMainContext to
+ *   attach event sources to, or %NULL for the default context
+ * @shared_pod_engine: (transfer none) (nullable): an externally-owned
+ *   #PodEngine to share instead of creating a new one, or %NULL to
+ *   behave like lc_app_new()
+ *
+ * Creates an #LcApp configured for embedded operation inside a host
+ * process that owns its own main loop and (optionally) its own
+ * podomation engine.  The app does not call g_main_loop_run() and
+ * does not install UNIX signal handlers; instead the caller drives
+ * @main_context and invokes lc_app_stop_embedded() at shutdown.
+ *
+ * When @shared_pod_engine is non-%NULL, libreclaw's LcPodomation
+ * will register its lc_event module on the shared engine via
+ * lc_podomation_new_with_engine() rather than creating a second
+ * engine.  This lets cmacs (or any host) consolidate all podomation
+ * activity on one engine.
+ *
+ * Use lc_app_start_embedded() to bring components up and
+ * lc_app_stop_embedded() to tear them down.  Do not call lc_app_run()
+ * on an instance created by this function.
+ *
+ * Returns: (transfer full): a new #LcApp configured for embed mode
+ *
+ * Since: 0.18.0
+ */
+LcApp *
+lc_app_new_embedded(const gchar   *config_path,
+                    GMainContext  *main_context,
+                    PodEngine     *shared_pod_engine)
+{
+    LcApp *self;
+
+    g_return_val_if_fail(config_path != NULL, NULL);
+
+    self = lc_app_new(config_path);
+    self->embedded_mode     = TRUE;
+    self->main_context      = main_context;     /* borrowed */
+    self->shared_pod_engine = shared_pod_engine; /* borrowed */
+
+    return self;
+}
+
+/**
+ * lc_app_start_embedded:
+ * @self: an #LcApp created via lc_app_new_embedded()
+ * @error: (out) (optional): return location for a #GError
+ *
+ * Drives the full component-bringup sequence performed by
+ * lc_app_run() — loading config, creating managers, registering
+ * channels, starting the cron scheduler — but returns as soon as
+ * setup completes, without entering a main loop.  The host's main
+ * loop is expected to drive event dispatch from this point on.
+ *
+ * Returns: %TRUE on success, %FALSE on fatal setup failure
+ *
+ * Since: 0.18.0
+ */
+gboolean
+lc_app_start_embedded(LcApp *self, GError **error)
+{
+    gint rc;
+    GMainContext *pushed = NULL;
+
+    g_return_val_if_fail(LC_IS_APP(self), FALSE);
+    g_return_val_if_fail(self->embedded_mode, FALSE);
+
+    /* P2 mitigation: push the caller's context as thread-default so
+     * that any g_*_source_attach(src, NULL) inside libreclaw
+     * component constructors picks it up instead of silently landing
+     * on the default context. */
+    if (self->main_context != NULL) {
+        pushed = self->main_context;
+        g_main_context_push_thread_default(pushed);
+    }
+
+    rc = lc_app_run(self);  /* returns after setup in embedded mode */
+
+    if (pushed != NULL)
+        g_main_context_pop_thread_default(pushed);
+
+    if (rc != 0) {
+        g_set_error(error, LC_ERROR, LC_ERROR_CONFIG_IO,
+                    "lc_app_start_embedded: component setup failed "
+                    "(lc_app_run returned %d)", rc);
+        return FALSE;
+    }
+    return TRUE;
+}
+
+/**
+ * lc_app_stop_embedded:
+ * @self: an #LcApp created via lc_app_new_embedded()
+ *
+ * Tears down components brought up by lc_app_start_embedded().
+ * Disconnects channels, stops the cron scheduler, deactivates
+ * plugins, and unrefs the podomation integration.  Does NOT unref
+ * the shared_pod_engine — the host owns that.
+ *
+ * Since: 0.18.0
+ */
+void
+lc_app_stop_embedded(LcApp *self)
+{
+    g_return_if_fail(LC_IS_APP(self));
+    g_return_if_fail(self->embedded_mode);
+
+    g_info("lc_app_stop_embedded: shutting down components");
+
+    /* Same cleanup sequence lc_app_quit() performs, minus the main
+     * loop quit (we never ran one). */
+    if (self->plugin_manager != NULL)
+        lc_plugin_manager_deactivate_all(self->plugin_manager);
+
+    if (self->heartbeat_timer_id != 0) {
+        g_source_remove(self->heartbeat_timer_id);
+        self->heartbeat_timer_id = 0;
+    }
+
+    if (self->cron_scheduler != NULL)
+        lc_cron_scheduler_stop(self->cron_scheduler);
+
+    if (self->dashboard != NULL)
+        lc_dashboard_stop(self->dashboard);
+
+    if (self->api_server != NULL)
+        lc_api_server_stop(self->api_server);
+
+    if (self->podomation != NULL) {
+        lc_podomation_stop(self->podomation);
+        g_clear_object(&self->podomation);
+    }
+
+    /* The shared_pod_engine is borrowed — do not unref. */
+    self->shared_pod_engine = NULL;
 }
 
 /* ------------------------------------------------------------------ */
@@ -2151,6 +2315,26 @@ lc_app_run(LcApp *self)
         g_info("Local channel registered");
     }
 
+    /* Cmacs (in-process, Emacs-native) channel.
+     *
+     * Unlike Local — which owns fd 0/1 — this channel is a pure
+     * in-process adapter the Emacs host drives via
+     * lc_cmacs_channel_inject_message() and a response callback.
+     * It supports multi-room conversations (one per project
+     * workspace) and is the recommended channel when libreclaw
+     * is embedded inside cmacs.  See lc-cmacs-channel.h for the
+     * contract. */
+    if (lc_config_get_channel_enabled(self->config, "cmacs")) {
+        LcCmacsChannel *cmacs;
+
+        cmacs = lc_cmacs_channel_new();
+        lc_channel_manager_register(self->channel_manager,
+                                    LC_CHANNEL(cmacs));
+        g_object_unref(cmacs);
+
+        g_info("Cmacs channel registered (in-process)");
+    }
+
     /* Email channel */
     if (lc_config_get_channel_enabled(self->config, "email")) {
         const gchar *imap_host;
@@ -2572,9 +2756,20 @@ lc_app_run(LcApp *self)
         }
     }
 
-    /* ---- 7d. Set up podomation integration ---- */
+    /* ---- 7d. Set up podomation integration ----
+     *
+     * In embedded mode with a shared_pod_engine, we reuse the host's
+     * engine via lc_podomation_new_with_engine().  Our lc_event module
+     * gets registered on it and our DSL gets parsed into it, but we
+     * don't create or start a second engine.  Otherwise we create our
+     * own internal engine as before. */
     {
-        self->podomation = lc_podomation_new(self->config);
+        if (self->embedded_mode && self->shared_pod_engine != NULL) {
+            self->podomation = lc_podomation_new_with_engine(
+                self->config, self->shared_pod_engine);
+        } else {
+            self->podomation = lc_podomation_new(self->config);
+        }
         lc_podomation_set_app(self->podomation, self);
 
         if (!lc_podomation_start(self->podomation, &error)) {
@@ -2724,17 +2919,29 @@ lc_app_run(LcApp *self)
                                          on_channels_connected,
                                          self);
 
-    /* ---- 11. Set up signal handlers and run main loop ---- */
-    g_unix_signal_add(SIGINT,  on_signal_quit, self);
-    g_unix_signal_add(SIGTERM, on_signal_quit, self);
-    g_unix_signal_add(SIGUSR1, on_signal_thread_dump, self);
+    /* ---- 11. Set up signal handlers and run main loop ----
+     *
+     * In embedded mode (Since 0.18.0) we do NOT install UNIX signal
+     * handlers — the host process (e.g. Emacs via cmacs) owns signal
+     * handling and would fight with us over SIGINT/SIGTERM.  We also
+     * skip main-loop creation and g_main_loop_run(), since the host
+     * already drives the GMainContext.  lc_app_start_embedded()
+     * returns 0 immediately after setup completes; the caller must
+     * invoke lc_app_stop_embedded() at shutdown. */
+    if (!self->embedded_mode) {
+        g_unix_signal_add(SIGINT,  on_signal_quit, self);
+        g_unix_signal_add(SIGTERM, on_signal_quit, self);
+        g_unix_signal_add(SIGUSR1, on_signal_thread_dump, self);
 
-    self->main_loop = g_main_loop_new(NULL, FALSE);
-    g_info("Entering main loop");
-    g_main_loop_run(self->main_loop);
-    g_info("Main loop exited");
+        self->main_loop = g_main_loop_new(self->main_context, FALSE);
+        g_info("Entering main loop");
+        g_main_loop_run(self->main_loop);
+        g_info("Main loop exited");
 
-    lc_otel_shutdown();
+        lc_otel_shutdown();
+    } else {
+        g_info("LcApp setup complete (embedded mode — no main loop)");
+    }
 
     return 0;
 }

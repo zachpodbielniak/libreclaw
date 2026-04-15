@@ -45,6 +45,9 @@
 
 G_BEGIN_DECLS
 
+/* Forward declaration — full type lives in <podomation.h>. */
+typedef struct _PodEngine PodEngine;
+
 #define LC_TYPE_PODOMATION (lc_podomation_get_type())
 
 G_DECLARE_FINAL_TYPE(LcPodomation, lc_podomation, LC, PODOMATION, GObject)
@@ -57,10 +60,43 @@ G_DECLARE_FINAL_TYPE(LcPodomation, lc_podomation, LC, PODOMATION, GObject)
  * the engine; call lc_podomation_set_app() then
  * lc_podomation_start() to begin event processing.
  *
+ * The returned instance owns its own #PodEngine, created at
+ * lc_podomation_start() time. If you want libreclaw to share an
+ * externally-owned engine (for example, when embedded inside a
+ * process that already hosts a podomation engine such as cmacs),
+ * use lc_podomation_new_with_engine() instead.
+ *
  * Returns: (transfer full): a new #LcPodomation
  */
 LcPodomation *
 lc_podomation_new(gpointer config);
+
+/**
+ * lc_podomation_new_with_engine:
+ * @config: the #LcConfig to read podomation settings from
+ * @external_engine: (transfer none) (nullable): a #PodEngine owned
+ *   by the caller, or %NULL to create one internally (equivalent to
+ *   lc_podomation_new())
+ *
+ * Like lc_podomation_new() but allows the caller to supply an
+ * externally-owned podomation engine. When @external_engine is
+ * non-%NULL, lc_podomation_start() will NOT call pod_engine_new(),
+ * pod_engine_start_embedded(), or touch the engine's global config /
+ * module search paths — the caller is assumed to have done all of
+ * that already. lc_podomation_stop() will NOT call pod_engine_stop()
+ * on the shared engine. The LcPodomation still takes a reference on
+ * the engine and releases it in finalize.
+ *
+ * This is the entry point used by host processes that already run a
+ * podomation engine (for example, Emacs via cmacs-libreclaw) and
+ * want to consolidate on one engine rather than run two.
+ *
+ * Returns: (transfer full): a new #LcPodomation
+ *
+ * Since: 0.18.0
+ */
+LcPodomation *
+lc_podomation_new_with_engine(gpointer config, PodEngine *external_engine);
 
 /**
  * lc_podomation_set_app:

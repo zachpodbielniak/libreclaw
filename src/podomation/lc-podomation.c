@@ -22,7 +22,9 @@ struct _LcPodomation {
 	GObject       parent_instance;
 
 	gpointer      app;           /* borrowed LcApp* — no ref */
-	PodEngine    *engine;        /* owned */
+	PodEngine    *engine;        /* owned ref; ownership flag below */
+	gboolean      engine_owned;  /* TRUE: we created engine and may stop/destroy it.
+	                              * FALSE: external caller owns it; we only ref/unref. */
 	LcPodModule  *module;        /* owned; registered with engine */
 	gboolean      running;
 
@@ -347,13 +349,14 @@ lc_podomation_finalize(GObject *object)
 static void
 lc_podomation_init(LcPodomation *self)
 {
-	self->app         = NULL;
-	self->engine      = NULL;
-	self->module      = NULL;
-	self->running     = FALSE;
-	self->config_yaml = NULL;
-	self->dsl_text    = NULL;
-	self->enabled     = FALSE;
+	self->app          = NULL;
+	self->engine       = NULL;
+	self->engine_owned = TRUE;
+	self->module       = NULL;
+	self->running      = FALSE;
+	self->config_yaml  = NULL;
+	self->dsl_text     = NULL;
+	self->enabled      = FALSE;
 }
 
 static void
@@ -383,6 +386,30 @@ lc_podomation_new(gpointer config)
 			lc_config_get_podomation_config_yaml(lc_config);
 		self->dsl_text = g_strdup(
 			lc_config_get_podomation_dsl(lc_config));
+	}
+
+	return self;
+}
+
+LcPodomation *
+lc_podomation_new_with_engine(gpointer config, PodEngine *external_engine)
+{
+	LcPodomation *self;
+
+	self = lc_podomation_new(config);
+
+	if (external_engine != NULL) {
+		/*
+		 * Take a ref on the caller's engine.  When external, we
+		 * will not create a new engine in _start(), will not touch
+		 * the engine's global config or module search paths, and
+		 * will not call pod_engine_stop() in _stop().  We still
+		 * register our lc_event module on the shared engine and
+		 * parse any DSL supplied via libreclaw's own config — those
+		 * are additive and safe to run alongside other host pods.
+		 */
+		self->engine       = g_object_ref(external_engine);
+		self->engine_owned = FALSE;
 	}
 
 	return self;
@@ -420,32 +447,54 @@ lc_podomation_start(LcPodomation *self, GError **error)
 		return FALSE;
 	}
 
-	/* Create engine */
-	self->engine = pod_engine_new();
-
 	/*
-	 * Force synchronous handler dispatch.  The default
-	 * handler_timeout_seconds (30) wraps every handler in a GTask
-	 * thread + nested g_main_loop_run, which re-enters the main
-	 * context inside a signal handler and breaks message delivery.
+	 * Engine setup.  If we own the engine, create it and apply
+	 * libreclaw's engine-wide config (handler timeout, embedded
+	 * YAML config, module search paths, .so module loading).  If
+	 * the engine is external, the host already owns all of that —
+	 * we skip all engine-global mutations and only register our
+	 * lc_event module and parse our DSL on top.
 	 */
-	pod_config_set_handler_timeout_seconds(
-		pod_engine_get_config(self->engine), 0);
+	if (self->engine == NULL) {
+		self->engine       = pod_engine_new();
+		self->engine_owned = TRUE;
 
-	/* Load embedded podomation config if present */
-	if (self->config_yaml != NULL && self->config_yaml[0] != '\0') {
-		PodConfig *cfg;
+		/*
+		 * Force synchronous handler dispatch.  The default
+		 * handler_timeout_seconds (30) wraps every handler in a
+		 * GTask thread + nested g_main_loop_run, which re-enters
+		 * the main context inside a signal handler and breaks
+		 * message delivery.
+		 */
+		pod_config_set_handler_timeout_seconds(
+			pod_engine_get_config(self->engine), 0);
 
-		cfg = pod_engine_get_config(self->engine);
-		if (!pod_config_load_from_string(cfg, self->config_yaml,
-		                                 error)) {
-			g_prefix_error(error, "Podomation config: ");
-			g_clear_object(&self->engine);
-			return FALSE;
+		/* Load embedded podomation config if present */
+		if (self->config_yaml != NULL && self->config_yaml[0] != '\0') {
+			PodConfig *cfg;
+
+			cfg = pod_engine_get_config(self->engine);
+			if (!pod_config_load_from_string(cfg, self->config_yaml,
+			                                 error)) {
+				g_prefix_error(error, "Podomation config: ");
+				g_clear_object(&self->engine);
+				return FALSE;
+			}
 		}
 	}
 
-	/* Create and register the lc_event module */
+	/* Create and register the lc_event module — always, regardless
+	 * of engine ownership.  This is OUR module for OUR signals.
+	 *
+	 * NOTE on shared-engine mode: podomation does not currently
+	 * expose pod_module_manager_unregister().  On engine stop we
+	 * deactivate our module (severs its signals); the registration
+	 * persists until the shared engine is itself destroyed, which
+	 * is acceptable for the cmacs host lifecycle (start-once,
+	 * stop-on-exit).  Repeated start-stop cycles of LcPodomation on
+	 * the same shared engine would fail to re-register.  If that
+	 * becomes needed, add lc_pod_module_reset() upstream rather
+	 * than growing podomation's manager API. */
 	self->module = lc_pod_module_new();
 	lc_pod_module_set_app(self->module, self->app);
 
@@ -454,18 +503,20 @@ lc_podomation_start(LcPodomation *self, GError **error)
 		g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_FAILED,
 		                    "Failed to register lc_event module");
 		g_clear_object(&self->module);
-		g_clear_object(&self->engine);
+		if (self->engine_owned)
+			g_clear_object(&self->engine);
 		return FALSE;
 	}
 
-	/*
-	 * Override module search paths to use the directory next to the
-	 * running binary (build/debug/modules/ or build/release/modules/)
-	 * instead of the system-wide /usr/lib64/podomation/modules/.
-	 * This prevents ABI mismatches between the locally-built
-	 * podomation core and system-installed module .so files.
-	 */
-	{
+	if (self->engine_owned) {
+		/*
+		 * Override module search paths to use the directory next
+		 * to the running binary (build/debug/modules/ or
+		 * build/release/modules/) instead of the system-wide
+		 * /usr/lib64/podomation/modules/.  This prevents ABI
+		 * mismatches between the locally-built podomation core
+		 * and system-installed module .so files.
+		 */
 		g_autofree gchar *exe = NULL;
 		g_autofree gchar *dir = NULL;
 
@@ -486,18 +537,29 @@ lc_podomation_start(LcPodomation *self, GError **error)
 				        mod_dir);
 			}
 		}
+
+		/* Load any additional modules from config */
+		if (!pod_engine_load_modules(self->engine, error)) {
+			g_prefix_error(error, "Podomation modules: ");
+			pod_module_deactivate(POD_MODULE(self->module));
+			g_clear_object(&self->module);
+			g_clear_object(&self->engine);
+			return FALSE;
+		}
 	}
 
-	/* Load any additional modules from config */
-	if (!pod_engine_load_modules(self->engine, error)) {
-		g_prefix_error(error, "Podomation modules: ");
-		g_clear_object(&self->module);
-		g_clear_object(&self->engine);
-		return FALSE;
-	}
-
-	/* Parse DSL from config pods: key (podomation.config.pods) */
-	{
+	/*
+	 * DSL parsing.  When we own the engine, parse DSL from its config's
+	 * pods: key (populated by our own pod_config_load_from_string above).
+	 * When external, we can't assume the engine's config is ours, so we
+	 * only parse our own embedded YAML's DSL here — skipped on the
+	 * config-pods path (which belongs to whoever loaded the config).
+	 *
+	 * Parsing libreclaw's additional inline DSL from podomation.dsl is
+	 * always safe — it's our DSL and declares our own pods.  Running it
+	 * into a shared engine adds lc_event-based pods alongside the host's.
+	 */
+	if (self->engine_owned) {
 		const gchar *cfg_dsl;
 
 		cfg_dsl = pod_config_get_pods_dsl(
@@ -506,6 +568,7 @@ lc_podomation_start(LcPodomation *self, GError **error)
 			if (!pod_engine_parse_dsl(self->engine, cfg_dsl,
 			                          error)) {
 				g_prefix_error(error, "Podomation DSL: ");
+				pod_module_deactivate(POD_MODULE(self->module));
 				g_clear_object(&self->module);
 				g_clear_object(&self->engine);
 				return FALSE;
@@ -513,12 +576,14 @@ lc_podomation_start(LcPodomation *self, GError **error)
 		}
 	}
 
-	/* Parse additional inline DSL from podomation.dsl key */
+	/* Parse additional inline DSL from podomation.dsl key — always. */
 	if (self->dsl_text != NULL && self->dsl_text[0] != '\0') {
 		if (!pod_engine_parse_dsl(self->engine, self->dsl_text, error)) {
 			g_prefix_error(error, "Podomation DSL: ");
+			pod_module_deactivate(POD_MODULE(self->module));
 			g_clear_object(&self->module);
-			g_clear_object(&self->engine);
+			if (self->engine_owned)
+				g_clear_object(&self->engine);
 			return FALSE;
 		}
 	}
@@ -528,12 +593,18 @@ lc_podomation_start(LcPodomation *self, GError **error)
 	 * starts event sources, but does NOT run its own GMainLoop.
 	 * The app's main loop drives the default GMainContext and
 	 * dispatches podomation's event sources automatically.
+	 *
+	 * When the engine is external, the host has already called
+	 * start_embedded on it; re-starting would be an error.
 	 */
-	if (!pod_engine_start_embedded(self->engine, error)) {
-		g_prefix_error(error, "Podomation engine: ");
-		g_clear_object(&self->module);
-		g_clear_object(&self->engine);
-		return FALSE;
+	if (self->engine_owned) {
+		if (!pod_engine_start_embedded(self->engine, error)) {
+			g_prefix_error(error, "Podomation engine: ");
+			pod_module_deactivate(POD_MODULE(self->module));
+			g_clear_object(&self->module);
+			g_clear_object(&self->engine);
+			return FALSE;
+		}
 	}
 
 	/*
@@ -564,15 +635,18 @@ lc_podomation_stop(LcPodomation *self)
 
 	self->running = FALSE;
 
-	/* Deactivate the module (disconnects all tracked signals) */
+	/* Deactivate the module (disconnects all tracked signals) —
+	 * always, regardless of engine ownership.  This is our module. */
 	if (self->module != NULL)
 		pod_module_deactivate(POD_MODULE(self->module));
 
-	/* Stop the engine */
-	if (self->engine != NULL)
+	/* Stop the engine — only if we own it.  A shared engine is the
+	 * host's responsibility to stop. */
+	if (self->engine != NULL && self->engine_owned)
 		pod_engine_stop(self->engine);
 
-	g_info("Podomation engine stopped");
+	g_info("Podomation engine stopped (owned=%s)",
+	       self->engine_owned ? "yes" : "no");
 }
 
 gboolean
