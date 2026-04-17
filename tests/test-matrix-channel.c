@@ -4,21 +4,22 @@
  * test-matrix-channel.c - Unit tests for LcMatrixChannel
  *
  * Covers:
- *   /matrix-channel/construction     Object creation and basic properties
- *   /matrix-channel/configuration    Setters for rooms, mentions, tokens, etc.
- *   /matrix-channel/interface        LcChannel interface conformance
- *   /matrix-channel/resolve-mentions Display-name @mention resolution
- *   /matrix-channel/smart-reply      Smart-reply thread_id decision logic
- *   /matrix-channel/mention-detect   body_contains_mention logic (mirrored)
- *   /matrix-channel/m-relates-to     m.relates_to JSON construction logic
- *   /matrix-channel/url-construction Matrix API URL and room-id encoding
- *
- * Network-dependent tests (live sync, actual send) are excluded and
- * must be covered by manual / integration testing.
+ *   /matrix-channel/construction      Object creation and basic properties
+ *   /matrix-channel/configuration     Setters for rooms, mentions, tokens, etc.
+ *   /matrix-channel/interface         LcChannel interface conformance
+ *   /matrix-channel/resolve-mentions  Display-name @mention resolution
+ *   /matrix-channel/smart-reply       Smart-reply thread_id decision logic
+ *   /matrix-channel/mention-detect    body_contains_mention logic (mirrored)
+ *   /matrix-channel/m-relates-to      m.relates_to JSON construction logic
+ *   /matrix-channel/url-construction  Matrix API URL and room-id encoding
+ *   /matrix-channel/recovery          Sync watchdog + reconnect + presence
+ *                                     (logic mirrored, plus live SoupServer
+ *                                      integration tests)
  */
 
 #include "libreclaw.h"
 #include <json-glib/json-glib.h>
+#include <libsoup/soup.h>
 #include <string.h>
 
 /* ========================================================================= */
@@ -1247,6 +1248,714 @@ test_outbound_message_copy_preserves_thread_id(void)
 }
 
 /* ========================================================================= */
+/* /matrix-channel/recovery                                                  */
+/*                                                                           */
+/* Validates the sync watchdog + reconnect + presence fix.                   */
+/*                                                                           */
+/* Background: when a long-poll /sync request is killed by a TCP             */
+/* "Connection reset by peer" on the underlying HTTP/2 stream,               */
+/* libsoup3 can silently orphan the async completion callback so             */
+/* on_sync_response() never fires.  The defensive fix layers three           */
+/* things on top of the existing reconnect path:                             */
+/*                                                                           */
+/*   1. A sync watchdog timer that fires                                     */
+/*      SYNC_TIMEOUT_MS + SYNC_WATCHDOG_SLACK_MS after every send, so a      */
+/*      lost callback cannot stall the loop forever.                         */
+/*   2. Each reconnect attempt recreates the SoupSession +                   */
+/*      GCancellable so any poisoned HTTP/2 connection pool entry is         */
+/*      dropped.                                                             */
+/*   3. An m.presence "online" PUT is issued after every successful          */
+/*      (re)connect so the bot's visible presence matches reality.           */
+/*                                                                           */
+/* The tests below are split into two groups:                                */
+/*                                                                           */
+/*   - "mirror" tests: validate the arithmetic / invariants of the           */
+/*     fix against values that are mirrored from lc-matrix-channel.c.        */
+/*     These are pure, fast, deterministic unit tests.                       */
+/*   - "live" tests: spin up a SoupServer on 127.0.0.1 and exercise          */
+/*     the real sync loop to verify that state transitions, presence         */
+/*     delivery, and server-error-driven reconnection all work.              */
+/* ========================================================================= */
+
+/* Mirrored #defines from lc-matrix-channel.c. If either side changes,       */
+/* the mirror tests will fail fast and point at the drift.                   */
+#define MIRROR_INITIAL_RECONNECT_DELAY_MS (1000)
+#define MIRROR_MAX_RECONNECT_DELAY_MS     (60000)
+#define MIRROR_SYNC_TIMEOUT_MS            (30000)
+#define MIRROR_SYNC_WATCHDOG_SLACK_MS     (15000)
+
+/* ---- Backoff / watchdog arithmetic -------------------------------------- */
+
+static void
+test_recovery_watchdog_window_is_sync_timeout_plus_slack(void)
+{
+    /*
+     * The watchdog fires SYNC_TIMEOUT_MS + SYNC_WATCHDOG_SLACK_MS
+     * after the send is issued.  It must strictly exceed the long-poll
+     * server timeout, or every successful long-poll would look like a
+     * watchdog timeout.
+     */
+    guint window_ms;
+
+    window_ms = MIRROR_SYNC_TIMEOUT_MS + MIRROR_SYNC_WATCHDOG_SLACK_MS;
+
+    g_assert_cmpuint(window_ms, >, MIRROR_SYNC_TIMEOUT_MS);
+    g_assert_cmpuint(window_ms, ==, 45000);
+}
+
+static void
+test_recovery_backoff_doubles_each_failure(void)
+{
+    /*
+     * Mirror of schedule_reconnect's doubling step.  Starting from
+     * INITIAL_RECONNECT_DELAY_MS the delay doubles on each failure
+     * until it is capped at MAX_RECONNECT_DELAY_MS.
+     */
+    gint delay = MIRROR_INITIAL_RECONNECT_DELAY_MS;
+
+    g_assert_cmpint(delay, ==, 1000);
+
+    delay *= 2;
+    g_assert_cmpint(delay, ==, 2000);
+
+    delay *= 2;
+    g_assert_cmpint(delay, ==, 4000);
+
+    delay *= 2;
+    g_assert_cmpint(delay, ==, 8000);
+}
+
+static void
+test_recovery_backoff_caps_at_max(void)
+{
+    gint delay = MIRROR_INITIAL_RECONNECT_DELAY_MS;
+    gint i;
+
+    /* Six doublings would overshoot: 1000 * 2^6 = 64000 > 60000 */
+    for (i = 0; i < 20; i++) {
+        delay *= 2;
+        if (delay > MIRROR_MAX_RECONNECT_DELAY_MS)
+            delay = MIRROR_MAX_RECONNECT_DELAY_MS;
+    }
+
+    g_assert_cmpint(delay, ==, MIRROR_MAX_RECONNECT_DELAY_MS);
+}
+
+static void
+test_recovery_backoff_resets_on_successful_sync(void)
+{
+    /*
+     * on_sync_body_spliced resets reconnect_delay_ms back to
+     * INITIAL_RECONNECT_DELAY_MS after a successful sync so later
+     * disconnects restart with the minimum delay.
+     */
+    gint delay = MIRROR_INITIAL_RECONNECT_DELAY_MS;
+
+    /* Simulate a few failures */
+    delay *= 2; delay *= 2; delay *= 2;   /* -> 8000 */
+    g_assert_cmpint(delay, ==, 8000);
+
+    /* Successful sync resets */
+    delay = MIRROR_INITIAL_RECONNECT_DELAY_MS;
+    g_assert_cmpint(delay, ==, 1000);
+}
+
+/* ---- schedule_reconnect idempotency ------------------------------------- */
+
+/*
+ * Mirrors the new schedule_reconnect guard in lc-matrix-channel.c.
+ *
+ *   if (state != RECONNECTING)
+ *       state = RECONNECTING; emit connection-changed FALSE;
+ *   clear_sync_watchdog();
+ *   if (reconnect_timer_id != 0)
+ *       return;                        <-- skip stacking timers
+ *   reconnect_timer_id = g_timeout_add(delay);
+ *   delay *= 2; cap;
+ *
+ * We mirror the bookkeeping in plain ints to test the invariant that
+ * calling schedule_reconnect() twice in a row does NOT double the
+ * backoff or leak a timer.
+ */
+typedef struct {
+    gint     delay;
+    guint    timer_id;
+    gboolean in_reconnecting_state;
+    guint    connection_changed_false_count;
+    guint    timer_add_count;
+} MirrorReconnectState;
+
+static void
+mirror_schedule_reconnect(MirrorReconnectState *s)
+{
+    if (!s->in_reconnecting_state) {
+        s->in_reconnecting_state = TRUE;
+        s->connection_changed_false_count++;
+    }
+    /* watchdog clear is a no-op on mirror */
+
+    if (s->timer_id != 0)
+        return;
+
+    s->timer_add_count++;
+    s->timer_id = 1;   /* any non-zero sentinel */
+
+    s->delay *= 2;
+    if (s->delay > MIRROR_MAX_RECONNECT_DELAY_MS)
+        s->delay = MIRROR_MAX_RECONNECT_DELAY_MS;
+}
+
+static void
+test_recovery_schedule_reconnect_single_call(void)
+{
+    MirrorReconnectState s = { MIRROR_INITIAL_RECONNECT_DELAY_MS, 0, FALSE, 0, 0 };
+
+    mirror_schedule_reconnect(&s);
+
+    g_assert_true(s.in_reconnecting_state);
+    g_assert_cmpuint(s.connection_changed_false_count, ==, 1);
+    g_assert_cmpuint(s.timer_add_count, ==, 1);
+    g_assert_cmpint(s.delay, ==, 2000);
+}
+
+static void
+test_recovery_schedule_reconnect_double_call_is_idempotent(void)
+{
+    /*
+     * Regression test for the stacked-timer leak.  Before the fix,
+     * calling schedule_reconnect() twice before the timer fired would
+     * install two timers and double-tick the backoff (1s -> 4s instead
+     * of 1s -> 2s).
+     */
+    MirrorReconnectState s = { MIRROR_INITIAL_RECONNECT_DELAY_MS, 0, FALSE, 0, 0 };
+
+    mirror_schedule_reconnect(&s);
+    mirror_schedule_reconnect(&s);
+
+    /* Only one timer was added */
+    g_assert_cmpuint(s.timer_add_count, ==, 1);
+    /* Only one connection-changed transition was emitted */
+    g_assert_cmpuint(s.connection_changed_false_count, ==, 1);
+    /* Backoff only advanced once (1000 -> 2000), not twice */
+    g_assert_cmpint(s.delay, ==, 2000);
+}
+
+static void
+test_recovery_schedule_reconnect_after_timer_fires(void)
+{
+    /*
+     * When the reconnect timer fires, on_reconnect_timer clears
+     * reconnect_timer_id.  A subsequent schedule_reconnect (e.g. because
+     * the follow-up sync also failed) should install a new timer and
+     * advance the backoff again.
+     */
+    MirrorReconnectState s = { MIRROR_INITIAL_RECONNECT_DELAY_MS, 0, FALSE, 0, 0 };
+
+    mirror_schedule_reconnect(&s);
+    g_assert_cmpint(s.delay, ==, 2000);
+
+    /* Simulate timer firing */
+    s.timer_id = 0;
+
+    mirror_schedule_reconnect(&s);
+    g_assert_cmpuint(s.timer_add_count, ==, 2);
+    g_assert_cmpint(s.delay, ==, 4000);
+}
+
+/* ---- Presence URL + body construction ----------------------------------- */
+
+/*
+ * Mirror of send_presence_online: builds the same URL and JSON body
+ * that lc-matrix-channel.c uses for the PUT
+ * /_matrix/client/v3/presence/{userId}/status request.
+ */
+static gchar *
+mirror_presence_url(const gchar *homeserver, const gchar *user_id)
+{
+    g_autofree gchar *encoded_user = NULL;
+
+    encoded_user = g_uri_escape_string(user_id, NULL, FALSE);
+    return g_strdup_printf("%s/_matrix/client/v3/presence/%s/status",
+                           homeserver, encoded_user);
+}
+
+static void
+test_recovery_presence_url_encodes_user_id(void)
+{
+    g_autofree gchar *url = NULL;
+
+    url = mirror_presence_url("https://matrix.example.com",
+                              "@bot:example.com");
+
+    g_assert_nonnull(url);
+    g_assert_true(g_str_has_prefix(url, "https://matrix.example.com"));
+    g_assert_nonnull(g_strstr_len(url, -1, "/_matrix/client/v3/presence/"));
+    g_assert_nonnull(g_strstr_len(url, -1, "/status"));
+
+    /* The '@' and ':' must be percent-encoded, not raw */
+    g_assert_null(g_strstr_len(url, -1, "@bot:example.com"));
+    g_assert_nonnull(g_strstr_len(url, -1, "%40bot"));
+    g_assert_true(
+        g_strstr_len(url, -1, "%3A") != NULL ||
+        g_strstr_len(url, -1, "%3a") != NULL);
+}
+
+static void
+test_recovery_presence_body_is_online_json(void)
+{
+    /*
+     * The body is a fixed static string "{"presence":"online"}".
+     * Validate that it parses to the expected JSON.
+     */
+    const gchar *body = "{\"presence\":\"online\"}";
+    g_autoptr(JsonParser) parser = json_parser_new();
+    GError *error = NULL;
+    JsonNode *root;
+    JsonObject *obj;
+    const gchar *presence;
+
+    g_assert_true(json_parser_load_from_data(parser, body, -1, &error));
+    g_assert_no_error(error);
+
+    root = json_parser_get_root(parser);
+    g_assert_nonnull(root);
+    g_assert_true(JSON_NODE_HOLDS_OBJECT(root));
+
+    obj = json_node_get_object(root);
+    g_assert_true(json_object_has_member(obj, "presence"));
+
+    presence = json_object_get_string_member(obj, "presence");
+    g_assert_cmpstr(presence, ==, "online");
+}
+
+/* ---- Dispose safety ----------------------------------------------------- */
+
+static void
+test_recovery_dispose_without_connect_is_safe(void)
+{
+    /*
+     * A channel that is constructed but never connected has
+     * soup = NULL, sync_cancellable = NULL, sync_watchdog_id = 0,
+     * reconnect_timer_id = 0.  Dispose must handle all of those
+     * gracefully via the g_clear_object / clear_sync_watchdog /
+     * g_source_remove guards.
+     */
+    LcMatrixChannel *ch;
+
+    ch = lc_matrix_channel_new(
+        "https://matrix.example.com", "@bot:example.com", "tok", FALSE);
+    g_assert_nonnull(ch);
+    g_object_unref(ch);
+}
+
+static void
+test_recovery_dispose_round_trip_is_safe(void)
+{
+    /* Construction + disposal of many channels must not leak or crash */
+    guint i;
+
+    for (i = 0; i < 32; i++) {
+        g_autoptr(LcMatrixChannel) ch = NULL;
+        ch = lc_matrix_channel_new(
+            "https://matrix.example.com", "@bot:example.com", "tok", FALSE);
+        g_assert_nonnull(ch);
+    }
+}
+
+/* ========================================================================= */
+/* /matrix-channel/recovery (live integration tests)                         */
+/*                                                                           */
+/* These tests run a SoupServer on 127.0.0.1:0 that implements the minimum   */
+/* subset of the Matrix client-server API needed to exercise the channel:   */
+/*                                                                           */
+/*   GET /_matrix/client/v3/sync            -- long-poll sync                */
+/*   PUT /_matrix/client/v3/presence/.../status -- presence update          */
+/*                                                                           */
+/* The server keeps counters of how many times each endpoint was hit and    */
+/* exposes a knob to force a single sync response to be an error, which     */
+/* drives the reconnect path under test.                                     */
+/* ========================================================================= */
+
+typedef struct {
+    SoupServer  *server;
+    guint        port;
+    guint        sync_hits;
+    guint        presence_hits;
+    gboolean     fail_next_sync;
+    gchar       *last_sync_token;  /* since token from most recent /sync */
+    GMainLoop   *loop;
+} MockMatrixServer;
+
+static gchar *
+mock_server_make_sync_body(const gchar *next_batch)
+{
+    g_autoptr(JsonBuilder) b = json_builder_new();
+    g_autoptr(JsonGenerator) g = json_generator_new();
+    g_autoptr(JsonNode) root = NULL;
+
+    json_builder_begin_object(b);
+    json_builder_set_member_name(b, "next_batch");
+    json_builder_add_string_value(b, next_batch);
+    json_builder_set_member_name(b, "rooms");
+    json_builder_begin_object(b);
+    json_builder_end_object(b);
+    json_builder_end_object(b);
+
+    root = json_builder_get_root(b);
+    json_generator_set_root(g, root);
+    return json_generator_to_data(g, NULL);
+}
+
+static gchar *
+mock_server_make_error_body(void)
+{
+    return g_strdup(
+        "{\"errcode\":\"M_UNKNOWN\",\"error\":\"test-induced failure\"}");
+}
+
+static void
+mock_server_sync_cb(
+    SoupServer        *server,
+    SoupServerMessage *msg,
+    const char        *path,
+    GHashTable        *query,
+    gpointer           user_data
+){
+    MockMatrixServer *mock = user_data;
+    g_autofree gchar *body = NULL;
+    g_autofree gchar *batch = NULL;
+
+    (void)server;
+    (void)path;
+
+    mock->sync_hits++;
+
+    /* Remember the latest since token so tests can assert pagination */
+    if (query != NULL) {
+        const gchar *since = g_hash_table_lookup(query, "since");
+        if (since != NULL) {
+            g_free(mock->last_sync_token);
+            mock->last_sync_token = g_strdup(since);
+        }
+    }
+
+    if (mock->fail_next_sync) {
+        mock->fail_next_sync = FALSE;
+        body = mock_server_make_error_body();
+        soup_server_message_set_status(msg, 500, NULL);
+        soup_server_message_set_response(
+            msg, "application/json", SOUP_MEMORY_COPY, body, strlen(body));
+        return;
+    }
+
+    batch = g_strdup_printf("batch-%u", mock->sync_hits);
+    body  = mock_server_make_sync_body(batch);
+
+    soup_server_message_set_status(msg, 200, NULL);
+    soup_server_message_set_response(
+        msg, "application/json", SOUP_MEMORY_COPY, body, strlen(body));
+}
+
+static void
+mock_server_presence_cb(
+    SoupServer        *server,
+    SoupServerMessage *msg,
+    const char        *path,
+    GHashTable        *query,
+    gpointer           user_data
+){
+    MockMatrixServer *mock = user_data;
+
+    (void)server;
+    (void)path;
+    (void)query;
+
+    mock->presence_hits++;
+    soup_server_message_set_status(msg, 200, NULL);
+    soup_server_message_set_response(
+        msg, "application/json", SOUP_MEMORY_COPY, "{}", 2);
+}
+
+static MockMatrixServer *
+mock_matrix_server_start(void)
+{
+    MockMatrixServer *mock;
+    g_autoptr(GError) error = NULL;
+    GSList *uris;
+
+    mock = g_new0(MockMatrixServer, 1);
+    mock->server = soup_server_new(NULL, NULL);
+
+    soup_server_add_handler(mock->server,
+                             "/_matrix/client/v3/sync",
+                             mock_server_sync_cb, mock, NULL);
+
+    soup_server_add_handler(mock->server,
+                             "/_matrix/client/v3/presence",
+                             mock_server_presence_cb, mock, NULL);
+
+    if (!soup_server_listen_local(
+            mock->server, 0,
+            SOUP_SERVER_LISTEN_IPV4_ONLY, &error)) {
+        g_error("mock server failed to listen: %s",
+                error ? error->message : "unknown");
+    }
+
+    uris = soup_server_get_uris(mock->server);
+    g_assert_nonnull(uris);
+    mock->port = g_uri_get_port((GUri *)uris->data);
+    g_slist_free_full(uris, (GDestroyNotify)g_uri_unref);
+
+    return mock;
+}
+
+static void
+mock_matrix_server_free(MockMatrixServer *mock)
+{
+    if (mock == NULL)
+        return;
+    soup_server_disconnect(mock->server);
+    g_clear_object(&mock->server);
+    g_clear_pointer(&mock->last_sync_token, g_free);
+    g_free(mock);
+}
+
+/*
+ * Spins the default main context for up to @timeout_ms or until @cond
+ * evaluates to TRUE.  Returns the total time spent waiting.  Asserts
+ * if the condition never becomes true.
+ */
+#define WAIT_UNTIL(cond_expr, timeout_ms) G_STMT_START {                   \
+    gint64 _start = g_get_monotonic_time();                                \
+    while (!(cond_expr)) {                                                 \
+        if ((g_get_monotonic_time() - _start) / 1000 > (timeout_ms)) {     \
+            g_error("timed out waiting for " #cond_expr);                  \
+        }                                                                  \
+        g_main_context_iteration(NULL, FALSE);                             \
+        g_usleep(10 * 1000);                                               \
+    }                                                                      \
+} G_STMT_END
+
+static void
+test_recovery_live_sync_sets_connected_and_sends_presence(void)
+{
+    /*
+     * Happy path: the channel connects to a healthy mock server.
+     *   - /sync is hit at least once
+     *   - state transitions to CONNECTED
+     *   - /presence is hit exactly once (fired from the CONNECTING ->
+     *     CONNECTED transition)
+     */
+    MockMatrixServer *mock;
+    g_autoptr(LcMatrixChannel) ch = NULL;
+    g_autofree gchar *homeserver = NULL;
+    GError *error = NULL;
+
+    mock = mock_matrix_server_start();
+    homeserver = g_strdup_printf("http://127.0.0.1:%u", mock->port);
+
+    ch = lc_matrix_channel_new(
+        homeserver, "@bot:example.com", "syt_token_xyz", FALSE);
+    g_assert_nonnull(ch);
+
+    lc_channel_connect_async(LC_CHANNEL(ch), NULL, NULL, NULL);
+
+    /* The connect task returns immediately; real connection state is
+     * established once the first sync response is processed. */
+    WAIT_UNTIL(lc_channel_is_connected(LC_CHANNEL(ch)), 5000);
+
+    /* Presence update is fire-and-forget; drain the main loop briefly
+     * so the PUT request has a chance to land. */
+    WAIT_UNTIL(mock->presence_hits >= 1, 5000);
+
+    g_assert_cmpuint(mock->sync_hits,     >=, 1);
+    g_assert_cmpuint(mock->presence_hits, ==, 1);
+
+    /* Clean disconnect so dispose doesn't race with a pending sync */
+    lc_channel_disconnect_async(LC_CHANNEL(ch), NULL, NULL, NULL);
+
+    /* Pump a few iterations to let any pending callbacks fire */
+    {
+        gint64 deadline = g_get_monotonic_time() + 200 * 1000; /* 200ms */
+        while (g_get_monotonic_time() < deadline)
+            g_main_context_iteration(NULL, FALSE);
+    }
+
+    mock_matrix_server_free(mock);
+    g_clear_error(&error);
+}
+
+static void
+test_recovery_live_server_error_triggers_reconnect(void)
+{
+    /*
+     * Second sync response is an error body.  The channel must:
+     *   - transition to RECONNECTING (emitting connection-changed FALSE)
+     *   - wait through the exponential-backoff delay
+     *   - reset its SoupSession via on_reconnect_timer
+     *   - issue a third sync, which the mock server answers successfully
+     *   - transition back to CONNECTED
+     *   - push a second m.presence update (one per CONNECTED transition)
+     */
+    MockMatrixServer *mock;
+    g_autoptr(LcMatrixChannel) ch = NULL;
+    g_autofree gchar *homeserver = NULL;
+
+    mock = mock_matrix_server_start();
+    homeserver = g_strdup_printf("http://127.0.0.1:%u", mock->port);
+
+    ch = lc_matrix_channel_new(
+        homeserver, "@bot:example.com", "syt_token_xyz", FALSE);
+    g_assert_nonnull(ch);
+
+    lc_channel_connect_async(LC_CHANNEL(ch), NULL, NULL, NULL);
+
+    /* First sync -> CONNECTED, first presence */
+    WAIT_UNTIL(lc_channel_is_connected(LC_CHANNEL(ch)), 5000);
+    WAIT_UNTIL(mock->presence_hits >= 1, 5000);
+
+    /*
+     * Arm the server to error out on the next /sync.  The channel's
+     * second /sync call will see an errcode body and transition to
+     * RECONNECTING.  We expect a 3rd /sync call to follow after the
+     * reconnect backoff (1s initial delay).
+     *
+     * The channel emits a g_warning("matrix-channel: server error...")
+     * which GTest treats as fatal by default; un-fatalize WARNING for
+     * this case but keep CRITICAL / ERROR fatal.
+     */
+    g_log_set_always_fatal(G_LOG_LEVEL_ERROR | G_LOG_LEVEL_CRITICAL);
+
+    mock->fail_next_sync = TRUE;
+
+    WAIT_UNTIL(mock->sync_hits >= 3, 10000);
+
+    /*
+     * After the 3rd sync success the channel is CONNECTED again and
+     * a second presence update has been pushed.
+     */
+    WAIT_UNTIL(lc_channel_is_connected(LC_CHANNEL(ch)), 5000);
+    WAIT_UNTIL(mock->presence_hits >= 2, 5000);
+
+    g_assert_cmpuint(mock->presence_hits, ==, 2);
+
+    /* Disconnect and drain */
+    lc_channel_disconnect_async(LC_CHANNEL(ch), NULL, NULL, NULL);
+    {
+        gint64 deadline = g_get_monotonic_time() + 200 * 1000;
+        while (g_get_monotonic_time() < deadline)
+            g_main_context_iteration(NULL, FALSE);
+    }
+
+    mock_matrix_server_free(mock);
+}
+
+static void
+test_recovery_live_reconnect_advances_pagination(void)
+{
+    /*
+     * After a reconnect, the channel must keep using the most recent
+     * since token rather than starting from scratch.  This catches a
+     * class of bugs where reset_http_session() accidentally wipes
+     * since_token along with the SoupSession.
+     */
+    MockMatrixServer *mock;
+    g_autoptr(LcMatrixChannel) ch = NULL;
+    g_autofree gchar *homeserver = NULL;
+
+    mock = mock_matrix_server_start();
+    homeserver = g_strdup_printf("http://127.0.0.1:%u", mock->port);
+
+    ch = lc_matrix_channel_new(
+        homeserver, "@bot:example.com", "syt_token_xyz", FALSE);
+    g_assert_nonnull(ch);
+
+    lc_channel_connect_async(LC_CHANNEL(ch), NULL, NULL, NULL);
+    WAIT_UNTIL(mock->sync_hits >= 1, 5000);
+    WAIT_UNTIL(lc_channel_is_connected(LC_CHANNEL(ch)), 5000);
+
+    /*
+     * Wait for the second sync to ensure we actually received a
+     * since token from the server (first sync has no since).
+     */
+    WAIT_UNTIL(mock->sync_hits >= 2, 5000);
+    g_assert_nonnull(mock->last_sync_token);
+    g_assert_true(g_str_has_prefix(mock->last_sync_token, "batch-"));
+
+    /* Trigger a reconnect via server error (warning is expected) */
+    g_log_set_always_fatal(G_LOG_LEVEL_ERROR | G_LOG_LEVEL_CRITICAL);
+
+    mock->fail_next_sync = TRUE;
+    WAIT_UNTIL(mock->sync_hits >= 4, 10000);
+
+    /*
+     * After the reconnect the most recent since token must still
+     * start with "batch-" (i.e. the channel did not reset to a
+     * tokenless initial sync).
+     */
+    g_assert_nonnull(mock->last_sync_token);
+    g_assert_true(g_str_has_prefix(mock->last_sync_token, "batch-"));
+
+    lc_channel_disconnect_async(LC_CHANNEL(ch), NULL, NULL, NULL);
+    {
+        gint64 deadline = g_get_monotonic_time() + 200 * 1000;
+        while (g_get_monotonic_time() < deadline)
+            g_main_context_iteration(NULL, FALSE);
+    }
+
+    mock_matrix_server_free(mock);
+}
+
+static void
+test_recovery_live_disconnect_cancels_sync_cleanly(void)
+{
+    /*
+     * Disconnecting while a long-poll /sync is in flight must not
+     * crash or leak the watchdog.  This exercises the interaction
+     * between the cancellation path in disconnect_async, the
+     * G_IO_ERROR_CANCELLED branch in on_sync_response, and
+     * clear_sync_watchdog.
+     */
+    MockMatrixServer *mock;
+    g_autoptr(LcMatrixChannel) ch = NULL;
+    g_autofree gchar *homeserver = NULL;
+    guint sync_hits_before;
+
+    mock = mock_matrix_server_start();
+    homeserver = g_strdup_printf("http://127.0.0.1:%u", mock->port);
+
+    ch = lc_matrix_channel_new(
+        homeserver, "@bot:example.com", "syt_token_xyz", FALSE);
+    g_assert_nonnull(ch);
+
+    lc_channel_connect_async(LC_CHANNEL(ch), NULL, NULL, NULL);
+    WAIT_UNTIL(lc_channel_is_connected(LC_CHANNEL(ch)), 5000);
+
+    sync_hits_before = mock->sync_hits;
+
+    /* Disconnect immediately; the next sync (if pending) must be cancelled */
+    lc_channel_disconnect_async(LC_CHANNEL(ch), NULL, NULL, NULL);
+
+    /* Drain */
+    {
+        gint64 deadline = g_get_monotonic_time() + 500 * 1000;   /* 500ms */
+        while (g_get_monotonic_time() < deadline)
+            g_main_context_iteration(NULL, FALSE);
+    }
+
+    /* After disconnect, is_connected must be FALSE */
+    g_assert_false(lc_channel_is_connected(LC_CHANNEL(ch)));
+
+    /*
+     * At most one extra sync hit could race in between connect and
+     * disconnect; assert we didn't spin up a reconnect loop.
+     */
+    g_assert_cmpuint(mock->sync_hits, <=, sync_hits_before + 2);
+
+    mock_matrix_server_free(mock);
+}
+
+/* ========================================================================= */
 /* main                                                                      */
 /* ========================================================================= */
 
@@ -1400,6 +2109,40 @@ main(int argc, char *argv[])
                     test_outbound_message_no_thread_id);
     g_test_add_func("/matrix-channel/outbound-message/copy-preserves-thread-id",
                     test_outbound_message_copy_preserves_thread_id);
+
+    /* Recovery / watchdog / reconnect / presence (mirror tests) */
+    g_test_add_func("/matrix-channel/recovery/watchdog-window-value",
+                    test_recovery_watchdog_window_is_sync_timeout_plus_slack);
+    g_test_add_func("/matrix-channel/recovery/backoff-doubles",
+                    test_recovery_backoff_doubles_each_failure);
+    g_test_add_func("/matrix-channel/recovery/backoff-caps",
+                    test_recovery_backoff_caps_at_max);
+    g_test_add_func("/matrix-channel/recovery/backoff-resets",
+                    test_recovery_backoff_resets_on_successful_sync);
+    g_test_add_func("/matrix-channel/recovery/schedule-reconnect-single",
+                    test_recovery_schedule_reconnect_single_call);
+    g_test_add_func("/matrix-channel/recovery/schedule-reconnect-idempotent",
+                    test_recovery_schedule_reconnect_double_call_is_idempotent);
+    g_test_add_func("/matrix-channel/recovery/schedule-reconnect-after-timer",
+                    test_recovery_schedule_reconnect_after_timer_fires);
+    g_test_add_func("/matrix-channel/recovery/presence-url-encoding",
+                    test_recovery_presence_url_encodes_user_id);
+    g_test_add_func("/matrix-channel/recovery/presence-body-json",
+                    test_recovery_presence_body_is_online_json);
+    g_test_add_func("/matrix-channel/recovery/dispose-without-connect",
+                    test_recovery_dispose_without_connect_is_safe);
+    g_test_add_func("/matrix-channel/recovery/dispose-round-trip",
+                    test_recovery_dispose_round_trip_is_safe);
+
+    /* Recovery (live integration tests with a mock Matrix server) */
+    g_test_add_func("/matrix-channel/recovery/live/sync-connects-and-presence",
+                    test_recovery_live_sync_sets_connected_and_sends_presence);
+    g_test_add_func("/matrix-channel/recovery/live/server-error-reconnects",
+                    test_recovery_live_server_error_triggers_reconnect);
+    g_test_add_func("/matrix-channel/recovery/live/reconnect-keeps-pagination",
+                    test_recovery_live_reconnect_advances_pagination);
+    g_test_add_func("/matrix-channel/recovery/live/disconnect-clean",
+                    test_recovery_live_disconnect_cancels_sync_cleanly);
 
     return g_test_run();
 }

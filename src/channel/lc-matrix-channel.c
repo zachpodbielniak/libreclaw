@@ -18,6 +18,14 @@
 #define SYNC_TIMEOUT_MS            (30000)
 #define TYPING_TIMEOUT_MS          (30000)
 
+/*
+ * Watchdog slack added on top of SYNC_TIMEOUT_MS.  If a sync request
+ * neither completes nor errors within SYNC_TIMEOUT_MS + SYNC_WATCHDOG_SLACK_MS
+ * we treat the connection as silently broken (orphaned libsoup3 HTTP/2
+ * callback after "Connection reset by peer") and force a reconnect.
+ */
+#define SYNC_WATCHDOG_SLACK_MS     (15000)
+
 static void lc_matrix_channel_iface_init(LcChannelInterface *iface);
 
 struct _LcMatrixChannel
@@ -54,6 +62,15 @@ struct _LcMatrixChannel
 
     /* Cancellable for the sync loop so we can stop it on disconnect */
     GCancellable   *sync_cancellable;
+
+    /*
+     * Watchdog timer id: fires if start_sync() was called but no response
+     * (success or failure) arrived within SYNC_TIMEOUT_MS + SYNC_WATCHDOG_SLACK_MS.
+     * This covers the case where libsoup3 silently orphans an async send
+     * after an HTTP/2 connection reset so the on_sync_response callback
+     * never fires.  Zero when unarmed.
+     */
+    guint           sync_watchdog_id;
 };
 
 G_DEFINE_FINAL_TYPE_WITH_CODE(
@@ -64,7 +81,13 @@ G_DEFINE_FINAL_TYPE_WITH_CODE(
 /* Forward declarations                                                      */
 /* ========================================================================= */
 
-static void start_sync(LcMatrixChannel *self);
+static void     start_sync(LcMatrixChannel *self);
+static void     schedule_reconnect(LcMatrixChannel *self);
+static void     arm_sync_watchdog(LcMatrixChannel *self);
+static void     clear_sync_watchdog(LcMatrixChannel *self);
+static void     reset_http_session(LcMatrixChannel *self);
+static void     send_presence_online(LcMatrixChannel *self);
+static gboolean on_sync_watchdog_timeout(gpointer user_data);
 
 /* ========================================================================= */
 /* Helpers                                                                   */
@@ -1072,6 +1095,14 @@ process_sync_response(
         self->state == LC_CHANNEL_STATE_RECONNECTING) {
         self->state = LC_CHANNEL_STATE_CONNECTED;
         g_signal_emit_by_name(LC_CHANNEL(self), "connection-changed", TRUE);
+
+        /*
+         * Push an m.presence "online" update so other Matrix users see
+         * the bot as online.  Without this, a bot that was marked
+         * offline during a long disconnect can stay offline in the
+         * presence view even after its sync loop has recovered.
+         */
+        send_presence_online(self);
     }
 
     if (is_initial_sync)
@@ -1165,11 +1196,186 @@ process_sync_response(
 /* ========================================================================= */
 
 /**
- * schedule_reconnect:
+ * clear_sync_watchdog:
  * @self: the matrix channel
  *
- * Schedules a reconnection attempt with exponential backoff. Sets
- * the state to RECONNECTING and emits "connection-changed" FALSE.
+ * Removes the sync watchdog timer if it is currently armed.  Safe to call
+ * repeatedly -- it is a no-op when sync_watchdog_id is already 0.
+ */
+static void
+clear_sync_watchdog(LcMatrixChannel *self)
+{
+    if (self->sync_watchdog_id != 0) {
+        g_source_remove(self->sync_watchdog_id);
+        self->sync_watchdog_id = 0;
+    }
+}
+
+/**
+ * on_sync_watchdog_timeout:
+ * @user_data: the matrix channel
+ *
+ * Fires when no sync response (or error) arrives within the watchdog
+ * window.  This is the defensive path for libsoup3 silently orphaning
+ * an HTTP/2 send after a TCP reset: the completion callback never
+ * fires, so without this watchdog the sync loop would stall forever.
+ *
+ * We drop the watchdog id, log a warning, and force a reconnect.  The
+ * reconnect path recreates the SoupSession to invalidate any cached
+ * HTTP/2 connection state and schedules a fresh start_sync() on the
+ * backoff timer.
+ *
+ * Returns: %G_SOURCE_REMOVE always.
+ */
+static gboolean
+on_sync_watchdog_timeout(gpointer user_data)
+{
+    LcMatrixChannel *self = LC_MATRIX_CHANNEL(user_data);
+
+    self->sync_watchdog_id = 0;
+    g_warning("matrix-channel: sync watchdog expired -- forcing reconnect "
+              "(libsoup3 async callback likely orphaned)");
+    schedule_reconnect(self);
+
+    return G_SOURCE_REMOVE;
+}
+
+/**
+ * arm_sync_watchdog:
+ * @self: the matrix channel
+ *
+ * Arms (or re-arms) the sync watchdog.  Any existing watchdog is
+ * cleared first so we never leak multiple timers.  The window is
+ * SYNC_TIMEOUT_MS + SYNC_WATCHDOG_SLACK_MS so we only fire after
+ * the server's long-poll timeout has clearly been exceeded.
+ */
+static void
+arm_sync_watchdog(LcMatrixChannel *self)
+{
+    clear_sync_watchdog(self);
+    self->sync_watchdog_id = g_timeout_add(
+        SYNC_TIMEOUT_MS + SYNC_WATCHDOG_SLACK_MS,
+        on_sync_watchdog_timeout, self);
+}
+
+/**
+ * reset_http_session:
+ * @self: the matrix channel
+ *
+ * Tears down the existing SoupSession and sync GCancellable and creates
+ * fresh replacements.  Cancelling the old cancellable releases any
+ * in-flight async send that may still hold references after a broken
+ * HTTP/2 connection; dropping the old SoupSession flushes its internal
+ * connection pool so a subsequent start_sync() cannot reuse a poisoned
+ * HTTP/2 connection.
+ */
+static void
+reset_http_session(LcMatrixChannel *self)
+{
+    /*
+     * Cancel the old cancellable first so any pending async callbacks
+     * know to short-circuit.  Orphaned callbacks that do still fire
+     * will see G_IO_ERROR_CANCELLED and return without re-entering the
+     * reconnect path.
+     */
+    if (self->sync_cancellable != NULL) {
+        g_cancellable_cancel(self->sync_cancellable);
+        g_clear_object(&self->sync_cancellable);
+    }
+
+    g_clear_object(&self->soup);
+
+    self->soup             = soup_session_new();
+    self->sync_cancellable = g_cancellable_new();
+}
+
+/**
+ * on_presence_response:
+ *
+ * Callback for the best-effort presence update.  We only log on
+ * failure -- if the homeserver rejects the presence push we still
+ * want the sync loop to keep running.
+ */
+static void
+on_presence_response(
+    GObject      *source,
+    GAsyncResult *res,
+    gpointer      user_data
+){
+    GError *error = NULL;
+    g_autoptr(GInputStream) stream = NULL;
+
+    (void)user_data;
+
+    stream = soup_session_send_finish(SOUP_SESSION(source), res, &error);
+
+    if (error != NULL) {
+        if (!g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
+            g_debug("matrix-channel: presence update failed: %s",
+                    error->message);
+        g_error_free(error);
+        return;
+    }
+
+    g_debug("matrix-channel: presence marked online\n");
+}
+
+/**
+ * send_presence_online:
+ * @self: the matrix channel
+ *
+ * Pushes an m.presence "online" update to the homeserver.  This is a
+ * best-effort fire-and-forget PUT; the response is consumed but not
+ * inspected beyond logging.  Called on successful (re)connection so
+ * the bot's Matrix presence view reflects reality -- without it the
+ * bot can appear "Offline" to other users even when sync is healthy.
+ */
+static void
+send_presence_online(LcMatrixChannel *self)
+{
+    g_autofree gchar *url = NULL;
+    g_autofree gchar *encoded_user = NULL;
+    g_autoptr(SoupMessage) msg = NULL;
+    g_autoptr(GBytes) body = NULL;
+    const gchar *json = "{\"presence\":\"online\"}";
+
+    if (self->soup == NULL ||
+        self->user_id == NULL ||
+        self->access_token == NULL)
+        return;
+
+    encoded_user = g_uri_escape_string(self->user_id, NULL, FALSE);
+    url = g_strdup_printf("%s/_matrix/client/v3/presence/%s/status",
+                          self->homeserver, encoded_user);
+
+    msg = soup_message_new("PUT", url);
+    if (msg == NULL) {
+        g_debug("matrix-channel: failed to build presence URL: %s", url);
+        return;
+    }
+
+    add_auth_headers(self, msg);
+
+    body = g_bytes_new_static(json, strlen(json));
+    soup_message_set_request_body_from_bytes(msg, "application/json", body);
+
+    soup_session_send_async(
+        self->soup, msg,
+        G_PRIORITY_DEFAULT,
+        self->sync_cancellable,
+        on_presence_response,
+        self);
+}
+
+/**
+ * on_reconnect_timer:
+ * @user_data: the matrix channel
+ *
+ * Fires when the exponential-backoff delay has elapsed.  Recreates
+ * the HTTP session (flushing any poisoned HTTP/2 connection pool)
+ * before kicking off a fresh sync.
+ *
+ * Returns: %G_SOURCE_REMOVE always.
  */
 static gboolean
 on_reconnect_timer(gpointer user_data)
@@ -1177,18 +1383,47 @@ on_reconnect_timer(gpointer user_data)
     LcMatrixChannel *self = LC_MATRIX_CHANNEL(user_data);
 
     self->reconnect_timer_id = 0;
+
+    /*
+     * Recreate the SoupSession + cancellable before each reconnect.
+     * This is what prevents the "offline forever" failure mode after
+     * a "Connection reset by peer" event: libsoup3 may have cached a
+     * broken HTTP/2 connection in its pool, and reusing the old
+     * session silently fails on the next send_async.
+     */
+    reset_http_session(self);
     start_sync(self);
 
     return G_SOURCE_REMOVE;
 }
 
+/**
+ * schedule_reconnect:
+ * @self: the matrix channel
+ *
+ * Transitions the channel to RECONNECTING (emitting connection-changed
+ * FALSE once per transition) and arms a one-shot timer that will recreate
+ * the HTTP session and call start_sync() after the current exponential
+ * backoff delay.  The sync watchdog is cleared since we are giving up
+ * on any in-flight sync and will start a fresh one on the reconnect.
+ *
+ * If a reconnect is already scheduled, this is a no-op (except for
+ * clearing the watchdog and emitting the state transition) -- we must
+ * not accumulate multiple timers or the backoff math becomes wrong.
+ */
 static void
 schedule_reconnect(LcMatrixChannel *self)
 {
+    clear_sync_watchdog(self);
+
     if (self->state != LC_CHANNEL_STATE_RECONNECTING) {
         self->state = LC_CHANNEL_STATE_RECONNECTING;
         g_signal_emit_by_name(LC_CHANNEL(self), "connection-changed", FALSE);
     }
+
+    /* A reconnect is already scheduled -- don't stack timers. */
+    if (self->reconnect_timer_id != 0)
+        return;
 
     g_debug("matrix-channel: reconnecting in %d ms", self->reconnect_delay_ms);
 
@@ -1222,6 +1457,13 @@ on_sync_body_spliced(
     JsonObject *root_obj;
     const gchar *data;
     gsize data_len;
+
+    /*
+     * Body read completed one way or another -- disarm the watchdog
+     * we armed in on_sync_response.  If we schedule a reconnect below
+     * schedule_reconnect() clears it again, which is harmless.
+     */
+    clear_sync_watchdog(self);
 
     g_output_stream_splice_finish(mem_stream, res, &error);
 
@@ -1319,10 +1561,26 @@ on_sync_response(
     g_autoptr(GInputStream) stream = NULL;
     GOutputStream *mem_stream;
 
+    /*
+     * The send completed one way or another -- disarm the watchdog
+     * that was guarding against libsoup3 dropping this callback.  The
+     * body-splice path (below) re-arms a fresh watchdog so we still
+     * have coverage while reading the response body.
+     */
+    clear_sync_watchdog(self);
+
     stream = soup_session_send_finish(SOUP_SESSION(source), res, &error);
 
     if (error != NULL) {
         if (g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED)) {
+            /*
+             * Intentional cancellation -- either disconnect() was
+             * called or reset_http_session() invalidated the old
+             * cancellable as part of a reconnect.  In either case the
+             * reconnect path (if needed) is already scheduled, so do
+             * NOT call schedule_reconnect() here or the exponential
+             * backoff will double-tick.
+             */
             g_error_free(error);
             return;
         }
@@ -1350,6 +1608,14 @@ on_sync_response(
         self->sync_cancellable,
         on_sync_body_spliced,
         self);
+
+    /*
+     * Re-arm the watchdog to cover the body read.  The connection can
+     * still die after the headers arrive but before the body is fully
+     * delivered, in which case on_sync_body_spliced might also be
+     * orphaned.
+     */
+    arm_sync_watchdog(self);
 
     /*
      * Do NOT unref mem_stream here -- ownership is transferred to the
@@ -1402,6 +1668,15 @@ start_sync(LcMatrixChannel *self)
         self->sync_cancellable,
         on_sync_response,
         self);
+
+    /*
+     * Arm the sync watchdog.  If libsoup3 silently orphans this send
+     * (as happens after certain HTTP/2 "Connection reset by peer"
+     * events) the watchdog will fire after the long-poll window plus
+     * slack and force a reconnect.  Without this, on_sync_response
+     * never fires and the channel stalls forever.
+     */
+    arm_sync_watchdog(self);
 }
 
 /* ========================================================================= */
@@ -1507,6 +1782,9 @@ lc_matrix_channel_disconnect_async(
         g_source_remove(self->reconnect_timer_id);
         self->reconnect_timer_id = 0;
     }
+
+    /* Remove sync watchdog -- we are intentionally going offline */
+    clear_sync_watchdog(self);
 
     /* Tear down the soup session */
     g_clear_object(&self->soup);
@@ -1991,6 +2269,9 @@ lc_matrix_channel_dispose(GObject *object)
         self->reconnect_timer_id = 0;
     }
 
+    /* Remove sync watchdog */
+    clear_sync_watchdog(self);
+
     g_clear_object(&self->soup);
 
     G_OBJECT_CLASS(lc_matrix_channel_parent_class)->dispose(object);
@@ -2042,6 +2323,7 @@ lc_matrix_channel_init(LcMatrixChannel *self)
     self->display_name_cache  = g_hash_table_new_full(
         g_str_hash, g_str_equal, g_free, g_free);
     self->sync_cancellable    = NULL;
+    self->sync_watchdog_id    = 0;
 }
 
 /* ========================================================================= */
