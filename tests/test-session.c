@@ -4,12 +4,15 @@
  * test-session.c - Unit tests for LcSession
  *
  * These tests exercise session construction, state transitions,
- * expiry checking, and the message queue accessor. The actual AI
- * backend is not invoked; only the GObject lifecycle and bookkeeping
- * logic is tested.
+ * expiry checking, the message queue accessor, and the pure
+ * lc_session_classify_ai_response() classifier that decides how
+ * the session pipeline should dispatch each AiResponse.  The actual
+ * AI backend is not invoked; only the GObject lifecycle, bookkeeping,
+ * and classification logic is tested.
  */
 
 #include "libreclaw.h"
+#include <ai-glib.h>
 
 /**
  * test_session_new:
@@ -362,6 +365,388 @@ test_session_set_model_updates_chain(void)
 }
 
 /* ========================================================================= */
+/* /session/classify-response                                                */
+/*                                                                           */
+/* Tests for lc_session_classify_ai_response().  The classifier decides     */
+/* how the session pipeline dispatches an AiResponse:                       */
+/*                                                                           */
+/*   INVALID     -> NULL response pointer (contract violation)              */
+/*   TEXT        -> non-empty text content -> dispatch normally             */
+/*   TOOL_LOOP   -> no text, has tool_use blocks -> return NULL (agentic)   */
+/*   EMPTY_OK    -> no text, no tools, END_TURN / TOOL_USE stop -> success  */
+/*   EMPTY_FAIL  -> no text, no tools, abnormal stop -> error               */
+/*                                                                           */
+/* The classifier is pure: no session, no threads, no main loop needed.    */
+/* ========================================================================= */
+
+/*
+ * Helper: build a fresh AiResponse with the given stop reason and
+ * (optionally) a text content block and a tool_use content block.
+ *
+ * ai_response_add_content_block() has (transfer full) semantics, so
+ * we do NOT unref the blocks after adding -- the response owns them.
+ */
+static AiResponse *
+make_response(
+    AiStopReason  stop_reason,
+    const gchar  *text,
+    gboolean      add_tool_use
+){
+    AiResponse *r;
+
+    r = ai_response_new("test-id", "test-model");
+    ai_response_set_stop_reason(r, stop_reason);
+
+    if (text != NULL) {
+        AiTextContent *tc = ai_text_content_new(text);
+        ai_response_add_content_block(r, AI_CONTENT_BLOCK(tc));
+    }
+
+    if (add_tool_use) {
+        JsonNode   *input;
+        JsonObject *empty;
+        AiToolUse  *tu;
+
+        empty = json_object_new();
+        input = json_node_new(JSON_NODE_OBJECT);
+        json_node_take_object(input, empty);
+
+        tu = ai_tool_use_new("tu-id", "tool_name", input);
+        ai_response_add_content_block(r, AI_CONTENT_BLOCK(tu));
+
+        json_node_unref(input);
+    }
+
+    return r;
+}
+
+/* ---- INVALID (NULL response pointer) ------------------------------------ */
+
+static void
+test_classify_null_response_is_invalid(void)
+{
+    g_assert_cmpint(
+        lc_session_classify_ai_response(NULL, NULL),
+        ==, LC_RESPONSE_CLASS_INVALID);
+}
+
+static void
+test_classify_null_response_even_with_text_is_invalid(void)
+{
+    /*
+     * If the AiResponse pointer is NULL but some rogue caller passed a
+     * text string, the classifier MUST still say INVALID.  Dereferencing
+     * text without a response is meaningless and the session code needs
+     * to surface the underlying contract violation.
+     */
+    g_assert_cmpint(
+        lc_session_classify_ai_response(NULL, "some text"),
+        ==, LC_RESPONSE_CLASS_INVALID);
+}
+
+/* ---- TEXT (normal dispatch) --------------------------------------------- */
+
+static void
+test_classify_text_content(void)
+{
+    g_autoptr(AiResponse) r = make_response(
+        AI_STOP_REASON_END_TURN, "Hello world", FALSE);
+
+    g_assert_cmpint(
+        lc_session_classify_ai_response(r, "Hello world"),
+        ==, LC_RESPONSE_CLASS_TEXT);
+}
+
+static void
+test_classify_text_content_with_tool_use_still_text(void)
+{
+    /*
+     * When a response carries BOTH text and tool_use blocks (possible
+     * with thinking+tool-use native API responses), text wins: the
+     * user sees the text and the caller decides separately whether to
+     * loop on the tool call.
+     */
+    g_autoptr(AiResponse) r = make_response(
+        AI_STOP_REASON_TOOL_USE, "I will call a tool", TRUE);
+
+    g_assert_cmpint(
+        lc_session_classify_ai_response(r, "I will call a tool"),
+        ==, LC_RESPONSE_CLASS_TEXT);
+}
+
+static void
+test_classify_empty_string_is_not_text(void)
+{
+    /*
+     * An empty string is not text.  Even if ai_response_get_text()
+     * returned "" for some provider the classifier must treat it as
+     * "no text" and fall through to the stop-reason logic.
+     */
+    g_autoptr(AiResponse) r = make_response(
+        AI_STOP_REASON_END_TURN, NULL, FALSE);
+
+    g_assert_cmpint(
+        lc_session_classify_ai_response(r, ""),
+        ==, LC_RESPONSE_CLASS_EMPTY_OK);
+}
+
+static void
+test_classify_null_text_with_text_block_in_response(void)
+{
+    /*
+     * If response_text is NULL (caller didn't extract) but the response
+     * itself holds text content, the classifier must NOT call it TEXT
+     * -- it only looks at the response_text argument for the TEXT
+     * check.  This makes the classifier pure / deterministic on its
+     * inputs.
+     */
+    g_autoptr(AiResponse) r = make_response(
+        AI_STOP_REASON_END_TURN, "ignored text", FALSE);
+
+    g_assert_cmpint(
+        lc_session_classify_ai_response(r, NULL),
+        ==, LC_RESPONSE_CLASS_EMPTY_OK);
+}
+
+/* ---- TOOL_LOOP (mid-agentic-loop, native API style) --------------------- */
+
+static void
+test_classify_tool_use_only_is_tool_loop(void)
+{
+    g_autoptr(AiResponse) r = make_response(
+        AI_STOP_REASON_TOOL_USE, NULL, TRUE);
+
+    g_assert_cmpint(
+        lc_session_classify_ai_response(r, NULL),
+        ==, LC_RESPONSE_CLASS_TOOL_LOOP);
+}
+
+static void
+test_classify_tool_use_with_end_turn_stop_still_tool_loop(void)
+{
+    /*
+     * tool_use blocks beat the stop reason -- if tool blocks are
+     * present the caller must execute them regardless of what stop
+     * reason the provider reported.
+     */
+    g_autoptr(AiResponse) r = make_response(
+        AI_STOP_REASON_END_TURN, NULL, TRUE);
+
+    g_assert_cmpint(
+        lc_session_classify_ai_response(r, NULL),
+        ==, LC_RESPONSE_CLASS_TOOL_LOOP);
+}
+
+/* ---- EMPTY_OK (CLI tool-only success) ----------------------------------- */
+
+static void
+test_classify_empty_end_turn_is_empty_ok(void)
+{
+    /*
+     * The headline case: claude-code --print --output-format json
+     * finishes an agentic loop, tools have already been executed in
+     * the subprocess, no text or tool_use in the final JSON, clean
+     * end_turn stop.  This must be accepted as success so Fai stops
+     * surfacing a spurious error message.
+     */
+    g_autoptr(AiResponse) r = make_response(
+        AI_STOP_REASON_END_TURN, NULL, FALSE);
+
+    g_assert_cmpint(
+        lc_session_classify_ai_response(r, NULL),
+        ==, LC_RESPONSE_CLASS_EMPTY_OK);
+}
+
+static void
+test_classify_empty_tool_use_stop_is_empty_ok(void)
+{
+    /*
+     * Some CLI providers set stop_reason=TOOL_USE on the terminal
+     * response even after all tool blocks were consumed internally.
+     * Classifier should accept this as EMPTY_OK rather than flagging
+     * it as abnormal.
+     */
+    g_autoptr(AiResponse) r = make_response(
+        AI_STOP_REASON_TOOL_USE, NULL, FALSE);
+
+    g_assert_cmpint(
+        lc_session_classify_ai_response(r, NULL),
+        ==, LC_RESPONSE_CLASS_EMPTY_OK);
+}
+
+/* ---- EMPTY_FAIL (abnormal stop with empty response) --------------------- */
+
+static void
+test_classify_empty_max_tokens_is_empty_fail(void)
+{
+    /*
+     * max_tokens + no content = the model's output was truncated before
+     * anything was emitted.  This is a failure; the operator needs to
+     * see it in the logs rather than the user getting a blank reply.
+     */
+    g_autoptr(AiResponse) r = make_response(
+        AI_STOP_REASON_MAX_TOKENS, NULL, FALSE);
+
+    g_assert_cmpint(
+        lc_session_classify_ai_response(r, NULL),
+        ==, LC_RESPONSE_CLASS_EMPTY_FAIL);
+}
+
+static void
+test_classify_empty_content_filter_is_empty_fail(void)
+{
+    g_autoptr(AiResponse) r = make_response(
+        AI_STOP_REASON_CONTENT_FILTER, NULL, FALSE);
+
+    g_assert_cmpint(
+        lc_session_classify_ai_response(r, NULL),
+        ==, LC_RESPONSE_CLASS_EMPTY_FAIL);
+}
+
+static void
+test_classify_empty_error_stop_is_empty_fail(void)
+{
+    g_autoptr(AiResponse) r = make_response(
+        AI_STOP_REASON_ERROR, NULL, FALSE);
+
+    g_assert_cmpint(
+        lc_session_classify_ai_response(r, NULL),
+        ==, LC_RESPONSE_CLASS_EMPTY_FAIL);
+}
+
+static void
+test_classify_empty_stop_sequence_is_empty_fail(void)
+{
+    g_autoptr(AiResponse) r = make_response(
+        AI_STOP_REASON_STOP_SEQUENCE, NULL, FALSE);
+
+    g_assert_cmpint(
+        lc_session_classify_ai_response(r, NULL),
+        ==, LC_RESPONSE_CLASS_EMPTY_FAIL);
+}
+
+static void
+test_classify_empty_none_stop_is_empty_fail(void)
+{
+    /*
+     * STOP_REASON_NONE means "still generating" -- encountering it on a
+     * final response is a provider bug.  Classifier treats it as
+     * failure so the caller surfaces the anomaly.
+     */
+    g_autoptr(AiResponse) r = make_response(
+        AI_STOP_REASON_NONE, NULL, FALSE);
+
+    g_assert_cmpint(
+        lc_session_classify_ai_response(r, NULL),
+        ==, LC_RESPONSE_CLASS_EMPTY_FAIL);
+}
+
+/* ---- TEXT with abnormal stop reason ------------------------------------- */
+
+static void
+test_classify_text_with_max_tokens_is_still_text(void)
+{
+    /*
+     * If the model emitted text before hitting max_tokens, the text
+     * should still be delivered.  The classifier doesn't downgrade
+     * based on stop reason when real content exists.
+     */
+    g_autoptr(AiResponse) r = make_response(
+        AI_STOP_REASON_MAX_TOKENS,
+        "Partial reply before limit hit", FALSE);
+
+    g_assert_cmpint(
+        lc_session_classify_ai_response(
+            r, "Partial reply before limit hit"),
+        ==, LC_RESPONSE_CLASS_TEXT);
+}
+
+/* ---- Determinism / idempotency ------------------------------------------ */
+
+static void
+test_classify_is_idempotent(void)
+{
+    /*
+     * Classifier is a pure function -- repeated calls on the same
+     * inputs must return the same class.  Ensures we didn't smuggle
+     * state via statics or side-effect the response object.
+     */
+    g_autoptr(AiResponse) r = make_response(
+        AI_STOP_REASON_END_TURN, NULL, FALSE);
+
+    LcResponseClass c1 = lc_session_classify_ai_response(r, NULL);
+    LcResponseClass c2 = lc_session_classify_ai_response(r, NULL);
+    LcResponseClass c3 = lc_session_classify_ai_response(r, NULL);
+
+    g_assert_cmpint(c1, ==, c2);
+    g_assert_cmpint(c2, ==, c3);
+    g_assert_cmpint(c1, ==, LC_RESPONSE_CLASS_EMPTY_OK);
+}
+
+static void
+test_classify_does_not_mutate_response(void)
+{
+    /*
+     * After classification, the response's stop_reason and content
+     * blocks must be unchanged.  Guards against accidental mutation
+     * of a live response object.
+     */
+    g_autoptr(AiResponse) r = make_response(
+        AI_STOP_REASON_TOOL_USE, NULL, TRUE);
+    AiStopReason  sr_before;
+    GList        *blocks_before;
+    LcResponseClass unused;
+
+    sr_before     = ai_response_get_stop_reason(r);
+    blocks_before = ai_response_get_content_blocks(r);
+    {
+        gint b_len_before = g_list_length(blocks_before);
+
+        unused = lc_session_classify_ai_response(r, NULL);
+        (void)unused;
+
+        g_assert_cmpint(ai_response_get_stop_reason(r), ==, sr_before);
+        g_assert_cmpint(
+            g_list_length(ai_response_get_content_blocks(r)),
+            ==, b_len_before);
+    }
+}
+
+/* ---- Exhaustiveness: every AiStopReason is handled --------------------- */
+
+static void
+test_classify_every_stop_reason_is_classified(void)
+{
+    /*
+     * Iterate every defined AiStopReason on an empty response and
+     * assert the classifier returns either EMPTY_OK or EMPTY_FAIL.
+     * This is a guard against future stop reasons being added to
+     * ai-glib without updating the classifier: if a new value is
+     * introduced the switch falls through to EMPTY_FAIL (the safe
+     * default), which this test proves explicitly.
+     */
+    AiStopReason reasons[] = {
+        AI_STOP_REASON_NONE,
+        AI_STOP_REASON_END_TURN,
+        AI_STOP_REASON_STOP_SEQUENCE,
+        AI_STOP_REASON_MAX_TOKENS,
+        AI_STOP_REASON_TOOL_USE,
+        AI_STOP_REASON_CONTENT_FILTER,
+        AI_STOP_REASON_ERROR
+    };
+    gsize i;
+
+    for (i = 0; i < G_N_ELEMENTS(reasons); i++) {
+        g_autoptr(AiResponse) r = make_response(reasons[i], NULL, FALSE);
+        LcResponseClass cls = lc_session_classify_ai_response(r, NULL);
+
+        g_assert_true(
+            cls == LC_RESPONSE_CLASS_EMPTY_OK ||
+            cls == LC_RESPONSE_CLASS_EMPTY_FAIL);
+    }
+}
+
+/* ========================================================================= */
 /* main                                                                      */
 /* ========================================================================= */
 
@@ -389,6 +774,46 @@ main(int argc, char *argv[])
                     test_session_set_model);
     g_test_add_func("/session/set-model-updates-chain",
                     test_session_set_model_updates_chain);
+
+    /* Response classifier (pure function, no main loop needed) */
+    g_test_add_func("/session/classify-response/null-invalid",
+                    test_classify_null_response_is_invalid);
+    g_test_add_func("/session/classify-response/null-with-text-invalid",
+                    test_classify_null_response_even_with_text_is_invalid);
+    g_test_add_func("/session/classify-response/text",
+                    test_classify_text_content);
+    g_test_add_func("/session/classify-response/text-with-tool-use",
+                    test_classify_text_content_with_tool_use_still_text);
+    g_test_add_func("/session/classify-response/empty-string-not-text",
+                    test_classify_empty_string_is_not_text);
+    g_test_add_func("/session/classify-response/null-text-ignores-response-text",
+                    test_classify_null_text_with_text_block_in_response);
+    g_test_add_func("/session/classify-response/tool-use-only",
+                    test_classify_tool_use_only_is_tool_loop);
+    g_test_add_func("/session/classify-response/tool-use-with-end-turn",
+                    test_classify_tool_use_with_end_turn_stop_still_tool_loop);
+    g_test_add_func("/session/classify-response/empty-end-turn",
+                    test_classify_empty_end_turn_is_empty_ok);
+    g_test_add_func("/session/classify-response/empty-tool-use-stop",
+                    test_classify_empty_tool_use_stop_is_empty_ok);
+    g_test_add_func("/session/classify-response/empty-max-tokens",
+                    test_classify_empty_max_tokens_is_empty_fail);
+    g_test_add_func("/session/classify-response/empty-content-filter",
+                    test_classify_empty_content_filter_is_empty_fail);
+    g_test_add_func("/session/classify-response/empty-error",
+                    test_classify_empty_error_stop_is_empty_fail);
+    g_test_add_func("/session/classify-response/empty-stop-sequence",
+                    test_classify_empty_stop_sequence_is_empty_fail);
+    g_test_add_func("/session/classify-response/empty-none",
+                    test_classify_empty_none_stop_is_empty_fail);
+    g_test_add_func("/session/classify-response/text-max-tokens",
+                    test_classify_text_with_max_tokens_is_still_text);
+    g_test_add_func("/session/classify-response/idempotent",
+                    test_classify_is_idempotent);
+    g_test_add_func("/session/classify-response/no-mutation",
+                    test_classify_does_not_mutate_response);
+    g_test_add_func("/session/classify-response/every-stop-reason",
+                    test_classify_every_stop_reason_is_classified);
 
     return g_test_run();
 }

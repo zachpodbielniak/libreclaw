@@ -449,4 +449,68 @@ gint lc_session_get_last_output_tokens(LcSession *self);
  */
 gint lc_session_get_last_stop_reason(LcSession *self);
 
+/* =========================================================================
+ * AI response classification
+ *
+ * The session dispatch path routes AiResponse objects into one of a small
+ * number of buckets.  The classification is factored out into a pure
+ * function so it can be unit-tested without running the full session
+ * pipeline.
+ * ========================================================================= */
+
+/**
+ * LcResponseClass:
+ * @LC_RESPONSE_CLASS_INVALID: the response pointer is %NULL.  This is a
+ *   contract violation by the AI client (it should always return either
+ *   a non-%NULL #AiResponse or set a #GError).  Session code must surface
+ *   this as an internal error rather than silently succeed.
+ * @LC_RESPONSE_CLASS_TEXT: the response contains non-empty text content
+ *   and should be dispatched normally to the outbound message pipeline.
+ * @LC_RESPONSE_CLASS_TOOL_LOOP: the response has no text but does contain
+ *   %AI_IS_TOOL_USE content blocks, indicating the AI is mid-agentic-loop
+ *   and libreclaw is expected to execute the tool calls.  Session code
+ *   returns a %NULL outbound message (success, no reply to user).
+ * @LC_RESPONSE_CLASS_EMPTY_OK: the response has neither text nor tool_use
+ *   blocks but carries a clean stop reason (%AI_STOP_REASON_END_TURN or
+ *   %AI_STOP_REASON_TOOL_USE).  This happens legitimately with CLI
+ *   providers such as claude-code --print, where tools have already been
+ *   executed inside the subprocess and the final JSON carries no new
+ *   output.  Session code treats this as a silent success.
+ * @LC_RESPONSE_CLASS_EMPTY_FAIL: the response has neither text nor
+ *   tool_use blocks AND the stop reason signals an abnormal termination
+ *   (%AI_STOP_REASON_MAX_TOKENS, %AI_STOP_REASON_CONTENT_FILTER,
+ *   %AI_STOP_REASON_ERROR, %AI_STOP_REASON_STOP_SEQUENCE, or
+ *   %AI_STOP_REASON_NONE).  Session code surfaces this as an error so
+ *   the user/operator can see that something went wrong.
+ *
+ * Classification for how the session dispatch path should treat an
+ * #AiResponse.  Used by lc_session_classify_ai_response().
+ */
+typedef enum {
+    LC_RESPONSE_CLASS_INVALID = 0,
+    LC_RESPONSE_CLASS_TEXT,
+    LC_RESPONSE_CLASS_TOOL_LOOP,
+    LC_RESPONSE_CLASS_EMPTY_OK,
+    LC_RESPONSE_CLASS_EMPTY_FAIL
+} LcResponseClass;
+
+/**
+ * lc_session_classify_ai_response:
+ * @response: (nullable): the #AiResponse to classify, may be %NULL
+ * @response_text: (nullable): the text extracted from @response by
+ *   ai_response_get_text(), or %NULL
+ *
+ * Classifies an AI response for dispatch handling.  Pure function with
+ * no side effects -- intended for unit tests and as the single source
+ * of truth for the dispatch decision inside the session pipeline.
+ *
+ * Returns: a #LcResponseClass describing how to handle the response
+ */
+LcResponseClass
+lc_session_classify_ai_response(
+    gpointer     response,       /* AiResponse * -- opaque to keep the */
+                                 /* session header free of ai-glib deps */
+    const gchar *response_text
+);
+
 G_END_DECLS
