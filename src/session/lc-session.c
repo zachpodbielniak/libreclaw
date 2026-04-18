@@ -708,6 +708,70 @@ run_session_start_hooks(
     }
 }
 
+/**
+ * lc_session_classify_ai_response:
+ * @response_p: (nullable): the #AiResponse to classify, may be %NULL
+ * @response_text: (nullable): the text extracted from @response via
+ *   ai_response_get_text(), or %NULL
+ *
+ * Pure classifier for AI responses.  See lc-session.h for the full
+ * description of the #LcResponseClass values.
+ *
+ * The decision tree is:
+ *
+ *   response == NULL                            -> INVALID
+ *   response_text != NULL && text is non-empty  -> TEXT
+ *   ai_response_has_tool_use(response)          -> TOOL_LOOP
+ *   stop_reason in {END_TURN, TOOL_USE}         -> EMPTY_OK
+ *   else                                        -> EMPTY_FAIL
+ *
+ * The TOOL_USE stop reason being treated as EMPTY_OK covers an
+ * oddity observed with some CLI providers where the inner loop
+ * records "stopped to call a tool" in the final response even after
+ * the tool has already been executed and removed from the content
+ * blocks.  Without this, legitimate tool-only completions would be
+ * misclassified as failures.
+ *
+ * Returns: the #LcResponseClass
+ */
+LcResponseClass
+lc_session_classify_ai_response(
+    gpointer     response_p,
+    const gchar *response_text
+){
+    AiResponse  *response;
+    AiStopReason stop_reason;
+
+    response = (AiResponse *)response_p;
+
+    if (response == NULL)
+        return LC_RESPONSE_CLASS_INVALID;
+
+    /*
+     * ai_response_get_text() returns NULL when no text content blocks
+     * exist and an empty string is theoretically possible from some
+     * providers.  Both count as "no text" for classification purposes.
+     */
+    if (response_text != NULL && response_text[0] != '\0')
+        return LC_RESPONSE_CLASS_TEXT;
+
+    if (ai_response_has_tool_use(response))
+        return LC_RESPONSE_CLASS_TOOL_LOOP;
+
+    stop_reason = ai_response_get_stop_reason(response);
+
+    if (stop_reason == AI_STOP_REASON_END_TURN ||
+        stop_reason == AI_STOP_REASON_TOOL_USE)
+        return LC_RESPONSE_CLASS_EMPTY_OK;
+
+    /*
+     * AI_STOP_REASON_NONE, MAX_TOKENS, STOP_SEQUENCE, CONTENT_FILTER,
+     * and ERROR all indicate something abnormal when combined with an
+     * empty response.  Surface as a failure so the operator can see it.
+     */
+    return LC_RESPONSE_CLASS_EMPTY_FAIL;
+}
+
 /*
  * Thread function for processing a message synchronously via the
  * AI CLI client. Runs in a GTask worker thread to avoid blocking
@@ -929,35 +993,105 @@ process_message_thread_func(
         return;
     }
 
-    if (response_text == NULL && response != NULL &&
-        ai_response_has_tool_use(response))
+    /*
+     * Classify the response once and dispatch based on the verdict.
+     * See lc_session_classify_ai_response() for the full decision tree.
+     * Keeping the switch exhaustive (no default) is deliberate: adding a
+     * new LcResponseClass member will cause a compile warning here so we
+     * cannot silently miss a case in the future.
+     */
     {
-        /*
-         * The response contained tool_use blocks but no text content.
-         * This is valid behavior -- the AI may be performing tool calls
-         * (e.g., reading files) before producing a text response.
-         * Return success with no outbound message.
-         */
-        g_info("Session '%s': response contained tool use but no text "
-               "(stop_reason=%s)",
-               self->session_key,
-               ai_stop_reason_to_string(
-                   ai_response_get_stop_reason(response)));
+        LcResponseClass cls;
+        const gchar    *stop_name;
 
-        self->last_activity = g_get_real_time() / G_USEC_PER_SEC;
-        self->state = LC_SESSION_STATE_IDLE;
-        g_task_return_pointer(task, NULL, NULL);
-        return;
-    }
+        cls = lc_session_classify_ai_response(response, response_text);
 
-    if (response_text == NULL) {
-        /* Response had neither text nor tool_use -- genuinely empty */
-        self->state = LC_SESSION_STATE_ERROR;
-        g_task_return_new_error(task,
-                                LC_ERROR,
-                                LC_ERROR_AI_PARSE,
-                                "AI response contained no text content");
-        return;
+        stop_name = response != NULL
+            ? ai_stop_reason_to_string(ai_response_get_stop_reason(response))
+            : "<null>";
+
+        switch (cls) {
+        case LC_RESPONSE_CLASS_INVALID:
+            /*
+             * ai-glib returned (NULL, NULL) -- neither a response nor
+             * an error.  This is a contract violation but surface it as
+             * a real error rather than silently dereferencing NULL.
+             */
+            g_warning("Session '%s': AI client returned no response and "
+                      "no error (model=%s)",
+                      self->session_key,
+                      used_model ? used_model : "<unknown>");
+            self->state = LC_SESSION_STATE_ERROR;
+            g_task_return_new_error(task,
+                                    LC_ERROR,
+                                    LC_ERROR_AI_PARSE,
+                                    "AI client returned neither a response "
+                                    "nor an error (internal error)");
+            return;
+
+        case LC_RESPONSE_CLASS_TOOL_LOOP:
+            /*
+             * Tool_use blocks are present but no text: the AI is
+             * mid-agentic-loop.  Return a NULL outbound message --
+             * the caller is responsible for executing the tool
+             * calls and looping back.  This branch is reachable with
+             * native API providers; CLI providers (claude-code,
+             * opencode) execute tools inside the subprocess before
+             * returning so they generally land in EMPTY_OK instead.
+             */
+            g_info("Session '%s': tool-use response without text "
+                   "(stop_reason=%s, model=%s)",
+                   self->session_key, stop_name,
+                   used_model ? used_model : "<unknown>");
+            self->last_activity = g_get_real_time() / G_USEC_PER_SEC;
+            self->state = LC_SESSION_STATE_IDLE;
+            g_task_return_pointer(task, NULL, NULL);
+            return;
+
+        case LC_RESPONSE_CLASS_EMPTY_OK:
+            /*
+             * CLI provider tool-only path: the subprocess executed
+             * tools internally and the final --print JSON carries no
+             * text and no tool_use blocks, but a clean stop reason.
+             * This is a legitimate success with no outbound message.
+             * We log at info level with enough context (model,
+             * stop_reason) that operators can tell apart "tool-only
+             * success" from "something actually failed" in the logs.
+             */
+            g_info("Session '%s': empty response accepted "
+                   "(stop_reason=%s, model=%s) -- CLI tool-only path",
+                   self->session_key, stop_name,
+                   used_model ? used_model : "<unknown>");
+            self->last_activity = g_get_real_time() / G_USEC_PER_SEC;
+            self->state = LC_SESSION_STATE_IDLE;
+            g_task_return_pointer(task, NULL, NULL);
+            return;
+
+        case LC_RESPONSE_CLASS_EMPTY_FAIL:
+            /*
+             * Empty response with a bad stop reason: max_tokens,
+             * content_filter, error, stop_sequence, or the still-
+             * generating "none" value.  Surface as an error so the
+             * operator can diagnose rather than hiding it behind a
+             * silent success.
+             */
+            g_warning("Session '%s': empty AI response with abnormal "
+                      "stop reason '%s' (model=%s)",
+                      self->session_key, stop_name,
+                      used_model ? used_model : "<unknown>");
+            self->state = LC_SESSION_STATE_ERROR;
+            g_task_return_new_error(task,
+                                    LC_ERROR,
+                                    LC_ERROR_AI_PARSE,
+                                    "AI response contained no text content "
+                                    "(stop_reason=%s)",
+                                    stop_name);
+            return;
+
+        case LC_RESPONSE_CLASS_TEXT:
+            /* fall through to the normal text dispatch below */
+            break;
+        }
     }
 
     /* Strip leading/trailing whitespace from AI response */
