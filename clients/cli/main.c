@@ -263,6 +263,7 @@ generate_systemd_service(void)
         "ExecStart=/usr/bin/bash -c 'source %%h/.bashrc && exec %s -c %%h/.libreclaw/config.yaml'\n"
         "Restart=on-failure\n"
         "RestartSec=10\n"
+        "TimeoutStartSec=900\n"
         "Environment=PATH=%s\n"
         "Environment=LC_PLUGIN_PATH=%%h/.config/libreclaw/plugins\n"
         "\n"

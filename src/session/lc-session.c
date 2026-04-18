@@ -929,16 +929,20 @@ process_message_thread_func(
         return;
     }
 
-    if (response_text == NULL && response != NULL &&
-        ai_response_has_tool_use(response))
-    {
+    if (response_text == NULL && response != NULL) {
         /*
-         * The response contained tool_use blocks but no text content.
-         * This is valid behavior -- the AI may be performing tool calls
-         * (e.g., reading files) before producing a text response.
-         * Return success with no outbound message.
+         * No text content but a valid response object. This covers two
+         * cases:
+         *   1. Native API: response has tool_use blocks (AI is mid-agentic
+         *      loop, tools haven't run yet).
+         *   2. CLI provider (claude-code): tools were already executed by
+         *      the subprocess; the final --print JSON has no tool_use
+         *      blocks and no text. ai_response_has_tool_use() would return
+         *      FALSE here even though tools did run.
+         * Both are valid tool-only responses -- return success with no
+         * outbound message.
          */
-        g_info("Session '%s': response contained tool use but no text "
+        g_info("Session '%s': tool-only response, no text "
                "(stop_reason=%s)",
                self->session_key,
                ai_stop_reason_to_string(
@@ -947,16 +951,6 @@ process_message_thread_func(
         self->last_activity = g_get_real_time() / G_USEC_PER_SEC;
         self->state = LC_SESSION_STATE_IDLE;
         g_task_return_pointer(task, NULL, NULL);
-        return;
-    }
-
-    if (response_text == NULL) {
-        /* Response had neither text nor tool_use -- genuinely empty */
-        self->state = LC_SESSION_STATE_ERROR;
-        g_task_return_new_error(task,
-                                LC_ERROR,
-                                LC_ERROR_AI_PARSE,
-                                "AI response contained no text content");
         return;
     }
 
