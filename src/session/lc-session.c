@@ -884,6 +884,69 @@ process_message_thread_func(
                     final_body = g_strdup(body);
             }
         }
+
+        /*
+         * Attachment augmentation: when the channel downloaded media
+         * to a local path (LcAttachment.file_path is set), append a
+         * structured note listing each file.  The AI provider (e.g.
+         * claude-code) can then open the path with its Read tool
+         * instead of replying "I cannot see the attached file".
+         *
+         * Only attachments with a real file_path are listed; metadata-
+         * only attachments (download failed, feature disabled) are
+         * skipped since the path would be unreadable.
+         */
+        {
+            GPtrArray *atts = lc_inbound_message_get_attachments(msg);
+
+            if (atts != NULL && atts->len > 0) {
+                g_autoptr(GString) note = g_string_new(NULL);
+                guint              i;
+                guint              listed = 0;
+
+                for (i = 0; i < atts->len; i++) {
+                    LcAttachment *att  = g_ptr_array_index(atts, i);
+                    const gchar  *path = lc_attachment_get_file_path(att);
+                    const gchar  *name;
+                    const gchar  *mime;
+                    gint64        size;
+
+                    if (path == NULL || path[0] == '\0')
+                        continue;
+
+                    name = lc_attachment_get_filename(att);
+                    mime = lc_attachment_get_mime_type(att);
+                    size = lc_attachment_get_size(att);
+
+                    if (listed == 0) {
+                        g_string_append(note,
+                            "\n\n"
+                            "The user's message included one or more "
+                            "attachments.  Each file has been downloaded "
+                            "locally and is available for you to open with "
+                            "the Read tool:\n");
+                    }
+
+                    g_string_append_printf(
+                        note,
+                        "  - path: %s\n"
+                        "    filename: %s\n"
+                        "    mime: %s\n"
+                        "    size_bytes: %" G_GINT64_FORMAT "\n",
+                        path,
+                        name ? name : "(unknown)",
+                        mime ? mime : "application/octet-stream",
+                        size);
+                    listed++;
+                }
+
+                if (listed > 0) {
+                    g_autofree gchar *old = final_body;
+                    final_body = g_strconcat(
+                        old ? old : "", note->str, NULL);
+                }
+            }
+        }
     }
 
     /*

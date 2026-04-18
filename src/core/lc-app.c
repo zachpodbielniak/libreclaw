@@ -1793,6 +1793,23 @@ lc_app_run(LcApp *self)
 
     g_info("Configuration loaded successfully");
 
+    /* ---- 1a. Purge stale attachment downloads from previous runs ----
+     * Removes per-event subdirectories in the configured tmpdir whose
+     * mtime is older than cleanup_after_seconds.  Silent no-op when
+     * the feature is disabled or the directory doesn't exist.  We do
+     * this BEFORE channels start so the tmpdir is tidy by the time
+     * any new media events arrive. */
+    {
+        const LcAttachmentsConfig *att_cfg;
+
+        att_cfg = lc_config_get_attachments_config(self->config);
+        if (att_cfg != NULL &&
+            lc_attachments_config_get_enabled(att_cfg))
+        {
+            lc_attachments_config_purge_tmpdir(att_cfg);
+        }
+    }
+
     /* ---- 1b. Initialize OTel exporter if enabled ---- */
     if (lc_config_get_otel_enabled(self->config)) {
         lc_otel_init(lc_config_get_otel_endpoint(self->config),
@@ -2220,6 +2237,19 @@ lc_app_run(LcApp *self)
 
         matrix = lc_matrix_channel_new(homeserver, user_id,
                                        access_token, require_mention);
+
+        /*
+         * Install the global attachments configuration (if any) so
+         * inbound media events are downloaded to the configured
+         * tmpdir and exposed to the AI via the LcInboundMessage
+         * attachment list.  Passing NULL leaves downloading disabled.
+         */
+        {
+            const LcAttachmentsConfig *att_cfg;
+
+            att_cfg = lc_config_get_attachments_config(self->config);
+            lc_matrix_channel_set_attachments_config(matrix, att_cfg);
+        }
 
         /* optional: access token from file (expand ~ to home dir) */
         token_file = lc_config_get_channel_string(self->config, "matrix",

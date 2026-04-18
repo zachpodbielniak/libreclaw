@@ -135,6 +135,22 @@ lc_matrix_channel_set_reply_context_limit(
 );
 
 /**
+ * lc_matrix_channel_set_attachments_config:
+ * @self: an #LcMatrixChannel
+ * @config: (nullable): the configuration, or %NULL to disable downloading
+ *
+ * Installs a deep copy of the attachments configuration.  When set and
+ * enabled, media events have their mxc:// contents downloaded to the
+ * configured tmpdir so the session pipeline can reference the local
+ * path from the AI prompt.  Passing %NULL disables downloading.
+ */
+void
+lc_matrix_channel_set_attachments_config(
+    LcMatrixChannel           *self,
+    const LcAttachmentsConfig *config
+);
+
+/**
  * lc_matrix_channel_get_homeserver:
  * @self: an #LcMatrixChannel
  *

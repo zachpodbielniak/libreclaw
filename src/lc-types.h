@@ -66,6 +66,9 @@ typedef struct _LcPluginManager LcPluginManager;
 /* Database types (LcDatabase is an interface) */
 typedef struct _LcDatabase LcDatabase;
 
+/* Attachments config (channel file downloads into tmpdir) */
+typedef struct _LcAttachmentsConfig LcAttachmentsConfig;
+
 /* Audio types (STT/TTS interfaces and manager) */
 typedef struct _LcAudioConfig LcAudioConfig;
 typedef struct _LcSttProvider LcSttProvider;

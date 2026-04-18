@@ -1956,6 +1956,310 @@ test_recovery_live_disconnect_cancels_sync_cleanly(void)
 }
 
 /* ========================================================================= */
+/* /matrix-channel/attachments                                               */
+/*                                                                           */
+/* These mirror the parse_mxc_uri() + sanitize_filename() helpers inside    */
+/* lc-matrix-channel.c.  They are static so we cannot call them directly,   */
+/* but the logic is security-sensitive (path traversal defence) and must    */
+/* stay covered.  Any change to the helpers should be mirrored here.        */
+/* ========================================================================= */
+
+/*
+ * Mirror of parse_mxc_uri from lc-matrix-channel.c.  Splits an
+ * mxc://server/media_id URI into its two components.
+ */
+static gboolean
+mirror_parse_mxc_uri(
+    const gchar  *mxc,
+    gchar       **server_out,
+    gchar       **media_out
+){
+    const gchar *rest;
+    const gchar *slash;
+
+    *server_out = NULL;
+    *media_out  = NULL;
+
+    if (mxc == NULL)
+        return FALSE;
+    if (!g_str_has_prefix(mxc, "mxc://"))
+        return FALSE;
+
+    rest  = mxc + 6;
+    slash = strchr(rest, '/');
+    if (slash == NULL || slash == rest || *(slash + 1) == '\0')
+        return FALSE;
+
+    *server_out = g_strndup(rest, (gsize)(slash - rest));
+    *media_out  = g_strdup(slash + 1);
+    return TRUE;
+}
+
+static void
+test_mxc_parse_well_formed(void)
+{
+    g_autofree gchar *server = NULL;
+    g_autofree gchar *media  = NULL;
+
+    g_assert_true(mirror_parse_mxc_uri(
+        "mxc://matrix.example.com/ABCDEF123",
+        &server, &media));
+    g_assert_cmpstr(server, ==, "matrix.example.com");
+    g_assert_cmpstr(media,  ==, "ABCDEF123");
+}
+
+static void
+test_mxc_parse_null_uri(void)
+{
+    gchar *server = NULL;
+    gchar *media  = NULL;
+
+    g_assert_false(mirror_parse_mxc_uri(NULL, &server, &media));
+    g_assert_null(server);
+    g_assert_null(media);
+}
+
+static void
+test_mxc_parse_missing_prefix(void)
+{
+    gchar *server = NULL;
+    gchar *media  = NULL;
+
+    g_assert_false(mirror_parse_mxc_uri(
+        "https://matrix.example.com/ABCDEF", &server, &media));
+    g_assert_null(server);
+    g_assert_null(media);
+}
+
+static void
+test_mxc_parse_missing_slash(void)
+{
+    gchar *server = NULL;
+    gchar *media  = NULL;
+
+    g_assert_false(mirror_parse_mxc_uri(
+        "mxc://matrix.example.com", &server, &media));
+    g_assert_null(server);
+    g_assert_null(media);
+}
+
+static void
+test_mxc_parse_empty_server(void)
+{
+    gchar *server = NULL;
+    gchar *media  = NULL;
+
+    g_assert_false(mirror_parse_mxc_uri(
+        "mxc:///mediaid", &server, &media));
+    g_assert_null(server);
+    g_assert_null(media);
+}
+
+static void
+test_mxc_parse_empty_media_id(void)
+{
+    gchar *server = NULL;
+    gchar *media  = NULL;
+
+    g_assert_false(mirror_parse_mxc_uri(
+        "mxc://server/", &server, &media));
+    g_assert_null(server);
+    g_assert_null(media);
+}
+
+static void
+test_mxc_parse_media_id_with_slashes(void)
+{
+    g_autofree gchar *server = NULL;
+    g_autofree gchar *media  = NULL;
+
+    /*
+     * Matrix media IDs technically should not contain slashes but we
+     * tolerate them rather than rejecting the URI: strchr finds the
+     * FIRST slash so "mxc://server/a/b" yields media_id = "a/b".
+     */
+    g_assert_true(mirror_parse_mxc_uri(
+        "mxc://server.com/a/b", &server, &media));
+    g_assert_cmpstr(server, ==, "server.com");
+    g_assert_cmpstr(media,  ==, "a/b");
+}
+
+/* ---- sanitize_filename mirror ------------------------------------------- */
+
+/*
+ * Mirror of sanitize_filename from lc-matrix-channel.c.  Rewrites any
+ * path-traversal or unsafe characters with underscores and falls back
+ * to a stem when the input is empty.
+ */
+static gchar *
+mirror_sanitize_filename(
+    const gchar *raw,
+    const gchar *fallback,
+    const gchar *fallback_ext
+){
+    GString     *sb;
+    const gchar *p;
+    g_autofree gchar *owned_basename = NULL;
+    const gchar *basename;
+    gchar       *tmp;
+    gsize        i;
+
+    if (raw == NULL || raw[0] == '\0')
+        raw = fallback;
+
+    owned_basename = g_path_get_basename(raw);
+    basename = owned_basename;
+
+    sb = g_string_new(NULL);
+    for (p = basename; *p != '\0'; p++) {
+        guchar c = (guchar)*p;
+
+        if (c < 0x20 || c == 0x7f ||
+            c == '/' || c == '\\' ||
+            c == ':' || c == '*'  ||
+            c == '?' || c == '"'  ||
+            c == '<' || c == '>'  ||
+            c == '|')
+        {
+            g_string_append_c(sb, '_');
+        } else {
+            g_string_append_c(sb, (gchar)c);
+        }
+    }
+
+    if (g_strstr_len(sb->str, -1, "..") != NULL) {
+        tmp = g_strdup(sb->str);
+        for (i = 0; tmp[i] != '\0'; i++) {
+            if (i > 0 && tmp[i - 1] == '.' && tmp[i] == '.')
+                tmp[i] = '_';
+        }
+        g_string_assign(sb, tmp);
+        g_free(tmp);
+    }
+
+    if (sb->len == 0)
+        g_string_assign(sb, fallback);
+
+    if (fallback_ext != NULL && strchr(sb->str, '.') == NULL)
+        g_string_append(sb, fallback_ext);
+
+    return g_string_free(sb, FALSE);
+}
+
+static void
+test_sanitize_plain_filename(void)
+{
+    g_autofree gchar *s = NULL;
+    s = mirror_sanitize_filename("cat.png", "att", NULL);
+    g_assert_cmpstr(s, ==, "cat.png");
+}
+
+static void
+test_sanitize_null_uses_fallback(void)
+{
+    g_autofree gchar *s = NULL;
+    s = mirror_sanitize_filename(NULL, "att", NULL);
+    g_assert_cmpstr(s, ==, "att");
+}
+
+static void
+test_sanitize_empty_uses_fallback(void)
+{
+    g_autofree gchar *s = NULL;
+    s = mirror_sanitize_filename("", "att", NULL);
+    g_assert_cmpstr(s, ==, "att");
+}
+
+static void
+test_sanitize_strips_directory_prefix(void)
+{
+    /* g_path_get_basename keeps only the last component */
+    g_autofree gchar *s = NULL;
+    s = mirror_sanitize_filename("sub/dir/file.txt", "att", NULL);
+    g_assert_cmpstr(s, ==, "file.txt");
+}
+
+static void
+test_sanitize_path_traversal_neutralised(void)
+{
+    /*
+     * A literal "../foo" as the filename would survive g_path_get_basename
+     * (which gives us "foo").  More importantly, "...txt" (three dots) and
+     * similar must have any ".." sequence broken up so no traversal
+     * payload survives.
+     */
+    g_autofree gchar *s1 = NULL;
+    g_autofree gchar *s2 = NULL;
+
+    s1 = mirror_sanitize_filename("foo..bar", "att", NULL);
+    /* "foo..bar" -> one ".." sequence -> replaced with "_" */
+    g_assert_null(g_strstr_len(s1, -1, ".."));
+
+    s2 = mirror_sanitize_filename("..", "att", NULL);
+    g_assert_null(g_strstr_len(s2, -1, ".."));
+}
+
+static void
+test_sanitize_unsafe_chars_replaced(void)
+{
+    g_autofree gchar *s = NULL;
+
+    /*
+     * Backslash, colon, pipe, question mark, asterisk, quotes, angle
+     * brackets, and any control chars must turn into underscores.
+     */
+    s = mirror_sanitize_filename("bad:name?here.txt", "att", NULL);
+    g_assert_nonnull(g_strstr_len(s, -1, "_"));
+    g_assert_null(g_strstr_len(s, -1, ":"));
+    g_assert_null(g_strstr_len(s, -1, "?"));
+}
+
+static void
+test_sanitize_control_char_replaced(void)
+{
+    /* Embedded NUL is impossible to test (it would terminate the
+     * string), but any ASCII control char < 0x20 is in scope. */
+    g_autofree gchar *s = NULL;
+    s = mirror_sanitize_filename("pre\x07post.txt", "att", NULL);
+    g_assert_null(g_strstr_len(s, -1, "\x07"));
+    g_assert_nonnull(g_strstr_len(s, -1, "_"));
+}
+
+static void
+test_sanitize_appends_extension_when_none(void)
+{
+    g_autofree gchar *s = NULL;
+
+    s = mirror_sanitize_filename("photo", "att", ".png");
+    g_assert_cmpstr(s, ==, "photo.png");
+}
+
+static void
+test_sanitize_preserves_existing_extension(void)
+{
+    g_autofree gchar *s = NULL;
+
+    /* Already has ".jpeg" -- do not append another ".png" */
+    s = mirror_sanitize_filename("photo.jpeg", "att", ".png");
+    g_assert_cmpstr(s, ==, "photo.jpeg");
+}
+
+static void
+test_sanitize_all_bad_chars_yields_nonempty(void)
+{
+    /*
+     * A filename composed entirely of forbidden bytes must still
+     * resolve to something printable rather than an empty string
+     * (which would break g_build_filename).
+     */
+    g_autofree gchar *s = NULL;
+    s = mirror_sanitize_filename("????", "att", NULL);
+    g_assert_cmpuint(strlen(s), >, 0);
+    /* Each '?' becomes '_', so result is "____" */
+    g_assert_cmpstr(s, ==, "____");
+}
+
+/* ========================================================================= */
 /* main                                                                      */
 /* ========================================================================= */
 
@@ -2133,6 +2437,43 @@ main(int argc, char *argv[])
                     test_recovery_dispose_without_connect_is_safe);
     g_test_add_func("/matrix-channel/recovery/dispose-round-trip",
                     test_recovery_dispose_round_trip_is_safe);
+
+    /* Attachments: mxc URI parsing + filename sanitisation */
+    g_test_add_func("/matrix-channel/attachments/mxc/well-formed",
+                    test_mxc_parse_well_formed);
+    g_test_add_func("/matrix-channel/attachments/mxc/null",
+                    test_mxc_parse_null_uri);
+    g_test_add_func("/matrix-channel/attachments/mxc/missing-prefix",
+                    test_mxc_parse_missing_prefix);
+    g_test_add_func("/matrix-channel/attachments/mxc/missing-slash",
+                    test_mxc_parse_missing_slash);
+    g_test_add_func("/matrix-channel/attachments/mxc/empty-server",
+                    test_mxc_parse_empty_server);
+    g_test_add_func("/matrix-channel/attachments/mxc/empty-media-id",
+                    test_mxc_parse_empty_media_id);
+    g_test_add_func("/matrix-channel/attachments/mxc/media-id-with-slashes",
+                    test_mxc_parse_media_id_with_slashes);
+
+    g_test_add_func("/matrix-channel/attachments/sanitize/plain",
+                    test_sanitize_plain_filename);
+    g_test_add_func("/matrix-channel/attachments/sanitize/null",
+                    test_sanitize_null_uses_fallback);
+    g_test_add_func("/matrix-channel/attachments/sanitize/empty",
+                    test_sanitize_empty_uses_fallback);
+    g_test_add_func("/matrix-channel/attachments/sanitize/strips-dir",
+                    test_sanitize_strips_directory_prefix);
+    g_test_add_func("/matrix-channel/attachments/sanitize/no-traversal",
+                    test_sanitize_path_traversal_neutralised);
+    g_test_add_func("/matrix-channel/attachments/sanitize/bad-chars",
+                    test_sanitize_unsafe_chars_replaced);
+    g_test_add_func("/matrix-channel/attachments/sanitize/control-char",
+                    test_sanitize_control_char_replaced);
+    g_test_add_func("/matrix-channel/attachments/sanitize/append-ext",
+                    test_sanitize_appends_extension_when_none);
+    g_test_add_func("/matrix-channel/attachments/sanitize/preserve-ext",
+                    test_sanitize_preserves_existing_extension);
+    g_test_add_func("/matrix-channel/attachments/sanitize/all-bad-nonempty",
+                    test_sanitize_all_bad_chars_yields_nonempty);
 
     /* Recovery (live integration tests with a mock Matrix server) */
     g_test_add_func("/matrix-channel/recovery/live/sync-connects-and-presence",

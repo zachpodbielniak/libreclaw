@@ -64,6 +64,7 @@
 #include "config/lc-room-config.h"
 #include "config/lc-provider-config.h"
 #include "config/lc-audio-config.h"
+#include "config/lc-attachments-config.h"
 
 #include "cron/lc-cron-job.h"
 #include "cron/lc-cron-scheduler.h"

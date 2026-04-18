@@ -2586,6 +2586,184 @@ test_config_progress_existing_rooms_get_defaults(void)
 }
 
 /* ========================================================================= */
+/* /config/attachments                                                       */
+/*                                                                           */
+/* Tests for the attachments YAML section parser.  End-to-end: write a      */
+/* YAML file, load it via lc_config_load_from_path(), then assert the      */
+/* LcAttachmentsConfig fields via the public getters.                       */
+/* ========================================================================= */
+
+static const gchar *TEST_CONFIG_NO_ATTACHMENTS =
+    "agent:\n"
+    "  name: a\n"
+    "  workspace: /tmp/w\n"
+    "ai:\n"
+    "  model: sonnet\n";
+
+static const gchar *TEST_CONFIG_ATTACHMENTS_DEFAULTS =
+    "agent:\n"
+    "  name: a\n"
+    "  workspace: /tmp/w\n"
+    "ai:\n"
+    "  model: sonnet\n"
+    "attachments: {}\n";     /* empty section -> enabled=TRUE + defaults */
+
+static const gchar *TEST_CONFIG_ATTACHMENTS_FULL =
+    "agent:\n"
+    "  name: a\n"
+    "  workspace: /tmp/w\n"
+    "ai:\n"
+    "  model: sonnet\n"
+    "attachments:\n"
+    "  enabled: true\n"
+    "  tmpdir: /var/tmp/att-unit\n"
+    "  max_size_mb: 25\n"
+    "  cleanup_after_seconds: 120\n";
+
+static const gchar *TEST_CONFIG_ATTACHMENTS_DISABLED =
+    "agent:\n"
+    "  name: a\n"
+    "  workspace: /tmp/w\n"
+    "ai:\n"
+    "  model: sonnet\n"
+    "attachments:\n"
+    "  enabled: false\n"
+    "  tmpdir: /var/tmp/att-unit\n";
+
+static const gchar *TEST_CONFIG_ATTACHMENTS_NEGATIVE =
+    "agent:\n"
+    "  name: a\n"
+    "  workspace: /tmp/w\n"
+    "ai:\n"
+    "  model: sonnet\n"
+    "attachments:\n"
+    "  enabled: yes\n"
+    "  max_size_mb: -5\n"
+    "  cleanup_after_seconds: -10\n";
+
+static LcConfig *
+load_yaml_string(const gchar *yaml)
+{
+    LcConfig *cfg;
+    GError   *err  = NULL;
+    gchar    *path = NULL;
+    gboolean  ok;
+
+    ok = write_temp_config_str(yaml, &path, &err);
+    if (!ok)
+        g_error("failed to write temp config: %s",
+                err ? err->message : "unknown");
+
+    cfg = lc_config_new();
+    g_assert_true(lc_config_load_from_path(cfg, path, &err));
+    g_assert_no_error(err);
+
+    g_unlink(path);
+    g_free(path);
+
+    return cfg;
+}
+
+static void
+test_config_attachments_absent(void)
+{
+    g_autoptr(LcConfig)            cfg = NULL;
+    const LcAttachmentsConfig     *ac;
+
+    cfg = load_yaml_string(TEST_CONFIG_NO_ATTACHMENTS);
+
+    ac = lc_config_get_attachments_config(cfg);
+    g_assert_null(ac);
+}
+
+static void
+test_config_attachments_defaults(void)
+{
+    g_autoptr(LcConfig)            cfg = NULL;
+    const LcAttachmentsConfig     *ac;
+
+    cfg = load_yaml_string(TEST_CONFIG_ATTACHMENTS_DEFAULTS);
+
+    ac = lc_config_get_attachments_config(cfg);
+    g_assert_nonnull(ac);
+
+    /*
+     * Presence-with-no-fields means the operator intended to turn
+     * attachments on and accept defaults for everything.
+     */
+    g_assert_true(lc_attachments_config_get_enabled(ac));
+    g_assert_cmpstr(lc_attachments_config_get_tmpdir(ac), ==,
+                    LC_ATTACHMENTS_CONFIG_DEFAULT_TMPDIR);
+    g_assert_cmpuint(
+        lc_attachments_config_get_max_size_mb(ac), ==,
+        LC_ATTACHMENTS_CONFIG_DEFAULT_MAX_SIZE_MB);
+    g_assert_cmpuint(
+        lc_attachments_config_get_cleanup_after_seconds(ac), ==,
+        LC_ATTACHMENTS_CONFIG_DEFAULT_TTL_SECS);
+}
+
+static void
+test_config_attachments_explicit(void)
+{
+    g_autoptr(LcConfig)            cfg = NULL;
+    const LcAttachmentsConfig     *ac;
+
+    cfg = load_yaml_string(TEST_CONFIG_ATTACHMENTS_FULL);
+
+    ac = lc_config_get_attachments_config(cfg);
+    g_assert_nonnull(ac);
+
+    g_assert_true(lc_attachments_config_get_enabled(ac));
+    g_assert_cmpstr(lc_attachments_config_get_tmpdir(ac), ==,
+                    "/var/tmp/att-unit");
+    g_assert_cmpuint(lc_attachments_config_get_max_size_mb(ac), ==, 25);
+    g_assert_cmpuint(
+        lc_attachments_config_get_cleanup_after_seconds(ac), ==, 120);
+}
+
+static void
+test_config_attachments_disabled(void)
+{
+    g_autoptr(LcConfig)            cfg = NULL;
+    const LcAttachmentsConfig     *ac;
+
+    cfg = load_yaml_string(TEST_CONFIG_ATTACHMENTS_DISABLED);
+
+    ac = lc_config_get_attachments_config(cfg);
+    g_assert_nonnull(ac);
+
+    g_assert_false(lc_attachments_config_get_enabled(ac));
+    /* tmpdir still honoured so it can be used for purge later */
+    g_assert_cmpstr(lc_attachments_config_get_tmpdir(ac), ==,
+                    "/var/tmp/att-unit");
+}
+
+static void
+test_config_attachments_negative_values_clamped(void)
+{
+    g_autoptr(LcConfig)            cfg = NULL;
+    const LcAttachmentsConfig     *ac;
+
+    /*
+     * Negative numbers in YAML must clamp to 0, which in turn trips the
+     * "use default" branch in the constructor.  User error -> sane
+     * defaults, not a broken config.
+     */
+    cfg = load_yaml_string(TEST_CONFIG_ATTACHMENTS_NEGATIVE);
+
+    ac = lc_config_get_attachments_config(cfg);
+    g_assert_nonnull(ac);
+
+    g_assert_true(lc_attachments_config_get_enabled(ac));
+    g_assert_cmpuint(
+        lc_attachments_config_get_max_size_mb(ac), ==,
+        LC_ATTACHMENTS_CONFIG_DEFAULT_MAX_SIZE_MB);
+    g_assert_cmpuint(
+        lc_attachments_config_get_cleanup_after_seconds(ac), ==,
+        LC_ATTACHMENTS_CONFIG_DEFAULT_TTL_SECS);
+}
+
+/* ========================================================================= */
 /* main                                                                      */
 /* ========================================================================= */
 
@@ -2712,6 +2890,17 @@ main(int argc, char *argv[])
                     test_config_progress_defaults_no_key);
     g_test_add_func("/config/progress-existing-rooms-get-defaults",
                     test_config_progress_existing_rooms_get_defaults);
+
+    g_test_add_func("/config/attachments/absent-returns-null",
+                    test_config_attachments_absent);
+    g_test_add_func("/config/attachments/default-values",
+                    test_config_attachments_defaults);
+    g_test_add_func("/config/attachments/explicit-values",
+                    test_config_attachments_explicit);
+    g_test_add_func("/config/attachments/disabled",
+                    test_config_attachments_disabled);
+    g_test_add_func("/config/attachments/negative-values-clamped",
+                    test_config_attachments_negative_values_clamped);
 
     return g_test_run();
 }

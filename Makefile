@@ -62,6 +62,7 @@ PUBLIC_HEADERS = \
 	$(SRCDIR)/config/lc-room-config.h \
 	$(SRCDIR)/config/lc-provider-config.h \
 	$(SRCDIR)/config/lc-audio-config.h \
+	$(SRCDIR)/config/lc-attachments-config.h \
 	$(SRCDIR)/cron/lc-cron-scheduler.h \
 	$(SRCDIR)/cron/lc-cron-job.h \
 	$(SRCDIR)/command/lc-command.h \
@@ -124,6 +125,7 @@ LIB_SOURCES = \
 	$(SRCDIR)/config/lc-room-config.c \
 	$(SRCDIR)/config/lc-provider-config.c \
 	$(SRCDIR)/config/lc-audio-config.c \
+	$(SRCDIR)/config/lc-attachments-config.c \
 	$(SRCDIR)/cron/lc-cron-scheduler.c \
 	$(SRCDIR)/cron/lc-cron-job.c \
 	$(SRCDIR)/command/lc-command.c \

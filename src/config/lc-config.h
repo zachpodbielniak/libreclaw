@@ -885,6 +885,22 @@ lc_config_get_matrix_room_configs(LcConfig *self);
 GPtrArray *
 lc_config_get_webhook_endpoints(LcConfig *self);
 
+/* ---- Attachments configuration ---- */
+
+/**
+ * lc_config_get_attachments_config:
+ * @self: an #LcConfig
+ *
+ * Retrieves the global attachments configuration parsed from the
+ * top-level `attachments:` YAML mapping.  The returned object is
+ * owned by the #LcConfig and must not be freed by the caller.
+ *
+ * Returns: (transfer none) (nullable): the configuration, or %NULL
+ *   when no `attachments:` section is present
+ */
+const LcAttachmentsConfig *
+lc_config_get_attachments_config(LcConfig *self);
+
 /* ---- Audio configuration ---- */
 
 const LcAudioConfig *

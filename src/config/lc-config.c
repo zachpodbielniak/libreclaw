@@ -96,6 +96,10 @@ struct _LcConfig {
     GHashTable      *channel_audio_configs;  /* channel_id -> LcAudioConfig* */
     gboolean         channel_audio_parsed;
 
+    /* attachments config cache (lazy single-shot parse) */
+    LcAttachmentsConfig *attachments_config;
+    gboolean             attachments_config_parsed;
+
     /* startup notify cache */
     GPtrArray       *startup_notify;         /* (element-type LcStartupNotify) */
 
@@ -368,6 +372,8 @@ lc_config_load_from_path(
     g_clear_pointer(&self->audio_config, lc_audio_config_free);
     self->audio_config_parsed = FALSE;
     g_clear_pointer(&self->channel_audio_configs, g_hash_table_unref);
+    g_clear_pointer(&self->attachments_config, lc_attachments_config_free);
+    self->attachments_config_parsed = FALSE;
     g_clear_pointer(&self->startup_notify, g_ptr_array_unref);
     g_clear_pointer(&self->api_bind_address, g_free);
     g_clear_pointer(&self->api_credentials_file, g_free);
@@ -3534,6 +3540,83 @@ lc_config_get_audio_config(LcConfig *self)
         yaml_node_get_mapping(node));
 
     return self->audio_config;
+}
+
+/* ---- Attachments configuration ----------------------------------------- */
+
+/*
+ * Parse the `attachments:` YAML section into an LcAttachmentsConfig.
+ * All fields are optional -- anything missing falls back to the
+ * compiled-in defaults via lc_attachments_config_new().
+ */
+static LcAttachmentsConfig *
+parse_attachments_config_from_mapping(YamlMapping *att_map)
+{
+    const gchar *enabled_raw;
+    const gchar *tmpdir;
+    gint64       max_size_mb;
+    gint64       cleanup_secs;
+    gboolean     enabled;
+
+    enabled_raw  = yaml_mapping_get_string_member(att_map, "enabled");
+    tmpdir       = yaml_mapping_get_string_member(att_map, "tmpdir");
+    max_size_mb  = yaml_mapping_get_int_member(att_map, "max_size_mb");
+    cleanup_secs = yaml_mapping_get_int_member(att_map, "cleanup_after_seconds");
+
+    /*
+     * Default to enabled when the section is present but "enabled" is
+     * unspecified -- if the operator wrote an attachments: block at all
+     * they presumably want the feature active.  Any explicit
+     * "false"/"no" disables it.
+     */
+    enabled = TRUE;
+    if (enabled_raw != NULL) {
+        enabled = (g_ascii_strcasecmp(enabled_raw, "true") == 0 ||
+                   g_ascii_strcasecmp(enabled_raw, "yes") == 0 ||
+                   g_ascii_strcasecmp(enabled_raw, "on") == 0);
+    }
+
+    /*
+     * yaml_mapping_get_int_member returns 0 when the key is absent,
+     * which maps cleanly onto "use the default" in our constructor.
+     * Negative values are clamped to 0 so user error doesn't produce
+     * a pathological config.
+     */
+    if (max_size_mb  < 0) max_size_mb  = 0;
+    if (cleanup_secs < 0) cleanup_secs = 0;
+
+    return lc_attachments_config_new(
+        enabled,
+        tmpdir,
+        (guint)max_size_mb,
+        (guint)cleanup_secs
+    );
+}
+
+const LcAttachmentsConfig *
+lc_config_get_attachments_config(LcConfig *self)
+{
+    YamlNode *node;
+
+    g_return_val_if_fail(LC_IS_CONFIG(self), NULL);
+
+    if (self->attachments_config_parsed)
+        return self->attachments_config;
+
+    self->attachments_config_parsed = TRUE;
+
+    if (self->root == NULL)
+        return NULL;
+
+    node = yaml_mapping_get_member(self->root, "attachments");
+    if (node == NULL ||
+        yaml_node_get_node_type(node) != YAML_NODE_MAPPING)
+        return NULL;
+
+    self->attachments_config = parse_attachments_config_from_mapping(
+        yaml_node_get_mapping(node));
+
+    return self->attachments_config;
 }
 
 const LcAudioConfig *

@@ -13,6 +13,9 @@
 #include <json-glib/json-glib.h>
 #include <yaml-glib.h>
 
+#include <errno.h>
+#include <string.h>
+
 #define INITIAL_RECONNECT_DELAY_MS (1000)
 #define MAX_RECONNECT_DELAY_MS     (60000)
 #define SYNC_TIMEOUT_MS            (30000)
@@ -71,6 +74,16 @@ struct _LcMatrixChannel
      * never fires.  Zero when unarmed.
      */
     guint           sync_watchdog_id;
+
+    /*
+     * Optional attachments configuration.  When set and enabled, media
+     * events (m.image / m.file / m.audio / m.video / m.sticker) have
+     * their content resolved from mxc:// URIs, downloaded to the
+     * configured tmpdir, and attached to the LcInboundMessage so the
+     * session pipeline can hand the local file path to claude-code.
+     * NULL means "don't download" -- the previous behaviour.
+     */
+    LcAttachmentsConfig *attachments_config;
 };
 
 G_DEFINE_FINAL_TYPE_WITH_CODE(
@@ -88,6 +101,10 @@ static void     clear_sync_watchdog(LcMatrixChannel *self);
 static void     reset_http_session(LcMatrixChannel *self);
 static void     send_presence_online(LcMatrixChannel *self);
 static gboolean on_sync_watchdog_timeout(gpointer user_data);
+static void     try_attach_media(LcMatrixChannel *self,
+                                 JsonObject      *content,
+                                 const gchar     *event_id,
+                                 LcInboundMessage *msg);
 
 /* ========================================================================= */
 /* Helpers                                                                   */
@@ -809,6 +826,479 @@ fetch_reply_context(
 }
 
 /* ========================================================================= */
+/* Attachment download (mxc:// -> local tmpfile)                             */
+/* ========================================================================= */
+
+/**
+ * msgtype_to_attachment_kind:
+ * @msgtype: Matrix message type string from content.msgtype
+ *
+ * Maps a Matrix msgtype onto our LcAttachmentKind enum.  Returns
+ * -1 for non-media message types so callers can short-circuit.
+ */
+static gint
+msgtype_to_attachment_kind(const gchar *msgtype)
+{
+    if (msgtype == NULL)
+        return -1;
+    if (g_strcmp0(msgtype, "m.image") == 0)
+        return LC_ATTACHMENT_KIND_IMAGE;
+    if (g_strcmp0(msgtype, "m.audio") == 0)
+        return LC_ATTACHMENT_KIND_AUDIO;
+    if (g_strcmp0(msgtype, "m.video") == 0)
+        return LC_ATTACHMENT_KIND_VIDEO;
+    if (g_strcmp0(msgtype, "m.file") == 0)
+        return LC_ATTACHMENT_KIND_FILE;
+    /* m.sticker events carry a Matrix image but type="m.sticker" at the
+     * event level (not the content level); we still treat sticker
+     * content as an image attachment. */
+    if (g_strcmp0(msgtype, "m.sticker") == 0)
+        return LC_ATTACHMENT_KIND_IMAGE;
+    return -1;
+}
+
+/**
+ * parse_mxc_uri:
+ * @mxc: an mxc:// URI, e.g. mxc://matrix.example.com/abc123def
+ * @server_name_out: (out) (transfer full): the server part, free with g_free()
+ * @media_id_out:    (out) (transfer full): the media id,  free with g_free()
+ *
+ * Parses a Matrix media content URI into its server name and media ID
+ * components.  Returns %TRUE on a well-formed URI, %FALSE otherwise.
+ * Out parameters are set to %NULL on failure.
+ */
+static gboolean
+parse_mxc_uri(
+    const gchar  *mxc,
+    gchar       **server_name_out,
+    gchar       **media_id_out
+){
+    const gchar *rest;
+    const gchar *slash;
+
+    *server_name_out = NULL;
+    *media_id_out    = NULL;
+
+    if (mxc == NULL)
+        return FALSE;
+
+    if (!g_str_has_prefix(mxc, "mxc://"))
+        return FALSE;
+
+    rest  = mxc + 6;                    /* skip "mxc://" */
+    slash = strchr(rest, '/');
+    if (slash == NULL || slash == rest || *(slash + 1) == '\0')
+        return FALSE;
+
+    *server_name_out = g_strndup(rest, (gsize)(slash - rest));
+    *media_id_out    = g_strdup(slash + 1);
+
+    return TRUE;
+}
+
+/**
+ * sanitize_filename:
+ * @raw: (nullable): the requested filename, possibly %NULL
+ * @fallback: fallback stem (e.g. "attachment") used when @raw is empty
+ * @fallback_ext: (nullable): optional extension (including the dot) to
+ *   append when @raw has none -- e.g. ".png" for image/png responses
+ *
+ * Returns a freshly allocated filename with path-traversal hazards
+ * removed: any '/' or backslash or '..' sequences are rewritten with
+ * underscores, and NUL / control characters are stripped.  Never
+ * returns %NULL.
+ */
+static gchar *
+sanitize_filename(
+    const gchar *raw,
+    const gchar *fallback,
+    const gchar *fallback_ext
+){
+    GString     *sb;
+    const gchar *p;
+    const gchar *basename;
+    g_autofree gchar *owned_basename = NULL;
+
+    if (raw == NULL || raw[0] == '\0')
+        raw = fallback;
+
+    /*
+     * Strip any directory component the sender included -- we only
+     * keep the basename.  g_path_get_basename handles both '/' and
+     * platform separators consistently.
+     */
+    owned_basename = g_path_get_basename(raw);
+    basename = owned_basename;
+
+    sb = g_string_new(NULL);
+    for (p = basename; *p != '\0'; p++) {
+        guchar c = (guchar)*p;
+
+        /*
+         * Reject path traversal, control chars, and characters that
+         * are awkward on common filesystems.  Any rejected byte is
+         * replaced with an underscore so the filename stays legible.
+         */
+        if (c < 0x20 || c == 0x7f ||
+            c == '/' || c == '\\' ||
+            c == ':' || c == '*'  ||
+            c == '?' || c == '"'  ||
+            c == '<' || c == '>'  ||
+            c == '|')
+        {
+            g_string_append_c(sb, '_');
+        } else {
+            g_string_append_c(sb, (gchar)c);
+        }
+    }
+
+    /*
+     * Collapse any ".." sequences: after sanitisation they could only
+     * appear as literal pairs of dots which are fine on disk, but we
+     * still treat them defensively.
+     */
+    if (g_strstr_len(sb->str, -1, "..") != NULL) {
+        gchar *tmp = g_strdup(sb->str);
+        gsize i;
+        for (i = 0; tmp[i] != '\0'; i++) {
+            if (i > 0 && tmp[i - 1] == '.' && tmp[i] == '.')
+                tmp[i] = '_';
+        }
+        g_string_assign(sb, tmp);
+        g_free(tmp);
+    }
+
+    if (sb->len == 0)
+        g_string_assign(sb, fallback);
+
+    if (fallback_ext != NULL && strchr(sb->str, '.') == NULL)
+        g_string_append(sb, fallback_ext);
+
+    return g_string_free(sb, FALSE);
+}
+
+/**
+ * download_attachment_sync:
+ * @self: the matrix channel
+ * @download_url: the resolved HTTPS URL for the media
+ * @dest_path: absolute path where the bytes should be written
+ * @max_bytes: hard cap on response size; bytes beyond this are rejected
+ * @err: (out): return location for a GError
+ *
+ * Performs a synchronous authenticated GET against the Matrix media
+ * endpoint, streaming the body into @dest_path while enforcing the
+ * configured size cap.
+ *
+ * Runs on the matrix sync thread (the GLib main loop) so this call
+ * blocks the sync loop for the duration of the download.  That is
+ * acceptable for the typical 50MB cap but callers who need to scale
+ * to larger media should move this to a worker thread.
+ *
+ * Returns: %TRUE on success, %FALSE on any error
+ */
+static gboolean
+download_attachment_sync(
+    LcMatrixChannel *self,
+    const gchar     *download_url,
+    const gchar     *dest_path,
+    gint64           max_bytes,
+    GError         **err
+){
+    g_autoptr(SoupMessage) dmsg = NULL;
+    g_autoptr(GInputStream) stream = NULL;
+    g_autoptr(GFile) out_file = NULL;
+    g_autoptr(GFileOutputStream) out_stream = NULL;
+    goffset  total_written;
+    guint8   buf[8192];
+    gssize   n;
+
+    dmsg = soup_message_new("GET", download_url);
+    if (dmsg == NULL) {
+        g_set_error(err, G_IO_ERROR, G_IO_ERROR_FAILED,
+                    "failed to build download request for %s", download_url);
+        return FALSE;
+    }
+
+    add_auth_headers(self, dmsg);
+
+    stream = soup_session_send(self->soup, dmsg, NULL, err);
+    if (stream == NULL)
+        return FALSE;
+
+    /*
+     * Reject up-front when the server advertises a body larger than
+     * the configured cap.  Some servers will omit Content-Length so
+     * we also enforce the cap incrementally below.
+     */
+    {
+        SoupMessageHeaders *hdrs;
+        goffset             content_length;
+
+        hdrs = soup_message_get_response_headers(dmsg);
+        content_length = soup_message_headers_get_content_length(hdrs);
+        if (content_length > 0 && content_length > max_bytes) {
+            g_set_error(err, G_IO_ERROR, G_IO_ERROR_NO_SPACE,
+                        "attachment too large: Content-Length %" G_GOFFSET_FORMAT
+                        " exceeds cap %" G_GINT64_FORMAT,
+                        content_length, max_bytes);
+            return FALSE;
+        }
+    }
+
+    out_file = g_file_new_for_path(dest_path);
+    out_stream = g_file_replace(out_file, NULL, FALSE,
+                                G_FILE_CREATE_PRIVATE,
+                                NULL, err);
+    if (out_stream == NULL)
+        return FALSE;
+
+    total_written = 0;
+    while ((n = g_input_stream_read(stream, buf, sizeof(buf),
+                                    NULL, err)) > 0) {
+        gsize written;
+
+        /*
+         * Enforce the cap on every chunk so a server that lies about
+         * Content-Length (or omits it) still can't fill the disk.
+         */
+        if ((goffset)total_written + (goffset)n > (goffset)max_bytes) {
+            g_set_error(err, G_IO_ERROR, G_IO_ERROR_NO_SPACE,
+                        "attachment exceeded cap %" G_GINT64_FORMAT
+                        " bytes during download", max_bytes);
+            return FALSE;
+        }
+
+        if (!g_output_stream_write_all(G_OUTPUT_STREAM(out_stream),
+                                       buf, (gsize)n,
+                                       &written, NULL, err))
+            return FALSE;
+        total_written += (goffset)written;
+    }
+    if (n < 0)
+        return FALSE;
+
+    if (!g_output_stream_close(G_OUTPUT_STREAM(out_stream), NULL, err))
+        return FALSE;
+
+    return TRUE;
+}
+
+/**
+ * extension_for_mime:
+ * @mime: (nullable): a MIME type string like "image/png"
+ *
+ * Returns a conservative filename extension (including the dot) for a
+ * handful of common MIME types.  Callers can pass this to
+ * sanitize_filename() as a last-resort extension when the sender did
+ * not provide one.  Returns %NULL for unknown types.
+ */
+static const gchar *
+extension_for_mime(const gchar *mime)
+{
+    if (mime == NULL)
+        return NULL;
+    if (g_strcmp0(mime, "image/png")  == 0) return ".png";
+    if (g_strcmp0(mime, "image/jpeg") == 0) return ".jpg";
+    if (g_strcmp0(mime, "image/gif")  == 0) return ".gif";
+    if (g_strcmp0(mime, "image/webp") == 0) return ".webp";
+    if (g_strcmp0(mime, "audio/mpeg") == 0) return ".mp3";
+    if (g_strcmp0(mime, "audio/ogg")  == 0) return ".ogg";
+    if (g_strcmp0(mime, "audio/wav")  == 0) return ".wav";
+    if (g_strcmp0(mime, "video/mp4")  == 0) return ".mp4";
+    if (g_strcmp0(mime, "video/webm") == 0) return ".webm";
+    if (g_strcmp0(mime, "application/pdf") == 0) return ".pdf";
+    if (g_strcmp0(mime, "text/plain") == 0) return ".txt";
+    return NULL;
+}
+
+/**
+ * try_attach_media:
+ * @self: the matrix channel
+ * @content: the m.room.message content object
+ * @event_id: the Matrix event_id (used as a per-message subdir)
+ * @msg: the LcInboundMessage to decorate
+ *
+ * If @content represents a media message (msgtype = m.image/.file/
+ * .audio/.video/.sticker) and attachments are configured and enabled,
+ * resolves the mxc:// URI, downloads the bytes into a per-event
+ * subdirectory of the configured tmpdir, and attaches an
+ * #LcAttachment carrying the local file_path to @msg.
+ *
+ * On any failure (bad URI, HTTP error, size cap exceeded, disk full)
+ * the message is still dispatched -- we degrade to the old behaviour
+ * of the sender's filename text appearing only in the body.  Every
+ * error is logged so operators can diagnose.
+ */
+static void
+try_attach_media(
+    LcMatrixChannel  *self,
+    JsonObject       *content,
+    const gchar      *event_id,
+    LcInboundMessage *msg
+){
+    const gchar *msgtype;
+    const gchar *mxc_url;
+    const gchar *filename_raw;
+    const gchar *mime_type = NULL;
+    JsonObject  *info;
+    gint64       size = -1;
+    gint         kind;
+    g_autofree gchar *server_name  = NULL;
+    g_autofree gchar *media_id     = NULL;
+    g_autofree gchar *enc_server   = NULL;
+    g_autofree gchar *enc_media    = NULL;
+    g_autofree gchar *download_url = NULL;
+    g_autofree gchar *sanitized    = NULL;
+    g_autofree gchar *subdir       = NULL;
+    g_autofree gchar *dest_path    = NULL;
+    g_autofree gchar *event_dir    = NULL;
+    GError           *error = NULL;
+    LcAttachment     *att;
+    gint64            max_bytes;
+    const gchar      *tmpdir;
+
+    if (self->attachments_config == NULL ||
+        !lc_attachments_config_get_enabled(self->attachments_config))
+        return;
+
+    msgtype = json_object_get_string_member(content, "msgtype");
+    kind    = msgtype_to_attachment_kind(msgtype);
+    if (kind < 0)
+        return;
+
+    /*
+     * Encrypted media uses `content.file` (JWK + hash) instead of
+     * `content.url`.  We cannot decrypt that without megolm keys so
+     * skip with a debug message rather than silently attaching
+     * unreadable ciphertext.
+     */
+    if (!json_object_has_member(content, "url") &&
+        json_object_has_member(content, "file"))
+    {
+        g_debug("matrix-channel: skipping encrypted media attachment "
+                "(msgtype=%s, event=%s) -- e2ee media not supported",
+                msgtype, event_id ? event_id : "(no-id)");
+        return;
+    }
+
+    mxc_url = json_object_get_string_member(content, "url");
+    if (mxc_url == NULL)
+        return;
+
+    if (!parse_mxc_uri(mxc_url, &server_name, &media_id)) {
+        g_warning("matrix-channel: malformed mxc URI '%s' in event %s",
+                  mxc_url, event_id ? event_id : "(no-id)");
+        return;
+    }
+
+    /*
+     * Extract info.mimetype + info.size when available.  Both are
+     * optional per the Matrix spec; missing values fall back to
+     * defaults downstream.
+     */
+    if (json_object_has_member(content, "info")) {
+        info = json_object_get_object_member(content, "info");
+        if (info != NULL) {
+            mime_type = json_object_get_string_member(info, "mimetype");
+            if (json_object_has_member(info, "size"))
+                size = json_object_get_int_member(info, "size");
+        }
+    }
+
+    /* Matrix convention: the user-visible filename sits in content.body */
+    filename_raw = json_object_get_string_member(content, "body");
+    sanitized    = sanitize_filename(filename_raw, "attachment",
+                                     extension_for_mime(mime_type));
+
+    /*
+     * Bail before touching the filesystem if size is already known to
+     * exceed the configured cap.  Saves a wasted round-trip.
+     */
+    max_bytes = lc_attachments_config_get_max_size_bytes(
+        self->attachments_config);
+    if (size > 0 && size > max_bytes) {
+        g_warning("matrix-channel: attachment '%s' in event %s is %"
+                  G_GINT64_FORMAT " bytes, exceeds cap %"
+                  G_GINT64_FORMAT " -- attaching URL only",
+                  sanitized, event_id ? event_id : "(no-id)",
+                  size, max_bytes);
+        /* still attach metadata so AI knows there was something */
+        att = lc_attachment_new((LcAttachmentKind)kind, sanitized,
+                                mime_type, mxc_url, NULL, size);
+        lc_inbound_message_add_attachment(msg, att);
+        lc_attachment_free(att);
+        return;
+    }
+
+    /*
+     * Build a per-event subdirectory under the configured tmpdir so
+     * two messages carrying the same filename don't stomp on each
+     * other.  The event_id already has ':' and '$' characters that
+     * need escaping; sanitize it the same way as the filename.
+     */
+    tmpdir = lc_attachments_config_get_tmpdir(self->attachments_config);
+    {
+        g_autofree gchar *safe_event =
+            sanitize_filename(event_id, "event", NULL);
+        event_dir = g_build_filename(tmpdir, safe_event, NULL);
+    }
+
+    if (g_mkdir_with_parents(event_dir, 0700) != 0) {
+        int saved_errno = errno;
+        g_warning("matrix-channel: cannot create attachment dir '%s': %s",
+                  event_dir, g_strerror(saved_errno));
+        return;
+    }
+
+    dest_path = g_build_filename(event_dir, sanitized, NULL);
+
+    /*
+     * Prefer the authenticated media endpoint (v1.11+) so modern
+     * homeservers work without deprecation warnings.  Older servers
+     * that only support /_matrix/media/v3/download will 404 here --
+     * a future enhancement could try that as a fallback.
+     */
+    enc_server = g_uri_escape_string(server_name, NULL, FALSE);
+    enc_media  = g_uri_escape_string(media_id,    NULL, FALSE);
+    download_url = g_strdup_printf(
+        "%s/_matrix/client/v1/media/download/%s/%s",
+        self->homeserver, enc_server, enc_media);
+
+    g_debug("matrix-channel: downloading attachment '%s' (%"
+            G_GINT64_FORMAT " bytes declared) from %s to %s",
+            sanitized, size, mxc_url, dest_path);
+
+    if (!download_attachment_sync(self, download_url, dest_path,
+                                  max_bytes, &error))
+    {
+        g_warning("matrix-channel: attachment download failed for '%s' "
+                  "in event %s: %s",
+                  sanitized, event_id ? event_id : "(no-id)",
+                  error ? error->message : "unknown error");
+        g_clear_error(&error);
+        /*
+         * Leave the empty subdir in place -- the TTL cleanup will
+         * remove it on the next pass.  No point attaching a
+         * file_path we know doesn't exist.
+         */
+        att = lc_attachment_new((LcAttachmentKind)kind, sanitized,
+                                mime_type, mxc_url, NULL, size);
+        lc_inbound_message_add_attachment(msg, att);
+        lc_attachment_free(att);
+        return;
+    }
+
+    att = lc_attachment_new((LcAttachmentKind)kind, sanitized,
+                            mime_type, mxc_url, dest_path, size);
+    lc_inbound_message_add_attachment(msg, att);
+    lc_attachment_free(att);
+
+    g_info("matrix-channel: attached '%s' (%s) at %s for event %s",
+           sanitized, mime_type ? mime_type : "application/octet-stream",
+           dest_path, event_id ? event_id : "(no-id)");
+}
+
+/* ========================================================================= */
 /* Timeline event processing                                                 */
 /* ========================================================================= */
 
@@ -1049,6 +1539,15 @@ process_timeline_events(
                 );
             }
         }
+
+        /*
+         * Inspect content for media message types and, when enabled,
+         * download the bytes to a local tmp path so downstream AI
+         * providers (claude-code, opencode) can Read the file.  The
+         * helper is a no-op when attachments_config is NULL or the
+         * msgtype is not a media type.
+         */
+        try_attach_media(self, content, event_id, msg);
 
         g_signal_emit_by_name(LC_CHANNEL(self), "message-received", msg);
         lc_inbound_message_free(msg);
@@ -2291,6 +2790,7 @@ lc_matrix_channel_finalize(GObject *object)
     g_strfreev(self->rooms);
     g_strfreev(self->allowed_without_mention);
     g_hash_table_unref(self->display_name_cache);
+    g_clear_pointer(&self->attachments_config, lc_attachments_config_free);
 
     G_OBJECT_CLASS(lc_matrix_channel_parent_class)->finalize(object);
 }
@@ -2324,6 +2824,7 @@ lc_matrix_channel_init(LcMatrixChannel *self)
         g_str_hash, g_str_equal, g_free, g_free);
     self->sync_cancellable    = NULL;
     self->sync_watchdog_id    = 0;
+    self->attachments_config  = NULL;
 }
 
 /* ========================================================================= */
@@ -2454,6 +2955,32 @@ lc_matrix_channel_set_sync_token_file(
 
     g_free(self->sync_token_file);
     self->sync_token_file = g_strdup(path);
+}
+
+/**
+ * lc_matrix_channel_set_attachments_config:
+ * @self: an #LcMatrixChannel
+ * @config: (nullable): the attachments configuration, or %NULL to disable
+ *
+ * Installs (a deep copy of) the attachments configuration.  When set
+ * and enabled, media events (m.image/m.file/m.audio/m.video/m.sticker)
+ * are downloaded to the configured tmpdir and attached to the inbound
+ * message with a local file_path so CLI-based AI providers can open
+ * the files with their built-in Read tool.
+ *
+ * Pass %NULL to disable downloading.  The channel takes a deep copy of
+ * @config; the caller retains ownership of the original.
+ */
+void
+lc_matrix_channel_set_attachments_config(
+    LcMatrixChannel           *self,
+    const LcAttachmentsConfig *config
+){
+    g_return_if_fail(LC_IS_MATRIX_CHANNEL(self));
+
+    g_clear_pointer(&self->attachments_config, lc_attachments_config_free);
+    if (config != NULL)
+        self->attachments_config = lc_attachments_config_copy(config);
 }
 
 /**
