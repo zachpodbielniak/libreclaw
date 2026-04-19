@@ -402,6 +402,29 @@ void
 lc_session_set_last_route_decision(LcSession             *self,
                                    const LcRouteDecision *decision);
 
+/**
+ * lc_session_should_emit_debug_footer:
+ * @self: an #LcSession
+ *
+ * Returns whether the session should append a routing debug footer to
+ * outbound responses.  This is true iff all three conditions hold:
+ *
+ *   1. The session has a #LcRoutingConfig set.
+ *   2. That config has debug_output enabled.
+ *   3. The session has a recorded #LcRouteDecision from the last
+ *      routing pass to describe in the footer.
+ *
+ * Pure function with no side effects -- intended for unit tests and
+ * as the single source of truth for the footer-emission decision used
+ * by the session dispatch pipeline.  The empty-response success path
+ * (%LC_RESPONSE_CLASS_EMPTY_OK) and the text-response path both
+ * consult this predicate so the two cannot drift apart.
+ *
+ * Returns: %TRUE if a debug footer should be emitted, %FALSE otherwise
+ */
+gboolean
+lc_session_should_emit_debug_footer(LcSession *self);
+
 /* ---- Last AI call metadata (OTel / observability) ---- */
 
 /**

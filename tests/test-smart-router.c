@@ -446,6 +446,263 @@ test_session_route_decision_clear(void)
 }
 
 /* ================================================================== */
+/* lc_session_should_emit_debug_footer tests                           */
+/*                                                                     */
+/* Predicate: returns TRUE iff routing_config is set AND debug_output  */
+/* is enabled AND last_route is recorded.  Used by the session         */
+/* dispatch pipeline to decide whether EMPTY_OK responses should       */
+/* produce a standalone debug-footer reply, and whether the footer     */
+/* block should append a routing summary to text responses.            */
+/*                                                                     */
+/* Bug history: MR 5 (commit daec1f1) intended to fall through from    */
+/* LC_RESPONSE_CLASS_EMPTY_OK to the footer block when the predicate   */
+/* would be true, but wrote a C switch fall-through (into              */
+/* LC_RESPONSE_CLASS_EMPTY_FAIL) instead of a `break;` -- inverting    */
+/* the behaviour.  Extracting the predicate and testing it directly    */
+/* guards against regressions where the two call sites drift apart.    */
+/* ================================================================== */
+static void
+test_should_emit_debug_footer_no_routing_config(void)
+{
+    /*
+     * Bare session with no routing set.  The session API guarantees
+     * routing_config starts NULL so the predicate must short-circuit
+     * to FALSE without dereferencing anything.
+     */
+    g_autoptr(LcSession) session = NULL;
+
+    session = lc_session_new("test-key", "sonnet", NULL, NULL);
+    g_assert_false(lc_session_should_emit_debug_footer(session));
+}
+
+static void
+test_should_emit_debug_footer_debug_disabled(void)
+{
+    /*
+     * routing_config present and a last_route set, but debug_output
+     * is FALSE (the default).  The predicate must return FALSE even
+     * when everything else is wired up -- operators who do not opt
+     * in must never see a debug footer in their responses.
+     */
+    g_autoptr(LcSession)       session = NULL;
+    g_autoptr(LcRoutingConfig) rc      = NULL;
+    g_autoptr(LcRouteDecision) d       = NULL;
+
+    session = lc_session_new("test-key", "sonnet", NULL, NULL);
+    rc = make_test_routing_config();
+    /* Default for debug_output is FALSE; assert to lock that in */
+    g_assert_false(lc_routing_config_get_debug_output(rc));
+
+    lc_session_set_routing(session, rc, LC_ROUTING_PROFILE_AUTO);
+
+    d = lc_smart_router_route("hello", NULL, rc,
+                               LC_ROUTING_PROFILE_AUTO, "opus");
+    g_assert_nonnull(d);
+    lc_session_set_last_route_decision(session, d);
+
+    g_assert_false(lc_session_should_emit_debug_footer(session));
+}
+
+static void
+test_should_emit_debug_footer_no_last_route(void)
+{
+    /*
+     * routing_config with debug_output=TRUE but no last_route yet --
+     * happens before the first message has been routed.  The
+     * predicate must return FALSE so we don't try to format a footer
+     * from a NULL decision.
+     */
+    g_autoptr(LcSession)       session = NULL;
+    g_autoptr(LcRoutingConfig) rc      = NULL;
+
+    session = lc_session_new("test-key", "sonnet", NULL, NULL);
+    rc = make_test_routing_config();
+    lc_routing_config_set_debug_output(rc, TRUE);
+    lc_session_set_routing(session, rc, LC_ROUTING_PROFILE_AUTO);
+
+    /* No lc_session_set_last_route_decision() -- starts NULL */
+    g_assert_null(lc_session_get_last_route_decision(session));
+
+    g_assert_false(lc_session_should_emit_debug_footer(session));
+}
+
+static void
+test_should_emit_debug_footer_all_conditions_met(void)
+{
+    /*
+     * Happy path: routing_config is set, debug_output is TRUE, and
+     * last_route holds a real decision from a previous routing pass.
+     * The predicate must return TRUE so the session pipeline emits
+     * the footer (either as a standalone reply for EMPTY_OK responses
+     * or appended to the text for TEXT responses).
+     */
+    g_autoptr(LcSession)       session = NULL;
+    g_autoptr(LcRoutingConfig) rc      = NULL;
+    g_autoptr(LcRouteDecision) d       = NULL;
+
+    session = lc_session_new("test-key", "sonnet", NULL, NULL);
+    rc = make_test_routing_config();
+    lc_routing_config_set_debug_output(rc, TRUE);
+    lc_session_set_routing(session, rc, LC_ROUTING_PROFILE_AUTO);
+
+    d = lc_smart_router_route("hello", NULL, rc,
+                               LC_ROUTING_PROFILE_AUTO, "opus");
+    g_assert_nonnull(d);
+    lc_session_set_last_route_decision(session, d);
+
+    g_assert_true(lc_session_should_emit_debug_footer(session));
+}
+
+static void
+test_should_emit_debug_footer_clearing_last_route_flips_false(void)
+{
+    /*
+     * Start TRUE, then clear last_route via set_last_route_decision
+     * with NULL.  Predicate must immediately flip to FALSE -- callers
+     * rely on this to stop emitting footers after a session reset.
+     */
+    g_autoptr(LcSession)       session = NULL;
+    g_autoptr(LcRoutingConfig) rc      = NULL;
+    g_autoptr(LcRouteDecision) d       = NULL;
+
+    session = lc_session_new("test-key", "sonnet", NULL, NULL);
+    rc = make_test_routing_config();
+    lc_routing_config_set_debug_output(rc, TRUE);
+    lc_session_set_routing(session, rc, LC_ROUTING_PROFILE_AUTO);
+
+    d = lc_smart_router_route("hello", NULL, rc,
+                               LC_ROUTING_PROFILE_AUTO, "opus");
+    lc_session_set_last_route_decision(session, d);
+    g_assert_true(lc_session_should_emit_debug_footer(session));
+
+    lc_session_set_last_route_decision(session, NULL);
+    g_assert_false(lc_session_should_emit_debug_footer(session));
+}
+
+static void
+test_should_emit_debug_footer_clearing_routing_flips_false(void)
+{
+    /*
+     * Start TRUE, then tear down the routing config via
+     * set_routing(NULL).  last_route remains set (the API allows it),
+     * but the predicate must still flip to FALSE because we can no
+     * longer read debug_output without dereferencing a NULL config.
+     */
+    g_autoptr(LcSession)       session = NULL;
+    g_autoptr(LcRoutingConfig) rc      = NULL;
+    g_autoptr(LcRouteDecision) d       = NULL;
+
+    session = lc_session_new("test-key", "sonnet", NULL, NULL);
+    rc = make_test_routing_config();
+    lc_routing_config_set_debug_output(rc, TRUE);
+    lc_session_set_routing(session, rc, LC_ROUTING_PROFILE_AUTO);
+
+    d = lc_smart_router_route("hello", NULL, rc,
+                               LC_ROUTING_PROFILE_AUTO, "opus");
+    lc_session_set_last_route_decision(session, d);
+    g_assert_true(lc_session_should_emit_debug_footer(session));
+
+    lc_session_set_routing(session, NULL, LC_ROUTING_PROFILE_OFF);
+    g_assert_false(lc_session_should_emit_debug_footer(session));
+}
+
+static void
+test_should_emit_debug_footer_config_is_deep_copied(void)
+{
+    /*
+     * lc_session_set_routing() deep-copies its routing_config argument
+     * (see the lc_routing_config_copy call in set_routing).  Flipping
+     * debug_output on the ORIGINAL config after set_routing must not
+     * change the session's view -- it has its own copy.  A follow-up
+     * set_routing with the mutated config is the only way to update
+     * the session's predicate.
+     *
+     * This guards against a caller assuming they can toggle debug
+     * output via a shared pointer; they cannot.
+     */
+    g_autoptr(LcSession)       session = NULL;
+    g_autoptr(LcRoutingConfig) rc      = NULL;
+    g_autoptr(LcRouteDecision) d       = NULL;
+
+    session = lc_session_new("test-key", "sonnet", NULL, NULL);
+    rc = make_test_routing_config();
+    lc_routing_config_set_debug_output(rc, TRUE);
+    lc_session_set_routing(session, rc, LC_ROUTING_PROFILE_AUTO);
+
+    d = lc_smart_router_route("hello", NULL, rc,
+                               LC_ROUTING_PROFILE_AUTO, "opus");
+    lc_session_set_last_route_decision(session, d);
+    g_assert_true(lc_session_should_emit_debug_footer(session));
+
+    /* Mutate the caller's copy -- session still has its own */
+    lc_routing_config_set_debug_output(rc, FALSE);
+    g_assert_true(lc_session_should_emit_debug_footer(session));
+
+    /* Pushing the mutated config back through set_routing updates it */
+    lc_session_set_routing(session, rc, LC_ROUTING_PROFILE_AUTO);
+    g_assert_false(lc_session_should_emit_debug_footer(session));
+}
+
+static void
+test_should_emit_debug_footer_idempotent(void)
+{
+    /*
+     * Predicate is pure -- repeated calls on an unchanged session must
+     * return the same value.  Guards against any future implementation
+     * accidentally caching state or mutating the session.
+     */
+    g_autoptr(LcSession)       session = NULL;
+    g_autoptr(LcRoutingConfig) rc      = NULL;
+    g_autoptr(LcRouteDecision) d       = NULL;
+
+    session = lc_session_new("test-key", "sonnet", NULL, NULL);
+    rc = make_test_routing_config();
+    lc_routing_config_set_debug_output(rc, TRUE);
+    lc_session_set_routing(session, rc, LC_ROUTING_PROFILE_AUTO);
+
+    d = lc_smart_router_route("hello", NULL, rc,
+                               LC_ROUTING_PROFILE_AUTO, "opus");
+    lc_session_set_last_route_decision(session, d);
+
+    g_assert_true(lc_session_should_emit_debug_footer(session));
+    g_assert_true(lc_session_should_emit_debug_footer(session));
+    g_assert_true(lc_session_should_emit_debug_footer(session));
+}
+
+static void
+test_should_emit_debug_footer_survives_profile_off(void)
+{
+    /*
+     * The predicate checks routing_config + debug_output + last_route,
+     * NOT the active routing profile.  A session with profile=OFF but
+     * a still-valid last_route (e.g., profile was flipped to OFF
+     * after a message was routed) should still emit the footer so
+     * operators can see the decision that was applied to the prior
+     * message.
+     *
+     * In practice profile=OFF means lc_smart_router_route returns NULL
+     * so last_route stays empty and the predicate naturally is FALSE;
+     * this test documents what happens if a caller sets last_route
+     * directly even with profile=OFF.
+     */
+    g_autoptr(LcSession)       session = NULL;
+    g_autoptr(LcRoutingConfig) rc      = NULL;
+    g_autoptr(LcRouteDecision) d       = NULL;
+
+    session = lc_session_new("test-key", "sonnet", NULL, NULL);
+    rc = make_test_routing_config();
+    lc_routing_config_set_debug_output(rc, TRUE);
+    lc_session_set_routing(session, rc, LC_ROUTING_PROFILE_OFF);
+
+    d = lc_smart_router_route("hello", NULL, rc,
+                               LC_ROUTING_PROFILE_AUTO, "opus");
+    g_assert_nonnull(d);
+    lc_session_set_last_route_decision(session, d);
+
+    g_assert_true(lc_session_should_emit_debug_footer(session));
+}
+
+/* ================================================================== */
 /* main                                                                */
 /* ================================================================== */
 
@@ -507,6 +764,35 @@ main(int argc, char *argv[])
                     test_session_route_decision_roundtrip);
     g_test_add_func("/smart-router/session-decision-clear",
                     test_session_route_decision_clear);
+
+    /* should_emit_debug_footer predicate */
+    g_test_add_func(
+        "/smart-router/should-emit-footer/no-routing-config",
+        test_should_emit_debug_footer_no_routing_config);
+    g_test_add_func(
+        "/smart-router/should-emit-footer/debug-disabled",
+        test_should_emit_debug_footer_debug_disabled);
+    g_test_add_func(
+        "/smart-router/should-emit-footer/no-last-route",
+        test_should_emit_debug_footer_no_last_route);
+    g_test_add_func(
+        "/smart-router/should-emit-footer/all-conditions-met",
+        test_should_emit_debug_footer_all_conditions_met);
+    g_test_add_func(
+        "/smart-router/should-emit-footer/clearing-last-route-flips-false",
+        test_should_emit_debug_footer_clearing_last_route_flips_false);
+    g_test_add_func(
+        "/smart-router/should-emit-footer/clearing-routing-flips-false",
+        test_should_emit_debug_footer_clearing_routing_flips_false);
+    g_test_add_func(
+        "/smart-router/should-emit-footer/config-is-deep-copied",
+        test_should_emit_debug_footer_config_is_deep_copied);
+    g_test_add_func(
+        "/smart-router/should-emit-footer/idempotent",
+        test_should_emit_debug_footer_idempotent);
+    g_test_add_func(
+        "/smart-router/should-emit-footer/survives-profile-off",
+        test_should_emit_debug_footer_survives_profile_off);
 
     return g_test_run();
 }

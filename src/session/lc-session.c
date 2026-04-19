@@ -1125,9 +1125,7 @@ process_message_thread_func(
                    "(stop_reason=%s, model=%s) -- CLI tool-only path",
                    self->session_key, stop_name,
                    used_model ? used_model : "<unknown>");
-            if (!(self->routing_config != NULL &&
-                  lc_routing_config_get_debug_output(self->routing_config) &&
-                  self->last_route != NULL)) {
+            if (!lc_session_should_emit_debug_footer(self)) {
                 self->last_activity = g_get_real_time() / G_USEC_PER_SEC;
                 self->state = LC_SESSION_STATE_IDLE;
                 g_task_return_pointer(task, NULL, NULL);
@@ -1244,9 +1242,7 @@ process_message_thread_func(
      * is enabled. This lets operators see which model was selected,
      * the scoring breakdown, and the routing profile used.
      */
-    if (self->routing_config != NULL &&
-        lc_routing_config_get_debug_output(self->routing_config) &&
-        self->last_route != NULL)
+    if (lc_session_should_emit_debug_footer(self))
     {
         g_autofree gchar *debug_footer = NULL;
         AiUsage *actual_usage = NULL;
@@ -1804,6 +1800,16 @@ lc_session_set_last_route_decision(LcSession             *self,
     self->last_route = decision
                          ? lc_route_decision_copy(decision)
                          : NULL;
+}
+
+gboolean
+lc_session_should_emit_debug_footer(LcSession *self)
+{
+    g_return_val_if_fail(LC_IS_SESSION(self), FALSE);
+
+    return self->routing_config != NULL &&
+           lc_routing_config_get_debug_output(self->routing_config) &&
+           self->last_route != NULL;
 }
 
 const gchar *
