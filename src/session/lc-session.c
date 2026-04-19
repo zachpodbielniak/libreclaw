@@ -1116,19 +1116,25 @@ process_message_thread_func(
              * CLI provider tool-only path: the subprocess executed
              * tools internally and the final --print JSON carries no
              * text and no tool_use blocks, but a clean stop reason.
-             * This is a legitimate success with no outbound message.
-             * We log at info level with enough context (model,
-             * stop_reason) that operators can tell apart "tool-only
-             * success" from "something actually failed" in the logs.
+             * This is a legitimate success with no outbound message —
+             * unless routing debug_output is enabled, in which case we
+             * fall through so the debug footer can be appended and sent.
              */
             g_info("Session '%s': empty response accepted "
                    "(stop_reason=%s, model=%s) -- CLI tool-only path",
                    self->session_key, stop_name,
                    used_model ? used_model : "<unknown>");
-            self->last_activity = g_get_real_time() / G_USEC_PER_SEC;
-            self->state = LC_SESSION_STATE_IDLE;
-            g_task_return_pointer(task, NULL, NULL);
-            return;
+            if (!(self->routing_config != NULL &&
+                  lc_routing_config_get_debug_output(self->routing_config) &&
+                  self->last_route != NULL)) {
+                self->last_activity = g_get_real_time() / G_USEC_PER_SEC;
+                self->state = LC_SESSION_STATE_IDLE;
+                g_task_return_pointer(task, NULL, NULL);
+                return;
+            }
+            /* debug_output is on: fall through with empty string so the
+             * footer block below can build and send the routing summary. */
+            response_text = g_strdup("");
 
         case LC_RESPONSE_CLASS_EMPTY_FAIL:
             /*
