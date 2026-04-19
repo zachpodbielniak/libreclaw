@@ -1118,7 +1118,8 @@ process_message_thread_func(
              * text and no tool_use blocks, but a clean stop reason.
              * This is a legitimate success with no outbound message —
              * unless routing debug_output is enabled, in which case we
-             * fall through so the debug footer can be appended and sent.
+             * break out of the switch so the debug footer block after
+             * the switch can build and send the routing summary.
              */
             g_info("Session '%s': empty response accepted "
                    "(stop_reason=%s, model=%s) -- CLI tool-only path",
@@ -1132,9 +1133,18 @@ process_message_thread_func(
                 g_task_return_pointer(task, NULL, NULL);
                 return;
             }
-            /* debug_output is on: fall through with empty string so the
-             * footer block below can build and send the routing summary. */
+            /*
+             * debug_output is on: replace NULL/empty response_text with
+             * an empty allocated string and break out of the switch so
+             * the footer block below can append the routing summary and
+             * send it as a standalone message.  ai_response_get_text()
+             * returns NULL for empty responses but g_free(NULL) is a
+             * no-op, so this is safe if an earlier classifier change
+             * ever lets "" reach this branch.
+             */
+            g_free(response_text);
             response_text = g_strdup("");
+            break;
 
         case LC_RESPONSE_CLASS_EMPTY_FAIL:
             /*
