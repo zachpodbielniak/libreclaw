@@ -55,4 +55,27 @@ lc_model_guardian_set_system_prompt(
     const gchar     *system_prompt
 );
 
+/**
+ * lc_model_guardian_parse_response:
+ * @response_text: (nullable): raw response text from the classifier model
+ *
+ * Parses the classifier model's response into an #LcGuardianResult.
+ * Exposed primarily for unit testing — callers should normally go
+ * through the #LcGuardian async/sync interface instead.
+ *
+ * The parser is defensive and always fails open: any malformed,
+ * empty, missing, or non-JSON response returns a result with verdict
+ * %LC_GUARDIAN_VERDICT_ALLOW.  This guarantees that a misbehaving
+ * classifier never blocks a legitimate message.
+ *
+ * The parser accepts responses with a single JSON object somewhere
+ * inside them (e.g. wrapped in markdown code fences) by extracting
+ * the substring from the first '{' to the last '}'.
+ *
+ * Returns: (transfer full) (not nullable): a new #LcGuardianResult.
+ *   Free with lc_guardian_result_free().
+ */
+LcGuardianResult *
+lc_model_guardian_parse_response(const gchar *response_text);
+
 G_END_DECLS

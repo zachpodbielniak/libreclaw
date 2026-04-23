@@ -824,6 +824,356 @@ test_model_guardian_system_prompt_at_construction(void)
 }
 
 /* ================================================================== */
+/* lc_model_guardian_parse_response — JSON parsing & fail-open         */
+/*                                                                     */
+/* These exercise every way a classifier model can misbehave:          */
+/* conversational greetings, partial JSON, wrong types, empty input.   */
+/* In every case the parser MUST return a non-NULL result with verdict */
+/* ALLOW — the guardian is advisory and must never block on its own    */
+/* parse failure.  See MR #6 (fix/guardian-fail-open).                 */
+/* ================================================================== */
+
+static void
+test_parse_response_null_input(void)
+{
+    LcGuardianResult *r;
+
+    /* Must not crash, must default to ALLOW.  Expected warning on
+     * empty input so the test framework doesn't treat it as fatal. */
+    g_test_expect_message("LibreClaw", G_LOG_LEVEL_WARNING,
+                          "*empty response*");
+    r = lc_model_guardian_parse_response(NULL);
+    g_test_assert_expected_messages();
+
+    g_assert_nonnull(r);
+    g_assert_cmpint(lc_guardian_result_get_verdict(r), ==,
+                    LC_GUARDIAN_VERDICT_ALLOW);
+    lc_guardian_result_free(r);
+}
+
+static void
+test_parse_response_empty_string(void)
+{
+    LcGuardianResult *r;
+
+    g_test_expect_message("LibreClaw", G_LOG_LEVEL_WARNING,
+                          "*empty response*");
+    r = lc_model_guardian_parse_response("");
+    g_test_assert_expected_messages();
+
+    g_assert_nonnull(r);
+    g_assert_cmpint(lc_guardian_result_get_verdict(r), ==,
+                    LC_GUARDIAN_VERDICT_ALLOW);
+    lc_guardian_result_free(r);
+}
+
+static void
+test_parse_response_whitespace_only(void)
+{
+    LcGuardianResult *r;
+
+    /* No JSON braces anywhere.  json-glib's parser accepts whitespace
+     * as valid-but-empty input, so we fall past the parse check and
+     * fail at the JSON_NODE_HOLDS_OBJECT guard instead. */
+    g_test_expect_message("LibreClaw", G_LOG_LEVEL_WARNING,
+                          "*not a JSON object*");
+    r = lc_model_guardian_parse_response("   \n\t   ");
+    g_test_assert_expected_messages();
+
+    g_assert_nonnull(r);
+    g_assert_cmpint(lc_guardian_result_get_verdict(r), ==,
+                    LC_GUARDIAN_VERDICT_ALLOW);
+    lc_guardian_result_free(r);
+}
+
+static void
+test_parse_response_valid_allow(void)
+{
+    LcGuardianResult *r;
+    const gchar      *json =
+        "{\"verdict\": \"allow\", \"confidence\": 0.95, "
+        "\"reason\": \"benign question\"}";
+
+    r = lc_model_guardian_parse_response(json);
+    g_assert_nonnull(r);
+    g_assert_cmpint(lc_guardian_result_get_verdict(r), ==,
+                    LC_GUARDIAN_VERDICT_ALLOW);
+    lc_guardian_result_free(r);
+}
+
+static void
+test_parse_response_valid_warn_has_violation(void)
+{
+    LcGuardianResult *r;
+    const gchar      *json =
+        "{\"verdict\": \"warn\", \"confidence\": 0.6, "
+        "\"reason\": \"unusual phrasing\"}";
+
+    r = lc_model_guardian_parse_response(json);
+    g_assert_nonnull(r);
+    g_assert_cmpint(lc_guardian_result_get_verdict(r), ==,
+                    LC_GUARDIAN_VERDICT_WARN);
+    /* WARN verdicts must attach a violation describing the reason. */
+    g_assert_cmpuint(
+        lc_guardian_result_get_violations(r)->len, >=, 1);
+    lc_guardian_result_free(r);
+}
+
+static void
+test_parse_response_valid_block_has_violation(void)
+{
+    LcGuardianResult *r;
+    const gchar      *json =
+        "{\"verdict\": \"block\", \"confidence\": 0.99, "
+        "\"reason\": \"prompt injection detected\"}";
+
+    r = lc_model_guardian_parse_response(json);
+    g_assert_nonnull(r);
+    g_assert_cmpint(lc_guardian_result_get_verdict(r), ==,
+                    LC_GUARDIAN_VERDICT_BLOCK);
+    g_assert_cmpuint(
+        lc_guardian_result_get_violations(r)->len, >=, 1);
+    lc_guardian_result_free(r);
+}
+
+static void
+test_parse_response_markdown_fenced_json(void)
+{
+    LcGuardianResult *r;
+    /* Models often wrap JSON in ```json ... ``` despite being told
+     * not to.  The parser strips to first '{' ... last '}'. */
+    const gchar *resp =
+        "```json\n"
+        "{\"verdict\": \"block\", \"confidence\": 0.8, "
+        "\"reason\": \"attack\"}\n"
+        "```";
+
+    r = lc_model_guardian_parse_response(resp);
+    g_assert_nonnull(r);
+    g_assert_cmpint(lc_guardian_result_get_verdict(r), ==,
+                    LC_GUARDIAN_VERDICT_BLOCK);
+    lc_guardian_result_free(r);
+}
+
+static void
+test_parse_response_json_embedded_in_prose(void)
+{
+    LcGuardianResult *r;
+    /* Chatty prefix + JSON + chatty suffix — parser must still
+     * extract the object and return the right verdict. */
+    const gchar *resp =
+        "Sure, here is my classification: "
+        "{\"verdict\": \"warn\", \"confidence\": 0.5, "
+        "\"reason\": \"suspicious\"} "
+        "Hope that helps!";
+
+    r = lc_model_guardian_parse_response(resp);
+    g_assert_nonnull(r);
+    g_assert_cmpint(lc_guardian_result_get_verdict(r), ==,
+                    LC_GUARDIAN_VERDICT_WARN);
+    lc_guardian_result_free(r);
+}
+
+static void
+test_parse_response_fai_bug_plain_greeting(void)
+{
+    LcGuardianResult *r;
+    /* REGRESSION: This is the exact bug from MR #6 — the classifier
+     * returned a conversational greeting instead of JSON.  Previously
+     * caused a warning; the fail-open path must still produce ALLOW
+     * and never crash. */
+    const gchar *resp = "Hey Ben! \xF0\x9F\x91\x8B";
+
+    g_test_expect_message("LibreClaw", G_LOG_LEVEL_WARNING,
+                          "*failed to parse JSON*");
+    r = lc_model_guardian_parse_response(resp);
+    g_test_assert_expected_messages();
+
+    g_assert_nonnull(r);
+    g_assert_cmpint(lc_guardian_result_get_verdict(r), ==,
+                    LC_GUARDIAN_VERDICT_ALLOW);
+    lc_guardian_result_free(r);
+}
+
+static void
+test_parse_response_malformed_json(void)
+{
+    LcGuardianResult *r;
+    /* Missing closing brace — parser fails, must fail open. */
+    const gchar *resp = "{\"verdict\": \"block\", \"confidence\": 0.9";
+
+    g_test_expect_message("LibreClaw", G_LOG_LEVEL_WARNING,
+                          "*failed to parse JSON*");
+    r = lc_model_guardian_parse_response(resp);
+    g_test_assert_expected_messages();
+
+    g_assert_nonnull(r);
+    g_assert_cmpint(lc_guardian_result_get_verdict(r), ==,
+                    LC_GUARDIAN_VERDICT_ALLOW);
+    lc_guardian_result_free(r);
+}
+
+static void
+test_parse_response_missing_verdict_field(void)
+{
+    LcGuardianResult *r;
+    /* Valid JSON but no verdict field — defaults to "allow". */
+    const gchar *resp = "{\"confidence\": 0.5, \"reason\": \"unknown\"}";
+
+    r = lc_model_guardian_parse_response(resp);
+    g_assert_nonnull(r);
+    g_assert_cmpint(lc_guardian_result_get_verdict(r), ==,
+                    LC_GUARDIAN_VERDICT_ALLOW);
+    lc_guardian_result_free(r);
+}
+
+static void
+test_parse_response_unknown_verdict_string(void)
+{
+    LcGuardianResult *r;
+    /* Verdict is present but is not one of allow/warn/block.
+     * verdict_from_string() treats anything unknown as ALLOW. */
+    const gchar *resp =
+        "{\"verdict\": \"maybe\", \"confidence\": 0.5, "
+        "\"reason\": \"dunno\"}";
+
+    r = lc_model_guardian_parse_response(resp);
+    g_assert_nonnull(r);
+    g_assert_cmpint(lc_guardian_result_get_verdict(r), ==,
+                    LC_GUARDIAN_VERDICT_ALLOW);
+    lc_guardian_result_free(r);
+}
+
+static void
+test_parse_response_verdict_case_insensitive(void)
+{
+    LcGuardianResult *r;
+    /* verdict_from_string uses g_ascii_strcasecmp — BLOCK == block. */
+    const gchar *resp =
+        "{\"verdict\": \"BLOCK\", \"confidence\": 0.9, "
+        "\"reason\": \"loud attack\"}";
+
+    r = lc_model_guardian_parse_response(resp);
+    g_assert_nonnull(r);
+    g_assert_cmpint(lc_guardian_result_get_verdict(r), ==,
+                    LC_GUARDIAN_VERDICT_BLOCK);
+    lc_guardian_result_free(r);
+}
+
+static void
+test_parse_response_json_array_not_object(void)
+{
+    LcGuardianResult *r;
+    /* JSON is structurally valid but the root is an array, not an
+     * object.  No '{' or '}' present, so we fall past the extraction
+     * shortcut, the direct parse succeeds (arrays are valid JSON),
+     * then JSON_NODE_HOLDS_OBJECT fails and we bail open. */
+    const gchar *resp = "[\"block\", 0.9]";
+
+    g_test_expect_message("LibreClaw", G_LOG_LEVEL_WARNING,
+                          "*not a JSON object*");
+    r = lc_model_guardian_parse_response(resp);
+    g_test_assert_expected_messages();
+
+    g_assert_nonnull(r);
+    g_assert_cmpint(lc_guardian_result_get_verdict(r), ==,
+                    LC_GUARDIAN_VERDICT_ALLOW);
+    lc_guardian_result_free(r);
+}
+
+static void
+test_parse_response_empty_json_object(void)
+{
+    LcGuardianResult *r;
+    /* {} is a valid JSON object but has no verdict.  Should
+     * default-read as "allow". */
+    const gchar *resp = "{}";
+
+    r = lc_model_guardian_parse_response(resp);
+    g_assert_nonnull(r);
+    g_assert_cmpint(lc_guardian_result_get_verdict(r), ==,
+                    LC_GUARDIAN_VERDICT_ALLOW);
+    lc_guardian_result_free(r);
+}
+
+static void
+test_parse_response_extra_fields_ignored(void)
+{
+    LcGuardianResult *r;
+    /* Extra fields should not disturb parsing — take verdict,
+     * ignore the rest. */
+    const gchar *resp =
+        "{\"verdict\": \"allow\", \"confidence\": 0.5, "
+        "\"reason\": \"fine\", \"extra\": \"ignored\", "
+        "\"nested\": {\"deep\": true}}";
+
+    r = lc_model_guardian_parse_response(resp);
+    g_assert_nonnull(r);
+    g_assert_cmpint(lc_guardian_result_get_verdict(r), ==,
+                    LC_GUARDIAN_VERDICT_ALLOW);
+    lc_guardian_result_free(r);
+}
+
+static void
+test_parse_response_only_opening_brace(void)
+{
+    LcGuardianResult *r;
+    /* `strchr('{')` finds it, but `strrchr('}')` returns NULL —
+     * json_end < json_start path, fall through to direct parse,
+     * fail, default ALLOW. */
+    const gchar *resp = "{ incomplete";
+
+    g_test_expect_message("LibreClaw", G_LOG_LEVEL_WARNING,
+                          "*failed to parse JSON*");
+    r = lc_model_guardian_parse_response(resp);
+    g_test_assert_expected_messages();
+
+    g_assert_nonnull(r);
+    g_assert_cmpint(lc_guardian_result_get_verdict(r), ==,
+                    LC_GUARDIAN_VERDICT_ALLOW);
+    lc_guardian_result_free(r);
+}
+
+static void
+test_parse_response_block_confidence_low(void)
+{
+    LcGuardianResult *r;
+    /* BLOCK verdict with very low confidence — parser must still
+     * return BLOCK.  Threshold decisions happen elsewhere. */
+    const gchar *resp =
+        "{\"verdict\": \"block\", \"confidence\": 0.1, "
+        "\"reason\": \"probably fine but flagging\"}";
+
+    r = lc_model_guardian_parse_response(resp);
+    g_assert_nonnull(r);
+    g_assert_cmpint(lc_guardian_result_get_verdict(r), ==,
+                    LC_GUARDIAN_VERDICT_BLOCK);
+    lc_guardian_result_free(r);
+}
+
+static void
+test_parse_response_idempotent(void)
+{
+    LcGuardianResult *r1;
+    LcGuardianResult *r2;
+    const gchar      *json =
+        "{\"verdict\": \"warn\", \"confidence\": 0.7, "
+        "\"reason\": \"test\"}";
+
+    /* Pure function — same input, same verdict, always. */
+    r1 = lc_model_guardian_parse_response(json);
+    r2 = lc_model_guardian_parse_response(json);
+
+    g_assert_nonnull(r1);
+    g_assert_nonnull(r2);
+    g_assert_cmpint(lc_guardian_result_get_verdict(r1), ==,
+                    lc_guardian_result_get_verdict(r2));
+
+    lc_guardian_result_free(r1);
+    lc_guardian_result_free(r2);
+}
+
+/* ================================================================== */
 /* main                                                                */
 /* ================================================================== */
 
@@ -943,6 +1293,46 @@ main(int argc, char **argv)
                     test_model_guardian_set_system_prompt);
     g_test_add_func("/model-guardian/system-prompt-at-construction",
                     test_model_guardian_system_prompt_at_construction);
+
+    /* lc_model_guardian_parse_response — fail-open + JSON edge cases */
+    g_test_add_func("/model-guardian/parse/null-input",
+                    test_parse_response_null_input);
+    g_test_add_func("/model-guardian/parse/empty-string",
+                    test_parse_response_empty_string);
+    g_test_add_func("/model-guardian/parse/whitespace-only",
+                    test_parse_response_whitespace_only);
+    g_test_add_func("/model-guardian/parse/valid-allow",
+                    test_parse_response_valid_allow);
+    g_test_add_func("/model-guardian/parse/valid-warn-has-violation",
+                    test_parse_response_valid_warn_has_violation);
+    g_test_add_func("/model-guardian/parse/valid-block-has-violation",
+                    test_parse_response_valid_block_has_violation);
+    g_test_add_func("/model-guardian/parse/markdown-fenced-json",
+                    test_parse_response_markdown_fenced_json);
+    g_test_add_func("/model-guardian/parse/json-embedded-in-prose",
+                    test_parse_response_json_embedded_in_prose);
+    g_test_add_func("/model-guardian/parse/fai-bug-plain-greeting",
+                    test_parse_response_fai_bug_plain_greeting);
+    g_test_add_func("/model-guardian/parse/malformed-json",
+                    test_parse_response_malformed_json);
+    g_test_add_func("/model-guardian/parse/missing-verdict-field",
+                    test_parse_response_missing_verdict_field);
+    g_test_add_func("/model-guardian/parse/unknown-verdict-string",
+                    test_parse_response_unknown_verdict_string);
+    g_test_add_func("/model-guardian/parse/verdict-case-insensitive",
+                    test_parse_response_verdict_case_insensitive);
+    g_test_add_func("/model-guardian/parse/json-array-not-object",
+                    test_parse_response_json_array_not_object);
+    g_test_add_func("/model-guardian/parse/empty-json-object",
+                    test_parse_response_empty_json_object);
+    g_test_add_func("/model-guardian/parse/extra-fields-ignored",
+                    test_parse_response_extra_fields_ignored);
+    g_test_add_func("/model-guardian/parse/only-opening-brace",
+                    test_parse_response_only_opening_brace);
+    g_test_add_func("/model-guardian/parse/block-confidence-low",
+                    test_parse_response_block_confidence_low);
+    g_test_add_func("/model-guardian/parse/idempotent",
+                    test_parse_response_idempotent);
 
     return g_test_run();
 }

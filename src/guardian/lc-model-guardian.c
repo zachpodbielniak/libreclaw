@@ -94,8 +94,8 @@ verdict_from_string(const gchar *str)
 	return LC_GUARDIAN_VERDICT_ALLOW;
 }
 
-static LcGuardianResult *
-parse_model_response(const gchar *response_text)
+LcGuardianResult *
+lc_model_guardian_parse_response(const gchar *response_text)
 {
 	JsonParser       *parser;
 	JsonNode         *root;
@@ -363,7 +363,7 @@ model_evaluate(
 		    LC_GUARDIAN_VERDICT_ALLOW, "model", 0.0);
 	}
 
-	return parse_model_response(response_text);
+	return lc_model_guardian_parse_response(response_text);
 }
 
 /* ---- Async evaluate ---- */
@@ -469,7 +469,7 @@ model_evaluate_thread(GTask        *task,
 		return;
 	}
 
-	result = parse_model_response(response_text);
+	result = lc_model_guardian_parse_response(response_text);
 	g_task_return_pointer(task, result,
 	                      (GDestroyNotify)lc_guardian_result_free);
 }
