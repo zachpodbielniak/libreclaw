@@ -353,6 +353,8 @@ test: $(TEST_BINARIES)
 		echo "Running $$test..."; \
 		$$test || exit 1; \
 	done
+	@echo "Running build-system tests..."
+	@bash $(TESTDIR)/test-gir-autodetect.sh || exit 1
 	@echo "All tests passed!"
 
 .PHONY: test-verbose
@@ -362,6 +364,8 @@ test-verbose: $(TEST_BINARIES)
 		echo "Running $$test..."; \
 		G_TEST_VERBOSE=1 $$test || exit 1; \
 	done
+	@echo "Running build-system tests..."
+	@bash $(TESTDIR)/test-gir-autodetect.sh || exit 1
 	@echo "All tests passed!"
 
 # Installation
@@ -447,13 +451,11 @@ uninstall:
 	rm -f $(DESTDIR)$(PREFIX)/bin/$(BIN_NAME)
 	@echo "Uninstallation complete!"
 
-# GObject Introspection (Since 0.18.0: built by default)
+# GObject Introspection (Since 0.18.0: built by default.
+# Since 0.19.4: auto-detect — see GIR block in config.mk.)
 #
-# Set GIR=0 to disable (for environments lacking gobject-introspection
-# at build time, for example minimal containers).  Embedders like cmacs
-# rely on this being on by default so `(gi-require "Lc" "1.0")` works
-# without an explicit opt-in.
-GIR ?= 1
+# Embedders like cmacs rely on GIR being on by default so
+# `(gi-require "Lc" "1.0")` works without an explicit opt-in.
 ifeq ($(GIR),1)
 
 .PHONY: gir
@@ -502,7 +504,14 @@ else
 
 .PHONY: gir install-gir
 gir install-gir:
+ifdef GIR_AUTO_DISABLED
+	@echo "GIR auto-disabled: g-ir-scanner not found on PATH."
+	@echo "Install gobject-introspection (Fedora: gobject-introspection-devel)"
+	@echo "or run the build inside a distrobox where it is available."
+	@echo "Pass GIR=1 to force the GIR build and fail if the tools are missing."
+else
 	@echo "GIR disabled (GIR=0). Re-build with GIR=1 to produce .gir/.typelib."
+endif
 
 endif
 
