@@ -7,7 +7,7 @@
 PROJECT_NAME = libreclaw
 VERSION_MAJOR = 0
 VERSION_MINOR = 19
-VERSION_MICRO = 3
+VERSION_MICRO = 4
 VERSION = $(VERSION_MAJOR).$(VERSION_MINOR).$(VERSION_MICRO)
 
 # Installation paths
@@ -127,15 +127,33 @@ LIB_STATIC = $(OUTDIR)/$(LIB_NAME).a
 BIN_NAME = libreclaw
 BIN_TARGET = $(OUTDIR)/$(BIN_NAME)
 
-# GObject Introspection (Since 0.18.0: on by default).  Set GIR=0
-# to disable in environments that lack gobject-introspection.
-GIR ?= 1
+# GObject Introspection
+#
+# Default behaviour (Since 0.19.4): auto-detect.  If g-ir-scanner is
+# on PATH we build .gir/.typelib; if not (e.g. building on a host that
+# lacks gobject-introspection but dispatches to a distrobox for other
+# deps), we silently skip it instead of failing the entire build with
+# "g-ir-scanner: No such file or directory".
+#
+# Explicit overrides still take precedence:
+#   make GIR=1  — force ON (fails hard if tools are missing)
+#   make GIR=0  — force OFF
+GIR_SCANNER = g-ir-scanner
+GIR_COMPILER = g-ir-compiler
+
+ifeq ($(origin GIR),undefined)
+    ifeq ($(shell command -v $(GIR_SCANNER) 2>/dev/null),)
+        GIR := 0
+        GIR_AUTO_DISABLED := 1
+    else
+        GIR := 1
+    endif
+endif
+
 GIR_NAMESPACE = Lc
 GIR_VERSION = 1.0
 GIR_FILE = $(OUTDIR)/$(GIR_NAMESPACE)-$(GIR_VERSION).gir
 TYPELIB_FILE = $(OUTDIR)/$(GIR_NAMESPACE)-$(GIR_VERSION).typelib
-GIR_SCANNER = g-ir-scanner
-GIR_COMPILER = g-ir-compiler
 
 # Plugin system
 PLUGINS_SRCDIR = plugins
