@@ -259,6 +259,46 @@ create_temp_skills_dir(void)
     return dir;
 }
 
+/*
+ * create_temp_org_skills_dir:
+ *
+ * Like create_temp_skills_dir(), but populates the directory with
+ * .org skill files instead of .md.  The file content is identical —
+ * only the suffix differs — so this also exercises the assumption
+ * that the YAML-frontmatter parser is format-agnostic.
+ */
+static gchar *
+create_temp_org_skills_dir(void)
+{
+    gchar    *dir;
+    gchar    *path;
+    GError   *error = NULL;
+
+    dir = g_dir_make_tmp("test-skills-org-XXXXXX", &error);
+    g_assert_no_error(error);
+    g_assert_nonnull(dir);
+
+    /* .org skill file */
+    path = g_build_filename(dir, "git-workflow.org", NULL);
+    g_file_set_contents(path, VALID_SKILL, -1, &error);
+    g_assert_no_error(error);
+    g_free(path);
+
+    /* Another .org skill file */
+    path = g_build_filename(dir, "deploy.org", NULL);
+    g_file_set_contents(path, SKILL_QUOTED_TRIGGERS, -1, &error);
+    g_assert_no_error(error);
+    g_free(path);
+
+    /* A non-skill file (should be ignored) */
+    path = g_build_filename(dir, "readme.txt", NULL);
+    g_file_set_contents(path, "not a skill", -1, &error);
+    g_assert_no_error(error);
+    g_free(path);
+
+    return dir;
+}
+
 static void
 cleanup_temp_dir(const gchar *dir)
 {
@@ -427,6 +467,352 @@ test_skill_manager_recursive_scan(void)
 }
 
 /* ================================================================= */
+/* Tests: .org file support                                           */
+/*                                                                    */
+/* The skill manager accepts both .md and .org as valid skill         */
+/* extensions.  The body parser is format-agnostic — it only consumes */
+/* YAML frontmatter delimited by `---` followed by free-form          */
+/* content — so an Org-mode file that follows the same convention is  */
+/* handled identically to a Markdown one.                             */
+/* ================================================================= */
+
+static void
+test_skill_parse_valid_org(void)
+{
+    LcSkill *skill;
+    GError  *error = NULL;
+    GStrv    triggers;
+
+    /* Identical content, only the recorded filepath differs. */
+    skill = lc_skill_new_from_string(VALID_SKILL, "test.org", &error);
+    g_assert_no_error(error);
+    g_assert_nonnull(skill);
+
+    g_assert_cmpstr(lc_skill_get_name(skill), ==, "git-workflow");
+    g_assert_cmpstr(lc_skill_get_filepath(skill), ==, "test.org");
+
+    triggers = lc_skill_get_triggers(skill);
+    g_assert_nonnull(triggers);
+    g_assert_cmpstr(triggers[0], ==, "git");
+
+    lc_skill_free(skill);
+}
+
+static void
+test_skill_manager_scan_org_only(void)
+{
+    g_autofree gchar *dir = NULL;
+    LcSkillManager   *mgr;
+
+    dir = create_temp_org_skills_dir();
+
+    mgr = lc_skill_manager_new(dir);
+    g_assert_nonnull(mgr);
+
+    /* Both .org files load; the .txt is skipped. */
+    g_assert_cmpuint(lc_skill_manager_get_skill_count(mgr), ==, 2);
+
+    g_object_unref(mgr);
+    cleanup_temp_dir(dir);
+}
+
+static void
+test_skill_manager_match_org(void)
+{
+    g_autofree gchar *dir    = NULL;
+    LcSkillManager   *mgr;
+    g_autofree gchar *result = NULL;
+
+    /* Same matching semantics as .md — content is what's parsed,
+     * extension just gates discovery. */
+    dir = create_temp_org_skills_dir();
+    mgr = lc_skill_manager_new(dir);
+
+    result = lc_skill_manager_match(mgr, "How do I git merge?");
+    g_assert_nonnull(result);
+    g_assert_true(strstr(result, "# Skill: git-workflow") != NULL);
+    g_assert_true(strstr(result, "feature branches") != NULL);
+
+    g_object_unref(mgr);
+    cleanup_temp_dir(dir);
+}
+
+static void
+test_skill_manager_scan_mixed_md_and_org(void)
+{
+    g_autofree gchar *dir = NULL;
+    gchar            *path;
+    LcSkillManager   *mgr;
+    GError           *error = NULL;
+
+    /* Start with two .md files + one .txt (the helper's default). */
+    dir = create_temp_skills_dir();
+
+    /* Drop a .org skill into the same directory. */
+    path = g_build_filename(dir, "docker.org", NULL);
+    g_file_set_contents(path,
+        "---\n"
+        "name: docker\n"
+        "triggers:\n"
+        "  - docker\n"
+        "---\n"
+        "Use multi-stage builds.\n",
+        -1, &error);
+    g_assert_no_error(error);
+    g_free(path);
+
+    mgr = lc_skill_manager_new(dir);
+    g_assert_nonnull(mgr);
+
+    /* 2 .md + 1 .org = 3.  .txt remains ignored. */
+    g_assert_cmpuint(lc_skill_manager_get_skill_count(mgr), ==, 3);
+
+    g_object_unref(mgr);
+    cleanup_temp_dir(dir);
+}
+
+static void
+test_skill_manager_scan_recursive_org(void)
+{
+    g_autofree gchar *dir    = NULL;
+    g_autofree gchar *subdir = NULL;
+    gchar            *path;
+    LcSkillManager   *mgr;
+    g_autofree gchar *result = NULL;
+    GError           *error  = NULL;
+
+    /* Top-level: 2 .md skills + 1 .txt (ignored). */
+    dir = create_temp_skills_dir();
+
+    /* Nest an .org skill in a subdirectory — recursion + extension
+     * handling must compose. */
+    subdir = g_build_filename(dir, "advanced", NULL);
+    g_mkdir_with_parents(subdir, 0755);
+
+    path = g_build_filename(subdir, "kubernetes.org", NULL);
+    g_file_set_contents(path,
+        "---\n"
+        "name: kubernetes\n"
+        "triggers:\n"
+        "  - kubernetes\n"
+        "  - k8s\n"
+        "---\n"
+        "* Kubernetes\n"
+        "Use namespaces.\n",
+        -1, &error);
+    g_assert_no_error(error);
+    g_free(path);
+
+    mgr = lc_skill_manager_new(dir);
+    g_assert_nonnull(mgr);
+
+    /* 2 (top, .md) + 1 (subdir, .org) = 3. */
+    g_assert_cmpuint(lc_skill_manager_get_skill_count(mgr), ==, 3);
+
+    /* Match the nested .org skill specifically. */
+    result = lc_skill_manager_match(mgr, "deploy to kubernetes");
+    g_assert_nonnull(result);
+    g_assert_true(strstr(result, "# Skill: kubernetes") != NULL);
+    g_assert_true(strstr(result, "namespaces") != NULL);
+
+    g_object_unref(mgr);
+    cleanup_temp_dir(dir);
+}
+
+static void
+test_skill_manager_org_extension_case_sensitive(void)
+{
+    /* Edge case: the suffix check is case-sensitive (g_str_has_suffix
+     * is byte-exact).  ".ORG" / ".Md" must NOT be picked up.  This
+     * locks in the current behaviour so a future "make it case-
+     * insensitive" change is a deliberate decision, not an accident. */
+    g_autofree gchar *dir = NULL;
+    gchar            *path;
+    LcSkillManager   *mgr;
+    GError           *error = NULL;
+
+    dir = g_dir_make_tmp("test-skills-case-XXXXXX", &error);
+    g_assert_no_error(error);
+
+    path = g_build_filename(dir, "shouty.ORG", NULL);
+    g_file_set_contents(path, VALID_SKILL, -1, &error);
+    g_assert_no_error(error);
+    g_free(path);
+
+    path = g_build_filename(dir, "mixed.Md", NULL);
+    g_file_set_contents(path, VALID_SKILL, -1, &error);
+    g_assert_no_error(error);
+    g_free(path);
+
+    mgr = lc_skill_manager_new(dir);
+    g_assert_nonnull(mgr);
+
+    /* Neither uppercase variant qualifies. */
+    g_assert_cmpuint(lc_skill_manager_get_skill_count(mgr), ==, 0);
+
+    g_object_unref(mgr);
+    cleanup_temp_dir(dir);
+}
+
+static void
+test_skill_manager_org_substring_not_suffix(void)
+{
+    /* Edge case: filenames that *contain* ".org" or ".md" but don't
+     * end with them must be rejected.  Examples: "notes.org.bak"
+     * (editor backup), "myorg.txt" (".org" inside the stem). */
+    g_autofree gchar *dir = NULL;
+    gchar            *path;
+    LcSkillManager   *mgr;
+    GError           *error = NULL;
+
+    dir = g_dir_make_tmp("test-skills-substr-XXXXXX", &error);
+    g_assert_no_error(error);
+
+    path = g_build_filename(dir, "notes.org.bak", NULL);
+    g_file_set_contents(path, VALID_SKILL, -1, &error);
+    g_assert_no_error(error);
+    g_free(path);
+
+    path = g_build_filename(dir, "myorg.txt", NULL);
+    g_file_set_contents(path, VALID_SKILL, -1, &error);
+    g_assert_no_error(error);
+    g_free(path);
+
+    path = g_build_filename(dir, "foo.md.swp", NULL);
+    g_file_set_contents(path, VALID_SKILL, -1, &error);
+    g_assert_no_error(error);
+    g_free(path);
+
+    mgr = lc_skill_manager_new(dir);
+    g_assert_nonnull(mgr);
+
+    /* None of the above end in exactly ".md" or ".org". */
+    g_assert_cmpuint(lc_skill_manager_get_skill_count(mgr), ==, 0);
+
+    g_object_unref(mgr);
+    cleanup_temp_dir(dir);
+}
+
+static void
+test_skill_manager_org_hidden_files_skipped(void)
+{
+    /* Hidden files (leading dot) are skipped regardless of suffix —
+     * an editor swap-file like ".#foo.org" or ".bar.md.swp" must not
+     * be treated as a skill candidate. */
+    g_autofree gchar *dir = NULL;
+    gchar            *path;
+    LcSkillManager   *mgr;
+    GError           *error = NULL;
+
+    dir = g_dir_make_tmp("test-skills-hidden-XXXXXX", &error);
+    g_assert_no_error(error);
+
+    path = g_build_filename(dir, ".hidden.org", NULL);
+    g_file_set_contents(path, VALID_SKILL, -1, &error);
+    g_assert_no_error(error);
+    g_free(path);
+
+    path = g_build_filename(dir, ".hidden.md", NULL);
+    g_file_set_contents(path, VALID_SKILL, -1, &error);
+    g_assert_no_error(error);
+    g_free(path);
+
+    /* One real .org file to confirm scanning still works. */
+    path = g_build_filename(dir, "real.org", NULL);
+    g_file_set_contents(path, VALID_SKILL, -1, &error);
+    g_assert_no_error(error);
+    g_free(path);
+
+    mgr = lc_skill_manager_new(dir);
+    g_assert_nonnull(mgr);
+
+    /* Only "real.org" should have been picked up. */
+    g_assert_cmpuint(lc_skill_manager_get_skill_count(mgr), ==, 1);
+
+    g_object_unref(mgr);
+    cleanup_temp_dir(dir);
+}
+
+static void
+test_skill_manager_org_empty_stem(void)
+{
+    /* Edge case: bare ".org" / ".md" with no stem.  These ARE
+     * hidden (leading dot) so the hidden-file filter catches them
+     * before the suffix check.  This test pins down the precedence —
+     * if the hidden check were ever removed, the suffix check alone
+     * would happily load ".org", which we'd want to know about. */
+    g_autofree gchar *dir = NULL;
+    gchar            *path;
+    LcSkillManager   *mgr;
+    GError           *error = NULL;
+
+    dir = g_dir_make_tmp("test-skills-emptystem-XXXXXX", &error);
+    g_assert_no_error(error);
+
+    path = g_build_filename(dir, ".org", NULL);
+    g_file_set_contents(path, VALID_SKILL, -1, &error);
+    g_assert_no_error(error);
+    g_free(path);
+
+    path = g_build_filename(dir, ".md", NULL);
+    g_file_set_contents(path, VALID_SKILL, -1, &error);
+    g_assert_no_error(error);
+    g_free(path);
+
+    mgr = lc_skill_manager_new(dir);
+    g_assert_nonnull(mgr);
+    g_assert_cmpuint(lc_skill_manager_get_skill_count(mgr), ==, 0);
+
+    g_object_unref(mgr);
+    cleanup_temp_dir(dir);
+}
+
+static void
+test_skill_manager_org_invalid_frontmatter(void)
+{
+    /* Edge case: an .org file without YAML frontmatter is still
+     * filtered by the suffix check (so the load is attempted) but
+     * then rejected by the parser.  The directory scan must survive
+     * the parse failure and continue to the next file. */
+    g_autofree gchar *dir = NULL;
+    gchar            *path;
+    LcSkillManager   *mgr;
+    GError           *error = NULL;
+
+    dir = g_dir_make_tmp("test-skills-badorg-XXXXXX", &error);
+    g_assert_no_error(error);
+
+    /* Bad: no frontmatter. */
+    path = g_build_filename(dir, "broken.org", NULL);
+    g_file_set_contents(path, SKILL_MISSING_FRONTMATTER, -1, &error);
+    g_assert_no_error(error);
+    g_free(path);
+
+    /* Good: must still load even though a sibling failed. */
+    path = g_build_filename(dir, "good.org", NULL);
+    g_file_set_contents(path, VALID_SKILL, -1, &error);
+    g_assert_no_error(error);
+    g_free(path);
+
+    /* The scanner emits g_warning() for the broken file.  Under
+     * g_test this would otherwise abort — declare it expected so the
+     * recovery behaviour can be asserted. */
+    g_test_expect_message("LibreClaw", G_LOG_LEVEL_WARNING,
+                          "Failed to load skill 'broken.org'*");
+
+    mgr = lc_skill_manager_new(dir);
+    g_assert_nonnull(mgr);
+
+    g_test_assert_expected_messages();
+
+    /* Only the well-formed file made it in. */
+    g_assert_cmpuint(lc_skill_manager_get_skill_count(mgr), ==, 1);
+
+    g_object_unref(mgr);
+    cleanup_temp_dir(dir);
+}
+
+/* ================================================================= */
 /* Main                                                               */
 /* ================================================================= */
 
@@ -464,6 +850,28 @@ main(int argc, char *argv[])
                     test_skill_manager_empty_dir);
     g_test_add_func("/skill-manager/recursive-scan",
                     test_skill_manager_recursive_scan);
+
+    /* .org file support */
+    g_test_add_func("/skill/parse-valid-org",
+                    test_skill_parse_valid_org);
+    g_test_add_func("/skill-manager/scan-org-only",
+                    test_skill_manager_scan_org_only);
+    g_test_add_func("/skill-manager/match-org",
+                    test_skill_manager_match_org);
+    g_test_add_func("/skill-manager/scan-mixed-md-and-org",
+                    test_skill_manager_scan_mixed_md_and_org);
+    g_test_add_func("/skill-manager/recursive-scan-org",
+                    test_skill_manager_scan_recursive_org);
+    g_test_add_func("/skill-manager/org-extension-case-sensitive",
+                    test_skill_manager_org_extension_case_sensitive);
+    g_test_add_func("/skill-manager/org-substring-not-suffix",
+                    test_skill_manager_org_substring_not_suffix);
+    g_test_add_func("/skill-manager/org-hidden-files-skipped",
+                    test_skill_manager_org_hidden_files_skipped);
+    g_test_add_func("/skill-manager/org-empty-stem",
+                    test_skill_manager_org_empty_stem);
+    g_test_add_func("/skill-manager/org-invalid-frontmatter",
+                    test_skill_manager_org_invalid_frontmatter);
 
     return g_test_run();
 }

@@ -32,7 +32,7 @@ typedef struct _LcSkill LcSkill;
 
 /**
  * lc_skill_new_from_file:
- * @filepath: path to the .md skill file
+ * @filepath: path to the skill file (.md or .org)
  * @error: (nullable): return location for a #GError
  *
  * Parses a skill file with YAML frontmatter. The frontmatter must

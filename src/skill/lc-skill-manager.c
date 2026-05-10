@@ -178,8 +178,10 @@ lc_skill_manager_new(const gchar *skills_dir)
  * @dir_path: directory to scan
  * @loaded: (inout): counter of successfully loaded skills
  *
- * Scans @dir_path for .md skill files, recursing into
- * subdirectories.
+ * Scans @dir_path for skill files (.md or .org), recursing into
+ * subdirectories.  Both extensions use the same YAML-frontmatter
+ * format; the suffix only governs whether the file is considered a
+ * candidate for skill loading.
  */
 static void
 scan_directory_recursive(
@@ -214,7 +216,8 @@ scan_directory_recursive(
             continue;
         }
 
-        if (!g_str_has_suffix(entry, ".md"))
+        if (!g_str_has_suffix(entry, ".md") &&
+            !g_str_has_suffix(entry, ".org"))
             continue;
 
         {

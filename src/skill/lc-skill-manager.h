@@ -6,7 +6,8 @@
  *
  * This file is part of libreclaw.
  *
- * LcSkillManager scans a directory for .md skill files, parses them,
+ * LcSkillManager scans a directory for skill files (.md or .org),
+ * parses them,
  * and watches for changes using GFileMonitor. When a message is
  * received, matching skills' content is returned for injection into
  * the AI prompt.
@@ -27,7 +28,7 @@ G_DECLARE_FINAL_TYPE(LcSkillManager, lc_skill_manager, LC, SKILL_MANAGER, GObjec
 
 /**
  * lc_skill_manager_new:
- * @skills_dir: the directory to scan for .md skill files
+ * @skills_dir: the directory to scan for skill files (.md or .org)
  *
  * Creates a new skill manager. Scans the directory immediately and
  * starts watching for changes.
