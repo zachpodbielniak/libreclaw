@@ -163,6 +163,18 @@ void          lc_session_set_ai_session_id(LcSession   *self,
                                            const gchar *session_id);
 
 /**
+ * lc_session_get_ai_client:
+ * @self: an #LcSession
+ *
+ * Returns the underlying AI client object.  Primarily used so the
+ * application can poke provider-specific properties (e.g. the tmux
+ * client's debug-preserve-tmux flag) after a swap.
+ *
+ * Returns: (transfer none) (nullable): the #AiCliClient, or %NULL
+ */
+AiCliClient * lc_session_get_ai_client(LcSession *self);
+
+/**
  * lc_session_set_hooks:
  * @self: an #LcSession
  * @hooks: (nullable): an #LcHooks containing per-hook-point commands,

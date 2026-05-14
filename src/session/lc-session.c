@@ -1667,6 +1667,22 @@ lc_session_set_ai_session_id(
 }
 
 /**
+ * lc_session_get_ai_client:
+ * @self: an #LcSession
+ *
+ * Returns the underlying #AiCliClient, or %NULL if the session has
+ * no AI client attached.  Used by callers that need provider-
+ * specific access (e.g. setting AiClaudeTmuxClient's debug flag
+ * after a swap).
+ */
+AiCliClient *
+lc_session_get_ai_client(LcSession *self)
+{
+    g_return_val_if_fail(LC_IS_SESSION(self), NULL);
+    return self->ai_client;
+}
+
+/**
  * lc_session_set_hooks:
  * @self: an #LcSession
  * @hooks: (nullable): an #LcHooks to deep-copy, or %NULL to clear

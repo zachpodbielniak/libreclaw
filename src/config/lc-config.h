@@ -204,6 +204,19 @@ const gchar *
 lc_config_get_ai_base_url(LcConfig *self);
 
 /**
+ * lc_config_get_ai_debug_preserve_tmux:
+ * @self: an #LcConfig
+ *
+ * Returns the value of "ai.debug.debug_preserve_tmux".  When %TRUE,
+ * the claude-tmux client leaves its tmux session and per-turn
+ * artifacts in place after each turn for post-mortem inspection.
+ *
+ * Returns: the configured value, or %FALSE if absent.
+ */
+gboolean
+lc_config_get_ai_debug_preserve_tmux(LcConfig *self);
+
+/**
  * lc_config_get_ai_model:
  * @self: an #LcConfig
  *

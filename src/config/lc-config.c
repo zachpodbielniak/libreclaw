@@ -673,6 +673,46 @@ lc_config_get_ai_base_url(LcConfig *self)
     return yaml_mapping_get_string_member(ai, "base_url");
 }
 
+/**
+ * lc_config_get_ai_debug_preserve_tmux:
+ * @self: an #LcConfig
+ *
+ * Reads ai.debug.debug_preserve_tmux from config.yaml.  When %TRUE,
+ * the claude-tmux client leaves its tmux session and per-turn
+ * artifacts in place after each turn for post-mortem inspection
+ * (attach with `tmux attach -t claudetmux-<session-uuid>`).
+ *
+ * Returns: the configured value, or %FALSE if absent.
+ */
+gboolean
+lc_config_get_ai_debug_preserve_tmux(LcConfig *self)
+{
+    YamlMapping *ai;
+    YamlMapping *debug;
+    const gchar *val;
+
+    g_return_val_if_fail(LC_IS_CONFIG(self), FALSE);
+
+    if (self->root == NULL)
+        return FALSE;
+
+    ai = yaml_mapping_get_mapping_member(self->root, "ai");
+    if (ai == NULL)
+        return FALSE;
+
+    debug = yaml_mapping_get_mapping_member(ai, "debug");
+    if (debug == NULL)
+        return FALSE;
+
+    val = yaml_mapping_get_string_member(debug, "debug_preserve_tmux");
+    if (val == NULL)
+        return FALSE;
+
+    return g_ascii_strcasecmp(val, "true") == 0
+        || g_ascii_strcasecmp(val, "yes") == 0
+        || g_ascii_strcasecmp(val, "1") == 0;
+}
+
 /* ---- Search section ---- */
 
 /**

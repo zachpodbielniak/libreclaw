@@ -128,7 +128,27 @@ agent:
 # AI Provider
 # ──────────────────────────────────────────────────────────
 #
-# provider:  Backend to use. "claude-code" (default) or "opencode".
+# provider:  Backend to use. One of:
+#              "claude-code"       (default — claude CLI via --print,
+#                                   billed against the Agent SDK credit
+#                                   pool)
+#              "claude-code-tmux"  (claude CLI driven through an
+#                                   interactive TUI inside an ephemeral
+#                                   tmux session — billed against the
+#                                   user's normal Claude subscription,
+#                                   NOT the Agent SDK pool)
+#              "opencode"          (opencode CLI; multi-provider router)
+#
+#            The two claude variants drive the same `claude` binary
+#            but differ in billing path. Use claude-code-tmux when
+#            you want automated workloads to consume your subscription
+#            budget rather than Agent SDK credits.
+#
+#            Requirements for claude-code-tmux:
+#              - `tmux` on $PATH
+#              - logged-in `claude` CLI on $PATH (or CLAUDE_CODE_PATH)
+#              - writable ~/.claude/projects/
+#
 # model:     Model identifier passed to the CLI backend.
 #            Common values: "opus", "sonnet", "haiku"
 #
@@ -146,15 +166,38 @@ agent:
 #   - name: "claude-opus"
 #     provider: "claude-code"
 #     model: "opus"
+#   - name: "claude-opus-tmux"          # subscription-budget variant
+#     provider: "claude-code-tmux"
+#     model: "opus"
+#   - name: "claude-sonnet-tmux"
+#     provider: "claude-code-tmux"
+#     model: "sonnet"
 #   - name: "opencode-sonnet"
 #     provider: "opencode"
 #     model: "sonnet"
 # default: "claude-opus"              # default provider from the list above
 
 ai:
-  # provider: "claude-code"           # "claude-code" (default) or "opencode"
+  # provider: "claude-code"           # see options above; default is claude-code
   model: "opus"
   default_effort: "medium"            # reasoning effort: low, medium, high, max
+
+  # ── Debug knobs (claude-code-tmux only) ──────────────────
+  #
+  # debug_preserve_tmux: when true, the claude-code-tmux client will
+  #   leave its tmux session and per-turn artifacts (prompt file,
+  #   sentinel files, settings JSON) in place after each turn
+  #   completes. Attach to the live session with:
+  #
+  #       tmux attach -t claudetmux-<session-uuid>
+  #
+  #   ...to watch the TUI replay or inspect why a turn behaved
+  #   unexpectedly. Implies keep-artifacts behaviour. Default false.
+  #   Leave OFF in production — per-turn artifacts accumulate
+  #   indefinitely otherwise, and orphan tmux sessions pile up.
+  #
+  # debug:
+  #   debug_preserve_tmux: false
 
 # ──────────────────────────────────────────────────────────
 # Web Search

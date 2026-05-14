@@ -1439,10 +1439,20 @@ build_provider_table(LcApp *self)
         if (g_strcmp0(typ, "opencode") == 0) {
             ap->cli_type = g_strdup("opencode");
         } else if (g_strcmp0(typ, "claude-tmux") == 0 ||
-                   g_strcmp0(typ, "claude_tmux") == 0) {
+                   g_strcmp0(typ, "claude_tmux") == 0 ||
+                   g_strcmp0(typ, "claude-code-tmux") == 0 ||
+                   g_strcmp0(typ, "claude_code_tmux") == 0) {
             ap->cli_type = g_strdup("claude-tmux");
+        } else if (g_strcmp0(typ, "claude-code") == 0 ||
+                   g_strcmp0(typ, "claude_code") == 0 ||
+                   g_strcmp0(typ, "claude") == 0 ||
+                   typ == NULL) {
+            ap->cli_type = g_strdup("claude-code");
         } else {
-            /* Default to claude-code for "claude-code" and legacy types */
+            g_warning("Provider '%s': unknown provider_type '%s', "
+                      "defaulting to claude-code. Valid: claude-code, "
+                      "claude-code-tmux, opencode.",
+                      ap->name, typ);
             ap->cli_type = g_strdup("claude-code");
         }
 
@@ -1496,6 +1506,22 @@ apply_provider_to_session(
     lc_session_swap_cli_client(session,
                                ap->model != NULL ? ap->model : "sonnet",
                                ap->cli_type);
+
+    /*
+     * Apply tmux-client-specific debug flags from config.  We do this
+     * here rather than inside lc_session_swap_cli_client to keep the
+     * session module free of config dependencies.
+     */
+    if (g_strcmp0(ap->cli_type, "claude-tmux") == 0)
+    {
+        AiCliClient *client = lc_session_get_ai_client(session);
+        if (client != NULL && AI_IS_CLAUDE_TMUX_CLIENT(client))
+        {
+            ai_claude_tmux_client_set_debug_preserve_tmux(
+                AI_CLAUDE_TMUX_CLIENT(client),
+                lc_config_get_ai_debug_preserve_tmux(self->config));
+        }
+    }
 }
 
 /* ------------------------------------------------------------------ */

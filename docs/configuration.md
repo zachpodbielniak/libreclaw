@@ -223,10 +223,19 @@ but do not prevent startup (remaining files are still loaded).
 
 ## Section: `ai`
 
-Configures the AI backend. LibreClaw supports two CLI-based providers:
-**Claude Code** (`claude -p`) and **OpenCode** (`opencode run`). The
-provider is configured either via the legacy flat keys or the newer
-`ai.providers` list.
+Configures the AI backend. LibreClaw supports three CLI-based
+providers:
+
+- **Claude Code** (`provider: "claude-code"`) — `claude -p` (non-
+  interactive), billed against the Agent SDK credit pool.
+- **Claude Code (tmux)** (`provider: "claude-code-tmux"`) — drives
+  the same `claude` binary in its interactive TUI inside an
+  ephemeral tmux session. Billed against the user's normal Claude
+  subscription, *not* the Agent SDK pool. Requires `tmux` on `$PATH`.
+- **OpenCode** (`provider: "opencode"`) — `opencode run`.
+
+The provider is configured either via the legacy flat keys or the
+newer `ai.providers` list.
 
 ### Legacy Flat Keys
 
@@ -235,7 +244,7 @@ The simplest configuration uses flat keys under `ai`:
 | Key | Type | Required | Default | Description |
 |-----|------|----------|---------|-------------|
 | `model` | string or list | yes | — | Model identifier(s). Can be a single string (e.g., `"opus"`) or a YAML sequence for fallback chain. |
-| `provider` | string | no | `"claude-code"` | Backend type: `"claude-code"` or `"opencode"`. |
+| `provider` | string | no | `"claude-code"` | Backend type: `"claude-code"`, `"claude-code-tmux"`, or `"opencode"`. |
 | `base_url` | string | no | — | Optional base URL override (useful for API proxies). |
 
 When `provider` is omitted or `"claude-code"`, the model string is
@@ -264,7 +273,7 @@ Each entry in `providers`:
 | Field | Type | Required | Default | Description |
 |-------|------|----------|---------|-------------|
 | `name` | string | yes | — | User-defined alias (e.g., `"opus"`, `"gpt4"`, `"gemini"`). Used in `model` overrides and `!swap_model`. |
-| `provider` | string | no | `"claude-code"` | Backend type: `"claude-code"` or `"opencode"`. |
+| `provider` | string | no | `"claude-code"` | Backend type: `"claude-code"`, `"claude-code-tmux"`, or `"opencode"`. |
 | `model` | string | no | — | Model identifier passed to the CLI. |
 | `api_key_env` | string | no | — | Environment variable holding the API key. When omitted, the provider's built-in lookup is used. |
 | `base_url` | string | no | — | Base URL override for the provider endpoint. |
@@ -302,6 +311,27 @@ Model strings are passed to `claude -p --model`. Common values:
 | `"opus"` | Claude Opus (most capable) |
 | `"sonnet"` | Claude Sonnet (balanced) |
 | `"haiku"` | Claude Haiku (fastest, cheapest) |
+
+#### Claude Code via tmux (`provider: "claude-code-tmux"`)
+
+Same model aliases as `claude-code` (`"opus"`, `"sonnet"`, `"haiku"`).
+The difference is purely in how `claude` is spawned and how the
+session is billed:
+
+- Spawns `claude` in its native interactive TUI inside an ephemeral
+  `tmux new-session` and drives it via `tmux send-keys`.
+- Reads responses by tailing the per-session JSONL transcript under
+  `~/.claude/projects/<encoded-cwd>/<session-uuid>.jsonl` and waiting
+  for a terminal assistant entry to flush.
+- Counts against the user's normal Claude subscription budget —
+  **not** the Agent SDK credit pool that `claude -p` uses. Useful
+  for automated workloads that should consume an existing
+  subscription rather than top up Agent SDK credits.
+
+Requires `tmux` on `$PATH`. The `claude` binary still needs to be
+installed and logged in (same as `claude-code`).
+
+See `ai.debug.debug_preserve_tmux` for the post-mortem debug knob.
 
 #### OpenCode (`provider: "opencode"`)
 
@@ -358,6 +388,21 @@ ai:
 
 For backward compatibility, `lc_config_get_ai_model()` returns the
 first model in the chain (or the scalar string if not a list).
+
+### Debug Options (`ai.debug`)
+
+Provider-specific debug knobs. Most users should leave this section
+out entirely.
+
+| Key | Type | Required | Default | Description |
+|-----|------|----------|---------|-------------|
+| `debug_preserve_tmux` | bool | no | `false` | When `true`, the `claude-code-tmux` provider leaves its tmux session and per-turn artifacts in place after each turn. Attach with `tmux attach -t claudetmux-<session-uuid>`. Only applies to `claude-code-tmux`; ignored for other providers. Off in production — artifacts and orphan sessions accumulate otherwise. |
+
+```yaml
+ai:
+  debug:
+    debug_preserve_tmux: true
+```
 
 ---
 
