@@ -365,6 +365,63 @@ test_session_set_model_updates_chain(void)
 }
 
 /* ========================================================================= */
+/* /session/swap-cli-client                                                  */
+/*                                                                           */
+/* Exercises lc_session_swap_cli_client across every supported cli_type.    */
+/* We can't query the resulting client type without exposing the internal   */
+/* ai_client field, so the assertion is the weaker but still meaningful     */
+/* one: swap must not crash, must update the session's model, and must     */
+/* survive repeated invocations (idempotent re-entry when the type already  */
+/* matches).                                                                 */
+/* ========================================================================= */
+
+static void
+test_session_swap_to_claude_tmux(void)
+{
+    g_autoptr(LcSession) session = NULL;
+
+    session = lc_session_new(
+        "swap:tmux:test", "sonnet", NULL, "/tmp");
+    g_assert_nonnull(session);
+
+    /* Swap to claude-tmux — new client type that drives the TUI
+     * via tmux instead of --print. */
+    lc_session_swap_cli_client(session, "opus", "claude-tmux");
+    g_assert_cmpstr(lc_session_get_model(session), ==, "opus");
+
+    /* Idempotent: same model + cli_type should be a no-op. */
+    lc_session_swap_cli_client(session, "opus", "claude-tmux");
+    g_assert_cmpstr(lc_session_get_model(session), ==, "opus");
+
+    /* Cross-type swap back to claude-code. */
+    lc_session_swap_cli_client(session, "haiku", "claude-code");
+    g_assert_cmpstr(lc_session_get_model(session), ==, "haiku");
+
+    /* And forward again to claude-tmux with a different model. */
+    lc_session_swap_cli_client(session, "sonnet", "claude-tmux");
+    g_assert_cmpstr(lc_session_get_model(session), ==, "sonnet");
+}
+
+static void
+test_session_swap_unknown_cli_type_defaults_to_claude_code(void)
+{
+    /* An unknown cli_type must fall back to claude-code rather
+     * than crash or fail. */
+    g_autoptr(LcSession) session = NULL;
+
+    session = lc_session_new(
+        "swap:unknown:test", "sonnet", NULL, "/tmp");
+    g_assert_nonnull(session);
+
+    lc_session_swap_cli_client(session, "opus", "definitely-not-a-cli");
+    g_assert_cmpstr(lc_session_get_model(session), ==, "opus");
+
+    /* NULL cli_type → claude-code (same default). */
+    lc_session_swap_cli_client(session, "haiku", NULL);
+    g_assert_cmpstr(lc_session_get_model(session), ==, "haiku");
+}
+
+/* ========================================================================= */
 /* /session/classify-response                                                */
 /*                                                                           */
 /* Tests for lc_session_classify_ai_response().  The classifier decides     */
@@ -774,6 +831,12 @@ main(int argc, char *argv[])
                     test_session_set_model);
     g_test_add_func("/session/set-model-updates-chain",
                     test_session_set_model_updates_chain);
+
+    /* Swap CLI client across all supported cli_types */
+    g_test_add_func("/session/swap-cli-client/claude-tmux",
+                    test_session_swap_to_claude_tmux);
+    g_test_add_func("/session/swap-cli-client/unknown-defaults",
+                    test_session_swap_unknown_cli_type_defaults_to_claude_code);
 
     /* Response classifier (pure function, no main loop needed) */
     g_test_add_func("/session/classify-response/null-invalid",

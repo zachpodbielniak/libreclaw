@@ -40,13 +40,15 @@
  * LcActiveProvider:
  *
  * A live provider entry built from one #LcProviderConfig entry.
- * All providers are now CLI-based (claude-code or opencode).
- * The cli_type field determines which AiCliClient subclass to use.
+ * All providers are now CLI-based.  The cli_type field determines
+ * which AiCliClient subclass to use: "claude-code" (--print mode),
+ * "claude-tmux" (interactive TUI via tmux), or "opencode".
  */
 typedef struct {
     gchar          *name;      /* provider alias (owned) */
     gchar          *model;     /* model string (owned, nullable) */
-    gchar          *cli_type;  /* "claude-code" or "opencode" (owned) */
+    gchar          *cli_type;  /* "claude-code", "claude-tmux",
+                                * or "opencode" (owned) */
 } LcActiveProvider;
 
 static void
@@ -1401,9 +1403,11 @@ build_pg_connstr_from_credentials(const gchar *path, GError **error)
  * @self: an #LcApp
  *
  * Reads "ai.providers" from the current config and populates
- * self->provider_table. All providers are now CLI-based: either
- * "claude-code" (wrapping the claude CLI) or "opencode" (wrapping
- * the opencode CLI, supporting xAI/Google/OpenAI/Perplexity/etc.).
+ * self->provider_table. All providers are now CLI-based:
+ *   - "claude-code"  — claude CLI in --print mode (Agent SDK credit)
+ *   - "claude-tmux"  — claude CLI in interactive TUI via tmux
+ *                      (subscription credit, bypassing Agent SDK pool)
+ *   - "opencode"     — opencode CLI (xAI/Google/OpenAI/Perplexity/etc.)
  */
 static void
 build_provider_table(LcApp *self)
@@ -1434,6 +1438,9 @@ build_provider_table(LcApp *self)
 
         if (g_strcmp0(typ, "opencode") == 0) {
             ap->cli_type = g_strdup("opencode");
+        } else if (g_strcmp0(typ, "claude-tmux") == 0 ||
+                   g_strcmp0(typ, "claude_tmux") == 0) {
+            ap->cli_type = g_strdup("claude-tmux");
         } else {
             /* Default to claude-code for "claude-code" and legacy types */
             ap->cli_type = g_strdup("claude-code");

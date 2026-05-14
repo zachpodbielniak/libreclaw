@@ -24,8 +24,13 @@ GType lc_provider_config_get_type(void) G_GNUC_CONST;
 /**
  * lc_provider_config_new:
  * @name: user-defined alias (e.g. "opus", "gpt4", "local")
- * @provider_type: backend type ("claude-code", "claude", "openai",
- *   "gemini", "grok", or "ollama"). Defaults to "claude-code" if %NULL.
+ * @provider_type: backend type ("claude-code", "claude-tmux",
+ *   "opencode", "claude", "openai", "gemini", "grok", or "ollama").
+ *   "claude-tmux" drives the claude CLI through an ephemeral tmux
+ *   session in interactive mode, which (unlike "claude-code"'s
+ *   --print mode) bills against normal subscription usage rather
+ *   than the Agent SDK credit pool.  Defaults to "claude-code" if
+ *   %NULL.
  * @model: (nullable): model identifier (e.g. "claude-opus-4-6")
  * @api_key_env: (nullable): name of the environment variable that
  *   holds the API key (e.g. "ANTHROPIC_API_KEY"). When %NULL, the
@@ -82,7 +87,8 @@ lc_provider_config_get_name(const LcProviderConfig *pc);
  * lc_provider_config_get_provider_type:
  * @pc: an #LcProviderConfig
  *
- * Returns the backend type string (e.g. "claude-code", "openai").
+ * Returns the backend type string (e.g. "claude-code",
+ * "claude-tmux", "opencode", "openai").
  *
  * Returns: (transfer none): the provider type string
  */

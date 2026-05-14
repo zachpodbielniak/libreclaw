@@ -504,6 +504,8 @@ lc_session_swap_cli_client(
 
         if (cli_type == NULL || g_strcmp0(cli_type, "claude-code") == 0)
             type_matches = AI_IS_CLAUDE_CODE_CLIENT(self->ai_client);
+        else if (g_strcmp0(cli_type, "claude-tmux") == 0)
+            type_matches = AI_IS_CLAUDE_TMUX_CLIENT(self->ai_client);
         else
             type_matches = AI_IS_OPENCODE_CLIENT(self->ai_client);
 
@@ -546,6 +548,28 @@ lc_session_swap_cli_client(
             ai_cli_client_set_working_directory(AI_CLI_CLIENT(oc),
                                                 self->workspace);
         new_client = AI_CLI_CLIENT(oc);
+    }
+    else if (cli_type != NULL && g_strcmp0(cli_type, "claude-tmux") == 0)
+    {
+        /*
+         * claude-tmux drives the claude CLI inside an ephemeral
+         * tmux session in interactive TUI mode.  Same underlying
+         * binary as claude-code, but it does NOT consume the Agent
+         * SDK credit pool — usage counts against the normal
+         * subscription.  Use this for high-volume autonomous work
+         * once the 2026-06-15 Agent SDK billing change lands.
+         */
+        AiClaudeTmuxClient *tc = ai_claude_tmux_client_new();
+        ai_cli_client_set_model(AI_CLI_CLIENT(tc), model);
+        if (self->system_prompt != NULL)
+            ai_cli_client_set_system_prompt(AI_CLI_CLIENT(tc),
+                                            self->system_prompt);
+        ai_cli_client_set_session_persistence(AI_CLI_CLIENT(tc), TRUE);
+        ai_claude_tmux_client_set_skip_permissions(tc, TRUE);
+        if (self->workspace != NULL)
+            ai_cli_client_set_working_directory(AI_CLI_CLIENT(tc),
+                                                self->workspace);
+        new_client = AI_CLI_CLIENT(tc);
     }
     else
     {

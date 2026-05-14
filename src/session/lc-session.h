@@ -236,11 +236,18 @@ void lc_session_set_model_chain(LcSession   *self,
  * lc_session_swap_cli_client:
  * @self: an #LcSession
  * @model: the model identifier to use
- * @cli_type: (nullable): "claude-code" or "opencode". NULL = "claude-code".
+ * @cli_type: (nullable): one of "claude-code", "claude-tmux", or
+ *   "opencode".  %NULL or any unknown value defaults to "claude-code".
  *
  * Replaces the session's CLI client with a new instance of the
  * specified type. Used when switching between provider types
  * (e.g. via !swap_model) or per-room config overrides.
+ *
+ * "claude-tmux" drives the claude CLI in interactive TUI mode via
+ * an ephemeral tmux session.  Functionally equivalent to
+ * "claude-code" for the response shape, but billed against normal
+ * subscription usage rather than the Agent SDK credit pool (relevant
+ * from 2026-06-15 when the Agent SDK billing change takes effect).
  */
 void lc_session_swap_cli_client(LcSession   *self,
                                 const gchar *model,
