@@ -173,6 +173,28 @@ lc_app_skip_mention_prefix(const gchar *user_id, const gchar *body);
 GHashTable *
 lc_app_parse_message_override(const gchar *body, gchar **stripped_body);
 
+/**
+ * lc_app_error_to_user_message:
+ * @error: (nullable): a #GError from message processing, or %NULL
+ *
+ * Maps a message-processing failure to the user-facing text that
+ * should be delivered back to the originating room.
+ *
+ * - Intentional cancellation (%G_IO_ERROR_CANCELLED, from !stop /
+ *   !kill) and a %NULL @error both return %NULL: there is nothing to
+ *   tell the user, and the caller drops these silently.
+ * - A context-window-exceeded error returns a tailored, actionable
+ *   message pointing the user at !new.
+ * - Every other error passes its detail through verbatim as
+ *   "Error: <message>" so the failure is visible without digging
+ *   through the journal.
+ *
+ * Returns: (transfer full) (nullable): a newly-allocated user-facing
+ *   message, or %NULL if the failure should be dropped silently.
+ */
+gchar *
+lc_app_error_to_user_message(const GError *error);
+
 /* ------------------------------------------------------------------ */
 /* Component accessors (for podomation and plugin integration)         */
 /* ------------------------------------------------------------------ */

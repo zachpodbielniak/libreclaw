@@ -766,6 +766,138 @@ test_skip_mention_override_localpart_integration(void)
 }
 
 /* ========================================================================= */
+/* lc_app_error_to_user_message tests                                        */
+/* ========================================================================= */
+
+/**
+ * test_error_msg_null:
+ *
+ * A NULL error has nothing to report -> NULL.
+ */
+static void
+test_error_msg_null(void)
+{
+    g_assert_null(lc_app_error_to_user_message(NULL));
+}
+
+/**
+ * test_error_msg_cancelled:
+ *
+ * Intentional cancellation (!stop / !kill) is dropped silently -> NULL.
+ */
+static void
+test_error_msg_cancelled(void)
+{
+    g_autoptr(GError) error = g_error_new_literal(
+        G_IO_ERROR, G_IO_ERROR_CANCELLED, "Operation was cancelled");
+
+    g_assert_null(lc_app_error_to_user_message(error));
+}
+
+/**
+ * test_error_msg_context_length:
+ *
+ * Context-window overflow gets the tailored, actionable message --
+ * not the generic passthrough.
+ */
+static void
+test_error_msg_context_length(void)
+{
+    g_autoptr(GError) error = g_error_new_literal(
+        AI_ERROR, AI_ERROR_CONTEXT_LENGTH_EXCEEDED,
+        "prompt is too long: 250000 tokens");
+    g_autofree gchar *msg = lc_app_error_to_user_message(error);
+
+    g_assert_nonnull(msg);
+    g_assert_cmpstr(msg, ==,
+                    "My context window is full. I need to start a fresh "
+                    "conversation. Use !new to create a new session when "
+                    "ready.");
+}
+
+/**
+ * test_error_msg_generic_ai_error:
+ *
+ * A non-context AI error passes its detail through as "Error: <msg>".
+ */
+static void
+test_error_msg_generic_ai_error(void)
+{
+    g_autoptr(GError) error = g_error_new_literal(
+        AI_ERROR, AI_ERROR_CLI_EXECUTION,
+        "claude exited 1: authentication required");
+    g_autofree gchar *msg = lc_app_error_to_user_message(error);
+
+    g_assert_cmpstr(msg, ==,
+                    "Error: claude exited 1: authentication required");
+}
+
+/**
+ * test_error_msg_io_error_not_cancelled:
+ *
+ * An error in the SAME domain as cancellation but a different code
+ * must NOT be dropped -- only G_IO_ERROR_CANCELLED is silent.
+ */
+static void
+test_error_msg_io_error_not_cancelled(void)
+{
+    g_autoptr(GError) error = g_error_new_literal(
+        G_IO_ERROR, G_IO_ERROR_FAILED, "broken pipe");
+    g_autofree gchar *msg = lc_app_error_to_user_message(error);
+
+    g_assert_cmpstr(msg, ==, "Error: broken pipe");
+}
+
+/**
+ * test_error_msg_other_domain:
+ *
+ * An error from an unrelated domain still passes through verbatim.
+ */
+static void
+test_error_msg_other_domain(void)
+{
+    g_autoptr(GError) error = g_error_new_literal(
+        G_FILE_ERROR, G_FILE_ERROR_NOENT, "no such file or directory");
+    g_autofree gchar *msg = lc_app_error_to_user_message(error);
+
+    g_assert_cmpstr(msg, ==, "Error: no such file or directory");
+}
+
+/**
+ * test_error_msg_percent_in_message:
+ *
+ * The error message is passed as a printf ARGUMENT, not a format
+ * string -- literal '%', '%s', '%d' sequences must survive verbatim.
+ */
+static void
+test_error_msg_percent_in_message(void)
+{
+    g_autoptr(GError) error = g_error_new_literal(
+        AI_ERROR, AI_ERROR_INVALID_REQUEST,
+        "rate limit: 100% used, retry %s in %d s");
+    g_autofree gchar *msg = lc_app_error_to_user_message(error);
+
+    g_assert_cmpstr(msg, ==,
+                    "Error: rate limit: 100% used, retry %s in %d s");
+}
+
+/**
+ * test_error_msg_empty_message:
+ *
+ * An error carrying an empty message still produces a well-formed
+ * "Error: " prefix rather than crashing or emitting "(null)".
+ */
+static void
+test_error_msg_empty_message(void)
+{
+    g_autoptr(GError) error = g_error_new_literal(
+        AI_ERROR, AI_ERROR_NETWORK_ERROR, "");
+    g_autofree gchar *msg = lc_app_error_to_user_message(error);
+
+    g_assert_cmpstr(msg, ==, "Error: ");
+}
+
+/* ========================================================================= */
 /* main                                                                      */
 /* ========================================================================= */
 
@@ -862,6 +994,23 @@ main(int argc, char *argv[])
                     test_skip_mention_override_integration);
     g_test_add_func("/app/skip-mention-prefix/override-localpart-integration",
                     test_skip_mention_override_localpart_integration);
+
+    g_test_add_func("/app/error-to-user-message/null",
+                    test_error_msg_null);
+    g_test_add_func("/app/error-to-user-message/cancelled",
+                    test_error_msg_cancelled);
+    g_test_add_func("/app/error-to-user-message/context-length",
+                    test_error_msg_context_length);
+    g_test_add_func("/app/error-to-user-message/generic-ai-error",
+                    test_error_msg_generic_ai_error);
+    g_test_add_func("/app/error-to-user-message/io-error-not-cancelled",
+                    test_error_msg_io_error_not_cancelled);
+    g_test_add_func("/app/error-to-user-message/other-domain",
+                    test_error_msg_other_domain);
+    g_test_add_func("/app/error-to-user-message/percent-in-message",
+                    test_error_msg_percent_in_message);
+    g_test_add_func("/app/error-to-user-message/empty-message",
+                    test_error_msg_empty_message);
 
     return g_test_run();
 }
