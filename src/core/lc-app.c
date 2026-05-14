@@ -6913,9 +6913,8 @@ on_process_message_finish(
 
     outbound = lc_session_process_message_finish(session, result, &error);
     if (outbound == NULL && error != NULL) {
-        const gchar *err_msg = error->message;
-        const gchar *user_msg = "Sorry, I ran into an error processing that message. "
-                                "Please try again.";
+        const gchar  *err_msg = error->message;
+        g_autofree gchar *user_msg = NULL;
 
         /* Cancellation is intentional (!stop / !kill) -- drop silently */
         if (g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED)) {
@@ -6925,8 +6924,10 @@ on_process_message_finish(
 
         /* Context window full -- specific message for user */
         if (g_error_matches(error, AI_ERROR, AI_ERROR_CONTEXT_LENGTH_EXCEEDED)) {
-            user_msg = "My context window is full. I need to start a fresh conversation. "
-                       "Use !new to create a new session when ready.";
+            user_msg = g_strdup("My context window is full. I need to start a fresh conversation. "
+                                "Use !new to create a new session when ready.");
+        } else {
+            user_msg = g_strdup_printf("Error: %s", err_msg);
         }
 
         g_warning("Message processing failed: %s", err_msg);
