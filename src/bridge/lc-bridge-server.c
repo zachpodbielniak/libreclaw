@@ -15,6 +15,7 @@
 
 #include <libsoup/soup.h>
 #include <string.h>
+#include <yaml-glib.h>
 
 /* Forward-decl from lc-api-server (we only need the function ptr,
  * not the GObject struct — it lets us reuse the existing key loader
@@ -239,6 +240,139 @@ lc_bridge_server_stop (LcBridgeServer *self)
     g_return_if_fail (LC_IS_BRIDGE_SERVER (self));
     if (self->server != NULL)
         soup_server_disconnect (self->server);
+}
+
+gboolean
+lc_bridge_server_load_credentials (LcBridgeServer *self,
+                                   const gchar    *path,
+                                   GError        **error)
+{
+    g_autoptr(YamlParser)   parser   = NULL;
+    g_autoptr(YamlDocument) document = NULL;
+    g_autoptr(GPtrArray)    keys     = NULL;
+    g_autofree gchar       *expanded = NULL;
+    YamlNode     *root_node;
+    YamlMapping  *root_map;
+    YamlSequence *keys_seq;
+    guint         i, n;
+
+    g_return_val_if_fail (LC_IS_BRIDGE_SERVER (self), FALSE);
+    g_return_val_if_fail (path != NULL, FALSE);
+
+    /* Tilde-expand to mirror the api-server credentials loader. */
+    if (path[0] == '~' && (path[1] == '/' || path[1] == '\0'))
+    {
+        expanded = g_build_filename (g_get_home_dir (), path + 2, NULL);
+        path = expanded;
+    }
+
+    parser = yaml_parser_new ();
+    if (!yaml_parser_load_from_file (parser, path, error))
+        return FALSE;
+
+    document = yaml_parser_dup_document (parser, 0);
+    if (document == NULL)
+    {
+        g_set_error_literal (error, LC_BRIDGE_ERROR,
+                             LC_BRIDGE_ERROR_INVALID_PAYLOAD,
+                             "bridge credentials file is empty or invalid");
+        return FALSE;
+    }
+
+    root_node = yaml_document_get_root (document);
+    if (root_node == NULL ||
+        yaml_node_get_node_type (root_node) != YAML_NODE_MAPPING)
+    {
+        g_set_error_literal (error, LC_BRIDGE_ERROR,
+                             LC_BRIDGE_ERROR_INVALID_PAYLOAD,
+                             "bridge credentials file has no root mapping");
+        return FALSE;
+    }
+
+    root_map = yaml_node_get_mapping (root_node);
+    keys_seq = yaml_mapping_get_sequence_member (root_map, "keys");
+    if (keys_seq == NULL)
+    {
+        g_set_error_literal (error, LC_BRIDGE_ERROR,
+                             LC_BRIDGE_ERROR_INVALID_PAYLOAD,
+                             "bridge credentials file has no 'keys' sequence");
+        return FALSE;
+    }
+
+    keys = g_ptr_array_new_with_free_func ((GDestroyNotify) lc_api_key_free);
+    n = yaml_sequence_get_length (keys_seq);
+    for (i = 0; i < n; i++)
+    {
+        YamlMapping *entry;
+        const gchar *name;
+        const gchar *key;
+        const gchar *rate_limit;
+        GStrv        scopes      = NULL;
+        GStrv        allowed_ips = NULL;
+        LcApiKey    *ak;
+
+        entry = yaml_sequence_get_mapping_element (keys_seq, i);
+        if (entry == NULL)
+            continue;
+
+        name = yaml_mapping_get_string_member (entry, "name");
+        key  = yaml_mapping_get_string_member (entry, "key");
+        if (name == NULL || key == NULL)
+        {
+            g_warning ("bridge credentials: skipping entry %u "
+                       "(missing name/key)", i);
+            continue;
+        }
+
+        rate_limit = yaml_mapping_get_string_member (entry, "rate_limit");
+
+        {
+            YamlSequence *scope_seq;
+
+            scope_seq = yaml_mapping_get_sequence_member (entry, "scopes");
+            if (scope_seq != NULL)
+            {
+                guint j, slen = yaml_sequence_get_length (scope_seq);
+                scopes = g_new0 (gchar *, slen + 1);
+                for (j = 0; j < slen; j++)
+                    scopes[j] = g_strdup (
+                        yaml_sequence_get_string_element (scope_seq, j));
+            }
+        }
+
+        {
+            YamlSequence *ip_seq;
+
+            ip_seq = yaml_mapping_get_sequence_member (entry, "allowed_ips");
+            if (ip_seq != NULL)
+            {
+                guint j, ilen = yaml_sequence_get_length (ip_seq);
+                allowed_ips = g_new0 (gchar *, ilen + 1);
+                for (j = 0; j < ilen; j++)
+                    allowed_ips[j] = g_strdup (
+                        yaml_sequence_get_string_element (ip_seq, j));
+            }
+        }
+
+        if (scopes == NULL)
+        {
+            /* Default to bridge-only when no scopes are listed.  Less
+             * surprising for the bridge case than the api-server's
+             * read-only default. */
+            scopes = g_new0 (gchar *, 2);
+            scopes[0] = g_strdup ("bridge");
+        }
+
+        ak = lc_api_key_new (name, key, scopes, rate_limit, allowed_ips);
+        g_ptr_array_add (keys, ak);
+
+        g_strfreev (scopes);
+        g_strfreev (allowed_ips);
+    }
+
+    lc_bridge_server_set_api_keys (self, keys);
+    g_info ("Loaded %u bridge key(s) from %s", keys->len, path);
+    return TRUE;
 }
 
 void

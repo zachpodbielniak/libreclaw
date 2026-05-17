@@ -127,6 +127,46 @@ allowlist that the REST API uses are also honoured.
 
 ## Server-side quick start
 
+### YAML config (recommended)
+
+Add a `bridge:` block to your libreclaw config (defaults shown):
+
+```yaml
+bridge:
+  enabled:         true
+  port:            7077
+  bind_address:    "127.0.0.1"          # opt in to 0.0.0.0 explicitly
+  path:            "/api/v1/bridge"     # WSS upgrade path
+  max_connections: 8                    # 0 = unlimited
+  credentials_file: "~/.libreclaw/bridge-credentials.yaml"
+```
+
+And a credentials file (same shape as the api server's, but the keys
+need the `bridge` scope):
+
+```yaml
+keys:
+  - name:        cmacs-zach
+    key:         "<long random secret>"
+    scopes:      ["bridge"]
+    rate_limit:  "600/min"
+    # Optional CIDR allowlist:
+    # allowed_ips: ["10.0.0.0/24", "192.168.1.5/32"]
+```
+
+Restart libreclaw.  `LcApp` instantiates `LcBridgeToolRegistry` +
+`LcBridgeServer` on startup when `enabled: true`, registers accepted
+bridges with the channel manager, and shuts everything down cleanly
+on exit.  No code required.
+
+If `enabled: true` but `credentials_file` is unset, libreclaw logs
+a startup warning — no client will be able to authenticate.
+
+### Programmatic embedding (advanced)
+
+If you're embedding libreclaw rather than running the stock
+`libreclaw` binary, you can drive the bridge server directly:
+
 ```c
 #include <libreclaw.h>
 
@@ -137,7 +177,15 @@ g_autoptr(LcChannelManager) mgr  = lc_channel_manager_new ();
 g_autoptr(LcBridgeToolRegistry) reg = lc_bridge_tool_registry_new ();
 g_autoptr(LcBridgeServer) srv = lc_bridge_server_new (mgr, reg);
 
-/* Load API keys (scope: "bridge"). */
+/* Either load credentials from YAML... */
+g_autoptr(GError) error = NULL;
+if (!lc_bridge_server_load_credentials (srv,
+        "~/.libreclaw/bridge-credentials.yaml", &error))
+{
+    g_warning ("creds: %s", error->message);
+}
+
+/* ...or build them programmatically: */
 g_autoptr(GPtrArray) keys = g_ptr_array_new_with_free_func (
     (GDestroyNotify) lc_api_key_free);
 const gchar * const scopes[] = { "bridge", NULL };
@@ -146,7 +194,6 @@ g_ptr_array_add (keys, lc_api_key_new ("cmacs-zach", "<token>",
 lc_bridge_server_set_api_keys (srv, keys);
 
 /* Bind and listen. */
-g_autoptr(GError) error = NULL;
 if (!lc_bridge_server_start (srv, "0.0.0.0", 7077, &error))
 {
     g_warning ("bridge: %s", error->message);

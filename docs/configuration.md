@@ -1328,6 +1328,69 @@ Then visit `http://127.0.0.1:8484/` in a browser.
 
 ---
 
+## Section: `bridge` (Since 0.21.0)
+
+The agent-bridge listener accepts inbound WebSocket connections from
+remote tool hosts (editors, headless agents) and exposes them as
+first-class chat channels + sources of MCP tool endpoints.  See the
+dedicated [Bridge Subsystem](bridge.md) doc for the wire protocol
+and the cmacs-side client setup.
+
+```yaml
+bridge:
+  enabled:          true                         # off by default
+  port:             7077                         # default
+  bind_address:     "127.0.0.1"                  # opt in to 0.0.0.0 explicitly
+  path:             "/api/v1/bridge"             # WSS upgrade path
+  max_connections:  8                            # 0 = unlimited
+  credentials_file: "~/.libreclaw/bridge-credentials.yaml"
+```
+
+| Key                | Type   | Default            | Notes                                               |
+|--------------------|--------|--------------------|-----------------------------------------------------|
+| `enabled`          | bool   | `false`            | Master switch.                                      |
+| `port`             | int    | `7077`             | TCP port to listen on.                              |
+| `bind_address`     | string | `"127.0.0.1"`      | `"0.0.0.0"` for remote access.                      |
+| `path`             | string | `"/api/v1/bridge"` | WSS upgrade URL path.                               |
+| `max_connections`  | int    | `0`                | Hard cap on concurrent bridges (0 = unlimited).     |
+| `credentials_file` | string | — (required if `enabled`) | YAML file with bridge-scoped API keys.       |
+
+If `enabled: true` and `credentials_file` is unset, libreclaw logs a
+warning at startup and no client will be able to authenticate.
+
+### Credentials file format
+
+Same shape as the api server's credentials file, but each key must
+have `bridge` in its scope set:
+
+```yaml
+keys:
+  - name:        cmacs-zach
+    key:         "<long random secret>"
+    scopes:      ["bridge"]
+    rate_limit:  "600/min"
+    # Optional CIDR allowlist:
+    # allowed_ips: ["10.0.0.0/24", "192.168.1.5/32"]
+```
+
+The `rate_limit` and `allowed_ips` fields use the same parsing as
+the REST API credentials.
+
+### Operational guidance
+
+- **Always provide TLS** at the network edge when binding to a
+  non-loopback address — libsoup3's `soup_server_listen()` accepts
+  TLS via `soup_server_set_tls_certificate()`, but the bridge
+  server in 0.21.0 wires plain HTTP; terminate TLS at a reverse
+  proxy (nginx, caddy) and forward `Authorization` upstream.
+- **Generate strong tokens** (at least 32 bytes of random entropy):
+  `head -c 32 /dev/urandom | base64`.
+- **Use per-host keys** so you can revoke and audit independently.
+- **Avoid sharing the api-credentials and bridge-credentials files**
+  — different scopes, different threat models.
+
+---
+
 ## Skills
 
 Skill files are markdown documents with YAML frontmatter that get

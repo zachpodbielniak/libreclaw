@@ -110,6 +110,15 @@ struct _LcConfig {
     guint            api_port;
     gboolean         api_enabled;
     gboolean         api_parsed;
+
+    /* Bridge subsystem caches (0.21.0+) */
+    gchar           *bridge_bind_address;
+    gchar           *bridge_path;            /* WS upgrade path */
+    gchar           *bridge_credentials_file;
+    guint            bridge_port;
+    guint            bridge_max_connections;
+    gboolean         bridge_enabled;
+    gboolean         bridge_parsed;
 };
 
 G_DEFINE_FINAL_TYPE(LcConfig, lc_config, G_TYPE_OBJECT)
@@ -213,6 +222,9 @@ lc_config_dispose(GObject *object)
     g_clear_pointer(&self->api_bind_address, g_free);
     g_clear_pointer(&self->api_credentials_file, g_free);
     g_clear_pointer(&self->api_aliases, g_ptr_array_unref);
+    g_clear_pointer(&self->bridge_bind_address, g_free);
+    g_clear_pointer(&self->bridge_path, g_free);
+    g_clear_pointer(&self->bridge_credentials_file, g_free);
 
     G_OBJECT_CLASS(lc_config_parent_class)->dispose(object);
 }
@@ -287,6 +299,14 @@ lc_config_init(LcConfig *self)
     self->api_port                = 0;
     self->api_enabled             = FALSE;
     self->api_parsed              = FALSE;
+
+    self->bridge_bind_address     = NULL;
+    self->bridge_path             = NULL;
+    self->bridge_credentials_file = NULL;
+    self->bridge_port             = 0;
+    self->bridge_max_connections  = 0;
+    self->bridge_enabled          = FALSE;
+    self->bridge_parsed           = FALSE;
 }
 
 /* ------------------------------------------------------------------ */
@@ -379,6 +399,13 @@ lc_config_load_from_path(
     g_clear_pointer(&self->api_credentials_file, g_free);
     g_clear_pointer(&self->api_aliases, g_ptr_array_unref);
     self->api_parsed = FALSE;
+    g_clear_pointer(&self->bridge_bind_address, g_free);
+    g_clear_pointer(&self->bridge_path, g_free);
+    g_clear_pointer(&self->bridge_credentials_file, g_free);
+    self->bridge_port            = 0;
+    self->bridge_max_connections = 0;
+    self->bridge_enabled         = FALSE;
+    self->bridge_parsed          = FALSE;
     if (self->channel_string_list_cache != NULL)
         g_hash_table_remove_all(self->channel_string_list_cache);
 
@@ -2630,6 +2657,182 @@ lc_config_get_api_aliases(LcConfig *self)
     g_return_val_if_fail(LC_IS_CONFIG(self), NULL);
     ensure_api_parsed(self);
     return self->api_aliases;
+}
+
+/* ---- Bridge subsystem section (0.21.0+) ---- */
+
+static void
+ensure_bridge_parsed(LcConfig *self)
+{
+    YamlMapping *br_map;
+    const gchar *raw;
+    gint64       val;
+
+    if (self->bridge_parsed)
+        return;
+    self->bridge_parsed = TRUE;
+
+    if (self->root == NULL)
+        return;
+
+    br_map = yaml_mapping_get_mapping_member(self->root, "bridge");
+    if (br_map == NULL)
+        return;
+
+    /* enabled: boolean */
+    raw = yaml_mapping_get_string_member(br_map, "enabled");
+    self->bridge_enabled = (raw != NULL &&
+        (g_ascii_strcasecmp(raw, "true") == 0 ||
+         g_ascii_strcasecmp(raw, "yes") == 0  ||
+         g_str_equal(raw, "1")));
+
+    /* port: integer (default 7077, the canonical bridge port) */
+    val = yaml_mapping_get_int_member(br_map, "port");
+    self->bridge_port = (val > 0 && val <= 65535) ? (guint)val : 7077;
+
+    /* bind_address: string (default 127.0.0.1 — explicit opt-in
+     * required for remote access). */
+    raw = yaml_mapping_get_string_member(br_map, "bind_address");
+    self->bridge_bind_address = g_strdup(
+        (raw != NULL && raw[0] != '\0') ? raw : "127.0.0.1");
+
+    /* path: WSS upgrade path (default /api/v1/bridge to keep the
+     * URL stable with the existing client-side default). */
+    raw = yaml_mapping_get_string_member(br_map, "path");
+    self->bridge_path = g_strdup(
+        (raw != NULL && raw[0] != '\0') ? raw : "/api/v1/bridge");
+
+    /* max_connections: 0 = unlimited */
+    val = yaml_mapping_get_int_member(br_map, "max_connections");
+    self->bridge_max_connections = (val > 0) ? (guint)val : 0;
+
+    /* credentials_file: nullable, tilde-expanded.  Same format as
+     * the api server's credentials file (top-level `keys:` sequence
+     * of {name, key, scopes, rate_limit?, allowed_ips?}). */
+    raw = yaml_mapping_get_string_member(br_map, "credentials_file");
+    if (raw != NULL && raw[0] != '\0')
+    {
+        if (raw[0] == '~' && raw[1] == '/')
+        {
+            const gchar *home = g_get_home_dir();
+            self->bridge_credentials_file =
+                g_build_filename(home, raw + 2, NULL);
+        }
+        else
+        {
+            self->bridge_credentials_file = g_strdup(raw);
+        }
+    }
+}
+
+/**
+ * lc_config_get_bridge_enabled:
+ * @self: an #LcConfig
+ *
+ * Checks whether the agent-bridge listener is enabled.  Off by
+ * default.  When on, an #LcBridgeServer is started by #LcApp at the
+ * configured bind address / port.
+ *
+ * Since: 0.21.0
+ * Returns: %TRUE if enabled
+ */
+gboolean
+lc_config_get_bridge_enabled(LcConfig *self)
+{
+    g_return_val_if_fail(LC_IS_CONFIG(self), FALSE);
+    ensure_bridge_parsed(self);
+    return self->bridge_enabled;
+}
+
+/**
+ * lc_config_get_bridge_port:
+ * @self: an #LcConfig
+ *
+ * Returns the bridge listener port.  Defaults to 7077.
+ *
+ * Since: 0.21.0
+ */
+guint
+lc_config_get_bridge_port(LcConfig *self)
+{
+    g_return_val_if_fail(LC_IS_CONFIG(self), 7077);
+    ensure_bridge_parsed(self);
+    return self->bridge_port > 0 ? self->bridge_port : 7077;
+}
+
+/**
+ * lc_config_get_bridge_bind_address:
+ * @self: an #LcConfig
+ *
+ * Returns the bridge bind address.  Defaults to "127.0.0.1" —
+ * opt in to "0.0.0.0" explicitly for remote access.
+ *
+ * Since: 0.21.0
+ * Returns: (transfer none): the bind address
+ */
+const gchar *
+lc_config_get_bridge_bind_address(LcConfig *self)
+{
+    g_return_val_if_fail(LC_IS_CONFIG(self), "127.0.0.1");
+    ensure_bridge_parsed(self);
+    return self->bridge_bind_address != NULL
+        ? self->bridge_bind_address
+        : "127.0.0.1";
+}
+
+/**
+ * lc_config_get_bridge_path:
+ * @self: an #LcConfig
+ *
+ * Returns the WSS upgrade path.  Defaults to "/api/v1/bridge".
+ *
+ * Since: 0.21.0
+ * Returns: (transfer none): the path
+ */
+const gchar *
+lc_config_get_bridge_path(LcConfig *self)
+{
+    g_return_val_if_fail(LC_IS_CONFIG(self), "/api/v1/bridge");
+    ensure_bridge_parsed(self);
+    return self->bridge_path != NULL
+        ? self->bridge_path
+        : "/api/v1/bridge";
+}
+
+/**
+ * lc_config_get_bridge_max_connections:
+ * @self: an #LcConfig
+ *
+ * Returns the hard cap on concurrent bridge connections, or 0 for
+ * unlimited.
+ *
+ * Since: 0.21.0
+ */
+guint
+lc_config_get_bridge_max_connections(LcConfig *self)
+{
+    g_return_val_if_fail(LC_IS_CONFIG(self), 0);
+    ensure_bridge_parsed(self);
+    return self->bridge_max_connections;
+}
+
+/**
+ * lc_config_get_bridge_credentials_file:
+ * @self: an #LcConfig
+ *
+ * Returns the path to the bridge credentials YAML file (same shape
+ * as the API server's credentials file), with ~ expanded.  Keys in
+ * this file must have @code{"bridge"} in their scope set.
+ *
+ * Since: 0.21.0
+ * Returns: (transfer none) (nullable): the credentials file path
+ */
+const gchar *
+lc_config_get_bridge_credentials_file(LcConfig *self)
+{
+    g_return_val_if_fail(LC_IS_CONFIG(self), NULL);
+    ensure_bridge_parsed(self);
+    return self->bridge_credentials_file;
 }
 
 /* ---- Heartbeat section ---- */

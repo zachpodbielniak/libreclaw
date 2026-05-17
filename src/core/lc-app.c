@@ -229,6 +229,8 @@ struct _LcApp {
     LcSkillManager   *skill_manager;
     LcDashboard      *dashboard;
     LcApiServer      *api_server;
+    LcBridgeToolRegistry *bridge_registry;  /* nullable; 0.21.0+ */
+    LcBridgeServer       *bridge_server;    /* nullable; 0.21.0+ */
     LcAudioManager   *audio_manager;
     GHashTable       *provider_table;       /* name -> LcActiveProvider (owned) */
     GHashTable       *session_cancellables; /* session_key -> GCancellable (owned) */
@@ -979,6 +981,11 @@ lc_app_dispose(GObject *object)
 
     g_clear_object(&self->dashboard);
     g_clear_object(&self->api_server);
+    if (self->bridge_server != NULL) {
+        lc_bridge_server_stop(self->bridge_server);
+        g_clear_object(&self->bridge_server);
+    }
+    g_clear_pointer(&self->bridge_registry, lc_bridge_tool_registry_unref);
     g_clear_object(&self->audit_log);
     g_clear_object(&self->skill_manager);
     g_clear_object(&self->audio_manager);
@@ -1029,6 +1036,8 @@ lc_app_init(LcApp *self)
     self->skill_manager     = NULL;
     self->dashboard         = NULL;
     self->api_server        = NULL;
+    self->bridge_registry   = NULL;
+    self->bridge_server     = NULL;
     self->audio_manager     = NULL;
     self->main_loop             = NULL;
     self->config_monitor         = NULL;
@@ -1199,6 +1208,9 @@ lc_app_stop_embedded(LcApp *self)
 
     if (self->api_server != NULL)
         lc_api_server_stop(self->api_server);
+
+    if (self->bridge_server != NULL)
+        lc_bridge_server_stop(self->bridge_server);
 
     if (self->podomation != NULL) {
         lc_podomation_stop(self->podomation);
@@ -2952,6 +2964,68 @@ lc_app_run(LcApp *self)
             }
             if (aliases != NULL)
                 lc_api_server_set_aliases(self->api_server, aliases);
+        }
+    }
+
+    /* ---- 9c2. Start bridge server if enabled (Since 0.21.0) ----
+     *
+     * The bridge listens on its own SoupServer (separate from the
+     * REST API) so deployments can expose them on different network
+     * segments.  Bearer-token auth reuses the LcApiKey machinery
+     * with the new "bridge" scope.  Accepted connections become
+     * first-class LcChannels in the channel manager *and* sources
+     * of MCP tool endpoints in the shared LcBridgeToolRegistry. */
+    if (lc_config_get_bridge_enabled(self->config)) {
+        const gchar *bind_addr;
+        const gchar *path;
+        const gchar *creds_file;
+        guint        port;
+        guint        max_conn;
+        GError      *bridge_error = NULL;
+
+        bind_addr  = lc_config_get_bridge_bind_address(self->config);
+        port       = lc_config_get_bridge_port(self->config);
+        path       = lc_config_get_bridge_path(self->config);
+        max_conn   = lc_config_get_bridge_max_connections(self->config);
+        creds_file = lc_config_get_bridge_credentials_file(self->config);
+
+        self->bridge_registry = lc_bridge_tool_registry_new();
+        self->bridge_server   = lc_bridge_server_new(
+            self->channel_manager, self->bridge_registry);
+
+        /* Path is configurable; default in the public API matches
+         * lc_config's default ("/api/v1/bridge"). */
+        lc_bridge_server_attach(self->bridge_server, NULL, path);
+        lc_bridge_server_set_max_connections(self->bridge_server, max_conn);
+
+        if (creds_file != NULL) {
+            GError *creds_error = NULL;
+            if (!lc_bridge_server_load_credentials(self->bridge_server,
+                                                    creds_file,
+                                                    &creds_error))
+            {
+                g_warning("Failed to load bridge credentials: %s",
+                          creds_error->message);
+                g_error_free(creds_error);
+            }
+        } else {
+            g_warning("Bridge enabled but no credentials_file set — "
+                      "no clients will be able to authenticate");
+        }
+
+        if (!lc_bridge_server_start(self->bridge_server, bind_addr,
+                                     port, &bridge_error))
+        {
+            g_warning("Failed to start bridge server: %s",
+                      bridge_error->message);
+            g_error_free(bridge_error);
+            g_clear_object(&self->bridge_server);
+            g_clear_pointer(&self->bridge_registry,
+                            lc_bridge_tool_registry_unref);
+        } else {
+            g_info("Bridge listener up on %s:%u%s (max_connections=%u)",
+                   bind_addr, port, path,
+                   max_conn == 0 ? 0 : max_conn);
         }
     }
 

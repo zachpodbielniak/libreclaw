@@ -710,6 +710,85 @@ lc_config_get_api_credentials_file(LcConfig *self);
 GPtrArray *
 lc_config_get_api_aliases(LcConfig *self);
 
+/* ---- Bridge subsystem section (Since 0.21.0) ---- */
+
+/**
+ * lc_config_get_bridge_enabled:
+ * @self: an #LcConfig
+ *
+ * Checks whether the agent-bridge listener is enabled.  When on,
+ * #LcApp starts an #LcBridgeServer at the configured bind address
+ * and port.  Off by default.
+ *
+ * Since: 0.21.0
+ * Returns: %TRUE if enabled
+ */
+gboolean
+lc_config_get_bridge_enabled(LcConfig *self);
+
+/**
+ * lc_config_get_bridge_port:
+ * @self: an #LcConfig
+ *
+ * Returns the bridge listener port.  Defaults to 7077.
+ *
+ * Since: 0.21.0
+ */
+guint
+lc_config_get_bridge_port(LcConfig *self);
+
+/**
+ * lc_config_get_bridge_bind_address:
+ * @self: an #LcConfig
+ *
+ * Returns the bridge bind address.  Defaults to "127.0.0.1" — opt
+ * in to "0.0.0.0" explicitly for remote access.
+ *
+ * Since: 0.21.0
+ * Returns: (transfer none): the bind address
+ */
+const gchar *
+lc_config_get_bridge_bind_address(LcConfig *self);
+
+/**
+ * lc_config_get_bridge_path:
+ * @self: an #LcConfig
+ *
+ * Returns the WSS upgrade path.  Defaults to "/api/v1/bridge".
+ *
+ * Since: 0.21.0
+ * Returns: (transfer none): the path
+ */
+const gchar *
+lc_config_get_bridge_path(LcConfig *self);
+
+/**
+ * lc_config_get_bridge_max_connections:
+ * @self: an #LcConfig
+ *
+ * Returns the hard cap on concurrent bridge connections, or 0 for
+ * unlimited (the default).
+ *
+ * Since: 0.21.0
+ */
+guint
+lc_config_get_bridge_max_connections(LcConfig *self);
+
+/**
+ * lc_config_get_bridge_credentials_file:
+ * @self: an #LcConfig
+ *
+ * Returns the path to the bridge credentials YAML file (same shape
+ * as the api server's credentials file), with ~ expanded.  Keys in
+ * this file must have @code{"bridge"} in their scope set to
+ * authenticate a bridge connection.
+ *
+ * Since: 0.21.0
+ * Returns: (transfer none) (nullable): the credentials file path
+ */
+const gchar *
+lc_config_get_bridge_credentials_file(LcConfig *self);
+
 /* ---- Heartbeat section ---- */
 
 /**

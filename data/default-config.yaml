@@ -936,6 +936,60 @@ session:
 #       room: "!dmroom:server.com"
 
 # ──────────────────────────────────────────────────────────
+# Agent Bridge (Since 0.21.0)
+# ──────────────────────────────────────────────────────────
+#
+# The agent bridge accepts inbound WebSocket connections from remote
+# tool hosts (editors, headless agents, etc.).  Each accepted bridge
+# appears in the channel registry as a first-class chat channel AND
+# as a source of MCP tool endpoints that the AI behind LcSession can
+# invoke — so the LLM running here can call into tools that live on
+# the connecting host.
+#
+# Generic and tool-host-agnostic: cmacs's "libreclaw-remote" mode is
+# the first consumer but any client speaking the v1 wire protocol
+# (documented in deps/libreclaw/docs/bridge.md) can connect.
+#
+# The bridge runs on its own SoupServer separate from the REST API
+# so deployments can expose them on different network segments.
+# Bearer-token auth reuses the LcApiKey machinery with a new
+# "bridge" scope.
+#
+# Wire protocol summary:
+#   - Upgrade path: <path> (default /api/v1/bridge)
+#   - Auth: Authorization: Bearer <token>
+#   - Frames: { "v": 1, "kind": "<kind>", "id": ?, "payload": {...} }
+#     across three planes — control.*, chat.*, mcp.*
+#
+# Credentials file format (same shape as api credentials, but keys
+# must have "bridge" in their scope set):
+#   keys:
+#     - name: "cmacs-zach"
+#       key:  "<long random secret>"
+#       scopes: ["bridge"]
+#       rate_limit: "600/min"
+#       allowed_ips: ["10.0.0.0/24"]   # optional CIDR allowlist
+#
+# Defaults:
+#   enabled:         false
+#   port:            7077
+#   bind_address:    "127.0.0.1"   # opt in to 0.0.0.0 explicitly
+#   path:            "/api/v1/bridge"
+#   max_connections: 0             # 0 = unlimited
+#
+# Uncomment and customise to enable.  If credentials_file is not set
+# while enabled is true, no clients will be able to authenticate (a
+# warning is logged at startup).
+
+# bridge:
+#   enabled: false
+#   port: 7077
+#   bind_address: "127.0.0.1"
+#   path: "/api/v1/bridge"
+#   max_connections: 8
+#   credentials_file: "~/.libreclaw/bridge-credentials.yaml"
+
+# ──────────────────────────────────────────────────────────
 # Skills
 # ──────────────────────────────────────────────────────────
 #

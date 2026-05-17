@@ -102,4 +102,24 @@ gboolean lc_bridge_server_start (LcBridgeServer *self,
  */
 void lc_bridge_server_stop (LcBridgeServer *self);
 
+/**
+ * lc_bridge_server_load_credentials:
+ * @self: an #LcBridgeServer
+ * @path: path to a YAML file with a top-level @code{keys:} sequence
+ * @error: (nullable): return location for a #GError
+ *
+ * Loads bridge API keys from a YAML file in the same shape the REST
+ * API server uses (top-level @code{keys:} sequence of
+ * @code{{name, key, scopes, rate_limit?, allowed_ips?}} entries).
+ * Tilde expansion is applied to @path.  Replaces any previously
+ * loaded key set.  Keys that don't include @code{"bridge"} (or
+ * @code{"*"}) in their scope set will be rejected at upgrade time
+ * by the WSS handler.
+ *
+ * Returns: %TRUE on success, %FALSE on parse / I/O error
+ */
+gboolean lc_bridge_server_load_credentials (LcBridgeServer *self,
+                                            const gchar    *path,
+                                            GError        **error);
+
 G_END_DECLS
