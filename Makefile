@@ -54,6 +54,13 @@ PUBLIC_HEADERS = \
 	$(SRCDIR)/channel/lc-email-channel.h \
 	$(SRCDIR)/channel/lc-webhook-endpoint.h \
 	$(SRCDIR)/channel/lc-webhook-channel.h \
+	$(SRCDIR)/bridge/lc-bridge-proto.h \
+	$(SRCDIR)/bridge/lc-bridge-mcp-endpoint.h \
+	$(SRCDIR)/bridge/lc-bridge.h \
+	$(SRCDIR)/bridge/lc-bridge-tool-registry.h \
+	$(SRCDIR)/bridge/lc-bridge-channel.h \
+	$(SRCDIR)/bridge/lc-bridge-server.h \
+	$(SRCDIR)/bridge/lc-bridge-client.h \
 	$(SRCDIR)/session/lc-session.h \
 	$(SRCDIR)/session/lc-session-key.h \
 	$(SRCDIR)/session/lc-session-manager.h \
@@ -161,6 +168,13 @@ LIB_SOURCES = \
 	$(SRCDIR)/api/lc-api-key.c \
 	$(SRCDIR)/api/lc-api-alias.c \
 	$(SRCDIR)/api/lc-api-server.c \
+	$(SRCDIR)/bridge/lc-bridge-proto.c \
+	$(SRCDIR)/bridge/lc-bridge-mcp-endpoint.c \
+	$(SRCDIR)/bridge/lc-bridge.c \
+	$(SRCDIR)/bridge/lc-bridge-tool-registry.c \
+	$(SRCDIR)/bridge/lc-bridge-channel.c \
+	$(SRCDIR)/bridge/lc-bridge-server.c \
+	$(SRCDIR)/bridge/lc-bridge-client.c \
 	$(SRCDIR)/providers/lc-whisper-stt.c \
 	$(SRCDIR)/providers/lc-whisper-cpp-stt.c \
 	$(SRCDIR)/providers/lc-whisper-cli-stt.c \
@@ -213,10 +227,9 @@ pod-modules: $(PODOMATION_STATIC)
 # Client library + binary (liblc-client-1.0 + libreclaw_client)
 # ============================================================
 
-# mcp-glib bundled dependency
-MCP_GLIB_DIR    = deps/mcp-glib
-MCP_GLIB_STATIC = $(MCP_GLIB_DIR)/build/libmcp-glib-1.0.a
-MCP_GLIB_CFLAGS = -I$(MCP_GLIB_DIR)/src
+# mcp-glib bundled dependency.  MCP_GLIB_DIR / MCP_GLIB_STATIC /
+# MCP_GLIB_CFLAGS / MCP_GLIB_LIBS are defined in config.mk and reused
+# here so the main library and the client binary share one build.
 
 # Minimal client library deps (no sqlite, libetpan, libpq, yaml-glib, ai-glib)
 CLIENT_PKG_DEPS    = glib-2.0 gobject-2.0 gio-2.0 libsoup-3.0 json-glib-1.0
@@ -297,7 +310,7 @@ $(OUTDIR)/lc-version.h: $(SRCDIR)/lc-version.h.in | $(OUTDIR)
 .PHONY: shared
 shared: $(LIB_SHARED)
 
-$(LIB_SHARED): $(LIB_OBJECTS) | $(OUTDIR)
+$(LIB_SHARED): $(LIB_OBJECTS) $(MCP_GLIB_STATIC) | $(OUTDIR)
 	@echo "Linking shared library..."
 	$(CC) -shared -Wl,-soname,$(LIB_SONAME) -o $@ $(LIB_OBJECTS) $(LDFLAGS)
 	@cd $(OUTDIR) && ln -sf $(notdir $(LIB_SHARED)) $(LIB_SONAME) 2>/dev/null || true
@@ -307,7 +320,7 @@ $(LIB_SHARED): $(LIB_OBJECTS) | $(OUTDIR)
 .PHONY: static
 static: $(LIB_STATIC)
 
-$(LIB_STATIC): $(LIB_OBJECTS) | $(OUTDIR)
+$(LIB_STATIC): $(LIB_OBJECTS) $(MCP_GLIB_STATIC) | $(OUTDIR)
 	@echo "Creating static library..."
 	$(AR) rcs $@ $(LIB_OBJECTS)
 

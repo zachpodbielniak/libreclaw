@@ -105,6 +105,14 @@
 #include "api/lc-api-alias.h"
 #include "api/lc-api-server.h"
 
+#include "bridge/lc-bridge-proto.h"
+#include "bridge/lc-bridge-mcp-endpoint.h"
+#include "bridge/lc-bridge.h"
+#include "bridge/lc-bridge-tool-registry.h"
+#include "bridge/lc-bridge-channel.h"
+#include "bridge/lc-bridge-server.h"
+#include "bridge/lc-bridge-client.h"
+
 #include "plugin/lc-plugin.h"
 #include "plugin/lc-plugin-manager.h"
 

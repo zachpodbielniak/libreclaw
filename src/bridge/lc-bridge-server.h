@@ -1,0 +1,105 @@
+/*
+ * lc-bridge-server.h - Listener that accepts bridge connections
+ *
+ * Copyright (C) 2026
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ *
+ * This file is part of libreclaw.
+ *
+ * Plugs into an existing #LcApiServer to accept WebSocket upgrades
+ * at "/api/v1/bridge".  Each accepted connection becomes an
+ * #LcBridgeChannel registered with the channel manager and the
+ * shared #LcBridgeToolRegistry.
+ */
+
+#pragma once
+
+#if !defined(LC_INSIDE) && !defined(LC_COMPILATION)
+#error "Only <libreclaw.h> can be included directly."
+#endif
+
+#include <glib-object.h>
+
+#include "lc-bridge-tool-registry.h"
+
+G_BEGIN_DECLS
+
+typedef struct _LcChannelManager LcChannelManager;
+typedef struct _LcApiServer      LcApiServer;
+
+#define LC_TYPE_BRIDGE_SERVER (lc_bridge_server_get_type ())
+G_DECLARE_FINAL_TYPE (LcBridgeServer, lc_bridge_server,
+                      LC, BRIDGE_SERVER, GObject)
+
+/**
+ * lc_bridge_server_new:
+ * @channel_manager: (transfer none): channel manager to register
+ *   accepted bridges with
+ * @registry: (transfer none): tool registry to advertise bridges to
+ *
+ * Constructs a new bridge server.  The server starts inert; call
+ * lc_bridge_server_attach() to bind it to an #LcApiServer.
+ *
+ * Returns: (transfer full): a new #LcBridgeServer
+ */
+LcBridgeServer *
+lc_bridge_server_new (LcChannelManager     *channel_manager,
+                      LcBridgeToolRegistry *registry);
+
+/**
+ * lc_bridge_server_attach:
+ * @self: an #LcBridgeServer
+ * @api_server: (transfer none): the running api server
+ * @path: (nullable): URL path to register; defaults to "/api/v1/bridge"
+ *
+ * Installs the WebSocket-upgrade handler on @api_server.  Authentication
+ * is delegated to LcApiServer's existing bearer-token machinery using
+ * the "bridge" scope.
+ */
+void lc_bridge_server_attach (LcBridgeServer *self,
+                              LcApiServer    *api_server,
+                              const gchar    *path);
+
+/**
+ * lc_bridge_server_set_max_connections:
+ * @self: an #LcBridgeServer
+ * @max_connections: hard cap on concurrently accepted bridges (0 = unlimited)
+ */
+void lc_bridge_server_set_max_connections (LcBridgeServer *self,
+                                           guint           max_connections);
+
+/**
+ * lc_bridge_server_set_api_keys:
+ * @self: an #LcBridgeServer
+ * @keys: (transfer none) (element-type LcApiKey): keys to accept
+ *
+ * Replaces the bridge's API key set.  Keys whose scope set includes
+ * "bridge" may authenticate a bridge connection.  Deep-copies @keys.
+ */
+void lc_bridge_server_set_api_keys (LcBridgeServer *self,
+                                    GPtrArray      *keys);
+
+/**
+ * lc_bridge_server_start:
+ * @self: an #LcBridgeServer
+ * @bind_address: address to bind, e.g. "127.0.0.1" or "0.0.0.0"
+ * @port: TCP port (0 = pick an ephemeral one)
+ * @error: (nullable): return location
+ *
+ * Returns: %TRUE on success
+ */
+gboolean lc_bridge_server_start (LcBridgeServer *self,
+                                 const gchar    *bind_address,
+                                 guint           port,
+                                 GError        **error);
+
+/**
+ * lc_bridge_server_stop:
+ * @self: an #LcBridgeServer
+ *
+ * Stops the underlying #SoupServer and releases its listening sockets.
+ * Safe to call when not started.
+ */
+void lc_bridge_server_stop (LcBridgeServer *self);
+
+G_END_DECLS

@@ -1,0 +1,211 @@
+/*
+ * lc-bridge-proto.h - Wire codec for the libreclaw bridge protocol
+ *
+ * Copyright (C) 2026
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ *
+ * This file is part of libreclaw.
+ *
+ * The bridge protocol is the wire format spoken between a libreclaw
+ * server and a remote tool host (e.g. cmacs) over a single full-duplex
+ * carrier (typically a WebSocket).  Every message is one JSON envelope
+ * of shape:
+ *
+ *   { "v": 1, "kind": "<kind>", "id": "<corr-id?>", "payload": {...} }
+ *
+ * "kind" partitions the carrier into three logical planes:
+ *
+ *   control.*  — handshake, keepalive, lifecycle
+ *   chat.*     — bidirectional chat traffic (mirrors LcInboundMessage
+ *                / LcOutboundMessage shape)
+ *   mcp.*      — opaque MCP JSON-RPC frames addressed to a named
+ *                endpoint (so a client can expose multiple MCP servers
+ *                over the same bridge)
+ *
+ * The codec is pure-function (no GObject) so it can be reused on both
+ * the server-side LcBridgeChannel and the client-side LcBridgeClient.
+ */
+
+#pragma once
+
+#if !defined(LC_INSIDE) && !defined(LC_COMPILATION)
+#error "Only <libreclaw.h> can be included directly."
+#endif
+
+#include <glib.h>
+#include <json-glib/json-glib.h>
+
+G_BEGIN_DECLS
+
+/**
+ * LC_BRIDGE_PROTOCOL_VERSION:
+ *
+ * Current bridge protocol major version.  Encoded in the "v" field of
+ * every envelope.  Bumped only on backwards-incompatible changes.
+ */
+#define LC_BRIDGE_PROTOCOL_VERSION 1
+
+/**
+ * LcBridgeFrameKind:
+ * @LC_BRIDGE_FRAME_UNKNOWN: Unrecognised kind (parser uses this for
+ *   forward-compat — receivers should ignore frames they don't know)
+ * @LC_BRIDGE_FRAME_CONTROL_HELLO: Client → server: initial handshake
+ * @LC_BRIDGE_FRAME_CONTROL_WELCOME: Server → client: handshake reply
+ * @LC_BRIDGE_FRAME_CONTROL_PING: Keepalive ping
+ * @LC_BRIDGE_FRAME_CONTROL_PONG: Keepalive reply
+ * @LC_BRIDGE_FRAME_CONTROL_BYE: Either side: graceful close intent
+ * @LC_BRIDGE_FRAME_CONTROL_ERROR: Either side: protocol-level error
+ * @LC_BRIDGE_FRAME_CHAT_MESSAGE_IN: Server → client: deliver inbound
+ * @LC_BRIDGE_FRAME_CHAT_MESSAGE_OUT: Client → server: post outbound
+ * @LC_BRIDGE_FRAME_CHAT_TYPING: Either side: typing indicator
+ * @LC_BRIDGE_FRAME_CHAT_ROOM_ADD: Server → client: room joined
+ * @LC_BRIDGE_FRAME_CHAT_ROOM_REMOVE: Server → client: room left
+ * @LC_BRIDGE_FRAME_MCP_REQUEST: Either side: MCP JSON-RPC request
+ * @LC_BRIDGE_FRAME_MCP_RESPONSE: Either side: MCP JSON-RPC response
+ * @LC_BRIDGE_FRAME_MCP_NOTIFY: Either side: MCP notification
+ * @LC_BRIDGE_FRAME_MCP_ENDPOINTS_CHANGED: Client → server: re-broadcast
+ *   the list of MCP endpoints the client exposes
+ *
+ * Enumeration of bridge frame kinds, derived from the "kind" string
+ * in the envelope.  Unknown kinds map to %LC_BRIDGE_FRAME_UNKNOWN so
+ * callers can decide to ignore or surface them.
+ */
+typedef enum {
+    LC_BRIDGE_FRAME_UNKNOWN = 0,
+    LC_BRIDGE_FRAME_CONTROL_HELLO,
+    LC_BRIDGE_FRAME_CONTROL_WELCOME,
+    LC_BRIDGE_FRAME_CONTROL_PING,
+    LC_BRIDGE_FRAME_CONTROL_PONG,
+    LC_BRIDGE_FRAME_CONTROL_BYE,
+    LC_BRIDGE_FRAME_CONTROL_ERROR,
+    LC_BRIDGE_FRAME_CHAT_MESSAGE_IN,
+    LC_BRIDGE_FRAME_CHAT_MESSAGE_OUT,
+    LC_BRIDGE_FRAME_CHAT_TYPING,
+    LC_BRIDGE_FRAME_CHAT_ROOM_ADD,
+    LC_BRIDGE_FRAME_CHAT_ROOM_REMOVE,
+    LC_BRIDGE_FRAME_MCP_REQUEST,
+    LC_BRIDGE_FRAME_MCP_RESPONSE,
+    LC_BRIDGE_FRAME_MCP_NOTIFY,
+    LC_BRIDGE_FRAME_MCP_ENDPOINTS_CHANGED
+} LcBridgeFrameKind;
+
+/**
+ * LcBridgeFrame:
+ *
+ * Parsed view of one bridge envelope.  Lifetime semantics: @kind and
+ * @version are by-value; @id is %NULL or a string owned by the
+ * underlying JsonNode (do not free); @payload is borrowed from the
+ * envelope JsonNode and remains valid as long as the envelope does.
+ * Callers that need to outlive the envelope must dup what they need.
+ */
+typedef struct
+{
+    LcBridgeFrameKind  kind;
+    guint              version;
+    const gchar       *id;       /* nullable */
+    JsonObject        *payload;  /* nullable; borrowed */
+} LcBridgeFrame;
+
+/**
+ * lc_bridge_frame_kind_to_string:
+ * @kind: a frame kind
+ *
+ * Returns the canonical wire string for @kind, or "unknown" for
+ * %LC_BRIDGE_FRAME_UNKNOWN / out-of-range values.
+ *
+ * Returns: (transfer none): a constant string
+ */
+const gchar * lc_bridge_frame_kind_to_string (LcBridgeFrameKind kind);
+
+/**
+ * lc_bridge_frame_kind_from_string:
+ * @s: (nullable): a wire string
+ *
+ * Reverse of lc_bridge_frame_kind_to_string().  Returns
+ * %LC_BRIDGE_FRAME_UNKNOWN for unrecognised or %NULL inputs.
+ *
+ * Returns: the matching kind
+ */
+LcBridgeFrameKind lc_bridge_frame_kind_from_string (const gchar *s);
+
+/**
+ * lc_bridge_proto_decode:
+ * @envelope: (transfer none): a top-level JsonNode (must be an object)
+ * @out_frame: (out caller-allocates): receives the parsed view; the
+ *   borrowed pointers inside remain valid as long as @envelope does
+ * @error: (nullable): return location for a #GError
+ *
+ * Parses one bridge envelope.  Validates the version, looks up the
+ * kind, and exposes the payload object.  Returns %FALSE on malformed
+ * input (non-object root, missing "kind", unsupported "v").
+ *
+ * Forward compatibility: kinds not recognised by this build set
+ * @out_frame->kind to %LC_BRIDGE_FRAME_UNKNOWN but still succeed —
+ * receivers should ignore those frames rather than disconnect.
+ *
+ * Returns: %TRUE on success
+ */
+gboolean lc_bridge_proto_decode (JsonNode       *envelope,
+                                 LcBridgeFrame  *out_frame,
+                                 GError        **error);
+
+/**
+ * lc_bridge_proto_encode:
+ * @kind: the frame kind to send (must not be %LC_BRIDGE_FRAME_UNKNOWN)
+ * @id: (nullable): correlation id, or %NULL
+ * @payload: (nullable) (transfer none): payload object; will be
+ *   copied (by reference; the result holds a fresh JsonObject ref)
+ *
+ * Builds a JsonNode envelope ready to ship on the wire.  The
+ * returned node has the kind serialised via
+ * lc_bridge_frame_kind_to_string().
+ *
+ * Returns: (transfer full): a newly allocated JsonNode of object type
+ */
+JsonNode * lc_bridge_proto_encode (LcBridgeFrameKind  kind,
+                                   const gchar       *id,
+                                   JsonObject        *payload);
+
+/**
+ * lc_bridge_proto_encode_error:
+ * @id: (nullable): correlation id to echo, or %NULL
+ * @code: numeric error code
+ * @message: human-readable error message
+ *
+ * Convenience wrapper for the common case of constructing a
+ * %LC_BRIDGE_FRAME_CONTROL_ERROR envelope.
+ *
+ * Returns: (transfer full): a JsonNode object envelope
+ */
+JsonNode * lc_bridge_proto_encode_error (const gchar *id,
+                                         gint         code,
+                                         const gchar *message);
+
+/**
+ * LC_BRIDGE_ERROR:
+ *
+ * Error domain for bridge-protocol parsing errors.
+ */
+#define LC_BRIDGE_ERROR (lc_bridge_error_quark ())
+GQuark lc_bridge_error_quark (void);
+
+/**
+ * LcBridgeError:
+ * @LC_BRIDGE_ERROR_MALFORMED: Envelope JSON does not conform to
+ *   { v, kind, id?, payload? }
+ * @LC_BRIDGE_ERROR_VERSION_MISMATCH: Envelope "v" not supported
+ * @LC_BRIDGE_ERROR_INVALID_PAYLOAD: Kind-specific payload check failed
+ * @LC_BRIDGE_ERROR_AUTH_REQUIRED: Authentication missing / invalid
+ * @LC_BRIDGE_ERROR_UNAUTHORISED: Authenticated but lacks required scope
+ * @LC_BRIDGE_ERROR_TRANSPORT: Underlying carrier failure
+ */
+typedef enum {
+    LC_BRIDGE_ERROR_MALFORMED,
+    LC_BRIDGE_ERROR_VERSION_MISMATCH,
+    LC_BRIDGE_ERROR_INVALID_PAYLOAD,
+    LC_BRIDGE_ERROR_AUTH_REQUIRED,
+    LC_BRIDGE_ERROR_UNAUTHORISED,
+    LC_BRIDGE_ERROR_TRANSPORT
+} LcBridgeError;
+
+G_END_DECLS

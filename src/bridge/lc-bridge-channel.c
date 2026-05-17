@@ -1,0 +1,780 @@
+/*
+ * lc-bridge-channel.c - Server-side bridge channel
+ *
+ * Copyright (C) 2026
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ */
+
+#include "libreclaw.h"
+
+#include <mcp-mux-transport.h>
+#include <mcp-client.h>
+
+#include <string.h>
+
+/* ── per-endpoint record ──────────────────────────────────────────── */
+
+typedef struct
+{
+    gchar                   *endpoint_id;
+    gchar                   *display_name;
+    LcBridgeMcpEndpointInfo *info;          /* owned snapshot */
+    McpMuxTransport         *transport;     /* owned */
+    McpClient               *client;        /* owned */
+} EndpointRec;
+
+static void
+endpoint_rec_free (gpointer data)
+{
+    EndpointRec *rec = data;
+
+    if (rec == NULL)
+        return;
+    g_clear_object (&rec->client);
+    g_clear_object (&rec->transport);
+    g_clear_pointer (&rec->info, lc_bridge_mcp_endpoint_info_free);
+    g_free (rec->endpoint_id);
+    g_free (rec->display_name);
+    g_free (rec);
+}
+
+/* ── object ───────────────────────────────────────────────────────── */
+
+struct _LcBridgeChannel
+{
+    GObject parent_instance;
+
+    gchar                   *bridge_id;            /* owned */
+    SoupWebsocketConnection *connection;           /* owned */
+    gboolean                 started;
+    gboolean                 is_connected;
+
+    /* endpoint_id (owned) → EndpointRec (owned) */
+    GHashTable              *endpoints;
+
+    /* corr-id (owned) → GTask (owned for completion) */
+    GHashTable              *pending_calls;
+    guint64                  next_corr_id;
+
+    gulong                   on_message_id;
+    gulong                   on_closed_id;
+};
+
+static void lc_bridge_channel_iface_channel_init (LcChannelInterface *iface);
+static void lc_bridge_channel_iface_bridge_init  (LcBridgeInterface  *iface);
+
+G_DEFINE_TYPE_WITH_CODE (LcBridgeChannel, lc_bridge_channel, G_TYPE_OBJECT,
+    G_IMPLEMENT_INTERFACE (LC_TYPE_CHANNEL, lc_bridge_channel_iface_channel_init)
+    G_IMPLEMENT_INTERFACE (LC_TYPE_BRIDGE,  lc_bridge_channel_iface_bridge_init))
+
+/* ── helpers ───────────────────────────────────────────────────────── */
+
+static void
+send_envelope (LcBridgeChannel   *self,
+               LcBridgeFrameKind  kind,
+               const gchar       *id,
+               JsonObject        *payload)
+{
+    g_autoptr(JsonNode) env = lc_bridge_proto_encode (kind, id, payload);
+    g_autofree gchar *str   = NULL;
+    JsonGenerator *gen;
+
+    if (self->connection == NULL || !self->is_connected)
+        return;
+
+    gen = json_generator_new ();
+    json_generator_set_root (gen, env);
+    str = json_generator_to_data (gen, NULL);
+    g_object_unref (gen);
+
+    soup_websocket_connection_send_text (self->connection, str);
+}
+
+static void
+mux_send_cb (McpMuxTransport *transport,
+             JsonNode        *frame,
+             gpointer         user_data)
+{
+    EndpointRec     *rec  = user_data;
+    LcBridgeChannel *self;
+    g_autoptr(JsonObject) payload = json_object_new ();
+    JsonNode        *frame_copy;
+
+    (void) transport;
+
+    /* Wrap the bare MCP JSON-RPC frame in our envelope and ship.
+     * We need to know which channel owns this endpoint — store a
+     * back-pointer via qdata to avoid a circular ref. */
+    self = g_object_get_data (G_OBJECT (rec->client), "lc-bridge-channel");
+    if (self == NULL)
+        return;
+
+    json_object_set_string_member (payload, "endpoint", rec->endpoint_id);
+    frame_copy = json_node_copy (frame);
+    json_object_set_member (payload, "frame", frame_copy);
+
+    /* Classify the frame as request / response / notify by inspecting
+     * its method/id structure.  McpClient is the originator so it
+     * sends requests and notifications; treat everything with an "id"
+     * as a request and the rest as notifications. */
+    {
+        JsonObject *o = json_node_get_object (frame);
+        LcBridgeFrameKind k = LC_BRIDGE_FRAME_MCP_NOTIFY;
+
+        if (o != NULL
+            && json_object_has_member (o, "id")
+            && json_object_has_member (o, "method"))
+            k = LC_BRIDGE_FRAME_MCP_REQUEST;
+        else if (o != NULL
+                 && json_object_has_member (o, "id")
+                 && (json_object_has_member (o, "result")
+                     || json_object_has_member (o, "error")))
+            k = LC_BRIDGE_FRAME_MCP_RESPONSE;
+
+        send_envelope (self, k, NULL, payload);
+    }
+}
+
+static EndpointRec *
+ensure_endpoint (LcBridgeChannel *self,
+                 const gchar     *endpoint_id,
+                 const gchar     *display_name)
+{
+    EndpointRec *rec;
+
+    rec = g_hash_table_lookup (self->endpoints, endpoint_id);
+    if (rec != NULL)
+    {
+        if (display_name != NULL && g_strcmp0 (display_name,
+                                                rec->display_name) != 0)
+        {
+            g_free (rec->display_name);
+            rec->display_name = g_strdup (display_name);
+        }
+        return rec;
+    }
+
+    rec = g_new0 (EndpointRec, 1);
+    rec->endpoint_id  = g_strdup (endpoint_id);
+    rec->display_name = g_strdup (display_name != NULL ? display_name
+                                                       : endpoint_id);
+    rec->transport    = mcp_mux_transport_new (NULL);
+    rec->client       = mcp_client_new ("libreclaw-bridge-server", "1.0.0");
+    rec->info = lc_bridge_mcp_endpoint_info_new (endpoint_id, display_name,
+                                                  -1, -1, -1);
+
+    /* Stash back-pointer so the mux callback can find us without a
+     * cycle (g_object_set_data does not ref the value). */
+    g_object_set_data (G_OBJECT (rec->client), "lc-bridge-channel", self);
+
+    mcp_mux_transport_set_send_callback (rec->transport,
+                                          mux_send_cb, rec, NULL);
+    mcp_client_set_transport (rec->client, MCP_TRANSPORT (rec->transport));
+
+    g_hash_table_insert (self->endpoints, g_strdup (endpoint_id), rec);
+    return rec;
+}
+
+/* ── frame handlers ───────────────────────────────────────────────── */
+
+static void
+handle_hello (LcBridgeChannel *self,
+              const LcBridgeFrame *frame)
+{
+    JsonObject *p = frame->payload;
+    g_autoptr(JsonObject) welcome = json_object_new ();
+    gboolean changed = FALSE;
+
+    json_object_set_string_member (welcome, "bridge_id", self->bridge_id);
+    json_object_set_int_member    (welcome, "protocol_version",
+                                    LC_BRIDGE_PROTOCOL_VERSION);
+
+    /* Pre-register the endpoints the client announced.  Each one
+     * gets an McpClient + McpMuxTransport so libreclaw can call into
+     * them via lc_bridge_call_mcp_async. */
+    if (p != NULL && json_object_has_member (p, "mcp_endpoints"))
+    {
+        JsonArray *arr = json_object_get_array_member (p, "mcp_endpoints");
+        guint n = (arr != NULL) ? json_array_get_length (arr) : 0;
+        guint i;
+
+        for (i = 0; i < n; i++)
+        {
+            JsonObject *eo = json_array_get_object_element (arr, i);
+            const gchar *eid;
+            const gchar *ename;
+
+            if (eo == NULL)
+                continue;
+            eid = json_object_has_member (eo, "id")
+                  ? json_object_get_string_member (eo, "id") : NULL;
+            ename = json_object_has_member (eo, "name")
+                    ? json_object_get_string_member (eo, "name") : NULL;
+            if (eid != NULL)
+            {
+                ensure_endpoint (self, eid, ename);
+                changed = TRUE;
+            }
+        }
+    }
+
+    send_envelope (self, LC_BRIDGE_FRAME_CONTROL_WELCOME, frame->id, welcome);
+    if (changed)
+        lc_bridge_emit_mcp_endpoints_changed (LC_BRIDGE (self));
+}
+
+static void
+handle_endpoints_changed (LcBridgeChannel *self,
+                          const LcBridgeFrame *frame)
+{
+    JsonObject *p = frame->payload;
+    JsonArray  *arr;
+    guint       n, i;
+
+    if (p == NULL || !json_object_has_member (p, "mcp_endpoints"))
+        return;
+    arr = json_object_get_array_member (p, "mcp_endpoints");
+    if (arr == NULL)
+        return;
+    n = json_array_get_length (arr);
+    for (i = 0; i < n; i++)
+    {
+        JsonObject *eo = json_array_get_object_element (arr, i);
+        const gchar *eid;
+        const gchar *ename;
+        if (eo == NULL)
+            continue;
+        eid = json_object_has_member (eo, "id")
+              ? json_object_get_string_member (eo, "id") : NULL;
+        ename = json_object_has_member (eo, "name")
+                ? json_object_get_string_member (eo, "name") : NULL;
+        if (eid != NULL)
+            ensure_endpoint (self, eid, ename);
+    }
+    lc_bridge_emit_mcp_endpoints_changed (LC_BRIDGE (self));
+}
+
+static void
+handle_chat_message_out (LcBridgeChannel *self,
+                         const LcBridgeFrame *frame)
+{
+    JsonObject *p = frame->payload;
+    const gchar *room_id   = NULL;
+    const gchar *sender_id = NULL;
+    const gchar *body      = NULL;
+    LcInboundMessage *msg;
+
+    if (p == NULL)
+        return;
+    if (json_object_has_member (p, "room_id"))
+        room_id = json_object_get_string_member (p, "room_id");
+    if (json_object_has_member (p, "sender_id"))
+        sender_id = json_object_get_string_member (p, "sender_id");
+    if (json_object_has_member (p, "body"))
+        body = json_object_get_string_member (p, "body");
+    if (body == NULL)
+        return;
+
+    msg = lc_inbound_message_new (self->bridge_id,
+                                  sender_id != NULL ? sender_id
+                                                     : self->bridge_id,
+                                  NULL, room_id, NULL, body, 0);
+    /* LcChannel signal id is emitted by the helper below.  We don't
+     * have a dedicated helper exported, so emit by name directly. */
+    g_signal_emit_by_name (self, "message-received", msg);
+    lc_inbound_message_free (msg);
+}
+
+static void
+handle_mcp_response (LcBridgeChannel     *self,
+                     const LcBridgeFrame *frame)
+{
+    JsonObject *p = frame->payload;
+    const gchar *endpoint_id;
+    JsonNode    *inner;
+    EndpointRec *rec;
+    GTask       *task;
+
+    if (p == NULL)
+        return;
+    if (!json_object_has_member (p, "endpoint")
+        || !json_object_has_member (p, "frame"))
+        return;
+    endpoint_id = json_object_get_string_member (p, "endpoint");
+    inner       = json_object_get_member       (p, "frame");
+    if (endpoint_id == NULL || inner == NULL)
+        return;
+
+    rec = g_hash_table_lookup (self->endpoints, endpoint_id);
+    if (rec != NULL)
+        lc_bridge_mcp_endpoint_info_touch (rec->info);
+
+    /* Correlation is by the INNER JSON-RPC id — the McpServer on the
+     * other side preserves it.  Envelope-level id is ignored on
+     * responses (we don't generate it for our pong-style frames).
+     * Try the inner id first; fall back to envelope id for
+     * back-compat with hand-rolled clients. */
+    {
+        const gchar *corr_id = NULL;
+        if (JSON_NODE_HOLDS_OBJECT (inner))
+        {
+            JsonObject *o = json_node_get_object (inner);
+            if (json_object_has_member (o, "id"))
+                corr_id = json_object_get_string_member (o, "id");
+        }
+        if (corr_id == NULL)
+            corr_id = frame->id;
+        if (corr_id == NULL)
+            return;
+        task = g_hash_table_lookup (self->pending_calls, corr_id);
+        if (task == NULL)
+            return;
+        g_object_ref (task);
+        g_hash_table_remove (self->pending_calls, corr_id);
+        g_task_return_pointer (task, json_node_copy (inner),
+                                (GDestroyNotify) json_node_unref);
+        g_object_unref (task);
+    }
+}
+
+static void
+dispatch_frame_root (LcBridgeChannel *self, JsonNode *envelope)
+{
+    LcBridgeFrame frame;
+    g_autoptr(GError) error = NULL;
+
+    if (!lc_bridge_proto_decode (envelope, &frame, &error))
+    {
+        send_envelope (self, LC_BRIDGE_FRAME_CONTROL_ERROR, NULL,
+                       json_node_get_object (
+                           lc_bridge_proto_encode_error (NULL,
+                               (gint) (error ? error->code : 0),
+                               error ? error->message : "decode failed")));
+        return;
+    }
+
+    switch (frame.kind)
+    {
+    case LC_BRIDGE_FRAME_CONTROL_HELLO:
+        handle_hello (self, &frame);
+        break;
+    case LC_BRIDGE_FRAME_CONTROL_PING:
+        send_envelope (self, LC_BRIDGE_FRAME_CONTROL_PONG, frame.id, NULL);
+        break;
+    case LC_BRIDGE_FRAME_CONTROL_PONG:
+    case LC_BRIDGE_FRAME_CONTROL_WELCOME:
+        /* server-only; ignore from client side */
+        break;
+    case LC_BRIDGE_FRAME_CONTROL_BYE:
+        if (self->connection != NULL)
+            soup_websocket_connection_close (self->connection,
+                                              SOUP_WEBSOCKET_CLOSE_NORMAL, NULL);
+        break;
+    case LC_BRIDGE_FRAME_CONTROL_ERROR:
+        {
+            g_autoptr(GError) e = g_error_new_literal (LC_BRIDGE_ERROR,
+                                                       LC_BRIDGE_ERROR_TRANSPORT,
+                                                       "remote reported error");
+            lc_bridge_emit_error (LC_BRIDGE (self), e);
+        }
+        break;
+    case LC_BRIDGE_FRAME_CHAT_MESSAGE_OUT:
+        handle_chat_message_out (self, &frame);
+        break;
+    case LC_BRIDGE_FRAME_CHAT_MESSAGE_IN:
+    case LC_BRIDGE_FRAME_CHAT_ROOM_ADD:
+    case LC_BRIDGE_FRAME_CHAT_ROOM_REMOVE:
+        /* server-originated kinds — ignore inbound */
+        break;
+    case LC_BRIDGE_FRAME_CHAT_TYPING:
+        /* TODO: surface typing indicator via LcChannel optional vfunc */
+        break;
+    case LC_BRIDGE_FRAME_MCP_REQUEST:
+    case LC_BRIDGE_FRAME_MCP_NOTIFY:
+        /* The server (this side) is the requester; receiving a
+         * request from the client is a protocol violation in v1. */
+        break;
+    case LC_BRIDGE_FRAME_MCP_RESPONSE:
+        handle_mcp_response (self, &frame);
+        break;
+    case LC_BRIDGE_FRAME_MCP_ENDPOINTS_CHANGED:
+        handle_endpoints_changed (self, &frame);
+        break;
+    case LC_BRIDGE_FRAME_UNKNOWN:
+    default:
+        /* forward-compat: ignore */
+        break;
+    }
+}
+
+/* ── soup signal handlers ─────────────────────────────────────────── */
+
+static void
+on_ws_message (SoupWebsocketConnection *conn,
+               gint                     data_type,
+               GBytes                  *message,
+               gpointer                 user_data)
+{
+    LcBridgeChannel *self = user_data;
+    g_autoptr(JsonParser) parser = json_parser_new ();
+    g_autoptr(GError) error = NULL;
+    gsize size;
+    const guchar *bytes;
+    JsonNode *root;
+
+    (void) conn;
+    if (data_type != SOUP_WEBSOCKET_DATA_TEXT)
+        return;
+    bytes = g_bytes_get_data (message, &size);
+    if (!json_parser_load_from_data (parser, (const gchar *) bytes,
+                                      (gssize) size, &error))
+        return;
+    root = json_parser_get_root (parser);
+    if (root != NULL)
+        dispatch_frame_root (self, root);
+}
+
+static void
+on_ws_closed (SoupWebsocketConnection *conn, gpointer user_data)
+{
+    LcBridgeChannel *self = user_data;
+
+    (void) conn;
+    if (!self->is_connected)
+        return;
+    self->is_connected = FALSE;
+    g_signal_emit_by_name (self, "connection-changed", FALSE);
+    lc_bridge_emit_disconnected (LC_BRIDGE (self));
+}
+
+/* ── LcChannel impl ───────────────────────────────────────────────── */
+
+static const gchar *
+ch_get_id (LcChannel *channel)
+{
+    LcBridgeChannel *self = LC_BRIDGE_CHANNEL (channel);
+    return self->bridge_id;
+}
+
+static const gchar *
+ch_get_display_name (LcChannel *channel)
+{
+    return ch_get_id (channel);
+}
+
+static gboolean
+ch_is_connected (LcChannel *channel)
+{
+    return LC_BRIDGE_CHANNEL (channel)->is_connected;
+}
+
+static void
+ch_connect_async (LcChannel          *channel,
+                  GCancellable       *cancellable,
+                  GAsyncReadyCallback callback,
+                  gpointer            user_data)
+{
+    g_autoptr(GTask) task = g_task_new (channel, cancellable, callback, user_data);
+    g_task_return_boolean (task, TRUE);
+}
+
+static gboolean
+ch_connect_finish (LcChannel *channel, GAsyncResult *result, GError **error)
+{
+    (void) channel;
+    return g_task_propagate_boolean (G_TASK (result), error);
+}
+
+static void
+ch_disconnect_async (LcChannel          *channel,
+                     GCancellable       *cancellable,
+                     GAsyncReadyCallback callback,
+                     gpointer            user_data)
+{
+    LcBridgeChannel *self = LC_BRIDGE_CHANNEL (channel);
+    g_autoptr(GTask) task = g_task_new (channel, cancellable, callback, user_data);
+
+    if (self->connection != NULL)
+        soup_websocket_connection_close (self->connection,
+                                          SOUP_WEBSOCKET_CLOSE_NORMAL, NULL);
+    g_task_return_boolean (task, TRUE);
+}
+
+static gboolean
+ch_disconnect_finish (LcChannel *channel, GAsyncResult *result, GError **error)
+{
+    (void) channel;
+    return g_task_propagate_boolean (G_TASK (result), error);
+}
+
+static void
+ch_send_message_async (LcChannel          *channel,
+                       LcOutboundMessage  *msg,
+                       GCancellable       *cancellable,
+                       GAsyncReadyCallback callback,
+                       gpointer            user_data)
+{
+    LcBridgeChannel *self = LC_BRIDGE_CHANNEL (channel);
+    g_autoptr(GTask) task = g_task_new (channel, cancellable, callback, user_data);
+    g_autoptr(JsonObject) payload = json_object_new ();
+    const gchar *body  = lc_outbound_message_get_body        (msg);
+    const gchar *room  = lc_outbound_message_get_target_room (msg);
+    const gchar *user  = lc_outbound_message_get_target_user (msg);
+    const gchar *html  = lc_outbound_message_get_html_body   (msg);
+    const gchar *thread = lc_outbound_message_get_thread_id  (msg);
+
+    if (body  != NULL) json_object_set_string_member (payload, "body",       body);
+    if (room  != NULL) json_object_set_string_member (payload, "room_id",    room);
+    if (user  != NULL) json_object_set_string_member (payload, "target_user", user);
+    if (html  != NULL) json_object_set_string_member (payload, "html_body",  html);
+    if (thread!= NULL) json_object_set_string_member (payload, "thread_id",  thread);
+
+    send_envelope (self, LC_BRIDGE_FRAME_CHAT_MESSAGE_IN, NULL, payload);
+    g_task_return_boolean (task, TRUE);
+}
+
+static gboolean
+ch_send_message_finish (LcChannel *channel, GAsyncResult *result, GError **error)
+{
+    (void) channel;
+    return g_task_propagate_boolean (G_TASK (result), error);
+}
+
+static void
+lc_bridge_channel_iface_channel_init (LcChannelInterface *iface)
+{
+    iface->get_id             = ch_get_id;
+    iface->get_display_name   = ch_get_display_name;
+    iface->is_connected       = ch_is_connected;
+    iface->connect_async      = ch_connect_async;
+    iface->connect_finish     = ch_connect_finish;
+    iface->disconnect_async   = ch_disconnect_async;
+    iface->disconnect_finish  = ch_disconnect_finish;
+    iface->send_message_async = ch_send_message_async;
+    iface->send_message_finish= ch_send_message_finish;
+}
+
+/* ── LcBridge impl ────────────────────────────────────────────────── */
+
+static const gchar *
+br_get_id (LcBridge *bridge)
+{
+    return LC_BRIDGE_CHANNEL (bridge)->bridge_id;
+}
+
+static GList *
+br_list_mcp_endpoints (LcBridge *bridge)
+{
+    LcBridgeChannel *self = LC_BRIDGE_CHANNEL (bridge);
+    GList *out = NULL;
+    GHashTableIter it;
+    gpointer key, value;
+
+    g_hash_table_iter_init (&it, self->endpoints);
+    while (g_hash_table_iter_next (&it, &key, &value))
+    {
+        EndpointRec *rec = value;
+        out = g_list_prepend (out,
+                              lc_bridge_mcp_endpoint_info_copy (rec->info));
+    }
+    return g_list_reverse (out);
+}
+
+/* Direct correlated frame routing: we send raw mcp.request envelopes
+ * with a generated correlation id, track the pending GTask in
+ * self->pending_calls, and complete the task when the matching
+ * mcp.response arrives.  No McpClient handshake needed — the bridge
+ * is the wire, not an MCP peer in its own right. */
+static void
+br_call_mcp_async (LcBridge            *bridge,
+                   const gchar         *endpoint_id,
+                   JsonNode            *request,
+                   GCancellable        *cancellable,
+                   GAsyncReadyCallback  callback,
+                   gpointer             user_data)
+{
+    LcBridgeChannel *self = LC_BRIDGE_CHANNEL (bridge);
+    GTask *task = g_task_new (bridge, cancellable, callback, user_data);
+    EndpointRec *rec;
+    g_autoptr(JsonObject) payload = NULL;
+    JsonNode *request_copy;
+    g_autofree gchar *corr_id = NULL;
+
+    rec = g_hash_table_lookup (self->endpoints, endpoint_id);
+    if (rec == NULL)
+    {
+        g_task_return_new_error (task, LC_BRIDGE_ERROR,
+                                  LC_BRIDGE_ERROR_INVALID_PAYLOAD,
+                                  "unknown endpoint \"%s\"", endpoint_id);
+        g_object_unref (task);
+        return;
+    }
+    if (!self->is_connected)
+    {
+        g_task_return_new_error (task, LC_BRIDGE_ERROR,
+                                  LC_BRIDGE_ERROR_TRANSPORT,
+                                  "bridge not connected");
+        g_object_unref (task);
+        return;
+    }
+
+    /* Use the inner JSON-RPC id as the correlation key so it
+     * round-trips through the McpServer on the other side unchanged.
+     * If the caller didn't supply one (shouldn't happen for
+     * tools/call) we synthesise one and inject it into the request. */
+    {
+        JsonObject *robj = json_node_get_object (request);
+        const gchar *jid = NULL;
+
+        if (robj != NULL && json_object_has_member (robj, "id"))
+            jid = json_object_get_string_member (robj, "id");
+
+        if (jid != NULL && jid[0] != '\0')
+        {
+            corr_id = g_strdup (jid);
+        }
+        else
+        {
+            corr_id = g_strdup_printf ("c%" G_GUINT64_FORMAT,
+                                        self->next_corr_id++);
+            if (robj != NULL)
+                json_object_set_string_member (robj, "id", corr_id);
+        }
+    }
+
+    g_hash_table_insert (self->pending_calls, g_strdup (corr_id), task);
+
+    payload = json_object_new ();
+    json_object_set_string_member (payload, "endpoint", endpoint_id);
+    request_copy = json_node_copy (request);
+    json_object_set_member (payload, "frame", request_copy);
+
+    send_envelope (self, LC_BRIDGE_FRAME_MCP_REQUEST, corr_id, payload);
+    lc_bridge_mcp_endpoint_info_touch (rec->info);
+}
+
+static JsonNode *
+br_call_mcp_finish (LcBridge *bridge, GAsyncResult *result, GError **error)
+{
+    (void) bridge;
+    return g_task_propagate_pointer (G_TASK (result), error);
+}
+
+static void
+br_disconnect_async (LcBridge            *bridge,
+                     GCancellable        *cancellable,
+                     GAsyncReadyCallback  callback,
+                     gpointer             user_data)
+{
+    LcBridgeChannel *self = LC_BRIDGE_CHANNEL (bridge);
+    g_autoptr(GTask) task = g_task_new (bridge, cancellable, callback, user_data);
+
+    if (self->connection != NULL)
+        soup_websocket_connection_close (self->connection,
+                                          SOUP_WEBSOCKET_CLOSE_NORMAL, NULL);
+    g_task_return_boolean (task, TRUE);
+}
+
+static gboolean
+br_disconnect_finish (LcBridge *bridge, GAsyncResult *result, GError **error)
+{
+    (void) bridge;
+    return g_task_propagate_boolean (G_TASK (result), error);
+}
+
+static void
+lc_bridge_channel_iface_bridge_init (LcBridgeInterface *iface)
+{
+    iface->get_id             = br_get_id;
+    iface->list_mcp_endpoints = br_list_mcp_endpoints;
+    iface->call_mcp_async     = br_call_mcp_async;
+    iface->call_mcp_finish    = br_call_mcp_finish;
+    iface->disconnect_async   = br_disconnect_async;
+    iface->disconnect_finish  = br_disconnect_finish;
+}
+
+/* ── lifecycle ─────────────────────────────────────────────────────── */
+
+static void
+lc_bridge_channel_dispose (GObject *object)
+{
+    LcBridgeChannel *self = LC_BRIDGE_CHANNEL (object);
+
+    if (self->on_message_id != 0 && self->connection != NULL)
+    {
+        g_signal_handler_disconnect (self->connection, self->on_message_id);
+        self->on_message_id = 0;
+    }
+    if (self->on_closed_id != 0 && self->connection != NULL)
+    {
+        g_signal_handler_disconnect (self->connection, self->on_closed_id);
+        self->on_closed_id = 0;
+    }
+    g_clear_object (&self->connection);
+    G_OBJECT_CLASS (lc_bridge_channel_parent_class)->dispose (object);
+}
+
+static void
+lc_bridge_channel_finalize (GObject *object)
+{
+    LcBridgeChannel *self = LC_BRIDGE_CHANNEL (object);
+
+    g_clear_pointer (&self->endpoints,     g_hash_table_unref);
+    g_clear_pointer (&self->pending_calls, g_hash_table_unref);
+    g_free (self->bridge_id);
+    G_OBJECT_CLASS (lc_bridge_channel_parent_class)->finalize (object);
+}
+
+static void
+lc_bridge_channel_class_init (LcBridgeChannelClass *klass)
+{
+    GObjectClass *object_class = G_OBJECT_CLASS (klass);
+    object_class->dispose  = lc_bridge_channel_dispose;
+    object_class->finalize = lc_bridge_channel_finalize;
+}
+
+static void
+lc_bridge_channel_init (LcBridgeChannel *self)
+{
+    self->endpoints     = g_hash_table_new_full (g_str_hash, g_str_equal,
+                                                  g_free, endpoint_rec_free);
+    self->pending_calls = g_hash_table_new_full (g_str_hash, g_str_equal,
+                                                  g_free, g_object_unref);
+    self->next_corr_id  = 1;
+    self->is_connected  = FALSE;
+}
+
+/* ── public API ────────────────────────────────────────────────────── */
+
+LcBridgeChannel *
+lc_bridge_channel_new_for_connection (const gchar             *bridge_id,
+                                      SoupWebsocketConnection *connection)
+{
+    LcBridgeChannel *self;
+
+    g_return_val_if_fail (bridge_id != NULL, NULL);
+    g_return_val_if_fail (SOUP_IS_WEBSOCKET_CONNECTION (connection), NULL);
+
+    self = g_object_new (LC_TYPE_BRIDGE_CHANNEL, NULL);
+    self->bridge_id  = g_strdup (bridge_id);
+    self->connection = g_object_ref (connection);
+    return self;
+}
+
+void
+lc_bridge_channel_start (LcBridgeChannel *self)
+{
+    g_return_if_fail (LC_IS_BRIDGE_CHANNEL (self));
+    if (self->started)
+        return;
+    self->started = TRUE;
+    self->is_connected = TRUE;
+
+    self->on_message_id = g_signal_connect (self->connection, "message",
+                                             G_CALLBACK (on_ws_message),
+                                             self);
+    self->on_closed_id  = g_signal_connect (self->connection, "closed",
+                                             G_CALLBACK (on_ws_closed),
+                                             self);
+    g_signal_emit_by_name (self, "connection-changed", TRUE);
+}

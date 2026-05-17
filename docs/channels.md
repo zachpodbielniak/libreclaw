@@ -1,7 +1,14 @@
 # Channel Setup
 
-LibreClaw ships with two built-in channels: Matrix and Local CLI.
-Additional channels can be added via [plugins](plugins.md).
+LibreClaw ships with several built-in channels: Matrix, Local CLI,
+Email, Webhook, and (as of 0.21.0) the **Agent Bridge** channel
+(`LcBridgeChannel`).  Additional channels can be added via
+[plugins](plugins.md).
+
+The bridge channel is created automatically when a remote tool host
+connects to `/api/v1/bridge` — there's no static YAML configuration
+for it.  See the dedicated [Bridge Subsystem](bridge.md) doc for
+details on the wire protocol and how to enable the bridge listener.
 
 ## Local CLI Channel
 

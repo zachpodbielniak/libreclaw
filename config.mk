@@ -6,8 +6,8 @@
 # Project information
 PROJECT_NAME = libreclaw
 VERSION_MAJOR = 0
-VERSION_MINOR = 20
-VERSION_MICRO = 3
+VERSION_MINOR = 21
+VERSION_MICRO = 0
 VERSION = $(VERSION_MAJOR).$(VERSION_MINOR).$(VERSION_MICRO)
 
 # Installation paths
@@ -22,8 +22,10 @@ CSTD = -std=gnu89
 WARNINGS = -Wall -Wextra -Wno-unused-parameter -Wformat=2 -Wshadow
 CFLAGS_BASE = $(CSTD) $(WARNINGS) -fPIC
 
-# pkg-config dependencies
-PKG_DEPS = glib-2.0 gobject-2.0 gio-2.0 gio-unix-2.0 gmodule-2.0 libsoup-3.0 json-glib-1.0 libcmark sqlite3 libetpan libpq
+# pkg-config dependencies.
+# libdex-1 was added in 0.21.0 so the bundled mcp-glib can be embedded
+# in the main lib (the bridge subsystem uses McpClient + McpMuxTransport).
+PKG_DEPS = glib-2.0 gobject-2.0 gio-2.0 gio-unix-2.0 gmodule-2.0 libsoup-3.0 json-glib-1.0 libcmark sqlite3 libetpan libpq libdex-1
 
 # Get flags from pkg-config
 PKG_CFLAGS := $(shell pkg-config --cflags $(PKG_DEPS))
@@ -50,6 +52,15 @@ PODOMATION_CFLAGS = -I$(PODOMATION_DIR)/src -I$(PODOMATION_DIR)/src/module \
                     -I$(PODOMATION_DIR)/src/interfaces -I$(PODOMATION_DIR)/src/core \
                     -I$(PODOMATION_OUTDIR)
 PODOMATION_LIBS = $(PODOMATION_STATIC)
+
+# mcp-glib (bundled under deps/mcp-glib, built as static lib).
+# The bridge subsystem embeds an McpClient per remote endpoint so the
+# main library links mcp-glib statically.  The client binary also
+# uses these symbols (mcp subcommand).
+MCP_GLIB_DIR    = deps/mcp-glib
+MCP_GLIB_STATIC = $(MCP_GLIB_DIR)/build/libmcp-glib-1.0.a
+MCP_GLIB_CFLAGS = -I$(MCP_GLIB_DIR)/src
+MCP_GLIB_LIBS   = $(MCP_GLIB_STATIC)
 
 # Build directories
 BUILDDIR := build
@@ -101,6 +112,7 @@ GIT_SHA ?= unknown
 # Combined flags
 CFLAGS = $(CFLAGS_BASE) $(CFLAGS_OPT) $(CFLAGS_SAN) $(PKG_CFLAGS) \
          $(AI_GLIB_CFLAGS) $(YAML_GLIB_CFLAGS) $(PODOMATION_CFLAGS) \
+         $(MCP_GLIB_CFLAGS) \
          -DLC_COMPILATION \
          -DLC_VERSION_MAJOR=$(VERSION_MAJOR) \
          -DLC_VERSION_MINOR=$(VERSION_MINOR) \
@@ -110,7 +122,7 @@ CFLAGS = $(CFLAGS_BASE) $(CFLAGS_OPT) $(CFLAGS_SAN) $(PKG_CFLAGS) \
          -DG_LOG_DOMAIN=\"LibreClaw\" \
          -I$(SRCDIR) -I$(OUTDIR)
 
-LDFLAGS = $(LDFLAGS_SAN) $(AI_GLIB_LIBS) $(YAML_GLIB_LIBS) $(PODOMATION_LIBS) $(PKG_LIBS) -lm
+LDFLAGS = $(LDFLAGS_SAN) $(AI_GLIB_LIBS) $(YAML_GLIB_LIBS) $(PODOMATION_LIBS) $(MCP_GLIB_LIBS) $(PKG_LIBS) -lm
 
 # Append OTEL flag after CFLAGS is fully defined (ifeq before = would be overwritten)
 ifeq ($(OTEL),1)

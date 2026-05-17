@@ -355,6 +355,20 @@ BLOCK, MODIFY) and any modified body or block reason.
 See [Podomation Integration](podomation.md) for configuration and DSL
 usage.
 
+### Bridge subsystem (libreclaw 0.21.0+)
+
+`LcBridgeServer` / `LcBridgeChannel` / `LcBridgeClient` /
+`LcBridgeToolRegistry` together expose a generic "agent bridge"
+endpoint at `/api/v1/bridge` (separate libsoup3 SoupServer) that
+remote tool hosts can dial in to.  Each accepted WSS connection is
+registered with `LcChannelManager` as an `LcChannel` *and* with
+`LcBridgeToolRegistry` as a source of MCP tool endpoints.
+
+The bridge is generic (not tied to any particular host) and uses
+mcp-glib's `McpMuxTransport` to tunnel MCP frames inside its
+envelope.  See [Bridge Subsystem](bridge.md) for the wire protocol,
+component layout, and end-to-end examples.
+
 ## Dependencies
 
 | Dependency | Type | Purpose |

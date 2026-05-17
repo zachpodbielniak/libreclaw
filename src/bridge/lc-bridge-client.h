@@ -1,0 +1,113 @@
+/*
+ * lc-bridge-client.h - Outbound bridge client (tool host side)
+ *
+ * Copyright (C) 2026
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ *
+ * This file is part of libreclaw.
+ *
+ * #LcBridgeClient is the counterpart to #LcBridgeChannel: it dials
+ * out to a remote libreclaw server's bridge endpoint, hosts one
+ * #McpServer (or proxies one) per advertised endpoint, and surfaces
+ * inbound chat frames as signals.
+ *
+ * Generic, NOT cmacs-specific — cmacs is just the first consumer.
+ * Anything that wants to expose MCP tools to a remote libreclaw can
+ * link this and feed it McpServer / McpClient instances.
+ */
+
+#pragma once
+
+#if !defined(LC_INSIDE) && !defined(LC_COMPILATION)
+#error "Only <libreclaw.h> can be included directly."
+#endif
+
+#include <glib-object.h>
+#include <gio/gio.h>
+
+#include <mcp-server.h>
+
+#include "core/lc-message.h"
+
+G_BEGIN_DECLS
+
+#define LC_TYPE_BRIDGE_CLIENT (lc_bridge_client_get_type ())
+G_DECLARE_FINAL_TYPE (LcBridgeClient, lc_bridge_client,
+                      LC, BRIDGE_CLIENT, GObject)
+
+/**
+ * lc_bridge_client_new:
+ * @context: (nullable): a #GMainContext, or %NULL for the thread-default
+ *
+ * Returns: (transfer full): a new #LcBridgeClient
+ */
+LcBridgeClient * lc_bridge_client_new (GMainContext *context);
+
+void lc_bridge_client_set_url           (LcBridgeClient *self,
+                                         const gchar    *url);
+void lc_bridge_client_set_bearer_token  (LcBridgeClient *self,
+                                         const gchar    *token);
+void lc_bridge_client_set_display_name  (LcBridgeClient *self,
+                                         const gchar    *name);
+
+/**
+ * lc_bridge_client_add_mcp_endpoint:
+ * @self: an #LcBridgeClient
+ * @endpoint_id: stable id of the endpoint as advertised to the server
+ * @display_name: (nullable): human-readable name
+ * @server: (transfer none): an already-configured #McpServer whose
+ *   tools/resources/prompts should be tunneled through the bridge
+ *
+ * Registers a local MCP server with the bridge.  The bridge wires up
+ * an internal #McpMuxTransport so the server's frames flow over the
+ * bridge connection.  Safe to call before or after
+ * lc_bridge_client_connect_async().
+ */
+void lc_bridge_client_add_mcp_endpoint    (LcBridgeClient *self,
+                                           const gchar    *endpoint_id,
+                                           const gchar    *display_name,
+                                           McpServer      *server);
+
+/**
+ * lc_bridge_client_remove_mcp_endpoint:
+ * @self: an #LcBridgeClient
+ * @endpoint_id: the endpoint to drop
+ */
+void lc_bridge_client_remove_mcp_endpoint (LcBridgeClient *self,
+                                           const gchar    *endpoint_id);
+
+void lc_bridge_client_connect_async       (LcBridgeClient      *self,
+                                           GCancellable        *cancellable,
+                                           GAsyncReadyCallback  callback,
+                                           gpointer             user_data);
+gboolean lc_bridge_client_connect_finish  (LcBridgeClient *self,
+                                           GAsyncResult   *result,
+                                           GError        **error);
+
+void lc_bridge_client_disconnect_async    (LcBridgeClient      *self,
+                                           GCancellable        *cancellable,
+                                           GAsyncReadyCallback  callback,
+                                           gpointer             user_data);
+gboolean lc_bridge_client_disconnect_finish (LcBridgeClient *self,
+                                             GAsyncResult   *result,
+                                             GError        **error);
+
+gboolean lc_bridge_client_is_connected    (LcBridgeClient *self);
+
+/**
+ * lc_bridge_client_send_message:
+ * @self: an #LcBridgeClient
+ * @msg: (transfer none): a chat message to publish to the remote room
+ * @error: (nullable): return location for a #GError
+ *
+ * Sends a chat.message_out frame to the server.  Returns %FALSE on
+ * error.  Fire-and-forget for delivery; the actual delivery to the
+ * remote room is async on the server side.
+ *
+ * Returns: %TRUE on success
+ */
+gboolean lc_bridge_client_send_message    (LcBridgeClient    *self,
+                                           LcOutboundMessage *msg,
+                                           GError           **error);
+
+G_END_DECLS
