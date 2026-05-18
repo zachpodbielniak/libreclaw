@@ -602,6 +602,153 @@ test_tool_registry_empty_when_no_bridges (void)
     g_main_context_pop_thread_default (mctx);
 }
 
+/* ── local_user_id propagation (Since 0.21.0) ─────────────────────── */
+
+static void
+test_local_user_id_propagates_as_sender (void)
+{
+    g_autoptr(GMainContext) mctx = g_main_context_new ();
+    g_autoptr(LcChannelManager) mgr  = NULL;
+    g_autoptr(LcBridgeToolRegistry) reg = NULL;
+    g_autoptr(LcBridgeServer) srv = NULL;
+    g_autoptr(LcBridgeClient) cli = NULL;
+    g_autoptr(LcOutboundMessage) out = NULL;
+    g_autoptr(GError) error = NULL;
+    g_autoptr(GPtrArray) keys = NULL;
+    ClientCtx *cctx;
+    ServerCtx *sctx;
+    g_autofree gchar *url = NULL;
+    guint port = 47745;
+    LcInboundMessage *received;
+
+    g_main_context_push_thread_default (mctx);
+
+    mgr = lc_channel_manager_new ();
+    reg = lc_bridge_tool_registry_new ();
+    srv = lc_bridge_server_new (mgr, reg);
+
+    keys = g_ptr_array_new_with_free_func ((GDestroyNotify) lc_api_key_free);
+    {
+        const gchar * const scopes[] = { "bridge", NULL };
+        g_ptr_array_add (keys, lc_api_key_new ("usertest", "supersecret",
+                                                (GStrv) scopes, NULL, NULL));
+    }
+    lc_bridge_server_set_api_keys (srv, keys);
+    g_assert_true (lc_bridge_server_start (srv, "127.0.0.1", port, &error));
+    g_assert_no_error (error);
+
+    cli = lc_bridge_client_new (mctx);
+    url = g_strdup_printf ("ws://127.0.0.1:%u/api/v1/bridge", port);
+    lc_bridge_client_set_url           (cli, url);
+    lc_bridge_client_set_bearer_token  (cli, "supersecret");
+    /* Pin a stable sender that can be referenced in
+     * session.command_allowed_users on the server side. */
+    lc_bridge_client_set_local_user_id (cli, "zach");
+
+    cctx = client_ctx_new (mctx);
+    sctx = server_ctx_new (mctx);
+    g_signal_connect (mgr, "channel-registered",
+                       G_CALLBACK (on_channel_registered), sctx);
+    lc_bridge_client_connect_async (cli, NULL, on_client_connect_done, cctx);
+    g_assert_true (pump_until (mctx, client_connected, cctx, 5000));
+    g_assert_true (pump_until (mctx, server_saw_bridge, sctx, 5000));
+
+    /* Send a chat message through the bridge; expect sender_id="zach"
+     * on the inbound side (NOT the bridge id). */
+    out = lc_outbound_message_new ("bridge", "local", NULL,
+                                    "hello", NULL, NULL);
+    g_assert_true (lc_bridge_client_send_message (cli, out, &error));
+    g_assert_no_error (error);
+
+    g_assert_true (pump_until (mctx, server_got_one_chat, sctx, 5000));
+    received = g_queue_peek_head (sctx->inbound_messages);
+    g_assert_nonnull (received);
+    g_assert_cmpstr (lc_inbound_message_get_sender_id (received), ==, "zach");
+    /* And the channel id is still the bridge id — the two are distinct. */
+    g_assert_true (g_str_has_prefix (
+        lc_inbound_message_get_channel_id (received), "bridge:"));
+
+    lc_bridge_client_disconnect_async (cli, NULL, NULL, NULL);
+    while (g_main_context_pending (mctx))
+        g_main_context_iteration (mctx, FALSE);
+    lc_bridge_server_stop (srv);
+    while (g_main_context_pending (mctx))
+        g_main_context_iteration (mctx, FALSE);
+
+    client_ctx_free (cctx);
+    server_ctx_free (sctx);
+    g_main_context_pop_thread_default (mctx);
+}
+
+static void
+test_no_local_user_id_falls_back_to_bridge_id (void)
+{
+    g_autoptr(GMainContext) mctx = g_main_context_new ();
+    g_autoptr(LcChannelManager) mgr  = NULL;
+    g_autoptr(LcBridgeToolRegistry) reg = NULL;
+    g_autoptr(LcBridgeServer) srv = NULL;
+    g_autoptr(LcBridgeClient) cli = NULL;
+    g_autoptr(LcOutboundMessage) out = NULL;
+    g_autoptr(GError) error = NULL;
+    g_autoptr(GPtrArray) keys = NULL;
+    ClientCtx *cctx;
+    ServerCtx *sctx;
+    g_autofree gchar *url = NULL;
+    guint port = 47746;
+    LcInboundMessage *received;
+    const gchar *sender;
+
+    g_main_context_push_thread_default (mctx);
+    mgr = lc_channel_manager_new ();
+    reg = lc_bridge_tool_registry_new ();
+    srv = lc_bridge_server_new (mgr, reg);
+    keys = g_ptr_array_new_with_free_func ((GDestroyNotify) lc_api_key_free);
+    {
+        const gchar * const scopes[] = { "bridge", NULL };
+        g_ptr_array_add (keys, lc_api_key_new ("fallback", "supersecret",
+                                                (GStrv) scopes, NULL, NULL));
+    }
+    lc_bridge_server_set_api_keys (srv, keys);
+    g_assert_true (lc_bridge_server_start (srv, "127.0.0.1", port, &error));
+    g_assert_no_error (error);
+
+    cli = lc_bridge_client_new (mctx);
+    url = g_strdup_printf ("ws://127.0.0.1:%u/api/v1/bridge", port);
+    lc_bridge_client_set_url           (cli, url);
+    lc_bridge_client_set_bearer_token  (cli, "supersecret");
+    /* Deliberately no local_user_id. */
+
+    cctx = client_ctx_new (mctx);
+    sctx = server_ctx_new (mctx);
+    g_signal_connect (mgr, "channel-registered",
+                       G_CALLBACK (on_channel_registered), sctx);
+    lc_bridge_client_connect_async (cli, NULL, on_client_connect_done, cctx);
+    g_assert_true (pump_until (mctx, client_connected, cctx, 5000));
+    g_assert_true (pump_until (mctx, server_saw_bridge, sctx, 5000));
+
+    out = lc_outbound_message_new ("bridge", "local", NULL,
+                                    "hello", NULL, NULL);
+    g_assert_true (lc_bridge_client_send_message (cli, out, &error));
+    g_assert_no_error (error);
+
+    g_assert_true (pump_until (mctx, server_got_one_chat, sctx, 5000));
+    received = g_queue_peek_head (sctx->inbound_messages);
+    g_assert_nonnull (received);
+    /* Falls back to the bridge id when no local_user_id is set. */
+    sender = lc_inbound_message_get_sender_id (received);
+    g_assert_true (g_str_has_prefix (sender, "bridge:fallback:"));
+
+    lc_bridge_client_disconnect_async (cli, NULL, NULL, NULL);
+    while (g_main_context_pending (mctx))
+        g_main_context_iteration (mctx, FALSE);
+    lc_bridge_server_stop (srv);
+    while (g_main_context_pending (mctx))
+        g_main_context_iteration (mctx, FALSE);
+    client_ctx_free (cctx);
+    server_ctx_free (sctx);
+    g_main_context_pop_thread_default (mctx);
+}
+
 /* ── main ─────────────────────────────────────────────────────────── */
 
 int
@@ -615,5 +762,9 @@ main (int argc, char **argv)
                      test_tool_registry_lists_live_tools);
     g_test_add_func ("/lc/bridge/e2e/tool-registry/empty-no-bridges",
                      test_tool_registry_empty_when_no_bridges);
+    g_test_add_func ("/lc/bridge/e2e/local-user-id/propagates",
+                     test_local_user_id_propagates_as_sender);
+    g_test_add_func ("/lc/bridge/e2e/local-user-id/fallback",
+                     test_no_local_user_id_falls_back_to_bridge_id);
     return g_test_run ();
 }

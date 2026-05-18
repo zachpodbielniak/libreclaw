@@ -51,6 +51,26 @@ void lc_bridge_client_set_display_name  (LcBridgeClient *self,
                                          const gchar    *name);
 
 /**
+ * lc_bridge_client_set_local_user_id:
+ * @self: an #LcBridgeClient
+ * @user_id: (nullable): stable identifier for the local user
+ *
+ * Sets the @code{sender_id} that will be attached to every outbound
+ * @code{chat.message_out} frame.  When unset, the server-side bridge
+ * channel falls back to the bridge id (e.g. @code{bridge:<key>:<seq>})
+ * as the sender, which changes per connection — making
+ * @code{session.command_allowed_users} entries fragile.
+ *
+ * Set this to a stable string (e.g. your matrix handle or shell user
+ * name) so the same identity can be referenced in server-side
+ * command-permission lists across reconnects.
+ *
+ * Since: 0.21.0
+ */
+void lc_bridge_client_set_local_user_id (LcBridgeClient *self,
+                                         const gchar    *user_id);
+
+/**
  * lc_bridge_client_add_mcp_endpoint:
  * @self: an #LcBridgeClient
  * @endpoint_id: stable id of the endpoint as advertised to the server

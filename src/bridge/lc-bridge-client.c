@@ -50,6 +50,7 @@ struct _LcBridgeClient
     gchar                   *url;
     gchar                   *bearer_token;
     gchar                   *display_name;
+    gchar                   *local_user_id;      /* owned; attached to chat.message_out */
     gchar                   *remote_agent_name;  /* owned; from welcome */
 
     /* endpoint_id (owned) → EndpointRec (owned) */
@@ -454,6 +455,14 @@ lc_bridge_client_set_display_name (LcBridgeClient *self, const gchar *name)
 }
 
 void
+lc_bridge_client_set_local_user_id (LcBridgeClient *self, const gchar *user_id)
+{
+    g_return_if_fail (LC_IS_BRIDGE_CLIENT (self));
+    g_free (self->local_user_id);
+    self->local_user_id = g_strdup (user_id);
+}
+
+void
 lc_bridge_client_add_mcp_endpoint (LcBridgeClient *self,
                                    const gchar    *endpoint_id,
                                    const gchar    *display_name,
@@ -619,6 +628,13 @@ lc_bridge_client_send_message (LcBridgeClient    *self,
     if (room  != NULL) json_object_set_string_member (payload, "room_id",    room);
     if (html  != NULL) json_object_set_string_member (payload, "html_body",  html);
     if (thread!= NULL) json_object_set_string_member (payload, "thread_id",  thread);
+    /* Attach a stable sender_id so server-side command_allowed_users
+     * matching can pin a fixed identity (rather than the per-connection
+     * bridge id).  Absent when the caller hasn't set one — the server
+     * falls back to the bridge id in that case. */
+    if (self->local_user_id != NULL)
+        json_object_set_string_member (payload, "sender_id",
+                                        self->local_user_id);
 
     send_envelope (self, LC_BRIDGE_FRAME_CHAT_MESSAGE_OUT, NULL, payload);
     return TRUE;
@@ -656,6 +672,7 @@ lc_bridge_client_finalize (GObject *object)
     g_free (self->url);
     g_free (self->bearer_token);
     g_free (self->display_name);
+    g_free (self->local_user_id);
     g_free (self->remote_agent_name);
     G_OBJECT_CLASS (lc_bridge_client_parent_class)->finalize (object);
 }

@@ -319,6 +319,54 @@ avoid collisions when two bridges expose tools of the same name.
 `lc_bridge_tool_registry_lookup_route()` reverses the namespacing to
 find the bridge + endpoint that owns a given namespaced tool.
 
+## Enabling bot commands (`!help`, `!close_session`, …) on a bridge
+
+Bot commands fall into three permission classes:
+
+| Class                    | Examples                                       | Gated by                                       |
+|--------------------------|------------------------------------------------|------------------------------------------------|
+| Always-on builtins       | `!help`, `!version`                            | nothing — always run                           |
+| Session-management       | `!close_session`, `!swap_model`, `!stop`, `!sessions`, `!status`, `!stats`, `!debug`, `!upgrade`, `!restart` | `session.command_allowed_users` |
+| Message-tracking         | `!messages`, `!rm_message`                     | `messages.command_allowed_users`               |
+| Config-defined / plugins | `!yourcmd` from `commands:` or a plugin        | per-command room filter                        |
+
+These permission classes are not channel-specific — they match
+against the inbound message's `sender_id`.  By default, the bridge
+channel uses its own connection id (`bridge:<key-name>:<seq>`) as the
+sender, which changes on every reconnect.  To pin a stable identity
+that you can put in the allowed-users list, set
+`lc_bridge_client_set_local_user_id()` on the client (or
+`cmacs-libreclaw-remote-user-id` from Elisp).
+
+Example end-to-end:
+
+```yaml
+# libreclaw config.yaml
+session:
+  command_allowed_users:
+    - "zach"           # matches sender_id sent by the cmacs side
+
+messages:
+  command_allowed_users:
+    - "zach"
+```
+
+```elisp
+;; cmacs side
+(setq cmacs-libreclaw-remote-user-id "zach")
+(cmacs-libreclaw-remote-connect "libreclaw-00")
+```
+
+After that, `!help` on the bridge lists every command the user is
+allowed to run, and `!close_session` / `!swap_model` / `!stop` /
+`!sessions` etc. all work.
+
+If you forget to set `cmacs-libreclaw-remote-user-id`, the bridge id
+still works as a sender — just remember to put the exact
+`bridge:<key-name>:<seq>` string in the allowlist, and remember that
+`<seq>` resets every time libreclaw restarts and increments on every
+reconnect within a single libreclaw run.
+
 ## Per-channel model default (Since 0.21.0)
 
 `channels.bridge.model` in your libreclaw config pins the AI model
