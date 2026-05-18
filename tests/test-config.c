@@ -376,6 +376,95 @@ test_config_hooks_present(void)
 }
 
 /**
+ * test_config_hooks_channels:
+ *
+ * Since 0.21.0 — verifies that the hooks.channels subsection parses
+ * per-channel overrides, including the bridge prefix-match.
+ */
+static void
+test_config_hooks_channels(void)
+{
+    static const char TEST_CONFIG_HOOKS_CHANNELS[] =
+        "agent:\n"
+        "  name: bot\n"
+        "ai:\n"
+        "  provider: claude\n"
+        "channels:\n"
+        "  local: { enabled: true }\n"
+        "hooks:\n"
+        "  enabled: true\n"
+        "  pre_receive:\n"
+        "    - \"echo global-pre-receive\"\n"
+        "  channels:\n"
+        "    matrix:\n"
+        "      pre_receive:\n"
+        "        - \"echo matrix-only-pre-receive\"\n"
+        "    bridge:\n"
+        "      session_start:\n"
+        "        - \"echo bridge-session-start\"\n"
+        "      post_prompt:\n"
+        "        - \"echo bridge-after-ai\"\n";
+
+    g_autoptr(LcConfig) config = NULL;
+    g_autoptr(GError)   error  = NULL;
+    g_autofree gchar   *path   = NULL;
+    gboolean            ret;
+    LcHooks            *hooks;
+    GStrv               cmds;
+
+    ret = write_temp_config_str(TEST_CONFIG_HOOKS_CHANNELS,
+                                 &path, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+
+    config = lc_config_new();
+    ret = lc_config_load_from_path(config, path, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+
+    hooks = lc_config_get_hooks(config);
+    g_assert_nonnull(hooks);
+
+    /* Global pre_receive is unchanged. */
+    cmds = lc_hooks_get_commands(hooks, LC_HOOK_PRE_RECEIVE);
+    g_assert_nonnull(cmds);
+    g_assert_cmpstr(cmds[0], ==, "echo global-pre-receive");
+
+    /* Matrix override is stored. */
+    cmds = lc_hooks_get_channel_commands(hooks, "matrix",
+                                          LC_HOOK_PRE_RECEIVE);
+    g_assert_nonnull(cmds);
+    g_assert_cmpstr(cmds[0], ==, "echo matrix-only-pre-receive");
+
+    /* Resolution picks the matrix override for matrix channel. */
+    cmds = lc_hooks_resolve_commands(hooks, "matrix",
+                                      LC_HOOK_PRE_RECEIVE);
+    g_assert_cmpstr(cmds[0], ==, "echo matrix-only-pre-receive");
+
+    /* Resolution falls back to global for unconfigured channels. */
+    cmds = lc_hooks_resolve_commands(hooks, "email",
+                                      LC_HOOK_PRE_RECEIVE);
+    g_assert_cmpstr(cmds[0], ==, "echo global-pre-receive");
+
+    /* Bridge type entry matches a per-connection bridge id. */
+    cmds = lc_hooks_resolve_commands(hooks, "bridge:cmacs-zach:1",
+                                      LC_HOOK_SESSION_START);
+    g_assert_nonnull(cmds);
+    g_assert_cmpstr(cmds[0], ==, "echo bridge-session-start");
+
+    cmds = lc_hooks_resolve_commands(hooks, "bridge:cmacs-zach:1",
+                                      LC_HOOK_POST_PROMPT);
+    g_assert_nonnull(cmds);
+    g_assert_cmpstr(cmds[0], ==, "echo bridge-after-ai");
+
+    /* Other points without a channel override AND no global => NULL. */
+    g_assert_null(lc_hooks_resolve_commands(hooks, "matrix",
+                                             LC_HOOK_POST_PROMPT));
+
+    g_unlink(path);
+}
+
+/**
  * test_config_hooks_absent:
  *
  * Loads the default test config (no hooks section) and verifies
@@ -2776,6 +2865,8 @@ main(int argc, char *argv[])
     g_test_add_func("/config/load-missing", test_config_load_missing);
     g_test_add_func("/config/channel-settings", test_config_channel_settings);
     g_test_add_func("/config/cron-jobs", test_config_cron_jobs);
+    g_test_add_func("/config/hooks-channels",
+                    test_config_hooks_channels);
     g_test_add_func("/config/hooks-present",
                     test_config_hooks_present);
     g_test_add_func("/config/hooks-absent",

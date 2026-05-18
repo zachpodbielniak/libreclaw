@@ -1442,6 +1442,90 @@ lc_config_get_hooks(LcConfig *self)
         g_strfreev(cmds);
     }
 
+    /* ---- Per-channel overrides (Since 0.21.0) ----
+     *
+     * The optional "channels:" subsection lets users register
+     * per-channel-type hook overrides.  Each key under "channels:"
+     * is a channel id; matching is exact, with a fallback to the
+     * substring up to the first ':' (so a key of "bridge" matches
+     * the per-instance ids like "bridge:cmacs-zach:1" that
+     * LcBridgeChannel produces).  See lc_hooks_resolve_commands().
+     *
+     * YAML shape:
+     *   hooks:
+     *     enabled: true
+     *     pre_receive: ["echo global"]
+     *     channels:
+     *       matrix:
+     *         pre_receive: ["echo matrix-only"]
+     *       bridge:
+     *         post_prompt: ["echo bridge response landed"]
+     */
+    {
+        YamlMapping *channels_map;
+
+        channels_map = yaml_mapping_get_mapping_member(hooks_map,
+                                                       "channels");
+        if (channels_map != NULL)
+        {
+            gsize      nkeys;
+            gsize      i;
+            /* Pair each YAML hook-point key to its enum value so we
+             * can iterate the table instead of repeating 11 lookups
+             * per channel. */
+            static const struct {
+                const gchar *name;
+                LcHookPoint  point;
+            } HOOK_POINTS[] = {
+                { "session_start", LC_HOOK_SESSION_START },
+                { "pre_receive",   LC_HOOK_PRE_RECEIVE   },
+                { "post_receive",  LC_HOOK_POST_RECEIVE  },
+                { "pre_prompt",    LC_HOOK_PRE_PROMPT    },
+                { "post_prompt",   LC_HOOK_POST_PROMPT   },
+                { "compaction",    LC_HOOK_COMPACTION    },
+                { "pre_stt",       LC_HOOK_PRE_STT       },
+                { "post_stt",      LC_HOOK_POST_STT      },
+                { "pre_tts",       LC_HOOK_PRE_TTS       },
+                { "post_tts",      LC_HOOK_POST_TTS      },
+                { "guardian",      LC_HOOK_GUARDIAN      }
+            };
+
+            nkeys = yaml_mapping_get_size(channels_map);
+            for (i = 0; i < nkeys; i++)
+            {
+                const gchar *channel_id;
+                YamlMapping *chan_block;
+                gsize        j;
+
+                channel_id = yaml_mapping_get_key(channels_map,
+                                                   (guint)i);
+                if (channel_id == NULL || channel_id[0] == '\0')
+                    continue;
+
+                chan_block = yaml_mapping_get_mapping_member(channels_map,
+                                                              channel_id);
+                if (chan_block == NULL)
+                    continue;
+
+                for (j = 0; j < G_N_ELEMENTS(HOOK_POINTS); j++)
+                {
+                    GStrv chan_cmds;
+
+                    chan_cmds = parse_hooks_sequence(chan_block,
+                                                      HOOK_POINTS[j].name);
+                    if (chan_cmds != NULL)
+                    {
+                        lc_hooks_set_channel_commands(self->hooks,
+                            channel_id,
+                            HOOK_POINTS[j].point,
+                            chan_cmds);
+                        g_strfreev(chan_cmds);
+                    }
+                }
+            }
+        }
+    }
+
     return self->hooks;
 }
 

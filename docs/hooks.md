@@ -25,6 +25,69 @@ hooks:
 
 If the `hooks:` section is missing or has `enabled: false`, no hooks fire.
 
+### Per-channel hook overrides (Since 0.21.0)
+
+The optional `channels:` subsection lets you register hook commands
+scoped to a specific channel.  Each key under `channels:` is a channel
+id; values mirror the top-level hook-point shape.
+
+```yaml
+hooks:
+  enabled: true
+
+  # Global hooks — run for any channel that doesn't have a
+  # per-channel override for this hook point.
+  pre_receive:
+    - "echo from global pre_receive"
+
+  channels:
+    matrix:
+      # Replaces the global pre_receive ONLY for matrix messages.
+      pre_receive:
+        - "echo matrix-specific pre_receive"
+      # Adds a matrix-only post_prompt (no global counterpart).
+      post_prompt:
+        - "/usr/local/bin/matrix-notify.sh"
+
+    email:
+      # Email needs DKIM stripping before the AI sees the body.
+      pre_receive:
+        - "/usr/local/bin/strip-email-headers.sh"
+
+    bridge:
+      # Matches every remote bridge connection.  Pin to one
+      # specific bridge by using the exact id as the key, e.g.
+      # "bridge:cmacs-zach:1".
+      session_start:
+        - "echo 'remote tool host connected'"
+```
+
+**Built-in channel ids** the matcher recognises:
+
+| Channel | YAML key | Notes |
+|---|---|---|
+| Matrix         | `matrix`   | LcMatrixChannel |
+| Local CLI      | `local`    | LcLocalChannel |
+| Email          | `email`    | LcEmailChannel (IMAP/SMTP) |
+| Webhook        | `webhook`  | LcWebhookChannel |
+| cmacs          | `cmacs`    | LcCmacsChannel (in-process) |
+| Agent bridge   | `bridge`   | LcBridgeChannel — see resolution rules below |
+
+**Resolution order** for a given (channel-id, hook-point):
+
+1. Exact match on the channel id (e.g. `bridge:cmacs-zach:1`).
+2. The substring before the first `:` in the id (so a `bridge:` key
+   matches every per-connection bridge id like
+   `bridge:cmacs-zach:1`).
+3. Fall back to the global hook commands at the top of the
+   `hooks:` block.
+
+**Replace semantics** — per-channel commands fully *replace* the
+global commands for that (channel, point) combination; there is no
+auto-merge.  If you want both, copy the global commands into the
+channel block explicitly.  This keeps behaviour predictable: looking
+at a per-channel block tells you exactly what will run.
+
 ## Hook Points
 
 | Hook Point      | When it fires                                        | stdout behavior                       |

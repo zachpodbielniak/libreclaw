@@ -138,13 +138,114 @@ lc_hooks_set_commands(
  * @hooks: an #LcHooks
  * @point: the hook point to check
  *
- * Checks whether any commands are registered for @point.
+ * Checks whether any commands are registered for @point at the
+ * global scope.  Does NOT consider per-channel-scoped commands;
+ * use lc_hooks_has_commands_for_channel() for that.
  *
- * Returns: %TRUE if at least one command is set
+ * Returns: %TRUE if at least one global command is set
  */
 gboolean
 lc_hooks_has_commands(
     const LcHooks *hooks,
+    LcHookPoint    point
+);
+
+/* -------------------------------------------------------------- */
+/* Per-channel hook configuration                                  */
+/* -------------------------------------------------------------- */
+
+/**
+ * lc_hooks_set_channel_commands:
+ * @hooks: an #LcHooks
+ * @channel_id: the channel id (e.g. "matrix", "local", "email",
+ *   "cmacs", "webhook", or "bridge" — the bridge entry matches any
+ *   per-connection bridge id starting with "bridge:")
+ * @point: the hook point to configure
+ * @commands: (nullable): a %NULL-terminated array of shell commands,
+ *   or %NULL to clear the channel-specific override for @point
+ *
+ * Registers commands that fire only when the message originates on
+ * channel @channel_id.  Channel-specific commands fully replace the
+ * global commands for that (channel, point) combination — there's
+ * no auto-merge.  To run both globals and channel-specific, copy the
+ * global commands into the channel block explicitly.
+ *
+ * Channel id resolution (used by lc_hooks_resolve_commands()):
+ * 1. exact match on @channel_id, then
+ * 2. the substring up to the first @:@ (so a key of "bridge" matches
+ *    any per-connection id like "bridge:cmacs-zach:1"), then
+ * 3. fall back to the global commands array.
+ *
+ * Since: 0.21.0
+ */
+void
+lc_hooks_set_channel_commands(
+    LcHooks      *hooks,
+    const gchar  *channel_id,
+    LcHookPoint   point,
+    GStrv         commands
+);
+
+/**
+ * lc_hooks_get_channel_commands:
+ * @hooks: an #LcHooks
+ * @channel_id: the channel id (no fallback applied)
+ * @point: the hook point to query
+ *
+ * Returns the channel-specific commands for the exact channel_id +
+ * point combination, without falling back to the global commands.
+ * Use lc_hooks_resolve_commands() if you want the fallback chain.
+ *
+ * Since: 0.21.0
+ * Returns: (transfer none) (nullable): the channel-specific commands,
+ *   or %NULL if no override is set
+ */
+GStrv
+lc_hooks_get_channel_commands(
+    const LcHooks *hooks,
+    const gchar   *channel_id,
+    LcHookPoint    point
+);
+
+/**
+ * lc_hooks_resolve_commands:
+ * @hooks: an #LcHooks
+ * @channel_id: (nullable): the channel id to resolve against, or
+ *   %NULL to consult only the global commands
+ * @point: the hook point
+ *
+ * Returns the commands that should actually run for @point in the
+ * context of @channel_id.  Lookup order: exact channel id, then the
+ * channel-type prefix before the first @:@, then global.
+ *
+ * Since: 0.21.0
+ * Returns: (transfer none) (nullable): the resolved commands,
+ *   or %NULL if neither channel nor global has any
+ */
+GStrv
+lc_hooks_resolve_commands(
+    const LcHooks *hooks,
+    const gchar   *channel_id,
+    LcHookPoint    point
+);
+
+/**
+ * lc_hooks_has_commands_for_channel:
+ * @hooks: an #LcHooks
+ * @channel_id: (nullable): the channel id to consider, or %NULL
+ * @point: the hook point
+ *
+ * Channel-aware variant of lc_hooks_has_commands().  Returns %TRUE
+ * if either a per-channel override OR (in the absence of one) the
+ * global commands have at least one entry for @point.
+ *
+ * Since: 0.21.0
+ * Returns: %TRUE if any command will run
+ */
+gboolean
+lc_hooks_has_commands_for_channel(
+    const LcHooks *hooks,
+    const gchar   *channel_id,
     LcHookPoint    point
 );
 

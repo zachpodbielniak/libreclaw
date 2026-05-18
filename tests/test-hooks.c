@@ -9,6 +9,8 @@
 
 #include "libreclaw.h"
 
+#include <string.h>
+
 /* ========================================================================= */
 /* Tests                                                                     */
 /* ========================================================================= */
@@ -561,6 +563,257 @@ test_hooks_audio_no_commands(void)
 }
 
 /* ========================================================================= */
+/* Per-channel-scoped hooks (Since 0.21.0)                                   */
+/* ========================================================================= */
+
+/**
+ * test_hooks_channel_set_and_get:
+ *
+ * Setting per-channel commands stores them under the exact channel
+ * id and does NOT bleed into the global commands array.
+ */
+static void
+test_hooks_channel_set_and_get(void)
+{
+	g_autoptr(LcHooks) hooks = lc_hooks_new();
+	const gchar *cmds[] = { "echo matrix-only", NULL };
+	GStrv got;
+
+	lc_hooks_set_channel_commands(hooks, "matrix",
+	                               LC_HOOK_PRE_RECEIVE, (GStrv)cmds);
+
+	/* Channel-specific lookup returns what we set. */
+	got = lc_hooks_get_channel_commands(hooks, "matrix",
+	                                     LC_HOOK_PRE_RECEIVE);
+	g_assert_nonnull(got);
+	g_assert_cmpstr(got[0], ==, "echo matrix-only");
+	g_assert_null(got[1]);
+
+	/* Global commands are unchanged (still NULL). */
+	g_assert_null(lc_hooks_get_commands(hooks, LC_HOOK_PRE_RECEIVE));
+	g_assert_false(lc_hooks_has_commands(hooks, LC_HOOK_PRE_RECEIVE));
+
+	/* Other channels still have nothing. */
+	g_assert_null(lc_hooks_get_channel_commands(hooks, "local",
+	                                             LC_HOOK_PRE_RECEIVE));
+}
+
+/**
+ * test_hooks_channel_resolve_fallback:
+ *
+ * resolve() falls back to global when the channel has no override.
+ */
+static void
+test_hooks_channel_resolve_fallback(void)
+{
+	g_autoptr(LcHooks) hooks = lc_hooks_new();
+	const gchar *global_cmds[] = { "echo global", NULL };
+	GStrv got;
+
+	lc_hooks_set_commands(hooks, LC_HOOK_PRE_RECEIVE,
+	                       (GStrv)global_cmds);
+
+	got = lc_hooks_resolve_commands(hooks, "matrix",
+	                                 LC_HOOK_PRE_RECEIVE);
+	g_assert_nonnull(got);
+	g_assert_cmpstr(got[0], ==, "echo global");
+
+	/* NULL channel id also falls through to global. */
+	got = lc_hooks_resolve_commands(hooks, NULL, LC_HOOK_PRE_RECEIVE);
+	g_assert_nonnull(got);
+	g_assert_cmpstr(got[0], ==, "echo global");
+
+	/* Hook point with neither channel nor global commands => NULL. */
+	g_assert_null(lc_hooks_resolve_commands(hooks, "matrix",
+	                                         LC_HOOK_POST_PROMPT));
+}
+
+/**
+ * test_hooks_channel_resolve_override:
+ *
+ * Channel-specific commands fully replace the global ones for the
+ * matching (channel, point) combination.
+ */
+static void
+test_hooks_channel_resolve_override(void)
+{
+	g_autoptr(LcHooks) hooks = lc_hooks_new();
+	const gchar *global_cmds[]   = { "echo global",  NULL };
+	const gchar *matrix_cmds[]   = { "echo matrix",  NULL };
+	GStrv got;
+
+	lc_hooks_set_commands(hooks, LC_HOOK_PRE_RECEIVE,
+	                       (GStrv)global_cmds);
+	lc_hooks_set_channel_commands(hooks, "matrix",
+	                               LC_HOOK_PRE_RECEIVE,
+	                               (GStrv)matrix_cmds);
+
+	got = lc_hooks_resolve_commands(hooks, "matrix",
+	                                 LC_HOOK_PRE_RECEIVE);
+	g_assert_nonnull(got);
+	g_assert_cmpstr(got[0], ==, "echo matrix");
+
+	/* Other channels still get the global. */
+	got = lc_hooks_resolve_commands(hooks, "email",
+	                                 LC_HOOK_PRE_RECEIVE);
+	g_assert_cmpstr(got[0], ==, "echo global");
+}
+
+/**
+ * test_hooks_channel_resolve_bridge_prefix:
+ *
+ * A channel id with a ':' separator (the LcBridgeChannel pattern,
+ * e.g. "bridge:cmacs-zach:1") resolves to the substring before the
+ * first ':' when no exact-id override exists.  This lets operators
+ * configure hooks for the bridge "type" without enumerating every
+ * per-connection id.
+ */
+static void
+test_hooks_channel_resolve_bridge_prefix(void)
+{
+	g_autoptr(LcHooks) hooks = lc_hooks_new();
+	const gchar *bridge_cmds[] = { "echo bridge", NULL };
+	GStrv got;
+
+	lc_hooks_set_channel_commands(hooks, "bridge",
+	                               LC_HOOK_SESSION_START,
+	                               (GStrv)bridge_cmds);
+
+	got = lc_hooks_resolve_commands(hooks, "bridge:cmacs-zach:1",
+	                                 LC_HOOK_SESSION_START);
+	g_assert_nonnull(got);
+	g_assert_cmpstr(got[0], ==, "echo bridge");
+
+	/* Exact match still wins when both are present. */
+	{
+		const gchar *exact_cmds[] = { "echo exact", NULL };
+		lc_hooks_set_channel_commands(hooks, "bridge:cmacs-zach:1",
+		                               LC_HOOK_SESSION_START,
+		                               (GStrv)exact_cmds);
+		got = lc_hooks_resolve_commands(hooks, "bridge:cmacs-zach:1",
+		                                 LC_HOOK_SESSION_START);
+		g_assert_cmpstr(got[0], ==, "echo exact");
+
+		/* Sibling per-instance id still resolves via the type. */
+		got = lc_hooks_resolve_commands(hooks, "bridge:other:9",
+		                                 LC_HOOK_SESSION_START);
+		g_assert_cmpstr(got[0], ==, "echo bridge");
+	}
+}
+
+/**
+ * test_hooks_channel_has_commands_for_channel:
+ *
+ * The new channel-aware has_commands reports TRUE when either a
+ * channel-specific override OR the global commands have entries.
+ */
+static void
+test_hooks_channel_has_commands_for_channel(void)
+{
+	g_autoptr(LcHooks) hooks = lc_hooks_new();
+	const gchar *cmds[] = { "echo x", NULL };
+
+	g_assert_false(lc_hooks_has_commands_for_channel(hooks, "matrix",
+	                                                   LC_HOOK_PRE_RECEIVE));
+
+	/* Only channel-specific => TRUE for that channel, FALSE for others. */
+	lc_hooks_set_channel_commands(hooks, "matrix",
+	                               LC_HOOK_PRE_RECEIVE, (GStrv)cmds);
+	g_assert_true(lc_hooks_has_commands_for_channel(hooks, "matrix",
+	                                                  LC_HOOK_PRE_RECEIVE));
+	g_assert_false(lc_hooks_has_commands_for_channel(hooks, "email",
+	                                                   LC_HOOK_PRE_RECEIVE));
+
+	/* Add a global => other channel now reports TRUE via fallback. */
+	lc_hooks_set_commands(hooks, LC_HOOK_PRE_RECEIVE, (GStrv)cmds);
+	g_assert_true(lc_hooks_has_commands_for_channel(hooks, "email",
+	                                                  LC_HOOK_PRE_RECEIVE));
+
+	/* Original single-arg variant only inspects global. */
+	g_assert_true(lc_hooks_has_commands(hooks, LC_HOOK_PRE_RECEIVE));
+	g_assert_false(lc_hooks_has_commands(hooks, LC_HOOK_POST_PROMPT));
+}
+
+/**
+ * test_hooks_channel_copy:
+ *
+ * lc_hooks_copy() deep-copies the per-channel block table, and
+ * mutating the copy doesn't affect the original.
+ */
+static void
+test_hooks_channel_copy(void)
+{
+	g_autoptr(LcHooks) orig = lc_hooks_new();
+	g_autoptr(LcHooks) copy = NULL;
+	const gchar *m_cmds[] = { "echo matrix", NULL };
+	const gchar *e_cmds[] = { "echo email",  NULL };
+	GStrv got;
+
+	lc_hooks_set_channel_commands(orig, "matrix",
+	                               LC_HOOK_PRE_RECEIVE, (GStrv)m_cmds);
+	lc_hooks_set_channel_commands(orig, "email",
+	                               LC_HOOK_POST_PROMPT, (GStrv)e_cmds);
+
+	copy = lc_hooks_copy(orig);
+	g_assert_nonnull(copy);
+
+	got = lc_hooks_get_channel_commands(copy, "matrix",
+	                                     LC_HOOK_PRE_RECEIVE);
+	g_assert_cmpstr(got[0], ==, "echo matrix");
+	got = lc_hooks_get_channel_commands(copy, "email",
+	                                     LC_HOOK_POST_PROMPT);
+	g_assert_cmpstr(got[0], ==, "echo email");
+
+	/* Mutate the copy: the original must not see it. */
+	{
+		const gchar *new_cmds[] = { "echo NEW", NULL };
+		lc_hooks_set_channel_commands(copy, "matrix",
+		                               LC_HOOK_PRE_RECEIVE,
+		                               (GStrv)new_cmds);
+		got = lc_hooks_get_channel_commands(orig, "matrix",
+		                                     LC_HOOK_PRE_RECEIVE);
+		g_assert_cmpstr(got[0], ==, "echo matrix");
+	}
+}
+
+/**
+ * test_hooks_channel_run_fires_specific:
+ *
+ * lc_hooks_run() with a channel id picks the channel-specific
+ * commands when present and the global when not, returning the
+ * concatenated stdout of whichever ran.
+ */
+static void
+test_hooks_channel_run_fires_specific(void)
+{
+	g_autoptr(LcHooks) hooks = lc_hooks_new();
+	const gchar *global_cmds[] = { "echo from-global", NULL };
+	const gchar *matrix_cmds[] = { "echo from-matrix", NULL };
+	g_autofree gchar *out_matrix = NULL;
+	g_autofree gchar *out_other  = NULL;
+
+	lc_hooks_set_commands(hooks, LC_HOOK_PRE_RECEIVE,
+	                       (GStrv)global_cmds);
+	lc_hooks_set_channel_commands(hooks, "matrix",
+	                               LC_HOOK_PRE_RECEIVE,
+	                               (GStrv)matrix_cmds);
+
+	out_matrix = lc_hooks_run(hooks, LC_HOOK_PRE_RECEIVE,
+	                           "matrix", "room1", "alice", NULL,
+	                           "hi", NULL, NULL, NULL, NULL);
+	g_assert_nonnull(out_matrix);
+	g_assert_true(strstr(out_matrix, "from-matrix") != NULL);
+	g_assert_true(strstr(out_matrix, "from-global") == NULL);
+
+	out_other = lc_hooks_run(hooks, LC_HOOK_PRE_RECEIVE,
+	                          "email", "room2", "bob", NULL,
+	                          "hi", NULL, NULL, NULL, NULL);
+	g_assert_nonnull(out_other);
+	g_assert_true(strstr(out_other, "from-global") != NULL);
+	g_assert_true(strstr(out_other, "from-matrix") == NULL);
+}
+
+/* ========================================================================= */
 /* main                                                                      */
 /* ========================================================================= */
 
@@ -596,6 +849,22 @@ main(int argc, char *argv[])
 	                test_hooks_audio_no_commands);
 	g_test_add_func("/hooks/run-inherited-env-filtered",
 	                test_hooks_run_inherited_env_filtered);
+
+	/* Per-channel-scoped hooks (Since 0.21.0) */
+	g_test_add_func("/hooks/channel/set-and-get",
+	                test_hooks_channel_set_and_get);
+	g_test_add_func("/hooks/channel/resolve-fallback-to-global",
+	                test_hooks_channel_resolve_fallback);
+	g_test_add_func("/hooks/channel/resolve-channel-overrides-global",
+	                test_hooks_channel_resolve_override);
+	g_test_add_func("/hooks/channel/resolve-bridge-prefix-match",
+	                test_hooks_channel_resolve_bridge_prefix);
+	g_test_add_func("/hooks/channel/has-commands-for-channel",
+	                test_hooks_channel_has_commands_for_channel);
+	g_test_add_func("/hooks/channel/copy-preserves-channel-blocks",
+	                test_hooks_channel_copy);
+	g_test_add_func("/hooks/channel/run-fires-channel-specific",
+	                test_hooks_channel_run_fires_specific);
 
 	return g_test_run();
 }

@@ -483,6 +483,67 @@ session:
 #   # pre_receive: []
 #   # post_receive: []
 #   # post_prompt: []
+#
+#   # ─── Per-channel hooks (Since 0.21.0) ───
+#   #
+#   # Optional `channels:` subsection lets you register hook
+#   # overrides scoped to a specific channel type.  Lookup order
+#   # for each (channel-id, hook-point) is:
+#   #   1. exact match on the channel id
+#   #   2. substring before the first ':' (so a key of "bridge"
+#   #      matches any per-connection id like "bridge:cmacs-zach:1"
+#   #      that LcBridgeChannel produces)
+#   #   3. fall back to the global hook above
+#   #
+#   # Channel-specific commands REPLACE the global commands for that
+#   # (channel, point) combination.  If you want both to run, copy
+#   # the global commands into the channel block explicitly.
+#   #
+#   # Built-in channel ids:
+#   #   matrix    - LcMatrixChannel (libsoup3 sync)
+#   #   local     - LcLocalChannel (CLI stdin/stdout)
+#   #   email     - LcEmailChannel (libetpan IMAP/SMTP)
+#   #   webhook   - LcWebhookChannel (HTTP POST listener)
+#   #   cmacs     - LcCmacsChannel (in-process Emacs integration)
+#   #   bridge    - LcBridgeChannel (remote tool-host bridges;
+#   #               matches all per-connection ids starting "bridge:")
+#   #
+#   # channels:
+#   #   matrix:
+#   #     pre_receive:
+#   #       - "echo 'Matrix message:' $LC_HOOK_SENDER"
+#   #     post_prompt:
+#   #       - "/usr/local/bin/matrix-notify.sh"
+#   #
+#   #   email:
+#   #     # Email messages need DKIM-header stripping before the AI
+#   #     # sees them.  This REPLACES any global pre_receive.
+#   #     pre_receive:
+#   #       - "/usr/local/bin/strip-email-headers.sh"
+#   #
+#   #   local:
+#   #     # Local CLI gets a friendly shell prompt prefix.
+#   #     pre_prompt:
+#   #       - "echo '(local CLI session)'"
+#   #
+#   #   webhook:
+#   #     # Tighter audit trail for inbound webhook payloads.
+#   #     pre_receive:
+#   #       - "logger -t libreclaw-webhook \"$LC_HOOK_BODY\""
+#   #
+#   #   cmacs:
+#   #     # Tag in-process cmacs events distinctly.
+#   #     session_start:
+#   #       - "echo '[cmacs session opened]'"
+#   #
+#   #   bridge:
+#   #     # Matches every remote bridge connection (bridge:*:*).
+#   #     # Pin to a specific connection by using the exact id as
+#   #     # the key, e.g. "bridge:cmacs-zach:1:".
+#   #     session_start:
+#   #       - "echo 'remote tool host connected'"
+#   #     post_prompt:
+#   #       - "/usr/local/bin/bridge-reply-audit.sh"
 
 # ──────────────────────────────────────────────────────────
 # Attachments (inbound media download)

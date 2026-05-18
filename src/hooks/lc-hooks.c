@@ -18,11 +18,21 @@
  * _LcHooks:
  *
  * Private structure holding per-hook-point command arrays.
- * Each field is a %NULL-terminated string array (GStrv) or %NULL.
+ *
+ * @commands: global per-hook-point command arrays.  Each field is
+ *   a %NULL-terminated string array (GStrv) or %NULL.
+ * @channel_commands: optional per-channel overrides keyed by
+ *   channel id.  Each value is a heap-allocated GStrv array of
+ *   length %LC_HOOK_POINT_COUNT.  Lazily created.
  */
 struct _LcHooks {
-	GStrv commands[LC_HOOK_POINT_COUNT];
+	GStrv       commands[LC_HOOK_POINT_COUNT];
+	GHashTable *channel_commands;  /* gchar* (owned) -> GStrv[LC_HOOK_POINT_COUNT] (owned) */
 };
+
+/* Forward decls for the per-channel hashtable value layout. */
+static GStrv *channel_block_new (void);
+static void   channel_block_free(gpointer data);
 
 G_DEFINE_BOXED_TYPE(LcHooks, lc_hooks,
                     lc_hooks_copy,
@@ -95,8 +105,89 @@ lc_hooks_new(void)
 	hooks = g_slice_new0(LcHooks);
 	for (i = 0; i < LC_HOOK_POINT_COUNT; i++)
 		hooks->commands[i] = NULL;
+	hooks->channel_commands = NULL;  /* lazily allocated */
 
 	return hooks;
+}
+
+/* ------------------------------------------------------------------ */
+/* Per-channel storage helpers                                         */
+/* ------------------------------------------------------------------ */
+
+/* A "channel block" is a heap-allocated array of GStrv, one slot per
+ * hook point.  Wrapped in helpers so the hashtable's value_destroy
+ * function can free both the array and its strings without the
+ * caller worrying about layout. */
+static GStrv *
+channel_block_new(void)
+{
+	GStrv *block;
+	gint   i;
+
+	block = g_new0(GStrv, LC_HOOK_POINT_COUNT);
+	for (i = 0; i < LC_HOOK_POINT_COUNT; i++)
+		block[i] = NULL;
+	return block;
+}
+
+static void
+channel_block_free(gpointer data)
+{
+	GStrv *block = data;
+	gint   i;
+
+	if (block == NULL)
+		return;
+	for (i = 0; i < LC_HOOK_POINT_COUNT; i++)
+		g_strfreev(block[i]);
+	g_free(block);
+}
+
+/* Return the channel block for @channel_id, lazily creating both the
+ * hashtable and the block if @create is TRUE and they're missing. */
+static GStrv *
+get_channel_block(LcHooks *hooks, const gchar *channel_id, gboolean create)
+{
+	GStrv *block;
+
+	if (channel_id == NULL || channel_id[0] == '\0')
+		return NULL;
+
+	if (hooks->channel_commands == NULL)
+	{
+		if (!create)
+			return NULL;
+		hooks->channel_commands = g_hash_table_new_full(
+		    g_str_hash, g_str_equal,
+		    g_free,
+		    channel_block_free);
+	}
+
+	block = g_hash_table_lookup(hooks->channel_commands, channel_id);
+	if (block == NULL && create)
+	{
+		block = channel_block_new();
+		g_hash_table_insert(hooks->channel_commands,
+		                    g_strdup(channel_id), block);
+	}
+	return block;
+}
+
+/* Derive the channel TYPE from a per-instance id like "bridge:foo:1"
+ * by returning the substring up to the first ':'.  Returns NULL if
+ * there's no ':' (single-segment ids like "matrix" are looked up
+ * directly).  Caller must g_free() the returned string. */
+static gchar *
+channel_type_from_id(const gchar *channel_id)
+{
+	const gchar *colon;
+
+	if (channel_id == NULL)
+		return NULL;
+	colon = strchr(channel_id, ':');
+	if (colon == NULL)
+		return NULL;
+	return g_strndup(channel_id, (gsize)(colon - channel_id));
 }
 
 /**
@@ -118,6 +209,32 @@ lc_hooks_copy(const LcHooks *hooks)
 	copy = g_slice_new0(LcHooks);
 	for (i = 0; i < LC_HOOK_POINT_COUNT; i++)
 		copy->commands[i] = g_strdupv(hooks->commands[i]);
+	copy->channel_commands = NULL;
+
+	if (hooks->channel_commands != NULL)
+	{
+		GHashTableIter it;
+		gpointer       key, value;
+
+		copy->channel_commands = g_hash_table_new_full(
+		    g_str_hash, g_str_equal,
+		    g_free,
+		    channel_block_free);
+
+		g_hash_table_iter_init(&it, hooks->channel_commands);
+		while (g_hash_table_iter_next(&it, &key, &value))
+		{
+			GStrv *src_block = value;
+			GStrv *dst_block = channel_block_new();
+			gint   j;
+
+			for (j = 0; j < LC_HOOK_POINT_COUNT; j++)
+				dst_block[j] = g_strdupv(src_block[j]);
+
+			g_hash_table_insert(copy->channel_commands,
+			                    g_strdup(key), dst_block);
+		}
+	}
 
 	return copy;
 }
@@ -138,6 +255,8 @@ lc_hooks_free(LcHooks *hooks)
 
 	for (i = 0; i < LC_HOOK_POINT_COUNT; i++)
 		g_strfreev(hooks->commands[i]);
+
+	g_clear_pointer(&hooks->channel_commands, g_hash_table_unref);
 
 	g_slice_free(LcHooks, hooks);
 }
@@ -207,6 +326,103 @@ lc_hooks_has_commands(
 	       hooks->commands[point][0] != NULL;
 }
 
+/* ------------------------------------------------------------------ */
+/* Per-channel public API                                              */
+/* ------------------------------------------------------------------ */
+
+void
+lc_hooks_set_channel_commands(
+    LcHooks      *hooks,
+    const gchar  *channel_id,
+    LcHookPoint   point,
+    GStrv         commands
+){
+	GStrv *block;
+
+	g_return_if_fail(hooks != NULL);
+	g_return_if_fail(channel_id != NULL && channel_id[0] != '\0');
+	g_return_if_fail(hook_point_valid(point));
+
+	block = get_channel_block(hooks, channel_id, TRUE);
+	if (block == NULL)
+		return;
+
+	g_strfreev(block[point]);
+	block[point] = g_strdupv(commands);
+}
+
+GStrv
+lc_hooks_get_channel_commands(
+    const LcHooks *hooks,
+    const gchar   *channel_id,
+    LcHookPoint    point
+){
+	GStrv *block;
+
+	g_return_val_if_fail(hooks != NULL, NULL);
+	g_return_val_if_fail(hook_point_valid(point), NULL);
+
+	if (channel_id == NULL || hooks->channel_commands == NULL)
+		return NULL;
+
+	block = g_hash_table_lookup(hooks->channel_commands, channel_id);
+	if (block == NULL)
+		return NULL;
+
+	return block[point];
+}
+
+GStrv
+lc_hooks_resolve_commands(
+    const LcHooks *hooks,
+    const gchar   *channel_id,
+    LcHookPoint    point
+){
+	GStrv  cmds;
+	gchar *type;
+
+	g_return_val_if_fail(hooks != NULL, NULL);
+	g_return_val_if_fail(hook_point_valid(point), NULL);
+
+	if (channel_id != NULL && hooks->channel_commands != NULL)
+	{
+		/* 1. Exact channel id match. */
+		cmds = lc_hooks_get_channel_commands(hooks, channel_id, point);
+		if (cmds != NULL && cmds[0] != NULL)
+			return cmds;
+
+		/* 2. Channel-TYPE match — substring before first ':'.
+		 *    Matches bridge:foo:1 → "bridge", etc. */
+		type = channel_type_from_id(channel_id);
+		if (type != NULL)
+		{
+			cmds = lc_hooks_get_channel_commands(hooks, type, point);
+			g_free(type);
+			if (cmds != NULL && cmds[0] != NULL)
+				return cmds;
+		}
+	}
+
+	/* 3. Fall back to global. */
+	if (hooks->commands[point] != NULL &&
+	    hooks->commands[point][0] != NULL)
+		return hooks->commands[point];
+
+	return NULL;
+}
+
+gboolean
+lc_hooks_has_commands_for_channel(
+    const LcHooks *hooks,
+    const gchar   *channel_id,
+    LcHookPoint    point
+){
+	g_return_val_if_fail(hooks != NULL, FALSE);
+	g_return_val_if_fail(hook_point_valid(point), FALSE);
+
+	return lc_hooks_resolve_commands(hooks, channel_id, point) != NULL;
+}
+
 /**
  * lc_hooks_run:
  * @hooks: an #LcHooks
@@ -251,10 +467,11 @@ lc_hooks_run(
 	g_return_val_if_fail(hooks != NULL, NULL);
 	g_return_val_if_fail(hook_point_valid(point), NULL);
 
-	if (!lc_hooks_has_commands(hooks, point))
+	/* Channel-aware lookup with fallback to global commands.  See
+	 * lc_hooks_resolve_commands() for the precedence rules. */
+	cmds = lc_hooks_resolve_commands(hooks, channel_id, point);
+	if (cmds == NULL)
 		return NULL;
-
-	cmds = hooks->commands[point];
 
 	/*
 	 * Build the environment array. Start from the current process
@@ -498,13 +715,13 @@ lc_hooks_run_with_result(
 	result = g_slice_new0(LcHookResult);
 	result->success = TRUE;
 
-	if (hooks == NULL || !hook_point_valid(point) ||
-	    !lc_hooks_has_commands(hooks, point))
-	{
+	if (hooks == NULL || !hook_point_valid(point))
 		return result;
-	}
 
-	cmds = hooks->commands[point];
+	/* Channel-aware resolution (exact id → type prefix → global). */
+	cmds = lc_hooks_resolve_commands(hooks, channel_id, point);
+	if (cmds == NULL)
+		return result;
 
 	/* Build environment (same logic as lc_hooks_run) */
 	{

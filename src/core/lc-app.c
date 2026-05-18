@@ -4104,9 +4104,14 @@ on_message_received(
                              NULL, msg_detail);
     }
 
-    /* ---- 0. Run pre_receive hooks (async — off main thread) ---- */
+    /* ---- 0. Run pre_receive hooks (async — off main thread) ----
+     * Channel-aware: if hooks.channels.<id> overrides pre_receive,
+     * use those; otherwise fall back to the global pre_receive. */
     hooks = lc_config_get_hooks(self->config);
-    if (hooks != NULL && lc_hooks_has_commands(hooks, LC_HOOK_PRE_RECEIVE)) {
+    if (hooks != NULL &&
+        lc_hooks_has_commands_for_channel(hooks,
+            lc_inbound_message_get_channel_id(msg),
+            LC_HOOK_PRE_RECEIVE)) {
         PreRecvCtx *ctx;
 
         ctx = g_slice_new0(PreRecvCtx);
@@ -4221,9 +4226,11 @@ stt_transcribe_thread(
     }
     audio_bytes = g_bytes_new_take(contents, len);
 
-    /* 2. Pre-STT hooks */
+    /* 2. Pre-STT hooks (channel-aware) */
     if (d->hooks != NULL
-        && lc_hooks_has_commands(d->hooks, LC_HOOK_PRE_STT))
+        && lc_hooks_has_commands_for_channel(d->hooks,
+                                              d->channel_id,
+                                              LC_HOOK_PRE_STT))
     {
         lc_hooks_run(
             d->hooks, LC_HOOK_PRE_STT,
@@ -4256,10 +4263,12 @@ stt_transcribe_thread(
 
     g_bytes_unref(audio_bytes);
 
-    /* 4. Post-STT hooks (may replace transcript) */
+    /* 4. Post-STT hooks (may replace transcript; channel-aware) */
     if (transcript != NULL
         && d->hooks != NULL
-        && lc_hooks_has_commands(d->hooks, LC_HOOK_POST_STT))
+        && lc_hooks_has_commands_for_channel(d->hooks,
+                                              d->channel_id,
+                                              LC_HOOK_POST_STT))
     {
         gchar *hook_out;
 
@@ -6586,7 +6595,9 @@ process_msg_after_hooks(
 
         hooks = lc_config_get_hooks(self->config);
         if (hooks != NULL &&
-            lc_hooks_has_commands(hooks, LC_HOOK_POST_RECEIVE))
+            lc_hooks_has_commands_for_channel(hooks,
+                lc_inbound_message_get_channel_id(filtered_msg),
+                LC_HOOK_POST_RECEIVE))
         {
             g_autofree gchar *output = NULL;
 
@@ -7200,7 +7211,9 @@ on_process_message_finish(
                 tts_text = lc_outbound_message_get_body(outbound);
 
                 if (hooks != NULL
-                    && lc_hooks_has_commands(hooks, LC_HOOK_PRE_TTS))
+                    && lc_hooks_has_commands_for_channel(hooks,
+                                                          data->channel_id,
+                                                          LC_HOOK_PRE_TTS))
                 {
                     hook_text = lc_hooks_run(
                         hooks, LC_HOOK_PRE_TTS,
@@ -7275,9 +7288,10 @@ on_process_message_finish(
                     lc_outbound_message_add_attachment(outbound,
                                                        tts_att);
 
-                    /* Post-TTS shell hooks */
+                    /* Post-TTS shell hooks (channel-aware) */
                     if (hooks != NULL
-                        && lc_hooks_has_commands(hooks,
+                        && lc_hooks_has_commands_for_channel(hooks,
+                                                data->channel_id,
                                                 LC_HOOK_POST_TTS))
                     {
                         lc_hooks_run(
