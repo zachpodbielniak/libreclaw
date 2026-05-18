@@ -107,6 +107,7 @@
 
 #include "bridge/lc-bridge-proto.h"
 #include "bridge/lc-bridge-mcp-endpoint.h"
+#include "bridge/lc-bridge-tool-info.h"
 #include "bridge/lc-bridge.h"
 #include "bridge/lc-bridge-tool-registry.h"
 #include "bridge/lc-bridge-channel.h"

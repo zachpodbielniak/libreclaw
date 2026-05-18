@@ -21,6 +21,13 @@
 
 G_BEGIN_DECLS
 
+/* Forward decl — LcBridgeToolRegistry's full definition lives in
+ * bridge/lc-bridge-tool-registry.h, which appears AFTER this header
+ * in the umbrella include order (because the bridge subsystem
+ * attaches to LcApiServer, not the other way around).  Forward-
+ * declaring keeps the include order undisturbed. */
+typedef struct _LcBridgeToolRegistry LcBridgeToolRegistry;
+
 #define LC_TYPE_API_SERVER (lc_api_server_get_type())
 G_DECLARE_FINAL_TYPE(LcApiServer, lc_api_server, LC, API_SERVER, GObject)
 
@@ -123,6 +130,30 @@ lc_api_server_set_aliases(LcApiServer *self,
  */
 guint
 lc_api_server_get_port(LcApiServer *self);
+
+/**
+ * lc_api_server_set_bridge_registry:
+ * @self: an #LcApiServer
+ * @registry: (nullable) (transfer none): the bridge tool registry
+ *
+ * Attaches the bridge tool registry that backs the
+ * `GET /api/v1/bridge/tools` and `POST /api/v1/bridge/tools/call`
+ * REST endpoints.  Pass %NULL to detach (the endpoints will then
+ * return 503 Service Unavailable).
+ *
+ * Call this before lc_api_server_start() or any time after — the
+ * server takes a reference (boxed type) so the registry's lifetime
+ * is independent of any caller-held copy.
+ *
+ * The matching key scope is `bridge.read` for the list endpoint
+ * and `bridge.invoke` for the call endpoint.  Keys with `"*"` work
+ * for both.
+ *
+ * Since: 0.21.0
+ */
+void
+lc_api_server_set_bridge_registry(LcApiServer          *self,
+                                  LcBridgeToolRegistry *registry);
 
 /**
  * lc_api_server_broadcast_event:

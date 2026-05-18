@@ -245,6 +245,37 @@ lc_bridge_server_stop (LcBridgeServer *self)
         soup_server_disconnect (self->server);
 }
 
+/**
+ * lc_bridge_server_get_port:
+ * @self: an #LcBridgeServer
+ *
+ * Returns the TCP port the underlying SoupServer is listening on, or
+ * 0 if not started.  Useful when started with port 0 (ephemeral) so
+ * the caller can advertise the actual bound port.
+ *
+ * Returns: bound port, or 0 if not listening
+ */
+guint
+lc_bridge_server_get_port (LcBridgeServer *self)
+{
+    GSList *uris;
+    guint   port = 0;
+
+    g_return_val_if_fail (LC_IS_BRIDGE_SERVER (self), 0);
+    if (self->server == NULL)
+        return 0;
+    uris = soup_server_get_uris (self->server);
+    if (uris != NULL)
+    {
+        GUri *uri = uris->data;
+        gint  raw = g_uri_get_port (uri);
+        if (raw > 0)
+            port = (guint) raw;
+        g_slist_free_full (uris, (GDestroyNotify) g_uri_unref);
+    }
+    return port;
+}
+
 gboolean
 lc_bridge_server_load_credentials (LcBridgeServer *self,
                                    const gchar    *path,

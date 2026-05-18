@@ -479,6 +479,12 @@ lc_bridge_client_add_mcp_endpoint (LcBridgeClient *self,
     mcp_mux_transport_set_send_callback (rec->transport,
                                           mux_send_cb, rec, NULL);
     mcp_server_set_transport (rec->server, MCP_TRANSPORT (rec->transport));
+    /* Required: McpServer connects its transport signal handlers
+     * inside start_async.  Without this call tools/list and
+     * tools/call frames arrive on the mux transport, fire the
+     * message-received signal, and are silently dropped because
+     * nobody is listening yet. */
+    mcp_server_start_async (rec->server, NULL, NULL, NULL);
 
     g_hash_table_insert (self->endpoints, g_strdup (endpoint_id), rec);
 

@@ -2993,6 +2993,15 @@ lc_app_run(LcApp *self)
         self->bridge_server   = lc_bridge_server_new(
             self->channel_manager, self->bridge_registry);
 
+        /* If the REST API server is also running, hand the registry
+         * to it so GET /api/v1/bridge/tools and POST .../tools/call
+         * have something to dispatch against (the bridge-mcp shim
+         * uses these). */
+        if (self->api_server != NULL) {
+            lc_api_server_set_bridge_registry(self->api_server,
+                                              self->bridge_registry);
+        }
+
         /* Path is configurable; default in the public API matches
          * lc_config's default ("/api/v1/bridge"). */
         lc_bridge_server_attach(self->bridge_server, NULL, path);

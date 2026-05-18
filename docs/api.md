@@ -80,6 +80,9 @@ grants access to everything.
 | `aliases.manage` | POST/PUT/DELETE alias CRUD |
 | `metrics` | GET Prometheus metrics |
 | `admin` | POST config reload |
+| `bridge.read` | GET bridge tool registry (`/api/v1/bridge/tools`) — `read` also accepted |
+| `bridge.invoke` | POST `/api/v1/bridge/tools/call` to invoke a bridge tool |
+| `bridge` | Authenticate a bridge WSS connection (see [bridge.md](bridge.md)) |
 | `*` | All of the above |
 
 ## Rate Limiting
@@ -442,6 +445,70 @@ Delete an alias.
 ```json
 {"status": "deleted"}
 ```
+
+### Bridge.read Scope (Since 0.21.0)
+
+#### `GET /api/v1/bridge/tools`
+
+Lists every tool exposed by every currently connected agent bridge.
+Tool names are namespaced as `<bridge-id>__<endpoint-id>__<tool>`
+to avoid collisions across bridges.
+
+```json
+{
+  "tools": [
+    {
+      "name": "bridge:cmacs-zach:1__cmacs__cmacs-eval",
+      "bridge_id": "bridge:cmacs-zach:1",
+      "endpoint_id": "cmacs",
+      "description": "Evaluate an Elisp form",
+      "input_schema": {"type": "object", "properties": {"form": {"type": "string"}}}
+    }
+  ]
+}
+```
+
+Accepts `bridge.read` or `read`.  The `read` fallback keeps existing
+read-only keys working without an upgrade.
+
+### Bridge.invoke Scope (Since 0.21.0)
+
+#### `POST /api/v1/bridge/tools/call`
+
+Invoke a tool returned by the listing endpoint.  The response is the
+raw JSON-RPC envelope returned by the remote MCP server — the
+libreclaw-bridge-mcp shim is what unwraps `result.content[]` into
+MCP text blocks for stdio clients.
+
+Request:
+
+```json
+{
+  "name": "bridge:cmacs-zach:1__cmacs__cmacs-eval",
+  "arguments": {"form": "(+ 1 2)"}
+}
+```
+
+Response:
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": "api-12345",
+  "result": {
+    "content": [{"type": "text", "text": "3"}]
+  }
+}
+```
+
+A JSON-RPC error returned by the remote tool comes back as the
+`error` member of the envelope; transport-level failures (unknown
+bridge, bridge disconnected, body unparseable) come back as a normal
+HTTP error response with `{"error": "..."}`.
+
+See [bridge.md](bridge.md) for the full bridge subsystem doc and the
+`libreclaw-bridge-mcp` shim that wraps these endpoints into a stdio
+MCP server suitable for Claude Code's `.mcp.json`.
 
 ### Metrics Scope
 

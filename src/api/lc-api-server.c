@@ -141,6 +141,10 @@ struct _LcApiServer {
     LcCronScheduler  *cron_scheduler;
     LcAuditLog       *audit_log;
     LcConfig         *config;
+    /* Bridge tool registry, nullable; set by lc_api_server_set_bridge_registry
+     * before start() so the bridge-tools REST endpoints have something
+     * to dispatch against.  Owned (refcounted via boxed type). */
+    LcBridgeToolRegistry *bridge_registry;
 
     GPtrArray        *api_keys;        /* element-type LcApiKey */
     GHashTable       *aliases;         /* name -> LcApiAlias* (owned copies) */
@@ -660,6 +664,286 @@ handle_ready(SoupServer        *server,
     g_object_unref(b);
 
     send_json_response(msg, ready ? 200 : 503, json_str);
+}
+
+/* ------------------------------------------------------------------ */
+/* Endpoint handlers: bridge tools (Since 0.21.0)                      */
+/*                                                                     */
+/* These wrap the bridge tool registry as a REST surface so that an    */
+/* out-of-process MCP shim (clients/bridge-mcp) can fetch the live     */
+/* tool inventory and dispatch tool calls without needing direct       */
+/* access to the in-process LcBridgeToolRegistry.                       */
+/*                                                                     */
+/* Both endpoints are async on the bridge side (tools/list and         */
+/* tools/call round-trip over a WebSocket).  We pause the libsoup3     */
+/* message, do the async work, then unpause + send response.           */
+/* ------------------------------------------------------------------ */
+
+typedef struct
+{
+    LcApiServer       *server;       /* borrowed (lives longer than msg) */
+    SoupServerMessage *msg;          /* ref'd: see _new below */
+} BridgeReqCtx;
+
+static BridgeReqCtx *
+bridge_req_ctx_new(LcApiServer *server, SoupServerMessage *msg)
+{
+    BridgeReqCtx *ctx = g_new0(BridgeReqCtx, 1);
+    ctx->server = server;
+    ctx->msg    = g_object_ref(msg);
+    return ctx;
+}
+
+static void
+bridge_req_ctx_free(gpointer data)
+{
+    BridgeReqCtx *ctx = data;
+    if (ctx == NULL) return;
+    g_clear_object(&ctx->msg);
+    g_free(ctx);
+}
+
+static void
+on_bridge_tools_list_done(GObject      *source,
+                          GAsyncResult *result,
+                          gpointer      user_data)
+{
+    BridgeReqCtx *ctx   = user_data;
+    g_autoptr(GError) error = NULL;
+    g_autoptr(JsonBuilder) b = json_builder_new();
+    g_autofree gchar *json_str = NULL;
+    GList *tools;
+    GList *it;
+
+    /* The registry is a boxed type — GTask source-object was NULL.
+     * Retrieve the registry from our ctx (lives on ctx->server). */
+    (void) source;
+    tools = lc_bridge_tool_registry_list_tools_live_finish(
+        ctx->server->bridge_registry, result, &error);
+    if (error != NULL)
+    {
+        send_json_error(ctx->msg, 500, error->message);
+        soup_server_message_unpause(ctx->msg);
+        bridge_req_ctx_free(ctx);
+        return;
+    }
+
+    json_builder_begin_object(b);
+    json_builder_set_member_name(b, "tools");
+    json_builder_begin_array(b);
+    for (it = tools; it != NULL; it = it->next)
+    {
+        LcBridgeToolInfo *info = it->data;
+        g_autofree gchar *qname =
+            lc_bridge_tool_info_get_qualified_name(info);
+        const gchar *desc =
+            lc_bridge_tool_info_get_description(info);
+        JsonObject *schema =
+            lc_bridge_tool_info_get_input_schema(info);
+
+        json_builder_begin_object(b);
+        json_builder_set_member_name(b, "name");
+        json_builder_add_string_value(b, qname);
+        json_builder_set_member_name(b, "bridge_id");
+        json_builder_add_string_value(b,
+            lc_bridge_tool_info_get_bridge_id(info));
+        json_builder_set_member_name(b, "endpoint_id");
+        json_builder_add_string_value(b,
+            lc_bridge_tool_info_get_endpoint_id(info));
+        json_builder_set_member_name(b, "tool_name");
+        json_builder_add_string_value(b,
+            lc_bridge_tool_info_get_tool_name(info));
+        if (desc != NULL)
+        {
+            json_builder_set_member_name(b, "description");
+            json_builder_add_string_value(b, desc);
+        }
+        if (schema != NULL)
+        {
+            JsonNode *sn = json_node_new(JSON_NODE_OBJECT);
+            json_node_set_object(sn, schema);
+            json_builder_set_member_name(b, "input_schema");
+            json_builder_add_value(b, sn);
+        }
+        json_builder_end_object(b);
+    }
+    json_builder_end_array(b);
+    json_builder_end_object(b);
+
+    {
+        JsonNode *root = json_builder_get_root(b);
+        json_str = json_node_to_string(root);
+        json_node_unref(root);
+    }
+    send_json_response(ctx->msg, 200, json_str);
+    soup_server_message_unpause(ctx->msg);
+
+    g_list_free_full(tools, (GDestroyNotify) lc_bridge_tool_info_free);
+    bridge_req_ctx_free(ctx);
+}
+
+static void
+handle_bridge_tools_list(LcApiServer *self, SoupServerMessage *msg)
+{
+    BridgeReqCtx *ctx;
+
+    if (self->bridge_registry == NULL)
+    {
+        send_json_error(msg, 503,
+                        "Bridge subsystem not enabled (no registry)");
+        return;
+    }
+
+    soup_server_message_pause(msg);
+    ctx = bridge_req_ctx_new(self, msg);
+    lc_bridge_tool_registry_list_tools_live_async(
+        self->bridge_registry, NULL, on_bridge_tools_list_done, ctx);
+}
+
+static void
+on_bridge_tools_call_done(GObject      *source,
+                          GAsyncResult *result,
+                          gpointer      user_data)
+{
+    BridgeReqCtx *ctx = user_data;
+    g_autoptr(GError) error = NULL;
+    g_autoptr(JsonNode) response = NULL;
+    g_autofree gchar *json_str = NULL;
+
+    response = lc_bridge_call_mcp_finish(LC_BRIDGE(source), result, &error);
+    if (error != NULL || response == NULL)
+    {
+        send_json_error(ctx->msg, 502,
+                        error ? error->message : "no response from bridge");
+        soup_server_message_unpause(ctx->msg);
+        bridge_req_ctx_free(ctx);
+        return;
+    }
+
+    json_str = json_node_to_string(response);
+    send_json_response(ctx->msg, 200, json_str);
+    soup_server_message_unpause(ctx->msg);
+    bridge_req_ctx_free(ctx);
+}
+
+static void
+handle_bridge_tools_call(LcApiServer *self, SoupServerMessage *msg)
+{
+    g_autoptr(JsonParser) parser = NULL;
+    JsonNode    *root;
+    JsonObject  *body;
+    const gchar *qualified;
+    JsonObject  *arguments_obj = NULL;
+    g_auto(GStrv) parts = NULL;
+    const gchar *bridge_id;
+    const gchar *endpoint_id;
+    const gchar *tool_name;
+    LcBridge    *bridge;
+    g_autoptr(JsonNode) request = NULL;
+    g_autoptr(JsonBuilder) b = NULL;
+    BridgeReqCtx *ctx;
+
+    if (self->bridge_registry == NULL)
+    {
+        send_json_error(msg, 503,
+                        "Bridge subsystem not enabled (no registry)");
+        return;
+    }
+
+    parser = parse_request_body(msg);
+    if (parser == NULL)
+    {
+        send_json_error(msg, 400, "Invalid or missing JSON body");
+        return;
+    }
+    root = json_parser_get_root(parser);
+    if (root == NULL || !JSON_NODE_HOLDS_OBJECT(root))
+    {
+        send_json_error(msg, 400, "Body must be a JSON object");
+        return;
+    }
+    body = json_node_get_object(root);
+    if (!json_object_has_member(body, "name"))
+    {
+        send_json_error(msg, 400, "Missing 'name' field");
+        return;
+    }
+    qualified = json_object_get_string_member(body, "name");
+    if (qualified == NULL || qualified[0] == '\0')
+    {
+        send_json_error(msg, 400, "'name' must be a non-empty string");
+        return;
+    }
+    if (json_object_has_member(body, "arguments"))
+    {
+        JsonNode *an = json_object_get_member(body, "arguments");
+        if (an != NULL && JSON_NODE_HOLDS_OBJECT(an))
+            arguments_obj = json_node_get_object(an);
+    }
+
+    /* Split "<bridge>__<endpoint>__<tool>". */
+    parts = g_strsplit(qualified, "__", 3);
+    if (parts == NULL || g_strv_length(parts) != 3)
+    {
+        send_json_error(msg, 400,
+            "'name' must be qualified as <bridge>__<endpoint>__<tool>");
+        return;
+    }
+    bridge_id   = parts[0];
+    endpoint_id = parts[1];
+    tool_name   = parts[2];
+
+    bridge = lc_bridge_tool_registry_lookup_route(
+        self->bridge_registry, qualified, NULL);
+    if (bridge == NULL)
+    {
+        /* lookup_route only checks the bridge id prefix; verify the
+         * exact bridge is connected too. */
+        send_json_error(msg, 404,
+            "No bridge matches this tool name");
+        return;
+    }
+
+    /* Build a JSON-RPC tools/call request to forward. */
+    b = json_builder_new();
+    json_builder_begin_object(b);
+    json_builder_set_member_name(b, "jsonrpc");
+    json_builder_add_string_value(b, "2.0");
+    json_builder_set_member_name(b, "id");
+    {
+        g_autofree gchar *id_str =
+            g_strdup_printf("api-%" G_GINT64_FORMAT, g_get_monotonic_time());
+        json_builder_add_string_value(b, id_str);
+    }
+    json_builder_set_member_name(b, "method");
+    json_builder_add_string_value(b, "tools/call");
+    json_builder_set_member_name(b, "params");
+    json_builder_begin_object(b);
+    json_builder_set_member_name(b, "name");
+    json_builder_add_string_value(b, tool_name);
+    json_builder_set_member_name(b, "arguments");
+    if (arguments_obj != NULL)
+    {
+        JsonNode *an = json_node_new(JSON_NODE_OBJECT);
+        json_node_set_object(an, arguments_obj);
+        json_builder_add_value(b, an);
+    }
+    else
+    {
+        json_builder_begin_object(b);
+        json_builder_end_object(b);
+    }
+    json_builder_end_object(b);
+    json_builder_end_object(b);
+    request = json_builder_get_root(b);
+
+    soup_server_message_pause(msg);
+    ctx = bridge_req_ctx_new(self, msg);
+    lc_bridge_call_mcp_async(bridge, endpoint_id, request, NULL,
+                              on_bridge_tools_call_done, ctx);
+
+    /* Suppress -Wunused on the split components we already used. */
+    (void) bridge_id;
 }
 
 /* ------------------------------------------------------------------ */
@@ -2002,6 +2286,29 @@ handle_api_v1(SoupServer        *server,
 
     /* Route to handlers */
 
+    /* GET /api/v1/bridge/tools  (Since 0.21.0) */
+    if (g_str_equal(method, "GET") && g_str_equal(sub, "bridge/tools")) {
+        if (!lc_api_key_has_scope(ak, "bridge.read")
+            && !lc_api_key_has_scope(ak, "read"))
+        {
+            send_json_error(msg, 403,
+                            "Scope 'bridge.read' or 'read' required");
+            goto done;
+        }
+        handle_bridge_tools_list(self, msg);
+        goto done;
+    }
+
+    /* POST /api/v1/bridge/tools/call  (Since 0.21.0) */
+    if (g_str_equal(method, "POST") && g_str_equal(sub, "bridge/tools/call")) {
+        if (!lc_api_key_has_scope(ak, "bridge.invoke")) {
+            send_json_error(msg, 403, "Scope 'bridge.invoke' required");
+            goto done;
+        }
+        handle_bridge_tools_call(self, msg);
+        goto done;
+    }
+
     /* GET /api/v1/status */
     if (g_str_equal(method, "GET") && g_str_equal(sub, "status")) {
         if (!lc_api_key_has_scope(ak, "read")) {
@@ -2383,6 +2690,17 @@ lc_api_server_load_credentials(LcApiServer *self,
     return TRUE;
 }
 
+void
+lc_api_server_set_bridge_registry(LcApiServer          *self,
+                                  LcBridgeToolRegistry *registry)
+{
+    g_return_if_fail(LC_IS_API_SERVER(self));
+
+    g_clear_pointer(&self->bridge_registry, lc_bridge_tool_registry_unref);
+    if (registry != NULL)
+        self->bridge_registry = lc_bridge_tool_registry_ref(registry);
+}
+
 /* ------------------------------------------------------------------ */
 /* Public: set_aliases                                                 */
 /* ------------------------------------------------------------------ */
@@ -2429,6 +2747,7 @@ lc_api_server_dispose(GObject *object)
     g_clear_pointer(&self->scheduled_sends, g_hash_table_unref);
     g_clear_pointer(&self->endpoint_counts, g_hash_table_unref);
     g_clear_pointer(&self->bind_address, g_free);
+    g_clear_pointer(&self->bridge_registry, lc_bridge_tool_registry_unref);
 
     G_OBJECT_CLASS(lc_api_server_parent_class)->dispose(object);
 }

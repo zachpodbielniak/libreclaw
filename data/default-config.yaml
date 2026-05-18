@@ -1049,6 +1049,38 @@ session:
 #   path: "/api/v1/bridge"
 #   max_connections: 8
 #   credentials_file: "~/.libreclaw/bridge-credentials.yaml"
+#
+# ──────────────────────────────────────────────────────────
+# Bridge REST surface + libreclaw-bridge-mcp shim (Since 0.21.0)
+# ──────────────────────────────────────────────────────────
+#
+# When `bridge.enabled` is true, the existing REST API also exposes:
+#   GET  /api/v1/bridge/tools         (scope: bridge.read or read)
+#   POST /api/v1/bridge/tools/call    (scope: bridge.invoke)
+#
+# The libreclaw-bridge-mcp binary is a stdio MCP shim that proxies
+# tool calls from any MCP client (e.g. Claude Code running on the
+# libreclaw server) into those endpoints — so a server-side claude
+# can drive cmacs (or any other connected tool host) via the bridge.
+#
+# Example .mcp.json entry for Claude Code:
+#
+# {
+#   "mcpServers": {
+#     "cmacs-via-bridge": {
+#       "command": "libreclaw-bridge-mcp",
+#       "args": [
+#         "--api-url",   "http://127.0.0.1:8081",
+#         "--token-env", "LIBRECLAW_BRIDGE_TOKEN"
+#       ]
+#     }
+#   }
+# }
+#
+# Issue the shim its own key (scopes: bridge.read + bridge.invoke).
+# See docs/bridge.md for the multi-user authz caveat — a single shim
+# key authorises every tool call that shim makes, with no per-user
+# scoping yet.
 
 # ──────────────────────────────────────────────────────────
 # Skills

@@ -56,6 +56,7 @@ PUBLIC_HEADERS = \
 	$(SRCDIR)/channel/lc-webhook-channel.h \
 	$(SRCDIR)/bridge/lc-bridge-proto.h \
 	$(SRCDIR)/bridge/lc-bridge-mcp-endpoint.h \
+	$(SRCDIR)/bridge/lc-bridge-tool-info.h \
 	$(SRCDIR)/bridge/lc-bridge.h \
 	$(SRCDIR)/bridge/lc-bridge-tool-registry.h \
 	$(SRCDIR)/bridge/lc-bridge-channel.h \
@@ -170,6 +171,7 @@ LIB_SOURCES = \
 	$(SRCDIR)/api/lc-api-server.c \
 	$(SRCDIR)/bridge/lc-bridge-proto.c \
 	$(SRCDIR)/bridge/lc-bridge-mcp-endpoint.c \
+	$(SRCDIR)/bridge/lc-bridge-tool-info.c \
 	$(SRCDIR)/bridge/lc-bridge.c \
 	$(SRCDIR)/bridge/lc-bridge-tool-registry.c \
 	$(SRCDIR)/bridge/lc-bridge-channel.c \
@@ -294,9 +296,34 @@ client-lib:    $(CLIENT_LIB_TARGET)
 client-binary: $(CLIENT_LIB_TARGET) $(MCP_GLIB_STATIC) $(CLIENT_BIN_TARGET)
 client:        client-binary
 
+# ============================================================
+# bridge-mcp shim (libreclaw-bridge-mcp)
+# ------------------------------------------------------------
+# Stdio MCP server that proxies tool dispatch into the bridge
+# tool registry over libreclaw's REST API.  Goes in a Claude
+# Code `.mcp.json' so claude-code sees bridge-exposed tools.
+# Links against system libsoup3/json-glib + bundled mcp-glib.
+# ============================================================
+
+BRIDGE_MCP_SRCDIR  = clients/bridge-mcp
+BRIDGE_MCP_BIN     = $(OUTDIR)/libreclaw-bridge-mcp
+
+BRIDGE_MCP_CFLAGS  = $(CFLAGS_BASE) $(CFLAGS_OPT) $(CFLAGS_SAN) \
+                     $(CLBIN_PKG_CFLAGS) $(MCP_GLIB_CFLAGS) \
+                     -DG_LOG_DOMAIN=\"libreclaw-bridge-mcp\"
+
+$(BRIDGE_MCP_BIN): $(BRIDGE_MCP_SRCDIR)/main.c $(MCP_GLIB_STATIC) | $(OUTDIR)
+	@echo "Building libreclaw-bridge-mcp..."
+	$(CC) $(BRIDGE_MCP_CFLAGS) $< -o $@ \
+		$(MCP_GLIB_STATIC) \
+		$(CLBIN_PKG_LIBS) $(LDFLAGS_SAN)
+
+.PHONY: bridge-mcp
+bridge-mcp: $(BRIDGE_MCP_BIN)
+
 # Default target
 .PHONY: all
-all: $(OUTDIR)/lc-version.h shared static binary pod-modules $(PROJECT_NAME)-1.0.pc client gir
+all: $(OUTDIR)/lc-version.h shared static binary pod-modules $(PROJECT_NAME)-1.0.pc client bridge-mcp gir
 
 # Generate lc-version.h from template
 $(OUTDIR)/lc-version.h: $(SRCDIR)/lc-version.h.in | $(OUTDIR)
@@ -493,6 +520,7 @@ $(GIR_FILE): $(LIB_SHARED) $(PUBLIC_HEADERS) | $(OUTDIR)
 		-I$(PODOMATION_DIR)/src/module \
 		-I$(PODOMATION_DIR)/src/interfaces \
 		-I$(PODOMATION_DIR)/src/core \
+		-I$(MCP_GLIB_DIR)/src \
 		-DLC_COMPILATION \
 		--warn-all \
 		--output=$@ \

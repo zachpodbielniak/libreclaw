@@ -319,6 +319,115 @@ avoid collisions when two bridges expose tools of the same name.
 `lc_bridge_tool_registry_lookup_route()` reverses the namespacing to
 find the bridge + endpoint that owns a given namespaced tool.
 
+## REST surface (Since 0.21.0)
+
+The same `LcBridgeToolRegistry` that the in-process AI flow consults is
+also exposed over the existing REST API so external MCP clients (e.g.
+Claude Code) can drive bridge-side tools without speaking the bridge
+wire protocol themselves.  Both endpoints live under the API server
+that already serves `/api/v1/*`.
+
+| Endpoint                          | Method | Required scope    | Body / Result |
+|-----------------------------------|--------|-------------------|---------------|
+| `/api/v1/bridge/tools`            | GET    | `bridge.read` (or `read`) | `{"tools":[{name, bridge_id, endpoint_id, description, input_schema}, …]}` |
+| `/api/v1/bridge/tools/call`       | POST   | `bridge.invoke`   | Request `{name, arguments}`; response is the raw JSON-RPC envelope (`{jsonrpc, id, result|error}`) returned by the remote MCP server |
+
+`name` is the qualified form `<bridge-id>__<endpoint-id>__<tool>` (the
+same form `lc_bridge_tool_registry_list_tools` uses).  This avoids
+collisions when two bridges happen to expose tools with the same
+unqualified name.
+
+The `/tools/call` response is the raw JSON-RPC envelope, not the
+unwrapped `McpToolResult`.  The libreclaw-bridge-mcp shim (below)
+unwraps `result.content[]` into MCP `text` blocks for the stdio client
+it serves.  Server-side callers that already speak JSON-RPC can keep
+the envelope verbatim.
+
+### Authorisation
+
+The REST endpoints honour the same `LcApiKey` infrastructure as the
+rest of `/api/v1/*` — per-key rate limit, IP allowlist, audit log
+entries.  Two new scopes were added in 0.21.0:
+
+- `bridge.read` — list connected bridges and their tools.
+- `bridge.invoke` — call a bridge tool.
+
+`read` is also accepted on `/bridge/tools` so existing readonly keys
+work without an upgrade.
+
+### Wiring into LcApp
+
+`lc_app_new_*` connects the registry to the API server automatically:
+when `bridge.enabled: true` in YAML, `LcApp` builds an
+`LcBridgeToolRegistry`, hands it to `LcBridgeServer`, and also passes
+it to `LcApiServer` via `lc_api_server_set_bridge_registry()`.  No
+embedding code needed.
+
+## libreclaw-bridge-mcp shim (Since 0.21.0)
+
+The shim is a small stdio-MCP binary that proxies tool dispatch from
+any MCP-speaking client into the REST endpoints above.  It is what
+makes a Claude Code instance running on the libreclaw server box able
+to drive cmacs tools through the bridge.
+
+```
+┌────────────────┐ stdio MCP ┌─────────────────────────┐ HTTP/REST ┌──────────────┐
+│ claude-code    │ ────────► │ libreclaw-bridge-mcp    │ ────────► │ libreclaw    │ ◄── WSS ── tool host (cmacs, …)
+│  (server-side) │           │  (shim, this binary)    │           │  /api/v1/*   │
+└────────────────┘           └─────────────────────────┘           └──────────────┘
+```
+
+### Invocation
+
+```bash
+libreclaw-bridge-mcp \
+    --api-url http://127.0.0.1:8081 \
+    --token-env LIBRECLAW_BRIDGE_TOKEN
+```
+
+| Flag             | Default                        | Notes                                |
+|------------------|--------------------------------|--------------------------------------|
+| `--api-url URL`  | `http://127.0.0.1:8081`        | libreclaw REST base URL              |
+| `--token TOKEN`  | _none_                         | Bearer token inline (visible in `ps`) |
+| `--token-env VAR`| `LIBRECLAW_BRIDGE_TOKEN`       | Env var holding the bearer token (preferred) |
+
+The token must have **both** `bridge.read` and `bridge.invoke`.  If
+both `--token` and `--token-env` are supplied, `--token` wins.  If
+neither resolves, the shim exits non-zero with a one-line usage error.
+
+### `.mcp.json` entry for Claude Code
+
+```json
+{
+  "mcpServers": {
+    "cmacs-via-bridge": {
+      "command": "libreclaw-bridge-mcp",
+      "args": ["--api-url", "http://127.0.0.1:8081",
+                "--token-env", "LIBRECLAW_BRIDGE_TOKEN"]
+    }
+  }
+}
+```
+
+The shim:
+
+1. GETs `/api/v1/bridge/tools` at startup and registers each one as a
+   local `McpTool` on the stdio `McpServer` it exposes.
+2. For each `tools/call`, POSTs to `/api/v1/bridge/tools/call` with
+   `{name, arguments}` and unwraps `result.content[]` into MCP text
+   blocks for the client.
+3. Exits when stdin closes (the standard MCP-stdio teardown signal).
+
+### Multi-user caveat
+
+The shim runs under whatever uid/credentials the spawning process has,
+and that token's authorisation gates **every** tool call.  If you give
+a server-side claude-code a key with `bridge.invoke`, that claude-code
+can call every tool every connected bridge exposes — there's no
+per-user scoping yet.  Issue separate keys per spawned shim if you
+want narrow audit trails; rotate them via the existing
+`/api/v1/credentials/reload` endpoint.
+
 ## Versioning
 
 The wire protocol carries a `v` field; v1 is the only defined
@@ -337,6 +446,9 @@ The bridge subsystem ships a comprehensive test suite under
 | `test-bridge-proto.c`             | 26 cases — codec round trips, all kinds, decode malformed/lenient inputs, version checks, error envelope |
 | `test-bridge-mcp-endpoint.c`      | 13 cases — boxed type construct/copy/free/touch, getter guards, autoptr  |
 | `test-bridge-tool-registry.c`     | 19 cases — register/unregister, duplicate, listener fire, auto-unregister on disconnect, lookup-route, multi-bridge aggregation, NULL guards  |
-| `test-bridge-end-to-end.c`        | 2 cases — full WSS round trip with chat round trip in both directions, MCP tools/call from server to client, auth failure detection  |
+| `test-bridge-end-to-end.c`        | 4 cases — full WSS round trip with chat in both directions, MCP tools/call from server to client, auth failure, live tools/list aggregation across endpoints |
+| `test-bridge-tool-info.c`         | 11 cases — `LcBridgeToolInfo` boxed type: construct, copy, free, qualified-name, NULL guards, autoptr |
+| `test-bridge-rest-api.c`          | 6 cases — REST `GET /bridge/tools` and `POST /bridge/tools/call` end-to-end: listing, calling, scope/auth rejection, unknown tool, malformed body |
+| `test-bridge-mcp-shim.c`          | 3 cases — `libreclaw-bridge-mcp` subprocess: `--help`, missing-token usage error, full round-trip via stdio MCP (initialize → tools/list → tools/call) |
 
 Run with `make test` from the libreclaw repo root.

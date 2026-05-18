@@ -28,6 +28,7 @@
 #include <json-glib/json-glib.h>
 
 #include "lc-bridge.h"
+#include "lc-bridge-tool-info.h"
 
 G_BEGIN_DECLS
 
@@ -135,6 +136,59 @@ gulong lc_bridge_tool_registry_add_listener (LcBridgeToolRegistry          *self
  */
 void   lc_bridge_tool_registry_remove_listener (LcBridgeToolRegistry *self,
                                                 gulong                token);
+
+/**
+ * lc_bridge_tool_registry_list_tools_live_async:
+ * @self: the registry
+ * @cancellable: (nullable): a #GCancellable
+ * @callback: (scope async): completion callback
+ * @user_data: (closure): callback user data
+ *
+ * Asynchronously fans out a `tools/list` JSON-RPC call to every
+ * MCP endpoint on every currently-connected bridge, then aggregates
+ * the responses into a flat list of #LcBridgeToolInfo records.
+ * Each tool is qualified with its bridge id and endpoint id, so
+ * two bridges that each expose a tool literally named `save` don't
+ * collide in the consumer's view.
+ *
+ * Bridges that fail to respond (timeout, transport error,
+ * `tools/list` not implemented) are skipped silently and contribute
+ * nothing to the aggregate — one bridge erroring shouldn't take
+ * down the whole REST endpoint.
+ *
+ * This is the function backing
+ * `GET /api/v1/bridge/tools` and the bridge-mcp shim's startup
+ * tool-list fetch.
+ *
+ * Since: 0.21.0
+ */
+void
+lc_bridge_tool_registry_list_tools_live_async (
+    LcBridgeToolRegistry *self,
+    GCancellable         *cancellable,
+    GAsyncReadyCallback   callback,
+    gpointer              user_data);
+
+/**
+ * lc_bridge_tool_registry_list_tools_live_finish:
+ * @self: the registry
+ * @result: the #GAsyncResult
+ * @error: (nullable): return location for a #GError
+ *
+ * Completes the async fan-out started by
+ * lc_bridge_tool_registry_list_tools_live_async().  Returns a
+ * freshly allocated #GList of #LcBridgeToolInfo (caller owns both
+ * the list and the elements).
+ *
+ * Since: 0.21.0
+ * Returns: (transfer full) (element-type LcBridgeToolInfo)
+ *   (nullable): the aggregated tool list, or %NULL on error
+ */
+GList *
+lc_bridge_tool_registry_list_tools_live_finish (
+    LcBridgeToolRegistry *self,
+    GAsyncResult         *result,
+    GError              **error);
 
 G_DEFINE_AUTOPTR_CLEANUP_FUNC (LcBridgeToolRegistry,
                                lc_bridge_tool_registry_unref)

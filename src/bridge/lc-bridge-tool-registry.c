@@ -321,3 +321,272 @@ lc_bridge_tool_registry_remove_listener (LcBridgeToolRegistry *self,
         }
     }
 }
+
+/* ── live tools/list aggregation ───────────────────────────────────
+ *
+ * Fan out tools/list to every (bridge, endpoint) pair, then return
+ * a flat list of LcBridgeToolInfo once all sub-calls finish.
+ *
+ * The aggregation context tracks an outstanding-call counter and a
+ * GList accumulator.  Each sub-call's completion decrements the
+ * counter; when it hits zero we complete the user's GTask.  Bridges
+ * that error out are skipped silently — one bridge failing
+ * shouldn't take down the whole REST endpoint.  */
+
+typedef struct
+{
+    GTask  *task;          /* owned ref */
+    gint    pending;       /* outstanding async sub-calls */
+    GList  *infos;         /* element-type LcBridgeToolInfo (owned) */
+    GMutex  lock;          /* guards pending + infos */
+} ListLiveCtx;
+
+static ListLiveCtx *
+list_live_ctx_new (GTask *task)
+{
+    ListLiveCtx *ctx = g_new0 (ListLiveCtx, 1);
+    ctx->task    = g_object_ref (task);
+    ctx->pending = 0;
+    ctx->infos   = NULL;
+    g_mutex_init (&ctx->lock);
+    return ctx;
+}
+
+static void
+list_live_ctx_free (gpointer data)
+{
+    ListLiveCtx *ctx = data;
+    if (ctx == NULL) return;
+    g_list_free_full (ctx->infos, (GDestroyNotify) lc_bridge_tool_info_free);
+    g_clear_object (&ctx->task);
+    g_mutex_clear (&ctx->lock);
+    g_free (ctx);
+}
+
+typedef struct
+{
+    ListLiveCtx *parent;   /* borrowed */
+    gchar       *bridge_id;
+    gchar       *endpoint_id;
+} SubCallCtx;
+
+static void
+sub_call_ctx_free (gpointer data)
+{
+    SubCallCtx *s = data;
+    if (s == NULL) return;
+    g_free (s->bridge_id);
+    g_free (s->endpoint_id);
+    g_free (s);
+}
+
+/* Free helper: shed each LcBridgeToolInfo, then free the list. */
+static void
+free_info_list (gpointer data)
+{
+    g_list_free_full ((GList *) data,
+                       (GDestroyNotify) lc_bridge_tool_info_free);
+}
+
+/* Complete the user's task with whatever's accumulated.  Called
+ * after every sub-call completion; returns early if there are
+ * still outstanding sub-calls.  The single GDestroyNotify
+ * (free_info_list) deals with both list-and-elements. */
+static void
+maybe_complete (ListLiveCtx *ctx)
+{
+    GList *taken;
+    GTask *task;
+
+    g_mutex_lock (&ctx->lock);
+    if (ctx->pending > 0)
+    {
+        g_mutex_unlock (&ctx->lock);
+        return;
+    }
+    taken      = ctx->infos;
+    ctx->infos = NULL;
+    task       = ctx->task;
+    ctx->task  = NULL;
+    g_mutex_unlock (&ctx->lock);
+
+    g_task_return_pointer (task, taken, free_info_list);
+    g_object_unref (task);
+}
+
+static void
+on_sub_list_done (GObject      *source,
+                  GAsyncResult *result,
+                  gpointer      user_data)
+{
+    SubCallCtx       *sub    = user_data;
+    ListLiveCtx      *parent = sub->parent;
+    g_autoptr(GError) error  = NULL;
+    g_autoptr(JsonNode) response = NULL;
+
+    response = lc_bridge_call_mcp_finish (LC_BRIDGE (source), result, &error);
+    if (response != NULL && JSON_NODE_HOLDS_OBJECT (response))
+    {
+        JsonObject *resp_obj = json_node_get_object (response);
+        JsonObject *result_obj = NULL;
+        JsonArray  *tools_arr  = NULL;
+
+        if (json_object_has_member (resp_obj, "result"))
+            result_obj = json_object_get_object_member (resp_obj, "result");
+        if (result_obj != NULL
+            && json_object_has_member (result_obj, "tools"))
+            tools_arr = json_object_get_array_member (result_obj, "tools");
+
+        if (tools_arr != NULL)
+        {
+            guint n = json_array_get_length (tools_arr);
+            guint i;
+            for (i = 0; i < n; i++)
+            {
+                JsonObject *t = json_array_get_object_element (tools_arr, i);
+                const gchar *name;
+                const gchar *desc = NULL;
+                JsonObject  *schema = NULL;
+                LcBridgeToolInfo *info;
+
+                if (t == NULL || !json_object_has_member (t, "name"))
+                    continue;
+                name = json_object_get_string_member (t, "name");
+                if (json_object_has_member (t, "description"))
+                    desc = json_object_get_string_member (t, "description");
+                if (json_object_has_member (t, "inputSchema"))
+                {
+                    JsonNode *sn = json_object_get_member (t, "inputSchema");
+                    if (sn != NULL && JSON_NODE_HOLDS_OBJECT (sn))
+                        schema = json_node_get_object (sn);
+                }
+                info = lc_bridge_tool_info_new (sub->bridge_id,
+                                                 sub->endpoint_id,
+                                                 name, desc, schema);
+                g_mutex_lock (&parent->lock);
+                parent->infos = g_list_prepend (parent->infos, info);
+                g_mutex_unlock (&parent->lock);
+            }
+        }
+    }
+    else if (error != NULL)
+    {
+        g_info ("bridge-tool-registry: %s/%s tools/list failed: %s",
+                sub->bridge_id, sub->endpoint_id, error->message);
+    }
+
+    g_mutex_lock (&parent->lock);
+    parent->pending--;
+    g_mutex_unlock (&parent->lock);
+
+    sub_call_ctx_free (sub);
+    maybe_complete (parent);
+}
+
+/* Build a JSON-RPC tools/list request for a given correlation id. */
+static JsonNode *
+build_tools_list_request (const gchar *id)
+{
+    g_autoptr(JsonBuilder) b = json_builder_new ();
+    json_builder_begin_object (b);
+    json_builder_set_member_name (b, "jsonrpc");
+    json_builder_add_string_value (b, "2.0");
+    json_builder_set_member_name (b, "id");
+    json_builder_add_string_value (b, id);
+    json_builder_set_member_name (b, "method");
+    json_builder_add_string_value (b, "tools/list");
+    json_builder_set_member_name (b, "params");
+    json_builder_begin_object (b);
+    json_builder_end_object (b);
+    json_builder_end_object (b);
+    return json_builder_get_root (b);
+}
+
+void
+lc_bridge_tool_registry_list_tools_live_async (
+    LcBridgeToolRegistry *self,
+    GCancellable         *cancellable,
+    GAsyncReadyCallback   callback,
+    gpointer              user_data)
+{
+    GTask           *task;
+    ListLiveCtx     *ctx;
+    GHashTableIter   it;
+    gpointer         key, value;
+    guint64          corr = 1;
+
+    g_return_if_fail (self != NULL);
+
+    /* LcBridgeToolRegistry is a boxed type, not a GObject, so we
+     * pass NULL as the source-object — GTask requires a GObject* or
+     * NULL.  Callers retrieve the registry via their own context. */
+    task = g_task_new (NULL, cancellable, callback, user_data);
+    ctx  = list_live_ctx_new (task);
+    g_task_set_task_data (task, ctx, list_live_ctx_free);
+
+    /* Iterate every (bridge, endpoint) pair, dispatch tools/list.
+     * Increment pending under the lock before each call so a
+     * synchronous error path can't race us to maybe_complete. */
+    g_mutex_lock (&ctx->lock);
+    g_hash_table_iter_init (&it, self->bridges);
+    while (g_hash_table_iter_next (&it, &key, &value))
+    {
+        BridgeRecord *rec = value;
+        GList        *eps;
+        GList        *l;
+
+        if (rec->bridge == NULL)
+            continue;
+        eps = lc_bridge_list_mcp_endpoints (rec->bridge);
+        for (l = eps; l != NULL; l = l->next)
+        {
+            LcBridgeMcpEndpointInfo *ep = l->data;
+            const gchar *eid = lc_bridge_mcp_endpoint_info_get_endpoint_id (ep);
+            SubCallCtx  *sub;
+            g_autoptr(JsonNode) req = NULL;
+            g_autofree gchar *id_str = NULL;
+
+            sub = g_new0 (SubCallCtx, 1);
+            sub->parent      = ctx;
+            sub->bridge_id   = g_strdup (lc_bridge_get_id (rec->bridge));
+            sub->endpoint_id = g_strdup (eid);
+
+            id_str = g_strdup_printf ("tl-%" G_GUINT64_FORMAT, corr++);
+            req    = build_tools_list_request (id_str);
+
+            ctx->pending++;
+            lc_bridge_call_mcp_async (rec->bridge, eid, req,
+                                       cancellable,
+                                       on_sub_list_done, sub);
+        }
+        g_list_free_full (eps,
+                          (GDestroyNotify) lc_bridge_mcp_endpoint_info_free);
+    }
+    /* If there were zero (bridge, endpoint) pairs, complete now
+     * with the empty list. */
+    if (ctx->pending == 0)
+    {
+        g_mutex_unlock (&ctx->lock);
+        maybe_complete (ctx);
+        return;
+    }
+    g_mutex_unlock (&ctx->lock);
+}
+
+GList *
+lc_bridge_tool_registry_list_tools_live_finish (
+    LcBridgeToolRegistry *self,
+    GAsyncResult         *result,
+    GError              **error)
+{
+    /* @self is accepted for API symmetry with the async starter but
+     * is intentionally NOT load-bearing — the GTask carries the
+     * aggregated list as its propagate-pointer payload, and the
+     * registry isn't a GObject so it cannot be the task's source
+     * (boxed types can't be GTask source-objects).  Callers that
+     * receive the GAsyncResult from a different context (no
+     * registry handle nearby) may pass NULL. */
+    (void) self;
+    g_return_val_if_fail (G_IS_TASK (result), NULL);
+    return g_task_propagate_pointer (G_TASK (result), error);
+}

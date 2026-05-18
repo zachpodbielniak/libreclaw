@@ -18,7 +18,9 @@ model based on prompt complexity.
 - [Channel Setup](docs/channels.md) -- Matrix and local CLI channel
   configuration
 - [Bridge Subsystem](docs/bridge.md) -- agent-bridge channel (0.21.0+) for
-  remote tool hosts (cmacs editor, etc.) to dial in and expose MCP tools
+  remote tool hosts (cmacs editor, etc.) to dial in and expose MCP tools.
+  Includes the `libreclaw-bridge-mcp` stdio shim that lets a server-side
+  Claude Code drive bridge tools via REST
 - [REST API](docs/api.md) -- HTTP API for programmatic access
 - [Client Library and CLI](docs/client.md) -- standalone C library and
   CLI binary (`libreclaw_client`) for convenient API access

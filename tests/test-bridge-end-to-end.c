@@ -168,6 +168,26 @@ static gboolean
 client_got_one_chat (gpointer data)
 { return g_queue_get_length (((ClientCtx *) data)->received_chats) >= 1; }
 
+/* True once the server-side channel has received control.hello and
+ * therefore knows about at least one MCP endpoint.  The bridge channel
+ * is registered with the channel manager at WSS-accept time, so
+ * server_saw_bridge alone races the announcement. */
+static gboolean
+server_has_endpoints (gpointer data)
+{
+    ServerCtx *s = data;
+    GList *eps;
+    gboolean has;
+
+    if (s->the_channel == NULL)
+        return FALSE;
+    eps = lc_bridge_list_mcp_endpoints (LC_BRIDGE (s->the_channel));
+    has = (eps != NULL);
+    g_list_free_full (eps,
+                      (GDestroyNotify) lc_bridge_mcp_endpoint_info_free);
+    return has;
+}
+
 static gboolean
 server_got_one_chat (gpointer data)
 { return g_queue_get_length (((ServerCtx *) data)->inbound_messages) >= 1; }
@@ -447,6 +467,141 @@ test_auth_failure_drops_connection (void)
     g_main_context_pop_thread_default (mctx);
 }
 
+/* ── live tools/list aggregation (Since 0.21.0) ───────────────────── */
+
+typedef struct {
+    GList    *infos;
+    GError   *error;
+    gboolean  done;
+} ToolsListResult;
+
+static void
+on_tools_list_done (GObject *source, GAsyncResult *res, gpointer user_data)
+{
+    ToolsListResult *r = user_data;
+    (void) source;
+    r->infos = lc_bridge_tool_registry_list_tools_live_finish (
+        NULL, res, &r->error);
+    r->done = TRUE;
+}
+
+static gboolean
+tools_list_pred (gpointer data) { return ((ToolsListResult *) data)->done; }
+
+static void
+test_tool_registry_lists_live_tools (void)
+{
+    g_autoptr(GMainContext) mctx = g_main_context_new ();
+    g_autoptr(LcChannelManager) mgr  = NULL;
+    g_autoptr(LcBridgeToolRegistry) reg = NULL;
+    g_autoptr(LcBridgeServer) srv = NULL;
+    g_autoptr(LcBridgeClient) cli = NULL;
+    g_autoptr(McpServer)      mcp_srv  = NULL;
+    g_autoptr(McpTool)        echo_tool = NULL;
+    g_autoptr(McpTool)        ping_tool = NULL;
+    g_autoptr(GError) error = NULL;
+    g_autoptr(GPtrArray) keys = NULL;
+    ClientCtx *cctx;
+    ServerCtx *sctx;
+    g_autofree gchar *url = NULL;
+    guint port = 47735;
+    ToolsListResult res = { NULL, NULL, FALSE };
+
+    g_main_context_push_thread_default (mctx);
+
+    mgr = lc_channel_manager_new ();
+    reg = lc_bridge_tool_registry_new ();
+    srv = lc_bridge_server_new (mgr, reg);
+
+    keys = g_ptr_array_new_with_free_func ((GDestroyNotify) lc_api_key_free);
+    {
+        const gchar * const scopes[] = { "bridge", NULL };
+        g_ptr_array_add (keys, lc_api_key_new ("listtest", "supersecret",
+                                                (GStrv) scopes, NULL, NULL));
+    }
+    lc_bridge_server_set_api_keys (srv, keys);
+    g_assert_true (lc_bridge_server_start (srv, "127.0.0.1", port, &error));
+    g_assert_no_error (error);
+
+    mcp_srv   = mcp_server_new ("list-test", "1.0");
+    echo_tool = mcp_tool_new ("echo", "echo back");
+    ping_tool = mcp_tool_new ("ping", "respond with pong");
+    mcp_server_add_tool (mcp_srv, echo_tool, echo_tool_handler, NULL, NULL);
+    mcp_server_add_tool (mcp_srv, ping_tool, echo_tool_handler, NULL, NULL);
+
+    cli  = lc_bridge_client_new (mctx);
+    url  = g_strdup_printf ("ws://127.0.0.1:%u/api/v1/bridge", port);
+    lc_bridge_client_set_url          (cli, url);
+    lc_bridge_client_set_bearer_token (cli, "supersecret");
+    lc_bridge_client_add_mcp_endpoint (cli, "ep", "endpoint", mcp_srv);
+
+    cctx = client_ctx_new (mctx);
+    sctx = server_ctx_new (mctx);
+    g_signal_connect (mgr, "channel-registered",
+                       G_CALLBACK (on_channel_registered), sctx);
+    lc_bridge_client_connect_async (cli, NULL, on_client_connect_done, cctx);
+    g_assert_true (pump_until (mctx, client_connected, cctx, 5000));
+    g_assert_true (pump_until (mctx, server_saw_bridge, sctx, 5000));
+    /* Wait for control.hello to land so endpoint info is populated.
+     * Without this the bridge has zero endpoints and tools/list
+     * aggregation returns trivially. */
+    g_assert_true (pump_until (mctx, server_has_endpoints, sctx, 5000));
+
+    /* Drive the live tools/list aggregation against the registry. */
+    lc_bridge_tool_registry_list_tools_live_async (reg, NULL,
+        on_tools_list_done, &res);
+    g_assert_true (pump_until (mctx, tools_list_pred, &res, 5000));
+    g_assert_no_error (res.error);
+    /* Two tools registered on the one bridge/endpoint. */
+    g_assert_cmpuint (g_list_length (res.infos), ==, 2);
+    {
+        gboolean saw_echo = FALSE, saw_ping = FALSE;
+        GList *it;
+        for (it = res.infos; it != NULL; it = it->next)
+        {
+            LcBridgeToolInfo *info = it->data;
+            const gchar *n = lc_bridge_tool_info_get_tool_name (info);
+            if (g_str_equal (n, "echo")) saw_echo = TRUE;
+            if (g_str_equal (n, "ping")) saw_ping = TRUE;
+            g_assert_cmpstr (lc_bridge_tool_info_get_endpoint_id (info),
+                              ==, "ep");
+            g_assert_true (g_str_has_prefix (
+                lc_bridge_tool_info_get_bridge_id (info), "bridge:"));
+        }
+        g_assert_true (saw_echo);
+        g_assert_true (saw_ping);
+    }
+    g_list_free_full (res.infos, (GDestroyNotify) lc_bridge_tool_info_free);
+
+    lc_bridge_client_disconnect_async (cli, NULL, NULL, NULL);
+    while (g_main_context_pending (mctx))
+        g_main_context_iteration (mctx, FALSE);
+    lc_bridge_server_stop (srv);
+    while (g_main_context_pending (mctx))
+        g_main_context_iteration (mctx, FALSE);
+
+    client_ctx_free (cctx);
+    server_ctx_free (sctx);
+    g_main_context_pop_thread_default (mctx);
+}
+
+static void
+test_tool_registry_empty_when_no_bridges (void)
+{
+    g_autoptr(LcBridgeToolRegistry) reg = lc_bridge_tool_registry_new ();
+    ToolsListResult res = { NULL, NULL, FALSE };
+    g_autoptr(GMainContext) mctx = g_main_context_new ();
+
+    g_main_context_push_thread_default (mctx);
+    lc_bridge_tool_registry_list_tools_live_async (reg, NULL,
+        on_tools_list_done, &res);
+    /* No bridges = immediate completion with empty list. */
+    g_assert_true (pump_until (mctx, tools_list_pred, &res, 1000));
+    g_assert_no_error (res.error);
+    g_assert_null (res.infos);
+    g_main_context_pop_thread_default (mctx);
+}
+
 /* ── main ─────────────────────────────────────────────────────────── */
 
 int
@@ -456,5 +611,9 @@ main (int argc, char **argv)
     g_test_add_func ("/lc/bridge/e2e/full-round-trip",     test_full_round_trip);
     g_test_add_func ("/lc/bridge/e2e/auth-failure-drops",
                      test_auth_failure_drops_connection);
+    g_test_add_func ("/lc/bridge/e2e/tool-registry/lists-live",
+                     test_tool_registry_lists_live_tools);
+    g_test_add_func ("/lc/bridge/e2e/tool-registry/empty-no-bridges",
+                     test_tool_registry_empty_when_no_bridges);
     return g_test_run ();
 }

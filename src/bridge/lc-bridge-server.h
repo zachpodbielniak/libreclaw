@@ -103,6 +103,17 @@ gboolean lc_bridge_server_start (LcBridgeServer *self,
 void lc_bridge_server_stop (LcBridgeServer *self);
 
 /**
+ * lc_bridge_server_get_port:
+ * @self: an #LcBridgeServer
+ *
+ * Returns: the TCP port the bridge is listening on, or 0 if not
+ *   currently started.  Useful with port 0 (ephemeral binding).
+ *
+ * Since: 0.21.0
+ */
+guint lc_bridge_server_get_port (LcBridgeServer *self);
+
+/**
  * lc_bridge_server_set_agent_name:
  * @self: an #LcBridgeServer
  * @agent_name: (nullable): the agent display name (typically
