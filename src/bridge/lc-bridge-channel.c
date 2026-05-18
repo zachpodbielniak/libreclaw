@@ -45,6 +45,7 @@ struct _LcBridgeChannel
     GObject parent_instance;
 
     gchar                   *bridge_id;            /* owned */
+    gchar                   *agent_name;           /* owned; nullable */
     SoupWebsocketConnection *connection;           /* owned */
     gboolean                 started;
     gboolean                 is_connected;
@@ -188,6 +189,11 @@ handle_hello (LcBridgeChannel *self,
     json_object_set_string_member (welcome, "bridge_id", self->bridge_id);
     json_object_set_int_member    (welcome, "protocol_version",
                                     LC_BRIDGE_PROTOCOL_VERSION);
+    /* The remote uses this as the default sender name when rendering
+     * inbound chat that doesn't carry an explicit sender_name. */
+    if (self->agent_name != NULL)
+        json_object_set_string_member (welcome, "agent_name",
+                                        self->agent_name);
 
     /* Pre-register the endpoints the client announced.  Each one
      * gets an McpClient + McpMuxTransport so libreclaw can call into
@@ -529,6 +535,22 @@ ch_send_message_async (LcChannel          *channel,
     if (html  != NULL) json_object_set_string_member (payload, "html_body",  html);
     if (thread!= NULL) json_object_set_string_member (payload, "thread_id",  thread);
 
+    /* sender_name: the agent's friendly name from config.yaml's
+     * agent.name (set via lc_bridge_channel_set_agent_name).
+     * The remote uses this to render the heading; otherwise the
+     * receiver falls back to the welcome-time agent_name, then
+     * to the connection's sender id. */
+    if (self->agent_name != NULL)
+        json_object_set_string_member (payload, "sender_name",
+                                        self->agent_name);
+
+    /* timestamp: unix seconds.  Without this the remote renders
+     * 1970-01-01 (epoch) because LcOutboundMessage carries no
+     * timestamp of its own. */
+    json_object_set_int_member (payload, "timestamp",
+                                 (gint64) (g_get_real_time ()
+                                           / G_USEC_PER_SEC));
+
     send_envelope (self, LC_BRIDGE_FRAME_CHAT_MESSAGE_IN, NULL, payload);
     g_task_return_boolean (task, TRUE);
 }
@@ -722,6 +744,7 @@ lc_bridge_channel_finalize (GObject *object)
     g_clear_pointer (&self->endpoints,     g_hash_table_unref);
     g_clear_pointer (&self->pending_calls, g_hash_table_unref);
     g_free (self->bridge_id);
+    g_free (self->agent_name);
     G_OBJECT_CLASS (lc_bridge_channel_parent_class)->finalize (object);
 }
 
@@ -759,6 +782,18 @@ lc_bridge_channel_new_for_connection (const gchar             *bridge_id,
     self->bridge_id  = g_strdup (bridge_id);
     self->connection = g_object_ref (connection);
     return self;
+}
+
+void
+lc_bridge_channel_set_agent_name (LcBridgeChannel *self,
+                                  const gchar     *agent_name)
+{
+    g_return_if_fail (LC_IS_BRIDGE_CHANNEL (self));
+
+    g_free (self->agent_name);
+    self->agent_name = (agent_name != NULL && agent_name[0] != '\0')
+                          ? g_strdup (agent_name)
+                          : NULL;
 }
 
 void

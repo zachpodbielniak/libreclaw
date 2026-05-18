@@ -50,6 +50,7 @@ struct _LcBridgeClient
     gchar                   *url;
     gchar                   *bearer_token;
     gchar                   *display_name;
+    gchar                   *remote_agent_name;  /* owned; from welcome */
 
     /* endpoint_id (owned) → EndpointRec (owned) */
     GHashTable              *endpoints;
@@ -216,6 +217,7 @@ handle_chat_message_in (LcBridgeClient *self, const LcBridgeFrame *frame)
     const gchar *sender_id = NULL;
     const gchar *sender_nm = NULL;
     const gchar *body      = NULL;
+    gint64       timestamp = 0;
     LcInboundMessage *msg;
 
     if (p == NULL) return;
@@ -227,11 +229,27 @@ handle_chat_message_in (LcBridgeClient *self, const LcBridgeFrame *frame)
         sender_nm = json_object_get_string_member (p, "sender_name");
     if (json_object_has_member (p, "body"))
         body = json_object_get_string_member (p, "body");
+    if (json_object_has_member (p, "timestamp"))
+        timestamp = json_object_get_int_member (p, "timestamp");
     if (body == NULL) return;
+
+    /* sender_name fallback chain: per-frame sender_name → the
+     * agent_name announced in control.welcome → empty.  Without
+     * the welcome fallback the local cmacs renders an empty heading
+     * when the server forgets to stamp the per-message field. */
+    if ((sender_nm == NULL || sender_nm[0] == '\0')
+        && self->remote_agent_name != NULL)
+        sender_nm = self->remote_agent_name;
+
+    /* timestamp fallback: if the server didn't stamp it, use "now"
+     * so the org buffer doesn't render 1970-01-01. */
+    if (timestamp <= 0)
+        timestamp = (gint64) (g_get_real_time () / G_USEC_PER_SEC);
 
     msg = lc_inbound_message_new ("bridge",
                                   sender_id != NULL ? sender_id : "",
-                                  sender_nm, room_id, NULL, body, 0);
+                                  sender_nm, room_id, NULL, body,
+                                  timestamp);
     g_signal_emit (self, signals[SIG_CHAT_MESSAGE_RECEIVED], 0, msg);
     lc_inbound_message_free (msg);
 }
@@ -269,6 +287,18 @@ dispatch_envelope (LcBridgeClient *self, JsonNode *envelope)
     switch (frame.kind)
     {
     case LC_BRIDGE_FRAME_CONTROL_WELCOME:
+        /* Stash the server-advertised agent name so inbound chat
+         * frames that don't carry a per-message sender_name can
+         * fall back to it. */
+        if (frame.payload != NULL
+            && json_object_has_member (frame.payload, "agent_name"))
+        {
+            const gchar *an = json_object_get_string_member (
+                                  frame.payload, "agent_name");
+            g_free (self->remote_agent_name);
+            self->remote_agent_name = (an != NULL && an[0] != '\0')
+                                          ? g_strdup (an) : NULL;
+        }
         /* All endpoints flip to CONNECTED after welcome arrives. */
         {
             GHashTableIter it;
@@ -553,6 +583,13 @@ lc_bridge_client_is_connected (LcBridgeClient *self)
     return self->is_connected;
 }
 
+const gchar *
+lc_bridge_client_get_remote_agent_name (LcBridgeClient *self)
+{
+    g_return_val_if_fail (LC_IS_BRIDGE_CLIENT (self), NULL);
+    return self->remote_agent_name;
+}
+
 gboolean
 lc_bridge_client_send_message (LcBridgeClient    *self,
                                LcOutboundMessage *msg,
@@ -613,6 +650,7 @@ lc_bridge_client_finalize (GObject *object)
     g_free (self->url);
     g_free (self->bearer_token);
     g_free (self->display_name);
+    g_free (self->remote_agent_name);
     G_OBJECT_CLASS (lc_bridge_client_parent_class)->finalize (object);
 }
 

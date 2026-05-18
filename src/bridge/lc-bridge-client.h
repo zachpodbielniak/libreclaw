@@ -95,6 +95,21 @@ gboolean lc_bridge_client_disconnect_finish (LcBridgeClient *self,
 gboolean lc_bridge_client_is_connected    (LcBridgeClient *self);
 
 /**
+ * lc_bridge_client_get_remote_agent_name:
+ * @self: an #LcBridgeClient
+ *
+ * Returns the agent display name the remote libreclaw advertised
+ * in @code{control.welcome} (sourced from @code{agent.name} in the
+ * server's config.yaml).  Useful for rendering the AI's friendly
+ * name in chat UIs.  %NULL until the handshake completes or if the
+ * server didn't include one.
+ *
+ * Since: 0.21.0
+ * Returns: (transfer none) (nullable): the remote agent name
+ */
+const gchar * lc_bridge_client_get_remote_agent_name (LcBridgeClient *self);
+
+/**
  * lc_bridge_client_send_message:
  * @self: an #LcBridgeClient
  * @msg: (transfer none): a chat message to publish to the remote room

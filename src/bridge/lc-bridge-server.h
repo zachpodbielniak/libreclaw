@@ -103,6 +103,28 @@ gboolean lc_bridge_server_start (LcBridgeServer *self,
 void lc_bridge_server_stop (LcBridgeServer *self);
 
 /**
+ * lc_bridge_server_set_agent_name:
+ * @self: an #LcBridgeServer
+ * @agent_name: (nullable): the agent display name (typically
+ *   @code{agent.name} from config.yaml)
+ *
+ * Sets the agent name that will be propagated to every newly
+ * accepted #LcBridgeChannel.  The channel uses it as
+ * @code{sender_name} on @code{chat.message_in} frames and
+ * advertises it in the @code{control.welcome} reply so the remote
+ * tool host can render replies with a real display name instead of
+ * an empty sender.
+ *
+ * Has no effect on already-accepted channels — call
+ * lc_bridge_channel_set_agent_name() on those directly if you need
+ * to update them mid-flight.
+ *
+ * Since: 0.21.0
+ */
+void lc_bridge_server_set_agent_name (LcBridgeServer *self,
+                                      const gchar    *agent_name);
+
+/**
  * lc_bridge_server_load_credentials:
  * @self: an #LcBridgeServer
  * @path: path to a YAML file with a top-level @code{keys:} sequence

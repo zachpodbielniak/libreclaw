@@ -2998,6 +2998,14 @@ lc_app_run(LcApp *self)
         lc_bridge_server_attach(self->bridge_server, NULL, path);
         lc_bridge_server_set_max_connections(self->bridge_server, max_conn);
 
+        /* Propagate the agent's friendly name to every accepted
+         * bridge channel so remote tool hosts can render replies
+         * with a real sender name (otherwise the org buffer on the
+         * remote side shows an empty heading for AI responses). */
+        lc_bridge_server_set_agent_name(self->bridge_server,
+                                         lc_config_get_agent_name(
+                                             self->config));
+
         if (creds_file != NULL) {
             GError *creds_error = NULL;
             if (!lc_bridge_server_load_credentials(self->bridge_server,

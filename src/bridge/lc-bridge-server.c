@@ -32,6 +32,7 @@ struct _LcBridgeServer
     GPtrArray            *api_keys;            /* element-type LcApiKey, owned */
 
     gchar                *path;                /* owned */
+    gchar                *agent_name;          /* owned; nullable */
     guint                 max_connections;
     guint                 active_connections;
     guint64               next_bridge_seq;
@@ -118,6 +119,8 @@ on_ws_connection (SoupServer              *server,
                             self->next_bridge_seq++);
 
     ch = lc_bridge_channel_new_for_connection (bid, connection);
+    if (self->agent_name != NULL)
+        lc_bridge_channel_set_agent_name (ch, self->agent_name);
     if (self->channel_manager != NULL)
         lc_channel_manager_register (self->channel_manager, LC_CHANNEL (ch));
     if (self->registry != NULL)
@@ -396,6 +399,18 @@ lc_bridge_server_set_max_connections (LcBridgeServer *self,
     self->max_connections = max_connections;
 }
 
+void
+lc_bridge_server_set_agent_name (LcBridgeServer *self,
+                                 const gchar    *agent_name)
+{
+    g_return_if_fail (LC_IS_BRIDGE_SERVER (self));
+
+    g_free (self->agent_name);
+    self->agent_name = (agent_name != NULL && agent_name[0] != '\0')
+                          ? g_strdup (agent_name)
+                          : NULL;
+}
+
 /* ── lifecycle ────────────────────────────────────────────────────── */
 
 static void
@@ -408,6 +423,7 @@ lc_bridge_server_finalize (GObject *object)
     g_clear_object (&self->server);
     g_clear_pointer (&self->api_keys, g_ptr_array_unref);
     g_free (self->path);
+    g_free (self->agent_name);
     G_OBJECT_CLASS (lc_bridge_server_parent_class)->finalize (object);
 }
 

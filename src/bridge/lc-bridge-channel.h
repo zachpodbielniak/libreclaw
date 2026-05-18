@@ -58,4 +58,23 @@ lc_bridge_channel_new_for_connection (const gchar             *bridge_id,
  */
 void lc_bridge_channel_start (LcBridgeChannel *self);
 
+/**
+ * lc_bridge_channel_set_agent_name:
+ * @self: an #LcBridgeChannel
+ * @agent_name: (nullable): the agent display name from
+ *   @code{agent.name} in config.yaml
+ *
+ * Sets the friendly name the bridge channel uses for outbound
+ * chat.message_in frames (as @code{sender_name}) and that it
+ * advertises to the remote client in @code{control.welcome}.
+ * The remote client uses this to render replies with a real
+ * display name instead of an empty sender.  Safe to call after
+ * lc_bridge_channel_start() — subsequent frames pick up the new
+ * value, but already-emitted welcome won't be retransmitted.
+ *
+ * Since: 0.21.0
+ */
+void lc_bridge_channel_set_agent_name (LcBridgeChannel *self,
+                                       const gchar     *agent_name);
+
 G_END_DECLS
