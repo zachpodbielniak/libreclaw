@@ -491,6 +491,40 @@ When `routing_profile` is set, smart routing overrides the static
 appropriate provider based on the profile's tier mapping. See
 [Routing](#section-routing) for details.
 
+### `channels.bridge` (Since 0.21.0)
+
+Bridge channels are created dynamically when a remote tool host (cmacs
+in "libreclaw-remote" mode, or any other client that speaks the v1
+bridge wire protocol) connects to `/api/v1/bridge`.  Each accepted
+connection registers as a channel with id
+`bridge:<key-name>:<seq>`.  See [Bridge Subsystem](bridge.md) for the
+full protocol and `bridge:` config block.
+
+This sub-section controls per-channel defaults that apply to **every**
+accepted bridge — there is no per-bridge or per-room override here
+because remote tool hosts pick their own room ids on the wire.
+
+| Key | Type | Required | Default | Description |
+|-----|------|----------|---------|-------------|
+| `model` | string | no | _(unset)_ | Pin a specific AI model for every bridge channel.  When set, smart routing is **suppressed** for those turns — the configured model is used as a hard default.  A per-message `$OVERRIDE(model=<x>)` directive still wins and likewise skips routing.  Useful when bridge traffic (e.g. an editor's agent session) should land on a different tier than chat traffic.  Accepts a provider name from `providers:` or a bare model id. |
+
+```yaml
+channels:
+  bridge:
+    model: "opus"                  # every bridge message uses opus
+
+  # or a named provider variant from the providers: block:
+  bridge:
+    model: "claude-opus-tmux"
+```
+
+Resolution order for bridge channels (highest priority last):
+
+1. `ai.model` / `ai.provider` global default
+2. `channels.bridge.model` (this section) — suppresses routing
+3. `routing.*` smart routing — only consulted if step 2 is unset
+4. `$OVERRIDE(model=<x>)` in the message body — always wins
+
 ### `channels.local`
 
 Provides a stdin/stdout interactive CLI channel.

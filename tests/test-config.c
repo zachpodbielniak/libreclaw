@@ -2853,6 +2853,53 @@ test_config_attachments_negative_values_clamped(void)
 }
 
 /* ========================================================================= */
+/* channels.bridge.model (Since 0.21.0)                                       */
+/* ========================================================================= */
+
+static const gchar *TEST_CONFIG_BRIDGE_MODEL =
+    "agent:\n"
+    "  name: bridge-model\n"
+    "  workspace: /tmp/test-bridge-model\n"
+    "\n"
+    "ai:\n"
+    "  model: sonnet\n"
+    "\n"
+    "channels:\n"
+    "  bridge:\n"
+    "    model: \"opus\"\n";
+
+static const gchar *TEST_CONFIG_BRIDGE_NO_MODEL =
+    "agent:\n"
+    "  name: bridge-no-model\n"
+    "  workspace: /tmp/test-bridge-no-model\n"
+    "\n"
+    "channels:\n"
+    "  bridge:\n"
+    "    enabled: true\n";
+
+static void
+test_config_bridge_channel_model_set(void)
+{
+    g_autoptr(LcConfig) cfg = load_yaml_string(TEST_CONFIG_BRIDGE_MODEL);
+    const gchar *model;
+
+    g_assert_nonnull(cfg);
+    model = lc_config_get_channel_string(cfg, "bridge", "model");
+    g_assert_cmpstr(model, ==, "opus");
+}
+
+static void
+test_config_bridge_channel_model_absent(void)
+{
+    g_autoptr(LcConfig) cfg = load_yaml_string(TEST_CONFIG_BRIDGE_NO_MODEL);
+    const gchar *model;
+
+    g_assert_nonnull(cfg);
+    model = lc_config_get_channel_string(cfg, "bridge", "model");
+    g_assert_null(model);
+}
+
+/* ========================================================================= */
 /* main                                                                      */
 /* ========================================================================= */
 
@@ -2992,6 +3039,11 @@ main(int argc, char *argv[])
                     test_config_attachments_disabled);
     g_test_add_func("/config/attachments/negative-values-clamped",
                     test_config_attachments_negative_values_clamped);
+
+    g_test_add_func("/config/bridge-channel-model/set",
+                    test_config_bridge_channel_model_set);
+    g_test_add_func("/config/bridge-channel-model/absent",
+                    test_config_bridge_channel_model_absent);
 
     return g_test_run();
 }

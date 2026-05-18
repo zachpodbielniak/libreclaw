@@ -4943,6 +4943,40 @@ process_msg_after_stt(SttCtx *ctx, gchar *transcript)
         }
     }
 
+    /* Apply per-channel default for bridge channels (Since 0.21.0).
+     *
+     * `channels.bridge.model` overrides the global default for every
+     * channel whose id starts with "bridge:".  When set, smart routing
+     * is bypassed for that channel — the configured model is used as
+     * a hard pin unless a per-message $OVERRIDE(model=...) directive
+     * supersedes it below.  Bridge channels don't have a stable room
+     * id (each remote tool host picks its own), so this is the
+     * coarsest knob that still distinguishes bridge traffic from the
+     * global default. */
+    {
+        const gchar *msg_channel_id;
+        msg_channel_id = lc_inbound_message_get_channel_id(filtered_msg);
+        if (msg_channel_id != NULL
+            && g_str_has_prefix(msg_channel_id, "bridge:"))
+        {
+            const gchar *bridge_model;
+            bridge_model = lc_config_get_channel_string(
+                self->config, "bridge", "model");
+            if (bridge_model != NULL && bridge_model[0] != '\0') {
+                apply_provider_to_session(self, session, bridge_model);
+                lc_session_set_last_route_decision(session, NULL);
+                /* Suppress smart routing for this turn — the config
+                 * pin is the intended decision.  $OVERRIDE below can
+                 * still win because it runs after this and also flips
+                 * the guard. */
+                has_prompt_override = TRUE;
+                g_debug("channels.bridge.model='%s' applied for channel "
+                        "'%s' (routing skipped)",
+                        bridge_model, msg_channel_id);
+            }
+        }
+    }
+
     /* Apply $OVERRIDE model (supersedes per-room config; skips routing) */
     if (prompt_override_model != NULL) {
         apply_provider_to_session(self, session, prompt_override_model);

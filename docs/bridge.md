@@ -319,6 +319,26 @@ avoid collisions when two bridges expose tools of the same name.
 `lc_bridge_tool_registry_lookup_route()` reverses the namespacing to
 find the bridge + endpoint that owns a given namespaced tool.
 
+## Per-channel model default (Since 0.21.0)
+
+`channels.bridge.model` in your libreclaw config pins the AI model
+for every accepted bridge connection.  When set, smart routing is
+suppressed for those turns — the configured model is used as a hard
+default unless a per-message `$OVERRIDE(model=<x>)` directive
+supersedes it (which itself also skips routing).
+
+```yaml
+channels:
+  bridge:
+    model: "opus"
+```
+
+This is the right knob when you want chat coming from cmacs (or any
+other bridge tool host) to land on a specific tier without affecting
+matrix or email traffic.  There is no per-bridge or per-room version
+of this setting yet — every accepted bridge gets the same default
+because remote tool hosts pick their own room ids on the wire.
+
 ## REST surface (Since 0.21.0)
 
 The same `LcBridgeToolRegistry` that the in-process AI flow consults is

@@ -244,6 +244,26 @@ channels:
     enabled: true
     # track_messages: true
 
+  # ── Bridge channel defaults (Since 0.21.0) ──
+  #
+  # Bridge connections register as dynamic channels with ids of the
+  # form "bridge:<key-name>:<seq>" — there is no fixed room id, so
+  # the per-room override mechanism above does not apply.
+  #
+  # `channels.bridge.model` pins the model for every bridge channel
+  # and SUPPRESSES smart routing on those turns.  A per-message
+  # $OVERRIDE(model=<x>) directive still wins (and likewise skips
+  # routing), so you can carve out one-off escalations without
+  # changing the default.
+  #
+  # Use this when you want the chat coming from cmacs / other tool
+  # hosts to land on a specific tier (e.g. always opus, or always a
+  # subscription-budget variant) without affecting matrix traffic.
+  #
+  # bridge:
+  #   model: "opus"
+  #   # model: "claude-opus-tmux"   # name from the providers: block
+
   # Email channel (IMAP + SMTP)
   # email:
   #   enabled: false
