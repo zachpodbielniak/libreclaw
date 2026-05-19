@@ -182,6 +182,41 @@ ai:
   model: "opus"
   default_effort: "medium"            # reasoning effort: low, medium, high, max
 
+  # ── Submit-retry knobs (claude-code-tmux only) ──────────────
+  #
+  # prompt_resend_interval_ms: how long the claude-code-tmux client
+  #   waits between submit-Enter keystrokes when the JSONL transcript
+  #   has not yet shown evidence the prompt was accepted (either as a
+  #   `type:"user"` entry or a `queue-operation`/enqueue). Also doubles
+  #   as the post-resume-picker dismiss wait before the prompt is
+  #   pasted. Default 2000 (ms).
+  #
+  # max_prompt_send_attempts: maximum number of submit-Enter keystrokes
+  #   the client will deliver before giving up and surfacing
+  #     "Prompt was pasted ... after N Enter keystroke(s)" as an error.
+  #   Default 5.
+  #
+  # prompt_send_exponential_backoff: bool, default true.  When true
+  #   (the default), each unconfirmed attempt waits double the previous
+  #   one — attempt N waits prompt_resend_interval_ms * 2^(N-1).  With
+  #   the defaults (2000 ms, 5 attempts) the total budget grows from a
+  #   flat 10 s to ~62 s (2 + 4 + 8 + 16 + 32 s), wide enough to ride
+  #   out claude auto-compacting a multi-megabyte resumed transcript.
+  #   When false, every attempt waits a flat prompt_resend_interval_ms
+  #   (the pre-0.20.4 behaviour) — total budget is interval × attempts.
+  #
+  #   When the resumed session JSONL is large (many MB) claude can take
+  #   longer to render its resume picker and re-load context than the
+  #   default budget covers, so the submit-Enter keystrokes land in a
+  #   busy TUI and never register.  Leaving exponential_backoff on (the
+  #   default) handles the common case; nudging interval or attempts up
+  #   widens it further for unusually slow hosts.
+  #
+  # tmux:
+  #   prompt_resend_interval_ms: 2000
+  #   max_prompt_send_attempts: 5
+  #   prompt_send_exponential_backoff: true
+  #
   # ── Debug knobs (claude-code-tmux only) ──────────────────
   #
   # debug_preserve_tmux: when true, the claude-code-tmux client will

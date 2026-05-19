@@ -1529,9 +1529,43 @@ apply_provider_to_session(
         AiCliClient *client = lc_session_get_ai_client(session);
         if (client != NULL && AI_IS_CLAUDE_TMUX_CLIENT(client))
         {
+            AiClaudeTmuxClient *tc = AI_CLAUDE_TMUX_CLIENT(client);
+            gint resend_ms;
+            gint max_attempts;
+            gint backoff_tri;
+
             ai_claude_tmux_client_set_debug_preserve_tmux(
-                AI_CLAUDE_TMUX_CLIENT(client),
-                lc_config_get_ai_debug_preserve_tmux(self->config));
+                tc, lc_config_get_ai_debug_preserve_tmux(self->config));
+
+            /*
+             * ai.tmux.{prompt_resend_interval_ms,max_prompt_send_attempts,
+             *          prompt_send_exponential_backoff}:
+             * only push to the client when the user actually set them
+             * — otherwise leave the ai-glib defaults untouched.  Each
+             * accessor returns -1 when the YAML key is absent or
+             * unparseable; positive ints / 0|1 mean "explicitly set".
+             * Together these widen the submit-retry budget for resumed
+             * sessions whose JSONL transcript has grown large enough
+             * that claude can't render the resume picker and reload
+             * context inside the default 2 s × 5 window.
+             */
+            resend_ms = lc_config_get_ai_tmux_prompt_resend_interval_ms(
+                self->config);
+            if (resend_ms > 0)
+                ai_claude_tmux_client_set_prompt_resend_interval_ms(
+                    tc, resend_ms);
+
+            max_attempts = lc_config_get_ai_tmux_max_prompt_send_attempts(
+                self->config);
+            if (max_attempts > 0)
+                ai_claude_tmux_client_set_max_prompt_send_attempts(
+                    tc, max_attempts);
+
+            backoff_tri = lc_config_get_ai_tmux_prompt_send_exponential_backoff(
+                self->config);
+            if (backoff_tri >= 0)
+                ai_claude_tmux_client_set_prompt_send_exponential_backoff(
+                    tc, backoff_tri != 0);
         }
     }
 }

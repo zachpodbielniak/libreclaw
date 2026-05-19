@@ -2900,6 +2900,134 @@ test_config_bridge_channel_model_absent(void)
 }
 
 /* ========================================================================= */
+/* ai.tmux.* — claude-code-tmux submit-retry knobs                           */
+/* ========================================================================= */
+
+static const gchar *TEST_CONFIG_AI_TMUX_SET =
+    "agent:\n"
+    "  name: tmux-knob-agent\n"
+    "ai:\n"
+    "  model: opus\n"
+    "  tmux:\n"
+    "    prompt_resend_interval_ms: 3500\n"
+    "    max_prompt_send_attempts: 8\n"
+    "    prompt_send_exponential_backoff: false\n";
+
+static const gchar *TEST_CONFIG_AI_TMUX_BACKOFF_TRUE =
+    "agent:\n"
+    "  name: tmux-knob-agent\n"
+    "ai:\n"
+    "  tmux:\n"
+    "    prompt_send_exponential_backoff: yes\n";
+
+static const gchar *TEST_CONFIG_AI_TMUX_BACKOFF_BAD =
+    "agent:\n"
+    "  name: tmux-knob-agent\n"
+    "ai:\n"
+    "  tmux:\n"
+    "    prompt_send_exponential_backoff: maybe\n";
+
+static const gchar *TEST_CONFIG_AI_TMUX_ABSENT =
+    "agent:\n"
+    "  name: tmux-knob-agent\n"
+    "ai:\n"
+    "  model: opus\n";
+
+static const gchar *TEST_CONFIG_AI_TMUX_INVALID =
+    "agent:\n"
+    "  name: tmux-knob-agent\n"
+    "ai:\n"
+    "  model: opus\n"
+    "  tmux:\n"
+    "    prompt_resend_interval_ms: not-a-number\n"
+    "    max_prompt_send_attempts: -3\n";
+
+static void
+test_config_ai_tmux_set(void)
+{
+    g_autoptr(LcConfig) cfg = load_yaml_string(TEST_CONFIG_AI_TMUX_SET);
+
+    g_assert_nonnull(cfg);
+    g_assert_cmpint(
+        lc_config_get_ai_tmux_prompt_resend_interval_ms(cfg), ==, 3500);
+    g_assert_cmpint(
+        lc_config_get_ai_tmux_max_prompt_send_attempts(cfg), ==, 8);
+    g_assert_cmpint(
+        lc_config_get_ai_tmux_prompt_send_exponential_backoff(cfg),
+        ==, 0);
+}
+
+static void
+test_config_ai_tmux_absent(void)
+{
+    /*
+     * Absent section returns -1 so the caller leaves the ai-glib
+     * property at its built-in default rather than clobbering it
+     * with 0.
+     */
+    g_autoptr(LcConfig) cfg = load_yaml_string(TEST_CONFIG_AI_TMUX_ABSENT);
+
+    g_assert_nonnull(cfg);
+    g_assert_cmpint(
+        lc_config_get_ai_tmux_prompt_resend_interval_ms(cfg), ==, -1);
+    g_assert_cmpint(
+        lc_config_get_ai_tmux_max_prompt_send_attempts(cfg), ==, -1);
+    g_assert_cmpint(
+        lc_config_get_ai_tmux_prompt_send_exponential_backoff(cfg),
+        ==, -1);
+}
+
+static void
+test_config_ai_tmux_invalid(void)
+{
+    /*
+     * Garbage values (non-numeric, zero, negative) must also surface
+     * as -1 so they don't poison the client with a 0 ms / 0 attempts
+     * configuration that would deadlock submission.
+     */
+    g_autoptr(LcConfig) cfg = load_yaml_string(TEST_CONFIG_AI_TMUX_INVALID);
+
+    g_assert_nonnull(cfg);
+    g_assert_cmpint(
+        lc_config_get_ai_tmux_prompt_resend_interval_ms(cfg), ==, -1);
+    g_assert_cmpint(
+        lc_config_get_ai_tmux_max_prompt_send_attempts(cfg), ==, -1);
+}
+
+static void
+test_config_ai_tmux_backoff_true(void)
+{
+    /*
+     * "yes" must parse the same as "true"/"1" → returns 1, the
+     * tri-state encoding of "explicitly enabled".
+     */
+    g_autoptr(LcConfig) cfg =
+        load_yaml_string(TEST_CONFIG_AI_TMUX_BACKOFF_TRUE);
+
+    g_assert_nonnull(cfg);
+    g_assert_cmpint(
+        lc_config_get_ai_tmux_prompt_send_exponential_backoff(cfg),
+        ==, 1);
+}
+
+static void
+test_config_ai_tmux_backoff_invalid(void)
+{
+    /*
+     * An unparseable value (not true/false/yes/no/1/0) is treated as
+     * absent — returns -1 so the ai-glib default (backoff ON) stays
+     * in force, instead of silently disabling it.
+     */
+    g_autoptr(LcConfig) cfg =
+        load_yaml_string(TEST_CONFIG_AI_TMUX_BACKOFF_BAD);
+
+    g_assert_nonnull(cfg);
+    g_assert_cmpint(
+        lc_config_get_ai_tmux_prompt_send_exponential_backoff(cfg),
+        ==, -1);
+}
+
+/* ========================================================================= */
 /* main                                                                      */
 /* ========================================================================= */
 
@@ -3044,6 +3172,17 @@ main(int argc, char *argv[])
                     test_config_bridge_channel_model_set);
     g_test_add_func("/config/bridge-channel-model/absent",
                     test_config_bridge_channel_model_absent);
+
+    g_test_add_func("/config/ai-tmux/set",
+                    test_config_ai_tmux_set);
+    g_test_add_func("/config/ai-tmux/absent",
+                    test_config_ai_tmux_absent);
+    g_test_add_func("/config/ai-tmux/invalid",
+                    test_config_ai_tmux_invalid);
+    g_test_add_func("/config/ai-tmux/backoff-true",
+                    test_config_ai_tmux_backoff_true);
+    g_test_add_func("/config/ai-tmux/backoff-invalid",
+                    test_config_ai_tmux_backoff_invalid);
 
     return g_test_run();
 }

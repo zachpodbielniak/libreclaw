@@ -740,6 +740,95 @@ lc_config_get_ai_debug_preserve_tmux(LcConfig *self)
         || g_ascii_strcasecmp(val, "1") == 0;
 }
 
+/*
+ * Common helper for the two ai.tmux.* integer knobs.  Returns -1 when
+ * the key is absent or fails to parse — callers leave the ai-glib
+ * property at its built-in default in that case.
+ */
+static gint
+read_ai_tmux_int(LcConfig *self, const gchar *member)
+{
+    YamlMapping *ai;
+    YamlMapping *tmux;
+    const gchar *val;
+    gchar       *end = NULL;
+    gint64       parsed;
+
+    if (self->root == NULL)
+        return -1;
+
+    ai = yaml_mapping_get_mapping_member(self->root, "ai");
+    if (ai == NULL)
+        return -1;
+
+    tmux = yaml_mapping_get_mapping_member(ai, "tmux");
+    if (tmux == NULL)
+        return -1;
+
+    val = yaml_mapping_get_string_member(tmux, member);
+    if (val == NULL || val[0] == '\0')
+        return -1;
+
+    parsed = g_ascii_strtoll(val, &end, 10);
+    if (end == val || parsed <= 0 || parsed > G_MAXINT)
+        return -1;
+
+    return (gint)parsed;
+}
+
+gint
+lc_config_get_ai_tmux_prompt_resend_interval_ms(LcConfig *self)
+{
+    g_return_val_if_fail(LC_IS_CONFIG(self), -1);
+    return read_ai_tmux_int(self, "prompt_resend_interval_ms");
+}
+
+gint
+lc_config_get_ai_tmux_max_prompt_send_attempts(LcConfig *self)
+{
+    g_return_val_if_fail(LC_IS_CONFIG(self), -1);
+    return read_ai_tmux_int(self, "max_prompt_send_attempts");
+}
+
+gint
+lc_config_get_ai_tmux_prompt_send_exponential_backoff(LcConfig *self)
+{
+    YamlMapping *ai;
+    YamlMapping *tmux;
+    const gchar *val;
+
+    g_return_val_if_fail(LC_IS_CONFIG(self), -1);
+
+    if (self->root == NULL)
+        return -1;
+
+    ai = yaml_mapping_get_mapping_member(self->root, "ai");
+    if (ai == NULL)
+        return -1;
+
+    tmux = yaml_mapping_get_mapping_member(ai, "tmux");
+    if (tmux == NULL)
+        return -1;
+
+    val = yaml_mapping_get_string_member(tmux,
+        "prompt_send_exponential_backoff");
+    if (val == NULL || val[0] == '\0')
+        return -1;
+
+    if (g_ascii_strcasecmp(val, "true") == 0
+        || g_ascii_strcasecmp(val, "yes") == 0
+        || g_ascii_strcasecmp(val, "1") == 0)
+        return 1;
+
+    if (g_ascii_strcasecmp(val, "false") == 0
+        || g_ascii_strcasecmp(val, "no") == 0
+        || g_ascii_strcasecmp(val, "0") == 0)
+        return 0;
+
+    /* Unparseable — leave the ai-glib default in force. */
+    return -1;
+}
+
 /* ---- Search section ---- */
 
 /**

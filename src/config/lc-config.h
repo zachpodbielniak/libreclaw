@@ -217,6 +217,58 @@ gboolean
 lc_config_get_ai_debug_preserve_tmux(LcConfig *self);
 
 /**
+ * lc_config_get_ai_tmux_prompt_resend_interval_ms:
+ * @self: an #LcConfig
+ *
+ * Returns "ai.tmux.prompt_resend_interval_ms" — how long the
+ * claude-tmux client waits between submit-Enter retries before
+ * declaring the keystroke swallowed.  Also doubles as the post
+ * resume-picker dismiss wait.
+ *
+ * Returns: the configured value, or -1 if absent (caller should
+ *   leave the underlying property at its ai-glib default).
+ *
+ * Since: 0.20.4
+ */
+gint
+lc_config_get_ai_tmux_prompt_resend_interval_ms(LcConfig *self);
+
+/**
+ * lc_config_get_ai_tmux_max_prompt_send_attempts:
+ * @self: an #LcConfig
+ *
+ * Returns "ai.tmux.max_prompt_send_attempts" — the maximum number of
+ * submit-Enter keystrokes the claude-tmux client will deliver before
+ * giving up on a pasted prompt.
+ *
+ * Returns: the configured value, or -1 if absent (caller should
+ *   leave the underlying property at its ai-glib default).
+ *
+ * Since: 0.20.4
+ */
+gint
+lc_config_get_ai_tmux_max_prompt_send_attempts(LcConfig *self);
+
+/**
+ * lc_config_get_ai_tmux_prompt_send_exponential_backoff:
+ * @self: an #LcConfig
+ *
+ * Returns "ai.tmux.prompt_send_exponential_backoff" — whether the
+ * claude-tmux client should double its per-attempt wait between
+ * submit-Enter retries (TRUE, the default) or wait a flat
+ * prompt_resend_interval_ms every attempt (FALSE).
+ *
+ * Returns: 1 when the YAML explicitly enables backoff (true/yes/1),
+ *   0 when it explicitly disables it (false/no/0), or -1 when the
+ *   key is absent or unparseable (caller should leave the underlying
+ *   property at its ai-glib default, which is TRUE).
+ *
+ * Since: 0.20.4
+ */
+gint
+lc_config_get_ai_tmux_prompt_send_exponential_backoff(LcConfig *self);
+
+/**
  * lc_config_get_ai_model:
  * @self: an #LcConfig
  *
