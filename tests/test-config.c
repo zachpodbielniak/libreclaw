@@ -1183,6 +1183,86 @@ test_config_ai_models_chain(void)
     g_unlink(path);
 }
 
+/*
+ * Chain entries that match ai.providers names must be resolved to the
+ * provider's `model:` field (same resolution the singular getter does)
+ * so the fallback chain reaches the AI client with real model
+ * identifiers, not bare aliases that claude maps to wrong window sizes.
+ *
+ * Unmatched entries must pass through verbatim so literal model strings
+ * still work alongside named-provider entries.
+ */
+static const gchar *TEST_CONFIG_MODEL_CHAIN_RESOLVES =
+    "agent:\n"
+    "  name: chain-resolve\n"
+    "\n"
+    "ai:\n"
+    "  providers:\n"
+    "    - name: opus\n"
+    "      provider: claude-code\n"
+    "      model: \"claude-opus-4-7[1m]\"\n"
+    "    - name: sonnet\n"
+    "      provider: claude-code\n"
+    "      model: \"claude-sonnet-4-6\"\n"
+    "    - name: noname\n"
+    "      provider: claude-code\n"
+    "  default: opus\n"
+    "  model:\n"
+    "    - opus\n"
+    "    - sonnet\n"
+    "    - haiku\n"
+    "    - noname\n"
+    "    - claude-opus-4-7[1m]\n";
+
+static void
+test_config_ai_models_chain_resolves(void)
+{
+    g_autoptr(LcConfig) config = NULL;
+    g_autoptr(GError)   error  = NULL;
+    g_autofree gchar   *path   = NULL;
+    gboolean            ret;
+    GStrv               models;
+
+    ret = write_temp_config_str(TEST_CONFIG_MODEL_CHAIN_RESOLVES,
+                                 &path, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+
+    config = lc_config_new();
+    ret = lc_config_load_from_path(config, path, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+
+    /* Singular getter resolves to the default provider's model */
+    g_assert_cmpstr(lc_config_get_ai_model(config), ==,
+                    "claude-opus-4-7[1m]");
+
+    /* Chain getter must resolve names through ai.providers, identical
+     * to the singular getter — this is the regression Fai caught. */
+    models = lc_config_get_ai_models(config);
+    g_assert_nonnull(models);
+
+    /* "opus" → matched provider → model string */
+    g_assert_cmpstr(models[0], ==, "claude-opus-4-7[1m]");
+
+    /* "sonnet" → matched provider → model string */
+    g_assert_cmpstr(models[1], ==, "claude-sonnet-4-6");
+
+    /* "haiku" → no matching provider → verbatim pass-through */
+    g_assert_cmpstr(models[2], ==, "haiku");
+
+    /* "noname" → matches a provider that has no model: field → falls
+     * back to the bare name (nothing to resolve to) */
+    g_assert_cmpstr(models[3], ==, "noname");
+
+    /* "claude-opus-4-7[1m]" → no matching provider name → verbatim */
+    g_assert_cmpstr(models[4], ==, "claude-opus-4-7[1m]");
+
+    g_assert_null(models[5]);
+
+    g_unlink(path);
+}
+
 /* ========================================================================= */
 /* Config hot-reload                                                         */
 /* ========================================================================= */
@@ -3082,6 +3162,8 @@ main(int argc, char *argv[])
                     test_config_ai_models_single);
     g_test_add_func("/config/ai-models-chain",
                     test_config_ai_models_chain);
+    g_test_add_func("/config/ai-models-chain-resolves",
+                    test_config_ai_models_chain_resolves);
 
     /* hot-reload */
     g_test_add_func("/config/get-path",

@@ -951,13 +951,62 @@ lc_config_get_ai_default_effort(LcConfig *self)
     return yaml_mapping_get_string_member(ai, "default_effort");
 }
 
+/*
+ * Resolve a chain entry through the providers list.  If @name matches
+ * a provider's `name:` field, returns the provider's `model:` string
+ * (the same resolution lc_config_get_ai_model() performs for the
+ * singular case).  If no provider matches, returns @name verbatim so
+ * literal model strings (e.g. "claude-opus-4-7[1m]") still work.
+ *
+ * Returns a newly-allocated string in either case; caller owns it.
+ */
+static gchar *
+resolve_chain_entry(LcConfig *self, const gchar *name)
+{
+    GPtrArray *providers;
+    guint      i;
+
+    if (name == NULL)
+        return NULL;
+
+    providers = lc_config_get_ai_providers(self);
+    if (providers == NULL)
+        return g_strdup(name);
+
+    for (i = 0; i < providers->len; i++) {
+        LcProviderConfig *pc;
+        const gchar      *pc_name;
+        const gchar      *pc_model;
+
+        pc      = g_ptr_array_index(providers, i);
+        pc_name = lc_provider_config_get_name(pc);
+        if (pc_name == NULL || !g_str_equal(pc_name, name))
+            continue;
+
+        pc_model = lc_provider_config_get_model(pc);
+        /* If the provider exists but has no model: field, fall back to
+         * the bare name — there's nothing to resolve to. */
+        return g_strdup(pc_model != NULL ? pc_model : name);
+    }
+
+    return g_strdup(name);
+}
+
 /**
  * lc_config_get_ai_models:
  * @self: an #LcConfig
  *
  * Returns the model chain. If ai.model is a scalar, wraps it in a
  * single-element GStrv. If it is a YAML sequence, converts all
- * entries. The result is cached.
+ * entries. Each entry is resolved through the ai.providers list:
+ * names that match a configured provider are replaced with that
+ * provider's `model:` string (the same resolution the singular
+ * lc_config_get_ai_model() performs), so `ai.model: ["opus","sonnet"]`
+ * paired with `ai.providers` entries named "opus"/"sonnet" yields the
+ * actual model identifiers downstream rather than bare aliases.
+ * Entries that don't match any provider are passed through verbatim,
+ * so literal model strings (e.g. "claude-opus-4-7[1m]") still work.
+ * The result is cached.
  *
  * Returns: (transfer none) (nullable): a %NULL-terminated string array
  */
@@ -992,7 +1041,7 @@ lc_config_get_ai_models(LcConfig *self)
             return NULL;
 
         self->ai_models = g_new0(gchar *, 2);
-        self->ai_models[0] = g_strdup(val);
+        self->ai_models[0] = resolve_chain_entry(self, val);
         self->ai_models[1] = NULL;
     } else if (yaml_node_get_node_type(model_node) == YAML_NODE_SEQUENCE) {
         /* Sequence of model strings */
@@ -1015,7 +1064,7 @@ lc_config_get_ai_models(LcConfig *self)
 
             elem = yaml_sequence_get_element(seq, i);
             val  = yaml_node_get_string(elem);
-            self->ai_models[i] = g_strdup(val);
+            self->ai_models[i] = resolve_chain_entry(self, val);
         }
         self->ai_models[len] = NULL;
     }
