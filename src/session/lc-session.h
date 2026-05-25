@@ -555,4 +555,29 @@ lc_session_classify_ai_response(
     const gchar *response_text
 );
 
+/**
+ * lc_session_is_non_answer_artifact:
+ * @response_text: (nullable): an AI response body, as returned by
+ *   ai_response_get_text() — may be %NULL
+ *
+ * Returns %TRUE when @response_text is a known degenerate non-answer
+ * the model sometimes emits in place of an actual reply, most commonly
+ * after an auto-compaction summarised the original question away:
+ *
+ *   - "No response requested"
+ *   - "No response needed"
+ *   - "No response required"
+ *
+ * Comparison is case-insensitive, ignores surrounding whitespace and
+ * a single trailing period.  Pure function with no side effects —
+ * intended for unit tests and as the trigger for the session-level
+ * non-answer recovery retry.
+ *
+ * Returns: %TRUE if @response_text is a known non-answer artifact
+ *
+ * Since: 0.21.3
+ */
+gboolean
+lc_session_is_non_answer_artifact(const gchar *response_text);
+
 G_END_DECLS

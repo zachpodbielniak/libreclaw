@@ -804,6 +804,102 @@ test_classify_every_stop_reason_is_classified(void)
 }
 
 /* ========================================================================= */
+/* Tests for lc_session_is_non_answer_artifact()                             */
+/* ========================================================================= */
+
+static void
+test_non_answer_null(void)
+{
+    g_assert_false(lc_session_is_non_answer_artifact(NULL));
+}
+
+static void
+test_non_answer_empty(void)
+{
+    g_assert_false(lc_session_is_non_answer_artifact(""));
+}
+
+static void
+test_non_answer_exact_lowercase(void)
+{
+    g_assert_true(lc_session_is_non_answer_artifact("no response requested"));
+}
+
+static void
+test_non_answer_with_period(void)
+{
+    /* The exact emission seen in the wild — exact text Fai produced. */
+    g_assert_true(
+        lc_session_is_non_answer_artifact("No response requested."));
+}
+
+static void
+test_non_answer_mixed_case(void)
+{
+    g_assert_true(
+        lc_session_is_non_answer_artifact("NO RESPONSE REQUESTED"));
+    g_assert_true(
+        lc_session_is_non_answer_artifact("No Response Requested"));
+}
+
+static void
+test_non_answer_whitespace(void)
+{
+    /* Leading/trailing whitespace must be stripped before matching. */
+    g_assert_true(
+        lc_session_is_non_answer_artifact("  No response requested.  "));
+    g_assert_true(
+        lc_session_is_non_answer_artifact("\n\tNo response requested\n"));
+}
+
+static void
+test_non_answer_needed_variant(void)
+{
+    g_assert_true(
+        lc_session_is_non_answer_artifact("No response needed."));
+    g_assert_true(
+        lc_session_is_non_answer_artifact("no response needed"));
+}
+
+static void
+test_non_answer_required_variant(void)
+{
+    g_assert_true(
+        lc_session_is_non_answer_artifact("No response required"));
+    g_assert_true(
+        lc_session_is_non_answer_artifact("NO RESPONSE REQUIRED."));
+}
+
+static void
+test_non_answer_embedded_phrase_is_not_artifact(void)
+{
+    /*
+     * If the model emits the phrase as PART of a longer reply (e.g.
+     * "No response requested — but here's what I found anyway: ..."),
+     * that's a legitimate response and must NOT be retried.  Match is
+     * on the full normalised text, not substring.
+     */
+    g_assert_false(lc_session_is_non_answer_artifact(
+        "No response requested — but here is what I found: ..."));
+    g_assert_false(lc_session_is_non_answer_artifact(
+        "The user said 'no response needed' so I waited."));
+}
+
+static void
+test_non_answer_legitimate_response(void)
+{
+    /* Ordinary content must not match. */
+    g_assert_false(
+        lc_session_is_non_answer_artifact("Hello, world!"));
+    g_assert_false(
+        lc_session_is_non_answer_artifact(
+            "Fiber-to-the-home uses single-mode optical fiber and "
+            "typically delivers 1 Gbps symmetric or higher."));
+    g_assert_false(lc_session_is_non_answer_artifact("Yes."));
+    g_assert_false(lc_session_is_non_answer_artifact("No."));
+}
+
+/* ========================================================================= */
 /* main                                                                      */
 /* ========================================================================= */
 
@@ -877,6 +973,27 @@ main(int argc, char *argv[])
                     test_classify_does_not_mutate_response);
     g_test_add_func("/session/classify-response/every-stop-reason",
                     test_classify_every_stop_reason_is_classified);
+
+    g_test_add_func("/session/non-answer-artifact/null",
+                    test_non_answer_null);
+    g_test_add_func("/session/non-answer-artifact/empty",
+                    test_non_answer_empty);
+    g_test_add_func("/session/non-answer-artifact/exact-lowercase",
+                    test_non_answer_exact_lowercase);
+    g_test_add_func("/session/non-answer-artifact/with-period",
+                    test_non_answer_with_period);
+    g_test_add_func("/session/non-answer-artifact/mixed-case",
+                    test_non_answer_mixed_case);
+    g_test_add_func("/session/non-answer-artifact/whitespace",
+                    test_non_answer_whitespace);
+    g_test_add_func("/session/non-answer-artifact/needed-variant",
+                    test_non_answer_needed_variant);
+    g_test_add_func("/session/non-answer-artifact/required-variant",
+                    test_non_answer_required_variant);
+    g_test_add_func("/session/non-answer-artifact/embedded-no-false-positive",
+                    test_non_answer_embedded_phrase_is_not_artifact);
+    g_test_add_func("/session/non-answer-artifact/legitimate-response",
+                    test_non_answer_legitimate_response);
 
     return g_test_run();
 }

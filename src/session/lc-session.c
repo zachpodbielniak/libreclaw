@@ -797,6 +797,52 @@ lc_session_classify_ai_response(
 }
 
 /*
+ * Known degenerate non-answer phrases the model sometimes emits in
+ * place of a real reply — most commonly after an auto-compaction has
+ * summarised the user's question away, leaving the model thinking
+ * there is nothing to answer.  Listed in lowercase; the matcher
+ * lowercases @response_text before comparing.
+ */
+static const gchar * const NON_ANSWER_ARTIFACTS[] = {
+    "no response requested",
+    "no response needed",
+    "no response required",
+    NULL
+};
+
+gboolean
+lc_session_is_non_answer_artifact(const gchar *response_text)
+{
+    g_autofree gchar *folded = NULL;
+    gsize len;
+    guint i;
+
+    if (response_text == NULL || response_text[0] == '\0')
+        return FALSE;
+
+    /*
+     * Normalise for comparison: strip leading/trailing whitespace,
+     * lowercase, then drop a single trailing '.' if present.  The
+     * model's exact emission seen in the wild has been
+     * "No response requested." but variants without the period and
+     * with different casing are equally degenerate, so accept all.
+     */
+    folded = g_ascii_strdown(response_text, -1);
+    g_strstrip(folded);
+
+    len = strlen(folded);
+    if (len > 0 && folded[len - 1] == '.')
+        folded[len - 1] = '\0';
+
+    for (i = 0; NON_ANSWER_ARTIFACTS[i] != NULL; i++) {
+        if (g_strcmp0(folded, NON_ANSWER_ARTIFACTS[i]) == 0)
+            return TRUE;
+    }
+
+    return FALSE;
+}
+
+/*
  * Thread function for processing a message synchronously via the
  * AI CLI client. Runs in a GTask worker thread to avoid blocking
  * the main loop.
@@ -1078,6 +1124,63 @@ process_message_thread_func(
         self->state = LC_SESSION_STATE_ERROR;
         g_task_return_error(task, error);
         return;
+    }
+
+    /*
+     * Non-answer artifact recovery: occasionally the model emits
+     * "No response requested." (or a near-variant) in place of an
+     * actual answer — almost always after an auto-compaction
+     * summarised the user's question away.  Re-prompt once with the
+     * original question in fresh context so the model has it
+     * regardless of what was summarised.  Bounded to one retry to
+     * avoid burning turns if the model genuinely intends no answer
+     * — if the retry also produces an artifact, fall through to the
+     * normal classifier path so the user at least sees the artifact
+     * instead of an endless silent loop.
+     */
+    if (response != NULL &&
+        lc_session_is_non_answer_artifact(response_text))
+    {
+        g_autoptr(AiMessage) retry_msg = NULL;
+        g_autofree gchar    *retry_body = NULL;
+        GList               *retry_messages = NULL;
+
+        g_warning("Session '%s': model emitted non-answer artifact "
+                  "(\"%s\") — re-prompting once with the original "
+                  "question included",
+                  self->session_key, response_text);
+
+        retry_body = g_strdup_printf(
+            "Your previous response was \"%s\", which is not an "
+            "actual answer.  The user's original message was:\n\n"
+            "%s\n\n"
+            "Please answer that question directly.",
+            response_text, final_body);
+
+        retry_msg = ai_message_new_user(retry_body);
+        retry_messages = g_list_append(NULL, retry_msg);
+
+        /* Drop the dud response + its text before retrying so the
+         * autofree/autoptr cleanup doesn't double-free when we reassign. */
+        g_clear_object(&response);
+        g_free(response_text);
+        response_text = NULL;
+
+        response = ai_cli_client_chat_sync(
+            cli_client, retry_messages, cancellable, &error);
+
+        g_list_free(retry_messages);
+
+        if (error != NULL) {
+            g_warning("Session '%s': non-answer retry failed: %s",
+                      self->session_key, error->message);
+            self->state = LC_SESSION_STATE_ERROR;
+            g_task_return_error(task, error);
+            return;
+        }
+
+        if (response != NULL)
+            response_text = ai_response_get_text(response);
     }
 
     /*
