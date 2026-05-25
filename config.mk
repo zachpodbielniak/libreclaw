@@ -7,7 +7,7 @@
 PROJECT_NAME = libreclaw
 VERSION_MAJOR = 0
 VERSION_MINOR = 21
-VERSION_MICRO = 3
+VERSION_MICRO = 4
 VERSION = $(VERSION_MAJOR).$(VERSION_MINOR).$(VERSION_MICRO)
 
 # Installation paths
@@ -31,10 +31,12 @@ PKG_DEPS = glib-2.0 gobject-2.0 gio-2.0 gio-unix-2.0 gmodule-2.0 libsoup-3.0 jso
 PKG_CFLAGS := $(shell pkg-config --cflags $(PKG_DEPS))
 PKG_LIBS := $(shell pkg-config --libs $(PKG_DEPS))
 
-# ai-glib (bundled under deps/ai-glib, built as static lib)
+# ai-glib (bundled under deps/ai-glib, built as static lib).
+# Always built with DEBUG=0 — deps use release output regardless of parent DEBUG.
 AI_GLIB_DIR = deps/ai-glib
-AI_GLIB_STATIC = $(AI_GLIB_DIR)/build/libai-glib-1.0.a
-AI_GLIB_CFLAGS = -I$(AI_GLIB_DIR)/src -I$(AI_GLIB_DIR)/build
+AI_GLIB_OUTDIR = $(AI_GLIB_DIR)/build/release
+AI_GLIB_STATIC = $(AI_GLIB_OUTDIR)/libai-glib-1.0.a
+AI_GLIB_CFLAGS = -I$(AI_GLIB_DIR)/src -I$(AI_GLIB_OUTDIR)
 AI_GLIB_LIBS = $(AI_GLIB_STATIC)
 
 # yaml-glib (bundled under deps/yaml-glib, built as static lib)

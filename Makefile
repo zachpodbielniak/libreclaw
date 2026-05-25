@@ -204,7 +204,7 @@ include rules.mk
 # Build bundled dependencies
 $(AI_GLIB_STATIC):
 	@echo "Building ai-glib..."
-	$(MAKE) -C $(AI_GLIB_DIR) static
+	$(MAKE) -C $(AI_GLIB_DIR) static DEBUG=0
 
 $(YAML_GLIB_STATIC):
 	@echo "Building yaml-glib..."
@@ -514,7 +514,7 @@ $(GIR_FILE): $(LIB_SHARED) $(PUBLIC_HEADERS) | $(OUTDIR)
 		--pkg glib-2.0 --pkg gobject-2.0 --pkg gio-2.0 \
 		--pkg json-glib-1.0 --pkg libsoup-3.0 \
 		-I$(SRCDIR) -I$(OUTDIR) \
-		-I$(AI_GLIB_DIR)/src -I$(AI_GLIB_DIR)/build \
+		-I$(AI_GLIB_DIR)/src -I$(AI_GLIB_OUTDIR) \
 		-I$(YAML_GLIB_DIR)/src \
 		-I$(PODOMATION_DIR)/src -I$(PODOMATION_OUTDIR) \
 		-I$(PODOMATION_DIR)/src/module \

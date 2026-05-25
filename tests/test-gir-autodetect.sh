@@ -11,9 +11,13 @@
 # GIR is enabled and .gir/.typelib are generated.  Explicit GIR=0 /
 # GIR=1 on the command line always override the auto-detection.
 #
-# This script uses `make -n` (dry-run) to inspect what the build
-# WOULD do without actually compiling, and asserts the four relevant
-# scenarios.
+# This script uses `make -B -n` (always-make + dry-run) to inspect
+# what the build WOULD do from a clean state without actually
+# compiling, and asserts the four relevant scenarios.  -B is required
+# so the assertions still fire after a prior real build has already
+# produced an up-to-date .gir/.typelib (otherwise dry-run would
+# truthfully report "Nothing to be done" and elide the recipe we are
+# trying to inspect).
 
 set -euo pipefail
 
@@ -146,7 +150,7 @@ printf '%s========================================%s\n' "${YELLOW}" "${RESET}"
 # Expected: the auto-disabled message appears when invoking gir target.
 # -------------------------------------------------------------------
 if [[ ${SKIP_ABSENT} -eq 0 ]]; then
-	out="$(PATH="${PATH_NO_GIR}" make -n gir 2>&1 || true)"
+	out="$(PATH="${PATH_NO_GIR}" make -B -n gir 2>&1 || true)"
 	assert_contains \
 		"auto-detect disables GIR when g-ir-scanner is absent" \
 		"${out}" \
@@ -167,7 +171,7 @@ fi
 # Scenario 2: auto-detect ON (tool present, no explicit GIR)
 # Expected: dry-run shows g-ir-scanner invocation.
 # -------------------------------------------------------------------
-out="$(PATH="${PATH_WITH_GIR}" make -n gir 2>&1 || true)"
+out="$(PATH="${PATH_WITH_GIR}" make -B -n gir 2>&1 || true)"
 assert_contains \
 	"auto-detect enables GIR when g-ir-scanner is present" \
 	"${out}" \
@@ -183,7 +187,7 @@ assert_not_contains \
 # Expected: "GIR disabled (GIR=0)" message, NOT the auto-disabled one.
 # The explicit override must be distinguishable from auto-disable.
 # -------------------------------------------------------------------
-out="$(PATH="${PATH_WITH_GIR}" make -n gir GIR=0 2>&1 || true)"
+out="$(PATH="${PATH_WITH_GIR}" make -B -n gir GIR=0 2>&1 || true)"
 assert_contains \
 	"explicit GIR=0 produces the explicit-disable message" \
 	"${out}" \
@@ -203,9 +207,9 @@ assert_not_contains \
 # PATH (still demonstrates the override path).
 # -------------------------------------------------------------------
 if [[ ${SKIP_ABSENT} -eq 0 ]]; then
-	out="$(PATH="${PATH_NO_GIR}" make -n gir GIR=1 2>&1 || true)"
+	out="$(PATH="${PATH_NO_GIR}" make -B -n gir GIR=1 2>&1 || true)"
 else
-	out="$(PATH="${PATH_WITH_GIR}" make -n gir GIR=1 2>&1 || true)"
+	out="$(PATH="${PATH_WITH_GIR}" make -B -n gir GIR=1 2>&1 || true)"
 fi
 assert_contains \
 	"explicit GIR=1 forces GIR build regardless of detection" \
