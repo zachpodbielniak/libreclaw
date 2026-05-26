@@ -1064,7 +1064,7 @@ session:
 #
 # Generic and tool-host-agnostic: cmacs's "libreclaw-remote" mode is
 # the first consumer but any client speaking the v1 wire protocol
-# (documented in deps/libreclaw/docs/bridge.md) can connect.
+# (documented in deps/libreclaw/docs/bridge.org) can connect.
 #
 # The bridge runs on its own SoupServer separate from the REST API
 # so deployments can expose them on different network segments.
@@ -1133,7 +1133,7 @@ session:
 # }
 #
 # Issue the shim its own key (scopes: bridge.read + bridge.invoke).
-# See docs/bridge.md for the multi-user authz caveat — a single shim
+# See docs/bridge.org for the multi-user authz caveat — a single shim
 # key authorises every tool call that shim makes, with no per-user
 # scoping yet.
 

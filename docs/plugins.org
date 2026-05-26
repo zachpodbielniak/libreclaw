@@ -1,41 +1,30 @@
-# Plugin Development
+* Plugin Development
+This guide covers how to write, build, and install LibreClaw plugins. Plugins are shared objects (=.so=) that extend LibreClaw with new commands, message filters, or even entirely new channel backends.
 
-This guide covers how to write, build, and install LibreClaw plugins.
-Plugins are shared objects (`.so`) that extend LibreClaw with new
-commands, message filters, or even entirely new channel backends.
-
-## Overview
-
+** Overview
 The plugin system follows the GStreamer-style approach:
 
-1. A plugin is a `.so` file exporting a single `lc_plugin_register()`
-   function
-2. The returned GType must derive from `LcPlugin`
-3. The plugin manager auto-detects implemented interfaces to determine
-   capabilities
-4. Plugins are configured, then activated at startup, and deactivated
-   in reverse order at shutdown
+1. A plugin is a =.so= file exporting a single =lc_plugin_register()= function
+2. The returned GType must derive from =LcPlugin=
+3. The plugin manager auto-detects implemented interfaces to determine capabilities
+4. Plugins are configured, then activated at startup, and deactivated in reverse order at shutdown
 
-## Plugin Capabilities
-
+** Plugin Capabilities
 A plugin can implement one or more of these GInterfaces:
 
-| Interface | Purpose | When it runs |
-|-----------|---------|--------------|
-| `LcCommandHandler` | Respond to bot commands (e.g., `!ping`) | Before AI processing (short-circuits) |
-| `LcMessageFilter` | Modify or drop messages before/after AI | Before and after AI processing |
-| `LcChannel` | Add a new messaging backend | Registered with `LcChannelManager` |
+| Interface          | Purpose                                 | When it runs                          |
+|--------------------+-----------------------------------------+---------------------------------------|
+| =LcCommandHandler= | Respond to bot commands (e.g., =!ping=) | Before AI processing (short-circuits) |
+| =LcMessageFilter=  | Modify or drop messages before/after AI | Before and after AI processing        |
+| =LcChannel=        | Add a new messaging backend             | Registered with =LcChannelManager=    |
 
-The plugin manager detects these via `g_type_is_a()` -- you just
-implement the interface and it is automatically wired up.
+The plugin manager detects these via =g_type_is_a()= -- you just implement the interface and it is automatically wired up.
 
-## Minimal Example: Command Handler
+** Minimal Example: Command Handler
+This is the complete =!ping= example plugin from =plugins/example/=.
 
-This is the complete `!ping` example plugin from `plugins/example/`.
-
-### Header (`lc-plugin-example.h`)
-
-```c
+*** Header (=lc-plugin-example.h=)
+#+begin_src C
 /*
  * lc-plugin-example.h - Example !ping plugin
  *
@@ -53,11 +42,10 @@ G_DECLARE_FINAL_TYPE(LcPluginExample, lc_plugin_example,
                      LC, PLUGIN_EXAMPLE, LcPlugin)
 
 G_END_DECLS
-```
+#+end_src
 
-### Source (`lc-plugin-example.c`)
-
-```c
+*** Source (=lc-plugin-example.c=)
+#+begin_src C
 /*
  * lc-plugin-example.c - Example !ping plugin
  *
@@ -190,72 +178,59 @@ lc_plugin_register(void)
 {
     return LC_TYPE_PLUGIN_EXAMPLE;
 }
-```
+#+end_src
 
-## Key Concepts
+** Key Concepts
+*** The Entry Point
+Every plugin =.so= must export exactly one symbol:
 
-### The Entry Point
-
-Every plugin `.so` must export exactly one symbol:
-
-```c
+#+begin_src C
 G_MODULE_EXPORT GType lc_plugin_register(void);
-```
+#+end_src
 
-The returned GType must derive from `LcPlugin`. The plugin manager
-calls this to get the type, validates it, then instantiates it with
-`g_object_new()`.
+The returned GType must derive from =LcPlugin=. The plugin manager calls this to get the type, validates it, then instantiates it with =g_object_new()=.
 
-### Plugin ID
+*** Plugin ID
+The plugin ID is derived from the =.so= filename by stripping the =liblc-plugin-= prefix and =.so= suffix:
 
-The plugin ID is derived from the `.so` filename by stripping the
-`liblc-plugin-` prefix and `.so` suffix:
-
-| Filename | Plugin ID |
-|----------|-----------|
-| `liblc-plugin-example.so` | `example` |
-| `liblc-plugin-my-filter.so` | `my-filter` |
+| Filename                    | Plugin ID   |
+|-----------------------------+-------------|
+| =liblc-plugin-example.so=   | =example=   |
+| =liblc-plugin-my-filter.so= | =my-filter= |
 
 This ID is used for:
-- Per-plugin configuration keys in `config.yaml`
+
+- Per-plugin configuration keys in =config.yaml=
 - Logging and diagnostics
 - Internal tracking
 
-### Plugin Lifecycle
+*** Plugin Lifecycle
+1. *Load*: =g_module_open()= with =G_MODULE_BIND_LOCAL=
+2. *Resolve*: Find =lc_plugin_register= symbol
+3. *Validate*: Confirm returned GType derives from =LcPlugin=
+4. *Instantiate*: =g_object_new(plugin_type, NULL)=
+5. *Configure*: =lc_plugin_configure(plugin, config, plugin_id)= -- your plugin receives the full =LcConfig= and its ID
+6. *Interface detection*: Auto-detect =LcChannel=, =LcMessageFilter=, =LcCommandHandler= via =g_type_is_a()=
+7. *Activate*: =lc_plugin_activate(plugin)= -- return =TRUE= for success, =FALSE= to abort
+8. *Run*: Plugin is active for the lifetime of the process
+9. *Deactivate*: =lc_plugin_deactivate(plugin)= -- called in reverse load order during shutdown
 
-1. **Load**: `g_module_open()` with `G_MODULE_BIND_LOCAL`
-2. **Resolve**: Find `lc_plugin_register` symbol
-3. **Validate**: Confirm returned GType derives from `LcPlugin`
-4. **Instantiate**: `g_object_new(plugin_type, NULL)`
-5. **Configure**: `lc_plugin_configure(plugin, config, plugin_id)` --
-   your plugin receives the full `LcConfig` and its ID
-6. **Interface detection**: Auto-detect `LcChannel`,
-   `LcMessageFilter`, `LcCommandHandler` via `g_type_is_a()`
-7. **Activate**: `lc_plugin_activate(plugin)` -- return `TRUE` for
-   success, `FALSE` to abort
-8. **Run**: Plugin is active for the lifetime of the process
-9. **Deactivate**: `lc_plugin_deactivate(plugin)` -- called in reverse
-   load order during shutdown
+*** LcPlugin Base Class Vfuncs
+Override these in your =_class_init=:
 
-### LcPlugin Base Class Vfuncs
+| Vfunc             | Signature                                                  | Required | Description                                      |
+|-------------------+------------------------------------------------------------+----------+--------------------------------------------------|
+| =get_name=        | =const gchar * (*)(LcPlugin *)=                            | yes      | Human-readable plugin name                       |
+| =get_version=     | =const gchar * (*)(LcPlugin *)=                            | yes      | Version string (e.g., ="1.0.0"=)                 |
+| =get_description= | =const gchar * (*)(LcPlugin *)=                            | yes      | One-line description                             |
+| =configure=       | =void (*)(LcPlugin *, LcConfig *, const gchar *plugin_id)= | no       | Read config values during setup                  |
+| =activate=        | =gboolean (*)(LcPlugin *)=                                 | no       | Called after configure. Return =FALSE= to abort. |
+| =deactivate=      | =void (*)(LcPlugin *)=                                     | no       | Cleanup on shutdown                              |
 
-Override these in your `_class_init`:
+** Writing a Message Filter
+Message filters run in a priority-sorted chain. They can modify messages in-flight or drop them entirely.
 
-| Vfunc | Signature | Required | Description |
-|-------|-----------|----------|-------------|
-| `get_name` | `const gchar * (*)(LcPlugin *)` | yes | Human-readable plugin name |
-| `get_version` | `const gchar * (*)(LcPlugin *)` | yes | Version string (e.g., `"1.0.0"`) |
-| `get_description` | `const gchar * (*)(LcPlugin *)` | yes | One-line description |
-| `configure` | `void (*)(LcPlugin *, LcConfig *, const gchar *plugin_id)` | no | Read config values during setup |
-| `activate` | `gboolean (*)(LcPlugin *)` | no | Called after configure. Return `FALSE` to abort. |
-| `deactivate` | `void (*)(LcPlugin *)` | no | Cleanup on shutdown |
-
-## Writing a Message Filter
-
-Message filters run in a priority-sorted chain. They can modify
-messages in-flight or drop them entirely.
-
-```c
+#+begin_src C
 /* Implement the LcMessageFilter interface */
 
 static LcInboundMessage *
@@ -299,34 +274,27 @@ message_filter_iface_init(LcMessageFilterInterface *iface)
     iface->filter_outbound = my_filter_outbound;
     iface->get_priority    = my_filter_get_priority;
 }
-```
+#+end_src
 
-Register the interface in your `G_DEFINE_TYPE_WITH_CODE`:
+Register the interface in your =G_DEFINE_TYPE_WITH_CODE=:
 
-```c
+#+begin_src C
 G_DEFINE_TYPE_WITH_CODE(
     MyFilterPlugin, my_filter_plugin, LC_TYPE_PLUGIN,
     G_IMPLEMENT_INTERFACE(LC_TYPE_MESSAGE_FILTER,
                           message_filter_iface_init)
 )
-```
+#+end_src
 
-### Filter Rules
+*** Filter Rules
+- *Inbound filters* run after command handler checks, before the AI session. Returning =NULL= drops the message (AI never sees it). Returning a modified copy replaces the message.
+- *Outbound filters* run after the AI responds, before sending to the channel. Returning =NULL= suppresses the response.
+- *Priority*: Lower value = earlier in the chain. Default is 100. Two filters with the same priority have undefined relative order.
 
-- **Inbound filters** run after command handler checks, before the AI
-  session. Returning `NULL` drops the message (AI never sees it).
-  Returning a modified copy replaces the message.
-- **Outbound filters** run after the AI responds, before sending to
-  the channel. Returning `NULL` suppresses the response.
-- **Priority**: Lower value = earlier in the chain. Default is 100.
-  Two filters with the same priority have undefined relative order.
+** Reading Plugin Configuration
+Override the =configure= vfunc to read per-plugin settings from the YAML config:
 
-## Reading Plugin Configuration
-
-Override the `configure` vfunc to read per-plugin settings from the
-YAML config:
-
-```c
+#+begin_src C
 static void
 my_plugin_configure(
     LcPlugin    *self,
@@ -343,24 +311,22 @@ my_plugin_configure(
     if (api_key != NULL)
         g_info("Plugin %s configured with API key", plugin_id);
 }
-```
+#+end_src
 
 Corresponding config:
 
-```yaml
+#+begin_src yaml
 plugins:
   enabled: true
   my_plugin:
     api_key: "secret123"
     verbose: true
-```
+#+end_src
 
-## Implementing Multiple Interfaces
+** Implementing Multiple Interfaces
+A single plugin can implement both =LcCommandHandler= and =LcMessageFilter= (or even =LcChannel=):
 
-A single plugin can implement both `LcCommandHandler` and
-`LcMessageFilter` (or even `LcChannel`):
-
-```c
+#+begin_src C
 G_DEFINE_TYPE_WITH_CODE(
     MyPlugin, my_plugin, LC_TYPE_PLUGIN,
     G_IMPLEMENT_INTERFACE(LC_TYPE_COMMAND_HANDLER,
@@ -368,35 +334,32 @@ G_DEFINE_TYPE_WITH_CODE(
     G_IMPLEMENT_INTERFACE(LC_TYPE_MESSAGE_FILTER,
                           message_filter_iface_init)
 )
-```
+#+end_src
 
-## Building Plugins
+** Building Plugins
+*** Using the Makefile
+Place your plugin source under =plugins/<name>/=:
 
-### Using the Makefile
-
-Place your plugin source under `plugins/<name>/`:
-
-```
+#+begin_example
 plugins/
 └── my-plugin/
     ├── lc-plugin-my-plugin.h
     └── lc-plugin-my-plugin.c
-```
+#+end_example
 
 Then build:
 
-```bash
+#+begin_src sh
 make plugins                # release build
 make DEBUG=1 plugins        # debug build
-```
+#+end_src
 
-Output: `build/{release,debug}/plugins/liblc-plugin-my-plugin.so`
+Output: =build/{release,debug}/plugins/liblc-plugin-my-plugin.so=
 
-### Manual Compilation
-
+*** Manual Compilation
 If building outside the tree:
 
-```bash
+#+begin_src sh
 gcc -std=gnu89 -shared -fPIC \
     $(pkg-config --cflags glib-2.0 gobject-2.0 gmodule-2.0) \
     -I/path/to/libreclaw/src \
@@ -404,50 +367,43 @@ gcc -std=gnu89 -shared -fPIC \
     -o liblc-plugin-my-plugin.so \
     lc-plugin-my-plugin.c \
     $(pkg-config --libs glib-2.0 gobject-2.0 gmodule-2.0)
-```
+#+end_src
 
-Note: `-DLC_COMPILATION` is required to bypass the `LC_INSIDE` header
-guard. The plugin includes `<libreclaw.h>` which sets this
-automatically when compiling within the tree.
+Note: =-DLC_COMPILATION= is required to bypass the =LC_INSIDE= header guard. The plugin includes =<libreclaw.h>= which sets this automatically when compiling within the tree.
 
-## Installing Plugins
+** Installing Plugins
+Copy the built =.so= to any directory in the plugin search order:
 
-Copy the built `.so` to any directory in the plugin search order:
-
-| Priority | Location |
-|----------|----------|
-| 1 (highest) | `$LC_PLUGIN_PATH` (colon-separated) |
-| 2 | Directories in `plugins.dirs` config |
-| 3 | `~/.config/libreclaw/plugins/` |
-| 4 | `LC_PLUGIN_DIR` (compile-time, default `/usr/local/lib/libreclaw/plugins`) |
-| 5 (lowest) | `<exe_dir>/plugins/` |
+| Priority    | Location                                                                   |
+|-------------+----------------------------------------------------------------------------|
+| 1 (highest) | =$LC_PLUGIN_PATH= (colon-separated)                                        |
+| 2           | Directories in =plugins.dirs= config                                       |
+| 3           | =~/.config/libreclaw/plugins/=                                             |
+| 4           | =LC_PLUGIN_DIR= (compile-time, default =/usr/local/lib/libreclaw/plugins=) |
+| 5 (lowest)  | =<exe_dir>/plugins/=                                                       |
 
 The simplest approach for personal plugins:
 
-```bash
+#+begin_src sh
 mkdir -p ~/.config/libreclaw/plugins
 cp build/release/plugins/liblc-plugin-my-plugin.so \
     ~/.config/libreclaw/plugins/
-```
+#+end_src
 
-## Debugging Plugins
+** Debugging Plugins
+- Build with =make DEBUG=1 plugins= to include debug symbols.
+- Use =G_MESSAGES_DEBUG=all= to see =g_info()= and =g_debug()= output.
+- The plugin manager emits ="plugin-loaded"=, ="plugin-activated"=, and ="plugin-error"= signals for diagnostics.
+- Build with =ASAN=1= to catch memory errors.
 
-- Build with `make DEBUG=1 plugins` to include debug symbols.
-- Use `G_MESSAGES_DEBUG=all` to see `g_info()` and `g_debug()` output.
-- The plugin manager emits `"plugin-loaded"`, `"plugin-activated"`,
-  and `"plugin-error"` signals for diagnostics.
-- Build with `ASAN=1` to catch memory errors.
-
-```bash
+#+begin_src sh
 G_MESSAGES_DEBUG=all ./build/debug/libreclaw -c config.yaml
-```
+#+end_src
 
-## LcOutboundMessage Construction
+** LcOutboundMessage Construction
+When creating outbound messages from plugins, use =lc_outbound_message_new()= which takes 6 arguments:
 
-When creating outbound messages from plugins, use
-`lc_outbound_message_new()` which takes 6 arguments:
-
-```c
+#+begin_src C
 LcOutboundMessage *
 lc_outbound_message_new(
     const gchar *channel_id,    /* which channel to send on */
@@ -457,10 +413,10 @@ lc_outbound_message_new(
     const gchar *html_body,     /* HTML body (or NULL) */
     const gchar *thread_id      /* thread ID (or NULL) */
 );
-```
+#+end_src
 
-To add user mentions (required for Matrix `m.mentions`):
+To add user mentions (required for Matrix =m.mentions=):
 
-```c
+#+begin_src C
 lc_outbound_message_add_mention(msg, "@user:example.com");
-```
+#+end_src

@@ -1,12 +1,9 @@
-# LibreClaw Webhooks
-
+* LibreClaw Webhooks
 Webhooks allow external services (CI/CD, monitoring, alerts) to send HTTP POST requests to LibreClaw, which processes them and routes the output to Matrix rooms, email recipients, or both.
 
-## Quick Start
-
-### 1. Enable in config.yaml
-
-```yaml
+** Quick Start
+*** 1. Enable in config.yaml
+#+begin_src yaml
 channels:
   webhook:
     enabled: true
@@ -20,39 +17,36 @@ channels:
           - channel: "matrix"
             rooms:
               - "!roomid:server.com"
-```
+#+end_src
 
-### 2. Create credentials file
+*** 2. Create credentials file
+Generate with: =libreclaw --generate-credential-yaml webhook=
 
-Generate with: `libreclaw --generate-credential-yaml webhook`
+Then edit =~/.libreclaw/credentials/webhook_credentials.yaml=:
 
-Then edit `~/.libreclaw/credentials/webhook_credentials.yaml`:
-
-```yaml
+#+begin_src yaml
 tokens:
   - name: "my-token"
     value: "your-secret-token-here"
   - name: "another-token"
     value: "different-secret-token"
-```
+#+end_src
 
-### 3. Test with curl
-
-```bash
+*** 3. Test with curl
+#+begin_src sh
 curl -X POST http://127.0.0.1:9100/webhook/my-service \
   -H "Authorization: Bearer your-secret-token-here" \
   -H "Content-Type: text/plain" \
   -d "this is a test message"
-```
+#+end_src
 
-## Modes
-
-### Raw Mode
-
+** Modes
+*** Raw Mode
 Forward the HTTP request body directly to target channels.
 
-**Config:**
-```yaml
+*Config:*
+
+#+begin_src yaml
 - name: "raw-relay"
   path: "/webhook/relay"
   mode: "raw"
@@ -60,30 +54,32 @@ Forward the HTTP request body directly to target channels.
     - channel: "matrix"
       rooms:
         - "!roomid:server.com"
-```
+#+end_src
 
-**Test:**
-```bash
+*Test:*
+
+#+begin_src sh
 curl -X POST http://127.0.0.1:9100/webhook/relay \
   -H "Authorization: Bearer token123" \
   -d "Deployment started on prod-db-01"
-```
+#+end_src
 
-Output in Matrix: `Deployment started on prod-db-01`
+Output in Matrix: =Deployment started on prod-db-01=
 
----
+--------------
 
-### Shell Command Mode
-
+*** Shell Command Mode
 Pass the request body through a shell command, send the stdout.
 
-**Use cases:**
+*Use cases:*
+
 - Parse JSON and extract fields
 - Format webhook payloads
 - Post-process data
 
-**Config:**
-```yaml
+*Config:*
+
+#+begin_src yaml
 - name: "gitlab-ci"
   path: "/webhook/gitlab"
   mode: "shell_command"
@@ -92,10 +88,11 @@ Pass the request body through a shell command, send the stdout.
     - channel: "matrix"
       rooms:
         - "!cicd:server.com"
-```
+#+end_src
 
-**Test with JSON:**
-```bash
+*Test with JSON:*
+
+#+begin_src sh
 curl -X POST http://127.0.0.1:9100/webhook/gitlab \
   -H "Authorization: Bearer token123" \
   -H "Content-Type: application/json" \
@@ -103,24 +100,25 @@ curl -X POST http://127.0.0.1:9100/webhook/gitlab \
     "ref": "refs/heads/main",
     "commit": {"message": "Fix: update dependencies"}
   }'
-```
+#+end_src
 
-Output in Matrix: `refs/heads/main: Fix: update dependencies`
+Output in Matrix: =refs/heads/main: Fix: update dependencies=
 
----
+--------------
 
-### Prompt Mode
-
+*** Prompt Mode
 Send the request body through Claude AI, route the AI response.
 
-**Use cases:**
+*Use cases:*
+
 - Summarize alerts
 - Extract actionable insights from logs
 - Generate formatted reports
 - Natural language processing of events
 
-**Config:**
-```yaml
+*Config:*
+
+#+begin_src yaml
 - name: "alert-summarize"
   path: "/webhook/alerts"
   mode: "prompt"
@@ -129,25 +127,26 @@ Send the request body through Claude AI, route the AI response.
     - channel: "matrix"
       rooms:
         - "!alerts:server.com"
-```
+#+end_src
 
-**Test:**
-```bash
+*Test:*
+
+#+begin_src sh
 curl -X POST http://127.0.0.1:9100/webhook/alerts \
   -H "Authorization: Bearer token123" \
   -d "CRITICAL: Disk usage 95% on prod-db-01. Free space: 2GB. Growth rate: 500MB/hour"
-```
+#+end_src
 
-Output in Matrix (AI-generated): `CRITICAL: prod-db-01 disk full in ~4 hours; immediate cleanup or expansion needed`
+Output in Matrix (AI-generated): =CRITICAL: prod-db-01 disk full in ~4 hours; immediate cleanup or expansion needed=
 
----
+--------------
 
-## Multi-Target Routing
-
+** Multi-Target Routing
 Send the same webhook to multiple channels simultaneously.
 
-**Config:**
-```yaml
+*Config:*
+
+#+begin_src yaml
 - name: "deploy-notification"
   path: "/webhook/deploy"
   mode: "prompt"
@@ -163,20 +162,21 @@ Send the same webhook to multiple channels simultaneously.
       users:
         - ops-lead@company.com
         - devops-team@company.com
-```
+#+end_src
 
-**Single curl request sends to:**
+*Single curl request sends to:*
+
 - 2 Matrix rooms
 - 2 email recipients (4 destinations total)
 
----
+--------------
 
-## Per-Endpoint Token Isolation
-
+** Per-Endpoint Token Isolation
 Restrict specific endpoints to specific credentials.
 
-**Config:**
-```yaml
+*Config:*
+
+#+begin_src yaml
 channels:
   webhook:
     credentials_file: "~/.libreclaw/credentials/default-tokens.yaml"
@@ -201,17 +201,15 @@ channels:
           - channel: "matrix"
             rooms:
               - "!alerts:server.com"
-```
+#+end_src
 
 If a leaked monitoring token is used on the gitlab endpoint, it will be rejected.
 
----
+--------------
 
-## Complete Example Configs
-
-### Example 1: CI/CD Pipeline Notifications
-
-```yaml
+** Complete Example Configs
+*** Example 1: CI/CD Pipeline Notifications
+#+begin_src yaml
 channels:
   webhook:
     enabled: true
@@ -235,20 +233,20 @@ channels:
           - channel: "matrix"
             rooms:
               - "!ci-notifications:server.com"
-```
+#+end_src
 
-**Credentials:**
-```yaml
+*Credentials:*
+
+#+begin_src yaml
 tokens:
   - name: "github"
     value: "ghp_your_github_token"
   - name: "gitlab"
     value: "glpat_your_gitlab_token"
-```
+#+end_src
 
-### Example 2: Monitoring & Alerting with Email Escalation
-
-```yaml
+*** Example 2: Monitoring & Alerting with Email Escalation
+#+begin_src yaml
 channels:
   webhook:
     enabled: true
@@ -279,19 +277,19 @@ channels:
           - channel: "matrix"
             rooms:
               - "!status-page:server.com"
-```
+#+end_src
 
-**Test:**
-```bash
+*Test:*
+
+#+begin_src sh
 # Critical alert — goes to Matrix + emails
 curl -X POST http://127.0.0.1:9100/webhook/prometheus \
   -H "Authorization: Bearer prom_token_xyz" \
   -d "CRITICAL: Database connection pool exhausted. Affected: customer-api-prod. Current connections: 95/100"
-```
+#+end_src
 
-### Example 3: Log Aggregation & Incident Response
-
-```yaml
+*** Example 3: Log Aggregation & Incident Response
+#+begin_src yaml
 channels:
   webhook:
     enabled: true
@@ -312,133 +310,133 @@ channels:
           - channel: "matrix"
             rooms:
               - "!incident-response:server.com"
-```
+#+end_src
 
----
+--------------
 
-## Troubleshooting
+** Troubleshooting
+*** Token Rejected (401)
+*Problem:* ={"error":"Invalid token"}=
 
-### Token Rejected (401)
+*Solutions:*
 
-**Problem:** `{"error":"Invalid token"}`
-
-**Solutions:**
 1. Check token is in correct format in credentials file:
-   ```yaml
+
+   #+begin_src yaml
    tokens:
      - name: "my-token"
        value: "actual-secret-value"  # ← use 'value:' not 'token:'
-   ```
+   #+end_src
 
 2. Verify token matches exactly (case-sensitive)
 
-3. If using per-endpoint `credentials_file`, check that file exists and token is in it
+3. If using per-endpoint =credentials_file=, check that file exists and token is in it
 
-### Endpoint Not Found (404)
+*** Endpoint Not Found (404)
+*Problem:* ={"error":"Unknown endpoint"}=
 
-**Problem:** `{"error":"Unknown endpoint"}`
+*Solutions:*
 
-**Solutions:**
 1. Verify path in config matches curl request exactly
-2. Config: `path: "/webhook/my-service"` → curl: `http://127.0.0.1:9100/webhook/my-service` ✓
+2. Config: =path: "/webhook/my-service"= → curl: =http://127.0.0.1:9100/webhook/my-service= ✓
 3. Restart libreclaw after adding new endpoints
 
-### Message Not Delivered to Matrix
+*** Message Not Delivered to Matrix
+*Problem:* Webhook returns 200 but message doesn't appear
 
-**Problem:** Webhook returns 200 but message doesn't appear
+*Solutions:*
 
-**Solutions:**
-1. Check room ID is valid: `!roomid:server.com` format
+1. Check room ID is valid: =!roomid:server.com= format
 2. Verify bot has permissions in the room (can send messages)
-3. Check libreclaw logs: `journalctl --user -u libreclaw.service -p warning -n 50`
-4. Look for: `target channel 'matrix' not found` (indicates channel initialization failed)
+3. Check libreclaw logs: =journalctl --user -u libreclaw.service -p warning -n 50=
+4. Look for: =target channel 'matrix' not found= (indicates channel initialization failed)
 
-### Shell Command Returns No Output
+*** Shell Command Returns No Output
+*Problem:* Webhook accepted but nothing sent to Matrix
 
-**Problem:** Webhook accepted but nothing sent to Matrix
+*Solutions:*
 
-**Solutions:**
 1. Test the command locally:
-   ```bash
+
+   #+begin_src sh
    echo '{"test": "data"}' | jq '.test'
    # should print: "data"
-   ```
+   #+end_src
 
 2. For JSON parsing, ensure input is valid JSON (curl defaults to text/plain)
 
-3. Use `stderr` redirect if command has warnings:
-   ```yaml
+3. Use =stderr= redirect if command has warnings:
+
+   #+begin_src yaml
    shell_command: "jq -r '.value' 2>&1"
-   ```
+   #+end_src
 
-### AI Response Takes Too Long
+*** AI Response Takes Too Long
+*Problem:* Webhook returns 200 but response is delayed
 
-**Problem:** Webhook returns 200 but response is delayed
+*Solutions:*
 
-**Solutions:**
-1. This is normal — webhook responds immediately (async processing)
+1. This is normal --- webhook responds immediately (async processing)
 2. AI response is sent to Matrix after Claude responds (can take 5-30s)
 3. Check Matrix room for delayed message
-4. Monitor: `journalctl --user -u libreclaw.service -f`
+4. Monitor: =journalctl --user -u libreclaw.service -f=
 
----
+--------------
 
-## Best Practices
+** Best Practices
+1. *Use distinct paths:* Give each webhook a unique path (=/webhook/service-name=)
+2. *Token rotation:* Regenerate tokens periodically, update credentials file
+3. *Monitor logs:* Keep an eye on webhook errors: =journalctl -u libreclaw.service -p warning=
+4. *Test before deploying:* Use curl to verify before configuring external services
+5. *Use appropriate modes:*
+   - =raw= for simple relay
+   - =shell_command= for formatting/parsing
+   - =prompt= for intelligence/summarization
+6. *Multi-target for redundancy:* Send critical alerts to both Matrix + email
+7. *Document your endpoints:* Add comments in config explaining each webhook's purpose
 
-1. **Use distinct paths:** Give each webhook a unique path (`/webhook/service-name`)
-2. **Token rotation:** Regenerate tokens periodically, update credentials file
-3. **Monitor logs:** Keep an eye on webhook errors: `journalctl -u libreclaw.service -p warning`
-4. **Test before deploying:** Use curl to verify before configuring external services
-5. **Use appropriate modes:**
-   - `raw` for simple relay
-   - `shell_command` for formatting/parsing
-   - `prompt` for intelligence/summarization
-6. **Multi-target for redundancy:** Send critical alerts to both Matrix + email
-7. **Document your endpoints:** Add comments in config explaining each webhook's purpose
+--------------
 
----
-
-## API Reference
-
-### Request Format
-
-```
+** API Reference
+*** Request Format
+#+begin_example
 POST /webhook/<path>
 Authorization: Bearer <token>
 Content-Type: text/plain (or application/json)
 
 <request body>
-```
+#+end_example
 
-### Response Format
+*** Response Format
+*Success (200 OK):*
 
-**Success (200 OK):**
-```json
+#+begin_src json
 {"status":"accepted"}
-```
+#+end_src
 
-**Errors:**
-- `401`: Invalid or missing token → `{"error":"Invalid token"}`
-- `404`: Unknown endpoint → `{"error":"Unknown endpoint"}`
-- `405`: Not POST → `{"error":"Method not allowed"}`
-- `400`: Empty body → `{"error":"Empty request body"}`
-- `500`: Internal error → `{"error":"..."}`
+*Errors:*
 
-### Placeholder Substitution
+- =401=: Invalid or missing token → ={"error":"Invalid token"}=
+- =404=: Unknown endpoint → ={"error":"Unknown endpoint"}=
+- =405=: Not POST → ={"error":"Method not allowed"}=
+- =400=: Empty body → ={"error":"Empty request body"}=
+- =500=: Internal error → ={"error":"..."}=
 
-Both `shell_command` and `prompt` support:
-- `{{body}}` — replaced with the full HTTP request body
+*** Placeholder Substitution
+Both =shell_command= and =prompt= support:
+
+- ={{body}}= --- replaced with the full HTTP request body
 
 Example:
-```yaml
+
+#+begin_src yaml
 prompt: "Summarize: {{body}}"
 shell_command: "cat <<EOF\n{{body}}\nEOF | jq ."
-```
+#+end_src
 
----
+--------------
 
-## Security Notes
-
+** Security Notes
 - Tokens are sent via Bearer header (use HTTPS in production)
 - Per-endpoint credentials provide token isolation
 - All webhook requests are logged (audit trail)
