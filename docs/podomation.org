@@ -119,7 +119,7 @@ if budget->percent > "90" {
 }
 #+end_example
 
-For full DSL syntax (pipe chains, retry blocks, parallel blocks, circuit breakers, includes, variables), see the [[../deps/podomation/docs/dsl-reference.md][DSL Reference]].
+For full DSL syntax (pipe chains, retry blocks, parallel blocks, circuit breakers, includes, variables), see the [[../deps/podomation/docs/dsl-reference.org][DSL Reference]].
 
 ** Event Sources
 These events are emitted by the =lc_event= module when the corresponding libreclaw signal fires. Use them as =lc-><event_name>= in DSL bindings.
@@ -308,6 +308,6 @@ lc_podomation_stop(pod);
 #+end_src
 
 ** Further Reading
-- [[../deps/podomation/docs/dsl-reference.md][DSL Reference]] -- Full DSL grammar, variables, result capture, conditionals, pipe chains, circuit breakers, retry/parallel blocks
+- [[../deps/podomation/docs/dsl-reference.org][DSL Reference]] -- Full DSL grammar, variables, result capture, conditionals, pipe chains, circuit breakers, retry/parallel blocks
 - [[file:configuration.org#section-podomation][Configuration Reference]] -- All config keys and their defaults
 - [[file:architecture.org][Architecture]] -- How LcPodomation fits into the libreclaw application lifecycle
