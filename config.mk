@@ -41,7 +41,7 @@ AI_GLIB_LIBS = $(AI_GLIB_STATIC)
 
 # yaml-glib (bundled under deps/yaml-glib, built as static lib)
 YAML_GLIB_DIR = deps/yaml-glib
-YAML_GLIB_STATIC = $(YAML_GLIB_DIR)/build/libyaml-glib.a
+YAML_GLIB_STATIC = $(YAML_GLIB_DIR)/build/release/libyaml-glib-1.0.a
 YAML_GLIB_CFLAGS = -I$(YAML_GLIB_DIR)/src
 YAML_GLIB_LIBS = $(YAML_GLIB_STATIC) $(shell pkg-config --libs yaml-0.1)
 
