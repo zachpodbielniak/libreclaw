@@ -13,6 +13,7 @@
 
 #include "libreclaw.h"
 #include <ai-glib.h>
+#include <string.h>
 
 /**
  * test_session_new:
@@ -900,6 +901,233 @@ test_non_answer_legitimate_response(void)
 }
 
 /* ========================================================================= */
+/* lc_session_build_sender_header() — inbound metadata header                 */
+/* ========================================================================= */
+
+/* ---- Bridge channels ---------------------------------------------------- */
+
+static void
+test_header_bridge_full(void)
+{
+    /*
+     * Canonical bridge message: a cmacs instance over "bridge:emacs:2".
+     * Bridge messages carry no display name, so sender_name is NULL —
+     * yet a header MUST still render (this is the bug the change fixes).
+     */
+    g_autofree gchar *h = lc_session_build_sender_header(
+        "bridge:emacs:2", "cmacs", NULL, "*scratch*");
+
+    g_assert_nonnull(h);
+    g_assert_cmpstr(h, ==,
+        "[bridge: bridge:emacs:2](sender: cmacs)(room: *scratch*)\n"
+        "(call tools as: bridge:emacs:2__<endpoint>__<tool>)");
+}
+
+static void
+test_header_bridge_carries_tool_namespace_hint(void)
+{
+    /*
+     * Regression guard: the inline "call tools as" hint with the
+     * literal <endpoint>__<tool> placeholders must always be present so
+     * the model knows how to address this bridge's tunnelled tools.
+     */
+    g_autofree gchar *h = lc_session_build_sender_header(
+        "bridge:emacs:2", "cmacs", NULL, "*scratch*");
+
+    g_assert_nonnull(h);
+    g_assert_nonnull(
+        strstr(h, "(call tools as: bridge:emacs:2__<endpoint>__<tool>)"));
+}
+
+static void
+test_header_bridge_ids_disambiguate_clients(void)
+{
+    /*
+     * Two cmacs instances authenticating with the same key get distinct
+     * bridge ids ("bridge:emacs:1" vs ":2").  The headers — and crucially
+     * the tool-namespace prefixes — must differ so the model can tell
+     * which connected client is speaking and route tools accordingly.
+     */
+    g_autofree gchar *h1 = lc_session_build_sender_header(
+        "bridge:emacs:1", "cmacs", NULL, "a.org");
+    g_autofree gchar *h2 = lc_session_build_sender_header(
+        "bridge:emacs:2", "cmacs", NULL, "a.org");
+
+    g_assert_cmpstr(h1, !=, h2);
+    g_assert_nonnull(strstr(h1, "bridge:emacs:1__<endpoint>__<tool>"));
+    g_assert_nonnull(strstr(h2, "bridge:emacs:2__<endpoint>__<tool>"));
+}
+
+static void
+test_header_bridge_null_sender_falls_back_to_bridge_id(void)
+{
+    /* No chat sender_id → the bridge id stands in as the sender. */
+    g_autofree gchar *h = lc_session_build_sender_header(
+        "bridge:emacs:2", NULL, NULL, "*scratch*");
+
+    g_assert_nonnull(h);
+    g_assert_cmpstr(h, ==,
+        "[bridge: bridge:emacs:2](sender: bridge:emacs:2)(room: *scratch*)\n"
+        "(call tools as: bridge:emacs:2__<endpoint>__<tool>)");
+}
+
+static void
+test_header_bridge_empty_sender_falls_back_to_bridge_id(void)
+{
+    /* An empty-string sender_id is treated like NULL. */
+    g_autofree gchar *h = lc_session_build_sender_header(
+        "bridge:emacs:2", "", NULL, "*scratch*");
+
+    g_assert_nonnull(h);
+    g_assert_nonnull(strstr(h, "(sender: bridge:emacs:2)"));
+}
+
+static void
+test_header_bridge_null_room_is_empty(void)
+{
+    /* A NULL room renders as empty, never the "(null)" printf literal. */
+    g_autofree gchar *h = lc_session_build_sender_header(
+        "bridge:emacs:2", "cmacs", NULL, NULL);
+
+    g_assert_nonnull(h);
+    g_assert_nonnull(strstr(h, "(room: )"));
+    g_assert_null(strstr(h, "(null)"));
+}
+
+static void
+test_header_bridge_ignores_sender_name(void)
+{
+    /*
+     * The bridge branch wins even when a display name happens to be
+     * present; a bridge header never carries a [name: ...] field.
+     */
+    g_autofree gchar *h = lc_session_build_sender_header(
+        "bridge:emacs:7", "cmacs", "Some Display Name", "buf.org");
+
+    g_assert_nonnull(h);
+    g_assert_true(g_str_has_prefix(h, "[bridge: bridge:emacs:7]"));
+    g_assert_null(strstr(h, "Some Display Name"));
+    g_assert_null(strstr(h, "[name:"));
+}
+
+/* ---- Bridge prefix boundary --------------------------------------------- */
+
+static void
+test_header_bridge_prefix_minimal(void)
+{
+    /* "bridge:" plus a single trailing char still counts as a bridge. */
+    g_autofree gchar *h = lc_session_build_sender_header(
+        "bridge:x", "s", NULL, "r");
+
+    g_assert_nonnull(h);
+    g_assert_true(g_str_has_prefix(h, "[bridge: bridge:x]"));
+}
+
+static void
+test_header_bridge_word_without_colon_is_not_bridge(void)
+{
+    /*
+     * "bridge" with no colon is NOT the bridge scheme.  With no
+     * sender_name there is therefore no header at all.
+     */
+    g_assert_null(lc_session_build_sender_header(
+        "bridge", "s", NULL, "r"));
+}
+
+static void
+test_header_similar_prefix_is_not_bridge(void)
+{
+    /*
+     * A channel id that merely resembles the scheme ("bridgex:1") must
+     * fall through to the ordinary [name: ...] header.
+     */
+    g_autofree gchar *h = lc_session_build_sender_header(
+        "bridgex:1", "s", "Name", "r");
+
+    g_assert_nonnull(h);
+    g_assert_true(g_str_has_prefix(h, "[name: Name]"));
+    g_assert_null(strstr(h, "call tools as"));
+}
+
+static void
+test_header_bridge_substring_not_at_start_is_not_bridge(void)
+{
+    /* "bridge:" later in the id does not trigger the bridge branch. */
+    g_autofree gchar *h = lc_session_build_sender_header(
+        "x-bridge:1", "s", "Name", "r");
+
+    g_assert_nonnull(h);
+    g_assert_true(g_str_has_prefix(h, "[name: Name]"));
+}
+
+/* ---- Non-bridge (Matrix-style) channels --------------------------------- */
+
+static void
+test_header_matrix_full(void)
+{
+    g_autofree gchar *h = lc_session_build_sender_header(
+        "matrix", "@alice:example.com", "Alice", "!room:example.com");
+
+    g_assert_nonnull(h);
+    g_assert_cmpstr(h, ==,
+        "[name: Alice](matrix_id: @alice:example.com)"
+        "(channel_name: matrix)(channel_id: !room:example.com)");
+}
+
+static void
+test_header_non_bridge_without_sender_name_is_null(void)
+{
+    /* No display name on a non-bridge channel → no header. */
+    g_assert_null(lc_session_build_sender_header(
+        "matrix", "@alice:example.com", NULL, "!room:example.com"));
+}
+
+static void
+test_header_matrix_null_room_is_empty(void)
+{
+    g_autofree gchar *h = lc_session_build_sender_header(
+        "matrix", "@alice:example.com", "Alice", NULL);
+
+    g_assert_nonnull(h);
+    g_assert_nonnull(strstr(h, "(channel_id: )"));
+    g_assert_null(strstr(h, "(null)"));
+}
+
+static void
+test_header_matrix_null_sender_id_is_empty_not_null_literal(void)
+{
+    /*
+     * Robustness: a NULL sender_id must render as empty, never the
+     * literal "(null)" that printf emits for a NULL %s argument.
+     */
+    g_autofree gchar *h = lc_session_build_sender_header(
+        "matrix", NULL, "Alice", "!room:example.com");
+
+    g_assert_nonnull(h);
+    g_assert_nonnull(strstr(h, "(matrix_id: )"));
+    g_assert_null(strstr(h, "(null)"));
+}
+
+static void
+test_header_matrix_null_channel_id_is_empty(void)
+{
+    g_autofree gchar *h = lc_session_build_sender_header(
+        NULL, "@alice:example.com", "Alice", "!room:example.com");
+
+    g_assert_nonnull(h);
+    g_assert_nonnull(strstr(h, "(channel_name: )"));
+    g_assert_null(strstr(h, "(null)"));
+}
+
+/* ---- Empty / NULL ------------------------------------------------------- */
+
+static void
+test_header_all_null_is_null(void)
+{
+    g_assert_null(lc_session_build_sender_header(NULL, NULL, NULL, NULL));
+}
+
+/* ========================================================================= */
 /* main                                                                      */
 /* ========================================================================= */
 
@@ -994,6 +1222,42 @@ main(int argc, char *argv[])
                     test_non_answer_embedded_phrase_is_not_artifact);
     g_test_add_func("/session/non-answer-artifact/legitimate-response",
                     test_non_answer_legitimate_response);
+
+    /* Inbound metadata header (pure function, no main loop needed) */
+    g_test_add_func("/session/header/bridge-full",
+                    test_header_bridge_full);
+    g_test_add_func("/session/header/bridge-tool-namespace-hint",
+                    test_header_bridge_carries_tool_namespace_hint);
+    g_test_add_func("/session/header/bridge-ids-disambiguate",
+                    test_header_bridge_ids_disambiguate_clients);
+    g_test_add_func("/session/header/bridge-null-sender-fallback",
+                    test_header_bridge_null_sender_falls_back_to_bridge_id);
+    g_test_add_func("/session/header/bridge-empty-sender-fallback",
+                    test_header_bridge_empty_sender_falls_back_to_bridge_id);
+    g_test_add_func("/session/header/bridge-null-room-empty",
+                    test_header_bridge_null_room_is_empty);
+    g_test_add_func("/session/header/bridge-ignores-sender-name",
+                    test_header_bridge_ignores_sender_name);
+    g_test_add_func("/session/header/bridge-prefix-minimal",
+                    test_header_bridge_prefix_minimal);
+    g_test_add_func("/session/header/bridge-word-without-colon",
+                    test_header_bridge_word_without_colon_is_not_bridge);
+    g_test_add_func("/session/header/similar-prefix-not-bridge",
+                    test_header_similar_prefix_is_not_bridge);
+    g_test_add_func("/session/header/bridge-substring-not-at-start",
+                    test_header_bridge_substring_not_at_start_is_not_bridge);
+    g_test_add_func("/session/header/matrix-full",
+                    test_header_matrix_full);
+    g_test_add_func("/session/header/non-bridge-no-name-is-null",
+                    test_header_non_bridge_without_sender_name_is_null);
+    g_test_add_func("/session/header/matrix-null-room-empty",
+                    test_header_matrix_null_room_is_empty);
+    g_test_add_func("/session/header/matrix-null-sender-id-empty",
+                    test_header_matrix_null_sender_id_is_empty_not_null_literal);
+    g_test_add_func("/session/header/matrix-null-channel-id-empty",
+                    test_header_matrix_null_channel_id_is_empty);
+    g_test_add_func("/session/header/all-null-is-null",
+                    test_header_all_null_is_null);
 
     return g_test_run();
 }

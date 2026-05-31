@@ -580,4 +580,38 @@ lc_session_classify_ai_response(
 gboolean
 lc_session_is_non_answer_artifact(const gchar *response_text);
 
+/**
+ * lc_session_build_sender_header:
+ * @channel_id: (nullable): the source channel id, e.g. "matrix" or a
+ *   bridge id of the form "bridge:<key>:<seq>"
+ * @sender_id: (nullable): the sender's unique id
+ * @sender_name: (nullable): the sender's display name
+ * @room_id: (nullable): the room/buffer id the message arrived in
+ *
+ * Builds the metadata header prepended to an inbound message body so
+ * the model knows who is speaking and on which channel.
+ *
+ * Bridge channels (a @channel_id beginning with "bridge:") always get
+ * a header naming the bridge id plus an inline reminder that the
+ * bridge's tunnelled MCP tools are namespaced
+ * "<bridge-id>__<endpoint>__<tool>", so the model can address the
+ * right bridge when several are connected.  When @sender_id is %NULL
+ * or empty the bridge id stands in as the sender.
+ *
+ * Other channels get a "[name: …]" header only when @sender_name is
+ * non-%NULL; otherwise %NULL is returned so the caller forwards the
+ * bare body.  Pure function with no side effects — intended for unit
+ * tests and as the single source of truth for the inbound header.
+ *
+ * Returns: (transfer full) (nullable): a newly-allocated header
+ *   string the caller must g_free(), or %NULL when no header applies
+ *
+ * Since: 0.22.0
+ */
+gchar *
+lc_session_build_sender_header(const gchar *channel_id,
+                               const gchar *sender_id,
+                               const gchar *sender_name,
+                               const gchar *room_id);
+
 G_END_DECLS

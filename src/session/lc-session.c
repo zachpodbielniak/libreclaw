@@ -842,6 +842,54 @@ lc_session_is_non_answer_artifact(const gchar *response_text)
     return FALSE;
 }
 
+gchar *
+lc_session_build_sender_header(const gchar *channel_id,
+                               const gchar *sender_id,
+                               const gchar *sender_name,
+                               const gchar *room_id)
+{
+    /*
+     * Bridge channels report a channel id of the form
+     * "bridge:<key>:<seq>" (see lc-bridge-server.c).  Several bridges
+     * can be connected at once, each exposing its own set of tunnelled
+     * MCP tools namespaced as "<bridge-id>__<endpoint>__<tool>" in the
+     * shared LcBridgeToolRegistry.  Surface the speaking bridge's id —
+     * plus an inline reminder of that tool-naming scheme — so the model
+     * can address the right bridge's tools instead of guessing which
+     * connected client is talking.  Bridge inbound messages carry no
+     * sender_name, so this branch renders a header where the Matrix
+     * branch below would not.  When a bridge omits the chat sender_id
+     * the bridge id stands in for it.
+     */
+    if (channel_id != NULL && g_str_has_prefix(channel_id, "bridge:")) {
+        return g_strdup_printf(
+            "[bridge: %s](sender: %s)(room: %s)\n"
+            "(call tools as: %s__<endpoint>__<tool>)",
+            channel_id,
+            (sender_id != NULL && sender_id[0] != '\0') ? sender_id
+                                                        : channel_id,
+            room_id != NULL ? room_id : "",
+            channel_id);
+    }
+
+    /*
+     * Non-bridge channels (Matrix, email, webhook, …) only get a
+     * header when the message carries a display name.  Without one
+     * there is nothing useful to prepend, so return NULL and let the
+     * caller forward the bare body.
+     */
+    if (sender_name != NULL) {
+        return g_strdup_printf(
+            "[name: %s](matrix_id: %s)(channel_name: %s)(channel_id: %s)",
+            sender_name,
+            sender_id != NULL ? sender_id : "",
+            channel_id != NULL ? channel_id : "",
+            room_id != NULL ? room_id : "");
+    }
+
+    return NULL;
+}
+
 /*
  * Thread function for processing a message synchronously via the
  * AI CLI client. Runs in a GTask worker thread to avoid blocking
@@ -922,24 +970,15 @@ process_message_thread_func(
          * full identifier for mention resolution.
          */
         {
-            const gchar *sender_name;
-            const gchar *channel_name;
-            const gchar *sender_id;
-            const gchar *room_id;
+            g_autofree gchar *header = NULL;
 
-            sender_name  = lc_inbound_message_get_sender_name(msg);
-            sender_id    = lc_inbound_message_get_sender_id(msg);
-            channel_name = lc_inbound_message_get_channel_id(msg);
-            room_id      = lc_inbound_message_get_room_id(msg);
+            header = lc_session_build_sender_header(
+                lc_inbound_message_get_channel_id(msg),
+                lc_inbound_message_get_sender_id(msg),
+                lc_inbound_message_get_sender_name(msg),
+                lc_inbound_message_get_room_id(msg));
 
-            if (sender_name != NULL) {
-                g_autofree gchar *header = NULL;
-
-                header = g_strdup_printf(
-                    "[name: %s](matrix_id: %s)(channel_name: %s)(channel_id: %s)",
-                    sender_name, sender_id,
-                    channel_name, room_id ? room_id : "");
-
+            if (header != NULL) {
                 if (pre_output != NULL)
                     final_body = g_strdup_printf(
                         "%s\n%s: %s", pre_output, header, body);
