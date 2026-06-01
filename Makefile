@@ -208,8 +208,7 @@ $(AI_GLIB_STATIC):
 
 $(YAML_GLIB_STATIC):
 	@echo "Building yaml-glib..."
-	@mkdir -p $(YAML_GLIB_DIR)/build
-	$(MAKE) -C $(YAML_GLIB_DIR) lib-static
+	$(MAKE) -C $(YAML_GLIB_DIR) lib DEBUG=0
 
 $(PODOMATION_STATIC):
 	@echo "Building podomation..."
