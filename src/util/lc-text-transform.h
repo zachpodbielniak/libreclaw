@@ -92,4 +92,58 @@ gchar *lc_text_rewrite_hype_howls(const gchar *text);
  */
 gchar *lc_text_strip_emojis(const gchar *text);
 
+/**
+ * lc_text_strip_urls:
+ * @text: (nullable): UTF-8 text that may contain URLs.
+ * @replacement: (nullable): string to substitute for each URL. When
+ *               %NULL, "link in message" is used.
+ *
+ * Replaces each http:// or https:// URL with @replacement so a TTS
+ * engine doesn't try to speak the full URL character-by-character.
+ * The URL is matched greedily up to the first whitespace, '<', or
+ * '>'; trailing common punctuation (.,;:!?) immediately before that
+ * boundary is excluded so it stays attached to the surrounding
+ * sentence (e.g. "see https://x.com, ok" → "see [link], ok").
+ *
+ * Returns: (transfer full) (nullable): a newly-allocated string with
+ * URLs replaced, or %NULL when @text is %NULL.
+ */
+gchar *lc_text_strip_urls(const gchar *text, const gchar *replacement);
+
+/**
+ * lc_text_apply_pronunciation:
+ * @text: (nullable): UTF-8 text to rewrite.
+ * @dict: (nullable): hash table of utf-8 string -> utf-8 string
+ *        mapping a word to its desired spoken form. Keys are matched
+ *        case-insensitively as whole tokens (boundary = non-ASCII
+ *        letter/digit, so hyphens inside the key like "fai-memory"
+ *        are honoured).
+ *
+ * Substitutes each occurrence of a dictionary key in @text with its
+ * mapped value. Useful for forcing a TTS engine to pronounce
+ * project-specific jargon (product names, acronyms, branding) the
+ * way the operator wants.
+ *
+ * Returns: (transfer full) (nullable): a newly-allocated string with
+ * substitutions applied, or %NULL when @text is %NULL. When @dict is
+ * %NULL or empty, the result is just a copy of @text.
+ */
+gchar *lc_text_apply_pronunciation(const gchar *text, GHashTable *dict);
+
+/**
+ * lc_text_load_pronunciation_file:
+ * @path: filesystem path to a pronunciation dictionary file.
+ * @error: (nullable): location to store a #GError on failure.
+ *
+ * Loads a simple text dictionary file into a hash table suitable for
+ * lc_text_apply_pronunciation(). File format: one entry per line,
+ * "WORD<TAB>REPLACEMENT". Blank lines and lines starting with '#'
+ * are ignored. Leading/trailing whitespace on each field is trimmed.
+ *
+ * Returns: (transfer full) (nullable): a hash table (string->string,
+ * both keys and values owned with g_free), or %NULL on error.
+ */
+GHashTable *lc_text_load_pronunciation_file(const gchar *path,
+                                            GError **error);
+
 G_END_DECLS

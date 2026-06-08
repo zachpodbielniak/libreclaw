@@ -11,6 +11,7 @@
 
 #include "util/lc-text-transform.h"
 
+#include <glib/gstdio.h>
 #include <string.h>
 
 /* Known Chatterbox vocal tags. Case-insensitive match; the inner
@@ -324,4 +325,232 @@ lc_text_strip_emojis(const gchar *text)
 
     collapse_horizontal_whitespace(replaced);
     return replaced;
+}
+
+/* URL matcher: scheme + "://" + a run of non-whitespace/bracket chars,
+ * with trailing common punctuation excluded so it stays in the
+ * sentence. */
+#define URL_PATTERN \
+    "https?://[^\\s<>]+?(?=[.,;:!?]*(?:\\s|<|>|$))"
+
+#define URL_DEFAULT_REPLACEMENT "link in message"
+
+static GRegex *
+url_regex(void)
+{
+    static gsize once = 0;
+    static GRegex *re = NULL;
+
+    if (g_once_init_enter(&once)) {
+        GError *err = NULL;
+        re = g_regex_new(URL_PATTERN,
+                         G_REGEX_CASELESS | G_REGEX_OPTIMIZE,
+                         0, &err);
+        if (re == NULL) {
+            g_critical("lc-text-transform: url regex failed: %s",
+                       err ? err->message : "(unknown)");
+            g_clear_error(&err);
+        }
+        g_once_init_leave(&once, 1);
+    }
+    return re;
+}
+
+gchar *
+lc_text_strip_urls(const gchar *text, const gchar *replacement)
+{
+    GRegex *re;
+    gchar  *replaced;
+    GError *err = NULL;
+
+    if (text == NULL) {
+        return NULL;
+    }
+
+    if (replacement == NULL) {
+        replacement = URL_DEFAULT_REPLACEMENT;
+    }
+
+    re = url_regex();
+    if (re == NULL) {
+        return g_strdup(text);
+    }
+
+    replaced = g_regex_replace_literal(re, text, -1, 0, replacement,
+                                       0, &err);
+    if (replaced == NULL) {
+        g_warning("lc-text-transform: url replace failed: %s",
+                  err ? err->message : "(unknown)");
+        g_clear_error(&err);
+        return g_strdup(text);
+    }
+    return replaced;
+}
+
+/* Pronunciation regex callback: look up the matched token (lowercased)
+ * in the dictionary and emit the replacement. */
+static gboolean
+pron_eval(const GMatchInfo *info, GString *out, gpointer user_data)
+{
+    GHashTable       *dict = user_data;
+    g_autofree gchar *token = g_match_info_fetch(info, 0);
+    g_autofree gchar *key   = NULL;
+    const gchar      *replacement;
+
+    if (token == NULL) {
+        return FALSE;
+    }
+
+    key = g_ascii_strdown(token, -1);
+    replacement = g_hash_table_lookup(dict, key);
+    if (replacement == NULL) {
+        g_string_append(out, token);
+    } else {
+        g_string_append(out, replacement);
+    }
+    return FALSE;
+}
+
+/* Build an alternation regex from the dict's keys. Boundary is
+ * "not preceded/followed by an ASCII letter or digit" so hyphens
+ * inside keys are honoured naturally. Keys are escaped to keep regex
+ * metacharacters in user input from breaking the pattern. */
+static GRegex *
+build_pron_regex(GHashTable *dict, GHashTable **out_lower_dict)
+{
+    GHashTableIter iter;
+    gpointer       k, v;
+    GString       *pattern;
+    GHashTable    *lower_dict;
+    GRegex        *re;
+    GError        *err = NULL;
+    gboolean       first = TRUE;
+
+    if (dict == NULL || g_hash_table_size(dict) == 0) {
+        return NULL;
+    }
+
+    pattern = g_string_new("(?<![A-Za-z0-9])(?:");
+    lower_dict = g_hash_table_new_full(g_str_hash, g_str_equal,
+                                       g_free, g_free);
+
+    g_hash_table_iter_init(&iter, dict);
+    while (g_hash_table_iter_next(&iter, &k, &v)) {
+        const gchar *key  = k;
+        const gchar *val  = v;
+        gchar       *esc  = g_regex_escape_string(key, -1);
+        gchar       *low  = g_ascii_strdown(key, -1);
+
+        if (!first)
+            g_string_append_c(pattern, '|');
+        g_string_append(pattern, esc);
+        first = FALSE;
+
+        g_hash_table_insert(lower_dict, low, g_strdup(val));
+        g_free(esc);
+    }
+    g_string_append(pattern, ")(?![A-Za-z0-9])");
+
+    re = g_regex_new(pattern->str,
+                     G_REGEX_CASELESS | G_REGEX_OPTIMIZE,
+                     0, &err);
+    g_string_free(pattern, TRUE);
+
+    if (re == NULL) {
+        g_warning("lc-text-transform: pron regex build failed: %s",
+                  err ? err->message : "(unknown)");
+        g_clear_error(&err);
+        g_hash_table_unref(lower_dict);
+        return NULL;
+    }
+
+    *out_lower_dict = lower_dict;
+    return re;
+}
+
+gchar *
+lc_text_apply_pronunciation(const gchar *text, GHashTable *dict)
+{
+    GRegex     *re;
+    GHashTable *lower_dict = NULL;
+    gchar      *replaced;
+    GError     *err = NULL;
+
+    if (text == NULL) {
+        return NULL;
+    }
+    if (dict == NULL || g_hash_table_size(dict) == 0) {
+        return g_strdup(text);
+    }
+
+    re = build_pron_regex(dict, &lower_dict);
+    if (re == NULL) {
+        return g_strdup(text);
+    }
+
+    replaced = g_regex_replace_eval(re, text, -1, 0, 0,
+                                    pron_eval, lower_dict, &err);
+    g_regex_unref(re);
+    g_hash_table_unref(lower_dict);
+
+    if (replaced == NULL) {
+        g_warning("lc-text-transform: pron replace failed: %s",
+                  err ? err->message : "(unknown)");
+        g_clear_error(&err);
+        return g_strdup(text);
+    }
+    return replaced;
+}
+
+GHashTable *
+lc_text_load_pronunciation_file(const gchar *path, GError **error)
+{
+    g_autofree gchar *content = NULL;
+    gsize             len     = 0;
+    GHashTable       *dict;
+    gchar           **lines;
+    gsize             i;
+
+    g_return_val_if_fail(path != NULL, NULL);
+
+    if (!g_file_get_contents(path, &content, &len, error)) {
+        return NULL;
+    }
+
+    dict = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
+    lines = g_strsplit(content, "\n", -1);
+
+    for (i = 0; lines[i] != NULL; i++) {
+        gchar *line = g_strstrip(lines[i]);
+        gchar *tab;
+        gchar *key;
+        gchar *val;
+
+        if (*line == '\0' || *line == '#') {
+            continue;
+        }
+
+        tab = strchr(line, '\t');
+        if (tab == NULL) {
+            tab = strchr(line, ' ');
+        }
+        if (tab == NULL) {
+            g_info("lc-text-transform: skipping malformed pron line: %s",
+                   line);
+            continue;
+        }
+
+        *tab = '\0';
+        key  = g_strstrip(line);
+        val  = g_strstrip(tab + 1);
+
+        if (*key == '\0' || *val == '\0') {
+            continue;
+        }
+
+        g_hash_table_insert(dict, g_strdup(key), g_strdup(val));
+    }
+
+    g_strfreev(lines);
+    return dict;
 }

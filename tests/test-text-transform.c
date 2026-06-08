@@ -7,6 +7,9 @@
 
 #define LC_COMPILATION 1
 #include <glib.h>
+#include <glib/gstdio.h>
+#include <string.h>
+#include <unistd.h>
 #include "util/lc-text-transform.h"
 
 static void
@@ -35,6 +38,189 @@ assert_strip_emojis_eq(const gchar *in, const gchar *expected)
 {
     g_autofree gchar *got = lc_text_strip_emojis(in);
     g_assert_cmpstr(got, ==, expected);
+}
+
+static void
+assert_strip_urls_eq(const gchar *in, const gchar *replacement,
+                     const gchar *expected)
+{
+    g_autofree gchar *got = lc_text_strip_urls(in, replacement);
+    g_assert_cmpstr(got, ==, expected);
+}
+
+static void
+assert_pron_eq(GHashTable *dict, const gchar *in, const gchar *expected)
+{
+    g_autofree gchar *got = lc_text_apply_pronunciation(in, dict);
+    g_assert_cmpstr(got, ==, expected);
+}
+
+static void
+test_strip_urls_basic(void)
+{
+    assert_strip_urls_eq("see http://example.com here", "[link]",
+                         "see [link] here");
+    assert_strip_urls_eq("https://example.com/path?q=1", "[link]",
+                         "[link]");
+    assert_strip_urls_eq("Check https://example.com/a/b and done.",
+                         "link in message",
+                         "Check link in message and done.");
+}
+
+static void
+test_strip_urls_multiple(void)
+{
+    assert_strip_urls_eq(
+        "https://a.com then https://b.com",
+        "[link]",
+        "[link] then [link]");
+}
+
+static void
+test_strip_urls_no_url(void)
+{
+    assert_strip_urls_eq("nothing to see here", "[link]",
+                         "nothing to see here");
+}
+
+static void
+test_strip_urls_preserves_punctuation(void)
+{
+    /* URL inside sentence, trailing punctuation should stay outside */
+    assert_strip_urls_eq("Open https://example.com, then close.",
+                         "[link]",
+                         "Open [link], then close.");
+}
+
+static void
+test_strip_urls_null_and_empty(void)
+{
+    g_autofree gchar *from_null = lc_text_strip_urls(NULL, "[link]");
+    g_assert_null(from_null);
+    assert_strip_urls_eq("", "[link]", "");
+    /* NULL replacement falls back to a sane default */
+    g_autofree gchar *with_null_replace =
+        lc_text_strip_urls("see http://x.com end", NULL);
+    g_assert_nonnull(with_null_replace);
+    /* Whatever the default is, the URL must be gone. */
+    g_assert_null(g_strstr_len(with_null_replace, -1, "http://"));
+}
+
+static void
+test_pron_basic(void)
+{
+    GHashTable *dict = g_hash_table_new_full(g_str_hash, g_str_equal,
+                                             g_free, g_free);
+    g_hash_table_insert(dict, g_strdup("foo"), g_strdup("bar"));
+    assert_pron_eq(dict, "use foo here", "use bar here");
+    assert_pron_eq(dict, "foo at start", "bar at start");
+    assert_pron_eq(dict, "ends with foo", "ends with bar");
+    g_hash_table_unref(dict);
+}
+
+static void
+test_pron_case_insensitive(void)
+{
+    GHashTable *dict = g_hash_table_new_full(g_str_hash, g_str_equal,
+                                             g_free, g_free);
+    g_hash_table_insert(dict, g_strdup("foo"), g_strdup("bar"));
+    assert_pron_eq(dict, "FOO and Foo and foo", "bar and bar and bar");
+    g_hash_table_unref(dict);
+}
+
+static void
+test_pron_word_boundary(void)
+{
+    GHashTable *dict = g_hash_table_new_full(g_str_hash, g_str_equal,
+                                             g_free, g_free);
+    g_hash_table_insert(dict, g_strdup("git"), g_strdup("get"));
+    /* Whole-word only — "digit" must not be touched. */
+    assert_pron_eq(dict, "use git on digit", "use get on digit");
+    g_hash_table_unref(dict);
+}
+
+static void
+test_pron_hyphenated_key(void)
+{
+    GHashTable *dict = g_hash_table_new_full(g_str_hash, g_str_equal,
+                                             g_free, g_free);
+    g_hash_table_insert(dict, g_strdup("fai-memory"),
+                        g_strdup("fie memory"));
+    assert_pron_eq(dict, "run fai-memory now", "run fie memory now");
+    g_hash_table_unref(dict);
+}
+
+static void
+test_pron_multiple_keys(void)
+{
+    GHashTable *dict = g_hash_table_new_full(g_str_hash, g_str_equal,
+                                             g_free, g_free);
+    g_hash_table_insert(dict, g_strdup("foo"), g_strdup("bar"));
+    g_hash_table_insert(dict, g_strdup("baz"), g_strdup("qux"));
+    assert_pron_eq(dict, "foo and baz", "bar and qux");
+    g_hash_table_unref(dict);
+}
+
+static void
+test_pron_empty_or_null(void)
+{
+    /* Null dict — no change. */
+    assert_pron_eq(NULL, "hello world", "hello world");
+    /* Empty dict — no change. */
+    GHashTable *dict = g_hash_table_new_full(g_str_hash, g_str_equal,
+                                             g_free, g_free);
+    assert_pron_eq(dict, "hello world", "hello world");
+    g_hash_table_unref(dict);
+    /* Null text. */
+    g_autofree gchar *from_null = lc_text_apply_pronunciation(NULL, NULL);
+    g_assert_null(from_null);
+}
+
+static void
+test_pron_load_file(void)
+{
+    GError *err = NULL;
+    gint fd;
+    g_autofree gchar *path = NULL;
+    GHashTable *dict;
+
+    /* Write a small dictionary file: TAB-separated word/replacement,
+     * "#" comments and blank lines allowed. */
+    fd = g_file_open_tmp("lc_pron_XXXXXX", &path, &err);
+    g_assert_no_error(err);
+    g_assert_cmpint(fd, >=, 0);
+    const gchar *content =
+        "# pronunciation overrides\n"
+        "foo\tbar\n"
+        "\n"
+        "git\tget\n"
+        "fai-memory\tfie memory\n";
+    g_assert_cmpint(write(fd, content, strlen(content)), ==,
+                    (gssize)strlen(content));
+    close(fd);
+
+    dict = lc_text_load_pronunciation_file(path, &err);
+    g_assert_no_error(err);
+    g_assert_nonnull(dict);
+    g_assert_cmpstr(g_hash_table_lookup(dict, "foo"), ==, "bar");
+    g_assert_cmpstr(g_hash_table_lookup(dict, "git"), ==, "get");
+    g_assert_cmpstr(g_hash_table_lookup(dict, "fai-memory"), ==,
+                    "fie memory");
+    g_assert_cmpuint(g_hash_table_size(dict), ==, 3);
+
+    g_hash_table_unref(dict);
+    g_unlink(path);
+}
+
+static void
+test_pron_load_missing_file(void)
+{
+    GError *err = NULL;
+    GHashTable *dict = lc_text_load_pronunciation_file(
+        "/nonexistent/path/that/should/not/exist", &err);
+    g_assert_null(dict);
+    g_assert_nonnull(err);
+    g_clear_error(&err);
 }
 
 static void
@@ -292,6 +478,28 @@ main(int argc, char **argv)
                     test_strip_emojis_preserves_plain_text);
     g_test_add_func("/text-transform/emojis/null-empty",
                     test_strip_emojis_null_and_empty);
+
+    g_test_add_func("/text-transform/urls/basic", test_strip_urls_basic);
+    g_test_add_func("/text-transform/urls/multiple", test_strip_urls_multiple);
+    g_test_add_func("/text-transform/urls/no-url", test_strip_urls_no_url);
+    g_test_add_func("/text-transform/urls/punctuation",
+                    test_strip_urls_preserves_punctuation);
+    g_test_add_func("/text-transform/urls/null-empty",
+                    test_strip_urls_null_and_empty);
+
+    g_test_add_func("/text-transform/pron/basic", test_pron_basic);
+    g_test_add_func("/text-transform/pron/case-insensitive",
+                    test_pron_case_insensitive);
+    g_test_add_func("/text-transform/pron/word-boundary",
+                    test_pron_word_boundary);
+    g_test_add_func("/text-transform/pron/hyphenated", test_pron_hyphenated_key);
+    g_test_add_func("/text-transform/pron/multiple-keys",
+                    test_pron_multiple_keys);
+    g_test_add_func("/text-transform/pron/empty-or-null",
+                    test_pron_empty_or_null);
+    g_test_add_func("/text-transform/pron/load-file", test_pron_load_file);
+    g_test_add_func("/text-transform/pron/load-missing",
+                    test_pron_load_missing_file);
 
     return g_test_run();
 }
