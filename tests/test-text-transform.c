@@ -40,7 +40,7 @@ assert_strip_emojis_eq(const gchar *in, const gchar *expected)
 static void
 test_strip_emojis_basic(void)
 {
-    /* Single basic-pictograph emoji (Fai's smirk 😈) */
+    /* Single basic-pictograph emoji (smirking devil 😈) */
     assert_strip_emojis_eq("Hello \xf0\x9f\x98\x88 world", "Hello world");
     /* Multiple back-to-back: 🎉🎊 */
     assert_strip_emojis_eq("\xf0\x9f\x8e\x89\xf0\x9f\x8e\x8a party", "party");
@@ -153,25 +153,25 @@ test_strip_speech_null_and_empty(void)
 static void
 test_strip_mentions_basic(void)
 {
-    assert_strip_mentions_eq("tell @zach now", "tell zach now");
-    assert_strip_mentions_eq("@ben said hi", "ben said hi");
-    assert_strip_mentions_eq("ping @Fai please", "ping Fai please");
+    assert_strip_mentions_eq("tell @alice now", "tell alice now");
+    assert_strip_mentions_eq("@bob said hi", "bob said hi");
+    assert_strip_mentions_eq("ping @Carol please", "ping Carol please");
 }
 
 static void
 test_strip_mentions_multiple(void)
 {
-    assert_strip_mentions_eq("@ben and @zach", "ben and zach");
+    assert_strip_mentions_eq("@alice and @bob", "alice and bob");
 }
 
 static void
 test_strip_mentions_preserves_emails(void)
 {
     /* '@' inside an email (word char on the left) must NOT be stripped,
-     * else "bdoty@anywareinteractive.com" becomes "bdotyanywareinteractive.com". */
+     * else "user@example.com" becomes "userexample.com". */
     assert_strip_mentions_eq(
-        "email bdoty@anywareinteractive.com here",
-        "email bdoty@anywareinteractive.com here");
+        "email user@example.com here",
+        "email user@example.com here");
 }
 
 static void
@@ -187,7 +187,7 @@ test_strip_mentions_bare_at(void)
 static void
 test_strip_mentions_at_start(void)
 {
-    assert_strip_mentions_eq("@zach hi", "zach hi");
+    assert_strip_mentions_eq("@alice hi", "alice hi");
 }
 
 static void

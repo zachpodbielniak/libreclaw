@@ -12,8 +12,8 @@
  *     prose.
  *
  *   - TTS audio: should not pronounce the leading '@' on a user
- *     mention like "@zach" (which Chatterbox would otherwise read as
- *     "at zach").
+ *     mention like "@alice" (which Chatterbox would otherwise read
+ *     as "at alice").
  *
  * Both helpers return a newly-allocated string the caller must free
  * with g_free(), or %NULL when the input is %NULL.
@@ -44,11 +44,11 @@ gchar *lc_text_strip_speech_tags(const gchar *text);
  * lc_text_strip_mention_markers:
  * @text: (nullable): UTF-8 text that may contain "@name" mentions.
  *
- * Drops the leading '@' on each user-mention token (e.g. "@zach" →
- * "zach") so a TTS engine speaks the name rather than "at zach". The
- * pattern only fires when the '@' is preceded by start-of-string or a
- * non-word character, which preserves email addresses like
- * "bdoty@example.com" untouched.
+ * Drops the leading '@' on each user-mention token (e.g. "@alice" →
+ * "alice") so a TTS engine speaks the name rather than "at alice".
+ * The pattern only fires when the '@' is preceded by start-of-string
+ * or a non-word character, which preserves email addresses like
+ * "user@example.com" untouched.
  *
  * Returns: (transfer full) (nullable): a newly-allocated string with
  * mention markers removed, or %NULL when @text is %NULL.
@@ -59,7 +59,7 @@ gchar *lc_text_strip_mention_markers(const gchar *text);
  * lc_text_rewrite_hype_howls:
  * @text: (nullable): UTF-8 text that may contain "HOHHHH"-style howls.
  *
- * Replaces Fai's hype-howl tokens — all-H-and-O sequences of length 4
+ * Replaces hype-howl tokens — all-H-and-O sequences of length 4
  * or more containing at least one 'O' and two 'H's, like "HHHOOOHHHH",
  * "HOHH", "HOHHHHHHHHHHHHHH" — with a normalized "H" + scaled run of
  * 'O's + "H" form (e.g. "HOOOOOH"). Collapsing the multi-H clusters is

@@ -21,7 +21,7 @@
 
 /* Mention boundary: anchor either at the start of the string or after
  * a non-word character. This is what keeps "foo@bar.com" intact while
- * still firing on " @zach" and leading "@zach". The trailing capture
+ * still firing on " @alice" and leading "@alice". The trailing capture
  * eats one or more word chars after the '@'. */
 #define MENTION_PATTERN "(^|[^\\w])@(\\w+)"
 
@@ -224,8 +224,8 @@ howl_eval(const GMatchInfo *info, GString *out, gpointer user_data)
      * clamped to [2, 8]. Collapsing the H runs is the actual fix —
      * Chatterbox spells out multi-H clusters letter by letter, but a
      * single leading and trailing H phonemizes fine. Keeping the H's
-     * (instead of dropping to lowercase "hooo") preserves the Fai
-     * voice intensity. */
+     * (instead of dropping to lowercase "hooo") preserves the
+     * speaker's intended shout intensity. */
     total = h_count + o_count;
     extras = (total + 1) / 2;
     if (extras < 2) extras = 2;
