@@ -440,23 +440,23 @@ test_howl_basic_scaling(void)
     /* Lowercase "whoo" + extra o's. Floor at 3 o's so short howls
      * still read as a shout, clamped above at 8 to keep it sane.
      * Extras = max(3, ceil(token_len / 2)). */
-    assert_howl_eq("HOHH", "whooo");                      /* len 4  -> floor 3 */
-    assert_howl_eq("HHHOOOHHHH", "whooooo");              /* len 10 -> 5 */
-    assert_howl_eq("HOHHHHHHHHHHHHHH", "whoooooooo");     /* len 16 -> 8 clamp */
+    assert_howl_eq("HOHH", "hoooo");                      /* len 4  -> floor 4 */
+    assert_howl_eq("HHHOOOHHHH", "hooooo");               /* len 10 -> 5 */
+    assert_howl_eq("HOHHHHHHHHHHHHHH", "hoooooooo");      /* len 16 -> 8 clamp */
 }
 
 static void
 test_howl_case_insensitive(void)
 {
-    assert_howl_eq("hohh", "whooo");
-    assert_howl_eq("Hohhh", "whooo");
+    assert_howl_eq("hohh", "hoooo");
+    assert_howl_eq("Hohhh", "hoooo");
 }
 
 static void
 test_howl_inside_sentence(void)
 {
-    assert_howl_eq("wow HOHHH yeah", "wow whooo yeah");
-    assert_howl_eq("HHHOOOHHHH!", "whooooo!");
+    assert_howl_eq("wow HOHHH yeah", "wow hoooo yeah");
+    assert_howl_eq("HHHOOOHHHH!", "hooooo!");
 }
 
 static void

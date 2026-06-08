@@ -221,18 +221,18 @@ howl_eval(const GMatchInfo *info, GString *out, gpointer user_data)
         return FALSE;
     }
 
-    /* Output shape: lowercase "wh" + N "o"s, where N = ceil(total/2),
-     * floored at 3 and clamped above at 8. Earlier versions emitted
-     * "H + Os + H" which phonemized as a short syllable ("huh" /
-     * "hoh") rather than a shout. Lowercase "whoo..." is a stable
-     * draw-out across TTS engines, and the leading 'wh' avoids the
-     * all-caps acronym heuristic. */
+    /* Output shape: lowercase "h" + N "o"s, where N = ceil(total/2),
+     * floored at 4 and clamped above at 8. Trailing 'h' was dropped
+     * because "hooh" phonemized as "huh"; "wh" prefix was dropped
+     * because it read as "woo" instead of "ho". Plain "h + os" gives
+     * the /hoʊ/ "hoe"-shaped long-O shout that's wanted, drawn out
+     * by the O count. */
     total = h_count + o_count;
     extras = (total + 1) / 2;
-    if (extras < 3) extras = 3;
+    if (extras < 4) extras = 4;
     if (extras > 8) extras = 8;
 
-    g_string_append(out, "wh");
+    g_string_append_c(out, 'h');
     for (i = 0; i < extras; i++) {
         g_string_append_c(out, 'o');
     }
