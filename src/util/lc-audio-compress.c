@@ -33,7 +33,7 @@ lc_audio_compress_to_opus(GBytes *wav_audio, GError **error)
     gconstpointer wav_data;
     gsize         wav_size;
     gssize        written;
-    const gchar  *argv[13];
+    const gchar  *argv[14];
 
     if (wav_audio == NULL)
         return NULL;
