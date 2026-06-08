@@ -344,11 +344,13 @@ lc_audio_manager_synthesize_sync(LcAudioManager  *self,
      *   2. Rewrite HOHHHH-style hype howls into a phonetic "hoooo" so
      *      Chatterbox draws out the shout instead of spelling H's. */
     {
-        g_autofree gchar *demented = lc_text_strip_mention_markers(text);
-        const gchar      *src = demented != NULL ? demented : text;
-        filtered_text = lc_text_rewrite_hype_howls(src);
+        g_autofree gchar *no_emoji = lc_text_strip_emojis(text);
+        const gchar      *src1 = no_emoji != NULL ? no_emoji : text;
+        g_autofree gchar *demented = lc_text_strip_mention_markers(src1);
+        const gchar      *src2 = demented != NULL ? demented : src1;
+        filtered_text = lc_text_rewrite_hype_howls(src2);
         if (filtered_text == NULL)
-            filtered_text = g_strdup(src);
+            filtered_text = g_strdup(src2);
     }
 
     /* Run before_synthesize filter chain */

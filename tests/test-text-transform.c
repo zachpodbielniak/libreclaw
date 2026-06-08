@@ -31,6 +31,74 @@ assert_howl_eq(const gchar *in, const gchar *expected)
 }
 
 static void
+assert_strip_emojis_eq(const gchar *in, const gchar *expected)
+{
+    g_autofree gchar *got = lc_text_strip_emojis(in);
+    g_assert_cmpstr(got, ==, expected);
+}
+
+static void
+test_strip_emojis_basic(void)
+{
+    /* Single basic-pictograph emoji (Fai's smirk 😈) */
+    assert_strip_emojis_eq("Hello \xf0\x9f\x98\x88 world", "Hello world");
+    /* Multiple back-to-back: 🎉🎊 */
+    assert_strip_emojis_eq("\xf0\x9f\x8e\x89\xf0\x9f\x8e\x8a party", "party");
+    /* Trailing emoji */
+    assert_strip_emojis_eq("done \xf0\x9f\x91\x8d", "done");
+}
+
+static void
+test_strip_emojis_misc_symbols(void)
+{
+    /* U+2600..U+27BF block — ☀ (U+2600) sun, ✨ (U+2728) sparkles */
+    assert_strip_emojis_eq("good \xe2\x98\x80 morning", "good morning");
+    assert_strip_emojis_eq("nice \xe2\x9c\xa8 work", "nice work");
+}
+
+static void
+test_strip_emojis_zwj_sequence(void)
+{
+    /* Family emoji 👨‍👩‍👧 = man + ZWJ + woman + ZWJ + girl. Whole
+     * cluster including the joiners must go. */
+    assert_strip_emojis_eq(
+        "\xf0\x9f\x91\xa8\xe2\x80\x8d\xf0\x9f\x91\xa9\xe2\x80\x8d\xf0\x9f\x91\xa7 cute",
+        "cute");
+}
+
+static void
+test_strip_emojis_flag(void)
+{
+    /* US flag 🇺🇸 = regional indicator U + S */
+    assert_strip_emojis_eq("from \xf0\x9f\x87\xba\xf0\x9f\x87\xb8 with love",
+                           "from with love");
+}
+
+static void
+test_strip_emojis_variation_selector(void)
+{
+    /* ❤️ = U+2764 heart + U+FE0F variation selector (text→emoji) */
+    assert_strip_emojis_eq("\xe2\x9d\xa4\xef\xb8\x8f thanks", "thanks");
+}
+
+static void
+test_strip_emojis_preserves_plain_text(void)
+{
+    assert_strip_emojis_eq("no emojis here", "no emojis here");
+    assert_strip_emojis_eq("punctuation: !?.,;", "punctuation: !?.,;");
+    /* Accented letters must NOT be stripped (they aren't symbols). */
+    assert_strip_emojis_eq("naïve résumé", "naïve résumé");
+}
+
+static void
+test_strip_emojis_null_and_empty(void)
+{
+    g_autofree gchar *from_null = lc_text_strip_emojis(NULL);
+    g_assert_null(from_null);
+    assert_strip_emojis_eq("", "");
+}
+
+static void
 test_strip_speech_basic(void)
 {
     assert_strip_speech_eq("hello [sigh] world", "hello world");
@@ -211,6 +279,19 @@ main(int argc, char **argv)
                     test_howl_skips_short_or_non_match);
     g_test_add_func("/text-transform/howl/null-empty",
                     test_howl_null_and_empty);
+
+    g_test_add_func("/text-transform/emojis/basic", test_strip_emojis_basic);
+    g_test_add_func("/text-transform/emojis/misc-symbols",
+                    test_strip_emojis_misc_symbols);
+    g_test_add_func("/text-transform/emojis/zwj-sequence",
+                    test_strip_emojis_zwj_sequence);
+    g_test_add_func("/text-transform/emojis/flag", test_strip_emojis_flag);
+    g_test_add_func("/text-transform/emojis/variation-selector",
+                    test_strip_emojis_variation_selector);
+    g_test_add_func("/text-transform/emojis/preserves-plain",
+                    test_strip_emojis_preserves_plain_text);
+    g_test_add_func("/text-transform/emojis/null-empty",
+                    test_strip_emojis_null_and_empty);
 
     return g_test_run();
 }

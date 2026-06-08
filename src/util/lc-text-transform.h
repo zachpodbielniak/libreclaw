@@ -72,4 +72,24 @@ gchar *lc_text_strip_mention_markers(const gchar *text);
  */
 gchar *lc_text_rewrite_hype_howls(const gchar *text);
 
+/**
+ * lc_text_strip_emojis:
+ * @text: (nullable): UTF-8 text that may contain emoji glyphs.
+ *
+ * Removes emoji codepoints — the misc-symbol block (U+2600..U+27BF),
+ * variation selectors (U+FE00..U+FE0F), zero-width joiner (U+200D),
+ * and the supplementary emoji planes (U+1F000..U+1FFFF, which covers
+ * emoticons, misc pictographs, transport, supplemental symbols, and
+ * regional indicators for flags). Collapses surrounding horizontal
+ * whitespace so the result reads cleanly. Plain text — letters,
+ * digits, punctuation, accented characters — is preserved verbatim.
+ *
+ * Used on the TTS path so Chatterbox doesn't try to phonemize a
+ * smirking devil face.
+ *
+ * Returns: (transfer full) (nullable): a newly-allocated string with
+ * emojis removed, or %NULL when @text is %NULL.
+ */
+gchar *lc_text_strip_emojis(const gchar *text);
+
 G_END_DECLS

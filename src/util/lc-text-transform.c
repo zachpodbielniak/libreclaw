@@ -265,3 +265,63 @@ lc_text_rewrite_hype_howls(const gchar *text)
     }
     return replaced;
 }
+
+/* Emoji codepoint ranges, expressed as a PCRE character class:
+ *   U+200D            zero-width joiner (binds emoji-ZWJ sequences)
+ *   U+2600..U+27BF    misc symbols + dingbats (☀ ✨ ❤ etc.)
+ *   U+FE00..U+FE0F    variation selectors (the emoji-style flag on
+ *                     base codepoints like U+2764 ❤)
+ *   U+1F000..U+1FFFF  emoticons + misc pictographs + transport +
+ *                     supplemental symbols + regional indicators
+ *                     (flag halves)
+ * The `+` quantifier matches a whole run so multi-codepoint clusters
+ * (ZWJ family, flags, heart+VS16) collapse in one shot. */
+#define EMOJI_PATTERN \
+    "[\\x{200D}\\x{2600}-\\x{27BF}\\x{FE00}-\\x{FE0F}\\x{1F000}-\\x{1FFFF}]+"
+
+static GRegex *
+emoji_regex(void)
+{
+    static gsize once = 0;
+    static GRegex *re = NULL;
+
+    if (g_once_init_enter(&once)) {
+        GError *err = NULL;
+        re = g_regex_new(EMOJI_PATTERN, G_REGEX_OPTIMIZE, 0, &err);
+        if (re == NULL) {
+            g_critical("lc-text-transform: emoji regex failed: %s",
+                       err ? err->message : "(unknown)");
+            g_clear_error(&err);
+        }
+        g_once_init_leave(&once, 1);
+    }
+    return re;
+}
+
+gchar *
+lc_text_strip_emojis(const gchar *text)
+{
+    GRegex *re;
+    gchar  *replaced;
+    GError *err = NULL;
+
+    if (text == NULL) {
+        return NULL;
+    }
+
+    re = emoji_regex();
+    if (re == NULL) {
+        return g_strdup(text);
+    }
+
+    replaced = g_regex_replace_literal(re, text, -1, 0, "", 0, &err);
+    if (replaced == NULL) {
+        g_warning("lc-text-transform: emoji replace failed: %s",
+                  err ? err->message : "(unknown)");
+        g_clear_error(&err);
+        return g_strdup(text);
+    }
+
+    collapse_horizontal_whitespace(replaced);
+    return replaced;
+}
