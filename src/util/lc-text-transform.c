@@ -221,22 +221,21 @@ howl_eval(const GMatchInfo *info, GString *out, gpointer user_data)
         return FALSE;
     }
 
-    /* Output shape: H + N o's + H, where N = ceil(token_len / 2),
-     * clamped to [2, 8]. Collapsing the H runs is the actual fix —
-     * Chatterbox spells out multi-H clusters letter by letter, but a
-     * single leading and trailing H phonemizes fine. Keeping the H's
-     * (instead of dropping to lowercase "hooo") preserves the
-     * speaker's intended shout intensity. */
+    /* Output shape: lowercase "wh" + N "o"s, where N = ceil(total/2),
+     * floored at 3 and clamped above at 8. Earlier versions emitted
+     * "H + Os + H" which phonemized as a short syllable ("huh" /
+     * "hoh") rather than a shout. Lowercase "whoo..." is a stable
+     * draw-out across TTS engines, and the leading 'wh' avoids the
+     * all-caps acronym heuristic. */
     total = h_count + o_count;
     extras = (total + 1) / 2;
-    if (extras < 2) extras = 2;
+    if (extras < 3) extras = 3;
     if (extras > 8) extras = 8;
 
-    g_string_append_c(out, 'H');
+    g_string_append(out, "wh");
     for (i = 0; i < extras; i++) {
-        g_string_append_c(out, 'O');
+        g_string_append_c(out, 'o');
     }
-    g_string_append_c(out, 'H');
     return FALSE;
 }
 
