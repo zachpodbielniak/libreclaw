@@ -8,6 +8,7 @@
  */
 
 #include "libreclaw.h"
+#include "util/lc-text-transform.h"
 
 #include <libsoup/soup.h>
 #include <json-glib/json-glib.h>
@@ -2670,6 +2671,8 @@ lc_matrix_channel_send_message_async(
     const gchar *thread_id;
     GPtrArray *mentions;
     g_autofree gchar *pilled_html = NULL;
+    g_autofree gchar *display_body = NULL;
+    g_autofree gchar *display_html = NULL;
     g_autofree gchar *txn_id = NULL;
     g_autofree gchar *encoded_room = NULL;
     g_autofree gchar *url = NULL;
@@ -2755,13 +2758,21 @@ lc_matrix_channel_send_message_async(
     json_builder_set_member_name(builder, "msgtype");
     json_builder_add_string_value(builder, "m.text");
 
+    /* Strip Chatterbox vocal tags ([sigh], [laugh], ...) from the
+     * Matrix-bound copy. The TTS pipeline reads from the upstream
+     * outbound message, so the tags still reach the synthesizer. */
+    display_body = lc_text_strip_speech_tags(body);
+
     json_builder_set_member_name(builder, "body");
-    json_builder_add_string_value(builder, body);
+    json_builder_add_string_value(builder,
+                                  display_body != NULL ? display_body : body);
 
     /* Inject mention pill links into the HTML body */
     if (html_body != NULL && html_body[0] != '\0') {
+        display_html = lc_text_strip_speech_tags(html_body);
         pilled_html = inject_mention_pills(
-            html_body, mentions, self->display_name_cache);
+            display_html != NULL ? display_html : html_body,
+            mentions, self->display_name_cache);
     }
 
     /* Include HTML body if provided */

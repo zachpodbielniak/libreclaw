@@ -8,6 +8,8 @@
  */
 
 #include "libreclaw.h"
+#include "util/lc-text-transform.h"
+#include "util/lc-audio-compress.h"
 
 struct _LcAudioManager {
     GObject       parent_instance;
@@ -335,8 +337,21 @@ lc_audio_manager_synthesize_sync(LcAudioManager  *self,
 
     mime_type = lc_tts_provider_get_output_mime_type(provider);
 
+    /* TTS-only text fork:
+     *   1. Strip "@" markers so the synthesizer says the bare name
+     *      rather than "at-zach". Matrix-side notifications were
+     *      already wired before this point.
+     *   2. Rewrite HOHHHH-style hype howls into a phonetic "hoooo" so
+     *      Chatterbox draws out the shout instead of spelling H's. */
+    {
+        g_autofree gchar *demented = lc_text_strip_mention_markers(text);
+        const gchar      *src = demented != NULL ? demented : text;
+        filtered_text = lc_text_rewrite_hype_howls(src);
+        if (filtered_text == NULL)
+            filtered_text = g_strdup(src);
+    }
+
     /* Run before_synthesize filter chain */
-    filtered_text = g_strdup(text);
     for (i = 0; i < self->audio_filters->len; i++) {
         LcAudioFilter *f = g_ptr_array_index(self->audio_filters, i);
         gchar *next = lc_audio_filter_before_synthesize(
@@ -382,6 +397,25 @@ lc_audio_manager_synthesize_sync(LcAudioManager  *self,
             return NULL;
         }
         audio = filtered_audio;
+    }
+
+    /* Compress WAV output to Opus/OGG to keep disk usage sane.
+     * Chatterbox emits ~2.5 MB WAV per response; Opus at 24 kbps
+     * brings that down to a few KB. */
+    {
+        GBytes *compressed;
+        GError *comp_err = NULL;
+
+        compressed = lc_audio_compress_to_opus(audio, &comp_err);
+        if (compressed != NULL) {
+            g_bytes_unref(audio);
+            audio    = compressed;
+            mime_type = "audio/ogg";
+        } else {
+            g_warning("Audio: compression failed (%s), using raw WAV",
+                      comp_err ? comp_err->message : "unknown");
+            g_clear_error(&comp_err);
+        }
     }
 
     if (out_mime_type != NULL)
