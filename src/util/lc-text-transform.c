@@ -502,6 +502,109 @@ lc_text_apply_pronunciation(const gchar *text, GHashTable *dict)
     return replaced;
 }
 
+/* Path token: either a bare '~', a '~/...' home-relative path, or a
+ * '/...' absolute path. Trailing sentence punctuation is excluded via
+ * a non-capturing lookahead so it stays attached to the surrounding
+ * sentence. Token must be followed by whitespace or end-of-string at
+ * the outer boundary. */
+#define PATH_PATTERN \
+    "(?:~(?:/[^\\s]+?)?|/[^\\s]+?)(?=[.,;:!?]*(?:\\s|$))"
+
+static GRegex *
+path_regex(void)
+{
+    static gsize once = 0;
+    static GRegex *re = NULL;
+
+    if (g_once_init_enter(&once)) {
+        GError *err = NULL;
+        re = g_regex_new(PATH_PATTERN, G_REGEX_OPTIMIZE, 0, &err);
+        if (re == NULL) {
+            g_critical("lc-text-transform: path regex failed: %s",
+                       err ? err->message : "(unknown)");
+            g_clear_error(&err);
+        }
+        g_once_init_leave(&once, 1);
+    }
+    return re;
+}
+
+/* Per-match rewrite: ~ → "home", / → "slash", . → "dot" — all space
+ * separated. Other characters pass through verbatim. */
+static gboolean
+path_eval(const GMatchInfo *info, GString *out, gpointer user_data)
+{
+    g_autofree gchar *token = g_match_info_fetch(info, 0);
+    const gchar      *p;
+    gboolean          first = TRUE;
+
+    (void)user_data;
+
+    if (token == NULL) {
+        return FALSE;
+    }
+
+    for (p = token; *p != '\0'; ) {
+        const gchar *word_start = NULL;
+        const gchar *emit = NULL;
+
+        if (*p == '~') {
+            emit = "home";
+            p++;
+        } else if (*p == '/') {
+            emit = "slash";
+            p++;
+        } else if (*p == '.') {
+            emit = "dot";
+            p++;
+        } else {
+            word_start = p;
+            while (*p != '\0' && *p != '/' && *p != '.' && *p != '~') {
+                p++;
+            }
+        }
+
+        if (!first) {
+            g_string_append_c(out, ' ');
+        }
+        first = FALSE;
+
+        if (emit != NULL) {
+            g_string_append(out, emit);
+        } else {
+            g_string_append_len(out, word_start, p - word_start);
+        }
+    }
+    return FALSE;
+}
+
+gchar *
+lc_text_speak_paths(const gchar *text)
+{
+    GRegex *re;
+    gchar  *replaced;
+    GError *err = NULL;
+
+    if (text == NULL) {
+        return NULL;
+    }
+
+    re = path_regex();
+    if (re == NULL) {
+        return g_strdup(text);
+    }
+
+    replaced = g_regex_replace_eval(re, text, -1, 0, 0,
+                                    path_eval, NULL, &err);
+    if (replaced == NULL) {
+        g_warning("lc-text-transform: path rewrite failed: %s",
+                  err ? err->message : "(unknown)");
+        g_clear_error(&err);
+        return g_strdup(text);
+    }
+    return replaced;
+}
+
 GHashTable *
 lc_text_load_pronunciation_file(const gchar *path, GError **error)
 {

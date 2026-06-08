@@ -56,6 +56,64 @@ assert_pron_eq(GHashTable *dict, const gchar *in, const gchar *expected)
 }
 
 static void
+assert_speak_paths_eq(const gchar *in, const gchar *expected)
+{
+    g_autofree gchar *got = lc_text_speak_paths(in);
+    g_assert_cmpstr(got, ==, expected);
+}
+
+static void
+test_speak_paths_home(void)
+{
+    assert_speak_paths_eq(
+        "see ~/.libreclaw/pronunciations.txt now",
+        "see home slash dot libreclaw slash pronunciations dot txt now");
+}
+
+static void
+test_speak_paths_absolute(void)
+{
+    assert_speak_paths_eq("edit /etc/hosts please",
+                          "edit slash etc slash hosts please");
+    assert_speak_paths_eq("/usr/bin/ls",
+                          "slash usr slash bin slash ls");
+}
+
+static void
+test_speak_paths_tilde_alone(void)
+{
+    assert_speak_paths_eq("cd ~ now", "cd home now");
+    assert_speak_paths_eq("~/foo", "home slash foo");
+}
+
+static void
+test_speak_paths_preserves_non_paths(void)
+{
+    /* No slashes, no leading ~ — should NOT be path-transformed. */
+    assert_speak_paths_eq("version 3.14 is pi", "version 3.14 is pi");
+    assert_speak_paths_eq("domain example.com", "domain example.com");
+    assert_speak_paths_eq("nothing here", "nothing here");
+}
+
+static void
+test_speak_paths_trailing_punct(void)
+{
+    /* Trailing sentence punctuation should stay outside the path. */
+    assert_speak_paths_eq("open /tmp/foo, ok?",
+                          "open slash tmp slash foo, ok?");
+    assert_speak_paths_eq("at /etc/passwd.",
+                          "at slash etc slash passwd.");
+}
+
+static void
+test_speak_paths_null_and_empty(void)
+{
+    g_autofree gchar *from_null = lc_text_speak_paths(NULL);
+    g_assert_null(from_null);
+    assert_speak_paths_eq("", "");
+}
+
+static void
 test_strip_urls_basic(void)
 {
     assert_strip_urls_eq("see http://example.com here", "[link]",
@@ -500,6 +558,18 @@ main(int argc, char **argv)
     g_test_add_func("/text-transform/pron/load-file", test_pron_load_file);
     g_test_add_func("/text-transform/pron/load-missing",
                     test_pron_load_missing_file);
+
+    g_test_add_func("/text-transform/paths/home", test_speak_paths_home);
+    g_test_add_func("/text-transform/paths/absolute",
+                    test_speak_paths_absolute);
+    g_test_add_func("/text-transform/paths/tilde-alone",
+                    test_speak_paths_tilde_alone);
+    g_test_add_func("/text-transform/paths/preserves-non-paths",
+                    test_speak_paths_preserves_non_paths);
+    g_test_add_func("/text-transform/paths/trailing-punct",
+                    test_speak_paths_trailing_punct);
+    g_test_add_func("/text-transform/paths/null-empty",
+                    test_speak_paths_null_and_empty);
 
     return g_test_run();
 }

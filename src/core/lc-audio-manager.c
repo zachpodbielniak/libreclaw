@@ -389,28 +389,28 @@ lc_audio_manager_synthesize_sync(LcAudioManager  *self,
 
     /* TTS-only text fork. Applied in order:
      *   1. Strip emojis — Chatterbox phonemizes them into garbage.
-     *   2. Replace URLs with "link in message" so the engine doesn't
-     *      read out every character of a long URL.
-     *   3. Drop leading "@" on mentions so "@alice" speaks as "alice".
-     *      Matrix-side notifications were already wired upstream.
-     *   4. Apply the operator's pronunciation dictionary (jargon,
-     *      product names, acronyms).
-     *   5. Rewrite HOHHHH-style hype howls — Chatterbox spells out
-     *      multi-H runs letter by letter otherwise. */
+     *   2. Replace URLs with "link in message".
+     *   3. Spell filesystem paths ("~/.foo/bar.txt" → "home slash dot
+     *      foo slash bar dot txt") so they're read as words.
+     *   4. Drop leading "@" on mentions so "@alice" speaks as "alice".
+     *   5. Apply the operator's pronunciation dictionary.
+     *   6. Rewrite HOHHHH-style hype howls. */
     {
         GHashTable       *pron     = audio_manager_get_pronunciation(self);
         g_autofree gchar *no_emoji = lc_text_strip_emojis(text);
         const gchar      *src1 = no_emoji != NULL ? no_emoji : text;
         g_autofree gchar *no_url   = lc_text_strip_urls(src1, NULL);
         const gchar      *src2 = no_url != NULL ? no_url : src1;
-        g_autofree gchar *demented = lc_text_strip_mention_markers(src2);
-        const gchar      *src3 = demented != NULL ? demented : src2;
+        g_autofree gchar *paths_said = lc_text_speak_paths(src2);
+        const gchar      *src3 = paths_said != NULL ? paths_said : src2;
+        g_autofree gchar *demented = lc_text_strip_mention_markers(src3);
+        const gchar      *src4 = demented != NULL ? demented : src3;
         g_autofree gchar *pronounced =
-            lc_text_apply_pronunciation(src3, pron);
-        const gchar      *src4 = pronounced != NULL ? pronounced : src3;
-        filtered_text = lc_text_rewrite_hype_howls(src4);
+            lc_text_apply_pronunciation(src4, pron);
+        const gchar      *src5 = pronounced != NULL ? pronounced : src4;
+        filtered_text = lc_text_rewrite_hype_howls(src5);
         if (filtered_text == NULL)
-            filtered_text = g_strdup(src4);
+            filtered_text = g_strdup(src5);
     }
 
     /* Run before_synthesize filter chain */

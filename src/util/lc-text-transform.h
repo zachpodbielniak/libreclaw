@@ -146,4 +146,24 @@ gchar *lc_text_apply_pronunciation(const gchar *text, GHashTable *dict);
 GHashTable *lc_text_load_pronunciation_file(const gchar *path,
                                             GError **error);
 
+/**
+ * lc_text_speak_paths:
+ * @text: (nullable): UTF-8 text that may contain filesystem paths.
+ *
+ * Rewrites filesystem-path tokens (absolute paths starting with '/',
+ * home-relative paths starting with '~/', or a bare '~') so a TTS
+ * engine speaks them as words rather than rattling off characters.
+ * Substitutions inside a matched path:
+ *   '~' → "home", '/' → "slash", '.' → "dot"
+ *
+ * Tokens without any '/' and not starting with '~' are left alone, so
+ * "3.14" and "example.com" pass through untouched. Trailing sentence
+ * punctuation (.,;:!?) immediately before whitespace or end-of-string
+ * is excluded from the path and stays in the sentence.
+ *
+ * Returns: (transfer full) (nullable): a newly-allocated string with
+ * paths spelled out, or %NULL when @text is %NULL.
+ */
+gchar *lc_text_speak_paths(const gchar *text);
+
 G_END_DECLS
