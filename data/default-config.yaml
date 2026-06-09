@@ -150,7 +150,8 @@ agent:
 #              - writable ~/.claude/projects/
 #
 # model:     Model identifier passed to the CLI backend.
-#            Common values: "opus", "sonnet", "haiku"
+#            Common values: "fable", "opus", "sonnet", "haiku"
+#            ("fable" = claude-fable-5; supports the xhigh effort level)
 #
 # Model fallback chain (optional): if the primary model fails with a
 # retryable error (rate limit, server error, timeout), subsequent
@@ -163,6 +164,9 @@ agent:
 # Multi-provider setup (optional): define named providers to use
 # with smart routing or per-room/per-cron overrides.
 # providers:
+#   - name: "claude-fable"               # claude-fable-5; supports xhigh effort
+#     provider: "claude-code"
+#     model: "fable"
 #   - name: "claude-opus"
 #     provider: "claude-code"
 #     model: "opus"
@@ -180,7 +184,9 @@ agent:
 ai:
   # provider: "claude-code"           # see options above; default is claude-code
   model: "opus"
-  default_effort: "medium"            # reasoning effort: low, medium, high, max
+  default_effort: "medium"            # reasoning effort: low, medium, high, xhigh, max
+                                      # (xhigh requires a model that supports it,
+                                      #  e.g. fable/claude-fable-5 or opus)
 
   # ── Submit-retry knobs (claude-code-tmux only) ──────────────
   #
@@ -257,6 +263,8 @@ channels:
         model: "sonnet"               # optional: override global model for this room
         # routing_profile: "eco"      # optional: override routing profile for this room
         # effort_level: "high"        # optional: override effort level for this room
+        #                             # (low/medium/high/xhigh/max — xhigh needs
+        #                             #  a capable model such as fable)
       - room_id: "!<id>:matrix.example.com"
     require_mention: true
     reply_context_limit: 500         # max chars of original message to include in reply context (0 = unlimited)
