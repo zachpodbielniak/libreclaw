@@ -195,7 +195,6 @@ howl_eval(const GMatchInfo *info, GString *out, gpointer user_data)
     const gchar      *p;
     gsize             h_count = 0;
     gsize             o_count = 0;
-    gsize             total;
     gsize             extras;
     gsize             i;
 
@@ -221,20 +220,30 @@ howl_eval(const GMatchInfo *info, GString *out, gpointer user_data)
         return FALSE;
     }
 
-    /* Output shape: lowercase "h" + N "o"s, where N = ceil(total/2),
-     * floored at 4 and clamped above at 8. Trailing 'h' was dropped
-     * because "hooh" phonemized as "huh"; "wh" prefix was dropped
-     * because it read as "woo" instead of "ho". Plain "h + os" gives
-     * the /hoʊ/ "hoe"-shaped long-O shout that's wanted, drawn out
-     * by the O count. */
-    total = h_count + o_count;
-    extras = (total + 1) / 2;
-    if (extras < 4) extras = 4;
-    if (extras > 8) extras = 8;
+    /* Output shape: preserve the H-O-H structure the user typed,
+     * just lowercase it and cap the run lengths so Chatterbox doesn't
+     * choke on a 30-char shout: "h" + N "o"s + optional trailing "h"
+     * iff the input ended in H. N = clamp(o_count, 3, 8). Whatever
+     * Chatterbox does with "hooooh" is whatever it does — no more
+     * trying to phonemize creatively. */
+    {
+        gboolean trailing_h;
+        gsize    len = strlen(token);
+        gchar    last = token[len - 1];
 
-    g_string_append_c(out, 'h');
-    for (i = 0; i < extras; i++) {
-        g_string_append_c(out, 'o');
+        trailing_h = (last == 'H' || last == 'h');
+
+        extras = o_count;
+        if (extras < 3) extras = 3;
+        if (extras > 8) extras = 8;
+
+        g_string_append_c(out, 'h');
+        for (i = 0; i < extras; i++) {
+            g_string_append_c(out, 'o');
+        }
+        if (trailing_h) {
+            g_string_append_c(out, 'h');
+        }
     }
     return FALSE;
 }

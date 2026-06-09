@@ -115,7 +115,7 @@ journalctl --user -u libreclaw -f &
 ```
 
 Then test live: revert to https://github.com/resemble-ai/chatterbox HTTP service
-on apogee:8080 (already running) -> libreclaw outbound -> matrix.mcgoaty.com.
+on a local HTTP service -> libreclaw outbound -> your Matrix homeserver.
 Audio attachment should appear in the room next to the text message.
 
 ## Risk

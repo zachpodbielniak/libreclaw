@@ -116,7 +116,7 @@ gchar *lc_text_strip_urls(const gchar *text, const gchar *replacement);
  * @dict: (nullable): hash table of utf-8 string -> utf-8 string
  *        mapping a word to its desired spoken form. Keys are matched
  *        case-insensitively as whole tokens (boundary = non-ASCII
- *        letter/digit, so hyphens inside the key like "fai-memory"
+ *        letter/digit, so hyphens inside the key like "my-product"
  *        are honoured).
  *
  * Substitutes each occurrence of a dictionary key in @text with its

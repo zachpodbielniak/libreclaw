@@ -202,9 +202,9 @@ test_pron_hyphenated_key(void)
 {
     GHashTable *dict = g_hash_table_new_full(g_str_hash, g_str_equal,
                                              g_free, g_free);
-    g_hash_table_insert(dict, g_strdup("fai-memory"),
-                        g_strdup("fie memory"));
-    assert_pron_eq(dict, "run fai-memory now", "run fie memory now");
+    g_hash_table_insert(dict, g_strdup("my-product"),
+                        g_strdup("mai product"));
+    assert_pron_eq(dict, "run my-product now", "run mai product now");
     g_hash_table_unref(dict);
 }
 
@@ -252,7 +252,7 @@ test_pron_load_file(void)
         "foo\tbar\n"
         "\n"
         "git\tget\n"
-        "fai-memory\tfie memory\n";
+        "my-product\tmai product\n";
     g_assert_cmpint(write(fd, content, strlen(content)), ==,
                     (gssize)strlen(content));
     close(fd);
@@ -262,8 +262,8 @@ test_pron_load_file(void)
     g_assert_nonnull(dict);
     g_assert_cmpstr(g_hash_table_lookup(dict, "foo"), ==, "bar");
     g_assert_cmpstr(g_hash_table_lookup(dict, "git"), ==, "get");
-    g_assert_cmpstr(g_hash_table_lookup(dict, "fai-memory"), ==,
-                    "fie memory");
+    g_assert_cmpstr(g_hash_table_lookup(dict, "my-product"), ==,
+                    "mai product");
     g_assert_cmpuint(g_hash_table_size(dict), ==, 3);
 
     g_hash_table_unref(dict);
@@ -437,26 +437,24 @@ test_strip_mentions_at_start(void)
 static void
 test_howl_basic_scaling(void)
 {
-    /* Lowercase "whoo" + extra o's. Floor at 3 o's so short howls
-     * still read as a shout, clamped above at 8 to keep it sane.
-     * Extras = max(3, ceil(token_len / 2)). */
-    assert_howl_eq("HOHH", "hoooo");                      /* len 4  -> floor 4 */
-    assert_howl_eq("HHHOOOHHHH", "hooooo");               /* len 10 -> 5 */
-    assert_howl_eq("HOHHHHHHHHHHHHHH", "hoooooooo");      /* len 16 -> 8 clamp */
+    /* Lowercase h + N o's + optional trailing h. N = clamp(o_count, 3, 8). */
+    assert_howl_eq("HOHH", "hoooh");                      /* o=1 -> floor 3, trailing h */
+    assert_howl_eq("HHHOOOHHHH", "hoooh");                /* o=3, trailing h */
+    assert_howl_eq("HHHHHHHHHHHHOOOOOOOOOOOOOHHHHHHHHHHH", "hooooooooh"); /* o=13 clamp 8, trailing h */
 }
 
 static void
 test_howl_case_insensitive(void)
 {
-    assert_howl_eq("hohh", "hoooo");
-    assert_howl_eq("Hohhh", "hoooo");
+    assert_howl_eq("hohh", "hoooh");
+    assert_howl_eq("Hohhh", "hoooh");
 }
 
 static void
 test_howl_inside_sentence(void)
 {
-    assert_howl_eq("wow HOHHH yeah", "wow hoooo yeah");
-    assert_howl_eq("HHHOOOHHHH!", "hooooo!");
+    assert_howl_eq("wow HOHHH yeah", "wow hoooh yeah");
+    assert_howl_eq("HHHOOOHHHH!", "hoooh!");
 }
 
 static void
