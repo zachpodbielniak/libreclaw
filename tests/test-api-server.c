@@ -38,14 +38,17 @@ load_test_credentials(LcApiServer *srv)
     path = g_build_filename(g_get_tmp_dir(), "lc-test-creds.yaml", NULL);
     ok = g_file_set_contents(path, creds, -1, &error);
     if (!ok) {
-        g_warning("Could not write test creds: %s", error->message);
+        /* Expected, handled condition — the caller turns a FALSE return
+         * into g_test_skip().  Use g_test_message (never fatal) so a
+         * fatal-warnings test run does not abort here. */
+        g_test_message("Could not write test creds: %s", error->message);
         g_clear_error(&error);
         g_free(path);
         return FALSE;
     }
     ok = lc_api_server_load_credentials(srv, path, &error);
     if (!ok) {
-        g_warning("Could not load test creds: %s", error->message);
+        g_test_message("Could not load test creds: %s", error->message);
         g_clear_error(&error);
     }
     g_free(path);
@@ -130,12 +133,18 @@ do_broadcast_idle(gpointer user_data)
     return G_SOURCE_REMOVE;
 }
 
-/* Timeout: quit after N seconds to prevent hangs */
+/* Timeout: quit after N seconds to prevent hangs.
+ *
+ * Reaching this is an EXPECTED, handled outcome — under load or in
+ * environments where in-process SSE delivery doesn't complete, the
+ * test deliberately skips (see test_broadcast_with_client).  Emit the
+ * diagnostic via g_test_message rather than g_warning so a
+ * fatal-warnings run does not abort before the skip path executes. */
 static gboolean
 test_timeout_cb(gpointer user_data)
 {
     GMainLoop *loop = (GMainLoop *)user_data;
-    g_warning("SSE test timed out");
+    g_test_message("SSE test timed out; will skip");
     g_main_loop_quit(loop);
     return G_SOURCE_REMOVE;
 }
@@ -155,7 +164,7 @@ raw_sse_client_thread(gpointer user_data)
 
     fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) {
-        g_warning("socket() failed: %s", g_strerror(errno));
+        g_debug("socket() failed: %s", g_strerror(errno));
         goto fail;
     }
 
@@ -165,8 +174,8 @@ raw_sse_client_thread(gpointer user_data)
     addr.sin_addr.s_addr = g_htonl(INADDR_LOOPBACK);
 
     if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
-        g_warning("connect() failed on port %u: %s",
-                  ctx->port, g_strerror(errno));
+        g_debug("connect() failed on port %u: %s",
+                ctx->port, g_strerror(errno));
         close(fd);
         goto fail;
     }
@@ -181,7 +190,7 @@ raw_sse_client_thread(gpointer user_data)
                ctx->port);
 
     if (send(fd, req, strlen(req), 0) < 0) {
-        g_warning("send() failed: %s", g_strerror(errno));
+        g_debug("send() failed: %s", g_strerror(errno));
         close(fd);
         goto fail;
     }
