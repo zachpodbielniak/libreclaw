@@ -86,6 +86,22 @@ make_silence_wav(gdouble seconds)
 /* Tests                                                                     */
 /* ========================================================================= */
 
+/*
+ * The compression tests shell out to ffmpeg.  In environments without
+ * ffmpeg on PATH (minimal CI containers, fresh distroboxes) we skip the
+ * ffmpeg-dependent cases rather than fail the whole suite — a missing
+ * optional runtime dependency is not a code defect.  The NULL-input and
+ * graceful-failure cases below run regardless.
+ */
+static gboolean
+ffmpeg_available(void)
+{
+    gchar *path = g_find_program_in_path("ffmpeg");
+    gboolean found = (path != NULL);
+    g_free(path);
+    return found;
+}
+
 static void
 test_compress_null_returns_null(void)
 {
@@ -96,14 +112,48 @@ test_compress_null_returns_null(void)
 }
 
 static void
+test_compress_garbage_input_errors_cleanly(void)
+{
+    /* Non-WAV bytes: ffmpeg must reject them and the function must
+     * surface a clean NULL + GError rather than crash or hand back a
+     * bogus buffer.  This exercises the failure path so the caller's
+     * raw-WAV fallback has something defined to react to.  Requires
+     * ffmpeg (it is ffmpeg that rejects the input). */
+    GBytes *garbage;
+    GError *err = NULL;
+    GBytes *result;
+    const guint8 junk[] = { 0x00, 0x01, 0x02, 0x03, 0xff, 0xfe };
+
+    if (!ffmpeg_available()) {
+        g_test_skip("ffmpeg not on PATH");
+        return;
+    }
+
+    garbage = g_bytes_new(junk, sizeof junk);
+    result = lc_audio_compress_to_opus(garbage, &err);
+
+    g_assert_null(result);
+    g_assert_nonnull(err);          /* error must be set on failure */
+
+    g_clear_error(&err);
+    g_bytes_unref(garbage);
+}
+
+static void
 test_compress_produces_ogg(void)
 {
-    GBytes    *wav = make_silence_wav(0.5);
+    GBytes    *wav;
     GError    *err = NULL;
     GBytes    *opus;
     gsize      out_size;
     const guint8 *out_data;
 
+    if (!ffmpeg_available()) {
+        g_test_skip("ffmpeg not on PATH");
+        return;
+    }
+
+    wav = make_silence_wav(0.5);
     opus = lc_audio_compress_to_opus(wav, &err);
     g_assert_no_error(err);
     g_assert_nonnull(opus);
@@ -126,10 +176,16 @@ test_compress_reduces_size(void)
     /* 0.5 s mono 16-bit WAV = 44100 bytes of PCM + 44 header ≈ 44 KB.
      * Opus at 24 kbps = ~1500 bytes.  Even with OGG overhead the
      * compressed file should be well under the raw PCM size. */
-    GBytes *wav = make_silence_wav(0.5);
+    GBytes *wav;
     GError *err = NULL;
     GBytes *opus;
 
+    if (!ffmpeg_available()) {
+        g_test_skip("ffmpeg not on PATH");
+        return;
+    }
+
+    wav = make_silence_wav(0.5);
     opus = lc_audio_compress_to_opus(wav, &err);
     g_assert_no_error(err);
     g_assert_nonnull(opus);
@@ -143,10 +199,16 @@ static void
 test_compress_longer_wav(void)
 {
     /* 2 seconds — verify it still works and stays small */
-    GBytes *wav = make_silence_wav(2.0);
+    GBytes *wav;
     GError *err = NULL;
     GBytes *opus;
 
+    if (!ffmpeg_available()) {
+        g_test_skip("ffmpeg not on PATH");
+        return;
+    }
+
+    wav = make_silence_wav(2.0);
     opus = lc_audio_compress_to_opus(wav, &err);
     g_assert_no_error(err);
     g_assert_nonnull(opus);
@@ -169,6 +231,8 @@ main(int argc, char **argv)
 
     g_test_add_func("/audio-compress/null-returns-null",
                     test_compress_null_returns_null);
+    g_test_add_func("/audio-compress/garbage-input-errors-cleanly",
+                    test_compress_garbage_input_errors_cleanly);
     g_test_add_func("/audio-compress/produces-ogg",
                     test_compress_produces_ogg);
     g_test_add_func("/audio-compress/reduces-size",
