@@ -119,6 +119,145 @@ test_hung_tts_tts_iface_init(LcTtsProviderInterface *iface)
 }
 
 /* ========================================================================= *
+ * Stub TTS provider that completes IMMEDIATELY (fast happy path / error).   *
+ *                                                                           *
+ * Behaviour is selected by an "fail" flag set via g_object_set_data on the *
+ * instance before the synth call:                                          *
+ *   - unset/FALSE -> returns a tiny non-NULL GBytes payload                 *
+ *   - TRUE        -> returns a NON-cancellation LC_ERROR_TTS_FAILED error   *
+ * Either way it never waits, so the deadline never fires — proving the     *
+ * timeout machinery does not interfere with a provider that answers.        *
+ * ========================================================================= */
+
+#define TEST_TYPE_FAST_TTS (test_fast_tts_get_type())
+G_DECLARE_FINAL_TYPE(TestFastTts, test_fast_tts, TEST, FAST_TTS, GObject)
+
+struct _TestFastTts {
+    GObject  parent_instance;
+    gboolean fail;
+};
+
+static void test_fast_tts_tts_iface_init(LcTtsProviderInterface *iface);
+
+G_DEFINE_FINAL_TYPE_WITH_CODE(TestFastTts, test_fast_tts, G_TYPE_OBJECT,
+    G_IMPLEMENT_INTERFACE(LC_TYPE_TTS_PROVIDER,
+                          test_fast_tts_tts_iface_init))
+
+static void test_fast_tts_class_init(TestFastTtsClass *k) { (void)k; }
+static void test_fast_tts_init(TestFastTts *s)            { s->fail = FALSE; }
+
+static const gchar *fast_get_name(LcTtsProvider *self) { (void)self; return "test-fast"; }
+static const gchar * const *fast_get_voices(LcTtsProvider *self) { (void)self; return NULL; }
+static const gchar *fast_get_mime(LcTtsProvider *self) { (void)self; return "audio/wav"; }
+
+static void
+fast_synthesize_async(LcTtsProvider       *self,
+                      const gchar         *text,
+                      const gchar         *voice,
+                      GHashTable          *options,
+                      GCancellable        *cancellable,
+                      GAsyncReadyCallback  callback,
+                      gpointer             user_data)
+{
+    GTask *task;
+    (void)text; (void)voice; (void)options;
+
+    task = g_task_new(self, cancellable, callback, user_data);
+
+    if (TEST_FAST_TTS(self)->fail) {
+        g_task_return_new_error(task, LC_ERROR, LC_ERROR_TTS_FAILED,
+                                "provider boom (not a timeout)");
+    } else {
+        static const guint8 payload[] = { 'R','I','F','F', 0, 0, 0, 0 };
+        GBytes *bytes = g_bytes_new(payload, sizeof payload);
+        g_task_return_pointer(task, bytes,
+                              (GDestroyNotify)g_bytes_unref);
+    }
+    g_object_unref(task);
+}
+
+static GBytes *
+fast_synthesize_finish(LcTtsProvider  *self,
+                       GAsyncResult   *result,
+                       GError        **error)
+{
+    (void)self;
+    return g_task_propagate_pointer(G_TASK(result), error);
+}
+
+static void
+test_fast_tts_tts_iface_init(LcTtsProviderInterface *iface)
+{
+    iface->get_name              = fast_get_name;
+    iface->get_supported_voices  = fast_get_voices;
+    iface->get_output_mime_type  = fast_get_mime;
+    iface->synthesize_async      = fast_synthesize_async;
+    iface->synthesize_finish     = fast_synthesize_finish;
+}
+
+/* ========================================================================= *
+ * Stub STT provider that never completes unless cancelled.                  *
+ * Mirrors TestHungTts on the transcription path, which shares the exact     *
+ * same deadline machinery in lc_audio_manager_transcribe_sync.              *
+ * ========================================================================= */
+
+#define TEST_TYPE_HUNG_STT (test_hung_stt_get_type())
+G_DECLARE_FINAL_TYPE(TestHungStt, test_hung_stt, TEST, HUNG_STT, GObject)
+
+struct _TestHungStt { GObject parent_instance; };
+
+static void test_hung_stt_stt_iface_init(LcSttProviderInterface *iface);
+
+G_DEFINE_FINAL_TYPE_WITH_CODE(TestHungStt, test_hung_stt, G_TYPE_OBJECT,
+    G_IMPLEMENT_INTERFACE(LC_TYPE_STT_PROVIDER,
+                          test_hung_stt_stt_iface_init))
+
+static void test_hung_stt_class_init(TestHungSttClass *k) { (void)k; }
+static void test_hung_stt_init(TestHungStt *s)            { (void)s; }
+
+static const gchar *hung_stt_get_name(LcSttProvider *self) { (void)self; return "test-hung-stt"; }
+static const gchar * const *hung_stt_get_formats(LcSttProvider *self) { (void)self; return NULL; }
+
+static void
+hung_stt_transcribe_async(LcSttProvider       *self,
+                          GBytes              *audio_data,
+                          const gchar         *mime_type,
+                          GHashTable          *options,
+                          GCancellable        *cancellable,
+                          GAsyncReadyCallback  callback,
+                          gpointer             user_data)
+{
+    GTask *task;
+    (void)audio_data; (void)mime_type; (void)options;
+
+    task = g_task_new(self, cancellable, callback, user_data);
+    if (cancellable != NULL) {
+        g_cancellable_connect(cancellable,
+                              G_CALLBACK(on_hung_cancelled),
+                              g_object_ref(task), g_object_unref);
+    }
+    g_object_unref(task);
+}
+
+static gchar *
+hung_stt_transcribe_finish(LcSttProvider  *self,
+                           GAsyncResult   *result,
+                           GError        **error)
+{
+    (void)self;
+    return g_task_propagate_pointer(G_TASK(result), error);
+}
+
+static void
+test_hung_stt_stt_iface_init(LcSttProviderInterface *iface)
+{
+    iface->get_name               = hung_stt_get_name;
+    iface->get_supported_formats  = hung_stt_get_formats;
+    iface->transcribe_async       = hung_stt_transcribe_async;
+    iface->transcribe_finish      = hung_stt_transcribe_finish;
+}
+
+/* ========================================================================= *
  * Tests                                                                      *
  * ========================================================================= */
 
@@ -198,6 +337,192 @@ test_set_sync_timeout_default(void)
     g_object_unref(mgr);
 }
 
+/**
+ * test_set_sync_timeout_rejects_nonpositive:
+ *
+ * The setter guards against timeout_ms <= 0 (which would make the
+ * deadline fire immediately or never).  An invalid value must leave
+ * the previous value intact.
+ */
+static void
+test_set_sync_timeout_rejects_nonpositive(void)
+{
+    LcAudioManager *mgr = lc_audio_manager_new(NULL);
+
+    lc_audio_manager_set_sync_timeout_ms(mgr, 5000);
+    g_assert_cmpint(lc_audio_manager_get_sync_timeout_ms(mgr), ==, 5000);
+
+    /* Both rejected by g_return_if_fail; each emits one CRITICAL. */
+    g_test_expect_message("LibreClaw", G_LOG_LEVEL_CRITICAL, "*timeout_ms > 0*");
+    lc_audio_manager_set_sync_timeout_ms(mgr, 0);
+    g_test_expect_message("LibreClaw", G_LOG_LEVEL_CRITICAL, "*timeout_ms > 0*");
+    lc_audio_manager_set_sync_timeout_ms(mgr, -100);
+    g_test_assert_expected_messages();
+
+    /* Value unchanged after the rejected sets. */
+    g_assert_cmpint(lc_audio_manager_get_sync_timeout_ms(mgr), ==, 5000);
+
+    g_object_unref(mgr);
+}
+
+/**
+ * test_synthesize_sync_fast_provider_succeeds:
+ *
+ * A provider that answers immediately must return its audio and must
+ * NOT be tripped by the deadline machinery — proving the timeout path
+ * is inert on the happy path.  Uses a tiny deadline (50 ms) to make
+ * the point: the provider still wins the race because it completes
+ * synchronously.
+ */
+static void
+test_synthesize_sync_fast_provider_succeeds(void)
+{
+    LcAudioManager *mgr;
+    LcAudioConfig  *cfg;
+    LcTtsProvider  *stub;
+    GBytes         *audio;
+    GError         *error = NULL;
+    gchar          *mime = NULL;
+
+    cfg = lc_audio_config_new(0, NULL, 1, "test-fast", NULL, NULL, NULL);
+    mgr = lc_audio_manager_new(cfg);
+    lc_audio_config_free(cfg);
+
+    lc_audio_manager_set_sync_timeout_ms(mgr, 50);
+
+    stub = LC_TTS_PROVIDER(g_object_new(TEST_TYPE_FAST_TTS, NULL));
+    lc_audio_manager_register_tts(mgr, stub);
+    g_object_unref(stub);
+
+    /* A successful synth runs the synthesised WAV through the Opus
+     * compressor.  When ffmpeg is absent the manager logs a warning
+     * and falls back to raw WAV — assert that fallback explicitly so
+     * this test passes (and exercises the fallback) without ffmpeg,
+     * and still passes with it. */
+    {
+        gchar *ff = g_find_program_in_path("ffmpeg");
+        gboolean have_ffmpeg = (ff != NULL);
+        g_free(ff);
+
+        if (!have_ffmpeg)
+            g_test_expect_message("LibreClaw", G_LOG_LEVEL_WARNING,
+                                  "*compression failed*");
+
+        audio = lc_audio_manager_synthesize_sync(mgr, "hello",
+                                                 NULL, NULL, NULL, NULL,
+                                                 &mime, &error);
+
+        if (!have_ffmpeg)
+            g_test_assert_expected_messages();
+    }
+
+    g_assert_no_error(error);
+    g_assert_nonnull(audio);
+    g_assert_cmpuint(g_bytes_get_size(audio), >, 0);
+
+    g_bytes_unref(audio);
+    g_free(mime);
+    g_object_unref(mgr);
+}
+
+/**
+ * test_synthesize_sync_provider_error_passthrough:
+ *
+ * A NON-cancellation provider error must propagate verbatim and must
+ * NOT be relabelled as "timed out" — only an actual deadline-driven
+ * G_IO_ERROR_CANCELLED becomes the timeout message.  This guards the
+ * error-mapping branch in synthesize_sync.
+ */
+static void
+test_synthesize_sync_provider_error_passthrough(void)
+{
+    LcAudioManager *mgr;
+    LcAudioConfig  *cfg;
+    TestFastTts    *fast;
+    LcTtsProvider  *stub;
+    GBytes         *audio;
+    GError         *error = NULL;
+    gchar          *mime = NULL;
+
+    cfg = lc_audio_config_new(0, NULL, 1, "test-fast", NULL, NULL, NULL);
+    mgr = lc_audio_manager_new(cfg);
+    lc_audio_config_free(cfg);
+
+    lc_audio_manager_set_sync_timeout_ms(mgr, 5000);
+
+    fast = TEST_FAST_TTS(g_object_new(TEST_TYPE_FAST_TTS, NULL));
+    fast->fail = TRUE;
+    stub = LC_TTS_PROVIDER(fast);
+    lc_audio_manager_register_tts(mgr, stub);
+    g_object_unref(stub);
+
+    audio = lc_audio_manager_synthesize_sync(mgr, "hello",
+                                             NULL, NULL, NULL, NULL,
+                                             &mime, &error);
+
+    g_assert_null(audio);
+    g_assert_nonnull(error);
+    g_assert_true(g_error_matches(error, LC_ERROR, LC_ERROR_TTS_FAILED));
+    /* The provider's own message, NOT the timeout message. */
+    g_assert_nonnull(strstr(error->message, "boom"));
+    g_assert_null(strstr(error->message, "timed out"));
+
+    g_clear_error(&error);
+    g_free(mime);
+    g_object_unref(mgr);
+}
+
+/**
+ * test_transcribe_sync_returns_within_deadline:
+ *
+ * The STT path shares the same deadline machinery.  A hung STT
+ * provider must cause transcribe_sync to bail out within the deadline
+ * with LC_ERROR_STT_FAILED "timed out", not hang forever.
+ */
+static void
+test_transcribe_sync_returns_within_deadline(void)
+{
+    LcAudioManager *mgr;
+    LcAudioConfig  *cfg;
+    LcSttProvider  *stub;
+    GBytes         *audio_in;
+    gchar          *text;
+    GError         *error = NULL;
+    gint64          t_start;
+    gint64          elapsed_ms;
+    const guint8    pcm[] = { 0, 0, 0, 0 };
+
+    cfg = lc_audio_config_new(1, "test-hung-stt", 0, NULL, NULL, NULL, NULL);
+    mgr = lc_audio_manager_new(cfg);
+    lc_audio_config_free(cfg);
+
+    lc_audio_manager_set_sync_timeout_ms(mgr, 200);
+
+    stub = LC_STT_PROVIDER(g_object_new(TEST_TYPE_HUNG_STT, NULL));
+    lc_audio_manager_register_stt(mgr, stub);
+    g_object_unref(stub);
+
+    audio_in = g_bytes_new(pcm, sizeof pcm);
+    t_start = g_get_monotonic_time();
+
+    text = lc_audio_manager_transcribe_sync(mgr, audio_in, "audio/wav",
+                                            NULL, NULL, NULL, NULL,
+                                            &error);
+
+    elapsed_ms = (g_get_monotonic_time() - t_start) / 1000;
+
+    g_assert_null(text);
+    g_assert_nonnull(error);
+    g_assert_true(g_error_matches(error, LC_ERROR, LC_ERROR_STT_FAILED));
+    g_assert_nonnull(strstr(error->message, "timed out"));
+    g_assert_cmpint(elapsed_ms, <, 1500);
+    g_assert_cmpint(elapsed_ms, >=, 150);
+
+    g_clear_error(&error);
+    g_bytes_unref(audio_in);
+    g_object_unref(mgr);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -205,8 +530,16 @@ main(int argc, char **argv)
 
     g_test_add_func("/tts-timeout/default",
                     test_set_sync_timeout_default);
+    g_test_add_func("/tts-timeout/rejects-nonpositive",
+                    test_set_sync_timeout_rejects_nonpositive);
     g_test_add_func("/tts-timeout/sync-returns-within-deadline",
                     test_synthesize_sync_returns_within_deadline);
+    g_test_add_func("/tts-timeout/fast-provider-succeeds",
+                    test_synthesize_sync_fast_provider_succeeds);
+    g_test_add_func("/tts-timeout/provider-error-passthrough",
+                    test_synthesize_sync_provider_error_passthrough);
+    g_test_add_func("/tts-timeout/transcribe-returns-within-deadline",
+                    test_transcribe_sync_returns_within_deadline);
 
     return g_test_run();
 }
