@@ -117,6 +117,31 @@ lc_audio_manager_synthesize_sync(LcAudioManager  *self,
                                  gchar          **out_mime_type,
                                  GError         **error);
 
+/* ---- Sync deadline ---- */
+
+/**
+ * lc_audio_manager_set_sync_timeout_ms:
+ * @self: an #LcAudioManager
+ * @timeout_ms: the deadline in milliseconds (must be > 0)
+ *
+ * Sets the maximum time the synchronous transcribe/synthesize calls
+ * will wait for the underlying provider before cancelling the request
+ * and returning with %LC_ERROR_TTS_FAILED / %LC_ERROR_STT_FAILED.
+ *
+ * The default is 30000 ms (30 s).  Prevents the response thread from
+ * stalling indefinitely when the TTS/STT server is unreachable.
+ */
+void lc_audio_manager_set_sync_timeout_ms(LcAudioManager *self,
+                                          gint            timeout_ms);
+
+/**
+ * lc_audio_manager_get_sync_timeout_ms:
+ * @self: an #LcAudioManager
+ *
+ * Returns: the current sync deadline in milliseconds.
+ */
+gint lc_audio_manager_get_sync_timeout_ms(LcAudioManager *self);
+
 /* ---- Query state ---- */
 
 gboolean lc_audio_manager_is_stt_enabled(LcAudioManager *self);
