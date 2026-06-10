@@ -235,7 +235,12 @@ elevenlabs_synthesize_async(LcTtsProvider       *provider,
                                              body_bytes);
     g_bytes_unref(body_bytes);
 
+    /* Defensive HTTP timeouts so an unreachable elevenlabs endpoint
+     * errors out on its own; LcAudioManager wraps this in a sync
+     * deadline as well. */
     session = soup_session_new();
+    soup_session_set_timeout(session, 30);
+    soup_session_set_idle_timeout(session, 30);
     soup_session_send_async(session, msg, G_PRIORITY_DEFAULT,
                             cancellable, on_tts_send_complete, task);
     g_object_unref(msg);

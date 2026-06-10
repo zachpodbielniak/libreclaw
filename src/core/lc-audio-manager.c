@@ -24,7 +24,14 @@ struct _LcAudioManager {
      * we don't reattempt every synth on a broken path. */
     GHashTable    *pron_dict;
     gboolean       pron_load_attempted;
+
+    /* Deadline for the synchronous transcribe/synthesize calls.  Without
+     * this, an unreachable provider hangs the response thread inside the
+     * nested-mainloop iterate (see lc_audio_manager_synthesize_sync). */
+    gint           sync_timeout_ms;
 };
+
+#define LC_AUDIO_MANAGER_DEFAULT_SYNC_TIMEOUT_MS  30000
 
 G_DEFINE_FINAL_TYPE(LcAudioManager, lc_audio_manager, G_TYPE_OBJECT)
 
@@ -58,6 +65,32 @@ lc_audio_manager_init(LcAudioManager *self)
     self->tts_providers = g_hash_table_new_full(g_str_hash, g_str_equal,
                                                  g_free, g_object_unref);
     self->audio_filters = g_ptr_array_new_with_free_func(g_object_unref);
+    self->sync_timeout_ms = LC_AUDIO_MANAGER_DEFAULT_SYNC_TIMEOUT_MS;
+}
+
+void
+lc_audio_manager_set_sync_timeout_ms(LcAudioManager *self,
+                                     gint            timeout_ms)
+{
+    g_return_if_fail(LC_IS_AUDIO_MANAGER(self));
+    g_return_if_fail(timeout_ms > 0);
+    self->sync_timeout_ms = timeout_ms;
+}
+
+gint
+lc_audio_manager_get_sync_timeout_ms(LcAudioManager *self)
+{
+    g_return_val_if_fail(LC_IS_AUDIO_MANAGER(self),
+                         LC_AUDIO_MANAGER_DEFAULT_SYNC_TIMEOUT_MS);
+    return self->sync_timeout_ms;
+}
+
+static gboolean
+cancel_on_sync_timeout(gpointer user_data)
+{
+    GCancellable *cancellable = user_data;
+    g_cancellable_cancel(cancellable);
+    return G_SOURCE_REMOVE;
 }
 
 LcAudioManager *
@@ -306,23 +339,50 @@ lc_audio_manager_transcribe_sync(LcAudioManager  *self,
         filtered_audio = next;
     }
 
-    /* Transcribe using a nested GMainContext */
-    ctx = g_main_context_new();
-    g_main_context_push_thread_default(ctx);
+    /* Transcribe using a nested GMainContext.  A deadline driven by a
+     * GCancellable bounds the wait: when the timeout fires we cancel the
+     * in-flight async, which causes the provider to invoke the callback
+     * with G_IO_ERROR_CANCELLED.  Both lc-whisper-cpp and lc-whisper-cli
+     * honor the cancellable via soup_session_send_async / g_subprocess. */
+    {
+        g_autoptr(GCancellable) cancellable = g_cancellable_new();
+        GSource *timeout_src;
 
-    lc_stt_provider_transcribe_async(provider, filtered_audio, mime_type,
-                                     lc_audio_config_get_stt_options(self->config),
-                                     NULL, transcribe_cb, &sr);
+        ctx = g_main_context_new();
+        g_main_context_push_thread_default(ctx);
 
-    while (!sr.done)
-        g_main_context_iteration(ctx, TRUE);
+        timeout_src = g_timeout_source_new(self->sync_timeout_ms);
+        g_source_set_callback(timeout_src,
+                              cancel_on_sync_timeout,
+                              cancellable, NULL);
+        g_source_attach(timeout_src, ctx);
 
-    g_main_context_pop_thread_default(ctx);
-    g_main_context_unref(ctx);
+        lc_stt_provider_transcribe_async(
+            provider, filtered_audio, mime_type,
+            lc_audio_config_get_stt_options(self->config),
+            cancellable, transcribe_cb, &sr);
+
+        while (!sr.done)
+            g_main_context_iteration(ctx, TRUE);
+
+        g_source_destroy(timeout_src);
+        g_source_unref(timeout_src);
+
+        g_main_context_pop_thread_default(ctx);
+        g_main_context_unref(ctx);
+    }
     g_bytes_unref(filtered_audio);
 
     if (sr.error != NULL) {
-        g_propagate_error(error, sr.error);
+        if (g_error_matches(sr.error, G_IO_ERROR,
+                            G_IO_ERROR_CANCELLED)) {
+            g_clear_error(&sr.error);
+            g_set_error(error, LC_ERROR, LC_ERROR_STT_FAILED,
+                        "STT transcription timed out after %d ms",
+                        self->sync_timeout_ms);
+        } else {
+            g_propagate_error(error, sr.error);
+        }
         return NULL;
     }
 
@@ -426,23 +486,52 @@ lc_audio_manager_synthesize_sync(LcAudioManager  *self,
         filtered_text = next;
     }
 
-    /* Synthesize using a nested GMainContext */
-    ctx = g_main_context_new();
-    g_main_context_push_thread_default(ctx);
+    /* Synthesize using a nested GMainContext.  A deadline driven by a
+     * GCancellable bounds the wait: when the timeout fires we cancel the
+     * in-flight async, which causes the provider to invoke the callback
+     * with G_IO_ERROR_CANCELLED.  This is the load-bearing fix for the
+     * silent-stall bug: before, an unreachable TTS server (e.g. server
+     * power-cycle) hung the response thread forever inside
+     * g_main_context_iteration. */
+    {
+        g_autoptr(GCancellable) cancellable = g_cancellable_new();
+        GSource *timeout_src;
 
-    lc_tts_provider_synthesize_async(provider, filtered_text, voice,
-                                     lc_audio_config_get_tts_options(self->config),
-                                     NULL, synthesize_cb, &sr);
+        ctx = g_main_context_new();
+        g_main_context_push_thread_default(ctx);
 
-    while (!sr.done)
-        g_main_context_iteration(ctx, TRUE);
+        timeout_src = g_timeout_source_new(self->sync_timeout_ms);
+        g_source_set_callback(timeout_src,
+                              cancel_on_sync_timeout,
+                              cancellable, NULL);
+        g_source_attach(timeout_src, ctx);
 
-    g_main_context_pop_thread_default(ctx);
-    g_main_context_unref(ctx);
+        lc_tts_provider_synthesize_async(
+            provider, filtered_text, voice,
+            lc_audio_config_get_tts_options(self->config),
+            cancellable, synthesize_cb, &sr);
+
+        while (!sr.done)
+            g_main_context_iteration(ctx, TRUE);
+
+        g_source_destroy(timeout_src);
+        g_source_unref(timeout_src);
+
+        g_main_context_pop_thread_default(ctx);
+        g_main_context_unref(ctx);
+    }
     g_free(filtered_text);
 
     if (sr.error != NULL) {
-        g_propagate_error(error, sr.error);
+        if (g_error_matches(sr.error, G_IO_ERROR,
+                            G_IO_ERROR_CANCELLED)) {
+            g_clear_error(&sr.error);
+            g_set_error(error, LC_ERROR, LC_ERROR_TTS_FAILED,
+                        "TTS synthesis timed out after %d ms",
+                        self->sync_timeout_ms);
+        } else {
+            g_propagate_error(error, sr.error);
+        }
         return NULL;
     }
 

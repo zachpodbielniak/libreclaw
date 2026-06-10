@@ -276,8 +276,14 @@ http_tts_synthesize_async(LcTtsProvider       *provider,
                                              body_bytes);
     g_bytes_unref(body_bytes);
 
-    /* Fire async request — session kept alive by GTask closure */
+    /* Fire async request — session kept alive by GTask closure.
+     * Set both connect/read timeouts so an unreachable server errors
+     * out on its own rather than blocking forever.  LcAudioManager
+     * also wraps this in a sync deadline (sync_timeout_ms); this is
+     * defense-in-depth at the libsoup layer. */
     session = soup_session_new();
+    soup_session_set_timeout(session, 30);
+    soup_session_set_idle_timeout(session, 30);
     g_task_set_task_data(task, g_object_ref(session), g_object_unref);
 
     soup_session_send_async(session, msg, G_PRIORITY_DEFAULT,
