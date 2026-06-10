@@ -96,10 +96,40 @@ typedef struct {
     gdouble      out_per_m;  /* USD per million output tokens          */
 } ModelPrice;
 
+/*
+ * USD per-million-token pricing for the model aliases used in config
+ * (the alias resolves to the current GA model in Claude Code).  Values
+ * track Anthropic's published pricing — see
+ *   https://platform.claude.com/docs/en/about-claude/models/overview
+ *
+ * Current GA tiers:
+ *   fable  (claude-fable-5)  $10 / $50
+ *   opus   (claude-opus-4-8) $5  / $25
+ *   sonnet (claude-sonnet-4-6) $3 / $15
+ *   haiku  (claude-haiku-4-5)  $1 / $5
+ *
+ * Both bare aliases and the dated model IDs are listed so the table
+ * matches whether routing is fed the config alias or a fully resolved
+ * model string.  Unknown models fall through to 0.0 (treated as free).
+ */
 static const ModelPrice MODEL_PRICES[] = {
-    { "haiku",   0.80,  4.00 },
-    { "sonnet",  3.00, 15.00 },
-    { "opus",   15.00, 75.00 },
+    /* aliases (as written in config) */
+    { "fable",   10.00, 50.00 },
+    { "opus",     5.00, 25.00 },
+    { "sonnet",   3.00, 15.00 },
+    { "haiku",    1.00,  5.00 },
+    /* current dated model IDs */
+    { "claude-fable-5",            10.00, 50.00 },
+    { "claude-opus-4-8",            5.00, 25.00 },
+    { "claude-sonnet-4-6",         3.00, 15.00 },
+    { "claude-haiku-4-5",          1.00,  5.00 },
+    { "claude-haiku-4-5-20251001", 1.00,  5.00 },
+    /* still-available legacy tiers */
+    { "claude-opus-4-7",           5.00, 25.00 },
+    { "claude-opus-4-6",           5.00, 25.00 },
+    { "claude-opus-4-5",           5.00, 25.00 },
+    { "claude-sonnet-4-5",         3.00, 15.00 },
+    { "claude-opus-4-1",          15.00, 75.00 },
 };
 
 /* Compute actual cost in USD for @model_name given real token counts.
