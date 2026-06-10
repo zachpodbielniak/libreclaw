@@ -8,6 +8,8 @@
  */
 
 #include "libreclaw.h"
+#include "util/lc-text-transform.h"
+#include "util/lc-audio-compress.h"
 
 struct _LcAudioManager {
     GObject       parent_instance;
@@ -15,6 +17,13 @@ struct _LcAudioManager {
     GHashTable    *stt_providers;   /* name(string) -> LcSttProvider */
     GHashTable    *tts_providers;   /* name(string) -> LcTtsProvider */
     GPtrArray     *audio_filters;   /* LcAudioFilter *, sorted by prio */
+
+    /* Lazily-loaded pronunciation dictionary, sourced from
+     * tts_options["pronunciation_file"]. NULL until first TTS call;
+     * once loaded (or load attempted) `pron_load_attempted` is set so
+     * we don't reattempt every synth on a broken path. */
+    GHashTable    *pron_dict;
+    gboolean       pron_load_attempted;
 };
 
 G_DEFINE_FINAL_TYPE(LcAudioManager, lc_audio_manager, G_TYPE_OBJECT)
@@ -28,6 +37,8 @@ lc_audio_manager_finalize(GObject *object)
     g_hash_table_unref(self->stt_providers);
     g_hash_table_unref(self->tts_providers);
     g_ptr_array_unref(self->audio_filters);
+    if (self->pron_dict != NULL)
+        g_hash_table_unref(self->pron_dict);
 
     G_OBJECT_CLASS(lc_audio_manager_parent_class)->finalize(object);
 }
@@ -175,6 +186,47 @@ lc_audio_manager_add_filter(LcAudioManager *self,
 
     g_ptr_array_add(self->audio_filters, g_object_ref(filter));
     g_ptr_array_sort(self->audio_filters, filter_compare_priority);
+}
+
+/* Lazily loads the pronunciation dictionary on first use. The path
+ * lives in tts_options["pronunciation_file"] — leaving it unset means
+ * no pronunciation overrides. Failures are logged once and not
+ * retried so a broken path doesn't spam the log on every synth. */
+static GHashTable *
+audio_manager_get_pronunciation(LcAudioManager *self)
+{
+    GHashTable *opts;
+    const gchar *path;
+
+    if (self->pron_dict != NULL)
+        return self->pron_dict;
+    if (self->pron_load_attempted)
+        return NULL;
+
+    self->pron_load_attempted = TRUE;
+
+    if (self->config == NULL)
+        return NULL;
+    opts = lc_audio_config_get_tts_options(self->config);
+    if (opts == NULL)
+        return NULL;
+    path = g_hash_table_lookup(opts, "pronunciation_file");
+    if (path == NULL || *path == '\0')
+        return NULL;
+
+    {
+        GError *err = NULL;
+        self->pron_dict = lc_text_load_pronunciation_file(path, &err);
+        if (self->pron_dict == NULL) {
+            g_warning("Audio: failed to load pronunciation dict '%s': %s",
+                      path, err ? err->message : "(unknown)");
+            g_clear_error(&err);
+        } else {
+            g_info("Audio: loaded %u pronunciation entries from '%s'",
+                   g_hash_table_size(self->pron_dict), path);
+        }
+    }
+    return self->pron_dict;
 }
 
 /* ---- Synchronous helpers using nested GMainContext ---- */
@@ -335,8 +387,33 @@ lc_audio_manager_synthesize_sync(LcAudioManager  *self,
 
     mime_type = lc_tts_provider_get_output_mime_type(provider);
 
+    /* TTS-only text fork. Applied in order:
+     *   1. Strip emojis — Chatterbox phonemizes them into garbage.
+     *   2. Replace URLs with "link in message".
+     *   3. Spell filesystem paths ("~/.foo/bar.txt" → "home slash dot
+     *      foo slash bar dot txt") so they're read as words.
+     *   4. Drop leading "@" on mentions so "@alice" speaks as "alice".
+     *   5. Apply the operator's pronunciation dictionary.
+     *   6. Rewrite HOHHHH-style hype howls. */
+    {
+        GHashTable       *pron     = audio_manager_get_pronunciation(self);
+        g_autofree gchar *no_emoji = lc_text_strip_emojis(text);
+        const gchar      *src1 = no_emoji != NULL ? no_emoji : text;
+        g_autofree gchar *no_url   = lc_text_strip_urls(src1, NULL);
+        const gchar      *src2 = no_url != NULL ? no_url : src1;
+        g_autofree gchar *paths_said = lc_text_speak_paths(src2);
+        const gchar      *src3 = paths_said != NULL ? paths_said : src2;
+        g_autofree gchar *demented = lc_text_strip_mention_markers(src3);
+        const gchar      *src4 = demented != NULL ? demented : src3;
+        g_autofree gchar *pronounced =
+            lc_text_apply_pronunciation(src4, pron);
+        const gchar      *src5 = pronounced != NULL ? pronounced : src4;
+        filtered_text = lc_text_rewrite_hype_howls(src5);
+        if (filtered_text == NULL)
+            filtered_text = g_strdup(src5);
+    }
+
     /* Run before_synthesize filter chain */
-    filtered_text = g_strdup(text);
     for (i = 0; i < self->audio_filters->len; i++) {
         LcAudioFilter *f = g_ptr_array_index(self->audio_filters, i);
         gchar *next = lc_audio_filter_before_synthesize(
@@ -382,6 +459,25 @@ lc_audio_manager_synthesize_sync(LcAudioManager  *self,
             return NULL;
         }
         audio = filtered_audio;
+    }
+
+    /* Compress WAV output to Opus/OGG to keep disk usage sane.
+     * Chatterbox emits ~2.5 MB WAV per response; Opus at 24 kbps
+     * brings that down to a few KB. */
+    {
+        GBytes *compressed;
+        GError *comp_err = NULL;
+
+        compressed = lc_audio_compress_to_opus(audio, &comp_err);
+        if (compressed != NULL) {
+            g_bytes_unref(audio);
+            audio    = compressed;
+            mime_type = "audio/ogg";
+        } else {
+            g_warning("Audio: compression failed (%s), using raw WAV",
+                      comp_err ? comp_err->message : "unknown");
+            g_clear_error(&comp_err);
+        }
     }
 
     if (out_mime_type != NULL)

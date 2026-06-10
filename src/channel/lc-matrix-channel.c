@@ -8,6 +8,7 @@
  */
 
 #include "libreclaw.h"
+#include "util/lc-text-transform.h"
 
 #include <libsoup/soup.h>
 #include <json-glib/json-glib.h>
@@ -2428,6 +2429,232 @@ inject_mention_pills(
     return result;
 }
 
+/* ========================================================================= */
+/* Outbound attachments: upload to Matrix media repo + send media events     */
+/* ========================================================================= */
+
+/**
+ * attachment_kind_to_msgtype:
+ *
+ * Map an LcAttachmentKind to the Matrix m.room.message msgtype that
+ * clients use to render the media inline.
+ */
+static const gchar *
+attachment_kind_to_msgtype(LcAttachmentKind kind)
+{
+    switch (kind) {
+        case LC_ATTACHMENT_KIND_AUDIO: return "m.audio";
+        case LC_ATTACHMENT_KIND_IMAGE: return "m.image";
+        case LC_ATTACHMENT_KIND_VIDEO: return "m.video";
+        case LC_ATTACHMENT_KIND_FILE:
+        default:                       return "m.file";
+    }
+}
+
+/**
+ * matrix_upload_attachment_sync:
+ *
+ * POST the attachment's file bytes to <homeserver>/_matrix/media/v3/upload
+ * and parse the returned content_uri.  Synchronous: blocks the calling
+ * thread until the upload completes or fails.
+ *
+ * Returns: (transfer full) (nullable): a newly-allocated "mxc://..." URI
+ *   on success, NULL on failure (with @error set).
+ */
+static gchar *
+matrix_upload_attachment_sync(
+    LcMatrixChannel *self,
+    LcAttachment    *att,
+    GError         **error
+){
+    const gchar *file_path;
+    const gchar *filename;
+    const gchar *mime_type;
+    g_autofree gchar  *bytes_buf = NULL;
+    gsize              bytes_len = 0;
+    g_autofree gchar  *encoded_filename = NULL;
+    g_autofree gchar  *url = NULL;
+    g_autoptr(SoupMessage) msg = NULL;
+    g_autoptr(GBytes) req_body = NULL;
+    g_autoptr(GBytes) resp_body = NULL;
+    g_autoptr(JsonParser) parser = NULL;
+    JsonNode   *root_node;
+    JsonObject *root_obj;
+    const gchar *content_uri;
+    SoupStatus  status;
+    gsize       sz;
+    const gchar *data;
+
+    file_path = lc_attachment_get_file_path(att);
+    if (file_path == NULL || file_path[0] == '\0') {
+        g_set_error(error, LC_ERROR, LC_ERROR_CHANNEL_SEND,
+                    "Attachment has no file_path; cannot upload");
+        return NULL;
+    }
+
+    if (!g_file_get_contents(file_path, &bytes_buf, &bytes_len, error))
+        return NULL;
+
+    filename  = lc_attachment_get_filename(att);
+    mime_type = lc_attachment_get_mime_type(att);
+    if (filename == NULL  || filename[0] == '\0')  filename  = "attachment";
+    if (mime_type == NULL || mime_type[0] == '\0') mime_type = "application/octet-stream";
+
+    encoded_filename = g_uri_escape_string(filename, NULL, FALSE);
+    url = g_strdup_printf(
+        "%s/_matrix/media/v3/upload?filename=%s",
+        self->homeserver, encoded_filename);
+
+    msg = soup_message_new("POST", url);
+    if (msg == NULL) {
+        g_set_error(error, LC_ERROR, LC_ERROR_CHANNEL_SEND,
+                    "Failed to create upload request for URL: %s", url);
+        return NULL;
+    }
+
+    add_auth_headers(self, msg);
+
+    req_body = g_bytes_new(bytes_buf, bytes_len);
+    soup_message_set_request_body_from_bytes(msg, mime_type, req_body);
+
+    resp_body = soup_session_send_and_read(self->soup, msg, NULL, error);
+    if (resp_body == NULL)
+        return NULL;
+
+    status = soup_message_get_status(msg);
+    data = g_bytes_get_data(resp_body, &sz);
+    if (status < 200 || status >= 300) {
+        g_set_error(error, LC_ERROR, LC_ERROR_CHANNEL_SEND,
+                    "Matrix media upload failed: HTTP %d, body=%.*s",
+                    (int)status, (int)(sz > 256 ? 256 : sz),
+                    data != NULL ? data : "");
+        return NULL;
+    }
+
+    parser = json_parser_new();
+    if (!json_parser_load_from_data(parser, data, sz, error))
+        return NULL;
+    root_node = json_parser_get_root(parser);
+    if (root_node == NULL || !JSON_NODE_HOLDS_OBJECT(root_node)) {
+        g_set_error(error, LC_ERROR, LC_ERROR_CHANNEL_SEND,
+                    "Matrix media upload: response is not a JSON object");
+        return NULL;
+    }
+    root_obj = json_node_get_object(root_node);
+    content_uri = json_object_get_string_member(root_obj, "content_uri");
+    if (content_uri == NULL || content_uri[0] == '\0') {
+        g_set_error(error, LC_ERROR, LC_ERROR_CHANNEL_SEND,
+                    "Matrix media upload: missing content_uri in response");
+        return NULL;
+    }
+
+    return g_strdup(content_uri);
+}
+
+/**
+ * matrix_send_media_event_sync:
+ *
+ * PUT an m.room.message event with msgtype m.audio/m.image/m.video/m.file
+ * that references an already-uploaded mxc URI.  Synchronous.
+ *
+ * Returns: TRUE on success, FALSE on failure (with @error set).
+ */
+static gboolean
+matrix_send_media_event_sync(
+    LcMatrixChannel *self,
+    const gchar     *room,
+    const gchar     *mxc_uri,
+    LcAttachment    *att,
+    GError         **error
+){
+    const gchar *filename;
+    const gchar *mime_type;
+    gint64       size;
+    const gchar *msgtype;
+    g_autofree gchar  *txn_id = NULL;
+    g_autofree gchar  *encoded_room = NULL;
+    g_autofree gchar  *url = NULL;
+    g_autoptr(JsonBuilder)  builder = NULL;
+    g_autoptr(JsonGenerator) gen = NULL;
+    g_autoptr(JsonNode)     root_node = NULL;
+    g_autofree gchar  *json_str = NULL;
+    g_autoptr(SoupMessage)  msg = NULL;
+    g_autoptr(GBytes)       req_body = NULL;
+    g_autoptr(GBytes)       resp_body = NULL;
+    SoupStatus  status;
+
+    filename  = lc_attachment_get_filename(att);
+    mime_type = lc_attachment_get_mime_type(att);
+    size      = lc_attachment_get_size(att);
+    msgtype   = attachment_kind_to_msgtype(lc_attachment_get_kind(att));
+
+    if (filename == NULL  || filename[0] == '\0')  filename  = "attachment";
+    if (mime_type == NULL || mime_type[0] == '\0') mime_type = "application/octet-stream";
+
+    txn_id = g_uuid_string_random();
+    encoded_room = g_uri_escape_string(room, NULL, FALSE);
+    url = g_strdup_printf(
+        "%s/_matrix/client/v3/rooms/%s/send/m.room.message/%s",
+        self->homeserver, encoded_room, txn_id);
+
+    builder = json_builder_new();
+    json_builder_begin_object(builder);
+
+    json_builder_set_member_name(builder, "msgtype");
+    json_builder_add_string_value(builder, msgtype);
+
+    json_builder_set_member_name(builder, "body");
+    json_builder_add_string_value(builder, filename);
+
+    json_builder_set_member_name(builder, "url");
+    json_builder_add_string_value(builder, mxc_uri);
+
+    json_builder_set_member_name(builder, "info");
+    json_builder_begin_object(builder);
+    json_builder_set_member_name(builder, "mimetype");
+    json_builder_add_string_value(builder, mime_type);
+    if (size > 0) {
+        json_builder_set_member_name(builder, "size");
+        json_builder_add_int_value(builder, size);
+    }
+    json_builder_end_object(builder);   /* info */
+
+    json_builder_end_object(builder);   /* root */
+
+    root_node = json_builder_get_root(builder);
+    gen = json_generator_new();
+    json_generator_set_root(gen, root_node);
+    json_str = json_generator_to_data(gen, NULL);
+
+    msg = soup_message_new("PUT", url);
+    if (msg == NULL) {
+        g_set_error(error, LC_ERROR, LC_ERROR_CHANNEL_SEND,
+                    "Failed to create media event request for URL: %s", url);
+        return FALSE;
+    }
+
+    add_auth_headers(self, msg);
+
+    req_body = g_bytes_new(json_str, strlen(json_str));
+    soup_message_set_request_body_from_bytes(msg, "application/json", req_body);
+
+    resp_body = soup_session_send_and_read(self->soup, msg, NULL, error);
+    if (resp_body == NULL)
+        return FALSE;
+
+    status = soup_message_get_status(msg);
+    if (status < 200 || status >= 300) {
+        gsize       sz   = 0;
+        const gchar *data = g_bytes_get_data(resp_body, &sz);
+        g_set_error(error, LC_ERROR, LC_ERROR_CHANNEL_SEND,
+                    "Matrix send media event failed: HTTP %d, body=%.*s",
+                    (int)status, (int)(sz > 256 ? 256 : sz),
+                    data != NULL ? data : "");
+        return FALSE;
+    }
+    return TRUE;
+}
+
 static void
 lc_matrix_channel_send_message_async(
     LcChannel          *channel,
@@ -2444,6 +2671,8 @@ lc_matrix_channel_send_message_async(
     const gchar *thread_id;
     GPtrArray *mentions;
     g_autofree gchar *pilled_html = NULL;
+    g_autofree gchar *display_body = NULL;
+    g_autofree gchar *display_html = NULL;
     g_autofree gchar *txn_id = NULL;
     g_autofree gchar *encoded_room = NULL;
     g_autofree gchar *url = NULL;
@@ -2479,6 +2708,39 @@ lc_matrix_channel_send_message_async(
         return;
     }
 
+    /* Upload + post one m.audio/m.image/m.video/m.file event per attachment
+     * BEFORE the m.text event, so clients render the media adjacent to the
+     * text reply.  Sync calls inside this async path are intentional: low
+     * rate (one bot reply at a time), small payloads (TTS audio ~300 KB),
+     * and the alternative is a multi-stage async state machine that triples
+     * the code size for no user-visible benefit.  See docs/PLAN-matrix-
+     * outbound-attachments.md for the v1 trade-off rationale. */
+    {
+        GPtrArray *attachments = lc_outbound_message_get_attachments(msg);
+        guint      i;
+
+        if (attachments != NULL) {
+            for (i = 0; i < attachments->len; i++) {
+                LcAttachment     *att = g_ptr_array_index(attachments, i);
+                g_autofree gchar *mxc = NULL;
+                GError           *att_err = NULL;
+
+                mxc = matrix_upload_attachment_sync(self, att, &att_err);
+                if (mxc == NULL) {
+                    g_task_return_error(task, att_err);
+                    g_object_unref(task);
+                    return;
+                }
+                if (!matrix_send_media_event_sync(
+                        self, room, mxc, att, &att_err)) {
+                    g_task_return_error(task, att_err);
+                    g_object_unref(task);
+                    return;
+                }
+            }
+        }
+    }
+
     /* Generate a unique transaction ID */
     txn_id = g_uuid_string_random();
 
@@ -2496,13 +2758,21 @@ lc_matrix_channel_send_message_async(
     json_builder_set_member_name(builder, "msgtype");
     json_builder_add_string_value(builder, "m.text");
 
+    /* Strip Chatterbox vocal tags ([sigh], [laugh], ...) from the
+     * Matrix-bound copy. The TTS pipeline reads from the upstream
+     * outbound message, so the tags still reach the synthesizer. */
+    display_body = lc_text_strip_speech_tags(body);
+
     json_builder_set_member_name(builder, "body");
-    json_builder_add_string_value(builder, body);
+    json_builder_add_string_value(builder,
+                                  display_body != NULL ? display_body : body);
 
     /* Inject mention pill links into the HTML body */
     if (html_body != NULL && html_body[0] != '\0') {
+        display_html = lc_text_strip_speech_tags(html_body);
         pilled_html = inject_mention_pills(
-            html_body, mentions, self->display_name_cache);
+            display_html != NULL ? display_html : html_body,
+            mentions, self->display_name_cache);
     }
 
     /* Include HTML body if provided */

@@ -189,7 +189,9 @@ LIB_SOURCES = \
 	$(SRCDIR)/podomation/lc-pod-module.c \
 	$(SRCDIR)/podomation/lc-podomation.c \
 	$(SRCDIR)/hatch/lc-hatch.c \
-	$(SRCDIR)/otel/lc-otel.c
+	$(SRCDIR)/otel/lc-otel.c \
+	$(SRCDIR)/util/lc-text-transform.c \
+	$(SRCDIR)/util/lc-audio-compress.c
 
 # Object files
 LIB_OBJECTS = $(patsubst $(SRCDIR)/%.c,$(OBJDIR)/%.o,$(LIB_SOURCES))
