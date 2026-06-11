@@ -138,6 +138,22 @@ void          lc_outbound_message_add_attachment(LcOutboundMessage    *msg,
  */
 GPtrArray *   lc_outbound_message_get_attachments(const LcOutboundMessage *msg);
 
+/**
+ * lc_outbound_message_mark_tts_failed:
+ * @msg: an #LcOutboundMessage
+ * @reason: (nullable): short human-readable cause (e.g. "timed out"),
+ *          or %NULL to omit the cause.
+ *
+ * Appends a visible notice ("⚠️ TTS generation failed[: REASON]") to the
+ * message's plain body so the user knows audio synthesis was dropped and
+ * that the text is the entire response.  When the message also carries
+ * an HTML body, an equivalent inline notice is appended there.  Other
+ * fields (mentions, attachments, target) are untouched.  Safe to call
+ * with @reason == %NULL.
+ */
+void          lc_outbound_message_mark_tts_failed(LcOutboundMessage *msg,
+                                                  const gchar       *reason);
+
 G_DEFINE_AUTOPTR_CLEANUP_FUNC(LcInboundMessage, lc_inbound_message_free)
 G_DEFINE_AUTOPTR_CLEANUP_FUNC(LcOutboundMessage, lc_outbound_message_free)
 
