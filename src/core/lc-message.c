@@ -331,3 +331,44 @@ lc_outbound_message_get_attachments(const LcOutboundMessage *msg)
     g_return_val_if_fail(msg != NULL, NULL);
     return msg->attachments;
 }
+
+void
+lc_outbound_message_mark_tts_failed(LcOutboundMessage *msg,
+                                    const gchar       *reason)
+{
+    gchar *new_body;
+    gchar *new_html;
+
+    g_return_if_fail(msg != NULL);
+
+    /* Plain-body notice — two newlines for a clean separator, italics
+     * in markdown so chat clients render it dimmed. */
+    if (reason != NULL && reason[0] != '\0') {
+        new_body = g_strdup_printf("%s\n\n_⚠️ TTS generation failed: %s_",
+                                   msg->body != NULL ? msg->body : "",
+                                   reason);
+    } else {
+        new_body = g_strdup_printf("%s\n\n_⚠️ TTS generation failed_",
+                                   msg->body != NULL ? msg->body : "");
+    }
+    g_free(msg->body);
+    msg->body = new_body;
+
+    /* Only annotate HTML if the channel set one — leaving NULL means
+     * the channel will derive HTML from the plain body. */
+    if (msg->html_body != NULL) {
+        if (reason != NULL && reason[0] != '\0') {
+            new_html = g_strdup_printf(
+                "%s<br/><br/><em>\xe2\x9a\xa0\xef\xb8\x8f "
+                "TTS generation failed: %s</em>",
+                msg->html_body, reason);
+        } else {
+            new_html = g_strdup_printf(
+                "%s<br/><br/><em>\xe2\x9a\xa0\xef\xb8\x8f "
+                "TTS generation failed</em>",
+                msg->html_body);
+        }
+        g_free(msg->html_body);
+        msg->html_body = new_html;
+    }
+}

@@ -7396,10 +7396,21 @@ on_process_message_finish(
                 }
 
                 g_bytes_unref(tts_audio);
-            } else if (tts_err != NULL) {
-                g_warning("TTS: synthesis failed: %s",
-                          tts_err->message);
-                g_error_free(tts_err);
+            } else {
+                /* TTS failed (or returned no audio): keep the text
+                 * response flowing to the channel and annotate it so
+                 * the user knows audio was dropped rather than silently
+                 * losing the reply. */
+                const gchar *reason;
+
+                reason = (tts_err != NULL && tts_err->message != NULL)
+                       ? tts_err->message
+                       : "no audio produced";
+                g_warning("TTS: synthesis failed: %s — falling back to "
+                          "text-only delivery", reason);
+                lc_outbound_message_mark_tts_failed(outbound, reason);
+                if (tts_err != NULL)
+                    g_error_free(tts_err);
             }
 
             g_free(out_mime);
