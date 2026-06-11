@@ -358,10 +358,15 @@ lc_outbound_message_mark_tts_failed(LcOutboundMessage *msg,
      * the channel will derive HTML from the plain body. */
     if (msg->html_body != NULL) {
         if (reason != NULL && reason[0] != '\0') {
+            /* The reason is a provider/GError string that can contain
+             * '<', '&', '>' (e.g. an error quoting a tag or URL params).
+             * Escape it before splicing into HTML so it can't break the
+             * markup or inject elements. */
+            g_autofree gchar *escaped = g_markup_escape_text(reason, -1);
             new_html = g_strdup_printf(
                 "%s<br/><br/><em>\xe2\x9a\xa0\xef\xb8\x8f "
                 "TTS generation failed: %s</em>",
-                msg->html_body, reason);
+                msg->html_body, escaped);
         } else {
             new_html = g_strdup_printf(
                 "%s<br/><br/><em>\xe2\x9a\xa0\xef\xb8\x8f "
