@@ -74,6 +74,7 @@
 #include "hooks/lc-hooks.h"
 
 #include "agent/lc-agent-context.h"
+#include "agent/lc-subagent.h"
 
 #include "interfaces/lc-message-filter.h"
 #include "interfaces/lc-command-handler.h"

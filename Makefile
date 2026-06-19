@@ -139,6 +139,7 @@ LIB_SOURCES = \
 	$(SRCDIR)/command/lc-command.c \
 	$(SRCDIR)/hooks/lc-hooks.c \
 	$(SRCDIR)/agent/lc-agent-context.c \
+	$(SRCDIR)/agent/lc-subagent.c \
 	$(SRCDIR)/interfaces/lc-message-filter.c \
 	$(SRCDIR)/interfaces/lc-command-handler.c \
 	$(SRCDIR)/interfaces/lc-health-monitor.c \
@@ -356,7 +357,7 @@ $(LIB_STATIC): $(LIB_OBJECTS) $(MCP_GLIB_STATIC) | $(OUTDIR)
 .PHONY: binary
 binary: $(BIN_TARGET)
 
-CLI_SOURCES = clients/cli/main.c clients/cli/lc-hatch.c clients/cli/lc-audit.c clients/cli/lc-migrate.c
+CLI_SOURCES = clients/cli/main.c clients/cli/lc-hatch.c clients/cli/lc-audit.c clients/cli/lc-migrate.c clients/cli/lc-subagent-cli.c
 
 # Embed data/default-config.yaml into a generated C header at build time.
 # The awk script escapes backslashes and double-quotes, then wraps each line

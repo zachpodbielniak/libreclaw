@@ -269,6 +269,38 @@ gint
 lc_config_get_ai_tmux_prompt_send_exponential_backoff(LcConfig *self);
 
 /**
+ * lc_config_get_ai_subagent_enabled:
+ * @self: an #LcConfig
+ *
+ * Reads ai.subagent.enabled.  Returns FALSE when absent — the opt-in gate.
+ */
+gboolean lc_config_get_ai_subagent_enabled(LcConfig *self);
+
+/**
+ * lc_config_get_ai_subagent_state_dir:
+ * @self: an #LcConfig
+ *
+ * Reads ai.subagent.state_dir.  Returns NULL when absent (caller picks default).
+ */
+gchar *lc_config_get_ai_subagent_state_dir(LcConfig *self);
+
+/**
+ * lc_config_get_ai_subagent_max_concurrent_jobs:
+ * @self: an #LcConfig
+ *
+ * Reads ai.subagent.max_concurrent_jobs.  Returns -1 when absent.
+ */
+gint lc_config_get_ai_subagent_max_concurrent_jobs(LcConfig *self);
+
+/**
+ * lc_config_get_ai_subagent_job_ttl_seconds:
+ * @self: an #LcConfig
+ *
+ * Reads ai.subagent.job_ttl_seconds.  Returns -1 when absent.
+ */
+gint lc_config_get_ai_subagent_job_ttl_seconds(LcConfig *self);
+
+/**
  * lc_config_get_ai_model:
  * @self: an #LcConfig
  *
