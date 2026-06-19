@@ -176,12 +176,25 @@ verb_dispatch(gint argc, gchar **argv)
         return EXIT_FAILURE;
     }
     joined = g_string_new(NULL);
-    for (i = 1; i < argc; i++) {
-        if (i > 1)
-            g_string_append_c(joined, ' ');
-        g_string_append(joined, argv[i]);
+    {
+        gint start = 1;
+        gboolean first = TRUE;
+        if (argc > 1 && g_str_equal(argv[1], "--"))
+            start = 2;
+        for (i = start; i < argc; i++) {
+            g_autofree gchar *quoted = g_shell_quote(argv[i]);
+            if (!first)
+                g_string_append_c(joined, ' ');
+            g_string_append(joined, quoted);
+            first = FALSE;
+        }
     }
     cmd = g_string_free(joined, FALSE);
+    if (cmd == NULL || cmd[0] == '\0') {
+        g_printerr("libreclaw subagent dispatch: empty command after "
+                   "`--`\n");
+        return EXIT_FAILURE;
+    }
 
     agent = build_agent_from_config(&enabled, &err);
     if (agent == NULL) {
