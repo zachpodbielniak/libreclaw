@@ -267,6 +267,50 @@ libreclaw_client mcp
 
 This makes the client's functionality available to Claude Code, OpenCode, and other AI tools via the Model Context Protocol.
 
+**** Subagent Workers (Since 0.23.0)
+Persistent-worker subagents let the server run long-running shell commands in detached background processes and poll their state later.
+
+*Important:* The subagent system is *disabled by default*.  Enable it explicitly via config (=ai.subagent.enabled: true=) before using any of these commands.  See [[file:configuration.org][configuration.org]] for the full option set.
+
+*=subagent dispatch <command>=* --- Submit a shell command as a background job; prints the assigned job UUID on success.
+
+#+begin_src sh
+libreclaw_client subagent dispatch "my-long-script.sh --verbose"
+# Output: 3f2a1b4c-0001-0000-0000-000000000000
+#+end_src
+
+*=subagent status <job-id>=* --- Query whether a job is =running=, =done=, or =failed=.
+
+#+begin_src sh
+libreclaw_client subagent status 3f2a1b4c-0001-0000-0000-000000000000
+# Output: running
+#+end_src
+
+*=subagent result <job-id>=* --- Retrieve the combined stdout/stderr of a completed job.
+
+#+begin_src sh
+libreclaw_client subagent result 3f2a1b4c-0001-0000-0000-000000000000
+#+end_src
+
+*=subagent exit <job-id>=* --- Retrieve the exit code of a completed job (integer, or =-1= if still running).
+
+#+begin_src sh
+libreclaw_client subagent exit 3f2a1b4c-0001-0000-0000-000000000000
+# Output: 0
+#+end_src
+
+*=subagent list=* --- List all known job UUIDs (running and completed).
+
+#+begin_src sh
+libreclaw_client subagent list
+#+end_src
+
+*=subagent reap <job-id>=* --- Remove state files for a completed job, freeing disk space.
+
+#+begin_src sh
+libreclaw_client subagent reap 3f2a1b4c-0001-0000-0000-000000000000
+#+end_src
+
 ** Library Usage (C API)
 The =liblc-client-1.0= library provides GObject-based bindings for all endpoints.
 

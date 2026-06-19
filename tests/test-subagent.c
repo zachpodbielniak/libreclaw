@@ -236,11 +236,64 @@ test_status_not_found(Fixture       *f,
 
     agent = lc_subagent_new(TRUE, f->state_dir, 0);
 
+    /* A well-formed (UUID-shaped) id that simply doesn't exist on disk
+     * must report NOT_FOUND.  (A malformed id is a different case —
+     * INVALID_ARG — see test_status_rejects_malformed_job_id.) */
     g_assert_false(lc_subagent_status(agent,
-                                      "no-such-job",
+                                      "deadbeef-0000-0000-0000-000000000000",
                                       &status,
                                       &err));
     g_assert_error(err, LC_SUBAGENT_ERROR, LC_SUBAGENT_ERROR_NOT_FOUND);
+}
+
+/*
+ * A malformed / path-traversal job id must be rejected with
+ * INVALID_ARG before any filesystem access — it must not be allowed to
+ * build a path outside jobs_dir.  Exercises status(), result() and
+ * exit_code() on the same hostile ids.
+ */
+static void
+test_rejects_malformed_job_id(Fixture       *f,
+                              gconstpointer  user_data)
+{
+    g_autoptr(LcSubagent) agent = NULL;
+    LcSubagentStatus status = LC_SUBAGENT_STATUS_RUNNING;
+    guint i;
+    static const gchar *const bad_ids[] = {
+        "../../etc/passwd",
+        "..",
+        "a/b",
+        "abc.def",
+        "name with spaces",
+        "zzzz",                  /* non-hex letters */
+        "",
+        NULL
+    };
+
+    (void)user_data;
+
+    agent = lc_subagent_new(TRUE, f->state_dir, 0);
+
+    for (i = 0; bad_ids[i] != NULL; i++) {
+        g_autoptr(GError) e1 = NULL;
+        g_autoptr(GError) e2 = NULL;
+        g_autoptr(GError) e3 = NULL;
+        gchar *res;
+        gint code = 0;
+
+        g_assert_false(lc_subagent_status(agent, bad_ids[i], &status, &e1));
+        g_assert_error(e1, LC_SUBAGENT_ERROR,
+                       LC_SUBAGENT_ERROR_INVALID_ARG);
+
+        res = lc_subagent_result(agent, bad_ids[i], &e2);
+        g_assert_null(res);
+        g_assert_error(e2, LC_SUBAGENT_ERROR,
+                       LC_SUBAGENT_ERROR_INVALID_ARG);
+
+        g_assert_false(lc_subagent_exit_code(agent, bad_ids[i], &code, &e3));
+        g_assert_error(e3, LC_SUBAGENT_ERROR,
+                       LC_SUBAGENT_ERROR_INVALID_ARG);
+    }
 }
 
 static void
@@ -763,6 +816,9 @@ main(int argc, char *argv[])
                fixture_teardown);
     g_test_add("/subagent/status-not-found", Fixture, NULL,
                fixture_setup, test_status_not_found, fixture_teardown);
+    g_test_add("/subagent/rejects-malformed-job-id", Fixture, NULL,
+               fixture_setup, test_rejects_malformed_job_id,
+               fixture_teardown);
     g_test_add("/subagent/list-returns-all-ids", Fixture, NULL,
                fixture_setup, test_list_returns_all_ids, fixture_teardown);
     g_test_add("/subagent/reap-terminal-jobs", Fixture, NULL,

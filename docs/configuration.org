@@ -347,6 +347,49 @@ ai:
     debug_preserve_tmux: true
 #+end_src
 
+*** Persistent-Worker Subagent (=ai.subagent=) (Since 0.23.0)
+Opt-in registry of session-detached background workers.  LibreClaw kills
+the ephemeral agent pane when a reply is delivered, so a subagent spawned
+inside that pane would die before finishing.  When enabled, =libreclaw
+subagent dispatch= double-forks a =setsid=-detached worker whose state is
+persisted on the filesystem and survives across reply cycles; the agent
+queries it later with =status= / =result= / =exit=.
+
+*Disabled by default.*  Every entry point (=dispatch=, =status=, =result=,
+=exit=, =list=, =reap=) returns an =LC_SUBAGENT_ERROR_DISABLED= error and
+performs *no* filesystem or process work unless =ai.subagent.enabled= is
+explicitly =true= (or =yes= / =1=).  Leave this section out entirely to
+keep the feature off.
+
+| Key                   | Type | Required | Default                              | Description                                                                                                                       |
+|-----------------------+------+----------+--------------------------------------+---------------------------------------------------------------------------------------------------------------------------------|
+| =enabled=             | bool | no       | =false=                              | Master switch.  Until =true=, the whole subsystem is inert.                                                                      |
+| =state_dir=           | str  | no       | =~/.local/state/libreclaw/subagent=  | Directory for per-job state files (=<uuid>.json= / =.out= / =.done=).  Created =0700=; job files =0600=.                          |
+| =max_concurrent_jobs= | int  | no       | =4=                                  | Registry membership cap.  =dispatch= fails with =LC_SUBAGENT_ERROR_LIMIT= once this many job records exist; run =reap= to clear terminal jobs. |
+| =job_ttl_seconds=     | int  | no       | =3600=                               | Age after which =reap= removes a terminal job's state files.                                                                     |
+
+#+begin_src yaml
+ai:
+  subagent:
+    enabled: false
+    state_dir: "~/.local/state/libreclaw/subagent"
+    max_concurrent_jobs: 4
+    job_ttl_seconds: 3600
+#+end_src
+
+*Security model.*  The worker command is executed via =bash -c <command>=:
+the =command= string is the caller's contract and is run by a shell, so a
+caller that builds it by interpolating untrusted input must quote that
+input itself (the =libreclaw subagent dispatch= CLI shell-quotes its
+argv before assembling the command, so the CLI path is safe).  Job ids
+accepted by =status= / =result= / =exit= are validated to the job-UUID
+character set, so a malformed or path-traversing id (e.g. =../../etc/foo=)
+is rejected with =LC_SUBAGENT_ERROR_INVALID_ARG= before any path is built.
+Detached workers close all inherited descriptors (≥3) before =exec=, so
+they cannot pin the daemon's sockets, database handles, or registry lock.
+
+CLI verbs are documented in [[file:client.org][Client Library and CLI]].
+
 --------------
 
 ** Section: =channels=

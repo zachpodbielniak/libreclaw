@@ -198,6 +198,38 @@ release_lock(gint fd)
     }
 }
 
+/*
+ * Validate a caller-supplied job id before it is spliced into a
+ * filesystem path.  Dispatch always generates ids via
+ * g_uuid_string_random() (36 chars: hex digits and hyphens), but the
+ * status/result/exit entry points take the id from the caller (CLI
+ * argv, etc.).  Without this, an id like "../../etc/passwd" would let
+ * job_*_path() build a path outside jobs_dir.  Accept only the UUID
+ * character set [0-9a-fA-F-] with a bounded length; this both blocks
+ * traversal ('/', '.') and rejects anything that couldn't be one of
+ * our ids.
+ */
+static gboolean
+job_id_is_valid(const gchar *job_id)
+{
+    gsize len;
+    gsize i;
+
+    if (job_id == NULL || job_id[0] == '\0')
+        return FALSE;
+
+    len = strlen(job_id);
+    if (len > 64)
+        return FALSE;
+
+    for (i = 0; i < len; i++) {
+        const gchar c = job_id[i];
+        if (!(g_ascii_isxdigit(c) || c == '-'))
+            return FALSE;
+    }
+    return TRUE;
+}
+
 static gchar *
 job_state_path(LcSubagent *self, const gchar *job_id)
 {
@@ -352,6 +384,35 @@ spawn_detached_worker(const gchar  *command,
     ssize_t n;
     pid_t worker_pid = 0;
     int wstatus = 0;
+    long maxfd;
+    g_autofree gchar *qdone = NULL;
+    g_autofree gchar *wrapped = NULL;
+
+    /*
+     * Build the wrapped shell command and discover the fd ceiling in
+     * the PARENT, before any fork().  After fork() in a process that
+     * may be multithreaded, the child must call only async-signal-safe
+     * functions until exec — g_shell_quote()/g_strdup_printf() allocate
+     * and could deadlock on an allocator lock held by another thread at
+     * fork time.  So everything that allocates happens here; the child
+     * only does open/dup2/close/execvp (all async-signal-safe) plus a
+     * read of this already-built string.
+     *
+     * Subshell isolates `exit N` inside the user command so the
+     * wrapper's sentinel-write always runs.  done_path is shell-quoted
+     * so a state_dir containing quotes can't escape the wrapper.  The
+     * user command itself is the caller's contract (see header) — the
+     * CLI shell-quotes its argv before it reaches here.
+     */
+    qdone = g_shell_quote(done_path);
+    wrapped = g_strdup_printf(
+        "( %s ); __lc_rc=$?; printf '%%s\\n' \"$__lc_rc\" > %s; "
+        "exit \"$__lc_rc\"",
+        command, qdone);
+
+    maxfd = sysconf(_SC_OPEN_MAX);
+    if (maxfd < 0 || maxfd > 1048576)
+        maxfd = 4096;   /* sane fallback / cap for the close loop */
 
     if (pipe(pipefd) != 0) {
         g_set_error(error, LC_SUBAGENT_ERROR, LC_SUBAGENT_ERROR_SPAWN,
@@ -388,9 +449,13 @@ spawn_detached_worker(const gchar  *command,
             _exit(127);
         }
         if (grandchild == 0) {
-            /* Grandchild: become the worker. */
+            /*
+             * Grandchild: become the worker.  ASYNC-SIGNAL-SAFE ONLY
+             * from here to execvp — no allocation, no GLib calls.
+             * `wrapped` was built by the parent before fork().
+             */
             int fd_out;
-            gchar *wrapped;
+            int fd;
             char *argv[4];
 
             close(pipefd[1]);
@@ -399,7 +464,8 @@ spawn_detached_worker(const gchar  *command,
             {
                 int devnull = open("/dev/null", O_RDONLY);
                 if (devnull >= 0) {
-                    dup2(devnull, STDIN_FILENO);
+                    if (dup2(devnull, STDIN_FILENO) < 0)
+                        _exit(127);
                     close(devnull);
                 }
             }
@@ -408,21 +474,22 @@ spawn_detached_worker(const gchar  *command,
                           0600);
             if (fd_out < 0)
                 _exit(127);
-            dup2(fd_out, STDOUT_FILENO);
-            dup2(fd_out, STDERR_FILENO);
+            if (dup2(fd_out, STDOUT_FILENO) < 0)
+                _exit(127);
+            if (dup2(fd_out, STDERR_FILENO) < 0)
+                _exit(127);
             close(fd_out);
 
-            /* Subshell isolates `exit N` inside the user command so
-             * the wrapper's sentinel-write always runs.  Shell-quote
-             * done_path so a state_dir containing quotes can't escape
-             * the wrapper. */
-            {
-                g_autofree gchar *qdone = g_shell_quote(done_path);
-                wrapped = g_strdup_printf(
-                    "( %s ); __lc_rc=$?; printf '%%s\\n' \"$__lc_rc\" > %s; "
-                    "exit \"$__lc_rc\"",
-                    command, qdone);
-            }
+            /*
+             * Close every other inherited descriptor (sockets to the
+             * Matrix/HTTP sessions, sqlite handles, the registry lock,
+             * the listening socket, …) so the detached worker can't pin
+             * them open or act on them.  std{in,out,err} (0-2) are kept.
+             * close() is async-signal-safe; closing an already-closed
+             * fd just returns EBADF, which we ignore.
+             */
+            for (fd = 3; fd < (int)maxfd; fd++)
+                close(fd);
 
             argv[0] = (char *)"bash";
             argv[1] = (char *)"-c";
@@ -637,9 +704,9 @@ lc_subagent_status(LcSubagent        *self,
                     "ai.subagent is disabled in config.yaml");
         return FALSE;
     }
-    if (job_id == NULL || job_id[0] == '\0') {
+    if (!job_id_is_valid(job_id)) {
         g_set_error(error, LC_SUBAGENT_ERROR, LC_SUBAGENT_ERROR_INVALID_ARG,
-                    "job_id must be non-empty");
+                    "job_id is missing or malformed (expected a job UUID)");
         return FALSE;
     }
     return status_internal(self, job_id, out_status, error);
@@ -661,9 +728,9 @@ lc_subagent_result(LcSubagent   *self,
                     "ai.subagent is disabled in config.yaml");
         return NULL;
     }
-    if (job_id == NULL || job_id[0] == '\0') {
+    if (!job_id_is_valid(job_id)) {
         g_set_error(error, LC_SUBAGENT_ERROR, LC_SUBAGENT_ERROR_INVALID_ARG,
-                    "job_id must be non-empty");
+                    "job_id is missing or malformed (expected a job UUID)");
         return NULL;
     }
     if (!job_exists(self, job_id)) {
@@ -697,9 +764,9 @@ lc_subagent_exit_code(LcSubagent  *self,
                     "ai.subagent is disabled in config.yaml");
         return FALSE;
     }
-    if (job_id == NULL || job_id[0] == '\0') {
+    if (!job_id_is_valid(job_id)) {
         g_set_error(error, LC_SUBAGENT_ERROR, LC_SUBAGENT_ERROR_INVALID_ARG,
-                    "job_id must be non-empty");
+                    "job_id is missing or malformed (expected a job UUID)");
         return FALSE;
     }
     if (!job_exists(self, job_id)) {
