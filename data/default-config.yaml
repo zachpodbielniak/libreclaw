@@ -240,6 +240,26 @@ ai:
   # debug:
   #   debug_preserve_tmux: false
 
+  # ──────────────────────────────────────────────────────
+  # Persistent-worker subagent registry (OPT-IN)
+  # ──────────────────────────────────────────────────────
+  #
+  # Solves the ephemeral-pane problem: LibreClaw kills the agent pane
+  # on reply delivery, so any subagent spawned inside it dies before
+  # finishing.  When enabled, `libreclaw subagent dispatch` double-forks
+  # a session-detached worker whose state survives across reply cycles.
+  #
+  # Verbs: dispatch / status / result / exit / list / reap.
+  #
+  # DEFAULT: disabled.  Every public mutator returns DISABLED with no
+  # filesystem side effects until enabled is true.
+  #
+  # subagent:
+  #   enabled: false
+  #   state_dir: "~/.local/state/libreclaw/subagent"
+  #   max_concurrent_jobs: 4
+  #   job_ttl_seconds: 3600
+
 # ──────────────────────────────────────────────────────────
 # Web Search
 # ──────────────────────────────────────────────────────────

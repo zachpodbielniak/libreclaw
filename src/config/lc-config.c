@@ -829,6 +829,92 @@ lc_config_get_ai_tmux_prompt_send_exponential_backoff(LcConfig *self)
     return -1;
 }
 
+static gint
+read_ai_subagent_int(LcConfig *self, const gchar *member)
+{
+    YamlMapping *ai;
+    YamlMapping *sa;
+    const gchar *val;
+    gchar       *end = NULL;
+    gint64       parsed;
+
+    if (self->root == NULL)
+        return -1;
+    ai = yaml_mapping_get_mapping_member(self->root, "ai");
+    if (ai == NULL)
+        return -1;
+    sa = yaml_mapping_get_mapping_member(ai, "subagent");
+    if (sa == NULL)
+        return -1;
+    val = yaml_mapping_get_string_member(sa, member);
+    if (val == NULL || val[0] == '\0')
+        return -1;
+    parsed = g_ascii_strtoll(val, &end, 10);
+    if (end == val || parsed < 0 || parsed > G_MAXINT)
+        return -1;
+    return (gint)parsed;
+}
+
+gboolean
+lc_config_get_ai_subagent_enabled(LcConfig *self)
+{
+    YamlMapping *ai;
+    YamlMapping *sa;
+    const gchar *val;
+
+    g_return_val_if_fail(LC_IS_CONFIG(self), FALSE);
+    if (self->root == NULL)
+        return FALSE;
+    ai = yaml_mapping_get_mapping_member(self->root, "ai");
+    if (ai == NULL)
+        return FALSE;
+    sa = yaml_mapping_get_mapping_member(ai, "subagent");
+    if (sa == NULL)
+        return FALSE;
+    val = yaml_mapping_get_string_member(sa, "enabled");
+    if (val == NULL || val[0] == '\0')
+        return FALSE;
+    return g_ascii_strcasecmp(val, "true") == 0
+        || g_ascii_strcasecmp(val, "yes")  == 0
+        || g_ascii_strcasecmp(val, "1")    == 0;
+}
+
+gchar *
+lc_config_get_ai_subagent_state_dir(LcConfig *self)
+{
+    YamlMapping *ai;
+    YamlMapping *sa;
+    const gchar *val;
+
+    g_return_val_if_fail(LC_IS_CONFIG(self), NULL);
+    if (self->root == NULL)
+        return NULL;
+    ai = yaml_mapping_get_mapping_member(self->root, "ai");
+    if (ai == NULL)
+        return NULL;
+    sa = yaml_mapping_get_mapping_member(ai, "subagent");
+    if (sa == NULL)
+        return NULL;
+    val = yaml_mapping_get_string_member(sa, "state_dir");
+    if (val == NULL || val[0] == '\0')
+        return NULL;
+    return g_strdup(val);
+}
+
+gint
+lc_config_get_ai_subagent_max_concurrent_jobs(LcConfig *self)
+{
+    g_return_val_if_fail(LC_IS_CONFIG(self), -1);
+    return read_ai_subagent_int(self, "max_concurrent_jobs");
+}
+
+gint
+lc_config_get_ai_subagent_job_ttl_seconds(LcConfig *self)
+{
+    g_return_val_if_fail(LC_IS_CONFIG(self), -1);
+    return read_ai_subagent_int(self, "job_ttl_seconds");
+}
+
 /* ---- Search section ---- */
 
 /**
