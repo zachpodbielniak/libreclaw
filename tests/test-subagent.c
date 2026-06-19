@@ -504,6 +504,249 @@ test_status_to_string(void)
         LC_SUBAGENT_STATUS_DEAD),    ==, "dead");
 }
 
+/* state_dir with a single quote must not break the worker wrapper. */
+static void
+test_quote_in_state_dir(Fixture       *f,
+                        gconstpointer  user_data)
+{
+    g_autofree gchar *quoted_dir = NULL;
+    g_autoptr(LcSubagent) agent = NULL;
+    g_autoptr(GError) err = NULL;
+    g_autofree gchar *job_id = NULL;
+    g_autofree gchar *result = NULL;
+    gint exit_code = -1;
+
+    (void)user_data;
+
+    quoted_dir = g_strdup_printf("%s/has'quote", f->state_dir);
+    agent = lc_subagent_new(TRUE, quoted_dir, 4);
+
+    job_id = lc_subagent_dispatch(agent,
+        "echo quote-survived; exit 0", &err);
+    g_assert_no_error(err);
+    g_assert_nonnull(job_id);
+
+    g_assert_cmpint(wait_terminal(agent, job_id, 5000),
+                    ==, LC_SUBAGENT_STATUS_DONE);
+    g_assert_true(lc_subagent_exit_code(agent, job_id, &exit_code, &err));
+    g_assert_cmpint(exit_code, ==, 0);
+
+    result = lc_subagent_result(agent, job_id, &err);
+    g_assert_nonnull(result);
+    g_assert_true(g_str_has_prefix(result, "quote-survived"));
+}
+
+/* result() while RUNNING returns empty string, not an error. */
+static void
+test_result_while_running(Fixture       *f,
+                          gconstpointer  user_data)
+{
+    g_autoptr(LcSubagent) agent = NULL;
+    g_autoptr(GError) err = NULL;
+    g_autofree gchar *job_id = NULL;
+    g_autofree gchar *result = NULL;
+    LcSubagentStatus status = LC_SUBAGENT_STATUS_RUNNING;
+
+    (void)user_data;
+
+    agent = lc_subagent_new(TRUE, f->state_dir, 4);
+    job_id = lc_subagent_dispatch(agent, "sleep 1", &err);
+    g_assert_no_error(err);
+    g_assert_nonnull(job_id);
+
+    g_assert_true(lc_subagent_status(agent, job_id, &status, &err));
+    g_assert_no_error(err);
+    g_assert_cmpint(status, ==, LC_SUBAGENT_STATUS_RUNNING);
+
+    result = lc_subagent_result(agent, job_id, &err);
+    g_assert_no_error(err);
+    g_assert_nonnull(result);
+    g_assert_cmpstr(result, ==, "");
+
+    g_assert_cmpint(wait_terminal(agent, job_id, 5000),
+                    ==, LC_SUBAGENT_STATUS_DONE);
+}
+
+/* exit_code() on a RUNNING job returns a STATE error, not garbage. */
+static void
+test_exit_code_while_running(Fixture       *f,
+                             gconstpointer  user_data)
+{
+    g_autoptr(LcSubagent) agent = NULL;
+    g_autoptr(GError) err = NULL;
+    g_autofree gchar *job_id = NULL;
+    gint exit_code = -1;
+
+    (void)user_data;
+
+    agent = lc_subagent_new(TRUE, f->state_dir, 4);
+    job_id = lc_subagent_dispatch(agent, "sleep 1", &err);
+    g_assert_no_error(err);
+
+    g_assert_false(lc_subagent_exit_code(agent, job_id, &exit_code, &err));
+    g_assert_error(err, LC_SUBAGENT_ERROR, LC_SUBAGENT_ERROR_STATE);
+}
+
+/* Large stdout (multi-KB) is captured verbatim, no truncation. */
+static void
+test_large_stdout_capture(Fixture       *f,
+                          gconstpointer  user_data)
+{
+    g_autoptr(LcSubagent) agent = NULL;
+    g_autoptr(GError) err = NULL;
+    g_autofree gchar *job_id = NULL;
+    g_autofree gchar *result = NULL;
+    const gchar *cmd =
+        "for i in $(seq 1 500); do "
+        "  printf 'line%03d-padpadpadpadpadpadpadpadpad\\n' $i; "
+        "done; exit 0";
+
+    (void)user_data;
+
+    agent = lc_subagent_new(TRUE, f->state_dir, 4);
+    job_id = lc_subagent_dispatch(agent, cmd, &err);
+    g_assert_no_error(err);
+
+    g_assert_cmpint(wait_terminal(agent, job_id, 10000),
+                    ==, LC_SUBAGENT_STATUS_DONE);
+    result = lc_subagent_result(agent, job_id, &err);
+    g_assert_no_error(err);
+    g_assert_nonnull(result);
+
+    {
+        gint lines = 0;
+        const gchar *p = result;
+        while (*p) { if (*p == '\n') lines++; p++; }
+        g_assert_cmpint(lines, ==, 500);
+    }
+}
+
+/* stderr is captured together with stdout (merged into .out). */
+static void
+test_stderr_captured(Fixture       *f,
+                     gconstpointer  user_data)
+{
+    g_autoptr(LcSubagent) agent = NULL;
+    g_autoptr(GError) err = NULL;
+    g_autofree gchar *job_id = NULL;
+    g_autofree gchar *result = NULL;
+
+    (void)user_data;
+
+    agent = lc_subagent_new(TRUE, f->state_dir, 4);
+    job_id = lc_subagent_dispatch(agent,
+        "echo to-stdout; echo to-stderr >&2; exit 0", &err);
+    g_assert_no_error(err);
+    g_assert_cmpint(wait_terminal(agent, job_id, 5000),
+                    ==, LC_SUBAGENT_STATUS_DONE);
+    result = lc_subagent_result(agent, job_id, &err);
+    g_assert_nonnull(result);
+    g_assert_nonnull(g_strstr_len(result, -1, "to-stdout"));
+    g_assert_nonnull(g_strstr_len(result, -1, "to-stderr"));
+}
+
+/* list() returns an empty array when no jobs exist, not an error. */
+static void
+test_list_empty(Fixture       *f,
+                gconstpointer  user_data)
+{
+    g_autoptr(LcSubagent) agent = NULL;
+    g_autoptr(GError) err = NULL;
+    g_autoptr(GPtrArray) list = NULL;
+
+    (void)user_data;
+
+    agent = lc_subagent_new(TRUE, f->state_dir, 4);
+    list = lc_subagent_list(agent, &err);
+    g_assert_no_error(err);
+    g_assert_nonnull(list);
+    g_assert_cmpuint(list->len, ==, 0);
+}
+
+/* reap() on empty state_dir succeeds with count=0, doesn't error. */
+static void
+test_reap_empty_state_dir(Fixture       *f,
+                          gconstpointer  user_data)
+{
+    g_autoptr(LcSubagent) agent = NULL;
+    g_autoptr(GError) err = NULL;
+    guint reaped = 999;
+
+    (void)user_data;
+
+    agent = lc_subagent_new(TRUE, f->state_dir, 4);
+    g_assert_true(lc_subagent_reap(agent, 0, &reaped, &err));
+    g_assert_no_error(err);
+    g_assert_cmpuint(reaped, ==, 0);
+}
+
+/* Command with shell metachars (quotes, $, backticks) round-trips. */
+static void
+test_command_with_metachars(Fixture       *f,
+                            gconstpointer  user_data)
+{
+    g_autoptr(LcSubagent) agent = NULL;
+    g_autoptr(GError) err = NULL;
+    g_autofree gchar *job_id = NULL;
+    g_autofree gchar *result = NULL;
+
+    (void)user_data;
+
+    agent = lc_subagent_new(TRUE, f->state_dir, 4);
+    job_id = lc_subagent_dispatch(agent,
+        "echo $((2+3)); echo 'single quoted'; "
+        "printf '%s\\n' \"double quoted\"; exit 0", &err);
+    g_assert_no_error(err);
+    g_assert_cmpint(wait_terminal(agent, job_id, 5000),
+                    ==, LC_SUBAGENT_STATUS_DONE);
+    result = lc_subagent_result(agent, job_id, &err);
+    g_assert_nonnull(g_strstr_len(result, -1, "5"));
+    g_assert_nonnull(g_strstr_len(result, -1, "single quoted"));
+    g_assert_nonnull(g_strstr_len(result, -1, "double quoted"));
+}
+
+/* Future-dated started_at (clock skew) must not trigger premature reap. */
+static void
+test_reap_future_timestamp(Fixture       *f,
+                           gconstpointer  user_data)
+{
+    g_autoptr(LcSubagent) agent = NULL;
+    g_autoptr(GError) err = NULL;
+    g_autofree gchar *job_id = NULL;
+    g_autoptr(GPtrArray) list = NULL;
+    g_autofree gchar *state_path = NULL;
+    g_autofree gchar *forged = NULL;
+    gint64 future;
+    guint reaped = 0;
+
+    (void)user_data;
+
+    agent = lc_subagent_new(TRUE, f->state_dir, 4);
+    job_id = lc_subagent_dispatch(agent,
+        "echo skew-test; exit 0", &err);
+    g_assert_no_error(err);
+    g_assert_cmpint(wait_terminal(agent, job_id, 5000),
+                    ==, LC_SUBAGENT_STATUS_DONE);
+
+    /* Forge a started_at one hour in the future to simulate clock skew. */
+    state_path = g_strdup_printf("%s/jobs/%s.json",
+                                 lc_subagent_get_state_dir(agent),
+                                 job_id);
+    future = (g_get_real_time() / G_USEC_PER_SEC) + 3600;
+    forged = g_strdup_printf(
+        "{\"id\":\"%s\",\"pid\":1,\"command\":\"x\",\"started_at\":%"
+        G_GINT64_FORMAT "}", job_id, future);
+    g_assert_true(g_file_set_contents(state_path, forged, -1, &err));
+
+    /* TTL=60s: with a future started_at the signed-age fix must NOT
+     * reap.  (A buggy unsigned subtraction would wrap and reap it.) */
+    g_assert_true(lc_subagent_reap(agent, 60, &reaped, &err));
+    g_assert_cmpuint(reaped, ==, 0);
+
+    list = lc_subagent_list(agent, &err);
+    g_assert_cmpuint(list->len, ==, 1);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -537,6 +780,25 @@ main(int argc, char *argv[])
     g_test_add("/subagent/dead-when-pid-vanishes", Fixture, NULL,
                fixture_setup, test_dead_when_pid_vanishes, fixture_teardown);
     g_test_add_func("/subagent/status-to-string", test_status_to_string);
+    g_test_add("/subagent/quote-in-state-dir", Fixture, NULL,
+               fixture_setup, test_quote_in_state_dir, fixture_teardown);
+    g_test_add("/subagent/result-while-running", Fixture, NULL,
+               fixture_setup, test_result_while_running, fixture_teardown);
+    g_test_add("/subagent/exit-code-while-running", Fixture, NULL,
+               fixture_setup, test_exit_code_while_running,
+               fixture_teardown);
+    g_test_add("/subagent/large-stdout-capture", Fixture, NULL,
+               fixture_setup, test_large_stdout_capture, fixture_teardown);
+    g_test_add("/subagent/stderr-captured", Fixture, NULL,
+               fixture_setup, test_stderr_captured, fixture_teardown);
+    g_test_add("/subagent/list-empty", Fixture, NULL,
+               fixture_setup, test_list_empty, fixture_teardown);
+    g_test_add("/subagent/reap-empty-state-dir", Fixture, NULL,
+               fixture_setup, test_reap_empty_state_dir, fixture_teardown);
+    g_test_add("/subagent/command-with-metachars", Fixture, NULL,
+               fixture_setup, test_command_with_metachars, fixture_teardown);
+    g_test_add("/subagent/reap-future-timestamp", Fixture, NULL,
+               fixture_setup, test_reap_future_timestamp, fixture_teardown);
 
     return g_test_run();
 }

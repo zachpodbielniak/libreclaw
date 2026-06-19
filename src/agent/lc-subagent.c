@@ -371,12 +371,22 @@ spawn_detached_worker(const gchar  *command,
         /* Intermediate child. */
         pid_t grandchild;
         close(pipefd[0]);
-        if (setsid() < 0)
+        if (setsid() < 0) {
+            pid_t fail = -1;
+            ssize_t w;
+            do { w = write(pipefd[1], &fail, sizeof(fail)); }
+            while (w < 0 && errno == EINTR);
             _exit(127);
+        }
 
         grandchild = fork();
-        if (grandchild < 0)
+        if (grandchild < 0) {
+            pid_t fail = -1;
+            ssize_t w;
+            do { w = write(pipefd[1], &fail, sizeof(fail)); }
+            while (w < 0 && errno == EINTR);
             _exit(127);
+        }
         if (grandchild == 0) {
             /* Grandchild: become the worker. */
             int fd_out;
@@ -403,11 +413,16 @@ spawn_detached_worker(const gchar  *command,
             close(fd_out);
 
             /* Subshell isolates `exit N` inside the user command so
-             * the wrapper's sentinel-write always runs. */
-            wrapped = g_strdup_printf(
-                "( %s ); __lc_rc=$?; printf '%%s\\n' \"$__lc_rc\" > '%s'; "
-                "exit \"$__lc_rc\"",
-                command, done_path);
+             * the wrapper's sentinel-write always runs.  Shell-quote
+             * done_path so a state_dir containing quotes can't escape
+             * the wrapper. */
+            {
+                g_autofree gchar *qdone = g_shell_quote(done_path);
+                wrapped = g_strdup_printf(
+                    "( %s ); __lc_rc=$?; printf '%%s\\n' \"$__lc_rc\" > %s; "
+                    "exit \"$__lc_rc\"",
+                    command, qdone);
+            }
 
             argv[0] = (char *)"bash";
             argv[1] = (char *)"-c";
@@ -810,11 +825,16 @@ lc_subagent_reap(LcSubagent  *self,
         done_path  = job_done_path(self, id);
 
         if (ttl_seconds > 0) {
+            gint64 age;
             if (!read_state_file(state_path, &rec, &local)) {
                 g_clear_error(&local);
                 continue;
             }
-            if ((guint64)(now_secs - rec.started_at) < ttl_seconds) {
+            /* Signed subtraction: a backwards clock (NTP / suspend) must
+             * not produce a huge unsigned age that triggers premature
+             * reap.  Negative age → treat as still-fresh. */
+            age = now_secs - rec.started_at;
+            if (age < 0 || (guint64)age < ttl_seconds) {
                 job_record_clear(&rec);
                 continue;
             }
