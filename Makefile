@@ -220,9 +220,21 @@ $(PODOMATION_STATIC):
 # Build podomation loadable modules into $(OUTDIR)/modules/ so the
 # locally-built binary finds them instead of system-installed ones.
 .PHONY: pod-modules
-pod-modules: $(PODOMATION_STATIC)
+pod-modules: $(PODOMATION_STATIC) $(PODOMATION_VERSION_H)
 	@echo "Building podomation modules..."
-	$(MAKE) -C $(PODOMATION_DIR) deps version modules DEBUG=0
+	@# podomation's "modules" target depends on neither "version" (which
+	@# generates pod-version.h) nor "deps" (which builds ai-glib, needed to link
+	@# the AI modules), so under -j the modules would race ahead of both.  We
+	@# generate pod-version.h ourselves ($(PODOMATION_VERSION_H), a prerequisite
+	@# above) and build the deps to completion first, then the modules -- never
+	@# invoking podomation's "version" target, whose intermediate-file handling
+	@# deletes pod-version.h out from under the module and libreclaw compiles.
+	$(MAKE) -C $(PODOMATION_DIR) deps DEBUG=0
+	@# Build the modules with the jobserver disabled (MAKEFLAGS cleared) so the
+	@# explicit -j1 is honoured.  Under the parent's jobserver the module builds
+	@# run in parallel and non-deterministically drop pod-version.h; a genuinely
+	@# serial module build never does.
+	MAKEFLAGS= $(MAKE) -j1 -C $(PODOMATION_DIR) modules DEBUG=0
 	@mkdir -p $(OUTDIR)/modules
 	@cp -u $(PODOMATION_OUTDIR)/modules/*.so $(OUTDIR)/modules/ 2>/dev/null || true
 	@echo "Podomation modules copied to $(OUTDIR)/modules/"
@@ -324,8 +336,32 @@ $(BRIDGE_MCP_BIN): $(BRIDGE_MCP_SRCDIR)/main.c $(MCP_GLIB_STATIC) | $(OUTDIR)
 bridge-mcp: $(BRIDGE_MCP_BIN)
 
 # Default target
-.PHONY: all
-all: $(OUTDIR)/lc-version.h shared static binary pod-modules $(PROJECT_NAME)-1.0.pc client bridge-mcp gir
+#
+# Under a parallel build (make -j) the bundled dependency sub-makes
+# (podomation, ai-glib, yaml-glib, mcp-glib) generate headers such as
+# pod-version.h and their own object trees that libreclaw's compilation
+# depends on.  Those recursive sub-makes share the jobserver and race against
+# libreclaw's own object compilation, which intermittently fails with
+# "pod-version.h: No such file" or "can't create ...o".  Build the bundled
+# static libraries to completion in a first serialized pass, then build the
+# rest of the tree with the dependencies already in place.
+.PHONY: all all-impl deps-static
+all:
+	@$(MAKE) --no-print-directory deps-static
+	@$(MAKE) --no-print-directory pod-modules
+	@$(MAKE) --no-print-directory all-impl
+
+# Phase 1: the bundled static libraries.  Their recursive sub-makes share the
+# jobserver and generate headers/object trees that later phases depend on.
+deps-static: $(AI_GLIB_STATIC) $(YAML_GLIB_STATIC) $(PODOMATION_STATIC) $(MCP_GLIB_STATIC)
+
+# Phase 2: pod-modules runs on its own (see the pod-modules recipe) so that
+# podomation's fragile module sub-builds do not race against the sibling
+# dependency builds of phase 1 or libreclaw's compilation in phase 3.
+#
+# Phase 3: libreclaw's own native compilation, with every dependency already
+# built, so no recursive sub-make is in flight to race against it.
+all-impl: $(OUTDIR)/lc-version.h shared static binary $(PROJECT_NAME)-1.0.pc client bridge-mcp gir
 
 # Generate lc-version.h from template
 $(OUTDIR)/lc-version.h: $(SRCDIR)/lc-version.h.in | $(OUTDIR)
@@ -371,12 +407,32 @@ $(DEFAULT_CONFIG_H): $(DEFAULT_CONFIG_SRC) | $(OUTDIR)
 	@awk '{ gsub(/\\/, "\\\\"); gsub(/"/, "\\\""); printf "    \"%s\\n\"\n", $$0 }' $< >> $@
 	@printf '    ;\n' >> $@
 
-$(BIN_TARGET): $(CLI_SOURCES) $(LIB_STATIC) $(DEFAULT_CONFIG_H) | $(OUTDIR)
+$(BIN_TARGET): $(CLI_SOURCES) $(LIB_STATIC) $(DEFAULT_CONFIG_H) | $(OUTDIR) $(OUTDIR)/lc-version.h $(PODOMATION_VERSION_H)
 	@echo "Building CLI binary..."
 	$(CC) $(CFLAGS) -I$(SRCDIR) $(CLI_SOURCES) -o $@ $(LIB_STATIC) $(LDFLAGS)
 
 # Ensure lc-version.h and deps exist before compiling
 $(LIB_OBJECTS): $(OUTDIR)/lc-version.h $(AI_GLIB_STATIC) $(YAML_GLIB_STATIC) $(PODOMATION_STATIC)
+
+# podomation.h (included transitively by libreclaw's sources) pulls in
+# pod-version.h, which podomation only generates via its "version" target -- and
+# its module build treats it as intermediate and removes it on exit (flakily,
+# under the shared jobserver).  Rather than depend on podomation's build to keep
+# it alive, generate it directly from podomation's template into podomation's
+# output dir (where our -I already points), as an order-only prerequisite of
+# every target that compiles a podomation-including source.  Order-only so a
+# newer header does not force a rebuild.
+PODOMATION_VERSION_H = $(PODOMATION_OUTDIR)/pod-version.h
+$(PODOMATION_VERSION_H): $(PODOMATION_DIR)/src/pod-version.h.in
+	@mkdir -p $(dir $@)
+	@maj=`sed -n 's/^VERSION_MAJOR *= *//p' $(PODOMATION_DIR)/config.mk`; \
+	 min=`sed -n 's/^VERSION_MINOR *= *//p' $(PODOMATION_DIR)/config.mk`; \
+	 mic=`sed -n 's/^VERSION_MICRO *= *//p' $(PODOMATION_DIR)/config.mk`; \
+	 sed -e "s/@VERSION_MAJOR@/$$maj/g" \
+	     -e "s/@VERSION_MINOR@/$$min/g" \
+	     -e "s/@VERSION_MICRO@/$$mic/g" $< > $@
+
+$(LIB_OBJECTS): | $(PODOMATION_VERSION_H)
 
 # pkg-config file
 $(PROJECT_NAME)-1.0.pc: $(PROJECT_NAME)-1.0.pc.in
@@ -503,7 +559,7 @@ ifeq ($(GIR),1)
 .PHONY: gir
 gir: $(GIR_FILE) $(TYPELIB_FILE)
 
-$(GIR_FILE): $(LIB_SHARED) $(PUBLIC_HEADERS) | $(OUTDIR)
+$(GIR_FILE): $(LIB_SHARED) $(PUBLIC_HEADERS) | $(OUTDIR) $(PODOMATION_VERSION_H)
 	@echo "Generating GIR file..."
 	$(GIR_SCANNER) \
 		--namespace=$(GIR_NAMESPACE) \

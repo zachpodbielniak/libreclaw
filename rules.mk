@@ -6,9 +6,20 @@
 # Object subdirectories (derived from source list)
 OBJ_DIRS := $(sort $(dir $(LIB_OBJECTS)))
 
+# All object directories are created up front in a single mkdir via one stamp
+# target.  Concurrent per-object "mkdir -p" calls under a parallel build (make
+# -j) race on shared parent components and intermittently fail with
+# "can't create ...o: No such file or directory"; one mkdir in one process does
+# not.  The pattern rule depends on the stamp order-only so it is made exactly
+# once before any compilation.
+OBJ_DIRS_STAMP := $(OBJDIR)/.dirs-stamp
+
+$(OBJ_DIRS_STAMP):
+	@mkdir -p $(OBJ_DIRS)
+	@touch $@
+
 # Generic pattern rule for object files
-$(OBJDIR)/%.o: $(SRCDIR)/%.c | $(OBJ_DIRS)
-	@mkdir -p $(dir $@)
+$(OBJDIR)/%.o: $(SRCDIR)/%.c | $(OBJ_DIRS_STAMP)
 	$(CC) $(CFLAGS) -c $< -o $@
 
 # Create build directories
@@ -17,9 +28,6 @@ $(OUTDIR):
 
 $(OBJDIR):
 	mkdir -p $(OBJDIR)
-
-$(OBJ_DIRS): | $(OBJDIR)
-	mkdir -p $@
 
 # Test compilation rule
 $(OUTDIR)/tests/%: $(TESTDIR)/%.c $(LIB_STATIC) | $(OUTDIR)/tests
