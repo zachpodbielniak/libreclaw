@@ -123,7 +123,7 @@ test_hung_tts_tts_iface_init(LcTtsProviderInterface *iface)
  *                                                                           *
  * Behaviour is selected by an "fail" flag set via g_object_set_data on the *
  * instance before the synth call:                                          *
- *   - unset/FALSE -> returns a tiny non-NULL GBytes payload                 *
+ *   - unset/FALSE -> returns a valid 20 ms silent WAV (see below)           *
  *   - TRUE        -> returns a NON-cancellation LC_ERROR_TTS_FAILED error   *
  * Either way it never waits, so the deadline never fires — proving the     *
  * timeout machinery does not interfere with a provider that answers.        *
@@ -145,6 +145,64 @@ G_DEFINE_FINAL_TYPE_WITH_CODE(TestFastTts, test_fast_tts, G_TYPE_OBJECT,
 
 static void test_fast_tts_class_init(TestFastTtsClass *k) { (void)k; }
 static void test_fast_tts_init(TestFastTts *s)            { s->fail = FALSE; }
+
+/*
+ * Sample geometry for the stub's synthesised audio: 20 ms of silence,
+ * 8 kHz, mono, 16-bit PCM.  20 ms is exactly one Opus frame, so ffmpeg
+ * can encode it without having to pad a partial frame.
+ */
+#define WAV_SAMPLE_RATE 8000
+#define WAV_NUM_SAMPLES 160                     /* 20 ms @ 8 kHz */
+#define WAV_DATA_BYTES  (WAV_NUM_SAMPLES * 2)   /* 16-bit mono   */
+
+/*
+ * Build a minimal but *valid* PCM WAV.
+ *
+ * This has to be a real WAV rather than a bare "RIFF" prefix: on the
+ * happy path lc_audio_manager_synthesize_sync() pipes the synthesised
+ * audio through lc_audio_compress_to_opus(), which shells out to
+ *   ffmpeg -f wav -i <in> -c:a libopus ...
+ * A malformed header makes ffmpeg fail with "invalid format in RIFF
+ * header"; the manager then logs a g_warning and falls back to raw
+ * WAV, and that warning is fatal under GTest.  With a stub payload the
+ * happy-path test therefore only passed on hosts with no ffmpeg at
+ * all, and aborted wherever ffmpeg was actually installed.
+ */
+static GBytes *
+make_silent_wav(void)
+{
+    static const guint8 silence[WAV_DATA_BYTES];  /* zero-initialised */
+    GByteArray *a;
+    guint32     u32;
+    guint16     u16;
+
+    a = g_byte_array_new();
+
+    g_byte_array_append(a, (const guint8 *)"RIFF", 4);
+    u32 = GUINT32_TO_LE(36 + WAV_DATA_BYTES);   /* RIFF chunk size  */
+    g_byte_array_append(a, (const guint8 *)&u32, 4);
+    g_byte_array_append(a, (const guint8 *)"WAVEfmt ", 8);
+    u32 = GUINT32_TO_LE(16);                    /* fmt chunk size   */
+    g_byte_array_append(a, (const guint8 *)&u32, 4);
+    u16 = GUINT16_TO_LE(1);                     /* PCM              */
+    g_byte_array_append(a, (const guint8 *)&u16, 2);
+    u16 = GUINT16_TO_LE(1);                     /* channels         */
+    g_byte_array_append(a, (const guint8 *)&u16, 2);
+    u32 = GUINT32_TO_LE(WAV_SAMPLE_RATE);       /* sample rate      */
+    g_byte_array_append(a, (const guint8 *)&u32, 4);
+    u32 = GUINT32_TO_LE(WAV_SAMPLE_RATE * 2);   /* byte rate        */
+    g_byte_array_append(a, (const guint8 *)&u32, 4);
+    u16 = GUINT16_TO_LE(2);                     /* block align      */
+    g_byte_array_append(a, (const guint8 *)&u16, 2);
+    u16 = GUINT16_TO_LE(16);                    /* bits per sample  */
+    g_byte_array_append(a, (const guint8 *)&u16, 2);
+    g_byte_array_append(a, (const guint8 *)"data", 4);
+    u32 = GUINT32_TO_LE(WAV_DATA_BYTES);        /* data chunk size  */
+    g_byte_array_append(a, (const guint8 *)&u32, 4);
+    g_byte_array_append(a, silence, sizeof silence);
+
+    return g_byte_array_free_to_bytes(a);
+}
 
 static const gchar *fast_get_name(LcTtsProvider *self) { (void)self; return "test-fast"; }
 static const gchar * const *fast_get_voices(LcTtsProvider *self) { (void)self; return NULL; }
@@ -168,9 +226,7 @@ fast_synthesize_async(LcTtsProvider       *self,
         g_task_return_new_error(task, LC_ERROR, LC_ERROR_TTS_FAILED,
                                 "provider boom (not a timeout)");
     } else {
-        static const guint8 payload[] = { 'R','I','F','F', 0, 0, 0, 0 };
-        GBytes *bytes = g_bytes_new(payload, sizeof payload);
-        g_task_return_pointer(task, bytes,
+        g_task_return_pointer(task, make_silent_wav(),
                               (GDestroyNotify)g_bytes_unref);
     }
     g_object_unref(task);
@@ -395,10 +451,11 @@ test_synthesize_sync_fast_provider_succeeds(void)
     g_object_unref(stub);
 
     /* A successful synth runs the synthesised WAV through the Opus
-     * compressor.  When ffmpeg is absent the manager logs a warning
-     * and falls back to raw WAV — assert that fallback explicitly so
-     * this test passes (and exercises the fallback) without ffmpeg,
-     * and still passes with it. */
+     * compressor.  The stub emits a real WAV (see make_silent_wav), so
+     * where ffmpeg exists the compression genuinely succeeds and no
+     * warning is logged.  When ffmpeg is absent the manager logs a
+     * warning and falls back to raw WAV — assert that fallback
+     * explicitly so this test passes either way. */
     {
         gchar *ff = g_find_program_in_path("ffmpeg");
         gboolean have_ffmpeg = (ff != NULL);
