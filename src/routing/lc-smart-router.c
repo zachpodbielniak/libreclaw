@@ -103,10 +103,10 @@ typedef struct {
  *   https://platform.claude.com/docs/en/about-claude/models/overview
  *
  * Current GA tiers:
- *   fable  (claude-fable-5)  $10 / $50
- *   opus   (claude-opus-4-8) $5  / $25
- *   sonnet (claude-sonnet-4-6) $3 / $15
- *   haiku  (claude-haiku-4-5)  $1 / $5
+ *   fable  (claude-fable-5)   $10 / $50
+ *   opus   (claude-opus-5)    $5  / $25
+ *   sonnet (claude-sonnet-5)  $3  / $15
+ *   haiku  (claude-haiku-4-5) $1  / $5
  *
  * Both bare aliases and the dated model IDs are listed so the table
  * matches whether routing is fed the config alias or a fully resolved
@@ -120,14 +120,16 @@ static const ModelPrice MODEL_PRICES[] = {
     { "haiku",    1.00,  5.00 },
     /* current dated model IDs */
     { "claude-fable-5",            10.00, 50.00 },
-    { "claude-opus-4-8",            5.00, 25.00 },
-    { "claude-sonnet-4-6",         3.00, 15.00 },
+    { "claude-opus-5",              5.00, 25.00 },
+    { "claude-sonnet-5",            3.00, 15.00 },
     { "claude-haiku-4-5",          1.00,  5.00 },
     { "claude-haiku-4-5-20251001", 1.00,  5.00 },
     /* still-available legacy tiers */
+    { "claude-opus-4-8",           5.00, 25.00 },
     { "claude-opus-4-7",           5.00, 25.00 },
     { "claude-opus-4-6",           5.00, 25.00 },
     { "claude-opus-4-5",           5.00, 25.00 },
+    { "claude-sonnet-4-6",         3.00, 15.00 },
     { "claude-sonnet-4-5",         3.00, 15.00 },
     { "claude-opus-4-1",          15.00, 75.00 },
 };

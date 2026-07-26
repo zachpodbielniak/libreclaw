@@ -603,10 +603,10 @@ static const gchar *
 default_model_for_kind(LcHatchAiKind kind)
 {
     switch (kind) {
-    case LC_HATCH_AI_CLAUDE: return "claude-opus-4-6[1m]";
+    case LC_HATCH_AI_CLAUDE: return "claude-opus-5";
     case LC_HATCH_AI_OPENAI: return "gpt-4o";
-    case LC_HATCH_AI_BOTH:   return "claude-opus-4-6[1m]";
-    default:                 return "claude-opus-4-6[1m]";
+    case LC_HATCH_AI_BOTH:   return "claude-opus-5";
+    default:                 return "claude-opus-5";
     }
 }
 
@@ -630,7 +630,7 @@ append_ai_block(GString *s, LcHatchAiKind kind)
             "  providers:\n"
             "    - name: \"claude\"\n"
             "      provider: \"claude-code\"\n"
-            "      model: \"claude-opus-4-6[1m]\"\n"
+            "      model: \"claude-opus-5\"\n"
             "    - name: \"openai\"\n"
             "      provider: \"opencode\"\n"
             "      model: \"gpt-4o\"\n"

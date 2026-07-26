@@ -270,16 +270,33 @@ With this configuration, rooms or cron jobs can reference providers by name in t
 
 *** Available Models
 **** Claude Code (=provider: "claude-code"=)
-Model strings are passed to =claude -p --model=. Common values:
+Model strings are passed to =claude -p --model=. Two forms are accepted.
 
-| Model String | Description                      |
-|--------------+----------------------------------|
-| ="opus"=     | Claude Opus (most capable)       |
-| ="sonnet"=   | Claude Sonnet (balanced)         |
-| ="haiku"=    | Claude Haiku (fastest, cheapest) |
+Floating aliases --- the CLI resolves each to the newest model of that tier,
+so they follow new releases without a config change:
+
+| Model String | Description                          | Currently resolves to |
+|--------------+--------------------------------------+-----------------------|
+| ="fable"=    | Claude Fable (most capable)          | claude-fable-5        |
+| ="opus"=     | Claude Opus (flagship)               | claude-opus-5         |
+| ="sonnet"=   | Claude Sonnet (balanced)             | claude-sonnet-5       |
+| ="haiku"=    | Claude Haiku (fastest, cheapest)     | claude-haiku-4-5      |
+
+Full model IDs --- use these to *pin* a generation:
+
+| Model String        | Description                     |
+|---------------------+---------------------------------|
+| ="claude-fable-5"=  | Claude Fable 5 (most capable)   |
+| ="claude-opus-5"=   | Claude Opus 5                   |
+| ="claude-sonnet-5"= | Claude Sonnet 5                 |
+
+The Claude 5 family has a 1M-token context window as both the default and
+the maximum, so there is no =[1m]= suffix to append (no such variant
+exists). There is no Haiku 5; ="haiku"= stays on Haiku 4.5.
 
 **** Claude Code via tmux (=provider: "claude-code-tmux"=)
-Same model aliases as =claude-code= (="opus"=, ="sonnet"=, ="haiku"=). The difference is purely in how =claude= is spawned and how the session is billed:
+Same model strings as =claude-code= (both the floating aliases and the full
+Claude 5 IDs). The difference is purely in how =claude= is spawned and how the session is billed:
 
 - Spawns =claude= in its native interactive TUI inside an ephemeral =tmux new-session= and drives it via =tmux send-keys=.
 - Reads responses by tailing the per-session JSONL transcript under =~/.claude/projects/<encoded-cwd>/<session-uuid>.jsonl= and waiting for a terminal assistant entry to flush.

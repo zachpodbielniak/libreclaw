@@ -1128,7 +1128,7 @@ lc_config_get_ai_default_effort(LcConfig *self)
  * a provider's `name:` field, returns the provider's `model:` string
  * (the same resolution lc_config_get_ai_model() performs for the
  * singular case).  If no provider matches, returns @name verbatim so
- * literal model strings (e.g. "claude-opus-4-7[1m]") still work.
+ * literal model strings (e.g. "claude-opus-5") still work.
  *
  * Returns a newly-allocated string in either case; caller owns it.
  */
@@ -1177,7 +1177,7 @@ resolve_chain_entry(LcConfig *self, const gchar *name)
  * paired with `ai.providers` entries named "opus"/"sonnet" yields the
  * actual model identifiers downstream rather than bare aliases.
  * Entries that don't match any provider are passed through verbatim,
- * so literal model strings (e.g. "claude-opus-4-7[1m]") still work.
+ * so literal model strings (e.g. "claude-opus-5") still work.
  * The result is cached.
  *
  * Returns: (transfer none) (nullable): a %NULL-terminated string array
