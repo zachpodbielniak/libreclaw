@@ -223,6 +223,32 @@ ai:
   #   max_prompt_send_attempts: 5
   #   prompt_send_exponential_backoff: true
   #
+  # ── Anti-wedge timeouts (since 0.23.3) ──────────────────────
+  #
+  # These bounds exist because one wedged subprocess once froze a
+  # session for 7 hours: the worker blocked forever, every new
+  # message silently queued, and only a restart recovered.  Each
+  # knob takes 0 to disable its bound (NOT recommended).
+  #
+  # process_timeout_ms: wall-clock deadline for one synchronous CLI
+  #   subprocess run (claude-code --print / opencode).  On expiry the
+  #   child is killed and the turn fails with a timeout error instead
+  #   of hanging forever on e.g. a dead network connection.  Only
+  #   used by the non-tmux CLI providers; claude-code-tmux bounds its
+  #   turns with its own startup/turn timeouts.  Default 1800000
+  #   (30 minutes).
+  #
+  # tmux.command_timeout_ms: deadline for each tmux plumbing command
+  #   the claude-code-tmux client runs (new-session, send-keys,
+  #   load-buffer, paste-buffer, kill-session, ...).  These finish in
+  #   milliseconds when tmux is healthy; the deadline only matters
+  #   when the tmux server wedges, which used to block the session
+  #   worker thread forever.  Default 30000 (30 s).
+  #
+  # process_timeout_ms: 1800000
+  # tmux:
+  #   command_timeout_ms: 30000
+  #
   # ── Debug knobs (claude-code-tmux only) ──────────────────
   #
   # debug_preserve_tmux: when true, the claude-code-tmux client will
@@ -289,6 +315,17 @@ channels:
     require_mention: true
     reply_context_limit: 500         # max chars of original message to include in reply context (0 = unlimited)
     # track_messages: true           # enable in-flight message tracking for this channel
+
+    # http_timeout_seconds: io-inactivity timeout on every Matrix HTTP
+    #   request (sync poll, message send, reply-context fetch, media
+    #   download).  Without it (0), a network flip during one of the
+    #   receive path's synchronous requests can freeze the whole main
+    #   loop — sync included — until the TCP stack gives up, which can
+    #   be never.  MUST stay above 30: the /sync long-poll legitimately
+    #   moves no bytes for up to 30 s while the server holds the
+    #   request open, so lower values would abort every idle sync.
+    #   Takes effect on the next (re)connect.  Default 60.  Since 0.23.3.
+    # http_timeout_seconds: 60
 
     # Smart reply: when require_mention is true and the bot is
     # @-mentioned in a group room, the response is sent as a Matrix
@@ -428,6 +465,20 @@ session:
   #   "room"                  - one shared session per room (all users share it)
   # max_queue_depth: 0         # max messages queued per session (0 = unlimited)
   # queue_overflow: "reject"   # "reject" (drop new) or "drop_oldest"
+
+  # watchdog_timeout_seconds: cancel any AI turn still in flight after
+  #   this many seconds.  The session's `processing` flag only clears
+  #   when the turn's worker returns, so before this watchdog existed a
+  #   single wedged turn (hung subprocess, dead network) froze the
+  #   session FOREVER — messages queued silently until a restart (this
+  #   caused a real 7-hour outage).  On expiry the turn's cancellable
+  #   fires: every layer below kills its child process and unwinds, an
+  #   error is reported, and the queued backlog drains.  Must
+  #   comfortably exceed the longest legitimate turn — the claude-tmux
+  #   Stop-hook wait alone allows 10 minutes of transcript silence
+  #   (see ai.tmux above), so keep this well above that.  0 disables
+  #   (NOT recommended).  Default 1200 (20 minutes).  Since 0.23.3.
+  # watchdog_timeout_seconds: 1200
 
   # Users allowed to run session management commands:
   #   !list_sessions, !close_session, !switch_session, !rm_session

@@ -76,6 +76,25 @@ make DEBUG=1 ASAN=1
 
 #+end_quote
 
+** Wedged Turns and the Watchdog (Since 0.23.3)
+Symptom: the bot looks alive from the outside (the Matrix /sync poll and cron jobs keep running) but never answers --- every new message is queued silently. The cause is a *wedged turn*: a session's single-flight lock (=processing=) only releases when the turn's worker thread returns, so a worker stuck in an unbounded wait (a hung subprocess, a dead network connection) used to freeze that session forever. One hung tmux spawn once caused a 7-hour outage this way; only a restart recovered.
+
+Since 0.23.3 four bounds close this hole, each configurable (see [[file:configuration.org][Configuration]]):
+
+- =ai.tmux.command_timeout_ms= (30 s) --- every tmux plumbing command the =claude-code-tmux= provider runs is killed on expiry.
+- =ai.process_timeout_ms= (30 min) --- one whole =claude --print= / =opencode= subprocess run.
+- =session.watchdog_timeout_seconds= (20 min) --- the outer backstop: an in-flight turn that exceeds this budget has its cancellable fired, which kills the child process and unwinds the worker through its normal error path, releasing the session and draining the queued backlog.
+- =channels.matrix.http_timeout_seconds= (60 s) --- io-inactivity bound on Matrix HTTP requests, protecting the main loop's synchronous receive-path requests.
+
+What to look for in the logs when the watchdog fires:
+
+#+begin_example
+Session 'matrix:!room:@user': turn watchdog expired after 1200 s — cancelling the in-flight AI turn (queue depth: 3)
+Session 'matrix:!room:@user': AI call failed: Subprocess communication cancelled (killed)
+#+end_example
+
+The first line is the watchdog; the second is the worker unwinding. The sender receives an error reply, and any queued messages are then processed normally. A firing watchdog usually points at a wedged tmux server, a dead network path under the =claude= child, or a hook script that never exits --- =ai.debug.debug_preserve_tmux= plus =tmux attach= is the way to autopsy the tmux case.
+
 ** Following Logs with journald
 If running under systemd, stream logs in real time:
 

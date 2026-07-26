@@ -347,6 +347,21 @@ ai:
     debug_preserve_tmux: true
 #+end_src
 
+*** Anti-Wedge Timeouts (Since 0.23.3)
+Bounds on the AI subprocess machinery, added after a single wedged =tmux= spawn froze a production session for 7 hours (the worker blocked forever; every later message queued silently until a restart). Each knob accepts =0= to disable its bound --- not recommended. See also =session.watchdog_timeout_seconds= (the outer backstop) and =channels.matrix.http_timeout_seconds=.
+
+| Key                       | Type    | Required | Default          | Description                                                                                                                                                                                                                                                                                             |
+|---------------------------+---------+----------+------------------+---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| =process_timeout_ms=      | integer | no       | =1800000= (30 m) | Wall-clock deadline for one synchronous CLI subprocess run (=claude-code= =--print= / =opencode=). On expiry the child is killed and the turn fails with a timeout error instead of hanging forever on e.g. a dead network connection. Not used by =claude-code-tmux= (it has its own turn timeouts).      |
+| =tmux.command_timeout_ms= | integer | no       | =30000= (30 s)   | Deadline for each tmux plumbing command the =claude-code-tmux= provider runs (=new-session=, =send-keys=, =load-buffer=, =paste-buffer=, =kill-session=, ...). These complete in milliseconds when tmux is healthy; the deadline only matters when the tmux server wedges. On expiry the command is killed. |
+
+#+begin_src yaml
+ai:
+  process_timeout_ms: 1800000
+  tmux:
+    command_timeout_ms: 30000
+#+end_src
+
 *** Persistent-Worker Subagent (=ai.subagent=) (Since 0.23.0)
 Opt-in registry of session-detached background workers.  LibreClaw kills
 the ephemeral agent pane when a reply is delivered, so a subagent spawned
@@ -409,6 +424,7 @@ Connects to a Matrix homeserver via the Client-Server API (libsoup3 HTTP).
 | =allowed_without_mention= | list of strings | no               | ---     | Room IDs that bypass =require_mention=. Useful for DM rooms where you always want the bot to respond.                                                                                                                                                                                                    |
 | =reply_context_limit=     | integer         | no               | =500=   | Maximum number of characters to include from the original message body when constructing reply context. When a user replies to a message, the original body is truncated to this length before being prepended as context for the AI. Set to =0= to disable truncation (include the full original body). |
 | =track_messages=          | boolean         | no               | =false= | Enable in-flight message tracking for this channel. See [[#section-messages][Messages]].                                                                                                                                                                                                                 |
+| =http_timeout_seconds=    | integer         | no               | =60=    | (Since 0.23.3) io-inactivity timeout on every Matrix HTTP request (sync poll, message send, reply-context fetch, media download). Guards the receive path's synchronous requests against a network flip freezing the main loop forever. MUST exceed =30= --- the /sync long-poll legitimately moves no bytes for up to 30 s while the server holds the request open. =0= disables (not recommended). Takes effect on the next (re)connect.       |
 | =progress_enabled=        | boolean         | no               | =true=  | Send periodic "still working" messages while the AI processes long requests. Defaults to =true= for matrix, =false= for email. Per-room overrides available in =rooms[]=. See [[file:channels.org#progress-messages][Progress Messages]].                                                                 |
 | =progress_interval=       | integer         | no               | =300=   | Seconds between progress messages. Per-room overrides available.                                                                                                                                                                                                                                         |
 
@@ -532,6 +548,7 @@ Controls AI session lifecycle and persistence.
 | =persist_dir=           | string          | no       | ---             | Directory where =sessions.yaml= is stored for session persistence across restarts. Tilde-expanded. If omitted, sessions are not persisted.                                                                                                                                                |
 | =routing_mode=          | string          | no       | ="sender_room"= | Controls how messages are mapped to AI sessions. ="sender_room"= creates one session per sender per room. ="room"= creates one shared session per room (all senders share it). DMs always fall back to per-sender regardless of mode. Unknown values warn and default to ="sender_room"=. |
 | =command_allowed_users= | list of strings | no       | ---             | Matrix user IDs allowed to run session management commands (=!list_sessions=, =!close_session=, =!switch_session=, =!rm_session=). If omitted, these commands are hidden and unavailable to all users.                                                                                    |
+| =watchdog_timeout_seconds= | integer      | no       | =1200=          | (Since 0.23.3) Turn watchdog: cancel any AI turn still in flight after this many seconds. A session's single-flight lock only releases when the turn's worker returns, so a wedged turn (hung subprocess, dead network) would otherwise freeze the session forever with messages queueing silently until a restart. On expiry the turn's cancellable fires, the worker unwinds with an error, and the queued backlog drains. Must comfortably exceed the longest legitimate turn (the =claude-code-tmux= Stop-hook wait alone allows 10 minutes of transcript silence). =0= disables (not recommended).      |
 
 *** Session Persistence
 When =persist_dir= is set, LibreClaw opens a SQLite database (=libreclaw.db=) in the persist directory for storing sessions, messages, and audit log entries. If the database does not exist but =sessions.yaml= or =messages.yaml= files do, they are automatically migrated to SQLite on first run (the YAML files are left as backups).
