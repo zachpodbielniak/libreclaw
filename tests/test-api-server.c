@@ -112,13 +112,101 @@ typedef struct {
     gchar       *received;    /* heap copy of received data */
 } Ctx;
 
-/* Idle: quit the loop (called from worker thread via g_idle_add) */
+/* Idle: quit the loop (queued from a worker thread via schedule_quit) */
 static gboolean
 quit_loop_idle(gpointer user_data)
 {
-    GMainLoop *loop = (GMainLoop *)user_data;
-    g_main_loop_quit(loop);
+    g_main_loop_quit((GMainLoop *)user_data);
     return G_SOURCE_REMOVE;
+}
+
+/*
+ * Queue a loop quit from a worker thread.
+ *
+ * Takes a reference on the loop for the lifetime of the idle source: the
+ * loop can be quit by its deadline (below) while a worker is part-way
+ * through queueing this callback, in which case the test function would
+ * unref the loop before the idle ever ran.  Holding a ref makes that
+ * ordering harmless -- quitting an already-stopped loop is a no-op.
+ */
+static void
+schedule_quit(GMainLoop *loop)
+{
+    g_idle_add_full(G_PRIORITY_DEFAULT, quit_loop_idle,
+                    g_main_loop_ref(loop),
+                    (GDestroyNotify)g_main_loop_unref);
+}
+
+/*
+ * Bounded wait so a stalled request cannot hang the suite.
+ *
+ * Reaching the deadline is an EXPECTED, handled outcome for the SSE test
+ * (see test_broadcast_with_client, which skips); for the auth tests it
+ * means the status assertion below will fail, which is the correct
+ * result.  The diagnostic goes through g_test_message rather than
+ * g_warning so a fatal-warnings run does not abort before the skip path
+ * executes.
+ *
+ * The arm/disarm pair matters. g_timeout_add_seconds() installs the
+ * source on the GLOBAL default GMainContext, which outlives the test
+ * function, and every test in this binary shares it.  The previous code
+ * passed the loop as raw user_data and never removed the source, so any
+ * test whose loop quit before the deadline expired left a live timer
+ * holding a dangling GMainLoop*.  That orphan then fired inside a LATER
+ * test's g_main_loop_run() and quit freed memory:
+ *
+ *   g_main_loop_quit: assertion 'g_atomic_int_get (&loop->ref_count) > 0' failed
+ *
+ * Fatal under GTest, and dependent on inter-test timing -- which is why
+ * this binary aborted roughly one run in five while passing in others.
+ */
+typedef struct {
+    GMainLoop *loop;
+    guint      id;      /* 0 once the deadline has fired or been disarmed */
+} Deadline;
+
+static gboolean
+deadline_cb(gpointer user_data)
+{
+    Deadline *d = (Deadline *)user_data;
+
+    d->id = 0;                  /* consumed: disarm must not remove it */
+    g_test_message("test deadline expired; quitting loop");
+    g_main_loop_quit(d->loop);
+    return G_SOURCE_REMOVE;
+}
+
+static void
+deadline_arm(Deadline *d, GMainLoop *loop, guint seconds)
+{
+    d->loop = loop;
+    d->id   = g_timeout_add_seconds(seconds, deadline_cb, d);
+}
+
+/* Must run after g_main_loop_run() returns and before the loop is
+ * unref'd, so no timer survives holding a pointer to it. */
+static void
+deadline_disarm(Deadline *d)
+{
+    if (d->id != 0)
+        g_source_remove(d->id);
+    d->id   = 0;
+    d->loop = NULL;
+}
+
+/*
+ * Run any source a worker queued just as the loop was quitting.
+ *
+ * The broadcast idles carry a pointer to the test function's stack
+ * context, so letting one survive past the end of the test is the same
+ * class of bug as the orphaned deadline.  Call once the worker thread is
+ * joined, so nothing new can be queued behind us.
+ */
+static void
+drain_pending_sources(void)
+{
+    while (g_main_context_pending(NULL))
+        g_main_context_iteration(NULL, FALSE);
 }
 
 /* Idle: broadcast the test event, then schedule loop quit */
@@ -130,22 +218,6 @@ do_broadcast_idle(gpointer user_data)
     lc_api_server_broadcast_event(ctx->srv,
                                    "broadcast_test",
                                    "{\"payload\":\"hello\"}");
-    return G_SOURCE_REMOVE;
-}
-
-/* Timeout: quit after N seconds to prevent hangs.
- *
- * Reaching this is an EXPECTED, handled outcome — under load or in
- * environments where in-process SSE delivery doesn't complete, the
- * test deliberately skips (see test_broadcast_with_client).  Emit the
- * diagnostic via g_test_message rather than g_warning so a
- * fatal-warnings run does not abort before the skip path executes. */
-static gboolean
-test_timeout_cb(gpointer user_data)
-{
-    GMainLoop *loop = (GMainLoop *)user_data;
-    g_test_message("SSE test timed out; will skip");
-    g_main_loop_quit(loop);
     return G_SOURCE_REMOVE;
 }
 
@@ -239,7 +311,7 @@ raw_sse_client_thread(gpointer user_data)
             ctx->done = TRUE;
             got_event = TRUE;
             /* Signal main loop to quit */
-            g_idle_add(quit_loop_idle, ctx->loop);
+            schedule_quit(ctx->loop);
         }
     }
 
@@ -248,7 +320,7 @@ raw_sse_client_thread(gpointer user_data)
 
     if (!got_event) {
         ctx->done = TRUE;
-        g_idle_add(quit_loop_idle, ctx->loop);
+        schedule_quit(ctx->loop);
     }
 
     return NULL;
@@ -256,7 +328,7 @@ raw_sse_client_thread(gpointer user_data)
 fail:
     ctx->connected = TRUE;
     ctx->done = TRUE;
-    g_idle_add(quit_loop_idle, ctx->loop);
+    schedule_quit(ctx->loop);
     return NULL;
 }
 
@@ -266,6 +338,7 @@ test_broadcast_with_client(void)
     Ctx          ctx;
     GThread     *thr;
     LcApiServer *srv;
+    Deadline     dl;
 
     srv = lc_api_server_new(NULL, NULL, NULL, NULL, NULL, NULL, NULL);
     g_assert_nonnull(srv);
@@ -302,16 +375,21 @@ test_broadcast_with_client(void)
     }
 
     /* Safety timeout */
-    g_timeout_add_seconds(5, test_timeout_cb, ctx.loop);
+    deadline_arm(&dl, ctx.loop, 5);
 
     /* Start raw-socket client thread */
     thr = g_thread_new("sse-client", raw_sse_client_thread, &ctx);
 
     /* Run main loop — drives SoupServer I/O + dispatches idle callbacks */
     g_main_loop_run(ctx.loop);
-    g_main_loop_unref(ctx.loop);
 
+    /* Tear down in this order so nothing outlives the loop or &ctx:
+     * disarm the deadline, join the worker so it can queue no more
+     * sources, drain whatever it queued last, then drop the loop. */
+    deadline_disarm(&dl);
     g_thread_join(thr);
+    drain_pending_sources();
+    g_main_loop_unref(ctx.loop);
 
     /*
      * If the client did not receive the event, the environment may not
@@ -461,7 +539,7 @@ auth_client_thread(gpointer user_data)
     close(fd);
 
 out:
-    g_idle_add(quit_loop_idle, ctx->loop);
+    schedule_quit(ctx->loop);
     return NULL;
 }
 
@@ -472,6 +550,7 @@ test_sse_nonlocalhost_requires_auth(void)
     GThread     *thr;
     LcApiServer *srv;
     gchar        req[512];
+    Deadline     dl;
 
     srv = lc_api_server_new(NULL, NULL, NULL, NULL, NULL, NULL, NULL);
     g_assert_nonnull(srv);
@@ -513,12 +592,14 @@ test_sse_nonlocalhost_requires_auth(void)
     actx.status  = -1;
     actx.loop    = g_main_loop_new(NULL, FALSE);
 
-    g_timeout_add_seconds(5, test_timeout_cb, actx.loop);
+    deadline_arm(&dl, actx.loop, 5);
     thr = g_thread_new("auth-client-notoken", auth_client_thread, &actx);
 
     g_main_loop_run(actx.loop);
-    g_main_loop_unref(actx.loop);
+    deadline_disarm(&dl);
     g_thread_join(thr);
+    drain_pending_sources();
+    g_main_loop_unref(actx.loop);
 
     g_assert_cmpint(actx.status, ==, 401);
 
@@ -626,7 +707,7 @@ auth_token_client_thread(gpointer user_data)
     close(fd);
 
 out:
-    g_idle_add(quit_loop_idle, ctx->loop);
+    schedule_quit(ctx->loop);
     return NULL;
 }
 
@@ -637,6 +718,7 @@ test_sse_nonlocalhost_auth_with_token(void)
     GThread      *thr;
     LcApiServer  *srv;
     gchar         req[512];
+    Deadline      dl;
 
     srv = lc_api_server_new(NULL, NULL, NULL, NULL, NULL, NULL, NULL);
     g_assert_nonnull(srv);
@@ -679,12 +761,14 @@ test_sse_nonlocalhost_auth_with_token(void)
     actx.broadcast_scheduled = FALSE;
     actx.loop    = g_main_loop_new(NULL, FALSE);
 
-    g_timeout_add_seconds(5, test_timeout_cb, actx.loop);
+    deadline_arm(&dl, actx.loop, 5);
     thr = g_thread_new("auth-client-token", auth_token_client_thread, &actx);
 
     g_main_loop_run(actx.loop);
-    g_main_loop_unref(actx.loop);
+    deadline_disarm(&dl);
     g_thread_join(thr);
+    drain_pending_sources();
+    g_main_loop_unref(actx.loop);
 
     g_assert_cmpint(actx.status, ==, 200);
 
