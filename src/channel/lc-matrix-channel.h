@@ -135,6 +135,23 @@ lc_matrix_channel_set_reply_context_limit(
 );
 
 /**
+ * lc_matrix_channel_set_http_timeout:
+ * @self: an #LcMatrixChannel
+ * @timeout_seconds: io-inactivity timeout in seconds (0 disables)
+ *
+ * Sets the io-inactivity timeout applied to every Matrix HTTP
+ * request.  Must exceed the 30 s /sync long-poll hold.  Takes effect
+ * on the next (re)connect.  Default: 60.
+ *
+ * Since: 0.23.3
+ */
+void
+lc_matrix_channel_set_http_timeout(
+    LcMatrixChannel *self,
+    guint            timeout_seconds
+);
+
+/**
  * lc_matrix_channel_set_attachments_config:
  * @self: an #LcMatrixChannel
  * @config: (nullable): the configuration, or %NULL to disable downloading

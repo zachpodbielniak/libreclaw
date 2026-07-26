@@ -45,6 +45,10 @@ struct _LcMatrixChannel
     GStrv           rooms;
     GStrv           allowed_without_mention;
     gsize           reply_context_limit;
+    guint           http_timeout_s;   /* io-inactivity timeout on the
+                                       * soup session; must exceed the
+                                       * 30 s /sync long-poll hold.
+                                       * 0 disables (default 60) */
 
     /* Sync token persistence */
     gchar          *sync_token_file;
@@ -95,6 +99,7 @@ G_DEFINE_FINAL_TYPE_WITH_CODE(
 /* Forward declarations                                                      */
 /* ========================================================================= */
 
+static SoupSession *create_http_session(LcMatrixChannel *self);
 static void     start_sync(LcMatrixChannel *self);
 static void     schedule_reconnect(LcMatrixChannel *self);
 static void     arm_sync_watchdog(LcMatrixChannel *self);
@@ -1759,6 +1764,29 @@ arm_sync_watchdog(LcMatrixChannel *self)
 }
 
 /**
+ * create_http_session:
+ * @self: the matrix channel
+ *
+ * Builds the channel's SoupSession with the configured io-inactivity
+ * timeout.  Without one (the libsoup3 default), a network flip during
+ * one of the receive path's synchronous sends (fetch_reply_context,
+ * download_attachment_sync, the send_and_read callers) would block
+ * the whole main loop — sync included — indefinitely.  The timeout
+ * must exceed the /sync long-poll hold (SYNC_TIMEOUT_MS, 30 s), which
+ * legitimately moves no bytes while the server waits for events.
+ */
+static SoupSession *
+create_http_session(LcMatrixChannel *self)
+{
+    if (self->http_timeout_s == 0)
+        return soup_session_new();
+
+    return soup_session_new_with_options(
+        "timeout", self->http_timeout_s,
+        NULL);
+}
+
+/**
  * reset_http_session:
  * @self: the matrix channel
  *
@@ -1785,7 +1813,7 @@ reset_http_session(LcMatrixChannel *self)
 
     g_clear_object(&self->soup);
 
-    self->soup             = soup_session_new();
+    self->soup             = create_http_session(self);
     self->sync_cancellable = g_cancellable_new();
 }
 
@@ -2220,7 +2248,7 @@ lc_matrix_channel_connect_async(
     }
 
     /* Create the HTTP session */
-    self->soup = soup_session_new();
+    self->soup = create_http_session(self);
 
     /* Create a cancellable for the sync loop */
     self->sync_cancellable = g_cancellable_new();
@@ -3095,6 +3123,7 @@ lc_matrix_channel_init(LcMatrixChannel *self)
     self->sync_cancellable    = NULL;
     self->sync_watchdog_id    = 0;
     self->attachments_config  = NULL;
+    self->http_timeout_s      = 60;
 }
 
 /* ========================================================================= */
@@ -3272,6 +3301,30 @@ lc_matrix_channel_set_reply_context_limit(
     g_return_if_fail(LC_IS_MATRIX_CHANNEL(self));
 
     self->reply_context_limit = limit;
+}
+
+/**
+ * lc_matrix_channel_set_http_timeout:
+ * @self: an #LcMatrixChannel
+ * @timeout_seconds: io-inactivity timeout in seconds (0 disables)
+ *
+ * Sets the io-inactivity timeout applied to every Matrix HTTP request
+ * (sync, message send, reply-context fetch, media download).  Guards
+ * the synchronous receive-path sends against a network flip freezing
+ * the main loop forever.  Must exceed the 30 s /sync long-poll hold;
+ * values below it would abort every idle sync.  Takes effect on the
+ * next (re)connect.  Default: 60.
+ *
+ * Since: 0.23.3
+ */
+void
+lc_matrix_channel_set_http_timeout(
+    LcMatrixChannel *self,
+    guint            timeout_seconds
+){
+    g_return_if_fail(LC_IS_MATRIX_CHANNEL(self));
+
+    self->http_timeout_s = timeout_seconds;
 }
 
 /**
