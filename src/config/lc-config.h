@@ -269,6 +269,71 @@ gint
 lc_config_get_ai_tmux_prompt_send_exponential_backoff(LcConfig *self);
 
 /**
+ * lc_config_get_ai_tmux_command_timeout_ms:
+ * @self: an #LcConfig
+ *
+ * Returns "ai.tmux.command_timeout_ms" — the deadline applied to each
+ * tmux plumbing command the claude-tmux client runs.  0 disables the
+ * deadline (not recommended: a wedged tmux server then blocks the
+ * session worker forever).
+ *
+ * Returns: the timeout in milliseconds (0 = disabled), or -1 when the
+ *   key is absent/unparseable (keep the ai-glib default of 30000)
+ *
+ * Since: 0.23.3
+ */
+gint
+lc_config_get_ai_tmux_command_timeout_ms(LcConfig *self);
+
+/**
+ * lc_config_get_ai_process_timeout_ms:
+ * @self: an #LcConfig
+ *
+ * Returns "ai.process_timeout_ms" — the wall-clock deadline for one
+ * synchronous CLI subprocess run (claude-code / opencode).  0
+ * disables the deadline.
+ *
+ * Returns: the timeout in milliseconds (0 = disabled), or -1 when the
+ *   key is absent/unparseable (keep the ai-glib default of 1800000)
+ *
+ * Since: 0.23.3
+ */
+gint
+lc_config_get_ai_process_timeout_ms(LcConfig *self);
+
+/**
+ * lc_config_get_session_watchdog_timeout_seconds:
+ * @self: an #LcConfig
+ *
+ * Returns "session.watchdog_timeout_seconds" — how long an in-flight
+ * AI turn may run before the session watchdog cancels it.  0 disables
+ * the watchdog.
+ *
+ * Returns: the budget in seconds (0 = disabled), or -1 when the key
+ *   is absent/unparseable (keep the LcSession default of 1200)
+ *
+ * Since: 0.23.3
+ */
+gint
+lc_config_get_session_watchdog_timeout_seconds(LcConfig *self);
+
+/**
+ * lc_config_get_matrix_http_timeout_seconds:
+ * @self: an #LcConfig
+ *
+ * Returns "channels.matrix.http_timeout_seconds" — the io-inactivity
+ * timeout on the Matrix HTTP session.  Must exceed the 30 s /sync
+ * long-poll hold.  0 disables the timeout.
+ *
+ * Returns: the timeout in seconds (0 = disabled), or -1 when the key
+ *   is absent/unparseable (keep the channel default of 60)
+ *
+ * Since: 0.23.3
+ */
+gint
+lc_config_get_matrix_http_timeout_seconds(LcConfig *self);
+
+/**
  * lc_config_get_ai_subagent_enabled:
  * @self: an #LcConfig
  *

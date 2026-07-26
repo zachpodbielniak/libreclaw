@@ -381,6 +381,36 @@ void lc_session_set_max_queue_depth(LcSession               *self,
  */
 guint lc_session_get_max_queue_depth(LcSession *self);
 
+/* ---- Turn watchdog ---- */
+
+/**
+ * lc_session_set_watchdog_timeout:
+ * @self: an #LcSession
+ * @timeout_seconds: watchdog budget in seconds (0 disables)
+ *
+ * Configures the turn watchdog.  If an in-flight AI turn has not
+ * completed after @timeout_seconds, its #GCancellable is cancelled so
+ * the worker unwinds through the normal error path, `processing`
+ * clears, and the queued backlog drains — instead of the session
+ * freezing forever behind a wedged turn.  Must comfortably exceed
+ * the longest legitimate turn (the claude-tmux inactivity budget is
+ * 10 minutes by default).  Default: 1200 (20 minutes).
+ *
+ * Since: 0.23.3
+ */
+void lc_session_set_watchdog_timeout(LcSession *self,
+                                     guint      timeout_seconds);
+
+/**
+ * lc_session_get_watchdog_timeout:
+ * @self: an #LcSession
+ *
+ * Returns: the watchdog budget in seconds (0 = disabled)
+ *
+ * Since: 0.23.3
+ */
+guint lc_session_get_watchdog_timeout(LcSession *self);
+
 /* ---- Smart routing ---- */
 
 /**

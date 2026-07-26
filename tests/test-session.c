@@ -13,6 +13,7 @@
 
 #include "libreclaw.h"
 #include <ai-glib.h>
+#include <glib/gstdio.h>
 #include <string.h>
 
 /**
@@ -1131,6 +1132,148 @@ test_header_all_null_is_null(void)
 /* main                                                                      */
 /* ========================================================================= */
 
+/* ================================================================== */
+/* Turn watchdog                                                       */
+/* ================================================================== */
+
+/**
+ * test_session_watchdog_defaults:
+ *
+ * The watchdog must be ON by default (a 0 default would re-open the
+ * wedged-turn-freezes-the-session-forever hole) and the setter must
+ * round-trip, including the explicit-0 disable.
+ */
+static void
+test_session_watchdog_defaults(void)
+{
+    g_autoptr(LcSession) session = NULL;
+
+    session = lc_session_new("test:watchdog-defaults", "sonnet",
+                             "sys", "/tmp");
+
+    g_assert_cmpuint(lc_session_get_watchdog_timeout(session), ==, 1200);
+
+    lc_session_set_watchdog_timeout(session, 5);
+    g_assert_cmpuint(lc_session_get_watchdog_timeout(session), ==, 5);
+
+    lc_session_set_watchdog_timeout(session, 0);
+    g_assert_cmpuint(lc_session_get_watchdog_timeout(session), ==, 0);
+}
+
+typedef struct
+{
+    gboolean           done;
+    GError            *error;
+    LcOutboundMessage *out;
+} WatchdogTurnResult;
+
+static void
+on_watchdog_turn_finish(
+    GObject      *source,
+    GAsyncResult *result,
+    gpointer      data
+){
+    WatchdogTurnResult *r = data;
+
+    r->out  = lc_session_process_message_finish(LC_SESSION(source),
+                                                result, &r->error);
+    r->done = TRUE;
+}
+
+/*
+ * Pump the default main context until *done or @limit_us elapses.
+ */
+static void
+pump_until_done(gboolean *done, gint64 limit_us)
+{
+    gint64 start = g_get_monotonic_time();
+
+    while (!*done && g_get_monotonic_time() - start < limit_us)
+        g_main_context_iteration(NULL, TRUE);
+}
+
+/**
+ * test_session_watchdog_cancels_stuck_turn:
+ *
+ * End-to-end regression for the production wedge: CLAUDE_CODE_PATH is
+ * pointed at a fake claude that sleeps forever, exactly like the CLI
+ * hung on a dead connection.  With a 1 s watchdog the turn MUST come
+ * back as an error instead of never returning — and the session must
+ * process a following message, proving the single-flight `processing`
+ * flag was released and the queue drained.  Before the watchdog (and
+ * the bounded subprocess waits underneath it), this test would hang
+ * until the harness killed it.
+ */
+static void
+test_session_watchdog_cancels_stuck_turn(void)
+{
+    g_autoptr(LcSession) session = NULL;
+    g_autofree gchar *script_path = NULL;
+    LcInboundMessage *msg;
+    WatchdogTurnResult first  = { FALSE, NULL, NULL };
+    WatchdogTurnResult second = { FALSE, NULL, NULL };
+    GLogLevelFlags old_fatal;
+    gint64 start;
+
+    /* A "claude" that wedges forever. */
+    script_path = g_build_filename(g_get_tmp_dir(),
+                                   "lc-test-fake-claude.sh", NULL);
+    g_assert_true(g_file_set_contents(script_path,
+                                      "#!/bin/sh\nsleep 100\n", -1,
+                                      NULL));
+    g_assert_cmpint(g_chmod(script_path, 0755), ==, 0);
+    g_setenv("CLAUDE_CODE_PATH", script_path, TRUE);
+
+    session = lc_session_new("test:watchdog-stuck", "sonnet",
+                             "sys", "/tmp");
+    lc_session_set_watchdog_timeout(session, 1);
+
+    /*
+     * Both turns legitimately warn (the watchdog firing, the worker
+     * reporting the cancelled AI call), and GTest makes warnings
+     * fatal by default.  Relax the fatal mask for the duration of
+     * this test; the assertions below verify the behaviour directly.
+     */
+    old_fatal = g_log_set_always_fatal(G_LOG_FATAL_MASK);
+
+    start = g_get_monotonic_time();
+
+    msg = lc_inbound_message_new("test", "@user:test", NULL,
+                                 "!room:test", NULL, "hello", 0);
+    lc_session_process_message_async(session, msg, NULL,
+                                     on_watchdog_turn_finish, &first);
+    lc_inbound_message_free(msg);
+
+    pump_until_done(&first.done, 30 * G_USEC_PER_SEC);
+
+    g_assert_true(first.done);
+    g_assert_null(first.out);
+    g_assert_nonnull(first.error);
+    /* Recovered in seconds, not after the child's 100 s sleep. */
+    g_assert_cmpint(g_get_monotonic_time() - start, <,
+                    20 * G_USEC_PER_SEC);
+    g_clear_error(&first.error);
+
+    /* The session must be alive again: a second turn completes too. */
+    msg = lc_inbound_message_new("test", "@user:test", NULL,
+                                 "!room:test", NULL, "again", 0);
+    lc_session_process_message_async(session, msg, NULL,
+                                     on_watchdog_turn_finish, &second);
+    lc_inbound_message_free(msg);
+
+    pump_until_done(&second.done, 30 * G_USEC_PER_SEC);
+
+    g_assert_true(second.done);
+    g_assert_null(second.out);
+    g_assert_nonnull(second.error);
+    g_clear_error(&second.error);
+
+    g_log_set_always_fatal(old_fatal);
+
+    g_unsetenv("CLAUDE_CODE_PATH");
+    g_unlink(script_path);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -1258,6 +1401,11 @@ main(int argc, char *argv[])
                     test_header_matrix_null_channel_id_is_empty);
     g_test_add_func("/session/header/all-null-is-null",
                     test_header_all_null_is_null);
+
+    g_test_add_func("/session/watchdog/defaults",
+                    test_session_watchdog_defaults);
+    g_test_add_func("/session/watchdog/cancels-stuck-turn",
+                    test_session_watchdog_cancels_stuck_turn);
 
     return g_test_run();
 }

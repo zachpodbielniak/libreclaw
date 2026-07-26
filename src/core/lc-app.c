@@ -1533,6 +1533,7 @@ apply_provider_to_session(
             gint resend_ms;
             gint max_attempts;
             gint backoff_tri;
+            gint cmd_timeout_ms;
 
             ai_claude_tmux_client_set_debug_preserve_tmux(
                 tc, lc_config_get_ai_debug_preserve_tmux(self->config));
@@ -1566,7 +1567,36 @@ apply_provider_to_session(
             if (backoff_tri >= 0)
                 ai_claude_tmux_client_set_prompt_send_exponential_backoff(
                     tc, backoff_tri != 0);
+
+            /*
+             * ai.tmux.command_timeout_ms: deadline on each tmux
+             * plumbing command (0 disables).  Absent key keeps the
+             * ai-glib default (30 s).
+             */
+            cmd_timeout_ms = lc_config_get_ai_tmux_command_timeout_ms(
+                self->config);
+            if (cmd_timeout_ms >= 0)
+                ai_claude_tmux_client_set_command_timeout_ms(
+                    tc, cmd_timeout_ms);
         }
+    }
+
+    /*
+     * ai.process_timeout_ms: wall-clock cap on one synchronous CLI
+     * subprocess run (0 disables).  Applies to every CLI client type;
+     * the tmux client simply never consults it (its own chat path is
+     * bounded by the knobs above).  Absent key keeps the ai-glib
+     * default (30 min).
+     */
+    {
+        AiCliClient *client = lc_session_get_ai_client(session);
+        gint         process_timeout_ms;
+
+        process_timeout_ms = lc_config_get_ai_process_timeout_ms(
+            self->config);
+        if (client != NULL && process_timeout_ms >= 0)
+            ai_cli_client_set_process_timeout_ms(client,
+                                                 process_timeout_ms);
     }
 }
 
@@ -1623,6 +1653,20 @@ apply_config_reload(LcApp *self)
                                            timeout_minutes);
     g_warning("  Reloaded: session limits (max=%d, timeout=%dmin)",
               max_sessions, timeout_minutes);
+
+    /* ---- Turn watchdog (new sessions only) ---- */
+    {
+        gint watchdog_s;
+
+        watchdog_s = lc_config_get_session_watchdog_timeout_seconds(
+            self->config);
+        if (watchdog_s >= 0) {
+            lc_session_manager_set_watchdog_timeout(
+                self->session_manager, (guint)watchdog_s);
+            g_warning("  Reloaded: turn watchdog (%d s%s)", watchdog_s,
+                      watchdog_s == 0 ? ", disabled" : "");
+        }
+    }
 
     /* ---- Cron jobs ---- */
     if (self->cron_scheduler != NULL) {
@@ -1959,6 +2003,25 @@ lc_app_run(LcApp *self)
                                                models);
             g_info("Model fallback chain: %u model(s)",
                    g_strv_length(models));
+        }
+    }
+
+    /*
+     * session.watchdog_timeout_seconds: cancel any AI turn still
+     * in flight after this budget so a wedged worker can never
+     * freeze a session forever.  Only pushed when explicitly
+     * configured; the LcSession default (1200 s) applies otherwise.
+     */
+    {
+        gint watchdog_s;
+
+        watchdog_s = lc_config_get_session_watchdog_timeout_seconds(
+            self->config);
+        if (watchdog_s >= 0) {
+            lc_session_manager_set_watchdog_timeout(
+                self->session_manager, (guint)watchdog_s);
+            g_info("Session turn watchdog: %d s%s", watchdog_s,
+                   watchdog_s == 0 ? " (disabled)" : "");
         }
     }
 
@@ -2316,6 +2379,22 @@ lc_app_run(LcApp *self)
 
         matrix = lc_matrix_channel_new(homeserver, user_id,
                                        access_token, require_mention);
+
+        /*
+         * channels.matrix.http_timeout_seconds: io-inactivity bound
+         * on every Matrix HTTP request, so a network flip during one
+         * of the receive path's synchronous sends cannot freeze the
+         * main loop.  Absent key keeps the channel default (60 s).
+         */
+        {
+            gint http_timeout_s;
+
+            http_timeout_s = lc_config_get_matrix_http_timeout_seconds(
+                self->config);
+            if (http_timeout_s >= 0)
+                lc_matrix_channel_set_http_timeout(
+                    matrix, (guint)http_timeout_s);
+        }
 
         /*
          * Install the global attachments configuration (if any) so

@@ -76,6 +76,8 @@ struct _LcSessionManager
     gchar       *persist_dir;
     LcHooks     *hooks;
     GStrv        model_chain;      /* fallback model chain (deep copy) */
+    gint         watchdog_timeout_s; /* pushed to new sessions; -1 = keep
+                                      * the LcSession default */
     LcDatabase     *database;         /* optional SQLite backend */
     guint           reap_timer_id;
 };
@@ -159,6 +161,7 @@ lc_session_manager_init(LcSessionManager *self)
     self->max_sessions   = 0;
     self->timeout_minutes = 0;
     self->reap_timer_id  = 0;
+    self->watchdog_timeout_s = -1;
 }
 
 /* ========================================================================= */
@@ -268,6 +271,11 @@ lc_session_manager_get_or_create(
     /* Pass model fallback chain to the session */
     if (self->model_chain != NULL)
         lc_session_set_model_chain(session, self->model_chain);
+
+    /* Pass the turn-watchdog budget to the session */
+    if (self->watchdog_timeout_s >= 0)
+        lc_session_set_watchdog_timeout(session,
+                                        (guint)self->watchdog_timeout_s);
 
     g_hash_table_insert(self->sessions,
                         g_strdup(session_key),
@@ -474,6 +482,27 @@ lc_session_manager_set_model_chain(
 
     g_strfreev(self->model_chain);
     self->model_chain = (models != NULL) ? g_strdupv(models) : NULL;
+}
+
+/**
+ * lc_session_manager_set_watchdog_timeout:
+ * @self: an #LcSessionManager
+ * @timeout_seconds: turn-watchdog budget in seconds (0 disables)
+ *
+ * Sets the turn-watchdog budget pushed to every session this manager
+ * creates from now on (see lc_session_set_watchdog_timeout()).
+ * Existing sessions are not retroactively updated.
+ *
+ * Since: 0.23.3
+ */
+void
+lc_session_manager_set_watchdog_timeout(
+    LcSessionManager *self,
+    guint             timeout_seconds
+){
+    g_return_if_fail(LC_IS_SESSION_MANAGER(self));
+
+    self->watchdog_timeout_s = (gint)timeout_seconds;
 }
 
 /**

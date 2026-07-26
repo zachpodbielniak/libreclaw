@@ -829,6 +829,92 @@ lc_config_get_ai_tmux_prompt_send_exponential_backoff(LcConfig *self)
     return -1;
 }
 
+/* Defined further down, in the channel-accessor section. */
+static YamlMapping *get_channel_mapping(LcConfig    *self,
+                                        const gchar *channel_id);
+
+/*
+ * Parse a non-negative integer knob from @mapping.  Returns -1 when
+ * the key is absent or unparseable — callers keep their built-in
+ * default.  Unlike read_ai_tmux_int(), an explicit 0 is VALID: for
+ * the timeout knobs below it means "disable the bound".
+ */
+static gint
+read_nonneg_int_member(YamlMapping *mapping, const gchar *member)
+{
+    const gchar *val;
+    gchar       *end = NULL;
+    gint64       parsed;
+
+    if (mapping == NULL)
+        return -1;
+
+    val = yaml_mapping_get_string_member(mapping, member);
+    if (val == NULL || val[0] == '\0')
+        return -1;
+
+    parsed = g_ascii_strtoll(val, &end, 10);
+    if (end == val || parsed < 0 || parsed > G_MAXINT)
+        return -1;
+
+    return (gint)parsed;
+}
+
+gint
+lc_config_get_ai_tmux_command_timeout_ms(LcConfig *self)
+{
+    YamlMapping *ai;
+    YamlMapping *tmux;
+
+    g_return_val_if_fail(LC_IS_CONFIG(self), -1);
+    if (self->root == NULL)
+        return -1;
+
+    ai = yaml_mapping_get_mapping_member(self->root, "ai");
+    if (ai == NULL)
+        return -1;
+
+    tmux = yaml_mapping_get_mapping_member(ai, "tmux");
+    return read_nonneg_int_member(tmux, "command_timeout_ms");
+}
+
+gint
+lc_config_get_ai_process_timeout_ms(LcConfig *self)
+{
+    YamlMapping *ai;
+
+    g_return_val_if_fail(LC_IS_CONFIG(self), -1);
+    if (self->root == NULL)
+        return -1;
+
+    ai = yaml_mapping_get_mapping_member(self->root, "ai");
+    return read_nonneg_int_member(ai, "process_timeout_ms");
+}
+
+gint
+lc_config_get_session_watchdog_timeout_seconds(LcConfig *self)
+{
+    YamlMapping *session;
+
+    g_return_val_if_fail(LC_IS_CONFIG(self), -1);
+    if (self->root == NULL)
+        return -1;
+
+    session = yaml_mapping_get_mapping_member(self->root, "session");
+    return read_nonneg_int_member(session, "watchdog_timeout_seconds");
+}
+
+gint
+lc_config_get_matrix_http_timeout_seconds(LcConfig *self)
+{
+    g_return_val_if_fail(LC_IS_CONFIG(self), -1);
+    if (self->root == NULL)
+        return -1;
+
+    return read_nonneg_int_member(get_channel_mapping(self, "matrix"),
+                                  "http_timeout_seconds");
+}
+
 static gint
 read_ai_subagent_int(LcConfig *self, const gchar *member)
 {

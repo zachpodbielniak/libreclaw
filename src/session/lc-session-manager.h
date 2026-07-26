@@ -330,6 +330,22 @@ lc_session_manager_set_model_chain(
 );
 
 /**
+ * lc_session_manager_set_watchdog_timeout:
+ * @self: an #LcSessionManager
+ * @timeout_seconds: turn-watchdog budget in seconds (0 disables)
+ *
+ * Sets the turn-watchdog budget pushed to every session this manager
+ * creates (see lc_session_set_watchdog_timeout()).
+ *
+ * Since: 0.23.3
+ */
+void
+lc_session_manager_set_watchdog_timeout(
+    LcSessionManager *self,
+    guint             timeout_seconds
+);
+
+/**
  * lc_session_manager_set_database:
  * @self: an #LcSessionManager
  * @db: (nullable): an #LcDatabase for persistence, or %NULL to

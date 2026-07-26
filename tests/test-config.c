@@ -3022,6 +3022,93 @@ static const gchar *TEST_CONFIG_AI_TMUX_INVALID =
     "    prompt_resend_interval_ms: not-a-number\n"
     "    max_prompt_send_attempts: -3\n";
 
+static const gchar *TEST_CONFIG_TIMEOUT_KNOBS_SET =
+    "agent:\n"
+    "  name: timeout-knob-agent\n"
+    "ai:\n"
+    "  model: opus\n"
+    "  process_timeout_ms: 900000\n"
+    "  tmux:\n"
+    "    command_timeout_ms: 10000\n"
+    "session:\n"
+    "  watchdog_timeout_seconds: 600\n"
+    "channels:\n"
+    "  matrix:\n"
+    "    enabled: true\n"
+    "    http_timeout_seconds: 90\n";
+
+static const gchar *TEST_CONFIG_TIMEOUT_KNOBS_ZERO =
+    "agent:\n"
+    "  name: timeout-knob-agent\n"
+    "ai:\n"
+    "  process_timeout_ms: 0\n"
+    "  tmux:\n"
+    "    command_timeout_ms: 0\n"
+    "session:\n"
+    "  watchdog_timeout_seconds: 0\n"
+    "channels:\n"
+    "  matrix:\n"
+    "    http_timeout_seconds: 0\n";
+
+static const gchar *TEST_CONFIG_TIMEOUT_KNOBS_ABSENT =
+    "agent:\n"
+    "  name: timeout-knob-agent\n"
+    "ai:\n"
+    "  model: opus\n";
+
+static void
+test_config_timeout_knobs_set(void)
+{
+    g_autoptr(LcConfig) cfg = load_yaml_string(TEST_CONFIG_TIMEOUT_KNOBS_SET);
+
+    g_assert_nonnull(cfg);
+    g_assert_cmpint(lc_config_get_ai_tmux_command_timeout_ms(cfg),
+                    ==, 10000);
+    g_assert_cmpint(lc_config_get_ai_process_timeout_ms(cfg),
+                    ==, 900000);
+    g_assert_cmpint(lc_config_get_session_watchdog_timeout_seconds(cfg),
+                    ==, 600);
+    g_assert_cmpint(lc_config_get_matrix_http_timeout_seconds(cfg),
+                    ==, 90);
+}
+
+static void
+test_config_timeout_knobs_zero(void)
+{
+    /*
+     * Unlike the submit-retry knobs, an explicit 0 is a VALID value
+     * here — it means "disable this bound" — so it must NOT collapse
+     * into the -1 absent sentinel.
+     */
+    g_autoptr(LcConfig) cfg = load_yaml_string(TEST_CONFIG_TIMEOUT_KNOBS_ZERO);
+
+    g_assert_nonnull(cfg);
+    g_assert_cmpint(lc_config_get_ai_tmux_command_timeout_ms(cfg), ==, 0);
+    g_assert_cmpint(lc_config_get_ai_process_timeout_ms(cfg), ==, 0);
+    g_assert_cmpint(lc_config_get_session_watchdog_timeout_seconds(cfg),
+                    ==, 0);
+    g_assert_cmpint(lc_config_get_matrix_http_timeout_seconds(cfg), ==, 0);
+}
+
+static void
+test_config_timeout_knobs_absent(void)
+{
+    /*
+     * Absent keys return -1 so the callers keep the built-in
+     * defaults (30 s / 30 min / 1200 s / 60 s) instead of clobbering
+     * them with 0 — which would silently disable every bound.
+     */
+    g_autoptr(LcConfig) cfg =
+        load_yaml_string(TEST_CONFIG_TIMEOUT_KNOBS_ABSENT);
+
+    g_assert_nonnull(cfg);
+    g_assert_cmpint(lc_config_get_ai_tmux_command_timeout_ms(cfg), ==, -1);
+    g_assert_cmpint(lc_config_get_ai_process_timeout_ms(cfg), ==, -1);
+    g_assert_cmpint(lc_config_get_session_watchdog_timeout_seconds(cfg),
+                    ==, -1);
+    g_assert_cmpint(lc_config_get_matrix_http_timeout_seconds(cfg), ==, -1);
+}
+
 static void
 test_config_ai_tmux_set(void)
 {
@@ -3265,6 +3352,13 @@ main(int argc, char *argv[])
                     test_config_ai_tmux_backoff_true);
     g_test_add_func("/config/ai-tmux/backoff-invalid",
                     test_config_ai_tmux_backoff_invalid);
+
+    g_test_add_func("/config/timeout-knobs/set",
+                    test_config_timeout_knobs_set);
+    g_test_add_func("/config/timeout-knobs/zero",
+                    test_config_timeout_knobs_zero);
+    g_test_add_func("/config/timeout-knobs/absent",
+                    test_config_timeout_knobs_absent);
 
     return g_test_run();
 }

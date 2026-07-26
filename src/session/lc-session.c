@@ -77,6 +77,20 @@ struct _LcSession
     AiCliClient         *ai_client;
     GQueue              *message_queue;
     gboolean             processing;      /* TRUE while an AI call is in-flight */
+
+    /*
+     * Turn watchdog.  `processing` is cleared in exactly one place —
+     * on_internal_process_finish() — so a worker thread that never
+     * returns (a wedged subprocess, a hung hook) would freeze this
+     * session forever: every later message silently queues and only
+     * a full restart recovers.  That happened in production: one hung
+     * tmux spawn cost a 7-hour outage.  The watchdog cancels the
+     * turn's GCancellable after watchdog_timeout_s so the worker
+     * unwinds through its normal error path and the queue drains.
+     */
+    guint                watchdog_timeout_s; /* 0 disables (default 1200) */
+    GSource             *watchdog_source;    /* armed while a turn runs */
+    GCancellable        *turn_cancellable;   /* cancellable of the turn */
     LcHooks             *hooks;           /* lifecycle hooks */
     gint                 compaction_prev;  /* stashed by signal handler, -1 = none */
     gint                 compaction_curr;  /* stashed by signal handler */
@@ -217,6 +231,12 @@ lc_session_finalize(GObject *object)
     lc_route_decision_free(self->last_route);
     g_free(self->last_ai_model);
 
+    if (self->watchdog_source != NULL) {
+        g_source_destroy(self->watchdog_source);
+        g_clear_pointer(&self->watchdog_source, g_source_unref);
+    }
+    g_clear_object(&self->turn_cancellable);
+
     G_OBJECT_CLASS(lc_session_parent_class)->finalize(object);
 }
 
@@ -278,6 +298,9 @@ lc_session_init(LcSession *self)
     self->compaction_prev       = -1;
     self->compaction_curr       = 0;
     self->compaction_handler_id = 0;
+    self->watchdog_timeout_s    = 1200;   /* 20 min */
+    self->watchdog_source       = NULL;
+    self->turn_cancellable      = NULL;
 }
 
 /* ========================================================================= */
@@ -1468,6 +1491,57 @@ process_message_thread_func(
                           (GDestroyNotify)lc_outbound_message_free);
 }
 
+/*
+ * clear_turn_watchdog:
+ * @self: an #LcSession
+ *
+ * Disarms the turn watchdog and drops the per-turn cancellable ref.
+ * Safe to call when nothing is armed.
+ */
+static void
+clear_turn_watchdog(LcSession *self)
+{
+    if (self->watchdog_source != NULL) {
+        g_source_destroy(self->watchdog_source);
+        g_clear_pointer(&self->watchdog_source, g_source_unref);
+    }
+    g_clear_object(&self->turn_cancellable);
+}
+
+/*
+ * on_turn_watchdog_expired:
+ * @user_data: the #LcSession
+ *
+ * The in-flight turn has been running for the full watchdog budget —
+ * far beyond any legitimate AI turn.  Cancel its GCancellable: every
+ * blocking layer below (the tmux plumbing commands, the CLI
+ * subprocess wait, the sentinel polls) honours it, kills its child
+ * process, and unwinds through the normal error path, which clears
+ * `processing` and drains the queued backlog.  We deliberately do
+ * NOT touch `processing` here: the worker thread is still alive and
+ * the single-flight invariant must hold until it returns.
+ *
+ * Runs on the same main context that completes the turn's GTask, so
+ * it cannot race on_internal_process_finish().
+ */
+static gboolean
+on_turn_watchdog_expired(gpointer user_data)
+{
+    LcSession *self = LC_SESSION(user_data);
+
+    g_warning("Session '%s': turn watchdog expired after %u s — "
+              "cancelling the in-flight AI turn (queue depth: %u)",
+              self->session_key,
+              self->watchdog_timeout_s,
+              g_queue_get_length(self->message_queue));
+
+    if (self->turn_cancellable != NULL)
+        g_cancellable_cancel(self->turn_cancellable);
+
+    /* One-shot: on_internal_process_finish does the cleanup. */
+    return G_SOURCE_REMOVE;
+}
+
 /**
  * on_internal_process_finish:
  * @source: the #LcSession
@@ -1486,6 +1560,9 @@ on_internal_process_finish(
 ){
     LcSession     *self = LC_SESSION(source);
     QueuedMessage *qm   = (QueuedMessage *)user_data;
+
+    /* The turn is over — disarm its watchdog before anything else */
+    clear_turn_watchdog(self);
 
     /* Mark processing as done so drain_next_message can fire */
     self->processing = FALSE;
@@ -1528,7 +1605,33 @@ drain_next_message(LcSession *self)
            self->session_key,
            g_queue_get_length(self->message_queue));
 
-    task = g_task_new(self, qm->cancellable,
+    /*
+     * Every turn gets a cancellable, even when the caller passed
+     * none: it is the watchdog's only lever over a stuck worker.
+     * GTask hands it to the thread func, which threads it all the
+     * way into the AI client's subprocess waits.
+     */
+    self->turn_cancellable = qm->cancellable != NULL
+        ? g_object_ref(qm->cancellable)
+        : g_cancellable_new();
+
+    /*
+     * Arm the watchdog on the same context that will complete the
+     * GTask (the thread-default context captured by g_task_new), so
+     * expiry and completion can never race.  Under embedded cmacs
+     * that context is not the process default, hence a GSource
+     * rather than g_timeout_add_seconds().
+     */
+    if (self->watchdog_timeout_s > 0) {
+        self->watchdog_source =
+            g_timeout_source_new_seconds(self->watchdog_timeout_s);
+        g_source_set_callback(self->watchdog_source,
+                              on_turn_watchdog_expired, self, NULL);
+        g_source_attach(self->watchdog_source,
+                        g_main_context_get_thread_default());
+    }
+
+    task = g_task_new(self, self->turn_cancellable,
                       on_internal_process_finish, qm);
 
     g_task_set_task_data(task,
@@ -1947,6 +2050,25 @@ lc_session_get_max_queue_depth(LcSession *self)
     g_return_val_if_fail(LC_IS_SESSION(self), 0);
 
     return self->max_queue_depth;
+}
+
+/* ---- Turn watchdog ---- */
+
+void
+lc_session_set_watchdog_timeout(LcSession *self,
+                                guint      timeout_seconds)
+{
+    g_return_if_fail(LC_IS_SESSION(self));
+
+    self->watchdog_timeout_s = timeout_seconds;
+}
+
+guint
+lc_session_get_watchdog_timeout(LcSession *self)
+{
+    g_return_val_if_fail(LC_IS_SESSION(self), 0);
+
+    return self->watchdog_timeout_s;
 }
 
 /* ---- Smart routing ---- */
