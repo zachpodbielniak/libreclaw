@@ -93,7 +93,7 @@ Session 'matrix:!room:@user': turn watchdog expired after 1200 s — cancelling 
 Session 'matrix:!room:@user': AI call failed: Subprocess communication cancelled (killed)
 #+end_example
 
-The first line is the watchdog; the second is the worker unwinding. The sender receives an error reply, and any queued messages are then processed normally. A firing watchdog usually points at a wedged tmux server, a dead network path under the =claude= child, or a hook script that never exits --- =ai.debug.debug_preserve_tmux= plus =tmux attach= is the way to autopsy the tmux case.
+The first line is the watchdog; the second is the worker unwinding. The sender receives an error reply, and any queued messages are then processed normally. A firing watchdog usually points at a wedged tmux server, a dead network path under the =claude= child, or a hook script that never exits --- =ai.debug.debug_preserve_tmux= plus =tmux -L libreclaw attach= is the way to autopsy the tmux case (LibreClaw's sessions live on their own socket --- see =ai.tmux.socket= --- so a plain =tmux attach= will not find them).
 
 ** Following Logs with journald
 If running under systemd, stream logs in real time:

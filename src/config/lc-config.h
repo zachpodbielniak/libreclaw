@@ -217,6 +217,38 @@ gboolean
 lc_config_get_ai_debug_preserve_tmux(LcConfig *self);
 
 /**
+ * LC_DEFAULT_AI_TMUX_SOCKET:
+ *
+ * Default value for "ai.tmux.socket": the tmux server socket LibreClaw's
+ * claude-tmux sessions live on (`tmux -L libreclaw`).
+ *
+ * Never tmux's "default" socket.  A bare `tmux` uses "default", and a tmux
+ * server is all-or-nothing — anything that kills it kills every session on
+ * it.  Sharing that server means a LibreClaw session teardown can destroy
+ * the user's own hand-started sessions, which is exactly what happened
+ * before this was pinned.
+ *
+ * Since: 0.23.7
+ */
+#define LC_DEFAULT_AI_TMUX_SOCKET "libreclaw"
+
+/**
+ * lc_config_get_ai_tmux_socket:
+ * @self: an #LcConfig
+ *
+ * Returns "ai.tmux.socket" — the tmux server socket the claude-tmux
+ * client runs sessions on.  Attach to a live session with
+ * `tmux -L <socket> attach -t claudetmux-<uuid>`.
+ *
+ * Returns: (transfer full): the configured socket, or
+ *   %LC_DEFAULT_AI_TMUX_SOCKET if absent or empty.  Never %NULL.
+ *
+ * Since: 0.23.7
+ */
+gchar *
+lc_config_get_ai_tmux_socket(LcConfig *self);
+
+/**
  * lc_config_get_ai_tmux_prompt_resend_interval_ms:
  * @self: an #LcConfig
  *

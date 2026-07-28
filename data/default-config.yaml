@@ -244,6 +244,23 @@ ai:
   #   turns with its own startup/turn timeouts.  Default 1800000
   #   (30 minutes).
   #
+  # tmux.socket: the tmux server socket LibreClaw runs its
+  #   claude-code-tmux sessions on (tmux -L <name>).  Default
+  #   "libreclaw".
+  #
+  #   Do NOT set this to "default".  A bare `tmux` talks to the
+  #   "default" socket, and a tmux server is all-or-nothing: whatever
+  #   kills the server kills every session on it.  Sharing that server
+  #   means a LibreClaw session teardown can destroy tmux sessions you
+  #   started by hand — which is exactly what used to happen.  On its
+  #   own socket LibreClaw cannot see or kill your sessions, and you
+  #   cannot accidentally kill its.
+  #
+  #   Inspect or attach with the same -L:
+  #
+  #       tmux -L libreclaw list-sessions
+  #       tmux -L libreclaw attach -t claudetmux-<session-uuid>
+  #
   # tmux.command_timeout_ms: deadline for each tmux plumbing command
   #   the claude-code-tmux client runs (new-session, send-keys,
   #   load-buffer, paste-buffer, kill-session, ...).  These finish in
@@ -253,6 +270,7 @@ ai:
   #
   # process_timeout_ms: 1800000
   # tmux:
+  #   socket: "libreclaw"
   #   command_timeout_ms: 30000
   #
   # ── Debug knobs (claude-code-tmux only) ──────────────────
@@ -262,7 +280,7 @@ ai:
   #   sentinel files, settings JSON) in place after each turn
   #   completes. Attach to the live session with:
   #
-  #       tmux attach -t claudetmux-<session-uuid>
+  #       tmux -L libreclaw attach -t claudetmux-<session-uuid>
   #
   #   ...to watch the TUI replay or inspect why a turn behaved
   #   unexpectedly. Implies keep-artifacts behaviour. Default false.

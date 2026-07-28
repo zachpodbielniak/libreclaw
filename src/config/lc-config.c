@@ -707,7 +707,9 @@ lc_config_get_ai_base_url(LcConfig *self)
  * Reads ai.debug.debug_preserve_tmux from config.yaml.  When %TRUE,
  * the claude-tmux client leaves its tmux session and per-turn
  * artifacts in place after each turn for post-mortem inspection
- * (attach with `tmux attach -t claudetmux-<session-uuid>`).
+ * (attach with `tmux -L <ai.tmux.socket> attach -t
+ * claudetmux-<session-uuid>` — the -L is required, our sessions are not
+ * on the user's default tmux socket).
  *
  * Returns: the configured value, or %FALSE if absent.
  */
@@ -774,6 +776,48 @@ read_ai_tmux_int(LcConfig *self, const gchar *member)
         return -1;
 
     return (gint)parsed;
+}
+
+/**
+ * lc_config_get_ai_tmux_socket:
+ * @self: an #LcConfig
+ *
+ * Reads ai.tmux.socket from config.yaml — the tmux server socket the
+ * claude-tmux client runs its sessions on (`tmux -L <name>`).
+ *
+ * Defaults to %LC_DEFAULT_AI_TMUX_SOCKET when the key is absent or empty.
+ * There is deliberately no way to select tmux's shared "default" socket
+ * through this knob's fallback path: sharing a server with the user's own
+ * tmux is what let a LibreClaw session teardown reap their sessions.  A
+ * user who really wants that can still spell it out explicitly.
+ *
+ * Returns: (transfer full): the socket name; never %NULL or empty
+ */
+gchar *
+lc_config_get_ai_tmux_socket(LcConfig *self)
+{
+    YamlMapping *ai;
+    YamlMapping *tmux;
+    const gchar *val;
+
+    g_return_val_if_fail(LC_IS_CONFIG(self), g_strdup(LC_DEFAULT_AI_TMUX_SOCKET));
+
+    if (self->root == NULL)
+        return g_strdup(LC_DEFAULT_AI_TMUX_SOCKET);
+
+    ai = yaml_mapping_get_mapping_member(self->root, "ai");
+    if (ai == NULL)
+        return g_strdup(LC_DEFAULT_AI_TMUX_SOCKET);
+
+    tmux = yaml_mapping_get_mapping_member(ai, "tmux");
+    if (tmux == NULL)
+        return g_strdup(LC_DEFAULT_AI_TMUX_SOCKET);
+
+    val = yaml_mapping_get_string_member(tmux, "socket");
+    if (val == NULL || val[0] == '\0')
+        return g_strdup(LC_DEFAULT_AI_TMUX_SOCKET);
+
+    return g_strdup(val);
 }
 
 gint

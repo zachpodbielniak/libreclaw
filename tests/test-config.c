@@ -2993,6 +2993,20 @@ static const gchar *TEST_CONFIG_AI_TMUX_SET =
     "    max_prompt_send_attempts: 8\n"
     "    prompt_send_exponential_backoff: false\n";
 
+static const gchar *TEST_CONFIG_AI_TMUX_SOCKET_SET =
+    "agent:\n"
+    "  name: tmux-knob-agent\n"
+    "ai:\n"
+    "  tmux:\n"
+    "    socket: my-own-socket\n";
+
+static const gchar *TEST_CONFIG_AI_TMUX_SOCKET_EMPTY =
+    "agent:\n"
+    "  name: tmux-knob-agent\n"
+    "ai:\n"
+    "  tmux:\n"
+    "    socket: \"\"\n";
+
 static const gchar *TEST_CONFIG_AI_TMUX_BACKOFF_TRUE =
     "agent:\n"
     "  name: tmux-knob-agent\n"
@@ -3122,6 +3136,44 @@ test_config_ai_tmux_set(void)
     g_assert_cmpint(
         lc_config_get_ai_tmux_prompt_send_exponential_backoff(cfg),
         ==, 0);
+}
+
+/*
+ * ai.tmux.socket controls which tmux server LibreClaw's sessions live on.
+ * The invariant that matters is that every path yields a real, non-empty
+ * socket name: an empty one would drop us back onto tmux's shared
+ * "default" socket, where a LibreClaw session teardown can take the
+ * user's own hand-started tmux sessions with it.
+ */
+static void
+test_config_ai_tmux_socket(void)
+{
+    g_autoptr(LcConfig) set = load_yaml_string(TEST_CONFIG_AI_TMUX_SOCKET_SET);
+    g_autoptr(LcConfig) absent =
+        load_yaml_string(TEST_CONFIG_AI_TMUX_ABSENT);
+    g_autoptr(LcConfig) empty =
+        load_yaml_string(TEST_CONFIG_AI_TMUX_SOCKET_EMPTY);
+    g_autofree gchar *set_val = NULL;
+    g_autofree gchar *absent_val = NULL;
+    g_autofree gchar *empty_val = NULL;
+
+    g_assert_nonnull(set);
+    g_assert_nonnull(absent);
+    g_assert_nonnull(empty);
+
+    /* Explicit value wins. */
+    set_val = lc_config_get_ai_tmux_socket(set);
+    g_assert_cmpstr(set_val, ==, "my-own-socket");
+
+    /* Absent key falls back to the branded default, never to "default". */
+    absent_val = lc_config_get_ai_tmux_socket(absent);
+    g_assert_cmpstr(absent_val, ==, LC_DEFAULT_AI_TMUX_SOCKET);
+    g_assert_cmpstr(absent_val, !=, "default");
+
+    /* An empty string must NOT disable the socket — same fallback. */
+    empty_val = lc_config_get_ai_tmux_socket(empty);
+    g_assert_cmpstr(empty_val, ==, LC_DEFAULT_AI_TMUX_SOCKET);
+    g_assert_cmpstr(empty_val, !=, "");
 }
 
 static void
@@ -3344,6 +3396,8 @@ main(int argc, char *argv[])
 
     g_test_add_func("/config/ai-tmux/set",
                     test_config_ai_tmux_set);
+    g_test_add_func("/config/ai-tmux/socket",
+                    test_config_ai_tmux_socket);
     g_test_add_func("/config/ai-tmux/absent",
                     test_config_ai_tmux_absent);
     g_test_add_func("/config/ai-tmux/invalid",

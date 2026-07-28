@@ -356,7 +356,7 @@ Provider-specific debug knobs. Most users should leave this section out entirely
 
 | Key                   | Type | Required | Default | Description                                                                                                                                                                                                                                                                                                              |
 |-----------------------+------+----------+---------+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| =debug_preserve_tmux= | bool | no       | =false= | When =true=, the =claude-code-tmux= provider leaves its tmux session and per-turn artifacts in place after each turn. Attach with =tmux attach -t claudetmux-<session-uuid>=. Only applies to =claude-code-tmux=; ignored for other providers. Off in production --- artifacts and orphan sessions accumulate otherwise. |
+| =debug_preserve_tmux= | bool | no       | =false= | When =true=, the =claude-code-tmux= provider leaves its tmux session and per-turn artifacts in place after each turn. Attach with =tmux -L libreclaw attach -t claudetmux-<session-uuid>= (the =-L= is required --- without it you are talking to your own default tmux server, where the session does not exist). Only applies to =claude-code-tmux=; ignored for other providers. Off in production --- artifacts and orphan sessions accumulate otherwise. |
 
 #+begin_src yaml
 ai:
@@ -370,12 +370,14 @@ Bounds on the AI subprocess machinery, added after a single wedged =tmux= spawn 
 | Key                       | Type    | Required | Default          | Description                                                                                                                                                                                                                                                                                             |
 |---------------------------+---------+----------+------------------+---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | =process_timeout_ms=      | integer | no       | =1800000= (30 m) | Wall-clock deadline for one synchronous CLI subprocess run (=claude-code= =--print= / =opencode=). On expiry the child is killed and the turn fails with a timeout error instead of hanging forever on e.g. a dead network connection. Not used by =claude-code-tmux= (it has its own turn timeouts).      |
+| =tmux.socket=             | string  | no       | ="libreclaw"=    | (Since 0.23.7) tmux server socket the =claude-code-tmux= provider runs sessions on (=tmux -L <name>=). Inspect with =tmux -L libreclaw list-sessions=. *Do not set this to ="default"=*: that is the socket a bare =tmux= uses, and a tmux server is all-or-nothing --- anything that kills it kills every session on it, so sharing it lets a LibreClaw teardown destroy your own hand-started tmux sessions. |
 | =tmux.command_timeout_ms= | integer | no       | =30000= (30 s)   | Deadline for each tmux plumbing command the =claude-code-tmux= provider runs (=new-session=, =send-keys=, =load-buffer=, =paste-buffer=, =kill-session=, ...). These complete in milliseconds when tmux is healthy; the deadline only matters when the tmux server wedges. On expiry the command is killed. |
 
 #+begin_src yaml
 ai:
   process_timeout_ms: 1800000
   tmux:
+    socket: "libreclaw"
     command_timeout_ms: 30000
 #+end_src
 

@@ -1530,6 +1530,7 @@ apply_provider_to_session(
         if (client != NULL && AI_IS_CLAUDE_TMUX_CLIENT(client))
         {
             AiClaudeTmuxClient *tc = AI_CLAUDE_TMUX_CLIENT(client);
+            g_autofree gchar *tmux_socket = NULL;
             gint resend_ms;
             gint max_attempts;
             gint backoff_tri;
@@ -1537,6 +1538,19 @@ apply_provider_to_session(
 
             ai_claude_tmux_client_set_debug_preserve_tmux(
                 tc, lc_config_get_ai_debug_preserve_tmux(self->config));
+
+            /*
+             * ai.tmux.socket: run our sessions on our OWN tmux server.
+             * Unlike the knobs below this is pushed unconditionally —
+             * the accessor always returns a real socket name, and
+             * inheriting ai-glib's default here would just mean our
+             * sessions show up under a different name, not that they
+             * share the user's server.  What must never happen is
+             * landing on tmux's "default" socket, where killing our
+             * session can take the user's own sessions with it.
+             */
+            tmux_socket = lc_config_get_ai_tmux_socket(self->config);
+            ai_claude_tmux_client_set_socket_name(tc, tmux_socket);
 
             /*
              * ai.tmux.{prompt_resend_interval_ms,max_prompt_send_attempts,
