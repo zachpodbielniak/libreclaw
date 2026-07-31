@@ -15,8 +15,25 @@ const container = document.getElementById('center');
 let width  = container.clientWidth  || window.innerWidth  * 0.7;
 let height = container.clientHeight || window.innerHeight;
 
-/* Show a visible error if something blows up during init */
-function showFatalError(msg) {
+/*
+ * Show a visible error if something blows up during init.
+ *
+ * This writes into #center, which sits BEHIND #boot-overlay -- an
+ * opaque, full-screen, z-index:20000 element that only the boot
+ * sequence removes.  A render failure aborts module evaluation before
+ * the boot sequence ever runs, so this message was being painted
+ * underneath the overlay and the user saw an entirely black screen.
+ * Tear the overlay down first so the message is actually readable.
+ */
+function dismissBootOverlay() {
+  var overlay = document.getElementById('boot-overlay');
+  if (overlay) {
+    overlay.classList.remove('fade-out');
+    overlay.style.display = 'none';
+  }
+}
+
+function showFatalError(msg, hintText) {
   var wrapper = document.createElement('div');
   wrapper.style.cssText = 'color:#ff0044;font-family:monospace;padding:2rem;font-size:1.1rem;';
 
@@ -29,13 +46,15 @@ function showFatalError(msg) {
   wrapper.appendChild(document.createElement('br'));
 
   var hint = document.createElement('span');
-  hint.style.cssText = 'color:#00ffff;font-size:0.85rem;';
-  hint.textContent = 'Check browser console (F12) for details.';
+  hint.style.cssText = 'color:#00ffff;font-size:0.85rem;white-space:pre-wrap;';
+  hint.textContent = hintText || 'Check browser console (F12) for details.';
   wrapper.appendChild(hint);
 
   /* Clear container and insert error node without innerHTML */
   while (container.firstChild) container.removeChild(container.firstChild);
   container.appendChild(wrapper);
+
+  dismissBootOverlay();
 }
 
 const clock  = new THREE.Clock();
@@ -59,7 +78,22 @@ try {
     failIfMajorPerformanceCaveat: false
   });
 } catch(e) {
-  showFatalError('WebGL not available: ' + e.message);
+  /*
+   * WebGL being switched off is a browser setting, not a bug in the
+   * page, so say exactly that and how to change it.  "WebGL1 context
+   * creation failed" on its own sends people looking for a fault here.
+   *
+   * The rest of the dashboard needs no WebGL -- only this 3D view does.
+   */
+  showFatalError(
+    'WebGL is not available in this browser.',
+    'The 3D visualizer needs WebGL. Everything else on the dashboard\n' +
+    'works without it.\n\n' +
+    'Firefox:  open about:config and set webgl.disabled = false,\n' +
+    '          then check about:support -> Graphics for a WebGL renderer.\n' +
+    '          A Flatpak Firefox may also need GPU access (--device=dri).\n' +
+    'Chrome:   check chrome://gpu for "WebGL: Hardware accelerated".\n\n' +
+    'Underlying error: ' + e.message);
   throw e;
 }
 renderer.setSize(width, height);

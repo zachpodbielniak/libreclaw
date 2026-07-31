@@ -31,7 +31,21 @@ const RED     = new THREE.Color(0xff0044);
 const PURPLE  = new THREE.Color(0x9945ff);
 
 const params  = new URLSearchParams(window.location.search);
-const API_URL = params.get('api') || `${window.location.origin}/api/v1/events`;
+// The visualizer is served by the DASHBOARD, but /api/v1/events lives on
+// the API server, which is a different port. Defaulting to
+// window.location.origin therefore pointed at the wrong service and the
+// stream never connected. Honour ?api= first, then ?apiPort=, then fall
+// back to the API server's default port on the same host.
+const API_URL = (() => {
+    const explicit = params.get('api');
+    if (explicit) return explicit;
+
+    // The dashboard appends ?apiPort= with the configured value. 8081 is
+    // the compiled default for api.port, used only when the visualizer is
+    // opened directly rather than via the dashboard's nav link.
+    const port = params.get('apiPort') || '8081';
+    return `${window.location.protocol}//${window.location.hostname}:${port}/api/v1/events`;
+})();
 const DEMO    = params.get('demo') === 'true';
 
 /* ================================================================

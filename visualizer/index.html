@@ -557,15 +557,110 @@
     make rewrite-importmap-local
   to rewrite the import map below to use /visualizer/vendor/ paths.
 -->
+<!--
+  Boot diagnostics.
+
+  #boot-overlay is an opaque, full-screen, z-index:20000 element that is
+  removed only by JS.  So ANY failure in the module graph -- a bad
+  import, an unreachable CDN, a syntax error -- produced an identical,
+  completely black screen with nothing on it and nothing in the server
+  log.  Three separate bugs presented as "the visualizer is black".
+  Failures now report themselves on that overlay instead.
+
+  This must be a CLASSIC script, not a module: it has to run even when
+  the module graph fails to load, which is precisely the case it exists
+  to diagnose.  It must also come before the module script so its
+  listeners are registered first.
+-->
+<script>
+(function () {
+  var reported = false;
+
+  function show(title, detail) {
+    if (reported) return;
+    reported = true;
+
+    var overlay = document.getElementById('boot-overlay');
+    var text    = document.getElementById('boot-text');
+    if (!overlay || !text) return;
+
+    overlay.classList.remove('fade-out');
+    overlay.style.display = 'flex';
+    overlay.style.opacity = '1';
+    text.style.color = '#ff4466';
+    text.style.textShadow = '0 0 8px #ff4466';
+    text.textContent =
+      '[VISUALIZER FAILED TO START]\n\n' +
+      title + '\n\n' +
+      (detail || '') +
+      '\n\n' + hint(title + ' ' + (detail || ''));
+  }
+
+  /* Tailor the advice to the failure, so the message is actionable
+   * rather than a generic "check the console". */
+  function hint(text) {
+    if (/webgl/i.test(text)) {
+      return 'WebGL is switched off in this browser. Only this 3D view\n' +
+             'needs it -- the rest of the dashboard works without it.\n\n' +
+             'Firefox:  about:config -> webgl.disabled = false\n' +
+             '          about:support -> Graphics shows the renderer.\n' +
+             '          Flatpak Firefox may also need --device=dri.\n' +
+             'Chrome:   chrome://gpu -> "WebGL: Hardware accelerated".';
+    }
+    if (/unpkg|cdn|dynamically imported|NetworkError/i.test(text)) {
+      return 'A JavaScript module could not be fetched. If this names an\n' +
+             'external CDN, vendor it locally instead:\n' +
+             '    make fetch-visualizer-deps && make rewrite-importmap-local';
+    }
+    return 'Open the browser console (F12) for the full stack trace.';
+  }
+
+  /* Capture phase so resource-load failures (script/module fetch) are
+   * seen, not just uncaught exceptions. */
+  window.addEventListener('error', function (e) {
+    if (e && e.target && e.target !== window && e.target.src) {
+      show('Failed to load: ' + e.target.src,
+           'The server did not return a usable module for that URL.');
+    } else if (e && e.message) {
+      show(e.message, e.filename ? (e.filename + ':' + e.lineno) : '');
+    }
+  }, true);
+
+  window.addEventListener('unhandledrejection', function (e) {
+    var r = e && e.reason;
+    show('Unhandled rejection during boot',
+         r && (r.message || String(r)) || '');
+  });
+
+  /* Watchdog: BootSequence writes its first line within ~120ms of the
+   * module graph evaluating.  Still empty after 6s means the graph
+   * never ran and no error event fired either -- which is what a
+   * blocked or hanging CDN fetch looks like. */
+  window.addEventListener('load', function () {
+    setTimeout(function () {
+      var text = document.getElementById('boot-text');
+      if (text && text.textContent.trim() === '') {
+        show('JavaScript modules never executed.',
+             'No error was raised, so the most likely cause is an\n' +
+             'import that never resolved (an unreachable CDN will hang\n' +
+             'rather than fail fast).');
+      }
+    }, 6000);
+  });
+})();
+</script>
+
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' rx='3' fill='%23000'/%3E%3Ctext x='8' y='12' font-size='11' text-anchor='middle' fill='%2300ffff'%3EL%3C/text%3E%3C/svg%3E">
+
 <script type="importmap">
 {
   "imports": {
-    "three": "https://unpkg.com/three@0.152.0/build/three.module.js",
-    "three/examples/jsm/controls/OrbitControls.js": "https://unpkg.com/three@0.152.0/examples/jsm/controls/OrbitControls.js",
-    "three/examples/jsm/postprocessing/EffectComposer.js": "https://unpkg.com/three@0.152.0/examples/jsm/postprocessing/EffectComposer.js",
-    "three/examples/jsm/postprocessing/RenderPass.js": "https://unpkg.com/three@0.152.0/examples/jsm/postprocessing/RenderPass.js",
-    "three/examples/jsm/postprocessing/UnrealBloomPass.js": "https://unpkg.com/three@0.152.0/examples/jsm/postprocessing/UnrealBloomPass.js",
-    "three/examples/jsm/postprocessing/ShaderPass.js": "https://unpkg.com/three@0.152.0/examples/jsm/postprocessing/ShaderPass.js"
+    "three": "/visualizer/vendor/three.module.js",
+    "three/examples/jsm/controls/OrbitControls.js": "/visualizer/vendor/OrbitControls.js",
+    "three/examples/jsm/postprocessing/EffectComposer.js": "/visualizer/vendor/postprocessing/EffectComposer.js",
+    "three/examples/jsm/postprocessing/RenderPass.js": "/visualizer/vendor/postprocessing/RenderPass.js",
+    "three/examples/jsm/postprocessing/UnrealBloomPass.js": "/visualizer/vendor/postprocessing/UnrealBloomPass.js",
+    "three/examples/jsm/postprocessing/ShaderPass.js": "/visualizer/vendor/postprocessing/ShaderPass.js"
   }
 }
 </script>
