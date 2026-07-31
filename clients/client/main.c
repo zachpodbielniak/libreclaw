@@ -1437,6 +1437,113 @@ tool_run_cron_job (McpServer   *server,
 }
 
 /* ------------------------------------------------------------------ */
+/* Tools: subagent (Since 0.24.0)                                      */
+/* ------------------------------------------------------------------ */
+
+/* Shared tail: render a JsonNode result or the error text. */
+static McpToolResult *
+subagent_json_result (JsonNode *node, GError *error)
+{
+    McpToolResult *result;
+
+    result = mcp_tool_result_new (node == NULL);
+
+    if (node != NULL) {
+        g_autofree gchar *str = node_to_str (node);
+        mcp_tool_result_add_text (result, str);
+        json_node_unref (node);
+    } else {
+        mcp_tool_result_add_text (result, error ? error->message : "error");
+    }
+    g_clear_error (&error);
+
+    return result;
+}
+
+static McpToolResult *
+tool_subagent_list (McpServer   *server,
+                     const gchar *name,
+                     JsonObject  *args,
+                     gpointer     user_data)
+{
+    LcClient *client = LC_CLIENT (user_data);
+    GError   *error  = NULL;
+
+    (void)server; (void)name; (void)args;
+
+    return subagent_json_result (
+        lc_client_list_subagent_jobs (client, &error), error);
+}
+
+static McpToolResult *
+tool_subagent_status (McpServer   *server,
+                       const gchar *name,
+                       JsonObject  *args,
+                       gpointer     user_data)
+{
+    LcClient      *client = LC_CLIENT (user_data);
+    GError        *error  = NULL;
+    const gchar   *job_id = arg_str (args, "id");
+    McpToolResult *result;
+
+    (void)server; (void)name;
+
+    if (job_id == NULL) {
+        result = mcp_tool_result_new (TRUE);
+        mcp_tool_result_add_text (result, "id is required");
+        return result;
+    }
+
+    return subagent_json_result (
+        lc_client_get_subagent_job (client, job_id, &error), error);
+}
+
+static McpToolResult *
+tool_subagent_dispatch (McpServer   *server,
+                         const gchar *name,
+                         JsonObject  *args,
+                         gpointer     user_data)
+{
+    LcClient      *client  = LC_CLIENT (user_data);
+    GError        *error   = NULL;
+    const gchar   *command = arg_str (args, "command");
+    McpToolResult *result;
+
+    (void)server; (void)name;
+
+    if (command == NULL) {
+        result = mcp_tool_result_new (TRUE);
+        mcp_tool_result_add_text (result, "command is required");
+        return result;
+    }
+
+    return subagent_json_result (
+        lc_client_dispatch_subagent (client, command,
+                                      arg_str (args, "label"),
+                                      arg_str (args, "channel"),
+                                      arg_str (args, "room"),
+                                      arg_str (args, "thread"),
+                                      arg_str (args, "session_key"),
+                                      &error),
+        error);
+}
+
+static McpToolResult *
+tool_subagent_reap (McpServer   *server,
+                     const gchar *name,
+                     JsonObject  *args,
+                     gpointer     user_data)
+{
+    LcClient *client = LC_CLIENT (user_data);
+    GError   *error  = NULL;
+
+    (void)server; (void)name; (void)args;
+
+    return subagent_json_result (
+        lc_client_reap_subagent_jobs (client, &error), error);
+}
+
+/* ------------------------------------------------------------------ */
 /* Tool: clear_session_history                                         */
 /* ------------------------------------------------------------------ */
 
@@ -1602,6 +1709,7 @@ cmd_mcp (int argc, char **argv)
         "Tools exposed:\n"
         "  get_status, get_stats, list_sessions, list_aliases, list_channels,\n"
         "  send_message, inject_message, run_cron_job,\n"
+        "  subagent_list, subagent_status, subagent_dispatch, subagent_reap,\n"
         "  clear_session_history, reload_config\n\n"
         "Examples:\n"
         "  libreclaw_client mcp                    # run interactively\n"
@@ -1705,6 +1813,49 @@ cmd_mcp (int argc, char **argv)
     mcp_server_add_tool (server, tool, tool_run_cron_job, client, NULL);
     g_clear_object (&tool);
     g_clear_pointer (&schema, json_node_unref);
+
+    /* ---- subagent_list ---- */
+    tool   = mcp_tool_new ("subagent_list",
+                            "List background subagent jobs and their status");
+    mcp_server_add_tool (server, tool, tool_subagent_list, client, NULL);
+    g_clear_object (&tool);
+
+    /* ---- subagent_status ---- */
+    tool   = mcp_tool_new ("subagent_status",
+                            "Get one subagent job's status and captured output");
+    schema = make_schema (
+        "id", "Job id returned by subagent_dispatch", TRUE,
+        NULL);
+    mcp_tool_set_input_schema (tool, schema);
+    mcp_server_add_tool (server, tool, tool_subagent_status, client, NULL);
+    g_clear_object (&tool);
+    g_clear_pointer (&schema, json_node_unref);
+
+    /* ---- subagent_dispatch ---- */
+    tool   = mcp_tool_new ("subagent_dispatch",
+                            "Run a shell command as a detached background job "
+                            "that survives the current reply. Returns a job id "
+                            "immediately; the result is delivered to the "
+                            "originating channel when it finishes.");
+    schema = make_schema (
+        "command",     "Shell command to run on the LibreClaw host", TRUE,
+        "label",       "Short human-readable description of the job", FALSE,
+        "channel",     "Channel id to deliver the result to", FALSE,
+        "room",        "Room id to deliver the result to", FALSE,
+        "thread",      "Thread id to deliver the result to", FALSE,
+        "session_key", "Session key requesting the job", FALSE,
+        NULL);
+    mcp_tool_set_input_schema (tool, schema);
+    mcp_server_add_tool (server, tool, tool_subagent_dispatch, client, NULL);
+    g_clear_object (&tool);
+    g_clear_pointer (&schema, json_node_unref);
+
+    /* ---- subagent_reap ---- */
+    tool   = mcp_tool_new ("subagent_reap",
+                            "Drop finished subagent jobs older than the "
+                            "configured TTL");
+    mcp_server_add_tool (server, tool, tool_subagent_reap, client, NULL);
+    g_clear_object (&tool);
 
     /* ---- clear_session_history ---- */
     tool   = mcp_tool_new ("clear_session_history",

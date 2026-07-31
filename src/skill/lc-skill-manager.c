@@ -274,16 +274,32 @@ lc_skill_manager_get_skill_count(LcSkillManager *self)
 gchar *
 lc_skill_manager_match(LcSkillManager *self, const gchar *body)
 {
-    GString *result;
-    guint    i;
-    guint    matched = 0;
+    return lc_skill_manager_match_full(self, body, NULL);
+}
+
+gchar *
+lc_skill_manager_match_full(LcSkillManager  *self,
+                            const gchar     *body,
+                            GPtrArray      **out_matched)
+{
+    GString   *result;
+    GPtrArray *matched_list = NULL;
+    guint      i;
+    guint      matched = 0;
 
     g_return_val_if_fail(LC_IS_SKILL_MANAGER(self), NULL);
+
+    if (out_matched != NULL)
+        *out_matched = NULL;
 
     if (body == NULL || self->skills->len == 0)
         return NULL;
 
     result = g_string_new(NULL);
+
+    /* Container-only: elements stay owned by self->skills. */
+    if (out_matched != NULL)
+        matched_list = g_ptr_array_new();
 
     for (i = 0; i < self->skills->len; i++) {
         LcSkill     *skill;
@@ -305,15 +321,51 @@ lc_skill_manager_match(LcSkillManager *self, const gchar *body)
                                lc_skill_get_name(skill));
         g_string_append(result, content);
 
+        if (matched_list != NULL)
+            g_ptr_array_add(matched_list, skill);
+
         matched++;
     }
 
     if (matched == 0) {
         g_string_free(result, TRUE);
+        g_clear_pointer(&matched_list, g_ptr_array_unref);
         return NULL;
     }
 
     g_debug("Skills: %u skill(s) matched message", matched);
 
+    if (out_matched != NULL)
+        *out_matched = matched_list;
+
     return g_string_free(result, FALSE);
+}
+
+GPtrArray *
+lc_skill_manager_get_skills(LcSkillManager *self)
+{
+    g_return_val_if_fail(LC_IS_SKILL_MANAGER(self), NULL);
+    return self->skills;
+}
+
+const LcSkill *
+lc_skill_manager_get_skill_by_name(LcSkillManager *self,
+                                   const gchar    *name)
+{
+    guint i;
+
+    g_return_val_if_fail(LC_IS_SKILL_MANAGER(self), NULL);
+
+    if (name == NULL || name[0] == '\0')
+        return NULL;
+
+    for (i = 0; i < self->skills->len; i++) {
+        LcSkill     *skill = g_ptr_array_index(self->skills, i);
+        const gchar *sname = lc_skill_get_name(skill);
+
+        if (sname != NULL && g_ascii_strcasecmp(sname, name) == 0)
+            return skill;
+    }
+
+    return NULL;
 }

@@ -68,6 +68,80 @@ const gchar * lc_skill_get_content      (const LcSkill *skill);
 const gchar * lc_skill_get_filepath     (const LcSkill *skill);
 
 /**
+ * LcSkillPayloadKind:
+ * @LC_SKILL_PAYLOAD_NONE: no payload; the skill only injects context
+ *   (the behaviour of every skill before 0.24.0)
+ * @LC_SKILL_PAYLOAD_SHELL: run a shell command
+ * @LC_SKILL_PAYLOAD_AI_PROMPT: send a prompt to an AI session
+ *
+ * What a skill *does* when invoked, as distinct from what it injects.
+ *
+ * Since: 0.24.0
+ */
+typedef enum {
+    LC_SKILL_PAYLOAD_NONE = 0,
+    LC_SKILL_PAYLOAD_SHELL,
+    LC_SKILL_PAYLOAD_AI_PROMPT
+} LcSkillPayloadKind;
+
+/**
+ * lc_skill_get_payload_kind:
+ * @skill: an #LcSkill
+ *
+ * Returns: the skill's payload kind, or %LC_SKILL_PAYLOAD_NONE when the
+ * frontmatter declares none.
+ *
+ * Since: 0.24.0
+ */
+LcSkillPayloadKind
+lc_skill_get_payload_kind(const LcSkill *skill);
+
+/**
+ * lc_skill_get_payload:
+ * @skill: an #LcSkill
+ *
+ * Returns the command or prompt text, depending on the payload kind.
+ *
+ * Returns: (transfer none) (nullable): the payload, or %NULL
+ *
+ * Since: 0.24.0
+ */
+const gchar *
+lc_skill_get_payload(const LcSkill *skill);
+
+/**
+ * lc_skill_is_executable:
+ * @skill: an #LcSkill
+ *
+ * Returns: %TRUE when the skill declares a payload kind other than
+ * %LC_SKILL_PAYLOAD_NONE *and* carries a non-empty payload.
+ *
+ * A skill being executable is necessary but not sufficient to run it —
+ * see `skills.execution.enabled`, which is off by default because
+ * anything dropped into the watched skills directory is loaded
+ * automatically.
+ *
+ * Since: 0.24.0
+ */
+gboolean
+lc_skill_is_executable(const LcSkill *skill);
+
+/**
+ * lc_skill_matched_trigger:
+ * @skill: an #LcSkill
+ * @body: the message body to check
+ *
+ * Like lc_skill_matches_message(), but reports *which* trigger matched
+ * so it can be recorded against the run.
+ *
+ * Returns: (transfer none) (nullable): the matching trigger, or %NULL
+ *
+ * Since: 0.24.0
+ */
+const gchar *
+lc_skill_matched_trigger(const LcSkill *skill, const gchar *body);
+
+/**
  * lc_skill_matches_message:
  * @skill: an #LcSkill
  * @body: the message body to check

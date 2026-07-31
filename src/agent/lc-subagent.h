@@ -99,6 +99,143 @@ typedef enum {
     LC_SUBAGENT_STATUS_DEAD
 } LcSubagentStatus;
 
+/* ────────────────────────────────────────────────────────────── */
+/* Job descriptor                                                 */
+/* ────────────────────────────────────────────────────────────── */
+
+#define LC_TYPE_SUBAGENT_JOB (lc_subagent_job_get_type())
+
+GType lc_subagent_job_get_type(void) G_GNUC_CONST;
+
+/**
+ * lc_subagent_job_copy:
+ * @job: an #LcSubagentJob
+ *
+ * Returns: (transfer full) (nullable): a deep copy of @job.
+ *
+ * Since: 0.24.0
+ */
+LcSubagentJob *
+lc_subagent_job_copy(const LcSubagentJob *job);
+
+/**
+ * lc_subagent_job_free:
+ * @job: (nullable): an #LcSubagentJob
+ *
+ * Frees @job.  Does nothing if @job is %NULL.
+ *
+ * Since: 0.24.0
+ */
+void
+lc_subagent_job_free(LcSubagentJob *job);
+
+/**
+ * lc_subagent_job_get_id:
+ *
+ * Returns: (transfer none): the job id.
+ *
+ * Since: 0.24.0
+ */
+const gchar *
+lc_subagent_job_get_id(const LcSubagentJob *job);
+
+/**
+ * lc_subagent_job_get_command:
+ *
+ * Returns: (transfer none): the shell command the worker runs.
+ *
+ * Since: 0.24.0
+ */
+const gchar *
+lc_subagent_job_get_command(const LcSubagentJob *job);
+
+/**
+ * lc_subagent_job_get_label:
+ *
+ * Returns: (transfer none) (nullable): the human-readable label
+ * supplied at dispatch, or %NULL.
+ *
+ * Since: 0.24.0
+ */
+const gchar *
+lc_subagent_job_get_label(const LcSubagentJob *job);
+
+/**
+ * lc_subagent_job_get_origin_channel:
+ *
+ * Returns: (transfer none) (nullable): the channel id the job was
+ * dispatched from, used to route the result back.  %NULL for jobs
+ * dispatched without an origin (for example from the CLI).
+ *
+ * Since: 0.24.0
+ */
+const gchar *
+lc_subagent_job_get_origin_channel(const LcSubagentJob *job);
+
+/**
+ * lc_subagent_job_get_origin_room:
+ *
+ * Returns: (transfer none) (nullable): the room id to route to.
+ *
+ * Since: 0.24.0
+ */
+const gchar *
+lc_subagent_job_get_origin_room(const LcSubagentJob *job);
+
+/**
+ * lc_subagent_job_get_origin_thread:
+ *
+ * Returns: (transfer none) (nullable): the thread id to route to.
+ *
+ * Since: 0.24.0
+ */
+const gchar *
+lc_subagent_job_get_origin_thread(const LcSubagentJob *job);
+
+/**
+ * lc_subagent_job_get_session_key:
+ *
+ * Returns: (transfer none) (nullable): the session key that dispatched
+ * the job, for provenance.
+ *
+ * Since: 0.24.0
+ */
+const gchar *
+lc_subagent_job_get_session_key(const LcSubagentJob *job);
+
+/**
+ * lc_subagent_job_get_started_at:
+ *
+ * Returns: dispatch time in epoch seconds.
+ *
+ * Since: 0.24.0
+ */
+gint64
+lc_subagent_job_get_started_at(const LcSubagentJob *job);
+
+/**
+ * lc_subagent_job_get_status:
+ *
+ * Returns: the reconciled status at the time the descriptor was built.
+ *
+ * Since: 0.24.0
+ */
+LcSubagentStatus
+lc_subagent_job_get_status(const LcSubagentJob *job);
+
+/**
+ * lc_subagent_job_get_exit_code:
+ *
+ * Returns: the worker exit code for a %LC_SUBAGENT_STATUS_DONE job,
+ * or -1 when no sentinel was written.
+ *
+ * Since: 0.24.0
+ */
+gint
+lc_subagent_job_get_exit_code(const LcSubagentJob *job);
+
+G_DEFINE_AUTOPTR_CLEANUP_FUNC(LcSubagentJob, lc_subagent_job_free)
+
 /**
  * lc_subagent_new:
  * @enabled: whether ai.subagent.enabled is true
@@ -114,6 +251,25 @@ LcSubagent *
 lc_subagent_new(gboolean      enabled,
                 const gchar  *state_dir,
                 guint         max_concurrent_jobs);
+
+/**
+ * lc_subagent_new_from_config:
+ * @config: (nullable): an #LcConfig, or %NULL to use defaults
+ *
+ * Constructs a registry from the `ai.subagent` config section, applying
+ * the documented defaults for anything unset: disabled, a state
+ * directory under `$XDG_STATE_HOME/libreclaw/subagent`, four concurrent
+ * jobs, and a one-hour job TTL.
+ *
+ * Both the daemon and the `libreclaw subagent` CLI use this so the two
+ * cannot drift apart on where the registry lives.
+ *
+ * Returns: (transfer full): a new #LcSubagent.
+ *
+ * Since: 0.24.0
+ */
+LcSubagent *
+lc_subagent_new_from_config(LcConfig *config);
 
 /**
  * lc_subagent_is_enabled:
@@ -149,6 +305,79 @@ gchar *
 lc_subagent_dispatch(LcSubagent   *self,
                      const gchar  *command,
                      GError      **error);
+
+/**
+ * lc_subagent_dispatch_full:
+ * @self: an #LcSubagent
+ * @command: the shell command to run inside the worker
+ * @label: (nullable): a short human-readable description of the job
+ * @origin_channel: (nullable): channel id to route the result back to
+ * @origin_room: (nullable): room id to route the result back to
+ * @origin_thread: (nullable): thread id to route the result back to
+ * @session_key: (nullable): session key that requested the job
+ * @error: return location for a #GError
+ *
+ * Like lc_subagent_dispatch(), but records routing metadata in the job
+ * state file so a completion watcher can deliver the result back to
+ * where it was requested from.  All metadata arguments are optional;
+ * passing %NULL for every one is exactly equivalent to
+ * lc_subagent_dispatch().
+ *
+ * As with lc_subagent_dispatch(), @command is passed to `bash -c`
+ * **without quoting** — quoting is the caller's responsibility.  Never
+ * pass unvalidated remote input.
+ *
+ * Returns: (transfer full) (nullable): the new job id, or %NULL on
+ * error.
+ *
+ * Since: 0.24.0
+ */
+gchar *
+lc_subagent_dispatch_full(LcSubagent   *self,
+                          const gchar  *command,
+                          const gchar  *label,
+                          const gchar  *origin_channel,
+                          const gchar  *origin_room,
+                          const gchar  *origin_thread,
+                          const gchar  *session_key,
+                          GError      **error);
+
+/**
+ * lc_subagent_get_job:
+ * @self: an #LcSubagent
+ * @job_id: the id returned from dispatch
+ * @error: return location for a #GError
+ *
+ * Builds a full descriptor for @job_id: the persisted record plus the
+ * reconciled status and, for finished jobs, the exit code.
+ *
+ * Returns: (transfer full) (nullable): the job descriptor, or %NULL on
+ * error.
+ *
+ * Since: 0.24.0
+ */
+LcSubagentJob *
+lc_subagent_get_job(LcSubagent   *self,
+                    const gchar  *job_id,
+                    GError      **error);
+
+/**
+ * lc_subagent_list_jobs:
+ * @self: an #LcSubagent
+ * @error: return location for a #GError
+ *
+ * Like lc_subagent_list(), but returns full descriptors instead of bare
+ * ids.  Jobs whose state files are unreadable are skipped rather than
+ * failing the whole call.
+ *
+ * Returns: (transfer full) (element-type LcSubagentJob) (nullable): the
+ * known jobs, or %NULL on error.
+ *
+ * Since: 0.24.0
+ */
+GPtrArray *
+lc_subagent_list_jobs(LcSubagent  *self,
+                      GError     **error);
 
 /**
  * lc_subagent_status:
@@ -237,6 +466,111 @@ lc_subagent_reap(LcSubagent  *self,
                  guint64      ttl_seconds,
                  guint       *out_count,
                  GError     **error);
+
+/**
+ * lc_subagent_reap_async:
+ * @self: an #LcSubagent
+ * @ttl_seconds: as for lc_subagent_reap()
+ * @cancellable: (nullable): a #GCancellable
+ * @callback: (scope async): completion callback
+ * @user_data: data for @callback
+ *
+ * Asynchronous form of lc_subagent_reap().  The scan runs on a worker
+ * thread because it walks the jobs directory while holding the
+ * cross-process flock, which can block on a concurrent CLI dispatch.
+ *
+ * Since: 0.24.0
+ */
+void
+lc_subagent_reap_async(LcSubagent          *self,
+                       guint64              ttl_seconds,
+                       GCancellable        *cancellable,
+                       GAsyncReadyCallback  callback,
+                       gpointer             user_data);
+
+/**
+ * lc_subagent_reap_finish:
+ * @self: an #LcSubagent
+ * @result: the #GAsyncResult
+ * @out_count: (out) (optional): number of jobs reaped
+ * @error: return location for a #GError
+ *
+ * Returns: %TRUE on success.
+ *
+ * Since: 0.24.0
+ */
+gboolean
+lc_subagent_reap_finish(LcSubagent    *self,
+                        GAsyncResult  *result,
+                        guint         *out_count,
+                        GError       **error);
+
+/**
+ * lc_subagent_set_job_ttl_seconds:
+ * @self: an #LcSubagent
+ * @ttl_seconds: TTL applied by the automatic sweep, in seconds
+ *
+ * Sets the TTL used by lc_subagent_start_watch()'s periodic reap and by
+ * the reclaim attempt lc_subagent_dispatch() makes when
+ * @max_concurrent_jobs is reached.
+ *
+ * Since: 0.24.0
+ */
+void
+lc_subagent_set_job_ttl_seconds(LcSubagent *self,
+                                guint64     ttl_seconds);
+
+/**
+ * lc_subagent_get_job_ttl_seconds:
+ *
+ * Returns: the TTL used by the automatic sweep.
+ *
+ * Since: 0.24.0
+ */
+guint64
+lc_subagent_get_job_ttl_seconds(LcSubagent *self);
+
+/**
+ * lc_subagent_start_watch:
+ * @self: an #LcSubagent
+ * @sweep_interval_seconds: how often to sweep for finished jobs.  0
+ *   selects the default of 30 seconds.
+ * @error: return location for a #GError
+ *
+ * Begins watching the jobs directory and emits #LcSubagent::job-completed
+ * once for each job that reaches a terminal state.
+ *
+ * A detached worker is reparented to init, so no %SIGCHLD ever reaches
+ * this process and there is no completion callback to hook.  Detection
+ * is therefore twofold: a #GFileMonitor on the jobs directory reacts to
+ * the `.done` sentinel appearing (fast path for %LC_SUBAGENT_STATUS_DONE),
+ * and a periodic sweep catches %LC_SUBAGENT_STATUS_DEAD jobs, which by
+ * definition never write a sentinel.  The sweep also performs the
+ * automatic reap that keeps @max_concurrent_jobs from wedging.
+ *
+ * Each job is announced at most once.  Requires the main loop to be
+ * running.
+ *
+ * Returns: %TRUE if the watch was established.
+ *
+ * Since: 0.24.0
+ */
+gboolean
+lc_subagent_start_watch(LcSubagent  *self,
+                        guint        sweep_interval_seconds,
+                        GError     **error);
+
+/**
+ * lc_subagent_stop_watch:
+ * @self: an #LcSubagent
+ *
+ * Cancels the file monitor and sweep timer started by
+ * lc_subagent_start_watch().  Safe to call when no watch is active.
+ *
+ * Since: 0.24.0
+ */
+void
+lc_subagent_stop_watch(LcSubagent *self);
 
 /**
  * lc_subagent_status_to_string: (skip)

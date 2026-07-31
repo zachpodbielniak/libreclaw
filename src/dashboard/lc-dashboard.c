@@ -8,7 +8,7 @@
  */
 
 #include "libreclaw.h"
-#include "lc-dashboard-html.h"
+#include "lc-dashboard-pages.h"
 
 #include <libsoup/soup.h>
 #include <json-glib/json-glib.h>
@@ -19,8 +19,12 @@
 /* ------------------------------------------------------------------ */
 
 struct _LcDashboard {
+    /* GObject MUST be first: g_object_new returns a pointer to the
+     * instance, and every LC_IS_DASHBOARD / G_OBJECT cast assumes the
+     * parent header sits at offset 0. */
     GObject           parent_instance;
     SoupServer       *server;
+    LcDashPages      *pages;            /* server-rendered pages (0.24.0) */
     LcDatabase       *database;         /* borrowed */
     LcSessionManager *session_manager;  /* borrowed */
     LcAuditLog       *audit_log;        /* borrowed */
@@ -345,17 +349,24 @@ handle_root(
     GHashTable        *query,
     gpointer           user_data
 ){
+    LcDashboard *self = LC_DASHBOARD(user_data);
+
     (void)server;
     (void)path;
     (void)query;
-    (void)user_data;
 
-    soup_server_message_set_status(msg, 200, NULL);
-    soup_server_message_set_response(msg,
-        "text/html; charset=utf-8",
-        SOUP_MEMORY_STATIC,
-        DASHBOARD_HTML,
-        sizeof(DASHBOARD_HTML) - 1);
+    /*
+     * Pages are server-rendered through htmx-glib's router.  Until
+     * 0.24.0 this served one static 291-line C string literal, which
+     * is why the UI had three tabs and no way to grow.
+     */
+    if (self->pages != NULL && lc_dash_pages_dispatch(self->pages, msg))
+        return;
+
+    soup_server_message_set_status(msg, 404, NULL);
+    soup_server_message_set_response(msg, "text/plain",
+                                     SOUP_MEMORY_STATIC,
+                                     "Not found", 9);
 }
 
 static void
@@ -1608,9 +1619,42 @@ handle_visualizer(
         return;
     }
 
-    if (g_strcmp0(path, "/visualizer") == 0 ||
-        g_strcmp0(path, "/visualizer/") == 0)
-    {
+    /*
+     * Redirect the bare path to the directory form rather than serving
+     * index.html there.
+     *
+     * index.html references its assets relatively ("js/main.js"), and a
+     * browser resolves those against the *document* URL.  Served at
+     * "/visualizer" that yields "/js/main.js", which does not exist —
+     * the page loads, every module 404s, and the result is a blank
+     * screen with no server-side error to show for it.  At
+     * "/visualizer/" the same reference resolves to
+     * "/visualizer/js/main.js" and works.
+     *
+     * Preserve the query string: it carries ?apiPort=, without which
+     * the SSE stream would go to the wrong port.
+     */
+    if (g_strcmp0(path, "/visualizer") == 0) {
+        SoupMessageHeaders *hdrs;
+        g_autofree gchar   *location = NULL;
+        GUri               *uri;
+        const gchar        *q = NULL;
+
+        uri = soup_server_message_get_uri(msg);
+        if (uri != NULL)
+            q = g_uri_get_query(uri);
+
+        location = (q != NULL && q[0] != '\0')
+            ? g_strdup_printf("/visualizer/?%s", q)
+            : g_strdup("/visualizer/");
+
+        soup_server_message_set_status(msg, 301, NULL);
+        hdrs = soup_server_message_get_response_headers(msg);
+        soup_message_headers_replace(hdrs, "Location", location);
+        return;
+    }
+
+    if (g_strcmp0(path, "/visualizer/") == 0) {
         file_path = g_build_filename(self->visualizer_path,
                                      "index.html", NULL);
         content_type = "text/html; charset=utf-8";
@@ -1662,6 +1706,8 @@ static void
 lc_dashboard_dispose(GObject *object)
 {
     LcDashboard *self = LC_DASHBOARD(object);
+
+    g_clear_pointer(&self->pages, lc_dash_pages_free);
 
     lc_dashboard_stop(self);
     g_clear_object(&self->server);
@@ -1749,18 +1795,83 @@ lc_dashboard_new(gpointer     database,
         } else {
             g_autofree gchar *exe_path = NULL;
             g_autofree gchar *exe_dir  = NULL;
-            g_autofree gchar *candidate = NULL;
+            g_autofree gchar *cwd      = NULL;
+            gchar            *candidates[5];
+            gsize             i;
 
+            /*
+             * Search plausible locations rather than assuming one.
+             *
+             * The previous single guess was dirname(exe)/visualizer,
+             * which is right for a binary installed next to its assets
+             * but wrong for both real layouts: a dev build lives in
+             * build/<type>/ (assets two levels up, in the source tree)
+             * and an installed build puts them under
+             * $PREFIX/share/libreclaw/.  So /visualizer 404'd in every
+             * configuration unless dashboard.visualizer_path was set
+             * by hand.
+             *
+             * Paths are relative to the binary so they work under any
+             * PREFIX and any DESTDIR.
+             */
             exe_path = g_file_read_link("/proc/self/exe", NULL);
             if (exe_path != NULL)
                 exe_dir = g_path_get_dirname(exe_path);
             else
                 exe_dir = g_get_current_dir();
 
-            candidate = g_build_filename(exe_dir, "visualizer", NULL);
-            self->visualizer_path = g_steal_pointer(&candidate);
+            cwd = g_get_current_dir();
+
+            /* installed alongside the binary */
+            candidates[0] = g_build_filename(exe_dir, "visualizer", NULL);
+            /* installed: <prefix>/bin/libreclaw -> <prefix>/share/... */
+            candidates[1] = g_build_filename(exe_dir, "..", "share",
+                                             "libreclaw", "visualizer",
+                                             NULL);
+            /* dev build: build/<type>/libreclaw -> <srcroot>/visualizer */
+            candidates[2] = g_build_filename(exe_dir, "..", "..",
+                                             "visualizer", NULL);
+            /* run from the source root */
+            candidates[3] = g_build_filename(cwd, "visualizer", NULL);
+            candidates[4] = NULL;
+
+            for (i = 0; candidates[i] != NULL; i++) {
+                g_autofree gchar *index = NULL;
+
+                index = g_build_filename(candidates[i], "index.html", NULL);
+                if (self->visualizer_path == NULL &&
+                    g_file_test(index, G_FILE_TEST_EXISTS))
+                {
+                    self->visualizer_path = g_strdup(candidates[i]);
+                }
+                g_free(candidates[i]);
+            }
+
+            if (self->visualizer_path != NULL) {
+                g_info("Visualizer assets: %s", self->visualizer_path);
+            } else {
+                /* Keep the historical guess so the 404 names a concrete
+                 * path an operator can act on. */
+                self->visualizer_path = g_build_filename(exe_dir,
+                                                         "visualizer",
+                                                         NULL);
+                g_warning("Visualizer assets not found; /visualizer will "
+                          "404. Set dashboard.visualizer_path, or run "
+                          "'make install-visualizer'.");
+            }
         }
     }
+
+    /* Server-rendered pages (0.24.0).  Subagent and skill manager are
+     * attached later by LcApp, since they are built after the
+     * dashboard; the pages tolerate NULL for both. */
+    self->pages = lc_dash_pages_new(self->database,
+                                    self->session_manager,
+                                    NULL,
+                                    NULL,
+                                    NULL,
+                                    self->config,
+                                    g_get_real_time() / G_USEC_PER_SEC);
 
     return self;
 }
@@ -1889,4 +2000,19 @@ lc_dashboard_get_port(LcDashboard *self)
     }
 
     return port;
+}
+
+void
+lc_dashboard_attach_late_subsystems(LcDashboard *self,
+                                    gpointer     skill_manager,
+                                    gpointer     subagent,
+                                    gpointer     message_tracker)
+{
+    g_return_if_fail(LC_IS_DASHBOARD(self));
+
+    if (self->pages == NULL)
+        return;
+
+    lc_dash_pages_set_late_subsystems(self->pages, skill_manager,
+                                      subagent, message_tracker);
 }

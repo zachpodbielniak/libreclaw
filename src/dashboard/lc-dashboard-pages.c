@@ -1,0 +1,887 @@
+/*
+ * lc-dashboard-pages.c - Server-rendered dashboard pages
+ *
+ * Copyright (C) 2026
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ *
+ * This file is part of libreclaw.
+ *
+ * Routing runs on htmx-glib's HtmxRouter, dispatched from inside the
+ * dashboard's existing SoupServer handler.  The router owns pattern
+ * matching (including `:param` segments) and the request/response
+ * types; the dashboard keeps ownership of the listening socket, because
+ * that is where the visualizer's realpath containment check and the
+ * bind-address config already live.
+ *
+ * Pages are rendered whole, server-side.  Before 0.24.0 the entire UI
+ * was one 291-line escaped C string literal, which is why it had three
+ * tabs and no room to grow.
+ */
+
+#include "libreclaw.h"
+#include "lc-dashboard-render.h"
+#include "lc-dashboard-pages.h"
+
+#include <htmx-glib.h>
+
+#include <string.h>
+
+/* ------------------------------------------------------------------ */
+/* Shared context                                                      */
+/* ------------------------------------------------------------------ */
+
+struct _LcDashPages {
+    HtmxRouter *router;
+
+    /* All borrowed — LcApp owns them and outlives the dashboard. */
+    LcDatabase       *database;
+    LcSessionManager *session_manager;
+    LcSkillManager   *skill_manager;
+    LcSubagent       *subagent;
+    LcMessageTracker *message_tracker;
+    LcConfig         *config;
+    gint64            start_time;
+    guint             api_port;   /* for the visualizer's SSE stream */
+};
+
+/* ------------------------------------------------------------------ */
+/* Formatting helpers                                                  */
+/* ------------------------------------------------------------------ */
+
+static gchar *
+fmt_time(gint64 epoch_secs)
+{
+    g_autoptr(GDateTime) dt = NULL;
+
+    if (epoch_secs <= 0)
+        return g_strdup("—");
+
+    dt = g_date_time_new_from_unix_local(epoch_secs);
+    if (dt == NULL)
+        return g_strdup("—");
+
+    return g_date_time_format(dt, "%Y-%m-%d %H:%M:%S");
+}
+
+static gchar *
+fmt_uptime(gint64 seconds)
+{
+    if (seconds < 60)
+        return g_strdup_printf("%" G_GINT64_FORMAT "s", seconds);
+    if (seconds < 3600)
+        return g_strdup_printf("%" G_GINT64_FORMAT "m", seconds / 60);
+    if (seconds < 86400)
+        return g_strdup_printf("%" G_GINT64_FORMAT "h %" G_GINT64_FORMAT "m",
+                               seconds / 3600, (seconds % 3600) / 60);
+    return g_strdup_printf("%" G_GINT64_FORMAT "d %" G_GINT64_FORMAT "h",
+                           seconds / 86400, (seconds % 86400) / 3600);
+}
+
+/* Cost is stored as integer micro-dollars; render it as dollars. */
+static gchar *
+fmt_usd(gint64 micros)
+{
+    return g_strdup_printf("$%.4f", (gdouble)micros / 1e6);
+}
+
+static HtmxResponse *
+html_response(gchar *html_owned)
+{
+    HtmxResponse *resp;
+
+    resp = htmx_response_new_with_content(html_owned);
+    htmx_response_set_content_type(resp, "text/html; charset=utf-8");
+    htmx_response_set_status(resp, 200);
+    g_free(html_owned);
+
+    return resp;
+}
+
+/* ------------------------------------------------------------------ */
+/* Overview                                                            */
+/* ------------------------------------------------------------------ */
+
+static HtmxResponse *
+page_overview(HtmxRequest *request, GHashTable *params, gpointer user_data)
+{
+    LcDashPages      *self = user_data;
+    GString          *body;
+    g_autofree gchar *page = NULL;
+    g_autofree gchar *uptime = NULL;
+    guint             sessions = 0;
+    guint             inflight = 0;
+    guint             skills = 0;
+    gint64            total_cost = 0;
+    gint64            total_in = 0;
+    gint64            total_out = 0;
+
+    (void)request;
+    (void)params;
+
+    if (self->session_manager != NULL)
+        sessions = lc_session_manager_get_count(self->session_manager);
+    if (self->message_tracker != NULL)
+        inflight = lc_message_tracker_get_count(self->message_tracker);
+    if (self->skill_manager != NULL)
+        skills = lc_skill_manager_get_skill_count(self->skill_manager);
+
+    if (self->database != NULL && lc_database_is_open(self->database)) {
+        g_autoptr(GPtrArray) rows = NULL;
+
+        rows = lc_database_query_token_usage(self->database, NULL, NULL,
+                                             0, 0, NULL);
+        if (rows != NULL) {
+            guint i;
+            for (i = 0; i < rows->len; i++) {
+                LcDbTokenUsage *r = g_ptr_array_index(rows, i);
+                total_cost += r->cost_usd_micros;
+                total_in   += r->input_tokens;
+                total_out  += r->output_tokens;
+            }
+        }
+    }
+
+    uptime = fmt_uptime((g_get_real_time() / G_USEC_PER_SEC)
+                        - self->start_time);
+
+    body = g_string_new("<div class=\"cards\">");
+    g_string_append_printf(body,
+        "<div class=\"card\"><div class=\"label\">Uptime</div>"
+        "<div class=\"value\">%s</div></div>", uptime);
+    g_string_append_printf(body,
+        "<div class=\"card\"><div class=\"label\">Sessions</div>"
+        "<div class=\"value\">%u</div></div>", sessions);
+    g_string_append_printf(body,
+        "<div class=\"card\"><div class=\"label\">In flight</div>"
+        "<div class=\"value\">%u</div></div>", inflight);
+    g_string_append_printf(body,
+        "<div class=\"card\"><div class=\"label\">Skills</div>"
+        "<div class=\"value\">%u</div></div>", skills);
+    {
+        g_autofree gchar *cost = fmt_usd(total_cost);
+        g_string_append_printf(body,
+            "<div class=\"card\"><div class=\"label\">Total cost</div>"
+            "<div class=\"value\">%s</div></div>", cost);
+    }
+    g_string_append_printf(body,
+        "<div class=\"card\"><div class=\"label\">Tokens in/out</div>"
+        "<div class=\"value\">%" G_GINT64_FORMAT " / %" G_GINT64_FORMAT
+        "</div></div>", total_in, total_out);
+    g_string_append(body, "</div>");
+
+    page = lc_dash_page("overview", "Overview", body->str, self->api_port);
+    g_string_free(body, TRUE);
+
+    return html_response(g_steal_pointer(&page));
+}
+
+/* ------------------------------------------------------------------ */
+/* Sessions                                                            */
+/* ------------------------------------------------------------------ */
+
+static HtmxResponse *
+page_sessions(HtmxRequest *request, GHashTable *params, gpointer user_data)
+{
+    LcDashPages          *self = user_data;
+    GString              *body;
+    g_autofree gchar     *page = NULL;
+    g_autoptr(GPtrArray)  rows = NULL;
+
+    (void)request;
+    (void)params;
+
+    body = g_string_new("<div class=\"panel\">"
+                        "<div class=\"panel-head\">Persisted sessions</div>");
+
+    if (self->database != NULL && lc_database_is_open(self->database))
+        rows = lc_database_load_sessions(self->database, NULL);
+
+    if (rows == NULL || rows->len == 0) {
+        g_autofree gchar *empty = lc_dash_empty_state("No sessions yet.");
+        g_string_append(body, empty);
+    } else {
+        static const gchar * const hdr[] = {
+            "Session key", "Channel", "Room", "Sender", "Created", NULL
+        };
+        g_autofree gchar *open = lc_dash_table_open(hdr);
+        guint             i;
+
+        g_string_append(body, open);
+
+        for (i = 0; i < rows->len; i++) {
+            LcDbSession      *r = g_ptr_array_index(rows, i);
+            g_autofree gchar *key = lc_dash_escape(r->session_key);
+            g_autofree gchar *ch = lc_dash_escape(r->channel);
+            g_autofree gchar *room = lc_dash_escape(r->room);
+            g_autofree gchar *sender = lc_dash_escape(r->sender);
+            g_autofree gchar *when = fmt_time(r->created_at);
+
+            g_string_append_printf(body,
+                "<tr><td><code>%s</code></td><td>%s</td><td>%s</td>"
+                "<td>%s</td><td class=\"muted\">%s</td></tr>",
+                key, ch, room, sender, when);
+        }
+
+        g_string_append(body, "</tbody></table></div>");
+    }
+
+    g_string_append(body, "</div>");
+
+    page = lc_dash_page("sessions", "Sessions", body->str, self->api_port);
+    g_string_free(body, TRUE);
+
+    return html_response(g_steal_pointer(&page));
+}
+
+/* ------------------------------------------------------------------ */
+/* Skills                                                              */
+/* ------------------------------------------------------------------ */
+
+static HtmxResponse *
+page_skills(HtmxRequest *request, GHashTable *params, gpointer user_data)
+{
+    LcDashPages           *self = user_data;
+    GString               *body;
+    g_autofree gchar      *page = NULL;
+    g_autoptr(GHashTable)  counts = NULL;
+    GPtrArray             *skills = NULL;
+
+    (void)request;
+    (void)params;
+
+    /* Per-skill activation counts, so the page shows what actually
+     * fires rather than only what exists on disk. */
+    if (self->database != NULL && lc_database_is_open(self->database)) {
+        g_autoptr(GPtrArray) runs = NULL;
+
+        runs = lc_database_query_skill_runs(self->database, NULL, NULL,
+                                            0, 0, NULL);
+        if (runs != NULL) {
+            guint i;
+
+            counts = g_hash_table_new_full(g_str_hash, g_str_equal,
+                                           g_free, NULL);
+            for (i = 0; i < runs->len; i++) {
+                LcDbSkillRun *r = g_ptr_array_index(runs, i);
+                gpointer      prev;
+
+                if (r->skill_name == NULL)
+                    continue;
+
+                prev = g_hash_table_lookup(counts, r->skill_name);
+                g_hash_table_replace(counts, g_strdup(r->skill_name),
+                    GSIZE_TO_POINTER(GPOINTER_TO_SIZE(prev) + 1));
+            }
+        }
+    }
+
+    body = g_string_new("<div class=\"panel\">"
+                        "<div class=\"panel-head\">Loaded skills</div>");
+
+    if (self->skill_manager != NULL)
+        skills = lc_skill_manager_get_skills(self->skill_manager);
+
+    if (skills == NULL || skills->len == 0) {
+        g_autofree gchar *empty = lc_dash_empty_state(
+            "No skills loaded. Create one with "
+            "\"libreclaw skill new\".");
+        g_string_append(body, empty);
+    } else {
+        static const gchar * const hdr[] = {
+            "Name", "Payload", "Runs", "Triggers", "Description", NULL
+        };
+        g_autofree gchar *open = lc_dash_table_open(hdr);
+        guint             i;
+
+        g_string_append(body, open);
+
+        for (i = 0; i < skills->len; i++) {
+            const LcSkill    *skill = g_ptr_array_index(skills, i);
+            g_autofree gchar *name = NULL;
+            g_autofree gchar *desc = NULL;
+            g_autofree gchar *trig = NULL;
+            g_autofree gchar *joined = NULL;
+            GStrv             triggers;
+            const gchar      *kind = "none";
+            const gchar      *pill = "muted";
+            gsize             runs = 0;
+
+            switch (lc_skill_get_payload_kind(skill)) {
+            case LC_SKILL_PAYLOAD_SHELL:
+                kind = "shell";     pill = "warn"; break;
+            case LC_SKILL_PAYLOAD_AI_PROMPT:
+                kind = "ai_prompt"; pill = "warn"; break;
+            case LC_SKILL_PAYLOAD_NONE:
+                break;
+            }
+
+            name = lc_dash_escape(lc_skill_get_name(skill));
+            desc = lc_dash_escape(lc_skill_get_description(skill));
+
+            triggers = lc_skill_get_triggers(skill);
+            joined   = (triggers != NULL) ? g_strjoinv(", ", triggers)
+                                          : g_strdup("");
+            trig     = lc_dash_escape(joined);
+
+            if (counts != NULL) {
+                runs = GPOINTER_TO_SIZE(
+                    g_hash_table_lookup(counts, lc_skill_get_name(skill)));
+            }
+
+            g_string_append_printf(body,
+                "<tr><td><code>%s</code></td>"
+                "<td><span class=\"pill %s\">%s</span></td>"
+                "<td class=\"right\">%" G_GSIZE_FORMAT "</td>"
+                "<td class=\"muted\">%s</td><td>%s</td></tr>",
+                name,
+                g_strcmp0(kind, "none") == 0 ? "muted" : pill,
+                kind, runs, trig, desc);
+        }
+
+        g_string_append(body, "</tbody></table></div>");
+    }
+
+    g_string_append(body, "</div>");
+
+    /* Recent activations, newest first. */
+    if (self->database != NULL && lc_database_is_open(self->database)) {
+        g_autoptr(GPtrArray) runs = NULL;
+
+        runs = lc_database_query_skill_runs(self->database, NULL, NULL,
+                                            0, 50, NULL);
+
+        g_string_append(body,
+            "<div class=\"panel\"><div class=\"panel-head\">"
+            "Recent activations</div>");
+
+        if (runs == NULL || runs->len == 0) {
+            g_autofree gchar *empty =
+                lc_dash_empty_state("No skill has fired yet.");
+            g_string_append(body, empty);
+        } else {
+            static const gchar * const hdr[] = {
+                "When", "Skill", "Trigger", "Channel", "Room", NULL
+            };
+            g_autofree gchar *open = lc_dash_table_open(hdr);
+            guint             i;
+
+            g_string_append(body, open);
+
+            for (i = 0; i < runs->len; i++) {
+                LcDbSkillRun     *r = g_ptr_array_index(runs, i);
+                g_autofree gchar *when = fmt_time(r->recorded_at);
+                g_autofree gchar *sn = lc_dash_escape(r->skill_name);
+                g_autofree gchar *tg = lc_dash_escape(r->trigger_matched);
+                g_autofree gchar *ch = lc_dash_escape(r->channel);
+                g_autofree gchar *rm = lc_dash_escape(r->room);
+
+                g_string_append_printf(body,
+                    "<tr><td class=\"muted\">%s</td><td><code>%s</code></td>"
+                    "<td>%s</td><td>%s</td><td>%s</td></tr>",
+                    when, sn, tg, ch, rm);
+            }
+
+            g_string_append(body, "</tbody></table></div>");
+        }
+
+        g_string_append(body, "</div>");
+    }
+
+    page = lc_dash_page("skills", "Skills", body->str, self->api_port);
+    g_string_free(body, TRUE);
+
+    return html_response(g_steal_pointer(&page));
+}
+
+/* ------------------------------------------------------------------ */
+/* Costs                                                               */
+/* ------------------------------------------------------------------ */
+
+static HtmxResponse *
+page_costs(HtmxRequest *request, GHashTable *params, gpointer user_data)
+{
+    LcDashPages          *self = user_data;
+    GString              *body;
+    g_autofree gchar     *page = NULL;
+    g_autoptr(GPtrArray)  rows = NULL;
+    g_autoptr(GHashTable) by_model = NULL;
+    gint64                total_cost = 0;
+
+    (void)request;
+    (void)params;
+
+    body = g_string_new(NULL);
+
+    if (self->database == NULL || !lc_database_is_open(self->database)) {
+        g_autofree gchar *empty =
+            lc_dash_empty_state("No database configured.");
+        g_string_append_printf(body, "<div class=\"panel\">%s</div>", empty);
+        page = lc_dash_page("costs", "Costs", body->str, self->api_port);
+        g_string_free(body, TRUE);
+        return html_response(g_steal_pointer(&page));
+    }
+
+    rows = lc_database_query_token_usage(self->database, NULL, NULL,
+                                         0, 0, NULL);
+
+    if (rows == NULL || rows->len == 0) {
+        g_autofree gchar *empty = lc_dash_empty_state(
+            "No usage recorded yet.");
+        g_string_append_printf(body, "<div class=\"panel\">%s</div>", empty);
+    } else {
+        static const gchar * const hdr[] = {
+            "Model", "Turns", "Input", "Output", "Cost", NULL
+        };
+        g_autofree gchar *open = NULL;
+        GHashTableIter    iter;
+        gpointer          k, v;
+        guint             i;
+
+        by_model = g_hash_table_new_full(g_str_hash, g_str_equal,
+                                         g_free, g_free);
+
+        for (i = 0; i < rows->len; i++) {
+            LcDbTokenUsage *r = g_ptr_array_index(rows, i);
+            const gchar    *key = r->model != NULL ? r->model : "(unknown)";
+            gint64         *agg;
+
+            agg = g_hash_table_lookup(by_model, key);
+            if (agg == NULL) {
+                agg = g_new0(gint64, 4);
+                g_hash_table_insert(by_model, g_strdup(key), agg);
+            }
+            agg[0] += 1;                   /* turns  */
+            agg[1] += r->input_tokens;     /* input  */
+            agg[2] += r->output_tokens;    /* output */
+            agg[3] += r->cost_usd_micros;  /* cost   */
+
+            total_cost += r->cost_usd_micros;
+        }
+
+        g_string_append(body,
+            "<div class=\"panel\"><div class=\"panel-head\">"
+            "Spend by model</div>");
+
+        open = lc_dash_table_open(hdr);
+        g_string_append(body, open);
+
+        g_hash_table_iter_init(&iter, by_model);
+        while (g_hash_table_iter_next(&iter, &k, &v)) {
+            gint64           *agg = v;
+            g_autofree gchar *model = lc_dash_escape((const gchar *)k);
+            g_autofree gchar *cost = fmt_usd(agg[3]);
+
+            g_string_append_printf(body,
+                "<tr><td><code>%s</code></td>"
+                "<td class=\"right\">%" G_GINT64_FORMAT "</td>"
+                "<td class=\"right\">%" G_GINT64_FORMAT "</td>"
+                "<td class=\"right\">%" G_GINT64_FORMAT "</td>"
+                "<td class=\"right\">%s</td></tr>",
+                model, agg[0], agg[1], agg[2], cost);
+        }
+
+        g_string_append(body, "</tbody></table></div></div>");
+
+        {
+            g_autofree gchar *total = fmt_usd(total_cost);
+
+            g_string_append(body, "<div class=\"cards\">");
+            g_string_append_printf(body,
+                "<div class=\"card\"><div class=\"label\">Total</div>"
+                "<div class=\"value\">%s</div></div>", total);
+            g_string_append_printf(body,
+                "<div class=\"card\"><div class=\"label\">Turns</div>"
+                "<div class=\"value\">%u</div></div>", rows->len);
+            g_string_append(body, "</div>");
+
+            /* A zero total means one of two very different things. */
+            if (total_cost == 0) {
+                g_string_append(body,
+                    "<p class=\"muted\">Every recorded turn used a model "
+                    "with no price in the table, so this is "
+                    "&ldquo;nothing priced&rdquo; rather than "
+                    "&ldquo;nothing spent&rdquo;. Add a "
+                    "<code>pricing:</code> section to config.yaml.</p>");
+            }
+        }
+    }
+
+    page = lc_dash_page("costs", "Costs", body->str, self->api_port);
+    g_string_free(body, TRUE);
+
+    return html_response(g_steal_pointer(&page));
+}
+
+/* ------------------------------------------------------------------ */
+/* Subagent                                                            */
+/* ------------------------------------------------------------------ */
+
+static HtmxResponse *
+page_subagent(HtmxRequest *request, GHashTable *params, gpointer user_data)
+{
+    LcDashPages          *self = user_data;
+    GString              *body;
+    g_autofree gchar     *page = NULL;
+    g_autoptr(GPtrArray)  jobs = NULL;
+
+    (void)request;
+    (void)params;
+
+    body = g_string_new("<div class=\"panel\">"
+                        "<div class=\"panel-head\">Background jobs</div>");
+
+    if (self->subagent == NULL || !lc_subagent_is_enabled(self->subagent)) {
+        g_autofree gchar *empty = lc_dash_empty_state(
+            "Subagent is disabled. Set ai.subagent.enabled: true "
+            "in config.yaml.");
+        g_string_append(body, empty);
+    } else {
+        jobs = lc_subagent_list_jobs(self->subagent, NULL);
+
+        if (jobs == NULL || jobs->len == 0) {
+            g_autofree gchar *empty = lc_dash_empty_state("No jobs.");
+            g_string_append(body, empty);
+        } else {
+            static const gchar * const hdr[] = {
+                "Job", "Status", "Exit", "Started", "Origin", "Command",
+                NULL
+            };
+            g_autofree gchar *open = lc_dash_table_open(hdr);
+            guint             i;
+
+            g_string_append(body, open);
+
+            for (i = 0; i < jobs->len; i++) {
+                LcSubagentJob    *job = g_ptr_array_index(jobs, i);
+                g_autofree gchar *id = NULL;
+                g_autofree gchar *cmd = NULL;
+                g_autofree gchar *origin = NULL;
+                g_autofree gchar *when = NULL;
+                const gchar      *status;
+                const gchar      *pill;
+
+                status = lc_subagent_status_to_string(
+                    lc_subagent_job_get_status(job));
+
+                switch (lc_subagent_job_get_status(job)) {
+                case LC_SUBAGENT_STATUS_DONE:    pill = "ok";   break;
+                case LC_SUBAGENT_STATUS_RUNNING: pill = "warn"; break;
+                default:                         pill = "bad";  break;
+                }
+
+                id  = lc_dash_escape(lc_subagent_job_get_id(job));
+                cmd = lc_dash_escape(lc_subagent_job_get_command(job));
+                when = fmt_time(lc_subagent_job_get_started_at(job));
+
+                {
+                    const gchar *ch = lc_subagent_job_get_origin_channel(job);
+                    const gchar *rm = lc_subagent_job_get_origin_room(job);
+                    g_autofree gchar *raw = NULL;
+
+                    raw = g_strdup_printf("%s%s%s",
+                                          ch != NULL ? ch : "—",
+                                          rm != NULL ? " / " : "",
+                                          rm != NULL ? rm : "");
+                    origin = lc_dash_escape(raw);
+                }
+
+                g_string_append_printf(body,
+                    "<tr><td><code>%s</code></td>"
+                    "<td><span class=\"pill %s\">%s</span></td>"
+                    "<td class=\"right\">%d</td>"
+                    "<td class=\"muted\">%s</td>"
+                    "<td>%s</td><td><pre>%s</pre></td></tr>",
+                    id, pill, status,
+                    lc_subagent_job_get_exit_code(job),
+                    when, origin, cmd);
+            }
+
+            g_string_append(body, "</tbody></table></div>");
+        }
+    }
+
+    g_string_append(body, "</div>");
+
+    page = lc_dash_page("subagent", "Subagent", body->str, self->api_port);
+    g_string_free(body, TRUE);
+
+    return html_response(g_steal_pointer(&page));
+}
+
+/* ------------------------------------------------------------------ */
+/* Cron                                                                */
+/* ------------------------------------------------------------------ */
+
+static HtmxResponse *
+page_cron(HtmxRequest *request, GHashTable *params, gpointer user_data)
+{
+    LcDashPages      *self = user_data;
+    GString          *body;
+    g_autofree gchar *page = NULL;
+    GPtrArray        *jobs = NULL;
+
+    (void)request;
+    (void)params;
+
+    body = g_string_new("<div class=\"panel\">"
+                        "<div class=\"panel-head\">Scheduled jobs</div>");
+
+    if (self->config != NULL)
+        jobs = lc_config_get_cron_jobs(self->config);
+
+    if (jobs == NULL || jobs->len == 0) {
+        g_autofree gchar *empty =
+            lc_dash_empty_state("No cron jobs configured.");
+        g_string_append(body, empty);
+    } else {
+        static const gchar * const hdr[] = {
+            "Name", "Enabled", "Schedule", "Interval", NULL
+        };
+        g_autofree gchar *open = lc_dash_table_open(hdr);
+        guint             i;
+
+        g_string_append(body, open);
+
+        for (i = 0; i < jobs->len; i++) {
+            const LcCronJob  *j = g_ptr_array_index(jobs, i);
+            g_autofree gchar *name = lc_dash_escape(lc_cron_job_get_name(j));
+            g_autofree gchar *sched =
+                lc_dash_escape(lc_cron_job_get_schedule(j));
+            gboolean          on = lc_cron_job_get_enabled(j);
+
+            g_string_append_printf(body,
+                "<tr><td><code>%s</code></td>"
+                "<td><span class=\"pill %s\">%s</span></td>"
+                "<td>%s</td>"
+                "<td class=\"right\">%us</td></tr>",
+                name,
+                on ? "ok" : "muted", on ? "yes" : "no",
+                sched[0] != '\0' ? sched : "—",
+                lc_cron_job_get_interval_seconds(j));
+        }
+
+        g_string_append(body, "</tbody></table></div>");
+    }
+
+    g_string_append(body, "</div>");
+
+    page = lc_dash_page("cron", "Cron", body->str, self->api_port);
+    g_string_free(body, TRUE);
+
+    return html_response(g_steal_pointer(&page));
+}
+
+/* ------------------------------------------------------------------ */
+/* Messages                                                            */
+/* ------------------------------------------------------------------ */
+
+static HtmxResponse *
+page_messages(HtmxRequest *request, GHashTable *params, gpointer user_data)
+{
+    LcDashPages          *self = user_data;
+    GString              *body;
+    g_autofree gchar     *page = NULL;
+    g_autoptr(GPtrArray)  rows = NULL;
+
+    (void)request;
+    (void)params;
+
+    body = g_string_new("<div class=\"panel\">"
+                        "<div class=\"panel-head\">In-flight messages"
+                        "</div>");
+
+    if (self->database != NULL && lc_database_is_open(self->database))
+        rows = lc_database_load_messages(self->database, NULL);
+
+    if (rows == NULL || rows->len == 0) {
+        g_autofree gchar *empty =
+            lc_dash_empty_state("Nothing in flight.");
+        g_string_append(body, empty);
+    } else {
+        static const gchar * const hdr[] = {
+            "ID", "Session", "Channel", "Room", "Sender", "Received", NULL
+        };
+        g_autofree gchar *open = lc_dash_table_open(hdr);
+        guint             i;
+
+        g_string_append(body, open);
+
+        for (i = 0; i < rows->len; i++) {
+            LcDbMessage      *m = g_ptr_array_index(rows, i);
+            g_autofree gchar *id = lc_dash_escape(m->id);
+            g_autofree gchar *sk = lc_dash_escape(m->session_key);
+            g_autofree gchar *ch = lc_dash_escape(m->channel);
+            g_autofree gchar *rm = lc_dash_escape(m->room);
+            g_autofree gchar *sn = lc_dash_escape(m->sender);
+            g_autofree gchar *when = fmt_time(m->received_at);
+
+            g_string_append_printf(body,
+                "<tr><td><code>%s</code></td><td><code>%s</code></td>"
+                "<td>%s</td><td>%s</td><td>%s</td>"
+                "<td class=\"muted\">%s</td></tr>",
+                id, sk, ch, rm, sn, when);
+        }
+
+        g_string_append(body, "</tbody></table></div>");
+    }
+
+    g_string_append(body, "</div>");
+
+    page = lc_dash_page("messages", "Messages", body->str, self->api_port);
+    g_string_free(body, TRUE);
+
+    return html_response(g_steal_pointer(&page));
+}
+
+/* ------------------------------------------------------------------ */
+/* Audit                                                               */
+/* ------------------------------------------------------------------ */
+
+static HtmxResponse *
+page_audit(HtmxRequest *request, GHashTable *params, gpointer user_data)
+{
+    LcDashPages          *self = user_data;
+    GString              *body;
+    g_autofree gchar     *page = NULL;
+    g_autoptr(GPtrArray)  rows = NULL;
+
+    (void)request;
+    (void)params;
+
+    body = g_string_new("<div class=\"panel\">"
+                        "<div class=\"panel-head\">Recent activity</div>");
+
+    if (self->database != NULL && lc_database_is_open(self->database))
+        rows = lc_database_query_audit(self->database, NULL, NULL, NULL,
+                                       0, 100, NULL);
+
+    if (rows == NULL || rows->len == 0) {
+        g_autofree gchar *empty =
+            lc_dash_empty_state("No audit entries.");
+        g_string_append(body, empty);
+    } else {
+        static const gchar * const hdr[] = {
+            "When", "Action", "Channel", "Room", "Sender", "Detail", NULL
+        };
+        g_autofree gchar *open = lc_dash_table_open(hdr);
+        guint             i;
+
+        g_string_append(body, open);
+
+        for (i = 0; i < rows->len; i++) {
+            LcDbAuditEntry   *e = g_ptr_array_index(rows, i);
+            g_autofree gchar *when = fmt_time(e->timestamp);
+            g_autofree gchar *act = lc_dash_escape(e->action);
+            g_autofree gchar *ch = lc_dash_escape(e->channel);
+            g_autofree gchar *rm = lc_dash_escape(e->room);
+            g_autofree gchar *sn = lc_dash_escape(e->sender);
+            g_autofree gchar *dt = lc_dash_escape(e->detail);
+
+            g_string_append_printf(body,
+                "<tr><td class=\"muted\">%s</td><td><code>%s</code></td>"
+                "<td>%s</td><td>%s</td><td>%s</td>"
+                "<td><pre>%s</pre></td></tr>",
+                when, act, ch, rm, sn, dt);
+        }
+
+        g_string_append(body, "</tbody></table></div>");
+    }
+
+    g_string_append(body, "</div>");
+
+    page = lc_dash_page("audit", "Audit", body->str, self->api_port);
+    g_string_free(body, TRUE);
+
+    return html_response(g_steal_pointer(&page));
+}
+
+/* ------------------------------------------------------------------ */
+/* Public API                                                          */
+/* ------------------------------------------------------------------ */
+
+LcDashPages *
+lc_dash_pages_new(gpointer database,
+                  gpointer session_manager,
+                  gpointer skill_manager,
+                  gpointer subagent,
+                  gpointer message_tracker,
+                  gpointer config,
+                  gint64   start_time)
+{
+    LcDashPages *self;
+
+    self = g_new0(LcDashPages, 1);
+    self->router          = htmx_router_new();
+    self->database        = database;
+    self->session_manager = session_manager;
+    self->skill_manager   = skill_manager;
+    self->subagent        = subagent;
+    self->message_tracker = message_tracker;
+    self->config          = config;
+    self->start_time      = start_time;
+
+    /* Read once at construction: the visualizer link needs the API
+     * server's port, which differs from ours and is configurable. */
+    self->api_port = (config != NULL)
+        ? lc_config_get_api_port(config)
+        : 0;
+
+    htmx_router_get(self->router, "/",          page_overview, self);
+    htmx_router_get(self->router, "/sessions",  page_sessions, self);
+    htmx_router_get(self->router, "/skills",    page_skills,   self);
+    htmx_router_get(self->router, "/costs",     page_costs,    self);
+    htmx_router_get(self->router, "/subagent",  page_subagent, self);
+    htmx_router_get(self->router, "/cron",      page_cron,     self);
+    htmx_router_get(self->router, "/messages",  page_messages, self);
+    htmx_router_get(self->router, "/audit",     page_audit,    self);
+
+    return self;
+}
+
+void
+lc_dash_pages_free(LcDashPages *self)
+{
+    if (self == NULL)
+        return;
+
+    g_clear_object(&self->router);
+    g_free(self);
+}
+
+void
+lc_dash_pages_set_late_subsystems(LcDashPages *self,
+                                  gpointer     skill_manager,
+                                  gpointer     subagent,
+                                  gpointer     message_tracker)
+{
+    g_return_if_fail(self != NULL);
+
+    self->skill_manager   = skill_manager;
+    self->subagent        = subagent;
+    self->message_tracker = message_tracker;
+}
+
+gboolean
+lc_dash_pages_dispatch(LcDashPages       *self,
+                       SoupServerMessage *msg)
+{
+    g_autoptr(HtmxRequest)  request = NULL;
+    g_autoptr(HtmxResponse) response = NULL;
+    GHashTable             *route_params = NULL;
+
+    g_return_val_if_fail(self != NULL, FALSE);
+    g_return_val_if_fail(msg != NULL, FALSE);
+
+    request = htmx_request_new_from_message(msg);
+    if (request == NULL)
+        return FALSE;
+
+    response = htmx_router_match(self->router, request, &route_params);
+    g_clear_pointer(&route_params, g_hash_table_unref);
+
+    if (response == NULL)
+        return FALSE;
+
+    htmx_response_apply(response, msg);
+    return TRUE;
+}

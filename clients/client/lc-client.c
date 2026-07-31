@@ -1621,6 +1621,115 @@ lc_client_run_cron_job_finish (LcClient     *self,
 }
 
 /* ===================================================================== */
+/* Subagent scopes (Since 0.24.0)                                         */
+/* ===================================================================== */
+
+JsonNode *
+lc_client_list_subagent_jobs (LcClient  *self,
+                               GError   **error)
+{
+    g_autoptr(SoupMessage)  msg    = NULL;
+    g_autoptr(GInputStream) stream = NULL;
+
+    g_return_val_if_fail (LC_IS_CLIENT (self), NULL);
+
+    msg    = build_request (self, "GET", "/api/v1/subagent", NULL);
+    stream = soup_session_send (self->session, msg, NULL, error);
+    if (stream == NULL) return NULL;
+    return parse_response_json (msg, stream, error);
+}
+
+JsonNode *
+lc_client_get_subagent_job (LcClient    *self,
+                             const gchar *job_id,
+                             GError     **error)
+{
+    g_autofree gchar       *enc    = NULL;
+    g_autofree gchar       *path   = NULL;
+    g_autoptr(SoupMessage)  msg    = NULL;
+    g_autoptr(GInputStream) stream = NULL;
+
+    g_return_val_if_fail (LC_IS_CLIENT (self), NULL);
+    g_return_val_if_fail (job_id != NULL, NULL);
+
+    enc    = g_uri_escape_string (job_id, NULL, FALSE);
+    path   = g_strconcat ("/api/v1/subagent/", enc, NULL);
+    msg    = build_request (self, "GET", path, NULL);
+    stream = soup_session_send (self->session, msg, NULL, error);
+    if (stream == NULL) return NULL;
+    return parse_response_json (msg, stream, error);
+}
+
+JsonNode *
+lc_client_dispatch_subagent (LcClient    *self,
+                              const gchar *command,
+                              const gchar *label,
+                              const gchar *channel,
+                              const gchar *room,
+                              const gchar *thread,
+                              const gchar *session_key,
+                              GError     **error)
+{
+    g_autoptr(JsonBuilder)  builder = NULL;
+    g_autoptr(JsonNode)     body    = NULL;
+    g_autoptr(SoupMessage)  msg     = NULL;
+    g_autoptr(GInputStream) stream  = NULL;
+
+    g_return_val_if_fail (LC_IS_CLIENT (self), NULL);
+    g_return_val_if_fail (command != NULL, NULL);
+
+    builder = json_builder_new ();
+    json_builder_begin_object (builder);
+
+    json_builder_set_member_name (builder, "command");
+    json_builder_add_string_value (builder, command);
+
+    if (label != NULL) {
+        json_builder_set_member_name (builder, "label");
+        json_builder_add_string_value (builder, label);
+    }
+    if (channel != NULL) {
+        json_builder_set_member_name (builder, "channel");
+        json_builder_add_string_value (builder, channel);
+    }
+    if (room != NULL) {
+        json_builder_set_member_name (builder, "room");
+        json_builder_add_string_value (builder, room);
+    }
+    if (thread != NULL) {
+        json_builder_set_member_name (builder, "thread");
+        json_builder_add_string_value (builder, thread);
+    }
+    if (session_key != NULL) {
+        json_builder_set_member_name (builder, "session_key");
+        json_builder_add_string_value (builder, session_key);
+    }
+
+    json_builder_end_object (builder);
+    body = json_builder_get_root (builder);
+
+    msg    = build_request (self, "POST", "/api/v1/subagent", body);
+    stream = soup_session_send (self->session, msg, NULL, error);
+    if (stream == NULL) return NULL;
+    return parse_response_json (msg, stream, error);
+}
+
+JsonNode *
+lc_client_reap_subagent_jobs (LcClient  *self,
+                               GError   **error)
+{
+    g_autoptr(SoupMessage)  msg    = NULL;
+    g_autoptr(GInputStream) stream = NULL;
+
+    g_return_val_if_fail (LC_IS_CLIENT (self), NULL);
+
+    msg    = build_request (self, "POST", "/api/v1/subagent/reap", NULL);
+    stream = soup_session_send (self->session, msg, NULL, error);
+    if (stream == NULL) return NULL;
+    return parse_response_json (msg, stream, error);
+}
+
+/* ===================================================================== */
 /* Admin scope                                                            */
 /* ===================================================================== */
 

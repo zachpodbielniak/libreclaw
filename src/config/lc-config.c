@@ -48,6 +48,14 @@ struct _LcConfig {
     gboolean     session_allowed_parsed;
     GStrv        message_allowed_users;
     gboolean     message_allowed_parsed;
+    GStrv        subagent_allowed_users;
+    gboolean     subagent_allowed_parsed;
+    GPtrArray   *model_prices;
+    gboolean     model_prices_parsed;
+    GPtrArray   *budget_limits;
+    gboolean     budget_limits_parsed;
+    GStrv        skills_allowed_users;
+    gboolean     skills_allowed_parsed;
 
     /* AI model chain cache */
     GStrv        ai_models;
@@ -200,6 +208,10 @@ lc_config_dispose(GObject *object)
     g_clear_pointer(&self->plugins_dirs, g_strfreev);
     g_clear_pointer(&self->session_allowed_users, g_strfreev);
     g_clear_pointer(&self->message_allowed_users, g_strfreev);
+    g_clear_pointer(&self->subagent_allowed_users, g_strfreev);
+    g_clear_pointer(&self->model_prices, g_ptr_array_unref);
+    g_clear_pointer(&self->budget_limits, g_ptr_array_unref);
+    g_clear_pointer(&self->skills_allowed_users, g_strfreev);
     g_clear_pointer(&self->ai_models, g_strfreev);
     g_clear_pointer(&self->ai_providers, g_ptr_array_unref);
     g_clear_pointer(&self->agent_skills_dir, g_free);
@@ -274,6 +286,14 @@ lc_config_init(LcConfig *self)
     self->session_allowed_parsed  = FALSE;
     self->message_allowed_users   = NULL;
     self->message_allowed_parsed  = FALSE;
+    self->subagent_allowed_users  = NULL;
+    self->subagent_allowed_parsed = FALSE;
+    self->model_prices            = NULL;
+    self->model_prices_parsed     = FALSE;
+    self->budget_limits           = NULL;
+    self->budget_limits_parsed    = FALSE;
+    self->skills_allowed_users    = NULL;
+    self->skills_allowed_parsed   = FALSE;
     self->ai_models               = NULL;
     self->ai_providers            = NULL;
     self->ai_providers_parsed     = FALSE;
@@ -1028,7 +1048,10 @@ lc_config_get_ai_subagent_state_dir(LcConfig *self)
     val = yaml_mapping_get_string_member(sa, "state_dir");
     if (val == NULL || val[0] == '\0')
         return NULL;
-    return g_strdup(val);
+    /* The documented default in data/default-config.yaml is
+     * "~/.local/state/libreclaw/subagent", so a literal copy of it must
+     * not create a directory named "~" in the daemon's cwd. */
+    return expand_tilde(val);
 }
 
 gint
@@ -2817,6 +2840,354 @@ lc_config_get_message_command_allowed_users(LcConfig *self)
     self->message_allowed_users = parse_allowed_users(messages);
 
     return self->message_allowed_users;
+}
+
+GStrv
+lc_config_get_subagent_command_allowed_users(LcConfig *self)
+{
+    YamlMapping *ai;
+    YamlMapping *sa;
+
+    g_return_val_if_fail(LC_IS_CONFIG(self), NULL);
+
+    if (self->subagent_allowed_parsed)
+        return self->subagent_allowed_users;
+
+    self->subagent_allowed_parsed = TRUE;
+
+    if (self->root == NULL)
+        return NULL;
+
+    ai = yaml_mapping_get_mapping_member(self->root, "ai");
+    if (ai == NULL)
+        return NULL;
+
+    sa = yaml_mapping_get_mapping_member(ai, "subagent");
+    self->subagent_allowed_users = parse_allowed_users(sa);
+
+    return self->subagent_allowed_users;
+}
+
+/* ---- Skills execution (Since 0.24.0) ---- */
+
+gboolean
+lc_config_get_skills_execution_enabled(LcConfig *self)
+{
+    YamlMapping *skills;
+    YamlMapping *exec;
+    const gchar *val;
+
+    g_return_val_if_fail(LC_IS_CONFIG(self), FALSE);
+    if (self->root == NULL)
+        return FALSE;
+
+    skills = yaml_mapping_get_mapping_member(self->root, "skills");
+    if (skills == NULL)
+        return FALSE;
+
+    exec = yaml_mapping_get_mapping_member(skills, "execution");
+    if (exec == NULL)
+        return FALSE;
+
+    val = yaml_mapping_get_string_member(exec, "enabled");
+    if (val == NULL)
+        return FALSE;
+
+    return g_ascii_strcasecmp(val, "true") == 0 ||
+           g_ascii_strcasecmp(val, "yes")  == 0 ||
+           g_str_equal(val, "1");
+}
+
+GStrv
+lc_config_get_skills_command_allowed_users(LcConfig *self)
+{
+    YamlMapping *skills;
+
+    g_return_val_if_fail(LC_IS_CONFIG(self), NULL);
+
+    if (self->skills_allowed_parsed)
+        return self->skills_allowed_users;
+
+    self->skills_allowed_parsed = TRUE;
+
+    if (self->root == NULL)
+        return NULL;
+
+    skills = yaml_mapping_get_mapping_member(self->root, "skills");
+    self->skills_allowed_users = parse_allowed_users(skills);
+
+    return self->skills_allowed_users;
+}
+
+/* ---- Model pricing (Since 0.24.0) ---- */
+
+static void
+model_price_free(gpointer data)
+{
+    LcConfigModelPrice *p = data;
+
+    if (p == NULL)
+        return;
+
+    g_free(p->model);
+    g_slice_free(LcConfigModelPrice, p);
+}
+
+/*
+ * Reads a numeric member that may be written as a YAML float, an
+ * integer, or a quoted string.  yaml-glib hands scalars back as
+ * strings, so parse rather than assume a type.
+ */
+static gdouble
+price_member_to_double(YamlMapping *m, const gchar *key, gboolean *found)
+{
+    const gchar *val;
+    gchar       *end = NULL;
+    gdouble      parsed;
+
+    if (found != NULL)
+        *found = FALSE;
+
+    val = yaml_mapping_get_string_member(m, key);
+    if (val == NULL || val[0] == '\0')
+        return 0.0;
+
+    parsed = g_ascii_strtod(val, &end);
+    if (end == val)
+        return 0.0;
+
+    if (found != NULL)
+        *found = TRUE;
+    return parsed;
+}
+
+GPtrArray *
+lc_config_get_model_prices(LcConfig *self)
+{
+    YamlMapping  *pricing;
+    YamlSequence *models;
+    guint         len;
+    guint         i;
+
+    g_return_val_if_fail(LC_IS_CONFIG(self), NULL);
+
+    if (self->model_prices_parsed)
+        return self->model_prices;
+
+    self->model_prices_parsed = TRUE;
+
+    if (self->root == NULL)
+        return NULL;
+
+    pricing = yaml_mapping_get_mapping_member(self->root, "pricing");
+    if (pricing == NULL)
+        return NULL;
+
+    models = yaml_mapping_get_sequence_member(pricing, "models");
+    if (models == NULL)
+        return NULL;
+
+    len = yaml_sequence_get_length(models);
+    if (len == 0)
+        return NULL;
+
+    self->model_prices = g_ptr_array_new_with_free_func(model_price_free);
+
+    for (i = 0; i < len; i++) {
+        YamlNode           *node;
+        YamlMapping        *m;
+        LcConfigModelPrice *entry;
+        const gchar        *name;
+        const gchar        *free_val;
+        gboolean            have_in = FALSE;
+        gboolean            have_out = FALSE;
+        gdouble             in_price;
+        gdouble             out_price;
+
+        node = yaml_sequence_get_element(models, i);
+        if (node == NULL ||
+            yaml_node_get_node_type(node) != YAML_NODE_MAPPING)
+            continue;
+
+        m    = yaml_node_get_mapping(node);
+        name = yaml_mapping_get_string_member(m, "model");
+        if (name == NULL || name[0] == '\0') {
+            g_warning("pricing.models[%u] has no 'model' key; skipping", i);
+            continue;
+        }
+
+        in_price  = price_member_to_double(m, "input_per_mtok",  &have_in);
+        out_price = price_member_to_double(m, "output_per_mtok", &have_out);
+
+        entry = g_slice_new0(LcConfigModelPrice);
+        entry->model           = g_strdup(name);
+        entry->input_per_mtok  = in_price;
+        entry->output_per_mtok = out_price;
+
+        free_val = yaml_mapping_get_string_member(m, "free");
+        entry->is_free = (free_val != NULL) &&
+            (g_ascii_strcasecmp(free_val, "true") == 0 ||
+             g_ascii_strcasecmp(free_val, "yes")  == 0 ||
+             g_str_equal(free_val, "1"));
+
+        /* An entry with neither price nor an explicit free flag is
+         * almost certainly a typo, and silently pricing it at zero
+         * would understate spend.  Treat it as free but say so. */
+        if (!entry->is_free && !have_in && !have_out) {
+            g_warning("pricing.models[%u] ('%s') has no prices and is not "
+                      "marked free; treating as free", i, name);
+            entry->is_free = TRUE;
+        }
+
+        g_ptr_array_add(self->model_prices, entry);
+    }
+
+    return self->model_prices;
+}
+
+/* ---- Cost budget limits (Since 0.24.0) ---- */
+
+static void
+budget_limit_free(gpointer data)
+{
+    LcConfigBudgetLimit *b = data;
+
+    if (b == NULL)
+        return;
+
+    g_free(b->channel);
+    g_free(b->room);
+    g_slice_free(LcConfigBudgetLimit, b);
+}
+
+/*
+ * Reads "daily_limit_tokens" from a channel or room mapping.
+ *
+ * 0 means unlimited (the documented default), and is therefore
+ * indistinguishable from "absent" — both leave the budget unset for
+ * that scope, which is what LcCostBudget expects.
+ */
+static gint64
+read_daily_limit(YamlMapping *m)
+{
+    const gchar *val;
+    gchar       *end = NULL;
+    gint64       parsed;
+
+    if (m == NULL)
+        return 0;
+
+    val = yaml_mapping_get_string_member(m, "daily_limit_tokens");
+    if (val == NULL || val[0] == '\0')
+        return 0;
+
+    parsed = g_ascii_strtoll(val, &end, 10);
+    if (end == val || parsed < 0)
+        return 0;
+
+    return parsed;
+}
+
+typedef struct {
+    GPtrArray   *out;
+    const gchar *channel;
+} RoomLimitCtx;
+
+static void
+collect_room_limit(YamlMapping *mapping,
+                   const gchar *room_id,
+                   YamlNode    *node,
+                   gpointer     user_data)
+{
+    RoomLimitCtx        *ctx = user_data;
+    LcConfigBudgetLimit *entry;
+    gint64               limit;
+
+    (void)mapping;
+
+    if (node == NULL || yaml_node_get_node_type(node) != YAML_NODE_MAPPING)
+        return;
+
+    limit = read_daily_limit(yaml_node_get_mapping(node));
+    if (limit <= 0)
+        return;
+
+    entry = g_slice_new0(LcConfigBudgetLimit);
+    entry->channel           = g_strdup(ctx->channel);
+    entry->room              = g_strdup(room_id);
+    entry->daily_token_limit = limit;
+
+    g_ptr_array_add(ctx->out, entry);
+}
+
+static void
+collect_channel_limits(YamlMapping *mapping,
+                       const gchar *channel_id,
+                       YamlNode    *node,
+                       gpointer     user_data)
+{
+    GPtrArray    *out = user_data;
+    YamlMapping  *chan;
+    YamlMapping  *rooms;
+    gint64        limit;
+
+    (void)mapping;
+
+    if (node == NULL || yaml_node_get_node_type(node) != YAML_NODE_MAPPING)
+        return;
+
+    chan = yaml_node_get_mapping(node);
+
+    /* Channel-wide limit, applying to every room without its own. */
+    limit = read_daily_limit(chan);
+    if (limit > 0) {
+        LcConfigBudgetLimit *entry = g_slice_new0(LcConfigBudgetLimit);
+
+        entry->channel           = g_strdup(channel_id);
+        entry->room              = NULL;
+        entry->daily_token_limit = limit;
+        g_ptr_array_add(out, entry);
+    }
+
+    /* Per-room limits, which take precedence in LcCostBudget's lookup. */
+    rooms = yaml_mapping_get_mapping_member(chan, "rooms");
+    if (rooms != NULL) {
+        RoomLimitCtx ctx;
+
+        ctx.out     = out;
+        ctx.channel = channel_id;
+        yaml_mapping_foreach_member(rooms, collect_room_limit, &ctx);
+    }
+}
+
+GPtrArray *
+lc_config_get_budget_limits(LcConfig *self)
+{
+    YamlMapping *budget;
+
+    g_return_val_if_fail(LC_IS_CONFIG(self), NULL);
+
+    if (self->budget_limits_parsed)
+        return self->budget_limits;
+
+    self->budget_limits_parsed = TRUE;
+
+    if (self->root == NULL)
+        return NULL;
+
+    budget = yaml_mapping_get_mapping_member(self->root, "cost_budget");
+    if (budget == NULL)
+        return NULL;
+
+    self->budget_limits = g_ptr_array_new_with_free_func(budget_limit_free);
+
+    yaml_mapping_foreach_member(budget, collect_channel_limits,
+                                self->budget_limits);
+
+    if (self->budget_limits->len == 0)
+        g_clear_pointer(&self->budget_limits, g_ptr_array_unref);
+
+    return self->budget_limits;
 }
 
 /* ---- Heartbeat section ---- */

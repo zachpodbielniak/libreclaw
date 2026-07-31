@@ -73,4 +73,51 @@ lc_skill_manager_get_skill_count(LcSkillManager *self);
 gchar *
 lc_skill_manager_match(LcSkillManager *self, const gchar *body);
 
+/**
+ * lc_skill_manager_match_full:
+ * @self: an #LcSkillManager
+ * @body: the inbound message body
+ * @out_matched: (out) (optional) (transfer container) (element-type LcSkill):
+ *   the skills that fired, in match order.  The array borrows its
+ *   elements from the manager, so it must not outlive a rescan.
+ *
+ * Like lc_skill_manager_match(), but also reports *which* skills
+ * matched so the activation can be recorded.  lc_skill_manager_match()
+ * discards that, which is why skill runs could not be logged before.
+ *
+ * Returns: (transfer full) (nullable): the concatenated skill content
+ *   to prepend, or %NULL when nothing matched
+ *
+ * Since: 0.24.0
+ */
+gchar *
+lc_skill_manager_match_full(LcSkillManager  *self,
+                            const gchar     *body,
+                            GPtrArray      **out_matched);
+
+/**
+ * lc_skill_manager_get_skills:
+ * @self: an #LcSkillManager
+ *
+ * Returns: (transfer none) (element-type LcSkill): every loaded skill.
+ *   Borrowed from the manager and invalidated by a rescan.
+ *
+ * Since: 0.24.0
+ */
+GPtrArray *
+lc_skill_manager_get_skills(LcSkillManager *self);
+
+/**
+ * lc_skill_manager_get_skill_by_name:
+ * @self: an #LcSkillManager
+ * @name: the skill name from its frontmatter, matched case-insensitively
+ *
+ * Returns: (transfer none) (nullable): the skill, or %NULL
+ *
+ * Since: 0.24.0
+ */
+const LcSkill *
+lc_skill_manager_get_skill_by_name(LcSkillManager *self,
+                                   const gchar    *name);
+
 G_END_DECLS

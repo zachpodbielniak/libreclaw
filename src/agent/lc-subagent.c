@@ -56,6 +56,140 @@ G_DEFINE_QUARK(lc-subagent-error-quark, lc_subagent_error)
 /* Object                                                         */
 /* ────────────────────────────────────────────────────────────── */
 
+/* ────────────────────────────────────────────────────────────── */
+/* Job descriptor (boxed)                                         */
+/* ────────────────────────────────────────────────────────────── */
+
+struct _LcSubagentJob {
+    gchar            *id;
+    gchar            *command;
+    gchar            *label;
+    gchar            *origin_channel;
+    gchar            *origin_room;
+    gchar            *origin_thread;
+    gchar            *session_key;
+    gint64            started_at;
+    LcSubagentStatus  status;
+    gint              exit_code;
+};
+
+G_DEFINE_BOXED_TYPE(LcSubagentJob, lc_subagent_job,
+                    lc_subagent_job_copy, lc_subagent_job_free)
+
+LcSubagentJob *
+lc_subagent_job_copy(const LcSubagentJob *job)
+{
+    LcSubagentJob *copy;
+
+    if (job == NULL)
+        return NULL;
+
+    copy = g_slice_new0(LcSubagentJob);
+    copy->id             = g_strdup(job->id);
+    copy->command        = g_strdup(job->command);
+    copy->label          = g_strdup(job->label);
+    copy->origin_channel = g_strdup(job->origin_channel);
+    copy->origin_room    = g_strdup(job->origin_room);
+    copy->origin_thread  = g_strdup(job->origin_thread);
+    copy->session_key    = g_strdup(job->session_key);
+    copy->started_at     = job->started_at;
+    copy->status         = job->status;
+    copy->exit_code      = job->exit_code;
+    return copy;
+}
+
+void
+lc_subagent_job_free(LcSubagentJob *job)
+{
+    if (job == NULL)
+        return;
+
+    g_free(job->id);
+    g_free(job->command);
+    g_free(job->label);
+    g_free(job->origin_channel);
+    g_free(job->origin_room);
+    g_free(job->origin_thread);
+    g_free(job->session_key);
+    g_slice_free(LcSubagentJob, job);
+}
+
+const gchar *
+lc_subagent_job_get_id(const LcSubagentJob *job)
+{
+    g_return_val_if_fail(job != NULL, NULL);
+    return job->id;
+}
+
+const gchar *
+lc_subagent_job_get_command(const LcSubagentJob *job)
+{
+    g_return_val_if_fail(job != NULL, NULL);
+    return job->command;
+}
+
+const gchar *
+lc_subagent_job_get_label(const LcSubagentJob *job)
+{
+    g_return_val_if_fail(job != NULL, NULL);
+    return job->label;
+}
+
+const gchar *
+lc_subagent_job_get_origin_channel(const LcSubagentJob *job)
+{
+    g_return_val_if_fail(job != NULL, NULL);
+    return job->origin_channel;
+}
+
+const gchar *
+lc_subagent_job_get_origin_room(const LcSubagentJob *job)
+{
+    g_return_val_if_fail(job != NULL, NULL);
+    return job->origin_room;
+}
+
+const gchar *
+lc_subagent_job_get_origin_thread(const LcSubagentJob *job)
+{
+    g_return_val_if_fail(job != NULL, NULL);
+    return job->origin_thread;
+}
+
+const gchar *
+lc_subagent_job_get_session_key(const LcSubagentJob *job)
+{
+    g_return_val_if_fail(job != NULL, NULL);
+    return job->session_key;
+}
+
+gint64
+lc_subagent_job_get_started_at(const LcSubagentJob *job)
+{
+    g_return_val_if_fail(job != NULL, 0);
+    return job->started_at;
+}
+
+LcSubagentStatus
+lc_subagent_job_get_status(const LcSubagentJob *job)
+{
+    g_return_val_if_fail(job != NULL, LC_SUBAGENT_STATUS_DEAD);
+    return job->status;
+}
+
+gint
+lc_subagent_job_get_exit_code(const LcSubagentJob *job)
+{
+    g_return_val_if_fail(job != NULL, -1);
+    return job->exit_code;
+}
+
+/* ────────────────────────────────────────────────────────────── */
+/* Object                                                         */
+/* ────────────────────────────────────────────────────────────── */
+
+#define LC_SUBAGENT_DEFAULT_SWEEP_SECS 30u
+
 struct _LcSubagent {
     GObject parent_instance;
 
@@ -64,9 +198,35 @@ struct _LcSubagent {
     gchar    *jobs_dir;
     gchar    *lock_path;
     guint     max_concurrent_jobs;
+    guint64   job_ttl_seconds;
+
+    /* completion watch */
+    GFileMonitor *monitor;
+    guint         sweep_source_id;
+    guint         sweep_idle_id;
+    guint         sweep_interval;
+    GHashTable   *announced;   /* job id -> NULL, already signalled */
+    gboolean      reap_in_flight;
 };
 
+enum {
+    SIGNAL_JOB_COMPLETED,
+    N_SIGNALS
+};
+
+static guint signals[N_SIGNALS];
+
 G_DEFINE_FINAL_TYPE(LcSubagent, lc_subagent, G_TYPE_OBJECT)
+
+static void
+lc_subagent_dispose(GObject *object)
+{
+    LcSubagent *self = LC_SUBAGENT(object);
+
+    lc_subagent_stop_watch(self);
+
+    G_OBJECT_CLASS(lc_subagent_parent_class)->dispose(object);
+}
 
 static void
 lc_subagent_finalize(GObject *object)
@@ -76,6 +236,7 @@ lc_subagent_finalize(GObject *object)
     g_free(self->state_dir);
     g_free(self->jobs_dir);
     g_free(self->lock_path);
+    g_clear_pointer(&self->announced, g_hash_table_unref);
 
     G_OBJECT_CLASS(lc_subagent_parent_class)->finalize(object);
 }
@@ -84,7 +245,28 @@ static void
 lc_subagent_class_init(LcSubagentClass *klass)
 {
     GObjectClass *object_class = G_OBJECT_CLASS(klass);
+
+    object_class->dispose  = lc_subagent_dispose;
     object_class->finalize = lc_subagent_finalize;
+
+    /**
+     * LcSubagent::job-completed:
+     * @self: the #LcSubagent
+     * @job: (type LcSubagentJob): the finished job
+     *
+     * Emitted once per job when it reaches a terminal state, provided
+     * lc_subagent_start_watch() is active.  A job that finished while
+     * this process was not running is announced on the first sweep
+     * after the watch starts.
+     *
+     * Since: 0.24.0
+     */
+    signals[SIGNAL_JOB_COMPLETED] = g_signal_new(
+        "job-completed",
+        G_TYPE_FROM_CLASS(klass),
+        G_SIGNAL_RUN_LAST,
+        0, NULL, NULL, NULL,
+        G_TYPE_NONE, 1, LC_TYPE_SUBAGENT_JOB);
 }
 
 static void
@@ -95,6 +277,14 @@ lc_subagent_init(LcSubagent *self)
     self->jobs_dir            = NULL;
     self->lock_path           = NULL;
     self->max_concurrent_jobs = 0;
+    self->job_ttl_seconds     = 0;
+    self->monitor             = NULL;
+    self->sweep_source_id     = 0;
+    self->sweep_idle_id       = 0;
+    self->sweep_interval      = LC_SUBAGENT_DEFAULT_SWEEP_SECS;
+    self->announced           = g_hash_table_new_full(
+        g_str_hash, g_str_equal, g_free, NULL);
+    self->reap_in_flight      = FALSE;
 }
 
 LcSubagent *
@@ -112,6 +302,56 @@ lc_subagent_new(gboolean      enabled,
     self->jobs_dir            = g_build_filename(state_dir, "jobs", NULL);
     self->lock_path           = g_build_filename(state_dir, ".lock", NULL);
     self->max_concurrent_jobs = max_concurrent_jobs;
+    return self;
+}
+
+/* Defaults mirrored by clients/cli/lc-subagent-cli.c. */
+#define LC_SUBAGENT_DEFAULT_MAX_JOBS 4u
+#define LC_SUBAGENT_DEFAULT_TTL_SECS 3600u
+
+/* $XDG_STATE_HOME/libreclaw/subagent, else ~/.local/state/... */
+static gchar *
+default_state_dir(void)
+{
+    const gchar *xdg = g_getenv("XDG_STATE_HOME");
+
+    if (xdg != NULL && xdg[0] != '\0')
+        return g_build_filename(xdg, "libreclaw", "subagent", NULL);
+
+    return g_build_filename(g_get_home_dir(),
+                            ".local", "state", "libreclaw", "subagent",
+                            NULL);
+}
+
+LcSubagent *
+lc_subagent_new_from_config(LcConfig *config)
+{
+    LcSubagent       *self;
+    g_autofree gchar *state_dir = NULL;
+    gboolean          enabled   = FALSE;
+    guint             max_jobs  = LC_SUBAGENT_DEFAULT_MAX_JOBS;
+    guint64           ttl       = LC_SUBAGENT_DEFAULT_TTL_SECS;
+
+    if (config != NULL) {
+        gint val;
+
+        enabled   = lc_config_get_ai_subagent_enabled(config);
+        state_dir = lc_config_get_ai_subagent_state_dir(config);
+
+        val = lc_config_get_ai_subagent_max_concurrent_jobs(config);
+        if (val >= 0)
+            max_jobs = (guint)val;
+
+        val = lc_config_get_ai_subagent_job_ttl_seconds(config);
+        if (val >= 0)
+            ttl = (guint64)val;
+    }
+
+    if (state_dir == NULL)
+        state_dir = default_state_dir();
+
+    self = lc_subagent_new(enabled, state_dir, max_jobs);
+    lc_subagent_set_job_ttl_seconds(self, ttl);
     return self;
 }
 
@@ -248,13 +488,41 @@ job_done_path(LcSubagent *self, const gchar *job_id)
     return g_strdup_printf("%s/%s.done", self->jobs_dir, job_id);
 }
 
+/*
+ * Optional string members are omitted entirely when NULL rather than
+ * written as JSON null, so a record dispatched without routing metadata
+ * is byte-identical to what pre-0.24.0 wrote.
+ */
+static void
+add_optional_member(JsonBuilder *b,
+                    const gchar *name,
+                    const gchar *value)
+{
+    if (value == NULL || value[0] == '\0')
+        return;
+    json_builder_set_member_name(b, name);
+    json_builder_add_string_value(b, value);
+}
+
+typedef struct {
+    gchar *command;
+    gchar *label;
+    gchar *origin_channel;
+    gchar *origin_room;
+    gchar *origin_thread;
+    gchar *session_key;
+    pid_t  pid;
+    gint64 started_at;
+} JobRecord;
+
 static gboolean
-write_state_file(const gchar  *path,
-                 const gchar  *id,
-                 pid_t         pid,
-                 const gchar  *command,
-                 gint64        started_at,
-                 GError      **error)
+write_state_file(const gchar     *path,
+                 const gchar     *id,
+                 pid_t            pid,
+                 const gchar     *command,
+                 gint64           started_at,
+                 const JobRecord *meta,
+                 GError         **error)
 {
     g_autoptr(JsonBuilder) b = json_builder_new();
     g_autoptr(JsonGenerator) gen = json_generator_new();
@@ -271,6 +539,15 @@ write_state_file(const gchar  *path,
     json_builder_add_string_value(b, command);
     json_builder_set_member_name(b, "started_at");
     json_builder_add_int_value(b, started_at);
+
+    if (meta != NULL) {
+        add_optional_member(b, "label",          meta->label);
+        add_optional_member(b, "origin_channel", meta->origin_channel);
+        add_optional_member(b, "origin_room",    meta->origin_room);
+        add_optional_member(b, "origin_thread",  meta->origin_thread);
+        add_optional_member(b, "session_key",    meta->session_key);
+    }
+
     json_builder_end_object(b);
 
     root = json_builder_get_root(b);
@@ -283,18 +560,33 @@ write_state_file(const gchar  *path,
     return TRUE;
 }
 
-typedef struct {
-    gchar *command;
-    pid_t  pid;
-    gint64 started_at;
-} JobRecord;
-
 static void
 job_record_clear(JobRecord *rec)
 {
     if (rec == NULL)
         return;
-    g_clear_pointer(&rec->command, g_free);
+    g_clear_pointer(&rec->command,        g_free);
+    g_clear_pointer(&rec->label,          g_free);
+    g_clear_pointer(&rec->origin_channel, g_free);
+    g_clear_pointer(&rec->origin_room,    g_free);
+    g_clear_pointer(&rec->origin_thread,  g_free);
+    g_clear_pointer(&rec->session_key,    g_free);
+}
+
+/* Reads an optional string member, returning NULL when absent or not a
+ * string.  Records written before 0.24.0 simply have none of these. */
+static gchar *
+dup_optional_member(JsonObject  *obj,
+                    const gchar *name)
+{
+    const gchar *val;
+
+    if (!json_object_has_member(obj, name))
+        return NULL;
+    val = json_object_get_string_member_with_default(obj, name, NULL);
+    if (val == NULL || val[0] == '\0')
+        return NULL;
+    return g_strdup(val);
 }
 
 static gboolean
@@ -326,6 +618,12 @@ read_state_file(const gchar  *path,
     out->pid        = (pid_t)json_object_get_int_member(obj, "pid");
     out->command    = g_strdup(json_object_get_string_member(obj, "command"));
     out->started_at = json_object_get_int_member(obj, "started_at");
+
+    out->label          = dup_optional_member(obj, "label");
+    out->origin_channel = dup_optional_member(obj, "origin_channel");
+    out->origin_room    = dup_optional_member(obj, "origin_room");
+    out->origin_thread  = dup_optional_member(obj, "origin_thread");
+    out->session_key    = dup_optional_member(obj, "session_key");
     return TRUE;
 }
 
@@ -586,6 +884,13 @@ out:
     return ok;
 }
 
+/* Defined below; dispatch reclaims terminal jobs under its own lock. */
+static gboolean
+reap_locked(LcSubagent  *self,
+            guint64      ttl_seconds,
+            guint       *out_count,
+            GError     **error);
+
 /* ────────────────────────────────────────────────────────────── */
 /* Public mutators                                                */
 /* ────────────────────────────────────────────────────────────── */
@@ -595,6 +900,21 @@ lc_subagent_dispatch(LcSubagent   *self,
                      const gchar  *command,
                      GError      **error)
 {
+    return lc_subagent_dispatch_full(self, command,
+                                     NULL, NULL, NULL, NULL, NULL,
+                                     error);
+}
+
+gchar *
+lc_subagent_dispatch_full(LcSubagent   *self,
+                          const gchar  *command,
+                          const gchar  *label,
+                          const gchar  *origin_channel,
+                          const gchar  *origin_room,
+                          const gchar  *origin_thread,
+                          const gchar  *session_key,
+                          GError      **error)
+{
     gint lock_fd = -1;
     gchar *job_id = NULL;
     g_autofree gchar *state_path = NULL;
@@ -603,6 +923,7 @@ lc_subagent_dispatch(LcSubagent   *self,
     pid_t worker_pid = 0;
     gint64 now_secs;
     gint current;
+    JobRecord meta = { 0 };
 
     g_return_val_if_fail(LC_IS_SUBAGENT(self), NULL);
 
@@ -629,6 +950,27 @@ lc_subagent_dispatch(LcSubagent   *self,
             release_lock(lock_fd);
             return NULL;
         }
+        /*
+         * The cap counts registry membership, not live workers (see
+         * count_jobs).  Without a reclaim step, max_concurrent_jobs
+         * finished-but-unreaped jobs would wedge dispatch forever once
+         * the daemon starts dispatching on its own.  Reclaim terminal
+         * jobs that are already past the TTL and re-count before
+         * refusing.  reap_locked() runs under the lock we already hold.
+         */
+        if ((guint)current >= self->max_concurrent_jobs) {
+            guint reclaimed = 0;
+
+            if (reap_locked(self, self->job_ttl_seconds, &reclaimed, NULL) &&
+                reclaimed > 0)
+            {
+                current = count_jobs(self, error);
+                if (current < 0) {
+                    release_lock(lock_fd);
+                    return NULL;
+                }
+            }
+        }
         if ((guint)current >= self->max_concurrent_jobs) {
             g_set_error(error, LC_SUBAGENT_ERROR, LC_SUBAGENT_ERROR_LIMIT,
                         "max_concurrent_jobs (%u) would be exceeded",
@@ -637,6 +979,12 @@ lc_subagent_dispatch(LcSubagent   *self,
             return NULL;
         }
     }
+
+    meta.label          = (gchar *)label;
+    meta.origin_channel = (gchar *)origin_channel;
+    meta.origin_room    = (gchar *)origin_room;
+    meta.origin_thread  = (gchar *)origin_thread;
+    meta.session_key    = (gchar *)session_key;
 
     job_id = g_uuid_string_random();
     state_path = job_state_path(self, job_id);
@@ -677,6 +1025,7 @@ lc_subagent_dispatch(LcSubagent   *self,
                           worker_pid,
                           command,
                           now_secs,
+                          &meta,
                           error)) {
         /* Best effort: kill the worker we just spawned. */
         kill(worker_pid, SIGTERM);
@@ -794,6 +1143,113 @@ lc_subagent_exit_code(LcSubagent  *self,
     return TRUE;
 }
 
+/*
+ * build_job:
+ *
+ * Assembles a descriptor from the on-disk record plus the reconciled
+ * status.  Returns NULL (with @error set) when the record is missing or
+ * corrupt.  The exit code is only meaningful for DONE jobs; it is left
+ * at -1 otherwise, including for DEAD jobs, which never wrote a
+ * sentinel.
+ */
+static LcSubagentJob *
+build_job(LcSubagent   *self,
+          const gchar  *job_id,
+          GError      **error)
+{
+    LcSubagentJob    *job;
+    JobRecord         rec = { 0 };
+    LcSubagentStatus  status = LC_SUBAGENT_STATUS_RUNNING;
+    g_autofree gchar *state_path = NULL;
+
+    state_path = job_state_path(self, job_id);
+    if (!read_state_file(state_path, &rec, error))
+        return NULL;
+
+    if (!status_internal(self, job_id, &status, error)) {
+        job_record_clear(&rec);
+        return NULL;
+    }
+
+    job = g_slice_new0(LcSubagentJob);
+    job->id             = g_strdup(job_id);
+    job->command        = g_steal_pointer(&rec.command);
+    job->label          = g_steal_pointer(&rec.label);
+    job->origin_channel = g_steal_pointer(&rec.origin_channel);
+    job->origin_room    = g_steal_pointer(&rec.origin_room);
+    job->origin_thread  = g_steal_pointer(&rec.origin_thread);
+    job->session_key    = g_steal_pointer(&rec.session_key);
+    job->started_at     = rec.started_at;
+    job->status         = status;
+    job->exit_code      = -1;
+
+    job_record_clear(&rec);
+
+    if (status == LC_SUBAGENT_STATUS_DONE) {
+        gint code = -1;
+        if (lc_subagent_exit_code(self, job_id, &code, NULL))
+            job->exit_code = code;
+    }
+
+    return job;
+}
+
+LcSubagentJob *
+lc_subagent_get_job(LcSubagent   *self,
+                    const gchar  *job_id,
+                    GError      **error)
+{
+    g_return_val_if_fail(LC_IS_SUBAGENT(self), NULL);
+
+    if (!self->enabled) {
+        g_set_error(error, LC_SUBAGENT_ERROR, LC_SUBAGENT_ERROR_DISABLED,
+                    "ai.subagent is disabled in config.yaml");
+        return NULL;
+    }
+    if (!job_id_is_valid(job_id)) {
+        g_set_error(error, LC_SUBAGENT_ERROR, LC_SUBAGENT_ERROR_INVALID_ARG,
+                    "job_id is missing or malformed (expected a job UUID)");
+        return NULL;
+    }
+    if (!job_exists(self, job_id)) {
+        g_set_error(error, LC_SUBAGENT_ERROR, LC_SUBAGENT_ERROR_NOT_FOUND,
+                    "Unknown job id: %s", job_id);
+        return NULL;
+    }
+    return build_job(self, job_id, error);
+}
+
+GPtrArray *
+lc_subagent_list_jobs(LcSubagent  *self,
+                      GError     **error)
+{
+    g_autoptr(GPtrArray) ids = NULL;
+    GPtrArray *out;
+    guint      i;
+
+    g_return_val_if_fail(LC_IS_SUBAGENT(self), NULL);
+
+    ids = lc_subagent_list(self, error);
+    if (ids == NULL)
+        return NULL;
+
+    out = g_ptr_array_new_with_free_func(
+        (GDestroyNotify)lc_subagent_job_free);
+
+    for (i = 0; i < ids->len; i++) {
+        const gchar   *id = g_ptr_array_index(ids, i);
+        LcSubagentJob *job;
+
+        /* A job reaped by another process between the readdir and here
+         * is not an error — skip it rather than failing the listing. */
+        job = build_job(self, id, NULL);
+        if (job != NULL)
+            g_ptr_array_add(out, job);
+    }
+
+    return out;
+}
+
 GPtrArray *
 lc_subagent_list(LcSubagent  *self,
                  GError     **error)
@@ -830,36 +1286,29 @@ lc_subagent_list(LcSubagent  *self,
     return out;
 }
 
-gboolean
-lc_subagent_reap(LcSubagent  *self,
-                 guint64      ttl_seconds,
-                 guint       *out_count,
-                 GError     **error)
+/*
+ * reap_locked:
+ *
+ * The body of lc_subagent_reap(), minus the opt-in gate, the mkdir and
+ * the flock — callers must already hold the registry lock.  Split out so
+ * that lc_subagent_dispatch_full() can reclaim terminal jobs without
+ * dropping and retaking a lock it already owns (which would let another
+ * process slip in between the reclaim and the re-count).
+ */
+static gboolean
+reap_locked(LcSubagent  *self,
+            guint64      ttl_seconds,
+            guint       *out_count,
+            GError     **error)
 {
     g_autoptr(GDir) dir = NULL;
     const gchar *name;
     gint64 now_secs;
-    gint lock_fd = -1;
     guint reaped = 0;
     GError *local = NULL;
 
-    g_return_val_if_fail(LC_IS_SUBAGENT(self), FALSE);
-
-    if (!self->enabled) {
-        g_set_error(error, LC_SUBAGENT_ERROR, LC_SUBAGENT_ERROR_DISABLED,
-                    "ai.subagent is disabled in config.yaml");
-        return FALSE;
-    }
-    if (!ensure_dirs(self, error))
-        return FALSE;
-
-    lock_fd = acquire_lock(self, error);
-    if (lock_fd < 0)
-        return FALSE;
-
     dir = g_dir_open(self->jobs_dir, 0, &local);
     if (dir == NULL) {
-        release_lock(lock_fd);
         g_propagate_error(error, local);
         return FALSE;
     }
@@ -911,11 +1360,321 @@ lc_subagent_reap(LcSubagent  *self,
         delete_if_exists(done_path, NULL);
         delete_if_exists(out_path,  NULL);
         delete_if_exists(state_path, NULL);
+        g_hash_table_remove(self->announced, id);
         reaped++;
     }
 
-    release_lock(lock_fd);
     if (out_count != NULL)
         *out_count = reaped;
+    return TRUE;
+}
+
+gboolean
+lc_subagent_reap(LcSubagent  *self,
+                 guint64      ttl_seconds,
+                 guint       *out_count,
+                 GError     **error)
+{
+    gint     lock_fd = -1;
+    gboolean ok;
+
+    g_return_val_if_fail(LC_IS_SUBAGENT(self), FALSE);
+
+    if (!self->enabled) {
+        g_set_error(error, LC_SUBAGENT_ERROR, LC_SUBAGENT_ERROR_DISABLED,
+                    "ai.subagent is disabled in config.yaml");
+        return FALSE;
+    }
+    if (!ensure_dirs(self, error))
+        return FALSE;
+
+    lock_fd = acquire_lock(self, error);
+    if (lock_fd < 0)
+        return FALSE;
+
+    ok = reap_locked(self, ttl_seconds, out_count, error);
+
+    release_lock(lock_fd);
+    return ok;
+}
+
+/* ────────────────────────────────────────────────────────────── */
+/* Completion watch                                               */
+/* ────────────────────────────────────────────────────────────── */
+
+void
+lc_subagent_set_job_ttl_seconds(LcSubagent *self,
+                                guint64     ttl_seconds)
+{
+    g_return_if_fail(LC_IS_SUBAGENT(self));
+    self->job_ttl_seconds = ttl_seconds;
+}
+
+guint64
+lc_subagent_get_job_ttl_seconds(LcSubagent *self)
+{
+    g_return_val_if_fail(LC_IS_SUBAGENT(self), 0);
+    return self->job_ttl_seconds;
+}
+
+static void
+on_sweep_reap_finish(GObject      *source,
+                     GAsyncResult *result,
+                     gpointer      user_data)
+{
+    LcSubagent       *self = LC_SUBAGENT(source);
+    g_autoptr(GError) error = NULL;
+    guint             reaped = 0;
+
+    (void)user_data;
+
+    if (!lc_subagent_reap_finish(self, result, &reaped, &error)) {
+        g_debug("Subagent: automatic reap failed: %s",
+                error != NULL ? error->message : "unknown error");
+    } else if (reaped > 0) {
+        g_info("Subagent: reaped %u expired job(s)", reaped);
+    }
+
+    self->reap_in_flight = FALSE;
+}
+
+/*
+ * sweep:
+ *
+ * Announces every job that has reached a terminal state and has not
+ * been announced before, then kicks off an asynchronous reap.
+ *
+ * The scan itself is deliberately synchronous: it is bounded by
+ * max_concurrent_jobs and costs one readdir plus a couple of stat()s
+ * per job.  The reap is not — it walks the directory while holding the
+ * cross-process flock, which can block behind a CLI dispatch — so it
+ * runs on a worker thread.
+ */
+static void
+sweep(LcSubagent *self)
+{
+    g_autoptr(GPtrArray) jobs = NULL;
+    g_autoptr(GError)    error = NULL;
+    guint                i;
+
+    jobs = lc_subagent_list_jobs(self, &error);
+    if (jobs == NULL) {
+        g_debug("Subagent: sweep could not list jobs: %s",
+                error != NULL ? error->message : "unknown error");
+        return;
+    }
+
+    for (i = 0; i < jobs->len; i++) {
+        LcSubagentJob *job = g_ptr_array_index(jobs, i);
+
+        if (job->status == LC_SUBAGENT_STATUS_RUNNING)
+            continue;
+        if (g_hash_table_contains(self->announced, job->id))
+            continue;
+
+        g_hash_table_add(self->announced, g_strdup(job->id));
+
+        g_info("Subagent: job %s finished (%s, exit %d)",
+               job->id,
+               lc_subagent_status_to_string(job->status),
+               job->exit_code);
+
+        g_signal_emit(self, signals[SIGNAL_JOB_COMPLETED], 0, job);
+    }
+
+    /* Reap only after announcing, so a handler that reads the job's
+     * output is guaranteed the files still exist. */
+    if (!self->reap_in_flight) {
+        self->reap_in_flight = TRUE;
+        lc_subagent_reap_async(self, self->job_ttl_seconds, NULL,
+                               on_sweep_reap_finish, NULL);
+    }
+}
+
+static gboolean
+on_sweep_idle(gpointer user_data)
+{
+    LcSubagent *self = LC_SUBAGENT(user_data);
+
+    self->sweep_idle_id = 0;
+    sweep(self);
+    return G_SOURCE_REMOVE;
+}
+
+static gboolean
+on_sweep_timer(gpointer user_data)
+{
+    sweep(LC_SUBAGENT(user_data));
+    return G_SOURCE_CONTINUE;
+}
+
+/*
+ * The monitor fires several times per sentinel write (CREATED, then
+ * CHANGED, then CHANGES_DONE_HINT).  Collapse them onto a single idle
+ * callback so one finished job costs one sweep, not three.
+ */
+static void
+on_jobs_dir_changed(GFileMonitor      *monitor,
+                    GFile             *file,
+                    GFile             *other_file,
+                    GFileMonitorEvent  event_type,
+                    gpointer           user_data)
+{
+    LcSubagent       *self = LC_SUBAGENT(user_data);
+    g_autofree gchar *basename = NULL;
+
+    (void)monitor;
+    (void)other_file;
+
+    if (event_type != G_FILE_MONITOR_EVENT_CREATED &&
+        event_type != G_FILE_MONITOR_EVENT_CHANGES_DONE_HINT)
+        return;
+
+    basename = g_file_get_basename(file);
+    if (basename == NULL || !g_str_has_suffix(basename, ".done"))
+        return;
+
+    if (self->sweep_idle_id != 0)
+        return;
+
+    self->sweep_idle_id = g_idle_add(on_sweep_idle, self);
+}
+
+gboolean
+lc_subagent_start_watch(LcSubagent  *self,
+                        guint        sweep_interval_seconds,
+                        GError     **error)
+{
+    g_autoptr(GFile) dir = NULL;
+    GError          *local = NULL;
+
+    g_return_val_if_fail(LC_IS_SUBAGENT(self), FALSE);
+
+    if (!self->enabled) {
+        g_set_error(error, LC_SUBAGENT_ERROR, LC_SUBAGENT_ERROR_DISABLED,
+                    "ai.subagent is disabled in config.yaml");
+        return FALSE;
+    }
+
+    lc_subagent_stop_watch(self);
+
+    if (!ensure_dirs(self, error))
+        return FALSE;
+
+    self->sweep_interval = (sweep_interval_seconds > 0)
+        ? sweep_interval_seconds
+        : LC_SUBAGENT_DEFAULT_SWEEP_SECS;
+
+    dir = g_file_new_for_path(self->jobs_dir);
+    self->monitor = g_file_monitor_directory(dir, G_FILE_MONITOR_NONE,
+                                             NULL, &local);
+    if (self->monitor != NULL) {
+        g_signal_connect(self->monitor, "changed",
+                         G_CALLBACK(on_jobs_dir_changed), self);
+    } else {
+        /* Not fatal — the periodic sweep still catches everything, it
+         * just reacts within sweep_interval instead of immediately. */
+        g_debug("Subagent: cannot watch %s (%s); "
+                "falling back to periodic sweep only",
+                self->jobs_dir,
+                local != NULL ? local->message : "unknown error");
+        g_clear_error(&local);
+    }
+
+    self->sweep_source_id = g_timeout_add_seconds(self->sweep_interval,
+                                                  on_sweep_timer, self);
+
+    /* Announce anything that finished while we were not running. */
+    self->sweep_idle_id = g_idle_add(on_sweep_idle, self);
+
+    g_info("Subagent: watching %s (sweep every %us, job TTL %"
+           G_GUINT64_FORMAT "s)",
+           self->jobs_dir, self->sweep_interval, self->job_ttl_seconds);
+    return TRUE;
+}
+
+void
+lc_subagent_stop_watch(LcSubagent *self)
+{
+    g_return_if_fail(LC_IS_SUBAGENT(self));
+
+    if (self->sweep_source_id != 0) {
+        g_source_remove(self->sweep_source_id);
+        self->sweep_source_id = 0;
+    }
+    if (self->sweep_idle_id != 0) {
+        g_source_remove(self->sweep_idle_id);
+        self->sweep_idle_id = 0;
+    }
+    if (self->monitor != NULL) {
+        g_signal_handlers_disconnect_by_data(self->monitor, self);
+        g_file_monitor_cancel(self->monitor);
+        g_clear_object(&self->monitor);
+    }
+}
+
+/* ────────────────────────────────────────────────────────────── */
+/* Asynchronous reap                                              */
+/* ────────────────────────────────────────────────────────────── */
+
+static void
+reap_thread(GTask        *task,
+            gpointer      source_obj,
+            gpointer      task_data,
+            GCancellable *cancellable)
+{
+    LcSubagent *self = LC_SUBAGENT(source_obj);
+    guint64    *ttl  = task_data;
+    GError     *error = NULL;
+    guint       reaped = 0;
+
+    (void)cancellable;
+
+    if (!lc_subagent_reap(self, *ttl, &reaped, &error)) {
+        g_task_return_error(task, error);
+        return;
+    }
+    g_task_return_int(task, (gssize)reaped);
+}
+
+void
+lc_subagent_reap_async(LcSubagent          *self,
+                       guint64              ttl_seconds,
+                       GCancellable        *cancellable,
+                       GAsyncReadyCallback  callback,
+                       gpointer             user_data)
+{
+    GTask   *task;
+    guint64 *ttl;
+
+    g_return_if_fail(LC_IS_SUBAGENT(self));
+
+    ttl  = g_new(guint64, 1);
+    *ttl = ttl_seconds;
+
+    task = g_task_new(self, cancellable, callback, user_data);
+    g_task_set_source_tag(task, lc_subagent_reap_async);
+    g_task_set_task_data(task, ttl, g_free);
+    g_task_run_in_thread(task, reap_thread);
+    g_object_unref(task);
+}
+
+gboolean
+lc_subagent_reap_finish(LcSubagent    *self,
+                        GAsyncResult  *result,
+                        guint         *out_count,
+                        GError       **error)
+{
+    gssize reaped;
+
+    g_return_val_if_fail(LC_IS_SUBAGENT(self), FALSE);
+    g_return_val_if_fail(g_task_is_valid(result, self), FALSE);
+
+    reaped = g_task_propagate_int(G_TASK(result), error);
+    if (reaped < 0)
+        return FALSE;
+
+    if (out_count != NULL)
+        *out_count = (guint)reaped;
     return TRUE;
 }

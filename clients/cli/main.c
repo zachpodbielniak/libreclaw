@@ -11,6 +11,8 @@
 #include "lc-hatch.h"
 #include "lc-audit.h"
 #include "lc-migrate.h"
+#include "lc-usage.h"
+#include "lc-skill-cli.h"
 #include "lc-subagent-cli.h"
 
 #include <json-glib/json-glib.h>
@@ -307,6 +309,12 @@ main(
         return lc_migrate_run(argc - 1, argv + 1);
     if (argc >= 2 && g_str_equal(argv[1], "subagent"))
         return lc_subagent_cli_run(argc - 1, argv + 1);
+
+    if (argc >= 2 && g_str_equal(argv[1], "usage"))
+        return lc_usage_run(argc - 1, argv + 1);
+
+    if (argc >= 2 && g_str_equal(argv[1], "skill"))
+        return lc_skill_cli_run(argc - 1, argv + 1);
 
     context = g_option_context_new("- LibreClaw AI agent gateway");
     g_option_context_add_main_entries(context, entries, NULL);

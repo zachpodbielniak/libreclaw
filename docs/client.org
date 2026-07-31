@@ -267,49 +267,30 @@ libreclaw_client mcp
 
 This makes the client's functionality available to Claude Code, OpenCode, and other AI tools via the Model Context Protocol.
 
-**** Subagent Workers (Since 0.23.0)
-Persistent-worker subagents let the server run long-running shell commands in detached background processes and poll their state later.
+**** Subagent Workers (Since 0.24.0)
+Persistent-worker subagents let the server run long-running shell commands in detached background processes that outlive the reply cycle that started them.
 
-*Important:* The subagent system is *disabled by default*.  Enable it explicitly via config (=ai.subagent.enabled: true=) before using any of these commands.  See [[file:configuration.org][configuration.org]] for the full option set.
+*Important:* The subagent system is *disabled by default*.  Enable it explicitly via config (=ai.subagent.enabled: true=) before using any of this.  See [[file:configuration.org][configuration.org]] for the full option set.
 
-*=subagent dispatch <command>=* --- Submit a shell command as a background job; prints the assigned job UUID on success.
+*Note:* =libreclaw_client= has no =subagent= subcommand.  There are two surfaces:
 
-#+begin_src sh
-libreclaw_client subagent dispatch "my-long-script.sh --verbose"
-# Output: 3f2a1b4c-0001-0000-0000-000000000000
-#+end_src
+- The *MCP tools* below, for AI sessions driving =libreclaw_client mcp=.
+- The *=libreclaw subagent=* subcommand on the daemon binary, for operating on the registry directly from a shell.  See =libreclaw subagent --help=.
 
-*=subagent status <job-id>=* --- Query whether a job is =running=, =done=, or =failed=.
+The MCP server exposes four subagent tools:
 
-#+begin_src sh
-libreclaw_client subagent status 3f2a1b4c-0001-0000-0000-000000000000
-# Output: running
-#+end_src
+| Tool                | Arguments                                                       | Purpose                                          |
+|---------------------+-----------------------------------------------------------------+--------------------------------------------------|
+| =subagent_dispatch= | =command= (required), =label=, =channel=, =room=, =thread=, =session_key= | Start a detached job; returns its id immediately  |
+| =subagent_status=   | =id= (required)                                                 | Status plus captured output for one job          |
+| =subagent_list=     | ---                                                             | Every known job with its status                  |
+| =subagent_reap=     | ---                                                             | Drop finished jobs older than the configured TTL |
 
-*=subagent result <job-id>=* --- Retrieve the combined stdout/stderr of a completed job.
+When =channel= (and optionally =room= / =thread=) are supplied, the daemon delivers the job's output back to that destination as soon as it finishes --- no polling required.  Jobs dispatched without an origin are simply retained until reaped.
 
-#+begin_src sh
-libreclaw_client subagent result 3f2a1b4c-0001-0000-0000-000000000000
-#+end_src
+These map onto =GET/POST /api/v1/subagent=, =GET /api/v1/subagent/{id}= and =POST /api/v1/subagent/reap=; see [[file:api.org][api.org]].
 
-*=subagent exit <job-id>=* --- Retrieve the exit code of a completed job (integer, or =-1= if still running).
-
-#+begin_src sh
-libreclaw_client subagent exit 3f2a1b4c-0001-0000-0000-000000000000
-# Output: 0
-#+end_src
-
-*=subagent list=* --- List all known job UUIDs (running and completed).
-
-#+begin_src sh
-libreclaw_client subagent list
-#+end_src
-
-*=subagent reap <job-id>=* --- Remove state files for a completed job, freeing disk space.
-
-#+begin_src sh
-libreclaw_client subagent reap 3f2a1b4c-0001-0000-0000-000000000000
-#+end_src
+*⚠ Security:* =subagent_dispatch= passes =command= to =bash -c= *unquoted*, so it is arbitrary command execution as the user running libreclaw.  It requires the =subagent.dispatch= key scope, and the chat-facing =!subagent= command requires membership in =ai.subagent.command_allowed_users= --- a list deliberately separate from =session.command_allowed_users=.
 
 ** Library Usage (C API)
 The =liblc-client-1.0= library provides GObject-based bindings for all endpoints.

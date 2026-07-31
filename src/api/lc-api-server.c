@@ -145,6 +145,13 @@ struct _LcApiServer {
      * before start() so the bridge-tools REST endpoints have something
      * to dispatch against.  Owned (refcounted via boxed type). */
     LcBridgeToolRegistry *bridge_registry;
+    /* Subagent registry, nullable; set by lc_api_server_set_subagent
+     * before start() so the subagent REST endpoints have a registry to
+     * work against.  Borrowed — LcApp owns it. */
+    LcSubagent       *subagent;
+    /* Skill manager, nullable; borrowed.  Set by
+     * lc_api_server_set_skill_manager before start(). */
+    LcSkillManager   *skill_manager;
 
     GPtrArray        *api_keys;        /* element-type LcApiKey */
     GHashTable       *aliases;         /* name -> LcApiAlias* (owned copies) */
@@ -1433,6 +1440,676 @@ handle_cron_run(LcApiServer *self, SoupServerMessage *msg,
         send_json_error(msg, 404, "Cron job not found");
 }
 
+/*
+ * prometheus_escape_label:
+ *
+ * Escapes a Prometheus label value per the exposition format: backslash,
+ * double quote and newline.  Endpoint paths are derived from request
+ * URLs, so they are attacker-influenced and must never be interpolated
+ * raw — an unescaped quote would let a caller forge extra labels or
+ * whole metric lines in the scrape output.
+ *
+ * Returns: (transfer full): the escaped value
+ */
+static gchar *
+prometheus_escape_label(const gchar *value)
+{
+    GString *out;
+
+    if (value == NULL)
+        return g_strdup("");
+
+    out = g_string_new(NULL);
+    for (; *value != '\0'; value++) {
+        switch (*value) {
+        case '\\': g_string_append(out, "\\\\"); break;
+        case '"':  g_string_append(out, "\\\""); break;
+        case '\n': g_string_append(out, "\\n");  break;
+        default:   g_string_append_c(out, *value); break;
+        }
+    }
+    return g_string_free(out, FALSE);
+}
+
+/* ------------------------------------------------------------------ */
+/* Endpoint handlers: skills (Since 0.24.0)                            */
+/* ------------------------------------------------------------------ */
+
+static const gchar *
+skill_payload_kind_string(LcSkillPayloadKind kind)
+{
+    switch (kind) {
+    case LC_SKILL_PAYLOAD_SHELL:     return "shell";
+    case LC_SKILL_PAYLOAD_AI_PROMPT: return "ai_prompt";
+    case LC_SKILL_PAYLOAD_NONE:      break;
+    }
+    return "none";
+}
+
+/*
+ * Aggregates skill_runs into per-skill counts so the listing can show a
+ * hit rate without a second round trip.  Returns NULL when there is no
+ * database, in which case the caller simply omits the stats.
+ */
+static GHashTable *
+skill_run_counts(LcApiServer *self)
+{
+    g_autoptr(GPtrArray) runs = NULL;
+    GHashTable          *counts;
+    guint                i;
+
+    if (self->database == NULL || !lc_database_is_open(self->database))
+        return NULL;
+
+    runs = lc_database_query_skill_runs(self->database, NULL, NULL, 0, 0,
+                                        NULL);
+    if (runs == NULL)
+        return NULL;
+
+    counts = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+
+    for (i = 0; i < runs->len; i++) {
+        LcDbSkillRun *r = g_ptr_array_index(runs, i);
+        gpointer      existing;
+
+        if (r->skill_name == NULL)
+            continue;
+
+        existing = g_hash_table_lookup(counts, r->skill_name);
+        g_hash_table_replace(counts, g_strdup(r->skill_name),
+                             GSIZE_TO_POINTER(GPOINTER_TO_SIZE(existing) + 1));
+    }
+
+    return counts;
+}
+
+static void
+handle_skills_list(LcApiServer *self, SoupServerMessage *msg)
+{
+    g_autoptr(GHashTable) counts = NULL;
+    GPtrArray            *skills;
+    JsonBuilder          *b;
+    JsonNode             *root;
+    g_autofree gchar     *json_str = NULL;
+    guint                 i;
+
+    if (self->skill_manager == NULL) {
+        send_json_error(msg, 503, "Skill manager not available");
+        return;
+    }
+
+    skills = lc_skill_manager_get_skills(self->skill_manager);
+    counts = skill_run_counts(self);
+
+    b = json_builder_new();
+    json_builder_begin_array(b);
+
+    for (i = 0; skills != NULL && i < skills->len; i++) {
+        const LcSkill *skill = g_ptr_array_index(skills, i);
+        GStrv          triggers;
+
+        json_builder_begin_object(b);
+
+        json_builder_set_member_name(b, "name");
+        json_builder_add_string_value(b, lc_skill_get_name(skill));
+
+        json_builder_set_member_name(b, "description");
+        json_builder_add_string_value(b,
+            lc_skill_get_description(skill) != NULL
+                ? lc_skill_get_description(skill) : "");
+
+        json_builder_set_member_name(b, "filepath");
+        json_builder_add_string_value(b,
+            lc_skill_get_filepath(skill) != NULL
+                ? lc_skill_get_filepath(skill) : "");
+
+        json_builder_set_member_name(b, "payload_kind");
+        json_builder_add_string_value(b,
+            skill_payload_kind_string(lc_skill_get_payload_kind(skill)));
+
+        json_builder_set_member_name(b, "executable");
+        json_builder_add_boolean_value(b, lc_skill_is_executable(skill));
+
+        json_builder_set_member_name(b, "triggers");
+        json_builder_begin_array(b);
+        triggers = lc_skill_get_triggers(skill);
+        if (triggers != NULL) {
+            guint ti;
+            for (ti = 0; triggers[ti] != NULL; ti++)
+                json_builder_add_string_value(b, triggers[ti]);
+        }
+        json_builder_end_array(b);
+
+        if (counts != NULL) {
+            gpointer c = g_hash_table_lookup(counts,
+                                             lc_skill_get_name(skill));
+            json_builder_set_member_name(b, "run_count");
+            json_builder_add_int_value(b,
+                (gint64)GPOINTER_TO_SIZE(c));
+        }
+
+        json_builder_end_object(b);
+    }
+
+    json_builder_end_array(b);
+
+    root = json_builder_get_root(b);
+    json_str = json_node_to_string(root);
+    json_node_unref(root);
+    g_object_unref(b);
+
+    send_json_response(msg, 200, json_str);
+}
+
+static void
+handle_skill_runs(LcApiServer       *self,
+                  SoupServerMessage *msg,
+                  const gchar       *skill_name)
+{
+    g_autoptr(GPtrArray) runs = NULL;
+    g_autoptr(GError)    error = NULL;
+    JsonBuilder         *b;
+    JsonNode            *root;
+    g_autofree gchar    *json_str = NULL;
+    guint                i;
+
+    if (self->database == NULL || !lc_database_is_open(self->database)) {
+        send_json_error(msg, 503, "Database not available");
+        return;
+    }
+
+    runs = lc_database_query_skill_runs(self->database, skill_name, NULL,
+                                        0, 200, &error);
+    if (runs == NULL) {
+        send_json_error(msg, 500,
+            error != NULL ? error->message : "Cannot query skill runs");
+        return;
+    }
+
+    b = json_builder_new();
+    json_builder_begin_array(b);
+
+    for (i = 0; i < runs->len; i++) {
+        LcDbSkillRun *r = g_ptr_array_index(runs, i);
+
+        json_builder_begin_object(b);
+        json_builder_set_member_name(b, "recorded_at");
+        json_builder_add_int_value(b, r->recorded_at);
+        json_builder_set_member_name(b, "skill_name");
+        json_builder_add_string_value(b,
+            r->skill_name != NULL ? r->skill_name : "");
+        json_builder_set_member_name(b, "trigger_matched");
+        json_builder_add_string_value(b,
+            r->trigger_matched != NULL ? r->trigger_matched : "");
+        json_builder_set_member_name(b, "outcome");
+        json_builder_add_string_value(b,
+            r->outcome != NULL ? r->outcome : "");
+        json_builder_set_member_name(b, "channel");
+        json_builder_add_string_value(b,
+            r->channel != NULL ? r->channel : "");
+        json_builder_set_member_name(b, "room");
+        json_builder_add_string_value(b, r->room != NULL ? r->room : "");
+        json_builder_end_object(b);
+    }
+
+    json_builder_end_array(b);
+
+    root = json_builder_get_root(b);
+    json_str = json_node_to_string(root);
+    json_node_unref(root);
+    g_object_unref(b);
+
+    send_json_response(msg, 200, json_str);
+}
+
+/* ------------------------------------------------------------------ */
+/* Endpoint handlers: costs (Since 0.24.0)                             */
+/* ------------------------------------------------------------------ */
+
+/*
+ * Aggregation key for GET /api/v1/costs?group_by=...
+ *
+ * Grouping happens here rather than in SQL because the two backends
+ * would need separate date arithmetic ("strftime" vs "to_timestamp"),
+ * and the row counts involved are small enough that it does not pay for
+ * the divergence.
+ */
+typedef struct {
+    gint64 input_tokens;
+    gint64 output_tokens;
+    gint64 cost_usd_micros;
+    gint64 requests;
+} CostBucket;
+
+static CostBucket *
+cost_bucket_for(GHashTable *buckets, const gchar *key)
+{
+    CostBucket *b = g_hash_table_lookup(buckets, key);
+
+    if (b == NULL) {
+        /* Freed by the table's g_free value-destroy, so allocate with
+         * g_new0 rather than the slice allocator. */
+        b = g_new0(CostBucket, 1);
+        g_hash_table_insert(buckets, g_strdup(key), b);
+    }
+    return b;
+}
+
+/* Local-day bucket label, so "today" matches the budget's day boundary. */
+static gchar *
+cost_day_label(gint64 epoch_secs)
+{
+    g_autoptr(GDateTime) dt = NULL;
+
+    dt = g_date_time_new_from_unix_local(epoch_secs);
+    if (dt == NULL)
+        return g_strdup("unknown");
+
+    return g_date_time_format(dt, "%Y-%m-%d");
+}
+
+static void
+handle_costs(LcApiServer *self, SoupServerMessage *msg, GHashTable *query)
+{
+    g_autoptr(GPtrArray)  rows = NULL;
+    g_autoptr(GError)     error = NULL;
+    g_autoptr(GHashTable) buckets = NULL;
+    JsonBuilder          *b;
+    JsonNode             *root;
+    g_autofree gchar     *json_str = NULL;
+    const gchar          *group_by = NULL;
+    const gchar          *since_str = NULL;
+    gint64                since = 0;
+    gint64                total_in = 0, total_out = 0, total_cost = 0;
+    guint                 i;
+    GHashTableIter        iter;
+    gpointer              k, v;
+
+    if (self->database == NULL || !lc_database_is_open(self->database)) {
+        send_json_error(msg, 503, "Database not available");
+        return;
+    }
+
+    if (query != NULL) {
+        group_by  = g_hash_table_lookup(query, "group_by");
+        since_str = g_hash_table_lookup(query, "since");
+    }
+    if (group_by == NULL)
+        group_by = "model";
+
+    if (since_str != NULL) {
+        gchar *end = NULL;
+        since = g_ascii_strtoll(since_str, &end, 10);
+        if (end == since_str || since < 0) {
+            send_json_error(msg, 400,
+                "'since' must be a Unix timestamp in seconds");
+            return;
+        }
+    }
+
+    if (!g_str_equal(group_by, "model")    &&
+        !g_str_equal(group_by, "provider") &&
+        !g_str_equal(group_by, "room")     &&
+        !g_str_equal(group_by, "day"))
+    {
+        send_json_error(msg, 400,
+            "'group_by' must be one of: model, provider, room, day");
+        return;
+    }
+
+    rows = lc_database_query_token_usage(self->database, NULL, NULL,
+                                         since, 0, &error);
+    if (rows == NULL) {
+        send_json_error(msg, 500,
+            error != NULL ? error->message : "Cannot query usage");
+        return;
+    }
+
+    buckets = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
+                                    (GDestroyNotify)g_free);
+
+    for (i = 0; i < rows->len; i++) {
+        LcDbTokenUsage   *r = g_ptr_array_index(rows, i);
+        g_autofree gchar *key = NULL;
+        CostBucket       *bucket;
+
+        if (g_str_equal(group_by, "model")) {
+            key = g_strdup(r->model != NULL ? r->model : "(unknown)");
+        } else if (g_str_equal(group_by, "provider")) {
+            key = g_strdup(r->provider != NULL ? r->provider : "(unknown)");
+        } else if (g_str_equal(group_by, "room")) {
+            key = g_strdup_printf("%s/%s",
+                                  r->channel != NULL ? r->channel : "(unknown)",
+                                  r->room != NULL ? r->room : "*");
+        } else {
+            key = cost_day_label(r->recorded_at);
+        }
+
+        bucket = cost_bucket_for(buckets, key);
+        bucket->input_tokens    += r->input_tokens;
+        bucket->output_tokens   += r->output_tokens;
+        bucket->cost_usd_micros += r->cost_usd_micros;
+        bucket->requests        += 1;
+
+        total_in   += r->input_tokens;
+        total_out  += r->output_tokens;
+        total_cost += r->cost_usd_micros;
+    }
+
+    b = json_builder_new();
+    json_builder_begin_object(b);
+
+    json_builder_set_member_name(b, "group_by");
+    json_builder_add_string_value(b, group_by);
+    json_builder_set_member_name(b, "since");
+    json_builder_add_int_value(b, since);
+
+    json_builder_set_member_name(b, "totals");
+    json_builder_begin_object(b);
+    json_builder_set_member_name(b, "requests");
+    json_builder_add_int_value(b, (gint64)rows->len);
+    json_builder_set_member_name(b, "input_tokens");
+    json_builder_add_int_value(b, total_in);
+    json_builder_set_member_name(b, "output_tokens");
+    json_builder_add_int_value(b, total_out);
+    json_builder_set_member_name(b, "cost_usd_micros");
+    json_builder_add_int_value(b, total_cost);
+    json_builder_set_member_name(b, "cost_usd");
+    json_builder_add_double_value(b, (gdouble)total_cost / 1e6);
+    json_builder_end_object(b);
+
+    json_builder_set_member_name(b, "groups");
+    json_builder_begin_array(b);
+
+    g_hash_table_iter_init(&iter, buckets);
+    while (g_hash_table_iter_next(&iter, &k, &v)) {
+        CostBucket *bucket = v;
+
+        json_builder_begin_object(b);
+        json_builder_set_member_name(b, "key");
+        json_builder_add_string_value(b, (const gchar *)k);
+        json_builder_set_member_name(b, "requests");
+        json_builder_add_int_value(b, bucket->requests);
+        json_builder_set_member_name(b, "input_tokens");
+        json_builder_add_int_value(b, bucket->input_tokens);
+        json_builder_set_member_name(b, "output_tokens");
+        json_builder_add_int_value(b, bucket->output_tokens);
+        json_builder_set_member_name(b, "cost_usd_micros");
+        json_builder_add_int_value(b, bucket->cost_usd_micros);
+        json_builder_set_member_name(b, "cost_usd");
+        json_builder_add_double_value(b,
+            (gdouble)bucket->cost_usd_micros / 1e6);
+        json_builder_end_object(b);
+    }
+
+    json_builder_end_array(b);
+    json_builder_end_object(b);
+
+    root = json_builder_get_root(b);
+    json_str = json_node_to_string(root);
+    json_node_unref(root);
+    g_object_unref(b);
+
+    send_json_response(msg, 200, json_str);
+}
+
+/* ------------------------------------------------------------------ */
+/* Endpoint handlers: subagent (Since 0.24.0)                          */
+/* ------------------------------------------------------------------ */
+
+/*
+ * subagent_available:
+ *
+ * Both "no registry attached" and "registry attached but the feature is
+ * off in config" are 503s: in either case the endpoint cannot do its
+ * job, and the distinction is an operator concern the message carries.
+ */
+static gboolean
+subagent_available(LcApiServer *self, SoupServerMessage *msg)
+{
+    if (self->subagent == NULL) {
+        send_json_error(msg, 503, "Subagent registry not available");
+        return FALSE;
+    }
+    if (!lc_subagent_is_enabled(self->subagent)) {
+        send_json_error(msg, 503,
+            "Subagent is disabled (set ai.subagent.enabled: true)");
+        return FALSE;
+    }
+    return TRUE;
+}
+
+static void
+subagent_add_job_object(JsonBuilder *b, LcSubagentJob *job)
+{
+    json_builder_begin_object(b);
+
+    json_builder_set_member_name(b, "id");
+    json_builder_add_string_value(b, lc_subagent_job_get_id(job));
+    json_builder_set_member_name(b, "status");
+    json_builder_add_string_value(b,
+        lc_subagent_status_to_string(lc_subagent_job_get_status(job)));
+    json_builder_set_member_name(b, "command");
+    json_builder_add_string_value(b, lc_subagent_job_get_command(job));
+    json_builder_set_member_name(b, "started_at");
+    json_builder_add_int_value(b, lc_subagent_job_get_started_at(job));
+    json_builder_set_member_name(b, "exit_code");
+    json_builder_add_int_value(b,
+        (gint64)lc_subagent_job_get_exit_code(job));
+
+    if (lc_subagent_job_get_label(job) != NULL) {
+        json_builder_set_member_name(b, "label");
+        json_builder_add_string_value(b, lc_subagent_job_get_label(job));
+    }
+    if (lc_subagent_job_get_origin_channel(job) != NULL) {
+        json_builder_set_member_name(b, "origin_channel");
+        json_builder_add_string_value(b,
+            lc_subagent_job_get_origin_channel(job));
+    }
+    if (lc_subagent_job_get_origin_room(job) != NULL) {
+        json_builder_set_member_name(b, "origin_room");
+        json_builder_add_string_value(b,
+            lc_subagent_job_get_origin_room(job));
+    }
+    if (lc_subagent_job_get_session_key(job) != NULL) {
+        json_builder_set_member_name(b, "session_key");
+        json_builder_add_string_value(b,
+            lc_subagent_job_get_session_key(job));
+    }
+
+    json_builder_end_object(b);
+}
+
+static void
+handle_subagent_list(LcApiServer *self, SoupServerMessage *msg)
+{
+    g_autoptr(GPtrArray) jobs = NULL;
+    g_autoptr(GError)    error = NULL;
+    JsonBuilder         *b;
+    JsonNode            *root;
+    g_autofree gchar    *json_str = NULL;
+    guint                i;
+
+    if (!subagent_available(self, msg))
+        return;
+
+    jobs = lc_subagent_list_jobs(self->subagent, &error);
+    if (jobs == NULL) {
+        send_json_error(msg, 500,
+            error != NULL ? error->message : "Cannot list jobs");
+        return;
+    }
+
+    b = json_builder_new();
+    json_builder_begin_array(b);
+    for (i = 0; i < jobs->len; i++)
+        subagent_add_job_object(b, g_ptr_array_index(jobs, i));
+    json_builder_end_array(b);
+
+    root = json_builder_get_root(b);
+    json_str = json_node_to_string(root);
+    json_node_unref(root);
+    g_object_unref(b);
+
+    send_json_response(msg, 200, json_str);
+}
+
+static void
+handle_subagent_get(LcApiServer       *self,
+                    SoupServerMessage *msg,
+                    const gchar       *job_id)
+{
+    g_autoptr(LcSubagentJob) job = NULL;
+    g_autoptr(GError)        error = NULL;
+    g_autofree gchar        *output = NULL;
+    JsonBuilder             *b;
+    JsonNode                *root;
+    g_autofree gchar        *json_str = NULL;
+
+    if (!subagent_available(self, msg))
+        return;
+
+    job = lc_subagent_get_job(self->subagent, job_id, &error);
+    if (job == NULL) {
+        send_json_error(msg, 404,
+            error != NULL ? error->message : "Unknown job");
+        return;
+    }
+
+    /* Output is best-effort: a job can exist with an unreadable .out if
+     * it was reaped between the two calls. */
+    output = lc_subagent_result(self->subagent, job_id, NULL);
+
+    b = json_builder_new();
+    subagent_add_job_object(b, job);
+    root = json_builder_get_root(b);
+    g_object_unref(b);
+
+    /* Splice the output in alongside the shared job fields. */
+    if (JSON_NODE_HOLDS_OBJECT(root)) {
+        JsonObject *obj = json_node_get_object(root);
+        json_object_set_string_member(obj, "output",
+                                      output != NULL ? output : "");
+    }
+
+    json_str = json_node_to_string(root);
+    json_node_unref(root);
+
+    send_json_response(msg, 200, json_str);
+}
+
+static void
+handle_subagent_dispatch(LcApiServer *self, SoupServerMessage *msg)
+{
+    g_autoptr(JsonParser) parser = NULL;
+    g_autoptr(GError)     error = NULL;
+    g_autofree gchar     *job_id = NULL;
+    JsonObject           *obj;
+    JsonNode             *root_in;
+    const gchar          *command;
+    const gchar          *label = NULL;
+    const gchar          *channel = NULL;
+    const gchar          *room = NULL;
+    const gchar          *thread = NULL;
+    const gchar          *session_key = NULL;
+    JsonBuilder          *b;
+    JsonNode             *root;
+    g_autofree gchar     *json_str = NULL;
+
+    if (!subagent_available(self, msg))
+        return;
+
+    parser = parse_request_body(msg);
+    if (parser == NULL) {
+        send_json_error(msg, 400, "Invalid JSON body");
+        return;
+    }
+    root_in = json_parser_get_root(parser);
+    if (root_in == NULL || !JSON_NODE_HOLDS_OBJECT(root_in)) {
+        send_json_error(msg, 400, "Body must be a JSON object");
+        return;
+    }
+    obj = json_node_get_object(root_in);
+
+    command = json_object_get_string_member_with_default(obj, "command",
+                                                         NULL);
+    if (command == NULL || command[0] == '\0') {
+        send_json_error(msg, 400, "'command' is required");
+        return;
+    }
+
+    label       = json_object_get_string_member_with_default(obj, "label",
+                                                             NULL);
+    channel     = json_object_get_string_member_with_default(obj, "channel",
+                                                             NULL);
+    room        = json_object_get_string_member_with_default(obj, "room",
+                                                             NULL);
+    thread      = json_object_get_string_member_with_default(obj, "thread",
+                                                             NULL);
+    session_key = json_object_get_string_member_with_default(obj,
+                                                             "session_key",
+                                                             NULL);
+
+    job_id = lc_subagent_dispatch_full(self->subagent, command, label,
+                                       channel, room, thread, session_key,
+                                       &error);
+    if (job_id == NULL) {
+        send_json_error(msg, 500,
+            error != NULL ? error->message : "Dispatch failed");
+        return;
+    }
+
+    b = json_builder_new();
+    json_builder_begin_object(b);
+    json_builder_set_member_name(b, "id");
+    json_builder_add_string_value(b, job_id);
+    json_builder_set_member_name(b, "status");
+    json_builder_add_string_value(b, "running");
+    json_builder_end_object(b);
+
+    root = json_builder_get_root(b);
+    json_str = json_node_to_string(root);
+    json_node_unref(root);
+    g_object_unref(b);
+
+    send_json_response(msg, 202, json_str);
+}
+
+static void
+handle_subagent_reap(LcApiServer *self, SoupServerMessage *msg)
+{
+    g_autoptr(GError) error = NULL;
+    JsonBuilder      *b;
+    JsonNode         *root;
+    g_autofree gchar *json_str = NULL;
+    guint             reaped = 0;
+    guint64           ttl;
+
+    if (!subagent_available(self, msg))
+        return;
+
+    ttl = lc_subagent_get_job_ttl_seconds(self->subagent);
+
+    if (!lc_subagent_reap(self->subagent, ttl, &reaped, &error)) {
+        send_json_error(msg, 500,
+            error != NULL ? error->message : "Reap failed");
+        return;
+    }
+
+    b = json_builder_new();
+    json_builder_begin_object(b);
+    json_builder_set_member_name(b, "reaped");
+    json_builder_add_int_value(b, (gint64)reaped);
+    json_builder_end_object(b);
+
+    root = json_builder_get_root(b);
+    json_str = json_node_to_string(root);
+    json_node_unref(root);
+    g_object_unref(b);
+
+    send_json_response(msg, 200, json_str);
+}
+
 /* ------------------------------------------------------------------ */
 /* Endpoint handlers: aliases                                          */
 /* ------------------------------------------------------------------ */
@@ -2060,6 +2737,78 @@ handle_metrics(LcApiServer *self, SoupServerMessage *msg)
         "libreclaw_api_requests_total %"G_GUINT64_FORMAT"\n",
         self->total_requests);
 
+    /* Per-endpoint counters: collected by increment_endpoint_count()
+     * since the API server was written, but never exported until now. */
+    if (self->endpoint_counts != NULL &&
+        g_hash_table_size(self->endpoint_counts) > 0)
+    {
+        GHashTableIter iter;
+        gpointer       k, v;
+
+        g_string_append(out,
+            "# HELP libreclaw_api_endpoint_requests_total "
+            "API requests per endpoint\n"
+            "# TYPE libreclaw_api_endpoint_requests_total counter\n");
+
+        g_hash_table_iter_init(&iter, self->endpoint_counts);
+        while (g_hash_table_iter_next(&iter, &k, &v)) {
+            g_autofree gchar *escaped = NULL;
+
+            /* Counts are stored boxed in the pointer itself by
+             * increment_endpoint_count(), not as a pointer to a value. */
+            escaped = prometheus_escape_label((const gchar *)k);
+            g_string_append_printf(out,
+                "libreclaw_api_endpoint_requests_total{endpoint=\"%s\"} "
+                "%"G_GUINT64_FORMAT"\n",
+                escaped, (guint64)GPOINTER_TO_SIZE(v));
+        }
+    }
+
+    /* Token and cost totals, so spend is scrapeable rather than only
+     * queryable through GET /api/v1/costs. */
+    if (self->database != NULL && lc_database_is_open(self->database)) {
+        g_autoptr(GPtrArray) rows = NULL;
+
+        rows = lc_database_query_token_usage(self->database, NULL, NULL,
+                                             0, 0, NULL);
+        if (rows != NULL) {
+            gint64 in_tok = 0, out_tok = 0, cost = 0;
+            guint  ri;
+
+            for (ri = 0; ri < rows->len; ri++) {
+                LcDbTokenUsage *r = g_ptr_array_index(rows, ri);
+                in_tok += r->input_tokens;
+                out_tok += r->output_tokens;
+                cost += r->cost_usd_micros;
+            }
+
+            g_string_append(out,
+                "# HELP libreclaw_tokens_input_total Input tokens consumed\n"
+                "# TYPE libreclaw_tokens_input_total counter\n");
+            g_string_append_printf(out,
+                "libreclaw_tokens_input_total %"G_GINT64_FORMAT"\n", in_tok);
+
+            g_string_append(out,
+                "# HELP libreclaw_tokens_output_total Output tokens produced\n"
+                "# TYPE libreclaw_tokens_output_total counter\n");
+            g_string_append_printf(out,
+                "libreclaw_tokens_output_total %"G_GINT64_FORMAT"\n", out_tok);
+
+            g_string_append(out,
+                "# HELP libreclaw_cost_usd_micros_total "
+                "Cumulative cost in millionths of a US dollar\n"
+                "# TYPE libreclaw_cost_usd_micros_total counter\n");
+            g_string_append_printf(out,
+                "libreclaw_cost_usd_micros_total %"G_GINT64_FORMAT"\n", cost);
+
+            g_string_append(out,
+                "# HELP libreclaw_ai_turns_total AI turns with reported usage\n"
+                "# TYPE libreclaw_ai_turns_total counter\n");
+            g_string_append_printf(out,
+                "libreclaw_ai_turns_total %u\n", rows->len);
+        }
+    }
+
     soup_server_message_set_status(msg, 200, NULL);
     hdrs = soup_server_message_get_response_headers(msg);
     soup_message_headers_replace(hdrs,
@@ -2424,6 +3173,91 @@ handle_api_v1(SoupServer        *server,
         goto done;
     }
 
+    /* GET /api/v1/skills */
+    if (g_str_equal(method, "GET") && g_str_equal(sub, "skills")) {
+        if (!lc_api_key_has_scope(ak, "read")) {
+            send_json_error(msg, 403, "Scope 'read' required");
+            goto done;
+        }
+        handle_skills_list(self, msg);
+        goto done;
+    }
+
+    /* GET /api/v1/skills/{name}/runs */
+    if (g_str_equal(method, "GET") &&
+        g_str_has_prefix(sub, "skills/") &&
+        g_str_has_suffix(sub, "/runs"))
+    {
+        g_autofree gchar *sname = NULL;
+        gsize             len;
+
+        if (!lc_api_key_has_scope(ak, "read")) {
+            send_json_error(msg, 403, "Scope 'read' required");
+            goto done;
+        }
+
+        /* strip "skills/" and "/runs" */
+        len = strlen(sub) - 7 - 5;
+        sname = g_strndup(sub + 7, len);
+        handle_skill_runs(self, msg, sname);
+        goto done;
+    }
+
+    /* GET /api/v1/costs */
+    if (g_str_equal(method, "GET") && g_str_equal(sub, "costs")) {
+        if (!lc_api_key_has_scope(ak, "costs")) {
+            send_json_error(msg, 403, "Scope 'costs' required");
+            goto done;
+        }
+        handle_costs(self, msg, query);
+        goto done;
+    }
+
+    /* GET /api/v1/subagent */
+    if (g_str_equal(method, "GET") && g_str_equal(sub, "subagent")) {
+        if (!lc_api_key_has_scope(ak, "subagent.read")) {
+            send_json_error(msg, 403, "Scope 'subagent.read' required");
+            goto done;
+        }
+        handle_subagent_list(self, msg);
+        goto done;
+    }
+
+    /* POST /api/v1/subagent — dispatch a new job */
+    if (g_str_equal(method, "POST") && g_str_equal(sub, "subagent")) {
+        if (!lc_api_key_has_scope(ak, "subagent.dispatch")) {
+            send_json_error(msg, 403,
+                "Scope 'subagent.dispatch' required");
+            goto done;
+        }
+        handle_subagent_dispatch(self, msg);
+        goto done;
+    }
+
+    /* POST /api/v1/subagent/reap */
+    if (g_str_equal(method, "POST") && g_str_equal(sub, "subagent/reap")) {
+        if (!lc_api_key_has_scope(ak, "subagent.dispatch")) {
+            send_json_error(msg, 403,
+                "Scope 'subagent.dispatch' required");
+            goto done;
+        }
+        handle_subagent_reap(self, msg);
+        goto done;
+    }
+
+    /* GET /api/v1/subagent/{id} — must come after the /reap route so
+     * "reap" is never mistaken for a job id. */
+    if (g_str_equal(method, "GET") &&
+        g_str_has_prefix(sub, "subagent/"))
+    {
+        if (!lc_api_key_has_scope(ak, "subagent.read")) {
+            send_json_error(msg, 403, "Scope 'subagent.read' required");
+            goto done;
+        }
+        handle_subagent_get(self, msg, sub + 9);  /* strip "subagent/" */
+        goto done;
+    }
+
     /* GET /api/v1/aliases */
     if (g_str_equal(method, "GET") && g_str_equal(sub, "aliases")) {
         if (!lc_api_key_has_scope(ak, "read")) {
@@ -2699,6 +3533,24 @@ lc_api_server_set_bridge_registry(LcApiServer          *self,
     g_clear_pointer(&self->bridge_registry, lc_bridge_tool_registry_unref);
     if (registry != NULL)
         self->bridge_registry = lc_bridge_tool_registry_ref(registry);
+}
+
+void
+lc_api_server_set_subagent(LcApiServer *self,
+                           LcSubagent  *subagent)
+{
+    g_return_if_fail(LC_IS_API_SERVER(self));
+
+    self->subagent = subagent;
+}
+
+void
+lc_api_server_set_skill_manager(LcApiServer    *self,
+                                LcSkillManager *skills)
+{
+    g_return_if_fail(LC_IS_API_SERVER(self));
+
+    self->skill_manager = skills;
 }
 
 /* ------------------------------------------------------------------ */

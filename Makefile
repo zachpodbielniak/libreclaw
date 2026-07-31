@@ -76,6 +76,7 @@ PUBLIC_HEADERS = \
 	$(SRCDIR)/command/lc-command.h \
 	$(SRCDIR)/hooks/lc-hooks.h \
 	$(SRCDIR)/agent/lc-agent-context.h \
+	$(SRCDIR)/agent/lc-subagent.h \
 	$(SRCDIR)/interfaces/lc-message-filter.h \
 	$(SRCDIR)/interfaces/lc-command-handler.h \
 	$(SRCDIR)/interfaces/lc-health-monitor.h \
@@ -152,6 +153,7 @@ LIB_SOURCES = \
 	$(SRCDIR)/db/lc-postgres-database.c \
 	$(SRCDIR)/routing/lc-routing-config.c \
 	$(SRCDIR)/routing/lc-smart-router.c \
+	$(SRCDIR)/routing/lc-model-price.c \
 	$(SRCDIR)/routing/lc-provider-health.c \
 	$(SRCDIR)/routing/lc-cost-budget.c \
 	$(SRCDIR)/core/lc-delivery-queue.c \
@@ -167,6 +169,8 @@ LIB_SOURCES = \
 	$(SRCDIR)/skill/lc-skill.c \
 	$(SRCDIR)/skill/lc-skill-manager.c \
 	$(SRCDIR)/dashboard/lc-dashboard.c \
+	$(SRCDIR)/dashboard/lc-dashboard-render.c \
+	$(SRCDIR)/dashboard/lc-dashboard-pages.c \
 	$(SRCDIR)/api/lc-api-key.c \
 	$(SRCDIR)/api/lc-api-alias.c \
 	$(SRCDIR)/api/lc-api-server.c \
@@ -208,6 +212,10 @@ include rules.mk
 $(AI_GLIB_STATIC):
 	@echo "Building ai-glib..."
 	$(MAKE) -C $(AI_GLIB_DIR) static DEBUG=0
+
+$(HTMX_GLIB_STATIC):
+	@echo "Building htmx-glib..."
+	$(MAKE) -C $(HTMX_GLIB_DIR) static DEBUG=0
 
 $(YAML_GLIB_STATIC):
 	@echo "Building yaml-glib..."
@@ -353,7 +361,7 @@ all:
 
 # Phase 1: the bundled static libraries.  Their recursive sub-makes share the
 # jobserver and generate headers/object trees that later phases depend on.
-deps-static: $(AI_GLIB_STATIC) $(YAML_GLIB_STATIC) $(PODOMATION_STATIC) $(MCP_GLIB_STATIC)
+deps-static: $(AI_GLIB_STATIC) $(YAML_GLIB_STATIC) $(PODOMATION_STATIC) $(MCP_GLIB_STATIC) $(HTMX_GLIB_STATIC)
 
 # Phase 2: pod-modules runs on its own (see the pod-modules recipe) so that
 # podomation's fragile module sub-builds do not race against the sibling
@@ -393,7 +401,7 @@ $(LIB_STATIC): $(LIB_OBJECTS) $(MCP_GLIB_STATIC) | $(OUTDIR)
 .PHONY: binary
 binary: $(BIN_TARGET)
 
-CLI_SOURCES = clients/cli/main.c clients/cli/lc-hatch.c clients/cli/lc-audit.c clients/cli/lc-migrate.c clients/cli/lc-subagent-cli.c
+CLI_SOURCES = clients/cli/main.c clients/cli/lc-hatch.c clients/cli/lc-audit.c clients/cli/lc-migrate.c clients/cli/lc-subagent-cli.c clients/cli/lc-usage.c clients/cli/lc-skill-cli.c
 
 # Embed data/default-config.yaml into a generated C header at build time.
 # The awk script escapes backslashes and double-quotes, then wraps each line
@@ -468,7 +476,7 @@ test-verbose: $(TEST_BINARIES)
 
 # Installation
 .PHONY: install
-install: all install-gir
+install: all install-gir install-visualizer
 	@echo "Installing to $(PREFIX)..."
 	install -d $(DESTDIR)$(LIBDIR)
 	install -d $(DESTDIR)$(INCLUDEDIR)/$(PROJECT_NAME)-1.0
@@ -489,6 +497,11 @@ install: all install-gir
 	install -d $(DESTDIR)$(INCLUDEDIR)/$(PROJECT_NAME)-1.0/plugin
 	install -d $(DESTDIR)$(INCLUDEDIR)/$(PROJECT_NAME)-1.0/podomation
 	install -d $(DESTDIR)$(INCLUDEDIR)/$(PROJECT_NAME)-1.0/hatch
+	install -d $(DESTDIR)$(INCLUDEDIR)/$(PROJECT_NAME)-1.0/api
+	install -d $(DESTDIR)$(INCLUDEDIR)/$(PROJECT_NAME)-1.0/bridge
+	install -d $(DESTDIR)$(INCLUDEDIR)/$(PROJECT_NAME)-1.0/guardian
+	install -d $(DESTDIR)$(INCLUDEDIR)/$(PROJECT_NAME)-1.0/otel
+	install -d $(DESTDIR)$(INCLUDEDIR)/$(PROJECT_NAME)-1.0/routing
 	install -d $(DESTDIR)$(PKGCONFIGDIR)
 	install -d $(DESTDIR)$(PREFIX)/bin
 	install -m 644 $(LIB_SHARED) $(DESTDIR)$(LIBDIR)/
@@ -518,6 +531,11 @@ install: all install-gir
 	install -m 644 $(SRCDIR)/plugin/*.h $(DESTDIR)$(INCLUDEDIR)/$(PROJECT_NAME)-1.0/plugin/
 	install -m 644 $(SRCDIR)/podomation/*.h $(DESTDIR)$(INCLUDEDIR)/$(PROJECT_NAME)-1.0/podomation/
 	install -m 644 $(SRCDIR)/hatch/*.h $(DESTDIR)$(INCLUDEDIR)/$(PROJECT_NAME)-1.0/hatch/
+	install -m 644 $(SRCDIR)/api/*.h $(DESTDIR)$(INCLUDEDIR)/$(PROJECT_NAME)-1.0/api/
+	install -m 644 $(SRCDIR)/bridge/*.h $(DESTDIR)$(INCLUDEDIR)/$(PROJECT_NAME)-1.0/bridge/
+	install -m 644 $(SRCDIR)/guardian/*.h $(DESTDIR)$(INCLUDEDIR)/$(PROJECT_NAME)-1.0/guardian/
+	install -m 644 $(SRCDIR)/otel/*.h $(DESTDIR)$(INCLUDEDIR)/$(PROJECT_NAME)-1.0/otel/
+	install -m 644 $(SRCDIR)/routing/*.h $(DESTDIR)$(INCLUDEDIR)/$(PROJECT_NAME)-1.0/routing/
 	install -m 644 $(PROJECT_NAME)-1.0.pc $(DESTDIR)$(PKGCONFIGDIR)/
 	@echo "Installation complete!"
 

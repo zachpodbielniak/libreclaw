@@ -227,6 +227,7 @@ struct _LcApp {
     LcDatabase       *database;
     LcAuditLog       *audit_log;
     LcSkillManager   *skill_manager;
+    LcSubagent       *subagent;           /* nullable: background jobs */
     LcDashboard      *dashboard;
     LcApiServer      *api_server;
     LcBridgeToolRegistry *bridge_registry;  /* nullable; 0.21.0+ */
@@ -240,6 +241,7 @@ struct _LcApp {
     LcGuardianManager *guardian_manager;   /* nullable: guardian middleware */
     LcPodomation     *podomation;         /* nullable: podomation integration */
     LcCostBudget     *cost_budget;        /* nullable: cost tracking */
+    LcModelPriceTable *price_table;      /* nullable: token -> USD pricing */
     LcProviderHealth *provider_health;    /* nullable: provider health tracking */
 
     guint             heartbeat_timer_id;
@@ -317,6 +319,18 @@ static void on_cron_job_triggered(LcCronScheduler *scheduler,
 static void on_cron_shell_finish(GObject      *source,
                                  GAsyncResult *result,
                                  gpointer      user_data);
+
+static void on_subagent_job_completed(LcSubagent    *subagent,
+                                      LcSubagentJob *job,
+                                      gpointer       user_data);
+
+static gchar *subagent_format_report(LcSubagentJob *job,
+                                     const gchar   *output);
+
+static void lc_app_record_turn_usage(LcApp       *self,
+                                     LcSession   *session,
+                                     const gchar *channel_id,
+                                     const gchar *room_id);
 
 static void on_cron_ai_finish(GObject      *source,
                               GAsyncResult *result,
@@ -565,6 +579,245 @@ command_send_response(
 }
 
 /* ------------------------------------------------------------------ */
+/* !subagent command                                                   */
+/* ------------------------------------------------------------------ */
+
+/* Label shown in listings and completion reports. */
+#define LC_SUBAGENT_LABEL_MAX 80
+
+static gchar *
+subagent_make_label(const gchar *command)
+{
+    if (command == NULL)
+        return NULL;
+
+    if (g_utf8_strlen(command, -1) <= LC_SUBAGENT_LABEL_MAX)
+        return g_strdup(command);
+
+    {
+        g_autofree gchar *head = NULL;
+        const gchar      *end;
+
+        end  = g_utf8_offset_to_pointer(command, LC_SUBAGENT_LABEL_MAX);
+        head = g_strndup(command, (gsize)(end - command));
+        return g_strdup_printf("%s...", head);
+    }
+}
+
+/**
+ * handle_subagent_command:
+ * @self: the #LcApp
+ * @args: (nullable): everything after the command word, or %NULL
+ * @channel_id: originating channel, recorded so the result can be routed
+ * @room_id: (nullable): originating room
+ * @thread_id: (nullable): originating thread
+ *
+ * Implements the !subagent verb family.  The caller has already
+ * verified the sender is in the "subagent" permission group -- this
+ * function performs no authorisation of its own.
+ *
+ * SECURITY: the `dispatch` verb passes @args to lc_subagent_dispatch_full(),
+ * which hands it to `bash -c` **unquoted** (see lc-subagent.h).  That is
+ * remote code execution by design, which is why the permission group is
+ * separate from "session" and defaults to empty.
+ *
+ * Returns: (transfer full): the reply body to send
+ */
+static gchar *
+handle_subagent_command(
+    LcApp       *self,
+    const gchar *args,
+    const gchar *channel_id,
+    const gchar *room_id,
+    const gchar *thread_id
+){
+    g_autoptr(GError)  error = NULL;
+    const gchar       *verb;
+    const gchar       *rest;
+    const gchar       *space;
+    gsize              verb_len;
+
+    if (self->subagent == NULL || !lc_subagent_is_enabled(self->subagent)) {
+        return g_strdup(
+            "Subagent is disabled. Set `ai.subagent.enabled: true` in "
+            "config.yaml to turn it on.");
+    }
+
+    while (args != NULL && *args == ' ')
+        args++;
+
+    if (args == NULL || args[0] == '\0') {
+        return g_strdup(
+            "Usage:\n"
+            "- `!subagent list` — all known jobs\n"
+            "- `!subagent status <id>`\n"
+            "- `!subagent result <id>`\n"
+            "- `!subagent reap [ttl_seconds]`\n"
+            "- `!subagent dispatch <shell command>`");
+    }
+
+    verb  = args;
+    space = strchr(args, ' ');
+    if (space != NULL) {
+        verb_len = (gsize)(space - args);
+        rest     = space + 1;
+        while (*rest == ' ')
+            rest++;
+    } else {
+        verb_len = strlen(args);
+        rest     = NULL;
+    }
+
+    /* ---- list ---- */
+    if (verb_len == 4 && strncmp(verb, "list", 4) == 0) {
+        g_autoptr(GPtrArray) jobs = NULL;
+        GString             *out;
+        guint                i;
+
+        jobs = lc_subagent_list_jobs(self->subagent, &error);
+        if (jobs == NULL) {
+            return g_strdup_printf("Subagent: cannot list jobs: %s",
+                                   error != NULL ? error->message
+                                                 : "unknown error");
+        }
+        if (jobs->len == 0)
+            return g_strdup("No subagent jobs.");
+
+        out = g_string_new("Subagent jobs:\n");
+        for (i = 0; i < jobs->len; i++) {
+            LcSubagentJob *job = g_ptr_array_index(jobs, i);
+            const gchar   *label;
+
+            label = lc_subagent_job_get_label(job);
+            if (label == NULL || label[0] == '\0')
+                label = lc_subagent_job_get_command(job);
+
+            g_string_append_printf(out, "- `%s` %s — %s\n",
+                                   lc_subagent_job_get_id(job),
+                                   lc_subagent_status_to_string(
+                                       lc_subagent_job_get_status(job)),
+                                   label != NULL ? label : "(no command)");
+        }
+        return g_string_free(out, FALSE);
+    }
+
+    /* ---- status ---- */
+    if (verb_len == 6 && strncmp(verb, "status", 6) == 0) {
+        g_autoptr(LcSubagentJob) job = NULL;
+
+        if (rest == NULL || rest[0] == '\0')
+            return g_strdup("Usage: `!subagent status <id>`");
+
+        job = lc_subagent_get_job(self->subagent, rest, &error);
+        if (job == NULL) {
+            return g_strdup_printf("Subagent: %s",
+                                   error != NULL ? error->message
+                                                 : "unknown error");
+        }
+        if (lc_subagent_job_get_status(job) == LC_SUBAGENT_STATUS_DONE) {
+            return g_strdup_printf("Job `%s`: done (exit %d)",
+                                   lc_subagent_job_get_id(job),
+                                   lc_subagent_job_get_exit_code(job));
+        }
+        return g_strdup_printf("Job `%s`: %s",
+                               lc_subagent_job_get_id(job),
+                               lc_subagent_status_to_string(
+                                   lc_subagent_job_get_status(job)));
+    }
+
+    /* ---- result ---- */
+    if (verb_len == 6 && strncmp(verb, "result", 6) == 0) {
+        g_autoptr(LcSubagentJob) job = NULL;
+        g_autofree gchar        *output = NULL;
+
+        if (rest == NULL || rest[0] == '\0')
+            return g_strdup("Usage: `!subagent result <id>`");
+
+        job = lc_subagent_get_job(self->subagent, rest, &error);
+        if (job == NULL) {
+            return g_strdup_printf("Subagent: %s",
+                                   error != NULL ? error->message
+                                                 : "unknown error");
+        }
+        output = lc_subagent_result(self->subagent, rest, &error);
+        if (output == NULL) {
+            return g_strdup_printf("Subagent: cannot read output: %s",
+                                   error != NULL ? error->message
+                                                 : "unknown error");
+        }
+        return subagent_format_report(job, output);
+    }
+
+    /* ---- reap ---- */
+    if (verb_len == 4 && strncmp(verb, "reap", 4) == 0) {
+        guint64 ttl = lc_subagent_get_job_ttl_seconds(self->subagent);
+        guint   reaped = 0;
+
+        if (rest != NULL && rest[0] != '\0') {
+            gchar *end = NULL;
+            gint64 parsed;
+
+            parsed = g_ascii_strtoll(rest, &end, 10);
+            if (end == rest || parsed < 0)
+                return g_strdup("Usage: `!subagent reap [ttl_seconds]`");
+            ttl = (guint64)parsed;
+        }
+
+        /* Synchronous: this contends only with a concurrent dispatch and
+         * is human-invoked.  The automatic sweep uses the async form. */
+        if (!lc_subagent_reap(self->subagent, ttl, &reaped, &error)) {
+            return g_strdup_printf("Subagent: reap failed: %s",
+                                   error != NULL ? error->message
+                                                 : "unknown error");
+        }
+        return g_strdup_printf("Reaped %u job(s) older than %"
+                               G_GUINT64_FORMAT "s.", reaped, ttl);
+    }
+
+    /* ---- dispatch ---- */
+    if (verb_len == 8 && strncmp(verb, "dispatch", 8) == 0) {
+        g_autofree gchar *job_id = NULL;
+        g_autofree gchar *label = NULL;
+        g_autofree gchar *session_key = NULL;
+
+        if (rest == NULL || rest[0] == '\0')
+            return g_strdup("Usage: `!subagent dispatch <shell command>`");
+
+        label       = subagent_make_label(rest);
+        session_key = g_strdup_printf("%s:%s",
+                                      channel_id,
+                                      room_id != NULL ? room_id : "");
+
+        job_id = lc_subagent_dispatch_full(self->subagent,
+                                           rest,
+                                           label,
+                                           channel_id,
+                                           room_id,
+                                           thread_id,
+                                           session_key,
+                                           &error);
+        if (job_id == NULL) {
+            return g_strdup_printf("Subagent: dispatch failed: %s",
+                                   error != NULL ? error->message
+                                                 : "unknown error");
+        }
+
+        if (self->audit_log != NULL) {
+            lc_audit_log_record(self->audit_log, "subagent_dispatched",
+                                channel_id, room_id, NULL, session_key,
+                                rest);
+        }
+
+        return g_strdup_printf(
+            "Dispatched job `%s`. I'll report back here when it finishes.",
+            job_id);
+    }
+
+    return g_strdup_printf(
+        "Unknown subagent verb. Try `!subagent` for usage.");
+}
+
+/* ------------------------------------------------------------------ */
 /* Resume message data                                                 */
 /* ------------------------------------------------------------------ */
 
@@ -622,11 +875,15 @@ resume_data_free(ResumeData *data)
 /**
  * is_user_allowed_for:
  * @self: the #LcApp instance
- * @command_group: "session" or "messages"
+ * @command_group: "session", "messages", or "subagent"
  * @sender_id: the user ID to check
  *
  * Checks whether a sender is in the allowed users list for the given
  * command group. Default: nobody is allowed (returns %FALSE).
+ *
+ * "subagent" is deliberately its own group rather than an alias for
+ * "session": dispatching a subagent executes an arbitrary shell
+ * command, so granting !sessions must not imply granting that.
  *
  * Returns: %TRUE if the user is allowed
  */
@@ -646,6 +903,8 @@ is_user_allowed_for(
         allowed = lc_config_get_session_command_allowed_users(self->config);
     else if (g_strcmp0(command_group, "messages") == 0)
         allowed = lc_config_get_message_command_allowed_users(self->config);
+    else if (g_strcmp0(command_group, "subagent") == 0)
+        allowed = lc_config_get_subagent_command_allowed_users(self->config);
     else
         return FALSE;
 
@@ -988,6 +1247,14 @@ lc_app_dispose(GObject *object)
     g_clear_pointer(&self->bridge_registry, lc_bridge_tool_registry_unref);
     g_clear_object(&self->audit_log);
     g_clear_object(&self->skill_manager);
+
+    /* Stop the watch before dropping the ref: the file monitor and
+     * sweep timer both hold a bare self pointer. */
+    if (self->subagent != NULL) {
+        lc_subagent_stop_watch(self->subagent);
+        g_clear_object(&self->subagent);
+    }
+
     g_clear_object(&self->audio_manager);
     g_clear_object(&self->guardian_manager);
 
@@ -997,6 +1264,7 @@ lc_app_dispose(GObject *object)
     }
 
     g_clear_object(&self->cost_budget);
+    g_clear_object(&self->price_table);
     g_clear_object(&self->provider_health);
 
     if (self->database != NULL) {
@@ -1034,6 +1302,7 @@ lc_app_init(LcApp *self)
     self->database          = NULL;
     self->audit_log         = NULL;
     self->skill_manager     = NULL;
+    self->subagent          = NULL;
     self->dashboard         = NULL;
     self->api_server        = NULL;
     self->bridge_registry   = NULL;
@@ -2230,6 +2499,38 @@ lc_app_run(LcApp *self)
     if (self->database != NULL)
         self->audit_log = lc_audit_log_new(self->database);
 
+    /* ---- 3a-2b. Pricing table and cost budget ----
+     *
+     * Both were previously declared on LcApp but never assigned, so
+     * lc_app_get_cost_budget() always returned NULL and no usage was
+     * ever recorded.  The price table always exists (it carries
+     * built-in defaults); the budget only enforces where configured. */
+    {
+        GPtrArray *limits;
+
+        self->price_table = lc_model_price_table_new_from_config(self->config);
+        self->cost_budget = lc_cost_budget_new();
+
+        limits = lc_config_get_budget_limits(self->config);
+        if (limits != NULL) {
+            guint bi;
+
+            for (bi = 0; bi < limits->len; bi++) {
+                LcConfigBudgetLimit *bl = g_ptr_array_index(limits, bi);
+
+                lc_cost_budget_set_limit(self->cost_budget,
+                                         bl->channel,
+                                         bl->room,
+                                         bl->daily_token_limit);
+                g_info("Cost budget: %s/%s limited to %" G_GINT64_FORMAT
+                       " tokens/day",
+                       bl->channel,
+                       bl->room != NULL ? bl->room : "*",
+                       bl->daily_token_limit);
+            }
+        }
+    }
+
     /* ---- 3a-3. Create skill manager ---- */
     {
         const gchar *skills_dir;
@@ -3191,6 +3492,51 @@ lc_app_run(LcApp *self)
             g_warning("Could not watch config file: %s",
                       mon_error->message);
             g_error_free(mon_error);
+        }
+    }
+
+    /* The dashboard is built in step 3a-4, before these exist. */
+    if (self->dashboard != NULL)
+        lc_dashboard_attach_late_subsystems(self->dashboard,
+                                            self->skill_manager,
+                                            self->subagent,
+                                            self->message_tracker);
+
+    /* Back the skills REST endpoints (api_server built in step 9c). */
+    if (self->api_server != NULL && self->skill_manager != NULL)
+        lc_api_server_set_skill_manager(self->api_server,
+                                        self->skill_manager);
+
+    /* ---- 9e. Subagent registry (background jobs) ----
+     *
+     * Constructed after the channels (step 6) because the completion
+     * watch routes finished jobs back through the channel manager.
+     * Disabled by default; lc_subagent_new_from_config() carries the
+     * opt-in gate, so the object exists either way and callers only
+     * need to check lc_subagent_is_enabled(). */
+    {
+        self->subagent = lc_subagent_new_from_config(self->config);
+
+        if (lc_subagent_is_enabled(self->subagent)) {
+            GError *sa_error = NULL;
+
+            g_signal_connect(self->subagent, "job-completed",
+                             G_CALLBACK(on_subagent_job_completed), self);
+
+            if (!lc_subagent_start_watch(self->subagent, 0, &sa_error)) {
+                g_warning("Subagent: cannot watch job registry: %s",
+                          sa_error != NULL ? sa_error->message
+                                           : "unknown error");
+                g_clear_error(&sa_error);
+            }
+
+            /* Back the REST endpoints (step 9c already built the API
+             * server; the registry is borrowed, and we outlive it). */
+            if (self->api_server != NULL)
+                lc_api_server_set_subagent(self->api_server,
+                                           self->subagent);
+        } else {
+            g_debug("Subagent: disabled (ai.subagent.enabled is not true)");
         }
     }
 
@@ -5518,6 +5864,15 @@ process_msg_after_hooks(
                             "  !stats -- Detailed session/channel/message statistics\n"
                             "  !debug -- Per-channel and per-session diagnostic details\n");
                     }
+
+                    if (is_user_allowed_for(self, "subagent", sid)) {
+                        g_string_append(help,
+                            "  !subagent list -- List background jobs\n"
+                            "  !subagent status <id> -- Status of one job\n"
+                            "  !subagent result <id> -- Output of one job\n"
+                            "  !subagent reap [ttl] -- Drop finished jobs\n"
+                            "  !subagent dispatch <cmd> -- Run a detached shell job\n");
+                    }
                 }
 
                 {
@@ -5873,6 +6228,41 @@ process_msg_after_hooks(
                             "Usage: !rm_session <uuid>", NULL, thread_id);
                     }
 
+                    lc_channel_send_message_async(channel, response,
+                                                  NULL, NULL, NULL);
+                    lc_outbound_message_free(response);
+                }
+                lc_inbound_message_free(filtered_msg);
+                return;
+            }
+
+            /* ---- Built-in !subagent ---- */
+            if (cmd_word_len == 8 &&
+                strncmp(cmd_word, "subagent", 8) == 0)
+            {
+                const gchar *sender_id;
+
+                sender_id = lc_inbound_message_get_sender_id(check_msg);
+
+                /* Denial is silent, matching every other built-in. */
+                if (is_user_allowed_for(self, "subagent", sender_id)) {
+                    g_autofree gchar  *reply = NULL;
+                    g_autofree gchar  *html = NULL;
+                    LcOutboundMessage *response;
+                    const gchar       *args;
+
+                    /* Everything after the command word, or NULL. */
+                    args = (space != NULL) ? space + 1 : NULL;
+
+                    reply = handle_subagent_command(self, args,
+                                                    channel_id, room_id,
+                                                    thread_id);
+                    html = cmark_markdown_to_html(reply, strlen(reply),
+                                                  CMARK_OPT_DEFAULT);
+
+                    response = lc_outbound_message_new(
+                        channel_id, room_id, NULL,
+                        reply, html, thread_id);
                     lc_channel_send_message_async(channel, response,
                                                   NULL, NULL, NULL);
                     lc_outbound_message_free(response);
@@ -6816,11 +7206,55 @@ process_msg_after_hooks(
 
     /* ---- 3b. Skill matching ---- */
     if (self->skill_manager != NULL) {
-        g_autofree gchar *skill_content = NULL;
+        g_autofree gchar     *skill_content = NULL;
+        g_autoptr(GPtrArray)  matched = NULL;
 
-        skill_content = lc_skill_manager_match(
+        skill_content = lc_skill_manager_match_full(
             self->skill_manager,
-            lc_inbound_message_get_body(filtered_msg));
+            lc_inbound_message_get_body(filtered_msg),
+            &matched);
+
+        /* Telemetry: one row per skill that fired, recording which
+         * trigger did it, so a skill's hit rate is knowable later. */
+        if (matched != NULL && self->database != NULL &&
+            lc_database_is_open(self->database))
+        {
+            const gchar      *body;
+            g_autofree gchar *sk = NULL;
+            gint64            now;
+            guint             si;
+
+            body = lc_inbound_message_get_body(filtered_msg);
+            now  = g_get_real_time() / G_USEC_PER_SEC;
+
+            /* Skill matching runs before the router assigns a session
+             * key, so resolve it here for provenance. */
+            sk = lc_router_resolve_session_key(self->router, filtered_msg);
+
+            for (si = 0; si < matched->len; si++) {
+                const LcSkill    *skill = g_ptr_array_index(matched, si);
+                g_autoptr(GError) sr_error = NULL;
+
+                if (!lc_database_add_skill_run(
+                        self->database,
+                        lc_skill_get_name(skill),
+                        sk,
+                        lc_inbound_message_get_channel_id(filtered_msg),
+                        lc_inbound_message_get_room_id(filtered_msg),
+                        lc_inbound_message_get_sender_id(filtered_msg),
+                        lc_skill_matched_trigger(skill, body),
+                        "injected",
+                        NULL,
+                        now,
+                        &sr_error))
+                {
+                    g_warning("Skills: cannot record run for '%s': %s",
+                              lc_skill_get_name(skill),
+                              sr_error != NULL ? sr_error->message
+                                               : "unknown error");
+                }
+            }
+        }
 
         if (skill_content != NULL) {
             LcInboundMessage *augmented;
@@ -7576,6 +8010,9 @@ on_process_message_finish(
 
     lc_channel_send_message_async(channel, outbound, NULL, NULL, NULL);
 
+    /* Usage accounting: persist tokens + cost for this turn. */
+    lc_app_record_turn_usage(app, session, data->channel_id, data->room_id);
+
     /* Audit: record AI response sent */
     if (app->audit_log != NULL) {
         const gchar *resp_detail = NULL;
@@ -7713,6 +8150,245 @@ cron_send_to_channel(
 
     lc_channel_send_message_async(channel, msg, NULL, NULL, NULL);
     lc_outbound_message_free(msg);
+}
+
+/* ------------------------------------------------------------------ */
+/* Usage accounting                                                    */
+/* ------------------------------------------------------------------ */
+
+/**
+ * lc_app_record_turn_usage:
+ * @self: the #LcApp
+ * @session: the session that just completed a turn
+ * @channel_id: (nullable): originating channel
+ * @room_id: (nullable): originating room
+ *
+ * Persists one token_usage row for the turn that just finished and
+ * feeds the same token count to the budget tracker.
+ *
+ * Recording and enforcement are deliberately independent.
+ * #LcCostBudget only accumulates for channels that have an explicit
+ * limit configured, so routing usage through it would silently drop
+ * every unmetered room from the history.  The usage log takes
+ * everything; the budget takes what it was asked to police.
+ *
+ * A turn that reports no tokens at all is not recorded — that is a
+ * tool-only turn or a provider that does not report usage, and writing
+ * a zero row would inflate the request count with no data behind it.
+ */
+static void
+lc_app_record_turn_usage(
+    LcApp       *self,
+    LcSession   *session,
+    const gchar *channel_id,
+    const gchar *room_id
+){
+    const gchar *model;
+    gint         input_tokens;
+    gint         output_tokens;
+    gint64       cost_micros = 0;
+    gint64       now;
+
+    if (session == NULL)
+        return;
+
+    input_tokens  = lc_session_get_last_input_tokens(session);
+    output_tokens = lc_session_get_last_output_tokens(session);
+
+    if (input_tokens <= 0 && output_tokens <= 0)
+        return;
+
+    model = lc_session_get_last_ai_model(session);
+    now   = g_get_real_time() / G_USEC_PER_SEC;
+
+    if (self->price_table != NULL) {
+        cost_micros = lc_model_price_table_cost_micros(
+            self->price_table, model,
+            (gint64)input_tokens, (gint64)output_tokens);
+    }
+
+    if (self->database != NULL && lc_database_is_open(self->database)) {
+        g_autoptr(GError) error = NULL;
+
+        if (!lc_database_add_token_usage(self->database,
+                                         lc_session_get_session_key(session),
+                                         channel_id,
+                                         room_id,
+                                         model,
+                                         model,
+                                         (gint64)input_tokens,
+                                         (gint64)output_tokens,
+                                         cost_micros,
+                                         now,
+                                         &error))
+        {
+            g_warning("Usage: cannot record token usage: %s",
+                      error != NULL ? error->message : "unknown error");
+        }
+    }
+
+    /* Budget enforcement is opt-in per channel/room; record_usage is a
+     * no-op for anything without a configured limit. */
+    if (self->cost_budget != NULL) {
+        lc_cost_budget_record_usage(self->cost_budget,
+                                    channel_id, room_id,
+                                    (gint64)input_tokens +
+                                    (gint64)output_tokens);
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* Subagent job completion                                             */
+/* ------------------------------------------------------------------ */
+
+/* Worker output is unbounded (a build log, a `find /`, …) while chat
+ * transports are not.  Truncate the tail we send and say so. */
+#define LC_SUBAGENT_REPORT_MAX_BYTES 6000
+
+/**
+ * subagent_format_report:
+ * @job: the finished job
+ * @output: (nullable): captured stdout+stderr
+ *
+ * Builds the chat-facing completion report.  Output is wrapped in a
+ * fenced block because it is console text, not markdown -- rendering it
+ * as markdown would mangle backslashes, asterisks and leading hashes.
+ *
+ * Returns: (transfer full): the formatted report
+ */
+static gchar *
+subagent_format_report(
+    LcSubagentJob *job,
+    const gchar   *output
+){
+    GString     *out;
+    const gchar *label;
+    const gchar *body;
+    gsize        len;
+
+    label = lc_subagent_job_get_label(job);
+    if (label == NULL || label[0] == '\0')
+        label = lc_subagent_job_get_command(job);
+
+    out = g_string_new(NULL);
+    g_string_append_printf(out, "Subagent job %s: %s",
+                           lc_subagent_job_get_id(job),
+                           lc_subagent_status_to_string(
+                               lc_subagent_job_get_status(job)));
+
+    if (lc_subagent_job_get_status(job) == LC_SUBAGENT_STATUS_DONE) {
+        g_string_append_printf(out, " (exit %d)",
+                               lc_subagent_job_get_exit_code(job));
+    } else {
+        g_string_append(out, " (killed or host restarted; no exit code)");
+    }
+
+    if (label != NULL && label[0] != '\0')
+        g_string_append_printf(out, "\n%s", label);
+
+    body = (output != NULL) ? output : "";
+    len  = strlen(body);
+
+    if (len == 0) {
+        g_string_append(out, "\n\n(no output)");
+        return g_string_free(out, FALSE);
+    }
+
+    g_string_append(out, "\n\n```\n");
+    if (len > LC_SUBAGENT_REPORT_MAX_BYTES) {
+        /* Keep the tail: for a failing job the error is at the end. */
+        const gchar *tail = body + (len - LC_SUBAGENT_REPORT_MAX_BYTES);
+
+        g_string_append_printf(out,
+            "[... %" G_GSIZE_FORMAT " earlier bytes omitted ...]\n",
+            len - LC_SUBAGENT_REPORT_MAX_BYTES);
+        g_string_append(out, tail);
+    } else {
+        g_string_append(out, body);
+    }
+    if (out->str[out->len - 1] != '\n')
+        g_string_append_c(out, '\n');
+    g_string_append(out, "```");
+
+    return g_string_free(out, FALSE);
+}
+
+/**
+ * on_subagent_job_completed:
+ * @subagent: the #LcSubagent that emitted the signal
+ * @job: the finished job
+ * @user_data: the #LcApp
+ *
+ * Delivers a finished job's output back to the channel and room it was
+ * dispatched from.  Jobs dispatched without an origin (from the CLI, or
+ * before 0.24.0) carry no routing metadata and are only logged.
+ *
+ * Routing reuses #CronFinishData and cron_send_to_channel() -- the
+ * semantics are identical to a cron job's output, right down to sending
+ * plain text with no HTML body.
+ */
+static void
+on_subagent_job_completed(
+    LcSubagent    *subagent,
+    LcSubagentJob *job,
+    gpointer       user_data
+){
+    LcApp             *self = LC_APP(user_data);
+    CronFinishData    *data;
+    g_autofree gchar  *output = NULL;
+    g_autofree gchar  *report = NULL;
+    g_autofree gchar  *name = NULL;
+    g_autoptr(GError)  error = NULL;
+    const gchar       *origin_channel;
+
+    origin_channel = lc_subagent_job_get_origin_channel(job);
+
+    if (self->audit_log != NULL) {
+        g_autofree gchar *detail = NULL;
+
+        detail = g_strdup_printf("status=%s exit=%d command=%s",
+                                 lc_subagent_status_to_string(
+                                     lc_subagent_job_get_status(job)),
+                                 lc_subagent_job_get_exit_code(job),
+                                 lc_subagent_job_get_command(job));
+        lc_audit_log_record(self->audit_log, "subagent_completed",
+                            origin_channel,
+                            lc_subagent_job_get_origin_room(job),
+                            NULL,
+                            lc_subagent_job_get_session_key(job),
+                            detail);
+    }
+
+    if (origin_channel == NULL) {
+        g_info("Subagent job %s finished with no origin channel; "
+               "result retained for !subagent result",
+               lc_subagent_job_get_id(job));
+        return;
+    }
+
+    output = lc_subagent_result(subagent,
+                                lc_subagent_job_get_id(job),
+                                &error);
+    if (output == NULL) {
+        g_warning("Subagent job %s: cannot read output: %s",
+                  lc_subagent_job_get_id(job),
+                  error != NULL ? error->message : "unknown error");
+    }
+
+    report = subagent_format_report(job, output);
+    name   = g_strdup_printf("subagent:%s", lc_subagent_job_get_id(job));
+
+    data = cron_finish_data_new(
+        self,
+        name,
+        origin_channel,
+        lc_subagent_job_get_origin_room(job),
+        lc_subagent_job_get_origin_thread(job),
+        FALSE
+    );
+
+    cron_send_to_channel(data, report);
+    cron_finish_data_free(data);
 }
 
 /*

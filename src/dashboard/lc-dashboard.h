@@ -107,4 +107,24 @@ lc_dashboard_set_visualizer_path(LcDashboard *self,
 guint
 lc_dashboard_get_port(LcDashboard *self);
 
+/**
+ * lc_dashboard_attach_late_subsystems:
+ * @self: an #LcDashboard
+ * @skill_manager: (nullable) (transfer none): the #LcSkillManager
+ * @subagent: (nullable) (transfer none): the #LcSubagent
+ * @message_tracker: (nullable) (transfer none): the #LcMessageTracker
+ *
+ * Attaches subsystems that #LcApp builds *after* the dashboard, so the
+ * Skills, Subagent and Messages pages have something to render.  All
+ * three are borrowed; the pages render an empty state for any that is
+ * still %NULL.
+ *
+ * Since: 0.24.0
+ */
+void
+lc_dashboard_attach_late_subsystems(LcDashboard *self,
+                                    gpointer     skill_manager,
+                                    gpointer     subagent,
+                                    gpointer     message_tracker);
+
 G_END_DECLS

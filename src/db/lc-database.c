@@ -478,3 +478,195 @@ lc_db_audit_entry_free(LcDbAuditEntry *row)
     g_free(row->detail);
     g_slice_free(LcDbAuditEntry, row);
 }
+
+/* ------------------------------------------------------------------ */
+/* Skill runs (Since 0.24.0)                                           */
+/* ------------------------------------------------------------------ */
+
+gboolean
+lc_database_add_skill_run(
+    LcDatabase  *self,
+    const gchar *skill_name,
+    const gchar *session_key,
+    const gchar *channel,
+    const gchar *room,
+    const gchar *sender,
+    const gchar *trigger_matched,
+    const gchar *outcome,
+    const gchar *detail,
+    gint64       recorded_at,
+    GError     **error
+){
+    LcDatabaseInterface *iface;
+
+    g_return_val_if_fail(LC_IS_DATABASE(self), FALSE);
+
+    iface = LC_DATABASE_GET_IFACE(self);
+    g_return_val_if_fail(iface->add_skill_run != NULL, FALSE);
+
+    return iface->add_skill_run(self, skill_name, session_key, channel,
+                                room, sender, trigger_matched, outcome,
+                                detail, recorded_at, error);
+}
+
+GPtrArray *
+lc_database_query_skill_runs(
+    LcDatabase  *self,
+    const gchar *skill_name,
+    const gchar *outcome,
+    gint64       since,
+    gint         limit,
+    GError     **error
+){
+    LcDatabaseInterface *iface;
+
+    g_return_val_if_fail(LC_IS_DATABASE(self), NULL);
+
+    iface = LC_DATABASE_GET_IFACE(self);
+    g_return_val_if_fail(iface->query_skill_runs != NULL, NULL);
+
+    return iface->query_skill_runs(self, skill_name, outcome,
+                                   since, limit, error);
+}
+
+LcDbSkillRun *
+lc_db_skill_run_new(
+    gint64       id,
+    gint64       recorded_at,
+    const gchar *skill_name,
+    const gchar *session_key,
+    const gchar *channel,
+    const gchar *room,
+    const gchar *sender,
+    const gchar *trigger_matched,
+    const gchar *outcome,
+    const gchar *detail
+){
+    LcDbSkillRun *row;
+
+    row = g_slice_new0(LcDbSkillRun);
+    row->id              = id;
+    row->recorded_at     = recorded_at;
+    row->skill_name      = g_strdup(skill_name);
+    row->session_key     = g_strdup(session_key);
+    row->channel         = g_strdup(channel);
+    row->room            = g_strdup(room);
+    row->sender          = g_strdup(sender);
+    row->trigger_matched = g_strdup(trigger_matched);
+    row->outcome         = g_strdup(outcome);
+    row->detail          = g_strdup(detail);
+
+    return row;
+}
+
+void
+lc_db_skill_run_free(LcDbSkillRun *row)
+{
+    if (row == NULL)
+        return;
+
+    g_free(row->skill_name);
+    g_free(row->session_key);
+    g_free(row->channel);
+    g_free(row->room);
+    g_free(row->sender);
+    g_free(row->trigger_matched);
+    g_free(row->outcome);
+    g_free(row->detail);
+    g_slice_free(LcDbSkillRun, row);
+}
+
+/* ------------------------------------------------------------------ */
+/* Token usage (Since 0.24.0)                                          */
+/* ------------------------------------------------------------------ */
+
+gboolean
+lc_database_add_token_usage(
+    LcDatabase  *self,
+    const gchar *session_key,
+    const gchar *channel,
+    const gchar *room,
+    const gchar *provider,
+    const gchar *model,
+    gint64       input_tokens,
+    gint64       output_tokens,
+    gint64       cost_usd_micros,
+    gint64       recorded_at,
+    GError     **error
+){
+    LcDatabaseInterface *iface;
+
+    g_return_val_if_fail(LC_IS_DATABASE(self), FALSE);
+
+    iface = LC_DATABASE_GET_IFACE(self);
+    g_return_val_if_fail(iface->add_token_usage != NULL, FALSE);
+
+    return iface->add_token_usage(self, session_key, channel, room,
+                                  provider, model, input_tokens,
+                                  output_tokens, cost_usd_micros,
+                                  recorded_at, error);
+}
+
+GPtrArray *
+lc_database_query_token_usage(
+    LcDatabase  *self,
+    const gchar *model,
+    const gchar *channel,
+    gint64       since,
+    gint         limit,
+    GError     **error
+){
+    LcDatabaseInterface *iface;
+
+    g_return_val_if_fail(LC_IS_DATABASE(self), NULL);
+
+    iface = LC_DATABASE_GET_IFACE(self);
+    g_return_val_if_fail(iface->query_token_usage != NULL, NULL);
+
+    return iface->query_token_usage(self, model, channel,
+                                    since, limit, error);
+}
+
+LcDbTokenUsage *
+lc_db_token_usage_new(
+    gint64       id,
+    gint64       recorded_at,
+    const gchar *session_key,
+    const gchar *channel,
+    const gchar *room,
+    const gchar *provider,
+    const gchar *model,
+    gint64       input_tokens,
+    gint64       output_tokens,
+    gint64       cost_usd_micros
+){
+    LcDbTokenUsage *row;
+
+    row = g_slice_new0(LcDbTokenUsage);
+    row->id              = id;
+    row->recorded_at     = recorded_at;
+    row->session_key     = g_strdup(session_key);
+    row->channel         = g_strdup(channel);
+    row->room            = g_strdup(room);
+    row->provider        = g_strdup(provider);
+    row->model           = g_strdup(model);
+    row->input_tokens    = input_tokens;
+    row->output_tokens   = output_tokens;
+    row->cost_usd_micros = cost_usd_micros;
+
+    return row;
+}
+
+void
+lc_db_token_usage_free(LcDbTokenUsage *row)
+{
+    if (row == NULL)
+        return;
+
+    g_free(row->session_key);
+    g_free(row->channel);
+    g_free(row->room);
+    g_free(row->provider);
+    g_free(row->model);
+    g_slice_free(LcDbTokenUsage, row);
+}

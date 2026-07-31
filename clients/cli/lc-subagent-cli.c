@@ -75,64 +75,66 @@ resolve_config_path(const gchar *override)
     return NULL;
 }
 
-static gchar *
-default_state_dir(void)
+/*
+ * Loads the config once, if there is one.  Both the registry and the
+ * TTL are derived from it, so the two cannot disagree about which
+ * config file they read.
+ */
+static LcConfig *
+load_config(GError **error)
 {
-    const gchar *xdg = g_getenv("XDG_STATE_HOME");
-    if (xdg != NULL && xdg[0] != '\0')
-        return g_build_filename(xdg, "libreclaw", "subagent", NULL);
-    return g_build_filename(g_get_home_dir(),
-                            ".local", "state",
-                            "libreclaw", "subagent",
-                            NULL);
+    g_autofree gchar *cfg_path = NULL;
+    LcConfig         *cfg;
+
+    cfg_path = resolve_config_path(opt_config_path);
+    if (cfg_path == NULL)
+        return NULL;
+
+    cfg = lc_config_new();
+    if (!lc_config_load_from_path(cfg, cfg_path, error)) {
+        g_object_unref(cfg);
+        return NULL;
+    }
+    return cfg;
 }
 
+/*
+ * The registry construction itself lives in the library
+ * (lc_subagent_new_from_config) so the daemon and this CLI cannot drift
+ * apart on where the state directory is or what the defaults are.
+ */
 static LcSubagent *
 build_agent_from_config(gboolean *out_enabled, GError **error)
 {
-    g_autofree gchar *cfg_path = NULL;
     g_autoptr(LcConfig) cfg = NULL;
-    g_autofree gchar *state_dir = NULL;
-    guint max_jobs = DEFAULT_MAX_JOBS;
-    gboolean enabled = FALSE;
-    gint val;
+    LcSubagent         *agent;
+    GError             *local = NULL;
 
-    cfg_path = resolve_config_path(opt_config_path);
-    if (cfg_path != NULL) {
-        cfg = lc_config_new();
-        if (!lc_config_load_from_path(cfg, cfg_path, error))
-            return NULL;
-        enabled = lc_config_get_ai_subagent_enabled(cfg);
-        state_dir = lc_config_get_ai_subagent_state_dir(cfg);
-        val = lc_config_get_ai_subagent_max_concurrent_jobs(cfg);
-        if (val >= 0)
-            max_jobs = (guint)val;
+    cfg = load_config(&local);
+    if (cfg == NULL && local != NULL) {
+        g_propagate_error(error, local);
+        return NULL;
     }
 
-    if (state_dir == NULL)
-        state_dir = default_state_dir();
-
-    *out_enabled = enabled;
-    return lc_subagent_new(enabled, state_dir, max_jobs);
+    agent = lc_subagent_new_from_config(cfg);
+    *out_enabled = lc_subagent_is_enabled(agent);
+    return agent;
 }
 
 static guint64
 resolve_ttl_seconds(void)
 {
-    g_autofree gchar *cfg_path = NULL;
     g_autoptr(LcConfig) cfg = NULL;
-    g_autoptr(GError) err = NULL;
-    gint v;
+    g_autoptr(GError)   err = NULL;
+    gint                v;
 
     if (opt_ttl_seconds >= 0)
         return (guint64)opt_ttl_seconds;
 
-    cfg_path = resolve_config_path(opt_config_path);
-    if (cfg_path == NULL)
+    cfg = load_config(&err);
+    if (cfg == NULL)
         return DEFAULT_TTL_SECS;
-    cfg = lc_config_new();
-    if (!lc_config_load_from_path(cfg, cfg_path, &err))
-        return DEFAULT_TTL_SECS;
+
     v = lc_config_get_ai_subagent_job_ttl_seconds(cfg);
     if (v < 0)
         return DEFAULT_TTL_SECS;

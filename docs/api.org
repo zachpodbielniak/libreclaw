@@ -74,6 +74,9 @@ Each API key has a list of scopes that control access. The wildcard =*= grants a
 | =bridge.read=     | GET bridge tool registry (=/api/v1/bridge/tools=) --- =read= also accepted |
 | =bridge.invoke=   | POST =/api/v1/bridge/tools/call= to invoke a bridge tool                   |
 | =bridge=          | Authenticate a bridge WSS connection (see [[file:bridge.org]])              |
+| =subagent.read=   | GET subagent job list and individual jobs                                  |
+| =subagent.dispatch= | POST a new subagent job, POST reap --- *arbitrary command execution*      |
+| =costs=           | GET aggregated token/cost usage                                            |
 | =*=               | All of the above                                                           |
 
 ** Rate Limiting
@@ -458,6 +461,122 @@ Response:
 A JSON-RPC error returned by the remote tool comes back as the =error= member of the envelope; transport-level failures (unknown bridge, bridge disconnected, body unparseable) come back as a normal HTTP error response with ={"error": "..."}=.
 
 See [[file:bridge.org]] for the full bridge subsystem doc and the =libreclaw-bridge-mcp= shim that wraps these endpoints into a stdio MCP server suitable for Claude Code's =.mcp.json=.
+
+*** Costs Scope (Since 0.24.0)
+**** =GET /api/v1/costs=
+Scope: =costs=.  Aggregates the =token_usage= table the daemon writes after every AI turn.
+
+Query parameters:
+
+| Parameter  | Values                              | Default |
+|------------+-------------------------------------+---------|
+| =group_by= | =model=, =provider=, =room=, =day=  | =model=  |
+| =since=    | Unix timestamp in seconds           | 0 (all) |
+
+#+begin_src sh
+curl -H "Authorization: Bearer KEY" \
+  "http://localhost:8081/api/v1/costs?group_by=day&since=1772713182"
+#+end_src
+
+#+begin_example
+{
+  "group_by": "day",
+  "since": 1772713182,
+  "totals": {
+    "requests": 412,
+    "input_tokens": 1840221,
+    "output_tokens": 402118,
+    "cost_usd_micros": 19255430,
+    "cost_usd": 19.25543
+  },
+  "groups": [
+    { "key": "2026-07-30", "requests": 210, "input_tokens": 900112,
+      "output_tokens": 201004, "cost_usd_micros": 9512220,
+      "cost_usd": 9.51222 }
+  ]
+}
+#+end_example
+
+Cost is stored and returned as integer *micro-dollars* (=cost_usd_micros=); =cost_usd= is a convenience rendering.  Integers are used so that summing thousands of turns is exact and identical on SQLite and PostgreSQL.
+
+A model with no entry in the pricing table contributes =0=.  That is deliberately indistinguishable in the total from a genuinely free model, so a =cost_usd= of =0= with non-zero tokens means "nothing priced", not "nothing spent" --- add a =pricing:= section to config.yaml to price them.
+
+*** Skills Scope (Since 0.24.0)
+**** =GET /api/v1/skills=
+Scope: =read=.  Every loaded skill with its triggers, payload kind, and lifetime activation count.
+
+#+begin_example
+[
+  {
+    "name": "pr-summary",
+    "description": "How to summarize a pull request diff",
+    "filepath": "/home/you/Documents/agent/skills/pr-summary.md",
+    "payload_kind": "none",
+    "executable": false,
+    "triggers": ["summarize the pr", "pr summary"],
+    "run_count": 17
+  }
+]
+#+end_example
+
+=payload_kind= is =none=, =shell=, or =ai_prompt=.  =executable= is true only when a payload kind is declared *and* the matching =command=/=prompt= is non-empty --- a skill declaring a kind with no body is treated as inject-only rather than run as an empty command.
+
+**** =GET /api/v1/skills/{name}/runs=
+Scope: =read=.  The 200 most recent activations of one skill, newest first, including which trigger matched.
+
+*** Subagent Scopes (Since 0.24.0)
+Background jobs that outlive the reply cycle that started them.  Requires =ai.subagent.enabled: true=; otherwise every endpoint returns =503=.
+
+**** =GET /api/v1/subagent=
+Scope: =subagent.read=.  Lists every known job.
+
+#+begin_src sh
+curl -H "Authorization: Bearer KEY" http://localhost:8081/api/v1/subagent
+#+end_src
+
+#+begin_example
+[
+  {
+    "id": "3f2a1b4c-...",
+    "status": "done",
+    "command": "make -j test",
+    "started_at": 1772713182,
+    "exit_code": 0,
+    "label": "run the test suite",
+    "origin_channel": "matrix",
+    "origin_room": "!room:example.com"
+  }
+]
+#+end_example
+
+=status= is one of =running=, =done=, or =dead=.  =dead= means the worker's pid vanished without writing an exit sentinel --- killed, or the host rebooted.  =exit_code= is =-1= for anything other than =done=.
+
+**** =GET /api/v1/subagent/{id}=
+Scope: =subagent.read=.  As above for one job, plus an =output= member holding the job's captured stdout+stderr.
+
+**** =POST /api/v1/subagent=
+Scope: =subagent.dispatch=.  Starts a new job and returns =202= immediately.
+
+#+begin_src sh
+curl -X POST -H "Authorization: Bearer KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"command":"make -j test","label":"run the test suite",
+       "channel":"matrix","room":"!room:example.com"}' \
+  http://localhost:8081/api/v1/subagent
+#+end_src
+
+#+begin_example
+{"id": "3f2a1b4c-...", "status": "running"}
+#+end_example
+
+Only =command= is required.  When =channel= is supplied, the daemon delivers the job's output to that channel (and =room= / =thread= if given) as soon as it finishes, so there is no need to poll.
+
+*⚠ Security:* =command= is passed to =bash -c= *unquoted* --- this scope is arbitrary command execution as the user running libreclaw.  Grant it as deliberately as a shell account, and never mint a =subagent.dispatch= key for an untrusted caller.
+
+**** =POST /api/v1/subagent/reap=
+Scope: =subagent.dispatch=.  Drops finished jobs older than =ai.subagent.job_ttl_seconds=.  Returns ={"reaped": N}=.
+
+The daemon reaps automatically every 30 seconds, and dispatch reclaims expired jobs when it hits =max_concurrent_jobs=, so this is only needed to force the issue.
 
 *** Metrics Scope
 **** =GET /api/v1/metrics=

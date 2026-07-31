@@ -156,6 +156,35 @@ gboolean  lc_client_run_cron_job    (LcClient    *self,
                                      GError     **error);
 
 /* ===================================================================== */
+/* Sync methods — Subagent scopes (Since 0.24.0)                          */
+/* ===================================================================== */
+
+/* subagent.read */
+JsonNode *lc_client_list_subagent_jobs (LcClient *self, GError **error);
+
+/* subagent.read — includes the job's captured output */
+JsonNode *lc_client_get_subagent_job   (LcClient    *self,
+                                        const gchar *job_id,
+                                        GError     **error);
+
+/*
+ * subagent.dispatch — runs @command via `bash -c` on the LibreClaw
+ * host, unquoted.  Everything after @command is optional routing
+ * metadata used to deliver the result back to a channel.
+ */
+JsonNode *lc_client_dispatch_subagent  (LcClient    *self,
+                                        const gchar *command,
+                                        const gchar *label,
+                                        const gchar *channel,
+                                        const gchar *room,
+                                        const gchar *thread,
+                                        const gchar *session_key,
+                                        GError     **error);
+
+/* subagent.dispatch */
+JsonNode *lc_client_reap_subagent_jobs (LcClient *self, GError **error);
+
+/* ===================================================================== */
 /* Sync methods — Admin scope                                             */
 /* ===================================================================== */
 

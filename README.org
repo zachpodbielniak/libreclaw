@@ -71,6 +71,10 @@ LibreClaw has three subcommands:
 | =libreclaw=       | Run the AI gateway daemon (default)                |
 | =libreclaw hatch= | Interactive AI-guided workspace scaffolding wizard |
 | =libreclaw audit= | Query the audit log database                       |
+| =libreclaw usage= | Report token usage and cost                        |
+| =libreclaw skill= | List skills, or scaffold a new one with AI         |
+| =libreclaw subagent= | Manage detached background jobs                 |
+| =libreclaw migrate= | Copy data between sqlite and postgres            |
 
 *** =libreclaw hatch=
 Creates and populates an agent workspace by opening an AI session that guides you through writing each identity file. Reads =agent.workspace= from your config, creates the directory, and launches a REPL where the AI asks questions and writes the files directly to disk.
@@ -138,6 +142,9 @@ Plugins hook into the pipeline as command handlers (short-circuit before AI) or 
 | =LcRoutingConfig=  | GObject             | Routing profile configuration (tier → model mappings)              |
 | =LcCronScheduler=  | GObject             | Timer-based periodic task runner                                   |
 | =LcAgentContext=   | GObject             | Identity file loader and system prompt builder                     |
+| =LcSubagent=       | GObject             | Detached background jobs with completion routing (0.24.0)          |
+| =LcSkillManager=   | GObject             | Skill loader with live reload and activation telemetry             |
+| =LcModelPriceTable= | GObject            | Model pricing; tokens to micro-dollars (0.24.0)                    |
 | =LcPlugin=         | GObject (derivable) | Plugin base class                                                  |
 | =LcPluginManager=  | GObject             | GModule-based plugin loader                                        |
 | =LcMessageFilter=  | Interface           | Pre/post AI message filtering                                      |
@@ -177,6 +184,7 @@ sudo pacman -S base-devel \
 *** Bundled (git submodules)
 - [[https://gitlab.com/zachpodbielniak/ai-glib][ai-glib]] -- GObject wrapper for AI CLI providers (Claude Code, OpenCode)
 - [[https://gitlab.com/copyleft-games/yaml-glib][yaml-glib]] -- GObject YAML parser
+- [[https://gitlab.com/zachpodbielniak/htmx-glib][htmx-glib]] -- HTMX server-side rendering, used by the dashboard (0.24.0+)
 
 ** Building
 Must be built inside the =dev= distrobox (or any Fedora system with =libsoup3-devel=).

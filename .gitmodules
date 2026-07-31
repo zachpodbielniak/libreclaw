@@ -10,3 +10,6 @@
 [submodule "deps/podomation"]
 	path = deps/podomation
 	url = git@gitlab.com:zachpodbielniak/podomation.git
+[submodule "deps/htmx-glib"]
+	path = deps/htmx-glib
+	url = git@gitlab.com:zachpodbielniak/htmx-glib.git

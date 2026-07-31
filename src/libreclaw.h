@@ -43,6 +43,7 @@
 #include "routing/lc-smart-router.h"
 #include "routing/lc-provider-health.h"
 #include "routing/lc-cost-budget.h"
+#include "routing/lc-model-price.h"
 
 #include "core/lc-delivery-queue.h"
 #include "core/lc-loop-detector.h"

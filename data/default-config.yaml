@@ -125,6 +125,52 @@ agent:
   # skills_dir: "skills/"              # directory of .md skill files (relative to workspace)
 
 # ──────────────────────────────────────────────────────────
+# Skills
+# ──────────────────────────────────────────────────────────
+#
+# A skill is a markdown file with YAML frontmatter in agent.skills_dir.
+# When an inbound message contains one of its trigger keywords, the
+# skill body is prepended to the prompt as context.  The directory is
+# watched, so new files load immediately -- no restart.
+#
+#   ---
+#   name: pr-summary
+#   description: How to summarize a pull request diff
+#   triggers:
+#     - summarize the pr
+#     - pr summary
+#   ---
+#   Instructions the agent should follow when this fires.
+#
+# Scaffold one interactively with:  libreclaw skill new "what it does"
+# List what is loadable with:       libreclaw skill list
+#
+# Every activation is recorded to the skill_runs table; read it back
+# with GET /api/v1/skills and GET /api/v1/skills/{name}/runs.
+#
+# ── Executable skills (0.24.0) ───────────────────────────
+#
+# A skill may additionally declare a payload:
+#
+#   payload_kind: shell       # and:  command: "..."
+#   payload_kind: ai_prompt   # and:  prompt:  "..."
+#
+# ⚠ Execution is DISABLED by default and must be turned on explicitly.
+# Anything dropped into the watched skills directory is loaded
+# automatically, so enabling this makes that directory as sensitive as
+# a shell profile.  A skill declaring payload_kind with no matching
+# body is treated as inject-only rather than run as an empty command.
+#
+# command_allowed_users gates who may trigger a payload; empty (the
+# default) means nobody.
+#
+# skills:
+#   execution:
+#     enabled: false
+#   command_allowed_users:
+#     - "@you:matrix.example.com"
+
+# ──────────────────────────────────────────────────────────
 # AI Provider
 # ──────────────────────────────────────────────────────────
 #
@@ -304,11 +350,60 @@ ai:
   # DEFAULT: disabled.  Every public mutator returns DISABLED with no
   # filesystem side effects until enabled is true.
   #
+  # When enabled, the daemon watches the job registry and delivers each
+  # finished job's output back to the channel, room and thread it was
+  # dispatched from (0.24.0+).  Jobs dispatched from the CLI carry no
+  # origin and are simply retained for `!subagent result`.
+  #
+  # ⚠ command_allowed_users gates the `!subagent` chat command.  This is
+  # a SEPARATE list from session.command_allowed_users on purpose:
+  # `!subagent dispatch` passes its argument to `bash -c` unquoted, so
+  # granting it is granting arbitrary command execution as the user
+  # running libreclaw.  Empty (the default) means nobody can use it.
+  #
+  # max_concurrent_jobs counts registry membership, not live workers —
+  # finished jobs occupy a slot until reaped.  The daemon reaps
+  # automatically on a 30s sweep, and dispatch reclaims expired jobs
+  # when it hits the cap, so the registry cannot wedge.
+  #
   # subagent:
   #   enabled: false
   #   state_dir: "~/.local/state/libreclaw/subagent"
   #   max_concurrent_jobs: 4
   #   job_ttl_seconds: 3600
+  #   command_allowed_users:
+  #     - "@you:matrix.example.com"
+
+# ──────────────────────────────────────────────────────────
+# Model Pricing (token -> USD)
+# ──────────────────────────────────────────────────────────
+#
+# LibreClaw records every AI turn's token counts and computes a cost
+# from this table, storing it as integer micro-dollars so that summing
+# thousands of turns is exact.
+#
+# A built-in table already covers the Anthropic models the routing
+# profiles use (opus/sonnet/haiku plus their dated IDs), so you only
+# need this section to override a price or to add a model we do not
+# know about.  Entries here replace built-ins of the same name; lookups
+# are case-insensitive and match either the config alias or the model ID.
+#
+# Prices are US dollars per MILLION tokens, as vendors publish them.
+#
+# `free: true` marks a model as genuinely costing nothing.  This is NOT
+# the same as leaving a model out: an unknown model is reported as
+# "not priced" so a $0.00 total is never mistaken for "spent nothing".
+# An entry with neither prices nor `free` is treated as free and warns.
+#
+# Read the results with `libreclaw usage` or GET /api/v1/costs.
+#
+# pricing:
+#   models:
+#     - model: claude-opus-5
+#       input_per_mtok: 5.00
+#       output_per_mtok: 25.00
+#     - model: grok-code-fast-1
+#       free: true
 
 # ──────────────────────────────────────────────────────────
 # Web Search
@@ -1358,6 +1453,11 @@ session:
 #
 # Signals:
 #   "budget-exceeded" - emitted when a channel/room exceeds its limit
+#
+# NOTE: this section is enforcement only. Token usage and cost are
+# recorded for EVERY turn regardless of whether a limit exists, so
+# leaving this out does not disable cost reporting. Read the data with
+# `libreclaw usage` or GET /api/v1/costs.
 #
 # cost_budget:
 #   matrix:

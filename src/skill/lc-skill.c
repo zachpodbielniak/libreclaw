@@ -16,11 +16,13 @@
 /* ------------------------------------------------------------------ */
 
 struct _LcSkill {
-    gchar  *name;
-    gchar  *description;
-    GStrv   triggers;
-    gchar  *content;
-    gchar  *filepath;
+    gchar              *name;
+    gchar              *description;
+    GStrv               triggers;
+    gchar              *content;
+    gchar              *filepath;
+    LcSkillPayloadKind  payload_kind;
+    gchar              *payload;
 };
 
 G_DEFINE_BOXED_TYPE(LcSkill, lc_skill, lc_skill_copy, lc_skill_free)
@@ -224,6 +226,43 @@ lc_skill_new_from_string(const gchar *content, const gchar *filepath,
     skill->content     = g_strdup(body_start);
     skill->filepath    = g_strdup(filepath);
 
+    /* Optional payload (0.24.0).  Absent frontmatter leaves the skill
+     * inject-only, which is what every pre-0.24.0 skill file is. */
+    {
+        g_autofree gchar *kind = NULL;
+
+        kind = extract_yaml_string(fm_start, fm_len, "payload_kind");
+
+        if (kind == NULL || kind[0] == '\0') {
+            skill->payload_kind = LC_SKILL_PAYLOAD_NONE;
+        } else if (g_ascii_strcasecmp(kind, "shell") == 0) {
+            skill->payload_kind = LC_SKILL_PAYLOAD_SHELL;
+            skill->payload = extract_yaml_string(fm_start, fm_len, "command");
+        } else if (g_ascii_strcasecmp(kind, "ai_prompt") == 0) {
+            skill->payload_kind = LC_SKILL_PAYLOAD_AI_PROMPT;
+            skill->payload = extract_yaml_string(fm_start, fm_len, "prompt");
+        } else {
+            g_warning("Skill file '%s': unknown payload_kind '%s'; "
+                      "treating as inject-only",
+                      filepath ? filepath : "<string>", kind);
+            skill->payload_kind = LC_SKILL_PAYLOAD_NONE;
+        }
+
+        /* A declared kind with no body is a broken skill, not an
+         * executable one — refuse rather than run an empty command. */
+        if (skill->payload_kind != LC_SKILL_PAYLOAD_NONE &&
+            (skill->payload == NULL || skill->payload[0] == '\0'))
+        {
+            g_warning("Skill file '%s': payload_kind '%s' with no %s; "
+                      "treating as inject-only",
+                      filepath ? filepath : "<string>", kind,
+                      skill->payload_kind == LC_SKILL_PAYLOAD_SHELL
+                          ? "command" : "prompt");
+            skill->payload_kind = LC_SKILL_PAYLOAD_NONE;
+            g_clear_pointer(&skill->payload, g_free);
+        }
+    }
+
     if (skill->name == NULL || skill->name[0] == '\0') {
         g_set_error(error, LC_ERROR, LC_ERROR_CONFIG_PARSE,
                     "Skill file '%s': missing required 'name' field",
@@ -259,6 +298,7 @@ lc_skill_free(LcSkill *skill)
     g_strfreev(skill->triggers);
     g_free(skill->content);
     g_free(skill->filepath);
+    g_free(skill->payload);
     g_slice_free(LcSkill, skill);
 }
 
@@ -274,8 +314,10 @@ lc_skill_copy(const LcSkill *skill)
     copy->name        = g_strdup(skill->name);
     copy->description = g_strdup(skill->description);
     copy->triggers    = g_strdupv(skill->triggers);
-    copy->content     = g_strdup(skill->content);
-    copy->filepath    = g_strdup(skill->filepath);
+    copy->content      = g_strdup(skill->content);
+    copy->filepath     = g_strdup(skill->filepath);
+    copy->payload_kind = skill->payload_kind;
+    copy->payload      = g_strdup(skill->payload);
 
     return copy;
 }
@@ -310,17 +352,17 @@ lc_skill_get_filepath(const LcSkill *skill)
     return skill != NULL ? skill->filepath : NULL;
 }
 
-gboolean
-lc_skill_matches_message(const LcSkill *skill, const gchar *body)
+const gchar *
+lc_skill_matched_trigger(const LcSkill *skill, const gchar *body)
 {
     g_autofree gchar *body_lower = NULL;
     guint i;
 
     if (skill == NULL || body == NULL)
-        return FALSE;
+        return NULL;
 
     if (skill->triggers == NULL)
-        return FALSE;
+        return NULL;
 
     body_lower = g_utf8_strdown(body, -1);
 
@@ -332,8 +374,39 @@ lc_skill_matches_message(const LcSkill *skill, const gchar *body)
 
         trigger_lower = g_utf8_strdown(skill->triggers[i], -1);
         if (strstr(body_lower, trigger_lower) != NULL)
-            return TRUE;
+            return skill->triggers[i];
     }
 
-    return FALSE;
+    return NULL;
+}
+
+gboolean
+lc_skill_matches_message(const LcSkill *skill, const gchar *body)
+{
+    return lc_skill_matched_trigger(skill, body) != NULL;
+}
+
+LcSkillPayloadKind
+lc_skill_get_payload_kind(const LcSkill *skill)
+{
+    g_return_val_if_fail(skill != NULL, LC_SKILL_PAYLOAD_NONE);
+    return skill->payload_kind;
+}
+
+const gchar *
+lc_skill_get_payload(const LcSkill *skill)
+{
+    g_return_val_if_fail(skill != NULL, NULL);
+    return skill->payload;
+}
+
+gboolean
+lc_skill_is_executable(const LcSkill *skill)
+{
+    if (skill == NULL)
+        return FALSE;
+
+    return skill->payload_kind != LC_SKILL_PAYLOAD_NONE &&
+           skill->payload != NULL &&
+           skill->payload[0] != '\0';
 }

@@ -7,15 +7,21 @@
  * This file is part of libreclaw.
  *
  * Implementation of the programmatic hatch wizard.  See lc-hatch.h
- * for the API contract.  The CLI wizard (clients/cli/lc-hatch.c)
- * retains its interactive frontend and does not yet share this
- * library path; future work can unify them.
+ * for the API contract.
+ *
+ * Since 0.24.0 the AI-guided REPL half lives here too, so the CLI,
+ * cmacs, and the dashboard all drive the same scaffolding path instead
+ * of the CLI keeping a private copy.
  */
 
 #include "libreclaw.h"
 #include "hatch/lc-hatch.h"
 
+#include <errno.h>
+#include <stdio.h>
 #include <string.h>
+
+#include <glib/gstdio.h>
 
 /* ------------------------------------------------------------------ */
 /* Channel descriptors (private)                                       */
@@ -878,4 +884,241 @@ lc_hatch_context_get_config_path(LcHatchContext *self)
     if (self->workspace_dir == NULL)
         return NULL;
     return g_build_filename(self->workspace_dir, "config.yaml", NULL);
+}
+
+
+/* ------------------------------------------------------------------ */
+/* AI-guided scaffolding (Since 0.24.0)                                */
+/* ------------------------------------------------------------------ */
+
+/*
+ * A scaffolding turn is a synchronous CLI round trip that can take tens
+ * of seconds, so the REPL shows a spinner on stderr (stdout carries the
+ * AI's actual output and must stay clean for piping).
+ */
+typedef struct {
+    gint         stop;   /* atomic flag: non-zero = stop */
+    GThread     *thread;
+    const gchar *label;
+} HatchSpinner;
+
+static gpointer
+spinner_thread_func(gpointer user_data)
+{
+    HatchSpinner      *sp = (HatchSpinner *)user_data;
+    static const char *frames[] = {
+        "\xe2\xa0\x8b", "\xe2\xa0\x99", "\xe2\xa0\xb9",
+        "\xe2\xa0\xb8", "\xe2\xa0\xbc", "\xe2\xa0\xb4",
+        "\xe2\xa0\xa6", "\xe2\xa0\xa7", "\xe2\xa0\x87",
+        "\xe2\xa0\x8f"
+    };
+    int i = 0;
+
+    while (!g_atomic_int_get(&sp->stop)) {
+        fprintf(stderr, "\r\033[2m%s\033[0m  %s ",
+                sp->label, frames[i % G_N_ELEMENTS(frames)]);
+        fflush(stderr);
+        g_usleep(80000); /* 80 ms per frame */
+        i++;
+    }
+
+    /* Erase the spinner line so it does not survive the turn. */
+    fprintf(stderr, "\r\033[K");
+    fflush(stderr);
+    return NULL;
+}
+
+static HatchSpinner *
+spinner_start(const gchar *label)
+{
+    HatchSpinner *sp = g_new0(HatchSpinner, 1);
+
+    sp->label = label;
+    g_atomic_int_set(&sp->stop, 0);
+    sp->thread = g_thread_new("hatch-spinner", spinner_thread_func, sp);
+    return sp;
+}
+
+static void
+spinner_stop(HatchSpinner *sp)
+{
+    if (sp == NULL)
+        return;
+
+    g_atomic_int_set(&sp->stop, 1);
+    g_thread_join(sp->thread);   /* waits for it to erase its line */
+    g_free(sp);
+}
+
+gchar *
+lc_hatch_build_skill_prompt(const gchar *skills_dir,
+                            const gchar *description)
+{
+    GString *prompt;
+
+    g_return_val_if_fail(skills_dir != NULL, NULL);
+
+    prompt = g_string_new(NULL);
+
+    g_string_append_printf(prompt,
+        "You are creating a new LibreClaw skill file.\n"
+        "\n"
+        "Skills directory: %s\n"
+        "\n"
+        "A skill is a single markdown file with YAML frontmatter.  When an\n"
+        "inbound message contains any of the skill's trigger keywords, the\n"
+        "skill's body is prepended to the AI prompt as extra context.  The\n"
+        "skills directory is watched, so a new file is picked up\n"
+        "immediately -- no restart.\n"
+        "\n"
+        "Write exactly one file, named after the skill in kebab-case with a\n"
+        "'.md' extension, into the directory above.\n"
+        "\n"
+        "REQUIRED format -- this is parsed strictly, so match it exactly:\n"
+        "\n"
+        "---\n"
+        "name: short-skill-name\n"
+        "description: One line explaining when this skill applies.\n"
+        "triggers:\n"
+        "  - keyword one\n"
+        "  - keyword two\n"
+        "---\n"
+        "\n"
+        "# Skill body\n"
+        "\n"
+        "Markdown instructions the agent should follow when this fires.\n"
+        "\n"
+        "Rules:\n"
+        "  - 'name' is REQUIRED; the file fails to load without it.\n"
+        "  - 'triggers' are matched as case-insensitive SUBSTRINGS of the\n"
+        "    message body. Prefer distinctive multi-word phrases: a trigger\n"
+        "    like 'the' would fire on nearly every message.\n"
+        "  - The body should be instructions, not prose about the skill.\n"
+        "  - Keep it focused. One skill, one job.\n"
+        "\n",
+        skills_dir);
+
+    if (description != NULL && description[0] != '\0') {
+        g_string_append_printf(prompt,
+            "What the user wants this skill to do:\n"
+            "\n"
+            "%s\n"
+            "\n"
+            "Draft the file from that description, show it to the user for\n"
+            "review, then write it to disk once they approve.  Ask about\n"
+            "anything genuinely ambiguous rather than guessing.\n",
+            description);
+    } else {
+        g_string_append(prompt,
+            "The user has not said what the skill should do yet.  Ask them,\n"
+            "then draft the file, show it for review, and write it once\n"
+            "approved.\n");
+    }
+
+    return g_string_free(prompt, FALSE);
+}
+
+gboolean
+lc_hatch_run_repl(gpointer      client,
+                  const gchar  *workdir,
+                  const gchar  *initial_prompt,
+                  GError      **error)
+{
+    g_autoptr(AiMessage)  init_msg  = NULL;
+    g_autoptr(AiResponse) init_resp = NULL;
+    g_autofree gchar     *init_text = NULL;
+    g_autofree gchar     *prev_cwd  = NULL;
+    GList                *msg_list  = NULL;
+    HatchSpinner         *spinner   = NULL;
+    gchar                 buf[4096];
+    gboolean              ok = TRUE;
+
+    g_return_val_if_fail(client != NULL, FALSE);
+    g_return_val_if_fail(workdir != NULL, FALSE);
+    g_return_val_if_fail(initial_prompt != NULL, FALSE);
+
+    /* The AI writes files with its own tools, relative to CWD. */
+    prev_cwd = g_get_current_dir();
+    if (g_chdir(workdir) != 0) {
+        g_set_error(error, LC_ERROR, LC_ERROR_CONFIG_IO,
+                    "Cannot enter '%s': %s",
+                    workdir, g_strerror(errno));
+        return FALSE;
+    }
+
+    init_msg = ai_message_new_user(initial_prompt);
+    msg_list = g_list_append(NULL, init_msg);
+
+    spinner   = spinner_start("thinking");
+    init_resp = ai_cli_client_chat_sync(client, msg_list, NULL, error);
+    spinner_stop(spinner);
+    spinner   = NULL;
+    g_list_free(msg_list);
+
+    if (init_resp == NULL) {
+        ok = FALSE;
+        goto out;
+    }
+
+    init_text = ai_response_get_text(init_resp);
+    if (init_text != NULL)
+        g_print("%s\n\n", init_text);
+
+    g_print("> ");
+    fflush(stdout);
+
+    while (fgets(buf, (gint)sizeof(buf), stdin) != NULL) {
+        g_autoptr(AiMessage)  turn_msg  = NULL;
+        g_autoptr(AiResponse) turn_resp = NULL;
+        g_autoptr(GError)     turn_err  = NULL;
+        g_autofree gchar     *turn_text = NULL;
+        gchar                *nl;
+
+        nl = strchr(buf, '\n');
+        if (nl != NULL)
+            *nl = '\0';
+
+        if (g_ascii_strcasecmp(buf, "exit") == 0 ||
+            g_ascii_strcasecmp(buf, "quit") == 0)
+            break;
+
+        if (buf[0] == '\0') {
+            g_print("> ");
+            fflush(stdout);
+            continue;
+        }
+
+        turn_msg = ai_message_new_user(buf);
+        msg_list = g_list_append(NULL, turn_msg);
+
+        spinner   = spinner_start("thinking");
+        turn_resp = ai_cli_client_chat_sync(client, msg_list, NULL,
+                                            &turn_err);
+        spinner_stop(spinner);
+        spinner   = NULL;
+        g_list_free(msg_list);
+
+        if (turn_resp == NULL) {
+            g_printerr("AI call failed: %s\n",
+                       turn_err != NULL ? turn_err->message
+                                        : "unknown error");
+            ok = FALSE;
+            break;
+        }
+
+        turn_text = ai_response_get_text(turn_resp);
+        if (turn_text != NULL)
+            g_print("%s\n\n", turn_text);
+
+        g_print("> ");
+        fflush(stdout);
+    }
+
+out:
+    /* Always restore CWD: the caller may keep running (embedded hosts
+     * such as cmacs share the process). */
+    if (prev_cwd != NULL)
+        (void)g_chdir(prev_cwd);
+
+    return ok;
 }

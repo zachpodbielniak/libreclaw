@@ -543,6 +543,414 @@ test_save_session_null_fields(void)
 /* main                                                               */
 /* ================================================================= */
 
+
+/* ================================================================= */
+/* Tests: skill runs (Since 0.24.0)                                   */
+/* ================================================================= */
+
+static void
+test_skill_runs_add_and_query(void)
+{
+    LcDatabase          *db = create_test_db();
+    g_autoptr(GObject)   obj = G_OBJECT(db);
+    GError              *error = NULL;
+    g_autoptr(GPtrArray) rows = NULL;
+    LcDbSkillRun        *r;
+
+    g_assert_true(lc_database_add_skill_run(db,
+        "summarize", "matrix:!r", "matrix", "!r", "@zach:x",
+        "summarise", "injected", "1 skill matched", 1700000000, &error));
+    g_assert_no_error(error);
+
+    rows = lc_database_query_skill_runs(db, NULL, NULL, 0, 0, &error);
+    g_assert_no_error(error);
+    g_assert_nonnull(rows);
+    g_assert_cmpuint(rows->len, ==, 1);
+
+    r = (LcDbSkillRun *)g_ptr_array_index(rows, 0);
+    g_assert_cmpstr(r->skill_name, ==, "summarize");
+    g_assert_cmpstr(r->session_key, ==, "matrix:!r");
+    g_assert_cmpstr(r->channel, ==, "matrix");
+    g_assert_cmpstr(r->room, ==, "!r");
+    g_assert_cmpstr(r->sender, ==, "@zach:x");
+    g_assert_cmpstr(r->trigger_matched, ==, "summarise");
+    g_assert_cmpstr(r->outcome, ==, "injected");
+    g_assert_cmpstr(r->detail, ==, "1 skill matched");
+    /* Caller-supplied timestamp must be preserved verbatim. */
+    g_assert_cmpint(r->recorded_at, ==, 1700000000);
+    g_assert_cmpint(r->id, >, 0);
+}
+
+/* Every optional column must round-trip as SQL NULL, not "". */
+static void
+test_skill_runs_nullable_fields(void)
+{
+    LcDatabase          *db = create_test_db();
+    g_autoptr(GObject)   obj = G_OBJECT(db);
+    GError              *error = NULL;
+    g_autoptr(GPtrArray) rows = NULL;
+    LcDbSkillRun        *r;
+
+    g_assert_true(lc_database_add_skill_run(db,
+        "bare", NULL, NULL, NULL, NULL, NULL, NULL, NULL,
+        1700000000, &error));
+    g_assert_no_error(error);
+
+    rows = lc_database_query_skill_runs(db, NULL, NULL, 0, 0, &error);
+    g_assert_no_error(error);
+    g_assert_cmpuint(rows->len, ==, 1);
+
+    r = (LcDbSkillRun *)g_ptr_array_index(rows, 0);
+    g_assert_cmpstr(r->skill_name, ==, "bare");
+    g_assert_null(r->session_key);
+    g_assert_null(r->channel);
+    g_assert_null(r->room);
+    g_assert_null(r->sender);
+    g_assert_null(r->trigger_matched);
+    g_assert_null(r->outcome);
+    g_assert_null(r->detail);
+}
+
+/* recorded_at <= 0 means "stamp it now". */
+static void
+test_skill_runs_default_timestamp(void)
+{
+    LcDatabase          *db = create_test_db();
+    g_autoptr(GObject)   obj = G_OBJECT(db);
+    GError              *error = NULL;
+    g_autoptr(GPtrArray) rows = NULL;
+    LcDbSkillRun        *r;
+    gint64               before;
+
+    before = g_get_real_time() / G_USEC_PER_SEC;
+
+    g_assert_true(lc_database_add_skill_run(db, "auto", NULL, NULL, NULL,
+                                            NULL, NULL, NULL, NULL,
+                                            0, &error));
+    g_assert_no_error(error);
+
+    rows = lc_database_query_skill_runs(db, NULL, NULL, 0, 0, &error);
+    r = (LcDbSkillRun *)g_ptr_array_index(rows, 0);
+    g_assert_cmpint(r->recorded_at, >=, before);
+}
+
+static void
+test_skill_runs_filters(void)
+{
+    LcDatabase          *db = create_test_db();
+    g_autoptr(GObject)   obj = G_OBJECT(db);
+    GError              *error = NULL;
+    g_autoptr(GPtrArray) by_name = NULL;
+    g_autoptr(GPtrArray) by_outcome = NULL;
+    g_autoptr(GPtrArray) by_since = NULL;
+    g_autoptr(GPtrArray) limited = NULL;
+    g_autoptr(GPtrArray) combined = NULL;
+
+    lc_database_add_skill_run(db, "alpha", NULL, NULL, NULL, NULL, NULL,
+                              "injected", NULL, 1000, &error);
+    lc_database_add_skill_run(db, "beta", NULL, NULL, NULL, NULL, NULL,
+                              "failed", NULL, 2000, &error);
+    lc_database_add_skill_run(db, "alpha", NULL, NULL, NULL, NULL, NULL,
+                              "failed", NULL, 3000, &error);
+    g_assert_no_error(error);
+
+    by_name = lc_database_query_skill_runs(db, "alpha", NULL, 0, 0, &error);
+    g_assert_cmpuint(by_name->len, ==, 2);
+
+    by_outcome = lc_database_query_skill_runs(db, NULL, "failed", 0, 0,
+                                              &error);
+    g_assert_cmpuint(by_outcome->len, ==, 2);
+
+    /* since is inclusive */
+    by_since = lc_database_query_skill_runs(db, NULL, NULL, 2000, 0, &error);
+    g_assert_cmpuint(by_since->len, ==, 2);
+
+    limited = lc_database_query_skill_runs(db, NULL, NULL, 0, 1, &error);
+    g_assert_cmpuint(limited->len, ==, 1);
+
+    /* Every filter at once — exercises the bind-index arithmetic, which
+     * is where the audit query's since-binding wart lives. */
+    combined = lc_database_query_skill_runs(db, "alpha", "failed", 3000, 5,
+                                            &error);
+    g_assert_no_error(error);
+    g_assert_cmpuint(combined->len, ==, 1);
+    g_assert_cmpstr(((LcDbSkillRun *)g_ptr_array_index(combined, 0))->skill_name,
+                    ==, "alpha");
+}
+
+/* Newest first. */
+static void
+test_skill_runs_ordering(void)
+{
+    LcDatabase          *db = create_test_db();
+    g_autoptr(GObject)   obj = G_OBJECT(db);
+    GError              *error = NULL;
+    g_autoptr(GPtrArray) rows = NULL;
+
+    lc_database_add_skill_run(db, "old", NULL, NULL, NULL, NULL, NULL,
+                              NULL, NULL, 1000, &error);
+    lc_database_add_skill_run(db, "new", NULL, NULL, NULL, NULL, NULL,
+                              NULL, NULL, 9000, &error);
+
+    rows = lc_database_query_skill_runs(db, NULL, NULL, 0, 0, &error);
+    g_assert_cmpuint(rows->len, ==, 2);
+    g_assert_cmpstr(((LcDbSkillRun *)g_ptr_array_index(rows, 0))->skill_name,
+                    ==, "new");
+}
+
+static void
+test_skill_runs_query_empty(void)
+{
+    LcDatabase          *db = create_test_db();
+    g_autoptr(GObject)   obj = G_OBJECT(db);
+    GError              *error = NULL;
+    g_autoptr(GPtrArray) rows = NULL;
+
+    rows = lc_database_query_skill_runs(db, NULL, NULL, 0, 0, &error);
+    g_assert_no_error(error);
+    g_assert_nonnull(rows);
+    g_assert_cmpuint(rows->len, ==, 0);
+}
+
+/* Skill content is user-controlled; quotes must not break the insert. */
+static void
+test_skill_runs_sql_metachars(void)
+{
+    LcDatabase          *db = create_test_db();
+    g_autoptr(GObject)   obj = G_OBJECT(db);
+    GError              *error = NULL;
+    g_autoptr(GPtrArray) rows = NULL;
+    const gchar         *nasty = "'; DROP TABLE skill_runs; --";
+
+    g_assert_true(lc_database_add_skill_run(db, nasty, NULL, NULL, NULL,
+                                            NULL, NULL, NULL, nasty,
+                                            1000, &error));
+    g_assert_no_error(error);
+
+    rows = lc_database_query_skill_runs(db, nasty, NULL, 0, 0, &error);
+    g_assert_no_error(error);
+    g_assert_cmpuint(rows->len, ==, 1);
+    g_assert_cmpstr(((LcDbSkillRun *)g_ptr_array_index(rows, 0))->detail,
+                    ==, nasty);
+}
+
+/* ================================================================= */
+/* Tests: token usage (Since 0.24.0)                                  */
+/* ================================================================= */
+
+static void
+test_token_usage_add_and_query(void)
+{
+    LcDatabase          *db = create_test_db();
+    g_autoptr(GObject)   obj = G_OBJECT(db);
+    GError              *error = NULL;
+    g_autoptr(GPtrArray) rows = NULL;
+    LcDbTokenUsage      *r;
+
+    g_assert_true(lc_database_add_token_usage(db,
+        "matrix:!r", "matrix", "!r", "opus", "claude-opus-5",
+        1000, 2000, 55000, 1700000000, &error));
+    g_assert_no_error(error);
+
+    rows = lc_database_query_token_usage(db, NULL, NULL, 0, 0, &error);
+    g_assert_no_error(error);
+    g_assert_cmpuint(rows->len, ==, 1);
+
+    r = (LcDbTokenUsage *)g_ptr_array_index(rows, 0);
+    g_assert_cmpstr(r->session_key, ==, "matrix:!r");
+    g_assert_cmpstr(r->channel, ==, "matrix");
+    g_assert_cmpstr(r->room, ==, "!r");
+    g_assert_cmpstr(r->provider, ==, "opus");
+    g_assert_cmpstr(r->model, ==, "claude-opus-5");
+    g_assert_cmpint(r->input_tokens, ==, 1000);
+    g_assert_cmpint(r->output_tokens, ==, 2000);
+    g_assert_cmpint(r->cost_usd_micros, ==, 55000);
+    g_assert_cmpint(r->recorded_at, ==, 1700000000);
+}
+
+static void
+test_token_usage_nullable_fields(void)
+{
+    LcDatabase          *db = create_test_db();
+    g_autoptr(GObject)   obj = G_OBJECT(db);
+    GError              *error = NULL;
+    g_autoptr(GPtrArray) rows = NULL;
+    LcDbTokenUsage      *r;
+
+    g_assert_true(lc_database_add_token_usage(db, NULL, NULL, NULL, NULL,
+                                              NULL, 0, 0, 0,
+                                              1700000000, &error));
+    g_assert_no_error(error);
+
+    rows = lc_database_query_token_usage(db, NULL, NULL, 0, 0, &error);
+    r = (LcDbTokenUsage *)g_ptr_array_index(rows, 0);
+
+    g_assert_null(r->session_key);
+    g_assert_null(r->channel);
+    g_assert_null(r->room);
+    g_assert_null(r->provider);
+    g_assert_null(r->model);
+    g_assert_cmpint(r->input_tokens, ==, 0);
+    g_assert_cmpint(r->cost_usd_micros, ==, 0);
+}
+
+static void
+test_token_usage_filters(void)
+{
+    LcDatabase          *db = create_test_db();
+    g_autoptr(GObject)   obj = G_OBJECT(db);
+    GError              *error = NULL;
+    g_autoptr(GPtrArray) by_model = NULL;
+    g_autoptr(GPtrArray) by_channel = NULL;
+    g_autoptr(GPtrArray) by_since = NULL;
+    g_autoptr(GPtrArray) combined = NULL;
+
+    lc_database_add_token_usage(db, NULL, "matrix", NULL, "opus",
+                                "claude-opus-5", 10, 20, 100, 1000, &error);
+    lc_database_add_token_usage(db, NULL, "local", NULL, "haiku",
+                                "claude-haiku-4-5", 30, 40, 5, 2000, &error);
+    lc_database_add_token_usage(db, NULL, "matrix", NULL, "haiku",
+                                "claude-haiku-4-5", 50, 60, 7, 3000, &error);
+    g_assert_no_error(error);
+
+    by_model = lc_database_query_token_usage(db, "claude-haiku-4-5", NULL,
+                                             0, 0, &error);
+    g_assert_cmpuint(by_model->len, ==, 2);
+
+    by_channel = lc_database_query_token_usage(db, NULL, "matrix", 0, 0,
+                                               &error);
+    g_assert_cmpuint(by_channel->len, ==, 2);
+
+    by_since = lc_database_query_token_usage(db, NULL, NULL, 2000, 0, &error);
+    g_assert_cmpuint(by_since->len, ==, 2);
+
+    combined = lc_database_query_token_usage(db, "claude-haiku-4-5",
+                                             "matrix", 3000, 10, &error);
+    g_assert_no_error(error);
+    g_assert_cmpuint(combined->len, ==, 1);
+}
+
+/*
+ * Cost is stored as integer micro-dollars precisely so that summing many
+ * rows is exact.  A float column would drift here.
+ */
+static void
+test_token_usage_cost_is_exact(void)
+{
+    LcDatabase          *db = create_test_db();
+    g_autoptr(GObject)   obj = G_OBJECT(db);
+    GError              *error = NULL;
+    g_autoptr(GPtrArray) rows = NULL;
+    gint64               total = 0;
+    guint                i;
+
+    /* 1 micro-dollar, 1000 times, must sum to exactly 1000. */
+    for (i = 0; i < 1000; i++) {
+        lc_database_add_token_usage(db, NULL, NULL, NULL, NULL, "m",
+                                    1, 1, 1, 1000 + (gint64)i, &error);
+    }
+    g_assert_no_error(error);
+
+    rows = lc_database_query_token_usage(db, NULL, NULL, 0, 0, &error);
+    g_assert_cmpuint(rows->len, ==, 1000);
+
+    for (i = 0; i < rows->len; i++)
+        total += ((LcDbTokenUsage *)g_ptr_array_index(rows, i))->cost_usd_micros;
+
+    g_assert_cmpint(total, ==, 1000);
+}
+
+/* Large token counts must not truncate to 32 bits. */
+static void
+test_token_usage_large_values(void)
+{
+    LcDatabase          *db = create_test_db();
+    g_autoptr(GObject)   obj = G_OBJECT(db);
+    GError              *error = NULL;
+    g_autoptr(GPtrArray) rows = NULL;
+    LcDbTokenUsage      *r;
+    const gint64         big = G_GINT64_CONSTANT(5000000000);
+
+    g_assert_true(lc_database_add_token_usage(db, NULL, NULL, NULL, NULL,
+                                              "m", big, big, big,
+                                              1000, &error));
+    g_assert_no_error(error);
+
+    rows = lc_database_query_token_usage(db, NULL, NULL, 0, 0, &error);
+    r = (LcDbTokenUsage *)g_ptr_array_index(rows, 0);
+
+    g_assert_cmpint(r->input_tokens, ==, big);
+    g_assert_cmpint(r->output_tokens, ==, big);
+    g_assert_cmpint(r->cost_usd_micros, ==, big);
+}
+
+static void
+test_token_usage_query_empty(void)
+{
+    LcDatabase          *db = create_test_db();
+    g_autoptr(GObject)   obj = G_OBJECT(db);
+    GError              *error = NULL;
+    g_autoptr(GPtrArray) rows = NULL;
+
+    rows = lc_database_query_token_usage(db, NULL, NULL, 0, 0, &error);
+    g_assert_no_error(error);
+    g_assert_nonnull(rows);
+    g_assert_cmpuint(rows->len, ==, 0);
+}
+
+/* ================================================================= */
+/* Tests: new row types                                               */
+/* ================================================================= */
+
+static void
+test_db_skill_run_new_free(void)
+{
+    LcDbSkillRun *row;
+
+    row = lc_db_skill_run_new(7, 1700000000, "n", "sk", "ch", "rm", "sn",
+                              "tr", "oc", "dt");
+    g_assert_nonnull(row);
+    g_assert_cmpint(row->id, ==, 7);
+    g_assert_cmpint(row->recorded_at, ==, 1700000000);
+    g_assert_cmpstr(row->skill_name, ==, "n");
+    g_assert_cmpstr(row->detail, ==, "dt");
+    lc_db_skill_run_free(row);
+
+    /* NULL strings stay NULL rather than becoming "". */
+    row = lc_db_skill_run_new(0, 0, NULL, NULL, NULL, NULL, NULL, NULL,
+                              NULL, NULL);
+    g_assert_null(row->skill_name);
+    lc_db_skill_run_free(row);
+}
+
+static void
+test_db_token_usage_new_free(void)
+{
+    LcDbTokenUsage *row;
+
+    row = lc_db_token_usage_new(9, 1700000000, "sk", "ch", "rm", "pv",
+                                "md", 11, 22, 33);
+    g_assert_nonnull(row);
+    g_assert_cmpint(row->id, ==, 9);
+    g_assert_cmpstr(row->provider, ==, "pv");
+    g_assert_cmpint(row->output_tokens, ==, 22);
+    g_assert_cmpint(row->cost_usd_micros, ==, 33);
+    lc_db_token_usage_free(row);
+
+    row = lc_db_token_usage_new(0, 0, NULL, NULL, NULL, NULL, NULL,
+                                0, 0, 0);
+    g_assert_null(row->model);
+    lc_db_token_usage_free(row);
+}
+
+static void
+test_new_row_types_free_null(void)
+{
+    lc_db_skill_run_free(NULL);
+    lc_db_token_usage_free(NULL);
+}
+
+
 int
 main(int argc, char *argv[])
 {
@@ -603,6 +1011,44 @@ main(int argc, char *argv[])
                     test_db_audit_entry_new_free);
     g_test_add_func("/database/row-types/free-null",
                     test_free_null_safe);
+
+    /* skill runs (0.24.0) */
+    g_test_add_func("/database/skill-runs/add-and-query",
+                    test_skill_runs_add_and_query);
+    g_test_add_func("/database/skill-runs/nullable-fields",
+                    test_skill_runs_nullable_fields);
+    g_test_add_func("/database/skill-runs/default-timestamp",
+                    test_skill_runs_default_timestamp);
+    g_test_add_func("/database/skill-runs/filters",
+                    test_skill_runs_filters);
+    g_test_add_func("/database/skill-runs/ordering",
+                    test_skill_runs_ordering);
+    g_test_add_func("/database/skill-runs/query-empty",
+                    test_skill_runs_query_empty);
+    g_test_add_func("/database/skill-runs/sql-metachars",
+                    test_skill_runs_sql_metachars);
+
+    /* token usage (0.24.0) */
+    g_test_add_func("/database/token-usage/add-and-query",
+                    test_token_usage_add_and_query);
+    g_test_add_func("/database/token-usage/nullable-fields",
+                    test_token_usage_nullable_fields);
+    g_test_add_func("/database/token-usage/filters",
+                    test_token_usage_filters);
+    g_test_add_func("/database/token-usage/cost-is-exact",
+                    test_token_usage_cost_is_exact);
+    g_test_add_func("/database/token-usage/large-values",
+                    test_token_usage_large_values);
+    g_test_add_func("/database/token-usage/query-empty",
+                    test_token_usage_query_empty);
+
+    /* new row types */
+    g_test_add_func("/database/row-types/skill-run",
+                    test_db_skill_run_new_free);
+    g_test_add_func("/database/row-types/token-usage",
+                    test_db_token_usage_new_free);
+    g_test_add_func("/database/row-types/new-free-null",
+                    test_new_row_types_free_null);
 
     /* exec */
     g_test_add_func("/database/exec/raw-sql",

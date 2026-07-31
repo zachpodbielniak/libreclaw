@@ -16,57 +16,6 @@
 #include <string.h>
 #include <unistd.h>
 
-/* ── Spinner ──────────────────────────────────────────────── */
-
-typedef struct {
-    gint      stop;   /* atomic flag: non-zero = stop */
-    GThread  *thread;
-    const gchar *label;
-} HatchSpinner;
-
-static gpointer
-spinner_thread_func(gpointer user_data)
-{
-    HatchSpinner      *sp     = (HatchSpinner *)user_data;
-    static const char *frames[] = {
-        "⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"
-    };
-    int i = 0;
-
-    while (!g_atomic_int_get(&sp->stop)) {
-        fprintf(stderr, "\r\033[2m[hatch]\033[0m %s  %s ",
-                sp->label, frames[i % G_N_ELEMENTS(frames)]);
-        fflush(stderr);
-        g_usleep(80000); /* 80 ms per frame */
-        i++;
-    }
-
-    /* Erase the spinner line */
-    fprintf(stderr, "\r\033[K");
-    fflush(stderr);
-    return NULL;
-}
-
-static HatchSpinner *
-spinner_start(const gchar *label)
-{
-    HatchSpinner *sp = g_new0(HatchSpinner, 1);
-    sp->label = label;
-    g_atomic_int_set(&sp->stop, 0);
-    sp->thread = g_thread_new("hatch-spinner", spinner_thread_func, sp);
-    return sp;
-}
-
-static void
-spinner_stop(HatchSpinner *sp)
-{
-    if (sp == NULL)
-        return;
-    g_atomic_int_set(&sp->stop, 1);
-    g_thread_join(sp->thread); /* waits for thread to erase its line */
-    g_free(sp);
-}
-
 /* ── CLI option variables ─────────────────────────────────── */
 
 static gchar   *hatch_config_path    = NULL;
@@ -438,105 +387,6 @@ build_scaffolding_prompt(
  *
  * Returns: %EXIT_SUCCESS or %EXIT_FAILURE
  */
-static gint
-run_hatch_repl(
-    AiCliClient *client,
-    const gchar        *workspace,
-    const gchar        *initial_prompt
-){
-    g_autoptr(AiMessage)  init_msg  = NULL;
-    g_autoptr(AiResponse) init_resp = NULL;
-    g_autoptr(GError)     init_err  = NULL;
-    g_autofree gchar     *init_text = NULL;
-    GList                *msg_list  = NULL;
-    gchar                 buf[4096];
-    gint                  ret       = EXIT_SUCCESS;
-    HatchSpinner         *spinner   = NULL;
-
-    /* ---- First turn: send the scaffolding prompt ---- */
-    g_print("\n[hatch] Starting scaffolding session...\n\n");
-
-    init_msg = ai_message_new_user(initial_prompt);
-    msg_list = g_list_append(NULL, init_msg);
-
-    spinner   = spinner_start("Thinking");
-    init_resp = ai_cli_client_chat_sync(client, msg_list, NULL, &init_err);
-    spinner_stop(spinner);
-    spinner = NULL;
-
-    g_list_free(msg_list);
-    msg_list = NULL;
-
-    if (init_resp == NULL) {
-        g_printerr("[hatch] AI call failed: %s\n",
-                    init_err != NULL ? init_err->message : "unknown error");
-        return EXIT_FAILURE;
-    }
-
-    init_text = ai_response_get_text(init_resp);
-    if (init_text != NULL)
-        g_print("%s\n\n", init_text);
-
-    /* ---- Subsequent turns: read from stdin ---- */
-    g_print("[hatch] > ");
-    fflush(stdout);
-
-    while (fgets(buf, (gint)sizeof(buf), stdin) != NULL) {
-        g_autoptr(AiMessage)  turn_msg  = NULL;
-        g_autoptr(AiResponse) turn_resp = NULL;
-        g_autoptr(GError)     turn_err  = NULL;
-        g_autofree gchar     *turn_text = NULL;
-        gchar                *nl;
-
-        /* strip trailing newline */
-        nl = strchr(buf, '\n');
-        if (nl != NULL)
-            *nl = '\0';
-
-        /* exit commands */
-        if (g_ascii_strcasecmp(buf, "exit") == 0 ||
-            g_ascii_strcasecmp(buf, "quit") == 0) {
-            break;
-        }
-
-        /* skip blank input */
-        if (buf[0] == '\0') {
-            g_print("[hatch] > ");
-            fflush(stdout);
-            continue;
-        }
-
-        turn_msg = ai_message_new_user(buf);
-        msg_list = g_list_append(NULL, turn_msg);
-
-        spinner   = spinner_start("Thinking");
-        turn_resp = ai_cli_client_chat_sync(client, msg_list, NULL, &turn_err);
-        spinner_stop(spinner);
-        spinner = NULL;
-
-        g_list_free(msg_list);
-        msg_list = NULL;
-
-        if (turn_resp == NULL) {
-            g_printerr("[hatch] AI call failed: %s\n",
-                        turn_err != NULL ? turn_err->message
-                                         : "unknown error");
-            ret = EXIT_FAILURE;
-            break;
-        }
-
-        turn_text = ai_response_get_text(turn_resp);
-        if (turn_text != NULL)
-            g_print("%s\n\n", turn_text);
-
-        g_print("[hatch] > ");
-        fflush(stdout);
-    }
-
-    g_print("\n[hatch] Session complete.  Workspace: %s\n\n", workspace);
-    return ret;
-}
-
 /* ── Entry point ──────────────────────────────────────────── */
 
 gint
@@ -752,6 +602,22 @@ lc_hatch_run(
         client = AI_CLI_CLIENT(cc);
     }
 
-    /* ---- 10. Run the interactive REPL ---- */
-    return run_hatch_repl(client, workspace, initial_prompt);
+    /* ---- 10. Run the interactive REPL ----
+     *
+     * Shared with `libreclaw skill new` and any embedding host; see
+     * lc_hatch_run_repl() in src/hatch/. */
+    g_print("\n[hatch] Starting scaffolding session...\n\n");
+    {
+        g_autoptr(GError) repl_error = NULL;
+
+        if (!lc_hatch_run_repl(client, workspace, initial_prompt,
+                                &repl_error)) {
+            g_printerr("[hatch] session failed: %s\n",
+                        repl_error != NULL ? repl_error->message
+                                           : "unknown error");
+            return EXIT_FAILURE;
+        }
+    }
+    g_print("\n[hatch] Session complete.  Workspace: %s\n\n", workspace);
+    return EXIT_SUCCESS;
 }

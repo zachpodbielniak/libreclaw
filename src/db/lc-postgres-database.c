@@ -65,7 +65,40 @@ static const gchar *SCHEMA_SQL =
     "\n"
     "CREATE INDEX IF NOT EXISTS idx_audit_timestamp ON audit_log(timestamp);\n"
     "CREATE INDEX IF NOT EXISTS idx_audit_action    ON audit_log(action);\n"
-    "CREATE INDEX IF NOT EXISTS idx_audit_sender    ON audit_log(sender);\n";
+    "CREATE INDEX IF NOT EXISTS idx_audit_sender    ON audit_log(sender);\n"
+    "\n"
+    "CREATE TABLE IF NOT EXISTS skill_runs (\n"
+    "    id              BIGSERIAL PRIMARY KEY,\n"
+    "    recorded_at     BIGINT NOT NULL,\n"
+    "    skill_name      TEXT NOT NULL,\n"
+    "    session_key     TEXT,\n"
+    "    channel         TEXT,\n"
+    "    room            TEXT,\n"
+    "    sender          TEXT,\n"
+    "    trigger_matched TEXT,\n"
+    "    outcome         TEXT,\n"
+    "    detail          TEXT\n"
+    ");\n"
+    "\n"
+    "CREATE INDEX IF NOT EXISTS idx_skill_runs_time ON skill_runs(recorded_at);\n"
+    "CREATE INDEX IF NOT EXISTS idx_skill_runs_name ON skill_runs(skill_name);\n"
+    "\n"
+    "CREATE TABLE IF NOT EXISTS token_usage (\n"
+    "    id              BIGSERIAL PRIMARY KEY,\n"
+    "    recorded_at     BIGINT NOT NULL,\n"
+    "    session_key     TEXT,\n"
+    "    channel         TEXT,\n"
+    "    room            TEXT,\n"
+    "    provider        TEXT,\n"
+    "    model           TEXT,\n"
+    "    input_tokens    BIGINT NOT NULL DEFAULT 0,\n"
+    "    output_tokens   BIGINT NOT NULL DEFAULT 0,\n"
+    "    cost_usd_micros BIGINT NOT NULL DEFAULT 0\n"
+    ");\n"
+    "\n"
+    "CREATE INDEX IF NOT EXISTS idx_token_usage_time  ON token_usage(recorded_at);\n"
+    "CREATE INDEX IF NOT EXISTS idx_token_usage_model ON token_usage(model);\n"
+    "CREATE INDEX IF NOT EXISTS idx_token_usage_room  ON token_usage(channel, room);\n";
 
 /* ================================================================= */
 /* Private structure                                                  */
@@ -859,6 +892,308 @@ lc_postgres_database_dispose(GObject *object)
     G_OBJECT_CLASS(lc_postgres_database_parent_class)->dispose(object);
 }
 
+/* ================================================================= */
+/* Skill runs (Since 0.24.0)                                          */
+/* ================================================================= */
+
+static gboolean
+postgres_add_skill_run(
+    LcDatabase  *base,
+    const gchar *skill_name,
+    const gchar *session_key,
+    const gchar *channel,
+    const gchar *room,
+    const gchar *sender,
+    const gchar *trigger_matched,
+    const gchar *outcome,
+    const gchar *detail,
+    gint64       recorded_at,
+    GError     **error
+){
+    LcPostgresDatabase *self = LC_POSTGRES_DATABASE(base);
+    PGresult           *res;
+    g_autofree gchar   *ts_str = NULL;
+    const gchar        *params[9];
+
+    g_return_val_if_fail(self->conn != NULL, FALSE);
+
+    if (recorded_at <= 0)
+        recorded_at = g_get_real_time() / G_USEC_PER_SEC;
+    ts_str = g_strdup_printf("%" G_GINT64_FORMAT, recorded_at);
+
+    params[0] = ts_str;
+    params[1] = null_safe(skill_name);
+    params[2] = session_key;     /* NULL passes SQL NULL */
+    params[3] = channel;
+    params[4] = room;
+    params[5] = sender;
+    params[6] = trigger_matched;
+    params[7] = outcome;
+    params[8] = detail;
+
+    g_mutex_lock(&self->lock);
+    res = PQexecParams(self->conn,
+        "INSERT INTO skill_runs "
+        "(recorded_at, skill_name, session_key, channel, room, sender, "
+        " trigger_matched, outcome, detail) "
+        "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+        9, NULL, params, NULL, NULL, 0);
+
+    if (PQresultStatus(res) != PGRES_COMMAND_OK) {
+        set_pg_error(error, self->conn, "add_skill_run");
+        PQclear(res);
+        g_mutex_unlock(&self->lock);
+        return FALSE;
+    }
+
+    PQclear(res);
+    g_mutex_unlock(&self->lock);
+    return TRUE;
+}
+
+static GPtrArray *
+postgres_query_skill_runs(
+    LcDatabase  *base,
+    const gchar *skill_name,
+    const gchar *outcome,
+    gint64       since,
+    gint         limit,
+    GError     **error
+){
+    LcPostgresDatabase *self = LC_POSTGRES_DATABASE(base);
+    GString            *sql;
+    GPtrArray          *param_values;
+    g_autofree gchar   *since_str = NULL;
+    g_autofree gchar   *limit_str = NULL;
+    PGresult           *res;
+    GPtrArray          *rows;
+    gint                ntuples, ri;
+    gint                param_idx = 1;
+
+    g_return_val_if_fail(self->conn != NULL, NULL);
+
+    sql = g_string_new(
+        "SELECT id, recorded_at, skill_name, session_key, channel, room, "
+        "       sender, trigger_matched, outcome, detail "
+        "FROM skill_runs WHERE 1=1");
+    param_values = g_ptr_array_new();
+
+    if (skill_name != NULL) {
+        g_string_append_printf(sql, " AND skill_name = $%d", param_idx++);
+        g_ptr_array_add(param_values, (gpointer)skill_name);
+    }
+    if (outcome != NULL) {
+        g_string_append_printf(sql, " AND outcome = $%d", param_idx++);
+        g_ptr_array_add(param_values, (gpointer)outcome);
+    }
+    if (since > 0) {
+        since_str = g_strdup_printf("%" G_GINT64_FORMAT, since);
+        g_string_append_printf(sql, " AND recorded_at >= $%d", param_idx++);
+        g_ptr_array_add(param_values, since_str);
+    }
+
+    g_string_append(sql, " ORDER BY recorded_at DESC");
+
+    if (limit > 0) {
+        limit_str = g_strdup_printf("%d", limit);
+        g_string_append_printf(sql, " LIMIT $%d", param_idx++);
+        g_ptr_array_add(param_values, limit_str);
+    }
+
+    g_mutex_lock(&self->lock);
+    res = PQexecParams(self->conn, sql->str,
+                       (gint)param_values->len, NULL,
+                       (const gchar * const *)param_values->pdata,
+                       NULL, NULL, 0);
+
+    g_string_free(sql, TRUE);
+    g_ptr_array_unref(param_values);
+
+    if (PQresultStatus(res) != PGRES_TUPLES_OK) {
+        set_pg_error(error, self->conn, "query_skill_runs");
+        PQclear(res);
+        g_mutex_unlock(&self->lock);
+        return NULL;
+    }
+
+    ntuples = PQntuples(res);
+    rows = g_ptr_array_new_with_free_func(
+        (GDestroyNotify)lc_db_skill_run_free);
+
+    for (ri = 0; ri < ntuples; ri++) {
+        g_ptr_array_add(rows, lc_db_skill_run_new(
+            g_ascii_strtoll(PQgetvalue(res, ri, 0), NULL, 10),
+            g_ascii_strtoll(PQgetvalue(res, ri, 1), NULL, 10),
+            pg_getval(res, ri, 2),
+            pg_getval(res, ri, 3),
+            pg_getval(res, ri, 4),
+            pg_getval(res, ri, 5),
+            pg_getval(res, ri, 6),
+            pg_getval(res, ri, 7),
+            pg_getval(res, ri, 8),
+            pg_getval(res, ri, 9)));
+    }
+
+    PQclear(res);
+    g_mutex_unlock(&self->lock);
+    return rows;
+}
+
+/* ================================================================= */
+/* Token usage (Since 0.24.0)                                         */
+/* ================================================================= */
+
+static gboolean
+postgres_add_token_usage(
+    LcDatabase  *base,
+    const gchar *session_key,
+    const gchar *channel,
+    const gchar *room,
+    const gchar *provider,
+    const gchar *model,
+    gint64       input_tokens,
+    gint64       output_tokens,
+    gint64       cost_usd_micros,
+    gint64       recorded_at,
+    GError     **error
+){
+    LcPostgresDatabase *self = LC_POSTGRES_DATABASE(base);
+    PGresult           *res;
+    g_autofree gchar   *ts_str  = NULL;
+    g_autofree gchar   *in_str  = NULL;
+    g_autofree gchar   *out_str = NULL;
+    g_autofree gchar   *cost_str = NULL;
+    const gchar        *params[9];
+
+    g_return_val_if_fail(self->conn != NULL, FALSE);
+
+    /* Caller-supplied so migrating backends preserves cost history. */
+    if (recorded_at <= 0)
+        recorded_at = g_get_real_time() / G_USEC_PER_SEC;
+
+    ts_str   = g_strdup_printf("%" G_GINT64_FORMAT, recorded_at);
+    in_str   = g_strdup_printf("%" G_GINT64_FORMAT, input_tokens);
+    out_str  = g_strdup_printf("%" G_GINT64_FORMAT, output_tokens);
+    cost_str = g_strdup_printf("%" G_GINT64_FORMAT, cost_usd_micros);
+
+    params[0] = ts_str;
+    params[1] = session_key;     /* NULL passes SQL NULL */
+    params[2] = channel;
+    params[3] = room;
+    params[4] = provider;
+    params[5] = model;
+    params[6] = in_str;
+    params[7] = out_str;
+    params[8] = cost_str;
+
+    g_mutex_lock(&self->lock);
+    res = PQexecParams(self->conn,
+        "INSERT INTO token_usage "
+        "(recorded_at, session_key, channel, room, provider, model, "
+        " input_tokens, output_tokens, cost_usd_micros) "
+        "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+        9, NULL, params, NULL, NULL, 0);
+
+    if (PQresultStatus(res) != PGRES_COMMAND_OK) {
+        set_pg_error(error, self->conn, "add_token_usage");
+        PQclear(res);
+        g_mutex_unlock(&self->lock);
+        return FALSE;
+    }
+
+    PQclear(res);
+    g_mutex_unlock(&self->lock);
+    return TRUE;
+}
+
+static GPtrArray *
+postgres_query_token_usage(
+    LcDatabase  *base,
+    const gchar *model,
+    const gchar *channel,
+    gint64       since,
+    gint         limit,
+    GError     **error
+){
+    LcPostgresDatabase *self = LC_POSTGRES_DATABASE(base);
+    GString            *sql;
+    GPtrArray          *param_values;
+    g_autofree gchar   *since_str = NULL;
+    g_autofree gchar   *limit_str = NULL;
+    PGresult           *res;
+    GPtrArray          *rows;
+    gint                ntuples, ri;
+    gint                param_idx = 1;
+
+    g_return_val_if_fail(self->conn != NULL, NULL);
+
+    sql = g_string_new(
+        "SELECT id, recorded_at, session_key, channel, room, provider, "
+        "       model, input_tokens, output_tokens, cost_usd_micros "
+        "FROM token_usage WHERE 1=1");
+    param_values = g_ptr_array_new();
+
+    if (model != NULL) {
+        g_string_append_printf(sql, " AND model = $%d", param_idx++);
+        g_ptr_array_add(param_values, (gpointer)model);
+    }
+    if (channel != NULL) {
+        g_string_append_printf(sql, " AND channel = $%d", param_idx++);
+        g_ptr_array_add(param_values, (gpointer)channel);
+    }
+    if (since > 0) {
+        since_str = g_strdup_printf("%" G_GINT64_FORMAT, since);
+        g_string_append_printf(sql, " AND recorded_at >= $%d", param_idx++);
+        g_ptr_array_add(param_values, since_str);
+    }
+
+    g_string_append(sql, " ORDER BY recorded_at DESC");
+
+    if (limit > 0) {
+        limit_str = g_strdup_printf("%d", limit);
+        g_string_append_printf(sql, " LIMIT $%d", param_idx++);
+        g_ptr_array_add(param_values, limit_str);
+    }
+
+    g_mutex_lock(&self->lock);
+    res = PQexecParams(self->conn, sql->str,
+                       (gint)param_values->len, NULL,
+                       (const gchar * const *)param_values->pdata,
+                       NULL, NULL, 0);
+
+    g_string_free(sql, TRUE);
+    g_ptr_array_unref(param_values);
+
+    if (PQresultStatus(res) != PGRES_TUPLES_OK) {
+        set_pg_error(error, self->conn, "query_token_usage");
+        PQclear(res);
+        g_mutex_unlock(&self->lock);
+        return NULL;
+    }
+
+    ntuples = PQntuples(res);
+    rows = g_ptr_array_new_with_free_func(
+        (GDestroyNotify)lc_db_token_usage_free);
+
+    for (ri = 0; ri < ntuples; ri++) {
+        g_ptr_array_add(rows, lc_db_token_usage_new(
+            g_ascii_strtoll(PQgetvalue(res, ri, 0), NULL, 10),
+            g_ascii_strtoll(PQgetvalue(res, ri, 1), NULL, 10),
+            pg_getval(res, ri, 2),
+            pg_getval(res, ri, 3),
+            pg_getval(res, ri, 4),
+            pg_getval(res, ri, 5),
+            pg_getval(res, ri, 6),
+            g_ascii_strtoll(PQgetvalue(res, ri, 7), NULL, 10),
+            g_ascii_strtoll(PQgetvalue(res, ri, 8), NULL, 10),
+            g_ascii_strtoll(PQgetvalue(res, ri, 9), NULL, 10)));
+    }
+
+    PQclear(res);
+    g_mutex_unlock(&self->lock);
+    return rows;
+}
+
 static void
 lc_postgres_database_class_init(LcPostgresDatabaseClass *klass)
 {
@@ -897,6 +1232,10 @@ lc_postgres_database_iface_init(LcDatabaseInterface *iface)
     iface->save_next_seq   = postgres_save_next_seq;
 
     iface->add_audit_entry = postgres_add_audit_entry;
+    iface->add_skill_run      = postgres_add_skill_run;
+    iface->query_skill_runs   = postgres_query_skill_runs;
+    iface->add_token_usage    = postgres_add_token_usage;
+    iface->query_token_usage  = postgres_query_token_usage;
     iface->query_audit     = postgres_query_audit;
 }
 

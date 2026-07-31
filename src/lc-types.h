@@ -58,6 +58,7 @@ typedef struct _LcHooks LcHooks;
 
 /* Agent types */
 typedef struct _LcAgentContext LcAgentContext;
+typedef struct _LcSubagentJob  LcSubagentJob;
 
 /* Plugin types */
 typedef struct _LcPlugin LcPlugin;
@@ -102,6 +103,7 @@ typedef struct _LcDeliveryEntry LcDeliveryEntry;
 typedef struct _LcProviderHealth LcProviderHealth;
 typedef struct _LcLoopDetector LcLoopDetector;
 typedef struct _LcCostBudget LcCostBudget;
+typedef struct _LcModelPriceTable LcModelPriceTable;
 typedef struct _LcHookResult LcHookResult;
 
 /* Guardian types */

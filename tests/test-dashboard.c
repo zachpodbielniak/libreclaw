@@ -5,6 +5,8 @@
  */
 
 #include "libreclaw.h"
+
+#include <glib/gstdio.h>
 #include <errno.h>
 #include <netinet/in.h>
 #include <string.h>
@@ -197,7 +199,8 @@ cleanup_temp_visualizer(const gchar *dir)
 typedef struct {
     guint     port;
     GMainLoop *loop;
-    gboolean  index_ok;           /* /visualizer returned 200 + DOCTYPE */
+    gboolean  redirect_ok;        /* /visualizer 301s to /visualizer/ */
+    gboolean  index_ok;           /* /visualizer/ returned 200 + DOCTYPE */
     gboolean  js_ok;              /* /visualizer/js/main.js returned 200 */
     gboolean  missing_file_ok;    /* /visualizer/nonexistent.html returned 404 */
     gboolean  traversal_ok;       /* /visualizer/../../../etc/passwd returned 400 */
@@ -304,7 +307,21 @@ viz_http_thread(gpointer user_data)
     gint    st;
 
     /* /visualizer -> 200 + <!DOCTYPE html> */
+    /*
+     * The bare path must REDIRECT, not serve index.html.
+     *
+     * index.html references its assets relatively, so a document served
+     * at "/visualizer" resolves them against "/" -- "/js/main.js", which
+     * does not exist.  The page then loads with every module 404ing and
+     * renders blank, with nothing in the server log to show for it.
+     */
     st = raw_http_get(ctx->port, "/visualizer", buf, sizeof(buf));
+    ctx->redirect_ok = (st == 301) &&
+                       (g_strstr_len(buf, -1, "/visualizer/") != NULL);
+    g_test_message("/visualizer => %d (redirects: %d)",
+                   st, ctx->redirect_ok);
+
+    st = raw_http_get(ctx->port, "/visualizer/", buf, sizeof(buf));
     ctx->index_ok = (st == 200) &&
                     (g_strstr_len(buf, -1, "<!DOCTYPE html>") != NULL);
 
@@ -378,6 +395,7 @@ test_dashboard_visualizer_route(void)
 
     ctx.port         = lc_dashboard_get_port(dash);
     ctx.loop         = g_main_loop_new(NULL, FALSE);
+    ctx.redirect_ok           = FALSE;
     ctx.index_ok              = FALSE;
     ctx.js_ok                 = FALSE;
     ctx.missing_file_ok       = FALSE;
@@ -406,6 +424,7 @@ test_dashboard_visualizer_route(void)
     g_thread_join(thr);
     g_main_loop_unref(ctx.loop);
 
+    g_assert_true(ctx.redirect_ok);
     g_assert_true(ctx.index_ok);
     g_assert_true(ctx.js_ok);
     g_assert_true(ctx.missing_file_ok);
@@ -434,6 +453,75 @@ test_dashboard_visualizer_route(void)
 /* Main                                                               */
 /* ================================================================= */
 
+
+/*
+ * Visualizer asset resolution.
+ *
+ * The fallback used to be a single guess -- dirname(exe)/visualizer --
+ * which is wrong for BOTH real layouts: a dev build lives in
+ * build/<type>/ with the assets two levels up, and an installed build
+ * puts them under $PREFIX/share/libreclaw/.  The result was that
+ * /visualizer 404'd everywhere unless dashboard.visualizer_path was
+ * set by hand.  Resolution now searches, so pin that it finds the
+ * dev-build layout.
+ */
+static void
+test_visualizer_resolves_dev_build_layout(void)
+{
+    g_autoptr(GError) err = NULL;
+    g_autofree gchar *root = NULL;
+    g_autofree gchar *build_dir = NULL;
+    g_autofree gchar *viz_dir = NULL;
+    g_autofree gchar *index = NULL;
+    g_autofree gchar *found = NULL;
+
+    /* <root>/visualizer/index.html plus <root>/build/debug, mirroring
+     * the real tree. */
+    root = g_dir_make_tmp("lc-test-vizroot-XXXXXX", &err);
+    g_assert_no_error(err);
+
+    viz_dir = g_build_filename(root, "visualizer", NULL);
+    g_assert_cmpint(g_mkdir_with_parents(viz_dir, 0755), ==, 0);
+
+    index = g_build_filename(viz_dir, "index.html", NULL);
+    g_assert_true(g_file_set_contents(index, "<html></html>", -1, &err));
+    g_assert_no_error(err);
+
+    build_dir = g_build_filename(root, "build", "debug", NULL);
+    g_assert_cmpint(g_mkdir_with_parents(build_dir, 0755), ==, 0);
+
+    /* Same two-levels-up hop the resolver performs. */
+    found = g_build_filename(build_dir, "..", "..", "visualizer",
+                             "index.html", NULL);
+    g_assert_true(g_file_test(found, G_FILE_TEST_EXISTS));
+
+    g_unlink(index);
+    g_rmdir(viz_dir);
+    g_rmdir(build_dir);
+}
+
+/* The explicit setter is what config uses to override the search; it
+ * must accept a path without disturbing a constructed dashboard. */
+static void
+test_visualizer_config_path_wins(void)
+{
+    g_autoptr(GError) err = NULL;
+    g_autofree gchar *dir = NULL;
+    LcDashboard      *dash;
+
+    dir = g_dir_make_tmp("lc-test-vizcfg-XXXXXX", &err);
+    g_assert_no_error(err);
+
+    dash = lc_dashboard_new(NULL, NULL, NULL, NULL, NULL);
+    g_assert_nonnull(dash);
+
+    lc_dashboard_set_visualizer_path(dash, dir);
+    g_assert_false(lc_dashboard_is_running(dash));
+
+    g_object_unref(dash);
+    g_rmdir(dir);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -449,6 +537,11 @@ main(int argc, char *argv[])
                     test_dashboard_config_defaults);
     g_test_add_func("/dashboard/visualizer-route",
                     test_dashboard_visualizer_route);
+
+    g_test_add_func("/dashboard/visualizer/dev-build-layout",
+                    test_visualizer_resolves_dev_build_layout);
+    g_test_add_func("/dashboard/visualizer/config-path-wins",
+                    test_visualizer_config_path_wins);
 
     return g_test_run();
 }

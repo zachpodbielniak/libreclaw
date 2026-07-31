@@ -45,8 +45,16 @@ G_DECLARE_INTERFACE(LcDatabase, lc_database, LC, DATABASE, GObject)
  * @save_next_seq: persist the message sequence counter
  * @add_audit_entry: append an audit log entry
  * @query_audit: query audit entries with filters
+ * @add_skill_run: append a skill activation record
+ * @query_skill_runs: query skill runs with filters
+ * @add_token_usage: append a token/cost usage record
+ * @query_token_usage: query token usage with filters
  *
  * The virtual table for the #LcDatabase interface.
+ *
+ * ABI note: new vfuncs are taken from the tail of @_reserved, which
+ * shrinks by one slot for each.  0.24.0 consumed four of the original
+ * eight (skill runs and token usage); four remain.
  */
 struct _LcDatabaseInterface {
     GTypeInterface parent_iface;
@@ -120,8 +128,46 @@ struct _LcDatabaseInterface {
                                  gint         limit,
                                  GError     **error);
 
+    /* skill runs (Since 0.24.0) */
+    gboolean (*add_skill_run)    (LcDatabase  *self,
+                                  const gchar *skill_name,
+                                  const gchar *session_key,
+                                  const gchar *channel,
+                                  const gchar *room,
+                                  const gchar *sender,
+                                  const gchar *trigger_matched,
+                                  const gchar *outcome,
+                                  const gchar *detail,
+                                  gint64       recorded_at,
+                                  GError     **error);
+    GPtrArray * (*query_skill_runs) (LcDatabase  *self,
+                                     const gchar *skill_name,
+                                     const gchar *outcome,
+                                     gint64       since,
+                                     gint         limit,
+                                     GError     **error);
+
+    /* token usage (Since 0.24.0) */
+    gboolean (*add_token_usage)  (LcDatabase  *self,
+                                  const gchar *session_key,
+                                  const gchar *channel,
+                                  const gchar *room,
+                                  const gchar *provider,
+                                  const gchar *model,
+                                  gint64       input_tokens,
+                                  gint64       output_tokens,
+                                  gint64       cost_usd_micros,
+                                  gint64       recorded_at,
+                                  GError     **error);
+    GPtrArray * (*query_token_usage) (LcDatabase  *self,
+                                      const gchar *model,
+                                      const gchar *channel,
+                                      gint64       since,
+                                      gint         limit,
+                                      GError     **error);
+
     /*< private >*/
-    gpointer _reserved[8];
+    gpointer _reserved[4];
 };
 
 /* ---- Convenience wrappers ---- */
@@ -195,6 +241,44 @@ GPtrArray * lc_database_query_audit     (LcDatabase  *self,
                                          gint64       since,
                                          gint         limit,
                                          GError     **error);
+
+/* skill runs (Since 0.24.0) */
+gboolean    lc_database_add_skill_run   (LcDatabase  *self,
+                                         const gchar *skill_name,
+                                         const gchar *session_key,
+                                         const gchar *channel,
+                                         const gchar *room,
+                                         const gchar *sender,
+                                         const gchar *trigger_matched,
+                                         const gchar *outcome,
+                                         const gchar *detail,
+                                         gint64       recorded_at,
+                                         GError     **error);
+GPtrArray * lc_database_query_skill_runs (LcDatabase  *self,
+                                          const gchar *skill_name,
+                                          const gchar *outcome,
+                                          gint64       since,
+                                          gint         limit,
+                                          GError     **error);
+
+/* token usage (Since 0.24.0) */
+gboolean    lc_database_add_token_usage (LcDatabase  *self,
+                                         const gchar *session_key,
+                                         const gchar *channel,
+                                         const gchar *room,
+                                         const gchar *provider,
+                                         const gchar *model,
+                                         gint64       input_tokens,
+                                         gint64       output_tokens,
+                                         gint64       cost_usd_micros,
+                                         gint64       recorded_at,
+                                         GError     **error);
+GPtrArray * lc_database_query_token_usage (LcDatabase  *self,
+                                           const gchar *model,
+                                           const gchar *channel,
+                                           gint64       since,
+                                           gint         limit,
+                                           GError     **error);
 
 /* ---- Row types returned by load functions ---- */
 
@@ -294,5 +378,74 @@ LcDbAuditEntry * lc_db_audit_entry_new  (gint64       id,
                                          const gchar *session_key,
                                          const gchar *detail);
 void             lc_db_audit_entry_free (LcDbAuditEntry *row);
+
+/**
+ * LcDbSkillRun:
+ *
+ * A row from the skill_runs table: one record per skill activation.
+ *
+ * Since: 0.24.0
+ */
+typedef struct {
+    gint64  id;
+    gint64  recorded_at;
+    gchar  *skill_name;
+    gchar  *session_key;
+    gchar  *channel;
+    gchar  *room;
+    gchar  *sender;
+    gchar  *trigger_matched;
+    gchar  *outcome;
+    gchar  *detail;
+} LcDbSkillRun;
+
+LcDbSkillRun * lc_db_skill_run_new  (gint64       id,
+                                     gint64       recorded_at,
+                                     const gchar *skill_name,
+                                     const gchar *session_key,
+                                     const gchar *channel,
+                                     const gchar *room,
+                                     const gchar *sender,
+                                     const gchar *trigger_matched,
+                                     const gchar *outcome,
+                                     const gchar *detail);
+void           lc_db_skill_run_free (LcDbSkillRun *row);
+
+/**
+ * LcDbTokenUsage:
+ * @cost_usd_micros: cost in millionths of a US dollar
+ *
+ * A row from the token_usage table: one record per AI turn.
+ *
+ * Cost is stored as an integer count of micro-dollars rather than a
+ * float so that SUM() aggregation is exact and identical on both
+ * SQLite and PostgreSQL.
+ *
+ * Since: 0.24.0
+ */
+typedef struct {
+    gint64  id;
+    gint64  recorded_at;
+    gchar  *session_key;
+    gchar  *channel;
+    gchar  *room;
+    gchar  *provider;
+    gchar  *model;
+    gint64  input_tokens;
+    gint64  output_tokens;
+    gint64  cost_usd_micros;
+} LcDbTokenUsage;
+
+LcDbTokenUsage * lc_db_token_usage_new  (gint64       id,
+                                         gint64       recorded_at,
+                                         const gchar *session_key,
+                                         const gchar *channel,
+                                         const gchar *room,
+                                         const gchar *provider,
+                                         const gchar *model,
+                                         gint64       input_tokens,
+                                         gint64       output_tokens,
+                                         gint64       cost_usd_micros);
+void             lc_db_token_usage_free (LcDbTokenUsage *row);
 
 G_END_DECLS

@@ -123,8 +123,8 @@ parse_iso_date(const gchar *date_str)
  * Returns: (transfer full) (nullable): resolved path, or %NULL if
  *   no config was found
  */
-static gchar *
-resolve_config_path(const gchar *override)
+gchar *
+lc_audit_resolve_config_path(const gchar *override)
 {
     g_autofree gchar *default_path = NULL;
 
@@ -277,6 +277,84 @@ read_pg_connstr(const gchar *path, GError **error)
 
 /* ── Entry point ──────────────────────────────────────────── */
 
+/**
+ * lc_audit_open_database:
+ *
+ * Shared by the `audit` and `usage` subcommands.  Both are read-only
+ * reporting tools that must work against a stopped daemon, so each opens
+ * its own connection rather than going through the REST API.
+ */
+LcDatabase *
+lc_audit_open_database(LcConfig     *config,
+                       const gchar  *tool,
+                       GObject     **out_obj,
+                       GError      **error)
+{
+    const gchar *provider;
+    GObject     *db_obj;
+    LcDatabase  *db;
+
+    g_return_val_if_fail(config != NULL, NULL);
+    g_return_val_if_fail(out_obj != NULL, NULL);
+
+    *out_obj = NULL;
+    provider = lc_config_get_database_provider(config);
+
+    if (g_strcmp0(provider, "postgres") == 0) {
+        const gchar      *creds_file;
+        g_autofree gchar *connstr = NULL;
+
+        creds_file = lc_config_get_database_credentials_file(config);
+        if (creds_file == NULL) {
+            g_set_error(error, LC_ERROR, LC_ERROR_CONFIG_INVALID,
+                        "%s: database.provider is 'postgres' but "
+                        "database.credentials_file is not set", tool);
+            return NULL;
+        }
+
+        connstr = read_pg_connstr(creds_file, error);
+        if (connstr == NULL)
+            return NULL;
+
+        db_obj = G_OBJECT(lc_postgres_database_new());
+        db     = LC_DATABASE(db_obj);
+        if (!lc_database_open(db, connstr, error)) {
+            g_object_unref(db_obj);
+            return NULL;
+        }
+    } else {
+        /* SQLite (default) */
+        const gchar      *persist_dir;
+        g_autofree gchar *db_path = NULL;
+
+        persist_dir = lc_config_get_session_persist_dir(config);
+        if (persist_dir == NULL) {
+            g_set_error(error, LC_ERROR, LC_ERROR_CONFIG_INVALID,
+                        "%s: no session.persist_dir configured", tool);
+            return NULL;
+        }
+
+        db_path = g_build_filename(persist_dir, "libreclaw.db", NULL);
+        if (!g_file_test(db_path, G_FILE_TEST_EXISTS)) {
+            g_set_error(error, LC_ERROR, LC_ERROR_CONFIG_IO,
+                        "%s: database not found: %s "
+                        "(run libreclaw normally first to create it)",
+                        tool, db_path);
+            return NULL;
+        }
+
+        db_obj = G_OBJECT(lc_sqlite_database_new());
+        db     = LC_DATABASE(db_obj);
+        if (!lc_database_open(db, db_path, error)) {
+            g_object_unref(db_obj);
+            return NULL;
+        }
+    }
+
+    *out_obj = db_obj;
+    return db;
+}
+
 gint
 lc_audit_run(
     gint    argc,
@@ -331,7 +409,7 @@ lc_audit_run(
     }
 
     /* ---- 2. Resolve and load config ---- */
-    config_path = resolve_config_path(audit_config_path);
+    config_path = lc_audit_resolve_config_path(audit_config_path);
     if (config_path == NULL) {
         g_autofree gchar *dflt = g_build_filename(
             g_get_home_dir(), ".libreclaw", "config.yaml", NULL
@@ -350,63 +428,11 @@ lc_audit_run(
     }
 
     /* ---- 3. Open database (provider-aware) ---- */
-    {
-        const gchar *provider = lc_config_get_database_provider(config);
-
-        if (g_strcmp0(provider, "postgres") == 0) {
-            const gchar *creds_file;
-            g_autofree gchar *connstr = NULL;
-
-            creds_file = lc_config_get_database_credentials_file(config);
-            if (creds_file == NULL) {
-                g_printerr("audit: database.provider is 'postgres' but "
-                           "database.credentials_file is not set.\n");
-                return EXIT_FAILURE;
-            }
-
-            connstr = read_pg_connstr(creds_file, &error);
-            if (connstr == NULL) {
-                g_printerr("audit: failed to read postgres credentials "
-                           "'%s': %s\n", creds_file, error->message);
-                return EXIT_FAILURE;
-            }
-
-            db_obj = G_OBJECT(lc_postgres_database_new());
-            db = LC_DATABASE(db_obj);
-            if (!lc_database_open(db, connstr, &error)) {
-                g_printerr("audit: failed to connect to postgres: %s\n",
-                            error->message);
-                g_object_unref(db_obj);
-                return EXIT_FAILURE;
-            }
-        } else {
-            /* SQLite (default) */
-            const gchar *persist_dir;
-            g_autofree gchar *db_path = NULL;
-
-            persist_dir = lc_config_get_session_persist_dir(config);
-            if (persist_dir == NULL) {
-                g_printerr("audit: no session.persist_dir configured.\n");
-                return EXIT_FAILURE;
-            }
-
-            db_path = g_build_filename(persist_dir, "libreclaw.db", NULL);
-            if (!g_file_test(db_path, G_FILE_TEST_EXISTS)) {
-                g_printerr("audit: database not found: %s\n", db_path);
-                g_printerr("  Run libreclaw normally first to create "
-                           "the database.\n");
-                return EXIT_FAILURE;
-            }
-
-            db_obj = G_OBJECT(lc_sqlite_database_new());
-            db = LC_DATABASE(db_obj);
-            if (!lc_database_open(db, db_path, &error)) {
-                g_printerr("audit: failed to open database '%s': %s\n",
-                            db_path, error->message);
-                g_object_unref(db_obj);
-                return EXIT_FAILURE;
-            }
-        }
+    db = lc_audit_open_database(config, "audit", &db_obj, &error);
+    if (db == NULL) {
+        if (error != NULL)
+            g_printerr("audit: %s\n", error->message);
+        return EXIT_FAILURE;
     }
 
     /* ---- 4. Parse --since date ---- */

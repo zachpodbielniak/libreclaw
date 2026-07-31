@@ -363,4 +363,57 @@ lc_hatch_context_get_workspace_dir(LcHatchContext *self);
 gchar *
 lc_hatch_context_get_config_path(LcHatchContext *self);
 
+/* ------------------------------------------------------------------ */
+/* AI-guided scaffolding (Since 0.24.0)                                */
+/* ------------------------------------------------------------------ */
+/*
+ * Until 0.24.0 there were two unconnected hatches: this library API,
+ * which collects choices and emits config.yaml, and the CLI's AI REPL,
+ * which did not use LcHatchContext at all.  The REPL half now lives
+ * here so the CLI, cmacs, and the dashboard can all drive it, and the
+ * CLI is a thin frontend over it.
+ */
+
+/**
+ * lc_hatch_build_skill_prompt:
+ * @skills_dir: (not nullable): directory the skill file should be
+ *   written into
+ * @description: (nullable): what the skill should do, in the user's
+ *   words.  When %NULL the AI asks for it.
+ *
+ * Builds the scaffolding prompt for a single SKILL.md, describing the
+ * exact YAML frontmatter contract that #LcSkill parses so the generated
+ * file loads without hand-editing.
+ *
+ * Returns: (transfer full): the prompt to send as the first turn
+ *
+ * Since: 0.24.0
+ */
+gchar *
+lc_hatch_build_skill_prompt(const gchar *skills_dir,
+                            const gchar *description);
+
+/**
+ * lc_hatch_run_repl:
+ * @client: (not nullable) (type gpointer): an `AiCliClient` to drive
+ * @workdir: (not nullable): directory the AI writes into; the process
+ *   CWD is changed to it for the duration
+ * @initial_prompt: (not nullable): the first turn
+ * @error: return location for a #GError
+ *
+ * Runs an interactive scaffolding conversation on stdin/stdout: sends
+ * @initial_prompt, prints the reply, then loops reading user turns
+ * until EOF or "exit"/"quit".  The AI writes files itself using its own
+ * tools — this function never parses the response.
+ *
+ * Returns: %TRUE if the session ended normally.
+ *
+ * Since: 0.24.0
+ */
+gboolean
+lc_hatch_run_repl(gpointer      client,
+                  const gchar  *workdir,
+                  const gchar  *initial_prompt,
+                  GError      **error);
+
 G_END_DECLS

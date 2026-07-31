@@ -65,7 +65,40 @@ static const gchar *SCHEMA_SQL =
     "\n"
     "CREATE INDEX IF NOT EXISTS idx_audit_timestamp ON audit_log(timestamp);\n"
     "CREATE INDEX IF NOT EXISTS idx_audit_action    ON audit_log(action);\n"
-    "CREATE INDEX IF NOT EXISTS idx_audit_sender    ON audit_log(sender);\n";
+    "CREATE INDEX IF NOT EXISTS idx_audit_sender    ON audit_log(sender);\n"
+    "\n"
+    "CREATE TABLE IF NOT EXISTS skill_runs (\n"
+    "    id              INTEGER PRIMARY KEY AUTOINCREMENT,\n"
+    "    recorded_at     INTEGER NOT NULL,\n"
+    "    skill_name      TEXT NOT NULL,\n"
+    "    session_key     TEXT,\n"
+    "    channel         TEXT,\n"
+    "    room            TEXT,\n"
+    "    sender          TEXT,\n"
+    "    trigger_matched TEXT,\n"
+    "    outcome         TEXT,\n"
+    "    detail          TEXT\n"
+    ");\n"
+    "\n"
+    "CREATE INDEX IF NOT EXISTS idx_skill_runs_time ON skill_runs(recorded_at);\n"
+    "CREATE INDEX IF NOT EXISTS idx_skill_runs_name ON skill_runs(skill_name);\n"
+    "\n"
+    "CREATE TABLE IF NOT EXISTS token_usage (\n"
+    "    id              INTEGER PRIMARY KEY AUTOINCREMENT,\n"
+    "    recorded_at     INTEGER NOT NULL,\n"
+    "    session_key     TEXT,\n"
+    "    channel         TEXT,\n"
+    "    room            TEXT,\n"
+    "    provider        TEXT,\n"
+    "    model           TEXT,\n"
+    "    input_tokens    INTEGER NOT NULL DEFAULT 0,\n"
+    "    output_tokens   INTEGER NOT NULL DEFAULT 0,\n"
+    "    cost_usd_micros INTEGER NOT NULL DEFAULT 0\n"
+    ");\n"
+    "\n"
+    "CREATE INDEX IF NOT EXISTS idx_token_usage_time  ON token_usage(recorded_at);\n"
+    "CREATE INDEX IF NOT EXISTS idx_token_usage_model ON token_usage(model);\n"
+    "CREATE INDEX IF NOT EXISTS idx_token_usage_room  ON token_usage(channel, room);\n";
 
 /* ================================================================= */
 /* Private structure                                                  */
@@ -830,6 +863,320 @@ lc_sqlite_database_dispose(GObject *object)
     G_OBJECT_CLASS(lc_sqlite_database_parent_class)->dispose(object);
 }
 
+/* ------------------------------------------------------------------ */
+/* Skill runs (Since 0.24.0)                                           */
+/* ------------------------------------------------------------------ */
+
+static gboolean
+sqlite_add_skill_run(
+    LcDatabase  *base,
+    const gchar *skill_name,
+    const gchar *session_key,
+    const gchar *channel,
+    const gchar *room,
+    const gchar *sender,
+    const gchar *trigger_matched,
+    const gchar *outcome,
+    const gchar *detail,
+    gint64       recorded_at,
+    GError     **error
+){
+    LcSqliteDatabase *self = LC_SQLITE_DATABASE(base);
+    sqlite3_stmt     *stmt = NULL;
+    gint              rc;
+    const gchar      *opt[7];
+    gint              i;
+
+    g_return_val_if_fail(self->db != NULL, FALSE);
+
+    if (recorded_at <= 0)
+        recorded_at = g_get_real_time() / G_USEC_PER_SEC;
+
+    rc = sqlite3_prepare_v2(self->db,
+        "INSERT INTO skill_runs "
+        "(recorded_at, skill_name, session_key, channel, room, sender, "
+        " trigger_matched, outcome, detail) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        -1, &stmt, NULL);
+    if (rc != SQLITE_OK)
+        return set_sqlite_error(error, self->db, "add_skill_run prepare");
+
+    sqlite3_bind_int64(stmt, 1, recorded_at);
+    sqlite3_bind_text(stmt, 2, null_safe(skill_name), -1, SQLITE_TRANSIENT);
+
+    opt[0] = session_key;
+    opt[1] = channel;
+    opt[2] = room;
+    opt[3] = sender;
+    opt[4] = trigger_matched;
+    opt[5] = outcome;
+    opt[6] = detail;
+
+    for (i = 0; i < 7; i++) {
+        if (opt[i] != NULL)
+            sqlite3_bind_text(stmt, 3 + i, opt[i], -1, SQLITE_TRANSIENT);
+        else
+            sqlite3_bind_null(stmt, 3 + i);
+    }
+
+    rc = sqlite3_step(stmt);
+    sqlite3_finalize(stmt);
+
+    if (rc != SQLITE_DONE)
+        return set_sqlite_error(error, self->db, "add_skill_run step");
+
+    return TRUE;
+}
+
+static GPtrArray *
+sqlite_query_skill_runs(
+    LcDatabase  *base,
+    const gchar *skill_name,
+    const gchar *outcome,
+    gint64       since,
+    gint         limit,
+    GError     **error
+){
+    LcSqliteDatabase *self = LC_SQLITE_DATABASE(base);
+    GString          *sql;
+    GPtrArray        *params;
+    sqlite3_stmt     *stmt = NULL;
+    GPtrArray        *rows;
+    gint              rc;
+    gint              bind_idx;
+    guint             pi;
+
+    g_return_val_if_fail(self->db != NULL, NULL);
+
+    sql = g_string_new(
+        "SELECT id, recorded_at, skill_name, session_key, channel, room, "
+        "       sender, trigger_matched, outcome, detail "
+        "FROM skill_runs WHERE 1=1");
+    params = g_ptr_array_new();
+
+    if (skill_name != NULL) {
+        g_string_append(sql, " AND skill_name = ?");
+        g_ptr_array_add(params, (gpointer)skill_name);
+    }
+    if (outcome != NULL) {
+        g_string_append(sql, " AND outcome = ?");
+        g_ptr_array_add(params, (gpointer)outcome);
+    }
+    if (since > 0)
+        g_string_append(sql, " AND recorded_at >= ?");
+
+    g_string_append(sql, " ORDER BY recorded_at DESC");
+
+    if (limit > 0)
+        g_string_append_printf(sql, " LIMIT %d", limit);
+
+    rc = sqlite3_prepare_v2(self->db, sql->str, -1, &stmt, NULL);
+    g_string_free(sql, TRUE);
+
+    if (rc != SQLITE_OK) {
+        g_ptr_array_unref(params);
+        set_sqlite_error(error, self->db, "query_skill_runs prepare");
+        return NULL;
+    }
+
+    bind_idx = 1;
+    for (pi = 0; pi < params->len; pi++) {
+        sqlite3_bind_text(stmt, bind_idx++,
+                          (const gchar *)g_ptr_array_index(params, pi),
+                          -1, SQLITE_TRANSIENT);
+    }
+    /* Bound last because the placeholder was appended last. */
+    if (since > 0)
+        sqlite3_bind_int64(stmt, bind_idx++, since);
+
+    g_ptr_array_unref(params);
+
+    rows = g_ptr_array_new_with_free_func(
+        (GDestroyNotify)lc_db_skill_run_free);
+
+    while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
+        g_ptr_array_add(rows, lc_db_skill_run_new(
+            sqlite3_column_int64(stmt, 0),
+            sqlite3_column_int64(stmt, 1),
+            (const gchar *)sqlite3_column_text(stmt, 2),
+            (const gchar *)sqlite3_column_text(stmt, 3),
+            (const gchar *)sqlite3_column_text(stmt, 4),
+            (const gchar *)sqlite3_column_text(stmt, 5),
+            (const gchar *)sqlite3_column_text(stmt, 6),
+            (const gchar *)sqlite3_column_text(stmt, 7),
+            (const gchar *)sqlite3_column_text(stmt, 8),
+            (const gchar *)sqlite3_column_text(stmt, 9)));
+    }
+
+    sqlite3_finalize(stmt);
+
+    if (rc != SQLITE_DONE) {
+        set_sqlite_error(error, self->db, "query_skill_runs step");
+        g_ptr_array_unref(rows);
+        return NULL;
+    }
+
+    return rows;
+}
+
+/* ------------------------------------------------------------------ */
+/* Token usage (Since 0.24.0)                                          */
+/* ------------------------------------------------------------------ */
+
+static gboolean
+sqlite_add_token_usage(
+    LcDatabase  *base,
+    const gchar *session_key,
+    const gchar *channel,
+    const gchar *room,
+    const gchar *provider,
+    const gchar *model,
+    gint64       input_tokens,
+    gint64       output_tokens,
+    gint64       cost_usd_micros,
+    gint64       recorded_at,
+    GError     **error
+){
+    LcSqliteDatabase *self = LC_SQLITE_DATABASE(base);
+    sqlite3_stmt     *stmt = NULL;
+    gint              rc;
+    const gchar      *opt[5];
+    gint              i;
+
+    g_return_val_if_fail(self->db != NULL, FALSE);
+
+    /* Unlike audit_log, the caller supplies the timestamp so that
+     * migrating between backends preserves cost history. */
+    if (recorded_at <= 0)
+        recorded_at = g_get_real_time() / G_USEC_PER_SEC;
+
+    rc = sqlite3_prepare_v2(self->db,
+        "INSERT INTO token_usage "
+        "(recorded_at, session_key, channel, room, provider, model, "
+        " input_tokens, output_tokens, cost_usd_micros) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        -1, &stmt, NULL);
+    if (rc != SQLITE_OK)
+        return set_sqlite_error(error, self->db, "add_token_usage prepare");
+
+    sqlite3_bind_int64(stmt, 1, recorded_at);
+
+    opt[0] = session_key;
+    opt[1] = channel;
+    opt[2] = room;
+    opt[3] = provider;
+    opt[4] = model;
+
+    for (i = 0; i < 5; i++) {
+        if (opt[i] != NULL)
+            sqlite3_bind_text(stmt, 2 + i, opt[i], -1, SQLITE_TRANSIENT);
+        else
+            sqlite3_bind_null(stmt, 2 + i);
+    }
+
+    sqlite3_bind_int64(stmt, 7, input_tokens);
+    sqlite3_bind_int64(stmt, 8, output_tokens);
+    sqlite3_bind_int64(stmt, 9, cost_usd_micros);
+
+    rc = sqlite3_step(stmt);
+    sqlite3_finalize(stmt);
+
+    if (rc != SQLITE_DONE)
+        return set_sqlite_error(error, self->db, "add_token_usage step");
+
+    return TRUE;
+}
+
+static GPtrArray *
+sqlite_query_token_usage(
+    LcDatabase  *base,
+    const gchar *model,
+    const gchar *channel,
+    gint64       since,
+    gint         limit,
+    GError     **error
+){
+    LcSqliteDatabase *self = LC_SQLITE_DATABASE(base);
+    GString          *sql;
+    GPtrArray        *params;
+    sqlite3_stmt     *stmt = NULL;
+    GPtrArray        *rows;
+    gint              rc;
+    gint              bind_idx;
+    guint             pi;
+
+    g_return_val_if_fail(self->db != NULL, NULL);
+
+    sql = g_string_new(
+        "SELECT id, recorded_at, session_key, channel, room, provider, "
+        "       model, input_tokens, output_tokens, cost_usd_micros "
+        "FROM token_usage WHERE 1=1");
+    params = g_ptr_array_new();
+
+    if (model != NULL) {
+        g_string_append(sql, " AND model = ?");
+        g_ptr_array_add(params, (gpointer)model);
+    }
+    if (channel != NULL) {
+        g_string_append(sql, " AND channel = ?");
+        g_ptr_array_add(params, (gpointer)channel);
+    }
+    if (since > 0)
+        g_string_append(sql, " AND recorded_at >= ?");
+
+    g_string_append(sql, " ORDER BY recorded_at DESC");
+
+    if (limit > 0)
+        g_string_append_printf(sql, " LIMIT %d", limit);
+
+    rc = sqlite3_prepare_v2(self->db, sql->str, -1, &stmt, NULL);
+    g_string_free(sql, TRUE);
+
+    if (rc != SQLITE_OK) {
+        g_ptr_array_unref(params);
+        set_sqlite_error(error, self->db, "query_token_usage prepare");
+        return NULL;
+    }
+
+    bind_idx = 1;
+    for (pi = 0; pi < params->len; pi++) {
+        sqlite3_bind_text(stmt, bind_idx++,
+                          (const gchar *)g_ptr_array_index(params, pi),
+                          -1, SQLITE_TRANSIENT);
+    }
+    if (since > 0)
+        sqlite3_bind_int64(stmt, bind_idx++, since);
+
+    g_ptr_array_unref(params);
+
+    rows = g_ptr_array_new_with_free_func(
+        (GDestroyNotify)lc_db_token_usage_free);
+
+    while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
+        g_ptr_array_add(rows, lc_db_token_usage_new(
+            sqlite3_column_int64(stmt, 0),
+            sqlite3_column_int64(stmt, 1),
+            (const gchar *)sqlite3_column_text(stmt, 2),
+            (const gchar *)sqlite3_column_text(stmt, 3),
+            (const gchar *)sqlite3_column_text(stmt, 4),
+            (const gchar *)sqlite3_column_text(stmt, 5),
+            (const gchar *)sqlite3_column_text(stmt, 6),
+            sqlite3_column_int64(stmt, 7),
+            sqlite3_column_int64(stmt, 8),
+            sqlite3_column_int64(stmt, 9)));
+    }
+
+    sqlite3_finalize(stmt);
+
+    if (rc != SQLITE_DONE) {
+        set_sqlite_error(error, self->db, "query_token_usage step");
+        g_ptr_array_unref(rows);
+        return NULL;
+    }
+
+    return rows;
+}
+
 static void
 lc_sqlite_database_class_init(LcSqliteDatabaseClass *klass)
 {
@@ -867,6 +1214,10 @@ lc_sqlite_database_iface_init(LcDatabaseInterface *iface)
     iface->save_next_seq   = sqlite_save_next_seq;
 
     iface->add_audit_entry = sqlite_add_audit_entry;
+    iface->add_skill_run      = sqlite_add_skill_run;
+    iface->query_skill_runs   = sqlite_query_skill_runs;
+    iface->add_token_usage    = sqlite_add_token_usage;
+    iface->query_token_usage  = sqlite_query_token_usage;
     iface->query_audit     = sqlite_query_audit;
 }
 

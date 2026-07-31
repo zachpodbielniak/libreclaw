@@ -156,6 +156,45 @@ lc_api_server_set_bridge_registry(LcApiServer          *self,
                                   LcBridgeToolRegistry *registry);
 
 /**
+ * lc_api_server_set_subagent:
+ * @self: an #LcApiServer
+ * @subagent: (nullable) (transfer none): the subagent registry
+ *
+ * Attaches the subagent registry that backs the subagent REST
+ * endpoints under `/api/v1/subagent`.  Pass %NULL to detach (the
+ * endpoints then return 503 Service Unavailable).  The reference is
+ * borrowed — the caller must outlive the server, which #LcApp does.
+ *
+ * Scopes: `subagent.read` for list/status/result, `subagent.dispatch`
+ * for creating and reaping jobs.  Keys with `"*"` work for both.
+ *
+ * `subagent.dispatch` grants arbitrary command execution as the user
+ * running libreclaw — see lc_subagent_dispatch_full().  Issue it as
+ * deliberately as you would a shell account.
+ *
+ * Since: 0.24.0
+ */
+void
+lc_api_server_set_subagent(LcApiServer *self,
+                           LcSubagent  *subagent);
+
+/**
+ * lc_api_server_set_skill_manager:
+ * @self: an #LcApiServer
+ * @skills: (nullable) (transfer none): the skill manager
+ *
+ * Attaches the skill manager backing the skills REST endpoints under
+ * `/api/v1/skills`.  Borrowed — #LcApp owns it.
+ *
+ * Scopes: `read` for listing, `skills.run` for executing a payload.
+ *
+ * Since: 0.24.0
+ */
+void
+lc_api_server_set_skill_manager(LcApiServer    *self,
+                                LcSkillManager *skills);
+
+/**
  * lc_api_server_broadcast_event:
  * @self: an #LcApiServer
  * @event_type: SSE event name (e.g. "guardian_verdict", "session_start")

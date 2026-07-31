@@ -6,8 +6,8 @@
 # Project information
 PROJECT_NAME = libreclaw
 VERSION_MAJOR = 0
-VERSION_MINOR = 23
-VERSION_MICRO = 7
+VERSION_MINOR = 24
+VERSION_MICRO = 0
 VERSION = $(VERSION_MAJOR).$(VERSION_MINOR).$(VERSION_MICRO)
 
 # Installation paths
@@ -64,6 +64,16 @@ MCP_GLIB_STATIC = $(MCP_GLIB_DIR)/build/libmcp-glib-1.0.a
 MCP_GLIB_CFLAGS = -I$(MCP_GLIB_DIR)/src
 MCP_GLIB_LIBS   = $(MCP_GLIB_STATIC)
 
+# htmx-glib: server-rendered HTMX dashboard (0.24.0+).
+HTMX_GLIB_DIR    = deps/htmx-glib
+HTMX_GLIB_STATIC = $(HTMX_GLIB_DIR)/build/release/libhtmx-glib-1.0.a
+HTMX_GLIB_CFLAGS = -I$(HTMX_GLIB_DIR)/src -I$(HTMX_GLIB_DIR)/src/core \
+                   -I$(HTMX_GLIB_DIR)/src/element \
+                   -I$(HTMX_GLIB_DIR)/src/model \
+                   -I$(HTMX_GLIB_DIR)/src/extensions \
+                   -I$(HTMX_GLIB_DIR)/build/release
+HTMX_GLIB_LIBS   = $(HTMX_GLIB_STATIC)
+
 # Build directories
 BUILDDIR := build
 OBJDIR_DEBUG := $(BUILDDIR)/debug/obj
@@ -114,7 +124,7 @@ GIT_SHA ?= unknown
 # Combined flags
 CFLAGS = $(CFLAGS_BASE) $(CFLAGS_OPT) $(CFLAGS_SAN) $(PKG_CFLAGS) \
          $(AI_GLIB_CFLAGS) $(YAML_GLIB_CFLAGS) $(PODOMATION_CFLAGS) \
-         $(MCP_GLIB_CFLAGS) \
+         $(MCP_GLIB_CFLAGS) $(HTMX_GLIB_CFLAGS) \
          -DLC_COMPILATION \
          -DLC_VERSION_MAJOR=$(VERSION_MAJOR) \
          -DLC_VERSION_MINOR=$(VERSION_MINOR) \
@@ -124,7 +134,7 @@ CFLAGS = $(CFLAGS_BASE) $(CFLAGS_OPT) $(CFLAGS_SAN) $(PKG_CFLAGS) \
          -DG_LOG_DOMAIN=\"LibreClaw\" \
          -I$(SRCDIR) -I$(OUTDIR)
 
-LDFLAGS = $(LDFLAGS_SAN) $(AI_GLIB_LIBS) $(YAML_GLIB_LIBS) $(PODOMATION_LIBS) $(MCP_GLIB_LIBS) $(PKG_LIBS) -lm
+LDFLAGS = $(LDFLAGS_SAN) $(AI_GLIB_LIBS) $(YAML_GLIB_LIBS) $(PODOMATION_LIBS) $(MCP_GLIB_LIBS) $(HTMX_GLIB_LIBS) $(PKG_LIBS) -lm
 
 # Append OTEL flag after CFLAGS is fully defined (ifeq before = would be overwritten)
 ifeq ($(OTEL),1)

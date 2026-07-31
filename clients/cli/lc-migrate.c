@@ -520,6 +520,89 @@ migrate_audit_entries(
     return (gint)entries->len;
 }
 
+/*
+ * migrate_skill_runs:
+ *
+ * Unlike audit entries, skill runs and token usage carry an explicit
+ * recorded_at through the interface, so timestamps survive the copy.
+ *
+ * Returns: the number of rows migrated, or -1 on error.
+ */
+static gint
+migrate_skill_runs(
+    LcDatabase *source,
+    LcDatabase *target,
+    GError    **error
+){
+    g_autoptr(GPtrArray) rows = NULL;
+    guint                ri;
+
+    rows = lc_database_query_skill_runs(source, NULL, NULL, 0, 0, error);
+    if (rows == NULL)
+        return -1;
+
+    for (ri = 0; ri < rows->len; ri++) {
+        LcDbSkillRun *r = (LcDbSkillRun *)g_ptr_array_index(rows, ri);
+
+        if (!lc_database_add_skill_run(target,
+                                        r->skill_name,
+                                        r->session_key,
+                                        r->channel,
+                                        r->room,
+                                        r->sender,
+                                        r->trigger_matched,
+                                        r->outcome,
+                                        r->detail,
+                                        r->recorded_at,
+                                        error))
+        {
+            return -1;
+        }
+    }
+
+    return (gint)rows->len;
+}
+
+/*
+ * migrate_token_usage:
+ *
+ * Returns: the number of rows migrated, or -1 on error.
+ */
+static gint
+migrate_token_usage(
+    LcDatabase *source,
+    LcDatabase *target,
+    GError    **error
+){
+    g_autoptr(GPtrArray) rows = NULL;
+    guint                ri;
+
+    rows = lc_database_query_token_usage(source, NULL, NULL, 0, 0, error);
+    if (rows == NULL)
+        return -1;
+
+    for (ri = 0; ri < rows->len; ri++) {
+        LcDbTokenUsage *r = (LcDbTokenUsage *)g_ptr_array_index(rows, ri);
+
+        if (!lc_database_add_token_usage(target,
+                                         r->session_key,
+                                         r->channel,
+                                         r->room,
+                                         r->provider,
+                                         r->model,
+                                         r->input_tokens,
+                                         r->output_tokens,
+                                         r->cost_usd_micros,
+                                         r->recorded_at,
+                                         error))
+        {
+            return -1;
+        }
+    }
+
+    return (gint)rows->len;
+}
+
 /* ── Entry point ──────────────────────────────────────────── */
 
 gint
@@ -547,6 +630,8 @@ lc_migrate_run(
     guint                         next_seq     = 1;
     guint                         si;
     gint                          audit_count  = 0;
+    gint                          skill_count  = 0;
+    gint                          usage_count  = 0;
 
     /* ---- 1. Parse options ---- */
     ctx = g_option_context_new("- migrate data between database backends");
@@ -859,6 +944,22 @@ lc_migrate_run(
         goto cleanup_both;
     }
 
+    /* Skill runs */
+    skill_count = migrate_skill_runs(source_db, target_db, &error);
+    if (skill_count < 0) {
+        g_printerr("migrate: failed to migrate skill runs: %s\n",
+                    error->message);
+        goto cleanup_both;
+    }
+
+    /* Token usage */
+    usage_count = migrate_token_usage(source_db, target_db, &error);
+    if (usage_count < 0) {
+        g_printerr("migrate: failed to migrate token usage: %s\n",
+                    error->message);
+        goto cleanup_both;
+    }
+
     /* ---- 9. Reset PostgreSQL sequences if needed ---- */
     if (g_str_equal(migrate_to, "postgres")) {
         lc_database_exec(target_db,
@@ -869,6 +970,14 @@ lc_migrate_run(
             "SELECT setval('audit_log_id_seq', "
             "  (SELECT COALESCE(MAX(id), 0) FROM audit_log))",
             NULL);
+        lc_database_exec(target_db,
+            "SELECT setval('skill_runs_id_seq', "
+            "  (SELECT COALESCE(MAX(id), 0) FROM skill_runs))",
+            NULL);
+        lc_database_exec(target_db,
+            "SELECT setval('token_usage_id_seq', "
+            "  (SELECT COALESCE(MAX(id), 0) FROM token_usage))",
+            NULL);
     }
 
     g_print("\nMigration complete!\n");
@@ -876,6 +985,8 @@ lc_migrate_run(
     g_print("  Archived sessions: %u\n", archived->len);
     g_print("  Messages:          %u\n", messages->len);
     g_print("  Audit entries:     %d\n", audit_count);
+    g_print("  Skill runs:        %d\n", skill_count);
+    g_print("  Token usage rows:  %d\n", usage_count);
     g_print("  Next sequence:     %u\n", next_seq);
 
 cleanup_both:

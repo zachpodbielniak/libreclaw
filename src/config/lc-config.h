@@ -786,6 +786,125 @@ lc_config_get_session_command_allowed_users(LcConfig *self);
 GStrv
 lc_config_get_message_command_allowed_users(LcConfig *self);
 
+/**
+ * lc_config_get_subagent_command_allowed_users:
+ * @self: an #LcConfig
+ *
+ * Returns the list of user IDs allowed to run subagent commands
+ * (!subagent dispatch/status/result/list/reap).  Read from
+ * "ai.subagent.command_allowed_users".  If not configured, returns
+ * %NULL (nobody can run them).
+ *
+ * This is deliberately a separate list from the session and message
+ * permission groups: dispatching a subagent runs an arbitrary shell
+ * command, so granting !sessions must not imply granting that.
+ *
+ * Returns: (transfer none) (nullable): a %NULL-terminated string array
+ *
+ * Since: 0.24.0
+ */
+GStrv
+lc_config_get_subagent_command_allowed_users(LcConfig *self);
+
+/* ---- Skills execution (Since 0.24.0) ---- */
+
+/**
+ * lc_config_get_skills_execution_enabled:
+ * @self: an #LcConfig
+ *
+ * Returns "skills.execution.enabled".  Defaults to %FALSE.
+ *
+ * Skill files are auto-loaded from a watched directory, so anything
+ * dropped in there would otherwise become instantly runnable.  Running
+ * a skill payload therefore requires this to be explicitly enabled AND
+ * the individual skill to declare a payload_kind.
+ *
+ * Returns: whether skill payloads may be executed
+ *
+ * Since: 0.24.0
+ */
+gboolean
+lc_config_get_skills_execution_enabled(LcConfig *self);
+
+/**
+ * lc_config_get_skills_command_allowed_users:
+ * @self: an #LcConfig
+ *
+ * Returns the user IDs allowed to run skill payloads, from
+ * "skills.command_allowed_users".  %NULL means nobody.
+ *
+ * Returns: (transfer none) (nullable): a %NULL-terminated string array
+ *
+ * Since: 0.24.0
+ */
+GStrv
+lc_config_get_skills_command_allowed_users(LcConfig *self);
+
+/* ---- Model pricing (Since 0.24.0) ---- */
+
+/**
+ * LcConfigModelPrice:
+ * @model: model name or config alias (owned)
+ * @input_per_mtok: USD per million input tokens
+ * @output_per_mtok: USD per million output tokens
+ * @is_free: %TRUE when the model is explicitly free
+ *
+ * One entry from the `pricing:` config section.
+ *
+ * Since: 0.24.0
+ */
+typedef struct {
+    gchar   *model;
+    gdouble  input_per_mtok;
+    gdouble  output_per_mtok;
+    gboolean is_free;
+} LcConfigModelPrice;
+
+/**
+ * lc_config_get_model_prices:
+ * @self: an #LcConfig
+ *
+ * Returns the `pricing.models` entries, which override or extend the
+ * built-in price table.  Read lazily and cached.
+ *
+ * Returns: (transfer none) (element-type LcConfigModelPrice) (nullable):
+ *   the configured prices, or %NULL when the section is absent
+ *
+ * Since: 0.24.0
+ */
+GPtrArray *
+lc_config_get_model_prices(LcConfig *self);
+
+/**
+ * LcConfigBudgetLimit:
+ * @channel: channel id the limit applies to (owned)
+ * @room: (nullable): room id, or %NULL for every room on @channel
+ * @daily_token_limit: tokens permitted per local day
+ *
+ * One entry from the `cost_budget.limits` config section.
+ *
+ * Since: 0.24.0
+ */
+typedef struct {
+    gchar  *channel;
+    gchar  *room;
+    gint64  daily_token_limit;
+} LcConfigBudgetLimit;
+
+/**
+ * lc_config_get_budget_limits:
+ * @self: an #LcConfig
+ *
+ * Returns the `cost_budget.limits` entries.  Read lazily and cached.
+ *
+ * Returns: (transfer none) (element-type LcConfigBudgetLimit) (nullable):
+ *   the configured limits, or %NULL when the section is absent
+ *
+ * Since: 0.24.0
+ */
+GPtrArray *
+lc_config_get_budget_limits(LcConfig *self);
+
 /* ---- Dashboard section ---- */
 
 /**

@@ -52,12 +52,19 @@ create_test_db(void)
     g_assert_true(ok);
     g_assert_true(lc_database_is_open(LC_DATABASE(pg)));
 
-    /* Clean tables before each test so state is fresh */
-    lc_database_exec(LC_DATABASE(pg), "DELETE FROM in_flight_messages", NULL);
+    /* Clean tables before each test so state is fresh.
+     *
+     * These must match SCHEMA_SQL in lc-postgres-database.c.  Until
+     * 0.24.0 two of them named tables that have never existed
+     * ("in_flight_messages" and "next_seq"), so in-flight messages and
+     * the sequence counter silently leaked between tests. */
+    lc_database_exec(LC_DATABASE(pg), "DELETE FROM messages", NULL);
     lc_database_exec(LC_DATABASE(pg), "DELETE FROM sessions", NULL);
     lc_database_exec(LC_DATABASE(pg), "DELETE FROM archived_sessions", NULL);
     lc_database_exec(LC_DATABASE(pg), "DELETE FROM audit_log", NULL);
-    lc_database_exec(LC_DATABASE(pg), "DELETE FROM next_seq", NULL);
+    lc_database_exec(LC_DATABASE(pg), "DELETE FROM metadata", NULL);
+    lc_database_exec(LC_DATABASE(pg), "DELETE FROM skill_runs", NULL);
+    lc_database_exec(LC_DATABASE(pg), "DELETE FROM token_usage", NULL);
 
     return LC_DATABASE(pg);
 }
@@ -554,6 +561,176 @@ test_pg_exec_bad_sql(void)
 /* main                                                               */
 /* ================================================================= */
 
+
+/* ================================================================= */
+/* Tests: skill runs and token usage (Since 0.24.0)                   */
+/* ================================================================= */
+
+static void
+test_pg_skill_runs_add_and_query(void)
+{
+    LcDatabase          *db = create_test_db();
+    GError              *error = NULL;
+    g_autoptr(GPtrArray) rows = NULL;
+    LcDbSkillRun        *r;
+
+    if (db == NULL) return;
+
+    g_assert_true(lc_database_add_skill_run(db,
+        "summarize", "matrix:!r", "matrix", "!r", "@zach:x",
+        "summarise", "injected", "detail", 1700000000, &error));
+    g_assert_no_error(error);
+
+    rows = lc_database_query_skill_runs(db, NULL, NULL, 0, 0, &error);
+    g_assert_no_error(error);
+    g_assert_cmpuint(rows->len, ==, 1);
+
+    r = (LcDbSkillRun *)g_ptr_array_index(rows, 0);
+    g_assert_cmpstr(r->skill_name, ==, "summarize");
+    g_assert_cmpstr(r->trigger_matched, ==, "summarise");
+    g_assert_cmpint(r->recorded_at, ==, 1700000000);
+    g_assert_cmpint(r->id, >, 0);
+
+    lc_database_close(db);
+    g_object_unref(db);
+}
+
+static void
+test_pg_skill_runs_nullable_fields(void)
+{
+    LcDatabase          *db = create_test_db();
+    GError              *error = NULL;
+    g_autoptr(GPtrArray) rows = NULL;
+    LcDbSkillRun        *r;
+
+    if (db == NULL) return;
+
+    g_assert_true(lc_database_add_skill_run(db, "bare", NULL, NULL, NULL,
+                                            NULL, NULL, NULL, NULL,
+                                            1700000000, &error));
+    g_assert_no_error(error);
+
+    rows = lc_database_query_skill_runs(db, NULL, NULL, 0, 0, &error);
+    r = (LcDbSkillRun *)g_ptr_array_index(rows, 0);
+
+    /* pg_getval must map SQL NULL to NULL, not "". */
+    g_assert_null(r->session_key);
+    g_assert_null(r->channel);
+    g_assert_null(r->outcome);
+    g_assert_null(r->detail);
+
+    lc_database_close(db);
+    g_object_unref(db);
+}
+
+static void
+test_pg_skill_runs_filters(void)
+{
+    LcDatabase          *db = create_test_db();
+    GError              *error = NULL;
+    g_autoptr(GPtrArray) combined = NULL;
+
+    if (db == NULL) return;
+
+    lc_database_add_skill_run(db, "alpha", NULL, NULL, NULL, NULL, NULL,
+                              "injected", NULL, 1000, &error);
+    lc_database_add_skill_run(db, "beta", NULL, NULL, NULL, NULL, NULL,
+                              "failed", NULL, 2000, &error);
+    lc_database_add_skill_run(db, "alpha", NULL, NULL, NULL, NULL, NULL,
+                              "failed", NULL, 3000, &error);
+    g_assert_no_error(error);
+
+    /* Every filter at once exercises the $n placeholder numbering. */
+    combined = lc_database_query_skill_runs(db, "alpha", "failed", 3000, 5,
+                                            &error);
+    g_assert_no_error(error);
+    g_assert_cmpuint(combined->len, ==, 1);
+
+    lc_database_close(db);
+    g_object_unref(db);
+}
+
+static void
+test_pg_token_usage_add_and_query(void)
+{
+    LcDatabase          *db = create_test_db();
+    GError              *error = NULL;
+    g_autoptr(GPtrArray) rows = NULL;
+    LcDbTokenUsage      *r;
+
+    if (db == NULL) return;
+
+    g_assert_true(lc_database_add_token_usage(db,
+        "matrix:!r", "matrix", "!r", "opus", "claude-opus-5",
+        1000, 2000, 55000, 1700000000, &error));
+    g_assert_no_error(error);
+
+    rows = lc_database_query_token_usage(db, NULL, NULL, 0, 0, &error);
+    g_assert_no_error(error);
+    g_assert_cmpuint(rows->len, ==, 1);
+
+    r = (LcDbTokenUsage *)g_ptr_array_index(rows, 0);
+    g_assert_cmpstr(r->model, ==, "claude-opus-5");
+    g_assert_cmpint(r->input_tokens, ==, 1000);
+    g_assert_cmpint(r->output_tokens, ==, 2000);
+    g_assert_cmpint(r->cost_usd_micros, ==, 55000);
+    g_assert_cmpint(r->recorded_at, ==, 1700000000);
+
+    lc_database_close(db);
+    g_object_unref(db);
+}
+
+/* BIGINT columns must survive values that overflow 32 bits. */
+static void
+test_pg_token_usage_large_values(void)
+{
+    LcDatabase          *db = create_test_db();
+    GError              *error = NULL;
+    g_autoptr(GPtrArray) rows = NULL;
+    LcDbTokenUsage      *r;
+    const gint64         big = G_GINT64_CONSTANT(5000000000);
+
+    if (db == NULL) return;
+
+    g_assert_true(lc_database_add_token_usage(db, NULL, NULL, NULL, NULL,
+                                              "m", big, big, big,
+                                              1000, &error));
+    g_assert_no_error(error);
+
+    rows = lc_database_query_token_usage(db, NULL, NULL, 0, 0, &error);
+    r = (LcDbTokenUsage *)g_ptr_array_index(rows, 0);
+    g_assert_cmpint(r->input_tokens, ==, big);
+    g_assert_cmpint(r->cost_usd_micros, ==, big);
+
+    lc_database_close(db);
+    g_object_unref(db);
+}
+
+static void
+test_pg_new_tables_query_empty(void)
+{
+    LcDatabase          *db = create_test_db();
+    GError              *error = NULL;
+    g_autoptr(GPtrArray) skills = NULL;
+    g_autoptr(GPtrArray) usage = NULL;
+
+    if (db == NULL) return;
+
+    skills = lc_database_query_skill_runs(db, NULL, NULL, 0, 0, &error);
+    g_assert_no_error(error);
+    g_assert_nonnull(skills);
+    g_assert_cmpuint(skills->len, ==, 0);
+
+    usage = lc_database_query_token_usage(db, NULL, NULL, 0, 0, &error);
+    g_assert_no_error(error);
+    g_assert_nonnull(usage);
+    g_assert_cmpuint(usage->len, ==, 0);
+
+    lc_database_close(db);
+    g_object_unref(db);
+}
+
+
 int
 main(int argc, char *argv[])
 {
@@ -604,6 +781,20 @@ main(int argc, char *argv[])
                     test_pg_audit_nullable_fields);
     g_test_add_func("/database/postgres/audit/query-empty",
                     test_pg_query_audit_empty);
+
+    /* skill runs and token usage (0.24.0) */
+    g_test_add_func("/database/postgres/skill-runs/add-and-query",
+                    test_pg_skill_runs_add_and_query);
+    g_test_add_func("/database/postgres/skill-runs/nullable-fields",
+                    test_pg_skill_runs_nullable_fields);
+    g_test_add_func("/database/postgres/skill-runs/filters",
+                    test_pg_skill_runs_filters);
+    g_test_add_func("/database/postgres/token-usage/add-and-query",
+                    test_pg_token_usage_add_and_query);
+    g_test_add_func("/database/postgres/token-usage/large-values",
+                    test_pg_token_usage_large_values);
+    g_test_add_func("/database/postgres/new-tables/query-empty",
+                    test_pg_new_tables_query_empty);
 
     /* exec */
     g_test_add_func("/database/postgres/exec/raw-sql",

@@ -816,6 +816,415 @@ test_skill_manager_org_invalid_frontmatter(void)
 /* Main                                                               */
 /* ================================================================= */
 
+
+/* ================================================================= */
+/* Payload parsing and executability (Since 0.24.0)                   */
+/* ================================================================= */
+
+/* A skill with no payload frontmatter is inject-only — the behaviour
+ * of every skill file written before 0.24.0. */
+static void
+test_skill_payload_absent_is_none(void)
+{
+    g_autoptr(GError) error = NULL;
+    LcSkill          *skill;
+
+    skill = lc_skill_new_from_string(
+        "---\n"
+        "name: plain\n"
+        "triggers:\n"
+        "  - hello\n"
+        "---\n"
+        "Body.\n", "<test>", &error);
+
+    g_assert_no_error(error);
+    g_assert_nonnull(skill);
+    g_assert_cmpint(lc_skill_get_payload_kind(skill), ==,
+                    LC_SKILL_PAYLOAD_NONE);
+    g_assert_null(lc_skill_get_payload(skill));
+    g_assert_false(lc_skill_is_executable(skill));
+
+    lc_skill_free(skill);
+}
+
+static void
+test_skill_payload_shell(void)
+{
+    g_autoptr(GError) error = NULL;
+    LcSkill          *skill;
+
+    skill = lc_skill_new_from_string(
+        "---\n"
+        "name: disk\n"
+        "payload_kind: shell\n"
+        "command: df -h\n"
+        "triggers:\n"
+        "  - disk space\n"
+        "---\n"
+        "Body.\n", "<test>", &error);
+
+    g_assert_no_error(error);
+    g_assert_cmpint(lc_skill_get_payload_kind(skill), ==,
+                    LC_SKILL_PAYLOAD_SHELL);
+    g_assert_cmpstr(lc_skill_get_payload(skill), ==, "df -h");
+    g_assert_true(lc_skill_is_executable(skill));
+
+    lc_skill_free(skill);
+}
+
+static void
+test_skill_payload_ai_prompt(void)
+{
+    g_autoptr(GError) error = NULL;
+    LcSkill          *skill;
+
+    skill = lc_skill_new_from_string(
+        "---\n"
+        "name: summary\n"
+        "payload_kind: ai_prompt\n"
+        "prompt: Summarize the last hour.\n"
+        "---\n"
+        "Body.\n", "<test>", &error);
+
+    g_assert_no_error(error);
+    g_assert_cmpint(lc_skill_get_payload_kind(skill), ==,
+                    LC_SKILL_PAYLOAD_AI_PROMPT);
+    g_assert_cmpstr(lc_skill_get_payload(skill), ==,
+                    "Summarize the last hour.");
+    g_assert_true(lc_skill_is_executable(skill));
+
+    lc_skill_free(skill);
+}
+
+/*
+ * A declared payload_kind with no body is a broken skill.  It must fall
+ * back to inject-only rather than becoming an executable skill that
+ * runs an empty command.
+ */
+static void
+test_skill_payload_kind_without_body_is_inert(void)
+{
+    g_autoptr(GError) error = NULL;
+    LcSkill          *skill;
+
+    g_test_expect_message(G_LOG_DOMAIN, G_LOG_LEVEL_WARNING,
+                          "*with no command*");
+    skill = lc_skill_new_from_string(
+        "---\n"
+        "name: broken\n"
+        "payload_kind: shell\n"
+        "---\n"
+        "Body.\n", "<test>", &error);
+    g_test_assert_expected_messages();
+
+    g_assert_no_error(error);
+    g_assert_nonnull(skill);
+    g_assert_cmpint(lc_skill_get_payload_kind(skill), ==,
+                    LC_SKILL_PAYLOAD_NONE);
+    g_assert_false(lc_skill_is_executable(skill));
+
+    lc_skill_free(skill);
+}
+
+/* Reading "prompt" for a shell skill (or vice versa) must not work —
+ * the wrong key means no payload. */
+static void
+test_skill_payload_wrong_key_is_inert(void)
+{
+    g_autoptr(GError) error = NULL;
+    LcSkill          *skill;
+
+    g_test_expect_message(G_LOG_DOMAIN, G_LOG_LEVEL_WARNING,
+                          "*with no prompt*");
+    skill = lc_skill_new_from_string(
+        "---\n"
+        "name: mismatched\n"
+        "payload_kind: ai_prompt\n"
+        "command: rm -rf /\n"
+        "---\n"
+        "Body.\n", "<test>", &error);
+    g_test_assert_expected_messages();
+
+    g_assert_false(lc_skill_is_executable(skill));
+    g_assert_null(lc_skill_get_payload(skill));
+
+    lc_skill_free(skill);
+}
+
+static void
+test_skill_payload_unknown_kind_is_inert(void)
+{
+    g_autoptr(GError) error = NULL;
+    LcSkill          *skill;
+
+    g_test_expect_message(G_LOG_DOMAIN, G_LOG_LEVEL_WARNING,
+                          "*unknown payload_kind*");
+    skill = lc_skill_new_from_string(
+        "---\n"
+        "name: weird\n"
+        "payload_kind: telepathy\n"
+        "command: whatever\n"
+        "---\n"
+        "Body.\n", "<test>", &error);
+    g_test_assert_expected_messages();
+
+    g_assert_cmpint(lc_skill_get_payload_kind(skill), ==,
+                    LC_SKILL_PAYLOAD_NONE);
+    g_assert_false(lc_skill_is_executable(skill));
+
+    lc_skill_free(skill);
+}
+
+static void
+test_skill_payload_kind_case_insensitive(void)
+{
+    g_autoptr(GError) error = NULL;
+    LcSkill          *skill;
+
+    skill = lc_skill_new_from_string(
+        "---\n"
+        "name: shouty\n"
+        "payload_kind: SHELL\n"
+        "command: echo hi\n"
+        "---\n"
+        "Body.\n", "<test>", &error);
+
+    g_assert_cmpint(lc_skill_get_payload_kind(skill), ==,
+                    LC_SKILL_PAYLOAD_SHELL);
+    lc_skill_free(skill);
+}
+
+/* copy() must carry the payload, or an executable skill silently
+ * becomes inert once it round-trips through the boxed copy. */
+static void
+test_skill_copy_preserves_payload(void)
+{
+    g_autoptr(GError) error = NULL;
+    LcSkill          *skill;
+    LcSkill          *copy;
+
+    skill = lc_skill_new_from_string(
+        "---\n"
+        "name: copyme\n"
+        "payload_kind: shell\n"
+        "command: uptime\n"
+        "---\n"
+        "Body.\n", "<test>", &error);
+
+    copy = lc_skill_copy(skill);
+    g_assert_nonnull(copy);
+    g_assert_cmpint(lc_skill_get_payload_kind(copy), ==,
+                    LC_SKILL_PAYLOAD_SHELL);
+    g_assert_cmpstr(lc_skill_get_payload(copy), ==, "uptime");
+    g_assert_true(lc_skill_get_payload(copy) != lc_skill_get_payload(skill));
+
+    lc_skill_free(copy);
+    lc_skill_free(skill);
+}
+
+static void
+test_skill_is_executable_null_safe(void)
+{
+    g_assert_false(lc_skill_is_executable(NULL));
+}
+
+/* ================================================================= */
+/* matched_trigger (Since 0.24.0)                                     */
+/* ================================================================= */
+
+static void
+test_skill_matched_trigger_reports_which(void)
+{
+    g_autoptr(GError) error = NULL;
+    LcSkill          *skill;
+
+    skill = lc_skill_new_from_string(
+        "---\n"
+        "name: multi\n"
+        "triggers:\n"
+        "  - alpha\n"
+        "  - beta\n"
+        "  - gamma\n"
+        "---\n"
+        "Body.\n", "<test>", &error);
+
+    g_assert_cmpstr(lc_skill_matched_trigger(skill, "say beta please"),
+                    ==, "beta");
+    g_assert_cmpstr(lc_skill_matched_trigger(skill, "GAMMA RAYS"),
+                    ==, "gamma");
+    g_assert_null(lc_skill_matched_trigger(skill, "nothing here"));
+
+    /* First match wins when several apply, matching injection order. */
+    g_assert_cmpstr(lc_skill_matched_trigger(skill, "alpha and beta"),
+                    ==, "alpha");
+
+    lc_skill_free(skill);
+}
+
+static void
+test_skill_matched_trigger_null_safe(void)
+{
+    g_assert_null(lc_skill_matched_trigger(NULL, "x"));
+}
+
+/* matches_message must stay consistent with matched_trigger now that
+ * it is implemented in terms of it. */
+static void
+test_skill_matches_message_agrees_with_trigger(void)
+{
+    g_autoptr(GError) error = NULL;
+    LcSkill          *skill;
+
+    skill = lc_skill_new_from_string(
+        "---\n"
+        "name: agree\n"
+        "triggers:\n"
+        "  - needle\n"
+        "---\n"
+        "Body.\n", "<test>", &error);
+
+    g_assert_true(lc_skill_matches_message(skill, "a needle here"));
+    g_assert_nonnull(lc_skill_matched_trigger(skill, "a needle here"));
+
+    g_assert_false(lc_skill_matches_message(skill, "haystack"));
+    g_assert_null(lc_skill_matched_trigger(skill, "haystack"));
+
+    lc_skill_free(skill);
+}
+
+/* ================================================================= */
+/* Manager enumeration and match_full (Since 0.24.0)                  */
+/* ================================================================= */
+
+static gchar *
+make_enum_skills_dir(void)
+{
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *dir = NULL;
+    g_autofree gchar *a = NULL;
+    g_autofree gchar *b = NULL;
+
+    dir = g_dir_make_tmp("test-skills-enum-XXXXXX", &error);
+    g_assert_no_error(error);
+
+    a = g_build_filename(dir, "alpha.md", NULL);
+    g_assert_true(g_file_set_contents(a,
+        "---\nname: alpha\ntriggers:\n  - aaa\n---\nAlpha body.\n",
+        -1, &error));
+
+    b = g_build_filename(dir, "beta.md", NULL);
+    g_assert_true(g_file_set_contents(b,
+        "---\nname: beta\npayload_kind: shell\ncommand: true\n"
+        "triggers:\n  - bbb\n---\nBeta body.\n", -1, &error));
+
+    return g_steal_pointer(&dir);
+}
+
+static void
+test_manager_get_skills(void)
+{
+    g_autofree gchar         *dir = make_enum_skills_dir();
+    g_autoptr(LcSkillManager) mgr = NULL;
+    GPtrArray                *skills;
+
+    mgr    = lc_skill_manager_new(dir);
+    skills = lc_skill_manager_get_skills(mgr);
+
+    g_assert_nonnull(skills);
+    g_assert_cmpuint(skills->len, ==, 2);
+}
+
+static void
+test_manager_get_skill_by_name(void)
+{
+    g_autofree gchar         *dir = make_enum_skills_dir();
+    g_autoptr(LcSkillManager) mgr = NULL;
+    const LcSkill            *skill;
+
+    mgr = lc_skill_manager_new(dir);
+
+    skill = lc_skill_manager_get_skill_by_name(mgr, "beta");
+    g_assert_nonnull(skill);
+    g_assert_true(lc_skill_is_executable(skill));
+
+    /* Case-insensitive, matching how lookups arrive from chat. */
+    g_assert_nonnull(lc_skill_manager_get_skill_by_name(mgr, "BETA"));
+
+    g_assert_null(lc_skill_manager_get_skill_by_name(mgr, "nope"));
+    g_assert_null(lc_skill_manager_get_skill_by_name(mgr, NULL));
+    g_assert_null(lc_skill_manager_get_skill_by_name(mgr, ""));
+}
+
+static void
+test_manager_match_full_reports_matched(void)
+{
+    g_autofree gchar         *dir = make_enum_skills_dir();
+    g_autoptr(LcSkillManager) mgr = NULL;
+    g_autofree gchar         *content = NULL;
+    g_autoptr(GPtrArray)      matched = NULL;
+
+    mgr = lc_skill_manager_new(dir);
+
+    content = lc_skill_manager_match_full(mgr, "please aaa now", &matched);
+    g_assert_nonnull(content);
+    g_assert_nonnull(matched);
+    g_assert_cmpuint(matched->len, ==, 1);
+    g_assert_cmpstr(lc_skill_get_name(g_ptr_array_index(matched, 0)),
+                    ==, "alpha");
+}
+
+static void
+test_manager_match_full_multiple(void)
+{
+    g_autofree gchar         *dir = make_enum_skills_dir();
+    g_autoptr(LcSkillManager) mgr = NULL;
+    g_autofree gchar         *content = NULL;
+    g_autoptr(GPtrArray)      matched = NULL;
+
+    mgr = lc_skill_manager_new(dir);
+
+    content = lc_skill_manager_match_full(mgr, "aaa and bbb", &matched);
+    g_assert_nonnull(content);
+    g_assert_cmpuint(matched->len, ==, 2);
+}
+
+/* No match must leave the out-param NULL, not an empty array, so
+ * callers can branch on it directly. */
+static void
+test_manager_match_full_no_match(void)
+{
+    g_autofree gchar         *dir = make_enum_skills_dir();
+    g_autoptr(LcSkillManager) mgr = NULL;
+    g_autofree gchar         *content = NULL;
+    GPtrArray                *matched = (GPtrArray *)0x1;
+
+    mgr = lc_skill_manager_new(dir);
+
+    content = lc_skill_manager_match_full(mgr, "nothing relevant",
+                                          &matched);
+    g_assert_null(content);
+    g_assert_null(matched);
+}
+
+/* A NULL out-param must behave exactly like the old match(). */
+static void
+test_manager_match_full_null_outparam(void)
+{
+    g_autofree gchar         *dir = make_enum_skills_dir();
+    g_autoptr(LcSkillManager) mgr = NULL;
+    g_autofree gchar         *a = NULL;
+    g_autofree gchar         *b = NULL;
+
+    mgr = lc_skill_manager_new(dir);
+
+    a = lc_skill_manager_match_full(mgr, "aaa", NULL);
+    b = lc_skill_manager_match(mgr, "aaa");
+
+    g_assert_nonnull(a);
+    g_assert_cmpstr(a, ==, b);
+}
+
+
 int
 main(int argc, char *argv[])
 {
@@ -872,6 +1281,46 @@ main(int argc, char *argv[])
                     test_skill_manager_org_empty_stem);
     g_test_add_func("/skill-manager/org-invalid-frontmatter",
                     test_skill_manager_org_invalid_frontmatter);
+
+    /* 0.24.0: payloads, matched_trigger, manager enumeration */
+    g_test_add_func("/skill/payload-absent-is-none",
+                    test_skill_payload_absent_is_none);
+    g_test_add_func("/skill/payload-shell",
+                    test_skill_payload_shell);
+    g_test_add_func("/skill/payload-ai-prompt",
+                    test_skill_payload_ai_prompt);
+    g_test_add_func("/skill/payload-kind-without-body",
+                    test_skill_payload_kind_without_body_is_inert);
+    g_test_add_func("/skill/payload-wrong-key",
+                    test_skill_payload_wrong_key_is_inert);
+    g_test_add_func("/skill/payload-unknown-kind",
+                    test_skill_payload_unknown_kind_is_inert);
+    g_test_add_func("/skill/payload-kind-case-insensitive",
+                    test_skill_payload_kind_case_insensitive);
+    g_test_add_func("/skill/copy-preserves-payload",
+                    test_skill_copy_preserves_payload);
+    g_test_add_func("/skill/is-executable-null-safe",
+                    test_skill_is_executable_null_safe);
+
+    g_test_add_func("/skill/matched-trigger-reports-which",
+                    test_skill_matched_trigger_reports_which);
+    g_test_add_func("/skill/matched-trigger-null-safe",
+                    test_skill_matched_trigger_null_safe);
+    g_test_add_func("/skill/matches-agrees-with-trigger",
+                    test_skill_matches_message_agrees_with_trigger);
+
+    g_test_add_func("/skill-manager/get-skills",
+                    test_manager_get_skills);
+    g_test_add_func("/skill-manager/get-skill-by-name",
+                    test_manager_get_skill_by_name);
+    g_test_add_func("/skill-manager/match-full-reports-matched",
+                    test_manager_match_full_reports_matched);
+    g_test_add_func("/skill-manager/match-full-multiple",
+                    test_manager_match_full_multiple);
+    g_test_add_func("/skill-manager/match-full-no-match",
+                    test_manager_match_full_no_match);
+    g_test_add_func("/skill-manager/match-full-null-outparam",
+                    test_manager_match_full_null_outparam);
 
     return g_test_run();
 }

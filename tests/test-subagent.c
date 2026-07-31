@@ -104,6 +104,286 @@ wait_terminal(LcSubagent  *agent,
 /* Tests                                                        */
 /* ──────────────────────────────────────────────────────────── */
 
+/* ---- 0.24.0: routing metadata and job descriptors ---- */
+
+/* dispatch_full persists the routing metadata that lets the daemon
+ * deliver a finished job's output back where it was asked for. */
+static void
+test_dispatch_full_records_origin(Fixture       *f,
+                                  gconstpointer  user_data)
+{
+    g_autoptr(LcSubagent) agent = NULL;
+    g_autoptr(GError) err = NULL;
+    g_autofree gchar *job_id = NULL;
+    g_autoptr(LcSubagentJob) job = NULL;
+
+    (void)user_data;
+
+    agent = lc_subagent_new(TRUE, f->state_dir, 0);
+
+    job_id = lc_subagent_dispatch_full(agent,
+                                       "echo routed",
+                                       "a friendly label",
+                                       "matrix",
+                                       "!room:example.com",
+                                       "$thread123",
+                                       "matrix:!room:example.com",
+                                       &err);
+    g_assert_no_error(err);
+    g_assert_nonnull(job_id);
+
+    g_assert_cmpint(wait_terminal(agent, job_id, 5000), ==,
+                    LC_SUBAGENT_STATUS_DONE);
+
+    job = lc_subagent_get_job(agent, job_id, &err);
+    g_assert_no_error(err);
+    g_assert_nonnull(job);
+
+    g_assert_cmpstr(lc_subagent_job_get_id(job), ==, job_id);
+    g_assert_cmpstr(lc_subagent_job_get_command(job), ==, "echo routed");
+    g_assert_cmpstr(lc_subagent_job_get_label(job), ==, "a friendly label");
+    g_assert_cmpstr(lc_subagent_job_get_origin_channel(job), ==, "matrix");
+    g_assert_cmpstr(lc_subagent_job_get_origin_room(job), ==,
+                    "!room:example.com");
+    g_assert_cmpstr(lc_subagent_job_get_origin_thread(job), ==, "$thread123");
+    g_assert_cmpstr(lc_subagent_job_get_session_key(job), ==,
+                    "matrix:!room:example.com");
+    g_assert_cmpint(lc_subagent_job_get_status(job), ==,
+                    LC_SUBAGENT_STATUS_DONE);
+    g_assert_cmpint(lc_subagent_job_get_exit_code(job), ==, 0);
+    g_assert_cmpint(lc_subagent_job_get_started_at(job), >, 0);
+}
+
+/* A job dispatched through the plain entry point has no origin, and
+ * every optional accessor must report NULL rather than "". */
+static void
+test_get_job_without_metadata(Fixture       *f,
+                              gconstpointer  user_data)
+{
+    g_autoptr(LcSubagent) agent = NULL;
+    g_autoptr(GError) err = NULL;
+    g_autofree gchar *job_id = NULL;
+    g_autoptr(LcSubagentJob) job = NULL;
+
+    (void)user_data;
+
+    agent = lc_subagent_new(TRUE, f->state_dir, 0);
+
+    job_id = lc_subagent_dispatch(agent, "exit 3", &err);
+    g_assert_no_error(err);
+    g_assert_cmpint(wait_terminal(agent, job_id, 5000), ==,
+                    LC_SUBAGENT_STATUS_DONE);
+
+    job = lc_subagent_get_job(agent, job_id, &err);
+    g_assert_no_error(err);
+    g_assert_nonnull(job);
+
+    g_assert_null(lc_subagent_job_get_label(job));
+    g_assert_null(lc_subagent_job_get_origin_channel(job));
+    g_assert_null(lc_subagent_job_get_origin_room(job));
+    g_assert_null(lc_subagent_job_get_origin_thread(job));
+    g_assert_null(lc_subagent_job_get_session_key(job));
+    g_assert_cmpint(lc_subagent_job_get_exit_code(job), ==, 3);
+}
+
+static void
+test_list_jobs_returns_descriptors(Fixture       *f,
+                                   gconstpointer  user_data)
+{
+    g_autoptr(LcSubagent) agent = NULL;
+    g_autoptr(GError) err = NULL;
+    g_autofree gchar *a = NULL, *b = NULL;
+    g_autoptr(GPtrArray) jobs = NULL;
+    guint i;
+    gboolean saw_a = FALSE, saw_b = FALSE;
+
+    (void)user_data;
+
+    agent = lc_subagent_new(TRUE, f->state_dir, 0);
+
+    a = lc_subagent_dispatch_full(agent, "echo one", "one",
+                                  "local", NULL, NULL, NULL, &err);
+    g_assert_no_error(err);
+    b = lc_subagent_dispatch_full(agent, "echo two", "two",
+                                  "local", NULL, NULL, NULL, &err);
+    g_assert_no_error(err);
+
+    wait_terminal(agent, a, 5000);
+    wait_terminal(agent, b, 5000);
+
+    jobs = lc_subagent_list_jobs(agent, &err);
+    g_assert_no_error(err);
+    g_assert_nonnull(jobs);
+    g_assert_cmpuint(jobs->len, ==, 2);
+
+    for (i = 0; i < jobs->len; i++) {
+        LcSubagentJob *job = g_ptr_array_index(jobs, i);
+
+        if (g_strcmp0(lc_subagent_job_get_id(job), a) == 0) {
+            saw_a = TRUE;
+            g_assert_cmpstr(lc_subagent_job_get_label(job), ==, "one");
+        } else if (g_strcmp0(lc_subagent_job_get_id(job), b) == 0) {
+            saw_b = TRUE;
+            g_assert_cmpstr(lc_subagent_job_get_label(job), ==, "two");
+        }
+    }
+    g_assert_true(saw_a);
+    g_assert_true(saw_b);
+}
+
+static void
+test_job_copy_is_deep(Fixture       *f,
+                      gconstpointer  user_data)
+{
+    g_autoptr(LcSubagent) agent = NULL;
+    g_autoptr(GError) err = NULL;
+    g_autofree gchar *job_id = NULL;
+    g_autoptr(LcSubagentJob) job = NULL;
+    g_autoptr(LcSubagentJob) copy = NULL;
+
+    (void)user_data;
+
+    agent = lc_subagent_new(TRUE, f->state_dir, 0);
+
+    job_id = lc_subagent_dispatch_full(agent, "true", "label",
+                                       "matrix", "!r:x", "$t", "sk", &err);
+    g_assert_no_error(err);
+    wait_terminal(agent, job_id, 5000);
+
+    job = lc_subagent_get_job(agent, job_id, &err);
+    g_assert_no_error(err);
+
+    copy = lc_subagent_job_copy(job);
+    g_assert_nonnull(copy);
+    g_assert_true(copy != job);
+
+    /* Distinct allocations, equal contents. */
+    g_assert_true(lc_subagent_job_get_id(copy) !=
+                  lc_subagent_job_get_id(job));
+    g_assert_cmpstr(lc_subagent_job_get_id(copy), ==,
+                    lc_subagent_job_get_id(job));
+    g_assert_cmpstr(lc_subagent_job_get_label(copy), ==, "label");
+    g_assert_cmpstr(lc_subagent_job_get_origin_channel(copy), ==, "matrix");
+    g_assert_cmpint(lc_subagent_job_get_status(copy), ==,
+                    lc_subagent_job_get_status(job));
+
+    g_assert_null(lc_subagent_job_copy(NULL));
+}
+
+static void
+test_job_free_null(Fixture       *f,
+                   gconstpointer  user_data)
+{
+    (void)f;
+    (void)user_data;
+
+    lc_subagent_job_free(NULL);
+}
+
+/*
+ * The cap counts registry membership, so finished-but-unreaped jobs
+ * used to wedge dispatch permanently once the daemon started
+ * dispatching on its own.  Dispatch must now reclaim expired terminal
+ * jobs and proceed.
+ */
+static void
+test_dispatch_reclaims_at_cap(Fixture       *f,
+                              gconstpointer  user_data)
+{
+    g_autoptr(LcSubagent) agent = NULL;
+    g_autoptr(GError) err = NULL;
+    g_autofree gchar *a = NULL, *b = NULL, *c = NULL;
+
+    (void)user_data;
+
+    agent = lc_subagent_new(TRUE, f->state_dir, 2);
+    /* TTL 0 => every terminal job is immediately reclaimable. */
+    lc_subagent_set_job_ttl_seconds(agent, 0);
+
+    a = lc_subagent_dispatch(agent, "true", &err);
+    g_assert_no_error(err);
+    b = lc_subagent_dispatch(agent, "true", &err);
+    g_assert_no_error(err);
+
+    g_assert_cmpint(wait_terminal(agent, a, 5000), ==,
+                    LC_SUBAGENT_STATUS_DONE);
+    g_assert_cmpint(wait_terminal(agent, b, 5000), ==,
+                    LC_SUBAGENT_STATUS_DONE);
+
+    /* At the cap, but both jobs are terminal and expired. */
+    c = lc_subagent_dispatch(agent, "true", &err);
+    g_assert_no_error(err);
+    g_assert_nonnull(c);
+}
+
+/*
+ * Records written before 0.24.0 have only {id,pid,command,started_at}.
+ * They must still load, with the new fields reported as NULL.
+ */
+static void
+test_legacy_state_file_readable(Fixture       *f,
+                                gconstpointer  user_data)
+{
+    g_autoptr(LcSubagent) agent = NULL;
+    g_autoptr(GError) err = NULL;
+    g_autofree gchar *jobs_dir = NULL;
+    g_autofree gchar *state_path = NULL;
+    g_autofree gchar *out_path = NULL;
+    g_autofree gchar *done_path = NULL;
+    g_autofree gchar *json = NULL;
+    g_autoptr(LcSubagentJob) job = NULL;
+    const gchar *fake_id = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+
+    (void)user_data;
+
+    agent = lc_subagent_new(TRUE, f->state_dir, 0);
+
+    jobs_dir = g_build_filename(f->state_dir, "jobs", NULL);
+    g_assert_cmpint(g_mkdir_with_parents(jobs_dir, 0700), ==, 0);
+
+    state_path = g_strdup_printf("%s/%s.json", jobs_dir, fake_id);
+    out_path   = g_strdup_printf("%s/%s.out",  jobs_dir, fake_id);
+    done_path  = g_strdup_printf("%s/%s.done", jobs_dir, fake_id);
+
+    json = g_strdup_printf(
+        "{\"id\":\"%s\",\"pid\":1,\"command\":\"echo legacy\","
+        "\"started_at\":1700000000}", fake_id);
+
+    g_assert_true(g_file_set_contents(state_path, json, -1, &err));
+    g_assert_no_error(err);
+    g_assert_true(g_file_set_contents(out_path, "legacy\n", -1, &err));
+    g_assert_no_error(err);
+    g_assert_true(g_file_set_contents(done_path, "0\n", -1, &err));
+    g_assert_no_error(err);
+
+    job = lc_subagent_get_job(agent, fake_id, &err);
+    g_assert_no_error(err);
+    g_assert_nonnull(job);
+
+    g_assert_cmpstr(lc_subagent_job_get_command(job), ==, "echo legacy");
+    g_assert_cmpint(lc_subagent_job_get_started_at(job), ==, 1700000000);
+    g_assert_cmpint(lc_subagent_job_get_status(job), ==,
+                    LC_SUBAGENT_STATUS_DONE);
+    g_assert_null(lc_subagent_job_get_origin_channel(job));
+    g_assert_null(lc_subagent_job_get_label(job));
+}
+
+static void
+test_ttl_accessors(Fixture       *f,
+                   gconstpointer  user_data)
+{
+    g_autoptr(LcSubagent) agent = NULL;
+
+    (void)user_data;
+
+    agent = lc_subagent_new(TRUE, f->state_dir, 0);
+
+    g_assert_cmpuint((guint)lc_subagent_get_job_ttl_seconds(agent), ==, 0);
+
+    lc_subagent_set_job_ttl_seconds(agent, 900);
+    g_assert_cmpuint((guint)lc_subagent_get_job_ttl_seconds(agent), ==, 900);
+}
+
 static void
 test_opt_in_gate(Fixture       *f,
                  gconstpointer  user_data)
@@ -855,6 +1135,29 @@ main(int argc, char *argv[])
                fixture_setup, test_command_with_metachars, fixture_teardown);
     g_test_add("/subagent/reap-future-timestamp", Fixture, NULL,
                fixture_setup, test_reap_future_timestamp, fixture_teardown);
+
+    /* 0.24.0: routing metadata, job descriptors, completion watch. */
+    g_test_add("/subagent/dispatch-full-records-origin", Fixture, NULL,
+               fixture_setup, test_dispatch_full_records_origin,
+               fixture_teardown);
+    g_test_add("/subagent/get-job-without-metadata", Fixture, NULL,
+               fixture_setup, test_get_job_without_metadata,
+               fixture_teardown);
+    g_test_add("/subagent/list-jobs-returns-descriptors", Fixture, NULL,
+               fixture_setup, test_list_jobs_returns_descriptors,
+               fixture_teardown);
+    g_test_add("/subagent/job-copy-is-deep", Fixture, NULL,
+               fixture_setup, test_job_copy_is_deep, fixture_teardown);
+    g_test_add("/subagent/job-free-null", Fixture, NULL,
+               fixture_setup, test_job_free_null, fixture_teardown);
+    g_test_add("/subagent/dispatch-reclaims-at-cap", Fixture, NULL,
+               fixture_setup, test_dispatch_reclaims_at_cap,
+               fixture_teardown);
+    g_test_add("/subagent/legacy-state-file-readable", Fixture, NULL,
+               fixture_setup, test_legacy_state_file_readable,
+               fixture_teardown);
+    g_test_add("/subagent/ttl-accessors", Fixture, NULL,
+               fixture_setup, test_ttl_accessors, fixture_teardown);
 
     return g_test_run();
 }
