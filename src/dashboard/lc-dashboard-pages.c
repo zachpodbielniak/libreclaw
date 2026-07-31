@@ -397,6 +397,182 @@ page_skills(HtmxRequest *request, GHashTable *params, gpointer user_data)
 /* Costs                                                               */
 /* ------------------------------------------------------------------ */
 
+/* ------------------------------------------------------------------ */
+/* /inbox (Since 0.25.0)                                               */
+/* ------------------------------------------------------------------ */
+
+/* Colour by urgency, so a page full of items still reads at a glance. */
+static const gchar *
+inbox_state_pill(const gchar *state)
+{
+    if (g_strcmp0(state, LC_INBOX_STATE_NEW) == 0)       return "warn";
+    if (g_strcmp0(state, LC_INBOX_STATE_ACK) == 0)       return "ok";
+    if (g_strcmp0(state, LC_INBOX_STATE_DISMISSED) == 0) return "muted";
+    return "muted";   /* done */
+}
+
+static const gchar *
+inbox_priority_pill(const gchar *priority)
+{
+    if (g_strcmp0(priority, LC_INBOX_PRIORITY_URGENT) == 0) return "err";
+    if (g_strcmp0(priority, LC_INBOX_PRIORITY_HIGH) == 0)   return "warn";
+    if (g_strcmp0(priority, LC_INBOX_PRIORITY_LOW) == 0)    return "muted";
+    return "muted";   /* normal */
+}
+
+static void
+inbox_append_table(GString *body, GPtrArray *items)
+{
+    static const gchar * const hdr[] = {
+        "#", "When", "Kind", "Pri", "State", "Title", "From", NULL
+    };
+    g_autofree gchar *open = lc_dash_table_open(hdr);
+    guint             i;
+
+    g_string_append(body, open);
+
+    for (i = 0; i < items->len; i++) {
+        const LcDbInboxItem *it = g_ptr_array_index(items, i);
+        g_autofree gchar    *when  = fmt_time(it->created_at);
+        g_autofree gchar    *title = lc_dash_escape(it->title);
+        g_autofree gchar    *kind  = lc_dash_escape(it->kind);
+        g_autofree gchar    *state = lc_dash_escape(it->state);
+        g_autofree gchar    *prio  = lc_dash_escape(it->priority);
+        g_autofree gchar    *from  = NULL;
+
+        /* Prefer the session over the agent label: it is what an
+         * operator needs to go and look at the conversation. */
+        from = lc_dash_escape(
+            (it->session_key != NULL && it->session_key[0] != '\0')
+                ? it->session_key
+                : (it->agent != NULL ? it->agent : ""));
+
+        g_string_append_printf(body,
+            "<tr><td class=\"right muted\">%" G_GINT64_FORMAT "</td>"
+            "<td class=\"muted\">%s</td>"
+            "<td><span class=\"pill muted\">%s</span></td>"
+            "<td><span class=\"pill %s\">%s</span></td>"
+            "<td><span class=\"pill %s\">%s</span></td>"
+            "<td>%s</td>"
+            "<td class=\"muted\"><code>%s</code></td></tr>",
+            it->id, when, kind,
+            inbox_priority_pill(it->priority), prio,
+            inbox_state_pill(it->state), state,
+            title, from);
+    }
+
+    g_string_append(body, "</tbody></table></div>");
+}
+
+static HtmxResponse *
+page_inbox(HtmxRequest *request, GHashTable *params, gpointer user_data)
+{
+    LcDashPages      *self = user_data;
+    GString          *body;
+    g_autofree gchar *page = NULL;
+
+    (void)request;
+    (void)params;
+
+    body = g_string_new(NULL);
+
+    if (self->database == NULL || !lc_database_is_open(self->database)) {
+        g_autofree gchar *empty = lc_dash_empty_state(
+            "No database configured, so the inbox has nowhere to live.");
+        g_string_append(body,
+            "<div class=\"panel\"><div class=\"panel-head\">Inbox</div>");
+        g_string_append(body, empty);
+        g_string_append(body, "</div>");
+    } else {
+        g_autoptr(GPtrArray) open_items = NULL;
+        g_autoptr(GPtrArray) recent     = NULL;
+
+        /*
+         * Two panels rather than one list: an operator opens this page to
+         * find what still needs them, and a single mixed list buries that
+         * under everything already handled.
+         */
+        open_items = lc_database_query_inbox_items(self->database,
+                                                   LC_INBOX_STATE_NEW,
+                                                   NULL, NULL, 0, 100, NULL);
+
+        g_string_append(body,
+            "<div class=\"panel\"><div class=\"panel-head\">"
+            "Needs attention</div>");
+        if (open_items == NULL || open_items->len == 0) {
+            g_autofree gchar *empty =
+                lc_dash_empty_state("Nothing new. Inbox zero.");
+            g_string_append(body, empty);
+        } else {
+            inbox_append_table(body, open_items);
+        }
+        g_string_append(body, "</div>");
+
+        recent = lc_database_query_inbox_items(self->database, NULL, NULL,
+                                               NULL, 0, 100, NULL);
+
+        g_string_append(body,
+            "<div class=\"panel\"><div class=\"panel-head\">"
+            "All items</div>");
+        if (recent == NULL || recent->len == 0) {
+            g_autofree gchar *empty = lc_dash_empty_state(
+                "No items yet. Agents file these with the inbox_create "
+                "MCP tool or POST /api/v1/inbox.");
+            g_string_append(body, empty);
+        } else {
+            inbox_append_table(body, recent);
+        }
+        g_string_append(body, "</div>");
+
+        /* Questions with answers recorded: the async ask-a-human loop,
+         * shown so it is obvious it happened. */
+        {
+            g_autoptr(GPtrArray) questions = NULL;
+
+            questions = lc_database_query_inbox_items(
+                self->database, NULL, LC_INBOX_KIND_QUESTION, NULL, 0, 50,
+                NULL);
+
+            if (questions != NULL && questions->len > 0) {
+                guint i;
+                gboolean any = FALSE;
+
+                g_string_append(body,
+                    "<div class=\"panel\"><div class=\"panel-head\">"
+                    "Answered questions</div>");
+
+                for (i = 0; i < questions->len; i++) {
+                    const LcDbInboxItem *it = g_ptr_array_index(questions, i);
+                    g_autofree gchar *q = NULL;
+                    g_autofree gchar *a = NULL;
+
+                    if (it->answer == NULL || it->answer[0] == '\0')
+                        continue;
+
+                    any = TRUE;
+                    q = lc_dash_escape(it->title);
+                    a = lc_dash_escape(it->answer);
+                    g_string_append_printf(body,
+                        "<div class=\"row\"><div><strong>%s</strong></div>"
+                        "<div class=\"muted\">%s</div></div>", q, a);
+                }
+
+                if (!any) {
+                    g_autofree gchar *empty = lc_dash_empty_state(
+                        "No questions answered yet.");
+                    g_string_append(body, empty);
+                }
+                g_string_append(body, "</div>");
+            }
+        }
+    }
+
+    page = lc_dash_page("inbox", "Inbox", body->str, self->api_port);
+    g_string_free(body, TRUE);
+
+    return html_response(g_steal_pointer(&page));
+}
+
 static HtmxResponse *
 page_costs(HtmxRequest *request, GHashTable *params, gpointer user_data)
 {
@@ -829,6 +1005,7 @@ lc_dash_pages_new(gpointer database,
     htmx_router_get(self->router, "/",          page_overview, self);
     htmx_router_get(self->router, "/sessions",  page_sessions, self);
     htmx_router_get(self->router, "/skills",    page_skills,   self);
+    htmx_router_get(self->router, "/inbox",     page_inbox,    self);
     htmx_router_get(self->router, "/costs",     page_costs,    self);
     htmx_router_get(self->router, "/subagent",  page_subagent, self);
     htmx_router_get(self->router, "/cron",      page_cron,     self);

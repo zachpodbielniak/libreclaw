@@ -185,6 +185,42 @@ JsonNode *lc_client_dispatch_subagent  (LcClient    *self,
 JsonNode *lc_client_reap_subagent_jobs (LcClient *self, GError **error);
 
 /* ===================================================================== */
+/* Sync methods — Costs / Skills / Bridge (Since 0.25.0)                  */
+/* ===================================================================== */
+
+/*
+ * costs — aggregated token spend.
+ * @group_by: "model" | "provider" | "room" | "day", or %NULL for the
+ *   server default ("model").
+ * @since: Unix seconds; 0 for all time.
+ */
+JsonNode *lc_client_get_costs        (LcClient    *self,
+                                      const gchar *group_by,
+                                      gint64       since,
+                                      GError     **error);
+
+/* read — loaded skills with triggers, payload kind and run counts */
+JsonNode *lc_client_list_skills      (LcClient *self, GError **error);
+
+/* read — recent activations of one skill, newest first */
+JsonNode *lc_client_get_skill_runs   (LcClient    *self,
+                                      const gchar *skill_name,
+                                      GError     **error);
+
+/* bridge.read — tools exposed by every connected bridge */
+JsonNode *lc_client_list_bridge_tools (LcClient *self, GError **error);
+
+/*
+ * bridge.invoke — call a bridge tool.
+ * @name is the qualified "&lt;bridge&gt;__&lt;endpoint&gt;__&lt;tool&gt;" form returned
+ * by lc_client_list_bridge_tools().
+ */
+JsonNode *lc_client_call_bridge_tool (LcClient    *self,
+                                      const gchar *name,
+                                      JsonNode    *arguments,
+                                      GError     **error);
+
+/* ===================================================================== */
 /* Sync methods — Admin scope                                             */
 /* ===================================================================== */
 
@@ -441,6 +477,198 @@ void      lc_client_reload_async          (LcClient            *self,
 gboolean  lc_client_reload_finish         (LcClient            *self,
                                            GAsyncResult        *result,
                                            GError             **error);
+
+/* ------------------------------------------------------------------ */
+/* whoami / audit / skills.run / inbox (Since 0.25.0)                   */
+/* ------------------------------------------------------------------ */
+
+/**
+ * lc_client_whoami:
+ * @self: an #LcClient
+ * @error: (nullable): return location for a #GError
+ *
+ * Reports what the configured key is: its name, scopes, a per-scope
+ * `can` map, and any session binding.  Needs no scope of its own.
+ *
+ * Returns: (transfer full) (nullable): the JSON response
+ *
+ * Since: 0.25.0
+ */
+JsonNode *
+lc_client_whoami (LcClient *self, GError **error);
+
+/**
+ * lc_client_query_audit:
+ * @self: an #LcClient
+ * @action: (nullable): filter by action
+ * @channel: (nullable): filter by channel
+ * @sender: (nullable): filter by sender
+ * @since: unix seconds lower bound, or 0
+ * @limit: maximum rows, or 0 for the server default
+ * @error: (nullable): return location for a #GError
+ *
+ * Returns: (transfer full) (nullable): a JSON array of audit entries
+ *
+ * Since: 0.25.0
+ */
+JsonNode *
+lc_client_query_audit (LcClient    *self,
+                        const gchar *action,
+                        const gchar *channel,
+                        const gchar *sender,
+                        gint64       since,
+                        gint         limit,
+                        GError     **error);
+
+/**
+ * lc_client_run_skill:
+ * @self: an #LcClient
+ * @name: the skill name
+ * @channel: (nullable): routing channel for a shell skill's result
+ * @room: (nullable): routing room for a shell skill's result
+ * @error: (nullable): return location for a #GError
+ *
+ * Runs a skill.  A shell-payload skill is dispatched as a subagent job
+ * and the response carries its `job_id`; an AI-prompt skill resolves to
+ * its `prompt` for the caller to run.  Requires the `skills.run` scope.
+ *
+ * Returns: (transfer full) (nullable): the JSON response
+ *
+ * Since: 0.25.0
+ */
+JsonNode *
+lc_client_run_skill (LcClient    *self,
+                      const gchar *name,
+                      const gchar *channel,
+                      const gchar *room,
+                      GError     **error);
+
+/**
+ * lc_client_list_inbox:
+ * @self: an #LcClient
+ * @state: (nullable): filter by state
+ * @kind: (nullable): filter by kind
+ * @session_key: (nullable): filter to one session
+ * @since: unix seconds lower bound, or 0
+ * @limit: maximum rows, or 0 for the server default
+ * @error: (nullable): return location for a #GError
+ *
+ * Returns: (transfer full) (nullable): a JSON array of inbox items
+ *
+ * Since: 0.25.0
+ */
+JsonNode *
+lc_client_list_inbox (LcClient    *self,
+                       const gchar *state,
+                       const gchar *kind,
+                       const gchar *session_key,
+                       gint64       since,
+                       gint         limit,
+                       GError     **error);
+
+/**
+ * lc_client_get_inbox_item:
+ * @self: an #LcClient
+ * @id: the item id
+ * @error: (nullable): return location for a #GError
+ *
+ * Returns: (transfer full) (nullable): the item as JSON
+ *
+ * Since: 0.25.0
+ */
+JsonNode *
+lc_client_get_inbox_item (LcClient *self, gint64 id, GError **error);
+
+/**
+ * lc_client_create_inbox_item:
+ * @self: an #LcClient
+ * @kind: (nullable): one of note, issue, question, artifact,
+ *   decision-needed; defaults to note
+ * @title: one-line summary; required
+ * @body_text: (nullable): the detail
+ * @priority: (nullable): low, normal, high or urgent; defaults to normal
+ * @due_at: unix seconds, or 0 for none
+ * @links: (nullable): related references
+ * @error: (nullable): return location for a #GError
+ *
+ * Returns: (transfer full) (nullable): JSON carrying the new item's `id`
+ *
+ * Since: 0.25.0
+ */
+JsonNode *
+lc_client_create_inbox_item (LcClient    *self,
+                              const gchar *kind,
+                              const gchar *title,
+                              const gchar *body_text,
+                              const gchar *priority,
+                              gint64       due_at,
+                              const gchar *links,
+                              GError     **error);
+
+/**
+ * lc_client_update_inbox_item:
+ * @self: an #LcClient
+ * @id: the item id
+ * @state: (nullable): new state, or %NULL to leave unchanged
+ * @answer: (nullable): answer text, or %NULL to leave unchanged
+ * @error: (nullable): return location for a #GError
+ *
+ * At least one of @state or @answer must be given.
+ *
+ * Returns: %TRUE on success
+ *
+ * Since: 0.25.0
+ */
+gboolean
+lc_client_update_inbox_item (LcClient    *self,
+                              gint64       id,
+                              const gchar *state,
+                              const gchar *answer,
+                              GError     **error);
+
+/* ------------------------------------------------------------------ */
+/* Subagent: async variants (Since 0.25.0)                             */
+/* ------------------------------------------------------------------ */
+
+void      lc_client_list_subagent_jobs_async  (LcClient            *self,
+                                               GCancellable        *cancellable,
+                                               GAsyncReadyCallback  callback,
+                                               gpointer             user_data);
+JsonNode *lc_client_list_subagent_jobs_finish (LcClient     *self,
+                                               GAsyncResult *result,
+                                               GError      **error);
+
+void      lc_client_get_subagent_job_async    (LcClient            *self,
+                                               const gchar         *job_id,
+                                               GCancellable        *cancellable,
+                                               GAsyncReadyCallback  callback,
+                                               gpointer             user_data);
+JsonNode *lc_client_get_subagent_job_finish   (LcClient     *self,
+                                               GAsyncResult *result,
+                                               GError      **error);
+
+/* See the sync variant: @command runs via `bash -c`, unquoted. */
+void      lc_client_dispatch_subagent_async   (LcClient            *self,
+                                               const gchar         *command,
+                                               const gchar         *label,
+                                               const gchar         *channel,
+                                               const gchar         *room,
+                                               const gchar         *thread,
+                                               const gchar         *session_key,
+                                               GCancellable        *cancellable,
+                                               GAsyncReadyCallback  callback,
+                                               gpointer             user_data);
+JsonNode *lc_client_dispatch_subagent_finish  (LcClient     *self,
+                                               GAsyncResult *result,
+                                               GError      **error);
+
+void      lc_client_reap_subagent_jobs_async  (LcClient            *self,
+                                               GCancellable        *cancellable,
+                                               GAsyncReadyCallback  callback,
+                                               gpointer             user_data);
+JsonNode *lc_client_reap_subagent_jobs_finish (LcClient     *self,
+                                               GAsyncResult *result,
+                                               GError      **error);
 
 G_END_DECLS
 

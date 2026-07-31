@@ -77,7 +77,12 @@ Each API key has a list of scopes that control access. The wildcard =*= grants a
 | =subagent.read=   | GET subagent job list and individual jobs                                  |
 | =subagent.dispatch= | POST a new subagent job, POST reap --- *arbitrary command execution*      |
 | =costs=           | GET aggregated token/cost usage                                            |
+| =inbox.read=      | GET =/api/v1/inbox= and =/api/v1/inbox/{id}= --- =read= also accepted      |
+| =inbox.write=     | POST =/api/v1/inbox=, PATCH =/api/v1/inbox/{id}=                           |
+| =skills.run=      | POST =/api/v1/skills/{name}/run= --- may execute a shell payload          |
 | =*=               | All of the above                                                           |
+
+These scopes are the *last* gate, and the one that actually holds. If you are handing a key to =libreclaw-mcp-server= (0.25.0+), its =--allow= / =--dont-allow= policy decides what tools an MCP client is *offered*; this table decides what the daemon will *do*. Set both, and size the key to the narrowest scope set the agent genuinely needs --- see [[file:mcp-server.org][libreclaw-mcp-server]].
 
 ** Rate Limiting
 Keys can have an optional =rate_limit= in the format =<count>/<window>=:
@@ -661,3 +666,92 @@ libreclaw_client send -m "Hello from the CLI"
 libreclaw_client inject -m "What time is it?" --reply-alias dm
 libreclaw_client status
 #+end_src
+
+* Identity (Since 0.25.0)
+** GET =/api/v1/whoami=
+Reports what the calling key is. *No scope required* --- a key is always allowed to ask what it is, because withholding that only makes clients probe the surface by triggering failures.
+
+#+begin_src json
+{
+  "name": "clawdbot-session",
+  "scopes": ["read", "inbox.read", "inbox.write", "subagent.read"],
+  "can": { "read": true, "admin": false, "subagent.dispatch": false, "...": false },
+  "session_key": "matrix:!room:server.com:@zach",
+  "server_version": "66fc5b2ac65d"
+}
+#+end_src
+
+=can= is a per-scope boolean map, so a client does not have to reimplement the wildcard rule to know what it may call. =session_key= is empty for an ordinary operator key and set for a session-bound one (see [[file:mcp-server.org][libreclaw-mcp-server]]).
+
+* Audit (Since 0.25.0)
+** GET =/api/v1/audit=
+Query the audit log. Requires =read= or =admin=.
+
+| Parameter  | Meaning                                     |
+|------------+---------------------------------------------|
+| =action=   | filter by action name                       |
+| =channel=  | filter by channel                           |
+| =sender=   | filter by sender                            |
+| =since=    | unix seconds lower bound                    |
+| =limit=    | maximum rows, default 200, *clamped to 1000* |
+
+The clamp is not advisory: the audit log is unbounded, and an unclamped =limit= turns one request into a heap spike. A negative or non-numeric =limit= falls back to the default rather than reaching the database.
+
+* Skills (Since 0.25.0)
+** POST =/api/v1/skills/{name}/run=
+Runs a skill. Requires =skills.run=, which had been documented since 0.24.0 but was never checked because nothing could run a skill over REST.
+
+Behaviour depends on the skill's payload kind:
+
+- *AI-prompt skill* --- returns the resolved =prompt= for the caller to run, and records the activation in skill history. The caller is the thing holding a model; there is nothing for the server to execute.
+- *Shell skill* --- dispatched through the subagent (same job machinery, same audit trail, same reap semantics) and returns a =job_id=. Additionally gated on =skills.execution.enabled=, which defaults *off* because anything dropped into the watched skills directory is loaded automatically. A shell skill is arbitrary command execution on the daemon host; treat =skills.run= accordingly.
+
+#+begin_src json
+{ "skill": "deploy", "payload_kind": "shell", "job_id": "sa-3f2a", "status": "dispatched" }
+#+end_src
+
+Optional body fields =channel=, =room=, =thread= and =session_key= route a shell skill's result back to where it was asked for.
+
+Responses: =404= no such skill, =409= the skill declares no executable payload, =403= shell execution disabled, =503= no skill manager attached.
+
+* Inbox (Since 0.25.0)
+Durable work items. The inbox exists because a chat room is a bad place to leave anything that has to outlive the conversation: an agent files a question here and keeps working, and reads the answer on some later turn. That is what makes asking a human *non-blocking* rather than a stall.
+
+Vocabularies are enforced in one place rather than as database constraints, so sqlite and Postgres cannot disagree about what is accepted:
+
+- =kind= --- =note=, =issue=, =question=, =artifact=, =decision-needed=
+- =state= --- =new=, =ack=, =done=, =dismissed=
+- =priority= --- =low=, =normal=, =high=, =urgent=
+
+An unrecognised value is a =400= listing the accepted ones, never a silent empty result --- a caller that typo'd =state=done= into =state=don= would otherwise conclude there is nothing to do.
+
+** GET =/api/v1/inbox=
+Requires =inbox.read= (or =read=). Parameters: =state=, =kind=, =session_key=, =since=, =limit= (default 200, clamped to 1000). Newest first, with the row id as a tiebreaker so a burst of same-second filings paginates stably.
+
+** POST =/api/v1/inbox=
+Requires =inbox.write=. =title= is required; everything else is optional.
+
+#+begin_src json
+{
+  "title": "Migration needs a decision",
+  "kind": "decision-needed",
+  "body": "Two schemas are viable; picking one is a product call.",
+  "priority": "high",
+  "due_at": 1800000000,
+  "links": "MR !42"
+}
+#+end_src
+
+Responds =201= with the new =id=. New items are always =state: new= --- state is not a caller-supplied field, so nothing can file something pre-resolved. If no =agent= is given, the calling key's name is recorded, so an item always has attribution.
+
+** GET =/api/v1/inbox/{id}= · PATCH =/api/v1/inbox/{id}=
+=PATCH= takes =state= and/or =answer= (at least one; sending neither is a =400=, because a no-op that answered =200= would read as a successful write). Recording an answer stamps =answered_at= but does *not* advance =state= --- answering is not resolving.
+
+** Session-bound keys
+A key minted for a session (see [[file:mcp-server.org][libreclaw-mcp-server]]) is confined to its own items:
+
+- filing stamps its own =session_key= and ignores any it names in the body
+- listing ignores a =session_key= parameter naming a different session
+- reading or patching another session's item returns *=404=, not =403=* --- answering =403= would confirm the id exists, which is itself the leak being prevented
+
+An ordinary operator key sees everything.

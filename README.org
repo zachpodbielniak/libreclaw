@@ -7,6 +7,7 @@ AGPL-3.0 AI agent gateway written in C with GLib/GObject. Connects AI agent sess
 - [[file:docs/configuration.org][Configuration Reference]] -- every config option with types, defaults, and examples
 - [[file:docs/channels.org][Channel Setup]] -- Matrix and local CLI channel configuration
 - [[file:docs/bridge.org][Bridge Subsystem]] -- agent-bridge channel (0.21.0+) for remote tool hosts (cmacs editor, etc.) to dial in and expose MCP tools. Includes the =libreclaw-bridge-mcp= stdio shim that lets a server-side Claude Code drive bridge tools via REST
+- [[file:docs/mcp-server.org][libreclaw-mcp-server]] -- scoped stdio MCP server (0.25.0+) exposing libreclaw's own REST surface as tools to any MCP client, with =--allow= / =--dont-allow= scope filtering so an agent gets exactly the tools you intend
 - [[file:docs/api.org][REST API]] -- HTTP API for programmatic access
 - [[file:docs/client.org][Client Library and CLI]] -- standalone C library and CLI binary (=libreclaw_client=) for convenient API access
 - [[file:docs/plugins.org][Plugin Development]] -- write command handlers, message filters, and channel backends
@@ -61,6 +62,10 @@ EOF
 ./build/release/libreclaw_client send -m "Hello!"
 ./build/release/libreclaw_client inject -m "What time is it?" --reply-alias dm
 libreclaw_client mcp  # Start MCP stdio server for AI assistants
+
+# Expose libreclaw itself to an MCP client, read-only by default
+./build/release/libreclaw-mcp-server --list-tools
+./build/release/libreclaw-mcp-server --dont-allow subagent,admin
 #+end_src
 
 ** Subcommands
@@ -254,7 +259,9 @@ libreclaw/
 │   └── plugin/                      # LcPlugin, LcPluginManager
 ├── clients/
 │   ├── cli/                         # Main daemon CLI entry point, hatch, audit
-│   └── client/                      # Client library (liblc-client-1.0) and libreclaw_client binary
+│   ├── client/                      # Client library (liblc-client-1.0) and libreclaw_client binary
+│   ├── bridge-mcp/                  # libreclaw-bridge-mcp stdio shim (bridge-hosted tools)
+│   └── mcp-server/                  # libreclaw-mcp-server stdio MCP server (libreclaw's own API)
 ├── plugins/example/                 # Example !ping plugin
 ├── tests/                           # GTest unit tests (24 suites)
 ├── deps/                            # ai-glib, yaml-glib (submodules)

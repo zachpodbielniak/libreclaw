@@ -366,6 +366,18 @@ lc_client_get_status_async(client, NULL, on_status_ready, NULL);
 - =lc_client_list_cron_jobs()= / =lc_client_list_cron_jobs_async()=
 - =lc_client_list_aliases()= / =lc_client_list_aliases_async()=
 - =lc_client_get_alias()= / =lc_client_get_alias_async()=
+- =lc_client_list_subagent_jobs()= --- background job list
+- =lc_client_get_subagent_job()= --- one job by id, with captured output
+
+/Since 0.25.0:/
+
+- =lc_client_get_costs()= --- aggregated token spend; optional =group_by= and =since=
+- =lc_client_list_skills()= --- loaded skills with triggers and run counts
+- =lc_client_get_skill_runs()= --- activation history for one skill
+- =lc_client_list_bridge_tools()= --- tools exposed by connected bridges
+- =lc_client_whoami()= --- what the configured key is; needs no scope
+- =lc_client_query_audit()= --- audit entries with filters
+- =lc_client_list_inbox()= / =lc_client_get_inbox_item()= --- durable work items
 
 *Write (return gboolean)*
 
@@ -377,6 +389,24 @@ lc_client_get_status_async(client, NULL, on_status_ready, NULL);
 - =lc_client_run_cron_job()= / =lc_client_run_cron_job_async()=
 - =lc_client_set_typing()= / =lc_client_set_typing_async()=
 - =lc_client_reload()= / =lc_client_reload_async()=
+- =lc_client_dispatch_subagent()= --- run a command as a background job
+- =lc_client_reap_subagent_jobs()= --- reclaim finished jobs
+
+/Since 0.25.0:/
+
+- =lc_client_call_bridge_tool()= --- invoke a bridge-hosted tool by qualified name (returns JsonNode)
+- =lc_client_create_inbox_item()= --- file an item (returns JsonNode with the new =id=)
+- =lc_client_update_inbox_item()= --- set state and/or record an answer
+- =lc_client_run_skill()= --- run a skill (returns JsonNode: =job_id= or =prompt=)
+
+*Async (Since 0.25.0)*
+
+The four subagent calls gained async variants. They were sync-only, which meant an embedder on a GMainLoop blocked its own loop for an HTTP round trip just to poll a job list.
+
+- =lc_client_list_subagent_jobs_async()= / =_finish()=
+- =lc_client_get_subagent_job_async()= / =_finish()=
+- =lc_client_dispatch_subagent_async()= / =_finish()=
+- =lc_client_reap_subagent_jobs_async()= / =_finish()=
 
 *Fire-and-Forget*
 

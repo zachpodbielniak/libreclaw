@@ -110,6 +110,7 @@ static const NavItem NAV[] = {
     { "overview", "/",          "Overview" },
     { "sessions", "/sessions",  "Sessions" },
     { "skills",   "/skills",    "Skills"   },
+    { "inbox",    "/inbox",     "Inbox"    },
     { "costs",    "/costs",     "Costs"    },
     { "subagent", "/subagent",  "Subagent" },
     { "cron",     "/cron",      "Cron"     },

@@ -230,6 +230,9 @@ lc_config_dispose(GObject *object)
     g_clear_pointer(&self->guardian_config, lc_guardian_config_free);
     g_clear_pointer(&self->audio_config, lc_audio_config_free);
     g_clear_pointer(&self->channel_audio_configs, g_hash_table_unref);
+    /* Cleared on reload but was missing here, so every config that
+     * parsed an attachments block leaked one of these. */
+    g_clear_pointer(&self->attachments_config, lc_attachments_config_free);
     g_clear_pointer(&self->startup_notify, g_ptr_array_unref);
     g_clear_pointer(&self->api_bind_address, g_free);
     g_clear_pointer(&self->api_credentials_file, g_free);
@@ -5280,4 +5283,116 @@ lc_config_get_otel_service_name(LcConfig *self)
 
     val = yaml_mapping_get_string_member(otel, "service_name");
     return (val != NULL) ? val : "libreclaw";
+}
+
+/* ========================================================================= */
+/* MCP session provisioning (Since 0.25.0)                                   */
+/* ========================================================================= */
+
+/*
+ * All of these read `mcp.session_provisioning.*`.  Kept together and
+ * kept simple: the whole feature is off unless `enabled` is explicitly
+ * true, because it hands every spawned session a live credential for the
+ * running daemon.  That is not something to switch on by accident.
+ */
+static YamlMapping *
+mcp_provisioning_map(LcConfig *self)
+{
+    YamlMapping *mcp;
+
+    if (self->root == NULL)
+        return NULL;
+
+    mcp = yaml_mapping_get_mapping_member(self->root, "mcp");
+    if (mcp == NULL)
+        return NULL;
+
+    return yaml_mapping_get_mapping_member(mcp, "session_provisioning");
+}
+
+gboolean
+lc_config_get_mcp_provisioning_enabled(LcConfig *self)
+{
+    YamlMapping *map;
+    const gchar *val;
+
+    g_return_val_if_fail(LC_IS_CONFIG(self), FALSE);
+
+    map = mcp_provisioning_map(self);
+    if (map == NULL)
+        return FALSE;
+
+    val = yaml_mapping_get_string_member(map, "enabled");
+    if (val == NULL)
+        return FALSE;
+
+    return g_ascii_strcasecmp(val, "true") == 0 ||
+           g_ascii_strcasecmp(val, "yes")  == 0 ||
+           g_str_equal(val, "1");
+}
+
+gchar *
+lc_config_get_mcp_provisioning_command(LcConfig *self)
+{
+    YamlMapping *map;
+    const gchar *val;
+
+    g_return_val_if_fail(LC_IS_CONFIG(self), NULL);
+
+    map = mcp_provisioning_map(self);
+    if (map == NULL)
+        return NULL;
+
+    val = yaml_mapping_get_string_member(map, "command");
+    return val != NULL ? g_strdup(val) : NULL;
+}
+
+gchar *
+lc_config_get_mcp_provisioning_api_url(LcConfig *self)
+{
+    YamlMapping *map;
+    const gchar *val;
+
+    g_return_val_if_fail(LC_IS_CONFIG(self), NULL);
+
+    map = mcp_provisioning_map(self);
+    if (map == NULL)
+        return NULL;
+
+    val = yaml_mapping_get_string_member(map, "api_url");
+    return val != NULL ? g_strdup(val) : NULL;
+}
+
+gchar *
+lc_config_get_mcp_provisioning_allow(LcConfig *self)
+{
+    YamlMapping *map;
+    const gchar *val;
+
+    g_return_val_if_fail(LC_IS_CONFIG(self), NULL);
+
+    map = mcp_provisioning_map(self);
+    if (map == NULL)
+        return NULL;
+
+    val = yaml_mapping_get_string_member(map, "allow");
+    return val != NULL ? g_strdup(val) : NULL;
+}
+
+gint64
+lc_config_get_mcp_provisioning_ttl(LcConfig *self)
+{
+    YamlMapping *map;
+    gint64       val;
+
+    g_return_val_if_fail(LC_IS_CONFIG(self), 0);
+
+    map = mcp_provisioning_map(self);
+    if (map == NULL)
+        return 0;
+
+    val = yaml_mapping_get_int_member(map, "ttl_seconds");
+    /* Absent reads as 0, which means "no expiry" -- the same thing the
+     * caller wants when the key is missing. */
+    return val > 0 ? val : 0;
 }

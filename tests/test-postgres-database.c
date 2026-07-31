@@ -65,6 +65,7 @@ create_test_db(void)
     lc_database_exec(LC_DATABASE(pg), "DELETE FROM metadata", NULL);
     lc_database_exec(LC_DATABASE(pg), "DELETE FROM skill_runs", NULL);
     lc_database_exec(LC_DATABASE(pg), "DELETE FROM token_usage", NULL);
+    lc_database_exec(LC_DATABASE(pg), "DELETE FROM inbox_items", NULL);
 
     return LC_DATABASE(pg);
 }
@@ -558,6 +559,253 @@ test_pg_exec_bad_sql(void)
 }
 
 /* ================================================================= */
+/* Tests: inbox (Since 0.25.0)                                        */
+/* ================================================================= */
+
+/*
+ * These mirror the sqlite cases in test-inbox.c on purpose.  The two
+ * backends are separate hand-written implementations of the same vtable,
+ * so anything asserted on only one of them is a place they are free to
+ * drift -- and the drift would only show up on whichever backend the
+ * operator happens to run.
+ */
+
+static void
+test_pg_inbox_add_and_get(void)
+{
+    LcDatabase *db = create_test_db();
+    GError     *error = NULL;
+    g_autoptr(LcDbInboxItem) got = NULL;
+    gint64 id;
+
+    if (db == NULL) return;
+
+    id = lc_database_add_inbox_item(db, "matrix:!r:s:@u", "clawdbot",
+                                     LC_INBOX_KIND_QUESTION,
+                                     "Should I deploy?",
+                                     "migration untested",
+                                     LC_INBOX_PRIORITY_HIGH,
+                                     1800000000, "MR !42", 1700000000,
+                                     &error);
+    g_assert_no_error(error);
+    /* RETURNING id, not a follow-up lastval() that could race. */
+    g_assert_cmpint(id, >, 0);
+
+    got = lc_database_get_inbox_item(db, id, &error);
+    g_assert_no_error(error);
+    g_assert_nonnull(got);
+
+    g_assert_cmpstr(got->session_key, ==, "matrix:!r:s:@u");
+    g_assert_cmpstr(got->agent, ==, "clawdbot");
+    g_assert_cmpstr(got->kind, ==, LC_INBOX_KIND_QUESTION);
+    g_assert_cmpstr(got->title, ==, "Should I deploy?");
+    g_assert_cmpstr(got->body, ==, "migration untested");
+    g_assert_cmpstr(got->state, ==, LC_INBOX_STATE_NEW);
+    g_assert_cmpstr(got->priority, ==, LC_INBOX_PRIORITY_HIGH);
+    g_assert_cmpint(got->due_at, ==, 1800000000);
+    g_assert_cmpint(got->created_at, ==, 1700000000);
+    g_assert_cmpint(got->updated_at, ==, 1700000000);
+    g_assert_cmpint(got->answered_at, ==, 0);
+    g_assert_null(got->answer);
+
+    lc_database_close(db);
+    g_object_unref(db);
+}
+
+static void
+test_pg_inbox_defaults_and_nulls(void)
+{
+    LcDatabase *db = create_test_db();
+    GError     *error = NULL;
+    g_autoptr(LcDbInboxItem) got = NULL;
+    gint64 id;
+
+    if (db == NULL) return;
+
+    id = lc_database_add_inbox_item(db, NULL, NULL, NULL, "bare", NULL,
+                                     NULL, 0, NULL, 0, &error);
+    g_assert_no_error(error);
+
+    got = lc_database_get_inbox_item(db, id, &error);
+    g_assert_nonnull(got);
+
+    g_assert_cmpstr(got->kind, ==, LC_INBOX_KIND_NOTE);
+    g_assert_cmpstr(got->priority, ==, LC_INBOX_PRIORITY_NORMAL);
+    /* Optional text stays SQL NULL rather than being flattened to "",
+     * matching sqlite. */
+    g_assert_null(got->session_key);
+    g_assert_null(got->body);
+    g_assert_null(got->links);
+    g_assert_cmpint(got->created_at, >, 0);
+
+    lc_database_close(db);
+    g_object_unref(db);
+}
+
+static void
+test_pg_inbox_get_missing(void)
+{
+    LcDatabase *db = create_test_db();
+    GError     *error = NULL;
+    LcDbInboxItem *got;
+
+    if (db == NULL) return;
+
+    got = lc_database_get_inbox_item(db, 987654, &error);
+    /* NULL with no error, same contract as sqlite. */
+    g_assert_null(got);
+    g_assert_no_error(error);
+
+    lc_database_close(db);
+    g_object_unref(db);
+}
+
+static void
+test_pg_inbox_update(void)
+{
+    LcDatabase *db = create_test_db();
+    GError     *error = NULL;
+    g_autoptr(LcDbInboxItem) got = NULL;
+    gint64 id;
+
+    if (db == NULL) return;
+
+    id = lc_database_add_inbox_item(db, NULL, NULL,
+                                     LC_INBOX_KIND_QUESTION, "q", NULL,
+                                     NULL, 0, NULL, 1600000000, &error);
+    g_assert_no_error(error);
+
+    g_assert_true(lc_database_update_inbox_item(db, id,
+                                                 LC_INBOX_STATE_DONE,
+                                                 "yes", 0, &error));
+    g_assert_no_error(error);
+
+    got = lc_database_get_inbox_item(db, id, &error);
+    g_assert_nonnull(got);
+    g_assert_cmpstr(got->state, ==, LC_INBOX_STATE_DONE);
+    g_assert_cmpstr(got->answer, ==, "yes");
+    g_assert_cmpint(got->answered_at, >, 0);
+    g_assert_cmpint(got->updated_at, >, got->created_at);
+
+    lc_database_close(db);
+    g_object_unref(db);
+}
+
+static void
+test_pg_inbox_update_missing_and_empty(void)
+{
+    LcDatabase *db = create_test_db();
+    GError     *error = NULL;
+    gint64 id;
+
+    if (db == NULL) return;
+
+    /* PQcmdTuples is how Postgres reports "changed nothing"; a missing
+     * id must be an error on both backends or the REST layer answers
+     * 200 for an id that does not exist. */
+    g_assert_false(lc_database_update_inbox_item(db, 987654,
+                                                  LC_INBOX_STATE_DONE,
+                                                  NULL, 0, &error));
+    g_assert_error(error, LC_ERROR, LC_ERROR_API_NOT_FOUND);
+    g_clear_error(&error);
+
+    id = lc_database_add_inbox_item(db, NULL, NULL, NULL, "t", NULL, NULL,
+                                     0, NULL, 0, &error);
+    g_assert_no_error(error);
+
+    g_assert_false(lc_database_update_inbox_item(db, id, NULL, NULL, 0,
+                                                  &error));
+    g_assert_error(error, LC_ERROR, LC_ERROR_API_BAD_REQUEST);
+    g_clear_error(&error);
+
+    lc_database_close(db);
+    g_object_unref(db);
+}
+
+static void
+test_pg_inbox_query_filters_and_order(void)
+{
+    LcDatabase *db = create_test_db();
+    GError     *error = NULL;
+    g_autoptr(GPtrArray) all = NULL;
+    g_autoptr(GPtrArray) by_kind = NULL;
+    g_autoptr(GPtrArray) by_session = NULL;
+    g_autoptr(GPtrArray) since_rows = NULL;
+    g_autoptr(GPtrArray) limited = NULL;
+
+    if (db == NULL) return;
+
+    lc_database_add_inbox_item(db, "s1", NULL, LC_INBOX_KIND_NOTE, "old",
+                               NULL, NULL, 0, NULL, 1000, &error);
+    lc_database_add_inbox_item(db, "s1", NULL, LC_INBOX_KIND_ISSUE, "mid",
+                               NULL, NULL, 0, NULL, 2000, &error);
+    lc_database_add_inbox_item(db, "s2", NULL, LC_INBOX_KIND_ISSUE, "new",
+                               NULL, NULL, 0, NULL, 3000, &error);
+    g_assert_no_error(error);
+
+    all = lc_database_query_inbox_items(db, NULL, NULL, NULL, 0, 0, &error);
+    g_assert_no_error(error);
+    g_assert_cmpuint(all->len, ==, 3);
+    /* Newest first, same as sqlite. */
+    g_assert_cmpstr(((LcDbInboxItem *)g_ptr_array_index(all, 0))->title,
+                    ==, "new");
+
+    by_kind = lc_database_query_inbox_items(db, NULL, LC_INBOX_KIND_ISSUE,
+                                             NULL, 0, 0, &error);
+    g_assert_cmpuint(by_kind->len, ==, 2);
+
+    by_session = lc_database_query_inbox_items(db, NULL, NULL, "s1", 0, 0,
+                                                &error);
+    g_assert_cmpuint(by_session->len, ==, 2);
+
+    since_rows = lc_database_query_inbox_items(db, NULL, NULL, NULL, 2000,
+                                                0, &error);
+    g_assert_cmpuint(since_rows->len, ==, 2);
+
+    limited = lc_database_query_inbox_items(db, NULL, NULL, NULL, 0, 1,
+                                             &error);
+    g_assert_cmpuint(limited->len, ==, 1);
+    g_assert_cmpstr(((LcDbInboxItem *)g_ptr_array_index(limited, 0))->title,
+                    ==, "new");
+
+    lc_database_close(db);
+    g_object_unref(db);
+}
+
+static void
+test_pg_inbox_awkward_text(void)
+{
+    LcDatabase *db = create_test_db();
+    GError     *error = NULL;
+    g_autoptr(LcDbInboxItem) got = NULL;
+    gint64 id;
+    static const gchar *nasty =
+        "'; DROP TABLE inbox_items; -- \xf0\x9f\xa6\x80 \"q\" \n tab\there";
+
+    if (db == NULL) return;
+
+    id = lc_database_add_inbox_item(db, NULL, NULL, NULL, nasty, nasty,
+                                     NULL, 0, NULL, 0, &error);
+    g_assert_no_error(error);
+
+    got = lc_database_get_inbox_item(db, id, &error);
+    g_assert_nonnull(got);
+    g_assert_cmpstr(got->title, ==, nasty);
+
+    /* Still queryable, so the table survived. */
+    {
+        g_autoptr(GPtrArray) rows =
+            lc_database_query_inbox_items(db, NULL, NULL, NULL, 0, 0,
+                                           &error);
+        g_assert_no_error(error);
+        g_assert_cmpuint(rows->len, ==, 1);
+    }
+
+    lc_database_close(db);
+    g_object_unref(db);
+}
+
+/* ================================================================= */
 /* main                                                               */
 /* ================================================================= */
 
@@ -797,6 +1045,21 @@ main(int argc, char *argv[])
                     test_pg_new_tables_query_empty);
 
     /* exec */
+    g_test_add_func("/database/postgres/inbox/add-and-get",
+                    test_pg_inbox_add_and_get);
+    g_test_add_func("/database/postgres/inbox/defaults",
+                    test_pg_inbox_defaults_and_nulls);
+    g_test_add_func("/database/postgres/inbox/get-missing",
+                    test_pg_inbox_get_missing);
+    g_test_add_func("/database/postgres/inbox/update",
+                    test_pg_inbox_update);
+    g_test_add_func("/database/postgres/inbox/update-missing",
+                    test_pg_inbox_update_missing_and_empty);
+    g_test_add_func("/database/postgres/inbox/query",
+                    test_pg_inbox_query_filters_and_order);
+    g_test_add_func("/database/postgres/inbox/awkward-text",
+                    test_pg_inbox_awkward_text);
+
     g_test_add_func("/database/postgres/exec/raw-sql",
                     test_pg_exec_raw_sql);
     g_test_add_func("/database/postgres/exec/bad-sql",

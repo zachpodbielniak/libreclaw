@@ -316,6 +316,10 @@ The REST endpoints honour the same =LcApiKey= infrastructure as the rest of =/ap
 ** libreclaw-bridge-mcp shim (Since 0.21.0)
 The shim is a small stdio-MCP binary that proxies tool dispatch from any MCP-speaking client into the REST endpoints above. It is what makes a Claude Code instance running on the libreclaw server box able to drive cmacs tools through the bridge.
 
+#+begin_quote
+*Not to be confused with =libreclaw-mcp-server= (0.25.0+).* This shim exposes tools hosted by /connected bridges/ --- cmacs, a workstation, whatever dialled in. =libreclaw-mcp-server= exposes /libreclaw's own/ REST surface: sessions, skills, costs, subagents. They serve different needs and can run side by side. Only =libreclaw-mcp-server= has =--allow= / =--dont-allow= scope filtering; see [[file:mcp-server.org][libreclaw-mcp-server]].
+#+end_quote
+
 #+begin_example
 ┌────────────────┐ stdio MCP ┌─────────────────────────┐ HTTP/REST ┌──────────────┐
 │ claude-code    │ ────────► │ libreclaw-bridge-mcp    │ ────────► │ libreclaw    │ ◄── WSS ── tool host (cmacs, …)

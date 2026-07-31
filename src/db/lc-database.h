@@ -25,6 +25,10 @@ G_BEGIN_DECLS
 #define LC_TYPE_DATABASE (lc_database_get_type())
 G_DECLARE_INTERFACE(LcDatabase, lc_database, LC, DATABASE, GObject)
 
+/* Forward declaration: get_inbox_item() returns one of these by value
+ * from the vtable, which is declared before the row types below. */
+typedef struct _LcDbInboxItem LcDbInboxItem;
+
 /**
  * LcDatabaseInterface:
  * @parent_iface: the parent interface
@@ -49,12 +53,27 @@ G_DECLARE_INTERFACE(LcDatabase, lc_database, LC, DATABASE, GObject)
  * @query_skill_runs: query skill runs with filters
  * @add_token_usage: append a token/cost usage record
  * @query_token_usage: query token usage with filters
+ * @add_inbox_item: append an inbox item, returning its new id
+ * @query_inbox_items: query inbox items with filters
+ * @get_inbox_item: fetch a single inbox item by id
+ * @update_inbox_item: change an item's state and/or answer
  *
  * The virtual table for the #LcDatabase interface.
  *
- * ABI note: new vfuncs are taken from the tail of @_reserved, which
- * shrinks by one slot for each.  0.24.0 consumed four of the original
- * eight (skill runs and token usage); four remain.
+ * ABI note: new vfuncs are appended and @_reserved is re-grown to keep
+ * headroom.  0.24.0 took four of the original eight (skill runs, token
+ * usage) and 0.25.0 took the remaining four (inbox), so the pad is back
+ * to eight here.
+ *
+ * Growing the pad rather than exhausting it is safe for an interface
+ * vtable, which is not the same situation as an instance or class
+ * struct.  GLib allocates this vtable at the size liblc registered, and
+ * appending never moves an existing field's offset -- so an out-of-tree
+ * implementation compiled against older headers still writes and reads
+ * every field it knows about at the same place.  What would break ABI
+ * is reordering or inserting in the middle, which is exactly what the
+ * pad exists to avoid; running the pad to zero just means the next
+ * feature has to make this decision under pressure.
  */
 struct _LcDatabaseInterface {
     GTypeInterface parent_iface;
@@ -166,8 +185,37 @@ struct _LcDatabaseInterface {
                                       gint         limit,
                                       GError     **error);
 
+    /* inbox (Since 0.25.0) */
+    gint64   (*add_inbox_item)    (LcDatabase  *self,
+                                   const gchar *session_key,
+                                   const gchar *agent,
+                                   const gchar *kind,
+                                   const gchar *title,
+                                   const gchar *body,
+                                   const gchar *priority,
+                                   gint64       due_at,
+                                   const gchar *links,
+                                   gint64       created_at,
+                                   GError     **error);
+    GPtrArray * (*query_inbox_items) (LcDatabase  *self,
+                                      const gchar *state,
+                                      const gchar *kind,
+                                      const gchar *session_key,
+                                      gint64       since,
+                                      gint         limit,
+                                      GError     **error);
+    LcDbInboxItem * (*get_inbox_item) (LcDatabase *self,
+                                       gint64      id,
+                                       GError    **error);
+    gboolean (*update_inbox_item)  (LcDatabase  *self,
+                                    gint64       id,
+                                    const gchar *state,
+                                    const gchar *answer,
+                                    gint64       answered_at,
+                                    GError     **error);
+
     /*< private >*/
-    gpointer _reserved[4];
+    gpointer _reserved[8];
 };
 
 /* ---- Convenience wrappers ---- */
@@ -278,6 +326,102 @@ GPtrArray * lc_database_query_token_usage (LcDatabase  *self,
                                            const gchar *channel,
                                            gint64       since,
                                            gint         limit,
+                                           GError     **error);
+
+/* inbox (Since 0.25.0) */
+
+/**
+ * lc_database_add_inbox_item:
+ * @self: an #LcDatabase
+ * @session_key: (nullable): the filing session
+ * @agent: (nullable): free-text label for who filed it
+ * @kind: an %LC_INBOX_KIND_* value
+ * @title: one-line summary; required
+ * @body: (nullable): the detail
+ * @priority: (nullable): an %LC_INBOX_PRIORITY_* value, defaults to normal
+ * @due_at: unix seconds, or 0 for none
+ * @links: (nullable): related references
+ * @created_at: unix seconds, or 0 to stamp now
+ * @error: (nullable): return location for a #GError
+ *
+ * Files a new item in state %LC_INBOX_STATE_NEW.
+ *
+ * Returns: the new item's id, or 0 on failure
+ *
+ * Since: 0.25.0
+ */
+gint64      lc_database_add_inbox_item  (LcDatabase  *self,
+                                         const gchar *session_key,
+                                         const gchar *agent,
+                                         const gchar *kind,
+                                         const gchar *title,
+                                         const gchar *body,
+                                         const gchar *priority,
+                                         gint64       due_at,
+                                         const gchar *links,
+                                         gint64       created_at,
+                                         GError     **error);
+
+/**
+ * lc_database_query_inbox_items:
+ * @self: an #LcDatabase
+ * @state: (nullable): filter by state
+ * @kind: (nullable): filter by kind
+ * @session_key: (nullable): filter to one session's items
+ * @since: only items created at or after this unix time, or 0 for all
+ * @limit: maximum rows, or <= 0 for the default cap
+ * @error: (nullable): return location for a #GError
+ *
+ * Returns: (transfer full) (element-type LcDbInboxItem): newest first
+ *
+ * Since: 0.25.0
+ */
+GPtrArray * lc_database_query_inbox_items (LcDatabase  *self,
+                                           const gchar *state,
+                                           const gchar *kind,
+                                           const gchar *session_key,
+                                           gint64       since,
+                                           gint         limit,
+                                           GError     **error);
+
+/**
+ * lc_database_get_inbox_item:
+ * @self: an #LcDatabase
+ * @id: the item id
+ * @error: (nullable): return location for a #GError
+ *
+ * Returns: (transfer full) (nullable): the item, or %NULL if no row has
+ *   that id (which is not an error)
+ *
+ * Since: 0.25.0
+ */
+LcDbInboxItem * lc_database_get_inbox_item (LcDatabase *self,
+                                            gint64      id,
+                                            GError    **error);
+
+/**
+ * lc_database_update_inbox_item:
+ * @self: an #LcDatabase
+ * @id: the item id
+ * @state: (nullable): new state, or %NULL to leave unchanged
+ * @answer: (nullable): answer text, or %NULL to leave unchanged
+ * @answered_at: unix seconds for the answer, or 0 to stamp now when
+ *   @answer is given
+ * @error: (nullable): return location for a #GError
+ *
+ * Updates an item in place and bumps its @updated_at.  Fails if no row
+ * has that id, so a caller can tell "changed nothing" from "no such
+ * item" without a second query.
+ *
+ * Returns: %TRUE on success
+ *
+ * Since: 0.25.0
+ */
+gboolean    lc_database_update_inbox_item (LcDatabase  *self,
+                                           gint64       id,
+                                           const gchar *state,
+                                           const gchar *answer,
+                                           gint64       answered_at,
                                            GError     **error);
 
 /* ---- Row types returned by load functions ---- */
@@ -447,5 +591,149 @@ LcDbTokenUsage * lc_db_token_usage_new  (gint64       id,
                                          gint64       output_tokens,
                                          gint64       cost_usd_micros);
 void             lc_db_token_usage_free (LcDbTokenUsage *row);
+
+/**
+ * LcDbInboxItem:
+ * @id: primary key, assigned on insert
+ * @created_at: unix seconds when the item was filed
+ * @updated_at: unix seconds of the last state or answer change
+ * @session_key: (nullable): the session that filed it, or %NULL for
+ *   items filed by an operator
+ * @agent: (nullable): free-text label for who filed it
+ * @kind: one of the %LC_INBOX_KIND_* values
+ * @title: one-line summary; the only field the dashboard always shows
+ * @body: (nullable): the detail
+ * @state: one of the %LC_INBOX_STATE_* values
+ * @priority: one of the %LC_INBOX_PRIORITY_* values
+ * @due_at: unix seconds, or 0 for no due date
+ * @links: (nullable): free-text related references
+ * @answered_at: unix seconds an answer was recorded, or 0
+ * @answer: (nullable): the human's reply, for @kind = question
+ *
+ * A row from the inbox_items table.
+ *
+ * The inbox exists because a chat room is a bad place to leave anything
+ * that has to outlive the conversation.  An agent files a question here
+ * and keeps working; the answer is read on some later turn.  That is
+ * what makes asking a human non-blocking rather than a stall.
+ *
+ * Since: 0.25.0
+ */
+struct _LcDbInboxItem {
+    gint64  id;
+    gint64  created_at;
+    gint64  updated_at;
+    gchar  *session_key;
+    gchar  *agent;
+    gchar  *kind;
+    gchar  *title;
+    gchar  *body;
+    gchar  *state;
+    gchar  *priority;
+    gint64  due_at;
+    gchar  *links;
+    gint64  answered_at;
+    gchar  *answer;
+};
+
+LcDbInboxItem * lc_db_inbox_item_new  (gint64       id,
+                                       gint64       created_at,
+                                       gint64       updated_at,
+                                       const gchar *session_key,
+                                       const gchar *agent,
+                                       const gchar *kind,
+                                       const gchar *title,
+                                       const gchar *body,
+                                       const gchar *state,
+                                       const gchar *priority,
+                                       gint64       due_at,
+                                       const gchar *links,
+                                       gint64       answered_at,
+                                       const gchar *answer);
+void            lc_db_inbox_item_free (LcDbInboxItem *row);
+
+G_DEFINE_AUTOPTR_CLEANUP_FUNC(LcDbInboxItem, lc_db_inbox_item_free)
+
+/* ---- Inbox vocabularies (Since 0.25.0) ---- */
+
+#define LC_INBOX_KIND_NOTE            "note"
+#define LC_INBOX_KIND_ISSUE           "issue"
+#define LC_INBOX_KIND_QUESTION        "question"
+#define LC_INBOX_KIND_ARTIFACT        "artifact"
+#define LC_INBOX_KIND_DECISION_NEEDED "decision-needed"
+
+#define LC_INBOX_STATE_NEW            "new"
+#define LC_INBOX_STATE_ACK            "ack"
+#define LC_INBOX_STATE_DONE           "done"
+#define LC_INBOX_STATE_DISMISSED      "dismissed"
+
+#define LC_INBOX_PRIORITY_LOW         "low"
+#define LC_INBOX_PRIORITY_NORMAL      "normal"
+#define LC_INBOX_PRIORITY_HIGH        "high"
+#define LC_INBOX_PRIORITY_URGENT      "urgent"
+
+/**
+ * lc_inbox_kind_is_valid:
+ * @kind: (nullable): a candidate kind
+ *
+ * These vocabularies are enforced in one place rather than as database
+ * constraints, so sqlite and Postgres cannot disagree about what is
+ * accepted and the rejection message is the same on both.
+ *
+ * Returns: %TRUE if @kind is one of the %LC_INBOX_KIND_* values
+ *
+ * Since: 0.25.0
+ */
+gboolean lc_inbox_kind_is_valid     (const gchar *kind);
+
+/**
+ * lc_inbox_state_is_valid:
+ * @state: (nullable): a candidate state
+ *
+ * Returns: %TRUE if @state is one of the %LC_INBOX_STATE_* values
+ *
+ * Since: 0.25.0
+ */
+gboolean lc_inbox_state_is_valid    (const gchar *state);
+
+/**
+ * lc_inbox_priority_is_valid:
+ * @priority: (nullable): a candidate priority
+ *
+ * Returns: %TRUE if @priority is one of the %LC_INBOX_PRIORITY_* values
+ *
+ * Since: 0.25.0
+ */
+gboolean lc_inbox_priority_is_valid (const gchar *priority);
+
+/**
+ * lc_inbox_kinds:
+ * @out_n: (out) (optional): number of entries
+ *
+ * Returns: (transfer none) (array length=out_n): every valid kind
+ *
+ * Since: 0.25.0
+ */
+const gchar * const * lc_inbox_kinds      (gsize *out_n);
+
+/**
+ * lc_inbox_states:
+ * @out_n: (out) (optional): number of entries
+ *
+ * Returns: (transfer none) (array length=out_n): every valid state
+ *
+ * Since: 0.25.0
+ */
+const gchar * const * lc_inbox_states     (gsize *out_n);
+
+/**
+ * lc_inbox_priorities:
+ * @out_n: (out) (optional): number of entries
+ *
+ * Returns: (transfer none) (array length=out_n): every valid priority
+ *
+ * Since: 0.25.0
+ */
+const gchar * const * lc_inbox_priorities (gsize *out_n);
 
 G_END_DECLS

@@ -230,6 +230,8 @@ struct _LcApp {
     LcSubagent       *subagent;           /* nullable: background jobs */
     LcDashboard      *dashboard;
     LcApiServer      *api_server;
+    /* nullable: mints per-session MCP credentials (Since 0.25.0) */
+    LcSessionMcpProvisioner *mcp_provisioner;
     LcBridgeToolRegistry *bridge_registry;  /* nullable; 0.21.0+ */
     LcBridgeServer       *bridge_server;    /* nullable; 0.21.0+ */
     LcAudioManager   *audio_manager;
@@ -270,6 +272,16 @@ struct _LcApp {
 };
 
 G_DEFINE_FINAL_TYPE(LcApp, lc_app, G_TYPE_OBJECT)
+
+/* Defined further down with the other lifecycle handlers; the step-9f
+ * wiring block below needs them. */
+static void on_session_created_provision(LcSessionManager *manager,
+                                         const gchar      *session_key,
+                                         LcSession        *session,
+                                         gpointer          user_data);
+static void on_session_removed_revoke(LcSessionManager *manager,
+                                      const gchar      *session_key,
+                                      gpointer          user_data);
 
 /* ------------------------------------------------------------------ */
 /* Forward declarations for callbacks                                  */
@@ -1239,6 +1251,9 @@ lc_app_dispose(GObject *object)
     g_clear_object(&self->cron_scheduler);
 
     g_clear_object(&self->dashboard);
+    /* Before the API server: dispose unlinks the config files, and it
+     * holds a borrowed pointer to the server for key removal. */
+    g_clear_object(&self->mcp_provisioner);
     g_clear_object(&self->api_server);
     if (self->bridge_server != NULL) {
         lc_bridge_server_stop(self->bridge_server);
@@ -3538,6 +3553,49 @@ lc_app_run(LcApp *self)
         } else {
             g_debug("Subagent: disabled (ai.subagent.enabled is not true)");
         }
+    }
+
+    /* ---- 9f. Per-session MCP provisioning (Since 0.25.0) ----
+     *
+     * Gives each spawned session a credential and an MCP config so it
+     * can call back into this instance -- file an inbox item, check its
+     * own subagent jobs, read its costs.  Off unless the API server is
+     * running, since there would be nothing to call. */
+    if (self->api_server != NULL && self->session_manager != NULL &&
+        lc_config_get_mcp_provisioning_enabled(self->config))
+    {
+        g_autofree gchar *allow = NULL;
+        g_autofree gchar *cmd   = NULL;
+        g_autofree gchar *url   = NULL;
+
+        self->mcp_provisioner =
+            lc_session_mcp_provisioner_new(self->api_server);
+
+        cmd   = lc_config_get_mcp_provisioning_command(self->config);
+        url   = lc_config_get_mcp_provisioning_api_url(self->config);
+        allow = lc_config_get_mcp_provisioning_allow(self->config);
+
+        if (url == NULL) {
+            /* Default to the port we actually bound, not the documented
+             * one -- an operator who moved the API would otherwise get
+             * sessions pointed at a dead address. */
+            url = g_strdup_printf("http://127.0.0.1:%u",
+                                  lc_api_server_get_port(self->api_server));
+        }
+
+        lc_session_mcp_provisioner_set_server_command(self->mcp_provisioner,
+                                                       cmd);
+        lc_session_mcp_provisioner_set_api_url(self->mcp_provisioner, url);
+        lc_session_mcp_provisioner_set_allow(self->mcp_provisioner, allow);
+        lc_session_mcp_provisioner_set_ttl(self->mcp_provisioner,
+            lc_config_get_mcp_provisioning_ttl(self->config));
+
+        g_signal_connect(self->session_manager, "session-created",
+                         G_CALLBACK(on_session_created_provision), self);
+        g_signal_connect(self->session_manager, "session-removed",
+                         G_CALLBACK(on_session_removed_revoke), self);
+
+        g_info("MCP provisioning: enabled (%s)", url);
     }
 
     /* ---- 10. Connect all channels asynchronously ---- */
@@ -8327,6 +8385,46 @@ subagent_format_report(
  * semantics are identical to a cron job's output, right down to sending
  * plain text with no HTML body.
  */
+/*
+ * Provision a freshly created session.
+ *
+ * A failure here is logged, not fatal: the session still works, it just
+ * cannot call back in.  Refusing to start a conversation because we
+ * could not write a config file would be a far worse trade.
+ */
+static void
+on_session_created_provision(LcSessionManager *manager,
+                             const gchar      *session_key,
+                             LcSession        *session,
+                             gpointer          user_data)
+{
+    LcApp             *self = LC_APP(user_data);
+    g_autoptr(GError)  error = NULL;
+
+    (void)manager;
+
+    if (self->mcp_provisioner == NULL)
+        return;
+
+    if (!lc_session_mcp_provision(self->mcp_provisioner, session, &error)) {
+        g_warning("MCP provisioning failed for '%s': %s", session_key,
+                  error != NULL ? error->message : "unknown error");
+    }
+}
+
+static void
+on_session_removed_revoke(LcSessionManager *manager,
+                          const gchar      *session_key,
+                          gpointer          user_data)
+{
+    LcApp *self = LC_APP(user_data);
+
+    (void)manager;
+
+    if (self->mcp_provisioner != NULL)
+        lc_session_mcp_revoke(self->mcp_provisioner, session_key);
+}
+
 static void
 on_subagent_job_completed(
     LcSubagent    *subagent,

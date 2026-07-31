@@ -98,7 +98,28 @@ static const gchar *SCHEMA_SQL =
     "\n"
     "CREATE INDEX IF NOT EXISTS idx_token_usage_time  ON token_usage(recorded_at);\n"
     "CREATE INDEX IF NOT EXISTS idx_token_usage_model ON token_usage(model);\n"
-    "CREATE INDEX IF NOT EXISTS idx_token_usage_room  ON token_usage(channel, room);\n";
+    "CREATE INDEX IF NOT EXISTS idx_token_usage_room  ON token_usage(channel, room);\n"
+    "\n"
+    "CREATE TABLE IF NOT EXISTS inbox_items (\n"
+    "    id          INTEGER PRIMARY KEY AUTOINCREMENT,\n"
+    "    created_at  INTEGER NOT NULL,\n"
+    "    updated_at  INTEGER NOT NULL,\n"
+    "    session_key TEXT,\n"
+    "    agent       TEXT,\n"
+    "    kind        TEXT NOT NULL,\n"
+    "    title       TEXT NOT NULL,\n"
+    "    body        TEXT,\n"
+    "    state       TEXT NOT NULL,\n"
+    "    priority    TEXT NOT NULL,\n"
+    "    due_at      INTEGER NOT NULL DEFAULT 0,\n"
+    "    links       TEXT,\n"
+    "    answered_at INTEGER NOT NULL DEFAULT 0,\n"
+    "    answer      TEXT\n"
+    ");\n"
+    "\n"
+    "CREATE INDEX IF NOT EXISTS idx_inbox_state   ON inbox_items(state);\n"
+    "CREATE INDEX IF NOT EXISTS idx_inbox_created ON inbox_items(created_at);\n"
+    "CREATE INDEX IF NOT EXISTS idx_inbox_session ON inbox_items(session_key);\n";
 
 /* ================================================================= */
 /* Private structure                                                  */
@@ -132,6 +153,17 @@ static const gchar *
 null_safe(const gchar *s)
 {
     return s ? s : "";
+}
+
+/* Bind an optional text column: NULL stays SQL NULL rather than being
+ * flattened to "", so a query can tell "not set" from "set to empty". */
+static void
+bind_text_or_null(sqlite3_stmt *stmt, gint idx, const gchar *value)
+{
+    if (value != NULL)
+        sqlite3_bind_text(stmt, idx, value, -1, SQLITE_TRANSIENT);
+    else
+        sqlite3_bind_null(stmt, idx);
 }
 
 /* ================================================================= */
@@ -1177,6 +1209,286 @@ sqlite_query_token_usage(
     return rows;
 }
 
+/* ------------------------------------------------------------------ */
+/* Inbox (Since 0.25.0)                                                */
+/* ------------------------------------------------------------------ */
+
+/* Column order shared by every SELECT below, so the row builder can be
+ * written once. */
+#define INBOX_COLS \
+    "id, created_at, updated_at, session_key, agent, kind, title, body, " \
+    "state, priority, due_at, links, answered_at, answer"
+
+static LcDbInboxItem *
+inbox_row_from_stmt(sqlite3_stmt *stmt)
+{
+    return lc_db_inbox_item_new(
+        sqlite3_column_int64(stmt, 0),
+        sqlite3_column_int64(stmt, 1),
+        sqlite3_column_int64(stmt, 2),
+        (const gchar *)sqlite3_column_text(stmt, 3),
+        (const gchar *)sqlite3_column_text(stmt, 4),
+        (const gchar *)sqlite3_column_text(stmt, 5),
+        (const gchar *)sqlite3_column_text(stmt, 6),
+        (const gchar *)sqlite3_column_text(stmt, 7),
+        (const gchar *)sqlite3_column_text(stmt, 8),
+        (const gchar *)sqlite3_column_text(stmt, 9),
+        sqlite3_column_int64(stmt, 10),
+        (const gchar *)sqlite3_column_text(stmt, 11),
+        sqlite3_column_int64(stmt, 12),
+        (const gchar *)sqlite3_column_text(stmt, 13));
+}
+
+static gint64
+sqlite_add_inbox_item(
+    LcDatabase  *base,
+    const gchar *session_key,
+    const gchar *agent,
+    const gchar *kind,
+    const gchar *title,
+    const gchar *body,
+    const gchar *priority,
+    gint64       due_at,
+    const gchar *links,
+    gint64       created_at,
+    GError     **error
+){
+    LcSqliteDatabase *self = LC_SQLITE_DATABASE(base);
+    sqlite3_stmt     *stmt = NULL;
+    gint              rc;
+    gint64            new_id;
+
+    g_return_val_if_fail(self->db != NULL, 0);
+
+    if (created_at <= 0)
+        created_at = g_get_real_time() / G_USEC_PER_SEC;
+    if (kind == NULL)
+        kind = LC_INBOX_KIND_NOTE;
+    if (priority == NULL)
+        priority = LC_INBOX_PRIORITY_NORMAL;
+
+    rc = sqlite3_prepare_v2(self->db,
+        "INSERT INTO inbox_items "
+        "(created_at, updated_at, session_key, agent, kind, title, body, "
+        " state, priority, due_at, links, answered_at, answer) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL)",
+        -1, &stmt, NULL);
+    if (rc != SQLITE_OK) {
+        set_sqlite_error(error, self->db, "add_inbox_item prepare");
+        return 0;
+    }
+
+    sqlite3_bind_int64(stmt, 1, created_at);
+    sqlite3_bind_int64(stmt, 2, created_at);
+    bind_text_or_null(stmt, 3, session_key);
+    bind_text_or_null(stmt, 4, agent);
+    sqlite3_bind_text(stmt, 5, kind, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 6, null_safe(title), -1, SQLITE_TRANSIENT);
+    bind_text_or_null(stmt, 7, body);
+    sqlite3_bind_text(stmt, 8, LC_INBOX_STATE_NEW, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 9, priority, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(stmt, 10, due_at > 0 ? due_at : 0);
+    bind_text_or_null(stmt, 11, links);
+
+    rc = sqlite3_step(stmt);
+    sqlite3_finalize(stmt);
+
+    if (rc != SQLITE_DONE) {
+        set_sqlite_error(error, self->db, "add_inbox_item step");
+        return 0;
+    }
+
+    /* The caller needs the id to address the item afterwards; returning
+     * only TRUE would force a follow-up query that could race. */
+    new_id = sqlite3_last_insert_rowid(self->db);
+    return new_id;
+}
+
+static GPtrArray *
+sqlite_query_inbox_items(
+    LcDatabase  *base,
+    const gchar *state,
+    const gchar *kind,
+    const gchar *session_key,
+    gint64       since,
+    gint         limit,
+    GError     **error
+){
+    LcSqliteDatabase *self = LC_SQLITE_DATABASE(base);
+    GString          *sql;
+    GPtrArray        *params;
+    sqlite3_stmt     *stmt = NULL;
+    GPtrArray        *rows;
+    gint              rc;
+    gint              bind_idx;
+    guint             pi;
+
+    g_return_val_if_fail(self->db != NULL, NULL);
+
+    sql = g_string_new("SELECT " INBOX_COLS
+                       " FROM inbox_items WHERE 1=1");
+    params = g_ptr_array_new();
+
+    if (state != NULL) {
+        g_string_append(sql, " AND state = ?");
+        g_ptr_array_add(params, (gpointer)state);
+    }
+    if (kind != NULL) {
+        g_string_append(sql, " AND kind = ?");
+        g_ptr_array_add(params, (gpointer)kind);
+    }
+    if (session_key != NULL) {
+        g_string_append(sql, " AND session_key = ?");
+        g_ptr_array_add(params, (gpointer)session_key);
+    }
+    if (since > 0)
+        g_string_append(sql, " AND created_at >= ?");
+
+    g_string_append(sql, " ORDER BY created_at DESC, id DESC");
+
+    if (limit > 0)
+        g_string_append_printf(sql, " LIMIT %d", limit);
+
+    rc = sqlite3_prepare_v2(self->db, sql->str, -1, &stmt, NULL);
+    g_string_free(sql, TRUE);
+
+    if (rc != SQLITE_OK) {
+        g_ptr_array_unref(params);
+        set_sqlite_error(error, self->db, "query_inbox_items prepare");
+        return NULL;
+    }
+
+    bind_idx = 1;
+    for (pi = 0; pi < params->len; pi++) {
+        sqlite3_bind_text(stmt, bind_idx++,
+                          (const gchar *)g_ptr_array_index(params, pi),
+                          -1, SQLITE_TRANSIENT);
+    }
+    /* Bound last because the placeholder was appended last. */
+    if (since > 0)
+        sqlite3_bind_int64(stmt, bind_idx++, since);
+
+    g_ptr_array_unref(params);
+
+    rows = g_ptr_array_new_with_free_func(
+        (GDestroyNotify)lc_db_inbox_item_free);
+
+    while ((rc = sqlite3_step(stmt)) == SQLITE_ROW)
+        g_ptr_array_add(rows, inbox_row_from_stmt(stmt));
+
+    sqlite3_finalize(stmt);
+
+    if (rc != SQLITE_DONE) {
+        set_sqlite_error(error, self->db, "query_inbox_items step");
+        g_ptr_array_unref(rows);
+        return NULL;
+    }
+
+    return rows;
+}
+
+static LcDbInboxItem *
+sqlite_get_inbox_item(LcDatabase *base, gint64 id, GError **error)
+{
+    LcSqliteDatabase *self = LC_SQLITE_DATABASE(base);
+    sqlite3_stmt     *stmt = NULL;
+    LcDbInboxItem    *row  = NULL;
+    gint              rc;
+
+    g_return_val_if_fail(self->db != NULL, NULL);
+
+    rc = sqlite3_prepare_v2(self->db,
+        "SELECT " INBOX_COLS " FROM inbox_items WHERE id = ?",
+        -1, &stmt, NULL);
+    if (rc != SQLITE_OK) {
+        set_sqlite_error(error, self->db, "get_inbox_item prepare");
+        return NULL;
+    }
+
+    sqlite3_bind_int64(stmt, 1, id);
+
+    rc = sqlite3_step(stmt);
+    if (rc == SQLITE_ROW)
+        row = inbox_row_from_stmt(stmt);
+
+    sqlite3_finalize(stmt);
+
+    /* A missing id is a NULL return with no error set: "no such item"
+     * is a normal answer here, not a database failure. */
+    if (rc != SQLITE_ROW && rc != SQLITE_DONE) {
+        set_sqlite_error(error, self->db, "get_inbox_item step");
+        return NULL;
+    }
+
+    return row;
+}
+
+static gboolean
+sqlite_update_inbox_item(
+    LcDatabase  *base,
+    gint64       id,
+    const gchar *state,
+    const gchar *answer,
+    gint64       answered_at,
+    GError     **error
+){
+    LcSqliteDatabase *self = LC_SQLITE_DATABASE(base);
+    GString          *sql;
+    sqlite3_stmt     *stmt = NULL;
+    gint              rc;
+    gint              bind_idx = 1;
+    gint64            now;
+
+    g_return_val_if_fail(self->db != NULL, FALSE);
+
+    if (state == NULL && answer == NULL) {
+        g_set_error(error, LC_ERROR, LC_ERROR_API_BAD_REQUEST,
+                    "update_inbox_item: nothing to update");
+        return FALSE;
+    }
+
+    now = g_get_real_time() / G_USEC_PER_SEC;
+
+    sql = g_string_new("UPDATE inbox_items SET updated_at = ?");
+    if (state != NULL)
+        g_string_append(sql, ", state = ?");
+    if (answer != NULL)
+        g_string_append(sql, ", answer = ?, answered_at = ?");
+    g_string_append(sql, " WHERE id = ?");
+
+    rc = sqlite3_prepare_v2(self->db, sql->str, -1, &stmt, NULL);
+    g_string_free(sql, TRUE);
+
+    if (rc != SQLITE_OK)
+        return set_sqlite_error(error, self->db, "update_inbox_item prepare");
+
+    sqlite3_bind_int64(stmt, bind_idx++, now);
+    if (state != NULL)
+        sqlite3_bind_text(stmt, bind_idx++, state, -1, SQLITE_TRANSIENT);
+    if (answer != NULL) {
+        sqlite3_bind_text(stmt, bind_idx++, answer, -1, SQLITE_TRANSIENT);
+        sqlite3_bind_int64(stmt, bind_idx++,
+                           answered_at > 0 ? answered_at : now);
+    }
+    sqlite3_bind_int64(stmt, bind_idx++, id);
+
+    rc = sqlite3_step(stmt);
+    sqlite3_finalize(stmt);
+
+    if (rc != SQLITE_DONE)
+        return set_sqlite_error(error, self->db, "update_inbox_item step");
+
+    /* UPDATE against a missing id succeeds silently in SQL.  Report it,
+     * so a caller can distinguish it from a no-op without re-querying. */
+    if (sqlite3_changes(self->db) == 0) {
+        g_set_error(error, LC_ERROR, LC_ERROR_API_NOT_FOUND,
+                    "No inbox item with id %" G_GINT64_FORMAT, id);
+        return FALSE;
+    }
+
+    return TRUE;
+}
+
 static void
 lc_sqlite_database_class_init(LcSqliteDatabaseClass *klass)
 {
@@ -1218,6 +1530,11 @@ lc_sqlite_database_iface_init(LcDatabaseInterface *iface)
     iface->query_skill_runs   = sqlite_query_skill_runs;
     iface->add_token_usage    = sqlite_add_token_usage;
     iface->query_token_usage  = sqlite_query_token_usage;
+
+    iface->add_inbox_item     = sqlite_add_inbox_item;
+    iface->query_inbox_items  = sqlite_query_inbox_items;
+    iface->get_inbox_item     = sqlite_get_inbox_item;
+    iface->update_inbox_item  = sqlite_update_inbox_item;
     iface->query_audit     = sqlite_query_audit;
 }
 

@@ -34,6 +34,11 @@ GIT_SHA      := $(GIT_SHA_BASE)$(GIT_DIRTY)
 
 include config.mk
 
+# rules.mk is included further down and its first rule would otherwise
+# become the default goal, so a bare `make` built a directory stamp and
+# nothing else.  Pin the default explicitly.
+.DEFAULT_GOAL := all
+
 # Public headers (to be installed)
 PUBLIC_HEADERS = \
 	$(SRCDIR)/libreclaw.h \
@@ -65,6 +70,7 @@ PUBLIC_HEADERS = \
 	$(SRCDIR)/session/lc-session.h \
 	$(SRCDIR)/session/lc-session-key.h \
 	$(SRCDIR)/session/lc-session-manager.h \
+	$(SRCDIR)/session/lc-session-mcp.h \
 	$(SRCDIR)/session/lc-message-tracker.h \
 	$(SRCDIR)/config/lc-config.h \
 	$(SRCDIR)/config/lc-room-config.h \
@@ -129,6 +135,7 @@ LIB_SOURCES = \
 	$(SRCDIR)/session/lc-session.c \
 	$(SRCDIR)/session/lc-session-key.c \
 	$(SRCDIR)/session/lc-session-manager.c \
+	$(SRCDIR)/session/lc-session-mcp.c \
 	$(SRCDIR)/session/lc-message-tracker.c \
 	$(SRCDIR)/config/lc-config.c \
 	$(SRCDIR)/config/lc-room-config.c \
@@ -343,6 +350,41 @@ $(BRIDGE_MCP_BIN): $(BRIDGE_MCP_SRCDIR)/main.c $(MCP_GLIB_STATIC) | $(OUTDIR)
 .PHONY: bridge-mcp
 bridge-mcp: $(BRIDGE_MCP_BIN)
 
+# ============================================================
+# libreclaw-mcp-server
+# ------------------------------------------------------------
+# Scoped stdio MCP server exposing the LibreClaw REST surface
+# to any MCP client.  Unlike bridge-mcp it links the client
+# library rather than raw libsoup, since most endpoints already
+# have LcClient wrappers.  Multi-file, so it needs its own
+# object dir and pattern rule.
+# ============================================================
+
+MCP_SERVER_SRCDIR = clients/mcp-server
+MCP_SERVER_BIN    = $(OUTDIR)/libreclaw-mcp-server
+MCP_SERVER_SOURCES = $(MCP_SERVER_SRCDIR)/main.c \
+                     $(MCP_SERVER_SRCDIR)/lc-mcp-tools.c
+
+MCP_SERVER_CFLAGS = $(CFLAGS_BASE) $(CFLAGS_OPT) $(CFLAGS_SAN) \
+                    $(CLBIN_PKG_CFLAGS) $(MCP_GLIB_CFLAGS) \
+                    -DG_LOG_DOMAIN=\"libreclaw-mcp-server\" \
+                    -I$(CLIENT_SRCDIR) -I$(MCP_SERVER_SRCDIR)
+
+$(MCP_SERVER_BIN): $(MCP_SERVER_SOURCES) $(CLIENT_LIB_TARGET) $(MCP_GLIB_STATIC) | $(OUTDIR)
+	@echo "Building libreclaw-mcp-server..."
+	$(CC) $(MCP_SERVER_CFLAGS) $(MCP_SERVER_SOURCES) -o $@ \
+		$(CLIENT_LIB_TARGET) $(MCP_GLIB_STATIC) \
+		$(CLBIN_PKG_LIBS) $(LDFLAGS_SAN)
+
+.PHONY: mcp-server
+mcp-server: $(MCP_SERVER_BIN)
+
+# These two tests spawn the binary under test, so it has to exist before
+# they run.  Without this `make test` on a clean tree skips them, and a
+# skipped policy test looks exactly like a passing one.
+$(OUTDIR)/tests/test-mcp-server:       $(MCP_SERVER_BIN)
+$(OUTDIR)/tests/test-bridge-mcp-shim:  $(BRIDGE_MCP_BIN)
+
 # Default target
 #
 # Under a parallel build (make -j) the bundled dependency sub-makes
@@ -369,7 +411,7 @@ deps-static: $(AI_GLIB_STATIC) $(YAML_GLIB_STATIC) $(PODOMATION_STATIC) $(MCP_GL
 #
 # Phase 3: libreclaw's own native compilation, with every dependency already
 # built, so no recursive sub-make is in flight to race against it.
-all-impl: $(OUTDIR)/lc-version.h shared static binary $(PROJECT_NAME)-1.0.pc client bridge-mcp gir
+all-impl: $(OUTDIR)/lc-version.h shared static binary $(PROJECT_NAME)-1.0.pc client bridge-mcp mcp-server gir
 
 # Generate lc-version.h from template
 $(OUTDIR)/lc-version.h: $(SRCDIR)/lc-version.h.in | $(OUTDIR)
@@ -509,6 +551,9 @@ install: all install-gir install-visualizer
 	cd $(DESTDIR)$(LIBDIR) && ln -sf $(notdir $(LIB_SHARED)) $(LIB_SONAME)
 	cd $(DESTDIR)$(LIBDIR) && ln -sf $(LIB_SONAME) $(LIB_NAME).so
 	install -m 755 $(BIN_TARGET) $(DESTDIR)$(PREFIX)/bin/
+	install -m 755 $(MCP_SERVER_BIN) $(DESTDIR)$(PREFIX)/bin/
+	install -m 755 $(BRIDGE_MCP_BIN) $(DESTDIR)$(PREFIX)/bin/
+	install -m 755 $(CLIENT_BIN_TARGET) $(DESTDIR)$(PREFIX)/bin/
 	install -m 644 $(SRCDIR)/libreclaw.h $(DESTDIR)$(INCLUDEDIR)/$(PROJECT_NAME)-1.0/
 	install -m 644 $(SRCDIR)/lc-types.h $(DESTDIR)$(INCLUDEDIR)/$(PROJECT_NAME)-1.0/
 	install -m 644 $(OUTDIR)/lc-version.h $(DESTDIR)$(INCLUDEDIR)/$(PROJECT_NAME)-1.0/
@@ -565,6 +610,9 @@ uninstall:
 	rm -rf $(DESTDIR)$(INCLUDEDIR)/$(PROJECT_NAME)-1.0
 	rm -f $(DESTDIR)$(PKGCONFIGDIR)/$(PROJECT_NAME)-1.0.pc
 	rm -f $(DESTDIR)$(PREFIX)/bin/$(BIN_NAME)
+	rm -f $(DESTDIR)$(PREFIX)/bin/libreclaw-mcp-server
+	rm -f $(DESTDIR)$(PREFIX)/bin/libreclaw-bridge-mcp
+	rm -f $(DESTDIR)$(PREFIX)/bin/$(CLIENT_BIN_NAME)
 	@echo "Uninstallation complete!"
 
 # GObject Introspection (Since 0.18.0: built by default.

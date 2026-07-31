@@ -1580,4 +1580,77 @@ gchar *lc_config_get_podomation_config_yaml(LcConfig *self);
  */
 const gchar *lc_config_get_podomation_dsl(LcConfig *self);
 
+/* ---- MCP session provisioning (Since 0.25.0) ---- */
+
+/**
+ * lc_config_get_mcp_provisioning_enabled:
+ * @self: an #LcConfig
+ *
+ * Returns `mcp.session_provisioning.enabled`.  Defaults to %FALSE:
+ * enabling it hands every spawned session a live credential for the
+ * running daemon, which should be a deliberate act.
+ *
+ * Returns: %TRUE when per-session MCP provisioning is on
+ *
+ * Since: 0.25.0
+ */
+gboolean
+lc_config_get_mcp_provisioning_enabled(LcConfig *self);
+
+/**
+ * lc_config_get_mcp_provisioning_command:
+ * @self: an #LcConfig
+ *
+ * Returns `mcp.session_provisioning.command`.
+ *
+ * Returns: (transfer full) (nullable): the executable, or %NULL for the
+ *   default `libreclaw-mcp-server`
+ *
+ * Since: 0.25.0
+ */
+gchar *
+lc_config_get_mcp_provisioning_command(LcConfig *self);
+
+/**
+ * lc_config_get_mcp_provisioning_api_url:
+ * @self: an #LcConfig
+ *
+ * Returns `mcp.session_provisioning.api_url`.
+ *
+ * Returns: (transfer full) (nullable): the URL, or %NULL to derive it
+ *   from the port the API server actually bound
+ *
+ * Since: 0.25.0
+ */
+gchar *
+lc_config_get_mcp_provisioning_api_url(LcConfig *self);
+
+/**
+ * lc_config_get_mcp_provisioning_allow:
+ * @self: an #LcConfig
+ *
+ * Returns `mcp.session_provisioning.allow` -- the value passed to the
+ * spawned server's `--allow` flag.
+ *
+ * Returns: (transfer full) (nullable): a CSV list, or %NULL to leave the
+ *   server on its default read-only policy
+ *
+ * Since: 0.25.0
+ */
+gchar *
+lc_config_get_mcp_provisioning_allow(LcConfig *self);
+
+/**
+ * lc_config_get_mcp_provisioning_ttl:
+ * @self: an #LcConfig
+ *
+ * Returns `mcp.session_provisioning.ttl_seconds`.
+ *
+ * Returns: the lifetime of minted keys in seconds, or 0 for no expiry
+ *
+ * Since: 0.25.0
+ */
+gint64
+lc_config_get_mcp_provisioning_ttl(LcConfig *self);
+
 G_END_DECLS

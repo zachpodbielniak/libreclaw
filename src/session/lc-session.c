@@ -117,6 +117,10 @@ struct _LcSession
     LcRouteDecision     *last_route;      /* nullable: from last processing */
 
     /* Last AI call metadata (for OTel / observability) */
+    /* Per-session MCP server config handed to the CLI (Since 0.25.0).
+     * Owned; the file it names is written and unlinked by the caller. */
+    gchar               *mcp_config_path;
+
     gchar               *last_ai_model;      /* model used for last call (owned) */
     gint                 last_input_tokens;  /* input tokens from last call */
     gint                 last_output_tokens; /* output tokens from last call */
@@ -184,6 +188,59 @@ lc_session_set_property(
     }
 }
 
+/*
+ * Push the session's MCP config path onto whichever CLI client type we
+ * ended up with.
+ *
+ * This is one function on purpose.  The client is rebuilt on every
+ * message when a per-room provider override or smart routing is active,
+ * across three branches in lc_session_swap_cli_client() -- and a
+ * per-branch copy of this logic is precisely how a session silently
+ * loses its callback token after the first model swap.
+ */
+static void
+session_apply_mcp_config(LcSession *self)
+{
+    if (self->ai_client == NULL)
+        return;
+
+    if (AI_IS_CLAUDE_CODE_CLIENT(self->ai_client))
+    {
+        ai_claude_code_client_set_mcp_config_path(
+            AI_CLAUDE_CODE_CLIENT(self->ai_client), self->mcp_config_path);
+    }
+    else if (AI_IS_CLAUDE_TMUX_CLIENT(self->ai_client))
+    {
+        ai_claude_tmux_client_set_mcp_config_path(
+            AI_CLAUDE_TMUX_CLIENT(self->ai_client), self->mcp_config_path);
+    }
+    /*
+     * opencode has no --mcp-config equivalent (verified against the
+     * installed CLI), so an opencode session simply does not get the
+     * callback surface.  Failing quietly here is right: the session
+     * still works, it just cannot call back in.
+     */
+}
+
+void
+lc_session_set_mcp_config_path(LcSession *self, const gchar *path)
+{
+    g_return_if_fail(LC_IS_SESSION(self));
+
+    g_free(self->mcp_config_path);
+    self->mcp_config_path = g_strdup(path);
+
+    session_apply_mcp_config(self);
+}
+
+const gchar *
+lc_session_get_mcp_config_path(LcSession *self)
+{
+    g_return_val_if_fail(LC_IS_SESSION(self), NULL);
+
+    return self->mcp_config_path;
+}
+
 /* ========================================================================= */
 /* Dispose / finalize                                                        */
 /* ========================================================================= */
@@ -230,6 +287,7 @@ lc_session_finalize(GObject *object)
     lc_routing_config_free(self->routing_config);
     lc_route_decision_free(self->last_route);
     g_free(self->last_ai_model);
+    g_free(self->mcp_config_path);
 
     if (self->watchdog_source != NULL) {
         g_source_destroy(self->watchdog_source);
@@ -618,6 +676,9 @@ lc_session_swap_cli_client(
     self->ai_client = new_client;
     g_free(self->model);
     self->model = g_strdup(model);
+
+    /* Re-apply, once, for whichever branch above ran. */
+    session_apply_mcp_config(self);
 
     /* Apply effort level if set */
     if (self->effort_level != NULL)

@@ -98,7 +98,28 @@ static const gchar *SCHEMA_SQL =
     "\n"
     "CREATE INDEX IF NOT EXISTS idx_token_usage_time  ON token_usage(recorded_at);\n"
     "CREATE INDEX IF NOT EXISTS idx_token_usage_model ON token_usage(model);\n"
-    "CREATE INDEX IF NOT EXISTS idx_token_usage_room  ON token_usage(channel, room);\n";
+    "CREATE INDEX IF NOT EXISTS idx_token_usage_room  ON token_usage(channel, room);\n"
+    "\n"
+    "CREATE TABLE IF NOT EXISTS inbox_items (\n"
+    "    id          BIGSERIAL PRIMARY KEY,\n"
+    "    created_at  BIGINT NOT NULL,\n"
+    "    updated_at  BIGINT NOT NULL,\n"
+    "    session_key TEXT,\n"
+    "    agent       TEXT,\n"
+    "    kind        TEXT NOT NULL,\n"
+    "    title       TEXT NOT NULL,\n"
+    "    body        TEXT,\n"
+    "    state       TEXT NOT NULL,\n"
+    "    priority    TEXT NOT NULL,\n"
+    "    due_at      BIGINT NOT NULL DEFAULT 0,\n"
+    "    links       TEXT,\n"
+    "    answered_at BIGINT NOT NULL DEFAULT 0,\n"
+    "    answer      TEXT\n"
+    ");\n"
+    "\n"
+    "CREATE INDEX IF NOT EXISTS idx_inbox_state   ON inbox_items(state);\n"
+    "CREATE INDEX IF NOT EXISTS idx_inbox_created ON inbox_items(created_at);\n"
+    "CREATE INDEX IF NOT EXISTS idx_inbox_session ON inbox_items(session_key);\n";
 
 /* ================================================================= */
 /* Private structure                                                  */
@@ -1194,6 +1215,300 @@ postgres_query_token_usage(
     return rows;
 }
 
+/* ================================================================= */
+/* Inbox (Since 0.25.0)                                               */
+/* ================================================================= */
+
+#define PG_INBOX_COLS \
+    "id, created_at, updated_at, session_key, agent, kind, title, body, " \
+    "state, priority, due_at, links, answered_at, answer"
+
+static LcDbInboxItem *
+pg_inbox_row(PGresult *res, gint ri)
+{
+    return lc_db_inbox_item_new(
+        g_ascii_strtoll(PQgetvalue(res, ri, 0), NULL, 10),
+        g_ascii_strtoll(PQgetvalue(res, ri, 1), NULL, 10),
+        g_ascii_strtoll(PQgetvalue(res, ri, 2), NULL, 10),
+        pg_getval(res, ri, 3),
+        pg_getval(res, ri, 4),
+        pg_getval(res, ri, 5),
+        pg_getval(res, ri, 6),
+        pg_getval(res, ri, 7),
+        pg_getval(res, ri, 8),
+        pg_getval(res, ri, 9),
+        g_ascii_strtoll(PQgetvalue(res, ri, 10), NULL, 10),
+        pg_getval(res, ri, 11),
+        g_ascii_strtoll(PQgetvalue(res, ri, 12), NULL, 10),
+        pg_getval(res, ri, 13));
+}
+
+static gint64
+postgres_add_inbox_item(
+    LcDatabase  *base,
+    const gchar *session_key,
+    const gchar *agent,
+    const gchar *kind,
+    const gchar *title,
+    const gchar *body,
+    const gchar *priority,
+    gint64       due_at,
+    const gchar *links,
+    gint64       created_at,
+    GError     **error
+){
+    LcPostgresDatabase *self = LC_POSTGRES_DATABASE(base);
+    PGresult           *res;
+    g_autofree gchar   *ts_str  = NULL;
+    g_autofree gchar   *due_str = NULL;
+    const gchar        *params[9];
+    gint64              new_id = 0;
+
+    g_return_val_if_fail(self->conn != NULL, 0);
+
+    if (created_at <= 0)
+        created_at = g_get_real_time() / G_USEC_PER_SEC;
+    if (kind == NULL)
+        kind = LC_INBOX_KIND_NOTE;
+    if (priority == NULL)
+        priority = LC_INBOX_PRIORITY_NORMAL;
+
+    ts_str  = g_strdup_printf("%" G_GINT64_FORMAT, created_at);
+    due_str = g_strdup_printf("%" G_GINT64_FORMAT, due_at > 0 ? due_at : 0);
+
+    params[0] = ts_str;
+    params[1] = session_key;     /* NULL passes SQL NULL */
+    params[2] = agent;
+    params[3] = kind;
+    params[4] = null_safe(title);
+    params[5] = body;
+    params[6] = priority;
+    params[7] = due_str;
+    params[8] = links;
+
+    g_mutex_lock(&self->lock);
+    /* RETURNING id rather than a follow-up lastval(): the caller needs
+     * the id and a second round trip could race another writer. */
+    res = PQexecParams(self->conn,
+        "INSERT INTO inbox_items "
+        "(created_at, updated_at, session_key, agent, kind, title, body, "
+        " state, priority, due_at, links, answered_at, answer) "
+        "VALUES ($1, $1, $2, $3, $4, $5, $6, '" LC_INBOX_STATE_NEW "', "
+        "        $7, $8, $9, 0, NULL) "
+        "RETURNING id",
+        9, NULL, params, NULL, NULL, 0);
+
+    if (PQresultStatus(res) != PGRES_TUPLES_OK || PQntuples(res) < 1) {
+        set_pg_error(error, self->conn, "add_inbox_item");
+        PQclear(res);
+        g_mutex_unlock(&self->lock);
+        return 0;
+    }
+
+    new_id = g_ascii_strtoll(PQgetvalue(res, 0, 0), NULL, 10);
+    PQclear(res);
+    g_mutex_unlock(&self->lock);
+    return new_id;
+}
+
+static GPtrArray *
+postgres_query_inbox_items(
+    LcDatabase  *base,
+    const gchar *state,
+    const gchar *kind,
+    const gchar *session_key,
+    gint64       since,
+    gint         limit,
+    GError     **error
+){
+    LcPostgresDatabase *self = LC_POSTGRES_DATABASE(base);
+    GString            *sql;
+    GPtrArray          *param_values;
+    g_autofree gchar   *since_str = NULL;
+    g_autofree gchar   *limit_str = NULL;
+    PGresult           *res;
+    GPtrArray          *rows;
+    gint                ntuples, ri;
+    gint                param_idx = 1;
+
+    g_return_val_if_fail(self->conn != NULL, NULL);
+
+    sql = g_string_new("SELECT " PG_INBOX_COLS
+                       " FROM inbox_items WHERE 1=1");
+    param_values = g_ptr_array_new();
+
+    if (state != NULL) {
+        g_string_append_printf(sql, " AND state = $%d", param_idx++);
+        g_ptr_array_add(param_values, (gpointer)state);
+    }
+    if (kind != NULL) {
+        g_string_append_printf(sql, " AND kind = $%d", param_idx++);
+        g_ptr_array_add(param_values, (gpointer)kind);
+    }
+    if (session_key != NULL) {
+        g_string_append_printf(sql, " AND session_key = $%d", param_idx++);
+        g_ptr_array_add(param_values, (gpointer)session_key);
+    }
+    if (since > 0) {
+        since_str = g_strdup_printf("%" G_GINT64_FORMAT, since);
+        g_string_append_printf(sql, " AND created_at >= $%d", param_idx++);
+        g_ptr_array_add(param_values, since_str);
+    }
+
+    g_string_append(sql, " ORDER BY created_at DESC, id DESC");
+
+    if (limit > 0) {
+        limit_str = g_strdup_printf("%d", limit);
+        g_string_append_printf(sql, " LIMIT $%d", param_idx++);
+        g_ptr_array_add(param_values, limit_str);
+    }
+
+    g_mutex_lock(&self->lock);
+    res = PQexecParams(self->conn, sql->str,
+                       (gint)param_values->len, NULL,
+                       (const gchar * const *)param_values->pdata,
+                       NULL, NULL, 0);
+
+    g_string_free(sql, TRUE);
+    g_ptr_array_unref(param_values);
+
+    if (PQresultStatus(res) != PGRES_TUPLES_OK) {
+        set_pg_error(error, self->conn, "query_inbox_items");
+        PQclear(res);
+        g_mutex_unlock(&self->lock);
+        return NULL;
+    }
+
+    ntuples = PQntuples(res);
+    rows = g_ptr_array_new_with_free_func(
+        (GDestroyNotify)lc_db_inbox_item_free);
+
+    for (ri = 0; ri < ntuples; ri++)
+        g_ptr_array_add(rows, pg_inbox_row(res, ri));
+
+    PQclear(res);
+    g_mutex_unlock(&self->lock);
+    return rows;
+}
+
+static LcDbInboxItem *
+postgres_get_inbox_item(LcDatabase *base, gint64 id, GError **error)
+{
+    LcPostgresDatabase *self = LC_POSTGRES_DATABASE(base);
+    PGresult           *res;
+    g_autofree gchar   *id_str = NULL;
+    const gchar        *params[1];
+    LcDbInboxItem      *row = NULL;
+
+    g_return_val_if_fail(self->conn != NULL, NULL);
+
+    id_str    = g_strdup_printf("%" G_GINT64_FORMAT, id);
+    params[0] = id_str;
+
+    g_mutex_lock(&self->lock);
+    res = PQexecParams(self->conn,
+        "SELECT " PG_INBOX_COLS " FROM inbox_items WHERE id = $1",
+        1, NULL, params, NULL, NULL, 0);
+
+    if (PQresultStatus(res) != PGRES_TUPLES_OK) {
+        set_pg_error(error, self->conn, "get_inbox_item");
+        PQclear(res);
+        g_mutex_unlock(&self->lock);
+        return NULL;
+    }
+
+    /* No row is a NULL return with no error, matching sqlite. */
+    if (PQntuples(res) > 0)
+        row = pg_inbox_row(res, 0);
+
+    PQclear(res);
+    g_mutex_unlock(&self->lock);
+    return row;
+}
+
+static gboolean
+postgres_update_inbox_item(
+    LcDatabase  *base,
+    gint64       id,
+    const gchar *state,
+    const gchar *answer,
+    gint64       answered_at,
+    GError     **error
+){
+    LcPostgresDatabase *self = LC_POSTGRES_DATABASE(base);
+    GString            *sql;
+    GPtrArray          *param_values;
+    g_autofree gchar   *now_str = NULL;
+    g_autofree gchar   *ans_str = NULL;
+    g_autofree gchar   *id_str  = NULL;
+    PGresult           *res;
+    gint                param_idx = 1;
+    gint64              now;
+    gboolean            changed;
+
+    g_return_val_if_fail(self->conn != NULL, FALSE);
+
+    if (state == NULL && answer == NULL) {
+        g_set_error(error, LC_ERROR, LC_ERROR_API_BAD_REQUEST,
+                    "update_inbox_item: nothing to update");
+        return FALSE;
+    }
+
+    now     = g_get_real_time() / G_USEC_PER_SEC;
+    now_str = g_strdup_printf("%" G_GINT64_FORMAT, now);
+    id_str  = g_strdup_printf("%" G_GINT64_FORMAT, id);
+
+    param_values = g_ptr_array_new();
+    sql = g_string_new("UPDATE inbox_items SET updated_at = $1");
+    g_ptr_array_add(param_values, now_str);
+    param_idx++;
+
+    if (state != NULL) {
+        g_string_append_printf(sql, ", state = $%d", param_idx++);
+        g_ptr_array_add(param_values, (gpointer)state);
+    }
+    if (answer != NULL) {
+        ans_str = g_strdup_printf("%" G_GINT64_FORMAT,
+                                  answered_at > 0 ? answered_at : now);
+        g_string_append_printf(sql, ", answer = $%d, answered_at = $%d",
+                               param_idx, param_idx + 1);
+        param_idx += 2;
+        g_ptr_array_add(param_values, (gpointer)answer);
+        g_ptr_array_add(param_values, ans_str);
+    }
+    g_string_append_printf(sql, " WHERE id = $%d", param_idx++);
+    g_ptr_array_add(param_values, id_str);
+
+    g_mutex_lock(&self->lock);
+    res = PQexecParams(self->conn, sql->str,
+                       (gint)param_values->len, NULL,
+                       (const gchar * const *)param_values->pdata,
+                       NULL, NULL, 0);
+
+    g_string_free(sql, TRUE);
+    g_ptr_array_unref(param_values);
+
+    if (PQresultStatus(res) != PGRES_COMMAND_OK) {
+        set_pg_error(error, self->conn, "update_inbox_item");
+        PQclear(res);
+        g_mutex_unlock(&self->lock);
+        return FALSE;
+    }
+
+    changed = (g_ascii_strtoll(PQcmdTuples(res), NULL, 10) > 0);
+    PQclear(res);
+    g_mutex_unlock(&self->lock);
+
+    /* Same contract as sqlite: a missing id is an error, not a no-op. */
+    if (!changed) {
+        g_set_error(error, LC_ERROR, LC_ERROR_API_NOT_FOUND,
+                    "No inbox item with id %" G_GINT64_FORMAT, id);
+        return FALSE;
+    }
+
+    return TRUE;
+}
+
 static void
 lc_postgres_database_class_init(LcPostgresDatabaseClass *klass)
 {
@@ -1236,6 +1551,11 @@ lc_postgres_database_iface_init(LcDatabaseInterface *iface)
     iface->query_skill_runs   = postgres_query_skill_runs;
     iface->add_token_usage    = postgres_add_token_usage;
     iface->query_token_usage  = postgres_query_token_usage;
+
+    iface->add_inbox_item     = postgres_add_inbox_item;
+    iface->query_inbox_items  = postgres_query_inbox_items;
+    iface->get_inbox_item     = postgres_get_inbox_item;
+    iface->update_inbox_item  = postgres_update_inbox_item;
     iface->query_audit     = postgres_query_audit;
 }
 

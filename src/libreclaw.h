@@ -106,6 +106,7 @@
 #include "api/lc-api-key.h"
 #include "api/lc-api-alias.h"
 #include "api/lc-api-server.h"
+#include "session/lc-session-mcp.h"
 
 #include "bridge/lc-bridge-proto.h"
 #include "bridge/lc-bridge-mcp-endpoint.h"

@@ -1,0 +1,236 @@
+* libreclaw-mcp-server
+Added in *libreclaw 0.25.0*.
+
+=libreclaw-mcp-server= exposes a running libreclaw instance to any MCP-speaking client as a set of tools, filtered by an explicit allow/deny policy. It is how a Claude Code or opencode session --- or any other MCP client --- inspects and drives the daemon: read its status, list sessions and skills, query token spend, file work to background subagents, send messages into channels.
+
+It speaks stdio MCP on one side and libreclaw's REST API on the other. It holds no state of its own.
+
+#+begin_example
+┌────────────────┐ stdio MCP ┌──────────────────────┐ HTTP/REST ┌───────────┐
+│ any MCP client │ ────────► │ libreclaw-mcp-server │ ────────► │ libreclaw │
+│ (claude-code,  │           │     (this binary)    │           │  /api/v1  │
+│  opencode, …)  │           └──────────────────────┘           └───────────┘
+└────────────────┘
+#+end_example
+
+** Which MCP server do I want?
+Three now ship, and they are not interchangeable:
+
+| Binary / subcommand      | Since  | Exposes                                                    | Use when                                                            |
+|--------------------------+--------+------------------------------------------------------------+---------------------------------------------------------------------|
+| =libreclaw-mcp-server=   | 0.25.0 | libreclaw's own REST surface, scope-filtered                | You want an agent to see and drive the *daemon itself*              |
+| =libreclaw-bridge-mcp=   | 0.21.0 | Tools hosted by connected /bridges/ (cmacs, workstations)   | You want an agent to reach tools living on someone else's machine   |
+| =libreclaw_client mcp=   | 0.19.0 | A fixed 14-tool operator control plane, unscoped            | Ad-hoc operator use; predates the policy machinery below            |
+
+Only =libreclaw-mcp-server= has scope filtering. If an agent is going to hold the connection unattended, it is the one you want.
+
+** Invocation
+#+begin_src sh
+libreclaw-mcp-server \
+    --api-url http://127.0.0.1:8081 \
+    --token-env LIBRECLAW_API_TOKEN \
+    --allow status,costs,skills
+#+end_src
+
+| Flag              | Default                    | Notes                                                  |
+|-------------------+----------------------------+--------------------------------------------------------|
+| =--allow LIST=    | /unset/                    | Expose *only* these tools/categories. CSV, repeatable   |
+| =--dont-allow LIST= | /unset/                  | Expose everything *except* these. CSV, repeatable       |
+| =--allow-all=     | off                        | Expose every tool, destructive included                 |
+| =--list-tools=    | ---                        | Print the table under the current policy and exit 0     |
+| =--api-url URL=   | =http://127.0.0.1:8081=    | libreclaw REST base URL                                 |
+| =--token TOKEN=   | /none/                     | Bearer token inline (visible in =ps=)                   |
+| =--token-env VAR= | =LIBRECLAW_API_TOKEN=      | Env var holding the bearer token (preferred)            |
+
+Exit codes: =0= clean (including a client closing stdin, the normal MCP-stdio teardown), =2= usage error, =1= runtime failure.
+
+*** Resolving the URL and token
+Both fall back through several sources, first hit wins:
+
+- URL: =--api-url= → =$LIBRECLAW_API_URL= → =url:= in =~/.libreclaw/client.yaml= → =http://127.0.0.1:8081=
+- Token: =--token= → =$LIBRECLAW_API_TOKEN= (or whatever =--token-env= names) → =$LIBRECLAW_API_KEY= → =key:= in =~/.libreclaw/client.yaml=
+
+If no token resolves, the server exits =2= before opening a transport rather than starting up and failing every call.
+
+** Scoping
+The tool set is not uniformly safe. =subagent_dispatch= runs an arbitrary shell command on the daemon host; =reload_config= re-reads config under a live daemon; =send_message= speaks into real chat rooms as you. An MCP client wired up carelessly should not inherit any of that, so the *default policy with no flags is every read-only tool and nothing else*.
+
+| Policy               | Effect                                                          |
+|----------------------+------------------------------------------------------------------|
+| /(no flags)/         | Every tool marked read-only. 22 of 38 today                      |
+| =--allow LIST=       | Only what =LIST= names. *Replaces* the default, does not extend it |
+| =--dont-allow LIST=  | Everything except what =LIST= names --- i.e. =--allow-all= minus =LIST= |
+| =--allow-all=        | All 38 tools                                                     |
+
+Both lists accept *tool names and category names interchangeably*, are case-insensitive, tolerate whitespace, and accept CSV and repetition as equivalent:
+
+#+begin_src sh
+# these three are identical
+--allow status,costs,get_metrics
+--allow status --allow costs --allow get_metrics
+--allow " Status , COSTS " --allow get_metrics
+#+end_src
+
+Naming a single tool never implies its category. =--dont-allow subagent_dispatch= blocks that one tool and leaves =subagent_list=, =subagent_status= and =subagent_reap= available; =--dont-allow subagent= blocks all four.
+
+*** Errors are loud on purpose
+- =--allow= together with =--dont-allow= --- usage error, exit =2=. There is no sensible composition of the two.
+- =--allow= together with =--allow-all= --- usage error, exit =2=.
+- Either flag present but empty (=--allow ""=) --- usage error, exit =2=.
+- *An unrecognised tool or category name in either list is a usage error*, not a silent no-op.
+
+That last one matters more than it looks. If a typo in =--dont-allow= were ignored, =--dont-allow subagnet= would start a server happily exposing =subagent_dispatch= to a client the operator believed was blocked. A policy flag that silently does nothing is worse than one that refuses to start.
+
+Filtered tools are *never registered*, not registered-then-removed. A client's =tools/list= cannot see them and =tools/call= on one is an unknown-tool error.
+
+*** Scoping is two gates, not one
+The policy controls what the *server offers*. The API key's scopes still control what the *daemon permits*. A server started with =--allow-all= but holding a =read=-only key will advertise =reload_config= and get a 403 when it is called.
+
+Set both. The policy is the one an operator can audit at a glance with =--list-tools=; the key scopes are the one that actually holds if the policy is wrong.
+
+** Tools
+Access column: =read= is read-only, =write= mutates state, =destruct= may cause irreversible or costly side effects. =read= is what the default policy admits, and is published to clients as =readOnlyHint=; =destruct= is published as =destructiveHint=.
+
+| Tool                      | Category    | Access   | REST scope required     |
+|---------------------------+-------------+----------+--------------------------|
+| =whoami=                  | =status=    | read     | /none/                   |
+| =health=                  | =status=    | read     | /none/                   |
+| =ready=                   | =status=    | read     | /none/                   |
+| =get_status=              | =status=    | read     | =read=                   |
+| =get_stats=               | =status=    | read     | =read=                   |
+| =list_channels=           | =channels=  | read     | =read=                   |
+| =set_typing=              | =channels=  | write    | =send=                   |
+| =list_sessions=           | =sessions=  | read     | =read=                   |
+| =get_session=             | =sessions=  | read     | =read=                   |
+| =list_messages=           | =sessions=  | read     | =read=                   |
+| =archive_session_history= | =sessions=  | destruct | =sessions.manage=        |
+| =send_message=            | =messaging= | write    | =send=                   |
+| =broadcast=               | =messaging= | write    | =broadcast=              |
+| =inject_message=          | =messaging= | write    | =inject=                 |
+| =list_cron_jobs=          | =cron=      | read     | =read=                   |
+| =run_cron_job=            | =cron=      | write    | =cron.run=               |
+| =list_aliases=            | =aliases=   | read     | =read=                   |
+| =get_alias=               | =aliases=   | read     | =read=                   |
+| =create_alias=            | =aliases=   | write    | =aliases.manage=         |
+| =update_alias=            | =aliases=   | write    | =aliases.manage=         |
+| =delete_alias=            | =aliases=   | destruct | =aliases.manage=         |
+| =subagent_list=           | =subagent=  | read     | =subagent.read=          |
+| =subagent_status=         | =subagent=  | read     | =subagent.read=          |
+| =subagent_dispatch=       | =subagent=  | destruct | =subagent.dispatch=      |
+| =subagent_reap=           | =subagent=  | destruct | =subagent.dispatch=      |
+| =list_skills=             | =skills=    | read     | =read=                   |
+| =skill_runs=              | =skills=    | read     | =read=                   |
+| =run_skill=               | =skills=    | destruct | =skills.run=             |
+| =get_costs=               | =costs=     | read     | =costs=                  |
+| =get_metrics=             | =metrics=   | read     | =metrics=                |
+| =bridge_list_tools=       | =bridge=    | read     | =bridge.read= or =read=  |
+| =bridge_call_tool=        | =bridge=    | write    | =bridge.invoke=          |
+| =inbox_list=              | =inbox=     | read     | =inbox.read=             |
+| =inbox_get=               | =inbox=     | read     | =inbox.read=             |
+| =inbox_create=            | =inbox=     | write    | =inbox.write=            |
+| =inbox_update=            | =inbox=     | write    | =inbox.write=            |
+| =query_audit=             | =audit=     | read     | =read= or =admin=        |
+| =reload_config=           | =admin=     | destruct | =admin=                  |
+
+=--list-tools= prints this table live, with an =ENABLED= column reflecting the flags you passed. Use it to check a policy before wiring it into an agent.
+
+*** Why =run_skill= is =destruct=
+A shell-payload skill is arbitrary command execution, same as =subagent_dispatch=. It is doubly gated --- the =skills.run= scope *and* =skills.execution.enabled= in config, which is off by default because anything dropped into the watched skills directory is loaded automatically. An AI-prompt skill just returns its prompt and is harmless, but the tool is one tool and is classified by its worst case.
+
+*** Why =subagent_dispatch= is =destruct=
+It is not destructive in the "deletes your data" sense. It hands a string to =bash -c= on the daemon host, unquoted. Anything an MCP client can put in that string, the daemon will run. Treat the =subagent= category as equivalent to shell access and grant it only where you would grant shell access.
+
+** =.mcp.json= entries
+Read-only introspection --- safe to leave connected unattended:
+
+#+begin_src json
+{
+  "mcpServers": {
+    "libreclaw": {
+      "command": "libreclaw-mcp-server",
+      "args": ["--api-url", "http://127.0.0.1:8081",
+                "--token-env", "LIBRECLAW_API_TOKEN"]
+    }
+  }
+}
+#+end_src
+
+Everything except shell-equivalent and admin tools:
+
+#+begin_src json
+{
+  "mcpServers": {
+    "libreclaw": {
+      "command": "libreclaw-mcp-server",
+      "args": ["--dont-allow", "subagent,admin",
+                "--token-env", "LIBRECLAW_API_TOKEN"]
+    }
+  }
+}
+#+end_src
+
+The token is read from the environment of the spawning process. If your MCP client supports a per-server =env= block, prefer putting it there over exporting it into your whole shell.
+
+** Context cost
+Every tool definition rides in the model's context on *every turn*, and these carry schemas and descriptions. The default read-only set is 22 tools; =--allow-all= is 38. That cost is recurring and paid on every message, so prefer the narrowest =--allow= list that does the job over =--dont-allow= with a couple of exclusions.
+
+** Testing
+| Test                  | Coverage                                                                                                                   |
+|-----------------------+-----------------------------------------------------------------------------------------------------------------------------|
+| =test-mcp-server.c=   | 15 cases. Policy: default read-only set, =--allow-all=, allow-by-category, allow-by-name, CSV/repetition equivalence, =--dont-allow= by category and by single tool, conflicting flags, unknown names, empty lists, case-insensitivity, whitespace. Live: full stdio JSON-RPC round trip against a real =LcApiServer= --- =initialize= → =tools/list= → =tools/call=, plus unknown-tool and missing-argument handling, plus proof that key scopes are still enforced when the policy is wide open |
+
+The policy tests spawn the real binary and assert on =--list-tools= output --- the same thing an operator reads --- rather than on internal state.
+
+** Per-session provisioning (Since 0.25.0)
+Everything above assumes an operator wiring the server into their own MCP client. LibreClaw can also do it automatically for the sessions it spawns, so an agent answering a Matrix message can file an inbox item, check its own subagent jobs, or read its own token spend --- without anyone configuring anything per session.
+
+Off by default. Enabling it hands every spawned session a live credential for the running daemon, which should be a deliberate act:
+
+#+begin_src yaml
+mcp:
+  session_provisioning:
+    enabled: true
+    # command: libreclaw-mcp-server     # default; resolved via PATH
+    # api_url: http://127.0.0.1:8081    # default: the port the API actually bound
+    # allow: status,inbox,costs         # default: the server's read-only policy
+    # ttl_seconds: 86400                # default: 0, no expiry
+#+end_src
+
+*** What gets minted
+A *random* credential per session, bound to that session. Not the session key: session keys look like =matrix:!room:server:@user=, everyone in the room knows one, and agents quote their own context into chat constantly --- deriving the secret from it would make the secret public by construction.
+
+A bound key is confined to its own session's inbox items and subagent jobs. It cannot widen that by naming another session in a request, and a cross-session read answers =404= rather than =403= (see [[file:api.org][REST API]]).
+
+Default scopes are =read=, =inbox.read=, =inbox.write=, =subagent.read= --- deliberately *not* =subagent.dispatch=, =skills.run= or =admin=.
+
+*** Where the config goes
+=$XDG_RUNTIME_DIR/libreclaw/mcp-<uuid>.json=, directory =0700=, file =0600=, created with =O_EXCL= so there is no window where the token is world-readable. Unlinked when the session is reaped and on shutdown.
+
+*Not* the agent workspace. A workspace =.mcp.json= is user-authored, usually git-tracked, and shared by every session --- concurrent sessions would race on it. The file is named by UUID rather than session key, both because session keys contain =:=, =!= and =@= and because a room and user id have no business in a path.
+
+The token rides in the config's own =env= block rather than the daemon's environment, so it is not inherited by every other MCP server the session spawns.
+
+*** Provider support
+| Provider       | =--mcp-config= | Result                                |
+|----------------+----------------+---------------------------------------|
+| =claude-code=  | yes            | provisioned                           |
+| =claude-tmux=  | yes            | provisioned                           |
+| =opencode=     | *no*           | no callback surface; session still works |
+
+=opencode run= has no =--mcp-config= flag. Those sessions fall back to opencode's own global MCP config or to nothing. This is stated rather than papered over.
+
+The config is emitted *additively* --- no =--strict-mcp-config= --- so a session keeps whatever servers its workspace already declares and gains this one.
+
+*** Re-minting
+The CLI client is rebuilt on every message when a per-room provider override or smart routing is active. The config path is re-applied on every rebuild from a single code path, because a per-branch copy is exactly how a session silently loses its callback after the first model swap.
+
+Re-minting for a session *replaces* its previous key rather than adding one, so there is never more than one live credential per session.
+
+*** Reload safety
+Ephemeral session keys live in a separate array from the ones =credentials_file= loads. =lc_api_server_load_credentials()= clears the file-loaded array wholesale, so without that separation an unrelated config reload would log out every running session.
+
+** Limitations
+- *stdio transport only.* mcp-glib also supports HTTP, WebSocket and Unix sockets; none are wired up here.
+- *No MCP resources or prompts*, only tools.
+- *Session scoping covers inbox and subagent reads only.* A session-bound key is confined for those; other endpoints are gated by scope alone.
+- Anything written to stdout would corrupt the JSON-RPC stream, so all diagnostics go to stderr. =--list-tools= prints and exits before any transport exists.

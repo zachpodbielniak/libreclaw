@@ -305,11 +305,83 @@ test_page_data_is_escaped_end_to_end(void)
 }
 
 /* ================================================================= */
+/* Inbox page (Since 0.25.0)                                          */
+/* ================================================================= */
+
+static void
+test_inbox_nav_present(void)
+{
+    g_autofree gchar *page = lc_dash_page("inbox", "Inbox", "<p>x</p>", 0);
+
+    /* The page is only reachable if the nav names it. */
+    g_assert_nonnull(strstr(page, "/inbox"));
+    g_assert_nonnull(strstr(page, "Inbox"));
+}
+
+/*
+ * An inbox title comes straight from an agent, and an agent's input
+ * comes straight from a Matrix room.  This is the same escaping
+ * regression as the audit page, on a newer surface.
+ */
+static void
+test_inbox_title_is_escaped(void)
+{
+    LcDatabase        *db = create_test_db();
+    g_autoptr(GObject) obj = G_OBJECT(db);
+    GError            *error = NULL;
+    g_autoptr(GPtrArray) rows = NULL;
+    LcDbInboxItem     *it;
+    g_autofree gchar  *escaped = NULL;
+
+    g_assert_cmpint(lc_database_add_inbox_item(db, NULL, "<b>agent</b>",
+        LC_INBOX_KIND_ISSUE, "<script>alert(1)</script>",
+        "body \" with quotes", LC_INBOX_PRIORITY_HIGH, 0, NULL, 0,
+        &error), >, 0);
+    g_assert_no_error(error);
+
+    rows = lc_database_query_inbox_items(db, NULL, NULL, NULL, 0, 10,
+                                          &error);
+    g_assert_no_error(error);
+    g_assert_cmpuint(rows->len, ==, 1);
+
+    it = g_ptr_array_index(rows, 0);
+
+    escaped = lc_dash_escape(it->title);
+    g_assert_null(strstr(escaped, "<script"));
+
+    {
+        g_autofree gchar *agent = lc_dash_escape(it->agent);
+        g_assert_null(strstr(agent, "<b>"));
+    }
+    {
+        g_autofree gchar *body = lc_dash_escape(it->body);
+        g_assert_null(strstr(body, "\""));
+    }
+}
+
+static void
+test_inbox_page_renders_without_database(void)
+{
+    LcDashPages *pages;
+
+    /* The dashboard is built before the database is attached, so the
+     * page must render an empty state rather than crashing. */
+    pages = lc_dash_pages_new(NULL, NULL, NULL, NULL, NULL, NULL, 0);
+    g_assert_nonnull(pages);
+    lc_dash_pages_free(pages);
+}
+
+/* ================================================================= */
 
 int
 main(int argc, char *argv[])
 {
     g_test_init(&argc, &argv, NULL);
+
+    g_test_add_func("/dashboard/inbox/nav", test_inbox_nav_present);
+    g_test_add_func("/dashboard/inbox/escapes", test_inbox_title_is_escaped);
+    g_test_add_func("/dashboard/inbox/no-database",
+                    test_inbox_page_renders_without_database);
 
     g_test_add_func("/dashboard/escape/basic", test_escape_basic);
     g_test_add_func("/dashboard/escape/null", test_escape_null_is_empty);

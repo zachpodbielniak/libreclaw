@@ -154,6 +154,10 @@ struct _LcApiServer {
     LcSkillManager   *skill_manager;
 
     GPtrArray        *api_keys;        /* element-type LcApiKey */
+    /* Session-minted keys live apart from file-loaded ones so a config
+     * reload, which wipes api_keys wholesale, cannot revoke every live
+     * session's token as a side effect. */
+    GPtrArray        *ephemeral_keys;  /* element-type LcApiKey */
     GHashTable       *aliases;         /* name -> LcApiAlias* (owned copies) */
     GHashTable       *rate_buckets;    /* key_name -> RateBucket* */
     GPtrArray        *sse_clients;     /* element-type SoupServerMessage* */
@@ -232,6 +236,42 @@ send_json_error(SoupServerMessage *msg,
     g_object_unref(b);
 
     send_json_response(msg, status_code, json_str);
+}
+
+/* JSON has no "absent string": a NULL member would have to be null,
+ * and every consumer here treats "" and absent identically. */
+static const gchar *
+null_str(const gchar *s)
+{
+    return s != NULL ? s : "";
+}
+
+/*
+ * Record a skill activation, best-effort.  A failure to write history
+ * must never turn a successful call into an error response -- the run
+ * happened either way, and losing the audit row is the lesser problem.
+ */
+static void
+record_skill_run(LcApiServer *self,
+                 const gchar *skill_name,
+                 const gchar *session_key,
+                 const gchar *channel,
+                 const gchar *room,
+                 const gchar *trigger,
+                 const gchar *outcome)
+{
+    g_autoptr(GError) error = NULL;
+
+    if (self->database == NULL || !lc_database_is_open(self->database))
+        return;
+
+    if (!lc_database_add_skill_run(self->database, skill_name, session_key,
+                                    channel, room, NULL, trigger, outcome,
+                                    NULL, 0, &error))
+    {
+        g_debug("api: could not record skill run for '%s': %s",
+                skill_name, error != NULL ? error->message : "unknown");
+    }
 }
 
 static void
@@ -342,15 +382,31 @@ authenticate_request(LcApiServer       *self,
     if (token == NULL || token[0] == '\0')
         return NULL;
 
-    if (self->api_keys == NULL)
-        return NULL;
+    if (self->api_keys != NULL) {
+        for (i = 0; i < self->api_keys->len; i++) {
+            const LcApiKey *ak;
 
-    for (i = 0; i < self->api_keys->len; i++) {
-        const LcApiKey *ak;
+            ak = (const LcApiKey *)g_ptr_array_index(self->api_keys, i);
+            if (g_str_equal(lc_api_key_get_key(ak), token))
+                return ak;
+        }
+    }
 
-        ak = (const LcApiKey *)g_ptr_array_index(self->api_keys, i);
-        if (g_str_equal(lc_api_key_get_key(ak), token))
+    if (self->ephemeral_keys != NULL) {
+        for (i = 0; i < self->ephemeral_keys->len; i++) {
+            const LcApiKey *ak;
+
+            ak = (const LcApiKey *)g_ptr_array_index(self->ephemeral_keys,
+                                                      i);
+            if (!g_str_equal(lc_api_key_get_key(ak), token))
+                continue;
+            /* An expired token is not a match.  Treating it as one and
+             * relying on the reap loop to remove it would leave a window
+             * where a dead session's key still works. */
+            if (lc_api_key_is_expired(ak, 0))
+                return NULL;
             return ak;
+        }
     }
 
     return NULL;
@@ -1660,6 +1716,653 @@ handle_skill_runs(LcApiServer       *self,
     g_object_unref(b);
 
     send_json_response(msg, 200, json_str);
+}
+
+/* Defined with the subagent handlers below; handle_skill_run needs it
+ * to gate shell-payload skills. */
+static gboolean subagent_available(LcApiServer *self,
+                                   SoupServerMessage *msg);
+
+/* ------------------------------------------------------------------ */
+/* Endpoint handlers: whoami (Since 0.25.0)                            */
+/* ------------------------------------------------------------------ */
+
+/*
+ * A caller cannot otherwise discover what its own key is allowed to do:
+ * every other endpoint answers "403" or "here is the data", so probing
+ * the surface means deliberately triggering failures.  An MCP server in
+ * particular wants this at startup, to advertise only the tools its key
+ * can actually use.
+ */
+static void
+handle_whoami(LcApiServer *self, SoupServerMessage *msg,
+              const LcApiKey *ak)
+{
+    JsonBuilder      *b;
+    JsonNode         *root;
+    g_autofree gchar *json_str = NULL;
+    GStrv             scopes;
+    gsize             i;
+
+    b = json_builder_new();
+    json_builder_begin_object(b);
+
+    json_builder_set_member_name(b, "name");
+    json_builder_add_string_value(b, null_str(lc_api_key_get_name(ak)));
+
+    json_builder_set_member_name(b, "scopes");
+    json_builder_begin_array(b);
+    scopes = lc_api_key_get_scopes(ak);
+    for (i = 0; scopes != NULL && scopes[i] != NULL; i++)
+        json_builder_add_string_value(b, scopes[i]);
+    json_builder_end_array(b);
+
+    /* Capability summary, so a client does not have to reimplement the
+     * wildcard rule to know what it can call. */
+    json_builder_set_member_name(b, "can");
+    json_builder_begin_object(b);
+    {
+        static const gchar * const checked[] = {
+            "read", "send", "broadcast", "inject", "sessions.manage",
+            "cron.run", "aliases.manage", "metrics", "admin",
+            "bridge.read", "bridge.invoke", "subagent.read",
+            "subagent.dispatch", "costs", "skills.run",
+            "inbox.read", "inbox.write", NULL
+        };
+        gsize c;
+
+        for (c = 0; checked[c] != NULL; c++) {
+            json_builder_set_member_name(b, checked[c]);
+            json_builder_add_boolean_value(b,
+                lc_api_key_has_scope(ak, checked[c]));
+        }
+    }
+    json_builder_end_object(b);
+
+    json_builder_set_member_name(b, "session_key");
+    json_builder_add_string_value(b,
+        null_str(lc_api_key_get_session_key(ak)));
+
+    json_builder_set_member_name(b, "server_version");
+    json_builder_add_string_value(b, LC_GIT_SHA);
+
+    json_builder_end_object(b);
+
+    root = json_builder_get_root(b);
+    json_str = json_node_to_string(root);
+    json_node_unref(root);
+    g_object_unref(b);
+
+    send_json_response(msg, 200, json_str);
+}
+
+/* ------------------------------------------------------------------ */
+/* Endpoint handlers: audit (Since 0.25.0)                             */
+/* ------------------------------------------------------------------ */
+
+static void
+handle_audit_query(LcApiServer *self, SoupServerMessage *msg,
+                   GHashTable *query)
+{
+    g_autoptr(GPtrArray) rows  = NULL;
+    g_autoptr(GError)    error = NULL;
+    JsonBuilder         *b;
+    JsonNode            *root;
+    g_autofree gchar    *json_str = NULL;
+    const gchar         *action = NULL, *channel = NULL, *sender = NULL;
+    gint64               since = 0;
+    gint                 limit = 200;
+    guint                i;
+
+    if (self->database == NULL || !lc_database_is_open(self->database)) {
+        send_json_error(msg, 503, "Database not available");
+        return;
+    }
+
+    if (query != NULL) {
+        const gchar *v;
+
+        action  = g_hash_table_lookup(query, "action");
+        channel = g_hash_table_lookup(query, "channel");
+        sender  = g_hash_table_lookup(query, "sender");
+
+        v = g_hash_table_lookup(query, "since");
+        if (v != NULL)
+            since = g_ascii_strtoll(v, NULL, 10);
+
+        v = g_hash_table_lookup(query, "limit");
+        if (v != NULL) {
+            limit = (gint)g_ascii_strtoll(v, NULL, 10);
+            /* Clamp rather than honour: the audit log is unbounded and
+             * an unclamped limit turns one request into a heap spike. */
+            if (limit <= 0 || limit > 1000)
+                limit = 200;
+        }
+    }
+
+    rows = lc_database_query_audit(self->database, action, channel, sender,
+                                   since, limit, &error);
+    if (rows == NULL) {
+        send_json_error(msg, 500,
+            error != NULL ? error->message : "Cannot query audit log");
+        return;
+    }
+
+    b = json_builder_new();
+    json_builder_begin_array(b);
+
+    for (i = 0; i < rows->len; i++) {
+        LcDbAuditEntry *e = g_ptr_array_index(rows, i);
+
+        json_builder_begin_object(b);
+        json_builder_set_member_name(b, "id");
+        json_builder_add_int_value(b, e->id);
+        json_builder_set_member_name(b, "timestamp");
+        json_builder_add_int_value(b, e->timestamp);
+        json_builder_set_member_name(b, "action");
+        json_builder_add_string_value(b, null_str(e->action));
+        json_builder_set_member_name(b, "channel");
+        json_builder_add_string_value(b, null_str(e->channel));
+        json_builder_set_member_name(b, "room");
+        json_builder_add_string_value(b, null_str(e->room));
+        json_builder_set_member_name(b, "sender");
+        json_builder_add_string_value(b, null_str(e->sender));
+        json_builder_set_member_name(b, "session_key");
+        json_builder_add_string_value(b, null_str(e->session_key));
+        json_builder_set_member_name(b, "detail");
+        json_builder_add_string_value(b, null_str(e->detail));
+        json_builder_end_object(b);
+    }
+
+    json_builder_end_array(b);
+
+    root = json_builder_get_root(b);
+    json_str = json_node_to_string(root);
+    json_node_unref(root);
+    g_object_unref(b);
+
+    send_json_response(msg, 200, json_str);
+}
+
+/* ------------------------------------------------------------------ */
+/* Endpoint handlers: skill run (Since 0.25.0)                         */
+/* ------------------------------------------------------------------ */
+
+/*
+ * POST /api/v1/skills/{name}/run
+ *
+ * The `skills.run` scope has been documented since 0.24.0 but nothing
+ * checked it, because nothing could run a skill over REST.  This is that
+ * endpoint.
+ *
+ * A shell-payload skill is arbitrary command execution, so it goes
+ * through the subagent -- the same job machinery, the same audit trail,
+ * the same reap semantics -- rather than spawning inline off the HTTP
+ * thread.  It is additionally gated on `skills.execution.enabled`, which
+ * defaults off precisely because anything dropped into the watched
+ * skills directory is loaded automatically.
+ */
+static void
+handle_skill_run(LcApiServer *self, SoupServerMessage *msg,
+                 const gchar *skill_name)
+{
+    g_autoptr(JsonParser) parser = NULL;
+    g_autoptr(GError)     error  = NULL;
+    g_autofree gchar     *job_id = NULL;
+    g_autofree gchar     *json_str = NULL;
+    const LcSkill        *skill;
+    LcSkillPayloadKind    kind;
+    const gchar          *payload;
+    const gchar          *channel = NULL, *room = NULL, *thread = NULL;
+    const gchar          *session_key = NULL;
+    JsonBuilder          *b;
+    JsonNode             *root;
+
+    if (self->skill_manager == NULL) {
+        send_json_error(msg, 503, "Skill manager not available");
+        return;
+    }
+
+    skill = lc_skill_manager_get_skill_by_name(self->skill_manager,
+                                               skill_name);
+    if (skill == NULL) {
+        send_json_error(msg, 404, "Skill not found");
+        return;
+    }
+
+    if (!lc_skill_is_executable(skill)) {
+        send_json_error(msg, 409,
+            "Skill declares no executable payload");
+        return;
+    }
+
+    /* Routing metadata is optional; the body may be absent entirely. */
+    parser = parse_request_body(msg);
+    if (parser != NULL) {
+        JsonNode *rin = json_parser_get_root(parser);
+
+        if (rin != NULL && JSON_NODE_HOLDS_OBJECT(rin)) {
+            JsonObject *obj = json_node_get_object(rin);
+
+            channel     = json_object_get_string_member_with_default(
+                obj, "channel", NULL);
+            room        = json_object_get_string_member_with_default(
+                obj, "room", NULL);
+            thread      = json_object_get_string_member_with_default(
+                obj, "thread", NULL);
+            session_key = json_object_get_string_member_with_default(
+                obj, "session_key", NULL);
+        }
+    }
+
+    kind    = lc_skill_get_payload_kind(skill);
+    payload = lc_skill_get_payload(skill);
+
+    if (kind == LC_SKILL_PAYLOAD_SHELL) {
+        if (self->config == NULL ||
+            !lc_config_get_skills_execution_enabled(self->config))
+        {
+            send_json_error(msg, 403,
+                "Shell skill execution is disabled "
+                "(set skills.execution.enabled)");
+            return;
+        }
+        if (!subagent_available(self, msg))
+            return;
+
+        job_id = lc_subagent_dispatch_full(self->subagent, payload,
+                                           skill_name, channel, room,
+                                           thread, session_key, &error);
+        if (job_id == NULL) {
+            send_json_error(msg, 500,
+                error != NULL ? error->message : "Dispatch failed");
+            record_skill_run(self, skill_name, session_key, channel, room,
+                             "api", "run-failed");
+            return;
+        }
+        record_skill_run(self, skill_name, session_key, channel, room,
+                         "api", "dispatched");
+    } else {
+        /* An AI-prompt skill has no side effect to perform here: the
+         * caller is the thing holding a model.  Hand back the prompt and
+         * record the activation so it shows up in skill history like any
+         * other. */
+        record_skill_run(self, skill_name, session_key, channel, room,
+                         "api", "resolved");
+    }
+
+    b = json_builder_new();
+    json_builder_begin_object(b);
+    json_builder_set_member_name(b, "skill");
+    json_builder_add_string_value(b, skill_name);
+    json_builder_set_member_name(b, "payload_kind");
+    json_builder_add_string_value(b,
+        kind == LC_SKILL_PAYLOAD_SHELL ? "shell" : "ai_prompt");
+    if (job_id != NULL) {
+        json_builder_set_member_name(b, "job_id");
+        json_builder_add_string_value(b, job_id);
+        json_builder_set_member_name(b, "status");
+        json_builder_add_string_value(b, "dispatched");
+    } else {
+        json_builder_set_member_name(b, "prompt");
+        json_builder_add_string_value(b, null_str(payload));
+        json_builder_set_member_name(b, "status");
+        json_builder_add_string_value(b, "resolved");
+    }
+    json_builder_end_object(b);
+
+    root = json_builder_get_root(b);
+    json_str = json_node_to_string(root);
+    json_node_unref(root);
+    g_object_unref(b);
+
+    send_json_response(msg, 200, json_str);
+}
+
+/* ------------------------------------------------------------------ */
+/* Endpoint handlers: inbox (Since 0.25.0)                             */
+/* ------------------------------------------------------------------ */
+
+static void
+inbox_item_to_json(JsonBuilder *b, const LcDbInboxItem *it)
+{
+    json_builder_begin_object(b);
+    json_builder_set_member_name(b, "id");
+    json_builder_add_int_value(b, it->id);
+    json_builder_set_member_name(b, "created_at");
+    json_builder_add_int_value(b, it->created_at);
+    json_builder_set_member_name(b, "updated_at");
+    json_builder_add_int_value(b, it->updated_at);
+    json_builder_set_member_name(b, "session_key");
+    json_builder_add_string_value(b, null_str(it->session_key));
+    json_builder_set_member_name(b, "agent");
+    json_builder_add_string_value(b, null_str(it->agent));
+    json_builder_set_member_name(b, "kind");
+    json_builder_add_string_value(b, null_str(it->kind));
+    json_builder_set_member_name(b, "title");
+    json_builder_add_string_value(b, null_str(it->title));
+    json_builder_set_member_name(b, "body");
+    json_builder_add_string_value(b, null_str(it->body));
+    json_builder_set_member_name(b, "state");
+    json_builder_add_string_value(b, null_str(it->state));
+    json_builder_set_member_name(b, "priority");
+    json_builder_add_string_value(b, null_str(it->priority));
+    json_builder_set_member_name(b, "due_at");
+    json_builder_add_int_value(b, it->due_at);
+    json_builder_set_member_name(b, "links");
+    json_builder_add_string_value(b, null_str(it->links));
+    json_builder_set_member_name(b, "answered_at");
+    json_builder_add_int_value(b, it->answered_at);
+    json_builder_set_member_name(b, "answer");
+    json_builder_add_string_value(b, null_str(it->answer));
+    json_builder_end_object(b);
+}
+
+static gboolean
+inbox_db_ready(LcApiServer *self, SoupServerMessage *msg)
+{
+    if (self->database == NULL || !lc_database_is_open(self->database)) {
+        send_json_error(msg, 503, "Database not available");
+        return FALSE;
+    }
+    return TRUE;
+}
+
+/*
+ * Build the "you gave me something that is not in the vocabulary"
+ * message.  Listing the accepted values beats "invalid kind", because
+ * the caller is usually a model that will otherwise guess again.
+ */
+static gchar *
+inbox_vocab_error(const gchar *field, const gchar * const *vocab)
+{
+    g_autofree gchar *joined = g_strjoinv(", ", (GStrv)vocab);
+
+    return g_strdup_printf("Invalid %s; expected one of: %s", field, joined);
+}
+
+static void
+handle_inbox_list(LcApiServer *self, SoupServerMessage *msg,
+                  GHashTable *query, const LcApiKey *ak)
+{
+    g_autoptr(GPtrArray) rows  = NULL;
+    g_autoptr(GError)    error = NULL;
+    JsonBuilder         *b;
+    JsonNode            *root;
+    g_autofree gchar    *json_str = NULL;
+    const gchar         *state = NULL, *kind = NULL, *session_key = NULL;
+    gint64               since = 0;
+    gint                 limit = 200;
+    guint                i;
+
+    if (!inbox_db_ready(self, msg))
+        return;
+
+    if (query != NULL) {
+        const gchar *v;
+
+        state       = g_hash_table_lookup(query, "state");
+        kind        = g_hash_table_lookup(query, "kind");
+        session_key = g_hash_table_lookup(query, "session_key");
+
+        v = g_hash_table_lookup(query, "since");
+        if (v != NULL)
+            since = g_ascii_strtoll(v, NULL, 10);
+
+        v = g_hash_table_lookup(query, "limit");
+        if (v != NULL) {
+            limit = (gint)g_ascii_strtoll(v, NULL, 10);
+            if (limit <= 0 || limit > 1000)
+                limit = 200;
+        }
+    }
+
+    if (state != NULL && !lc_inbox_state_is_valid(state)) {
+        g_autofree gchar *m = inbox_vocab_error("state", lc_inbox_states(NULL));
+        send_json_error(msg, 400, m);
+        return;
+    }
+    if (kind != NULL && !lc_inbox_kind_is_valid(kind)) {
+        g_autofree gchar *m = inbox_vocab_error("kind", lc_inbox_kinds(NULL));
+        send_json_error(msg, 400, m);
+        return;
+    }
+
+    /* A session-bound key sees only its own items, and cannot widen the
+     * filter by passing someone else's session_key. */
+    if (lc_api_key_get_session_key(ak) != NULL)
+        session_key = lc_api_key_get_session_key(ak);
+
+    rows = lc_database_query_inbox_items(self->database, state, kind,
+                                         session_key, since, limit, &error);
+    if (rows == NULL) {
+        send_json_error(msg, 500,
+            error != NULL ? error->message : "Cannot query inbox");
+        return;
+    }
+
+    b = json_builder_new();
+    json_builder_begin_array(b);
+    for (i = 0; i < rows->len; i++)
+        inbox_item_to_json(b, g_ptr_array_index(rows, i));
+    json_builder_end_array(b);
+
+    root = json_builder_get_root(b);
+    json_str = json_node_to_string(root);
+    json_node_unref(root);
+    g_object_unref(b);
+
+    send_json_response(msg, 200, json_str);
+}
+
+static void
+handle_inbox_create(LcApiServer *self, SoupServerMessage *msg,
+                    const LcApiKey *ak)
+{
+    g_autoptr(JsonParser) parser = NULL;
+    g_autoptr(GError)     error  = NULL;
+    g_autofree gchar     *json_str = NULL;
+    JsonObject           *obj;
+    JsonNode             *rin;
+    JsonBuilder          *b;
+    JsonNode             *root;
+    const gchar          *kind, *title, *body, *priority, *links;
+    const gchar          *agent, *session_key;
+    gint64                due_at;
+    gint64                new_id;
+
+    if (!inbox_db_ready(self, msg))
+        return;
+
+    parser = parse_request_body(msg);
+    if (parser == NULL) {
+        send_json_error(msg, 400, "Invalid JSON body");
+        return;
+    }
+    rin = json_parser_get_root(parser);
+    if (rin == NULL || !JSON_NODE_HOLDS_OBJECT(rin)) {
+        send_json_error(msg, 400, "Body must be a JSON object");
+        return;
+    }
+    obj = json_node_get_object(rin);
+
+    title = json_object_get_string_member_with_default(obj, "title", NULL);
+    if (title == NULL || title[0] == '\0') {
+        send_json_error(msg, 400, "'title' is required");
+        return;
+    }
+
+    kind = json_object_get_string_member_with_default(obj, "kind",
+                                                      LC_INBOX_KIND_NOTE);
+    if (!lc_inbox_kind_is_valid(kind)) {
+        g_autofree gchar *m = inbox_vocab_error("kind", lc_inbox_kinds(NULL));
+        send_json_error(msg, 400, m);
+        return;
+    }
+
+    priority = json_object_get_string_member_with_default(
+        obj, "priority", LC_INBOX_PRIORITY_NORMAL);
+    if (!lc_inbox_priority_is_valid(priority)) {
+        g_autofree gchar *m =
+            inbox_vocab_error("priority", lc_inbox_priorities(NULL));
+        send_json_error(msg, 400, m);
+        return;
+    }
+
+    body   = json_object_get_string_member_with_default(obj, "body", NULL);
+    links  = json_object_get_string_member_with_default(obj, "links", NULL);
+    agent  = json_object_get_string_member_with_default(obj, "agent", NULL);
+    due_at = json_object_get_int_member_with_default(obj, "due_at", 0);
+
+    /* A session-bound key stamps its own session and cannot claim
+     * another's; an operator key may say who it is filing on behalf of. */
+    session_key = lc_api_key_get_session_key(ak);
+    if (session_key == NULL)
+        session_key = json_object_get_string_member_with_default(
+            obj, "session_key", NULL);
+    if (agent == NULL)
+        agent = lc_api_key_get_name(ak);
+
+    new_id = lc_database_add_inbox_item(self->database, session_key, agent,
+                                        kind, title, body, priority,
+                                        due_at, links, 0, &error);
+    if (new_id <= 0) {
+        send_json_error(msg, 500,
+            error != NULL ? error->message : "Cannot file inbox item");
+        return;
+    }
+
+    b = json_builder_new();
+    json_builder_begin_object(b);
+    json_builder_set_member_name(b, "id");
+    json_builder_add_int_value(b, new_id);
+    json_builder_set_member_name(b, "state");
+    json_builder_add_string_value(b, LC_INBOX_STATE_NEW);
+    json_builder_end_object(b);
+
+    root = json_builder_get_root(b);
+    json_str = json_node_to_string(root);
+    json_node_unref(root);
+    g_object_unref(b);
+
+    send_json_response(msg, 201, json_str);
+}
+
+static void
+handle_inbox_get(LcApiServer *self, SoupServerMessage *msg,
+                 gint64 id, const LcApiKey *ak)
+{
+    g_autoptr(GError) error = NULL;
+    LcDbInboxItem    *item;
+    JsonBuilder      *b;
+    JsonNode         *root;
+    g_autofree gchar *json_str = NULL;
+    const gchar      *bound;
+
+    if (!inbox_db_ready(self, msg))
+        return;
+
+    item = lc_database_get_inbox_item(self->database, id, &error);
+    if (item == NULL) {
+        if (error != NULL)
+            send_json_error(msg, 500, error->message);
+        else
+            send_json_error(msg, 404, "Inbox item not found");
+        return;
+    }
+
+    /* Cross-session reads answer 404, not 403: confirming an id exists
+     * is itself a leak when the caller is scoped to one session. */
+    bound = lc_api_key_get_session_key(ak);
+    if (bound != NULL && g_strcmp0(bound, item->session_key) != 0) {
+        lc_db_inbox_item_free(item);
+        send_json_error(msg, 404, "Inbox item not found");
+        return;
+    }
+
+    b = json_builder_new();
+    inbox_item_to_json(b, item);
+    lc_db_inbox_item_free(item);
+
+    root = json_builder_get_root(b);
+    json_str = json_node_to_string(root);
+    json_node_unref(root);
+    g_object_unref(b);
+
+    send_json_response(msg, 200, json_str);
+}
+
+static void
+handle_inbox_update(LcApiServer *self, SoupServerMessage *msg,
+                    gint64 id, const LcApiKey *ak)
+{
+    g_autoptr(JsonParser) parser = NULL;
+    g_autoptr(GError)     error  = NULL;
+    JsonObject           *obj;
+    JsonNode             *rin;
+    LcDbInboxItem        *existing;
+    const gchar          *state, *answer;
+    const gchar          *bound;
+    gint64                answered_at;
+
+    if (!inbox_db_ready(self, msg))
+        return;
+
+    parser = parse_request_body(msg);
+    if (parser == NULL) {
+        send_json_error(msg, 400, "Invalid JSON body");
+        return;
+    }
+    rin = json_parser_get_root(parser);
+    if (rin == NULL || !JSON_NODE_HOLDS_OBJECT(rin)) {
+        send_json_error(msg, 400, "Body must be a JSON object");
+        return;
+    }
+    obj = json_node_get_object(rin);
+
+    state  = json_object_get_string_member_with_default(obj, "state", NULL);
+    answer = json_object_get_string_member_with_default(obj, "answer", NULL);
+    answered_at = json_object_get_int_member_with_default(obj,
+                                                          "answered_at", 0);
+
+    if (state == NULL && answer == NULL) {
+        send_json_error(msg, 400,
+            "At least one of 'state' or 'answer' is required");
+        return;
+    }
+    if (state != NULL && !lc_inbox_state_is_valid(state)) {
+        g_autofree gchar *m = inbox_vocab_error("state", lc_inbox_states(NULL));
+        send_json_error(msg, 400, m);
+        return;
+    }
+
+    /* Read first so a session-bound key cannot mutate another session's
+     * item, and so a missing id is a 404 rather than a 500. */
+    existing = lc_database_get_inbox_item(self->database, id, &error);
+    if (existing == NULL) {
+        if (error != NULL)
+            send_json_error(msg, 500, error->message);
+        else
+            send_json_error(msg, 404, "Inbox item not found");
+        return;
+    }
+    bound = lc_api_key_get_session_key(ak);
+    if (bound != NULL && g_strcmp0(bound, existing->session_key) != 0) {
+        lc_db_inbox_item_free(existing);
+        send_json_error(msg, 404, "Inbox item not found");
+        return;
+    }
+    lc_db_inbox_item_free(existing);
+
+    if (!lc_database_update_inbox_item(self->database, id, state, answer,
+                                       answered_at, &error))
+    {
+        send_json_error(msg, 500,
+            error != NULL ? error->message : "Cannot update inbox item");
+        return;
+    }
+
+    send_json_ok(msg, "updated");
 }
 
 /* ------------------------------------------------------------------ */
@@ -3203,6 +3906,104 @@ handle_api_v1(SoupServer        *server,
         goto done;
     }
 
+    /* POST /api/v1/skills/{name}/run */
+    if (g_str_equal(method, "POST") &&
+        g_str_has_prefix(sub, "skills/") &&
+        g_str_has_suffix(sub, "/run"))
+    {
+        g_autofree gchar *sname = NULL;
+        gsize             len;
+
+        if (!lc_api_key_has_scope(ak, "skills.run")) {
+            send_json_error(msg, 403, "Scope 'skills.run' required");
+            goto done;
+        }
+
+        /* strip "skills/" and "/run" */
+        len = strlen(sub) - 7 - 4;
+        sname = g_strndup(sub + 7, len);
+        handle_skill_run(self, msg, sname);
+        goto done;
+    }
+
+    /* GET /api/v1/whoami */
+    if (g_str_equal(method, "GET") && g_str_equal(sub, "whoami")) {
+        /* Deliberately no scope check: a key is always allowed to ask
+         * what it is.  Withholding that just makes clients probe. */
+        handle_whoami(self, msg, ak);
+        goto done;
+    }
+
+    /* GET /api/v1/audit */
+    if (g_str_equal(method, "GET") && g_str_equal(sub, "audit")) {
+        if (!lc_api_key_has_scope(ak, "admin")
+            && !lc_api_key_has_scope(ak, "read"))
+        {
+            send_json_error(msg, 403, "Scope 'read' or 'admin' required");
+            goto done;
+        }
+        handle_audit_query(self, msg, query);
+        goto done;
+    }
+
+    /* GET/POST /api/v1/inbox */
+    if (g_str_equal(sub, "inbox")) {
+        if (g_str_equal(method, "GET")) {
+            if (!lc_api_key_has_scope(ak, "inbox.read")
+                && !lc_api_key_has_scope(ak, "read"))
+            {
+                send_json_error(msg, 403, "Scope 'inbox.read' required");
+                goto done;
+            }
+            handle_inbox_list(self, msg, query, ak);
+            goto done;
+        }
+        if (g_str_equal(method, "POST")) {
+            if (!lc_api_key_has_scope(ak, "inbox.write")) {
+                send_json_error(msg, 403, "Scope 'inbox.write' required");
+                goto done;
+            }
+            handle_inbox_create(self, msg, ak);
+            goto done;
+        }
+    }
+
+    /* GET/PATCH /api/v1/inbox/{id} */
+    if (g_str_has_prefix(sub, "inbox/")) {
+        const gchar *id_str = sub + 6;
+        gchar       *endptr = NULL;
+        gint64       item_id;
+
+        item_id = g_ascii_strtoll(id_str, &endptr, 10);
+        /* Require the whole segment to be the number: "inbox/3/x" and
+         * "inbox/abc" are both not-found, never id 3 and never id 0. */
+        if (id_str[0] == '\0' || endptr == NULL || *endptr != '\0'
+            || item_id <= 0)
+        {
+            send_json_error(msg, 404, "Invalid inbox item id");
+            goto done;
+        }
+
+        if (g_str_equal(method, "GET")) {
+            if (!lc_api_key_has_scope(ak, "inbox.read")
+                && !lc_api_key_has_scope(ak, "read"))
+            {
+                send_json_error(msg, 403, "Scope 'inbox.read' required");
+                goto done;
+            }
+            handle_inbox_get(self, msg, item_id, ak);
+            goto done;
+        }
+        if (g_str_equal(method, "PATCH")) {
+            if (!lc_api_key_has_scope(ak, "inbox.write")) {
+                send_json_error(msg, 403, "Scope 'inbox.write' required");
+                goto done;
+            }
+            handle_inbox_update(self, msg, item_id, ak);
+            goto done;
+        }
+    }
+
     /* GET /api/v1/costs */
     if (g_str_equal(method, "GET") && g_str_equal(sub, "costs")) {
         if (!lc_api_key_has_scope(ak, "costs")) {
@@ -3449,7 +4250,9 @@ lc_api_server_load_credentials(LcApiServer *self,
         return FALSE;
     }
 
-    /* Clear existing keys */
+    /* Clear existing file-loaded keys.  Ephemeral session keys are a
+     * separate array and deliberately survive a reload -- they belong to
+     * sessions that are still running and did not ask to be logged out. */
     g_ptr_array_set_size(self->api_keys, 0);
 
     n = yaml_sequence_get_length(keys_seq);
@@ -3544,6 +4347,125 @@ lc_api_server_set_subagent(LcApiServer *self,
     self->subagent = subagent;
 }
 
+/* ------------------------------------------------------------------ */
+/* Ephemeral session keys (Since 0.25.0)                               */
+/* ------------------------------------------------------------------ */
+
+void
+lc_api_server_add_key(LcApiServer *self, const LcApiKey *key)
+{
+    guint i;
+
+    g_return_if_fail(LC_IS_API_SERVER(self));
+    g_return_if_fail(key != NULL);
+
+    /* Replace by name rather than appending, so re-minting a session's
+     * token on a model swap does not leave the previous one valid. */
+    for (i = 0; i < self->ephemeral_keys->len; i++) {
+        const LcApiKey *ex = g_ptr_array_index(self->ephemeral_keys, i);
+
+        if (g_strcmp0(lc_api_key_get_name(ex), lc_api_key_get_name(key))
+            == 0)
+        {
+            g_ptr_array_remove_index(self->ephemeral_keys, i);
+            break;
+        }
+    }
+
+    g_ptr_array_add(self->ephemeral_keys, lc_api_key_copy(key));
+}
+
+gboolean
+lc_api_server_remove_key(LcApiServer *self, const gchar *name)
+{
+    guint i;
+
+    g_return_val_if_fail(LC_IS_API_SERVER(self), FALSE);
+    g_return_val_if_fail(name != NULL, FALSE);
+
+    for (i = 0; i < self->ephemeral_keys->len; i++) {
+        const LcApiKey *ak = g_ptr_array_index(self->ephemeral_keys, i);
+
+        if (g_strcmp0(lc_api_key_get_name(ak), name) == 0) {
+            g_ptr_array_remove_index(self->ephemeral_keys, i);
+            return TRUE;
+        }
+    }
+
+    return FALSE;
+}
+
+guint
+lc_api_server_prune_expired_keys(LcApiServer *self)
+{
+    guint removed = 0;
+    guint i = 0;
+
+    g_return_val_if_fail(LC_IS_API_SERVER(self), 0);
+
+    while (i < self->ephemeral_keys->len) {
+        const LcApiKey *ak = g_ptr_array_index(self->ephemeral_keys, i);
+
+        if (lc_api_key_is_expired(ak, 0)) {
+            g_ptr_array_remove_index(self->ephemeral_keys, i);
+            removed++;
+            continue;   /* do not advance: indices shifted down */
+        }
+        i++;
+    }
+
+    return removed;
+}
+
+guint
+lc_api_server_get_ephemeral_key_count(LcApiServer *self)
+{
+    g_return_val_if_fail(LC_IS_API_SERVER(self), 0);
+    return self->ephemeral_keys->len;
+}
+
+LcApiKey *
+lc_api_server_mint_session_key(LcApiServer         *self,
+                               const gchar         *session_key,
+                               const gchar * const *scopes,
+                               gint64               ttl_seconds)
+{
+    g_autofree gchar *secret = NULL;
+    g_autofree gchar *name   = NULL;
+    g_autoptr(LcApiKey) ak   = NULL;
+    static const gchar * const default_scopes[] = {
+        "read", "inbox.read", "inbox.write", "subagent.read", NULL
+    };
+
+    g_return_val_if_fail(LC_IS_API_SERVER(self), NULL);
+    g_return_val_if_fail(session_key != NULL, NULL);
+
+    /*
+     * The credential is a fresh random UUID, never the session key.
+     * Session keys look like `matrix:!room:server:@user` -- everyone in
+     * the room knows one, and agents quote their own context into chat
+     * constantly.  Deriving the secret from it would make the secret
+     * public by construction.
+     */
+    secret = g_uuid_string_random();
+    name   = g_strdup_printf("session:%s", session_key);
+
+    ak = lc_api_key_new(name, secret,
+                        (GStrv)(scopes != NULL ? scopes : default_scopes),
+                        NULL, NULL);
+    if (ak == NULL)
+        return NULL;
+
+    lc_api_key_set_session_key(ak, session_key);
+    if (ttl_seconds > 0)
+        lc_api_key_set_expires_at(ak,
+            (g_get_real_time() / G_USEC_PER_SEC) + ttl_seconds);
+
+    lc_api_server_add_key(self, ak);
+
+    return g_steal_pointer(&ak);
+}
+
 void
 lc_api_server_set_skill_manager(LcApiServer    *self,
                                 LcSkillManager *skills)
@@ -3593,6 +4515,7 @@ lc_api_server_dispose(GObject *object)
     lc_api_server_stop(self);
 
     g_clear_pointer(&self->api_keys, g_ptr_array_unref);
+    g_clear_pointer(&self->ephemeral_keys, g_ptr_array_unref);
     g_clear_pointer(&self->aliases, g_hash_table_unref);
     g_clear_pointer(&self->rate_buckets, g_hash_table_unref);
     g_clear_pointer(&self->sse_clients, g_ptr_array_unref);
@@ -3608,6 +4531,8 @@ static void
 lc_api_server_init(LcApiServer *self)
 {
     self->api_keys = g_ptr_array_new_with_free_func(
+        (GDestroyNotify)lc_api_key_free);
+    self->ephemeral_keys = g_ptr_array_new_with_free_func(
         (GDestroyNotify)lc_api_key_free);
     self->aliases = g_hash_table_new_full(
         g_str_hash, g_str_equal, g_free,

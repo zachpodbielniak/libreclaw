@@ -30,8 +30,14 @@ $(OBJDIR):
 	mkdir -p $(OBJDIR)
 
 # Test compilation rule
+#
+# BUILD_OUTDIR lets a test that spawns one of our binaries find the one
+# matching its own build type.  Without it those tests fall back to
+# build/release, so `make DEBUG=1 test` would exercise release binaries
+# -- or skip silently if only the debug tree exists.
 $(OUTDIR)/tests/%: $(TESTDIR)/%.c $(LIB_STATIC) | $(OUTDIR)/tests
-	$(CC) $(CFLAGS) -I$(SRCDIR) $< -o $@ $(LIB_STATIC) $(LDFLAGS)
+	$(CC) $(CFLAGS) -I$(SRCDIR) -DBUILD_OUTDIR='"$(OUTDIR)"' \
+		$< -o $@ $(LIB_STATIC) $(LDFLAGS)
 
 $(OUTDIR)/tests: | $(OUTDIR)
 	mkdir -p $@
@@ -44,6 +50,8 @@ clean:
 	$(MAKE) -C $(AI_GLIB_DIR) clean 2>/dev/null || true
 	$(MAKE) -C $(YAML_GLIB_DIR) clean 2>/dev/null || true
 	$(MAKE) -C $(PODOMATION_DIR) clean DEBUG=0 2>/dev/null || true
+	$(MAKE) -C $(MCP_GLIB_DIR) clean 2>/dev/null || true
+	$(MAKE) -C $(HTMX_GLIB_DIR) clean DEBUG=0 2>/dev/null || true
 
 # Clean everything including deps
 .PHONY: clean-all
@@ -53,6 +61,8 @@ clean-all:
 	$(MAKE) -C $(AI_GLIB_DIR) clean 2>/dev/null || true
 	$(MAKE) -C $(YAML_GLIB_DIR) clean 2>/dev/null || true
 	$(MAKE) -C $(PODOMATION_DIR) clean DEBUG=0 2>/dev/null || true
+	$(MAKE) -C $(MCP_GLIB_DIR) clean 2>/dev/null || true
+	$(MAKE) -C $(HTMX_GLIB_DIR) clean DEBUG=0 2>/dev/null || true
 
 # Distclean rule
 .PHONY: distclean

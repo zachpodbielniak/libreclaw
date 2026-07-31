@@ -195,6 +195,85 @@ lc_api_server_set_skill_manager(LcApiServer    *self,
                                 LcSkillManager *skills);
 
 /**
+ * lc_api_server_add_key:
+ * @self: an #LcApiServer
+ * @key: (transfer none): the key to register; copied
+ *
+ * Registers an ephemeral API key.  Ephemeral keys are kept apart from
+ * the ones lc_api_server_load_credentials() reads, so a config reload
+ * does not revoke live sessions' tokens.
+ *
+ * A key whose name matches an existing ephemeral key replaces it, so
+ * re-minting a session's token invalidates the previous one rather than
+ * leaving two valid credentials for one session.
+ *
+ * Since: 0.25.0
+ */
+void
+lc_api_server_add_key(LcApiServer *self, const LcApiKey *key);
+
+/**
+ * lc_api_server_remove_key:
+ * @self: an #LcApiServer
+ * @name: the ephemeral key's name
+ *
+ * Returns: %TRUE if a key was removed
+ *
+ * Since: 0.25.0
+ */
+gboolean
+lc_api_server_remove_key(LcApiServer *self, const gchar *name);
+
+/**
+ * lc_api_server_prune_expired_keys:
+ * @self: an #LcApiServer
+ *
+ * Drops every ephemeral key whose expiry has passed.  Authentication
+ * already refuses expired keys, so this is housekeeping rather than a
+ * security boundary -- call it from the session reap loop.
+ *
+ * Returns: the number of keys removed
+ *
+ * Since: 0.25.0
+ */
+guint
+lc_api_server_prune_expired_keys(LcApiServer *self);
+
+/**
+ * lc_api_server_get_ephemeral_key_count:
+ * @self: an #LcApiServer
+ *
+ * Returns: how many ephemeral keys are currently registered
+ *
+ * Since: 0.25.0
+ */
+guint
+lc_api_server_get_ephemeral_key_count(LcApiServer *self);
+
+/**
+ * lc_api_server_mint_session_key:
+ * @self: an #LcApiServer
+ * @session_key: the session to bind the new credential to
+ * @scopes: (nullable) (array zero-terminated=1): scopes to grant, or
+ *   %NULL for the default read-only-plus-inbox set
+ * @ttl_seconds: lifetime in seconds, or 0 for no expiry
+ *
+ * Mints a random credential bound to @session_key and registers it as an
+ * ephemeral key.  The returned key carries the secret, which is the only
+ * time it is available in plaintext from this API -- write it into the
+ * session's MCP config and do not persist it.
+ *
+ * Returns: (transfer full): the newly minted key
+ *
+ * Since: 0.25.0
+ */
+LcApiKey *
+lc_api_server_mint_session_key(LcApiServer         *self,
+                               const gchar         *session_key,
+                               const gchar * const *scopes,
+                               gint64               ttl_seconds);
+
+/**
  * lc_api_server_broadcast_event:
  * @self: an #LcApiServer
  * @event_type: SSE event name (e.g. "guardian_verdict", "session_start")

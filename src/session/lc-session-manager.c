@@ -82,6 +82,22 @@ struct _LcSessionManager
     guint           reap_timer_id;
 };
 
+/*
+ * Lifecycle signals (Since 0.25.0).
+ *
+ * Sessions are created from six call sites in lc-app.c and removed from
+ * three more.  Anything that must track session lifetime -- MCP config
+ * provisioning, for one -- hooks these rather than each call site, so
+ * adding a seventh caller cannot silently skip it.
+ */
+enum {
+    SIGNAL_SESSION_CREATED,
+    SIGNAL_SESSION_REMOVED,
+    N_SM_SIGNALS
+};
+
+static guint sm_signals[N_SM_SIGNALS];
+
 G_DEFINE_FINAL_TYPE(LcSessionManager, lc_session_manager, G_TYPE_OBJECT)
 
 /* ========================================================================= */
@@ -152,6 +168,34 @@ lc_session_manager_class_init(LcSessionManagerClass *klass)
 
     object_class->dispose  = lc_session_manager_dispose;
     object_class->finalize = lc_session_manager_finalize;
+
+    /**
+     * LcSessionManager::session-created:
+     * @self: the manager
+     * @session_key: the new session's key
+     * @session: the new #LcSession
+     *
+     * Since: 0.25.0
+     */
+    sm_signals[SIGNAL_SESSION_CREATED] = g_signal_new(
+        "session-created", G_TYPE_FROM_CLASS(klass), G_SIGNAL_RUN_LAST,
+        0, NULL, NULL, NULL, G_TYPE_NONE, 2,
+        G_TYPE_STRING, LC_TYPE_SESSION);
+
+    /**
+     * LcSessionManager::session-removed:
+     * @self: the manager
+     * @session_key: the removed session's key
+     *
+     * Emitted after the session is gone, so the #LcSession itself is not
+     * passed -- it may already have been finalized.
+     *
+     * Since: 0.25.0
+     */
+    sm_signals[SIGNAL_SESSION_REMOVED] = g_signal_new(
+        "session-removed", G_TYPE_FROM_CLASS(klass), G_SIGNAL_RUN_LAST,
+        0, NULL, NULL, NULL, G_TYPE_NONE, 1,
+        G_TYPE_STRING);
 }
 
 static void
@@ -286,6 +330,9 @@ lc_session_manager_get_or_create(
            g_hash_table_size(self->sessions),
            self->max_sessions);
 
+    g_signal_emit(self, sm_signals[SIGNAL_SESSION_CREATED], 0,
+                  session_key, session);
+
     return session;
 }
 
@@ -354,9 +401,15 @@ lc_session_manager_reap_expired(LcSessionManager *self)
         LcSession *session = LC_SESSION(value);
 
         if (lc_session_is_expired(session, self->timeout_minutes)) {
-            g_info("Reaping expired session: '%s'", (const gchar *)key);
+            g_autofree gchar *reaped_key = g_strdup((const gchar *)key);
+
+            g_info("Reaping expired session: '%s'", reaped_key);
             g_hash_table_iter_remove(&iter);
             reaped++;
+            /* Emitted after removal, and on a copy of the key: the hash
+             * table owns the original and has already freed it. */
+            g_signal_emit(self, sm_signals[SIGNAL_SESSION_REMOVED], 0,
+                          reaped_key);
         }
     }
 

@@ -1730,6 +1730,157 @@ lc_client_reap_subagent_jobs (LcClient  *self,
 }
 
 /* ===================================================================== */
+/* Costs / Skills / Bridge (Since 0.25.0)                                 */
+/* ===================================================================== */
+
+/*
+ * build_query_path — append URL-encoded query parameters to a path.
+ *
+ * build_request() takes a bare path with no query support, so every
+ * caller that needs parameters had to hand-roll this. Varargs are
+ * (name, value) pairs terminated by NULL; NULL or empty values are
+ * skipped so optional parameters can be passed straight through.
+ */
+static gchar *
+build_query_path (const gchar *base, ...)
+{
+    g_autoptr(GString) out = NULL;
+    va_list      args;
+    const gchar *name;
+    gboolean     first = TRUE;
+
+    out = g_string_new (base);
+
+    va_start (args, base);
+    while ((name = va_arg (args, const gchar *)) != NULL)
+    {
+        const gchar *value = va_arg (args, const gchar *);
+        g_autofree gchar *enc = NULL;
+
+        if (value == NULL || value[0] == '\0')
+            continue;
+
+        enc = g_uri_escape_string (value, NULL, FALSE);
+        g_string_append_printf (out, "%c%s=%s", first ? '?' : '&', name, enc);
+        first = FALSE;
+    }
+    va_end (args);
+
+    return g_strdup (out->str);
+}
+
+JsonNode *
+lc_client_get_costs (LcClient    *self,
+                      const gchar *group_by,
+                      gint64       since,
+                      GError     **error)
+{
+    g_autofree gchar       *since_str = NULL;
+    g_autofree gchar       *path      = NULL;
+    g_autoptr(SoupMessage)  msg       = NULL;
+    g_autoptr(GInputStream) stream    = NULL;
+
+    g_return_val_if_fail (LC_IS_CLIENT (self), NULL);
+
+    if (since > 0)
+        since_str = g_strdup_printf ("%" G_GINT64_FORMAT, since);
+
+    path   = build_query_path ("/api/v1/costs",
+                               "group_by", group_by,
+                               "since",    since_str,
+                               NULL);
+    msg    = build_request (self, "GET", path, NULL);
+    stream = soup_session_send (self->session, msg, NULL, error);
+    if (stream == NULL) return NULL;
+    return parse_response_json (msg, stream, error);
+}
+
+JsonNode *
+lc_client_list_skills (LcClient  *self,
+                        GError   **error)
+{
+    g_autoptr(SoupMessage)  msg    = NULL;
+    g_autoptr(GInputStream) stream = NULL;
+
+    g_return_val_if_fail (LC_IS_CLIENT (self), NULL);
+
+    msg    = build_request (self, "GET", "/api/v1/skills", NULL);
+    stream = soup_session_send (self->session, msg, NULL, error);
+    if (stream == NULL) return NULL;
+    return parse_response_json (msg, stream, error);
+}
+
+JsonNode *
+lc_client_get_skill_runs (LcClient    *self,
+                           const gchar *skill_name,
+                           GError     **error)
+{
+    g_autofree gchar       *enc    = NULL;
+    g_autofree gchar       *path   = NULL;
+    g_autoptr(SoupMessage)  msg    = NULL;
+    g_autoptr(GInputStream) stream = NULL;
+
+    g_return_val_if_fail (LC_IS_CLIENT (self), NULL);
+    g_return_val_if_fail (skill_name != NULL, NULL);
+
+    enc    = g_uri_escape_string (skill_name, NULL, FALSE);
+    path   = g_strconcat ("/api/v1/skills/", enc, "/runs", NULL);
+    msg    = build_request (self, "GET", path, NULL);
+    stream = soup_session_send (self->session, msg, NULL, error);
+    if (stream == NULL) return NULL;
+    return parse_response_json (msg, stream, error);
+}
+
+JsonNode *
+lc_client_list_bridge_tools (LcClient  *self,
+                              GError   **error)
+{
+    g_autoptr(SoupMessage)  msg    = NULL;
+    g_autoptr(GInputStream) stream = NULL;
+
+    g_return_val_if_fail (LC_IS_CLIENT (self), NULL);
+
+    msg    = build_request (self, "GET", "/api/v1/bridge/tools", NULL);
+    stream = soup_session_send (self->session, msg, NULL, error);
+    if (stream == NULL) return NULL;
+    return parse_response_json (msg, stream, error);
+}
+
+JsonNode *
+lc_client_call_bridge_tool (LcClient    *self,
+                             const gchar *name,
+                             JsonNode    *arguments,
+                             GError     **error)
+{
+    g_autoptr(JsonBuilder)  builder = NULL;
+    g_autoptr(JsonNode)     body    = NULL;
+    g_autoptr(SoupMessage)  msg     = NULL;
+    g_autoptr(GInputStream) stream  = NULL;
+
+    g_return_val_if_fail (LC_IS_CLIENT (self), NULL);
+    g_return_val_if_fail (name != NULL, NULL);
+
+    builder = json_builder_new ();
+    json_builder_begin_object (builder);
+    json_builder_set_member_name (builder, "name");
+    json_builder_add_string_value (builder, name);
+
+    if (arguments != NULL)
+    {
+        json_builder_set_member_name (builder, "arguments");
+        json_builder_add_value (builder, json_node_ref (arguments));
+    }
+
+    json_builder_end_object (builder);
+    body = json_builder_get_root (builder);
+
+    msg    = build_request (self, "POST", "/api/v1/bridge/tools/call", body);
+    stream = soup_session_send (self->session, msg, NULL, error);
+    if (stream == NULL) return NULL;
+    return parse_response_json (msg, stream, error);
+}
+
+/* ===================================================================== */
 /* Admin scope                                                            */
 /* ===================================================================== */
 
@@ -1876,4 +2027,415 @@ lc_client_stream_events (LcClient              *self,
     g_string_free (data_buf, TRUE);
 
     return TRUE;
+}
+
+/* ------------------------------------------------------------------ */
+/* whoami / audit / skills.run / inbox (Since 0.25.0)                   */
+/* ------------------------------------------------------------------ */
+
+JsonNode *
+lc_client_whoami (LcClient *self, GError **error)
+{
+    g_autoptr(SoupMessage)  msg    = NULL;
+    g_autoptr(GInputStream) stream = NULL;
+
+    g_return_val_if_fail (LC_IS_CLIENT (self), NULL);
+
+    msg    = build_request (self, "GET", "/api/v1/whoami", NULL);
+    stream = soup_session_send (self->session, msg, NULL, error);
+    if (stream == NULL) return NULL;
+    return parse_response_json (msg, stream, error);
+}
+
+JsonNode *
+lc_client_query_audit (LcClient    *self,
+                        const gchar *action,
+                        const gchar *channel,
+                        const gchar *sender,
+                        gint64       since,
+                        gint         limit,
+                        GError     **error)
+{
+    g_autofree gchar       *since_str = NULL;
+    g_autofree gchar       *limit_str = NULL;
+    g_autofree gchar       *path      = NULL;
+    g_autoptr(SoupMessage)  msg       = NULL;
+    g_autoptr(GInputStream) stream    = NULL;
+
+    g_return_val_if_fail (LC_IS_CLIENT (self), NULL);
+
+    if (since > 0)
+        since_str = g_strdup_printf ("%" G_GINT64_FORMAT, since);
+    if (limit > 0)
+        limit_str = g_strdup_printf ("%d", limit);
+
+    path   = build_query_path ("/api/v1/audit",
+                               "action",  action,
+                               "channel", channel,
+                               "sender",  sender,
+                               "since",   since_str,
+                               "limit",   limit_str,
+                               NULL);
+    msg    = build_request (self, "GET", path, NULL);
+    stream = soup_session_send (self->session, msg, NULL, error);
+    if (stream == NULL) return NULL;
+    return parse_response_json (msg, stream, error);
+}
+
+JsonNode *
+lc_client_run_skill (LcClient    *self,
+                      const gchar *name,
+                      const gchar *channel,
+                      const gchar *room,
+                      GError     **error)
+{
+    g_autoptr(JsonBuilder)  builder = NULL;
+    g_autoptr(JsonNode)     body    = NULL;
+    g_autofree gchar       *escaped = NULL;
+    g_autofree gchar       *path    = NULL;
+    g_autoptr(SoupMessage)  msg     = NULL;
+    g_autoptr(GInputStream) stream  = NULL;
+
+    g_return_val_if_fail (LC_IS_CLIENT (self), NULL);
+    g_return_val_if_fail (name != NULL, NULL);
+
+    builder = json_builder_new ();
+    json_builder_begin_object (builder);
+    if (channel != NULL)
+    {
+        json_builder_set_member_name (builder, "channel");
+        json_builder_add_string_value (builder, channel);
+    }
+    if (room != NULL)
+    {
+        json_builder_set_member_name (builder, "room");
+        json_builder_add_string_value (builder, room);
+    }
+    json_builder_end_object (builder);
+    body = json_builder_get_root (builder);
+
+    /* A skill name is user-supplied and lands in the path, so it has to
+     * be escaped -- a name with a '/' would otherwise reroute the call. */
+    escaped = g_uri_escape_string (name, NULL, FALSE);
+    path    = g_strdup_printf ("/api/v1/skills/%s/run", escaped);
+
+    msg    = build_request (self, "POST", path, body);
+    stream = soup_session_send (self->session, msg, NULL, error);
+    if (stream == NULL) return NULL;
+    return parse_response_json (msg, stream, error);
+}
+
+JsonNode *
+lc_client_list_inbox (LcClient    *self,
+                       const gchar *state,
+                       const gchar *kind,
+                       const gchar *session_key,
+                       gint64       since,
+                       gint         limit,
+                       GError     **error)
+{
+    g_autofree gchar       *since_str = NULL;
+    g_autofree gchar       *limit_str = NULL;
+    g_autofree gchar       *path      = NULL;
+    g_autoptr(SoupMessage)  msg       = NULL;
+    g_autoptr(GInputStream) stream    = NULL;
+
+    g_return_val_if_fail (LC_IS_CLIENT (self), NULL);
+
+    if (since > 0)
+        since_str = g_strdup_printf ("%" G_GINT64_FORMAT, since);
+    if (limit > 0)
+        limit_str = g_strdup_printf ("%d", limit);
+
+    path   = build_query_path ("/api/v1/inbox",
+                               "state",       state,
+                               "kind",        kind,
+                               "session_key", session_key,
+                               "since",       since_str,
+                               "limit",       limit_str,
+                               NULL);
+    msg    = build_request (self, "GET", path, NULL);
+    stream = soup_session_send (self->session, msg, NULL, error);
+    if (stream == NULL) return NULL;
+    return parse_response_json (msg, stream, error);
+}
+
+JsonNode *
+lc_client_get_inbox_item (LcClient *self, gint64 id, GError **error)
+{
+    g_autofree gchar       *path   = NULL;
+    g_autoptr(SoupMessage)  msg    = NULL;
+    g_autoptr(GInputStream) stream = NULL;
+
+    g_return_val_if_fail (LC_IS_CLIENT (self), NULL);
+
+    path   = g_strdup_printf ("/api/v1/inbox/%" G_GINT64_FORMAT, id);
+    msg    = build_request (self, "GET", path, NULL);
+    stream = soup_session_send (self->session, msg, NULL, error);
+    if (stream == NULL) return NULL;
+    return parse_response_json (msg, stream, error);
+}
+
+JsonNode *
+lc_client_create_inbox_item (LcClient    *self,
+                              const gchar *kind,
+                              const gchar *title,
+                              const gchar *body_text,
+                              const gchar *priority,
+                              gint64       due_at,
+                              const gchar *links,
+                              GError     **error)
+{
+    g_autoptr(JsonBuilder)  builder = NULL;
+    g_autoptr(JsonNode)     body    = NULL;
+    g_autoptr(SoupMessage)  msg     = NULL;
+    g_autoptr(GInputStream) stream  = NULL;
+
+    g_return_val_if_fail (LC_IS_CLIENT (self), NULL);
+    g_return_val_if_fail (title != NULL, NULL);
+
+    builder = json_builder_new ();
+    json_builder_begin_object (builder);
+    json_builder_set_member_name (builder, "title");
+    json_builder_add_string_value (builder, title);
+    if (kind != NULL)
+    {
+        json_builder_set_member_name (builder, "kind");
+        json_builder_add_string_value (builder, kind);
+    }
+    if (body_text != NULL)
+    {
+        json_builder_set_member_name (builder, "body");
+        json_builder_add_string_value (builder, body_text);
+    }
+    if (priority != NULL)
+    {
+        json_builder_set_member_name (builder, "priority");
+        json_builder_add_string_value (builder, priority);
+    }
+    if (due_at > 0)
+    {
+        json_builder_set_member_name (builder, "due_at");
+        json_builder_add_int_value (builder, due_at);
+    }
+    if (links != NULL)
+    {
+        json_builder_set_member_name (builder, "links");
+        json_builder_add_string_value (builder, links);
+    }
+    json_builder_end_object (builder);
+    body = json_builder_get_root (builder);
+
+    msg    = build_request (self, "POST", "/api/v1/inbox", body);
+    stream = soup_session_send (self->session, msg, NULL, error);
+    if (stream == NULL) return NULL;
+    return parse_response_json (msg, stream, error);
+}
+
+gboolean
+lc_client_update_inbox_item (LcClient    *self,
+                              gint64       id,
+                              const gchar *state,
+                              const gchar *answer,
+                              GError     **error)
+{
+    g_autoptr(JsonBuilder)  builder = NULL;
+    g_autoptr(JsonNode)     body    = NULL;
+    g_autofree gchar       *path    = NULL;
+    g_autoptr(SoupMessage)  msg     = NULL;
+    g_autoptr(GInputStream) stream  = NULL;
+
+    g_return_val_if_fail (LC_IS_CLIENT (self), FALSE);
+    g_return_val_if_fail (state != NULL || answer != NULL, FALSE);
+
+    builder = json_builder_new ();
+    json_builder_begin_object (builder);
+    if (state != NULL)
+    {
+        json_builder_set_member_name (builder, "state");
+        json_builder_add_string_value (builder, state);
+    }
+    if (answer != NULL)
+    {
+        json_builder_set_member_name (builder, "answer");
+        json_builder_add_string_value (builder, answer);
+    }
+    json_builder_end_object (builder);
+    body = json_builder_get_root (builder);
+
+    path   = g_strdup_printf ("/api/v1/inbox/%" G_GINT64_FORMAT, id);
+    msg    = build_request (self, "PATCH", path, body);
+    stream = soup_session_send (self->session, msg, NULL, error);
+    if (stream == NULL) return FALSE;
+    return check_response_ok (msg, stream, error);
+}
+
+/* ------------------------------------------------------------------ */
+/* Subagent: async variants (Since 0.25.0)                             */
+/* ------------------------------------------------------------------ */
+
+/*
+ * The four subagent calls were sync-only, which meant an embedder on a
+ * GMainLoop -- cmacs, or anything driving this from a UI thread --
+ * blocked its loop for the length of an HTTP round trip just to poll a
+ * job list.
+ *
+ * All four share on_get_json_complete and the same _finish shape, so the
+ * finishers below are interchangeable; they exist separately only
+ * because GObject-Introspection pairs finish functions by name.
+ */
+
+void
+lc_client_list_subagent_jobs_async (LcClient            *self,
+                                     GCancellable        *cancellable,
+                                     GAsyncReadyCallback  callback,
+                                     gpointer             user_data)
+{
+    GTask       *task;
+    SoupMessage *msg;
+
+    g_return_if_fail (LC_IS_CLIENT (self));
+
+    msg  = build_request (self, "GET", "/api/v1/subagent", NULL);
+    task = g_task_new (self, cancellable, callback, user_data);
+    g_task_set_task_data (task, msg, g_object_unref);
+    soup_session_send_async (self->session, msg, G_PRIORITY_DEFAULT,
+                              cancellable, on_get_json_complete, task);
+}
+
+JsonNode *
+lc_client_list_subagent_jobs_finish (LcClient     *self,
+                                      GAsyncResult *result,
+                                      GError      **error)
+{
+    g_return_val_if_fail (g_task_is_valid (result, self), NULL);
+    return g_task_propagate_pointer (G_TASK (result), error);
+}
+
+void
+lc_client_get_subagent_job_async (LcClient            *self,
+                                   const gchar         *job_id,
+                                   GCancellable        *cancellable,
+                                   GAsyncReadyCallback  callback,
+                                   gpointer             user_data)
+{
+    g_autofree gchar *enc  = NULL;
+    g_autofree gchar *path = NULL;
+    GTask            *task;
+    SoupMessage      *msg;
+
+    g_return_if_fail (LC_IS_CLIENT (self));
+    g_return_if_fail (job_id != NULL);
+
+    enc  = g_uri_escape_string (job_id, NULL, FALSE);
+    path = g_strconcat ("/api/v1/subagent/", enc, NULL);
+    msg  = build_request (self, "GET", path, NULL);
+    task = g_task_new (self, cancellable, callback, user_data);
+    g_task_set_task_data (task, msg, g_object_unref);
+    soup_session_send_async (self->session, msg, G_PRIORITY_DEFAULT,
+                              cancellable, on_get_json_complete, task);
+}
+
+JsonNode *
+lc_client_get_subagent_job_finish (LcClient     *self,
+                                    GAsyncResult *result,
+                                    GError      **error)
+{
+    g_return_val_if_fail (g_task_is_valid (result, self), NULL);
+    return g_task_propagate_pointer (G_TASK (result), error);
+}
+
+void
+lc_client_dispatch_subagent_async (LcClient            *self,
+                                    const gchar         *command,
+                                    const gchar         *label,
+                                    const gchar         *channel,
+                                    const gchar         *room,
+                                    const gchar         *thread,
+                                    const gchar         *session_key,
+                                    GCancellable        *cancellable,
+                                    GAsyncReadyCallback  callback,
+                                    gpointer             user_data)
+{
+    g_autoptr(JsonBuilder) builder = NULL;
+    g_autoptr(JsonNode)    body    = NULL;
+    GTask                 *task;
+    SoupMessage           *msg;
+
+    g_return_if_fail (LC_IS_CLIENT (self));
+    g_return_if_fail (command != NULL);
+
+    builder = json_builder_new ();
+    json_builder_begin_object (builder);
+    json_builder_set_member_name (builder, "command");
+    json_builder_add_string_value (builder, command);
+    if (label != NULL)
+    {
+        json_builder_set_member_name (builder, "label");
+        json_builder_add_string_value (builder, label);
+    }
+    if (channel != NULL)
+    {
+        json_builder_set_member_name (builder, "channel");
+        json_builder_add_string_value (builder, channel);
+    }
+    if (room != NULL)
+    {
+        json_builder_set_member_name (builder, "room");
+        json_builder_add_string_value (builder, room);
+    }
+    if (thread != NULL)
+    {
+        json_builder_set_member_name (builder, "thread");
+        json_builder_add_string_value (builder, thread);
+    }
+    if (session_key != NULL)
+    {
+        json_builder_set_member_name (builder, "session_key");
+        json_builder_add_string_value (builder, session_key);
+    }
+    json_builder_end_object (builder);
+    body = json_builder_get_root (builder);
+
+    msg  = build_request (self, "POST", "/api/v1/subagent", body);
+    task = g_task_new (self, cancellable, callback, user_data);
+    g_task_set_task_data (task, msg, g_object_unref);
+    soup_session_send_async (self->session, msg, G_PRIORITY_DEFAULT,
+                              cancellable, on_get_json_complete, task);
+}
+
+JsonNode *
+lc_client_dispatch_subagent_finish (LcClient     *self,
+                                     GAsyncResult *result,
+                                     GError      **error)
+{
+    g_return_val_if_fail (g_task_is_valid (result, self), NULL);
+    return g_task_propagate_pointer (G_TASK (result), error);
+}
+
+void
+lc_client_reap_subagent_jobs_async (LcClient            *self,
+                                     GCancellable        *cancellable,
+                                     GAsyncReadyCallback  callback,
+                                     gpointer             user_data)
+{
+    GTask       *task;
+    SoupMessage *msg;
+
+    g_return_if_fail (LC_IS_CLIENT (self));
+
+    msg  = build_request (self, "POST", "/api/v1/subagent/reap", NULL);
+    task = g_task_new (self, cancellable, callback, user_data);
+    g_task_set_task_data (task, msg, g_object_unref);
+    soup_session_send_async (self->session, msg, G_PRIORITY_DEFAULT,
+                              cancellable, on_get_json_complete, task);
+}
+
+JsonNode *
+lc_client_reap_subagent_jobs_finish (LcClient     *self,
+                                      GAsyncResult *result,
+                                      GError      **error)
+{
+    g_return_val_if_fail (g_task_is_valid (result, self), NULL);
+    return g_task_propagate_pointer (G_TASK (result), error);
 }

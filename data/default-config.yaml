@@ -1619,3 +1619,30 @@ session:
 #       lc->on_dlq_exhausted
 #           => lc_event->send_notice("matrix", "!ops:matrix.example.com",
 #                  "DLQ: msg {event->message_id} exhausted after {event->attempt_count} retries: {event->last_error}");
+
+# ---------------------------------------------------------------------------
+# Per-session MCP provisioning (Since 0.25.0)
+# ---------------------------------------------------------------------------
+# Gives each spawned AI session a credential and an MCP config so it can call
+# back into this running instance: file an inbox item, check its own subagent
+# jobs, read its own token spend.
+#
+# Off by default. Turning it on hands every spawned session a live credential
+# for the daemon, which should be a deliberate act. Requires the API server.
+#
+# The credential is random per session and bound to it -- a bound key sees only
+# its own inbox items and subagent jobs. Config files are written to
+# $XDG_RUNTIME_DIR/libreclaw/ with mode 0600 and removed when the session ends;
+# nothing is written into agent.workspace.
+#
+# claude-code and claude-tmux sessions get this; `opencode run` has no
+# --mcp-config flag, so those sessions simply do not get a callback surface.
+#
+# mcp:
+#   session_provisioning:
+#     enabled: false
+#     # command: libreclaw-mcp-server   # executable; resolved via PATH
+#     # api_url: http://127.0.0.1:8081  # default: the port the API actually bound
+#     # allow: status,inbox,costs       # --allow for the spawned server;
+#     #                                 # omit to keep its read-only default
+#     # ttl_seconds: 86400              # key lifetime; 0 = no expiry

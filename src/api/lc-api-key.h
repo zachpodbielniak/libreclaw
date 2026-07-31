@@ -63,6 +63,69 @@ GStrv         lc_api_key_get_allowed_ips(const LcApiKey *ak);
  */
 gboolean lc_api_key_has_scope(const LcApiKey *ak, const gchar *scope);
 
+/**
+ * lc_api_key_set_session_key:
+ * @ak: an #LcApiKey
+ * @session_key: (nullable): the session to bind to, or %NULL to unbind
+ *
+ * Binds this key to a single session.  A bound key sees only that
+ * session's inbox items and subagent jobs, and cannot widen the filter
+ * by naming another session in a request.
+ *
+ * The binding is a *session key*, not a credential -- the credential is
+ * the key string itself, which is minted randomly per session.  Session
+ * keys look like `matrix:!room:server:@user`: everyone in the room knows
+ * one and agents quote them into chat constantly, so a session key alone
+ * must never be enough to act as that session.
+ *
+ * Since: 0.25.0
+ */
+void lc_api_key_set_session_key(LcApiKey *ak, const gchar *session_key);
+
+/**
+ * lc_api_key_get_session_key:
+ * @ak: an #LcApiKey
+ *
+ * Returns: (transfer none) (nullable): the bound session key, or %NULL
+ *   for an unbound (operator) key
+ *
+ * Since: 0.25.0
+ */
+const gchar * lc_api_key_get_session_key(const LcApiKey *ak);
+
+/**
+ * lc_api_key_set_expires_at:
+ * @ak: an #LcApiKey
+ * @expires_at: unix seconds, or 0 for a key that never expires
+ *
+ * Since: 0.25.0
+ */
+void lc_api_key_set_expires_at(LcApiKey *ak, gint64 expires_at);
+
+/**
+ * lc_api_key_get_expires_at:
+ * @ak: an #LcApiKey
+ *
+ * Returns: unix seconds, or 0 when the key never expires
+ *
+ * Since: 0.25.0
+ */
+gint64 lc_api_key_get_expires_at(const LcApiKey *ak);
+
+/**
+ * lc_api_key_is_expired:
+ * @ak: an #LcApiKey
+ * @now: unix seconds to compare against, or 0 to use the current time
+ *
+ * @now is a parameter rather than always being read from the clock so a
+ * test can pin it; passing 0 is the normal case.
+ *
+ * Returns: %TRUE if the key has an expiry and it has passed
+ *
+ * Since: 0.25.0
+ */
+gboolean lc_api_key_is_expired(const LcApiKey *ak, gint64 now);
+
 G_DEFINE_AUTOPTR_CLEANUP_FUNC(LcApiKey, lc_api_key_free)
 
 G_END_DECLS

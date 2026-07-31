@@ -509,7 +509,11 @@ lc_bridge_tool_registry_list_tools_live_async (
     GAsyncReadyCallback   callback,
     gpointer              user_data)
 {
-    GTask           *task;
+    /* Our own reference, dropped on every return path.  g_task_new()
+     * hands back a ref; ctx takes a second one and maybe_complete()
+     * releases only that one, so without this the GTask (and through
+     * its task-data, the whole ListLiveCtx) leaks on every call. */
+    g_autoptr(GTask) task = NULL;
     ListLiveCtx     *ctx;
     GHashTableIter   it;
     gpointer         key, value;

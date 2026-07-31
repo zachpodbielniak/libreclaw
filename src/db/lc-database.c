@@ -670,3 +670,227 @@ lc_db_token_usage_free(LcDbTokenUsage *row)
     g_free(row->model);
     g_slice_free(LcDbTokenUsage, row);
 }
+
+/* ================================================================= */
+/* Inbox (Since 0.25.0)                                               */
+/* ================================================================= */
+
+gint64
+lc_database_add_inbox_item(
+    LcDatabase  *self,
+    const gchar *session_key,
+    const gchar *agent,
+    const gchar *kind,
+    const gchar *title,
+    const gchar *body,
+    const gchar *priority,
+    gint64       due_at,
+    const gchar *links,
+    gint64       created_at,
+    GError     **error
+){
+    LcDatabaseInterface *iface;
+
+    g_return_val_if_fail(LC_IS_DATABASE(self), 0);
+
+    iface = LC_DATABASE_GET_IFACE(self);
+    g_return_val_if_fail(iface->add_inbox_item != NULL, 0);
+
+    return iface->add_inbox_item(self, session_key, agent, kind, title,
+                                 body, priority, due_at, links,
+                                 created_at, error);
+}
+
+GPtrArray *
+lc_database_query_inbox_items(
+    LcDatabase  *self,
+    const gchar *state,
+    const gchar *kind,
+    const gchar *session_key,
+    gint64       since,
+    gint         limit,
+    GError     **error
+){
+    LcDatabaseInterface *iface;
+
+    g_return_val_if_fail(LC_IS_DATABASE(self), NULL);
+
+    iface = LC_DATABASE_GET_IFACE(self);
+    g_return_val_if_fail(iface->query_inbox_items != NULL, NULL);
+
+    return iface->query_inbox_items(self, state, kind, session_key,
+                                    since, limit, error);
+}
+
+LcDbInboxItem *
+lc_database_get_inbox_item(LcDatabase *self, gint64 id, GError **error)
+{
+    LcDatabaseInterface *iface;
+
+    g_return_val_if_fail(LC_IS_DATABASE(self), NULL);
+
+    iface = LC_DATABASE_GET_IFACE(self);
+    g_return_val_if_fail(iface->get_inbox_item != NULL, NULL);
+
+    return iface->get_inbox_item(self, id, error);
+}
+
+gboolean
+lc_database_update_inbox_item(
+    LcDatabase  *self,
+    gint64       id,
+    const gchar *state,
+    const gchar *answer,
+    gint64       answered_at,
+    GError     **error
+){
+    LcDatabaseInterface *iface;
+
+    g_return_val_if_fail(LC_IS_DATABASE(self), FALSE);
+
+    iface = LC_DATABASE_GET_IFACE(self);
+    g_return_val_if_fail(iface->update_inbox_item != NULL, FALSE);
+
+    return iface->update_inbox_item(self, id, state, answer,
+                                    answered_at, error);
+}
+
+LcDbInboxItem *
+lc_db_inbox_item_new(
+    gint64       id,
+    gint64       created_at,
+    gint64       updated_at,
+    const gchar *session_key,
+    const gchar *agent,
+    const gchar *kind,
+    const gchar *title,
+    const gchar *body,
+    const gchar *state,
+    const gchar *priority,
+    gint64       due_at,
+    const gchar *links,
+    gint64       answered_at,
+    const gchar *answer
+){
+    LcDbInboxItem *row;
+
+    row = g_slice_new0(LcDbInboxItem);
+    row->id          = id;
+    row->created_at  = created_at;
+    row->updated_at  = updated_at;
+    row->session_key = g_strdup(session_key);
+    row->agent       = g_strdup(agent);
+    row->kind        = g_strdup(kind);
+    row->title       = g_strdup(title);
+    row->body        = g_strdup(body);
+    row->state       = g_strdup(state);
+    row->priority    = g_strdup(priority);
+    row->due_at      = due_at;
+    row->links       = g_strdup(links);
+    row->answered_at = answered_at;
+    row->answer      = g_strdup(answer);
+
+    return row;
+}
+
+void
+lc_db_inbox_item_free(LcDbInboxItem *row)
+{
+    if (row == NULL)
+        return;
+
+    g_free(row->session_key);
+    g_free(row->agent);
+    g_free(row->kind);
+    g_free(row->title);
+    g_free(row->body);
+    g_free(row->state);
+    g_free(row->priority);
+    g_free(row->links);
+    g_free(row->answer);
+    g_slice_free(LcDbInboxItem, row);
+}
+
+/* ---- Vocabularies ---- */
+
+static const gchar * const inbox_kinds[] = {
+    LC_INBOX_KIND_NOTE,
+    LC_INBOX_KIND_ISSUE,
+    LC_INBOX_KIND_QUESTION,
+    LC_INBOX_KIND_ARTIFACT,
+    LC_INBOX_KIND_DECISION_NEEDED,
+    NULL
+};
+
+static const gchar * const inbox_states[] = {
+    LC_INBOX_STATE_NEW,
+    LC_INBOX_STATE_ACK,
+    LC_INBOX_STATE_DONE,
+    LC_INBOX_STATE_DISMISSED,
+    NULL
+};
+
+static const gchar * const inbox_priorities[] = {
+    LC_INBOX_PRIORITY_LOW,
+    LC_INBOX_PRIORITY_NORMAL,
+    LC_INBOX_PRIORITY_HIGH,
+    LC_INBOX_PRIORITY_URGENT,
+    NULL
+};
+
+static gboolean
+vocab_contains(const gchar * const *vocab, const gchar *value)
+{
+    gsize i;
+
+    if (value == NULL)
+        return FALSE;
+
+    for (i = 0; vocab[i] != NULL; i++)
+        if (g_strcmp0(vocab[i], value) == 0)
+            return TRUE;
+
+    return FALSE;
+}
+
+gboolean
+lc_inbox_kind_is_valid(const gchar *kind)
+{
+    return vocab_contains(inbox_kinds, kind);
+}
+
+gboolean
+lc_inbox_state_is_valid(const gchar *state)
+{
+    return vocab_contains(inbox_states, state);
+}
+
+gboolean
+lc_inbox_priority_is_valid(const gchar *priority)
+{
+    return vocab_contains(inbox_priorities, priority);
+}
+
+const gchar * const *
+lc_inbox_kinds(gsize *out_n)
+{
+    if (out_n != NULL)
+        *out_n = G_N_ELEMENTS(inbox_kinds) - 1;
+    return inbox_kinds;
+}
+
+const gchar * const *
+lc_inbox_states(gsize *out_n)
+{
+    if (out_n != NULL)
+        *out_n = G_N_ELEMENTS(inbox_states) - 1;
+    return inbox_states;
+}
+
+const gchar * const *
+lc_inbox_priorities(gsize *out_n)
+{
+    if (out_n != NULL)
+        *out_n = G_N_ELEMENTS(inbox_priorities) - 1;
+    return inbox_priorities;
+}

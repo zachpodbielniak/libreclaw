@@ -644,4 +644,36 @@ lc_session_build_sender_header(const gchar *channel_id,
                                const gchar *sender_name,
                                const gchar *room_id);
 
+/**
+ * lc_session_set_mcp_config_path:
+ * @self: an #LcSession
+ * @path: (nullable): path to an MCP server config, or %NULL to clear
+ *
+ * Makes the session's CLI client load extra MCP servers from @path, so
+ * the spawned agent can call back into the running libreclaw instance.
+ *
+ * The path is re-applied automatically whenever the underlying client is
+ * rebuilt (per-room provider overrides and smart routing rebuild it on
+ * every message), so callers set this once per session rather than per
+ * turn.
+ *
+ * Has no effect on opencode sessions -- `opencode run` has no
+ * `--mcp-config` flag.
+ *
+ * Since: 0.25.0
+ */
+void
+lc_session_set_mcp_config_path(LcSession *self, const gchar *path);
+
+/**
+ * lc_session_get_mcp_config_path:
+ * @self: an #LcSession
+ *
+ * Returns: (transfer none) (nullable): the configured path
+ *
+ * Since: 0.25.0
+ */
+const gchar *
+lc_session_get_mcp_config_path(LcSession *self);
+
 G_END_DECLS
