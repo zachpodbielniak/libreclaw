@@ -3681,13 +3681,6 @@ lc_app_run(LcApp *self)
         }
     }
 
-    /* The dashboard is built in step 3a-4, before these exist. */
-    if (self->dashboard != NULL)
-        lc_dashboard_attach_late_subsystems(self->dashboard,
-                                            self->skill_manager,
-                                            self->subagent,
-                                            self->message_tracker);
-
     /* Back the skills REST endpoints (api_server built in step 9c). */
     if (self->api_server != NULL && self->skill_manager != NULL)
         lc_api_server_set_skill_manager(self->api_server,
@@ -3731,6 +3724,21 @@ lc_app_run(LcApp *self)
             g_debug("Subagent: disabled (ai.subagent.enabled is not true)");
         }
     }
+
+    /*
+     * The dashboard is built in step 3a-4, before any of these exist,
+     * so it is handed them here.
+     *
+     * This must come AFTER step 9e: it used to sit above it and passed
+     * self->subagent while that was still NULL, so the dashboard's
+     * /subagent page reported "Subagent is disabled" no matter what the
+     * config said. Keep it after every subsystem it names.
+     */
+    if (self->dashboard != NULL)
+        lc_dashboard_attach_late_subsystems(self->dashboard,
+                                            self->skill_manager,
+                                            self->subagent,
+                                            self->message_tracker);
 
     /* ---- 9f. Per-session MCP provisioning (Since 0.25.0) ----
      *

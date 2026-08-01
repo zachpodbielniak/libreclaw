@@ -522,6 +522,207 @@ test_visualizer_config_path_wins(void)
     g_rmdir(dir);
 }
 
+/* ================================================================= */
+/* /subagent page (Since 0.25.7)                                      */
+/* ================================================================= */
+
+/*
+ * The dashboard is constructed early and handed its late subsystems
+ * afterwards. That attach used to run BEFORE the subagent registry was
+ * built, so it received NULL and /subagent reported "Subagent is
+ * disabled" no matter what the config said.
+ *
+ * A unit test on page_subagent() would not have caught that -- the page
+ * was always correct. What was wrong was the wiring order, so this
+ * drives the real HTTP surface with a real registry attached the way
+ * LcApp attaches it.
+ */
+
+typedef struct {
+    guint       port;
+    GMainLoop  *loop;
+    const gchar *want_id;   /* job id the page must render */
+    gboolean    lists_job;
+    gboolean    not_disabled;
+} SubagentPageCtx;
+
+static gboolean
+subagent_page_timeout_cb(gpointer data)
+{
+    g_main_loop_quit((GMainLoop *)data);
+    return G_SOURCE_REMOVE;
+}
+
+static gpointer
+subagent_page_http_thread(gpointer user_data)
+{
+    SubagentPageCtx *ctx = (SubagentPageCtx *)user_data;
+    gchar buf[16384];
+    gint  st;
+
+    st = raw_http_get(ctx->port, "/subagent", buf, sizeof(buf));
+
+    /*
+     * The job id must actually appear. Asserting only that the page
+     * loads would pass with an empty registry, which renders "No jobs."
+     * and looks just as plausible.
+     *
+     * The id, not the label: the table columns are Job/Status/Exit/
+     * Started/Origin/Command, and it does not show labels at all -- an
+     * earlier version of this test asserted on the label and failed
+     * against a page that was working perfectly.
+     */
+    ctx->lists_job = (st == 200) &&
+                     (g_strstr_len(buf, -1, ctx->want_id) != NULL) &&
+                     (g_strstr_len(buf, -1, "dashboard-probe-cmd") != NULL);
+
+    /* And the disabled empty-state must be gone -- that string is what
+     * the page showed for the entire life of the bug. */
+    ctx->not_disabled =
+        (g_strstr_len(buf, -1, "Subagent is disabled") == NULL);
+
+    g_test_message("/subagent => %d lists_job=%d not_disabled=%d",
+                   st, ctx->lists_job, ctx->not_disabled);
+
+    g_main_loop_quit(ctx->loop);
+    return NULL;
+}
+
+static void
+test_dashboard_subagent_page_lists_jobs(void)
+{
+    LcDashboard      *dash;
+    GError           *error = NULL;
+    g_autoptr(LcSubagent) subagent = NULL;
+    g_autofree gchar *state_dir = NULL;
+    g_autofree gchar *job_id = NULL;
+    SubagentPageCtx   ctx = { 0, NULL, NULL, FALSE, FALSE };
+    GThread          *thr;
+    gint              i;
+
+    state_dir = g_build_filename(g_get_tmp_dir(),
+                                 "lc-dash-subagent-state", NULL);
+    g_assert_cmpint(g_mkdir_with_parents(state_dir, 0700), ==, 0);
+
+    subagent = lc_subagent_new(TRUE, state_dir, 0);
+    job_id = lc_subagent_dispatch_full(subagent,
+                                       "true # dashboard-probe-cmd",
+                                       "probe", NULL, NULL, NULL, NULL,
+                                       &error);
+    g_assert_no_error(error);
+    g_assert_nonnull(job_id);
+
+    /* Let it reach a terminal state so the row is stable. */
+    for (i = 0; i < 50; i++) {
+        LcSubagentStatus st = LC_SUBAGENT_STATUS_RUNNING;
+
+        if (lc_subagent_status(subagent, job_id, &st, NULL) &&
+            st != LC_SUBAGENT_STATUS_RUNNING)
+            break;
+        g_usleep(100000);
+    }
+
+    dash = lc_dashboard_new(NULL, NULL, NULL, NULL, NULL);
+    g_assert_nonnull(dash);
+
+    /* Exactly what LcApp does, and the order that was wrong. */
+    lc_dashboard_attach_late_subsystems(dash, NULL, subagent, NULL);
+
+    g_assert_true(lc_dashboard_start(dash, "127.0.0.1", 0, &error));
+    g_assert_no_error(error);
+
+    ctx.port = lc_dashboard_get_port(dash);
+    if (ctx.port == 0) {
+        g_test_skip("Cannot determine dashboard port");
+        lc_dashboard_stop(dash);
+        g_object_unref(dash);
+        return;
+    }
+
+    ctx.want_id = job_id;
+    ctx.loop = g_main_loop_new(NULL, FALSE);
+    g_timeout_add_seconds(5, subagent_page_timeout_cb, ctx.loop);
+    thr = g_thread_new("subagent-page-http", subagent_page_http_thread,
+                       &ctx);
+    g_main_loop_run(ctx.loop);
+    g_thread_join(thr);
+    g_main_loop_unref(ctx.loop);
+
+    g_assert_true(ctx.not_disabled);
+    g_assert_true(ctx.lists_job);
+
+    lc_dashboard_stop(dash);
+    g_object_unref(dash);
+    lc_subagent_reap(subagent, 0, NULL, NULL);
+}
+
+/*
+ * With no registry attached the page must still render, and say why it
+ * is empty rather than 500ing -- the dashboard starts before the
+ * subagent exists, so this is a real state during startup.
+ */
+static gpointer
+subagent_page_disabled_thread(gpointer user_data)
+{
+    SubagentPageCtx *ctx = (SubagentPageCtx *)user_data;
+    gchar buf[16384];
+    gint  st;
+
+    st = raw_http_get(ctx->port, "/subagent", buf, sizeof(buf));
+
+    ctx->lists_job = (st == 200);
+    ctx->not_disabled =
+        (g_strstr_len(buf, -1, "Subagent is disabled") != NULL);
+
+    g_main_loop_quit(ctx->loop);
+    return NULL;
+}
+
+/*
+ * With no registry attached the page must still render 200 and say why
+ * it is empty. The dashboard starts before the subagent exists, so this
+ * is a real state during startup -- and it is exactly what the page
+ * showed for the whole life of the ordering bug, which is why the test
+ * above asserts the opposite.
+ */
+static void
+test_dashboard_subagent_page_without_registry(void)
+{
+    LcDashboard     *dash;
+    GError          *error = NULL;
+    SubagentPageCtx  ctx = { 0, NULL, NULL, FALSE, FALSE };
+    GThread         *thr;
+
+    dash = lc_dashboard_new(NULL, NULL, NULL, NULL, NULL);
+    g_assert_true(lc_dashboard_start(dash, "127.0.0.1", 0, &error));
+    g_assert_no_error(error);
+
+    ctx.port = lc_dashboard_get_port(dash);
+    if (ctx.port == 0) {
+        g_test_skip("Cannot determine dashboard port");
+        lc_dashboard_stop(dash);
+        g_object_unref(dash);
+        return;
+    }
+
+    /* The request runs on its own thread while the main loop drives the
+     * server; doing it inline would deadlock, since nothing would be
+     * pumping libsoup. */
+    ctx.loop = g_main_loop_new(NULL, FALSE);
+    g_timeout_add_seconds(5, subagent_page_timeout_cb, ctx.loop);
+    thr = g_thread_new("subagent-disabled-http",
+                       subagent_page_disabled_thread, &ctx);
+    g_main_loop_run(ctx.loop);
+    g_thread_join(thr);
+    g_main_loop_unref(ctx.loop);
+
+    g_assert_true(ctx.lists_job);      /* 200 */
+    g_assert_true(ctx.not_disabled);   /* shows the reason */
+
+    lc_dashboard_stop(dash);
+    g_object_unref(dash);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -542,6 +743,11 @@ main(int argc, char *argv[])
                     test_visualizer_resolves_dev_build_layout);
     g_test_add_func("/dashboard/visualizer/config-path-wins",
                     test_visualizer_config_path_wins);
+
+    g_test_add_func("/dashboard/subagent-page/lists-jobs",
+                    test_dashboard_subagent_page_lists_jobs);
+    g_test_add_func("/dashboard/subagent-page/no-registry",
+                    test_dashboard_subagent_page_without_registry);
 
     return g_test_run();
 }
