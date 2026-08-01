@@ -8592,7 +8592,25 @@ lc_app_subagent_report_text(
         return g_string_free(out, FALSE);
     }
 
-    g_string_append(out, "\n\n```\n");
+    /*
+     * The output is NOT fenced.
+     *
+     * It used to be wrapped in ```, which inverts the moment the job's
+     * own output contains a fence -- and a prompt job's output is
+     * markdown, so it usually does. The inner fence closes the outer one
+     * and everything after it renders as prose while the prose renders
+     * as code.
+     *
+     * So the output is appended as-is and rendered as markdown, which is
+     * what an agent's answer wants anyway. cmark omits raw HTML, so a
+     * job printing markup cannot inject into the room.
+     *
+     * The cost is that raw shell output is no longer preformatted: a
+     * job whose stdout contains markdown-active characters will have
+     * them interpreted. That is the trade the fence was paying for, and
+     * inverted rendering is the worse of the two.
+     */
+    g_string_append(out, "\n\n");
     if (len > LC_SUBAGENT_REPORT_MAX_BYTES) {
         /* Keep the tail: for a failing job the error is at the end. */
         const gchar *tail = body + (len - LC_SUBAGENT_REPORT_MAX_BYTES);
@@ -8606,7 +8624,6 @@ lc_app_subagent_report_text(
     }
     if (out->str[out->len - 1] != '\n')
         g_string_append_c(out, '\n');
-    g_string_append(out, "```");
 
     return g_string_free(out, FALSE);
 }

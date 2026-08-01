@@ -415,6 +415,17 @@ All verbs are listed by =!help= and by a bare =!subagent=, both rendered
 from one table in =lc-app.c= --- they were separate hardcoded lists until
 0.25.3 and had already drifted.
 
+*Report format (Since 0.25.6).*  A finished job's output is posted as
+markdown, *not* wrapped in a code fence.  The wrapper used to be there
+for preformatting, but a prompt job's output is itself markdown and
+usually contains its own fenced block --- the inner fence closed the
+wrapper, so everything after it rendered as prose and the prose before it
+rendered as code.  Inverted and unreadable.
+
+The trade is that raw shell output is no longer preformatted, so
+markdown-active characters in it are interpreted.  cmark omits raw HTML,
+so a job printing markup still cannot inject into the room.
+
 *Where jobs run (Since 0.25.5).*  Jobs run in =agent.workspace=.  Before
 0.25.5 they inherited libreclaw's own cwd --- under systemd that is
 =WorkingDirectory=, i.e. the source tree --- so no job ever saw the

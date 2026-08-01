@@ -1816,7 +1816,7 @@ count_fences(const gchar *s)
 }
 
 static void
-test_report_renders_as_code_block(Fixture       *f,
+test_report_does_not_fence_output(Fixture       *f,
                                   gconstpointer  user_data)
 {
     g_autoptr(LcSubagent) agent = NULL;
@@ -1825,7 +1825,6 @@ test_report_renders_as_code_block(Fixture       *f,
     g_autoptr(LcSubagentJob) job = NULL;
     g_autofree gchar *out = NULL;
     g_autofree gchar *report = NULL;
-    g_autofree gchar *html = NULL;
 
     (void)user_data;
 
@@ -1840,22 +1839,21 @@ test_report_renders_as_code_block(Fixture       *f,
     out    = lc_subagent_result(agent, job_id, &err);
     report = lc_app_subagent_report_text(job, out);
 
-    /* Opened and closed, or the rest of the message renders as code. */
-    g_assert_cmpint(count_fences(report), ==, 2);
-
-    html = cmark_markdown_to_html(report, strlen(report),
-                                  CMARK_OPT_DEFAULT);
-
-    /* The actual regression: a real code block, not backticks in a
-     * paragraph. */
-    g_assert_nonnull(strstr(html, "<pre><code>"));
-    g_assert_nonnull(strstr(html, "line one"));
-    g_assert_null(strstr(html, "```"));
+    g_assert_nonnull(strstr(report, "line one"));
+    /* No wrapper fence: see the inversion test below for why. */
+    g_assert_cmpint(count_fences(report), ==, 0);
 }
 
+/*
+ * The bug this replaced. A prompt job's output is markdown and usually
+ * contains its own fenced block. Wrapping the report in ``` meant the
+ * job's opening fence CLOSED the wrapper: everything after it rendered
+ * as prose, and the prose before it rendered as code. Inverted, and
+ * unreadable.
+ */
 static void
-test_report_escapes_html_in_output(Fixture       *f,
-                                   gconstpointer  user_data)
+test_report_survives_markdown_output(Fixture       *f,
+                                     gconstpointer  user_data)
 {
     g_autoptr(LcSubagent) agent = NULL;
     g_autoptr(GError) err = NULL;
@@ -1868,8 +1866,63 @@ test_report_escapes_html_in_output(Fixture       *f,
     (void)user_data;
 
     agent  = lc_subagent_new(TRUE, f->state_dir, 0);
-    /* Job output is arbitrary program output; a job printing markup must
-     * not be able to inject into the room. */
+    /*
+     * Output that is itself markdown, with its own fenced code block.
+     *
+     * An explicit label matters here: the report falls back to the
+     * COMMAND when no label is given, and this command contains
+     * backticks, which would confound what the fences in the rendered
+     * report came from.
+     */
+    job_id = lc_subagent_dispatch_full(
+        agent,
+        "printf '## Findings\\n\\nHere is the fix:\\n\\n"
+        "```c\\nint main(void) { return 0; }\\n```\\n\\nDone.\\n'",
+        "markdown job", NULL, NULL, NULL, NULL,
+        &err);
+    g_assert_no_error(err);
+    g_assert_cmpint(wait_terminal(agent, job_id, 5000), ==,
+                    LC_SUBAGENT_STATUS_DONE);
+
+    job    = lc_subagent_get_job(agent, job_id, &err);
+    out    = lc_subagent_result(agent, job_id, &err);
+    report = lc_app_subagent_report_text(job, out);
+    html   = cmark_markdown_to_html(report, strlen(report),
+                                    CMARK_OPT_DEFAULT);
+
+    /* The job's OWN code block renders as a code block ... */
+    g_assert_nonnull(strstr(html, "<code"));
+    g_assert_nonnull(strstr(html, "int main(void)"));
+    /* ... its heading renders as a heading ... */
+    g_assert_nonnull(strstr(html, "<h2>Findings</h2>"));
+    /* ... and the prose around it stays prose, which is exactly what
+     * the wrapper fence used to invert. */
+    g_assert_nonnull(strstr(html, "<p>Done.</p>"));
+    /* No stray literal backticks left in the rendered output. */
+    g_assert_null(strstr(html, "```"));
+}
+
+static void
+test_report_output_cannot_inject_html(Fixture       *f,
+                                      gconstpointer  user_data)
+{
+    g_autoptr(LcSubagent) agent = NULL;
+    g_autoptr(GError) err = NULL;
+    g_autofree gchar *job_id = NULL;
+    g_autoptr(LcSubagentJob) job = NULL;
+    g_autofree gchar *out = NULL;
+    g_autofree gchar *report = NULL;
+    g_autofree gchar *html = NULL;
+
+    (void)user_data;
+
+    agent  = lc_subagent_new(TRUE, f->state_dir, 0);
+    /*
+     * Without the fence the output is no longer escaped wholesale, so
+     * this is the case that matters: job output is arbitrary -- it can
+     * include fetched web content -- and must not become live markup in
+     * the room.
+     */
     job_id = lc_subagent_dispatch(agent,
                                   "printf '<script>alert(1)</script>\\n'",
                                   &err);
@@ -1884,7 +1937,6 @@ test_report_escapes_html_in_output(Fixture       *f,
                                     CMARK_OPT_DEFAULT);
 
     g_assert_null(strstr(html, "<script>"));
-    g_assert_nonnull(strstr(html, "&lt;script&gt;"));
 }
 
 static void
@@ -1908,7 +1960,6 @@ test_report_no_output(Fixture       *f,
     job    = lc_subagent_get_job(agent, job_id, &err);
     report = lc_app_subagent_report_text(job, "");
 
-    /* No empty fence: an empty code block renders as a blank box. */
     g_assert_nonnull(strstr(report, "(no output)"));
     g_assert_cmpint(count_fences(report), ==, 0);
 }
@@ -1946,8 +1997,7 @@ test_report_truncation_keeps_the_tail(Fixture       *f,
     g_assert_nonnull(strstr(report, "THE-ERROR-IS-HERE"));
     g_assert_nonnull(strstr(report, "omitted"));
     g_assert_null(strstr(report, "line 0\n"));
-    /* Still a valid fence after truncation. */
-    g_assert_cmpint(count_fences(report), ==, 2);
+    g_assert_cmpint(count_fences(report), ==, 0);
 }
 
 int
@@ -2092,11 +2142,14 @@ main(int argc, char *argv[])
                fixture_setup, test_non_ephemeral_prompt_uses_workspace,
                fixture_teardown);
 
-    g_test_add("/subagent/report/code-block", Fixture, NULL,
-               fixture_setup, test_report_renders_as_code_block,
+    g_test_add("/subagent/report/unfenced", Fixture, NULL,
+               fixture_setup, test_report_does_not_fence_output,
                fixture_teardown);
-    g_test_add("/subagent/report/escapes-html", Fixture, NULL,
-               fixture_setup, test_report_escapes_html_in_output,
+    g_test_add("/subagent/report/markdown-output", Fixture, NULL,
+               fixture_setup, test_report_survives_markdown_output,
+               fixture_teardown);
+    g_test_add("/subagent/report/no-html-injection", Fixture, NULL,
+               fixture_setup, test_report_output_cannot_inject_html,
                fixture_teardown);
     g_test_add("/subagent/report/no-output", Fixture, NULL,
                fixture_setup, test_report_no_output, fixture_teardown);
