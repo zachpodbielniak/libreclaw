@@ -411,6 +411,20 @@ ai:
     job_ttl_seconds: 3600
 #+end_src
 
+*Prompt routing (Since 0.25.0).*  While =enabled= is true, libreclaw
+appends a routing directive to *every* message reaching the AI, telling it
+that background work MUST go through the libreclaw MCP server's
+=subagent_dispatch= / =subagent_list= / =subagent_status= / =subagent_reap=
+tools rather than the model's own subagent feature.  A provider-side
+subagent runs outside libreclaw: its jobs are invisible to the operator,
+unattributed to the session, never reaped, and absent from =!subagent list=.
+
+The directive is appended per message rather than set once in the system
+prompt --- claude-code sessions resume with =--resume= and never re-receive
+it, and a long conversation drifts away from anything said only at the
+start.  Nothing is injected while =enabled= is false.  See
+[[file:mcp-server.org][libreclaw-mcp-server]].
+
 *Security model.*  The worker command is executed via =bash -c <command>=:
 the =command= string is the caller's contract and is run by a shell, so a
 caller that builds it by interpolating untrusted input must quote that

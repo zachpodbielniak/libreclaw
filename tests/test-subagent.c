@@ -1080,6 +1080,122 @@ test_reap_future_timestamp(Fixture       *f,
     g_assert_cmpuint(list->len, ==, 1);
 }
 
+/* ================================================================= */
+/* Prompt routing directive (Since 0.25.0)                            */
+/* ================================================================= */
+
+/*
+ * The directive exists to stop a model reaching for its own
+ * provider-side subagent, whose jobs run outside libreclaw: invisible to
+ * the operator, unattributed to the session, never reaped.  So the
+ * assertions are about what the text actually tells the model to do, not
+ * merely that some text was appended.
+ */
+
+static void
+test_directive_names_the_tools(void)
+{
+    const gchar *d = lc_subagent_get_routing_directive();
+
+    g_assert_nonnull(d);
+
+    /* A model that cannot see which tool to call falls back to what it
+     * already knows, which is the thing we are trying to prevent. */
+    g_assert_nonnull(strstr(d, "subagent_dispatch"));
+    g_assert_nonnull(strstr(d, "subagent_list"));
+    g_assert_nonnull(strstr(d, "subagent_status"));
+    g_assert_nonnull(strstr(d, "subagent_reap"));
+
+    /* And that it must not use its own. */
+    g_assert_nonnull(strstr(d, "MUST"));
+    g_assert_nonnull(strstr(d, "Do NOT"));
+}
+
+static void
+test_augment_disabled_returns_null(void)
+{
+    g_autoptr(LcSubagent) sa = lc_subagent_new(FALSE, g_get_tmp_dir(), 0);
+    g_autofree gchar     *out = NULL;
+
+    /* NULL means "leave the message alone", so a caller never has to
+     * check enablement itself -- and a disabled subagent must not spend
+     * context on a rule the model cannot act on. */
+    out = lc_subagent_augment_prompt(sa, "hello");
+    g_assert_null(out);
+}
+
+static void
+test_augment_enabled_appends(void)
+{
+    g_autoptr(LcSubagent) sa = lc_subagent_new(TRUE, g_get_tmp_dir(), 0);
+    g_autofree gchar     *out = NULL;
+
+    out = lc_subagent_augment_prompt(sa, "please summarise the logs");
+    g_assert_nonnull(out);
+
+    /*
+     * Appended, never prepended.  Callers parse the head of the body for
+     * reply context, mention prefixes and $OVERRIDE directives; a banner
+     * in front would hide all three from the parser.
+     */
+    g_assert_true(g_str_has_prefix(out, "please summarise the logs"));
+    g_assert_nonnull(strstr(out, lc_subagent_get_routing_directive()));
+    g_assert_true(g_str_has_suffix(out,
+                                    lc_subagent_get_routing_directive()));
+}
+
+static void
+test_augment_preserves_body_exactly(void)
+{
+    g_autoptr(LcSubagent) sa = lc_subagent_new(TRUE, g_get_tmp_dir(), 0);
+    g_autofree gchar     *out = NULL;
+    static const gchar   *body =
+        "[reply to @zach] $OVERRIDE(model=opus) check \xf0\x9f\xa6\x80 this";
+
+    out = lc_subagent_augment_prompt(sa, body);
+    g_assert_nonnull(out);
+
+    /* The original body must survive byte-for-byte at the head: the
+     * $OVERRIDE parser and the reply/mention skippers all read from
+     * offset zero. */
+    g_assert_true(g_str_has_prefix(out, body));
+    g_assert_cmpint(out[strlen(body)], ==, '\n');
+}
+
+static void
+test_augment_empty_body(void)
+{
+    g_autoptr(LcSubagent) sa = lc_subagent_new(TRUE, g_get_tmp_dir(), 0);
+    g_autofree gchar     *from_empty = NULL;
+    g_autofree gchar     *from_null = NULL;
+
+    /* No leading blank lines when there is nothing to append to. */
+    from_empty = lc_subagent_augment_prompt(sa, "");
+    g_assert_cmpstr(from_empty, ==, lc_subagent_get_routing_directive());
+
+    from_null = lc_subagent_augment_prompt(sa, NULL);
+    g_assert_cmpstr(from_null, ==, lc_subagent_get_routing_directive());
+}
+
+static void
+test_augment_is_idempotent_per_call(void)
+{
+    g_autoptr(LcSubagent) sa = lc_subagent_new(TRUE, g_get_tmp_dir(), 0);
+    g_autofree gchar     *once = NULL;
+    g_autofree gchar     *twice = NULL;
+
+    /*
+     * Called on an already-augmented body it appends again.  That is the
+     * documented behaviour rather than a bug -- the caller runs it once
+     * per message -- but pinning it means a future "smart" dedup cannot
+     * land unnoticed and change what the model sees.
+     */
+    once  = lc_subagent_augment_prompt(sa, "x");
+    twice = lc_subagent_augment_prompt(sa, once);
+
+    g_assert_cmpuint(strlen(twice), >, strlen(once));
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -1158,6 +1274,19 @@ main(int argc, char *argv[])
                fixture_teardown);
     g_test_add("/subagent/ttl-accessors", Fixture, NULL,
                fixture_setup, test_ttl_accessors, fixture_teardown);
+
+    g_test_add_func("/lc/subagent/directive/names-tools",
+                    test_directive_names_the_tools);
+    g_test_add_func("/lc/subagent/augment/disabled",
+                    test_augment_disabled_returns_null);
+    g_test_add_func("/lc/subagent/augment/appends",
+                    test_augment_enabled_appends);
+    g_test_add_func("/lc/subagent/augment/preserves-body",
+                    test_augment_preserves_body_exactly);
+    g_test_add_func("/lc/subagent/augment/empty-body",
+                    test_augment_empty_body);
+    g_test_add_func("/lc/subagent/augment/repeat-appends",
+                    test_augment_is_idempotent_per_call);
 
     return g_test_run();
 }

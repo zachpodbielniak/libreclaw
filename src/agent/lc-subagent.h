@@ -578,4 +578,40 @@ lc_subagent_stop_watch(LcSubagent *self);
 const gchar *
 lc_subagent_status_to_string(LcSubagentStatus status);
 
+/**
+ * lc_subagent_get_routing_directive:
+ *
+ * The instruction injected into prompts while the subagent is enabled,
+ * telling the model to route background work through the libreclaw MCP
+ * tools rather than its own provider-side subagent feature.
+ *
+ * Exposed so the text has exactly one home and can be asserted on.
+ *
+ * Returns: (transfer none): the directive
+ *
+ * Since: 0.25.0
+ */
+const gchar *
+lc_subagent_get_routing_directive(void);
+
+/**
+ * lc_subagent_augment_prompt:
+ * @self: an #LcSubagent
+ * @body: (nullable): the message body
+ *
+ * Returns @body with the routing directive appended, or %NULL when the
+ * subagent is disabled -- so a caller can treat %NULL as "leave the
+ * message alone" without checking enablement itself.
+ *
+ * The directive is appended rather than prepended because callers parse
+ * the head of the body for reply context, mention prefixes and
+ * $OVERRIDE directives.
+ *
+ * Returns: (transfer full) (nullable): a new string, or %NULL
+ *
+ * Since: 0.25.0
+ */
+gchar *
+lc_subagent_augment_prompt(LcSubagent *self, const gchar *body);
+
 G_END_DECLS

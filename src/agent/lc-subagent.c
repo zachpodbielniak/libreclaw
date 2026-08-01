@@ -1678,3 +1678,48 @@ lc_subagent_reap_finish(LcSubagent    *self,
         *out_count = (guint)reaped;
     return TRUE;
 }
+
+/* ========================================================================= */
+/* Prompt routing directive (Since 0.25.0)                                   */
+/* ========================================================================= */
+
+/*
+ * Named tools rather than a vague "use the libreclaw MCP": a model that
+ * cannot see which tool to call falls back to whatever it already knows
+ * how to do, which is its own provider-side subagent -- exactly what
+ * this exists to prevent.
+ */
+#define SUBAGENT_ROUTING_DIRECTIVE                                        \
+    "[system] Subagent policy: if you need to run background or "         \
+    "parallel work, you MUST dispatch it through the libreclaw MCP "      \
+    "server -- the `subagent_dispatch` tool, then `subagent_list` / "     \
+    "`subagent_status` to track it and `subagent_reap` to clean up. "     \
+    "Do NOT use your own built-in subagent, task or agent-spawning "      \
+    "feature for this: those run outside libreclaw, so their jobs are "   \
+    "invisible to the operator, unattributed to this session, and never " \
+    "reaped."
+
+const gchar *
+lc_subagent_get_routing_directive(void)
+{
+    return SUBAGENT_ROUTING_DIRECTIVE;
+}
+
+gchar *
+lc_subagent_augment_prompt(LcSubagent *self, const gchar *body)
+{
+    g_return_val_if_fail(LC_IS_SUBAGENT(self), NULL);
+
+    if (!lc_subagent_is_enabled(self))
+        return NULL;
+
+    /*
+     * Appended, not prepended.  Callers parse the head of the body for
+     * reply context, mention prefixes and $OVERRIDE directives, and a
+     * banner in front of those would hide them from the parser.
+     */
+    if (body == NULL || body[0] == '\0')
+        return g_strdup(SUBAGENT_ROUTING_DIRECTIVE);
+
+    return g_strdup_printf("%s\n\n%s", body, SUBAGENT_ROUTING_DIRECTIVE);
+}

@@ -7471,6 +7471,63 @@ process_msg_after_hooks(
         }
     }
 
+    /* ---- 3c-2. Subagent routing directive (Since 0.25.0) ----
+     *
+     * When the subagent registry is enabled, tell the model on every
+     * turn that background work goes through the libreclaw MCP tools,
+     * not through its own provider-side subagent feature.
+     *
+     * Injected per message rather than folded into the system prompt on
+     * purpose.  claude-code sessions are resumed with --resume and do
+     * not re-receive the system prompt, and a long conversation drifts
+     * away from anything said only once at the start.  This is a routing
+     * rule that has to hold on turn 200 as much as turn 1.
+     *
+     * Appended *after* $OVERRIDE parsing: that block reads the head of
+     * the body to skip reply and mention prefixes, so prepending here
+     * would hide a user's directive from the parser.
+     */
+    if (self->subagent != NULL) {
+        g_autofree gchar *new_body = NULL;
+
+        /* Returns NULL when the subagent is disabled, so enablement is
+         * decided in one place rather than duplicated here. */
+        new_body = lc_subagent_augment_prompt(
+            self->subagent, lc_inbound_message_get_body(filtered_msg));
+
+        if (new_body != NULL) {
+            LcInboundMessage *augmented;
+            GPtrArray        *atts;
+            guint             ai;
+
+            augmented = lc_inbound_message_new(
+                lc_inbound_message_get_channel_id(filtered_msg),
+                lc_inbound_message_get_sender_id(filtered_msg),
+                lc_inbound_message_get_sender_name(filtered_msg),
+                lc_inbound_message_get_room_id(filtered_msg),
+                lc_inbound_message_get_thread_id(filtered_msg),
+                new_body,
+                lc_inbound_message_get_timestamp(filtered_msg)
+            );
+
+            /* lc_inbound_message_new() does not carry attachments, and
+             * dropping them would silently break image and audio
+             * handling on every message once the subagent is on. */
+            atts = lc_inbound_message_get_attachments(filtered_msg);
+            if (atts != NULL) {
+                for (ai = 0; ai < atts->len; ai++) {
+                    lc_inbound_message_add_attachment(
+                        augmented,
+                        lc_attachment_copy(
+                            (LcAttachment *)g_ptr_array_index(atts, ai)));
+                }
+            }
+
+            lc_inbound_message_free(filtered_msg);
+            filtered_msg = augmented;
+        }
+    }
+
     /* ---- 3d. Inbound STT: dispatch to worker thread ---- */
     {
         SttCtx       *stt_ctx;

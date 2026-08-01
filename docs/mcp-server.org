@@ -181,6 +181,27 @@ Every tool definition rides in the model's context on *every turn*, and these ca
 
 The policy tests spawn the real binary and assert on =--list-tools= output --- the same thing an operator reads --- rather than on internal state.
 
+** Keeping the model on these tools (Since 0.25.0)
+A model with a subagent feature of its own will reach for it. Those jobs run outside libreclaw: invisible to the operator, unattributed to the session, never reaped, and absent from =!subagent list=.
+
+So while =ai.subagent.enabled= is true, libreclaw appends a routing directive to *every* message reaching the AI, naming the tools explicitly:
+
+#+begin_example
+[system] Subagent policy: if you need to run background or parallel work, you
+MUST dispatch it through the libreclaw MCP server -- the `subagent_dispatch`
+tool, then `subagent_list` / `subagent_status` to track it and `subagent_reap`
+to clean up. Do NOT use your own built-in subagent, task or agent-spawning
+feature for this: ...
+#+end_example
+
+Per message rather than folded into the system prompt, for two reasons. claude-code sessions resume with =--resume= and never re-receive the system prompt, and a long conversation drifts away from anything said once at the start --- this is a routing rule that has to hold on turn 200 as much as turn 1.
+
+It names the tools rather than saying "use the libreclaw MCP", because a model that cannot see which tool to call falls back to what it already knows how to do, which is the thing being prevented.
+
+Appended, never prepended: the =$OVERRIDE(...)= parser and the reply-context and mention-prefix skippers all read from the start of the body, and a banner in front would hide all three.
+
+Nothing is injected when the subagent is disabled --- the rule would cost context on every turn while naming tools the model cannot call. The text lives in =lc_subagent_get_routing_directive()=, so it has one home.
+
 ** Per-session provisioning (Since 0.25.0)
 Everything above assumes an operator wiring the server into their own MCP client. LibreClaw can also do it automatically for the sessions it spawns, so an agent answering a Matrix message can file an inbox item, check its own subagent jobs, or read its own token spend --- without anyone configuring anything per session.
 
