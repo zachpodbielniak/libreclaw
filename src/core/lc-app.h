@@ -217,4 +217,25 @@ lc_app_get_cost_budget(LcApp *self);
 LcProviderHealth *
 lc_app_get_provider_health(LcApp *self);
 
+/**
+ * lc_app_subagent_verbs_text:
+ * @markdown: %TRUE for markdown bullets (the bare `!subagent` reply),
+ *   %FALSE for the plain indented form used by `!help`
+ *
+ * Renders the !subagent verb list.
+ *
+ * Both `!help` and the bare `!subagent` reply come from here, because
+ * they used to be two hardcoded lists and drifted the moment a verb was
+ * added -- 0.25.2 shipped `prompt` in one and not the other.
+ *
+ * Exported so both renderings can be asserted on; it is not part of the
+ * embedding API.
+ *
+ * Returns: (transfer full): the rendered list, one verb per line
+ *
+ * Since: 0.25.3
+ */
+gchar *
+lc_app_subagent_verbs_text(gboolean markdown);
+
 G_END_DECLS

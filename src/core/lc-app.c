@@ -667,6 +667,64 @@ resolve_model_alias(LcApp *self, const gchar *name)
     return g_strdup(name);
 }
 
+/*
+ * The !subagent verb list, in one place.
+ *
+ * It was previously written out twice -- once for `!help`, once for the
+ * bare `!subagent` usage reply -- in two different formats, and they
+ * drifted the moment a verb was added: 0.25.2 shipped `prompt` visible
+ * in the usage text but missing from !help. Rendering both from one
+ * table is the only way that stays fixed.
+ */
+typedef struct {
+    const gchar *verb;
+    const gchar *args;   /* "" when the verb takes none */
+    const gchar *desc;
+} SubagentVerb;
+
+static const SubagentVerb SUBAGENT_VERBS[] = {
+    { "list",     "",                        "List background jobs" },
+    { "status",   "<id>",                    "Status of one job" },
+    { "result",   "<id>",                    "Output of one job" },
+    { "reap",     "[ttl_seconds]",           "Drop finished jobs" },
+    { "prompt",   "[--model <name>] <text>", "Run a prompt as a background agent" },
+    { "dispatch", "<shell command>",         "Run a detached shell job" }
+};
+
+/*
+ * @markdown selects the bare-!subagent reply (markdown bullets, which
+ * that path renders through cmark) rather than the plain !help list.
+ */
+gchar *
+lc_app_subagent_verbs_text(gboolean markdown)
+{
+    GString *out = g_string_new(NULL);
+    gsize    i;
+
+    for (i = 0; i < G_N_ELEMENTS(SUBAGENT_VERBS); i++) {
+        const SubagentVerb *v = &SUBAGENT_VERBS[i];
+        const gchar        *sep = (v->args[0] != '\0') ? " " : "";
+
+        if (markdown) {
+            g_string_append_printf(out, "- `!subagent %s%s%s` -- %s\n",
+                                   v->verb, sep, v->args, v->desc);
+        } else {
+            g_string_append_printf(out, "  !subagent %s%s%s -- %s\n",
+                                   v->verb, sep, v->args, v->desc);
+        }
+    }
+
+    return g_string_free(out, FALSE);
+}
+
+static void
+append_subagent_verbs(GString *out, gboolean markdown)
+{
+    g_autofree gchar *text = lc_app_subagent_verbs_text(markdown);
+
+    g_string_append(out, text);
+}
+
 static gchar *
 handle_subagent_command(
     LcApp       *self,
@@ -691,15 +749,10 @@ handle_subagent_command(
         args++;
 
     if (args == NULL || args[0] == '\0') {
-        return g_strdup(
-            "Usage:\n"
-            "- `!subagent list` — all known jobs\n"
-            "- `!subagent status <id>`\n"
-            "- `!subagent result <id>`\n"
-            "- `!subagent reap [ttl_seconds]`\n"
-            "- `!subagent dispatch <shell command>`\n"
-            "- `!subagent prompt [--model <name>] <text>` -- run a "
-            "prompt as a background agent");
+        GString *usage = g_string_new("Usage:\n");
+
+        append_subagent_verbs(usage, TRUE);
+        return g_string_free(usage, FALSE);
     }
 
     verb  = args;
@@ -6025,12 +6078,7 @@ process_msg_after_hooks(
                     }
 
                     if (is_user_allowed_for(self, "subagent", sid)) {
-                        g_string_append(help,
-                            "  !subagent list -- List background jobs\n"
-                            "  !subagent status <id> -- Status of one job\n"
-                            "  !subagent result <id> -- Output of one job\n"
-                            "  !subagent reap [ttl] -- Drop finished jobs\n"
-                            "  !subagent dispatch <cmd> -- Run a detached shell job\n");
+                        append_subagent_verbs(help, FALSE);
                     }
                 }
 

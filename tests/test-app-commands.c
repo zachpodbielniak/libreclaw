@@ -901,6 +901,94 @@ test_error_msg_empty_message(void)
 /* main                                                                      */
 /* ========================================================================= */
 
+/* ========================================================================= */
+/* !subagent verb list (Since 0.25.3)                                        */
+/* ========================================================================= */
+
+/*
+ * `!help` and the bare `!subagent` reply used to be two hardcoded lists.
+ * They drifted immediately: 0.25.2 added `prompt` to one and not the
+ * other, so the feature existed but was undiscoverable from !help.
+ *
+ * Both now render from one table, and these assert that every verb shows
+ * up in BOTH renderings -- which is the property that was broken.
+ */
+
+static const gchar * const expected_verbs[] = {
+    "list", "status", "result", "reap", "prompt", "dispatch", NULL
+};
+
+static void
+test_subagent_verbs_help_form(void)
+{
+    g_autofree gchar *text = lc_app_subagent_verbs_text(FALSE);
+    gsize i;
+
+    g_assert_nonnull(text);
+
+    for (i = 0; expected_verbs[i] != NULL; i++) {
+        g_autofree gchar *needle =
+            g_strdup_printf("!subagent %s", expected_verbs[i]);
+
+        if (strstr(text, needle) == NULL)
+            g_error("!help list is missing '%s'", needle);
+    }
+
+    /* Plain indented form, not markdown: !help output is not rendered. */
+    g_assert_true(g_str_has_prefix(text, "  !subagent"));
+    g_assert_null(strstr(text, "`"));
+}
+
+static void
+test_subagent_verbs_markdown_form(void)
+{
+    g_autofree gchar *text = lc_app_subagent_verbs_text(TRUE);
+    gsize i;
+
+    for (i = 0; expected_verbs[i] != NULL; i++) {
+        g_autofree gchar *needle =
+            g_strdup_printf("`!subagent %s", expected_verbs[i]);
+
+        if (strstr(text, needle) == NULL)
+            g_error("!subagent usage reply is missing '%s'",
+                    expected_verbs[i]);
+    }
+
+    /* Markdown bullets with backticks: this path goes through cmark. */
+    g_assert_true(g_str_has_prefix(text, "- `!subagent"));
+}
+
+static void
+test_subagent_verbs_both_forms_agree(void)
+{
+    g_autofree gchar *help = lc_app_subagent_verbs_text(FALSE);
+    g_autofree gchar *md   = lc_app_subagent_verbs_text(TRUE);
+    g_auto(GStrv)     help_lines = g_strsplit(help, "\n", -1);
+    g_auto(GStrv)     md_lines   = g_strsplit(md, "\n", -1);
+
+    /* Same number of verbs in both, or one of them has drifted again --
+     * which is the exact bug this replaced. */
+    g_assert_cmpuint(g_strv_length(help_lines), ==,
+                     g_strv_length(md_lines));
+    g_assert_cmpuint(g_strv_length(help_lines), >, 1);
+}
+
+static void
+test_subagent_verbs_documented_args(void)
+{
+    g_autofree gchar *text = lc_app_subagent_verbs_text(FALSE);
+
+    /* Verbs that take arguments must advertise them, or the list tells
+     * the user a verb exists without telling them how to call it. */
+    g_assert_nonnull(strstr(text, "!subagent status <id>"));
+    g_assert_nonnull(strstr(text, "!subagent dispatch <shell command>"));
+    g_assert_nonnull(strstr(text,
+        "!subagent prompt [--model <name>] <text>"));
+
+    /* And a verb that takes none must not invent any. */
+    g_assert_nonnull(strstr(text, "!subagent list --"));
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -1011,6 +1099,15 @@ main(int argc, char *argv[])
                     test_error_msg_percent_in_message);
     g_test_add_func("/app/error-to-user-message/empty-message",
                     test_error_msg_empty_message);
+
+    g_test_add_func("/app/subagent-verbs/help-form",
+                    test_subagent_verbs_help_form);
+    g_test_add_func("/app/subagent-verbs/markdown-form",
+                    test_subagent_verbs_markdown_form);
+    g_test_add_func("/app/subagent-verbs/forms-agree",
+                    test_subagent_verbs_both_forms_agree);
+    g_test_add_func("/app/subagent-verbs/documented-args",
+                    test_subagent_verbs_documented_args);
 
     return g_test_run();
 }

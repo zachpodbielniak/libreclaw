@@ -411,6 +411,10 @@ ai:
     job_ttl_seconds: 3600
 #+end_src
 
+All verbs are listed by =!help= and by a bare =!subagent=, both rendered
+from one table in =lc-app.c= --- they were separate hardcoded lists until
+0.25.3 and had already drifted.
+
 *Prompt jobs (Since 0.25.2).*  =!subagent prompt [--model <name>] <text>=
 runs a prompt as a background agent instead of a shell command, and
 =POST /api/v1/subagent= accepts =prompt= (plus optional =model=) as an
