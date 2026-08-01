@@ -408,6 +408,12 @@ The four subagent calls gained async variants. They were sync-only, which meant 
 - =lc_client_dispatch_subagent_async()= / =_finish()=
 - =lc_client_reap_subagent_jobs_async()= / =_finish()=
 
+*Prompt jobs (Since 0.25.2)*
+
+- =lc_client_dispatch_subagent_prompt()= --- runs a prompt as a background
+  agent. Sends =prompt=, never =command=, so a mix-up is a 400 rather than
+  a shell string built from natural language.
+
 *Fire-and-Forget*
 
 - =lc_client_inject()= / =lc_client_inject_async()= --- with optional =reply_alias=

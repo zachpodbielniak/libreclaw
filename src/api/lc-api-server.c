@@ -2710,6 +2710,8 @@ handle_subagent_dispatch(LcApiServer *self, SoupServerMessage *msg)
     JsonObject           *obj;
     JsonNode             *root_in;
     const gchar          *command;
+    const gchar          *prompt = NULL;
+    const gchar          *model = NULL;
     const gchar          *label = NULL;
     const gchar          *channel = NULL;
     const gchar          *room = NULL;
@@ -2736,8 +2738,30 @@ handle_subagent_dispatch(LcApiServer *self, SoupServerMessage *msg)
 
     command = json_object_get_string_member_with_default(obj, "command",
                                                          NULL);
-    if (command == NULL || command[0] == '\0') {
-        send_json_error(msg, 400, "'command' is required");
+    prompt  = json_object_get_string_member_with_default(obj, "prompt",
+                                                         NULL);
+    model   = json_object_get_string_member_with_default(obj, "model",
+                                                         NULL);
+
+    /*
+     * Exactly one of command/prompt.  Accepting both and picking a
+     * winner would mean a caller that sent the wrong field silently got
+     * the other one executed -- and one of them is a raw shell string.
+     */
+    if (command != NULL && command[0] == '\0') command = NULL;
+    if (prompt  != NULL && prompt[0]  == '\0') prompt  = NULL;
+
+    if (command == NULL && prompt == NULL) {
+        send_json_error(msg, 400, "'command' or 'prompt' is required");
+        return;
+    }
+    if (command != NULL && prompt != NULL) {
+        send_json_error(msg, 400,
+            "'command' and 'prompt' are mutually exclusive");
+        return;
+    }
+    if (model != NULL && command != NULL) {
+        send_json_error(msg, 400, "'model' applies only to 'prompt'");
         return;
     }
 
@@ -2753,9 +2777,15 @@ handle_subagent_dispatch(LcApiServer *self, SoupServerMessage *msg)
                                                              "session_key",
                                                              NULL);
 
-    job_id = lc_subagent_dispatch_full(self->subagent, command, label,
-                                       channel, room, thread, session_key,
-                                       &error);
+    if (prompt != NULL) {
+        job_id = lc_subagent_dispatch_prompt(self->subagent, prompt, model,
+                                             label, channel, room, thread,
+                                             session_key, &error);
+    } else {
+        job_id = lc_subagent_dispatch_full(self->subagent, command, label,
+                                           channel, room, thread,
+                                           session_key, &error);
+    }
     if (job_id == NULL) {
         send_json_error(msg, 500,
             error != NULL ? error->message : "Dispatch failed");

@@ -57,10 +57,10 @@ The tool set is not uniformly safe. =subagent_dispatch= runs an arbitrary shell 
 
 | Policy               | Effect                                                          |
 |----------------------+------------------------------------------------------------------|
-| /(no flags)/         | Every tool marked read-only. 22 of 38 today                      |
+| /(no flags)/         | Every tool marked read-only. 22 of 39 today                      |
 | =--allow LIST=       | Only what =LIST= names. *Replaces* the default, does not extend it |
 | =--dont-allow LIST=  | Everything except what =LIST= names --- i.e. =--allow-all= minus =LIST= |
-| =--allow-all=        | All 38 tools                                                     |
+| =--allow-all=        | All 39 tools                                                     |
 
 Both lists accept *tool names and category names interchangeably*, are case-insensitive, tolerate whitespace, and accept CSV and repetition as equivalent:
 
@@ -116,6 +116,7 @@ Access column: =read= is read-only, =write= mutates state, =destruct= may cause 
 | =delete_alias=            | =aliases=   | destruct | =aliases.manage=         |
 | =subagent_list=           | =subagent=  | read     | =subagent.read=          |
 | =subagent_status=         | =subagent=  | read     | =subagent.read=          |
+| =subagent_prompt=         | =subagent=  | destruct | =subagent.dispatch=      |
 | =subagent_dispatch=       | =subagent=  | destruct | =subagent.dispatch=      |
 | =subagent_reap=           | =subagent=  | destruct | =subagent.dispatch=      |
 | =list_skills=             | =skills=    | read     | =read=                   |
@@ -136,6 +137,11 @@ Access column: =read= is read-only, =write= mutates state, =destruct= may cause 
 
 *** Why =run_skill= is =destruct=
 A shell-payload skill is arbitrary command execution, same as =subagent_dispatch=. It is doubly gated --- the =skills.run= scope *and* =skills.execution.enabled= in config, which is off by default because anything dropped into the watched skills directory is loaded automatically. An AI-prompt skill just returns its prompt and is harmless, but the tool is one tool and is classified by its worst case.
+
+*** =subagent_prompt= vs =subagent_dispatch=
+=subagent_prompt= takes plain text and quotes it; =subagent_dispatch= takes a shell command and does not, because a shell command is what it is for. Prefer =subagent_prompt= for anything you would phrase in words --- a prompt containing an apostrophe breaks a naive =dispatch=, and one containing =$(...)= does considerably worse.
+
+Both are =destruct= and both need =subagent.dispatch=. Quoting a prompt makes it *text*; it does not make the spawned agent less capable, and that agent has tool access.
 
 *** Why =subagent_dispatch= is =destruct=
 It is not destructive in the "deletes your data" sense. It hands a string to =bash -c= on the daemon host, unquoted. Anything an MCP client can put in that string, the daemon will run. Treat the =subagent= category as equivalent to shell access and grant it only where you would grant shell access.
@@ -172,7 +178,7 @@ Everything except shell-equivalent and admin tools:
 The token is read from the environment of the spawning process. If your MCP client supports a per-server =env= block, prefer putting it there over exporting it into your whole shell.
 
 ** Context cost
-Every tool definition rides in the model's context on *every turn*, and these carry schemas and descriptions. The default read-only set is 22 tools; =--allow-all= is 38. That cost is recurring and paid on every message, so prefer the narrowest =--allow= list that does the job over =--dont-allow= with a couple of exclusions.
+Every tool definition rides in the model's context on *every turn*, and these carry schemas and descriptions. The default read-only set is 22 tools; =--allow-all= is 39. That cost is recurring and paid on every message, so prefer the narrowest =--allow= list that does the job over =--dont-allow= with a couple of exclusions.
 
 ** Testing
 | Test                  | Coverage                                                                                                                   |
@@ -188,8 +194,8 @@ So while =ai.subagent.enabled= is true, libreclaw appends a routing directive to
 
 #+begin_example
 [system] Subagent policy: if you need to run background or parallel work, you
-MUST dispatch it through the libreclaw MCP server -- the `subagent_dispatch`
-tool, then `subagent_list` / `subagent_status` to track it and `subagent_reap`
+MUST dispatch it through the libreclaw MCP server -- `subagent_prompt` / `subagent_dispatch`,
+then `subagent_list` / `subagent_status` to track it and `subagent_reap`
 to clean up. Do NOT use your own built-in subagent, task or agent-spawning
 feature for this: ...
 #+end_example

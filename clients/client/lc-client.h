@@ -670,6 +670,39 @@ JsonNode *lc_client_reap_subagent_jobs_finish (LcClient     *self,
                                                GAsyncResult *result,
                                                GError      **error);
 
+/**
+ * lc_client_dispatch_subagent_prompt:
+ * @self: an #LcClient
+ * @prompt: the prompt to run as a background agent
+ * @model: (nullable): model alias or identifier
+ * @label: (nullable): short description recorded on the job
+ * @channel: (nullable): channel to route the result back to
+ * @room: (nullable): room to route the result back to
+ * @thread: (nullable): thread to route the result back to
+ * @session_key: (nullable): requesting session
+ * @error: (nullable): return location for a #GError
+ *
+ * Runs @prompt as a detached agent job. The prompt is shell-quoted
+ * server-side, so text containing quotes, backticks or `$(...)` is text.
+ *
+ * Requires `subagent.dispatch` -- the same scope as a shell dispatch,
+ * because a spawned agent has tool access.
+ *
+ * Returns: (transfer full) (nullable): JSON carrying the new `job_id`
+ *
+ * Since: 0.25.2
+ */
+JsonNode *
+lc_client_dispatch_subagent_prompt (LcClient    *self,
+                                     const gchar *prompt,
+                                     const gchar *model,
+                                     const gchar *label,
+                                     const gchar *channel,
+                                     const gchar *room,
+                                     const gchar *thread,
+                                     const gchar *session_key,
+                                     GError     **error);
+
 G_END_DECLS
 
 #endif /* LC_CLIENT_H */

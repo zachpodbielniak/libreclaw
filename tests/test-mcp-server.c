@@ -195,6 +195,8 @@ test_list_tools_default (void)
     g_assert_false (tool_enabled (r.out, "inbox_create"));
     g_assert_false (tool_enabled (r.out, "inbox_update"));
     g_assert_false (tool_enabled (r.out, "run_skill"));
+    /* A prompt job is quoted, not privileged-down: still destructive. */
+    g_assert_false (tool_enabled (r.out, "subagent_prompt"));
 
     g_assert_cmpuint (count_enabled (r.out), >, 0);
     run_clear (&r);
@@ -254,7 +256,7 @@ test_allow_category (void)
      * not extend it. */
     g_assert_false (tool_enabled (r.out, "get_status"));
     g_assert_false (tool_enabled (r.out, "list_sessions"));
-    g_assert_cmpuint (count_enabled (r.out), ==, 4);
+    g_assert_cmpuint (count_enabled (r.out), ==, 5);
     run_clear (&r);
 }
 
@@ -350,6 +352,7 @@ test_dont_allow_single_tool (void)
     g_assert_false (tool_enabled (r.out, "subagent_dispatch"));
     g_assert_true  (tool_enabled (r.out, "subagent_list"));
     g_assert_true  (tool_enabled (r.out, "subagent_reap"));
+    g_assert_true  (tool_enabled (r.out, "subagent_prompt"));
     run_clear (&r);
 }
 

@@ -614,4 +614,63 @@ lc_subagent_get_routing_directive(void);
 gchar *
 lc_subagent_augment_prompt(LcSubagent *self, const gchar *body);
 
+/**
+ * lc_subagent_build_prompt_command:
+ * @prompt: the prompt text; must not be empty
+ * @model: (nullable): a model identifier, or %NULL for the CLI default
+ *
+ * Builds the shell command that runs @prompt as a one-shot agent,
+ * shell-quoting both arguments.
+ *
+ * Exposed separately from lc_subagent_dispatch_prompt() so the quoting
+ * can be asserted on directly: a prompt is natural language, and the
+ * difference between a mangled string and command execution is exactly
+ * this function.
+ *
+ * Returns: (transfer full) (nullable): the command, or %NULL on bad input
+ *
+ * Since: 0.25.2
+ */
+gchar *
+lc_subagent_build_prompt_command(const gchar *prompt, const gchar *model);
+
+/**
+ * lc_subagent_dispatch_prompt:
+ * @self: an #LcSubagent
+ * @prompt: the prompt to run as a background agent
+ * @model: (nullable): model identifier, or %NULL for the CLI default
+ * @label: (nullable): short description recorded on the job
+ * @origin_channel: (nullable): channel to route the result back to
+ * @origin_room: (nullable): room to route the result back to
+ * @origin_thread: (nullable): thread to route the result back to
+ * @session_key: (nullable): session that requested the job
+ * @error: return location for a #GError
+ *
+ * Runs @prompt as a detached one-shot agent job, quoting it so a prompt
+ * containing quotes, backticks or `$(...)` is text rather than shell.
+ *
+ * This is NOT a lower-privilege alternative to lc_subagent_dispatch():
+ * the spawned agent has tool access, so it stays behind the same
+ * `subagent.dispatch` scope and permission group.
+ *
+ * Always uses the claude-code CLI. A detached one-shot is what `claude
+ * -p` is for; the tmux and opencode providers are in-process clients and
+ * do not have a detached equivalent, so @model is taken from config but
+ * the provider is not.
+ *
+ * Returns: (transfer full) (nullable): the new job id, or %NULL on error
+ *
+ * Since: 0.25.2
+ */
+gchar *
+lc_subagent_dispatch_prompt(LcSubagent   *self,
+                            const gchar  *prompt,
+                            const gchar  *model,
+                            const gchar  *label,
+                            const gchar  *origin_channel,
+                            const gchar  *origin_room,
+                            const gchar  *origin_thread,
+                            const gchar  *session_key,
+                            GError      **error);
+
 G_END_DECLS

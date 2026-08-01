@@ -34,7 +34,9 @@ typedef struct {
     GMainContext *mctx;
     LcApiServer  *srv;
     LcDatabase   *db;
+    LcSubagent   *subagent;
     gchar        *db_path;
+    gchar        *state_dir;
     guint         port;
 } Fixture;
 
@@ -46,7 +48,7 @@ static const gchar CREDS[] =
     "keys:\n"
     "  - name: full\n"
     "    key: fullsecret\n"
-    "    scopes: [read, inbox.read, inbox.write, admin, skills.run]\n"
+    "    scopes: [read, inbox.read, inbox.write, admin, skills.run, subagent.dispatch]\n"
     "  - name: reader\n"
     "    key: readsecret\n"
     "    scopes: [read]\n"
@@ -87,6 +89,17 @@ fixture_setup(void)
 
     f->srv = lc_api_server_new(f->db, NULL, NULL, NULL, NULL, NULL, NULL);
 
+    /*
+     * An enabled subagent, so the dispatch endpoint reaches its body
+     * validation instead of short-circuiting on 503.  Every request in
+     * these tests is one that must be REJECTED before dispatch, so no
+     * worker process is ever spawned.
+     */
+    f->state_dir = g_build_filename(g_get_tmp_dir(),
+                                     "lc-api-subagent-state", NULL);
+    f->subagent = lc_subagent_new(TRUE, f->state_dir, 0);
+    lc_api_server_set_subagent(f->srv, f->subagent);
+
     cred_path = g_build_filename(g_get_tmp_dir(),
                                   "lc-api-inbox-creds.yaml", NULL);
     g_file_set_contents(cred_path, CREDS, -1, &error);
@@ -110,6 +123,8 @@ fixture_teardown(Fixture *f)
     while (g_main_context_pending(f->mctx))
         g_main_context_iteration(f->mctx, FALSE);
     g_clear_object(&f->srv);
+    g_clear_object(&f->subagent);
+    g_free(f->state_dir);
     lc_database_close(f->db);
     g_clear_object(&f->db);
     g_unlink(f->db_path);
@@ -835,6 +850,96 @@ test_skill_run_requires_scope(void)
     fixture_teardown(f);
 }
 
+/* ── subagent prompt validation (Since 0.25.2) ────────────────────── */
+
+/*
+ * POST /api/v1/subagent takes either a shell `command` or a `prompt`.
+ * These are very different things -- one is a raw shell string, the
+ * other is quoted text -- so the endpoint must never guess which the
+ * caller meant.  Every case here is rejected before anything is
+ * dispatched, so no worker is spawned.
+ */
+
+static void
+test_subagent_requires_command_or_prompt(void)
+{
+    Fixture *f = fixture_setup();
+    Resp r;
+
+    r = request(f, "POST", "/api/v1/subagent", "fullsecret", "{}");
+    g_assert_cmpuint(r.status, ==, 400);
+    resp_clear(&r);
+
+    /* Empty strings are absent, not "dispatch nothing". */
+    r = request(f, "POST", "/api/v1/subagent", "fullsecret",
+                "{\"command\":\"\"}");
+    g_assert_cmpuint(r.status, ==, 400);
+    resp_clear(&r);
+
+    r = request(f, "POST", "/api/v1/subagent", "fullsecret",
+                "{\"prompt\":\"\"}");
+    g_assert_cmpuint(r.status, ==, 400);
+    resp_clear(&r);
+
+    fixture_teardown(f);
+}
+
+static void
+test_subagent_command_and_prompt_exclusive(void)
+{
+    Fixture *f = fixture_setup();
+    gsize len = 0;
+    const gchar *body;
+    Resp r;
+
+    /*
+     * Accepting both and picking a winner would mean a caller that sent
+     * the wrong field silently got the other one executed -- and one of
+     * them is a raw shell string.
+     */
+    r = request(f, "POST", "/api/v1/subagent", "fullsecret",
+                "{\"command\":\"ls\",\"prompt\":\"summarise\"}");
+    g_assert_cmpuint(r.status, ==, 400);
+    body = g_bytes_get_data(r.body, &len);
+    g_assert_nonnull(g_strstr_len(body, (gssize)len, "mutually exclusive"));
+    resp_clear(&r);
+
+    fixture_teardown(f);
+}
+
+static void
+test_subagent_model_only_with_prompt(void)
+{
+    Fixture *f = fixture_setup();
+    Resp r;
+
+    /* A model alongside a shell command means the caller has the wrong
+     * mental model of what they are dispatching; say so rather than
+     * running the command and ignoring the field. */
+    r = request(f, "POST", "/api/v1/subagent", "fullsecret",
+                "{\"command\":\"ls\",\"model\":\"opus\"}");
+    g_assert_cmpuint(r.status, ==, 400);
+    resp_clear(&r);
+
+    fixture_teardown(f);
+}
+
+static void
+test_subagent_dispatch_needs_scope(void)
+{
+    Fixture *f = fixture_setup();
+    /* A prompt job is not a lower-privilege alternative: the spawned
+     * agent has tool access, so it needs subagent.dispatch like any
+     * other. 'read' must not be enough. */
+    Resp r = request(f, "POST", "/api/v1/subagent", "readsecret",
+                     "{\"prompt\":\"hello\"}");
+
+    g_assert_cmpuint(r.status, ==, 403);
+    resp_clear(&r);
+
+    fixture_teardown(f);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -876,6 +981,15 @@ main(int argc, char **argv)
 
     g_test_add_func("/lc/api/skills-run/scope",
                     test_skill_run_requires_scope);
+
+    g_test_add_func("/lc/api/subagent/needs-command-or-prompt",
+                    test_subagent_requires_command_or_prompt);
+    g_test_add_func("/lc/api/subagent/exclusive",
+                    test_subagent_command_and_prompt_exclusive);
+    g_test_add_func("/lc/api/subagent/model-only-with-prompt",
+                    test_subagent_model_only_with_prompt);
+    g_test_add_func("/lc/api/subagent/needs-scope",
+                    test_subagent_dispatch_needs_scope);
 
     return g_test_run();
 }

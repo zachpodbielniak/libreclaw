@@ -2439,3 +2439,71 @@ lc_client_reap_subagent_jobs_finish (LcClient     *self,
     g_return_val_if_fail (g_task_is_valid (result, self), NULL);
     return g_task_propagate_pointer (G_TASK (result), error);
 }
+
+/* ------------------------------------------------------------------ */
+/* Subagent: prompt jobs (Since 0.25.2)                                */
+/* ------------------------------------------------------------------ */
+
+JsonNode *
+lc_client_dispatch_subagent_prompt (LcClient    *self,
+                                     const gchar *prompt,
+                                     const gchar *model,
+                                     const gchar *label,
+                                     const gchar *channel,
+                                     const gchar *room,
+                                     const gchar *thread,
+                                     const gchar *session_key,
+                                     GError     **error)
+{
+    g_autoptr(JsonBuilder)  builder = NULL;
+    g_autoptr(JsonNode)     body    = NULL;
+    g_autoptr(SoupMessage)  msg     = NULL;
+    g_autoptr(GInputStream) stream  = NULL;
+
+    g_return_val_if_fail (LC_IS_CLIENT (self), NULL);
+    g_return_val_if_fail (prompt != NULL, NULL);
+
+    builder = json_builder_new ();
+    json_builder_begin_object (builder);
+    /* "prompt", never "command": the server rejects both together, so a
+     * mix-up here is a 400 rather than a shell string built from text. */
+    json_builder_set_member_name (builder, "prompt");
+    json_builder_add_string_value (builder, prompt);
+    if (model != NULL)
+    {
+        json_builder_set_member_name (builder, "model");
+        json_builder_add_string_value (builder, model);
+    }
+    if (label != NULL)
+    {
+        json_builder_set_member_name (builder, "label");
+        json_builder_add_string_value (builder, label);
+    }
+    if (channel != NULL)
+    {
+        json_builder_set_member_name (builder, "channel");
+        json_builder_add_string_value (builder, channel);
+    }
+    if (room != NULL)
+    {
+        json_builder_set_member_name (builder, "room");
+        json_builder_add_string_value (builder, room);
+    }
+    if (thread != NULL)
+    {
+        json_builder_set_member_name (builder, "thread");
+        json_builder_add_string_value (builder, thread);
+    }
+    if (session_key != NULL)
+    {
+        json_builder_set_member_name (builder, "session_key");
+        json_builder_add_string_value (builder, session_key);
+    }
+    json_builder_end_object (builder);
+    body = json_builder_get_root (builder);
+
+    msg    = build_request (self, "POST", "/api/v1/subagent", body);
+    stream = soup_session_send (self->session, msg, NULL, error);
+    if (stream == NULL) return NULL;
+    return parse_response_json (msg, stream, error);
+}

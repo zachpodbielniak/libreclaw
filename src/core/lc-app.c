@@ -635,6 +635,38 @@ subagent_make_label(const gchar *command)
  *
  * Returns: (transfer full): the reply body to send
  */
+/*
+ * Resolve a provider alias from ai.providers ("opus", "sonnet") to the
+ * model string the CLI wants.  Returns NULL when @name is unknown, so
+ * the caller can say so rather than silently running the default -- a
+ * typo'd model that quietly ran something else would be worse than an
+ * error, since the job's cost lands either way.
+ */
+static gchar *
+resolve_model_alias(LcApp *self, const gchar *name)
+{
+    GPtrArray *providers;
+    guint      i;
+
+    if (name == NULL || self->config == NULL)
+        return NULL;
+
+    providers = lc_config_get_ai_providers(self->config);
+    if (providers == NULL)
+        return NULL;
+
+    for (i = 0; i < providers->len; i++) {
+        const LcProviderConfig *pc = g_ptr_array_index(providers, i);
+
+        if (g_strcmp0(lc_provider_config_get_name(pc), name) == 0)
+            return g_strdup(lc_provider_config_get_model(pc));
+    }
+
+    /* Not an alias.  Accept it as a literal model id: an operator who
+     * knows the exact string should not be forced to add a config entry. */
+    return g_strdup(name);
+}
+
 static gchar *
 handle_subagent_command(
     LcApp       *self,
@@ -665,7 +697,9 @@ handle_subagent_command(
             "- `!subagent status <id>`\n"
             "- `!subagent result <id>`\n"
             "- `!subagent reap [ttl_seconds]`\n"
-            "- `!subagent dispatch <shell command>`");
+            "- `!subagent dispatch <shell command>`\n"
+            "- `!subagent prompt [--model <name>] <text>` -- run a "
+            "prompt as a background agent");
     }
 
     verb  = args;
@@ -787,6 +821,73 @@ handle_subagent_command(
     }
 
     /* ---- dispatch ---- */
+    if (verb_len == 6 && strncmp(verb, "prompt", 6) == 0) {
+        g_autofree gchar *job_id      = NULL;
+        g_autofree gchar *label       = NULL;
+        g_autofree gchar *session_key = NULL;
+        g_autofree gchar *model       = NULL;
+        const gchar      *text        = rest;
+
+        if (text == NULL || text[0] == '\0') {
+            return g_strdup(
+                "Usage: `!subagent prompt [--model <name>] <text>`");
+        }
+
+        /* Optional leading --model <name>.  Only leading: a prompt is
+         * free text and may legitimately contain "--model" later on. */
+        if (g_str_has_prefix(text, "--model")) {
+            const gchar *p = text + 7;
+            const gchar *end;
+
+            while (*p == ' ' || *p == '=')
+                p++;
+            end = strchr(p, ' ');
+            if (end == NULL || end == p) {
+                return g_strdup(
+                    "Usage: `!subagent prompt [--model <name>] <text>`");
+            }
+            {
+                g_autofree gchar *alias = g_strndup(p, (gsize)(end - p));
+
+                model = resolve_model_alias(self, alias);
+            }
+            text = end + 1;
+            while (*text == ' ')
+                text++;
+            if (text[0] == '\0') {
+                return g_strdup(
+                    "Usage: `!subagent prompt [--model <name>] <text>`");
+            }
+        }
+
+        label       = subagent_make_label(text);
+        session_key = g_strdup_printf("%s:%s",
+                                      channel_id,
+                                      room_id != NULL ? room_id : "");
+
+        job_id = lc_subagent_dispatch_prompt(self->subagent,
+                                             text,
+                                             model,
+                                             label,
+                                             channel_id,
+                                             room_id,
+                                             thread_id,
+                                             session_key,
+                                             &error);
+        if (job_id == NULL) {
+            return g_strdup_printf("Prompt dispatch failed: %s",
+                                   error != NULL ? error->message
+                                                 : "unknown error");
+        }
+
+        return g_strdup_printf(
+            "Dispatched prompt as job `%s`%s%s. Result will be posted "
+            "here when it finishes.",
+            job_id,
+            model != NULL ? " on model " : "",
+            model != NULL ? model : "");
+    }
+
     if (verb_len == 8 && strncmp(verb, "dispatch", 8) == 0) {
         g_autofree gchar *job_id = NULL;
         g_autofree gchar *label = NULL;

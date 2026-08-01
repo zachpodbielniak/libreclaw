@@ -411,6 +411,32 @@ ai:
     job_ttl_seconds: 3600
 #+end_src
 
+*Prompt jobs (Since 0.25.2).*  =!subagent prompt [--model <name>] <text>=
+runs a prompt as a background agent instead of a shell command, and
+=POST /api/v1/subagent= accepts =prompt= (plus optional =model=) as an
+alternative to =command=.
+
+The two are not interchangeable.  =command= is a *shell* string by
+contract --- that is what makes =!subagent dispatch make 2>&1 | tail=
+work --- so building one from a prompt means quoting the prompt, and a
+prompt is natural language full of apostrophes, backticks and =$(...)=.
+=prompt= does that quoting in exactly one place
+(=lc_subagent_build_prompt_command()=), so the difference between a
+mangled prompt and command execution is not left to each caller.
+
+=--model= accepts an =ai.providers= alias (=opus=, =sonnet=) or a literal
+model id.  Prompt jobs always use the claude-code CLI: a detached
+one-shot is what =claude -p= is for, and the tmux and opencode providers
+are in-process clients with no detached equivalent, so the *model* comes
+from config but the provider does not.
+
+This is *not* a lower-privilege alternative to =dispatch=.  The spawned
+agent has tool access, so it sits behind the same =subagent.dispatch=
+scope and the same =command_allowed_users= group.  Its token spend is
+also unaccounted: detached workers report nothing back, so a prompt job
+does not appear in =token_usage= or =/api/v1/costs= and is not seen by
+the budget or the guardian.
+
 *Prompt routing (Since 0.25.0).*  While =enabled= is true, libreclaw
 appends a routing directive to *every* message reaching the AI, telling it
 that background work MUST go through the libreclaw MCP server's

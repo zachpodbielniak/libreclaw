@@ -755,3 +755,25 @@ A key minted for a session (see [[file:mcp-server.org][libreclaw-mcp-server]]) i
 - reading or patching another session's item returns *=404=, not =403=* --- answering =403= would confirm the id exists, which is itself the leak being prevented
 
 An ordinary operator key sees everything.
+
+* Subagent prompt jobs (Since 0.25.2)
+=POST /api/v1/subagent= accepts either a shell =command= or a =prompt=:
+
+#+begin_src json
+{ "prompt": "summarise today's CI failures", "model": "opus",
+  "label": "ci-triage", "channel": "matrix", "room": "!room:server.com" }
+#+end_src
+
+Exactly one of =command= / =prompt= must be given. Sending both is a =400=,
+and so is =model= alongside =command= --- accepting both and picking a
+winner would mean a caller that sent the wrong field silently got the
+other one executed, and one of them is a raw shell string. An empty
+string counts as absent.
+
+A =prompt= is shell-quoted server-side, so apostrophes, backticks and
+=$(...)= are text. A =command= is not: it is a shell string by contract,
+which is what makes pipes and redirects work.
+
+Both require =subagent.dispatch=. A prompt job is not a lower-privilege
+alternative --- the spawned agent has tool access. Its tokens are not
+recorded in =token_usage= and are invisible to the budget and guardian.

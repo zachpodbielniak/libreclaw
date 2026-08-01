@@ -163,6 +163,17 @@ schema_empty (void)
         return build_schema (props, G_N_ELEMENTS (props));              \
     }
 
+SCHEMA_FN (schema_subagent_prompt,
+    { "prompt",  "string", "What the background agent should do. Plain "
+                           "text -- it is quoted for you, so quotes, "
+                           "backticks and $(...) are safe",           TRUE  },
+    { "model",   "string", "Model alias from ai.providers (e.g. 'opus') "
+                           "or a literal model id",                    FALSE },
+    { "label",   "string", "Short description recorded on the job",    FALSE },
+    { "channel", "string", "Channel to deliver the result to",         FALSE },
+    { "room",    "string", "Room to deliver the result to",            FALSE },
+    { "thread",  "string", "Thread to deliver the result to",          FALSE })
+
 SCHEMA_FN (schema_audit,
     { "action",  "string",  "Filter by action name",                   FALSE },
     { "channel", "string",  "Filter by channel",                       FALSE },
@@ -580,6 +591,31 @@ tool_get_costs (McpServer *server, const gchar *name,
 }
 
 static McpToolResult *
+tool_subagent_prompt (McpServer *server, const gchar *name,
+                      JsonObject *args, gpointer user_data)
+{
+    LcClient    *client = LC_CLIENT (user_data);
+    GError      *error  = NULL;
+    const gchar *prompt = arg_str (args, "prompt");
+
+    (void)server; (void)name;
+
+    if (prompt == NULL)
+        return missing_arg ("prompt");
+
+    return json_result (lc_client_dispatch_subagent_prompt (
+                            client, prompt,
+                            arg_str (args, "model"),
+                            arg_str (args, "label"),
+                            arg_str (args, "channel"),
+                            arg_str (args, "room"),
+                            arg_str (args, "thread"),
+                            NULL,
+                            &error),
+                        error);
+}
+
+static McpToolResult *
 tool_whoami (McpServer *server, const gchar *name,
              JsonObject *args, gpointer user_data)
 {
@@ -903,6 +939,12 @@ static const LcMcpToolDef TOOLS[] = {
     { "subagent_status", LC_MCP_CAT_SUBAGENT,
       "One job's status plus its captured output.",
       TRUE, FALSE, schema_subagent_id, tool_subagent_status },
+    { "subagent_prompt", LC_MCP_CAT_SUBAGENT,
+      "Run a PROMPT as a background agent. Prefer this over "
+      "subagent_dispatch for anything you would phrase in words: the "
+      "prompt is quoted for you, so apostrophes, backticks and $(...) "
+      "are text rather than shell.",
+      FALSE, TRUE, schema_subagent_prompt, tool_subagent_prompt },
     { "subagent_dispatch", LC_MCP_CAT_SUBAGENT,
       "Run a shell command as a detached background job that outlives "
       "the current reply. Returns a job id immediately; the result is "

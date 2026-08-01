@@ -1692,12 +1692,14 @@ lc_subagent_reap_finish(LcSubagent    *self,
 #define SUBAGENT_ROUTING_DIRECTIVE                                        \
     "[system] Subagent policy: if you need to run background or "         \
     "parallel work, you MUST dispatch it through the libreclaw MCP "      \
-    "server -- the `subagent_dispatch` tool, then `subagent_list` / "     \
-    "`subagent_status` to track it and `subagent_reap` to clean up. "     \
-    "Do NOT use your own built-in subagent, task or agent-spawning "      \
-    "feature for this: those run outside libreclaw, so their jobs are "   \
-    "invisible to the operator, unattributed to this session, and never " \
-    "reaped."
+    "server. Use `subagent_prompt` when the work is something you would " \
+    "phrase in words -- it quotes the prompt for you -- and "             \
+    "`subagent_dispatch` only for an actual shell command. Track jobs "   \
+    "with `subagent_list` / `subagent_status` and clean up with "         \
+    "`subagent_reap`. Do NOT use your own built-in subagent, task or "    \
+    "agent-spawning feature for this: those run outside libreclaw, so "   \
+    "their jobs are invisible to the operator, unattributed to this "     \
+    "session, and never reaped."
 
 const gchar *
 lc_subagent_get_routing_directive(void)
@@ -1722,4 +1724,91 @@ lc_subagent_augment_prompt(LcSubagent *self, const gchar *body)
         return g_strdup(SUBAGENT_ROUTING_DIRECTIVE);
 
     return g_strdup_printf("%s\n\n%s", body, SUBAGENT_ROUTING_DIRECTIVE);
+}
+
+/* ========================================================================= */
+/* Prompt jobs (Since 0.25.2)                                                */
+/* ========================================================================= */
+
+/*
+ * Why a separate entry point rather than "just call dispatch with
+ * `claude -p ...`":
+ *
+ * dispatch()'s @command is a *shell* string by contract -- that is what
+ * makes `!subagent dispatch make 2>&1 | tail` work -- so a caller
+ * building one from a prompt must quote the prompt itself. A prompt is
+ * natural language: apostrophes, backticks, $(...). Leaving that to
+ * every caller means each one gets it wrong differently, and getting it
+ * wrong is command execution rather than a mangled string.
+ *
+ * So the quoting happens exactly once, here.
+ */
+
+#define SUBAGENT_PROMPT_EXE "claude"
+
+gchar *
+lc_subagent_build_prompt_command(const gchar *prompt, const gchar *model)
+{
+    g_autofree gchar *q_prompt = NULL;
+
+    g_return_val_if_fail(prompt != NULL, NULL);
+    g_return_val_if_fail(prompt[0] != '\0', NULL);
+
+    q_prompt = g_shell_quote(prompt);
+
+    if (model != NULL && model[0] != '\0') {
+        /* The model is quoted too. It is usually a tame identifier, but
+         * it can reach here from a chat message, and "usually" is not a
+         * property to rely on when the result goes to a shell. */
+        g_autofree gchar *q_model = g_shell_quote(model);
+
+        return g_strdup_printf(SUBAGENT_PROMPT_EXE
+                               " -p %s --model %s"
+                               " --dangerously-skip-permissions",
+                               q_prompt, q_model);
+    }
+
+    return g_strdup_printf(SUBAGENT_PROMPT_EXE
+                           " -p %s --dangerously-skip-permissions",
+                           q_prompt);
+}
+
+gchar *
+lc_subagent_dispatch_prompt(LcSubagent   *self,
+                            const gchar  *prompt,
+                            const gchar  *model,
+                            const gchar  *label,
+                            const gchar  *origin_channel,
+                            const gchar  *origin_room,
+                            const gchar  *origin_thread,
+                            const gchar  *session_key,
+                            GError      **error)
+{
+    g_autofree gchar *command = NULL;
+
+    g_return_val_if_fail(LC_IS_SUBAGENT(self), NULL);
+
+    if (prompt == NULL || prompt[0] == '\0') {
+        g_set_error_literal(error, LC_SUBAGENT_ERROR,
+                            LC_SUBAGENT_ERROR_INVALID_ARG,
+                            "prompt must not be empty");
+        return NULL;
+    }
+
+    command = lc_subagent_build_prompt_command(prompt, model);
+    if (command == NULL) {
+        g_set_error_literal(error, LC_SUBAGENT_ERROR,
+                            LC_SUBAGENT_ERROR_INVALID_ARG,
+                            "cannot build prompt command");
+        return NULL;
+    }
+
+    /*
+     * Deliberately the same permission surface as dispatch(): a spawned
+     * agent has tool access, so this is not a safer subset. It is safer
+     * *quoting*, which is a different claim.
+     */
+    return lc_subagent_dispatch_full(self, command, label, origin_channel,
+                                     origin_room, origin_thread,
+                                     session_key, error);
 }

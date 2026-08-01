@@ -1101,6 +1101,7 @@ test_directive_names_the_tools(void)
 
     /* A model that cannot see which tool to call falls back to what it
      * already knows, which is the thing we are trying to prevent. */
+    g_assert_nonnull(strstr(d, "subagent_prompt"));
     g_assert_nonnull(strstr(d, "subagent_dispatch"));
     g_assert_nonnull(strstr(d, "subagent_list"));
     g_assert_nonnull(strstr(d, "subagent_status"));
@@ -1196,6 +1197,203 @@ test_augment_is_idempotent_per_call(void)
     g_assert_cmpuint(strlen(twice), >, strlen(once));
 }
 
+/* ================================================================= */
+/* Prompt jobs (Since 0.25.2)                                         */
+/* ================================================================= */
+
+/*
+ * The command these build is handed to `bash -c`. So every case below is
+ * really one question: can text inside the prompt escape into the shell?
+ * A mangled prompt is a bug; an escaped one is arbitrary execution.
+ *
+ * g_shell_parse_argv() is the oracle -- it splits exactly the way a
+ * shell would, so asserting the prompt comes back as ONE argv element,
+ * byte-identical, proves nothing leaked out of the quoting.
+ */
+
+/* Returns the argv element following @flag, or NULL. */
+static gchar *
+arg_after(const gchar *command, const gchar *flag)
+{
+    g_auto(GStrv)     argv = NULL;
+    g_autoptr(GError) error = NULL;
+    gint              argc = 0, i;
+
+    if (!g_shell_parse_argv(command, &argc, &argv, &error))
+        return NULL;
+
+    for (i = 0; i < argc; i++)
+        if (g_strcmp0(argv[i], flag) == 0 && i + 1 < argc)
+            return g_strdup(argv[i + 1]);
+
+    return NULL;
+}
+
+static void
+assert_prompt_survives(const gchar *prompt)
+{
+    g_autofree gchar *cmd = lc_subagent_build_prompt_command(prompt, NULL);
+    g_autofree gchar *got = NULL;
+
+    g_assert_nonnull(cmd);
+    got = arg_after(cmd, "-p");
+    /* One argv element, byte-for-byte. If the quoting leaked, the shell
+     * would have split it, expanded it, or eaten characters. */
+    g_assert_cmpstr(got, ==, prompt);
+}
+
+static void
+test_prompt_command_basic(void)
+{
+    g_autofree gchar *cmd =
+        lc_subagent_build_prompt_command("summarise the logs", NULL);
+    g_autofree gchar *got = NULL;
+
+    g_assert_nonnull(cmd);
+    g_assert_true(g_str_has_prefix(cmd, "claude "));
+    got = arg_after(cmd, "-p");
+    g_assert_cmpstr(got, ==, "summarise the logs");
+
+    /* No --model when none was asked for, rather than an empty one. */
+    g_assert_null(strstr(cmd, "--model"));
+}
+
+static void
+test_prompt_command_with_model(void)
+{
+    g_autofree gchar *cmd =
+        lc_subagent_build_prompt_command("hello", "claude-opus-5");
+    g_autofree gchar *m = NULL;
+    g_autofree gchar *p = NULL;
+
+    m = arg_after(cmd, "--model");
+    p = arg_after(cmd, "-p");
+    g_assert_cmpstr(m, ==, "claude-opus-5");
+    g_assert_cmpstr(p, ==, "hello");
+}
+
+static void
+test_prompt_quoting_apostrophe(void)
+{
+    /* The single most likely prompt to break a naive implementation --
+     * and the reason this function exists at all. */
+    assert_prompt_survives("what's broken in the deploy?");
+    assert_prompt_survives("don't stop; it isn't done");
+}
+
+static void
+test_prompt_quoting_command_substitution(void)
+{
+    /* If any of these reach the shell unquoted the subagent runs them
+     * as the user running libreclaw. */
+    assert_prompt_survives("check $(whoami) and `id`");
+    assert_prompt_survives("cost is $HOME/${PATH}");
+    assert_prompt_survives("look at $(rm -rf /tmp/nothing)");
+}
+
+static void
+test_prompt_quoting_shell_metacharacters(void)
+{
+    assert_prompt_survives("a; b && c || d");
+    assert_prompt_survives("pipe | this > that < other");
+    assert_prompt_survives("glob * and ? and [abc]");
+    assert_prompt_survives("newline\nin\nthe\nmiddle");
+    assert_prompt_survives("tab\there");
+    assert_prompt_survives("double \"quotes\" and 'single' mixed");
+    assert_prompt_survives("back\\slash and \\\" escaped");
+    assert_prompt_survives("trailing backslash \\");
+}
+
+static void
+test_prompt_quoting_unicode(void)
+{
+    assert_prompt_survives("summarise \xf0\x9f\xa6\x80 the crab report");
+    assert_prompt_survives("caf\xc3\xa9 na\xc3\xafve \xe2\x80\x94 dash");
+}
+
+static void
+test_prompt_model_is_quoted_too(void)
+{
+    g_autofree gchar *cmd = NULL;
+    g_autofree gchar *m = NULL;
+
+    /* The model can reach here from a chat message, so "it's usually a
+     * tame identifier" is not a property to rely on. */
+    cmd = lc_subagent_build_prompt_command("hi", "opus; rm -rf /tmp/x");
+    g_assert_nonnull(cmd);
+    m = arg_after(cmd, "--model");
+    g_assert_cmpstr(m, ==, "opus; rm -rf /tmp/x");
+}
+
+static void
+test_prompt_command_parses_as_one_command(void)
+{
+    g_autofree gchar *cmd = NULL;
+    g_auto(GStrv)     argv = NULL;
+    g_autoptr(GError) error = NULL;
+    gint              argc = 0;
+
+    /* A prompt full of separators must not turn one command into
+     * several. Parsing it yields a single argv with no stray words. */
+    cmd = lc_subagent_build_prompt_command(
+        "; echo pwned > /tmp/pwned; #", "opus");
+    g_assert_true(g_shell_parse_argv(cmd, &argc, &argv, &error));
+    g_assert_no_error(error);
+
+    g_assert_cmpstr(argv[0], ==, "claude");
+    /* claude -p <prompt> --model opus --dangerously-skip-permissions */
+    g_assert_cmpint(argc, ==, 6);
+    g_assert_null(strstr(cmd, "> /tmp/pwned\""));
+}
+
+static void
+test_prompt_command_rejects_empty(void)
+{
+    /* NULL and "" are programmer errors, not silently-empty prompts. */
+    if (g_test_subprocess()) {
+        (void)lc_subagent_build_prompt_command("", NULL);
+        return;
+    }
+    g_test_trap_subprocess(NULL, 0, 0);
+    g_test_trap_assert_failed();
+}
+
+static void
+test_dispatch_prompt_rejects_empty(void)
+{
+    g_autoptr(LcSubagent) sa = lc_subagent_new(TRUE, g_get_tmp_dir(), 0);
+    g_autoptr(GError)     error = NULL;
+    gchar                *id;
+
+    /* The dispatch entry point returns an error rather than asserting,
+     * because its input comes from a chat message or REST body. */
+    id = lc_subagent_dispatch_prompt(sa, "", NULL, NULL, NULL, NULL, NULL,
+                                     NULL, &error);
+    g_assert_null(id);
+    g_assert_error(error, LC_SUBAGENT_ERROR, LC_SUBAGENT_ERROR_INVALID_ARG);
+    g_clear_error(&error);
+
+    id = lc_subagent_dispatch_prompt(sa, NULL, NULL, NULL, NULL, NULL,
+                                     NULL, NULL, &error);
+    g_assert_null(id);
+    g_assert_error(error, LC_SUBAGENT_ERROR, LC_SUBAGENT_ERROR_INVALID_ARG);
+}
+
+static void
+test_dispatch_prompt_disabled(void)
+{
+    g_autoptr(LcSubagent) sa = lc_subagent_new(FALSE, g_get_tmp_dir(), 0);
+    g_autoptr(GError)     error = NULL;
+    gchar                *id;
+
+    /* Same gate as a shell dispatch: a prompt job is not a safer subset,
+     * because the spawned agent has tool access. */
+    id = lc_subagent_dispatch_prompt(sa, "hello", NULL, NULL, NULL, NULL,
+                                     NULL, NULL, &error);
+    g_assert_null(id);
+    g_assert_nonnull(error);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -1287,6 +1485,28 @@ main(int argc, char *argv[])
                     test_augment_empty_body);
     g_test_add_func("/lc/subagent/augment/repeat-appends",
                     test_augment_is_idempotent_per_call);
+
+    g_test_add_func("/lc/subagent/prompt/basic", test_prompt_command_basic);
+    g_test_add_func("/lc/subagent/prompt/with-model",
+                    test_prompt_command_with_model);
+    g_test_add_func("/lc/subagent/prompt/quote-apostrophe",
+                    test_prompt_quoting_apostrophe);
+    g_test_add_func("/lc/subagent/prompt/quote-substitution",
+                    test_prompt_quoting_command_substitution);
+    g_test_add_func("/lc/subagent/prompt/quote-metachars",
+                    test_prompt_quoting_shell_metacharacters);
+    g_test_add_func("/lc/subagent/prompt/quote-unicode",
+                    test_prompt_quoting_unicode);
+    g_test_add_func("/lc/subagent/prompt/model-quoted",
+                    test_prompt_model_is_quoted_too);
+    g_test_add_func("/lc/subagent/prompt/single-command",
+                    test_prompt_command_parses_as_one_command);
+    g_test_add_func("/lc/subagent/prompt/rejects-empty",
+                    test_prompt_command_rejects_empty);
+    g_test_add_func("/lc/subagent/prompt/dispatch-rejects-empty",
+                    test_dispatch_prompt_rejects_empty);
+    g_test_add_func("/lc/subagent/prompt/dispatch-disabled",
+                    test_dispatch_prompt_disabled);
 
     return g_test_run();
 }
