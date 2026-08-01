@@ -1250,7 +1250,9 @@ test_prompt_command_basic(void)
     g_autofree gchar *got = NULL;
 
     g_assert_nonnull(cmd);
-    g_assert_true(g_str_has_prefix(cmd, "claude "));
+    /* Whatever subagent_prompt_exe() resolved to; the shape is what
+     * matters, not the path. */
+    g_assert_nonnull(strstr(cmd, " -p "));
     got = arg_after(cmd, "-p");
     g_assert_cmpstr(got, ==, "summarise the logs");
 
@@ -1340,7 +1342,6 @@ test_prompt_command_parses_as_one_command(void)
     g_assert_true(g_shell_parse_argv(cmd, &argc, &argv, &error));
     g_assert_no_error(error);
 
-    g_assert_cmpstr(argv[0], ==, "claude");
     /* claude -p <prompt> --model opus --dangerously-skip-permissions */
     g_assert_cmpint(argc, ==, 6);
     g_assert_null(strstr(cmd, "> /tmp/pwned\""));
@@ -1392,6 +1393,99 @@ test_dispatch_prompt_disabled(void)
                                      NULL, NULL, &error);
     g_assert_null(id);
     g_assert_nonnull(error);
+}
+
+/*
+ * A prompt job must carry the same origin metadata a shell dispatch
+ * does, because that metadata is the ONLY thing that gets the result
+ * back to the room it was asked for: on_subagent_job_completed() reads
+ * origin_channel/room/thread off the job and delivers the report there,
+ * and a job with no origin_channel is silently retained for
+ * `!subagent result` instead.
+ *
+ * So this is the test that says "the answer comes back", separately from
+ * the fact that a prompt job's *tokens* are not recorded anywhere.
+ */
+static void
+test_dispatch_prompt_records_origin(Fixture       *f,
+                                    gconstpointer  user_data)
+{
+    g_autoptr(LcSubagent) agent = NULL;
+    g_autoptr(GError) err = NULL;
+    g_autofree gchar *job_id = NULL;
+    g_autoptr(LcSubagentJob) job = NULL;
+
+    (void)user_data;
+
+    agent = lc_subagent_new(TRUE, f->state_dir, 0);
+
+    /*
+     * Point the CLI at /bin/true. Without this the job really runs
+     * `claude -p ...` and bills a model call on every test run -- which
+     * is exactly what happened the first time this test was written.
+     */
+    g_setenv("CLAUDE_CODE_PATH", "/bin/true", TRUE);
+
+    job_id = lc_subagent_dispatch_prompt(agent,
+                                         "summarise the deploy",
+                                         "claude-opus-5",
+                                         "deploy summary",
+                                         "matrix",
+                                         "!room:example.com",
+                                         "$thread123",
+                                         "matrix:!room:example.com",
+                                         &err);
+    g_assert_no_error(err);
+    g_assert_nonnull(job_id);
+
+    job = lc_subagent_get_job(agent, job_id, &err);
+    g_assert_no_error(err);
+    g_assert_nonnull(job);
+
+    /* Every field the completion handler needs to route the result. */
+    g_assert_cmpstr(lc_subagent_job_get_origin_channel(job), ==, "matrix");
+    g_assert_cmpstr(lc_subagent_job_get_origin_room(job), ==,
+                    "!room:example.com");
+    g_assert_cmpstr(lc_subagent_job_get_origin_thread(job), ==,
+                    "$thread123");
+    g_assert_cmpstr(lc_subagent_job_get_session_key(job), ==,
+                    "matrix:!room:example.com");
+    g_assert_cmpstr(lc_subagent_job_get_label(job), ==, "deploy summary");
+
+    /* And the recorded command is the quoted prompt, so `!subagent
+     * status` shows what was actually asked. */
+    g_assert_nonnull(strstr(lc_subagent_job_get_command(job),
+                            "summarise the deploy"));
+    g_assert_nonnull(strstr(lc_subagent_job_get_command(job),
+                            "claude-opus-5"));
+}
+
+static void
+test_dispatch_prompt_without_origin(Fixture       *f,
+                                    gconstpointer  user_data)
+{
+    g_autoptr(LcSubagent) agent = NULL;
+    g_autoptr(GError) err = NULL;
+    g_autofree gchar *job_id = NULL;
+    g_autoptr(LcSubagentJob) job = NULL;
+
+    (void)user_data;
+
+    agent = lc_subagent_new(TRUE, f->state_dir, 0);
+
+    g_setenv("CLAUDE_CODE_PATH", "/bin/true", TRUE);
+
+    /* Origin is optional -- a REST caller may not have a room. The job
+     * still runs; its result is read back with `!subagent result`. */
+    job_id = lc_subagent_dispatch_prompt(agent, "no origin here", NULL,
+                                         NULL, NULL, NULL, NULL, NULL,
+                                         &err);
+    g_assert_no_error(err);
+    g_assert_nonnull(job_id);
+
+    job = lc_subagent_get_job(agent, job_id, &err);
+    g_assert_nonnull(job);
+    g_assert_null(lc_subagent_job_get_origin_channel(job));
 }
 
 int
@@ -1453,6 +1547,12 @@ main(int argc, char *argv[])
     /* 0.24.0: routing metadata, job descriptors, completion watch. */
     g_test_add("/subagent/dispatch-full-records-origin", Fixture, NULL,
                fixture_setup, test_dispatch_full_records_origin,
+               fixture_teardown);
+    g_test_add("/subagent/prompt-records-origin", Fixture, NULL,
+               fixture_setup, test_dispatch_prompt_records_origin,
+               fixture_teardown);
+    g_test_add("/subagent/prompt-without-origin", Fixture, NULL,
+               fixture_setup, test_dispatch_prompt_without_origin,
                fixture_teardown);
     g_test_add("/subagent/get-job-without-metadata", Fixture, NULL,
                fixture_setup, test_get_job_without_metadata,

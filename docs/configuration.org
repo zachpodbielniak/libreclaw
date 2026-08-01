@@ -441,6 +441,15 @@ also unaccounted: detached workers report nothing back, so a prompt job
 does not appear in =token_usage= or =/api/v1/costs= and is not seen by
 the budget or the guardian.
 
+Results *are* routed back.  A prompt job records the originating channel,
+room and thread exactly as a shell dispatch does, and the completion
+watcher posts the report there --- it is the *token spend* that goes
+unrecorded, not the output.
+
+The CLI invoked is =claude=, overridable with the =CLAUDE_CODE_PATH=
+environment variable, the same one ai-glib's claude-code client honours,
+so an operator whose claude is not on =PATH= sets it once for both.
+
 *Prompt routing (Since 0.25.0).*  While =enabled= is true, libreclaw
 appends a routing directive to *every* message reaching the AI, telling it
 that background work MUST go through the libreclaw MCP server's

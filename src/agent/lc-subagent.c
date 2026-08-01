@@ -1744,7 +1744,24 @@ lc_subagent_augment_prompt(LcSubagent *self, const gchar *body)
  * So the quoting happens exactly once, here.
  */
 
-#define SUBAGENT_PROMPT_EXE "claude"
+/*
+ * The claude CLI, overridable via CLAUDE_CODE_PATH -- the same env var
+ * ai-glib's claude-code client honours, so an operator whose claude is
+ * not on PATH configures it once for both.
+ *
+ * It is also what lets tests exercise dispatch without spending tokens
+ * on a real model call.
+ */
+static const gchar *
+subagent_prompt_exe(void)
+{
+    const gchar *override = g_getenv("CLAUDE_CODE_PATH");
+
+    if (override != NULL && override[0] != '\0')
+        return override;
+
+    return "claude";
+}
 
 gchar *
 lc_subagent_build_prompt_command(const gchar *prompt, const gchar *model)
@@ -1762,15 +1779,13 @@ lc_subagent_build_prompt_command(const gchar *prompt, const gchar *model)
          * property to rely on when the result goes to a shell. */
         g_autofree gchar *q_model = g_shell_quote(model);
 
-        return g_strdup_printf(SUBAGENT_PROMPT_EXE
-                               " -p %s --model %s"
+        return g_strdup_printf("%s -p %s --model %s"
                                " --dangerously-skip-permissions",
-                               q_prompt, q_model);
+                               subagent_prompt_exe(), q_prompt, q_model);
     }
 
-    return g_strdup_printf(SUBAGENT_PROMPT_EXE
-                           " -p %s --dangerously-skip-permissions",
-                           q_prompt);
+    return g_strdup_printf("%s -p %s --dangerously-skip-permissions",
+                           subagent_prompt_exe(), q_prompt);
 }
 
 gchar *
