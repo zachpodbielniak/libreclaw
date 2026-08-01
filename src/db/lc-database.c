@@ -894,3 +894,16 @@ lc_inbox_priorities(gsize *out_n)
         *out_n = G_N_ELEMENTS(inbox_priorities) - 1;
     return inbox_priorities;
 }
+
+gboolean
+lc_database_delete_inbox_item(LcDatabase *self, gint64 id, GError **error)
+{
+    LcDatabaseInterface *iface;
+
+    g_return_val_if_fail(LC_IS_DATABASE(self), FALSE);
+
+    iface = LC_DATABASE_GET_IFACE(self);
+    g_return_val_if_fail(iface->delete_inbox_item != NULL, FALSE);
+
+    return iface->delete_inbox_item(self, id, error);
+}

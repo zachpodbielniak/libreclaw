@@ -785,3 +785,26 @@ bootstrap.  Defaults to false.
 At capacity =POST /api/v1/subagent= answers *429*, not 500 --- running
 out of job slots is a client-visible resource condition, not a server
 fault, and the message says how many are running and what to do.
+
+** Dashboard inbox actions (Since 0.25.8)
+The dashboard's =/inbox= page can act on items, not just list them:
+
+| Route            | Effect                                          |
+|------------------+-------------------------------------------------|
+| =POST /inbox/state=  | Ack / Done / Dismiss, validated against the state vocabulary |
+| =POST /inbox/answer= | Record an answer and mark the item done         |
+| =POST /inbox/delete= | Remove the row permanently                      |
+
+Plain HTML forms, POST/redirect/GET --- the dashboard serves no
+JavaScript, so =hx-post= attributes would silently do nothing, and the
+303 stops a refresh replaying the action. Actions are POST rather than
+links because anything that prefetches will fire a GET.
+
+Dismiss keeps the row and its history; delete does not. Dismiss is the
+everyday "I have dealt with this", delete is for items that should never
+have been filed.
+
+*The dashboard has no authentication.* These are unauthenticated
+mutations, reachable by anything that can reach the port. Reads were
+already exposed the same way, but writes are a step further --- bind the
+dashboard accordingly, or leave the inbox to the authenticated REST API.

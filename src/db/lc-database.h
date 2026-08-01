@@ -57,6 +57,7 @@ typedef struct _LcDbInboxItem LcDbInboxItem;
  * @query_inbox_items: query inbox items with filters
  * @get_inbox_item: fetch a single inbox item by id
  * @update_inbox_item: change an item's state and/or answer
+ * @delete_inbox_item: remove an item permanently
  *
  * The virtual table for the #LcDatabase interface.
  *
@@ -213,9 +214,12 @@ struct _LcDatabaseInterface {
                                     const gchar *answer,
                                     gint64       answered_at,
                                     GError     **error);
+    gboolean (*delete_inbox_item)  (LcDatabase *self,
+                                    gint64      id,
+                                    GError    **error);
 
     /*< private >*/
-    gpointer _reserved[8];
+    gpointer _reserved[7];
 };
 
 /* ---- Convenience wrappers ---- */
@@ -423,6 +427,29 @@ gboolean    lc_database_update_inbox_item (LcDatabase  *self,
                                            const gchar *answer,
                                            gint64       answered_at,
                                            GError     **error);
+
+/**
+ * lc_database_delete_inbox_item:
+ * @self: an #LcDatabase
+ * @id: the item id
+ * @error: (nullable): return location for a #GError
+ *
+ * Removes an item permanently.
+ *
+ * Distinct from setting %LC_INBOX_STATE_DISMISSED, which keeps the row
+ * and its history.  Dismiss is the normal way to clear something you
+ * have dealt with; this is for items that should not have been filed.
+ *
+ * Fails with %LC_ERROR_API_NOT_FOUND when no row has that id, so a
+ * caller can tell "removed" from "was never there".
+ *
+ * Returns: %TRUE on success
+ *
+ * Since: 0.25.8
+ */
+gboolean    lc_database_delete_inbox_item (LcDatabase *self,
+                                           gint64      id,
+                                           GError    **error);
 
 /* ---- Row types returned by load functions ---- */
 

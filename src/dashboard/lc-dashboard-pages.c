@@ -398,6 +398,172 @@ page_skills(HtmxRequest *request, GHashTable *params, gpointer user_data)
 /* ------------------------------------------------------------------ */
 
 /* ------------------------------------------------------------------ */
+/* /inbox actions (Since 0.25.8)                                       */
+/* ------------------------------------------------------------------ */
+
+/*
+ * Plain HTML forms with POST/redirect/GET, not htmx attributes: the
+ * dashboard serves no JavaScript, so hx-post would silently do nothing.
+ * A form submit works with no client runtime at all, and the redirect
+ * stops a refresh from replaying the action.
+ *
+ * NOTE: the dashboard has no authentication. These are unauthenticated
+ * mutations, reachable by anything that can reach the port -- so bind it
+ * accordingly. Reads were already exposed the same way; writes are a
+ * step further and the operator should know that.
+ */
+
+static HtmxResponse *
+inbox_redirect(void)
+{
+    HtmxResponse *resp = htmx_response_new();
+
+    /* 303, not 302: forces the follow-up to be a GET, so a refresh
+     * cannot resubmit the POST. */
+    htmx_response_set_status(resp, 303);
+    htmx_response_add_header(resp, "Location", "/inbox");
+    return resp;
+}
+
+static HtmxResponse *
+inbox_action_error(const gchar *what, const GError *error)
+{
+    g_autofree gchar *safe = lc_dash_escape(
+        error != NULL ? error->message : "unknown error");
+    g_autofree gchar *body = NULL;
+    g_autofree gchar *page = NULL;
+
+    body = g_strdup_printf(
+        "<div class=\"panel\"><div class=\"panel-head\">%s failed</div>"
+        "<div class=\"empty\">%s<br><br>"
+        "<a href=\"/inbox\">Back to inbox</a></div></div>",
+        what, safe);
+    page = lc_dash_page("inbox", "Inbox", body, 0);
+
+    {
+        HtmxResponse *resp = htmx_response_new_with_content(page);
+
+        htmx_response_set_content_type(resp, "text/html; charset=utf-8");
+        htmx_response_set_status(resp, 400);
+        return resp;
+    }
+}
+
+/* Parse the id out of the form. Returns 0 when absent or malformed. */
+static gint64
+inbox_form_id(HtmxRequest *request)
+{
+    const gchar *raw = htmx_request_get_form_value(request, "id");
+    gchar       *end = NULL;
+    gint64       id;
+
+    if (raw == NULL || raw[0] == '\0')
+        return 0;
+
+    id = g_ascii_strtoll(raw, &end, 10);
+    /* The whole field must be the number, so "3x" is rejected rather
+     * than acted on as 3. */
+    if (end == NULL || *end != '\0' || id <= 0)
+        return 0;
+
+    return id;
+}
+
+static HtmxResponse *
+action_inbox_state(HtmxRequest *request, GHashTable *params,
+                   gpointer user_data)
+{
+    LcDashPages       *self = user_data;
+    g_autoptr(GError)  error = NULL;
+    const gchar       *state;
+    gint64             id;
+
+    (void)params;
+
+    if (self->database == NULL || !lc_database_is_open(self->database))
+        return inbox_action_error("Update", NULL);
+
+    id    = inbox_form_id(request);
+    state = htmx_request_get_form_value(request, "state");
+
+    if (id == 0)
+        return inbox_action_error("Update", NULL);
+
+    /* Validated against the shared vocabulary, so the page cannot write
+     * a state the API would reject. */
+    if (!lc_inbox_state_is_valid(state))
+        return inbox_action_error("Update", NULL);
+
+    if (!lc_database_update_inbox_item(self->database, id, state, NULL, 0,
+                                       &error))
+        return inbox_action_error("Update", error);
+
+    return inbox_redirect();
+}
+
+static HtmxResponse *
+action_inbox_answer(HtmxRequest *request, GHashTable *params,
+                    gpointer user_data)
+{
+    LcDashPages       *self = user_data;
+    g_autoptr(GError)  error = NULL;
+    const gchar       *answer;
+    const gchar       *state;
+    gint64             id;
+
+    (void)params;
+
+    if (self->database == NULL || !lc_database_is_open(self->database))
+        return inbox_action_error("Answer", NULL);
+
+    id     = inbox_form_id(request);
+    answer = htmx_request_get_form_value(request, "answer");
+
+    if (id == 0 || answer == NULL || answer[0] == '\0')
+        return inbox_action_error("Answer", NULL);
+
+    /*
+     * Answering also marks the item done. Recording an answer at the
+     * database layer deliberately does NOT advance the state -- but from
+     * a human clicking "Answer", replying and leaving it in the queue is
+     * not what anyone means.
+     */
+    state = lc_inbox_state_is_valid(
+        htmx_request_get_form_value(request, "state"))
+        ? htmx_request_get_form_value(request, "state")
+        : LC_INBOX_STATE_DONE;
+
+    if (!lc_database_update_inbox_item(self->database, id, state, answer,
+                                       0, &error))
+        return inbox_action_error("Answer", error);
+
+    return inbox_redirect();
+}
+
+static HtmxResponse *
+action_inbox_delete(HtmxRequest *request, GHashTable *params,
+                    gpointer user_data)
+{
+    LcDashPages       *self = user_data;
+    g_autoptr(GError)  error = NULL;
+    gint64             id;
+
+    (void)params;
+
+    if (self->database == NULL || !lc_database_is_open(self->database))
+        return inbox_action_error("Delete", NULL);
+
+    id = inbox_form_id(request);
+    if (id == 0)
+        return inbox_action_error("Delete", NULL);
+
+    if (!lc_database_delete_inbox_item(self->database, id, &error))
+        return inbox_action_error("Delete", error);
+
+    return inbox_redirect();
+}
+
+/* ------------------------------------------------------------------ */
 /* /inbox (Since 0.25.0)                                               */
 /* ------------------------------------------------------------------ */
 
@@ -420,13 +586,25 @@ inbox_priority_pill(const gchar *priority)
     return "muted";   /* normal */
 }
 
+/*
+ * One row per item, each carrying its own controls.
+ *
+ * Forms rather than links: a GET link that mutates state gets fired by
+ * anything that prefetches, and browsers do prefetch. Every action here
+ * is a POST.
+ */
 static void
-inbox_append_table(GString *body, GPtrArray *items)
+inbox_append_table(GString *body, GPtrArray *items, gboolean actionable)
 {
     static const gchar * const hdr[] = {
+        "#", "When", "Kind", "Pri", "State", "Title", "From", "Actions",
+        NULL
+    };
+    static const gchar * const hdr_plain[] = {
         "#", "When", "Kind", "Pri", "State", "Title", "From", NULL
     };
-    g_autofree gchar *open = lc_dash_table_open(hdr);
+    g_autofree gchar *open = lc_dash_table_open(actionable ? hdr
+                                                           : hdr_plain);
     guint             i;
 
     g_string_append(body, open);
@@ -439,9 +617,9 @@ inbox_append_table(GString *body, GPtrArray *items)
         g_autofree gchar    *state = lc_dash_escape(it->state);
         g_autofree gchar    *prio  = lc_dash_escape(it->priority);
         g_autofree gchar    *from  = NULL;
+        g_autofree gchar    *bodytext = NULL;
+        g_autofree gchar    *answer = NULL;
 
-        /* Prefer the session over the agent label: it is what an
-         * operator needs to go and look at the conversation. */
         from = lc_dash_escape(
             (it->session_key != NULL && it->session_key[0] != '\0')
                 ? it->session_key
@@ -454,11 +632,104 @@ inbox_append_table(GString *body, GPtrArray *items)
             "<td><span class=\"pill %s\">%s</span></td>"
             "<td><span class=\"pill %s\">%s</span></td>"
             "<td>%s</td>"
-            "<td class=\"muted\"><code>%s</code></td></tr>",
+            "<td class=\"muted\"><code>%s</code></td>",
             it->id, when, kind,
             inbox_priority_pill(it->priority), prio,
             inbox_state_pill(it->state), state,
             title, from);
+
+        if (actionable) {
+            g_string_append(body, "<td class=\"actions\">");
+
+            /* Only offer transitions that change something: an "Ack"
+             * button on an already-acked item is noise. */
+            if (g_strcmp0(it->state, LC_INBOX_STATE_NEW) == 0) {
+                g_string_append_printf(body,
+                    "<form method=\"post\" action=\"/inbox/state\">"
+                    "<input type=\"hidden\" name=\"id\" value=\"%"
+                    G_GINT64_FORMAT "\">"
+                    "<input type=\"hidden\" name=\"state\" value=\"%s\">"
+                    "<button type=\"submit\">Ack</button></form>",
+                    it->id, LC_INBOX_STATE_ACK);
+            }
+            if (g_strcmp0(it->state, LC_INBOX_STATE_DONE) != 0) {
+                g_string_append_printf(body,
+                    "<form method=\"post\" action=\"/inbox/state\">"
+                    "<input type=\"hidden\" name=\"id\" value=\"%"
+                    G_GINT64_FORMAT "\">"
+                    "<input type=\"hidden\" name=\"state\" value=\"%s\">"
+                    "<button type=\"submit\">Done</button></form>",
+                    it->id, LC_INBOX_STATE_DONE);
+            }
+            if (g_strcmp0(it->state, LC_INBOX_STATE_DISMISSED) != 0) {
+                g_string_append_printf(body,
+                    "<form method=\"post\" action=\"/inbox/state\">"
+                    "<input type=\"hidden\" name=\"id\" value=\"%"
+                    G_GINT64_FORMAT "\">"
+                    "<input type=\"hidden\" name=\"state\" value=\"%s\">"
+                    "<button type=\"submit\">Dismiss</button></form>",
+                    it->id, LC_INBOX_STATE_DISMISSED);
+            }
+
+            /* Delete is destructive and irreversible, so it is styled
+             * apart and confirms. Dismiss is the everyday "clear it". */
+            g_string_append_printf(body,
+                "<form method=\"post\" action=\"/inbox/delete\" "
+                "onsubmit=\"return confirm('Delete item %"
+                G_GINT64_FORMAT " permanently?')\">"
+                "<input type=\"hidden\" name=\"id\" value=\"%"
+                G_GINT64_FORMAT "\">"
+                "<button type=\"submit\" class=\"danger\">Delete</button>"
+                "</form>",
+                it->id, it->id);
+
+            g_string_append(body, "</td>");
+        }
+
+        g_string_append(body, "</tr>");
+
+        /*
+         * Body, answer and the reply box go in a second full-width row.
+         * Cramming them into a cell makes the table unreadable, and the
+         * operator cannot answer a question without seeing it.
+         */
+        if (actionable) {
+            gboolean has_body = (it->body != NULL && it->body[0] != '\0');
+            gboolean answered = (it->answer != NULL && it->answer[0] != '\0');
+            gboolean wants_answer =
+                (g_strcmp0(it->kind, LC_INBOX_KIND_QUESTION) == 0 ||
+                 g_strcmp0(it->kind, LC_INBOX_KIND_DECISION_NEEDED) == 0);
+
+            if (has_body || answered || wants_answer) {
+                g_string_append(body,
+                    "<tr class=\"detail\"><td colspan=\"8\">");
+
+                if (has_body) {
+                    bodytext = lc_dash_escape(it->body);
+                    g_string_append_printf(body, "<pre>%s</pre>", bodytext);
+                }
+                if (answered) {
+                    answer = lc_dash_escape(it->answer);
+                    g_string_append_printf(body,
+                        "<div class=\"muted\">Answer: %s</div>", answer);
+                }
+                if (wants_answer && !answered) {
+                    g_string_append_printf(body,
+                        "<form method=\"post\" action=\"/inbox/answer\" "
+                        "class=\"answer\">"
+                        "<input type=\"hidden\" name=\"id\" value=\"%"
+                        G_GINT64_FORMAT "\">"
+                        "<input type=\"text\" name=\"answer\" "
+                        "placeholder=\"Answer this and mark it done\" "
+                        "required>"
+                        "<button type=\"submit\">Answer</button>"
+                        "</form>",
+                        it->id);
+                }
+
+                g_string_append(body, "</td></tr>");
+            }
+        }
     }
 
     g_string_append(body, "</tbody></table></div>");
@@ -504,7 +775,7 @@ page_inbox(HtmxRequest *request, GHashTable *params, gpointer user_data)
                 lc_dash_empty_state("Nothing new. Inbox zero.");
             g_string_append(body, empty);
         } else {
-            inbox_append_table(body, open_items);
+            inbox_append_table(body, open_items, TRUE);
         }
         g_string_append(body, "</div>");
 
@@ -520,7 +791,7 @@ page_inbox(HtmxRequest *request, GHashTable *params, gpointer user_data)
                 "MCP tool or POST /api/v1/inbox.");
             g_string_append(body, empty);
         } else {
-            inbox_append_table(body, recent);
+            inbox_append_table(body, recent, TRUE);
         }
         g_string_append(body, "</div>");
 
@@ -1006,6 +1277,9 @@ lc_dash_pages_new(gpointer database,
     htmx_router_get(self->router, "/sessions",  page_sessions, self);
     htmx_router_get(self->router, "/skills",    page_skills,   self);
     htmx_router_get(self->router, "/inbox",     page_inbox,    self);
+    htmx_router_post(self->router, "/inbox/state",  action_inbox_state,  self);
+    htmx_router_post(self->router, "/inbox/answer", action_inbox_answer, self);
+    htmx_router_post(self->router, "/inbox/delete", action_inbox_delete, self);
     htmx_router_get(self->router, "/costs",     page_costs,    self);
     htmx_router_get(self->router, "/subagent",  page_subagent, self);
     htmx_router_get(self->router, "/cron",      page_cron,     self);

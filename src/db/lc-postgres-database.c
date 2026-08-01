@@ -1509,6 +1509,46 @@ postgres_update_inbox_item(
     return TRUE;
 }
 
+static gboolean
+postgres_delete_inbox_item(LcDatabase *base, gint64 id, GError **error)
+{
+    LcPostgresDatabase *self = LC_POSTGRES_DATABASE(base);
+    PGresult           *res;
+    g_autofree gchar   *id_str = NULL;
+    const gchar        *params[1];
+    gboolean            changed;
+
+    g_return_val_if_fail(self->conn != NULL, FALSE);
+
+    id_str    = g_strdup_printf("%" G_GINT64_FORMAT, id);
+    params[0] = id_str;
+
+    g_mutex_lock(&self->lock);
+    res = PQexecParams(self->conn,
+        "DELETE FROM inbox_items WHERE id = $1",
+        1, NULL, params, NULL, NULL, 0);
+
+    if (PQresultStatus(res) != PGRES_COMMAND_OK) {
+        set_pg_error(error, self->conn, "delete_inbox_item");
+        PQclear(res);
+        g_mutex_unlock(&self->lock);
+        return FALSE;
+    }
+
+    changed = (g_ascii_strtoll(PQcmdTuples(res), NULL, 10) > 0);
+    PQclear(res);
+    g_mutex_unlock(&self->lock);
+
+    /* Matches sqlite: a missing id is an error, not a silent no-op. */
+    if (!changed) {
+        g_set_error(error, LC_ERROR, LC_ERROR_API_NOT_FOUND,
+                    "No inbox item with id %" G_GINT64_FORMAT, id);
+        return FALSE;
+    }
+
+    return TRUE;
+}
+
 static void
 lc_postgres_database_class_init(LcPostgresDatabaseClass *klass)
 {
@@ -1556,6 +1596,7 @@ lc_postgres_database_iface_init(LcDatabaseInterface *iface)
     iface->query_inbox_items  = postgres_query_inbox_items;
     iface->get_inbox_item     = postgres_get_inbox_item;
     iface->update_inbox_item  = postgres_update_inbox_item;
+    iface->delete_inbox_item  = postgres_delete_inbox_item;
     iface->query_audit     = postgres_query_audit;
 }
 

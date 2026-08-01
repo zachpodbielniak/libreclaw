@@ -1489,6 +1489,39 @@ sqlite_update_inbox_item(
     return TRUE;
 }
 
+static gboolean
+sqlite_delete_inbox_item(LcDatabase *base, gint64 id, GError **error)
+{
+    LcSqliteDatabase *self = LC_SQLITE_DATABASE(base);
+    sqlite3_stmt     *stmt = NULL;
+    gint              rc;
+
+    g_return_val_if_fail(self->db != NULL, FALSE);
+
+    rc = sqlite3_prepare_v2(self->db,
+        "DELETE FROM inbox_items WHERE id = ?", -1, &stmt, NULL);
+    if (rc != SQLITE_OK)
+        return set_sqlite_error(error, self->db, "delete_inbox_item prepare");
+
+    sqlite3_bind_int64(stmt, 1, id);
+    rc = sqlite3_step(stmt);
+    sqlite3_finalize(stmt);
+
+    if (rc != SQLITE_DONE)
+        return set_sqlite_error(error, self->db, "delete_inbox_item step");
+
+    /* Same contract as update: a DELETE against a missing id succeeds
+     * silently in SQL, and reporting that as success would make the UI
+     * claim it removed something that never existed. */
+    if (sqlite3_changes(self->db) == 0) {
+        g_set_error(error, LC_ERROR, LC_ERROR_API_NOT_FOUND,
+                    "No inbox item with id %" G_GINT64_FORMAT, id);
+        return FALSE;
+    }
+
+    return TRUE;
+}
+
 static void
 lc_sqlite_database_class_init(LcSqliteDatabaseClass *klass)
 {
@@ -1535,6 +1568,7 @@ lc_sqlite_database_iface_init(LcDatabaseInterface *iface)
     iface->query_inbox_items  = sqlite_query_inbox_items;
     iface->get_inbox_item     = sqlite_get_inbox_item;
     iface->update_inbox_item  = sqlite_update_inbox_item;
+    iface->delete_inbox_item  = sqlite_delete_inbox_item;
     iface->query_audit     = sqlite_query_audit;
 }
 

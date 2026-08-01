@@ -31,11 +31,18 @@ $(OBJDIR):
 
 # Test compilation rule
 #
+# The bundled static libs are prerequisites, not just link arguments:
+# without them a fix in a dep rebuilt its .a but never relinked the
+# tests, so the suite kept exercising the old code and the failure
+# looked like the fix not working.
+#
 # BUILD_OUTDIR lets a test that spawns one of our binaries find the one
 # matching its own build type.  Without it those tests fall back to
 # build/release, so `make DEBUG=1 test` would exercise release binaries
 # -- or skip silently if only the debug tree exists.
-$(OUTDIR)/tests/%: $(TESTDIR)/%.c $(LIB_STATIC) | $(OUTDIR)/tests
+$(OUTDIR)/tests/%: $(TESTDIR)/%.c $(LIB_STATIC) $(AI_GLIB_STATIC) \
+                   $(YAML_GLIB_STATIC) $(PODOMATION_STATIC) \
+                   $(MCP_GLIB_STATIC) $(HTMX_GLIB_STATIC) | $(OUTDIR)/tests
 	$(CC) $(CFLAGS) -I$(SRCDIR) -DBUILD_OUTDIR='"$(OUTDIR)"' \
 		$< -o $@ $(LIB_STATIC) $(LDFLAGS)
 

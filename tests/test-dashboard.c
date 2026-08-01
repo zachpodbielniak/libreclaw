@@ -522,6 +522,82 @@ test_visualizer_config_path_wins(void)
     g_rmdir(dir);
 }
 
+/*
+ * Minimal urlencoded POST. The dashboard's inbox actions are plain
+ * forms, so this is exactly what a browser sends.
+ */
+static gint
+raw_http_post(guint port, const gchar *path, const gchar *body,
+              gchar *response_buf, gsize buf_len)
+{
+    int                fd;
+    struct sockaddr_in addr;
+    g_autofree gchar  *req = NULL;
+    gchar              buf[4096];
+    GString           *accum;
+    gssize             n;
+    struct timeval     tv;
+    fd_set             fds;
+    gint               status = 0;
+
+    fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0)
+        return 0;
+
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family      = AF_INET;
+    addr.sin_port        = g_htons((guint16)port);
+    addr.sin_addr.s_addr = g_htonl(INADDR_LOOPBACK);
+
+    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
+        close(fd);
+        return 0;
+    }
+
+    req = g_strdup_printf(
+        "POST %s HTTP/1.1\r\n"
+        "Host: 127.0.0.1:%u\r\n"
+        "Content-Type: application/x-www-form-urlencoded\r\n"
+        "Content-Length: %" G_GSIZE_FORMAT "\r\n"
+        "Connection: close\r\n"
+        "\r\n%s",
+        path, port, strlen(body), body);
+
+    if (send(fd, req, strlen(req), 0) < 0) {
+        close(fd);
+        return 0;
+    }
+
+    accum = g_string_new(NULL);
+    while (1) {
+        FD_ZERO(&fds);
+        FD_SET(fd, &fds);
+        tv.tv_sec  = 3;
+        tv.tv_usec = 0;
+
+        if (select(fd + 1, &fds, NULL, NULL, &tv) <= 0)
+            break;
+        n = recv(fd, buf, sizeof(buf) - 1, 0);
+        if (n <= 0)
+            break;
+        buf[n] = '\0';
+        g_string_append_len(accum, buf, n);
+    }
+    close(fd);
+
+    if (accum->len >= 12 && g_str_has_prefix(accum->str, "HTTP/"))
+        status = (gint)g_ascii_strtoll(accum->str + 9, NULL, 10);
+
+    if (response_buf != NULL && buf_len > 0) {
+        gsize copy_len = MIN(accum->len, buf_len - 1);
+        memcpy(response_buf, accum->str, copy_len);
+        response_buf[copy_len] = '\0';
+    }
+
+    g_string_free(accum, TRUE);
+    return status;
+}
+
 /* ================================================================= */
 /* /subagent page (Since 0.25.7)                                      */
 /* ================================================================= */
@@ -723,6 +799,323 @@ test_dashboard_subagent_page_without_registry(void)
     g_object_unref(dash);
 }
 
+/* ================================================================= */
+/* /inbox actions (Since 0.25.8)                                      */
+/* ================================================================= */
+
+/*
+ * The inbox page was read-only: an operator could see a question but
+ * not answer it, ack it or clear it. These drive the real POST routes a
+ * browser form submits, then read the database back -- asserting the
+ * page renders a button proves nothing about whether clicking it works.
+ */
+
+typedef struct {
+    guint       port;
+    GMainLoop  *loop;
+    LcDatabase *db;
+    gint64      id;
+    gboolean    ok;
+} InboxActionCtx;
+
+static gboolean
+inbox_action_timeout_cb(gpointer data)
+{
+    g_main_loop_quit((GMainLoop *)data);
+    return G_SOURCE_REMOVE;
+}
+
+static gpointer
+inbox_action_thread(gpointer user_data)
+{
+    InboxActionCtx   *ctx = (InboxActionCtx *)user_data;
+    gchar             buf[16384];
+    g_autofree gchar *form = NULL;
+    gint              st;
+
+    ctx->ok = TRUE;
+
+    /* The page must offer the controls at all. */
+    st = raw_http_get(ctx->port, "/inbox", buf, sizeof(buf));
+    ctx->ok &= (st == 200);
+    ctx->ok &= (g_strstr_len(buf, -1, "/inbox/state") != NULL);
+    ctx->ok &= (g_strstr_len(buf, -1, "/inbox/answer") != NULL);
+    ctx->ok &= (g_strstr_len(buf, -1, "/inbox/delete") != NULL);
+
+    /* Ack. 303 rather than 200: a refresh must not replay the POST. */
+    form = g_strdup_printf("id=%" G_GINT64_FORMAT "&state=ack", ctx->id);
+    st = raw_http_post(ctx->port, "/inbox/state", form, buf, sizeof(buf));
+    ctx->ok &= (st == 303);
+    g_clear_pointer(&form, g_free);
+
+    /*
+     * Answer, with spaces. A browser encodes those as '+', and the form
+     * parser has to turn them back into spaces -- it did not, and the
+     * stored answer came out as "yes,+after+the+backup".
+     */
+    form = g_strdup_printf(
+        "id=%" G_GINT64_FORMAT "&answer=yes%%2C+after+the+backup", ctx->id);
+    st = raw_http_post(ctx->port, "/inbox/answer", form, buf, sizeof(buf));
+    ctx->ok &= (st == 303);
+
+    g_main_loop_quit(ctx->loop);
+    return NULL;
+}
+
+static void
+test_dashboard_inbox_actions(void)
+{
+    LcDashboard      *dash;
+    GError           *error = NULL;
+    g_autofree gchar *db_path = NULL;
+    LcDatabase       *db;
+    InboxActionCtx    ctx = { 0, NULL, NULL, 0, FALSE };
+    GThread          *thr;
+    gint              fd;
+
+    db_path = g_build_filename(g_get_tmp_dir(),
+                               "lc-dash-inbox-XXXXXX.db", NULL);
+    fd = g_mkstemp(db_path);
+    g_assert_cmpint(fd, >=, 0);
+    close(fd);
+
+    db = LC_DATABASE(lc_sqlite_database_new());
+    g_assert_true(lc_database_open(db, db_path, &error));
+    g_assert_no_error(error);
+
+    ctx.id = lc_database_add_inbox_item(db, "matrix:!r:s:@u", "clawdbot",
+                                        LC_INBOX_KIND_QUESTION,
+                                        "Should I deploy?", "untested",
+                                        LC_INBOX_PRIORITY_HIGH, 0, NULL,
+                                        0, &error);
+    g_assert_no_error(error);
+    g_assert_cmpint(ctx.id, >, 0);
+
+    dash = lc_dashboard_new(db, NULL, NULL, NULL, NULL);
+    g_assert_true(lc_dashboard_start(dash, "127.0.0.1", 0, &error));
+    g_assert_no_error(error);
+
+    ctx.port = lc_dashboard_get_port(dash);
+    if (ctx.port == 0) {
+        g_test_skip("Cannot determine dashboard port");
+        goto out;
+    }
+
+    ctx.db   = db;
+    ctx.loop = g_main_loop_new(NULL, FALSE);
+    g_timeout_add_seconds(8, inbox_action_timeout_cb, ctx.loop);
+    thr = g_thread_new("inbox-action-http", inbox_action_thread, &ctx);
+    g_main_loop_run(ctx.loop);
+    g_thread_join(thr);
+    g_main_loop_unref(ctx.loop);
+
+    g_assert_true(ctx.ok);
+
+    /* Read the database back: the HTTP status only says the handler
+     * returned, not that anything was written. */
+    {
+        g_autoptr(LcDbInboxItem) item =
+            lc_database_get_inbox_item(db, ctx.id, &error);
+
+        g_assert_no_error(error);
+        g_assert_nonnull(item);
+        /* Answering marks it done -- replying and leaving it in the
+         * queue is not what a human clicking "Answer" means. */
+        g_assert_cmpstr(item->state, ==, LC_INBOX_STATE_DONE);
+        /* Real spaces, not '+'. */
+        g_assert_cmpstr(item->answer, ==, "yes, after the backup");
+        g_assert_cmpint(item->answered_at, >, 0);
+    }
+
+out:
+    lc_dashboard_stop(dash);
+    g_object_unref(dash);
+    lc_database_close(db);
+    g_object_unref(db);
+    g_unlink(db_path);
+}
+
+static gpointer
+inbox_reject_thread(gpointer user_data)
+{
+    InboxActionCtx   *ctx = (InboxActionCtx *)user_data;
+    gchar             buf[16384];
+    g_autofree gchar *form = NULL;
+    gint              st;
+
+    ctx->ok = TRUE;
+
+    /* A state outside the vocabulary must be refused, or the page could
+     * write something the API would reject. */
+    form = g_strdup_printf("id=%" G_GINT64_FORMAT "&state=bogus", ctx->id);
+    st = raw_http_post(ctx->port, "/inbox/state", form, buf, sizeof(buf));
+    ctx->ok &= (st == 400);
+    g_clear_pointer(&form, g_free);
+
+    /* A non-numeric id must not be acted on as its numeric prefix. */
+    st = raw_http_post(ctx->port, "/inbox/state", "id=1abc&state=done",
+                       buf, sizeof(buf));
+    ctx->ok &= (st == 400);
+
+    /* Missing id. */
+    st = raw_http_post(ctx->port, "/inbox/state", "state=done",
+                       buf, sizeof(buf));
+    ctx->ok &= (st == 400);
+
+    /* An id that does not exist is an error, not a silent success. */
+    st = raw_http_post(ctx->port, "/inbox/state", "id=999999&state=done",
+                       buf, sizeof(buf));
+    ctx->ok &= (st == 400);
+
+    /* An empty answer is refused rather than stored as "". */
+    form = g_strdup_printf("id=%" G_GINT64_FORMAT "&answer=", ctx->id);
+    st = raw_http_post(ctx->port, "/inbox/answer", form, buf, sizeof(buf));
+    ctx->ok &= (st == 400);
+
+    g_main_loop_quit(ctx->loop);
+    return NULL;
+}
+
+static void
+test_dashboard_inbox_rejects_bad_input(void)
+{
+    LcDashboard      *dash;
+    GError           *error = NULL;
+    g_autofree gchar *db_path = NULL;
+    LcDatabase       *db;
+    InboxActionCtx    ctx = { 0, NULL, NULL, 0, FALSE };
+    GThread          *thr;
+    gint              fd;
+
+    db_path = g_build_filename(g_get_tmp_dir(),
+                               "lc-dash-inbox-rej-XXXXXX.db", NULL);
+    fd = g_mkstemp(db_path);
+    g_assert_cmpint(fd, >=, 0);
+    close(fd);
+
+    db = LC_DATABASE(lc_sqlite_database_new());
+    g_assert_true(lc_database_open(db, db_path, &error));
+    ctx.id = lc_database_add_inbox_item(db, NULL, NULL, NULL, "keep me",
+                                        NULL, NULL, 0, NULL, 0, &error);
+    g_assert_cmpint(ctx.id, >, 0);
+
+    dash = lc_dashboard_new(db, NULL, NULL, NULL, NULL);
+    g_assert_true(lc_dashboard_start(dash, "127.0.0.1", 0, &error));
+
+    ctx.port = lc_dashboard_get_port(dash);
+    if (ctx.port == 0) {
+        g_test_skip("Cannot determine dashboard port");
+        goto out;
+    }
+
+    ctx.loop = g_main_loop_new(NULL, FALSE);
+    g_timeout_add_seconds(8, inbox_action_timeout_cb, ctx.loop);
+    thr = g_thread_new("inbox-reject-http", inbox_reject_thread, &ctx);
+    g_main_loop_run(ctx.loop);
+    g_thread_join(thr);
+    g_main_loop_unref(ctx.loop);
+
+    g_assert_true(ctx.ok);
+
+    /* Nothing above may have changed the item. */
+    {
+        g_autoptr(LcDbInboxItem) item =
+            lc_database_get_inbox_item(db, ctx.id, &error);
+
+        g_assert_nonnull(item);
+        g_assert_cmpstr(item->state, ==, LC_INBOX_STATE_NEW);
+        g_assert_null(item->answer);
+    }
+
+out:
+    lc_dashboard_stop(dash);
+    g_object_unref(dash);
+    lc_database_close(db);
+    g_object_unref(db);
+    g_unlink(db_path);
+}
+
+static gpointer
+inbox_delete_thread(gpointer user_data)
+{
+    InboxActionCtx   *ctx = (InboxActionCtx *)user_data;
+    gchar             buf[16384];
+    g_autofree gchar *form = NULL;
+    gint              st;
+
+    ctx->ok = TRUE;
+
+    form = g_strdup_printf("id=%" G_GINT64_FORMAT, ctx->id);
+    st = raw_http_post(ctx->port, "/inbox/delete", form, buf, sizeof(buf));
+    ctx->ok &= (st == 303);
+
+    /* Deleting again must report not-found rather than pretending it
+     * removed something. */
+    st = raw_http_post(ctx->port, "/inbox/delete", form, buf, sizeof(buf));
+    ctx->ok &= (st == 400);
+
+    g_main_loop_quit(ctx->loop);
+    return NULL;
+}
+
+static void
+test_dashboard_inbox_delete(void)
+{
+    LcDashboard      *dash;
+    GError           *error = NULL;
+    g_autofree gchar *db_path = NULL;
+    LcDatabase       *db;
+    InboxActionCtx    ctx = { 0, NULL, NULL, 0, FALSE };
+    GThread          *thr;
+    gint              fd;
+
+    db_path = g_build_filename(g_get_tmp_dir(),
+                               "lc-dash-inbox-del-XXXXXX.db", NULL);
+    fd = g_mkstemp(db_path);
+    g_assert_cmpint(fd, >=, 0);
+    close(fd);
+
+    db = LC_DATABASE(lc_sqlite_database_new());
+    g_assert_true(lc_database_open(db, db_path, &error));
+    ctx.id = lc_database_add_inbox_item(db, NULL, NULL, NULL, "delete me",
+                                        NULL, NULL, 0, NULL, 0, &error);
+    g_assert_cmpint(ctx.id, >, 0);
+
+    dash = lc_dashboard_new(db, NULL, NULL, NULL, NULL);
+    g_assert_true(lc_dashboard_start(dash, "127.0.0.1", 0, &error));
+
+    ctx.port = lc_dashboard_get_port(dash);
+    if (ctx.port == 0) {
+        g_test_skip("Cannot determine dashboard port");
+        goto out;
+    }
+
+    ctx.loop = g_main_loop_new(NULL, FALSE);
+    g_timeout_add_seconds(8, inbox_action_timeout_cb, ctx.loop);
+    thr = g_thread_new("inbox-delete-http", inbox_delete_thread, &ctx);
+    g_main_loop_run(ctx.loop);
+    g_thread_join(thr);
+    g_main_loop_unref(ctx.loop);
+
+    g_assert_true(ctx.ok);
+
+    /* Gone for real, not merely dismissed. */
+    {
+        LcDbInboxItem *item =
+            lc_database_get_inbox_item(db, ctx.id, &error);
+
+        g_assert_no_error(error);
+        g_assert_null(item);
+    }
+
+out:
+    lc_dashboard_stop(dash);
+    g_object_unref(dash);
+    lc_database_close(db);
+    g_object_unref(db);
+    g_unlink(db_path);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -748,6 +1141,13 @@ main(int argc, char *argv[])
                     test_dashboard_subagent_page_lists_jobs);
     g_test_add_func("/dashboard/subagent-page/no-registry",
                     test_dashboard_subagent_page_without_registry);
+
+    g_test_add_func("/dashboard/inbox-actions/state-and-answer",
+                    test_dashboard_inbox_actions);
+    g_test_add_func("/dashboard/inbox-actions/rejects-bad-input",
+                    test_dashboard_inbox_rejects_bad_input);
+    g_test_add_func("/dashboard/inbox-actions/delete",
+                    test_dashboard_inbox_delete);
 
     return g_test_run();
 }
