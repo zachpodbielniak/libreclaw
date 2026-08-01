@@ -172,7 +172,13 @@ SCHEMA_FN (schema_subagent_prompt,
     { "label",   "string", "Short description recorded on the job",    FALSE },
     { "channel", "string", "Channel to deliver the result to",         FALSE },
     { "room",    "string", "Room to deliver the result to",            FALSE },
-    { "thread",  "string", "Thread to deliver the result to",          FALSE })
+    { "thread",  "string", "Thread to deliver the result to",          FALSE },
+    { "ephemeral", "boolean",
+                           "Run in a throwaway temp directory with none "
+                           "of the workspace bootstrap (identity files, "
+                           ".mcp.json, skills). Default false: normally "
+                           "the job runs in agent.workspace like any "
+                           "other agent",                                FALSE })
 
 SCHEMA_FN (schema_audit,
     { "action",  "string",  "Filter by action name",                   FALSE },
@@ -335,7 +341,9 @@ tool_get_session (McpServer *server, const gchar *name,
     (void)server; (void)name;
 
     if (key == NULL) return missing_arg ("key");
-    return json_result (lc_client_get_session (client, key, &error), error);
+        JsonNode *node = lc_client_get_session (client, key, &error);
+
+    return json_result (node, error);
 }
 
 static McpToolResult *
@@ -349,7 +357,9 @@ tool_get_alias (McpServer *server, const gchar *name,
     (void)server; (void)name;
 
     if (alias == NULL) return missing_arg ("name");
-    return json_result (lc_client_get_alias (client, alias, &error), error);
+        JsonNode *node = lc_client_get_alias (client, alias, &error);
+
+    return json_result (node, error);
 }
 
 static McpToolResult *
@@ -363,8 +373,9 @@ tool_archive_session (McpServer *server, const gchar *name,
     (void)server; (void)name;
 
     if (key == NULL) return missing_arg ("key");
-    return bool_result (lc_client_delete_session_history (client, key, &error),
-                        "archived", error);
+        gboolean ok = lc_client_delete_session_history (client, key, &error);
+
+    return bool_result (ok, "archived", error);
 }
 
 static McpToolResult *
@@ -379,14 +390,15 @@ tool_send_message (McpServer *server, const gchar *name,
 
     if (message == NULL) return missing_arg ("message");
 
-    return bool_result (lc_client_send (client,
+    gboolean ok = lc_client_send (client,
                                          arg_str (args, "alias"),
                                          arg_str (args, "channel"),
                                          arg_str (args, "room"),
                                          message,
                                          arg_str (args, "send_at"),
-                                         &error),
-                        "sent", error);
+                                         &error);
+
+    return bool_result (ok, "sent", error);
 }
 
 static McpToolResult *
@@ -405,10 +417,11 @@ tool_broadcast (McpServer *server, const gchar *name,
     if (aliases == NULL) return missing_arg ("aliases");
 
     list = g_strsplit (aliases, ",", -1);
-    return json_result (lc_client_broadcast (client, message,
+        JsonNode *node = lc_client_broadcast (client, message,
                                               (const gchar *const *)list,
-                                              &error),
-                        error);
+                                              &error);
+
+    return json_result (node, error);
 }
 
 static McpToolResult *
@@ -423,15 +436,16 @@ tool_inject (McpServer *server, const gchar *name,
 
     if (message == NULL) return missing_arg ("message");
 
-    return json_result (lc_client_inject (client,
+    JsonNode *node = lc_client_inject (client,
                                            arg_str (args, "alias"),
                                            arg_str (args, "channel"),
                                            arg_str (args, "room"),
                                            message,
                                            arg_str (args, "sender"),
                                            arg_str (args, "reply_alias"),
-                                           &error),
-                        error);
+                                           &error);
+
+    return json_result (node, error);
 }
 
 static McpToolResult *
@@ -446,10 +460,11 @@ tool_set_typing (McpServer *server, const gchar *name,
 
     if (alias == NULL) return missing_arg ("alias");
 
-    return bool_result (lc_client_set_typing (client, alias,
+    gboolean ok = lc_client_set_typing (client, alias,
                                                arg_bool (args, "typing", TRUE),
-                                               &error),
-                        "ok", error);
+                                               &error);
+
+    return bool_result (ok, "ok", error);
 }
 
 static McpToolResult *
@@ -463,8 +478,9 @@ tool_run_cron_job (McpServer *server, const gchar *name,
     (void)server; (void)name;
 
     if (job == NULL) return missing_arg ("name");
-    return bool_result (lc_client_run_cron_job (client, job, &error),
-                        "triggered", error);
+        gboolean ok = lc_client_run_cron_job (client, job, &error);
+
+    return bool_result (ok, "triggered", error);
 }
 
 static McpToolResult *
@@ -481,10 +497,11 @@ tool_create_alias (McpServer *server, const gchar *name,
     if (alias == NULL)   return missing_arg ("name");
     if (channel == NULL) return missing_arg ("channel");
 
-    return bool_result (lc_client_create_alias (client, alias, channel,
+    gboolean ok = lc_client_create_alias (client, alias, channel,
                                                  arg_str (args, "room"),
-                                                 &error),
-                        "created", error);
+                                                 &error);
+
+    return bool_result (ok, "created", error);
 }
 
 static McpToolResult *
@@ -501,10 +518,11 @@ tool_update_alias (McpServer *server, const gchar *name,
     if (alias == NULL)   return missing_arg ("name");
     if (channel == NULL) return missing_arg ("channel");
 
-    return bool_result (lc_client_update_alias (client, alias, channel,
+    gboolean ok = lc_client_update_alias (client, alias, channel,
                                                  arg_str (args, "room"),
-                                                 &error),
-                        "updated", error);
+                                                 &error);
+
+    return bool_result (ok, "updated", error);
 }
 
 static McpToolResult *
@@ -518,8 +536,9 @@ tool_delete_alias (McpServer *server, const gchar *name,
     (void)server; (void)name;
 
     if (alias == NULL) return missing_arg ("name");
-    return bool_result (lc_client_delete_alias (client, alias, &error),
-                        "deleted", error);
+        gboolean ok = lc_client_delete_alias (client, alias, &error);
+
+    return bool_result (ok, "deleted", error);
 }
 
 static McpToolResult *
@@ -533,8 +552,9 @@ tool_subagent_status (McpServer *server, const gchar *name,
     (void)server; (void)name;
 
     if (id == NULL) return missing_arg ("id");
-    return json_result (lc_client_get_subagent_job (client, id, &error),
-                        error);
+        JsonNode *node = lc_client_get_subagent_job (client, id, &error);
+
+    return json_result (node, error);
 }
 
 static McpToolResult *
@@ -549,14 +569,15 @@ tool_subagent_dispatch (McpServer *server, const gchar *name,
 
     if (command == NULL) return missing_arg ("command");
 
-    return json_result (lc_client_dispatch_subagent (client, command,
+    JsonNode *node = lc_client_dispatch_subagent (client, command,
                                                       arg_str (args, "label"),
                                                       arg_str (args, "channel"),
                                                       arg_str (args, "room"),
                                                       arg_str (args, "thread"),
                                                       arg_str (args, "session_key"),
-                                                      &error),
-                        error);
+                                                      &error);
+
+    return json_result (node, error);
 }
 
 static McpToolResult *
@@ -570,8 +591,9 @@ tool_skill_runs (McpServer *server, const gchar *name,
     (void)server; (void)name;
 
     if (skill == NULL) return missing_arg ("name");
-    return json_result (lc_client_get_skill_runs (client, skill, &error),
-                        error);
+        JsonNode *node = lc_client_get_skill_runs (client, skill, &error);
+
+    return json_result (node, error);
 }
 
 static McpToolResult *
@@ -583,11 +605,12 @@ tool_get_costs (McpServer *server, const gchar *name,
 
     (void)server; (void)name;
 
-    return json_result (lc_client_get_costs (client,
+    JsonNode *node = lc_client_get_costs (client,
                                               arg_str (args, "group_by"),
                                               arg_int (args, "since", 0),
-                                              &error),
-                        error);
+                                              &error);
+
+    return json_result (node, error);
 }
 
 static McpToolResult *
@@ -603,7 +626,7 @@ tool_subagent_prompt (McpServer *server, const gchar *name,
     if (prompt == NULL)
         return missing_arg ("prompt");
 
-    return json_result (lc_client_dispatch_subagent_prompt (
+    JsonNode *node = lc_client_dispatch_subagent_prompt (
                             client, prompt,
                             arg_str (args, "model"),
                             arg_str (args, "label"),
@@ -611,8 +634,10 @@ tool_subagent_prompt (McpServer *server, const gchar *name,
                             arg_str (args, "room"),
                             arg_str (args, "thread"),
                             NULL,
-                            &error),
-                        error);
+                            arg_bool (args, "ephemeral", FALSE),
+                            &error);
+
+    return json_result (node, error);
 }
 
 static McpToolResult *
@@ -624,7 +649,9 @@ tool_whoami (McpServer *server, const gchar *name,
 
     (void)server; (void)name; (void)args;
 
-    return json_result (lc_client_whoami (client, &error), error);
+    JsonNode *node = lc_client_whoami (client, &error);
+
+    return json_result (node, error);
 }
 
 static McpToolResult *
@@ -636,14 +663,15 @@ tool_query_audit (McpServer *server, const gchar *name,
 
     (void)server; (void)name;
 
-    return json_result (lc_client_query_audit (client,
+    JsonNode *node = lc_client_query_audit (client,
                                                 arg_str (args, "action"),
                                                 arg_str (args, "channel"),
                                                 arg_str (args, "sender"),
                                                 arg_int (args, "since", 0),
                                                 (gint)arg_int (args, "limit", 0),
-                                                &error),
-                        error);
+                                                &error);
+
+    return json_result (node, error);
 }
 
 static McpToolResult *
@@ -659,11 +687,12 @@ tool_run_skill (McpServer *server, const gchar *name,
     if (sname == NULL)
         return missing_arg ("name");
 
-    return json_result (lc_client_run_skill (client, sname,
+    JsonNode *node = lc_client_run_skill (client, sname,
                                               arg_str (args, "channel"),
                                               arg_str (args, "room"),
-                                              &error),
-                        error);
+                                              &error);
+
+    return json_result (node, error);
 }
 
 static McpToolResult *
@@ -675,14 +704,15 @@ tool_inbox_list (McpServer *server, const gchar *name,
 
     (void)server; (void)name;
 
-    return json_result (lc_client_list_inbox (client,
+    JsonNode *node = lc_client_list_inbox (client,
                                                arg_str (args, "state"),
                                                arg_str (args, "kind"),
                                                arg_str (args, "session_key"),
                                                arg_int (args, "since", 0),
                                                (gint)arg_int (args, "limit", 0),
-                                               &error),
-                        error);
+                                               &error);
+
+    return json_result (node, error);
 }
 
 static McpToolResult *
@@ -698,8 +728,9 @@ tool_inbox_get (McpServer *server, const gchar *name,
     if (id <= 0)
         return missing_arg ("id");
 
-    return json_result (lc_client_get_inbox_item (client, id, &error),
-                        error);
+    JsonNode *node = lc_client_get_inbox_item (client, id, &error);
+
+    return json_result (node, error);
 }
 
 static McpToolResult *
@@ -715,7 +746,7 @@ tool_inbox_create (McpServer *server, const gchar *name,
     if (title == NULL)
         return missing_arg ("title");
 
-    return json_result (lc_client_create_inbox_item (
+    JsonNode *node = lc_client_create_inbox_item (
                             client,
                             arg_str (args, "kind"),
                             title,
@@ -723,8 +754,9 @@ tool_inbox_create (McpServer *server, const gchar *name,
                             arg_str (args, "priority"),
                             arg_int (args, "due_at", 0),
                             arg_str (args, "links"),
-                            &error),
-                        error);
+                            &error);
+
+    return json_result (node, error);
 }
 
 static McpToolResult *
@@ -744,9 +776,10 @@ tool_inbox_update (McpServer *server, const gchar *name,
     if (state == NULL && answer == NULL)
         return missing_arg ("state or answer");
 
-    return bool_result (lc_client_update_inbox_item (client, id, state,
-                                                      answer, &error),
-                        "updated", error);
+    gboolean ok = lc_client_update_inbox_item (client, id, state,
+                                                      answer, &error);
+
+    return bool_result (ok, "updated", error);
 }
 
 static McpToolResult *
@@ -765,9 +798,10 @@ tool_bridge_call_tool (McpServer *server, const gchar *name,
     if (args != NULL && json_object_has_member (args, "arguments"))
         arguments = json_object_get_member (args, "arguments");
 
-    return json_result (lc_client_call_bridge_tool (client, tool_name,
-                                                     arguments, &error),
-                        error);
+    JsonNode *node = lc_client_call_bridge_tool (client, tool_name,
+                                                     arguments, &error);
+
+    return json_result (node, error);
 }
 
 static McpToolResult *
@@ -779,7 +813,9 @@ tool_reload_config (McpServer *server, const gchar *name,
 
     (void)server; (void)name; (void)args;
 
-    return bool_result (lc_client_reload (client, &error), "reloaded", error);
+    gboolean ok = lc_client_reload (client, &error);
+
+    return bool_result (ok, "reloaded", error);
 }
 
 /* ------------------------------------------------------------------ */

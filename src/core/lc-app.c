@@ -336,8 +336,7 @@ static void on_subagent_job_completed(LcSubagent    *subagent,
                                       LcSubagentJob *job,
                                       gpointer       user_data);
 
-static gchar *subagent_format_report(LcSubagentJob *job,
-                                     const gchar   *output);
+
 
 static void lc_app_record_turn_usage(LcApp       *self,
                                      LcSession   *session,
@@ -687,7 +686,8 @@ static const SubagentVerb SUBAGENT_VERBS[] = {
     { "status",   "<id>",                    "Status of one job" },
     { "result",   "<id>",                    "Output of one job" },
     { "reap",     "[ttl_seconds]",           "Drop finished jobs" },
-    { "prompt",   "[--model <name>] <text>", "Run a prompt as a background agent" },
+    { "prompt",   "[--ephemeral] [--model <name>] <text>",
+      "Run a prompt as a background agent" },
     { "dispatch", "<shell command>",         "Run a detached shell job" }
 };
 
@@ -844,7 +844,7 @@ handle_subagent_command(
                                    error != NULL ? error->message
                                                  : "unknown error");
         }
-        return subagent_format_report(job, output);
+        return lc_app_subagent_report_text(job, output);
     }
 
     /* ---- reap ---- */
@@ -880,10 +880,24 @@ handle_subagent_command(
         g_autofree gchar *session_key = NULL;
         g_autofree gchar *model       = NULL;
         const gchar      *text        = rest;
+        gboolean          ephemeral   = FALSE;
 
         if (text == NULL || text[0] == '\0') {
             return g_strdup(
                 "Usage: `!subagent prompt [--model <name>] <text>`");
+        }
+
+        /* Optional leading --ephemeral. Leading only, for the same
+         * reason as --model: the prompt is free text. */
+        if (g_str_has_prefix(text, "--ephemeral")) {
+            ephemeral = TRUE;
+            text += 11;
+            while (*text == ' ')
+                text++;
+            if (text[0] == '\0') {
+                return g_strdup("Usage: `!subagent prompt "
+                                "[--ephemeral] [--model <name>] <text>`");
+            }
         }
 
         /* Optional leading --model <name>.  Only leading: a prompt is
@@ -926,6 +940,7 @@ handle_subagent_command(
                                              room_id,
                                              thread_id,
                                              session_key,
+                                             ephemeral,
                                              &error);
         if (job_id == NULL) {
             return g_strdup_printf("Prompt dispatch failed: %s",
@@ -934,11 +949,13 @@ handle_subagent_command(
         }
 
         return g_strdup_printf(
-            "Dispatched prompt as job `%s`%s%s. Result will be posted "
+            "Dispatched prompt as job `%s`%s%s%s. Result will be posted "
             "here when it finishes.",
             job_id,
             model != NULL ? " on model " : "",
-            model != NULL ? model : "");
+            model != NULL ? model : "",
+            ephemeral ? " (ephemeral: temp dir, no workspace bootstrap)"
+                      : "");
     }
 
     if (verb_len == 8 && strncmp(verb, "dispatch", 8) == 0) {
@@ -3685,6 +3702,12 @@ lc_app_run(LcApp *self)
      * need to check lc_subagent_is_enabled(). */
     {
         self->subagent = lc_subagent_new_from_config(self->config);
+
+        /* Jobs run in agent.workspace, not libreclaw's cwd. Under
+         * systemd that cwd is the source tree, which is why subagents
+         * never picked up the workspace bootstrap. */
+        lc_subagent_set_workspace(self->subagent,
+                                  lc_config_get_agent_workspace(self->config));
 
         if (lc_subagent_is_enabled(self->subagent)) {
             GError *sa_error = NULL;
@@ -8384,6 +8407,7 @@ cron_send_to_channel(
     g_autoptr(LcApp)         app = NULL;
     LcChannel               *channel;
     LcOutboundMessage       *msg;
+    g_autofree gchar        *html_body = NULL;
 
     if (data->out_channel == NULL)
         return;
@@ -8403,12 +8427,22 @@ cron_send_to_channel(
         return;
     }
 
+    /*
+     * Render the markdown.  Matrix only emits formatted_body when
+     * html_body is set, so passing NULL here meant a subagent report's
+     * ``` fences arrived as literal backticks with no code block --
+     * command replies already went through cmark, cron and subagent
+     * output did not.
+     */
+    html_body = cmark_markdown_to_html(body, strlen(body),
+                                       CMARK_OPT_DEFAULT);
+
     msg = lc_outbound_message_new(
         data->out_channel,
         data->out_room,
         NULL,               /* target_user */
         body,
-        NULL,               /* html_body   */
+        html_body,
         data->out_thread
     );
 
@@ -8520,8 +8554,8 @@ lc_app_record_turn_usage(
  *
  * Returns: (transfer full): the formatted report
  */
-static gchar *
-subagent_format_report(
+gchar *
+lc_app_subagent_report_text(
     LcSubagentJob *job,
     const gchar   *output
 ){
@@ -8679,7 +8713,7 @@ on_subagent_job_completed(
                   error != NULL ? error->message : "unknown error");
     }
 
-    report = subagent_format_report(job, output);
+    report = lc_app_subagent_report_text(job, output);
     name   = g_strdup_printf("subagent:%s", lc_subagent_job_get_id(job));
 
     data = cron_finish_data_new(

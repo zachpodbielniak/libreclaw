@@ -644,6 +644,8 @@ lc_subagent_build_prompt_command(const gchar *prompt, const gchar *model);
  * @origin_room: (nullable): room to route the result back to
  * @origin_thread: (nullable): thread to route the result back to
  * @session_key: (nullable): session that requested the job
+ * @ephemeral: %TRUE to run in a throwaway temp directory instead of the
+ *   workspace, so the job gets none of the workspace bootstrap
  * @error: return location for a #GError
  *
  * Runs @prompt as a detached one-shot agent job, quoting it so a prompt
@@ -671,6 +673,37 @@ lc_subagent_dispatch_prompt(LcSubagent   *self,
                             const gchar  *origin_room,
                             const gchar  *origin_thread,
                             const gchar  *session_key,
+                            gboolean      ephemeral,
                             GError      **error);
+
+/**
+ * lc_subagent_set_workspace:
+ * @self: an #LcSubagent
+ * @workspace: (nullable): directory jobs run in, or %NULL to inherit
+ *   libreclaw's own cwd
+ *
+ * Sets the working directory for dispatched jobs.  Set this to
+ * `agent.workspace`: without it a worker inherits libreclaw's cwd --
+ * under systemd that is the source tree -- so no job ever saw the
+ * workspace, and none of its bootstrap (identity files, .mcp.json,
+ * skills/) applied.
+ *
+ * Ephemeral prompt jobs ignore this and run in a fresh temp directory.
+ *
+ * Since: 0.25.5
+ */
+void
+lc_subagent_set_workspace(LcSubagent *self, const gchar *workspace);
+
+/**
+ * lc_subagent_get_workspace:
+ * @self: an #LcSubagent
+ *
+ * Returns: (transfer none) (nullable): the configured workspace
+ *
+ * Since: 0.25.5
+ */
+const gchar *
+lc_subagent_get_workspace(LcSubagent *self);
 
 G_END_DECLS

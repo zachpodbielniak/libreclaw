@@ -238,4 +238,26 @@ lc_app_get_provider_health(LcApp *self);
 gchar *
 lc_app_subagent_verbs_text(gboolean markdown);
 
+/**
+ * lc_app_subagent_report_text:
+ * @job: the finished #LcSubagentJob
+ * @output: (nullable): the job's captured output
+ *
+ * Formats the report posted back to the originating room: a status line
+ * and the output in a fenced code block, truncated from the *front* when
+ * long, because a failing job's error is at the end.
+ *
+ * The result is markdown. Delivery renders it with cmark -- Matrix only
+ * emits formatted_body when an HTML body is supplied, so a caller that
+ * skips that step shows the reader literal backticks.
+ *
+ * Exported for testing, not part of the embedding API.
+ *
+ * Returns: (transfer full): the markdown report
+ *
+ * Since: 0.25.5
+ */
+gchar *
+lc_app_subagent_report_text(LcSubagentJob *job, const gchar *output);
+
 G_END_DECLS

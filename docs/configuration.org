@@ -415,6 +415,28 @@ All verbs are listed by =!help= and by a bare =!subagent=, both rendered
 from one table in =lc-app.c= --- they were separate hardcoded lists until
 0.25.3 and had already drifted.
 
+*Where jobs run (Since 0.25.5).*  Jobs run in =agent.workspace=.  Before
+0.25.5 they inherited libreclaw's own cwd --- under systemd that is
+=WorkingDirectory=, i.e. the source tree --- so no job ever saw the
+workspace and none of its bootstrap (identity files, =.mcp.json=,
+=skills/=) applied.
+
+=!subagent prompt --ephemeral= runs in a throwaway temp directory
+instead, removed when the job ends, for work that must *not* pick up the
+workspace's identity or tooling.  Off by default.
+
+A workspace that cannot be entered fails the job with exit 1 rather than
+running somewhere else silently --- running in the wrong directory is
+exactly how the original bug went unnoticed.
+
+*Concurrency (Since 0.25.5).*  =max_concurrent_jobs= counts jobs that are
+still *running*.  It used to count every record in the registry,
+terminal ones included, so N instantly-finished jobs wedged dispatch
+until the TTL expired --- an hour by default, with =reap= refusing to
+help because nothing had aged out.  Finished jobs are still retained
+until the TTL so =!subagent result= can read them; that is the TTL's job,
+not the cap's.  At genuine capacity the API answers =429=, not =500=.
+
 *Prompt jobs (Since 0.25.2).*  =!subagent prompt [--model <name>] <text>=
 runs a prompt as a background agent instead of a shell command, and
 =POST /api/v1/subagent= accepts =prompt= (plus optional =model=) as an

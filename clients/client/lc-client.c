@@ -2453,6 +2453,7 @@ lc_client_dispatch_subagent_prompt (LcClient    *self,
                                      const gchar *room,
                                      const gchar *thread,
                                      const gchar *session_key,
+                                     gboolean     ephemeral,
                                      GError     **error)
 {
     g_autoptr(JsonBuilder)  builder = NULL;
@@ -2498,6 +2499,11 @@ lc_client_dispatch_subagent_prompt (LcClient    *self,
     {
         json_builder_set_member_name (builder, "session_key");
         json_builder_add_string_value (builder, session_key);
+    }
+    if (ephemeral)
+    {
+        json_builder_set_member_name (builder, "ephemeral");
+        json_builder_add_boolean_value (builder, TRUE);
     }
     json_builder_end_object (builder);
     body = json_builder_get_root (builder);

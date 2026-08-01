@@ -198,6 +198,7 @@ struct _LcSubagent {
     gchar    *jobs_dir;
     gchar    *lock_path;
     guint     max_concurrent_jobs;
+    gchar    *workspace;          /* nullable: cwd for non-ephemeral jobs */
     guint64   job_ttl_seconds;
 
     /* completion watch */
@@ -236,6 +237,7 @@ lc_subagent_finalize(GObject *object)
     g_free(self->state_dir);
     g_free(self->jobs_dir);
     g_free(self->lock_path);
+    g_free(self->workspace);
     g_clear_pointer(&self->announced, g_hash_table_unref);
 
     G_OBJECT_CLASS(lc_subagent_parent_class)->finalize(object);
@@ -277,6 +279,7 @@ lc_subagent_init(LcSubagent *self)
     self->jobs_dir            = NULL;
     self->lock_path           = NULL;
     self->max_concurrent_jobs = 0;
+    self->workspace = NULL;
     self->job_ttl_seconds     = 0;
     self->monitor             = NULL;
     self->sweep_source_id     = 0;
@@ -627,11 +630,31 @@ read_state_file(const gchar  *path,
     return TRUE;
 }
 
-/* Count *.json files in jobs_dir.  Used by max_concurrent_jobs gate.
- * Counts every known job — RUNNING, DONE, DEAD — to match the
- * documented contract that the cap is on registry membership. */
+/* Defined below; the cap gate needs it to tell a running job from a
+ * finished one. */
+static gboolean status_internal(LcSubagent       *self,
+                                const gchar      *job_id,
+                                LcSubagentStatus *out_status,
+                                GError          **error);
+
+/*
+ * Count jobs that are still RUNNING.  This is what max_concurrent_jobs
+ * gates.
+ *
+ * It used to count every *.json in the registry -- RUNNING, DONE and
+ * DEAD alike -- which made the flag mean "how many jobs may exist"
+ * rather than "how many may run at once".  With the default cap of 4 and
+ * a TTL of one hour, four `echo` jobs that each finished in
+ * milliseconds still wedged every later dispatch for the next hour, and
+ * `reap` refused to help because nothing had aged past the TTL.  A
+ * finished job holds no process, no fd and no lock; there is nothing
+ * concurrent about it.
+ *
+ * Terminal jobs are still retained until the TTL so `!subagent result`
+ * can read their output -- that is what the TTL is for.
+ */
 static gint
-count_jobs(LcSubagent *self, GError **error)
+count_running_jobs(LcSubagent *self, GError **error)
 {
     g_autoptr(GDir) dir = NULL;
     const gchar *name;
@@ -645,7 +668,24 @@ count_jobs(LcSubagent *self, GError **error)
         return -1;
 
     while ((name = g_dir_read_name(dir)) != NULL) {
-        if (g_str_has_suffix(name, ".json"))
+        g_autofree gchar  *id = NULL;
+        g_autoptr(GError)  local = NULL;
+        LcSubagentStatus   status = LC_SUBAGENT_STATUS_RUNNING;
+        gsize              n;
+
+        if (!g_str_has_suffix(name, ".json"))
+            continue;
+
+        n  = strlen(name);
+        id = g_strndup(name, n - 5);
+
+        /* An unreadable state file is counted as running: refusing a
+         * dispatch is recoverable, exceeding the cap is not. */
+        if (!status_internal(self, id, &status, &local)) {
+            count++;
+            continue;
+        }
+        if (status == LC_SUBAGENT_STATUS_RUNNING)
             count++;
     }
     return count;
@@ -674,6 +714,8 @@ static gboolean
 spawn_detached_worker(const gchar  *command,
                       const gchar  *out_path,
                       const gchar  *done_path,
+                      const gchar  *workdir,
+                      gboolean      ephemeral,
                       pid_t        *out_pid,
                       GError      **error)
 {
@@ -703,10 +745,52 @@ spawn_detached_worker(const gchar  *command,
      * CLI shell-quotes its argv before it reaches here.
      */
     qdone = g_shell_quote(done_path);
-    wrapped = g_strdup_printf(
-        "( %s ); __lc_rc=$?; printf '%%s\\n' \"$__lc_rc\" > %s; "
-        "exit \"$__lc_rc\"",
-        command, qdone);
+    /*
+     * Where the job runs.
+     *
+     * Without an explicit cd the worker inherits libreclaw's own cwd --
+     * under systemd that is WorkingDirectory, i.e. the source tree --
+     * so an agent job never saw the workspace and none of the workspace
+     * bootstrap (SOUL.md, AGENTS.md, .mcp.json, skills/) applied.
+     *
+     * Ephemeral jobs get a fresh temp dir instead and clean it up, for
+     * work that must NOT pick up the workspace's identity or tooling.
+     * `cd || exit` rather than `cd ;` on purpose: silently running in
+     * the wrong directory is how this bug went unnoticed.
+     */
+    if (ephemeral) {
+        /*
+         * The cd lives INSIDE the subshell so a failure becomes the
+         * subshell's exit code and still reaches the sentinel write.
+         * `cd ... || exit 1` outside it would skip the sentinel
+         * entirely, and the job would be reconciled as DEAD -- "killed
+         * or host restarted" -- for what is really a plain failure.
+         *
+         * An empty $__lc_tmp (mktemp failed) makes `cd ""` fail, so that
+         * path lands in the same place rather than running in the
+         * inherited cwd.
+         */
+        wrapped = g_strdup_printf(
+            "__lc_tmp=$(mktemp -d 2>/dev/null); "
+            "( cd \"$__lc_tmp\" || exit 1; %s ); __lc_rc=$?; "
+            "if [ -n \"$__lc_tmp\" ]; then cd / && rm -rf \"$__lc_tmp\"; fi; "
+            "printf '%%s\\n' \"$__lc_rc\" > %s; "
+            "exit \"$__lc_rc\"",
+            command, qdone);
+    } else if (workdir != NULL && workdir[0] != '\0') {
+        g_autofree gchar *qdir = g_shell_quote(workdir);
+
+        wrapped = g_strdup_printf(
+            "( cd %s || exit 1; %s ); __lc_rc=$?; "
+            "printf '%%s\\n' \"$__lc_rc\" > %s; "
+            "exit \"$__lc_rc\"",
+            qdir, command, qdone);
+    } else {
+        wrapped = g_strdup_printf(
+            "( %s ); __lc_rc=$?; printf '%%s\\n' \"$__lc_rc\" > %s; "
+            "exit \"$__lc_rc\"",
+            command, qdone);
+    }
 
     maxfd = sysconf(_SC_OPEN_MAX);
     if (maxfd < 0 || maxfd > 1048576)
@@ -895,15 +979,16 @@ reap_locked(LcSubagent  *self,
 /* Public mutators                                                */
 /* ────────────────────────────────────────────────────────────── */
 
-gchar *
-lc_subagent_dispatch(LcSubagent   *self,
-                     const gchar  *command,
-                     GError      **error)
-{
-    return lc_subagent_dispatch_full(self, command,
-                                     NULL, NULL, NULL, NULL, NULL,
-                                     error);
-}
+/* Defined below; the public entry points are thin wrappers over it. */
+static gchar *dispatch_internal(LcSubagent   *self,
+                                const gchar  *command,
+                                const gchar  *label,
+                                const gchar  *origin_channel,
+                                const gchar  *origin_room,
+                                const gchar  *origin_thread,
+                                const gchar  *session_key,
+                                gboolean      ephemeral,
+                                GError      **error);
 
 gchar *
 lc_subagent_dispatch_full(LcSubagent   *self,
@@ -914,6 +999,52 @@ lc_subagent_dispatch_full(LcSubagent   *self,
                           const gchar  *origin_thread,
                           const gchar  *session_key,
                           GError      **error)
+{
+    /* Shell jobs always run in the workspace: an operator typing
+     * `!subagent dispatch ls` means the agent's directory, not
+     * libreclaw's source tree. */
+    return dispatch_internal(self, command, label, origin_channel,
+                             origin_room, origin_thread, session_key,
+                             FALSE, error);
+}
+
+void
+lc_subagent_set_workspace(LcSubagent *self, const gchar *workspace)
+{
+    g_return_if_fail(LC_IS_SUBAGENT(self));
+
+    g_free(self->workspace);
+    self->workspace = g_strdup(workspace);
+}
+
+const gchar *
+lc_subagent_get_workspace(LcSubagent *self)
+{
+    g_return_val_if_fail(LC_IS_SUBAGENT(self), NULL);
+
+    return self->workspace;
+}
+
+gchar *
+lc_subagent_dispatch(LcSubagent   *self,
+                     const gchar  *command,
+                     GError      **error)
+{
+    return lc_subagent_dispatch_full(self, command,
+                                     NULL, NULL, NULL, NULL, NULL,
+                                     error);
+}
+
+static gchar *
+dispatch_internal(LcSubagent   *self,
+                  const gchar  *command,
+                  const gchar  *label,
+                  const gchar  *origin_channel,
+                  const gchar  *origin_room,
+                  const gchar  *origin_thread,
+                  const gchar  *session_key,
+                  gboolean      ephemeral,
+                  GError      **error)
 {
     gint lock_fd = -1;
     gchar *job_id = NULL;
@@ -945,35 +1076,22 @@ lc_subagent_dispatch_full(LcSubagent   *self,
         return NULL;
 
     if (self->max_concurrent_jobs > 0) {
-        current = count_jobs(self, error);
+        current = count_running_jobs(self, error);
         if (current < 0) {
             release_lock(lock_fd);
             return NULL;
         }
-        /*
-         * The cap counts registry membership, not live workers (see
-         * count_jobs).  Without a reclaim step, max_concurrent_jobs
-         * finished-but-unreaped jobs would wedge dispatch forever once
-         * the daemon starts dispatching on its own.  Reclaim terminal
-         * jobs that are already past the TTL and re-count before
-         * refusing.  reap_locked() runs under the lock we already hold.
-         */
         if ((guint)current >= self->max_concurrent_jobs) {
-            guint reclaimed = 0;
-
-            if (reap_locked(self, self->job_ttl_seconds, &reclaimed, NULL) &&
-                reclaimed > 0)
-            {
-                current = count_jobs(self, error);
-                if (current < 0) {
-                    release_lock(lock_fd);
-                    return NULL;
-                }
-            }
-        }
-        if ((guint)current >= self->max_concurrent_jobs) {
+            /*
+             * Genuinely at capacity: this many workers really are
+             * running.  Say how many, and say what to do about it --
+             * the previous message named the flag and left the caller
+             * to guess whether waiting would help.
+             */
             g_set_error(error, LC_SUBAGENT_ERROR, LC_SUBAGENT_ERROR_LIMIT,
-                        "max_concurrent_jobs (%u) would be exceeded",
+                        "%u subagent job(s) already running, which is the "
+                        "ai.subagent.max_concurrent_jobs limit. Wait for "
+                        "one to finish, or raise the limit.",
                         self->max_concurrent_jobs);
             release_lock(lock_fd);
             return NULL;
@@ -1011,6 +1129,8 @@ lc_subagent_dispatch_full(LcSubagent   *self,
     if (!spawn_detached_worker(command,
                                out_path,
                                done_path,
+                               self->workspace,
+                               ephemeral,
                                &worker_pid,
                                error)) {
         g_unlink(out_path);
@@ -1797,6 +1917,7 @@ lc_subagent_dispatch_prompt(LcSubagent   *self,
                             const gchar  *origin_room,
                             const gchar  *origin_thread,
                             const gchar  *session_key,
+                            gboolean      ephemeral,
                             GError      **error)
 {
     g_autofree gchar *command = NULL;
@@ -1823,7 +1944,7 @@ lc_subagent_dispatch_prompt(LcSubagent   *self,
      * agent has tool access, so this is not a safer subset. It is safer
      * *quoting*, which is a different claim.
      */
-    return lc_subagent_dispatch_full(self, command, label, origin_channel,
-                                     origin_room, origin_thread,
-                                     session_key, error);
+    return dispatch_internal(self, command, label, origin_channel,
+                             origin_room, origin_thread, session_key,
+                             ephemeral, error);
 }

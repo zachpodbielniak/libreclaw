@@ -2712,6 +2712,7 @@ handle_subagent_dispatch(LcApiServer *self, SoupServerMessage *msg)
     const gchar          *command;
     const gchar          *prompt = NULL;
     const gchar          *model = NULL;
+    gboolean              ephemeral = FALSE;
     const gchar          *label = NULL;
     const gchar          *channel = NULL;
     const gchar          *room = NULL;
@@ -2742,6 +2743,9 @@ handle_subagent_dispatch(LcApiServer *self, SoupServerMessage *msg)
                                                          NULL);
     model   = json_object_get_string_member_with_default(obj, "model",
                                                          NULL);
+    ephemeral = json_object_get_boolean_member_with_default(obj,
+                                                            "ephemeral",
+                                                            FALSE);
 
     /*
      * Exactly one of command/prompt.  Accepting both and picking a
@@ -2780,14 +2784,20 @@ handle_subagent_dispatch(LcApiServer *self, SoupServerMessage *msg)
     if (prompt != NULL) {
         job_id = lc_subagent_dispatch_prompt(self->subagent, prompt, model,
                                              label, channel, room, thread,
-                                             session_key, &error);
+                                             session_key, ephemeral,
+                                             &error);
     } else {
         job_id = lc_subagent_dispatch_full(self->subagent, command, label,
                                            channel, room, thread,
                                            session_key, &error);
     }
     if (job_id == NULL) {
-        send_json_error(msg, 500,
+        /* At capacity is a client-visible resource condition, not a
+         * server fault: 500 told callers the daemon was broken. */
+        gint code = g_error_matches(error, LC_SUBAGENT_ERROR,
+                                    LC_SUBAGENT_ERROR_LIMIT) ? 429 : 500;
+
+        send_json_error(msg, code,
             error != NULL ? error->message : "Dispatch failed");
         return;
     }

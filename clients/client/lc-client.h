@@ -680,6 +680,8 @@ JsonNode *lc_client_reap_subagent_jobs_finish (LcClient     *self,
  * @room: (nullable): room to route the result back to
  * @thread: (nullable): thread to route the result back to
  * @session_key: (nullable): requesting session
+ * @ephemeral: %TRUE to run in a throwaway temp dir with no workspace
+ *   bootstrap, %FALSE to run in `agent.workspace` like a normal agent
  * @error: (nullable): return location for a #GError
  *
  * Runs @prompt as a detached agent job. The prompt is shell-quoted
@@ -701,6 +703,7 @@ lc_client_dispatch_subagent_prompt (LcClient    *self,
                                      const gchar *room,
                                      const gchar *thread,
                                      const gchar *session_key,
+                                     gboolean     ephemeral,
                                      GError     **error);
 
 G_END_DECLS

@@ -983,7 +983,7 @@ test_subagent_verbs_documented_args(void)
     g_assert_nonnull(strstr(text, "!subagent status <id>"));
     g_assert_nonnull(strstr(text, "!subagent dispatch <shell command>"));
     g_assert_nonnull(strstr(text,
-        "!subagent prompt [--model <name>] <text>"));
+        "!subagent prompt [--ephemeral] [--model <name>] <text>"));
 
     /* And a verb that takes none must not invent any. */
     g_assert_nonnull(strstr(text, "!subagent list --"));
@@ -1108,6 +1108,7 @@ main(int argc, char *argv[])
                     test_subagent_verbs_both_forms_agree);
     g_test_add_func("/app/subagent-verbs/documented-args",
                     test_subagent_verbs_documented_args);
+
 
     return g_test_run();
 }

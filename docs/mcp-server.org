@@ -138,6 +138,9 @@ Access column: =read= is read-only, =write= mutates state, =destruct= may cause 
 *** Why =run_skill= is =destruct=
 A shell-payload skill is arbitrary command execution, same as =subagent_dispatch=. It is doubly gated --- the =skills.run= scope *and* =skills.execution.enabled= in config, which is off by default because anything dropped into the watched skills directory is loaded automatically. An AI-prompt skill just returns its prompt and is harmless, but the tool is one tool and is classified by its worst case.
 
+*** Where subagent jobs run
+Both run in =agent.workspace= and see its bootstrap. =subagent_prompt= takes =ephemeral: true= to run in a throwaway temp directory instead, with none of that --- useful when the job must not inherit the agent's identity or tooling.
+
 *** =subagent_prompt= vs =subagent_dispatch=
 =subagent_prompt= takes plain text and quotes it; =subagent_dispatch= takes a shell command and does not, because a shell command is what it is for. Prefer =subagent_prompt= for anything you would phrase in words --- a prompt containing an apostrophe breaks a naive =dispatch=, and one containing =$(...)= does considerably worse.
 

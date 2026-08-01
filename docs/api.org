@@ -777,3 +777,11 @@ which is what makes pipes and redirects work.
 Both require =subagent.dispatch=. A prompt job is not a lower-privilege
 alternative --- the spawned agent has tool access. Its tokens are not
 recorded in =token_usage= and are invisible to the budget and guardian.
+
+Optional =ephemeral: true= on a =prompt= runs the job in a throwaway temp
+directory instead of =agent.workspace=, so it gets none of the workspace
+bootstrap.  Defaults to false.
+
+At capacity =POST /api/v1/subagent= answers *429*, not 500 --- running
+out of job slots is a client-visible resource condition, not a server
+fault, and the message says how many are running and what to do.

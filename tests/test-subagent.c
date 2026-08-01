@@ -29,6 +29,7 @@
 #include "libreclaw.h"
 
 #include <glib/gstdio.h>
+#include <cmark.h>
 #include <sys/types.h>
 #include <signal.h>
 #include <unistd.h>
@@ -1369,13 +1370,13 @@ test_dispatch_prompt_rejects_empty(void)
     /* The dispatch entry point returns an error rather than asserting,
      * because its input comes from a chat message or REST body. */
     id = lc_subagent_dispatch_prompt(sa, "", NULL, NULL, NULL, NULL, NULL,
-                                     NULL, &error);
+                                     NULL, FALSE, &error);
     g_assert_null(id);
     g_assert_error(error, LC_SUBAGENT_ERROR, LC_SUBAGENT_ERROR_INVALID_ARG);
     g_clear_error(&error);
 
     id = lc_subagent_dispatch_prompt(sa, NULL, NULL, NULL, NULL, NULL,
-                                     NULL, NULL, &error);
+                                     NULL, NULL, FALSE, &error);
     g_assert_null(id);
     g_assert_error(error, LC_SUBAGENT_ERROR, LC_SUBAGENT_ERROR_INVALID_ARG);
 }
@@ -1390,7 +1391,7 @@ test_dispatch_prompt_disabled(void)
     /* Same gate as a shell dispatch: a prompt job is not a safer subset,
      * because the spawned agent has tool access. */
     id = lc_subagent_dispatch_prompt(sa, "hello", NULL, NULL, NULL, NULL,
-                                     NULL, NULL, &error);
+                                     NULL, NULL, FALSE, &error);
     g_assert_null(id);
     g_assert_nonnull(error);
 }
@@ -1434,7 +1435,7 @@ test_dispatch_prompt_records_origin(Fixture       *f,
                                          "!room:example.com",
                                          "$thread123",
                                          "matrix:!room:example.com",
-                                         &err);
+                                         FALSE, &err);
     g_assert_no_error(err);
     g_assert_nonnull(job_id);
 
@@ -1479,13 +1480,474 @@ test_dispatch_prompt_without_origin(Fixture       *f,
      * still runs; its result is read back with `!subagent result`. */
     job_id = lc_subagent_dispatch_prompt(agent, "no origin here", NULL,
                                          NULL, NULL, NULL, NULL, NULL,
-                                         &err);
+                                         FALSE, &err);
     g_assert_no_error(err);
     g_assert_nonnull(job_id);
 
     job = lc_subagent_get_job(agent, job_id, &err);
     g_assert_nonnull(job);
     g_assert_null(lc_subagent_job_get_origin_channel(job));
+}
+
+/*
+ * A stand-in for the claude CLI: ignores every argument and reports the
+ * directory it was started in, plus whether the workspace marker is
+ * visible from there. That is all these tests need, and it never bills
+ * a model call.
+ *
+ * Using /bin/sh directly does NOT work: build_prompt_command() emits
+ * `-p <prompt>`, so sh sees `-p` and errors -- which an earlier version
+ * of these tests mistook for real output and passed vacuously.
+ */
+static gchar *
+write_fake_claude(Fixture *f)
+{
+    g_autofree gchar *path = g_build_filename(f->state_dir,
+                                              "fake-claude", NULL);
+    static const gchar script[] =
+        "#!/bin/sh\n"
+        "pwd\n"
+        "if [ -f SOUL.md ]; then cat SOUL.md; fi\n";
+
+    g_assert_true(g_file_set_contents(path, script, -1, NULL));
+    g_assert_cmpint(g_chmod(path, 0700), ==, 0);
+
+    g_setenv("CLAUDE_CODE_PATH", path, TRUE);
+    return g_steal_pointer(&path);
+}
+
+/*
+ * The bug this replaced: max_concurrent_jobs counted every *.json in the
+ * registry, terminal ones included, so N instantly-finished jobs wedged
+ * dispatch until the TTL expired -- an hour by default. Reported from
+ * Matrix as "every spawn after the first four fails".
+ *
+ * The flag is named max_CONCURRENT_jobs. A finished job holds no
+ * process, no fd and no lock; it must not occupy a slot.
+ */
+static void
+test_cap_counts_running_not_finished(Fixture       *f,
+                                     gconstpointer  user_data)
+{
+    g_autoptr(LcSubagent) agent = NULL;
+    g_autoptr(GError) err = NULL;
+    g_autofree gchar *a = NULL, *b = NULL, *c = NULL, *d = NULL;
+
+    (void)user_data;
+
+    agent = lc_subagent_new(TRUE, f->state_dir, 2);
+    /* A long TTL, so nothing is reclaimable: this is the exact
+     * condition that used to wedge dispatch. */
+    lc_subagent_set_job_ttl_seconds(agent, 86400);
+
+    a = lc_subagent_dispatch(agent, "true", &err);
+    g_assert_no_error(err);
+    b = lc_subagent_dispatch(agent, "true", &err);
+    g_assert_no_error(err);
+
+    g_assert_cmpint(wait_terminal(agent, a, 5000), ==,
+                    LC_SUBAGENT_STATUS_DONE);
+    g_assert_cmpint(wait_terminal(agent, b, 5000), ==,
+                    LC_SUBAGENT_STATUS_DONE);
+
+    /* Both finished and neither is reclaimable, yet dispatch must work. */
+    c = lc_subagent_dispatch(agent, "true", &err);
+    g_assert_no_error(err);
+    g_assert_nonnull(c);
+
+    g_assert_cmpint(wait_terminal(agent, c, 5000), ==,
+                    LC_SUBAGENT_STATUS_DONE);
+
+    /* And keeps working: the registry now holds 3 jobs against a cap of
+     * 2, which is fine because none of them are running. */
+    d = lc_subagent_dispatch(agent, "true", &err);
+    g_assert_no_error(err);
+    g_assert_nonnull(d);
+
+    /* The finished jobs are still readable -- retention is the TTL's
+     * job, not the cap's. */
+    {
+        g_autoptr(LcSubagentJob) job = lc_subagent_get_job(agent, a, &err);
+        g_assert_no_error(err);
+        g_assert_nonnull(job);
+    }
+}
+
+static void
+test_cap_still_refuses_when_really_busy(Fixture       *f,
+                                        gconstpointer  user_data)
+{
+    g_autoptr(LcSubagent) agent = NULL;
+    g_autoptr(GError) err = NULL;
+    g_autofree gchar *a = NULL, *b = NULL;
+    gchar *c;
+
+    (void)user_data;
+
+    agent = lc_subagent_new(TRUE, f->state_dir, 2);
+    lc_subagent_set_job_ttl_seconds(agent, 86400);
+
+    /* Two genuinely running workers. */
+    a = lc_subagent_dispatch(agent, "sleep 30", &err);
+    g_assert_no_error(err);
+    b = lc_subagent_dispatch(agent, "sleep 30", &err);
+    g_assert_no_error(err);
+
+    c = lc_subagent_dispatch(agent, "true", &err);
+    g_assert_null(c);
+    g_assert_error(err, LC_SUBAGENT_ERROR, LC_SUBAGENT_ERROR_LIMIT);
+
+    /*
+     * The message must say what to do. The old one named the flag and
+     * left the caller to guess whether waiting would help -- which cost
+     * a dozen round trips to characterise from Matrix.
+     */
+    g_assert_nonnull(strstr(err->message, "already running"));
+    g_assert_nonnull(strstr(err->message, "max_concurrent_jobs"));
+
+    lc_subagent_reap(agent, 0, NULL, NULL);
+}
+
+/* ---- workspace / ephemeral (Since 0.25.5) ---- */
+
+/*
+ * Subagents inherited libreclaw's cwd, which under systemd is the source
+ * tree, so a job never saw agent.workspace and none of its bootstrap
+ * (identity files, .mcp.json, skills/) applied.
+ */
+static void
+test_job_runs_in_workspace(Fixture       *f,
+                           gconstpointer  user_data)
+{
+    g_autoptr(LcSubagent) agent = NULL;
+    g_autoptr(GError) err = NULL;
+    g_autofree gchar *job_id = NULL;
+    g_autofree gchar *ws = NULL;
+    g_autofree gchar *out = NULL;
+    g_autofree gchar *marker = NULL;
+
+    (void)user_data;
+
+    ws = g_build_filename(f->state_dir, "fake-workspace", NULL);
+    g_assert_cmpint(g_mkdir_with_parents(ws, 0700), ==, 0);
+
+    /* A file only present in the workspace, so `cat` proves the cwd. */
+    marker = g_build_filename(ws, "SOUL.md", NULL);
+    g_assert_true(g_file_set_contents(marker, "i-am-the-workspace", -1,
+                                      NULL));
+
+    agent = lc_subagent_new(TRUE, f->state_dir, 0);
+    lc_subagent_set_workspace(agent, ws);
+    g_assert_cmpstr(lc_subagent_get_workspace(agent), ==, ws);
+
+    job_id = lc_subagent_dispatch(agent, "cat SOUL.md", &err);
+    g_assert_no_error(err);
+    g_assert_cmpint(wait_terminal(agent, job_id, 5000), ==,
+                    LC_SUBAGENT_STATUS_DONE);
+
+    out = lc_subagent_result(agent, job_id, &err);
+    g_assert_no_error(err);
+    g_assert_nonnull(strstr(out, "i-am-the-workspace"));
+}
+
+static void
+test_job_fails_loudly_on_bad_workspace(Fixture       *f,
+                                       gconstpointer  user_data)
+{
+    g_autoptr(LcSubagent) agent = NULL;
+    g_autoptr(GError) err = NULL;
+    g_autofree gchar *job_id = NULL;
+    g_autoptr(LcSubagentJob) job = NULL;
+
+    (void)user_data;
+
+    agent = lc_subagent_new(TRUE, f->state_dir, 0);
+    lc_subagent_set_workspace(agent, "/nonexistent/workspace/path");
+
+    /*
+     * `cd || exit 1`, not `cd ;`. Silently running in the wrong
+     * directory is precisely how the original bug went unnoticed, so a
+     * bad workspace must produce a failed job rather than a job that
+     * quietly ran somewhere else.
+     */
+    job_id = lc_subagent_dispatch(agent, "true", &err);
+    g_assert_no_error(err);
+    g_assert_cmpint(wait_terminal(agent, job_id, 5000), ==,
+                    LC_SUBAGENT_STATUS_DONE);
+
+    job = lc_subagent_get_job(agent, job_id, &err);
+    g_assert_nonnull(job);
+    g_assert_cmpint(lc_subagent_job_get_exit_code(job), ==, 1);
+}
+
+static void
+test_ephemeral_ignores_workspace(Fixture       *f,
+                                 gconstpointer  user_data)
+{
+    g_autoptr(LcSubagent) agent = NULL;
+    g_autoptr(GError) err = NULL;
+    g_autofree gchar *job_id = NULL;
+    g_autofree gchar *ws = NULL;
+    g_autofree gchar *marker = NULL;
+    g_autofree gchar *fake = NULL;
+    g_autofree gchar *out = NULL;
+
+    (void)user_data;
+
+    fake = write_fake_claude(f);
+
+    ws = g_build_filename(f->state_dir, "ws-ephemeral", NULL);
+    g_assert_cmpint(g_mkdir_with_parents(ws, 0700), ==, 0);
+    marker = g_build_filename(ws, "SOUL.md", NULL);
+    g_assert_true(g_file_set_contents(marker, "WORKSPACE-MARKER", -1, NULL));
+
+    agent = lc_subagent_new(TRUE, f->state_dir, 0);
+    lc_subagent_set_workspace(agent, ws);
+
+    job_id = lc_subagent_dispatch_prompt(agent, "do a thing", NULL, NULL,
+                                         NULL, NULL, NULL, NULL, TRUE,
+                                         &err);
+    g_assert_no_error(err);
+    g_assert_cmpint(wait_terminal(agent, job_id, 5000), ==,
+                    LC_SUBAGENT_STATUS_DONE);
+
+    out = lc_subagent_result(agent, job_id, &err);
+    g_assert_no_error(err);
+    g_assert_nonnull(out);
+
+    /* Ran somewhere that is not the workspace, and could not see the
+     * workspace's bootstrap file -- the whole point of --ephemeral. */
+    g_assert_null(strstr(out, "WORKSPACE-MARKER"));
+    g_assert_null(strstr(out, "ws-ephemeral"));
+}
+
+static void
+test_ephemeral_cleans_up_its_tempdir(Fixture       *f,
+                                     gconstpointer  user_data)
+{
+    g_autoptr(LcSubagent) agent = NULL;
+    g_autoptr(GError) err = NULL;
+    g_autofree gchar *job_id = NULL;
+    g_autofree gchar *fake = NULL;
+    g_autofree gchar *out = NULL;
+    g_auto(GStrv) lines = NULL;
+
+    (void)user_data;
+
+    fake = write_fake_claude(f);
+    agent = lc_subagent_new(TRUE, f->state_dir, 0);
+
+    job_id = lc_subagent_dispatch_prompt(agent, "do a thing", NULL, NULL,
+                                         NULL, NULL, NULL, NULL, TRUE,
+                                         &err);
+    g_assert_no_error(err);
+    g_assert_cmpint(wait_terminal(agent, job_id, 5000), ==,
+                    LC_SUBAGENT_STATUS_DONE);
+
+    out = lc_subagent_result(agent, job_id, &err);
+    g_assert_no_error(err);
+    lines = g_strsplit(g_strstrip(out), "\n", -1);
+
+    /* First line is the fake CLI's pwd: a real absolute path, and it
+     * must be gone. A per-job tempdir that is never removed is a slow
+     * disk leak nobody notices until the volume fills. */
+    g_assert_nonnull(lines[0]);
+    g_assert_true(g_str_has_prefix(lines[0], "/"));
+    g_assert_false(g_file_test(lines[0], G_FILE_TEST_EXISTS));
+}
+
+static void
+test_non_ephemeral_prompt_uses_workspace(Fixture       *f,
+                                         gconstpointer  user_data)
+{
+    g_autoptr(LcSubagent) agent = NULL;
+    g_autoptr(GError) err = NULL;
+    g_autofree gchar *job_id = NULL;
+    g_autofree gchar *ws = NULL;
+    g_autofree gchar *marker = NULL;
+    g_autofree gchar *fake = NULL;
+    g_autofree gchar *out = NULL;
+
+    (void)user_data;
+
+    fake = write_fake_claude(f);
+
+    ws = g_build_filename(f->state_dir, "ws-normal", NULL);
+    g_assert_cmpint(g_mkdir_with_parents(ws, 0700), ==, 0);
+    marker = g_build_filename(ws, "SOUL.md", NULL);
+    g_assert_true(g_file_set_contents(marker, "WORKSPACE-MARKER", -1, NULL));
+
+    agent = lc_subagent_new(TRUE, f->state_dir, 0);
+    lc_subagent_set_workspace(agent, ws);
+
+    /* Default is NOT ephemeral: a prompt job runs in agent.workspace and
+     * sees its bootstrap, like any other agent. This is the bug that
+     * started all of it. */
+    job_id = lc_subagent_dispatch_prompt(agent, "do a thing", NULL, NULL,
+                                         NULL, NULL, NULL, NULL, FALSE,
+                                         &err);
+    g_assert_no_error(err);
+    g_assert_cmpint(wait_terminal(agent, job_id, 5000), ==,
+                    LC_SUBAGENT_STATUS_DONE);
+
+    out = lc_subagent_result(agent, job_id, &err);
+    g_assert_no_error(err);
+    g_assert_nonnull(strstr(out, "ws-normal"));
+    g_assert_nonnull(strstr(out, "WORKSPACE-MARKER"));
+}
+
+/* ---- report rendering (Since 0.25.5) ---- */
+
+/*
+ * The report is markdown with a fenced code block. Delivery used to pass
+ * NULL for html_body, and Matrix only emits formatted_body when an HTML
+ * body is supplied -- so readers saw literal ``` and no code block.
+ * These use real dispatched jobs, so the shape asserted is the shape
+ * that actually reaches a room.
+ */
+
+static gint
+count_fences(const gchar *s)
+{
+    gint n = 0;
+
+    while ((s = strstr(s, "```")) != NULL) { n++; s += 3; }
+    return n;
+}
+
+static void
+test_report_renders_as_code_block(Fixture       *f,
+                                  gconstpointer  user_data)
+{
+    g_autoptr(LcSubagent) agent = NULL;
+    g_autoptr(GError) err = NULL;
+    g_autofree gchar *job_id = NULL;
+    g_autoptr(LcSubagentJob) job = NULL;
+    g_autofree gchar *out = NULL;
+    g_autofree gchar *report = NULL;
+    g_autofree gchar *html = NULL;
+
+    (void)user_data;
+
+    agent  = lc_subagent_new(TRUE, f->state_dir, 0);
+    job_id = lc_subagent_dispatch(agent, "printf 'line one\\nline two\\n'",
+                                  &err);
+    g_assert_no_error(err);
+    g_assert_cmpint(wait_terminal(agent, job_id, 5000), ==,
+                    LC_SUBAGENT_STATUS_DONE);
+
+    job    = lc_subagent_get_job(agent, job_id, &err);
+    out    = lc_subagent_result(agent, job_id, &err);
+    report = lc_app_subagent_report_text(job, out);
+
+    /* Opened and closed, or the rest of the message renders as code. */
+    g_assert_cmpint(count_fences(report), ==, 2);
+
+    html = cmark_markdown_to_html(report, strlen(report),
+                                  CMARK_OPT_DEFAULT);
+
+    /* The actual regression: a real code block, not backticks in a
+     * paragraph. */
+    g_assert_nonnull(strstr(html, "<pre><code>"));
+    g_assert_nonnull(strstr(html, "line one"));
+    g_assert_null(strstr(html, "```"));
+}
+
+static void
+test_report_escapes_html_in_output(Fixture       *f,
+                                   gconstpointer  user_data)
+{
+    g_autoptr(LcSubagent) agent = NULL;
+    g_autoptr(GError) err = NULL;
+    g_autofree gchar *job_id = NULL;
+    g_autoptr(LcSubagentJob) job = NULL;
+    g_autofree gchar *out = NULL;
+    g_autofree gchar *report = NULL;
+    g_autofree gchar *html = NULL;
+
+    (void)user_data;
+
+    agent  = lc_subagent_new(TRUE, f->state_dir, 0);
+    /* Job output is arbitrary program output; a job printing markup must
+     * not be able to inject into the room. */
+    job_id = lc_subagent_dispatch(agent,
+                                  "printf '<script>alert(1)</script>\\n'",
+                                  &err);
+    g_assert_no_error(err);
+    g_assert_cmpint(wait_terminal(agent, job_id, 5000), ==,
+                    LC_SUBAGENT_STATUS_DONE);
+
+    job    = lc_subagent_get_job(agent, job_id, &err);
+    out    = lc_subagent_result(agent, job_id, &err);
+    report = lc_app_subagent_report_text(job, out);
+    html   = cmark_markdown_to_html(report, strlen(report),
+                                    CMARK_OPT_DEFAULT);
+
+    g_assert_null(strstr(html, "<script>"));
+    g_assert_nonnull(strstr(html, "&lt;script&gt;"));
+}
+
+static void
+test_report_no_output(Fixture       *f,
+                      gconstpointer  user_data)
+{
+    g_autoptr(LcSubagent) agent = NULL;
+    g_autoptr(GError) err = NULL;
+    g_autofree gchar *job_id = NULL;
+    g_autoptr(LcSubagentJob) job = NULL;
+    g_autofree gchar *report = NULL;
+
+    (void)user_data;
+
+    agent  = lc_subagent_new(TRUE, f->state_dir, 0);
+    job_id = lc_subagent_dispatch(agent, "true", &err);
+    g_assert_no_error(err);
+    g_assert_cmpint(wait_terminal(agent, job_id, 5000), ==,
+                    LC_SUBAGENT_STATUS_DONE);
+
+    job    = lc_subagent_get_job(agent, job_id, &err);
+    report = lc_app_subagent_report_text(job, "");
+
+    /* No empty fence: an empty code block renders as a blank box. */
+    g_assert_nonnull(strstr(report, "(no output)"));
+    g_assert_cmpint(count_fences(report), ==, 0);
+}
+
+static void
+test_report_truncation_keeps_the_tail(Fixture       *f,
+                                      gconstpointer  user_data)
+{
+    g_autoptr(LcSubagent) agent = NULL;
+    g_autoptr(GError) err = NULL;
+    g_autofree gchar *job_id = NULL;
+    g_autoptr(LcSubagentJob) job = NULL;
+    g_autofree gchar *report = NULL;
+    g_autofree gchar *big = NULL;
+    GString *b = g_string_new(NULL);
+    gint i;
+
+    (void)user_data;
+
+    for (i = 0; i < 20000; i++)
+        g_string_append_printf(b, "line %d\n", i);
+    g_string_append(b, "THE-ERROR-IS-HERE\n");
+    big = g_string_free(b, FALSE);
+
+    agent  = lc_subagent_new(TRUE, f->state_dir, 0);
+    job_id = lc_subagent_dispatch(agent, "true", &err);
+    g_assert_cmpint(wait_terminal(agent, job_id, 5000), ==,
+                    LC_SUBAGENT_STATUS_DONE);
+    job    = lc_subagent_get_job(agent, job_id, &err);
+
+    report = lc_app_subagent_report_text(job, big);
+
+    /* A failing job's error is at the end, so truncation drops the
+     * front. Keeping the head would throw away the useful part. */
+    g_assert_nonnull(strstr(report, "THE-ERROR-IS-HERE"));
+    g_assert_nonnull(strstr(report, "omitted"));
+    g_assert_null(strstr(report, "line 0\n"));
+    /* Still a valid fence after truncation. */
+    g_assert_cmpint(count_fences(report), ==, 2);
 }
 
 int
@@ -1607,6 +2069,40 @@ main(int argc, char *argv[])
                     test_dispatch_prompt_rejects_empty);
     g_test_add_func("/lc/subagent/prompt/dispatch-disabled",
                     test_dispatch_prompt_disabled);
+
+    g_test_add("/subagent/cap-counts-running", Fixture, NULL,
+               fixture_setup, test_cap_counts_running_not_finished,
+               fixture_teardown);
+    g_test_add("/subagent/cap-refuses-when-busy", Fixture, NULL,
+               fixture_setup, test_cap_still_refuses_when_really_busy,
+               fixture_teardown);
+    g_test_add("/subagent/workspace/runs-in-workspace", Fixture, NULL,
+               fixture_setup, test_job_runs_in_workspace,
+               fixture_teardown);
+    g_test_add("/subagent/workspace/bad-dir-fails", Fixture, NULL,
+               fixture_setup, test_job_fails_loudly_on_bad_workspace,
+               fixture_teardown);
+    g_test_add("/subagent/ephemeral/ignores-workspace", Fixture, NULL,
+               fixture_setup, test_ephemeral_ignores_workspace,
+               fixture_teardown);
+    g_test_add("/subagent/ephemeral/cleans-tempdir", Fixture, NULL,
+               fixture_setup, test_ephemeral_cleans_up_its_tempdir,
+               fixture_teardown);
+    g_test_add("/subagent/ephemeral/default-uses-workspace", Fixture, NULL,
+               fixture_setup, test_non_ephemeral_prompt_uses_workspace,
+               fixture_teardown);
+
+    g_test_add("/subagent/report/code-block", Fixture, NULL,
+               fixture_setup, test_report_renders_as_code_block,
+               fixture_teardown);
+    g_test_add("/subagent/report/escapes-html", Fixture, NULL,
+               fixture_setup, test_report_escapes_html_in_output,
+               fixture_teardown);
+    g_test_add("/subagent/report/no-output", Fixture, NULL,
+               fixture_setup, test_report_no_output, fixture_teardown);
+    g_test_add("/subagent/report/truncation-keeps-tail", Fixture, NULL,
+               fixture_setup, test_report_truncation_keeps_the_tail,
+               fixture_teardown);
 
     return g_test_run();
 }
