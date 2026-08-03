@@ -144,6 +144,8 @@ Both run in =agent.workspace= and see its bootstrap. =subagent_prompt= takes =ep
 *** =subagent_prompt= vs =subagent_dispatch=
 =subagent_prompt= takes plain text and quotes it; =subagent_dispatch= takes a shell command and does not, because a shell command is what it is for. Prefer =subagent_prompt= for anything you would phrase in words --- a prompt containing an apostrophe breaks a naive =dispatch=, and one containing =$(...)= does considerably worse.
 
+The difference is not only quoting (Since 0.25.9). A prompt job runs through ai-glib and =ai.providers=: =model= takes an alias and resolves to that entry's model *and* backend, so it can run on =claude-code=, =claude-code-tmux= or =opencode=, and its token spend lands in =token_usage= and =/api/v1/costs=. A shell dispatch runs a command, so none of that applies to it. Before 0.25.9 a prompt job was a =claude -p= string and had none of it either: the alias went unresolved and the spend was invisible.
+
 Both are =destruct= and both need =subagent.dispatch=. Quoting a prompt makes it *text*; it does not make the spawned agent less capable, and that agent has tool access.
 
 *** Why =subagent_dispatch= is =destruct=

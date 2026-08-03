@@ -261,6 +261,38 @@ See [[file:podomation.org][Podomation Integration]] for configuration and DSL us
 
 The bridge is generic (not tied to any particular host) and uses mcp-glib's =McpMuxTransport= to tunnel MCP frames inside its envelope. See [[file:bridge.org][Bridge Subsystem]] for the wire protocol, component layout, and end-to-end examples.
 
+*** Subagent execution path (libreclaw 0.25.9+)
+Background jobs do not run in the daemon.  =LcSubagent= double-forks a detached =bash -c= wrapper and tracks the job entirely through files --- =<id>.json= (record), =.out= (captured output), =.done= (exit-code sentinel), =.usage.json= (token counts) --- so a job survives a daemon restart and is reconciled from disk on the next sweep.
+
+A *shell* job's command is the operator's string, run as-is.  A *prompt* job's command is =libreclaw subagent-run=, a subcommand of the same binary:
+
+#+begin_example
+LcSubagent.dispatch_prompt()
+      │  builds:  libreclaw subagent-run --prompt <text>
+      │             [--provider <alias>] [--usage-file <path>]
+      │             [--config <path>] [--ephemeral]
+      ▼
+spawn_detached_worker()  ──►  bash -c "( cd <workspace>; <cmd> ); ... > <id>.done"
+                                        │
+                                        ▼
+                              libreclaw subagent-run
+                                 lc_provider_resolve()   ai.providers → cli_type + model
+                                 lc_client_factory_new() → AiCliClient
+                                 ai_cli_client_chat_sync()
+                                        │
+                    reply → stdout (captured into <id>.out)
+                    usage → <id>.usage.json
+                                        │
+                                        ▼
+                    completion sweep → "job-completed" signal
+                          LcApp posts the report to the origin room
+                          LcApp records the usage in token_usage
+#+end_example
+
+The worker is a separate *process* deliberately: an in-process ai-glib client would run inside the daemon and die with it, giving up the restart-survival the file-sentinel design exists for.  It is located next to the running daemon (not found on =PATH=) so a daemon started from =build/debug= spawns its own worker rather than an installed one.
+
+=lc_provider_resolve()= (=src/config/lc-provider-resolve.c=) and =lc_client_factory_new()= (=src/session/lc-client-factory.c=) are shared with =LcApp= and =LcSession= --- that sharing is the point.  Before 0.25.9 both were inlined in the daemon, so prompt jobs bypassed =ai.providers= entirely: no alias resolution, no tmux or opencode backend, and no token accounting.
+
 ** Dependencies
 | Dependency    | Type    | Purpose                                                    |
 |---------------+---------+------------------------------------------------------------|

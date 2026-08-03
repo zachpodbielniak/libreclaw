@@ -616,61 +616,21 @@ lc_session_swap_cli_client(
     }
     g_clear_object(&self->ai_client);
 
-    if (cli_type != NULL && g_strcmp0(cli_type, "opencode") == 0)
-    {
-        AiOpenCodeClient *oc = ai_opencode_client_new();
-        ai_cli_client_set_model(AI_CLI_CLIENT(oc), model);
-        if (self->system_prompt != NULL)
-            ai_cli_client_set_system_prompt(AI_CLI_CLIENT(oc),
-                                            self->system_prompt);
-        ai_cli_client_set_session_persistence(AI_CLI_CLIENT(oc), TRUE);
-        ai_opencode_client_set_skip_permissions(oc, TRUE);
-        if (self->workspace != NULL)
-            ai_cli_client_set_working_directory(AI_CLI_CLIENT(oc),
-                                                self->workspace);
-        new_client = AI_CLI_CLIENT(oc);
-    }
-    else if (cli_type != NULL && g_strcmp0(cli_type, "claude-tmux") == 0)
-    {
-        /*
-         * claude-tmux drives the claude CLI inside an ephemeral
-         * tmux session in interactive TUI mode.  Same underlying
-         * binary as claude-code, but it does NOT consume the Agent
-         * SDK credit pool — usage counts against the normal
-         * subscription.  Use this for high-volume autonomous work
-         * once the 2026-06-15 Agent SDK billing change lands.
-         */
-        AiClaudeTmuxClient *tc = ai_claude_tmux_client_new();
-        ai_cli_client_set_model(AI_CLI_CLIENT(tc), model);
-        if (self->system_prompt != NULL)
-            ai_cli_client_set_system_prompt(AI_CLI_CLIENT(tc),
-                                            self->system_prompt);
-        ai_cli_client_set_session_persistence(AI_CLI_CLIENT(tc), TRUE);
-        ai_claude_tmux_client_set_skip_permissions(tc, TRUE);
-        if (self->workspace != NULL)
-            ai_cli_client_set_working_directory(AI_CLI_CLIENT(tc),
-                                                self->workspace);
-        new_client = AI_CLI_CLIENT(tc);
-    }
-    else
-    {
-        AiClaudeCodeClient *cc = ai_claude_code_client_new();
-        ai_cli_client_set_model(AI_CLI_CLIENT(cc), model);
-        if (self->system_prompt != NULL)
-            ai_cli_client_set_system_prompt(AI_CLI_CLIENT(cc),
-                                            self->system_prompt);
-        ai_cli_client_set_session_persistence(AI_CLI_CLIENT(cc), TRUE);
-        ai_claude_code_client_set_skip_permissions(cc, TRUE);
-        if (self->workspace != NULL)
-            ai_cli_client_set_working_directory(AI_CLI_CLIENT(cc),
-                                                self->workspace);
+    /*
+     * Construction is shared with the subagent worker
+     * (lc_client_factory_new) so a prompt job and a session configure
+     * their client identically.  Everything session-specific stays
+     * here: the compaction signal, session-id restore, MCP config.
+     */
+    new_client = lc_client_factory_new(cli_type, model,
+                                       self->system_prompt,
+                                       self->workspace,
+                                       TRUE);
 
-        /* Claude-code specific: compaction signal */
+    if (AI_IS_CLAUDE_CODE_CLIENT(new_client)) {
         self->compaction_handler_id = g_signal_connect(
-            cc, "context-compacted",
+            new_client, "context-compacted",
             G_CALLBACK(on_context_compacted), self);
-
-        new_client = AI_CLI_CLIENT(cc);
     }
 
     self->ai_client = new_client;

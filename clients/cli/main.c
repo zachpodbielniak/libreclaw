@@ -14,6 +14,7 @@
 #include "lc-usage.h"
 #include "lc-skill-cli.h"
 #include "lc-subagent-cli.h"
+#include "lc-subagent-run.h"
 
 #include <json-glib/json-glib.h>
 #include <libpq-fe.h>
@@ -309,6 +310,12 @@ main(
         return lc_migrate_run(argc - 1, argv + 1);
     if (argc >= 2 && g_str_equal(argv[1], "subagent"))
         return lc_subagent_cli_run(argc - 1, argv + 1);
+
+    /* Machine-invoked: the worker a prompt subagent job execs.  Kept
+     * out of the `subagent` verb group because it is not an operator
+     * command -- its stdout is a job's captured output. */
+    if (argc >= 2 && g_str_equal(argv[1], "subagent-run"))
+        return lc_subagent_run_run(argc - 1, argv + 1);
 
     if (argc >= 2 && g_str_equal(argv[1], "usage"))
         return lc_usage_run(argc - 1, argv + 1);

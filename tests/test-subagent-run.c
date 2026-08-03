@@ -1,0 +1,693 @@
+/*
+ * test-subagent-run.c - the `libreclaw subagent-run` prompt worker
+ *
+ * Copyright (C) 2026
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ *
+ * This file is part of libreclaw.
+ *
+ * Drives the real binary as a subprocess, because everything worth
+ * asserting here is about the process contract: what lands on stdout
+ * (the job's captured output), what lands on stderr, the exit code, and
+ * the usage sidecar.
+ *
+ * No test may reach a real model.  Every case points CLAUDE_CODE_PATH or
+ * OPENCODE_PATH at a stub script; two earlier rounds of this suite
+ * billed live calls or passed vacuously against /bin/sh, so the stub is
+ * purpose-built and the argv it received is asserted on.
+ */
+
+#include "libreclaw.h"
+
+#include <glib/gstdio.h>
+#include <stdlib.h>
+
+typedef struct {
+    gchar *dir;
+    gchar *config_path;
+    gchar *fake_cli;
+    gchar *argv_log;
+    gchar *usage_path;
+    gchar *workspace;
+} Fixture;
+
+/*
+ * The worker binary matching this build type, not whatever is on PATH:
+ * BUILD_OUTDIR is injected by rules.mk for exactly this.  Resolved to an
+ * absolute path because these tests run the child in a temp directory,
+ * where a relative "build/debug/libreclaw" does not exist.
+ */
+static const gchar *
+worker_binary(void)
+{
+    static gchar *path = NULL;
+
+    if (path == NULL) {
+        if (g_path_is_absolute(BUILD_OUTDIR)) {
+            path = g_build_filename(BUILD_OUTDIR, "libreclaw", NULL);
+        } else {
+            g_autofree gchar *cwd = g_get_current_dir();
+
+            path = g_build_filename(cwd, BUILD_OUTDIR, "libreclaw", NULL);
+        }
+    }
+    return path;
+}
+
+/*
+ * Stands in for the claude CLI.  Records its argv, drains stdin (the
+ * prompt is piped, and a stub that does not read it can wedge the
+ * writer), and emits the JSON shape ai-glib parses -- including a usage
+ * block, which is what the sidecar is built from.
+ */
+static void
+write_fake_cli(Fixture *f)
+{
+    static const gchar script[] =
+        "#!/bin/sh\n"
+        "printf '%s\\n' \"$@\" > \"$FAKE_ARGV_LOG\"\n"
+        "cat >/dev/null 2>&1\n"
+        "printf '%s' '{\"type\":\"result\",\"subtype\":\"success\","
+        "\"is_error\":false,\"result\":\"FAKE-REPLY\","
+        "\"session_id\":\"s1\",\"usage\":{\"input_tokens\":31,"
+        "\"output_tokens\":9}}'\n";
+
+    g_assert_true(g_file_set_contents(f->fake_cli, script, -1, NULL));
+    g_assert_cmpint(g_chmod(f->fake_cli, 0700), ==, 0);
+}
+
+static void
+write_config(Fixture *f, const gchar *ai_section)
+{
+    g_autofree gchar *yaml = NULL;
+
+    yaml = g_strdup_printf(
+        "agent:\n"
+        "  name: \"testbot\"\n"
+        "  workspace: \"%s\"\n"
+        "  identity_files:\n"
+        "    - SOUL.md\n"
+        "%s",
+        f->workspace, ai_section);
+
+    g_assert_true(g_file_set_contents(f->config_path, yaml, -1, NULL));
+}
+
+#define DEFAULT_AI \
+    "ai:\n" \
+    "  default: \"sonnet\"\n" \
+    "  providers:\n" \
+    "    - name: \"sonnet\"\n" \
+    "      provider: \"claude-code\"\n" \
+    "      model: \"claude-sonnet-5\"\n"
+
+static void
+fixture_setup(Fixture       *f,
+              gconstpointer  user_data)
+{
+    g_autofree gchar *tmpl = NULL;
+    g_autofree gchar *soul = NULL;
+
+    (void)user_data;
+
+    tmpl = g_build_filename(g_get_tmp_dir(),
+                            "lc-subagent-run-XXXXXX", NULL);
+    f->dir = g_mkdtemp(g_strdup(tmpl));
+    g_assert_nonnull(f->dir);
+
+    f->config_path = g_build_filename(f->dir, "config.yaml", NULL);
+    f->fake_cli    = g_build_filename(f->dir, "fake-cli", NULL);
+    f->argv_log    = g_build_filename(f->dir, "argv.log", NULL);
+    f->usage_path  = g_build_filename(f->dir, "usage.json", NULL);
+    f->workspace   = g_build_filename(f->dir, "ws", NULL);
+
+    g_assert_cmpint(g_mkdir_with_parents(f->workspace, 0700), ==, 0);
+    soul = g_build_filename(f->workspace, "SOUL.md", NULL);
+    g_assert_true(g_file_set_contents(soul, "IDENTITY-MARKER", -1, NULL));
+
+    write_fake_cli(f);
+    write_config(f, DEFAULT_AI);
+}
+
+static void
+fixture_teardown(Fixture       *f,
+                 gconstpointer  user_data)
+{
+    g_autofree gchar *cmd = NULL;
+    gint exit_status = 0;
+
+    (void)user_data;
+
+    cmd = g_strdup_printf("rm -rf -- '%s'", f->dir);
+    g_spawn_command_line_sync(cmd, NULL, NULL, &exit_status, NULL);
+
+    g_clear_pointer(&f->config_path, g_free);
+    g_clear_pointer(&f->fake_cli, g_free);
+    g_clear_pointer(&f->argv_log, g_free);
+    g_clear_pointer(&f->usage_path, g_free);
+    g_clear_pointer(&f->workspace, g_free);
+    g_clear_pointer(&f->dir, g_free);
+}
+
+/*
+ * Runs the worker with @extra_args appended.  Returns the exit status;
+ * stdout and stderr come back separately because keeping them apart is
+ * the worker's core contract -- stdout is the job's captured output and
+ * a stray diagnostic there corrupts it.
+ */
+static gint
+run_worker(Fixture      *f,
+           const gchar **extra_args,
+           gchar       **out_stdout,
+           gchar       **out_stderr)
+{
+    g_autoptr(GPtrArray) argv = g_ptr_array_new_with_free_func(g_free);
+    g_autoptr(GError) error = NULL;
+    g_auto(GStrv) envp = NULL;
+    gint status = -1;
+    gsize i;
+
+    g_ptr_array_add(argv, g_strdup(worker_binary()));
+    g_ptr_array_add(argv, g_strdup("subagent-run"));
+    for (i = 0; extra_args != NULL && extra_args[i] != NULL; i++)
+        g_ptr_array_add(argv, g_strdup(extra_args[i]));
+    g_ptr_array_add(argv, NULL);
+
+    envp = g_get_environ();
+    envp = g_environ_setenv(envp, "CLAUDE_CODE_PATH", f->fake_cli, TRUE);
+    envp = g_environ_setenv(envp, "OPENCODE_PATH", f->fake_cli, TRUE);
+    envp = g_environ_setenv(envp, "FAKE_ARGV_LOG", f->argv_log, TRUE);
+
+    /*
+     * Always capture both streams, even when the caller does not want
+     * them: letting the child's stdout through would interleave the
+     * model reply with this binary's own TAP output, which a harness
+     * reads as malformed.
+     */
+    {
+        g_autofree gchar *sink_out = NULL;
+        g_autofree gchar *sink_err = NULL;
+
+        g_spawn_sync(f->dir, (gchar **)argv->pdata, envp,
+                     G_SPAWN_DEFAULT, NULL, NULL,
+                     out_stdout != NULL ? out_stdout : &sink_out,
+                     out_stderr != NULL ? out_stderr : &sink_err,
+                     &status, &error);
+    }
+    g_assert_no_error(error);
+
+    return status;
+}
+
+static gchar *
+read_argv_log(Fixture *f)
+{
+    gchar *contents = NULL;
+
+    if (!g_file_get_contents(f->argv_log, &contents, NULL, NULL))
+        return NULL;
+    return contents;
+}
+
+/* ---- happy path ---- */
+
+static void
+test_reply_on_stdout_only(Fixture       *f,
+                          gconstpointer  user_data)
+{
+    g_autofree gchar *sout = NULL;
+    g_autofree gchar *serr = NULL;
+    const gchar *args[] = { "--prompt", "hello",
+                            "--config", NULL, NULL };
+
+    (void)user_data;
+    args[3] = f->config_path;
+
+    g_assert_cmpint(run_worker(f, args, &sout, &serr), ==, 0);
+
+    /* The model's answer, and nothing else, on stdout. */
+    g_assert_nonnull(strstr(sout, "FAKE-REPLY"));
+    g_assert_null(strstr(sout, "subagent-run:"));
+}
+
+static void
+test_resolves_alias_to_model(Fixture       *f,
+                             gconstpointer  user_data)
+{
+    g_autofree gchar *sout = NULL;
+    g_autofree gchar *log = NULL;
+    const gchar *args[] = { "--prompt", "hi", "--provider", "sonnet",
+                            "--config", NULL, NULL };
+
+    (void)user_data;
+    args[5] = f->config_path;
+
+    g_assert_cmpint(run_worker(f, args, &sout, NULL), ==, 0);
+
+    /*
+     * The reported bug: "sonnet" reached the CLI verbatim instead of
+     * being resolved through ai.providers.  It happened to work only
+     * because the claude CLI accepts that name too.
+     */
+    log = read_argv_log(f);
+    g_assert_nonnull(log);
+    g_assert_nonnull(strstr(log, "claude-sonnet-5"));
+}
+
+static void
+test_literal_model_passes_through(Fixture       *f,
+                                  gconstpointer  user_data)
+{
+    g_autofree gchar *log = NULL;
+    const gchar *args[] = { "--prompt", "hi",
+                            "--provider", "claude-opus-4-8[1m]",
+                            "--config", NULL, NULL };
+
+    (void)user_data;
+    args[5] = f->config_path;
+
+    g_assert_cmpint(run_worker(f, args, NULL, NULL), ==, 0);
+
+    log = read_argv_log(f);
+    g_assert_nonnull(strstr(log, "claude-opus-4-8[1m]"));
+}
+
+static void
+test_opencode_alias_uses_opencode(Fixture       *f,
+                                  gconstpointer  user_data)
+{
+    g_autofree gchar *log = NULL;
+    const gchar *args[] = { "--prompt", "hi", "--provider", "grok",
+                            "--config", NULL, NULL };
+
+    (void)user_data;
+    args[5] = f->config_path;
+
+    write_config(f,
+        "ai:\n"
+        "  default: \"sonnet\"\n"
+        "  providers:\n"
+        "    - name: \"sonnet\"\n"
+        "      provider: \"claude-code\"\n"
+        "      model: \"claude-sonnet-5\"\n"
+        "    - name: \"grok\"\n"
+        "      provider: \"opencode\"\n"
+        "      model: \"xai/grok-code-fast-1\"\n");
+
+    /* Exit status is not asserted: the stub speaks claude's JSON, not
+     * opencode's.  What matters is which backend was invoked and with
+     * what model -- a case the old `claude -p` path could not express. */
+    run_worker(f, args, NULL, NULL);
+
+    log = read_argv_log(f);
+    g_assert_nonnull(log);
+    g_assert_nonnull(strstr(log, "xai/grok-code-fast-1"));
+    g_assert_nonnull(strstr(log, "run"));   /* `opencode run`, not --print */
+}
+
+/* ---- usage sidecar ---- */
+
+static void
+test_writes_usage_sidecar(Fixture       *f,
+                          gconstpointer  user_data)
+{
+    g_autofree gchar *contents = NULL;
+    const gchar *args[] = { "--prompt", "hi", "--provider", "sonnet",
+                            "--usage-file", NULL,
+                            "--config", NULL, NULL };
+
+    (void)user_data;
+    args[5] = f->usage_path;
+    args[7] = f->config_path;
+
+    g_assert_cmpint(run_worker(f, args, NULL, NULL), ==, 0);
+
+    g_assert_true(g_file_get_contents(f->usage_path, &contents, NULL,
+                                      NULL));
+    g_assert_nonnull(strstr(contents, "\"input_tokens\":31"));
+    g_assert_nonnull(strstr(contents, "\"output_tokens\":9"));
+    /* The resolved model, not the alias -- that is what gets priced. */
+    g_assert_nonnull(strstr(contents, "claude-sonnet-5"));
+}
+
+static void
+test_no_usage_file_still_succeeds(Fixture       *f,
+                                  gconstpointer  user_data)
+{
+    g_autofree gchar *sout = NULL;
+    const gchar *args[] = { "--prompt", "hi",
+                            "--config", NULL, NULL };
+
+    (void)user_data;
+    args[3] = f->config_path;
+
+    /* Accounting is best-effort; the job's work is not. */
+    g_assert_cmpint(run_worker(f, args, &sout, NULL), ==, 0);
+    g_assert_nonnull(strstr(sout, "FAKE-REPLY"));
+}
+
+static void
+test_unwritable_usage_path_still_succeeds(Fixture       *f,
+                                          gconstpointer  user_data)
+{
+    g_autofree gchar *sout = NULL;
+    g_autofree gchar *serr = NULL;
+    const gchar *args[] = { "--prompt", "hi",
+                            "--usage-file",
+                            "/nonexistent-dir-xyz/usage.json",
+                            "--config", NULL, NULL };
+
+    (void)user_data;
+    args[5] = f->config_path;
+
+    /* A job that did real work must not be reported as failed because
+     * its accounting could not be written. */
+    g_assert_cmpint(run_worker(f, args, &sout, &serr), ==, 0);
+    g_assert_nonnull(strstr(sout, "FAKE-REPLY"));
+    /* But it says so, on stderr, where it cannot corrupt the output. */
+    g_assert_nonnull(strstr(serr, "usage"));
+}
+
+/* ---- identity and workspace ---- */
+
+static void
+test_non_ephemeral_gets_identity(Fixture       *f,
+                                 gconstpointer  user_data)
+{
+    g_autofree gchar *log = NULL;
+    const gchar *args[] = { "--prompt", "hi",
+                            "--config", NULL, NULL };
+
+    (void)user_data;
+    args[3] = f->config_path;
+
+    g_assert_cmpint(run_worker(f, args, NULL, NULL), ==, 0);
+
+    /* The agent's system prompt reaches the CLI, so a subagent sees the
+     * same identity the main agent does. */
+    log = read_argv_log(f);
+    g_assert_nonnull(strstr(log, "IDENTITY-MARKER"));
+}
+
+static void
+test_ephemeral_gets_no_identity(Fixture       *f,
+                                gconstpointer  user_data)
+{
+    g_autofree gchar *log = NULL;
+    const gchar *args[] = { "--prompt", "hi", "--ephemeral",
+                            "--config", NULL, NULL };
+
+    (void)user_data;
+    args[4] = f->config_path;
+
+    g_assert_cmpint(run_worker(f, args, NULL, NULL), ==, 0);
+
+    /* No identity and no workspace: that is the entire meaning of
+     * --ephemeral, and the reason the flag exists. */
+    log = read_argv_log(f);
+    g_assert_nonnull(log);
+    g_assert_null(strstr(log, "IDENTITY-MARKER"));
+}
+
+static void
+test_session_persistence_is_off(Fixture       *f,
+                                gconstpointer  user_data)
+{
+    g_autofree gchar *log = NULL;
+    const gchar *args[] = { "--prompt", "hi",
+                            "--config", NULL, NULL };
+
+    (void)user_data;
+    args[3] = f->config_path;
+
+    g_assert_cmpint(run_worker(f, args, NULL, NULL), ==, 0);
+
+    /* A one-shot job must not resume somebody else's conversation. */
+    log = read_argv_log(f);
+    g_assert_nonnull(strstr(log, "--no-session-persistence"));
+    g_assert_null(strstr(log, "--resume"));
+}
+
+static void
+test_skip_permissions_is_set(Fixture       *f,
+                             gconstpointer  user_data)
+{
+    g_autofree gchar *log = NULL;
+    const gchar *args[] = { "--prompt", "hi",
+                            "--config", NULL, NULL };
+
+    (void)user_data;
+    args[3] = f->config_path;
+
+    g_assert_cmpint(run_worker(f, args, NULL, NULL), ==, 0);
+
+    /* A detached job has nobody to answer a permission prompt, and
+     * being able to edit files is the point. */
+    log = read_argv_log(f);
+    g_assert_nonnull(strstr(log, "--dangerously-skip-permissions"));
+}
+
+/* ---- failure paths, each distinguishable ---- */
+
+static void
+test_missing_prompt_fails(Fixture       *f,
+                          gconstpointer  user_data)
+{
+    g_autofree gchar *sout = NULL;
+    g_autofree gchar *serr = NULL;
+    const gchar *args[] = { "--config", NULL, NULL };
+
+    (void)user_data;
+    args[1] = f->config_path;
+
+    g_assert_cmpint(run_worker(f, args, &sout, &serr), !=, 0);
+    g_assert_nonnull(strstr(serr, "--prompt"));
+    g_assert_cmpstr(sout, ==, "");
+}
+
+static void
+test_empty_prompt_fails(Fixture       *f,
+                        gconstpointer  user_data)
+{
+    g_autofree gchar *serr = NULL;
+    const gchar *args[] = { "--prompt", "", "--config", NULL, NULL };
+
+    (void)user_data;
+    args[3] = f->config_path;
+
+    /* An empty prompt is a caller bug, not a request to ask the model
+     * nothing and bill for it. */
+    g_assert_cmpint(run_worker(f, args, NULL, &serr), !=, 0);
+    g_assert_nonnull(strstr(serr, "--prompt"));
+}
+
+static void
+test_unreadable_config_fails(Fixture       *f,
+                             gconstpointer  user_data)
+{
+    g_autofree gchar *sout = NULL;
+    g_autofree gchar *serr = NULL;
+    const gchar *args[] = { "--prompt", "hi",
+                            "--config", "/nonexistent/config.yaml",
+                            NULL };
+
+    (void)user_data;
+
+    g_assert_cmpint(run_worker(f, args, &sout, &serr), !=, 0);
+    /* Names the file, so the operator knows which one. */
+    g_assert_nonnull(strstr(serr, "/nonexistent/config.yaml"));
+    g_assert_cmpstr(sout, ==, "");
+}
+
+static void
+test_no_provider_to_run_fails(Fixture       *f,
+                              gconstpointer  user_data)
+{
+    g_autofree gchar *serr = NULL;
+    const gchar *args[] = { "--prompt", "hi",
+                            "--config", NULL, NULL };
+
+    (void)user_data;
+    args[3] = f->config_path;
+
+    /* ai.default names an alias that does not exist and none was
+     * requested: distinct from a bad config path, and it must say so
+     * rather than guessing a provider. */
+    write_config(f, "ai:\n  default: \"missing\"\n");
+
+    g_assert_cmpint(run_worker(f, args, NULL, &serr), !=, 0);
+    g_assert_nonnull(strstr(serr, "ai.providers"));
+}
+
+static void
+test_model_failure_exits_nonzero(Fixture       *f,
+                                 gconstpointer  user_data)
+{
+    g_autofree gchar *sout = NULL;
+    g_autofree gchar *serr = NULL;
+    static const gchar script[] =
+        "#!/bin/sh\n"
+        "cat >/dev/null 2>&1\n"
+        "echo 'model exploded' >&2\n"
+        "exit 3\n";
+    const gchar *args[] = { "--prompt", "hi",
+                            "--config", NULL, NULL };
+
+    (void)user_data;
+    args[3] = f->config_path;
+
+    g_assert_true(g_file_set_contents(f->fake_cli, script, -1, NULL));
+    g_assert_cmpint(g_chmod(f->fake_cli, 0700), ==, 0);
+
+    /* The wrapper turns this into the job's exit code, which is how a
+     * failed job is distinguished from one that produced no output. */
+    g_assert_cmpint(run_worker(f, args, &sout, &serr), !=, 0);
+    g_assert_cmpstr(sout, ==, "");
+    g_assert_nonnull(strstr(serr, "subagent-run:"));
+}
+
+static void
+test_unknown_flag_fails(Fixture       *f,
+                        gconstpointer  user_data)
+{
+    g_autofree gchar *sout = NULL;
+    g_autofree gchar *serr = NULL;
+    const gchar *args[] = { "--prompt", "hi", "--nonsense",
+                            "--config", NULL, NULL };
+
+    (void)user_data;
+    args[4] = f->config_path;
+
+    /* Silently ignoring an unrecognised flag would let a future caller
+     * think it had asked for something it had not. */
+    g_assert_cmpint(run_worker(f, args, &sout, &serr), !=, 0);
+    g_assert_cmpstr(sout, ==, "");
+}
+
+/* ---- quoting, end to end ---- */
+
+static void
+test_hostile_prompt_survives_the_shell(Fixture       *f,
+                                       gconstpointer  user_data)
+{
+    g_autoptr(LcSubagent) agent = NULL;
+    g_autoptr(GError) err = NULL;
+    g_autofree gchar *state_dir = NULL;
+    g_autofree gchar *job_id = NULL;
+    g_autofree gchar *out = NULL;
+    g_autofree gchar *echo_worker = NULL;
+    static const gchar hostile[] =
+        "what's $(id) `whoami` \"broken\"; rm -rf /tmp/x && echo #";
+    static const gchar script[] =
+        "#!/bin/sh\n"
+        "while [ $# -gt 0 ]; do\n"
+        "  if [ \"$1\" = \"--prompt\" ]; then printf '%s' \"$2\"; fi\n"
+        "  shift\n"
+        "done\n";
+
+    (void)user_data;
+
+    /*
+     * The whole command, through the real fork/exec wrapper: build it,
+     * run it under /bin/sh, and read the prompt back out the far side.
+     * Asserting on the command string alone would not catch a wrapper
+     * that re-splits it.
+     */
+    state_dir = g_build_filename(f->dir, "state", NULL);
+    echo_worker = g_build_filename(f->dir, "echo-worker", NULL);
+    g_assert_true(g_file_set_contents(echo_worker, script, -1, NULL));
+    g_assert_cmpint(g_chmod(echo_worker, 0700), ==, 0);
+    g_setenv("LIBRECLAW_SUBAGENT_WORKER", echo_worker, TRUE);
+
+    agent = lc_subagent_new(TRUE, state_dir, 0);
+    job_id = lc_subagent_dispatch_prompt(agent, hostile, NULL, NULL,
+                                         NULL, NULL, NULL, NULL, TRUE,
+                                         &err);
+    g_assert_no_error(err);
+
+    {
+        gint waited = 0;
+
+        while (waited < 5000) {
+            LcSubagentStatus st = LC_SUBAGENT_STATUS_RUNNING;
+
+            if (lc_subagent_status(agent, job_id, &st, NULL) &&
+                st != LC_SUBAGENT_STATUS_RUNNING)
+                break;
+            g_usleep(50 * 1000);
+            waited += 50;
+        }
+    }
+
+    out = lc_subagent_result(agent, job_id, &err);
+    g_assert_no_error(err);
+    /* Byte for byte. Anything less means the shell got a vote. */
+    g_assert_cmpstr(g_strstrip(out), ==, hostile);
+
+    g_unsetenv("LIBRECLAW_SUBAGENT_WORKER");
+}
+
+int
+main(int argc, char *argv[])
+{
+    g_test_init(&argc, &argv, NULL);
+
+    g_test_add("/lc/subagent-run/reply-on-stdout", Fixture, NULL,
+               fixture_setup, test_reply_on_stdout_only,
+               fixture_teardown);
+    g_test_add("/lc/subagent-run/resolves-alias", Fixture, NULL,
+               fixture_setup, test_resolves_alias_to_model,
+               fixture_teardown);
+    g_test_add("/lc/subagent-run/literal-model", Fixture, NULL,
+               fixture_setup, test_literal_model_passes_through,
+               fixture_teardown);
+    g_test_add("/lc/subagent-run/opencode-alias", Fixture, NULL,
+               fixture_setup, test_opencode_alias_uses_opencode,
+               fixture_teardown);
+
+    g_test_add("/lc/subagent-run/usage/written", Fixture, NULL,
+               fixture_setup, test_writes_usage_sidecar,
+               fixture_teardown);
+    g_test_add("/lc/subagent-run/usage/absent-ok", Fixture, NULL,
+               fixture_setup, test_no_usage_file_still_succeeds,
+               fixture_teardown);
+    g_test_add("/lc/subagent-run/usage/unwritable-ok", Fixture, NULL,
+               fixture_setup, test_unwritable_usage_path_still_succeeds,
+               fixture_teardown);
+
+    g_test_add("/lc/subagent-run/identity/present", Fixture, NULL,
+               fixture_setup, test_non_ephemeral_gets_identity,
+               fixture_teardown);
+    g_test_add("/lc/subagent-run/identity/ephemeral-none", Fixture, NULL,
+               fixture_setup, test_ephemeral_gets_no_identity,
+               fixture_teardown);
+    g_test_add("/lc/subagent-run/no-session-persistence", Fixture, NULL,
+               fixture_setup, test_session_persistence_is_off,
+               fixture_teardown);
+    g_test_add("/lc/subagent-run/skip-permissions", Fixture, NULL,
+               fixture_setup, test_skip_permissions_is_set,
+               fixture_teardown);
+
+    g_test_add("/lc/subagent-run/fail/missing-prompt", Fixture, NULL,
+               fixture_setup, test_missing_prompt_fails,
+               fixture_teardown);
+    g_test_add("/lc/subagent-run/fail/empty-prompt", Fixture, NULL,
+               fixture_setup, test_empty_prompt_fails, fixture_teardown);
+    g_test_add("/lc/subagent-run/fail/unreadable-config", Fixture, NULL,
+               fixture_setup, test_unreadable_config_fails,
+               fixture_teardown);
+    g_test_add("/lc/subagent-run/fail/no-provider", Fixture, NULL,
+               fixture_setup, test_no_provider_to_run_fails,
+               fixture_teardown);
+    g_test_add("/lc/subagent-run/fail/model-error", Fixture, NULL,
+               fixture_setup, test_model_failure_exits_nonzero,
+               fixture_teardown);
+    g_test_add("/lc/subagent-run/fail/unknown-flag", Fixture, NULL,
+               fixture_setup, test_unknown_flag_fails, fixture_teardown);
+
+    g_test_add("/lc/subagent-run/quoting/hostile-prompt", Fixture, NULL,
+               fixture_setup, test_hostile_prompt_survives_the_shell,
+               fixture_teardown);
+
+    return g_test_run();
+}

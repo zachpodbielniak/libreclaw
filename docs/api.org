@@ -775,8 +775,19 @@ A =prompt= is shell-quoted server-side, so apostrophes, backticks and
 which is what makes pipes and redirects work.
 
 Both require =subagent.dispatch=. A prompt job is not a lower-privilege
-alternative --- the spawned agent has tool access. Its tokens are not
-recorded in =token_usage= and are invisible to the budget and guardian.
+alternative --- the spawned agent has tool access.
+
+=model= (Since 0.25.9) takes an =ai.providers= alias or a literal model
+id, and resolves to that entry's model *and* backend --- so an alias
+naming a =claude-code-tmux= or =opencode= provider runs there.  Until
+0.25.9 it was passed to =claude --model= verbatim on this path, so an
+alias only worked if the claude CLI happened to accept the same name.
+
+Its tokens *are* recorded (Since 0.25.9): a prompt job appears in
+=token_usage= and =/api/v1/costs= and is seen by the budget and the
+guardian, attributed to the channel and room it was dispatched from.
+Before 0.25.9 the spend was invisible, because a detached worker
+reported nothing back.
 
 Optional =ephemeral: true= on a =prompt= runs the job in a throwaway temp
 directory instead of =agent.workspace=, so it gets none of the workspace

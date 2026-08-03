@@ -69,12 +69,14 @@ PUBLIC_HEADERS = \
 	$(SRCDIR)/bridge/lc-bridge-client.h \
 	$(SRCDIR)/session/lc-session.h \
 	$(SRCDIR)/session/lc-session-key.h \
+	$(SRCDIR)/session/lc-client-factory.h \
 	$(SRCDIR)/session/lc-session-manager.h \
 	$(SRCDIR)/session/lc-session-mcp.h \
 	$(SRCDIR)/session/lc-message-tracker.h \
 	$(SRCDIR)/config/lc-config.h \
 	$(SRCDIR)/config/lc-room-config.h \
 	$(SRCDIR)/config/lc-provider-config.h \
+	$(SRCDIR)/config/lc-provider-resolve.h \
 	$(SRCDIR)/config/lc-audio-config.h \
 	$(SRCDIR)/config/lc-attachments-config.h \
 	$(SRCDIR)/cron/lc-cron-scheduler.h \
@@ -133,6 +135,7 @@ LIB_SOURCES = \
 	$(SRCDIR)/channel/lc-webhook-endpoint.c \
 	$(SRCDIR)/channel/lc-webhook-channel.c \
 	$(SRCDIR)/session/lc-session.c \
+	$(SRCDIR)/session/lc-client-factory.c \
 	$(SRCDIR)/session/lc-session-key.c \
 	$(SRCDIR)/session/lc-session-manager.c \
 	$(SRCDIR)/session/lc-session-mcp.c \
@@ -140,6 +143,7 @@ LIB_SOURCES = \
 	$(SRCDIR)/config/lc-config.c \
 	$(SRCDIR)/config/lc-room-config.c \
 	$(SRCDIR)/config/lc-provider-config.c \
+	$(SRCDIR)/config/lc-provider-resolve.c \
 	$(SRCDIR)/config/lc-audio-config.c \
 	$(SRCDIR)/config/lc-attachments-config.c \
 	$(SRCDIR)/cron/lc-cron-scheduler.c \
@@ -443,7 +447,7 @@ $(LIB_STATIC): $(LIB_OBJECTS) $(MCP_GLIB_STATIC) | $(OUTDIR)
 .PHONY: binary
 binary: $(BIN_TARGET)
 
-CLI_SOURCES = clients/cli/main.c clients/cli/lc-hatch.c clients/cli/lc-audit.c clients/cli/lc-migrate.c clients/cli/lc-subagent-cli.c clients/cli/lc-usage.c clients/cli/lc-skill-cli.c
+CLI_SOURCES = clients/cli/main.c clients/cli/lc-hatch.c clients/cli/lc-audit.c clients/cli/lc-migrate.c clients/cli/lc-subagent-cli.c clients/cli/lc-subagent-run.c clients/cli/lc-usage.c clients/cli/lc-skill-cli.c
 
 # Embed data/default-config.yaml into a generated C header at build time.
 # The awk script escapes backslashes and double-quotes, then wraps each line

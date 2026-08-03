@@ -1233,13 +1233,18 @@ arg_after(const gchar *command, const gchar *flag)
 static void
 assert_prompt_survives(const gchar *prompt)
 {
-    g_autofree gchar *cmd = lc_subagent_build_prompt_command(prompt, NULL);
+    g_autofree gchar *cmd =
+        lc_subagent_build_prompt_command(prompt, NULL, NULL, NULL, FALSE);
     g_autofree gchar *got = NULL;
 
     g_assert_nonnull(cmd);
-    got = arg_after(cmd, "-p");
+    got = arg_after(cmd, "--prompt");
     /* One argv element, byte-for-byte. If the quoting leaked, the shell
-     * would have split it, expanded it, or eaten characters. */
+     * would have split it, expanded it, or eaten characters.
+     *
+     * This is the property that survived the 0.25.9 move from
+     * `claude -p` to `libreclaw subagent-run`: rewriting the command
+     * string is exactly how quoting gets silently lost. */
     g_assert_cmpstr(got, ==, prompt);
 }
 
@@ -1247,32 +1252,107 @@ static void
 test_prompt_command_basic(void)
 {
     g_autofree gchar *cmd =
-        lc_subagent_build_prompt_command("summarise the logs", NULL);
+        lc_subagent_build_prompt_command("summarise the logs", NULL,
+                                         NULL, NULL, FALSE);
     g_autofree gchar *got = NULL;
 
     g_assert_nonnull(cmd);
-    /* Whatever subagent_prompt_exe() resolved to; the shape is what
-     * matters, not the path. */
-    g_assert_nonnull(strstr(cmd, " -p "));
-    got = arg_after(cmd, "-p");
+
+    /* Goes through our own worker, not the claude CLI: that is what
+     * gives a prompt job ai.providers, tmux/opencode and accounting. */
+    g_assert_nonnull(strstr(cmd, " subagent-run "));
+    g_assert_null(strstr(cmd, " -p "));
+
+    got = arg_after(cmd, "--prompt");
     g_assert_cmpstr(got, ==, "summarise the logs");
 
-    /* No --model when none was asked for, rather than an empty one. */
-    g_assert_null(strstr(cmd, "--model"));
+    /* Absent options are omitted, not passed empty. */
+    g_assert_null(strstr(cmd, "--provider"));
+    g_assert_null(strstr(cmd, "--usage-file"));
+    g_assert_null(strstr(cmd, "--config"));
+    g_assert_null(strstr(cmd, "--ephemeral"));
 }
 
 static void
 test_prompt_command_with_model(void)
 {
     g_autofree gchar *cmd =
-        lc_subagent_build_prompt_command("hello", "claude-opus-5");
+        lc_subagent_build_prompt_command("hello", "claude-opus-5",
+                                         NULL, NULL, FALSE);
     g_autofree gchar *m = NULL;
     g_autofree gchar *p = NULL;
 
-    m = arg_after(cmd, "--model");
-    p = arg_after(cmd, "-p");
+    m = arg_after(cmd, "--provider");
+    p = arg_after(cmd, "--prompt");
     g_assert_cmpstr(m, ==, "claude-opus-5");
     g_assert_cmpstr(p, ==, "hello");
+}
+
+static void
+test_prompt_command_passes_alias_unresolved(void)
+{
+    g_autofree gchar *cmd = NULL;
+    g_autofree gchar *m = NULL;
+
+    /*
+     * The alias reaches the worker verbatim.  Resolving it here is what
+     * made chat and REST disagree: !subagent pre-resolved through
+     * ai.providers and POST /api/v1/subagent did not, so "sonnet" meant
+     * two different things depending on how it arrived.
+     */
+    cmd = lc_subagent_build_prompt_command("hi", "sonnet", NULL, NULL,
+                                           FALSE);
+    m = arg_after(cmd, "--provider");
+    g_assert_cmpstr(m, ==, "sonnet");
+}
+
+static void
+test_prompt_command_usage_and_config(void)
+{
+    g_autofree gchar *cmd = NULL;
+    g_autofree gchar *u = NULL;
+    g_autofree gchar *c = NULL;
+
+    cmd = lc_subagent_build_prompt_command(
+        "hi", NULL, "/var/state/jobs/abc.usage.json",
+        "/home/someone/.libreclaw/config.yaml", FALSE);
+
+    u = arg_after(cmd, "--usage-file");
+    c = arg_after(cmd, "--config");
+    g_assert_cmpstr(u, ==, "/var/state/jobs/abc.usage.json");
+    g_assert_cmpstr(c, ==, "/home/someone/.libreclaw/config.yaml");
+}
+
+static void
+test_prompt_command_paths_are_quoted(void)
+{
+    g_autofree gchar *cmd = NULL;
+    g_autofree gchar *u = NULL;
+    g_autofree gchar *c = NULL;
+
+    /* A state_dir or config path with a space or a quote in it must not
+     * be able to escape the wrapper. */
+    cmd = lc_subagent_build_prompt_command(
+        "hi", NULL, "/tmp/my jobs/a'b.usage.json",
+        "/tmp/conf dir/config.yaml", FALSE);
+
+    u = arg_after(cmd, "--usage-file");
+    c = arg_after(cmd, "--config");
+    g_assert_cmpstr(u, ==, "/tmp/my jobs/a'b.usage.json");
+    g_assert_cmpstr(c, ==, "/tmp/conf dir/config.yaml");
+}
+
+static void
+test_prompt_command_ephemeral_flag(void)
+{
+    g_autofree gchar *plain = NULL;
+    g_autofree gchar *eph = NULL;
+
+    plain = lc_subagent_build_prompt_command("hi", NULL, NULL, NULL, FALSE);
+    eph   = lc_subagent_build_prompt_command("hi", NULL, NULL, NULL, TRUE);
+
+    g_assert_null(strstr(plain, "--ephemeral"));
+    g_assert_nonnull(strstr(eph, "--ephemeral"));
 }
 
 static void
@@ -1322,9 +1402,10 @@ test_prompt_model_is_quoted_too(void)
 
     /* The model can reach here from a chat message, so "it's usually a
      * tame identifier" is not a property to rely on. */
-    cmd = lc_subagent_build_prompt_command("hi", "opus; rm -rf /tmp/x");
+    cmd = lc_subagent_build_prompt_command("hi", "opus; rm -rf /tmp/x",
+                                           NULL, NULL, FALSE);
     g_assert_nonnull(cmd);
-    m = arg_after(cmd, "--model");
+    m = arg_after(cmd, "--provider");
     g_assert_cmpstr(m, ==, "opus; rm -rf /tmp/x");
 }
 
@@ -1339,12 +1420,14 @@ test_prompt_command_parses_as_one_command(void)
     /* A prompt full of separators must not turn one command into
      * several. Parsing it yields a single argv with no stray words. */
     cmd = lc_subagent_build_prompt_command(
-        "; echo pwned > /tmp/pwned; #", "opus");
+        "; echo pwned > /tmp/pwned; #", "opus", NULL, NULL, FALSE);
     g_assert_true(g_shell_parse_argv(cmd, &argc, &argv, &error));
     g_assert_no_error(error);
 
-    /* claude -p <prompt> --model opus --dangerously-skip-permissions */
+    /* <exe> subagent-run --prompt <prompt> --provider opus */
     g_assert_cmpint(argc, ==, 6);
+    g_assert_cmpstr(argv[1], ==, "subagent-run");
+    g_assert_cmpstr(argv[3], ==, "; echo pwned > /tmp/pwned; #");
     g_assert_null(strstr(cmd, "> /tmp/pwned\""));
 }
 
@@ -1353,7 +1436,8 @@ test_prompt_command_rejects_empty(void)
 {
     /* NULL and "" are programmer errors, not silently-empty prompts. */
     if (g_test_subprocess()) {
-        (void)lc_subagent_build_prompt_command("", NULL);
+        (void)lc_subagent_build_prompt_command("", NULL, NULL, NULL,
+                                               FALSE);
         return;
     }
     g_test_trap_subprocess(NULL, 0, 0);
@@ -1421,11 +1505,11 @@ test_dispatch_prompt_records_origin(Fixture       *f,
     agent = lc_subagent_new(TRUE, f->state_dir, 0);
 
     /*
-     * Point the CLI at /bin/true. Without this the job really runs
-     * `claude -p ...` and bills a model call on every test run -- which
-     * is exactly what happened the first time this test was written.
+     * Point the worker at /bin/true. Without this the job really runs a
+     * model call and bills it on every test run -- which is exactly what
+     * happened the first time this test was written.
      */
-    g_setenv("CLAUDE_CODE_PATH", "/bin/true", TRUE);
+    g_setenv("LIBRECLAW_SUBAGENT_WORKER", "/bin/true", TRUE);
 
     job_id = lc_subagent_dispatch_prompt(agent,
                                          "summarise the deploy",
@@ -1474,7 +1558,7 @@ test_dispatch_prompt_without_origin(Fixture       *f,
 
     agent = lc_subagent_new(TRUE, f->state_dir, 0);
 
-    g_setenv("CLAUDE_CODE_PATH", "/bin/true", TRUE);
+    g_setenv("LIBRECLAW_SUBAGENT_WORKER", "/bin/true", TRUE);
 
     /* Origin is optional -- a REST caller may not have a room. The job
      * still runs; its result is read back with `!subagent result`. */
@@ -1490,29 +1574,45 @@ test_dispatch_prompt_without_origin(Fixture       *f,
 }
 
 /*
- * A stand-in for the claude CLI: ignores every argument and reports the
- * directory it was started in, plus whether the workspace marker is
- * visible from there. That is all these tests need, and it never bills
- * a model call.
+ * A stand-in for `libreclaw subagent-run`: reports the directory it was
+ * started in, plus whether the workspace marker is visible from there,
+ * and writes a usage sidecar when asked for one.  That is all these
+ * tests need, and it never bills a model call.
  *
- * Using /bin/sh directly does NOT work: build_prompt_command() emits
- * `-p <prompt>`, so sh sees `-p` and errors -- which an earlier version
- * of these tests mistook for real output and passed vacuously.
+ * Using /bin/sh directly does NOT work: the command carries flags sh
+ * would try to interpret -- which an earlier version of these tests
+ * mistook for real output and passed vacuously.  Neither does relying on
+ * CLAUDE_CODE_PATH any more: since 0.25.9 the job spawns our worker,
+ * which reaches the CLI only after loading config and a provider.
+ * Substituting the worker keeps these tests about the *wrapper*
+ * (cwd, sentinels, tempdir cleanup), which is what they assert on.
  */
 static gchar *
-write_fake_claude(Fixture *f)
+write_fake_worker(Fixture *f)
 {
     g_autofree gchar *path = g_build_filename(f->state_dir,
-                                              "fake-claude", NULL);
+                                              "fake-worker", NULL);
     static const gchar script[] =
         "#!/bin/sh\n"
+        "usage=\"\"\n"
+        "while [ $# -gt 0 ]; do\n"
+        "  case \"$1\" in\n"
+        "    --usage-file) usage=\"$2\"; shift 2 ;;\n"
+        "    *) shift ;;\n"
+        "  esac\n"
+        "done\n"
         "pwd\n"
-        "if [ -f SOUL.md ]; then cat SOUL.md; fi\n";
+        "if [ -f SOUL.md ]; then cat SOUL.md; fi\n"
+        "if [ -n \"$usage\" ]; then\n"
+        "  printf '%s' "
+        "'{\"model\":\"fake-model\",\"input_tokens\":11,"
+        "\"output_tokens\":7}' > \"$usage\"\n"
+        "fi\n";
 
     g_assert_true(g_file_set_contents(path, script, -1, NULL));
     g_assert_cmpint(g_chmod(path, 0700), ==, 0);
 
-    g_setenv("CLAUDE_CODE_PATH", path, TRUE);
+    g_setenv("LIBRECLAW_SUBAGENT_WORKER", path, TRUE);
     return g_steal_pointer(&path);
 }
 
@@ -1694,7 +1794,7 @@ test_ephemeral_ignores_workspace(Fixture       *f,
 
     (void)user_data;
 
-    fake = write_fake_claude(f);
+    fake = write_fake_worker(f);
 
     ws = g_build_filename(f->state_dir, "ws-ephemeral", NULL);
     g_assert_cmpint(g_mkdir_with_parents(ws, 0700), ==, 0);
@@ -1734,7 +1834,7 @@ test_ephemeral_cleans_up_its_tempdir(Fixture       *f,
 
     (void)user_data;
 
-    fake = write_fake_claude(f);
+    fake = write_fake_worker(f);
     agent = lc_subagent_new(TRUE, f->state_dir, 0);
 
     job_id = lc_subagent_dispatch_prompt(agent, "do a thing", NULL, NULL,
@@ -1770,7 +1870,7 @@ test_non_ephemeral_prompt_uses_workspace(Fixture       *f,
 
     (void)user_data;
 
-    fake = write_fake_claude(f);
+    fake = write_fake_worker(f);
 
     ws = g_build_filename(f->state_dir, "ws-normal", NULL);
     g_assert_cmpint(g_mkdir_with_parents(ws, 0700), ==, 0);
@@ -1794,6 +1894,394 @@ test_non_ephemeral_prompt_uses_workspace(Fixture       *f,
     g_assert_no_error(err);
     g_assert_nonnull(strstr(out, "ws-normal"));
     g_assert_nonnull(strstr(out, "WORKSPACE-MARKER"));
+}
+
+/* ---- usage accounting (Since 0.25.9) ---- */
+
+/*
+ * Prompt jobs used to spend tokens nobody counted: a detached worker
+ * reported nothing, so the job never reached token_usage, /api/v1/costs,
+ * the budget or the guardian. The worker now leaves a sidecar and the
+ * completion sweep reads it.
+ */
+static void
+test_usage_sidecar_round_trip(Fixture       *f,
+                              gconstpointer  user_data)
+{
+    g_autoptr(LcSubagent) agent = NULL;
+    g_autoptr(GError) err = NULL;
+    g_autofree gchar *job_id = NULL;
+    g_autofree gchar *fake = NULL;
+    g_autofree gchar *model = NULL;
+    gint64 in_tok = 0, out_tok = 0;
+
+    (void)user_data;
+
+    fake  = write_fake_worker(f);
+    agent = lc_subagent_new(TRUE, f->state_dir, 0);
+
+    job_id = lc_subagent_dispatch_prompt(agent, "count something", NULL,
+                                         NULL, NULL, NULL, NULL, NULL,
+                                         TRUE, &err);
+    g_assert_no_error(err);
+    g_assert_cmpint(wait_terminal(agent, job_id, 5000), ==,
+                    LC_SUBAGENT_STATUS_DONE);
+
+    g_assert_true(lc_subagent_read_job_usage(agent, job_id, &model,
+                                             &in_tok, &out_tok));
+    g_assert_cmpstr(model, ==, "fake-model");
+    g_assert_cmpint(in_tok, ==, 11);
+    g_assert_cmpint(out_tok, ==, 7);
+}
+
+static void
+test_usage_absent_for_shell_dispatch(Fixture       *f,
+                                     gconstpointer  user_data)
+{
+    g_autoptr(LcSubagent) agent = NULL;
+    g_autoptr(GError) err = NULL;
+    g_autofree gchar *job_id = NULL;
+    g_autofree gchar *model = NULL;
+    gint64 in_tok = -1, out_tok = -1;
+
+    (void)user_data;
+
+    agent = lc_subagent_new(TRUE, f->state_dir, 0);
+
+    /* A shell dispatch runs a command, not a model. No sidecar, and
+     * that is not a failure -- it must simply bill nothing. */
+    job_id = lc_subagent_dispatch(agent, "true", &err);
+    g_assert_no_error(err);
+    g_assert_cmpint(wait_terminal(agent, job_id, 5000), ==,
+                    LC_SUBAGENT_STATUS_DONE);
+
+    g_assert_false(lc_subagent_read_job_usage(agent, job_id, &model,
+                                              &in_tok, &out_tok));
+    g_assert_null(model);
+    g_assert_cmpint(in_tok, ==, 0);
+    g_assert_cmpint(out_tok, ==, 0);
+}
+
+/*
+ * Every way a sidecar can be unusable. None may look like job failure:
+ * the job did the work, only the accounting is missing.
+ */
+static void
+test_usage_malformed_is_not_failure(Fixture       *f,
+                                    gconstpointer  user_data)
+{
+    g_autoptr(LcSubagent) agent = NULL;
+    g_autoptr(GError) err = NULL;
+    g_autofree gchar *job_id = NULL;
+    g_autofree gchar *path = NULL;
+    gsize i;
+    static const gchar *bad[] = {
+        "",                                   /* empty */
+        "{\"model\":\"m\",\"input_tokens\":", /* truncated */
+        "not json at all",
+        "[1,2,3]",                            /* right syntax, wrong shape */
+        "{\"model\":\"m\"}",                  /* no token members */
+        "null"
+    };
+
+    (void)user_data;
+
+    agent  = lc_subagent_new(TRUE, f->state_dir, 0);
+    job_id = lc_subagent_dispatch(agent, "true", &err);
+    g_assert_no_error(err);
+    g_assert_cmpint(wait_terminal(agent, job_id, 5000), ==,
+                    LC_SUBAGENT_STATUS_DONE);
+
+    path = g_strdup_printf("%s/jobs/%s.usage.json", f->state_dir, job_id);
+
+    for (i = 0; i < G_N_ELEMENTS(bad); i++) {
+        g_autofree gchar *model = NULL;
+        gint64 in_tok = -1, out_tok = -1;
+
+        g_assert_true(g_file_set_contents(path, bad[i], -1, NULL));
+
+        g_assert_false(lc_subagent_read_job_usage(agent, job_id, &model,
+                                                  &in_tok, &out_tok));
+        g_assert_cmpint(in_tok, ==, 0);
+        g_assert_cmpint(out_tok, ==, 0);
+
+        /* And the job itself is still fine. */
+        g_assert_cmpint(wait_terminal(agent, job_id, 1000), ==,
+                        LC_SUBAGENT_STATUS_DONE);
+    }
+}
+
+static void
+test_usage_sidecar_is_reaped(Fixture       *f,
+                             gconstpointer  user_data)
+{
+    g_autoptr(LcSubagent) agent = NULL;
+    g_autoptr(GError) err = NULL;
+    g_autofree gchar *job_id = NULL;
+    g_autofree gchar *fake = NULL;
+    g_autofree gchar *path = NULL;
+    guint reaped = 0;
+
+    (void)user_data;
+
+    fake  = write_fake_worker(f);
+    agent = lc_subagent_new(TRUE, f->state_dir, 0);
+
+    job_id = lc_subagent_dispatch_prompt(agent, "x", NULL, NULL, NULL,
+                                         NULL, NULL, NULL, TRUE, &err);
+    g_assert_no_error(err);
+    g_assert_cmpint(wait_terminal(agent, job_id, 5000), ==,
+                    LC_SUBAGENT_STATUS_DONE);
+
+    path = g_strdup_printf("%s/jobs/%s.usage.json", f->state_dir, job_id);
+    g_assert_true(g_file_test(path, G_FILE_TEST_EXISTS));
+
+    /* A sidecar left behind after its job is gone is a slow disk leak
+     * of exactly the kind the .out/.done files were already careful
+     * about. */
+    g_assert_true(lc_subagent_reap(agent, 0, &reaped, &err));
+    g_assert_no_error(err);
+    g_assert_cmpuint(reaped, ==, 1);
+    g_assert_false(g_file_test(path, G_FILE_TEST_EXISTS));
+}
+
+/*
+ * The worker resolves ai.providers in its own process, so it has to be
+ * told which config the daemon was started from. Letting it re-derive
+ * the default path would work until someone ran the daemon with -c
+ * pointing elsewhere, and then a job would silently resolve its provider
+ * against a different file than the session that asked for it.
+ */
+static void
+test_config_path_reaches_the_worker(Fixture       *f,
+                                    gconstpointer  user_data)
+{
+    g_autoptr(LcSubagent) agent = NULL;
+    g_autoptr(LcConfig) config = NULL;
+    g_autoptr(GError) err = NULL;
+    g_autofree gchar *config_path = NULL;
+    g_autofree gchar *state_dir = NULL;
+    g_autofree gchar *job_id = NULL;
+    g_autoptr(LcSubagentJob) job = NULL;
+    g_autofree gchar *yaml = NULL;
+
+    (void)user_data;
+
+    state_dir   = g_build_filename(f->state_dir, "state", NULL);
+    config_path = g_build_filename(f->state_dir, "custom.yaml", NULL);
+    yaml = g_strdup_printf(
+        "agent:\n"
+        "  name: \"t\"\n"
+        "  workspace: \"%s\"\n"
+        "ai:\n"
+        "  subagent:\n"
+        "    enabled: true\n"
+        "    state_dir: \"%s\"\n",
+        f->state_dir, state_dir);
+    g_assert_true(g_file_set_contents(config_path, yaml, -1, NULL));
+
+    config = lc_config_new();
+    g_assert_true(lc_config_load_from_path(config, config_path, &err));
+    g_assert_no_error(err);
+
+    agent = lc_subagent_new_from_config(config);
+    g_assert_true(lc_subagent_is_enabled(agent));
+
+    g_setenv("LIBRECLAW_SUBAGENT_WORKER", "/bin/true", TRUE);
+    job_id = lc_subagent_dispatch_prompt(agent, "hi", NULL, NULL, NULL,
+                                         NULL, NULL, NULL, TRUE, &err);
+    g_assert_no_error(err);
+
+    job = lc_subagent_get_job(agent, job_id, &err);
+    g_assert_nonnull(job);
+    g_assert_nonnull(strstr(lc_subagent_job_get_command(job),
+                            config_path));
+    g_unsetenv("LIBRECLAW_SUBAGENT_WORKER");
+}
+
+/* ---- retention (Since 0.25.9) ---- */
+
+/*
+ * The bug: reap measured age from started_at, so any job that ran longer
+ * than the TTL was deleted the instant it finished -- its output gone
+ * before anyone could read it, which is the opposite of what a retention
+ * window is for.
+ *
+ * Simulated by backdating started_at well past the TTL while the job
+ * finishes now. Under the old rule this is reaped; under the new one it
+ * is fresh, because it just finished.
+ */
+static void
+test_reap_measures_from_finish_not_start(Fixture       *f,
+                                         gconstpointer  user_data)
+{
+    g_autoptr(LcSubagent) agent = NULL;
+    g_autoptr(GError) err = NULL;
+    g_autofree gchar *job_id = NULL;
+    g_autofree gchar *state_path = NULL;
+    g_autofree gchar *out = NULL;
+    g_autofree gchar *contents = NULL;
+    g_autofree gchar *patched = NULL;
+    guint reaped = 0;
+
+    (void)user_data;
+
+    agent  = lc_subagent_new(TRUE, f->state_dir, 0);
+    job_id = lc_subagent_dispatch(agent, "echo keep-me", &err);
+    g_assert_no_error(err);
+    g_assert_cmpint(wait_terminal(agent, job_id, 5000), ==,
+                    LC_SUBAGENT_STATUS_DONE);
+
+    /* Pretend it started two hours ago and ran until just now. */
+    state_path = g_strdup_printf("%s/jobs/%s.json", f->state_dir, job_id);
+    g_assert_true(g_file_get_contents(state_path, &contents, NULL, NULL));
+    {
+        g_autofree gchar *needle = NULL;
+        gchar *at = NULL;
+
+        needle = g_strdup("\"started_at\":");
+        at = strstr(contents, needle);
+        g_assert_nonnull(at);
+        *at = '\0';
+        patched = g_strdup_printf(
+            "%s\"started_at\":%" G_GINT64_FORMAT ",\"_\":0}",
+            contents,
+            (gint64)(g_get_real_time() / G_USEC_PER_SEC) - 7200);
+    }
+    g_assert_true(g_file_set_contents(state_path, patched, -1, NULL));
+
+    g_assert_true(lc_subagent_reap(agent, 3600, &reaped, &err));
+    g_assert_no_error(err);
+    g_assert_cmpuint(reaped, ==, 0);
+
+    /* And the output is still readable, which is the point. */
+    out = lc_subagent_result(agent, job_id, &err);
+    g_assert_no_error(err);
+    g_assert_nonnull(strstr(out, "keep-me"));
+}
+
+/*
+ * job_ttl_seconds: 0 used to be handed straight to the reap primitive,
+ * where 0 is the force-everything sentinel -- so the knob meant for
+ * "keep jobs longer" silently deleted every job the moment it finished.
+ */
+static void
+test_config_ttl_zero_never_reaps(Fixture       *f,
+                                 gconstpointer  user_data)
+{
+    g_autoptr(LcSubagent) agent = NULL;
+    g_autoptr(GError) err = NULL;
+    g_autofree gchar *job_id = NULL;
+    guint reaped = 99;
+
+    (void)user_data;
+
+    agent = lc_subagent_new(TRUE, f->state_dir, 0);
+    lc_subagent_set_job_ttl_seconds(agent, 0);
+
+    job_id = lc_subagent_dispatch(agent, "true", &err);
+    g_assert_no_error(err);
+    g_assert_cmpint(wait_terminal(agent, job_id, 5000), ==,
+                    LC_SUBAGENT_STATUS_DONE);
+
+    g_assert_true(lc_subagent_reap_expired(agent, &reaped, &err));
+    g_assert_no_error(err);
+    g_assert_cmpuint(reaped, ==, 0);
+
+    /* Still there. */
+    g_assert_cmpint(wait_terminal(agent, job_id, 1000), ==,
+                    LC_SUBAGENT_STATUS_DONE);
+}
+
+/*
+ * The same 0 keeps meaning force-everything when an operator types it.
+ * That is a person choosing, not a default misfiring, and the two must
+ * not collapse into one behaviour.
+ */
+static void
+test_explicit_reap_zero_still_forces(Fixture       *f,
+                                     gconstpointer  user_data)
+{
+    g_autoptr(LcSubagent) agent = NULL;
+    g_autoptr(GError) err = NULL;
+    g_autofree gchar *job_id = NULL;
+    guint reaped = 0;
+
+    (void)user_data;
+
+    agent = lc_subagent_new(TRUE, f->state_dir, 0);
+    lc_subagent_set_job_ttl_seconds(agent, 0);
+
+    job_id = lc_subagent_dispatch(agent, "true", &err);
+    g_assert_no_error(err);
+    g_assert_cmpint(wait_terminal(agent, job_id, 5000), ==,
+                    LC_SUBAGENT_STATUS_DONE);
+
+    g_assert_true(lc_subagent_reap(agent, 0, &reaped, &err));
+    g_assert_no_error(err);
+    g_assert_cmpuint(reaped, ==, 1);
+}
+
+/*
+ * State files written before 0.25.9 have no finished_at of any kind, and
+ * a job killed outright never writes a .done sentinel. Neither may be
+ * skipped, treated as age zero, or become immortal.
+ */
+static void
+test_reap_falls_back_when_no_sentinel(Fixture       *f,
+                                      gconstpointer  user_data)
+{
+    g_autoptr(LcSubagent) agent = NULL;
+    g_autoptr(GError) err = NULL;
+    g_autofree gchar *job_id = NULL;
+    g_autofree gchar *state_path = NULL;
+    g_autofree gchar *done_path = NULL;
+    g_autofree gchar *out_path = NULL;
+    g_autofree gchar *contents = NULL;
+    g_autofree gchar *patched = NULL;
+    guint reaped = 0;
+
+    (void)user_data;
+
+    agent  = lc_subagent_new(TRUE, f->state_dir, 0);
+    job_id = lc_subagent_dispatch(agent, "true", &err);
+    g_assert_no_error(err);
+    g_assert_cmpint(wait_terminal(agent, job_id, 5000), ==,
+                    LC_SUBAGENT_STATUS_DONE);
+
+    state_path = g_strdup_printf("%s/jobs/%s.json", f->state_dir, job_id);
+    done_path  = g_strdup_printf("%s/jobs/%s.done", f->state_dir, job_id);
+    out_path   = g_strdup_printf("%s/jobs/%s.out", f->state_dir, job_id);
+
+    /* A job killed outright leaves neither file, so started_at is the
+     * only timestamp there is.  Backdate it well past the TTL. */
+    g_assert_cmpint(g_unlink(done_path), ==, 0);
+    g_assert_cmpint(g_unlink(out_path), ==, 0);
+
+    g_assert_true(g_file_get_contents(state_path, &contents, NULL, NULL));
+    {
+        gchar *at = strstr(contents, "\"started_at\":");
+
+        g_assert_nonnull(at);
+        *at = '\0';
+        patched = g_strdup_printf(
+            "%s\"started_at\":%" G_GINT64_FORMAT ",\"_\":0}",
+            contents,
+            (gint64)(g_get_real_time() / G_USEC_PER_SEC) - 7200);
+    }
+    g_assert_true(g_file_set_contents(state_path, patched, -1, NULL));
+
+    /* Fresh under a long TTL: the fallback must still produce a real
+     * age, not treat a missing sentinel as age zero or as immortal. */
+    g_assert_true(lc_subagent_reap(agent, 86400, &reaped, &err));
+    g_assert_no_error(err);
+    g_assert_cmpuint(reaped, ==, 0);
+
+    /* Two hours old under a one-hour TTL: reaped. */
+    g_assert_true(lc_subagent_reap(agent, 3600, &reaped, &err));
+    g_assert_no_error(err);
+    g_assert_cmpuint(reaped, ==, 1);
+    g_assert_false(g_file_test(state_path, G_FILE_TEST_EXISTS));
 }
 
 /* ---- report rendering (Since 0.25.5) ---- */
@@ -2085,6 +2573,35 @@ main(int argc, char *argv[])
     g_test_add("/subagent/ttl-accessors", Fixture, NULL,
                fixture_setup, test_ttl_accessors, fixture_teardown);
 
+    /* 0.25.9: usage accounting and retention. */
+    g_test_add("/subagent/usage/round-trip", Fixture, NULL,
+               fixture_setup, test_usage_sidecar_round_trip,
+               fixture_teardown);
+    g_test_add("/subagent/usage/absent-for-shell", Fixture, NULL,
+               fixture_setup, test_usage_absent_for_shell_dispatch,
+               fixture_teardown);
+    g_test_add("/subagent/usage/malformed-is-not-failure", Fixture, NULL,
+               fixture_setup, test_usage_malformed_is_not_failure,
+               fixture_teardown);
+    g_test_add("/subagent/usage/sidecar-reaped", Fixture, NULL,
+               fixture_setup, test_usage_sidecar_is_reaped,
+               fixture_teardown);
+    g_test_add("/subagent/config-path-reaches-worker", Fixture, NULL,
+               fixture_setup, test_config_path_reaches_the_worker,
+               fixture_teardown);
+    g_test_add("/subagent/retention/from-finish-not-start", Fixture, NULL,
+               fixture_setup, test_reap_measures_from_finish_not_start,
+               fixture_teardown);
+    g_test_add("/subagent/retention/config-zero-never-reaps", Fixture, NULL,
+               fixture_setup, test_config_ttl_zero_never_reaps,
+               fixture_teardown);
+    g_test_add("/subagent/retention/explicit-zero-forces", Fixture, NULL,
+               fixture_setup, test_explicit_reap_zero_still_forces,
+               fixture_teardown);
+    g_test_add("/subagent/retention/fallback-no-sentinel", Fixture, NULL,
+               fixture_setup, test_reap_falls_back_when_no_sentinel,
+               fixture_teardown);
+
     g_test_add_func("/lc/subagent/directive/names-tools",
                     test_directive_names_the_tools);
     g_test_add_func("/lc/subagent/augment/disabled",
@@ -2099,6 +2616,14 @@ main(int argc, char *argv[])
                     test_augment_is_idempotent_per_call);
 
     g_test_add_func("/lc/subagent/prompt/basic", test_prompt_command_basic);
+    g_test_add_func("/lc/subagent/prompt/alias-unresolved",
+                    test_prompt_command_passes_alias_unresolved);
+    g_test_add_func("/lc/subagent/prompt/usage-and-config",
+                    test_prompt_command_usage_and_config);
+    g_test_add_func("/lc/subagent/prompt/paths-quoted",
+                    test_prompt_command_paths_are_quoted);
+    g_test_add_func("/lc/subagent/prompt/ephemeral-flag",
+                    test_prompt_command_ephemeral_flag);
     g_test_add_func("/lc/subagent/prompt/with-model",
                     test_prompt_command_with_model);
     g_test_add_func("/lc/subagent/prompt/quote-apostrophe",

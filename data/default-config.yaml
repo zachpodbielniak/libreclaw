@@ -361,10 +361,19 @@ ai:
   # granting it is granting arbitrary command execution as the user
   # running libreclaw.  Empty (the default) means nobody can use it.
   #
-  # max_concurrent_jobs counts registry membership, not live workers —
-  # finished jobs occupy a slot until reaped.  The daemon reaps
-  # automatically on a 30s sweep, and dispatch reclaims expired jobs
-  # when it hits the cap, so the registry cannot wedge.
+  # max_concurrent_jobs counts jobs that are RUNNING (0.25.5+).  A
+  # finished job holds no process, no fd and no lock, so it does not
+  # occupy a slot.  0 means unlimited.
+  #
+  # job_ttl_seconds is how long a finished job's files are kept, measured
+  # from when it FINISHED (0.25.9+).  0 means keep them indefinitely —
+  # note that this is the opposite sense to max_concurrent_jobs: 0.
+  # `!subagent reap 0` still drops every finished job on demand.
+  #
+  # `!subagent prompt --model <name>` takes an ai.providers alias and
+  # runs on that provider's backend, including claude-code-tmux and
+  # opencode (0.25.9+).  A name that is not an alias is used as a literal
+  # model id.  Prompt jobs are billed into token_usage / /api/v1/costs.
   #
   # subagent:
   #   enabled: false

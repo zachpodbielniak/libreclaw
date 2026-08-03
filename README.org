@@ -79,6 +79,7 @@ LibreClaw has three subcommands:
 | =libreclaw usage= | Report token usage and cost                        |
 | =libreclaw skill= | List skills, or scaffold a new one with AI         |
 | =libreclaw subagent= | Manage detached background jobs                 |
+| =libreclaw subagent-run= | Internal: the worker a prompt job execs     |
 | =libreclaw migrate= | Copy data between sqlite and postgres            |
 
 *** =libreclaw hatch=

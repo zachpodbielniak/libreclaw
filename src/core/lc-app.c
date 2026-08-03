@@ -635,38 +635,6 @@ subagent_make_label(const gchar *command)
  * Returns: (transfer full): the reply body to send
  */
 /*
- * Resolve a provider alias from ai.providers ("opus", "sonnet") to the
- * model string the CLI wants.  Returns NULL when @name is unknown, so
- * the caller can say so rather than silently running the default -- a
- * typo'd model that quietly ran something else would be worse than an
- * error, since the job's cost lands either way.
- */
-static gchar *
-resolve_model_alias(LcApp *self, const gchar *name)
-{
-    GPtrArray *providers;
-    guint      i;
-
-    if (name == NULL || self->config == NULL)
-        return NULL;
-
-    providers = lc_config_get_ai_providers(self->config);
-    if (providers == NULL)
-        return NULL;
-
-    for (i = 0; i < providers->len; i++) {
-        const LcProviderConfig *pc = g_ptr_array_index(providers, i);
-
-        if (g_strcmp0(lc_provider_config_get_name(pc), name) == 0)
-            return g_strdup(lc_provider_config_get_model(pc));
-    }
-
-    /* Not an alias.  Accept it as a literal model id: an operator who
-     * knows the exact string should not be forced to add a config entry. */
-    return g_strdup(name);
-}
-
-/*
  * The !subagent verb list, in one place.
  *
  * It was previously written out twice -- once for `!help`, once for the
@@ -849,8 +817,10 @@ handle_subagent_command(
 
     /* ---- reap ---- */
     if (verb_len == 4 && strncmp(verb, "reap", 4) == 0) {
-        guint64 ttl = lc_subagent_get_job_ttl_seconds(self->subagent);
-        guint   reaped = 0;
+        guint64  ttl        = lc_subagent_get_job_ttl_seconds(self->subagent);
+        gboolean explicit_ttl = FALSE;
+        guint    reaped     = 0;
+        gboolean ok;
 
         if (rest != NULL && rest[0] != '\0') {
             gchar *end = NULL;
@@ -860,14 +830,30 @@ handle_subagent_command(
             if (end == rest || parsed < 0)
                 return g_strdup("Usage: `!subagent reap [ttl_seconds]`");
             ttl = (guint64)parsed;
+            explicit_ttl = TRUE;
         }
 
-        /* Synchronous: this contends only with a concurrent dispatch and
-         * is human-invoked.  The automatic sweep uses the async form. */
-        if (!lc_subagent_reap(self->subagent, ttl, &reaped, &error)) {
+        /*
+         * Synchronous: this contends only with a concurrent dispatch and
+         * is human-invoked.  The automatic sweep uses the async form.
+         *
+         * An explicit `reap 0` force-reaps; a *configured* TTL of 0
+         * means never reap, so the no-argument form must not inherit the
+         * force-everything sentinel.
+         */
+        ok = explicit_ttl
+            ? lc_subagent_reap(self->subagent, ttl, &reaped, &error)
+            : lc_subagent_reap_expired(self->subagent, &reaped, &error);
+
+        if (!ok) {
             return g_strdup_printf("Subagent: reap failed: %s",
                                    error != NULL ? error->message
                                                  : "unknown error");
+        }
+        if (!explicit_ttl && ttl == 0) {
+            return g_strdup("Reaped 0 job(s): `job_ttl_seconds: 0` keeps "
+                            "finished jobs indefinitely. Use `!subagent "
+                            "reap 0` to drop them all now.");
         }
         return g_strdup_printf("Reaped %u job(s) older than %"
                                G_GUINT64_FORMAT "s.", reaped, ttl);
@@ -913,11 +899,13 @@ handle_subagent_command(
                 return g_strdup(
                     "Usage: `!subagent prompt [--model <name>] <text>`");
             }
-            {
-                g_autofree gchar *alias = g_strndup(p, (gsize)(end - p));
-
-                model = resolve_model_alias(self, alias);
-            }
+            /*
+             * Passed through unresolved.  The worker resolves it against
+             * ai.providers in its own process -- resolving here meant
+             * chat pre-resolved and REST did not, so the same alias
+             * meant two different things depending on how it arrived.
+             */
+            model = g_strndup(p, (gsize)(end - p));
             text = end + 1;
             while (*text == ' ')
                 text++;
@@ -1903,25 +1891,9 @@ build_provider_table(LcApp *self)
         ap->name  = g_strdup(lc_provider_config_get_name(pc));
         ap->model = g_strdup(mdl);
 
-        if (g_strcmp0(typ, "opencode") == 0) {
-            ap->cli_type = g_strdup("opencode");
-        } else if (g_strcmp0(typ, "claude-tmux") == 0 ||
-                   g_strcmp0(typ, "claude_tmux") == 0 ||
-                   g_strcmp0(typ, "claude-code-tmux") == 0 ||
-                   g_strcmp0(typ, "claude_code_tmux") == 0) {
-            ap->cli_type = g_strdup("claude-tmux");
-        } else if (g_strcmp0(typ, "claude-code") == 0 ||
-                   g_strcmp0(typ, "claude_code") == 0 ||
-                   g_strcmp0(typ, "claude") == 0 ||
-                   typ == NULL) {
-            ap->cli_type = g_strdup("claude-code");
-        } else {
-            g_warning("Provider '%s': unknown provider_type '%s', "
-                      "defaulting to claude-code. Valid: claude-code, "
-                      "claude-code-tmux, opencode.",
-                      ap->name, typ);
-            ap->cli_type = g_strdup("claude-code");
-        }
+        /* Shared with the subagent worker, which resolves the same
+         * aliases out-of-process (lc-provider-resolve.c). */
+        ap->cli_type = g_strdup(lc_provider_type_normalize(typ, ap->name));
 
         g_hash_table_insert(self->provider_table, ap->name, ap);
         g_info("Provider '%s': cli_type='%s', model='%s'",
@@ -8482,48 +8454,49 @@ cron_send_to_channel(
  * tool-only turn or a provider that does not report usage, and writing
  * a zero row would inflate the request count with no data behind it.
  */
+/*
+ * The recording itself, with every input passed in.
+ *
+ * Split out from lc_app_record_turn_usage() because subagent prompt jobs
+ * also spend tokens and have no #LcSession to read them from -- they run
+ * in a separate process and report back through a usage sidecar.  Before
+ * 0.25.9 that spend was simply invisible to /api/v1/costs, the budget
+ * and the guardian.
+ */
 static void
-lc_app_record_turn_usage(
+lc_app_record_usage(
     LcApp       *self,
-    LcSession   *session,
+    const gchar *session_key,
     const gchar *channel_id,
-    const gchar *room_id
+    const gchar *room_id,
+    const gchar *model,
+    gint64       input_tokens,
+    gint64       output_tokens
 ){
-    const gchar *model;
-    gint         input_tokens;
-    gint         output_tokens;
-    gint64       cost_micros = 0;
-    gint64       now;
-
-    if (session == NULL)
-        return;
-
-    input_tokens  = lc_session_get_last_input_tokens(session);
-    output_tokens = lc_session_get_last_output_tokens(session);
+    gint64 cost_micros = 0;
+    gint64 now;
 
     if (input_tokens <= 0 && output_tokens <= 0)
         return;
 
-    model = lc_session_get_last_ai_model(session);
-    now   = g_get_real_time() / G_USEC_PER_SEC;
+    now = g_get_real_time() / G_USEC_PER_SEC;
 
     if (self->price_table != NULL) {
         cost_micros = lc_model_price_table_cost_micros(
-            self->price_table, model,
-            (gint64)input_tokens, (gint64)output_tokens);
+            self->price_table, model, input_tokens, output_tokens);
     }
 
     if (self->database != NULL && lc_database_is_open(self->database)) {
         g_autoptr(GError) error = NULL;
 
         if (!lc_database_add_token_usage(self->database,
-                                         lc_session_get_session_key(session),
+                                         session_key,
                                          channel_id,
                                          room_id,
                                          model,
                                          model,
-                                         (gint64)input_tokens,
-                                         (gint64)output_tokens,
+                                         input_tokens,
+                                         output_tokens,
                                          cost_micros,
                                          now,
                                          &error))
@@ -8538,9 +8511,28 @@ lc_app_record_turn_usage(
     if (self->cost_budget != NULL) {
         lc_cost_budget_record_usage(self->cost_budget,
                                     channel_id, room_id,
-                                    (gint64)input_tokens +
-                                    (gint64)output_tokens);
+                                    input_tokens + output_tokens);
     }
+}
+
+static void
+lc_app_record_turn_usage(
+    LcApp       *self,
+    LcSession   *session,
+    const gchar *channel_id,
+    const gchar *room_id
+){
+    if (session == NULL)
+        return;
+
+    lc_app_record_usage(
+        self,
+        lc_session_get_session_key(session),
+        channel_id,
+        room_id,
+        lc_session_get_last_ai_model(session),
+        (gint64)lc_session_get_last_input_tokens(session),
+        (gint64)lc_session_get_last_output_tokens(session));
 }
 
 /* ------------------------------------------------------------------ */
@@ -8720,6 +8712,35 @@ on_subagent_job_completed(
                             NULL,
                             lc_subagent_job_get_session_key(job),
                             detail);
+    }
+
+    /*
+     * Bill the job before anything can return early.  A job dispatched
+     * through REST has no origin channel and bails out below, but it
+     * spent exactly the same tokens as one dispatched from chat.
+     *
+     * Shell dispatches write no sidecar and read back FALSE, which is
+     * correct -- they run a command, not a model.
+     */
+    {
+        g_autofree gchar *usage_model = NULL;
+        gint64 in_tokens  = 0;
+        gint64 out_tokens = 0;
+
+        if (lc_subagent_read_job_usage(subagent,
+                                       lc_subagent_job_get_id(job),
+                                       &usage_model,
+                                       &in_tokens,
+                                       &out_tokens))
+        {
+            lc_app_record_usage(self,
+                                lc_subagent_job_get_session_key(job),
+                                origin_channel,
+                                lc_subagent_job_get_origin_room(job),
+                                usage_model,
+                                in_tokens,
+                                out_tokens);
+        }
     }
 
     if (origin_channel == NULL) {

@@ -459,6 +459,8 @@ lc_subagent_list(LcSubagent  *self,
  * Removes terminal-state (DONE / DEAD) state and output files older
  * than @ttl_seconds.  RUNNING jobs are left untouched.
  *
+ * Age is measured from when the job *finished*, not when it started.
+ *
  * Returns: %TRUE on success.
  */
 gboolean
@@ -466,6 +468,60 @@ lc_subagent_reap(LcSubagent  *self,
                  guint64      ttl_seconds,
                  guint       *out_count,
                  GError     **error);
+
+/**
+ * lc_subagent_reap_expired:
+ * @self: an #LcSubagent
+ * @out_count: (out): the number of jobs reaped
+ * @error: return location for a #GError
+ *
+ * Reaps using the configured =ai.subagent.job_ttl_seconds=, applying the
+ * policy that belongs to the *config* value rather than to the reap
+ * primitive: a TTL of 0 means "never reap", and this call becomes a
+ * no-op.
+ *
+ * lc_subagent_reap() keeps the opposite meaning for 0 -- reap
+ * everything -- because there it is an operator asking by name.  Use
+ * this function anywhere the TTL comes from config, and that one only
+ * when a caller supplied the number.
+ *
+ * Returns: %TRUE on success.
+ *
+ * Since: 0.25.9
+ */
+gboolean
+lc_subagent_reap_expired(LcSubagent  *self,
+                         guint       *out_count,
+                         GError     **error);
+
+/**
+ * lc_subagent_read_job_usage:
+ * @self: an #LcSubagent
+ * @job_id: the job id
+ * @out_model: (out) (optional) (transfer full) (nullable): the model the
+ *   job ran on
+ * @out_input_tokens: (out): input tokens, 0 when unknown
+ * @out_output_tokens: (out): output tokens, 0 when unknown
+ *
+ * Reads the token usage a prompt job's worker left behind.
+ *
+ * Returns %FALSE for anything that is not a readable, well-formed
+ * sidecar -- a shell dispatch (which never writes one), a worker that
+ * died before writing, a truncated file.  None of those are errors: the
+ * job's *work* is unaffected, and the only consequence is that its spend
+ * goes unrecorded, which is what happened to every prompt job before
+ * 0.25.9.
+ *
+ * Returns: %TRUE when usage was read
+ *
+ * Since: 0.25.9
+ */
+gboolean
+lc_subagent_read_job_usage(LcSubagent   *self,
+                           const gchar  *job_id,
+                           gchar       **out_model,
+                           gint64       *out_input_tokens,
+                           gint64       *out_output_tokens);
 
 /**
  * lc_subagent_reap_async:
@@ -617,10 +673,23 @@ lc_subagent_augment_prompt(LcSubagent *self, const gchar *body);
 /**
  * lc_subagent_build_prompt_command:
  * @prompt: the prompt text; must not be empty
- * @model: (nullable): a model identifier, or %NULL for the CLI default
+ * @model: (nullable): an ai.providers alias or literal model id
+ * @usage_path: (nullable): where the worker should write token usage
+ * @config_path: (nullable): the config.yaml the worker should read
+ * @ephemeral: run with no workspace and no agent identity
  *
  * Builds the shell command that runs @prompt as a one-shot agent,
- * shell-quoting both arguments.
+ * shell-quoting every argument.
+ *
+ * The command invokes `libreclaw subagent-run`, which goes through
+ * ai-glib and ai.providers exactly as a session does.  Until 0.25.9 it
+ * invoked `claude -p` directly, which made prompt jobs the one execution
+ * path that ignored the provider stack: no alias resolution, no tmux or
+ * opencode backend, and no token accounting.
+ *
+ * @model is passed through *unresolved* -- the worker resolves it in its
+ * own process, so the chat and REST paths cannot disagree about what an
+ * alias means.
  *
  * Exposed separately from lc_subagent_dispatch_prompt() so the quoting
  * can be asserted on directly: a prompt is natural language, and the
@@ -632,7 +701,11 @@ lc_subagent_augment_prompt(LcSubagent *self, const gchar *body);
  * Since: 0.25.2
  */
 gchar *
-lc_subagent_build_prompt_command(const gchar *prompt, const gchar *model);
+lc_subagent_build_prompt_command(const gchar *prompt,
+                                 const gchar *model,
+                                 const gchar *usage_path,
+                                 const gchar *config_path,
+                                 gboolean     ephemeral);
 
 /**
  * lc_subagent_dispatch_prompt:

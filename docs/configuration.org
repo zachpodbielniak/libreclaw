@@ -398,9 +398,30 @@ keep the feature off.
 | Key                   | Type | Required | Default                              | Description                                                                                                                       |
 |-----------------------+------+----------+--------------------------------------+---------------------------------------------------------------------------------------------------------------------------------|
 | =enabled=             | bool | no       | =false=                              | Master switch.  Until =true=, the whole subsystem is inert.                                                                      |
-| =state_dir=           | str  | no       | =~/.local/state/libreclaw/subagent=  | Directory for per-job state files (=<uuid>.json= / =.out= / =.done=).  Created =0700=; job files =0600=.                          |
-| =max_concurrent_jobs= | int  | no       | =4=                                  | Registry membership cap.  =dispatch= fails with =LC_SUBAGENT_ERROR_LIMIT= once this many job records exist; run =reap= to clear terminal jobs. |
-| =job_ttl_seconds=     | int  | no       | =3600=                               | Age after which =reap= removes a terminal job's state files.                                                                     |
+| =state_dir=           | str  | no       | =~/.local/state/libreclaw/subagent=  | Directory for per-job state files (=<uuid>.json= / =.out= / =.done= / =.usage.json=).  Created =0700=; job files =0600=.          |
+| =max_concurrent_jobs= | int  | no       | =4=                                  | How many jobs may be *running* at once.  =dispatch= fails with =LC_SUBAGENT_ERROR_LIMIT= while that many workers are live.  =0= means unlimited. |
+| =job_ttl_seconds=     | int  | no       | =3600=                               | How long a finished job's state files are kept, measured from when it *finished*.  =0= means keep them indefinitely.              |
+
+Both integer keys accept =0=, and it means the opposite thing in each:
+=max_concurrent_jobs: 0= is *no limit*, =job_ttl_seconds: 0= is *no
+reaping*.  Read as "zero restrictions" they agree; read as "zero
+allowed" they do not, so the asymmetry is worth stating outright.
+
+Two corrections to what this table used to say, both of which described
+behaviour the code no longer had:
+
+- =max_concurrent_jobs= counted every job *record*, terminal ones
+  included, until 0.25.5.  Four jobs that each finished in a second
+  wedged dispatch for the rest of the TTL --- an hour by default.  It
+  counts running workers now, which is what the name always claimed.
+- =job_ttl_seconds= was measured from when a job *started* until 0.25.9,
+  so any job that ran longer than the TTL was reaped the instant it
+  finished and its output was unreadable before anyone could ask for it.
+  It is measured from completion now.  A =0= there was also handed
+  straight to the reap primitive, where =0= means "reap everything
+  regardless of age" --- so the knob that reads like "keep jobs longer"
+  deleted every job the moment it finished.  =!subagent reap 0= still
+  force-reaps, because that is an operator asking by name.
 
 #+begin_src yaml
 ai:
@@ -461,27 +482,60 @@ prompt is natural language full of apostrophes, backticks and =$(...)=.
 (=lc_subagent_build_prompt_command()=), so the difference between a
 mangled prompt and command execution is not left to each caller.
 
-=--model= accepts an =ai.providers= alias (=opus=, =sonnet=) or a literal
-model id.  Prompt jobs always use the claude-code CLI: a detached
-one-shot is what =claude -p= is for, and the tmux and opencode providers
-are in-process clients with no detached equivalent, so the *model* comes
-from config but the provider does not.
+*Providers (changed in 0.25.9).*  A prompt job now runs through ai-glib
+and =ai.providers=, exactly as a session does.  =--model= takes an alias
+(=opus=, =sonnet=, or anything else you have configured) and resolves it
+to that entry's model *and* backend, so an alias naming a
+=claude-code-tmux= or =opencode= provider runs on that backend.  A name
+that is not an alias is passed through as a literal model id on the
+default provider's backend --- an operator who knows the exact string
+should not need a config entry, and a typo reaches the CLI and is
+rejected there rather than quietly becoming the default model.
+
+Until 0.25.9 this section said the opposite, and the code matched it:
+the job was a =claude -p= string built by =lc-subagent.c=, which made
+prompt jobs the one execution path in libreclaw that did not go through
+=ai.providers=.  The alias was never resolved --- =opus= and =sonnet=
+worked only because the claude CLI accepts those names too --- and tmux
+and opencode were unreachable.  The stated reason was that those two
+providers are in-process clients with no detached equivalent.  That was
+true of the *clients*, not of the design: the job registry is fork/exec
+plus a file sentinel, so the fix was to make the worker a libreclaw
+subcommand (=libreclaw subagent-run=) that is an ordinary ai-glib caller,
+rather than to give up the provider stack.  Jobs still survive a daemon
+restart, because the process model did not change.
+
+*Token accounting (changed in 0.25.9).*  Prompt jobs are billed.  The
+worker writes its token counts to =<state_dir>/jobs/<id>.usage.json= and
+the completion sweep records them, so a prompt job appears in
+=token_usage= and =/api/v1/costs= and is seen by the budget and the
+guardian, attributed to the channel and room it was dispatched from.
+This too used to say the reverse, and did: a detached =claude -p=
+reported nothing back, so every prompt job's spend was invisible --- which
+made an Opus-orchestrates / Sonnet-implements split real but unmeasurable.
+
+Accounting is best-effort and never affects the job.  A sidecar that is
+missing, truncated or malformed leaves the job successful and simply
+unbilled; shell dispatches write none at all, because they run a command
+rather than a model.
 
 This is *not* a lower-privilege alternative to =dispatch=.  The spawned
 agent has tool access, so it sits behind the same =subagent.dispatch=
-scope and the same =command_allowed_users= group.  Its token spend is
-also unaccounted: detached workers report nothing back, so a prompt job
-does not appear in =token_usage= or =/api/v1/costs= and is not seen by
-the budget or the guardian.
+scope and the same =command_allowed_users= group.  Permission prompts are
+skipped, set by ai-glib the same way sessions set it: a detached job has
+nobody to answer one, and being able to edit files is the point.
 
 Results *are* routed back.  A prompt job records the originating channel,
 room and thread exactly as a shell dispatch does, and the completion
-watcher posts the report there --- it is the *token spend* that goes
-unrecorded, not the output.
+watcher posts the report there.
 
-The CLI invoked is =claude=, overridable with the =CLAUDE_CODE_PATH=
-environment variable, the same one ai-glib's claude-code client honours,
-so an operator whose claude is not on =PATH= sets it once for both.
+The worker is the =libreclaw= binary sitting next to the running daemon,
+overridable with =LIBRECLAW_SUBAGENT_WORKER=.  It is located next to the
+daemon rather than found on =PATH= so that a daemon running out of
+=build/debug= spawns *its own* worker; otherwise a job would silently run
+different code than the daemon that dispatched it.  Which CLI the worker
+then invokes is ai-glib's business, and =CLAUDE_CODE_PATH= still applies
+there.
 
 *Prompt routing (Since 0.25.0).*  While =enabled= is true, libreclaw
 appends a routing directive to *every* message reaching the AI, telling it

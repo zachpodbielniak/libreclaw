@@ -2826,14 +2826,13 @@ handle_subagent_reap(LcApiServer *self, SoupServerMessage *msg)
     JsonNode         *root;
     g_autofree gchar *json_str = NULL;
     guint             reaped = 0;
-    guint64           ttl;
 
     if (!subagent_available(self, msg))
         return;
 
-    ttl = lc_subagent_get_job_ttl_seconds(self->subagent);
-
-    if (!lc_subagent_reap(self->subagent, ttl, &reaped, &error)) {
+    /* Config-driven, so job_ttl_seconds: 0 means never reap rather than
+     * reap everything.  Callers wanting the latter say so explicitly. */
+    if (!lc_subagent_reap_expired(self->subagent, &reaped, &error)) {
         send_json_error(msg, 500,
             error != NULL ? error->message : "Reap failed");
         return;

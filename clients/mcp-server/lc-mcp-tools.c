@@ -167,8 +167,11 @@ SCHEMA_FN (schema_subagent_prompt,
     { "prompt",  "string", "What the background agent should do. Plain "
                            "text -- it is quoted for you, so quotes, "
                            "backticks and $(...) are safe",           TRUE  },
-    { "model",   "string", "Model alias from ai.providers (e.g. 'opus') "
-                           "or a literal model id",                    FALSE },
+    { "model",   "string", "Model alias from ai.providers (e.g. 'opus'). "
+                           "Resolves to that entry's model AND backend, "
+                           "so an alias naming an opencode or tmux "
+                           "provider runs there. A name that is not an "
+                           "alias is used as a literal model id",      FALSE },
     { "label",   "string", "Short description recorded on the job",    FALSE },
     { "channel", "string", "Channel to deliver the result to",         FALSE },
     { "room",    "string", "Room to deliver the result to",            FALSE },
@@ -979,7 +982,8 @@ static const LcMcpToolDef TOOLS[] = {
       "Run a PROMPT as a background agent. Prefer this over "
       "subagent_dispatch for anything you would phrase in words: the "
       "prompt is quoted for you, so apostrophes, backticks and $(...) "
-      "are text rather than shell.",
+      "are text rather than shell. Runs through ai.providers like any "
+      "session, and its token spend is recorded.",
       FALSE, TRUE, schema_subagent_prompt, tool_subagent_prompt },
     { "subagent_dispatch", LC_MCP_CAT_SUBAGENT,
       "Run a shell command as a detached background job that outlives "

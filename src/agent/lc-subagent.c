@@ -199,6 +199,7 @@ struct _LcSubagent {
     gchar    *lock_path;
     guint     max_concurrent_jobs;
     gchar    *workspace;          /* nullable: cwd for non-ephemeral jobs */
+    gchar    *config_path;        /* nullable: passed to the prompt worker */
     guint64   job_ttl_seconds;
 
     /* completion watch */
@@ -238,6 +239,7 @@ lc_subagent_finalize(GObject *object)
     g_free(self->jobs_dir);
     g_free(self->lock_path);
     g_free(self->workspace);
+    g_free(self->config_path);
     g_clear_pointer(&self->announced, g_hash_table_unref);
 
     G_OBJECT_CLASS(lc_subagent_parent_class)->finalize(object);
@@ -279,7 +281,8 @@ lc_subagent_init(LcSubagent *self)
     self->jobs_dir            = NULL;
     self->lock_path           = NULL;
     self->max_concurrent_jobs = 0;
-    self->workspace = NULL;
+    self->workspace           = NULL;
+    self->config_path         = NULL;
     self->job_ttl_seconds     = 0;
     self->monitor             = NULL;
     self->sweep_source_id     = 0;
@@ -355,6 +358,22 @@ lc_subagent_new_from_config(LcConfig *config)
 
     self = lc_subagent_new(enabled, state_dir, max_jobs);
     lc_subagent_set_job_ttl_seconds(self, ttl);
+
+    /*
+     * The prompt worker resolves ai.providers itself, in its own
+     * process, so it needs the same file we were built from.  Letting it
+     * re-derive the default path would work until someone ran the daemon
+     * with -c pointing somewhere else -- and then the job would silently
+     * run on a different provider than the session that asked for it.
+     */
+    if (config != NULL)
+        self->config_path = g_strdup(lc_config_get_path(config));
+
+    g_info("Subagent: enabled=%s, max_concurrent_jobs=%u, "
+           "job_ttl_seconds=%" G_GUINT64_FORMAT "%s",
+           enabled ? "yes" : "no", max_jobs, ttl,
+           ttl == 0 ? " (finished jobs are kept indefinitely)" : "");
+
     return self;
 }
 
@@ -489,6 +508,44 @@ static gchar *
 job_done_path(LcSubagent *self, const gchar *job_id)
 {
     return g_strdup_printf("%s/%s.done", self->jobs_dir, job_id);
+}
+
+static gchar *
+job_usage_path(LcSubagent *self, const gchar *job_id)
+{
+    return g_strdup_printf("%s/%s.usage.json", self->jobs_dir, job_id);
+}
+
+/*
+ * When a job stopped, for retention purposes.
+ *
+ * Deliberately taken from the filesystem rather than a `finished_at`
+ * field in the state file.  The sentinel is written by the worker at the
+ * instant it exits, so its mtime is the true completion time even if the
+ * daemon was down for three days; a field could only be stamped when the
+ * daemon next *noticed*, which would silently restart the TTL clock on
+ * every restart.  It also needs no migration for jobs already on disk.
+ *
+ * Falls back to the output file (last thing a killed job wrote) and then
+ * to @started_at, so a DEAD job with no sentinel still ages.
+ */
+static gint64
+job_finished_at(LcSubagent  *self,
+                const gchar *job_id,
+                gint64       started_at)
+{
+    g_autofree gchar *done_path = job_done_path(self, job_id);
+    g_autofree gchar *out_path  = NULL;
+    GStatBuf st;
+
+    if (g_stat(done_path, &st) == 0)
+        return (gint64)st.st_mtime;
+
+    out_path = job_out_path(self, job_id);
+    if (g_stat(out_path, &st) == 0)
+        return (gint64)st.st_mtime;
+
+    return started_at;
 }
 
 /*
@@ -979,16 +1036,19 @@ reap_locked(LcSubagent  *self,
 /* Public mutators                                                */
 /* ────────────────────────────────────────────────────────────── */
 
+typedef struct _PromptSpec PromptSpec;
+
 /* Defined below; the public entry points are thin wrappers over it. */
-static gchar *dispatch_internal(LcSubagent   *self,
-                                const gchar  *command,
-                                const gchar  *label,
-                                const gchar  *origin_channel,
-                                const gchar  *origin_room,
-                                const gchar  *origin_thread,
-                                const gchar  *session_key,
-                                gboolean      ephemeral,
-                                GError      **error);
+static gchar *dispatch_internal(LcSubagent       *self,
+                                const gchar      *command,
+                                const PromptSpec *prompt_spec,
+                                const gchar      *label,
+                                const gchar      *origin_channel,
+                                const gchar      *origin_room,
+                                const gchar      *origin_thread,
+                                const gchar      *session_key,
+                                gboolean          ephemeral,
+                                GError          **error);
 
 gchar *
 lc_subagent_dispatch_full(LcSubagent   *self,
@@ -1003,7 +1063,7 @@ lc_subagent_dispatch_full(LcSubagent   *self,
     /* Shell jobs always run in the workspace: an operator typing
      * `!subagent dispatch ls` means the agent's directory, not
      * libreclaw's source tree. */
-    return dispatch_internal(self, command, label, origin_channel,
+    return dispatch_internal(self, command, NULL, label, origin_channel,
                              origin_room, origin_thread, session_key,
                              FALSE, error);
 }
@@ -1035,22 +1095,38 @@ lc_subagent_dispatch(LcSubagent   *self,
                                      error);
 }
 
+/*
+ * A prompt job, before it has a job id.
+ *
+ * The worker invocation names the job's usage sidecar, so the command
+ * string cannot exist until the id does.  Rather than mint the id in two
+ * places, the prompt travels down as a spec and dispatch_internal()
+ * builds the command once it has everything.
+ */
+struct _PromptSpec {
+    const gchar *prompt;
+    const gchar *provider;   /* nullable: ai.providers alias or model id */
+};
+
 static gchar *
-dispatch_internal(LcSubagent   *self,
-                  const gchar  *command,
-                  const gchar  *label,
-                  const gchar  *origin_channel,
-                  const gchar  *origin_room,
-                  const gchar  *origin_thread,
-                  const gchar  *session_key,
-                  gboolean      ephemeral,
-                  GError      **error)
+dispatch_internal(LcSubagent       *self,
+                  const gchar      *command,
+                  const PromptSpec *prompt_spec,
+                  const gchar      *label,
+                  const gchar      *origin_channel,
+                  const gchar      *origin_room,
+                  const gchar      *origin_thread,
+                  const gchar      *session_key,
+                  gboolean          ephemeral,
+                  GError          **error)
 {
     gint lock_fd = -1;
     gchar *job_id = NULL;
     g_autofree gchar *state_path = NULL;
     g_autofree gchar *out_path = NULL;
     g_autofree gchar *done_path = NULL;
+    g_autofree gchar *usage_path = NULL;
+    g_autofree gchar *built_command = NULL;
     pid_t worker_pid = 0;
     gint64 now_secs;
     gint current;
@@ -1063,7 +1139,7 @@ dispatch_internal(LcSubagent   *self,
                     "ai.subagent is disabled in config.yaml");
         return NULL;
     }
-    if (command == NULL || command[0] == '\0') {
+    if (prompt_spec == NULL && (command == NULL || command[0] == '\0')) {
         g_set_error(error, LC_SUBAGENT_ERROR, LC_SUBAGENT_ERROR_INVALID_ARG,
                     "command must be non-empty");
         return NULL;
@@ -1108,6 +1184,24 @@ dispatch_internal(LcSubagent   *self,
     state_path = job_state_path(self, job_id);
     out_path   = job_out_path(self, job_id);
     done_path  = job_done_path(self, job_id);
+    usage_path = job_usage_path(self, job_id);
+
+    /* Only now can the worker be told where to write its usage. */
+    if (prompt_spec != NULL) {
+        built_command = lc_subagent_build_prompt_command(
+            prompt_spec->prompt, prompt_spec->provider,
+            usage_path, self->config_path, ephemeral);
+
+        if (built_command == NULL) {
+            g_set_error_literal(error, LC_SUBAGENT_ERROR,
+                                LC_SUBAGENT_ERROR_INVALID_ARG,
+                                "cannot build prompt command");
+            g_free(job_id);
+            release_lock(lock_fd);
+            return NULL;
+        }
+        command = built_command;
+    }
 
     /* Pre-create the out file so the test's result() succeeds even if
      * the worker hasn't yet been scheduled.  The worker O_TRUNC's. */
@@ -1440,6 +1534,7 @@ reap_locked(LcSubagent  *self,
         g_autofree gchar *state_path = NULL;
         g_autofree gchar *out_path = NULL;
         g_autofree gchar *done_path = NULL;
+        g_autofree gchar *usage_path = NULL;
         JobRecord rec = { 0 };
         LcSubagentStatus status = LC_SUBAGENT_STATUS_RUNNING;
         gsize n;
@@ -1459,6 +1554,7 @@ reap_locked(LcSubagent  *self,
         state_path = job_state_path(self, id);
         out_path   = job_out_path(self, id);
         done_path  = job_done_path(self, id);
+        usage_path = job_usage_path(self, id);
 
         if (ttl_seconds > 0) {
             gint64 age;
@@ -1466,10 +1562,18 @@ reap_locked(LcSubagent  *self,
                 g_clear_error(&local);
                 continue;
             }
-            /* Signed subtraction: a backwards clock (NTP / suspend) must
+            /*
+             * Age from when the job FINISHED, not when it started.
+             * Measuring from started_at meant any job that ran longer
+             * than the TTL was reaped the instant it completed, so its
+             * output was gone before anyone could read it -- which is
+             * the opposite of what a retention window is for.
+             *
+             * Signed subtraction: a backwards clock (NTP / suspend) must
              * not produce a huge unsigned age that triggers premature
-             * reap.  Negative age → treat as still-fresh. */
-            age = now_secs - rec.started_at;
+             * reap.  Negative age → treat as still-fresh.
+             */
+            age = now_secs - job_finished_at(self, id, rec.started_at);
             if (age < 0 || (guint64)age < ttl_seconds) {
                 job_record_clear(&rec);
                 continue;
@@ -1477,8 +1581,9 @@ reap_locked(LcSubagent  *self,
             job_record_clear(&rec);
         }
 
-        delete_if_exists(done_path, NULL);
-        delete_if_exists(out_path,  NULL);
+        delete_if_exists(done_path,  NULL);
+        delete_if_exists(out_path,   NULL);
+        delete_if_exists(usage_path, NULL);
         delete_if_exists(state_path, NULL);
         g_hash_table_remove(self->announced, id);
         reaped++;
@@ -1516,6 +1621,95 @@ lc_subagent_reap(LcSubagent  *self,
 
     release_lock(lock_fd);
     return ok;
+}
+
+gboolean
+lc_subagent_read_job_usage(LcSubagent   *self,
+                           const gchar  *job_id,
+                           gchar       **out_model,
+                           gint64       *out_input_tokens,
+                           gint64       *out_output_tokens)
+{
+    g_autofree gchar *path = NULL;
+    g_autoptr(JsonParser) parser = json_parser_new();
+    JsonObject *obj;
+    JsonNode   *root;
+
+    g_return_val_if_fail(LC_IS_SUBAGENT(self), FALSE);
+    g_return_val_if_fail(job_id != NULL, FALSE);
+    g_return_val_if_fail(out_input_tokens != NULL, FALSE);
+    g_return_val_if_fail(out_output_tokens != NULL, FALSE);
+
+    if (out_model != NULL)
+        *out_model = NULL;
+    *out_input_tokens  = 0;
+    *out_output_tokens = 0;
+
+    path = job_usage_path(self, job_id);
+
+    /*
+     * Every failure below is silent and returns FALSE.  A shell dispatch
+     * never writes this file at all, and a prompt job that finished its
+     * work but could not write it still did the work -- neither is worth
+     * a warning, and neither may be allowed to look like job failure.
+     */
+    if (!g_file_test(path, G_FILE_TEST_EXISTS))
+        return FALSE;
+
+    if (!json_parser_load_from_file(parser, path, NULL))
+        return FALSE;
+
+    root = json_parser_get_root(parser);
+    if (root == NULL || !JSON_NODE_HOLDS_OBJECT(root))
+        return FALSE;
+
+    obj = json_node_get_object(root);
+    if (!json_object_has_member(obj, "input_tokens") ||
+        !json_object_has_member(obj, "output_tokens"))
+        return FALSE;
+
+    *out_input_tokens =
+        json_object_get_int_member_with_default(obj, "input_tokens", 0);
+    *out_output_tokens =
+        json_object_get_int_member_with_default(obj, "output_tokens", 0);
+
+    if (out_model != NULL) {
+        const gchar *model;
+
+        model = json_object_get_string_member_with_default(obj, "model",
+                                                           NULL);
+        if (model != NULL && model[0] != '\0')
+            *out_model = g_strdup(model);
+    }
+
+    return TRUE;
+}
+
+gboolean
+lc_subagent_reap_expired(LcSubagent  *self,
+                         guint       *out_count,
+                         GError     **error)
+{
+    g_return_val_if_fail(LC_IS_SUBAGENT(self), FALSE);
+
+    /*
+     * A configured TTL of 0 means "keep job output indefinitely", not
+     * "reap everything".  It used to mean the latter, because the
+     * config value was handed straight to lc_subagent_reap(), where 0
+     * is the force-everything sentinel -- so setting the knob to zero
+     * silently deleted every job the moment it finished.
+     *
+     * The sentinel still means force-everything when an operator asks
+     * for it by name (`!subagent reap 0`).  That is a person choosing;
+     * this is a default misfiring.
+     */
+    if (self->job_ttl_seconds == 0) {
+        if (out_count != NULL)
+            *out_count = 0;
+        return TRUE;
+    }
+
+    return lc_subagent_reap(self, self->job_ttl_seconds, out_count, error);
 }
 
 /* ────────────────────────────────────────────────────────────── */
@@ -1603,8 +1797,10 @@ sweep(LcSubagent *self)
     }
 
     /* Reap only after announcing, so a handler that reads the job's
-     * output is guaranteed the files still exist. */
-    if (!self->reap_in_flight) {
+     * output is guaranteed the files still exist.  A configured TTL of
+     * 0 disables the automatic sweep entirely -- see
+     * lc_subagent_reap_expired(). */
+    if (!self->reap_in_flight && self->job_ttl_seconds > 0) {
         self->reap_in_flight = TRUE;
         lc_subagent_reap_async(self, self->job_ttl_seconds, NULL,
                                on_sweep_reap_finish, NULL);
@@ -1865,47 +2061,98 @@ lc_subagent_augment_prompt(LcSubagent *self, const gchar *body)
  */
 
 /*
- * The claude CLI, overridable via CLAUDE_CODE_PATH -- the same env var
- * ai-glib's claude-code client honours, so an operator whose claude is
- * not on PATH configures it once for both.
+ * The worker binary, overridable via LIBRECLAW_SUBAGENT_WORKER.
  *
- * It is also what lets tests exercise dispatch without spending tokens
- * on a real model call.
+ * Defaults to argv[0]'s directory rather than "libreclaw" on PATH: a
+ * daemon running out of build/debug must spawn *its own* worker, not
+ * whatever happens to be installed, or a job silently runs different
+ * code than the daemon that dispatched it.  Falls back to PATH when the
+ * executable cannot be located.
+ *
+ * The override is also what lets tests exercise dispatch without
+ * spending tokens on a real model call.
  */
-static const gchar *
-subagent_prompt_exe(void)
+static gchar *
+subagent_worker_exe(void)
 {
-    const gchar *override = g_getenv("CLAUDE_CODE_PATH");
+    const gchar *override = g_getenv("LIBRECLAW_SUBAGENT_WORKER");
+    g_autofree gchar *self_exe = NULL;
+    g_autofree gchar *dir = NULL;
+    gchar *candidate;
 
     if (override != NULL && override[0] != '\0')
-        return override;
+        return g_strdup(override);
 
-    return "claude";
+    self_exe = g_file_read_link("/proc/self/exe", NULL);
+    if (self_exe == NULL)
+        return g_strdup("libreclaw");
+
+    dir = g_path_get_dirname(self_exe);
+    candidate = g_build_filename(dir, "libreclaw", NULL);
+
+    if (g_file_test(candidate, G_FILE_TEST_IS_EXECUTABLE))
+        return candidate;
+
+    g_free(candidate);
+    return g_strdup("libreclaw");
 }
 
 gchar *
-lc_subagent_build_prompt_command(const gchar *prompt, const gchar *model)
+lc_subagent_build_prompt_command(const gchar *prompt,
+                                 const gchar *model,
+                                 const gchar *usage_path,
+                                 const gchar *config_path,
+                                 gboolean     ephemeral)
 {
+    g_autofree gchar *exe = NULL;
+    g_autofree gchar *q_exe = NULL;
     g_autofree gchar *q_prompt = NULL;
+    GString *cmd;
 
     g_return_val_if_fail(prompt != NULL, NULL);
     g_return_val_if_fail(prompt[0] != '\0', NULL);
 
+    exe      = subagent_worker_exe();
+    q_exe    = g_shell_quote(exe);
     q_prompt = g_shell_quote(prompt);
 
+    cmd = g_string_new(NULL);
+    g_string_append_printf(cmd, "%s subagent-run --prompt %s",
+                           q_exe, q_prompt);
+
     if (model != NULL && model[0] != '\0') {
-        /* The model is quoted too. It is usually a tame identifier, but
-         * it can reach here from a chat message, and "usually" is not a
-         * property to rely on when the result goes to a shell. */
+        /*
+         * Quoted like everything else here.  It is usually a tame
+         * identifier, but it can reach this point straight from a chat
+         * message, and "usually" is not a property to rely on when the
+         * result is handed to a shell.
+         *
+         * Passed through UNRESOLVED: the worker resolves it against
+         * ai.providers in its own process, which is what makes the chat
+         * and REST paths agree.  Resolving it here meant one caller
+         * pre-resolved and the other did not.
+         */
         g_autofree gchar *q_model = g_shell_quote(model);
 
-        return g_strdup_printf("%s -p %s --model %s"
-                               " --dangerously-skip-permissions",
-                               subagent_prompt_exe(), q_prompt, q_model);
+        g_string_append_printf(cmd, " --provider %s", q_model);
     }
 
-    return g_strdup_printf("%s -p %s --dangerously-skip-permissions",
-                           subagent_prompt_exe(), q_prompt);
+    if (usage_path != NULL && usage_path[0] != '\0') {
+        g_autofree gchar *q_usage = g_shell_quote(usage_path);
+
+        g_string_append_printf(cmd, " --usage-file %s", q_usage);
+    }
+
+    if (config_path != NULL && config_path[0] != '\0') {
+        g_autofree gchar *q_config = g_shell_quote(config_path);
+
+        g_string_append_printf(cmd, " --config %s", q_config);
+    }
+
+    if (ephemeral)
+        g_string_append(cmd, " --ephemeral");
+
+    return g_string_free(cmd, FALSE);
 }
 
 gchar *
@@ -1920,7 +2167,7 @@ lc_subagent_dispatch_prompt(LcSubagent   *self,
                             gboolean      ephemeral,
                             GError      **error)
 {
-    g_autofree gchar *command = NULL;
+    PromptSpec spec = { 0 };
 
     g_return_val_if_fail(LC_IS_SUBAGENT(self), NULL);
 
@@ -1931,20 +2178,15 @@ lc_subagent_dispatch_prompt(LcSubagent   *self,
         return NULL;
     }
 
-    command = lc_subagent_build_prompt_command(prompt, model);
-    if (command == NULL) {
-        g_set_error_literal(error, LC_SUBAGENT_ERROR,
-                            LC_SUBAGENT_ERROR_INVALID_ARG,
-                            "cannot build prompt command");
-        return NULL;
-    }
+    spec.prompt   = prompt;
+    spec.provider = model;
 
     /*
      * Deliberately the same permission surface as dispatch(): a spawned
      * agent has tool access, so this is not a safer subset. It is safer
      * *quoting*, which is a different claim.
      */
-    return dispatch_internal(self, command, label, origin_channel,
+    return dispatch_internal(self, NULL, &spec, label, origin_channel,
                              origin_room, origin_thread, session_key,
                              ephemeral, error);
 }

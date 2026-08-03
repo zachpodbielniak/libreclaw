@@ -1,0 +1,61 @@
+/*
+ * lc-client-factory.h - AiCliClient construction from a cli_type
+ *
+ * Copyright (C) 2026
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ *
+ * This file is part of libreclaw.
+ *
+ * Building the right AiCliClient subclass for a backend used to be
+ * inlined in lc_session_swap_cli_client(), so a session was the only
+ * thing that could make one.  Prompt subagent jobs need an identically
+ * configured client in a separate process; sharing the construction is
+ * what keeps the two from drifting.
+ *
+ * Since: 0.25.9
+ */
+
+#pragma once
+
+#if !defined(LC_INSIDE) && !defined(LC_COMPILATION)
+#error "Only <libreclaw.h> can be included directly."
+#endif
+
+#include <glib-object.h>
+#include <ai-glib.h>
+
+G_BEGIN_DECLS
+
+/**
+ * lc_client_factory_new:
+ * @cli_type: (nullable): "claude-code", "claude-tmux" or "opencode".
+ *   %NULL and anything unrecognised mean "claude-code"
+ * @model: (nullable): the model identifier
+ * @system_prompt: (nullable): system prompt, or %NULL for none
+ * @workspace: (nullable): working directory, or %NULL to inherit the
+ *   caller's
+ * @session_persistence: whether the client should resume a prior
+ *   conversation.  Sessions want this; a one-shot job does not
+ *
+ * Creates and configures an #AiCliClient.  Permission prompts are
+ * skipped on every backend -- a detached or gateway-driven agent has
+ * nobody to answer them, and being able to edit files is the point.
+ *
+ * The caller is responsible for anything backend-specific beyond this:
+ * lc-session connects the claude-code compaction signal itself, and
+ * lc-app pushes the tmux tuning knobs from config.
+ *
+ * Returns: (transfer full): a new #AiCliClient
+ *
+ * Since: 0.25.9
+ */
+AiCliClient *
+lc_client_factory_new(
+    const gchar *cli_type,
+    const gchar *model,
+    const gchar *system_prompt,
+    const gchar *workspace,
+    gboolean     session_persistence
+);
+
+G_END_DECLS

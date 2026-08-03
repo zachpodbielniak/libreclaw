@@ -57,6 +57,7 @@
 #include "guardian/lc-guardian-manager.h"
 
 #include "session/lc-session-key.h"
+#include "session/lc-client-factory.h"
 #include "session/lc-session.h"
 #include "session/lc-session-manager.h"
 #include "session/lc-message-tracker.h"
@@ -64,6 +65,7 @@
 #include "config/lc-config.h"
 #include "config/lc-room-config.h"
 #include "config/lc-provider-config.h"
+#include "config/lc-provider-resolve.h"
 #include "config/lc-audio-config.h"
 #include "config/lc-attachments-config.h"
 
