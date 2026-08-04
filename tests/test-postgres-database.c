@@ -71,6 +71,167 @@ create_test_db(void)
 }
 
 /* ================================================================= */
+/* Tests: connection recovery                                         */
+/* ================================================================= */
+
+/*
+ * Kill @victim's server-side backend from a second connection, the way
+ * a PostgreSQL restart or an admin pg_terminate_backend() would.
+ *
+ * The statement runs on its own connection and excludes itself, so
+ * everything else attached to this database -- including @victim -- is
+ * disconnected.  That is exactly the production event: the client is
+ * left holding a socket the server has closed.
+ */
+static void
+kill_other_backends(void)
+{
+    const gchar        *cs = get_connstr();
+    LcPostgresDatabase *killer;
+    GError             *error = NULL;
+
+    g_assert_nonnull(cs);
+
+    killer = lc_postgres_database_new();
+    g_assert_true(lc_database_open(LC_DATABASE(killer), cs, &error));
+    g_assert_no_error(error);
+
+    lc_database_exec(LC_DATABASE(killer),
+        "SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
+        "WHERE datname = current_database() AND pid <> pg_backend_pid()",
+        NULL);
+
+    lc_database_close(LC_DATABASE(killer));
+    g_object_unref(killer);
+}
+
+/*
+ * The regression this exists for.
+ *
+ * libpq connections do not survive the server going away and do not
+ * repair themselves, and PQstatus() was consulted exactly once, at open.
+ * So a PostgreSQL restart under a running daemon left every subsequent
+ * write failing with "no connection to the server" until libreclaw was
+ * restarted -- silently, with the daemon otherwise healthy. Observed in
+ * production as a nine-hour hole in token usage, audit entries, session
+ * saves and message tracking.
+ *
+ * Asserting that a write works is not enough; it has to work AFTER the
+ * connection has actually been destroyed.
+ *
+ * The brief wait is not padding. libpq learns the peer is gone when the
+ * EOF is delivered, not when the backend dies, so a connection killed
+ * microseconds ago still reports CONNECTION_OK. Every real outage is
+ * seconds to hours old by the time the next statement runs; this waits
+ * so the test exercises that case rather than a race no production
+ * workload sits in.
+ */
+static void
+test_pg_reconnect_survives_backend_kill(void)
+{
+    LcDatabase *db = create_test_db();
+    GError     *error = NULL;
+
+    if (db == NULL)
+        return;   /* skipped: no test connstr */
+
+    g_assert_true(lc_database_save_session(db, "s:before", "ai-1",
+                                           "@u", "matrix", "!r",
+                                           "before", 1000, &error));
+    g_assert_no_error(error);
+
+    kill_other_backends();
+    g_usleep(2 * G_USEC_PER_SEC);
+
+    /* Before the fix this failed with "no connection to the server" --
+     * and would have kept failing forever. */
+    g_assert_true(lc_database_save_session(db, "s:after", "ai-2",
+                                           "@u", "matrix", "!r",
+                                           "after", 2000, &error));
+    g_assert_no_error(error);
+
+    /* A second write, to prove the reset left a usable connection
+     * rather than a single-shot recovery. */
+    g_assert_true(lc_database_save_session(db, "s:after2", "ai-3",
+                                           "@u", "matrix", "!r",
+                                           "after2", 3000, &error));
+    g_assert_no_error(error);
+
+    g_assert_true(lc_database_is_open(db));
+
+    lc_database_close(db);
+    g_object_unref(db);
+}
+
+/*
+ * The pathological case the design deliberately does not paper over: a
+ * write issued in the same instant the server dies.
+ *
+ * That one write is lost -- its failure is what marks the connection
+ * dead -- and retrying it automatically would risk duplicating a row
+ * that may already have committed. What must NOT happen is the old
+ * behaviour, where everything after it was lost too. So: the first
+ * write's outcome is not asserted; the recovery is.
+ */
+static void
+test_pg_reconnect_after_in_flight_loss(void)
+{
+    LcDatabase *db = create_test_db();
+    GError     *error = NULL;
+
+    if (db == NULL)
+        return;
+
+    kill_other_backends();
+
+    /* May succeed or fail depending on where the EOF landed; either is
+     * correct, and neither is what this tests. */
+    lc_database_save_session(db, "s:racy", "ai-0", "@u", "matrix", "!r",
+                             "racy", 500, NULL);
+    g_clear_error(&error);
+
+    /* The next one must work. */
+    g_assert_true(lc_database_save_session(db, "s:recovered", "ai-1",
+                                           "@u", "matrix", "!r",
+                                           "recovered", 1000, &error));
+    g_assert_no_error(error);
+
+    lc_database_close(db);
+    g_object_unref(db);
+}
+
+/* Reads go through the same path and must recover identically -- and
+ * the row written before the kill is still there, so recovery is a
+ * reconnect and not a silently fresh, empty database. */
+static void
+test_pg_reconnect_reads_too(void)
+{
+    LcDatabase *db = create_test_db();
+    GError     *error = NULL;
+    GPtrArray  *rows;
+
+    if (db == NULL)
+        return;
+
+    g_assert_true(lc_database_save_session(db, "s:persisted", "ai-1",
+                                           "@u", "matrix", "!r",
+                                           "persisted", 1000, &error));
+    g_assert_no_error(error);
+
+    kill_other_backends();
+    g_usleep(2 * G_USEC_PER_SEC);
+
+    rows = lc_database_load_sessions(db, &error);
+    g_assert_no_error(error);
+    g_assert_nonnull(rows);
+    g_assert_cmpuint(rows->len, ==, 1);
+    g_ptr_array_unref(rows);
+
+    lc_database_close(db);
+    g_object_unref(db);
+}
+
+/* ================================================================= */
 /* Tests: lifecycle                                                   */
 /* ================================================================= */
 
@@ -1059,6 +1220,13 @@ main(int argc, char *argv[])
                     test_pg_inbox_query_filters_and_order);
     g_test_add_func("/database/postgres/inbox/awkward-text",
                     test_pg_inbox_awkward_text);
+
+    g_test_add_func("/database/postgres/reconnect/survives-backend-kill",
+                    test_pg_reconnect_survives_backend_kill);
+    g_test_add_func("/database/postgres/reconnect/in-flight-loss",
+                    test_pg_reconnect_after_in_flight_loss);
+    g_test_add_func("/database/postgres/reconnect/reads-too",
+                    test_pg_reconnect_reads_too);
 
     g_test_add_func("/database/postgres/exec/raw-sql",
                     test_pg_exec_raw_sql);

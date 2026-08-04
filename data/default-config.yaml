@@ -630,6 +630,17 @@ session:
 #   libreclaw migrate --from sqlite --to postgres
 #   libreclaw migrate --from postgres --to sqlite
 #
+# The PostgreSQL connection reconnects itself (0.25.11+).  If the server
+# restarts under a running daemon, the next statement notices the dead
+# socket and re-establishes the connection.  Before that it did not:
+# every write failed with "no connection to the server" until libreclaw
+# was restarted, silently, while the daemon looked healthy.
+#
+# One write is still lost per outage -- the one in flight when the server
+# went away.  It is not retried on purpose: a statement that was already
+# sent may have committed before the connection dropped, and re-sending
+# would duplicate rows in tables that have no key to collide on.
+#
 # database:
 #   provider: postgres
 #   credentials_file: "~/.libreclaw/credentials/postgres-credentials.yaml"

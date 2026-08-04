@@ -9,6 +9,7 @@
 
 #include "libreclaw.h"
 #include <libpq-fe.h>
+#include <poll.h>
 #include <string.h>
 
 /* ================================================================= */
@@ -130,6 +131,8 @@ struct _LcPostgresDatabase
     GObject   parent_instance;
     PGconn   *conn;
     GMutex    lock;   /* serialize all PGconn access (not thread-safe) */
+    guint     conn_failures;  /* consecutive reconnect failures, for
+                               * backing off the log during an outage */
 };
 
 static void lc_postgres_database_iface_init(LcDatabaseInterface *iface);
@@ -154,6 +157,179 @@ static const gchar *
 null_safe(const gchar *s)
 {
     return s ? s : "";
+}
+
+/* ------------------------------------------------------------------ */
+/* Connection recovery                                                 */
+/* ------------------------------------------------------------------ */
+
+/*
+ * Ask whether the peer is still there, without sending anything.
+ *
+ * PQstatus() cannot answer this: it reports the last state libpq
+ * observed, not the state of the socket, so a terminated backend still
+ * reads CONNECTION_OK until something tries to use the connection and
+ * the I/O fails.  A first version of this consulted only PQstatus() and
+ * recovered nothing at all.
+ *
+ * PQconsumeInput() can answer it -- it is non-blocking, and on a peer
+ * that has closed the socket it returns 0 and marks the connection
+ * CONNECTION_BAD.  But one call is not enough, which is the subtlety
+ * that made this take three attempts: a terminated backend first sends
+ * a FATAL notice and only then closes.  The first PQconsumeInput()
+ * successfully reads that notice and returns 1 -- looking, from here,
+ * exactly like a healthy connection.  The EOF is the byte after it.
+ *
+ * So drain: consume while the kernel says there is something to read.
+ * poll() with a zero timeout is what keeps this honest, and cheap --
+ * on a healthy idle connection it reports nothing pending and we make
+ * no libpq call at all, so the common path costs one syscall rather
+ * than a speculative read per statement.
+ *
+ * The iteration bound is a backstop against a socket that is
+ * continuously readable; it is not expected to be reached.
+ */
+static gboolean
+pg_socket_still_alive(PGconn *conn)
+{
+    gint fd = PQsocket(conn);
+    gint i;
+
+    if (fd < 0)
+        return FALSE;
+
+    for (i = 0; i < 8; i++) {
+        struct pollfd pfd;
+
+        pfd.fd      = fd;
+        pfd.events  = POLLIN;
+        pfd.revents = 0;
+
+        if (poll(&pfd, 1, 0) <= 0)
+            return TRUE;    /* nothing pending; as far as we can tell, alive */
+
+        if (!PQconsumeInput(conn))
+            return FALSE;   /* peer closed */
+
+        if (PQstatus(conn) != CONNECTION_OK)
+            return FALSE;
+    }
+
+    return TRUE;
+}
+
+/*
+ * A libpq connection does not survive the server going away, and it does
+ * not repair itself.  PQstatus() used to be consulted exactly once, at
+ * open, so a PostgreSQL restart under a running daemon left every
+ * subsequent write failing with "no connection to the server" until
+ * somebody restarted libreclaw.  Nothing surfaced: token usage, audit
+ * entries, session saves, message tracking and inbox writes all silently
+ * stopped persisting while the daemon looked healthy.  Observed in
+ * production as a nine-hour hole.
+ *
+ * So: check the connection before every statement and PQreset() it when
+ * it has died.
+ *
+ * Deliberately BEFORE the statement and never after.  A reset-and-retry
+ * around a failed exec looks tempting and is wrong: once a statement has
+ * been sent, a lost connection leaves it genuinely unknown whether the
+ * server applied it, and re-sending would duplicate INSERTs -- extra
+ * token_usage rows, extra audit entries, none of which have a unique
+ * key to collide on.  Checking first is unambiguous, because a statement
+ * that was never sent cannot have committed.
+ *
+ * The cost of that choice is exactly one lost write: the one in flight
+ * at the instant the server goes away, whose failure is what marks the
+ * connection dead for the check below.  Every statement after it
+ * reconnects and succeeds.  Losing one row per outage in exchange for
+ * never inventing one is the right side of that trade, and it is still
+ * an enormous improvement on losing every row until a human notices.
+ *
+ * Caller must hold self->lock.
+ */
+static gboolean
+pg_ensure_connected(LcPostgresDatabase *self)
+{
+    if (self->conn == NULL)
+        return FALSE;
+
+    if (PQstatus(self->conn) == CONNECTION_OK)
+        (void) pg_socket_still_alive(self->conn);
+
+    if (PQstatus(self->conn) == CONNECTION_OK) {
+        if (self->conn_failures > 0) {
+            g_message("PostgreSQL: connection restored after %u failed "
+                      "statement(s)", self->conn_failures);
+            self->conn_failures = 0;
+        }
+        return TRUE;
+    }
+
+    PQreset(self->conn);
+
+    if (PQstatus(self->conn) == CONNECTION_OK) {
+        g_message("PostgreSQL: connection lost and re-established%s",
+                  self->conn_failures > 0 ? " (writes resume)" : "");
+        self->conn_failures = 0;
+        return TRUE;
+    }
+
+    /*
+     * Still down.  Log the first failure and then back off
+     * geometrically: an outage lasting hours would otherwise write one
+     * line per attempted statement, which is how the last one got lost
+     * in the noise.
+     */
+    self->conn_failures++;
+    if (self->conn_failures == 1 ||
+        (self->conn_failures & (self->conn_failures - 1)) == 0)
+    {
+        g_warning("PostgreSQL: connection is down and could not be "
+                  "re-established (%u consecutive failures): %s",
+                  self->conn_failures, PQerrorMessage(self->conn));
+    }
+    return FALSE;
+}
+
+/*
+ * PQexec()/PQexecParams() with the connection checked first.
+ *
+ * Signature-compatible with the libpq calls they replace, so the call
+ * sites differ only in the function name -- there are two dozen of them
+ * and a reshaped signature would be two dozen chances to get a
+ * parameter order wrong.
+ *
+ * Returns NULL when the connection cannot be restored.  Callers need no
+ * new branch for that: PQresultStatus(NULL) is PGRES_FATAL_ERROR and
+ * PQclear(NULL) is a no-op, so the existing error paths handle it, and
+ * PQerrorMessage() still reports why.
+ */
+static PGresult *
+pg_exec(LcPostgresDatabase *self, const gchar *sql)
+{
+    if (!pg_ensure_connected(self))
+        return NULL;
+
+    return PQexec(self->conn, sql);
+}
+
+static PGresult *
+pg_exec_params(LcPostgresDatabase *self,
+               const char         *command,
+               int                 n_params,
+               const Oid          *param_types,
+               const char *const  *param_values,
+               const int          *param_lengths,
+               const int          *param_formats,
+               int                 result_format)
+{
+    if (!pg_ensure_connected(self))
+        return NULL;
+
+    return PQexecParams(self->conn, command, n_params, param_types,
+                        param_values, param_lengths, param_formats,
+                        result_format);
 }
 
 /*
@@ -265,7 +441,7 @@ postgres_exec(LcDatabase *base, const gchar *sql, GError **error)
     g_return_val_if_fail(self->conn != NULL, FALSE);
 
     g_mutex_lock(&self->lock);
-    res = PQexec(self->conn, sql);
+    res = pg_exec(self, sql);
     if (PQresultStatus(res) != PGRES_COMMAND_OK &&
         PQresultStatus(res) != PGRES_TUPLES_OK)
     {
@@ -315,7 +491,7 @@ postgres_save_session(
     params[6] = created_str;
 
     g_mutex_lock(&self->lock);
-    res = PQexecParams(self->conn,
+    res = pg_exec_params(self,
         "INSERT INTO sessions "
         "(session_key, ai_session_id, sender, channel, room, "
         " prompt_preview, created_at, active) "
@@ -353,7 +529,7 @@ postgres_load_sessions(LcDatabase *base, GError **error)
     g_return_val_if_fail(self->conn != NULL, NULL);
 
     g_mutex_lock(&self->lock);
-    res = PQexecParams(self->conn,
+    res = pg_exec_params(self,
         "SELECT session_key, ai_session_id, sender, channel, room, "
         "       prompt_preview, created_at "
         "FROM sessions WHERE active = 1",
@@ -402,7 +578,7 @@ postgres_remove_session(
     params[0] = session_key;
 
     g_mutex_lock(&self->lock);
-    res = PQexecParams(self->conn,
+    res = pg_exec_params(self,
         "UPDATE sessions SET active = 0 WHERE session_key = $1",
         1, NULL, params, NULL, NULL, 0);
 
@@ -450,7 +626,7 @@ postgres_save_archived_session(
     params[4] = closed_str;
 
     g_mutex_lock(&self->lock);
-    res = PQexecParams(self->conn,
+    res = pg_exec_params(self,
         "INSERT INTO archived_sessions "
         "(key, ai_session_id, prompt_preview, created_at, closed_at) "
         "VALUES ($1, $2, $3, $4, $5)",
@@ -479,7 +655,7 @@ postgres_load_archived_sessions(LcDatabase *base, GError **error)
     g_return_val_if_fail(self->conn != NULL, NULL);
 
     g_mutex_lock(&self->lock);
-    res = PQexecParams(self->conn,
+    res = pg_exec_params(self,
         "SELECT key, ai_session_id, prompt_preview, created_at, closed_at "
         "FROM archived_sessions ORDER BY closed_at DESC",
         0, NULL, NULL, NULL, NULL, 0);
@@ -524,7 +700,7 @@ postgres_remove_archived_session(
     params[0] = ai_session_id;
 
     g_mutex_lock(&self->lock);
-    res = PQexecParams(self->conn,
+    res = pg_exec_params(self,
         "DELETE FROM archived_sessions WHERE ai_session_id = $1",
         1, NULL, params, NULL, NULL, 0);
 
@@ -576,7 +752,7 @@ postgres_save_message(
     params[7] = received_str;
 
     g_mutex_lock(&self->lock);
-    res = PQexecParams(self->conn,
+    res = pg_exec_params(self,
         "INSERT INTO messages "
         "(id, session_key, ai_session_id, channel, room, sender, "
         " body_preview, received_at) "
@@ -614,7 +790,7 @@ postgres_load_messages(LcDatabase *base, GError **error)
     g_return_val_if_fail(self->conn != NULL, NULL);
 
     g_mutex_lock(&self->lock);
-    res = PQexecParams(self->conn,
+    res = pg_exec_params(self,
         "SELECT id, session_key, ai_session_id, channel, room, "
         "       sender, body_preview, received_at "
         "FROM messages ORDER BY received_at ASC",
@@ -663,7 +839,7 @@ postgres_remove_message(
     params[0] = id;
 
     g_mutex_lock(&self->lock);
-    res = PQexecParams(self->conn,
+    res = pg_exec_params(self,
         "DELETE FROM messages WHERE id = $1",
         1, NULL, params, NULL, NULL, 0);
 
@@ -690,7 +866,7 @@ postgres_load_next_seq(LcDatabase *base)
         return 1;
 
     g_mutex_lock(&self->lock);
-    res = PQexecParams(self->conn,
+    res = pg_exec_params(self,
         "SELECT value FROM metadata WHERE key = 'next_seq'",
         0, NULL, NULL, NULL, NULL, 0);
 
@@ -732,7 +908,7 @@ postgres_save_next_seq(LcDatabase *base, guint seq, GError **error)
     params[0] = val;
 
     g_mutex_lock(&self->lock);
-    res = PQexecParams(self->conn,
+    res = pg_exec_params(self,
         "INSERT INTO metadata (key, value) VALUES ('next_seq', $1) "
         "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
         1, NULL, params, NULL, NULL, 0);
@@ -784,7 +960,7 @@ postgres_add_audit_entry(
     params[6] = detail;
 
     g_mutex_lock(&self->lock);
-    res = PQexecParams(self->conn,
+    res = pg_exec_params(self,
         "INSERT INTO audit_log "
         "(timestamp, action, channel, room, sender, session_key, detail) "
         "VALUES ($1, $2, $3, $4, $5, $6, $7)",
@@ -857,7 +1033,7 @@ postgres_query_audit(
     }
 
     g_mutex_lock(&self->lock);
-    res = PQexecParams(self->conn, sql->str,
+    res = pg_exec_params(self, sql->str,
                        (gint)param_values->len, NULL,
                        (const gchar * const *)param_values->pdata,
                        NULL, NULL, 0);
@@ -953,7 +1129,7 @@ postgres_add_skill_run(
     params[8] = detail;
 
     g_mutex_lock(&self->lock);
-    res = PQexecParams(self->conn,
+    res = pg_exec_params(self,
         "INSERT INTO skill_runs "
         "(recorded_at, skill_name, session_key, channel, room, sender, "
         " trigger_matched, outcome, detail) "
@@ -1022,7 +1198,7 @@ postgres_query_skill_runs(
     }
 
     g_mutex_lock(&self->lock);
-    res = PQexecParams(self->conn, sql->str,
+    res = pg_exec_params(self, sql->str,
                        (gint)param_values->len, NULL,
                        (const gchar * const *)param_values->pdata,
                        NULL, NULL, 0);
@@ -1108,7 +1284,7 @@ postgres_add_token_usage(
     params[8] = cost_str;
 
     g_mutex_lock(&self->lock);
-    res = PQexecParams(self->conn,
+    res = pg_exec_params(self,
         "INSERT INTO token_usage "
         "(recorded_at, session_key, channel, room, provider, model, "
         " input_tokens, output_tokens, cost_usd_micros) "
@@ -1177,7 +1353,7 @@ postgres_query_token_usage(
     }
 
     g_mutex_lock(&self->lock);
-    res = PQexecParams(self->conn, sql->str,
+    res = pg_exec_params(self, sql->str,
                        (gint)param_values->len, NULL,
                        (const gchar * const *)param_values->pdata,
                        NULL, NULL, 0);
@@ -1289,7 +1465,7 @@ postgres_add_inbox_item(
     g_mutex_lock(&self->lock);
     /* RETURNING id rather than a follow-up lastval(): the caller needs
      * the id and a second round trip could race another writer. */
-    res = PQexecParams(self->conn,
+    res = pg_exec_params(self,
         "INSERT INTO inbox_items "
         "(created_at, updated_at, session_key, agent, kind, title, body, "
         " state, priority, due_at, links, answered_at, answer) "
@@ -1364,7 +1540,7 @@ postgres_query_inbox_items(
     }
 
     g_mutex_lock(&self->lock);
-    res = PQexecParams(self->conn, sql->str,
+    res = pg_exec_params(self, sql->str,
                        (gint)param_values->len, NULL,
                        (const gchar * const *)param_values->pdata,
                        NULL, NULL, 0);
@@ -1406,7 +1582,7 @@ postgres_get_inbox_item(LcDatabase *base, gint64 id, GError **error)
     params[0] = id_str;
 
     g_mutex_lock(&self->lock);
-    res = PQexecParams(self->conn,
+    res = pg_exec_params(self,
         "SELECT " PG_INBOX_COLS " FROM inbox_items WHERE id = $1",
         1, NULL, params, NULL, NULL, 0);
 
@@ -1480,7 +1656,7 @@ postgres_update_inbox_item(
     g_ptr_array_add(param_values, id_str);
 
     g_mutex_lock(&self->lock);
-    res = PQexecParams(self->conn, sql->str,
+    res = pg_exec_params(self, sql->str,
                        (gint)param_values->len, NULL,
                        (const gchar * const *)param_values->pdata,
                        NULL, NULL, 0);
@@ -1524,7 +1700,7 @@ postgres_delete_inbox_item(LcDatabase *base, gint64 id, GError **error)
     params[0] = id_str;
 
     g_mutex_lock(&self->lock);
-    res = PQexecParams(self->conn,
+    res = pg_exec_params(self,
         "DELETE FROM inbox_items WHERE id = $1",
         1, NULL, params, NULL, NULL, 0);
 
