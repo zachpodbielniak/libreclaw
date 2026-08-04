@@ -399,8 +399,63 @@ $(OUTDIR)/tests/test-bridge-mcp-shim:  $(BRIDGE_MCP_BIN)
 # "pod-version.h: No such file" or "can't create ...o".  Build the bundled
 # static libraries to completion in a first serialized pass, then build the
 # rest of the tree with the dependencies already in place.
-.PHONY: all all-impl deps-static
+.PHONY: all all-impl deps-static check-submodules
+
+# Every bundled dependency, for the staleness check below.
+BUNDLED_SUBMODULES = $(AI_GLIB_DIR) $(YAML_GLIB_DIR) $(PODOMATION_DIR) \
+                     $(MCP_GLIB_DIR) $(HTMX_GLIB_DIR)
+
+#
+# Warn when a bundled dependency is BEHIND the commit this tree records.
+#
+# `git pull` does not update submodules unless submodule.recurse is set,
+# and it is not set by default.  So a perfectly ordinary pull leaves
+# deps/ at whatever it was, the build links that older code without
+# complaint, and the resulting binary does not behave like its source.
+# That has now twice produced a bug report against a fix that was
+# already committed -- the second time costing an evening and five
+# failed production jobs -- with nothing anywhere saying why.
+#
+# Deliberately only fires when the submodule is behind, never when it is
+# AHEAD: working in a dependency and bumping the gitlink afterwards is
+# the normal way to change one, and a warning on every build during that
+# is noise that trains people to ignore it.  "Behind" means the recorded
+# commit is not reachable from the submodule's HEAD.
+#
+# A warning rather than an error for the same reason.  Silent is the
+# failure mode being fixed here; blocking someone mid-change is not an
+# improvement on it.
+#
+check-submodules:
+	@git rev-parse --git-dir >/dev/null 2>&1 || exit 0; \
+	stale=""; \
+	for d in $(BUNDLED_SUBMODULES); do \
+	    want=`git rev-parse "HEAD:$$d" 2>/dev/null` || continue; \
+	    [ -d "$$d/.git" ] || [ -f "$$d/.git" ] || continue; \
+	    git -C "$$d" cat-file -e "$$want^{commit}" 2>/dev/null || { \
+	        stale="$$stale $$d"; continue; }; \
+	    git -C "$$d" merge-base --is-ancestor "$$want" HEAD 2>/dev/null || \
+	        stale="$$stale $$d"; \
+	done; \
+	if [ -n "$$stale" ]; then \
+	    echo ""; \
+	    echo "  ============================================================"; \
+	    echo "  WARNING: bundled dependencies are BEHIND this tree:"; \
+	    for d in $$stale; do echo "      $$d"; done; \
+	    echo ""; \
+	    echo "  You are about to build against older dependency code than"; \
+	    echo "  this commit records, so the binary will not behave like its"; \
+	    echo "  source.  Fix with:"; \
+	    echo ""; \
+	    echo "      git submodule update --init --recursive"; \
+	    echo ""; \
+	    echo "  ('git pull' does not do this unless submodule.recurse is set.)"; \
+	    echo "  ============================================================"; \
+	    echo ""; \
+	fi
+
 all:
+	@$(MAKE) --no-print-directory check-submodules
 	@$(MAKE) --no-print-directory deps-static
 	@$(MAKE) --no-print-directory pod-modules
 	@$(MAKE) --no-print-directory all-impl
@@ -512,6 +567,7 @@ test: $(TEST_BINARIES)
 	done
 	@echo "Running build-system tests..."
 	@bash $(TESTDIR)/test-gir-autodetect.sh || exit 1
+	@bash $(TESTDIR)/test-submodule-check.sh || exit 1
 	@echo "All tests passed!"
 
 .PHONY: test-verbose
@@ -523,6 +579,7 @@ test-verbose: $(TEST_BINARIES)
 	done
 	@echo "Running build-system tests..."
 	@bash $(TESTDIR)/test-gir-autodetect.sh || exit 1
+	@bash $(TESTDIR)/test-submodule-check.sh || exit 1
 	@echo "All tests passed!"
 
 # Installation
