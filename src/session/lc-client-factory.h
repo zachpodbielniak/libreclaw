@@ -58,4 +58,29 @@ lc_client_factory_new(
     gboolean     session_persistence
 );
 
+/**
+ * lc_client_factory_apply_config:
+ * @client: (nullable): the #AiCliClient to tune
+ * @config: (nullable): the #LcConfig to read
+ *
+ * Applies every `ai.tmux.*` and `ai.process_timeout_ms` knob to @client.
+ *
+ * Separate from lc_client_factory_new() because a session's client is
+ * built by #LcSession, which deliberately knows nothing about #LcConfig,
+ * and tuned by #LcApp afterwards.  Shared rather than left in #LcApp
+ * because a prompt subagent job builds its client in a different process
+ * and has to arrive at the same settings -- otherwise a configured retry
+ * budget, backoff policy or tmux socket applies to chat turns and
+ * silently not to background jobs.
+ *
+ * %NULL for either argument is a no-op.
+ *
+ * Since: 0.25.13
+ */
+void
+lc_client_factory_apply_config(
+    AiCliClient *client,
+    LcConfig    *config
+);
+
 G_END_DECLS

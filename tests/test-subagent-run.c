@@ -179,6 +179,14 @@ run_worker(Fixture      *f,
     envp = g_environ_setenv(envp, "FAKE_ARGV_LOG", f->argv_log, TRUE);
 
     /*
+     * Pin a UTF-8 locale rather than inheriting whatever the harness
+     * has.  The non-ASCII case below is meaningless if the child ends up
+     * in the C locale for an unrelated reason, and it would fail
+     * spuriously on a machine whose LANG is unset.
+     */
+    envp = g_environ_setenv(envp, "LC_ALL", "C.UTF-8", TRUE);
+
+    /*
      * Always capture both streams, even when the caller does not want
      * them: letting the child's stdout through would interleave the
      * model reply with this binary's own TAP output, which a harness
@@ -627,6 +635,143 @@ test_hostile_prompt_survives_the_shell(Fixture       *f,
     g_unsetenv("LIBRECLAW_SUBAGENT_WORKER");
 }
 
+
+/*
+ * Non-ASCII prompts.
+ *
+ * GOption converts argv from the locale encoding, and GLib takes that
+ * encoding from the C runtime locale -- which stays "C", i.e. ASCII,
+ * until something calls setlocale().  Nothing did, so every prompt
+ * containing an em dash, a curly quote, an accent or an emoji died with
+ * "Invalid byte sequence in conversion input" no matter what $LANG said.
+ *
+ * It only became reachable when prompt jobs moved from an exec'd
+ * `claude -p` (where the text was a shell string GOption never saw) to
+ * `libreclaw subagent-run --prompt <text>`.  Role prompts are full of em
+ * dashes, so in practice it took out every job at once.
+ */
+static void
+test_non_ascii_prompt_is_accepted(Fixture       *f,
+                                  gconstpointer  user_data)
+{
+    g_autofree gchar *sout = NULL;
+    g_autofree gchar *serr = NULL;
+    const gchar *args[] = { "--prompt",
+                            "summarise \xe2\x80\x94 the caf\xc3\xa9 report "
+                            "\xe2\x98\x95 \xe2\x80\x9cquoted\xe2\x80\x9d",
+                            "--config", NULL, NULL };
+
+    (void)user_data;
+    args[3] = f->config_path;
+
+    g_assert_cmpint(run_worker(f, args, &sout, &serr), ==, 0);
+    g_assert_nonnull(strstr(sout, "FAKE-REPLY"));
+    g_assert_null(strstr(serr, "Invalid byte sequence"));
+}
+
+/*
+ * The prompt must arrive at the model unmangled, not merely be accepted:
+ * a locale fix that let the bytes through but transliterated them would
+ * pass the check above and still corrupt every prompt.
+ */
+static void
+test_non_ascii_prompt_reaches_the_cli_intact(Fixture       *f,
+                                             gconstpointer  user_data)
+{
+    g_autofree gchar *captured = NULL;
+    g_autofree gchar *stdin_path = NULL;
+    g_autofree gchar *script = NULL;
+    const gchar *prompt =
+        "em \xe2\x80\x94 dash, caf\xc3\xa9, \xe2\x98\x95";
+    const gchar *args[] = { "--prompt", NULL, "--config", NULL, NULL };
+
+    (void)user_data;
+    args[1] = prompt;
+    args[3] = f->config_path;
+
+    /* Capture what actually lands on the CLI's stdin. */
+    stdin_path = g_build_filename(f->dir, "captured-stdin.txt", NULL);
+    script = g_strdup_printf(
+        "#!/bin/sh\n"
+        "cat > '%s'\n"
+        "printf '%%s' '{\"type\":\"result\",\"subtype\":\"success\","
+        "\"is_error\":false,\"result\":\"ok\","
+        "\"session_id\":\"s1\"}'\n",
+        stdin_path);
+    g_assert_true(g_file_set_contents(f->fake_cli, script, -1, NULL));
+    g_assert_cmpint(g_chmod(f->fake_cli, 0700), ==, 0);
+
+    g_assert_cmpint(run_worker(f, args, NULL, NULL), ==, 0);
+
+    g_assert_true(g_file_get_contents(stdin_path, &captured, NULL, NULL));
+    g_assert_nonnull(strstr(captured, prompt));
+}
+
+/* An emoji-only prompt is still a prompt, and is the case most likely to
+ * be dropped by a "strip anything non-ASCII" style fix. */
+static void
+test_emoji_only_prompt(Fixture       *f,
+                       gconstpointer  user_data)
+{
+    g_autofree gchar *sout = NULL;
+    const gchar *args[] = { "--prompt", "\xf0\x9f\xa6\x80\xf0\x9f\x94\xa5",
+                            "--config", NULL, NULL };
+
+    (void)user_data;
+    args[3] = f->config_path;
+
+    g_assert_cmpint(run_worker(f, args, &sout, NULL), ==, 0);
+    g_assert_nonnull(strstr(sout, "FAKE-REPLY"));
+}
+
+
+/*
+ * The worker must APPLY the config, not merely load it.
+ *
+ * The tmux knobs are invisible from out here -- they never reach argv --
+ * so this leans on ai.process_timeout_ms, which every backend honours:
+ * set it to 1 ms against a CLI that sleeps, and a worker that applied
+ * the config kills the call almost immediately while one that ignored it
+ * waits out ai-glib's 30-minute default.
+ *
+ * Without this, removing the apply_config() call from the worker broke
+ * nothing any test could see -- which is precisely how the setting went
+ * missing for prompt jobs in the first place.
+ */
+static void
+test_worker_applies_process_timeout(Fixture       *f,
+                                    gconstpointer  user_data)
+{
+    static const gchar slow[] = "#!/bin/sh\ncat >/dev/null 2>&1\nsleep 60\n";
+    const gchar *args[] = { "--prompt", "hi", "--config", NULL, NULL };
+    gint64 start;
+    gint64 elapsed_ms;
+    gint status;
+
+    (void)user_data;
+    args[3] = f->config_path;
+
+    write_config(f,
+        "ai:\n"
+        "  default: \"sonnet\"\n"
+        "  process_timeout_ms: 1\n"
+        "  providers:\n"
+        "    - name: \"sonnet\"\n"
+        "      provider: \"claude-code\"\n"
+        "      model: \"claude-sonnet-5\"\n");
+
+    g_assert_true(g_file_set_contents(f->fake_cli, slow, -1, NULL));
+    g_assert_cmpint(g_chmod(f->fake_cli, 0700), ==, 0);
+
+    start  = g_get_monotonic_time();
+    status = run_worker(f, args, NULL, NULL);
+    elapsed_ms = (g_get_monotonic_time() - start) / 1000;
+
+    /* The turn was cut short rather than running the sleep out. */
+    g_assert_cmpint(status, !=, 0);
+    g_assert_cmpint(elapsed_ms, <, 30000);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -684,6 +829,19 @@ main(int argc, char *argv[])
                fixture_teardown);
     g_test_add("/lc/subagent-run/fail/unknown-flag", Fixture, NULL,
                fixture_setup, test_unknown_flag_fails, fixture_teardown);
+
+    g_test_add("/lc/subagent-run/locale/non-ascii-accepted", Fixture, NULL,
+               fixture_setup, test_non_ascii_prompt_is_accepted,
+               fixture_teardown);
+    g_test_add("/lc/subagent-run/locale/non-ascii-intact", Fixture, NULL,
+               fixture_setup, test_non_ascii_prompt_reaches_the_cli_intact,
+               fixture_teardown);
+    g_test_add("/lc/subagent-run/locale/emoji-only", Fixture, NULL,
+               fixture_setup, test_emoji_only_prompt, fixture_teardown);
+
+    g_test_add("/lc/subagent-run/config/process-timeout-applied", Fixture,
+               NULL, fixture_setup, test_worker_applies_process_timeout,
+               fixture_teardown);
 
     g_test_add("/lc/subagent-run/quoting/hostile-prompt", Fixture, NULL,
                fixture_setup, test_hostile_prompt_survives_the_shell,

@@ -56,3 +56,115 @@ lc_client_factory_new(
 
     return client;
 }
+
+/*
+ * Apply every ai.tmux.* / ai.process_timeout_ms knob to @client.
+ *
+ * Separate from lc_client_factory_new() because a session's client is
+ * built by LcSession, which deliberately knows nothing about LcConfig,
+ * and is then tuned by LcApp afterwards.  Shared rather than left in
+ * LcApp because a prompt subagent job builds its client in a different
+ * process entirely and has to arrive at the same settings.
+ *
+ * Leaving this behind in LcApp is exactly the bug 0.25.9 fixed for
+ * provider resolution and client construction and then reintroduced
+ * one layer up: prompt jobs silently ran on ai-glib's defaults, so a
+ * configured `max_prompt_send_attempts: 12` retried five times, an
+ * explicit `prompt_send_exponential_backoff: false` backed off
+ * exponentially anyway, and the job's tmux session landed on ai-glib's
+ * own socket instead of ours -- invisible to `tmux -L <ai.tmux.socket>`
+ * and to the orphan reaper that watches it.
+ *
+ * A %NULL @client or @config is a no-op, so callers need no guard.
+ */
+void
+lc_client_factory_apply_config(AiCliClient *client,
+                               LcConfig    *config)
+{
+    if (client == NULL || config == NULL)
+        return;
+
+    if (AI_IS_CLAUDE_TMUX_CLIENT(client))
+    {
+        AiClaudeTmuxClient *tc = AI_CLAUDE_TMUX_CLIENT(client);
+        g_autofree gchar *tmux_socket = NULL;
+        gint resend_ms;
+        gint max_attempts;
+        gint backoff_tri;
+        gint cmd_timeout_ms;
+
+        ai_claude_tmux_client_set_debug_preserve_tmux(
+            tc, lc_config_get_ai_debug_preserve_tmux(config));
+
+        /*
+         * ai.tmux.socket: run our sessions on our OWN tmux server.
+         * Unlike the knobs below this is pushed unconditionally —
+         * the accessor always returns a real socket name, and
+         * inheriting ai-glib's default here would just mean our
+         * sessions show up under a different name, not that they
+         * share the user's server.  What must never happen is
+         * landing on tmux's "default" socket, where killing our
+         * session can take the user's own sessions with it.
+         */
+        tmux_socket = lc_config_get_ai_tmux_socket(config);
+        ai_claude_tmux_client_set_socket_name(tc, tmux_socket);
+
+        /*
+         * ai.tmux.{prompt_resend_interval_ms,max_prompt_send_attempts,
+         *          prompt_send_exponential_backoff}:
+         * only push to the client when the user actually set them
+         * — otherwise leave the ai-glib defaults untouched.  Each
+         * accessor returns -1 when the YAML key is absent or
+         * unparseable; positive ints / 0|1 mean "explicitly set".
+         * Together these widen the submit-retry budget for resumed
+         * sessions whose JSONL transcript has grown large enough
+         * that claude can't render the resume picker and reload
+         * context inside the default 2 s × 5 window.
+         */
+        resend_ms = lc_config_get_ai_tmux_prompt_resend_interval_ms(
+            config);
+        if (resend_ms > 0)
+            ai_claude_tmux_client_set_prompt_resend_interval_ms(
+                tc, resend_ms);
+
+        max_attempts = lc_config_get_ai_tmux_max_prompt_send_attempts(
+            config);
+        if (max_attempts > 0)
+            ai_claude_tmux_client_set_max_prompt_send_attempts(
+                tc, max_attempts);
+
+        backoff_tri = lc_config_get_ai_tmux_prompt_send_exponential_backoff(
+            config);
+        if (backoff_tri >= 0)
+            ai_claude_tmux_client_set_prompt_send_exponential_backoff(
+                tc, backoff_tri != 0);
+
+        /*
+         * ai.tmux.command_timeout_ms: deadline on each tmux
+         * plumbing command (0 disables).  Absent key keeps the
+         * ai-glib default (30 s).
+         */
+        cmd_timeout_ms = lc_config_get_ai_tmux_command_timeout_ms(
+            config);
+        if (cmd_timeout_ms >= 0)
+            ai_claude_tmux_client_set_command_timeout_ms(
+                tc, cmd_timeout_ms);
+    }
+
+    /*
+     * ai.process_timeout_ms: wall-clock cap on one synchronous CLI
+     * subprocess run (0 disables).  Applies to every CLI client type;
+     * the tmux client simply never consults it (its own chat path is
+     * bounded by the knobs above).  Absent key keeps the ai-glib
+     * default (30 min).
+     */
+    {
+        gint process_timeout_ms;
+
+        process_timeout_ms = lc_config_get_ai_process_timeout_ms(
+            config);
+        if (client != NULL && process_timeout_ms >= 0)
+            ai_cli_client_set_process_timeout_ms(client,
+                                                 process_timeout_ms);
+    }
+}

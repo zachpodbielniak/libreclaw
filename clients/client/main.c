@@ -27,6 +27,7 @@
 #include <glib.h>
 #include <json-glib/json-glib.h>
 #include <stdio.h>
+#include <locale.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -1969,6 +1970,21 @@ main (int argc, char *argv[])
     gint            sub_argc;
     gchar         **sub_argv;
     const gchar    *sub_name;
+
+    /*
+     * GOption converts argv from the locale encoding, and GLib reads
+     * that encoding from the C runtime locale -- which stays "C", i.e.
+     * ASCII, until somebody calls setlocale().  Nobody did, so any
+     * argument containing an em dash, a curly quote, an accent or an
+     * emoji was rejected outright with "Invalid byte sequence in
+     * conversion input", no matter how correct $LANG was.
+     *
+     * LC_NUMERIC is deliberately pinned back to "C".  A locale that
+     * writes decimals with a comma would otherwise reach every "%f" we
+     * format, which is not a trade worth making to fix argv parsing.
+     */
+    setlocale(LC_ALL, "");
+    setlocale(LC_NUMERIC, "C");
 
     /* Load ~/.libreclaw/client.yaml before parsing CLI args so that
      * CLI flags can override the config values. */

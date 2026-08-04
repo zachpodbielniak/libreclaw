@@ -18,6 +18,7 @@
 
 #include <json-glib/json-glib.h>
 #include <libpq-fe.h>
+#include <locale.h>
 #include <stdlib.h>
 #include <sys/wait.h>
 #include <yaml-glib.h>
@@ -308,6 +309,21 @@ main(
     g_autoptr(GError) error = NULL;
     g_autoptr(LcApp) app = NULL;
     gint ret;
+
+    /*
+     * GOption converts argv from the locale encoding, and GLib reads
+     * that encoding from the C runtime locale -- which stays "C", i.e.
+     * ASCII, until somebody calls setlocale().  Nobody did, so any
+     * argument containing an em dash, a curly quote, an accent or an
+     * emoji was rejected outright with "Invalid byte sequence in
+     * conversion input", no matter how correct $LANG was.
+     *
+     * LC_NUMERIC is deliberately pinned back to "C".  A locale that
+     * writes decimals with a comma would otherwise reach every "%f" we
+     * format, which is not a trade worth making to fix argv parsing.
+     */
+    setlocale(LC_ALL, "");
+    setlocale(LC_NUMERIC, "C");
 
     /*
      * Subcommand dispatch -- check for a subcommand as the first

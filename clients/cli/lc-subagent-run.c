@@ -220,6 +220,15 @@ lc_subagent_run_run(gint    argc,
     client = lc_client_factory_new(cli_type, model, system_prompt,
                                    workspace, FALSE);
 
+    /*
+     * The ai.tmux.* and ai.process_timeout_ms tuning, same as a session
+     * gets.  Without this a job silently ran on ai-glib's defaults: a
+     * configured retry budget, backoff policy and tmux socket applied to
+     * chat turns and not to background work, so the two behaved
+     * differently for reasons nothing in the config could explain.
+     */
+    lc_client_factory_apply_config(client, config);
+
     user_msg = ai_message_new_user(opt_prompt);
     messages = g_list_append(NULL, user_msg);
 

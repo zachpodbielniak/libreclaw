@@ -482,6 +482,18 @@ prompt is natural language full of apostrophes, backticks and =$(...)=.
 (=lc_subagent_build_prompt_command()=), so the difference between a
 mangled prompt and command execution is not left to each caller.
 
+*Non-ASCII prompts (fixed in 0.25.13).*  =!subagent prompt= and
+=POST /api/v1/subagent= accept any UTF-8 text.  Between 0.25.9 and
+0.25.12 they did not: the worker is a CLI process, GOption converts argv
+from the locale encoding, and GLib takes that encoding from the C
+runtime locale --- which stays =C=, i.e. ASCII, until something calls
+=setlocale()=.  Nothing did, so a prompt containing an em dash, a curly
+quote, an accent or an emoji was rejected with "Invalid byte sequence in
+conversion input" no matter what =$LANG= said, and the job died in about
+two seconds having written no output and no usage record.  It only
+became reachable in 0.25.9, when prompt jobs stopped being an exec'd
+=claude -p= string that GOption never saw.
+
 *Providers (changed in 0.25.9).*  A prompt job now runs through ai-glib
 and =ai.providers=, exactly as a session does.  =--model= takes an alias
 (=opus=, =sonnet=, or anything else you have configured) and resolves it
@@ -528,6 +540,16 @@ nobody to answer one, and being able to edit files is the point.
 Results *are* routed back.  A prompt job records the originating channel,
 room and thread exactly as a shell dispatch does, and the completion
 watcher posts the report there.
+
+*Tuning (fixed in 0.25.13).*  A prompt job gets the same =ai.tmux.*= and
+=ai.process_timeout_ms= settings a chat turn does.  Between 0.25.9 and
+0.25.12 it did not: those knobs were applied by =LcApp= after the
+session built its client, and a job builds its client in its own
+process, so it silently ran on ai-glib's defaults.  A configured
+=max_prompt_send_attempts: 12= with backoff off produced five attempts
+*with* exponential backoff, and the job's tmux session landed on
+ai-glib's own socket instead of =ai.tmux.socket= --- invisible both to
+=tmux -L <socket>= and to the orphan reaper watching it.
 
 The worker is the =libreclaw= binary sitting next to the running daemon,
 overridable with =LIBRECLAW_SUBAGENT_WORKER=.  It is located next to the

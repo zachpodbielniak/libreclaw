@@ -1981,98 +1981,12 @@ apply_provider_to_session(
                                ap->cli_type);
 
     /*
-     * Apply tmux-client-specific debug flags from config.  We do this
-     * here rather than inside lc_session_swap_cli_client to keep the
-     * session module free of config dependencies.
+     * Every ai.tmux.* / ai.process_timeout_ms knob, applied in one
+     * shared place so a prompt subagent job gets the same tuning a
+     * session does -- see lc_client_factory_apply_config().
      */
-    if (g_strcmp0(ap->cli_type, "claude-tmux") == 0)
-    {
-        AiCliClient *client = lc_session_get_ai_client(session);
-        if (client != NULL && AI_IS_CLAUDE_TMUX_CLIENT(client))
-        {
-            AiClaudeTmuxClient *tc = AI_CLAUDE_TMUX_CLIENT(client);
-            g_autofree gchar *tmux_socket = NULL;
-            gint resend_ms;
-            gint max_attempts;
-            gint backoff_tri;
-            gint cmd_timeout_ms;
-
-            ai_claude_tmux_client_set_debug_preserve_tmux(
-                tc, lc_config_get_ai_debug_preserve_tmux(self->config));
-
-            /*
-             * ai.tmux.socket: run our sessions on our OWN tmux server.
-             * Unlike the knobs below this is pushed unconditionally —
-             * the accessor always returns a real socket name, and
-             * inheriting ai-glib's default here would just mean our
-             * sessions show up under a different name, not that they
-             * share the user's server.  What must never happen is
-             * landing on tmux's "default" socket, where killing our
-             * session can take the user's own sessions with it.
-             */
-            tmux_socket = lc_config_get_ai_tmux_socket(self->config);
-            ai_claude_tmux_client_set_socket_name(tc, tmux_socket);
-
-            /*
-             * ai.tmux.{prompt_resend_interval_ms,max_prompt_send_attempts,
-             *          prompt_send_exponential_backoff}:
-             * only push to the client when the user actually set them
-             * — otherwise leave the ai-glib defaults untouched.  Each
-             * accessor returns -1 when the YAML key is absent or
-             * unparseable; positive ints / 0|1 mean "explicitly set".
-             * Together these widen the submit-retry budget for resumed
-             * sessions whose JSONL transcript has grown large enough
-             * that claude can't render the resume picker and reload
-             * context inside the default 2 s × 5 window.
-             */
-            resend_ms = lc_config_get_ai_tmux_prompt_resend_interval_ms(
-                self->config);
-            if (resend_ms > 0)
-                ai_claude_tmux_client_set_prompt_resend_interval_ms(
-                    tc, resend_ms);
-
-            max_attempts = lc_config_get_ai_tmux_max_prompt_send_attempts(
-                self->config);
-            if (max_attempts > 0)
-                ai_claude_tmux_client_set_max_prompt_send_attempts(
-                    tc, max_attempts);
-
-            backoff_tri = lc_config_get_ai_tmux_prompt_send_exponential_backoff(
-                self->config);
-            if (backoff_tri >= 0)
-                ai_claude_tmux_client_set_prompt_send_exponential_backoff(
-                    tc, backoff_tri != 0);
-
-            /*
-             * ai.tmux.command_timeout_ms: deadline on each tmux
-             * plumbing command (0 disables).  Absent key keeps the
-             * ai-glib default (30 s).
-             */
-            cmd_timeout_ms = lc_config_get_ai_tmux_command_timeout_ms(
-                self->config);
-            if (cmd_timeout_ms >= 0)
-                ai_claude_tmux_client_set_command_timeout_ms(
-                    tc, cmd_timeout_ms);
-        }
-    }
-
-    /*
-     * ai.process_timeout_ms: wall-clock cap on one synchronous CLI
-     * subprocess run (0 disables).  Applies to every CLI client type;
-     * the tmux client simply never consults it (its own chat path is
-     * bounded by the knobs above).  Absent key keeps the ai-glib
-     * default (30 min).
-     */
-    {
-        AiCliClient *client = lc_session_get_ai_client(session);
-        gint         process_timeout_ms;
-
-        process_timeout_ms = lc_config_get_ai_process_timeout_ms(
-            self->config);
-        if (client != NULL && process_timeout_ms >= 0)
-            ai_cli_client_set_process_timeout_ms(client,
-                                                 process_timeout_ms);
-    }
+    lc_client_factory_apply_config(lc_session_get_ai_client(session),
+                                   self->config);
 }
 
 /* ------------------------------------------------------------------ */
