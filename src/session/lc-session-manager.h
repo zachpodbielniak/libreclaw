@@ -330,6 +330,22 @@ lc_session_manager_set_model_chain(
 );
 
 /**
+ * lc_session_manager_set_prompt_suffix:
+ * @self: an #LcSessionManager
+ * @suffix: (nullable): text appended to every turn, or %NULL to clear
+ *
+ * Sets the per-turn suffix pushed to every session this manager creates,
+ * and to every session it already holds.
+ *
+ * Since: 0.25.10
+ */
+void
+lc_session_manager_set_prompt_suffix(
+    LcSessionManager *self,
+    const gchar      *suffix
+);
+
+/**
  * lc_session_manager_set_watchdog_timeout:
  * @self: an #LcSessionManager
  * @timeout_seconds: turn-watchdog budget in seconds (0 disables)

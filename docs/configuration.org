@@ -551,6 +551,20 @@ it, and a long conversation drifts away from anything said only at the
 start.  Nothing is injected while =enabled= is false.  See
 [[file:mcp-server.org][libreclaw-mcp-server]].
 
+*"Every message" became true in 0.25.9.*  Before that it meant every
+message arriving *from a channel*.  Cron =ai_prompt= jobs, webhook
+prompts, session resumes and AI-prompt commands each build their own
+message and hand it straight to the session, so none of them ever
+received the directive --- a room driven by a cron job could run for
+thousands of turns having never been told the rule.  It is a per-turn
+session suffix now (=lc_session_set_prompt_suffix()=), applied at the one
+point every turn passes through, so a new path cannot miss it by
+construction.
+
+The heartbeat is the deliberate exception: it is a liveness ping with no
+business dispatching background work, so the directive would be a few
+hundred tokens spent on every beat for nothing.
+
 *Security model.*  The worker command is executed via =bash -c <command>=:
 the =command= string is the caller's contract and is run by a shell, so a
 caller that builds it by interpolating untrusted input must quote that

@@ -381,6 +381,44 @@ void lc_session_set_max_queue_depth(LcSession               *self,
  */
 guint lc_session_get_max_queue_depth(LcSession *self);
 
+/* ---- Per-turn prompt suffix ---- */
+
+/**
+ * lc_session_set_prompt_suffix:
+ * @self: an #LcSession
+ * @suffix: (nullable): text appended to every turn, or %NULL to clear
+ *
+ * Sets text appended to the body of *every* turn this session runs,
+ * after the sender header and any pre_prompt hook output.
+ *
+ * For rules that must hold on turn 200 as much as turn 1 and cannot be
+ * left to the system prompt -- a resumed CLI session never re-receives
+ * that, and a long conversation drifts away from anything said only
+ * once at the start.
+ *
+ * It is applied inside the session because that is the single point
+ * every turn passes through.  Applying it at the caller reaches only
+ * inbound channel messages; cron jobs, webhook prompts, session resumes
+ * and AI commands build their own message and go straight to
+ * lc_session_process_message_async().
+ *
+ * Since: 0.25.10
+ */
+void
+lc_session_set_prompt_suffix(LcSession   *self,
+                             const gchar *suffix);
+
+/**
+ * lc_session_get_prompt_suffix:
+ * @self: an #LcSession
+ *
+ * Returns: (transfer none) (nullable): the per-turn suffix, or %NULL
+ *
+ * Since: 0.25.10
+ */
+const gchar *
+lc_session_get_prompt_suffix(LcSession *self);
+
 /* ---- Turn watchdog ---- */
 
 /**

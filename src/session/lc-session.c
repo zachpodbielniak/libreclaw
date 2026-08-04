@@ -72,6 +72,7 @@ struct _LcSession
     gchar               *model;
     gchar               *system_prompt;
     gchar               *workspace;
+    gchar               *prompt_suffix;   /* appended to every turn */
     LcSessionState       state;
     gint64               last_activity;
     AiCliClient         *ai_client;
@@ -277,6 +278,7 @@ lc_session_finalize(GObject *object)
     g_free(self->model);
     g_free(self->system_prompt);
     g_free(self->workspace);
+    g_free(self->prompt_suffix);
     lc_hooks_free(self->hooks);
     g_strfreev(self->model_chain);
     g_free(self->sender);
@@ -1100,6 +1102,30 @@ process_message_thread_func(
                 }
             }
         }
+    }
+
+    /*
+     * Per-turn suffix (Since 0.25.10).
+     *
+     * Applied here, at the one point every turn passes through,
+     * deliberately.  It used to be applied by the caller that handles
+     * inbound *channel* messages -- so cron jobs, webhook prompts,
+     * session resumes and AI commands, which build their own synthetic
+     * message and call straight into this function, silently never got
+     * it.  Anything that must hold for every turn cannot live in a
+     * branch that only some turns take.
+     *
+     * Appended, not prepended: callers parse the head of the body for
+     * reply context and mention prefixes, and the sender header built
+     * above has to stay adjacent to the user's own text.
+     */
+    if (self->prompt_suffix != NULL && self->prompt_suffix[0] != '\0') {
+        gchar *with_suffix;
+
+        with_suffix = g_strdup_printf("%s\n\n%s",
+                                      final_body, self->prompt_suffix);
+        g_free(final_body);
+        final_body = with_suffix;
     }
 
     /*
@@ -2071,6 +2097,28 @@ lc_session_get_max_queue_depth(LcSession *self)
     g_return_val_if_fail(LC_IS_SESSION(self), 0);
 
     return self->max_queue_depth;
+}
+
+/* ---- Per-turn prompt suffix ---- */
+
+void
+lc_session_set_prompt_suffix(LcSession   *self,
+                             const gchar *suffix)
+{
+    g_return_if_fail(LC_IS_SESSION(self));
+
+    g_free(self->prompt_suffix);
+    self->prompt_suffix = (suffix != NULL && suffix[0] != '\0')
+        ? g_strdup(suffix)
+        : NULL;
+}
+
+const gchar *
+lc_session_get_prompt_suffix(LcSession *self)
+{
+    g_return_val_if_fail(LC_IS_SESSION(self), NULL);
+
+    return self->prompt_suffix;
 }
 
 /* ---- Turn watchdog ---- */

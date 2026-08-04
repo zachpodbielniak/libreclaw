@@ -1849,6 +1849,40 @@ build_pg_connstr_from_credentials(const gchar *path, GError **error)
     }
 }
 
+/*
+ * app_apply_prompt_suffix:
+ * @self: an #LcApp
+ *
+ * Pushes the subagent routing directive onto every session as a per-turn
+ * suffix, or clears it when the subagent is off.
+ *
+ * This is the one place enablement is decided.  The directive used to be
+ * appended by the inbound-channel handler, which is why cron jobs,
+ * webhook prompts, session resumes and AI commands never saw it: each
+ * builds its own synthetic message and calls
+ * lc_session_process_message_async() directly, so a rule applied on the
+ * channel path simply did not exist for them.  A cron-driven room could
+ * therefore run for thousands of turns having never been told that
+ * background work goes through the libreclaw MCP tools.
+ *
+ * The heartbeat is excluded separately, at its own session -- it is a
+ * liveness ping that has no business spawning background work, so the
+ * directive would be tokens spent on every beat for nothing.
+ */
+static void
+app_apply_prompt_suffix(LcApp *self)
+{
+    const gchar *suffix = NULL;
+
+    if (self->session_manager == NULL)
+        return;
+
+    if (self->subagent != NULL && lc_subagent_is_enabled(self->subagent))
+        suffix = lc_subagent_get_routing_directive();
+
+    lc_session_manager_set_prompt_suffix(self->session_manager, suffix);
+}
+
 /* ------------------------------------------------------------------ */
 /* Provider table                                                      */
 /* ------------------------------------------------------------------ */
@@ -3695,6 +3729,8 @@ lc_app_run(LcApp *self)
         } else {
             g_debug("Subagent: disabled (ai.subagent.enabled is not true)");
         }
+
+        app_apply_prompt_suffix(self);
     }
 
     /*
@@ -7623,62 +7659,15 @@ process_msg_after_hooks(
         }
     }
 
-    /* ---- 3c-2. Subagent routing directive (Since 0.25.0) ----
-     *
-     * When the subagent registry is enabled, tell the model on every
-     * turn that background work goes through the libreclaw MCP tools,
-     * not through its own provider-side subagent feature.
-     *
-     * Injected per message rather than folded into the system prompt on
-     * purpose.  claude-code sessions are resumed with --resume and do
-     * not re-receive the system prompt, and a long conversation drifts
-     * away from anything said only once at the start.  This is a routing
-     * rule that has to hold on turn 200 as much as turn 1.
-     *
-     * Appended *after* $OVERRIDE parsing: that block reads the head of
-     * the body to skip reply and mention prefixes, so prepending here
-     * would hide a user's directive from the parser.
+    /*
+     * The subagent routing directive used to be injected here, which
+     * meant only inbound channel messages ever received it.  It is a
+     * per-turn session suffix now (lc_session_set_prompt_suffix), so
+     * cron jobs, webhook prompts, session resumes and AI commands --
+     * every one of which builds its own message and calls straight into
+     * lc_session_process_message_async() -- get it too.  See
+     * app_apply_prompt_suffix().
      */
-    if (self->subagent != NULL) {
-        g_autofree gchar *new_body = NULL;
-
-        /* Returns NULL when the subagent is disabled, so enablement is
-         * decided in one place rather than duplicated here. */
-        new_body = lc_subagent_augment_prompt(
-            self->subagent, lc_inbound_message_get_body(filtered_msg));
-
-        if (new_body != NULL) {
-            LcInboundMessage *augmented;
-            GPtrArray        *atts;
-            guint             ai;
-
-            augmented = lc_inbound_message_new(
-                lc_inbound_message_get_channel_id(filtered_msg),
-                lc_inbound_message_get_sender_id(filtered_msg),
-                lc_inbound_message_get_sender_name(filtered_msg),
-                lc_inbound_message_get_room_id(filtered_msg),
-                lc_inbound_message_get_thread_id(filtered_msg),
-                new_body,
-                lc_inbound_message_get_timestamp(filtered_msg)
-            );
-
-            /* lc_inbound_message_new() does not carry attachments, and
-             * dropping them would silently break image and audio
-             * handling on every message once the subagent is on. */
-            atts = lc_inbound_message_get_attachments(filtered_msg);
-            if (atts != NULL) {
-                for (ai = 0; ai < atts->len; ai++) {
-                    lc_inbound_message_add_attachment(
-                        augmented,
-                        lc_attachment_copy(
-                            (LcAttachment *)g_ptr_array_index(atts, ai)));
-                }
-            }
-
-            lc_inbound_message_free(filtered_msg);
-            filtered_msg = augmented;
-        }
-    }
 
     /* ---- 3d. Inbound STT: dispatch to worker thread ---- */
     {
@@ -9734,6 +9723,16 @@ on_heartbeat_file_read_done(
         heartbeat_read_data_free(d);
         return;
     }
+
+    /*
+     * The one session that does NOT carry the subagent routing
+     * directive.  A heartbeat is a liveness ping; it has no business
+     * dispatching background work, so the directive would be a few
+     * hundred tokens spent on every beat to no effect.  Cleared on each
+     * fire rather than once, because the manager re-pushes the suffix to
+     * live sessions whenever it changes.
+     */
+    lc_session_set_prompt_suffix(session, NULL);
 
     /* Apply per-heartbeat model override if configured */
     {

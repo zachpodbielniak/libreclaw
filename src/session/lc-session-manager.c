@@ -76,6 +76,7 @@ struct _LcSessionManager
     gchar       *persist_dir;
     LcHooks     *hooks;
     GStrv        model_chain;      /* fallback model chain (deep copy) */
+    gchar       *prompt_suffix;    /* pushed to new sessions */
     gint         watchdog_timeout_s; /* pushed to new sessions; -1 = keep
                                       * the LcSession default */
     LcDatabase     *database;         /* optional SQLite backend */
@@ -149,6 +150,7 @@ lc_session_manager_finalize(GObject *object)
 
     g_free(self->model);
     g_free(self->system_prompt);
+    g_free(self->prompt_suffix);
     g_free(self->workspace);
     g_free(self->persist_dir);
     lc_hooks_free(self->hooks);
@@ -315,6 +317,10 @@ lc_session_manager_get_or_create(
     /* Pass model fallback chain to the session */
     if (self->model_chain != NULL)
         lc_session_set_model_chain(session, self->model_chain);
+
+    /* Pass the per-turn prompt suffix to the session */
+    if (self->prompt_suffix != NULL)
+        lc_session_set_prompt_suffix(session, self->prompt_suffix);
 
     /* Pass the turn-watchdog budget to the session */
     if (self->watchdog_timeout_s >= 0)
@@ -535,6 +541,39 @@ lc_session_manager_set_model_chain(
 
     g_strfreev(self->model_chain);
     self->model_chain = (models != NULL) ? g_strdupv(models) : NULL;
+}
+
+/**
+ * lc_session_manager_set_prompt_suffix:
+ * @self: an #LcSessionManager
+ * @suffix: (nullable): text appended to every turn, or %NULL to clear
+ *
+ * Sets the per-turn suffix pushed to every session this manager creates
+ * (see lc_session_set_prompt_suffix()).  Sessions that already exist are
+ * updated too: the suffix carries a policy that has to hold everywhere,
+ * and leaving live sessions on the old one is exactly the drift it is
+ * there to prevent.
+ *
+ * Since: 0.25.10
+ */
+void
+lc_session_manager_set_prompt_suffix(
+    LcSessionManager *self,
+    const gchar      *suffix
+){
+    GHashTableIter iter;
+    gpointer       value;
+
+    g_return_if_fail(LC_IS_SESSION_MANAGER(self));
+
+    g_free(self->prompt_suffix);
+    self->prompt_suffix = (suffix != NULL && suffix[0] != '\0')
+        ? g_strdup(suffix)
+        : NULL;
+
+    g_hash_table_iter_init(&iter, self->sessions);
+    while (g_hash_table_iter_next(&iter, NULL, &value))
+        lc_session_set_prompt_suffix(LC_SESSION(value), self->prompt_suffix);
 }
 
 /**

@@ -16,6 +16,58 @@
 #include <glib/gstdio.h>
 #include <string.h>
 
+/*
+ * The per-turn suffix.
+ *
+ * It exists because a rule that must hold on every turn cannot be
+ * applied by the caller that handles inbound channel messages -- cron
+ * jobs, webhook prompts, session resumes and AI commands each build
+ * their own message and call lc_session_process_message_async()
+ * directly, so they saw nothing. Keeping it on the session is what makes
+ * "every turn" true.
+ */
+static void
+test_prompt_suffix_default_none(void)
+{
+    g_autoptr(LcSession) session = lc_session_new(
+        "matrix:!r:@u", "m", NULL, NULL);
+
+    /* Off unless asked for: a session must not grow a suffix by
+     * accident. */
+    g_assert_null(lc_session_get_prompt_suffix(session));
+}
+
+static void
+test_prompt_suffix_set_and_clear(void)
+{
+    g_autoptr(LcSession) session = lc_session_new(
+        "matrix:!r:@u", "m", NULL, NULL);
+
+    lc_session_set_prompt_suffix(session, "[system] policy text");
+    g_assert_cmpstr(lc_session_get_prompt_suffix(session), ==,
+                    "[system] policy text");
+
+    /* Replacing must not leak or append. */
+    lc_session_set_prompt_suffix(session, "[system] other text");
+    g_assert_cmpstr(lc_session_get_prompt_suffix(session), ==,
+                    "[system] other text");
+
+    lc_session_set_prompt_suffix(session, NULL);
+    g_assert_null(lc_session_get_prompt_suffix(session));
+}
+
+static void
+test_prompt_suffix_empty_is_clear(void)
+{
+    g_autoptr(LcSession) session = lc_session_new(
+        "matrix:!r:@u", "m", NULL, NULL);
+
+    /* "" would otherwise append a bare blank line to every single turn
+     * forever. */
+    lc_session_set_prompt_suffix(session, "");
+    g_assert_null(lc_session_get_prompt_suffix(session));
+}
+
 /**
  * test_session_new:
  *
@@ -1274,6 +1326,152 @@ test_session_watchdog_cancels_stuck_turn(void)
     g_unlink(script_path);
 }
 
+/*
+ * The reported bug, end to end.
+ *
+ * A cron-shaped turn (channel_id "cron", a synthetic message built by
+ * the caller rather than delivered by a channel) must carry the suffix.
+ * That is precisely the case that did not: the directive was appended by
+ * the inbound-channel handler, so cron-, webhook-, resume- and
+ * command-driven turns went to the model without it -- for thousands of
+ * turns, in the rooms those jobs post into.
+ *
+ * Asserting on the session's stored suffix would not catch this; the
+ * bug was never about storage. So this reads back what actually reached
+ * the CLI on stdin.
+ */
+static void
+test_prompt_suffix_reaches_the_cli(void)
+{
+    g_autoptr(LcSession) session = NULL;
+    g_autofree gchar *script_path = NULL;
+    g_autofree gchar *capture_path = NULL;
+    g_autofree gchar *script = NULL;
+    g_autofree gchar *captured = NULL;
+    LcInboundMessage *msg;
+    WatchdogTurnResult r = { FALSE, NULL, NULL };
+    GLogLevelFlags old_fatal;
+
+    capture_path = g_build_filename(g_get_tmp_dir(),
+                                    "lc-test-captured-prompt.txt", NULL);
+    script_path  = g_build_filename(g_get_tmp_dir(),
+                                    "lc-test-capture-claude.sh", NULL);
+
+    /* The prompt is piped on stdin; record it, then answer with the
+     * JSON shape ai-glib parses so the turn completes normally. */
+    script = g_strdup_printf(
+        "#!/bin/sh\n"
+        "cat > '%s'\n"
+        "printf '%%s' '{\"type\":\"result\",\"subtype\":\"success\","
+        "\"is_error\":false,\"result\":\"ok\","
+        "\"session_id\":\"s1\"}'\n",
+        capture_path);
+
+    g_assert_true(g_file_set_contents(script_path, script, -1, NULL));
+    g_assert_cmpint(g_chmod(script_path, 0755), ==, 0);
+    g_setenv("CLAUDE_CODE_PATH", script_path, TRUE);
+
+    session = lc_session_new("cron::daily-report", "sonnet", "sys", "/tmp");
+    lc_session_set_prompt_suffix(session, "[system] MARKER-POLICY-TEXT");
+
+    old_fatal = g_log_set_always_fatal(G_LOG_FATAL_MASK);
+
+    msg = lc_inbound_message_new("cron", "cron", "Cron", NULL, NULL,
+                                 "run the nightly report", 0);
+    lc_session_process_message_async(session, msg, NULL,
+                                     on_watchdog_turn_finish, &r);
+    lc_inbound_message_free(msg);
+
+    pump_until_done(&r.done, 30 * G_USEC_PER_SEC);
+    g_assert_true(r.done);
+    g_clear_error(&r.error);
+    g_clear_pointer(&r.out, lc_outbound_message_free);
+
+    g_log_set_always_fatal(old_fatal);
+
+    g_assert_true(g_file_get_contents(capture_path, &captured, NULL, NULL));
+
+    /* The user's text and the policy both arrived, in that order. */
+    g_assert_nonnull(strstr(captured, "run the nightly report"));
+    g_assert_nonnull(strstr(captured, "[system] MARKER-POLICY-TEXT"));
+    g_assert_cmpint(
+        strstr(captured, "run the nightly report") -
+        strstr(captured, "[system] MARKER-POLICY-TEXT"), <, 0);
+
+    g_unsetenv("CLAUDE_CODE_PATH");
+    g_unlink(script_path);
+    g_unlink(capture_path);
+}
+
+/*
+ * With no suffix set, nothing is appended -- no stray blank lines, and
+ * no policy text leaking into sessions that opted out (the heartbeat).
+ */
+static void
+test_no_suffix_leaves_body_alone(void)
+{
+    g_autoptr(LcSession) session = NULL;
+    g_autofree gchar *script_path = NULL;
+    g_autofree gchar *capture_path = NULL;
+    g_autofree gchar *script = NULL;
+    g_autofree gchar *captured = NULL;
+    LcInboundMessage *msg;
+    WatchdogTurnResult r = { FALSE, NULL, NULL };
+    GLogLevelFlags old_fatal;
+
+    capture_path = g_build_filename(g_get_tmp_dir(),
+                                    "lc-test-captured-plain.txt", NULL);
+    script_path  = g_build_filename(g_get_tmp_dir(),
+                                    "lc-test-plain-claude.sh", NULL);
+
+    script = g_strdup_printf(
+        "#!/bin/sh\n"
+        "cat > '%s'\n"
+        "printf '%%s' '{\"type\":\"result\",\"subtype\":\"success\","
+        "\"is_error\":false,\"result\":\"ok\","
+        "\"session_id\":\"s1\"}'\n",
+        capture_path);
+
+    g_assert_true(g_file_set_contents(script_path, script, -1, NULL));
+    g_assert_cmpint(g_chmod(script_path, 0755), ==, 0);
+    g_setenv("CLAUDE_CODE_PATH", script_path, TRUE);
+
+    session = lc_session_new("heartbeat::", "sonnet", "sys", "/tmp");
+    /* deliberately no suffix */
+
+    old_fatal = g_log_set_always_fatal(G_LOG_FATAL_MASK);
+
+    msg = lc_inbound_message_new("heartbeat", "heartbeat", "Heartbeat",
+                                 NULL, NULL, "still alive?", 0);
+    lc_session_process_message_async(session, msg, NULL,
+                                     on_watchdog_turn_finish, &r);
+    lc_inbound_message_free(msg);
+
+    pump_until_done(&r.done, 30 * G_USEC_PER_SEC);
+    g_assert_true(r.done);
+    g_clear_error(&r.error);
+    g_clear_pointer(&r.out, lc_outbound_message_free);
+
+    g_log_set_always_fatal(old_fatal);
+
+    g_assert_true(g_file_get_contents(capture_path, &captured, NULL, NULL));
+    g_assert_nonnull(strstr(captured, "still alive?"));
+    g_assert_null(strstr(captured, "[system]"));
+
+    /*
+     * Nothing of ours sits between the user's text and ai-glib's own
+     * trailing instruction, so an unset suffix appends literally
+     * nothing -- not even the blank line an empty string would.
+     * (ai-glib adds the "IMPORTANT:" block itself, inside the client;
+     * that is downstream of us and not what this is testing.)
+     */
+    g_assert_nonnull(strstr(captured, "still alive?\n\nIMPORTANT"));
+
+    g_unsetenv("CLAUDE_CODE_PATH");
+    g_unlink(script_path);
+    g_unlink(capture_path);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -1401,6 +1599,18 @@ main(int argc, char *argv[])
                     test_header_matrix_null_channel_id_is_empty);
     g_test_add_func("/session/header/all-null-is-null",
                     test_header_all_null_is_null);
+
+    g_test_add_func("/session/prompt-suffix/default-none",
+                    test_prompt_suffix_default_none);
+    g_test_add_func("/session/prompt-suffix/set-and-clear",
+                    test_prompt_suffix_set_and_clear);
+    g_test_add_func("/session/prompt-suffix/empty-is-clear",
+                    test_prompt_suffix_empty_is_clear);
+
+    g_test_add_func("/session/prompt-suffix/reaches-cli",
+                    test_prompt_suffix_reaches_the_cli);
+    g_test_add_func("/session/prompt-suffix/none-leaves-body-alone",
+                    test_no_suffix_leaves_body_alone);
 
     g_test_add_func("/session/watchdog/defaults",
                     test_session_watchdog_defaults);

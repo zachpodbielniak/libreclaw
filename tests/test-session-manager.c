@@ -36,6 +36,60 @@ create_test_manager(gint max_sessions)
     );
 }
 
+/*
+ * The per-turn suffix carries a policy that has to hold on every turn of
+ * every session -- including sessions nothing else touches, like the
+ * cron-driven ones, which is exactly where it used to be missing.
+ */
+static void
+test_manager_suffix_pushed_to_new_sessions(void)
+{
+    g_autoptr(LcSessionManager) mgr = create_test_manager(10);
+    LcSession *s;
+
+    lc_session_manager_set_prompt_suffix(mgr, "[system] policy");
+
+    /* A session key that no channel would produce: cron and webhook
+     * sessions are created the same way and must be covered too. */
+    s = lc_session_manager_get_or_create(mgr, "cron::daily-report");
+    g_assert_nonnull(s);
+    g_assert_cmpstr(lc_session_get_prompt_suffix(s), ==, "[system] policy");
+}
+
+static void
+test_manager_suffix_updates_existing_sessions(void)
+{
+    g_autoptr(LcSessionManager) mgr = create_test_manager(10);
+    LcSession *a;
+    LcSession *b;
+
+    a = lc_session_manager_get_or_create(mgr, "cron::nightly");
+    b = lc_session_manager_get_or_create(mgr, "matrix:!room:@u");
+    g_assert_null(lc_session_get_prompt_suffix(a));
+
+    /* Sessions that already exist are updated, not left behind on the
+     * old value -- a long-lived cron session would otherwise never pick
+     * the policy up at all. */
+    lc_session_manager_set_prompt_suffix(mgr, "[system] policy");
+    g_assert_cmpstr(lc_session_get_prompt_suffix(a), ==, "[system] policy");
+    g_assert_cmpstr(lc_session_get_prompt_suffix(b), ==, "[system] policy");
+}
+
+static void
+test_manager_suffix_clear_propagates(void)
+{
+    g_autoptr(LcSessionManager) mgr = create_test_manager(10);
+    LcSession *s;
+
+    lc_session_manager_set_prompt_suffix(mgr, "[system] policy");
+    s = lc_session_manager_get_or_create(mgr, "webhook::deploy");
+    g_assert_nonnull(lc_session_get_prompt_suffix(s));
+
+    /* Turning the subagent off must actually stop the injection. */
+    lc_session_manager_set_prompt_suffix(mgr, NULL);
+    g_assert_null(lc_session_get_prompt_suffix(s));
+}
+
 /* ========================================================================= */
 /* Tests                                                                     */
 /* ========================================================================= */
@@ -1099,6 +1153,13 @@ main(int argc, char *argv[])
                     test_session_manager_format_empty);
     g_test_add_func("/session-manager/archive-twice",
                     test_session_manager_archive_twice);
+
+    g_test_add_func("/session-manager/prompt-suffix/pushed-to-new",
+                    test_manager_suffix_pushed_to_new_sessions);
+    g_test_add_func("/session-manager/prompt-suffix/updates-existing",
+                    test_manager_suffix_updates_existing_sessions);
+    g_test_add_func("/session-manager/prompt-suffix/clear-propagates",
+                    test_manager_suffix_clear_propagates);
 
     /* SQLite-backed tests */
     g_test_add_func("/session-manager/db-save-load",
