@@ -465,8 +465,13 @@ $(BIN_TARGET): $(CLI_SOURCES) $(LIB_STATIC) $(DEFAULT_CONFIG_H) | $(OUTDIR) $(OU
 	@echo "Building CLI binary..."
 	$(CC) $(CFLAGS) -I$(SRCDIR) $(CLI_SOURCES) -o $@ $(LIB_STATIC) $(LDFLAGS)
 
-# Ensure lc-version.h and deps exist before compiling
-$(LIB_OBJECTS): $(OUTDIR)/lc-version.h $(AI_GLIB_STATIC) $(YAML_GLIB_STATIC) $(PODOMATION_STATIC)
+# Ensure lc-version.h and deps exist before compiling.
+# htmx-glib is listed because its build generates htmx-version.h, which
+# src/htmx-glib.h includes -- so the dashboard objects cannot compile until
+# htmx-glib has been built.  Without this the "static" target (used by
+# downstreams that do not go through "all"/"deps-static") fails on a missing
+# htmx-version.h.
+$(LIB_OBJECTS): $(OUTDIR)/lc-version.h $(AI_GLIB_STATIC) $(YAML_GLIB_STATIC) $(PODOMATION_STATIC) $(HTMX_GLIB_STATIC)
 
 # podomation.h (included transitively by libreclaw's sources) pulls in
 # pod-version.h, which podomation only generates via its "version" target -- and
