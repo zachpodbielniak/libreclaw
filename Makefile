@@ -636,7 +636,7 @@ gir: $(GIR_FILE) $(TYPELIB_FILE)
 
 $(GIR_FILE): $(LIB_SHARED) $(PUBLIC_HEADERS) | $(OUTDIR) $(PODOMATION_VERSION_H)
 	@echo "Generating GIR file..."
-	$(GIR_SCANNER) \
+	$(GIR_SAN_PRELOAD) $(GIR_SCANNER) \
 		--namespace=$(GIR_NAMESPACE) \
 		--nsversion=$(GIR_VERSION) \
 		--library=lc-1.0 \
@@ -683,6 +683,12 @@ ifdef GIR_AUTO_DISABLED
 	@echo "Install gobject-introspection (Fedora: gobject-introspection-devel)"
 	@echo "or run the build inside a distrobox where it is available."
 	@echo "Pass GIR=1 to force the GIR build and fail if the tools are missing."
+else ifdef GIR_SAN_DISABLED
+	@echo "GIR auto-disabled: sanitizer build (ASAN/UBSAN)."
+	@echo "g-ir-scanner runs a dump binary linked against the library; with"
+	@echo "a sanitizer compiled in and its runtime not preloaded that binary"
+	@echo "aborts, which would fail the whole build at the .gir step."
+	@echo "Build without ASAN=1/UBSAN=1 to produce .gir/.typelib."
 else
 	@echo "GIR disabled (GIR=0). Re-build with GIR=1 to produce .gir/.typelib."
 endif

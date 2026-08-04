@@ -29,3 +29,9 @@ vgcore.*
 .cwarm/modules/
 .cwarm/cwarm.pid
 .cwarm/
+
+# g-ir-scanner scratch files.  It writes these into the project root and
+# only removes them on a clean exit, so any scanner failure leaves them
+# behind -- which a sanitizer build used to cause every time.
+g-ir-cpp-*.c
+tmp-introspect*/

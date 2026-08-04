@@ -145,12 +145,19 @@ printf '%s========================================%s\n' "${YELLOW}" "${RESET}"
 printf '%sGIR auto-detect tests (config.mk logic)%s\n' "${YELLOW}" "${RESET}"
 printf '%s========================================%s\n' "${YELLOW}" "${RESET}"
 
+# Sanitizer settings are an INPUT to GIR auto-detection (ASAN=1 turns GIR
+# off), and `make ASAN=1 test` would otherwise leak that into the
+# sub-makes below and quietly invert the scenarios that are not about
+# sanitizers at all.  Pin it off for those, and pass it explicitly where
+# it is the thing under test.
+NOSAN=(ASAN=0 UBSAN=0)
+
 # -------------------------------------------------------------------
 # Scenario 1: auto-detect OFF (tool missing, no explicit GIR)
 # Expected: the auto-disabled message appears when invoking gir target.
 # -------------------------------------------------------------------
 if [[ ${SKIP_ABSENT} -eq 0 ]]; then
-	out="$(PATH="${PATH_NO_GIR}" make -B -n gir 2>&1 || true)"
+	out="$(PATH="${PATH_NO_GIR}" make -B -n gir "${NOSAN[@]}" 2>&1 || true)"
 	assert_contains \
 		"auto-detect disables GIR when g-ir-scanner is absent" \
 		"${out}" \
@@ -171,7 +178,7 @@ fi
 # Scenario 2: auto-detect ON (tool present, no explicit GIR)
 # Expected: dry-run shows g-ir-scanner invocation.
 # -------------------------------------------------------------------
-out="$(PATH="${PATH_WITH_GIR}" make -B -n gir 2>&1 || true)"
+out="$(PATH="${PATH_WITH_GIR}" make -B -n gir "${NOSAN[@]}" 2>&1 || true)"
 assert_contains \
 	"auto-detect enables GIR when g-ir-scanner is present" \
 	"${out}" \
@@ -187,7 +194,7 @@ assert_not_contains \
 # Expected: "GIR disabled (GIR=0)" message, NOT the auto-disabled one.
 # The explicit override must be distinguishable from auto-disable.
 # -------------------------------------------------------------------
-out="$(PATH="${PATH_WITH_GIR}" make -B -n gir GIR=0 2>&1 || true)"
+out="$(PATH="${PATH_WITH_GIR}" make -B -n gir GIR=0 "${NOSAN[@]}" 2>&1 || true)"
 assert_contains \
 	"explicit GIR=0 produces the explicit-disable message" \
 	"${out}" \
@@ -207,9 +214,9 @@ assert_not_contains \
 # PATH (still demonstrates the override path).
 # -------------------------------------------------------------------
 if [[ ${SKIP_ABSENT} -eq 0 ]]; then
-	out="$(PATH="${PATH_NO_GIR}" make -B -n gir GIR=1 2>&1 || true)"
+	out="$(PATH="${PATH_NO_GIR}" make -B -n gir GIR=1 "${NOSAN[@]}" 2>&1 || true)"
 else
-	out="$(PATH="${PATH_WITH_GIR}" make -B -n gir GIR=1 2>&1 || true)"
+	out="$(PATH="${PATH_WITH_GIR}" make -B -n gir GIR=1 "${NOSAN[@]}" 2>&1 || true)"
 fi
 assert_contains \
 	"explicit GIR=1 forces GIR build regardless of detection" \
@@ -220,6 +227,64 @@ assert_not_contains \
 	"explicit GIR=1 does not silently skip" \
 	"${out}" \
 	"GIR auto-disabled"
+
+# -------------------------------------------------------------------
+# Scenario 5: sanitizer build with no explicit GIR
+#
+# g-ir-scanner builds a dump binary against the freshly built library
+# and RUNS it.  With ASAN compiled in and its runtime not preloaded that
+# binary aborts, so `make ASAN=1` failed at the .gir step -- for a reason
+# with nothing to do with whatever the sanitizer was reaching for.  The
+# service generator used to emit ASAN=1, which made that every restart.
+#
+# Expected: GIR turns itself off, and says why.
+# -------------------------------------------------------------------
+out="$(PATH="${PATH_WITH_GIR}" make -B -n gir ASAN=1 2>&1 || true)"
+assert_contains \
+	"ASAN=1 auto-disables GIR" \
+	"${out}" \
+	"GIR auto-disabled: sanitizer build"
+
+assert_not_contains \
+	"ASAN=1 does not invoke g-ir-scanner" \
+	"${out}" \
+	"Generating GIR file"
+
+out="$(PATH="${PATH_WITH_GIR}" make -B -n gir UBSAN=1 2>&1 || true)"
+assert_contains \
+	"UBSAN=1 auto-disables GIR too" \
+	"${out}" \
+	"GIR auto-disabled: sanitizer build"
+
+# The sanitizer reason must be distinguishable from "tool not installed"
+# -- they call for completely different actions from whoever reads it.
+assert_not_contains \
+	"sanitizer disable is not reported as a missing scanner" \
+	"${out}" \
+	"g-ir-scanner not found"
+
+# -------------------------------------------------------------------
+# Scenario 6: sanitizer build with an explicit GIR=1
+#
+# Asking for both is honoured rather than refused: the scanner runs with
+# the sanitizer runtime preloaded and leak detection off, so the dump
+# binary neither aborts nor fails the build over its own allocations.
+# -------------------------------------------------------------------
+out="$(PATH="${PATH_WITH_GIR}" make -B -n gir ASAN=1 GIR=1 2>&1 || true)"
+assert_contains \
+	"explicit GIR=1 still builds GIR under ASAN" \
+	"${out}" \
+	"Generating GIR file..."
+
+assert_contains \
+	"scanner preloads the sanitizer runtime" \
+	"${out}" \
+	"LD_PRELOAD="
+
+assert_contains \
+	"scanner runs with leak detection off" \
+	"${out}" \
+	"detect_leaks=0"
 
 # -------------------------------------------------------------------
 # Summary

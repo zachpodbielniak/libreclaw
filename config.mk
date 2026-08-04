@@ -7,7 +7,7 @@
 PROJECT_NAME = libreclaw
 VERSION_MAJOR = 0
 VERSION_MINOR = 25
-VERSION_MICRO = 11
+VERSION_MICRO = 12
 VERSION = $(VERSION_MAJOR).$(VERSION_MINOR).$(VERSION_MICRO)
 
 # Installation paths
@@ -165,12 +165,48 @@ BIN_TARGET = $(OUTDIR)/$(BIN_NAME)
 GIR_SCANNER = g-ir-scanner
 GIR_COMPILER = g-ir-compiler
 
+# A sanitizer build cannot produce GIR.  g-ir-scanner links a temporary
+# dump binary against the freshly built library and RUNS it; with ASAN
+# compiled into that library but the ASan runtime not preloaded, it dies
+# with "ASan runtime does not come first in initial library list" and the
+# whole build fails at the .gir step.  So `make ASAN=1` -- which is
+# exactly what someone reaches for when chasing a bug -- failed for a
+# reason that has nothing to do with their bug.
+#
+# Auto-disable rather than fail: the sanitizer is what was asked for and
+# introspection metadata is not what a sanitizer run is about.  An
+# explicit GIR=1 still wins, and still fails, because at that point the
+# combination was requested deliberately.
 ifeq ($(origin GIR),undefined)
-    ifeq ($(shell command -v $(GIR_SCANNER) 2>/dev/null),)
+    ifneq ($(filter 1,$(ASAN) $(UBSAN)),)
+        GIR := 0
+        GIR_SAN_DISABLED := 1
+    else ifeq ($(shell command -v $(GIR_SCANNER) 2>/dev/null),)
         GIR := 0
         GIR_AUTO_DISABLED := 1
     else
         GIR := 1
+    endif
+endif
+
+# GIR=1 together with a sanitizer is only reachable by asking for it
+# explicitly (the auto-detect above turns GIR off for sanitizer builds).
+# Honour the request rather than refuse it.
+#
+# g-ir-scanner runs a throwaway dump binary linked against the
+# instrumented library, and two things go wrong there.  It aborts with
+# "ASan runtime does not come first in initial library list", which names
+# its own fix -- preload the runtime.  Then LeakSanitizer reports the
+# dump binary's own allocations and exits non-zero, failing the build for
+# leaks in a program whose entire job is to print a type dump and exit;
+# turn that off for the scanner only.  Neither setting touches the
+# library being built or how the tests run it.
+ifeq ($(GIR),1)
+    ifneq ($(filter 1,$(ASAN) $(UBSAN)),)
+        GIR_SAN_RT := $(shell $(CC) -print-file-name=libasan.so.8 2>/dev/null)
+        ifneq ($(wildcard $(GIR_SAN_RT)),)
+            GIR_SAN_PRELOAD := ASAN_OPTIONS=detect_leaks=0 LD_PRELOAD=$(GIR_SAN_RT)
+        endif
     endif
 endif
 

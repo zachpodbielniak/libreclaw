@@ -76,6 +76,29 @@ make DEBUG=1 ASAN=1
 
 #+end_quote
 
+*Sanitizers and GIR (Since 0.25.12).*  =ASAN=1= / =UBSAN=1= turn GObject
+introspection off unless you ask for it by name.  =g-ir-scanner= builds a
+dump binary against the freshly built library and *runs* it; instrumented,
+that binary aborts with "ASan runtime does not come first in initial
+library list", and since GIR is on by default the whole build failed at
+the =.gir= step --- for a reason with nothing to do with whatever the
+sanitizer was reaching for.
+
+Passing =GIR=1= alongside a sanitizer is honoured rather than refused:
+the scanner runs with the sanitizer runtime preloaded and leak detection
+off, so its dump binary neither aborts nor fails the build over its own
+allocations.  That affects the scanner only, not the library or how the
+tests run it.
+
+#+begin_src sh
+make DEBUG=1 ASAN=1            # sanitizer, no .gir/.typelib
+make DEBUG=1 ASAN=1 GIR=1      # sanitizer AND introspection
+#+end_src
+
+A sanitizer build also leaves instrumented objects in =build/debug=, and
+a later non-sanitizer link against them fails with undefined
+=__asan_*= references.  =make DEBUG=1 clean all= after you are done.
+
 ** Wedged Turns and the Watchdog (Since 0.23.3)
 Symptom: the bot looks alive from the outside (the Matrix /sync poll and cron jobs keep running) but never answers --- every new message is queued silently. The cause is a *wedged turn*: a session's single-flight lock (=processing=) only releases when the turn's worker thread returns, so a worker stuck in an unbounded wait (a hung subprocess, a dead network connection) used to freeze that session forever. One hung tmux spawn once caused a 7-hour outage this way; only a restart recovered.
 

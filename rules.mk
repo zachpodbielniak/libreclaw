@@ -96,7 +96,7 @@ help:
 	@echo ""
 	@echo "Build options:"
 	@echo "  DEBUG=1      - Build with debug symbols and no optimization"
-	@echo "  ASAN=1       - Enable address sanitizer"
+	@echo "  ASAN=1       - Enable address sanitizer (turns GIR off; GIR=1 re-enables)"
 	@echo "  UBSAN=1      - Enable undefined behavior sanitizer"
 	@echo "  PREFIX=/path - Set installation prefix (default: /usr/local)"
 	@echo ""

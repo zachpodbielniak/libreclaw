@@ -271,7 +271,19 @@ generate_systemd_service(void)
 #ifdef NDEBUG
         "ExecStartPre=/bin/sh -c 'if yq -e \".recompile_on_restart == true\" %%h/.libreclaw/config.yaml 2>/dev/null; then make -j clean all; fi'\n"
 #else
-        "ExecStartPre=/bin/sh -c 'if yq -e \".recompile_on_restart == true\" %%h/.libreclaw/config.yaml 2>/dev/null; then make -j DEBUG=1 ASAN=1 clean all; fi'\n"
+        /*
+         * DEBUG=1 but NOT ASAN=1.
+         *
+         * This used to emit ASAN=1, which made every restart of a
+         * debug-built daemon a sanitizer build: slower, several times the
+         * memory, and -- once GIR became the default -- broken outright,
+         * because g-ir-scanner runs a dump binary linked against the
+         * instrumented library and it aborts.  A service unit that
+         * rebuilds on restart has to produce the binary you actually
+         * want to run; a sanitizer is something you opt into for a
+         * session, not something a daemon carries permanently.
+         */
+        "ExecStartPre=/bin/sh -c 'if yq -e \".recompile_on_restart == true\" %%h/.libreclaw/config.yaml 2>/dev/null; then make -j DEBUG=1 clean all; fi'\n"
 #endif
         "ExecStart=/usr/bin/bash -c 'source %%h/.bashrc && exec %s -c %%h/.libreclaw/config.yaml'\n"
         "Restart=on-failure\n"
