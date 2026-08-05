@@ -886,7 +886,21 @@ test_config_minimal(void)
     g_assert_null(lc_config_get_agent_workspace(config));
     g_assert_null(lc_config_get_ai_model(config));
     g_assert_null(lc_config_get_identity_files(config));
-    g_assert_null(lc_config_get_session_persist_dir(config));
+
+    /*
+     * persist_dir defaults rather than staying unset.  Unset never meant
+     * "do not persist" to anything that reads it -- the session manager
+     * and message tracker went on attempting saves and failed each one
+     * with "No persist_dir configured" -- so an absent key bought a
+     * warning per save and no saved sessions.
+     */
+    {
+        const gchar *dir = lc_config_get_session_persist_dir(config);
+        g_autofree gchar *want =
+            g_build_filename(g_get_user_state_dir(), "libreclaw",
+                             "sessions", NULL);
+        g_assert_cmpstr(dir, ==, want);
+    }
 
     /* session defaults */
     g_assert_cmpint(lc_config_get_max_sessions(config), ==, 10);
@@ -1060,6 +1074,48 @@ test_config_tilde_expansion(void)
     g_assert_cmpstr(lc_config_get_session_persist_dir(config), ==, expected_dir);
 
     g_unlink(path);
+}
+
+/*
+ * An empty persist_dir turns persistence off, for anyone who genuinely
+ * wants no session state on disk.  Without this there would be no way to
+ * say so once the key started defaulting.
+ */
+static void
+test_config_persist_dir_explicit_off(void)
+{
+    static const gchar *yaml =
+        "agent:\n"
+        "  name: nopersist\n"
+        "session:\n"
+        "  persist_dir: \"\"\n";
+    g_autofree gchar   *path  = NULL;
+    g_autoptr(LcConfig) config = lc_config_new();
+    g_autoptr(GError)   error = NULL;
+
+    g_assert_true(write_temp_config_str(yaml, &path, &error));
+    g_assert_no_error(error);
+    g_assert_true(lc_config_load_from_path(config, path, &error));
+    g_assert_no_error(error);
+    g_assert_null(lc_config_get_session_persist_dir(config));
+    g_unlink(path);
+}
+
+/*
+ * An embedder with its own idea of where state belongs can override the
+ * config file, which is the only way to configure this without one.
+ */
+static void
+test_config_persist_dir_setter(void)
+{
+    g_autoptr(LcConfig) config = lc_config_new();
+
+    lc_config_set_session_persist_dir(config, "/tmp/lc-set-persist");
+    g_assert_cmpstr(lc_config_get_session_persist_dir(config), ==,
+                    "/tmp/lc-set-persist");
+
+    lc_config_set_session_persist_dir(config, NULL);
+    g_assert_null(lc_config_get_session_persist_dir(config));
 }
 
 /**
@@ -3293,6 +3349,10 @@ main(int argc, char *argv[])
                     test_config_routing_mode_room);
     g_test_add_func("/config/tilde-expansion",
                     test_config_tilde_expansion);
+    g_test_add_func("/config/persist-dir-explicit-off",
+                    test_config_persist_dir_explicit_off);
+    g_test_add_func("/config/persist-dir-setter",
+                    test_config_persist_dir_setter);
     g_test_add_func("/config/unloaded-returns-defaults",
                     test_config_unloaded_returns_defaults);
 

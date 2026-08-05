@@ -1536,22 +1536,76 @@ lc_config_get_session_persist_dir(LcConfig *self)
     const gchar *raw;
 
     g_return_val_if_fail(LC_IS_CONFIG(self), NULL);
-    if (self->root == NULL)
-        return NULL;
 
+    /* Before the root check: a value set through the setter is an
+     * embedder's explicit choice and holds whether or not a config file
+     * was ever loaded. */
     if (self->session_persist_dir != NULL)
         return self->session_persist_dir;
 
-    session = yaml_mapping_get_mapping_member(self->root, "session");
-    if (session == NULL)
+    if (self->root == NULL)
         return NULL;
 
-    raw = yaml_mapping_get_string_member(session, "persist_dir");
+    session = yaml_mapping_get_mapping_member(self->root, "session");
+    raw = (session != NULL)
+        ? yaml_mapping_get_string_member(session, "persist_dir")
+        : NULL;
+
     if (raw == NULL)
-        return NULL;
+    {
+        /*
+         * Present but empty means "do not persist" -- the way to turn it
+         * off now that an absent key defaults.  Checked through
+         * has_member because the YAML reader returns NULL for both an
+         * absent key and an empty value, so the string alone cannot tell
+         * the two apart.
+         */
+        if (session != NULL
+            && yaml_mapping_has_member(session, "persist_dir"))
+            return NULL;
+
+        /*
+         * Otherwise default rather than leave it unset.  Unset does not
+         * mean "do not persist" anywhere in the code that reads this:
+         * the session manager and the message tracker both go on
+         * attempting saves and fail each one with "No persist_dir
+         * configured", so an absent key bought a warning per save and no
+         * saved sessions.  Somewhere sensible under XDG is what every
+         * caller wanted.
+         */
+        self->session_persist_dir =
+            g_build_filename(g_get_user_state_dir(), "libreclaw",
+                             "sessions", NULL);
+        return self->session_persist_dir;
+    }
 
     self->session_persist_dir = expand_tilde(raw);
     return self->session_persist_dir;
+}
+
+/**
+ * lc_config_set_session_persist_dir:
+ * @self: an #LcConfig
+ * @dir: (nullable): directory for session persistence, or %NULL to unset
+ *
+ * Overrides the "persist_dir" the config file supplies.
+ *
+ * For an embedder that has its own idea of where state belongs.  cmacs,
+ * for one, keeps everything under the XDG state directory and should not
+ * need a libreclaw config file just to say so -- without this the only
+ * way to configure persistence was a YAML key, and leaving it out made
+ * every session save fail with a warning.
+ *
+ * A leading tilde is expanded, as it is for the config-file value.
+ */
+void
+lc_config_set_session_persist_dir(LcConfig *self, const gchar *dir)
+{
+    g_return_if_fail(LC_IS_CONFIG(self));
+
+    g_clear_pointer(&self->session_persist_dir, g_free);
+    if (dir != NULL && dir[0] != '\0')
+        self->session_persist_dir = expand_tilde(dir);
 }
 
 /* ---- Database section ---- */

@@ -528,6 +528,17 @@ const gchar *
 lc_config_get_session_persist_dir(LcConfig *self);
 
 /**
+ * lc_config_set_session_persist_dir:
+ * @self: an #LcConfig
+ * @dir: (nullable): directory for session persistence, or %NULL to unset
+ *
+ * Overrides the persistence directory the config file supplies, for an
+ * embedder with its own idea of where state belongs.
+ */
+void
+lc_config_set_session_persist_dir(LcConfig *self, const gchar *dir);
+
+/**
  * lc_config_get_routing_mode:
  * @self: an #LcConfig
  *
