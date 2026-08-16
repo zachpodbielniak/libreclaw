@@ -34,17 +34,18 @@ G_BEGIN_DECLS
  * @provider_type: (nullable): the raw "provider" value from ai.providers
  * @provider_name: (nullable): the alias, used only in the warning
  *
- * Maps a configured provider type onto one of the three CLI backends
+ * Maps a configured provider type onto one of the four CLI backends
  * libreclaw can drive.  Several spellings reach the same backend
- * (`claude-code-tmux`, `claude_code_tmux`, `claude-tmux`, `claude_tmux`)
- * because the config key and the internal name diverged early and both
- * are documented.
+ * (`claude-code-tmux`, `claude_code_tmux`, `claude-tmux`, `claude_tmux`;
+ * `grok-build`, `grok_build`, `grok`) because the config key and the
+ * internal name diverged early and both are documented.
  *
  * An unrecognised type warns and falls back to "claude-code" rather than
  * failing: a daemon that refuses to start because one provider entry has
  * a typo is worse than one that runs and says so.
  *
- * Returns: (transfer none): "claude-code", "claude-tmux" or "opencode"
+ * Returns: (transfer none): "claude-code", "claude-tmux", "opencode" or
+ *   "grok-build"
  *
  * Since: 0.25.9
  */

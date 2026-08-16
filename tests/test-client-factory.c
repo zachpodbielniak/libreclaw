@@ -77,11 +77,13 @@ test_factory_builds_each_backend(void)
     g_autoptr(AiCliClient) cc = NULL;
     g_autoptr(AiCliClient) tc = NULL;
     g_autoptr(AiCliClient) oc = NULL;
+    g_autoptr(AiCliClient) gb = NULL;
     g_autoptr(AiCliClient) def = NULL;
 
     cc  = lc_client_factory_new("claude-code", "m", NULL, NULL, FALSE);
     tc  = lc_client_factory_new("claude-tmux", "m", NULL, NULL, FALSE);
     oc  = lc_client_factory_new("opencode",    "m", NULL, NULL, FALSE);
+    gb  = lc_client_factory_new("grok-build",  "m", NULL, NULL, FALSE);
     /* NULL and anything unrecognised mean claude-code, so a typo'd
      * provider type does not produce a NULL client. */
     def = lc_client_factory_new(NULL, "m", NULL, NULL, FALSE);
@@ -89,7 +91,29 @@ test_factory_builds_each_backend(void)
     g_assert_true(AI_IS_CLAUDE_CODE_CLIENT(cc));
     g_assert_true(AI_IS_CLAUDE_TMUX_CLIENT(tc));
     g_assert_true(AI_IS_OPENCODE_CLIENT(oc));
+    g_assert_true(AI_IS_GROK_BUILD_CLIENT(gb));
     g_assert_true(AI_IS_CLAUDE_CODE_CLIENT(def));
+}
+
+/*
+ * grok's bypassPermissions ALSO lifts its sandbox, so the working
+ * directory is the only boundary left on a grok-build session.  A
+ * factory that dropped @workspace on this backend would hand an
+ * unsandboxed agent the daemon's CWD instead of the configured
+ * workspace, which is why this is asserted for grok-build
+ * specifically rather than left to the shared path.
+ */
+static void
+test_factory_grok_build_gets_workspace(void)
+{
+    g_autoptr(AiCliClient) gb = NULL;
+
+    gb = lc_client_factory_new("grok-build", "m", NULL, "/tmp", FALSE);
+
+    g_assert_true(AI_IS_GROK_BUILD_CLIENT(gb));
+    g_assert_cmpstr(ai_cli_client_get_working_directory(gb), ==, "/tmp");
+    g_assert_true(ai_grok_build_client_get_skip_permissions(
+                      AI_GROK_BUILD_CLIENT(gb)));
 }
 
 static void
@@ -281,6 +305,8 @@ main(int argc, char *argv[])
 
     g_test_add_func("/lc/client-factory/builds-each-backend",
                     test_factory_builds_each_backend);
+    g_test_add_func("/lc/client-factory/grok-build-workspace",
+                    test_factory_grok_build_gets_workspace);
     g_test_add_func("/lc/client-factory/session-persistence",
                     test_factory_session_persistence_is_explicit);
 

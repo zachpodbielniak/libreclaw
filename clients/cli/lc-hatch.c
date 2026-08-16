@@ -586,21 +586,26 @@ lc_hatch_run(
     model         = lc_config_get_ai_model(config);
     provider_type = lc_config_get_ai_provider(config);
 
-    if (provider_type != NULL && g_strcmp0(provider_type, "opencode") == 0) {
-        AiOpenCodeClient *oc = ai_opencode_client_new();
-        ai_cli_client_set_model(AI_CLI_CLIENT(oc), model);
-        ai_cli_client_set_session_persistence(AI_CLI_CLIENT(oc), TRUE);
-        ai_opencode_client_set_skip_permissions(oc, TRUE);
-        client = AI_CLI_CLIENT(oc);
-    } else {
-        AiClaudeCodeClient *cc = ai_claude_code_client_new();
-        if (model == NULL)
-            model = AI_CLAUDE_CODE_DEFAULT_MODEL;
-        ai_cli_client_set_model(AI_CLI_CLIENT(cc), model);
-        ai_cli_client_set_session_persistence(AI_CLI_CLIENT(cc), TRUE);
-        ai_claude_code_client_set_skip_permissions(cc, TRUE);
-        client = AI_CLI_CLIENT(cc);
-    }
+    /*
+     * Built through the shared factory rather than a local if/else so
+     * that every backend libreclaw knows about is reachable here --
+     * the hand-rolled branch this replaced only understood opencode,
+     * so a workspace configured for claude-code-tmux was scaffolded by
+     * claude-code instead, silently and against the wrong credit pool.
+     * A NULL model is left NULL: each client already defaults to its
+     * own model, and claude-code's is the same constant this used to
+     * substitute by hand.  The workspace is passed explicitly even
+     * though step 7 already chdir'd into it, because on grok-build the
+     * working directory is the only bound left once permissions are
+     * bypassed -- worth stating rather than inheriting.
+     */
+    client = lc_client_factory_new(
+        lc_provider_type_normalize(provider_type, "hatch"),
+        model,
+        NULL,       /* system_prompt: the scaffolding prompt is the message */
+        workspace,
+        TRUE        /* session_persistence: the REPL is one conversation */
+    );
 
     /* ---- 10. Run the interactive REPL ----
      *

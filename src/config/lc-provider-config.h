@@ -25,12 +25,14 @@ GType lc_provider_config_get_type(void) G_GNUC_CONST;
  * lc_provider_config_new:
  * @name: user-defined alias (e.g. "opus", "gpt4", "local")
  * @provider_type: backend type ("claude-code", "claude-tmux",
- *   "opencode", "claude", "openai", "gemini", "grok", or "ollama").
+ *   "opencode", "grok-build", "claude", "openai", "gemini", "grok",
+ *   or "ollama").
  *   "claude-tmux" drives the claude CLI through an ephemeral tmux
  *   session in interactive mode, which (unlike "claude-code"'s
  *   --print mode) bills against normal subscription usage rather
- *   than the Agent SDK credit pool.  Defaults to "claude-code" if
- *   %NULL.
+ *   than the Agent SDK credit pool.  "grok-build" (also spelled
+ *   "grok") drives xAI's `grok` CLI in headless mode.  Defaults to
+ *   "claude-code" if %NULL.
  * @model: (nullable): model identifier (e.g. "claude-opus-4-6")
  * @api_key_env: (nullable): name of the environment variable that
  *   holds the API key (e.g. "ANTHROPIC_API_KEY"). When %NULL, the

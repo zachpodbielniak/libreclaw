@@ -557,7 +557,8 @@ lc_session_set_model_chain(
  * lc_session_swap_cli_client:
  * @self: an #LcSession
  * @model: the model identifier to use
- * @cli_type: (nullable): "claude-code" or "opencode". NULL defaults to "claude-code".
+ * @cli_type: (nullable): "claude-code", "claude-tmux", "opencode" or
+ *   "grok-build".  NULL defaults to "claude-code".
  *
  * Replaces the current CLI client with a new one of the specified type.
  * Used when switching between provider types (e.g. via !swap_model) or

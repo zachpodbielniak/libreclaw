@@ -42,13 +42,14 @@
  * A live provider entry built from one #LcProviderConfig entry.
  * All providers are now CLI-based.  The cli_type field determines
  * which AiCliClient subclass to use: "claude-code" (--print mode),
- * "claude-tmux" (interactive TUI via tmux), or "opencode".
+ * "claude-tmux" (interactive TUI via tmux), "opencode", or
+ * "grok-build" (xAI's grok CLI, headless).
  */
 typedef struct {
     gchar          *name;      /* provider alias (owned) */
     gchar          *model;     /* model string (owned, nullable) */
     gchar          *cli_type;  /* "claude-code", "claude-tmux",
-                                * or "opencode" (owned) */
+                                * "opencode" or "grok-build" (owned) */
 } LcActiveProvider;
 
 static void
@@ -1897,6 +1898,7 @@ app_apply_prompt_suffix(LcApp *self)
  *   - "claude-tmux"  — claude CLI in interactive TUI via tmux
  *                      (subscription credit, bypassing Agent SDK pool)
  *   - "opencode"     — opencode CLI (xAI/Google/OpenAI/Perplexity/etc.)
+ *   - "grok-build"   — xAI's grok CLI in headless mode
  */
 static void
 build_provider_table(LcApp *self)
@@ -1948,7 +1950,8 @@ build_provider_table(LcApp *self)
  * @name: a provider name from the provider table, or a raw model string
  *
  * Looks up @name in the provider table. If found, swaps the session's
- * CLI client to the appropriate type (claude-code or opencode) with
+ * CLI client to the appropriate type (claude-code, claude-tmux,
+ * opencode or grok-build) with
  * the configured model. If not found, treats @name as a raw model
  * string and just updates the current client's model.
  */

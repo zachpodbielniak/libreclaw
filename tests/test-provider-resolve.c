@@ -113,6 +113,25 @@ test_normalize_opencode(void)
 }
 
 static void
+test_normalize_grok_build_spellings(void)
+{
+    g_assert_cmpstr(lc_provider_type_normalize("grok-build", "p"), ==,
+                    "grok-build");
+    g_assert_cmpstr(lc_provider_type_normalize("grok_build", "p"), ==,
+                    "grok-build");
+    /*
+     * Bare "grok" reaches the CLI backend, not ai-glib's xAI HTTP
+     * provider -- LibreClaw drives no HTTP providers, so the only
+     * thing "grok" could usefully mean is the agentic CLI.  Asserted
+     * rather than assumed because ai-glib has BOTH an AI_PROVIDER_GROK
+     * and an AI_PROVIDER_GROK_BUILD, and picking the wrong one here
+     * would fail at spawn time with a confusing error.
+     */
+    g_assert_cmpstr(lc_provider_type_normalize("grok", "p"), ==,
+                    "grok-build");
+}
+
+static void
 test_normalize_unknown_warns_and_defaults(void)
 {
     /*
@@ -410,6 +429,8 @@ main(int argc, char *argv[])
                     test_normalize_tmux_spellings);
     g_test_add_func("/lc/provider-resolve/normalize/opencode",
                     test_normalize_opencode);
+    g_test_add_func("/lc/provider-resolve/normalize/grok-build",
+                    test_normalize_grok_build_spellings);
     g_test_add_func("/lc/provider-resolve/normalize/unknown-warns",
                     test_normalize_unknown_warns_and_defaults);
     g_test_add_func("/lc/provider-resolve/normalize/empty-warns",

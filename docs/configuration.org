@@ -206,11 +206,12 @@ Missing files produce an =LC_ERROR_AGENT_IDENTITY= error and are logged but do n
 --------------
 
 ** Section: =ai=
-Configures the AI backend. LibreClaw supports three CLI-based providers:
+Configures the AI backend. LibreClaw supports four CLI-based providers:
 
 - *Claude Code* (=provider: "claude-code"=) --- =claude -p= (non- interactive), billed against the Agent SDK credit pool.
 - *Claude Code (tmux)* (=provider: "claude-code-tmux"=) --- drives the same =claude= binary in its interactive TUI inside an ephemeral tmux session. Billed against the user's normal Claude subscription, /not/ the Agent SDK pool. Requires =tmux= on =$PATH=.
 - *OpenCode* (=provider: "opencode"=) --- =opencode run=.
+- *Grok Build* (=provider: "grok-build"=) --- xAI's =grok= CLI in headless mode. Requires =grok= on =$PATH= (or =GROK_PATH=).
 
 The provider is configured either via the legacy flat keys or the newer =ai.providers= list.
 
@@ -220,7 +221,7 @@ The simplest configuration uses flat keys under =ai=:
 | Key        | Type           | Required | Default         | Description                                                                                         |
 |------------+----------------+----------+-----------------+-----------------------------------------------------------------------------------------------------|
 | =model=    | string or list | yes      | ---             | Model identifier(s). Can be a single string (e.g., ="opus"=) or a YAML sequence for fallback chain. |
-| =provider= | string         | no       | ="claude-code"= | Backend type: ="claude-code"=, ="claude-code-tmux"=, or ="opencode"=.                               |
+| =provider= | string         | no       | ="claude-code"= | Backend type: ="claude-code"=, ="claude-code-tmux"=, ="opencode"= or ="grok-build"=.                |
 | =base_url= | string         | no       | ---             | Optional base URL override (useful for API proxies).                                                |
 
 When =provider= is omitted or ="claude-code"=, the model string is passed to =claude -p --model=. When set to ="opencode"=, the model string is passed to =opencode run --model=.
@@ -243,7 +244,7 @@ Each entry in =providers=:
 | Field         | Type   | Required | Default         | Description                                                                                             |
 |---------------+--------+----------+-----------------+---------------------------------------------------------------------------------------------------------|
 | =name=        | string | yes      | ---             | User-defined alias (e.g., ="opus"=, ="gpt4"=, ="gemini"=). Used in =model= overrides and =!swap_model=. |
-| =provider=    | string | no       | ="claude-code"= | Backend type: ="claude-code"=, ="claude-code-tmux"=, or ="opencode"=.                                   |
+| =provider=    | string | no       | ="claude-code"= | Backend type: ="claude-code"=, ="claude-code-tmux"=, ="opencode"= or ="grok-build"=.                    |
 | =model=       | string | no       | ---             | Model identifier passed to the CLI.                                                                     |
 | =api_key_env= | string | no       | ---             | Environment variable holding the API key. When omitted, the provider's built-in lookup is used.         |
 | =base_url=    | string | no       | ---             | Base URL override for the provider endpoint.                                                            |
@@ -335,6 +336,23 @@ Model strings are passed to =opencode run --model= in =provider/model-id= format
 | ="google/gemini-2.5-pro-preview-05-06"= | Gemini 2.5 Pro   |
 
 OpenCode requires the =opencode= CLI to be installed and configured with API keys for the desired providers. Set =OPENCODE_PATH= to override the executable location.
+
+**** Grok Build (=provider: "grok-build"=)
+Model strings are passed to =grok --model=. These are the agentic build models --- *not* the xAI HTTP API model IDs, which the =grok= CLI rejects. Run =grok models= to see what the installed CLI actually offers.
+
+| Model String  | Description                        |
+|---------------+------------------------------------|
+| ="grok-4.6"=  | Grok 4.6 (default)                 |
+| ="grok-4.5"=  | Grok 4.5                           |
+
+Requires the =grok= CLI on =$PATH=; set =GROK_PATH= to override the executable location.
+
+Two things to know before pointing a room at it:
+
+- LibreClaw runs every backend with permission prompts bypassed, because a detached agent has nobody to answer them. On =grok-build= that bypass *also lifts grok's sandbox*, so the agent's workspace directory is the only remaining boundary on what it can reach. Give it a workspace you are willing to have written to.
+- =grok= has no =max_tokens= equivalent, so =ai.max_tokens= does nothing here. Bound a run with a smaller model instead.
+
+=provider: "grok"= is accepted as a spelling of =grok-build=; there is no separate xAI HTTP-API backend in LibreClaw.
 
 *** Model Fallback Chain
 When using legacy flat keys, =model= can be a YAML sequence. The first entry is the primary model. If it fails with a retryable error (rate limit, server error, service unavailable, network error, or timeout), subsequent models are tried in order. Non-retryable errors (invalid API key, CLI not found, etc.) are not retried.

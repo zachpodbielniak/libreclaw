@@ -25,6 +25,27 @@ lc_client_factory_new(
 
         ai_opencode_client_set_skip_permissions(oc, TRUE);
         client = AI_CLI_CLIENT(oc);
+    } else if (g_strcmp0(cli_type, "grok-build") == 0) {
+        /*
+         * grok-build wraps xAI's `grok` CLI in its headless mode.
+         *
+         * skip_permissions is set for the same reason it is on every
+         * other backend here -- a detached agent has nobody to answer
+         * an approval prompt -- but it costs more on this one: grok's
+         * bypassPermissions ALSO lifts the sandbox, so the working
+         * directory set below is the only boundary left.  That is the
+         * boundary that actually matters for the others too (every
+         * writable mode can write anywhere the process can reach), so
+         * this is a difference in what the sandbox would have added,
+         * not in what the permission mode was protecting.  A config
+         * that wants the sandbox back should set `sandbox:` on a
+         * profile in ~/.grok/sandbox.toml and drive the client
+         * directly.
+         */
+        AiGrokBuildClient *gb = ai_grok_build_client_new();
+
+        ai_grok_build_client_set_skip_permissions(gb, TRUE);
+        client = AI_CLI_CLIENT(gb);
     } else if (g_strcmp0(cli_type, "claude-tmux") == 0) {
         /*
          * claude-tmux drives the claude CLI inside an ephemeral tmux

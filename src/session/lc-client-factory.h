@@ -28,8 +28,8 @@ G_BEGIN_DECLS
 
 /**
  * lc_client_factory_new:
- * @cli_type: (nullable): "claude-code", "claude-tmux" or "opencode".
- *   %NULL and anything unrecognised mean "claude-code"
+ * @cli_type: (nullable): "claude-code", "claude-tmux", "opencode" or
+ *   "grok-build".  %NULL and anything unrecognised mean "claude-code"
  * @model: (nullable): the model identifier
  * @system_prompt: (nullable): system prompt, or %NULL for none
  * @workspace: (nullable): working directory, or %NULL to inherit the
@@ -40,6 +40,8 @@ G_BEGIN_DECLS
  * Creates and configures an #AiCliClient.  Permission prompts are
  * skipped on every backend -- a detached or gateway-driven agent has
  * nobody to answer them, and being able to edit files is the point.
+ * On "grok-build" that bypass also lifts grok's sandbox, so @workspace
+ * is the only remaining boundary on what the agent can touch.
  *
  * The caller is responsible for anything backend-specific beyond this:
  * lc-session connects the claude-code compaction signal itself, and

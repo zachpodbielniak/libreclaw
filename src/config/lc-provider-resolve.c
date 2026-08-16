@@ -17,6 +17,18 @@ lc_provider_type_normalize(
     if (g_strcmp0(provider_type, "opencode") == 0)
         return "opencode";
 
+    /*
+     * Checked before the plain "grok" spelling below so that neither
+     * can shadow the other: "grok-build" is the agentic `grok` CLI,
+     * while ai-glib's AI_PROVIDER_GROK is the xAI HTTP API, which
+     * libreclaw does not drive.  Same ordering rule ai-glib's own
+     * ai_provider_type_from_string() follows.
+     */
+    if (g_strcmp0(provider_type, "grok-build") == 0 ||
+        g_strcmp0(provider_type, "grok_build") == 0 ||
+        g_strcmp0(provider_type, "grok") == 0)
+        return "grok-build";
+
     if (g_strcmp0(provider_type, "claude-tmux") == 0 ||
         g_strcmp0(provider_type, "claude_tmux") == 0 ||
         g_strcmp0(provider_type, "claude-code-tmux") == 0 ||
@@ -31,7 +43,7 @@ lc_provider_type_normalize(
 
     g_warning("Provider '%s': unknown provider_type '%s', "
               "defaulting to claude-code. Valid: claude-code, "
-              "claude-code-tmux, opencode.",
+              "claude-code-tmux, opencode, grok-build.",
               provider_name != NULL ? provider_name : "(unnamed)",
               provider_type);
     return "claude-code";

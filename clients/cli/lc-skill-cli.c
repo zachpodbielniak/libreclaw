@@ -202,21 +202,16 @@ verb_new(gint argc, gchar **argv)
     model         = lc_config_get_ai_model(config);
     provider_type = lc_config_get_ai_provider(config);
 
-    if (provider_type != NULL && g_strcmp0(provider_type, "opencode") == 0) {
-        AiOpenCodeClient *oc = ai_opencode_client_new();
-        ai_cli_client_set_model(AI_CLI_CLIENT(oc), model);
-        ai_cli_client_set_session_persistence(AI_CLI_CLIENT(oc), TRUE);
-        ai_opencode_client_set_skip_permissions(oc, TRUE);
-        client = AI_CLI_CLIENT(oc);
-    } else {
-        AiClaudeCodeClient *cc = ai_claude_code_client_new();
-        if (model == NULL)
-            model = AI_CLAUDE_CODE_DEFAULT_MODEL;
-        ai_cli_client_set_model(AI_CLI_CLIENT(cc), model);
-        ai_cli_client_set_session_persistence(AI_CLI_CLIENT(cc), TRUE);
-        ai_claude_code_client_set_skip_permissions(cc, TRUE);
-        client = AI_CLI_CLIENT(cc);
-    }
+    /* Shared factory, for the same reason as `hatch`: the local
+     * if/else this replaced only understood opencode, so every other
+     * configured backend silently became claude-code. */
+    client = lc_client_factory_new(
+        lc_provider_type_normalize(provider_type, "skill new"),
+        model,
+        NULL,        /* system_prompt: the drafting prompt is the message */
+        skills_dir,  /* workspace: draft in the skills directory */
+        TRUE         /* session_persistence: the REPL is one conversation */
+    );
 
     g_print("\n[skill] Drafting a new skill in %s\n", skills_dir);
     g_print("[skill] Type 'exit' when you are done.\n\n");
