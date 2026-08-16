@@ -221,8 +221,9 @@ http_tts_synthesize_async(LcTtsProvider       *provider,
     gsize             body_len;
     GBytes           *body_bytes;
 
-    (void)voice;    /* voice selection is server-side */
-    (void)options;  /* per-call overrides not supported */
+    /* voice/room reach the server through the JSON body below, so that a
+     * self-hosted synthesiser can pick a per-room voice.  Providers that do
+     * not care simply ignore the extra members. */
 
     task = g_task_new(self, cancellable, callback, user_data);
 
@@ -233,11 +234,32 @@ http_tts_synthesize_async(LcTtsProvider       *provider,
         return;
     }
 
-    /* Build JSON body: { "<text_field>": "<text>" } */
+    /* Build JSON body: { "<text_field>": "<text>", ... }
+     *
+     * "room" and "voice" are added only when known.  Without the room a
+     * self-hosted server cannot tell which channel it is speaking into, so
+     * every room gets the same voice however the server is configured; the
+     * caller passes it through @options under "room_id".  Both members are
+     * optional and additive, so servers that ignore them are unaffected. */
     builder = json_builder_new();
     json_builder_begin_object(builder);
     json_builder_set_member_name(builder, self->text_field);
     json_builder_add_string_value(builder, text);
+
+    if (options != NULL) {
+        const gchar *room = g_hash_table_lookup(options, "room_id");
+
+        if (room != NULL && room[0] != '\0') {
+            json_builder_set_member_name(builder, "room");
+            json_builder_add_string_value(builder, room);
+        }
+    }
+
+    if (voice != NULL && voice[0] != '\0') {
+        json_builder_set_member_name(builder, "voice");
+        json_builder_add_string_value(builder, voice);
+    }
+
     json_builder_end_object(builder);
 
     gen = json_generator_new();
