@@ -2378,6 +2378,182 @@ test_send_attachment_does_not_block_main_loop_child(void)
     g_unlink(tmp_path);
 }
 
+/*
+ * Records the outcome of an async send so a test can assert on it.
+ */
+typedef struct {
+    gboolean  finished;
+    gboolean  ok;
+    GError   *error;
+} SendResult;
+
+static void
+on_send_finished_cb(GObject *source, GAsyncResult *res, gpointer user_data)
+{
+    SendResult *out = user_data;
+
+    out->ok = lc_channel_send_message_finish(
+        LC_CHANNEL(source), res, &out->error);
+    out->finished = TRUE;
+}
+
+/*
+ * Builds a channel talking to @mock, connected, with one audio
+ * attachment queued on a fresh outbound message.
+ */
+static LcOutboundMessage *
+make_attachment_message(const gchar *file_path)
+{
+    LcOutboundMessage *msg;
+    LcAttachment      *att;
+
+    att = lc_attachment_new(LC_ATTACHMENT_KIND_AUDIO, "tts-response.ogg",
+                            "audio/ogg", NULL, file_path, 15);
+    msg = lc_outbound_message_new("matrix", "!room:example.com", NULL,
+                                  "voice reply", NULL, NULL);
+    lc_outbound_message_add_attachment(msg, att);
+    lc_attachment_free(att);
+
+    return msg;
+}
+
+static gchar *
+write_upload_fixture(void)
+{
+    g_autoptr(GError) error = NULL;
+    gchar            *path;
+
+    path = g_build_filename(g_get_tmp_dir(), "lc-upload-test.ogg", NULL);
+    g_assert_true(g_file_set_contents(path, "OggS-not-really", 15, &error));
+    g_assert_no_error(error);
+
+    return path;
+}
+
+/*
+ * A stalled upload must be abandoned once the wall-clock deadline
+ * passes, even with the io-inactivity timeout switched off -- that
+ * timer is exactly what a slow-dribbling peer defeats.
+ */
+static void
+test_send_attachment_deadline_aborts_stalled_upload_child(void)
+{
+    MockMatrixServer  *mock;
+    LcMatrixChannel   *ch;
+    LcOutboundMessage *msg;
+    g_autofree gchar  *homeserver = NULL;
+    g_autofree gchar  *tmp_path   = NULL;
+    SendResult         result;
+
+    result.finished = FALSE;
+    result.ok       = FALSE;
+    result.error    = NULL;
+
+    mock = mock_matrix_server_start();
+    homeserver = g_strdup_printf("http://127.0.0.1:%u", mock->port);
+    tmp_path = write_upload_fixture();
+
+    ch = lc_matrix_channel_new(
+        homeserver, "@bot:example.com", "syt_token_xyz", FALSE);
+
+    /* No inactivity timeout at all: the deadline is the only thing
+     * that can end this upload. */
+    lc_matrix_channel_set_http_timeout(ch, 0);
+    lc_matrix_channel_set_upload_deadline(ch, 1);
+
+    lc_channel_connect_async(LC_CHANNEL(ch), NULL, NULL, NULL);
+    WAIT_UNTIL(lc_channel_is_connected(LC_CHANNEL(ch)), 5000);
+
+    msg = make_attachment_message(tmp_path);
+    lc_channel_send_message_async(LC_CHANNEL(ch), msg, NULL,
+                                  on_send_finished_cb, &result);
+
+    WAIT_UNTIL(result.finished, 8000);
+
+    g_assert_false(result.ok);
+    g_assert_nonnull(result.error);
+
+    g_clear_error(&result.error);
+    lc_channel_disconnect_async(LC_CHANNEL(ch), NULL, NULL, NULL);
+    lc_outbound_message_free(msg);
+    g_object_unref(ch);
+    mock_matrix_server_free(mock);
+    g_unlink(tmp_path);
+}
+
+static void
+test_send_attachment_deadline_aborts_stalled_upload(void)
+{
+    g_test_trap_subprocess(
+        "/matrix-channel/send/attachment-deadline-aborts-stalled-upload/child",
+        20 * G_USEC_PER_SEC, 0);
+    g_test_trap_assert_passed();
+}
+
+/*
+ * Cancelling the caller's GCancellable must abandon an upload that is
+ * already in flight, rather than being ignored until some timeout.
+ */
+static void
+test_send_attachment_honours_caller_cancellable_child(void)
+{
+    MockMatrixServer   *mock;
+    LcMatrixChannel    *ch;
+    LcOutboundMessage  *msg;
+    g_autoptr(GCancellable) cancellable = NULL;
+    g_autofree gchar   *homeserver = NULL;
+    g_autofree gchar   *tmp_path   = NULL;
+    SendResult          result;
+
+    result.finished = FALSE;
+    result.ok       = FALSE;
+    result.error    = NULL;
+
+    mock = mock_matrix_server_start();
+    homeserver = g_strdup_printf("http://127.0.0.1:%u", mock->port);
+    tmp_path = write_upload_fixture();
+
+    ch = lc_matrix_channel_new(
+        homeserver, "@bot:example.com", "syt_token_xyz", FALSE);
+
+    /* Neither timer may end this upload -- only the cancel can. */
+    lc_matrix_channel_set_http_timeout(ch, 0);
+    lc_matrix_channel_set_upload_deadline(ch, 0);
+
+    lc_channel_connect_async(LC_CHANNEL(ch), NULL, NULL, NULL);
+    WAIT_UNTIL(lc_channel_is_connected(LC_CHANNEL(ch)), 5000);
+
+    cancellable = g_cancellable_new();
+    msg = make_attachment_message(tmp_path);
+    lc_channel_send_message_async(LC_CHANNEL(ch), msg, cancellable,
+                                  on_send_finished_cb, &result);
+
+    /* Let the upload get as far as the stalled server, then pull it. */
+    WAIT_UNTIL(mock->upload_hits >= 1, 5000);
+    g_cancellable_cancel(cancellable);
+
+    WAIT_UNTIL(result.finished, 8000);
+
+    g_assert_false(result.ok);
+    g_assert_nonnull(result.error);
+
+    g_clear_error(&result.error);
+    lc_channel_disconnect_async(LC_CHANNEL(ch), NULL, NULL, NULL);
+    lc_outbound_message_free(msg);
+    g_object_unref(ch);
+    mock_matrix_server_free(mock);
+    g_unlink(tmp_path);
+}
+
+static void
+test_send_attachment_honours_caller_cancellable(void)
+{
+    g_test_trap_subprocess(
+        "/matrix-channel/send/attachment-honours-caller-cancellable/child",
+        20 * G_USEC_PER_SEC, 0);
+    g_test_trap_assert_passed();
+}
+
 static void
 test_send_attachment_does_not_block_main_loop(void)
 {
@@ -2613,6 +2789,15 @@ main(int argc, char *argv[])
                     test_send_attachment_does_not_block_main_loop);
     g_test_add_func("/matrix-channel/send/attachment-does-not-block-main-loop/child",
                     test_send_attachment_does_not_block_main_loop_child);
+
+    g_test_add_func("/matrix-channel/send/attachment-deadline-aborts-stalled-upload",
+                    test_send_attachment_deadline_aborts_stalled_upload);
+    g_test_add_func("/matrix-channel/send/attachment-deadline-aborts-stalled-upload/child",
+                    test_send_attachment_deadline_aborts_stalled_upload_child);
+    g_test_add_func("/matrix-channel/send/attachment-honours-caller-cancellable",
+                    test_send_attachment_honours_caller_cancellable);
+    g_test_add_func("/matrix-channel/send/attachment-honours-caller-cancellable/child",
+                    test_send_attachment_honours_caller_cancellable_child);
 
     return g_test_run();
 }

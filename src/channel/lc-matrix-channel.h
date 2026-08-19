@@ -152,6 +152,26 @@ lc_matrix_channel_set_http_timeout(
 );
 
 /**
+ * lc_matrix_channel_set_upload_deadline:
+ * @self: an #LcMatrixChannel
+ * @deadline_seconds: wall-clock bound on one outbound media upload,
+ *   or 0 to disable
+ *
+ * Bounds how long an outbound attachment upload may take in total.
+ * This is deliberately not the same thing as the io-inactivity timeout
+ * set by lc_matrix_channel_set_http_timeout(): a peer that dribbles a
+ * byte every few seconds resets an inactivity timer forever, but it
+ * cannot outrun a wall-clock deadline.
+ *
+ * Since: 0.25.15
+ */
+void
+lc_matrix_channel_set_upload_deadline(
+    LcMatrixChannel *self,
+    guint            deadline_seconds
+);
+
+/**
  * lc_matrix_channel_set_attachments_config:
  * @self: an #LcMatrixChannel
  * @config: (nullable): the configuration, or %NULL to disable downloading

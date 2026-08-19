@@ -45,6 +45,8 @@ struct _LcMatrixChannel
     GStrv           rooms;
     GStrv           allowed_without_mention;
     gsize           reply_context_limit;
+    guint           upload_deadline_s; /* wall-clock bound on one
+                                        * outbound media upload */
     guint           http_timeout_s;   /* io-inactivity timeout on the
                                        * soup session; must exceed the
                                        * 30 s /sync long-poll hold.
@@ -2496,6 +2498,7 @@ static gchar *
 matrix_upload_attachment_sync(
     LcMatrixChannel *self,
     SoupSession     *session,
+    GCancellable    *cancellable,
     LcAttachment    *att,
     GError         **error
 ){
@@ -2549,7 +2552,7 @@ matrix_upload_attachment_sync(
     req_body = g_bytes_new(bytes_buf, bytes_len);
     soup_message_set_request_body_from_bytes(msg, mime_type, req_body);
 
-    resp_body = soup_session_send_and_read(session, msg, NULL, error);
+    resp_body = soup_session_send_and_read(session, msg, cancellable, error);
     if (resp_body == NULL)
         return NULL;
 
@@ -2595,6 +2598,7 @@ static gboolean
 matrix_send_media_event_sync(
     LcMatrixChannel *self,
     SoupSession     *session,
+    GCancellable    *cancellable,
     const gchar     *room,
     const gchar     *mxc_uri,
     LcAttachment    *att,
@@ -2671,7 +2675,7 @@ matrix_send_media_event_sync(
     req_body = g_bytes_new(json_str, strlen(json_str));
     soup_message_set_request_body_from_bytes(msg, "application/json", req_body);
 
-    resp_body = soup_session_send_and_read(session, msg, NULL, error);
+    resp_body = soup_session_send_and_read(session, msg, cancellable, error);
     if (resp_body == NULL)
         return FALSE;
 
@@ -2708,8 +2712,13 @@ matrix_send_media_event_sync(
 /* ------------------------------------------------------------------ */
 
 typedef struct {
-    LcMatrixChannel   *channel;   /* ref  */
-    LcOutboundMessage *msg;       /* copy: the caller's may be freed */
+    LcMatrixChannel   *channel;        /* ref  */
+    LcOutboundMessage *msg;            /* copy: the caller's may be freed */
+    GCancellable      *cancel;         /* ref: what actually stops the upload */
+    GCancellable      *caller_cancel;  /* ref or NULL: the caller's */
+    gulong             caller_handler; /* g_cancellable_connect id, 0 if none */
+    guint              deadline_id;    /* g_timeout source, 0 if disarmed */
+    gint               deadline_fired; /* atomic: read from the worker thread */
 } UploadAttachmentsCtx;
 
 static void
@@ -2720,14 +2729,86 @@ upload_attachments_ctx_free(gpointer data)
     if (ctx == NULL)
         return;
 
+    /* Disarm first: the deadline source borrows @ctx without a ref,
+     * so it must not outlive it. */
+    if (ctx->deadline_id != 0) {
+        g_source_remove(ctx->deadline_id);
+        ctx->deadline_id = 0;
+    }
+
+    if (ctx->caller_cancel != NULL && ctx->caller_handler != 0)
+        g_cancellable_disconnect(ctx->caller_cancel, ctx->caller_handler);
+
+    g_clear_object(&ctx->caller_cancel);
+    g_clear_object(&ctx->cancel);
     g_clear_object(&ctx->channel);
     g_clear_pointer(&ctx->msg, lc_outbound_message_free);
     g_free(ctx);
 }
 
+/*
+ * on_upload_deadline:
+ *
+ * The wall-clock bound has passed.  Cancelling is what unblocks the
+ * worker thread: it is sitting in a synchronous send, so nothing else
+ * can reach it.
+ */
+/*
+ * on_caller_cancelled:
+ *
+ * GCancellable::cancelled hands the callback the cancellable that
+ * fired, so g_cancellable_cancel cannot be connected directly -- it
+ * would re-cancel the caller's instead of ours.
+ */
+static void
+on_caller_cancelled(GCancellable *caller, gpointer user_data)
+{
+    (void)caller;
+
+    g_cancellable_cancel(G_CANCELLABLE(user_data));
+}
+
+static gboolean
+on_upload_deadline(gpointer user_data)
+{
+    UploadAttachmentsCtx *ctx = user_data;
+
+    ctx->deadline_id = 0;
+    g_atomic_int_set(&ctx->deadline_fired, 1);
+    g_cancellable_cancel(ctx->cancel);
+
+    return G_SOURCE_REMOVE;
+}
+
 static void matrix_send_text_async(LcMatrixChannel   *self,
                                    LcOutboundMessage *msg,
                                    GTask             *task);
+
+/*
+ * upload_return_error:
+ *
+ * Hands @error back to the caller, but relabels the bare "operation was
+ * cancelled" that libsoup reports when the deadline fires -- at 3am the
+ * difference between "cancelled" and "exceeded its 120s deadline" is the
+ * whole diagnosis.
+ */
+static void
+upload_return_error(
+    GTask                *task,
+    UploadAttachmentsCtx *ctx,
+    GError               *error
+){
+    if (g_atomic_int_get(&ctx->deadline_fired)) {
+        g_clear_error(&error);
+        g_task_return_new_error(
+            task, LC_ERROR, LC_ERROR_CHANNEL_SEND,
+            "Matrix media upload exceeded its %u second deadline",
+            ctx->channel->upload_deadline_s);
+        return;
+    }
+
+    g_task_return_error(task, error);
+}
 
 /*
  * upload_attachments_thread:
@@ -2750,7 +2831,6 @@ upload_attachments_thread(
     guint                  i;
 
     (void)source;
-    (void)cancellable;
 
     session = create_http_session(ctx->channel);
 
@@ -2763,15 +2843,15 @@ upload_attachments_thread(
         GError           *error = NULL;
 
         mxc = matrix_upload_attachment_sync(ctx->channel, session,
-                                            att, &error);
+                                            cancellable, att, &error);
         if (mxc == NULL) {
-            g_task_return_error(task, error);
+            upload_return_error(task, ctx, error);
             return;
         }
 
-        if (!matrix_send_media_event_sync(ctx->channel, session, room,
-                                          mxc, att, &error)) {
-            g_task_return_error(task, error);
+        if (!matrix_send_media_event_sync(ctx->channel, session, cancellable,
+                                          room, mxc, att, &error)) {
+            upload_return_error(task, ctx, error);
             return;
         }
     }
@@ -2961,8 +3041,6 @@ lc_matrix_channel_send_message_async(
     const gchar *room;
     const gchar *body;
 
-    (void)cancellable;
-
     task = g_task_new(self, NULL, cb, data);
     g_task_set_source_tag(task, lc_matrix_channel_send_message_async);
 
@@ -2992,8 +3070,25 @@ lc_matrix_channel_send_message_async(
         ctx = g_new0(UploadAttachmentsCtx, 1);
         ctx->channel = g_object_ref(self);
         ctx->msg     = lc_outbound_message_copy(msg);
+        ctx->cancel  = g_cancellable_new();
 
-        upload_task = g_task_new(self, NULL, on_attachments_uploaded, task);
+        /* A wall-clock bound, not an inactivity one: a peer that
+         * dribbles a byte every few seconds resets an io timer for
+         * ever, but it cannot outrun this. */
+        if (self->upload_deadline_s > 0)
+            ctx->deadline_id = g_timeout_add_seconds(
+                self->upload_deadline_s, on_upload_deadline, ctx);
+
+        /* Honour the caller's cancellable by chaining it into ours. */
+        if (cancellable != NULL) {
+            ctx->caller_cancel  = g_object_ref(cancellable);
+            ctx->caller_handler = g_cancellable_connect(
+                cancellable, G_CALLBACK(on_caller_cancelled),
+                g_object_ref(ctx->cancel), g_object_unref);
+        }
+
+        upload_task = g_task_new(self, ctx->cancel,
+                                 on_attachments_uploaded, task);
         g_task_set_source_tag(upload_task, upload_attachments_thread);
         g_task_set_task_data(upload_task, ctx, upload_attachments_ctx_free);
         g_task_run_in_thread(upload_task, upload_attachments_thread);
@@ -3253,6 +3348,7 @@ lc_matrix_channel_init(LcMatrixChannel *self)
     self->sync_watchdog_id    = 0;
     self->attachments_config  = NULL;
     self->http_timeout_s      = 60;
+    self->upload_deadline_s   = 120;
 }
 
 /* ========================================================================= */
@@ -3454,6 +3550,24 @@ lc_matrix_channel_set_http_timeout(
     g_return_if_fail(LC_IS_MATRIX_CHANNEL(self));
 
     self->http_timeout_s = timeout_seconds;
+}
+
+/**
+ * lc_matrix_channel_set_upload_deadline:
+ * @self: an #LcMatrixChannel
+ * @deadline_seconds: wall-clock bound on one upload, 0 to disable
+ *
+ * See the header for why this is separate from the io-inactivity
+ * timeout.
+ */
+void
+lc_matrix_channel_set_upload_deadline(
+    LcMatrixChannel *self,
+    guint            deadline_seconds
+){
+    g_return_if_fail(LC_IS_MATRIX_CHANNEL(self));
+
+    self->upload_deadline_s = deadline_seconds;
 }
 
 /**
