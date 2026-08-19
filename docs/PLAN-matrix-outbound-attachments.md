@@ -3,6 +3,15 @@
 Branch: `feat/matrix-outbound-attachments`
 Filed:  2026-06-08
 
+> **Superseded in part (2026-08-19).** The "sync inside async is acceptable"
+> trade-off recorded below was wrong, and it caused a 68-minute outage: a
+> stalled upload on the main loop took `/sync`, cron, the turn watchdog and
+> SIGTERM down with it. Uploads now run on a worker thread with their own
+> `SoupSession`, bounded by `channels.matrix.upload_deadline_seconds`. The
+> event model, the msgtype mapping and the ordering guarantee below are all
+> unchanged. See `docs/debugging.org` ("Stalled Media Uploads") and
+> `docs/configuration.org` for what shipped.
+
 ## Problem
 
 `lc_matrix_channel_send_message_async` at `src/channel/lc-matrix-channel.c:2432`
@@ -78,9 +87,19 @@ if (attachments != NULL && attachments->len > 0) {
    sent attachments, skip the m.text PUT and finish the task. */
 ```
 
-Sync inside async is acceptable here: low rate (one bot message at a time),
+~~Sync inside async is acceptable here: low rate (one bot message at a time),
 small payloads (TTS audio ~300KB), and the alternative is a multi-stage
-async state machine that triples the code size.
+async state machine that triples the code size.~~
+
+**Revised 2026-08-19.** The reasoning held only as long as every upload
+terminated. It says nothing about how *long* one may block, and a payload
+being small does not stop a proxy from dropping it mid-body and never
+answering. The calls stayed synchronous, but they moved to a worker thread
+(`g_task_run_in_thread()`, the pattern already used in `lc-email-channel.c`,
+`lc-session.c` and `lc-subagent.c`) with a `SoupSession` of their own, since
+libsoup drives a session from the thread-default main context. The m.text
+event is still posted only after every attachment is up, so the ordering
+guarantee above is preserved.
 
 ## Tests (TDD — write first, must fail, then implement)
 
@@ -120,9 +139,12 @@ Audio attachment should appear in the room next to the text message.
 
 ## Risk
 
-- Sync HTTP inside async callback: small bot, low rate, acceptable.
+- ~~Sync HTTP inside async callback: small bot, low rate, acceptable.~~
+  **Realised 2026-08-19** — see the note at the top. Now on a worker
+  thread, bounded by `channels.matrix.upload_deadline_seconds` (120 s).
 - Upload failure mid-batch: today's design errors the whole send.
-  Acceptable for v1; could retry/skip in v2.
+  Acceptable for v1; could retry/skip in v2. (Still true, and now
+  covered by `/matrix-channel/send/attachment-upload-failure-aborts-send`.)
 - m.audio rendering on Element: needs `info.duration` in ms for proper
   player UI. v1 omits it (clients tolerate); v2 should compute duration
   from the wav header.
