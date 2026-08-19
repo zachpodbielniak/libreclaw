@@ -752,6 +752,136 @@ Provides IMAP/SMTP email integration for receiving and sending emails. See [[fil
 
 --------------
 
+** Section: =audio=
+Speech-to-text (STT) transcribes inbound voice messages before they reach the AI. Text-to-speech (TTS) synthesises an audio attachment alongside the outbound text response. Both are off unless configured.
+
+Like the other per-room settings, audio inherits through four levels: global =audio:= <- =channels.<ch>.audio:= <- =channels.<ch>.rooms[].audio:= <- the per-message =$OVERRIDE()= directive.
+
+#+begin_src yaml
+audio:
+  stt:
+    enabled: true
+    provider: "whisper"
+    options:
+      api_key_env: "OPENAI_API_KEY"
+      model: "whisper-1"
+  tts:
+    enabled: true
+    provider: "http"
+    voice: "af_bella"
+    strip_code_blocks: true
+    options:
+      url: "http://127.0.0.1:8880/v1/audio/speech"
+#+end_src
+
+| Key                       | Type    | Required | Default | Description                                                                          |
+|---------------------------+---------+----------+---------+--------------------------------------------------------------------------------------|
+| =stt.enabled=             | boolean | no       | =false= | Transcribe inbound voice messages.                                                   |
+| =stt.provider=            | string  | no       | ---     | =whisper=, =whisper-cpp=, =whisper-cli=.                                             |
+| =stt.options=             | mapping | no       | ---     | Provider-specific options, string to string.                                         |
+| =tts.enabled=             | boolean | no       | =false= | Synthesise an audio attachment for outbound replies.                                 |
+| =tts.provider=            | string  | no       | ---     | =elevenlabs=, =command=, =http=.                                                     |
+| =tts.voice=               | string  | no       | ---     | Voice name, passed to the provider. Overridable per channel, per room and per message. |
+| =tts.strip_code_blocks=   | boolean | no       | =true=  | Strip markdown code blocks before synthesis. Read from the global section only.        |
+| =tts.options=             | mapping | no       | ---     | Provider-specific options, string to string.                                         |
+
+*** TTS providers
+
+| Provider     | Required options    | Notes                                                            |
+|--------------+---------------------+------------------------------------------------------------------|
+| =elevenlabs= | =api_key_env=       | Optional =voice_id=, =model_id=.                                 |
+| =command=    | =command_template=  | Pipes the text to a local binary; optional =output_mime_type=.   |
+| =http=       | =url=               | POSTs JSON to any TTS daemon. See below.                         |
+
+*** The =http= provider's request body (Since 0.25.16)
+
+The =http= provider POSTs a single JSON object and reads the response body as raw audio, so it works against Qwen-TTS, Coqui, Bark, Piper or anything else that speaks HTTP.
+
+| Option             | Default       | Description                                          |
+|--------------------+---------------+------------------------------------------------------|
+| =url=              | --- (required)| Endpoint to POST to.                                 |
+| =method=           | =POST=        | HTTP method.                                         |
+| =text_field=       | =text=        | JSON key carrying the sentence to speak.             |
+| =output_mime_type= | =audio/wav=   | MIME type the server returns.                        |
+| =api_key_env=      | ---           | Environment variable holding a Bearer token.         |
+
+#+begin_src json
+{
+  "text":  "the sentence to speak",
+  "room":  "!abc123:matrix.example.com",
+  "voice": "af_bella"
+}
+#+end_src
+
+=room= and =voice= are optional and additive:
+
+- Either member is omitted when it is not known, and an empty string counts as not known --- so the server falls back to its own default instead of looking up a profile for ="".=
+- With neither known, the body is byte-identical to the ={"text": ...}= that older libreclaw sent. A server that ignores both is unaffected.
+- =room= is the Matrix room id (or the channel's equivalent room identifier) that the reply is going to. It is what lets a *self-hosted* synthesiser choose the voice itself without libreclaw knowing the server's voice catalogue.
+
+*** Per-room voices
+
+There are two ways to give a room its own voice, and they compose:
+
+1. *In this config* --- set =voice:= under the room's =audio.tts=. libreclaw resolves it and sends it as =voice=.
+2. *On the server* --- key the voice off the =room= member and leave =voice:= unset here.
+
+The resolution order for (1), lowest priority first:
+
+#+begin_src text
+audio.tts.voice                            global
+channels.<ch>.audio.tts.voice              channel
+channels.<ch>.rooms[].audio.tts.voice      room
+$OVERRIDE(voice=...)                       single message
+#+end_src
+
+#+begin_src yaml
+channels:
+  matrix:
+    audio:
+      tts:
+        voice: "adam"            # everything on this channel
+    rooms:
+      - room_id: "!quiet:matrix.example.com"
+        audio:
+          stt:
+            enabled: false
+          tts:
+            enabled: false       # no audio at all in this room
+      - room_id: "!voice:matrix.example.com"
+        audio:
+          tts:
+            enabled: true
+            voice: "bella"       # just this room
+#+end_src
+
+*Since 0.25.16.* Before that release the room-level voice was resolved correctly and then dropped on the way to the synthesiser, so every room spoke in the global voice. There was no error and no log line --- see [[file:debugging.org][Debugging]].
+
+*** Per-message overrides
+
+#+begin_src text
+$OVERRIDE(stt=whisper-cpp,tts=elevenlabs,voice=adam) your message
+$OVERRIDE(stt=off,tts=off) your message
+#+end_src
+
+The =tts= key names a *registered* provider. Providers are registered once at startup from the global =audio.tts.provider=, so an override can only select a provider that libreclaw already built.
+
+*** Audio hooks
+
+#+begin_src yaml
+hooks:
+  pre_stt:
+    - "/usr/local/bin/pre-stt-hook.sh"
+  post_stt:
+    - "/usr/local/bin/post-stt-hook.sh"
+  pre_tts:
+    - "/usr/local/bin/pre-tts-hook.sh"    # may rewrite the text to speak
+  post_tts:
+    - "/usr/local/bin/post-tts-hook.sh"
+#+end_src
+
+--------------
+
 ** Section: =session=
 Controls AI session lifecycle and persistence.
 

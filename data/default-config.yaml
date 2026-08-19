@@ -870,7 +870,8 @@ session:
 #
 # STT providers: "whisper" (OpenAI API), "whisper-cpp" (local HTTP),
 #                "whisper-cli" (subprocess)
-# TTS providers: "elevenlabs", "command" (pipe to local binary)
+# TTS providers: "elevenlabs", "command" (pipe to local binary),
+#                "http" (POST to any JSON TTS daemon)
 #
 # Per-message override:
 #   $OVERRIDE(stt=whisper-cpp,tts=elevenlabs,voice=adam) your message
@@ -929,6 +930,40 @@ session:
 #       options:
 #         command_template: "piper --model /path/to/model.onnx --output-raw"
 #         output_mime_type: "audio/wav"
+#
+# http (POST JSON to any TTS daemon — Qwen-TTS, Coqui, Bark, Piper, ...):
+#   audio:
+#     tts:
+#       enabled: true
+#       provider: "http"
+#       voice: "af_bella"                # sent as "voice" (see below)
+#       options:
+#         url: "http://127.0.0.1:8880/v1/audio/speech"   # required
+#         method: "POST"                 # default "POST"
+#         text_field: "text"             # JSON key for the text, default "text"
+#         output_mime_type: "audio/wav"  # what the server returns
+#         api_key_env: "MY_TTS_TOKEN"    # optional Bearer token env var
+#
+#   Request body (Since 0.25.16):
+#
+#     {
+#       "text":  "the sentence to speak",   # key name is text_field
+#       "room":  "!abc123:matrix.example.com",
+#       "voice": "af_bella"
+#     }
+#
+#   "room" and "voice" are OPTIONAL and ADDITIVE — a server that ignores
+#   them behaves exactly as it did before, and when neither is known the
+#   body is byte-identical to the old {"text": ...}.  Both are omitted
+#   rather than sent empty, so the server falls back to its own default
+#   instead of looking up a profile for "".
+#
+#   "room" is what lets a self-hosted synthesiser pick the voice itself,
+#   keyed on the room, without libreclaw knowing the voice catalogue.
+#   Use it when the voice mapping lives on the server; use the per-room
+#   "voice:" key below when it lives in this config.  They compose: the
+#   resolved voice is sent alongside the room, and which one wins is the
+#   server's decision.
 
 # Per-channel and per-room audio overrides:
 #
@@ -954,6 +989,19 @@ session:
 #           tts:
 #             enabled: true
 #             voice: "bella"
+#
+# Voice resolution order, lowest to highest:
+#
+#   audio.tts.voice                              (global)
+#   channels.<ch>.audio.tts.voice                (channel)
+#   channels.<ch>.rooms[].audio.tts.voice        (room)
+#   $OVERRIDE(voice=...)                         (single message)
+#
+# Since 0.25.16 the resolved voice is what actually reaches the
+# synthesiser.  Before that the room-level voice was resolved correctly
+# and then discarded, so every room spoke in the global voice — a
+# failure with no error and no log line, only a human noticing the
+# wrong voice.
 
 # Audio hooks (shell commands):
 # hooks:
