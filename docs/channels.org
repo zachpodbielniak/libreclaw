@@ -117,7 +117,13 @@ channels:
 
 4. *Sending responses*: Outbound messages are sent via HTTP PUT to the Matrix =/send= endpoint. If =html_body= is present, the message includes =formatted_body= with =org.matrix.custom.html= format. User mentions are included in the =m.mentions= field.
 
+   A reply carrying an attachment goes out in two stages: every attachment is uploaded first (on a worker thread --- see [[file:debugging.org][Debugging]]), and the =m.text= event follows only once they are all up, so clients render the media beside the words. The second stage therefore lands an arbitrary amount of time after the send was requested --- as long as the upload took.
+
 5. *Reconnection*: If the =/sync= request fails, the bot waits with exponential backoff before retrying. The connection state transitions through =CONNECTING -> CONNECTED -> RECONNECTING -> CONNECTED=.
+
+6. *Replies held across a reconnect* (Since 0.25.15): a send that becomes ready while the channel is =CONNECTING= or =RECONNECTING= is *queued*, not discarded, and flushed in order once the sync loop returns --- normally about a second later, since the backoff starts at 1 s. Only a channel that is genuinely gone (disconnected, HTTP session torn down) refuses a send outright.
+
+   The queue is bounded and not configurable: at most 32 held replies, each valid for 5 minutes. Overflow sheds the *oldest* --- it has waited longest, so it is the likeliest to be stale, while the newest is the one someone is still waiting on. Anything shed, expired, or caught by a disconnect fails its send with an error *and* logs a warning; nothing is dropped silently. See [[file:debugging.org][Debugging]] for what that looks like in the log.
 
 *** Typing Indicators
 When the bot receives a message and begins AI processing, it automatically sends a typing notification to the Matrix room. Users see "ClawdBot is typing..." (or whatever the bot's display name is) while the AI generates a response.

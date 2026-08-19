@@ -167,6 +167,37 @@ That wording is deliberate. libsoup reports the underlying cancel as a bare "Ope
 
 A firing deadline points at the network path to the homeserver's media repo (an edge proxy, a reverse proxy body limit, a wedged media store) rather than at LibreClaw. Check the homeserver's own media logs for whether the request arrived at all --- in the 2026-08-19 case it never reached nginx.
 
+** A Reply That Arrives With No Words (Since 0.25.15)
+:PROPERTIES:
+:CUSTOM_ID: reply-dropped-on-reconnect
+:END:
+Symptom: the voice note arrives and the text does not. The log says the response was produced --- =Sending response to channel 'matrix' (779 bytes)= --- and the audio shows up in the room, but the =m.text= event never follows. Nothing anywhere reports an error.
+
+A reply with an attachment is sent in two stages: the media uploads on a worker thread, and the =m.text= event goes out only once every attachment is up (so clients render the two together). That second stage can land minutes after the send began. If the sync watchdog fires in that window it calls for a reconnect, which moves the channel to =RECONNECTING= *immediately*, and the =m.text= send was refused for not being =CONNECTED=. The audio was already posted, so the reply arrived as sound with no words.
+
+It was silent because every =lc_channel_send_message_async()= call in =lc-app.c= passes a =NULL= callback: the error went into a =GTask= nobody reads. A guard added to stop a libsoup assertion during a real disconnect had been written too broadly, and traded a crash for losing the message.
+
+Since 0.25.15 a send that is ready while the channel is =CONNECTING= or =RECONNECTING= is held and flushed when the sync loop returns, rather than discarded --- see [[file:channels.org][Channels]] for the bounds. Only a genuinely disconnected channel refuses one.
+
+Every path that does give up now logs. If a reply goes missing, these are the lines to look for:
+
+#+begin_example
+matrix-channel: dropping reply to !room:example.com: channel is not connected
+matrix-channel: dropping queued reply to !room:example.com: channel disconnected
+matrix-channel: dropping queued reply to !room:example.com: reply queue is full
+matrix-channel: dropping queued reply to !room:example.com: channel did not reconnect in time
+matrix-channel: reply failed to send: <libsoup error>
+#+end_example
+
+At debug level the holding and flushing are visible too, which is the quickest way to confirm a reconnect merely delayed a reply rather than losing it:
+
+#+begin_example
+matrix-channel: channel not connected, holding reply to !room:example.com until reconnect (1 queued)
+matrix-channel: reconnected, flushing 1 held reply
+#+end_example
+
+*The absence of any of these lines is itself informative.* If a reply vanished and none of them appear, the message never reached the channel at all --- look upstream at the session and routing layers instead.
+
 ** Every Room Speaks in the Same Voice (Since 0.25.16)
 :PROPERTIES:
 :CUSTOM_ID: tts-per-room-voice
