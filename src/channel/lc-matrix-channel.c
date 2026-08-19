@@ -30,6 +30,19 @@
  */
 #define SYNC_WATCHDOG_SLACK_MS     (15000)
 
+/*
+ * Bounds on the deferred-m.text queue (see PendingText).  A send whose
+ * attachments finished uploading while the channel was mid-reconnect
+ * waits here for the sync loop to come back rather than being dropped.
+ *
+ * Both bounds exist so a channel that never reconnects cannot grow the
+ * queue without limit or hold a caller's GTask for ever.  Neither is
+ * expected to be reached in practice: the reconnect backoff starts at
+ * INITIAL_RECONNECT_DELAY_MS, so the normal wait is about a second.
+ */
+#define PENDING_TEXT_MAX           (32)
+#define PENDING_TEXT_MAX_AGE_US    (G_USEC_PER_SEC * 300)
+
 static void lc_matrix_channel_iface_init(LcChannelInterface *iface);
 
 struct _LcMatrixChannel
@@ -91,6 +104,17 @@ struct _LcMatrixChannel
      * NULL means "don't download" -- the previous behaviour.
      */
     LcAttachmentsConfig *attachments_config;
+
+    /*
+     * m.text events deferred because the channel was not CONNECTED at
+     * the moment they were ready to go out.  Only sends carrying an
+     * attachment can realistically land here: the upload runs on a
+     * worker thread, so a reconnect has a window of seconds to minutes
+     * to open underneath one.  Flushed in order on the next transition
+     * to CONNECTED; failed loudly on disconnect and on dispose, so a
+     * queued GTask is always completed exactly once.
+     */
+    GQueue         *pending_text;
 };
 
 G_DEFINE_FINAL_TYPE_WITH_CODE(
@@ -109,10 +133,180 @@ static void     clear_sync_watchdog(LcMatrixChannel *self);
 static void     reset_http_session(LcMatrixChannel *self);
 static void     send_presence_online(LcMatrixChannel *self);
 static gboolean on_sync_watchdog_timeout(gpointer user_data);
+static void     matrix_send_text_async(LcMatrixChannel   *self,
+                                       LcOutboundMessage *msg,
+                                       GTask             *task);
+static void     flush_pending_text(LcMatrixChannel *self);
+static void     fail_pending_text(LcMatrixChannel *self,
+                                  const gchar     *reason);
 static void     try_attach_media(LcMatrixChannel *self,
                                  JsonObject      *content,
                                  const gchar     *event_id,
                                  LcInboundMessage *msg);
+
+/* ========================================================================= */
+/* Deferred m.text sends                                                     */
+/*                                                                           */
+/* A reply carrying an attachment is sent in two stages: the media uploads   */
+/* on a worker thread, and the m.text event follows only once every          */
+/* attachment is up, so clients render the media beside the words.  That     */
+/* second stage can therefore arrive an arbitrary amount of time after the   */
+/* send was requested -- as long as the upload took.                         */
+/*                                                                           */
+/* On 2026-08-19 a sync watchdog fired inside exactly that window.  It calls */
+/* schedule_reconnect(), which moves the channel to RECONNECTING at once,    */
+/* and the m.text send was refused because the channel was "not connected".  */
+/* The voice note had already been posted, so the reply arrived as audio     */
+/* with no words -- and silently, because every send in lc-app.c passes a    */
+/* NULL callback, so the error went into a GTask nobody reads.               */
+/*                                                                           */
+/* Refusing was too blunt. RECONNECTING is a recoverable state, seconds long */
+/* in the normal case, and the message is still perfectly good -- so it      */
+/* waits here and goes out when the sync loop comes back, instead of being   */
+/* thrown away.                                                              */
+/* ========================================================================= */
+
+typedef struct {
+    LcOutboundMessage *msg;       /* owned copy: the caller's may be freed */
+    GTask             *task;      /* owned: must be completed exactly once */
+    gint64             queued_at; /* monotonic, for the staleness bound    */
+} PendingText;
+
+/*
+ * pending_text_fail:
+ *
+ * Completes @pending's task with an error and frees it.  Every exit
+ * from the queue that is not a send goes through here, so a queued
+ * task can never be dropped on the floor -- that would strand the
+ * caller's callback, which is the failure this whole path exists to
+ * avoid.
+ */
+static void
+pending_text_fail(PendingText *pending, const gchar *reason)
+{
+    const gchar *room;
+
+    room = lc_outbound_message_get_target_room(pending->msg);
+
+    /*
+     * Loud on purpose.  The caller's callback is almost always NULL,
+     * so without this line a dropped reply leaves no trace anywhere.
+     */
+    g_warning("matrix-channel: dropping queued reply to %s: %s",
+              room != NULL ? room : "(no room)", reason);
+
+    g_task_return_new_error(pending->task, LC_ERROR, LC_ERROR_CHANNEL_SEND,
+                            "Matrix reply dropped: %s", reason);
+    g_object_unref(pending->task);
+    lc_outbound_message_free(pending->msg);
+    g_free(pending);
+}
+
+/*
+ * queue_pending_text:
+ *
+ * Defers @msg's m.text event until the channel is CONNECTED again.
+ * Takes ownership of @task; copies @msg, because the caller's copy
+ * belongs to the upload context and dies as soon as we return.
+ */
+static void
+queue_pending_text(
+    LcMatrixChannel   *self,
+    LcOutboundMessage *msg,
+    GTask             *task
+){
+    PendingText *pending;
+
+    /*
+     * Bound the queue.  Shedding the OLDEST is deliberate: it has
+     * waited longest, so it is the most likely to be stale, and the
+     * newest reply is the one the user is still waiting on.
+     */
+    while (g_queue_get_length(self->pending_text) >= PENDING_TEXT_MAX) {
+        PendingText *oldest = g_queue_pop_head(self->pending_text);
+
+        pending_text_fail(oldest, "reply queue is full");
+    }
+
+    pending            = g_new0(PendingText, 1);
+    pending->msg       = lc_outbound_message_copy(msg);
+    pending->task      = task;
+    pending->queued_at = g_get_monotonic_time();
+
+    g_queue_push_tail(self->pending_text, pending);
+
+    g_debug("matrix-channel: channel not connected, holding reply to %s "
+            "until reconnect (%u queued)",
+            lc_outbound_message_get_target_room(msg),
+            g_queue_get_length(self->pending_text));
+}
+
+/*
+ * flush_pending_text:
+ *
+ * Sends everything the queue is holding, oldest first, so replies keep
+ * the order they were produced in.
+ *
+ * Called on the transition to CONNECTED.  The queue is detached before
+ * anything is dispatched: matrix_send_text_async() re-queues when the
+ * channel is not connected, and draining in place would let it push
+ * onto the very queue being drained.
+ */
+static void
+flush_pending_text(LcMatrixChannel *self)
+{
+    GQueue      *draining;
+    PendingText *pending;
+    gint64       now;
+
+    if (g_queue_is_empty(self->pending_text))
+        return;
+
+    now      = g_get_monotonic_time();
+    draining = self->pending_text;
+    self->pending_text = g_queue_new();
+
+    g_debug("matrix-channel: reconnected, flushing %u held repl%s",
+            g_queue_get_length(draining),
+            g_queue_get_length(draining) == 1 ? "y" : "ies");
+
+    while ((pending = g_queue_pop_head(draining)) != NULL) {
+        /*
+         * A reply that sat through a long outage is no longer worth
+         * sending -- it would surface with no conversational context
+         * around it.  Fail it rather than confuse the room.
+         */
+        if (now - pending->queued_at > PENDING_TEXT_MAX_AGE_US) {
+            pending_text_fail(pending, "channel did not reconnect in time");
+            continue;
+        }
+
+        matrix_send_text_async(self, pending->msg, pending->task);
+        lc_outbound_message_free(pending->msg);
+        g_free(pending);
+    }
+
+    g_queue_free(draining);
+}
+
+/*
+ * fail_pending_text:
+ *
+ * Empties the queue, failing every entry with @reason.  Used where the
+ * channel is going away for good (disconnect, dispose) and no flush is
+ * ever coming.
+ */
+static void
+fail_pending_text(LcMatrixChannel *self, const gchar *reason)
+{
+    PendingText *pending;
+
+    if (self->pending_text == NULL)
+        return;
+
+    while ((pending = g_queue_pop_head(self->pending_text)) != NULL)
+        pending_text_fail(pending, reason);
+}
 
 /* ========================================================================= */
 /* Helpers                                                                   */
@@ -1604,6 +1798,13 @@ process_sync_response(
         g_signal_emit_by_name(LC_CHANNEL(self), "connection-changed", TRUE);
 
         /*
+         * Release any reply that was held while we were away.  Done
+         * before the presence push so the user's answer is not queued
+         * behind housekeeping.
+         */
+        flush_pending_text(self);
+
+        /*
          * Push an m.presence "online" update so other Matrix users see
          * the bot as online.  Without this, a bot that was marked
          * offline during a long disconnect can stay offline in the
@@ -2319,6 +2520,12 @@ lc_matrix_channel_disconnect_async(
     /* Tear down the soup session */
     g_clear_object(&self->soup);
 
+    /*
+     * Nothing will flush the queue now, so complete every held task
+     * with an error rather than leaving the callers hanging.
+     */
+    fail_pending_text(self, "channel disconnected");
+
     self->state = LC_CHANNEL_STATE_DISCONNECTED;
     g_signal_emit_by_name(LC_CHANNEL(self), "connection-changed", FALSE);
 
@@ -2352,6 +2559,13 @@ on_send_response(
     stream = soup_session_send_finish(SOUP_SESSION(source), res, &error);
 
     if (error != NULL) {
+        /*
+         * Log before handing the error back.  Callers routinely pass a
+         * NULL callback (every send in lc-app.c does), which means the
+         * GTask this returns into is never read -- so without this line
+         * a failed reply leaves no trace at all.
+         */
+        g_warning("matrix-channel: reply failed to send: %s", error->message);
         g_task_return_error(task, error);
     } else {
         g_task_return_boolean(task, TRUE);
@@ -2917,15 +3131,38 @@ matrix_send_text_async(
     g_autoptr(SoupMessage) soup_msg = NULL;
     g_autoptr(GBytes) request_body = NULL;
 
-    /* Uploading can hold this send on a worker thread for minutes, and
-     * a disconnect in that window clears the very session the m.text
-     * event needs.  Without this the send would fail an assertion deep
-     * in libsoup and never complete, stranding the caller's callback. */
-    if (self->soup == NULL || self->state != LC_CHANNEL_STATE_CONNECTED) {
+    /*
+     * Uploading can hold this send on a worker thread for minutes, so
+     * the channel may have moved underneath it.  Two cases, and they
+     * want opposite answers.
+     *
+     * The session being gone is terminal: only lc_channel_disconnect_
+     * async() clears it, and nothing will bring it back on its own.
+     * Handing NULL to soup_session_send_async() fails an assertion deep
+     * in libsoup and never completes the task, stranding the caller's
+     * callback, so this must be refused outright.
+     *
+     * Merely not being CONNECTED is not terminal, and refusing it was a
+     * bug: schedule_reconnect() flips the state to RECONNECTING
+     * immediately but leaves the session alive -- reset_http_session()
+     * only runs later, on the backoff timer, and creates a replacement
+     * rather than leaving NULL.  A sync watchdog firing mid-upload
+     * would therefore throw away a reply whose media had already been
+     * posted, leaving a voice note with no words.  Hold it instead.
+     */
+    if (self->soup == NULL || self->state == LC_CHANNEL_STATE_DISCONNECTED) {
+        g_warning("matrix-channel: dropping reply to %s: channel "
+                  "disconnected before the message could be sent",
+                  lc_outbound_message_get_target_room(msg));
         g_task_return_new_error(
             task, LC_ERROR, LC_ERROR_CHANNEL_SEND,
             "Matrix channel disconnected before the message could be sent");
         g_object_unref(task);
+        return;
+    }
+
+    if (self->state != LC_CHANNEL_STATE_CONNECTED) {
+        queue_pending_text(self, msg, task);
         return;
     }
 
@@ -3058,7 +3295,18 @@ lc_matrix_channel_send_message_async(
     task = g_task_new(self, NULL, cb, data);
     g_task_set_source_tag(task, lc_matrix_channel_send_message_async);
 
-    if (self->soup == NULL || self->state != LC_CHANNEL_STATE_CONNECTED) {
+    /*
+     * Only a channel that is gone for good is refused here.  Being
+     * mid-reconnect is not that, and treating it as such used to lose
+     * the reply outright -- the decision now lives in exactly one
+     * place, matrix_send_text_async(), which holds it for the
+     * reconnect instead.  Attachments are unaffected either way: the
+     * upload runs on a session of its own, not on self->soup.
+     */
+    if (self->soup == NULL || self->state == LC_CHANNEL_STATE_DISCONNECTED) {
+        g_warning("matrix-channel: dropping reply to %s: channel is "
+                  "not connected",
+                  lc_outbound_message_get_target_room(msg));
         g_task_return_new_error(task, LC_ERROR, LC_ERROR_CHANNEL_SEND,
                                 "Matrix channel is not connected");
         g_object_unref(task);
@@ -3323,6 +3571,8 @@ lc_matrix_channel_dispose(GObject *object)
 
     g_clear_object(&self->soup);
 
+    fail_pending_text(self, "channel shutting down");
+
     G_OBJECT_CLASS(lc_matrix_channel_parent_class)->dispose(object);
 }
 
@@ -3341,6 +3591,7 @@ lc_matrix_channel_finalize(GObject *object)
     g_strfreev(self->allowed_without_mention);
     g_hash_table_unref(self->display_name_cache);
     g_clear_pointer(&self->attachments_config, lc_attachments_config_free);
+    g_clear_pointer(&self->pending_text, g_queue_free);
 
     G_OBJECT_CLASS(lc_matrix_channel_parent_class)->finalize(object);
 }
@@ -3377,6 +3628,7 @@ lc_matrix_channel_init(LcMatrixChannel *self)
     self->attachments_config  = NULL;
     self->http_timeout_s      = 60;
     self->upload_deadline_s   = 120;
+    self->pending_text        = g_queue_new();
 }
 
 /* ========================================================================= */
