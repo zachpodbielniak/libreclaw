@@ -982,6 +982,23 @@ lc_config_get_matrix_http_timeout_seconds(LcConfig *self)
                                   "http_timeout_seconds");
 }
 
+/**
+ * lc_config_get_matrix_upload_deadline_seconds:
+ * @self: an #LcConfig
+ *
+ * Reads "channels.matrix.upload_deadline_seconds".
+ */
+gint
+lc_config_get_matrix_upload_deadline_seconds(LcConfig *self)
+{
+    g_return_val_if_fail(LC_IS_CONFIG(self), -1);
+    if (self->root == NULL)
+        return -1;
+
+    return read_nonneg_int_member(get_channel_mapping(self, "matrix"),
+                                  "upload_deadline_seconds");
+}
+
 static gint
 read_ai_subagent_int(LcConfig *self, const gchar *member)
 {

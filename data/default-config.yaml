@@ -455,6 +455,19 @@ channels:
     #   Takes effect on the next (re)connect.  Default 60.  Since 0.23.3.
     # http_timeout_seconds: 60
 
+    # upload_deadline_seconds: wall-clock bound on the media uploads of
+    #   one outbound message.  http_timeout_seconds above cannot cover
+    #   this: it is an INACTIVITY timer, so a peer that dribbles a byte
+    #   every few seconds resets it for ever.  On 2026-08-19 an edge
+    #   dropped a voice-note upload mid-body and the send never came
+    #   back; the upload now runs off the main loop, and this is what
+    #   stops it running for ever.  When it expires the send fails with
+    #   "Matrix media upload exceeded its N second deadline", worded so
+    #   the log tells it apart from a shutdown cancel.  0 disables (not
+    #   recommended).  Takes effect on the next send.  Default 120.
+    #   Since 0.25.15.
+    # upload_deadline_seconds: 120
+
     # Smart reply: when require_mention is true and the bot is
     # @-mentioned in a group room, the response is sent as a Matrix
     # m.relates_to / m.in_reply_to reply anchored to the triggering

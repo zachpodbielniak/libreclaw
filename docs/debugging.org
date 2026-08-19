@@ -133,6 +133,7 @@ Since 0.23.3 four bounds close this hole, each configurable (see [[file:configur
 - =ai.process_timeout_ms= (30 min) --- one whole =claude --print= / =opencode= subprocess run.
 - =session.watchdog_timeout_seconds= (20 min) --- the outer backstop: an in-flight turn that exceeds this budget has its cancellable fired, which kills the child process and unwinds the worker through its normal error path, releasing the session and draining the queued backlog.
 - =channels.matrix.http_timeout_seconds= (60 s) --- io-inactivity bound on Matrix HTTP requests, protecting the main loop's synchronous receive-path requests.
+- =channels.matrix.upload_deadline_seconds= (120 s) --- wall-clock bound on one send's outbound media uploads. See [[#stalled-media-upload][Stalled Media Uploads]] below --- the failure it bounds is a different one, and the inactivity timer above cannot cover it.
 
 What to look for in the logs when the watchdog fires:
 
@@ -142,6 +143,29 @@ Session 'matrix:!room:@user': AI call failed: Subprocess communication cancelled
 #+end_example
 
 The first line is the watchdog; the second is the worker unwinding. The sender receives an error reply, and any queued messages are then processed normally. A firing watchdog usually points at a wedged tmux server, a dead network path under the =claude= child, or a hook script that never exits --- =ai.debug.debug_preserve_tmux= plus =tmux -L libreclaw attach= is the way to autopsy the tmux case (LibreClaw's sessions live on their own socket --- see =ai.tmux.socket= --- so a plain =tmux attach= will not find them).
+
+** Stalled Media Uploads (Since 0.25.15)
+:PROPERTIES:
+:CUSTOM_ID: stalled-media-upload
+:END:
+Symptom: the process is alive but doing nothing at all. Unlike a wedged turn, /sync stops too, so the homeserver marks the bot offline and it drops out of rooms. Cron jobs stop firing, the turn watchdog never fires, and =systemctl stop= hangs --- SIGTERM is handled on the main loop, and the main loop is what is gone. Only =SIGABRT= (or =SIGKILL=) ends it.
+
+The cause is an outbound media upload that never came back. On 2026-08-19 a Cloudflare edge dropped a TTS voice-note upload mid-body --- 81342 of 139345 bytes went out, the origin never saw the request, and no response ever arrived. The upload ran inline on the main loop through the synchronous =soup_session_send_and_read()=, so the loop never returned. It sat that way for 68 minutes. Five earlier aborts carry the same frame in their coredumps.
+
+Two changes bound it, and they address different halves:
+
+- Uploads now run on a worker thread with a =SoupSession= of their own, so a stalled one can no longer park the main loop. This is what keeps /sync, cron, the watchdog and SIGTERM alive while an upload is stuck.
+- =channels.matrix.upload_deadline_seconds= (120 s) bounds how long the stall may last. =channels.matrix.http_timeout_seconds= cannot do this job: it is an *inactivity* timer, reset by every byte that arrives, so a peer dribbling one byte every few seconds defeats it indefinitely. A wall-clock deadline cannot be reset.
+
+When the deadline fires, the sender gets:
+
+#+begin_example
+Matrix media upload exceeded its 120 second deadline
+#+end_example
+
+That wording is deliberate. libsoup reports the underlying cancel as a bare "Operation was cancelled", which does not distinguish a stalled upload from a deliberate shutdown --- the two call for opposite responses. If you see the plain cancellation instead, the upload was abandoned by a shutdown or by the caller, not by the deadline.
+
+A firing deadline points at the network path to the homeserver's media repo (an edge proxy, a reverse proxy body limit, a wedged media store) rather than at LibreClaw. Check the homeserver's own media logs for whether the request arrived at all --- in the 2026-08-19 case it never reached nginx.
 
 ** Following Logs with journald
 If running under systemd, stream logs in real time:

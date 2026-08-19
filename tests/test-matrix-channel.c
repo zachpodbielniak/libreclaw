@@ -20,6 +20,7 @@
 #include "libreclaw.h"
 #include <json-glib/json-glib.h>
 #include <libsoup/soup.h>
+#include <glib/gstdio.h>
 #include <string.h>
 
 /* ========================================================================= */
@@ -1576,11 +1577,24 @@ test_recovery_dispose_round_trip_is_safe(void)
 /* drives the reconnect path under test.                                     */
 /* ========================================================================= */
 
+#define UPLOAD_OK_BODY "{\"content_uri\":\"mxc://example.com/abc123\"}"
+#define EVENT_OK_BODY  "{\"event_id\":\"$evt\"}"
+
 typedef struct {
     SoupServer  *server;
     guint        port;
     guint        sync_hits;
     guint        presence_hits;
+    guint        upload_hits;
+    guint        media_hits;
+    gboolean     upload_should_stall;      /* default: never answer */
+    guint        upload_status;            /* 0 = 200 OK; else this status */
+    gboolean     media_should_stall;       /* hold the media event open */
+    SoupServerMessage *held_media;         /* borrowed, released by test */
+    GPtrArray   *msgtypes;                 /* every m.room.message msgtype,
+                                            * in the order the server saw
+                                            * them: proves media events
+                                            * precede the m.text reply */
     gboolean     fail_next_sync;
     gchar       *last_sync_token;  /* since token from most recent /sync */
     GMainLoop   *loop;
@@ -1676,6 +1690,132 @@ mock_server_presence_cb(
         msg, "application/json", SOUP_MEMORY_COPY, "{}", 2);
 }
 
+/*
+ * Media upload endpoint that accepts the request and then never answers.
+ * This models what the Cloudflare edge did on 2026-08-19: the POST left
+ * the client, the origin never saw it, and no response ever came back.
+ */
+static void
+mock_server_upload_stall_cb(
+    SoupServer        *server,
+    SoupServerMessage *msg,
+    const char        *path,
+    GHashTable        *query,
+    gpointer           user_data
+){
+    MockMatrixServer *mock = user_data;
+
+    (void)server;
+    (void)path;
+    (void)query;
+
+    mock->upload_hits++;
+
+    if (mock->upload_should_stall) {
+        soup_server_message_pause(msg);
+        return;
+    }
+
+    /* A homeserver that rejects the media outright -- quota, size cap,
+     * a wedged media repo.  The send must fail, not hang. */
+    if (mock->upload_status != 0) {
+        soup_server_message_set_status(msg, mock->upload_status, NULL);
+        soup_server_message_set_response(
+            msg, "application/json", SOUP_MEMORY_STATIC,
+            "{\"errcode\":\"M_TOO_LARGE\"}",
+            strlen("{\"errcode\":\"M_TOO_LARGE\"}"));
+        return;
+    }
+
+    soup_server_message_set_status(msg, 200, NULL);
+    soup_server_message_set_response(
+        msg, "application/json", SOUP_MEMORY_STATIC,
+        UPLOAD_OK_BODY, strlen(UPLOAD_OK_BODY));
+}
+
+/*
+ * Records the "msgtype" of one m.room.message PUT.  Media events and the
+ * m.text reply share a URL, so the body is the only thing that tells
+ * them apart -- and their relative order is the property under test:
+ * clients only render media next to the reply if it arrives first.
+ */
+static void
+mock_record_msgtype(MockMatrixServer *mock, SoupServerMessage *msg)
+{
+    g_autoptr(JsonParser) parser = NULL;
+    SoupMessageBody *body;
+    JsonNode        *root;
+    const gchar     *msgtype;
+
+    body = soup_server_message_get_request_body(msg);
+    if (body == NULL || body->data == NULL || body->length == 0)
+        return;
+
+    parser = json_parser_new();
+    if (!json_parser_load_from_data(parser, body->data, body->length, NULL))
+        return;
+
+    root = json_parser_get_root(parser);
+    if (root == NULL || !JSON_NODE_HOLDS_OBJECT(root))
+        return;
+
+    msgtype = json_object_get_string_member_with_default(
+        json_node_get_object(root), "msgtype", NULL);
+    if (msgtype != NULL)
+        g_ptr_array_add(mock->msgtypes, g_strdup(msgtype));
+}
+
+/*
+ * Room event endpoint.  Can hold the media event open so a test can
+ * change the channel's state underneath an upload that is midway done.
+ */
+static void
+mock_server_room_event_cb(
+    SoupServer        *server,
+    SoupServerMessage *msg,
+    const char        *path,
+    GHashTable        *query,
+    gpointer           user_data
+){
+    MockMatrixServer *mock = user_data;
+
+    (void)server;
+    (void)path;
+    (void)query;
+
+    mock->media_hits++;
+    mock_record_msgtype(mock, msg);
+
+    if (mock->media_should_stall && mock->held_media == NULL) {
+        mock->held_media = msg;
+        soup_server_message_pause(msg);
+        return;
+    }
+
+    soup_server_message_set_status(msg, 200, NULL);
+    soup_server_message_set_response(
+        msg, "application/json", SOUP_MEMORY_STATIC,
+        EVENT_OK_BODY, strlen(EVENT_OK_BODY));
+}
+
+/*
+ * Answers a held media event and lets the worker thread proceed.
+ */
+static void
+mock_release_media(MockMatrixServer *mock)
+{
+    SoupServerMessage *held = mock->held_media;
+
+    g_assert_nonnull(held);
+
+    mock->held_media = NULL;
+    soup_server_message_set_status(held, 200, NULL);
+    soup_server_message_set_response(
+        held, "application/json", SOUP_MEMORY_STATIC,
+        EVENT_OK_BODY, strlen(EVENT_OK_BODY));
+    soup_server_message_unpause(held);
+}
+
 static MockMatrixServer *
 mock_matrix_server_start(void)
 {
@@ -1685,6 +1825,8 @@ mock_matrix_server_start(void)
 
     mock = g_new0(MockMatrixServer, 1);
     mock->server = soup_server_new(NULL, NULL);
+    mock->upload_should_stall = TRUE;
+    mock->msgtypes = g_ptr_array_new_with_free_func(g_free);
 
     soup_server_add_handler(mock->server,
                              "/_matrix/client/v3/sync",
@@ -1693,6 +1835,14 @@ mock_matrix_server_start(void)
     soup_server_add_handler(mock->server,
                              "/_matrix/client/v3/presence",
                              mock_server_presence_cb, mock, NULL);
+
+    soup_server_add_handler(mock->server,
+                             "/_matrix/media/v3/upload",
+                             mock_server_upload_stall_cb, mock, NULL);
+
+    soup_server_add_handler(mock->server,
+                             "/_matrix/client/v3/rooms",
+                             mock_server_room_event_cb, mock, NULL);
 
     if (!soup_server_listen_local(
             mock->server, 0,
@@ -1717,6 +1867,7 @@ mock_matrix_server_free(MockMatrixServer *mock)
     soup_server_disconnect(mock->server);
     g_clear_object(&mock->server);
     g_clear_pointer(&mock->last_sync_token, g_free);
+    g_clear_pointer(&mock->msgtypes, g_ptr_array_unref);
     g_free(mock);
 }
 
@@ -1735,6 +1886,20 @@ mock_matrix_server_free(MockMatrixServer *mock)
         g_usleep(10 * 1000);                                               \
     }                                                                      \
 } G_STMT_END
+
+/*
+ * Lets already-queued callbacks (a sync completion, a presence PUT)
+ * run before the channel is dropped.  Without this the object is
+ * finalised underneath them and the cast in the callback explodes.
+ */
+static void
+drain_main_loop(guint ms)
+{
+    gint64 deadline = g_get_monotonic_time() + (gint64)ms * 1000;
+
+    while (g_get_monotonic_time() < deadline)
+        g_main_context_iteration(NULL, FALSE);
+}
 
 static void
 test_recovery_live_sync_sets_connected_and_sends_presence(void)
@@ -2263,6 +2428,641 @@ test_sanitize_all_bad_chars_yields_nonempty(void)
 /* main                                                                      */
 /* ========================================================================= */
 
+/* ========================================================================= */
+/* /matrix-channel/send/attachment                                           */
+/*                                                                           */
+/* Regression cover for the 2026-08-19 outage.  A TTS voice note was being   */
+/* uploaded when the Cloudflare edge dropped the request; because the upload */
+/* ran on the GLib main loop through the SYNCHRONOUS soup_session_send_and_  */
+/* read(), the loop never came back.  /sync stopped, so the homeserver       */
+/* marked the bot offline, and cron, the turn watchdog and SIGTERM handling  */
+/* all died with it -- for 68 minutes, until the process was killed.         */
+/*                                                                           */
+/* The requirement is behavioural and has nothing to do with the upload      */
+/* succeeding: send_message_async() must RETURN while the upload is still    */
+/* in flight, and the main loop must keep dispatching sources meanwhile.     */
+/*                                                                           */
+/* Runs in a subprocess because the pre-fix code does not merely fail this   */
+/* test, it hangs forever -- the mock server cannot answer a request while   */
+/* the thread that would run it is blocked inside the send.                  */
+/* ========================================================================= */
+
+static gboolean
+set_flag_true_cb(gpointer user_data)
+{
+    *(gboolean *)user_data = TRUE;
+    return G_SOURCE_REMOVE;
+}
+
+static void
+test_send_attachment_does_not_block_main_loop_child(void)
+{
+    MockMatrixServer  *mock;
+    LcMatrixChannel   *ch;
+    LcOutboundMessage *msg;
+    LcAttachment      *att;
+    g_autofree gchar  *homeserver = NULL;
+    g_autofree gchar  *tmp_path   = NULL;
+    g_autoptr(GError)  error      = NULL;
+    gint64             t0;
+    gint64             elapsed_ms;
+    gboolean           loop_ran   = FALSE;
+
+    mock = mock_matrix_server_start();
+    homeserver = g_strdup_printf("http://127.0.0.1:%u", mock->port);
+
+    /* A real file on disk: the upload path reads it before it ever
+     * touches the network, so an unreadable one would fail early and
+     * prove nothing about blocking. */
+    tmp_path = g_build_filename(g_get_tmp_dir(), "lc-upload-test.ogg", NULL);
+    g_assert_true(g_file_set_contents(tmp_path, "OggS-not-really", 15, &error));
+    g_assert_no_error(error);
+
+    ch = lc_matrix_channel_new(
+        homeserver, "@bot:example.com", "syt_token_xyz", FALSE);
+    g_assert_nonnull(ch);
+
+    lc_channel_connect_async(LC_CHANNEL(ch), NULL, NULL, NULL);
+    WAIT_UNTIL(lc_channel_is_connected(LC_CHANNEL(ch)), 5000);
+
+    att = lc_attachment_new(LC_ATTACHMENT_KIND_AUDIO, "tts-response.ogg",
+                            "audio/ogg", NULL, tmp_path, 15);
+    msg = lc_outbound_message_new("matrix", "!room:example.com", NULL,
+                                  "voice reply", NULL, NULL);
+    lc_outbound_message_add_attachment(msg, att);
+
+    /* The requirement: hand the upload off, do not perform it here. */
+    t0 = g_get_monotonic_time();
+    lc_channel_send_message_async(LC_CHANNEL(ch), msg, NULL, NULL, NULL);
+    elapsed_ms = (g_get_monotonic_time() - t0) / 1000;
+
+    g_assert_cmpint(elapsed_ms, <, 500);
+
+    /* And the loop must still be dispatching while that upload hangs. */
+    g_timeout_add(50, set_flag_true_cb, &loop_ran);
+    WAIT_UNTIL(loop_ran, 3000);
+    g_assert_true(loop_ran);
+
+    /* The stalled upload really did reach the server and is still open. */
+    g_assert_cmpuint(mock->upload_hits, >=, 1);
+
+    lc_channel_disconnect_async(LC_CHANNEL(ch), NULL, NULL, NULL);
+    drain_main_loop(200);
+
+    lc_outbound_message_free(msg);
+    lc_attachment_free(att);
+    g_object_unref(ch);
+    mock_matrix_server_free(mock);
+    g_unlink(tmp_path);
+}
+
+/*
+ * Records the outcome of an async send so a test can assert on it.
+ */
+typedef struct {
+    gboolean  finished;
+    gboolean  ok;
+    GError   *error;
+} SendResult;
+
+static void
+on_send_finished_cb(GObject *source, GAsyncResult *res, gpointer user_data)
+{
+    SendResult *out = user_data;
+
+    out->ok = lc_channel_send_message_finish(
+        LC_CHANNEL(source), res, &out->error);
+    out->finished = TRUE;
+}
+
+/*
+ * Builds a channel talking to @mock, connected, with one audio
+ * attachment queued on a fresh outbound message.
+ */
+static LcOutboundMessage *
+make_attachment_message(const gchar *file_path)
+{
+    LcOutboundMessage *msg;
+    LcAttachment      *att;
+
+    att = lc_attachment_new(LC_ATTACHMENT_KIND_AUDIO, "tts-response.ogg",
+                            "audio/ogg", NULL, file_path, 15);
+    msg = lc_outbound_message_new("matrix", "!room:example.com", NULL,
+                                  "voice reply", NULL, NULL);
+    lc_outbound_message_add_attachment(msg, att);
+    lc_attachment_free(att);
+
+    return msg;
+}
+
+static gchar *
+write_upload_fixture(void)
+{
+    g_autoptr(GError) error = NULL;
+    gchar            *path;
+
+    path = g_build_filename(g_get_tmp_dir(), "lc-upload-test.ogg", NULL);
+    g_assert_true(g_file_set_contents(path, "OggS-not-really", 15, &error));
+    g_assert_no_error(error);
+
+    return path;
+}
+
+/*
+ * A stalled upload must be abandoned once the wall-clock deadline
+ * passes, even with the io-inactivity timeout switched off -- that
+ * timer is exactly what a slow-dribbling peer defeats.
+ */
+static void
+test_send_attachment_deadline_aborts_stalled_upload_child(void)
+{
+    MockMatrixServer  *mock;
+    LcMatrixChannel   *ch;
+    LcOutboundMessage *msg;
+    g_autofree gchar  *homeserver = NULL;
+    g_autofree gchar  *tmp_path   = NULL;
+    SendResult         result;
+
+    result.finished = FALSE;
+    result.ok       = FALSE;
+    result.error    = NULL;
+
+    mock = mock_matrix_server_start();
+    homeserver = g_strdup_printf("http://127.0.0.1:%u", mock->port);
+    tmp_path = write_upload_fixture();
+
+    ch = lc_matrix_channel_new(
+        homeserver, "@bot:example.com", "syt_token_xyz", FALSE);
+
+    /* No inactivity timeout at all: the deadline is the only thing
+     * that can end this upload. */
+    lc_matrix_channel_set_http_timeout(ch, 0);
+    lc_matrix_channel_set_upload_deadline(ch, 1);
+
+    lc_channel_connect_async(LC_CHANNEL(ch), NULL, NULL, NULL);
+    WAIT_UNTIL(lc_channel_is_connected(LC_CHANNEL(ch)), 5000);
+
+    msg = make_attachment_message(tmp_path);
+    lc_channel_send_message_async(LC_CHANNEL(ch), msg, NULL,
+                                  on_send_finished_cb, &result);
+
+    WAIT_UNTIL(result.finished, 8000);
+
+    g_assert_false(result.ok);
+    g_assert_nonnull(result.error);
+
+    /* Not just "an error": the deadline-specific one.  libsoup reports
+     * a bare G_IO_ERROR_CANCELLED for the cancel the deadline fires
+     * with, and GTask will happily report that instead unless the
+     * dispatch turns its cancellable check off -- which is exactly the
+     * regression this asserts.  A stalled upload and a deliberate
+     * shutdown must not look alike in the log at 3am. */
+    g_assert_error(result.error, LC_ERROR, LC_ERROR_CHANNEL_SEND);
+    g_assert_nonnull(strstr(result.error->message, "deadline"));
+    g_assert_nonnull(strstr(result.error->message, "1 second"));
+
+    /* The m.text reply must not go out when its media never did. */
+    g_assert_cmpuint(mock->msgtypes->len, ==, 0);
+
+    g_clear_error(&result.error);
+    lc_channel_disconnect_async(LC_CHANNEL(ch), NULL, NULL, NULL);
+    drain_main_loop(200);
+
+    lc_outbound_message_free(msg);
+    g_object_unref(ch);
+    mock_matrix_server_free(mock);
+    g_unlink(tmp_path);
+}
+
+static void
+test_send_attachment_deadline_aborts_stalled_upload(void)
+{
+    g_test_trap_subprocess(
+        "/matrix-channel/send/attachment-deadline-aborts-stalled-upload/child",
+        20 * G_USEC_PER_SEC, 0);
+    g_test_trap_assert_passed();
+}
+
+/*
+ * Cancelling the caller's GCancellable must abandon an upload that is
+ * already in flight, rather than being ignored until some timeout.
+ */
+static void
+test_send_attachment_honours_caller_cancellable_child(void)
+{
+    MockMatrixServer   *mock;
+    LcMatrixChannel    *ch;
+    LcOutboundMessage  *msg;
+    g_autoptr(GCancellable) cancellable = NULL;
+    g_autofree gchar   *homeserver = NULL;
+    g_autofree gchar   *tmp_path   = NULL;
+    SendResult          result;
+
+    result.finished = FALSE;
+    result.ok       = FALSE;
+    result.error    = NULL;
+
+    mock = mock_matrix_server_start();
+    homeserver = g_strdup_printf("http://127.0.0.1:%u", mock->port);
+    tmp_path = write_upload_fixture();
+
+    ch = lc_matrix_channel_new(
+        homeserver, "@bot:example.com", "syt_token_xyz", FALSE);
+
+    /* Neither timer may end this upload -- only the cancel can. */
+    lc_matrix_channel_set_http_timeout(ch, 0);
+    lc_matrix_channel_set_upload_deadline(ch, 0);
+
+    lc_channel_connect_async(LC_CHANNEL(ch), NULL, NULL, NULL);
+    WAIT_UNTIL(lc_channel_is_connected(LC_CHANNEL(ch)), 5000);
+
+    cancellable = g_cancellable_new();
+    msg = make_attachment_message(tmp_path);
+    lc_channel_send_message_async(LC_CHANNEL(ch), msg, cancellable,
+                                  on_send_finished_cb, &result);
+
+    /* Let the upload get as far as the stalled server, then pull it. */
+    WAIT_UNTIL(mock->upload_hits >= 1, 5000);
+    g_cancellable_cancel(cancellable);
+
+    WAIT_UNTIL(result.finished, 8000);
+
+    g_assert_false(result.ok);
+    g_assert_nonnull(result.error);
+
+    /* The other half of the deadline assertion: a caller cancel must
+     * NOT be relabelled as a deadline, or the relabel would tell an
+     * operator nothing. */
+    g_assert_error(result.error, G_IO_ERROR, G_IO_ERROR_CANCELLED);
+    g_assert_null(strstr(result.error->message, "deadline"));
+
+    g_assert_cmpuint(mock->msgtypes->len, ==, 0);
+
+    g_clear_error(&result.error);
+    lc_channel_disconnect_async(LC_CHANNEL(ch), NULL, NULL, NULL);
+    drain_main_loop(200);
+
+    lc_outbound_message_free(msg);
+    g_object_unref(ch);
+    mock_matrix_server_free(mock);
+    g_unlink(tmp_path);
+}
+
+static void
+test_send_attachment_honours_caller_cancellable(void)
+{
+    g_test_trap_subprocess(
+        "/matrix-channel/send/attachment-honours-caller-cancellable/child",
+        20 * G_USEC_PER_SEC, 0);
+    g_test_trap_assert_passed();
+}
+
+/*
+ * The channel can be torn down while an upload is on the worker
+ * thread -- a disconnect clears the SoupSession the m.text event is
+ * about to be sent on.  Completing the upload must then fail cleanly
+ * rather than dereferencing a NULL session and stranding the caller's
+ * callback, which never fires if the send is simply dropped.
+ */
+static void
+test_send_attachment_disconnect_during_upload_child(void)
+{
+    MockMatrixServer  *mock;
+    LcMatrixChannel   *ch;
+    LcOutboundMessage *msg;
+    g_autofree gchar  *homeserver = NULL;
+    g_autofree gchar  *tmp_path   = NULL;
+    SendResult         result;
+
+    result.finished = FALSE;
+    result.ok       = FALSE;
+    result.error    = NULL;
+
+    mock = mock_matrix_server_start();
+    mock->upload_should_stall = FALSE;   /* the upload itself succeeds */
+    mock->media_should_stall  = TRUE;    /* but its media event waits */
+    homeserver = g_strdup_printf("http://127.0.0.1:%u", mock->port);
+    tmp_path = write_upload_fixture();
+
+    ch = lc_matrix_channel_new(
+        homeserver, "@bot:example.com", "syt_token_xyz", FALSE);
+
+    /* Nothing may abort this upload; the disconnect is the event
+     * under test. */
+    lc_matrix_channel_set_http_timeout(ch, 0);
+    lc_matrix_channel_set_upload_deadline(ch, 0);
+
+    lc_channel_connect_async(LC_CHANNEL(ch), NULL, NULL, NULL);
+    WAIT_UNTIL(lc_channel_is_connected(LC_CHANNEL(ch)), 5000);
+
+    msg = make_attachment_message(tmp_path);
+    lc_channel_send_message_async(LC_CHANNEL(ch), msg, NULL,
+                                  on_send_finished_cb, &result);
+
+    /* Wait until the worker is parked inside the media event ... */
+    WAIT_UNTIL(mock->held_media != NULL, 5000);
+
+    /* ... pull the session out from under it, then let it finish. */
+    lc_channel_disconnect_async(LC_CHANNEL(ch), NULL, NULL, NULL);
+    mock_release_media(mock);
+
+    WAIT_UNTIL(result.finished, 8000);
+
+    g_assert_false(result.ok);
+    g_assert_nonnull(result.error);
+
+    g_clear_error(&result.error);
+    drain_main_loop(200);
+
+    lc_outbound_message_free(msg);
+    g_object_unref(ch);
+    mock_matrix_server_free(mock);
+    g_unlink(tmp_path);
+}
+
+static void
+test_send_attachment_disconnect_during_upload(void)
+{
+    g_test_trap_subprocess(
+        "/matrix-channel/send/attachment-disconnect-during-upload/child",
+        20 * G_USEC_PER_SEC, 0);
+    g_test_trap_assert_passed();
+}
+
+static void
+test_send_attachment_does_not_block_main_loop(void)
+{
+    g_test_trap_subprocess(
+        "/matrix-channel/send/attachment-does-not-block-main-loop/child",
+        10 * G_USEC_PER_SEC, 0);
+    g_test_trap_assert_passed();
+}
+
+/* ========================================================================= */
+/* Outbound attachments: the paths that must still WORK                      */
+/*                                                                           */
+/* The three tests above prove the stalled upload no longer wedges the bot.  */
+/* None of them proves a healthy upload still gets delivered -- and moving   */
+/* the whole send off the main loop rewrote exactly that path.  These cover  */
+/* the success side: that the media lands, that the m.text reply follows it  */
+/* rather than racing it, and that a rejected upload fails the send instead  */
+/* of posting a reply whose media is missing.                                */
+/*                                                                           */
+/* They run in-process: the mock answers every request, so there is nothing  */
+/* here that can hang.                                                       */
+/* ========================================================================= */
+
+/*
+ * A channel connected to @mock, with both bounds left at their
+ * defaults -- these tests are about delivery, not about timers.
+ */
+static LcMatrixChannel *
+connect_channel_to_mock(MockMatrixServer *mock)
+{
+    LcMatrixChannel  *ch;
+    g_autofree gchar *homeserver = NULL;
+
+    homeserver = g_strdup_printf("http://127.0.0.1:%u", mock->port);
+    ch = lc_matrix_channel_new(
+        homeserver, "@bot:example.com", "syt_token_xyz", FALSE);
+    g_assert_nonnull(ch);
+
+    lc_channel_connect_async(LC_CHANNEL(ch), NULL, NULL, NULL);
+    WAIT_UNTIL(lc_channel_is_connected(LC_CHANNEL(ch)), 5000);
+
+    return ch;
+}
+
+/*
+ * Asserts the server saw exactly @n_expected m.room.message events, of
+ * the given msgtypes, in the given order.
+ */
+static void
+assert_msgtype_order(
+    MockMatrixServer   *mock,
+    const gchar *const *expected,
+    guint               n_expected
+){
+    guint i;
+
+    g_assert_cmpuint(mock->msgtypes->len, ==, n_expected);
+
+    for (i = 0; i < n_expected; i++) {
+        g_assert_cmpstr(g_ptr_array_index(mock->msgtypes, i),
+                        ==, expected[i]);
+    }
+}
+
+/*
+ * The whole point of the feature: an attachment that uploads cleanly is
+ * posted as its own media event, and the m.text reply follows it.  The
+ * order is not cosmetic -- a client renders the media beside the reply
+ * only when the media event arrives first.
+ */
+static void
+test_send_attachment_success_posts_media_then_text(void)
+{
+    MockMatrixServer   *mock;
+    LcMatrixChannel    *ch;
+    LcOutboundMessage  *msg;
+    g_autofree gchar   *tmp_path = NULL;
+    SendResult          result;
+    static const gchar *const expected[] = { "m.audio", "m.text" };
+
+    result.finished = FALSE;
+    result.ok       = FALSE;
+    result.error    = NULL;
+
+    mock = mock_matrix_server_start();
+    mock->upload_should_stall = FALSE;
+    tmp_path = write_upload_fixture();
+
+    ch  = connect_channel_to_mock(mock);
+    msg = make_attachment_message(tmp_path);
+
+    lc_channel_send_message_async(LC_CHANNEL(ch), msg, NULL,
+                                  on_send_finished_cb, &result);
+
+    WAIT_UNTIL(result.finished, 8000);
+
+    g_assert_no_error(result.error);
+    g_assert_true(result.ok);
+
+    g_assert_cmpuint(mock->upload_hits, ==, 1);
+    assert_msgtype_order(mock, expected, G_N_ELEMENTS(expected));
+
+    lc_channel_disconnect_async(LC_CHANNEL(ch), NULL, NULL, NULL);
+    drain_main_loop(200);
+
+    lc_outbound_message_free(msg);
+    g_object_unref(ch);
+    mock_matrix_server_free(mock);
+    g_unlink(tmp_path);
+}
+
+/*
+ * Several attachments upload one after another, in the order they were
+ * added, and the m.text reply still comes last.  The worker loops over
+ * them on one thread, so this also pins the "in order" half of that
+ * loop's contract.
+ */
+static void
+test_send_attachment_multiple_upload_in_order(void)
+{
+    MockMatrixServer   *mock;
+    LcMatrixChannel    *ch;
+    LcOutboundMessage  *msg;
+    LcAttachment       *audio;
+    LcAttachment       *image;
+    g_autofree gchar   *tmp_path = NULL;
+    SendResult          result;
+    static const gchar *const expected[] = { "m.audio", "m.image", "m.text" };
+
+    result.finished = FALSE;
+    result.ok       = FALSE;
+    result.error    = NULL;
+
+    mock = mock_matrix_server_start();
+    mock->upload_should_stall = FALSE;
+    tmp_path = write_upload_fixture();
+
+    ch = connect_channel_to_mock(mock);
+
+    audio = lc_attachment_new(LC_ATTACHMENT_KIND_AUDIO, "reply.ogg",
+                              "audio/ogg", NULL, tmp_path, 15);
+    image = lc_attachment_new(LC_ATTACHMENT_KIND_IMAGE, "chart.png",
+                              "image/png", NULL, tmp_path, 15);
+    msg = lc_outbound_message_new("matrix", "!room:example.com", NULL,
+                                  "here you go", NULL, NULL);
+    lc_outbound_message_add_attachment(msg, audio);
+    lc_outbound_message_add_attachment(msg, image);
+
+    lc_channel_send_message_async(LC_CHANNEL(ch), msg, NULL,
+                                  on_send_finished_cb, &result);
+
+    WAIT_UNTIL(result.finished, 8000);
+
+    g_assert_no_error(result.error);
+    g_assert_true(result.ok);
+
+    g_assert_cmpuint(mock->upload_hits, ==, 2);
+    assert_msgtype_order(mock, expected, G_N_ELEMENTS(expected));
+
+    lc_channel_disconnect_async(LC_CHANNEL(ch), NULL, NULL, NULL);
+    drain_main_loop(200);
+
+    lc_attachment_free(audio);
+    lc_attachment_free(image);
+    lc_outbound_message_free(msg);
+    g_object_unref(ch);
+    mock_matrix_server_free(mock);
+    g_unlink(tmp_path);
+}
+
+/*
+ * A homeserver that rejects the upload must fail the send outright.
+ * Two things would be wrong instead: uploading the remaining
+ * attachments anyway, and posting the m.text reply on its own -- which
+ * would show the user a bare reply whose voice note silently vanished.
+ */
+static void
+test_send_attachment_upload_failure_aborts_send(void)
+{
+    MockMatrixServer  *mock;
+    LcMatrixChannel   *ch;
+    LcOutboundMessage *msg;
+    LcAttachment      *att;
+    g_autofree gchar  *tmp_path = NULL;
+    SendResult         result;
+
+    result.finished = FALSE;
+    result.ok       = FALSE;
+    result.error    = NULL;
+
+    mock = mock_matrix_server_start();
+    mock->upload_should_stall = FALSE;
+    mock->upload_status       = 413;   /* M_TOO_LARGE */
+    tmp_path = write_upload_fixture();
+
+    ch = connect_channel_to_mock(mock);
+
+    att = lc_attachment_new(LC_ATTACHMENT_KIND_AUDIO, "reply.ogg",
+                            "audio/ogg", NULL, tmp_path, 15);
+    msg = lc_outbound_message_new("matrix", "!room:example.com", NULL,
+                                  "here you go", NULL, NULL);
+    lc_outbound_message_add_attachment(msg, att);
+    lc_outbound_message_add_attachment(msg, att);
+
+    lc_channel_send_message_async(LC_CHANNEL(ch), msg, NULL,
+                                  on_send_finished_cb, &result);
+
+    WAIT_UNTIL(result.finished, 8000);
+
+    g_assert_false(result.ok);
+    g_assert_error(result.error, LC_ERROR, LC_ERROR_CHANNEL_SEND);
+    g_assert_nonnull(strstr(result.error->message, "413"));
+
+    /* The first failure ends it: the second attachment is never tried. */
+    g_assert_cmpuint(mock->upload_hits, ==, 1);
+
+    /* And no reply went out without its media. */
+    g_assert_cmpuint(mock->msgtypes->len, ==, 0);
+
+    g_clear_error(&result.error);
+    lc_channel_disconnect_async(LC_CHANNEL(ch), NULL, NULL, NULL);
+    drain_main_loop(200);
+
+    lc_attachment_free(att);
+    lc_outbound_message_free(msg);
+    g_object_unref(ch);
+    mock_matrix_server_free(mock);
+    g_unlink(tmp_path);
+}
+
+/*
+ * A message with no attachments must not take the worker-thread path at
+ * all -- it still posts exactly one m.text event, straight from the
+ * main loop.  This is the path every ordinary reply takes, and the
+ * dispatch now branches around it.
+ */
+static void
+test_send_without_attachment_still_posts_text(void)
+{
+    MockMatrixServer   *mock;
+    LcMatrixChannel    *ch;
+    LcOutboundMessage  *msg;
+    SendResult          result;
+    static const gchar *const expected[] = { "m.text" };
+
+    result.finished = FALSE;
+    result.ok       = FALSE;
+    result.error    = NULL;
+
+    mock = mock_matrix_server_start();
+    ch   = connect_channel_to_mock(mock);
+
+    msg = lc_outbound_message_new("matrix", "!room:example.com", NULL,
+                                  "plain reply", NULL, NULL);
+
+    lc_channel_send_message_async(LC_CHANNEL(ch), msg, NULL,
+                                  on_send_finished_cb, &result);
+
+    WAIT_UNTIL(result.finished, 8000);
+
+    g_assert_no_error(result.error);
+    g_assert_true(result.ok);
+
+    g_assert_cmpuint(mock->upload_hits, ==, 0);
+    assert_msgtype_order(mock, expected, G_N_ELEMENTS(expected));
+
+    lc_channel_disconnect_async(LC_CHANNEL(ch), NULL, NULL, NULL);
+    drain_main_loop(200);
+
+    lc_outbound_message_free(msg);
+    g_object_unref(ch);
+    mock_matrix_server_free(mock);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -2484,6 +3284,33 @@ main(int argc, char *argv[])
                     test_recovery_live_reconnect_advances_pagination);
     g_test_add_func("/matrix-channel/recovery/live/disconnect-clean",
                     test_recovery_live_disconnect_cancels_sync_cleanly);
+
+    g_test_add_func("/matrix-channel/send/attachment-does-not-block-main-loop",
+                    test_send_attachment_does_not_block_main_loop);
+    g_test_add_func("/matrix-channel/send/attachment-does-not-block-main-loop/child",
+                    test_send_attachment_does_not_block_main_loop_child);
+
+    g_test_add_func("/matrix-channel/send/attachment-deadline-aborts-stalled-upload",
+                    test_send_attachment_deadline_aborts_stalled_upload);
+    g_test_add_func("/matrix-channel/send/attachment-deadline-aborts-stalled-upload/child",
+                    test_send_attachment_deadline_aborts_stalled_upload_child);
+    g_test_add_func("/matrix-channel/send/attachment-honours-caller-cancellable",
+                    test_send_attachment_honours_caller_cancellable);
+    g_test_add_func("/matrix-channel/send/attachment-honours-caller-cancellable/child",
+                    test_send_attachment_honours_caller_cancellable_child);
+    g_test_add_func("/matrix-channel/send/attachment-disconnect-during-upload",
+                    test_send_attachment_disconnect_during_upload);
+    g_test_add_func("/matrix-channel/send/attachment-disconnect-during-upload/child",
+                    test_send_attachment_disconnect_during_upload_child);
+
+    g_test_add_func("/matrix-channel/send/attachment-success-posts-media-then-text",
+                    test_send_attachment_success_posts_media_then_text);
+    g_test_add_func("/matrix-channel/send/attachment-multiple-upload-in-order",
+                    test_send_attachment_multiple_upload_in_order);
+    g_test_add_func("/matrix-channel/send/attachment-upload-failure-aborts-send",
+                    test_send_attachment_upload_failure_aborts_send);
+    g_test_add_func("/matrix-channel/send/without-attachment-still-posts-text",
+                    test_send_without_attachment_still_posts_text);
 
     return g_test_run();
 }
