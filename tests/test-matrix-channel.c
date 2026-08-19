@@ -20,6 +20,7 @@
 #include "libreclaw.h"
 #include <json-glib/json-glib.h>
 #include <libsoup/soup.h>
+#include <glib/gstdio.h>
 #include <string.h>
 
 /* ========================================================================= */
@@ -1581,6 +1582,7 @@ typedef struct {
     guint        port;
     guint        sync_hits;
     guint        presence_hits;
+    guint        upload_hits;
     gboolean     fail_next_sync;
     gchar       *last_sync_token;  /* since token from most recent /sync */
     GMainLoop   *loop;
@@ -1676,6 +1678,29 @@ mock_server_presence_cb(
         msg, "application/json", SOUP_MEMORY_COPY, "{}", 2);
 }
 
+/*
+ * Media upload endpoint that accepts the request and then never answers.
+ * This models what the Cloudflare edge did on 2026-08-19: the POST left
+ * the client, the origin never saw it, and no response ever came back.
+ */
+static void
+mock_server_upload_stall_cb(
+    SoupServer        *server,
+    SoupServerMessage *msg,
+    const char        *path,
+    GHashTable        *query,
+    gpointer           user_data
+){
+    MockMatrixServer *mock = user_data;
+
+    (void)server;
+    (void)path;
+    (void)query;
+
+    mock->upload_hits++;
+    soup_server_message_pause(msg);
+}
+
 static MockMatrixServer *
 mock_matrix_server_start(void)
 {
@@ -1693,6 +1718,10 @@ mock_matrix_server_start(void)
     soup_server_add_handler(mock->server,
                              "/_matrix/client/v3/presence",
                              mock_server_presence_cb, mock, NULL);
+
+    soup_server_add_handler(mock->server,
+                             "/_matrix/media/v3/upload",
+                             mock_server_upload_stall_cb, mock, NULL);
 
     if (!soup_server_listen_local(
             mock->server, 0,
@@ -2263,6 +2292,101 @@ test_sanitize_all_bad_chars_yields_nonempty(void)
 /* main                                                                      */
 /* ========================================================================= */
 
+/* ========================================================================= */
+/* /matrix-channel/send/attachment                                           */
+/*                                                                           */
+/* Regression cover for the 2026-08-19 outage.  A TTS voice note was being   */
+/* uploaded when the Cloudflare edge dropped the request; because the upload */
+/* ran on the GLib main loop through the SYNCHRONOUS soup_session_send_and_  */
+/* read(), the loop never came back.  /sync stopped, so the homeserver       */
+/* marked the bot offline, and cron, the turn watchdog and SIGTERM handling  */
+/* all died with it -- for 68 minutes, until the process was killed.         */
+/*                                                                           */
+/* The requirement is behavioural and has nothing to do with the upload      */
+/* succeeding: send_message_async() must RETURN while the upload is still    */
+/* in flight, and the main loop must keep dispatching sources meanwhile.     */
+/*                                                                           */
+/* Runs in a subprocess because the pre-fix code does not merely fail this   */
+/* test, it hangs forever -- the mock server cannot answer a request while   */
+/* the thread that would run it is blocked inside the send.                  */
+/* ========================================================================= */
+
+static gboolean
+set_flag_true_cb(gpointer user_data)
+{
+    *(gboolean *)user_data = TRUE;
+    return G_SOURCE_REMOVE;
+}
+
+static void
+test_send_attachment_does_not_block_main_loop_child(void)
+{
+    MockMatrixServer  *mock;
+    LcMatrixChannel   *ch;
+    LcOutboundMessage *msg;
+    LcAttachment      *att;
+    g_autofree gchar  *homeserver = NULL;
+    g_autofree gchar  *tmp_path   = NULL;
+    g_autoptr(GError)  error      = NULL;
+    gint64             t0;
+    gint64             elapsed_ms;
+    gboolean           loop_ran   = FALSE;
+
+    mock = mock_matrix_server_start();
+    homeserver = g_strdup_printf("http://127.0.0.1:%u", mock->port);
+
+    /* A real file on disk: the upload path reads it before it ever
+     * touches the network, so an unreadable one would fail early and
+     * prove nothing about blocking. */
+    tmp_path = g_build_filename(g_get_tmp_dir(), "lc-upload-test.ogg", NULL);
+    g_assert_true(g_file_set_contents(tmp_path, "OggS-not-really", 15, &error));
+    g_assert_no_error(error);
+
+    ch = lc_matrix_channel_new(
+        homeserver, "@bot:example.com", "syt_token_xyz", FALSE);
+    g_assert_nonnull(ch);
+
+    lc_channel_connect_async(LC_CHANNEL(ch), NULL, NULL, NULL);
+    WAIT_UNTIL(lc_channel_is_connected(LC_CHANNEL(ch)), 5000);
+
+    att = lc_attachment_new(LC_ATTACHMENT_KIND_AUDIO, "tts-response.ogg",
+                            "audio/ogg", NULL, tmp_path, 15);
+    msg = lc_outbound_message_new("matrix", "!room:example.com", NULL,
+                                  "voice reply", NULL, NULL);
+    lc_outbound_message_add_attachment(msg, att);
+
+    /* The requirement: hand the upload off, do not perform it here. */
+    t0 = g_get_monotonic_time();
+    lc_channel_send_message_async(LC_CHANNEL(ch), msg, NULL, NULL, NULL);
+    elapsed_ms = (g_get_monotonic_time() - t0) / 1000;
+
+    g_assert_cmpint(elapsed_ms, <, 500);
+
+    /* And the loop must still be dispatching while that upload hangs. */
+    g_timeout_add(50, set_flag_true_cb, &loop_ran);
+    WAIT_UNTIL(loop_ran, 3000);
+    g_assert_true(loop_ran);
+
+    /* The stalled upload really did reach the server and is still open. */
+    g_assert_cmpuint(mock->upload_hits, >=, 1);
+
+    lc_channel_disconnect_async(LC_CHANNEL(ch), NULL, NULL, NULL);
+    lc_outbound_message_free(msg);
+    lc_attachment_free(att);
+    g_object_unref(ch);
+    mock_matrix_server_free(mock);
+    g_unlink(tmp_path);
+}
+
+static void
+test_send_attachment_does_not_block_main_loop(void)
+{
+    g_test_trap_subprocess(
+        "/matrix-channel/send/attachment-does-not-block-main-loop/child",
+        10 * G_USEC_PER_SEC, 0);
+    g_test_trap_assert_passed();
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -2484,6 +2608,11 @@ main(int argc, char *argv[])
                     test_recovery_live_reconnect_advances_pagination);
     g_test_add_func("/matrix-channel/recovery/live/disconnect-clean",
                     test_recovery_live_disconnect_cancels_sync_cleanly);
+
+    g_test_add_func("/matrix-channel/send/attachment-does-not-block-main-loop",
+                    test_send_attachment_does_not_block_main_loop);
+    g_test_add_func("/matrix-channel/send/attachment-does-not-block-main-loop/child",
+                    test_send_attachment_does_not_block_main_loop_child);
 
     return g_test_run();
 }

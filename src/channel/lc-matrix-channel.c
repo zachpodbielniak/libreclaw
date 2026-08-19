@@ -2486,12 +2486,16 @@ attachment_kind_to_msgtype(LcAttachmentKind kind)
  * and parse the returned content_uri.  Synchronous: blocks the calling
  * thread until the upload completes or fails.
  *
+ * @session is passed in rather than taken from @self because this must
+ * never run on the main loop -- see upload_attachments_thread().
+ *
  * Returns: (transfer full) (nullable): a newly-allocated "mxc://..." URI
  *   on success, NULL on failure (with @error set).
  */
 static gchar *
 matrix_upload_attachment_sync(
     LcMatrixChannel *self,
+    SoupSession     *session,
     LcAttachment    *att,
     GError         **error
 ){
@@ -2545,7 +2549,7 @@ matrix_upload_attachment_sync(
     req_body = g_bytes_new(bytes_buf, bytes_len);
     soup_message_set_request_body_from_bytes(msg, mime_type, req_body);
 
-    resp_body = soup_session_send_and_read(self->soup, msg, NULL, error);
+    resp_body = soup_session_send_and_read(session, msg, NULL, error);
     if (resp_body == NULL)
         return NULL;
 
@@ -2590,6 +2594,7 @@ matrix_upload_attachment_sync(
 static gboolean
 matrix_send_media_event_sync(
     LcMatrixChannel *self,
+    SoupSession     *session,
     const gchar     *room,
     const gchar     *mxc_uri,
     LcAttachment    *att,
@@ -2666,7 +2671,7 @@ matrix_send_media_event_sync(
     req_body = g_bytes_new(json_str, strlen(json_str));
     soup_message_set_request_body_from_bytes(msg, "application/json", req_body);
 
-    resp_body = soup_session_send_and_read(self->soup, msg, NULL, error);
+    resp_body = soup_session_send_and_read(session, msg, NULL, error);
     if (resp_body == NULL)
         return FALSE;
 
@@ -2683,16 +2688,135 @@ matrix_send_media_event_sync(
     return TRUE;
 }
 
+/* ------------------------------------------------------------------ */
+/* Outbound attachments                                                 */
+/*                                                                      */
+/* Uploading media is synchronous (see matrix_upload_attachment_sync),  */
+/* so it runs on a worker thread with a SoupSession of its own.  Doing  */
+/* it inline on the main loop is what took the bot offline for 68       */
+/* minutes on 2026-08-19: the Cloudflare edge dropped one voice-note    */
+/* upload, soup_session_send_and_read() never returned, and with the    */
+/* main loop parked /sync stopped, so the homeserver marked the bot     */
+/* offline.  cron, the turn watchdog and SIGTERM handling died with it, */
+/* which is also why systemd had to SIGABRT the process to restart it.  */
+/*                                                                      */
+/* A session per upload thread is required, not merely tidy: libsoup    */
+/* drives a SoupSession from the thread-default main context, and the   */
+/* channel's own session belongs to the main loop.  The private session */
+/* also keeps uploads out of the connection pool that /sync long-polls  */
+/* are holding.                                                         */
+/* ------------------------------------------------------------------ */
+
+typedef struct {
+    LcMatrixChannel   *channel;   /* ref  */
+    LcOutboundMessage *msg;       /* copy: the caller's may be freed */
+} UploadAttachmentsCtx;
+
 static void
-lc_matrix_channel_send_message_async(
-    LcChannel          *channel,
-    LcOutboundMessage  *msg,
-    GCancellable       *cancellable,
-    GAsyncReadyCallback cb,
-    gpointer            data
+upload_attachments_ctx_free(gpointer data)
+{
+    UploadAttachmentsCtx *ctx = data;
+
+    if (ctx == NULL)
+        return;
+
+    g_clear_object(&ctx->channel);
+    g_clear_pointer(&ctx->msg, lc_outbound_message_free);
+    g_free(ctx);
+}
+
+static void matrix_send_text_async(LcMatrixChannel   *self,
+                                   LcOutboundMessage *msg,
+                                   GTask             *task);
+
+/*
+ * upload_attachments_thread:
+ *
+ * Uploads every attachment and posts its media event, in order, on a
+ * worker thread.  Returns TRUE once they are all up; the first failure
+ * aborts the rest and is handed back to the caller's task.
+ */
+static void
+upload_attachments_thread(
+    GTask        *task,
+    gpointer      source,
+    gpointer      task_data,
+    GCancellable *cancellable
 ){
-    LcMatrixChannel *self = LC_MATRIX_CHANNEL(channel);
-    GTask *task;
+    UploadAttachmentsCtx  *ctx = task_data;
+    g_autoptr(SoupSession) session = NULL;
+    GPtrArray             *attachments;
+    const gchar           *room;
+    guint                  i;
+
+    (void)source;
+    (void)cancellable;
+
+    session = create_http_session(ctx->channel);
+
+    room        = lc_outbound_message_get_target_room(ctx->msg);
+    attachments = lc_outbound_message_get_attachments(ctx->msg);
+
+    for (i = 0; attachments != NULL && i < attachments->len; i++) {
+        LcAttachment     *att = g_ptr_array_index(attachments, i);
+        g_autofree gchar *mxc = NULL;
+        GError           *error = NULL;
+
+        mxc = matrix_upload_attachment_sync(ctx->channel, session,
+                                            att, &error);
+        if (mxc == NULL) {
+            g_task_return_error(task, error);
+            return;
+        }
+
+        if (!matrix_send_media_event_sync(ctx->channel, session, room,
+                                          mxc, att, &error)) {
+            g_task_return_error(task, error);
+            return;
+        }
+    }
+
+    g_task_return_boolean(task, TRUE);
+}
+
+/*
+ * on_attachments_uploaded:
+ *
+ * Back on the main loop.  The m.text event is posted only after every
+ * attachment is up, so clients render the media next to the reply.
+ */
+static void
+on_attachments_uploaded(
+    GObject      *source,
+    GAsyncResult *res,
+    gpointer      user_data
+){
+    GTask                *outer = user_data;
+    UploadAttachmentsCtx *ctx   = g_task_get_task_data(G_TASK(res));
+    GError               *error = NULL;
+
+    (void)source;
+
+    if (!g_task_propagate_boolean(G_TASK(res), &error)) {
+        g_task_return_error(outer, error);
+        g_object_unref(outer);
+        return;
+    }
+
+    matrix_send_text_async(ctx->channel, ctx->msg, outer);
+}
+
+/*
+ * matrix_send_text_async:
+ *
+ * Builds and PUTs the m.text event.  Takes ownership of @task.
+ */
+static void
+matrix_send_text_async(
+    LcMatrixChannel   *self,
+    LcOutboundMessage *msg,
+    GTask             *task
+){
     const gchar *room;
     const gchar *body;
     const gchar *html_body;
@@ -2711,63 +2835,11 @@ lc_matrix_channel_send_message_async(
     g_autoptr(SoupMessage) soup_msg = NULL;
     g_autoptr(GBytes) request_body = NULL;
 
-    (void)cancellable;
-
-    task = g_task_new(self, NULL, cb, data);
-    g_task_set_source_tag(task, lc_matrix_channel_send_message_async);
-
-    if (self->soup == NULL || self->state != LC_CHANNEL_STATE_CONNECTED) {
-        g_task_return_new_error(task, LC_ERROR, LC_ERROR_CHANNEL_SEND,
-                                "Matrix channel is not connected");
-        g_object_unref(task);
-        return;
-    }
-
     room      = lc_outbound_message_get_target_room(msg);
     body      = lc_outbound_message_get_body(msg);
     html_body = lc_outbound_message_get_html_body(msg);
     thread_id = lc_outbound_message_get_thread_id(msg);
     mentions  = lc_outbound_message_get_mentions(msg);
-
-    if (room == NULL || body == NULL) {
-        g_task_return_new_error(task, LC_ERROR, LC_ERROR_CHANNEL_SEND,
-                                "Message must have a target room and body");
-        g_object_unref(task);
-        return;
-    }
-
-    /* Upload + post one m.audio/m.image/m.video/m.file event per attachment
-     * BEFORE the m.text event, so clients render the media adjacent to the
-     * text reply.  Sync calls inside this async path are intentional: low
-     * rate (one bot reply at a time), small payloads (TTS audio ~300 KB),
-     * and the alternative is a multi-stage async state machine that triples
-     * the code size for no user-visible benefit.  See docs/PLAN-matrix-
-     * outbound-attachments.md for the v1 trade-off rationale. */
-    {
-        GPtrArray *attachments = lc_outbound_message_get_attachments(msg);
-        guint      i;
-
-        if (attachments != NULL) {
-            for (i = 0; i < attachments->len; i++) {
-                LcAttachment     *att = g_ptr_array_index(attachments, i);
-                g_autofree gchar *mxc = NULL;
-                GError           *att_err = NULL;
-
-                mxc = matrix_upload_attachment_sync(self, att, &att_err);
-                if (mxc == NULL) {
-                    g_task_return_error(task, att_err);
-                    g_object_unref(task);
-                    return;
-                }
-                if (!matrix_send_media_event_sync(
-                        self, room, mxc, att, &att_err)) {
-                    g_task_return_error(task, att_err);
-                    g_object_unref(task);
-                    return;
-                }
-            }
-        }
-    }
 
     /* Generate a unique transaction ID */
     txn_id = g_uuid_string_random();
@@ -2873,6 +2945,63 @@ lc_matrix_channel_send_message_async(
         NULL,
         on_send_response,
         task);
+}
+
+static void
+lc_matrix_channel_send_message_async(
+    LcChannel          *channel,
+    LcOutboundMessage  *msg,
+    GCancellable       *cancellable,
+    GAsyncReadyCallback cb,
+    gpointer            data
+){
+    LcMatrixChannel *self = LC_MATRIX_CHANNEL(channel);
+    GTask       *task;
+    GPtrArray   *attachments;
+    const gchar *room;
+    const gchar *body;
+
+    (void)cancellable;
+
+    task = g_task_new(self, NULL, cb, data);
+    g_task_set_source_tag(task, lc_matrix_channel_send_message_async);
+
+    if (self->soup == NULL || self->state != LC_CHANNEL_STATE_CONNECTED) {
+        g_task_return_new_error(task, LC_ERROR, LC_ERROR_CHANNEL_SEND,
+                                "Matrix channel is not connected");
+        g_object_unref(task);
+        return;
+    }
+
+    room = lc_outbound_message_get_target_room(msg);
+    body = lc_outbound_message_get_body(msg);
+
+    if (room == NULL || body == NULL) {
+        g_task_return_new_error(task, LC_ERROR, LC_ERROR_CHANNEL_SEND,
+                                "Message must have a target room and body");
+        g_object_unref(task);
+        return;
+    }
+
+    attachments = lc_outbound_message_get_attachments(msg);
+
+    if (attachments != NULL && attachments->len > 0) {
+        UploadAttachmentsCtx *ctx;
+        GTask                *upload_task;
+
+        ctx = g_new0(UploadAttachmentsCtx, 1);
+        ctx->channel = g_object_ref(self);
+        ctx->msg     = lc_outbound_message_copy(msg);
+
+        upload_task = g_task_new(self, NULL, on_attachments_uploaded, task);
+        g_task_set_source_tag(upload_task, upload_attachments_thread);
+        g_task_set_task_data(upload_task, ctx, upload_attachments_ctx_free);
+        g_task_run_in_thread(upload_task, upload_attachments_thread);
+        g_object_unref(upload_task);
+        return;
+    }
+
+    matrix_send_text_async(self, msg, task);
 }
 
 static gboolean
