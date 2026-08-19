@@ -1596,6 +1596,9 @@ typedef struct {
                                             * them: proves media events
                                             * precede the m.text reply */
     gboolean     fail_next_sync;
+    gboolean     sync_should_fail;      /* persistent: every sync 500s,
+                                         * so the channel stays in
+                                         * RECONNECTING until cleared */
     gchar       *last_sync_token;  /* since token from most recent /sync */
     GMainLoop   *loop;
 } MockMatrixServer;
@@ -1653,7 +1656,7 @@ mock_server_sync_cb(
         }
     }
 
-    if (mock->fail_next_sync) {
+    if (mock->sync_should_fail || mock->fail_next_sync) {
         mock->fail_next_sync = FALSE;
         body = mock_server_make_error_body();
         soup_server_message_set_status(msg, 500, NULL);
@@ -2762,11 +2765,18 @@ test_send_attachment_disconnect_during_upload_child(void)
     /* Wait until the worker is parked inside the media event ... */
     WAIT_UNTIL(mock->held_media != NULL, 5000);
 
+    /* A dropped reply must say so.  Callers pass a NULL callback, so
+     * this warning is the only trace it leaves anywhere. */
+    g_test_expect_message("LibreClaw", G_LOG_LEVEL_WARNING,
+                          "*dropping reply*disconnected*");
+
     /* ... pull the session out from under it, then let it finish. */
     lc_channel_disconnect_async(LC_CHANNEL(ch), NULL, NULL, NULL);
     mock_release_media(mock);
 
     WAIT_UNTIL(result.finished, 8000);
+
+    g_test_assert_expected_messages();
 
     g_assert_false(result.ok);
     g_assert_nonnull(result.error);
@@ -3063,6 +3073,281 @@ test_send_without_attachment_still_posts_text(void)
     mock_matrix_server_free(mock);
 }
 
+/* ========================================================================= */
+/* /matrix-channel/send/reconnect                                            */
+/*                                                                           */
+/* Regression cover for the 2026-08-19 "voice note with no words" report.    */
+/*                                                                           */
+/* A reply carrying a TTS attachment is sent in two stages: the media        */
+/* uploads on a worker thread, and the m.text event follows only once that   */
+/* finishes.  The sync watchdog fired inside that window, which moves the    */
+/* channel to RECONNECTING immediately, and the m.text send was refused for  */
+/* not being CONNECTED.  The audio had already been posted, so the user got  */
+/* a voice note and no words -- silently, because every send in lc-app.c     */
+/* passes a NULL callback, so the error landed in a GTask nobody reads.      */
+/*                                                                           */
+/* RECONNECTING is recoverable and usually lasts about a second, so the      */
+/* reply is held and flushed when the sync loop returns.  Only a channel     */
+/* that is really gone (disconnected, session cleared) still refuses.        */
+/* ========================================================================= */
+
+/*
+ * Drives the channel into RECONNECTING and leaves it there: every sync
+ * 500s until the caller clears the flag, so the backoff keeps
+ * rescheduling and the test never races the reconnect timer.
+ */
+static void
+mock_force_reconnecting(MockMatrixServer *mock, LcMatrixChannel *ch)
+{
+    /*
+     * The induced 500s log a server-error warning of their own, which
+     * GTest makes fatal by default.  Same escape hatch the recovery
+     * tests above use; g_test_expect_message() still works, so the
+     * warnings these tests actually assert on are unaffected.
+     */
+    g_log_set_always_fatal(G_LOG_LEVEL_ERROR | G_LOG_LEVEL_CRITICAL);
+
+    mock->sync_should_fail = TRUE;
+    WAIT_UNTIL(!lc_channel_is_connected(LC_CHANNEL(ch)), 10000);
+}
+
+/*
+ * The incident itself: the upload completes while the channel is
+ * reconnecting.  The m.text must survive and go out afterwards, in its
+ * proper place behind the media event.
+ */
+static void
+test_send_attachment_text_held_across_reconnect(void)
+{
+    MockMatrixServer   *mock;
+    LcMatrixChannel    *ch;
+    LcOutboundMessage  *msg;
+    g_autofree gchar   *tmp_path = NULL;
+    SendResult          result;
+    static const gchar *const expected[] = { "m.audio", "m.text" };
+
+    result.finished = FALSE;
+    result.ok       = FALSE;
+    result.error    = NULL;
+
+    mock = mock_matrix_server_start();
+    mock->upload_should_stall = FALSE;  /* the audio uploads fine ... */
+    mock->media_should_stall  = TRUE;   /* ... but we hold its event  */
+    tmp_path = write_upload_fixture();
+
+    ch  = connect_channel_to_mock(mock);
+    msg = make_attachment_message(tmp_path);
+
+    lc_channel_send_message_async(LC_CHANNEL(ch), msg, NULL,
+                                  on_send_finished_cb, &result);
+
+    /* Park the worker inside the media event, mid-send. */
+    WAIT_UNTIL(mock->held_media != NULL, 5000);
+
+    /* The watchdog's effect, without waiting out its 45 s window. */
+    mock_force_reconnecting(mock, ch);
+
+    /* Now let the upload finish.  This is the exact moment the reply
+     * used to evaporate: m.text time, channel not CONNECTED.  Stop
+     * stalling first, or the mock would hold the m.text event too --
+     * it shares this handler with the media event. */
+    mock->media_should_stall = FALSE;
+    mock_release_media(mock);
+
+    /* It must not have failed -- it is being held, not dropped. */
+    drain_main_loop(500);
+    g_assert_false(result.finished);
+
+    /* Let the channel come back; the held reply goes out with it. */
+    mock->sync_should_fail = FALSE;
+    WAIT_UNTIL(result.finished, 20000);
+
+    g_assert_no_error(result.error);
+    g_assert_true(result.ok);
+
+    /* And it still lands behind its media, not in front of it. */
+    assert_msgtype_order(mock, expected, G_N_ELEMENTS(expected));
+
+    lc_channel_disconnect_async(LC_CHANNEL(ch), NULL, NULL, NULL);
+    drain_main_loop(200);
+
+    lc_outbound_message_free(msg);
+    g_object_unref(ch);
+    mock_matrix_server_free(mock);
+    g_unlink(tmp_path);
+}
+
+/*
+ * The same hole without an attachment.  A plain reply requested while
+ * the channel happens to be reconnecting was refused at the door by
+ * send_message_async()'s own guard, so fixing only the attachment path
+ * would have left the commoner case still losing messages.
+ */
+static void
+test_send_plain_text_held_across_reconnect(void)
+{
+    MockMatrixServer   *mock;
+    LcMatrixChannel    *ch;
+    LcOutboundMessage  *msg;
+    SendResult          result;
+    static const gchar *const expected[] = { "m.text" };
+
+    result.finished = FALSE;
+    result.ok       = FALSE;
+    result.error    = NULL;
+
+    mock = mock_matrix_server_start();
+    ch   = connect_channel_to_mock(mock);
+
+    mock_force_reconnecting(mock, ch);
+
+    msg = lc_outbound_message_new("matrix", "!room:example.com", NULL,
+                                  "words while reconnecting", NULL, NULL);
+    lc_channel_send_message_async(LC_CHANNEL(ch), msg, NULL,
+                                  on_send_finished_cb, &result);
+
+    drain_main_loop(500);
+    g_assert_false(result.finished);
+    g_assert_cmpuint(mock->msgtypes->len, ==, 0);
+
+    mock->sync_should_fail = FALSE;
+    WAIT_UNTIL(result.finished, 20000);
+
+    g_assert_no_error(result.error);
+    g_assert_true(result.ok);
+    assert_msgtype_order(mock, expected, G_N_ELEMENTS(expected));
+
+    lc_channel_disconnect_async(LC_CHANNEL(ch), NULL, NULL, NULL);
+    drain_main_loop(200);
+
+    lc_outbound_message_free(msg);
+    g_object_unref(ch);
+    mock_matrix_server_free(mock);
+}
+
+/*
+ * Holding a reply must never mean losing track of it.  A channel that
+ * is torn down while replies are queued has to complete every one of
+ * their tasks -- an uncompleted GTask strands the caller's callback for
+ * good, which is the failure mode the original guard was written to
+ * prevent and must not be reintroduced by the queue.
+ */
+static void
+test_send_queued_text_fails_on_disconnect(void)
+{
+    MockMatrixServer  *mock;
+    LcMatrixChannel   *ch;
+    LcOutboundMessage *msg;
+    SendResult         result;
+
+    result.finished = FALSE;
+    result.ok       = FALSE;
+    result.error    = NULL;
+
+    mock = mock_matrix_server_start();
+    ch   = connect_channel_to_mock(mock);
+
+    mock_force_reconnecting(mock, ch);
+
+    msg = lc_outbound_message_new("matrix", "!room:example.com", NULL,
+                                  "never delivered", NULL, NULL);
+    lc_channel_send_message_async(LC_CHANNEL(ch), msg, NULL,
+                                  on_send_finished_cb, &result);
+
+    drain_main_loop(500);
+    g_assert_false(result.finished);
+
+    /* Going away for good: the held reply has to be failed, loudly. */
+    g_test_expect_message("LibreClaw", G_LOG_LEVEL_WARNING,
+                          "*dropping queued reply*disconnected*");
+
+    lc_channel_disconnect_async(LC_CHANNEL(ch), NULL, NULL, NULL);
+    WAIT_UNTIL(result.finished, 8000);
+
+    g_test_assert_expected_messages();
+
+    g_assert_false(result.ok);
+    g_assert_error(result.error, LC_ERROR, LC_ERROR_CHANNEL_SEND);
+    g_assert_cmpuint(mock->msgtypes->len, ==, 0);
+
+    g_clear_error(&result.error);
+    drain_main_loop(200);
+
+    lc_outbound_message_free(msg);
+    g_object_unref(ch);
+    mock_matrix_server_free(mock);
+}
+
+/*
+ * The queue is bounded, so a channel that never comes back cannot grow
+ * it without limit.  Overflow sheds the OLDEST held reply: it has
+ * waited longest and is the most likely to be stale, and the newest is
+ * the one someone is still waiting on.  The shed one still fails
+ * properly rather than vanishing.
+ */
+static void
+test_send_queue_sheds_oldest_when_full(void)
+{
+    MockMatrixServer   *mock;
+    LcMatrixChannel    *ch;
+    GPtrArray          *msgs;
+    SendResult         *results;
+    const guint         over = 33;   /* PENDING_TEXT_MAX (32) + 1 */
+    guint               i;
+    guint               finished = 0;
+
+    mock = mock_matrix_server_start();
+    ch   = connect_channel_to_mock(mock);
+
+    mock_force_reconnecting(mock, ch);
+
+    msgs    = g_ptr_array_new_with_free_func(
+                  (GDestroyNotify)lc_outbound_message_free);
+    results = g_new0(SendResult, over);
+
+    g_test_expect_message("LibreClaw", G_LOG_LEVEL_WARNING,
+                          "*dropping queued reply*queue is full*");
+
+    for (i = 0; i < over; i++) {
+        g_autofree gchar  *body = g_strdup_printf("reply %u", i);
+        LcOutboundMessage *m;
+
+        m = lc_outbound_message_new("matrix", "!room:example.com", NULL,
+                                    body, NULL, NULL);
+        g_ptr_array_add(msgs, m);
+        lc_channel_send_message_async(LC_CHANNEL(ch), m, NULL,
+                                      on_send_finished_cb, &results[i]);
+    }
+
+    drain_main_loop(500);
+    g_test_assert_expected_messages();
+
+    /* Exactly one -- the first queued -- was shed. */
+    for (i = 0; i < over; i++) {
+        if (results[i].finished)
+            finished++;
+    }
+    g_assert_cmpuint(finished, ==, 1);
+    g_assert_true(results[0].finished);
+    g_assert_false(results[0].ok);
+    g_assert_error(results[0].error, LC_ERROR, LC_ERROR_CHANNEL_SEND);
+
+    /* The rest are still held, and are completed on teardown rather
+     * than leaking their tasks. */
+    lc_channel_disconnect_async(LC_CHANNEL(ch), NULL, NULL, NULL);
+    drain_main_loop(1000);
+
+    for (i = 0; i < over; i++) {
+        g_assert_true(results[i].finished);
+        g_clear_error(&results[i].error);
+    }
+
+    g_object_unref(ch);
+    g_ptr_array_unref(msgs);
+    g_free(results);
+    mock_matrix_server_free(mock);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -3311,6 +3596,15 @@ main(int argc, char *argv[])
                     test_send_attachment_upload_failure_aborts_send);
     g_test_add_func("/matrix-channel/send/without-attachment-still-posts-text",
                     test_send_without_attachment_still_posts_text);
+
+    g_test_add_func("/matrix-channel/send/attachment-text-held-across-reconnect",
+                    test_send_attachment_text_held_across_reconnect);
+    g_test_add_func("/matrix-channel/send/plain-text-held-across-reconnect",
+                    test_send_plain_text_held_across_reconnect);
+    g_test_add_func("/matrix-channel/send/queued-text-fails-on-disconnect",
+                    test_send_queued_text_fails_on_disconnect);
+    g_test_add_func("/matrix-channel/send/queue-sheds-oldest-when-full",
+                    test_send_queue_sheds_oldest_when_full);
 
     return g_test_run();
 }
