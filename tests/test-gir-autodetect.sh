@@ -65,12 +65,38 @@ fi
 pass_count=0
 fail_count=0
 
+# haystack_contains <haystack> <needle>
+#
+# Literal substring test, done entirely in bash.
+#
+# This used to be `printf '%s' "${haystack}" | grep -q -F -- "${needle}"`,
+# which is broken under the `set -o pipefail` above.  `grep -q` exits the
+# moment it matches; the haystacks here are whole `make -n` transcripts,
+# several hundred KB, so `printf` is usually still writing when the pipe
+# closes under it.  It dies of SIGPIPE, the pipeline takes its status
+# (141) rather than grep's 0, and a MATCH is read as a failure.
+#
+# It is a race against the pipe buffer, so it fired on a different subset
+# of assertions each run and looked like flakiness in the build rather
+# than a bug in this script.  The direction it fails in is what makes it
+# worth spelling out: assert_contains merely cried wolf, but the same
+# 141 in assert_not_contains took the "else" branch and printed *ok* for
+# a needle that was present -- so that half was silently unable to fail.
+#
+# A herestring would also fix it (test-submodule-check.sh uses one).
+# Bash's own pattern match is simpler still: no pipe, no subprocess, and
+# no exit status to misread.  Quoting the needle inside the pattern is
+# what keeps it literal -- the `-F` in the old grep.
+haystack_contains () {
+	[[ "$1" == *"$2"* ]]
+}
+
 # assert_contains <label> <haystack> <needle>
 assert_contains () {
 	local label="$1"
 	local haystack="$2"
 	local needle="$3"
-	if printf '%s' "${haystack}" | grep -q -F -- "${needle}"; then
+	if haystack_contains "${haystack}" "${needle}"; then
 		printf '%sok%s %s\n' "${GREEN}" "${RESET}" "${label}"
 		pass_count=$((pass_count + 1))
 	else
@@ -87,7 +113,7 @@ assert_not_contains () {
 	local label="$1"
 	local haystack="$2"
 	local needle="$3"
-	if printf '%s' "${haystack}" | grep -q -F -- "${needle}"; then
+	if haystack_contains "${haystack}" "${needle}"; then
 		printf '%snot ok%s %s\n' "${RED}" "${RESET}" "${label}"
 		printf '  expected NOT to contain: %s\n' "${needle}"
 		fail_count=$((fail_count + 1))
@@ -96,6 +122,31 @@ assert_not_contains () {
 		pass_count=$((pass_count + 1))
 	fi
 }
+
+# Self-check the matcher before trusting it to judge the build.
+#
+# The bug it replaces only showed up on haystacks big enough to fill a
+# pipe buffer, so a small fixture would have missed it entirely: this one
+# is deliberately ~512 KB with the needle at the very front, which is the
+# worst case for an early-exiting reader.  Both directions are checked,
+# because the dangerous failure was the one that silently answered "no".
+self_check_matcher () {
+	local big
+	big="$(printf 'NEEDLE%*s' 524288 '')"
+
+	if ! haystack_contains "${big}" "NEEDLE"; then
+		printf '%sFATAL%s: matcher misses a needle in a large haystack.\n' \
+			"${RED}" "${RESET}" >&2
+		exit 2
+	fi
+
+	if haystack_contains "${big}" "ABSENT-NEEDLE"; then
+		printf '%sFATAL%s: matcher reports a needle that is not there.\n' \
+			"${RED}" "${RESET}" >&2
+		exit 2
+	fi
+}
+self_check_matcher
 
 # Locate essential tools that the sub-make needs.  We build a
 # synthetic PATH containing ONLY these (plus a controlled g-ir-scanner
