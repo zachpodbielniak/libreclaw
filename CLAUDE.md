@@ -3,9 +3,6 @@
 ## Build and Test Commands
 
 ```bash
-# Build (inside dev distrobox - host lacks libsoup3-devel)
-distrobox enter dev
-
 # Release build
 make
 
@@ -31,13 +28,36 @@ make DEBUG=1 clean all
 
 ## Build Environment
 
-This project must be built inside the `dev` distrobox (Fedora 42). The immutable host does not have `libsoup3-devel`.
+Builds on the bare host. Every dependency is layered into the Hyacinth Macaw
+image, so no container is needed - `make`, `make DEBUG=1 test` and
+`make DEBUG=1 ASAN=1` all work from a plain checkout.
 
-Required Fedora packages:
-- `gcc`, `make`
-- `glib2-devel`, `libsoup3-devel`, `json-glib-1.0-devel`
-- `libyaml-devel`
-- `cmark-devel`
+(This used to require `distrobox enter dev` because the host lacked
+`libsoup3-devel`. That has been layered in since; the `dev` box is now only a
+fallback for a machine whose image predates it.)
+
+Required Fedora packages - these are the `PKG_DEPS` in `config.mk`, plus
+`yaml-0.1` for the bundled yaml-glib:
+
+| pkg-config | Fedora package |
+|---|---|
+| `glib-2.0`, `gobject-2.0`, `gio-2.0`, `gio-unix-2.0`, `gmodule-2.0` | `glib2-devel` |
+| `libsoup-3.0` | `libsoup3-devel` |
+| `json-glib-1.0` | `json-glib-devel` |
+| `libcmark` | `cmark-devel` |
+| `sqlite3` | `sqlite-devel` |
+| `libetpan` | `libetpan-devel` |
+| `libpq` | `libpq-devel` |
+| `libdex-1` | `libdex-devel` |
+| `yaml-0.1` | `libyaml-devel` |
+
+Plus `gcc` and `make` to build, and `gobject-introspection-devel` for the
+`.gir`/`.typelib` step (auto-disabled when `g-ir-scanner` is absent).
+
+Adding a dependency means adding it to `PKG_DEPS` *and* layering the package
+into the image. A package that is missing from `PKG_DEPS` makes `pkg-config`
+fail for the whole list at once, which blanks `PKG_CFLAGS` and surfaces as a
+misleading `glib.h: No such file or directory`.
 
 ## Build Output
 
