@@ -3105,7 +3105,8 @@ static const gchar *TEST_CONFIG_TIMEOUT_KNOBS_SET =
     "channels:\n"
     "  matrix:\n"
     "    enabled: true\n"
-    "    http_timeout_seconds: 90\n";
+    "    http_timeout_seconds: 90\n"
+    "    upload_deadline_seconds: 45\n";
 
 static const gchar *TEST_CONFIG_TIMEOUT_KNOBS_ZERO =
     "agent:\n"
@@ -3118,7 +3119,8 @@ static const gchar *TEST_CONFIG_TIMEOUT_KNOBS_ZERO =
     "  watchdog_timeout_seconds: 0\n"
     "channels:\n"
     "  matrix:\n"
-    "    http_timeout_seconds: 0\n";
+    "    http_timeout_seconds: 0\n"
+    "    upload_deadline_seconds: 0\n";
 
 static const gchar *TEST_CONFIG_TIMEOUT_KNOBS_ABSENT =
     "agent:\n"
@@ -3140,6 +3142,8 @@ test_config_timeout_knobs_set(void)
                     ==, 600);
     g_assert_cmpint(lc_config_get_matrix_http_timeout_seconds(cfg),
                     ==, 90);
+    g_assert_cmpint(lc_config_get_matrix_upload_deadline_seconds(cfg),
+                    ==, 45);
 }
 
 static void
@@ -3158,6 +3162,7 @@ test_config_timeout_knobs_zero(void)
     g_assert_cmpint(lc_config_get_session_watchdog_timeout_seconds(cfg),
                     ==, 0);
     g_assert_cmpint(lc_config_get_matrix_http_timeout_seconds(cfg), ==, 0);
+    g_assert_cmpint(lc_config_get_matrix_upload_deadline_seconds(cfg), ==, 0);
 }
 
 static void
@@ -3177,6 +3182,8 @@ test_config_timeout_knobs_absent(void)
     g_assert_cmpint(lc_config_get_session_watchdog_timeout_seconds(cfg),
                     ==, -1);
     g_assert_cmpint(lc_config_get_matrix_http_timeout_seconds(cfg), ==, -1);
+    g_assert_cmpint(lc_config_get_matrix_upload_deadline_seconds(cfg),
+                    ==, -1);
 }
 
 static void

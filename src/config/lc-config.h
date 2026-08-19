@@ -366,6 +366,21 @@ gint
 lc_config_get_matrix_http_timeout_seconds(LcConfig *self);
 
 /**
+ * lc_config_get_matrix_upload_deadline_seconds:
+ * @self: an #LcConfig
+ *
+ * Returns "channels.matrix.upload_deadline_seconds" — the wall-clock
+ * bound on one outbound media upload.  Distinct from the io-inactivity
+ * timeout above: a peer that dribbles a byte every few seconds resets
+ * an inactivity timer for ever but cannot outrun this.  0 disables it.
+ *
+ * Returns: the configured value, or -1 when the key is absent so the
+ *   caller keeps the 120 s built-in default.
+ */
+gint
+lc_config_get_matrix_upload_deadline_seconds(LcConfig *self);
+
+/**
  * lc_config_get_ai_subagent_enabled:
  * @self: an #LcConfig
  *

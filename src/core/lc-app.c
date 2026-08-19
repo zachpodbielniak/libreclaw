@@ -2821,6 +2821,22 @@ lc_app_run(LcApp *self)
         }
 
         /*
+         * channels.matrix.upload_deadline_seconds: wall-clock bound on
+         * one outbound media upload.  The io-inactivity timeout above
+         * cannot bound a peer that dribbles bytes; this can.  Absent
+         * key keeps the channel default (120 s).
+         */
+        {
+            gint upload_deadline_s;
+
+            upload_deadline_s = lc_config_get_matrix_upload_deadline_seconds(
+                self->config);
+            if (upload_deadline_s >= 0)
+                lc_matrix_channel_set_upload_deadline(
+                    matrix, (guint)upload_deadline_s);
+        }
+
+        /*
          * Install the global attachments configuration (if any) so
          * inbound media events are downloaded to the configured
          * tmpdir and exposed to the AI via the LcInboundMessage
