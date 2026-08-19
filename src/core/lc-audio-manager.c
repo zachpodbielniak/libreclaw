@@ -516,7 +516,13 @@ lc_audio_manager_synthesize_sync(LcAudioManager  *self,
          * The table must outlive the async call, so it is freed only after the
          * wait loop below, not at the end of a narrower scope. */
         {
-            GHashTable *base = lc_audio_config_get_tts_options(self->config);
+            /* lc_audio_config_get_tts_options() is a g_return_val_if_fail()
+             * on a NULL config, which GTest promotes to a fatal CRITICAL --
+             * and a manager built with lc_audio_manager_new(NULL) is legal
+             * and reachable.  Ask only when there is something to ask. */
+            GHashTable *base = (self->config != NULL)
+                ? lc_audio_config_get_tts_options(self->config)
+                : NULL;
             GHashTable *call_options =
                 g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
 
