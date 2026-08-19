@@ -1994,7 +1994,11 @@ static const gchar *TEST_CONFIG_AUDIO_CHANNEL =
     "          tts:\n"
     "            enabled: false\n"
     "      - room_id: \"!loud:example.com\"\n"
-    "        model: haiku\n";
+    "        model: haiku\n"
+    "      - room_id: \"!bella:example.com\"\n"
+    "        audio:\n"
+    "          tts:\n"
+    "            voice: bella\n";
 
 /**
  * test_config_audio_channel_override:
@@ -2098,6 +2102,58 @@ test_config_audio_resolve_no_room_override(void)
     g_assert_cmpstr(lc_audio_config_get_stt_provider_name(ac), ==, "whisper-cpp");
     /* Global: STT enabled=true */
     g_assert_cmpint(lc_audio_config_get_stt_enabled(ac), ==, 1);
+
+    g_unlink(path);
+}
+
+/**
+ * test_config_audio_resolve_room_voice:
+ *
+ * Verifies the TTS voice follows the same three-level merge as everything
+ * else: a room that names a voice wins over the channel, a room that does
+ * not falls back to the channel, and a channel that does not falls back to
+ * the global.
+ *
+ * This is the value the outbound TTS path feeds to the synthesiser as the
+ * per-room voice; before 0.25.16 it was resolved here and then dropped, so
+ * every room spoke in the global voice.
+ */
+static void
+test_config_audio_resolve_room_voice(void)
+{
+    g_autoptr(LcConfig)      config = NULL;
+    g_autoptr(GError)        error  = NULL;
+    g_autofree gchar        *path   = NULL;
+    g_autoptr(LcAudioConfig) room   = NULL;
+    g_autoptr(LcAudioConfig) chan   = NULL;
+    g_autoptr(LcAudioConfig) global = NULL;
+    gboolean                 ret;
+
+    ret = write_temp_config_str(TEST_CONFIG_AUDIO_CHANNEL, &path, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+
+    config = lc_config_new();
+    ret = lc_config_load_from_path(config, path, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+
+    /* Room override wins. */
+    room = lc_config_resolve_audio_config(config, "matrix",
+                                          "!bella:example.com");
+    g_assert_nonnull(room);
+    g_assert_cmpstr(lc_audio_config_get_tts_voice(room), ==, "bella");
+
+    /* Room with no voice of its own inherits the channel's. */
+    chan = lc_config_resolve_audio_config(config, "matrix",
+                                          "!loud:example.com");
+    g_assert_nonnull(chan);
+    g_assert_cmpstr(lc_audio_config_get_tts_voice(chan), ==, "rachel");
+
+    /* No channel override at all leaves the global voice standing. */
+    global = lc_config_resolve_audio_config(config, "local", NULL);
+    g_assert_nonnull(global);
+    g_assert_cmpstr(lc_audio_config_get_tts_voice(global), ==, "adam");
 
     g_unlink(path);
 }
@@ -3410,6 +3466,8 @@ main(int argc, char *argv[])
                     test_config_audio_resolve);
     g_test_add_func("/config/audio-resolve-no-room-override",
                     test_config_audio_resolve_no_room_override);
+    g_test_add_func("/config/audio-resolve-room-voice",
+                    test_config_audio_resolve_room_voice);
     g_test_add_func("/config/audio-reload-clears-cache",
                     test_config_audio_reload_clears_cache);
 

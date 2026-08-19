@@ -506,13 +506,51 @@ lc_audio_manager_synthesize_sync(LcAudioManager  *self,
                               cancellable, NULL);
         g_source_attach(timeout_src, ctx);
 
-        lc_tts_provider_synthesize_async(
-            provider, filtered_text, voice,
-            lc_audio_config_get_tts_options(self->config),
-            cancellable, synthesize_cb, &sr);
+        /* Per-call options: the configured provider options plus the room we
+         * are speaking into.  The room is what lets a self-hosted synthesiser
+         * choose a per-room voice; without it every room sounds identical no
+         * matter how the server is configured.  A shallow copy is taken so the
+         * config's own table is never mutated -- it is shared across calls and
+         * outlives this one.
+         *
+         * The table must outlive the async call, so it is freed only after the
+         * wait loop below, not at the end of a narrower scope. */
+        {
+            /* lc_audio_config_get_tts_options() is a g_return_val_if_fail()
+             * on a NULL config, which GTest promotes to a fatal CRITICAL --
+             * and a manager built with lc_audio_manager_new(NULL) is legal
+             * and reachable.  Ask only when there is something to ask. */
+            GHashTable *base = (self->config != NULL)
+                ? lc_audio_config_get_tts_options(self->config)
+                : NULL;
+            GHashTable *call_options =
+                g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
 
-        while (!sr.done)
-            g_main_context_iteration(ctx, TRUE);
+            if (base != NULL) {
+                GHashTableIter iter;
+                gpointer        k, v;
+
+                g_hash_table_iter_init(&iter, base);
+                while (g_hash_table_iter_next(&iter, &k, &v))
+                    g_hash_table_insert(call_options,
+                                        g_strdup((const gchar *)k),
+                                        g_strdup((const gchar *)v));
+            }
+
+            if (room_id != NULL && room_id[0] != '\0')
+                g_hash_table_insert(call_options,
+                                    g_strdup("room_id"),
+                                    g_strdup(room_id));
+
+            lc_tts_provider_synthesize_async(
+                provider, filtered_text, voice, call_options,
+                cancellable, synthesize_cb, &sr);
+
+            while (!sr.done)
+                g_main_context_iteration(ctx, TRUE);
+
+            g_hash_table_unref(call_options);
+        }
 
         g_source_destroy(timeout_src);
         g_source_unref(timeout_src);

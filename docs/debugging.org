@@ -198,6 +198,39 @@ matrix-channel: reconnected, flushing 1 held reply
 
 *The absence of any of these lines is itself informative.* If a reply vanished and none of them appear, the message never reached the channel at all --- look upstream at the session and routing layers instead.
 
+** Every Room Speaks in the Same Voice (Since 0.25.16)
+:PROPERTIES:
+:CUSTOM_ID: tts-per-room-voice
+:END:
+Symptom: TTS works. The audio arrives, the sentence is right, the log says =TTS: synthesized N bytes=, and nothing anywhere reports an error. The only sign of trouble is a human saying "that is not the voice from yesterday", or every room sounding identical however carefully =voice:= is set per room.
+
+This failure mode has no in-process symptom by construction. A synthesiser that is not told which voice to use, or which room it is speaking into, simply uses its default and returns 200. There is nothing for libreclaw to detect.
+
+Two independent bugs produced it, both fixed in 0.25.16:
+
+- The =http= TTS provider discarded its =voice= argument and its options table and POSTed only ={"text": ...}=. A self-hosted synthesiser had no way to know which room it was speaking into. It now sends =room= and =voice= as well --- see [[file:configuration.org][Configuration]].
+- The outbound path resolved the per-room audio config, read only its =enabled= flag, and threw the rest away. The room-level =voice:= documented in =data/default-config.yaml= resolved correctly and never reached the synthesiser, so every room fell back to the global voice.
+
+To confirm which half you are looking at, point =audio.tts.options.url= at something that logs the request body:
+
+#+begin_src sh
+# A one-shot echo server: prints what libreclaw POSTs, returns silence.
+while true; do
+    printf 'HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: 0\r\n\r\n' \
+        | timeout 5 nc -l -p 8880 -q 1
+done
+#+end_src
+
+The body should carry =room= and, when a voice is configured anywhere in the inheritance chain, =voice=:
+
+#+begin_example
+{"text":"hello","room":"!abc123:matrix.example.com","voice":"af_bella"}
+#+end_example
+
+A body with no =room= member means the request never picked up the room --- the provider half. A =room= with no =voice= where a room-level =voice:= is configured means the resolution half. Note that both members are omitted rather than sent empty when unknown, so their absence for a channel with no room concept (=local=, cron output) is correct, not a bug.
+
+Regression coverage for both halves lives in =tests/test-http-tts-room.c=, which asserts on the bytes posted to a loopback server rather than on the options table assembled to produce them --- the options table was already right when this last broke; the JSON body was not.
+
 ** Following Logs with journald
 If running under systemd, stream logs in real time:
 

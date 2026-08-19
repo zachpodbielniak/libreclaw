@@ -7996,12 +7996,27 @@ on_process_message_finish(
                && lc_audio_config_get_tts_enabled(tts_ac) == 1);
 
         if (tts_active) {
-            GError *tts_err = NULL;
-            gchar  *out_mime = NULL;
-            GBytes *tts_audio;
-            LcHooks *hooks;
+            GError      *tts_err = NULL;
+            gchar       *out_mime = NULL;
+            GBytes      *tts_audio;
+            LcHooks     *hooks;
+            const gchar *tts_voice;
 
             hooks = lc_config_get_hooks(app->config);
+
+            /* Voice precedence: $OVERRIDE(voice=) beats the resolved
+             * config, which already carries global -> channel -> room
+             * inheritance.
+             *
+             * tts_ac was resolved for this exact room a few lines up but
+             * only its "enabled" flag was ever read, so the per-room
+             * "voice:" key documented in default-config.yaml resolved
+             * correctly and was then thrown away -- every room spoke in
+             * the global voice.  Passing it as the override keeps the
+             * manager's own global fallback as the last resort. */
+            tts_voice = data->voice_override;
+            if (tts_voice == NULL && tts_ac != NULL)
+                tts_voice = lc_audio_config_get_tts_voice(tts_ac);
 
             /* Pre-TTS shell hooks (may replace text) */
             {
@@ -8039,7 +8054,7 @@ on_process_message_finish(
                     data->channel_id,
                     data->room_id,
                     data->tts_override,
-                    data->voice_override,
+                    tts_voice,
                     &out_mime,
                     &tts_err);
             }
