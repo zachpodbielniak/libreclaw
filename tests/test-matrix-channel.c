@@ -2611,6 +2611,19 @@ test_send_attachment_deadline_aborts_stalled_upload_child(void)
     g_assert_false(result.ok);
     g_assert_nonnull(result.error);
 
+    /* Not just "an error": the deadline-specific one.  libsoup reports
+     * a bare G_IO_ERROR_CANCELLED for the cancel the deadline fires
+     * with, and GTask will happily report that instead unless the
+     * dispatch turns its cancellable check off -- which is exactly the
+     * regression this asserts.  A stalled upload and a deliberate
+     * shutdown must not look alike in the log at 3am. */
+    g_assert_error(result.error, LC_ERROR, LC_ERROR_CHANNEL_SEND);
+    g_assert_nonnull(strstr(result.error->message, "deadline"));
+    g_assert_nonnull(strstr(result.error->message, "1 second"));
+
+    /* The m.text reply must not go out when its media never did. */
+    g_assert_cmpuint(mock->msgtypes->len, ==, 0);
+
     g_clear_error(&result.error);
     lc_channel_disconnect_async(LC_CHANNEL(ch), NULL, NULL, NULL);
     drain_main_loop(200);
@@ -2676,6 +2689,14 @@ test_send_attachment_honours_caller_cancellable_child(void)
 
     g_assert_false(result.ok);
     g_assert_nonnull(result.error);
+
+    /* The other half of the deadline assertion: a caller cancel must
+     * NOT be relabelled as a deadline, or the relabel would tell an
+     * operator nothing. */
+    g_assert_error(result.error, G_IO_ERROR, G_IO_ERROR_CANCELLED);
+    g_assert_null(strstr(result.error->message, "deadline"));
+
+    g_assert_cmpuint(mock->msgtypes->len, ==, 0);
 
     g_clear_error(&result.error);
     lc_channel_disconnect_async(LC_CHANNEL(ch), NULL, NULL, NULL);

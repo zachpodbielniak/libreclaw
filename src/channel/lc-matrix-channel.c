@@ -2748,13 +2748,6 @@ upload_attachments_ctx_free(gpointer data)
 }
 
 /*
- * on_upload_deadline:
- *
- * The wall-clock bound has passed.  Cancelling is what unblocks the
- * worker thread: it is sitting in a synchronous send, so nothing else
- * can reach it.
- */
-/*
  * on_caller_cancelled:
  *
  * GCancellable::cancelled hands the callback the cancellable that
@@ -2769,6 +2762,14 @@ on_caller_cancelled(GCancellable *caller, gpointer user_data)
     g_cancellable_cancel(G_CANCELLABLE(user_data));
 }
 
+/*
+ * on_upload_deadline:
+ *
+ * The wall-clock bound has passed.  Cancelling is what unblocks the
+ * worker thread: it is sitting in a synchronous send, so nothing else
+ * can reach it.  upload_return_error() turns the resulting cancel into
+ * a deadline-specific error, which is why deadline_fired is set first.
+ */
 static gboolean
 on_upload_deadline(gpointer user_data)
 {
@@ -3108,6 +3109,16 @@ lc_matrix_channel_send_message_async(
                                  on_attachments_uploaded, task);
         g_task_set_source_tag(upload_task, upload_attachments_thread);
         g_task_set_task_data(upload_task, ctx, upload_attachments_ctx_free);
+
+        /* The worker decides what the failure was; GTask must not
+         * overrule it.  With the default check-cancellable on,
+         * g_task_propagate_boolean() reports G_IO_ERROR_CANCELLED
+         * whenever ctx->cancel fired, which discards the deadline
+         * relabel in upload_return_error() -- and the deadline fires
+         * BY cancelling, so that is every deadline expiry.  The
+         * worker always returns a value or an error, so nothing is
+         * lost by switching the check off. */
+        g_task_set_check_cancellable(upload_task, FALSE);
         g_task_run_in_thread(upload_task, upload_attachments_thread);
         g_object_unref(upload_task);
         return;
