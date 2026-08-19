@@ -1588,8 +1588,13 @@ typedef struct {
     guint        upload_hits;
     guint        media_hits;
     gboolean     upload_should_stall;      /* default: never answer */
+    guint        upload_status;            /* 0 = 200 OK; else this status */
     gboolean     media_should_stall;       /* hold the media event open */
     SoupServerMessage *held_media;         /* borrowed, released by test */
+    GPtrArray   *msgtypes;                 /* every m.room.message msgtype,
+                                            * in the order the server saw
+                                            * them: proves media events
+                                            * precede the m.text reply */
     gboolean     fail_next_sync;
     gchar       *last_sync_token;  /* since token from most recent /sync */
     GMainLoop   *loop;
@@ -1711,10 +1716,53 @@ mock_server_upload_stall_cb(
         return;
     }
 
+    /* A homeserver that rejects the media outright -- quota, size cap,
+     * a wedged media repo.  The send must fail, not hang. */
+    if (mock->upload_status != 0) {
+        soup_server_message_set_status(msg, mock->upload_status, NULL);
+        soup_server_message_set_response(
+            msg, "application/json", SOUP_MEMORY_STATIC,
+            "{\"errcode\":\"M_TOO_LARGE\"}",
+            strlen("{\"errcode\":\"M_TOO_LARGE\"}"));
+        return;
+    }
+
     soup_server_message_set_status(msg, 200, NULL);
     soup_server_message_set_response(
         msg, "application/json", SOUP_MEMORY_STATIC,
         UPLOAD_OK_BODY, strlen(UPLOAD_OK_BODY));
+}
+
+/*
+ * Records the "msgtype" of one m.room.message PUT.  Media events and the
+ * m.text reply share a URL, so the body is the only thing that tells
+ * them apart -- and their relative order is the property under test:
+ * clients only render media next to the reply if it arrives first.
+ */
+static void
+mock_record_msgtype(MockMatrixServer *mock, SoupServerMessage *msg)
+{
+    g_autoptr(JsonParser) parser = NULL;
+    SoupMessageBody *body;
+    JsonNode        *root;
+    const gchar     *msgtype;
+
+    body = soup_server_message_get_request_body(msg);
+    if (body == NULL || body->data == NULL || body->length == 0)
+        return;
+
+    parser = json_parser_new();
+    if (!json_parser_load_from_data(parser, body->data, body->length, NULL))
+        return;
+
+    root = json_parser_get_root(parser);
+    if (root == NULL || !JSON_NODE_HOLDS_OBJECT(root))
+        return;
+
+    msgtype = json_object_get_string_member_with_default(
+        json_node_get_object(root), "msgtype", NULL);
+    if (msgtype != NULL)
+        g_ptr_array_add(mock->msgtypes, g_strdup(msgtype));
 }
 
 /*
@@ -1736,6 +1784,7 @@ mock_server_room_event_cb(
     (void)query;
 
     mock->media_hits++;
+    mock_record_msgtype(mock, msg);
 
     if (mock->media_should_stall && mock->held_media == NULL) {
         mock->held_media = msg;
@@ -1777,6 +1826,7 @@ mock_matrix_server_start(void)
     mock = g_new0(MockMatrixServer, 1);
     mock->server = soup_server_new(NULL, NULL);
     mock->upload_should_stall = TRUE;
+    mock->msgtypes = g_ptr_array_new_with_free_func(g_free);
 
     soup_server_add_handler(mock->server,
                              "/_matrix/client/v3/sync",
@@ -1817,6 +1867,7 @@ mock_matrix_server_free(MockMatrixServer *mock)
     soup_server_disconnect(mock->server);
     g_clear_object(&mock->server);
     g_clear_pointer(&mock->last_sync_token, g_free);
+    g_clear_pointer(&mock->msgtypes, g_ptr_array_unref);
     g_free(mock);
 }
 
@@ -2726,6 +2777,271 @@ test_send_attachment_does_not_block_main_loop(void)
     g_test_trap_assert_passed();
 }
 
+/* ========================================================================= */
+/* Outbound attachments: the paths that must still WORK                      */
+/*                                                                           */
+/* The three tests above prove the stalled upload no longer wedges the bot.  */
+/* None of them proves a healthy upload still gets delivered -- and moving   */
+/* the whole send off the main loop rewrote exactly that path.  These cover  */
+/* the success side: that the media lands, that the m.text reply follows it  */
+/* rather than racing it, and that a rejected upload fails the send instead  */
+/* of posting a reply whose media is missing.                                */
+/*                                                                           */
+/* They run in-process: the mock answers every request, so there is nothing  */
+/* here that can hang.                                                       */
+/* ========================================================================= */
+
+/*
+ * A channel connected to @mock, with both bounds left at their
+ * defaults -- these tests are about delivery, not about timers.
+ */
+static LcMatrixChannel *
+connect_channel_to_mock(MockMatrixServer *mock)
+{
+    LcMatrixChannel  *ch;
+    g_autofree gchar *homeserver = NULL;
+
+    homeserver = g_strdup_printf("http://127.0.0.1:%u", mock->port);
+    ch = lc_matrix_channel_new(
+        homeserver, "@bot:example.com", "syt_token_xyz", FALSE);
+    g_assert_nonnull(ch);
+
+    lc_channel_connect_async(LC_CHANNEL(ch), NULL, NULL, NULL);
+    WAIT_UNTIL(lc_channel_is_connected(LC_CHANNEL(ch)), 5000);
+
+    return ch;
+}
+
+/*
+ * Asserts the server saw exactly @n_expected m.room.message events, of
+ * the given msgtypes, in the given order.
+ */
+static void
+assert_msgtype_order(
+    MockMatrixServer   *mock,
+    const gchar *const *expected,
+    guint               n_expected
+){
+    guint i;
+
+    g_assert_cmpuint(mock->msgtypes->len, ==, n_expected);
+
+    for (i = 0; i < n_expected; i++) {
+        g_assert_cmpstr(g_ptr_array_index(mock->msgtypes, i),
+                        ==, expected[i]);
+    }
+}
+
+/*
+ * The whole point of the feature: an attachment that uploads cleanly is
+ * posted as its own media event, and the m.text reply follows it.  The
+ * order is not cosmetic -- a client renders the media beside the reply
+ * only when the media event arrives first.
+ */
+static void
+test_send_attachment_success_posts_media_then_text(void)
+{
+    MockMatrixServer   *mock;
+    LcMatrixChannel    *ch;
+    LcOutboundMessage  *msg;
+    g_autofree gchar   *tmp_path = NULL;
+    SendResult          result;
+    static const gchar *const expected[] = { "m.audio", "m.text" };
+
+    result.finished = FALSE;
+    result.ok       = FALSE;
+    result.error    = NULL;
+
+    mock = mock_matrix_server_start();
+    mock->upload_should_stall = FALSE;
+    tmp_path = write_upload_fixture();
+
+    ch  = connect_channel_to_mock(mock);
+    msg = make_attachment_message(tmp_path);
+
+    lc_channel_send_message_async(LC_CHANNEL(ch), msg, NULL,
+                                  on_send_finished_cb, &result);
+
+    WAIT_UNTIL(result.finished, 8000);
+
+    g_assert_no_error(result.error);
+    g_assert_true(result.ok);
+
+    g_assert_cmpuint(mock->upload_hits, ==, 1);
+    assert_msgtype_order(mock, expected, G_N_ELEMENTS(expected));
+
+    lc_channel_disconnect_async(LC_CHANNEL(ch), NULL, NULL, NULL);
+    drain_main_loop(200);
+
+    lc_outbound_message_free(msg);
+    g_object_unref(ch);
+    mock_matrix_server_free(mock);
+    g_unlink(tmp_path);
+}
+
+/*
+ * Several attachments upload one after another, in the order they were
+ * added, and the m.text reply still comes last.  The worker loops over
+ * them on one thread, so this also pins the "in order" half of that
+ * loop's contract.
+ */
+static void
+test_send_attachment_multiple_upload_in_order(void)
+{
+    MockMatrixServer   *mock;
+    LcMatrixChannel    *ch;
+    LcOutboundMessage  *msg;
+    LcAttachment       *audio;
+    LcAttachment       *image;
+    g_autofree gchar   *tmp_path = NULL;
+    SendResult          result;
+    static const gchar *const expected[] = { "m.audio", "m.image", "m.text" };
+
+    result.finished = FALSE;
+    result.ok       = FALSE;
+    result.error    = NULL;
+
+    mock = mock_matrix_server_start();
+    mock->upload_should_stall = FALSE;
+    tmp_path = write_upload_fixture();
+
+    ch = connect_channel_to_mock(mock);
+
+    audio = lc_attachment_new(LC_ATTACHMENT_KIND_AUDIO, "reply.ogg",
+                              "audio/ogg", NULL, tmp_path, 15);
+    image = lc_attachment_new(LC_ATTACHMENT_KIND_IMAGE, "chart.png",
+                              "image/png", NULL, tmp_path, 15);
+    msg = lc_outbound_message_new("matrix", "!room:example.com", NULL,
+                                  "here you go", NULL, NULL);
+    lc_outbound_message_add_attachment(msg, audio);
+    lc_outbound_message_add_attachment(msg, image);
+
+    lc_channel_send_message_async(LC_CHANNEL(ch), msg, NULL,
+                                  on_send_finished_cb, &result);
+
+    WAIT_UNTIL(result.finished, 8000);
+
+    g_assert_no_error(result.error);
+    g_assert_true(result.ok);
+
+    g_assert_cmpuint(mock->upload_hits, ==, 2);
+    assert_msgtype_order(mock, expected, G_N_ELEMENTS(expected));
+
+    lc_channel_disconnect_async(LC_CHANNEL(ch), NULL, NULL, NULL);
+    drain_main_loop(200);
+
+    lc_attachment_free(audio);
+    lc_attachment_free(image);
+    lc_outbound_message_free(msg);
+    g_object_unref(ch);
+    mock_matrix_server_free(mock);
+    g_unlink(tmp_path);
+}
+
+/*
+ * A homeserver that rejects the upload must fail the send outright.
+ * Two things would be wrong instead: uploading the remaining
+ * attachments anyway, and posting the m.text reply on its own -- which
+ * would show the user a bare reply whose voice note silently vanished.
+ */
+static void
+test_send_attachment_upload_failure_aborts_send(void)
+{
+    MockMatrixServer  *mock;
+    LcMatrixChannel   *ch;
+    LcOutboundMessage *msg;
+    LcAttachment      *att;
+    g_autofree gchar  *tmp_path = NULL;
+    SendResult         result;
+
+    result.finished = FALSE;
+    result.ok       = FALSE;
+    result.error    = NULL;
+
+    mock = mock_matrix_server_start();
+    mock->upload_should_stall = FALSE;
+    mock->upload_status       = 413;   /* M_TOO_LARGE */
+    tmp_path = write_upload_fixture();
+
+    ch = connect_channel_to_mock(mock);
+
+    att = lc_attachment_new(LC_ATTACHMENT_KIND_AUDIO, "reply.ogg",
+                            "audio/ogg", NULL, tmp_path, 15);
+    msg = lc_outbound_message_new("matrix", "!room:example.com", NULL,
+                                  "here you go", NULL, NULL);
+    lc_outbound_message_add_attachment(msg, att);
+    lc_outbound_message_add_attachment(msg, att);
+
+    lc_channel_send_message_async(LC_CHANNEL(ch), msg, NULL,
+                                  on_send_finished_cb, &result);
+
+    WAIT_UNTIL(result.finished, 8000);
+
+    g_assert_false(result.ok);
+    g_assert_error(result.error, LC_ERROR, LC_ERROR_CHANNEL_SEND);
+    g_assert_nonnull(strstr(result.error->message, "413"));
+
+    /* The first failure ends it: the second attachment is never tried. */
+    g_assert_cmpuint(mock->upload_hits, ==, 1);
+
+    /* And no reply went out without its media. */
+    g_assert_cmpuint(mock->msgtypes->len, ==, 0);
+
+    g_clear_error(&result.error);
+    lc_channel_disconnect_async(LC_CHANNEL(ch), NULL, NULL, NULL);
+    drain_main_loop(200);
+
+    lc_attachment_free(att);
+    lc_outbound_message_free(msg);
+    g_object_unref(ch);
+    mock_matrix_server_free(mock);
+    g_unlink(tmp_path);
+}
+
+/*
+ * A message with no attachments must not take the worker-thread path at
+ * all -- it still posts exactly one m.text event, straight from the
+ * main loop.  This is the path every ordinary reply takes, and the
+ * dispatch now branches around it.
+ */
+static void
+test_send_without_attachment_still_posts_text(void)
+{
+    MockMatrixServer   *mock;
+    LcMatrixChannel    *ch;
+    LcOutboundMessage  *msg;
+    SendResult          result;
+    static const gchar *const expected[] = { "m.text" };
+
+    result.finished = FALSE;
+    result.ok       = FALSE;
+    result.error    = NULL;
+
+    mock = mock_matrix_server_start();
+    ch   = connect_channel_to_mock(mock);
+
+    msg = lc_outbound_message_new("matrix", "!room:example.com", NULL,
+                                  "plain reply", NULL, NULL);
+
+    lc_channel_send_message_async(LC_CHANNEL(ch), msg, NULL,
+                                  on_send_finished_cb, &result);
+
+    WAIT_UNTIL(result.finished, 8000);
+
+    g_assert_no_error(result.error);
+    g_assert_true(result.ok);
+
+    g_assert_cmpuint(mock->upload_hits, ==, 0);
+    assert_msgtype_order(mock, expected, G_N_ELEMENTS(expected));
+
+    lc_channel_disconnect_async(LC_CHANNEL(ch), NULL, NULL, NULL);
+    drain_main_loop(200);
+
+    lc_outbound_message_free(msg);
+    g_object_unref(ch);
+    mock_matrix_server_free(mock);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -2965,6 +3281,15 @@ main(int argc, char *argv[])
                     test_send_attachment_disconnect_during_upload);
     g_test_add_func("/matrix-channel/send/attachment-disconnect-during-upload/child",
                     test_send_attachment_disconnect_during_upload_child);
+
+    g_test_add_func("/matrix-channel/send/attachment-success-posts-media-then-text",
+                    test_send_attachment_success_posts_media_then_text);
+    g_test_add_func("/matrix-channel/send/attachment-multiple-upload-in-order",
+                    test_send_attachment_multiple_upload_in_order);
+    g_test_add_func("/matrix-channel/send/attachment-upload-failure-aborts-send",
+                    test_send_attachment_upload_failure_aborts_send);
+    g_test_add_func("/matrix-channel/send/without-attachment-still-posts-text",
+                    test_send_without_attachment_still_posts_text);
 
     return g_test_run();
 }
