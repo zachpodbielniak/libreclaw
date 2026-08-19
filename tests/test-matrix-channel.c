@@ -1577,12 +1577,19 @@ test_recovery_dispose_round_trip_is_safe(void)
 /* drives the reconnect path under test.                                     */
 /* ========================================================================= */
 
+#define UPLOAD_OK_BODY "{\"content_uri\":\"mxc://example.com/abc123\"}"
+#define EVENT_OK_BODY  "{\"event_id\":\"$evt\"}"
+
 typedef struct {
     SoupServer  *server;
     guint        port;
     guint        sync_hits;
     guint        presence_hits;
     guint        upload_hits;
+    guint        media_hits;
+    gboolean     upload_should_stall;      /* default: never answer */
+    gboolean     media_should_stall;       /* hold the media event open */
+    SoupServerMessage *held_media;         /* borrowed, released by test */
     gboolean     fail_next_sync;
     gchar       *last_sync_token;  /* since token from most recent /sync */
     GMainLoop   *loop;
@@ -1698,7 +1705,66 @@ mock_server_upload_stall_cb(
     (void)query;
 
     mock->upload_hits++;
-    soup_server_message_pause(msg);
+
+    if (mock->upload_should_stall) {
+        soup_server_message_pause(msg);
+        return;
+    }
+
+    soup_server_message_set_status(msg, 200, NULL);
+    soup_server_message_set_response(
+        msg, "application/json", SOUP_MEMORY_STATIC,
+        UPLOAD_OK_BODY, strlen(UPLOAD_OK_BODY));
+}
+
+/*
+ * Room event endpoint.  Can hold the media event open so a test can
+ * change the channel's state underneath an upload that is midway done.
+ */
+static void
+mock_server_room_event_cb(
+    SoupServer        *server,
+    SoupServerMessage *msg,
+    const char        *path,
+    GHashTable        *query,
+    gpointer           user_data
+){
+    MockMatrixServer *mock = user_data;
+
+    (void)server;
+    (void)path;
+    (void)query;
+
+    mock->media_hits++;
+
+    if (mock->media_should_stall && mock->held_media == NULL) {
+        mock->held_media = msg;
+        soup_server_message_pause(msg);
+        return;
+    }
+
+    soup_server_message_set_status(msg, 200, NULL);
+    soup_server_message_set_response(
+        msg, "application/json", SOUP_MEMORY_STATIC,
+        EVENT_OK_BODY, strlen(EVENT_OK_BODY));
+}
+
+/*
+ * Answers a held media event and lets the worker thread proceed.
+ */
+static void
+mock_release_media(MockMatrixServer *mock)
+{
+    SoupServerMessage *held = mock->held_media;
+
+    g_assert_nonnull(held);
+
+    mock->held_media = NULL;
+    soup_server_message_set_status(held, 200, NULL);
+    soup_server_message_set_response(
+        held, "application/json", SOUP_MEMORY_STATIC,
+        EVENT_OK_BODY, strlen(EVENT_OK_BODY));
+    soup_server_message_unpause(held);
 }
 
 static MockMatrixServer *
@@ -1710,6 +1776,7 @@ mock_matrix_server_start(void)
 
     mock = g_new0(MockMatrixServer, 1);
     mock->server = soup_server_new(NULL, NULL);
+    mock->upload_should_stall = TRUE;
 
     soup_server_add_handler(mock->server,
                              "/_matrix/client/v3/sync",
@@ -1722,6 +1789,10 @@ mock_matrix_server_start(void)
     soup_server_add_handler(mock->server,
                              "/_matrix/media/v3/upload",
                              mock_server_upload_stall_cb, mock, NULL);
+
+    soup_server_add_handler(mock->server,
+                             "/_matrix/client/v3/rooms",
+                             mock_server_room_event_cb, mock, NULL);
 
     if (!soup_server_listen_local(
             mock->server, 0,
@@ -1764,6 +1835,20 @@ mock_matrix_server_free(MockMatrixServer *mock)
         g_usleep(10 * 1000);                                               \
     }                                                                      \
 } G_STMT_END
+
+/*
+ * Lets already-queued callbacks (a sync completion, a presence PUT)
+ * run before the channel is dropped.  Without this the object is
+ * finalised underneath them and the cast in the callback explodes.
+ */
+static void
+drain_main_loop(guint ms)
+{
+    gint64 deadline = g_get_monotonic_time() + (gint64)ms * 1000;
+
+    while (g_get_monotonic_time() < deadline)
+        g_main_context_iteration(NULL, FALSE);
+}
 
 static void
 test_recovery_live_sync_sets_connected_and_sends_presence(void)
@@ -2371,6 +2456,8 @@ test_send_attachment_does_not_block_main_loop_child(void)
     g_assert_cmpuint(mock->upload_hits, >=, 1);
 
     lc_channel_disconnect_async(LC_CHANNEL(ch), NULL, NULL, NULL);
+    drain_main_loop(200);
+
     lc_outbound_message_free(msg);
     lc_attachment_free(att);
     g_object_unref(ch);
@@ -2475,6 +2562,8 @@ test_send_attachment_deadline_aborts_stalled_upload_child(void)
 
     g_clear_error(&result.error);
     lc_channel_disconnect_async(LC_CHANNEL(ch), NULL, NULL, NULL);
+    drain_main_loop(200);
+
     lc_outbound_message_free(msg);
     g_object_unref(ch);
     mock_matrix_server_free(mock);
@@ -2539,6 +2628,8 @@ test_send_attachment_honours_caller_cancellable_child(void)
 
     g_clear_error(&result.error);
     lc_channel_disconnect_async(LC_CHANNEL(ch), NULL, NULL, NULL);
+    drain_main_loop(200);
+
     lc_outbound_message_free(msg);
     g_object_unref(ch);
     mock_matrix_server_free(mock);
@@ -2550,6 +2641,78 @@ test_send_attachment_honours_caller_cancellable(void)
 {
     g_test_trap_subprocess(
         "/matrix-channel/send/attachment-honours-caller-cancellable/child",
+        20 * G_USEC_PER_SEC, 0);
+    g_test_trap_assert_passed();
+}
+
+/*
+ * The channel can be torn down while an upload is on the worker
+ * thread -- a disconnect clears the SoupSession the m.text event is
+ * about to be sent on.  Completing the upload must then fail cleanly
+ * rather than dereferencing a NULL session and stranding the caller's
+ * callback, which never fires if the send is simply dropped.
+ */
+static void
+test_send_attachment_disconnect_during_upload_child(void)
+{
+    MockMatrixServer  *mock;
+    LcMatrixChannel   *ch;
+    LcOutboundMessage *msg;
+    g_autofree gchar  *homeserver = NULL;
+    g_autofree gchar  *tmp_path   = NULL;
+    SendResult         result;
+
+    result.finished = FALSE;
+    result.ok       = FALSE;
+    result.error    = NULL;
+
+    mock = mock_matrix_server_start();
+    mock->upload_should_stall = FALSE;   /* the upload itself succeeds */
+    mock->media_should_stall  = TRUE;    /* but its media event waits */
+    homeserver = g_strdup_printf("http://127.0.0.1:%u", mock->port);
+    tmp_path = write_upload_fixture();
+
+    ch = lc_matrix_channel_new(
+        homeserver, "@bot:example.com", "syt_token_xyz", FALSE);
+
+    /* Nothing may abort this upload; the disconnect is the event
+     * under test. */
+    lc_matrix_channel_set_http_timeout(ch, 0);
+    lc_matrix_channel_set_upload_deadline(ch, 0);
+
+    lc_channel_connect_async(LC_CHANNEL(ch), NULL, NULL, NULL);
+    WAIT_UNTIL(lc_channel_is_connected(LC_CHANNEL(ch)), 5000);
+
+    msg = make_attachment_message(tmp_path);
+    lc_channel_send_message_async(LC_CHANNEL(ch), msg, NULL,
+                                  on_send_finished_cb, &result);
+
+    /* Wait until the worker is parked inside the media event ... */
+    WAIT_UNTIL(mock->held_media != NULL, 5000);
+
+    /* ... pull the session out from under it, then let it finish. */
+    lc_channel_disconnect_async(LC_CHANNEL(ch), NULL, NULL, NULL);
+    mock_release_media(mock);
+
+    WAIT_UNTIL(result.finished, 8000);
+
+    g_assert_false(result.ok);
+    g_assert_nonnull(result.error);
+
+    g_clear_error(&result.error);
+    drain_main_loop(200);
+
+    lc_outbound_message_free(msg);
+    g_object_unref(ch);
+    mock_matrix_server_free(mock);
+    g_unlink(tmp_path);
+}
+
+static void
+test_send_attachment_disconnect_during_upload(void)
+{
+    g_test_trap_subprocess(
+        "/matrix-channel/send/attachment-disconnect-during-upload/child",
         20 * G_USEC_PER_SEC, 0);
     g_test_trap_assert_passed();
 }
@@ -2798,6 +2961,10 @@ main(int argc, char *argv[])
                     test_send_attachment_honours_caller_cancellable);
     g_test_add_func("/matrix-channel/send/attachment-honours-caller-cancellable/child",
                     test_send_attachment_honours_caller_cancellable_child);
+    g_test_add_func("/matrix-channel/send/attachment-disconnect-during-upload",
+                    test_send_attachment_disconnect_during_upload);
+    g_test_add_func("/matrix-channel/send/attachment-disconnect-during-upload/child",
+                    test_send_attachment_disconnect_during_upload_child);
 
     return g_test_run();
 }

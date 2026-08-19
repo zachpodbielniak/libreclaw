@@ -2718,6 +2718,7 @@ typedef struct {
     GCancellable      *caller_cancel;  /* ref or NULL: the caller's */
     gulong             caller_handler; /* g_cancellable_connect id, 0 if none */
     guint              deadline_id;    /* g_timeout source, 0 if disarmed */
+    guint              deadline_s;     /* snapshot: the worker reads this */
     gint               deadline_fired; /* atomic: read from the worker thread */
 } UploadAttachmentsCtx;
 
@@ -2803,7 +2804,7 @@ upload_return_error(
         g_task_return_new_error(
             task, LC_ERROR, LC_ERROR_CHANNEL_SEND,
             "Matrix media upload exceeded its %u second deadline",
-            ctx->channel->upload_deadline_s);
+            ctx->deadline_s);
         return;
     }
 
@@ -2914,6 +2915,18 @@ matrix_send_text_async(
     g_autofree gchar *json_str = NULL;
     g_autoptr(SoupMessage) soup_msg = NULL;
     g_autoptr(GBytes) request_body = NULL;
+
+    /* Uploading can hold this send on a worker thread for minutes, and
+     * a disconnect in that window clears the very session the m.text
+     * event needs.  Without this the send would fail an assertion deep
+     * in libsoup and never complete, stranding the caller's callback. */
+    if (self->soup == NULL || self->state != LC_CHANNEL_STATE_CONNECTED) {
+        g_task_return_new_error(
+            task, LC_ERROR, LC_ERROR_CHANNEL_SEND,
+            "Matrix channel disconnected before the message could be sent");
+        g_object_unref(task);
+        return;
+    }
 
     room      = lc_outbound_message_get_target_room(msg);
     body      = lc_outbound_message_get_body(msg);
@@ -3071,6 +3084,10 @@ lc_matrix_channel_send_message_async(
         ctx->channel = g_object_ref(self);
         ctx->msg     = lc_outbound_message_copy(msg);
         ctx->cancel  = g_cancellable_new();
+
+        /* Snapshotted, not read live from the channel: the worker
+         * thread reports it, the main loop may re-set it. */
+        ctx->deadline_s = self->upload_deadline_s;
 
         /* A wall-clock bound, not an inactivity one: a peer that
          * dribbles a byte every few seconds resets an io timer for
