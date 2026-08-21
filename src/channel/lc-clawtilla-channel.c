@@ -1,0 +1,731 @@
+/*
+ * lc-clawtilla-channel.c - Channel that dials out to a clawtilla daemon
+ *
+ * Copyright (C) 2026
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ *
+ * This file is part of libreclaw.
+ */
+
+#include "libreclaw.h"
+#include "channel/lc-clawtilla-channel.h"
+#include "bridge/lc-bridge-proto.h"
+
+#include <gio/gunixsocketaddress.h>
+#include <json-glib/json-glib.h>
+#include <string.h>
+
+/*
+ * Framing is one JSON object per line.
+ *
+ * The bridge's own transport is a WebSocket, which brings its own framing.
+ * Over a unix socket there is nothing to bring it, and NDJSON is the same
+ * thing every other tool on this socket already speaks -- gowl's MCP
+ * endpoint included.  A length prefix would be marginally cheaper and would
+ * make the stream unreadable with `cat`, which is a bad trade for a socket
+ * people debug by hand.
+ */
+#define MAX_FRAME_BYTES (8 * 1024 * 1024)
+#define RECONNECT_BACKOFF_CAP_SECONDS 300
+
+struct _LcClawtillaChannel {
+    GObject parent_instance;
+
+    gchar *socket_path;
+    gchar *agent_id;
+    gchar *agent_name;
+    gchar *token;
+
+    GSocketConnection *connection;
+    GDataInputStream  *input;
+    GOutputStream     *output;
+    GCancellable      *cancellable;
+
+    gboolean connected;
+    gboolean shutting_down;
+
+    guint reconnect_backoff;   /* base, seconds; 0 disables reconnection */
+    guint reconnect_attempts;
+    guint reconnect_source_id;
+};
+
+static void lc_clawtilla_channel_iface_init(LcChannelInterface *iface);
+static void start_read(LcClawtillaChannel *self);
+static void schedule_reconnect(LcClawtillaChannel *self);
+
+G_DEFINE_FINAL_TYPE_WITH_CODE(
+    LcClawtillaChannel, lc_clawtilla_channel, G_TYPE_OBJECT,
+    G_IMPLEMENT_INTERFACE(LC_TYPE_CHANNEL, lc_clawtilla_channel_iface_init))
+
+/* ── Sending ─────────────────────────────────────────────────────── */
+
+static gboolean
+send_frame(LcClawtillaChannel *self,
+           LcBridgeFrameKind   kind,
+           const gchar        *id,
+           JsonObject         *payload,
+           GError            **error)
+{
+    g_autoptr(JsonNode) envelope = NULL;
+    g_autoptr(JsonGenerator) generator = NULL;
+    g_autofree gchar *line = NULL;
+    gsize length;
+
+    if (self->output == NULL) {
+        g_set_error_literal(error, LC_ERROR, LC_ERROR_CHANNEL_SEND,
+                            "clawtilla channel is not connected");
+        return FALSE;
+    }
+
+    envelope = lc_bridge_proto_encode(kind, id, payload);
+    generator = json_generator_new();
+    json_generator_set_root(generator, envelope);
+
+    line = json_generator_to_data(generator, &length);
+    if (line == NULL) {
+        g_set_error_literal(error, LC_ERROR, LC_ERROR_CHANNEL_SEND,
+                            "could not serialise a clawtilla frame");
+        return FALSE;
+    }
+
+    if (!g_output_stream_write_all(self->output, line, length, NULL,
+                                   self->cancellable, error))
+        return FALSE;
+
+    return g_output_stream_write_all(self->output, "\n", 1, NULL,
+                                     self->cancellable, error);
+}
+
+/*
+ * The handshake.  Says who we are and what protocol version we speak, so
+ * the daemon can bind the connection to an agent before any chat flows.
+ */
+static gboolean
+send_hello(LcClawtillaChannel *self, GError **error)
+{
+    g_autoptr(JsonObject) payload = json_object_new();
+
+    json_object_set_string_member(payload, "agent_id", self->agent_id);
+    json_object_set_string_member(payload, "client", "libreclaw");
+    json_object_set_int_member(payload, "protocol",
+                               LC_BRIDGE_PROTOCOL_VERSION);
+
+    if (self->agent_name != NULL)
+        json_object_set_string_member(payload, "agent_name", self->agent_name);
+
+    if (self->token != NULL)
+        json_object_set_string_member(payload, "token", self->token);
+
+    return send_frame(self, LC_BRIDGE_FRAME_CONTROL_HELLO, NULL, payload,
+                      error);
+}
+
+/* ── Receiving ───────────────────────────────────────────────────── */
+
+/*
+ * Turns a chat.message_in frame into an inbound message and emits it.
+ *
+ * Everything downstream -- routing, sessions, hooks -- then treats it as it
+ * would a message from Matrix, which is the point of being a channel rather
+ * than a side door.
+ */
+static void
+handle_chat_message(LcClawtillaChannel *self, JsonObject *payload)
+{
+    g_autoptr(LcInboundMessage) message = NULL;
+    const gchar *room_id = NULL;
+    const gchar *sender_id = NULL;
+    const gchar *sender_name = NULL;
+    const gchar *body = NULL;
+    const gchar *thread_id = NULL;
+
+    if (payload == NULL)
+        return;
+
+    if (json_object_has_member(payload, "room_id"))
+        room_id = json_object_get_string_member(payload, "room_id");
+    if (json_object_has_member(payload, "sender"))
+        sender_id = json_object_get_string_member(payload, "sender");
+    if (json_object_has_member(payload, "sender_name"))
+        sender_name = json_object_get_string_member(payload, "sender_name");
+    if (json_object_has_member(payload, "body"))
+        body = json_object_get_string_member(payload, "body");
+    if (json_object_has_member(payload, "thread_id"))
+        thread_id = json_object_get_string_member(payload, "thread_id");
+
+    /* A frame with no body has nothing for the agent to act on. */
+    if (body == NULL)
+        return;
+
+    message = lc_inbound_message_new("clawtilla",
+                                     sender_id != NULL ? sender_id : "clawtilla",
+                                     sender_name,
+                                     room_id,
+                                     thread_id,
+                                     body,
+                                     g_get_real_time() / G_USEC_PER_SEC);
+
+    g_signal_emit_by_name(LC_CHANNEL(self), "message-received", message);
+}
+
+static void
+handle_frame(LcClawtillaChannel *self, const LcBridgeFrame *frame)
+{
+    switch (frame->kind) {
+    case LC_BRIDGE_FRAME_CONTROL_WELCOME:
+        g_info("clawtilla: daemon accepted agent '%s'", self->agent_id);
+        self->reconnect_attempts = 0;
+        break;
+
+    case LC_BRIDGE_FRAME_CONTROL_PING: {
+        g_autoptr(GError) error = NULL;
+
+        if (!send_frame(self, LC_BRIDGE_FRAME_CONTROL_PONG, frame->id, NULL,
+                        &error))
+            g_warning("clawtilla: could not answer a keepalive: %s",
+                      error->message);
+        break;
+    }
+
+    case LC_BRIDGE_FRAME_CHAT_MESSAGE_IN:
+        handle_chat_message(self, frame->payload);
+        break;
+
+    case LC_BRIDGE_FRAME_CONTROL_ERROR: {
+        const gchar *message = "unspecified";
+
+        if (frame->payload != NULL &&
+            json_object_has_member(frame->payload, "message"))
+            message = json_object_get_string_member(frame->payload, "message");
+
+        g_warning("clawtilla: daemon reported an error: %s", message);
+        break;
+    }
+
+    case LC_BRIDGE_FRAME_CONTROL_BYE:
+        g_info("clawtilla: daemon closed the connection");
+        self->connected = FALSE;
+        break;
+
+    case LC_BRIDGE_FRAME_UNKNOWN:
+    default:
+        /*
+         * Forward compatibility: a newer daemon may send kinds this build
+         * has never heard of.  Ignoring them keeps an old agent working
+         * against a new daemon, which is the whole reason the codec reports
+         * unknown kinds instead of failing.
+         */
+        break;
+    }
+}
+
+static void
+on_line_read(GObject *source, GAsyncResult *result, gpointer user_data)
+{
+    LcClawtillaChannel *self = user_data;
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *line = NULL;
+    gsize length = 0;
+
+    line = g_data_input_stream_read_line_finish(G_DATA_INPUT_STREAM(source),
+                                                result, &length, &error);
+
+    if (error != NULL) {
+        if (!g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED)) {
+            g_warning("clawtilla: read failed: %s", error->message);
+            self->connected = FALSE;
+            g_signal_emit_by_name(LC_CHANNEL(self), "connection-changed",
+                                  FALSE);
+            schedule_reconnect(self);
+        }
+        return;
+    }
+
+    if (line == NULL) {
+        /* Clean end of stream: the daemon went away. */
+        if (!self->shutting_down) {
+            g_info("clawtilla: daemon disconnected");
+            self->connected = FALSE;
+            g_signal_emit_by_name(LC_CHANNEL(self), "connection-changed",
+                                  FALSE);
+            schedule_reconnect(self);
+        }
+        return;
+    }
+
+    if (length > MAX_FRAME_BYTES) {
+        g_warning("clawtilla: ignoring a %" G_GSIZE_FORMAT " byte frame; "
+                  "the limit is %d", length, MAX_FRAME_BYTES);
+        start_read(self);
+        return;
+    }
+
+    if (length > 0) {
+        g_autoptr(JsonParser) parser = json_parser_new();
+        g_autoptr(GError) parse_error = NULL;
+
+        if (json_parser_load_from_data(parser, line, (gssize)length,
+                                       &parse_error)) {
+            LcBridgeFrame frame;
+
+            if (lc_bridge_proto_decode(json_parser_get_root(parser), &frame,
+                                       &parse_error))
+                handle_frame(self, &frame);
+            else
+                g_warning("clawtilla: undecodable frame: %s",
+                          parse_error->message);
+        } else {
+            /*
+             * A malformed line is skipped rather than fatal.  One corrupt
+             * frame should not take down an agent that is otherwise fine,
+             * and the next line is very likely well-formed.
+             */
+            g_warning("clawtilla: unparseable frame: %s",
+                      parse_error->message);
+        }
+    }
+
+    start_read(self);
+}
+
+static void
+start_read(LcClawtillaChannel *self)
+{
+    if (self->input == NULL || self->shutting_down)
+        return;
+
+    g_data_input_stream_read_line_async(self->input, G_PRIORITY_DEFAULT,
+                                        self->cancellable, on_line_read, self);
+}
+
+/* ── Connecting ──────────────────────────────────────────────────── */
+
+static void
+drop_connection(LcClawtillaChannel *self)
+{
+    g_clear_object(&self->input);
+    self->output = NULL;
+
+    if (self->connection != NULL) {
+        g_io_stream_close(G_IO_STREAM(self->connection), NULL, NULL);
+        g_clear_object(&self->connection);
+    }
+
+    self->connected = FALSE;
+}
+
+static gboolean
+connect_now(LcClawtillaChannel *self, GError **error)
+{
+    g_autoptr(GSocketClient) client = NULL;
+    g_autoptr(GSocketAddress) address = NULL;
+
+    drop_connection(self);
+
+    address = g_unix_socket_address_new(self->socket_path);
+    client = g_socket_client_new();
+
+    self->connection = g_socket_client_connect(client,
+                                               G_SOCKET_CONNECTABLE(address),
+                                               self->cancellable, error);
+    if (self->connection == NULL) {
+        g_prefix_error(error, "clawtilla socket %s: ", self->socket_path);
+        return FALSE;
+    }
+
+    self->input = g_data_input_stream_new(
+        g_io_stream_get_input_stream(G_IO_STREAM(self->connection)));
+    g_data_input_stream_set_newline_type(self->input,
+                                         G_DATA_STREAM_NEWLINE_TYPE_LF);
+
+    self->output = g_io_stream_get_output_stream(G_IO_STREAM(self->connection));
+
+    if (!send_hello(self, error)) {
+        drop_connection(self);
+        return FALSE;
+    }
+
+    self->connected = TRUE;
+    start_read(self);
+
+    g_signal_emit_by_name(LC_CHANNEL(self), "connection-changed", TRUE);
+
+    return TRUE;
+}
+
+static gboolean
+on_reconnect_timeout(gpointer user_data)
+{
+    LcClawtillaChannel *self = user_data;
+    g_autoptr(GError) error = NULL;
+
+    self->reconnect_source_id = 0;
+
+    if (self->shutting_down)
+        return G_SOURCE_REMOVE;
+
+    if (connect_now(self, &error)) {
+        g_info("clawtilla: reconnected as '%s'", self->agent_id);
+        return G_SOURCE_REMOVE;
+    }
+
+    g_debug("clawtilla: reconnect attempt %u failed: %s",
+            self->reconnect_attempts, error->message);
+    schedule_reconnect(self);
+
+    return G_SOURCE_REMOVE;
+}
+
+/*
+ * Reconnection matters more here than for most channels: the daemon is
+ * restarted whenever its configuration changes, and an agent that gave up
+ * after the first drop would sit idle until somebody noticed.
+ *
+ * The delay doubles and is capped, so a daemon that is down for an hour
+ * does not mean an hour of connection attempts every few seconds.
+ */
+static void
+schedule_reconnect(LcClawtillaChannel *self)
+{
+    guint delay;
+
+    if (self->shutting_down || self->reconnect_backoff == 0)
+        return;
+
+    if (self->reconnect_source_id != 0)
+        return;
+
+    delay = self->reconnect_backoff << MIN(self->reconnect_attempts, 6);
+    delay = MIN(delay, RECONNECT_BACKOFF_CAP_SECONDS);
+
+    self->reconnect_attempts++;
+    self->reconnect_source_id =
+        g_timeout_add_seconds(delay, on_reconnect_timeout, self);
+}
+
+/* ── LcChannel implementation ────────────────────────────────────── */
+
+static const gchar *
+clawtilla_channel_get_id(LcChannel *channel)
+{
+    (void)channel;
+    return "clawtilla";
+}
+
+static const gchar *
+clawtilla_channel_get_display_name(LcChannel *channel)
+{
+    (void)channel;
+    return "clawtilla";
+}
+
+static gboolean
+clawtilla_channel_is_connected(LcChannel *channel)
+{
+    return LC_CLAWTILLA_CHANNEL(channel)->connected;
+}
+
+static void
+clawtilla_channel_connect_async(LcChannel          *channel,
+                                GCancellable       *cancellable,
+                                GAsyncReadyCallback callback,
+                                gpointer            user_data)
+{
+    LcClawtillaChannel *self = LC_CLAWTILLA_CHANNEL(channel);
+    g_autoptr(GTask) task = g_task_new(self, cancellable, callback, user_data);
+    g_autoptr(GError) error = NULL;
+
+    self->shutting_down = FALSE;
+
+    if (connect_now(self, &error)) {
+        g_task_return_boolean(task, TRUE);
+        return;
+    }
+
+    /*
+     * A daemon that is not up yet is not a startup failure.  The agent and
+     * the daemon are separate services and either may start first, so the
+     * channel schedules a retry and reports success -- the alternative is an
+     * agent that refuses to run because its orchestrator is a second behind.
+     */
+    if (self->reconnect_backoff > 0) {
+        g_info("clawtilla: daemon not reachable yet (%s); will keep trying",
+               error->message);
+        schedule_reconnect(self);
+        g_task_return_boolean(task, TRUE);
+        return;
+    }
+
+    g_task_return_error(task, g_steal_pointer(&error));
+}
+
+static gboolean
+clawtilla_channel_connect_finish(LcChannel     *channel,
+                                 GAsyncResult  *result,
+                                 GError       **error)
+{
+    (void)channel;
+    return g_task_propagate_boolean(G_TASK(result), error);
+}
+
+static void
+clawtilla_channel_disconnect_async(LcChannel          *channel,
+                                   GCancellable       *cancellable,
+                                   GAsyncReadyCallback callback,
+                                   gpointer            user_data)
+{
+    LcClawtillaChannel *self = LC_CLAWTILLA_CHANNEL(channel);
+    g_autoptr(GTask) task = g_task_new(self, cancellable, callback, user_data);
+    g_autoptr(GError) error = NULL;
+
+    self->shutting_down = TRUE;
+
+    if (self->reconnect_source_id != 0) {
+        g_source_remove(self->reconnect_source_id);
+        self->reconnect_source_id = 0;
+    }
+
+    /*
+     * Say goodbye before closing, so the daemon can mark the agent stopped
+     * rather than waiting for a keepalive to time out and reporting it as a
+     * crash.  A failure here is not worth surfacing: we are closing anyway.
+     */
+    if (self->connected)
+        send_frame(self, LC_BRIDGE_FRAME_CONTROL_BYE, NULL, NULL, &error);
+
+    g_cancellable_cancel(self->cancellable);
+    drop_connection(self);
+
+    g_signal_emit_by_name(LC_CHANNEL(self), "connection-changed", FALSE);
+    g_task_return_boolean(task, TRUE);
+}
+
+static gboolean
+clawtilla_channel_disconnect_finish(LcChannel     *channel,
+                                    GAsyncResult  *result,
+                                    GError       **error)
+{
+    (void)channel;
+    return g_task_propagate_boolean(G_TASK(result), error);
+}
+
+static void
+clawtilla_channel_send_message_async(LcChannel          *channel,
+                                     LcOutboundMessage  *message,
+                                     GCancellable       *cancellable,
+                                     GAsyncReadyCallback callback,
+                                     gpointer            user_data)
+{
+    LcClawtillaChannel *self = LC_CLAWTILLA_CHANNEL(channel);
+    g_autoptr(GTask) task = g_task_new(self, cancellable, callback, user_data);
+    g_autoptr(JsonObject) payload = json_object_new();
+    g_autoptr(GError) error = NULL;
+    const gchar *body;
+    const gchar *room;
+    const gchar *thread;
+    const gchar *html;
+
+    body   = lc_outbound_message_get_body(message);
+    room   = lc_outbound_message_get_target_room(message);
+    thread = lc_outbound_message_get_thread_id(message);
+    html   = lc_outbound_message_get_html_body(message);
+
+    if (body != NULL)
+        json_object_set_string_member(payload, "body", body);
+    if (room != NULL)
+        json_object_set_string_member(payload, "room_id", room);
+    if (thread != NULL)
+        json_object_set_string_member(payload, "thread_id", thread);
+    if (html != NULL)
+        json_object_set_string_member(payload, "html_body", html);
+
+    json_object_set_string_member(payload, "sender", self->agent_id);
+
+    if (self->agent_name != NULL)
+        json_object_set_string_member(payload, "sender_name", self->agent_name);
+
+    if (!send_frame(self, LC_BRIDGE_FRAME_CHAT_MESSAGE_OUT, NULL, payload,
+                    &error)) {
+        g_task_return_error(task, g_steal_pointer(&error));
+        return;
+    }
+
+    g_task_return_boolean(task, TRUE);
+}
+
+static gboolean
+clawtilla_channel_send_message_finish(LcChannel     *channel,
+                                      GAsyncResult  *result,
+                                      GError       **error)
+{
+    (void)channel;
+    return g_task_propagate_boolean(G_TASK(result), error);
+}
+
+static void
+clawtilla_channel_set_typing(LcChannel   *channel,
+                             const gchar *room_id,
+                             gboolean     typing)
+{
+    LcClawtillaChannel *self = LC_CLAWTILLA_CHANNEL(channel);
+    g_autoptr(JsonObject) payload = json_object_new();
+    g_autoptr(GError) error = NULL;
+
+    if (!self->connected)
+        return;
+
+    if (room_id != NULL)
+        json_object_set_string_member(payload, "room_id", room_id);
+
+    json_object_set_string_member(payload, "sender", self->agent_id);
+    json_object_set_boolean_member(payload, "typing", typing);
+
+    /*
+     * Best effort.  A typing indicator that failed to send is not worth
+     * telling anybody about, and definitely not worth failing a turn over.
+     */
+    send_frame(self, LC_BRIDGE_FRAME_CHAT_TYPING, NULL, payload, &error);
+}
+
+static LcChannelCapability
+clawtilla_channel_get_capabilities(LcChannel *channel)
+{
+    (void)channel;
+
+    return LC_CHANNEL_CAPABILITY_SEND_TEXT |
+           LC_CHANNEL_CAPABILITY_SEND_HTML |
+           LC_CHANNEL_CAPABILITY_TYPING |
+           LC_CHANNEL_CAPABILITY_THREADING;
+}
+
+static void
+lc_clawtilla_channel_iface_init(LcChannelInterface *iface)
+{
+    iface->get_id              = clawtilla_channel_get_id;
+    iface->get_display_name    = clawtilla_channel_get_display_name;
+    iface->is_connected        = clawtilla_channel_is_connected;
+    iface->connect_async       = clawtilla_channel_connect_async;
+    iface->connect_finish      = clawtilla_channel_connect_finish;
+    iface->disconnect_async    = clawtilla_channel_disconnect_async;
+    iface->disconnect_finish   = clawtilla_channel_disconnect_finish;
+    iface->send_message_async  = clawtilla_channel_send_message_async;
+    iface->send_message_finish = clawtilla_channel_send_message_finish;
+    iface->set_typing          = clawtilla_channel_set_typing;
+    iface->get_capabilities    = clawtilla_channel_get_capabilities;
+}
+
+/* ── Object lifecycle ────────────────────────────────────────────── */
+
+static void
+lc_clawtilla_channel_dispose(GObject *object)
+{
+    LcClawtillaChannel *self = LC_CLAWTILLA_CHANNEL(object);
+
+    self->shutting_down = TRUE;
+
+    if (self->reconnect_source_id != 0) {
+        g_source_remove(self->reconnect_source_id);
+        self->reconnect_source_id = 0;
+    }
+
+    if (self->cancellable != NULL)
+        g_cancellable_cancel(self->cancellable);
+
+    drop_connection(self);
+    g_clear_object(&self->cancellable);
+
+    G_OBJECT_CLASS(lc_clawtilla_channel_parent_class)->dispose(object);
+}
+
+static void
+lc_clawtilla_channel_finalize(GObject *object)
+{
+    LcClawtillaChannel *self = LC_CLAWTILLA_CHANNEL(object);
+
+    g_clear_pointer(&self->socket_path, g_free);
+    g_clear_pointer(&self->agent_id, g_free);
+    g_clear_pointer(&self->agent_name, g_free);
+
+    /*
+     * The token is a shared secret, so it is wiped rather than merely
+     * freed: a core dump taken after shutdown should not still hold it.
+     */
+    if (self->token != NULL) {
+        memset(self->token, 0, strlen(self->token));
+        g_clear_pointer(&self->token, g_free);
+    }
+
+    G_OBJECT_CLASS(lc_clawtilla_channel_parent_class)->finalize(object);
+}
+
+static void
+lc_clawtilla_channel_class_init(LcClawtillaChannelClass *klass)
+{
+    GObjectClass *object_class = G_OBJECT_CLASS(klass);
+
+    object_class->dispose = lc_clawtilla_channel_dispose;
+    object_class->finalize = lc_clawtilla_channel_finalize;
+}
+
+static void
+lc_clawtilla_channel_init(LcClawtillaChannel *self)
+{
+    self->cancellable = g_cancellable_new();
+    self->reconnect_backoff = 5;
+    self->connected = FALSE;
+}
+
+LcClawtillaChannel *
+lc_clawtilla_channel_new(const gchar *socket_path, const gchar *agent_id)
+{
+    LcClawtillaChannel *self;
+
+    g_return_val_if_fail(socket_path != NULL, NULL);
+    g_return_val_if_fail(agent_id != NULL, NULL);
+
+    self = g_object_new(LC_TYPE_CLAWTILLA_CHANNEL, NULL);
+    self->socket_path = g_strdup(socket_path);
+    self->agent_id = g_strdup(agent_id);
+
+    return self;
+}
+
+void
+lc_clawtilla_channel_set_token(LcClawtillaChannel *self, const gchar *token)
+{
+    g_return_if_fail(LC_IS_CLAWTILLA_CHANNEL(self));
+
+    if (self->token != NULL) {
+        memset(self->token, 0, strlen(self->token));
+        g_clear_pointer(&self->token, g_free);
+    }
+
+    self->token = g_strdup(token);
+}
+
+void
+lc_clawtilla_channel_set_agent_name(LcClawtillaChannel *self,
+                                    const gchar        *agent_name)
+{
+    g_return_if_fail(LC_IS_CLAWTILLA_CHANNEL(self));
+
+    g_free(self->agent_name);
+    self->agent_name = g_strdup(agent_name);
+}
+
+void
+lc_clawtilla_channel_set_reconnect_backoff(LcClawtillaChannel *self,
+                                           guint               seconds)
+{
+    g_return_if_fail(LC_IS_CLAWTILLA_CHANNEL(self));
+
+    self->reconnect_backoff = seconds;
+}
+
+const gchar *
+lc_clawtilla_channel_get_agent_id(LcClawtillaChannel *self)
+{
+    g_return_val_if_fail(LC_IS_CLAWTILLA_CHANNEL(self), NULL);
+
+    return self->agent_id;
+}

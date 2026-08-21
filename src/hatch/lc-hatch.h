@@ -195,6 +195,32 @@ gboolean
 lc_hatch_add_cmacs_channel(LcHatchContext *self, GError **error);
 
 /**
+ * lc_hatch_add_clawtilla_channel:
+ * @self: an #LcHatchContext
+ * @socket_path: the clawtilla daemon's agent socket
+ * @agent_id: this agent's id, as clawtilla knows it
+ * @token_file: (nullable): file holding the shared secret
+ * @error: (out) (optional): return location for a #GError
+ *
+ * Adds a clawtilla channel, joining this agent to a fleet run by a
+ * clawtilla daemon.
+ *
+ * The token is referenced by file rather than given inline so it does not
+ * end up in config.yaml, which gets copied around and pasted into bug
+ * reports.
+ *
+ * Returns: %TRUE on success
+ *
+ * Since: 0.26.0
+ */
+gboolean
+lc_hatch_add_clawtilla_channel(LcHatchContext *self,
+                               const gchar    *socket_path,
+                               const gchar    *agent_id,
+                               const gchar    *token_file,
+                               GError        **error);
+
+/**
  * lc_hatch_add_email_channel:
  * @self: an #LcHatchContext
  * @imap_host: (not nullable): IMAP server hostname

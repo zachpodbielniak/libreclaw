@@ -35,6 +35,7 @@
 #include "channel/lc-matrix-channel.h"
 #include "channel/lc-local-channel.h"
 #include "channel/lc-cmacs-channel.h"
+#include "channel/lc-clawtilla-channel.h"
 #include "channel/lc-email-channel.h"
 #include "channel/lc-webhook-endpoint.h"
 #include "channel/lc-webhook-channel.h"

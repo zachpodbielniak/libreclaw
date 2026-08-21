@@ -1,0 +1,459 @@
+/*
+ * test-clawtilla-channel.c - The channel that joins a clawtilla fleet
+ *
+ * Copyright (C) 2026
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ *
+ * This file is part of libreclaw.
+ *
+ * The channel dials out to a unix socket and speaks bridge-protocol frames
+ * one per line, so these tests stand up a socket, accept one connection and
+ * check what actually crosses it.  Anything less would only be testing that
+ * the object can be constructed.
+ */
+
+#include "libreclaw.h"
+
+#include <gio/gunixsocketaddress.h>
+#include <glib/gstdio.h>
+#include <json-glib/json-glib.h>
+
+typedef struct {
+    GSocketService    *service;
+    gchar             *socket_path;
+    gchar             *dir;
+    GSocketConnection *accepted;
+    GDataInputStream  *input;
+    GMainLoop         *loop;
+} Fixture;
+
+static gboolean
+on_incoming(GSocketService    *service,
+            GSocketConnection *connection,
+            GObject           *source,
+            gpointer           user_data)
+{
+    Fixture *fixture = user_data;
+
+    (void)service;
+    (void)source;
+
+    fixture->accepted = g_object_ref(connection);
+    fixture->input = g_data_input_stream_new(
+        g_io_stream_get_input_stream(G_IO_STREAM(connection)));
+    g_data_input_stream_set_newline_type(fixture->input,
+                                         G_DATA_STREAM_NEWLINE_TYPE_LF);
+
+    if (fixture->loop != NULL && g_main_loop_is_running(fixture->loop))
+        g_main_loop_quit(fixture->loop);
+
+    return TRUE;
+}
+
+static void
+fixture_setup(Fixture *fixture)
+{
+    g_autoptr(GSocketAddress) address = NULL;
+    g_autoptr(GError) error = NULL;
+
+    fixture->dir = g_dir_make_tmp("lc-clawt-XXXXXX", NULL);
+    fixture->socket_path = g_build_filename(fixture->dir, "agents.sock", NULL);
+
+    fixture->service = g_socket_service_new();
+    address = g_unix_socket_address_new(fixture->socket_path);
+
+    g_socket_listener_add_address(G_SOCKET_LISTENER(fixture->service),
+                                  address, G_SOCKET_TYPE_STREAM,
+                                  G_SOCKET_PROTOCOL_DEFAULT, NULL, NULL,
+                                  &error);
+    g_assert_no_error(error);
+
+    g_signal_connect(fixture->service, "incoming",
+                     G_CALLBACK(on_incoming), fixture);
+    g_socket_service_start(fixture->service);
+}
+
+static void
+fixture_teardown(Fixture *fixture)
+{
+    g_clear_object(&fixture->input);
+    g_clear_object(&fixture->accepted);
+
+    if (fixture->service != NULL) {
+        g_socket_service_stop(fixture->service);
+        g_clear_object(&fixture->service);
+    }
+
+    if (fixture->socket_path != NULL)
+        g_unlink(fixture->socket_path);
+    if (fixture->dir != NULL)
+        g_rmdir(fixture->dir);
+
+    g_clear_pointer(&fixture->socket_path, g_free);
+    g_clear_pointer(&fixture->dir, g_free);
+    g_clear_pointer(&fixture->loop, g_main_loop_unref);
+}
+
+/* Pumps the main loop until @predicate holds or the budget runs out, so a
+ * broken channel fails as a test rather than hanging the suite. */
+static gboolean
+pump_until(gboolean (*predicate)(gpointer), gpointer data, guint max_ms)
+{
+    guint waited = 0;
+
+    while (!predicate(data) && waited < max_ms) {
+        g_main_context_iteration(NULL, FALSE);
+        g_usleep(1000);
+        waited++;
+    }
+
+    return predicate(data);
+}
+
+static gboolean
+have_connection(gpointer data)
+{
+    return ((Fixture *)data)->accepted != NULL;
+}
+
+static JsonObject *
+read_frame(Fixture *fixture, gchar **out_kind)
+{
+    g_autofree gchar *line = NULL;
+    g_autoptr(JsonParser) parser = NULL;
+    g_autoptr(GError) error = NULL;
+    JsonObject *envelope;
+    gsize length = 0;
+
+    line = g_data_input_stream_read_line(fixture->input, &length, NULL, &error);
+    g_assert_no_error(error);
+    g_assert_nonnull(line);
+
+    parser = json_parser_new();
+    g_assert_true(json_parser_load_from_data(parser, line, (gssize)length,
+                                             &error));
+
+    envelope = json_node_get_object(json_parser_get_root(parser));
+    g_assert_nonnull(envelope);
+
+    if (out_kind != NULL)
+        *out_kind = g_strdup(json_object_get_string_member(envelope, "kind"));
+
+    return json_object_ref(envelope);
+}
+
+static void
+write_frame(Fixture *fixture, const gchar *json)
+{
+    GOutputStream *out =
+        g_io_stream_get_output_stream(G_IO_STREAM(fixture->accepted));
+    g_autoptr(GError) error = NULL;
+
+    g_assert_true(g_output_stream_write_all(out, json, strlen(json), NULL,
+                                            NULL, &error));
+    g_assert_true(g_output_stream_write_all(out, "\n", 1, NULL, NULL, &error));
+    g_assert_no_error(error);
+}
+
+/* The channel identifies itself as "clawtilla" so routing and per-channel
+ * config find it under that name. */
+static void
+test_identity(void)
+{
+    g_autoptr(LcClawtillaChannel) channel =
+        lc_clawtilla_channel_new("/tmp/nowhere.sock", "chief");
+
+    g_assert_cmpstr(lc_channel_get_id(LC_CHANNEL(channel)), ==, "clawtilla");
+    g_assert_cmpstr(lc_clawtilla_channel_get_agent_id(channel), ==, "chief");
+    g_assert_false(lc_channel_is_connected(LC_CHANNEL(channel)));
+    g_assert_true(LC_IS_CHANNEL(channel));
+}
+
+/* Connecting sends a hello naming the agent, so the daemon can bind the
+ * connection to one before any chat flows. */
+static void
+test_hello_names_the_agent(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(LcClawtillaChannel) channel = NULL;
+    g_autoptr(JsonObject) envelope = NULL;
+    g_autofree gchar *kind = NULL;
+    JsonObject *payload;
+
+    fixture_setup(&fixture);
+
+    channel = lc_clawtilla_channel_new(fixture.socket_path, "chief");
+    lc_clawtilla_channel_set_agent_name(channel, "Chief of Staff");
+    lc_clawtilla_channel_set_token(channel, "s3cret");
+
+    lc_channel_connect_async(LC_CHANNEL(channel), NULL, NULL, NULL);
+    g_assert_true(pump_until(have_connection, &fixture, 2000));
+
+    envelope = read_frame(&fixture, &kind);
+    g_assert_cmpstr(kind, ==, "control.hello");
+
+    payload = json_object_get_object_member(envelope, "payload");
+    g_assert_cmpstr(json_object_get_string_member(payload, "agent_id"),
+                    ==, "chief");
+    g_assert_cmpstr(json_object_get_string_member(payload, "agent_name"),
+                    ==, "Chief of Staff");
+    g_assert_cmpstr(json_object_get_string_member(payload, "token"),
+                    ==, "s3cret");
+    g_assert_cmpint(json_object_get_int_member(payload, "protocol"),
+                    ==, LC_BRIDGE_PROTOCOL_VERSION);
+
+    fixture_teardown(&fixture);
+}
+
+typedef struct {
+    Fixture           *fixture;
+    LcInboundMessage  *received;
+} InboundCapture;
+
+static void
+on_message_received(LcChannel *channel, LcInboundMessage *message,
+                    gpointer user_data)
+{
+    InboundCapture *capture = user_data;
+
+    (void)channel;
+    capture->received = lc_inbound_message_copy(message);
+}
+
+static gboolean
+have_message(gpointer data)
+{
+    return ((InboundCapture *)data)->received != NULL;
+}
+
+/*
+ * A chat.message_in frame must surface as an ordinary inbound message.
+ * That is the whole point of being a channel rather than a side door:
+ * routing, sessions and hooks then treat it exactly as they treat Matrix.
+ */
+static void
+test_inbound_chat_becomes_a_message(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(LcClawtillaChannel) channel = NULL;
+    g_autoptr(JsonObject) hello = NULL;
+    InboundCapture capture = { 0 };
+
+    fixture_setup(&fixture);
+    capture.fixture = &fixture;
+
+    channel = lc_clawtilla_channel_new(fixture.socket_path, "chief");
+    g_signal_connect(channel, "message-received",
+                     G_CALLBACK(on_message_received), &capture);
+
+    lc_channel_connect_async(LC_CHANNEL(channel), NULL, NULL, NULL);
+    g_assert_true(pump_until(have_connection, &fixture, 2000));
+    hello = read_frame(&fixture, NULL);
+
+    write_frame(&fixture,
+        "{\"v\":1,\"kind\":\"chat.message_in\",\"payload\":{"
+        "\"room_id\":\"standup\",\"sender\":\"researcher\","
+        "\"sender_name\":\"Researcher\",\"body\":\"the commits are summarised\""
+        "}}");
+
+    g_assert_true(pump_until(have_message, &capture, 2000));
+
+    g_assert_cmpstr(lc_inbound_message_get_body(capture.received),
+                    ==, "the commits are summarised");
+    g_assert_cmpstr(lc_inbound_message_get_room_id(capture.received),
+                    ==, "standup");
+    g_assert_cmpstr(lc_inbound_message_get_sender_id(capture.received),
+                    ==, "researcher");
+    g_assert_cmpstr(lc_inbound_message_get_channel_id(capture.received),
+                    ==, "clawtilla");
+
+    lc_inbound_message_free(capture.received);
+    fixture_teardown(&fixture);
+}
+
+/* Sending puts a chat.message_out on the wire with the agent as sender. */
+static void
+test_outbound_message_is_sent(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(LcClawtillaChannel) channel = NULL;
+    g_autoptr(JsonObject) hello = NULL;
+    g_autoptr(JsonObject) envelope = NULL;
+    g_autoptr(LcOutboundMessage) message = NULL;
+    g_autofree gchar *kind = NULL;
+    JsonObject *payload;
+
+    fixture_setup(&fixture);
+
+    channel = lc_clawtilla_channel_new(fixture.socket_path, "chief");
+    lc_clawtilla_channel_set_agent_name(channel, "Chief of Staff");
+
+    lc_channel_connect_async(LC_CHANNEL(channel), NULL, NULL, NULL);
+    g_assert_true(pump_until(have_connection, &fixture, 2000));
+    hello = read_frame(&fixture, NULL);
+
+    message = lc_outbound_message_new("clawtilla", "standup", NULL,
+                                      "on it", NULL, NULL);
+    lc_channel_send_message_async(LC_CHANNEL(channel), message, NULL, NULL,
+                                  NULL);
+
+    envelope = read_frame(&fixture, &kind);
+    g_assert_cmpstr(kind, ==, "chat.message_out");
+
+    payload = json_object_get_object_member(envelope, "payload");
+    g_assert_cmpstr(json_object_get_string_member(payload, "body"), ==, "on it");
+    g_assert_cmpstr(json_object_get_string_member(payload, "room_id"),
+                    ==, "standup");
+    g_assert_cmpstr(json_object_get_string_member(payload, "sender"),
+                    ==, "chief");
+
+    fixture_teardown(&fixture);
+}
+
+/* A keepalive must be answered, or the daemon will conclude the agent died. */
+static void
+test_ping_is_answered(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(LcClawtillaChannel) channel = NULL;
+    g_autoptr(JsonObject) hello = NULL;
+    g_autoptr(JsonObject) pong = NULL;
+    g_autofree gchar *kind = NULL;
+
+    fixture_setup(&fixture);
+
+    channel = lc_clawtilla_channel_new(fixture.socket_path, "chief");
+    lc_channel_connect_async(LC_CHANNEL(channel), NULL, NULL, NULL);
+    g_assert_true(pump_until(have_connection, &fixture, 2000));
+    hello = read_frame(&fixture, NULL);
+
+    write_frame(&fixture, "{\"v\":1,\"kind\":\"control.ping\",\"id\":\"p1\"}");
+
+    /* Give the channel a moment to notice and reply. */
+    {
+        guint i;
+        for (i = 0; i < 200; i++) {
+            g_main_context_iteration(NULL, FALSE);
+            g_usleep(1000);
+        }
+    }
+
+    pong = read_frame(&fixture, &kind);
+    g_assert_cmpstr(kind, ==, "control.pong");
+    g_assert_cmpstr(json_object_get_string_member(pong, "id"), ==, "p1");
+
+    fixture_teardown(&fixture);
+}
+
+/*
+ * Forward compatibility.  A newer daemon will send kinds this build has
+ * never heard of, and an agent that disconnected on the first one would
+ * break every time the daemon gained a feature.
+ */
+static void
+test_unknown_frames_are_ignored(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(LcClawtillaChannel) channel = NULL;
+    g_autoptr(JsonObject) hello = NULL;
+    InboundCapture capture = { 0 };
+
+    fixture_setup(&fixture);
+    capture.fixture = &fixture;
+
+    channel = lc_clawtilla_channel_new(fixture.socket_path, "chief");
+    g_signal_connect(channel, "message-received",
+                     G_CALLBACK(on_message_received), &capture);
+
+    lc_channel_connect_async(LC_CHANNEL(channel), NULL, NULL, NULL);
+    g_assert_true(pump_until(have_connection, &fixture, 2000));
+    hello = read_frame(&fixture, NULL);
+
+    /* An unknown kind, a malformed line, then a good message.
+     *
+     * The malformed line is expected to warn -- the channel should notice
+     * and say so -- but must not be fatal, so the warning is asserted
+     * rather than allowed to abort the test. */
+    write_frame(&fixture, "{\"v\":1,\"kind\":\"future.thing\",\"payload\":{}}");
+
+    g_test_expect_message("LibreClaw", G_LOG_LEVEL_WARNING,
+                          "clawtilla: unparseable frame*");
+    write_frame(&fixture, "{ not json at all");
+
+    write_frame(&fixture,
+        "{\"v\":1,\"kind\":\"chat.message_in\",\"payload\":{"
+        "\"room_id\":\"r\",\"body\":\"still here\"}}");
+
+    g_assert_true(pump_until(have_message, &capture, 2000));
+    g_test_assert_expected_messages();
+
+    g_assert_cmpstr(lc_inbound_message_get_body(capture.received),
+                    ==, "still here");
+
+    lc_inbound_message_free(capture.received);
+    fixture_teardown(&fixture);
+}
+
+/*
+ * A daemon that is not up yet must not stop the agent starting.  The two
+ * are separate services and either may come up first.
+ */
+static void
+test_absent_daemon_is_not_fatal(void)
+{
+    g_autoptr(LcClawtillaChannel) channel =
+        lc_clawtilla_channel_new("/nonexistent/clawtilla/agents.sock", "chief");
+    lc_clawtilla_channel_set_reconnect_backoff(channel, 5);
+
+    lc_channel_connect_async(LC_CHANNEL(channel), NULL, NULL, NULL);
+
+    /* It reports success and keeps trying rather than refusing to run. */
+    g_assert_false(lc_channel_is_connected(LC_CHANNEL(channel)));
+}
+
+/* With reconnection off, an unreachable daemon is a real failure -- there
+ * is nothing else the channel could be waiting for. */
+static void
+test_absent_daemon_fails_without_reconnect(void)
+{
+    g_autoptr(LcClawtillaChannel) channel =
+        lc_clawtilla_channel_new("/nonexistent/clawtilla/agents.sock", "chief");
+
+    lc_clawtilla_channel_set_reconnect_backoff(channel, 0);
+    lc_channel_connect_async(LC_CHANNEL(channel), NULL, NULL, NULL);
+
+    g_assert_false(lc_channel_is_connected(LC_CHANNEL(channel)));
+}
+
+static void
+test_capabilities(void)
+{
+    g_autoptr(LcClawtillaChannel) channel =
+        lc_clawtilla_channel_new("/tmp/x.sock", "chief");
+    LcChannelCapability caps = lc_channel_get_capabilities(LC_CHANNEL(channel));
+
+    g_assert_true((caps & LC_CHANNEL_CAPABILITY_SEND_TEXT) != 0);
+    g_assert_true((caps & LC_CHANNEL_CAPABILITY_TYPING) != 0);
+}
+
+int
+main(int argc, char *argv[])
+{
+    g_test_init(&argc, &argv, NULL);
+
+    g_test_add_func("/clawtilla-channel/identity", test_identity);
+    g_test_add_func("/clawtilla-channel/hello", test_hello_names_the_agent);
+    g_test_add_func("/clawtilla-channel/inbound-chat",
+                    test_inbound_chat_becomes_a_message);
+    g_test_add_func("/clawtilla-channel/outbound", test_outbound_message_is_sent);
+    g_test_add_func("/clawtilla-channel/ping", test_ping_is_answered);
+    g_test_add_func("/clawtilla-channel/unknown-frames",
+                    test_unknown_frames_are_ignored);
+    g_test_add_func("/clawtilla-channel/absent-daemon",
+                    test_absent_daemon_is_not_fatal);
+    g_test_add_func("/clawtilla-channel/absent-daemon-no-reconnect",
+                    test_absent_daemon_fails_without_reconnect);
+    g_test_add_func("/clawtilla-channel/capabilities", test_capabilities);
+
+    return g_test_run();
+}

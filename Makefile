@@ -56,6 +56,7 @@ PUBLIC_HEADERS = \
 	$(SRCDIR)/channel/lc-matrix-channel.h \
 	$(SRCDIR)/channel/lc-local-channel.h \
 	$(SRCDIR)/channel/lc-cmacs-channel.h \
+	$(SRCDIR)/channel/lc-clawtilla-channel.h \
 	$(SRCDIR)/channel/lc-email-channel.h \
 	$(SRCDIR)/channel/lc-webhook-endpoint.h \
 	$(SRCDIR)/channel/lc-webhook-channel.h \
@@ -131,6 +132,7 @@ LIB_SOURCES = \
 	$(SRCDIR)/channel/lc-matrix-channel.c \
 	$(SRCDIR)/channel/lc-local-channel.c \
 	$(SRCDIR)/channel/lc-cmacs-channel.c \
+	$(SRCDIR)/channel/lc-clawtilla-channel.c \
 	$(SRCDIR)/channel/lc-email-channel.c \
 	$(SRCDIR)/channel/lc-webhook-endpoint.c \
 	$(SRCDIR)/channel/lc-webhook-channel.c \

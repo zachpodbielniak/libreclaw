@@ -485,6 +485,53 @@ channels:
     enabled: true
     # track_messages: true
 
+  # ── Clawtilla channel (Since 0.26.0) ──
+  #
+  # Joins this agent to a fleet run by a clawtilla daemon, which routes
+  # messages between agents, holds each one's mailbox, and serves them the
+  # tools they use to delegate work to each other.
+  #
+  # The channel dials OUT to the daemon's unix socket.  That direction is
+  # deliberate: an agent running inside a container, a VM or on another host
+  # has no reachable port, and giving every agent one would mean allocating
+  # and tracking a port per agent for no benefit.  Dialling out needs
+  # nothing but the socket path.
+  #
+  # The wire format is the existing bridge protocol, so this is a transport
+  # rather than a second protocol to keep in step.
+  #
+  # Fields:
+  #   socket    - path to the daemon's agent socket (required)
+  #   agent_id  - this agent's id, as clawtilla knows it (required)
+  #   token_file - file holding the shared secret (optional).  Referenced by
+  #               file rather than given inline so it does not sit in this
+  #               file, which gets copied about and pasted into bug reports.
+  #               The socket is already restricted by file permissions, so
+  #               the token is a second line rather than the only one: it
+  #               stops one agent on the same machine claiming another's
+  #               identity and reading its mail.
+  #   reconnect_backoff_seconds - base delay before retrying a dropped
+  #               connection, doubling up to a five-minute cap.  0 disables
+  #               reconnection.  This matters more than for most channels:
+  #               the daemon restarts whenever its config changes, and an
+  #               agent that gave up on the first drop would sit idle until
+  #               somebody noticed.
+  #
+  # A daemon that is not running yet is not a startup failure -- the agent
+  # and the daemon are separate services and either may start first, so the
+  # channel keeps trying rather than refusing to run.
+  #
+  # `channels.clawtilla.model` pins the model for clawtilla traffic, the
+  # same way channels.bridge.model does for bridge connections.
+  #
+  # clawtilla:
+  #   enabled: true
+  #   socket: "/run/user/1000/clawtilla/agents.sock"
+  #   agent_id: "chief-of-staff"
+  #   token_file: "~/.clawtilla/agents/chief-of-staff/token"
+  #   reconnect_backoff_seconds: 5
+  #   # model: "opus"
+
   # ── Bridge channel defaults (Since 0.21.0) ──
   #
   # Bridge connections register as dynamic channels with ids of the

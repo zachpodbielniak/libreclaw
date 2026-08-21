@@ -31,6 +31,7 @@ typedef enum {
     HATCH_CHAN_MATRIX,
     HATCH_CHAN_LOCAL,
     HATCH_CHAN_CMACS,
+    HATCH_CHAN_CLAWTILLA,
     HATCH_CHAN_EMAIL,
     HATCH_CHAN_WEBHOOK
 } HatchChanKind;
@@ -52,6 +53,11 @@ typedef struct {
     gchar         *username;
     gchar         *password;
 
+    /* Clawtilla */
+    gchar         *socket_path;
+    gchar         *agent_id;
+    gchar         *token_file;
+
     /* Webhook */
     guint          port;
     gchar         *path_prefix;
@@ -71,6 +77,9 @@ hatch_chan_free(HatchChan *c)
     g_free(c->username);
     g_free(c->password);
     g_free(c->path_prefix);
+    g_free(c->socket_path);
+    g_free(c->agent_id);
+    g_free(c->token_file);
     g_free(c);
 }
 
@@ -307,6 +316,34 @@ lc_hatch_add_cmacs_channel(LcHatchContext *self, GError **error)
     c = g_new0(HatchChan, 1);
     c->kind = HATCH_CHAN_CMACS;
     g_ptr_array_add(self->channels, c);
+    return TRUE;
+}
+
+gboolean
+lc_hatch_add_clawtilla_channel(LcHatchContext *self,
+                               const gchar    *socket_path,
+                               const gchar    *agent_id,
+                               const gchar    *token_file,
+                               GError        **error)
+{
+    HatchChan *c;
+
+    g_return_val_if_fail(LC_IS_HATCH_CONTEXT(self), FALSE);
+
+    if (socket_path == NULL || agent_id == NULL) {
+        g_set_error_literal(error, LC_ERROR, LC_ERROR_CONFIG_INVALID,
+                            "a clawtilla channel needs both a socket path "
+                            "and an agent id");
+        return FALSE;
+    }
+
+    c = g_new0(HatchChan, 1);
+    c->kind = HATCH_CHAN_CLAWTILLA;
+    c->socket_path = g_strdup(socket_path);
+    c->agent_id = g_strdup(agent_id);
+    c->token_file = g_strdup(token_file);
+    g_ptr_array_add(self->channels, c);
+
     return TRUE;
 }
 
@@ -560,6 +597,25 @@ append_local_channel(GString *s, const HatchChan *c)
 }
 
 static void
+append_clawtilla_channel(GString *s, const HatchChan *c)
+{
+    /* Clawtilla: this agent joins a fleet run by a clawtilla daemon.  It
+     * dials out to the daemon's socket, so nothing needs to be reachable
+     * from outside -- see libreclaw/src/channel/lc-clawtilla-channel.h. */
+    g_string_append(s, "  clawtilla:\n");
+    g_string_append(s, "    enabled: true\n");
+    g_string_append_printf(s, "    socket: \"%s\"\n",
+                           c->socket_path != NULL ? c->socket_path : "");
+    g_string_append_printf(s, "    agent_id: \"%s\"\n",
+                           c->agent_id != NULL ? c->agent_id : "");
+
+    if (c->token_file != NULL)
+        g_string_append_printf(s, "    token_file: \"%s\"\n", c->token_file);
+
+    g_string_append(s, "    reconnect_backoff_seconds: 5\n");
+}
+
+static void
 append_cmacs_channel(GString *s, const HatchChan *c)
 {
     (void)c;
@@ -715,6 +771,7 @@ lc_hatch_preview(LcHatchContext *self, GError **error)
         case HATCH_CHAN_MATRIX:  append_matrix_channel (s, c); break;
         case HATCH_CHAN_LOCAL:   append_local_channel  (s, c); break;
         case HATCH_CHAN_CMACS:   append_cmacs_channel  (s, c); break;
+        case HATCH_CHAN_CLAWTILLA: append_clawtilla_channel(s, c); break;
         case HATCH_CHAN_EMAIL:   append_email_channel  (s, c); break;
         case HATCH_CHAN_WEBHOOK: append_webhook_channel(s, c); break;
         }

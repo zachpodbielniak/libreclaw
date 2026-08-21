@@ -2963,6 +2963,82 @@ lc_app_run(LcApp *self)
         g_info("Cmacs channel registered (in-process)");
     }
 
+    /* Clawtilla channel.
+     *
+     * Connects this agent to a clawtilla daemon, which orchestrates a fleet
+     * of libreclaw agents.  It dials OUT: an agent inside a container, a VM
+     * or on another host has no reachable port, and giving every agent one
+     * would mean allocating and tracking a port per agent for no benefit.
+     *
+     * The token is read from a file rather than taken inline so it does not
+     * sit in config.yaml, which gets copied about and pasted into bug
+     * reports.  See lc-clawtilla-channel.h. */
+    if (lc_config_get_channel_enabled(self->config, "clawtilla")) {
+        const gchar *socket_path;
+        const gchar *agent_id;
+
+        socket_path = lc_config_get_channel_string(self->config, "clawtilla",
+                                                   "socket");
+        agent_id = lc_config_get_channel_string(self->config, "clawtilla",
+                                                "agent_id");
+
+        if (socket_path == NULL || agent_id == NULL) {
+            g_warning("Clawtilla channel needs both channels.clawtilla.socket "
+                      "and channels.clawtilla.agent_id; not registering it");
+        } else {
+            LcClawtillaChannel *clawtilla;
+            const gchar *token_file;
+            gint backoff;
+
+            clawtilla = lc_clawtilla_channel_new(socket_path, agent_id);
+
+            if (self->agent_context != NULL)
+                lc_clawtilla_channel_set_agent_name(
+                    clawtilla, lc_agent_context_get_name(self->agent_context));
+
+            token_file = lc_config_get_channel_string(self->config, "clawtilla",
+                                                      "token_file");
+            if (token_file != NULL) {
+                g_autofree gchar *expanded = NULL;
+                g_autofree gchar *token = NULL;
+                g_autoptr(GError) token_error = NULL;
+
+                /* Same "~" handling the config getters do, inline rather
+                 * than exported: one call site does not justify widening
+                 * lc-config's surface. */
+                if (token_file[0] == '~' && token_file[1] == '/')
+                    expanded = g_build_filename(g_get_home_dir(),
+                                                token_file + 2, NULL);
+                else
+                    expanded = g_strdup(token_file);
+
+                if (g_file_get_contents(expanded, &token, NULL, &token_error)) {
+                    g_strstrip(token);
+                    lc_clawtilla_channel_set_token(clawtilla, token);
+                } else {
+                    /* Not fatal: the daemon may not require a token, and
+                     * failing startup over a missing one would be worse than
+                     * being turned away at the handshake with a clear
+                     * message. */
+                    g_warning("Clawtilla token file %s: %s",
+                              expanded, token_error->message);
+                }
+            }
+
+            backoff = lc_config_get_channel_int(self->config, "clawtilla",
+                                                "reconnect_backoff_seconds", 5);
+            lc_clawtilla_channel_set_reconnect_backoff(clawtilla,
+                                                       (guint)MAX(backoff, 0));
+
+            lc_channel_manager_register(self->channel_manager,
+                                        LC_CHANNEL(clawtilla));
+            g_object_unref(clawtilla);
+
+            g_info("Clawtilla channel registered (agent '%s' via %s)",
+                   agent_id, socket_path);
+        }
+    }
+
     /* Email channel */
     if (lc_config_get_channel_enabled(self->config, "email")) {
         const gchar *imap_host;
