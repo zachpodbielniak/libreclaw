@@ -472,8 +472,16 @@ deps-static: $(AI_GLIB_STATIC) $(YAML_GLIB_STATIC) $(PODOMATION_STATIC) $(MCP_GL
 # built, so no recursive sub-make is in flight to race against it.
 all-impl: $(OUTDIR)/lc-version.h shared static binary $(PROJECT_NAME)-1.0.pc client bridge-mcp mcp-server gir
 
-# Generate lc-version.h from template
-$(OUTDIR)/lc-version.h: $(SRCDIR)/lc-version.h.in | $(OUTDIR)
+# Generate lc-version.h from template.
+#
+# config.mk is a prerequisite, not just the template: the version numbers
+# live there, so without it a version bump does not regenerate the header.
+# The build then links liblc-1.0.so.<new> while lc-version.h still reports
+# the old numbers -- and LC_CHECK_VERSION(<new>) returns FALSE against a
+# library that genuinely is that version.  That is a silent wrong answer,
+# and it survives any number of rebuilds until someone happens to touch the
+# template or run clean.
+$(OUTDIR)/lc-version.h: $(SRCDIR)/lc-version.h.in config.mk | $(OUTDIR)
 	@echo "Generating lc-version.h..."
 	@sed -e 's/@VERSION_MAJOR@/$(VERSION_MAJOR)/g' \
 	     -e 's/@VERSION_MINOR@/$(VERSION_MINOR)/g' \
@@ -568,6 +576,7 @@ test: $(TEST_BINARIES)
 	@echo "Running build-system tests..."
 	@bash $(TESTDIR)/test-gir-autodetect.sh || exit 1
 	@bash $(TESTDIR)/test-submodule-check.sh || exit 1
+	@bash $(TESTDIR)/test-version-header.sh || exit 1
 	@echo "All tests passed!"
 
 .PHONY: test-verbose
@@ -580,6 +589,7 @@ test-verbose: $(TEST_BINARIES)
 	@echo "Running build-system tests..."
 	@bash $(TESTDIR)/test-gir-autodetect.sh || exit 1
 	@bash $(TESTDIR)/test-submodule-check.sh || exit 1
+	@bash $(TESTDIR)/test-version-header.sh || exit 1
 	@echo "All tests passed!"
 
 # Installation
