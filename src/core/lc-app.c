@@ -1873,15 +1873,34 @@ build_pg_connstr_from_credentials(const gchar *path, GError **error)
 static void
 app_apply_prompt_suffix(LcApp *self)
 {
-    const gchar *suffix = NULL;
+    g_autofree gchar *combined = NULL;
+    const gchar *configured = NULL;
+    const gchar *directive = NULL;
 
     if (self->session_manager == NULL)
         return;
 
     if (self->subagent != NULL && lc_subagent_is_enabled(self->subagent))
-        suffix = lc_subagent_get_routing_directive();
+        directive = lc_subagent_get_routing_directive();
 
-    lc_session_manager_set_prompt_suffix(self->session_manager, suffix);
+    if (self->config != NULL)
+        configured = lc_config_get_agent_prompt_suffix(self->config);
+
+    /*
+     * The two are joined rather than one replacing the other.  A host
+     * that renders these configs has standing rules of its own -- which
+     * container to run commands in, say -- and losing the subagent
+     * routing directive to gain them, or the reverse, would be a silent
+     * trade nobody asked for.
+     */
+    if (configured != NULL && *configured != '\0' && directive != NULL)
+        combined = g_strconcat(directive, "\n\n", configured, NULL);
+    else if (configured != NULL && *configured != '\0')
+        combined = g_strdup(configured);
+    else if (directive != NULL)
+        combined = g_strdup(directive);
+
+    lc_session_manager_set_prompt_suffix(self->session_manager, combined);
 }
 
 /* ------------------------------------------------------------------ */

@@ -123,6 +123,13 @@ agent:
     - TOOLS.md
     - USER.md
   # skills_dir: "skills/"              # directory of .md skill files (relative to workspace)
+  #
+  # Text appended to the body of every turn, after the sender header.
+  # For rules that must hold on turn 200 as much as turn 1: a resumed
+  # CLI session never re-receives the system prompt, and a long
+  # conversation drifts away from anything said only once at the start.
+  # Joined with the subagent routing directive when that is enabled.
+  # prompt_suffix: "Run shell commands in the project container, not on the host."
 
 # ──────────────────────────────────────────────────────────
 # Skills

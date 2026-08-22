@@ -528,6 +528,43 @@ lc_config_get_agent_name(LcConfig *self)
 }
 
 /**
+ * lc_config_get_agent_prompt_suffix:
+ * @self: an #LcConfig
+ *
+ * Drills into the "agent" mapping to retrieve "prompt_suffix".
+ *
+ * Text appended to the body of every turn, after the sender header and
+ * any pre_prompt hook output.  For rules that must hold on turn 200 as
+ * much as turn 1: a resumed CLI session never re-receives the system
+ * prompt, and a long conversation drifts away from anything said only
+ * once at the start.
+ *
+ * The mechanism already existed for the subagent routing directive but
+ * was reachable only from inside libreclaw, so a host that renders these
+ * configs -- clawtilla does -- had no way to add a standing rule of its
+ * own.
+ *
+ * Returns: (transfer none) (nullable): the suffix
+ *
+ * Since: 0.26.0
+ */
+const gchar *
+lc_config_get_agent_prompt_suffix(LcConfig *self)
+{
+    YamlMapping *agent;
+
+    g_return_val_if_fail(LC_IS_CONFIG(self), NULL);
+    if (self->root == NULL)
+        return NULL;
+
+    agent = yaml_mapping_get_mapping_member(self->root, "agent");
+    if (agent == NULL)
+        return NULL;
+
+    return yaml_mapping_get_string_member(agent, "prompt_suffix");
+}
+
+/**
  * lc_config_get_agent_workspace:
  * @self: an #LcConfig
  *

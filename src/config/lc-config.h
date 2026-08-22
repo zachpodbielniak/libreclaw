@@ -93,6 +93,19 @@ const gchar *
 lc_config_get_agent_name(LcConfig *self);
 
 /**
+ * lc_config_get_agent_prompt_suffix:
+ * @self: an #LcConfig
+ *
+ * Reads agent.prompt_suffix -- text appended to every turn.
+ *
+ * Returns: (transfer none) (nullable): the suffix, or %NULL
+ *
+ * Since: 0.26.0
+ */
+const gchar *
+lc_config_get_agent_prompt_suffix(LcConfig *self);
+
+/**
  * lc_config_get_agent_workspace:
  * @self: an #LcConfig
  *
