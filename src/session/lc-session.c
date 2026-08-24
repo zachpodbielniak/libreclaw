@@ -125,6 +125,7 @@ struct _LcSession
     gchar               *last_ai_model;      /* model used for last call (owned) */
     gint                 last_input_tokens;  /* input tokens from last call */
     gint                 last_output_tokens; /* output tokens from last call */
+    gint64               last_cost_micros;   /* provider's own figure, or -1 */
     gint                 last_stop_reason;   /* AiStopReason cast to gint */
 };
 
@@ -361,6 +362,8 @@ lc_session_init(LcSession *self)
     self->watchdog_timeout_s    = 1200;   /* 20 min */
     self->watchdog_source       = NULL;
     self->turn_cancellable      = NULL;
+    /* -1 rather than 0: nothing has been priced yet, which is not free. */
+    self->last_cost_micros      = -1;
 }
 
 /* ========================================================================= */
@@ -1508,6 +1511,16 @@ process_message_thread_func(
             self->last_input_tokens  = 0;
             self->last_output_tokens = 0;
         }
+
+        /*
+         * Kept apart from the token counts because it is not derived
+         * from them.  A CLI backend bills cache reads, which never
+         * appear in input_tokens, so pricing those two numbers gives a
+         * figure several times under the real one on any turn with a
+         * warm context.  Where the provider states its own total, that
+         * is what gets recorded.
+         */
+        self->last_cost_micros = ai_response_get_cost_micros(response);
     }
 
     /*
@@ -2205,6 +2218,14 @@ lc_session_get_last_output_tokens(LcSession *self)
 {
     g_return_val_if_fail(LC_IS_SESSION(self), 0);
     return self->last_output_tokens;
+}
+
+gint64
+lc_session_get_last_cost_micros(LcSession *self)
+{
+    g_return_val_if_fail(LC_IS_SESSION(self), -1);
+
+    return self->last_cost_micros;
 }
 
 gint

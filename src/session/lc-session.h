@@ -550,6 +550,24 @@ gint lc_session_get_last_input_tokens(LcSession *self);
 gint lc_session_get_last_output_tokens(LcSession *self);
 
 /**
+ * lc_session_get_last_cost_micros:
+ * @self: an #LcSession
+ *
+ * The cost of the last AI call in millionths of a US dollar, as the
+ * provider itself reported it, or -1 when it reported none.
+ *
+ * Not derivable from the token counts above.  A CLI backend bills for
+ * cache reads that never appear in @input_tokens, so a cost recomputed
+ * from a price table is a floor rather than a figure -- and the gap
+ * widens with the size of the context.
+ *
+ * Since: 0.26.0
+ *
+ * Returns: the cost in micro-dollars, or -1 if unknown
+ */
+gint64 lc_session_get_last_cost_micros(LcSession *self);
+
+/**
  * lc_session_get_last_stop_reason:
  * @self: an #LcSession
  *

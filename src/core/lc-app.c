@@ -8503,7 +8503,8 @@ lc_app_record_usage(
     const gchar *room_id,
     const gchar *model,
     gint64       input_tokens,
-    gint64       output_tokens
+    gint64       output_tokens,
+    gint64       reported_cost_micros
 ){
     gint64 cost_micros = 0;
     gint64 now;
@@ -8513,7 +8514,20 @@ lc_app_record_usage(
 
     now = g_get_real_time() / G_USEC_PER_SEC;
 
-    if (self->price_table != NULL) {
+    /*
+     * The provider's own total wins over the price table.
+     *
+     * A CLI backend bills for cache reads and cache writes, and neither
+     * appears in the token counts it reports -- so pricing those two
+     * numbers gives a figure well under the real one on any turn with a
+     * warm context, which for an agent with a persistent session is
+     * every turn after the first.  The price table stays for the
+     * providers that report no cost at all; it is an estimate, and it
+     * is now only used where there is nothing better.
+     */
+    if (reported_cost_micros >= 0) {
+        cost_micros = reported_cost_micros;
+    } else if (self->price_table != NULL) {
         cost_micros = lc_model_price_table_cost_micros(
             self->price_table, model, input_tokens, output_tokens);
     }
@@ -8564,7 +8578,8 @@ lc_app_record_turn_usage(
         room_id,
         lc_session_get_last_ai_model(session),
         (gint64)lc_session_get_last_input_tokens(session),
-        (gint64)lc_session_get_last_output_tokens(session));
+        (gint64)lc_session_get_last_output_tokens(session),
+        lc_session_get_last_cost_micros(session));
 }
 
 /* ------------------------------------------------------------------ */
@@ -8771,7 +8786,11 @@ on_subagent_job_completed(
                                 lc_subagent_job_get_origin_room(job),
                                 usage_model,
                                 in_tokens,
-                                out_tokens);
+                                out_tokens,
+                                /* The sidecar carries tokens and no
+                                 * cost, so this one is still estimated
+                                 * from the price table. */
+                                -1);
         }
     }
 
