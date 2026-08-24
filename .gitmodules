@@ -9,7 +9,7 @@
 	url = git@gitlab.com:copyleft-games/mcp-glib.git
 [submodule "deps/podomation"]
 	path = deps/podomation
-	url = git@gitlab.com:zachpodbielniak/podomation.git
+	url = git@git-ssh.podbielniak.com:zachpodbielniak/podomation.git
 [submodule "deps/htmx-glib"]
 	path = deps/htmx-glib
-	url = git@gitlab.com:zachpodbielniak/htmx-glib.git
+	url = git@git-ssh.podbielniak.com:zachpodbielniak/htmx-glib.git
