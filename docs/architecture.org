@@ -140,7 +140,9 @@ Shutdown sequence (=lc_app_quit=):
 4. Disconnect all channels
 5. Persist sessions to disk
 
-*LcRouter* -- Resolves an =LcInboundMessage= into a session key string. The key format is ="channel:room:sender"= for channel messages, ="channel:room:sender:thread"= when a thread is present, and ="cron::job_name"= for cron-originated prompts. When room is NULL (direct messages), the string ="dm"= is used.
+*LcRouter* -- Resolves an =LcInboundMessage= into a session key string. The key format is ="channel:room:sender"= for channel messages and ="cron::job_name"= for cron-originated prompts. When room is NULL (direct messages), the string ="dm"= is used, giving ="channel:dm:sender"=.
+
+The thread is *not* part of the key, in either routing mode. It anchors a Matrix reply (=m.in_reply_to=) back to the event that triggered it, and nothing more: every message from one sender in one room shares a session whichever event started it. This page said a thread was appended for a long time, and so did the function's own doc block, one line above a note saying the opposite. Anything that needs a session of its own has to differ in the channel, the room or the sender -- a distinct thread will not do it.
 
 *LcMessage* -- Two boxed types for normalized messages:
 
@@ -185,6 +187,8 @@ Signals:
 GObject properties: ="state"= (LcSessionState), ="session-key"= (string).
 
 *LcSessionKey* -- Boxed type that parses session key strings into components: channel, room, sender, thread. Implements =GHashFunc= and =GEqualFunc= for use as hash table keys.
+
+Nothing in =src/= constructs one. The routing and session paths pass session keys as plain strings, so the only callers of =lc_session_key_new()= are =lc_session_key_copy()= and =tests/test-session-key.c=. It is listed here because it exists and is public, not because it is on any live path -- and its thread component is a further reason people have read a thread as dividing a session, which it has never done. Treat a change to it as a change to nothing until something calls it.
 
 *LcSessionManager* -- Hash table (=gchar* -> LcSession*=) with:
 

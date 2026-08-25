@@ -75,13 +75,26 @@ lc_router_new(LcRoutingMode mode)
  * LC_ROUTING_MODE_SENDER_ROOM (default):
  *   - With room:    "channel:room:sender"
  *   - Without room: "channel:dm:sender"
- *   - With thread:  append ":thread" to either of the above
  *
  * LC_ROUTING_MODE_ROOM:
  *   - With room:    "channel:room"
- *   - With thread:  "channel:room:thread"
  *   - Without room: falls back to "channel:dm:sender" (DMs are
  *     inherently per-sender)
+ *
+ * The thread never appears, in either mode. This block used to say it
+ * was appended, directly above the NOTE below saying it is excluded on
+ * purpose -- so the two halves of one comment disagreed, and the half
+ * that reads like a specification is the one people believed. It cost a
+ * downstream project a documented feature: clawtilla told its users a
+ * scheduled routine ran in a session of its own, because a thread id
+ * was the only thing distinguishing it, and every run had in fact been
+ * sharing one session with whoever was talking to that agent.
+ *
+ * Anything wanting a session to itself has to differ in the channel,
+ * the room or the sender. /router/resolve-with-thread and
+ * /router/room-mode-with-thread pin that in both modes, and were
+ * asserting the truth throughout -- a doc can contradict a passing test
+ * indefinitely, because nothing compares them.
  *
  * Returns: (transfer full): a newly allocated session key string;
  *   free with g_free()
