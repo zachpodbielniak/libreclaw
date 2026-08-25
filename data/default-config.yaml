@@ -616,6 +616,13 @@ channels:
   # webhook:
   #   enabled: false
   #   listen_port: 9100
+  #   # Where to listen. Unset means every interface, which is the
+  #   # default and what this has always done -- set it to 127.0.0.1 to
+  #   # put the listener behind a reverse proxy, or to a private
+  #   # interface's address. An endpoint in shell_command mode runs a
+  #   # command, and bearer tokens are otherwise the only thing between
+  #   # that and the open internet.
+  #   # bind_address: "127.0.0.1"
   #   credentials_file: "~/.libreclaw/webhook-credentials.yaml"
   #
   #   endpoints:

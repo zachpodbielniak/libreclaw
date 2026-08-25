@@ -40,6 +40,30 @@ LcWebhookChannel *
 lc_webhook_channel_new(guint port);
 
 /**
+ * lc_webhook_channel_set_bind_address:
+ * @self: a #LcWebhookChannel
+ * @address: (nullable): an IP address to listen on, or %NULL for every
+ *   interface
+ *
+ * Says where the listener binds.
+ *
+ * The default is every interface, which is what this has always done --
+ * but bearer tokens were the only thing between the open internet and an
+ * endpoint that can run a shell command, and a deployment behind a
+ * reverse proxy or on a private interface had no way to say so.
+ *
+ * An address that is not an IP address is an error at connect time
+ * rather than a fall back to every interface: a listener that ignored
+ * where it was told to bind and started anyway is running somewhere
+ * nobody knows about.
+ */
+void
+lc_webhook_channel_set_bind_address(
+    LcWebhookChannel *self,
+    const gchar      *address
+);
+
+/**
  * lc_webhook_channel_set_credentials_file:
  * @self: an #LcWebhookChannel
  * @path: path to a YAML file containing bearer tokens

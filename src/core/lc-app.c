@@ -3216,6 +3216,16 @@ lc_app_run(LcApp *self)
                                                  "listen_port", 9100);
         webhook = lc_webhook_channel_new(port);
 
+        /*
+         * Where it binds.  Unset means every interface, which is the
+         * behaviour this has always had -- the key exists so a
+         * deployment can put it behind a reverse proxy or on a private
+         * interface instead.
+         */
+        lc_webhook_channel_set_bind_address(
+            webhook, lc_config_get_channel_string(self->config, "webhook",
+                                                   "bind_address"));
+
         creds_file = lc_config_get_channel_string(self->config, "webhook",
                                                    "credentials_file");
         if (creds_file != NULL)

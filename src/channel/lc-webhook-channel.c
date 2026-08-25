@@ -48,6 +48,7 @@ struct _LcWebhookChannel
 
     SoupServer   *server;
     guint         port;
+    gchar        *bind_address;   /* NULL means every interface */
     gchar        *default_credentials_file;
     GPtrArray    *endpoints;     /* (element-type LcWebhookEndpoint) */
     GPtrArray    *tokens;        /* (element-type TokenEntry) */
@@ -440,12 +441,37 @@ lc_webhook_channel_connect_async(
     soup_server_add_handler(self->server, "/",
                             on_http_request, self, NULL);
 
-    /* Listen on all interfaces */
+    /*
+     * Where to listen.
+     *
+     * Every interface unless told otherwise, which is what this has
+     * always done -- but it is now something a deployment can say,
+     * because bearer tokens were the only thing between the open
+     * internet and an endpoint that runs a shell command.  A named
+     * address that does not parse is an error rather than a silent
+     * widening: a listener that ignored where it was told to bind and
+     * started anyway is running somewhere nobody knows about.
+     */
     {
         g_autoptr(GSocketAddress) addr = NULL;
         g_autoptr(GInetAddress) inet_addr = NULL;
 
-        inet_addr = g_inet_address_new_any(G_SOCKET_FAMILY_IPV4);
+        if (self->bind_address != NULL) {
+            inet_addr = g_inet_address_new_from_string(self->bind_address);
+
+            if (inet_addr == NULL) {
+                g_set_error(&error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT,
+                            "bind_address '%s' is not an IP address",
+                            self->bind_address);
+                g_warning("Webhook: %s", error->message);
+                g_clear_object(&self->server);
+                g_task_return_error(task, error);
+                return;
+            }
+        } else {
+            inet_addr = g_inet_address_new_any(G_SOCKET_FAMILY_IPV4);
+        }
+
         addr = g_inet_socket_address_new(inet_addr, (guint16)self->port);
 
         if (!soup_server_listen(self->server, addr, 0, &error)) {
@@ -460,7 +486,13 @@ lc_webhook_channel_connect_async(
     self->connected = TRUE;
     g_signal_emit_by_name(LC_CHANNEL(self), "connection-changed", TRUE);
 
-    g_message("Webhook channel listening on port %u with %u endpoint(s)",
+    /*
+     * The address as well as the port.  "listening on port 9100" does
+     * not say whether that is the loopback or every interface, which is
+     * the one thing somebody reading this line wants to know.
+     */
+    g_message("Webhook channel listening on %s:%u with %u endpoint(s)",
+              self->bind_address != NULL ? self->bind_address : "0.0.0.0",
               self->port, self->endpoints->len);
 
     g_task_return_boolean(task, TRUE);
@@ -590,6 +622,7 @@ lc_webhook_channel_finalize(GObject *object)
     LcWebhookChannel *self = LC_WEBHOOK_CHANNEL(object);
 
     g_free(self->default_credentials_file);
+    g_free(self->bind_address);
     g_clear_pointer(&self->endpoints, g_ptr_array_unref);
     g_clear_pointer(&self->tokens, g_ptr_array_unref);
 
@@ -631,8 +664,9 @@ lc_webhook_channel_class_init(LcWebhookChannelClass *klass)
 static void
 lc_webhook_channel_init(LcWebhookChannel *self)
 {
-    self->port      = 9100;
-    self->server    = NULL;
+    self->port         = 9100;
+    self->bind_address = NULL;
+    self->server       = NULL;
     self->connected = FALSE;
     self->default_credentials_file = NULL;
     self->endpoints = g_ptr_array_new_with_free_func(
@@ -654,6 +688,17 @@ lc_webhook_channel_new(guint port)
     self->port = port;
 
     return self;
+}
+
+void
+lc_webhook_channel_set_bind_address(
+    LcWebhookChannel *self,
+    const gchar      *address
+){
+    g_return_if_fail(LC_IS_WEBHOOK_CHANNEL(self));
+
+    g_free(self->bind_address);
+    self->bind_address = g_strdup(address);
 }
 
 void
