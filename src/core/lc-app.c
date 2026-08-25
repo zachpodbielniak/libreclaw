@@ -1263,8 +1263,9 @@ on_progress_tick(gpointer user_data)
  * Resolves progress ("still working") settings using a three-layer
  * hierarchy and, if enabled, starts a repeating timer:
  *
- *   1. **Channel-type default** -- email channels default to disabled,
- *      all other channels default to enabled with a 300 s interval.
+ *   1. **Channel-type default** -- email and clawtilla channels default
+ *      to disabled, all other channels default to enabled with a 300 s
+ *      interval.
  *   2. **Channel-level config** -- `progress_enabled` / `progress_interval`
  *      keys in the channel YAML section override the type default.
  *   3. **Per-room config** -- room entries in `channels.matrix.rooms[]`
@@ -1281,10 +1282,26 @@ start_progress_timer(
 
     /*
      * Layer 1: channel-type defaults.
+     *
      * Email channels are disabled by default (progress spam into a
-     * mailbox would be annoying).  Everything else is enabled.
+     * mailbox would be annoying), and so is the clawtilla channel, for
+     * the same reason carried further: it does not reach a person at
+     * all, it reaches another agent.
+     *
+     * A progress ping to an agent is not a status line, it is a *turn*.
+     * Delivery is what starts one, so the recipient has to read it,
+     * decide it needs no answer, and stop -- and pay for doing so. A
+     * person glances at "Still working..." and ignores it; an agent
+     * cannot ignore anything. Repeated every interval for as long as
+     * the task runs, on a fleet where several agents may be waiting on
+     * each other, this is the loop the docs already warn about under
+     * "Knowing when to stop", except that nobody chose to send it.
+     *
+     * Layers 2 and 3 are untouched, so `channels.clawtilla.progress_enabled:
+     * true` still turns it back on for anyone who wants it.
      */
-    if (g_strcmp0(data->channel_id, "email") == 0) {
+    if (g_strcmp0(data->channel_id, "email") == 0 ||
+        g_strcmp0(data->channel_id, "clawtilla") == 0) {
         enabled  = FALSE;
         interval = 300;
     } else {
