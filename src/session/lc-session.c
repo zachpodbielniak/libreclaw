@@ -677,6 +677,20 @@ is_retryable_error(const GError *error)
     if (error->domain != AI_ERROR)
         return FALSE;
 
+    /*
+     * A session limit is deliberately not here, and it is worth saying
+     * why rather than leaving it to the default.
+     *
+     * The fallback chain moves to a different *model*, and a session
+     * limit belongs to the *account* -- so every model in the chain is
+     * behind the same wall, and trying them spends the chain to reach
+     * the identical refusal several times over.  It also cannot clear
+     * before the reset the message itself names, which is typically
+     * hours away, so there is nothing transient about it.
+     *
+     * Left as a plain refusal, the caller sees AI_ERROR_SESSION_LIMIT
+     * and can wait for the stated time instead of guessing.
+     */
     switch (error->code) {
     case AI_ERROR_RATE_LIMITED:
     case AI_ERROR_SERVER_ERROR:
@@ -684,6 +698,8 @@ is_retryable_error(const GError *error)
     case AI_ERROR_NETWORK_ERROR:
     case AI_ERROR_TIMEOUT:
         return TRUE;
+    case AI_ERROR_SESSION_LIMIT:
+        return FALSE;
     default:
         return FALSE;
     }
@@ -1232,8 +1248,40 @@ process_message_thread_func(
     }
 
     if (error != NULL) {
-        g_warning("Session '%s': AI call failed: %s",
-                  self->session_key, error->message);
+        /*
+         * A session limit is reported as the pause it is, not as a
+         * failure.
+         *
+         * The distinction is the whole point of classifying it: an
+         * operator reading "AI call failed" thirty-three times goes
+         * looking for something broken, and there is nothing broken --
+         * the account is out of session allowance until a stated time,
+         * and every agent on that account is behind the same wall at
+         * the same moment.  The message already carries the reset, from
+         * ai_session_limit_format(), so it is passed through rather
+         * than re-worded here.
+         */
+        if (error->domain == AI_ERROR &&
+            error->code == AI_ERROR_SESSION_LIMIT) {
+            /*
+             * Logged whole, because the message already carries both
+             * audiences: the sentence a person reads and the notice a
+             * supervisor matches, composed together by ai-glib.
+             *
+             * Deliberately not re-derived here.  Recovering the reset
+             * from the prose would mean parsing a localised date with
+             * no year in it, and the first attempt at exactly that
+             * silently produced 0 -- "paused, until never" -- because
+             * the sentence says "resets at 18:50" and the parser reads
+             * the word after "resets" as a clock.
+             */
+            g_message("Session '%s': paused -- %s",
+                      self->session_key, error->message);
+        } else {
+            g_warning("Session '%s': AI call failed: %s",
+                      self->session_key, error->message);
+        }
+
         self->state = LC_SESSION_STATE_ERROR;
         g_task_return_error(task, error);
         return;

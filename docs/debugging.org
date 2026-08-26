@@ -231,6 +231,56 @@ A body with no =room= member means the request never picked up the room --- the 
 
 Regression coverage for both halves lives in =tests/test-http-tts-room.c=, which asserts on the bytes posted to a loopback server rather than on the options table assembled to produce them --- the options table was already right when this last broke; the JSON body was not.
 
+** An Agent That Stops Answering, With Nothing Wrong (Since 0.26.0)
+
+The account's session usage allowance is spent. The CLI does not fail in
+the ordinary sense --- it never contacts the API at all, writes one
+assistant message of its own and exits non-zero --- so before this was
+classified it looked exactly like any other failure and was retried
+immediately, over and over, against a wall that would not clear for
+hours.
+
+*** What you will see
+
+#+begin_example
+Session 'matrix:!room:server': paused -- the account's session usage
+limit is reached; it resets at 18:50 on Wednesday 26 August
+ai-glib-session-limit: reset=1787784600
+#+end_example
+
+Logged at message level rather than warning, deliberately: nothing is
+broken. Before, the same condition produced a burst of
+=Session '...': AI call failed:= warnings, which sends whoever reads
+them looking for a fault that does not exist.
+
+*** Why the fallback chain does not help
+
+~is_retryable_error()~ excludes ~AI_ERROR_SESSION_LIMIT~ on purpose. The
+chain moves to a different *model*, and the limit belongs to the
+*account* --- so every model in it is behind the same wall, and trying
+them spends the chain to reach the identical refusal several times over.
+It also cannot clear before the stated reset, so there is nothing
+transient about it.
+
+*** The second line
+
+That is the machine-readable notice, for whatever supervises this
+process. It carries the reset as a Unix timestamp because the human
+sentence is a localised date with no year in it, which is not something
+a watcher should be asked to parse. ai-glib owns both halves of that
+format; see its Claude Code provider documentation.
+
+A supervisor such as clawtilla reads it and holds the agent's queued
+work until the reset instead of spending it against the wall.
+
+*** If the reset is missing
+
+=reset=0= means the limit was real but the message did not say when it
+clears. That is different from "no limit" and must not be read as one.
+Downstream the agent is allowed to try again --- one wasted turn tells
+you whether the wall is still there, and the notice that comes back
+carries a time.
+
 ** Following Logs with journald
 If running under systemd, stream logs in real time:
 
