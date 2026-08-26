@@ -123,6 +123,7 @@ typedef struct {
  * @typing_timer_id: repeating timer that refreshes the typing indicator
  * @progress_timer_id: repeating timer for "still working" messages
  * @progress_start: monotonic time (usec) when processing began
+ * @progress_since: wall-clock time (seconds) when processing began
  * @progress_preview: truncated prompt text for status messages (owned)
  * @progress_thread_id: thread to reply in, if any (owned, nullable)
  *
@@ -141,6 +142,7 @@ typedef struct {
     gchar            *voice_override;
     guint             progress_timer_id;
     gint64            progress_start;
+    gint64            progress_since;
     gchar            *progress_preview;
     gchar            *progress_thread_id;
     LcOtelSpan       *otel_span; /* root message processing span (nullable) */
@@ -165,6 +167,7 @@ message_handler_data_new(
     data->voice_override     = NULL;
     data->progress_timer_id  = 0;
     data->progress_start     = 0;
+    data->progress_since     = 0;
     data->progress_preview   = NULL;
     data->progress_thread_id = NULL;
 
@@ -1208,7 +1211,6 @@ on_progress_tick(gpointer user_data)
     MessageHandlerData *data = (MessageHandlerData *)user_data;
     g_autoptr(LcApp)    app  = NULL;
     LcChannel          *channel;
-    gint64              elapsed_sec;
     g_autofree gchar   *body = NULL;
     LcOutboundMessage  *msg;
 
@@ -1225,19 +1227,39 @@ on_progress_tick(gpointer user_data)
         return G_SOURCE_REMOVE;
     }
 
-    elapsed_sec = (g_get_monotonic_time() - data->progress_start)
-                  / G_USEC_PER_SEC;
+    /*
+     * Since *when*, not how long for.
+     *
+     * progress_start is per-message, so with several messages in flight
+     * each timer reported its own message's age -- and interleaved on
+     * one channel those read as a single counter jumping backwards:
+     * 20m, 15m, 14m, 10m, 5m. Every number was correct about its own
+     * message and the sequence was nonsense, which cost a real
+     * diagnostic detour: the falling figure was taken as evidence that
+     * a message had been redelivered and work repeated, which it had
+     * not been.
+     *
+     * A start time cannot run backwards. Two messages in flight produce
+     * two obviously different lines rather than one apparently broken
+     * clock, and the reader can still see how long it has been.
+     */
+    {
+        g_autoptr(GDateTime) since =
+            g_date_time_new_from_unix_local(data->progress_since);
+        g_autofree gchar *at = (since != NULL)
+            ? g_date_time_format(since, "%H:%M")
+            : g_strdup("an earlier time");
 
-    if (data->progress_preview != NULL && data->progress_preview[0] != '\0') {
-        body = g_strdup_printf(
-            "\xe2\x8f\xb3 Still working... (%ldm elapsed)\n"
-            "Task: \"%s\"",
-            (long)(elapsed_sec / 60),
-            data->progress_preview);
-    } else {
-        body = g_strdup_printf(
-            "\xe2\x8f\xb3 Still working... (%ldm elapsed)",
-            (long)(elapsed_sec / 60));
+        if (data->progress_preview != NULL &&
+            data->progress_preview[0] != '\0') {
+            body = g_strdup_printf(
+                "\xe2\x8f\xb3 Still working, since %s\n"
+                "Task: \"%s\"",
+                at, data->progress_preview);
+        } else {
+            body = g_strdup_printf(
+                "\xe2\x8f\xb3 Still working, since %s", at);
+        }
     }
 
     msg = lc_outbound_message_new(
@@ -1372,6 +1394,7 @@ start_progress_timer(
         lc_inbound_message_get_thread_id(data->inbound));
 
     data->progress_start = g_get_monotonic_time();
+    data->progress_since = g_get_real_time() / G_USEC_PER_SEC;
 
     data->progress_timer_id = g_timeout_add_seconds(
         interval, on_progress_tick, data);

@@ -231,6 +231,45 @@ A body with no =room= member means the request never picked up the room --- the 
 
 Regression coverage for both halves lives in =tests/test-http-tts-room.c=, which asserts on the bytes posted to a loopback server rather than on the options table assembled to produce them --- the options table was already right when this last broke; the JSON body was not.
 
+** A Progress Figure That Runs Backwards (Since 0.26.0)
+
+Consecutive "still working" pings used to read =(20m elapsed)=,
+=(15m elapsed)=, =(14m elapsed)=, =(10m elapsed)=. Nothing was wrong
+with the clock: ~progress_start~ is per-message, so with several
+messages in flight each timer reported *its own* message's age, and
+interleaved on one channel those read as a single counter jumping
+around.
+
+Every number was correct about its own message and the sequence was
+nonsense. It cost a real diagnostic detour --- the falling figure was
+taken as evidence that a message had been redelivered and work
+repeated, which had not happened.
+
+They now say *since when* rather than *how long for*:
+
+#+begin_example
+⏳ Still working, since 14:02
+#+end_example
+
+A start time cannot run backwards. Two messages in flight produce two
+obviously different lines rather than one apparently broken clock, and
+a reader can still see how long it has been.
+
+*** The loop that produced several at once
+
+A progress ping to an *agent* is not a status line, it is a turn ---
+delivery is what starts one, so the recipient has to read it, decide it
+needs no answer, and pay for doing so. Its reply then costs the sender a
+turn, and each in-flight message carries its own timer, so the backlog
+grows itself.
+
+~start_progress_timer()~ therefore defaults ~progress_enabled~ to false
+for the ~clawtilla~ channel as well as ~email~ --- not because a mailbox
+is annoying, but because the far end is not a person. Channel-level and
+room-level config still override it, so
+~channels.clawtilla.progress_enabled: true~ turns it back on for anyone
+who wants it.
+
 ** An Agent That Stops Answering, With Nothing Wrong (Since 0.26.0)
 
 The account's session usage allowance is spent. The CLI does not fail in
