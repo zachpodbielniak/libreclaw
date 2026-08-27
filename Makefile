@@ -559,13 +559,36 @@ $(PODOMATION_VERSION_H): $(PODOMATION_DIR)/src/pod-version.h.in
 $(LIB_OBJECTS): | $(PODOMATION_VERSION_H)
 
 # pkg-config file
-$(PROJECT_NAME)-1.0.pc: $(PROJECT_NAME)-1.0.pc.in
+#
+# config.mk is a prerequisite, not just the template -- the same rule the
+# generated version header already follows, and for the same reason:
+# PREFIX, LIBDIR, INCLUDEDIR, VERSION and BUNDLED_DEPS all live there, so
+# editing one has to reach the file that reports them.
+#
+# That is not the whole of it, because PREFIX is `?=` and usually arrives
+# on the *command line*, which changes no file at all.  A .pc generated
+# once at the default prefix therefore stays newer than both
+# prerequisites for ever, and `make install PREFIX=/somewhere` installs a
+# file naming /usr/local -- so `pkg-config --cflags` points a consumer at
+# a directory nothing was written to and the compile fails on a missing
+# header with nothing to say the prefix was the reason.  Reproduced
+# exactly that way against a staged install, which is why `install`
+# regenerates it below rather than trusting the timestamp.
+$(PROJECT_NAME)-1.0.pc: $(PROJECT_NAME)-1.0.pc.in config.mk
 	@echo "Generating pkg-config file..."
 	@sed -e 's|@PREFIX@|$(PREFIX)|g' \
 	     -e 's|@LIBDIR@|$(LIBDIR)|g' \
 	     -e 's|@INCLUDEDIR@|$(INCLUDEDIR)|g' \
 	     -e 's|@VERSION@|$(VERSION)|g' \
+	     -e 's|@BUNDLED_CFLAGS@|$(BUNDLED_PC_CFLAGS)|g' \
 	     $< > $@
+
+# Force a regeneration.  The prefix a .pc names is only settled by the
+# command line that installs it, and no prerequisite can see that.
+.PHONY: pkgconfig
+pkgconfig:
+	@rm -f $(PROJECT_NAME)-1.0.pc
+	@$(MAKE) --no-print-directory $(PROJECT_NAME)-1.0.pc
 
 # Tests
 .PHONY: test
@@ -579,6 +602,7 @@ test: $(TEST_BINARIES)
 	@bash $(TESTDIR)/test-gir-autodetect.sh || exit 1
 	@bash $(TESTDIR)/test-submodule-check.sh || exit 1
 	@bash $(TESTDIR)/test-version-header.sh || exit 1
+	@bash $(TESTDIR)/test-pkgconfig.sh || exit 1
 	@echo "All tests passed!"
 
 .PHONY: test-verbose
@@ -592,12 +616,18 @@ test-verbose: $(TEST_BINARIES)
 	@bash $(TESTDIR)/test-gir-autodetect.sh || exit 1
 	@bash $(TESTDIR)/test-submodule-check.sh || exit 1
 	@bash $(TESTDIR)/test-version-header.sh || exit 1
+	@bash $(TESTDIR)/test-pkgconfig.sh || exit 1
 	@echo "All tests passed!"
 
 # Installation
 .PHONY: install
 install: all install-gir install-visualizer
 	@echo "Installing to $(PREFIX)..."
+	@# Before anything else: PREFIX usually arrives on the command line,
+	@# so the .pc sitting in the tree may name whatever prefix the last
+	@# build used.  Installing that one hands every consumer an
+	@# includedir nothing was written to.
+	@$(MAKE) --no-print-directory pkgconfig
 	install -d $(DESTDIR)$(LIBDIR)
 	install -d $(DESTDIR)$(INCLUDEDIR)/$(PROJECT_NAME)-1.0
 	install -d $(DESTDIR)$(INCLUDEDIR)/$(PROJECT_NAME)-1.0/core
@@ -660,7 +690,46 @@ install: all install-gir install-visualizer
 	install -m 644 $(SRCDIR)/otel/*.h $(DESTDIR)$(INCLUDEDIR)/$(PROJECT_NAME)-1.0/otel/
 	install -m 644 $(SRCDIR)/routing/*.h $(DESTDIR)$(INCLUDEDIR)/$(PROJECT_NAME)-1.0/routing/
 	install -m 644 $(PROJECT_NAME)-1.0.pc $(DESTDIR)$(PKGCONFIGDIR)/
+	@$(MAKE) --no-print-directory install-bundled-headers
 	@echo "Installation complete!"
+
+# The headers of the bundled deps that an installed libreclaw's own
+# headers include.  Which three, and why not all five, is in config.mk
+# above BUNDLED_DEPS.
+#
+# The whole *.h tree of each is installed rather than a list of the
+# hundred-odd files a consumer's compile happens to reach today: a
+# hand-kept list would go stale the first time one of those projects
+# added a header, and the symptom would again be gcc failing on a header
+# name that says nothing about libreclaw.  Deliberately excluded is each
+# dep's generated build directory except for the one version header the
+# public umbrella includes -- ai-glib generates a `config.h` in there,
+# and putting a directory containing a file by that name on a consumer's
+# include path would shadow the consumer's own.
+.PHONY: install-bundled-headers
+install-bundled-headers:
+	@for dep in $(BUNDLED_DEPS); do \
+		src=deps/$$dep/src; \
+		if [ ! -d "$$src" ]; then \
+			echo "install: $$src is missing, so the bundled" \
+			     "$$dep headers cannot be installed." >&2; \
+			echo "install: run 'git submodule update --init" \
+			     "--recursive' and build again." >&2; \
+			exit 1; \
+		fi; \
+		dst=$(DESTDIR)$(BUNDLED_INCLUDE_ROOT)/$$dep-1.0; \
+		echo "Installing bundled $$dep headers to $$dst..."; \
+		for hdr in $$(find "$$src" -name '*.h'); do \
+			rel=$${hdr#$$src/}; \
+			install -d "$$dst/$$(dirname $$rel)" || exit 1; \
+			install -m 644 "$$hdr" "$$dst/$$rel" || exit 1; \
+		done; \
+	done
+	@# Generated, so they are not under src/ and each is named on its own.
+	install -m 644 $(AI_GLIB_OUTDIR)/ai-version.h \
+		$(DESTDIR)$(BUNDLED_INCLUDE_ROOT)/ai-glib-1.0/
+	install -m 644 $(PODOMATION_OUTDIR)/pod-version.h \
+		$(DESTDIR)$(BUNDLED_INCLUDE_ROOT)/podomation-1.0/
 
 # VISUALIZER_DIR: install destination for the mission-control UI.
 # Served by libreclaw at /visualizer when dashboard.visualizer_path is set.

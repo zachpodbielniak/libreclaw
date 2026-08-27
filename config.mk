@@ -16,6 +16,35 @@ INCLUDEDIR ?= $(PREFIX)/include
 LIBDIR ?= $(PREFIX)/lib
 PKGCONFIGDIR = $(LIBDIR)/pkgconfig
 
+# Bundled dependencies whose headers a *consumer* of the installed
+# library reaches, and which `install` therefore has to ship.
+#
+# src/libreclaw.h includes <ai-glib.h>, podomation/lc-pod-module.h
+# includes <podomation.h> and bridge/lc-bridge-client.h includes
+# <mcp-server.h> -- so `pkg-config --cflags libreclaw-1.0` used to
+# succeed and gcc then failed on somebody else's header, which is the
+# worst diagnostic in the whole chain.  Established by staging an
+# install and compiling a real consumer, then dropping one module at a
+# time: yaml-glib and htmx-glib are linked into the library but nothing
+# an installed header includes reaches them, so they are deliberately
+# absent.
+#
+# They go under a private subdirectory of our own include tree rather
+# than into $(INCLUDEDIR)/ai-glib-1.0, which belongs to ai-glib.  The
+# code is already ours to ship -- all five archives are linked into
+# liblc-1.0.so and their symbols are exported from it -- so this ships
+# the headers for code that is already in the library, and installs
+# nothing under a name another project owns.
+BUNDLED_DEPS = ai-glib podomation mcp-glib
+BUNDLED_SUBDIR = $(PROJECT_NAME)-1.0/bundled
+BUNDLED_INCLUDE_ROOT = $(INCLUDEDIR)/$(BUNDLED_SUBDIR)
+
+# The same directories spelled for the .pc, where they must stay
+# relative to ${includedir} so a relocated install still resolves.
+# One definition, so the Makefile's install and the .pc it generates
+# cannot name two different places.
+BUNDLED_PC_CFLAGS = $(BUNDLED_DEPS:%=-I$${includedir}/$(BUNDLED_SUBDIR)/%-1.0)
+
 # Compiler settings
 CC = gcc
 CSTD = -std=gnu89

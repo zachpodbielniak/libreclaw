@@ -87,6 +87,90 @@ make test
 
 All tests should pass. For verbose output: =make test-verbose=.
 
+** Installing
+#+begin_src sh
+make install PREFIX=/usr/local
+#+end_src
+
+=PREFIX= defaults to =/usr/local=; =DESTDIR= is honoured for staged
+(packaging) installs. The install writes:
+
+| What                                          | Where                                    |
+|-----------------------------------------------+------------------------------------------|
+| =liblc-1.0.so=, =liblc-1.0.a=                 | =$PREFIX/lib=                            |
+| =libreclaw=, =libreclaw_client=, MCP servers  | =$PREFIX/bin=                            |
+| Public headers                                | =$PREFIX/include/libreclaw-1.0=          |
+| Bundled dependency headers                    | =$PREFIX/include/libreclaw-1.0/bundled=  |
+| =libreclaw-1.0.pc=                            | =$PREFIX/lib/pkgconfig=                  |
+| =Lc-1.0.gir=, =Lc-1.0.typelib=                | =$PREFIX/share/gir-1.0=, =$PREFIX/lib/girepository-1.0= |
+| Mission-control visualizer                    | =$PREFIX/share/libreclaw/visualizer=     |
+
+The =.pc= is regenerated from the current =PREFIX= every time =install=
+runs. It has to be: =PREFIX= arrives on the command line, which changes
+no file, so nothing about the timestamps of the template or =config.mk=
+can tell make that the prefix moved.
+
+** Building Against an Installed LibreClaw
+=libreclaw-1.0.pc= is the only thing a consumer needs:
+
+#+begin_src sh
+gcc $(pkg-config --cflags libreclaw-1.0) myapp.c -o myapp \
+    $(pkg-config --libs libreclaw-1.0)
+#+end_src
+
+#+begin_src c
+#include <libreclaw.h>
+
+int
+main(void)
+{
+    LcInboundMessage *msg;
+
+    msg = lc_inbound_message_new("local", "me", "Me", NULL, NULL,
+                                 "hello", 0);
+    g_print("%s\n", lc_inbound_message_get_body(msg));
+    lc_inbound_message_free(msg);
+    return 0;
+}
+#+end_src
+
+*** Why the Bundled Dependencies Are Installed Too
+=libreclaw.h= includes =<ai-glib.h>=, =bridge/lc-bridge-client.h=
+includes =<mcp-server.h>= and =podomation/lc-pod-module.h= includes
+=<podomation.h>=. Those three are bundled submodules, so an install that
+shipped only libreclaw's own headers produced a =pkg-config --cflags=
+line that succeeded and a =gcc= that failed on somebody else's header ---
+a diagnostic that points at ai-glib rather than at libreclaw's packaging.
+
+Their headers are therefore installed under
+=$PREFIX/include/libreclaw-1.0/bundled/<name>-1.0=, and the =.pc= names
+those directories in its =Cflags=. Nothing has to be installed
+separately. They go under libreclaw's own include tree rather than into
+=$PREFIX/include/ai-glib-1.0=, which belongs to ai-glib --- libreclaw
+must not overwrite a separately installed copy of it.
+
+The *code* was always there: all five bundled archives are linked into
+=liblc-1.0.so= and their symbols are exported from it, so =-llc-1.0=
+resolves =ai_*=, =pod_*= and =mcp_*= without any further =-l=. That is
+also why the =.pc= does not name them in =Requires:= --- doing so would
+put a second copy of each on every consumer's link line.
+
+=yaml-glib= and =htmx-glib= are linked in and exported the same way, but
+no installed header includes them, so they are deliberately absent from
+=Cflags=.
+
+*** Linking Statically
+=liblc-1.0.a= holds only libreclaw's own objects. A static link also
+needs the five bundled archives, which the install does not ship --- so
+static consumers should build from the source tree, where
+=$(LDFLAGS)= in =config.mk= names all five.
+
+*** When pkg-config Refuses
+A missing system module is reported by name, e.g. /Package 'libdex-1',
+required by 'libreclaw-1.0', not found/. Install that package (see
+[[*Required Packages][Required Packages]]) rather than editing the =.pc=.
+
+
 ** First Run: Local CLI Mode
 The fastest way to try LibreClaw is with the local CLI channel, which reads from stdin and writes to stdout --- no Matrix server required.
 

@@ -72,6 +72,43 @@ Output files per build type:
 - `lc-version.h` - Generated version header
 - `tests/` - Test binaries
 
+## Packaging
+
+`make install` has to ship more than libreclaw's own headers, and the
+`.pc` has to be regenerated at install time. Both were bugs.
+
+- `src/libreclaw.h` includes `<ai-glib.h>`, `bridge/lc-bridge-client.h`
+  includes `<mcp-server.h>` and `podomation/lc-pod-module.h` includes
+  `<podomation.h>`. Those three bundled deps' headers are installed under
+  `$PREFIX/include/libreclaw-1.0/bundled/<name>-1.0`, named in
+  `BUNDLED_DEPS` in `config.mk`, and the `.pc`'s `Cflags` are generated
+  from that one list. Without them `pkg-config --cflags libreclaw-1.0`
+  succeeded and gcc failed on somebody else's header - the worst
+  diagnostic in the chain, because it points at ai-glib rather than at
+  libreclaw. yaml-glib and htmx-glib are linked in but no installed
+  header reaches them; established by staging an install and compiling a
+  consumer, dropping one module at a time.
+- They go under *our* include tree, never into `$PREFIX/include/ai-glib-1.0`.
+  That directory belongs to ai-glib, and libreclaw must not overwrite a
+  separately installed copy of it.
+- The bundled deps are **not** named in `Requires:`. All five archives are
+  linked into `liblc-1.0.so` and their symbols are exported from it, so
+  `-llc-1.0` resolves `ai_*`, `pod_*` and `mcp_*`; naming them would put a
+  second copy of each on every consumer's link line. A *static* link
+  against `liblc-1.0.a` is the exception - that archive holds only
+  libreclaw's own objects.
+- `libreclaw-1.0.pc` names `config.mk` as a prerequisite, and `install`
+  runs `make pkgconfig` first regardless. `PREFIX` usually arrives on the
+  **command line**, which changes no file, so no prerequisite can see it:
+  a `.pc` generated once at `/usr/local` otherwise stays newer than
+  everything for ever and `make install PREFIX=/tmp/x` installs a file
+  naming `/usr/local`. `tests/test-pkgconfig.sh` covers both halves.
+- Do not rely on a bundled dep's own `install` target. ai-glib's installs
+  no `src/view/*.h`, yet its `ai-glib.h` includes eight of them, so an
+  ai-glib installed by itself cannot be included at all. htmx-glib's
+  references a `.so` it does not build and yaml-glib's runs `ldconfig`
+  unprivileged. That is why libreclaw copies the headers itself.
+
 ## Code Style
 
 - C standard: `gnu89` with `gcc`

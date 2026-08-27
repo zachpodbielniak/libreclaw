@@ -1,10 +1,38 @@
 prefix=@PREFIX@
+exec_prefix=${prefix}
 libdir=@LIBDIR@
 includedir=@INCLUDEDIR@
 
 Name: libreclaw
 Description: AI agent gateway with Matrix and local channel support
 Version: @VERSION@
+# Every module here is one a consumer's *compile* needs, established by
+# staging an install and compiling a program that includes only
+# <libreclaw.h>, then dropping one module at a time to see what broke.
+# Only libsoup-3.0 and json-glib-1.0 fail on their own -- glib, gobject,
+# gio and gmodule are reached transitively through those two -- but the
+# whole list stays, because Libs is resolved from the same line and a
+# consumer linking -llc-1.0 needs them all.  It also mirrors PKG_DEPS in
+# config.mk exactly, so what the library was built against and what a
+# consumer is handed cannot drift.
+#
+# The bundled deps are deliberately NOT here.  The three whose headers a
+# consumer reaches ship inside our own include tree (see Cflags below)
+# because their code already ships inside liblc-1.0.so, so naming them
+# would demand separate installs a consumer does not need -- and would
+# put a second copy of ai-glib on every consumer's link line, next to
+# the copy already linked into this library.
 Requires: glib-2.0 gobject-2.0 gio-2.0 gio-unix-2.0 gmodule-2.0 libsoup-3.0 json-glib-1.0 libcmark sqlite3 libetpan libpq libdex-1
+# -llc-1.0 alone is enough for the bundled deps too: all five archives
+# are linked into the shared library and their symbols are exported from
+# it -- 579 ai_*, 286 pod_* and 422 mcp_* on this build, and none left
+# undefined.  A *static* link against liblc-1.0.a is the exception: that
+# archive holds only libreclaw's own objects, so it needs the five dep
+# archives, which this install does not ship.  See docs/getting-started.org.
 Libs: -L${libdir} -llc-1.0
-Cflags: -I${includedir}/libreclaw-1.0
+# The second, third and fourth -I are the bundled deps' headers, which
+# `make install` writes under our own include tree.  Without them
+# `pkg-config --cflags libreclaw-1.0` succeeded and gcc then failed on
+# ai-glib.h -- line 24 of our own umbrella header -- which points a
+# reader at ai-glib rather than at libreclaw's packaging.
+Cflags: -I${includedir}/libreclaw-1.0 @BUNDLED_CFLAGS@
