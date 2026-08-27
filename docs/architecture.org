@@ -340,8 +340,9 @@ See [[file:getting-started.org#building][Building]] for build instructions.
 | =make install=      | Install to PREFIX (default =/usr/local=)            |
 | =make uninstall=    | Remove installed files                              |
 | =make GIR=1 gir=    | Generate =.gir= and =.typelib= (opt-in)             |
-| =make clean=        | Remove current build type and rebuild deps          |
-| =make clean-all=    | Remove all build artifacts and rebuild deps         |
+| =make clean=        | Remove current build type; deps left built          |
+| =make clean-deps=   | Clean all 14 vendored deps, both build types        |
+| =make clean-all=    | Remove all build artifacts, deps included           |
 | =make vars=         | Print build variable values                         |
 | =make help=         | Show all targets                                    |
 

@@ -9,11 +9,18 @@ make
 # Debug build
 make DEBUG=1
 
-# Clean current build type
+# Clean current build type.  Stays inside libreclaw: the dependency
+# tree below it takes minutes to rebuild and almost never needs to.
 make clean              # cleans build/release/
 make DEBUG=1 clean      # cleans build/debug/
 
-# Clean everything
+# Clean every vendored dep, recursively, in both build types.  There are
+# fourteen -- podomation brings six of its own and ai-glib brings one --
+# and they are found by walking the tree, not from a list.
+make clean-deps
+
+# The above plus libreclaw's own output, so the next build starts from
+# nothing.
 make clean-all
 
 # Run tests

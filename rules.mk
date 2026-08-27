@@ -49,27 +49,63 @@ $(OUTDIR)/tests/%: $(TESTDIR)/%.c $(LIB_STATIC) $(AI_GLIB_STATIC) \
 $(OUTDIR)/tests: | $(OUTDIR)
 	mkdir -p $@
 
-# Clean current build type and deps
+# Clean current build type.
+#
+# This used to clean the dependency tree as well, which made the command
+# people run twenty times a day cost minutes of rebuilding -- and did it
+# incompletely, so it was slow *and* wrong.  Cleaning the deps is
+# `clean-deps` now, and `clean-all` is both.
 .PHONY: clean
 clean:
 	rm -rf $(BUILDDIR)/$(BUILD_TYPE)
 	rm -f $(PROJECT_NAME)-1.0.pc
-	$(MAKE) -C $(AI_GLIB_DIR) clean 2>/dev/null || true
-	$(MAKE) -C $(YAML_GLIB_DIR) clean 2>/dev/null || true
-	$(MAKE) -C $(PODOMATION_DIR) clean DEBUG=0 2>/dev/null || true
-	$(MAKE) -C $(MCP_GLIB_DIR) clean 2>/dev/null || true
-	$(MAKE) -C $(HTMX_GLIB_DIR) clean DEBUG=0 2>/dev/null || true
+
+# Every vendored project below this one, at any depth, in both build
+# types.
+#
+# The list is found rather than written down, because the written one
+# named the five direct deps and there are fourteen: podomation brings
+# six of its own and ai-glib brings one, and those nine were never
+# cleaned at all -- the next build reused them.  It also pinned DEBUG=0
+# for podomation and htmx-glib, so a debug tree survived every clean
+# there had ever been.
+#
+# A project root is a directory holding a Makefile whose parent is named
+# `deps`.  That is what separates a vendored project from podomation's
+# per-module Makefiles under `modules/`, which are not standalone.
+# Walking the filesystem rather than asking git, so it works in an
+# exported tree with no .git in it.
+DEP_ROOTS = $(shell find deps -name Makefile -type f 2>/dev/null \
+	| while read -r mk; do \
+		dir=$$(dirname "$$mk"); \
+		[ "$$(basename "$$(dirname "$$dir")")" = deps ] && echo "$$dir"; \
+	done | sort)
+
+# A missing Makefile is an uninitialised submodule and never reaches the
+# loop; a clean that runs and fails names the dep and the build type and
+# fails the target.  Every step used to be `2>/dev/null || true`, which
+# made a dep that failed to clean indistinguishable from one that
+# cleaned perfectly.
+.PHONY: clean-deps
+clean-deps:
+	@failed=""; \
+	for dir in $(DEP_ROOTS); do \
+		echo "Cleaning $$dir..."; \
+		for build_type in "DEBUG=0" "DEBUG=1"; do \
+			$(MAKE) --no-print-directory -C "$$dir" clean $$build_type \
+				>/dev/null 2>&1 || failed="$$failed $$dir($$build_type)"; \
+		done; \
+	done; \
+	if [ -n "$$failed" ]; then \
+		echo "clean-deps: these did not clean:$$failed" >&2; \
+		exit 1; \
+	fi
 
 # Clean everything including deps
 .PHONY: clean-all
-clean-all:
+clean-all: clean-deps
 	rm -rf $(BUILDDIR)
 	rm -f $(PROJECT_NAME)-1.0.pc
-	$(MAKE) -C $(AI_GLIB_DIR) clean 2>/dev/null || true
-	$(MAKE) -C $(YAML_GLIB_DIR) clean 2>/dev/null || true
-	$(MAKE) -C $(PODOMATION_DIR) clean DEBUG=0 2>/dev/null || true
-	$(MAKE) -C $(MCP_GLIB_DIR) clean 2>/dev/null || true
-	$(MAKE) -C $(HTMX_GLIB_DIR) clean DEBUG=0 2>/dev/null || true
 
 # Distclean rule
 .PHONY: distclean
@@ -89,8 +125,9 @@ help:
 	@echo "  test-verbose - Build and run tests with verbose output"
 	@echo "  install      - Install library, headers, and binary"
 	@echo "  uninstall    - Uninstall library, headers, and binary"
-	@echo "  clean        - Remove current build type ($(BUILD_TYPE)) and dep builds"
-	@echo "  clean-all    - Remove all build artifacts and dep builds"
+	@echo "  clean        - Remove current build type ($(BUILD_TYPE)), deps left built"
+	@echo "  clean-deps   - Clean every vendored dep, recursively, both build types"
+	@echo "  clean-all    - Remove all build artifacts, deps included"
 	@echo "  distclean    - Same as clean-all"
 	@echo "  help         - Show this help"
 	@echo ""
