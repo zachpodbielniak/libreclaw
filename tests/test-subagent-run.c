@@ -66,6 +66,32 @@ write_fake_cli(Fixture *f)
     static const gchar script[] =
         "#!/bin/sh\n"
         "printf '%s\\n' \"$@\" > \"$FAKE_ARGV_LOG\"\n"
+        /*
+         * And what the CLI would have *read*, not only what it was
+         * handed.
+         *
+         * ai-glib spills a system prompt to a file and passes the path,
+         * because the kernel caps one argv word at 131,072 bytes and an
+         * identity is assembled from files that grow.  So the argv no
+         * longer contains the prompt, and a test asking whether the
+         * identity reached the CLI can no longer find out by reading
+         * the argv.
+         *
+         * That matters most for the *negative* test.  Asserting the
+         * marker is absent from the argv passes trivially once the
+         * prompt is never in the argv -- so --ephemeral would go on
+         * looking correct while leaking an identity, which is the whole
+         * thing that flag exists to prevent.  Inlining the file is what
+         * keeps both halves able to fail.
+         */
+        "prev=\n"
+        "for a in \"$@\"; do\n"
+        "  case \"$prev\" in\n"
+        "    --system-prompt-file|--append-system-prompt-file)\n"
+        "      [ -f \"$a\" ] && cat \"$a\" >> \"$FAKE_ARGV_LOG\";;\n"
+        "  esac\n"
+        "  prev=\"$a\"\n"
+        "done\n"
         "cat >/dev/null 2>&1\n"
         "printf '%s' '{\"type\":\"result\",\"subtype\":\"success\","
         "\"is_error\":false,\"result\":\"FAKE-REPLY\","
