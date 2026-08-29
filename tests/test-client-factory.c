@@ -78,12 +78,16 @@ test_factory_builds_each_backend(void)
     g_autoptr(AiCliClient) tc = NULL;
     g_autoptr(AiCliClient) oc = NULL;
     g_autoptr(AiCliClient) gb = NULL;
+    g_autoptr(AiCliClient) ag = NULL;
+    g_autoptr(AiCliClient) cu = NULL;
     g_autoptr(AiCliClient) def = NULL;
 
     cc  = lc_client_factory_new("claude-code", "m", NULL, NULL, FALSE);
     tc  = lc_client_factory_new("claude-tmux", "m", NULL, NULL, FALSE);
     oc  = lc_client_factory_new("opencode",    "m", NULL, NULL, FALSE);
     gb  = lc_client_factory_new("grok-build",  "m", NULL, NULL, FALSE);
+    ag  = lc_client_factory_new("antigravity", "m", NULL, NULL, FALSE);
+    cu  = lc_client_factory_new("cursor",      "m", NULL, NULL, FALSE);
     /* NULL and anything unrecognised mean claude-code, so a typo'd
      * provider type does not produce a NULL client. */
     def = lc_client_factory_new(NULL, "m", NULL, NULL, FALSE);
@@ -92,7 +96,84 @@ test_factory_builds_each_backend(void)
     g_assert_true(AI_IS_CLAUDE_TMUX_CLIENT(tc));
     g_assert_true(AI_IS_OPENCODE_CLIENT(oc));
     g_assert_true(AI_IS_GROK_BUILD_CLIENT(gb));
+    g_assert_true(AI_IS_ANTIGRAVITY_CLIENT(ag));
+    g_assert_true(AI_IS_CURSOR_CLIENT(cu));
     g_assert_true(AI_IS_CLAUDE_CODE_CLIENT(def));
+
+    /*
+     * A detached agent has nobody to answer an approval prompt, so
+     * every backend skips them.  Asserted per backend rather than
+     * assumed from the shared path: each client spells it differently
+     * -- cursor maps it to --force, antigravity to its own bypass --
+     * and a backend added without the call would sit waiting for an
+     * answer nobody is there to give, which reads as the agent hanging.
+     */
+    g_assert_true(ai_antigravity_client_get_skip_permissions(
+                      AI_ANTIGRAVITY_CLIENT(ag)));
+    g_assert_true(ai_cursor_client_get_skip_permissions(
+                      AI_CURSOR_CLIENT(cu)));
+}
+
+/*
+ * Every name the factory builds, it also recognises.
+ *
+ * Two lists in two files is one list that drifts, and this one had
+ * already: LcSession kept its own if/else whose `else` answered
+ * AI_IS_OPENCODE_CLIENT, so a grok-build session compared its grok
+ * client against opencode, never matched, and built a fresh client for
+ * every message it answered.  Nothing reported it -- a rebuilt client
+ * works, it just costs a process spawn a turn.
+ *
+ * Driven from a table so a backend added to the factory and not to the
+ * matcher fails here rather than at the next person's next message.
+ */
+static void
+test_factory_recognises_what_it_builds(void)
+{
+    static const gchar *types[] = {
+        "claude-code", "claude-tmux", "opencode", "grok-build",
+        "antigravity", "cursor", NULL
+    };
+    gsize i;
+    gsize j;
+
+    for (i = 0; types[i] != NULL; i++) {
+        g_autoptr(AiCliClient) client =
+            lc_client_factory_new(types[i], "m", NULL, NULL, FALSE);
+
+        g_assert_true(lc_client_factory_matches_type(client, types[i]));
+
+        /*
+         * And matches nothing else.  Without this the test would pass
+         * against a matcher that answered TRUE for everything, which is
+         * the failure that costs nothing to write and hides the bug it
+         * was written for.
+         */
+        for (j = 0; types[j] != NULL; j++) {
+            if (j == i)
+                continue;
+
+            g_assert_false(lc_client_factory_matches_type(client,
+                                                          types[j]));
+        }
+    }
+
+    /*
+     * NULL and an unrecognised name build claude-code, so that is what
+     * they match -- the fall-through stated once on both sides.
+     */
+    {
+        g_autoptr(AiCliClient) def =
+            lc_client_factory_new(NULL, "m", NULL, NULL, FALSE);
+
+        g_assert_true(lc_client_factory_matches_type(def, NULL));
+        g_assert_true(lc_client_factory_matches_type(def, "nonsense"));
+        g_assert_false(lc_client_factory_matches_type(def, "cursor"));
+    }
+
+    /* And a NULL client is nothing at all rather than a crash. */
+    g_assert_false(lc_client_factory_matches_type(NULL, "cursor"));
+    g_assert_false(lc_client_factory_matches_type(NULL, NULL));
 }
 
 /*
@@ -305,6 +386,8 @@ main(int argc, char *argv[])
 
     g_test_add_func("/lc/client-factory/builds-each-backend",
                     test_factory_builds_each_backend);
+    g_test_add_func("/lc/client-factory/recognises-what-it-builds",
+                    test_factory_recognises_what_it_builds);
     g_test_add_func("/lc/client-factory/grok-build-workspace",
                     test_factory_grok_build_gets_workspace);
     g_test_add_func("/lc/client-factory/session-persistence",

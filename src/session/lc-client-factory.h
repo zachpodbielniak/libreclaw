@@ -28,8 +28,9 @@ G_BEGIN_DECLS
 
 /**
  * lc_client_factory_new:
- * @cli_type: (nullable): "claude-code", "claude-tmux", "opencode" or
- *   "grok-build".  %NULL and anything unrecognised mean "claude-code"
+ * @cli_type: (nullable): "claude-code", "claude-tmux", "opencode",
+ *   "grok-build", "antigravity" or "cursor".  %NULL and anything
+ *   unrecognised mean "claude-code"
  * @model: (nullable): the model identifier
  * @system_prompt: (nullable): system prompt, or %NULL for none
  * @workspace: (nullable): working directory, or %NULL to inherit the
@@ -58,6 +59,31 @@ lc_client_factory_new(
     const gchar *system_prompt,
     const gchar *workspace,
     gboolean     session_persistence
+);
+
+/**
+ * lc_client_factory_matches_type:
+ * @client: (nullable): a client that already exists
+ * @cli_type: (nullable): the type it would need to be
+ *
+ * Whether @client is the kind lc_client_factory_new() would build for
+ * @cli_type.
+ *
+ * Beside the constructor so the two cannot disagree about what a name
+ * builds.  #LcSession asks this before rebuilding a client on a model or
+ * provider change, and it used to ask with its own if/else ending in
+ * `else return AI_IS_OPENCODE_CLIENT()` -- so a grok-build session
+ * compared its grok client against opencode, never matched, and spawned
+ * a fresh client for every message it answered.
+ *
+ * Returns: %TRUE if @client is already the right type
+ *
+ * Since: 0.26.0
+ */
+gboolean
+lc_client_factory_matches_type(
+    AiCliClient *client,
+    const gchar *cli_type
 );
 
 /**

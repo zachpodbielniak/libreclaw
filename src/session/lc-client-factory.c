@@ -46,6 +46,34 @@ lc_client_factory_new(
 
         ai_grok_build_client_set_skip_permissions(gb, TRUE);
         client = AI_CLI_CLIENT(gb);
+    } else if (g_strcmp0(cli_type, "antigravity") == 0) {
+        /*
+         * antigravity wraps Google's `agy` CLI in its print mode.
+         *
+         * skip_permissions for the same reason as every other backend
+         * here: a detached agent has nobody to answer an approval
+         * prompt.  ai-glib's client also defaults
+         * --disable-slash-commands on, which matters more for an agent
+         * than for a person -- a delivered message whose first line
+         * happens to begin with "/" is text, not a command, and an
+         * operator asking about "/etc/fstab" must not have it expanded.
+         */
+        AiAntigravityClient *ag = ai_antigravity_client_new();
+
+        ai_antigravity_client_set_skip_permissions(ag, TRUE);
+        client = AI_CLI_CLIENT(ag);
+    } else if (g_strcmp0(cli_type, "cursor") == 0) {
+        /*
+         * cursor wraps Cursor's `cursor-agent` CLI in its print mode.
+         *
+         * skip_permissions maps to --force there rather than --yolo,
+         * and the API key travels in the child's environment rather
+         * than in argv, so it does not appear in `ps`.
+         */
+        AiCursorClient *cu = ai_cursor_client_new();
+
+        ai_cursor_client_set_skip_permissions(cu, TRUE);
+        client = AI_CLI_CLIENT(cu);
     } else if (g_strcmp0(cli_type, "claude-tmux") == 0) {
         /*
          * claude-tmux drives the claude CLI inside an ephemeral tmux
@@ -76,6 +104,52 @@ lc_client_factory_new(
         ai_cli_client_set_working_directory(client, workspace);
 
     return client;
+}
+
+/*
+ * Whether @client is the kind @cli_type names.
+ *
+ * Beside the constructor on purpose.  LcSession asks this to decide
+ * whether it can keep the client it already has, and it used to ask with
+ * its own if/else -- one that ended in `else return AI_IS_OPENCODE`, so
+ * a grok-build session compared its grok client against opencode, never
+ * matched, and rebuilt the client on every single message.  Two more
+ * backends would have fallen into the same else.
+ *
+ * A list of types kept anywhere but next to the thing that builds them
+ * drifts the moment a backend is added, and the drift is invisible:
+ * rebuilding a client that did not need rebuilding costs a process spawn
+ * per message and nothing reports it.
+ *
+ * Returns: %TRUE if @client is the type @cli_type would construct
+ */
+gboolean
+lc_client_factory_matches_type(AiCliClient *client, const gchar *cli_type)
+{
+    if (client == NULL)
+        return FALSE;
+
+    if (g_strcmp0(cli_type, "opencode") == 0)
+        return AI_IS_OPENCODE_CLIENT(client);
+
+    if (g_strcmp0(cli_type, "grok-build") == 0)
+        return AI_IS_GROK_BUILD_CLIENT(client);
+
+    if (g_strcmp0(cli_type, "antigravity") == 0)
+        return AI_IS_ANTIGRAVITY_CLIENT(client);
+
+    if (g_strcmp0(cli_type, "cursor") == 0)
+        return AI_IS_CURSOR_CLIENT(client);
+
+    if (g_strcmp0(cli_type, "claude-tmux") == 0)
+        return AI_IS_CLAUDE_TMUX_CLIENT(client);
+
+    /*
+     * NULL and anything unrecognised construct a claude-code client, so
+     * that is what they match -- the same fall-through as
+     * lc_client_factory_new(), stated once rather than twice.
+     */
+    return AI_IS_CLAUDE_CODE_CLIENT(client);
 }
 
 /*

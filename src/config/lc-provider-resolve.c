@@ -29,6 +29,23 @@ lc_provider_type_normalize(
         g_strcmp0(provider_type, "grok") == 0)
         return "grok-build";
 
+    /*
+     * Antigravity and Cursor, before the claude fall-through below.
+     *
+     * Both are agentic CLIs ai-glib drives the same way it drives the
+     * others, and both carry an alias that is what the binary is
+     * actually called -- somebody who has `agy` or `cursor-agent` on
+     * PATH will write that name before they write the product's.
+     */
+    if (g_strcmp0(provider_type, "antigravity") == 0 ||
+        g_strcmp0(provider_type, "agy") == 0)
+        return "antigravity";
+
+    if (g_strcmp0(provider_type, "cursor") == 0 ||
+        g_strcmp0(provider_type, "cursor-agent") == 0 ||
+        g_strcmp0(provider_type, "cursor_agent") == 0)
+        return "cursor";
+
     if (g_strcmp0(provider_type, "claude-tmux") == 0 ||
         g_strcmp0(provider_type, "claude_tmux") == 0 ||
         g_strcmp0(provider_type, "claude-code-tmux") == 0 ||
@@ -43,7 +60,8 @@ lc_provider_type_normalize(
 
     g_warning("Provider '%s': unknown provider_type '%s', "
               "defaulting to claude-code. Valid: claude-code, "
-              "claude-code-tmux, opencode, grok-build.",
+              "claude-code-tmux, opencode, grok-build, antigravity, "
+              "cursor.",
               provider_name != NULL ? provider_name : "(unnamed)",
               provider_type);
     return "claude-code";

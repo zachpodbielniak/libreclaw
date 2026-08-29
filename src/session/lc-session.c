@@ -560,8 +560,9 @@ lc_session_set_model_chain(
  * lc_session_swap_cli_client:
  * @self: an #LcSession
  * @model: the model identifier to use
- * @cli_type: (nullable): "claude-code", "claude-tmux", "opencode" or
- *   "grok-build".  NULL defaults to "claude-code".
+ * @cli_type: (nullable): "claude-code", "claude-tmux", "opencode",
+ *   "grok-build", "antigravity" or "cursor".  NULL defaults to
+ *   "claude-code".
  *
  * Replaces the current CLI client with a new one of the specified type.
  * Used when switching between provider types (e.g. via !swap_model) or
@@ -587,16 +588,14 @@ lc_session_swap_cli_client(
      * message's worker thread could reference a freed client.
      */
     if (self->ai_client != NULL && g_strcmp0(self->model, model) == 0) {
-        gboolean type_matches;
-
-        if (cli_type == NULL || g_strcmp0(cli_type, "claude-code") == 0)
-            type_matches = AI_IS_CLAUDE_CODE_CLIENT(self->ai_client);
-        else if (g_strcmp0(cli_type, "claude-tmux") == 0)
-            type_matches = AI_IS_CLAUDE_TMUX_CLIENT(self->ai_client);
-        else
-            type_matches = AI_IS_OPENCODE_CLIENT(self->ai_client);
-
-        if (type_matches)
+        /*
+         * Asked of the factory, which is what builds them.  This was a
+         * copy of the factory's own dispatch and had already drifted:
+         * its `else` answered AI_IS_OPENCODE_CLIENT, so a grok-build
+         * session never matched its own client and rebuilt one for
+         * every message.
+         */
+        if (lc_client_factory_matches_type(self->ai_client, cli_type))
             return;
     }
 

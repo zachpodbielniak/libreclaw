@@ -191,6 +191,12 @@ agent:
 #                                   user's normal Claude subscription,
 #                                   NOT the Agent SDK pool)
 #              "opencode"          (opencode CLI; multi-provider router)
+#              "grok-build"        (xAI's grok CLI, headless)
+#              "antigravity"       (Google's agy CLI in print mode;
+#                                   alias "agy", AGY_PATH overrides)
+#              "cursor"            (Cursor's cursor-agent CLI in print
+#                                   mode; alias "cursor-agent",
+#                                   CURSOR_AGENT_PATH overrides)
 #
 #            The two claude variants drive the same `claude` binary
 #            but differ in billing path. Use claude-code-tmux when

@@ -132,6 +132,56 @@ test_normalize_grok_build_spellings(void)
 }
 
 static void
+test_normalize_antigravity_spellings(void)
+{
+    g_assert_cmpstr(lc_provider_type_normalize("antigravity", "p"), ==,
+                    "antigravity");
+
+    /*
+     * `agy` is what the binary is actually called, and it is what
+     * somebody with it on PATH writes first.  An alias that fell
+     * through to the warning would run their agent on claude-code
+     * while reporting a typo they had not made.
+     */
+    g_assert_cmpstr(lc_provider_type_normalize("agy", "p"), ==,
+                    "antigravity");
+}
+
+static void
+test_normalize_cursor_spellings(void)
+{
+    g_assert_cmpstr(lc_provider_type_normalize("cursor", "p"), ==,
+                    "cursor");
+    g_assert_cmpstr(lc_provider_type_normalize("cursor-agent", "p"), ==,
+                    "cursor");
+    g_assert_cmpstr(lc_provider_type_normalize("cursor_agent", "p"), ==,
+                    "cursor");
+}
+
+/*
+ * The two new names do not shadow the ones already here.
+ *
+ * Both were added above the claude fall-through, which is the ordering
+ * hazard this file already documents for "grok": a prefix test or a
+ * misplaced branch silently reroutes a provider somebody configured
+ * years ago, and the agent runs on the wrong backend without any error.
+ */
+static void
+test_normalize_new_names_shadow_nothing(void)
+{
+    g_assert_cmpstr(lc_provider_type_normalize("claude-code", "p"), ==,
+                    "claude-code");
+    g_assert_cmpstr(lc_provider_type_normalize("claude-tmux", "p"), ==,
+                    "claude-tmux");
+    g_assert_cmpstr(lc_provider_type_normalize("opencode", "p"), ==,
+                    "opencode");
+    g_assert_cmpstr(lc_provider_type_normalize("grok", "p"), ==,
+                    "grok-build");
+    g_assert_cmpstr(lc_provider_type_normalize(NULL, "p"), ==,
+                    "claude-code");
+}
+
+static void
 test_normalize_unknown_warns_and_defaults(void)
 {
     /*
@@ -433,6 +483,12 @@ main(int argc, char *argv[])
                     test_normalize_grok_build_spellings);
     g_test_add_func("/lc/provider-resolve/normalize/unknown-warns",
                     test_normalize_unknown_warns_and_defaults);
+    g_test_add_func("/lc/provider-resolve/normalize/antigravity",
+                    test_normalize_antigravity_spellings);
+    g_test_add_func("/lc/provider-resolve/normalize/cursor",
+                    test_normalize_cursor_spellings);
+    g_test_add_func("/lc/provider-resolve/normalize/no-shadowing",
+                    test_normalize_new_names_shadow_nothing);
     g_test_add_func("/lc/provider-resolve/normalize/empty-warns",
                     test_normalize_empty_string_warns);
     g_test_add_func("/lc/provider-resolve/null-config",
