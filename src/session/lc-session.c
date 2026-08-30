@@ -1777,6 +1777,27 @@ lc_session_process_message_async(
     g_return_if_fail(LC_IS_SESSION(self));
     g_return_if_fail(msg != NULL);
 
+    /*
+     * The room, into the CLI's environment.
+     *
+     * A session is one room -- lc_router_resolve_session_key() keys on
+     * channel, room and sender -- but the MCP server the CLI spawns from
+     * .mcp.json is named per *workspace*, and a workspace is per agent.
+     * So a tool call arrived at clawtilla with no way to say which of an
+     * agent's conversations it belonged to, and an agent mid-turn in
+     * three rooms had its hop depth, its origin and the task it would
+     * parent new work on resolved by guesswork.
+     *
+     * Set per message rather than once at construction because the
+     * environment is applied at spawn and ai_cli_client_chat_sync()
+     * spawns per turn.  Idempotent: the room cannot change under a
+     * session, so this writes the same value every time.
+     */
+    if (self->ai_client != NULL &&
+        lc_inbound_message_get_room_id(msg) != NULL)
+        ai_cli_client_set_env(self->ai_client, "CLAWTILLA_ROOM_ID",
+                              lc_inbound_message_get_room_id(msg));
+
     /* Capture prompt preview from the first message */
     if (self->prompt_preview == NULL) {
         const gchar *body;
