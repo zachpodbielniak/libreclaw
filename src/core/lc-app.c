@@ -121,8 +121,7 @@ typedef struct {
  * @app: weak reference to the owning #LcApp
  * @inbound: the inbound message being processed (owned)
  * @channel_id: the originating channel identifier (owned)
- * @room_id: the originating room identifier for typing (owned, nullable)
- * @typing_timer_id: repeating timer that refreshes the typing indicator
+ * @room_id: the originating room identifier (owned, nullable)
  * @progress_timer_id: repeating timer for "still working" messages
  * @progress_start: monotonic time (usec) when processing began
  * @progress_since: wall-clock time (seconds) when processing began
@@ -130,8 +129,10 @@ typedef struct {
  * @progress_thread_id: thread to reply in, if any (owned, nullable)
  *
  * Context passed through the async message processing pipeline so
- * the finish callback knows where to send the response and can
- * manage the typing indicator lifecycle.
+ * the finish callback knows where to send the response.  The typing
+ * indicator is deliberately not here: it belongs to the *turn*, which
+ * starts when the session drains the message, not when this struct is
+ * made -- see on_session_turn_started().
  */
 typedef struct {
     GWeakRef          app;
@@ -139,7 +140,6 @@ typedef struct {
     gchar            *channel_id;
     gchar            *room_id;
     gchar            *tracked_message_id;
-    guint             typing_timer_id;
     gchar            *tts_override;
     gchar            *voice_override;
     guint             progress_timer_id;
@@ -164,7 +164,6 @@ message_handler_data_new(
     data->channel_id         = g_strdup(channel_id);
     data->room_id            = g_strdup(lc_inbound_message_get_room_id(inbound));
     data->tracked_message_id = NULL;
-    data->typing_timer_id    = 0;
     data->tts_override       = NULL;
     data->voice_override     = NULL;
     data->progress_timer_id  = 0;
@@ -181,12 +180,6 @@ message_handler_data_free(MessageHandlerData *data)
 {
     if (data == NULL)
         return;
-
-    /* Stop typing timer if still running */
-    if (data->typing_timer_id != 0) {
-        g_source_remove(data->typing_timer_id);
-        data->typing_timer_id = 0;
-    }
 
     /* Stop progress timer if still running */
     if (data->progress_timer_id != 0) {
@@ -1100,98 +1093,178 @@ is_user_allowed_for(
 /* Typing indicator helpers                                            */
 /* ------------------------------------------------------------------ */
 
-/**
- * on_typing_refresh:
- * @user_data: a #MessageHandlerData (NOT owned)
+/*
+ * TurnTyping: the typing indicator for the turn a session is running
+ * right now.
  *
+ * Parked on the session (one turn runs at a time, so one slot is the
+ * whole state) rather than carried in MessageHandlerData, because the
+ * indicator must rise when the *turn* starts and a session drains its
+ * queue long after the messages in it arrived.  Started at enqueue --
+ * where it lived for years -- it was indistinguishable from this under
+ * the room-keyed routing modes, whose sessions hold one conversation.
+ * Under LC_ROUTING_MODE_AGENT one session serves every room: a message
+ * for room B arriving mid-turn raised typing in B before any turn ran
+ * there, its 25 s refresh kept re-raising it across other rooms'
+ * turns, and clawtilla's per-room turn machinery -- which arms depth,
+ * origin and the reply flag on exactly that rising edge -- ran turns
+ * that nothing had started.
+ */
+typedef struct {
+    GWeakRef  app;
+    gchar    *channel_id;
+    gchar    *room_id;
+    GSource  *refresh;
+} TurnTyping;
+
+#define TURN_TYPING_KEY "lc-app-turn-typing"
+
+static void
+turn_typing_free(gpointer boxed)
+{
+    TurnTyping *tt = (TurnTyping *)boxed;
+
+    if (tt == NULL)
+        return;
+
+    if (tt->refresh != NULL) {
+        g_source_destroy(tt->refresh);
+        g_source_unref(tt->refresh);
+    }
+
+    g_weak_ref_clear(&tt->app);
+    g_free(tt->channel_id);
+    g_free(tt->room_id);
+    g_slice_free(TurnTyping, tt);
+}
+
+/*
  * Repeating timer callback that re-sends the typing indicator to keep
- * it visible during long AI processing. Matrix servers expire typing
- * notifications after ~30 seconds, so this fires every 25s.
- *
- * Returns: %G_SOURCE_CONTINUE to keep the timer running
+ * it visible during long AI processing.  Matrix servers expire typing
+ * notifications after ~30 seconds, so this fires every 25 s.
  */
 static gboolean
-on_typing_refresh(gpointer user_data)
+on_turn_typing_refresh(gpointer user_data)
 {
-    MessageHandlerData *data = (MessageHandlerData *)user_data;
+    TurnTyping *tt = (TurnTyping *)user_data;
     g_autoptr(LcApp) app = NULL;
     LcChannel *channel;
 
-    app = (LcApp *)g_weak_ref_get(&data->app);
-    if (app == NULL) {
-        data->typing_timer_id = 0;
+    app = (LcApp *)g_weak_ref_get(&tt->app);
+    if (app == NULL)
         return G_SOURCE_REMOVE;
-    }
 
     channel = lc_channel_manager_get_channel(app->channel_manager,
-                                             data->channel_id);
-    if (channel == NULL) {
-        data->typing_timer_id = 0;
+                                             tt->channel_id);
+    if (channel == NULL)
         return G_SOURCE_REMOVE;
-    }
 
-    lc_channel_set_typing(channel, data->room_id, TRUE);
+    lc_channel_set_typing(channel, tt->room_id, TRUE);
 
     return G_SOURCE_CONTINUE;
 }
 
 /**
- * start_typing_indicator:
- * @channel: the originating channel
- * @data: the message handler data (timer ID stored here)
+ * on_session_turn_started:
+ * @session: the session whose turn just began
+ * @msg: the message the turn is answering (valid for the emission only)
+ * @user_data: the #LcApp
  *
- * Sends an initial typing=true notification and starts a repeating
- * timer that refreshes the indicator every 25 seconds. The timer
- * is stopped in stop_typing_indicator() or when the
- * MessageHandlerData is freed.
+ * Raises the typing indicator for the room the drained message came
+ * from, and arms the refresh timer.  Runs per turn, however the
+ * message got into the queue, so a routine or a delivery that used to
+ * process invisibly now shows as typing too -- which is the honest
+ * reading: the agent is working.
  */
 static void
-start_typing_indicator(
-    LcChannel          *channel,
-    MessageHandlerData *data
+on_session_turn_started(
+    LcSession        *session,
+    LcInboundMessage *msg,
+    gpointer          user_data
 ){
-    if (data->room_id == NULL)
+    LcApp      *self = (LcApp *)user_data;
+    LcChannel  *channel;
+    TurnTyping *tt;
+
+    /*
+     * A message with no room has nowhere to type, and one whose channel
+     * this app does not hold (the dashboard's, the API's) has nobody to
+     * tell.  Both were silent before this signal existed; keep them so.
+     */
+    if (lc_inbound_message_get_room_id(msg) == NULL)
         return;
 
-    /* Send initial typing notification */
-    lc_channel_set_typing(channel, data->room_id, TRUE);
+    channel = lc_channel_manager_get_channel(
+        self->channel_manager,
+        lc_inbound_message_get_channel_id(msg));
 
-    /* Start repeating timer to refresh typing every 25s */
-    data->typing_timer_id = g_timeout_add(
-        TYPING_REFRESH_MS,
-        on_typing_refresh,
-        data);
-}
+    if (channel == NULL)
+        return;
 
-/**
- * stop_typing_indicator:
- * @app: the #LcApp instance
- * @data: the message handler data (timer ID cleared here)
- *
- * Cancels the typing refresh timer and sends a typing=false
- * notification to the originating channel.
- */
-static void
-stop_typing_indicator(
-    LcApp              *app,
-    MessageHandlerData *data
-){
-    LcChannel *channel;
-
-    /* Cancel the refresh timer */
-    if (data->typing_timer_id != 0) {
-        g_source_remove(data->typing_timer_id);
-        data->typing_timer_id = 0;
+    /*
+     * The previous turn's stop always precedes the next drain --
+     * on_internal_process_finish() invokes the completion callback
+     * before it drains again -- so an occupied slot here means that
+     * pairing broke somewhere.  Replace rather than leak, but do not
+     * paper over it silently.
+     */
+    tt = (TurnTyping *)g_object_steal_data(G_OBJECT(session),
+                                           TURN_TYPING_KEY);
+    if (tt != NULL) {
+        g_warning("Session '%s': typing indicator from the previous "
+                  "turn was still armed at the next turn's start",
+                  lc_session_get_session_key(session));
+        turn_typing_free(tt);
     }
 
-    if (data->room_id == NULL)
+    tt = g_slice_new0(TurnTyping);
+    g_weak_ref_init(&tt->app, self);
+    tt->channel_id = g_strdup(lc_inbound_message_get_channel_id(msg));
+    tt->room_id    = g_strdup(lc_inbound_message_get_room_id(msg));
+
+    lc_channel_set_typing(channel, tt->room_id, TRUE);
+
+    /*
+     * Attached to the context this drain is dispatching on -- captured
+     * here, in the function that attaches the source, exactly as the
+     * session's own turn watchdog does.  g_timeout_add() would take the
+     * global default, which under an embedded app is a loop this code
+     * does not run on.
+     */
+    tt->refresh = g_timeout_source_new(TYPING_REFRESH_MS);
+    g_source_set_callback(tt->refresh, on_turn_typing_refresh, tt, NULL);
+    g_source_attach(tt->refresh, g_main_context_get_thread_default());
+
+    g_object_set_data_full(G_OBJECT(session), TURN_TYPING_KEY, tt,
+                           turn_typing_free);
+}
+
+/*
+ * Drops the in-flight turn's typing indicator: cancels the refresh and
+ * sends typing=false.  A session with no armed indicator -- a turn for
+ * a roomless message, a queue-overflow rejection that never became a
+ * turn -- is a quiet no-op, where the old per-message version sent a
+ * typing=false for turns that had never typed.
+ */
+static void
+turn_typing_stop(
+    LcApp     *app,
+    LcSession *session
+){
+    TurnTyping *tt;
+    LcChannel  *channel;
+
+    tt = (TurnTyping *)g_object_steal_data(G_OBJECT(session),
+                                           TURN_TYPING_KEY);
+    if (tt == NULL)
         return;
 
-    /* Send typing=false */
     channel = lc_channel_manager_get_channel(app->channel_manager,
-                                             data->channel_id);
+                                             tt->channel_id);
     if (channel != NULL)
-        lc_channel_set_typing(channel, data->room_id, FALSE);
+        lc_channel_set_typing(channel, tt->room_id, FALSE);
+
+    turn_typing_free(tt);
 }
 
 /* ------------------------------------------------------------------ */
@@ -5382,8 +5455,13 @@ dispatch_to_ai_session(
 		                               "session_dispatch", evt);
 	}
 
-	/* Show typing indicator while the AI processes the message */
-	start_typing_indicator(channel, data);
+	/*
+	 * No typing indicator here.  This is where the message joins the
+	 * session's queue; the indicator rises when its turn actually
+	 * starts, from the session's ::turn-started signal.  Raised here,
+	 * a message queued behind another room's turn announced a turn
+	 * that had not begun -- see on_session_turn_started().
+	 */
 
 	/* Start "still working" progress timer (respects per-room config) */
 	start_progress_timer(self, data);
@@ -5642,6 +5720,22 @@ process_msg_after_stt(SttCtx *ctx, gchar *transcript)
         /* ctx still owns filtered_msg; stt_ctx_free handles cleanup */
         stt_ctx_free(ctx);
         return;
+    }
+
+    /*
+     * The typing indicator follows the turn, and only the session knows
+     * when a queued message's turn begins -- so it tells us.  Connected
+     * once per session; the flag rather than the metadata block below,
+     * because a session first touched by the dashboard already has its
+     * metadata and still needs the hook the first time a channel
+     * message reaches it.
+     */
+    if (g_object_get_data(G_OBJECT(session), "lc-app-typing-hooked")
+        == NULL) {
+        g_object_set_data(G_OBJECT(session), "lc-app-typing-hooked",
+                          GINT_TO_POINTER(1));
+        g_signal_connect(session, "turn-started",
+                         G_CALLBACK(on_session_turn_started), self);
     }
 
     /* Populate session metadata on first use */
@@ -7868,8 +7962,8 @@ on_process_message_finish(
     if (app == NULL)
         goto out;
 
-    /* Stop typing indicator -- response is ready or failed */
-    stop_typing_indicator(app, data);
+    /* Stop the turn's typing indicator -- response is ready or failed */
+    turn_typing_stop(app, session);
 
     /* Stop progress timer */
     stop_progress_timer(data);

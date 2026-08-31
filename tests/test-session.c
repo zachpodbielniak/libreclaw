@@ -1326,6 +1326,116 @@ test_session_watchdog_cancels_stuck_turn(void)
     g_unlink(script_path);
 }
 
+typedef struct
+{
+    guint  count;
+    gchar *rooms[8];
+} TurnStartLog;
+
+static void
+on_turn_started_log(
+    LcSession        *session,
+    LcInboundMessage *msg,
+    gpointer          user_data
+){
+    TurnStartLog *log = user_data;
+
+    (void)session;
+
+    if (log->count < 8)
+        log->rooms[log->count] =
+            g_strdup(lc_inbound_message_get_room_id(msg));
+
+    log->count++;
+}
+
+/**
+ * test_session_turn_started_fires_at_drain:
+ *
+ * ::turn-started marks a turn beginning, not a message arriving.  The
+ * two were the same moment while every routing mode keyed sessions on
+ * the room; under LC_ROUTING_MODE_AGENT one session drains messages
+ * from every room, and anything armed at enqueue (the typing
+ * indicator was) described turns that had not started.  So: the first
+ * message's turn starts inside the enqueue call (empty queue), the
+ * second's must NOT be announced while the first is still running,
+ * and when it finally starts it must carry the second message's own
+ * room -- the per-turn room is the whole point.
+ */
+static void
+test_session_turn_started_fires_at_drain(void)
+{
+    g_autoptr(LcSession) session = NULL;
+    g_autofree gchar *script_path = NULL;
+    LcInboundMessage *msg;
+    TurnStartLog log = { 0, { NULL } };
+    WatchdogTurnResult first  = { FALSE, NULL, NULL };
+    WatchdogTurnResult second = { FALSE, NULL, NULL };
+    GLogLevelFlags old_fatal;
+    guint i;
+
+    /* A "claude" that wedges until the 1 s watchdog ends each turn. */
+    script_path = g_build_filename(g_get_tmp_dir(),
+                                   "lc-test-fake-claude-turns.sh", NULL);
+    g_assert_true(g_file_set_contents(script_path,
+                                      "#!/bin/sh\nsleep 100\n", -1,
+                                      NULL));
+    g_assert_cmpint(g_chmod(script_path, 0755), ==, 0);
+    g_setenv("CLAUDE_CODE_PATH", script_path, TRUE);
+
+    session = lc_session_new("test:turn-started", "sonnet",
+                             "sys", "/tmp");
+    lc_session_set_watchdog_timeout(session, 1);
+    g_signal_connect(session, "turn-started",
+                     G_CALLBACK(on_turn_started_log), &log);
+
+    old_fatal = g_log_set_always_fatal(G_LOG_FATAL_MASK);
+
+    /* First message: the queue is empty, so its turn starts inside the
+     * enqueue call -- one emission, carrying its room. */
+    msg = lc_inbound_message_new("test", "@user:test", NULL,
+                                 "!room-a:test", NULL, "hello", 0);
+    lc_session_process_message_async(session, msg, NULL,
+                                     on_watchdog_turn_finish, &first);
+    lc_inbound_message_free(msg);
+
+    g_assert_cmpuint(log.count, ==, 1);
+    g_assert_cmpstr(log.rooms[0], ==, "!room-a:test");
+
+    /* Second message, another room, queued behind the running turn.
+     * This is the assertion that tells drain from enqueue: nothing may
+     * be announced for it yet. */
+    msg = lc_inbound_message_new("test", "@peer:test", NULL,
+                                 "!room-b:test", NULL, "second", 0);
+    lc_session_process_message_async(session, msg, NULL,
+                                     on_watchdog_turn_finish, &second);
+    lc_inbound_message_free(msg);
+
+    g_assert_cmpuint(log.count, ==, 1);
+
+    /* The first turn ends (watchdog), and the drain that follows its
+     * completion callback starts the second -- with room B, not a
+     * leftover of room A. */
+    pump_until_done(&first.done, 30 * G_USEC_PER_SEC);
+    g_assert_true(first.done);
+    g_clear_error(&first.error);
+
+    g_assert_cmpuint(log.count, ==, 2);
+    g_assert_cmpstr(log.rooms[1], ==, "!room-b:test");
+
+    pump_until_done(&second.done, 30 * G_USEC_PER_SEC);
+    g_assert_true(second.done);
+    g_clear_error(&second.error);
+
+    g_log_set_always_fatal(old_fatal);
+
+    for (i = 0; i < log.count && i < 8; i++)
+        g_free(log.rooms[i]);
+
+    g_unsetenv("CLAUDE_CODE_PATH");
+    g_unlink(script_path);
+}
+
 /*
  * The reported bug, end to end.
  *
@@ -1616,6 +1726,8 @@ main(int argc, char *argv[])
                     test_session_watchdog_defaults);
     g_test_add_func("/session/watchdog/cancels-stuck-turn",
                     test_session_watchdog_cancels_stuck_turn);
+    g_test_add_func("/session/turn-started/fires-at-drain-not-enqueue",
+                    test_session_turn_started_fires_at_drain);
 
     return g_test_run();
 }

@@ -69,8 +69,6 @@ This is the complete path a message takes from arrival to response.
          │           │ 2. Run inbound LcMessageFilter chain
          │           │    (priority-sorted, may modify/drop)
          │           │
-         │           │ 3. Send typing=true (+ 25s refresh timer)
-         │           │
          │           ▼
          │       LcRouter
          │       (resolve session key)
@@ -87,6 +85,10 @@ This is the complete path a message takes from arrival to response.
          │           ▼
          │      LcSession
          │    (queued, sequential processing)
+         │           │
+         │           │ 3. ::turn-started as each message is
+         │           │    drained → typing=true for *its* room
+         │           │    (+ 25s refresh timer)
          │           │
          │           ▼
          │  AiClaudeCodeClient / AiOpenCodeClient

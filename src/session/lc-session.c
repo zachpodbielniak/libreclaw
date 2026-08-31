@@ -139,6 +139,13 @@ enum {
 
 static GParamSpec *properties[N_PROPERTIES] = { NULL };
 
+enum {
+    SIGNAL_TURN_STARTED,
+    N_SIGNALS
+};
+
+static guint signals[N_SIGNALS] = { 0 };
+
 G_DEFINE_FINAL_TYPE(LcSession, lc_session, G_TYPE_OBJECT)
 
 /* ========================================================================= */
@@ -345,6 +352,35 @@ lc_session_class_init(LcSessionClass *klass)
                           G_PARAM_STATIC_STRINGS);
 
     g_object_class_install_properties(object_class, N_PROPERTIES, properties);
+
+    /**
+     * LcSession::turn-started:
+     * @self: the session
+     * @msg: (type LcInboundMessage): the message this turn is answering
+     *
+     * Emitted when a queued message is taken off the queue and its turn
+     * actually begins -- not when the message arrived.  The two moments
+     * were interchangeable while every routing mode keyed sessions on
+     * the room, because a session's queue then held one conversation.
+     * Under %LC_ROUTING_MODE_AGENT one session serves every room, so
+     * anything that describes "the turn" -- a typing indicator above
+     * all -- must fire here, per drained message, or it describes the
+     * arrival order instead: typing raised at enqueue for room B while
+     * room A's turn was still running told every observer that B's turn
+     * had begun, and clawtilla's per-room turn machinery armed itself
+     * from exactly that edge.
+     *
+     * The message is owned by the session's queue and valid only for
+     * the duration of the emission; copy what outlives the handler.
+     */
+    signals[SIGNAL_TURN_STARTED] = g_signal_new(
+        "turn-started",
+        G_TYPE_FROM_CLASS(klass),
+        G_SIGNAL_RUN_LAST,
+        0, NULL, NULL, NULL,
+        G_TYPE_NONE,
+        1,
+        LC_TYPE_INBOUND_MESSAGE | G_SIGNAL_TYPE_STATIC_SCOPE);
 }
 
 static void
@@ -1734,6 +1770,14 @@ drain_next_message(LcSession *self)
         lc_inbound_message_get_room_id(qm->msg) != NULL)
         ai_cli_client_set_env(self->ai_client, "CLAWTILLA_ROOM_ID",
                               lc_inbound_message_get_room_id(qm->msg));
+
+    /*
+     * The same enqueue-versus-drain distinction as the environment
+     * block above, exposed as a signal: this is the moment the turn
+     * for qm->msg begins, and it is the only moment a per-turn side
+     * effect -- the typing indicator, most of all -- may start.
+     */
+    g_signal_emit(self, signals[SIGNAL_TURN_STARTED], 0, qm->msg);
 
     g_info("Session '%s': processing message (remaining in queue: %u)",
            self->session_key,
