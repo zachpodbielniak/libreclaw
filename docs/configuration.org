@@ -90,7 +90,8 @@ session:
   max_sessions: 10
   timeout_minutes: 30
   persist_dir: "~/.libreclaw/sessions"
-  # routing_mode: "sender_room"  # or "room" for shared per-room sessions
+  # routing_mode: "sender-room"  # or "room" (shared per-room session),
+  #                               # or "agent" (one session for everything)
   # command_allowed_users:
   #   - "@admin:matrix.example.com"
 
@@ -918,7 +919,7 @@ Controls AI session lifecycle and persistence.
 | =max_sessions=          | integer         | no       | =10=            | Maximum number of concurrent AI sessions. New messages for a new session key are rejected with =LC_ERROR_SESSION_LIMIT= when the limit is reached.                                                                                                                                        |
 | =timeout_minutes=       | integer         | no       | =30=            | Inactivity timeout in minutes. Sessions with no activity for this long are reaped (closed and removed). The reaper runs every 60 seconds. Set to =-1= to disable expiration (sessions never timeout).                                                                                     |
 | =persist_dir=           | string          | no       | ---             | Directory where =sessions.yaml= is stored for session persistence across restarts. Tilde-expanded. If omitted, sessions are not persisted.                                                                                                                                                |
-| =routing_mode=          | string          | no       | ="sender_room"= | Controls how messages are mapped to AI sessions. ="sender_room"= creates one session per sender per room. ="room"= creates one shared session per room (all senders share it). DMs always fall back to per-sender regardless of mode. Unknown values warn and default to ="sender_room"=. |
+| =routing_mode=          | string          | no       | ="sender-room"= | Controls how messages are mapped to AI sessions. ="sender-room"= (also accepted as the legacy ="sender_room"=) creates one session per sender per room. ="room"= creates one shared session per room (all senders share it). ="agent"= creates a single session for the whole channel -- every room and every sender shares it, which is the right shape for an orchestrator carrying one operator's intent across many conversations, at the cost of processing one message at a time. DMs fall back to per-sender in the room modes; =agent= collapses them too. Unknown values warn and default to ="sender-room"=. Changing the mode changes every session key, so existing sessions are left behind (archived, not lost) and each conversation starts a fresh context once. |
 | =command_allowed_users= | list of strings | no       | ---             | Matrix user IDs allowed to run session management commands (=!list_sessions=, =!close_session=, =!switch_session=, =!rm_session=). If omitted, these commands are hidden and unavailable to all users.                                                                                    |
 | =watchdog_timeout_seconds= | integer      | no       | =1200=          | (Since 0.23.3) Turn watchdog: cancel any AI turn still in flight after this many seconds. A session's single-flight lock only releases when the turn's worker returns, so a wedged turn (hung subprocess, dead network) would otherwise freeze the session forever with messages queueing silently until a restart. On expiry the turn's cancellable fires, the worker unwinds with an error, and the queued backlog drains. Must comfortably exceed the longest legitimate turn (the =claude-code-tmux= Stop-hook wait alone allows 10 minutes of transcript silence). =0= disables (not recommended).      |
 
@@ -961,17 +962,34 @@ Use =libreclaw --sessions= to inspect session state from the CLI without startin
 *** Session Keys
 Sessions are identified by a composite key whose format depends on the =routing_mode=:
 
-*=sender_room=* (default):
+*=sender-room=* (default):
 
 #+begin_example
-channel:room:sender[:thread]
+channel:room:sender
 #+end_example
 
 *=room=*:
 
 #+begin_example
-channel:room[:thread]
+channel:room
 #+end_example
+
+*=agent=*:
+
+#+begin_example
+channel:agent
+#+end_example
+
+The thread id never appears in a session key, in any mode -- it anchors
+Matrix replies and nothing else. This section used to show =[:thread]= on
+the room modes while the router had never appended it; anything wanting a
+session to itself has to differ in the channel, the room or the sender.
+
+A message may also carry a =session_peer=, which substitutes for the
+sender in the key without changing who the message is from. The clawtilla
+channel uses it on system notices, so a task-settle notice resumes the
+conversation the delegation lives in instead of opening a session keyed
+on the system's own name.
 
 Key components:
 

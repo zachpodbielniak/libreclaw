@@ -104,6 +104,7 @@ lc_routing_mode_get_type(void)
         static const GEnumValue values[] = {
             { LC_ROUTING_MODE_SENDER_ROOM, "LC_ROUTING_MODE_SENDER_ROOM", "sender-room" },
             { LC_ROUTING_MODE_ROOM, "LC_ROUTING_MODE_ROOM", "room" },
+            { LC_ROUTING_MODE_AGENT, "LC_ROUTING_MODE_AGENT", "agent" },
             { 0, NULL, NULL }
         };
         GType g_define_type_id = g_enum_register_static("LcRoutingMode", values);

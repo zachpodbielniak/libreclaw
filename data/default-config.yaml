@@ -668,9 +668,11 @@ session:
   max_sessions: 10
   timeout_minutes: 30          # set to -1 to disable session expiration
   persist_dir: "~/.libreclaw/sessions"
-  # routing_mode: "sender_room"
-  #   "sender_room" (default) - one session per sender per room
+  # routing_mode: "sender-room"
+  #   "sender-room" (default) - one session per sender per room
   #   "room"                  - one shared session per room (all users share it)
+  #   "agent"                 - one session for the whole channel: every room
+  #                             and sender shares it (orchestrators want this)
   # max_queue_depth: 0         # max messages queued per session (0 = unlimited)
   # queue_overflow: "reject"   # "reject" (drop new) or "drop_oldest"
 

@@ -82,6 +82,53 @@ void          lc_inbound_message_add_attachment(LcInboundMessage     *msg,
 GPtrArray *   lc_inbound_message_get_attachments(const LcInboundMessage *msg);
 
 /**
+ * lc_inbound_message_with_body:
+ * @msg: the message to derive from
+ * @body: the replacement body
+ *
+ * Returns a copy of @msg carrying @body and everything else intact --
+ * attachments, session_peer, the lot.  The body-rewrite stages between
+ * a channel and the router (hooks, STT, skills, directive stripping)
+ * each rebuilt the message through lc_inbound_message_new() and copied
+ * the fields they remembered: three of six dropped the attachments,
+ * and none could know about a field added later.  A derived message
+ * goes through here so the next field survives every stage without
+ * every stage learning about it.
+ *
+ * Returns: (transfer full): a new #LcInboundMessage
+ */
+LcInboundMessage * lc_inbound_message_with_body(const LcInboundMessage *msg,
+                                                const gchar            *body);
+
+/**
+ * lc_inbound_message_set_session_peer:
+ * @msg: an #LcInboundMessage
+ * @session_peer: (nullable): the counterparty whose conversation this
+ *   message belongs to, or %NULL for the sender's own
+ *
+ * Names the conversation a message is part of when that is not the
+ * conversation with its sender.  The router then keys the session on
+ * @session_peer instead of the sender, so a system notice about a
+ * delegation resumes the conversation the delegation lives in rather
+ * than opening a fresh session keyed on the system's own name -- which
+ * is a context holding nothing but the notice.
+ *
+ * It affects routing only: the sender is still who the message says it
+ * is from, and the transcript keeps that.
+ */
+void          lc_inbound_message_set_session_peer(LcInboundMessage *msg,
+                                                  const gchar      *session_peer);
+
+/**
+ * lc_inbound_message_get_session_peer:
+ * @msg: an #LcInboundMessage
+ *
+ * Returns: (transfer none) (nullable): the conversation counterparty
+ *   set with lc_inbound_message_set_session_peer(), or %NULL
+ */
+const gchar * lc_inbound_message_get_session_peer(const LcInboundMessage *msg);
+
+/**
  * lc_outbound_message_new:
  * @channel_id: the target channel identifier
  * @target_room: (nullable): the target room identifier

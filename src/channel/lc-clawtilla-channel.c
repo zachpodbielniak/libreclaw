@@ -138,6 +138,7 @@ handle_chat_message(LcClawtillaChannel *self, JsonObject *payload)
     const gchar *sender_name = NULL;
     const gchar *body = NULL;
     const gchar *thread_id = NULL;
+    const gchar *session_peer = NULL;
 
     if (payload == NULL)
         return;
@@ -152,6 +153,8 @@ handle_chat_message(LcClawtillaChannel *self, JsonObject *payload)
         body = json_object_get_string_member(payload, "body");
     if (json_object_has_member(payload, "thread_id"))
         thread_id = json_object_get_string_member(payload, "thread_id");
+    if (json_object_has_member(payload, "session_peer"))
+        session_peer = json_object_get_string_member(payload, "session_peer");
 
     /* A frame with no body has nothing for the agent to act on. */
     if (body == NULL)
@@ -164,6 +167,17 @@ handle_chat_message(LcClawtillaChannel *self, JsonObject *payload)
                                      thread_id,
                                      body,
                                      g_get_real_time() / G_USEC_PER_SEC);
+
+    /*
+     * Which conversation the message belongs to, when that is not the
+     * conversation with its sender.  The daemon stamps this on system
+     * notices so the router resumes the session the notice is about --
+     * without it a task-settle notice, sent as "clawtilla", allocated a
+     * brand-new session per room and then acted from a context holding
+     * nothing but itself.
+     */
+    if (session_peer != NULL)
+        lc_inbound_message_set_session_peer(message, session_peer);
 
     g_signal_emit_by_name(LC_CHANNEL(self), "message-received", message);
 }

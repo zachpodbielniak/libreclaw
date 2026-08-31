@@ -367,6 +367,174 @@ test_router_empty_room_treated_as_dm(void)
 }
 
 /* ========================================================================= */
+/* agent mode and session_peer                                               */
+/* ========================================================================= */
+
+/**
+ * test_router_agent_mode_one_key_for_everything:
+ *
+ * Agent mode is the escape hatch from partitioned context: every room
+ * and every sender on a channel resolves to the same key, DMs included,
+ * so the agent is a single conversation.  Three messages that would be
+ * three sessions under sender_room must be one.
+ */
+static void
+test_router_agent_mode_one_key_for_everything(void)
+{
+    g_autoptr(LcRouter) router = NULL;
+    LcInboundMessage   *operator_msg;
+    LcInboundMessage   *peer_msg;
+    LcInboundMessage   *dm_msg;
+    g_autofree gchar   *operator_key = NULL;
+    g_autofree gchar   *peer_key = NULL;
+    g_autofree gchar   *dm_key = NULL;
+
+    router = lc_router_new(LC_ROUTING_MODE_AGENT);
+
+    operator_msg = lc_inbound_message_new(
+        "clawtilla", "user", NULL, "dm:chief:user", NULL, "hello", 0);
+    peer_msg = lc_inbound_message_new(
+        "clawtilla", "oryx", NULL, "dm:chief:oryx", NULL, "report", 0);
+    dm_msg = lc_inbound_message_new(
+        "clawtilla", "user", NULL, NULL, NULL, "no room at all", 0);
+
+    operator_key = lc_router_resolve_session_key(router, operator_msg);
+    peer_key     = lc_router_resolve_session_key(router, peer_msg);
+    dm_key       = lc_router_resolve_session_key(router, dm_msg);
+
+    g_assert_cmpstr(operator_key, ==, "clawtilla:agent");
+    g_assert_cmpstr(peer_key, ==, operator_key);
+    g_assert_cmpstr(dm_key, ==, operator_key);
+
+    lc_inbound_message_free(operator_msg);
+    lc_inbound_message_free(peer_msg);
+    lc_inbound_message_free(dm_msg);
+}
+
+/**
+ * test_router_agent_mode_separates_channels:
+ *
+ * "One session per agent" is really one per channel: two channels on
+ * one process stay apart, so a Matrix room cannot land in the
+ * clawtilla conversation.
+ */
+static void
+test_router_agent_mode_separates_channels(void)
+{
+    g_autoptr(LcRouter) router = NULL;
+    LcInboundMessage   *a;
+    LcInboundMessage   *b;
+    g_autofree gchar   *key_a = NULL;
+    g_autofree gchar   *key_b = NULL;
+
+    router = lc_router_new(LC_ROUTING_MODE_AGENT);
+
+    a = lc_inbound_message_new("clawtilla", "user", NULL, "dm:chief:user",
+                               NULL, "hi", 0);
+    b = lc_inbound_message_new("matrix", "@user:example.com", NULL,
+                               "!room:example.com", NULL, "hi", 0);
+
+    key_a = lc_router_resolve_session_key(router, a);
+    key_b = lc_router_resolve_session_key(router, b);
+
+    g_assert_cmpstr(key_a, !=, key_b);
+
+    lc_inbound_message_free(a);
+    lc_inbound_message_free(b);
+}
+
+/**
+ * test_router_session_peer_substitutes_for_the_sender:
+ *
+ * A system notice is *from* clawtilla but *about* a conversation.
+ * Keyed on its literal sender it allocated a fresh session per room --
+ * a context holding nothing but the notice.  With session_peer set,
+ * the key must be exactly the one the conversation already has, and
+ * the sender field must be untouched: guards and transcripts still see
+ * who wrote it.
+ */
+static void
+test_router_session_peer_substitutes_for_the_sender(void)
+{
+    g_autoptr(LcRouter) router = NULL;
+    LcInboundMessage   *conversation;
+    LcInboundMessage   *notice;
+    g_autofree gchar   *conversation_key = NULL;
+    g_autofree gchar   *notice_key = NULL;
+
+    router = lc_router_new(LC_ROUTING_MODE_SENDER_ROOM);
+
+    conversation = lc_inbound_message_new(
+        "clawtilla", "user", NULL, "dm:chief:user", NULL, "do the thing", 0);
+
+    notice = lc_inbound_message_new(
+        "clawtilla", "clawtilla", NULL, "dm:chief:user", NULL,
+        "[clawtilla] Task t1 is finished.", 0);
+    lc_inbound_message_set_session_peer(notice, "user");
+
+    conversation_key = lc_router_resolve_session_key(router, conversation);
+    notice_key       = lc_router_resolve_session_key(router, notice);
+
+    g_assert_cmpstr(notice_key, ==, conversation_key);
+    g_assert_cmpstr(lc_inbound_message_get_sender_id(notice), ==,
+                    "clawtilla");
+
+    lc_inbound_message_free(conversation);
+    lc_inbound_message_free(notice);
+}
+
+/**
+ * test_router_session_peer_survives_a_copy:
+ *
+ * The app filters and copies inbound messages before resolving them
+ * (pre_receive hooks rebuild the message), so a session_peer dropped
+ * by lc_inbound_message_copy() would pass every direct router test and
+ * still fragment in the product.
+ */
+static void
+test_router_session_peer_survives_a_copy(void)
+{
+    LcInboundMessage *msg;
+    LcInboundMessage *copy;
+
+    msg = lc_inbound_message_new(
+        "clawtilla", "clawtilla", NULL, "dm:chief:user", NULL, "notice", 0);
+    lc_inbound_message_set_session_peer(msg, "user");
+
+    copy = lc_inbound_message_copy(msg);
+
+    g_assert_cmpstr(lc_inbound_message_get_session_peer(copy), ==, "user");
+
+    lc_inbound_message_free(msg);
+    lc_inbound_message_free(copy);
+}
+
+/**
+ * test_router_session_peer_without_room_keys_the_dm:
+ *
+ * The DM fallback substitutes too: a notice with no room and a
+ * session_peer joins that peer's DM session rather than the system's.
+ */
+static void
+test_router_session_peer_without_room_keys_the_dm(void)
+{
+    g_autoptr(LcRouter) router = NULL;
+    LcInboundMessage   *notice;
+    g_autofree gchar   *key = NULL;
+
+    router = lc_router_new(LC_ROUTING_MODE_SENDER_ROOM);
+
+    notice = lc_inbound_message_new(
+        "clawtilla", "clawtilla", NULL, NULL, NULL, "notice", 0);
+    lc_inbound_message_set_session_peer(notice, "user");
+
+    key = lc_router_resolve_session_key(router, notice);
+    g_assert_cmpstr(key, ==, "clawtilla:dm:user");
+
+    lc_inbound_message_free(notice);
+}
+
+/* ========================================================================= */
 /* main                                                                      */
 /* ========================================================================= */
 
@@ -402,6 +570,18 @@ main(int argc, char *argv[])
                     test_router_special_chars_in_ids);
     g_test_add_func("/router/empty-room-treated-as-dm",
                     test_router_empty_room_treated_as_dm);
+
+    /* agent mode and session_peer */
+    g_test_add_func("/router/agent-mode-one-key-for-everything",
+                    test_router_agent_mode_one_key_for_everything);
+    g_test_add_func("/router/agent-mode-separates-channels",
+                    test_router_agent_mode_separates_channels);
+    g_test_add_func("/router/session-peer-substitutes-for-the-sender",
+                    test_router_session_peer_substitutes_for_the_sender);
+    g_test_add_func("/router/session-peer-survives-a-copy",
+                    test_router_session_peer_survives_a_copy);
+    g_test_add_func("/router/session-peer-without-room-keys-the-dm",
+                    test_router_session_peer_without_room_keys_the_dm);
 
     return g_test_run();
 }

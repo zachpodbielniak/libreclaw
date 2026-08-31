@@ -81,7 +81,22 @@ lc_router_new(LcRoutingMode mode)
  *   - Without room: falls back to "channel:dm:sender" (DMs are
  *     inherently per-sender)
  *
- * The thread never appears, in either mode. This block used to say it
+ * LC_ROUTING_MODE_AGENT:
+ *   - Always:       "channel:agent" -- every room and every sender on
+ *     a channel shares one session, so the agent is a single
+ *     conversation.  There is no DM fallback: collapsing the DMs too
+ *     is the point of the mode.
+ *
+ * A message may carry a session_peer, which substitutes for the sender
+ * wherever the sender would appear in the key.  It exists for system
+ * notices: a task-settle notice is *from* the system but *about* a
+ * conversation, and keying it on its literal sender allocated a fresh
+ * session per (room, system) pair -- a context holding nothing but the
+ * notice, which then acted on it with none of the conversation behind
+ * it.  The sender field is untouched; guards and transcripts still see
+ * who wrote it.
+ *
+ * The thread never appears, in any mode. This block used to say it
  * was appended, directly above the NOTE below saying it is excluded on
  * purpose -- so the two halves of one comment disagreed, and the half
  * that reads like a specification is the one people believed. It cost a
@@ -92,7 +107,7 @@ lc_router_new(LcRoutingMode mode)
  *
  * Anything wanting a session to itself has to differ in the channel,
  * the room or the sender. /router/resolve-with-thread and
- * /router/room-mode-with-thread pin that in both modes, and were
+ * /router/room-mode-with-thread pin that, and were
  * asserting the truth throughout -- a doc can contradict a passing test
  * indefinitely, because nothing compares them.
  *
@@ -117,12 +132,32 @@ lc_router_resolve_session_key(
     sender_id  = lc_inbound_message_get_sender_id(msg);
 
     /*
+     * A session_peer stands in for the sender in the key -- and only
+     * in the key.  See the function comment for why.
+     */
+    if (lc_inbound_message_get_session_peer(msg) != NULL)
+        sender_id = lc_inbound_message_get_session_peer(msg);
+
+    /*
      * NOTE: thread_id is intentionally NOT used in session keys.
      * It exists solely to anchor Matrix replies (m.in_reply_to) back
      * to the triggering event.  Routing is always per-sender-per-room
      * (or per-room) so that all messages from a user in a room share
      * one AI session regardless of which event triggered them.
      */
+
+    /*
+     * Agent mode collapses everything, DMs included, before the DM
+     * fallback below can split them back out per sender.
+     */
+    if (self->mode == LC_ROUTING_MODE_AGENT) {
+        g_autofree gchar *key = NULL;
+
+        key = g_strdup_printf("%s:agent", channel_id);
+
+        g_debug("Router: agent mode -> session key '%s'", key);
+        return g_steal_pointer(&key);
+    }
 
     /* DMs always fall back to per-sender regardless of mode */
     if (room_id == NULL) {

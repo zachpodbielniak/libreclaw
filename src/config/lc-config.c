@@ -1737,7 +1737,9 @@ lc_config_get_database_credentials_file(LcConfig *self)
  * @self: an #LcConfig
  *
  * Retrieves the "routing_mode" string from the "session" section.
- * Recognized values are "sender_room" and "room". Defaults to
+ * Recognized values are "sender-room", "room" and "agent" -- the
+ * #LcRoutingMode nicknames -- plus "sender_room", the spelling this
+ * key documented before the nicknames existed.  Defaults to
  * LC_ROUTING_MODE_SENDER_ROOM if not present or unrecognized.
  *
  * Returns: the #LcRoutingMode value
@@ -1763,11 +1765,22 @@ lc_config_get_routing_mode(LcConfig *self)
     if (g_str_equal(raw, "room"))
         return LC_ROUTING_MODE_ROOM;
 
-    if (g_str_equal(raw, "sender_room"))
+    if (g_str_equal(raw, "agent"))
+        return LC_ROUTING_MODE_AGENT;
+
+    /*
+     * Both spellings, deliberately.  The underscore form is what this
+     * key documented first; the hyphen form is the enum's own nickname,
+     * which is what a downstream config generator walking
+     * lc_routing_mode_get_type() emits.  Accepting only one of them
+     * turns the other into a warning that silently reverts the mode.
+     */
+    if (g_str_equal(raw, "sender_room") || g_str_equal(raw, "sender-room"))
         return LC_ROUTING_MODE_SENDER_ROOM;
 
     g_warning("session.routing_mode: unknown value '%s', "
-              "defaulting to 'sender_room'", raw);
+              "defaulting to 'sender_room' (recognized: sender-room, "
+              "room, agent)", raw);
     return LC_ROUTING_MODE_SENDER_ROOM;
 }
 

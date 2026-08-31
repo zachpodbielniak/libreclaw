@@ -21,6 +21,7 @@ struct _LcInboundMessage
     gchar     *room_id;
     gchar     *thread_id;
     gchar     *body;
+    gchar     *session_peer;
     gint64     timestamp;
     GPtrArray *attachments;
     gint       ref_count;
@@ -78,6 +79,8 @@ lc_inbound_message_copy(const LcInboundMessage *msg)
                         lc_attachment_copy(g_ptr_array_index(msg->attachments, i)));
     }
 
+    copy->session_peer = g_strdup(msg->session_peer);
+
     return copy;
 }
 
@@ -93,6 +96,7 @@ lc_inbound_message_free(LcInboundMessage *msg)
     g_free(msg->room_id);
     g_free(msg->thread_id);
     g_free(msg->body);
+    g_free(msg->session_peer);
     g_ptr_array_unref(msg->attachments);
     g_free(msg);
 }
@@ -161,6 +165,40 @@ lc_inbound_message_get_attachments(const LcInboundMessage *msg)
 {
     g_return_val_if_fail(msg != NULL, NULL);
     return msg->attachments;
+}
+
+LcInboundMessage *
+lc_inbound_message_with_body(const LcInboundMessage *msg,
+                             const gchar            *body)
+{
+    LcInboundMessage *derived;
+
+    g_return_val_if_fail(msg != NULL, NULL);
+    g_return_val_if_fail(body != NULL, NULL);
+
+    derived = lc_inbound_message_copy(msg);
+
+    g_free(derived->body);
+    derived->body = g_strdup(body);
+
+    return derived;
+}
+
+void
+lc_inbound_message_set_session_peer(LcInboundMessage *msg,
+                                    const gchar      *session_peer)
+{
+    g_return_if_fail(msg != NULL);
+
+    g_free(msg->session_peer);
+    msg->session_peer = g_strdup(session_peer);
+}
+
+const gchar *
+lc_inbound_message_get_session_peer(const LcInboundMessage *msg)
+{
+    g_return_val_if_fail(msg != NULL, NULL);
+    return msg->session_peer;
 }
 
 /* ========================================================================= */

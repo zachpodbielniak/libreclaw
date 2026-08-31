@@ -271,6 +271,52 @@ test_inbound_chat_becomes_a_message(void)
     fixture_teardown(&fixture);
 }
 
+/*
+ * A frame naming the conversation carries it through to the message.
+ *
+ * The daemon stamps session_peer on system notices so the router keys
+ * them into the conversation they are about rather than allocating a
+ * fresh session per (room, system) pair.  The channel is the only
+ * thing between the frame and the router, so a member it drops here is
+ * a fix that tests green at both ends and reaches nobody.
+ */
+static void
+test_inbound_session_peer_reaches_the_message(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(LcClawtillaChannel) channel = NULL;
+    g_autoptr(JsonObject) hello = NULL;
+    InboundCapture capture = { 0 };
+
+    fixture_setup(&fixture);
+    capture.fixture = &fixture;
+
+    channel = lc_clawtilla_channel_new(fixture.socket_path, "chief");
+    g_signal_connect(channel, "message-received",
+                     G_CALLBACK(on_message_received), &capture);
+
+    lc_channel_connect_async(LC_CHANNEL(channel), NULL, NULL, NULL);
+    g_assert_true(pump_until(have_connection, &fixture, 2000));
+    hello = read_frame(&fixture, NULL);
+
+    write_frame(&fixture,
+        "{\"v\":1,\"kind\":\"chat.message_in\",\"payload\":{"
+        "\"room_id\":\"dm:chief:user\",\"sender\":\"clawtilla\","
+        "\"session_peer\":\"user\","
+        "\"body\":\"[clawtilla] Task task-1 is finished.\""
+        "}}");
+
+    g_assert_true(pump_until(have_message, &capture, 2000));
+
+    g_assert_cmpstr(lc_inbound_message_get_sender_id(capture.received),
+                    ==, "clawtilla");
+    g_assert_cmpstr(lc_inbound_message_get_session_peer(capture.received),
+                    ==, "user");
+
+    lc_inbound_message_free(capture.received);
+    fixture_teardown(&fixture);
+}
+
 /* Sending puts a chat.message_out on the wire with the agent as sender. */
 static void
 test_outbound_message_is_sent(void)
@@ -445,6 +491,8 @@ main(int argc, char *argv[])
     g_test_add_func("/clawtilla-channel/hello", test_hello_names_the_agent);
     g_test_add_func("/clawtilla-channel/inbound-chat",
                     test_inbound_chat_becomes_a_message);
+    g_test_add_func("/clawtilla-channel/inbound-session-peer",
+                    test_inbound_session_peer_reaches_the_message);
     g_test_add_func("/clawtilla-channel/outbound", test_outbound_message_is_sent);
     g_test_add_func("/clawtilla-channel/ping", test_ping_is_answered);
     g_test_add_func("/clawtilla-channel/unknown-frames",

@@ -2844,7 +2844,8 @@ lc_app_run(LcApp *self)
         self->router = lc_router_new(rmode);
 
         g_info("Router created: mode='%s'",
-               rmode == LC_ROUTING_MODE_ROOM ? "room" : "sender_room");
+               rmode == LC_ROUTING_MODE_ROOM  ? "room" :
+               rmode == LC_ROUTING_MODE_AGENT ? "agent" : "sender_room");
     }
 
     /* ---- 6. Set up channels based on config ---- */
@@ -5258,39 +5259,13 @@ dispatch_to_ai_session(
 
 	/* If guardian produced advisory context, inject it into the message */
 	if (guardian_context != NULL) {
-		gchar *new_body;
+		g_autofree gchar *new_body = NULL;
 
 		new_body = g_strdup_printf(
 		    "%s\n\n%s", guardian_context,
 		    lc_inbound_message_get_body(filtered_msg));
 
-		final_msg = lc_inbound_message_new(
-		    lc_inbound_message_get_channel_id(filtered_msg),
-		    lc_inbound_message_get_sender_id(filtered_msg),
-		    lc_inbound_message_get_sender_name(filtered_msg),
-		    lc_inbound_message_get_room_id(filtered_msg),
-		    lc_inbound_message_get_thread_id(filtered_msg),
-		    new_body,
-		    lc_inbound_message_get_timestamp(filtered_msg)
-		);
-		g_free(new_body);
-
-		/* Copy attachments */
-		{
-			GPtrArray *atts;
-			guint      ai;
-
-			atts = lc_inbound_message_get_attachments(filtered_msg);
-			if (atts != NULL) {
-				for (ai = 0; ai < atts->len; ai++) {
-					lc_inbound_message_add_attachment(
-					    final_msg,
-					    lc_attachment_copy(
-					        (LcAttachment *)g_ptr_array_index(
-					            atts, ai)));
-				}
-			}
-		}
+		final_msg = lc_inbound_message_with_body(filtered_msg, new_body);
 	} else {
 		final_msg = lc_inbound_message_copy(filtered_msg);
 	}
@@ -5630,9 +5605,7 @@ process_msg_after_stt(SttCtx *ctx, gchar *transcript)
     /* Apply transcript to the message body if present */
     if (transcript != NULL) {
         LcInboundMessage *stt_msg;
-        gchar            *new_body;
-        GPtrArray        *old_atts;
-        guint             si;
+        g_autofree gchar *new_body = NULL;
 
         if (lc_inbound_message_get_body(filtered_msg) != NULL
             && lc_inbound_message_get_body(filtered_msg)[0] != '\0')
@@ -5647,27 +5620,7 @@ process_msg_after_stt(SttCtx *ctx, gchar *transcript)
                 transcript);
         }
 
-        stt_msg = lc_inbound_message_new(
-            lc_inbound_message_get_channel_id(filtered_msg),
-            lc_inbound_message_get_sender_id(filtered_msg),
-            lc_inbound_message_get_sender_name(filtered_msg),
-            lc_inbound_message_get_room_id(filtered_msg),
-            lc_inbound_message_get_thread_id(filtered_msg),
-            new_body,
-            lc_inbound_message_get_timestamp(filtered_msg)
-        );
-        g_free(new_body);
-
-        old_atts = lc_inbound_message_get_attachments(filtered_msg);
-        if (old_atts != NULL) {
-            for (si = 0; si < old_atts->len; si++) {
-                lc_inbound_message_add_attachment(
-                    stt_msg,
-                    lc_attachment_copy(
-                        (LcAttachment *)g_ptr_array_index(
-                            old_atts, si)));
-            }
-        }
+        stt_msg = lc_inbound_message_with_body(filtered_msg, new_body);
         lc_inbound_message_free(filtered_msg);
         filtered_msg = stt_msg;
         ctx->filtered_msg = stt_msg;  /* keep ctx in sync */
@@ -6012,23 +5965,12 @@ process_msg_after_hooks(
 
     /* Apply pre_receive hook output if any */
     if (hook_output != NULL) {
-        LcInboundMessage *augmented;
         g_autofree gchar *new_body = NULL;
 
         new_body = g_strdup_printf(
             "%s\n%s", hook_output, lc_inbound_message_get_body(msg));
 
-        augmented = lc_inbound_message_new(
-            lc_inbound_message_get_channel_id(msg),
-            lc_inbound_message_get_sender_id(msg),
-            lc_inbound_message_get_sender_name(msg),
-            lc_inbound_message_get_room_id(msg),
-            lc_inbound_message_get_thread_id(msg),
-            new_body,
-            lc_inbound_message_get_timestamp(msg)
-        );
-
-        filtered_msg = augmented;
+        filtered_msg = lc_inbound_message_with_body(msg, new_body);
     }
 
     /* ---- 1. Check command handlers (short-circuit) ---- */
@@ -7516,15 +7458,8 @@ process_msg_after_hooks(
                     "%s\n%s", output,
                     lc_inbound_message_get_body(filtered_msg));
 
-                augmented = lc_inbound_message_new(
-                    lc_inbound_message_get_channel_id(filtered_msg),
-                    lc_inbound_message_get_sender_id(filtered_msg),
-                    lc_inbound_message_get_sender_name(filtered_msg),
-                    lc_inbound_message_get_room_id(filtered_msg),
-                    lc_inbound_message_get_thread_id(filtered_msg),
-                    new_body,
-                    lc_inbound_message_get_timestamp(filtered_msg)
-                );
+                augmented = lc_inbound_message_with_body(filtered_msg,
+                                                         new_body);
 
                 lc_inbound_message_free(filtered_msg);
                 filtered_msg = augmented;
@@ -7592,15 +7527,8 @@ process_msg_after_hooks(
                 "%s\n%s", skill_content,
                 lc_inbound_message_get_body(filtered_msg));
 
-            augmented = lc_inbound_message_new(
-                lc_inbound_message_get_channel_id(filtered_msg),
-                lc_inbound_message_get_sender_id(filtered_msg),
-                lc_inbound_message_get_sender_name(filtered_msg),
-                lc_inbound_message_get_room_id(filtered_msg),
-                lc_inbound_message_get_thread_id(filtered_msg),
-                new_body,
-                lc_inbound_message_get_timestamp(filtered_msg)
-            );
+            augmented = lc_inbound_message_with_body(filtered_msg,
+                                                     new_body);
 
             lc_inbound_message_free(filtered_msg);
             filtered_msg = augmented;
@@ -7631,8 +7559,6 @@ process_msg_after_hooks(
 
         if (overrides != NULL) {
             LcInboundMessage *stripped_msg;
-            GPtrArray        *atts;
-            guint             ai;
             const gchar      *model_val;
             GHashTableIter    it;
             gpointer          k, v;
@@ -7712,27 +7638,12 @@ process_msg_after_hooks(
                 final_body = g_strdup(stripped_body);
             }
 
-            /* Replace filtered_msg with the stripped body, preserving attachments */
-            stripped_msg = lc_inbound_message_new(
-                lc_inbound_message_get_channel_id(filtered_msg),
-                lc_inbound_message_get_sender_id(filtered_msg),
-                lc_inbound_message_get_sender_name(filtered_msg),
-                lc_inbound_message_get_room_id(filtered_msg),
-                lc_inbound_message_get_thread_id(filtered_msg),
-                final_body,
-                lc_inbound_message_get_timestamp(filtered_msg)
-            );
+            /* Replace filtered_msg with the stripped body; everything
+             * else -- attachments, session_peer -- rides along. */
+            stripped_msg = lc_inbound_message_with_body(filtered_msg,
+                                                        final_body);
             g_free(final_body);
 
-            atts = lc_inbound_message_get_attachments(filtered_msg);
-            if (atts != NULL) {
-                for (ai = 0; ai < atts->len; ai++) {
-                    lc_inbound_message_add_attachment(
-                        stripped_msg,
-                        lc_attachment_copy(
-                            (LcAttachment *)g_ptr_array_index(atts, ai)));
-                }
-            }
             lc_inbound_message_free(filtered_msg);
             filtered_msg = stripped_msg;
 

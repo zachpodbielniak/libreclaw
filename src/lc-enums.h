@@ -83,12 +83,25 @@ typedef enum {
  * LcRoutingMode:
  * @LC_ROUTING_MODE_SENDER_ROOM: one session per sender per room (default)
  * @LC_ROUTING_MODE_ROOM: one session per room, all senders share it
+ * @LC_ROUTING_MODE_AGENT: one session per channel; every room and every
+ *   sender shares it, so the agent is a single conversation
  *
  * Controls how inbound messages are mapped to AI sessions.
+ *
+ * The default suits a bot serving several people in shared rooms, where
+ * each person deserves a context of their own.  It is the wrong shape
+ * for an orchestrator, whose whole job is carrying one operator's
+ * intent into conversations with subordinates: under sender-room each
+ * counterparty is a separate context, and a constraint given in one
+ * never reaches the others.  LC_ROUTING_MODE_AGENT is that escape
+ * hatch, at the cost of serialising turns -- one session processes one
+ * message at a time, so three busy rooms take turns instead of running
+ * concurrently.
  */
 typedef enum {
     LC_ROUTING_MODE_SENDER_ROOM,
-    LC_ROUTING_MODE_ROOM
+    LC_ROUTING_MODE_ROOM,
+    LC_ROUTING_MODE_AGENT
 } LcRoutingMode;
 
 /**

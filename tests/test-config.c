@@ -1034,6 +1034,105 @@ test_config_routing_mode_room(void)
     g_unlink(path);
 }
 
+/*
+ * Both spellings of the default, and the new mode.
+ *
+ * "sender_room" is what this key documented first; "sender-room" is
+ * the enum's own nickname, which is what a downstream generator
+ * walking lc_routing_mode_get_type() writes.  A parser accepting only
+ * one turns the other into a warning that silently reverts the mode --
+ * the config *says* agent-shaped routing and the fleet quietly runs
+ * partitioned.
+ */
+static void
+test_config_routing_mode_spellings(void)
+{
+    static const struct {
+        const gchar  *raw;
+        LcRoutingMode want;
+    } cases[] = {
+        { "sender_room", LC_ROUTING_MODE_SENDER_ROOM },
+        { "sender-room", LC_ROUTING_MODE_SENDER_ROOM },
+        { "room",        LC_ROUTING_MODE_ROOM },
+        { "agent",       LC_ROUTING_MODE_AGENT },
+    };
+    gsize i;
+
+    for (i = 0; i < G_N_ELEMENTS(cases); i++) {
+        g_autoptr(LcConfig) config = NULL;
+        g_autoptr(GError)   error  = NULL;
+        g_autofree gchar   *path   = NULL;
+        g_autofree gchar   *yaml   = NULL;
+        gboolean            ret;
+
+        yaml = g_strdup_printf("agent:\n"
+                               "  name: spellings\n"
+                               "\n"
+                               "session:\n"
+                               "  routing_mode: %s\n", cases[i].raw);
+
+        ret = write_temp_config_str(yaml, &path, &error);
+        g_assert_no_error(error);
+        g_assert_true(ret);
+
+        config = lc_config_new();
+        ret = lc_config_load_from_path(config, path, &error);
+        g_assert_no_error(error);
+        g_assert_true(ret);
+
+        g_assert_cmpint(lc_config_get_routing_mode(config), ==,
+                        cases[i].want);
+
+        g_unlink(path);
+    }
+}
+
+/*
+ * Every nickname the enum can produce must parse back to its own
+ * value.  The generator emits whatever lc_routing_mode_get_type()
+ * says, so a value added to the enum and forgotten here is a mode a
+ * config can name and never get.
+ */
+static void
+test_config_routing_mode_covers_the_enum(void)
+{
+    GEnumClass *cls;
+    guint       i;
+
+    cls = g_type_class_ref(LC_TYPE_ROUTING_MODE);
+
+    for (i = 0; i < cls->n_values; i++) {
+        const GEnumValue   *value = &cls->values[i];
+        g_autoptr(LcConfig) config = NULL;
+        g_autoptr(GError)   error  = NULL;
+        g_autofree gchar   *path   = NULL;
+        g_autofree gchar   *yaml   = NULL;
+        gboolean            ret;
+
+        yaml = g_strdup_printf("agent:\n"
+                               "  name: enum-walk\n"
+                               "\n"
+                               "session:\n"
+                               "  routing_mode: %s\n", value->value_nick);
+
+        ret = write_temp_config_str(yaml, &path, &error);
+        g_assert_no_error(error);
+        g_assert_true(ret);
+
+        config = lc_config_new();
+        ret = lc_config_load_from_path(config, path, &error);
+        g_assert_no_error(error);
+        g_assert_true(ret);
+
+        g_assert_cmpint(lc_config_get_routing_mode(config), ==,
+                        value->value);
+
+        g_unlink(path);
+    }
+
+    g_type_class_unref(cls);
+}
+
 /* Config with workspace containing tilde */
 static const gchar *TEST_CONFIG_TILDE =
     "agent:\n"
@@ -3410,6 +3509,10 @@ main(int argc, char *argv[])
                     test_config_timeout_zero_defaults);
     g_test_add_func("/config/routing-mode-room",
                     test_config_routing_mode_room);
+    g_test_add_func("/config/routing-mode-spellings",
+                    test_config_routing_mode_spellings);
+    g_test_add_func("/config/routing-mode-covers-the-enum",
+                    test_config_routing_mode_covers_the_enum);
     g_test_add_func("/config/tilde-expansion",
                     test_config_tilde_expansion);
     g_test_add_func("/config/persist-dir-explicit-off",
