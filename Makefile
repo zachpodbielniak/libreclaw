@@ -257,7 +257,31 @@ pod-modules: $(PODOMATION_STATIC) $(PODOMATION_VERSION_H)
 	@# serial module build never does.
 	MAKEFLAGS= $(MAKE) -j1 -C $(PODOMATION_DIR) modules DEBUG=0
 	@mkdir -p $(OUTDIR)/modules
-	@cp -u $(PODOMATION_OUTDIR)/modules/*.so $(OUTDIR)/modules/ 2>/dev/null || true
+	@# Copied to a temporary name and renamed into place, never written
+	@# over the file that is already there.
+	@#
+	@# `cp` opens the destination with O_TRUNC, and truncating a file
+	@# something has mmap'd unmaps those pages from every mapping of it --
+	@# including the private, already-relocated ones, because truncate
+	@# zaps COW pages too.  A long-running process with these modules
+	@# loaded therefore faults the *new* file's text back in at the old
+	@# addresses, over a .got.plt that has lost its relocations: the next
+	@# lazily-bound call jumps to the un-based PLT stub address and the
+	@# process dies with a PC of a few hundred bytes.  clawtillad did,
+	@# nine seconds after a rebuild, in a podman event thread -- the only
+	@# crash it has ever had, and it read as a fault in the module rather
+	@# than as one in this line.
+	@#
+	@# rename(2) is atomic and gives the new file its own inode, so a
+	@# process that already mapped the old one keeps it, intact, until it
+	@# exits.  `cp -u` is kept: the common no-op case copies nothing.
+	@for so in $(PODOMATION_OUTDIR)/modules/*.so; do \
+		[ -e "$$so" ] || continue; \
+		dst="$(OUTDIR)/modules/$$(basename $$so)"; \
+		if [ ! -e "$$dst" ] || [ "$$so" -nt "$$dst" ]; then \
+			cp "$$so" "$$dst.tmp" && mv -f "$$dst.tmp" "$$dst"; \
+		fi; \
+	done
 	@echo "Podomation modules copied to $(OUTDIR)/modules/"
 
 # ============================================================
