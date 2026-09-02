@@ -8,11 +8,14 @@
  */
 
 #include "libreclaw.h"
+#include "util/lc-source.h"
+#include "util/lc-secret.h"
 
 #include <libsoup/soup.h>
 #include <json-glib/json-glib.h>
 #include <yaml-glib.h>
 #include <string.h>
+#include <unistd.h>
 
 /* ------------------------------------------------------------------ */
 /* Rate-limit bucket                                                   */
@@ -330,9 +333,34 @@ parse_request_body(SoupServerMessage *msg)
 /* Request ID                                                          */
 /* ------------------------------------------------------------------ */
 
+/*
+ * A correlation id, and deliberately not a random one.
+ *
+ * This used to be g_uuid_string_random() -- the same global #GRand that
+ * minted the server's bearer secrets -- and set_response_request_id()
+ * echoes it on the *401* path, before authenticate_request() has run.
+ * So an unauthenticated peer could ask a few hundred times, read the
+ * generator's output out of the response headers, recover the Mersenne
+ * Twister's state and predict the next credential minted.
+ *
+ * A request id needs to be unique for correlation, not unguessable, so
+ * it is a counter behind a per-process prefix drawn once from the
+ * kernel.  Nothing about the stream that mints secrets is observable
+ * through it, and two processes' logs still do not collide.
+ */
 static gchar *
 get_or_generate_request_id(SoupServerMessage *msg)
 {
+    static gchar prefix[17];
+    static gsize prefix_once = 0;
+    /*
+     * A gint, because g_atomic_int_add() takes one.  Casting a guint64
+     * to gint* to reach it type-puns the pointer and increments half of
+     * it -- the wrong half on a big-endian machine.  A 32-bit counter
+     * behind a per-process prefix is ample for correlating log lines,
+     * and wrapping it costs nothing.
+     */
+    static gint counter = 0;
     SoupMessageHeaders *hdrs;
     const gchar *rid;
 
@@ -341,7 +369,25 @@ get_or_generate_request_id(SoupServerMessage *msg)
     if (rid != NULL && rid[0] != '\0')
         return g_strdup(rid);
 
-    return g_uuid_string_random();
+    if (g_once_init_enter(&prefix_once)) {
+        g_autoptr(GError) local = NULL;
+        g_autofree gchar *drawn = lc_secret_new_hex(8, &local);
+
+        /*
+         * A prefix only distinguishes one process's ids from another's,
+         * so falling back to the pid here costs nothing -- it is not
+         * standing in for a secret.
+         */
+        if (drawn != NULL)
+            g_strlcpy(prefix, drawn, sizeof prefix);
+        else
+            g_snprintf(prefix, sizeof prefix, "%08x", (guint)getpid());
+
+        g_once_init_leave(&prefix_once, 1);
+    }
+
+    return g_strdup_printf("%s-%08x", prefix,
+                           (guint)g_atomic_int_add(&counter, 1));
 }
 
 static void
@@ -387,7 +433,14 @@ authenticate_request(LcApiServer       *self,
             const LcApiKey *ak;
 
             ak = (const LcApiKey *)g_ptr_array_index(self->api_keys, i);
-            if (g_str_equal(lc_api_key_get_key(ak), token))
+
+            /*
+             * Constant time: g_str_equal() stops at the first differing
+             * byte, so how long a rejection takes measures how much of
+             * the key the caller already has -- enough to recover the
+             * rest a byte at a time.
+             */
+            if (lc_secret_equals(lc_api_key_get_key(ak), token))
                 return ak;
         }
     }
@@ -398,7 +451,7 @@ authenticate_request(LcApiServer       *self,
 
             ak = (const LcApiKey *)g_ptr_array_index(self->ephemeral_keys,
                                                       i);
-            if (!g_str_equal(lc_api_key_get_key(ak), token))
+            if (!lc_secret_equals(lc_api_key_get_key(ak), token))
                 continue;
             /* An expired token is not a match.  Treating it as one and
              * relying on the reap loop to remove it would leave a window
@@ -3109,7 +3162,7 @@ handle_send(LcApiServer *self, SoupServerMessage *msg)
         ss->room_id    = g_strdup(room_id);
         ss->body       = g_strdup(body);
         ss->thread_id  = g_strdup(thread_id);
-        ss->source_id  = g_timeout_add_seconds(
+        ss->source_id  = lc_timeout_add_seconds(
             (guint)(delta / G_USEC_PER_SEC),
             on_scheduled_send_fire, ss);
 
@@ -4480,14 +4533,38 @@ lc_api_server_mint_session_key(LcApiServer         *self,
     g_return_val_if_fail(session_key != NULL, NULL);
 
     /*
-     * The credential is a fresh random UUID, never the session key.
-     * Session keys look like `matrix:!room:server:@user` -- everyone in
-     * the room knows one, and agents quote their own context into chat
+     * The credential is freshly random, never the session key.  Session
+     * keys look like `matrix:!room:server:@user` -- everyone in the room
+     * knows one, and agents quote their own context into chat
      * constantly.  Deriving the secret from it would make the secret
      * public by construction.
+     *
+     * From the kernel, not from g_uuid_string_random(), which is a pure
+     * function of GLib's global #GRand: a Mersenne Twister whose state
+     * is recoverable from a few hundred consecutive outputs.  This
+     * server handed that stream out for free -- get_or_generate_request_id()
+     * drew from the same generator and set_response_request_id() echoed
+     * it on the *401* path, before authentication -- so a peer that
+     * could reach the port could harvest the stream unauthenticated and
+     * then predict the next key minted.
+     *
+     * A failure here returns NULL rather than falling back.  A secret
+     * that quietly comes from somewhere weaker is the bug this replaces,
+     * reported as success.
      */
-    secret = g_uuid_string_random();
-    name   = g_strdup_printf("session:%s", session_key);
+    name = g_strdup_printf("session:%s", session_key);
+
+    {
+        g_autoptr(GError) local = NULL;
+
+        secret = lc_secret_new_hex(32, &local);
+
+        if (secret == NULL) {
+            g_warning("api: cannot mint a session credential: %s",
+                      local != NULL ? local->message : "unknown");
+            return NULL;
+        }
+    }
 
     ak = lc_api_key_new(name, secret,
                         (GStrv)(scopes != NULL ? scopes : default_scopes),
@@ -4702,7 +4779,7 @@ lc_api_server_stop(LcApiServer *self)
 
         g_hash_table_iter_init(&iter, self->scheduled_sends);
         while (g_hash_table_iter_next(&iter, &key, &value)) {
-            g_source_remove(GPOINTER_TO_UINT(key));
+            lc_source_remove(GPOINTER_TO_UINT(key));
         }
         g_hash_table_remove_all(self->scheduled_sends);
     }

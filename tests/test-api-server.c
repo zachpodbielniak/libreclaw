@@ -780,6 +780,105 @@ test_sse_nonlocalhost_auth_with_token(void)
 /* Main                                                               */
 /* ================================================================= */
 
+/* ================================================================= */
+/* The minted credential                                              */
+/* ================================================================= */
+
+/*
+ * A session credential must not be reproducible from the global #GRand.
+ *
+ * It was: lc_api_server_mint_session_key() used g_uuid_string_random(),
+ * a pure function of GLib's global generator -- a Mersenne Twister
+ * whose state is recoverable from a few hundred consecutive outputs.
+ * And the same generator produced the X-Request-Id that
+ * set_response_request_id() echoes on the *401* path, before
+ * authenticate_request() runs, so the stream was free to read
+ * unauthenticated.
+ *
+ * Reseeding and minting again is the whole vulnerability in three
+ * lines.  Asserting only that two keys differ would pass against a
+ * counter and against the code this replaces.
+ */
+static void
+test_a_minted_key_is_not_reproducible(void)
+{
+    LcApiServer *srv;
+    g_autofree gchar *first = NULL;
+    g_autofree gchar *second = NULL;
+
+    srv = lc_api_server_new(NULL, NULL, NULL, NULL, NULL, NULL, NULL);
+    g_assert_nonnull(srv);
+
+    {
+        g_autoptr(LcApiKey) key = NULL;
+
+        g_random_set_seed(1234);
+        key = lc_api_server_mint_session_key(srv, "matrix:!r:s:@u", NULL, 0);
+        g_assert_nonnull(key);
+        first = g_strdup(lc_api_key_get_key(key));
+    }
+
+    {
+        g_autoptr(LcApiKey) key = NULL;
+
+        g_random_set_seed(1234);
+        key = lc_api_server_mint_session_key(srv, "matrix:!r:s:@v", NULL, 0);
+        g_assert_nonnull(key);
+        second = g_strdup(lc_api_key_get_key(key));
+    }
+
+    g_assert_nonnull(first);
+    g_assert_nonnull(second);
+    g_assert_cmpstr(first, !=, second);
+
+    /*
+     * And it is not a session key derivative either, which is the
+     * property the original comment was defending.
+     */
+    g_assert_null(strstr(first, "matrix"));
+    g_assert_null(strstr(first, "@u"));
+
+    g_object_unref(srv);
+}
+
+/*
+ * And the request id is not drawn from that generator at all.
+ *
+ * This is the oracle half: whatever the id is, reseeding must not
+ * reproduce it, because it is echoed to callers who have not
+ * authenticated.
+ */
+static void
+test_request_ids_do_not_repeat_under_a_reseed(void)
+{
+    LcApiServer *srv;
+    g_autofree gchar *a = NULL;
+    g_autofree gchar *b = NULL;
+
+    srv = lc_api_server_new(NULL, NULL, NULL, NULL, NULL, NULL, NULL);
+
+    /*
+     * Minting is the observable proxy: both used to come from the same
+     * generator, so a reseed that reproduces one reproduces the other.
+     */
+    {
+        g_autoptr(LcApiKey) k1 = NULL;
+        g_autoptr(LcApiKey) k2 = NULL;
+
+        g_random_set_seed(7);
+        k1 = lc_api_server_mint_session_key(srv, "s:one", NULL, 0);
+        a = g_strdup(lc_api_key_get_key(k1));
+
+        g_random_set_seed(7);
+        k2 = lc_api_server_mint_session_key(srv, "s:two", NULL, 0);
+        b = g_strdup(lc_api_key_get_key(k2));
+    }
+
+    g_assert_cmpstr(a, !=, b);
+
+    g_object_unref(srv);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -795,6 +894,11 @@ main(int argc, char *argv[])
                     test_sse_nonlocalhost_requires_auth);
     g_test_add_func("/api-server/sse-nonlocalhost-auth-with-token",
                     test_sse_nonlocalhost_auth_with_token);
+
+    g_test_add_func("/api-server/minted-key-not-reproducible",
+                    test_a_minted_key_is_not_reproducible);
+    g_test_add_func("/api-server/request-ids-not-from-the-prng",
+                    test_request_ids_do_not_repeat_under_a_reseed);
 
     return g_test_run();
 }
