@@ -1331,11 +1331,43 @@ session:
 # Embedded web dashboard that provides JSON APIs and a simple
 # HTML UI for monitoring sessions, messages, and audit logs.
 #
-# Endpoints:
-#   GET /             - HTML dashboard
-#   GET /api/stats    - JSON: active sessions, messages, uptime
-#   GET /api/sessions - JSON: active session list
-#   GET /api/audit    - JSON: audit log entries (?limit=N&action=X)
+# ⚠ THE DASHBOARD HAS NO AUTHENTICATION.
+#
+# Not a single route checks a credential, and six of them change
+# something.  The one named `commands/run` below spawns a configured
+# command through a shell, so anyone who can reach the port can run it
+# without presenting anything.  The
+# defaults below -- disabled, and loopback when enabled -- are the only
+# thing standing in front of that.  Widening `bind_address` hands the
+# network a command runner.
+#
+# Endpoints, all unauthenticated:
+#
+#   Pages (GET)
+#     /            /audit       /costs      /cron      /inbox
+#     /messages    /sessions    /skills     /subagent
+#     /visualizer
+#
+#   JSON, read (GET)
+#     /api/stats           active sessions, messages, uptime
+#     /api/sessions        active session list
+#     /api/audit           audit log entries (?limit=N&action=X)
+#     /api/chat/history    messages in a session
+#     /api/chat/sessions   sessions available to chat with
+#     /api/commands        the configured commands
+#
+#   JSON, write (POST)
+#     /api/chat/send       inject a message into a live session
+#     /api/chat/switch     move a session to another model
+#     /api/commands/run    run a configured command through a shell
+#     /inbox/answer        answer a pending inbox item
+#     /inbox/delete        delete an inbox item
+#     /inbox/state         change an inbox item's state
+#
+# This list used to name four GETs and nothing else, which is how a
+# reader could decide the dashboard was a read-only status page.
+# tests/test-dashboard-routes.sh fails the build when it drifts from
+# what the code registers.
 
 # dashboard:
 #   enabled: false

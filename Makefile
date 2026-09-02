@@ -630,6 +630,7 @@ test: $(TEST_BINARIES)
 	@bash $(TESTDIR)/test-version-header.sh || exit 1
 	@bash $(TESTDIR)/test-pkgconfig.sh || exit 1
 	@bash $(TESTDIR)/test-source-helpers.sh || exit 1
+	@bash $(TESTDIR)/test-dashboard-routes.sh || exit 1
 	@echo "All tests passed!"
 
 .PHONY: test-verbose
@@ -645,6 +646,7 @@ test-verbose: $(TEST_BINARIES)
 	@bash $(TESTDIR)/test-version-header.sh || exit 1
 	@bash $(TESTDIR)/test-pkgconfig.sh || exit 1
 	@bash $(TESTDIR)/test-source-helpers.sh || exit 1
+	@bash $(TESTDIR)/test-dashboard-routes.sh || exit 1
 	@echo "All tests passed!"
 
 # Installation
