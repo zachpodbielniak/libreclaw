@@ -448,13 +448,85 @@ extract_email_address(const gchar *header)
     return NULL;
 }
 
+/*
+ * Tags out, whitespace collapsed.  Not a renderer -- it is what a
+ * missing or failing converter falls back to.
+ *
+ * Its own function because the failure paths in convert_html_to_text()
+ * used to "fall back" by calling convert_html_to_text() again, with
+ * html_converter_command and html_handling unchanged -- so the call took
+ * the identical branch and recursed until the stack ran out.  The
+ * comment on each said "Recursive fallback", which is two of the three
+ * words.
+ */
+static gchar *
+strip_html_tags(const gchar *html)
+{
+    g_autoptr(GString) text = g_string_new("");
+    GString *collapsed = g_string_new("");
+    const gchar *p = html;
+    gboolean in_tag = FALSE;
+    gboolean in_whitespace = FALSE;
+    guint i;
+
+    while (*p != '\0') {
+        if (*p == '<') {
+            in_tag = TRUE;
+        } else if (*p == '>') {
+            in_tag = FALSE;
+            /* Replace with space to preserve word boundaries */
+            if (text->len > 0 && text->str[text->len - 1] != ' ')
+                g_string_append_c(text, ' ');
+        } else if (!in_tag) {
+            g_string_append_c(text, *p);
+        }
+        p++;
+    }
+
+    /* Collapse runs of whitespace */
+    for (i = 0; i < text->len; i++) {
+        gunichar c = g_utf8_get_char_validated(text->str + i, -1);
+
+        /*
+         * A converter's output need not be valid UTF-8 -- w3m and lynx
+         * both emit the page's own encoding -- and
+         * g_utf8_get_char_validated() answers (gunichar)-1 or -2 there.
+         * Appending that produces a string g_unichar_isspace() and every
+         * later reader disagree about; the byte is dropped instead.
+         */
+        if (c == (gunichar)-1 || c == (gunichar)-2)
+            continue;
+
+        if (g_unichar_isspace(c)) {
+            if (!in_whitespace && collapsed->len > 0) {
+                g_string_append_c(collapsed, ' ');
+                in_whitespace = TRUE;
+            }
+        } else {
+            g_string_append_unichar(collapsed, c);
+            in_whitespace = FALSE;
+        }
+    }
+
+    /*
+     * Not g_autoptr on @collapsed.  g_string_free(s, FALSE) frees the
+     * GString and hands back its buffer, so an autoptr cleanup then
+     * frees the same struct again -- `free(): invalid pointer`, which
+     * this function did the first time it was ever called.  It had never
+     * been called: its only caller was parse_email_body(), which was
+     * marked __attribute__((unused)) and had no callers of its own.
+     */
+    return g_string_free(collapsed, FALSE);
+}
+
 /**
  * convert_html_to_text:
  * @self: the email channel
  * @html: the HTML content
  *
  * Converts HTML to plain text using the configured converter command.
- * Falls back to basic tag stripping if conversion fails.
+ * Falls back to strip_html_tags() when no converter is configured, when
+ * `html_handling` is not `convert`, or when the converter fails.
  *
  * Returns: (transfer full): plain text content
  */
@@ -463,45 +535,9 @@ convert_html_to_text(
     LcEmailChannel *self,
     const gchar     *html
 ){
-    if (self->html_converter_command == NULL || self->html_handling != LC_EMAIL_HTML_CONVERT) {
-        /* Fall back to basic tag stripping */
-        g_autoptr(GString) text = g_string_new("");
-        const gchar *p = html;
-        gboolean in_tag = FALSE;
-
-        while (*p != '\0') {
-            if (*p == '<') {
-                in_tag = TRUE;
-            } else if (*p == '>') {
-                in_tag = FALSE;
-                /* Replace with space to preserve word boundaries */
-                if (text->len > 0 && text->str[text->len - 1] != ' ')
-                    g_string_append_c(text, ' ');
-            } else if (!in_tag) {
-                g_string_append_c(text, *p);
-            }
-            p++;
-        }
-
-        /* Collapse multiple whitespace */
-        {
-            g_autoptr(GString) collapsed = g_string_new("");
-            gboolean in_whitespace = FALSE;
-            guint i;
-            for (i = 0; i < text->len; i++) {
-                gunichar c = g_utf8_get_char_validated(text->str + i, -1);
-                if (g_unichar_isspace(c)) {
-                    if (!in_whitespace && collapsed->len > 0) {
-                        g_string_append_c(collapsed, ' ');
-                        in_whitespace = TRUE;
-                    }
-                } else {
-                    g_string_append_unichar(collapsed, c);
-                    in_whitespace = FALSE;
-                }
-            }
-            return g_string_free(collapsed, FALSE);
-        }
+    if (self->html_converter_command == NULL ||
+        self->html_handling != LC_EMAIL_HTML_CONVERT) {
+        return strip_html_tags(html);
     }
 
     /* Use configured converter command */
@@ -517,106 +553,52 @@ convert_html_to_text(
                                 NULL);
 
         if (proc == NULL || error != NULL) {
-            g_info("Email: Failed to start HTML converter: %s",
+            g_warning("Email: cannot start html_converter_command (%s): "
+                      "%s; falling back to stripping tags",
+                      self->html_converter_command,
                       error ? error->message : "unknown error");
-            return convert_html_to_text(self, html);  /* Recursive fallback */
+            return strip_html_tags(html);
         }
 
         if (!g_subprocess_communicate_utf8(proc, html, NULL, &stdout_data, NULL, &error)) {
-            g_info("Email: HTML conversion failed: %s",
+            /*
+             * A converter that emits non-UTF-8 lands here -- w3m and
+             * lynx both do on a windows-1252 page, which is exactly what
+             * the documented converters are pointed at.
+             */
+            g_warning("Email: html_converter_command failed: %s; "
+                      "falling back to stripping tags",
                       error ? error->message : "unknown error");
-            return convert_html_to_text(self, html);  /* Recursive fallback */
+            return strip_html_tags(html);
         }
 
-        {
-            return g_strdup(stdout_data);
+        /*
+         * And whether it worked.  The command runs under `/bin/sh -c`,
+         * so a converter that is not installed still *starts* -- sh
+         * starts, reports "not found" on its own stderr and exits 127 --
+         * and g_subprocess_communicate_utf8() calls that a success with
+         * empty output.  Unchecked, the email arrived with no body at
+         * all, which reads as a message that had none.
+         */
+        if (!g_subprocess_get_successful(proc)) {
+            g_warning("Email: html_converter_command '%s' exited %d; "
+                      "falling back to stripping tags",
+                      self->html_converter_command,
+                      g_subprocess_get_exit_status(proc));
+            return strip_html_tags(html);
         }
+
+        if (stdout_data == NULL || *stdout_data == '\0') {
+            g_warning("Email: html_converter_command '%s' produced nothing; "
+                      "falling back to stripping tags",
+                      self->html_converter_command);
+            return strip_html_tags(html);
+        }
+
+        return g_strdup(stdout_data);
     }
 }
 
-/**
- * parse_email_body:
- * @self: the email channel
- * @headers: (element-type gchar*:gchar*): email headers
- * @body: the email body
- * @out_sender: (out): location to store sender email
- * @out_subject: (out): location to store subject
- * @out_body: (out): location to store processed body
- *
- * Parses an email and extracts sender, subject, and processed body.
- *
- * Returns: %TRUE if parsing succeeded
- */
-static __attribute__((unused)) gboolean
-parse_email_body(
-    LcEmailChannel  *self,
-    GHashTable     *headers,
-    const gchar    *body,
-    gchar         **out_sender,
-    gchar         **out_subject,
-    gchar         **out_body
-){
-    const gchar *from_header;
-    const gchar *subject;
-    const gchar *content_type;
-    g_autofree gchar *sender = NULL;
-    g_autofree gchar *text_body = NULL;
-    g_autofree gchar *html_body = NULL;
-    gchar *decoded_body = NULL;
-
-    /* Get From header */
-    from_header = g_hash_table_lookup(headers, "from");
-    if (from_header == NULL) {
-        g_info("Email: No From header found");
-        return FALSE;
-    }
-
-    sender = extract_email_address(from_header);
-    if (sender == NULL) {
-        g_info("Email: Could not extract sender from header");
-        return FALSE;
-    }
-
-    /* Check allowlist */
-    if (!check_sender_allowed(self, sender)) {
-        g_debug("Email: Sender %s not allowed", sender);
-        return FALSE;
-    }
-
-    /* Get Subject */
-    subject = g_hash_table_lookup(headers, "subject");
-    if (subject == NULL)
-        subject = "(no subject)";
-
-    /* Get Content-Type */
-    content_type = g_hash_table_lookup(headers, "content-type");
-    if (content_type != NULL && strstr(content_type, "text/html") != NULL) {
-        /* This is HTML - we'll process it separately */
-        html_body = g_strdup(body);
-    } else {
-        /* Plain text */
-        text_body = g_strdup(body);
-    }
-
-    /* Process body based on handling mode */
-    if (html_body != NULL) {
-        if (self->html_handling == LC_EMAIL_HTML_RAW_HTML) {
-            decoded_body = g_strdup(html_body);
-        } else {
-            decoded_body = convert_html_to_text(self, html_body);
-        }
-    } else if (text_body != NULL) {
-        decoded_body = g_strdup(text_body);
-    } else {
-        decoded_body = g_strdup(body);  /* Fallback */
-    }
-
-    *out_sender = g_steal_pointer(&sender);
-    *out_subject = g_strdup(subject);
-    *out_body = g_steal_pointer(&decoded_body);
-
-    return TRUE;
-}
 
 /* ========================================================================= */
 /* IMAP Implementation (libetpan)                                           */
@@ -1035,6 +1017,32 @@ fetch_new_emails_thread(GTask        *task,
                 }
 
             }   /* end RFC822.TEXT fetch */
+
+            /*
+             * And the HTML, which `html_handling` exists to decide about.
+             *
+             * This was reached from parse_email_body() alone -- a
+             * function marked __attribute__((unused)) with no callers at
+             * all -- so an operator who set `html_handling: convert`
+             * with the documented `w3m -T text/html` got raw HTML
+             * delivered to the agent, silently, while the docs listed
+             * both keys as live.  Done here because this is where the
+             * live path turns a fetched message into text.
+             *
+             * Safe on this worker thread: g_subprocess_communicate_utf8()
+             * is the synchronous form and creates its own GMainContext
+             * rather than reaching for a thread-default there is none of.
+             */
+            if (email_body != NULL && header_text != NULL) {
+                const gchar *ctype = find_header_value(header_text,
+                                                       "Content-Type");
+
+                if (ctype != NULL && strstr(ctype, "text/html") != NULL) {
+                    g_autofree gchar *html = g_steal_pointer(&email_body);
+
+                    email_body = convert_html_to_text(self, html);
+                }
+            }
 
             /* Collect result — signal/cache/uid updates done on main thread */
             {
@@ -2033,6 +2041,19 @@ lc_email_channel_set_html_converter_command(
 
     g_free(self->html_converter_command);
     self->html_converter_command = g_strdup(command);
+}
+
+gchar *
+lc_email_channel_html_to_text(
+    LcEmailChannel *self,
+    const gchar    *html
+){
+    g_return_val_if_fail(LC_IS_EMAIL_CHANNEL(self), NULL);
+
+    if (html == NULL)
+        return NULL;
+
+    return convert_html_to_text(self, html);
 }
 
 /**

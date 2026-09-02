@@ -10,6 +10,8 @@
 
 #include "libreclaw.h"
 
+#include <string.h>
+
 /**
  * test_email_channel_new:
  *
@@ -736,6 +738,127 @@ test_email_channel_thread_replies_combined(void)
 /* main                                                                      */
 /* ========================================================================= */
 
+/* ── HTML handling ───────────────────────────────────────────────── */
+
+/*
+ * `html_handling` and `html_converter_command` are parsed, stored and
+ * documented -- and the only thing that read them was
+ * parse_email_body(), which was marked __attribute__((unused)) and had
+ * no callers at all.  So an operator who set `html_handling: convert`
+ * with the documented `w3m -T text/html` got raw HTML delivered to the
+ * agent, silently.
+ */
+static void
+test_html_is_stripped_when_not_converting(void)
+{
+    g_autoptr(LcEmailChannel) email =
+        lc_email_channel_new("imap.example.com", 993,
+                             "smtp.example.com", 587,
+                             "bot@example.com");
+    g_autofree gchar *text = NULL;
+
+    lc_email_channel_set_html_handling(email, LC_EMAIL_HTML_RAW_TEXT);
+
+    text = lc_email_channel_html_to_text(
+        email, "<p>Hello <b>there</b></p>");
+
+    g_assert_nonnull(text);
+    g_assert_null(strstr(text, "<b>"));
+    g_assert_nonnull(strstr(text, "Hello"));
+    g_assert_nonnull(strstr(text, "there"));
+}
+
+/* A configured converter is actually run. */
+static void
+test_a_configured_converter_is_used(void)
+{
+    g_autoptr(LcEmailChannel) email =
+        lc_email_channel_new("imap.example.com", 993,
+                             "smtp.example.com", 587,
+                             "bot@example.com");
+    g_autofree gchar *text = NULL;
+
+    lc_email_channel_set_html_handling(email, LC_EMAIL_HTML_CONVERT);
+    lc_email_channel_set_html_converter_command(email, "tr 'a-z' 'A-Z'");
+
+    text = lc_email_channel_html_to_text(email, "<p>hello</p>");
+
+    g_assert_nonnull(text);
+    g_assert_nonnull(strstr(text, "HELLO"));
+}
+
+/*
+ * A converter that cannot be started falls back to stripping tags.
+ *
+ * It used to "fall back" by calling convert_html_to_text() again with
+ * nothing changed, so the call took the identical branch: unbounded
+ * recursion, not a fallback.  The comment on each of the two said
+ * "Recursive fallback", which is two of the three words.
+ *
+ * If this test ever fails it is likely to fail by dying, which is the
+ * point -- a stack overflow is what the old code did.
+ */
+static void
+test_a_broken_converter_falls_back_instead_of_recursing(void)
+{
+    g_autoptr(LcEmailChannel) email =
+        lc_email_channel_new("imap.example.com", 993,
+                             "smtp.example.com", 587,
+                             "bot@example.com");
+    g_autofree gchar *text = NULL;
+
+    lc_email_channel_set_html_handling(email, LC_EMAIL_HTML_CONVERT);
+    lc_email_channel_set_html_converter_command(
+        email, "/nonexistent/converter-that-is-not-there");
+
+    g_test_expect_message("LibreClaw", G_LOG_LEVEL_WARNING,
+                          "*falling back to stripping tags*");
+    text = lc_email_channel_html_to_text(email, "<p>Hello</p>");
+    g_test_assert_expected_messages();
+
+    g_assert_nonnull(text);
+    g_assert_null(strstr(text, "<p>"));
+    g_assert_nonnull(strstr(text, "Hello"));
+}
+
+/*
+ * And one whose output is not UTF-8, which is the realistic failure:
+ * w3m and lynx both emit the page's own encoding, and
+ * g_subprocess_communicate_utf8() refuses it.
+ */
+static void
+test_a_converter_emitting_non_utf8_falls_back(void)
+{
+    g_autoptr(LcEmailChannel) email =
+        lc_email_channel_new("imap.example.com", 993,
+                             "smtp.example.com", 587,
+                             "bot@example.com");
+    g_autofree gchar *text = NULL;
+
+    lc_email_channel_set_html_handling(email, LC_EMAIL_HTML_CONVERT);
+    lc_email_channel_set_html_converter_command(
+        email, "printf '\\xff\\xfe not utf-8'");
+
+    g_test_expect_message("LibreClaw", G_LOG_LEVEL_WARNING,
+                          "*falling back to stripping tags*");
+    text = lc_email_channel_html_to_text(email, "<p>Hello</p>");
+    g_test_assert_expected_messages();
+
+    g_assert_nonnull(text);
+    g_assert_nonnull(strstr(text, "Hello"));
+}
+
+static void
+test_html_to_text_takes_null(void)
+{
+    g_autoptr(LcEmailChannel) email =
+        lc_email_channel_new("imap.example.com", 993,
+                             "smtp.example.com", 587,
+                             "bot@example.com");
+
+    g_assert_null(lc_email_channel_html_to_text(email, NULL));
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -781,6 +904,17 @@ main(int argc, char *argv[])
                     test_email_channel_smtp_in_reply_to_header);
     g_test_add_func("/email-channel/thread-replies-combined",
                     test_email_channel_thread_replies_combined);
+
+    g_test_add_func("/email-channel/html-stripped-when-not-converting",
+                    test_html_is_stripped_when_not_converting);
+    g_test_add_func("/email-channel/configured-converter-is-used",
+                    test_a_configured_converter_is_used);
+    g_test_add_func("/email-channel/broken-converter-falls-back",
+                    test_a_broken_converter_falls_back_instead_of_recursing);
+    g_test_add_func("/email-channel/non-utf8-converter-falls-back",
+                    test_a_converter_emitting_non_utf8_falls_back);
+    g_test_add_func("/email-channel/html-to-text-takes-null",
+                    test_html_to_text_takes_null);
 
     return g_test_run();
 }

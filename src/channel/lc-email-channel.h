@@ -197,6 +197,33 @@ lc_email_channel_set_html_converter_command(
 );
 
 /**
+ * lc_email_channel_html_to_text:
+ * @self: an #LcEmailChannel
+ * @html: (nullable): HTML content
+ *
+ * The plain text this channel would deliver for @html, given its
+ * `html_handling` and `html_converter_command`.
+ *
+ * This is what an inbound `text/html` message goes through, exposed so
+ * the configuration can be observed: `html_handling: convert` had no
+ * effect on the live fetch path for a long time and nothing said so,
+ * because the only caller of the conversion was a function marked
+ * `__attribute__((unused))` with no callers of its own.
+ *
+ * A converter that cannot be started, or that fails, falls back to
+ * stripping tags and warns.  It never returns @html unconverted while
+ * reporting success.
+ *
+ * Returns: (transfer full) (nullable): the plain text, or %NULL if
+ *   @html was %NULL
+ */
+gchar *
+lc_email_channel_html_to_text(
+    LcEmailChannel *self,
+    const gchar    *html
+);
+
+/**
  * lc_email_channel_set_thread_replies:
  * @self: an #LcEmailChannel
  * @enabled: %TRUE to enable email thread reply mode
