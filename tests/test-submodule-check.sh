@@ -78,8 +78,37 @@ if [[ ! -e "${SUB}/.git" ]]; then
 	exit 0
 fi
 
+# This test moves a real submodule's HEAD, so it has to put it back --
+# and it has to refuse to start if there is anything there to lose.
+#
+# `git checkout` declines to overwrite a modified file, so a dirty
+# submodule turned this into a failure that reads as staleness: the
+# checkout aborts, `make check-submodules` then reports the submodule at
+# the wrong commit, and the message blames the dependency rather than
+# the uncommitted work.  Skipping is the honest answer; the check being
+# tested still runs in CI and on a clean tree.
+if [[ -n "$(git -C "${SUB}" status --porcelain 2>/dev/null)" ]]; then
+	printf '%s# skip%s %s has uncommitted changes; not moving its HEAD\n' \
+		"${YELLOW}" "${RESET}" "${SUB}"
+	exit 0
+fi
+
 ORIG="$(git -C "${SUB}" rev-parse HEAD)"
-restore () { git -C "${SUB}" checkout -q "${ORIG}" 2>/dev/null || true; }
+
+#
+# A restore that fails is the one thing here that must not be quiet: it
+# leaves the submodule detached at a commit nobody asked for, and the
+# next build is against the wrong sources.  This used to end in
+# `|| true`.
+#
+restore () {
+	if ! git -C "${SUB}" checkout -q "${ORIG}"; then
+		printf '%sFAILED%s could not restore %s to %s -- ' \
+			"${RED}" "${RESET}" "${SUB}" "${ORIG}" >&2
+		printf 'run: git -C %s checkout %s\n' "${SUB}" "${ORIG}" >&2
+		return 1
+	fi
+}
 trap restore EXIT
 
 # --- state 1: at the recorded commit -------------------------------
