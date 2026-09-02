@@ -148,7 +148,22 @@ git -C "${SUB}" checkout -q "${WANT}"
 git -C "${SUB}" commit -q --allow-empty -m "test: simulate local dep work"
 out="$(make --no-print-directory check-submodules 2>&1 || true)"
 assert_silent "silent when the submodule is ahead (dep under development)" "${out}"
-git -C "${SUB}" reset -q --hard "${WANT}"
+
+#
+# --soft, and this is the line that matters most in the file.
+#
+# It was `reset -q --hard`, which does not decline to overwrite anything:
+# it discards every uncommitted change in the submodule's working tree.
+# That is somebody's work, in a dependency they are very likely editing
+# -- editing a dep and bumping the gitlink afterwards is the workflow
+# this very assertion exists to protect, so the person most likely to
+# run into it is the person it was written for.  It happened: a run of
+# this file destroyed a working tree, and the reflog was the only record.
+#
+# The only thing that needs undoing is the empty commit above, and
+# --soft moves HEAD off it without touching a single file.
+#
+git -C "${SUB}" reset -q --soft "${WANT}"
 
 restore
 trap - EXIT
