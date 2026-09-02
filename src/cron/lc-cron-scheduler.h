@@ -115,6 +115,28 @@ lc_cron_expression_matches(const gchar     *schedule,
                            const struct tm *when);
 
 /**
+ * lc_cron_expression_check:
+ * @schedule: a 5-field cron expression
+ * @error: (out) (optional): return location for a #GError
+ *
+ * Whether @schedule is one lc_cron_expression_matches() can read.
+ *
+ * Separate from the matcher because that runs once a minute for the
+ * life of the process: a warning there is a log line a minute for as
+ * long as the typo lives.  The matcher refuses silently and this says
+ * why, once, when the job is added.
+ *
+ * A field it cannot read is an error rather than a zero.  Falling
+ * through to g_ascii_strtoll() is what made `MON` select Sunday and
+ * `JAN` select nothing -- a typo choosing a different working behaviour
+ * that no message could describe.
+ *
+ * Returns: %TRUE if every field is understood
+ */
+gboolean
+lc_cron_expression_check(const gchar *schedule, GError **error);
+
+/**
  * lc_cron_scheduler_job_started:
  * @self: an #LcCronScheduler
  * @job_name: the name of the job that started executing

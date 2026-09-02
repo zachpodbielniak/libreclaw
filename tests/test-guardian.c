@@ -580,7 +580,7 @@ static void
 test_guardian_config_whitelist(void)
 {
     g_autoptr(LcGuardianConfig) cfg = lc_guardian_config_new();
-    const gchar *wl[] = { "@alice:example.com", "@bob:example.com", NULL };
+    gchar *wl[] = { "@alice:example.com", "@bob:example.com", NULL };
 
     lc_guardian_config_set_override_whitelist(cfg, wl);
 
@@ -597,7 +597,7 @@ static void
 test_guardian_config_whitelist_empty(void)
 {
     g_autoptr(LcGuardianConfig) cfg = lc_guardian_config_new();
-    const gchar *wl[] = { NULL };
+    gchar *wl[] = { NULL };
 
     lc_guardian_config_set_override_whitelist(cfg, wl);
     g_assert_false(lc_guardian_config_is_user_whitelisted(
@@ -731,7 +731,7 @@ test_guardian_manager_whitelist(void)
 {
     g_autoptr(LcGuardianConfig) cfg = lc_guardian_config_new();
     g_autoptr(LcGuardianManager) mgr = NULL;
-    const gchar *wl[] = { "@trusted:example.com", NULL };
+    gchar *wl[] = { "@trusted:example.com", NULL };
 
     lc_guardian_config_set_override_whitelist(cfg, wl);
     mgr = lc_guardian_manager_new(cfg);

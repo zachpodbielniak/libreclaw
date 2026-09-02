@@ -256,6 +256,157 @@ static void schedule_cron_minute_timer(LcCronScheduler *self);
  * Supports: * (any), N (exact), N-M (range), *\/N and N-M/S (step),
  * and N,M,... (comma list).
  */
+/*
+ * One term of a cron field: a number, or one of crontab(5)'s
+ * three-letter names.
+ *
+ * Names used to fall through to g_ascii_strtoll(), which answers 0 for
+ * anything it cannot read -- so MON matched *Sunday* and JAN matched
+ * nothing, while the docs promised "standard 5-field cron".  A name that
+ * fires on the wrong day is worse than one that never fires, because
+ * only the second gets noticed.
+ *
+ * 7 is Sunday as well as 0, which every crontab(5) says and the 0..6
+ * bound made impossible: `0 9 * * 7` never fired at all and `1-7`
+ * silently excluded the day it was written to include.  Folded here
+ * rather than by widening the bound, so the value compared is always the
+ * one tm_wday carries.
+ *
+ * Returns: %TRUE if @term was understood, with the value in @out
+ */
+static gboolean
+cron_term_value(const gchar *term, int vmin, int vmax, int *out)
+{
+    static const gchar * const months[] = {
+        "jan", "feb", "mar", "apr", "may", "jun",
+        "jul", "aug", "sep", "oct", "nov", "dec"
+    };
+    static const gchar * const days[] = {
+        "sun", "mon", "tue", "wed", "thu", "fri", "sat"
+    };
+    const gchar * const *names;
+    gsize n_names;
+    gsize i;
+
+    if (term == NULL || *term == '\0')
+        return FALSE;
+
+    if (g_ascii_isdigit(*term) || *term == '-' || *term == '+') {
+        gchar *end = NULL;
+        gint64 parsed = g_ascii_strtoll(term, &end, 10);
+
+        /* Trailing rubbish is a typo, not a number with a suffix. */
+        if (end == term || (end != NULL && *end != '\0'))
+            return FALSE;
+
+        /*
+         * Sunday twice over.  Only for the day-of-week field, which is
+         * the one whose range starts at 0 and ends at 6.
+         */
+        if (vmin == 0 && vmax == 6 && parsed == 7)
+            parsed = 0;
+
+        if (parsed < vmin || parsed > vmax)
+            return FALSE;
+
+        *out = (int)parsed;
+        return TRUE;
+    }
+
+    /* A name, and which set of names depends on the field's range. */
+    if (vmin == 1 && vmax == 12) {
+        names = months;
+        n_names = G_N_ELEMENTS(months);
+    } else if (vmin == 0 && vmax == 6) {
+        names = days;
+        n_names = G_N_ELEMENTS(days);
+    } else {
+        return FALSE;
+    }
+
+    for (i = 0; i < n_names; i++) {
+        if (g_ascii_strcasecmp(term, names[i]) == 0) {
+            *out = (int)i + vmin;
+            return TRUE;
+        }
+    }
+
+    return FALSE;
+}
+
+/*
+ * Whether a field restricts anything at all.
+ *
+ * The day-of-month and day-of-week fields are combined with OR when
+ * *both* are restricted and with AND otherwise, which is cron's oldest
+ * oddity and the reason "Friday the 13th" is a cron joke.  Deciding that
+ * needs this question asked of the raw text, before any matching.
+ */
+static gboolean
+cron_field_is_restricted(const gchar *field)
+{
+    return field != NULL && !g_str_equal(field, "*");
+}
+
+/*
+ * Whether a field is one cron_field_matches() can read.
+ *
+ * It walks the same four shapes -- list, step, range, term -- because
+ * a validator that walks a different set is a validator that accepts
+ * what the matcher then silently refuses.
+ */
+static gboolean
+cron_field_is_understood(const gchar *field, int vmin, int vmax)
+{
+    const gchar *slash;
+    const gchar *dash;
+    int scratch;
+
+    if (field == NULL || *field == '\0')
+        return FALSE;
+
+    if (g_str_equal(field, "*"))
+        return TRUE;
+
+    if (strchr(field, ',') != NULL) {
+        g_auto(GStrv) parts = g_strsplit(field, ",", -1);
+        guint i;
+
+        for (i = 0; parts[i] != NULL; i++) {
+            if (!cron_field_is_understood(parts[i], vmin, vmax))
+                return FALSE;
+        }
+
+        return TRUE;
+    }
+
+    slash = strchr(field, '/');
+
+    if (slash != NULL) {
+        g_autofree gchar *base = g_strndup(field,
+                                           (gsize)(slash - field));
+        gchar *end = NULL;
+
+        if (g_ascii_strtoll(slash + 1, &end, 10) <= 0 ||
+            end == slash + 1 || *end != '\0')
+            return FALSE;
+
+        return g_str_equal(base, "*") ||
+               cron_field_is_understood(base, vmin, vmax);
+    }
+
+    dash = strchr(field, '-');
+
+    if (dash != NULL && dash != field) {
+        g_autofree gchar *lo = g_strndup(field, (gsize)(dash - field));
+
+        return cron_term_value(lo, vmin, vmax, &scratch) &&
+               cron_term_value(dash + 1, vmin, vmax, &scratch);
+    }
+
+    return cron_term_value(field, vmin, vmax, &scratch);
+}
+
 static gboolean
 cron_field_matches(const gchar *field, int value, int vmin, int vmax)
 {
@@ -295,11 +446,21 @@ cron_field_matches(const gchar *field, int value, int vmin, int vmax)
             start = vmin;
             end   = vmax;
         } else if (dash != NULL) {
-            start = (int)g_ascii_strtoll(base,      NULL, 10);
-            end   = (int)g_ascii_strtoll(dash + 1,  NULL, 10);
+            g_autofree gchar *lo_text = g_strndup(base,
+                                                  (gsize)(dash - base));
+
+            if (!cron_term_value(lo_text, vmin, vmax, &start) ||
+                !cron_term_value(dash + 1, vmin, vmax, &end)) {
+                g_free(base);
+                return FALSE;
+            }
         } else {
-            start = (int)g_ascii_strtoll(base,      NULL, 10);
-            end   = vmax;
+            if (!cron_term_value(base, vmin, vmax, &start)) {
+                g_free(base);
+                return FALSE;
+            }
+
+            end = vmax;
         }
         g_free(base);
 
@@ -310,16 +471,102 @@ cron_field_matches(const gchar *field, int value, int vmin, int vmax)
         return match;
     }
 
-    /* Range: "M-N" */
+    /* Range: "M-N", where M and N may be names */
     dash = strchr(field, '-');
-    if (dash != NULL) {
-        int lo = (int)g_ascii_strtoll(field,      NULL, 10);
-        int hi = (int)g_ascii_strtoll(dash + 1,   NULL, 10);
+    if (dash != NULL && dash != field) {
+        g_autofree gchar *lo_text = g_strndup(field,
+                                              (gsize)(dash - field));
+        int lo;
+        int hi;
+
+        if (!cron_term_value(lo_text, vmin, vmax, &lo) ||
+            !cron_term_value(dash + 1, vmin, vmax, &hi))
+            return FALSE;
+
+        /*
+         * A wrapped range -- FRI-MON, 22-2 -- is two ranges.  crontab(5)
+         * allows it and reading it as lo <= v <= hi matches nothing.
+         */
+        if (lo > hi)
+            return value >= lo || value <= hi;
+
         return value >= lo && value <= hi;
     }
 
-    /* Plain number */
-    return (int)g_ascii_strtoll(field, NULL, 10) == value;
+    /* A plain term: a number, or a name */
+    {
+        int wanted;
+
+        if (!cron_term_value(field, vmin, vmax, &wanted))
+            return FALSE;
+
+        return wanted == value;
+    }
+}
+
+/**
+ * lc_cron_expression_check:
+ * @schedule: a 5-field cron expression
+ * @error: (out) (optional): return location for a #GError
+ *
+ * Whether @schedule is one this scheduler can actually match.
+ *
+ * Separate from lc_cron_expression_matches() because that one runs once
+ * a minute for the life of the process: a warning there is a log line a
+ * minute for as long as the typo lives, so the matcher stays silent and
+ * refuses, and this is what says so -- once, when the job is added.
+ *
+ * Refusing rather than falling through matters more than it sounds.  An
+ * unreadable field used to become 0 via g_ascii_strtoll(), so `MON`
+ * selected Sunday and `JAN` selected nothing: a typo chose a different
+ * working behaviour that no message could describe.
+ *
+ * Returns: %TRUE if every field is understood
+ */
+gboolean
+lc_cron_expression_check(const gchar *schedule, GError **error)
+{
+    static const struct {
+        const gchar *name;
+        int          vmin;
+        int          vmax;
+    } spec[] = {
+        { "minute",       0, 59 },
+        { "hour",         0, 23 },
+        { "day-of-month", 1, 31 },
+        { "month",        1, 12 },
+        { "day-of-week",  0,  6 }
+    };
+    g_auto(GStrv) fields = NULL;
+    gsize i;
+
+    if (schedule == NULL) {
+        g_set_error_literal(error, LC_ERROR, LC_ERROR_CRON_SCHEDULE,
+                            "no schedule");
+        return FALSE;
+    }
+
+    fields = g_strsplit(schedule, " ", -1);
+
+    if (g_strv_length(fields) != 5) {
+        g_set_error(error, LC_ERROR, LC_ERROR_CRON_SCHEDULE,
+                    "'%s' has %u fields; a cron expression has 5 "
+                    "(MIN HOUR DOM MON DOW)",
+                    schedule, g_strv_length(fields));
+        return FALSE;
+    }
+
+    for (i = 0; i < G_N_ELEMENTS(spec); i++) {
+        if (!cron_field_is_understood(fields[i], spec[i].vmin,
+                                      spec[i].vmax)) {
+            g_set_error(error, LC_ERROR, LC_ERROR_CRON_SCHEDULE,
+                        "'%s' is not a %s field, in '%s'",
+                        fields[i], spec[i].name, schedule);
+            return FALSE;
+        }
+    }
+
+    return TRUE;
 }
 
 /**
@@ -344,11 +591,37 @@ cron_expression_matches(const gchar *schedule, const struct tm *tm)
         return FALSE;
     }
 
-    match = cron_field_matches(fields[0], tm->tm_min,       0, 59) &&
-            cron_field_matches(fields[1], tm->tm_hour,      0, 23) &&
-            cron_field_matches(fields[2], tm->tm_mday,      1, 31) &&
-            cron_field_matches(fields[3], tm->tm_mon + 1,   1, 12) &&
-            cron_field_matches(fields[4], tm->tm_wday,      0,  6);
+    match = cron_field_matches(fields[0], tm->tm_min,     0, 59) &&
+            cron_field_matches(fields[1], tm->tm_hour,    0, 23) &&
+            cron_field_matches(fields[3], tm->tm_mon + 1, 1, 12);
+
+    if (match) {
+        gboolean dom_restricted = cron_field_is_restricted(fields[2]);
+        gboolean dow_restricted = cron_field_is_restricted(fields[4]);
+        gboolean dom = cron_field_matches(fields[2], tm->tm_mday, 1, 31);
+        gboolean dow = cron_field_matches(fields[4], tm->tm_wday, 0, 6);
+
+        /*
+         * Cron's oldest oddity, and it is an OR only sometimes.
+         *
+         * When BOTH day fields are restricted the match is
+         * day-of-month OR day-of-week -- so `0 0 13 * 5` is the
+         * thirteenth *and* every Friday, which is where the Friday the
+         * 13th joke comes from.  With one of them at `*` the other
+         * decides, which is the AND every ordinary expression relies on:
+         * reading it as an unconditional OR would make `0 0 1 * *` fire
+         * every day.
+         *
+         * This was an unconditional AND, so a schedule naming both fired
+         * on the intersection -- once or twice a year for the example
+         * above instead of roughly sixty times, and never on the days it
+         * was written for.
+         */
+        if (dom_restricted && dow_restricted)
+            match = dom || dow;
+        else
+            match = dom && dow;
+    }
 
     g_strfreev(fields);
     return match;
@@ -563,6 +836,22 @@ lc_cron_scheduler_add_job(
     g_return_if_fail(job != NULL);
 
     copy = lc_cron_job_copy(job);
+
+    /*
+     * Checked once here rather than once a minute in the matcher.  A
+     * schedule this cannot read never fires, and used to do so in
+     * silence -- which for a nightly backup is a fact nobody learns for
+     * a week.
+     */
+    if (lc_cron_job_get_schedule(copy) != NULL) {
+        g_autoptr(GError) invalid = NULL;
+
+        if (!lc_cron_expression_check(lc_cron_job_get_schedule(copy),
+                                      &invalid))
+            g_warning("Cron: job '%s' will never run: %s",
+                      lc_cron_job_get_name(copy), invalid->message);
+    }
+
     g_ptr_array_add(self->jobs, copy);
 
     if (lc_cron_job_get_schedule(copy) != NULL) {

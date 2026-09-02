@@ -1277,7 +1277,7 @@ A =schedule= value is a space-separated string of five fields:
 
 #+begin_example
 MIN   HOUR   DOM   MON   DOW
-0-59  0-23   1-31  1-12  0-6 (0=Sun, 6=Sat)
+0-59  0-23   1-31  1-12  0-7 (0 and 7 are both Sunday)
 #+end_example
 
 Each field supports:
@@ -1289,7 +1289,36 @@ Each field supports:
 | =N-M=     | =1-5=    | Inclusive range                     |
 | =*/N=     | =*/15=   | Every N steps across the full range |
 | =N-M/S=   | =0-30/5= | Every S steps within range N--M     |
+| =NAME=    | =MON=    | Three-letter day or month, any case |
 | =N,M,...= | =1,3,5=  | Comma-separated list                |
+
+Day names are =SUN MON TUE WED THU FRI SAT= and month names =JAN FEB MAR
+APR MAY JUN JUL AUG SEP OCT NOV DEC=, matched case-insensitively and
+usable in a range (=MON-FRI=). A range may wrap: =FRI-MON= is Friday
+through Monday, and =22-2= in the hour field is the hours around
+midnight.
+
+*When both =DOM= and =DOW= are restricted the match is an OR.* Neither
+being =*= means the job fires when *either* matches --- which is what
+standard cron does, and where the "Friday the 13th" joke comes from:
+=0 0 13 * 5= is midnight on the 13th /and/ midnight every Friday. With
+one of the two at =*= the other simply decides, so =0 0 1 * *= is still
+the first of the month rather than every day.
+
+Until 0.25.x this was an unconditional AND, so an expression naming both
+fired only on the intersection --- the example above ran once or twice a
+year instead of roughly sixty times, and never on the days it was
+written for.
+
+*A field that cannot be read never fires, and says so once.* It used to
+fall through to a numeric parse that answered =0=, so =MON= selected
+*Sunday* and =JAN= selected nothing. It is refused now, and reported
+when the job is registered rather than once a minute for the life of the
+process:
+
+#+begin_example
+Cron: job 'nightly' will never run: 'Smarch' is not a month field, in '0 3 1 Smarch *'
+#+end_example
 
 *** Field reference
 | Key                     | Type    | Required    | Default          | Description                                                                                                                      |
@@ -1393,7 +1422,7 @@ A =schedule= value is a space-separated string of five fields:
 
 #+begin_example
 MIN   HOUR   DOM   MON   DOW
-0-59  0-23   1-31  1-12  0-6 (0=Sun, 6=Sat)
+0-59  0-23   1-31  1-12  0-7 (0 and 7 are both Sunday)
 #+end_example
 
 Each field supports:
@@ -1405,7 +1434,36 @@ Each field supports:
 | =N-M=     | =1-5=    | Inclusive range                     |
 | =*/N=     | =*/15=   | Every N steps across the full range |
 | =N-M/S=   | =0-30/5= | Every S steps within range N--M     |
+| =NAME=    | =MON=    | Three-letter day or month, any case |
 | =N,M,...= | =1,3,5=  | Comma-separated list                |
+
+Day names are =SUN MON TUE WED THU FRI SAT= and month names =JAN FEB MAR
+APR MAY JUN JUL AUG SEP OCT NOV DEC=, matched case-insensitively and
+usable in a range (=MON-FRI=). A range may wrap: =FRI-MON= is Friday
+through Monday, and =22-2= in the hour field is the hours around
+midnight.
+
+*When both =DOM= and =DOW= are restricted the match is an OR.* Neither
+being =*= means the job fires when *either* matches --- which is what
+standard cron does, and where the "Friday the 13th" joke comes from:
+=0 0 13 * 5= is midnight on the 13th /and/ midnight every Friday. With
+one of the two at =*= the other simply decides, so =0 0 1 * *= is still
+the first of the month rather than every day.
+
+Until 0.25.x this was an unconditional AND, so an expression naming both
+fired only on the intersection --- the example above ran once or twice a
+year instead of roughly sixty times, and never on the days it was
+written for.
+
+*A field that cannot be read never fires, and says so once.* It used to
+fall through to a numeric parse that answered =0=, so =MON= selected
+*Sunday* and =JAN= selected nothing. It is refused now, and reported
+when the job is registered rather than once a minute for the life of the
+process:
+
+#+begin_example
+Cron: job 'nightly' will never run: 'Smarch' is not a month field, in '0 3 1 Smarch *'
+#+end_example
 
 *** Field reference
 | Key                     | Type    | Required    | Default           | Description                                                                                                                                                                   |

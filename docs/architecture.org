@@ -228,7 +228,7 @@ Accessor pattern: =lc_config_get_<section>_<field>()=. Channel and plugin config
 *LcCronScheduler* -- GLib timer-based job scheduler. Emits ="job-triggered"= signal when jobs fire. Start/stop lifecycle is idempotent. Supports two scheduling modes:
 
 - *Interval mode*: one =g_timeout_add_seconds()= timer per job.
-- *Schedule mode*: a single shared one-shot timer fires at the top of each minute (aligned to the minute boundary). The callback checks all schedule-mode jobs against the current local time using standard 5-field cron expression matching, then reschedules itself.
+- *Schedule mode*: a single shared one-shot timer fires at the top of each minute (aligned to the minute boundary). The callback checks all schedule-mode jobs against the current local time using standard 5-field cron expression matching, then reschedules itself. "Standard" now includes the parts that were missing: three-letter day and month names, =7= as Sunday, wrapped ranges, and the day-of-month/day-of-week OR that applies when both fields are restricted. =lc_cron_expression_check()= validates an expression once, when the job is added; =lc_cron_expression_matches()= runs every minute and therefore refuses in silence.
 
 *LcCronJob* -- Boxed type: name, =interval_seconds= (interval mode) or =schedule= cron expression (schedule mode), =payload_kind= (=SHELL_COMMAND=, =AI_PROMPT=, or =REPORT=), payload string, enabled flag, optional output routing, optional model override.
 

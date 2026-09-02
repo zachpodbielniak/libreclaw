@@ -10,6 +10,8 @@
 
 #include "libreclaw.h"
 
+#include <string.h>
+
 /**
  * test_cron_scheduler_new:
  *
@@ -171,6 +173,198 @@ test_cron_scheduler_multiple_jobs(void)
 /* main                                                                      */
 /* ========================================================================= */
 
+/* ── The expression matcher ──────────────────────────────────────── */
+
+/*
+ * lc_cron_expression_matches() had no test at all, which is how three
+ * divergences from the "standard 5-field cron" the docs promise
+ * survived.  These are written against the behaviour Vixie cron and
+ * POSIX specify, not against what the code did.
+ */
+
+/* A local-time struct tm for a given wall clock. */
+static struct tm
+at(gint year, gint month, gint day, gint hour, gint minute)
+{
+    struct tm when;
+    time_t stamp;
+
+    memset(&when, 0, sizeof when);
+    when.tm_year = year - 1900;
+    when.tm_mon  = month - 1;
+    when.tm_mday = day;
+    when.tm_hour = hour;
+    when.tm_min  = minute;
+    when.tm_isdst = -1;
+
+    /* Through mktime so tm_wday is filled in for us. */
+    stamp = mktime(&when);
+    localtime_r(&stamp, &when);
+
+    return when;
+}
+
+/*
+ * Cron's oldest oddity: when BOTH day fields are restricted the match is
+ * day-of-month OR day-of-week, not AND.
+ *
+ * `0 0 13 * 5` is the thirteenth *and* every Friday, which is where the
+ * "Friday the 13th" cron folklore comes from.  This matched with &&, so
+ * it fired only on a Friday that was also the 13th -- once or twice a
+ * year instead of roughly sixty times.
+ */
+static void
+test_both_day_fields_restricted_is_an_or(void)
+{
+    struct tm friday_the_13th = at(2026, 3, 13, 0, 0);
+    struct tm the_13th        = at(2026, 1, 13, 0, 0);
+    struct tm a_friday        = at(2026, 1, 2, 0, 0);
+    struct tm neither         = at(2026, 1, 5, 0, 0);
+
+    g_assert_true(lc_cron_expression_matches("0 0 13 * 5", &friday_the_13th));
+    g_assert_true(lc_cron_expression_matches("0 0 13 * 5", &the_13th));
+    g_assert_true(lc_cron_expression_matches("0 0 13 * 5", &a_friday));
+    g_assert_false(lc_cron_expression_matches("0 0 13 * 5", &neither));
+}
+
+/*
+ * With one day field unrestricted the other decides, which is the AND
+ * behaviour and is what almost every real expression relies on.  Without
+ * this the OR above would make `0 0 1 * *` fire every day.
+ */
+static void
+test_one_day_field_unrestricted_still_ands(void)
+{
+    struct tm the_first = at(2026, 4, 1, 0, 0);
+    struct tm the_second = at(2026, 4, 2, 0, 0);
+    struct tm a_monday = at(2026, 3, 16, 0, 0);
+    struct tm a_tuesday = at(2026, 3, 17, 0, 0);
+
+    g_assert_true(lc_cron_expression_matches("0 0 1 * *", &the_first));
+    g_assert_false(lc_cron_expression_matches("0 0 1 * *", &the_second));
+
+    g_assert_true(lc_cron_expression_matches("0 0 * * 1", &a_monday));
+    g_assert_false(lc_cron_expression_matches("0 0 * * 1", &a_tuesday));
+}
+
+/*
+ * 7 is Sunday, as well as 0.  Every crontab(5) says so, and the field
+ * was bounded 0..6 -- so `0 9 * * 7` never fired at all, and `1-7`
+ * silently excluded the day it was written to include.
+ */
+static void
+test_seven_is_sunday(void)
+{
+    struct tm sunday = at(2026, 3, 15, 9, 0);
+    struct tm monday = at(2026, 3, 16, 9, 0);
+
+    g_assert_true(lc_cron_expression_matches("0 9 * * 7", &sunday));
+    g_assert_false(lc_cron_expression_matches("0 9 * * 7", &monday));
+
+    /* And 0 keeps working, since both spellings are legal. */
+    g_assert_true(lc_cron_expression_matches("0 9 * * 0", &sunday));
+
+    /* A range that ends at 7 includes Sunday. */
+    g_assert_true(lc_cron_expression_matches("0 9 * * 1-7", &sunday));
+    g_assert_true(lc_cron_expression_matches("0 9 * * 1-7", &monday));
+}
+
+/*
+ * Three-letter names, and the reason this one is worse than the others:
+ * an unparseable field fell through to g_ascii_strtoll(), which returns
+ * 0 -- so MON matched *Sunday* and JAN matched nothing at all.  A name
+ * that fires on the wrong day is worse than one that never fires,
+ * because only the second is noticed.
+ */
+static void
+test_month_and_day_names(void)
+{
+    struct tm monday = at(2026, 3, 16, 9, 0);
+    struct tm sunday = at(2026, 3, 15, 9, 0);
+    struct tm new_year = at(2026, 1, 1, 9, 0);
+    struct tm july = at(2026, 7, 1, 9, 0);
+
+    g_assert_true(lc_cron_expression_matches("0 9 * * MON", &monday));
+    g_assert_false(lc_cron_expression_matches("0 9 * * MON", &sunday));
+
+    /* Case-insensitive, as crontab(5) specifies. */
+    g_assert_true(lc_cron_expression_matches("0 9 * * mon", &monday));
+    g_assert_true(lc_cron_expression_matches("0 9 * * Sun", &sunday));
+
+    g_assert_true(lc_cron_expression_matches("0 9 1 JAN *", &new_year));
+    g_assert_false(lc_cron_expression_matches("0 9 1 JAN *", &july));
+
+    /* Names in a range, which crontab(5) also allows. */
+    g_assert_true(lc_cron_expression_matches("0 9 * * MON-FRI", &monday));
+    g_assert_false(lc_cron_expression_matches("0 9 * * MON-FRI", &sunday));
+}
+
+/*
+ * And a field that is not a number and not a known name is an error, not
+ * a zero.  Falling through to strtoll is what made MON mean Sunday, so a
+ * typo must refuse rather than select a different working behaviour that
+ * no message can describe.
+ */
+static void
+test_an_unparseable_field_does_not_become_zero(void)
+{
+    struct tm sunday = at(2026, 3, 15, 0, 0);
+    struct tm january = at(2026, 1, 1, 0, 0);
+    g_autoptr(GError) error = NULL;
+
+    /*
+     * The matcher refuses silently -- it runs once a minute, so a
+     * warning there would be a log line a minute for as long as the
+     * typo lives.
+     */
+    g_assert_false(lc_cron_expression_matches("0 0 * * nonsense", &sunday));
+    g_assert_false(lc_cron_expression_matches("0 0 1 Smarch *", &january));
+
+    /* And the check says why, naming the field and the expression. */
+    g_assert_false(lc_cron_expression_check("0 0 * * nonsense", &error));
+    g_assert_nonnull(error);
+    g_assert_nonnull(strstr(error->message, "nonsense"));
+    g_assert_nonnull(strstr(error->message, "day-of-week"));
+    g_clear_error(&error);
+
+    g_assert_false(lc_cron_expression_check("0 0 1 Smarch *", &error));
+    g_assert_nonnull(error);
+    g_assert_nonnull(strstr(error->message, "month"));
+    g_clear_error(&error);
+
+    /* Wrong arity is named too, rather than reported as a bad field. */
+    g_assert_false(lc_cron_expression_check("0 0 * *", &error));
+    g_assert_nonnull(error);
+    g_clear_error(&error);
+
+    /* Everything the matcher accepts, the check accepts. */
+    g_assert_true(lc_cron_expression_check("*/15 9-17 13 JAN MON-FRI",
+                                           &error));
+    g_assert_no_error(error);
+    g_assert_true(lc_cron_expression_check("0 0 * * 7", &error));
+    g_assert_no_error(error);
+}
+
+/* The ordinary forms, so the fixes above cannot quietly break them. */
+static void
+test_the_ordinary_forms_still_match(void)
+{
+    struct tm quarter_past = at(2026, 3, 16, 9, 15);
+
+    g_assert_true(lc_cron_expression_matches("* * * * *", &quarter_past));
+    g_assert_true(lc_cron_expression_matches("15 9 * * *", &quarter_past));
+    g_assert_true(lc_cron_expression_matches("15 9 16 3 *", &quarter_past));
+    g_assert_true(lc_cron_expression_matches("*/15 * * * *", &quarter_past));
+    g_assert_true(lc_cron_expression_matches("0,15,30 * * * *",
+                                             &quarter_past));
+    g_assert_true(lc_cron_expression_matches("10-20 * * * *",
+                                             &quarter_past));
+
+    g_assert_false(lc_cron_expression_matches("16 9 * * *", &quarter_past));
+    g_assert_false(lc_cron_expression_matches("*/20 * * * *",
+                                              &quarter_past));
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -186,6 +380,19 @@ main(int argc, char *argv[])
                     test_cron_scheduler_start_stop);
     g_test_add_func("/cron-scheduler/multiple-jobs",
                     test_cron_scheduler_multiple_jobs);
+
+    g_test_add_func("/cron-expression/both-day-fields-is-an-or",
+                    test_both_day_fields_restricted_is_an_or);
+    g_test_add_func("/cron-expression/one-day-field-still-ands",
+                    test_one_day_field_unrestricted_still_ands);
+    g_test_add_func("/cron-expression/seven-is-sunday",
+                    test_seven_is_sunday);
+    g_test_add_func("/cron-expression/month-and-day-names",
+                    test_month_and_day_names);
+    g_test_add_func("/cron-expression/unparseable-field-refuses",
+                    test_an_unparseable_field_does_not_become_zero);
+    g_test_add_func("/cron-expression/ordinary-forms",
+                    test_the_ordinary_forms_still_match);
 
     return g_test_run();
 }
