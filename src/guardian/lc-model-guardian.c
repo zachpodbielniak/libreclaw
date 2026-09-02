@@ -8,6 +8,7 @@
  */
 
 #include "libreclaw.h"
+#include "util/lc-source.h"
 #include <json-glib/json-glib.h>
 #include <string.h>
 
@@ -316,7 +317,7 @@ model_evaluate(
 	 * but that's no worse than the previous no-timeout behaviour). */
 	timeout_cancel = g_cancellable_new();
 	if (self->timeout_seconds > 0) {
-		timeout_source_id = g_timeout_add_seconds_full(
+		timeout_source_id = lc_timeout_add_seconds_full(
 		    G_PRIORITY_DEFAULT,
 		    self->timeout_seconds,
 		    guardian_timeout_cb,
@@ -333,7 +334,7 @@ model_evaluate(
 	/* Remove the timeout source before dropping our ref on the
 	 * cancellable.  If the timeout already fired this is a no-op. */
 	if (timeout_source_id > 0)
-		g_source_remove(timeout_source_id);
+		lc_source_remove(timeout_source_id);
 	g_object_unref(timeout_cancel);
 
 	if (response_text == NULL) {
@@ -399,7 +400,7 @@ model_evaluate_thread(GTask        *task,
 	}
 
 	if (d->timeout_seconds > 0) {
-		timeout_source_id = g_timeout_add_seconds_full(
+		timeout_source_id = lc_timeout_add_seconds_full(
 		    G_PRIORITY_DEFAULT,
 		    d->timeout_seconds,
 		    guardian_timeout_cb,
@@ -433,7 +434,7 @@ model_evaluate_thread(GTask        *task,
 	/* Remove the timeout source before dropping our ref on the
 	 * cancellable.  If the timeout already fired this is a no-op. */
 	if (timeout_source_id > 0)
-		g_source_remove(timeout_source_id);
+		lc_source_remove(timeout_source_id);
 	if (connect_id > 0)
 		g_cancellable_disconnect(cancellable, connect_id);
 	g_object_unref(timeout_cancel);

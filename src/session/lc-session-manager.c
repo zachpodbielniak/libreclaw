@@ -8,6 +8,7 @@
  */
 
 #include "libreclaw.h"
+#include "util/lc-source.h"
 #include <yaml-glib.h>
 
 #define SESSION_PERSIST_FILENAME "sessions.yaml"
@@ -129,7 +130,7 @@ lc_session_manager_dispose(GObject *object)
 
     /* Remove the reap timer if it is still active */
     if (self->reap_timer_id > 0) {
-        g_source_remove(self->reap_timer_id);
+        lc_source_remove(self->reap_timer_id);
         self->reap_timer_id = 0;
     }
 
@@ -262,7 +263,7 @@ lc_session_manager_new(
         (GDestroyNotify)lc_archived_session_free);
 
     /* Start the periodic reap timer (every 60 seconds) */
-    self->reap_timer_id = g_timeout_add_seconds(60, reap_timer_cb, self);
+    self->reap_timer_id = lc_timeout_add_seconds(60, reap_timer_cb, self);
 
     return self;
 }

@@ -29,6 +29,7 @@
  */
 
 #include "libreclaw.h"
+#include "util/lc-source.h"
 #include "agent/lc-subagent.h"
 
 #include <errno.h>
@@ -1853,7 +1854,7 @@ on_jobs_dir_changed(GFileMonitor      *monitor,
     if (self->sweep_idle_id != 0)
         return;
 
-    self->sweep_idle_id = g_idle_add(on_sweep_idle, self);
+    self->sweep_idle_id = lc_idle_add(on_sweep_idle, self);
 }
 
 gboolean
@@ -1897,11 +1898,11 @@ lc_subagent_start_watch(LcSubagent  *self,
         g_clear_error(&local);
     }
 
-    self->sweep_source_id = g_timeout_add_seconds(self->sweep_interval,
+    self->sweep_source_id = lc_timeout_add_seconds(self->sweep_interval,
                                                   on_sweep_timer, self);
 
     /* Announce anything that finished while we were not running. */
-    self->sweep_idle_id = g_idle_add(on_sweep_idle, self);
+    self->sweep_idle_id = lc_idle_add(on_sweep_idle, self);
 
     g_info("Subagent: watching %s (sweep every %us, job TTL %"
            G_GUINT64_FORMAT "s)",
@@ -1915,11 +1916,11 @@ lc_subagent_stop_watch(LcSubagent *self)
     g_return_if_fail(LC_IS_SUBAGENT(self));
 
     if (self->sweep_source_id != 0) {
-        g_source_remove(self->sweep_source_id);
+        lc_source_remove(self->sweep_source_id);
         self->sweep_source_id = 0;
     }
     if (self->sweep_idle_id != 0) {
-        g_source_remove(self->sweep_idle_id);
+        lc_source_remove(self->sweep_idle_id);
         self->sweep_idle_id = 0;
     }
     if (self->monitor != NULL) {

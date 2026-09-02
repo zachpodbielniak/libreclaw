@@ -8,6 +8,7 @@
  */
 
 #include "libreclaw.h"
+#include "util/lc-source.h"
 
 #include <json-glib/json-glib.h>
 #include <libetpan/libetpan.h>
@@ -1239,7 +1240,7 @@ start_poll(LcEmailChannel *self)
 
     g_info("Email: Starting poll timer (interval=%u seconds)",
               self->poll_interval > 0 ? self->poll_interval : DEFAULT_POLL_INTERVAL);
-    self->poll_timer_id = g_timeout_add_seconds(
+    self->poll_timer_id = lc_timeout_add_seconds(
         self->poll_interval > 0 ? self->poll_interval : DEFAULT_POLL_INTERVAL,
         email_poll_callback, self);
 
@@ -1258,7 +1259,7 @@ static void
 stop_poll(LcEmailChannel *self)
 {
     if (self->poll_timer_id > 0) {
-        g_source_remove(self->poll_timer_id);
+        lc_source_remove(self->poll_timer_id);
         self->poll_timer_id = 0;
     }
 }

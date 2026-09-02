@@ -57,6 +57,31 @@ All =/api/v1/= endpoints require a bearer token. Provide it via:
 
 Unauthenticated requests receive a =401= response.
 
+*** Where a minted credential comes from
+
+A session-bound key (see [[*Session-bound keys][Session-bound keys]]) is 32 bytes read from
+=/dev/urandom=, hex-encoded. A failure to read the kernel source is a
+failure to mint: there is deliberately no fallback, because a credential
+that quietly comes from somewhere weaker is the bug this replaces,
+reported as success.
+
+Until 0.25.x it was =g_uuid_string_random()=, which is a pure function of
+GLib's global =GRand= --- a Mersenne Twister whose internal state is
+recoverable from a few hundred consecutive outputs. The server also
+handed that stream out: =X-Request-Id= was drawn from the same generator
+and echoed on the *401* path, before authentication ran, so an
+unauthenticated peer could harvest a few hundred ids and then predict the
+next key minted. Request ids are now a counter behind a per-process
+prefix --- unique for correlation, which is all they ever needed to be,
+and not an observation of anything.
+
+Bearer tokens are compared in constant time. A comparison that stops at
+the first differing byte measures how much of the key the caller already
+has, which is enough to recover the rest a byte at a time.
+
+Keys you write into =credentials.yaml= yourself are yours to generate:
+=head -c32 /dev/urandom | xxd -p -c64= is the same thing this does.
+
 ** Scopes
 Each API key has a list of scopes that control access. The wildcard =*= grants access to everything.
 

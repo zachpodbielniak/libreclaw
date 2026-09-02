@@ -8,6 +8,7 @@
  */
 
 #include "libreclaw.h"
+#include "util/lc-source.h"
 
 #include <time.h>
 
@@ -20,7 +21,7 @@
  * @scheduler: weak reference to the owning scheduler
  * @job_name: name of the job this timer is for (owned copy)
  *
- * Small helper struct passed as user_data to g_timeout_add_seconds
+ * Small helper struct passed as user_data to lc_timeout_add_seconds
  * callbacks. Uses a GWeakRef to avoid dangling pointers if the
  * scheduler is destroyed before the timer fires.
  */
@@ -65,7 +66,7 @@ cron_timer_data_free(gpointer ptr)
  *
  * Maintains an array of registered jobs and a hash table mapping
  * job names to active GSource timer IDs. When running, each enabled
- * job has a g_timeout_add_seconds timer that emits "job-triggered"
+ * job has a lc_timeout_add_seconds timer that emits "job-triggered"
  * on each tick.
  */
 struct _LcCronScheduler {
@@ -180,7 +181,7 @@ on_job_timer(gpointer user_data)
  * @self: an #LcCronScheduler
  * @job: the #LcCronJob to schedule
  *
- * Creates a g_timeout_add_seconds timer for interval-mode jobs and
+ * Creates a lc_timeout_add_seconds timer for interval-mode jobs and
  * records the source ID in the timer_ids hash table.  Schedule-mode
  * jobs are handled by the shared minute-tick timer instead.
  */
@@ -200,7 +201,7 @@ start_timer_for_job(
     name = lc_cron_job_get_name(job);
 
     data = cron_timer_data_new(self, name);
-    source_id = g_timeout_add_seconds_full(
+    source_id = lc_timeout_add_seconds_full(
         G_PRIORITY_DEFAULT,
         lc_cron_job_get_interval_seconds(job),
         on_job_timer,
@@ -232,7 +233,7 @@ stop_timer_for_job(
 
     if (g_hash_table_lookup_extended(self->timer_ids, name, NULL, &val)) {
         guint source_id = GPOINTER_TO_UINT(val);
-        g_source_remove(source_id);
+        lc_source_remove(source_id);
         g_hash_table_remove(self->timer_ids, name);
     }
 }
@@ -454,7 +455,7 @@ schedule_cron_minute_timer(LcCronScheduler *self)
     if (delay == 0)
         delay = 60;
 
-    self->cron_timer_id = g_timeout_add_seconds(
+    self->cron_timer_id = lc_timeout_add_seconds(
         delay,
         on_cron_minute_tick,
         self
@@ -675,7 +676,7 @@ lc_cron_scheduler_stop(LcCronScheduler *self)
 
     /* Cancel the shared minute-tick timer for schedule-mode jobs */
     if (self->cron_timer_id != 0) {
-        g_source_remove(self->cron_timer_id);
+        lc_source_remove(self->cron_timer_id);
         self->cron_timer_id = 0;
     }
 
@@ -683,7 +684,7 @@ lc_cron_scheduler_stop(LcCronScheduler *self)
     g_hash_table_iter_init(&iter, self->timer_ids);
     while (g_hash_table_iter_next(&iter, &key, &val)) {
         guint source_id = GPOINTER_TO_UINT(val);
-        g_source_remove(source_id);
+        lc_source_remove(source_id);
     }
     g_hash_table_remove_all(self->timer_ids);
 

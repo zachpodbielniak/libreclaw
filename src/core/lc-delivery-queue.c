@@ -8,6 +8,7 @@
  */
 
 #include "libreclaw.h"
+#include "util/lc-source.h"
 
 #include <string.h>
 
@@ -447,7 +448,7 @@ lc_delivery_queue_start_retry_timer(LcDeliveryQueue *self)
 		return;
 
 	/* Check every retry_base_seconds for entries due */
-	self->retry_timer_id = g_timeout_add_seconds(
+	self->retry_timer_id = lc_timeout_add_seconds(
 	    self->retry_base_seconds,
 	    on_retry_tick,
 	    self);
@@ -462,7 +463,7 @@ lc_delivery_queue_stop_retry_timer(LcDeliveryQueue *self)
 	g_return_if_fail(LC_IS_DELIVERY_QUEUE(self));
 
 	if (self->retry_timer_id != 0) {
-		g_source_remove(self->retry_timer_id);
+		lc_source_remove(self->retry_timer_id);
 		self->retry_timer_id = 0;
 	}
 }

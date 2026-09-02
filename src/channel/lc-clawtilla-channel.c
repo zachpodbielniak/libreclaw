@@ -8,6 +8,7 @@
  */
 
 #include "libreclaw.h"
+#include "util/lc-source.h"
 #include "channel/lc-clawtilla-channel.h"
 #include "bridge/lc-bridge-proto.h"
 
@@ -414,7 +415,7 @@ schedule_reconnect(LcClawtillaChannel *self)
 
     self->reconnect_attempts++;
     self->reconnect_source_id =
-        g_timeout_add_seconds(delay, on_reconnect_timeout, self);
+        lc_timeout_add_seconds(delay, on_reconnect_timeout, self);
 }
 
 /* ── LcChannel implementation ────────────────────────────────────── */
@@ -495,7 +496,7 @@ clawtilla_channel_disconnect_async(LcChannel          *channel,
     self->shutting_down = TRUE;
 
     if (self->reconnect_source_id != 0) {
-        g_source_remove(self->reconnect_source_id);
+        lc_source_remove(self->reconnect_source_id);
         self->reconnect_source_id = 0;
     }
 
@@ -638,7 +639,7 @@ lc_clawtilla_channel_dispose(GObject *object)
     self->shutting_down = TRUE;
 
     if (self->reconnect_source_id != 0) {
-        g_source_remove(self->reconnect_source_id);
+        lc_source_remove(self->reconnect_source_id);
         self->reconnect_source_id = 0;
     }
 

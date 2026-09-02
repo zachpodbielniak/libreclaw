@@ -208,6 +208,8 @@ LIB_SOURCES = \
 	$(SRCDIR)/podomation/lc-podomation.c \
 	$(SRCDIR)/hatch/lc-hatch.c \
 	$(SRCDIR)/otel/lc-otel.c \
+	$(SRCDIR)/util/lc-secret.c \
+	$(SRCDIR)/util/lc-source.c \
 	$(SRCDIR)/util/lc-text-transform.c \
 	$(SRCDIR)/util/lc-audio-compress.c
 
@@ -627,6 +629,7 @@ test: $(TEST_BINARIES)
 	@bash $(TESTDIR)/test-submodule-check.sh || exit 1
 	@bash $(TESTDIR)/test-version-header.sh || exit 1
 	@bash $(TESTDIR)/test-pkgconfig.sh || exit 1
+	@bash $(TESTDIR)/test-source-helpers.sh || exit 1
 	@echo "All tests passed!"
 
 .PHONY: test-verbose
@@ -641,6 +644,7 @@ test-verbose: $(TEST_BINARIES)
 	@bash $(TESTDIR)/test-submodule-check.sh || exit 1
 	@bash $(TESTDIR)/test-version-header.sh || exit 1
 	@bash $(TESTDIR)/test-pkgconfig.sh || exit 1
+	@bash $(TESTDIR)/test-source-helpers.sh || exit 1
 	@echo "All tests passed!"
 
 # Installation

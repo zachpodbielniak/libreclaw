@@ -8,6 +8,7 @@
  */
 
 #include "libreclaw.h"
+#include "util/lc-source.h"
 #include "util/lc-text-transform.h"
 
 #include <libsoup/soup.h>
@@ -1914,7 +1915,7 @@ static void
 clear_sync_watchdog(LcMatrixChannel *self)
 {
     if (self->sync_watchdog_id != 0) {
-        g_source_remove(self->sync_watchdog_id);
+        lc_source_remove(self->sync_watchdog_id);
         self->sync_watchdog_id = 0;
     }
 }
@@ -1961,7 +1962,7 @@ static void
 arm_sync_watchdog(LcMatrixChannel *self)
 {
     clear_sync_watchdog(self);
-    self->sync_watchdog_id = g_timeout_add(
+    self->sync_watchdog_id = lc_timeout_add(
         SYNC_TIMEOUT_MS + SYNC_WATCHDOG_SLACK_MS,
         on_sync_watchdog_timeout, self);
 }
@@ -2158,7 +2159,7 @@ schedule_reconnect(LcMatrixChannel *self)
 
     g_debug("matrix-channel: reconnecting in %d ms", self->reconnect_delay_ms);
 
-    self->reconnect_timer_id = g_timeout_add(
+    self->reconnect_timer_id = lc_timeout_add(
         (guint)self->reconnect_delay_ms, on_reconnect_timer, self);
 
     /* Exponential backoff, capped at MAX_RECONNECT_DELAY_MS */
@@ -2510,7 +2511,7 @@ lc_matrix_channel_disconnect_async(
 
     /* Remove reconnect timer */
     if (self->reconnect_timer_id != 0) {
-        g_source_remove(self->reconnect_timer_id);
+        lc_source_remove(self->reconnect_timer_id);
         self->reconnect_timer_id = 0;
     }
 
@@ -2947,7 +2948,7 @@ upload_attachments_ctx_free(gpointer data)
     /* Disarm first: the deadline source borrows @ctx without a ref,
      * so it must not outlive it. */
     if (ctx->deadline_id != 0) {
-        g_source_remove(ctx->deadline_id);
+        lc_source_remove(ctx->deadline_id);
         ctx->deadline_id = 0;
     }
 
@@ -3342,7 +3343,7 @@ lc_matrix_channel_send_message_async(
          * dribbles a byte every few seconds resets an io timer for
          * ever, but it cannot outrun this. */
         if (self->upload_deadline_s > 0)
-            ctx->deadline_id = g_timeout_add_seconds(
+            ctx->deadline_id = lc_timeout_add_seconds(
                 self->upload_deadline_s, on_upload_deadline, ctx);
 
         /* Honour the caller's cancellable by chaining it into ours. */
@@ -3562,7 +3563,7 @@ lc_matrix_channel_dispose(GObject *object)
 
     /* Remove reconnect timer */
     if (self->reconnect_timer_id != 0) {
-        g_source_remove(self->reconnect_timer_id);
+        lc_source_remove(self->reconnect_timer_id);
         self->reconnect_timer_id = 0;
     }
 

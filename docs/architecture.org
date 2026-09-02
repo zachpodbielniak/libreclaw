@@ -403,6 +403,44 @@ build/
 | =LcRoutingMode=       | =SENDER_ROOM=, =ROOM=                                                                         |
 | =LcPodVerdict=        | =ALLOW=, =BLOCK=, =MODIFY=                                                                    |
 
+** Embedded mode and main contexts
+
+=lc_app_new_embedded(config_path, main_context, shared_pod_engine)= is
+the supported in-process route: the host drives its own =GMainContext=
+and =lc_app_run()= returns after setup rather than blocking.
+
+*Every source libreclaw attaches has to reach that context, and the GLib
+functions that look like they would do not.* =g_timeout_add()=,
+=g_timeout_add_seconds()= and =g_idle_add()= attach to the *global
+default* main context, and so does =g_source_attach(src, NULL)=. Pushing
+a context as thread-default changes where =g_task_new()= and the
+=*_async()= family report, and nothing else.
+
+=lc_app_start_embedded()= pushes the caller's context and its comment
+used to claim the push was enough. It was not, and the difference was
+invisible: under an embedded host the matrix reconnect and sync
+watchdog, the email poll, the session reap, the cron minute tick, the
+delivery-queue retry, the clawtilla-channel reconnect, the subagent
+sweep and three heartbeats all attached to a loop nobody ran. Nothing
+logged, and each timer was correct read on its own.
+
+Use =lc_timeout_add_seconds()=, =lc_timeout_add()= and =lc_idle_add()=
+from =util/lc-source.h=. They read the thread-default *in the function
+that attaches the source*, which is the one place that cannot forget it;
+with nothing pushed they behave exactly as the GLib originals.
+
+Removal has to match. They return a token of their own, not a GLib
+source id, and it must go to =lc_source_remove()=. GLib ids are
+allocated per context and every context starts at 1, so
+=g_source_remove()= on an id from a private context either criticals or
+matches an unrelated source and destroys that instead.
+
+A =GSource= held directly and attached with an explicit context is also
+fine --- =LcSession='s turn watchdog does exactly that, and says why.
+=tests/test-source-helpers.sh= fails the build for a bare
+=g_timeout_add()= anywhere in =src/=, because a unit test cannot see a
+call site that drifted back.
+
 ** Error Handling
 All errors use the =LC_ERROR= GError domain:
 

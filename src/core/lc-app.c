@@ -8,6 +8,7 @@
  */
 
 #include "libreclaw.h"
+#include "util/lc-source.h"
 
 #include <cmark.h>
 #include <execinfo.h>
@@ -183,7 +184,7 @@ message_handler_data_free(MessageHandlerData *data)
 
     /* Stop progress timer if still running */
     if (data->progress_timer_id != 0) {
-        g_source_remove(data->progress_timer_id);
+        lc_source_remove(data->progress_timer_id);
         data->progress_timer_id = 0;
     }
 
@@ -258,9 +259,11 @@ struct _LcApp {
      * main context and calls lc_app_stop_embedded() at shutdown.
      *
      * main_context is the context sources attach to, pushed as the
-     * thread-default during setup so any g_*_source_attach(src, NULL)
-     * call inside component constructors picks it up.  NULL means
-     * default context.
+     * thread-default during setup.  Sources reach it through
+     * lc_timeout_add*() and lc_idle_add(), which read the thread-default
+     * where they attach; a bare g_timeout_add() or g_source_attach(src,
+     * NULL) would still land on the global default, which is what this
+     * comment used to say it prevented.  NULL means default context.
      *
      * shared_pod_engine is passed through to
      * lc_podomation_new_with_engine() so libreclaw shares the host's
@@ -1227,7 +1230,7 @@ on_session_turn_started(
     /*
      * Attached to the context this drain is dispatching on -- captured
      * here, in the function that attaches the source, exactly as the
-     * session's own turn watchdog does.  g_timeout_add() would take the
+     * session's own turn watchdog does.  lc_timeout_add() would take the
      * global default, which under an embedded app is a loop this code
      * does not run on.
      */
@@ -1471,7 +1474,7 @@ start_progress_timer(
     data->progress_start = g_get_monotonic_time();
     data->progress_since = g_get_real_time() / G_USEC_PER_SEC;
 
-    data->progress_timer_id = g_timeout_add_seconds(
+    data->progress_timer_id = lc_timeout_add_seconds(
         interval, on_progress_tick, data);
 }
 
@@ -1485,7 +1488,7 @@ static void
 stop_progress_timer(MessageHandlerData *data)
 {
     if (data->progress_timer_id != 0) {
-        g_source_remove(data->progress_timer_id);
+        lc_source_remove(data->progress_timer_id);
         data->progress_timer_id = 0;
     }
 }
@@ -1505,7 +1508,7 @@ lc_app_dispose(GObject *object)
     }
 
     if (self->heartbeat_timer_id != 0) {
-        g_source_remove(self->heartbeat_timer_id);
+        lc_source_remove(self->heartbeat_timer_id);
         self->heartbeat_timer_id = 0;
     }
 
@@ -1707,10 +1710,26 @@ lc_app_start_embedded(LcApp *self, GError **error)
     g_return_val_if_fail(LC_IS_APP(self), FALSE);
     g_return_val_if_fail(self->embedded_mode, FALSE);
 
-    /* P2 mitigation: push the caller's context as thread-default so
-     * that any g_*_source_attach(src, NULL) inside libreclaw
-     * component constructors picks it up instead of silently landing
-     * on the default context. */
+    /*
+     * Pushed so the *_async() family and g_task_new() report onto the
+     * caller's loop.
+     *
+     * This used to claim it also made "any g_*_source_attach(src, NULL)
+     * inside libreclaw component constructors pick it up instead of
+     * silently landing on the default context".  It does not:
+     * g_source_attach(src, NULL) resolves to the *global* default, and
+     * so do g_timeout_add(), g_timeout_add_seconds() and g_idle_add().
+     * A pushed thread-default changes neither.
+     *
+     * So twenty-two timers -- the matrix reconnect and sync watchdog,
+     * the email poll, the session reap, the cron minute tick, the
+     * delivery-queue retry, the clawtilla-channel reconnect, the
+     * subagent sweep and three heartbeats -- attached to a loop the
+     * host does not run, and nothing logged.  They go through
+     * lc_timeout_add*() now, which reads the thread-default in the
+     * function that attaches the source, so this push is what makes
+     * them land here.
+     */
     if (self->main_context != NULL) {
         pushed = self->main_context;
         g_main_context_push_thread_default(pushed);
@@ -1755,7 +1774,7 @@ lc_app_stop_embedded(LcApp *self)
         lc_plugin_manager_deactivate_all(self->plugin_manager);
 
     if (self->heartbeat_timer_id != 0) {
-        g_source_remove(self->heartbeat_timer_id);
+        lc_source_remove(self->heartbeat_timer_id);
         self->heartbeat_timer_id = 0;
     }
 
@@ -2228,7 +2247,7 @@ apply_config_reload(LcApp *self)
 
     /* ---- Heartbeat timer ---- */
     if (self->heartbeat_timer_id != 0) {
-        g_source_remove(self->heartbeat_timer_id);
+        lc_source_remove(self->heartbeat_timer_id);
         self->heartbeat_timer_id = 0;
     }
     if (lc_config_get_heartbeat_enabled(self->config)) {
@@ -2244,7 +2263,7 @@ apply_config_reload(LcApp *self)
 
             hb_interval = lc_config_get_heartbeat_interval_seconds(
                 self->config);
-            self->heartbeat_timer_id = g_timeout_add_seconds(
+            self->heartbeat_timer_id = lc_timeout_add_seconds(
                 hb_interval, on_heartbeat_timer, self);
             g_warning("  Reloaded: heartbeat (every %us)", hb_interval);
         }
@@ -3689,7 +3708,7 @@ lc_app_run(LcApp *self)
 
             hb_interval = lc_config_get_heartbeat_interval_seconds(
                 self->config);
-            self->heartbeat_timer_id = g_timeout_add_seconds(
+            self->heartbeat_timer_id = lc_timeout_add_seconds(
                 hb_interval,
                 on_heartbeat_timer,
                 self
@@ -4001,7 +4020,7 @@ lc_app_quit(LcApp *self)
 
     if (self->heartbeat_timer_id != 0) {
         g_info("Stopping heartbeat timer");
-        g_source_remove(self->heartbeat_timer_id);
+        lc_source_remove(self->heartbeat_timer_id);
         self->heartbeat_timer_id = 0;
     }
 
@@ -7296,7 +7315,7 @@ process_msg_after_hooks(
                     lc_message_tracker_clear(self->message_tracker);
 
                     /* Schedule restart after brief delay to allow message to be sent */
-                    g_timeout_add(500, restart_timeout_cb, NULL);
+                    lc_timeout_add(500, restart_timeout_cb, NULL);
                 }
                 lc_inbound_message_free(filtered_msg);
                 return;
@@ -9956,7 +9975,7 @@ schedule_heartbeat_minute_timer(LcApp *self)
     if (delay == 0)
         delay = 60;
 
-    self->heartbeat_timer_id = g_timeout_add_seconds(
+    self->heartbeat_timer_id = lc_timeout_add_seconds(
         delay,
         on_heartbeat_schedule_tick,
         self

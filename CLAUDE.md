@@ -172,8 +172,50 @@ System (via pkg-config):
 - All boxed types need `G_DEFINE_AUTOPTR_CLEANUP_FUNC` in their headers
 - See `lc-message.h`, `lc-session-key.h`, `lc-channel-info.h`, `lc-cron-job.h`
 
+### Main contexts, and why the GLib timer functions are not usable here
+
+`g_timeout_add()`, `g_timeout_add_seconds()` and `g_idle_add()` attach to
+the **global default** main context, and so does `g_source_attach(src,
+NULL)`. Pushing a context as thread-default changes `g_task_new()` and
+the `*_async()` family and **nothing else** — `lc_app_start_embedded()`
+pushed the caller's context and its comment claimed the push was enough,
+so under `lc_app_new_embedded()` twenty-two timers attached to a loop the
+host does not run: matrix reconnect and sync watchdog, email poll,
+session reap, the cron minute tick, delivery-queue retry,
+clawtilla-channel reconnect, subagent sweep, three heartbeats. Nothing
+logged, and every one of them was correct read on its own.
+
+Use `lc_timeout_add_seconds()` / `lc_timeout_add()` / `lc_idle_add()` from
+`util/lc-source.h`: they read the thread-default **in the function that
+attaches the source**. Removal goes through `lc_source_remove()`, because
+what they return is a token of ours — GLib ids are per context and every
+context starts at 1, so `g_source_remove()` on one either criticals or
+destroys an unrelated source. `tests/test-source-helpers.sh` fails the
+build on a bare `g_timeout_add()` in `src/`, since no unit test can see a
+call site that drifted back.
+
+### Anything unguessable comes from the kernel
+
+`lc_secret_new_hex()` in `util/lc-secret.h`, and `lc_secret_equals()` to
+compare. Never `g_uuid_string_random()` or `g_random_*` for a credential:
+those are a pure function of GLib's global `GRand`, a Mersenne Twister
+whose state is recoverable from a few hundred consecutive outputs. The
+API server minted its bearer secrets that way *and* echoed the same
+generator's output as `X-Request-Id` on the 401 path, before
+authentication — a free, unauthenticated read of the stream the secrets
+came from.
+
+A UUID is still right for a filename or a Matrix transaction id. The
+question is whether guessing it gets you anything.
+
 ## Things to NEVER Do
 
 - Run `local_postgres drop`
 - Push directly to main without approval
 - Create public repos without approval
+- Attach a timer with `g_timeout_add*()` or `g_idle_add()` — they take the
+  global default, which under an embedded host is a loop nobody runs
+- Mint anything that has to be unguessable from `g_uuid_string_random()`
+  or `g_random_*`
+- Compare a credential with `g_str_equal()` — it stops at the first
+  differing byte, which measures how much of it the caller already has
