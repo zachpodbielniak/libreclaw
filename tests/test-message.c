@@ -419,6 +419,113 @@ test_inbound_message_empty_body(void)
 /* main                                                                      */
 /* ========================================================================= */
 
+/*
+ * A reply is one message unless something says otherwise.
+ *
+ * NULL rather than an empty array on purpose: every reply ever built
+ * takes this path, and a caller that has to know "empty means one" is a
+ * caller that will eventually get it wrong.
+ */
+static void
+test_outbound_no_segments_by_default(void)
+{
+    g_autoptr(LcOutboundMessage) msg = lc_outbound_message_new(
+        "matrix", "!room", NULL, "hello", NULL, NULL);
+
+    g_assert_null(lc_outbound_message_get_segments(msg));
+    g_assert_null(lc_outbound_message_get_segment_html(msg, 0));
+}
+
+/*
+ * The parts a reply is made of, in order, with the body left alone.
+ *
+ * The body staying the whole thing joined is what keeps the API's HTTP
+ * reply, the dashboard, the audit log and the byte counts working
+ * unchanged -- only a channel, where a reply *is* a message, sends one
+ * per part.
+ */
+static void
+test_outbound_segments_round_trip(void)
+{
+    g_autoptr(LcOutboundMessage) msg = lc_outbound_message_new(
+        "matrix", "!room", NULL, "first\nsecond", NULL, NULL);
+    GPtrArray *segments;
+
+    lc_outbound_message_add_segment(msg, "first", "<p>first</p>");
+    lc_outbound_message_add_segment(msg, "second", "<p>second</p>");
+
+    segments = lc_outbound_message_get_segments(msg);
+    g_assert_nonnull(segments);
+    g_assert_cmpuint(segments->len, ==, 2);
+    g_assert_cmpstr(g_ptr_array_index(segments, 0), ==, "first");
+    g_assert_cmpstr(g_ptr_array_index(segments, 1), ==, "second");
+
+    g_assert_cmpstr(lc_outbound_message_get_segment_html(msg, 0), ==,
+                    "<p>first</p>");
+    g_assert_cmpstr(lc_outbound_message_get_segment_html(msg, 1), ==,
+                    "<p>second</p>");
+
+    /* Out of range is nothing, not a crash and not the last one. */
+    g_assert_null(lc_outbound_message_get_segment_html(msg, 2));
+
+    /* And the body is untouched. */
+    g_assert_cmpstr(lc_outbound_message_get_body(msg), ==, "first\nsecond");
+}
+
+/*
+ * A copy carries them.
+ *
+ * The filter chain replaces the message with whatever a plugin returns,
+ * and a plugin that copies is the ordinary case -- so a copy that lost
+ * the parts would silently turn two messages back into one on any fleet
+ * with a filter installed.
+ */
+static void
+test_outbound_segments_survive_a_copy(void)
+{
+    g_autoptr(LcOutboundMessage) msg = lc_outbound_message_new(
+        "matrix", "!room", NULL, "a\nb", NULL, NULL);
+    g_autoptr(LcOutboundMessage) copy = NULL;
+    GPtrArray *segments;
+
+    lc_outbound_message_add_segment(msg, "a", "<p>a</p>");
+    lc_outbound_message_add_segment(msg, "b", NULL);
+
+    copy = lc_outbound_message_copy(msg);
+
+    segments = lc_outbound_message_get_segments(copy);
+    g_assert_nonnull(segments);
+    g_assert_cmpuint(segments->len, ==, 2);
+    g_assert_cmpstr(g_ptr_array_index(segments, 1), ==, "b");
+    g_assert_cmpstr(lc_outbound_message_get_segment_html(copy, 0), ==,
+                    "<p>a</p>");
+    g_assert_null(lc_outbound_message_get_segment_html(copy, 1));
+}
+
+/*
+ * A part with no rendered form keeps its place.
+ *
+ * The two arrays are indexed together, so an absent HTML body has to
+ * occupy a slot -- storing nothing would slide every later part's
+ * markup onto the wrong text, which is the kind of wrong that looks
+ * like a rendering bug a long way from here.
+ */
+static void
+test_outbound_segment_html_is_optional(void)
+{
+    g_autoptr(LcOutboundMessage) msg = lc_outbound_message_new(
+        "matrix", "!room", NULL, "a\nb\nc", NULL, NULL);
+
+    lc_outbound_message_add_segment(msg, "a", NULL);
+    lc_outbound_message_add_segment(msg, "b", "<p>b</p>");
+    lc_outbound_message_add_segment(msg, "c", NULL);
+
+    g_assert_null(lc_outbound_message_get_segment_html(msg, 0));
+    g_assert_cmpstr(lc_outbound_message_get_segment_html(msg, 1), ==,
+                    "<p>b</p>");
+    g_assert_null(lc_outbound_message_get_segment_html(msg, 2));
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -447,6 +554,14 @@ main(int argc, char *argv[])
                     test_outbound_message_boxed_type);
     g_test_add_func("/message/inbound/empty-body",
                     test_inbound_message_empty_body);
+    g_test_add_func("/message/outbound/no-segments-by-default",
+                    test_outbound_no_segments_by_default);
+    g_test_add_func("/message/outbound/segments-round-trip",
+                    test_outbound_segments_round_trip);
+    g_test_add_func("/message/outbound/segments-survive-a-copy",
+                    test_outbound_segments_survive_a_copy);
+    g_test_add_func("/message/outbound/segment-html-is-optional",
+                    test_outbound_segment_html_is_optional);
 
     return g_test_run();
 }

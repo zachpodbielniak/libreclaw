@@ -377,3 +377,47 @@ The interface requires:
 - ="message-received"= signal emission for inbound messages
 
 See =src/channel/lc-channel.h= for the full interface definition and =src/channel/lc-local-channel.c= for the simplest implementation reference.
+
+*** One turn can be more than one message
+An AI CLI executes tools inside its own subprocess, so a turn can carry
+text, then tool calls, then more text. Those two stretches are two replies,
+not one paragraph --- and they used to be delivered as one message with the
+two concatenated and *nothing* between them, because
+=ai_response_get_text()= puts its newline between content blocks and the
+streamed deltas only ever produced one block. What the operator saw was
+
+#+begin_example
+...before confirming.Yes. Live session...
+#+end_example
+
+An =LcOutboundMessage= can now carry *segments*:
+
+#+begin_src C
+lc_outbound_message_add_segment (msg, body, html_body);
+GPtrArray *parts = lc_outbound_message_get_segments (msg);
+#+end_src
+
+The message's own =body= stays the whole reply joined with newlines, so
+everything that reads it is unchanged --- the API's HTTP response, the
+dashboard, the audit log, the byte counts. Only =lc-app='s channel path
+sends one message per segment, because on a channel a reply *is* a message.
+A message with no segments is the ordinary case and behaves exactly as it
+always has.
+
+**** Two guards worth knowing
+
+The segments are re-checked against the body immediately before sending,
+and used only while they still add up to it. Everything between where they
+are built and where they are sent may rewrite the body --- a filter plugin,
+podomation, a TTS failure notice --- and the segments would then be the
+*unfiltered* text. Sending them would be a way round a redaction filter, so
+one message is the fallback, which is exactly what every turn did before.
+
+They are not built at all when a =post_prompt= hook or the routing debug
+footer has appended something. Those are trailers on the reply as a whole
+and there is no honest segment to hang them on: the last one is the model's
+answer, not ours.
+
+Whether a provider produces more than one text block is the provider's
+decision --- see =ai_cli_client_set_splits_text_at_tool_use()= in ai-glib,
+which =grok-build= opts into and the others do not.

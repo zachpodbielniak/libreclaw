@@ -776,6 +776,7 @@ markdown_to_html(const gchar *text)
 
 /* Forward declaration for the queue drain function */
 static void drain_next_message(LcSession *self);
+static GPtrArray *lc_session_split_text_blocks(AiResponse *response);
 
 /**
  * run_session_start_hooks:
@@ -1013,6 +1014,17 @@ process_message_thread_func(
     LcOutboundMessage    *outbound = NULL;
     GList                *messages = NULL;
     GError               *error = NULL;
+
+    /*
+     * Whether anything of ours has been appended to the model's text.
+     *
+     * A post_prompt hook's output and the routing debug footer are
+     * trailers on the reply as a whole, and a reply split into segments
+     * has no honest place to put them -- the last segment is the model's
+     * answer, not ours.  So a turn that grew one is delivered as one
+     * message, exactly as it always was.
+     */
+    gboolean              text_augmented = FALSE;
 
     /*
      * Take a strong reference to the AI client for the duration of this
@@ -1557,6 +1569,7 @@ process_message_thread_func(
             augmented = g_strdup_printf("%s\n%s", response_text, post_output);
             g_free(response_text);
             response_text = augmented;
+            text_augmented = TRUE;
         }
     }
 
@@ -1579,6 +1592,7 @@ process_message_thread_func(
         augmented = g_strdup_printf("%s%s", response_text, debug_footer);
         g_free(response_text);
         response_text = augmented;
+        text_augmented = TRUE;
     }
 
     /* Store last AI call metadata for OTel/observability */
@@ -1611,8 +1625,48 @@ process_message_thread_func(
      * and sender as the inbound message. Convert markdown to HTML
      * so Matrix clients can render formatted content.
      */
+    /*
+     * A turn can carry more than one thing the model wrote.
+     *
+     * An AI CLI executes tools inside its own subprocess, so a turn that
+     * wrote a preamble, called tools and then wrote the answer arrives
+     * here as one result -- and those two stretches of text are two
+     * replies, not one paragraph.  They used to be concatenated with
+     * nothing between them, because ai_response_get_text() puts its
+     * newline *between* content blocks and there was only ever one.
+     *
+     * The parts are collected once and the body is rebuilt from them,
+     * rather than the two being derived separately.  lc-app re-checks
+     * that they still add up to the body before sending them as separate
+     * messages -- a filter may have rewritten it in between -- and a
+     * body assembled anywhere else would fail that check on nothing
+     * worse than a block with a leading space.
+     *
+     * Skipped when a post_prompt hook or the routing debug footer has
+     * appended something.  Those are trailers on the reply as a whole
+     * and there is no honest segment to hang them on: the last one is
+     * the model's answer, not ours.  A fleet using either gets exactly
+     * today's behaviour.
+     */
     {
+        g_autoptr(GPtrArray) parts = text_augmented
+            ? NULL : lc_session_split_text_blocks(response);
         g_autofree gchar *html_body = NULL;
+        guint i;
+
+        if (parts != NULL && parts->len > 1) {
+            GString *joined = g_string_new(NULL);
+
+            for (i = 0; i < parts->len; i++) {
+                if (i > 0)
+                    g_string_append_c(joined, '\n');
+
+                g_string_append(joined, g_ptr_array_index(parts, i));
+            }
+
+            g_free(response_text);
+            response_text = g_string_free(joined, FALSE);
+        }
 
         html_body = markdown_to_html(response_text);
 
@@ -1625,6 +1679,14 @@ process_message_thread_func(
             lc_inbound_message_get_thread_id(msg)
         );
 
+        if (parts != NULL && parts->len > 1) {
+            for (i = 0; i < parts->len; i++) {
+                const gchar *part = g_ptr_array_index(parts, i);
+                g_autofree gchar *part_html = markdown_to_html(part);
+
+                lc_outbound_message_add_segment(outbound, part, part_html);
+            }
+        }
     }
 
     /* Update session bookkeeping */
@@ -2304,6 +2366,57 @@ lc_session_set_last_route_decision(LcSession             *self,
     self->last_route = decision
                          ? lc_route_decision_copy(decision)
                          : NULL;
+}
+
+/*
+ * The text blocks of a response, stripped, with the empty ones dropped.
+ *
+ * One walk, used both to rebuild the body and to record the segments, so
+ * the two cannot disagree about how many parts there are or where each
+ * one starts -- and lc-app's check that they still add up to the body is
+ * then a real check rather than a comparison of two spellings of one
+ * derivation.
+ *
+ * A block that is only whitespace is dropped rather than kept: an empty
+ * message is worse than a missing one, because it is a reply with no
+ * body and reads as the agent having deliberately said nothing.
+ *
+ * Returns: (transfer full) (element-type utf8): the parts, possibly
+ *   empty
+ */
+static GPtrArray *
+lc_session_split_text_blocks(AiResponse *response)
+{
+    GPtrArray *parts = g_ptr_array_new_with_free_func(g_free);
+    GList *blocks;
+    GList *l;
+
+    if (response == NULL)
+        return parts;
+
+    blocks = ai_response_get_content_blocks(response);
+
+    for (l = blocks; l != NULL; l = l->next) {
+        const gchar *text;
+        gchar *stripped;
+
+        if (!AI_IS_TEXT_CONTENT(l->data))
+            continue;
+
+        text = ai_text_content_get_text(AI_TEXT_CONTENT(l->data));
+
+        if (text == NULL)
+            continue;
+
+        stripped = g_strstrip(g_strdup(text));
+
+        if (*stripped == '\0')
+            g_free(stripped);
+        else
+            g_ptr_array_add(parts, stripped);
+    }
+
+    return parts;
 }
 
 gboolean

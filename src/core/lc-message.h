@@ -186,6 +186,49 @@ void          lc_outbound_message_add_attachment(LcOutboundMessage    *msg,
 GPtrArray *   lc_outbound_message_get_attachments(const LcOutboundMessage *msg);
 
 /**
+ * lc_outbound_message_add_segment:
+ * @msg: an #LcOutboundMessage
+ * @body: one part of the reply, as plain text
+ * @html_body: (nullable): that part rendered
+ *
+ * Records that this reply is made of more than one thing the model
+ * wrote.
+ *
+ * An AI turn can carry text, then tool calls, then more text, and those
+ * two stretches of text are two replies rather than one paragraph.  The
+ * message's own @body stays the whole thing joined, so everything that
+ * reads it is unchanged; a channel, where a reply *is* a message, sends
+ * one per segment instead.
+ *
+ * A message with no segments is the ordinary case and behaves exactly
+ * as it always has.
+ */
+void          lc_outbound_message_add_segment(LcOutboundMessage *msg,
+                                              const gchar       *body,
+                                              const gchar       *html_body);
+
+/**
+ * lc_outbound_message_get_segments:
+ * @msg: an #LcOutboundMessage
+ *
+ * Returns: (transfer none) (nullable) (element-type utf8): the parts, or
+ *   %NULL when this reply is a single one
+ */
+GPtrArray *   lc_outbound_message_get_segments(const LcOutboundMessage *msg);
+
+/**
+ * lc_outbound_message_get_segment_html:
+ * @msg: an #LcOutboundMessage
+ * @index: which segment
+ *
+ * Returns: (transfer none) (nullable): that segment's rendered form, or
+ *   %NULL when it has none
+ */
+const gchar * lc_outbound_message_get_segment_html(
+                  const LcOutboundMessage *msg,
+                  guint                    index);
+
+/**
  * lc_outbound_message_mark_tts_failed:
  * @msg: an #LcOutboundMessage
  * @reason: (nullable): short human-readable cause (e.g. "timed out"),

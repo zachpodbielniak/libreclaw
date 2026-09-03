@@ -215,6 +215,22 @@ struct _LcOutboundMessage
     gchar     *thread_id;
     GPtrArray *mentions;
     GPtrArray *attachments;
+
+    /*
+     * The parts this reply is made of, when the model wrote more than
+     * one thing in a turn.
+     *
+     * `body` stays the whole reply joined, so everything that reads it
+     * -- the audit log, the API's HTTP response, the dashboard, the byte
+     * counts -- is unchanged and a caller that knows nothing about this
+     * still behaves exactly as before.  A channel, where a reply is a
+     * *message*, sends one per part.
+     *
+     * NULL when there is only one part, which is the ordinary case.
+     */
+    GPtrArray *segments;   /* gchar*, plain bodies */
+    GPtrArray *segments_html;
+
     gint       ref_count;
 };
 
@@ -275,6 +291,15 @@ lc_outbound_message_copy(const LcOutboundMessage *msg)
                         lc_attachment_copy(g_ptr_array_index(msg->attachments, i)));
     }
 
+    /* And the parts, if this reply has any. */
+    for (i = 0; msg->segments != NULL && i < msg->segments->len; i++) {
+        lc_outbound_message_add_segment(
+            copy,
+            g_ptr_array_index(msg->segments, i),
+            (msg->segments_html != NULL && i < msg->segments_html->len)
+                ? g_ptr_array_index(msg->segments_html, i) : NULL);
+    }
+
     return copy;
 }
 
@@ -292,7 +317,60 @@ lc_outbound_message_free(LcOutboundMessage *msg)
     g_free(msg->thread_id);
     g_ptr_array_unref(msg->mentions);
     g_ptr_array_unref(msg->attachments);
+    g_clear_pointer(&msg->segments, g_ptr_array_unref);
+    g_clear_pointer(&msg->segments_html, g_ptr_array_unref);
     g_free(msg);
+}
+
+void
+lc_outbound_message_add_segment(
+    LcOutboundMessage *msg,
+    const gchar       *body,
+    const gchar       *html_body
+){
+    g_return_if_fail(msg != NULL);
+    g_return_if_fail(body != NULL);
+
+    if (msg->segments == NULL) {
+        msg->segments = g_ptr_array_new_with_free_func(g_free);
+        msg->segments_html = g_ptr_array_new_with_free_func(g_free);
+    }
+
+    g_ptr_array_add(msg->segments, g_strdup(body));
+
+    /*
+     * The HTML array is kept the same length as the plain one, with
+     * empty strings standing in for "no HTML", so the two can be indexed
+     * together.  A NULL in a GPtrArray with a free func is legal and
+     * would make the lengths agree while the indices did not.
+     */
+    g_ptr_array_add(msg->segments_html,
+                    g_strdup(html_body != NULL ? html_body : ""));
+}
+
+GPtrArray *
+lc_outbound_message_get_segments(const LcOutboundMessage *msg)
+{
+    g_return_val_if_fail(msg != NULL, NULL);
+
+    return msg->segments;
+}
+
+const gchar *
+lc_outbound_message_get_segment_html(
+    const LcOutboundMessage *msg,
+    guint                    index
+){
+    const gchar *html;
+
+    g_return_val_if_fail(msg != NULL, NULL);
+
+    if (msg->segments_html == NULL || index >= msg->segments_html->len)
+        return NULL;
+
+    html = g_ptr_array_index(msg->segments_html, index);
+
+    return (html != NULL && *html != '\0') ? html : NULL;
 }
 
 const gchar *

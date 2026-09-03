@@ -7964,6 +7964,41 @@ tts_strip_code_blocks(const gchar *text)
  * Completion callback for AI message processing. Takes the outbound
  * response and sends it back through the originating channel.
  */
+/*
+ * Whether a message's segments still describe its body.
+ *
+ * Anything between where they were built and where they are sent may
+ * rewrite the body -- a filter plugin, podomation, a TTS failure notice
+ * -- and the segments would then be the text as it was *before* that.
+ * Sending them would be a way round a redaction filter, so they are
+ * spent only while they still add up to what is being sent.
+ *
+ * Joined with "\n", which is what ai_response_get_text() puts between
+ * content blocks and therefore what the body was built from.
+ */
+static gboolean
+lc_app_segments_match_body(LcOutboundMessage *msg)
+{
+    GPtrArray *segments = lc_outbound_message_get_segments(msg);
+    g_autoptr(GString) joined = NULL;
+    guint i;
+
+    if (segments == NULL || segments->len == 0)
+        return FALSE;
+
+    joined = g_string_new(NULL);
+
+    for (i = 0; i < segments->len; i++) {
+        if (i > 0)
+            g_string_append_c(joined, '\n');
+
+        g_string_append(joined, g_ptr_array_index(segments, i));
+    }
+
+    return g_strcmp0(joined->str,
+                     lc_outbound_message_get_body(msg)) == 0;
+}
+
 static void
 on_process_message_finish(
     GObject      *source,
@@ -8385,7 +8420,74 @@ on_process_message_finish(
                                        "session_response", evt);
     }
 
-    lc_channel_send_message_async(channel, outbound, NULL, NULL, NULL);
+    /*
+     * One message per segment, when the reply is made of more than one
+     * thing the model wrote.
+     *
+     * An AI CLI executes tools inside its own subprocess, so a turn that
+     * wrote a preamble, called tools and then wrote the answer arrives
+     * as one result -- and those are two replies, not one paragraph.
+     * They used to be concatenated with nothing between them.
+     *
+     * Guarded by comparing the segments back against the body, rather
+     * than by trusting them.  Everything between here and where they
+     * were built may rewrite the body: a filter plugin, podomation, a
+     * TTS failure notice.  If any of them did, the segments are the
+     * *unfiltered* text, and sending them would be a way round a
+     * redaction filter.  So they are used only while they still add up
+     * to what is actually being sent, and one message is the fallback
+     * -- which is exactly the behaviour every turn had before.
+     */
+    {
+        GPtrArray *segments = lc_outbound_message_get_segments(outbound);
+
+        if (segments != NULL && segments->len > 1 &&
+            lc_app_segments_match_body(outbound))
+        {
+            guint si;
+
+            for (si = 0; si < segments->len; si++) {
+                LcOutboundMessage *part;
+
+                part = lc_outbound_message_new(
+                    lc_outbound_message_get_channel_id(outbound),
+                    lc_outbound_message_get_target_room(outbound),
+                    lc_outbound_message_get_target_user(outbound),
+                    g_ptr_array_index(segments, si),
+                    lc_outbound_message_get_segment_html(outbound, si),
+                    lc_outbound_message_get_thread_id(outbound));
+
+                /*
+                 * Attachments and mentions ride with the last part.
+                 * They belong to the reply rather than to any one thing
+                 * the model said, and repeating them would send the same
+                 * file once per segment.
+                 */
+                if (si + 1 == segments->len) {
+                    GPtrArray *mentions =
+                        lc_outbound_message_get_mentions(outbound);
+                    GPtrArray *files =
+                        lc_outbound_message_get_attachments(outbound);
+                    guint k;
+
+                    for (k = 0; mentions != NULL && k < mentions->len; k++)
+                        lc_outbound_message_add_mention(
+                            part, g_ptr_array_index(mentions, k));
+
+                    for (k = 0; files != NULL && k < files->len; k++)
+                        lc_outbound_message_add_attachment(
+                            part, g_ptr_array_index(files, k));
+                }
+
+                lc_channel_send_message_async(channel, part, NULL, NULL,
+                                              NULL);
+                lc_outbound_message_free(part);
+            }
+        } else {
+            lc_channel_send_message_async(channel, outbound, NULL, NULL,
+                                          NULL);
+        }
+    }
 
     /* Usage accounting: persist tokens + cost for this turn. */
     lc_app_record_turn_usage(app, session, data->channel_id, data->room_id);
