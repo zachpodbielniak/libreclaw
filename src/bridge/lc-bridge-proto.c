@@ -30,7 +30,8 @@ static const gchar * const KIND_STRINGS[] = {
     "mcp.request",
     "mcp.response",
     "mcp.notify",
-    "mcp.endpoints_changed"
+    "mcp.endpoints_changed",
+    "chat.step"
 };
 
 #define KIND_COUNT G_N_ELEMENTS (KIND_STRINGS)

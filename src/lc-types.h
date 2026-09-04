@@ -25,6 +25,7 @@ typedef struct _LcRouter LcRouter;
 typedef struct _LcInboundMessage LcInboundMessage;
 typedef struct _LcOutboundMessage LcOutboundMessage;
 typedef struct _LcAttachment LcAttachment;
+typedef struct _LcTurnStep LcTurnStep;
 
 /* Channel types */
 typedef struct _LcChannelManager LcChannelManager;

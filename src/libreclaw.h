@@ -25,6 +25,7 @@
 
 #include "core/lc-attachment.h"
 #include "core/lc-message.h"
+#include "core/lc-turn-step.h"
 #include "core/lc-router.h"
 #include "core/lc-audio-manager.h"
 #include "core/lc-app.h"

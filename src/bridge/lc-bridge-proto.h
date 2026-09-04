@@ -64,6 +64,10 @@ G_BEGIN_DECLS
  * @LC_BRIDGE_FRAME_MCP_RESPONSE: Either side: MCP JSON-RPC response
  * @LC_BRIDGE_FRAME_MCP_NOTIFY: Either side: MCP notification
  * @LC_BRIDGE_FRAME_MCP_ENDPOINTS_CHANGED: Client → server: re-broadcast
+ * @LC_BRIDGE_FRAME_CHAT_STEP: Client → server: one step of the turn that
+ *   is running -- a tool the model reached for, or the prose it wrote
+ *   between two of them.  Telemetry, never a message: it carries no
+ *   sender a router could deliver to and no id anything can reply to.
  *   the list of MCP endpoints the client exposes
  *
  * Enumeration of bridge frame kinds, derived from the "kind" string
@@ -86,7 +90,8 @@ typedef enum {
     LC_BRIDGE_FRAME_MCP_REQUEST,
     LC_BRIDGE_FRAME_MCP_RESPONSE,
     LC_BRIDGE_FRAME_MCP_NOTIFY,
-    LC_BRIDGE_FRAME_MCP_ENDPOINTS_CHANGED
+    LC_BRIDGE_FRAME_MCP_ENDPOINTS_CHANGED,
+    LC_BRIDGE_FRAME_CHAT_STEP
 } LcBridgeFrameKind;
 
 /**

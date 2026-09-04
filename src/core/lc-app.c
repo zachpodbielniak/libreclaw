@@ -1271,6 +1271,52 @@ turn_typing_stop(
 }
 
 /* ------------------------------------------------------------------ */
+/* Turn steps                                                          */
+/* ------------------------------------------------------------------ */
+
+/*
+ * One step of a running turn, on its way to the channel.
+ *
+ * The room comes from the same place the typing indicator's does -- the
+ * block armed at ::turn-started -- rather than from the session's own
+ * `room` field.  Under LC_ROUTING_MODE_AGENT one session serves every
+ * room, so that field describes whichever conversation touched the
+ * session last, and a step routed by it lands in a transcript the tool
+ * call had nothing to do with.  The typing block is per turn by
+ * construction, which is the granularity a step needs.
+ *
+ * No armed block means the turn has no room -- a cron run, a message
+ * that arrived without one.  Dropped, exactly as typing is: a step with
+ * nowhere to go is not worth guessing a home for.
+ */
+static void
+on_session_turn_step(
+    LcSession  *session,
+    LcTurnStep *step,
+    gpointer    user_data
+){
+    LcApp      *self = (LcApp *)user_data;
+    TurnTyping *tt;
+    LcChannel  *channel;
+
+    if (step == NULL || self == NULL || self->channel_manager == NULL)
+        return;
+
+    tt = (TurnTyping *)g_object_get_data(G_OBJECT(session), TURN_TYPING_KEY);
+
+    if (tt == NULL || tt->room_id == NULL)
+        return;
+
+    channel = lc_channel_manager_get_channel(self->channel_manager,
+                                             tt->channel_id);
+
+    if (channel == NULL)
+        return;
+
+    lc_channel_send_step(channel, tt->room_id, step);
+}
+
+/* ------------------------------------------------------------------ */
 /* Progress ("still working") timer                                    */
 /* ------------------------------------------------------------------ */
 
@@ -5755,6 +5801,40 @@ process_msg_after_stt(SttCtx *ctx, gchar *transcript)
                           GINT_TO_POINTER(1));
         g_signal_connect(session, "turn-started",
                          G_CALLBACK(on_session_turn_started), self);
+        g_signal_connect(session, "turn-step",
+                         G_CALLBACK(on_session_turn_step), self);
+    }
+
+    /*
+     * Steps are reported only where the far end can show one without
+     * posting it into the conversation.  Asked of the channel rather
+     * than decided from its id, so a channel that gains the capability
+     * gets it here with nothing to update -- and one that never can
+     * pays none of the coalescing cost.
+     */
+    {
+        LcChannel *step_channel = lc_channel_manager_get_channel(
+            self->channel_manager,
+            lc_inbound_message_get_channel_id(filtered_msg));
+
+        gboolean steps = step_channel != NULL &&
+            (lc_channel_get_capabilities(step_channel) &
+             LC_CHANNEL_CAPABILITY_STEPS) != 0;
+
+        /*
+         * The capability decides whether steps are *possible*; the
+         * channel's own config decides whether they are wanted.  Same
+         * two layers as the progress notes above it, and the same
+         * reason: what the far end can render is a fact about the
+         * channel, and whether an operator wants it is not.
+         */
+        if (self->config != NULL)
+            steps = lc_config_get_channel_boolean(
+                self->config,
+                lc_inbound_message_get_channel_id(filtered_msg),
+                "steps_enabled", steps);
+
+        lc_session_set_steps_enabled(session, steps);
     }
 
     /* Populate session metadata on first use */

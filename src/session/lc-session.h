@@ -733,4 +733,29 @@ lc_session_set_mcp_config_path(LcSession *self, const gchar *path);
 const gchar *
 lc_session_get_mcp_config_path(LcSession *self);
 
+/**
+ * lc_session_set_steps_enabled:
+ * @self: an #LcSession
+ * @enabled: whether to report the steps of a running turn
+ *
+ * Turns #LcSession::turn-step on or off for this session.
+ *
+ * Off by default, and deliberately not inferred.  Coalescing a token
+ * stream costs something on every turn, and it buys nothing at all on a
+ * channel whose far end cannot show a step without posting it into
+ * somebody's conversation -- so the caller that knows what the channel
+ * can do is the one that decides.
+ */
+void
+lc_session_set_steps_enabled(LcSession *self, gboolean enabled);
+
+/**
+ * lc_session_get_steps_enabled:
+ * @self: an #LcSession
+ *
+ * Returns: %TRUE if this session reports the steps of a running turn
+ */
+gboolean
+lc_session_get_steps_enabled(LcSession *self);
+
 G_END_DECLS

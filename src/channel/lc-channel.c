@@ -347,6 +347,42 @@ lc_channel_set_typing(
 }
 
 /**
+ * lc_channel_send_step:
+ * @self: an object implementing #LcChannel
+ * @room_id: (nullable): the room the running turn belongs to
+ * @step: the step
+ *
+ * Reports one step of a turn that is still running.
+ *
+ * Best-effort and fire-and-forget, like lc_channel_set_typing(), and a
+ * no-op on any channel that leaves the vfunc %NULL.  That default is
+ * the right one rather than a gap: on a channel whose far end can only
+ * render a step as a post -- Matrix, email -- reporting steps would
+ * reproduce the "Still working..." notes that were removed for filling
+ * a person's conversation with things that are not answers.  A channel
+ * opts in by implementing the vfunc and declaring
+ * %LC_CHANNEL_CAPABILITY_STEPS.
+ */
+void
+lc_channel_send_step(
+    LcChannel        *self,
+    const gchar      *room_id,
+    const LcTurnStep *step
+){
+    LcChannelInterface *iface;
+
+    g_return_if_fail(LC_IS_CHANNEL(self));
+    g_return_if_fail(step != NULL);
+
+    iface = LC_CHANNEL_GET_IFACE(self);
+
+    if (iface->send_step == NULL)
+        return;
+
+    iface->send_step(self, room_id, step);
+}
+
+/**
  * lc_channel_get_capabilities:
  * @self: an object implementing #LcChannel
  *

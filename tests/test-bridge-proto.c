@@ -382,6 +382,80 @@ test_error_quark_stable (void)
                       ==, (guint) lc_bridge_error_quark ());
 }
 
+/* ── turn steps ───────────────────────────────────────────────────── */
+
+/*
+ * The kind table is positional, so a name inserted rather than appended
+ * silently renames every kind after it -- an agent would then send
+ * `chat.step` and be understood as `mcp.request`.  Round-tripping every
+ * value is what makes that a test failure rather than a mystery on a
+ * mixed-version fleet.
+ */
+static void
+test_every_frame_kind_round_trips (void)
+{
+    LcBridgeFrameKind kind;
+
+    for (kind = LC_BRIDGE_FRAME_UNKNOWN;
+         kind <= LC_BRIDGE_FRAME_CHAT_STEP;
+         kind++)
+    {
+        const gchar *name = lc_bridge_frame_kind_to_string (kind);
+
+        g_assert_nonnull (name);
+        g_assert_cmpint (lc_bridge_frame_kind_from_string (name), ==, kind);
+    }
+
+    /*
+     * And the two that pin the ends, so a table that round-tripped
+     * while being uniformly shifted would still fail.
+     */
+    g_assert_cmpstr (lc_bridge_frame_kind_to_string (LC_BRIDGE_FRAME_CHAT_STEP),
+                     ==, "chat.step");
+    g_assert_cmpstr (lc_bridge_frame_kind_to_string (LC_BRIDGE_FRAME_CHAT_TYPING),
+                     ==, "chat.typing");
+}
+
+static void
+test_a_turn_step_carries_what_it_was_given (void)
+{
+    g_autoptr(LcTurnStep) step =
+        lc_turn_step_new (LC_TURN_STEP_TOOL, NULL, "Bash", "make test", TRUE);
+    g_autoptr(LcTurnStep) copy = lc_turn_step_copy (step);
+
+    g_assert_cmpint (lc_turn_step_get_kind (copy), ==, LC_TURN_STEP_TOOL);
+    g_assert_cmpstr (lc_turn_step_get_tool_name (copy), ==, "Bash");
+    g_assert_cmpstr (lc_turn_step_get_detail (copy), ==, "make test");
+    g_assert_true (lc_turn_step_get_failed (copy));
+    g_assert_null (lc_turn_step_get_text (copy));
+}
+
+/*
+ * An unrecognised spelling reads as status, not as text.
+ *
+ * Zero is a real member of the enum, and text is the kind a reader
+ * renders in the agent's own voice -- a step a build does not
+ * understand being drawn as the agent's prose is the wrong direction to
+ * be wrong in.
+ */
+static void
+test_an_unknown_step_kind_reads_as_status (void)
+{
+    LcTurnStepKind kind;
+
+    for (kind = LC_TURN_STEP_TEXT; kind <= LC_TURN_STEP_STATUS; kind++)
+    {
+        const gchar *name = lc_turn_step_kind_to_string (kind);
+
+        g_assert_cmpint (lc_turn_step_kind_from_string (name), ==, kind);
+    }
+
+    g_assert_cmpint (lc_turn_step_kind_from_string ("telepathy"), ==,
+                     LC_TURN_STEP_STATUS);
+    g_assert_cmpint (lc_turn_step_kind_from_string (NULL), ==,
+                     LC_TURN_STEP_STATUS);
+}
+
 int
 main (int argc, char **argv)
 {
@@ -440,6 +514,12 @@ main (int argc, char **argv)
     g_test_add_func ("/lc/bridge/proto/decode/minimal-valid",
                      test_decode_minimal_valid);
 
+    g_test_add_func ("/lc/bridge/proto/kinds/round-trip",
+                     test_every_frame_kind_round_trips);
+    g_test_add_func ("/lc/bridge/proto/step/carries",
+                     test_a_turn_step_carries_what_it_was_given);
+    g_test_add_func ("/lc/bridge/proto/step/unknown-is-status",
+                     test_an_unknown_step_kind_reads_as_status);
     g_test_add_func ("/lc/bridge/proto/error-quark/stable",
                      test_error_quark_stable);
 

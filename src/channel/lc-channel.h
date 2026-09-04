@@ -34,6 +34,11 @@ G_DECLARE_INTERFACE(LcChannel, lc_channel, LC, CHANNEL, GObject)
  * @send_message_async: initiates an asynchronous message send
  * @send_message_finish: completes the asynchronous message send
  * @set_typing: sends a typing indicator (optional, may be %NULL)
+ * @send_step: reports one step of the running turn (optional, may be
+ *   %NULL).  Best-effort telemetry rather than a message: a channel
+ *   that does not implement it simply says nothing, which is the right
+ *   answer for every channel whose far end would have to render a step
+ *   as a post somebody then has to read past.
  * @get_capabilities: returns the #LcChannelCapability flags declaring
  *   what optional features this channel supports (optional, defaults
  *   to %LC_CHANNEL_CAPABILITY_NONE)
@@ -89,8 +94,12 @@ struct _LcChannelInterface {
 
     LcChannelCapability (*get_capabilities) (LcChannel *self);
 
+    void           (*send_step)           (LcChannel      *self,
+                                           const gchar    *room_id,
+                                           const LcTurnStep *step);
+
     /*< private >*/
-    gpointer _reserved[6];
+    gpointer _reserved[5];
 };
 
 /**
@@ -228,6 +237,19 @@ gboolean      lc_channel_send_message_finish(LcChannel    *self,
  * Channel implementations that do not support typing indicators may
  * leave the vfunc %NULL, in which case this function is a no-op.
  */
+/**
+ * lc_channel_send_step:
+ * @self: an object implementing #LcChannel
+ * @room_id: (nullable): the room the running turn belongs to
+ * @step: the step
+ *
+ * Reports one step of a running turn.  Best-effort; a no-op on a
+ * channel that does not implement it.
+ */
+void          lc_channel_send_step(LcChannel        *self,
+                                   const gchar      *room_id,
+                                   const LcTurnStep *step);
+
 void          lc_channel_set_typing(LcChannel   *self,
                                     const gchar *room_id,
                                     gboolean     typing);

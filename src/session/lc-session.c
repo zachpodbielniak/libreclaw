@@ -64,6 +64,8 @@ queued_message_free(QueuedMessage *qm)
     g_slice_free(QueuedMessage, qm);
 }
 
+static void session_watch_client(LcSession *self, AiCliClient *client);
+
 struct _LcSession
 {
     GObject              parent_instance;
@@ -96,6 +98,31 @@ struct _LcSession
     gint                 compaction_prev;  /* stashed by signal handler, -1 = none */
     gint                 compaction_curr;  /* stashed by signal handler */
     gulong               compaction_handler_id;
+
+    /*
+     * Turn steps -- the tools the model reached for and the prose it
+     * wrote between them, reported while the turn is still running.
+     *
+     * Every field here exists because ai-glib emits ::event from the
+     * *worker* thread.  ai_cli_client_chat_sync() runs under
+     * g_task_run_in_thread(), so the handler is on a thread with no
+     * thread-default context: anything it scheduled with g_idle_add()
+     * would land on the global default, which for an embedded daemon is
+     * a loop nobody runs, and for a standalone one is the wrong loop by
+     * luck rather than by design.  So the context is captured on the
+     * main thread when the client is attached, the handler only appends
+     * under a lock, and one idle attached to that captured context does
+     * the emitting.
+     */
+    gboolean             steps_enabled;
+    GMainContext        *step_context;    /* captured where the source attaches */
+    GMutex               step_lock;
+    GQueue              *step_queue;      /* LcTurnStep*, main thread drains */
+    GString             *step_text;       /* deltas, coalesced under the lock */
+    LcTurnStepKind       step_text_kind;  /* what step_text is accumulating */
+    gboolean             step_idle_armed; /* one drain pending, not one per token */
+    guint                step_dropped;    /* over the cap; reported, never silent */
+    gulong               step_handler_id;
 
     /* Model fallback chain */
     GStrv                model_chain;     /* NULL = use single model only */
@@ -141,6 +168,7 @@ static GParamSpec *properties[N_PROPERTIES] = { NULL };
 
 enum {
     SIGNAL_TURN_STARTED,
+    SIGNAL_TURN_STEP,
     N_SIGNALS
 };
 
@@ -242,6 +270,30 @@ lc_session_set_mcp_config_path(LcSession *self, const gchar *path)
     session_apply_mcp_config(self);
 }
 
+void
+lc_session_set_steps_enabled(LcSession *self, gboolean enabled)
+{
+    g_return_if_fail(LC_IS_SESSION(self));
+
+    g_mutex_lock(&self->step_lock);
+    self->steps_enabled = enabled;
+    g_mutex_unlock(&self->step_lock);
+}
+
+gboolean
+lc_session_get_steps_enabled(LcSession *self)
+{
+    gboolean enabled;
+
+    g_return_val_if_fail(LC_IS_SESSION(self), FALSE);
+
+    g_mutex_lock(&self->step_lock);
+    enabled = self->steps_enabled;
+    g_mutex_unlock(&self->step_lock);
+
+    return enabled;
+}
+
 const gchar *
 lc_session_get_mcp_config_path(LcSession *self)
 {
@@ -265,7 +317,30 @@ lc_session_dispose(GObject *object)
         self->compaction_handler_id = 0;
     }
 
+    /*
+     * Before the client goes, or the worker's handler outlives the
+     * object it was given a pointer to.
+     */
+    session_watch_client(self, NULL);
+
     g_clear_object(&self->ai_client);
+
+    /*
+     * A drain may be armed against a context this object is about to
+     * leave.  It holds its own reference, so it cannot run against
+     * freed memory -- but the queue is emptied here so a late drain
+     * finds nothing to emit rather than replaying a dead session's
+     * turn into whatever is listening now.
+     */
+    g_mutex_lock(&self->step_lock);
+    if (self->step_queue != NULL) {
+        g_queue_free_full(self->step_queue, (GDestroyNotify)lc_turn_step_free);
+        self->step_queue = g_queue_new();
+    }
+    if (self->step_text != NULL)
+        g_string_truncate(self->step_text, 0);
+    self->step_dropped = 0;
+    g_mutex_unlock(&self->step_lock);
 
     /* Drain and free the message queue */
     if (self->message_queue != NULL) {
@@ -281,6 +356,13 @@ static void
 lc_session_finalize(GObject *object)
 {
     LcSession *self = LC_SESSION(object);
+
+    if (self->step_queue != NULL)
+        g_queue_free_full(self->step_queue, (GDestroyNotify)lc_turn_step_free);
+    if (self->step_text != NULL)
+        g_string_free(self->step_text, TRUE);
+    g_clear_pointer(&self->step_context, g_main_context_unref);
+    g_mutex_clear(&self->step_lock);
 
     g_free(self->session_key);
     g_free(self->model);
@@ -381,6 +463,39 @@ lc_session_class_init(LcSessionClass *klass)
         G_TYPE_NONE,
         1,
         LC_TYPE_INBOUND_MESSAGE | G_SIGNAL_TYPE_STATIC_SCOPE);
+
+    /**
+     * LcSession::turn-step:
+     * @self: the session
+     * @step: (type LcTurnStep): what just happened inside the running turn
+     *
+     * Emitted while a turn is running, for each tool the model reached
+     * for and each paragraph it wrote between them.
+     *
+     * A step is not a message and must never be turned into one.  It
+     * has no sender, no id and no thread, so there is nothing about it
+     * that a router could deliver or a reader could reply to -- which
+     * is the point: delivery is what starts a turn, and a fleet whose
+     * agents each start a turn on every step of every other agent's
+     * turn is a fleet that does nothing else.  The "Still working..."
+     * notes this replaces were removed for a weaker version of the same
+     * problem.
+     *
+     * Always emitted on the context that was current when the session's
+     * client was attached, never on the worker thread the underlying
+     * provider produces events on.
+     *
+     * The step is owned by the emitter and valid only for the duration
+     * of the emission; copy what outlives the handler.
+     */
+    signals[SIGNAL_TURN_STEP] = g_signal_new(
+        "turn-step",
+        G_TYPE_FROM_CLASS(klass),
+        G_SIGNAL_RUN_LAST,
+        0, NULL, NULL, NULL,
+        G_TYPE_NONE,
+        1,
+        LC_TYPE_TURN_STEP | G_SIGNAL_TYPE_STATIC_SCOPE);
 }
 
 static void
@@ -395,6 +510,15 @@ lc_session_init(LcSession *self)
     self->compaction_prev       = -1;
     self->compaction_curr       = 0;
     self->compaction_handler_id = 0;
+    self->steps_enabled         = FALSE;
+    self->step_context          = NULL;
+    self->step_queue            = g_queue_new();
+    self->step_text             = g_string_new(NULL);
+    self->step_text_kind        = LC_TURN_STEP_TEXT;
+    self->step_idle_armed       = FALSE;
+    self->step_dropped          = 0;
+    self->step_handler_id       = 0;
+    g_mutex_init(&self->step_lock);
     self->watchdog_timeout_s    = 1200;   /* 20 min */
     self->watchdog_source       = NULL;
     self->turn_cancellable      = NULL;
@@ -482,6 +606,8 @@ lc_session_new(
     self->compaction_handler_id = g_signal_connect(
         client, "context-compacted",
         G_CALLBACK(on_context_compacted), self);
+
+    session_watch_client(self, AI_CLI_CLIENT(client));
 
     self->ai_client     = AI_CLI_CLIENT(client);
     self->last_activity = g_get_real_time() / G_USEC_PER_SEC;
@@ -655,6 +781,8 @@ lc_session_swap_cli_client(
                                     self->compaction_handler_id);
         self->compaction_handler_id = 0;
     }
+
+    session_watch_client(self, NULL);
     g_clear_object(&self->ai_client);
 
     /*
@@ -673,6 +801,8 @@ lc_session_swap_cli_client(
             new_client, "context-compacted",
             G_CALLBACK(on_context_compacted), self);
     }
+
+    session_watch_client(self, new_client);
 
     self->ai_client = new_client;
     g_free(self->model);
@@ -776,6 +906,498 @@ markdown_to_html(const gchar *text)
 
 /* Forward declaration for the queue drain function */
 static void drain_next_message(LcSession *self);
+
+/* ------------------------------------------------------------------ */
+/* Turn steps                                                          */
+/* ------------------------------------------------------------------ */
+
+/*
+ * How many steps may be waiting to be emitted.
+ *
+ * A backend having a bad day can produce events faster than a main loop
+ * drains them, and a queue that grows to meet it is a way to exhaust a
+ * daemon that is otherwise healthy.  Over the cap the step is dropped
+ * and counted, and the count is reported as a step of its own when the
+ * queue next drains -- a gap somebody can see beats a transcript that
+ * quietly omits half a turn.
+ */
+#define LC_SESSION_MAX_PENDING_STEPS 512
+
+/*
+ * Longest prose a single step carries.  Deltas are coalesced into
+ * paragraphs, and a model that writes a page without a blank line
+ * should still produce steps somebody can read as they arrive.
+ */
+#define LC_SESSION_STEP_TEXT_MAX 2000
+
+/*
+ * Longest one-line preview of a tool's arguments.
+ *
+ * A preview, never the whole input: the input can be a file's entire
+ * new contents, and it is exactly where a credential passed to a shell
+ * shows up.  Clipping here bounds what crosses the bridge at all; the
+ * receiving end redacts what is left before anything renders it.
+ */
+#define LC_SESSION_STEP_DETAIL_MAX 160
+
+/*
+ * Which argument is worth showing beside a tool's name.
+ *
+ * A heuristic, and deliberately not a per-tool table: tools arrive from
+ * MCP servers this build has never heard of, so a table would be a list
+ * that is wrong for everything not on it.  These are the argument names
+ * the ecosystem has converged on; anything else falls back to the first
+ * string the input happens to carry, and a tool with no string argument
+ * simply shows its name.  Guessing wrong costs a less useful line and
+ * nothing else.
+ */
+static const gchar * const STEP_DETAIL_KEYS[] = {
+    "command", "cmd", "file_path", "path", "pattern", "query",
+    "url", "prompt", "description", "name"
+};
+
+/*
+ * A one-line preview of what a tool was asked to do.
+ *
+ * Runs on the worker thread, so it touches nothing but its argument.
+ */
+static gchar *
+step_detail_for_tool(AiToolUse *tool_use)
+{
+    JsonNode   *input_node;
+    JsonObject *input;
+    g_autofree gchar *raw = NULL;
+    guint i;
+
+    if (tool_use == NULL)
+        return NULL;
+
+    input_node = ai_tool_use_get_input(tool_use);
+
+    /*
+     * A node that holds the object *type* is not a node that holds an
+     * object: json_node_new(JSON_NODE_OBJECT) answers
+     * JSON_NODE_HOLDS_OBJECT() with TRUE and json_node_get_object()
+     * with NULL.  A tool called with no arguments produces exactly
+     * that, so the type check has to be followed by the pointer check.
+     */
+    if (input_node == NULL || !JSON_NODE_HOLDS_OBJECT(input_node))
+        return NULL;
+
+    input = json_node_get_object(input_node);
+    if (input == NULL)
+        return NULL;
+
+    for (i = 0; raw == NULL && i < G_N_ELEMENTS(STEP_DETAIL_KEYS); i++) {
+        const gchar *key = STEP_DETAIL_KEYS[i];
+
+        if (json_object_has_member(input, key) &&
+            JSON_NODE_HOLDS_VALUE(json_object_get_member(input, key)))
+            raw = g_strdup(json_object_get_string_member(input, key));
+    }
+
+    if (raw == NULL) {
+        g_autoptr(GList) members = json_object_get_members(input);
+        GList *node;
+
+        for (node = members; raw == NULL && node != NULL; node = node->next) {
+            JsonNode *value = json_object_get_member(input, node->data);
+
+            if (value != NULL && JSON_NODE_HOLDS_VALUE(value) &&
+                json_node_get_value_type(value) == G_TYPE_STRING)
+                raw = g_strdup(json_node_get_string(value));
+        }
+    }
+
+    if (raw == NULL || raw[0] == '\0')
+        return NULL;
+
+    /*
+     * One line.  A newline inside a preview turns one step into what
+     * looks like several, and the interesting part of a shell command
+     * is almost always its first line anyway.
+     */
+    {
+        gchar *newline = strchr(raw, '\n');
+
+        if (newline != NULL)
+            *newline = '\0';
+    }
+
+    if (g_utf8_strlen(raw, -1) > LC_SESSION_STEP_DETAIL_MAX) {
+        const gchar *end = g_utf8_offset_to_pointer(raw,
+                                                    LC_SESSION_STEP_DETAIL_MAX);
+
+        return g_strdup_printf("%.*s...", (int)(end - raw), raw);
+    }
+
+    return g_steal_pointer(&raw);
+}
+
+/*
+ * Queue one step for the main thread.  Called with the lock held.
+ */
+static void
+step_enqueue_locked(LcSession *self, LcTurnStep *step)
+{
+    if (g_queue_get_length(self->step_queue) >= LC_SESSION_MAX_PENDING_STEPS) {
+        self->step_dropped++;
+        lc_turn_step_free(step);
+        return;
+    }
+
+    g_queue_push_tail(self->step_queue, step);
+}
+
+/*
+ * Turn whatever prose has accumulated into a step.  Lock held.
+ */
+static void
+step_flush_text_locked(LcSession *self)
+{
+    LcTurnStep *step;
+
+    if (self->step_text == NULL || self->step_text->len == 0)
+        return;
+
+    {
+        g_autofree gchar *text = g_strstrip(g_strdup(self->step_text->str));
+
+        g_string_truncate(self->step_text, 0);
+
+        if (text[0] == '\0')
+            return;
+
+        step = lc_turn_step_new(self->step_text_kind, text, NULL, NULL, FALSE);
+    }
+
+    step_enqueue_locked(self, step);
+}
+
+static gboolean step_drain_idle(gpointer user_data);
+
+/*
+ * Ask the main thread to drain, unless it has already been asked.
+ *
+ * One armed idle rather than one per event: a fast backend emits a
+ * delta per token, and a source per token is a source storm on a loop
+ * that has a fleet to run.  Lock held.
+ */
+static void
+step_arm_drain_locked(LcSession *self)
+{
+    GSource *source;
+
+    if (self->step_idle_armed || self->step_context == NULL)
+        return;
+
+    self->step_idle_armed = TRUE;
+
+    source = g_idle_source_new();
+    g_source_set_callback(source, step_drain_idle, g_object_ref(self),
+                          g_object_unref);
+    g_source_attach(source, self->step_context);
+    g_source_unref(source);
+}
+
+/*
+ * Main thread: hand every queued step to whoever is listening.
+ */
+static gboolean
+step_drain_idle(gpointer user_data)
+{
+    LcSession *self = LC_SESSION(user_data);
+    g_autoptr(GPtrArray) batch = g_ptr_array_new_with_free_func(
+        (GDestroyNotify)lc_turn_step_free);
+    guint dropped;
+    guint i;
+
+    g_mutex_lock(&self->step_lock);
+
+    self->step_idle_armed = FALSE;
+
+    while (!g_queue_is_empty(self->step_queue))
+        g_ptr_array_add(batch, g_queue_pop_head(self->step_queue));
+
+    dropped             = self->step_dropped;
+    self->step_dropped  = 0;
+
+    g_mutex_unlock(&self->step_lock);
+
+    /*
+     * Emitted outside the lock.  A handler is free to do anything,
+     * including something that comes back round to this session, and
+     * holding the lock across that is how a deadlock is written.
+     */
+    for (i = 0; i < batch->len; i++)
+        g_signal_emit(self, signals[SIGNAL_TURN_STEP], 0,
+                      g_ptr_array_index(batch, i));
+
+    if (dropped > 0) {
+        g_autofree gchar *text = g_strdup_printf(
+            "%u step%s not shown -- this turn produced them faster than "
+            "they could be reported.", dropped, dropped == 1 ? "" : "s");
+        g_autoptr(LcTurnStep) step =
+            lc_turn_step_new(LC_TURN_STEP_STATUS, text, NULL, NULL, FALSE);
+
+        g_signal_emit(self, signals[SIGNAL_TURN_STEP], 0, step);
+    }
+
+    return G_SOURCE_REMOVE;
+}
+
+/*
+ * ai-glib's whole event stream, on the worker thread.
+ *
+ * Everything interesting about this function is that it is not on the
+ * main thread: it may append under the lock and ask for a drain, and it
+ * may not read session state, emit a signal, or touch a main context.
+ */
+static void
+on_ai_event(AiEventSource *source, AiEvent *event, gpointer user_data)
+{
+    LcSession *self = LC_SESSION(user_data);
+    AiEventKind kind;
+
+    (void)source;
+
+    if (event == NULL || !self->steps_enabled)
+        return;
+
+    kind = ai_event_get_kind(event);
+
+    g_mutex_lock(&self->step_lock);
+
+    switch (kind) {
+    case AI_EVENT_TEXT_DELTA:
+    case AI_EVENT_THINKING_DELTA: {
+        LcTurnStepKind step_kind = (kind == AI_EVENT_TEXT_DELTA)
+            ? LC_TURN_STEP_TEXT : LC_TURN_STEP_THINKING;
+        const gchar *text = ai_event_get_text(event);
+        gchar *split;
+
+        if (text == NULL || text[0] == '\0')
+            break;
+
+        /*
+         * Prose and reasoning are different things to read, so a run of
+         * one ends where the other begins rather than being glued into
+         * a step that is half of each.
+         */
+        if (self->step_text->len > 0 && self->step_text_kind != step_kind)
+            step_flush_text_locked(self);
+
+        self->step_text_kind = step_kind;
+        g_string_append(self->step_text, text);
+
+        /*
+         * A paragraph is the unit a person reads, so everything up to
+         * the last blank line goes now and the unfinished paragraph
+         * waits.  The length cap is the backstop for a model that
+         * writes a page without one.
+         */
+        split = g_strrstr(self->step_text->str, "\n\n");
+
+        if (split != NULL) {
+            gsize keep = (gsize)(split - self->step_text->str);
+            g_autofree gchar *rest = g_strdup(split + 2);
+
+            g_string_truncate(self->step_text, keep);
+            step_flush_text_locked(self);
+            g_string_append(self->step_text, rest);
+        } else if (self->step_text->len > LC_SESSION_STEP_TEXT_MAX) {
+            step_flush_text_locked(self);
+        }
+        break;
+    }
+
+    case AI_EVENT_TOOL_STARTED: {
+        AiToolUse *tool_use = ai_event_get_tool_use(event);
+        g_autofree gchar *detail = step_detail_for_tool(tool_use);
+
+        /*
+         * Whatever was being written was written *before* this call, so
+         * it goes out first or the conversation reads out of order.
+         */
+        step_flush_text_locked(self);
+
+        step_enqueue_locked(self, lc_turn_step_new(
+            LC_TURN_STEP_TOOL, NULL,
+            tool_use != NULL ? ai_tool_use_get_name(tool_use) : NULL,
+            detail, FALSE));
+        break;
+    }
+
+    case AI_EVENT_TOOL_FINISHED: {
+        AiToolResult *result = ai_event_get_tool_result(event);
+
+        /*
+         * Only a failure earns a step of its own.  A tool that worked
+         * has already been reported by the call that started it, and
+         * saying so twice doubles the length of every turn for no
+         * information -- whereas one that failed changes what the rest
+         * of the turn means.
+         */
+        if (result != NULL && ai_tool_result_get_is_error(result)) {
+            step_enqueue_locked(self, lc_turn_step_new(
+                LC_TURN_STEP_TOOL, NULL,
+                ai_tool_result_get_tool_name(result), NULL, TRUE));
+        }
+        break;
+    }
+
+    case AI_EVENT_STATUS: {
+        const gchar *text = ai_event_get_text(event);
+
+        if (text != NULL && text[0] != '\0') {
+            step_flush_text_locked(self);
+            step_enqueue_locked(self, lc_turn_step_new(
+                LC_TURN_STEP_STATUS, text, NULL, NULL, FALSE));
+        }
+        break;
+    }
+
+    case AI_EVENT_STREAM_END:
+    case AI_EVENT_ERROR:
+        step_flush_text_locked(self);
+        break;
+
+    default:
+        break;
+    }
+
+    step_arm_drain_locked(self);
+
+    g_mutex_unlock(&self->step_lock);
+}
+
+/*
+ * One turn, blocking, on the worker thread.
+ *
+ * Two routes to the same AiResponse, and which one is taken decides
+ * whether anything is reported while the turn runs.
+ *
+ * ai_cli_client_chat_sync() spawns the CLI and waits for *all* of its
+ * output before parsing any of it, so no AiEvent is produced until the
+ * turn is already over.  That is fine when nobody is watching and
+ * useless when somebody is: ai-glib has emitted deltas, tool calls and
+ * status the whole time, from the streaming path, and libreclaw simply
+ * never took it -- the signals were declared, emitted by five
+ * providers, and connected by nobody.
+ *
+ * So a session that is reporting steps takes AiStreamable instead,
+ * which every CLI provider implements on top of the same parser and
+ * which returns the same AiResponse.  Everything else -- steps turned
+ * off, a client that is not streamable -- keeps the path it has always
+ * had, so the change cannot alter a turn nobody asked to watch.
+ *
+ * The nested loop runs on a context created *here*, not on the
+ * thread-default and not on the global one.  A worker started by
+ * g_task_run_in_thread() has no thread-default, so anything reaching
+ * for one gets the global default -- which is the loop the daemon is
+ * running, and iterating that from a worker dispatches somebody else's
+ * sources.  A fresh context is the only shape that cannot do that.
+ */
+typedef struct {
+    GMainLoop  *loop;
+    AiResponse *response;
+    GError     *error;
+} StreamWait;
+
+static void
+on_stream_done(GObject *source, GAsyncResult *result, gpointer user_data)
+{
+    StreamWait *wait = user_data;
+
+    wait->response = ai_streamable_chat_stream_finish(AI_STREAMABLE(source),
+                                                      result, &wait->error);
+    g_main_loop_quit(wait->loop);
+}
+
+static AiResponse *
+session_chat_blocking(
+    LcSession     *self,
+    AiCliClient   *client,
+    GList         *messages,
+    GCancellable  *cancellable,
+    GError       **error
+){
+    g_autoptr(GMainContext) context = NULL;
+    StreamWait wait = { NULL, NULL, NULL };
+    gboolean streaming;
+
+    g_mutex_lock(&self->step_lock);
+    streaming = self->steps_enabled;
+    g_mutex_unlock(&self->step_lock);
+
+    if (!streaming || !AI_IS_STREAMABLE(client))
+        return ai_cli_client_chat_sync(client, messages, cancellable, error);
+
+    context = g_main_context_new();
+    g_main_context_push_thread_default(context);
+
+    wait.loop = g_main_loop_new(context, FALSE);
+
+    /*
+     * The system prompt and token budget are read back off the client
+     * rather than passed as NULL and 0.  chat_sync() takes them from
+     * the client's own state and the streaming entry point takes them
+     * as arguments, so a NULL here would silently drop the agent's
+     * whole identity on every streamed turn -- the kind of difference
+     * between two paths that shows up as the agent "forgetting who it
+     * is" a long way from this function.
+     */
+    ai_streamable_chat_stream_async(AI_STREAMABLE(client), messages,
+                                    ai_cli_client_get_system_prompt(client),
+                                    ai_cli_client_get_max_tokens(client),
+                                    NULL,
+                                    cancellable, on_stream_done, &wait);
+
+    g_main_loop_run(wait.loop);
+
+    g_main_loop_unref(wait.loop);
+    g_main_context_pop_thread_default(context);
+
+    if (wait.error != NULL) {
+        g_propagate_error(error, wait.error);
+
+        return NULL;
+    }
+
+    return wait.response;
+}
+
+/*
+ * Watch a client's event stream, or stop watching one.
+ *
+ * The context is captured *here*, where the source that carries steps
+ * back to the loop is attached -- not at a caller, and not on the
+ * worker thread that will do the appending.  Naming it at a call site
+ * is how this goes wrong: whichever caller was written last decides,
+ * and a failure path captures nothing at all.
+ */
+static void
+session_watch_client(LcSession *self, AiCliClient *client)
+{
+    if (self->step_handler_id > 0 && self->ai_client != NULL) {
+        g_signal_handler_disconnect(self->ai_client, self->step_handler_id);
+        self->step_handler_id = 0;
+    }
+
+    if (client == NULL || !AI_IS_EVENT_SOURCE(client))
+        return;
+
+    if (self->step_context == NULL) {
+        GMainContext *ctx = g_main_context_get_thread_default();
+
+        self->step_context = g_main_context_ref(
+            ctx != NULL ? ctx : g_main_context_default());
+    }
+
+    self->step_handler_id = g_signal_connect(client, "event",
+                                             G_CALLBACK(on_ai_event), self);
+}
+
 static GPtrArray *lc_session_split_text_blocks(AiResponse *response);
 
 /**
@@ -1205,7 +1827,8 @@ process_message_thread_func(
     messages = g_list_append(NULL, user_msg);
 
     /* Perform the synchronous chat call */
-    response = ai_cli_client_chat_sync(
+    response = session_chat_blocking(
+        self,
         cli_client,
         messages,
         cancellable,
@@ -1232,7 +1855,8 @@ process_message_thread_func(
         /* Re-run session_start hooks for fresh bootstrap context */
         run_session_start_hooks(self, msg, cli_client);
 
-        response = ai_cli_client_chat_sync(
+        response = session_chat_blocking(
+            self,
             cli_client,
             messages,
             cancellable,
@@ -1262,7 +1886,8 @@ process_message_thread_func(
             ai_cli_client_set_model(cli_client,
                                     self->model_chain[mi]);
 
-            response = ai_cli_client_chat_sync(
+            response = session_chat_blocking(
+                self,
                 cli_client,
                 messages,
                 cancellable,
@@ -1374,7 +1999,8 @@ process_message_thread_func(
         g_free(response_text);
         response_text = NULL;
 
-        response = ai_cli_client_chat_sync(
+        response = session_chat_blocking(
+            self,
             cli_client, retry_messages, cancellable, &error);
 
         g_list_free(retry_messages);
@@ -1839,6 +2465,18 @@ drain_next_message(LcSession *self)
      * for qm->msg begins, and it is the only moment a per-turn side
      * effect -- the typing indicator, most of all -- may start.
      */
+    /*
+     * Anything left in the step buffer belongs to a turn that is over.
+     * Discarded rather than flushed: a turn that was cancelled or that
+     * failed mid-sentence has a partial paragraph in there, and
+     * emitting it now would file it under the turn just starting --
+     * which is the one place it certainly does not belong.
+     */
+    g_mutex_lock(&self->step_lock);
+    if (self->step_text != NULL)
+        g_string_truncate(self->step_text, 0);
+    g_mutex_unlock(&self->step_lock);
+
     g_signal_emit(self, signals[SIGNAL_TURN_STARTED], 0, qm->msg);
 
     g_info("Session '%s': processing message (remaining in queue: %u)",

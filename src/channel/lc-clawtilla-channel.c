@@ -602,6 +602,64 @@ clawtilla_channel_set_typing(LcChannel   *channel,
     send_frame(self, LC_BRIDGE_FRAME_CHAT_TYPING, NULL, payload, &error);
 }
 
+/*
+ * One step of the turn that is running, out to clawtilla.
+ *
+ * The room matters more here than anywhere else on this channel.  An
+ * agent runs a turn per room and can be mid-turn in three at once, so a
+ * step with no room is a step clawtilla has to guess a home for -- and
+ * the wrong guess puts one conversation's tool calls in another's
+ * transcript, where they read as the agent having done something it was
+ * never asked to do.  The room round-trips the same way the typing
+ * frame's does.
+ */
+static void
+clawtilla_channel_send_step(LcChannel        *channel,
+                            const gchar      *room_id,
+                            const LcTurnStep *step)
+{
+    LcClawtillaChannel *self = LC_CLAWTILLA_CHANNEL(channel);
+    g_autoptr(JsonObject) payload = json_object_new();
+    g_autoptr(GError) error = NULL;
+    LcTurnStep *mutable_step = (LcTurnStep *)step;
+    const gchar *text;
+    const gchar *tool;
+    const gchar *detail;
+
+    if (!self->connected)
+        return;
+
+    if (room_id != NULL)
+        json_object_set_string_member(payload, "room_id", room_id);
+
+    json_object_set_string_member(payload, "sender", self->agent_id);
+    json_object_set_string_member(
+        payload, "kind",
+        lc_turn_step_kind_to_string(lc_turn_step_get_kind(mutable_step)));
+
+    text   = lc_turn_step_get_text(mutable_step);
+    tool   = lc_turn_step_get_tool_name(mutable_step);
+    detail = lc_turn_step_get_detail(mutable_step);
+
+    if (text != NULL)
+        json_object_set_string_member(payload, "text", text);
+    if (tool != NULL)
+        json_object_set_string_member(payload, "tool", tool);
+    if (detail != NULL)
+        json_object_set_string_member(payload, "detail", detail);
+
+    if (lc_turn_step_get_kind(mutable_step) == LC_TURN_STEP_TOOL)
+        json_object_set_boolean_member(payload, "failed",
+                                       lc_turn_step_get_failed(mutable_step));
+
+    /*
+     * Best effort, for the same reason as the typing indicator: a step
+     * that failed to send is not worth failing a turn over, and the
+     * answer still arrives by the path that has always carried it.
+     */
+    send_frame(self, LC_BRIDGE_FRAME_CHAT_STEP, NULL, payload, &error);
+}
+
 static LcChannelCapability
 clawtilla_channel_get_capabilities(LcChannel *channel)
 {
@@ -610,6 +668,7 @@ clawtilla_channel_get_capabilities(LcChannel *channel)
     return LC_CHANNEL_CAPABILITY_SEND_TEXT |
            LC_CHANNEL_CAPABILITY_SEND_HTML |
            LC_CHANNEL_CAPABILITY_TYPING |
+           LC_CHANNEL_CAPABILITY_STEPS |
            LC_CHANNEL_CAPABILITY_THREADING;
 }
 
@@ -626,6 +685,7 @@ lc_clawtilla_channel_iface_init(LcChannelInterface *iface)
     iface->send_message_async  = clawtilla_channel_send_message_async;
     iface->send_message_finish = clawtilla_channel_send_message_finish;
     iface->set_typing          = clawtilla_channel_set_typing;
+    iface->send_step           = clawtilla_channel_send_step;
     iface->get_capabilities    = clawtilla_channel_get_capabilities;
 }
 

@@ -50,6 +50,7 @@ PUBLIC_HEADERS = \
 	$(SRCDIR)/core/lc-audio-manager.h \
 	$(SRCDIR)/core/lc-attachment.h \
 	$(SRCDIR)/core/lc-message.h \
+	$(SRCDIR)/core/lc-turn-step.h \
 	$(SRCDIR)/channel/lc-channel.h \
 	$(SRCDIR)/channel/lc-channel-manager.h \
 	$(SRCDIR)/channel/lc-channel-info.h \
@@ -123,6 +124,7 @@ LIB_SOURCES = \
 	$(SRCDIR)/lc-error.c \
 	$(SRCDIR)/core/lc-attachment.c \
 	$(SRCDIR)/core/lc-message.c \
+	$(SRCDIR)/core/lc-turn-step.c \
 	$(SRCDIR)/core/lc-router.c \
 	$(SRCDIR)/core/lc-app.c \
 	$(SRCDIR)/core/lc-audio-manager.c \

@@ -151,6 +151,12 @@ typedef enum {
   * @LC_CHANNEL_CAPABILITY_POLLS: channel supports message polls
   * @LC_CHANNEL_CAPABILITY_SEND_TEXT: channel supports sending plain text
   * @LC_CHANNEL_CAPABILITY_SEND_HTML: channel supports sending HTML
+  * @LC_CHANNEL_CAPABILITY_STEPS: channel can carry the steps of a turn
+  *   while it runs -- the tools the model reached for and the prose it
+  *   wrote between them.  Distinct from %LC_CHANNEL_CAPABILITY_TYPING,
+  *   which says only that something is happening.  Declared by the
+  *   channels whose far end can show a step without it landing in the
+  *   conversation as a message somebody has to read.
   *
   * Bitfield flags declaring what optional features a channel supports.
  * Channels return these from lc_channel_get_capabilities() so callers
@@ -167,7 +173,8 @@ typedef enum /*< flags >*/ {
     LC_CHANNEL_CAPABILITY_RICH_TEXT   = 1 << 6,
     LC_CHANNEL_CAPABILITY_POLLS       = 1 << 7,
     LC_CHANNEL_CAPABILITY_SEND_TEXT   = 1 << 8,
-    LC_CHANNEL_CAPABILITY_SEND_HTML   = 1 << 9
+    LC_CHANNEL_CAPABILITY_SEND_HTML   = 1 << 9,
+    LC_CHANNEL_CAPABILITY_STEPS       = 1 << 10
 } LcChannelCapability;
 
 /**
