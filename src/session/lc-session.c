@@ -1188,14 +1188,26 @@ on_ai_event(AiEventSource *source, AiEvent *event, gpointer user_data)
             step_flush_text_locked(self);
 
         self->step_text_kind = step_kind;
-        g_string_append(self->step_text, text);
 
         /*
-         * A paragraph is the unit a person reads, so everything up to
-         * the last blank line goes now and the unfinished paragraph
-         * waits.  The length cap is the backstop for a model that
-         * writes a page without one.
+         * Bounded rather than flushed when it gets long.  Prose is only
+         * emitted when a tool call follows it (see below), so a buffer
+         * that grew without limit would be the one unbounded thing
+         * here -- but flushing it early would emit part of an answer
+         * that is about to be sent as a message anyway.
          */
+        if (self->step_text->len < LC_SESSION_STEP_TEXT_MAX)
+            g_string_append(self->step_text, text);
+
+        /*
+         * Reasoning is emitted as it arrives, a paragraph at a time.
+         * It never appears in the reply, so there is nothing for it to
+         * duplicate, and it is the only thing to watch during a long
+         * pause before a tool call.
+         */
+        if (step_kind != LC_TURN_STEP_THINKING)
+            break;
+
         split = g_strrstr(self->step_text->str, "\n\n");
 
         if (split != NULL) {
@@ -1205,8 +1217,6 @@ on_ai_event(AiEventSource *source, AiEvent *event, gpointer user_data)
             g_string_truncate(self->step_text, keep);
             step_flush_text_locked(self);
             g_string_append(self->step_text, rest);
-        } else if (self->step_text->len > LC_SESSION_STEP_TEXT_MAX) {
-            step_flush_text_locked(self);
         }
         break;
     }
@@ -1269,7 +1279,21 @@ on_ai_event(AiEventSource *source, AiEvent *event, gpointer user_data)
 
     case AI_EVENT_STREAM_END:
     case AI_EVENT_ERROR:
-        step_flush_text_locked(self);
+        /*
+         * Discarded, not flushed.
+         *
+         * Whatever prose is still buffered when the stream ends is the
+         * closing text of the turn -- and that is precisely what the
+         * reply message carries.  Flushing it emitted the answer twice:
+         * once as a step and once, a moment later, as the message
+         * underneath it, word for word.
+         *
+         * Prose is worth showing when it is *between* tool calls,
+         * because then it says why the next one is about to happen.
+         * Prose with nothing after it is the answer, and the answer
+         * already has somewhere to be.
+         */
+        g_string_truncate(self->step_text, 0);
         break;
 
     default:
