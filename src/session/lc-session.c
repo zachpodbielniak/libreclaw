@@ -1246,16 +1246,26 @@ on_ai_event(AiEventSource *source, AiEvent *event, gpointer user_data)
         break;
     }
 
-    case AI_EVENT_STATUS: {
-        const gchar *text = ai_event_get_text(event);
-
-        if (text != NULL && text[0] != '\0') {
-            step_flush_text_locked(self);
-            step_enqueue_locked(self, lc_turn_step_new(
-                LC_TURN_STEP_STATUS, text, NULL, NULL, FALSE));
-        }
+    case AI_EVENT_STATUS:
+        /*
+         * Dropped, deliberately.
+         *
+         * AiEventKind documents status as "something worth telling a
+         * human, in no fixed vocabulary" -- and the second half is why
+         * the first cannot be relied on.  Claude Code emits one for
+         * every `system` line it writes, as "claude: <subtype>", so a
+         * four-tool turn put `claude: init`, `claude: task_started` and
+         * `claude: task_notification` into the conversation seven
+         * times.  That is protocol bookkeeping wearing the same
+         * typeface as the agent's own sentences.
+         *
+         * There is no filter to write here either: the vocabulary is
+         * per provider and undeclared, so a list of the noisy ones
+         * would be a list that is wrong for whichever backend is added
+         * next.  LC_TURN_STEP_STATUS stays for the notices libreclaw
+         * itself writes, which are the ones with a known meaning.
+         */
         break;
-    }
 
     case AI_EVENT_STREAM_END:
     case AI_EVENT_ERROR:
