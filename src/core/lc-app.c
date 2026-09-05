@@ -44,15 +44,16 @@
  * All providers are now CLI-based.  The cli_type field determines
  * which AiCliClient subclass to use: "claude-code" (--print mode),
  * "claude-tmux" (interactive TUI via tmux), "opencode",
- * "grok-build" (xAI's grok CLI, headless), "antigravity" (Google's agy)
- * or "cursor" (Cursor's cursor-agent).
+ * "grok-build" (xAI's grok CLI, headless), "antigravity" (Google's agy),
+ * "cursor" (Cursor's cursor-agent) or "codex-cli" (OpenAI's codex exec).
  */
 typedef struct {
     gchar          *name;      /* provider alias (owned) */
     gchar          *model;     /* model string (owned, nullable) */
     gchar          *cli_type;  /* "claude-code", "claude-tmux",
                                 * "opencode", "grok-build",
-                                * "antigravity" or "cursor" (owned) */
+                                * "antigravity", "cursor" or
+                                * "codex-cli" (owned) */
 } LcActiveProvider;
 
 static void
@@ -2100,6 +2101,7 @@ app_apply_prompt_suffix(LcApp *self)
  *   - "grok-build"   — xAI's grok CLI in headless mode
  *   - "antigravity"  — Google's agy CLI in print mode
  *   - "cursor"       — Cursor's cursor-agent CLI in print mode
+ *   - "codex-cli"    — OpenAI's codex CLI via `codex exec`
  */
 static void
 build_provider_table(LcApp *self)
@@ -2152,7 +2154,7 @@ build_provider_table(LcApp *self)
  *
  * Looks up @name in the provider table. If found, swaps the session's
  * CLI client to the appropriate type (claude-code, claude-tmux,
- * opencode, grok-build, antigravity or cursor) with
+ * opencode, grok-build, antigravity, cursor or codex-cli) with
  * the configured model. If not found, treats @name as a raw model
  * string and just updates the current client's model.
  */

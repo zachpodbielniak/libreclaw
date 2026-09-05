@@ -46,6 +46,17 @@ lc_provider_type_normalize(
         g_strcmp0(provider_type, "cursor_agent") == 0)
         return "cursor";
 
+    /*
+     * Codex, before the claude fall-through.  ai-glib accepts both
+     * spellings in ai_provider_type_from_string(); the underscore form
+     * is here for the same reason every other backend has one -- a YAML
+     * key somebody typed by hand.
+     */
+    if (g_strcmp0(provider_type, "codex-cli") == 0 ||
+        g_strcmp0(provider_type, "codex_cli") == 0 ||
+        g_strcmp0(provider_type, "codex") == 0)
+        return "codex-cli";
+
     if (g_strcmp0(provider_type, "claude-tmux") == 0 ||
         g_strcmp0(provider_type, "claude_tmux") == 0 ||
         g_strcmp0(provider_type, "claude-code-tmux") == 0 ||
@@ -61,7 +72,7 @@ lc_provider_type_normalize(
     g_warning("Provider '%s': unknown provider_type '%s', "
               "defaulting to claude-code. Valid: claude-code, "
               "claude-code-tmux, opencode, grok-build, antigravity, "
-              "cursor.",
+              "cursor, codex-cli.",
               provider_name != NULL ? provider_name : "(unnamed)",
               provider_type);
     return "claude-code";

@@ -197,6 +197,11 @@ agent:
 #              "cursor"            (Cursor's cursor-agent CLI in print
 #                                   mode; alias "cursor-agent",
 #                                   CURSOR_AGENT_PATH overrides)
+#              "codex-cli"         (OpenAI's codex CLI via `codex exec`;
+#                                   alias "codex". Runs sandboxed to the
+#                                   workspace rather than with approvals
+#                                   bypassed -- it never prompts anyway,
+#                                   so the sandbox costs nothing here)
 #
 #            The two claude variants drive the same `claude` binary
 #            but differ in billing path. Use claude-code-tmux when

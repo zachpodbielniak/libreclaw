@@ -147,6 +147,21 @@ test_normalize_antigravity_spellings(void)
                     "antigravity");
 }
 
+/*
+ * Codex, in the spellings ai-glib itself accepts plus the underscore
+ * form every other backend here has.
+ */
+static void
+test_normalize_codex_spellings(void)
+{
+    g_assert_cmpstr(lc_provider_type_normalize("codex-cli", "p"), ==,
+                    "codex-cli");
+    g_assert_cmpstr(lc_provider_type_normalize("codex_cli", "p"), ==,
+                    "codex-cli");
+    g_assert_cmpstr(lc_provider_type_normalize("codex", "p"), ==,
+                    "codex-cli");
+}
+
 static void
 test_normalize_cursor_spellings(void)
 {
@@ -485,6 +500,8 @@ main(int argc, char *argv[])
                     test_normalize_unknown_warns_and_defaults);
     g_test_add_func("/lc/provider-resolve/normalize/antigravity",
                     test_normalize_antigravity_spellings);
+    g_test_add_func("/lc/provider-resolve/normalize/codex",
+                    test_normalize_codex_spellings);
     g_test_add_func("/lc/provider-resolve/normalize/cursor",
                     test_normalize_cursor_spellings);
     g_test_add_func("/lc/provider-resolve/normalize/no-shadowing",

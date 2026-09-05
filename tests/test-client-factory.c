@@ -80,6 +80,7 @@ test_factory_builds_each_backend(void)
     g_autoptr(AiCliClient) gb = NULL;
     g_autoptr(AiCliClient) ag = NULL;
     g_autoptr(AiCliClient) cu = NULL;
+    g_autoptr(AiCliClient) cx = NULL;
     g_autoptr(AiCliClient) def = NULL;
 
     cc  = lc_client_factory_new("claude-code", "m", NULL, NULL, FALSE);
@@ -88,6 +89,7 @@ test_factory_builds_each_backend(void)
     gb  = lc_client_factory_new("grok-build",  "m", NULL, NULL, FALSE);
     ag  = lc_client_factory_new("antigravity", "m", NULL, NULL, FALSE);
     cu  = lc_client_factory_new("cursor",      "m", NULL, NULL, FALSE);
+    cx  = lc_client_factory_new("codex-cli",   "m", NULL, NULL, FALSE);
     /* NULL and anything unrecognised mean claude-code, so a typo'd
      * provider type does not produce a NULL client. */
     def = lc_client_factory_new(NULL, "m", NULL, NULL, FALSE);
@@ -98,6 +100,7 @@ test_factory_builds_each_backend(void)
     g_assert_true(AI_IS_GROK_BUILD_CLIENT(gb));
     g_assert_true(AI_IS_ANTIGRAVITY_CLIENT(ag));
     g_assert_true(AI_IS_CURSOR_CLIENT(cu));
+    g_assert_true(AI_IS_CODEX_CLI_CLIENT(cx));
     g_assert_true(AI_IS_CLAUDE_CODE_CLIENT(def));
 
     /*
@@ -112,6 +115,20 @@ test_factory_builds_each_backend(void)
                       AI_ANTIGRAVITY_CLIENT(ag)));
     g_assert_true(ai_cursor_client_get_skip_permissions(
                       AI_CURSOR_CLIENT(cu)));
+
+    /*
+     * Codex is the exception, and it is asserted as one so that
+     * "every backend skips permissions" cannot be restored here by
+     * somebody tidying.  Its client always passes
+     * `--ask-for-approval never`, so there is no prompt to skip; what
+     * the flag would add is only the bypass that removes the sandbox.
+     * The sandbox is set instead, and the two conflict -- ai-glib
+     * refuses to build an argv naming both.
+     */
+    g_assert_false(ai_codex_cli_client_get_skip_permissions(
+                       AI_CODEX_CLI_CLIENT(cx)));
+    g_assert_cmpstr(ai_codex_cli_client_get_sandbox(
+                        AI_CODEX_CLI_CLIENT(cx)), ==, "workspace-write");
 }
 
 /*
@@ -132,7 +149,7 @@ test_factory_recognises_what_it_builds(void)
 {
     static const gchar *types[] = {
         "claude-code", "claude-tmux", "opencode", "grok-build",
-        "antigravity", "cursor", NULL
+        "antigravity", "cursor", "codex-cli", NULL
     };
     gsize i;
     gsize j;

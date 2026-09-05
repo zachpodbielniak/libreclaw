@@ -215,6 +215,7 @@ Configures the AI backend. LibreClaw supports six CLI-based providers:
 - *Grok Build* (=provider: "grok-build"=) --- xAI's =grok= CLI in headless mode. Requires =grok= on =$PATH= (or =GROK_PATH=).
 - *Antigravity* (=provider: "antigravity"=) --- Google's =agy= CLI in print mode. Requires =agy= on =$PATH= (or =AGY_PATH=).
 - *Cursor* (=provider: "cursor"=) --- Cursor's =cursor-agent= CLI in print mode. Requires =cursor-agent= on =$PATH= (or =CURSOR_AGENT_PATH=).
+- *Codex* (=provider: "codex-cli"=) --- OpenAI's =codex= CLI via =codex exec=. Requires =codex= on =$PATH=.
 
 The provider is configured either via the legacy flat keys or the newer =ai.providers= list.
 
@@ -224,7 +225,7 @@ The simplest configuration uses flat keys under =ai=:
 | Key        | Type           | Required | Default         | Description                                                                                         |
 |------------+----------------+----------+-----------------+-----------------------------------------------------------------------------------------------------|
 | =model=    | string or list | yes      | ---             | Model identifier(s). Can be a single string (e.g., ="opus"=) or a YAML sequence for fallback chain. |
-| =provider= | string         | no       | ="claude-code"= | Backend type: ="claude-code"=, ="claude-code-tmux"=, ="opencode"=, ="grok-build"=, ="antigravity"= or ="cursor"=.                |
+| =provider= | string         | no       | ="claude-code"= | Backend type: ="claude-code"=, ="claude-code-tmux"=, ="opencode"=, ="grok-build"=, ="antigravity"=, ="cursor"= or ="codex-cli"=.                |
 | =base_url= | string         | no       | ---             | Optional base URL override (useful for API proxies).                                                |
 
 When =provider= is omitted or ="claude-code"=, the model string is passed to =claude -p --model=. When set to ="opencode"=, the model string is passed to =opencode run --model=.
@@ -247,7 +248,7 @@ Each entry in =providers=:
 | Field         | Type   | Required | Default         | Description                                                                                             |
 |---------------+--------+----------+-----------------+---------------------------------------------------------------------------------------------------------|
 | =name=        | string | yes      | ---             | User-defined alias (e.g., ="opus"=, ="gpt4"=, ="gemini"=). Used in =model= overrides and =!swap_model=. |
-| =provider=    | string | no       | ="claude-code"= | Backend type: ="claude-code"=, ="claude-code-tmux"=, ="opencode"=, ="grok-build"=, ="antigravity"= or ="cursor"=.                    |
+| =provider=    | string | no       | ="claude-code"= | Backend type: ="claude-code"=, ="claude-code-tmux"=, ="opencode"=, ="grok-build"=, ="antigravity"=, ="cursor"= or ="codex-cli"=.                    |
 | =model=       | string | no       | ---             | Model identifier passed to the CLI.                                                                     |
 | =api_key_env= | string | no       | ---             | Environment variable holding the API key. When omitted, the provider's built-in lookup is used.         |
 | =base_url=    | string | no       | ---             | Base URL override for the provider endpoint.                                                            |
@@ -382,6 +383,18 @@ The binary is =cursor-agent= rather than =agent=: the Cursor install provides bo
 - =is_error= in the result envelope is an error *even when the process exits 0*, so stdout is parsed first and the exit status only decides when there was nothing parseable.
 - Effort is baked into the model id rather than passed as a flag: bracket overrides such as =[context=1m,effort=high]= are appended unless the id already carries them.
 - The API key reaches the child as =CURSOR_API_KEY= in its environment, never as an argv word, so it does not appear in =ps=.
+
+**** Codex (=provider: "codex-cli"=)
+OpenAI's =codex= CLI, driven as =codex exec=. =provider: "codex"= is accepted as a spelling of it. Requires =codex= on =$PATH=.
+
+Unlike every other backend here, libreclaw does *not* set skip-permissions on this one, and the difference is worth stating because the pattern is otherwise unbroken. ai-glib's codex client always passes =--ask-for-approval never=, so there is no prompt for a detached agent to be unable to answer. What skip-permissions would add is only =--dangerously-bypass-approvals-and-sandbox=, which removes the sandbox outright.
+
+So libreclaw sets =--sandbox workspace-write= instead. codex defaults to =read-only=, which is an agent that cannot write its own workspace; =workspace-write= is the boundary the other backends already effectively run inside, and codex is the one client here that can still enforce it rather than merely rely on the working directory.
+
+The two settings conflict deliberately: ai-glib refuses to build an argv naming both a bypass and a restrictive sandbox, and it refuses before spawning anything.
+
+- Models are codex's own ids --- =gpt-6-astra= (the default), =gpt-5.6-sol=, =gpt-5.6-terra=, =gpt-5.6-luna=, =gpt-5.5=, =gpt-5.4-mini=, =gpt-5.3-codex-spark=.
+- Reasoning effort is passed as =-c model_reasoning_effort=, validated against a known set rather than interpolated --- the value lands in TOML, not in a shell argument.
 
 *** Model Fallback Chain
 When using legacy flat keys, =model= can be a YAML sequence. The first entry is the primary model. If it fails with a retryable error (rate limit, server error, service unavailable, network error, or timeout), subsequent models are tried in order. Non-retryable errors (invalid API key, CLI not found, etc.) are not retried.

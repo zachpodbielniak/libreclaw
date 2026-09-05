@@ -74,6 +74,32 @@ lc_client_factory_new(
 
         ai_cursor_client_set_skip_permissions(cu, TRUE);
         client = AI_CLI_CLIENT(cu);
+    } else if (g_strcmp0(cli_type, "codex-cli") == 0) {
+        /*
+         * codex-cli wraps OpenAI's `codex exec`.
+         *
+         * The one backend here that does NOT get skip_permissions, and
+         * the reason is worth stating because the pattern above is
+         * otherwise unbroken.  Every other client sets it to answer a
+         * question nobody is there to answer -- but ai-glib's codex
+         * client always passes `--ask-for-approval never`, so there is
+         * no prompt to skip in the first place.  What skip_permissions
+         * buys on this backend is only
+         * `--dangerously-bypass-approvals-and-sandbox`, which removes
+         * the sandbox outright.
+         *
+         * So the sandbox is set instead.  codex defaults to read-only,
+         * which is an agent that cannot write its own workspace;
+         * `workspace-write` is the boundary the other backends already
+         * effectively run inside, and this is the one client that can
+         * still enforce it.  The two settings conflict on purpose --
+         * ai-glib refuses to build an argv that names both, before
+         * spawning anything -- so this must be one or the other.
+         */
+        AiCodexCliClient *cx = ai_codex_cli_client_new();
+
+        ai_codex_cli_client_set_sandbox(cx, "workspace-write");
+        client = AI_CLI_CLIENT(cx);
     } else if (g_strcmp0(cli_type, "claude-tmux") == 0) {
         /*
          * claude-tmux drives the claude CLI inside an ephemeral tmux
@@ -140,6 +166,9 @@ lc_client_factory_matches_type(AiCliClient *client, const gchar *cli_type)
 
     if (g_strcmp0(cli_type, "cursor") == 0)
         return AI_IS_CURSOR_CLIENT(client);
+
+    if (g_strcmp0(cli_type, "codex-cli") == 0)
+        return AI_IS_CODEX_CLI_CLIENT(client);
 
     if (g_strcmp0(cli_type, "claude-tmux") == 0)
         return AI_IS_CLAUDE_TMUX_CLIENT(client);

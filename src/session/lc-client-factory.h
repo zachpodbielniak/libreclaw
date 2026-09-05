@@ -29,8 +29,8 @@ G_BEGIN_DECLS
 /**
  * lc_client_factory_new:
  * @cli_type: (nullable): "claude-code", "claude-tmux", "opencode",
- *   "grok-build", "antigravity" or "cursor".  %NULL and anything
- *   unrecognised mean "claude-code"
+ *   "grok-build", "antigravity", "cursor" or "codex-cli".  %NULL and
+ *   anything unrecognised mean "claude-code"
  * @model: (nullable): the model identifier
  * @system_prompt: (nullable): system prompt, or %NULL for none
  * @workspace: (nullable): working directory, or %NULL to inherit the
