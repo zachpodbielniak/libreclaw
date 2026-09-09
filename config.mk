@@ -77,6 +77,17 @@ YAML_GLIB_LIBS = $(YAML_GLIB_STATIC) $(shell pkg-config --libs yaml-0.1)
 # podomation (bundled under deps/podomation, built as static lib)
 # Always built with DEBUG=0 — deps use release output regardless of parent DEBUG.
 PODOMATION_DIR = deps/podomation
+
+# The dep directories to hand podomation when this project is itself
+# pointed at shared checkouts.  Only the ones podomation actually has
+# variables for; each is empty unless the embedder set it, so a
+# standalone build passes nothing and podomation uses its own.
+POD_DEP_DIRS = \
+	$(if $(CRISPY_DIR),CRISPY_DIR=$(abspath $(CRISPY_DIR))) \
+	$(if $(YAML_GLIB_DIR),YAML_GLIB_DIR=$(abspath $(YAML_GLIB_DIR))) \
+	$(if $(MCP_GLIB_DIR),MCP_GLIB_DIR=$(abspath $(MCP_GLIB_DIR))) \
+	$(if $(BACON_DIR),BACON_DIR=$(abspath $(BACON_DIR))) \
+	$(if $(AI_GLIB_DIR),AI_GLIB_DIR=$(abspath $(AI_GLIB_DIR)))
 PODOMATION_OUTDIR = $(PODOMATION_DIR)/build/release
 PODOMATION_STATIC = $(PODOMATION_OUTDIR)/libpodomation-1.0.a
 PODOMATION_CFLAGS = -I$(PODOMATION_DIR)/src -I$(PODOMATION_DIR)/src/module \

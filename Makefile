@@ -273,7 +273,12 @@ pod-modules: $(PODOMATION_STATIC) $(PODOMATION_VERSION_H)
 	@# explicit -j1 is honoured.  Under the parent's jobserver the module builds
 	@# run in parallel and non-deterministically drop pod-version.h; a genuinely
 	@# serial module build never does.
-	MAKEFLAGS= $(MAKE) -j1 -C $(PODOMATION_DIR) modules DEBUG=0
+	@# Clearing MAKEFLAGS also drops the command-line variables an
+	@# embedder set -- CRISPY_DIR and friends -- so podomation would fall
+	@# back to its own bundled copies, which an embedder sharing one
+	@# checkout does not have.  Pass them explicitly.
+	MAKEFLAGS= $(MAKE) -j1 -C $(PODOMATION_DIR) modules DEBUG=0 \
+		$(POD_DEP_DIRS)
 	@mkdir -p $(OUTDIR)/modules
 	@# Copied to a temporary name and renamed into place, never written
 	@# over the file that is already there.
