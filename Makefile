@@ -838,7 +838,7 @@ bundled-gir:
 # These namespaces are embedded in liblc. Export every described symbol,
 # including dependency APIs that libreclaw itself never calls. Podomation's
 # embedded C compiler needs crispy as its private link dependency.
-GIR_BUNDLED_LIBS = -Wl,--whole-archive $(AI_GLIB_STATIC) $(PODOMATION_STATIC) $(MCP_GLIB_STATIC) -Wl,--no-whole-archive $(PODOMATION_DIR)/deps/crispy/build/release/libcrispy.a $(shell pkg-config --libs libxml-2.0)
+GIR_BUNDLED_LIBS = -Wl,--whole-archive $(AI_GLIB_STATIC) $(PODOMATION_STATIC) $(MCP_GLIB_STATIC) -Wl,--no-whole-archive $(LR_CRISPY_STATIC) $(shell pkg-config --libs libxml-2.0)
 $(LIB_SHARED): $(BUNDLED_GIRS) Makefile config.mk
 
 $(OUTDIR)/AiGlib-1.0.gir: $(AI_GLIB_OUTDIR)/AiGlib-1.0.gir | bundled-gir $(OUTDIR)

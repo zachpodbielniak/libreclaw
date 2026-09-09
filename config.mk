@@ -82,6 +82,14 @@ PODOMATION_DIR = deps/podomation
 # pointed at shared checkouts.  Only the ones podomation actually has
 # variables for; each is empty unless the embedder set it, so a
 # standalone build passes nothing and podomation uses its own.
+# podomation vendors crispy and links its archive into ours.  Naming
+# $(PODOMATION_DIR)/deps/crispy directly is wrong the moment an embedder
+# points CRISPY_DIR at a shared checkout: podomation then builds nothing
+# there and the link fails on a missing archive.  Follow CRISPY_DIR when
+# it is set, and podomation's own copy when it is not.
+LR_CRISPY_DIR = $(if $(CRISPY_DIR),$(CRISPY_DIR),$(PODOMATION_DIR)/deps/crispy)
+LR_CRISPY_STATIC = $(LR_CRISPY_DIR)/build/release/libcrispy.a
+
 POD_DEP_DIRS = \
 	$(if $(CRISPY_DIR),CRISPY_DIR=$(abspath $(CRISPY_DIR))) \
 	$(if $(YAML_GLIB_DIR),YAML_GLIB_DIR=$(abspath $(YAML_GLIB_DIR))) \
