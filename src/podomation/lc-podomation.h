@@ -45,8 +45,8 @@
 
 G_BEGIN_DECLS
 
-/* Forward declaration — full type lives in <podomation.h>. */
-typedef struct _PodEngine PodEngine;
+/* Use the owning namespace definition for introspection. */
+#include <podomation.h>
 
 #define LC_TYPE_PODOMATION (lc_podomation_get_type())
 

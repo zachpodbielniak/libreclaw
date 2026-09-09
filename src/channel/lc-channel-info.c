@@ -28,7 +28,7 @@ struct _LcChannelInfo
 G_DEFINE_BOXED_TYPE(LcChannelInfo, lc_channel_info,
                     lc_channel_info_copy, lc_channel_info_free)
 
-/**
+/*
  * lc_channel_info_new:
  * @id: the unique channel identifier
  * @display_name: the human-readable channel name
@@ -61,7 +61,7 @@ lc_channel_info_new(
     return info;
 }
 
-/**
+/*
  * lc_channel_info_copy:
  * @info: an #LcChannelInfo
  *
@@ -78,7 +78,7 @@ lc_channel_info_copy(const LcChannelInfo *info)
                                info->capabilities);
 }
 
-/**
+/*
  * lc_channel_info_free:
  * @info: (nullable): an #LcChannelInfo
  *
@@ -96,7 +96,7 @@ lc_channel_info_free(LcChannelInfo *info)
     g_free(info);
 }
 
-/**
+/*
  * lc_channel_info_get_id:
  * @info: an #LcChannelInfo
  *
@@ -111,7 +111,7 @@ lc_channel_info_get_id(const LcChannelInfo *info)
     return info->id;
 }
 
-/**
+/*
  * lc_channel_info_get_display_name:
  * @info: an #LcChannelInfo
  *
@@ -126,7 +126,7 @@ lc_channel_info_get_display_name(const LcChannelInfo *info)
     return info->display_name;
 }
 
-/**
+/*
  * lc_channel_info_get_connected:
  * @info: an #LcChannelInfo
  *
@@ -142,7 +142,7 @@ lc_channel_info_get_connected(const LcChannelInfo *info)
     return info->connected;
 }
 
-/**
+/*
  * lc_channel_info_get_capabilities:
  * @info: an #LcChannelInfo
  *

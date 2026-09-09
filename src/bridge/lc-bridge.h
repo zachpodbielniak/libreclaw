@@ -108,8 +108,8 @@ GList *       lc_bridge_list_mcp_endpoints (LcBridge *self);
  * @endpoint_id: target endpoint
  * @request: (transfer none): MCP JSON-RPC request frame
  * @cancellable: (nullable): a #GCancellable
- * @callback: (scope async): completion callback
- * @user_data: (closure): user data
+ * @callback: (scope async) (closure user_data): completion callback
+ * @user_data: user data
  *
  * Dispatches @request to the remote agent's named MCP endpoint.  The
  * callback fires when the remote responds, the request times out, or

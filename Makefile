@@ -116,7 +116,21 @@ PUBLIC_HEADERS = \
 	$(SRCDIR)/podomation/lc-pod-module.h \
 	$(SRCDIR)/podomation/lc-podomation.h \
 	$(SRCDIR)/hatch/lc-hatch.h \
-	$(SRCDIR)/otel/lc-otel.h
+	$(SRCDIR)/otel/lc-otel.h \
+	$(SRCDIR)/routing/lc-routing-config.h \
+	$(SRCDIR)/routing/lc-smart-router.h \
+	$(SRCDIR)/routing/lc-provider-health.h \
+	$(SRCDIR)/routing/lc-cost-budget.h \
+	$(SRCDIR)/routing/lc-model-price.h \
+	$(SRCDIR)/core/lc-delivery-queue.h \
+	$(SRCDIR)/core/lc-loop-detector.h \
+	$(SRCDIR)/guardian/lc-guardian-result.h \
+	$(SRCDIR)/guardian/lc-guardian-constraint.h \
+	$(SRCDIR)/guardian/lc-guardian.h \
+	$(SRCDIR)/guardian/lc-guardian-config.h \
+	$(SRCDIR)/guardian/lc-constraint-guardian.h \
+	$(SRCDIR)/guardian/lc-model-guardian.h \
+	$(SRCDIR)/guardian/lc-guardian-manager.h
 
 # Library source files
 LIB_SOURCES = \
@@ -524,7 +538,7 @@ shared: $(LIB_SHARED)
 
 $(LIB_SHARED): $(LIB_OBJECTS) $(MCP_GLIB_STATIC) | $(OUTDIR)
 	@echo "Linking shared library..."
-	$(CC) -shared -Wl,-soname,$(LIB_SONAME) -o $@ $(LIB_OBJECTS) $(LDFLAGS)
+	$(CC) -shared -Wl,-soname,$(LIB_SONAME) -o $@ $(LIB_OBJECTS) $(GIR_BUNDLED_LIBS) $(LDFLAGS)
 	@cd $(OUTDIR) && ln -sf $(notdir $(LIB_SHARED)) $(LIB_SONAME) 2>/dev/null || true
 	@cd $(OUTDIR) && ln -sf $(LIB_SONAME) $(LIB_NAME).so 2>/dev/null || true
 
@@ -801,10 +815,50 @@ uninstall:
 # `(gi-require "Lc" "1.0")` works without an explicit opt-in.
 ifeq ($(GIR),1)
 
-.PHONY: gir
-gir: $(GIR_FILE) $(TYPELIB_FILE)
+$(OUTDIR)/tests/test-gir-metadata: private CFLAGS += -DLC_TEST_WITH_GIR
+$(OUTDIR)/tests/test-gir-metadata: gir
 
-$(GIR_FILE): $(LIB_SHARED) $(PUBLIC_HEADERS) | $(OUTDIR) $(PODOMATION_VERSION_H)
+# Build metadata from the same bundled sources as the library. System copies
+# can describe an incompatible API even when their namespace version matches.
+BUNDLED_GIR_NAMES = AiGlib-1.0 Podomation-1.0 Mcp-1.0
+BUNDLED_GIRS = $(BUNDLED_GIR_NAMES:%=$(OUTDIR)/%.gir)
+BUNDLED_TYPELIBS = $(BUNDLED_GIR_NAMES:%=$(OUTDIR)/%.typelib)
+
+.PHONY: bundled-gir
+bundled-gir:
+	$(MAKE) -C $(AI_GLIB_DIR) DEBUG=0 ASAN=0 UBSAN=0 GIR=1 GIR_SCANNER='$(GIR_SCANNER) --warn-error' static gir
+	$(MAKE) -C $(PODOMATION_DIR) DEBUG=0 ASAN=0 UBSAN=0 static typelib
+	$(MAKE) -C $(MCP_GLIB_DIR) ASAN=0 UBSAN=0 build/libmcp-glib-1.0.a gir
+
+# These namespaces are embedded in liblc. Export every described symbol,
+# including dependency APIs that libreclaw itself never calls. Podomation's
+# embedded C compiler needs crispy as its private link dependency.
+GIR_BUNDLED_LIBS = -Wl,--whole-archive $(AI_GLIB_STATIC) $(PODOMATION_STATIC) $(MCP_GLIB_STATIC) -Wl,--no-whole-archive $(PODOMATION_DIR)/deps/crispy/build/release/libcrispy.a $(shell pkg-config --libs libxml-2.0)
+$(LIB_SHARED): $(BUNDLED_GIRS) Makefile config.mk
+
+$(OUTDIR)/AiGlib-1.0.gir: $(AI_GLIB_OUTDIR)/AiGlib-1.0.gir | bundled-gir $(OUTDIR)
+	@sed 's/shared-library="[^"]*"/shared-library="$(LIB_SONAME)"/' $< > $@.tmp
+	@cmp -s $@.tmp $@ || cp $@.tmp $@
+
+$(OUTDIR)/Podomation-1.0.gir: $(PODOMATION_OUTDIR)/Podomation-1.0.gir | bundled-gir $(OUTDIR)
+	@sed 's/shared-library="[^"]*"/shared-library="$(LIB_SONAME)"/' $< > $@.tmp
+	@cmp -s $@.tmp $@ || cp $@.tmp $@
+
+$(OUTDIR)/Mcp-1.0.gir: $(MCP_GLIB_DIR)/build/Mcp-1.0.gir | bundled-gir $(OUTDIR)
+	@sed 's/shared-library="[^"]*"/shared-library="$(LIB_SONAME)"/' $< > $@.tmp
+	@cmp -s $@.tmp $@ || cp $@.tmp $@
+
+# Recursive makes create these files on a clean checkout.
+$(AI_GLIB_OUTDIR)/AiGlib-1.0.gir $(PODOMATION_OUTDIR)/Podomation-1.0.gir $(MCP_GLIB_DIR)/build/Mcp-1.0.gir: bundled-gir
+	@test -f $@
+
+$(BUNDLED_TYPELIBS): $(OUTDIR)/%.typelib: $(OUTDIR)/%.gir
+	$(GIR_COMPILER) --includedir=$(OUTDIR) --output=$@ $<
+
+.PHONY: gir
+gir: $(GIR_FILE) $(TYPELIB_FILE) $(BUNDLED_TYPELIBS)
+
+$(GIR_FILE): $(LIB_SHARED) $(PUBLIC_HEADERS) $(BUNDLED_GIRS) Makefile | $(OUTDIR) $(PODOMATION_VERSION_H)
 	@echo "Generating GIR file..."
 	$(GIR_SAN_PRELOAD) $(GIR_SCANNER) \
 		--namespace=$(GIR_NAMESPACE) \
@@ -814,6 +868,10 @@ $(GIR_FILE): $(LIB_SHARED) $(PUBLIC_HEADERS) | $(OUTDIR) $(PODOMATION_VERSION_H)
 		--include=GLib-2.0 \
 		--include=GObject-2.0 \
 		--include=Gio-2.0 \
+		--include=Json-1.0 --include=Soup-3.0 \
+		--include-uninstalled=$(OUTDIR)/AiGlib-1.0.gir \
+		--include-uninstalled=$(OUTDIR)/Podomation-1.0.gir \
+		--include-uninstalled=$(OUTDIR)/Mcp-1.0.gir \
 		--pkg glib-2.0 --pkg gobject-2.0 --pkg gio-2.0 \
 		--pkg json-glib-1.0 --pkg libsoup-3.0 \
 		-I$(SRCDIR) -I$(OUTDIR) \
@@ -825,13 +883,13 @@ $(GIR_FILE): $(LIB_SHARED) $(PUBLIC_HEADERS) | $(OUTDIR) $(PODOMATION_VERSION_H)
 		-I$(PODOMATION_DIR)/src/core \
 		-I$(MCP_GLIB_DIR)/src \
 		-DLC_COMPILATION \
-		--warn-all \
+		--warn-all --warn-error \
 		--output=$@ \
 		$(PUBLIC_HEADERS) $(LIB_SOURCES)
 
 $(TYPELIB_FILE): $(GIR_FILE)
 	@echo "Generating typelib..."
-	$(GIR_COMPILER) --output=$@ $<
+	$(GIR_COMPILER) --includedir=$(OUTDIR) --output=$@ $<
 
 # Install the .gir and .typelib into PREFIX so system consumers
 # (cmacs, python-gi, gjs) can find them via standard GI search paths.
@@ -843,6 +901,8 @@ install-gir: gir
 	install -d $(DESTDIR)$(PREFIX)/share/gir-1.0
 	install -m 644 $(GIR_FILE) \
 		$(DESTDIR)$(PREFIX)/share/gir-1.0/$(GIR_NAMESPACE)-$(GIR_VERSION).gir
+	install -m 644 $(BUNDLED_GIRS) $(DESTDIR)$(PREFIX)/share/gir-1.0/
+	install -m 644 $(BUNDLED_TYPELIBS) $(DESTDIR)$(LIBDIR)/girepository-1.0/
 
 else
 

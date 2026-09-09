@@ -336,7 +336,7 @@ lc_config_init(LcConfig *self)
 /* Public API                                                          */
 /* ------------------------------------------------------------------ */
 
-/**
+/*
  * lc_config_new:
  *
  * Creates a new empty configuration object. Call
@@ -350,7 +350,7 @@ lc_config_new(void)
     return (LcConfig *)g_object_new(LC_TYPE_CONFIG, NULL);
 }
 
-/**
+/*
  * lc_config_load_from_path:
  * @self: an #LcConfig
  * @path: filesystem path to a YAML configuration file
@@ -463,7 +463,7 @@ lc_config_load_from_path(
     return TRUE;
 }
 
-/**
+/*
  * lc_config_get_path:
  */
 const gchar *
@@ -473,7 +473,7 @@ lc_config_get_path(LcConfig *self)
     return self->config_path;
 }
 
-/**
+/*
  * lc_config_reload:
  */
 gboolean
@@ -503,7 +503,7 @@ lc_config_reload(
 
 /* ---- Agent section ---- */
 
-/**
+/*
  * lc_config_get_agent_name:
  * @self: an #LcConfig
  *
@@ -527,7 +527,7 @@ lc_config_get_agent_name(LcConfig *self)
     return yaml_mapping_get_string_member(agent, "name");
 }
 
-/**
+/*
  * lc_config_get_agent_prompt_suffix:
  * @self: an #LcConfig
  *
@@ -564,7 +564,7 @@ lc_config_get_agent_prompt_suffix(LcConfig *self)
     return yaml_mapping_get_string_member(agent, "prompt_suffix");
 }
 
-/**
+/*
  * lc_config_get_agent_workspace:
  * @self: an #LcConfig
  *
@@ -599,7 +599,7 @@ lc_config_get_agent_workspace(LcConfig *self)
     return self->agent_workspace;
 }
 
-/**
+/*
  * lc_config_get_identity_files:
  * @self: an #LcConfig
  *
@@ -675,7 +675,7 @@ lc_config_get_agent_skills_dir(LcConfig *self)
 
 /* ---- AI section ---- */
 
-/**
+/*
  * lc_config_get_ai_provider:
  *
  * Returns the backend type of the default AI provider. When
@@ -720,7 +720,7 @@ lc_config_get_ai_provider(LcConfig *self)
     return (val != NULL) ? val : "claude-code";
 }
 
-/**
+/*
  * lc_config_get_ai_api_key:
  */
 const gchar *
@@ -740,7 +740,7 @@ lc_config_get_ai_api_key(LcConfig *self)
     return yaml_mapping_get_string_member(ai, "api_key");
 }
 
-/**
+/*
  * lc_config_get_ai_base_url:
  */
 const gchar *
@@ -760,7 +760,7 @@ lc_config_get_ai_base_url(LcConfig *self)
     return yaml_mapping_get_string_member(ai, "base_url");
 }
 
-/**
+/*
  * lc_config_get_ai_debug_preserve_tmux:
  * @self: an #LcConfig
  *
@@ -838,7 +838,7 @@ read_ai_tmux_int(LcConfig *self, const gchar *member)
     return (gint)parsed;
 }
 
-/**
+/*
  * lc_config_get_ai_tmux_socket:
  * @self: an #LcConfig
  *
@@ -1019,7 +1019,7 @@ lc_config_get_matrix_http_timeout_seconds(LcConfig *self)
                                   "http_timeout_seconds");
 }
 
-/**
+/*
  * lc_config_get_matrix_upload_deadline_seconds:
  * @self: an #LcConfig
  *
@@ -1127,7 +1127,7 @@ lc_config_get_ai_subagent_job_ttl_seconds(LcConfig *self)
 
 /* ---- Search section ---- */
 
-/**
+/*
  * lc_config_get_search_provider:
  */
 const gchar *
@@ -1147,7 +1147,7 @@ lc_config_get_search_provider(LcConfig *self)
     return yaml_mapping_get_string_member(search, "provider");
 }
 
-/**
+/*
  * lc_config_get_search_api_key:
  */
 const gchar *
@@ -1167,7 +1167,7 @@ lc_config_get_search_api_key(LcConfig *self)
     return yaml_mapping_get_string_member(search, "api_key");
 }
 
-/**
+/*
  * lc_config_get_ai_model:
  * @self: an #LcConfig
  *
@@ -1221,7 +1221,7 @@ lc_config_get_ai_model(LcConfig *self)
     return NULL;
 }
 
-/**
+/*
  * lc_config_get_ai_default_effort:
  * @self: an #LcConfig
  *
@@ -1288,7 +1288,7 @@ resolve_chain_entry(LcConfig *self, const gchar *name)
     return g_strdup(name);
 }
 
-/**
+/*
  * lc_config_get_ai_models:
  * @self: an #LcConfig
  *
@@ -1368,7 +1368,7 @@ lc_config_get_ai_models(LcConfig *self)
     return self->ai_models;
 }
 
-/**
+/*
  * lc_config_get_ai_providers:
  * @self: an #LcConfig
  *
@@ -1478,7 +1478,7 @@ lc_config_get_ai_providers(LcConfig *self)
     return self->ai_providers;
 }
 
-/**
+/*
  * lc_config_get_ai_default_provider_name:
  * @self: an #LcConfig
  *
@@ -1517,7 +1517,7 @@ lc_config_get_ai_default_provider_name(LcConfig *self)
 
 /* ---- Session section ---- */
 
-/**
+/*
  * lc_config_get_max_sessions:
  * @self: an #LcConfig
  *
@@ -1544,7 +1544,7 @@ lc_config_get_max_sessions(LcConfig *self)
     return (val > 0) ? val : 10;
 }
 
-/**
+/*
  * lc_config_get_session_timeout_minutes:
  * @self: an #LcConfig
  *
@@ -1574,7 +1574,7 @@ lc_config_get_session_timeout_minutes(LcConfig *self)
     return (val > 0) ? val : 30;
 }
 
-/**
+/*
  * lc_config_get_session_persist_dir:
  * @self: an #LcConfig
  *
@@ -1637,7 +1637,7 @@ lc_config_get_session_persist_dir(LcConfig *self)
     return self->session_persist_dir;
 }
 
-/**
+/*
  * lc_config_set_session_persist_dir:
  * @self: an #LcConfig
  * @dir: (nullable): directory for session persistence, or %NULL to unset
@@ -1664,7 +1664,7 @@ lc_config_set_session_persist_dir(LcConfig *self, const gchar *dir)
 
 /* ---- Database section ---- */
 
-/**
+/*
  * lc_config_get_database_provider:
  * @self: an #LcConfig
  *
@@ -1698,7 +1698,7 @@ lc_config_get_database_provider(LcConfig *self)
     return self->database_provider;
 }
 
-/**
+/*
  * lc_config_get_database_credentials_file:
  * @self: an #LcConfig
  *
@@ -1732,7 +1732,7 @@ lc_config_get_database_credentials_file(LcConfig *self)
     return self->database_credentials_file;
 }
 
-/**
+/*
  * lc_config_get_routing_mode:
  * @self: an #LcConfig
  *
@@ -1824,7 +1824,7 @@ parse_hooks_sequence(
     return result;
 }
 
-/**
+/*
  * lc_config_get_hooks:
  * @self: an #LcConfig
  *
@@ -2059,7 +2059,7 @@ get_channel_mapping(
     return yaml_mapping_get_mapping_member(channels, channel_id);
 }
 
-/**
+/*
  * lc_config_get_channel_enabled:
  * @self: an #LcConfig
  * @channel_id: identifier of the channel
@@ -2093,7 +2093,7 @@ lc_config_get_channel_enabled(
            g_str_equal(val, "1");
 }
 
-/**
+/*
  * lc_config_get_channel_string:
  * @self: an #LcConfig
  * @channel_id: identifier of the channel
@@ -2122,7 +2122,7 @@ lc_config_get_channel_string(
     return yaml_mapping_get_string_member(ch, key);
 }
 
-/**
+/*
  * lc_config_get_channel_string_list:
  * @self: an #LcConfig
  * @channel_id: identifier of the channel
@@ -2188,7 +2188,7 @@ lc_config_get_channel_string_list(
     return result;
 }
 
-/**
+/*
  * lc_config_get_channel_boolean:
  * @self: an #LcConfig
  * @channel_id: identifier of the channel
@@ -2239,7 +2239,7 @@ lc_config_get_channel_boolean(
     return default_val;
 }
 
-/**
+/*
  * lc_config_get_channel_int:
  * @self: an #LcConfig
  * @channel_id: identifier of the channel
@@ -2305,7 +2305,7 @@ get_plugin_mapping(
     return yaml_mapping_get_mapping_member(plugins, plugin_id);
 }
 
-/**
+/*
  * lc_config_get_plugins_enabled:
  * @self: an #LcConfig
  *
@@ -2338,7 +2338,7 @@ lc_config_get_plugins_enabled(LcConfig *self)
            g_str_equal(val, "1");
 }
 
-/**
+/*
  * lc_config_get_plugins_dirs:
  * @self: an #LcConfig
  *
@@ -2388,7 +2388,7 @@ lc_config_get_plugins_dirs(LcConfig *self)
     return self->plugins_dirs;
 }
 
-/**
+/*
  * lc_config_get_plugin_string:
  * @self: an #LcConfig
  * @plugin_id: identifier of the plugin
@@ -2417,7 +2417,7 @@ lc_config_get_plugin_string(
     return yaml_mapping_get_string_member(pl, key);
 }
 
-/**
+/*
  * lc_config_get_plugin_boolean:
  * @self: an #LcConfig
  * @plugin_id: identifier of the plugin
@@ -2470,7 +2470,7 @@ lc_config_get_plugin_boolean(
 
 /* ---- Cron section ---- */
 
-/**
+/*
  * lc_config_get_cron_jobs:
  * @self: an #LcConfig
  *
@@ -2668,7 +2668,7 @@ lc_config_get_cron_jobs(LcConfig *self)
 
 /* ---- Commands section ---- */
 
-/**
+/*
  * lc_config_get_commands:
  * @self: an #LcConfig
  *
@@ -2830,7 +2830,7 @@ lc_config_get_commands(LcConfig *self)
 
 /* ---- Bang passthrough rooms ---- */
 
-/**
+/*
  * lc_config_get_bang_passthrough_rooms:
  * @self: an #LcConfig
  *
@@ -3658,7 +3658,7 @@ ensure_bridge_parsed(LcConfig *self)
     }
 }
 
-/**
+/*
  * lc_config_get_bridge_enabled:
  * @self: an #LcConfig
  *
@@ -3677,7 +3677,7 @@ lc_config_get_bridge_enabled(LcConfig *self)
     return self->bridge_enabled;
 }
 
-/**
+/*
  * lc_config_get_bridge_port:
  * @self: an #LcConfig
  *
@@ -3693,7 +3693,7 @@ lc_config_get_bridge_port(LcConfig *self)
     return self->bridge_port > 0 ? self->bridge_port : 7077;
 }
 
-/**
+/*
  * lc_config_get_bridge_bind_address:
  * @self: an #LcConfig
  *
@@ -3713,7 +3713,7 @@ lc_config_get_bridge_bind_address(LcConfig *self)
         : "127.0.0.1";
 }
 
-/**
+/*
  * lc_config_get_bridge_path:
  * @self: an #LcConfig
  *
@@ -3732,7 +3732,7 @@ lc_config_get_bridge_path(LcConfig *self)
         : "/api/v1/bridge";
 }
 
-/**
+/*
  * lc_config_get_bridge_max_connections:
  * @self: an #LcConfig
  *
@@ -3749,7 +3749,7 @@ lc_config_get_bridge_max_connections(LcConfig *self)
     return self->bridge_max_connections;
 }
 
-/**
+/*
  * lc_config_get_bridge_credentials_file:
  * @self: an #LcConfig
  *
@@ -3770,7 +3770,7 @@ lc_config_get_bridge_credentials_file(LcConfig *self)
 
 /* ---- Heartbeat section ---- */
 
-/**
+/*
  * lc_config_get_heartbeat_enabled:
  * @self: an #LcConfig
  *
@@ -3802,7 +3802,7 @@ lc_config_get_heartbeat_enabled(LcConfig *self)
            g_str_equal(val, "1");
 }
 
-/**
+/*
  * lc_config_get_heartbeat_interval_seconds:
  * @self: an #LcConfig
  *
@@ -3829,7 +3829,7 @@ lc_config_get_heartbeat_interval_seconds(LcConfig *self)
     return (val > 0) ? (guint)val : LC_HEARTBEAT_DEFAULT_INTERVAL;
 }
 
-/**
+/*
  * lc_config_get_heartbeat_file:
  * @self: an #LcConfig
  *
@@ -3848,7 +3848,7 @@ lc_config_get_heartbeat_file(LcConfig *self)
         : LC_HEARTBEAT_DEFAULT_FILE;
 }
 
-/**
+/*
  * lc_config_get_heartbeat_prompt:
  * @self: an #LcConfig
  *
@@ -3867,7 +3867,7 @@ lc_config_get_heartbeat_prompt(LcConfig *self)
         : LC_HEARTBEAT_DEFAULT_PROMPT;
 }
 
-/**
+/*
  * lc_config_get_heartbeat_suppress_ok:
  * @self: an #LcConfig
  *
@@ -3886,7 +3886,7 @@ lc_config_get_heartbeat_suppress_ok(LcConfig *self)
     return self->heartbeat_suppress_ok;
 }
 
-/**
+/*
  * lc_config_get_heartbeat_output_channel:
  * @self: an #LcConfig
  *
@@ -3903,7 +3903,7 @@ lc_config_get_heartbeat_output_channel(LcConfig *self)
     return self->heartbeat_out_channel;
 }
 
-/**
+/*
  * lc_config_get_heartbeat_output_room:
  * @self: an #LcConfig
  *
@@ -3919,7 +3919,7 @@ lc_config_get_heartbeat_output_room(LcConfig *self)
     return self->heartbeat_out_room;
 }
 
-/**
+/*
  * lc_config_get_heartbeat_output_thread:
  * @self: an #LcConfig
  *
@@ -3935,7 +3935,7 @@ lc_config_get_heartbeat_output_thread(LcConfig *self)
     return self->heartbeat_out_thread;
 }
 
-/**
+/*
  * lc_config_get_heartbeat_schedule:
  * @self: an #LcConfig
  *
@@ -3952,7 +3952,7 @@ lc_config_get_heartbeat_schedule(LcConfig *self)
     return self->heartbeat_schedule;
 }
 
-/**
+/*
  * lc_config_get_heartbeat_model:
  * @self: an #LcConfig
  *
@@ -3971,7 +3971,7 @@ lc_config_get_heartbeat_model(LcConfig *self)
 
 /* ---- Per-room configuration ---- */
 
-/**
+/*
  * lc_config_get_matrix_room_configs:
  * @self: an #LcConfig
  *
@@ -4404,7 +4404,7 @@ lc_config_get_matrix_room_configs(LcConfig *self)
 
 /* ---- Webhook endpoint configuration ---- */
 
-/**
+/*
  * lc_config_get_webhook_endpoints:
  * @self: an #LcConfig
  *
@@ -4916,7 +4916,7 @@ startup_notify_free(gpointer data)
     g_slice_free(LcStartupNotify, sn);
 }
 
-/**
+/*
  * lc_config_get_startup_notify:
  * @self: an #LcConfig
  *

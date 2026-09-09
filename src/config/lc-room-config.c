@@ -29,7 +29,7 @@ G_DEFINE_BOXED_TYPE(LcRoomConfig, lc_room_config,
                     lc_room_config_copy,
                     lc_room_config_free)
 
-/**
+/*
  * lc_room_config_new:
  * @room_id: the Matrix room ID
  * @model: (nullable): AI model override, or %NULL for global model
@@ -66,7 +66,7 @@ lc_room_config_new(
     return rc;
 }
 
-/**
+/*
  * lc_room_config_copy:
  * @rc: an #LcRoomConfig
  *
@@ -83,7 +83,7 @@ lc_room_config_copy(const LcRoomConfig *rc)
                               rc->progress_enabled, rc->progress_interval);
 }
 
-/**
+/*
  * lc_room_config_free:
  * @rc: (nullable): an #LcRoomConfig, or %NULL
  *
@@ -104,7 +104,7 @@ lc_room_config_free(LcRoomConfig *rc)
     g_slice_free(LcRoomConfig, rc);
 }
 
-/**
+/*
  * lc_room_config_get_room_id:
  * @rc: an #LcRoomConfig
  *
@@ -119,7 +119,7 @@ lc_room_config_get_room_id(const LcRoomConfig *rc)
     return rc->room_id;
 }
 
-/**
+/*
  * lc_room_config_get_model:
  * @rc: an #LcRoomConfig
  *

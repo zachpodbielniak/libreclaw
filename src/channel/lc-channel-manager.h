@@ -104,9 +104,9 @@ lc_channel_manager_list_channels(LcChannelManager *self);
  * lc_channel_manager_connect_all_async:
  * @self: an #LcChannelManager
  * @cancellable: (nullable): a #GCancellable, or %NULL
- * @cb: (scope async): the callback to invoke when all channels have
+ * @cb: (scope async) (closure data): the callback to invoke when all channels have
  *   attempted to connect
- * @data: (closure): user data for @cb
+ * @data: user data for @cb
  *
  * Asynchronously connects all registered channels. Each channel's
  * connect operation runs concurrently. Complete the operation with
@@ -143,9 +143,9 @@ lc_channel_manager_connect_all_finish(
  * lc_channel_manager_disconnect_all_async:
  * @self: an #LcChannelManager
  * @cancellable: (nullable): a #GCancellable, or %NULL
- * @cb: (scope async): the callback to invoke when all channels have
+ * @cb: (scope async) (closure data): the callback to invoke when all channels have
  *   attempted to disconnect
- * @data: (closure): user data for @cb
+ * @data: user data for @cb
  *
  * Asynchronously disconnects all registered channels. Each channel's
  * disconnect operation runs concurrently. Complete the operation with

@@ -341,7 +341,7 @@ See [[file:getting-started.org#building][Building]] for build instructions.
 | =make plugins=      | Build all plugins in =plugins/*/=                   |
 | =make install=      | Install to PREFIX (default =/usr/local=)            |
 | =make uninstall=    | Remove installed files                              |
-| =make GIR=1 gir=    | Generate =.gir= and =.typelib= (opt-in)             |
+| =make GIR=1 gir=    | Generate =.gir= and =.typelib= (auto-detected)             |
 | =make clean=        | Remove current build type; deps left built          |
 | =make clean-deps=   | Clean all 14 vendored deps, both build types        |
 | =make clean-all=    | Remove all build artifacts, deps included           |
@@ -354,7 +354,7 @@ See [[file:getting-started.org#building][Building]] for build instructions.
 | =DEBUG=  | =0=          | Debug build (=build/debug/=)      |
 | =ASAN=   | =0=          | Enable AddressSanitizer           |
 | =UBSAN=  | =0=          | Enable UndefinedBehaviorSanitizer |
-| =GIR=    | =0=          | Enable GObject Introspection      |
+| =GIR=    | auto-detect  | Enable GObject Introspection      |
 | =PREFIX= | =/usr/local= | Installation prefix               |
 
 *** Output Structure
@@ -463,7 +463,7 @@ All errors use the =LC_ERROR= GError domain:
 | =LC_ERROR_PLUGIN_ACTIVATE=    | Plugin activation failed            |
 
 ** GObject Introspection
-GIR support is opt-in to avoid requiring =gobject-introspection= as a build dependency:
+GIR support is enabled automatically when the scanner is available, except in sanitizer builds. Use =GIR=0= to disable it or =GIR=1= to require it explicitly:
 
 #+begin_src sh
 make GIR=1 gir
@@ -575,3 +575,17 @@ libreclaw/
 │   └── test-local-config.yaml          # Minimal test config
 └── docs/                               # Documentation
 #+end_example
+
+** Introspection metadata and ownership
+
+The GIR build treats scanner diagnostics as errors (=--warn-all --warn-error=). Public API documentation belongs in headers; matching implementation comments remain ordinary C comments so the scanner sees one authoritative contract. Public routing and guardian headers are scanned alongside the other installed headers.
+
+=make gir= builds the =AiGlib-1.0=, =Podomation-1.0= and =Mcp-1.0= metadata from the bundled revisions. Copies beside =Lc-1.0.gir= name =liblc-1.0= as their shared library, and the shared-library link retains all symbols those namespaces advertise, including functions unused by libreclaw's own C code. This avoids requiring separately installed dependency libraries of potentially different revisions. =make install-gir= installs all four GIRs and typelibs together. Packagers should treat these bundled namespaces as part of the libreclaw installation rather than mixing them with independently versioned copies in the same GI search path.
+
+The additional Fedora build packages for metadata are =gobject-introspection-devel= and =libxml2-devel=; the latter is needed by the bundled ai-glib HTML providers retained in the shared library. Normal GLib, Soup, JSON-GLib, libdex and database build dependencies still apply.
+
+Database query results carry explicit element types and full container ownership. The seven =LcDb*= row types are registered boxed types whose copies duplicate every string, so retaining a row remains safe after its result array is released. =LcOtelSpan= boxed copies retain the same reference-counted operation; ending an operation remains separate from releasing a reference. Component getters and configuration collections are borrowed and must not be freed by callers.
+
+Async callback annotations associate user data with the callback and describe its lifetime. The legacy bridge-tool registry listener API has no destroy notifier: bindings must retain its callback for process lifetime, even after removing the listener. The C API continues to let callers manage that lifetime explicitly.
+
+=make test= includes =test-db-boxed= (all row fields, independent string storage, and nullable fields), =test-gir-metadata= (public binding availability and resolution of advertised callable/type symbols from the actual shared library), and the scanner-policy regression in =test-gir-autodetect.sh=. The metadata runtime test is explicitly skipped when GIR is disabled, including ordinary sanitizer builds; C ownership tests still run.

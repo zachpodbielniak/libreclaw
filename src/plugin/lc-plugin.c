@@ -63,7 +63,7 @@ lc_plugin_init(LcPlugin *self)
 /* Public API                                                          */
 /* ------------------------------------------------------------------ */
 
-/**
+/*
  * lc_plugin_get_name:
  * @self: an #LcPlugin
  *
@@ -84,7 +84,7 @@ lc_plugin_get_name(LcPlugin *self)
     return klass->get_name(self);
 }
 
-/**
+/*
  * lc_plugin_get_version:
  * @self: an #LcPlugin
  *
@@ -106,7 +106,7 @@ lc_plugin_get_version(LcPlugin *self)
     return klass->get_version(self);
 }
 
-/**
+/*
  * lc_plugin_get_description:
  * @self: an #LcPlugin
  *
@@ -128,7 +128,7 @@ lc_plugin_get_description(LcPlugin *self)
     return klass->get_description(self);
 }
 
-/**
+/*
  * lc_plugin_configure:
  * @self: an #LcPlugin
  * @config: the application configuration
@@ -157,7 +157,7 @@ lc_plugin_configure(
         klass->configure(self, config, plugin_id);
 }
 
-/**
+/*
  * lc_plugin_activate:
  * @self: an #LcPlugin
  *
@@ -180,7 +180,7 @@ lc_plugin_activate(LcPlugin *self)
     return klass->activate(self);
 }
 
-/**
+/*
  * lc_plugin_deactivate:
  * @self: an #LcPlugin
  *
@@ -199,7 +199,7 @@ lc_plugin_deactivate(LcPlugin *self)
         klass->deactivate(self);
 }
 
-/**
+/*
  * lc_plugin_get_id:
  * @self: an #LcPlugin
  *

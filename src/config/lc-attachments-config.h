@@ -42,10 +42,16 @@ G_BEGIN_DECLS
  */
 #define LC_ATTACHMENTS_CONFIG_DEFAULT_TMPDIR      "/tmp/libreclaw-attachments"
 
-/** Default per-attachment size cap in megabytes. */
+/**
+ * LC_ATTACHMENTS_CONFIG_DEFAULT_MAX_SIZE_MB:
+ *
+ * Default per-attachment size cap in megabytes.
+ */
 #define LC_ATTACHMENTS_CONFIG_DEFAULT_MAX_SIZE_MB ((guint)50)
 
 /**
+ * LC_ATTACHMENTS_CONFIG_DEFAULT_TTL_SECS:
+ *
  * Default age (in seconds) after which a downloaded attachment is
  * eligible for cleanup.  10 minutes is enough time for claude-code
  * to open the file during a normal session turn without leaving

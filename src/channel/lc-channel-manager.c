@@ -256,7 +256,7 @@ lc_channel_manager_init(LcChannelManager *self)
 /* Public API                                                                */
 /* ========================================================================= */
 
-/**
+/*
  * lc_channel_manager_new:
  *
  * Creates a new #LcChannelManager.
@@ -269,7 +269,7 @@ lc_channel_manager_new(void)
     return (LcChannelManager *)g_object_new(LC_TYPE_CHANNEL_MANAGER, NULL);
 }
 
-/**
+/*
  * lc_channel_manager_register:
  * @self: an #LcChannelManager
  * @channel: the #LcChannel implementation to register
@@ -323,7 +323,7 @@ lc_channel_manager_register(
     return TRUE;
 }
 
-/**
+/*
  * lc_channel_manager_unregister:
  * @self: an #LcChannelManager
  * @id: the identifier of the channel to remove
@@ -362,7 +362,7 @@ lc_channel_manager_unregister(
     return TRUE;
 }
 
-/**
+/*
  * lc_channel_manager_get_channel:
  * @self: an #LcChannelManager
  * @id: the identifier of the channel to retrieve
@@ -382,7 +382,7 @@ lc_channel_manager_get_channel(
     return (LcChannel *)g_hash_table_lookup(self->channels, id);
 }
 
-/**
+/*
  * lc_channel_manager_list_channels:
  * @self: an #LcChannelManager
  *
@@ -399,7 +399,7 @@ lc_channel_manager_list_channels(LcChannelManager *self)
     return g_hash_table_get_values(self->channels);
 }
 
-/**
+/*
  * lc_channel_manager_connect_all_async:
  * @self: an #LcChannelManager
  * @cancellable: (nullable): a #GCancellable, or %NULL
@@ -450,7 +450,7 @@ lc_channel_manager_connect_all_async(
     }
 }
 
-/**
+/*
  * lc_channel_manager_connect_all_finish:
  * @self: an #LcChannelManager
  * @res: the #GAsyncResult from the callback
@@ -472,7 +472,7 @@ lc_channel_manager_connect_all_finish(
     return g_task_propagate_boolean(G_TASK(res), err);
 }
 
-/**
+/*
  * lc_channel_manager_disconnect_all_async:
  * @self: an #LcChannelManager
  * @cancellable: (nullable): a #GCancellable, or %NULL
@@ -518,7 +518,7 @@ lc_channel_manager_disconnect_all_async(
     }
 }
 
-/**
+/*
  * lc_channel_manager_disconnect_all_finish:
  * @self: an #LcChannelManager
  * @res: the #GAsyncResult from the callback

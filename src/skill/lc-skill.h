@@ -63,6 +63,12 @@ LcSkill *     lc_skill_copy             (const LcSkill *skill);
 
 const gchar * lc_skill_get_name         (const LcSkill *skill);
 const gchar * lc_skill_get_description  (const LcSkill *skill);
+/**
+ * lc_skill_get_triggers:
+ * @skill: the instance to query
+ *
+ * Returns: (transfer none) (nullable): the borrowed value; valid while the instance is unchanged
+ */
 GStrv         lc_skill_get_triggers     (const LcSkill *skill);
 const gchar * lc_skill_get_content      (const LcSkill *skill);
 const gchar * lc_skill_get_filepath     (const LcSkill *skill);

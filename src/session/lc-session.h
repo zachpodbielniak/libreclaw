@@ -47,8 +47,8 @@ lc_session_new(
  * @self: an #LcSession
  * @msg: the inbound message to process
  * @cancellable: (nullable): a #GCancellable, or %NULL
- * @cb: (scope async): the callback to invoke when processing completes
- * @data: (closure): user data for @cb
+ * @cb: (scope async) (closure data): the callback to invoke when processing completes
+ * @data: user data for @cb
  *
  * Asynchronously processes an inbound message through the AI backend.
  * The session transitions to %LC_SESSION_STATE_PROCESSING while the

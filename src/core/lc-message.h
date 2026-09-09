@@ -162,6 +162,12 @@ const gchar * lc_outbound_message_get_html_body(const LcOutboundMessage *msg);
 const gchar * lc_outbound_message_get_thread_id(const LcOutboundMessage *msg);
 
 void          lc_outbound_message_add_mention(LcOutboundMessage *msg, const gchar *user_id);
+/**
+ * lc_outbound_message_get_mentions:
+ * @msg: the instance to query
+ *
+ * Returns: (transfer none) (element-type utf8): the borrowed value; valid while the instance is unchanged
+ */
 GPtrArray *   lc_outbound_message_get_mentions(const LcOutboundMessage *msg);
 
 /**

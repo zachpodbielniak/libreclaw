@@ -498,3 +498,8 @@ void        lc_otel_set_bool(LcOtelSpan *s G_GNUC_UNUSED, const gchar *k G_GNUC_
 void        lc_otel_set_error(LcOtelSpan *s G_GNUC_UNUSED, const gchar *m G_GNUC_UNUSED) {}
 
 #endif /* LC_OTEL_ENABLED */
+
+/* Span copies retain the same operation; ending a span is explicit and is
+ * separate from releasing a binding's boxed reference. */
+G_DEFINE_BOXED_TYPE(LcOtelSpan, lc_otel_span,
+	lc_otel_span_ref, lc_otel_span_unref)

@@ -174,8 +174,8 @@ lc_session_manager_save_sessions(
  * lc_session_manager_save_sessions_async:
  * @self: an #LcSessionManager
  * @cancellable: (nullable): a #GCancellable, or %NULL
- * @callback: (scope async): callback to invoke when done
- * @user_data: (closure): user data for @callback
+ * @callback: (scope async) (closure user_data): callback to invoke when done
+ * @user_data: user data for @callback
  *
  * Asynchronously persists sessions. When a database is configured
  * the SQLite writes run in a worker thread so the main loop is not

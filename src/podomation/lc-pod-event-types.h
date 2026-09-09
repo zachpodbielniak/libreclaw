@@ -25,75 +25,155 @@ G_BEGIN_DECLS
 /* and usable in podomation DSL bindings.                              */
 /* ------------------------------------------------------------------ */
 
-/** Inbound message received (before processing). Payload:
- *  sender, channel, room, body, thread_id, origin */
+/**
+ * LC_POD_EVENT_MESSAGE_RECEIVED:
+ *
+ * Inbound message received (before processing). Payload:
+ *  sender, channel, room, body, thread_id, origin
+ */
 #define LC_POD_EVENT_MESSAGE_RECEIVED    "on_message"
 
-/** AI response generated (before delivery). Payload:
- *  session_key, body, html_body, model, channel, room */
+/**
+ * LC_POD_EVENT_RESPONSE_GENERATED:
+ *
+ * AI response generated (before delivery). Payload:
+ *  session_key, body, html_body, model, channel, room
+ */
 #define LC_POD_EVENT_RESPONSE_GENERATED  "on_response"
 
-/** Message successfully delivered to channel. Payload:
- *  channel, room, body */
+/**
+ * LC_POD_EVENT_MESSAGE_DELIVERED:
+ *
+ * Message successfully delivered to channel. Payload:
+ *  channel, room, body
+ */
 #define LC_POD_EVENT_MESSAGE_DELIVERED   "on_message_delivered"
 
-/** Message delivery failed. Payload:
- *  channel, room, body, error */
+/**
+ * LC_POD_EVENT_MESSAGE_FAILED:
+ *
+ * Message delivery failed. Payload:
+ *  channel, room, body, error
+ */
 #define LC_POD_EVENT_MESSAGE_FAILED      "on_message_failed"
 
-/** Provider health transitioned to HEALTHY. Payload: provider */
+/**
+ * LC_POD_EVENT_PROVIDER_HEALTHY:
+ *
+ * Provider health transitioned to HEALTHY. Payload: provider
+ */
 #define LC_POD_EVENT_PROVIDER_HEALTHY    "on_provider_healthy"
 
-/** Provider health transitioned to DEGRADED. Payload:
- *  provider, consecutive_failures */
+/**
+ * LC_POD_EVENT_PROVIDER_DEGRADED:
+ *
+ * Provider health transitioned to DEGRADED. Payload:
+ *  provider, consecutive_failures
+ */
 #define LC_POD_EVENT_PROVIDER_DEGRADED   "on_provider_degraded"
 
-/** Provider health transitioned to UNHEALTHY. Payload:
- *  provider, consecutive_failures */
+/**
+ * LC_POD_EVENT_PROVIDER_UNHEALTHY:
+ *
+ * Provider health transitioned to UNHEALTHY. Payload:
+ *  provider, consecutive_failures
+ */
 #define LC_POD_EVENT_PROVIDER_UNHEALTHY  "on_provider_unhealthy"
 
-/** New session created. Payload: session_key, model */
+/**
+ * LC_POD_EVENT_SESSION_CREATED:
+ *
+ * New session created. Payload: session_key, model
+ */
 #define LC_POD_EVENT_SESSION_CREATED     "on_session_created"
 
-/** Session destroyed (removed or expired). Payload: session_key */
+/**
+ * LC_POD_EVENT_SESSION_DESTROYED:
+ *
+ * Session destroyed (removed or expired). Payload: session_key
+ */
 #define LC_POD_EVENT_SESSION_DESTROYED   "on_session_destroyed"
 
-/** Channel connected. Payload: channel_id */
+/**
+ * LC_POD_EVENT_CHANNEL_CONNECTED:
+ *
+ * Channel connected. Payload: channel_id
+ */
 #define LC_POD_EVENT_CHANNEL_CONNECTED   "on_channel_connected"
 
-/** Channel disconnected. Payload: channel_id */
+/**
+ * LC_POD_EVENT_CHANNEL_DISCONNECTED:
+ *
+ * Channel disconnected. Payload: channel_id
+ */
 #define LC_POD_EVENT_CHANNEL_DISCONNECTED "on_channel_disconnected"
 
-/** Channel error occurred. Payload: channel_id, error */
+/**
+ * LC_POD_EVENT_CHANNEL_ERROR:
+ *
+ * Channel error occurred. Payload: channel_id, error
+ */
 #define LC_POD_EVENT_CHANNEL_ERROR       "on_channel_error"
 
-/** Configuration reloaded. Payload: config_path */
+/**
+ * LC_POD_EVENT_CONFIG_RELOADED:
+ *
+ * Configuration reloaded. Payload: config_path
+ */
 #define LC_POD_EVENT_CONFIG_RELOADED     "on_config_reloaded"
 
-/** Hook execution failed. Payload:
- *  hook_point, channel, room, error, failed_count */
+/**
+ * LC_POD_EVENT_HOOK_ERROR:
+ *
+ * Hook execution failed. Payload:
+ *  hook_point, channel, room, error, failed_count
+ */
 #define LC_POD_EVENT_HOOK_ERROR          "on_hook_error"
 
-/** Cost budget exceeded. Payload:
- *  channel, room, limit, consumed */
+/**
+ * LC_POD_EVENT_BUDGET_EXCEEDED:
+ *
+ * Cost budget exceeded. Payload:
+ *  channel, room, limit, consumed
+ */
 #define LC_POD_EVENT_BUDGET_EXCEEDED     "on_budget_exceeded"
 
-/** Loop detected. Payload: body, sender, room, count */
+/**
+ * LC_POD_EVENT_LOOP_DETECTED:
+ *
+ * Loop detected. Payload: body, sender, room, count
+ */
 #define LC_POD_EVENT_LOOP_DETECTED       "on_loop_detected"
 
-/** Cron job fired. Payload: job_name, schedule, payload_kind */
+/**
+ * LC_POD_EVENT_CRON_FIRED:
+ *
+ * Cron job fired. Payload: job_name, schedule, payload_kind
+ */
 #define LC_POD_EVENT_CRON_FIRED          "on_cron_fired"
 
-/** Session queue overflow (backpressure). Payload:
- *  session_key, queue_depth, overflow_behavior */
+/**
+ * LC_POD_EVENT_QUEUE_OVERFLOW:
+ *
+ * Session queue overflow (backpressure). Payload:
+ *  session_key, queue_depth, overflow_behavior
+ */
 #define LC_POD_EVENT_QUEUE_OVERFLOW      "on_queue_overflow"
 
-/** DLQ entry exhausted all retries. Payload:
- *  message_id, channel, room, attempt_count, last_error */
+/**
+ * LC_POD_EVENT_DLQ_EXHAUSTED:
+ *
+ * DLQ entry exhausted all retries. Payload:
+ *  message_id, channel, room, attempt_count, last_error
+ */
 #define LC_POD_EVENT_DLQ_EXHAUSTED       "on_dlq_exhausted"
 
-/** DLQ entry ready for retry. Payload:
- *  message_id, channel, room, attempt_count */
+/**
+ * LC_POD_EVENT_DLQ_RETRY:
+ *
+ * DLQ entry ready for retry. Payload:
+ *  message_id, channel, room, attempt_count
+ */
 #define LC_POD_EVENT_DLQ_RETRY           "on_dlq_retry"
 
 /* ------------------------------------------------------------------ */
@@ -103,45 +183,93 @@ G_BEGIN_DECLS
 /* bindings to invoke actions on libreclaw.                            */
 /* ------------------------------------------------------------------ */
 
-/** Send a message to a channel/room. Args: channel, room, body */
+/**
+ * LC_POD_HANDLER_SEND_MESSAGE:
+ *
+ * Send a message to a channel/room. Args: channel, room, body
+ */
 #define LC_POD_HANDLER_SEND_MESSAGE      "send_message"
 
-/** Send a system notice to a channel/room. Args: channel, room, body */
+/**
+ * LC_POD_HANDLER_SEND_NOTICE:
+ *
+ * Send a system notice to a channel/room. Args: channel, room, body
+ */
 #define LC_POD_HANDLER_SEND_NOTICE       "send_notice"
 
-/** Set the AI model for a session. Args: session_key, model */
+/**
+ * LC_POD_HANDLER_SET_MODEL:
+ *
+ * Set the AI model for a session. Args: session_key, model
+ */
 #define LC_POD_HANDLER_SET_MODEL         "set_model"
 
-/** Reset a session (clear conversation). Args: session_key */
+/**
+ * LC_POD_HANDLER_SESSION_RESET:
+ *
+ * Reset a session (clear conversation). Args: session_key
+ */
 #define LC_POD_HANDLER_SESSION_RESET     "session_reset"
 
-/** Trigger a configuration reload. Args: (none) */
+/**
+ * LC_POD_HANDLER_RELOAD_CONFIG:
+ *
+ * Trigger a configuration reload. Args: (none)
+ */
 #define LC_POD_HANDLER_RELOAD_CONFIG     "reload_config"
 
-/** Query budget usage percentage. Args: channel, room
- *  Returns: percent, used, remaining, limit */
+/**
+ * LC_POD_HANDLER_GET_BUDGET:
+ *
+ * Query budget usage percentage. Args: channel, room
+ *  Returns: percent, used, remaining, limit
+ */
 #define LC_POD_HANDLER_GET_BUDGET        "get_budget"
 
-/** Block the current in-flight message. Args: reason
- *  Only valid during on_message / on_response events. */
+/**
+ * LC_POD_HANDLER_BLOCK_MESSAGE:
+ *
+ * Block the current in-flight message. Args: reason
+ *  Only valid during on_message / on_response events.
+ */
 #define LC_POD_HANDLER_BLOCK_MESSAGE     "block_message"
 
-/** Modify the current in-flight message body. Args: new_body
- *  Only valid during on_message / on_response events. */
+/**
+ * LC_POD_HANDLER_MODIFY_MESSAGE:
+ *
+ * Modify the current in-flight message body. Args: new_body
+ *  Only valid during on_message / on_response events.
+ */
 #define LC_POD_HANDLER_MODIFY_MESSAGE    "modify_message"
 
-/** Inject text into the session's system prompt. Args: session_key, text */
+/**
+ * LC_POD_HANDLER_INJECT_SYSTEM:
+ *
+ * Inject text into the session's system prompt. Args: session_key, text
+ */
 #define LC_POD_HANDLER_INJECT_SYSTEM     "inject_system_prompt"
 
-/** Dump active sessions as JSON. Args: (none)
- *  Returns: sessions (JSON string) */
+/**
+ * LC_POD_HANDLER_DUMP_SESSIONS:
+ *
+ * Dump active sessions as JSON. Args: (none)
+ *  Returns: sessions (JSON string)
+ */
 #define LC_POD_HANDLER_DUMP_SESSIONS     "dump_sessions"
 
-/** Dump provider health as JSON. Args: (none)
- *  Returns: providers (JSON string) */
+/**
+ * LC_POD_HANDLER_DUMP_PROVIDERS:
+ *
+ * Dump provider health as JSON. Args: (none)
+ *  Returns: providers (JSON string)
+ */
 #define LC_POD_HANDLER_DUMP_PROVIDERS    "dump_providers"
 
-/** Reset provider health state. Args: provider */
+/**
+ * LC_POD_HANDLER_RESET_PROVIDER:
+ *
+ * Reset provider health state. Args: provider
+ */
 #define LC_POD_HANDLER_RESET_PROVIDER    "reset_provider"
 
 /* ------------------------------------------------------------------ */

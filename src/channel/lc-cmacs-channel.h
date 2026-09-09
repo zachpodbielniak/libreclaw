@@ -92,10 +92,10 @@ lc_cmacs_channel_new(void);
 /**
  * lc_cmacs_channel_set_response_callback:
  * @self: an #LcCmacsChannel
- * @cb: (nullable) (scope notified): the response callback, or %NULL
+ * @cb: (nullable) (scope notified) (closure user_data) (destroy destroy): the response callback, or %NULL
  *   to clear
- * @user_data: (closure cb) (nullable): user data passed to @cb
- * @destroy: (nullable) (destroy user_data): GDestroyNotify for
+ * @user_data: (nullable): user data passed to @cb
+ * @destroy: (nullable): GDestroyNotify for
  *   @user_data
  *
  * Registers the callback the channel invokes for every outbound

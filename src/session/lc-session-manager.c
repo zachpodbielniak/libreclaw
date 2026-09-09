@@ -215,7 +215,7 @@ lc_session_manager_init(LcSessionManager *self)
 /* Constructor                                                               */
 /* ========================================================================= */
 
-/**
+/*
  * lc_session_manager_new:
  * @max_sessions: the maximum number of concurrent sessions allowed
  * @timeout_minutes: inactivity timeout in minutes before a session expires
@@ -272,7 +272,7 @@ lc_session_manager_new(
 /* Public API                                                                */
 /* ========================================================================= */
 
-/**
+/*
  * lc_session_manager_get_or_create:
  * @self: an #LcSessionManager
  * @session_key: the unique session key to look up or create
@@ -343,7 +343,7 @@ lc_session_manager_get_or_create(
     return session;
 }
 
-/**
+/*
  * lc_session_manager_get:
  * @self: an #LcSessionManager
  * @session_key: the unique session key to look up
@@ -363,7 +363,7 @@ lc_session_manager_get(
     return (LcSession *)g_hash_table_lookup(self->sessions, session_key);
 }
 
-/**
+/*
  * lc_session_manager_remove:
  * @self: an #LcSessionManager
  * @session_key: the unique session key to remove
@@ -385,7 +385,7 @@ lc_session_manager_remove(
     }
 }
 
-/**
+/*
  * lc_session_manager_reap_expired:
  * @self: an #LcSessionManager
  *
@@ -426,7 +426,7 @@ lc_session_manager_reap_expired(LcSessionManager *self)
     }
 }
 
-/**
+/*
  * lc_session_manager_list_sessions:
  * @self: an #LcSessionManager
  *
@@ -445,7 +445,7 @@ lc_session_manager_list_sessions(LcSessionManager *self)
     return g_hash_table_get_values(self->sessions);
 }
 
-/**
+/*
  * lc_session_manager_get_count:
  * @self: an #LcSessionManager
  *
@@ -465,7 +465,7 @@ lc_session_manager_get_count(LcSessionManager *self)
 /* Session persistence                                                       */
 /* ========================================================================= */
 
-/**
+/*
  * lc_session_manager_set_persist_dir:
  * @self: an #LcSessionManager
  * @persist_dir: (nullable): the directory for session state files
@@ -483,7 +483,7 @@ lc_session_manager_set_persist_dir(
     self->persist_dir = g_strdup(persist_dir);
 }
 
-/**
+/*
  * lc_session_manager_set_hooks:
  * @self: an #LcSessionManager
  * @hooks: (nullable): an #LcHooks to deep-copy, or %NULL to clear
@@ -502,7 +502,7 @@ lc_session_manager_set_hooks(
     self->hooks = (hooks != NULL) ? lc_hooks_copy(hooks) : NULL;
 }
 
-/**
+/*
  * lc_session_manager_set_max_sessions:
  */
 void
@@ -514,7 +514,7 @@ lc_session_manager_set_max_sessions(
     self->max_sessions = max_sessions;
 }
 
-/**
+/*
  * lc_session_manager_set_timeout_minutes:
  */
 void
@@ -526,7 +526,7 @@ lc_session_manager_set_timeout_minutes(
     self->timeout_minutes = timeout_minutes;
 }
 
-/**
+/*
  * lc_session_manager_set_model_chain:
  * @self: an #LcSessionManager
  * @models: (nullable): fallback model chain, or %NULL
@@ -544,7 +544,7 @@ lc_session_manager_set_model_chain(
     self->model_chain = (models != NULL) ? g_strdupv(models) : NULL;
 }
 
-/**
+/*
  * lc_session_manager_set_prompt_suffix:
  * @self: an #LcSessionManager
  * @suffix: (nullable): text appended to every turn, or %NULL to clear
@@ -577,7 +577,7 @@ lc_session_manager_set_prompt_suffix(
         lc_session_set_prompt_suffix(LC_SESSION(value), self->prompt_suffix);
 }
 
-/**
+/*
  * lc_session_manager_set_watchdog_timeout:
  * @self: an #LcSessionManager
  * @timeout_seconds: turn-watchdog budget in seconds (0 disables)
@@ -598,7 +598,7 @@ lc_session_manager_set_watchdog_timeout(
     self->watchdog_timeout_s = (gint)timeout_seconds;
 }
 
-/**
+/*
  * lc_session_manager_set_database:
  * @self: an #LcSessionManager
  * @db: (nullable): an #LcDatabase for persistence, or %NULL
@@ -877,7 +877,7 @@ save_snapshot_thread_func(
     g_task_return_boolean(task, TRUE);
 }
 
-/**
+/*
  * lc_session_manager_save_sessions:
  * @self: an #LcSessionManager
  * @error: (nullable): return location for a #GError
@@ -1028,7 +1028,7 @@ lc_session_manager_save_sessions(
     return ret;
 }
 
-/**
+/*
  * lc_session_manager_save_sessions_async:
  * @self: an #LcSessionManager
  * @cancellable: (nullable): a #GCancellable, or %NULL
@@ -1079,7 +1079,7 @@ lc_session_manager_save_sessions_async(
     g_object_unref(task);
 }
 
-/**
+/*
  * lc_session_manager_save_sessions_finish:
  * @self: an #LcSessionManager
  * @result: the #GAsyncResult from the callback
@@ -1102,7 +1102,7 @@ lc_session_manager_save_sessions_finish(
     return g_task_propagate_boolean(G_TASK(result), error);
 }
 
-/**
+/*
  * lc_session_manager_load_sessions:
  * @self: an #LcSessionManager
  * @error: (nullable): return location for a #GError
@@ -1289,7 +1289,7 @@ lc_session_manager_load_sessions(
 /* Session archive & listing                                                 */
 /* ========================================================================= */
 
-/**
+/*
  * lc_session_manager_archive_session:
  *
  * Moves the current session's AI ID to the archive, clears it
@@ -1326,7 +1326,7 @@ lc_session_manager_archive_session(
     g_info("Session '%s': archived AI session '%s'", session_key, sid);
 }
 
-/**
+/*
  * lc_session_manager_restore_archived:
  *
  * Swaps the active session's AI ID with one from the archive.
@@ -1392,7 +1392,7 @@ lc_session_manager_restore_archived(
     return FALSE;
 }
 
-/**
+/*
  * lc_session_manager_remove_archived:
  *
  * Removes an archived session by UUID. If the UUID belongs to an
@@ -1447,7 +1447,7 @@ lc_session_manager_remove_archived(
     return FALSE;
 }
 
-/**
+/*
  * lc_session_manager_format_sessions:
  *
  * Builds a human-readable listing of all active and archived sessions.

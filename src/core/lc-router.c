@@ -42,7 +42,7 @@ lc_router_init(LcRouter *self)
 /* Constructor                                                               */
 /* ========================================================================= */
 
-/**
+/*
  * lc_router_new:
  * @mode: the #LcRoutingMode that controls session key construction
  *
@@ -64,7 +64,7 @@ lc_router_new(LcRoutingMode mode)
 /* Session key resolution                                                    */
 /* ========================================================================= */
 
-/**
+/*
  * lc_router_resolve_session_key:
  * @self: an #LcRouter
  * @msg: the inbound message to resolve

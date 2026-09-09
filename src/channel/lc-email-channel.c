@@ -1839,7 +1839,7 @@ lc_email_channel_init(LcEmailChannel *self)
 /* Public API                                                              */
 /* ========================================================================= */
 
-/**
+/*
  * lc_email_channel_new:
  * @imap_host: the IMAP server hostname
  * @imap_port: the IMAP server port
@@ -1872,7 +1872,7 @@ lc_email_channel_new(
     return email;
 }
 
-/**
+/*
  * lc_email_channel_set_credentials_files:
  * @self: an #LcEmailChannel
  * @imap_credentials_file: path to JSON file with imap username/password
@@ -1903,7 +1903,7 @@ lc_email_channel_set_credentials_files(
         self->smtp_credentials_file = g_strdup(smtp_credentials_file);
 }
 
-/**
+/*
  * lc_email_channel_set_folders:
  * @self: an #LcEmailChannel
  * @folders: a %NULL-terminated array of folder names
@@ -1919,7 +1919,7 @@ lc_email_channel_set_folders(
     self->folders = g_strdupv((gchar **)folders);
 }
 
-/**
+/*
  * lc_email_channel_set_poll_interval:
  * @self: an #LcEmailChannel
  * @interval_seconds: the polling interval in seconds
@@ -1934,7 +1934,7 @@ lc_email_channel_set_poll_interval(
     self->poll_interval = interval_seconds;
 }
 
-/**
+/*
  * lc_email_channel_set_allowed_senders:
  * @self: an #LcEmailChannel
  * @senders: a %NULL-terminated array of allowed sender patterns
@@ -1950,7 +1950,7 @@ lc_email_channel_set_allowed_senders(
     self->allowed_senders = g_strdupv((gchar **)senders);
 }
 
-/**
+/*
  * lc_email_channel_set_reply_mode:
  * @self: an #LcEmailChannel
  * @mode: the reply mode
@@ -1965,7 +1965,7 @@ lc_email_channel_set_reply_mode(
     self->reply_mode = mode;
 }
 
-/**
+/*
  * lc_email_channel_set_output_address:
  * @self: an #LcEmailChannel
  * @address: the fixed output email address
@@ -1981,7 +1981,7 @@ lc_email_channel_set_output_address(
     self->output_address = g_strdup(address);
 }
 
-/**
+/*
  * lc_email_channel_set_attachment_dir:
  * @self: an #LcEmailChannel
  * @dir: the directory path to save attachments
@@ -1997,7 +1997,7 @@ lc_email_channel_set_attachment_dir(
     self->attachment_dir = g_strdup(dir);
 }
 
-/**
+/*
  * lc_email_channel_set_max_email_size:
  * @self: an #LcEmailChannel
  * @size: maximum email size in bytes
@@ -2012,7 +2012,7 @@ lc_email_channel_set_max_email_size(
     self->max_email_size = size;
 }
 
-/**
+/*
  * lc_email_channel_set_html_handling:
  * @self: an #LcEmailChannel
  * @handling: how to handle HTML emails
@@ -2027,7 +2027,7 @@ lc_email_channel_set_html_handling(
     self->html_handling = handling;
 }
 
-/**
+/*
  * lc_email_channel_set_html_converter_command:
  * @self: an #LcEmailChannel
  * @command: the command to convert HTML to plain text
@@ -2056,7 +2056,7 @@ lc_email_channel_html_to_text(
     return convert_html_to_text(self, html);
 }
 
-/**
+/*
  * lc_email_channel_set_thread_replies:
  * @self: an #LcEmailChannel
  * @enabled: %TRUE to enable thread reply mode
@@ -2081,7 +2081,7 @@ lc_email_channel_set_thread_replies(
     self->thread_replies = enabled;
 }
 
-/**
+/*
  * lc_email_channel_get_imap_host:
  * @self: an #LcEmailChannel
  *
@@ -2094,7 +2094,7 @@ lc_email_channel_get_imap_host(LcEmailChannel *self)
     return self->imap_host;
 }
 
-/**
+/*
  * lc_email_channel_get_smtp_host:
  * @self: an #LcEmailChannel
  *
@@ -2107,7 +2107,7 @@ lc_email_channel_get_smtp_host(LcEmailChannel *self)
     return self->smtp_host;
 }
 
-/**
+/*
  * lc_email_channel_get_from_address:
  * @self: an #LcEmailChannel
  *

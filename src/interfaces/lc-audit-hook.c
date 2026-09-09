@@ -21,7 +21,7 @@ G_DEFINE_INTERFACE(LcAuditHook, lc_audit_hook, G_TYPE_OBJECT)
 /* Convenience wrappers                                               */
 /* ================================================================= */
 
-/**
+/*
  * lc_audit_hook_on_audit_event:
  * @self: an object implementing #LcAuditHook
  * @action: the action name

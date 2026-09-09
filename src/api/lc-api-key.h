@@ -47,8 +47,20 @@ void         lc_api_key_free(LcApiKey *ak);
 
 const gchar * lc_api_key_get_name(const LcApiKey *ak);
 const gchar * lc_api_key_get_key(const LcApiKey *ak);
+/**
+ * lc_api_key_get_scopes:
+ * @ak: the instance to query
+ *
+ * Returns: (transfer none) (nullable): the borrowed value; valid while the instance is unchanged
+ */
 GStrv         lc_api_key_get_scopes(const LcApiKey *ak);
 const gchar * lc_api_key_get_rate_limit(const LcApiKey *ak);
+/**
+ * lc_api_key_get_allowed_ips:
+ * @ak: the instance to query
+ *
+ * Returns: (transfer none) (nullable): the borrowed value; valid while the instance is unchanged
+ */
 GStrv         lc_api_key_get_allowed_ips(const LcApiKey *ak);
 
 /**

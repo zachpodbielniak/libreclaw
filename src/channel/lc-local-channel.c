@@ -500,7 +500,7 @@ lc_local_channel_init(LcLocalChannel *self)
 /* Public API                                                                */
 /* ========================================================================= */
 
-/**
+/*
  * lc_local_channel_new:
  *
  * Creates a new local channel that reads from stdin and writes to stdout.
@@ -513,7 +513,7 @@ lc_local_channel_new(void)
     return (LcLocalChannel *)g_object_new(LC_TYPE_LOCAL_CHANNEL, NULL);
 }
 
-/**
+/*
  * lc_local_channel_set_prompt:
  * @self: an #LcLocalChannel
  * @prompt: (nullable): the prompt string to display before reading input
@@ -532,7 +532,7 @@ lc_local_channel_set_prompt(
     self->prompt = g_strdup(prompt);
 }
 
-/**
+/*
  * lc_local_channel_get_prompt:
  * @self: an #LcLocalChannel
  *

@@ -138,8 +138,8 @@ gboolean      lc_channel_is_connected(LcChannel *self);
  * lc_channel_connect_async:
  * @self: an object implementing #LcChannel
  * @cancellable: (nullable): a #GCancellable, or %NULL
- * @cb: (scope async): the callback to invoke on completion
- * @data: (closure): user data for @cb
+ * @cb: (scope async) (closure data): the callback to invoke on completion
+ * @data: user data for @cb
  *
  * Asynchronously connects the channel to its backing service.
  * Complete the operation with lc_channel_connect_finish().
@@ -168,8 +168,8 @@ gboolean      lc_channel_connect_finish(LcChannel    *self,
  * lc_channel_disconnect_async:
  * @self: an object implementing #LcChannel
  * @cancellable: (nullable): a #GCancellable, or %NULL
- * @cb: (scope async): the callback to invoke on completion
- * @data: (closure): user data for @cb
+ * @cb: (scope async) (closure data): the callback to invoke on completion
+ * @data: user data for @cb
  *
  * Asynchronously disconnects the channel from its backing service.
  * Complete the operation with lc_channel_disconnect_finish().
@@ -199,8 +199,8 @@ gboolean      lc_channel_disconnect_finish(LcChannel    *self,
  * @self: an object implementing #LcChannel
  * @msg: the outbound message to send
  * @cancellable: (nullable): a #GCancellable, or %NULL
- * @cb: (scope async): the callback to invoke on completion
- * @data: (closure): user data for @cb
+ * @cb: (scope async) (closure data): the callback to invoke on completion
+ * @data: user data for @cb
  *
  * Asynchronously sends a message through the channel. Complete the
  * operation with lc_channel_send_message_finish().

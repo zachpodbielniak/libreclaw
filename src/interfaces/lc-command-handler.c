@@ -28,7 +28,7 @@ G_DEFINE_INTERFACE(LcCommandHandler, lc_command_handler, G_TYPE_OBJECT)
 /* Convenience wrappers                                               */
 /* ================================================================= */
 
-/**
+/*
  * lc_command_handler_get_command_prefix:
  * @self: an object implementing #LcCommandHandler
  *
@@ -49,7 +49,7 @@ lc_command_handler_get_command_prefix(LcCommandHandler *self)
     return iface->get_command_prefix(self);
 }
 
-/**
+/*
  * lc_command_handler_get_description:
  * @self: an object implementing #LcCommandHandler
  *
@@ -72,7 +72,7 @@ lc_command_handler_get_description(LcCommandHandler *self)
     return iface->get_description(self);
 }
 
-/**
+/*
  * lc_command_handler_get_usage:
  * @self: an object implementing #LcCommandHandler
  *
@@ -95,7 +95,7 @@ lc_command_handler_get_usage(LcCommandHandler *self)
     return iface->get_usage(self);
 }
 
-/**
+/*
  * lc_command_handler_handle_command:
  * @self: an object implementing #LcCommandHandler
  * @msg: the inbound message to handle

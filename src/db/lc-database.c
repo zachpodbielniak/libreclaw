@@ -907,3 +907,148 @@ lc_database_delete_inbox_item(LcDatabase *self, gint64 id, GError **error)
 
     return iface->delete_inbox_item(self, id, error);
 }
+
+/* Database result rows own their strings. Boxed copies must outlive the
+ * query array independently; never share string storage with the source. */
+
+G_DEFINE_BOXED_TYPE(LcDbSession, lc_db_session,
+	lc_db_session_copy, lc_db_session_free)
+
+LcDbSession *
+lc_db_session_copy(const LcDbSession *row)
+{
+	LcDbSession *copy;
+
+	g_return_val_if_fail(row != NULL, NULL);
+	copy = g_new(LcDbSession, 1);
+	*copy = *row;
+	copy->session_key = g_strdup(row->session_key);
+	copy->ai_session_id = g_strdup(row->ai_session_id);
+	copy->sender = g_strdup(row->sender);
+	copy->channel = g_strdup(row->channel);
+	copy->room = g_strdup(row->room);
+	copy->prompt_preview = g_strdup(row->prompt_preview);
+	return copy;
+}
+
+G_DEFINE_BOXED_TYPE(LcDbArchivedSession, lc_db_archived_session,
+	lc_db_archived_session_copy, lc_db_archived_session_free)
+
+LcDbArchivedSession *
+lc_db_archived_session_copy(const LcDbArchivedSession *row)
+{
+	LcDbArchivedSession *copy;
+
+	g_return_val_if_fail(row != NULL, NULL);
+	copy = g_new(LcDbArchivedSession, 1);
+	*copy = *row;
+	copy->key = g_strdup(row->key);
+	copy->ai_session_id = g_strdup(row->ai_session_id);
+	copy->prompt_preview = g_strdup(row->prompt_preview);
+	return copy;
+}
+
+G_DEFINE_BOXED_TYPE(LcDbMessage, lc_db_message,
+	lc_db_message_copy, lc_db_message_free)
+
+LcDbMessage *
+lc_db_message_copy(const LcDbMessage *row)
+{
+	LcDbMessage *copy;
+
+	g_return_val_if_fail(row != NULL, NULL);
+	copy = g_new(LcDbMessage, 1);
+	*copy = *row;
+	copy->id = g_strdup(row->id);
+	copy->session_key = g_strdup(row->session_key);
+	copy->ai_session_id = g_strdup(row->ai_session_id);
+	copy->channel = g_strdup(row->channel);
+	copy->room = g_strdup(row->room);
+	copy->sender = g_strdup(row->sender);
+	copy->body_preview = g_strdup(row->body_preview);
+	return copy;
+}
+
+G_DEFINE_BOXED_TYPE(LcDbAuditEntry, lc_db_audit_entry,
+	lc_db_audit_entry_copy, lc_db_audit_entry_free)
+
+LcDbAuditEntry *
+lc_db_audit_entry_copy(const LcDbAuditEntry *row)
+{
+	LcDbAuditEntry *copy;
+
+	g_return_val_if_fail(row != NULL, NULL);
+	copy = g_new(LcDbAuditEntry, 1);
+	*copy = *row;
+	copy->action = g_strdup(row->action);
+	copy->channel = g_strdup(row->channel);
+	copy->room = g_strdup(row->room);
+	copy->sender = g_strdup(row->sender);
+	copy->session_key = g_strdup(row->session_key);
+	copy->detail = g_strdup(row->detail);
+	return copy;
+}
+
+G_DEFINE_BOXED_TYPE(LcDbSkillRun, lc_db_skill_run,
+	lc_db_skill_run_copy, lc_db_skill_run_free)
+
+LcDbSkillRun *
+lc_db_skill_run_copy(const LcDbSkillRun *row)
+{
+	LcDbSkillRun *copy;
+
+	g_return_val_if_fail(row != NULL, NULL);
+	copy = g_new(LcDbSkillRun, 1);
+	*copy = *row;
+	copy->skill_name = g_strdup(row->skill_name);
+	copy->session_key = g_strdup(row->session_key);
+	copy->channel = g_strdup(row->channel);
+	copy->room = g_strdup(row->room);
+	copy->sender = g_strdup(row->sender);
+	copy->trigger_matched = g_strdup(row->trigger_matched);
+	copy->outcome = g_strdup(row->outcome);
+	copy->detail = g_strdup(row->detail);
+	return copy;
+}
+
+G_DEFINE_BOXED_TYPE(LcDbTokenUsage, lc_db_token_usage,
+	lc_db_token_usage_copy, lc_db_token_usage_free)
+
+LcDbTokenUsage *
+lc_db_token_usage_copy(const LcDbTokenUsage *row)
+{
+	LcDbTokenUsage *copy;
+
+	g_return_val_if_fail(row != NULL, NULL);
+	copy = g_new(LcDbTokenUsage, 1);
+	*copy = *row;
+	copy->session_key = g_strdup(row->session_key);
+	copy->channel = g_strdup(row->channel);
+	copy->room = g_strdup(row->room);
+	copy->provider = g_strdup(row->provider);
+	copy->model = g_strdup(row->model);
+	return copy;
+}
+
+G_DEFINE_BOXED_TYPE(LcDbInboxItem, lc_db_inbox_item,
+	lc_db_inbox_item_copy, lc_db_inbox_item_free)
+
+LcDbInboxItem *
+lc_db_inbox_item_copy(const LcDbInboxItem *row)
+{
+	LcDbInboxItem *copy;
+
+	g_return_val_if_fail(row != NULL, NULL);
+	copy = g_new(LcDbInboxItem, 1);
+	*copy = *row;
+	copy->session_key = g_strdup(row->session_key);
+	copy->agent = g_strdup(row->agent);
+	copy->kind = g_strdup(row->kind);
+	copy->title = g_strdup(row->title);
+	copy->body = g_strdup(row->body);
+	copy->state = g_strdup(row->state);
+	copy->priority = g_strdup(row->priority);
+	copy->links = g_strdup(row->links);
+	copy->answer = g_strdup(row->answer);
+	return copy;
+}

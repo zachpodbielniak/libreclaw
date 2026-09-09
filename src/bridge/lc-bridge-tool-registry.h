@@ -110,8 +110,8 @@ typedef void (*LcBridgeToolRegistryChangedFn) (LcBridgeToolRegistry *registry,
 /**
  * lc_bridge_tool_registry_add_listener:
  * @self: the registry
- * @fn: a notification function
- * @user_data: (closure): user data
+ * @fn: (scope forever) (closure user_data): a notification function
+ * @user_data: user data
  *
  * Subscribes to "tools changed" notifications.  Returns a token used
  * by lc_bridge_tool_registry_remove_listener().  The boxed-type model
@@ -119,6 +119,9 @@ typedef void (*LcBridgeToolRegistryChangedFn) (LcBridgeToolRegistry *registry,
  * sufficient because the registry has exactly one consumer per
  * libreclaw process (LcSessionManager) and the registry is single-
  * threaded by virtue of running on LcApp's main context.
+ *
+ * Bindings retain the callback for process lifetime because this legacy
+ * API has no destroy notification. C callers manage its lifetime explicitly.
  *
  * Returns: a non-zero opaque token
  */
@@ -141,8 +144,8 @@ void   lc_bridge_tool_registry_remove_listener (LcBridgeToolRegistry *self,
  * lc_bridge_tool_registry_list_tools_live_async:
  * @self: the registry
  * @cancellable: (nullable): a #GCancellable
- * @callback: (scope async): completion callback
- * @user_data: (closure): callback user data
+ * @callback: (scope async) (closure user_data): completion callback
+ * @user_data: callback user data
  *
  * Asynchronously fans out a `tools/list` JSON-RPC call to every
  * MCP endpoint on every currently-connected bridge, then aggregates

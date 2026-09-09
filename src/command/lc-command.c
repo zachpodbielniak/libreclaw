@@ -30,7 +30,7 @@ G_DEFINE_BOXED_TYPE(LcCommand, lc_command,
                     lc_command_copy,
                     lc_command_free)
 
-/**
+/*
  * lc_command_new:
  * @name: the command name (without the '!' prefix)
  * @description: (nullable): a one-line human-readable description
@@ -67,7 +67,7 @@ lc_command_new(
     return cmd;
 }
 
-/**
+/*
  * lc_command_copy:
  * @cmd: an #LcCommand
  *
@@ -87,7 +87,7 @@ lc_command_copy(const LcCommand *cmd)
                           (const gchar *const *)cmd->channels);
 }
 
-/**
+/*
  * lc_command_free:
  * @cmd: (nullable): an #LcCommand, or %NULL
  *
@@ -106,7 +106,7 @@ lc_command_free(LcCommand *cmd)
     g_slice_free(LcCommand, cmd);
 }
 
-/**
+/*
  * lc_command_get_name:
  * @cmd: an #LcCommand
  *
@@ -121,7 +121,7 @@ lc_command_get_name(const LcCommand *cmd)
     return cmd->name;
 }
 
-/**
+/*
  * lc_command_get_description:
  * @cmd: an #LcCommand
  *
@@ -136,7 +136,7 @@ lc_command_get_description(const LcCommand *cmd)
     return cmd->description;
 }
 
-/**
+/*
  * lc_command_get_payload_kind:
  * @cmd: an #LcCommand
  *
@@ -151,7 +151,7 @@ lc_command_get_payload_kind(const LcCommand *cmd)
     return cmd->payload_kind;
 }
 
-/**
+/*
  * lc_command_get_payload:
  * @cmd: an #LcCommand
  *
@@ -167,7 +167,7 @@ lc_command_get_payload(const LcCommand *cmd)
     return cmd->payload;
 }
 
-/**
+/*
  * lc_command_get_channels:
  * @cmd: an #LcCommand
  *
@@ -183,7 +183,7 @@ lc_command_get_channels(const LcCommand *cmd)
     return cmd->channels;
 }
 
-/**
+/*
  * lc_command_is_available_in:
  * @cmd: an #LcCommand
  * @room_id: (nullable): the room ID to check

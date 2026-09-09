@@ -56,6 +56,13 @@ lc_guardian_config_set_enabled(LcGuardianConfig *config, gboolean enabled);
 GPtrArray *
 lc_guardian_config_get_constraints(const LcGuardianConfig *config);
 
+/**
+ * lc_guardian_config_set_constraints:
+ * @config: the guardian configuration
+ * @constraints: (element-type LcGuardianConstraint) (nullable): constraints to copy
+ *
+ * Replaces the configured constraints with independently owned copies.
+ */
 void
 lc_guardian_config_set_constraints(LcGuardianConfig *config,
                                    GPtrArray        *constraints);

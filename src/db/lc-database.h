@@ -241,6 +241,13 @@ gboolean    lc_database_save_session    (LcDatabase  *self,
                                          const gchar *prompt_preview,
                                          gint64       created_at,
                                          GError     **error);
+/**
+ * lc_database_load_sessions:
+ * @self: the instance to query
+ * @error: (nullable): return location for an error
+ *
+ * Returns: (transfer full) (element-type LcDbSession): the query result, released with g_ptr_array_unref()
+ */
 GPtrArray * lc_database_load_sessions   (LcDatabase *self, GError **error);
 gboolean    lc_database_remove_session  (LcDatabase *self, const gchar *key,
                                          GError **error);
@@ -253,6 +260,13 @@ gboolean    lc_database_save_archived_session   (LcDatabase  *self,
                                                  gint64       created_at,
                                                  gint64       closed_at,
                                                  GError     **error);
+/**
+ * lc_database_load_archived_sessions:
+ * @self: the instance to query
+ * @error: (nullable): return location for an error
+ *
+ * Returns: (transfer full) (element-type LcDbArchivedSession): the query result, released with g_ptr_array_unref()
+ */
 GPtrArray * lc_database_load_archived_sessions  (LcDatabase *self,
                                                  GError **error);
 gboolean    lc_database_remove_archived_session (LcDatabase  *self,
@@ -270,6 +284,13 @@ gboolean    lc_database_save_message    (LcDatabase  *self,
                                          const gchar *body_preview,
                                          gint64       received_at,
                                          GError     **error);
+/**
+ * lc_database_load_messages:
+ * @self: the instance to query
+ * @error: (nullable): return location for an error
+ *
+ * Returns: (transfer full) (element-type LcDbMessage): the query result, released with g_ptr_array_unref()
+ */
 GPtrArray * lc_database_load_messages   (LcDatabase *self, GError **error);
 gboolean    lc_database_remove_message  (LcDatabase *self, const gchar *id,
                                          GError **error);
@@ -286,6 +307,18 @@ gboolean    lc_database_add_audit_entry (LcDatabase  *self,
                                          const gchar *session_key,
                                          const gchar *detail,
                                          GError     **error);
+/**
+ * lc_database_query_audit:
+ * @self: the instance to query
+ * @action: the instance to query
+ * @channel: the instance to query
+ * @sender: the instance to query
+ * @since: the instance to query
+ * @limit: the instance to query
+ * @error: (nullable): return location for an error
+ *
+ * Returns: (transfer full) (element-type LcDbAuditEntry): the query result, released with g_ptr_array_unref()
+ */
 GPtrArray * lc_database_query_audit     (LcDatabase  *self,
                                          const gchar *action,
                                          const gchar *channel,
@@ -306,6 +339,17 @@ gboolean    lc_database_add_skill_run   (LcDatabase  *self,
                                          const gchar *detail,
                                          gint64       recorded_at,
                                          GError     **error);
+/**
+ * lc_database_query_skill_runs:
+ * @self: the instance to query
+ * @skill_name: the instance to query
+ * @outcome: the instance to query
+ * @since: the instance to query
+ * @limit: the instance to query
+ * @error: (nullable): return location for an error
+ *
+ * Returns: (transfer full) (element-type LcDbSkillRun): the query result, released with g_ptr_array_unref()
+ */
 GPtrArray * lc_database_query_skill_runs (LcDatabase  *self,
                                           const gchar *skill_name,
                                           const gchar *outcome,
@@ -325,6 +369,17 @@ gboolean    lc_database_add_token_usage (LcDatabase  *self,
                                          gint64       cost_usd_micros,
                                          gint64       recorded_at,
                                          GError     **error);
+/**
+ * lc_database_query_token_usage:
+ * @self: the instance to query
+ * @model: the instance to query
+ * @channel: the instance to query
+ * @since: the instance to query
+ * @limit: the instance to query
+ * @error: (nullable): return location for an error
+ *
+ * Returns: (transfer full) (element-type LcDbTokenUsage): the query result, released with g_ptr_array_unref()
+ */
 GPtrArray * lc_database_query_token_usage (LcDatabase  *self,
                                            const gchar *model,
                                            const gchar *channel,
@@ -478,6 +533,20 @@ LcDbSession * lc_db_session_new  (const gchar *session_key,
                                   gint64       created_at);
 void          lc_db_session_free (LcDbSession *row);
 
+#define LC_TYPE_DB_SESSION (lc_db_session_get_type())
+GType lc_db_session_get_type(void) G_GNUC_CONST;
+
+/**
+ * lc_db_session_copy:
+ * @row: the row to copy
+ *
+ * Copies all fields, including independently owned strings.
+ *
+ * Returns: (transfer full): a deep copy of @row
+ */
+LcDbSession *lc_db_session_copy(const LcDbSession *row);
+
+
 /**
  * LcDbArchivedSession:
  *
@@ -497,6 +566,20 @@ LcDbArchivedSession * lc_db_archived_session_new  (const gchar *key,
                                                    gint64       created_at,
                                                    gint64       closed_at);
 void                  lc_db_archived_session_free  (LcDbArchivedSession *row);
+
+#define LC_TYPE_DB_ARCHIVED_SESSION (lc_db_archived_session_get_type())
+GType lc_db_archived_session_get_type(void) G_GNUC_CONST;
+
+/**
+ * lc_db_archived_session_copy:
+ * @row: the row to copy
+ *
+ * Copies all fields, including independently owned strings.
+ *
+ * Returns: (transfer full): a deep copy of @row
+ */
+LcDbArchivedSession *lc_db_archived_session_copy(const LcDbArchivedSession *row);
+
 
 /**
  * LcDbMessage:
@@ -524,6 +607,20 @@ LcDbMessage * lc_db_message_new  (const gchar *id,
                                   gint64       received_at);
 void          lc_db_message_free (LcDbMessage *row);
 
+#define LC_TYPE_DB_MESSAGE (lc_db_message_get_type())
+GType lc_db_message_get_type(void) G_GNUC_CONST;
+
+/**
+ * lc_db_message_copy:
+ * @row: the row to copy
+ *
+ * Copies all fields, including independently owned strings.
+ *
+ * Returns: (transfer full): a deep copy of @row
+ */
+LcDbMessage *lc_db_message_copy(const LcDbMessage *row);
+
+
 /**
  * LcDbAuditEntry:
  *
@@ -549,6 +646,20 @@ LcDbAuditEntry * lc_db_audit_entry_new  (gint64       id,
                                          const gchar *session_key,
                                          const gchar *detail);
 void             lc_db_audit_entry_free (LcDbAuditEntry *row);
+
+#define LC_TYPE_DB_AUDIT_ENTRY (lc_db_audit_entry_get_type())
+GType lc_db_audit_entry_get_type(void) G_GNUC_CONST;
+
+/**
+ * lc_db_audit_entry_copy:
+ * @row: the row to copy
+ *
+ * Copies all fields, including independently owned strings.
+ *
+ * Returns: (transfer full): a deep copy of @row
+ */
+LcDbAuditEntry *lc_db_audit_entry_copy(const LcDbAuditEntry *row);
+
 
 /**
  * LcDbSkillRun:
@@ -581,6 +692,20 @@ LcDbSkillRun * lc_db_skill_run_new  (gint64       id,
                                      const gchar *outcome,
                                      const gchar *detail);
 void           lc_db_skill_run_free (LcDbSkillRun *row);
+
+#define LC_TYPE_DB_SKILL_RUN (lc_db_skill_run_get_type())
+GType lc_db_skill_run_get_type(void) G_GNUC_CONST;
+
+/**
+ * lc_db_skill_run_copy:
+ * @row: the row to copy
+ *
+ * Copies all fields, including independently owned strings.
+ *
+ * Returns: (transfer full): a deep copy of @row
+ */
+LcDbSkillRun *lc_db_skill_run_copy(const LcDbSkillRun *row);
+
 
 /**
  * LcDbTokenUsage:
@@ -618,6 +743,20 @@ LcDbTokenUsage * lc_db_token_usage_new  (gint64       id,
                                          gint64       output_tokens,
                                          gint64       cost_usd_micros);
 void             lc_db_token_usage_free (LcDbTokenUsage *row);
+
+#define LC_TYPE_DB_TOKEN_USAGE (lc_db_token_usage_get_type())
+GType lc_db_token_usage_get_type(void) G_GNUC_CONST;
+
+/**
+ * lc_db_token_usage_copy:
+ * @row: the row to copy
+ *
+ * Copies all fields, including independently owned strings.
+ *
+ * Returns: (transfer full): a deep copy of @row
+ */
+LcDbTokenUsage *lc_db_token_usage_copy(const LcDbTokenUsage *row);
+
 
 /**
  * LcDbInboxItem:
@@ -678,6 +817,20 @@ LcDbInboxItem * lc_db_inbox_item_new  (gint64       id,
                                        gint64       answered_at,
                                        const gchar *answer);
 void            lc_db_inbox_item_free (LcDbInboxItem *row);
+
+#define LC_TYPE_DB_INBOX_ITEM (lc_db_inbox_item_get_type())
+GType lc_db_inbox_item_get_type(void) G_GNUC_CONST;
+
+/**
+ * lc_db_inbox_item_copy:
+ * @row: the row to copy
+ *
+ * Copies all fields, including independently owned strings.
+ *
+ * Returns: (transfer full): a deep copy of @row
+ */
+LcDbInboxItem *lc_db_inbox_item_copy(const LcDbInboxItem *row);
+
 
 G_DEFINE_AUTOPTR_CLEANUP_FUNC(LcDbInboxItem, lc_db_inbox_item_free)
 

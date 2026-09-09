@@ -94,7 +94,7 @@ G_DEFINE_INTERFACE(LcChannel, lc_channel, G_TYPE_OBJECT)
 /* Convenience wrappers that delegate to the interface vtable                 */
 /* ========================================================================= */
 
-/**
+/*
  * lc_channel_get_id:
  * @self: an object implementing #LcChannel
  *
@@ -115,7 +115,7 @@ lc_channel_get_id(LcChannel *self)
     return iface->get_id(self);
 }
 
-/**
+/*
  * lc_channel_get_display_name:
  * @self: an object implementing #LcChannel
  *
@@ -136,7 +136,7 @@ lc_channel_get_display_name(LcChannel *self)
     return iface->get_display_name(self);
 }
 
-/**
+/*
  * lc_channel_is_connected:
  * @self: an object implementing #LcChannel
  *
@@ -158,7 +158,7 @@ lc_channel_is_connected(LcChannel *self)
     return iface->is_connected(self);
 }
 
-/**
+/*
  * lc_channel_connect_async:
  * @self: an object implementing #LcChannel
  * @cancellable: (nullable): a #GCancellable, or %NULL
@@ -184,7 +184,7 @@ lc_channel_connect_async(
     iface->connect_async(self, cancellable, cb, data);
 }
 
-/**
+/*
  * lc_channel_connect_finish:
  * @self: an object implementing #LcChannel
  * @res: the #GAsyncResult from the callback
@@ -210,7 +210,7 @@ lc_channel_connect_finish(
     return iface->connect_finish(self, res, err);
 }
 
-/**
+/*
  * lc_channel_disconnect_async:
  * @self: an object implementing #LcChannel
  * @cancellable: (nullable): a #GCancellable, or %NULL
@@ -236,7 +236,7 @@ lc_channel_disconnect_async(
     iface->disconnect_async(self, cancellable, cb, data);
 }
 
-/**
+/*
  * lc_channel_disconnect_finish:
  * @self: an object implementing #LcChannel
  * @res: the #GAsyncResult from the callback
@@ -262,7 +262,7 @@ lc_channel_disconnect_finish(
     return iface->disconnect_finish(self, res, err);
 }
 
-/**
+/*
  * lc_channel_send_message_async:
  * @self: an object implementing #LcChannel
  * @msg: the outbound message to send
@@ -291,7 +291,7 @@ lc_channel_send_message_async(
     iface->send_message_async(self, msg, cancellable, cb, data);
 }
 
-/**
+/*
  * lc_channel_send_message_finish:
  * @self: an object implementing #LcChannel
  * @res: the #GAsyncResult from the callback
@@ -317,7 +317,7 @@ lc_channel_send_message_finish(
     return iface->send_message_finish(self, res, err);
 }
 
-/**
+/*
  * lc_channel_set_typing:
  * @self: an object implementing #LcChannel
  * @room_id: (nullable): the room identifier to set typing state in
@@ -346,7 +346,7 @@ lc_channel_set_typing(
     iface->set_typing(self, room_id, typing);
 }
 
-/**
+/*
  * lc_channel_send_step:
  * @self: an object implementing #LcChannel
  * @room_id: (nullable): the room the running turn belongs to
@@ -382,7 +382,7 @@ lc_channel_send_step(
     iface->send_step(self, room_id, step);
 }
 
-/**
+/*
  * lc_channel_get_capabilities:
  * @self: an object implementing #LcChannel
  *

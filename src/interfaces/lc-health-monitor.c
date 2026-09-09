@@ -55,7 +55,7 @@ G_DEFINE_INTERFACE(LcHealthMonitor, lc_health_monitor, G_TYPE_OBJECT)
 /* Convenience wrappers                                               */
 /* ================================================================= */
 
-/**
+/*
  * lc_health_monitor_get_status:
  * @self: an object implementing #LcHealthMonitor
  *
@@ -76,7 +76,7 @@ lc_health_monitor_get_status(LcHealthMonitor *self)
     return iface->get_status(self);
 }
 
-/**
+/*
  * lc_health_monitor_get_status_message:
  * @self: an object implementing #LcHealthMonitor
  *
@@ -98,7 +98,7 @@ lc_health_monitor_get_status_message(LcHealthMonitor *self)
     return iface->get_status_message(self);
 }
 
-/**
+/*
  * lc_health_monitor_get_last_error:
  * @self: an object implementing #LcHealthMonitor
  *
@@ -120,7 +120,7 @@ lc_health_monitor_get_last_error(LcHealthMonitor *self)
     return iface->get_last_error(self);
 }
 
-/**
+/*
  * lc_health_monitor_get_uptime_seconds:
  * @self: an object implementing #LcHealthMonitor
  *

@@ -27,7 +27,7 @@ G_DEFINE_BOXED_TYPE(LcProviderConfig, lc_provider_config,
                     lc_provider_config_copy,
                     lc_provider_config_free)
 
-/**
+/*
  * lc_provider_config_new:
  */
 LcProviderConfig *
@@ -53,7 +53,7 @@ lc_provider_config_new(
     return pc;
 }
 
-/**
+/*
  * lc_provider_config_copy:
  */
 LcProviderConfig *
@@ -70,7 +70,7 @@ lc_provider_config_copy(const LcProviderConfig *pc)
     );
 }
 
-/**
+/*
  * lc_provider_config_free:
  */
 void

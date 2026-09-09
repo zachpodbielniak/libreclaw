@@ -25,7 +25,7 @@ struct _LcSessionKey
 G_DEFINE_BOXED_TYPE(LcSessionKey, lc_session_key,
                     lc_session_key_copy, lc_session_key_free)
 
-/**
+/*
  * lc_session_key_new:
  * @channel: the channel identifier for this session
  * @room: (nullable): the room identifier within the channel
@@ -60,7 +60,7 @@ lc_session_key_new(
     return key;
 }
 
-/**
+/*
  * lc_session_key_copy:
  * @key: an #LcSessionKey
  *
@@ -79,7 +79,7 @@ lc_session_key_copy(const LcSessionKey *key)
     );
 }
 
-/**
+/*
  * lc_session_key_free:
  * @key: (nullable): an #LcSessionKey
  *
@@ -99,7 +99,7 @@ lc_session_key_free(LcSessionKey *key)
     g_free(key);
 }
 
-/**
+/*
  * lc_session_key_get_channel:
  * @key: an #LcSessionKey
  *
@@ -114,7 +114,7 @@ lc_session_key_get_channel(const LcSessionKey *key)
     return key->channel;
 }
 
-/**
+/*
  * lc_session_key_get_room:
  * @key: an #LcSessionKey
  *
@@ -129,7 +129,7 @@ lc_session_key_get_room(const LcSessionKey *key)
     return key->room;
 }
 
-/**
+/*
  * lc_session_key_get_sender:
  * @key: an #LcSessionKey
  *
@@ -144,7 +144,7 @@ lc_session_key_get_sender(const LcSessionKey *key)
     return key->sender;
 }
 
-/**
+/*
  * lc_session_key_get_thread:
  * @key: an #LcSessionKey
  *
@@ -159,7 +159,7 @@ lc_session_key_get_thread(const LcSessionKey *key)
     return key->thread;
 }
 
-/**
+/*
  * lc_session_key_to_string:
  * @key: an #LcSessionKey
  *
@@ -189,7 +189,7 @@ lc_session_key_to_string(const LcSessionKey *key)
                            key->sender);
 }
 
-/**
+/*
  * lc_session_key_hash:
  * @key: an #LcSessionKey
  *
@@ -209,7 +209,7 @@ lc_session_key_hash(const LcSessionKey *key)
     return g_str_hash(str);
 }
 
-/**
+/*
  * lc_session_key_equal:
  * @a: an #LcSessionKey
  * @b: another #LcSessionKey

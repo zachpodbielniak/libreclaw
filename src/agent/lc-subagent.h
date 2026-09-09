@@ -273,6 +273,7 @@ lc_subagent_new_from_config(LcConfig *config);
 
 /**
  * lc_subagent_is_enabled:
+ * @self: the instance to query
  *
  * Returns: whether the opt-in gate is on for this handle.
  */

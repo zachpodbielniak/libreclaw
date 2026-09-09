@@ -17,8 +17,8 @@
 
 G_BEGIN_DECLS
 
-/* Forward declaration — full type lives in <podomation.h>. */
-typedef struct _PodEngine PodEngine;
+/* Use the owning namespace definition for introspection. */
+#include <podomation.h>
 
 #define LC_TYPE_APP (lc_app_get_type())
 
@@ -199,21 +199,57 @@ lc_app_error_to_user_message(const GError *error);
 /* Component accessors (for podomation and plugin integration)         */
 /* ------------------------------------------------------------------ */
 
+/**
+ * lc_app_get_config:
+ * @self: the instance to query
+ *
+ * Returns: (transfer none) (nullable): the borrowed value; valid while the instance is unchanged
+ */
 LcConfig *
 lc_app_get_config(LcApp *self);
 
+/**
+ * lc_app_get_channel_manager:
+ * @self: the instance to query
+ *
+ * Returns: (transfer none) (nullable): the borrowed value; valid while the instance is unchanged
+ */
 LcChannelManager *
 lc_app_get_channel_manager(LcApp *self);
 
+/**
+ * lc_app_get_session_manager:
+ * @self: the instance to query
+ *
+ * Returns: (transfer none) (nullable): the borrowed value; valid while the instance is unchanged
+ */
 LcSessionManager *
 lc_app_get_session_manager(LcApp *self);
 
+/**
+ * lc_app_get_cron_scheduler:
+ * @self: the instance to query
+ *
+ * Returns: (transfer none) (nullable): the borrowed value; valid while the instance is unchanged
+ */
 LcCronScheduler *
 lc_app_get_cron_scheduler(LcApp *self);
 
+/**
+ * lc_app_get_cost_budget:
+ * @self: the instance to query
+ *
+ * Returns: (transfer none) (nullable): the borrowed value; valid while the instance is unchanged
+ */
 LcCostBudget *
 lc_app_get_cost_budget(LcApp *self);
 
+/**
+ * lc_app_get_provider_health:
+ * @self: the instance to query
+ *
+ * Returns: (transfer none) (nullable): the borrowed value; valid while the instance is unchanged
+ */
 LcProviderHealth *
 lc_app_get_provider_health(LcApp *self);
 

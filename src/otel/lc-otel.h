@@ -18,11 +18,14 @@
 
 #pragma once
 
-#include <glib.h>
+#include <glib-object.h>
 
 G_BEGIN_DECLS
 
 typedef struct _LcOtelSpan LcOtelSpan;
+
+#define LC_TYPE_OTEL_SPAN (lc_otel_span_get_type())
+GType lc_otel_span_get_type(void) G_GNUC_CONST;
 
 /* ── Lifecycle ───────────────────────────────────────────────────────────── */
 
@@ -62,7 +65,7 @@ gboolean lc_otel_is_enabled(void);
  * when you no longer need the pointer.  lc_otel_span_end() must be called
  * exactly once to record the end timestamp; unref does NOT end the span.
  *
- * Returns: (transfer full): a new #LcOtelSpan, or %NULL if OTel is disabled.
+ * Returns: (transfer full) (nullable): a new #LcOtelSpan, or %NULL if OTel is disabled.
  */
 LcOtelSpan *lc_otel_span_begin(const gchar *name, LcOtelSpan *parent);
 
@@ -83,7 +86,7 @@ void lc_otel_span_end(LcOtelSpan *span);
  * async boundary so the owner can safely call lc_otel_span_unref()
  * while the async path still holds a reference.
  *
- * Returns: the same @span (convenience).
+ * Returns: (transfer full) (nullable): the same @span (convenience).
  */
 LcOtelSpan *lc_otel_span_ref(LcOtelSpan *span);
 

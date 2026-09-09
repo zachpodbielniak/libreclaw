@@ -14,7 +14,7 @@
 /* Number of hook points in the LcHookPoint enum */
 #define LC_HOOK_POINT_COUNT (11)
 
-/**
+/*
  * _LcHooks:
  *
  * Private structure holding per-hook-point command arrays.
@@ -88,7 +88,7 @@ hook_point_name(LcHookPoint point)
 /* Public API                                                          */
 /* ------------------------------------------------------------------ */
 
-/**
+/*
  * lc_hooks_new:
  *
  * Creates a new empty #LcHooks with no commands configured for any
@@ -190,7 +190,7 @@ channel_type_from_id(const gchar *channel_id)
 	return g_strndup(channel_id, (gsize)(colon - channel_id));
 }
 
-/**
+/*
  * lc_hooks_copy:
  * @hooks: an #LcHooks
  *
@@ -239,7 +239,7 @@ lc_hooks_copy(const LcHooks *hooks)
 	return copy;
 }
 
-/**
+/*
  * lc_hooks_free:
  * @hooks: (nullable): an #LcHooks, or %NULL
  *
@@ -261,7 +261,7 @@ lc_hooks_free(LcHooks *hooks)
 	g_slice_free(LcHooks, hooks);
 }
 
-/**
+/*
  * lc_hooks_get_commands:
  * @hooks: an #LcHooks
  * @point: the hook point to query
@@ -282,7 +282,7 @@ lc_hooks_get_commands(
 	return hooks->commands[point];
 }
 
-/**
+/*
  * lc_hooks_set_commands:
  * @hooks: an #LcHooks
  * @point: the hook point to configure
@@ -305,7 +305,7 @@ lc_hooks_set_commands(
 	hooks->commands[point] = g_strdupv(commands);
 }
 
-/**
+/*
  * lc_hooks_has_commands:
  * @hooks: an #LcHooks
  * @point: the hook point to check
@@ -423,7 +423,7 @@ lc_hooks_has_commands_for_channel(
 	return lc_hooks_resolve_commands(hooks, channel_id, point) != NULL;
 }
 
-/**
+/*
  * lc_hooks_run:
  * @hooks: an #LcHooks
  * @point: the hook point to execute

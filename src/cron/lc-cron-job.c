@@ -34,7 +34,7 @@ G_DEFINE_BOXED_TYPE(LcCronJob, lc_cron_job,
                     lc_cron_job_copy,
                     lc_cron_job_free)
 
-/**
+/*
  * lc_cron_job_new:
  * @name: a unique human-readable name for the job
  * @interval_seconds: how often the job fires in seconds; 0 when @schedule
@@ -93,7 +93,7 @@ lc_cron_job_new(
     return job;
 }
 
-/**
+/*
  * lc_cron_job_copy:
  * @job: an #LcCronJob
  *
@@ -125,7 +125,7 @@ lc_cron_job_copy(const LcCronJob *job)
     }
 }
 
-/**
+/*
  * lc_cron_job_free:
  * @job: (nullable): an #LcCronJob, or %NULL
  *
@@ -147,7 +147,7 @@ lc_cron_job_free(LcCronJob *job)
     g_slice_free(LcCronJob, job);
 }
 
-/**
+/*
  * lc_cron_job_get_name:
  * @job: an #LcCronJob
  *
@@ -162,7 +162,7 @@ lc_cron_job_get_name(const LcCronJob *job)
     return job->name;
 }
 
-/**
+/*
  * lc_cron_job_get_interval_seconds:
  * @job: an #LcCronJob
  *
@@ -178,7 +178,7 @@ lc_cron_job_get_interval_seconds(const LcCronJob *job)
     return job->interval_seconds;
 }
 
-/**
+/*
  * lc_cron_job_get_schedule:
  * @job: an #LcCronJob
  *
@@ -194,7 +194,7 @@ lc_cron_job_get_schedule(const LcCronJob *job)
     return job->schedule;
 }
 
-/**
+/*
  * lc_cron_job_get_payload_kind:
  * @job: an #LcCronJob
  *
@@ -209,7 +209,7 @@ lc_cron_job_get_payload_kind(const LcCronJob *job)
     return job->payload_kind;
 }
 
-/**
+/*
  * lc_cron_job_get_payload:
  * @job: an #LcCronJob
  *
@@ -225,7 +225,7 @@ lc_cron_job_get_payload(const LcCronJob *job)
     return job->payload;
 }
 
-/**
+/*
  * lc_cron_job_get_enabled:
  * @job: an #LcCronJob
  *
@@ -240,7 +240,7 @@ lc_cron_job_get_enabled(const LcCronJob *job)
     return job->enabled;
 }
 
-/**
+/*
  * lc_cron_job_get_output_channel:
  * @job: an #LcCronJob
  *
@@ -256,7 +256,7 @@ lc_cron_job_get_output_channel(const LcCronJob *job)
     return job->output_channel;
 }
 
-/**
+/*
  * lc_cron_job_get_output_room:
  * @job: an #LcCronJob
  *
@@ -272,7 +272,7 @@ lc_cron_job_get_output_room(const LcCronJob *job)
     return job->output_room;
 }
 
-/**
+/*
  * lc_cron_job_get_output_thread:
  * @job: an #LcCronJob
  *
@@ -288,7 +288,7 @@ lc_cron_job_get_output_thread(const LcCronJob *job)
     return job->output_thread;
 }
 
-/**
+/*
  * lc_cron_job_get_suppress_heartbeat_ok:
  * @job: an #LcCronJob
  *
@@ -305,7 +305,7 @@ lc_cron_job_get_suppress_heartbeat_ok(const LcCronJob *job)
     return job->suppress_heartbeat_ok;
 }
 
-/**
+/*
  * lc_cron_job_get_model:
  * @job: an #LcCronJob
  *

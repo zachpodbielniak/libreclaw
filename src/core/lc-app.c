@@ -1665,7 +1665,7 @@ lc_app_init(LcApp *self)
 /* Public API                                                          */
 /* ------------------------------------------------------------------ */
 
-/**
+/*
  * lc_app_new:
  * @config_path: filesystem path to the YAML configuration file
  *
@@ -1687,7 +1687,7 @@ lc_app_new(const gchar *config_path)
     return self;
 }
 
-/**
+/*
  * lc_app_new_embedded:
  * @config_path: filesystem path to the YAML configuration file
  * @main_context: (transfer none) (nullable): the #GMainContext to
@@ -1733,7 +1733,7 @@ lc_app_new_embedded(const gchar   *config_path,
     return self;
 }
 
-/**
+/*
  * lc_app_start_embedded:
  * @self: an #LcApp created via lc_app_new_embedded()
  * @error: (out) (optional): return location for a #GError
@@ -1796,7 +1796,7 @@ lc_app_start_embedded(LcApp *self, GError **error)
     return TRUE;
 }
 
-/**
+/*
  * lc_app_stop_embedded:
  * @self: an #LcApp created via lc_app_new_embedded()
  *
@@ -2470,7 +2470,7 @@ on_config_file_changed(
     apply_config_reload(self);
 }
 
-/**
+/*
  * lc_app_run:
  * @self: an #LcApp
  *
@@ -4047,7 +4047,7 @@ lc_app_run(LcApp *self)
     return 0;
 }
 
-/**
+/*
  * lc_app_quit:
  * @self: an #LcApp
  *
@@ -4472,7 +4472,7 @@ on_channels_connected(
 /* $OVERRIDE directive parser                                          */
 /* ------------------------------------------------------------------ */
 
-/**
+/*
  * lc_app_parse_message_override:
  * @body: message body to scan for a $OVERRIDE directive; the reply
  *   context prefix should be stripped before calling (see

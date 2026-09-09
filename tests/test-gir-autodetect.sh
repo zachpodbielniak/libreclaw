@@ -241,6 +241,31 @@ assert_not_contains \
 	"GIR auto-disabled"
 
 # -------------------------------------------------------------------
+# Isolate libreclaw's scanner: a bundled namespace having --warn-error
+# must not satisfy the policy for the Lc namespace itself.
+lc_scanner_options () {
+	local line
+	local scanning=0
+	while IFS= read -r line
+	do
+		if [[ "${line}" == *--namespace=Lc* ]]
+		then
+			scanning=1
+			line="${line#*--namespace=Lc}"
+		fi
+		if [[ ${scanning} -eq 1 ]]
+		then
+			printf '%s\n' "${line}"
+			[[ "${line}" != *--output=* ]] || scanning=0
+		fi
+	done <<< "$1"
+}
+assert_contains "GIR scanner names the Lc namespace" "${out}" "--namespace=Lc"
+assert_contains "GIR warnings fail the build" "$(lc_scanner_options "${out}")" "--warn-error"
+assert_not_contains "dependency flags cannot satisfy Lc warning policy" \
+	"$(lc_scanner_options 'dependency --warn-error --namespace=Lc --warn-all --output=Lc.gir')" \
+	"--warn-error"
+
 # Scenario 3: explicit GIR=0 (override — tool present)
 # Expected: "GIR disabled (GIR=0)" message, NOT the auto-disabled one.
 # The explicit override must be distinguishable from auto-disable.

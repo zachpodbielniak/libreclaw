@@ -47,12 +47,38 @@ void lc_audio_manager_register_tts(LcAudioManager *self,
 
 /* ---- Provider lookup ---- */
 
+/**
+ * lc_audio_manager_get_stt:
+ * @self: the instance to query
+ * @name: the provider name
+ *
+ * Returns: (transfer none) (nullable): the borrowed value; valid while the instance is unchanged
+ */
 LcSttProvider * lc_audio_manager_get_stt(LcAudioManager *self,
                                          const gchar    *name);
+/**
+ * lc_audio_manager_get_tts:
+ * @self: the instance to query
+ * @name: the provider name
+ *
+ * Returns: (transfer none) (nullable): the borrowed value; valid while the instance is unchanged
+ */
 LcTtsProvider * lc_audio_manager_get_tts(LcAudioManager *self,
                                          const gchar    *name);
 
+/**
+ * lc_audio_manager_get_default_stt:
+ * @self: the instance to query
+ *
+ * Returns: (transfer none) (nullable): the borrowed value; valid while the instance is unchanged
+ */
 LcSttProvider * lc_audio_manager_get_default_stt(LcAudioManager *self);
+/**
+ * lc_audio_manager_get_default_tts:
+ * @self: the instance to query
+ *
+ * Returns: (transfer none) (nullable): the borrowed value; valid while the instance is unchanged
+ */
 LcTtsProvider * lc_audio_manager_get_default_tts(LcAudioManager *self);
 
 /* ---- Audio filter chain ---- */

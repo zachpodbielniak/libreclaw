@@ -557,7 +557,7 @@ on_context_compacted(
     self->compaction_curr = current_tokens;
 }
 
-/**
+/*
  * lc_session_new:
  * @session_key: the unique key identifying this session
  * @model: the AI model identifier to use (e.g. "claude-opus-4-6")
@@ -616,7 +616,7 @@ lc_session_new(
     return self;
 }
 
-/**
+/*
  * lc_session_get_model:
  * @self: an #LcSession
  *
@@ -631,7 +631,7 @@ lc_session_get_model(LcSession *self)
     return self->model;
 }
 
-/**
+/*
  * lc_session_set_model:
  * @self: an #LcSession
  * @model: the new AI model identifier
@@ -662,7 +662,7 @@ lc_session_set_model(
     }
 }
 
-/**
+/*
  * lc_session_get_effort_level:
  * @self: an #LcSession
  *
@@ -677,7 +677,7 @@ lc_session_get_effort_level(LcSession *self)
     return self->effort_level;
 }
 
-/**
+/*
  * lc_session_set_effort_level:
  * @self: an #LcSession
  * @effort_level: (nullable): effort level (low/medium/high/max),
@@ -700,7 +700,7 @@ lc_session_set_effort_level(
         ai_cli_client_set_effort_level(self->ai_client, effort_level);
 }
 
-/**
+/*
  * lc_session_set_model_chain:
  * @self: an #LcSession
  * @models: (nullable): a %NULL-terminated model array, or %NULL
@@ -718,7 +718,7 @@ lc_session_set_model_chain(
     self->model_chain = (models != NULL) ? g_strdupv(models) : NULL;
 }
 
-/**
+/*
  * lc_session_swap_cli_client:
  * @self: an #LcSession
  * @model: the model identifier to use
@@ -1490,7 +1490,7 @@ run_session_start_hooks(
     }
 }
 
-/**
+/*
  * lc_session_classify_ai_response:
  * @response_p: (nullable): the #AiResponse to classify, may be %NULL
  * @response_text: (nullable): the text extracted from @response via
@@ -2554,7 +2554,7 @@ drain_next_message(LcSession *self)
     g_object_unref(task);
 }
 
-/**
+/*
  * lc_session_process_message_async:
  * @self: an #LcSession
  * @msg: the inbound message to process
@@ -2658,7 +2658,7 @@ lc_session_process_message_async(
     drain_next_message(self);
 }
 
-/**
+/*
  * lc_session_process_message_finish:
  * @self: an #LcSession
  * @result: the #GAsyncResult from the callback
@@ -2688,7 +2688,7 @@ lc_session_process_message_finish(
 /* Accessors                                                                 */
 /* ========================================================================= */
 
-/**
+/*
  * lc_session_get_session_key:
  * @self: an #LcSession
  *
@@ -2703,7 +2703,7 @@ lc_session_get_session_key(LcSession *self)
     return self->session_key;
 }
 
-/**
+/*
  * lc_session_get_state:
  * @self: an #LcSession
  *
@@ -2718,7 +2718,7 @@ lc_session_get_state(LcSession *self)
     return self->state;
 }
 
-/**
+/*
  * lc_session_get_last_activity:
  * @self: an #LcSession
  *
@@ -2734,7 +2734,7 @@ lc_session_get_last_activity(LcSession *self)
     return self->last_activity;
 }
 
-/**
+/*
  * lc_session_is_expired:
  * @self: an #LcSession
  * @timeout_minutes: the inactivity timeout in minutes, or -1 for never
@@ -2766,7 +2766,7 @@ lc_session_is_expired(LcSession *self,
     return elapsed_seconds > ((gint64)timeout_minutes * 60);
 }
 
-/**
+/*
  * lc_session_get_queue_length:
  * @self: an #LcSession
  *
@@ -2783,7 +2783,7 @@ lc_session_get_queue_length(LcSession *self)
     return g_queue_get_length(self->message_queue);
 }
 
-/**
+/*
  * lc_session_get_ai_session_id:
  * @self: an #LcSession
  *
@@ -2802,7 +2802,7 @@ lc_session_get_ai_session_id(LcSession *self)
     return ai_cli_client_get_session_id(self->ai_client);
 }
 
-/**
+/*
  * lc_session_set_ai_session_id:
  * @self: an #LcSession
  * @session_id: the session UUID to restore
@@ -2823,7 +2823,7 @@ lc_session_set_ai_session_id(
     ai_cli_client_set_session_id(self->ai_client, session_id);
 }
 
-/**
+/*
  * lc_session_get_ai_client:
  * @self: an #LcSession
  *
@@ -2839,7 +2839,7 @@ lc_session_get_ai_client(LcSession *self)
     return self->ai_client;
 }
 
-/**
+/*
  * lc_session_set_hooks:
  * @self: an #LcSession
  * @hooks: (nullable): an #LcHooks to deep-copy, or %NULL to clear

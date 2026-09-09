@@ -61,7 +61,7 @@ lc_agent_context_init(LcAgentContext *self)
 /* Public API                                                          */
 /* ------------------------------------------------------------------ */
 
-/**
+/*
  * lc_agent_context_new:
  * @name: the agent's display name
  * @workspace: filesystem path to the agent's workspace directory
@@ -88,7 +88,7 @@ lc_agent_context_new(
     return self;
 }
 
-/**
+/*
  * lc_agent_context_load_identity:
  * @self: an #LcAgentContext
  * @files: (array zero-terminated=1): %NULL-terminated array of file
@@ -160,7 +160,7 @@ lc_agent_context_load_identity(
     return TRUE;
 }
 
-/**
+/*
  * lc_agent_context_get_system_prompt:
  * @self: an #LcAgentContext
  *
@@ -176,7 +176,7 @@ lc_agent_context_get_system_prompt(LcAgentContext *self)
     return self->system_prompt;
 }
 
-/**
+/*
  * lc_agent_context_get_name:
  * @self: an #LcAgentContext
  *
@@ -191,7 +191,7 @@ lc_agent_context_get_name(LcAgentContext *self)
     return self->name;
 }
 
-/**
+/*
  * lc_agent_context_get_workspace:
  * @self: an #LcAgentContext
  *

@@ -44,7 +44,7 @@ G_DEFINE_INTERFACE(LcMessageFilter, lc_message_filter, G_TYPE_OBJECT)
 /* Convenience wrappers                                               */
 /* ================================================================= */
 
-/**
+/*
  * lc_message_filter_filter_inbound:
  * @self: an object implementing #LcMessageFilter
  * @msg: the inbound message to filter
@@ -71,7 +71,7 @@ lc_message_filter_filter_inbound(
     return iface->filter_inbound(self, msg);
 }
 
-/**
+/*
  * lc_message_filter_filter_outbound:
  * @self: an object implementing #LcMessageFilter
  * @msg: the outbound message to filter
@@ -98,7 +98,7 @@ lc_message_filter_filter_outbound(
     return iface->filter_outbound(self, msg);
 }
 
-/**
+/*
  * lc_message_filter_get_priority:
  * @self: an object implementing #LcMessageFilter
  *

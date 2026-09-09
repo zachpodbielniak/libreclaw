@@ -3636,7 +3636,7 @@ lc_matrix_channel_init(LcMatrixChannel *self)
 /* Public API                                                                */
 /* ========================================================================= */
 
-/**
+/*
  * lc_matrix_channel_new:
  * @homeserver: the Matrix homeserver URL
  * @user_id: the fully qualified Matrix user ID
@@ -3670,7 +3670,7 @@ lc_matrix_channel_new(
     return self;
 }
 
-/**
+/*
  * lc_matrix_channel_set_rooms:
  * @self: an #LcMatrixChannel
  * @rooms: (array zero-terminated=1): a %NULL-terminated array of room IDs
@@ -3690,7 +3690,7 @@ lc_matrix_channel_set_rooms(
     self->rooms = g_strdupv((gchar **)rooms);
 }
 
-/**
+/*
  * lc_matrix_channel_set_allowed_without_mention:
  * @self: an #LcMatrixChannel
  * @rooms: (array zero-terminated=1): a %NULL-terminated array of room IDs
@@ -3721,7 +3721,7 @@ lc_matrix_channel_set_require_mention(
     self->require_mention = require_mention;
 }
 
-/**
+/*
  * lc_matrix_channel_set_access_token_file:
  * @self: an #LcMatrixChannel
  * @path: filesystem path to a JSON file containing the access token
@@ -3740,7 +3740,7 @@ lc_matrix_channel_set_access_token_file(
     self->access_token_file = g_strdup(path);
 }
 
-/**
+/*
  * lc_matrix_channel_set_sync_token_file:
  * @self: an #LcMatrixChannel
  * @path: filesystem path where the sync pagination token is persisted
@@ -3762,7 +3762,7 @@ lc_matrix_channel_set_sync_token_file(
     self->sync_token_file = g_strdup(path);
 }
 
-/**
+/*
  * lc_matrix_channel_set_attachments_config:
  * @self: an #LcMatrixChannel
  * @config: (nullable): the attachments configuration, or %NULL to disable
@@ -3788,7 +3788,7 @@ lc_matrix_channel_set_attachments_config(
         self->attachments_config = lc_attachments_config_copy(config);
 }
 
-/**
+/*
  * lc_matrix_channel_set_reply_context_limit:
  * @self: an #LcMatrixChannel
  * @limit: maximum number of characters to include from the original
@@ -3809,7 +3809,7 @@ lc_matrix_channel_set_reply_context_limit(
     self->reply_context_limit = limit;
 }
 
-/**
+/*
  * lc_matrix_channel_set_http_timeout:
  * @self: an #LcMatrixChannel
  * @timeout_seconds: io-inactivity timeout in seconds (0 disables)
@@ -3833,7 +3833,7 @@ lc_matrix_channel_set_http_timeout(
     self->http_timeout_s = timeout_seconds;
 }
 
-/**
+/*
  * lc_matrix_channel_set_upload_deadline:
  * @self: an #LcMatrixChannel
  * @deadline_seconds: wall-clock bound on one upload, 0 to disable
@@ -3851,7 +3851,7 @@ lc_matrix_channel_set_upload_deadline(
     self->upload_deadline_s = deadline_seconds;
 }
 
-/**
+/*
  * lc_matrix_channel_get_homeserver:
  * @self: an #LcMatrixChannel
  *
@@ -3866,7 +3866,7 @@ lc_matrix_channel_get_homeserver(LcMatrixChannel *self)
     return self->homeserver;
 }
 
-/**
+/*
  * lc_matrix_channel_get_user_id:
  * @self: an #LcMatrixChannel
  *
@@ -3881,7 +3881,7 @@ lc_matrix_channel_get_user_id(LcMatrixChannel *self)
     return self->user_id;
 }
 
-/**
+/*
  * lc_matrix_channel_resolve_mentions:
  * @self: an #LcMatrixChannel
  * @body: the message body to scan for @name mentions

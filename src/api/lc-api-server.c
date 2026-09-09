@@ -634,7 +634,7 @@ broadcast_sse_event(LcApiServer *self,
     }
 }
 
-/**
+/*
  * lc_api_server_broadcast_event:
  *
  * Public wrapper around broadcast_sse_event so other modules

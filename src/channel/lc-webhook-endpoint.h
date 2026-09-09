@@ -49,9 +49,21 @@ lc_webhook_target_free(LcWebhookTarget *target);
 const gchar *
 lc_webhook_target_get_channel(const LcWebhookTarget *target);
 
+/**
+ * lc_webhook_target_get_rooms:
+ * @target: the instance to query
+ *
+ * Returns: (transfer none) (element-type utf8): the borrowed value; valid while the instance is unchanged
+ */
 GPtrArray *
 lc_webhook_target_get_rooms(const LcWebhookTarget *target);
 
+/**
+ * lc_webhook_target_get_users:
+ * @target: the instance to query
+ *
+ * Returns: (transfer none) (element-type utf8): the borrowed value; valid while the instance is unchanged
+ */
 GPtrArray *
 lc_webhook_target_get_users(const LcWebhookTarget *target);
 
@@ -103,6 +115,7 @@ lc_webhook_endpoint_get_path(const LcWebhookEndpoint *ep);
 
 /**
  * lc_webhook_endpoint_get_targets:
+ * @ep: the instance to query
  *
  * Returns: (transfer none) (element-type LcWebhookTarget): routing targets
  */

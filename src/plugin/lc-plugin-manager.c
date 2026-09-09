@@ -479,7 +479,7 @@ get_exe_relative_plugin_dir(void)
 /* Public API                                                          */
 /* ------------------------------------------------------------------ */
 
-/**
+/*
  * lc_plugin_manager_new:
  *
  * Creates a new plugin manager.
@@ -492,7 +492,7 @@ lc_plugin_manager_new(void)
     return (LcPluginManager *)g_object_new(LC_TYPE_PLUGIN_MANAGER, NULL);
 }
 
-/**
+/*
  * lc_plugin_manager_add_search_dir:
  * @self: an #LcPluginManager
  * @dir: a directory path
@@ -510,7 +510,7 @@ lc_plugin_manager_add_search_dir(
     g_ptr_array_add(self->search_dirs, g_strdup(dir));
 }
 
-/**
+/*
  * lc_plugin_manager_scan:
  * @self: an #LcPluginManager
  * @config: (nullable): application configuration
@@ -618,7 +618,7 @@ lc_plugin_manager_scan(
     return TRUE;
 }
 
-/**
+/*
  * lc_plugin_manager_get_plugins:
  * @self: an #LcPluginManager
  *
@@ -633,7 +633,7 @@ lc_plugin_manager_get_plugins(LcPluginManager *self)
     return self->all_plugins;
 }
 
-/**
+/*
  * lc_plugin_manager_get_filter_plugins:
  * @self: an #LcPluginManager
  *
@@ -648,7 +648,7 @@ lc_plugin_manager_get_filter_plugins(LcPluginManager *self)
     return self->filter_plugins;
 }
 
-/**
+/*
  * lc_plugin_manager_get_command_plugins:
  * @self: an #LcPluginManager
  *
@@ -663,7 +663,7 @@ lc_plugin_manager_get_command_plugins(LcPluginManager *self)
     return self->command_plugins;
 }
 
-/**
+/*
  * lc_plugin_manager_get_channel_plugins:
  * @self: an #LcPluginManager
  *
@@ -693,7 +693,7 @@ lc_plugin_manager_get_audio_filter_plugins(LcPluginManager *self)
     return self->audio_filter_plugins;
 }
 
-/**
+/*
  * lc_plugin_manager_get_audit_hook_plugins:
  * @self: an #LcPluginManager
  *
@@ -708,7 +708,7 @@ lc_plugin_manager_get_audit_hook_plugins(LcPluginManager *self)
     return self->audit_hook_plugins;
 }
 
-/**
+/*
  * lc_plugin_manager_deactivate_all:
  * @self: an #LcPluginManager
  *

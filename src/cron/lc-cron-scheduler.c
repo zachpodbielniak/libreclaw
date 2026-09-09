@@ -504,7 +504,7 @@ cron_field_matches(const gchar *field, int value, int vmin, int vmax)
     }
 }
 
-/**
+/*
  * lc_cron_expression_check:
  * @schedule: a 5-field cron expression
  * @error: (out) (optional): return location for a #GError
@@ -627,7 +627,7 @@ cron_expression_matches(const gchar *schedule, const struct tm *tm)
     return match;
 }
 
-/**
+/*
  * lc_cron_expression_matches:
  *
  * Public wrapper around cron_expression_matches() for use outside the
@@ -803,7 +803,7 @@ lc_cron_scheduler_init(LcCronScheduler *self)
 /* Public API                                                          */
 /* ------------------------------------------------------------------ */
 
-/**
+/*
  * lc_cron_scheduler_new:
  *
  * Creates a new cron scheduler in the stopped state.
@@ -816,7 +816,7 @@ lc_cron_scheduler_new(void)
     return (LcCronScheduler *)g_object_new(LC_TYPE_CRON_SCHEDULER, NULL);
 }
 
-/**
+/*
  * lc_cron_scheduler_add_job:
  * @self: an #LcCronScheduler
  * @job: (transfer none): the #LcCronJob to add
@@ -879,7 +879,7 @@ lc_cron_scheduler_add_job(
     }
 }
 
-/**
+/*
  * lc_cron_scheduler_remove_job:
  * @self: an #LcCronScheduler
  * @name: the name of the job to remove
@@ -910,7 +910,7 @@ lc_cron_scheduler_remove_job(
     }
 }
 
-/**
+/*
  * lc_cron_scheduler_start:
  * @self: an #LcCronScheduler
  *
@@ -942,7 +942,7 @@ lc_cron_scheduler_start(LcCronScheduler *self)
     g_info("Cron scheduler started (%u job(s) registered)", self->jobs->len);
 }
 
-/**
+/*
  * lc_cron_scheduler_stop:
  * @self: an #LcCronScheduler
  *
@@ -980,7 +980,7 @@ lc_cron_scheduler_stop(LcCronScheduler *self)
     g_info("Cron scheduler stopped");
 }
 
-/**
+/*
  * lc_cron_scheduler_list_jobs:
  * @self: an #LcCronScheduler
  *
@@ -1007,7 +1007,7 @@ lc_cron_scheduler_list_jobs(LcCronScheduler *self)
     return g_list_reverse(list);
 }
 
-/**
+/*
  * lc_cron_scheduler_job_started:
  * @self: an #LcCronScheduler
  * @job_name: the name of the job that started executing
@@ -1034,7 +1034,7 @@ lc_cron_scheduler_job_started(LcCronScheduler *self,
     g_debug("Cron: '%s' started (running=%u)", job_name, count + 1);
 }
 
-/**
+/*
  * lc_cron_scheduler_job_finished:
  * @self: an #LcCronScheduler
  * @job_name: the name of the job that finished executing
@@ -1066,7 +1066,7 @@ lc_cron_scheduler_job_finished(LcCronScheduler *self,
     }
 }
 
-/**
+/*
  * lc_cron_scheduler_get_running_count:
  * @self: an #LcCronScheduler
  * @job_name: the name of the job

@@ -29,7 +29,7 @@ struct _LcAttachment
 G_DEFINE_BOXED_TYPE(LcAttachment, lc_attachment,
                     lc_attachment_copy, lc_attachment_free)
 
-/**
+/*
  * lc_attachment_new:
  * @kind: the type of attachment
  * @filename: (nullable): the original filename
@@ -65,7 +65,7 @@ lc_attachment_new(
     return att;
 }
 
-/**
+/*
  * lc_attachment_copy:
  * @attachment: an #LcAttachment
  *
@@ -88,7 +88,7 @@ lc_attachment_copy(const LcAttachment *attachment)
     );
 }
 
-/**
+/*
  * lc_attachment_free:
  * @attachment: (nullable): an #LcAttachment, or %NULL
  *

@@ -149,7 +149,7 @@ lc_bridge_server_new (LcChannelManager     *channel_manager,
     return self;
 }
 
-/**
+/*
  * lc_bridge_server_set_api_keys:
  * @self: an #LcBridgeServer
  * @keys: (transfer none) (element-type LcApiKey): keys to accept
@@ -179,7 +179,7 @@ lc_bridge_server_set_api_keys (LcBridgeServer *self, GPtrArray *keys)
     }
 }
 
-/**
+/*
  * lc_bridge_server_start:
  * @self: an #LcBridgeServer
  * @bind_address: address to bind, e.g. "127.0.0.1" or "0.0.0.0"
@@ -245,7 +245,7 @@ lc_bridge_server_stop (LcBridgeServer *self)
         soup_server_disconnect (self->server);
 }
 
-/**
+/*
  * lc_bridge_server_get_port:
  * @self: an #LcBridgeServer
  *

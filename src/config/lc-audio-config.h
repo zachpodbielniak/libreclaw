@@ -88,7 +88,19 @@ const gchar *lc_audio_config_get_stt_provider_name(const LcAudioConfig *ac);
 gint         lc_audio_config_get_tts_enabled(const LcAudioConfig *ac);
 const gchar *lc_audio_config_get_tts_provider_name(const LcAudioConfig *ac);
 const gchar *lc_audio_config_get_tts_voice(const LcAudioConfig *ac);
+/**
+ * lc_audio_config_get_stt_options:
+ * @ac: the instance to query
+ *
+ * Returns: (transfer none) (element-type utf8 utf8): the borrowed value; valid while the instance is unchanged
+ */
 GHashTable  *lc_audio_config_get_stt_options(const LcAudioConfig *ac);
+/**
+ * lc_audio_config_get_tts_options:
+ * @ac: the instance to query
+ *
+ * Returns: (transfer none) (element-type utf8 utf8): the borrowed value; valid while the instance is unchanged
+ */
 GHashTable  *lc_audio_config_get_tts_options(const LcAudioConfig *ac);
 
 G_DEFINE_AUTOPTR_CLEANUP_FUNC(LcAudioConfig, lc_audio_config_free)
