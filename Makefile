@@ -759,8 +759,21 @@ install: all install-gir install-visualizer
 # include path would shadow the consumer's own.
 .PHONY: install-bundled-headers
 install-bundled-headers:
+	@# The source directory comes from each dep's own *_DIR variable
+	@# rather than a literal deps/<name>: an embedder that points those
+	@# at one shared checkout does not clone the bundled copies at all,
+	@# and this then failed on a directory that is empty on purpose --
+	@# while telling the reader to run `git submodule update', which
+	@# would have been exactly the wrong advice.
 	@for dep in $(BUNDLED_DEPS); do \
-		src=deps/$$dep/src; \
+		case "$$dep" in \
+		ai-glib)    src=$(AI_GLIB_DIR)/src ;; \
+		podomation) src=$(PODOMATION_DIR)/src ;; \
+		mcp-glib)   src=$(MCP_GLIB_DIR)/src ;; \
+		yaml-glib)  src=$(YAML_GLIB_DIR)/src ;; \
+		htmx-glib)  src=$(HTMX_GLIB_DIR)/src ;; \
+		*)          src=deps/$$dep/src ;; \
+		esac; \
 		if [ ! -d "$$src" ]; then \
 			echo "install: $$src is missing, so the bundled" \
 			     "$$dep headers cannot be installed." >&2; \
