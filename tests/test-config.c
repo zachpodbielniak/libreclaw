@@ -3324,18 +3324,17 @@ static void
 test_config_timeout_knobs_absent(void)
 {
     /*
-     * Absent keys return -1 so the callers keep the built-in
-     * defaults (30 s / 30 min / 1200 s / 60 s) instead of clobbering
-     * them with 0 — which would silently disable every bound.
+     * Overall execution limits are opt-in. Short operation deadlines
+     * still inherit their defaults when absent.
      */
     g_autoptr(LcConfig) cfg =
         load_yaml_string(TEST_CONFIG_TIMEOUT_KNOBS_ABSENT);
 
     g_assert_nonnull(cfg);
     g_assert_cmpint(lc_config_get_ai_tmux_command_timeout_ms(cfg), ==, -1);
-    g_assert_cmpint(lc_config_get_ai_process_timeout_ms(cfg), ==, -1);
+    g_assert_cmpint(lc_config_get_ai_process_timeout_ms(cfg), ==, 0);
     g_assert_cmpint(lc_config_get_session_watchdog_timeout_seconds(cfg),
-                    ==, -1);
+                    ==, 0);
     g_assert_cmpint(lc_config_get_matrix_http_timeout_seconds(cfg), ==, -1);
     g_assert_cmpint(lc_config_get_matrix_upload_deadline_seconds(cfg),
                     ==, -1);

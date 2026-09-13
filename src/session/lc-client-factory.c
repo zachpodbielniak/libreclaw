@@ -118,6 +118,10 @@ lc_client_factory_new(
         client = AI_CLI_CLIENT(cc);
     }
 
+    /* Long-running agents must not inherit ai-glib's 30-minute cap.
+     * Config tuning can opt back into a deadline for either run path. */
+    ai_cli_client_set_process_timeout_ms(client, 0);
+
     if (model != NULL)
         ai_cli_client_set_model(client, model);
 
@@ -276,11 +280,10 @@ lc_client_factory_apply_config(AiCliClient *client,
     }
 
     /*
-     * ai.process_timeout_ms: wall-clock cap on one synchronous CLI
-     * subprocess run (0 disables).  Applies to every CLI client type;
-     * the tmux client simply never consults it (its own chat path is
-     * bounded by the knobs above).  Absent key keeps the ai-glib
-     * default (30 min).
+     * This covers synchronous and streaming subprocesses. Always apply
+     * the resolved default too: removing an explicit limit must clear
+     * it on a reused client. The tmux client has its own inactivity and
+     * command bounds and does not consult this subprocess deadline.
      */
     {
         gint process_timeout_ms;

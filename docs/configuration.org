@@ -366,7 +366,7 @@ Requires =agy= on =$PATH=; set =AGY_PATH= to override the executable location. =
 Three things about =agy= that are easy to get wrong, and that the client handles for you:
 
 - =--print= consumes the *next argv word* as the prompt, so it is never passed. The prompt is piped as one =--input-format stream-json= user event instead, which also keeps a long conversation out of =argv= --- away from =MAX_ARG_STRLEN= and out of =ps=.
-- =--print-timeout= defaults to *5 minutes*, shorter than LibreClaw's 30-minute process bound. The client always emits it, derived from =ai.process_timeout_ms=, so a long turn is not killed inside =agy= while LibreClaw is still waiting.
+- =--print-timeout= defaults to *5 minutes*, independently of LibreClaw. The client always emits it, derived from =ai.process_timeout_ms=. With the default disabled subprocess deadline, ai-glib passes =168h= to override that CLI default.
 - =status != SUCCESS= is an error *even when the process exits 0*, so stdout is parsed first and the exit status only decides when there was nothing parseable.
 
 =--effort= accepts only =low=, =medium= and =high=. =xhigh= and =max= fold onto =high= rather than being passed through and rejected.
@@ -425,17 +425,30 @@ ai:
 #+end_src
 
 *** Anti-Wedge Timeouts (Since 0.23.3)
-Bounds on the AI subprocess machinery, added after a single wedged =tmux= spawn froze a production session for 7 hours (the worker blocked forever; every later message queued silently until a restart). Each knob accepts =0= to disable its bound --- not recommended. See also =session.watchdog_timeout_seconds= (the outer backstop) and =channels.matrix.http_timeout_seconds=.
+Overall execution limits are opt-in: =ai.process_timeout_ms= and
+=session.watchdog_timeout_seconds= default to =0= (disabled), so agents
+can finish work lasting several hours. A positive value enables a limit.
+The subprocess limit covers both synchronous and streaming runs, including
+background prompt jobs. Removing an explicit process limit restores =0=
+when the client configuration is next applied.
+
+Session inactivity expiration (~session.timeout_minutes~) applies only
+while no turn is running. It cannot remove a session or revoke its MCP
+credentials in the middle of long-running work.
+
+Short operation bounds such as tmux plumbing commands and Matrix HTTP
+requests keep their own defaults. The tmux provider also retains its
+startup and inactivity bounds; it does not use the subprocess deadline.
 
 | Key                       | Type    | Required | Default          | Description                                                                                                                                                                                                                                                                                             |
 |---------------------------+---------+----------+------------------+---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| =process_timeout_ms=      | integer | no       | =1800000= (30 m) | Wall-clock deadline for one synchronous CLI subprocess run (=claude-code= =--print= / =opencode=). On expiry the child is killed and the turn fails with a timeout error instead of hanging forever on e.g. a dead network connection. Not used by =claude-code-tmux= (it has its own turn timeouts).      |
+| =process_timeout_ms= | integer | no | =0= (disabled) | Optional wall-clock deadline in milliseconds for one synchronous or streaming CLI subprocess run. A positive value kills the child and fails the turn on expiry. The tmux provider uses its own command and inactivity bounds. |
 | =tmux.socket=             | string  | no       | ="libreclaw"=    | (Since 0.23.7) tmux server socket the =claude-code-tmux= provider runs sessions on (=tmux -L <name>=). Inspect with =tmux -L libreclaw list-sessions=. *Do not set this to ="default"=*: that is the socket a bare =tmux= uses, and a tmux server is all-or-nothing --- anything that kills it kills every session on it, so sharing it lets a LibreClaw teardown destroy your own hand-started tmux sessions. |
 | =tmux.command_timeout_ms= | integer | no       | =30000= (30 s)   | Deadline for each tmux plumbing command the =claude-code-tmux= provider runs (=new-session=, =send-keys=, =load-buffer=, =paste-buffer=, =kill-session=, ...). These complete in milliseconds when tmux is healthy; the deadline only matters when the tmux server wedges. On expiry the command is killed. |
 
 #+begin_src yaml
 ai:
-  process_timeout_ms: 1800000
+  process_timeout_ms: 0
   tmux:
     socket: "libreclaw"
     command_timeout_ms: 30000
@@ -961,7 +974,7 @@ Controls AI session lifecycle and persistence.
 | =persist_dir=           | string          | no       | ---             | Directory where =sessions.yaml= is stored for session persistence across restarts. Tilde-expanded. If omitted, sessions are not persisted.                                                                                                                                                |
 | =routing_mode=          | string          | no       | ="sender-room"= | Controls how messages are mapped to AI sessions. ="sender-room"= (also accepted as the legacy ="sender_room"=) creates one session per sender per room. ="room"= creates one shared session per room (all senders share it). ="agent"= creates a single session for the whole channel -- every room and every sender shares it, which is the right shape for an orchestrator carrying one operator's intent across many conversations, at the cost of processing one message at a time. DMs fall back to per-sender in the room modes; =agent= collapses them too. Unknown values warn and default to ="sender-room"=. Changing the mode changes every session key, so existing sessions are left behind (archived, not lost) and each conversation starts a fresh context once. |
 | =command_allowed_users= | list of strings | no       | ---             | Matrix user IDs allowed to run session management commands (=!list_sessions=, =!close_session=, =!switch_session=, =!rm_session=). If omitted, these commands are hidden and unavailable to all users.                                                                                    |
-| =watchdog_timeout_seconds= | integer      | no       | =1200=          | (Since 0.23.3) Turn watchdog: cancel any AI turn still in flight after this many seconds. A session's single-flight lock only releases when the turn's worker returns, so a wedged turn (hung subprocess, dead network) would otherwise freeze the session forever with messages queueing silently until a restart. On expiry the turn's cancellable fires, the worker unwinds with an error, and the queued backlog drains. Must comfortably exceed the longest legitimate turn (the =claude-code-tmux= Stop-hook wait alone allows 10 minutes of transcript silence). =0= disables (not recommended).      |
+| =watchdog_timeout_seconds= | integer | no | =0= (disabled) | Optional elapsed-time budget in seconds for an entire AI turn. A positive value cancels the turn and unwinds its worker so queued messages can drain. Measures duration even when output is arriving; choose a budget longer than legitimate work. Applies to all providers, including tmux. |
 
 *** Session Persistence
 When =persist_dir= is set, LibreClaw opens a SQLite database (=libreclaw.db=) in the persist directory for storing sessions, messages, and audit log entries. If the database does not exist but =sessions.yaml= or =messages.yaml= files do, they are automatically migrated to SQLite on first run (the YAML files are left as backups).

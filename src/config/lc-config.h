@@ -335,11 +335,11 @@ lc_config_get_ai_tmux_command_timeout_ms(LcConfig *self);
  * @self: an #LcConfig
  *
  * Returns "ai.process_timeout_ms" — the wall-clock deadline for one
- * synchronous CLI subprocess run (claude-code / opencode).  0
- * disables the deadline.
+ * synchronous or streaming CLI subprocess run. 0 disables the
+ * deadline and is the default, allowing turns lasting several hours.
  *
- * Returns: the timeout in milliseconds (0 = disabled), or -1 when the
- *   key is absent/unparseable (keep the ai-glib default of 1800000)
+ * Returns: the timeout in milliseconds, or 0 (disabled) when the key
+ *   is absent/unparseable
  *
  * Since: 0.23.3
  */
@@ -354,8 +354,8 @@ lc_config_get_ai_process_timeout_ms(LcConfig *self);
  * AI turn may run before the session watchdog cancels it.  0 disables
  * the watchdog.
  *
- * Returns: the budget in seconds (0 = disabled), or -1 when the key
- *   is absent/unparseable (keep the LcSession default of 1200)
+ * Returns: the budget in seconds, or 0 (disabled) when the key
+ *   is absent/unparseable
  *
  * Since: 0.23.3
  */

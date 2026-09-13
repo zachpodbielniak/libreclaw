@@ -298,15 +298,15 @@ ai:
   # These bounds exist because one wedged subprocess once froze a
   # session for 7 hours: the worker blocked forever, every new
   # message silently queued, and only a restart recovered.  Each
-  # knob takes 0 to disable its bound (NOT recommended).
+  # knob takes 0 to disable its bound. Overall execution limits are
+  # off by default; short command deadlines remain enabled.
   #
-  # process_timeout_ms: wall-clock deadline for one synchronous CLI
-  #   subprocess run (claude-code --print / opencode).  On expiry the
-  #   child is killed and the turn fails with a timeout error instead
-  #   of hanging forever on e.g. a dead network connection.  Only
-  #   used by the non-tmux CLI providers; claude-code-tmux bounds its
-  #   turns with its own startup/turn timeouts.  Default 1800000
-  #   (30 minutes).
+  # process_timeout_ms: wall-clock deadline for one synchronous or
+  #   streaming CLI subprocess run. Default 0 disables the deadline,
+  #   allowing agents to work for several hours. Set a positive number
+  #   of milliseconds to opt in; on expiry the child is killed and the
+  #   turn fails. The tmux provider uses its own command and inactivity
+  #   bounds instead.
   #
   # tmux.socket: the tmux server socket LibreClaw runs its
   #   claude-code-tmux sessions on (tmux -L <name>).  Default
@@ -332,7 +332,7 @@ ai:
   #   when the tmux server wedges, which used to block the session
   #   worker thread forever.  Default 30000 (30 s).
   #
-  # process_timeout_ms: 1800000
+  process_timeout_ms: 0
   # tmux:
   #   socket: "libreclaw"
   #   command_timeout_ms: 30000
@@ -671,7 +671,7 @@ plugins:
 
 session:
   max_sessions: 10
-  timeout_minutes: 30          # set to -1 to disable session expiration
+  timeout_minutes: 30          # idle sessions only; -1 disables expiration
   persist_dir: "~/.libreclaw/sessions"
   # routing_mode: "sender-room"
   #   "sender-room" (default) - one session per sender per room
@@ -681,19 +681,13 @@ session:
   # max_queue_depth: 0         # max messages queued per session (0 = unlimited)
   # queue_overflow: "reject"   # "reject" (drop new) or "drop_oldest"
 
-  # watchdog_timeout_seconds: cancel any AI turn still in flight after
-  #   this many seconds.  The session's `processing` flag only clears
-  #   when the turn's worker returns, so before this watchdog existed a
-  #   single wedged turn (hung subprocess, dead network) froze the
-  #   session FOREVER — messages queued silently until a restart (this
-  #   caused a real 7-hour outage).  On expiry the turn's cancellable
-  #   fires: every layer below kills its child process and unwinds, an
-  #   error is reported, and the queued backlog drains.  Must
-  #   comfortably exceed the longest legitimate turn — the claude-tmux
-  #   Stop-hook wait alone allows 10 minutes of transcript silence
-  #   (see ai.tmux above), so keep this well above that.  0 disables
-  #   (NOT recommended).  Default 1200 (20 minutes).  Since 0.23.3.
-  # watchdog_timeout_seconds: 1200
+  # watchdog_timeout_seconds: optional duration limit for an entire AI
+  #   turn, in seconds. Default 0 disables it so multi-hour work can
+  #   finish. A positive budget cancels the turn, unwinds the worker,
+  #   reports an error and lets queued messages drain. This measures
+  #   elapsed time, even while the agent is producing output; choose a
+  #   limit longer than the longest legitimate turn. Since 0.23.3.
+  watchdog_timeout_seconds: 0
 
   # Users allowed to run session management commands:
   #   !list_sessions, !close_session, !switch_session, !rm_session

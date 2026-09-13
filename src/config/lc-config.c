@@ -989,10 +989,10 @@ lc_config_get_ai_process_timeout_ms(LcConfig *self)
 
     g_return_val_if_fail(LC_IS_CONFIG(self), -1);
     if (self->root == NULL)
-        return -1;
+        return 0;
 
     ai = yaml_mapping_get_mapping_member(self->root, "ai");
-    return read_nonneg_int_member(ai, "process_timeout_ms");
+    return MAX(read_nonneg_int_member(ai, "process_timeout_ms"), 0);
 }
 
 gint
@@ -1002,10 +1002,10 @@ lc_config_get_session_watchdog_timeout_seconds(LcConfig *self)
 
     g_return_val_if_fail(LC_IS_CONFIG(self), -1);
     if (self->root == NULL)
-        return -1;
+        return 0;
 
     session = yaml_mapping_get_mapping_member(self->root, "session");
-    return read_nonneg_int_member(session, "watchdog_timeout_seconds");
+    return MAX(read_nonneg_int_member(session, "watchdog_timeout_seconds"), 0);
 }
 
 gint

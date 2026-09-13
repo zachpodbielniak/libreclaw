@@ -121,6 +121,7 @@ gint64        lc_session_get_last_activity(LcSession *self);
  *
  * Checks whether the session has been idle longer than the specified
  * timeout. An expired session should be reaped by the session manager.
+ * A session processing a turn is never idle and cannot expire.
  * If @timeout_minutes is -1, the session never expires.
  *
  * Returns: %TRUE if the session is expired
@@ -433,7 +434,8 @@ lc_session_get_prompt_suffix(LcSession *self);
  * clears, and the queued backlog drains — instead of the session
  * freezing forever behind a wedged turn.  Must comfortably exceed
  * the longest legitimate turn (the claude-tmux inactivity budget is
- * 10 minutes by default).  Default: 1200 (20 minutes).
+ * 10 minutes by default). Disabled by default so long-running turns
+ * can complete; set a positive budget to opt in.
  *
  * Since: 0.23.3
  */

@@ -127,11 +127,11 @@ check this first --- it is faster than reading the code.
 ** Wedged Turns and the Watchdog (Since 0.23.3)
 Symptom: the bot looks alive from the outside (the Matrix /sync poll and cron jobs keep running) but never answers --- every new message is queued silently. The cause is a *wedged turn*: a session's single-flight lock (=processing=) only releases when the turn's worker thread returns, so a worker stuck in an unbounded wait (a hung subprocess, a dead network connection) used to freeze that session forever. One hung tmux spawn once caused a 7-hour outage this way; only a restart recovered.
 
-Since 0.23.3 four bounds close this hole, each configurable (see [[file:configuration.org][Configuration]]):
+These bounds are configurable (see [[file:configuration.org][Configuration]]). Overall execution limits are now disabled by default so legitimate multi-hour turns can finish; opt in when a duration cap suits the workload:
 
 - =ai.tmux.command_timeout_ms= (30 s) --- every tmux plumbing command the =claude-code-tmux= provider runs is killed on expiry.
-- =ai.process_timeout_ms= (30 min) --- one whole =claude --print= / =opencode= subprocess run.
-- =session.watchdog_timeout_seconds= (20 min) --- the outer backstop: an in-flight turn that exceeds this budget has its cancellable fired, which kills the child process and unwinds the worker through its normal error path, releasing the session and draining the queued backlog.
+- =ai.process_timeout_ms= (default =0=, disabled) --- an optional deadline for one whole synchronous or streaming CLI subprocess run, including background prompt jobs.
+- =session.watchdog_timeout_seconds= (default =0=, disabled) --- an optional outer backstop: an in-flight turn that exceeds this budget has its cancellable fired, which kills the child process and unwinds the worker through its normal error path, releasing the session and draining the queued backlog.
 - =channels.matrix.http_timeout_seconds= (60 s) --- io-inactivity bound on Matrix HTTP requests, protecting the main loop's synchronous receive-path requests.
 - =channels.matrix.upload_deadline_seconds= (120 s) --- wall-clock bound on one send's outbound media uploads. See [[#stalled-media-upload][Stalled Media Uploads]] below --- the failure it bounds is a different one, and the inactivity timer above cannot cover it.
 

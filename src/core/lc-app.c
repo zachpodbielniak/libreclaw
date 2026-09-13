@@ -2604,8 +2604,8 @@ lc_app_run(LcApp *self)
     /*
      * session.watchdog_timeout_seconds: cancel any AI turn still
      * in flight after this budget so a wedged worker can never
-     * freeze a session forever.  Only pushed when explicitly
-     * configured; the LcSession default (1200 s) applies otherwise.
+     * freeze a session forever when a limit is explicitly enabled.
+     * The default is zero so legitimate multi-hour turns can finish.
      */
     {
         gint watchdog_s;

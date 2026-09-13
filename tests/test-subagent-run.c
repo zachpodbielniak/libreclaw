@@ -758,7 +758,7 @@ test_emoji_only_prompt(Fixture       *f,
  * so this leans on ai.process_timeout_ms, which every backend honours:
  * set it to 1 ms against a CLI that sleeps, and a worker that applied
  * the config kills the call almost immediately while one that ignored it
- * waits out ai-glib's 30-minute default.
+ * waits indefinitely with the default disabled deadline.
  *
  * Without this, removing the apply_config() call from the worker broke
  * nothing any test could see -- which is precisely how the setting went

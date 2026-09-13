@@ -91,7 +91,7 @@ struct _LcSession
      * turn's GCancellable after watchdog_timeout_s so the worker
      * unwinds through its normal error path and the queue drains.
      */
-    guint                watchdog_timeout_s; /* 0 disables (default 1200) */
+    guint                watchdog_timeout_s; /* 0 disables (default) */
     GSource             *watchdog_source;    /* armed while a turn runs */
     GCancellable        *turn_cancellable;   /* cancellable of the turn */
     LcHooks             *hooks;           /* lifecycle hooks */
@@ -519,7 +519,7 @@ lc_session_init(LcSession *self)
     self->step_dropped          = 0;
     self->step_handler_id       = 0;
     g_mutex_init(&self->step_lock);
-    self->watchdog_timeout_s    = 1200;   /* 20 min */
+    self->watchdog_timeout_s    = 0;
     self->watchdog_source       = NULL;
     self->turn_cancellable      = NULL;
     /* -1 rather than 0: nothing has been priced yet, which is not free. */
@@ -578,8 +578,8 @@ lc_session_new(
     const gchar *system_prompt,
     const gchar *workspace
 ){
-    LcSession          *self;
-    AiClaudeCodeClient *client;
+    LcSession   *self;
+    AiCliClient *client;
 
     g_return_val_if_fail(session_key != NULL, NULL);
     g_return_val_if_fail(model != NULL, NULL);
@@ -593,14 +593,8 @@ lc_session_new(
     self->workspace     = g_strdup(workspace);
 
     /* Create and configure the AI client */
-    client = ai_claude_code_client_new();
-    ai_cli_client_set_model(AI_CLI_CLIENT(client), model);
-    ai_cli_client_set_system_prompt(AI_CLI_CLIENT(client), system_prompt);
-    ai_cli_client_set_session_persistence(AI_CLI_CLIENT(client), TRUE);
-    ai_claude_code_client_set_skip_permissions(client, TRUE);
-
-    if (workspace != NULL)
-        ai_cli_client_set_working_directory(AI_CLI_CLIENT(client), workspace);
+    client = lc_client_factory_new("claude-code", model, system_prompt,
+                                    workspace, TRUE);
 
     /* Connect to the compaction detection signal (Claude-code only) */
     self->compaction_handler_id = g_signal_connect(
@@ -2757,7 +2751,9 @@ lc_session_is_expired(LcSession *self,
 
     g_return_val_if_fail(LC_IS_SESSION(self), FALSE);
 
-    if (timeout_minutes == -1)
+    /* A long-running turn is not idle. Reaping it drops its routing entry
+     * and may revoke its MCP credentials while its worker is still alive. */
+    if (self->processing || timeout_minutes == -1)
         return FALSE;
 
     now = g_get_real_time() / G_USEC_PER_SEC;

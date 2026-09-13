@@ -159,6 +159,7 @@ test_factory_recognises_what_it_builds(void)
             lc_client_factory_new(types[i], "m", NULL, NULL, FALSE);
 
         g_assert_true(lc_client_factory_matches_type(client, types[i]));
+        g_assert_cmpint(ai_cli_client_get_process_timeout_ms(client), ==, 0);
 
         /*
          * And matches nothing else.  Without this the test would pass
@@ -291,9 +292,8 @@ test_apply_config_sets_every_tmux_knob(Fixture       *f,
 }
 
 /*
- * Absent keys must leave the library defaults alone rather than
- * stamping zeroes over them -- a 0 here would mean "no retries" and
- * "no timeout", neither of which anyone asked for.
+ * Absent tmux retry keys preserve the library defaults. The opt-in
+ * process deadline is independent of those short-operation controls.
  */
 static void
 test_apply_config_absent_keys_keep_defaults(Fixture       *f,
@@ -376,6 +376,18 @@ test_apply_config_on_non_tmux_client(Fixture       *f,
 
     g_assert_cmpint(ai_cli_client_get_process_timeout_ms(client),
                     ==, 55000);
+
+    /* Removing a limit must clear it on an already configured client. */
+    g_clear_object(&config);
+    config = load_yaml(f, BASE_AGENT);
+    lc_client_factory_apply_config(client, config);
+    g_assert_cmpint(ai_cli_client_get_process_timeout_ms(client), ==, 0);
+
+    ai_cli_client_set_process_timeout_ms(client, 55000);
+    g_clear_object(&config);
+    config = load_yaml(f, BASE_AGENT "ai:\n  process_timeout_ms: 0\n");
+    lc_client_factory_apply_config(client, config);
+    g_assert_cmpint(ai_cli_client_get_process_timeout_ms(client), ==, 0);
 }
 
 /* NULL for either argument is a no-op, so no caller needs a guard. */

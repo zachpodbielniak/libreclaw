@@ -38,7 +38,9 @@ G_BEGIN_DECLS
  * @session_persistence: whether the client should resume a prior
  *   conversation.  Sessions want this; a one-shot job does not
  *
- * Creates and configures an #AiCliClient.  Permission prompts are
+ * Creates and configures an #AiCliClient with no overall subprocess
+ * deadline. Use lc_client_factory_apply_config() to opt into a limit.
+ * Permission prompts are
  * skipped on every backend -- a detached or gateway-driven agent has
  * nobody to answer them, and being able to edit files is the point.
  * On "grok-build" that bypass also lifts grok's sandbox, so @workspace
@@ -92,6 +94,7 @@ lc_client_factory_matches_type(
  * @config: (nullable): the #LcConfig to read
  *
  * Applies every `ai.tmux.*` and `ai.process_timeout_ms` knob to @client.
+ * An absent process timeout clears any previous deadline (default 0).
  *
  * Separate from lc_client_factory_new() because a session's client is
  * built by #LcSession, which deliberately knows nothing about #LcConfig,

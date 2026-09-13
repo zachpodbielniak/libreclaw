@@ -1191,9 +1191,8 @@ test_header_all_null_is_null(void)
 /**
  * test_session_watchdog_defaults:
  *
- * The watchdog must be ON by default (a 0 default would re-open the
- * wedged-turn-freezes-the-session-forever hole) and the setter must
- * round-trip, including the explicit-0 disable.
+ * Long-running turns have no duration limit unless the user opts in.
+ * The setter must still round-trip a positive budget and explicit zero.
  */
 static void
 test_session_watchdog_defaults(void)
@@ -1203,7 +1202,7 @@ test_session_watchdog_defaults(void)
     session = lc_session_new("test:watchdog-defaults", "sonnet",
                              "sys", "/tmp");
 
-    g_assert_cmpuint(lc_session_get_watchdog_timeout(session), ==, 1200);
+    g_assert_cmpuint(lc_session_get_watchdog_timeout(session), ==, 0);
 
     lc_session_set_watchdog_timeout(session, 5);
     g_assert_cmpuint(lc_session_get_watchdog_timeout(session), ==, 5);
@@ -1240,8 +1239,101 @@ pump_until_done(gboolean *done, gint64 limit_us)
 {
     gint64 start = g_get_monotonic_time();
 
-    while (!*done && g_get_monotonic_time() - start < limit_us)
-        g_main_context_iteration(NULL, TRUE);
+    while (!*done && g_get_monotonic_time() - start < limit_us) {
+        g_main_context_iteration(NULL, FALSE);
+        g_usleep(1000);
+    }
+}
+
+/* A real child outlives an opt-in deadline, then succeeds after zero or
+ * an omitted key clears it. Exercise both session execution paths. */
+static void
+test_session_process_timeout(gconstpointer data)
+{
+    static const gchar *settings[] = {
+        "ai:\n  process_timeout_ms: 1\n",
+        "ai:\n  process_timeout_ms: 0\n",
+        ""
+    };
+    g_autofree gchar *dir = g_dir_make_tmp("lc-timeout-XXXXXX", NULL);
+    g_autofree gchar *script = g_build_filename(dir, "claude", NULL);
+    g_autofree gchar *config_path = g_build_filename(dir, "config.yaml", NULL);
+    g_autofree gchar *old_path = g_strdup(g_getenv("CLAUDE_CODE_PATH"));
+    g_autoptr(LcSession) session = NULL;
+    guint i;
+
+    g_assert_nonnull(dir);
+    g_assert_true(g_file_set_contents(script,
+        "#!/bin/sh\ncat >/dev/null\nsleep 0.15\n"
+        "printf '%s\\n' '{\"type\":\"result\",\"subtype\":\"success\","
+        "\"is_error\":false,\"result\":\"finished\",\"session_id\":\"timeout-test\"}'\n",
+        -1, NULL));
+    g_assert_cmpint(g_chmod(script, 0700), ==, 0);
+    g_setenv("CLAUDE_CODE_PATH", script, TRUE);
+    session = lc_session_new("test:process-timeout", "sonnet", "sys", dir);
+    lc_session_set_steps_enabled(session, GPOINTER_TO_INT(data));
+    g_assert_cmpuint(lc_session_get_watchdog_timeout(session), ==, 0);
+    g_assert_cmpint(ai_cli_client_get_process_timeout_ms(
+                       lc_session_get_ai_client(session)), ==, 0);
+
+    for (i = 0; i < G_N_ELEMENTS(settings); i++) {
+        g_autofree gchar *yaml = g_strconcat(
+            "agent:\n  name: timeout-test\n", settings[i], NULL);
+        g_autoptr(LcConfig) config = lc_config_new();
+        g_autoptr(GError) error = NULL;
+        LcInboundMessage *msg;
+        WatchdogTurnResult result = { FALSE, NULL, NULL };
+        GLogLevelFlags old_fatal;
+
+        g_assert_true(g_file_set_contents(config_path, yaml, -1, &error));
+        g_assert_no_error(error);
+        g_assert_true(lc_config_load_from_path(config, config_path, &error));
+        g_assert_no_error(error);
+        ai_cli_client_set_process_timeout_ms(lc_session_get_ai_client(session), 1);
+        lc_client_factory_apply_config(lc_session_get_ai_client(session), config);
+        if (i == 1) {
+            gint64 deadline = g_get_monotonic_time() + 3 * G_USEC_PER_SEC;
+
+            /* Use an immediate idle budget to reach expiration without
+             * a minute-long test. Establish expiry before enqueue so the
+             * busy assertion cannot pass just because the clock is young. */
+            while (!lc_session_is_expired(session, 0) &&
+                   g_get_monotonic_time() < deadline)
+                g_usleep(1000);
+            g_assert_true(lc_session_is_expired(session, 0));
+        }
+        msg = lc_inbound_message_new("test", "user", NULL, "room", NULL,
+                                     "work", 0);
+        old_fatal = g_log_set_always_fatal(G_LOG_FATAL_MASK);
+        lc_session_process_message_async(session, msg, NULL,
+                                         on_watchdog_turn_finish, &result);
+        if (i == 1)
+            g_assert_false(lc_session_is_expired(session, 0));
+        lc_inbound_message_free(msg);
+        pump_until_done(&result.done, 10 * G_USEC_PER_SEC);
+        g_log_set_always_fatal(old_fatal);
+        g_assert_true(result.done);
+        if (i == 0) {
+            g_assert_nonnull(result.error);
+            g_assert_null(result.out);
+            g_assert_error(result.error, AI_ERROR, AI_ERROR_TIMEOUT);
+        } else {
+            g_assert_no_error(result.error);
+            g_assert_nonnull(result.out);
+            g_assert_cmpstr(lc_outbound_message_get_body(result.out), ==, "finished");
+        }
+        g_clear_error(&result.error);
+        g_clear_pointer(&result.out, lc_outbound_message_free);
+    }
+
+    g_clear_object(&session);
+    if (old_path != NULL)
+        g_setenv("CLAUDE_CODE_PATH", old_path, TRUE);
+    else
+        g_unsetenv("CLAUDE_CODE_PATH");
+    g_assert_cmpint(g_unlink(script), ==, 0);
+    g_assert_cmpint(g_unlink(config_path), ==, 0);
+    g_assert_cmpint(g_rmdir(dir), ==, 0);
 }
 
 /**
@@ -1724,6 +1816,10 @@ main(int argc, char *argv[])
 
     g_test_add_func("/session/watchdog/defaults",
                     test_session_watchdog_defaults);
+    g_test_add_data_func("/lc/session/process-timeout/sync", GINT_TO_POINTER(FALSE),
+                         test_session_process_timeout);
+    g_test_add_data_func("/lc/session/process-timeout/stream", GINT_TO_POINTER(TRUE),
+                         test_session_process_timeout);
     g_test_add_func("/session/watchdog/cancels-stuck-turn",
                     test_session_watchdog_cancels_stuck_turn);
     g_test_add_func("/session/turn-started/fires-at-drain-not-enqueue",
