@@ -344,10 +344,12 @@ OpenCode requires the =opencode= CLI to be installed and configured with API key
 **** Grok Build (=provider: "grok-build"=)
 Model strings are passed to =grok --model=. These are the agentic build models --- *not* the xAI HTTP API model IDs, which the =grok= CLI rejects. Run =grok models= to see what the installed CLI actually offers.
 
-| Model String  | Description                        |
-|---------------+------------------------------------|
-| ="grok-4.6"=  | Grok 4.6 (default)                 |
-| ="grok-4.5"=  | Grok 4.5                           |
+| Model String             | Description                                    |
+|--------------------------+------------------------------------------------|
+| ="grok-4.7"=             | Grok 4.7 (default; also an xAI HTTP API id)   |
+| ="grok-4.7-build-fast"=  | same model, faster infrastructure (CLI only)  |
+| ="grok-4.6"=             | Grok 4.6                                       |
+| ="grok-4.5"=             | Grok 4.5                                       |
 
 Requires the =grok= CLI on =$PATH=; set =GROK_PATH= to override the executable location.
 
