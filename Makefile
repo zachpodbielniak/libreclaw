@@ -323,7 +323,9 @@ CLIENT_PKG_LIBS   := $(shell pkg-config --libs   $(CLIENT_PKG_DEPS))
 # Binary deps = client deps + mcp-glib deps (superset)
 CLBIN_PKG_DEPS    = glib-2.0 gobject-2.0 gio-2.0 gio-unix-2.0 libsoup-3.0 json-glib-1.0 libdex-1
 CLBIN_PKG_CFLAGS := $(shell pkg-config --cflags $(CLBIN_PKG_DEPS))
-CLBIN_PKG_LIBS   := $(shell pkg-config --libs   $(CLBIN_PKG_DEPS))
+# -lm: the clients link the static mcp-glib, which uses isfinite(); glibc
+# inlines it, FreeBSD's libm provides it.
+CLBIN_PKG_LIBS   := $(shell pkg-config --libs   $(CLBIN_PKG_DEPS)) -lm
 
 CLIENT_SRCDIR  = clients/client
 CLIENT_OBJDIR  = $(OBJDIR)/client

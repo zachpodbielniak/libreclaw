@@ -70,7 +70,10 @@ AI_GLIB_DIR = deps/ai-glib
 AI_GLIB_OUTDIR = $(AI_GLIB_DIR)/build/release
 AI_GLIB_STATIC = $(AI_GLIB_OUTDIR)/libai-glib-1.0.a
 AI_GLIB_CFLAGS = -I$(AI_GLIB_DIR)/src -I$(AI_GLIB_OUTDIR)
-AI_GLIB_LIBS = $(AI_GLIB_STATIC)
+# A static archive brings no dependencies of its own: add the libraries
+# ai-glib's .pc requires that PKG_DEPS does not already cover (its voice
+# code uses GStreamer, its markup libxml2), as YAML_GLIB_LIBS does for yaml.
+AI_GLIB_LIBS = $(AI_GLIB_STATIC) $(shell pkg-config --libs libxml-2.0 gstreamer-1.0 gstreamer-app-1.0)
 
 # yaml-glib (bundled under deps/yaml-glib, built as static lib)
 YAML_GLIB_DIR = deps/yaml-glib
@@ -186,7 +189,11 @@ CFLAGS = $(CFLAGS_BASE) $(CFLAGS_OPT) $(CFLAGS_SAN) $(PKG_CFLAGS) \
          -DG_LOG_DOMAIN=\"LibreClaw\" \
          -I$(SRCDIR) -I$(OUTDIR)
 
-LDFLAGS = $(LDFLAGS_SAN) $(AI_GLIB_LIBS) $(YAML_GLIB_LIBS) $(PODOMATION_LIBS) $(MCP_GLIB_LIBS) $(HTMX_GLIB_LIBS) $(PKG_LIBS) -lm
+# backtrace(3) (lc-app.c's thread dumps) is in libc on glibc and in
+# libexecinfo on the BSDs.
+EXECINFO_LIBS := $(if $(filter FreeBSD DragonFly NetBSD OpenBSD,$(shell uname -s)),-lexecinfo)
+
+LDFLAGS = $(LDFLAGS_SAN) $(AI_GLIB_LIBS) $(YAML_GLIB_LIBS) $(PODOMATION_LIBS) $(MCP_GLIB_LIBS) $(HTMX_GLIB_LIBS) $(PKG_LIBS) $(EXECINFO_LIBS) -lm
 
 # Append OTEL flag after CFLAGS is fully defined (ifeq before = would be overwritten)
 ifeq ($(OTEL),1)

@@ -17,15 +17,32 @@
 #include <json-glib/json-glib.h>
 #include <libpq-fe.h>
 #include <string.h>
+#if defined(__linux__)
 #include <sys/prctl.h>
+#endif
 #include <unistd.h>
 #include <yaml-glib.h>
 
+/*
+ * LC_SET_PTRACER:
+ * @pid: who may ptrace this process (PR_SET_PTRACER_ANY, or 0 to revoke)
+ *
+ * Lets gdb attach for a thread dump without sudo under Linux's Yama LSM
+ * (ptrace_scope=1). Yama and prctl(2) are Linux-only; elsewhere -- FreeBSD
+ * governs this with security.bsd.unprivileged_proc_debug -- there is
+ * nothing to relax, so it does nothing.
+ */
+#if defined(__linux__)
 #ifndef PR_SET_PTRACER
 #define PR_SET_PTRACER      0x59616d61
 #endif
 #ifndef PR_SET_PTRACER_ANY
 #define PR_SET_PTRACER_ANY  ((unsigned long)-1)
+#endif
+#define LC_SET_PTRACER(pid) prctl(PR_SET_PTRACER, (pid), 0, 0, 0)
+#else
+#define PR_SET_PTRACER_ANY  ((unsigned long)-1)
+#define LC_SET_PTRACER(pid) ((void)(pid))
 #endif
 
 /* How often (ms) to refresh the typing indicator during AI processing.
@@ -4156,7 +4173,7 @@ capture_thread_dump(void)
  * try_spawn_gdb_thread_dump:
  *
  * Attempts to spawn gdb to capture a full thread dump (all threads)
- * of the current process. Uses prctl(PR_SET_PTRACER) to allow gdb
+ * of the current process. Uses LC_SET_PTRACER (prctl PR_SET_PTRACER) to allow gdb
  * to attach without sudo on systems with Yama LSM (ptrace_scope=1).
  *
  * Returns: (transfer full) (nullable): a #GSubprocess on success,
@@ -4178,7 +4195,7 @@ try_spawn_gdb_thread_dump(void)
 
     /* Allow gdb to attach without sudo (Yama ptrace_scope=1).
      * Re-restricted in the finish callback after gdb detaches. */
-    prctl(PR_SET_PTRACER, PR_SET_PTRACER_ANY, 0, 0, 0);
+    LC_SET_PTRACER(PR_SET_PTRACER_ANY);
 
     proc = g_subprocess_new(
         G_SUBPROCESS_FLAGS_STDOUT_PIPE | G_SUBPROCESS_FLAGS_STDERR_MERGE,
@@ -4191,7 +4208,7 @@ try_spawn_gdb_thread_dump(void)
     if (proc == NULL) {
         g_warning("thread_dump: gdb spawn failed: %s", error->message);
         g_error_free(error);
-        prctl(PR_SET_PTRACER, 0, 0, 0, 0);
+        LC_SET_PTRACER(0);
         return NULL;
     }
 
@@ -4219,7 +4236,7 @@ on_cmd_thread_dump_gdb_finish(
     GError              *error = NULL;
 
     /* Re-restrict ptrace now that gdb has detached */
-    prctl(PR_SET_PTRACER, 0, 0, 0, 0);
+    LC_SET_PTRACER(0);
 
     g_subprocess_communicate_utf8_finish(proc, result,
                                          &stdout_buf, NULL, &error);
@@ -9507,7 +9524,7 @@ on_cron_thread_dump_gdb_finish(
     GError           *error = NULL;
 
     /* Re-restrict ptrace now that gdb has detached */
-    prctl(PR_SET_PTRACER, 0, 0, 0, 0);
+    LC_SET_PTRACER(0);
 
     g_subprocess_communicate_utf8_finish(proc, result,
                                          &stdout_buf, NULL, &error);
