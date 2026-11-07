@@ -145,6 +145,13 @@ lc_provider_config_get_resolved_api_key(const LcProviderConfig *pc);
 const gchar *
 lc_provider_config_get_base_url(const LcProviderConfig *pc);
 
+void
+lc_provider_config_set_config_dir(LcProviderConfig *pc,
+                                  const gchar      *config_dir);
+
+const gchar *
+lc_provider_config_get_config_dir(const LcProviderConfig *pc);
+
 G_DEFINE_AUTOPTR_CLEANUP_FUNC(LcProviderConfig, lc_provider_config_free)
 
 G_END_DECLS

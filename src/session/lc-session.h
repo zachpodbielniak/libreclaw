@@ -716,13 +716,64 @@ lc_session_build_sender_header(const gchar *channel_id,
  * every message), so callers set this once per session rather than per
  * turn.
  *
- * Has no effect on opencode sessions -- `opencode run` has no
- * `--mcp-config` flag.
+ * Claude Code takes the file as `--mcp-config`.  Every other CLI gets
+ * it, merged with `<workspace>/.mcp.json`, translated into the endpoint
+ * dialect it accepts (codex `-c` lines, a grok TOML fragment, an opencode
+ * config) -- see ai_mcp_config_endpoint_for().  A server a dialect cannot
+ * carry is left out and logged by name.
  *
  * Since: 0.25.0
  */
 void
 lc_session_set_mcp_config_path(LcSession *self, const gchar *path);
+
+/**
+ * lc_session_set_config_dir:
+ * @self: an #LcSession
+ * @cli_type: a normalised CLI type ("claude-code", "codex-cli", ...)
+ * @config_dir: (nullable): the account directory for that CLI, or %NULL
+ *   for its default account
+ *
+ * Runs this session's @cli_type clients under a separate account, via
+ * ai_cli_client_set_config_dir().  Keyed on the CLI type so a client
+ * swapped to another CLI never inherits the wrong one's directory.  A CLI
+ * that cannot take an account (cursor, antigravity) makes the next turn
+ * fail with the reason instead of running on the default login.
+ *
+ * Since: 0.27.0
+ */
+void
+lc_session_set_config_dir(LcSession   *self,
+                          const gchar *cli_type,
+                          const gchar *config_dir);
+
+/**
+ * lc_session_dup_setup_error:
+ * @self: an #LcSession
+ *
+ * Why the current client could not be set up -- an account its CLI cannot
+ * take, most often.  While this is set every turn fails with it.
+ *
+ * Returns: (transfer full) (nullable): a copy of the error, or %NULL
+ *
+ * Since: 0.27.0
+ */
+GError *
+lc_session_dup_setup_error(LcSession *self);
+
+/**
+ * lc_session_set_claude_settings:
+ * @self: an #LcSession
+ * @settings: (nullable): a Claude settings file path or JSON string
+ *
+ * Extra settings for claude-code and claude-tmux clients -- hooks, most
+ * often.  claude-tmux merges them with its own readiness hooks.
+ *
+ * Since: 0.27.0
+ */
+void
+lc_session_set_claude_settings(LcSession   *self,
+                               const gchar *settings);
 
 /**
  * lc_session_get_mcp_config_path:

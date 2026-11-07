@@ -243,13 +243,16 @@ Default scopes are =read=, =inbox.read=, =inbox.write=, =subagent.read= --- deli
 The token rides in the config's own =env= block rather than the daemon's environment, so it is not inherited by every other MCP server the session spawns.
 
 *** Provider support
-| Provider       | =--mcp-config= | Result                                |
-|----------------+----------------+---------------------------------------|
-| =claude-code=  | yes            | provisioned                           |
-| =claude-tmux=  | yes            | provisioned                           |
-| =opencode=     | *no*           | no callback surface; session still works |
+| Provider       | Delivery                                         | Result |
+|----------------+--------------------------------------------------+--------|
+| =claude-code=  | =--mcp-config=                                   | provisioned |
+| =claude-tmux=  | =--mcp-config=                                   | provisioned |
+| =opencode=     | translated into an =OPENCODE_CONFIG= file         | provisioned |
+| =grok-build=   | translated into a TOML fragment in a =GROK_HOME= overlay | provisioned |
+| =codex-cli=    | translated into =-c mcp_servers.*= assignments   | *not* this server: its token rides in an =env= block, which would sit on codex's command line where every user can read it; logged by name |
+| =cursor=, =antigravity= | none                                    | no callback surface; session still works |
 
-=opencode run= has no =--mcp-config= flag. Those sessions fall back to opencode's own global MCP config or to nothing. This is stated rather than papered over.
+Since 0.27.0 every CLI but Claude Code also gets the servers the agent's =<workspace>/.mcp.json= declares, merged with this file and translated into the endpoint dialect the CLI accepts (=ai_mcp_config_endpoint_for()= in ai-glib). Claude Code reads the workspace file by itself. The translation is written to =$XDG_RUNTIME_DIR/libreclaw= with mode 0600 and removed when the client is replaced. A server a dialect cannot carry is left out and logged by name and reason, never approximated. Before 0.27.0 a codex, grok or opencode session got neither file, so it had none of the tools its workspace named.
 
 The config is emitted *additively* --- no =--strict-mcp-config= --- so a session keeps whatever servers its workspace already declares and gains this one.
 

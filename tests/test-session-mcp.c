@@ -16,6 +16,8 @@
  */
 
 #include "libreclaw.h"
+#include "ai-glib.h"
+#include <string.h>
 
 #include <glib/gstdio.h>
 #include <sys/stat.h>
@@ -622,21 +624,21 @@ test_session_path_survives_client_swap(void)
      * that, a session would lose its callback after the first model swap
      * and nothing would report it.
      */
-    lc_session_swap_cli_client(session, "claude-code", "opus");
+    lc_session_swap_cli_client(session, "opus", "claude-code");
     g_assert_cmpstr(lc_session_get_mcp_config_path(session), ==,
                     "/run/lc/mcp-x.json");
 
-    lc_session_swap_cli_client(session, "claude-tmux", "sonnet");
+    lc_session_swap_cli_client(session, "sonnet", "claude-tmux");
     g_assert_cmpstr(lc_session_get_mcp_config_path(session), ==,
                     "/run/lc/mcp-x.json");
 
     /* opencode has no --mcp-config; the path is still remembered so a
      * later swap back to claude re-applies it. */
-    lc_session_swap_cli_client(session, "opencode", "sonnet");
+    lc_session_swap_cli_client(session, "sonnet", "opencode");
     g_assert_cmpstr(lc_session_get_mcp_config_path(session), ==,
                     "/run/lc/mcp-x.json");
 
-    lc_session_swap_cli_client(session, "claude-code", "sonnet");
+    lc_session_swap_cli_client(session, "sonnet", "claude-code");
     g_assert_cmpstr(lc_session_get_mcp_config_path(session), ==,
                     "/run/lc/mcp-x.json");
 }
@@ -649,6 +651,96 @@ test_session_path_clearable(void)
     lc_session_set_mcp_config_path(session, "/tmp/x.json");
     lc_session_set_mcp_config_path(session, NULL);
     g_assert_null(lc_session_get_mcp_config_path(session));
+}
+
+/*
+ * One account per CLI type: a swap from claude to codex must land on
+ * codex's directory, never point CODEX_HOME at Claude's.
+ */
+static void
+test_session_account_per_cli_type(void)
+{
+    g_autoptr(LcSession) session = make_session("s");
+    AiCliClient *client;
+
+    lc_session_set_config_dir(session, "claude-code", "/acct/claude");
+    lc_session_set_config_dir(session, "codex-cli", "/acct/codex");
+
+    lc_session_swap_cli_client(session, "opus", "claude-code");
+    client = lc_session_get_ai_client(session);
+    g_assert_cmpstr(ai_cli_client_get_env(client, "CLAUDE_CONFIG_DIR"), ==, "/acct/claude");
+
+    lc_session_swap_cli_client(session, "gpt-6-astra", "codex-cli");
+    client = lc_session_get_ai_client(session);
+    g_assert_cmpstr(ai_cli_client_get_env(client, "CODEX_HOME"), ==, "/acct/codex");
+    g_assert_null(ai_cli_client_get_env(client, "CLAUDE_CONFIG_DIR"));
+
+    /* No account for grok: its default login, and no error. */
+    lc_session_swap_cli_client(session, "grok-4.7", "grok-build");
+    client = lc_session_get_ai_client(session);
+    g_assert_null(ai_cli_client_get_env(client, "GROK_HOME"));
+    g_assert_null(lc_session_dup_setup_error(session));
+}
+
+/* A CLI that cannot take an account refuses the turn, not runs as default. */
+static void
+test_session_account_refused(void)
+{
+    g_autoptr(LcSession) session = make_session("s");
+    g_autoptr(GError) error = NULL;
+
+    g_test_expect_message(G_LOG_DOMAIN, G_LOG_LEVEL_WARNING, "*cannot run under a separate account*");
+    lc_session_set_config_dir(session, "cursor", "/acct/cursor");
+    lc_session_swap_cli_client(session, "auto", "cursor");
+    g_test_assert_expected_messages();
+
+    error = lc_session_dup_setup_error(session);
+    g_assert_nonnull(error);
+    g_assert_nonnull(strstr(error->message, "$HOME"));
+
+    /* Swapping to a CLI that can, with no account for it, clears it. */
+    lc_session_swap_cli_client(session, "opus", "claude-code");
+    g_clear_error(&error);
+    error = lc_session_dup_setup_error(session);
+    g_assert_null(error);
+}
+
+/*
+ * codex never reads <workspace>/.mcp.json, so the session translates it;
+ * the file it writes is private and goes when the client does.
+ */
+static void
+test_session_workspace_mcp_reaches_codex(void)
+{
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *workspace = g_dir_make_tmp("lc-ws-XXXXXX", &error);
+    g_autofree gchar *mcp = g_build_filename(workspace, ".mcp.json", NULL);
+    g_autoptr(LcSession) session = NULL;
+    const AiAgentEndpoint *endpoint;
+    g_autofree gchar *written = NULL;
+    GStatBuf st;
+
+    g_assert_true(g_file_set_contents(mcp,
+        "{\"mcpServers\":{\"clawtilla\":{\"command\":\"clawtilla-mcp-server\","
+        "\"args\":[\"--agent\",\"a\"]}}}", -1, NULL));
+    session = lc_session_new("s", "gpt-6-astra", "test", workspace);
+
+    lc_session_swap_cli_client(session, "gpt-6-astra", "codex-cli");
+    endpoint = ai_cli_client_get_tool_endpoint(lc_session_get_ai_client(session));
+    g_assert_nonnull(endpoint);
+    g_assert_cmpstr(endpoint->kind, ==, AI_ENDPOINT_KIND_MCP_CONFIG_CODEX);
+    written = g_strdup(endpoint->value);
+    g_assert_cmpint(g_stat(written, &st), ==, 0);
+    g_assert_cmpint(st.st_mode & 0777, ==, 0600);
+
+    /* claude finds .mcp.json itself; the codex file is removed on the swap. */
+    lc_session_swap_cli_client(session, "opus", "claude-code");
+    g_assert_null(ai_cli_client_get_tool_endpoint(lc_session_get_ai_client(session)));
+    g_assert_false(g_file_test(written, G_FILE_TEST_EXISTS));
+
+    g_clear_object(&session);
+    g_unlink(mcp);
+    g_rmdir(workspace);
 }
 
 /* ── session manager signals ──────────────────────────────────────── */
@@ -710,7 +802,19 @@ test_session_created_signal(void)
 int
 main(int argc, char **argv)
 {
+    /* The translated MCP files go under $XDG_RUNTIME_DIR/libreclaw; never
+     * the developer's real one.  g_get_user_runtime_dir() caches, so this
+     * is set before anything asks. */
+    {
+        g_autofree gchar *runtime = g_dir_make_tmp("lc-test-runtime-XXXXXX", NULL);
+
+        g_setenv("XDG_RUNTIME_DIR", runtime, TRUE);
+    }
     g_test_init(&argc, &argv, NULL);
+
+    g_test_add_func("/lc/session/account-per-cli-type", test_session_account_per_cli_type);
+    g_test_add_func("/lc/session/account-refused", test_session_account_refused);
+    g_test_add_func("/lc/session/workspace-mcp-reaches-codex", test_session_workspace_mcp_reaches_codex);
 
     g_test_add_func("/lc/api-key/unbound-default",
                     test_key_unbound_by_default);

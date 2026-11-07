@@ -227,6 +227,7 @@ The simplest configuration uses flat keys under =ai=:
 | =model=    | string or list | yes      | ---             | Model identifier(s). Can be a single string (e.g., ="opus"=) or a YAML sequence for fallback chain. |
 | =provider= | string         | no       | ="claude-code"= | Backend type: ="claude-code"=, ="claude-code-tmux"=, ="opencode"=, ="grok-build"=, ="antigravity"=, ="cursor"= or ="codex-cli"=.                |
 | =base_url= | string         | no       | ---             | Optional base URL override (useful for API proxies).                                                |
+| =config_dir= | string       | no       | ---             | Account directory for the CLI (Since 0.27.0). See [[*Accounts (=config_dir=) (Since 0.27.0)][Accounts]].                    |
 
 When =provider= is omitted or ="claude-code"=, the model string is passed to =claude -p --model=. When set to ="opencode"=, the model string is passed to =opencode run --model=.
 
@@ -252,6 +253,7 @@ Each entry in =providers=:
 | =model=       | string | no       | ---             | Model identifier passed to the CLI.                                                                     |
 | =api_key_env= | string | no       | ---             | Environment variable holding the API key. When omitted, the provider's built-in lookup is used.         |
 | =base_url=    | string | no       | ---             | Base URL override for the provider endpoint.                                                            |
+| =config_dir=  | string | no       | ---             | Account directory for this entry's CLI (Since 0.27.0). See below.                                       |
 
 #+begin_src yaml
 ai:
@@ -272,6 +274,37 @@ ai:
 #+end_src
 
 With this configuration, rooms or cron jobs can reference providers by name in their =model= field (e.g., =model: "gpt4"=), and users can switch at runtime with =!swap_model gpt4=.
+
+*** Accounts (=config_dir=) (Since 0.27.0)
+=config_dir= runs a provider's CLI under a separate account: libreclaw points the variable the CLI reads for its login and settings at that directory (=ai_cli_client_set_config_dir()= in ai-glib).
+
+| Provider             | Variable(s) set                                               |
+|----------------------+---------------------------------------------------------------|
+| claude-code, tmux    | =CLAUDE_CONFIG_DIR=                                           |
+| codex-cli            | =CODEX_HOME=                                                  |
+| grok-build           | =GROK_HOME=                                                   |
+| opencode             | =XDG_CONFIG_HOME=, =XDG_DATA_HOME=, =XDG_STATE_HOME= (under the directory) |
+| cursor, antigravity  | none: they keep their login under =$HOME=, so a =config_dir= makes every turn fail with that reason rather than run on the default account |
+
+- The directory is not created. Log in once with the variable set, e.g. =CLAUDE_CONFIG_DIR=~/.claude-work claude= or =CODEX_HOME=~/.codex-work codex login=.
+- Accounts are per CLI type within one instance: a session swapped from claude to codex lands on codex's account, never on Claude's directory. Two =ai.providers= entries of the same CLI type with different directories cannot both apply; the first listed wins.
+- Every client a session builds gets it, including the ones per-room overrides and smart routing build per message.
+
+#+begin_src yaml
+ai:
+  provider: "claude-code"
+  model: "opus"
+  config_dir: "/home/me/.claude-work"
+#+end_src
+
+*** Claude settings (=ai.claude.settings_path=) (Since 0.27.0)
+Extra Claude settings for claude-code and claude-code-tmux sessions, as a file path (or a JSON string): hooks, usually. claude-code passes them as =--settings=; claude-code-tmux already writes =--settings= for its readiness hooks and merges these in, appending hook arrays per event. A host that gates tool calls with a =PreToolUse= hook names its settings file here.
+
+#+begin_src yaml
+ai:
+  claude:
+    settings_path: "/run/user/1000/agent/claude-settings.json"
+#+end_src
 
 *** Available Models
 **** Claude Code (=provider: "claude-code"=)

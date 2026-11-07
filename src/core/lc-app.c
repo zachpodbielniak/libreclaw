@@ -5875,6 +5875,32 @@ process_msg_after_stt(SttCtx *ctx, gchar *transcript)
         }
     }
 
+    /*
+     * Accounts and Claude settings before the provider: the swap below
+     * builds a fresh client, and the session applies both to whatever it
+     * builds.  One account per CLI type -- ai.providers entries of the same
+     * type with different directories cannot both be honoured, and the
+     * first one listed wins.
+     */
+    {
+        GPtrArray *providers = lc_config_get_ai_providers(self->config);
+        guint      pi;
+
+        for (pi = 0; providers != NULL && pi < providers->len; pi++) {
+            LcProviderConfig *pc = g_ptr_array_index(providers, pi);
+            const gchar *cli_type = lc_provider_type_normalize(
+                lc_provider_config_get_provider_type(pc),
+                lc_provider_config_get_name(pc));
+
+            if (lc_provider_config_get_config_dir(pc) == NULL)
+                continue;
+            lc_session_set_config_dir(session, cli_type,
+                                      lc_provider_config_get_config_dir(pc));
+        }
+        lc_session_set_claude_settings(
+            session, lc_config_get_ai_claude_settings(self->config));
+    }
+
     /* Apply the configured default provider as the baseline */
     apply_provider_to_session(
         self, session,

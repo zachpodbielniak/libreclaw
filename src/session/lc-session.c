@@ -12,6 +12,7 @@
 
 #include <cmark.h>
 #include <string.h>
+#include <glib/gstdio.h>
 
 /* ========================================================================= */
 /* LcSession private structure                                               */
@@ -149,6 +150,13 @@ struct _LcSession
      * Owned; the file it names is written and unlinked by the caller. */
     gchar               *mcp_config_path;
 
+    /* Accounts and Claude settings (Since 0.27.0), applied to every
+     * client this session builds -- see session_apply_client_setup(). */
+    GHashTable          *config_dirs;        /* cli_type -> dir, owned */
+    gchar               *claude_settings;    /* path or JSON, owned */
+    gchar               *endpoint_file;      /* translated MCP file we wrote */
+    GError              *setup_error;        /* guarded by step_lock */
+
     gchar               *last_ai_model;      /* model used for last call (owned) */
     gint                 last_input_tokens;  /* input tokens from last call */
     gint                 last_output_tokens; /* output tokens from last call */
@@ -226,6 +234,63 @@ lc_session_set_property(
 }
 
 /*
+ * Remember why the client could not be set up, for the next turn to
+ * refuse with.  A session that silently ran on the default account, or
+ * without the tools its workspace declares, would look like it worked.
+ */
+static void
+session_set_setup_error(LcSession *self, GError *error)
+{
+    g_mutex_lock(&self->step_lock);
+    g_clear_error(&self->setup_error);
+    self->setup_error = error;   /* (transfer full), nullable */
+    g_mutex_unlock(&self->step_lock);
+}
+
+/*
+ * The account: the config directory configured for this client's CLI
+ * type, or the default account when none is.  Keyed on CLI type, so a
+ * per-room override that swaps claude for codex lands on codex's account
+ * rather than pointing CODEX_HOME at a Claude directory.
+ */
+static gboolean
+session_apply_account(LcSession *self, GError **error)
+{
+    GHashTableIter iter;
+    gpointer       type;
+    gpointer       dir;
+    const gchar   *chosen = NULL;
+
+    if (self->config_dirs != NULL) {
+        g_hash_table_iter_init(&iter, self->config_dirs);
+        while (g_hash_table_iter_next(&iter, &type, &dir)) {
+            if (lc_client_factory_matches_type(self->ai_client, type)) {
+                chosen = dir;
+                break;
+            }
+        }
+    }
+
+    if (chosen == NULL && !ai_cli_client_supports_config_dir(self->ai_client))
+        return TRUE;
+
+    return ai_cli_client_set_config_dir(self->ai_client, chosen, error);
+}
+
+/*
+ * Extra Claude settings (a hooks file, typically).  claude-code passes
+ * them as --settings; claude-tmux merges them into the --settings it
+ * already writes for its own readiness hooks.
+ */
+static void
+session_apply_claude_settings(LcSession *self)
+{
+    if (AI_IS_CLAUDE_CODE_CLIENT(self->ai_client) ||
+        AI_IS_CLAUDE_TMUX_CLIENT(self->ai_client))
+        g_object_set(self->ai_client, "settings", self->claude_settings, NULL);
+}
+
+/*
  * Push the session's MCP config path onto whichever CLI client type we
  * ended up with.
  *
@@ -235,11 +300,86 @@ lc_session_set_property(
  * per-branch copy of this logic is precisely how a session silently
  * loses its callback token after the first model swap.
  */
+/*
+ * Every CLI but Claude Code: hand it the servers the workspace declares.
+ *
+ * Claude Code finds <workspace>/.mcp.json by itself; codex, grok and
+ * opencode do not, so until this existed an agent on them had none of the
+ * tools its workspace named -- and the session's own provisioned config
+ * did not reach them either.  Both files are merged and translated into
+ * whatever endpoint dialect the client takes (ai_mcp_config_*()), written
+ * to libreclaw's private runtime directory, and applied.  A server the
+ * dialect cannot carry is named in the log rather than approximated.
+ */
+static void
+session_apply_mcp_endpoint(LcSession *self)
+{
+    g_autofree gchar     *project_file = NULL;
+    g_autofree gchar     *dir = NULL;
+    g_autoptr(JsonObject) servers = NULL;
+    g_autoptr(GPtrArray)  skipped = g_ptr_array_new_with_free_func(g_free);
+    g_autoptr(AiAgentEndpoint) endpoint = NULL;
+    g_autoptr(GError)     error = NULL;
+    const gchar          *paths[3] = { NULL, NULL, NULL };
+    guint                 n = 0;
+    guint                 i;
+
+    /* Revoke what this client got before; the file is removed by the caller. */
+    ai_tool_endpoint_consumer_clear(AI_TOOL_ENDPOINT_CONSUMER(self->ai_client), NULL);
+
+    if (self->workspace != NULL) {
+        project_file = g_build_filename(self->workspace, ".mcp.json", NULL);
+        paths[n++] = project_file;
+    }
+    if (self->mcp_config_path != NULL)
+        paths[n++] = self->mcp_config_path;
+    if (n == 0)
+        return;
+
+    servers = ai_mcp_config_load_servers(paths, &error);
+    if (servers == NULL) {
+        g_warning("session %s: MCP servers not delivered: %s",
+                  self->session_key, error->message);
+        return;
+    }
+
+    dir = g_build_filename(g_get_user_runtime_dir(), "libreclaw", NULL);
+    endpoint = ai_mcp_config_endpoint_for(self->ai_client, servers, dir, skipped, &error);
+    for (i = 0; i < skipped->len; i++)
+        g_warning("session %s: MCP server left out: %s", self->session_key,
+                  (const gchar *)g_ptr_array_index(skipped, i));
+    if (endpoint == NULL) {
+        if (error != NULL)
+            g_warning("session %s: MCP servers not delivered: %s",
+                      self->session_key, error->message);
+        return;
+    }
+
+    if (!ai_tool_endpoint_consumer_apply(AI_TOOL_ENDPOINT_CONSUMER(self->ai_client),
+                                         endpoint, &error)) {
+        g_warning("session %s: MCP servers refused by %s: %s", self->session_key,
+                  G_OBJECT_TYPE_NAME(self->ai_client), error->message);
+        g_unlink(endpoint->value);
+        return;
+    }
+    self->endpoint_file = g_strdup(endpoint->value);
+}
+
 static void
 session_apply_mcp_config(LcSession *self)
 {
     if (self->ai_client == NULL)
         return;
+
+    /*
+     * Whatever an earlier client was given is ours to remove, whichever
+     * branch runs now: a codex session swapped to claude must not leave
+     * its translated file (which may hold resolved secrets) behind.
+     */
+    if (self->endpoint_file != NULL) {
+        g_unlink(self->endpoint_file);
+        g_clear_pointer(&self->endpoint_file, g_free);
+    }
 
     if (AI_IS_CLAUDE_CODE_CLIENT(self->ai_client))
     {
@@ -251,12 +391,36 @@ session_apply_mcp_config(LcSession *self)
         ai_claude_tmux_client_set_mcp_config_path(
             AI_CLAUDE_TMUX_CLIENT(self->ai_client), self->mcp_config_path);
     }
-    /*
-     * opencode has no --mcp-config equivalent (verified against the
-     * installed CLI), so an opencode session simply does not get the
-     * callback surface.  Failing quietly here is right: the session
-     * still works, it just cannot call back in.
-     */
+    else
+    {
+        session_apply_mcp_endpoint(self);
+    }
+}
+
+/*
+ * Everything a freshly built client needs from this session, in one
+ * place for the same reason session_apply_mcp_config() is one function:
+ * the client is rebuilt on every message under per-room overrides and
+ * smart routing, and a per-branch copy is how a setting goes missing
+ * after the first swap.
+ */
+static void
+session_apply_client_setup(LcSession *self)
+{
+    GError *error = NULL;
+
+    if (self->ai_client == NULL)
+        return;
+
+    if (!session_apply_account(self, &error)) {
+        g_warning("session %s: %s", self->session_key, error->message);
+        session_set_setup_error(self, error);
+        return;
+    }
+    session_set_setup_error(self, NULL);
+
+    session_apply_claude_settings(self);
+    session_apply_mcp_config(self);
 }
 
 void
@@ -268,6 +432,61 @@ lc_session_set_mcp_config_path(LcSession *self, const gchar *path)
     self->mcp_config_path = g_strdup(path);
 
     session_apply_mcp_config(self);
+}
+
+void
+lc_session_set_config_dir(LcSession   *self,
+                          const gchar *cli_type,
+                          const gchar *config_dir)
+{
+    g_return_if_fail(LC_IS_SESSION(self));
+    g_return_if_fail(cli_type != NULL);
+
+    if (self->config_dirs == NULL)
+        self->config_dirs = g_hash_table_new_full(g_str_hash, g_str_equal,
+                                                  g_free, g_free);
+
+    if (g_strcmp0(g_hash_table_lookup(self->config_dirs, cli_type),
+                  (config_dir != NULL && *config_dir != '\0') ? config_dir : NULL) == 0)
+        return;
+
+    if (config_dir == NULL || *config_dir == '\0')
+        g_hash_table_remove(self->config_dirs, cli_type);
+    else
+        g_hash_table_replace(self->config_dirs, g_strdup(cli_type),
+                             g_strdup(config_dir));
+
+    session_apply_client_setup(self);
+}
+
+GError *
+lc_session_dup_setup_error(LcSession *self)
+{
+    GError *copy = NULL;
+
+    g_return_val_if_fail(LC_IS_SESSION(self), NULL);
+
+    g_mutex_lock(&self->step_lock);
+    if (self->setup_error != NULL)
+        copy = g_error_copy(self->setup_error);
+    g_mutex_unlock(&self->step_lock);
+
+    return copy;
+}
+
+void
+lc_session_set_claude_settings(LcSession   *self,
+                               const gchar *settings)
+{
+    g_return_if_fail(LC_IS_SESSION(self));
+
+    if (g_strcmp0(self->claude_settings, settings) == 0)
+        return;
+    g_free(self->claude_settings);
+    self->claude_settings = g_strdup(settings);
+
+    if (self->ai_client != NULL)
+        session_apply_claude_settings(self);
 }
 
 void
@@ -380,6 +599,12 @@ lc_session_finalize(GObject *object)
     lc_route_decision_free(self->last_route);
     g_free(self->last_ai_model);
     g_free(self->mcp_config_path);
+    g_clear_pointer(&self->config_dirs, g_hash_table_unref);
+    g_free(self->claude_settings);
+    if (self->endpoint_file != NULL)
+        g_unlink(self->endpoint_file);
+    g_free(self->endpoint_file);
+    g_clear_error(&self->setup_error);
 
     if (self->watchdog_source != NULL) {
         g_source_destroy(self->watchdog_source);
@@ -803,7 +1028,7 @@ lc_session_swap_cli_client(
     self->model = g_strdup(model);
 
     /* Re-apply, once, for whichever branch above ran. */
-    session_apply_mcp_config(self);
+    session_apply_client_setup(self);
 
     /* Apply effort level if set */
     if (self->effort_level != NULL)
@@ -1356,6 +1581,13 @@ session_chat_blocking(
 
     g_mutex_lock(&self->step_lock);
     streaming = self->steps_enabled;
+    if (self->setup_error != NULL) {
+        /* Refuse rather than run on the wrong account. */
+        g_set_error_literal(error, self->setup_error->domain,
+                            self->setup_error->code, self->setup_error->message);
+        g_mutex_unlock(&self->step_lock);
+        return NULL;
+    }
     g_mutex_unlock(&self->step_lock);
 
     if (!streaming || !AI_IS_STREAMABLE(client))

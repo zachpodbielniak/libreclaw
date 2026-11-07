@@ -330,6 +330,9 @@ lc_config_get_ai_tmux_prompt_send_exponential_backoff(LcConfig *self);
 gint
 lc_config_get_ai_tmux_command_timeout_ms(LcConfig *self);
 
+const gchar *
+lc_config_get_ai_claude_settings(LcConfig *self);
+
 /**
  * lc_config_get_ai_process_timeout_ms:
  * @self: an #LcConfig

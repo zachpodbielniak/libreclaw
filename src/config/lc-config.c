@@ -720,6 +720,32 @@ lc_config_get_ai_provider(LcConfig *self)
     return (val != NULL) ? val : "claude-code";
 }
 
+/**
+ * lc_config_get_ai_claude_settings:
+ * @self: an #LcConfig
+ *
+ * `ai.claude.settings_path`: extra Claude settings (a file, usually of
+ * hooks) for claude-code and claude-tmux sessions.
+ *
+ * Returns: (nullable) (transfer none): the path, or %NULL
+ *
+ * Since: 0.27.0
+ */
+const gchar *
+lc_config_get_ai_claude_settings(LcConfig *self)
+{
+    YamlMapping *ai;
+    YamlMapping *claude;
+
+    g_return_val_if_fail(LC_IS_CONFIG(self), NULL);
+    if (self->root == NULL)
+        return NULL;
+
+    ai = yaml_mapping_get_mapping_member(self->root, "ai");
+    claude = ai != NULL ? yaml_mapping_get_mapping_member(ai, "claude") : NULL;
+    return claude != NULL ? yaml_mapping_get_string_member(claude, "settings_path") : NULL;
+}
+
 /*
  * lc_config_get_ai_api_key:
  */
@@ -1426,6 +1452,8 @@ lc_config_get_ai_providers(LcConfig *self)
             model,
             NULL,   /* api_key_env: legacy used api_key directly */
             url);
+        lc_provider_config_set_config_dir(
+            pc, yaml_mapping_get_string_member(ai, "config_dir"));
         g_ptr_array_add(self->ai_providers, pc);
         return self->ai_providers;
     }
@@ -1467,6 +1495,8 @@ lc_config_get_ai_providers(LcConfig *self)
         base_url    = yaml_mapping_get_string_member(entry, "base_url");
 
         pc = lc_provider_config_new(name, type, model, api_key_env, base_url);
+        lc_provider_config_set_config_dir(
+            pc, yaml_mapping_get_string_member(entry, "config_dir"));
         g_ptr_array_add(self->ai_providers, pc);
     }
 

@@ -21,6 +21,7 @@ struct _LcProviderConfig {
     gchar *model;          /* model identifier (nullable)         */
     gchar *api_key_env;    /* env var name for API key (nullable) */
     gchar *base_url;       /* base URL override (nullable)        */
+    gchar *config_dir;     /* account directory (nullable)        */
 };
 
 G_DEFINE_BOXED_TYPE(LcProviderConfig, lc_provider_config,
@@ -61,13 +62,57 @@ lc_provider_config_copy(const LcProviderConfig *pc)
 {
     g_return_val_if_fail(pc != NULL, NULL);
 
-    return lc_provider_config_new(
-        pc->name,
-        pc->provider_type,
-        pc->model,
-        pc->api_key_env,
-        pc->base_url
-    );
+    {
+        LcProviderConfig *copy = lc_provider_config_new(
+            pc->name,
+            pc->provider_type,
+            pc->model,
+            pc->api_key_env,
+            pc->base_url
+        );
+
+        lc_provider_config_set_config_dir(copy, pc->config_dir);
+        return copy;
+    }
+}
+
+/**
+ * lc_provider_config_set_config_dir:
+ * @pc: an #LcProviderConfig
+ * @config_dir: (nullable): the account directory for this provider's CLI
+ *
+ * Sets the directory the provider's CLI keeps its login in, so two
+ * entries of one CLI type can be two accounts.  See
+ * ai_cli_client_set_config_dir().
+ *
+ * Since: 0.27.0
+ */
+void
+lc_provider_config_set_config_dir(LcProviderConfig *pc,
+                                  const gchar      *config_dir)
+{
+    g_return_if_fail(pc != NULL);
+
+    g_free(pc->config_dir);
+    pc->config_dir = (config_dir != NULL && *config_dir != '\0')
+        ? g_strdup(config_dir) : NULL;
+}
+
+/**
+ * lc_provider_config_get_config_dir:
+ * @pc: an #LcProviderConfig
+ *
+ * Returns: (nullable): the account directory, or %NULL for the CLI's
+ *   default account
+ *
+ * Since: 0.27.0
+ */
+const gchar *
+lc_provider_config_get_config_dir(const LcProviderConfig *pc)
+{
+    g_return_val_if_fail(pc != NULL, NULL);
+
+    return pc->config_dir;
 }
 
 /*
@@ -78,6 +123,8 @@ lc_provider_config_free(LcProviderConfig *pc)
 {
     if (pc == NULL)
         return;
+
+    g_free(pc->config_dir);
 
     g_free(pc->name);
     g_free(pc->provider_type);
