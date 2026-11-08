@@ -71,6 +71,44 @@ test_inbound_message_new(void)
     lc_inbound_message_free(msg_nulls);
 }
 
+/*
+ * The per-turn model and the override flag ride every copy: the body
+ * rewrite stages derive messages through lc_inbound_message_with_body(),
+ * and a field a copy dropped would be a fix that reaches nobody.
+ */
+static void
+test_inbound_model_and_overrides(void)
+{
+    LcInboundMessage *orig;
+    LcInboundMessage *copy;
+    LcInboundMessage *derived;
+
+    orig = lc_inbound_message_new("clawtilla", "kudu", NULL, "!r", NULL,
+                                  "hi", 0);
+
+    /* defaults: no model, directives honoured, as every channel had */
+    g_assert_null(lc_inbound_message_get_model(orig));
+    g_assert_true(lc_inbound_message_get_overrides_allowed(orig));
+
+    /* an empty model is no model */
+    lc_inbound_message_set_model(orig, "");
+    g_assert_null(lc_inbound_message_get_model(orig));
+
+    lc_inbound_message_set_model(orig, "haiku");
+    lc_inbound_message_set_overrides_allowed(orig, FALSE);
+
+    copy = lc_inbound_message_copy(orig);
+    derived = lc_inbound_message_with_body(orig, "rewritten");
+    g_assert_cmpstr(lc_inbound_message_get_model(copy), ==, "haiku");
+    g_assert_false(lc_inbound_message_get_overrides_allowed(copy));
+    g_assert_cmpstr(lc_inbound_message_get_model(derived), ==, "haiku");
+    g_assert_false(lc_inbound_message_get_overrides_allowed(derived));
+
+    lc_inbound_message_free(derived);
+    lc_inbound_message_free(copy);
+    lc_inbound_message_free(orig);
+}
+
 /**
  * test_inbound_message_copy:
  *
@@ -533,6 +571,8 @@ main(int argc, char *argv[])
 
     g_test_add_func("/message/inbound/new", test_inbound_message_new);
     g_test_add_func("/message/inbound/copy", test_inbound_message_copy);
+    g_test_add_func("/message/inbound/model-and-overrides",
+                    test_inbound_model_and_overrides);
     g_test_add_func("/message/outbound/new", test_outbound_message_new);
     g_test_add_func("/message/outbound/mentions", test_outbound_message_mentions);
     g_test_add_func("/message/outbound/copy", test_outbound_message_copy);

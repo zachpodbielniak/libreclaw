@@ -22,6 +22,8 @@ struct _LcInboundMessage
     gchar     *thread_id;
     gchar     *body;
     gchar     *session_peer;
+    gchar     *model;
+    gboolean   overrides_refused;
     gint64     timestamp;
     GPtrArray *attachments;
     gint       ref_count;
@@ -80,6 +82,8 @@ lc_inbound_message_copy(const LcInboundMessage *msg)
     }
 
     copy->session_peer = g_strdup(msg->session_peer);
+    copy->model = g_strdup(msg->model);
+    copy->overrides_refused = msg->overrides_refused;
 
     return copy;
 }
@@ -97,6 +101,7 @@ lc_inbound_message_free(LcInboundMessage *msg)
     g_free(msg->thread_id);
     g_free(msg->body);
     g_free(msg->session_peer);
+    g_free(msg->model);
     g_ptr_array_unref(msg->attachments);
     g_free(msg);
 }
@@ -199,6 +204,39 @@ lc_inbound_message_get_session_peer(const LcInboundMessage *msg)
 {
     g_return_val_if_fail(msg != NULL, NULL);
     return msg->session_peer;
+}
+
+void
+lc_inbound_message_set_model(LcInboundMessage *msg,
+                             const gchar      *model)
+{
+    g_return_if_fail(msg != NULL);
+
+    g_free(msg->model);
+    msg->model = (model != NULL && *model != '\0') ? g_strdup(model) : NULL;
+}
+
+const gchar *
+lc_inbound_message_get_model(const LcInboundMessage *msg)
+{
+    g_return_val_if_fail(msg != NULL, NULL);
+    return msg->model;
+}
+
+void
+lc_inbound_message_set_overrides_allowed(LcInboundMessage *msg,
+                                         gboolean          allowed)
+{
+    g_return_if_fail(msg != NULL);
+
+    msg->overrides_refused = !allowed;
+}
+
+gboolean
+lc_inbound_message_get_overrides_allowed(const LcInboundMessage *msg)
+{
+    g_return_val_if_fail(msg != NULL, FALSE);
+    return !msg->overrides_refused;
 }
 
 /* ========================================================================= */

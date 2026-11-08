@@ -7793,7 +7793,23 @@ process_msg_after_hooks(
         effective_body   = lc_app_skip_mention_prefix(channel_user_id,
                                                        effective_body);
 
-        overrides = lc_app_parse_message_override(effective_body, &stripped_body);
+        /*
+         * Only when the channel vouches for the text.  clawtilla relays
+         * one agent's message to another and marks it so: a directive in
+         * a peer's sentence would otherwise choose the recipient's model
+         * (and voice, and effort).  Left in the body as text, unapplied.
+         */
+        if (lc_inbound_message_get_overrides_allowed(filtered_msg))
+            overrides = lc_app_parse_message_override(effective_body,
+                                                      &stripped_body);
+        else {
+            overrides = NULL;
+            if (effective_body != NULL &&
+                strstr(effective_body, "$OVERRIDE(") != NULL)
+                g_debug("$OVERRIDE ignored: the channel does not vouch "
+                        "for this message's text (sender '%s')",
+                        lc_inbound_message_get_sender_id(filtered_msg));
+        }
 
         if (overrides != NULL) {
             LcInboundMessage *stripped_msg;

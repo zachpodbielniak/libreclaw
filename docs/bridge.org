@@ -62,6 +62,18 @@ Receivers must *tolerate unknown fields* at the top level for forward compatibil
 |           | =mcp.notify=                    | both      | JSON-RPC notification                         |
 |           | =mcp.endpoints_changed=         | C → S     | Host re-broadcasts its endpoint roster        |
 
+*** =chat.message_in= payload (the clawtilla channel)
+| Member         | Type    | Meaning |
+|----------------+---------+---------|
+| =body=         | string  | The message. A frame without one is dropped. |
+| =room_id=      | string  | The conversation it belongs to. |
+| =sender=       | string  | Who wrote it; =clawtilla= for the daemon's own notices. |
+| =sender_name=  | string  | Display name. |
+| =thread_id=    | string  | Matrix-style thread, if any. |
+| =session_peer= | string  | Key the session on this counterparty instead of the sender (system notices about a delegation). |
+| =model=        | string  | A model for the turn this message starts, and only that turn (since 0.28.0). Applied when the session takes the message off its queue -- not when it arrives, which for a busy session describes somebody else's turn -- and put back when the turn ends, unless something else changed the model meanwhile. A model name for the session's current provider; the daemon checks that the provider can run it. |
+| =overrides=    | boolean | =false= when the body is text somebody other than the operator wrote -- one agent's message relayed to another -- so a =$OVERRIDE(...)= in it is left as text and not applied (since 0.28.0). Absent means honoured, as before. |
+
 *** MCP frame payload
 #+begin_src json
 {

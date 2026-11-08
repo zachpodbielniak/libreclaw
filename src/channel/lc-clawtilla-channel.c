@@ -140,6 +140,7 @@ handle_chat_message(LcClawtillaChannel *self, JsonObject *payload)
     const gchar *body = NULL;
     const gchar *thread_id = NULL;
     const gchar *session_peer = NULL;
+    const gchar *model = NULL;
 
     if (payload == NULL)
         return;
@@ -156,6 +157,8 @@ handle_chat_message(LcClawtillaChannel *self, JsonObject *payload)
         thread_id = json_object_get_string_member(payload, "thread_id");
     if (json_object_has_member(payload, "session_peer"))
         session_peer = json_object_get_string_member(payload, "session_peer");
+    if (json_object_has_member(payload, "model"))
+        model = json_object_get_string_member(payload, "model");
 
     /* A frame with no body has nothing for the agent to act on. */
     if (body == NULL)
@@ -179,6 +182,23 @@ handle_chat_message(LcClawtillaChannel *self, JsonObject *payload)
      */
     if (session_peer != NULL)
         lc_inbound_message_set_session_peer(message, session_peer);
+
+    /*
+     * The model the daemon chose for this one turn -- a routine's or a
+     * delegated task's -- applied by the session when the turn starts.
+     */
+    lc_inbound_message_set_model(message, model);
+
+    /*
+     * Whether a `$OVERRIDE(...)` in the body is the daemon's word or
+     * somebody's text.  The daemon sends `overrides: false` on a message
+     * one agent wrote to another: without it, a peer's sentence could
+     * pick the recipient's model.  Absent means allowed, as before.
+     */
+    if (json_object_has_member(payload, "overrides") &&
+        !json_object_get_boolean_member_with_default(payload, "overrides",
+                                                     TRUE))
+        lc_inbound_message_set_overrides_allowed(message, FALSE);
 
     g_signal_emit_by_name(LC_CHANNEL(self), "message-received", message);
 }

@@ -1528,6 +1528,136 @@ test_session_turn_started_fires_at_drain(void)
     g_unlink(script_path);
 }
 
+typedef struct
+{
+    guint  count;
+    gchar *models[8];
+} TurnModelLog;
+
+static void
+on_turn_started_model(
+    LcSession        *session,
+    LcInboundMessage *msg,
+    gpointer          user_data
+){
+    TurnModelLog *log = user_data;
+
+    (void)msg;
+
+    if (log->count < 8)
+        log->models[log->count] = g_strdup(lc_session_get_model(session));
+
+    log->count++;
+}
+
+/*
+ * Two turns through a "claude" that wedges until the 1 s watchdog ends
+ * each one: the first message names @first_model, the second names
+ * none.  When @meanwhile is set, the session's model is changed to it
+ * while the first turn runs -- what a later message's baseline or
+ * per-room model does in lc-app.  Fills @log with the model each turn
+ * started on, and @after with the model once both are over.
+ */
+static void
+run_two_turns(const gchar *first_model, const gchar *meanwhile,
+              TurnModelLog *log, gchar **after)
+{
+    g_autoptr(LcSession) session = NULL;
+    g_autofree gchar *script_path = NULL;
+    LcInboundMessage *msg;
+    WatchdogTurnResult first  = { FALSE, NULL, NULL };
+    WatchdogTurnResult second = { FALSE, NULL, NULL };
+    GLogLevelFlags old_fatal;
+
+    script_path = g_build_filename(g_get_tmp_dir(),
+                                   "lc-test-fake-claude-model.sh", NULL);
+    g_assert_true(g_file_set_contents(script_path,
+                                      "#!/bin/sh\nsleep 100\n", -1, NULL));
+    g_assert_cmpint(g_chmod(script_path, 0755), ==, 0);
+    g_setenv("CLAUDE_CODE_PATH", script_path, TRUE);
+
+    session = lc_session_new("test:turn-model", "sonnet", "sys", "/tmp");
+    lc_session_set_watchdog_timeout(session, 1);
+    g_signal_connect(session, "turn-started",
+                     G_CALLBACK(on_turn_started_model), log);
+
+    old_fatal = g_log_set_always_fatal(G_LOG_FATAL_MASK);
+
+    msg = lc_inbound_message_new("clawtilla", "clawtilla", NULL, "!r", NULL,
+                                 "routine", 0);
+    lc_inbound_message_set_model(msg, first_model);
+    lc_session_process_message_async(session, msg, NULL,
+                                     on_watchdog_turn_finish, &first);
+    lc_inbound_message_free(msg);
+
+    msg = lc_inbound_message_new("clawtilla", "user", NULL, "!r", NULL,
+                                 "next", 0);
+    lc_session_process_message_async(session, msg, NULL,
+                                     on_watchdog_turn_finish, &second);
+    lc_inbound_message_free(msg);
+
+    if (meanwhile != NULL)
+        lc_session_set_model(session, meanwhile);
+
+    pump_until_done(&first.done, 30 * G_USEC_PER_SEC);
+    g_clear_error(&first.error);
+    pump_until_done(&second.done, 30 * G_USEC_PER_SEC);
+    g_clear_error(&second.error);
+
+    *after = g_strdup(lc_session_get_model(session));
+
+    g_log_set_always_fatal(old_fatal);
+    g_unsetenv("CLAUDE_CODE_PATH");
+    g_unlink(script_path);
+}
+
+/*
+ * A message's model is that turn's alone.  Applied when the turn is
+ * taken off the queue -- set on arrival, the second message here would
+ * have run on it -- and put back when the turn ends.
+ */
+static void
+test_session_turn_model_is_one_turn(void)
+{
+    TurnModelLog log = { 0, { NULL } };
+    g_autofree gchar *after = NULL;
+    guint i;
+
+    run_two_turns("haiku", NULL, &log, &after);
+
+    g_assert_cmpuint(log.count, ==, 2);
+    g_assert_cmpstr(log.models[0], ==, "haiku");
+    g_assert_cmpstr(log.models[1], ==, "sonnet");
+    g_assert_cmpstr(after, ==, "sonnet");
+
+    for (i = 0; i < log.count && i < 8; i++)
+        g_free(log.models[i]);
+}
+
+/*
+ * But a model somebody else set during the turn stands.  lc-app applies
+ * the baseline (and a per-room or $OVERRIDE model) to the session as each
+ * message arrives; restoring over that would hand the next turn a model
+ * nobody chose for it.
+ */
+static void
+test_session_turn_model_keeps_a_later_change(void)
+{
+    TurnModelLog log = { 0, { NULL } };
+    g_autofree gchar *after = NULL;
+    guint i;
+
+    run_two_turns("haiku", "opus", &log, &after);
+
+    g_assert_cmpuint(log.count, ==, 2);
+    g_assert_cmpstr(log.models[0], ==, "haiku");
+    g_assert_cmpstr(log.models[1], ==, "opus");
+    g_assert_cmpstr(after, ==, "opus");
+
+    for (i = 0; i < log.count && i < 8; i++)
+        g_free(log.models[i]);
+}
+
 /*
  * The reported bug, end to end.
  *
@@ -1824,6 +1954,10 @@ main(int argc, char *argv[])
                     test_session_watchdog_cancels_stuck_turn);
     g_test_add_func("/session/turn-started/fires-at-drain-not-enqueue",
                     test_session_turn_started_fires_at_drain);
+    g_test_add_func("/session/turn-model/one-turn",
+                    test_session_turn_model_is_one_turn);
+    g_test_add_func("/session/turn-model/keeps-a-later-change",
+                    test_session_turn_model_keeps_a_later_change);
 
     return g_test_run();
 }
