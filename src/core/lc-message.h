@@ -129,6 +129,66 @@ void          lc_inbound_message_set_session_peer(LcInboundMessage *msg,
 const gchar * lc_inbound_message_get_session_peer(const LcInboundMessage *msg);
 
 /**
+ * lc_inbound_message_set_model:
+ * @msg: an #LcInboundMessage
+ * @model: (nullable): the model the turn this message starts runs on, or
+ *   %NULL (or "") for the session's own
+ *
+ * A model for one turn: applied by the session when the turn for this
+ * message is taken off its queue, and put back when that turn ends --
+ * unless something else changed the model in the meantime, in which
+ * case that change stands.  Applied at the drain rather than when the
+ * message arrives, because a session queues messages and runs one turn
+ * per message: a model set on arrival describes whichever turn runs
+ * next, which for a busy session is somebody else's.
+ *
+ * A model name, not a provider: it is handed to the session's current
+ * CLI client as it is.  The caller checks that the provider can run it.
+ *
+ * Since: 0.28.0
+ */
+void          lc_inbound_message_set_model(LcInboundMessage *msg,
+                                           const gchar      *model);
+
+/**
+ * lc_inbound_message_get_model:
+ * @msg: an #LcInboundMessage
+ *
+ * Returns: (transfer none) (nullable): the per-turn model set with
+ *   lc_inbound_message_set_model(), or %NULL
+ *
+ * Since: 0.28.0
+ */
+const gchar * lc_inbound_message_get_model(const LcInboundMessage *msg);
+
+/**
+ * lc_inbound_message_set_overrides_allowed:
+ * @msg: an #LcInboundMessage
+ * @allowed: whether a `$OVERRIDE(...)` directive in the body is honoured
+ *
+ * Whether the body may carry a `$OVERRIDE(...)` directive.  Allowed by
+ * default, so every channel behaves as before; a channel that relays
+ * text written by somebody other than the person it is acting for --
+ * clawtilla delivering one agent's message to another -- refuses it,
+ * since otherwise the relayed text chooses the recipient's model.  A
+ * refused directive is left in the body as text and has no effect.
+ *
+ * Since: 0.28.0
+ */
+void          lc_inbound_message_set_overrides_allowed(LcInboundMessage *msg,
+                                                       gboolean          allowed);
+
+/**
+ * lc_inbound_message_get_overrides_allowed:
+ * @msg: an #LcInboundMessage
+ *
+ * Returns: whether a `$OVERRIDE(...)` directive in the body is honoured
+ *
+ * Since: 0.28.0
+ */
+gboolean      lc_inbound_message_get_overrides_allowed(const LcInboundMessage *msg);
+
+/**
  * lc_outbound_message_new:
  * @channel_id: the target channel identifier
  * @target_room: (nullable): the target room identifier

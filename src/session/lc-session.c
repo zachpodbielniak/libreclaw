@@ -128,6 +128,14 @@ struct _LcSession
     /* Model fallback chain */
     GStrv                model_chain;     /* NULL = use single model only */
 
+    /*
+     * A per-turn model (lc_inbound_message_set_model()): what the model
+     * was before the running turn switched it, and what the turn switched
+     * it to.  Both NULL when the running turn uses the session's own.
+     */
+    gchar               *turn_model_saved;
+    gchar               *turn_model;
+
     /* Conversation metadata */
     gchar               *sender;          /* who started this conversation */
     gchar               *channel;         /* channel name (e.g. "matrix") */
@@ -585,6 +593,8 @@ lc_session_finalize(GObject *object)
 
     g_free(self->session_key);
     g_free(self->model);
+    g_free(self->turn_model_saved);
+    g_free(self->turn_model);
     g_free(self->system_prompt);
     g_free(self->workspace);
     g_free(self->prompt_suffix);
@@ -2644,6 +2654,49 @@ on_turn_watchdog_expired(gpointer user_data)
  * the current AI call, invokes the original caller's callback and
  * then drains the next message from the queue.
  */
+/*
+ * turn_model_begin:
+ *
+ * Switches the session to @model for the turn that is starting,
+ * remembering what it was.  %NULL or the current model changes nothing.
+ */
+static void
+turn_model_begin(LcSession *self, const gchar *model)
+{
+    g_clear_pointer(&self->turn_model_saved, g_free);
+    g_clear_pointer(&self->turn_model, g_free);
+
+    if (model == NULL || *model == '\0' || g_strcmp0(model, self->model) == 0)
+        return;
+
+    self->turn_model_saved = g_strdup(self->model);
+    self->turn_model = g_strdup(model);
+    g_debug("session %s: this turn runs on '%s' (was '%s')",
+            self->session_key, model,
+            self->model != NULL ? self->model : "(none)");
+    lc_session_set_model(self, model);
+}
+
+/*
+ * turn_model_end:
+ *
+ * Puts back the model a per-turn override replaced -- but only while
+ * the session is still on the turn's model.  Messages keep arriving
+ * during a turn, and each re-applies the agent's baseline (and any
+ * per-room or $OVERRIDE model of its own); restoring over that would
+ * replace the next message's model with a stale one.
+ */
+static void
+turn_model_end(LcSession *self)
+{
+    if (self->turn_model != NULL && self->turn_model_saved != NULL &&
+        g_strcmp0(self->model, self->turn_model) == 0)
+        lc_session_set_model(self, self->turn_model_saved);
+
+    g_clear_pointer(&self->turn_model_saved, g_free);
+    g_clear_pointer(&self->turn_model, g_free);
+}
+
 static void
 on_internal_process_finish(
     GObject      *source,
@@ -2658,6 +2711,9 @@ on_internal_process_finish(
 
     /* Mark processing as done so drain_next_message can fire */
     self->processing = FALSE;
+
+    /* the model a per-turn override replaced, back before the next turn */
+    turn_model_end(self);
 
     /* Invoke the original caller's callback */
     if (qm != NULL && qm->cb != NULL)
@@ -2718,6 +2774,14 @@ drain_next_message(LcSession *self)
         lc_inbound_message_get_room_id(qm->msg) != NULL)
         ai_cli_client_set_env(self->ai_client, "CLAWTILLA_ROOM_ID",
                               lc_inbound_message_get_room_id(qm->msg));
+
+    /*
+     * A model for this turn only, for the same enqueue-versus-drain
+     * reason: set when the message arrived, it would describe whichever
+     * turn ran next, which for a busy session is another message's.  Put
+     * back in on_internal_process_finish().
+     */
+    turn_model_begin(self, lc_inbound_message_get_model(qm->msg));
 
     /*
      * The same enqueue-versus-drain distinction as the environment
