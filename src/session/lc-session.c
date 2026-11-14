@@ -3870,13 +3870,18 @@ session_try_steer(LcSession *self, QueuedMessage *qm)
 
     message_id = lc_inbound_message_get_message_id(qm->msg);
 
-    if (!lc_inbound_message_get_steer(qm->msg) || message_id == NULL)
+    if (message_id == NULL)
         return FALSE;
 
     /*
      * Steered before: the words are already in a turn, and this is the
-     * sender asking again -- after its own restart, or ours.  Answered
-     * with what it had and not delivered a second time.
+     * sender delivering them again -- after its own restart or ours, or a
+     * rescue that handed the turn they joined back to be rerun.  Whether
+     * or not this delivery asks to steer, they are answered with what
+     * they had and not run a second time: the conversation the CLI
+     * resumes already holds them.  Reported either way, so the sender's
+     * record of the delivery is settled rather than left to be taken by
+     * the next turn.
      */
     already = self->steer_journal != NULL
         ? lc_steer_journal_lookup(self->steer_journal, message_id) : NULL;
@@ -3885,6 +3890,9 @@ session_try_steer(LcSession *self, QueuedMessage *qm)
         session_finish_steered(self, qm, already);
         return TRUE;
     }
+
+    if (!lc_inbound_message_get_steer(qm->msg))
+        return FALSE;
 
     g_mutex_lock(&self->step_lock);
     if (self->steer_client != NULL)

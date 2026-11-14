@@ -634,6 +634,26 @@ test_steer_once_across_restart(Fixture *fx, gconstpointer data)
     stdin_log = read_file(fx, "stdin.log");
     g_assert_cmpuint(count_lines(stdin_log), ==, 2);
 
+    /*
+     * Delivered again *without* asking to steer -- a rescue handing the
+     * turn back, or a replay finding no turn to steer into -- it is
+     * still not run: the resumed conversation already holds it.
+     */
+    {
+        TurnResult plain = { FALSE, NULL, NULL };
+        SteerReport *report;
+        guint before = fx->reports->len;
+
+        send(fx, "room-a", "m-2", FALSE, "steer me once", &plain);
+        pump_until(&plain.done);
+        g_assert_error(plain.error, LC_ERROR, LC_ERROR_STEERED);
+        g_assert_cmpuint(fx->reports->len, ==, before + 1);
+        report = g_ptr_array_index(fx->reports, fx->reports->len - 1);
+        g_assert_cmpstr(report->outcome, ==, "delivered");
+        g_assert_false(report->asked);
+        turn_result_clear(&plain);
+    }
+
     /* Recording the same id again writes nothing new. */
     g_assert_true(lc_steer_journal_record(reloaded, "m-2", "x", "delivered",
                                           NULL));
