@@ -380,6 +380,40 @@ gint
 lc_config_get_ai_process_timeout_ms(LcConfig *self);
 
 /**
+ * lc_config_get_ai_steer:
+ * @self: an #LcConfig
+ *
+ * Returns "ai.steer": whether a message that asks to steer may be
+ * handed to the turn its session is running (lc_session_set_steer_enabled()),
+ * on a channel that can ask (%LC_CHANNEL_CAPABILITY_STEER).  A channel's
+ * own "steer_enabled" overrides it for that channel.
+ *
+ * Returns: the configured value, %TRUE when absent
+ *
+ * Since: 0.30.0
+ */
+gboolean
+lc_config_get_ai_steer(LcConfig *self);
+
+/**
+ * lc_config_get_ai_codex_transport:
+ * @self: an #LcConfig
+ *
+ * Returns "ai.codex.transport": how a codex-cli client talks to codex.
+ * "exec" (the default) runs `codex exec --json`, which cannot be
+ * steered.  "app-server" runs `codex app-server` over JSON-RPC, which
+ * can (`turn/steer`) -- but has only been tested against a scripted
+ * stand-in, never a real codex, so it is opt-in.  Anything else is
+ * reported and read as "exec".
+ *
+ * Returns: (transfer none): "exec" or "app-server"
+ *
+ * Since: 0.30.0
+ */
+const gchar *
+lc_config_get_ai_codex_transport(LcConfig *self);
+
+/**
  * lc_config_get_session_watchdog_timeout_seconds:
  * @self: an #LcConfig
  *

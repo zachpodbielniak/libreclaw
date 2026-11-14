@@ -76,6 +76,7 @@ PUBLIC_HEADERS = \
 	$(SRCDIR)/session/lc-session-manager.h \
 	$(SRCDIR)/session/lc-session-mcp.h \
 	$(SRCDIR)/session/lc-message-tracker.h \
+	$(SRCDIR)/session/lc-steer-journal.h \
 	$(SRCDIR)/config/lc-config.h \
 	$(SRCDIR)/config/lc-room-config.h \
 	$(SRCDIR)/config/lc-provider-config.h \
@@ -160,6 +161,7 @@ LIB_SOURCES = \
 	$(SRCDIR)/session/lc-session-manager.c \
 	$(SRCDIR)/session/lc-session-mcp.c \
 	$(SRCDIR)/session/lc-message-tracker.c \
+	$(SRCDIR)/session/lc-steer-journal.c \
 	$(SRCDIR)/config/lc-config.c \
 	$(SRCDIR)/config/lc-room-config.c \
 	$(SRCDIR)/config/lc-provider-config.c \

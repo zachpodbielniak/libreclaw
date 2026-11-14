@@ -157,6 +157,10 @@ typedef enum {
   *   which says only that something is happening.  Declared by the
   *   channels whose far end can show a step without it landing in the
   *   conversation as a message somebody has to read.
+  * @LC_CHANNEL_CAPABILITY_STEER: the far end can ask for a message to be
+  *   steered into the turn its session is running
+  *   (lc_inbound_message_set_steer()) and be told what became of it
+  *   (lc_channel_send_steered()).  Since 0.30.0.
   *
   * Bitfield flags declaring what optional features a channel supports.
  * Channels return these from lc_channel_get_capabilities() so callers
@@ -174,7 +178,8 @@ typedef enum /*< flags >*/ {
     LC_CHANNEL_CAPABILITY_POLLS       = 1 << 7,
     LC_CHANNEL_CAPABILITY_SEND_TEXT   = 1 << 8,
     LC_CHANNEL_CAPABILITY_SEND_HTML   = 1 << 9,
-    LC_CHANNEL_CAPABILITY_STEPS       = 1 << 10
+    LC_CHANNEL_CAPABILITY_STEPS       = 1 << 10,
+    LC_CHANNEL_CAPABILITY_STEER       = 1 << 11
 } LcChannelCapability;
 
 /**

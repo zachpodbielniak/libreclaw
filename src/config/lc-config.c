@@ -1094,6 +1094,66 @@ lc_config_get_ai_process_timeout_ms(LcConfig *self)
     return MAX(read_nonneg_int_member(ai, "process_timeout_ms"), 0);
 }
 
+gboolean
+lc_config_get_ai_steer(LcConfig *self)
+{
+    YamlMapping *ai;
+    const gchar *val;
+
+    g_return_val_if_fail(LC_IS_CONFIG(self), TRUE);
+
+    if (self->root == NULL)
+        return TRUE;
+
+    ai = yaml_mapping_get_mapping_member(self->root, "ai");
+    if (ai == NULL || !yaml_mapping_has_member(ai, "steer"))
+        return TRUE;
+
+    val = yaml_mapping_get_string_member(ai, "steer");
+    if (val == NULL)
+        return TRUE;
+
+    /* Anything but an explicit no leaves it on, as an absent key does. */
+    return !(g_ascii_strcasecmp(val, "false") == 0 ||
+             g_ascii_strcasecmp(val, "no") == 0 ||
+             g_ascii_strcasecmp(val, "off") == 0 ||
+             g_strcmp0(val, "0") == 0);
+}
+
+const gchar *
+lc_config_get_ai_codex_transport(LcConfig *self)
+{
+    YamlMapping *ai;
+    YamlMapping *codex;
+    const gchar *val;
+
+    g_return_val_if_fail(LC_IS_CONFIG(self), "exec");
+
+    if (self->root == NULL)
+        return "exec";
+
+    ai = yaml_mapping_get_mapping_member(self->root, "ai");
+    codex = ai != NULL ? yaml_mapping_get_mapping_member(ai, "codex") : NULL;
+    val = codex != NULL
+        ? yaml_mapping_get_string_member(codex, "transport") : NULL;
+
+    /*
+     * Only the one other value is honoured.  app-server is built from
+     * codex's published protocol and has not been run against a real
+     * codex (ai-glib docs/steering.org), so a typo must not turn it on
+     * -- and must not silently mean exec either: it is reported.
+     */
+    if (val == NULL || g_strcmp0(val, "exec") == 0)
+        return "exec";
+
+    if (g_strcmp0(val, "app-server") == 0)
+        return "app-server";
+
+    g_warning("config: ai.codex.transport '%s' is not exec or app-server; "
+              "using exec", val);
+    return "exec";
+}
+
 gint
 lc_config_get_session_watchdog_timeout_seconds(LcConfig *self)
 {

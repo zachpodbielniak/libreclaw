@@ -423,6 +423,56 @@ test_apply_config_on_non_tmux_client(Fixture       *f,
     g_assert_cmpint(ai_cli_client_get_process_timeout_ms(client), ==, 0);
 }
 
+/*
+ * ai.codex.transport: exec unless app-server is asked for, and taking
+ * the key out (or misspelling it) puts a client back on exec -- only
+ * app-server can steer, and it is unverified against a real codex.
+ * ai.steer defaults on.
+ */
+static void
+test_apply_config_codex_transport(Fixture       *f,
+                                  gconstpointer  user_data)
+{
+    g_autoptr(LcConfig) config = NULL;
+    g_autoptr(AiCliClient) client = NULL;
+
+    (void)user_data;
+
+    client = lc_client_factory_new("codex-cli", "m", NULL, NULL, FALSE);
+
+    config = load_yaml(f, BASE_AGENT
+        "ai:\n"
+        "  codex:\n"
+        "    transport: app-server\n");
+    g_assert_cmpstr(lc_config_get_ai_codex_transport(config), ==,
+                    "app-server");
+    g_assert_true(lc_config_get_ai_steer(config));
+    lc_client_factory_apply_config(client, config);
+    g_assert_cmpstr(ai_codex_cli_client_get_transport(
+                        AI_CODEX_CLI_CLIENT(client)), ==, "app-server");
+    g_assert_true(ai_steerable_can_steer(AI_STEERABLE(client)));
+
+    g_clear_object(&config);
+    config = load_yaml(f, BASE_AGENT "ai:\n  steer: false\n");
+    g_assert_false(lc_config_get_ai_steer(config));
+    lc_client_factory_apply_config(client, config);
+    g_assert_cmpstr(ai_codex_cli_client_get_transport(
+                        AI_CODEX_CLI_CLIENT(client)), ==, "exec");
+    g_assert_false(ai_steerable_can_steer(AI_STEERABLE(client)));
+
+    g_clear_object(&config);
+    config = load_yaml(f, BASE_AGENT
+        "ai:\n"
+        "  codex:\n"
+        "    transport: appserver\n");
+    g_test_expect_message("LibreClaw", G_LOG_LEVEL_WARNING,
+                          "*ai.codex.transport 'appserver'*");
+    lc_client_factory_apply_config(client, config);
+    g_test_assert_expected_messages();
+    g_assert_cmpstr(ai_codex_cli_client_get_transport(
+                        AI_CODEX_CLI_CLIENT(client)), ==, "exec");
+}
+
 /* NULL for either argument is a no-op, so no caller needs a guard. */
 static void
 test_apply_config_null_safe(Fixture       *f,
@@ -469,6 +519,9 @@ main(int argc, char *argv[])
                fixture_teardown);
     g_test_add("/lc/client-factory/apply/non-tmux-client", Fixture, NULL,
                fixture_setup, test_apply_config_on_non_tmux_client,
+               fixture_teardown);
+    g_test_add("/lc/client-factory/apply/codex-transport", Fixture, NULL,
+               fixture_setup, test_apply_config_codex_transport,
                fixture_teardown);
     g_test_add("/lc/client-factory/apply/null-safe", Fixture, NULL,
                fixture_setup, test_apply_config_null_safe,

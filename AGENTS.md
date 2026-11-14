@@ -240,6 +240,42 @@ per connection on first use; `LcBridgeClient` resets its endpoint
 `McpServer`s on every reconnect so they accept the new channel's
 `initialize`.  See docs/bridge.org, "MCP handshake".
 
+### Steering: words into a running turn (Since 0.30.0)
+
+A message with `steer: true` and a `message_id` (clawtilla's
+`chat.message_in`) for a session whose turn is running is handed to that
+turn through ai-glib's `AiSteerable` instead of queued
+(`session_try_steer()` in `lc-session.c`).  See docs/bridge.org,
+"Steering", and ai-glib's docs/steering.org.
+
+- **The tri-state.** `REFUSED` means provably not delivered: report it,
+  then queue as before.  `DELIVERED` *and* `INDETERMINATE` mean the turn
+  took the words (or may have): record them in the steer journal, report,
+  and finish the message with `LC_ERROR_STEERED` -- never queue them.
+  Running the same words twice is the one mistake steering must never make.
+- **Report before queueing.** `::message-steered` fires before a refused
+  message is queued, so `chat.steered` precedes the `chat.typing` of the
+  message's own turn on the socket.  clawtilla depends on that order.
+- **The steer journal** (`LcSteerJournal`, `<persist_dir>/steered.yaml`)
+  is the restart marker: a message id it holds is answered with its
+  first outcome and never delivered again.
+- **Only a streamed turn steers.** A steering session streams every turn
+  (`session_chat_blocking()`); the one-shot `ai_cli_client_chat_sync()`
+  has nothing to steer into.  `AiClaudeCodeClient:steerable` is set by
+  `session_apply_steerable()` on every client the session builds.
+- **The room check.** Under `LC_ROUTING_MODE_AGENT` one session serves
+  every room; a steer for another room's turn is refused.
+- **Test fakes must not read stdin to EOF before answering.** A steerable
+  streamed turn keeps the CLI's stdin open until the `result` line, so
+  `#!/bin/sh\ncat > file` then answer waits for ever.  Read a line at a
+  time (`IFS= read -r`) and answer in stream-json, as
+  `tests/test-session-steer.c` does; read to EOF only *after* answering,
+  so a run that forgot to close stdin fails on the process deadline.
+  Sessions that never call `lc_session_set_steer_enabled()` keep the old
+  shape, which is why the older fakes in `test-session.c` still work.
+- **codex.** `ai.codex.transport: app-server` is opt-in: ai-glib's
+  app-server transport is unverified against a real codex.
+
 ## Things to NEVER Do
 
 - Run `local_postgres drop`

@@ -239,6 +239,7 @@ struct _LcApp {
     LcSessionManager *session_manager;
     LcChannelManager *channel_manager;
     LcMessageTracker *message_tracker;
+    LcSteerJournal   *steer_journal;    /* messages steered into a turn */
     LcRouter         *router;
     LcPluginManager  *plugin_manager;
     LcCronScheduler  *cron_scheduler;
@@ -1290,6 +1291,48 @@ turn_typing_stop(
 }
 
 /* ------------------------------------------------------------------ */
+/* Steering                                                            */
+/* ------------------------------------------------------------------ */
+
+/*
+ * What became of a message that asked to steer, back to the channel it
+ * came from -- the far end parked that message's description when it
+ * asked, and only this says whether to fold it into the running turn
+ * or let the message's own turn take it.  Also audited, since a steered
+ * message leaves no turn of its own behind to show it was handled.
+ */
+static void
+on_session_message_steered(
+    LcSession        *session,
+    LcInboundMessage *msg,
+    const gchar      *outcome,
+    const gchar      *reason,
+    gboolean          asked,
+    gpointer          user_data
+){
+    LcApp     *self = (LcApp *)user_data;
+    LcChannel *channel;
+
+    if (self->audit_log != NULL)
+        lc_audit_log_record(self->audit_log, "message_steered",
+                            lc_inbound_message_get_channel_id(msg),
+                            lc_inbound_message_get_room_id(msg),
+                            lc_inbound_message_get_sender_id(msg),
+                            lc_session_get_session_key(session),
+                            outcome);
+
+    channel = lc_channel_manager_get_channel(
+        self->channel_manager, lc_inbound_message_get_channel_id(msg));
+
+    if (channel == NULL || lc_inbound_message_get_message_id(msg) == NULL)
+        return;
+
+    lc_channel_send_steered(channel, lc_inbound_message_get_room_id(msg),
+                            lc_inbound_message_get_message_id(msg),
+                            outcome, reason, asked);
+}
+
+/* ------------------------------------------------------------------ */
 /* Turn steps                                                          */
 /* ------------------------------------------------------------------ */
 
@@ -1585,6 +1628,7 @@ lc_app_dispose(GObject *object)
     g_clear_object(&self->session_manager);
     g_clear_object(&self->channel_manager);
     g_clear_object(&self->message_tracker);
+    g_clear_object(&self->steer_journal);
     g_clear_object(&self->router);
 
     if (self->plugin_manager != NULL)
@@ -3113,6 +3157,32 @@ lc_app_run(LcApp *self)
                 g_error_free(mt_error);
             }
         }
+    }
+
+    /*
+     * ---- 3c. The steer journal ----
+     *
+     * Beside the tracker, in the persist directory, because the two
+     * answer the same question from opposite sides after a restart: the
+     * tracker resumes a turn that was cut, and the journal keeps words
+     * that were steered *into* a turn from being delivered again.  No
+     * persist directory, no file -- the journal still dedups within
+     * this run.
+     */
+    {
+        const gchar *persist_dir;
+        g_autofree gchar *journal_path = NULL;
+        g_autoptr(GError) journal_error = NULL;
+
+        persist_dir = lc_config_get_session_persist_dir(self->config);
+        if (persist_dir != NULL)
+            journal_path = g_build_filename(persist_dir,
+                                            LC_STEER_JOURNAL_FILENAME, NULL);
+
+        self->steer_journal = lc_steer_journal_new(journal_path);
+        if (!lc_steer_journal_load(self->steer_journal, &journal_error))
+            g_warning("Failed to load the steer journal: %s",
+                      journal_error->message);
     }
 
     /* ---- 4. Create channel manager ---- */
@@ -5947,6 +6017,8 @@ process_msg_after_stt(SttCtx *ctx, gchar *transcript)
                          G_CALLBACK(on_session_turn_started), self);
         g_signal_connect(session, "turn-step",
                          G_CALLBACK(on_session_turn_step), self);
+        g_signal_connect(session, "message-steered",
+                         G_CALLBACK(on_session_message_steered), self);
     }
 
     /*
@@ -5979,6 +6051,29 @@ process_msg_after_stt(SttCtx *ctx, gchar *transcript)
                 "steps_enabled", steps);
 
         lc_session_set_steps_enabled(session, steps);
+
+        /*
+         * Steering, decided the same two ways (Since 0.30.0): whether
+         * the channel can ask (and hear the answer) is a fact about the
+         * channel; whether it is wanted is ai.steer, and per channel
+         * steer_enabled over that.  Turning it on streams every turn of
+         * the session and keeps the CLI's stdin open for the length of
+         * one, so a channel that never asks pays none of it.
+         */
+        {
+            gboolean steer = step_channel != NULL &&
+                (lc_channel_get_capabilities(step_channel) &
+                 LC_CHANNEL_CAPABILITY_STEER) != 0;
+
+            if (steer && self->config != NULL)
+                steer = lc_config_get_channel_boolean(
+                    self->config,
+                    lc_inbound_message_get_channel_id(filtered_msg),
+                    "steer_enabled", lc_config_get_ai_steer(self->config));
+
+            lc_session_set_steer_enabled(session, steer);
+            lc_session_set_steer_journal(session, self->steer_journal);
+        }
     }
 
     /* Populate session metadata on first use */
@@ -8282,6 +8377,28 @@ on_process_message_finish(
     if (app == NULL)
         goto out;
 
+    outbound = lc_session_process_message_finish(session, result, &error);
+
+    /*
+     * Steered into the turn that was already running (Since 0.30.0).
+     * That turn is still going: its typing indicator, its cancellable
+     * and its answer are its own, and the answer it writes answers
+     * this message too.  So nothing of the turn's is touched here --
+     * only this message's own bookkeeping ends, the tracker entry
+     * first, since a restart must not resume words that are already
+     * inside another turn.
+     */
+    if (g_error_matches(error, LC_ERROR, LC_ERROR_STEERED)) {
+        stop_progress_timer(data);
+
+        if (data->tracked_message_id != NULL)
+            lc_message_tracker_remove(app->message_tracker,
+                                       data->tracked_message_id);
+
+        g_clear_error(&error);
+        goto out;
+    }
+
     /* Stop the turn's typing indicator -- response is ready or failed */
     turn_typing_stop(app, session);
 
@@ -8298,7 +8415,6 @@ on_process_message_finish(
     g_hash_table_remove(app->session_cancellables,
                         lc_session_get_session_key(session));
 
-    outbound = lc_session_process_message_finish(session, result, &error);
     if (outbound == NULL && error != NULL) {
         const gchar  *err_msg = error->message;
         g_autofree gchar *user_msg = NULL;

@@ -313,6 +313,19 @@ lc_client_factory_apply_config(AiCliClient *client,
     }
 
     /*
+     * ai.codex.transport (Since 0.30.0): exec unless app-server is asked
+     * for.  Always applied, so taking the key out puts a reused client
+     * back on exec.  Only app-server can steer.
+     */
+    if (AI_IS_CODEX_CLI_CLIENT(client))
+        ai_codex_cli_client_set_transport(
+            AI_CODEX_CLI_CLIENT(client),
+            g_strcmp0(lc_config_get_ai_codex_transport(config),
+                      "app-server") == 0
+                ? AI_CODEX_CLI_TRANSPORT_APP_SERVER
+                : AI_CODEX_CLI_TRANSPORT_EXEC);
+
+    /*
      * This covers synchronous and streaming subprocesses. Always apply
      * the resolved default too: removing an explicit limit must clear
      * it on a reused client. The tmux client has its own inactivity and

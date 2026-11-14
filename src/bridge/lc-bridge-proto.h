@@ -73,6 +73,13 @@ G_BEGIN_DECLS
  *   limit, a sign-out, an outage), or came back to its own.  The payload
  *   is lc_failover_to_json().  Like a step, telemetry, never a message.
  *   Since: 0.29.0
+ * @LC_BRIDGE_FRAME_CHAT_STEERED: Client → server: what became of a
+ *   chat.message_in that asked to steer (`steer: true`): its
+ *   `message_id`, the `room_id`, and `outcome` -- "delivered" or
+ *   "indeterminate" (the running turn took it; it starts no turn of its
+ *   own) or "refused" (queued as an ordinary message), with a `reason`
+ *   when refused.  Sent before anything the refused message's own turn
+ *   sends.  Since: 0.30.0
  *   the list of MCP endpoints the client exposes
  *
  * Enumeration of bridge frame kinds, derived from the "kind" string
@@ -97,7 +104,8 @@ typedef enum {
     LC_BRIDGE_FRAME_MCP_NOTIFY,
     LC_BRIDGE_FRAME_MCP_ENDPOINTS_CHANGED,
     LC_BRIDGE_FRAME_CHAT_STEP,
-    LC_BRIDGE_FRAME_AGENT_FAILOVER
+    LC_BRIDGE_FRAME_AGENT_FAILOVER,
+    LC_BRIDGE_FRAME_CHAT_STEERED
 } LcBridgeFrameKind;
 
 /**

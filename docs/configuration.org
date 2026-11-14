@@ -297,6 +297,29 @@ ai:
   config_dir: "/home/me/.claude-work"
 #+end_src
 
+*** Steering (=ai.steer=, =ai.codex.transport=) (Since 0.30.0)
+A message for a session whose turn is running can be handed to that turn instead of queued behind it, when the channel asks for it (only the clawtilla channel does: =steer: true= on =chat.message_in=; see [[file:bridge.org][bridge.org]], "Steering").
+
+| Key                  | Type   | Default  | Description |
+|----------------------+--------+----------+-------------|
+| =ai.steer=           | bool   | =true=   | Whether sessions on a channel that can ask may steer at all. Off, every message is queued as before. A channel's own =steer_enabled= (=channels.<id>.steer_enabled=) overrides it for that channel. |
+| =ai.codex.transport= | string | ="exec"= | How a =codex-cli= client talks to codex. =exec= runs =codex exec --json=, which cannot be steered. =app-server= runs =codex app-server= (JSON-RPC over stdio), which can (=turn/steer=). Anything else is reported and read as =exec=. |
+
+- *What turning it on costs.* A session that may steer runs every turn through the streaming path (ai-glib's =AiStreamable=), since only a streamed Claude Code turn has anything to steer into, and its Claude Code client keeps the CLI's stdin open for the length of a turn (=AiClaudeCodeClient:steerable=). A stand-in for =claude= that reads stdin to EOF before answering --- the usual test double --- waits for ever under it; libreclaw's own fakes read a line at a time (=tests/test-session-steer.c=).
+- *app-server is unverified.* ai-glib built the codex =app-server= transport from codex's published protocol and has run it only against a scripted stand-in. It is opt-in for that reason. Check it against your codex with ai-glib's =examples/steer-codex-app-server= before relying on it.
+- *What a steered message is.* The words go in with the same sender header a turn's prompt carries, without =pre_prompt= hook output or the prompt suffix, which belong to a turn. The message ends with =LC_ERROR_STEERED= and no reply of its own: the running turn's answer answers both. It is recorded in =<session.persist_dir>/steered.yaml= (the steer journal), 0600, so a redelivery after a restart is answered from there and not delivered twice.
+- *What never steers.* A message for another room's turn (one session serves every room under the =agent= routing mode), a message with no id, and anything while no turn is running. Each is reported =refused= and queued.
+
+#+begin_src yaml
+ai:
+  steer: true            # the default
+  codex:
+    transport: "exec"    # or "app-server", opt-in
+channels:
+  clawtilla:
+    steer_enabled: true  # per channel, over ai.steer
+#+end_src
+
 *** Claude settings (=ai.claude.settings_path=) (Since 0.27.0)
 Extra Claude settings for claude-code and claude-code-tmux sessions, as a file path (or a JSON string): hooks, usually. claude-code passes them as =--settings=; claude-code-tmux already writes =--settings= for its readiness hooks and merges these in, appending hook arrays per event. A host that gates tool calls with a =PreToolUse= hook names its settings file here.
 

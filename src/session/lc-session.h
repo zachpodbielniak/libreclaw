@@ -890,4 +890,67 @@ lc_session_set_steps_enabled(LcSession *self, gboolean enabled);
 gboolean
 lc_session_get_steps_enabled(LcSession *self);
 
+/**
+ * lc_session_set_steer_enabled:
+ * @self: an #LcSession
+ * @enabled: whether a message may be steered into this session's
+ *   running turn
+ *
+ * Lets a message that asks (lc_inbound_message_set_steer()) be handed
+ * to the turn already running instead of queued behind it.
+ *
+ * Off by default.  Turning it on makes every turn a streamed one --
+ * only a streamed turn has anything to steer into -- and makes every
+ * client the session builds steerable where that is a choice
+ * (AiClaudeCodeClient:steerable, which keeps the CLI's stdin open for
+ * the length of a streamed turn).  The caller that knows whether the
+ * channel can ask is the one that decides, as with
+ * lc_session_set_steps_enabled().
+ *
+ * Since: 0.30.0
+ */
+void
+lc_session_set_steer_enabled(LcSession *self, gboolean enabled);
+
+/**
+ * lc_session_get_steer_enabled:
+ * @self: an #LcSession
+ *
+ * Returns: %TRUE if this session may steer
+ *
+ * Since: 0.30.0
+ */
+gboolean
+lc_session_get_steer_enabled(LcSession *self);
+
+/**
+ * lc_session_set_steer_journal:
+ * @self: an #LcSession
+ * @journal: (nullable): where steered messages are recorded
+ *
+ * The record that makes a steer happen once: a message whose id the
+ * journal holds is answered with the outcome it had and not delivered
+ * again.  Usually one per app, shared by every session.
+ *
+ * Since: 0.30.0
+ */
+void
+lc_session_set_steer_journal(LcSession      *self,
+                             LcSteerJournal *journal);
+
+/**
+ * lc_session_can_steer_now:
+ * @self: an #LcSession
+ *
+ * Whether a message asking to steer would be handed to the running
+ * turn now: the session steers, a turn is running, and the engine it
+ * runs on can take input.  The engine may still refuse when asked.
+ *
+ * Returns: %TRUE if a steer would be attempted
+ *
+ * Since: 0.30.0
+ */
+gboolean
+lc_session_can_steer_now(LcSession *self);
+
 G_END_DECLS
