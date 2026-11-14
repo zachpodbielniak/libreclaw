@@ -170,6 +170,29 @@ struct _LcSession
     gint                 last_output_tokens; /* output tokens from last call */
     gint64               last_cost_micros;   /* provider's own figure, or -1 */
     gint                 last_stop_reason;   /* AiStopReason cast to gint */
+
+    /*
+     * Limit failover (Since 0.29.0).  The list is the app's, shared by
+     * every session, because a usage limit belongs to the account.  The
+     * rest is this session's position in it.
+     *
+     * Session ids are kept per login (CLI type plus config directory)
+     * because a session id means something only to the CLI and login
+     * that issued it: a Claude conversation id handed to codex, or to
+     * another Claude login, resumes nothing.  So moving to a fallback
+     * parks the primary's id, and coming back picks it up again -- the
+     * primary resumes its own conversation, and the fallback resumes
+     * its own on the next turn it takes.
+     */
+    LcFailover          *failover;           /* nullable, owned ref */
+    gint                 failover_index;     /* this turn's entry, -1 = not ours */
+    gchar               *cli_type;           /* what ai_client is */
+    gchar               *client_login;       /* login key ai_client was set up for */
+    GHashTable          *session_ids;        /* login key -> CLI session id */
+    gboolean             login_overridden;   /* a fallback's own login applies */
+    gchar               *login_override;     /* its directory; NULL = CLI default */
+    gchar               *login_override_type; /* the CLI type it is for */
+    GError              *turn_error;         /* the turn's error; step_lock */
 };
 
 /* Property identifiers */
@@ -269,7 +292,15 @@ session_apply_account(LcSession *self, GError **error)
     gpointer       dir;
     const gchar   *chosen = NULL;
 
-    if (self->config_dirs != NULL) {
+    /*
+     * A fallback carries its own login, which wins over the per-type
+     * table: the table is the primary's, and a pay-per-use key on the
+     * same CLI is the case where the two differ.
+     */
+    if (self->login_overridden &&
+        g_strcmp0(self->cli_type, self->login_override_type) == 0) {
+        chosen = self->login_override;
+    } else if (self->config_dirs != NULL) {
         g_hash_table_iter_init(&iter, self->config_dirs);
         while (g_hash_table_iter_next(&iter, &type, &dir)) {
             if (lc_client_factory_matches_type(self->ai_client, type)) {
@@ -412,6 +443,36 @@ session_apply_mcp_config(LcSession *self)
  * smart routing, and a per-branch copy is how a setting goes missing
  * after the first swap.
  */
+/*
+ * The login a client of @cli_type is set up for, as session_apply_account()
+ * chooses it.
+ */
+static const gchar *
+session_config_dir_for(LcSession *self, const gchar *cli_type)
+{
+    /*
+     * Only for the fallback's own CLI.  lc-app swaps the session back to
+     * the agent's configured provider as each message arrives, and that
+     * client must be built on the primary's login, not the fallback's.
+     */
+    if (self->login_overridden &&
+        g_strcmp0(cli_type, self->login_override_type) == 0)
+        return self->login_override;
+
+    if (self->config_dirs == NULL)
+        return NULL;
+
+    return g_hash_table_lookup(self->config_dirs, cli_type);
+}
+
+static gchar *
+session_login_key(const gchar *cli_type, const gchar *config_dir)
+{
+    return g_strdup_printf("%s\x1f%s",
+                           cli_type != NULL ? cli_type : "claude-code",
+                           config_dir != NULL ? config_dir : "");
+}
+
 static void
 session_apply_client_setup(LcSession *self)
 {
@@ -419,6 +480,10 @@ session_apply_client_setup(LcSession *self)
 
     if (self->ai_client == NULL)
         return;
+
+    g_free(self->client_login);
+    self->client_login = session_login_key(
+        self->cli_type, session_config_dir_for(self, self->cli_type));
 
     if (!session_apply_account(self, &error)) {
         g_warning("session %s: %s", self->session_key, error->message);
@@ -615,6 +680,13 @@ lc_session_finalize(GObject *object)
         g_unlink(self->endpoint_file);
     g_free(self->endpoint_file);
     g_clear_error(&self->setup_error);
+    g_clear_object(&self->failover);
+    g_free(self->cli_type);
+    g_free(self->client_login);
+    g_clear_pointer(&self->session_ids, g_hash_table_unref);
+    g_free(self->login_override);
+    g_free(self->login_override_type);
+    g_clear_error(&self->turn_error);
 
     if (self->watchdog_source != NULL) {
         g_source_destroy(self->watchdog_source);
@@ -759,6 +831,11 @@ lc_session_init(LcSession *self)
     self->turn_cancellable      = NULL;
     /* -1 rather than 0: nothing has been priced yet, which is not free. */
     self->last_cost_micros      = -1;
+    self->failover_index        = -1;
+    self->cli_type              = g_strdup("claude-code");
+    self->session_ids           = g_hash_table_new_full(g_str_hash,
+                                                        g_str_equal,
+                                                        g_free, g_free);
 }
 
 /* ========================================================================= */
@@ -839,6 +916,7 @@ lc_session_new(
     session_watch_client(self, AI_CLI_CLIENT(client));
 
     self->ai_client     = AI_CLI_CLIENT(client);
+    self->client_login  = session_login_key(self->cli_type, NULL);
     self->last_activity = g_get_real_time() / G_USEC_PER_SEC;
     self->created_at    = self->last_activity;
 
@@ -947,6 +1025,45 @@ lc_session_set_model_chain(
     self->model_chain = (models != NULL) ? g_strdupv(models) : NULL;
 }
 
+void
+lc_session_set_failover(LcSession  *self,
+                        LcFailover *failover)
+{
+    g_return_if_fail(LC_IS_SESSION(self));
+    g_return_if_fail(failover == NULL || LC_IS_FAILOVER(failover));
+
+    if (self->failover == failover)
+        return;
+
+    g_set_object(&self->failover, failover);
+
+    /*
+     * A new list -- a config reload -- starts this session on its own
+     * backend again.  Its own login applies from here; the next message
+     * lc-app hands over swaps the provider back to the configured one.
+     */
+    if (self->failover_index > 0) {
+        self->login_overridden = FALSE;
+        g_clear_pointer(&self->login_override, g_free);
+        g_clear_pointer(&self->login_override_type, g_free);
+    }
+    self->failover_index = -1;
+}
+
+LcFailover *
+lc_session_get_failover(LcSession *self)
+{
+    g_return_val_if_fail(LC_IS_SESSION(self), NULL);
+    return self->failover;
+}
+
+gint
+lc_session_get_failover_index(LcSession *self)
+{
+    g_return_val_if_fail(LC_IS_SESSION(self), -1);
+    return self->failover_index;
+}
+
 /*
  * lc_session_swap_cli_client:
  * @self: an #LcSession
@@ -967,9 +1084,14 @@ lc_session_swap_cli_client(
 ){
     AiCliClient *new_client;
     g_autofree gchar *saved_session_id = NULL;
+    g_autofree gchar *want_login = NULL;
+    const gchar *type;
 
     g_return_if_fail(LC_IS_SESSION(self));
     g_return_if_fail(model != NULL);
+
+    type = (cli_type != NULL) ? cli_type : "claude-code";
+    want_login = session_login_key(type, session_config_dir_for(self, type));
 
     /*
      * Skip the swap if the model and client type already match.
@@ -986,7 +1108,8 @@ lc_session_swap_cli_client(
          * session never matched its own client and rebuilt one for
          * every message.
          */
-        if (lc_client_factory_matches_type(self->ai_client, cli_type))
+        if (lc_client_factory_matches_type(self->ai_client, cli_type) &&
+            g_strcmp0(want_login, self->client_login) == 0)
             return;
     }
 
@@ -1000,8 +1123,26 @@ lc_session_swap_cli_client(
         const gchar *sid;
 
         sid = ai_cli_client_get_session_id(self->ai_client);
-        if (sid != NULL && sid[0] != '\0')
-            saved_session_id = g_strdup(sid);
+
+        /*
+         * Only within one login.  A session id is the issuing CLI's and
+         * login's alone, so a move to another one parks it under the old
+         * login and picks up whatever the new one had -- which is nothing
+         * the first time, and that is the context a cross-CLI failover
+         * loses.  Handing it across, as this used to, resumed nothing and
+         * read as the conversation being lost for no reason.
+         */
+        if (g_strcmp0(want_login, self->client_login) == 0) {
+            if (sid != NULL && sid[0] != '\0')
+                saved_session_id = g_strdup(sid);
+        } else {
+            if (sid != NULL && sid[0] != '\0' && self->client_login != NULL)
+                g_hash_table_replace(self->session_ids,
+                                     g_strdup(self->client_login),
+                                     g_strdup(sid));
+            saved_session_id = g_strdup(
+                g_hash_table_lookup(self->session_ids, want_login));
+        }
     }
 
     /* Disconnect old compaction signal if any */
@@ -1036,6 +1177,8 @@ lc_session_swap_cli_client(
     self->ai_client = new_client;
     g_free(self->model);
     self->model = g_strdup(model);
+    g_free(self->cli_type);
+    self->cli_type = g_strdup(type);
 
     /* Re-apply, once, for whichever branch above ran. */
     session_apply_client_setup(self);
@@ -2140,6 +2283,7 @@ process_message_thread_func(
      * each one in sequence.
      */
     if (response == NULL && self->model_chain != NULL &&
+        self->failover_index <= 0 &&
         is_retryable_error(error))
     {
         guint mi;
@@ -2222,6 +2366,19 @@ process_message_thread_func(
         } else {
             g_warning("Session '%s': AI call failed: %s",
                       self->session_key, error->message);
+        }
+
+        /*
+         * A copy for the failover list, which is consulted on the main
+         * thread when the task completes: the caller's callback is the
+         * only reader of the GTask's own error, and it may never run if
+         * the message goes to a fallback instead.
+         */
+        if (self->failover_index >= 0) {
+            g_mutex_lock(&self->step_lock);
+            g_clear_error(&self->turn_error);
+            self->turn_error = g_error_copy(error);
+            g_mutex_unlock(&self->step_lock);
         }
 
         self->state = LC_SESSION_STATE_ERROR;
@@ -2655,6 +2812,176 @@ on_turn_watchdog_expired(gpointer user_data)
  * then drains the next message from the queue.
  */
 /*
+ * session_switch_to_entry:
+ *
+ * Rebuilds the client for one entry of the failover list.  @own_login
+ * is TRUE for a fallback, whose login is its own, and FALSE for the
+ * primary, whose login is the per-type table lc-app fills.
+ *
+ * Through lc_session_swap_cli_client() rather than beside it, so the
+ * account, Claude settings and MCP servers every client gets are applied
+ * by the one function that already applies them -- and the session id
+ * is parked and picked up per login there too.
+ */
+static void
+session_switch_to_entry(LcSession             *self,
+                        const LcFailoverEntry *entry,
+                        gboolean               own_login)
+{
+    const gchar *model = lc_failover_entry_get_model(entry);
+    GObject *config;
+
+    self->login_overridden = own_login;
+    g_free(self->login_override);
+    self->login_override = own_login
+        ? g_strdup(lc_failover_entry_get_config_dir(entry)) : NULL;
+    g_free(self->login_override_type);
+    self->login_override_type = own_login
+        ? g_strdup(lc_failover_entry_get_provider(entry)) : NULL;
+
+    lc_session_swap_cli_client(self,
+                               model != NULL ? model : self->model,
+                               lc_failover_entry_get_provider(entry));
+
+    /*
+     * The tuning lc-app gives every client it swaps in (tmux knobs, the
+     * process timeout).  The session knows nothing of #LcConfig, so the
+     * failover list carries it.
+     */
+    config = lc_failover_get_client_config(self->failover);
+    if (config != NULL && LC_IS_CONFIG(config))
+        lc_client_factory_apply_config(self->ai_client, LC_CONFIG(config));
+}
+
+/*
+ * session_failover_route:
+ *
+ * Puts the turn about to start on the entry the failover list picks.
+ *
+ * Only a session on the primary's CLI is routed: one a per-room override
+ * moved to another provider is somebody's deliberate choice, and
+ * failover is about the agent's own backend.  A session already on a
+ * fallback stays the list's until it is back on the primary.
+ *
+ * Every entry held means nothing can take the turn, and it runs on the
+ * primary: the refusal it meets is then reported as the turn's error,
+ * which is the honest answer.
+ */
+static void
+session_failover_route(LcSession *self)
+{
+    const LcFailoverEntry *primary;
+    gint64 now;
+    gint pick;
+
+    if (self->failover == NULL ||
+        lc_failover_get_n_entries(self->failover) < 2) {
+        self->failover_index = -1;
+        return;
+    }
+
+    primary = lc_failover_get_entry(self->failover, 0);
+
+    if (self->failover_index <= 0 &&
+        g_strcmp0(self->cli_type, lc_failover_entry_get_provider(primary)) != 0) {
+        self->failover_index = -1;
+        return;
+    }
+
+    now = g_get_real_time() / G_USEC_PER_SEC;
+    pick = lc_failover_pick(self->failover, now);
+    if (pick < 0)
+        pick = 0;
+
+    if (pick == 0) {
+        if (self->failover_index > 0) {
+            g_message("Session '%s': back on the primary backend",
+                      self->session_key);
+            session_switch_to_entry(self, primary, FALSE);
+        }
+        self->failover_index = 0;
+        return;
+    }
+
+    if (pick != self->failover_index) {
+        g_autofree gchar *label = lc_failover_entry_label(
+            lc_failover_get_entry(self->failover, (guint)pick));
+
+        g_message("Session '%s': this turn runs on fallback %s",
+                  self->session_key, label);
+    }
+
+    session_switch_to_entry(self,
+                            lc_failover_get_entry(self->failover, (guint)pick),
+                            TRUE);
+    self->failover_index = pick;
+    lc_failover_note_routed(self->failover, (guint)pick);
+}
+
+/*
+ * session_failover_settle:
+ *
+ * The turn on the failover list's entry is over.  A success ends that
+ * entry's hold.  A refusal another backend could take holds the entry,
+ * and when the list has somewhere else to go the message goes back on
+ * the head of the queue for it -- the caller hears about the turn only
+ * from the backend that answered it.
+ *
+ * Returns: %TRUE when @qm was requeued and must not be completed
+ */
+static gboolean
+session_failover_settle(LcSession     *self,
+                        GAsyncResult  *result,
+                        QueuedMessage *qm)
+{
+    g_autoptr(GError) turn_error = NULL;
+    LcFailoverReason reason;
+    gint64 now;
+    gint64 reset = 0;
+    gint next;
+    guint index;
+
+    g_mutex_lock(&self->step_lock);
+    turn_error = g_steal_pointer(&self->turn_error);
+    g_mutex_unlock(&self->step_lock);
+
+    if (self->failover == NULL || self->failover_index < 0)
+        return FALSE;
+
+    index = (guint)self->failover_index;
+
+    if (!g_task_had_error(G_TASK(result))) {
+        lc_failover_note_success(self->failover, index);
+        return FALSE;
+    }
+
+    if (turn_error == NULL)
+        return FALSE;
+
+    now = g_get_real_time() / G_USEC_PER_SEC;
+    reason = lc_failover_classify(turn_error, now, &reset);
+    if (reason == LC_FAILOVER_REASON_NONE)
+        return FALSE;
+
+    lc_failover_note_refusal(self->failover, index, reason, reset, now);
+
+    next = lc_failover_pick(self->failover, now);
+    if (next < 0 || (guint)next == index || qm == NULL) {
+        g_message("Session '%s': %s, and no other backend in the failover "
+                  "list is free", self->session_key,
+                  lc_failover_reason_describe(reason));
+        return FALSE;
+    }
+
+    g_message("Session '%s': backend %s (%s); taking the message to the "
+              "next one", self->session_key,
+              lc_failover_reason_describe(reason), turn_error->message);
+
+    g_queue_push_head(self->message_queue, qm);
+    return TRUE;
+}
+
+/*
  * turn_model_begin:
  *
  * Switches the session to @model for the turn that is starting,
@@ -2715,6 +3042,15 @@ on_internal_process_finish(
     /* the model a per-turn override replaced, back before the next turn */
     turn_model_end(self);
 
+    /*
+     * A limit another backend can take over: the message goes back on
+     * the queue, and the next drain routes it to that backend.
+     */
+    if (session_failover_settle(self, result, qm)) {
+        drain_next_message(self);
+        return;
+    }
+
     /* Invoke the original caller's callback */
     if (qm != NULL && qm->cb != NULL)
         qm->cb(source, result, qm->data);
@@ -2750,6 +3086,13 @@ drain_next_message(LcSession *self)
     self->state      = LC_SESSION_STATE_PROCESSING;
 
     /*
+     * Which backend takes this turn, before anything below is set on
+     * the client: a move to a fallback builds a new one, and the room
+     * environment set on the old one would not come along.
+     */
+    session_failover_route(self);
+
+    /*
      * The room, into the CLI's environment.
      *
      * The MCP server the CLI spawns from .mcp.json is named per
@@ -2781,7 +3124,14 @@ drain_next_message(LcSession *self)
      * turn ran next, which for a busy session is another message's.  Put
      * back in on_internal_process_finish().
      */
-    turn_model_begin(self, lc_inbound_message_get_model(qm->msg));
+    /*
+     * Not on a fallback: a turn's model names a model of the agent's own
+     * backend, and handing "haiku" to codex is a refusal of its own.
+     */
+    if (self->failover_index > 0)
+        turn_model_begin(self, NULL);
+    else
+        turn_model_begin(self, lc_inbound_message_get_model(qm->msg));
 
     /*
      * The same enqueue-versus-drain distinction as the environment

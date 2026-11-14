@@ -330,6 +330,24 @@ lc_session_manager_set_model_chain(
 );
 
 /**
+ * lc_session_manager_set_failover:
+ * @self: an #LcSessionManager
+ * @failover: (nullable): the failover list, or %NULL for none
+ *
+ * Hands @failover to every session, the ones that exist and the ones
+ * created later (see lc_session_set_failover()).  One list for all of
+ * them, because a usage limit is the account's: when one conversation
+ * meets it, every other would too.
+ *
+ * Since: 0.29.0
+ */
+void
+lc_session_manager_set_failover(
+    LcSessionManager *self,
+    LcFailover       *failover
+);
+
+/**
  * lc_session_manager_set_prompt_suffix:
  * @self: an #LcSessionManager
  * @suffix: (nullable): text appended to every turn, or %NULL to clear

@@ -42,6 +42,7 @@
 
 #include <glib-object.h>
 #include <gio/gio.h>
+#include <json-glib/json-glib.h>
 
 G_BEGIN_DECLS
 
@@ -126,5 +127,21 @@ lc_clawtilla_channel_set_reconnect_backoff(LcClawtillaChannel *self,
  */
 const gchar *
 lc_clawtilla_channel_get_agent_id(LcClawtillaChannel *self);
+
+/**
+ * lc_clawtilla_channel_send_failover:
+ * @self: an #LcClawtillaChannel
+ * @payload: the state, from lc_failover_to_json()
+ *
+ * Tells clawtilla that the agent moved to a fallback backend, or came
+ * back to its own, as an `agent.failover` frame.  While the agent is on
+ * a fallback the payload is kept and sent again on every reconnect, so
+ * a restarted daemon still learns where the agent is.
+ *
+ * Since: 0.29.0
+ */
+void
+lc_clawtilla_channel_send_failover(LcClawtillaChannel *self,
+                                   JsonObject         *payload);
 
 G_END_DECLS

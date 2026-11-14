@@ -334,6 +334,36 @@ const gchar *
 lc_config_get_ai_claude_settings(LcConfig *self);
 
 /**
+ * lc_config_get_ai_fallbacks:
+ * @self: an #LcConfig
+ *
+ * Parses "ai.fallbacks", the ordered backends a conversation continues
+ * on when the agent's own refuses a turn on a usage limit, a rate limit,
+ * a sign-out or an outage.  Each entry is a mapping:
+ *
+ * |[
+ * ai:
+ *   fallbacks:
+ *     - provider: codex-cli          # required: the CLI
+ *       model: gpt-5.5               # required
+ *       config_dir: ~/.codex-backup  # optional: its login
+ *       pay_per_use: false           # optional: the login bills each use
+ * ]|
+ *
+ * Entries missing a provider or a model are skipped with a warning.
+ * Whether an entry is allowed at all -- not a duplicate, not another
+ * sign-in to the same subscription -- is decided by
+ * lc_failover_add_fallback(), not here.
+ *
+ * Returns: (transfer full) (element-type LcFailoverEntry): the entries,
+ *   empty when none are configured
+ *
+ * Since: 0.29.0
+ */
+GPtrArray *
+lc_config_get_ai_fallbacks(LcConfig *self);
+
+/**
  * lc_config_get_ai_process_timeout_ms:
  * @self: an #LcConfig
  *

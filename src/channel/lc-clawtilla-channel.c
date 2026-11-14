@@ -45,6 +45,8 @@ struct _LcClawtillaChannel {
     gboolean connected;
     gboolean shutting_down;
 
+    JsonObject *failover;      /* last agent.failover payload, for reconnects */
+
     guint reconnect_backoff;   /* base, seconds; 0 disables reconnection */
     guint reconnect_attempts;
     guint reconnect_source_id;
@@ -382,6 +384,20 @@ connect_now(LcClawtillaChannel *self, GError **error)
 
     self->connected = TRUE;
     start_read(self);
+
+    /*
+     * The daemon is restarted whenever its config changes, and a frame
+     * sent while it was away is gone -- so an agent still running on a
+     * fallback says so again on every new connection.  The state is a
+     * level, not an edge: the daemon learning it late is fine, never
+     * learning it is the bug.
+     */
+    if (self->failover != NULL) {
+        g_autoptr(GError) failover_error = NULL;
+
+        send_frame(self, LC_BRIDGE_FRAME_AGENT_FAILOVER, NULL,
+                   self->failover, &failover_error);
+    }
 
     g_signal_emit_by_name(LC_CHANNEL(self), "connection-changed", TRUE);
 
@@ -740,6 +756,7 @@ lc_clawtilla_channel_finalize(GObject *object)
     g_clear_pointer(&self->socket_path, g_free);
     g_clear_pointer(&self->agent_id, g_free);
     g_clear_pointer(&self->agent_name, g_free);
+    g_clear_pointer(&self->failover, json_object_unref);
 
     /*
      * The token is a shared secret, so it is wiped rather than merely
@@ -823,4 +840,35 @@ lc_clawtilla_channel_get_agent_id(LcClawtillaChannel *self)
     g_return_val_if_fail(LC_IS_CLAWTILLA_CHANNEL(self), NULL);
 
     return self->agent_id;
+}
+
+void
+lc_clawtilla_channel_send_failover(LcClawtillaChannel *self,
+                                   JsonObject         *payload)
+{
+    g_autoptr(GError) error = NULL;
+
+    g_return_if_fail(LC_IS_CLAWTILLA_CHANNEL(self));
+    g_return_if_fail(payload != NULL);
+
+    g_clear_pointer(&self->failover, json_object_unref);
+
+    /*
+     * Back on the primary is remembered as nothing: there is no state
+     * left to repeat on a reconnect, and a daemon that never heard the
+     * agent had left needs no news that it is back.
+     */
+    if (g_strcmp0(json_object_get_string_member_with_default(payload,
+                                                             "state", ""),
+                  "fallback") == 0)
+        self->failover = json_object_ref(payload);
+
+    if (!self->connected)
+        return;
+
+    /* Best effort, like a step: the reconnect resend is the backstop. */
+    if (!send_frame(self, LC_BRIDGE_FRAME_AGENT_FAILOVER, NULL, payload,
+                    &error))
+        g_debug("clawtilla channel: agent.failover not sent: %s",
+                error->message);
 }

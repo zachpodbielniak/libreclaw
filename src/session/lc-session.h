@@ -246,6 +246,53 @@ void lc_session_set_model_chain(LcSession   *self,
                                 const GStrv  models);
 
 /**
+ * lc_session_set_failover:
+ * @self: an #LcSession
+ * @failover: (nullable): the app's failover list, or %NULL for none
+ *
+ * Hands the session the ordered list of backends it continues on when
+ * its own refuses a turn on a usage limit, a rate limit, a sign-out or
+ * an outage (see #LcFailover).  The session routes each turn as it is
+ * taken off the queue, and puts a refused message back on the queue for
+ * the next backend rather than reporting the refusal.
+ *
+ * Different from the model chain: that retries other *models* of the
+ * same backend on transient errors, inside one turn; this moves the
+ * conversation to another *backend* -- possibly another CLI, whose
+ * session does not carry the conversation -- for as long as the limit
+ * holds.
+ *
+ * Since: 0.29.0
+ */
+void lc_session_set_failover(LcSession  *self,
+                             LcFailover *failover);
+
+/**
+ * lc_session_get_failover:
+ * @self: an #LcSession
+ *
+ * Returns: (transfer none) (nullable): the failover list
+ *
+ * Since: 0.29.0
+ */
+LcFailover *lc_session_get_failover(LcSession *self);
+
+/**
+ * lc_session_get_failover_index:
+ * @self: an #LcSession
+ *
+ * Which entry of the failover list the session's last (or running) turn
+ * was routed to: 0 for the primary, 1.. for a fallback, -1 when the list
+ * did not route it (no list, or the session is on another provider by a
+ * per-room override).
+ *
+ * Returns: the entry index, or -1
+ *
+ * Since: 0.29.0
+ */
+gint lc_session_get_failover_index(LcSession *self);
+
+/**
  * lc_session_swap_cli_client:
  * @self: an #LcSession
  * @model: the model identifier to use
