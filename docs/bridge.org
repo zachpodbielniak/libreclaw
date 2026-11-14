@@ -99,6 +99,21 @@ Sent when the agent's limit failover (=ai.fallbacks=) changes state: a turn star
 
 The =endpoint= field selects one of the named MCP servers the host exposes --- a single bridge connection multiplexes any number. Correlation between request and response uses the *inner JSON-RPC =id=* (not the envelope-level =id=), so the McpServer on the remote side can round-trip it unchanged.
 
+*** MCP handshake (Since 0.30.0)
+Every endpoint is an =McpServer=, and since mcp-glib v1.0.1 an =McpServer= answers anything but =initialize= and =ping= with /"Request is invalid in the current initialization state"/ until the peer has sent =initialize= and then =notifications/initialized= --- which is what the MCP specification has always required. libreclaw used to send =tools/list= and =tools/call= raw, with no handshake, so pinning v1.0.1 without a change here would have failed every bridge tool call.
+
+The server side (=LcBridgeChannel=) therefore initializes each endpoint the first time something calls it, and caches that per endpoint for the life of the connection:
+
+1. The first =lc_bridge_call_mcp_async()= to an endpoint sends =initialize= as an =mcp.request= (id =lc-bridge-init-<n>=, a prefix no caller uses) and queues the call.
+2. Calls that arrive while that is in flight queue behind it, in order --- they do not start a second handshake.
+3. On the result, the channel sends =notifications/initialized= as an =mcp.notify= and releases the queue. Later calls on the connection go straight out.
+4. On an error result the queued calls fail with =LC_BRIDGE_ERROR_TRANSPORT= (/endpoint "x" refused the MCP handshake: .../) and the endpoint is left un-initialized, so the next call tries again instead of every later call failing for ever.
+5. When the connection closes, queued calls and calls already on the wire fail with =LC_BRIDGE_ERROR_TRANSPORT= instead of waiting for ever.
+
+/Per connection/ is the right lifetime because a reconnect is a new =LcBridgeChannel=. The other half lives in =LcBridgeClient=: an =McpServer= passed to =lc_bridge_client_add_mcp_endpoint()= outlives any one socket, and mcp-glib keeps the handshake state on the server object, so after a reconnect it would still be past =initialize= and refuse the new channel's. Each time the WebSocket comes up, before =control.hello= is sent, the client stops and restarts every endpoint server that is not already waiting for =initialize=.
+
+A bridge client that is not =LcBridgeClient= --- a hand-rolled one --- needs nothing new: the handshake arrives as ordinary =mcp.request= / =mcp.notify= frames for its MCP server to answer.
+
 *** Authentication
 Bearer token on the WSS upgrade =Authorization= header, validated against an =LcApiKey= set installed on the bridge server. Keys need the *=bridge=* scope. The existing per-key rate limit and IP allowlist that the REST API uses are also honoured.
 
@@ -246,7 +261,7 @@ g_autoptr(JsonNode) response = lc_bridge_call_mcp_finish (
 /* response is the raw JSON-RPC response — { jsonrpc, id, result|error }. */
 #+end_src
 
-The pending request is tracked by the inner JSON-RPC =id=. If the remote disconnects before responding, the pending GTask completes with an error.
+The pending request is tracked by the inner JSON-RPC =id=. The first call to an endpoint on a connection waits for the MCP handshake (see /MCP handshake/ above); that is invisible to the caller apart from one extra round trip. If the remote disconnects before responding, the pending GTask completes with =LC_BRIDGE_ERROR_TRANSPORT= (Since 0.30.0; before that it never completed).
 
 ** Signals
 *** =LcBridge=
@@ -402,9 +417,9 @@ The bridge subsystem ships a comprehensive test suite under =tests/=:
 | =test-bridge-proto.c=         | 26 cases --- codec round trips, all kinds, decode malformed/lenient inputs, version checks, error envelope                                                     |
 | =test-bridge-mcp-endpoint.c=  | 13 cases --- boxed type construct/copy/free/touch, getter guards, autoptr                                                                                      |
 | =test-bridge-tool-registry.c= | 19 cases --- register/unregister, duplicate, listener fire, auto-unregister on disconnect, lookup-route, multi-bridge aggregation, NULL guards                 |
-| =test-bridge-end-to-end.c=    | 4 cases --- full WSS round trip with chat in both directions, MCP tools/call from server to client, auth failure, live tools/list aggregation across endpoints |
+| =test-bridge-end-to-end.c=    | 7 cases --- full WSS round trip with chat in both directions, MCP tools/call from server to client, auth failure, live tools/list aggregation across endpoints, the MCP handshake (once per connection, concurrent first calls queue, fresh handshake after a reconnect of the same client) |
 | =test-bridge-tool-info.c=     | 11 cases --- =LcBridgeToolInfo= boxed type: construct, copy, free, qualified-name, NULL guards, autoptr                                                        |
 | =test-bridge-rest-api.c=      | 6 cases --- REST =GET /bridge/tools= and =POST /bridge/tools/call= end-to-end: listing, calling, scope/auth rejection, unknown tool, malformed body            |
-| =test-bridge-mcp-shim.c=      | 3 cases --- =libreclaw-bridge-mcp= subprocess: =--help=, missing-token usage error, full round-trip via stdio MCP (initialize → tools/list → tools/call)       |
+| =test-bridge-mcp-shim.c=      | 3 cases --- =libreclaw-bridge-mcp= subprocess: =--help=, missing-token usage error, full round-trip via stdio MCP (initialize → notifications/initialized → tools/list → tools/call) |
 
 Run with =make test= from the libreclaw repo root.

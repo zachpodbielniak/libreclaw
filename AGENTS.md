@@ -208,6 +208,14 @@ came from.
 A UUID is still right for a filename or a Matrix transaction id. The
 question is whether guessing it gets you anything.
 
+### The bridge speaks the MCP handshake
+
+mcp-glib v1.0.1 refuses everything but `initialize`/`ping` until the
+peer has initialized.  `LcBridgeChannel` initializes each endpoint once
+per connection on first use; `LcBridgeClient` resets its endpoint
+`McpServer`s on every reconnect so they accept the new channel's
+`initialize`.  See docs/bridge.org, "MCP handshake".
+
 ## Things to NEVER Do
 
 - Run `local_postgres drop`

@@ -73,6 +73,8 @@ static guint signals[N_SIGNALS];
 
 G_DEFINE_TYPE (LcBridgeClient, lc_bridge_client, G_TYPE_OBJECT)
 
+static void reset_endpoint_sessions (LcBridgeClient *self);
+
 /* ── helpers ──────────────────────────────────────────────────────── */
 
 static void
@@ -412,10 +414,50 @@ on_connect_ready (GObject *source, GAsyncResult *result, gpointer user_data)
     self->on_closed_id  = g_signal_connect (conn, "closed",
                                              G_CALLBACK (on_ws_closed),  self);
 
+    reset_endpoint_sessions (self);
     send_hello (self);
 
     g_signal_emit (self, signals[SIG_CONNECTED], 0);
     g_task_return_boolean (task, TRUE);
+}
+
+/*
+ * Make every endpoint's McpServer accept a fresh `initialize`.
+ *
+ * Handshake state in mcp-glib is per McpServer, and an McpServer is
+ * reused across bridge connections -- it belongs to the caller of
+ * lc_bridge_client_add_mcp_endpoint(), not to one socket.  When a
+ * connection drops, the mux transport goes DISCONNECTED and the server
+ * with it; when the next one comes up nothing moves it back to
+ * CONNECTING, which is the only state that takes `initialize`.  The
+ * server side is a new LcBridgeChannel that will initialize each
+ * endpoint again, so without this every call after a reconnect fails
+ * with "invalid in the current initialization state".
+ *
+ * Called before control.hello goes out, so the restart (whose last step
+ * is an idle on this context) has run long before the remote can have
+ * answered the hello and sent `initialize`.  A server that is already
+ * CONNECTING -- the first connection -- is left alone.
+ */
+static void
+reset_endpoint_sessions (LcBridgeClient *self)
+{
+    GHashTableIter it;
+    gpointer key, value;
+
+    g_hash_table_iter_init (&it, self->endpoints);
+    while (g_hash_table_iter_next (&it, &key, &value))
+    {
+        EndpointRec *rec = value;
+
+        if (mcp_session_get_state (MCP_SESSION (rec->server))
+            == MCP_SESSION_STATE_CONNECTING)
+            continue;
+
+        mcp_server_stop (rec->server);
+        mcp_mux_transport_set_connected (rec->transport, TRUE);
+        mcp_server_start_async (rec->server, NULL, NULL, NULL);
+    }
 }
 
 /* ── public API ────────────────────────────────────────────────────── */

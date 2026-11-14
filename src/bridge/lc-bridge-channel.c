@@ -9,10 +9,55 @@
 
 #include <mcp-mux-transport.h>
 #include <mcp-client.h>
+#include <mcp-version.h>
 
 #include <string.h>
 
 /* ── per-endpoint record ──────────────────────────────────────────── */
+
+/*
+ * Where this connection stands with one endpoint's McpServer.
+ *
+ * mcp-glib (since bdee88b, in v1.0.1) answers anything but `initialize`
+ * and `ping` with "Request is invalid in the current initialization
+ * state" until the peer has sent `initialize` and then
+ * `notifications/initialized` -- which is what the MCP spec says, and
+ * what libreclaw's raw tools/list and tools/call never did.  So each
+ * endpoint is initialized once per bridge connection, on first use, and
+ * the result is cached here; a call made while that is in flight waits
+ * for it rather than racing it.
+ *
+ * Per connection is the right lifetime because a bridge reconnect is a
+ * new LcBridgeChannel, and the client resets its McpServers on reconnect
+ * so they accept a fresh `initialize`.
+ */
+typedef enum
+{
+    HANDSHAKE_NONE = 0,     /* nothing sent yet, or the last one failed */
+    HANDSHAKE_PENDING,      /* initialize sent, waiting for its result */
+    HANDSHAKE_READY         /* initialized; calls go straight out */
+} HandshakeState;
+
+/* A call that arrived before its endpoint was initialized. */
+typedef struct
+{
+    GTask    *task;         /* owned */
+    JsonNode *request;      /* owned; already carries its id */
+    gchar    *corr_id;      /* owned */
+} QueuedCall;
+
+static void
+queued_call_free (gpointer data)
+{
+    QueuedCall *qc = data;
+
+    if (qc == NULL)
+        return;
+    g_clear_object (&qc->task);
+    g_clear_pointer (&qc->request, json_node_unref);
+    g_free (qc->corr_id);
+    g_free (qc);
+}
 
 typedef struct
 {
@@ -21,6 +66,10 @@ typedef struct
     LcBridgeMcpEndpointInfo *info;          /* owned snapshot */
     McpMuxTransport         *transport;     /* owned */
     McpClient               *client;        /* owned */
+
+    HandshakeState           handshake;
+    gchar                   *init_id;       /* owned; id of our initialize */
+    GQueue                  *waiting;       /* element-type QueuedCall (owned) */
 } EndpointRec;
 
 static void
@@ -30,6 +79,12 @@ endpoint_rec_free (gpointer data)
 
     if (rec == NULL)
         return;
+    /* Anything still queued is dropped with its task; the channel fails
+     * them first on a disconnect (fail_endpoint_waiters()), so reaching
+     * here with waiters only happens at finalize. */
+    if (rec->waiting != NULL)
+        g_queue_free_full (rec->waiting, queued_call_free);
+    g_free (rec->init_id);
     g_clear_object (&rec->client);
     g_clear_object (&rec->transport);
     g_clear_pointer (&rec->info, lc_bridge_mcp_endpoint_info_free);
@@ -163,6 +218,8 @@ ensure_endpoint (LcBridgeChannel *self,
     rec->client       = mcp_client_new ("libreclaw-bridge-server", "1.0.0");
     rec->info = lc_bridge_mcp_endpoint_info_new (endpoint_id, display_name,
                                                   -1, -1, -1);
+    rec->handshake = HANDSHAKE_NONE;
+    rec->waiting   = g_queue_new ();
 
     /* Stash back-pointer so the mux callback can find us without a
      * cycle (g_object_set_data does not ref the value). */
@@ -174,6 +231,164 @@ ensure_endpoint (LcBridgeChannel *self,
 
     g_hash_table_insert (self->endpoints, g_strdup (endpoint_id), rec);
     return rec;
+}
+
+/* ── MCP handshake, once per endpoint per connection ──────────────── */
+
+/* Put one correlated mcp.request on the wire.  Takes @task. */
+static void
+send_call (LcBridgeChannel *self,
+           EndpointRec     *rec,
+           GTask           *task,
+           const gchar     *corr_id,
+           JsonNode        *request)
+{
+    g_autoptr(JsonObject) payload = json_object_new ();
+
+    g_hash_table_insert (self->pending_calls, g_strdup (corr_id), task);
+
+    json_object_set_string_member (payload, "endpoint", rec->endpoint_id);
+    json_object_set_member (payload, "frame", json_node_copy (request));
+
+    send_envelope (self, LC_BRIDGE_FRAME_MCP_REQUEST, corr_id, payload);
+    lc_bridge_mcp_endpoint_info_touch (rec->info);
+}
+
+/*
+ * Send `initialize` to @rec's McpServer.
+ *
+ * The id is ours and cannot collide with a caller's: callers pass their
+ * own JSON-RPC ids ("1", a registry counter) or get a "c<n>" one, never
+ * this prefix.  Its response is recognised by that id in
+ * handle_mcp_response() and never reaches pending_calls.
+ */
+static void
+start_handshake (LcBridgeChannel *self,
+                 EndpointRec     *rec)
+{
+    g_autoptr(JsonBuilder) b = json_builder_new ();
+    g_autoptr(JsonNode) request = NULL;
+    g_autoptr(JsonObject) payload = json_object_new ();
+    g_autofree gchar *version = NULL;
+
+    g_free (rec->init_id);
+    rec->init_id = g_strdup_printf ("lc-bridge-init-%" G_GUINT64_FORMAT,
+                                    self->next_corr_id++);
+    rec->handshake = HANDSHAKE_PENDING;
+
+    version = g_strdup_printf ("%d.%d.%d", LC_VERSION_MAJOR,
+                               LC_VERSION_MINOR, LC_VERSION_MICRO);
+
+    /* McpServer requires all three: protocolVersion, capabilities and
+     * clientInfo with name and version. */
+    json_builder_begin_object (b);
+    json_builder_set_member_name (b, "jsonrpc");
+    json_builder_add_string_value (b, "2.0");
+    json_builder_set_member_name (b, "id");
+    json_builder_add_string_value (b, rec->init_id);
+    json_builder_set_member_name (b, "method");
+    json_builder_add_string_value (b, "initialize");
+    json_builder_set_member_name (b, "params");
+    json_builder_begin_object (b);
+    json_builder_set_member_name (b, "protocolVersion");
+    json_builder_add_string_value (b, MCP_PROTOCOL_VERSION);
+    json_builder_set_member_name (b, "capabilities");
+    json_builder_begin_object (b);
+    json_builder_end_object (b);
+    json_builder_set_member_name (b, "clientInfo");
+    json_builder_begin_object (b);
+    json_builder_set_member_name (b, "name");
+    json_builder_add_string_value (b, "libreclaw-bridge");
+    json_builder_set_member_name (b, "version");
+    json_builder_add_string_value (b, version);
+    json_builder_end_object (b);
+    json_builder_end_object (b);
+    json_builder_end_object (b);
+    request = json_builder_get_root (b);
+
+    json_object_set_string_member (payload, "endpoint", rec->endpoint_id);
+    json_object_set_member (payload, "frame", json_node_ref (request));
+    send_envelope (self, LC_BRIDGE_FRAME_MCP_REQUEST, rec->init_id, payload);
+}
+
+/* Fail every call waiting on @rec's handshake with a copy of @error. */
+static void
+fail_waiters (EndpointRec  *rec,
+              const GError *error)
+{
+    QueuedCall *qc;
+
+    while ((qc = g_queue_pop_head (rec->waiting)) != NULL)
+    {
+        g_task_return_error (qc->task, g_error_copy (error));
+        queued_call_free (qc);
+    }
+}
+
+/* The handshake finished: send everything that waited for it, in order. */
+static void
+flush_waiters (LcBridgeChannel *self,
+               EndpointRec     *rec)
+{
+    QueuedCall *qc;
+
+    while ((qc = g_queue_pop_head (rec->waiting)) != NULL)
+    {
+        send_call (self, rec, g_steal_pointer (&qc->task),
+                   qc->corr_id, qc->request);
+        queued_call_free (qc);
+    }
+}
+
+/*
+ * The reply to our `initialize`.  A result completes the handshake with
+ * `notifications/initialized` and releases the queue; an error fails
+ * the queue and leaves the endpoint un-initialized, so the next call
+ * tries again rather than every later call failing for ever.
+ */
+static void
+finish_handshake (LcBridgeChannel *self,
+                  EndpointRec     *rec,
+                  JsonObject      *reply)
+{
+    g_clear_pointer (&rec->init_id, g_free);
+
+    if (reply != NULL && json_object_has_member (reply, "result"))
+    {
+        g_autoptr(JsonObject) payload = json_object_new ();
+        g_autoptr(JsonObject) note = json_object_new ();
+
+        json_object_set_string_member (note, "jsonrpc", "2.0");
+        json_object_set_string_member (note, "method",
+                                       "notifications/initialized");
+        json_object_set_string_member (payload, "endpoint", rec->endpoint_id);
+        json_object_set_object_member (payload, "frame",
+                                       json_object_ref (note));
+        send_envelope (self, LC_BRIDGE_FRAME_MCP_NOTIFY, NULL, payload);
+
+        rec->handshake = HANDSHAKE_READY;
+        flush_waiters (self, rec);
+        return;
+    }
+
+    {
+        const gchar *why = "no result in the reply";
+        g_autoptr(GError) error = NULL;
+
+        if (reply != NULL && json_object_has_member (reply, "error"))
+        {
+            JsonObject *eo = json_object_get_object_member (reply, "error");
+
+            if (eo != NULL && json_object_has_member (eo, "message"))
+                why = json_object_get_string_member (eo, "message");
+        }
+        error = g_error_new (LC_BRIDGE_ERROR, LC_BRIDGE_ERROR_TRANSPORT,
+                             "endpoint \"%s\" refused the MCP handshake: %s",
+                             rec->endpoint_id, why != NULL ? why : "?");
+        g_info ("bridge-channel: %s", error->message);
+        rec->handshake = HANDSHAKE_NONE;
+        fail_waiters (rec, error);
+    }
 }
 
 /* ── frame handlers ───────────────────────────────────────────────── */
@@ -332,6 +547,17 @@ handle_mcp_response (LcBridgeChannel     *self,
             corr_id = frame->id;
         if (corr_id == NULL)
             return;
+
+        /* Our own `initialize` -- never a caller's. */
+        if (rec != NULL && rec->init_id != NULL
+            && g_strcmp0 (corr_id, rec->init_id) == 0)
+        {
+            finish_handshake (self, rec,
+                              JSON_NODE_HOLDS_OBJECT (inner)
+                                  ? json_node_get_object (inner) : NULL);
+            return;
+        }
+
         task = g_hash_table_lookup (self->pending_calls, corr_id);
         if (task == NULL)
             return;
@@ -449,6 +675,42 @@ on_ws_closed (SoupWebsocketConnection *conn, gpointer user_data)
     if (!self->is_connected)
         return;
     self->is_connected = FALSE;
+
+    /* Nothing waiting on this connection can be answered any more: fail
+     * it now rather than leave the callers waiting for ever.  That
+     * covers calls queued behind a handshake and calls on the wire. */
+    {
+        g_autoptr(GError) gone = g_error_new_literal (
+            LC_BRIDGE_ERROR, LC_BRIDGE_ERROR_TRANSPORT,
+            "bridge disconnected before the endpoint answered");
+        GHashTableIter it;
+        gpointer key, value;
+        GList *tasks = NULL;
+        GList *l;
+
+        g_hash_table_iter_init (&it, self->endpoints);
+        while (g_hash_table_iter_next (&it, &key, &value))
+        {
+            EndpointRec *rec = value;
+
+            fail_waiters (rec, gone);
+            g_clear_pointer (&rec->init_id, g_free);
+            rec->handshake = HANDSHAKE_NONE;
+        }
+
+        /* Steal first: returning a task can re-enter and touch the
+         * table. */
+        g_hash_table_iter_init (&it, self->pending_calls);
+        while (g_hash_table_iter_next (&it, &key, &value))
+        {
+            tasks = g_list_prepend (tasks, g_object_ref (value));
+            g_hash_table_iter_remove (&it);
+        }
+        for (l = tasks; l != NULL; l = l->next)
+            g_task_return_error (G_TASK (l->data), g_error_copy (gone));
+        g_list_free_full (tasks, g_object_unref);
+    }
+
     g_signal_emit_by_name (self, "connection-changed", FALSE);
     lc_bridge_emit_disconnected (LC_BRIDGE (self));
 }
@@ -605,8 +867,15 @@ br_list_mcp_endpoints (LcBridge *bridge)
 /* Direct correlated frame routing: we send raw mcp.request envelopes
  * with a generated correlation id, track the pending GTask in
  * self->pending_calls, and complete the task when the matching
- * mcp.response arrives.  No McpClient handshake needed — the bridge
- * is the wire, not an MCP peer in its own right. */
+ * mcp.response arrives.
+ *
+ * The bridge still has to be an MCP *client* to the extent of the
+ * handshake: since mcp-glib v1.0.1 an McpServer rejects every request
+ * but initialize/ping until it has been initialized.  The first call to
+ * an endpoint therefore sends `initialize` (then
+ * `notifications/initialized`) and waits; the result is cached on the
+ * EndpointRec for the life of this connection, and calls that arrive
+ * meanwhile queue behind it in order.  See HandshakeState. */
 static void
 br_call_mcp_async (LcBridge            *bridge,
                    const gchar         *endpoint_id,
@@ -618,8 +887,6 @@ br_call_mcp_async (LcBridge            *bridge,
     LcBridgeChannel *self = LC_BRIDGE_CHANNEL (bridge);
     GTask *task = g_task_new (bridge, cancellable, callback, user_data);
     EndpointRec *rec;
-    g_autoptr(JsonObject) payload = NULL;
-    JsonNode *request_copy;
     g_autofree gchar *corr_id = NULL;
 
     rec = g_hash_table_lookup (self->endpoints, endpoint_id);
@@ -664,15 +931,24 @@ br_call_mcp_async (LcBridge            *bridge,
         }
     }
 
-    g_hash_table_insert (self->pending_calls, g_strdup (corr_id), task);
+    if (rec->handshake == HANDSHAKE_READY)
+    {
+        send_call (self, rec, task, corr_id, request);
+        return;
+    }
 
-    payload = json_object_new ();
-    json_object_set_string_member (payload, "endpoint", endpoint_id);
-    request_copy = json_node_copy (request);
-    json_object_set_member (payload, "frame", request_copy);
+    /* Not initialized on this connection yet: queue behind the
+     * handshake, starting it if this is the first call to get here. */
+    {
+        QueuedCall *qc = g_new0 (QueuedCall, 1);
 
-    send_envelope (self, LC_BRIDGE_FRAME_MCP_REQUEST, corr_id, payload);
-    lc_bridge_mcp_endpoint_info_touch (rec->info);
+        qc->task    = task;
+        qc->request = json_node_copy (request);
+        qc->corr_id = g_strdup (corr_id);
+        g_queue_push_tail (rec->waiting, qc);
+    }
+    if (rec->handshake == HANDSHAKE_NONE)
+        start_handshake (self, rec);
 }
 
 static JsonNode *
