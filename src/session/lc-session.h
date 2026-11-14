@@ -891,6 +891,40 @@ gboolean
 lc_session_get_steps_enabled(LcSession *self);
 
 /**
+ * lc_session_set_config_error:
+ * @self: an #LcSession
+ * @message: (nullable): why the configuration cannot run this session,
+ *   or %NULL to clear it
+ *
+ * Makes every turn fail with %LC_ERROR_CONFIG_INVALID and @message
+ * until cleared -- for a provider whose type libreclaw does not know,
+ * which used to run on claude-code instead.
+ *
+ * Since: 0.30.0
+ */
+void
+lc_session_set_config_error(LcSession   *self,
+                            const gchar *message);
+
+/**
+ * lc_session_set_cli_command:
+ * @self: an #LcSession
+ * @cli_type: the canonical CLI type the command starts ("acp")
+ * @command: (nullable): the command line, or %NULL to remove it
+ *
+ * The command a client of @cli_type is started from, applied to every
+ * such client the session builds.  Only "acp" reads one: an Agent
+ * Client Protocol agent is any program, so its command is configuration
+ * (ai.command, ai.providers[].command).
+ *
+ * Since: 0.30.0
+ */
+void
+lc_session_set_cli_command(LcSession   *self,
+                           const gchar *cli_type,
+                           const gchar *command);
+
+/**
  * lc_session_set_steer_enabled:
  * @self: an #LcSession
  * @enabled: whether a message may be steered into this session's

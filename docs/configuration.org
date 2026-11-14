@@ -207,7 +207,7 @@ Missing files produce an =LC_ERROR_AGENT_IDENTITY= error and are logged but do n
 --------------
 
 ** Section: =ai=
-Configures the AI backend. LibreClaw supports six CLI-based providers:
+Configures the AI backend. LibreClaw supports eight CLI-based providers:
 
 - *Claude Code* (=provider: "claude-code"=) --- =claude -p= (non- interactive), billed against the Agent SDK credit pool.
 - *Claude Code (tmux)* (=provider: "claude-code-tmux"=) --- drives the same =claude= binary in its interactive TUI inside an ephemeral tmux session. Billed against the user's normal Claude subscription, /not/ the Agent SDK pool. Requires =tmux= on =$PATH=.
@@ -216,6 +216,9 @@ Configures the AI backend. LibreClaw supports six CLI-based providers:
 - *Antigravity* (=provider: "antigravity"=) --- Google's =agy= CLI in print mode. Requires =agy= on =$PATH= (or =AGY_PATH=).
 - *Cursor* (=provider: "cursor"=) --- Cursor's =cursor-agent= CLI in print mode. Requires =cursor-agent= on =$PATH= (or =CURSOR_AGENT_PATH=).
 - *Codex* (=provider: "codex-cli"=) --- OpenAI's =codex= CLI via =codex exec=. Requires =codex= on =$PATH=.
+- *Any ACP agent* (=provider: "acp"=, also ="acp-agent"= / ="acp_agent"=; since 0.30.0) --- any program that speaks the Agent Client Protocol (v1, JSON-RPC over stdio), started from =command= (ai-glib's =AiAcpClient=). Permission requests are answered "allow" by kind, as every backend here skips its prompts. The model is whatever the agent runs by default: ACP v1 has no request that selects one.
+
+An unknown =provider= is a configuration error (since 0.30.0). It used to run on Claude Code with a warning, which put a typo'd or newer provider on a backend and an account nobody chose. Now the entry is not used: a session whose provider it is refuses every turn with the reason and the valid list, and a fallback naming it is skipped.
 
 The provider is configured either via the legacy flat keys or the newer =ai.providers= list.
 
@@ -225,8 +228,9 @@ The simplest configuration uses flat keys under =ai=:
 | Key        | Type           | Required | Default         | Description                                                                                         |
 |------------+----------------+----------+-----------------+-----------------------------------------------------------------------------------------------------|
 | =model=    | string or list | yes      | ---             | Model identifier(s). Can be a single string (e.g., ="opus"=) or a YAML sequence for fallback chain. |
-| =provider= | string         | no       | ="claude-code"= | Backend type: ="claude-code"=, ="claude-code-tmux"=, ="opencode"=, ="grok-build"=, ="antigravity"=, ="cursor"= or ="codex-cli"=.                |
+| =provider= | string         | no       | ="claude-code"= | Backend type: ="claude-code"=, ="claude-code-tmux"=, ="opencode"=, ="grok-build"=, ="antigravity"=, ="cursor"=, ="codex-cli"= or ="acp"=.                |
 | =base_url= | string         | no       | ---             | Optional base URL override (useful for API proxies).                                                |
+| =command=  | string         | for =acp= | ---            | The command line an =acp= agent is started from, split shell-style with no shell (e.g. ="gemini --experimental-acp"=). Without it ai-glib reads =$AI_ACP_COMMAND= (since 0.30.0). |
 | =config_dir= | string       | no       | ---             | Account directory for the CLI (Since 0.27.0). See [[*Accounts (=config_dir=) (Since 0.27.0)][Accounts]].                    |
 
 When =provider= is omitted or ="claude-code"=, the model string is passed to =claude -p --model=. When set to ="opencode"=, the model string is passed to =opencode run --model=.
@@ -249,11 +253,12 @@ Each entry in =providers=:
 | Field         | Type   | Required | Default         | Description                                                                                             |
 |---------------+--------+----------+-----------------+---------------------------------------------------------------------------------------------------------|
 | =name=        | string | yes      | ---             | User-defined alias (e.g., ="opus"=, ="gpt4"=, ="gemini"=). Used in =model= overrides and =!swap_model=. |
-| =provider=    | string | no       | ="claude-code"= | Backend type: ="claude-code"=, ="claude-code-tmux"=, ="opencode"=, ="grok-build"=, ="antigravity"=, ="cursor"= or ="codex-cli"=.                    |
+| =provider=    | string | no       | ="claude-code"= | Backend type: ="claude-code"=, ="claude-code-tmux"=, ="opencode"=, ="grok-build"=, ="antigravity"=, ="cursor"=, ="codex-cli"= or ="acp"=.                    |
 | =model=       | string | no       | ---             | Model identifier passed to the CLI.                                                                     |
 | =api_key_env= | string | no       | ---             | Environment variable holding the API key. When omitted, the provider's built-in lookup is used.         |
 | =base_url=    | string | no       | ---             | Base URL override for the provider endpoint.                                                            |
 | =config_dir=  | string | no       | ---             | Account directory for this entry's CLI (Since 0.27.0). See below.                                       |
+| =command=     | string | for =acp= | ---            | The command line an =acp= agent is started from (Since 0.30.0). One per CLI type, like =config_dir=: the first =acp= entry with a command is the one every =acp= client the agent builds runs. |
 
 #+begin_src yaml
 ai:

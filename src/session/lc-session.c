@@ -229,6 +229,18 @@ struct _LcSession
      * into another room's turn are answered in the wrong conversation.
      */
     gchar               *turn_room;
+
+    /*
+     * The configuration's verdict on this session's provider (Since
+     * 0.30.0): an unknown provider type is refused rather than run on
+     * claude-code, and every turn says so until the config is fixed.
+     * Separate from setup_error, which each client setup clears.
+     * Guarded by step_lock.
+     */
+    GError              *config_error;
+
+    /* cli_type -> the command that starts it (an "acp" agent), owned. */
+    GHashTable          *cli_commands;
 };
 
 /* Property identifiers */
@@ -533,6 +545,25 @@ session_apply_steerable(LcSession *self)
                      NULL);
 }
 
+/*
+ * The command an ACP agent is started from, when one is configured for
+ * "acp".  Without one ai-glib falls back to $AI_ACP_COMMAND, and a run
+ * with neither fails saying so.
+ */
+static void
+session_apply_cli_command(LcSession *self)
+{
+    const gchar *command;
+
+    if (self->ai_client == NULL || !AI_IS_ACP_CLIENT(self->ai_client) ||
+        self->cli_commands == NULL)
+        return;
+
+    command = g_hash_table_lookup(self->cli_commands, "acp");
+    if (command != NULL)
+        ai_acp_client_set_command(AI_ACP_CLIENT(self->ai_client), command);
+}
+
 static void
 session_apply_client_setup(LcSession *self)
 {
@@ -555,6 +586,7 @@ session_apply_client_setup(LcSession *self)
     session_apply_claude_settings(self);
     session_apply_mcp_config(self);
     session_apply_steerable(self);
+    session_apply_cli_command(self);
 }
 
 void
@@ -653,6 +685,42 @@ lc_session_get_mcp_config_path(LcSession *self)
     g_return_val_if_fail(LC_IS_SESSION(self), NULL);
 
     return self->mcp_config_path;
+}
+
+void
+lc_session_set_config_error(LcSession   *self,
+                            const gchar *message)
+{
+    g_return_if_fail(LC_IS_SESSION(self));
+
+    g_mutex_lock(&self->step_lock);
+    g_clear_error(&self->config_error);
+    if (message != NULL)
+        self->config_error = g_error_new_literal(LC_ERROR,
+                                                 LC_ERROR_CONFIG_INVALID,
+                                                 message);
+    g_mutex_unlock(&self->step_lock);
+}
+
+void
+lc_session_set_cli_command(LcSession   *self,
+                           const gchar *cli_type,
+                           const gchar *command)
+{
+    g_return_if_fail(LC_IS_SESSION(self));
+    g_return_if_fail(cli_type != NULL);
+
+    if (self->cli_commands == NULL)
+        self->cli_commands = g_hash_table_new_full(g_str_hash, g_str_equal,
+                                                   g_free, g_free);
+
+    if (command != NULL && *command != '\0')
+        g_hash_table_replace(self->cli_commands, g_strdup(cli_type),
+                             g_strdup(command));
+    else
+        g_hash_table_remove(self->cli_commands, cli_type);
+
+    session_apply_cli_command(self);
 }
 
 void
@@ -813,6 +881,8 @@ lc_session_finalize(GObject *object)
     g_free(self->steer_turn);
     g_clear_object(&self->steer_journal);
     g_free(self->turn_room);
+    g_clear_error(&self->config_error);
+    g_clear_pointer(&self->cli_commands, g_hash_table_unref);
 
     if (self->watchdog_source != NULL) {
         g_source_destroy(self->watchdog_source);
@@ -1253,6 +1323,17 @@ lc_session_swap_cli_client(
     g_return_if_fail(model != NULL);
 
     type = (cli_type != NULL) ? cli_type : "claude-code";
+
+    /*
+     * Not a backend: keep the client there is and say so, rather than
+     * destroy it for nothing.  The factory would refuse to build one.
+     */
+    if (!lc_client_factory_is_backend(type)) {
+        g_warning("session %s: '%s' is not a backend libreclaw can run; "
+                  "the client is unchanged", self->session_key, type);
+        return;
+    }
+
     want_login = session_login_key(type, session_config_dir_for(self, type));
 
     /*
@@ -1901,6 +1982,14 @@ session_chat_blocking(
      * turn has nothing to steer into (ai-glib docs/steering.org).
      */
     streaming = self->steps_enabled || self->steer_enabled;
+    if (self->config_error != NULL) {
+        /* Refuse rather than run on a backend nobody configured. */
+        g_set_error_literal(error, self->config_error->domain,
+                            self->config_error->code,
+                            self->config_error->message);
+        g_mutex_unlock(&self->step_lock);
+        return NULL;
+    }
     if (self->setup_error != NULL) {
         /* Refuse rather than run on the wrong account. */
         g_set_error_literal(error, self->setup_error->domain,

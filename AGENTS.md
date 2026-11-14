@@ -240,6 +240,24 @@ per connection on first use; `LcBridgeClient` resets its endpoint
 `McpServer`s on every reconnect so they accept the new channel's
 `initialize`.  See docs/bridge.org, "MCP handshake".
 
+### Providers: an unknown type is refused, and any ACP agent is one (Since 0.30.0)
+
+- `lc_provider_type_normalize()` returns %NULL for a type it does not
+  know, with a warning naming `lc_provider_type_valid_list()`.  It used
+  to return "claude-code", which ran a typo'd provider on a backend and
+  an account nobody chose.  Every caller handles %NULL: the provider
+  table keeps the entry so `apply_provider_to_session()` can refuse the
+  session (`lc_session_set_config_error()`), a fallback naming it is
+  skipped, `lc_provider_resolve()` fails, and the CLIs say so.
+- `lc_client_factory_new()` builds nothing for an unknown name (only
+  %NULL means claude-code); `lc_client_factory_is_backend()` asks first.
+- "acp" (aliases `acp-agent`, `acp_agent`) is ai-glib v0.12.0's
+  `AiAcpClient`: any Agent Client Protocol agent.  Its program is
+  configuration -- `command` on the provider (flat `ai.command` or
+  `ai.providers[].command`), one per CLI type like `config_dir`, applied
+  by the session (`lc_session_set_cli_command()`) to every acp client it
+  builds.  Without one ai-glib reads `$AI_ACP_COMMAND`.
+
 ### Steering: words into a running turn (Since 0.30.0)
 
 A message with `steer: true` and a `message_id` (clawtilla's

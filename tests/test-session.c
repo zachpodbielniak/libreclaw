@@ -459,16 +459,23 @@ test_session_swap_to_claude_tmux(void)
 static void
 test_session_swap_unknown_cli_type_defaults_to_claude_code(void)
 {
-    /* An unknown cli_type must fall back to claude-code rather
-     * than crash or fail. */
+    /*
+     * An unknown cli_type changes nothing (since 0.30.0): it used to
+     * become claude-code, which ran an unknown provider on a backend
+     * nobody chose.  No crash, no swap, and a warning saying so.
+     */
     g_autoptr(LcSession) session = NULL;
 
     session = lc_session_new(
         "swap:unknown:test", "sonnet", NULL, "/tmp");
     g_assert_nonnull(session);
 
+    g_test_expect_message("LibreClaw", G_LOG_LEVEL_WARNING,
+                          "*'definitely-not-a-cli' is not a backend*");
     lc_session_swap_cli_client(session, "opus", "definitely-not-a-cli");
-    g_assert_cmpstr(lc_session_get_model(session), ==, "opus");
+    g_test_assert_expected_messages();
+    g_assert_cmpstr(lc_session_get_model(session), ==, "sonnet");
+    g_assert_true(AI_IS_CLAUDE_CODE_CLIENT(lc_session_get_ai_client(session)));
 
     /* NULL cli_type → claude-code (same default). */
     lc_session_swap_cli_client(session, "haiku", NULL);
@@ -1858,10 +1865,108 @@ test_no_suffix_leaves_body_alone(void)
     g_unlink(capture_path);
 }
 
+/*
+ * An ACP agent is the program the config names: the command reaches
+ * every acp client the session builds, before or after the swap.
+ */
+static void
+test_acp_command_reaches_the_client(void)
+{
+    g_autoptr(LcSession) session = NULL;
+    AiCliClient *client;
+
+    session = lc_session_new("acp:room:user", "default", "sys", "/tmp");
+    lc_session_set_cli_command(session, "acp", "my-agent --acp");
+    lc_session_swap_cli_client(session, "default", "acp");
+
+    client = lc_session_get_ai_client(session);
+    g_assert_true(AI_IS_ACP_CLIENT(client));
+    g_assert_cmpstr(ai_acp_client_get_command(AI_ACP_CLIENT(client)), ==,
+                    "my-agent --acp");
+
+    /* Changed while the client exists: applied to it too. */
+    lc_session_set_cli_command(session, "acp", "other --acp");
+    g_assert_cmpstr(ai_acp_client_get_command(
+                        AI_ACP_CLIENT(lc_session_get_ai_client(session))),
+                    ==, "other --acp");
+
+    /* An unknown backend leaves the client as it is. */
+    g_test_expect_message("LibreClaw", G_LOG_LEVEL_WARNING,
+                          "*'openai' is not a backend*");
+    lc_session_swap_cli_client(session, "gpt-4o", "openai");
+    g_test_assert_expected_messages();
+    g_assert_true(AI_IS_ACP_CLIENT(lc_session_get_ai_client(session)));
+}
+
+typedef struct {
+    gboolean done;
+    GError  *error;
+} ConfigErrorResult;
+
+static void
+on_config_error_finish(GObject *source, GAsyncResult *result, gpointer data)
+{
+    ConfigErrorResult *r = data;
+    g_autoptr(LcOutboundMessage) out = NULL;
+
+    out = lc_session_process_message_finish(LC_SESSION(source), result,
+                                            &r->error);
+    r->done = TRUE;
+}
+
+/*
+ * A provider whose type libreclaw does not know refuses every turn with
+ * the reason, rather than running on claude-code.  No CLI is spawned:
+ * CLAUDE_CODE_PATH points nowhere that exists.
+ */
+static void
+test_config_error_refuses_the_turn(void)
+{
+    g_autoptr(LcSession) session = NULL;
+    g_autoptr(LcInboundMessage) msg = NULL;
+    ConfigErrorResult r = { FALSE, NULL };
+    g_autofree gchar *old = g_strdup(g_getenv("CLAUDE_CODE_PATH"));
+    GLogLevelFlags old_fatal;
+    gint64 start;
+
+    g_setenv("CLAUDE_CODE_PATH", "/nonexistent/claude", TRUE);
+    session = lc_session_new("cfg:room:user", "sonnet", "sys", "/tmp");
+    lc_session_set_config_error(session,
+        "provider 'x' has provider_type 'openai'");
+
+    msg = lc_inbound_message_new("local", "user", "User", "room", NULL,
+                                 "hello", 0);
+    /* The turn's failure is logged as a warning; not fatal here. */
+    old_fatal = g_log_set_always_fatal(G_LOG_FATAL_MASK);
+    lc_session_process_message_async(session, msg, NULL,
+                                     on_config_error_finish, &r);
+
+    start = g_get_monotonic_time();
+    while (!r.done && g_get_monotonic_time() - start < 10 * G_USEC_PER_SEC) {
+        g_main_context_iteration(NULL, FALSE);
+        g_usleep(1000);
+    }
+
+    g_log_set_always_fatal(old_fatal);
+    g_assert_true(r.done);
+    g_assert_error(r.error, LC_ERROR, LC_ERROR_CONFIG_INVALID);
+    g_assert_nonnull(strstr(r.error->message, "openai"));
+    g_clear_error(&r.error);
+
+    if (old != NULL)
+        g_setenv("CLAUDE_CODE_PATH", old, TRUE);
+    else
+        g_unsetenv("CLAUDE_CODE_PATH");
+}
+
 int
 main(int argc, char *argv[])
 {
     g_test_init(&argc, &argv, NULL);
+
+    g_test_add_func("/session/acp-command", test_acp_command_reaches_the_client);
+    g_test_add_func("/session/config-error-refuses-the-turn",
+                    test_config_error_refuses_the_turn);
 
     g_test_add_func("/session/new", test_session_new);
     g_test_add_func("/session/last-activity", test_session_last_activity);

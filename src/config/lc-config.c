@@ -799,6 +799,10 @@ lc_config_get_ai_fallbacks(LcConfig *self)
             continue;
         }
 
+        /* An unknown type is refused here, not run on claude-code. */
+        if (lc_provider_type_normalize(provider, "fallback") == NULL)
+            continue;
+
         if (yaml_mapping_get_string_member(entry, "config_dir") != NULL) {
             const gchar *raw = yaml_mapping_get_string_member(entry,
                                                               "config_dir");
@@ -1092,6 +1096,36 @@ lc_config_get_ai_process_timeout_ms(LcConfig *self)
 
     ai = yaml_mapping_get_mapping_member(self->root, "ai");
     return MAX(read_nonneg_int_member(ai, "process_timeout_ms"), 0);
+}
+
+const gchar *
+lc_config_get_ai_command_for(LcConfig    *self,
+                             const gchar *cli_type)
+{
+    GPtrArray *providers;
+    guint i;
+
+    g_return_val_if_fail(LC_IS_CONFIG(self), NULL);
+
+    if (cli_type == NULL)
+        return NULL;
+
+    providers = lc_config_get_ai_providers(self);
+
+    /* The first entry of that type with a command, as config_dir does. */
+    for (i = 0; providers != NULL && i < providers->len; i++) {
+        LcProviderConfig *pc = g_ptr_array_index(providers, i);
+        const gchar *command = lc_provider_config_get_command(pc);
+
+        if (command == NULL)
+            continue;
+        if (g_strcmp0(lc_provider_type_normalize(
+                          lc_provider_config_get_provider_type(pc),
+                          lc_provider_config_get_name(pc)), cli_type) == 0)
+            return command;
+    }
+
+    return NULL;
 }
 
 gboolean
@@ -1587,6 +1621,8 @@ lc_config_get_ai_providers(LcConfig *self)
             url);
         lc_provider_config_set_config_dir(
             pc, yaml_mapping_get_string_member(ai, "config_dir"));
+        lc_provider_config_set_command(
+            pc, yaml_mapping_get_string_member(ai, "command"));
         g_ptr_array_add(self->ai_providers, pc);
         return self->ai_providers;
     }
@@ -1630,6 +1666,8 @@ lc_config_get_ai_providers(LcConfig *self)
         pc = lc_provider_config_new(name, type, model, api_key_env, base_url);
         lc_provider_config_set_config_dir(
             pc, yaml_mapping_get_string_member(entry, "config_dir"));
+        lc_provider_config_set_command(
+            pc, yaml_mapping_get_string_member(entry, "command"));
         g_ptr_array_add(self->ai_providers, pc);
     }
 

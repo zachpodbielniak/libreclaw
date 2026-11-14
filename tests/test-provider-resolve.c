@@ -14,6 +14,7 @@
  */
 
 #include "libreclaw.h"
+#include <string.h>
 
 #include <glib/gstdio.h>
 
@@ -200,14 +201,13 @@ static void
 test_normalize_unknown_warns_and_defaults(void)
 {
     /*
-     * Falling back silently is how a typo'd provider_type runs on a
-     * backend the operator did not choose.  The warning is the contract,
-     * so assert it fires -- not just the return value.
+     * An unknown type is a configuration error (since 0.30.0): it used to
+     * fall back to claude-code, which ran a typo'd or newer provider on a
+     * backend nobody chose.  The warning names the valid set.
      */
     g_test_expect_message("LibreClaw", G_LOG_LEVEL_WARNING,
-                          "*unknown provider_type 'gpt-5-turbo'*");
-    g_assert_cmpstr(lc_provider_type_normalize("gpt-5-turbo", "mine"),
-                    ==, "claude-code");
+                          "*unknown provider_type 'gpt-5-turbo'*Valid: *acp*");
+    g_assert_null(lc_provider_type_normalize("gpt-5-turbo", "mine"));
     g_test_assert_expected_messages();
 }
 
@@ -217,9 +217,73 @@ test_normalize_empty_string_warns(void)
     /* "" is not the same as absent: someone wrote `provider: ""`. */
     g_test_expect_message("LibreClaw", G_LOG_LEVEL_WARNING,
                           "*unknown provider_type*");
-    g_assert_cmpstr(lc_provider_type_normalize("", "p"), ==,
-                    "claude-code");
+    g_assert_null(lc_provider_type_normalize("", "p"));
     g_test_assert_expected_messages();
+}
+
+/* A generic ACP agent, under ai-glib's three spellings, shadowing nothing. */
+static void
+test_normalize_acp_spellings(void)
+{
+    g_assert_cmpstr(lc_provider_type_normalize("acp", "p"), ==, "acp");
+    g_assert_cmpstr(lc_provider_type_normalize("acp-agent", "p"), ==, "acp");
+    g_assert_cmpstr(lc_provider_type_normalize("acp_agent", "p"), ==, "acp");
+    g_assert_cmpstr(lc_provider_type_normalize("claude", "p"), ==,
+                    "claude-code");
+    g_assert_nonnull(strstr(lc_provider_type_valid_list(), "acp"));
+}
+
+/* An alias whose type is unknown resolves to nothing, not to claude-code. */
+static void
+test_resolve_unknown_type_refused(Fixture       *f,
+                                  gconstpointer  user_data)
+{
+    g_autoptr(LcConfig) config = NULL;
+    g_autofree gchar *cli_type = NULL;
+    g_autofree gchar *model = NULL;
+
+    (void)user_data;
+
+    config = load_yaml(f, BASE_AGENT
+        "ai:\n"
+        "  default: \"x\"\n"
+        "  providers:\n"
+        "    - name: \"x\"\n"
+        "      provider: \"openai\"\n"
+        "      model: \"gpt-4o\"\n"
+        "    - name: \"gemini\"\n"
+        "      provider: \"acp\"\n"
+        "      command: \"gemini --experimental-acp\"\n");
+
+    g_test_expect_message("LibreClaw", G_LOG_LEVEL_WARNING,
+                          "*unknown provider_type 'openai'*");
+    g_assert_false(lc_provider_resolve(config, "x", &cli_type, &model));
+    g_test_assert_expected_messages();
+    g_assert_null(cli_type);
+    g_clear_pointer(&model, g_free);
+
+    g_assert_true(lc_provider_resolve(config, "gemini", &cli_type, &model));
+    g_assert_cmpstr(cli_type, ==, "acp");
+    g_assert_cmpstr(lc_config_get_ai_command_for(config, "acp"), ==,
+                    "gemini --experimental-acp");
+    g_assert_null(lc_config_get_ai_command_for(config, "claude-code"));
+}
+
+/* The flat keys carry a command too. */
+static void
+test_flat_command(Fixture       *f,
+                  gconstpointer  user_data)
+{
+    g_autoptr(LcConfig) config = NULL;
+
+    (void)user_data;
+
+    config = load_yaml(f, BASE_AGENT
+        "ai:\n"
+        "  provider: \"acp\"\n"
+        "  command: \"my-agent --acp\"\n");
+    g_assert_cmpstr(lc_config_get_ai_command_for(config, "acp"), ==,
+                    "my-agent --acp");
 }
 
 /* ---- lc_provider_resolve ---- */
@@ -498,6 +562,13 @@ main(int argc, char *argv[])
                     test_normalize_grok_build_spellings);
     g_test_add_func("/lc/provider-resolve/normalize/unknown-warns",
                     test_normalize_unknown_warns_and_defaults);
+    g_test_add_func("/lc/provider-resolve/normalize/acp",
+                    test_normalize_acp_spellings);
+    g_test_add("/lc/provider-resolve/resolve/unknown-type-refused", Fixture,
+               NULL, fixture_setup, test_resolve_unknown_type_refused,
+               fixture_teardown);
+    g_test_add("/lc/provider-resolve/resolve/flat-command", Fixture,
+               NULL, fixture_setup, test_flat_command, fixture_teardown);
     g_test_add_func("/lc/provider-resolve/normalize/antigravity",
                     test_normalize_antigravity_spellings);
     g_test_add_func("/lc/provider-resolve/normalize/codex",

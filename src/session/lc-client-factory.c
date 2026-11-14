@@ -100,6 +100,23 @@ lc_client_factory_new(
 
         ai_codex_cli_client_set_sandbox(cx, "workspace-write");
         client = AI_CLI_CLIENT(cx);
+    } else if (g_strcmp0(cli_type, "acp") == 0) {
+        /*
+         * A generic Agent Client Protocol agent (ai-glib v0.12.0): any
+         * program that speaks ACP over stdio.  Which program is the
+         * configured `command` (ai.command or ai.providers[].command),
+         * applied by the session -- or $AI_ACP_COMMAND, ai-glib's own
+         * fallback, for a caller that sets none.
+         *
+         * skip_permissions for the same reason as every other backend:
+         * a detached agent has nobody to answer a permission request,
+         * so ai-glib answers each by its kind (allow) instead of
+         * rejecting it.
+         */
+        AiAcpClient *acp = ai_acp_client_new();
+
+        ai_acp_client_set_skip_permissions(acp, TRUE);
+        client = AI_CLI_CLIENT(acp);
     } else if (g_strcmp0(cli_type, "claude-tmux") == 0) {
         /*
          * claude-tmux drives the claude CLI inside an ephemeral tmux
@@ -111,6 +128,14 @@ lc_client_factory_new(
 
         ai_claude_tmux_client_set_skip_permissions(tc, TRUE);
         client = AI_CLI_CLIENT(tc);
+    } else if (cli_type != NULL && g_strcmp0(cli_type, "claude-code") != 0) {
+        /*
+         * Not a backend.  Building claude-code for it instead -- what
+         * this did -- ran an unknown provider on a backend nobody chose.
+         */
+        g_warning("client factory: '%s' is not a backend libreclaw can "
+                  "run (valid: %s)", cli_type, lc_provider_type_valid_list());
+        return NULL;
     } else {
         AiClaudeCodeClient *cc = ai_claude_code_client_new();
 
@@ -177,12 +202,29 @@ lc_client_factory_matches_type(AiCliClient *client, const gchar *cli_type)
     if (g_strcmp0(cli_type, "claude-tmux") == 0)
         return AI_IS_CLAUDE_TMUX_CLIENT(client);
 
+    if (g_strcmp0(cli_type, "acp") == 0)
+        return AI_IS_ACP_CLIENT(client);
+
     /*
-     * NULL and anything unrecognised construct a claude-code client, so
-     * that is what they match -- the same fall-through as
-     * lc_client_factory_new(), stated once rather than twice.
+     * NULL constructs a claude-code client, so that is what it matches;
+     * an unknown name constructs nothing and matches nothing.
      */
+    if (cli_type != NULL && g_strcmp0(cli_type, "claude-code") != 0)
+        return FALSE;
+
     return AI_IS_CLAUDE_CODE_CLIENT(client);
+}
+
+gboolean
+lc_client_factory_is_backend(const gchar *cli_type)
+{
+    static const gchar * const names[] = {
+        "opencode", "grok-build", "antigravity", "cursor", "codex-cli",
+        "acp", "claude-tmux", "claude-code", NULL
+    };
+
+    return cli_type == NULL ||
+           g_strv_contains((const gchar * const *)names, cli_type);
 }
 
 /*
@@ -202,6 +244,7 @@ lc_client_factory_type_name(AiCliClient *client)
         "antigravity",
         "cursor",
         "codex-cli",
+        "acp",
         "claude-tmux",
         "claude-code",
     };

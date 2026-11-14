@@ -599,6 +599,18 @@ lc_hatch_run(
      * working directory is the only bound left once permissions are
      * bypassed -- worth stating rather than inheriting.
      */
+    /*
+     * An unknown provider type is refused, not rewritten to claude-code:
+     * the drafting session would otherwise run on a backend nobody chose.
+     */
+    if (provider_type != NULL &&
+        lc_provider_type_normalize(provider_type, "hatch") == NULL) {
+        g_printerr("hatch: ai.provider '%s' is not one libreclaw runs "
+                   "(valid: %s)\n", provider_type,
+                   lc_provider_type_valid_list());
+        return EXIT_FAILURE;
+    }
+
     client = lc_client_factory_new(
         lc_provider_type_normalize(provider_type, "hatch"),
         model,

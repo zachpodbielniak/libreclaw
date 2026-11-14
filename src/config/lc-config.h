@@ -380,6 +380,24 @@ gint
 lc_config_get_ai_process_timeout_ms(LcConfig *self);
 
 /**
+ * lc_config_get_ai_command_for:
+ * @self: an #LcConfig
+ * @cli_type: (nullable): a canonical CLI type ("acp")
+ *
+ * The command line a client of @cli_type is started from: `command` on
+ * the first ai.providers entry of that type that has one, or the flat
+ * `ai.command` when the legacy flat keys are used.  Only "acp" reads it:
+ * an Agent Client Protocol agent is whatever program the operator names.
+ *
+ * Returns: (transfer none) (nullable): the command, or %NULL
+ *
+ * Since: 0.30.0
+ */
+const gchar *
+lc_config_get_ai_command_for(LcConfig    *self,
+                             const gchar *cli_type);
+
+/**
  * lc_config_get_ai_steer:
  * @self: an #LcConfig
  *

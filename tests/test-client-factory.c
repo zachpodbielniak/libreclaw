@@ -90,8 +90,7 @@ test_factory_builds_each_backend(void)
     ag  = lc_client_factory_new("antigravity", "m", NULL, NULL, FALSE);
     cu  = lc_client_factory_new("cursor",      "m", NULL, NULL, FALSE);
     cx  = lc_client_factory_new("codex-cli",   "m", NULL, NULL, FALSE);
-    /* NULL and anything unrecognised mean claude-code, so a typo'd
-     * provider type does not produce a NULL client. */
+    /* NULL means claude-code: no provider type configured at all. */
     def = lc_client_factory_new(NULL, "m", NULL, NULL, FALSE);
 
     g_assert_true(AI_IS_CLAUDE_CODE_CLIENT(cc));
@@ -149,7 +148,7 @@ test_factory_recognises_what_it_builds(void)
 {
     static const gchar *types[] = {
         "claude-code", "claude-tmux", "opencode", "grok-build",
-        "antigravity", "cursor", "codex-cli", NULL
+        "antigravity", "cursor", "codex-cli", "acp", NULL
     };
     gsize i;
     gsize j;
@@ -177,16 +176,42 @@ test_factory_recognises_what_it_builds(void)
     }
 
     /*
-     * NULL and an unrecognised name build claude-code, so that is what
-     * they match -- the fall-through stated once on both sides.
+     * NULL builds claude-code, so that is what it matches; an unknown
+     * name builds nothing (since 0.30.0) and matches nothing.
      */
     {
         g_autoptr(AiCliClient) def =
             lc_client_factory_new(NULL, "m", NULL, NULL, FALSE);
+        AiCliClient *none;
 
         g_assert_true(lc_client_factory_matches_type(def, NULL));
-        g_assert_true(lc_client_factory_matches_type(def, "nonsense"));
+        g_assert_false(lc_client_factory_matches_type(def, "nonsense"));
         g_assert_false(lc_client_factory_matches_type(def, "cursor"));
+
+        g_test_expect_message("LibreClaw", G_LOG_LEVEL_WARNING,
+                               "*'nonsense' is not a backend*");
+        none = lc_client_factory_new("nonsense", "m", NULL, NULL, FALSE);
+        g_test_assert_expected_messages();
+        g_assert_null(none);
+        g_assert_false(lc_client_factory_is_backend("nonsense"));
+        g_assert_true(lc_client_factory_is_backend(NULL));
+        g_assert_true(lc_client_factory_is_backend("acp"));
+    }
+
+    /*
+     * The ACP agent skips permission requests like every other backend,
+     * and does not search its tools itself or steer (ai-glib's data).
+     */
+    {
+        g_autoptr(AiCliClient) acp =
+            lc_client_factory_new("acp", "m", NULL, NULL, FALSE);
+
+        g_assert_true(AI_IS_ACP_CLIENT(acp));
+        g_assert_true(ai_acp_client_get_skip_permissions(
+                          AI_ACP_CLIENT(acp)));
+        g_assert_false(ai_cli_client_searches_tools(acp));
+        g_assert_false(ai_steerable_can_steer(AI_STEERABLE(acp)));
+        g_assert_cmpstr(lc_client_factory_type_name(acp), ==, "acp");
     }
 
     /* And a NULL client is nothing at all rather than a crash. */
@@ -206,7 +231,7 @@ test_factory_type_name_round_trips(void)
 {
     static const gchar *types[] = {
         "claude-code", "claude-tmux", "opencode", "grok-build",
-        "antigravity", "cursor", "codex-cli", NULL
+        "antigravity", "cursor", "codex-cli", "acp", NULL
     };
     gsize i;
 
@@ -217,10 +242,10 @@ test_factory_type_name_round_trips(void)
         g_assert_cmpstr(lc_client_factory_type_name(client), ==, types[i]);
     }
 
-    /* NULL and an unknown name build claude-code, and say so. */
+    /* NULL builds claude-code, and says so. */
     {
         g_autoptr(AiCliClient) def =
-            lc_client_factory_new("nonsense", "m", NULL, NULL, FALSE);
+            lc_client_factory_new(NULL, "m", NULL, NULL, FALSE);
 
         g_assert_cmpstr(lc_client_factory_type_name(def), ==, "claude-code");
     }

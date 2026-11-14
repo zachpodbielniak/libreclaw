@@ -201,8 +201,10 @@ lc_subagent_run_run(gint    argc,
 
     if (!lc_provider_resolve(config, opt_provider, &cli_type, &model)) {
         g_printerr("subagent-run: no provider to run: '%s' is not in "
-                   "ai.providers and there is no usable ai.default\n",
-                   opt_provider != NULL ? opt_provider : "(none)");
+                   "ai.providers, there is no usable ai.default, or its "
+                   "provider_type is not one libreclaw runs (%s)\n",
+                   opt_provider != NULL ? opt_provider : "(none)",
+                   lc_provider_type_valid_list());
         return EXIT_FAILURE;
     }
 
@@ -224,6 +226,17 @@ lc_subagent_run_run(gint    argc,
      */
     client = lc_client_factory_new(cli_type, model, system_prompt,
                                    workspace, FALSE);
+    if (client == NULL) {
+        g_printerr("subagent-run: '%s' is not a backend libreclaw runs\n",
+                   cli_type);
+        return EXIT_FAILURE;
+    }
+
+    /* An ACP agent is the program the config names, as in a session. */
+    if (AI_IS_ACP_CLIENT(client) &&
+        lc_config_get_ai_command_for(config, cli_type) != NULL)
+        ai_acp_client_set_command(AI_ACP_CLIENT(client),
+            lc_config_get_ai_command_for(config, cli_type));
 
     /*
      * The ai.tmux.* and ai.process_timeout_ms tuning, same as a session

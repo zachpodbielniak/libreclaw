@@ -69,8 +69,10 @@ typedef struct {
     gchar          *model;     /* model string (owned, nullable) */
     gchar          *cli_type;  /* "claude-code", "claude-tmux",
                                 * "opencode", "grok-build",
-                                * "antigravity", "cursor" or
-                                * "codex-cli" (owned) */
+                                * "antigravity", "cursor", "codex-cli"
+                                * or "acp" (owned); NULL for a type
+                                * libreclaw does not know */
+    gchar          *raw_type;  /* what the config said (owned) */
 } LcActiveProvider;
 
 static void
@@ -82,6 +84,7 @@ lc_active_provider_free(LcActiveProvider *ap)
     g_free(ap->name);
     g_free(ap->model);
     g_free(ap->cli_type);
+    g_free(ap->raw_type);
     g_slice_free(LcActiveProvider, ap);
 }
 
@@ -2198,7 +2201,13 @@ build_provider_table(LcApp *self)
         /* Shared with the subagent worker, which resolves the same
          * aliases out-of-process (lc-provider-resolve.c). */
         ap->cli_type = g_strdup(lc_provider_type_normalize(typ, ap->name));
+        ap->raw_type = g_strdup(typ);
 
+        /*
+         * Kept in the table even when the type is unknown, so a session
+         * that names it is refused with the reason instead of falling
+         * through to "a raw model on the default backend".
+         */
         g_hash_table_insert(self->provider_table, ap->name, ap);
         g_info("Provider '%s': cli_type='%s', model='%s'",
                ap->name, ap->cli_type,
@@ -2352,6 +2361,23 @@ apply_provider_to_session(
     ap = (self->provider_table != NULL)
         ? g_hash_table_lookup(self->provider_table, name)
         : NULL;
+
+    /*
+     * A provider whose type libreclaw does not know: a configuration
+     * error, which every turn of the session reports, rather than the
+     * claude-code it used to run on.
+     */
+    if (ap != NULL && ap->cli_type == NULL) {
+        g_autofree gchar *why = g_strdup_printf(
+            "provider '%s' has provider_type '%s', which libreclaw does not "
+            "run (valid: %s); fix ai.providers in the config",
+            ap->name, ap->raw_type != NULL ? ap->raw_type : "",
+            lc_provider_type_valid_list());
+
+        lc_session_set_config_error(session, why);
+        return;
+    }
+    lc_session_set_config_error(session, NULL);
 
     if (ap == NULL) {
         /* Not a named provider — treat as raw model string */
@@ -6111,6 +6137,16 @@ process_msg_after_stt(SttCtx *ctx, gchar *transcript)
             const gchar *cli_type = lc_provider_type_normalize(
                 lc_provider_config_get_provider_type(pc),
                 lc_provider_config_get_name(pc));
+
+            /* An unknown type is refused where the provider is applied. */
+            if (cli_type == NULL)
+                continue;
+
+            /* An ACP agent's command, like an account: first one wins. */
+            if (lc_provider_config_get_command(pc) != NULL)
+                lc_session_set_cli_command(
+                    session, cli_type,
+                    lc_config_get_ai_command_for(self->config, cli_type));
 
             if (lc_provider_config_get_config_dir(pc) == NULL)
                 continue;
