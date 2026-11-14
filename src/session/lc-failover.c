@@ -186,10 +186,25 @@ lc_failover_classify(const GError *error,
         break;
 
     case AI_ERROR_RATE_LIMITED:
-        /* A 429 that names a quota is a usage limit, not a throttle. */
-        reason = has_any(lower, USAGE_WORDS)
-            ? LC_FAILOVER_REASON_USAGE_LIMIT
-            : LC_FAILOVER_REASON_RATE_LIMIT;
+        /*
+         * ai-glib's own answer first.  Since v0.11.0 every CLI wrapper
+         * classifies its limits itself (ai_cli_limit_classify()) and
+         * already chose between a usage limit, a quota and a throttle
+         * from the CLI's words -- which it then quotes, so its rate
+         * limit can carry "quota" or "usage" in the quoted text and
+         * the word test below would overrule it.  Its errors read
+         * "<cli> is rate limited"; trust those.
+         *
+         * Anything else is an HTTP 429, where the status picked the
+         * code and the body did not: a 429 that names a quota is a
+         * usage limit, not a throttle.
+         */
+        if (strstr(lower, " is rate limited") != NULL)
+            reason = LC_FAILOVER_REASON_RATE_LIMIT;
+        else
+            reason = has_any(lower, USAGE_WORDS)
+                ? LC_FAILOVER_REASON_USAGE_LIMIT
+                : LC_FAILOVER_REASON_RATE_LIMIT;
         break;
 
     case AI_ERROR_INVALID_API_KEY:
