@@ -166,6 +166,7 @@ struct _LcSession
     GError              *setup_error;        /* guarded by step_lock */
 
     gchar               *last_ai_model;      /* model used for last call (owned) */
+    gchar               *last_ai_provider;   /* backend of last call (owned) */
     gint                 last_input_tokens;  /* input tokens from last call */
     gint                 last_output_tokens; /* output tokens from last call */
     gint64               last_cost_micros;   /* provider's own figure, or -1 */
@@ -673,6 +674,7 @@ lc_session_finalize(GObject *object)
     lc_routing_config_free(self->routing_config);
     lc_route_decision_free(self->last_route);
     g_free(self->last_ai_model);
+    g_free(self->last_ai_provider);
     g_free(self->mcp_config_path);
     g_clear_pointer(&self->config_dirs, g_hash_table_unref);
     g_free(self->claude_settings);
@@ -2653,6 +2655,14 @@ process_message_thread_func(
         AiUsage *usage = ai_response_get_usage(response);
         g_free(self->last_ai_model);
         self->last_ai_model = g_steal_pointer(&used_model);
+        /*
+         * Off the client that ran the turn, not self->cli_type: the
+         * main thread may have swapped the session's client while this
+         * turn was still running on the old one.
+         */
+        g_free(self->last_ai_provider);
+        self->last_ai_provider =
+            g_strdup(lc_client_factory_type_name(cli_client));
         self->last_stop_reason = (gint)ai_response_get_stop_reason(response);
         if (usage != NULL) {
             self->last_input_tokens  = ai_usage_get_input_tokens(usage);
@@ -3778,6 +3788,13 @@ lc_session_get_last_ai_model(LcSession *self)
 {
     g_return_val_if_fail(LC_IS_SESSION(self), NULL);
     return self->last_ai_model;
+}
+
+const gchar *
+lc_session_get_last_ai_provider(LcSession *self)
+{
+    g_return_val_if_fail(LC_IS_SESSION(self), NULL);
+    return self->last_ai_provider;
 }
 
 gint

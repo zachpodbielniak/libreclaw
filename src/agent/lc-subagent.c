@@ -1631,6 +1631,19 @@ lc_subagent_read_job_usage(LcSubagent   *self,
                            gint64       *out_input_tokens,
                            gint64       *out_output_tokens)
 {
+    return lc_subagent_read_job_usage_full(self, job_id, NULL, out_model,
+                                           out_input_tokens,
+                                           out_output_tokens);
+}
+
+gboolean
+lc_subagent_read_job_usage_full(LcSubagent   *self,
+                                const gchar  *job_id,
+                                gchar       **out_provider,
+                                gchar       **out_model,
+                                gint64       *out_input_tokens,
+                                gint64       *out_output_tokens)
+{
     g_autofree gchar *path = NULL;
     g_autoptr(JsonParser) parser = json_parser_new();
     JsonObject *obj;
@@ -1641,6 +1654,8 @@ lc_subagent_read_job_usage(LcSubagent   *self,
     g_return_val_if_fail(out_input_tokens != NULL, FALSE);
     g_return_val_if_fail(out_output_tokens != NULL, FALSE);
 
+    if (out_provider != NULL)
+        *out_provider = NULL;
     if (out_model != NULL)
         *out_model = NULL;
     *out_input_tokens  = 0;
@@ -1681,6 +1696,17 @@ lc_subagent_read_job_usage(LcSubagent   *self,
                                                            NULL);
         if (model != NULL && model[0] != '\0')
             *out_model = g_strdup(model);
+    }
+
+    /* Absent from sidecars written before 0.30.0: NULL, not a guess. */
+    if (out_provider != NULL) {
+        const gchar *provider;
+
+        provider = json_object_get_string_member_with_default(obj,
+                                                              "provider",
+                                                              NULL);
+        if (provider != NULL && provider[0] != '\0')
+            *out_provider = g_strdup(provider);
     }
 
     return TRUE;

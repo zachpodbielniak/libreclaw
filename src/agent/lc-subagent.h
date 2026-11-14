@@ -525,6 +525,34 @@ lc_subagent_read_job_usage(LcSubagent   *self,
                            gint64       *out_output_tokens);
 
 /**
+ * lc_subagent_read_job_usage_full:
+ * @self: an #LcSubagent
+ * @job_id: the job id
+ * @out_provider: (out) (optional) (transfer full) (nullable): the
+ *   provider (backend, e.g. "claude-code") the job ran on; %NULL for a
+ *   sidecar written before 0.30.0, which did not record it
+ * @out_model: (out) (optional) (transfer full) (nullable): the model the
+ *   job ran on
+ * @out_input_tokens: (out): input tokens, 0 when unknown
+ * @out_output_tokens: (out): output tokens, 0 when unknown
+ *
+ * lc_subagent_read_job_usage(), plus the provider, so a job's
+ * `token_usage` row can say which backend it was billed on rather than
+ * repeating the model there.
+ *
+ * Returns: %TRUE when usage was read
+ *
+ * Since: 0.30.0
+ */
+gboolean
+lc_subagent_read_job_usage_full(LcSubagent   *self,
+                                const gchar  *job_id,
+                                gchar       **out_provider,
+                                gchar       **out_model,
+                                gint64       *out_input_tokens,
+                                gint64       *out_output_tokens);
+
+/**
  * lc_subagent_reap_async:
  * @self: an #LcSubagent
  * @ttl_seconds: as for lc_subagent_reap()

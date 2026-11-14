@@ -89,6 +89,33 @@ lc_client_factory_matches_type(
 );
 
 /**
+ * lc_client_factory_type_name:
+ * @client: (nullable): a client
+ *
+ * The cli_type name lc_client_factory_new() would have been given to
+ * build @client -- "claude-code", "claude-tmux", "opencode",
+ * "grok-build", "antigravity", "cursor" or "codex-cli".
+ *
+ * This is the *provider* a turn ran on, which is what
+ * `token_usage.provider` records.  It is read off the client that
+ * actually answered rather than off a session's notion of its backend,
+ * because a session can swap its client while a turn is still running
+ * on the old one.
+ *
+ * Answered with lc_client_factory_matches_type(), so the names live in
+ * one place.
+ *
+ * Returns: (transfer none) (nullable): the name, or %NULL for %NULL or a
+ *   client the factory does not build
+ *
+ * Since: 0.30.0
+ */
+const gchar *
+lc_client_factory_type_name(
+    AiCliClient *client
+);
+
+/**
  * lc_client_factory_apply_config:
  * @client: (nullable): the #AiCliClient to tune
  * @config: (nullable): the #LcConfig to read

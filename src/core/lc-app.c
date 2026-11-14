@@ -8947,6 +8947,7 @@ lc_app_record_usage(
     const gchar *session_key,
     const gchar *channel_id,
     const gchar *room_id,
+    const gchar *provider,
     const gchar *model,
     gint64       input_tokens,
     gint64       output_tokens,
@@ -8985,7 +8986,14 @@ lc_app_record_usage(
                                          session_key,
                                          channel_id,
                                          room_id,
-                                         model,
+                                         /*
+                                          * The backend that answered.
+                                          * Before 0.30.0 this was the
+                                          * model a second time, so
+                                          * older rows hold a model
+                                          * name here.
+                                          */
+                                         provider,
                                          model,
                                          input_tokens,
                                          output_tokens,
@@ -9022,6 +9030,7 @@ lc_app_record_turn_usage(
         lc_session_get_session_key(session),
         channel_id,
         room_id,
+        lc_session_get_last_ai_provider(session),
         lc_session_get_last_ai_model(session),
         (gint64)lc_session_get_last_input_tokens(session),
         (gint64)lc_session_get_last_output_tokens(session),
@@ -9216,20 +9225,23 @@ on_subagent_job_completed(
      * correct -- they run a command, not a model.
      */
     {
+        g_autofree gchar *usage_provider = NULL;
         g_autofree gchar *usage_model = NULL;
         gint64 in_tokens  = 0;
         gint64 out_tokens = 0;
 
-        if (lc_subagent_read_job_usage(subagent,
-                                       lc_subagent_job_get_id(job),
-                                       &usage_model,
-                                       &in_tokens,
-                                       &out_tokens))
+        if (lc_subagent_read_job_usage_full(subagent,
+                                            lc_subagent_job_get_id(job),
+                                            &usage_provider,
+                                            &usage_model,
+                                            &in_tokens,
+                                            &out_tokens))
         {
             lc_app_record_usage(self,
                                 lc_subagent_job_get_session_key(job),
                                 origin_channel,
                                 lc_subagent_job_get_origin_room(job),
+                                usage_provider,
                                 usage_model,
                                 in_tokens,
                                 out_tokens,

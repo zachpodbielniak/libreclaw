@@ -106,6 +106,7 @@ build_system_prompt(LcConfig *config)
 static void
 write_usage_file(const gchar *path,
                  AiUsage     *usage,
+                 const gchar *provider,
                  const gchar *model)
 {
     g_autoptr(JsonBuilder) b = json_builder_new();
@@ -119,6 +120,10 @@ write_usage_file(const gchar *path,
         return;
 
     json_builder_begin_object(b);
+    /* Since 0.30.0: the backend, so token_usage.provider is not the
+     * model a second time. */
+    json_builder_set_member_name(b, "provider");
+    json_builder_add_string_value(b, provider != NULL ? provider : "");
     json_builder_set_member_name(b, "model");
     json_builder_add_string_value(b, model != NULL ? model : "");
     json_builder_set_member_name(b, "input_tokens");
@@ -251,6 +256,7 @@ lc_subagent_run_run(gint    argc,
 
     write_usage_file(opt_usage_file,
                      ai_response_get_usage(response),
+                     lc_client_factory_type_name(client),
                      model);
 
     return EXIT_SUCCESS;

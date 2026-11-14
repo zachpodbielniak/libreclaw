@@ -1336,6 +1336,60 @@ test_session_process_timeout(gconstpointer data)
     g_assert_cmpint(g_rmdir(dir), ==, 0);
 }
 
+/*
+ * A turn records its provider and its model separately.
+ *
+ * token_usage.provider used to receive the model a second time, because
+ * the session only kept the model.  The provider is the backend of the
+ * client that answered -- here a fake `claude`, so "claude-code" -- and
+ * must not be the model ("sonnet").
+ */
+static void
+test_session_records_provider(void)
+{
+    g_autofree gchar *dir = g_dir_make_tmp("lc-provider-XXXXXX", NULL);
+    g_autofree gchar *script = g_build_filename(dir, "claude", NULL);
+    g_autofree gchar *old_path = g_strdup(g_getenv("CLAUDE_CODE_PATH"));
+    g_autoptr(LcSession) session = NULL;
+    LcInboundMessage *msg;
+    WatchdogTurnResult result = { FALSE, NULL, NULL };
+
+    g_assert_nonnull(dir);
+    g_assert_true(g_file_set_contents(script,
+        "#!/bin/sh\ncat >/dev/null\n"
+        "printf '%s\\n' '{\"type\":\"result\",\"subtype\":\"success\","
+        "\"is_error\":false,\"result\":\"ok\",\"session_id\":\"prov\","
+        "\"usage\":{\"input_tokens\":5,\"output_tokens\":2}}'\n",
+        -1, NULL));
+    g_assert_cmpint(g_chmod(script, 0700), ==, 0);
+    g_setenv("CLAUDE_CODE_PATH", script, TRUE);
+
+    session = lc_session_new("test:provider", "sonnet", "sys", dir);
+    g_assert_null(lc_session_get_last_ai_provider(session));
+
+    msg = lc_inbound_message_new("test", "user", NULL, "room", NULL,
+                                 "hello", 0);
+    lc_session_process_message_async(session, msg, NULL,
+                                     on_watchdog_turn_finish, &result);
+    lc_inbound_message_free(msg);
+    pump_until_done(&result.done, 10 * G_USEC_PER_SEC);
+
+    g_assert_true(result.done);
+    g_assert_no_error(result.error);
+    g_assert_cmpstr(lc_session_get_last_ai_provider(session), ==,
+                    "claude-code");
+    g_assert_cmpstr(lc_session_get_last_ai_model(session), ==, "sonnet");
+    g_clear_pointer(&result.out, lc_outbound_message_free);
+
+    g_clear_object(&session);
+    if (old_path != NULL)
+        g_setenv("CLAUDE_CODE_PATH", old_path, TRUE);
+    else
+        g_unsetenv("CLAUDE_CODE_PATH");
+    g_assert_cmpint(g_unlink(script), ==, 0);
+    g_assert_cmpint(g_rmdir(dir), ==, 0);
+}
+
 /**
  * test_session_watchdog_cancels_stuck_turn:
  *
@@ -1946,6 +2000,7 @@ main(int argc, char *argv[])
 
     g_test_add_func("/session/watchdog/defaults",
                     test_session_watchdog_defaults);
+    g_test_add_func("/lc/session/last-ai-provider", test_session_records_provider);
     g_test_add_data_func("/lc/session/process-timeout/sync", GINT_TO_POINTER(FALSE),
                          test_session_process_timeout);
     g_test_add_data_func("/lc/session/process-timeout/stream", GINT_TO_POINTER(TRUE),

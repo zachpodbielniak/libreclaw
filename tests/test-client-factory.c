@@ -195,6 +195,39 @@ test_factory_recognises_what_it_builds(void)
 }
 
 /*
+ * The name a client was built from is the provider a turn is billed to
+ * (token_usage.provider, Since 0.30.0).  Before that the column held
+ * the model a second time, so `/api/v1/costs?group_by=provider` grouped
+ * by model.  Every backend must name itself, round-trip through the
+ * factory, and claude-tmux must not be reported as claude-code.
+ */
+static void
+test_factory_type_name_round_trips(void)
+{
+    static const gchar *types[] = {
+        "claude-code", "claude-tmux", "opencode", "grok-build",
+        "antigravity", "cursor", "codex-cli", NULL
+    };
+    gsize i;
+
+    for (i = 0; types[i] != NULL; i++) {
+        g_autoptr(AiCliClient) client =
+            lc_client_factory_new(types[i], "m", NULL, NULL, FALSE);
+
+        g_assert_cmpstr(lc_client_factory_type_name(client), ==, types[i]);
+    }
+
+    /* NULL and an unknown name build claude-code, and say so. */
+    {
+        g_autoptr(AiCliClient) def =
+            lc_client_factory_new("nonsense", "m", NULL, NULL, FALSE);
+
+        g_assert_cmpstr(lc_client_factory_type_name(def), ==, "claude-code");
+    }
+    g_assert_null(lc_client_factory_type_name(NULL));
+}
+
+/*
  * grok's bypassPermissions ALSO lifts its sandbox, so the working
  * directory is the only boundary left on a grok-build session.  A
  * factory that dropped @workspace on this backend would hand an
@@ -417,6 +450,8 @@ main(int argc, char *argv[])
                     test_factory_builds_each_backend);
     g_test_add_func("/lc/client-factory/recognises-what-it-builds",
                     test_factory_recognises_what_it_builds);
+    g_test_add_func("/lc/client-factory/type-name-round-trips",
+                    test_factory_type_name_round_trips);
     g_test_add_func("/lc/client-factory/grok-build-workspace",
                     test_factory_grok_build_gets_workspace);
     g_test_add_func("/lc/client-factory/session-persistence",

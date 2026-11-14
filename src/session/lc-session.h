@@ -594,6 +594,21 @@ lc_session_should_emit_debug_footer(LcSession *self);
 const gchar *lc_session_get_last_ai_model(LcSession *self);
 
 /**
+ * lc_session_get_last_ai_provider:
+ * @self: an #LcSession
+ *
+ * Returns the provider -- the backend, as lc_client_factory_type_name()
+ * names it, e.g. "claude-code" or "opencode" -- that answered the last
+ * AI call.  After a failover this is the fallback's backend.  Returns
+ * %NULL if no call has been made yet.
+ *
+ * Returns: (transfer none) (nullable): the provider name
+ *
+ * Since: 0.30.0
+ */
+const gchar *lc_session_get_last_ai_provider(LcSession *self);
+
+/**
  * lc_session_get_last_input_tokens:
  * @self: an #LcSession
  *

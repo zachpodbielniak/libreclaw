@@ -361,7 +361,13 @@ test_writes_usage_sidecar(Fixture       *f,
     g_assert_nonnull(strstr(contents, "\"input_tokens\":31"));
     g_assert_nonnull(strstr(contents, "\"output_tokens\":9"));
     /* The resolved model, not the alias -- that is what gets priced. */
-    g_assert_nonnull(strstr(contents, "claude-sonnet-5"));
+    g_assert_nonnull(strstr(contents, "\"model\":\"claude-sonnet-5\""));
+    /*
+     * And the backend in its own member (Since 0.30.0), so the parent's
+     * token_usage row carries the provider in `provider` instead of the
+     * model a second time.
+     */
+    g_assert_nonnull(strstr(contents, "\"provider\":\"claude-code\""));
 }
 
 static void

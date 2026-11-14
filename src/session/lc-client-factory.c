@@ -186,6 +186,39 @@ lc_client_factory_matches_type(AiCliClient *client, const gchar *cli_type)
 }
 
 /*
+ * The name @client would have been built from.
+ *
+ * Every specific name is tried before "claude-code", because
+ * lc_client_factory_matches_type() answers "claude-code" for NULL and
+ * for any name it does not know.  The clients are sibling final types,
+ * so no client matches two names.
+ */
+const gchar *
+lc_client_factory_type_name(AiCliClient *client)
+{
+    static const gchar * const names[] = {
+        "opencode",
+        "grok-build",
+        "antigravity",
+        "cursor",
+        "codex-cli",
+        "claude-tmux",
+        "claude-code",
+    };
+    guint i;
+
+    if (client == NULL)
+        return NULL;
+
+    for (i = 0; i < G_N_ELEMENTS(names); i++) {
+        if (lc_client_factory_matches_type(client, names[i]))
+            return names[i];
+    }
+
+    return NULL;
+}
+
+/*
  * Apply every ai.tmux.* / ai.process_timeout_ms knob to @client.
  *
  * Separate from lc_client_factory_new() because a session's client is

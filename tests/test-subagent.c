@@ -1934,6 +1934,62 @@ test_usage_sidecar_round_trip(Fixture       *f,
     g_assert_cmpint(out_tok, ==, 7);
 }
 
+/*
+ * The provider rides in the sidecar beside the model (Since 0.30.0) and
+ * comes back separately -- and a sidecar from an older worker, which
+ * has no provider member, reads back NULL rather than a guess.
+ */
+static void
+test_usage_sidecar_provider(Fixture       *f,
+                            gconstpointer  user_data)
+{
+    g_autoptr(LcSubagent) agent = NULL;
+    g_autoptr(GError) err = NULL;
+    g_autofree gchar *job_id = NULL;
+    g_autofree gchar *path = NULL;
+
+    (void)user_data;
+
+    agent  = lc_subagent_new(TRUE, f->state_dir, 0);
+    job_id = lc_subagent_dispatch(agent, "true", &err);
+    g_assert_no_error(err);
+    g_assert_cmpint(wait_terminal(agent, job_id, 5000), ==,
+                    LC_SUBAGENT_STATUS_DONE);
+    path = g_strdup_printf("%s/jobs/%s.usage.json", f->state_dir, job_id);
+
+    {
+        g_autofree gchar *provider = NULL;
+        g_autofree gchar *model = NULL;
+        gint64 in_tok = 0, out_tok = 0;
+
+        g_assert_true(g_file_set_contents(path,
+            "{\"provider\":\"opencode\",\"model\":\"glm-5\","
+            "\"input_tokens\":3,\"output_tokens\":4}", -1, NULL));
+        g_assert_true(lc_subagent_read_job_usage_full(agent, job_id,
+                                                      &provider, &model,
+                                                      &in_tok, &out_tok));
+        g_assert_cmpstr(provider, ==, "opencode");
+        g_assert_cmpstr(model, ==, "glm-5");
+        g_assert_cmpint(in_tok, ==, 3);
+        g_assert_cmpint(out_tok, ==, 4);
+    }
+
+    {
+        g_autofree gchar *provider = NULL;
+        g_autofree gchar *model = NULL;
+        gint64 in_tok = 0, out_tok = 0;
+
+        g_assert_true(g_file_set_contents(path,
+            "{\"model\":\"old\",\"input_tokens\":1,"
+            "\"output_tokens\":2}", -1, NULL));
+        g_assert_true(lc_subagent_read_job_usage_full(agent, job_id,
+                                                      &provider, &model,
+                                                      &in_tok, &out_tok));
+        g_assert_null(provider);
+        g_assert_cmpstr(model, ==, "old");
+    }
+}
+
 static void
 test_usage_absent_for_shell_dispatch(Fixture       *f,
                                      gconstpointer  user_data)
@@ -2576,6 +2632,9 @@ main(int argc, char *argv[])
     /* 0.25.9: usage accounting and retention. */
     g_test_add("/subagent/usage/round-trip", Fixture, NULL,
                fixture_setup, test_usage_sidecar_round_trip,
+               fixture_teardown);
+    g_test_add("/subagent/usage/provider", Fixture, NULL,
+               fixture_setup, test_usage_sidecar_provider,
                fixture_teardown);
     g_test_add("/subagent/usage/absent-for-shell", Fixture, NULL,
                fixture_setup, test_usage_absent_for_shell_dispatch,
