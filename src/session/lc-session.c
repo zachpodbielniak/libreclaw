@@ -3444,6 +3444,36 @@ lc_session_get_ai_session_id(LcSession *self)
     return ai_cli_client_get_session_id(self->ai_client);
 }
 
+const gchar *
+lc_session_get_persistent_session_id(LcSession *self)
+{
+    const LcFailoverEntry *primary;
+    g_autofree gchar *key = NULL;
+    const gchar *type;
+
+    g_return_val_if_fail(LC_IS_SESSION(self), NULL);
+
+    if (self->failover == NULL || self->failover_index <= 0)
+        return lc_session_get_ai_session_id(self);
+
+    /*
+     * The primary's login is the per-type table's, never a fallback's
+     * override -- which is why this is not session_config_dir_for().
+     */
+    primary = lc_failover_get_entry(self->failover, 0);
+    type = lc_failover_entry_get_provider(primary);
+    key = session_login_key(type,
+                            self->config_dirs != NULL
+                                ? g_hash_table_lookup(self->config_dirs, type)
+                                : NULL);
+
+    /* Still on the primary's login (a same-login fallback): it is current. */
+    if (g_strcmp0(key, self->client_login) == 0)
+        return lc_session_get_ai_session_id(self);
+
+    return g_hash_table_lookup(self->session_ids, key);
+}
+
 /*
  * lc_session_set_ai_session_id:
  * @self: an #LcSession

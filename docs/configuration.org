@@ -500,7 +500,7 @@ Each turn is routed to the first entry that is not held. The return to the prima
 One list is shared by every session of the app, because a usage limit belongs to the account. When one conversation meets it, every other one would too.
 
 **** Context
-A session id belongs to the CLI and login that issued it. A move between two entries on the same CLI and the same login (Claude Code =opus= to =sonnet=) keeps the conversation. Any other move (claude-code to codex-cli, or to another login) starts a new conversation on the fallback. The primary's session id is kept and resumed when the agent comes back. The turns run on the fallback are then not in the primary's history. The =agent.failover= frame says =context_lost: true= when this happens.
+A session id belongs to the CLI and login that issued it. A move between two entries on the same CLI and the same login (Claude Code =opus= to =sonnet=) keeps the conversation. Any other move (claude-code to codex-cli, or to another login) starts a new conversation on the fallback. The primary's session id is kept and resumed when the agent comes back. The turns run on the fallback are then not in the primary's history. The =agent.failover= frame says =context_lost: true= when this happens. Session persistence saves the primary's session id while a session is on a fallback on another login (=lc_session_get_persistent_session_id()=). A restart therefore resumes the agent's own conversation on its own backend.
 
 A per-turn model (=chat.message_in='s =model=) applies only on the primary: it names a model of the agent's own backend. A session that a per-room override moved to another provider is not routed by the list.
 

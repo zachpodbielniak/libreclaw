@@ -649,6 +649,78 @@ test_session_fails_over_and_back(void)
 }
 
 /*
+ * What gets saved while a session is on a fallback on another login: the
+ * primary's conversation, not the fallback's.  After a restart the session
+ * comes back on the primary, and the fallback's id would resume nothing.
+ */
+static void
+test_session_persists_the_primary_id(void)
+{
+    g_autofree gchar *dir = g_dir_make_tmp("lc-failover-XXXXXX", NULL);
+    g_autofree gchar *script = g_build_filename(dir, "claude", NULL);
+    g_autofree gchar *flag = g_build_filename(dir, "limited", NULL);
+    g_autofree gchar *api = g_build_filename(dir, "api", NULL);
+    g_autofree gchar *body = NULL;
+    g_autoptr(LcFailoverEntry) primary =
+        lc_failover_entry_new("claude-code", "opus", NULL, FALSE);
+    g_autoptr(LcFailoverEntry) paid = NULL;
+    g_autoptr(LcFailover) failover = lc_failover_new(primary);
+    g_autoptr(LcSession) session = NULL;
+    TurnResult first = { FALSE, NULL, NULL };
+    TurnResult second = { FALSE, NULL, NULL };
+
+    body = g_strdup_printf(
+        "#!/bin/sh\n"
+        "model=\"\"\n"
+        "while [ $# -gt 0 ]; do\n"
+        "  case \"$1\" in --model) model=\"$2\"; shift ;; esac\n"
+        "  shift\n"
+        "done\n"
+        "cat > /dev/null\n"
+        "if [ \"$model\" = opus ] && [ -e '%s' ]; then\n"
+        "  echo 'usage limit reached' >&2\n"
+        "  exit 1\n"
+        "fi\n"
+        "printf '{\"type\":\"result\",\"subtype\":\"success\","
+        "\"is_error\":false,\"result\":\"ok\","
+        "\"session_id\":\"sid-%%s\"}' \"$model\"\n",
+        flag);
+    g_assert_true(g_file_set_contents(script, body, -1, NULL));
+    g_assert_cmpint(g_chmod(script, 0755), ==, 0);
+    g_assert_cmpint(g_mkdir(api, 0700), ==, 0);
+    g_setenv("CLAUDE_CODE_PATH", script, TRUE);
+
+    /* Another Claude login, allowed because it bills each use. */
+    paid = lc_failover_entry_new("claude-code", "sonnet", api, TRUE);
+    g_assert_true(lc_failover_add_fallback(failover, paid, NULL));
+
+    session = lc_session_new("failover:persist", "opus", "sys", dir);
+    lc_session_set_failover(session, failover);
+
+    run_turn(session, &first);
+    g_assert_no_error(first.error);
+    g_assert_cmpstr(lc_session_get_persistent_session_id(session), ==,
+                    "sid-opus");
+
+    g_assert_true(g_file_set_contents(flag, "", -1, NULL));
+    run_turn(session, &second);
+    g_assert_no_error(second.error);
+    g_assert_cmpint(lc_session_get_failover_index(session), ==, 1);
+
+    g_assert_cmpstr(lc_session_get_ai_session_id(session), ==, "sid-sonnet");
+    g_assert_cmpstr(lc_session_get_persistent_session_id(session), ==,
+                    "sid-opus");
+
+    lc_outbound_message_free(first.out);
+    lc_outbound_message_free(second.out);
+    g_unsetenv("CLAUDE_CODE_PATH");
+    g_unlink(flag);
+    g_unlink(script);
+    g_rmdir(api);
+    g_rmdir(dir);
+}
+
+/*
  * Nowhere left to go: the refusal is the turn's answer, reported as the
  * error it is rather than swallowed.
  */
@@ -710,6 +782,8 @@ main(int argc, char *argv[])
                     test_session_ids_per_login);
     g_test_add_func("/failover/session/fails-over-and-back",
                     test_session_fails_over_and_back);
+    g_test_add_func("/failover/session/persists-the-primary-id",
+                    test_session_persists_the_primary_id);
     g_test_add_func("/failover/session/all-held-reports",
                     test_session_all_held_reports);
 

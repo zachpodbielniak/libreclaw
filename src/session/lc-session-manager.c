@@ -664,7 +664,7 @@ save_sessions_to_db(LcSessionManager *self, GError **error)
         LcSession   *session = LC_SESSION(value);
         const gchar *sid;
 
-        sid = lc_session_get_ai_session_id(session);
+        sid = lc_session_get_persistent_session_id(session);
         if (sid == NULL || sid[0] == '\0')
             continue;
 
@@ -816,7 +816,7 @@ lc_save_snapshot_new(LcSessionManager *self)
         LcSession   *session = LC_SESSION(value);
         const gchar *sid;
 
-        sid = lc_session_get_ai_session_id(session);
+        sid = lc_session_get_persistent_session_id(session);
         if (sid == NULL || sid[0] == '\0')
             continue;
 
@@ -963,7 +963,7 @@ lc_session_manager_save_sessions(
         const gchar *session_id;
         YamlMapping *entry;
 
-        session_id = lc_session_get_ai_session_id(session);
+        session_id = lc_session_get_persistent_session_id(session);
         if (session_id == NULL || session_id[0] == '\0')
             continue;
 

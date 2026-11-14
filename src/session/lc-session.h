@@ -153,6 +153,23 @@ guint         lc_session_get_queue_length(LcSession *self);
 const gchar * lc_session_get_ai_session_id(LcSession *self);
 
 /**
+ * lc_session_get_persistent_session_id:
+ * @self: an #LcSession
+ *
+ * The session id worth saving: the agent's own backend's conversation.
+ * The same as lc_session_get_ai_session_id() unless the session is on a
+ * failover fallback, in which case it is the id the primary's login
+ * parked when the session moved -- restored after a restart, the
+ * session comes back on the primary, and handing it the fallback's id
+ * would resume nothing.
+ *
+ * Returns: (transfer none) (nullable): the session id, or %NULL
+ *
+ * Since: 0.29.0
+ */
+const gchar * lc_session_get_persistent_session_id(LcSession *self);
+
+/**
  * lc_session_set_ai_session_id:
  * @self: an #LcSession
  * @session_id: the AI provider session identifier to restore
