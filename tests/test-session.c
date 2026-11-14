@@ -1673,6 +1673,79 @@ run_two_turns(const gchar *first_model, const gchar *meanwhile,
 }
 
 /*
+ * The client is the worker's while a turn runs.  ai-glib's setters free
+ * the string they replace, and the worker reads those strings building
+ * the argv: a model set from the main thread mid-turn was a
+ * heap-use-after-free (ASan, intermittently, in keeps-a-later-change).
+ * So mid-turn changes land on the session at once and on the client at
+ * the turn boundary -- asserted here deterministically, by watching the
+ * client not change until the turn is over.
+ */
+static void
+test_session_client_untouched_mid_turn(void)
+{
+    g_autoptr(LcSession) session = NULL;
+    g_autofree gchar *script_path = NULL;
+    LcInboundMessage *msg;
+    WatchdogTurnResult turn = { FALSE, NULL, NULL };
+    AiCliClient *client;
+    GLogLevelFlags old_fatal;
+
+    script_path = g_build_filename(g_get_tmp_dir(),
+                                   "lc-test-fake-claude-busy.sh", NULL);
+    g_assert_true(g_file_set_contents(script_path,
+                                      "#!/bin/sh\nsleep 100\n", -1, NULL));
+    g_assert_cmpint(g_chmod(script_path, 0755), ==, 0);
+    g_setenv("CLAUDE_CODE_PATH", script_path, TRUE);
+
+    session = lc_session_new("test:busy-client", "sonnet", "sys", "/tmp");
+    lc_session_set_watchdog_timeout(session, 1);
+    old_fatal = g_log_set_always_fatal(G_LOG_FATAL_MASK);
+
+    msg = lc_inbound_message_new("local", "user", NULL, "room", NULL,
+                                 "work", 0);
+    lc_session_process_message_async(session, msg, NULL,
+                                     on_watchdog_turn_finish, &turn);
+    lc_inbound_message_free(msg);
+
+    /* The turn is running: the worker holds this client. */
+    client = lc_session_get_ai_client(session);
+    g_assert_true(AI_IS_CLAUDE_CODE_CLIENT(client));
+
+    lc_session_set_model(session, "opus");
+    lc_session_set_effort_level(session, "high");
+    lc_session_set_ai_session_id(session, "resumed-id");
+
+    /* The session says so at once; the running client is untouched. */
+    g_assert_cmpstr(lc_session_get_model(session), ==, "opus");
+    g_assert_cmpstr(ai_cli_client_get_model(client), ==, "sonnet");
+    g_assert_true(lc_session_get_ai_client(session) == client);
+
+    /* A swap waits too, and takes the latest model asked for. */
+    lc_session_swap_cli_client(session, "gpt-x", "opencode");
+    lc_session_set_model(session, "gpt-y");
+    g_assert_true(lc_session_get_ai_client(session) == client);
+    g_assert_cmpstr(ai_cli_client_get_model(client), ==, "sonnet");
+
+    pump_until_done(&turn.done, 30 * G_USEC_PER_SEC);
+    g_assert_true(turn.done);
+    g_clear_error(&turn.error);
+    g_clear_pointer(&turn.out, lc_outbound_message_free);
+    g_log_set_always_fatal(old_fatal);
+
+    /* At the boundary everything landed, in the order it was asked. */
+    client = lc_session_get_ai_client(session);
+    g_assert_true(AI_IS_OPENCODE_CLIENT(client));
+    g_assert_cmpstr(lc_session_get_model(session), ==, "gpt-y");
+    g_assert_cmpstr(ai_cli_client_get_model(client), ==, "gpt-y");
+    g_assert_cmpstr(ai_cli_client_get_effort_level(client), ==, "high");
+    g_assert_cmpstr(ai_cli_client_get_session_id(client), ==, "resumed-id");
+
+    g_unsetenv("CLAUDE_CODE_PATH");
+    g_unlink(script_path);
+}
+
+/*
  * A message's model is that turn's alone.  Applied when the turn is
  * taken off the queue -- set on arrival, the second message here would
  * have run on it -- and put back when the turn ends.
@@ -2118,6 +2191,8 @@ main(int argc, char *argv[])
                     test_session_turn_model_is_one_turn);
     g_test_add_func("/session/turn-model/keeps-a-later-change",
                     test_session_turn_model_keeps_a_later_change);
+    g_test_add_func("/session/client-untouched-mid-turn",
+                    test_session_client_untouched_mid_turn);
 
     return g_test_run();
 }

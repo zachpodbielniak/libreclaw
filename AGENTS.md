@@ -258,6 +258,29 @@ per connection on first use; `LcBridgeClient` resets its endpoint
   by the session (`lc_session_set_cli_command()`) to every acp client it
   builds.  Without one ai-glib reads `$AI_ACP_COMMAND`.
 
+### The client is the worker's while a turn runs (Since 0.30.0)
+
+ai-glib's `AiCliClient` has no locking: its setters `g_free()` the string
+they replace and its getters return internal pointers, and the turn's
+worker thread reads those strings while it builds the argv and parses
+output.  `lc_session_set_model()` from the main thread mid-turn freed the
+model string `ai_claude_launch_model_is_ollama()` was reading -- an
+intermittent heap-use-after-free under ASan in
+`/session/turn-model/keeps-a-later-change`.
+
+So between `turn_running = TRUE` (just before `g_task_run_in_thread()`)
+and the top of `on_internal_process_finish()`, nothing on the main thread
+touches `self->ai_client`.  Every setter that reaches it -- model, effort,
+swap, session id, MCP config, account, Claude settings, ACP command,
+steerable, `lc_session_set_client_config()` -- updates the session's own
+field and sets `client_stale` (or `swap_pending`), and
+`session_flush_deferred()` applies it at the boundary.  Main-thread
+readers of the session id get `session_id_snapshot` mid-turn.  Never add
+a direct `ai_cli_client_set_*()` / `g_object_set()` on the session's
+client: go through a setter that honours `turn_running`.  Steering is the
+one designed exception -- `ai_steerable_steer_async()` is ai-glib's
+cross-thread entry.  `/session/client-untouched-mid-turn` asserts it.
+
 ### Steering: words into a running turn (Since 0.30.0)
 
 A message with `steer: true` and a `message_id` (clawtilla's

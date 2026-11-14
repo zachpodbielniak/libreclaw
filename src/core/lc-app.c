@@ -2397,8 +2397,7 @@ apply_provider_to_session(
      * shared place so a prompt subagent job gets the same tuning a
      * session does -- see lc_client_factory_apply_config().
      */
-    lc_client_factory_apply_config(lc_session_get_ai_client(session),
-                                   self->config);
+    lc_session_set_client_config(session, self->config);
 }
 
 /* ------------------------------------------------------------------ */

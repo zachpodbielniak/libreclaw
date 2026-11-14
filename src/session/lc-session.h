@@ -891,6 +891,24 @@ gboolean
 lc_session_get_steps_enabled(LcSession *self);
 
 /**
+ * lc_session_set_client_config:
+ * @self: an #LcSession
+ * @config: (nullable): the config whose ai.tmux.*, ai.process_timeout_ms
+ *   and ai.codex.transport tune this session's clients
+ *
+ * Applies lc_client_factory_apply_config() to the session's client, and
+ * to every client it builds later.  While a turn runs the client is the
+ * worker's, so the tuning waits for the turn boundary -- the same rule
+ * as lc_session_set_model() and every other setter that reaches the
+ * client.
+ *
+ * Since: 0.30.0
+ */
+void
+lc_session_set_client_config(LcSession *self,
+                             LcConfig  *config);
+
+/**
  * lc_session_set_config_error:
  * @self: an #LcSession
  * @message: (nullable): why the configuration cannot run this session,

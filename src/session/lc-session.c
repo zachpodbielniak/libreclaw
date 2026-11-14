@@ -66,6 +66,7 @@ queued_message_free(QueuedMessage *qm)
 }
 
 static void session_watch_client(LcSession *self, AiCliClient *client);
+static void session_flush_deferred(LcSession *self);
 
 struct _LcSession
 {
@@ -241,6 +242,36 @@ struct _LcSession
 
     /* cli_type -> the command that starts it (an "acp" agent), owned. */
     GHashTable          *cli_commands;
+
+    /*
+     * The client is the worker's while a turn runs (Since 0.30.0).
+     *
+     * ai-glib's AiCliClient has no locking: its setters free the string
+     * they replace, and the worker reads those strings while it builds
+     * the argv and parses the output.  A model set on the client from the
+     * main thread mid-turn -- a message arriving re-applies the agent's
+     * baseline -- freed the string ai_claude_launch_model_is_ollama() was
+     * reading (heap-use-after-free under ASan in
+     * /session/turn-model/keeps-a-later-change).  So nothing on the main
+     * thread touches the client between the worker starting and
+     * on_internal_process_finish(): the session's own fields change at
+     * once, and the client catches up at the turn boundary
+     * (session_flush_deferred()).
+     *
+     * turn_running is set just before g_task_run_in_thread() and cleared
+     * first thing in on_internal_process_finish() -- narrower than
+     * `processing`, which drain_next_message() raises before the
+     * failover route and the per-turn model are applied to the client.
+     */
+    gboolean             turn_running;
+    gboolean             client_stale;     /* re-apply model/setup at the boundary */
+    gboolean             swap_pending;     /* a swap asked for mid-turn */
+    gchar               *swap_model;
+    gchar               *swap_type;
+    gboolean             session_id_pending;
+    gchar               *pending_session_id;
+    gchar               *session_id_snapshot; /* the client's, at turn start */
+    LcConfig            *client_config;    /* lc_client_factory_apply_config() */
 };
 
 /* Property identifiers */
@@ -587,6 +618,9 @@ session_apply_client_setup(LcSession *self)
     session_apply_mcp_config(self);
     session_apply_steerable(self);
     session_apply_cli_command(self);
+
+    if (self->client_config != NULL)
+        lc_client_factory_apply_config(self->ai_client, self->client_config);
 }
 
 void
@@ -597,7 +631,10 @@ lc_session_set_mcp_config_path(LcSession *self, const gchar *path)
     g_free(self->mcp_config_path);
     self->mcp_config_path = g_strdup(path);
 
-    session_apply_mcp_config(self);
+    if (self->turn_running)
+        self->client_stale = TRUE;
+    else
+        session_apply_mcp_config(self);
 }
 
 void
@@ -622,7 +659,10 @@ lc_session_set_config_dir(LcSession   *self,
         g_hash_table_replace(self->config_dirs, g_strdup(cli_type),
                              g_strdup(config_dir));
 
-    session_apply_client_setup(self);
+    if (self->turn_running)
+        self->client_stale = TRUE;
+    else
+        session_apply_client_setup(self);
 }
 
 GError *
@@ -651,7 +691,9 @@ lc_session_set_claude_settings(LcSession   *self,
     g_free(self->claude_settings);
     self->claude_settings = g_strdup(settings);
 
-    if (self->ai_client != NULL)
+    if (self->turn_running)
+        self->client_stale = TRUE;
+    else if (self->ai_client != NULL)
         session_apply_claude_settings(self);
 }
 
@@ -688,6 +730,24 @@ lc_session_get_mcp_config_path(LcSession *self)
 }
 
 void
+lc_session_set_client_config(LcSession *self,
+                             LcConfig  *config)
+{
+    g_return_if_fail(LC_IS_SESSION(self));
+    g_return_if_fail(config == NULL || LC_IS_CONFIG(config));
+
+    g_set_object(&self->client_config, config);
+
+    if (self->client_config == NULL || self->ai_client == NULL)
+        return;
+
+    if (self->turn_running)
+        self->client_stale = TRUE;
+    else
+        lc_client_factory_apply_config(self->ai_client, self->client_config);
+}
+
+void
 lc_session_set_config_error(LcSession   *self,
                             const gchar *message)
 {
@@ -714,13 +774,21 @@ lc_session_set_cli_command(LcSession   *self,
         self->cli_commands = g_hash_table_new_full(g_str_hash, g_str_equal,
                                                    g_free, g_free);
 
+    /* Unchanged is nothing to apply: lc-app sets it on every message. */
+    if (g_strcmp0(g_hash_table_lookup(self->cli_commands, cli_type),
+                  (command != NULL && *command != '\0') ? command : NULL) == 0)
+        return;
+
     if (command != NULL && *command != '\0')
         g_hash_table_replace(self->cli_commands, g_strdup(cli_type),
                              g_strdup(command));
     else
         g_hash_table_remove(self->cli_commands, cli_type);
 
-    session_apply_cli_command(self);
+    if (self->turn_running)
+        self->client_stale = TRUE;
+    else
+        session_apply_cli_command(self);
 }
 
 void
@@ -741,10 +809,14 @@ lc_session_set_steer_enabled(LcSession *self, gboolean enabled)
     g_mutex_unlock(&self->step_lock);
 
     /*
-     * The client the session already has, too.  Every later one gets
-     * it from session_apply_client_setup().
+     * The client the session already has, too -- at the turn boundary
+     * when one is running.  Every later one gets it from
+     * session_apply_client_setup().
      */
-    session_apply_steerable(self);
+    if (self->turn_running)
+        self->client_stale = TRUE;
+    else
+        session_apply_steerable(self);
 }
 
 gboolean
@@ -883,6 +955,11 @@ lc_session_finalize(GObject *object)
     g_free(self->turn_room);
     g_clear_error(&self->config_error);
     g_clear_pointer(&self->cli_commands, g_hash_table_unref);
+    g_free(self->swap_model);
+    g_free(self->swap_type);
+    g_free(self->pending_session_id);
+    g_free(self->session_id_snapshot);
+    g_clear_object(&self->client_config);
 
     if (self->watchdog_source != NULL) {
         g_source_destroy(self->watchdog_source);
@@ -1191,6 +1268,20 @@ lc_session_set_model(
     g_free(self->model);
     self->model = g_strdup(model);
 
+    /*
+     * Mid-turn, the session's own model changes now and the client and
+     * the chain (which the worker reads on a model fallback) catch up
+     * at the turn boundary; a swap still waiting takes this model.
+     */
+    if (self->turn_running) {
+        self->client_stale = TRUE;
+        if (self->swap_pending) {
+            g_free(self->swap_model);
+            self->swap_model = g_strdup(model);
+        }
+        return;
+    }
+
     if (self->ai_client != NULL)
         ai_cli_client_set_model(self->ai_client, model);
 
@@ -1235,7 +1326,9 @@ lc_session_set_effort_level(
     g_free(self->effort_level);
     self->effort_level = g_strdup(effort_level);
 
-    if (self->ai_client != NULL)
+    if (self->turn_running)
+        self->client_stale = TRUE;
+    else if (self->ai_client != NULL)
         ai_cli_client_set_effort_level(self->ai_client, effort_level);
 }
 
@@ -1331,6 +1424,20 @@ lc_session_swap_cli_client(
     if (!lc_client_factory_is_backend(type)) {
         g_warning("session %s: '%s' is not a backend libreclaw can run; "
                   "the client is unchanged", self->session_key, type);
+        return;
+    }
+
+    /*
+     * Mid-turn the client is the worker's: reading its session id and
+     * dropping it here raced the worker writing them.  The swap waits
+     * for the turn boundary; the latest one asked for wins.
+     */
+    if (self->turn_running) {
+        self->swap_pending = TRUE;
+        g_free(self->swap_model);
+        self->swap_model = g_strdup(model);
+        g_free(self->swap_type);
+        self->swap_type = g_strdup(cli_type);
         return;
     }
 
@@ -3318,6 +3425,9 @@ on_internal_process_finish(
     LcSession     *self = LC_SESSION(source);
     QueuedMessage *qm   = (QueuedMessage *)user_data;
 
+    /* The worker is done with the client: it is the session's again. */
+    self->turn_running = FALSE;
+
     /* The turn is over — disarm its watchdog before anything else */
     clear_turn_watchdog(self);
 
@@ -3326,6 +3436,9 @@ on_internal_process_finish(
 
     /* the model a per-turn override replaced, back before the next turn */
     turn_model_end(self);
+
+    /* and whatever was asked of the client while the turn ran */
+    session_flush_deferred(self);
 
     /*
      * A limit another backend can take over: the message goes back on
@@ -3344,6 +3457,55 @@ on_internal_process_finish(
 
     /* Process the next queued message, if any */
     drain_next_message(self);
+}
+
+/*
+ * Everything asked of the client while a turn ran, now that it is the
+ * session's again: a swap first (it builds a client from the session's
+ * state), then the model, effort, chain head and setup the session's
+ * fields already hold, then a restored session id.  Main thread only,
+ * and only while no turn runs.
+ */
+static void
+session_flush_deferred(LcSession *self)
+{
+    if (self->turn_running)
+        return;
+
+    if (self->swap_pending) {
+        g_autofree gchar *model = g_steal_pointer(&self->swap_model);
+        g_autofree gchar *type = g_steal_pointer(&self->swap_type);
+
+        self->swap_pending = FALSE;
+        lc_session_swap_cli_client(self, model, type);
+    }
+
+    if (self->client_stale) {
+        self->client_stale = FALSE;
+
+        if (self->ai_client != NULL) {
+            if (self->model != NULL)
+                ai_cli_client_set_model(self->ai_client, self->model);
+            ai_cli_client_set_effort_level(self->ai_client,
+                                           self->effort_level);
+            session_apply_client_setup(self);
+        }
+
+        if (self->model != NULL && self->model_chain != NULL &&
+            self->model_chain[0] != NULL &&
+            g_strcmp0(self->model_chain[0], self->model) != 0) {
+            g_free(self->model_chain[0]);
+            self->model_chain[0] = g_strdup(self->model);
+        }
+    }
+
+    if (self->session_id_pending) {
+        self->session_id_pending = FALSE;
+        if (self->ai_client != NULL)
+            ai_cli_client_set_session_id(self->ai_client,
+                                         self->pending_session_id);
+        g_clear_pointer(&self->pending_session_id, g_free);
+    }
 }
 
 /**
@@ -3477,6 +3639,18 @@ drain_next_message(LcSession *self)
     g_task_set_task_data(task,
                          lc_inbound_message_copy(qm->msg),
                          (GDestroyNotify)lc_inbound_message_free);
+
+    /*
+     * The last moment the main thread may touch the client: anything
+     * still owed is applied, the session id it starts from is kept for
+     * readers on this thread, and from here the client is the worker's
+     * until on_internal_process_finish().
+     */
+    session_flush_deferred(self);
+    g_free(self->session_id_snapshot);
+    self->session_id_snapshot = (self->ai_client != NULL)
+        ? g_strdup(ai_cli_client_get_session_id(self->ai_client)) : NULL;
+    self->turn_running = TRUE;
 
     g_task_run_in_thread(task, process_message_thread_func);
     g_object_unref(task);
@@ -3960,6 +4134,15 @@ lc_session_get_ai_session_id(LcSession *self)
     if (self->ai_client == NULL)
         return NULL;
 
+    /*
+     * Mid-turn the worker may replace the client's session id, freeing
+     * the string a reader here would be holding: such a reader gets the
+     * id the turn started from.  It is the one a resume needs anyway --
+     * a new id is only the session's once the turn has finished.
+     */
+    if (self->turn_running)
+        return self->session_id_snapshot;
+
     return ai_cli_client_get_session_id(self->ai_client);
 }
 
@@ -4007,6 +4190,14 @@ lc_session_set_ai_session_id(
     const gchar *session_id
 ){
     g_return_if_fail(LC_IS_SESSION(self));
+
+    /* Mid-turn the client is the worker's: applied at the boundary. */
+    if (self->turn_running) {
+        self->session_id_pending = TRUE;
+        g_free(self->pending_session_id);
+        self->pending_session_id = g_strdup(session_id);
+        return;
+    }
 
     if (self->ai_client == NULL)
         return;
