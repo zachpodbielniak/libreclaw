@@ -208,6 +208,30 @@ came from.
 A UUID is still right for a filename or a Matrix transaction id. The
 question is whether guessing it gets you anything.
 
+### Every SoupMessage comes from `lc_http_message_new()`
+
+`util/lc-http.h`.  libsoup follows a 3xx by default and re-sends every
+request header with it -- `Authorization`, `xi-api-key` -- and on a 307
+or 308 the body too.  So the Matrix access token, the bridge bearer, the
+STT/TTS keys and the API-server key in `liblc-client` all went to
+whatever host a server named in its `Location`.
+
+`lc_http_message_new(method, url, credentials)` makes the caller say
+whether the request carries a credential; `LC_HTTP_CARRIES_CREDENTIALS`
+(the zero value, deliberately) sets `SOUP_MESSAGE_NO_REDIRECT` before
+the message is returned.  Finish with `lc_http_send*()` /
+`lc_http_send*_finish()`, which turn a refused redirect into a
+`G_IO_ERROR_PERMISSION_DENIED` naming only the origins involved -- never
+a path or query, which can carry a token of their own.  A follow-up that
+carries nothing may still go where the redirect pointed:
+`lc_http_redirect_target()` (the Matrix media download does this).
+
+The helper depends on GLib, GIO and libsoup only, because the one source
+file is compiled into liblc-1.0, liblc-client-1.0 and the bridge-mcp
+shim.  It is private: hidden in the `.so`, not in the GIR, not installed.
+`tests/test-http-constructors.sh` fails the build on a bare
+`soup_message_new*()` in `src/`, `clients/` or `plugins/`.
+
 ### The bridge speaks the MCP handshake
 
 mcp-glib v1.0.1 refuses everything but `initialize`/`ping` until the
@@ -227,3 +251,5 @@ per connection on first use; `LcBridgeClient` resets its endpoint
   or `g_random_*`
 - Compare a credential with `g_str_equal()` — it stops at the first
   differing byte, which measures how much of it the caller already has
+- Build a `SoupMessage` with `soup_message_new*()` — use
+  `lc_http_message_new()` and say whether it carries a credential

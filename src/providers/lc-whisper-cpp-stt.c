@@ -8,6 +8,7 @@
  */
 
 #include "libreclaw.h"
+#include "util/lc-http.h"
 #include <libsoup/soup.h>
 #include <json-glib/json-glib.h>
 
@@ -113,7 +114,7 @@ on_send_complete(GObject *source, GAsyncResult *result, gpointer user_data)
     JsonObject    *obj;
     const gchar   *text;
 
-    stream = soup_session_send_finish(session, result, &error);
+    stream = lc_http_send_finish(session, result, &error);
     if (stream == NULL) {
         g_task_return_new_error(task, LC_ERROR, LC_ERROR_STT_FAILED,
                                 "whisper.cpp HTTP request failed: %s",
@@ -216,7 +217,8 @@ whisper_cpp_transcribe_async(LcSttProvider       *provider,
     if (self->translate)
         soup_multipart_append_form_string(mp, "translate", "true");
 
-    msg = soup_message_new("POST", url);
+    /* A local whisper.cpp server: no key, nothing to protect. */
+    msg = lc_http_message_new("POST", url, LC_HTTP_NO_CREDENTIALS);
     body_bytes = NULL;
     soup_multipart_to_message(mp,
                               soup_message_get_request_headers(msg),

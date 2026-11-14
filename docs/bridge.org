@@ -263,6 +263,8 @@ g_autoptr(JsonNode) response = lc_bridge_call_mcp_finish (
 
 The pending request is tracked by the inner JSON-RPC =id=. The first call to an endpoint on a connection waits for the MCP handshake (see /MCP handshake/ above); that is invisible to the caller apart from one extra round trip. If the remote disconnects before responding, the pending GTask completes with =LC_BRIDGE_ERROR_TRANSPORT= (Since 0.30.0; before that it never completed).
 
+The bridge client's WebSocket upgrade carries its bearer token, so it never follows a redirect (Since 0.30.0): a =url:= that answers 3xx fails the connect with an error naming the origin it pointed at --- configure that address instead.
+
 ** Signals
 *** =LcBridge=
 - =mcp-endpoints-changed= --- the remote re-broadcast its endpoint list; refresh any cached tool maps.

@@ -6,6 +6,7 @@
  */
 
 #include "libreclaw.h"
+#include "util/lc-http.h"
 
 #include <libsoup/soup.h>
 #include <mcp-mux-transport.h>
@@ -401,6 +402,18 @@ on_connect_ready (GObject *source, GAsyncResult *result, gpointer user_data)
                                                    result, &error);
     if (conn == NULL)
     {
+        /* The handshake carries the bridge bearer, so it refused to
+         * follow a redirect.  libsoup reports that as a generic failed
+         * handshake; say what actually happened, and where it pointed,
+         * so the fix (the configured URL) is obvious. */
+        SoupMessage *msg = g_task_get_task_data (task);
+        g_autoptr(GError) refusal = NULL;
+
+        if (msg != NULL && !lc_http_check_redirect (msg, &refusal))
+        {
+            g_task_return_error (task, g_steal_pointer (&refusal));
+            return;
+        }
         g_task_return_error (task, g_steal_pointer (&error));
         return;
     }
@@ -578,7 +591,10 @@ lc_bridge_client_connect_async (LcBridgeClient      *self,
     if (self->session == NULL)
         self->session = soup_session_new ();
 
-    msg = soup_message_new ("GET", self->url);
+    msg = lc_http_message_new ("GET", self->url,
+                               self->bearer_token != NULL
+                                   ? LC_HTTP_CARRIES_CREDENTIALS
+                                   : LC_HTTP_NO_CREDENTIALS);
     if (msg == NULL)
     {
         g_task_return_new_error (task, LC_BRIDGE_ERROR,
@@ -595,6 +611,9 @@ lc_bridge_client_connect_async (LcBridgeClient      *self,
                                        "Authorization", auth);
     }
 
+    /* Kept on the task so on_connect_ready() can tell a refused
+     * redirect from any other failed handshake. */
+    g_task_set_task_data (task, g_object_ref (msg), g_object_unref);
     soup_session_websocket_connect_async (self->session, msg, NULL, NULL,
                                            G_PRIORITY_DEFAULT, cancellable,
                                            on_connect_ready, task);

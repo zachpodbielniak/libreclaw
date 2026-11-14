@@ -8,6 +8,7 @@
  */
 
 #include "libreclaw.h"
+#include "util/lc-http.h"
 #include <libsoup/soup.h>
 #include <json-glib/json-glib.h>
 #include <string.h>
@@ -120,7 +121,7 @@ on_send_complete(GObject      *source,
     GInputStream   *stream;
     GError         *error = NULL;
 
-    stream = soup_session_send_finish(session, result, &error);
+    stream = lc_http_send_finish(session, result, &error);
     if (stream == NULL) {
         g_task_return_error(task, error);
         g_object_unref(task);
@@ -183,7 +184,8 @@ whisper_transcribe_async(LcSttProvider       *base,
 
     soup_multipart_append_form_string(multipart, "model", self->model);
 
-    msg = soup_message_new("POST", url);
+    /* Carries the API key as a bearer: never redirected. */
+    msg = lc_http_message_new("POST", url, LC_HTTP_CARRIES_CREDENTIALS);
     if (msg == NULL) {
         g_task_return_new_error(task, LC_ERROR, LC_ERROR_STT_FAILED,
                                 "Failed to create HTTP message for URL: %s",
