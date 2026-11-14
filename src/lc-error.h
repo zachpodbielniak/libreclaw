@@ -87,7 +87,8 @@ typedef enum {
     LC_ERROR_API_FORBIDDEN,      /* API scope insufficient */
     LC_ERROR_API_NOT_FOUND,      /* API endpoint/resource not found */
     LC_ERROR_API_BAD_REQUEST,    /* malformed API request */
-    LC_ERROR_QUEUE_FULL          /* session message queue is at capacity */
+    LC_ERROR_QUEUE_FULL,         /* session message queue is at capacity */
+    LC_ERROR_STEERED             /* folded into the running turn (0.30.0) */
 } LcError;
 
 GQuark lc_error_quark(void);

@@ -36,6 +36,8 @@
 #include <json-glib/json-glib.h>
 #include <mcp.h>
 
+#include "lc-http.h"
+
 #include <locale.h>
 #include <stdlib.h>
 #include <string.h>
@@ -80,7 +82,11 @@ http_request_sync (App *app,
     g_autofree gchar *body_str = NULL;
 
     url = build_url (app, path);
-    msg = soup_message_new (method, url);
+    /* The bridge token rides in Authorization: never redirected. */
+    msg = lc_http_message_new (method, url,
+                               app->token != NULL
+                                   ? LC_HTTP_CARRIES_CREDENTIALS
+                                   : LC_HTTP_NO_CREDENTIALS);
     if (msg == NULL)
     {
         g_set_error (error, G_IO_ERROR, G_IO_ERROR_FAILED,
@@ -108,8 +114,8 @@ http_request_sync (App *app,
                                                    request_bytes);
     }
 
-    response_bytes = soup_session_send_and_read (app->session, msg,
-                                                  NULL, error);
+    response_bytes = lc_http_send_and_read (app->session, msg,
+                                             NULL, error);
     if (response_bytes == NULL)
         return NULL;
 

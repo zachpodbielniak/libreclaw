@@ -29,8 +29,8 @@ G_BEGIN_DECLS
 /**
  * lc_client_factory_new:
  * @cli_type: (nullable): "claude-code", "claude-tmux", "opencode",
- *   "grok-build", "antigravity", "cursor" or "codex-cli".  %NULL and
- *   anything unrecognised mean "claude-code"
+ *   "grok-build", "antigravity", "cursor", "codex-cli" or "acp".  %NULL
+ *   means "claude-code"; anything else is refused (since 0.30.0)
  * @model: (nullable): the model identifier
  * @system_prompt: (nullable): system prompt, or %NULL for none
  * @workspace: (nullable): working directory, or %NULL to inherit the
@@ -50,10 +50,29 @@ G_BEGIN_DECLS
  * lc-session connects the claude-code compaction signal itself, and
  * lc-app pushes the tmux tuning knobs from config.
  *
- * Returns: (transfer full): a new #AiCliClient
+ * An "acp" client gets no command here: the session applies the
+ * configured one (lc_session_set_cli_command()), and ai-glib falls back
+ * to $AI_ACP_COMMAND.
+ *
+ * Returns: (transfer full) (nullable): a new #AiCliClient, or %NULL for
+ *   a @cli_type that is not a backend (with a warning)
  *
  * Since: 0.25.9
  */
+/**
+ * lc_client_factory_is_backend:
+ * @cli_type: (nullable): a canonical CLI type
+ *
+ * Whether lc_client_factory_new() builds a client for @cli_type -- %NULL
+ * (claude-code) included.
+ *
+ * Returns: %TRUE for a backend libreclaw runs
+ *
+ * Since: 0.30.0
+ */
+gboolean
+lc_client_factory_is_backend(const gchar *cli_type);
+
 AiCliClient *
 lc_client_factory_new(
     const gchar *cli_type,
@@ -86,6 +105,33 @@ gboolean
 lc_client_factory_matches_type(
     AiCliClient *client,
     const gchar *cli_type
+);
+
+/**
+ * lc_client_factory_type_name:
+ * @client: (nullable): a client
+ *
+ * The cli_type name lc_client_factory_new() would have been given to
+ * build @client -- "claude-code", "claude-tmux", "opencode",
+ * "grok-build", "antigravity", "cursor" or "codex-cli".
+ *
+ * This is the *provider* a turn ran on, which is what
+ * `token_usage.provider` records.  It is read off the client that
+ * actually answered rather than off a session's notion of its backend,
+ * because a session can swap its client while a turn is still running
+ * on the old one.
+ *
+ * Answered with lc_client_factory_matches_type(), so the names live in
+ * one place.
+ *
+ * Returns: (transfer none) (nullable): the name, or %NULL for %NULL or a
+ *   client the factory does not build
+ *
+ * Since: 0.30.0
+ */
+const gchar *
+lc_client_factory_type_name(
+    AiCliClient *client
 );
 
 /**

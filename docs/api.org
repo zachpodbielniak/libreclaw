@@ -529,6 +529,8 @@ curl -H "Authorization: Bearer KEY" \
 
 Cost is stored and returned as integer *micro-dollars* (=cost_usd_micros=); =cost_usd= is a convenience rendering.  Integers are used so that summing thousands of turns is exact and identical on SQLite and PostgreSQL.
 
+=provider= is the backend that answered the turn --- =claude-code=, =claude-tmux=, =opencode=, =grok-build=, =antigravity=, =cursor= or =codex-cli=, read off the client that actually ran it, so a turn served by a failover fallback is billed to the fallback's backend --- and =model= is the model it ran (Since 0.30.0). *Rows written before 0.30.0 hold the model name in =provider= as well*, because the daemon used to write the model into both columns; no migration rewrites them, since the backend those turns ran on was never recorded. =group_by=provider= over a range that reaches back past the upgrade therefore shows model names as keys for the older rows. Subagent prompt jobs record their provider the same way; a job whose worker predates 0.30.0 leaves =provider= empty (=(unknown)=) rather than guessing. Both columns have existed since the table was introduced in 0.24.0, so there is no schema change.
+
 A model with no entry in the pricing table contributes =0=.  That is deliberately indistinguishable in the total from a genuinely free model, so a =cost_usd= of =0= with non-zero tokens means "nothing priced", not "nothing spent" --- add a =pricing:= section to config.yaml to price them.
 
 *** Skills Scope (Since 0.24.0)

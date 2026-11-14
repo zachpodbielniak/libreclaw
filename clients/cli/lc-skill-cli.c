@@ -205,6 +205,18 @@ verb_new(gint argc, gchar **argv)
     /* Shared factory, for the same reason as `hatch`: the local
      * if/else this replaced only understood opencode, so every other
      * configured backend silently became claude-code. */
+    /*
+     * An unknown provider type is refused, not rewritten to claude-code:
+     * the drafting session would otherwise run on a backend nobody chose.
+     */
+    if (provider_type != NULL &&
+        lc_provider_type_normalize(provider_type, "skill new") == NULL) {
+        g_printerr("skill new: ai.provider '%s' is not one libreclaw runs "
+                   "(valid: %s)\n", provider_type,
+                   lc_provider_type_valid_list());
+        return EXIT_FAILURE;
+    }
+
     client = lc_client_factory_new(
         lc_provider_type_normalize(provider_type, "skill new"),
         model,

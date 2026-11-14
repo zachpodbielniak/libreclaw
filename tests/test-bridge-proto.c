@@ -397,7 +397,7 @@ test_every_frame_kind_round_trips (void)
     LcBridgeFrameKind kind;
 
     for (kind = LC_BRIDGE_FRAME_UNKNOWN;
-         kind <= LC_BRIDGE_FRAME_AGENT_FAILOVER;
+         kind <= LC_BRIDGE_FRAME_CHAT_STEERED;
          kind++)
     {
         const gchar *name = lc_bridge_frame_kind_to_string (kind);
@@ -414,6 +414,10 @@ test_every_frame_kind_round_trips (void)
                      ==, "chat.step");
     g_assert_cmpstr (lc_bridge_frame_kind_to_string (LC_BRIDGE_FRAME_AGENT_FAILOVER),
                      ==, "agent.failover");
+    g_assert_cmpstr (lc_bridge_frame_kind_to_string (LC_BRIDGE_FRAME_CHAT_STEERED),
+                     ==, "chat.steered");
+    g_assert_cmpint (lc_bridge_frame_kind_from_string ("chat.steered"),
+                     ==, LC_BRIDGE_FRAME_CHAT_STEERED);
     g_assert_cmpstr (lc_bridge_frame_kind_to_string (LC_BRIDGE_FRAME_CHAT_TYPING),
                      ==, "chat.typing");
 }

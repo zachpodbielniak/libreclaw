@@ -1,0 +1,318 @@
+/*
+ * lc-steer-journal.c - The record of messages folded into a running turn
+ *
+ * Copyright (C) 2026
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ *
+ * This file is part of libreclaw.
+ */
+
+#include "libreclaw.h"
+#include <yaml-glib.h>
+#include <json-glib/json-glib.h>
+#include <glib/gstdio.h>
+#include <string.h>
+#include <errno.h>
+
+/*
+ * One steer: the message, the session whose turn took it, and what the
+ * turn said.  Kept in arrival order so trimming drops the oldest.
+ */
+typedef struct {
+    gchar  *message_id;
+    gchar  *session_key;
+    gchar  *outcome;
+    gint64  at;
+} SteerEntry;
+
+struct _LcSteerJournal
+{
+    GObject     parent_instance;
+
+    gchar      *path;      /* NULL: memory only */
+    GQueue     *entries;   /* SteerEntry*, oldest first */
+    GHashTable *by_id;     /* message id (borrowed) -> SteerEntry* */
+};
+
+G_DEFINE_FINAL_TYPE(LcSteerJournal, lc_steer_journal, G_TYPE_OBJECT)
+
+static void
+steer_entry_free(SteerEntry *entry)
+{
+    if (entry == NULL)
+        return;
+
+    g_free(entry->message_id);
+    g_free(entry->session_key);
+    g_free(entry->outcome);
+    g_free(entry);
+}
+
+static void
+lc_steer_journal_finalize(GObject *object)
+{
+    LcSteerJournal *self = LC_STEER_JOURNAL(object);
+
+    g_hash_table_unref(self->by_id);
+    g_queue_free_full(self->entries, (GDestroyNotify)steer_entry_free);
+    g_free(self->path);
+
+    G_OBJECT_CLASS(lc_steer_journal_parent_class)->finalize(object);
+}
+
+static void
+lc_steer_journal_class_init(LcSteerJournalClass *klass)
+{
+    G_OBJECT_CLASS(klass)->finalize = lc_steer_journal_finalize;
+}
+
+static void
+lc_steer_journal_init(LcSteerJournal *self)
+{
+    self->entries = g_queue_new();
+    self->by_id   = g_hash_table_new(g_str_hash, g_str_equal);
+}
+
+LcSteerJournal *
+lc_steer_journal_new(const gchar *path)
+{
+    LcSteerJournal *self;
+
+    self = g_object_new(LC_TYPE_STEER_JOURNAL, NULL);
+    self->path = g_strdup(path);
+
+    return self;
+}
+
+/* Adds one entry in memory, dropping the oldest past the cap. */
+static void
+journal_add(
+    LcSteerJournal *self,
+    const gchar    *message_id,
+    const gchar    *session_key,
+    const gchar    *outcome,
+    gint64          at
+){
+    SteerEntry *entry;
+
+    entry = g_new0(SteerEntry, 1);
+    entry->message_id  = g_strdup(message_id);
+    entry->session_key = g_strdup(session_key);
+    entry->outcome     = g_strdup(outcome);
+    entry->at          = at;
+
+    g_queue_push_tail(self->entries, entry);
+    g_hash_table_replace(self->by_id, entry->message_id, entry);
+
+    while (g_queue_get_length(self->entries) > LC_STEER_JOURNAL_MAX_ENTRIES) {
+        SteerEntry *oldest = g_queue_pop_head(self->entries);
+
+        /* Only if the table still names this entry, not a newer one. */
+        if (g_hash_table_lookup(self->by_id, oldest->message_id) == oldest)
+            g_hash_table_remove(self->by_id, oldest->message_id);
+        steer_entry_free(oldest);
+    }
+}
+
+/*
+ * A YAML double-quoted scalar for @text.  JSON's string escapes are a
+ * subset of YAML's double-quoted ones, so json-glib's quoting is safe
+ * here, and an id or a session key holding a colon or a quote cannot
+ * break the entry -- session keys always hold a colon.
+ */
+static gchar *
+yaml_quote(const gchar *text)
+{
+    g_autoptr(JsonNode) node = json_node_new(JSON_NODE_VALUE);
+
+    json_node_set_string(node, text != NULL ? text : "");
+    return json_to_string(node, FALSE);
+}
+
+/* One entry as the lines appended to the file. */
+static gchar *
+entry_to_yaml(const SteerEntry *entry)
+{
+    g_autofree gchar *id = yaml_quote(entry->message_id);
+    g_autofree gchar *session = yaml_quote(entry->session_key);
+    g_autofree gchar *outcome = yaml_quote(entry->outcome);
+
+    return g_strdup_printf("- message_id: %s\n"
+                           "  session: %s\n"
+                           "  outcome: %s\n"
+                           "  at: %" G_GINT64_FORMAT "\n",
+                           id, session, outcome, entry->at);
+}
+
+/* Rewrites the whole file from memory, atomically. */
+static gboolean
+journal_rewrite(
+    LcSteerJournal  *self,
+    GError         **error
+){
+    g_autoptr(GString) out = g_string_new(NULL);
+    GList *iter;
+
+    if (self->path == NULL)
+        return TRUE;
+
+    for (iter = self->entries->head; iter != NULL; iter = iter->next) {
+        g_autofree gchar *lines = entry_to_yaml(iter->data);
+
+        g_string_append(out, lines);
+    }
+
+    return g_file_set_contents_full(self->path, out->str, (gssize)out->len,
+                                    G_FILE_SET_CONTENTS_CONSISTENT, 0600,
+                                    error);
+}
+
+gboolean
+lc_steer_journal_load(
+    LcSteerJournal  *self,
+    GError         **error
+){
+    g_autoptr(YamlParser) parser = NULL;
+    YamlNode *root;
+    YamlSequence *seq;
+    guint count;
+    guint i;
+
+    g_return_val_if_fail(LC_IS_STEER_JOURNAL(self), FALSE);
+
+    if (self->path == NULL ||
+        !g_file_test(self->path, G_FILE_TEST_EXISTS))
+        return TRUE;
+
+    parser = yaml_parser_new();
+    if (!yaml_parser_load_from_file(parser, self->path, error))
+        return FALSE;
+
+    root = yaml_parser_get_root(parser);
+
+    /* An empty file is an empty journal. */
+    if (root == NULL || yaml_node_get_node_type(root) != YAML_NODE_SEQUENCE)
+        return TRUE;
+
+    seq = yaml_node_get_sequence(root);
+    count = yaml_sequence_get_length(seq);
+
+    for (i = 0; i < count; i++) {
+        YamlNode *elem = yaml_sequence_get_element(seq, i);
+        YamlMapping *entry;
+        const gchar *id;
+
+        if (elem == NULL || yaml_node_get_node_type(elem) != YAML_NODE_MAPPING)
+            continue;
+
+        entry = yaml_node_get_mapping(elem);
+        id = yaml_mapping_get_string_member(entry, "message_id");
+
+        if (id == NULL || *id == '\0' ||
+            g_hash_table_contains(self->by_id, id))
+            continue;
+
+        journal_add(self, id,
+                    yaml_mapping_get_string_member(entry, "session"),
+                    yaml_mapping_get_string_member(entry, "outcome"),
+                    yaml_mapping_has_member(entry, "at")
+                        ? yaml_mapping_get_int_member(entry, "at") : 0);
+    }
+
+    /*
+     * Past the cap the file is rewritten with what was kept, so an
+     * append-only file does not grow for ever on a long-lived agent.
+     */
+    if (count > LC_STEER_JOURNAL_MAX_ENTRIES)
+        return journal_rewrite(self, error);
+
+    return TRUE;
+}
+
+gboolean
+lc_steer_journal_record(
+    LcSteerJournal  *self,
+    const gchar     *message_id,
+    const gchar     *session_key,
+    const gchar     *outcome,
+    GError         **error
+){
+    g_autofree gchar *lines = NULL;
+    SteerEntry *entry;
+    FILE *file;
+    gboolean ok;
+
+    g_return_val_if_fail(LC_IS_STEER_JOURNAL(self), FALSE);
+    g_return_val_if_fail(message_id != NULL && *message_id != '\0', FALSE);
+    g_return_val_if_fail(outcome != NULL, FALSE);
+
+    /* Once: the same message steered twice is still one steer. */
+    if (g_hash_table_contains(self->by_id, message_id))
+        return TRUE;
+
+    journal_add(self, message_id, session_key, outcome,
+                g_get_real_time() / G_USEC_PER_SEC);
+
+    if (self->path == NULL)
+        return TRUE;
+
+    entry = g_hash_table_lookup(self->by_id, message_id);
+    lines = entry_to_yaml(entry);
+
+    /*
+     * Appended, not rewritten: one steer is one small write, and a
+     * crash part-way through it loses at most this entry -- the rest of
+     * the file is untouched.  0600 because a session key names who was
+     * talking to whom.
+     */
+    file = g_fopen(self->path, "a");
+    if (file == NULL) {
+        gint saved = errno;
+
+        g_set_error(error, G_FILE_ERROR, g_file_error_from_errno(saved),
+                    "could not open the steer journal %s: %s", self->path,
+                    g_strerror(saved));
+        return FALSE;
+    }
+
+    (void)g_chmod(self->path, 0600);
+
+    ok = fputs(lines, file) >= 0;
+    ok = (fflush(file) == 0) && ok;
+
+    if (fclose(file) != 0)
+        ok = FALSE;
+
+    if (!ok) {
+        g_set_error(error, G_FILE_ERROR, G_FILE_ERROR_IO,
+                    "could not write the steer journal %s", self->path);
+        return FALSE;
+    }
+
+    return TRUE;
+}
+
+const gchar *
+lc_steer_journal_lookup(
+    LcSteerJournal *self,
+    const gchar    *message_id
+){
+    SteerEntry *entry;
+
+    g_return_val_if_fail(LC_IS_STEER_JOURNAL(self), NULL);
+
+    if (message_id == NULL)
+        return NULL;
+
+    entry = g_hash_table_lookup(self->by_id, message_id);
+
+    return entry != NULL ? entry->outcome : NULL;
+}
+
+guint
+lc_steer_journal_get_count(LcSteerJournal *self)
+{
+    g_return_val_if_fail(LC_IS_STEER_JOURNAL(self), 0);
+
+    return g_queue_get_length(self->entries);
+}

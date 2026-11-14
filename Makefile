@@ -76,6 +76,7 @@ PUBLIC_HEADERS = \
 	$(SRCDIR)/session/lc-session-manager.h \
 	$(SRCDIR)/session/lc-session-mcp.h \
 	$(SRCDIR)/session/lc-message-tracker.h \
+	$(SRCDIR)/session/lc-steer-journal.h \
 	$(SRCDIR)/config/lc-config.h \
 	$(SRCDIR)/config/lc-room-config.h \
 	$(SRCDIR)/config/lc-provider-config.h \
@@ -160,6 +161,7 @@ LIB_SOURCES = \
 	$(SRCDIR)/session/lc-session-manager.c \
 	$(SRCDIR)/session/lc-session-mcp.c \
 	$(SRCDIR)/session/lc-message-tracker.c \
+	$(SRCDIR)/session/lc-steer-journal.c \
 	$(SRCDIR)/config/lc-config.c \
 	$(SRCDIR)/config/lc-room-config.c \
 	$(SRCDIR)/config/lc-provider-config.c \
@@ -228,6 +230,7 @@ LIB_SOURCES = \
 	$(SRCDIR)/otel/lc-otel.c \
 	$(SRCDIR)/util/lc-secret.c \
 	$(SRCDIR)/util/lc-source.c \
+	$(SRCDIR)/util/lc-http.c \
 	$(SRCDIR)/util/lc-text-transform.c \
 	$(SRCDIR)/util/lc-audio-compress.c
 
@@ -334,7 +337,7 @@ CLIENT_OBJDIR  = $(OBJDIR)/client
 
 CLIENT_CFLAGS  = $(CFLAGS_BASE) $(CFLAGS_OPT) $(CFLAGS_SAN) $(CLIENT_PKG_CFLAGS) \
                  -DG_LOG_DOMAIN=\"LcClient\" \
-                 -I$(CLIENT_SRCDIR)
+                 -I$(CLIENT_SRCDIR) -I$(SRCDIR)/util
 
 CLBIN_CFLAGS   = $(CFLAGS_BASE) $(CFLAGS_OPT) $(CFLAGS_SAN) $(CLBIN_PKG_CFLAGS) \
                  $(MCP_GLIB_CFLAGS) \
@@ -351,7 +354,14 @@ CLIENT_SOURCES = \
 	$(CLIENT_SRCDIR)/lc-client-error.c \
 	$(CLIENT_SRCDIR)/lc-client.c
 
-CLIENT_OBJECTS = $(patsubst $(CLIENT_SRCDIR)/%.c,$(CLIENT_OBJDIR)/%.o,$(CLIENT_SOURCES))
+# src/util/lc-http.c is compiled into this library as well as into
+# liblc-1.0: every request the client sends carries the API key, so it
+# needs the same redirect refusal, and it links nothing of liblc's.  The
+# helper depends on GLib, GIO and libsoup only, for exactly this reason.
+CLIENT_HTTP_OBJECT = $(CLIENT_OBJDIR)/lc-http.o
+
+CLIENT_OBJECTS = $(patsubst $(CLIENT_SRCDIR)/%.c,$(CLIENT_OBJDIR)/%.o,$(CLIENT_SOURCES)) \
+                 $(CLIENT_HTTP_OBJECT)
 
 # Build mcp-glib (default target builds both shared + static)
 $(MCP_GLIB_STATIC):
@@ -360,6 +370,9 @@ $(MCP_GLIB_STATIC):
 
 # Compile client library sources
 $(CLIENT_OBJDIR)/%.o: $(CLIENT_SRCDIR)/%.c | $(CLIENT_OBJDIR)
+	$(CC) $(CLIENT_CFLAGS) -c $< -o $@
+
+$(CLIENT_HTTP_OBJECT): $(SRCDIR)/util/lc-http.c $(SRCDIR)/util/lc-http.h | $(CLIENT_OBJDIR)
 	$(CC) $(CLIENT_CFLAGS) -c $< -o $@
 
 $(CLIENT_OBJDIR):
@@ -396,11 +409,17 @@ BRIDGE_MCP_BIN     = $(OUTDIR)/libreclaw-bridge-mcp
 
 BRIDGE_MCP_CFLAGS  = $(CFLAGS_BASE) $(CFLAGS_OPT) $(CFLAGS_SAN) \
                      $(CLBIN_PKG_CFLAGS) $(MCP_GLIB_CFLAGS) \
-                     -DG_LOG_DOMAIN=\"libreclaw-bridge-mcp\"
+                     -DG_LOG_DOMAIN=\"libreclaw-bridge-mcp\" \
+                     -I$(SRCDIR)/util
 
-$(BRIDGE_MCP_BIN): $(BRIDGE_MCP_SRCDIR)/main.c $(MCP_GLIB_STATIC) | $(OUTDIR)
+# The shim sends the bridge token on every request, so it shares
+# liblc's redirect refusal (src/util/lc-http.c) -- compiled in directly,
+# since the shim links neither liblc nor liblc-client.
+BRIDGE_MCP_SOURCES = $(BRIDGE_MCP_SRCDIR)/main.c $(SRCDIR)/util/lc-http.c
+
+$(BRIDGE_MCP_BIN): $(BRIDGE_MCP_SOURCES) $(SRCDIR)/util/lc-http.h $(MCP_GLIB_STATIC) | $(OUTDIR)
 	@echo "Building libreclaw-bridge-mcp..."
-	$(CC) $(BRIDGE_MCP_CFLAGS) $< -o $@ \
+	$(CC) $(BRIDGE_MCP_CFLAGS) $(BRIDGE_MCP_SOURCES) -o $@ \
 		$(MCP_GLIB_STATIC) \
 		$(CLBIN_PKG_LIBS) $(LDFLAGS_SAN)
 
@@ -655,6 +674,7 @@ test: $(TEST_BINARIES)
 	@bash $(TESTDIR)/test-version-header.sh || exit 1
 	@bash $(TESTDIR)/test-pkgconfig.sh || exit 1
 	@bash $(TESTDIR)/test-source-helpers.sh || exit 1
+	@bash $(TESTDIR)/test-http-constructors.sh || exit 1
 	@bash $(TESTDIR)/test-dashboard-routes.sh || exit 1
 	@echo "All tests passed!"
 
@@ -671,6 +691,7 @@ test-verbose: $(TEST_BINARIES)
 	@bash $(TESTDIR)/test-version-header.sh || exit 1
 	@bash $(TESTDIR)/test-pkgconfig.sh || exit 1
 	@bash $(TESTDIR)/test-source-helpers.sh || exit 1
+	@bash $(TESTDIR)/test-http-constructors.sh || exit 1
 	@bash $(TESTDIR)/test-dashboard-routes.sh || exit 1
 	@echo "All tests passed!"
 

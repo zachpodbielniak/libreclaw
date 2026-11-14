@@ -799,6 +799,10 @@ lc_config_get_ai_fallbacks(LcConfig *self)
             continue;
         }
 
+        /* An unknown type is refused here, not run on claude-code. */
+        if (lc_provider_type_normalize(provider, "fallback") == NULL)
+            continue;
+
         if (yaml_mapping_get_string_member(entry, "config_dir") != NULL) {
             const gchar *raw = yaml_mapping_get_string_member(entry,
                                                               "config_dir");
@@ -1092,6 +1096,96 @@ lc_config_get_ai_process_timeout_ms(LcConfig *self)
 
     ai = yaml_mapping_get_mapping_member(self->root, "ai");
     return MAX(read_nonneg_int_member(ai, "process_timeout_ms"), 0);
+}
+
+const gchar *
+lc_config_get_ai_command_for(LcConfig    *self,
+                             const gchar *cli_type)
+{
+    GPtrArray *providers;
+    guint i;
+
+    g_return_val_if_fail(LC_IS_CONFIG(self), NULL);
+
+    if (cli_type == NULL)
+        return NULL;
+
+    providers = lc_config_get_ai_providers(self);
+
+    /* The first entry of that type with a command, as config_dir does. */
+    for (i = 0; providers != NULL && i < providers->len; i++) {
+        LcProviderConfig *pc = g_ptr_array_index(providers, i);
+        const gchar *command = lc_provider_config_get_command(pc);
+
+        if (command == NULL)
+            continue;
+        if (g_strcmp0(lc_provider_type_normalize(
+                          lc_provider_config_get_provider_type(pc),
+                          lc_provider_config_get_name(pc)), cli_type) == 0)
+            return command;
+    }
+
+    return NULL;
+}
+
+gboolean
+lc_config_get_ai_steer(LcConfig *self)
+{
+    YamlMapping *ai;
+    const gchar *val;
+
+    g_return_val_if_fail(LC_IS_CONFIG(self), TRUE);
+
+    if (self->root == NULL)
+        return TRUE;
+
+    ai = yaml_mapping_get_mapping_member(self->root, "ai");
+    if (ai == NULL || !yaml_mapping_has_member(ai, "steer"))
+        return TRUE;
+
+    val = yaml_mapping_get_string_member(ai, "steer");
+    if (val == NULL)
+        return TRUE;
+
+    /* Anything but an explicit no leaves it on, as an absent key does. */
+    return !(g_ascii_strcasecmp(val, "false") == 0 ||
+             g_ascii_strcasecmp(val, "no") == 0 ||
+             g_ascii_strcasecmp(val, "off") == 0 ||
+             g_strcmp0(val, "0") == 0);
+}
+
+const gchar *
+lc_config_get_ai_codex_transport(LcConfig *self)
+{
+    YamlMapping *ai;
+    YamlMapping *codex;
+    const gchar *val;
+
+    g_return_val_if_fail(LC_IS_CONFIG(self), "exec");
+
+    if (self->root == NULL)
+        return "exec";
+
+    ai = yaml_mapping_get_mapping_member(self->root, "ai");
+    codex = ai != NULL ? yaml_mapping_get_mapping_member(ai, "codex") : NULL;
+    val = codex != NULL
+        ? yaml_mapping_get_string_member(codex, "transport") : NULL;
+
+    /*
+     * Only the one other value is honoured.  app-server is built from
+     * codex's published protocol and has not been run against a real
+     * codex (ai-glib docs/steering.org), so a typo must not turn it on
+     * -- and must not silently mean exec either: it is reported.
+     */
+    if (val == NULL || g_strcmp0(val, "exec") == 0)
+        return "exec";
+
+    if (g_strcmp0(val, "app-server") == 0)
+        return "app-server";
+
+    g_warning("config: ai.codex.transport '%s' is not exec or app-server; "
+              "using exec", val);
+    return "exec";
 }
 
 gint
@@ -1527,6 +1621,8 @@ lc_config_get_ai_providers(LcConfig *self)
             url);
         lc_provider_config_set_config_dir(
             pc, yaml_mapping_get_string_member(ai, "config_dir"));
+        lc_provider_config_set_command(
+            pc, yaml_mapping_get_string_member(ai, "command"));
         g_ptr_array_add(self->ai_providers, pc);
         return self->ai_providers;
     }
@@ -1570,6 +1666,8 @@ lc_config_get_ai_providers(LcConfig *self)
         pc = lc_provider_config_new(name, type, model, api_key_env, base_url);
         lc_provider_config_set_config_dir(
             pc, yaml_mapping_get_string_member(entry, "config_dir"));
+        lc_provider_config_set_command(
+            pc, yaml_mapping_get_string_member(entry, "command"));
         g_ptr_array_add(self->ai_providers, pc);
     }
 

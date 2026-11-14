@@ -208,6 +208,115 @@ came from.
 A UUID is still right for a filename or a Matrix transaction id. The
 question is whether guessing it gets you anything.
 
+### Every SoupMessage comes from `lc_http_message_new()`
+
+`util/lc-http.h`.  libsoup follows a 3xx by default and re-sends every
+request header with it -- `Authorization`, `xi-api-key` -- and on a 307
+or 308 the body too.  So the Matrix access token, the bridge bearer, the
+STT/TTS keys and the API-server key in `liblc-client` all went to
+whatever host a server named in its `Location`.
+
+`lc_http_message_new(method, url, credentials)` makes the caller say
+whether the request carries a credential; `LC_HTTP_CARRIES_CREDENTIALS`
+(the zero value, deliberately) sets `SOUP_MESSAGE_NO_REDIRECT` before
+the message is returned.  Finish with `lc_http_send*()` /
+`lc_http_send*_finish()`, which turn a refused redirect into a
+`G_IO_ERROR_PERMISSION_DENIED` naming only the origins involved -- never
+a path or query, which can carry a token of their own.  A follow-up that
+carries nothing may still go where the redirect pointed:
+`lc_http_redirect_target()` (the Matrix media download does this).
+
+The helper depends on GLib, GIO and libsoup only, because the one source
+file is compiled into liblc-1.0, liblc-client-1.0 and the bridge-mcp
+shim.  It is private: hidden in the `.so`, not in the GIR, not installed.
+`tests/test-http-constructors.sh` fails the build on a bare
+`soup_message_new*()` in `src/`, `clients/` or `plugins/`.
+
+### The bridge speaks the MCP handshake
+
+mcp-glib v1.0.1 refuses everything but `initialize`/`ping` until the
+peer has initialized.  `LcBridgeChannel` initializes each endpoint once
+per connection on first use; `LcBridgeClient` resets its endpoint
+`McpServer`s on every reconnect so they accept the new channel's
+`initialize`.  See docs/bridge.org, "MCP handshake".
+
+### Providers: an unknown type is refused, and any ACP agent is one (Since 0.30.0)
+
+- `lc_provider_type_normalize()` returns %NULL for a type it does not
+  know, with a warning naming `lc_provider_type_valid_list()`.  It used
+  to return "claude-code", which ran a typo'd provider on a backend and
+  an account nobody chose.  Every caller handles %NULL: the provider
+  table keeps the entry so `apply_provider_to_session()` can refuse the
+  session (`lc_session_set_config_error()`), a fallback naming it is
+  skipped, `lc_provider_resolve()` fails, and the CLIs say so.
+- `lc_client_factory_new()` builds nothing for an unknown name (only
+  %NULL means claude-code); `lc_client_factory_is_backend()` asks first.
+- "acp" (aliases `acp-agent`, `acp_agent`) is ai-glib v0.12.0's
+  `AiAcpClient`: any Agent Client Protocol agent.  Its program is
+  configuration -- `command` on the provider (flat `ai.command` or
+  `ai.providers[].command`), one per CLI type like `config_dir`, applied
+  by the session (`lc_session_set_cli_command()`) to every acp client it
+  builds.  Without one ai-glib reads `$AI_ACP_COMMAND`.
+
+### The client is the worker's while a turn runs (Since 0.30.0)
+
+ai-glib's `AiCliClient` has no locking: its setters `g_free()` the string
+they replace and its getters return internal pointers, and the turn's
+worker thread reads those strings while it builds the argv and parses
+output.  `lc_session_set_model()` from the main thread mid-turn freed the
+model string `ai_claude_launch_model_is_ollama()` was reading -- an
+intermittent heap-use-after-free under ASan in
+`/session/turn-model/keeps-a-later-change`.
+
+So between `turn_running = TRUE` (just before `g_task_run_in_thread()`)
+and the top of `on_internal_process_finish()`, nothing on the main thread
+touches `self->ai_client`.  Every setter that reaches it -- model, effort,
+swap, session id, MCP config, account, Claude settings, ACP command,
+steerable, `lc_session_set_client_config()` -- updates the session's own
+field and sets `client_stale` (or `swap_pending`), and
+`session_flush_deferred()` applies it at the boundary.  Main-thread
+readers of the session id get `session_id_snapshot` mid-turn.  Never add
+a direct `ai_cli_client_set_*()` / `g_object_set()` on the session's
+client: go through a setter that honours `turn_running`.  Steering is the
+one designed exception -- `ai_steerable_steer_async()` is ai-glib's
+cross-thread entry.  `/session/client-untouched-mid-turn` asserts it.
+
+### Steering: words into a running turn (Since 0.30.0)
+
+A message with `steer: true` and a `message_id` (clawtilla's
+`chat.message_in`) for a session whose turn is running is handed to that
+turn through ai-glib's `AiSteerable` instead of queued
+(`session_try_steer()` in `lc-session.c`).  See docs/bridge.org,
+"Steering", and ai-glib's docs/steering.org.
+
+- **The tri-state.** `REFUSED` means provably not delivered: report it,
+  then queue as before.  `DELIVERED` *and* `INDETERMINATE` mean the turn
+  took the words (or may have): record them in the steer journal, report,
+  and finish the message with `LC_ERROR_STEERED` -- never queue them.
+  Running the same words twice is the one mistake steering must never make.
+- **Report before queueing.** `::message-steered` fires before a refused
+  message is queued, so `chat.steered` precedes the `chat.typing` of the
+  message's own turn on the socket.  clawtilla depends on that order.
+- **The steer journal** (`LcSteerJournal`, `<persist_dir>/steered.yaml`)
+  is the restart marker: a message id it holds is answered with its
+  first outcome and never delivered again.
+- **Only a streamed turn steers.** A steering session streams every turn
+  (`session_chat_blocking()`); the one-shot `ai_cli_client_chat_sync()`
+  has nothing to steer into.  `AiClaudeCodeClient:steerable` is set by
+  `session_apply_steerable()` on every client the session builds.
+- **The room check.** Under `LC_ROUTING_MODE_AGENT` one session serves
+  every room; a steer for another room's turn is refused.
+- **Test fakes must not read stdin to EOF before answering.** A steerable
+  streamed turn keeps the CLI's stdin open until the `result` line, so
+  `#!/bin/sh\ncat > file` then answer waits for ever.  Read a line at a
+  time (`IFS= read -r`) and answer in stream-json, as
+  `tests/test-session-steer.c` does; read to EOF only *after* answering,
+  so a run that forgot to close stdin fails on the process deadline.
+  Sessions that never call `lc_session_set_steer_enabled()` keep the old
+  shape, which is why the older fakes in `test-session.c` still work.
+- **codex.** `ai.codex.transport: app-server` is opt-in: ai-glib's
+  app-server transport is unverified against a real codex.
+
 ## Things to NEVER Do
 
 - Run `local_postgres drop`
@@ -219,3 +328,5 @@ question is whether guessing it gets you anything.
   or `g_random_*`
 - Compare a credential with `g_str_equal()` — it stops at the first
   differing byte, which measures how much of it the caller already has
+- Build a `SoupMessage` with `soup_message_new*()` — use
+  `lc_http_message_new()` and say whether it carries a credential

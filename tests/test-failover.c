@@ -50,6 +50,17 @@ test_classify_codes(void)
                              "You exceeded your current quota", NULL), ==,
                     LC_FAILOVER_REASON_USAGE_LIMIT);
 
+    /*
+     * ai-glib's own CLI classification (v0.11.0) already chose a rate
+     * limit, and quotes the CLI -- whose words may say "quota".  Its
+     * code wins over the word test.
+     */
+    g_assert_cmpint(classify(AI_ERROR_RATE_LIMITED,
+                             "codex is rate limited (codex: 429 Too Many "
+                             "Requests -- slow down, per-minute quota)",
+                             NULL), ==,
+                    LC_FAILOVER_REASON_RATE_LIMIT);
+
     g_assert_cmpint(classify(AI_ERROR_INVALID_API_KEY, "bad key", NULL), ==,
                     LC_FAILOVER_REASON_SIGNED_OUT);
     g_assert_cmpint(classify(AI_ERROR_SERVICE_UNAVAILABLE, "down", NULL), ==,
@@ -59,8 +70,11 @@ test_classify_codes(void)
 }
 
 /*
- * Every CLI but Claude Code reports a refusal as an execution failure
- * carrying whatever it wrote, so these are the cases the text decides.
+ * Before ai-glib v0.11.0 every CLI but Claude Code reported a refusal as
+ * an execution failure carrying whatever it wrote.  ai-glib now
+ * classifies each wrapper's limits itself, so these are the cases its
+ * table does not know -- a CLI's new wording -- which the text still
+ * decides.
  */
 static void
 test_classify_cli_text(void)

@@ -57,6 +57,17 @@ lc_provider_type_normalize(
         g_strcmp0(provider_type, "codex") == 0)
         return "codex-cli";
 
+    /*
+     * A generic Agent Client Protocol agent (ai-glib's AiAcpClient,
+     * since ai-glib v0.12.0), before the claude fall-through: any
+     * program that speaks ACP over stdio, started from the configured
+     * `command`.  The spellings are ai-glib's own aliases.
+     */
+    if (g_strcmp0(provider_type, "acp") == 0 ||
+        g_strcmp0(provider_type, "acp-agent") == 0 ||
+        g_strcmp0(provider_type, "acp_agent") == 0)
+        return "acp";
+
     if (g_strcmp0(provider_type, "claude-tmux") == 0 ||
         g_strcmp0(provider_type, "claude_tmux") == 0 ||
         g_strcmp0(provider_type, "claude-code-tmux") == 0 ||
@@ -69,13 +80,25 @@ lc_provider_type_normalize(
         g_strcmp0(provider_type, "claude") == 0)
         return "claude-code";
 
-    g_warning("Provider '%s': unknown provider_type '%s', "
-              "defaulting to claude-code. Valid: claude-code, "
-              "claude-code-tmux, opencode, grok-build, antigravity, "
-              "cursor, codex-cli.",
+    /*
+     * Not rewritten to claude-code.  It used to be, with a warning, and
+     * a typo'd or newer provider type then ran on a backend nobody chose
+     * -- under the wrong account, against the wrong credit pool -- while
+     * the warning scrolled past.  An unknown type is a configuration
+     * error: the caller refuses the entry and says why.
+     */
+    g_warning("Provider '%s': unknown provider_type '%s'; it is not used. "
+              "Valid: %s.",
               provider_name != NULL ? provider_name : "(unnamed)",
-              provider_type);
-    return "claude-code";
+              provider_type, lc_provider_type_valid_list());
+    return NULL;
+}
+
+const gchar *
+lc_provider_type_valid_list(void)
+{
+    return "claude-code, claude-code-tmux, opencode, grok-build, "
+           "antigravity, cursor, codex-cli, acp";
 }
 
 /*
@@ -135,7 +158,8 @@ lc_provider_resolve(
                 lc_provider_config_get_provider_type(pc),
                 lc_provider_config_get_name(pc)));
         *out_model = g_strdup(lc_provider_config_get_model(pc));
-        return TRUE;
+        /* An unknown type is not a backend: refused, not rewritten. */
+        return *out_cli_type != NULL;
     }
 
     pc = lookup_provider(config, alias);
@@ -145,7 +169,7 @@ lc_provider_resolve(
                 lc_provider_config_get_provider_type(pc),
                 lc_provider_config_get_name(pc)));
         *out_model = g_strdup(lc_provider_config_get_model(pc));
-        return TRUE;
+        return *out_cli_type != NULL;
     }
 
     /*
@@ -163,5 +187,5 @@ lc_provider_resolve(
                   lc_provider_config_get_name(pc))
             : "claude-code");
     *out_model = g_strdup(alias);
-    return TRUE;
+    return *out_cli_type != NULL;
 }

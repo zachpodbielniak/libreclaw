@@ -202,6 +202,17 @@ test_hello_names_the_agent(void)
     g_assert_cmpint(json_object_get_int_member(payload, "protocol"),
                     ==, LC_BRIDGE_PROTOCOL_VERSION);
 
+    /* It says it answers steer requests, so a daemon may send one. */
+    {
+        JsonArray *features = json_object_get_array_member(payload,
+                                                           "features");
+
+        g_assert_nonnull(features);
+        g_assert_cmpuint(json_array_get_length(features), >=, 1);
+        g_assert_cmpstr(json_array_get_string_element(features, 0), ==,
+                        "steer");
+    }
+
     fixture_teardown(&fixture);
 }
 
@@ -366,6 +377,79 @@ test_inbound_model_and_overrides_reach_the_message(void)
     g_assert_true(lc_inbound_message_get_overrides_allowed(capture.received));
 
     lc_inbound_message_free(capture.received);
+    fixture_teardown(&fixture);
+}
+
+/*
+ * A steer request: the message id and `steer: true` reach the message,
+ * and a steer without an id is an ordinary message -- there would be
+ * nothing for chat.steered to name.  The answer goes out as chat.steered.
+ */
+static void
+test_steer_request_and_answer(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(LcClawtillaChannel) channel = NULL;
+    g_autoptr(JsonObject) hello = NULL;
+    g_autoptr(JsonObject) envelope = NULL;
+    g_autofree gchar *kind = NULL;
+    InboundCapture capture = { 0 };
+    JsonObject *payload;
+
+    fixture_setup(&fixture);
+    capture.fixture = &fixture;
+
+    channel = lc_clawtilla_channel_new(fixture.socket_path, "kudu");
+    g_signal_connect(channel, "message-received",
+                     G_CALLBACK(on_message_received), &capture);
+
+    lc_channel_connect_async(LC_CHANNEL(channel), NULL, NULL, NULL);
+    g_assert_true(pump_until(have_connection, &fixture, 2000));
+    hello = read_frame(&fixture, NULL);
+
+    write_frame(&fixture,
+        "{\"v\":1,\"kind\":\"chat.message_in\",\"payload\":{"
+        "\"room_id\":\"dm:chief:kudu\",\"sender\":\"chief\","
+        "\"message_id\":\"item-7\",\"steer\":true,"
+        "\"body\":\"use the staging DB\""
+        "}}");
+
+    g_assert_true(pump_until(have_message, &capture, 2000));
+    g_assert_cmpstr(lc_inbound_message_get_message_id(capture.received), ==,
+                    "item-7");
+    g_assert_true(lc_inbound_message_get_steer(capture.received));
+    lc_inbound_message_free(capture.received);
+    capture.received = NULL;
+
+    write_frame(&fixture,
+        "{\"v\":1,\"kind\":\"chat.message_in\",\"payload\":{"
+        "\"room_id\":\"dm:chief:kudu\",\"sender\":\"chief\","
+        "\"steer\":true,\"body\":\"no id\""
+        "}}");
+
+    g_assert_true(pump_until(have_message, &capture, 2000));
+    g_assert_null(lc_inbound_message_get_message_id(capture.received));
+    g_assert_false(lc_inbound_message_get_steer(capture.received));
+    lc_inbound_message_free(capture.received);
+
+    lc_channel_send_steered(LC_CHANNEL(channel), "dm:chief:kudu", "item-7",
+                            "refused", "no turn is running", FALSE);
+
+    envelope = read_frame(&fixture, &kind);
+    g_assert_cmpstr(kind, ==, "chat.steered");
+    payload = json_object_get_object_member(envelope, "payload");
+    g_assert_cmpstr(json_object_get_string_member(payload, "message_id"), ==,
+                    "item-7");
+    g_assert_cmpstr(json_object_get_string_member(payload, "outcome"), ==,
+                    "refused");
+    g_assert_cmpstr(json_object_get_string_member(payload, "reason"), ==,
+                    "no turn is running");
+    g_assert_cmpstr(json_object_get_string_member(payload, "room_id"), ==,
+                    "dm:chief:kudu");
+    g_assert_cmpstr(json_object_get_string_member(payload, "sender"), ==,
+                    "kudu");
+    g_assert_false(json_object_get_boolean_member(payload, "asked"));
+
     fixture_teardown(&fixture);
 }
 
@@ -592,6 +676,7 @@ test_capabilities(void)
 
     g_assert_true((caps & LC_CHANNEL_CAPABILITY_SEND_TEXT) != 0);
     g_assert_true((caps & LC_CHANNEL_CAPABILITY_TYPING) != 0);
+    g_assert_true((caps & LC_CHANNEL_CAPABILITY_STEER) != 0);
 }
 
 int
@@ -607,6 +692,7 @@ main(int argc, char *argv[])
                     test_inbound_session_peer_reaches_the_message);
     g_test_add_func("/clawtilla-channel/inbound-model-and-overrides",
                     test_inbound_model_and_overrides_reach_the_message);
+    g_test_add_func("/clawtilla-channel/steer", test_steer_request_and_answer);
     g_test_add_func("/clawtilla-channel/outbound", test_outbound_message_is_sent);
     g_test_add_func("/clawtilla-channel/ping", test_ping_is_answered);
     g_test_add_func("/clawtilla-channel/failover",

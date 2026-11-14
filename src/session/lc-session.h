@@ -594,6 +594,21 @@ lc_session_should_emit_debug_footer(LcSession *self);
 const gchar *lc_session_get_last_ai_model(LcSession *self);
 
 /**
+ * lc_session_get_last_ai_provider:
+ * @self: an #LcSession
+ *
+ * Returns the provider -- the backend, as lc_client_factory_type_name()
+ * names it, e.g. "claude-code" or "opencode" -- that answered the last
+ * AI call.  After a failover this is the fallback's backend.  Returns
+ * %NULL if no call has been made yet.
+ *
+ * Returns: (transfer none) (nullable): the provider name
+ *
+ * Since: 0.30.0
+ */
+const gchar *lc_session_get_last_ai_provider(LcSession *self);
+
+/**
  * lc_session_get_last_input_tokens:
  * @self: an #LcSession
  *
@@ -874,5 +889,120 @@ lc_session_set_steps_enabled(LcSession *self, gboolean enabled);
  */
 gboolean
 lc_session_get_steps_enabled(LcSession *self);
+
+/**
+ * lc_session_set_client_config:
+ * @self: an #LcSession
+ * @config: (nullable): the config whose ai.tmux.*, ai.process_timeout_ms
+ *   and ai.codex.transport tune this session's clients
+ *
+ * Applies lc_client_factory_apply_config() to the session's client, and
+ * to every client it builds later.  While a turn runs the client is the
+ * worker's, so the tuning waits for the turn boundary -- the same rule
+ * as lc_session_set_model() and every other setter that reaches the
+ * client.
+ *
+ * Since: 0.30.0
+ */
+void
+lc_session_set_client_config(LcSession *self,
+                             LcConfig  *config);
+
+/**
+ * lc_session_set_config_error:
+ * @self: an #LcSession
+ * @message: (nullable): why the configuration cannot run this session,
+ *   or %NULL to clear it
+ *
+ * Makes every turn fail with %LC_ERROR_CONFIG_INVALID and @message
+ * until cleared -- for a provider whose type libreclaw does not know,
+ * which used to run on claude-code instead.
+ *
+ * Since: 0.30.0
+ */
+void
+lc_session_set_config_error(LcSession   *self,
+                            const gchar *message);
+
+/**
+ * lc_session_set_cli_command:
+ * @self: an #LcSession
+ * @cli_type: the canonical CLI type the command starts ("acp")
+ * @command: (nullable): the command line, or %NULL to remove it
+ *
+ * The command a client of @cli_type is started from, applied to every
+ * such client the session builds.  Only "acp" reads one: an Agent
+ * Client Protocol agent is any program, so its command is configuration
+ * (ai.command, ai.providers[].command).
+ *
+ * Since: 0.30.0
+ */
+void
+lc_session_set_cli_command(LcSession   *self,
+                           const gchar *cli_type,
+                           const gchar *command);
+
+/**
+ * lc_session_set_steer_enabled:
+ * @self: an #LcSession
+ * @enabled: whether a message may be steered into this session's
+ *   running turn
+ *
+ * Lets a message that asks (lc_inbound_message_set_steer()) be handed
+ * to the turn already running instead of queued behind it.
+ *
+ * Off by default.  Turning it on makes every turn a streamed one --
+ * only a streamed turn has anything to steer into -- and makes every
+ * client the session builds steerable where that is a choice
+ * (AiClaudeCodeClient:steerable, which keeps the CLI's stdin open for
+ * the length of a streamed turn).  The caller that knows whether the
+ * channel can ask is the one that decides, as with
+ * lc_session_set_steps_enabled().
+ *
+ * Since: 0.30.0
+ */
+void
+lc_session_set_steer_enabled(LcSession *self, gboolean enabled);
+
+/**
+ * lc_session_get_steer_enabled:
+ * @self: an #LcSession
+ *
+ * Returns: %TRUE if this session may steer
+ *
+ * Since: 0.30.0
+ */
+gboolean
+lc_session_get_steer_enabled(LcSession *self);
+
+/**
+ * lc_session_set_steer_journal:
+ * @self: an #LcSession
+ * @journal: (nullable): where steered messages are recorded
+ *
+ * The record that makes a steer happen once: a message whose id the
+ * journal holds is answered with the outcome it had and not delivered
+ * again.  Usually one per app, shared by every session.
+ *
+ * Since: 0.30.0
+ */
+void
+lc_session_set_steer_journal(LcSession      *self,
+                             LcSteerJournal *journal);
+
+/**
+ * lc_session_can_steer_now:
+ * @self: an #LcSession
+ *
+ * Whether a message asking to steer would be handed to the running
+ * turn now: the session steers, a turn is running, and the engine it
+ * runs on can take input.  The engine may still refuse when asked.
+ *
+ * Returns: %TRUE if a steer would be attempted
+ *
+ * Since: 0.30.0
+ */
+gboolean
+lc_session_can_steer_now(LcSession *self);
 
 G_END_DECLS

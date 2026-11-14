@@ -34,18 +34,21 @@ G_BEGIN_DECLS
  * @provider_type: (nullable): the raw "provider" value from ai.providers
  * @provider_name: (nullable): the alias, used only in the warning
  *
- * Maps a configured provider type onto one of the four CLI backends
- * libreclaw can drive.  Several spellings reach the same backend
+ * Maps a configured provider type onto one of the CLI backends libreclaw
+ * can drive.  Several spellings reach the same backend
  * (`claude-code-tmux`, `claude_code_tmux`, `claude-tmux`, `claude_tmux`;
- * `grok-build`, `grok_build`, `grok`) because the config key and the
- * internal name diverged early and both are documented.
+ * `grok-build`, `grok_build`, `grok`; `acp`, `acp-agent`, `acp_agent`)
+ * because the config key and the internal name diverged early and both
+ * are documented.  %NULL (no type configured) is "claude-code".
  *
- * An unrecognised type warns and falls back to "claude-code" rather than
- * failing: a daemon that refuses to start because one provider entry has
- * a typo is worse than one that runs and says so.
+ * An unrecognised type is a configuration error (since 0.30.0): it warns
+ * with the valid list (lc_provider_type_valid_list()) and returns %NULL,
+ * and the caller refuses the entry.  It used to fall back to
+ * "claude-code", which ran a typo'd provider on a backend nobody chose.
  *
- * Returns: (transfer none): "claude-code", "claude-tmux", "opencode" or
- *   "grok-build"
+ * Returns: (transfer none) (nullable): "claude-code", "claude-tmux",
+ *   "opencode", "grok-build", "antigravity", "cursor", "codex-cli" or
+ *   "acp"; %NULL for an unknown type
  *
  * Since: 0.25.9
  */
@@ -54,6 +57,19 @@ lc_provider_type_normalize(
     const gchar *provider_type,
     const gchar *provider_name
 );
+
+/**
+ * lc_provider_type_valid_list:
+ *
+ * The provider types lc_provider_type_normalize() accepts, comma
+ * separated, for an error message.
+ *
+ * Returns: (transfer none): the list
+ *
+ * Since: 0.30.0
+ */
+const gchar *
+lc_provider_type_valid_list(void);
 
 /**
  * lc_provider_resolve:

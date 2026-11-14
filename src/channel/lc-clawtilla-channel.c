@@ -119,6 +119,22 @@ send_hello(LcClawtillaChannel *self, GError **error)
     if (self->token != NULL)
         json_object_set_string_member(payload, "token", self->token);
 
+    /*
+     * What this build can do beyond the protocol version, by name, so a
+     * daemon asks for it only of an agent that will answer.  "steer":
+     * a chat.message_in may carry `steer: true`, and every one that does
+     * is answered with one chat.steered (Since 0.30.0).  A daemon that
+     * sent `steer` to an older agent would wait for an answer that never
+     * comes, and the message would run as an ordinary turn under a
+     * description the daemon had set aside for a steer.
+     */
+    {
+        JsonArray *features = json_array_new();
+
+        json_array_add_string_element(features, "steer");
+        json_object_set_array_member(payload, "features", features);
+    }
+
     return send_frame(self, LC_BRIDGE_FRAME_CONTROL_HELLO, NULL, payload,
                       error);
 }
@@ -143,6 +159,7 @@ handle_chat_message(LcClawtillaChannel *self, JsonObject *payload)
     const gchar *thread_id = NULL;
     const gchar *session_peer = NULL;
     const gchar *model = NULL;
+    const gchar *message_id = NULL;
 
     if (payload == NULL)
         return;
@@ -161,6 +178,8 @@ handle_chat_message(LcClawtillaChannel *self, JsonObject *payload)
         session_peer = json_object_get_string_member(payload, "session_peer");
     if (json_object_has_member(payload, "model"))
         model = json_object_get_string_member(payload, "model");
+    if (json_object_has_member(payload, "message_id"))
+        message_id = json_object_get_string_member(payload, "message_id");
 
     /* A frame with no body has nothing for the agent to act on. */
     if (body == NULL)
@@ -201,6 +220,18 @@ handle_chat_message(LcClawtillaChannel *self, JsonObject *payload)
         !json_object_get_boolean_member_with_default(payload, "overrides",
                                                      TRUE))
         lc_inbound_message_set_overrides_allowed(message, FALSE);
+
+    /*
+     * The daemon's id for the message, and whether it asked for the
+     * message to steer the turn already running in its session.  The
+     * id is what chat.steered names when the answer comes back, so a
+     * steer without one is taken as an ordinary message: there would
+     * be no way to say what became of it.
+     */
+    lc_inbound_message_set_message_id(message, message_id);
+    if (message_id != NULL &&
+        json_object_get_boolean_member_with_default(payload, "steer", FALSE))
+        lc_inbound_message_set_steer(message, TRUE);
 
     g_signal_emit_by_name(LC_CHANNEL(self), "message-received", message);
 }
@@ -696,6 +727,56 @@ clawtilla_channel_send_step(LcChannel        *channel,
     send_frame(self, LC_BRIDGE_FRAME_CHAT_STEP, NULL, payload, &error);
 }
 
+/*
+ * What became of a message that asked to steer, back to clawtilla.
+ *
+ * The daemon parked the message's turn description when it asked; this
+ * is what tells it whether to fold that description into the running
+ * turn (delivered, indeterminate) or let the message's own turn take it
+ * (refused).  Best effort like a step, but sent before the refused
+ * message can start a turn -- the session reports before it queues --
+ * so on one ordered socket the answer always arrives first.
+ */
+static void
+clawtilla_channel_send_steered(LcChannel   *channel,
+                               const gchar *room_id,
+                               const gchar *message_id,
+                               const gchar *outcome,
+                               const gchar *reason,
+                               gboolean     asked)
+{
+    LcClawtillaChannel *self = LC_CLAWTILLA_CHANNEL(channel);
+    g_autoptr(JsonObject) payload = json_object_new();
+    g_autoptr(GError) error = NULL;
+
+    if (!self->connected)
+        return;
+
+    if (room_id != NULL)
+        json_object_set_string_member(payload, "room_id", room_id);
+
+    json_object_set_string_member(payload, "sender", self->agent_id);
+    json_object_set_string_member(payload, "message_id", message_id);
+    json_object_set_string_member(payload, "outcome", outcome);
+
+    if (reason != NULL)
+        json_object_set_string_member(payload, "reason", reason);
+
+    /*
+     * Whether the engine was asked.  A refusal decided before asking was
+     * queued the moment the message arrived, in arrival order; one the
+     * engine gave joins the queue's tail after it.  The daemon keeps its
+     * own list of turn descriptions in libreclaw's queue order, and this
+     * is what tells it where the refused message now stands.
+     */
+    json_object_set_boolean_member(payload, "asked", asked);
+
+    if (!send_frame(self, LC_BRIDGE_FRAME_CHAT_STEERED, NULL, payload,
+                    &error))
+        g_warning("clawtilla: chat.steered for %s not sent: %s",
+                  message_id, error->message);
+}
+
 static LcChannelCapability
 clawtilla_channel_get_capabilities(LcChannel *channel)
 {
@@ -705,6 +786,7 @@ clawtilla_channel_get_capabilities(LcChannel *channel)
            LC_CHANNEL_CAPABILITY_SEND_HTML |
            LC_CHANNEL_CAPABILITY_TYPING |
            LC_CHANNEL_CAPABILITY_STEPS |
+           LC_CHANNEL_CAPABILITY_STEER |
            LC_CHANNEL_CAPABILITY_THREADING;
 }
 
@@ -722,6 +804,7 @@ lc_clawtilla_channel_iface_init(LcChannelInterface *iface)
     iface->send_message_finish = clawtilla_channel_send_message_finish;
     iface->set_typing          = clawtilla_channel_set_typing;
     iface->send_step           = clawtilla_channel_send_step;
+    iface->send_steered        = clawtilla_channel_send_steered;
     iface->get_capabilities    = clawtilla_channel_get_capabilities;
 }
 

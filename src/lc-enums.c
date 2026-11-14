@@ -171,6 +171,10 @@ lc_channel_capability_get_type(void)
             { LC_CHANNEL_CAPABILITY_THREADING, "LC_CHANNEL_CAPABILITY_THREADING", "threading" },
             { LC_CHANNEL_CAPABILITY_RICH_TEXT, "LC_CHANNEL_CAPABILITY_RICH_TEXT", "rich-text" },
             { LC_CHANNEL_CAPABILITY_POLLS, "LC_CHANNEL_CAPABILITY_POLLS", "polls" },
+            { LC_CHANNEL_CAPABILITY_SEND_TEXT, "LC_CHANNEL_CAPABILITY_SEND_TEXT", "send-text" },
+            { LC_CHANNEL_CAPABILITY_SEND_HTML, "LC_CHANNEL_CAPABILITY_SEND_HTML", "send-html" },
+            { LC_CHANNEL_CAPABILITY_STEPS, "LC_CHANNEL_CAPABILITY_STEPS", "steps" },
+            { LC_CHANNEL_CAPABILITY_STEER, "LC_CHANNEL_CAPABILITY_STEER", "steer" },
             { 0, NULL, NULL }
         };
         GType g_define_type_id = g_flags_register_static("LcChannelCapability", values);

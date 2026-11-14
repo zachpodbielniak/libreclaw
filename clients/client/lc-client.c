@@ -21,6 +21,7 @@
  */
 
 #include "lc-client.h"
+#include "lc-http.h"
 
 #include <libsoup/soup.h>
 #include <json-glib/json-glib.h>
@@ -223,7 +224,13 @@ build_request (LcClient    *self,
         else
             url = g_strconcat (self->base_url, path, NULL);
     }
-    msg = soup_message_new (method, url);
+    /* The API key rides in Authorization, so a keyed request is never
+     * redirected; lc_http_send*() turns a refused 3xx into an error
+     * naming where it pointed, instead of a body parsed as the answer. */
+    msg = lc_http_message_new (method, url,
+                               self->api_key != NULL
+                                   ? LC_HTTP_CARRIES_CREDENTIALS
+                                   : LC_HTTP_NO_CREDENTIALS);
 
     if (self->api_key != NULL) {
         g_autofree gchar *auth = g_strconcat ("Bearer ", self->api_key, NULL);
@@ -465,7 +472,7 @@ on_get_json_complete (GObject      *source,
     GError       *error   = NULL;
     JsonNode     *node;
 
-    stream = soup_session_send_finish (session, result, &error);
+    stream = lc_http_send_finish (session, result, &error);
     if (stream == NULL) {
         g_task_return_error (task, error);
         g_object_unref (task);
@@ -502,7 +509,7 @@ on_get_bool_complete (GObject      *source,
     GError       *error   = NULL;
     gboolean      ok;
 
-    stream = soup_session_send_finish (session, result, &error);
+    stream = lc_http_send_finish (session, result, &error);
     if (stream == NULL) {
         g_task_return_error (task, error);
         g_object_unref (task);
@@ -538,7 +545,7 @@ on_get_string_complete (GObject      *source,
     GError       *error   = NULL;
     gchar        *body;
 
-    stream = soup_session_send_finish (session, result, &error);
+    stream = lc_http_send_finish (session, result, &error);
     if (stream == NULL) {
         g_task_return_error (task, error);
         g_object_unref (task);
@@ -569,7 +576,7 @@ func_name (LcClient *self, GError **error)                               \
     g_autoptr(GInputStream) stream = NULL;                               \
     g_return_val_if_fail (LC_IS_CLIENT (self), NULL);                   \
     msg    = build_request (self, "GET", path_str, NULL);                \
-    stream = soup_session_send (self->session, msg, NULL, error);        \
+    stream = lc_http_send (self->session, msg, NULL, error);        \
     if (stream == NULL) return NULL;                                     \
     return parse_response_json (msg, stream, error);                     \
 }
@@ -654,7 +661,7 @@ lc_client_get_session (LcClient    *self,
     enc    = g_uri_escape_string (key, NULL, FALSE);
     path   = g_strconcat ("/api/v1/sessions/", enc, NULL);
     msg    = build_request (self, "GET", path, NULL);
-    stream = soup_session_send (self->session, msg, NULL, error);
+    stream = lc_http_send (self->session, msg, NULL, error);
     if (stream == NULL) return NULL;
     return parse_response_json (msg, stream, error);
 }
@@ -708,7 +715,7 @@ lc_client_get_alias (LcClient    *self,
     enc    = g_uri_escape_string (name, NULL, FALSE);
     path   = g_strconcat ("/api/v1/aliases/", enc, NULL);
     msg    = build_request (self, "GET", path, NULL);
-    stream = soup_session_send (self->session, msg, NULL, error);
+    stream = lc_http_send (self->session, msg, NULL, error);
     if (stream == NULL) return NULL;
     return parse_response_json (msg, stream, error);
 }
@@ -760,7 +767,7 @@ lc_client_get_metrics (LcClient *self,
     g_return_val_if_fail (LC_IS_CLIENT (self), NULL);
 
     msg    = build_request (self, "GET", "/api/v1/metrics", NULL);
-    stream = soup_session_send (self->session, msg, NULL, error);
+    stream = lc_http_send (self->session, msg, NULL, error);
     if (stream == NULL) return NULL;
     return read_response_string (msg, stream, error);
 }
@@ -842,7 +849,7 @@ lc_client_send (LcClient    *self,
     body = json_builder_get_root (builder);
 
     msg    = build_request (self, "POST", "/api/v1/send", body);
-    stream = soup_session_send (self->session, msg, NULL, error);
+    stream = lc_http_send (self->session, msg, NULL, error);
     if (stream == NULL) return FALSE;
     return check_response_ok (msg, stream, error);
 }
@@ -936,7 +943,7 @@ lc_client_set_typing (LcClient    *self,
     body = json_builder_get_root (builder);
 
     msg    = build_request (self, "POST", path, body);
-    stream = soup_session_send (self->session, msg, NULL, error);
+    stream = lc_http_send (self->session, msg, NULL, error);
     if (stream == NULL) return FALSE;
     return check_response_ok (msg, stream, error);
 }
@@ -1021,7 +1028,7 @@ lc_client_broadcast (LcClient           *self,
     body = json_builder_get_root (builder);
 
     msg    = build_request (self, "POST", "/api/v1/broadcast", body);
-    stream = soup_session_send (self->session, msg, NULL, error);
+    stream = lc_http_send (self->session, msg, NULL, error);
     if (stream == NULL) return NULL;
     return parse_response_json (msg, stream, error);
 }
@@ -1131,7 +1138,7 @@ lc_client_inject (LcClient    *self,
     body = json_builder_get_root (builder);
 
     msg    = build_request (self, "POST", "/api/v1/inject", body);
-    stream = soup_session_send (self->session, msg, NULL, error);
+    stream = lc_http_send (self->session, msg, NULL, error);
     if (stream == NULL) return NULL;
     return parse_response_json (msg, stream, error);
 }
@@ -1235,7 +1242,7 @@ do_alias_write (LcClient    *self,
     body = json_builder_get_root (builder);
 
     msg    = build_request (self, method, path, body);
-    stream = soup_session_send (self->session, msg, NULL, error);
+    stream = lc_http_send (self->session, msg, NULL, error);
     if (stream == NULL) return FALSE;
     return check_response_ok (msg, stream, error);
 }
@@ -1271,7 +1278,7 @@ lc_client_create_alias (LcClient    *self,
     body = json_builder_get_root (builder);
 
     msg    = build_request (self, "POST", "/api/v1/aliases", body);
-    stream = soup_session_send (self->session, msg, NULL, error);
+    stream = lc_http_send (self->session, msg, NULL, error);
     if (stream == NULL) return FALSE;
     return check_response_ok (msg, stream, error);
 }
@@ -1310,7 +1317,7 @@ lc_client_delete_alias (LcClient    *self,
     enc    = g_uri_escape_string (name, NULL, FALSE);
     path   = g_strconcat ("/api/v1/aliases/", enc, NULL);
     msg    = build_request (self, "DELETE", path, NULL);
-    stream = soup_session_send (self->session, msg, NULL, error);
+    stream = lc_http_send (self->session, msg, NULL, error);
     if (stream == NULL) return FALSE;
     return check_response_ok (msg, stream, error);
 }
@@ -1341,7 +1348,7 @@ on_alias_bool_complete (GObject      *source,
     GError       *error   = NULL;
     gboolean      ok;
 
-    stream = soup_session_send_finish (session, result, &error);
+    stream = lc_http_send_finish (session, result, &error);
     if (stream == NULL) {
         g_task_return_error (task, error);
         g_object_unref (task);
@@ -1524,7 +1531,7 @@ lc_client_delete_session_history (LcClient    *self,
     enc    = g_uri_escape_string (key, NULL, FALSE);
     path   = g_strconcat ("/api/v1/sessions/", enc, "/history", NULL);
     msg    = build_request (self, "DELETE", path, NULL);
-    stream = soup_session_send (self->session, msg, NULL, error);
+    stream = lc_http_send (self->session, msg, NULL, error);
     if (stream == NULL) return FALSE;
     return check_response_ok (msg, stream, error);
 }
@@ -1582,7 +1589,7 @@ lc_client_run_cron_job (LcClient    *self,
     enc    = g_uri_escape_string (name, NULL, FALSE);
     path   = g_strconcat ("/api/v1/cron/", enc, "/run", NULL);
     msg    = build_request (self, "POST", path, NULL);
-    stream = soup_session_send (self->session, msg, NULL, error);
+    stream = lc_http_send (self->session, msg, NULL, error);
     if (stream == NULL) return FALSE;
     return check_response_ok (msg, stream, error);
 }
@@ -1634,7 +1641,7 @@ lc_client_list_subagent_jobs (LcClient  *self,
     g_return_val_if_fail (LC_IS_CLIENT (self), NULL);
 
     msg    = build_request (self, "GET", "/api/v1/subagent", NULL);
-    stream = soup_session_send (self->session, msg, NULL, error);
+    stream = lc_http_send (self->session, msg, NULL, error);
     if (stream == NULL) return NULL;
     return parse_response_json (msg, stream, error);
 }
@@ -1655,7 +1662,7 @@ lc_client_get_subagent_job (LcClient    *self,
     enc    = g_uri_escape_string (job_id, NULL, FALSE);
     path   = g_strconcat ("/api/v1/subagent/", enc, NULL);
     msg    = build_request (self, "GET", path, NULL);
-    stream = soup_session_send (self->session, msg, NULL, error);
+    stream = lc_http_send (self->session, msg, NULL, error);
     if (stream == NULL) return NULL;
     return parse_response_json (msg, stream, error);
 }
@@ -1709,7 +1716,7 @@ lc_client_dispatch_subagent (LcClient    *self,
     body = json_builder_get_root (builder);
 
     msg    = build_request (self, "POST", "/api/v1/subagent", body);
-    stream = soup_session_send (self->session, msg, NULL, error);
+    stream = lc_http_send (self->session, msg, NULL, error);
     if (stream == NULL) return NULL;
     return parse_response_json (msg, stream, error);
 }
@@ -1724,7 +1731,7 @@ lc_client_reap_subagent_jobs (LcClient  *self,
     g_return_val_if_fail (LC_IS_CLIENT (self), NULL);
 
     msg    = build_request (self, "POST", "/api/v1/subagent/reap", NULL);
-    stream = soup_session_send (self->session, msg, NULL, error);
+    stream = lc_http_send (self->session, msg, NULL, error);
     if (stream == NULL) return NULL;
     return parse_response_json (msg, stream, error);
 }
@@ -1790,7 +1797,7 @@ lc_client_get_costs (LcClient    *self,
                                "since",    since_str,
                                NULL);
     msg    = build_request (self, "GET", path, NULL);
-    stream = soup_session_send (self->session, msg, NULL, error);
+    stream = lc_http_send (self->session, msg, NULL, error);
     if (stream == NULL) return NULL;
     return parse_response_json (msg, stream, error);
 }
@@ -1805,7 +1812,7 @@ lc_client_list_skills (LcClient  *self,
     g_return_val_if_fail (LC_IS_CLIENT (self), NULL);
 
     msg    = build_request (self, "GET", "/api/v1/skills", NULL);
-    stream = soup_session_send (self->session, msg, NULL, error);
+    stream = lc_http_send (self->session, msg, NULL, error);
     if (stream == NULL) return NULL;
     return parse_response_json (msg, stream, error);
 }
@@ -1826,7 +1833,7 @@ lc_client_get_skill_runs (LcClient    *self,
     enc    = g_uri_escape_string (skill_name, NULL, FALSE);
     path   = g_strconcat ("/api/v1/skills/", enc, "/runs", NULL);
     msg    = build_request (self, "GET", path, NULL);
-    stream = soup_session_send (self->session, msg, NULL, error);
+    stream = lc_http_send (self->session, msg, NULL, error);
     if (stream == NULL) return NULL;
     return parse_response_json (msg, stream, error);
 }
@@ -1841,7 +1848,7 @@ lc_client_list_bridge_tools (LcClient  *self,
     g_return_val_if_fail (LC_IS_CLIENT (self), NULL);
 
     msg    = build_request (self, "GET", "/api/v1/bridge/tools", NULL);
-    stream = soup_session_send (self->session, msg, NULL, error);
+    stream = lc_http_send (self->session, msg, NULL, error);
     if (stream == NULL) return NULL;
     return parse_response_json (msg, stream, error);
 }
@@ -1875,7 +1882,7 @@ lc_client_call_bridge_tool (LcClient    *self,
     body = json_builder_get_root (builder);
 
     msg    = build_request (self, "POST", "/api/v1/bridge/tools/call", body);
-    stream = soup_session_send (self->session, msg, NULL, error);
+    stream = lc_http_send (self->session, msg, NULL, error);
     if (stream == NULL) return NULL;
     return parse_response_json (msg, stream, error);
 }
@@ -1894,7 +1901,7 @@ lc_client_reload (LcClient *self,
     g_return_val_if_fail (LC_IS_CLIENT (self), FALSE);
 
     msg    = build_request (self, "POST", "/api/v1/reload", NULL);
-    stream = soup_session_send (self->session, msg, NULL, error);
+    stream = lc_http_send (self->session, msg, NULL, error);
     if (stream == NULL) return FALSE;
     return check_response_ok (msg, stream, error);
 }
@@ -1969,7 +1976,7 @@ lc_client_stream_events (LcClient              *self,
     soup_message_headers_append (soup_message_get_request_headers (msg),
                                  "Accept", "text/event-stream");
 
-    stream = soup_session_send (self->session, msg, cancellable, error);
+    stream = lc_http_send (self->session, msg, cancellable, error);
     if (stream == NULL)
         return FALSE;
 
@@ -2042,7 +2049,7 @@ lc_client_whoami (LcClient *self, GError **error)
     g_return_val_if_fail (LC_IS_CLIENT (self), NULL);
 
     msg    = build_request (self, "GET", "/api/v1/whoami", NULL);
-    stream = soup_session_send (self->session, msg, NULL, error);
+    stream = lc_http_send (self->session, msg, NULL, error);
     if (stream == NULL) return NULL;
     return parse_response_json (msg, stream, error);
 }
@@ -2077,7 +2084,7 @@ lc_client_query_audit (LcClient    *self,
                                "limit",   limit_str,
                                NULL);
     msg    = build_request (self, "GET", path, NULL);
-    stream = soup_session_send (self->session, msg, NULL, error);
+    stream = lc_http_send (self->session, msg, NULL, error);
     if (stream == NULL) return NULL;
     return parse_response_json (msg, stream, error);
 }
@@ -2120,7 +2127,7 @@ lc_client_run_skill (LcClient    *self,
     path    = g_strdup_printf ("/api/v1/skills/%s/run", escaped);
 
     msg    = build_request (self, "POST", path, body);
-    stream = soup_session_send (self->session, msg, NULL, error);
+    stream = lc_http_send (self->session, msg, NULL, error);
     if (stream == NULL) return NULL;
     return parse_response_json (msg, stream, error);
 }
@@ -2155,7 +2162,7 @@ lc_client_list_inbox (LcClient    *self,
                                "limit",       limit_str,
                                NULL);
     msg    = build_request (self, "GET", path, NULL);
-    stream = soup_session_send (self->session, msg, NULL, error);
+    stream = lc_http_send (self->session, msg, NULL, error);
     if (stream == NULL) return NULL;
     return parse_response_json (msg, stream, error);
 }
@@ -2171,7 +2178,7 @@ lc_client_get_inbox_item (LcClient *self, gint64 id, GError **error)
 
     path   = g_strdup_printf ("/api/v1/inbox/%" G_GINT64_FORMAT, id);
     msg    = build_request (self, "GET", path, NULL);
-    stream = soup_session_send (self->session, msg, NULL, error);
+    stream = lc_http_send (self->session, msg, NULL, error);
     if (stream == NULL) return NULL;
     return parse_response_json (msg, stream, error);
 }
@@ -2227,7 +2234,7 @@ lc_client_create_inbox_item (LcClient    *self,
     body = json_builder_get_root (builder);
 
     msg    = build_request (self, "POST", "/api/v1/inbox", body);
-    stream = soup_session_send (self->session, msg, NULL, error);
+    stream = lc_http_send (self->session, msg, NULL, error);
     if (stream == NULL) return NULL;
     return parse_response_json (msg, stream, error);
 }
@@ -2265,7 +2272,7 @@ lc_client_update_inbox_item (LcClient    *self,
 
     path   = g_strdup_printf ("/api/v1/inbox/%" G_GINT64_FORMAT, id);
     msg    = build_request (self, "PATCH", path, body);
-    stream = soup_session_send (self->session, msg, NULL, error);
+    stream = lc_http_send (self->session, msg, NULL, error);
     if (stream == NULL) return FALSE;
     return check_response_ok (msg, stream, error);
 }
@@ -2509,7 +2516,7 @@ lc_client_dispatch_subagent_prompt (LcClient    *self,
     body = json_builder_get_root (builder);
 
     msg    = build_request (self, "POST", "/api/v1/subagent", body);
-    stream = soup_session_send (self->session, msg, NULL, error);
+    stream = lc_http_send (self->session, msg, NULL, error);
     if (stream == NULL) return NULL;
     return parse_response_json (msg, stream, error);
 }

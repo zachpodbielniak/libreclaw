@@ -9,6 +9,7 @@
 
 #include "libreclaw.h"
 #include "util/lc-source.h"
+#include "util/lc-http.h"
 #include "util/lc-text-transform.h"
 
 #include <libsoup/soup.h>
@@ -807,7 +808,7 @@ on_members_response(
     g_autoptr(GInputStream) stream = NULL;
     GOutputStream *mem_stream;
 
-    stream = soup_session_send_finish(SOUP_SESSION(source), res, &error);
+    stream = lc_http_send_finish(SOUP_SESSION(source), res, &error);
 
     if (error != NULL) {
         if (!g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
@@ -858,7 +859,7 @@ fetch_room_members(
         "%s/_matrix/client/v3/rooms/%s/members?membership=join",
         self->homeserver, encoded_room);
 
-    msg = soup_message_new("GET", url);
+    msg = lc_http_message_new("GET", url, LC_HTTP_CARRIES_CREDENTIALS);
     if (msg == NULL) {
         g_debug("matrix-channel: failed to create members request for: %s",
                 url);
@@ -928,13 +929,13 @@ fetch_reply_context(
         "%s/_matrix/client/v3/rooms/%s/event/%s",
         self->homeserver, encoded_room, encoded_event);
 
-    msg = soup_message_new("GET", url);
+    msg = lc_http_message_new("GET", url, LC_HTTP_CARRIES_CREDENTIALS);
     if (msg == NULL)
         return NULL;
 
     add_auth_headers(self, msg);
 
-    stream = soup_session_send(self->soup, msg, NULL, &error);
+    stream = lc_http_send(self->soup, msg, NULL, &error);
     if (stream == NULL) {
         g_debug("matrix-channel: reply context fetch failed: %s",
                 error ? error->message : "unknown");
@@ -1215,7 +1216,8 @@ download_attachment_sync(
     guint8   buf[8192];
     gssize   n;
 
-    dmsg = soup_message_new("GET", download_url);
+    dmsg = lc_http_message_new("GET", download_url,
+                               LC_HTTP_CARRIES_CREDENTIALS);
     if (dmsg == NULL) {
         g_set_error(err, G_IO_ERROR, G_IO_ERROR_FAILED,
                     "failed to build download request for %s", download_url);
@@ -1227,6 +1229,39 @@ download_attachment_sync(
     stream = soup_session_send(self->soup, dmsg, NULL, err);
     if (stream == NULL)
         return FALSE;
+
+    /*
+     * Authenticated media may be redirected (spec v1.11: a homeserver
+     * can answer /download with a 307 to a CDN or object store holding a
+     * signed URL).  The request above refused to follow it, because it
+     * carries the access token.  The target is fetched with a fresh
+     * request that carries no credential at all -- what a browser does
+     * across origins -- so the token never leaves the homeserver.
+     */
+    {
+        g_autofree gchar *target = lc_http_redirect_target(dmsg);
+
+        if (target != NULL) {
+            g_clear_object(&stream);
+            g_clear_object(&dmsg);
+
+            dmsg = lc_http_message_new("GET", target,
+                                       LC_HTTP_NO_CREDENTIALS);
+            if (dmsg == NULL) {
+                g_set_error(err, G_IO_ERROR, G_IO_ERROR_FAILED,
+                            "media download redirected to an address "
+                            "libsoup cannot request");
+                return FALSE;
+            }
+            soup_message_headers_replace(
+                soup_message_get_request_headers(dmsg),
+                "User-Agent", "LibreClaw/1.0");
+
+            stream = soup_session_send(self->soup, dmsg, NULL, err);
+            if (stream == NULL)
+                return FALSE;
+        }
+    }
 
     /*
      * Reject up-front when the server advertises a body larger than
@@ -2039,7 +2074,7 @@ on_presence_response(
 
     (void)user_data;
 
-    stream = soup_session_send_finish(SOUP_SESSION(source), res, &error);
+    stream = lc_http_send_finish(SOUP_SESSION(source), res, &error);
 
     if (error != NULL) {
         if (!g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
@@ -2080,7 +2115,7 @@ send_presence_online(LcMatrixChannel *self)
     url = g_strdup_printf("%s/_matrix/client/v3/presence/%s/status",
                           self->homeserver, encoded_user);
 
-    msg = soup_message_new("PUT", url);
+    msg = lc_http_message_new("PUT", url, LC_HTTP_CARRIES_CREDENTIALS);
     if (msg == NULL) {
         g_debug("matrix-channel: failed to build presence URL: %s", url);
         return;
@@ -2301,7 +2336,7 @@ on_sync_response(
      */
     clear_sync_watchdog(self);
 
-    stream = soup_session_send_finish(SOUP_SESSION(source), res, &error);
+    stream = lc_http_send_finish(SOUP_SESSION(source), res, &error);
 
     if (error != NULL) {
         if (g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED)) {
@@ -2385,7 +2420,7 @@ start_sync(LcMatrixChannel *self)
             self->homeserver, SYNC_TIMEOUT_MS);
     }
 
-    msg = soup_message_new("GET", url);
+    msg = lc_http_message_new("GET", url, LC_HTTP_CARRIES_CREDENTIALS);
     if (msg == NULL) {
         g_warning("matrix-channel: failed to create sync request for URL: %s", url);
         schedule_reconnect(self);
@@ -2557,7 +2592,7 @@ on_send_response(
     GError *error = NULL;
     g_autoptr(GInputStream) stream = NULL;
 
-    stream = soup_session_send_finish(SOUP_SESSION(source), res, &error);
+    stream = lc_http_send_finish(SOUP_SESSION(source), res, &error);
 
     if (error != NULL) {
         /*
@@ -2755,7 +2790,7 @@ matrix_upload_attachment_sync(
         "%s/_matrix/media/v3/upload?filename=%s",
         self->homeserver, encoded_filename);
 
-    msg = soup_message_new("POST", url);
+    msg = lc_http_message_new("POST", url, LC_HTTP_CARRIES_CREDENTIALS);
     if (msg == NULL) {
         g_set_error(error, LC_ERROR, LC_ERROR_CHANNEL_SEND,
                     "Failed to create upload request for URL: %s", url);
@@ -2767,7 +2802,7 @@ matrix_upload_attachment_sync(
     req_body = g_bytes_new(bytes_buf, bytes_len);
     soup_message_set_request_body_from_bytes(msg, mime_type, req_body);
 
-    resp_body = soup_session_send_and_read(session, msg, cancellable, error);
+    resp_body = lc_http_send_and_read(session, msg, cancellable, error);
     if (resp_body == NULL)
         return NULL;
 
@@ -2878,7 +2913,7 @@ matrix_send_media_event_sync(
     json_generator_set_root(gen, root_node);
     json_str = json_generator_to_data(gen, NULL);
 
-    msg = soup_message_new("PUT", url);
+    msg = lc_http_message_new("PUT", url, LC_HTTP_CARRIES_CREDENTIALS);
     if (msg == NULL) {
         g_set_error(error, LC_ERROR, LC_ERROR_CHANNEL_SEND,
                     "Failed to create media event request for URL: %s", url);
@@ -2890,7 +2925,7 @@ matrix_send_media_event_sync(
     req_body = g_bytes_new(json_str, strlen(json_str));
     soup_message_set_request_body_from_bytes(msg, "application/json", req_body);
 
-    resp_body = soup_session_send_and_read(session, msg, cancellable, error);
+    resp_body = lc_http_send_and_read(session, msg, cancellable, error);
     if (resp_body == NULL)
         return FALSE;
 
@@ -3257,7 +3292,7 @@ matrix_send_text_async(
     json_str = json_generator_to_data(gen, NULL);
 
     /* Build the HTTP request */
-    soup_msg = soup_message_new("PUT", url);
+    soup_msg = lc_http_message_new("PUT", url, LC_HTTP_CARRIES_CREDENTIALS);
     if (soup_msg == NULL) {
         g_task_return_new_error(task, LC_ERROR, LC_ERROR_CHANNEL_SEND,
                                 "Failed to create HTTP request for URL: %s", url);
@@ -3410,7 +3445,7 @@ on_typing_response(
 
     (void)user_data;
 
-    stream = soup_session_send_finish(SOUP_SESSION(source), res, &error);
+    stream = lc_http_send_finish(SOUP_SESSION(source), res, &error);
     if (error != NULL) {
         g_debug("matrix-channel: typing request failed: %s", error->message);
         g_error_free(error);
@@ -3479,7 +3514,7 @@ lc_matrix_channel_set_typing_impl(
     json_str = json_generator_to_data(gen, NULL);
 
     /* Build the HTTP request */
-    soup_msg = soup_message_new("PUT", url);
+    soup_msg = lc_http_message_new("PUT", url, LC_HTTP_CARRIES_CREDENTIALS);
     if (soup_msg == NULL) {
         g_debug("matrix-channel: failed to create typing request for URL: %s",
                 url);

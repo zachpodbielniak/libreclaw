@@ -383,6 +383,36 @@ lc_channel_send_step(
 }
 
 /*
+ * lc_channel_send_steered:
+ *
+ * Fire-and-forget like lc_channel_send_step(): the answer to a steer
+ * is telemetry about a message already handled, and a channel whose far
+ * end never asks to steer leaves the vfunc %NULL.
+ */
+void
+lc_channel_send_steered(
+    LcChannel   *self,
+    const gchar *room_id,
+    const gchar *message_id,
+    const gchar *outcome,
+    const gchar *reason,
+    gboolean     asked
+){
+    LcChannelInterface *iface;
+
+    g_return_if_fail(LC_IS_CHANNEL(self));
+    g_return_if_fail(message_id != NULL);
+    g_return_if_fail(outcome != NULL);
+
+    iface = LC_CHANNEL_GET_IFACE(self);
+
+    if (iface->send_steered == NULL)
+        return;
+
+    iface->send_steered(self, room_id, message_id, outcome, reason, asked);
+}
+
+/*
  * lc_channel_get_capabilities:
  * @self: an object implementing #LcChannel
  *

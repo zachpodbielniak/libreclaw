@@ -22,6 +22,7 @@ struct _LcProviderConfig {
     gchar *api_key_env;    /* env var name for API key (nullable) */
     gchar *base_url;       /* base URL override (nullable)        */
     gchar *config_dir;     /* account directory (nullable)        */
+    gchar *command;        /* how an "acp" agent starts (nullable) */
 };
 
 G_DEFINE_BOXED_TYPE(LcProviderConfig, lc_provider_config,
@@ -72,6 +73,7 @@ lc_provider_config_copy(const LcProviderConfig *pc)
         );
 
         lc_provider_config_set_config_dir(copy, pc->config_dir);
+        lc_provider_config_set_command(copy, pc->command);
         return copy;
     }
 }
@@ -115,6 +117,41 @@ lc_provider_config_get_config_dir(const LcProviderConfig *pc)
     return pc->config_dir;
 }
 
+/**
+ * lc_provider_config_set_command:
+ * @pc: an #LcProviderConfig
+ * @command: (nullable): the command line an "acp" provider is started
+ *   from, split shell-style by ai-glib with no shell
+ *
+ * Since: 0.30.0
+ */
+void
+lc_provider_config_set_command(LcProviderConfig *pc,
+                               const gchar      *command)
+{
+    g_return_if_fail(pc != NULL);
+
+    g_free(pc->command);
+    pc->command = (command != NULL && *command != '\0')
+        ? g_strdup(command) : NULL;
+}
+
+/**
+ * lc_provider_config_get_command:
+ * @pc: an #LcProviderConfig
+ *
+ * Returns: (nullable): the command line, or %NULL
+ *
+ * Since: 0.30.0
+ */
+const gchar *
+lc_provider_config_get_command(const LcProviderConfig *pc)
+{
+    g_return_val_if_fail(pc != NULL, NULL);
+
+    return pc->command;
+}
+
 /*
  * lc_provider_config_free:
  */
@@ -125,6 +162,7 @@ lc_provider_config_free(LcProviderConfig *pc)
         return;
 
     g_free(pc->config_dir);
+    g_free(pc->command);
 
     g_free(pc->name);
     g_free(pc->provider_type);

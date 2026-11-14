@@ -12,6 +12,7 @@
  */
 
 #include "libreclaw.h"
+#include "util/lc-http.h"
 #include <libsoup/soup.h>
 #include <json-glib/json-glib.h>
 
@@ -152,7 +153,7 @@ on_http_tts_send_complete(GObject *source, GAsyncResult *result,
     gsize           len;
     GBytes        *audio;
 
-    stream = soup_session_send_finish(session, result, &error);
+    stream = lc_http_send_finish(session, result, &error);
     if (stream == NULL) {
         g_task_return_new_error(task, LC_ERROR, LC_ERROR_TTS_FAILED,
                                 "HTTP TTS request failed: %s",
@@ -220,6 +221,7 @@ http_tts_synthesize_async(LcTtsProvider       *provider,
     g_autofree gchar *body = NULL;
     gsize             body_len;
     GBytes           *body_bytes;
+    const gchar      *api_key = NULL;
 
     /* voice/room reach the server through the JSON body below, so that a
      * self-hosted synthesiser can pick a per-room voice.  Providers that do
@@ -270,27 +272,43 @@ http_tts_synthesize_async(LcTtsProvider       *provider,
     g_object_unref(gen);
     g_object_unref(builder);
 
+    /*
+     * Optional Bearer token auth.  Resolved before the message exists,
+     * because whether it carries one decides whether it may be
+     * redirected -- and that has to be settled at construction.
+     */
+    if (self->api_key_env != NULL) {
+        api_key = g_getenv(self->api_key_env);
+        if (api_key == NULL || api_key[0] == '\0') {
+            g_warning("HTTP TTS: api_key_env '%s' is set but empty",
+                      self->api_key_env);
+            api_key = NULL;
+        }
+    }
+
     /* Build HTTP request */
-    msg = soup_message_new(self->method, self->url);
+    msg = lc_http_message_new(self->method, self->url,
+                              api_key != NULL
+                                  ? LC_HTTP_CARRIES_CREDENTIALS
+                                  : LC_HTTP_NO_CREDENTIALS);
+    if (msg == NULL) {
+        g_task_return_new_error(task, LC_ERROR, LC_ERROR_TTS_FAILED,
+                                "HTTP TTS: cannot build a %s request for "
+                                "the configured URL", self->method);
+        g_object_unref(task);
+        return;
+    }
 
     soup_message_headers_replace(
         soup_message_get_request_headers(msg),
         "Content-Type", "application/json");
 
-    /* Optional Bearer token auth */
-    if (self->api_key_env != NULL) {
-        const gchar *api_key = g_getenv(self->api_key_env);
+    if (api_key != NULL) {
+        g_autofree gchar *auth = g_strdup_printf("Bearer %s", api_key);
 
-        if (api_key != NULL && api_key[0] != '\0') {
-            g_autofree gchar *auth = g_strdup_printf("Bearer %s", api_key);
-
-            soup_message_headers_replace(
-                soup_message_get_request_headers(msg),
-                "Authorization", auth);
-        } else {
-            g_warning("HTTP TTS: api_key_env '%s' is set but empty",
-                      self->api_key_env);
-        }
+        soup_message_headers_replace(
+            soup_message_get_request_headers(msg),
+            "Authorization", auth);
     }
 
     body_bytes = g_bytes_new(body, body_len);

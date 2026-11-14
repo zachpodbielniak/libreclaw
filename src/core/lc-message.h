@@ -189,6 +189,59 @@ void          lc_inbound_message_set_overrides_allowed(LcInboundMessage *msg,
 gboolean      lc_inbound_message_get_overrides_allowed(const LcInboundMessage *msg);
 
 /**
+ * lc_inbound_message_set_message_id:
+ * @msg: an #LcInboundMessage
+ * @message_id: (nullable): the sender's own id for this message
+ *
+ * The id the channel's far end gave the message, so anything libreclaw
+ * reports about it later -- that it was steered into a running turn,
+ * for one -- names the message the sender knows.  Unset for channels
+ * that have no such id.
+ *
+ * Since: 0.30.0
+ */
+void          lc_inbound_message_set_message_id(LcInboundMessage *msg,
+                                                const gchar      *message_id);
+
+/**
+ * lc_inbound_message_get_message_id:
+ * @msg: an #LcInboundMessage
+ *
+ * Returns: (transfer none) (nullable): the id set with
+ *   lc_inbound_message_set_message_id(), or %NULL
+ *
+ * Since: 0.30.0
+ */
+const gchar * lc_inbound_message_get_message_id(const LcInboundMessage *msg);
+
+/**
+ * lc_inbound_message_set_steer:
+ * @msg: an #LcInboundMessage
+ * @steer: whether the sender asked for the message to steer
+ *
+ * Asks for the message to be handed to the turn its session is already
+ * running, at the next point the engine accepts input, instead of
+ * waiting in the queue to become a turn of its own.  Only a request:
+ * the session steers when a turn is running on a client that can take
+ * it, and queues the message as before otherwise.  See
+ * lc_session_process_message_async().
+ *
+ * Since: 0.30.0
+ */
+void          lc_inbound_message_set_steer(LcInboundMessage *msg,
+                                           gboolean          steer);
+
+/**
+ * lc_inbound_message_get_steer:
+ * @msg: an #LcInboundMessage
+ *
+ * Returns: whether the message asked to steer a running turn
+ *
+ * Since: 0.30.0
+ */
+gboolean      lc_inbound_message_get_steer(const LcInboundMessage *msg);
+
+/**
  * lc_outbound_message_new:
  * @channel_id: the target channel identifier
  * @target_room: (nullable): the target room identifier

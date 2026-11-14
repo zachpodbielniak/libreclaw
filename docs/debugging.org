@@ -320,6 +320,23 @@ Downstream the agent is allowed to try again --- one wasted turn tells
 you whether the wall is still there, and the notice that comes back
 carries a time.
 
+** A Request Refused at a Redirect (Since 0.30.0)
+libreclaw never sends a credential across an HTTP redirect.  Every request that carries one --- Matrix (access token), the bridge client's WebSocket upgrade (bearer), the OpenAI-compatible STT and HTTP TTS providers (bearer, when configured), ElevenLabs (=xi-api-key=), =liblc-client= and =libreclaw-bridge-mcp= (API key) --- refuses to follow a 3xx, and the refusal is an error rather than a body read as the answer:
+
+#+begin_example
+https://matrix.example.org answered 301, a redirect to https://chat.example.org; libreclaw never sends a credential across a redirect, so the request was not repeated -- if https://chat.example.org is where it should go, configure that address instead
+#+end_example
+
+Only origins (scheme, host, port) are named, never the redirect's path or query, which can carry a token of its own.  A redirect within the same server names the path instead, because that is the path to configure:
+
+#+begin_example
+http://127.0.0.1:5005 answered 308, a redirect to /v1/tts/ on the same server; ... configure that path instead
+#+end_example
+
+The fix is always the configured URL: =channels.matrix.homeserver=, the bridge =url:=, a provider's base URL.  Common causes are =http://= where the server forces =https://=, a missing or extra trailing slash, and a homeserver moved to a new name.
+
+Two exceptions follow redirects as before, because they carry nothing: OTLP export and the local =whisper.cpp= server.  A Matrix *media download* (authenticated media, =/_matrix/client/v1/media/download=) may legitimately redirect to a CDN or object store; the authenticated request still refuses it, and the target is then fetched with a fresh request that carries no =Authorization= --- what a browser does across origins.
+
 ** Following Logs with journald
 If running under systemd, stream logs in real time:
 

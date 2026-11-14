@@ -14,6 +14,7 @@
  */
 
 #include "lc-otel.h"
+#include "util/lc-http.h"
 
 #ifdef LC_OTEL_ENABLED
 
@@ -309,7 +310,7 @@ on_export_finish(GObject      *source,
     g_autoptr(GBytes) body = NULL;
     SoupMessage *msg = SOUP_MESSAGE(user_data);
 
-    body = soup_session_send_and_read_finish(SOUP_SESSION(source), result, &error);
+    body = lc_http_send_and_read_finish(SOUP_SESSION(source), result, &error);
 
     if (error != NULL) {
         g_debug("OTel export failed: %s", error->message);
@@ -329,7 +330,9 @@ export_span(const LcOtelSpan *span)
     g_autofree gchar *json = span_to_otlp_json(span);
     g_autofree gchar *url  = g_strdup_printf("%s/v1/traces", g_tracer.endpoint);
 
-    SoupMessage *msg = soup_message_new("POST", url);
+    /* No auth header is ever set on an OTLP export. */
+    SoupMessage *msg = lc_http_message_new("POST", url,
+                                           LC_HTTP_NO_CREDENTIALS);
     GBytes      *body = g_bytes_new(json, strlen(json));
 
     soup_message_set_request_body_from_bytes(msg, "application/json", body);

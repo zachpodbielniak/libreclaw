@@ -459,16 +459,23 @@ test_session_swap_to_claude_tmux(void)
 static void
 test_session_swap_unknown_cli_type_defaults_to_claude_code(void)
 {
-    /* An unknown cli_type must fall back to claude-code rather
-     * than crash or fail. */
+    /*
+     * An unknown cli_type changes nothing (since 0.30.0): it used to
+     * become claude-code, which ran an unknown provider on a backend
+     * nobody chose.  No crash, no swap, and a warning saying so.
+     */
     g_autoptr(LcSession) session = NULL;
 
     session = lc_session_new(
         "swap:unknown:test", "sonnet", NULL, "/tmp");
     g_assert_nonnull(session);
 
+    g_test_expect_message("LibreClaw", G_LOG_LEVEL_WARNING,
+                          "*'definitely-not-a-cli' is not a backend*");
     lc_session_swap_cli_client(session, "opus", "definitely-not-a-cli");
-    g_assert_cmpstr(lc_session_get_model(session), ==, "opus");
+    g_test_assert_expected_messages();
+    g_assert_cmpstr(lc_session_get_model(session), ==, "sonnet");
+    g_assert_true(AI_IS_CLAUDE_CODE_CLIENT(lc_session_get_ai_client(session)));
 
     /* NULL cli_type → claude-code (same default). */
     lc_session_swap_cli_client(session, "haiku", NULL);
@@ -1336,6 +1343,60 @@ test_session_process_timeout(gconstpointer data)
     g_assert_cmpint(g_rmdir(dir), ==, 0);
 }
 
+/*
+ * A turn records its provider and its model separately.
+ *
+ * token_usage.provider used to receive the model a second time, because
+ * the session only kept the model.  The provider is the backend of the
+ * client that answered -- here a fake `claude`, so "claude-code" -- and
+ * must not be the model ("sonnet").
+ */
+static void
+test_session_records_provider(void)
+{
+    g_autofree gchar *dir = g_dir_make_tmp("lc-provider-XXXXXX", NULL);
+    g_autofree gchar *script = g_build_filename(dir, "claude", NULL);
+    g_autofree gchar *old_path = g_strdup(g_getenv("CLAUDE_CODE_PATH"));
+    g_autoptr(LcSession) session = NULL;
+    LcInboundMessage *msg;
+    WatchdogTurnResult result = { FALSE, NULL, NULL };
+
+    g_assert_nonnull(dir);
+    g_assert_true(g_file_set_contents(script,
+        "#!/bin/sh\ncat >/dev/null\n"
+        "printf '%s\\n' '{\"type\":\"result\",\"subtype\":\"success\","
+        "\"is_error\":false,\"result\":\"ok\",\"session_id\":\"prov\","
+        "\"usage\":{\"input_tokens\":5,\"output_tokens\":2}}'\n",
+        -1, NULL));
+    g_assert_cmpint(g_chmod(script, 0700), ==, 0);
+    g_setenv("CLAUDE_CODE_PATH", script, TRUE);
+
+    session = lc_session_new("test:provider", "sonnet", "sys", dir);
+    g_assert_null(lc_session_get_last_ai_provider(session));
+
+    msg = lc_inbound_message_new("test", "user", NULL, "room", NULL,
+                                 "hello", 0);
+    lc_session_process_message_async(session, msg, NULL,
+                                     on_watchdog_turn_finish, &result);
+    lc_inbound_message_free(msg);
+    pump_until_done(&result.done, 10 * G_USEC_PER_SEC);
+
+    g_assert_true(result.done);
+    g_assert_no_error(result.error);
+    g_assert_cmpstr(lc_session_get_last_ai_provider(session), ==,
+                    "claude-code");
+    g_assert_cmpstr(lc_session_get_last_ai_model(session), ==, "sonnet");
+    g_clear_pointer(&result.out, lc_outbound_message_free);
+
+    g_clear_object(&session);
+    if (old_path != NULL)
+        g_setenv("CLAUDE_CODE_PATH", old_path, TRUE);
+    else
+        g_unsetenv("CLAUDE_CODE_PATH");
+    g_assert_cmpint(g_unlink(script), ==, 0);
+    g_assert_cmpint(g_rmdir(dir), ==, 0);
+}
+
 /**
  * test_session_watchdog_cancels_stuck_turn:
  *
@@ -1612,6 +1673,79 @@ run_two_turns(const gchar *first_model, const gchar *meanwhile,
 }
 
 /*
+ * The client is the worker's while a turn runs.  ai-glib's setters free
+ * the string they replace, and the worker reads those strings building
+ * the argv: a model set from the main thread mid-turn was a
+ * heap-use-after-free (ASan, intermittently, in keeps-a-later-change).
+ * So mid-turn changes land on the session at once and on the client at
+ * the turn boundary -- asserted here deterministically, by watching the
+ * client not change until the turn is over.
+ */
+static void
+test_session_client_untouched_mid_turn(void)
+{
+    g_autoptr(LcSession) session = NULL;
+    g_autofree gchar *script_path = NULL;
+    LcInboundMessage *msg;
+    WatchdogTurnResult turn = { FALSE, NULL, NULL };
+    AiCliClient *client;
+    GLogLevelFlags old_fatal;
+
+    script_path = g_build_filename(g_get_tmp_dir(),
+                                   "lc-test-fake-claude-busy.sh", NULL);
+    g_assert_true(g_file_set_contents(script_path,
+                                      "#!/bin/sh\nsleep 100\n", -1, NULL));
+    g_assert_cmpint(g_chmod(script_path, 0755), ==, 0);
+    g_setenv("CLAUDE_CODE_PATH", script_path, TRUE);
+
+    session = lc_session_new("test:busy-client", "sonnet", "sys", "/tmp");
+    lc_session_set_watchdog_timeout(session, 1);
+    old_fatal = g_log_set_always_fatal(G_LOG_FATAL_MASK);
+
+    msg = lc_inbound_message_new("local", "user", NULL, "room", NULL,
+                                 "work", 0);
+    lc_session_process_message_async(session, msg, NULL,
+                                     on_watchdog_turn_finish, &turn);
+    lc_inbound_message_free(msg);
+
+    /* The turn is running: the worker holds this client. */
+    client = lc_session_get_ai_client(session);
+    g_assert_true(AI_IS_CLAUDE_CODE_CLIENT(client));
+
+    lc_session_set_model(session, "opus");
+    lc_session_set_effort_level(session, "high");
+    lc_session_set_ai_session_id(session, "resumed-id");
+
+    /* The session says so at once; the running client is untouched. */
+    g_assert_cmpstr(lc_session_get_model(session), ==, "opus");
+    g_assert_cmpstr(ai_cli_client_get_model(client), ==, "sonnet");
+    g_assert_true(lc_session_get_ai_client(session) == client);
+
+    /* A swap waits too, and takes the latest model asked for. */
+    lc_session_swap_cli_client(session, "gpt-x", "opencode");
+    lc_session_set_model(session, "gpt-y");
+    g_assert_true(lc_session_get_ai_client(session) == client);
+    g_assert_cmpstr(ai_cli_client_get_model(client), ==, "sonnet");
+
+    pump_until_done(&turn.done, 30 * G_USEC_PER_SEC);
+    g_assert_true(turn.done);
+    g_clear_error(&turn.error);
+    g_clear_pointer(&turn.out, lc_outbound_message_free);
+    g_log_set_always_fatal(old_fatal);
+
+    /* At the boundary everything landed, in the order it was asked. */
+    client = lc_session_get_ai_client(session);
+    g_assert_true(AI_IS_OPENCODE_CLIENT(client));
+    g_assert_cmpstr(lc_session_get_model(session), ==, "gpt-y");
+    g_assert_cmpstr(ai_cli_client_get_model(client), ==, "gpt-y");
+    g_assert_cmpstr(ai_cli_client_get_effort_level(client), ==, "high");
+    g_assert_cmpstr(ai_cli_client_get_session_id(client), ==, "resumed-id");
+
+    g_unsetenv("CLAUDE_CODE_PATH");
+    g_unlink(script_path);
+}
+
+/*
  * A message's model is that turn's alone.  Applied when the turn is
  * taken off the queue -- set on arrival, the second message here would
  * have run on it -- and put back when the turn ends.
@@ -1804,10 +1938,108 @@ test_no_suffix_leaves_body_alone(void)
     g_unlink(capture_path);
 }
 
+/*
+ * An ACP agent is the program the config names: the command reaches
+ * every acp client the session builds, before or after the swap.
+ */
+static void
+test_acp_command_reaches_the_client(void)
+{
+    g_autoptr(LcSession) session = NULL;
+    AiCliClient *client;
+
+    session = lc_session_new("acp:room:user", "default", "sys", "/tmp");
+    lc_session_set_cli_command(session, "acp", "my-agent --acp");
+    lc_session_swap_cli_client(session, "default", "acp");
+
+    client = lc_session_get_ai_client(session);
+    g_assert_true(AI_IS_ACP_CLIENT(client));
+    g_assert_cmpstr(ai_acp_client_get_command(AI_ACP_CLIENT(client)), ==,
+                    "my-agent --acp");
+
+    /* Changed while the client exists: applied to it too. */
+    lc_session_set_cli_command(session, "acp", "other --acp");
+    g_assert_cmpstr(ai_acp_client_get_command(
+                        AI_ACP_CLIENT(lc_session_get_ai_client(session))),
+                    ==, "other --acp");
+
+    /* An unknown backend leaves the client as it is. */
+    g_test_expect_message("LibreClaw", G_LOG_LEVEL_WARNING,
+                          "*'openai' is not a backend*");
+    lc_session_swap_cli_client(session, "gpt-4o", "openai");
+    g_test_assert_expected_messages();
+    g_assert_true(AI_IS_ACP_CLIENT(lc_session_get_ai_client(session)));
+}
+
+typedef struct {
+    gboolean done;
+    GError  *error;
+} ConfigErrorResult;
+
+static void
+on_config_error_finish(GObject *source, GAsyncResult *result, gpointer data)
+{
+    ConfigErrorResult *r = data;
+    g_autoptr(LcOutboundMessage) out = NULL;
+
+    out = lc_session_process_message_finish(LC_SESSION(source), result,
+                                            &r->error);
+    r->done = TRUE;
+}
+
+/*
+ * A provider whose type libreclaw does not know refuses every turn with
+ * the reason, rather than running on claude-code.  No CLI is spawned:
+ * CLAUDE_CODE_PATH points nowhere that exists.
+ */
+static void
+test_config_error_refuses_the_turn(void)
+{
+    g_autoptr(LcSession) session = NULL;
+    g_autoptr(LcInboundMessage) msg = NULL;
+    ConfigErrorResult r = { FALSE, NULL };
+    g_autofree gchar *old = g_strdup(g_getenv("CLAUDE_CODE_PATH"));
+    GLogLevelFlags old_fatal;
+    gint64 start;
+
+    g_setenv("CLAUDE_CODE_PATH", "/nonexistent/claude", TRUE);
+    session = lc_session_new("cfg:room:user", "sonnet", "sys", "/tmp");
+    lc_session_set_config_error(session,
+        "provider 'x' has provider_type 'openai'");
+
+    msg = lc_inbound_message_new("local", "user", "User", "room", NULL,
+                                 "hello", 0);
+    /* The turn's failure is logged as a warning; not fatal here. */
+    old_fatal = g_log_set_always_fatal(G_LOG_FATAL_MASK);
+    lc_session_process_message_async(session, msg, NULL,
+                                     on_config_error_finish, &r);
+
+    start = g_get_monotonic_time();
+    while (!r.done && g_get_monotonic_time() - start < 10 * G_USEC_PER_SEC) {
+        g_main_context_iteration(NULL, FALSE);
+        g_usleep(1000);
+    }
+
+    g_log_set_always_fatal(old_fatal);
+    g_assert_true(r.done);
+    g_assert_error(r.error, LC_ERROR, LC_ERROR_CONFIG_INVALID);
+    g_assert_nonnull(strstr(r.error->message, "openai"));
+    g_clear_error(&r.error);
+
+    if (old != NULL)
+        g_setenv("CLAUDE_CODE_PATH", old, TRUE);
+    else
+        g_unsetenv("CLAUDE_CODE_PATH");
+}
+
 int
 main(int argc, char *argv[])
 {
     g_test_init(&argc, &argv, NULL);
+
+    g_test_add_func("/session/acp-command", test_acp_command_reaches_the_client);
+    g_test_add_func("/session/config-error-refuses-the-turn",
+                    test_config_error_refuses_the_turn);
 
     g_test_add_func("/session/new", test_session_new);
     g_test_add_func("/session/last-activity", test_session_last_activity);
@@ -1946,6 +2178,7 @@ main(int argc, char *argv[])
 
     g_test_add_func("/session/watchdog/defaults",
                     test_session_watchdog_defaults);
+    g_test_add_func("/lc/session/last-ai-provider", test_session_records_provider);
     g_test_add_data_func("/lc/session/process-timeout/sync", GINT_TO_POINTER(FALSE),
                          test_session_process_timeout);
     g_test_add_data_func("/lc/session/process-timeout/stream", GINT_TO_POINTER(TRUE),
@@ -1958,6 +2191,8 @@ main(int argc, char *argv[])
                     test_session_turn_model_is_one_turn);
     g_test_add_func("/session/turn-model/keeps-a-later-change",
                     test_session_turn_model_keeps_a_later_change);
+    g_test_add_func("/session/client-untouched-mid-turn",
+                    test_session_client_untouched_mid_turn);
 
     return g_test_run();
 }

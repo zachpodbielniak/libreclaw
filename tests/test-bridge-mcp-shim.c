@@ -393,6 +393,12 @@ test_shim_round_trip (void)
         "{\"jsonrpc\":\"2.0\",\"id\":\"init\",\"method\":\"initialize\","
         "\"params\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{},"
         "\"clientInfo\":{\"name\":\"shim-test\",\"version\":\"1.0\"}}}");
+    /* Then acknowledge it.  mcp-glib v1.0.1 holds every request but
+     * initialize/ping until the client has sent this, as the MCP spec
+     * requires -- and as every real client (Claude Code among them)
+     * does.  Without it tools/list is refused. */
+    send_line (stdin_stream,
+        "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}");
     /* And: tools/list. */
     send_line (stdin_stream,
         "{\"jsonrpc\":\"2.0\",\"id\":\"tl\",\"method\":\"tools/list\"}");

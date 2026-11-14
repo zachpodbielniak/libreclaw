@@ -751,11 +751,216 @@ test_no_local_user_id_falls_back_to_bridge_id (void)
 
 /* ── main ─────────────────────────────────────────────────────────── */
 
+/* ── MCP handshake: once per endpoint per connection ──────────────── */
+
+/*
+ * mcp-glib v1.0.1 refuses every request but initialize/ping until the
+ * peer has initialized, so the bridge channel initializes each endpoint
+ * on first use and caches that for the connection.  Pinned here:
+ *
+ *   - two calls issued back to back, before any handshake, both succeed
+ *     and cause exactly one `initialize` (the second queues behind the
+ *     first rather than racing it);
+ *   - a later call on the same connection causes none;
+ *   - after a reconnect of the SAME LcBridgeClient -- whose McpServer
+ *     the previous connection left initialized -- calls work again,
+ *     which needs the client to reset its servers and the new channel
+ *     to initialize once more.
+ */
+
+static void
+on_client_initialized (McpServer *server, gpointer user_data)
+{
+    guint *count = user_data;
+    (void) server;
+    (*count)++;
+}
+
+static JsonNode *
+build_echo_call (const gchar *id, const gchar *text)
+{
+    g_autoptr(JsonBuilder) b = json_builder_new ();
+
+    json_builder_begin_object (b);
+    json_builder_set_member_name (b, "jsonrpc");
+    json_builder_add_string_value (b, "2.0");
+    json_builder_set_member_name (b, "id");
+    json_builder_add_string_value (b, id);
+    json_builder_set_member_name (b, "method");
+    json_builder_add_string_value (b, "tools/call");
+    json_builder_set_member_name (b, "params");
+    json_builder_begin_object (b);
+    json_builder_set_member_name (b, "name");
+    json_builder_add_string_value (b, "echo");
+    json_builder_set_member_name (b, "arguments");
+    json_builder_begin_object (b);
+    json_builder_set_member_name (b, "text");
+    json_builder_add_string_value (b, text);
+    json_builder_end_object (b);
+    json_builder_end_object (b);
+    json_builder_end_object (b);
+    return json_builder_get_root (b);
+}
+
+/* The echoed text of a finished call, asserting it is a result. */
+static const gchar *
+echo_text_of (CallCtx *cc)
+{
+    JsonObject *resp;
+    JsonObject *result_obj;
+    JsonArray  *content;
+
+    g_assert_no_error (cc->error);
+    g_assert_nonnull (cc->result);
+    resp = json_node_get_object (cc->result);
+    g_assert_true (json_object_has_member (resp, "result"));
+    result_obj = json_object_get_object_member (resp, "result");
+    content = json_object_get_array_member (result_obj, "content");
+    g_assert_cmpuint (json_array_get_length (content), >=, 1);
+    return json_object_get_string_member (
+        json_array_get_object_element (content, 0), "text");
+}
+
+static gboolean
+both_calls_done (gpointer data)
+{
+    CallCtx *cc = data;
+    return cc[0].done && cc[1].done;
+}
+
+static gboolean
+client_disconnected (gpointer data)
+{
+    return !lc_bridge_client_is_connected (LC_BRIDGE_CLIENT (data));
+}
+
+static void
+test_handshake_once_per_connection (void)
+{
+    g_autoptr(GMainContext) mctx = g_main_context_new ();
+    g_autoptr(LcChannelManager) mgr = NULL;
+    g_autoptr(LcBridgeToolRegistry) reg = NULL;
+    g_autoptr(LcBridgeServer) srv = NULL;
+    g_autoptr(LcBridgeClient) cli = NULL;
+    g_autoptr(McpServer) mcp_srv = NULL;
+    g_autoptr(McpTool) echo = NULL;
+    g_autoptr(GError) error = NULL;
+    g_autoptr(GPtrArray) keys = NULL;
+    g_autofree gchar *url = NULL;
+    ServerCtx *sctx;
+    ClientCtx *cctx;
+    guint port = 47747;
+    guint inits = 0;
+
+    g_main_context_push_thread_default (mctx);
+
+    mgr = lc_channel_manager_new ();
+    reg = lc_bridge_tool_registry_new ();
+    srv = lc_bridge_server_new (mgr, reg);
+    keys = g_ptr_array_new_with_free_func ((GDestroyNotify) lc_api_key_free);
+    {
+        const gchar * const scopes[] = { "bridge", NULL };
+        g_ptr_array_add (keys, lc_api_key_new ("hs", "hssecret",
+                                                (GStrv) scopes, NULL, NULL));
+    }
+    lc_bridge_server_set_api_keys (srv, keys);
+    g_assert_true (lc_bridge_server_start (srv, "127.0.0.1", port, &error));
+    g_assert_no_error (error);
+
+    sctx = server_ctx_new (mctx);
+    g_signal_connect (mgr, "channel-registered",
+                       G_CALLBACK (on_channel_registered), sctx);
+
+    mcp_srv = mcp_server_new ("hs-edge", "1.0.0");
+    echo    = mcp_tool_new ("echo", "echo the text arg");
+    mcp_server_add_tool (mcp_srv, echo, echo_tool_handler, NULL, NULL);
+    g_signal_connect (mcp_srv, "client-initialized",
+                       G_CALLBACK (on_client_initialized), &inits);
+
+    cli = lc_bridge_client_new (mctx);
+    url = g_strdup_printf ("ws://127.0.0.1:%u/api/v1/bridge", port);
+    lc_bridge_client_set_url          (cli, url);
+    lc_bridge_client_set_bearer_token (cli, "hssecret");
+    lc_bridge_client_add_mcp_endpoint (cli, "echoer", NULL, mcp_srv);
+
+    cctx = client_ctx_new (mctx);
+    lc_bridge_client_connect_async (cli, NULL, on_client_connect_done, cctx);
+    g_assert_true (pump_until (mctx, client_connected, cctx, 5000));
+    g_assert_true (pump_until (mctx, server_has_endpoints, sctx, 5000));
+
+    /* Two calls before any handshake: one initialize, both answered. */
+    {
+        CallCtx cc[2] = { { NULL, NULL, FALSE }, { NULL, NULL, FALSE } };
+        g_autoptr(JsonNode) r1 = build_echo_call ("a", "first");
+        g_autoptr(JsonNode) r2 = build_echo_call ("b", "second");
+
+        lc_bridge_call_mcp_async (LC_BRIDGE (sctx->the_channel), "echoer",
+                                   r1, NULL, on_call_mcp_done, &cc[0]);
+        lc_bridge_call_mcp_async (LC_BRIDGE (sctx->the_channel), "echoer",
+                                   r2, NULL, on_call_mcp_done, &cc[1]);
+        g_assert_true (pump_until (mctx, both_calls_done, cc, 5000));
+        g_assert_cmpstr (echo_text_of (&cc[0]), ==, "first");
+        g_assert_cmpstr (echo_text_of (&cc[1]), ==, "second");
+        json_node_unref (cc[0].result);
+        json_node_unref (cc[1].result);
+    }
+    g_assert_cmpuint (inits, ==, 1);
+
+    /* Same connection: the handshake is cached. */
+    {
+        CallCtx cc = { NULL, NULL, FALSE };
+        g_autoptr(JsonNode) r = build_echo_call ("c", "third");
+
+        lc_bridge_call_mcp_async (LC_BRIDGE (sctx->the_channel), "echoer",
+                                   r, NULL, on_call_mcp_done, &cc);
+        g_assert_true (pump_until (mctx, call_done_pred, &cc, 5000));
+        g_assert_cmpstr (echo_text_of (&cc), ==, "third");
+        json_node_unref (cc.result);
+    }
+    g_assert_cmpuint (inits, ==, 1);
+
+    /* Reconnect the same client: a new channel, a fresh handshake. */
+    lc_bridge_client_disconnect_async (cli, NULL, NULL, NULL);
+    g_assert_true (pump_until (mctx, client_disconnected, cli, 5000));
+
+    sctx->bridge_seen = FALSE;
+    sctx->the_channel = NULL;
+    cctx->connected   = FALSE;
+    lc_bridge_client_connect_async (cli, NULL, on_client_connect_done, cctx);
+    g_assert_true (pump_until (mctx, client_connected, cctx, 5000));
+    g_assert_no_error (cctx->error);
+    g_assert_true (pump_until (mctx, server_has_endpoints, sctx, 5000));
+
+    {
+        CallCtx cc = { NULL, NULL, FALSE };
+        g_autoptr(JsonNode) r = build_echo_call ("d", "after-reconnect");
+
+        lc_bridge_call_mcp_async (LC_BRIDGE (sctx->the_channel), "echoer",
+                                   r, NULL, on_call_mcp_done, &cc);
+        g_assert_true (pump_until (mctx, call_done_pred, &cc, 5000));
+        g_assert_cmpstr (echo_text_of (&cc), ==, "after-reconnect");
+        json_node_unref (cc.result);
+    }
+    g_assert_cmpuint (inits, ==, 2);
+
+    lc_bridge_client_disconnect_async (cli, NULL, NULL, NULL);
+    pump_until (mctx, client_disconnected, cli, 1000);
+    lc_bridge_server_stop (srv);
+    while (g_main_context_pending (mctx))
+        g_main_context_iteration (mctx, FALSE);
+
+    server_ctx_free (sctx);
+    client_ctx_free (cctx);
+    g_main_context_pop_thread_default (mctx);
+}
+
 int
 main (int argc, char **argv)
 {
     g_test_init (&argc, &argv, NULL);
     g_test_add_func ("/lc/bridge/e2e/full-round-trip",     test_full_round_trip);
+    g_test_add_func ("/lc/bridge/e2e/handshake/once-per-connection",
+                     test_handshake_once_per_connection);
     g_test_add_func ("/lc/bridge/e2e/auth-failure-drops",
                      test_auth_failure_drops_connection);
     g_test_add_func ("/lc/bridge/e2e/tool-registry/lists-live",

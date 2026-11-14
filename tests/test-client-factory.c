@@ -90,8 +90,7 @@ test_factory_builds_each_backend(void)
     ag  = lc_client_factory_new("antigravity", "m", NULL, NULL, FALSE);
     cu  = lc_client_factory_new("cursor",      "m", NULL, NULL, FALSE);
     cx  = lc_client_factory_new("codex-cli",   "m", NULL, NULL, FALSE);
-    /* NULL and anything unrecognised mean claude-code, so a typo'd
-     * provider type does not produce a NULL client. */
+    /* NULL means claude-code: no provider type configured at all. */
     def = lc_client_factory_new(NULL, "m", NULL, NULL, FALSE);
 
     g_assert_true(AI_IS_CLAUDE_CODE_CLIENT(cc));
@@ -149,7 +148,7 @@ test_factory_recognises_what_it_builds(void)
 {
     static const gchar *types[] = {
         "claude-code", "claude-tmux", "opencode", "grok-build",
-        "antigravity", "cursor", "codex-cli", NULL
+        "antigravity", "cursor", "codex-cli", "acp", NULL
     };
     gsize i;
     gsize j;
@@ -177,21 +176,80 @@ test_factory_recognises_what_it_builds(void)
     }
 
     /*
-     * NULL and an unrecognised name build claude-code, so that is what
-     * they match -- the fall-through stated once on both sides.
+     * NULL builds claude-code, so that is what it matches; an unknown
+     * name builds nothing (since 0.30.0) and matches nothing.
      */
     {
         g_autoptr(AiCliClient) def =
             lc_client_factory_new(NULL, "m", NULL, NULL, FALSE);
+        AiCliClient *none;
 
         g_assert_true(lc_client_factory_matches_type(def, NULL));
-        g_assert_true(lc_client_factory_matches_type(def, "nonsense"));
+        g_assert_false(lc_client_factory_matches_type(def, "nonsense"));
         g_assert_false(lc_client_factory_matches_type(def, "cursor"));
+
+        g_test_expect_message("LibreClaw", G_LOG_LEVEL_WARNING,
+                               "*'nonsense' is not a backend*");
+        none = lc_client_factory_new("nonsense", "m", NULL, NULL, FALSE);
+        g_test_assert_expected_messages();
+        g_assert_null(none);
+        g_assert_false(lc_client_factory_is_backend("nonsense"));
+        g_assert_true(lc_client_factory_is_backend(NULL));
+        g_assert_true(lc_client_factory_is_backend("acp"));
+    }
+
+    /*
+     * The ACP agent skips permission requests like every other backend,
+     * and does not search its tools itself or steer (ai-glib's data).
+     */
+    {
+        g_autoptr(AiCliClient) acp =
+            lc_client_factory_new("acp", "m", NULL, NULL, FALSE);
+
+        g_assert_true(AI_IS_ACP_CLIENT(acp));
+        g_assert_true(ai_acp_client_get_skip_permissions(
+                          AI_ACP_CLIENT(acp)));
+        g_assert_false(ai_cli_client_searches_tools(acp));
+        g_assert_false(ai_steerable_can_steer(AI_STEERABLE(acp)));
+        g_assert_cmpstr(lc_client_factory_type_name(acp), ==, "acp");
     }
 
     /* And a NULL client is nothing at all rather than a crash. */
     g_assert_false(lc_client_factory_matches_type(NULL, "cursor"));
     g_assert_false(lc_client_factory_matches_type(NULL, NULL));
+}
+
+/*
+ * The name a client was built from is the provider a turn is billed to
+ * (token_usage.provider, Since 0.30.0).  Before that the column held
+ * the model a second time, so `/api/v1/costs?group_by=provider` grouped
+ * by model.  Every backend must name itself, round-trip through the
+ * factory, and claude-tmux must not be reported as claude-code.
+ */
+static void
+test_factory_type_name_round_trips(void)
+{
+    static const gchar *types[] = {
+        "claude-code", "claude-tmux", "opencode", "grok-build",
+        "antigravity", "cursor", "codex-cli", "acp", NULL
+    };
+    gsize i;
+
+    for (i = 0; types[i] != NULL; i++) {
+        g_autoptr(AiCliClient) client =
+            lc_client_factory_new(types[i], "m", NULL, NULL, FALSE);
+
+        g_assert_cmpstr(lc_client_factory_type_name(client), ==, types[i]);
+    }
+
+    /* NULL builds claude-code, and says so. */
+    {
+        g_autoptr(AiCliClient) def =
+            lc_client_factory_new(NULL, "m", NULL, NULL, FALSE);
+
+        g_assert_cmpstr(lc_client_factory_type_name(def), ==, "claude-code");
+    }
+    g_assert_null(lc_client_factory_type_name(NULL));
 }
 
 /*
@@ -390,6 +448,56 @@ test_apply_config_on_non_tmux_client(Fixture       *f,
     g_assert_cmpint(ai_cli_client_get_process_timeout_ms(client), ==, 0);
 }
 
+/*
+ * ai.codex.transport: exec unless app-server is asked for, and taking
+ * the key out (or misspelling it) puts a client back on exec -- only
+ * app-server can steer, and it is unverified against a real codex.
+ * ai.steer defaults on.
+ */
+static void
+test_apply_config_codex_transport(Fixture       *f,
+                                  gconstpointer  user_data)
+{
+    g_autoptr(LcConfig) config = NULL;
+    g_autoptr(AiCliClient) client = NULL;
+
+    (void)user_data;
+
+    client = lc_client_factory_new("codex-cli", "m", NULL, NULL, FALSE);
+
+    config = load_yaml(f, BASE_AGENT
+        "ai:\n"
+        "  codex:\n"
+        "    transport: app-server\n");
+    g_assert_cmpstr(lc_config_get_ai_codex_transport(config), ==,
+                    "app-server");
+    g_assert_true(lc_config_get_ai_steer(config));
+    lc_client_factory_apply_config(client, config);
+    g_assert_cmpstr(ai_codex_cli_client_get_transport(
+                        AI_CODEX_CLI_CLIENT(client)), ==, "app-server");
+    g_assert_true(ai_steerable_can_steer(AI_STEERABLE(client)));
+
+    g_clear_object(&config);
+    config = load_yaml(f, BASE_AGENT "ai:\n  steer: false\n");
+    g_assert_false(lc_config_get_ai_steer(config));
+    lc_client_factory_apply_config(client, config);
+    g_assert_cmpstr(ai_codex_cli_client_get_transport(
+                        AI_CODEX_CLI_CLIENT(client)), ==, "exec");
+    g_assert_false(ai_steerable_can_steer(AI_STEERABLE(client)));
+
+    g_clear_object(&config);
+    config = load_yaml(f, BASE_AGENT
+        "ai:\n"
+        "  codex:\n"
+        "    transport: appserver\n");
+    g_test_expect_message("LibreClaw", G_LOG_LEVEL_WARNING,
+                          "*ai.codex.transport 'appserver'*");
+    lc_client_factory_apply_config(client, config);
+    g_test_assert_expected_messages();
+    g_assert_cmpstr(ai_codex_cli_client_get_transport(
+                        AI_CODEX_CLI_CLIENT(client)), ==, "exec");
+}
+
 /* NULL for either argument is a no-op, so no caller needs a guard. */
 static void
 test_apply_config_null_safe(Fixture       *f,
@@ -417,6 +525,8 @@ main(int argc, char *argv[])
                     test_factory_builds_each_backend);
     g_test_add_func("/lc/client-factory/recognises-what-it-builds",
                     test_factory_recognises_what_it_builds);
+    g_test_add_func("/lc/client-factory/type-name-round-trips",
+                    test_factory_type_name_round_trips);
     g_test_add_func("/lc/client-factory/grok-build-workspace",
                     test_factory_grok_build_gets_workspace);
     g_test_add_func("/lc/client-factory/session-persistence",
@@ -434,6 +544,9 @@ main(int argc, char *argv[])
                fixture_teardown);
     g_test_add("/lc/client-factory/apply/non-tmux-client", Fixture, NULL,
                fixture_setup, test_apply_config_on_non_tmux_client,
+               fixture_teardown);
+    g_test_add("/lc/client-factory/apply/codex-transport", Fixture, NULL,
+               fixture_setup, test_apply_config_codex_transport,
                fixture_teardown);
     g_test_add("/lc/client-factory/apply/null-safe", Fixture, NULL,
                fixture_setup, test_apply_config_null_safe,

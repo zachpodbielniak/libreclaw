@@ -6,6 +6,7 @@
  */
 
 #include "libreclaw.h"
+#include "util/lc-http.h"
 
 #include <libsoup/soup.h>
 #include <mcp-mux-transport.h>
@@ -72,6 +73,8 @@ enum {
 static guint signals[N_SIGNALS];
 
 G_DEFINE_TYPE (LcBridgeClient, lc_bridge_client, G_TYPE_OBJECT)
+
+static void reset_endpoint_sessions (LcBridgeClient *self);
 
 /* ── helpers ──────────────────────────────────────────────────────── */
 
@@ -399,6 +402,18 @@ on_connect_ready (GObject *source, GAsyncResult *result, gpointer user_data)
                                                    result, &error);
     if (conn == NULL)
     {
+        /* The handshake carries the bridge bearer, so it refused to
+         * follow a redirect.  libsoup reports that as a generic failed
+         * handshake; say what actually happened, and where it pointed,
+         * so the fix (the configured URL) is obvious. */
+        SoupMessage *msg = g_task_get_task_data (task);
+        g_autoptr(GError) refusal = NULL;
+
+        if (msg != NULL && !lc_http_check_redirect (msg, &refusal))
+        {
+            g_task_return_error (task, g_steal_pointer (&refusal));
+            return;
+        }
         g_task_return_error (task, g_steal_pointer (&error));
         return;
     }
@@ -412,10 +427,50 @@ on_connect_ready (GObject *source, GAsyncResult *result, gpointer user_data)
     self->on_closed_id  = g_signal_connect (conn, "closed",
                                              G_CALLBACK (on_ws_closed),  self);
 
+    reset_endpoint_sessions (self);
     send_hello (self);
 
     g_signal_emit (self, signals[SIG_CONNECTED], 0);
     g_task_return_boolean (task, TRUE);
+}
+
+/*
+ * Make every endpoint's McpServer accept a fresh `initialize`.
+ *
+ * Handshake state in mcp-glib is per McpServer, and an McpServer is
+ * reused across bridge connections -- it belongs to the caller of
+ * lc_bridge_client_add_mcp_endpoint(), not to one socket.  When a
+ * connection drops, the mux transport goes DISCONNECTED and the server
+ * with it; when the next one comes up nothing moves it back to
+ * CONNECTING, which is the only state that takes `initialize`.  The
+ * server side is a new LcBridgeChannel that will initialize each
+ * endpoint again, so without this every call after a reconnect fails
+ * with "invalid in the current initialization state".
+ *
+ * Called before control.hello goes out, so the restart (whose last step
+ * is an idle on this context) has run long before the remote can have
+ * answered the hello and sent `initialize`.  A server that is already
+ * CONNECTING -- the first connection -- is left alone.
+ */
+static void
+reset_endpoint_sessions (LcBridgeClient *self)
+{
+    GHashTableIter it;
+    gpointer key, value;
+
+    g_hash_table_iter_init (&it, self->endpoints);
+    while (g_hash_table_iter_next (&it, &key, &value))
+    {
+        EndpointRec *rec = value;
+
+        if (mcp_session_get_state (MCP_SESSION (rec->server))
+            == MCP_SESSION_STATE_CONNECTING)
+            continue;
+
+        mcp_server_stop (rec->server);
+        mcp_mux_transport_set_connected (rec->transport, TRUE);
+        mcp_server_start_async (rec->server, NULL, NULL, NULL);
+    }
 }
 
 /* ── public API ────────────────────────────────────────────────────── */
@@ -536,7 +591,10 @@ lc_bridge_client_connect_async (LcBridgeClient      *self,
     if (self->session == NULL)
         self->session = soup_session_new ();
 
-    msg = soup_message_new ("GET", self->url);
+    msg = lc_http_message_new ("GET", self->url,
+                               self->bearer_token != NULL
+                                   ? LC_HTTP_CARRIES_CREDENTIALS
+                                   : LC_HTTP_NO_CREDENTIALS);
     if (msg == NULL)
     {
         g_task_return_new_error (task, LC_BRIDGE_ERROR,
@@ -553,6 +611,9 @@ lc_bridge_client_connect_async (LcBridgeClient      *self,
                                        "Authorization", auth);
     }
 
+    /* Kept on the task so on_connect_ready() can tell a refused
+     * redirect from any other failed handshake. */
+    g_task_set_task_data (task, g_object_ref (msg), g_object_unref);
     soup_session_websocket_connect_async (self->session, msg, NULL, NULL,
                                            G_PRIORITY_DEFAULT, cancellable,
                                            on_connect_ready, task);

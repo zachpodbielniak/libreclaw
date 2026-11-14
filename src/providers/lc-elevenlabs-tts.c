@@ -8,6 +8,7 @@
  */
 
 #include "libreclaw.h"
+#include "util/lc-http.h"
 #include <libsoup/soup.h>
 #include <json-glib/json-glib.h>
 
@@ -115,7 +116,7 @@ on_tts_send_complete(GObject *source, GAsyncResult *result, gpointer user_data)
     gsize           len;
     GBytes        *audio;
 
-    stream = soup_session_send_finish(session, result, &error);
+    stream = lc_http_send_finish(session, result, &error);
     if (stream == NULL) {
         g_task_return_new_error(task, LC_ERROR, LC_ERROR_TTS_FAILED,
                                 "ElevenLabs HTTP request failed: %s",
@@ -220,7 +221,8 @@ elevenlabs_synthesize_async(LcTtsProvider       *provider,
     g_object_unref(builder);
 
     /* Build HTTP request */
-    msg = soup_message_new("POST", url);
+    /* Carries xi-api-key: never redirected. */
+    msg = lc_http_message_new("POST", url, LC_HTTP_CARRIES_CREDENTIALS);
     auth = g_strdup_printf("xi-api-key: %s", api_key);
 
     soup_message_headers_replace(

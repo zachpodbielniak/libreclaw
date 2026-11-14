@@ -731,6 +731,10 @@ test_round_trip (void)
         "{\"jsonrpc\":\"2.0\",\"id\":\"init\",\"method\":\"initialize\","
         "\"params\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{},"
         "\"clientInfo\":{\"name\":\"mcp-test\",\"version\":\"1.0\"}}}");
+    /* mcp-glib v1.0.1 holds every request but initialize/ping until
+     * the client acknowledges with this, as the MCP spec requires. */
+    send_line (stdin_stream,
+        "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}");
     send_line (stdin_stream,
         "{\"jsonrpc\":\"2.0\",\"id\":\"tl\",\"method\":\"tools/list\"}");
 
@@ -873,6 +877,8 @@ test_scopes_still_enforced_server_side (void)
         "\"clientInfo\":{\"name\":\"mcp-test\",\"version\":\"1.0\"}}}");
     obj = read_response (f, stdout_stream, in, "init", parser);
     g_assert_nonnull (obj);
+    send_line (stdin_stream,
+        "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}");
 
     /* Exposed by --allow-all, refused by the key's scopes. */
     send_line (stdin_stream,

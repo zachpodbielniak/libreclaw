@@ -66,6 +66,7 @@ queued_message_free(QueuedMessage *qm)
 }
 
 static void session_watch_client(LcSession *self, AiCliClient *client);
+static void session_flush_deferred(LcSession *self);
 
 struct _LcSession
 {
@@ -166,6 +167,7 @@ struct _LcSession
     GError              *setup_error;        /* guarded by step_lock */
 
     gchar               *last_ai_model;      /* model used for last call (owned) */
+    gchar               *last_ai_provider;   /* backend of last call (owned) */
     gint                 last_input_tokens;  /* input tokens from last call */
     gint                 last_output_tokens; /* output tokens from last call */
     gint64               last_cost_micros;   /* provider's own figure, or -1 */
@@ -193,6 +195,83 @@ struct _LcSession
     gchar               *login_override;     /* its directory; NULL = CLI default */
     gchar               *login_override_type; /* the CLI type it is for */
     GError              *turn_error;         /* the turn's error; step_lock */
+
+    /*
+     * Steering (Since 0.30.0): words for a running turn handed to it
+     * instead of queued behind it.
+     *
+     * steer_enabled says this session may steer at all -- its channel
+     * can ask, and the app allowed it -- and makes every client it
+     * builds a steerable one (AiClaudeCodeClient:steerable, which keeps
+     * stdin open on a streamed turn) and every turn a streamed one,
+     * since only a streamed turn has anything to steer.
+     *
+     * steer_client and steer_turn are the running turn as the worker
+     * started it: the client the stream runs on (a failover swap can
+     * replace self->ai_client mid-turn, and the words must go to the
+     * one actually running) and ai_steerable_dup_turn_id(), so a steer
+     * lands in that turn or nowhere.  Both under step_lock: the worker
+     * sets and clears them, the main thread reads them.
+     *
+     * steers_in_flight counts steers asked and not yet answered, so a
+     * turn's end does not race a steer's answer into reading the
+     * session as idle.
+     */
+    gboolean             steer_enabled;
+    AiCliClient         *steer_client;       /* step_lock */
+    gchar               *steer_turn;         /* step_lock */
+    LcSteerJournal      *steer_journal;      /* nullable, owned ref */
+    guint                steers_in_flight;
+
+    /*
+     * The room of the turn that is running.  Under the agent routing
+     * mode one session serves every room, so "a turn is running" is not
+     * "a turn is running for this message's room" -- and words steered
+     * into another room's turn are answered in the wrong conversation.
+     */
+    gchar               *turn_room;
+
+    /*
+     * The configuration's verdict on this session's provider (Since
+     * 0.30.0): an unknown provider type is refused rather than run on
+     * claude-code, and every turn says so until the config is fixed.
+     * Separate from setup_error, which each client setup clears.
+     * Guarded by step_lock.
+     */
+    GError              *config_error;
+
+    /* cli_type -> the command that starts it (an "acp" agent), owned. */
+    GHashTable          *cli_commands;
+
+    /*
+     * The client is the worker's while a turn runs (Since 0.30.0).
+     *
+     * ai-glib's AiCliClient has no locking: its setters free the string
+     * they replace, and the worker reads those strings while it builds
+     * the argv and parses the output.  A model set on the client from the
+     * main thread mid-turn -- a message arriving re-applies the agent's
+     * baseline -- freed the string ai_claude_launch_model_is_ollama() was
+     * reading (heap-use-after-free under ASan in
+     * /session/turn-model/keeps-a-later-change).  So nothing on the main
+     * thread touches the client between the worker starting and
+     * on_internal_process_finish(): the session's own fields change at
+     * once, and the client catches up at the turn boundary
+     * (session_flush_deferred()).
+     *
+     * turn_running is set just before g_task_run_in_thread() and cleared
+     * first thing in on_internal_process_finish() -- narrower than
+     * `processing`, which drain_next_message() raises before the
+     * failover route and the per-turn model are applied to the client.
+     */
+    gboolean             turn_running;
+    gboolean             client_stale;     /* re-apply model/setup at the boundary */
+    gboolean             swap_pending;     /* a swap asked for mid-turn */
+    gchar               *swap_model;
+    gchar               *swap_type;
+    gboolean             session_id_pending;
+    gchar               *pending_session_id;
+    gchar               *session_id_snapshot; /* the client's, at turn start */
+    LcConfig            *client_config;    /* lc_client_factory_apply_config() */
 };
 
 /* Property identifiers */
@@ -208,6 +287,7 @@ static GParamSpec *properties[N_PROPERTIES] = { NULL };
 enum {
     SIGNAL_TURN_STARTED,
     SIGNAL_TURN_STEP,
+    SIGNAL_MESSAGE_STEERED,
     N_SIGNALS
 };
 
@@ -473,6 +553,48 @@ session_login_key(const gchar *cli_type, const gchar *config_dir)
                            config_dir != NULL ? config_dir : "");
 }
 
+/*
+ * Whether this session's client keeps a streamed turn open for steers.
+ *
+ * Asked of the client's class rather than decided from cli_type: a
+ * property named "steerable" is how ai-glib says a client steers only
+ * when asked to (AiClaudeCodeClient), and a client without one either
+ * always can (claude-tmux, codex on app-server) or never can.  Applied
+ * to every client the session builds -- a failover swap and a per-room
+ * override build new ones -- so steering does not quietly stop after
+ * the first swap.
+ */
+static void
+session_apply_steerable(LcSession *self)
+{
+    if (self->ai_client == NULL)
+        return;
+
+    if (g_object_class_find_property(G_OBJECT_GET_CLASS(self->ai_client),
+                                     "steerable") != NULL)
+        g_object_set(self->ai_client, "steerable", self->steer_enabled,
+                     NULL);
+}
+
+/*
+ * The command an ACP agent is started from, when one is configured for
+ * "acp".  Without one ai-glib falls back to $AI_ACP_COMMAND, and a run
+ * with neither fails saying so.
+ */
+static void
+session_apply_cli_command(LcSession *self)
+{
+    const gchar *command;
+
+    if (self->ai_client == NULL || !AI_IS_ACP_CLIENT(self->ai_client) ||
+        self->cli_commands == NULL)
+        return;
+
+    command = g_hash_table_lookup(self->cli_commands, "acp");
+    if (command != NULL)
+        ai_acp_client_set_command(AI_ACP_CLIENT(self->ai_client), command);
+}
+
 static void
 session_apply_client_setup(LcSession *self)
 {
@@ -494,6 +616,11 @@ session_apply_client_setup(LcSession *self)
 
     session_apply_claude_settings(self);
     session_apply_mcp_config(self);
+    session_apply_steerable(self);
+    session_apply_cli_command(self);
+
+    if (self->client_config != NULL)
+        lc_client_factory_apply_config(self->ai_client, self->client_config);
 }
 
 void
@@ -504,7 +631,10 @@ lc_session_set_mcp_config_path(LcSession *self, const gchar *path)
     g_free(self->mcp_config_path);
     self->mcp_config_path = g_strdup(path);
 
-    session_apply_mcp_config(self);
+    if (self->turn_running)
+        self->client_stale = TRUE;
+    else
+        session_apply_mcp_config(self);
 }
 
 void
@@ -529,7 +659,10 @@ lc_session_set_config_dir(LcSession   *self,
         g_hash_table_replace(self->config_dirs, g_strdup(cli_type),
                              g_strdup(config_dir));
 
-    session_apply_client_setup(self);
+    if (self->turn_running)
+        self->client_stale = TRUE;
+    else
+        session_apply_client_setup(self);
 }
 
 GError *
@@ -558,7 +691,9 @@ lc_session_set_claude_settings(LcSession   *self,
     g_free(self->claude_settings);
     self->claude_settings = g_strdup(settings);
 
-    if (self->ai_client != NULL)
+    if (self->turn_running)
+        self->client_stale = TRUE;
+    else if (self->ai_client != NULL)
         session_apply_claude_settings(self);
 }
 
@@ -592,6 +727,132 @@ lc_session_get_mcp_config_path(LcSession *self)
     g_return_val_if_fail(LC_IS_SESSION(self), NULL);
 
     return self->mcp_config_path;
+}
+
+void
+lc_session_set_client_config(LcSession *self,
+                             LcConfig  *config)
+{
+    g_return_if_fail(LC_IS_SESSION(self));
+    g_return_if_fail(config == NULL || LC_IS_CONFIG(config));
+
+    g_set_object(&self->client_config, config);
+
+    if (self->client_config == NULL || self->ai_client == NULL)
+        return;
+
+    if (self->turn_running)
+        self->client_stale = TRUE;
+    else
+        lc_client_factory_apply_config(self->ai_client, self->client_config);
+}
+
+void
+lc_session_set_config_error(LcSession   *self,
+                            const gchar *message)
+{
+    g_return_if_fail(LC_IS_SESSION(self));
+
+    g_mutex_lock(&self->step_lock);
+    g_clear_error(&self->config_error);
+    if (message != NULL)
+        self->config_error = g_error_new_literal(LC_ERROR,
+                                                 LC_ERROR_CONFIG_INVALID,
+                                                 message);
+    g_mutex_unlock(&self->step_lock);
+}
+
+void
+lc_session_set_cli_command(LcSession   *self,
+                           const gchar *cli_type,
+                           const gchar *command)
+{
+    g_return_if_fail(LC_IS_SESSION(self));
+    g_return_if_fail(cli_type != NULL);
+
+    if (self->cli_commands == NULL)
+        self->cli_commands = g_hash_table_new_full(g_str_hash, g_str_equal,
+                                                   g_free, g_free);
+
+    /* Unchanged is nothing to apply: lc-app sets it on every message. */
+    if (g_strcmp0(g_hash_table_lookup(self->cli_commands, cli_type),
+                  (command != NULL && *command != '\0') ? command : NULL) == 0)
+        return;
+
+    if (command != NULL && *command != '\0')
+        g_hash_table_replace(self->cli_commands, g_strdup(cli_type),
+                             g_strdup(command));
+    else
+        g_hash_table_remove(self->cli_commands, cli_type);
+
+    if (self->turn_running)
+        self->client_stale = TRUE;
+    else
+        session_apply_cli_command(self);
+}
+
+void
+lc_session_set_steer_enabled(LcSession *self, gboolean enabled)
+{
+    g_return_if_fail(LC_IS_SESSION(self));
+
+    /*
+     * Asked on every message the app dispatches, so an unchanged value
+     * touches nothing: the client may be mid-turn on a worker thread,
+     * and its steerable property decides how that turn's stdin is run.
+     */
+    if (self->steer_enabled == enabled)
+        return;
+
+    g_mutex_lock(&self->step_lock);
+    self->steer_enabled = enabled;
+    g_mutex_unlock(&self->step_lock);
+
+    /*
+     * The client the session already has, too -- at the turn boundary
+     * when one is running.  Every later one gets it from
+     * session_apply_client_setup().
+     */
+    if (self->turn_running)
+        self->client_stale = TRUE;
+    else
+        session_apply_steerable(self);
+}
+
+gboolean
+lc_session_get_steer_enabled(LcSession *self)
+{
+    g_return_val_if_fail(LC_IS_SESSION(self), FALSE);
+
+    return self->steer_enabled;
+}
+
+void
+lc_session_set_steer_journal(LcSession      *self,
+                             LcSteerJournal *journal)
+{
+    g_return_if_fail(LC_IS_SESSION(self));
+    g_return_if_fail(journal == NULL || LC_IS_STEER_JOURNAL(journal));
+
+    g_set_object(&self->steer_journal, journal);
+}
+
+gboolean
+lc_session_can_steer_now(LcSession *self)
+{
+    gboolean can;
+
+    g_return_val_if_fail(LC_IS_SESSION(self), FALSE);
+
+    if (!self->steer_enabled || !self->processing)
+        return FALSE;
+
+    g_mutex_lock(&self->step_lock);
+    can = self->steer_client != NULL &&
+          ai_steerable_can_steer(AI_STEERABLE(self->steer_client));
+    g_mutex_unlock(&self->step_lock);
+
+    return can;
 }
 
 /* ========================================================================= */
@@ -673,6 +934,7 @@ lc_session_finalize(GObject *object)
     lc_routing_config_free(self->routing_config);
     lc_route_decision_free(self->last_route);
     g_free(self->last_ai_model);
+    g_free(self->last_ai_provider);
     g_free(self->mcp_config_path);
     g_clear_pointer(&self->config_dirs, g_hash_table_unref);
     g_free(self->claude_settings);
@@ -687,6 +949,17 @@ lc_session_finalize(GObject *object)
     g_free(self->login_override);
     g_free(self->login_override_type);
     g_clear_error(&self->turn_error);
+    g_clear_object(&self->steer_client);
+    g_free(self->steer_turn);
+    g_clear_object(&self->steer_journal);
+    g_free(self->turn_room);
+    g_clear_error(&self->config_error);
+    g_clear_pointer(&self->cli_commands, g_hash_table_unref);
+    g_free(self->swap_model);
+    g_free(self->swap_type);
+    g_free(self->pending_session_id);
+    g_free(self->session_id_snapshot);
+    g_clear_object(&self->client_config);
 
     if (self->watchdog_source != NULL) {
         g_source_destroy(self->watchdog_source);
@@ -803,6 +1076,42 @@ lc_session_class_init(LcSessionClass *klass)
         G_TYPE_NONE,
         1,
         LC_TYPE_TURN_STEP | G_SIGNAL_TYPE_STATIC_SCOPE);
+
+    /**
+     * LcSession::message-steered:
+     * @self: the session
+     * @message: (type LcInboundMessage): the message that asked to steer
+     * @outcome: "delivered", "indeterminate" or "refused"
+     * @reason: (nullable): why it was refused, when it was
+     * @asked: whether the running turn's engine was asked: %FALSE for a
+     *   refusal decided before asking, which queues the message in
+     *   arrival order; %TRUE for the engine's answer, after which a
+     *   refused message joins the queue's tail
+     *
+     * Emitted once for every message that asked to steer
+     * (lc_inbound_message_get_steer()) and carried an id, saying what
+     * became of it.  "delivered" and "indeterminate" mean the running
+     * turn took the words -- or may have, which counts the same -- and
+     * the message starts no turn of its own; "refused" means it was
+     * queued as an ordinary message.
+     *
+     * Emitted *before* a refused message is queued, so a handler that
+     * reports it reaches the far end ahead of anything the message's
+     * own turn says.
+     *
+     * Since: 0.30.0
+     */
+    signals[SIGNAL_MESSAGE_STEERED] = g_signal_new(
+        "message-steered",
+        G_TYPE_FROM_CLASS(klass),
+        G_SIGNAL_RUN_LAST,
+        0, NULL, NULL, NULL,
+        G_TYPE_NONE,
+        4,
+        LC_TYPE_INBOUND_MESSAGE | G_SIGNAL_TYPE_STATIC_SCOPE,
+        G_TYPE_STRING,
+        G_TYPE_STRING,
+        G_TYPE_BOOLEAN);
 }
 
 static void
@@ -959,6 +1268,20 @@ lc_session_set_model(
     g_free(self->model);
     self->model = g_strdup(model);
 
+    /*
+     * Mid-turn, the session's own model changes now and the client and
+     * the chain (which the worker reads on a model fallback) catch up
+     * at the turn boundary; a swap still waiting takes this model.
+     */
+    if (self->turn_running) {
+        self->client_stale = TRUE;
+        if (self->swap_pending) {
+            g_free(self->swap_model);
+            self->swap_model = g_strdup(model);
+        }
+        return;
+    }
+
     if (self->ai_client != NULL)
         ai_cli_client_set_model(self->ai_client, model);
 
@@ -1003,7 +1326,9 @@ lc_session_set_effort_level(
     g_free(self->effort_level);
     self->effort_level = g_strdup(effort_level);
 
-    if (self->ai_client != NULL)
+    if (self->turn_running)
+        self->client_stale = TRUE;
+    else if (self->ai_client != NULL)
         ai_cli_client_set_effort_level(self->ai_client, effort_level);
 }
 
@@ -1091,6 +1416,31 @@ lc_session_swap_cli_client(
     g_return_if_fail(model != NULL);
 
     type = (cli_type != NULL) ? cli_type : "claude-code";
+
+    /*
+     * Not a backend: keep the client there is and say so, rather than
+     * destroy it for nothing.  The factory would refuse to build one.
+     */
+    if (!lc_client_factory_is_backend(type)) {
+        g_warning("session %s: '%s' is not a backend libreclaw can run; "
+                  "the client is unchanged", self->session_key, type);
+        return;
+    }
+
+    /*
+     * Mid-turn the client is the worker's: reading its session id and
+     * dropping it here raced the worker writing them.  The swap waits
+     * for the turn boundary; the latest one asked for wins.
+     */
+    if (self->turn_running) {
+        self->swap_pending = TRUE;
+        g_free(self->swap_model);
+        self->swap_model = g_strdup(model);
+        g_free(self->swap_type);
+        self->swap_type = g_strdup(cli_type);
+        return;
+    }
+
     want_login = session_login_key(type, session_config_dir_for(self, type));
 
     /*
@@ -1733,7 +2083,20 @@ session_chat_blocking(
     gboolean streaming;
 
     g_mutex_lock(&self->step_lock);
-    streaming = self->steps_enabled;
+    /*
+     * A session that may steer streams every turn: only a streamed
+     * claude-code turn keeps stdin open for the words, and a one-shot
+     * turn has nothing to steer into (ai-glib docs/steering.org).
+     */
+    streaming = self->steps_enabled || self->steer_enabled;
+    if (self->config_error != NULL) {
+        /* Refuse rather than run on a backend nobody configured. */
+        g_set_error_literal(error, self->config_error->domain,
+                            self->config_error->code,
+                            self->config_error->message);
+        g_mutex_unlock(&self->step_lock);
+        return NULL;
+    }
     if (self->setup_error != NULL) {
         /* Refuse rather than run on the wrong account. */
         g_set_error_literal(error, self->setup_error->domain,
@@ -1766,7 +2129,28 @@ session_chat_blocking(
                                     NULL,
                                     cancellable, on_stream_done, &wait);
 
+    /*
+     * The running turn, for a steer from the main thread.  ai-glib
+     * names the turn inside chat_stream_async(), before it returns, so
+     * this is the first moment there is one to hold -- and the client
+     * is this one, not whatever self->ai_client is by the time a steer
+     * arrives.
+     */
+    g_mutex_lock(&self->step_lock);
+    g_clear_object(&self->steer_client);
+    g_clear_pointer(&self->steer_turn, g_free);
+    if (AI_IS_STEERABLE(client)) {
+        self->steer_client = g_object_ref(client);
+        self->steer_turn = ai_steerable_dup_turn_id(AI_STEERABLE(client));
+    }
+    g_mutex_unlock(&self->step_lock);
+
     g_main_loop_run(wait.loop);
+
+    g_mutex_lock(&self->step_lock);
+    g_clear_object(&self->steer_client);
+    g_clear_pointer(&self->steer_turn, g_free);
+    g_mutex_unlock(&self->step_lock);
 
     g_main_loop_unref(wait.loop);
     g_main_context_pop_thread_default(context);
@@ -2653,6 +3037,14 @@ process_message_thread_func(
         AiUsage *usage = ai_response_get_usage(response);
         g_free(self->last_ai_model);
         self->last_ai_model = g_steal_pointer(&used_model);
+        /*
+         * Off the client that ran the turn, not self->cli_type: the
+         * main thread may have swapped the session's client while this
+         * turn was still running on the old one.
+         */
+        g_free(self->last_ai_provider);
+        self->last_ai_provider =
+            g_strdup(lc_client_factory_type_name(cli_client));
         self->last_stop_reason = (gint)ai_response_get_stop_reason(response);
         if (usage != NULL) {
             self->last_input_tokens  = ai_usage_get_input_tokens(usage);
@@ -3033,6 +3425,9 @@ on_internal_process_finish(
     LcSession     *self = LC_SESSION(source);
     QueuedMessage *qm   = (QueuedMessage *)user_data;
 
+    /* The worker is done with the client: it is the session's again. */
+    self->turn_running = FALSE;
+
     /* The turn is over — disarm its watchdog before anything else */
     clear_turn_watchdog(self);
 
@@ -3041,6 +3436,9 @@ on_internal_process_finish(
 
     /* the model a per-turn override replaced, back before the next turn */
     turn_model_end(self);
+
+    /* and whatever was asked of the client while the turn ran */
+    session_flush_deferred(self);
 
     /*
      * A limit another backend can take over: the message goes back on
@@ -3059,6 +3457,55 @@ on_internal_process_finish(
 
     /* Process the next queued message, if any */
     drain_next_message(self);
+}
+
+/*
+ * Everything asked of the client while a turn ran, now that it is the
+ * session's again: a swap first (it builds a client from the session's
+ * state), then the model, effort, chain head and setup the session's
+ * fields already hold, then a restored session id.  Main thread only,
+ * and only while no turn runs.
+ */
+static void
+session_flush_deferred(LcSession *self)
+{
+    if (self->turn_running)
+        return;
+
+    if (self->swap_pending) {
+        g_autofree gchar *model = g_steal_pointer(&self->swap_model);
+        g_autofree gchar *type = g_steal_pointer(&self->swap_type);
+
+        self->swap_pending = FALSE;
+        lc_session_swap_cli_client(self, model, type);
+    }
+
+    if (self->client_stale) {
+        self->client_stale = FALSE;
+
+        if (self->ai_client != NULL) {
+            if (self->model != NULL)
+                ai_cli_client_set_model(self->ai_client, self->model);
+            ai_cli_client_set_effort_level(self->ai_client,
+                                           self->effort_level);
+            session_apply_client_setup(self);
+        }
+
+        if (self->model != NULL && self->model_chain != NULL &&
+            self->model_chain[0] != NULL &&
+            g_strcmp0(self->model_chain[0], self->model) != 0) {
+            g_free(self->model_chain[0]);
+            self->model_chain[0] = g_strdup(self->model);
+        }
+    }
+
+    if (self->session_id_pending) {
+        self->session_id_pending = FALSE;
+        if (self->ai_client != NULL)
+            ai_cli_client_set_session_id(self->ai_client,
+                                         self->pending_session_id);
+        g_clear_pointer(&self->pending_session_id, g_free);
+    }
 }
 
 /**
@@ -3084,6 +3531,9 @@ drain_next_message(LcSession *self)
 
     self->processing = TRUE;
     self->state      = LC_SESSION_STATE_PROCESSING;
+
+    g_free(self->turn_room);
+    self->turn_room = g_strdup(lc_inbound_message_get_room_id(qm->msg));
 
     /*
      * Which backend takes this turn, before anything below is set on
@@ -3190,8 +3640,300 @@ drain_next_message(LcSession *self)
                          lc_inbound_message_copy(qm->msg),
                          (GDestroyNotify)lc_inbound_message_free);
 
+    /*
+     * The last moment the main thread may touch the client: anything
+     * still owed is applied, the session id it starts from is kept for
+     * readers on this thread, and from here the client is the worker's
+     * until on_internal_process_finish().
+     */
+    session_flush_deferred(self);
+    g_free(self->session_id_snapshot);
+    self->session_id_snapshot = (self->ai_client != NULL)
+        ? g_strdup(ai_cli_client_get_session_id(self->ai_client)) : NULL;
+    self->turn_running = TRUE;
+
     g_task_run_in_thread(task, process_message_thread_func);
     g_object_unref(task);
+}
+
+/*
+ * Puts @qm on the queue, under the queue's backpressure rule, and
+ * drains.  Takes ownership of @qm.  The one way into the queue, for a
+ * message that never asked to steer and for one whose steer was
+ * refused alike, so a refused steer is subject to the same depth limit
+ * as anything else.
+ */
+static void
+session_enqueue(LcSession *self, QueuedMessage *qm)
+{
+    /* Backpressure: enforce max queue depth */
+    if (self->max_queue_depth > 0 &&
+        g_queue_get_length(self->message_queue) >= self->max_queue_depth)
+    {
+        if (self->overflow_behavior == LC_QUEUE_OVERFLOW_DROP_OLDEST) {
+            QueuedMessage *oldest;
+            GTask         *reject_task;
+
+            oldest = (QueuedMessage *)g_queue_pop_head(self->message_queue);
+            if (oldest != NULL) {
+                g_warning("Session '%s': queue full (%u), dropping oldest message",
+                          self->session_key, self->max_queue_depth);
+
+                /* Notify the dropped message's caller with an error */
+                reject_task = g_task_new(self, oldest->cancellable,
+                                         oldest->cb, oldest->data);
+                g_task_return_new_error(reject_task,
+                                        LC_ERROR,
+                                        LC_ERROR_QUEUE_FULL,
+                                        "Message dropped: queue overflow "
+                                        "(depth %u)", self->max_queue_depth);
+                g_object_unref(reject_task);
+                queued_message_free(oldest);
+            }
+        } else {
+            /* LC_QUEUE_OVERFLOW_REJECT: reject the new message */
+            GTask *reject_task;
+
+            g_warning("Session '%s': queue full (%u), rejecting new message",
+                      self->session_key, self->max_queue_depth);
+
+            reject_task = g_task_new(self, qm->cancellable, qm->cb, qm->data);
+            g_task_return_new_error(reject_task,
+                                    LC_ERROR,
+                                    LC_ERROR_QUEUE_FULL,
+                                    "Message rejected: queue full "
+                                    "(depth %u)", self->max_queue_depth);
+            g_object_unref(reject_task);
+            queued_message_free(qm);
+            return;
+        }
+    }
+
+    g_queue_push_tail(self->message_queue, qm);
+
+    g_info("Session '%s': message queued from '%s' (queue depth: %u)",
+           self->session_key,
+           lc_inbound_message_get_sender_id(qm->msg),
+           g_queue_get_length(self->message_queue));
+
+    /* Try to drain immediately (no-op if already processing) */
+    drain_next_message(self);
+}
+
+/* ========================================================================= */
+/* Steering                                                                  */
+/* ========================================================================= */
+
+/*
+ * A message that asked to steer, waiting for the turn's answer.
+ */
+typedef struct {
+    LcSession     *session;   /* strong ref */
+    QueuedMessage *qm;        /* owned */
+} SteerRequest;
+
+/*
+ * The words a steer hands the engine: the message with the same sender
+ * header a turn's prompt gets, so the running turn can tell who is
+ * speaking -- a correction from the delegator and one from a peer read
+ * very differently.  No pre_prompt hook output and no prompt suffix:
+ * both belong to a turn, and this is part of somebody else's.
+ */
+static gchar *
+session_steer_text(LcInboundMessage *msg)
+{
+    g_autofree gchar *header = NULL;
+    const gchar *body = lc_inbound_message_get_body(msg);
+
+    header = lc_session_build_sender_header(
+        lc_inbound_message_get_channel_id(msg),
+        lc_inbound_message_get_sender_id(msg),
+        lc_inbound_message_get_sender_name(msg),
+        lc_inbound_message_get_room_id(msg));
+
+    if (header == NULL)
+        return g_strdup(body);
+
+    return g_strdup_printf("%s: %s", header, body);
+}
+
+/* Says what became of a steer, to whoever reports it onwards. */
+static void
+session_report_steer(
+    LcSession        *self,
+    LcInboundMessage *msg,
+    const gchar      *outcome,
+    const gchar      *reason,
+    gboolean          asked
+){
+    g_info("Session '%s': message %s steer %s%s%s", self->session_key,
+           lc_inbound_message_get_message_id(msg), outcome,
+           reason != NULL ? ": " : "", reason != NULL ? reason : "");
+
+    g_signal_emit(self, signals[SIGNAL_MESSAGE_STEERED], 0, msg, outcome,
+                  reason, asked);
+}
+
+/*
+ * Answers the caller of a steered message.  It has no reply of its
+ * own -- the running turn's answer is the answer to both -- so it ends
+ * with LC_ERROR_STEERED, which a caller tells apart from a failure.
+ */
+static void
+session_finish_steered(
+    LcSession     *self,
+    QueuedMessage *qm,
+    const gchar   *outcome
+){
+    GTask *task;
+
+    task = g_task_new(self, qm->cancellable, qm->cb, qm->data);
+    g_task_return_new_error(task, LC_ERROR, LC_ERROR_STEERED,
+                            "steered into the running turn (%s)", outcome);
+    g_object_unref(task);
+    queued_message_free(qm);
+}
+
+static void
+on_session_steered(GObject *source, GAsyncResult *result, gpointer user_data)
+{
+    SteerRequest *req = user_data;
+    LcSession *self = req->session;
+    g_autoptr(GError) error = NULL;
+    AiSteerResult outcome;
+    const gchar *word;
+
+    outcome = ai_steerable_steer_finish(AI_STEERABLE(source), result, &error);
+    word = ai_steer_result_to_string(outcome);
+
+    if (self->steers_in_flight > 0)
+        self->steers_in_flight--;
+
+    if (outcome == AI_STEER_REFUSED) {
+        /*
+         * Provably not delivered, so it is queued exactly as it would
+         * have been without asking -- after the report, so the far end
+         * hears "refused" before anything this message's own turn says.
+         */
+        session_report_steer(self, req->qm->msg, word,
+                             error != NULL ? error->message : NULL, TRUE);
+        session_enqueue(self, g_steal_pointer(&req->qm));
+    } else {
+        g_autoptr(GError) journal_error = NULL;
+
+        /*
+         * Delivered, or indeterminate -- which counts as delivered: the
+         * words may already be running, and running them twice is the
+         * one mistake steering must never make.  Recorded once, under
+         * the sender's id, so a redelivery after a restart is answered
+         * from the journal and not steered or queued again.
+         */
+        if (self->steer_journal != NULL &&
+            !lc_steer_journal_record(self->steer_journal,
+                                     lc_inbound_message_get_message_id(
+                                         req->qm->msg),
+                                     self->session_key, word,
+                                     &journal_error))
+            g_warning("Session '%s': steered message %s not written to the "
+                      "steer journal, so a restart could deliver it again: "
+                      "%s", self->session_key,
+                      lc_inbound_message_get_message_id(req->qm->msg),
+                      journal_error->message);
+
+        session_report_steer(self, req->qm->msg, word, NULL, TRUE);
+        session_finish_steered(self, g_steal_pointer(&req->qm), word);
+    }
+
+    g_object_unref(req->session);
+    g_free(req);
+}
+
+/*
+ * Hands @qm to the running turn when it asked to and can be.
+ *
+ * Returns %TRUE when the message is taken care of -- steered, being
+ * steered, or answered from the journal -- and %FALSE when the caller
+ * must queue it.  Every message that asked is reported exactly once
+ * (::message-steered); a refusal decided here is reported before this
+ * returns, and so before the caller queues it.
+ */
+static gboolean
+session_try_steer(LcSession *self, QueuedMessage *qm)
+{
+    g_autoptr(AiCliClient) client = NULL;
+    g_autofree gchar *turn = NULL;
+    g_autofree gchar *text = NULL;
+    const gchar *message_id;
+    const gchar *already;
+    const gchar *refusal = NULL;
+    SteerRequest *req;
+
+    message_id = lc_inbound_message_get_message_id(qm->msg);
+
+    if (message_id == NULL)
+        return FALSE;
+
+    /*
+     * Steered before: the words are already in a turn, and this is the
+     * sender delivering them again -- after its own restart or ours, or a
+     * rescue that handed the turn they joined back to be rerun.  Whether
+     * or not this delivery asks to steer, they are answered with what
+     * they had and not run a second time: the conversation the CLI
+     * resumes already holds them.  Reported either way, so the sender's
+     * record of the delivery is settled rather than left to be taken by
+     * the next turn.
+     */
+    already = self->steer_journal != NULL
+        ? lc_steer_journal_lookup(self->steer_journal, message_id) : NULL;
+    if (already != NULL) {
+        session_report_steer(self, qm->msg, already, NULL, FALSE);
+        session_finish_steered(self, qm, already);
+        return TRUE;
+    }
+
+    if (!lc_inbound_message_get_steer(qm->msg))
+        return FALSE;
+
+    g_mutex_lock(&self->step_lock);
+    if (self->steer_client != NULL)
+        client = g_object_ref(self->steer_client);
+    turn = g_strdup(self->steer_turn);
+    g_mutex_unlock(&self->step_lock);
+
+    if (!self->steer_enabled)
+        refusal = "this session does not steer";
+    else if (!self->processing)
+        refusal = "no turn is running";
+    else if (g_strcmp0(self->turn_room,
+                       lc_inbound_message_get_room_id(qm->msg)) != 0)
+        refusal = "the running turn is another room's";
+    else if (client == NULL)
+        refusal = "the running turn has not reached its engine yet";
+    else if (!ai_steerable_can_steer(AI_STEERABLE(client)))
+        refusal = "the running turn's backend cannot take input";
+
+    if (refusal != NULL) {
+        session_report_steer(self, qm->msg, "refused", refusal, FALSE);
+        return FALSE;
+    }
+
+    text = session_steer_text(qm->msg);
+
+    req = g_new0(SteerRequest, 1);
+    req->session = g_object_ref(self);
+    req->qm = qm;
+    self->steers_in_flight++;
+
+    /*
+     * With the turn's own id, so the words land in the turn that was
+     * running when they arrived or are refused -- never delivered into
+     * the next one, which is a different conversation turn with a
+     * different description on the far end.
+     */
+    ai_steerable_steer_async(AI_STEERABLE(client), turn, text, NULL,
+                             on_session_steered, req);
+
+    return TRUE;
 }
 
 /*
@@ -3207,6 +3949,12 @@ drain_next_message(LcSession *self)
  * queued and will be processed sequentially after the current call
  * completes. The actual AI call runs in a worker thread via
  * g_task_run_in_thread() so the main loop is not blocked.
+ *
+ * A message that asked to steer (lc_inbound_message_set_steer(), with
+ * an id) is handed to the running turn instead when the session steers
+ * and its turn can take input.  Its callback then ends with
+ * %LC_ERROR_STEERED: it has no reply of its own.  A refused steer is
+ * queued as above.  Either way ::message-steered says which.
  */
 void
 lc_session_process_message_async(
@@ -3243,59 +3991,12 @@ lc_session_process_message_async(
         }
     }
 
-    /* Backpressure: enforce max queue depth */
-    if (self->max_queue_depth > 0 &&
-        g_queue_get_length(self->message_queue) >= self->max_queue_depth)
-    {
-        if (self->overflow_behavior == LC_QUEUE_OVERFLOW_DROP_OLDEST) {
-            QueuedMessage *oldest;
-            GTask         *reject_task;
-
-            oldest = (QueuedMessage *)g_queue_pop_head(self->message_queue);
-            if (oldest != NULL) {
-                g_warning("Session '%s': queue full (%u), dropping oldest message",
-                          self->session_key, self->max_queue_depth);
-
-                /* Notify the dropped message's caller with an error */
-                reject_task = g_task_new(self, oldest->cancellable,
-                                         oldest->cb, oldest->data);
-                g_task_return_new_error(reject_task,
-                                        LC_ERROR,
-                                        LC_ERROR_QUEUE_FULL,
-                                        "Message dropped: queue overflow "
-                                        "(depth %u)", self->max_queue_depth);
-                g_object_unref(reject_task);
-                queued_message_free(oldest);
-            }
-        } else {
-            /* LC_QUEUE_OVERFLOW_REJECT: reject the new message */
-            GTask *reject_task;
-
-            g_warning("Session '%s': queue full (%u), rejecting new message",
-                      self->session_key, self->max_queue_depth);
-
-            reject_task = g_task_new(self, cancellable, cb, data);
-            g_task_return_new_error(reject_task,
-                                    LC_ERROR,
-                                    LC_ERROR_QUEUE_FULL,
-                                    "Message rejected: queue full "
-                                    "(depth %u)", self->max_queue_depth);
-            g_object_unref(reject_task);
-            return;
-        }
-    }
-
-    /* Enqueue the message */
     qm = queued_message_new(msg, cancellable, cb, data);
-    g_queue_push_tail(self->message_queue, qm);
 
-    g_info("Session '%s': message queued from '%s' (queue depth: %u)",
-           self->session_key,
-           lc_inbound_message_get_sender_id(msg),
-           g_queue_get_length(self->message_queue));
+    if (session_try_steer(self, qm))
+        return;
 
-    /* Try to drain immediately (no-op if already processing) */
-    drain_next_message(self);
+    session_enqueue(self, qm);
 }
 
 /*
@@ -3441,6 +4142,15 @@ lc_session_get_ai_session_id(LcSession *self)
     if (self->ai_client == NULL)
         return NULL;
 
+    /*
+     * Mid-turn the worker may replace the client's session id, freeing
+     * the string a reader here would be holding: such a reader gets the
+     * id the turn started from.  It is the one a resume needs anyway --
+     * a new id is only the session's once the turn has finished.
+     */
+    if (self->turn_running)
+        return self->session_id_snapshot;
+
     return ai_cli_client_get_session_id(self->ai_client);
 }
 
@@ -3488,6 +4198,14 @@ lc_session_set_ai_session_id(
     const gchar *session_id
 ){
     g_return_if_fail(LC_IS_SESSION(self));
+
+    /* Mid-turn the client is the worker's: applied at the boundary. */
+    if (self->turn_running) {
+        self->session_id_pending = TRUE;
+        g_free(self->pending_session_id);
+        self->pending_session_id = g_strdup(session_id);
+        return;
+    }
 
     if (self->ai_client == NULL)
         return;
@@ -3778,6 +4496,13 @@ lc_session_get_last_ai_model(LcSession *self)
 {
     g_return_val_if_fail(LC_IS_SESSION(self), NULL);
     return self->last_ai_model;
+}
+
+const gchar *
+lc_session_get_last_ai_provider(LcSession *self)
+{
+    g_return_val_if_fail(LC_IS_SESSION(self), NULL);
+    return self->last_ai_provider;
 }
 
 gint

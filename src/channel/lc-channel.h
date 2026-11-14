@@ -39,6 +39,10 @@ G_DECLARE_INTERFACE(LcChannel, lc_channel, LC, CHANNEL, GObject)
  *   that does not implement it simply says nothing, which is the right
  *   answer for every channel whose far end would have to render a step
  *   as a post somebody then has to read past.
+ * @send_steered: reports what became of a message that asked to steer
+ *   a running turn (optional, may be %NULL; Since 0.30.0).  Best-effort
+ *   like @send_step: a channel whose far end cannot ask to steer has
+ *   nobody to tell.
  * @get_capabilities: returns the #LcChannelCapability flags declaring
  *   what optional features this channel supports (optional, defaults
  *   to %LC_CHANNEL_CAPABILITY_NONE)
@@ -98,8 +102,15 @@ struct _LcChannelInterface {
                                            const gchar    *room_id,
                                            const LcTurnStep *step);
 
+    void           (*send_steered)        (LcChannel   *self,
+                                           const gchar *room_id,
+                                           const gchar *message_id,
+                                           const gchar *outcome,
+                                           const gchar *reason,
+                                           gboolean     asked);
+
     /*< private >*/
-    gpointer _reserved[5];
+    gpointer _reserved[4];
 };
 
 /**
@@ -253,6 +264,36 @@ void          lc_channel_send_step(LcChannel        *self,
 void          lc_channel_set_typing(LcChannel   *self,
                                     const gchar *room_id,
                                     gboolean     typing);
+
+/**
+ * lc_channel_send_steered:
+ * @self: an object implementing #LcChannel
+ * @room_id: (nullable): the room the message was for
+ * @message_id: the sender's id for the message
+ *   (lc_inbound_message_get_message_id())
+ * @outcome: "delivered", "indeterminate" or "refused" --
+ *   ai_steer_result_to_string() of what the turn said
+ * @reason: (nullable): why it was refused, when it was
+ * @asked: whether the running turn's engine was asked.  %FALSE for a
+ *   refusal decided before asking (no turn running, another room's
+ *   turn, a backend that cannot steer): such a message was queued the
+ *   moment it arrived, in arrival order.  %TRUE for the engine's own
+ *   answer, after which a refused message joins the queue's tail.
+ *
+ * Tells the far end what became of a message that asked to steer a
+ * running turn.  "delivered" and "indeterminate" mean the running turn
+ * took the words (or may have) and the message will start no turn of
+ * its own; "refused" means it was queued as an ordinary message.
+ * A no-op on a channel that leaves the vfunc %NULL.
+ *
+ * Since: 0.30.0
+ */
+void          lc_channel_send_steered(LcChannel   *self,
+                                      const gchar *room_id,
+                                      const gchar *message_id,
+                                      const gchar *outcome,
+                                      const gchar *reason,
+                                      gboolean     asked);
 
 /**
  * lc_channel_get_capabilities:

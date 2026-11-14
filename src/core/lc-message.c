@@ -24,6 +24,8 @@ struct _LcInboundMessage
     gchar     *session_peer;
     gchar     *model;
     gboolean   overrides_refused;
+    gchar     *message_id;  /* the sender's own id for it (Since 0.30.0) */
+    gboolean   steer;       /* fold into a running turn if one can take it */
     gint64     timestamp;
     GPtrArray *attachments;
     gint       ref_count;
@@ -84,6 +86,8 @@ lc_inbound_message_copy(const LcInboundMessage *msg)
     copy->session_peer = g_strdup(msg->session_peer);
     copy->model = g_strdup(msg->model);
     copy->overrides_refused = msg->overrides_refused;
+    copy->message_id = g_strdup(msg->message_id);
+    copy->steer = msg->steer;
 
     return copy;
 }
@@ -102,6 +106,7 @@ lc_inbound_message_free(LcInboundMessage *msg)
     g_free(msg->body);
     g_free(msg->session_peer);
     g_free(msg->model);
+    g_free(msg->message_id);
     g_ptr_array_unref(msg->attachments);
     g_free(msg);
 }
@@ -237,6 +242,40 @@ lc_inbound_message_get_overrides_allowed(const LcInboundMessage *msg)
 {
     g_return_val_if_fail(msg != NULL, FALSE);
     return !msg->overrides_refused;
+}
+
+void
+lc_inbound_message_set_message_id(LcInboundMessage *msg,
+                                  const gchar      *message_id)
+{
+    g_return_if_fail(msg != NULL);
+
+    g_free(msg->message_id);
+    msg->message_id = (message_id != NULL && *message_id != '\0')
+        ? g_strdup(message_id) : NULL;
+}
+
+const gchar *
+lc_inbound_message_get_message_id(const LcInboundMessage *msg)
+{
+    g_return_val_if_fail(msg != NULL, NULL);
+    return msg->message_id;
+}
+
+void
+lc_inbound_message_set_steer(LcInboundMessage *msg,
+                             gboolean          steer)
+{
+    g_return_if_fail(msg != NULL);
+
+    msg->steer = steer;
+}
+
+gboolean
+lc_inbound_message_get_steer(const LcInboundMessage *msg)
+{
+    g_return_val_if_fail(msg != NULL, FALSE);
+    return msg->steer;
 }
 
 /* ========================================================================= */
