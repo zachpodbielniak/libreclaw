@@ -31,7 +31,8 @@ static const gchar * const KIND_STRINGS[] = {
     "mcp.response",
     "mcp.notify",
     "mcp.endpoints_changed",
-    "chat.step"
+    "chat.step",
+    "agent.failover"
 };
 
 #define KIND_COUNT G_N_ELEMENTS (KIND_STRINGS)

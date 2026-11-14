@@ -61,6 +61,21 @@ Receivers must *tolerate unknown fields* at the top level for forward compatibil
 |           | =mcp.response=                  | both      | JSON-RPC response                             |
 |           | =mcp.notify=                    | both      | JSON-RPC notification                         |
 |           | =mcp.endpoints_changed=         | C → S     | Host re-broadcasts its endpoint roster        |
+| agent.*   | =agent.failover=                | C → S     | The agent moved to a fallback backend, or came back (since 0.29.0) |
+
+*** =agent.failover= payload (the clawtilla channel, since 0.29.0)
+Sent when the agent's limit failover (=ai.fallbacks=) changes state: a turn started on a fallback, the primary refused again while a fallback was active (the retry time moved), or the primary answered again. While the agent is on a fallback, the last payload is sent again after every =control.hello=. A restarted daemon thus learns the state without waiting for the next change. Telemetry, never a message: it starts no turn.
+
+| Member         | Type    | Meaning |
+|----------------+---------+---------|
+| =state=        | string  | =fallback= or =primary=. |
+| =primary=      | object  | The agent's own backend: =provider= (normalised CLI type) and =model=. |
+| =active=       | object  | The backend turns now run on: =provider=, =model=, and =index= (0 is the primary, 1.. the fallbacks in order). |
+| =reason=       | string  | Why the primary is held: =usage-limit=, =rate-limit=, =signed-out= or =unavailable=. =none= when =state= is =primary=. |
+| =reset_at=     | int     | The reset the provider named, as a Unix timestamp in seconds. =0= when it named none. |
+| =retry_at=     | int     | When the primary is tried again. This is =reset_at= when the provider named one, or the end of the backoff when it did not. =0= when =state= is =primary=. |
+| =context_lost= | boolean | =true= when the active backend is another CLI or another login. The conversation did not come along. |
+| =message=      | string  | One line for a person, from =lc_failover_describe()=. |
 
 *** =chat.message_in= payload (the clawtilla channel)
 | Member         | Type    | Meaning |

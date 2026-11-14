@@ -70,6 +70,7 @@ PUBLIC_HEADERS = \
 	$(SRCDIR)/bridge/lc-bridge-server.h \
 	$(SRCDIR)/bridge/lc-bridge-client.h \
 	$(SRCDIR)/session/lc-session.h \
+	$(SRCDIR)/session/lc-failover.h \
 	$(SRCDIR)/session/lc-session-key.h \
 	$(SRCDIR)/session/lc-client-factory.h \
 	$(SRCDIR)/session/lc-session-manager.h \
@@ -153,6 +154,7 @@ LIB_SOURCES = \
 	$(SRCDIR)/channel/lc-webhook-endpoint.c \
 	$(SRCDIR)/channel/lc-webhook-channel.c \
 	$(SRCDIR)/session/lc-session.c \
+	$(SRCDIR)/session/lc-failover.c \
 	$(SRCDIR)/session/lc-client-factory.c \
 	$(SRCDIR)/session/lc-session-key.c \
 	$(SRCDIR)/session/lc-session-manager.c \

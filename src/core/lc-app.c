@@ -254,6 +254,7 @@ struct _LcApp {
     LcBridgeServer       *bridge_server;    /* nullable; 0.21.0+ */
     LcAudioManager   *audio_manager;
     GHashTable       *provider_table;       /* name -> LcActiveProvider (owned) */
+    LcFailover       *failover;             /* nullable: ai.fallbacks (0.29.0) */
     GHashTable       *session_cancellables; /* session_key -> GCancellable (owned) */
     GMainLoop        *main_loop;
     GFileMonitor     *config_monitor;
@@ -1630,6 +1631,9 @@ lc_app_dispose(GObject *object)
     }
 
     g_clear_pointer(&self->provider_table, g_hash_table_unref);
+    if (self->failover != NULL)
+        g_signal_handlers_disconnect_by_data(self->failover, self);
+    g_clear_object(&self->failover);
     g_clear_pointer(&self->session_cancellables, g_hash_table_unref);
     g_clear_pointer(&self->main_loop, g_main_loop_unref);
     g_clear_pointer(&self->config_path, g_free);
@@ -2163,6 +2167,121 @@ build_provider_table(LcApp *self)
         g_info("Default provider: '%s'", def_name);
 }
 
+/* ------------------------------------------------------------------ */
+/* Limit failover                                                      */
+/* ------------------------------------------------------------------ */
+
+/*
+ * The agent moved to a fallback or came back.  Logged for whoever reads
+ * the log, and sent to every clawtilla channel as `agent.failover` --
+ * the supervisor surfaces it, and neither the log line nor the frame is
+ * a message any conversation receives.
+ */
+static void
+on_failover_changed(LcFailover *failover, gpointer user_data)
+{
+    LcApp *self = (LcApp *)user_data;
+    g_autoptr(JsonObject) payload = lc_failover_to_json(failover);
+    g_autofree gchar *line = lc_failover_describe(failover);
+    GList *channels;
+    GList *l;
+
+    g_message("Failover: %s", line);
+
+    if (self->channel_manager == NULL)
+        return;
+
+    channels = lc_channel_manager_list_channels(self->channel_manager);
+    for (l = channels; l != NULL; l = l->next)
+        if (LC_IS_CLAWTILLA_CHANNEL(l->data))
+            lc_clawtilla_channel_send_failover(
+                LC_CLAWTILLA_CHANNEL(l->data), payload);
+    g_list_free(channels);
+}
+
+/*
+ * build_failover:
+ * @self: an #LcApp
+ *
+ * Builds the failover list from the default provider (the primary) and
+ * "ai.fallbacks", and hands it to the session manager.  An entry the
+ * list refuses -- a duplicate, or another sign-in to the primary's
+ * subscription -- is left out with the reason in the log, and the rest
+ * still apply: one bad line must not take the agent's other backups
+ * away.  No fallbacks means no list at all, and sessions behave exactly
+ * as they did before it existed.
+ */
+static void
+build_failover(LcApp *self)
+{
+    g_autoptr(GPtrArray) fallbacks = NULL;
+    g_autoptr(LcFailoverEntry) primary = NULL;
+    g_autoptr(LcFailover) failover = NULL;
+    LcProviderConfig *pc = NULL;
+    const gchar *def_name;
+    GPtrArray *providers;
+    guint i;
+
+    if (self->failover != NULL)
+        g_signal_handlers_disconnect_by_data(self->failover, self);
+    g_clear_object(&self->failover);
+
+    fallbacks = lc_config_get_ai_fallbacks(self->config);
+    if (fallbacks->len == 0) {
+        if (self->session_manager != NULL)
+            lc_session_manager_set_failover(self->session_manager, NULL);
+        return;
+    }
+
+    def_name = lc_config_get_ai_default_provider_name(self->config);
+    providers = lc_config_get_ai_providers(self->config);
+    for (i = 0; providers != NULL && i < providers->len; i++) {
+        LcProviderConfig *candidate = g_ptr_array_index(providers, i);
+
+        if (g_strcmp0(lc_provider_config_get_name(candidate), def_name) == 0) {
+            pc = candidate;
+            break;
+        }
+    }
+
+    primary = lc_failover_entry_new(
+        pc != NULL ? lc_provider_config_get_provider_type(pc) : NULL,
+        pc != NULL ? lc_provider_config_get_model(pc)
+                   : lc_config_get_ai_model(self->config),
+        pc != NULL ? lc_provider_config_get_config_dir(pc) : NULL,
+        FALSE);
+
+    failover = lc_failover_new(primary);
+    lc_failover_set_client_config(failover, G_OBJECT(self->config));
+
+    for (i = 0; i < fallbacks->len; i++) {
+        g_autoptr(GError) error = NULL;
+
+        if (!lc_failover_add_fallback(failover,
+                                      g_ptr_array_index(fallbacks, i),
+                                      &error))
+            g_warning("ai.fallbacks entry %u refused: %s", i,
+                      error->message);
+    }
+
+    if (lc_failover_get_n_entries(failover) < 2) {
+        g_warning("ai.fallbacks: no usable entry, so limit failover is off");
+        if (self->session_manager != NULL)
+            lc_session_manager_set_failover(self->session_manager, NULL);
+        return;
+    }
+
+    g_info("Limit failover: %u fallback(s) after the primary",
+           lc_failover_get_n_entries(failover) - 1);
+
+    g_signal_connect(failover, "changed",
+                     G_CALLBACK(on_failover_changed), self);
+    self->failover = g_steal_pointer(&failover);
+
+    if (self->session_manager != NULL)
+        lc_session_manager_set_failover(self->session_manager, self->failover);
+}
+
 /**
  * apply_provider_to_session:
  * @self: an #LcApp
@@ -2238,6 +2357,11 @@ apply_config_reload(LcApp *self)
     /* ---- Provider table ---- */
     build_provider_table(self);
     g_warning("  Reloaded: provider table");
+
+    /* ---- Limit failover ---- */
+    build_failover(self);
+    g_warning("  Reloaded: limit failover (%s)",
+              self->failover != NULL ? "on" : "off");
 
     /* ---- Model fallback chain ---- */
     models = lc_config_get_ai_models(self->config);
@@ -2639,6 +2763,7 @@ lc_app_run(LcApp *self)
 
     /* Build the named provider table and configure the session manager */
     build_provider_table(self);
+    build_failover(self);
 
     /* Configure session persistence if persist_dir is set */
     {

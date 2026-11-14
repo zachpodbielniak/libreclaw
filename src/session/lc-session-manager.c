@@ -77,6 +77,7 @@ struct _LcSessionManager
     gchar       *persist_dir;
     LcHooks     *hooks;
     GStrv        model_chain;      /* fallback model chain (deep copy) */
+    LcFailover  *failover;         /* limit failover list, nullable */
     gchar       *prompt_suffix;    /* pushed to new sessions */
     gint         watchdog_timeout_s; /* pushed to new sessions; -1 = keep
                                       * the LcSession default */
@@ -156,6 +157,7 @@ lc_session_manager_finalize(GObject *object)
     g_free(self->persist_dir);
     lc_hooks_free(self->hooks);
     g_strfreev(self->model_chain);
+    g_clear_object(&self->failover);
 
     G_OBJECT_CLASS(lc_session_manager_parent_class)->finalize(object);
 }
@@ -318,6 +320,10 @@ lc_session_manager_get_or_create(
     /* Pass model fallback chain to the session */
     if (self->model_chain != NULL)
         lc_session_set_model_chain(session, self->model_chain);
+
+    /* And the failover list, which every session shares */
+    if (self->failover != NULL)
+        lc_session_set_failover(session, self->failover);
 
     /* Pass the per-turn prompt suffix to the session */
     if (self->prompt_suffix != NULL)
@@ -544,6 +550,29 @@ lc_session_manager_set_model_chain(
     self->model_chain = (models != NULL) ? g_strdupv(models) : NULL;
 }
 
+void
+lc_session_manager_set_failover(
+    LcSessionManager *self,
+    LcFailover       *failover
+){
+    GHashTableIter iter;
+    gpointer       value;
+
+    g_return_if_fail(LC_IS_SESSION_MANAGER(self));
+    g_return_if_fail(failover == NULL || LC_IS_FAILOVER(failover));
+
+    g_set_object(&self->failover, failover);
+
+    /*
+     * Live sessions too.  A reload that dropped the list and left the
+     * running conversations on the old one would keep failing over to
+     * a backend the operator had just removed.
+     */
+    g_hash_table_iter_init(&iter, self->sessions);
+    while (g_hash_table_iter_next(&iter, NULL, &value))
+        lc_session_set_failover(LC_SESSION(value), failover);
+}
+
 /*
  * lc_session_manager_set_prompt_suffix:
  * @self: an #LcSessionManager
@@ -635,7 +664,7 @@ save_sessions_to_db(LcSessionManager *self, GError **error)
         LcSession   *session = LC_SESSION(value);
         const gchar *sid;
 
-        sid = lc_session_get_ai_session_id(session);
+        sid = lc_session_get_persistent_session_id(session);
         if (sid == NULL || sid[0] == '\0')
             continue;
 
@@ -787,7 +816,7 @@ lc_save_snapshot_new(LcSessionManager *self)
         LcSession   *session = LC_SESSION(value);
         const gchar *sid;
 
-        sid = lc_session_get_ai_session_id(session);
+        sid = lc_session_get_persistent_session_id(session);
         if (sid == NULL || sid[0] == '\0')
             continue;
 
@@ -934,7 +963,7 @@ lc_session_manager_save_sessions(
         const gchar *session_id;
         YamlMapping *entry;
 
-        session_id = lc_session_get_ai_session_id(session);
+        session_id = lc_session_get_persistent_session_id(session);
         if (session_id == NULL || session_id[0] == '\0')
             continue;
 

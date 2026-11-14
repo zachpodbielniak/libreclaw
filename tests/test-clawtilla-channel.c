@@ -408,6 +408,66 @@ test_outbound_message_is_sent(void)
     fixture_teardown(&fixture);
 }
 
+static JsonObject *
+failover_payload(const gchar *state)
+{
+    JsonObject *payload = json_object_new();
+
+    json_object_set_string_member(payload, "state", state);
+    json_object_set_string_member(payload, "reason", "usage-limit");
+    json_object_set_boolean_member(payload, "context_lost", TRUE);
+
+    return payload;
+}
+
+/*
+ * The failover state goes out as agent.failover -- and while the agent is
+ * on a fallback it is repeated after the next hello, because the daemon
+ * is restarted on every config change and a frame sent to the old one is
+ * gone.  Sent here before the channel is connected at all, which is the
+ * same situation from the channel's side.
+ */
+static void
+test_failover_sent_and_repeated_on_connect(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(LcClawtillaChannel) channel = NULL;
+    g_autoptr(JsonObject) away = failover_payload("fallback");
+    g_autoptr(JsonObject) home = failover_payload("primary");
+    g_autoptr(JsonObject) hello = NULL;
+    g_autoptr(JsonObject) repeated = NULL;
+    g_autoptr(JsonObject) live = NULL;
+    g_autofree gchar *kind = NULL;
+    g_autofree gchar *live_kind = NULL;
+    JsonObject *payload;
+
+    fixture_setup(&fixture);
+
+    channel = lc_clawtilla_channel_new(fixture.socket_path, "chief");
+    lc_clawtilla_channel_send_failover(channel, away);
+
+    lc_channel_connect_async(LC_CHANNEL(channel), NULL, NULL, NULL);
+    g_assert_true(pump_until(have_connection, &fixture, 2000));
+    hello = read_frame(&fixture, NULL);
+
+    repeated = read_frame(&fixture, &kind);
+    g_assert_cmpstr(kind, ==, "agent.failover");
+    payload = json_object_get_object_member(repeated, "payload");
+    g_assert_cmpstr(json_object_get_string_member(payload, "state"), ==,
+                    "fallback");
+    g_assert_true(json_object_get_boolean_member(payload, "context_lost"));
+
+    /* Connected now: the return goes out at once. */
+    lc_clawtilla_channel_send_failover(channel, home);
+    live = read_frame(&fixture, &live_kind);
+    g_assert_cmpstr(live_kind, ==, "agent.failover");
+    payload = json_object_get_object_member(live, "payload");
+    g_assert_cmpstr(json_object_get_string_member(payload, "state"), ==,
+                    "primary");
+
+    fixture_teardown(&fixture);
+}
+
 /* A keepalive must be answered, or the daemon will conclude the agent died. */
 static void
 test_ping_is_answered(void)
@@ -549,6 +609,8 @@ main(int argc, char *argv[])
                     test_inbound_model_and_overrides_reach_the_message);
     g_test_add_func("/clawtilla-channel/outbound", test_outbound_message_is_sent);
     g_test_add_func("/clawtilla-channel/ping", test_ping_is_answered);
+    g_test_add_func("/clawtilla-channel/failover",
+                    test_failover_sent_and_repeated_on_connect);
     g_test_add_func("/clawtilla-channel/unknown-frames",
                     test_unknown_frames_are_ignored);
     g_test_add_func("/clawtilla-channel/absent-daemon",

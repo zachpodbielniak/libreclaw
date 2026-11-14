@@ -153,6 +153,23 @@ guint         lc_session_get_queue_length(LcSession *self);
 const gchar * lc_session_get_ai_session_id(LcSession *self);
 
 /**
+ * lc_session_get_persistent_session_id:
+ * @self: an #LcSession
+ *
+ * The session id worth saving: the agent's own backend's conversation.
+ * The same as lc_session_get_ai_session_id() unless the session is on a
+ * failover fallback, in which case it is the id the primary's login
+ * parked when the session moved -- restored after a restart, the
+ * session comes back on the primary, and handing it the fallback's id
+ * would resume nothing.
+ *
+ * Returns: (transfer none) (nullable): the session id, or %NULL
+ *
+ * Since: 0.29.0
+ */
+const gchar * lc_session_get_persistent_session_id(LcSession *self);
+
+/**
  * lc_session_set_ai_session_id:
  * @self: an #LcSession
  * @session_id: the AI provider session identifier to restore
@@ -244,6 +261,53 @@ void          lc_session_set_effort_level(LcSession   *self,
  */
 void lc_session_set_model_chain(LcSession   *self,
                                 const GStrv  models);
+
+/**
+ * lc_session_set_failover:
+ * @self: an #LcSession
+ * @failover: (nullable): the app's failover list, or %NULL for none
+ *
+ * Hands the session the ordered list of backends it continues on when
+ * its own refuses a turn on a usage limit, a rate limit, a sign-out or
+ * an outage (see #LcFailover).  The session routes each turn as it is
+ * taken off the queue, and puts a refused message back on the queue for
+ * the next backend rather than reporting the refusal.
+ *
+ * Different from the model chain: that retries other *models* of the
+ * same backend on transient errors, inside one turn; this moves the
+ * conversation to another *backend* -- possibly another CLI, whose
+ * session does not carry the conversation -- for as long as the limit
+ * holds.
+ *
+ * Since: 0.29.0
+ */
+void lc_session_set_failover(LcSession  *self,
+                             LcFailover *failover);
+
+/**
+ * lc_session_get_failover:
+ * @self: an #LcSession
+ *
+ * Returns: (transfer none) (nullable): the failover list
+ *
+ * Since: 0.29.0
+ */
+LcFailover *lc_session_get_failover(LcSession *self);
+
+/**
+ * lc_session_get_failover_index:
+ * @self: an #LcSession
+ *
+ * Which entry of the failover list the session's last (or running) turn
+ * was routed to: 0 for the primary, 1.. for a fallback, -1 when the list
+ * did not route it (no list, or the session is on another provider by a
+ * per-room override).
+ *
+ * Returns: the entry index, or -1
+ *
+ * Since: 0.29.0
+ */
+gint lc_session_get_failover_index(LcSession *self);
 
 /**
  * lc_session_swap_cli_client:

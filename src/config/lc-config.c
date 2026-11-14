@@ -746,6 +746,79 @@ lc_config_get_ai_claude_settings(LcConfig *self)
     return claude != NULL ? yaml_mapping_get_string_member(claude, "settings_path") : NULL;
 }
 
+GPtrArray *
+lc_config_get_ai_fallbacks(LcConfig *self)
+{
+    GPtrArray    *out;
+    YamlMapping  *ai;
+    YamlSequence *seq;
+    guint         len;
+    guint         i;
+
+    g_return_val_if_fail(LC_IS_CONFIG(self), NULL);
+
+    out = g_ptr_array_new_with_free_func(
+        (GDestroyNotify)lc_failover_entry_free);
+
+    if (self->root == NULL)
+        return out;
+
+    ai = yaml_mapping_get_mapping_member(self->root, "ai");
+    seq = ai != NULL ? yaml_mapping_get_sequence_member(ai, "fallbacks") : NULL;
+    if (seq == NULL)
+        return out;
+
+    len = yaml_sequence_get_length(seq);
+    for (i = 0; i < len; i++) {
+        YamlNode    *node = yaml_sequence_get_element(seq, i);
+        YamlMapping *entry;
+        const gchar *provider;
+        const gchar *model;
+        g_autofree gchar *dir = NULL;
+        gboolean     pay_per_use = FALSE;
+
+        if (node == NULL || yaml_node_get_node_type(node) != YAML_NODE_MAPPING) {
+            g_warning("ai.fallbacks entry %u: not a mapping, skipping", i);
+            continue;
+        }
+
+        entry = yaml_node_get_mapping(node);
+        provider = yaml_mapping_get_string_member(entry, "provider");
+        model = yaml_mapping_get_string_member(entry, "model");
+
+        /*
+         * Both required.  A fallback with no provider would quietly be
+         * Claude Code (lc_provider_type_normalize()'s default), and one
+         * with no model would be whatever the CLI defaults to -- neither
+         * is a backend somebody chose.
+         */
+        if (provider == NULL || *provider == '\0' ||
+            model == NULL || *model == '\0') {
+            g_warning("ai.fallbacks entry %u: needs both provider and "
+                      "model, skipping", i);
+            continue;
+        }
+
+        if (yaml_mapping_get_string_member(entry, "config_dir") != NULL) {
+            const gchar *raw = yaml_mapping_get_string_member(entry,
+                                                              "config_dir");
+
+            dir = (raw[0] == '~' && (raw[1] == '/' || raw[1] == '\0'))
+                ? g_build_filename(g_get_home_dir(), raw + 1, NULL)
+                : g_strdup(raw);
+        }
+
+        if (yaml_mapping_has_member(entry, "pay_per_use"))
+            pay_per_use = yaml_mapping_get_boolean_member(entry,
+                                                          "pay_per_use");
+
+        g_ptr_array_add(out, lc_failover_entry_new(provider, model, dir,
+                                                   pay_per_use));
+    }
+
+    return out;
+}
+
 /*
  * lc_config_get_ai_api_key:
  */

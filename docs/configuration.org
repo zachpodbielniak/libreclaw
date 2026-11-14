@@ -446,6 +446,69 @@ ai:
 
 For backward compatibility, =lc_config_get_ai_model()= returns the first model in the chain (or the scalar string if not a list).
 
+The chain is for transient errors on one backend, inside one turn. A usage limit is the account's, so every model in the chain sits behind the same wall; that is what =ai.fallbacks= is for.
+
+*** Limit Failover (=ai.fallbacks=) (Since 0.29.0)
+When the agent's own backend refuses a turn because of a usage limit, a rate limit, a sign-out or an outage, the conversation continues on the next entry of an ordered list. It returns to the agent's own backend once the limit resets.
+
+#+begin_src yaml
+ai:
+  provider: claude-code
+  model: opus
+  fallbacks:
+    - provider: codex-cli          # required: the CLI
+      model: gpt-5.5               # required
+      config_dir: ~/.codex-backup  # optional: the CLI's login (see Accounts)
+    - provider: claude-code
+      model: sonnet                # the same login on another model is allowed
+    - provider: claude-code
+      model: opus
+      config_dir: ~/.claude-api    # another Claude login...
+      pay_per_use: true            # ...allowed only because it bills each use
+#+end_src
+
+| Key           | Type    | Required | Meaning |
+|---------------+---------+----------+---------|
+| =provider=    | string  | yes      | The CLI, in any spelling =ai.providers= accepts. |
+| =model=       | string  | yes      | The model to ask that CLI for. |
+| =config_dir=  | string  | no       | The CLI's login directory; =~= is expanded. Absent is the CLI's default login. |
+| =pay_per_use= | boolean | no       | =true= when this login bills each use (an API key) rather than drawing on a subscription's limit. Default =false=. |
+
+The primary is the default provider: =ai.default=, or the first of =ai.providers=, or the flat =ai.provider= / =ai.model= / =ai.config_dir=.
+
+**** What moves a conversation
+=lc_failover_classify()= reads the error the turn failed with.
+
+| Reason         | From |
+|----------------+------|
+| =usage-limit=  | =AI_ERROR_SESSION_LIMIT=, =AI_ERROR_INSUFFICIENT_QUOTA=, a 429 that names a quota, or CLI text such as "usage limit", "limit reached", "out of credits" |
+| =rate-limit=   | =AI_ERROR_RATE_LIMITED=, or CLI text "rate limit", "too many requests", a standalone =429= |
+| =signed-out=   | =AI_ERROR_INVALID_API_KEY=, or CLI text "not logged in", "/login", "unauthorized", a standalone =401= |
+| =unavailable=  | =AI_ERROR_SERVICE_UNAVAILABLE=, =AI_ERROR_CLI_NOT_FOUND=, or CLI text "overloaded", "service unavailable", =503=, =529= |
+
+Only Claude Code's session limit is classified by ai-glib itself. codex, grok, opencode, cursor and antigravity report every refusal as =AI_ERROR_CLI_EXECUTION= with whatever the CLI wrote, so for them the text decides.
+
+Network errors, timeouts, plain server errors, a context overflow and a refused prompt do not move a conversation. The next backend would meet them too, or they clear in a moment. A cross-CLI move costs the conversation's context, which is worth paying for an hours-long limit and not for one dropped connection.
+
+**** How long a backend is held
+A refused entry is not tried again until its hold ends:
+- At the reset the provider named. ai-glib's session-limit notice, Claude's "resets 6:50pm (Zone)", and relative forms such as "try again in 3h 20m" or "retry-after: 30" are read by =lc_failover_parse_reset()=.
+- When no reset was named (or it is already past), after a backoff: an hour for a usage limit, a minute for a rate limit, five minutes for a sign-out, two for an outage. The backoff doubles on each refusal in a row, up to four hours.
+
+Each turn is routed to the first entry that is not held. The return to the primary needs no separate probe. When the primary's hold ends, the next turn runs on it. If that turn succeeds, the agent is back. If it is refused again, the hold is renewed and the turn moves to the fallback.
+
+One list is shared by every session of the app, because a usage limit belongs to the account. When one conversation meets it, every other one would too.
+
+**** Context
+A session id belongs to the CLI and login that issued it. A move between two entries on the same CLI and the same login (Claude Code =opus= to =sonnet=) keeps the conversation. Any other move (claude-code to codex-cli, or to another login) starts a new conversation on the fallback. The primary's session id is kept and resumed when the agent comes back. The turns run on the fallback are then not in the primary's history. The =agent.failover= frame says =context_lost: true= when this happens. Session persistence saves the primary's session id while a session is on a fallback on another login (=lc_session_get_persistent_session_id()=). A restart therefore resumes the agent's own conversation on its own backend.
+
+A per-turn model (=chat.message_in='s =model=) applies only on the primary: it names a model of the agent's own backend. A session that a per-room override moved to another provider is not routed by the list.
+
+**** Refused entries
+=lc_failover_add_fallback()= refuses two kinds of entry. The refusal is logged and the entry is left out. The other entries still apply:
+- An entry with the same CLI, login and model as an earlier one. It would meet the same refusal.
+- *Another sign-in to the same subscription*: the same subscription family (claude-code and claude-tmux are one Claude login), a different =config_dir=, and neither login marked =pay_per_use=. Rotating accounts to get past a provider's usage limit breaks the provider's terms and can get the accounts closed. A pay-per-use key on the same engine bills the work it does and is allowed. Another provider is always allowed.
+
 *** Debug Options (=ai.debug=)
 Provider-specific debug knobs. Most users should leave this section out entirely.
 

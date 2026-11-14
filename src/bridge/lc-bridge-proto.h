@@ -68,6 +68,11 @@ G_BEGIN_DECLS
  *   is running -- a tool the model reached for, or the prose it wrote
  *   between two of them.  Telemetry, never a message: it carries no
  *   sender a router could deliver to and no id anything can reply to.
+ * @LC_BRIDGE_FRAME_AGENT_FAILOVER: Client → server: the agent moved to a
+ *   fallback backend because its own refused (a usage limit, a rate
+ *   limit, a sign-out, an outage), or came back to its own.  The payload
+ *   is lc_failover_to_json().  Like a step, telemetry, never a message.
+ *   Since: 0.29.0
  *   the list of MCP endpoints the client exposes
  *
  * Enumeration of bridge frame kinds, derived from the "kind" string
@@ -91,7 +96,8 @@ typedef enum {
     LC_BRIDGE_FRAME_MCP_RESPONSE,
     LC_BRIDGE_FRAME_MCP_NOTIFY,
     LC_BRIDGE_FRAME_MCP_ENDPOINTS_CHANGED,
-    LC_BRIDGE_FRAME_CHAT_STEP
+    LC_BRIDGE_FRAME_CHAT_STEP,
+    LC_BRIDGE_FRAME_AGENT_FAILOVER
 } LcBridgeFrameKind;
 
 /**
