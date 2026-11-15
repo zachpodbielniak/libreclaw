@@ -91,9 +91,23 @@ Sent when the agent's limit failover (=ai.fallbacks=) changes state: a turn star
 | =overrides=    | boolean | =false= when the body is text somebody other than the operator wrote -- one agent's message relayed to another -- so a =$OVERRIDE(...)= in it is left as text and not applied (since 0.28.0). Absent means honoured, as before. |
 | =message_id=   | string  | The daemon's id for the message (since 0.30.0). What =chat.steered= names. |
 | =steer=        | boolean | Ask for the message to be handed to the turn its session is already running instead of queued behind it (since 0.30.0). Honoured only with a =message_id=, and only from an agent whose =control.hello= listed ="steer"= in =features=. See "Steering" below. |
+| =channel=      | string  | Run the message in *another channel's* conversation: the turn uses that channel's session for =room_id= (keyed on =session_peer=) and its reply is posted there. Honoured only for a channel listed in =channels.clawtilla.inject_channels=; otherwise the message is dropped with a warning. Never steers, and never honours an =$OVERRIDE=. Since 0.30.4. |
 
 *** =control.hello= =features= (the clawtilla channel, since 0.30.0)
 A list of what this build does beyond the protocol version, by name. ="steer"= means a =chat.message_in= may carry =steer: true= and every one that does is answered with exactly one =chat.steered=. A daemon must not ask an agent that did not list it: an older agent takes the message as an ordinary turn and never answers, so the daemon would hold the message's description waiting for an answer that does not come.
+
+="inject"= (since 0.30.4) means a =chat.message_in= may carry =channel=. A daemon uses it to hand an agent the answer to something it asked a teammate *in the conversation it asked from* when that conversation is on another channel -- a Matrix room -- so the turn runs with that conversation behind it and answers in that room. Sent to an older agent the field is ignored and the message runs on the link, so a daemon must check for the feature first.
+
+*** What a turn tells the daemon about its conversation
+Each turn exports three variables to the AI CLI, and through it to the daemon's tools: =CLAWTILLA_ROOM_ID= (the room), and since 0.30.4 =CLAWTILLA_CHANNEL_ID= (the channel the room is on) and =CLAWTILLA_SESSION_PEER= (the counterparty the session is keyed on: the message's =session_peer=, or its sender). A room id alone does not name a session -- under the default routing a Matrix room is one session per sender -- so the last two are what let a daemon name this conversation again in a later =channel= frame.
+
+*** =channels.clawtilla.inject_channels=
+#+begin_src yaml
+channels:
+  clawtilla:
+    inject_channels: [matrix]
+#+end_src
+The channels a =chat.message_in= may name. Empty (the default) refuses all of them. The link is the daemon's; this list is the operator saying which of the agent's other channels the fleet may speak in. None of the target channel's own inbound filters run on such a message -- for Matrix: =require_mention=, =bot_users=, the =m.notice= rule -- because it did not arrive on that channel.
 
 *** =chat.steered= payload (the clawtilla channel, since 0.30.0)
 | Member       | Type   | Meaning |

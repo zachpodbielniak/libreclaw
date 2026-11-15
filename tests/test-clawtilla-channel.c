@@ -329,6 +329,73 @@ test_inbound_session_peer_reaches_the_message(void)
 }
 
 /*
+ * A frame for another channel's conversation is built as that channel's
+ * message (Since 0.30.4).
+ *
+ * The daemon hands back the answer to something an agent asked while it
+ * was answering on Matrix, and the turn has to run in that Matrix
+ * session: the app runs a message on the channel it names, so the name
+ * has to survive the link.  It carries the peer the session is keyed
+ * on, never steers (another channel answers no steer request), and
+ * never honours an override, since what it quotes is a peer's text.
+ */
+static void
+test_inbound_for_another_channel(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(LcClawtillaChannel) channel = NULL;
+    g_autoptr(JsonObject) hello = NULL;
+    InboundCapture capture = { 0 };
+
+    fixture_setup(&fixture);
+    capture.fixture = &fixture;
+
+    channel = lc_clawtilla_channel_new(fixture.socket_path, "chief");
+    g_signal_connect(channel, "message-received",
+                     G_CALLBACK(on_message_received), &capture);
+
+    lc_channel_connect_async(LC_CHANNEL(channel), NULL, NULL, NULL);
+    g_assert_true(pump_until(have_connection, &fixture, 2000));
+    hello = read_frame(&fixture, NULL);
+
+    write_frame(&fixture,
+        "{\"v\":1,\"kind\":\"chat.message_in\",\"payload\":{"
+        "\"channel\":\"matrix\",\"room_id\":\"!ops:example.org\","
+        "\"sender\":\"clawtilla\",\"session_peer\":\"@zach:example.org\","
+        "\"message_id\":\"m-1\",\"steer\":true,"
+        "\"body\":\"[clawtilla] 'worker' has answered.\""
+        "}}");
+
+    g_assert_true(pump_until(have_message, &capture, 2000));
+
+    g_assert_cmpstr(lc_inbound_message_get_channel_id(capture.received),
+                    ==, "matrix");
+    g_assert_cmpstr(lc_inbound_message_get_room_id(capture.received),
+                    ==, "!ops:example.org");
+    g_assert_cmpstr(lc_inbound_message_get_session_peer(capture.received),
+                    ==, "@zach:example.org");
+    g_assert_false(lc_inbound_message_get_steer(capture.received));
+    g_assert_false(lc_inbound_message_get_overrides_allowed(capture.received));
+    lc_inbound_message_free(capture.received);
+    capture.received = NULL;
+
+    /* An empty or own name is this channel, exactly as before. */
+    write_frame(&fixture,
+        "{\"v\":1,\"kind\":\"chat.message_in\",\"payload\":{"
+        "\"channel\":\"clawtilla\",\"room_id\":\"dm:chief:user\","
+        "\"sender\":\"user\",\"body\":\"hello\""
+        "}}");
+
+    g_assert_true(pump_until(have_message, &capture, 2000));
+    g_assert_cmpstr(lc_inbound_message_get_channel_id(capture.received),
+                    ==, "clawtilla");
+    g_assert_true(lc_inbound_message_get_overrides_allowed(capture.received));
+
+    lc_inbound_message_free(capture.received);
+    fixture_teardown(&fixture);
+}
+
+/*
  * The per-turn model and "overrides: false" reach the message.  A frame
  * without them is the frame every daemon before this sent: no model,
  * directives honoured.
@@ -690,6 +757,8 @@ main(int argc, char *argv[])
                     test_inbound_chat_becomes_a_message);
     g_test_add_func("/clawtilla-channel/inbound-session-peer",
                     test_inbound_session_peer_reaches_the_message);
+    g_test_add_func("/clawtilla-channel/inbound-for-another-channel",
+                    test_inbound_for_another_channel);
     g_test_add_func("/clawtilla-channel/inbound-model-and-overrides",
                     test_inbound_model_and_overrides_reach_the_message);
     g_test_add_func("/clawtilla-channel/steer", test_steer_request_and_answer);
