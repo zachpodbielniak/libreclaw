@@ -3569,6 +3569,28 @@ drain_next_message(LcSession *self)
                               lc_inbound_message_get_room_id(qm->msg));
 
     /*
+     * And which channel that room is on, and whose conversation it is
+     * (Since 0.30.4).  A room id alone does not name a session: under
+     * the default routing a Matrix room is one session per sender, so a
+     * daemon that wants to start a turn in *this* conversation later --
+     * to hand back the answer to something asked from it -- needs the
+     * peer the router keyed it on, and to know the room is not one of
+     * its own.  Set every turn, for the reason the room is.
+     */
+    if (self->ai_client != NULL) {
+        const gchar *peer = lc_inbound_message_get_session_peer(qm->msg);
+
+        if (peer == NULL)
+            peer = lc_inbound_message_get_sender_id(qm->msg);
+
+        ai_cli_client_set_env(self->ai_client, "CLAWTILLA_CHANNEL_ID",
+            lc_inbound_message_get_channel_id(qm->msg) != NULL
+                ? lc_inbound_message_get_channel_id(qm->msg) : "");
+        ai_cli_client_set_env(self->ai_client, "CLAWTILLA_SESSION_PEER",
+                              peer != NULL ? peer : "");
+    }
+
+    /*
      * A model for this turn only, for the same enqueue-versus-drain
      * reason: set when the message arrived, it would describe whichever
      * turn ran next, which for a busy session is another message's.  Put

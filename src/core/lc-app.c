@@ -5303,6 +5303,53 @@ check_restart_marker(LcApp *self)
     }
 }
 
+/*
+ * inject_target:
+ * @self: the app
+ * @msg: a message the clawtilla link delivered for another channel
+ *
+ * The channel a message from the clawtilla link runs on, when it names
+ * one that is not the link itself (Since 0.30.4).
+ *
+ * Everything downstream answers on the channel object a message was
+ * received from: the reply, the progress notes, an error.  So handing
+ * the message on as that channel's own is the whole of the mechanism --
+ * the session is the one the conversation there already has, and the
+ * answer goes to that room.
+ *
+ * Only a channel named in `channels.clawtilla.inject_channels`.  The
+ * link is the daemon's, and without the list anything that could write
+ * a frame on it could post through every channel this agent has; with
+ * it the operator has said which ones the fleet may speak in.
+ *
+ * Returns: (transfer none) (nullable): the channel, or %NULL to drop
+ */
+static LcChannel *
+inject_target(
+    LcApp            *self,
+    LcInboundMessage *msg
+){
+    const gchar *channel_id = lc_inbound_message_get_channel_id(msg);
+    GStrv allowed;
+
+    allowed = lc_config_get_channel_string_list(self->config, "clawtilla",
+                                                "inject_channels");
+
+    if (channel_id == NULL || allowed == NULL ||
+        !g_strv_contains((const gchar *const *)allowed, channel_id))
+    {
+        g_warning("clawtilla: a message for channel '%s' was dropped: it is "
+                  "not in channels.clawtilla.inject_channels",
+                  channel_id != NULL ? channel_id : "(none)");
+        return NULL;
+    }
+
+    if (self->channel_manager == NULL)
+        return NULL;
+
+    return lc_channel_manager_get_channel(self->channel_manager, channel_id);
+}
+
 static void
 on_message_received(
     LcChannelManager *manager,
@@ -5314,6 +5361,24 @@ on_message_received(
     LcHooks *hooks;
 
     (void)manager;
+
+    /*
+     * A message the daemon delivered for another channel's conversation
+     * runs as that channel's from here on: see inject_target().
+     */
+    if (LC_IS_CLAWTILLA_CHANNEL(channel) &&
+        g_strcmp0(lc_inbound_message_get_channel_id(msg), "clawtilla") != 0)
+    {
+        LcChannel *target = inject_target(self, msg);
+
+        if (target == NULL) {
+            g_warning("clawtilla: no channel '%s' to run a message on",
+                      lc_inbound_message_get_channel_id(msg));
+            return;
+        }
+
+        channel = target;
+    }
 
     /* Audit: record inbound message */
     if (self->audit_log != NULL) {

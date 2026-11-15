@@ -132,6 +132,16 @@ send_hello(LcClawtillaChannel *self, GError **error)
         JsonArray *features = json_array_new();
 
         json_array_add_string_element(features, "steer");
+
+        /*
+         * "inject": a chat.message_in may name another `channel`, and
+         * the turn it starts runs in that channel's session and answers
+         * there (Since 0.30.4).  Sent to an older agent the field would
+         * be ignored and the message would run -- and be answered -- on
+         * this link, in a session holding nothing of the conversation
+         * it was meant for.
+         */
+        json_array_add_string_element(features, "inject");
         json_object_set_array_member(payload, "features", features);
     }
 
@@ -160,9 +170,26 @@ handle_chat_message(LcClawtillaChannel *self, JsonObject *payload)
     const gchar *session_peer = NULL;
     const gchar *model = NULL;
     const gchar *message_id = NULL;
+    const gchar *channel = NULL;
 
     if (payload == NULL)
         return;
+
+    /*
+     * Another channel's conversation (Since 0.30.4).  The daemon hands
+     * an agent the answer to something it asked a teammate, and the
+     * agent asked while answering somebody on Matrix: the turn that
+     * answer starts belongs in that Matrix session, with the
+     * conversation behind it, and its reply belongs in that room.  The
+     * message is built *as* that channel's, and the app runs it there
+     * if `channels.clawtilla.inject_channels` allows the channel -- see
+     * on_message_received().  An empty name is this channel, as before.
+     */
+    if (json_object_has_member(payload, "channel"))
+        channel = json_object_get_string_member(payload, "channel");
+    if (channel != NULL && (*channel == '\0' ||
+                            g_strcmp0(channel, "clawtilla") == 0))
+        channel = NULL;
 
     if (json_object_has_member(payload, "room_id"))
         room_id = json_object_get_string_member(payload, "room_id");
@@ -185,7 +212,7 @@ handle_chat_message(LcClawtillaChannel *self, JsonObject *payload)
     if (body == NULL)
         return;
 
-    message = lc_inbound_message_new("clawtilla",
+    message = lc_inbound_message_new(channel != NULL ? channel : "clawtilla",
                                      sender_id != NULL ? sender_id : "clawtilla",
                                      sender_name,
                                      room_id,
@@ -221,6 +248,10 @@ handle_chat_message(LcClawtillaChannel *self, JsonObject *payload)
                                                      TRUE))
         lc_inbound_message_set_overrides_allowed(message, FALSE);
 
+    /* Never in another channel's conversation: it quotes a peer. */
+    if (channel != NULL)
+        lc_inbound_message_set_overrides_allowed(message, FALSE);
+
     /*
      * The daemon's id for the message, and whether it asked for the
      * message to steer the turn already running in its session.  The
@@ -229,7 +260,8 @@ handle_chat_message(LcClawtillaChannel *self, JsonObject *payload)
      * be no way to say what became of it.
      */
     lc_inbound_message_set_message_id(message, message_id);
-    if (message_id != NULL &&
+    /* Only on this link: another channel answers no steer request. */
+    if (message_id != NULL && channel == NULL &&
         json_object_get_boolean_member_with_default(payload, "steer", FALSE))
         lc_inbound_message_set_steer(message, TRUE);
 
