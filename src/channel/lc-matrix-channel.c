@@ -59,6 +59,14 @@ struct _LcMatrixChannel
     gboolean        require_mention;
     GStrv           rooms;
     GStrv           allowed_without_mention;
+
+    /*
+     * Other bots, and how many of their messages in a row each room has
+     * been answered (room_id -> GUINT).  See admit_sender().
+     */
+    GStrv           bot_users;
+    guint           max_bot_replies;
+    GHashTable     *bot_runs;
     gsize           reply_context_limit;
     guint           upload_deadline_s; /* wall-clock bound on one
                                         * outbound media upload */
@@ -1537,6 +1545,100 @@ try_attach_media(
 }
 
 /* ========================================================================= */
+/* Bots answering bots                                                       */
+/* ========================================================================= */
+
+/* How many of a bot's messages in a row are answered, unless configured. */
+#define DEFAULT_MAX_BOT_REPLIES    (3)
+
+/*
+ * sender_is_bot:
+ *
+ * Whether @sender is one of the accounts named in `bot_users`.
+ */
+static gboolean
+sender_is_bot(
+    LcMatrixChannel *self,
+    const gchar     *sender
+){
+    guint i;
+
+    if (self->bot_users == NULL || sender == NULL)
+        return FALSE;
+
+    for (i = 0; self->bot_users[i] != NULL; i++) {
+        if (g_strcmp0(self->bot_users[i], sender) == 0)
+            return TRUE;
+    }
+
+    return FALSE;
+}
+
+/*
+ * admit_sender:
+ *
+ * Whether a message from @sender in @room_id may start a turn, as far
+ * as "two bots answering each other" goes.
+ *
+ * Two agents in one room each answer what the other wrote, and nothing
+ * in Matrix ends that: every reply is a new message, and a message is
+ * what wakes the other one.  `require_mention` does not help once the
+ * two name each other, and a room in `allowed_without_mention` has not
+ * even that.  The only thing that tells a loop from a conversation is
+ * who is in it, so the accounts that are bots are named (`bot_users`),
+ * and a room answers at most `max_bot_replies` of their messages in a
+ * row.  Anybody else writing in the room -- a person -- starts the
+ * count again, whether or not that message was for this bot.
+ *
+ * Counted when @count is %TRUE, which the caller passes only for a
+ * message that got past every other filter: a bot's remark that never
+ * mentioned us was not answered and must not use up the allowance.
+ */
+static gboolean
+admit_sender(
+    LcMatrixChannel *self,
+    const gchar     *room_id,
+    const gchar     *sender,
+    gboolean         count
+){
+    guint run;
+
+    if (room_id == NULL)
+        return TRUE;
+
+    if (!sender_is_bot(self, sender)) {
+        g_hash_table_remove(self->bot_runs, room_id);
+        return TRUE;
+    }
+
+    if (self->max_bot_replies == 0)
+        return TRUE;
+
+    run = GPOINTER_TO_UINT(g_hash_table_lookup(self->bot_runs, room_id));
+
+    if (run >= self->max_bot_replies) {
+        /* Said once, at the message that would have been one too many. */
+        if (count && run == self->max_bot_replies) {
+            g_message("matrix-channel: not answering %s in %s: %u of its "
+                      "messages in a row have been answered and nobody "
+                      "else has spoken (max_bot_replies); a person "
+                      "writing in the room starts it again",
+                      sender, room_id, run);
+            g_hash_table_replace(self->bot_runs, g_strdup(room_id),
+                                 GUINT_TO_POINTER(run + 1));
+        }
+
+        return FALSE;
+    }
+
+    if (count)
+        g_hash_table_replace(self->bot_runs, g_strdup(room_id),
+                             GUINT_TO_POINTER(run + 1));
+
+    return TRUE;
+}
+
+/* ========================================================================= */
 /* Timeline event processing                                                 */
 /* ========================================================================= */
 
@@ -1602,6 +1704,21 @@ process_timeline_events(
         if (content == NULL)
             continue;
 
+        /*
+         * A notice is never answered.  m.notice is what the Matrix
+         * specification gives automated senders for exactly this: "bots
+         * should not respond to m.notice", so that two of them cannot
+         * set each other off.  It is also what a report *about* a
+         * conversation is sent as -- clawtilla posts its cross-talk
+         * summaries this way -- and answering one starts the
+         * conversation it was reporting on again.
+         */
+        if (g_strcmp0(json_object_get_string_member_with_default(
+                          content, "msgtype", NULL), "m.notice") == 0) {
+            g_debug("matrix-channel: skipping m.notice from %s\n", sender);
+            continue;
+        }
+
         body = json_object_get_string_member(content, "body");
         if (body == NULL)
             continue;
@@ -1640,6 +1757,14 @@ process_timeline_events(
         }
 
         g_debug("matrix-channel: candidate msg from %s: \"%s\"\n", sender, body);
+
+        /*
+         * A person speaking starts the room's bot count again, and a
+         * bot past its allowance is dropped here, before anything is
+         * spent on it.  Asked without counting: see admit_sender().
+         */
+        if (!admit_sender(self, room_id, sender, FALSE))
+            continue;
 
         /*
          * When the message is a Matrix reply, the body starts with a
@@ -1786,6 +1911,9 @@ process_timeline_events(
          * msgtype is not a media type.
          */
         try_attach_media(self, content, event_id, msg);
+
+        /* Past every filter, so this one is being answered: counted. */
+        admit_sender(self, room_id, sender, TRUE);
 
         g_signal_emit_by_name(LC_CHANNEL(self), "message-received", msg);
         lc_inbound_message_free(msg);
@@ -3625,6 +3753,8 @@ lc_matrix_channel_finalize(GObject *object)
     g_free(self->since_token);
     g_strfreev(self->rooms);
     g_strfreev(self->allowed_without_mention);
+    g_strfreev(self->bot_users);
+    g_hash_table_unref(self->bot_runs);
     g_hash_table_unref(self->display_name_cache);
     g_clear_pointer(&self->attachments_config, lc_attachments_config_free);
     g_clear_pointer(&self->pending_text, g_queue_free);
@@ -3652,6 +3782,10 @@ lc_matrix_channel_init(LcMatrixChannel *self)
     self->require_mention     = FALSE;
     self->rooms               = NULL;
     self->allowed_without_mention = NULL;
+    self->bot_users           = NULL;
+    self->max_bot_replies     = DEFAULT_MAX_BOT_REPLIES;
+    self->bot_runs            = g_hash_table_new_full(
+        g_str_hash, g_str_equal, g_free, NULL);
     self->soup                = NULL;
     self->since_token         = NULL;
     self->state               = LC_CHANNEL_STATE_DISCONNECTED;
@@ -3744,6 +3878,40 @@ lc_matrix_channel_set_allowed_without_mention(
 
     g_strfreev(self->allowed_without_mention);
     self->allowed_without_mention = g_strdupv((gchar **)rooms);
+}
+
+void
+lc_matrix_channel_set_bot_users(
+    LcMatrixChannel    *self,
+    const gchar *const *user_ids
+){
+    g_return_if_fail(LC_IS_MATRIX_CHANNEL(self));
+
+    g_strfreev(self->bot_users);
+    self->bot_users = g_strdupv((gchar **)user_ids);
+}
+
+void
+lc_matrix_channel_set_max_bot_replies(
+    LcMatrixChannel *self,
+    guint            max_bot_replies
+){
+    g_return_if_fail(LC_IS_MATRIX_CHANNEL(self));
+
+    self->max_bot_replies = max_bot_replies;
+}
+
+void
+lc_matrix_channel_process_timeline(
+    LcMatrixChannel *self,
+    const gchar     *room_id,
+    JsonArray       *events
+){
+    g_return_if_fail(LC_IS_MATRIX_CHANNEL(self));
+    g_return_if_fail(room_id != NULL);
+    g_return_if_fail(events != NULL);
+
+    process_timeline_events(self, room_id, events, NULL);
 }
 
 void

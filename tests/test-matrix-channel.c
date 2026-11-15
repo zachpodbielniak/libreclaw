@@ -423,6 +423,180 @@ test_resolve_mentions_no_at_prefix(void)
 }
 
 /* ========================================================================= */
+/* /matrix-channel/inbound                                                   */
+/*                                                                           */
+/* What may start a turn, through lc_matrix_channel_process_timeline(): the  */
+/* same filters the sync loop runs, without a homeserver.                    */
+/* ========================================================================= */
+
+/* Counts what the channel hands on. */
+static void
+on_inbound(LcChannel *channel, LcInboundMessage *message, gpointer user_data)
+{
+    guint *received = user_data;
+
+    UNUSED(channel);
+    UNUSED(message);
+
+    (*received)++;
+}
+
+/* One m.room.message from @sender, as /sync delivers it. */
+static void
+feed(LcMatrixChannel *ch, const gchar *room, const gchar *sender,
+     const gchar *msgtype, const gchar *body)
+{
+    static guint serial = 0;
+    g_autoptr(JsonBuilder) builder = json_builder_new();
+    g_autoptr(JsonNode) root = NULL;
+    g_autofree gchar *event_id = g_strdup_printf("$event%u", serial++);
+
+    json_builder_begin_array(builder);
+    json_builder_begin_object(builder);
+    json_builder_set_member_name(builder, "type");
+    json_builder_add_string_value(builder, "m.room.message");
+    json_builder_set_member_name(builder, "event_id");
+    json_builder_add_string_value(builder, event_id);
+    json_builder_set_member_name(builder, "sender");
+    json_builder_add_string_value(builder, sender);
+    json_builder_set_member_name(builder, "content");
+    json_builder_begin_object(builder);
+    json_builder_set_member_name(builder, "msgtype");
+    json_builder_add_string_value(builder, msgtype);
+    json_builder_set_member_name(builder, "body");
+    json_builder_add_string_value(builder, body);
+    json_builder_end_object(builder);
+    json_builder_end_object(builder);
+    json_builder_end_array(builder);
+
+    root = json_builder_get_root(builder);
+    lc_matrix_channel_process_timeline(ch, room, json_node_get_array(root));
+}
+
+/* A channel that answers everything in every room, and a counter on it. */
+static LcMatrixChannel *
+inbound_channel(guint *received)
+{
+    LcMatrixChannel *ch = lc_matrix_channel_new(
+        "https://matrix.example.com", "@alpha:example.com", "token", FALSE);
+
+    g_signal_connect(ch, "message-received", G_CALLBACK(on_inbound),
+                     received);
+
+    return ch;
+}
+
+/*
+ * m.notice is what a bot's report is sent as, and the specification says
+ * bots do not answer one.  clawtilla posts its cross-talk summaries this
+ * way; an agent that answered them would restart the conversation the
+ * summary was about.
+ */
+static void
+test_a_notice_is_never_answered(void)
+{
+    guint received = 0;
+    g_autoptr(LcMatrixChannel) ch = inbound_channel(&received);
+
+    feed(ch, "!room:example.com", "@beta:example.com", "m.notice",
+         "@alpha:example.com asked beta about the build; it passed.");
+    g_assert_cmpuint(received, ==, 0);
+
+    /* The same words as an ordinary message are answered. */
+    feed(ch, "!room:example.com", "@beta:example.com", "m.text",
+         "@alpha:example.com the build passed.");
+    g_assert_cmpuint(received, ==, 1);
+
+    /* And our own messages never were. */
+    feed(ch, "!room:example.com", "@alpha:example.com", "m.text", "ok");
+    g_assert_cmpuint(received, ==, 1);
+}
+
+/*
+ * Two bots in a room: three of the other's messages in a row are
+ * answered and the fourth is not, however long it keeps trying -- and a
+ * person saying anything starts it again.
+ */
+static void
+test_bots_are_answered_so_many_times(void)
+{
+    const gchar *bots[] = { "@beta:example.com", NULL };
+    guint received = 0;
+    g_autoptr(LcMatrixChannel) ch = inbound_channel(&received);
+    guint i;
+
+    lc_matrix_channel_set_bot_users(ch, bots);
+
+    for (i = 0; i < 20; i++)
+        feed(ch, "!room:example.com", "@beta:example.com", "m.text",
+             "Thanks, noted!");
+
+    g_assert_cmpuint(received, ==, 3);
+
+    /* Another room has an allowance of its own. */
+    feed(ch, "!other:example.com", "@beta:example.com", "m.text", "Hello.");
+    g_assert_cmpuint(received, ==, 4);
+
+    /* A person speaks; the bot is answered again, three more times. */
+    feed(ch, "!room:example.com", "@zach:example.com", "m.text", "carry on");
+    g_assert_cmpuint(received, ==, 5);
+
+    for (i = 0; i < 20; i++)
+        feed(ch, "!room:example.com", "@beta:example.com", "m.text",
+             "Thanks again!");
+
+    g_assert_cmpuint(received, ==, 8);
+
+    /* The limit is a setting, and 0 turns it off. */
+    lc_matrix_channel_set_max_bot_replies(ch, 0);
+    feed(ch, "!room:example.com", "@beta:example.com", "m.text", "Still here.");
+    g_assert_cmpuint(received, ==, 9);
+}
+
+/*
+ * Only a message that was answered uses the allowance.  With mentions
+ * required, a bot chatting in the room without naming us costs nothing
+ * -- and must not leave us deaf to the one message that does.
+ */
+static void
+test_an_unanswered_bot_is_not_counted(void)
+{
+    const gchar *bots[] = { "@beta:example.com", NULL };
+    guint received = 0;
+    g_autoptr(LcMatrixChannel) ch = inbound_channel(&received);
+    guint i;
+
+    lc_matrix_channel_set_bot_users(ch, bots);
+    lc_matrix_channel_set_require_mention(ch, TRUE);
+
+    for (i = 0; i < 10; i++)
+        feed(ch, "!room:example.com", "@beta:example.com", "m.text",
+             "Thinking out loud.");
+
+    g_assert_cmpuint(received, ==, 0);
+
+    for (i = 0; i < 10; i++)
+        feed(ch, "!room:example.com", "@beta:example.com", "m.text",
+             "@alpha:example.com what do you think?");
+
+    g_assert_cmpuint(received, ==, 3);
+}
+
+/* With nobody named a bot, nothing is limited: the default is harmless. */
+static void
+test_no_bot_users_no_limit(void)
+{
+    guint received = 0;
+    g_autoptr(LcMatrixChannel) ch = inbound_channel(&received);
+    guint i;
+
+    for (i = 0; i < 10; i++)
+        feed(ch, "!room:example.com", "@beta:example.com", "m.text", "Hi.");
+
+    g_assert_cmpuint(received, ==, 10);
+}
+
+/* ========================================================================= */
 /* /matrix-channel/smart-reply                                               */
 /*                                                                           */
 /* The smart-reply decision is made inside the static                        */
@@ -3603,6 +3777,14 @@ main(int argc, char *argv[])
                     test_send_plain_text_held_across_reconnect);
     g_test_add_func("/matrix-channel/send/queued-text-fails-on-disconnect",
                     test_send_queued_text_fails_on_disconnect);
+    g_test_add_func("/matrix-channel/inbound/a-notice-is-never-answered",
+                    test_a_notice_is_never_answered);
+    g_test_add_func("/matrix-channel/inbound/bots-are-answered-so-many-times",
+                    test_bots_are_answered_so_many_times);
+    g_test_add_func("/matrix-channel/inbound/an-unanswered-bot-is-not-counted",
+                    test_an_unanswered_bot_is_not_counted);
+    g_test_add_func("/matrix-channel/inbound/no-bot-users-no-limit",
+                    test_no_bot_users_no_limit);
     g_test_add_func("/matrix-channel/send/queue-sheds-oldest-when-full",
                     test_send_queue_sheds_oldest_when_full);
 

@@ -92,6 +92,9 @@ channels:
     reply_context_limit: 500       # max chars of quoted message in replies (0 = unlimited)
     allowed_without_mention:
       - "!dm-room:example.com"
+    bot_users:                     # other bots in these rooms
+      - "@otherbot:example.com"
+    max_bot_replies: 3             # their messages answered in a row (0 = no limit)
 #+end_src
 
 *** Configuration Options
@@ -107,13 +110,15 @@ channels:
 | =require_mention=         | boolean         | no       | =false= | Only respond to messages that mention the bot                                                                                                                                                                                                                                                                    |
 | =reply_context_limit=     | integer         | no       | =500=   | Max characters of the original message to include when a user replies. Set to =0= for unlimited. See [[#reply-context][Reply Context]].                                                                                                                                                                          |
 | =allowed_without_mention= | list            | no       | ---     | Rooms where the bot responds to all messages regardless of mention                                                                                                                                                                                                                                               |
+| =bot_users=               | list            | no       | ---     | Matrix user ids of other bots that share rooms with this one. Their messages are answered like anybody's, but only =max_bot_replies= in a row per room. Since 0.30.3. See [[#bots-answering-bots][Bots Answering Bots]]. |
+| =max_bot_replies=         | integer         | no       | =3=     | How many messages from =bot_users= a room answers in a row before it stops; anybody else writing in the room starts the count again. =0= disables the limit. Since 0.30.3. |
 
 *** How It Works
 1. *Initial sync*: On connect, the bot performs a Matrix =/sync= call to establish a =since= token. Historical messages from this initial sync are skipped (no backfill).
 
 2. *Long-poll loop*: After the initial sync, the bot enters a long-poll loop using =/sync?since=<token>&timeout=30000=. New =m.room.message= events are parsed and emitted as =LcInboundMessage= signals.
 
-3. *Filtering*: If =require_mention= is =true=, messages that do not contain the bot's user ID are silently dropped, except in rooms listed in =allowed_without_mention=.
+3. *Filtering*: The bot's own messages are skipped, and so is every =m.notice= (Since 0.30.3; see [[#bots-answering-bots][Bots Answering Bots]]). If =require_mention= is =true=, messages that do not contain the bot's user ID are silently dropped, except in rooms listed in =allowed_without_mention=.
 
 4. *Sending responses*: Outbound messages are sent via HTTP PUT to the Matrix =/send= endpoint. If =html_body= is present, the message includes =formatted_body= with =org.matrix.custom.html= format. User mentions are included in the =m.mentions= field.
 
@@ -185,6 +190,18 @@ The =require_mention= option is useful in group rooms where you do not want the 
 - The bot only processes messages containing its user ID (e.g., =@mybot:example.com=)
 - DM rooms can be added to =allowed_without_mention= so the bot always responds there
 - The mention text is stripped from the message body before passing it to the AI
+
+*** Bots Answering Bots
+:PROPERTIES:
+:CUSTOM_ID: bots-answering-bots
+:END:
+
+Two bots in one room answer each other until something stops them: every reply is a new message, and a message is what wakes the other one. Nothing in Matrix ends that. =require_mention= does not help once the two name each other, and a room in =allowed_without_mention= has not even that. Two rules do (Since 0.30.3):
+
+- *A notice is never answered.* =m.notice= is the message type the Matrix specification gives automated senders so that bots do not set each other off, and a bot "should not respond" to one. LibreClaw drops them before any other filter. This is also what a report /about/ a conversation is sent as --- clawtilla posts its cross-talk summaries into a Matrix room this way --- and answering one would restart the conversation it reported on. LibreClaw's own replies are =m.text=, so this rule alone does not stop two LibreClaw agents.
+- *A bot is answered only so many times in a row.* Name the other automated accounts in =bot_users=. Each room answers at most =max_bot_replies= (default 3) of their messages in a row; the next is dropped, with one line in the log saying so. Anybody else writing in the room --- a person, whether or not the message was for this bot --- starts the count again. Only a message that got past the other filters is counted, so a bot chatting in a mention-only room without naming this one uses none of the allowance.
+
+Without =bot_users= nothing is limited: LibreClaw cannot tell a bot from a person by its Matrix id, so the accounts have to be named. clawtilla fills the list in for a fleet's own agents.
 
 *** Example: Full Matrix Setup
 #+begin_src yaml

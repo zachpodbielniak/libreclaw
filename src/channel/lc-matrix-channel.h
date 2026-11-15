@@ -74,6 +74,65 @@ lc_matrix_channel_set_allowed_without_mention(
 );
 
 /**
+ * lc_matrix_channel_set_bot_users:
+ * @self: an #LcMatrixChannel
+ * @user_ids: (array zero-terminated=1) (nullable): a %NULL-terminated
+ *   array of Matrix user ids that are bots, or %NULL for none
+ *
+ * Names the other automated accounts this one shares rooms with
+ * (`channels.matrix.bot_users`).  Their messages are answered like
+ * anybody's, but only so many in a row: see
+ * lc_matrix_channel_set_max_bot_replies().
+ *
+ * Since: 0.30.3
+ */
+void
+lc_matrix_channel_set_bot_users(
+    LcMatrixChannel    *self,
+    const gchar *const *user_ids
+);
+
+/**
+ * lc_matrix_channel_set_max_bot_replies:
+ * @self: an #LcMatrixChannel
+ * @max_bot_replies: how many messages from `bot_users` a room answers
+ *   in a row, or 0 for no limit
+ *
+ * Two bots in one room answer each other until something stops them.
+ * A room answers at most this many messages from the accounts in
+ * `bot_users` in a row; anybody else writing in the room starts the
+ * count again.  The default is 3 (`channels.matrix.max_bot_replies`).
+ *
+ * Since: 0.30.3
+ */
+void
+lc_matrix_channel_set_max_bot_replies(
+    LcMatrixChannel *self,
+    guint            max_bot_replies
+);
+
+/**
+ * lc_matrix_channel_process_timeline:
+ * @self: an #LcMatrixChannel
+ * @room_id: the room the events are from
+ * @events: a JSON array of Matrix timeline events
+ *
+ * Runs one room's timeline events through the inbound filters --
+ * own messages, notices, empty bodies, bots past their allowance,
+ * mentions -- and emits #LcChannel::message-received for each one that
+ * passes, exactly as the sync loop does.  For tests, which otherwise
+ * need a homeserver to reach any of it.
+ *
+ * Since: 0.30.3
+ */
+void
+lc_matrix_channel_process_timeline(
+    LcMatrixChannel *self,
+    const gchar     *room_id,
+    JsonArray       *events
+);
+
+/**
  * lc_matrix_channel_set_require_mention:
  * @self: an #LcMatrixChannel
  * @require_mention: %TRUE to only process messages that mention the bot

@@ -2614,6 +2614,16 @@ apply_config_reload(LcApp *self)
             lc_matrix_channel_set_allowed_without_mention(
                 matrix, (const gchar *const *)exempt);
 
+            /* Other bots, and how many of their messages get an answer. */
+            lc_matrix_channel_set_bot_users(
+                matrix,
+                (const gchar *const *)lc_config_get_channel_string_list(
+                    self->config, "matrix", "bot_users"));
+            lc_matrix_channel_set_max_bot_replies(
+                matrix,
+                (guint)MAX(lc_config_get_channel_int(
+                    self->config, "matrix", "max_bot_replies", 3), 0));
+
             limit = lc_config_get_channel_int(
                 self->config, "matrix", "reply_context_limit", 500);
             if (limit >= 0)
@@ -3351,6 +3361,20 @@ lc_app_run(LcApp *self)
             if (exempt_rooms != NULL)
                 lc_matrix_channel_set_allowed_without_mention(
                     matrix, (const gchar *const *)exempt_rooms);
+        }
+
+        /* optional: other bots, answered only so many times in a row */
+        {
+            GStrv bot_users;
+
+            bot_users = lc_config_get_channel_string_list(
+                self->config, "matrix", "bot_users");
+            lc_matrix_channel_set_bot_users(
+                matrix, (const gchar *const *)bot_users);
+            lc_matrix_channel_set_max_bot_replies(
+                matrix,
+                (guint)MAX(lc_config_get_channel_int(
+                    self->config, "matrix", "max_bot_replies", 3), 0));
         }
 
         /* optional: reply context truncation limit */
