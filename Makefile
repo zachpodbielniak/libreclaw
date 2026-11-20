@@ -247,7 +247,7 @@ include rules.mk
 # Build bundled dependencies
 $(AI_GLIB_STATIC):
 	@echo "Building ai-glib..."
-	$(MAKE) -C $(AI_GLIB_DIR) static DEBUG=0
+	$(MAKE) -C $(AI_GLIB_DIR) static DEBUG=0 HAVE_ONNXRUNTIME=$(HAVE_ONNXRUNTIME)
 
 $(HTMX_GLIB_STATIC):
 	@echo "Building htmx-glib..."

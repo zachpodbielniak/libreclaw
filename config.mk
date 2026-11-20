@@ -7,7 +7,7 @@
 PROJECT_NAME = libreclaw
 VERSION_MAJOR = 0
 VERSION_MINOR = 30
-VERSION_MICRO = 4
+VERSION_MICRO = 5
 VERSION = $(VERSION_MAJOR).$(VERSION_MINOR).$(VERSION_MICRO)
 
 # Installation paths
@@ -74,6 +74,21 @@ AI_GLIB_CFLAGS = -I$(AI_GLIB_DIR)/src -I$(AI_GLIB_OUTDIR)
 # ai-glib's .pc requires that PKG_DEPS does not already cover (its voice
 # code uses GStreamer, its markup libxml2), as YAML_GLIB_LIBS does for yaml.
 AI_GLIB_LIBS = $(AI_GLIB_STATIC) $(shell pkg-config --libs libxml-2.0 gstreamer-1.0 gstreamer-app-1.0)
+
+# onnxruntime, which ai-glib >= 0.13 links when it finds it (its
+# AiOnnxSpeakerEmbedder: voiceprints computed in process).  The archive
+# then references Ort* symbols, and liblc's .so -- which the GIR scanner
+# links -- fails on OrtGetApiBase unless the library is on our line too.
+#
+# The same question ai-glib's config.mk asks, with the same variable, and
+# the answer is handed down to ai-glib's build (see the Makefile) so the
+# two cannot disagree: HAVE_ONNXRUNTIME=0 builds both without it on a
+# host that has it.  Fedora: onnxruntime-devel.
+HAVE_ONNXRUNTIME ?= $(shell pkg-config --exists libonnxruntime 2>/dev/null && echo 1 || echo 0)
+
+ifeq ($(HAVE_ONNXRUNTIME),1)
+AI_GLIB_LIBS += $(shell pkg-config --libs libonnxruntime)
+endif
 
 # yaml-glib (bundled under deps/yaml-glib, built as static lib)
 YAML_GLIB_DIR = deps/yaml-glib
