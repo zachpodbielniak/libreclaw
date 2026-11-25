@@ -288,6 +288,7 @@ enum {
     SIGNAL_TURN_STARTED,
     SIGNAL_TURN_STEP,
     SIGNAL_MESSAGE_STEERED,
+    SIGNAL_TURN_FINISHED,
     N_SIGNALS
 };
 
@@ -1112,6 +1113,27 @@ lc_session_class_init(LcSessionClass *klass)
         G_TYPE_STRING,
         G_TYPE_STRING,
         G_TYPE_BOOLEAN);
+
+    /**
+     * LcSession::turn-finished:
+     * @self: the session
+     *
+     * Emitted when a turn has ended and its caller has been answered,
+     * after the next queued message (if any) has been started -- so
+     * lc_session_is_busy() says, from a handler, whether the session is
+     * free.  #LcSessionManager answers the messages waiting for a
+     * session from here.  Not emitted for a turn a failover sent back
+     * to the queue, which has not ended.
+     *
+     * Since: 0.30.9
+     */
+    signals[SIGNAL_TURN_FINISHED] = g_signal_new(
+        "turn-finished",
+        G_TYPE_FROM_CLASS(klass),
+        G_SIGNAL_RUN_LAST,
+        0, NULL, NULL, NULL,
+        G_TYPE_NONE,
+        0);
 }
 
 static void
@@ -3457,6 +3479,8 @@ on_internal_process_finish(
 
     /* Process the next queued message, if any */
     drain_next_message(self);
+
+    g_signal_emit(self, signals[SIGNAL_TURN_FINISHED], 0);
 }
 
 /*
@@ -4129,6 +4153,20 @@ lc_session_is_expired(LcSession *self,
     elapsed_seconds = now - self->last_activity;
 
     return elapsed_seconds > ((gint64)timeout_minutes * 60);
+}
+
+/*
+ * lc_session_is_busy:
+ * @self: an #LcSession
+ *
+ * Returns: %TRUE if a turn is running or queued
+ */
+gboolean
+lc_session_is_busy(LcSession *self)
+{
+    g_return_val_if_fail(LC_IS_SESSION(self), FALSE);
+
+    return self->processing || !g_queue_is_empty(self->message_queue);
 }
 
 /*

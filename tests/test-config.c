@@ -1669,22 +1669,27 @@ test_session_manager_set_limits(void)
     g_assert_nonnull(lc_session_manager_get_or_create(mgr, "s5"));
     g_assert_cmpuint(lc_session_manager_get_count(mgr), ==, 5);
 
-    /* At max=5, creating a 6th should fail (no expired to reap) */
-    g_assert_null(lc_session_manager_get_or_create(mgr, "s6"));
-
-    /* Raise the limit */
-    lc_session_manager_set_max_sessions(mgr, 10);
-
-    /* Now we can create more */
+    /* At max=5, a 6th parks the least recently used idle one */
     g_assert_nonnull(lc_session_manager_get_or_create(mgr, "s6"));
+    g_assert_cmpuint(lc_session_manager_get_count(mgr), ==, 5);
+    g_assert_null(lc_session_manager_get(mgr, "s1"));
+
+    /* Raise the limit: room without parking anything */
+    lc_session_manager_set_max_sessions(mgr, 10);
+    g_assert_nonnull(lc_session_manager_get_or_create(mgr, "s7"));
     g_assert_cmpuint(lc_session_manager_get_count(mgr), ==, 6);
+    g_assert_nonnull(lc_session_manager_get(mgr, "s2"));
 
-    /* Lower the limit: existing sessions are kept, but no new ones */
+    /* Lower the limit: existing sessions are kept until a new one needs
+     * room, which then parks as many as it takes to fit */
     lc_session_manager_set_max_sessions(mgr, 3);
-    g_assert_null(lc_session_manager_get_or_create(mgr, "s7"));
-
-    /* Existing sessions still accessible */
-    g_assert_nonnull(lc_session_manager_get(mgr, "s1"));
+    g_assert_cmpuint(lc_session_manager_get_count(mgr), ==, 6);
+    g_assert_nonnull(lc_session_manager_get_or_create(mgr, "s8"));
+    g_assert_cmpuint(lc_session_manager_get_count(mgr), ==, 3);
+    g_assert_nonnull(lc_session_manager_get(mgr, "s6"));
+    g_assert_nonnull(lc_session_manager_get(mgr, "s7"));
+    g_assert_nonnull(lc_session_manager_get(mgr, "s8"));
+    g_assert_null(lc_session_manager_get(mgr, "s2"));
 
     /* Timeout setter doesn't crash (functional test requires reap) */
     lc_session_manager_set_timeout_minutes(mgr, 60);

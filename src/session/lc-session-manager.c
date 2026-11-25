@@ -83,7 +83,46 @@ struct _LcSessionManager
                                       * the LcSession default */
     LcDatabase     *database;         /* optional SQLite backend */
     guint           reap_timer_id;
+
+    /*
+     * The session limit (Since 0.30.9).  A full table used to refuse the
+     * next session, and lc-app dropped the message that wanted it.  Now
+     * the least recently used session nobody is using makes room: it is
+     * parked -- its conversation kept, here and in every save -- and its
+     * key resumes it the next time it is asked for, exactly as a restart
+     * would.  Only when every session is in use does a caller wait, and
+     * waiting is a queue (waiters), answered as turns finish.
+     */
+    GHashTable     *parked;           /* gchar* -> LcDbSession* (owned) */
+    GHashTable     *used;             /* gchar* -> guint64* use stamp */
+    guint64         use_clock;
+    GQueue         *waiters;          /* LcSessionWaiter* (owned) */
+    guint           retry_source_id;
 };
+
+/*
+ * LcSessionWaiter:
+ *
+ * A caller that found every session in use, waiting for one.
+ */
+typedef struct {
+    gchar              *session_key;
+    LcSessionReadyFunc  func;
+    gpointer            user_data;
+    GDestroyNotify      destroy;
+} LcSessionWaiter;
+
+static void
+lc_session_waiter_free(LcSessionWaiter *w)
+{
+    if (w == NULL)
+        return;
+
+    if (w->destroy != NULL)
+        w->destroy(w->user_data);
+    g_free(w->session_key);
+    g_slice_free(LcSessionWaiter, w);
+}
 
 /*
  * Lifecycle signals (Since 0.25.0).
@@ -135,7 +174,25 @@ lc_session_manager_dispose(GObject *object)
         self->reap_timer_id = 0;
     }
 
+    if (self->retry_source_id > 0) {
+        lc_source_remove(self->retry_source_id);
+        self->retry_source_id = 0;
+    }
+
+    /* Nobody is left to answer them: their destroy notifies only */
+    if (self->waiters != NULL) {
+        if (!g_queue_is_empty(self->waiters))
+            g_warning("Session manager going away with %u message(s) "
+                      "still waiting for a session",
+                      g_queue_get_length(self->waiters));
+        g_queue_free_full(self->waiters,
+                          (GDestroyNotify)lc_session_waiter_free);
+        self->waiters = NULL;
+    }
+
     g_clear_pointer(&self->sessions, g_hash_table_destroy);
+    g_clear_pointer(&self->parked, g_hash_table_destroy);
+    g_clear_pointer(&self->used, g_hash_table_destroy);
     if (self->session_archive != NULL) {
         g_ptr_array_unref(self->session_archive);
         self->session_archive = NULL;
@@ -264,6 +321,12 @@ lc_session_manager_new(
     self->session_archive = g_ptr_array_new_with_free_func(
         (GDestroyNotify)lc_archived_session_free);
 
+    self->parked = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
+                                         (GDestroyNotify)lc_db_session_free);
+    self->used = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
+                                       g_free);
+    self->waiters = g_queue_new();
+
     /* Start the periodic reap timer (every 60 seconds) */
     self->reap_timer_id = lc_timeout_add_seconds(60, reap_timer_cb, self);
 
@@ -274,38 +337,175 @@ lc_session_manager_new(
 /* Public API                                                                */
 /* ========================================================================= */
 
+/* ========================================================================= */
+/* The session limit                                                         */
+/* ========================================================================= */
+
 /*
- * lc_session_manager_get_or_create:
- * @self: an #LcSessionManager
- * @session_key: the unique session key to look up or create
- *
- * Retrieves an existing session for @session_key, or creates a new one
- * if none exists. If the maximum session count has been reached and no
- * existing session matches, returns %NULL.
- *
- * Returns: (transfer none) (nullable): the session, or %NULL if the
- *   session limit has been reached
+ * Stamp @session_key as just used.  The stamp is the manager's own
+ * clock, advanced on every get_or_create() -- that is, every message
+ * routed to a session -- so "least recently used" means least recently
+ * spoken to, and two uses in the same second still have an order.
  */
-LcSession *
-lc_session_manager_get_or_create(
+static void
+session_touch(LcSessionManager *self, const gchar *session_key)
+{
+    guint64 *stamp;
+
+    stamp = g_new(guint64, 1);
+    *stamp = ++self->use_clock;
+    g_hash_table_replace(self->used, g_strdup(session_key), stamp);
+}
+
+static guint64
+session_used_at(LcSessionManager *self, const gchar *session_key)
+{
+    guint64 *stamp;
+
+    stamp = (guint64 *)g_hash_table_lookup(self->used, session_key);
+    return (stamp != NULL) ? *stamp : 0;
+}
+
+/*
+ * A session may make room only if nothing is using it: no turn running
+ * or queued, and nobody but this manager holding it.  The second half
+ * is not decoration.  lc-app holds the session it routed a message to
+ * while the guardian judges that message, and the turn is queued only
+ * after the verdict; a session evicted in that window would run its
+ * turn outside the table while its key resumed a second copy of the
+ * same conversation from the parked one.
+ */
+static gboolean
+session_is_evictable(LcSession *session)
+{
+    if (lc_session_is_busy(session))
+        return FALSE;
+
+    return g_atomic_int_get((gint *)&G_OBJECT(session)->ref_count) == 1;
+}
+
+/*
+ * Park the conversation @session holds, so @session_key resumes it.
+ * A session that never reached its backend has nothing to resume.
+ */
+static void
+session_park(
     LcSessionManager *self,
-    const gchar      *session_key
+    const gchar      *session_key,
+    LcSession        *session
 ){
-    LcSession *session;
+    const gchar *sid;
 
-    g_return_val_if_fail(LC_IS_SESSION_MANAGER(self), NULL);
-    g_return_val_if_fail(session_key != NULL, NULL);
+    sid = lc_session_get_persistent_session_id(session);
+    if (sid == NULL || sid[0] == '\0')
+        return;
 
-    /* Try to find an existing session first */
-    session = (LcSession *)g_hash_table_lookup(self->sessions, session_key);
-    if (session != NULL)
-        return session;
+    g_hash_table_replace(self->parked, g_strdup(session_key),
+        lc_db_session_new(session_key, sid,
+                          lc_session_get_sender(session),
+                          lc_session_get_channel(session),
+                          lc_session_get_room(session),
+                          lc_session_get_prompt_preview(session),
+                          lc_session_get_created_at(session)));
+}
 
-    /* Check whether we have room for a new session */
-    if ((gint)g_hash_table_size(self->sessions) >= self->max_sessions)
-        return NULL;
+/* Give @session what @row holds -- a parked or a persisted conversation */
+static void
+session_apply_row(LcSession *session, const LcDbSession *row)
+{
+    if (row->ai_session_id != NULL && row->ai_session_id[0] != '\0')
+        lc_session_set_ai_session_id(session, row->ai_session_id);
+    if (row->sender != NULL && row->sender[0] != '\0')
+        lc_session_set_sender(session, row->sender);
+    if (row->channel != NULL && row->channel[0] != '\0')
+        lc_session_set_channel(session, row->channel);
+    if (row->room != NULL && row->room[0] != '\0')
+        lc_session_set_room(session, row->room);
+    if (row->prompt_preview != NULL && row->prompt_preview[0] != '\0')
+        lc_session_set_prompt_preview(session, row->prompt_preview);
+    if (row->created_at > 0)
+        lc_session_set_created_at(session, row->created_at);
+}
 
-    /* Create a new session and insert it into the table */
+/*
+ * Evict the least recently used session that nothing is using, to make
+ * room for @wanted.  Returns %FALSE when every session is in use.
+ */
+static gboolean
+session_evict_one(LcSessionManager *self, const gchar *wanted)
+{
+    GHashTableIter    iter;
+    gpointer          key;
+    gpointer          value;
+    const gchar      *victim = NULL;
+    guint64           victim_used = G_MAXUINT64;
+    g_autofree gchar *victim_key = NULL;
+
+    g_hash_table_iter_init(&iter, self->sessions);
+    while (g_hash_table_iter_next(&iter, &key, &value)) {
+        guint64 used;
+
+        if (!session_is_evictable(LC_SESSION(value)))
+            continue;
+
+        used = session_used_at(self, (const gchar *)key);
+        if (victim == NULL || used < victim_used) {
+            victim      = (const gchar *)key;
+            victim_used = used;
+        }
+    }
+
+    if (victim == NULL)
+        return FALSE;
+
+    victim_key = g_strdup(victim);
+    session_park(self, victim_key,
+                 LC_SESSION(g_hash_table_lookup(self->sessions,
+                                                victim_key)));
+    g_hash_table_remove(self->sessions, victim_key);
+    g_hash_table_remove(self->used, victim_key);
+
+    g_message("Session limit (%d) reached: parked idle session '%s', "
+              "the least recently used, to make room for '%s'",
+              self->max_sessions, victim_key, wanted);
+
+    g_signal_emit(self, sm_signals[SIGNAL_SESSION_REMOVED], 0, victim_key);
+
+    return TRUE;
+}
+
+static gboolean session_retry_waiters(gpointer user_data);
+
+static void
+session_schedule_retry(LcSessionManager *self)
+{
+    if (self->retry_source_id != 0 || g_queue_is_empty(self->waiters))
+        return;
+
+    /*
+     * From an idle, never inline.  A turn ends inside its own completion
+     * callback, while whoever started it still has the session in hand;
+     * evicting it from under that frame is exactly what the reference
+     * check refuses, and the idle is what lets that frame unwind first.
+     */
+    self->retry_source_id = lc_idle_add(session_retry_waiters, self);
+}
+
+static void
+on_session_turn_finished(LcSession *session, gpointer user_data)
+{
+    session_schedule_retry(LC_SESSION_MANAGER(user_data));
+}
+
+/*
+ * Create @session_key's session.  The caller has made room.
+ */
+static LcSession *
+session_create(LcSessionManager *self, const gchar *session_key)
+{
+    LcSession   *session;
+    LcDbSession *row;
+
     session = lc_session_new(
         session_key,
         self->model,
@@ -334,9 +534,22 @@ lc_session_manager_get_or_create(
         lc_session_set_watchdog_timeout(session,
                                         (guint)self->watchdog_timeout_s);
 
+    /* The conversation this key was parked with, if it was */
+    row = (LcDbSession *)g_hash_table_lookup(self->parked, session_key);
+    if (row != NULL) {
+        session_apply_row(session, row);
+        g_info("Session '%s': resumed parked AI session '%s'",
+               session_key, row->ai_session_id);
+        g_hash_table_remove(self->parked, session_key);
+    }
+
+    g_signal_connect_object(session, "turn-finished",
+                            G_CALLBACK(on_session_turn_finished), self, 0);
+
     g_hash_table_insert(self->sessions,
                         g_strdup(session_key),
                         session);
+    session_touch(self, session_key);
 
     g_info("Session created: '%s' (%u/%d active)",
            session_key,
@@ -347,6 +560,145 @@ lc_session_manager_get_or_create(
                   session_key, session);
 
     return session;
+}
+
+/* ========================================================================= */
+/* Public API                                                                */
+/* ========================================================================= */
+
+/*
+ * lc_session_manager_get_or_create:
+ * @self: an #LcSessionManager
+ * @session_key: the unique session key to look up or create
+ *
+ * Retrieves an existing session for @session_key, or creates a new one
+ * if none exists.  When the table is full, the least recently used
+ * session that nothing is using is parked to make room (see
+ * lc_session_manager_wait_for_session()); %NULL means every session is
+ * in use.
+ *
+ * Returns: (transfer none) (nullable): the session, or %NULL if every
+ *   session is in use
+ */
+LcSession *
+lc_session_manager_get_or_create(
+    LcSessionManager *self,
+    const gchar      *session_key
+){
+    LcSession *session;
+    gboolean   evicted = FALSE;
+
+    g_return_val_if_fail(LC_IS_SESSION_MANAGER(self), NULL);
+    g_return_val_if_fail(session_key != NULL, NULL);
+
+    /* Try to find an existing session first */
+    session = (LcSession *)g_hash_table_lookup(self->sessions, session_key);
+    if (session != NULL) {
+        session_touch(self, session_key);
+        return session;
+    }
+
+    /* Make room: a lowered limit may need more than one */
+    while ((gint)g_hash_table_size(self->sessions) >= self->max_sessions) {
+        if (!session_evict_one(self, session_key))
+            return NULL;
+        evicted = TRUE;
+    }
+
+    session = session_create(self, session_key);
+
+    /* The parked conversation is saved, as a reaped one's removal is */
+    if (evicted)
+        lc_session_manager_save_sessions_async(self, NULL, NULL, NULL);
+
+    return session;
+}
+
+/*
+ * Answer the waiters, oldest first, for as long as there is room.
+ */
+static gboolean
+session_retry_waiters(gpointer user_data)
+{
+    LcSessionManager *self = LC_SESSION_MANAGER(user_data);
+
+    self->retry_source_id = 0;
+
+    while (!g_queue_is_empty(self->waiters)) {
+        LcSessionWaiter *w;
+        LcSession       *session;
+
+        w = (LcSessionWaiter *)g_queue_peek_head(self->waiters);
+        session = lc_session_manager_get_or_create(self, w->session_key);
+        if (session == NULL)
+            break;  /* still full: the next turn to finish retries */
+
+        g_queue_pop_head(self->waiters);
+        g_info("Session '%s' is free for a waiting message (%u still "
+               "waiting)", w->session_key,
+               g_queue_get_length(self->waiters));
+        w->func(self, session, w->user_data);
+        lc_session_waiter_free(w);
+    }
+
+    return G_SOURCE_REMOVE;
+}
+
+/*
+ * lc_session_manager_wait_for_session:
+ * @self: an #LcSessionManager
+ * @session_key: the session wanted
+ * @func: (scope notified) (closure user_data) (destroy destroy): called
+ *   with the session once there is room for it
+ * @user_data: data for @func
+ * @destroy: (nullable): frees @user_data after @func, or when the
+ *   manager is disposed with @func never called
+ *
+ * Waits for @session_key's session, for a caller that got %NULL from
+ * lc_session_manager_get_or_create() because every session was in use.
+ * Waiters are answered in the order they asked, from the main loop,
+ * each time a session finishes a turn -- never from inside this call.
+ *
+ * Since: 0.30.9
+ */
+void
+lc_session_manager_wait_for_session(
+    LcSessionManager   *self,
+    const gchar        *session_key,
+    LcSessionReadyFunc  func,
+    gpointer            user_data,
+    GDestroyNotify      destroy
+){
+    LcSessionWaiter *w;
+
+    g_return_if_fail(LC_IS_SESSION_MANAGER(self));
+    g_return_if_fail(session_key != NULL);
+    g_return_if_fail(func != NULL);
+
+    w = g_slice_new0(LcSessionWaiter);
+    w->session_key = g_strdup(session_key);
+    w->func        = func;
+    w->user_data   = user_data;
+    w->destroy     = destroy;
+    g_queue_push_tail(self->waiters, w);
+
+    session_schedule_retry(self);
+}
+
+/*
+ * lc_session_manager_get_waiting:
+ * @self: an #LcSessionManager
+ *
+ * Returns: how many callers are waiting for a session
+ *
+ * Since: 0.30.9
+ */
+guint
+lc_session_manager_get_waiting(LcSessionManager *self)
+{
+    g_return_val_if_fail(LC_IS_SESSION_MANAGER(self), 0);
+
+    return g_queue_get_length(self->waiters);
 }
 
 /*
@@ -389,6 +741,10 @@ lc_session_manager_remove(
         g_info("Session removed: '%s' (%u remaining)",
                session_key, g_hash_table_size(self->sessions));
     }
+
+    /* Removed is removed: a parked conversation is not resumed either */
+    g_hash_table_remove(self->parked, session_key);
+    g_hash_table_remove(self->used, session_key);
 }
 
 /*
@@ -418,6 +774,7 @@ lc_session_manager_reap_expired(LcSessionManager *self)
 
             g_info("Reaping expired session: '%s'", reaped_key);
             g_hash_table_iter_remove(&iter);
+            g_hash_table_remove(self->used, reaped_key);
             reaped++;
             /* Emitted after removal, and on a copy of the key: the hash
              * table owns the original and has already freed it. */
@@ -648,16 +1005,25 @@ lc_session_manager_set_database(
 }
 
 /* ========================================================================= */
-/* Database-backed persistence                                               */
+/* What a save writes, and what a load restores                              */
 /* ========================================================================= */
 
-static gboolean
-save_sessions_to_db(LcSessionManager *self, GError **error)
+/*
+ * Every conversation worth saving: the live sessions that have reached
+ * their backend, and the parked ones.  Which of them is live is not
+ * saved -- that is a matter of the limit, and the limit is re-applied
+ * on load.
+ */
+static GPtrArray *
+session_rows(LcSessionManager *self)
 {
-    GHashTableIter iter;
-    gpointer       key;
-    gpointer       value;
-    guint          ai;
+    GPtrArray      *rows;
+    GHashTableIter  iter;
+    gpointer        key;
+    gpointer        value;
+
+    rows = g_ptr_array_new_with_free_func(
+        (GDestroyNotify)lc_db_session_free);
 
     g_hash_table_iter_init(&iter, self->sessions);
     while (g_hash_table_iter_next(&iter, &key, &value)) {
@@ -668,13 +1034,65 @@ save_sessions_to_db(LcSessionManager *self, GError **error)
         if (sid == NULL || sid[0] == '\0')
             continue;
 
-        if (!lc_database_save_session(self->database,
+        g_ptr_array_add(rows,
+            lc_db_session_new(
                 (const gchar *)key, sid,
                 lc_session_get_sender(session),
                 lc_session_get_channel(session),
                 lc_session_get_room(session),
                 lc_session_get_prompt_preview(session),
-                lc_session_get_created_at(session),
+                lc_session_get_created_at(session)));
+    }
+
+    g_hash_table_iter_init(&iter, self->parked);
+    while (g_hash_table_iter_next(&iter, &key, &value))
+        g_ptr_array_add(rows, lc_db_session_copy((LcDbSession *)value));
+
+    return rows;
+}
+
+/*
+ * Restore one saved conversation: live while there is room, parked once
+ * the limit is reached.  Restoring every row as a live session is what
+ * used to fill the table on start -- and then drop every message from a
+ * room that was not already in it.
+ */
+static void
+session_restore_row(LcSessionManager *self, const LcDbSession *row)
+{
+    LcSession *session;
+
+    session = lc_session_manager_get(self, row->session_key);
+    if (session == NULL) {
+        if ((gint)g_hash_table_size(self->sessions) >= self->max_sessions) {
+            g_hash_table_replace(self->parked, g_strdup(row->session_key),
+                                 lc_db_session_copy(row));
+            return;
+        }
+        session = session_create(self, row->session_key);
+    }
+
+    session_apply_row(session, row);
+}
+
+/* ========================================================================= */
+/* Database-backed persistence                                               */
+/* ========================================================================= */
+
+static gboolean
+save_sessions_to_db(LcSessionManager *self, GError **error)
+{
+    g_autoptr(GPtrArray) rows = session_rows(self);
+    guint                i;
+    guint                ai;
+
+    for (i = 0; i < rows->len; i++) {
+        LcDbSession *row = (LcDbSession *)g_ptr_array_index(rows, i);
+
+        if (!lc_database_save_session(self->database,
+                row->session_key, row->ai_session_id,
+                row->sender, row->channel, row->room,
+                row->prompt_preview, row->created_at,
                 error))
             return FALSE;
     }
@@ -710,30 +1128,12 @@ load_sessions_from_db(LcSessionManager *self, GError **error)
     if (rows == NULL)
         return FALSE;
 
-    for (i = 0; i < rows->len; i++) {
-        LcDbSession *row;
-        LcSession   *session;
+    for (i = 0; i < rows->len; i++)
+        session_restore_row(self,
+                            (LcDbSession *)g_ptr_array_index(rows, i));
 
-        row = (LcDbSession *)g_ptr_array_index(rows, i);
-        session = lc_session_manager_get_or_create(self, row->session_key);
-        if (session == NULL)
-            continue;
-
-        if (row->ai_session_id != NULL && row->ai_session_id[0] != '\0')
-            lc_session_set_ai_session_id(session, row->ai_session_id);
-        if (row->sender != NULL && row->sender[0] != '\0')
-            lc_session_set_sender(session, row->sender);
-        if (row->channel != NULL && row->channel[0] != '\0')
-            lc_session_set_channel(session, row->channel);
-        if (row->room != NULL && row->room[0] != '\0')
-            lc_session_set_room(session, row->room);
-        if (row->prompt_preview != NULL && row->prompt_preview[0] != '\0')
-            lc_session_set_prompt_preview(session, row->prompt_preview);
-        if (row->created_at > 0)
-            lc_session_set_created_at(session, row->created_at);
-    }
-
-    g_info("Restored %u session(s) from database", rows->len);
+    g_info("Restored %u session(s) from database (%u parked)",
+           rows->len, g_hash_table_size(self->parked));
     g_ptr_array_unref(rows);
 
     /* Load archived sessions */
@@ -797,38 +1197,15 @@ static LcSaveSnapshot *
 lc_save_snapshot_new(LcSessionManager *self)
 {
     LcSaveSnapshot *snap;
-    GHashTableIter  iter;
-    gpointer        key;
-    gpointer        value;
     guint           ai;
 
     snap = g_slice_new0(LcSaveSnapshot);
     snap->database = g_object_ref(self->database);
 
-    snap->sessions = g_ptr_array_new_with_free_func(
-        (GDestroyNotify)lc_db_session_free);
+    /* Snapshot active and parked sessions */
+    snap->sessions = session_rows(self);
     snap->archived = g_ptr_array_new_with_free_func(
         (GDestroyNotify)lc_db_archived_session_free);
-
-    /* Snapshot active sessions */
-    g_hash_table_iter_init(&iter, self->sessions);
-    while (g_hash_table_iter_next(&iter, &key, &value)) {
-        LcSession   *session = LC_SESSION(value);
-        const gchar *sid;
-
-        sid = lc_session_get_persistent_session_id(session);
-        if (sid == NULL || sid[0] == '\0')
-            continue;
-
-        g_ptr_array_add(snap->sessions,
-            lc_db_session_new(
-                (const gchar *)key, sid,
-                lc_session_get_sender(session),
-                lc_session_get_channel(session),
-                lc_session_get_room(session),
-                lc_session_get_prompt_preview(session),
-                lc_session_get_created_at(session)));
-    }
 
     /* Snapshot archived sessions */
     for (ai = 0; ai < self->session_archive->len; ai++) {
@@ -921,9 +1298,8 @@ lc_session_manager_save_sessions(
     LcSessionManager *self,
     GError          **error
 ){
-    GHashTableIter  iter;
-    gpointer        key;
-    gpointer        value;
+    g_autoptr(GPtrArray) rows = NULL;
+    guint           ri;
     YamlMapping    *root;
     YamlMapping    *sessions_map;
     YamlDocument   *doc;
@@ -957,37 +1333,30 @@ lc_session_manager_save_sessions(
     root = yaml_mapping_new();
     sessions_map = yaml_mapping_new();
 
-    g_hash_table_iter_init(&iter, self->sessions);
-    while (g_hash_table_iter_next(&iter, &key, &value)) {
-        LcSession   *session    = LC_SESSION(value);
-        const gchar *session_id;
+    rows = session_rows(self);
+    for (ri = 0; ri < rows->len; ri++) {
+        LcDbSession *row = (LcDbSession *)g_ptr_array_index(rows, ri);
         YamlMapping *entry;
 
-        session_id = lc_session_get_persistent_session_id(session);
-        if (session_id == NULL || session_id[0] == '\0')
-            continue;
-
         entry = yaml_mapping_new();
-        yaml_mapping_set_string_member(entry, "ai_session_id", session_id);
+        yaml_mapping_set_string_member(entry, "ai_session_id",
+                                       row->ai_session_id);
 
-        if (lc_session_get_sender(session) != NULL)
-            yaml_mapping_set_string_member(entry, "sender",
-                lc_session_get_sender(session));
-        if (lc_session_get_channel(session) != NULL)
-            yaml_mapping_set_string_member(entry, "channel",
-                lc_session_get_channel(session));
-        if (lc_session_get_room(session) != NULL)
-            yaml_mapping_set_string_member(entry, "room",
-                lc_session_get_room(session));
-        if (lc_session_get_prompt_preview(session) != NULL)
+        if (row->sender != NULL)
+            yaml_mapping_set_string_member(entry, "sender", row->sender);
+        if (row->channel != NULL)
+            yaml_mapping_set_string_member(entry, "channel", row->channel);
+        if (row->room != NULL)
+            yaml_mapping_set_string_member(entry, "room", row->room);
+        if (row->prompt_preview != NULL)
             yaml_mapping_set_string_member(entry, "prompt_preview",
-                lc_session_get_prompt_preview(session));
-        if (lc_session_get_created_at(session) > 0)
+                                           row->prompt_preview);
+        if (row->created_at > 0)
             yaml_mapping_set_int_member(entry, "created_at",
-                lc_session_get_created_at(session));
+                                        row->created_at);
 
-        yaml_mapping_set_mapping_member(sessions_map,
-                                         (const gchar *)key, entry);
+        yaml_mapping_set_mapping_member(sessions_map, row->session_key,
+                                         entry);
         yaml_mapping_unref(entry);
     }
 
@@ -1203,7 +1572,7 @@ lc_session_manager_load_sessions(
         for (i = 0; i < count; i++) {
             const gchar *session_key;
             YamlNode    *value_node;
-            LcSession   *session;
+            LcDbSession *row = NULL;
 
             session_key = yaml_mapping_get_key(sessions_map, i);
             value_node  = yaml_mapping_get_member(sessions_map,
@@ -1212,51 +1581,35 @@ lc_session_manager_load_sessions(
             if (session_key == NULL || value_node == NULL)
                 continue;
 
-            session = lc_session_manager_get_or_create(self, session_key);
-            if (session == NULL)
-                continue;
-
             if (yaml_node_get_node_type(value_node) == YAML_NODE_SCALAR) {
                 /* Old format: plain string = ai_session_id */
-                const gchar *session_id;
-
-                session_id = yaml_node_get_string(value_node);
-                if (session_id != NULL)
-                    lc_session_set_ai_session_id(session, session_id);
+                row = lc_db_session_new(session_key,
+                                        yaml_node_get_string(value_node),
+                                        NULL, NULL, NULL, NULL, 0);
             } else if (yaml_node_get_node_type(value_node) == YAML_NODE_MAPPING) {
                 /* New format: mapping with metadata */
                 YamlMapping *entry;
-                const gchar *val;
 
                 entry = yaml_node_get_mapping(value_node);
-
-                val = yaml_mapping_get_string_member(entry, "ai_session_id");
-                if (val != NULL)
-                    lc_session_set_ai_session_id(session, val);
-
-                val = yaml_mapping_get_string_member(entry, "sender");
-                if (val != NULL)
-                    lc_session_set_sender(session, val);
-
-                val = yaml_mapping_get_string_member(entry, "channel");
-                if (val != NULL)
-                    lc_session_set_channel(session, val);
-
-                val = yaml_mapping_get_string_member(entry, "room");
-                if (val != NULL)
-                    lc_session_set_room(session, val);
-
-                val = yaml_mapping_get_string_member(entry, "prompt_preview");
-                if (val != NULL)
-                    lc_session_set_prompt_preview(session, val);
-
-                if (yaml_mapping_has_member(entry, "created_at"))
-                    lc_session_set_created_at(session,
-                        yaml_mapping_get_int_member(entry, "created_at"));
+                row = lc_db_session_new(session_key,
+                    yaml_mapping_get_string_member(entry, "ai_session_id"),
+                    yaml_mapping_get_string_member(entry, "sender"),
+                    yaml_mapping_get_string_member(entry, "channel"),
+                    yaml_mapping_get_string_member(entry, "room"),
+                    yaml_mapping_get_string_member(entry, "prompt_preview"),
+                    yaml_mapping_has_member(entry, "created_at")
+                        ? yaml_mapping_get_int_member(entry, "created_at")
+                        : 0);
             }
+
+            if (row == NULL)
+                continue;
+            session_restore_row(self, row);
+            lc_db_session_free(row);
         }
 
-        g_info("Restored %u session(s) from %s", count, filepath);
+        g_info("Restored %u session(s) from %s (%u parked)", count,
+               filepath, g_hash_table_size(self->parked));
     }
 
     /* Load session archive */
@@ -1336,8 +1689,26 @@ lc_session_manager_archive_session(
     g_return_if_fail(session_key != NULL);
 
     session = lc_session_manager_get(self, session_key);
-    if (session == NULL)
+    if (session == NULL) {
+        LcDbSession *row;
+
+        /*
+         * A parked session is closed too.  Left parked, the room's next
+         * message would resume the conversation it was told to close.
+         */
+        row = (LcDbSession *)g_hash_table_lookup(self->parked, session_key);
+        if (row == NULL)
+            return;
+
+        g_ptr_array_add(self->session_archive,
+            lc_archived_session_new(
+                session_key, row->ai_session_id, row->prompt_preview,
+                row->created_at, g_get_real_time() / G_USEC_PER_SEC));
+        g_info("Session '%s': archived parked AI session '%s'",
+               session_key, row->ai_session_id);
+        g_hash_table_remove(self->parked, session_key);
         return;
+    }
 
     sid = lc_session_get_ai_session_id(session);
     if (sid == NULL || sid[0] == '\0')
@@ -1458,6 +1829,25 @@ lc_session_manager_remove_archived(
         }
     }
 
+    /* Check parked sessions */
+    {
+        GHashTableIter  iter;
+        gpointer        key;
+        gpointer        value;
+
+        g_hash_table_iter_init(&iter, self->parked);
+        while (g_hash_table_iter_next(&iter, &key, &value)) {
+            LcDbSession *row = (LcDbSession *)value;
+
+            if (g_strcmp0(row->ai_session_id, ai_session_id) == 0) {
+                g_info("Removed parked session '%s' (UUID '%s')",
+                       (const gchar *)key, ai_session_id);
+                g_hash_table_iter_remove(&iter);
+                return TRUE;
+            }
+        }
+    }
+
     /* Check archive */
     for (i = 0; i < self->session_archive->len; i++) {
         LcArchivedSession *a;
@@ -1541,6 +1931,26 @@ lc_session_manager_format_sessions(LcSessionManager *self)
                 ? "processing"
                 : lc_session_get_state(session) == LC_SESSION_STATE_ERROR
                     ? "error" : "idle");
+    }
+
+    if (g_hash_table_size(self->parked) > 0) {
+        g_string_append_printf(buf,
+            "\nParked sessions (%u) -- resumed on their next message:\n",
+            g_hash_table_size(self->parked));
+
+        g_hash_table_iter_init(&iter, self->parked);
+        while (g_hash_table_iter_next(&iter, &key, &value)) {
+            LcDbSession *row = (LcDbSession *)value;
+
+            g_string_append_printf(buf,
+                "\n  %s\n"
+                "    Session:  %s\n"
+                "    Prompt:   %s\n",
+                (const gchar *)key,
+                row->ai_session_id,
+                row->prompt_preview ? row->prompt_preview
+                                    : "(no prompt yet)");
+        }
     }
 
     if (self->session_archive->len > 0) {

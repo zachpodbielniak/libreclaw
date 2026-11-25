@@ -49,17 +49,75 @@ lc_session_manager_new(
  * @session_key: the unique session key to look up or create
  *
  * Retrieves an existing session for @session_key, or creates a new one
- * if none exists. If the maximum session count has been reached and no
- * expired sessions can be reaped, returns %NULL.
+ * if none exists.
  *
- * Returns: (transfer none) (nullable): the session, or %NULL if the
- *   session limit has been reached
+ * At the session limit, the least recently used session that nothing
+ * is using -- no turn running or queued, and held by nobody but the
+ * manager -- is parked to make room: its conversation is kept, saved
+ * with the others, and resumed when its key is asked for again.  %NULL
+ * means every session is in use; wait for one with
+ * lc_session_manager_wait_for_session() rather than dropping whatever
+ * wanted it.
+ *
+ * Returns: (transfer none) (nullable): the session, or %NULL if every
+ *   session is in use
  */
 LcSession *
 lc_session_manager_get_or_create(
     LcSessionManager *self,
     const gchar      *session_key
 );
+
+/**
+ * LcSessionReadyFunc:
+ * @manager: the #LcSessionManager
+ * @session: (transfer none): the session that was waited for, now live
+ * @user_data: the data passed to lc_session_manager_wait_for_session()
+ *
+ * Called when a session waited for has room.
+ *
+ * Since: 0.30.9
+ */
+typedef void (*LcSessionReadyFunc)(LcSessionManager *manager,
+                                   LcSession        *session,
+                                   gpointer          user_data);
+
+/**
+ * lc_session_manager_wait_for_session:
+ * @self: an #LcSessionManager
+ * @session_key: the session wanted
+ * @func: (scope notified) (closure user_data) (destroy destroy): called
+ *   with the session once there is room for it
+ * @user_data: data for @func
+ * @destroy: (nullable): frees @user_data after @func has run, or when
+ *   the manager is disposed before it could
+ *
+ * Waits for @session_key's session, for a caller that got %NULL from
+ * lc_session_manager_get_or_create() because every session was in use.
+ * Waiters are answered in the order they asked, from the main loop, as
+ * sessions finish their turns -- never from inside this call.
+ *
+ * Since: 0.30.9
+ */
+void
+lc_session_manager_wait_for_session(
+    LcSessionManager   *self,
+    const gchar        *session_key,
+    LcSessionReadyFunc  func,
+    gpointer            user_data,
+    GDestroyNotify      destroy
+);
+
+/**
+ * lc_session_manager_get_waiting:
+ * @self: an #LcSessionManager
+ *
+ * Returns: how many callers are waiting for a session
+ *
+ * Since: 0.30.9
+ */
+guint
+lc_session_manager_get_waiting(LcSessionManager *self);
 
 /**
  * lc_session_manager_get:
@@ -81,8 +139,9 @@ lc_session_manager_get(
  * @self: an #LcSessionManager
  * @session_key: the unique session key to remove
  *
- * Removes and unrefs the session identified by @session_key. If no
- * session exists for the key, this function does nothing.
+ * Removes and unrefs the session identified by @session_key, and
+ * forgets its conversation if it was parked. If no session exists for
+ * the key, this function does nothing.
  */
 void
 lc_session_manager_remove(
@@ -231,8 +290,9 @@ lc_session_manager_load_sessions(
  * @session_key: the session key to archive
  *
  * Moves the current session's AI session ID into the archive and
- * clears it from the active session. The next message on this
- * session key will start a fresh AI conversation.
+ * clears it from the active session -- or, for a parked session, moves
+ * the parked conversation there. The next message on this session key
+ * will start a fresh AI conversation.
  */
 void
 lc_session_manager_archive_session(

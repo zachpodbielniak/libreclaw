@@ -6050,6 +6050,46 @@ on_guardian_evaluate_done(
 }
 
 /*
+ * A message waiting for a session is an SttCtx the session manager
+ * holds.  Its destroy notify runs after on_session_free_for_message()
+ * too, which has by then moved the context out and left an empty husk
+ * -- so only a context still holding its message is a message lost.
+ */
+static void
+held_stt_ctx_free(SttCtx *ctx)
+{
+    if (ctx == NULL)
+        return;
+
+    if (ctx->self == NULL) {
+        /* The husk on_session_free_for_message() left: nothing in it */
+        g_slice_free(SttCtx, ctx);
+        return;
+    }
+
+    g_warning("Dropping message from '%s': the session manager went "
+              "away while it waited for a session",
+              lc_inbound_message_get_sender_id(ctx->filtered_msg));
+    stt_ctx_free(ctx);
+}
+
+static void
+on_session_free_for_message(
+    LcSessionManager *manager,
+    LcSession        *session,
+    gpointer          user_data
+){
+    SttCtx *held = (SttCtx *)user_data;
+    SttCtx *ctx;
+
+    /* Move the context out, leaving a husk for the destroy notify */
+    ctx = g_slice_dup(SttCtx, held);
+    memset(held, 0, sizeof(SttCtx));
+
+    process_msg_after_stt(ctx, NULL);
+}
+
+/*
  * process_msg_after_stt:
  * @ctx: (transfer full): the STT context, freed by this function
  * @transcript: (nullable): the transcribed text, or NULL if no STT
@@ -6105,13 +6145,39 @@ process_msg_after_stt(SttCtx *ctx, gchar *transcript)
            lc_inbound_message_get_channel_id(filtered_msg),
            session_key);
 
-    session = lc_session_manager_get_or_create(self->session_manager,
-                                               session_key);
+    /*
+     * A live session takes the message whatever else is waiting.  A new
+     * one queues behind the messages already waiting for a slot, so a
+     * room that has been waiting is not overtaken by one that has not.
+     */
+    session = lc_session_manager_get(self->session_manager, session_key);
+    if (session == NULL &&
+        lc_session_manager_get_waiting(self->session_manager) == 0)
+        session = lc_session_manager_get_or_create(self->session_manager,
+                                                   session_key);
     if (session == NULL) {
-        g_warning("Session limit reached; dropping message from '%s'",
-                  lc_inbound_message_get_sender_id(filtered_msg));
-        /* ctx still owns filtered_msg; stt_ctx_free handles cleanup */
-        stt_ctx_free(ctx);
+        /*
+         * Every session is in use -- a full table makes room by parking
+         * an idle one, so this means none is idle.  The message waits
+         * for a turn to finish; it used to be dropped here, with nothing
+         * said to its sender.  Put back what was taken from ctx above
+         * and re-enter with the transcript already applied.
+         */
+        g_warning("Session limit reached and every session is busy; "
+                  "message from '%s' for '%s' waits for a free one "
+                  "(%u already waiting)",
+                  lc_inbound_message_get_sender_id(filtered_msg),
+                  session_key,
+                  lc_session_manager_get_waiting(self->session_manager));
+        ctx->prompt_override_model = g_steal_pointer(&prompt_override_model);
+        ctx->tts_override          = g_steal_pointer(&tts_override);
+        ctx->voice_override        = g_steal_pointer(&voice_override);
+        ctx->effort_override       = g_steal_pointer(&effort_override);
+        lc_session_manager_wait_for_session(self->session_manager,
+                                            session_key,
+                                            on_session_free_for_message,
+                                            ctx,
+                                            (GDestroyNotify)held_stt_ctx_free);
         return;
     }
 

@@ -194,7 +194,13 @@ Nothing in =src/= constructs one. The routing and session paths pass session key
 
 *LcSessionManager* -- Hash table (=gchar* -> LcSession*=) with:
 
-- Maximum session limit enforcement
+- Maximum session limit enforcement: at the limit the least recently used
+  session that nothing is using -- no turn running or queued, held by
+  nobody but the manager -- is *parked* (its conversation kept, saved with
+  the rest, resumed by its key's next message).  When every session is in
+  use, =lc_session_manager_wait_for_session()= queues the caller, answered
+  in order as sessions emit =turn-finished=.  On load, saved conversations
+  beyond the limit are restored parked rather than live.
 - Periodic reap timer (every 60 seconds) for expired sessions
 - Persistence to/from =sessions.yaml= via yaml-glib (enriched format with conversation metadata: sender, channel, room, prompt preview, creation time)
 - Session archive for closed sessions (archive/restore/remove)

@@ -10,6 +10,7 @@
 
 #include "libreclaw.h"
 #include <glib/gstdio.h>
+#include <string.h>
 
 /* ========================================================================= */
 /* Helper: create a session manager with sensible defaults                   */
@@ -147,8 +148,8 @@ test_session_manager_create_and_lookup(void)
 /**
  * test_session_manager_max_limit:
  *
- * Verifies that get_or_create returns %NULL when the session limit
- * is reached and all sessions are still active.
+ * Verifies that the table never grows past the session limit: a third
+ * session makes room by parking the least recently used idle one.
  */
 static void
 test_session_manager_max_limit(void)
@@ -165,10 +166,11 @@ test_session_manager_max_limit(void)
     g_assert_nonnull(s);
     g_assert_cmpuint(lc_session_manager_get_count(mgr), ==, 2);
 
-    /* Third session should be rejected */
+    /* A third session takes key-1's slot */
     s = lc_session_manager_get_or_create(mgr, "key-3");
-    g_assert_null(s);
+    g_assert_nonnull(s);
     g_assert_cmpuint(lc_session_manager_get_count(mgr), ==, 2);
+    g_assert_null(lc_session_manager_get(mgr, "key-1"));
 }
 
 /**
@@ -720,8 +722,8 @@ test_session_manager_timeout_never_expire(void)
 /**
  * test_session_manager_max_sessions_one:
  *
- * With max_sessions=1, only one session can exist. Second creation
- * must fail.
+ * With max_sessions=1, only one session can exist: a second one
+ * replaces the first, which is idle.
  */
 static void
 test_session_manager_max_sessions_one(void)
@@ -738,12 +740,16 @@ test_session_manager_max_sessions_one(void)
     g_assert_nonnull(s1);
 
     s2 = lc_session_manager_get_or_create(mgr, "second");
-    g_assert_null(s2);
-
-    /* Removing the first should allow a new one */
-    lc_session_manager_remove(mgr, "first");
-    s2 = lc_session_manager_get_or_create(mgr, "second");
     g_assert_nonnull(s2);
+    g_assert_cmpuint(lc_session_manager_get_count(mgr), ==, 1);
+    g_assert_null(lc_session_manager_get(mgr, "first"));
+
+    /* Removing it frees the slot without evicting anything */
+    lc_session_manager_remove(mgr, "second");
+    g_assert_cmpuint(lc_session_manager_get_count(mgr), ==, 0);
+    g_assert_nonnull(lc_session_manager_get_or_create(mgr, "first"));
+
+    g_object_unref(mgr);
 }
 
 /**
@@ -1098,6 +1104,383 @@ test_session_manager_yaml_migration(void)
 /* main                                                                      */
 /* ========================================================================= */
 
+/* ========================================================================= */
+/* The session limit: evict the least recently used idle session            */
+/* ========================================================================= */
+
+/*
+ * The defect, at the size the default config has.  Ten rooms fill the
+ * table; an eleventh used to get %NULL, which lc-app turns into
+ * "Session limit reached; dropping message" -- the message is gone and
+ * nobody is told.  With routing by room and sessions that never expire,
+ * every room an agent has ever spoken in keeps its slot, so an agent
+ * that has spoken in ten rooms can never be reached from an eleventh.
+ *
+ * The eleventh room gets a session, the table stays at its limit, and
+ * the slot it takes is the one used least recently -- room-2, because
+ * room-1 is used again after the other nine.
+ */
+static void
+test_session_manager_limit_eleventh_room_is_not_dropped(void)
+{
+    g_autoptr(LcSessionManager) mgr = NULL;
+    LcSession *s;
+    gint i;
+
+    mgr = create_test_manager(10);
+
+    for (i = 1; i <= 10; i++) {
+        g_autofree gchar *key = g_strdup_printf("room-%d", i);
+
+        g_assert_nonnull(lc_session_manager_get_or_create(mgr, key));
+    }
+    g_assert_cmpuint(lc_session_manager_get_count(mgr), ==, 10);
+
+    /* room-1 speaks again: room-2 is now the least recently used */
+    g_assert_nonnull(lc_session_manager_get_or_create(mgr, "room-1"));
+
+    s = lc_session_manager_get_or_create(mgr, "room-11");
+    g_assert_nonnull(s);
+    g_assert_true(lc_session_manager_get(mgr, "room-11") == s);
+    g_assert_cmpuint(lc_session_manager_get_count(mgr), ==, 10);
+    g_assert_null(lc_session_manager_get(mgr, "room-2"));
+    g_assert_nonnull(lc_session_manager_get(mgr, "room-1"));
+    g_assert_nonnull(lc_session_manager_get(mgr, "room-3"));
+}
+
+/*
+ * An evicted session is parked, not forgotten: its room comes back to
+ * the conversation it left, as it would after a restart.
+ */
+static void
+test_session_manager_limit_evicted_session_resumes(void)
+{
+    g_autoptr(LcSessionManager) mgr = NULL;
+    LcSession *s;
+
+    mgr = create_test_manager(1);
+
+    s = lc_session_manager_get_or_create(mgr, "room-a");
+    g_assert_nonnull(s);
+    lc_session_set_ai_session_id(s, "uuid-room-a");
+    lc_session_set_sender(s, "@alice:example.com");
+    lc_session_set_channel(s, "matrix");
+    lc_session_set_room(s, "!a:example.com");
+    lc_session_set_prompt_preview(s, "first words in a");
+    lc_session_set_created_at(s, 1740000000);
+
+    s = lc_session_manager_get_or_create(mgr, "room-b");
+    g_assert_nonnull(s);
+    g_assert_null(lc_session_manager_get(mgr, "room-a"));
+    g_assert_null(lc_session_get_ai_session_id(s));
+
+    s = lc_session_manager_get_or_create(mgr, "room-a");
+    g_assert_nonnull(s);
+    g_assert_null(lc_session_manager_get(mgr, "room-b"));
+    g_assert_cmpstr(lc_session_get_ai_session_id(s), ==, "uuid-room-a");
+    g_assert_cmpstr(lc_session_get_sender(s), ==, "@alice:example.com");
+    g_assert_cmpstr(lc_session_get_channel(s), ==, "matrix");
+    g_assert_cmpstr(lc_session_get_room(s), ==, "!a:example.com");
+    g_assert_cmpstr(lc_session_get_prompt_preview(s), ==,
+                    "first words in a");
+    g_assert_cmpint(lc_session_get_created_at(s), ==, 1740000000);
+}
+
+/*
+ * A session somebody still holds is in use -- lc-app holds the one it
+ * routed a message to while the guardian judges that message, before
+ * the turn is queued -- and is never the one evicted.
+ */
+static void
+test_session_manager_limit_held_session_is_not_evicted(void)
+{
+    g_autoptr(LcSessionManager) mgr = NULL;
+    LcSession *a;
+
+    mgr = create_test_manager(1);
+
+    a = lc_session_manager_get_or_create(mgr, "room-a");
+    g_assert_nonnull(a);
+    g_object_ref(a);
+
+    g_assert_null(lc_session_manager_get_or_create(mgr, "room-b"));
+    g_assert_true(lc_session_manager_get(mgr, "room-a") == a);
+
+    g_object_unref(a);
+    g_assert_nonnull(lc_session_manager_get_or_create(mgr, "room-b"));
+    g_assert_null(lc_session_manager_get(mgr, "room-a"));
+}
+
+typedef struct {
+    gboolean          done;
+    LcOutboundMessage *out;
+    GError           *error;
+} LimitTurnResult;
+
+static void
+on_limit_turn_finish(
+    GObject      *source,
+    GAsyncResult *result,
+    gpointer      data
+){
+    LimitTurnResult *r = data;
+
+    r->out  = lc_session_process_message_finish(LC_SESSION(source),
+                                                result, &r->error);
+    r->done = TRUE;
+}
+
+typedef struct {
+    guint      calls;
+    LcSession *session;
+} LimitReady;
+
+static void
+on_limit_session_ready(
+    LcSessionManager *manager,
+    LcSession        *session,
+    gpointer          data
+){
+    LimitReady *r = data;
+
+    r->calls++;
+    r->session = session;
+}
+
+static void
+limit_pump(gboolean *until, gint64 limit_us)
+{
+    gint64 start = g_get_monotonic_time();
+
+    while ((until == NULL || !*until) &&
+           g_get_monotonic_time() - start < limit_us) {
+        g_main_context_iteration(NULL, FALSE);
+        g_usleep(1000);
+    }
+}
+
+/*
+ * A turn in flight is never evicted, and the message that found every
+ * slot busy waits for one instead of being dropped.
+ *
+ * A fake `claude` runs room-a's turn and does not answer until the test
+ * says so.  While it runs, room-b finds the only slot busy: it gets no
+ * session, and the wait it registers is not answered.  When room-a's
+ * turn ends, the wait is answered with room-b's session; room-a's turn
+ * finished normally and its conversation is parked, so it comes back
+ * when room-a speaks again.
+ */
+static void
+test_session_manager_limit_busy_session_waits(void)
+{
+    g_autofree gchar *dir = g_dir_make_tmp("lc-limit-XXXXXX", NULL);
+    g_autofree gchar *script = g_build_filename(dir, "claude", NULL);
+    g_autofree gchar *release = g_build_filename(dir, "release", NULL);
+    g_autofree gchar *body = NULL;
+    g_autofree gchar *old_path = g_strdup(g_getenv("CLAUDE_CODE_PATH"));
+    g_autoptr(LcSessionManager) mgr = NULL;
+    LimitTurnResult turn = { FALSE, NULL, NULL };
+    LimitReady ready = { 0, NULL };
+    LcInboundMessage *msg;
+    LcSession *a;
+    LcSession *s;
+
+    g_assert_nonnull(dir);
+    body = g_strdup_printf(
+        "#!/bin/sh\ncat >/dev/null\n"
+        "while [ ! -e '%s' ]; do sleep 0.02; done\n"
+        "printf '%%s\\n' '{\"type\":\"result\",\"subtype\":\"success\","
+        "\"is_error\":false,\"result\":\"done\",\"session_id\":\"uuid-busy-a\"}'\n",
+        release);
+    g_assert_true(g_file_set_contents(script, body, -1, NULL));
+    g_assert_cmpint(g_chmod(script, 0700), ==, 0);
+    g_setenv("CLAUDE_CODE_PATH", script, TRUE);
+
+    mgr = lc_session_manager_new(1, -1, "sonnet", "sys", dir);
+
+    a = lc_session_manager_get_or_create(mgr, "room-a");
+    g_assert_nonnull(a);
+    msg = lc_inbound_message_new("test", "user", NULL, "room-a", NULL,
+                                 "hello", 0);
+    lc_session_process_message_async(a, msg, NULL,
+                                     on_limit_turn_finish, &turn);
+    lc_inbound_message_free(msg);
+    g_assert_true(lc_session_is_busy(a));
+
+    /* The only slot is busy: no session, and nothing is evicted */
+    g_assert_null(lc_session_manager_get_or_create(mgr, "room-b"));
+    g_assert_true(lc_session_manager_get(mgr, "room-a") == a);
+
+    lc_session_manager_wait_for_session(mgr, "room-b",
+                                        on_limit_session_ready, &ready,
+                                        NULL);
+    g_assert_cmpuint(lc_session_manager_get_waiting(mgr), ==, 1);
+
+    /* Still running: the wait is not answered */
+    limit_pump(NULL, 200 * 1000);
+    g_assert_false(turn.done);
+    g_assert_cmpuint(ready.calls, ==, 0);
+    g_assert_true(lc_session_manager_get(mgr, "room-a") == a);
+
+    g_assert_true(g_file_set_contents(release, "", -1, NULL));
+    limit_pump(&turn.done, 10 * G_USEC_PER_SEC);
+    g_assert_true(turn.done);
+    g_assert_no_error(turn.error);
+    g_assert_nonnull(turn.out);
+    g_assert_cmpstr(lc_outbound_message_get_body(turn.out), ==, "done");
+
+    {
+        gint64 deadline = g_get_monotonic_time() + 5 * G_USEC_PER_SEC;
+
+        while (ready.calls == 0 && g_get_monotonic_time() < deadline) {
+            g_main_context_iteration(NULL, FALSE);
+            g_usleep(1000);
+        }
+    }
+    g_assert_cmpuint(ready.calls, ==, 1);
+    g_assert_nonnull(ready.session);
+    g_assert_true(lc_session_manager_get(mgr, "room-b") == ready.session);
+    g_assert_null(lc_session_manager_get(mgr, "room-a"));
+    g_assert_cmpuint(lc_session_manager_get_waiting(mgr), ==, 0);
+    g_assert_cmpuint(lc_session_manager_get_count(mgr), ==, 1);
+
+    /* room-a's conversation, as its turn left it */
+    s = lc_session_manager_get_or_create(mgr, "room-a");
+    g_assert_nonnull(s);
+    g_assert_cmpstr(lc_session_get_ai_session_id(s), ==, "uuid-busy-a");
+
+    g_clear_pointer(&turn.out, lc_outbound_message_free);
+    g_clear_object(&mgr);
+    if (old_path != NULL)
+        g_setenv("CLAUDE_CODE_PATH", old_path, TRUE);
+    else
+        g_unsetenv("CLAUDE_CODE_PATH");
+    g_unlink(release);
+    g_unlink(script);
+    g_rmdir(dir);
+}
+
+/*
+ * A parked session is a conversation like any other: it is saved, and
+ * after a restart it is still there to resume -- parked, because the
+ * limit is what it was.  YAML and database both.
+ */
+static void
+limit_check_parked_survives(LcSessionManager *mgr1, LcSessionManager *mgr2)
+{
+    g_autoptr(GError) error = NULL;
+    LcSession *s;
+
+    s = lc_session_manager_get_or_create(mgr1, "room-a");
+    lc_session_set_ai_session_id(s, "uuid-park-a");
+    lc_session_set_room(s, "!a:example.com");
+    s = lc_session_manager_get_or_create(mgr1, "room-b");
+    lc_session_set_ai_session_id(s, "uuid-park-b");
+    g_assert_null(lc_session_manager_get(mgr1, "room-a"));
+
+    g_assert_true(lc_session_manager_save_sessions(mgr1, &error));
+    g_assert_no_error(error);
+
+    g_assert_true(lc_session_manager_load_sessions(mgr2, &error));
+    g_assert_no_error(error);
+    g_assert_cmpuint(lc_session_manager_get_count(mgr2), ==, 1);
+
+    s = lc_session_manager_get_or_create(mgr2, "room-a");
+    g_assert_nonnull(s);
+    g_assert_cmpstr(lc_session_get_ai_session_id(s), ==, "uuid-park-a");
+    g_assert_cmpstr(lc_session_get_room(s), ==, "!a:example.com");
+    s = lc_session_manager_get_or_create(mgr2, "room-b");
+    g_assert_nonnull(s);
+    g_assert_cmpstr(lc_session_get_ai_session_id(s), ==, "uuid-park-b");
+}
+
+static void
+test_session_manager_limit_parked_survives_restart(void)
+{
+    g_autoptr(LcSessionManager) mgr1 = create_test_manager(1);
+    g_autoptr(LcSessionManager) mgr2 = create_test_manager(1);
+    g_autofree gchar *dir = create_temp_dir();
+
+    lc_session_manager_set_persist_dir(mgr1, dir);
+    lc_session_manager_set_persist_dir(mgr2, dir);
+    limit_check_parked_survives(mgr1, mgr2);
+    remove_temp_dir(dir);
+}
+
+static void
+test_session_manager_limit_parked_survives_restart_db(void)
+{
+    g_autoptr(LcSessionManager) mgr1 = create_test_manager(1);
+    g_autoptr(LcSessionManager) mgr2 = create_test_manager(1);
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *dir = create_temp_dir();
+    g_autofree gchar *db_path = g_build_filename(dir, "test.db", NULL);
+    LcSqliteDatabase *db = lc_sqlite_database_new();
+
+    g_assert_true(lc_database_open(LC_DATABASE(db), db_path, &error));
+    g_assert_no_error(error);
+    lc_session_manager_set_database(mgr1, LC_DATABASE(db));
+    lc_session_manager_set_database(mgr2, LC_DATABASE(db));
+    limit_check_parked_survives(mgr1, mgr2);
+
+    g_clear_object(&mgr1);
+    g_clear_object(&mgr2);
+    g_object_unref(db);
+    g_unlink(db_path);
+    g_rmdir(dir);
+}
+
+/*
+ * !close_session in a room whose session is parked closes it: the
+ * conversation goes to the archive, and the room's next message starts
+ * fresh instead of resuming the one that was closed.
+ */
+static void
+test_session_manager_limit_close_parked_session(void)
+{
+    g_autoptr(LcSessionManager) mgr = NULL;
+    g_autofree gchar *listing = NULL;
+    LcSession *s;
+
+    mgr = create_test_manager(1);
+
+    s = lc_session_manager_get_or_create(mgr, "room-a");
+    lc_session_set_ai_session_id(s, "uuid-closed-a");
+    g_assert_nonnull(lc_session_manager_get_or_create(mgr, "room-b"));
+
+    lc_session_manager_archive_session(mgr, "room-a");
+
+    listing = lc_session_manager_format_sessions(mgr);
+    g_assert_nonnull(strstr(listing, "uuid-closed-a"));
+
+    s = lc_session_manager_get_or_create(mgr, "room-a");
+    g_assert_nonnull(s);
+    g_assert_null(lc_session_get_ai_session_id(s));
+}
+
+/*
+ * A session removed outright is not resumed either.
+ */
+static void
+test_session_manager_limit_remove_parked_session(void)
+{
+    g_autoptr(LcSessionManager) mgr = NULL;
+    LcSession *s;
+
+    mgr = create_test_manager(1);
+
+    s = lc_session_manager_get_or_create(mgr, "room-a");
+    lc_session_set_ai_session_id(s, "uuid-removed-a");
+    g_assert_nonnull(lc_session_manager_get_or_create(mgr, "room-b"));
+
+    lc_session_manager_remove(mgr, "room-a");
+
+    s = lc_session_manager_get_or_create(mgr, "room-a");
+    g_assert_nonnull(s);
+    g_assert_null(lc_session_get_ai_session_id(s));
+}
+
+
 int
 main(int argc, char *argv[])
 {
@@ -1170,6 +1553,23 @@ main(int argc, char *argv[])
                     test_session_manager_db_empty_load);
     g_test_add_func("/session-manager/yaml-migration",
                     test_session_manager_yaml_migration);
+
+    g_test_add_func("/session-manager/limit/eleventh-room-is-not-dropped",
+                    test_session_manager_limit_eleventh_room_is_not_dropped);
+    g_test_add_func("/session-manager/limit/evicted-session-resumes",
+                    test_session_manager_limit_evicted_session_resumes);
+    g_test_add_func("/session-manager/limit/held-session-is-not-evicted",
+                    test_session_manager_limit_held_session_is_not_evicted);
+    g_test_add_func("/session-manager/limit/busy-session-waits",
+                    test_session_manager_limit_busy_session_waits);
+    g_test_add_func("/session-manager/limit/parked-survives-restart",
+                    test_session_manager_limit_parked_survives_restart);
+    g_test_add_func("/session-manager/limit/parked-survives-restart-db",
+                    test_session_manager_limit_parked_survives_restart_db);
+    g_test_add_func("/session-manager/limit/close-parked-session",
+                    test_session_manager_limit_close_parked_session);
+    g_test_add_func("/session-manager/limit/remove-parked-session",
+                    test_session_manager_limit_remove_parked_session);
 
     return g_test_run();
 }

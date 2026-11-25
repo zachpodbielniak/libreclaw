@@ -130,6 +130,20 @@ gboolean      lc_session_is_expired(LcSession *self,
                                     gint       timeout_minutes);
 
 /**
+ * lc_session_is_busy:
+ * @self: an #LcSession
+ *
+ * Whether the session has a turn running or messages queued for one.
+ * A busy session is never evicted to make room for another (see
+ * lc_session_manager_get_or_create()).
+ *
+ * Returns: %TRUE if a turn is running or queued
+ *
+ * Since: 0.30.9
+ */
+gboolean      lc_session_is_busy(LcSession *self);
+
+/**
  * lc_session_get_queue_length:
  * @self: an #LcSession
  *
