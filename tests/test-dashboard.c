@@ -206,14 +206,26 @@ typedef struct {
     gboolean  traversal_ok;       /* /visualizer/../../../etc/passwd returned 400 */
     gboolean  nested_traversal_ok;/* /visualizer/js/../../etc/passwd returned 400 */
     gboolean  encoded_traversal_ok;/* /visualizer/%2e%2e/%2e%2e/etc/passwd returned 400 or 404 */
+    guint     timeout_id;         /* cleared when the loop stops */
 } VizCtx;
 
 /*
  * Make a raw HTTP GET, return the HTTP status code or 0 on error.
  * Also stores the response body prefix in response_prefix[0..63].
+ *
+ * timeout_sec is the cap on each blocking read, not on the whole test.
+ * Callers that must wait out a slow server pass the time they have left
+ * and retry; the historical 3s is what raw_http_get() still uses.
  */
+static gint raw_http_get_timeout(guint port, const gchar *path,
+                                 gchar *response_buf, gsize buf_len,
+                                 gint timeout_sec);
+#define raw_http_get(port, path, buf, len) \
+    raw_http_get_timeout((port), (path), (buf), (len), 3)
+
 static gint
-raw_http_get(guint port, const gchar *path, gchar *response_buf, gsize buf_len)
+raw_http_get_timeout(guint port, const gchar *path, gchar *response_buf,
+                     gsize buf_len, gint timeout_sec)
 {
     int                fd;
     struct sockaddr_in addr;
@@ -257,7 +269,7 @@ raw_http_get(guint port, const gchar *path, gchar *response_buf, gsize buf_len)
     while (1) {
         FD_ZERO(&fds);
         FD_SET(fd, &fds);
-        tv.tv_sec  = 3;
+        tv.tv_sec  = timeout_sec;
         tv.tv_usec = 0;
 
         if (select(fd + 1, &fds, NULL, NULL, &tv) <= 0)
@@ -365,9 +377,18 @@ viz_http_thread(gpointer user_data)
 static gboolean
 viz_timeout_cb(gpointer user_data)
 {
-    GMainLoop *loop = (GMainLoop *)user_data;
+    VizCtx *ctx = (VizCtx *)user_data;
+
+    /*
+     * The source removes itself.  Zero the id first so the test does
+     * not g_source_remove() a source that is already gone, and so a
+     * source that did not fire is still removed before the next test
+     * runs a main loop on this context.  Left attached, this callback
+     * fires during /subagent and quits that loop.
+     */
+    ctx->timeout_id = 0;
     g_warning("Visualizer HTTP test timed out");
-    g_main_loop_quit(loop);
+    g_main_loop_quit(ctx->loop);
     return G_SOURCE_REMOVE;
 }
 
@@ -402,6 +423,7 @@ test_dashboard_visualizer_route(void)
     ctx.traversal_ok          = FALSE;
     ctx.nested_traversal_ok   = FALSE;
     ctx.encoded_traversal_ok  = FALSE;
+    ctx.timeout_id            = 0;
 
     if (ctx.port == 0) {
         g_test_skip("Cannot determine dashboard port");
@@ -415,11 +437,13 @@ test_dashboard_visualizer_route(void)
 
     g_test_message("Dashboard listening on port %u", ctx.port);
 
-    g_timeout_add_seconds(5, viz_timeout_cb, ctx.loop);
+    ctx.timeout_id = g_timeout_add_seconds(5, viz_timeout_cb, &ctx);
     thr = g_thread_new("viz-http-test", viz_http_thread, &ctx);
 
     /* Run the main loop so libsoup can handle incoming requests */
     g_main_loop_run(ctx.loop);
+    if (ctx.timeout_id != 0)
+        g_source_remove(ctx.timeout_id);
 
     g_thread_join(thr);
     g_main_loop_unref(ctx.loop);
@@ -620,12 +644,28 @@ typedef struct {
     const gchar *want_id;   /* job id the page must render */
     gboolean    lists_job;
     gboolean    not_disabled;
+    guint       timeout_id; /* cleared when the loop stops */
 } SubagentPageCtx;
+
+/*
+ * How long /subagent may take to list a job that was just dispatched.
+ * A single 3s read and a 5s main-loop quit both fired under load while
+ * the server was still accepting or the row was not written yet, and
+ * the test failed even though a retry of the same binary passed.  The
+ * fetch loop below waits until the page shows the job, and this is the
+ * cap on that wait, not a sleep.
+ */
+#define SUBAGENT_PAGE_READY_SEC 30
 
 static gboolean
 subagent_page_timeout_cb(gpointer data)
 {
-    g_main_loop_quit((GMainLoop *)data);
+    SubagentPageCtx *ctx = (SubagentPageCtx *)data;
+
+    /* See viz_timeout_cb: a source left on the default context fires
+     * into the next test. */
+    ctx->timeout_id = 0;
+    g_main_loop_quit(ctx->loop);
     return G_SOURCE_REMOVE;
 }
 
@@ -633,10 +673,12 @@ static gpointer
 subagent_page_http_thread(gpointer user_data)
 {
     SubagentPageCtx *ctx = (SubagentPageCtx *)user_data;
+    gint64 deadline;
     gchar buf[16384];
-    gint  st;
+    gint  st = 0;
 
-    st = raw_http_get(ctx->port, "/subagent", buf, sizeof(buf));
+    deadline = g_get_monotonic_time() +
+               (gint64)SUBAGENT_PAGE_READY_SEC * G_USEC_PER_SEC;
 
     /*
      * The job id must actually appear. Asserting only that the page
@@ -647,15 +689,40 @@ subagent_page_http_thread(gpointer user_data)
      * Started/Origin/Command, and it does not show labels at all -- an
      * earlier version of this test asserted on the label and failed
      * against a page that was working perfectly.
+     *
+     * Poll until that is true.  Each attempt uses the time still left
+     * of the cap, so a slow response is waited on instead of cut at 3s,
+     * and a connect failure (server not listening yet) is tried again.
      */
-    ctx->lists_job = (st == 200) &&
-                     (g_strstr_len(buf, -1, ctx->want_id) != NULL) &&
-                     (g_strstr_len(buf, -1, "dashboard-probe-cmd") != NULL);
+    for (;;) {
+        gint64 now;
+        gint   left;
 
-    /* And the disabled empty-state must be gone -- that string is what
-     * the page showed for the entire life of the bug. */
-    ctx->not_disabled =
-        (g_strstr_len(buf, -1, "Subagent is disabled") == NULL);
+        now = g_get_monotonic_time();
+        if (now >= deadline)
+            break;
+        left = (gint)((deadline - now) / G_USEC_PER_SEC);
+        if (left < 1)
+            left = 1;
+
+        st = raw_http_get_timeout(ctx->port, "/subagent", buf, sizeof(buf),
+                                  left);
+
+        ctx->lists_job = (st == 200) &&
+                         (g_strstr_len(buf, -1, ctx->want_id) != NULL) &&
+                         (g_strstr_len(buf, -1, "dashboard-probe-cmd") != NULL);
+        /* The disabled empty-state is what the page showed for the
+         * entire life of the ordering bug. */
+        ctx->not_disabled =
+            (g_strstr_len(buf, -1, "Subagent is disabled") == NULL);
+
+        if (ctx->lists_job && ctx->not_disabled)
+            break;
+
+        if (g_get_monotonic_time() >= deadline)
+            break;
+        g_usleep(50 * 1000);
+    }
 
     g_test_message("/subagent => %d lists_job=%d not_disabled=%d",
                    st, ctx->lists_job, ctx->not_disabled);
@@ -672,9 +739,8 @@ test_dashboard_subagent_page_lists_jobs(void)
     g_autoptr(LcSubagent) subagent = NULL;
     g_autofree gchar *state_dir = NULL;
     g_autofree gchar *job_id = NULL;
-    SubagentPageCtx   ctx = { 0, NULL, NULL, FALSE, FALSE };
+    SubagentPageCtx   ctx = { 0, NULL, NULL, FALSE, FALSE, 0 };
     GThread          *thr;
-    gint              i;
 
     state_dir = g_build_filename(g_get_tmp_dir(),
                                  "lc-dash-subagent-state", NULL);
@@ -688,14 +754,24 @@ test_dashboard_subagent_page_lists_jobs(void)
     g_assert_no_error(error);
     g_assert_nonnull(job_id);
 
-    /* Let it reach a terminal state so the row is stable. */
-    for (i = 0; i < 50; i++) {
-        LcSubagentStatus st = LC_SUBAGENT_STATUS_RUNNING;
+    /*
+     * Prefer a finished row, but do not sit on it.  A job that is still
+     * RUNNING is listed, and where PID 1 does not reap (see
+     * test_reap_terminal_jobs) this status may never leave RUNNING.
+     * Five seconds, then the page poll decides.  That poll is the
+     * readiness wait; this one is not.
+     */
+    {
+        gint waited;
 
-        if (lc_subagent_status(subagent, job_id, &st, NULL) &&
-            st != LC_SUBAGENT_STATUS_RUNNING)
-            break;
-        g_usleep(100000);
+        for (waited = 0; waited < 5000; waited += 50) {
+            LcSubagentStatus st = LC_SUBAGENT_STATUS_RUNNING;
+
+            if (lc_subagent_status(subagent, job_id, &st, NULL) &&
+                st != LC_SUBAGENT_STATUS_RUNNING)
+                break;
+            g_usleep(50 * 1000);
+        }
     }
 
     dash = lc_dashboard_new(NULL, NULL, NULL, NULL, NULL);
@@ -717,10 +793,15 @@ test_dashboard_subagent_page_lists_jobs(void)
 
     ctx.want_id = job_id;
     ctx.loop = g_main_loop_new(NULL, FALSE);
-    g_timeout_add_seconds(5, subagent_page_timeout_cb, ctx.loop);
+    /* Backstop only.  The fetch thread quits the loop as soon as the
+     * page lists the job, or when SUBAGENT_PAGE_READY_SEC elapses. */
+    ctx.timeout_id = g_timeout_add_seconds(SUBAGENT_PAGE_READY_SEC,
+                                           subagent_page_timeout_cb, &ctx);
     thr = g_thread_new("subagent-page-http", subagent_page_http_thread,
                        &ctx);
     g_main_loop_run(ctx.loop);
+    if (ctx.timeout_id != 0)
+        g_source_remove(ctx.timeout_id);
     g_thread_join(thr);
     g_main_loop_unref(ctx.loop);
 
@@ -766,7 +847,7 @@ test_dashboard_subagent_page_without_registry(void)
 {
     LcDashboard     *dash;
     GError          *error = NULL;
-    SubagentPageCtx  ctx = { 0, NULL, NULL, FALSE, FALSE };
+    SubagentPageCtx  ctx = { 0, NULL, NULL, FALSE, FALSE, 0 };
     GThread         *thr;
 
     dash = lc_dashboard_new(NULL, NULL, NULL, NULL, NULL);
@@ -785,10 +866,12 @@ test_dashboard_subagent_page_without_registry(void)
      * server; doing it inline would deadlock, since nothing would be
      * pumping libsoup. */
     ctx.loop = g_main_loop_new(NULL, FALSE);
-    g_timeout_add_seconds(5, subagent_page_timeout_cb, ctx.loop);
+    ctx.timeout_id = g_timeout_add_seconds(5, subagent_page_timeout_cb, &ctx);
     thr = g_thread_new("subagent-disabled-http",
                        subagent_page_disabled_thread, &ctx);
     g_main_loop_run(ctx.loop);
+    if (ctx.timeout_id != 0)
+        g_source_remove(ctx.timeout_id);
     g_thread_join(thr);
     g_main_loop_unref(ctx.loop);
 
@@ -816,12 +899,18 @@ typedef struct {
     LcDatabase *db;
     gint64      id;
     gboolean    ok;
+    guint       timeout_id;
 } InboxActionCtx;
 
 static gboolean
 inbox_action_timeout_cb(gpointer data)
 {
-    g_main_loop_quit((GMainLoop *)data);
+    InboxActionCtx *ctx = (InboxActionCtx *)data;
+
+    /* See viz_timeout_cb: a source left on the default context fires
+     * into the next test. */
+    ctx->timeout_id = 0;
+    g_main_loop_quit(ctx->loop);
     return G_SOURCE_REMOVE;
 }
 
@@ -869,7 +958,7 @@ test_dashboard_inbox_actions(void)
     GError           *error = NULL;
     g_autofree gchar *db_path = NULL;
     LcDatabase       *db;
-    InboxActionCtx    ctx = { 0, NULL, NULL, 0, FALSE };
+    InboxActionCtx    ctx = { 0, NULL, NULL, 0, FALSE, 0 };
     GThread          *thr;
     gint              fd;
 
@@ -903,9 +992,11 @@ test_dashboard_inbox_actions(void)
 
     ctx.db   = db;
     ctx.loop = g_main_loop_new(NULL, FALSE);
-    g_timeout_add_seconds(8, inbox_action_timeout_cb, ctx.loop);
+    ctx.timeout_id = g_timeout_add_seconds(8, inbox_action_timeout_cb, &ctx);
     thr = g_thread_new("inbox-action-http", inbox_action_thread, &ctx);
     g_main_loop_run(ctx.loop);
+    if (ctx.timeout_id != 0)
+        g_source_remove(ctx.timeout_id);
     g_thread_join(thr);
     g_main_loop_unref(ctx.loop);
 
@@ -983,7 +1074,7 @@ test_dashboard_inbox_rejects_bad_input(void)
     GError           *error = NULL;
     g_autofree gchar *db_path = NULL;
     LcDatabase       *db;
-    InboxActionCtx    ctx = { 0, NULL, NULL, 0, FALSE };
+    InboxActionCtx    ctx = { 0, NULL, NULL, 0, FALSE, 0 };
     GThread          *thr;
     gint              fd;
 
@@ -1009,9 +1100,11 @@ test_dashboard_inbox_rejects_bad_input(void)
     }
 
     ctx.loop = g_main_loop_new(NULL, FALSE);
-    g_timeout_add_seconds(8, inbox_action_timeout_cb, ctx.loop);
+    ctx.timeout_id = g_timeout_add_seconds(8, inbox_action_timeout_cb, &ctx);
     thr = g_thread_new("inbox-reject-http", inbox_reject_thread, &ctx);
     g_main_loop_run(ctx.loop);
+    if (ctx.timeout_id != 0)
+        g_source_remove(ctx.timeout_id);
     g_thread_join(thr);
     g_main_loop_unref(ctx.loop);
 
@@ -1065,7 +1158,7 @@ test_dashboard_inbox_delete(void)
     GError           *error = NULL;
     g_autofree gchar *db_path = NULL;
     LcDatabase       *db;
-    InboxActionCtx    ctx = { 0, NULL, NULL, 0, FALSE };
+    InboxActionCtx    ctx = { 0, NULL, NULL, 0, FALSE, 0 };
     GThread          *thr;
     gint              fd;
 
@@ -1091,9 +1184,11 @@ test_dashboard_inbox_delete(void)
     }
 
     ctx.loop = g_main_loop_new(NULL, FALSE);
-    g_timeout_add_seconds(8, inbox_action_timeout_cb, ctx.loop);
+    ctx.timeout_id = g_timeout_add_seconds(8, inbox_action_timeout_cb, &ctx);
     thr = g_thread_new("inbox-delete-http", inbox_delete_thread, &ctx);
     g_main_loop_run(ctx.loop);
+    if (ctx.timeout_id != 0)
+        g_source_remove(ctx.timeout_id);
     g_thread_join(thr);
     g_main_loop_unref(ctx.loop);
 

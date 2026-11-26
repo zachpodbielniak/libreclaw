@@ -804,10 +804,31 @@ test_worker_applies_process_timeout(Fixture       *f,
     g_assert_cmpint(elapsed_ms, <, 30000);
 }
 
+/*
+ * g_test_skip() from a fixture setup does not stop the test body on
+ * this GLib: the body still runs and dies in g_spawn_sync.  Skip from
+ * a test function, and do not register the cases that exec the CLI
+ * when it is not there.
+ */
+static void
+test_cli_absent(Fixture       *f,
+                gconstpointer  user_data)
+{
+    (void)f;
+    (void)user_data;
+    g_test_skip("needs build/release/libreclaw; run make all");
+}
+
 int
 main(int argc, char *argv[])
 {
     g_test_init(&argc, &argv, NULL);
+
+    if (!g_file_test(worker_binary(), G_FILE_TEST_IS_EXECUTABLE)) {
+        g_test_add("/lc/subagent-run/needs-cli", Fixture, NULL,
+                   fixture_setup, test_cli_absent, fixture_teardown);
+        return g_test_run();
+    }
 
     g_test_add("/lc/subagent-run/reply-on-stdout", Fixture, NULL,
                fixture_setup, test_reply_on_stdout_only,

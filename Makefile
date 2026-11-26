@@ -6,7 +6,7 @@
 # Usage:
 #   make                 - Release build to build/release/
 #   make DEBUG=1         - Debug build to build/debug/
-#   make test            - Run tests
+#   make test            - Run tests (`make tests` is the same target)
 #   make install         - Install to PREFIX
 #   make help            - Show all targets
 
@@ -455,11 +455,15 @@ $(MCP_SERVER_BIN): $(MCP_SERVER_SOURCES) $(CLIENT_LIB_TARGET) $(MCP_GLIB_STATIC)
 .PHONY: mcp-server
 mcp-server: $(MCP_SERVER_BIN)
 
-# These two tests spawn the binary under test, so it has to exist before
-# they run.  Without this `make test` on a clean tree skips them, and a
-# skipped policy test looks exactly like a passing one.
+# These tests spawn the binary under test, so it has to exist before
+# they run.  Without this `make test` on a clean tree skips the MCP
+# ones, and a skipped policy test looks exactly like a passing one.
+# test-subagent-run execs $(BIN_TARGET).  `make clean` deletes that
+# binary, and linking the test does not rebuild the CLI, so the suite
+# failed unless `make all` had already run.
 $(OUTDIR)/tests/test-mcp-server:       $(MCP_SERVER_BIN)
 $(OUTDIR)/tests/test-bridge-mcp-shim:  $(BRIDGE_MCP_BIN)
+$(OUTDIR)/tests/test-subagent-run:     $(BIN_TARGET)
 
 # Default target
 #
@@ -661,8 +665,13 @@ pkgconfig:
 	@$(MAKE) --no-print-directory $(PROJECT_NAME)-1.0.pc
 
 # Tests
-.PHONY: test
-test: $(TEST_BINARIES)
+#
+# `tests` is also a directory, so without .PHONY `make tests` (and
+# `make clean tests`) decides the directory is up to date and never
+# builds $(BIN_TARGET) or runs anything.
+.PHONY: test tests
+tests: test
+test: $(BIN_TARGET) $(TEST_BINARIES)
 	@echo "Running tests..."
 	@for test in $(TEST_BINARIES); do \
 		echo "Running $$test..."; \
