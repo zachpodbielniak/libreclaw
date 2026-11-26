@@ -206,8 +206,18 @@ typedef struct {
     gboolean  traversal_ok;       /* /visualizer/../../../etc/passwd returned 400 */
     gboolean  nested_traversal_ok;/* /visualizer/js/../../etc/passwd returned 400 */
     gboolean  encoded_traversal_ok;/* /visualizer/%2e%2e/%2e%2e/etc/passwd returned 400 or 404 */
+    gboolean  timed_out;
     guint     timeout_id;         /* cleared when the loop stops */
 } VizCtx;
+
+/*
+ * Cap for every dashboard HTTP wait.  A fixed 3s read or a 5s main-loop
+ * quit fired under load, and the visualizer callback's g_warning was
+ * fatal in whichever test was running the default main context by then
+ * (/subagent and /inbox/delete both died with "Visualizer HTTP test
+ * timed out").  Callers poll until a response arrives or this elapses.
+ */
+#define DASH_HTTP_READY_SEC 30
 
 /*
  * Make a raw HTTP GET, return the HTTP status code or 0 on error.
@@ -241,6 +251,12 @@ raw_http_get_timeout(guint port, const gchar *path, gchar *response_buf,
     fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0)
         return 0;
+
+    /* connect() has no select.  Bound it so a loaded server is retried
+     * by raw_http_get_ready() instead of stalling the worker thread. */
+    tv.tv_sec = timeout_sec;
+    tv.tv_usec = 0;
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 
     memset(&addr, 0, sizeof(addr));
     addr.sin_family      = AF_INET;
@@ -301,13 +317,38 @@ raw_http_get_timeout(guint port, const gchar *path, gchar *response_buf,
     return status;
 }
 
-/* Idle callback: quit the main loop */
-static gboolean
-viz_quit_idle(gpointer user_data)
+/*
+ * Retry a GET until the server answers or @deadline (monotonic) passes.
+ * status 0 is "no HTTP response" (connect failed, or the read cap
+ * elapsed).  A real status, including 404, is returned as-is.
+ */
+static gint
+raw_http_get_ready(guint        port,
+                   const gchar *path,
+                   gchar       *response_buf,
+                   gsize        buf_len,
+                   gint64       deadline)
 {
-    GMainLoop *loop = (GMainLoop *)user_data;
-    g_main_loop_quit(loop);
-    return G_SOURCE_REMOVE;
+    gint st = 0;
+
+    for (;;) {
+        gint64 now;
+        gint   left;
+
+        now = g_get_monotonic_time();
+        if (now >= deadline)
+            break;
+        left = (gint)((deadline - now) / G_USEC_PER_SEC);
+        if (left < 1)
+            left = 1;
+        st = raw_http_get_timeout(port, path, response_buf, buf_len, left);
+        if (st != 0)
+            break;
+        if (g_get_monotonic_time() >= deadline)
+            break;
+        g_usleep(50 * 1000);
+    }
+    return st;
 }
 
 /* Worker thread: makes three HTTP requests, stores results, quits loop */
@@ -317,6 +358,10 @@ viz_http_thread(gpointer user_data)
     VizCtx *ctx = (VizCtx *)user_data;
     gchar   buf[4096];
     gint    st;
+    gint64  deadline;
+
+    deadline = g_get_monotonic_time() +
+               (gint64)DASH_HTTP_READY_SEC * G_USEC_PER_SEC;
 
     /* /visualizer -> 200 + <!DOCTYPE html> */
     /*
@@ -327,22 +372,26 @@ viz_http_thread(gpointer user_data)
      * does not exist.  The page then loads with every module 404ing and
      * renders blank, with nothing in the server log to show for it.
      */
-    st = raw_http_get(ctx->port, "/visualizer", buf, sizeof(buf));
+    st = raw_http_get_ready(ctx->port, "/visualizer", buf, sizeof(buf),
+                            deadline);
     ctx->redirect_ok = (st == 301) &&
                        (g_strstr_len(buf, -1, "/visualizer/") != NULL);
     g_test_message("/visualizer => %d (redirects: %d)",
                    st, ctx->redirect_ok);
 
-    st = raw_http_get(ctx->port, "/visualizer/", buf, sizeof(buf));
+    st = raw_http_get_ready(ctx->port, "/visualizer/", buf, sizeof(buf),
+                            deadline);
     ctx->index_ok = (st == 200) &&
                     (g_strstr_len(buf, -1, "<!DOCTYPE html>") != NULL);
 
     /* /visualizer/js/main.js -> 200 */
-    st = raw_http_get(ctx->port, "/visualizer/js/main.js", buf, sizeof(buf));
+    st = raw_http_get_ready(ctx->port, "/visualizer/js/main.js", buf,
+                            sizeof(buf), deadline);
     ctx->js_ok = (st == 200);
 
     /* /visualizer/nonexistent.html -> 404 (missing file) */
-    st = raw_http_get(ctx->port, "/visualizer/nonexistent.html", buf, sizeof(buf));
+    st = raw_http_get_ready(ctx->port, "/visualizer/nonexistent.html", buf,
+                            sizeof(buf), deadline);
     ctx->missing_file_ok = (st == 404);
 
     /*
@@ -352,42 +401,44 @@ viz_http_thread(gpointer user_data)
      * it with 400) or to the "/" root handler (200 with dashboard HTML).
      * Either way, the response body must NOT contain /etc/passwd content.
      */
-    st = raw_http_get(ctx->port, "/visualizer/../../../etc/passwd", buf, sizeof(buf));
+    st = raw_http_get_ready(ctx->port, "/visualizer/../../../etc/passwd",
+                            buf, sizeof(buf), deadline);
     ctx->traversal_ok = (g_strstr_len(buf, -1, "root:") == NULL);
     g_test_message("traversal /../../../etc/passwd => %d (no leak: %d)",
                    st, ctx->traversal_ok);
 
     /* Nested traversal — same: must not leak file contents */
-    st = raw_http_get(ctx->port, "/visualizer/js/../../etc/passwd", buf, sizeof(buf));
+    st = raw_http_get_ready(ctx->port, "/visualizer/js/../../etc/passwd",
+                            buf, sizeof(buf), deadline);
     ctx->nested_traversal_ok = (g_strstr_len(buf, -1, "root:") == NULL);
     g_test_message("nested traversal /js/../../etc/passwd => %d (no leak: %d)",
                    st, ctx->nested_traversal_ok);
 
     /* Percent-encoded traversal */
-    st = raw_http_get(ctx->port, "/visualizer/%2e%2e/%2e%2e/etc/passwd", buf, sizeof(buf));
+    st = raw_http_get_ready(ctx->port,
+                            "/visualizer/%2e%2e/%2e%2e/etc/passwd",
+                            buf, sizeof(buf), deadline);
     ctx->encoded_traversal_ok = (g_strstr_len(buf, -1, "root:") == NULL);
     g_test_message("encoded traversal => %d (no leak: %d)",
                    st, ctx->encoded_traversal_ok);
 
-    g_idle_add(viz_quit_idle, ctx->loop);
+    /* g_main_loop_quit is safe from this thread.  An idle on the
+     * default context would survive into the next test if the loop
+     * had already quit. */
+    g_main_loop_quit(ctx->loop);
     return NULL;
 }
 
-/* Safety timeout for the HTTP test loop */
+/* Backstop for the HTTP test loop.  Does not g_warning: that warning
+ * is fatal under g_test, and a source still attached to the default
+ * context fires inside the next test (inbox delete, subagent page). */
 static gboolean
 viz_timeout_cb(gpointer user_data)
 {
     VizCtx *ctx = (VizCtx *)user_data;
 
-    /*
-     * The source removes itself.  Zero the id first so the test does
-     * not g_source_remove() a source that is already gone, and so a
-     * source that did not fire is still removed before the next test
-     * runs a main loop on this context.  Left attached, this callback
-     * fires during /subagent and quits that loop.
-     */
     ctx->timeout_id = 0;
-    g_warning("Visualizer HTTP test timed out");
+    ctx->timed_out = TRUE;
     g_main_loop_quit(ctx->loop);
     return G_SOURCE_REMOVE;
 }
@@ -423,6 +474,7 @@ test_dashboard_visualizer_route(void)
     ctx.traversal_ok          = FALSE;
     ctx.nested_traversal_ok   = FALSE;
     ctx.encoded_traversal_ok  = FALSE;
+    ctx.timed_out             = FALSE;
     ctx.timeout_id            = 0;
 
     if (ctx.port == 0) {
@@ -437,7 +489,8 @@ test_dashboard_visualizer_route(void)
 
     g_test_message("Dashboard listening on port %u", ctx.port);
 
-    ctx.timeout_id = g_timeout_add_seconds(5, viz_timeout_cb, &ctx);
+    ctx.timeout_id = g_timeout_add_seconds(DASH_HTTP_READY_SEC,
+                                           viz_timeout_cb, &ctx);
     thr = g_thread_new("viz-http-test", viz_http_thread, &ctx);
 
     /* Run the main loop so libsoup can handle incoming requests */
@@ -448,6 +501,7 @@ test_dashboard_visualizer_route(void)
     g_thread_join(thr);
     g_main_loop_unref(ctx.loop);
 
+    g_assert_false(ctx.timed_out);
     g_assert_true(ctx.redirect_ok);
     g_assert_true(ctx.index_ok);
     g_assert_true(ctx.js_ok);
@@ -551,8 +605,8 @@ test_visualizer_config_path_wins(void)
  * forms, so this is exactly what a browser sends.
  */
 static gint
-raw_http_post(guint port, const gchar *path, const gchar *body,
-              gchar *response_buf, gsize buf_len)
+raw_http_post_timeout(guint port, const gchar *path, const gchar *body,
+                      gchar *response_buf, gsize buf_len, gint timeout_sec)
 {
     int                fd;
     struct sockaddr_in addr;
@@ -567,6 +621,10 @@ raw_http_post(guint port, const gchar *path, const gchar *body,
     fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0)
         return 0;
+
+    tv.tv_sec = timeout_sec;
+    tv.tv_usec = 0;
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 
     memset(&addr, 0, sizeof(addr));
     addr.sin_family      = AF_INET;
@@ -596,7 +654,7 @@ raw_http_post(guint port, const gchar *path, const gchar *body,
     while (1) {
         FD_ZERO(&fds);
         FD_SET(fd, &fds);
-        tv.tv_sec  = 3;
+        tv.tv_sec  = timeout_sec;
         tv.tv_usec = 0;
 
         if (select(fd + 1, &fds, NULL, NULL, &tv) <= 0)
@@ -620,6 +678,38 @@ raw_http_post(guint port, const gchar *path, const gchar *body,
 
     g_string_free(accum, TRUE);
     return status;
+}
+
+/* Same contract as raw_http_get_ready(): retry until a status arrives. */
+static gint
+raw_http_post_ready(guint        port,
+                    const gchar *path,
+                    const gchar *body,
+                    gchar       *response_buf,
+                    gsize        buf_len,
+                    gint64       deadline)
+{
+    gint st = 0;
+
+    for (;;) {
+        gint64 now;
+        gint   left;
+
+        now = g_get_monotonic_time();
+        if (now >= deadline)
+            break;
+        left = (gint)((deadline - now) / G_USEC_PER_SEC);
+        if (left < 1)
+            left = 1;
+        st = raw_http_post_timeout(port, path, body, response_buf, buf_len,
+                                   left);
+        if (st != 0)
+            break;
+        if (g_get_monotonic_time() >= deadline)
+            break;
+        g_usleep(50 * 1000);
+    }
+    return st;
 }
 
 /* ================================================================= */
@@ -655,7 +745,8 @@ typedef struct {
  * fetch loop below waits until the page shows the job, and this is the
  * cap on that wait, not a sleep.
  */
-#define SUBAGENT_PAGE_READY_SEC 30
+/* Same cap as every other dashboard HTTP wait. */
+#define SUBAGENT_PAGE_READY_SEC DASH_HTTP_READY_SEC
 
 static gboolean
 subagent_page_timeout_cb(gpointer data)
@@ -825,7 +916,9 @@ subagent_page_disabled_thread(gpointer user_data)
     gchar buf[16384];
     gint  st;
 
-    st = raw_http_get(ctx->port, "/subagent", buf, sizeof(buf));
+    st = raw_http_get_ready(ctx->port, "/subagent", buf, sizeof(buf),
+                            g_get_monotonic_time() +
+                            (gint64)DASH_HTTP_READY_SEC * G_USEC_PER_SEC);
 
     ctx->lists_job = (st == 200);
     ctx->not_disabled =
@@ -866,7 +959,8 @@ test_dashboard_subagent_page_without_registry(void)
      * server; doing it inline would deadlock, since nothing would be
      * pumping libsoup. */
     ctx.loop = g_main_loop_new(NULL, FALSE);
-    ctx.timeout_id = g_timeout_add_seconds(5, subagent_page_timeout_cb, &ctx);
+    ctx.timeout_id = g_timeout_add_seconds(DASH_HTTP_READY_SEC,
+                                           subagent_page_timeout_cb, &ctx);
     thr = g_thread_new("subagent-disabled-http",
                        subagent_page_disabled_thread, &ctx);
     g_main_loop_run(ctx.loop);
@@ -921,11 +1015,14 @@ inbox_action_thread(gpointer user_data)
     gchar             buf[16384];
     g_autofree gchar *form = NULL;
     gint              st;
+    gint64            deadline;
 
     ctx->ok = TRUE;
+    deadline = g_get_monotonic_time() +
+               (gint64)DASH_HTTP_READY_SEC * G_USEC_PER_SEC;
 
     /* The page must offer the controls at all. */
-    st = raw_http_get(ctx->port, "/inbox", buf, sizeof(buf));
+    st = raw_http_get_ready(ctx->port, "/inbox", buf, sizeof(buf), deadline);
     ctx->ok &= (st == 200);
     ctx->ok &= (g_strstr_len(buf, -1, "/inbox/state") != NULL);
     ctx->ok &= (g_strstr_len(buf, -1, "/inbox/answer") != NULL);
@@ -933,7 +1030,8 @@ inbox_action_thread(gpointer user_data)
 
     /* Ack. 303 rather than 200: a refresh must not replay the POST. */
     form = g_strdup_printf("id=%" G_GINT64_FORMAT "&state=ack", ctx->id);
-    st = raw_http_post(ctx->port, "/inbox/state", form, buf, sizeof(buf));
+    st = raw_http_post_ready(ctx->port, "/inbox/state", form, buf, sizeof(buf),
+                             deadline);
     ctx->ok &= (st == 303);
     g_clear_pointer(&form, g_free);
 
@@ -944,7 +1042,8 @@ inbox_action_thread(gpointer user_data)
      */
     form = g_strdup_printf(
         "id=%" G_GINT64_FORMAT "&answer=yes%%2C+after+the+backup", ctx->id);
-    st = raw_http_post(ctx->port, "/inbox/answer", form, buf, sizeof(buf));
+    st = raw_http_post_ready(ctx->port, "/inbox/answer", form, buf,
+                             sizeof(buf), deadline);
     ctx->ok &= (st == 303);
 
     g_main_loop_quit(ctx->loop);
@@ -992,7 +1091,8 @@ test_dashboard_inbox_actions(void)
 
     ctx.db   = db;
     ctx.loop = g_main_loop_new(NULL, FALSE);
-    ctx.timeout_id = g_timeout_add_seconds(8, inbox_action_timeout_cb, &ctx);
+    ctx.timeout_id = g_timeout_add_seconds(DASH_HTTP_READY_SEC,
+                                           inbox_action_timeout_cb, &ctx);
     thr = g_thread_new("inbox-action-http", inbox_action_thread, &ctx);
     g_main_loop_run(ctx.loop);
     if (ctx.timeout_id != 0)
@@ -1033,34 +1133,39 @@ inbox_reject_thread(gpointer user_data)
     gchar             buf[16384];
     g_autofree gchar *form = NULL;
     gint              st;
+    gint64            deadline;
 
     ctx->ok = TRUE;
+    deadline = g_get_monotonic_time() +
+               (gint64)DASH_HTTP_READY_SEC * G_USEC_PER_SEC;
 
     /* A state outside the vocabulary must be refused, or the page could
      * write something the API would reject. */
     form = g_strdup_printf("id=%" G_GINT64_FORMAT "&state=bogus", ctx->id);
-    st = raw_http_post(ctx->port, "/inbox/state", form, buf, sizeof(buf));
+    st = raw_http_post_ready(ctx->port, "/inbox/state", form, buf, sizeof(buf),
+                             deadline);
     ctx->ok &= (st == 400);
     g_clear_pointer(&form, g_free);
 
     /* A non-numeric id must not be acted on as its numeric prefix. */
-    st = raw_http_post(ctx->port, "/inbox/state", "id=1abc&state=done",
-                       buf, sizeof(buf));
+    st = raw_http_post_ready(ctx->port, "/inbox/state", "id=1abc&state=done",
+                             buf, sizeof(buf), deadline);
     ctx->ok &= (st == 400);
 
     /* Missing id. */
-    st = raw_http_post(ctx->port, "/inbox/state", "state=done",
-                       buf, sizeof(buf));
+    st = raw_http_post_ready(ctx->port, "/inbox/state", "state=done",
+                             buf, sizeof(buf), deadline);
     ctx->ok &= (st == 400);
 
     /* An id that does not exist is an error, not a silent success. */
-    st = raw_http_post(ctx->port, "/inbox/state", "id=999999&state=done",
-                       buf, sizeof(buf));
+    st = raw_http_post_ready(ctx->port, "/inbox/state", "id=999999&state=done",
+                             buf, sizeof(buf), deadline);
     ctx->ok &= (st == 400);
 
     /* An empty answer is refused rather than stored as "". */
     form = g_strdup_printf("id=%" G_GINT64_FORMAT "&answer=", ctx->id);
-    st = raw_http_post(ctx->port, "/inbox/answer", form, buf, sizeof(buf));
+    st = raw_http_post_ready(ctx->port, "/inbox/answer", form, buf, sizeof(buf),
+                             deadline);
     ctx->ok &= (st == 400);
 
     g_main_loop_quit(ctx->loop);
@@ -1100,7 +1205,8 @@ test_dashboard_inbox_rejects_bad_input(void)
     }
 
     ctx.loop = g_main_loop_new(NULL, FALSE);
-    ctx.timeout_id = g_timeout_add_seconds(8, inbox_action_timeout_cb, &ctx);
+    ctx.timeout_id = g_timeout_add_seconds(DASH_HTTP_READY_SEC,
+                                           inbox_action_timeout_cb, &ctx);
     thr = g_thread_new("inbox-reject-http", inbox_reject_thread, &ctx);
     g_main_loop_run(ctx.loop);
     if (ctx.timeout_id != 0)
@@ -1135,16 +1241,21 @@ inbox_delete_thread(gpointer user_data)
     gchar             buf[16384];
     g_autofree gchar *form = NULL;
     gint              st;
+    gint64            deadline;
 
     ctx->ok = TRUE;
+    deadline = g_get_monotonic_time() +
+               (gint64)DASH_HTTP_READY_SEC * G_USEC_PER_SEC;
 
     form = g_strdup_printf("id=%" G_GINT64_FORMAT, ctx->id);
-    st = raw_http_post(ctx->port, "/inbox/delete", form, buf, sizeof(buf));
+    st = raw_http_post_ready(ctx->port, "/inbox/delete", form, buf,
+                             sizeof(buf), deadline);
     ctx->ok &= (st == 303);
 
     /* Deleting again must report not-found rather than pretending it
      * removed something. */
-    st = raw_http_post(ctx->port, "/inbox/delete", form, buf, sizeof(buf));
+    st = raw_http_post_ready(ctx->port, "/inbox/delete", form, buf,
+                             sizeof(buf), deadline);
     ctx->ok &= (st == 400);
 
     g_main_loop_quit(ctx->loop);
@@ -1184,7 +1295,8 @@ test_dashboard_inbox_delete(void)
     }
 
     ctx.loop = g_main_loop_new(NULL, FALSE);
-    ctx.timeout_id = g_timeout_add_seconds(8, inbox_action_timeout_cb, &ctx);
+    ctx.timeout_id = g_timeout_add_seconds(DASH_HTTP_READY_SEC,
+                                           inbox_action_timeout_cb, &ctx);
     thr = g_thread_new("inbox-delete-http", inbox_delete_thread, &ctx);
     g_main_loop_run(ctx.loop);
     if (ctx.timeout_id != 0)
