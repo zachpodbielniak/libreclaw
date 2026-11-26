@@ -145,7 +145,17 @@ fi
 # a dependency and bumping the gitlink afterwards is the normal way to
 # change one, and it must not warn for the whole time in between.
 git -C "${SUB}" checkout -q "${WANT}"
-git -C "${SUB}" commit -q --allow-empty -m "test: simulate local dep work"
+#
+# The commit carries its own identity.  Without one, git asks the runner's
+# config for user.name/user.email, and on a machine or container that has
+# none it refuses ("Author identity unknown") -- after every test binary
+# has passed, so the failure reads like a build-system bug.  The commit is
+# undone by the reset below and never leaves this script, so who it claims
+# to be does not matter; what matters is that it never depends on, or
+# reads, the person running the tests.
+#
+git -C "${SUB}" -c user.name=libreclaw-test -c user.email=test@localhost \
+	commit -q --allow-empty -m "test: simulate local dep work"
 out="$(make --no-print-directory check-submodules 2>&1 || true)"
 assert_silent "silent when the submodule is ahead (dep under development)" "${out}"
 
