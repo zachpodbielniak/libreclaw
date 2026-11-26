@@ -352,15 +352,30 @@ assert_contains \
 	"${out}" \
 	"Generating GIR file..."
 
-assert_contains \
-	"scanner preloads the sanitizer runtime" \
-	"${out}" \
-	"LD_PRELOAD="
+# The preload is only written when the ASan runtime is installed:
+# config.mk asks `$(CC) -print-file-name=libasan.so.8` and keeps the
+# answer only if that file exists.  Without it (Fedora: package libasan)
+# leaving the preload out is the build doing the right thing, so the two
+# assertions below would fail on a correct build.  Ask the same question
+# the same way -- config.mk pins CC = gcc -- and skip them, naming the
+# package, rather than report a failure that is about the host.
+san_rt="$(gcc -print-file-name=libasan.so.8 2>/dev/null || true)"
+if [[ -n "${san_rt}" && -f "${san_rt}" ]]; then
+	assert_contains \
+		"scanner preloads the sanitizer runtime" \
+		"${out}" \
+		"LD_PRELOAD="
 
-assert_contains \
-	"scanner runs with leak detection off" \
-	"${out}" \
-	"detect_leaks=0"
+	assert_contains \
+		"scanner runs with leak detection off" \
+		"${out}" \
+		"detect_leaks=0"
+else
+	printf '%s# skip%s scanner preloads the sanitizer runtime (needs libasan.so.8: package libasan)\n' \
+		"${YELLOW}" "${RESET}"
+	printf '%s# skip%s scanner runs with leak detection off (needs libasan.so.8: package libasan)\n' \
+		"${YELLOW}" "${RESET}"
+fi
 
 # -------------------------------------------------------------------
 # Summary
