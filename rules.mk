@@ -42,9 +42,10 @@ $(OBJDIR):
 # -- or skip silently if only the debug tree exists.
 $(OUTDIR)/tests/%: $(TESTDIR)/%.c $(LIB_STATIC) $(AI_GLIB_STATIC) \
                    $(YAML_GLIB_STATIC) $(PODOMATION_STATIC) \
+                   $(LR_CRISPY_STATIC) \
                    $(MCP_GLIB_STATIC) $(HTMX_GLIB_STATIC) | $(OUTDIR)/tests
 	$(CC) $(CFLAGS) -I$(SRCDIR) -DBUILD_OUTDIR='"$(OUTDIR)"' \
-		$< -o $@ $(LIB_STATIC) $(LDFLAGS)
+		$< -o $@ $(LIB_STATIC) $(PODOMATION_HOST_LIBS) $(LDFLAGS)
 
 $(OUTDIR)/tests: | $(OUTDIR)
 	mkdir -p $@

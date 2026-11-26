@@ -123,7 +123,43 @@ PODOMATION_STATIC = $(PODOMATION_OUTDIR)/libpodomation-1.0.a
 PODOMATION_CFLAGS = -I$(PODOMATION_DIR)/src -I$(PODOMATION_DIR)/src/module \
                     -I$(PODOMATION_DIR)/src/interfaces -I$(PODOMATION_DIR)/src/core \
                     -I$(PODOMATION_OUTDIR)
+# Plain archive, for liblc-1.0.so.  GIR_BUNDLED_LIBS already
+# --whole-archive's this same archive (and links crispy) into the shared
+# library; repeating that here would hand the .so two copies.
 PODOMATION_LIBS = $(PODOMATION_STATIC)
+
+# Executables that dlopen podomation modules.  The modules under
+# $(OUTDIR)/modules (libpod-module-*.so) are loaded by the libreclaw
+# binary (src/podomation/lc-podomation.c, pod_engine_load_modules) and
+# resolve their pod_* calls against that executable.  Out of the plain
+# archive above, the executable carries only the podomation objects its
+# own code referenced, so a module dies at the first call the binary
+# never happened to pull:
+#   symbol lookup error: ... libpod-module-container.so:
+#   undefined symbol: pod_subprocess_run_sync
+# Modules are opened lazily, so nothing fails at load time.
+# --whole-archive makes the executable carry all of libpodomation, the
+# API a module is built against.  The test binaries use the same link:
+# one that pulls lc-podomation.o (tests/test-podomation.c) is a loader
+# too.  tests/test-pod-module-symbols.sh checks it.
+#
+# Not libpodomation.so.  A second copy of podomation in the process
+# would register every Pod* GType twice.  --whole-archive pulls the one
+# archive's objects in, so there is still exactly one copy.
+#
+# The whole archive includes pod-config-compiler.o, which nothing of
+# ours calls and which needs crispy_*.  libreclaw does not otherwise
+# link crispy on an executable (the shared library does, via
+# GIR_BUNDLED_LIBS, and only there).  This adds podomation's vendored
+# libcrispy.a once, plain, so only the members that object reaches are
+# pulled.  LR_CRISPY_DIR follows CRISPY_DIR when an embedder set it.
+#
+# --export-dynamic is spelled out rather than left to gmodule-2.0's
+# pkg-config --libs, which happens to carry it: without it the
+# executable exports nothing and no module can load at all.
+PODOMATION_HOST_LIBS = -Wl,--export-dynamic \
+	-Wl,--whole-archive $(PODOMATION_STATIC) -Wl,--no-whole-archive \
+	$(LR_CRISPY_STATIC)
 
 # mcp-glib (bundled under deps/mcp-glib, built as static lib).
 # The bridge subsystem embeds an McpClient per remote endpoint so the

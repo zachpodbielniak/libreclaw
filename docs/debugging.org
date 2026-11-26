@@ -337,6 +337,19 @@ The fix is always the configured URL: =channels.matrix.homeserver=, the bridge =
 
 Two exceptions follow redirects as before, because they carry nothing: OTLP export and the local =whisper.cpp= server.  A Matrix *media download* (authenticated media, =/_matrix/client/v1/media/download=) may legitimately redirect to a CDN or object store; the authenticated request still refuses it, and the target is then fetched with a fresh request that carries no =Authorization= --- what a browser does across origins.
 
+** "symbol lookup error: ... undefined symbol: pod_..."
+The process dies outright, the first time a podomation module calls the function, not when the module is loaded: modules are opened lazily (=G_MODULE_BIND_LAZY=).  A module resolves its =pod_*= calls against the executable that loaded it, so that executable has to carry all of podomation.  The libreclaw binary and any test binary that loads modules link ~libpodomation-1.0.a~ with ~--whole-archive~ for that reason (see ~PODOMATION_HOST_LIBS~ in =config.mk=).  From a plain archive a binary carries only what its own code references, which is how the container module came to need ~pod_subprocess_run_sync~ from a binary that did not define it.
+
+It is not fixed by linking the module against ~libpodomation.so~.  A second copy of podomation in the process registers every Pod* GType twice.
+
+Seen with a binary built from this tree, it means the binary predates that link, or a module was rebuilt against a newer podomation than the one linked in.  Rebuild, and run the check that guards it:
+
+#+begin_src bash
+bash tests/test-pod-module-symbols.sh
+#+end_src
+
+It names each binary, symbol and module that would fail, and runs as part of ~make test~.  Exit 77 means there were no modules or no ~nm~ to check with.
+
 ** Following Logs with journald
 If running under systemd, stream logs in real time:
 

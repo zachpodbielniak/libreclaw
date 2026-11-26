@@ -600,9 +600,9 @@ $(DEFAULT_CONFIG_H): $(DEFAULT_CONFIG_SRC) | $(OUTDIR)
 	@awk '{ gsub(/\\/, "\\\\"); gsub(/"/, "\\\""); printf "    \"%s\\n\"\n", $$0 }' $< >> $@
 	@printf '    ;\n' >> $@
 
-$(BIN_TARGET): $(CLI_SOURCES) $(LIB_STATIC) $(DEFAULT_CONFIG_H) | $(OUTDIR) $(OUTDIR)/lc-version.h $(PODOMATION_VERSION_H)
+$(BIN_TARGET): $(CLI_SOURCES) $(LIB_STATIC) $(LR_CRISPY_STATIC) $(DEFAULT_CONFIG_H) | $(OUTDIR) $(OUTDIR)/lc-version.h $(PODOMATION_VERSION_H)
 	@echo "Building CLI binary..."
-	$(CC) $(CFLAGS) -I$(SRCDIR) $(CLI_SOURCES) -o $@ $(LIB_STATIC) $(LDFLAGS)
+	$(CC) $(CFLAGS) -I$(SRCDIR) $(CLI_SOURCES) -o $@ $(LIB_STATIC) $(PODOMATION_HOST_LIBS) $(LDFLAGS)
 
 # Ensure lc-version.h and deps exist before compiling.
 # htmx-glib is listed because its build generates htmx-version.h, which
@@ -671,7 +671,7 @@ pkgconfig:
 # builds $(BIN_TARGET) or runs anything.
 .PHONY: test tests
 tests: test
-test: $(BIN_TARGET) $(TEST_BINARIES)
+test: $(BIN_TARGET) $(TEST_BINARIES) pod-modules
 	@echo "Running tests..."
 	@for test in $(TEST_BINARIES); do \
 		echo "Running $$test..."; \
@@ -685,10 +685,14 @@ test: $(BIN_TARGET) $(TEST_BINARIES)
 	@bash $(TESTDIR)/test-source-helpers.sh || exit 1
 	@bash $(TESTDIR)/test-http-constructors.sh || exit 1
 	@bash $(TESTDIR)/test-dashboard-routes.sh || exit 1
+	@rc=0; LC_BUILD_DIR=$(OUTDIR) LC_POD_MODULE_DIR=$(abspath $(OUTDIR)/modules) \
+		bash $(TESTDIR)/test-pod-module-symbols.sh || rc=$$?; \
+		if [ "$$rc" -eq 77 ]; then echo "test-pod-module-symbols.sh skipped (exit 77)"; \
+		elif [ "$$rc" -ne 0 ]; then exit "$$rc"; fi
 	@echo "All tests passed!"
 
 .PHONY: test-verbose
-test-verbose: $(TEST_BINARIES)
+test-verbose: $(BIN_TARGET) $(TEST_BINARIES) pod-modules
 	@echo "Running tests (verbose)..."
 	@for test in $(TEST_BINARIES); do \
 		echo "Running $$test..."; \
@@ -702,6 +706,10 @@ test-verbose: $(TEST_BINARIES)
 	@bash $(TESTDIR)/test-source-helpers.sh || exit 1
 	@bash $(TESTDIR)/test-http-constructors.sh || exit 1
 	@bash $(TESTDIR)/test-dashboard-routes.sh || exit 1
+	@rc=0; LC_BUILD_DIR=$(OUTDIR) LC_POD_MODULE_DIR=$(abspath $(OUTDIR)/modules) \
+		bash $(TESTDIR)/test-pod-module-symbols.sh || rc=$$?; \
+		if [ "$$rc" -eq 77 ]; then echo "test-pod-module-symbols.sh skipped (exit 77)"; \
+		elif [ "$$rc" -ne 0 ]; then exit "$$rc"; fi
 	@echo "All tests passed!"
 
 # Installation
