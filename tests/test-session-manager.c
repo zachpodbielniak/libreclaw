@@ -1692,6 +1692,157 @@ test_session_manager_limit_load_skips_empty_conversation(void)
 }
 
 
+/*
+ * A channel message to a live session counts as using it.  room-a is
+ * created first and keeps talking; room-b goes quiet.  The full table
+ * makes room for room-c by parking room-b, the least recently used --
+ * not room-a, the oldest.
+ */
+static void
+test_session_manager_limit_message_counts_as_use(void)
+{
+    g_autoptr(LcSessionManager) mgr = NULL;
+
+    mgr = create_test_manager(2);
+
+    g_assert_nonnull(lc_session_manager_get_for_message(mgr, "room-a"));
+    g_assert_nonnull(lc_session_manager_get_for_message(mgr, "room-b"));
+    g_assert_nonnull(lc_session_manager_get_for_message(mgr, "room-a"));
+
+    g_assert_nonnull(lc_session_manager_get_for_message(mgr, "room-c"));
+    g_assert_nonnull(lc_session_manager_get(mgr, "room-a"));
+    g_assert_null(lc_session_manager_get(mgr, "room-b"));
+}
+
+/*
+ * A message for a session that already has one waiting waits behind
+ * it, even once the session is live -- else the later message runs
+ * first.
+ */
+static void
+test_session_manager_limit_message_waits_behind_its_own(void)
+{
+    g_autoptr(LcSessionManager) mgr = NULL;
+    LimitOrder o = { NULL, 0 };
+    LcSession *held;
+
+    o.order = g_string_new(NULL);
+    mgr = create_test_manager(1);
+
+    held = g_object_ref(lc_session_manager_get_or_create(mgr, "room-a"));
+    lc_session_manager_wait_for_session(mgr, "room-k",
+                                        on_limit_order_ready, &o, NULL);
+    limit_order_await(&o, 1);
+    g_assert_cmpuint(o.answered, ==, 0);
+
+    /* Something else -- cron, say -- brings room-k live first */
+    lc_session_manager_set_max_sessions(mgr, 2);
+    g_assert_nonnull(lc_session_manager_get_or_create(mgr, "room-k"));
+
+    g_assert_null(lc_session_manager_get_for_message(mgr, "room-k"));
+
+    limit_order_await(&o, 1);
+    g_assert_cmpstr(o.order->str, ==, "room-k");
+    g_assert_nonnull(lc_session_manager_get_for_message(mgr, "room-k"));
+    g_object_unref(held);
+    g_string_free(o.order, TRUE);
+}
+
+/* Answer a waiter and keep its session in use, as its turn would */
+static void
+on_limit_hold_ready(
+    LcSessionManager *manager,
+    LcSession        *session,
+    gpointer          user_data
+){
+    LimitOrder *o = (LimitOrder *)user_data;
+
+    on_limit_order_ready(manager, session, user_data);
+    g_object_set_data_full(G_OBJECT(manager),
+                           o->answered == 1 ? "hold-1" : "hold-2",
+                           g_object_ref(session), g_object_unref);
+}
+
+/*
+ * A waiter that cannot be placed does not hold up one behind it whose
+ * session is already live.  Queue: room-k, room-x, room-k.  The first
+ * room-k takes the slot and keeps it in use, so room-x cannot be
+ * placed -- and the second room-k, whose session is now live, is
+ * answered in the same pass instead of waiting for room-x.
+ */
+static void
+test_session_manager_limit_live_waiter_passes_a_blocked_one(void)
+{
+    g_autoptr(LcSessionManager) mgr = NULL;
+    LimitOrder o = { NULL, 0 };
+    LcSession *held;
+
+    o.order = g_string_new(NULL);
+    mgr = create_test_manager(1);
+
+    held = g_object_ref(lc_session_manager_get_or_create(mgr, "room-a"));
+    lc_session_manager_wait_for_session(mgr, "room-k",
+                                        on_limit_hold_ready, &o, NULL);
+    lc_session_manager_wait_for_session(mgr, "room-x",
+                                        on_limit_hold_ready, &o, NULL);
+    lc_session_manager_wait_for_session(mgr, "room-k",
+                                        on_limit_hold_ready, &o, NULL);
+    limit_order_await(&o, 1);
+    g_assert_cmpuint(o.answered, ==, 0);
+
+    g_object_unref(held);
+    lc_session_manager_reap_expired(mgr);
+    limit_order_await(&o, 2);
+
+    g_assert_cmpstr(o.order->str, ==, "room-k,room-k");
+    g_assert_cmpuint(lc_session_manager_get_waiting(mgr), ==, 1);
+
+    /* Dropping the holds frees room-k, and room-x is answered last */
+    g_object_set_data(G_OBJECT(mgr), "hold-1", NULL);
+    g_object_set_data(G_OBJECT(mgr), "hold-2", NULL);
+    lc_session_manager_reap_expired(mgr);
+    limit_order_await(&o, 3);
+    g_assert_cmpstr(o.order->str, ==, "room-k,room-k,room-x");
+    g_string_free(o.order, TRUE);
+}
+
+
+/*
+ * A turn's worker thread can still hold the session for a moment after
+ * turn-finished: the pass that signal starts finds it held and cannot
+ * place the waiter.  Let go just after that pass, with no further event
+ * at all, and the waiter is still answered -- by the one late pass.
+ */
+static void
+test_session_manager_limit_late_release_answers_waiter(void)
+{
+    g_autoptr(LcSessionManager) mgr = NULL;
+    LimitOrder o = { NULL, 0 };
+    LcSession *held;
+
+    o.order = g_string_new(NULL);
+    mgr = create_test_manager(1);
+
+    held = g_object_ref(lc_session_manager_get_or_create(mgr, "room-a"));
+    lc_session_manager_wait_for_session(mgr, "room-b",
+                                        on_limit_order_ready, &o, NULL);
+    while (g_main_context_iteration(NULL, FALSE))
+        ;
+    g_assert_cmpuint(o.answered, ==, 0);
+
+    /* The turn ends, and its thread lets go only after the pass ran */
+    g_signal_emit_by_name(held, "turn-finished");
+    while (g_main_context_iteration(NULL, FALSE))
+        ;
+    g_assert_cmpuint(o.answered, ==, 0);
+    g_object_unref(held);
+
+    limit_order_await(&o, 1);
+    g_assert_cmpstr(o.order->str, ==, "room-b");
+    g_string_free(o.order, TRUE);
+}
+
+
 int
 main(int argc, char *argv[])
 {
@@ -1791,6 +1942,14 @@ main(int argc, char *argv[])
                     test_session_manager_limit_parked_session_expires);
     g_test_add_func("/session-manager/limit/load-skips-empty-conversation",
                     test_session_manager_limit_load_skips_empty_conversation);
+    g_test_add_func("/session-manager/limit/message-counts-as-use",
+                    test_session_manager_limit_message_counts_as_use);
+    g_test_add_func("/session-manager/limit/message-waits-behind-its-own",
+                    test_session_manager_limit_message_waits_behind_its_own);
+    g_test_add_func("/session-manager/limit/live-waiter-passes-a-blocked-one",
+                    test_session_manager_limit_live_waiter_passes_a_blocked_one);
+    g_test_add_func("/session-manager/limit/late-release-answers-waiter",
+                    test_session_manager_limit_late_release_answers_waiter);
 
     return g_test_run();
 }

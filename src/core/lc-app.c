@@ -6145,16 +6145,8 @@ process_msg_after_stt(SttCtx *ctx, gchar *transcript)
            lc_inbound_message_get_channel_id(filtered_msg),
            session_key);
 
-    /*
-     * A live session takes the message whatever else is waiting.  A new
-     * one queues behind the messages already waiting for a slot, so a
-     * room that has been waiting is not overtaken by one that has not.
-     */
-    session = lc_session_manager_get(self->session_manager, session_key);
-    if (session == NULL &&
-        lc_session_manager_get_waiting(self->session_manager) == 0)
-        session = lc_session_manager_get_or_create(self->session_manager,
-                                                   session_key);
+    session = lc_session_manager_get_for_message(self->session_manager,
+                                                 session_key);
     if (session == NULL) {
         /*
          * Every session is in use -- a full table makes room by parking

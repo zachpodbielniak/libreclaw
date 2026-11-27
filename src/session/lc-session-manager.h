@@ -109,6 +109,27 @@ lc_session_manager_wait_for_session(
 );
 
 /**
+ * lc_session_manager_get_for_message:
+ * @self: an #LcSessionManager
+ * @session_key: the session a channel message is routed to
+ *
+ * The session for a channel message, under the rule that keeps waiting
+ * messages in order: a live session takes the message, and counts as
+ * used; a new one is created only when nobody is waiting, so a room
+ * that has been waiting is not overtaken by one that has not.
+ *
+ * Returns: (transfer none) (nullable): the session, or %NULL when the
+ *   caller must lc_session_manager_wait_for_session()
+ *
+ * Since: 0.30.13
+ */
+LcSession *
+lc_session_manager_get_for_message(
+    LcSessionManager *self,
+    const gchar      *session_key
+);
+
+/**
  * lc_session_manager_get_waiting:
  * @self: an #LcSessionManager
  *

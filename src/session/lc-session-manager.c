@@ -98,6 +98,7 @@ struct _LcSessionManager
     guint64         use_clock;
     GQueue         *waiters;          /* LcSessionWaiter* (owned) */
     guint           retry_source_id;
+    guint           retry_late_source_id;
 };
 
 /*
@@ -213,6 +214,11 @@ lc_session_manager_dispose(GObject *object)
     if (self->retry_source_id > 0) {
         lc_source_remove(self->retry_source_id);
         self->retry_source_id = 0;
+    }
+
+    if (self->retry_late_source_id > 0) {
+        lc_source_remove(self->retry_late_source_id);
+        self->retry_late_source_id = 0;
     }
 
     /* Nobody is left to answer them: their destroy notifies only */
@@ -513,6 +519,7 @@ session_evict_one(LcSessionManager *self, const gchar *wanted)
 }
 
 static gboolean session_retry_waiters(gpointer user_data);
+static gboolean session_retry_waiters_late(gpointer user_data);
 
 static void
 session_schedule_retry(LcSessionManager *self)
@@ -657,33 +664,104 @@ lc_session_manager_get_or_create(
     return session;
 }
 
+/* Is there a session that is idle but for a reference somebody holds? */
+static gboolean
+session_any_held_idle(LcSessionManager *self)
+{
+    GHashTableIter iter;
+    gpointer       value;
+
+    g_hash_table_iter_init(&iter, self->sessions);
+    while (g_hash_table_iter_next(&iter, NULL, &value)) {
+        LcSession *session = LC_SESSION(value);
+
+        if (!lc_session_is_busy(session) && !session_is_evictable(session))
+            return TRUE;
+    }
+
+    return FALSE;
+}
+
 /*
  * Answer the waiters, oldest first, for as long as there is room.
+ * @late is the one follow-up pass session_retry_waiters_late() makes.
  */
+static void
+session_answer_waiters(LcSessionManager *self, gboolean late)
+{
+    GList    *link;
+    gboolean  full = FALSE;
+
+    /*
+     * Oldest first.  Once one cannot be placed the table is full, and no
+     * waiter behind it may take a new slot first -- but one whose
+     * session is already live needs no slot, and is answered now rather
+     * than held up by a room it has nothing to do with.  Waiters for one
+     * key are answered in their order, since a later one is only
+     * answered once an earlier one has brought its session live.
+     */
+    link = self->waiters->head;
+    while (link != NULL) {
+        LcSessionWaiter *w = (LcSessionWaiter *)link->data;
+        LcSession       *session;
+        GList           *next;
+
+        session = lc_session_manager_get(self, w->session_key);
+        if (session != NULL)
+            session_touch(self, w->session_key);
+        else if (!full)
+            session = lc_session_manager_get_or_create(self,
+                                                       w->session_key);
+
+        if (session == NULL) {
+            full = TRUE;  /* the next slot to free retries */
+            link = link->next;
+            continue;
+        }
+
+        /* Off the queue before the call: it may queue another */
+        next = link->next;
+        g_queue_delete_link(self->waiters, link);
+        g_info("Session '%s' is free for a waiting message (%u still "
+               "waiting)", w->session_key,
+               g_queue_get_length(self->waiters));
+        w->func(self, session, w->user_data);
+        lc_session_waiter_free(w);
+        link = next;
+    }
+
+    /*
+     * A turn's thread may still hold its task -- and through it the
+     * session -- for a moment after the turn's callback has run: GLib
+     * drops the worker's reference only after posting the result.  A
+     * session that is idle but held may be that, so look once more
+     * shortly.  Only once: a hold that outlasts it (the guardian
+     * judging a message) ends in a turn or in a release, and the reap
+     * pass answers a release.
+     */
+    if (full && !late && self->retry_late_source_id == 0 &&
+        session_any_held_idle(self))
+        self->retry_late_source_id =
+            lc_timeout_add(100, session_retry_waiters_late, self);
+}
+
 static gboolean
 session_retry_waiters(gpointer user_data)
 {
     LcSessionManager *self = LC_SESSION_MANAGER(user_data);
 
     self->retry_source_id = 0;
+    session_answer_waiters(self, FALSE);
+    return G_SOURCE_REMOVE;
+}
 
-    while (!g_queue_is_empty(self->waiters)) {
-        LcSessionWaiter *w;
-        LcSession       *session;
+static gboolean
+session_retry_waiters_late(gpointer user_data)
+{
+    LcSessionManager *self = LC_SESSION_MANAGER(user_data);
 
-        w = (LcSessionWaiter *)g_queue_peek_head(self->waiters);
-        session = lc_session_manager_get_or_create(self, w->session_key);
-        if (session == NULL)
-            break;  /* still full: the next turn to finish retries */
-
-        g_queue_pop_head(self->waiters);
-        g_info("Session '%s' is free for a waiting message (%u still "
-               "waiting)", w->session_key,
-               g_queue_get_length(self->waiters));
-        w->func(self, session, w->user_data);
-        lc_session_waiter_free(w);
-    }
-
+    self->retry_late_source_id = 0;
+    session_answer_waiters(self, TRUE);
     return G_SOURCE_REMOVE;
 }
 
@@ -726,6 +804,42 @@ lc_session_manager_wait_for_session(
     g_queue_push_tail(self->waiters, w);
 
     session_schedule_retry(self);
+}
+
+/*
+ * lc_session_manager_get_for_message:
+ * @self: an #LcSessionManager
+ * @session_key: the session a channel message is routed to
+ *
+ * Returns: (transfer none) (nullable): the session, or %NULL when the
+ *   caller must wait
+ *
+ * Since: 0.30.13
+ */
+LcSession *
+lc_session_manager_get_for_message(
+    LcSessionManager *self,
+    const gchar      *session_key
+){
+    GList *link;
+
+    g_return_val_if_fail(LC_IS_SESSION_MANAGER(self), NULL);
+    g_return_val_if_fail(session_key != NULL, NULL);
+
+    /* Behind a message of its own that is still waiting, live or not */
+    for (link = self->waiters->head; link != NULL; link = link->next) {
+        LcSessionWaiter *w = (LcSessionWaiter *)link->data;
+
+        if (g_strcmp0(w->session_key, session_key) == 0)
+            return NULL;
+    }
+
+    /* Live: get_or_create() stamps it as used, which get() does not */
+    if (lc_session_manager_get(self, session_key) != NULL ||
+        g_queue_is_empty(self->waiters))
+        return lc_session_manager_get_or_create(self, session_key);
+
+    return NULL;
 }
 
 /*
