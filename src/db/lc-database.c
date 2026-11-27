@@ -191,7 +191,9 @@ lc_database_set_session_last_activity(
  *
  * See the header. A write applies only when @generation is newer than
  * the row already stored, so a worker holding an older snapshot cannot
- * mark a closed session active again.
+ * mark a closed session active again. A backend with no generation
+ * vfunc falls back to save_session(), which does not compare
+ * generations, and then the activity clock when that vfunc exists.
  *
  * Returns: %TRUE if the statement succeeded, including when the row was
  * left unchanged because a newer generation was already stored
@@ -218,12 +220,37 @@ lc_database_save_session_generation(
     g_return_val_if_fail(session_key != NULL, FALSE);
 
     iface = LC_DATABASE_GET_IFACE(self);
-    g_return_val_if_fail(iface->save_session_generation != NULL, FALSE);
+    if (iface->save_session_generation != NULL) {
+        return iface->save_session_generation(self, session_key,
+                                              ai_session_id, sender,
+                                              channel, room, prompt_preview,
+                                              created_at, last_activity,
+                                              generation, error);
+    }
 
-    return iface->save_session_generation(self, session_key, ai_session_id,
-                                          sender, channel, room,
-                                          prompt_preview, created_at,
-                                          last_activity, generation, error);
+    /*
+     * Pre-0.30.14 backend.  No generation compare.  Missing both
+     * vfuncs is an error, not a critical.
+     */
+    if (iface->save_session == NULL) {
+        g_set_error(error, LC_ERROR, LC_ERROR_CONFIG_INVALID,
+                    "Database implements neither save_session_generation "
+                    "nor save_session");
+        return FALSE;
+    }
+
+    if (!iface->save_session(self, session_key, ai_session_id,
+                             sender, channel, room, prompt_preview,
+                             created_at, error))
+        return FALSE;
+
+    if (last_activity > 0 && iface->set_session_last_activity != NULL) {
+        if (!iface->set_session_last_activity(self, session_key,
+                                              last_activity, error))
+            return FALSE;
+    }
+
+    return TRUE;
 }
 
 /*
@@ -234,7 +261,8 @@ lc_database_save_session_generation(
  * @error: (nullable): return location for a #GError
  *
  * See the header. The row stays, inactive, at @generation. An older
- * save does not set it active.
+ * save does not set it active. A backend with no generation vfunc
+ * uses remove_session(), which does not store @generation.
  *
  * Returns: %TRUE if the statement succeeded
  *
@@ -253,10 +281,19 @@ lc_database_deactivate_session_generation(
     g_return_val_if_fail(session_key != NULL, FALSE);
 
     iface = LC_DATABASE_GET_IFACE(self);
-    g_return_val_if_fail(iface->deactivate_session_generation != NULL, FALSE);
+    if (iface->deactivate_session_generation != NULL) {
+        return iface->deactivate_session_generation(self, session_key,
+                                                    generation, error);
+    }
 
-    return iface->deactivate_session_generation(self, session_key,
-                                                generation, error);
+    if (iface->remove_session == NULL) {
+        g_set_error(error, LC_ERROR, LC_ERROR_CONFIG_INVALID,
+                    "Database implements neither "
+                    "deactivate_session_generation nor remove_session");
+        return FALSE;
+    }
+
+    return iface->remove_session(self, session_key, error);
 }
 
 /*
@@ -265,7 +302,7 @@ lc_database_deactivate_session_generation(
  * @generation: (out): the highest generation already stored
  * @error: (nullable): return location for a #GError
  *
- * See the header.
+ * See the header. A backend with no vfunc reports a floor of 0.
  *
  * Returns: %TRUE if the query succeeded
  *
@@ -283,7 +320,10 @@ lc_database_persist_generation_floor(
     g_return_val_if_fail(generation != NULL, FALSE);
 
     iface = LC_DATABASE_GET_IFACE(self);
-    g_return_val_if_fail(iface->persist_generation_floor != NULL, FALSE);
+    if (iface->persist_generation_floor == NULL) {
+        *generation = 0;
+        return TRUE;
+    }
 
     return iface->persist_generation_floor(self, generation, error);
 }
@@ -296,6 +336,8 @@ lc_database_persist_generation_floor(
  * @error: (nullable): return location for a #GError
  *
  * See the header. An older snapshot does not delete a newer archive.
+ * A backend with no generation vfunc deletes and reinserts with no
+ * generation check and no transaction.
  *
  * Returns: %TRUE if the statement succeeded
  *
@@ -313,9 +355,41 @@ lc_database_replace_archived_generation(
     g_return_val_if_fail(LC_IS_DATABASE(self), FALSE);
 
     iface = LC_DATABASE_GET_IFACE(self);
-    g_return_val_if_fail(iface->replace_archived_generation != NULL, FALSE);
+    if (iface->replace_archived_generation != NULL) {
+        return iface->replace_archived_generation(self, rows, generation,
+                                                  error);
+    }
 
-    return iface->replace_archived_generation(self, rows, generation, error);
+    if (iface->exec == NULL || iface->save_archived_session == NULL) {
+        g_set_error(error, LC_ERROR, LC_ERROR_CONFIG_INVALID,
+                    "Database implements neither "
+                    "replace_archived_generation nor exec and "
+                    "save_archived_session");
+        return FALSE;
+    }
+
+    if (!iface->exec(self, "DELETE FROM archived_sessions", error))
+        return FALSE;
+
+    if (rows != NULL) {
+        guint i;
+
+        for (i = 0; i < rows->len; i++) {
+            LcDbArchivedSession *row;
+
+            row = (LcDbArchivedSession *)g_ptr_array_index(rows, i);
+            if (row == NULL)
+                continue;
+            if (!iface->save_archived_session(self, row->key,
+                                              row->ai_session_id,
+                                              row->prompt_preview,
+                                              row->created_at,
+                                              row->closed_at, error))
+                return FALSE;
+        }
+    }
+
+    return TRUE;
 }
 
 /* ---- archived sessions ---- */

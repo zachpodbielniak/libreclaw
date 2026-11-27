@@ -342,6 +342,13 @@ gboolean    lc_database_set_session_last_activity (LcDatabase  *self,
  * deactivation of a key that has no row yet inserts an inactive row at
  * a newer generation, so this insert cannot recreate it afterwards.
  *
+ * An out-of-tree #LcDatabase that does not implement this vfunc is
+ * written with save_session() and, when @last_activity is positive
+ * and set_session_last_activity() exists, that clock is stored too.
+ * That fallback does not compare generations, so a newer row can be
+ * overwritten. A backend with neither vfunc returns %FALSE and a
+ * #GError, not a critical. Both in-tree backends implement this vfunc.
+ *
  * Returns: %TRUE if the statement succeeded, including when the row was
  * left unchanged because a newer generation was already stored
  *
@@ -374,6 +381,12 @@ gboolean    lc_database_save_session_generation (LcDatabase  *self,
  *
  * Does nothing to a row whose stored generation is already newer.
  *
+ * An out-of-tree #LcDatabase that does not implement this vfunc is
+ * deactivated with remove_session(). That older call marks the row
+ * inactive and leaves it, or deletes it, according to the backend. It
+ * does not store @generation. A backend with neither vfunc returns
+ * %FALSE and a #GError, not a critical.
+ *
  * Returns: %TRUE if the statement succeeded, including when the row was
  * left unchanged
  *
@@ -395,6 +408,10 @@ gboolean    lc_database_deactivate_session_generation (LcDatabase  *self,
  * counter above this, so a new save is newer than every row already
  * stored.
  *
+ * An out-of-tree #LcDatabase that does not implement this vfunc
+ * reports a floor of 0 and returns %TRUE. The caller still must not
+ * hand out a generation older than one it has already used.
+ *
  * Returns: %TRUE if the query succeeded
  *
  * Since: 0.30.14
@@ -414,6 +431,12 @@ gboolean    lc_database_persist_generation_floor (LcDatabase *self,
  * strictly newer than the archive generation already stored. An older
  * snapshot does not delete rows written by a later save. The check and
  * the replace commit together.
+ *
+ * An out-of-tree #LcDatabase that does not implement this vfunc
+ * deletes every archived row and inserts @rows, with no generation
+ * check and no transaction. That fallback needs exec() and
+ * save_archived_session(). If either is missing the call returns
+ * %FALSE and a #GError, not a critical.
  *
  * Returns: %TRUE if the statement succeeded, including when nothing was
  * written because a newer generation was already stored
