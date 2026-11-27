@@ -799,6 +799,107 @@ test_session_created_signal(void)
     g_free(spy.last_key);
 }
 
+/*
+ * What lc-app wires: a created session is provisioned, a removed one
+ * is revoked.  Parking emits session-removed and resume emits
+ * session-created again, so the credential has to follow the session
+ * out of the table and back in with the same AI session id.
+ */
+typedef struct {
+    LcSessionMcpProvisioner *provisioner;
+    guint                    created;
+    guint                    removed;
+    guint                    count_after_remove;
+    gchar                   *last_created;
+    gchar                   *last_removed;
+} ParkSpy;
+
+static void
+on_park_created(LcSessionManager *manager, const gchar *key,
+                LcSession *session, gpointer data)
+{
+    ParkSpy *spy = data;
+    g_autoptr(GError) error = NULL;
+
+    (void)manager;
+    spy->created++;
+    g_free(spy->last_created);
+    spy->last_created = g_strdup(key);
+    g_assert_true(lc_session_mcp_provision(spy->provisioner, session,
+                                           &error));
+    g_assert_no_error(error);
+}
+
+static void
+on_park_removed(LcSessionManager *manager, const gchar *key,
+                gpointer data)
+{
+    ParkSpy *spy = data;
+
+    (void)manager;
+    spy->removed++;
+    g_free(spy->last_removed);
+    spy->last_removed = g_strdup(key);
+    g_assert_true(lc_session_mcp_revoke(spy->provisioner, key));
+    spy->count_after_remove =
+        lc_session_mcp_provisioner_get_count(spy->provisioner);
+}
+
+static void
+test_park_resume_provisions_through_signals(void)
+{
+    SrvFixture *f = srv_setup();
+    g_autoptr(LcSessionMcpProvisioner) p = NULL;
+    g_autoptr(LcSessionManager) mgr = NULL;
+    ParkSpy spy = { 0 };
+    LcSession *session;
+    guint created_before_resume;
+
+    p = lc_session_mcp_provisioner_new(f->srv);
+    lc_session_mcp_provisioner_set_api_url(p, "http://127.0.0.1:9999");
+    spy.provisioner = p;
+
+    mgr = lc_session_manager_new(1, 60, "sonnet", "prompt", NULL);
+    g_signal_connect(mgr, "session-created",
+                     G_CALLBACK(on_park_created), &spy);
+    g_signal_connect(mgr, "session-removed",
+                     G_CALLBACK(on_park_removed), &spy);
+
+    session = lc_session_manager_get_or_create(mgr, "A");
+    g_assert_nonnull(session);
+    lc_session_set_ai_session_id(session, "uuid-park-a");
+    g_assert_cmpuint(spy.created, ==, 1);
+    g_assert_cmpstr(spy.last_created, ==, "A");
+    g_assert_cmpuint(lc_session_mcp_provisioner_get_count(p), ==, 1);
+    g_assert_nonnull(lc_session_get_mcp_config_path(session));
+
+    /* A message for B parks A: revoke runs, then B is provisioned */
+    session = lc_session_manager_get_for_message(mgr, "B");
+    g_assert_nonnull(session);
+    g_assert_cmpuint(spy.removed, ==, 1);
+    g_assert_cmpstr(spy.last_removed, ==, "A");
+    g_assert_cmpuint(spy.count_after_remove, ==, 0);
+    g_assert_cmpuint(lc_session_mcp_provisioner_get_count(p), ==, 1);
+    g_assert_null(lc_session_manager_get(mgr, "A"));
+    g_assert_cmpstr(lc_session_get_session_key(session), ==, "B");
+
+    created_before_resume = spy.created;
+    session = lc_session_manager_get_for_message(mgr, "A");
+    g_assert_nonnull(session);
+    g_assert_cmpuint(spy.created, >, created_before_resume);
+    g_assert_cmpstr(spy.last_created, ==, "A");
+    g_assert_cmpstr(lc_session_get_ai_session_id(session), ==,
+                    "uuid-park-a");
+    g_assert_nonnull(lc_session_get_mcp_config_path(session));
+    g_assert_cmpuint(lc_session_mcp_provisioner_get_count(p), ==, 1);
+    g_assert_cmpuint(spy.removed, ==, 2);
+    g_assert_cmpstr(spy.last_removed, ==, "B");
+
+    g_free(spy.last_created);
+    g_free(spy.last_removed);
+    srv_teardown(f);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -859,6 +960,8 @@ main(int argc, char **argv)
                     test_session_path_clearable);
     g_test_add_func("/lc/session-manager/created-signal",
                     test_session_created_signal);
+    g_test_add_func("/lc/session-manager/park-resume-provisions",
+                    test_park_resume_provisions_through_signals);
 
     return g_test_run();
 }
