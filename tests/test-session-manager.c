@@ -1554,6 +1554,58 @@ test_session_manager_limit_released_hold_answers_waiter(void)
 }
 
 /*
+ * Every session is in use: the only one is held, then released with
+ * no turn.  A guardian BLOCK does exactly that, so turn-finished
+ * never runs.  The idle queued with the waiter, and the one 100 ms
+ * late pass, both run while the hold is still there and park nothing.
+ * lc_session_manager_retry_waiters() is what answers the waiter, well
+ * inside the minute reap interval.  Without that call the waiter is
+ * still waiting when the short pumps below return.
+ */
+static void
+test_session_manager_limit_retry_waiters_answers_released_hold(void)
+{
+    g_autoptr(LcSessionManager) mgr = NULL;
+    LimitOrder o = { NULL, 0 };
+    LcSession *held;
+    gint64 start;
+    gint elapsed_ms;
+
+    o.order = g_string_new(NULL);
+    mgr = create_test_manager(1);
+
+    held = g_object_ref(lc_session_manager_get_or_create(mgr, "room-a"));
+    g_assert_false(lc_session_is_busy(held));
+    g_assert_null(lc_session_manager_get_or_create(mgr, "room-b"));
+    lc_session_manager_wait_for_session(mgr, "room-b",
+                                        on_limit_order_ready, &o, NULL);
+
+    /* Early idle and the 100 ms late pass, both while still held */
+    limit_pump(NULL, 300 * 1000);
+    g_assert_cmpuint(o.answered, ==, 0);
+    g_assert_cmpuint(lc_session_manager_get_waiting(mgr), ==, 1);
+
+    g_object_unref(held);
+
+    /* The release itself schedules nothing */
+    limit_pump(NULL, 200 * 1000);
+    g_assert_cmpuint(o.answered, ==, 0);
+
+    start = g_get_monotonic_time();
+    lc_session_manager_retry_waiters(mgr);
+    limit_order_await(&o, 1);
+    elapsed_ms = (gint)((g_get_monotonic_time() - start) / 1000);
+
+    g_assert_cmpuint(o.answered, ==, 1);
+    g_assert_cmpint(elapsed_ms, <, 1000);
+    g_assert_cmpstr(o.order->str, ==, "room-b");
+    g_assert_cmpuint(lc_session_manager_get_waiting(mgr), ==, 0);
+    g_assert_nonnull(lc_session_manager_get(mgr, "room-b"));
+    g_assert_null(lc_session_manager_get(mgr, "room-a"));
+    g_string_free(o.order, TRUE);
+}
+
+/*
  * Removing a session frees its slot, and a waiter takes it.
  */
 static void
@@ -2103,6 +2155,8 @@ main(int argc, char *argv[])
                     test_session_manager_limit_remove_parked_session);
     g_test_add_func("/session-manager/limit/released-hold-answers-waiter",
                     test_session_manager_limit_released_hold_answers_waiter);
+    g_test_add_func("/session-manager/limit/retry-waiters-answers-released-hold",
+                    test_session_manager_limit_retry_waiters_answers_released_hold);
     g_test_add_func("/session-manager/limit/remove-answers-waiter",
                     test_session_manager_limit_remove_answers_waiter);
     g_test_add_func("/session-manager/limit/raised-limit-answers-waiters-in-order",

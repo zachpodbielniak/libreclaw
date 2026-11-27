@@ -766,9 +766,9 @@ session_answer_waiters(LcSessionManager *self, gboolean late)
      * session -- for a moment after the turn's callback has run: GLib
      * drops the worker's reference only after posting the result.  A
      * session that is idle but held may be that, so look once more
-     * shortly.  Only once: a hold that outlasts it (the guardian
-     * judging a message) ends in a turn or in a release, and the reap
-     * pass answers a release.
+     * shortly.  Only once: a hold that outlasts it is the guardian
+     * judging a message, and that ends in a turn or in
+     * lc_session_manager_retry_waiters() when the reference is dropped.
      */
     if (full && !late && self->retry_late_source_id == 0 &&
         session_any_held_idle(self))
@@ -834,6 +834,23 @@ lc_session_manager_wait_for_session(
     w->user_data   = user_data;
     w->destroy     = destroy;
     g_queue_push_tail(self->waiters, w);
+
+    session_schedule_retry(self);
+}
+
+/*
+ * lc_session_manager_retry_waiters:
+ * @self: an #LcSessionManager
+ *
+ * See the header.  The idle is what session_schedule_retry() queues,
+ * so this never evicts from inside the caller's frame.
+ *
+ * Since: 0.30.13
+ */
+void
+lc_session_manager_retry_waiters(LcSessionManager *self)
+{
+    g_return_if_fail(LC_IS_SESSION_MANAGER(self));
 
     session_schedule_retry(self);
 }
@@ -1008,10 +1025,10 @@ lc_session_manager_reap_expired(LcSessionManager *self)
     }
 
     /*
-     * And answer anyone waiting.  Every other way a slot frees retries
-     * on its own; this pass, every minute from the reap timer, is the
-     * backstop for the one that cannot: a caller that held a session
-     * and let go of it without a turn (a guardian BLOCK) emits nothing.
+     * And answer anyone waiting.  A guardian BLOCK calls
+     * lc_session_manager_retry_waiters() when it drops the session.
+     * This pass, every minute from the reap timer, is the backstop for
+     * a release that nobody noticed.
      */
     session_schedule_retry(self);
 }

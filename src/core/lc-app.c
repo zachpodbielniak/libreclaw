@@ -5671,13 +5671,32 @@ guardian_dispatch_ctx_new(
 static void
 guardian_dispatch_ctx_free(GuardianDispatchCtx *ctx)
 {
+	g_autoptr(LcApp) app = NULL;
+	gboolean         had_session = FALSE;
+
 	if (ctx == NULL)
 		return;
+
+	app = (LcApp *)g_weak_ref_get(&ctx->app);
+	had_session = (ctx->session != NULL);
 
 	g_weak_ref_clear(&ctx->app);
 	g_object_unref(ctx->channel);
 	lc_inbound_message_free(ctx->filtered_msg);
 	g_object_unref(ctx->session);
+
+	/*
+	 * A BLOCK verdict never starts a turn, and neither does an app
+	 * that vanished while the guardian was judging.  The reference
+	 * dropped just above is what kept an idle session in the table.
+	 * Answer whoever is waiting now; the minute reap pass is too
+	 * late for a message sitting behind that hold.  The call is
+	 * after the unref so the session is parked only once nobody but
+	 * the manager holds it.
+	 */
+	if (had_session && app != NULL && app->session_manager != NULL)
+		lc_session_manager_retry_waiters(app->session_manager);
+
 	g_free(ctx->session_key);
 	g_free(ctx->tts_override);
 	g_free(ctx->voice_override);

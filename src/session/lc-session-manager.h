@@ -150,6 +150,22 @@ guint
 lc_session_manager_get_waiting(LcSessionManager *self);
 
 /**
+ * lc_session_manager_retry_waiters:
+ * @self: an #LcSessionManager
+ *
+ * Answers waiting messages on the next main-loop turn.  A caller that
+ * held a session and dropped it without running a turn -- a guardian
+ * BLOCK does exactly that -- emits nothing else, so the waiters would
+ * otherwise sit until the minute reap pass.  The session reference must
+ * already have been dropped: an idle session is parked only when nobody
+ * but the manager holds it.
+ *
+ * Since: 0.30.13
+ */
+void
+lc_session_manager_retry_waiters(LcSessionManager *self);
+
+/**
  * lc_session_manager_get:
  * @self: an #LcSessionManager
  * @session_key: the unique session key to look up
