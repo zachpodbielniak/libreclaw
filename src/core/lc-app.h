@@ -83,6 +83,8 @@ lc_app_start_embedded(LcApp *self, GError **error);
  * @self: an #LcApp created via lc_app_new_embedded()
  *
  * Tears down components brought up by lc_app_start_embedded().
+ * Saves sessions synchronously before returning. The manager stays
+ * alive; dispose saves again if the host drops the app later.
  *
  * Since: 0.18.0
  */
@@ -109,7 +111,8 @@ lc_app_run(LcApp *self);
  *
  * Requests a graceful shutdown of the application. All channels are
  * disconnected, the cron scheduler is stopped, and the main loop
- * exits. lc_app_run() will return shortly after this call.
+ * exits. lc_app_run() will return shortly after this call. Sessions
+ * are saved synchronously before the loop stops.
  */
 void
 lc_app_quit(LcApp *self);

@@ -1609,10 +1609,43 @@ stop_progress_timer(MessageHandlerData *data)
 /* GObject lifecycle                                                   */
 /* ------------------------------------------------------------------ */
 
+/*
+ * One synchronous save before the manager goes away.  It takes a newer
+ * persist generation than any worker still in flight, so that worker's
+ * snapshot does not replace this write.  No database and no persist
+ * directory is not a failure: there is nothing to flush.  A real write
+ * error is logged and shutdown continues.
+ */
+static void
+lc_app_save_sessions_for_shutdown(LcApp *self)
+{
+    GError *error = NULL;
+
+    if (self->session_manager == NULL)
+        return;
+
+    if (lc_session_manager_save_sessions(self->session_manager, &error))
+        return;
+
+    if (error != NULL &&
+        error->domain == LC_ERROR &&
+        error->code == LC_ERROR_CONFIG_INVALID) {
+        g_clear_error(&error);
+        return;
+    }
+
+    g_warning("Could not save sessions at shutdown: %s",
+              error != NULL ? error->message : "unknown error");
+    g_clear_error(&error);
+}
+
 static void
 lc_app_dispose(GObject *object)
 {
     LcApp *self = LC_APP(object);
+
+    /* Before session_manager is cleared, and before the database closes. */
+    lc_app_save_sessions_for_shutdown(self);
 
     if (self->config_monitor != NULL) {
         g_file_monitor_cancel(self->config_monitor);
@@ -1872,7 +1905,8 @@ lc_app_start_embedded(LcApp *self, GError **error)
  * Tears down components brought up by lc_app_start_embedded().
  * Disconnects channels, stops the cron scheduler, deactivates
  * plugins, and unrefs the podomation integration.  Does NOT unref
- * the shared_pod_engine — the host owns that.
+ * the shared_pod_engine — the host owns that.  Sessions are saved
+ * synchronously first, while the manager is still alive.
  *
  * Since: 0.18.0
  */
@@ -1883,6 +1917,7 @@ lc_app_stop_embedded(LcApp *self)
     g_return_if_fail(self->embedded_mode);
 
     g_info("lc_app_stop_embedded: shutting down components");
+    lc_app_save_sessions_for_shutdown(self);
 
     /* Same cleanup sequence lc_app_quit() performs, minus the main
      * loop quit (we never ran one). */
@@ -4336,6 +4371,8 @@ lc_app_run(LcApp *self)
         g_main_loop_run(self->main_loop);
         g_info("Main loop exited");
 
+        /* quit() already saved.  A loop that left another way still flushes. */
+        lc_app_save_sessions_for_shutdown(self);
         lc_otel_shutdown();
     } else {
         g_info("LcApp setup complete (embedded mode — no main loop)");
@@ -4349,7 +4386,9 @@ lc_app_run(LcApp *self)
  * @self: an #LcApp
  *
  * Requests a graceful shutdown. Stops the cron scheduler and
- * quits the main loop so that lc_app_run() returns.
+ * quits the main loop so that lc_app_run() returns.  Sessions are
+ * saved synchronously before the loop stops, while the manager and
+ * the database are still alive.
  */
 void
 lc_app_quit(LcApp *self)
@@ -4357,6 +4396,7 @@ lc_app_quit(LcApp *self)
     g_return_if_fail(LC_IS_APP(self));
 
     g_info("Shutdown requested");
+    lc_app_save_sessions_for_shutdown(self);
 
     if (self->plugin_manager != NULL) {
         g_info("Deactivating plugins...");
