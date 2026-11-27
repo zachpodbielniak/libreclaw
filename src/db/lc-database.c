@@ -154,7 +154,7 @@ lc_database_remove_session(
  *
  * Returns: %TRUE if a row was updated
  *
- * Since: 0.30.15
+ * Since: 0.30.14
  */
 gboolean
 lc_database_set_session_last_activity(

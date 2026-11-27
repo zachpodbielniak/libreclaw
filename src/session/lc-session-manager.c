@@ -112,6 +112,13 @@ struct _LcSessionManager
     guint           max_queue_wait_seconds;
     guint           max_parked;
     guint64         park_clock;       /* order parked rows were added */
+
+    /*
+     * A load expired a row or the parked cap forgot one.  The file is
+     * rewritten after the archive is back in memory, not from inside
+     * the cap: load calls the cap before every row is restored.
+     */
+    gboolean        storage_dropped;
 };
 
 /*
@@ -516,6 +523,7 @@ session_cap_parked(LcSessionManager *self, const gchar *keep)
                       self->max_parked, doomed);
             g_hash_table_remove(self->parked, doomed);
             session_deactivate_row(self, doomed);
+            self->storage_dropped = TRUE;
         }
     }
 }
@@ -1685,29 +1693,35 @@ session_persist_memory(LcSessionManager *self)
 }
 
 /*
- * Restore @rows newest-first, up to max_sessions live and the rest
- * parked.  A clock already past timeout_minutes is removed from
- * storage instead of being reloaded.
+ * Restore @rows.  The newest max_sessions come back live.  The rest
+ * are parked oldest-first, so the newest parked row is parked last.
+ * park_seq grows as rows are parked, and the cap forgets the lowest
+ * seq: that has to be the quietest overflow row, not the newest.
+ * A clock already past timeout_minutes is removed from storage
+ * instead of being reloaded.  The file rewrite waits until the
+ * archive is loaded; doing it here would save an empty archive.
  */
 static void
 session_restore_saved(LcSessionManager *self, GPtrArray *rows)
 {
     LcRestoreItem *items;
+    gboolean      *done;
     guint          i;
     guint          n;
-    gboolean       dropped = FALSE;
 
     n = rows->len;
     if (n == 0)
         return;
 
     items = g_new(LcRestoreItem, n);
+    done = g_new0(gboolean, n);
     for (i = 0; i < n; i++) {
         items[i].row = (LcDbSession *)g_ptr_array_index(rows, i);
         items[i].index = i;
     }
     qsort(items, n, sizeof(LcRestoreItem), restore_item_cmp);
 
+    /* Live share, newest first.  A missing clock sorts as now. */
     for (i = 0; i < n; i++) {
         LcDbSession *row = items[i].row;
 
@@ -1715,15 +1729,25 @@ session_restore_saved(LcSessionManager *self, GPtrArray *rows)
             g_info("Not restoring session '%s': idle past timeout",
                    row->session_key);
             session_deactivate_row(self, row->session_key);
-            dropped = TRUE;
+            self->storage_dropped = TRUE;
+            done[i] = TRUE;
             continue;
         }
+        if ((gint)g_hash_table_size(self->sessions) >= self->max_sessions)
+            break;
         session_restore_row(self, row);
+        done[i] = TRUE;
     }
-    g_free(items);
 
-    if (dropped)
-        session_persist_memory(self);
+    /* Overflow, oldest first.  i-- on a guint stops after index 0. */
+    for (i = n; i-- > 0; ) {
+        if (done[i])
+            continue;
+        session_restore_row(self, items[i].row);
+    }
+
+    g_free(done);
+    g_free(items);
 }
 
 /* ========================================================================= */
@@ -1820,6 +1844,14 @@ load_sessions_from_db(LcSessionManager *self, GError **error)
                archived->len);
         g_ptr_array_unref(archived);
     }
+
+    /*
+     * File mode only; a database load already deactivated the rows.
+     * After the archive is in memory, so the rewrite keeps it.
+     */
+    if (self->storage_dropped)
+        session_persist_memory(self);
+    self->storage_dropped = FALSE;
 
     return TRUE;
 }
@@ -2191,6 +2223,9 @@ lc_session_manager_load_sessions(
 
     g_return_val_if_fail(LC_IS_SESSION_MANAGER(self), FALSE);
 
+    /* A cap at runtime may have set this.  This load starts clean. */
+    self->storage_dropped = FALSE;
+
     /* Database path: use SQLite when available */
     if (self->database != NULL && lc_database_is_open(self->database))
         return load_sessions_from_db(self, error);
@@ -2331,6 +2366,11 @@ lc_session_manager_load_sessions(
                    self->session_archive->len, filepath);
         }
     }
+
+    /* After the archive is in memory, so the rewrite keeps it. */
+    if (self->storage_dropped)
+        session_persist_memory(self);
+    self->storage_dropped = FALSE;
 
     g_object_unref(parser);
 

@@ -65,7 +65,7 @@ typedef struct _LcDbInboxItem LcDbInboxItem;
  * ABI note: new vfuncs are appended and @_reserved is re-grown to keep
  * headroom.  0.24.0 took four of the original eight (skill runs, token
  * usage) and 0.25.0 took the remaining four (inbox), so that pad was
- * exhausted and was grown again afterwards.  0.30.15 appends
+ * exhausted and was grown again afterwards.  0.30.14 appends
  * set_session_last_activity and the pad below is six.
  *
  * Growing the pad rather than exhausting it is safe for an interface
@@ -220,7 +220,7 @@ struct _LcDatabaseInterface {
                                     gint64      id,
                                     GError    **error);
 
-    /* session inactivity clock (Since 0.30.15) */
+    /* session inactivity clock (Since 0.30.14) */
     gboolean (*set_session_last_activity) (LcDatabase  *self,
                                            const gchar *session_key,
                                            gint64       last_activity,
@@ -277,7 +277,7 @@ gboolean    lc_database_remove_session  (LcDatabase *self, const gchar *key,
  *
  * Returns: %TRUE if a row was updated
  *
- * Since: 0.30.15
+ * Since: 0.30.14
  */
 gboolean    lc_database_set_session_last_activity (LcDatabase  *self,
                                                    const gchar *session_key,

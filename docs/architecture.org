@@ -226,7 +226,10 @@ Nothing in =src/= constructs one. The routing and session paths pass session key
   second way to disable it.  A row with no stored clock loads as now,
   which is what a file written before the clock was stored does.  When
   more rows are saved than =max_sessions=, the most recently active
-  =max_sessions= come back live and the rest parked.  A row with no
+  =max_sessions= come back live and the rest are parked oldest first.
+  The parked cap still forgets the lowest park sequence, which after
+  that load is the quietest parked row, same as a row parked at
+  runtime.  A row with no
   conversation is not parked.  Close, remove and reap mark the database
   row inactive (the row stays, so the history stays) and rewrite
   =sessions.yaml= from what is still held, so an ended conversation

@@ -2823,6 +2823,140 @@ test_session_manager_saved_parked_activity_dropped(void)
     remove_temp_dir(dir);
 }
 
+/*
+ * After the load: the newest row is live, the middle one is parked,
+ * the oldest is gone from storage.  Resuming proves which one was
+ * parked.  Do that after the storage check: a resume rewrites the
+ * file.
+ */
+static void
+assert_load_park_cap_kept_newer(LcSessionManager *mgr)
+{
+    LcSession *s;
+
+    s = lc_session_manager_get(mgr, "room-new");
+    g_assert_nonnull(s);
+    g_assert_cmpstr(lc_session_get_ai_session_id(s), ==, "uuid-cap-new");
+    g_assert_null(lc_session_manager_get(mgr, "room-mid"));
+    g_assert_null(lc_session_manager_get(mgr, "room-old"));
+
+    s = lc_session_manager_get_or_create(mgr, "room-mid");
+    g_assert_nonnull(s);
+    g_assert_cmpstr(lc_session_get_ai_session_id(s), ==, "uuid-cap-mid");
+
+    s = lc_session_manager_get_or_create(mgr, "room-old");
+    g_assert_nonnull(s);
+    g_assert_null(lc_session_get_ai_session_id(s));
+}
+
+/*
+ * max_sessions 1 and max_parked 1.  Three clocks, all inside the
+ * timeout: now-30s, now-20s, now-10s.  The cap forgets the lowest
+ * park_seq.  Parking the overflow newest-first gives that seq to the
+ * middle row and keeps the quietest one.
+ */
+static void
+test_session_manager_load_park_cap_keeps_newer_file(void)
+{
+    g_autoptr(LcSessionManager) mgr = NULL;
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *dir = NULL;
+    g_autofree gchar *path = NULL;
+    g_autofree gchar *body = NULL;
+    g_autofree gchar *saved = NULL;
+    gint64 now;
+
+    now = g_get_real_time() / G_USEC_PER_SEC;
+    dir = create_temp_dir();
+    path = g_build_filename(dir, "sessions.yaml", NULL);
+    body = g_strdup_printf(
+        "sessions:\n"
+        "  room-old:\n"
+        "    ai_session_id: uuid-cap-old\n"
+        "    last_activity: %" G_GINT64_FORMAT "\n"
+        "  room-mid:\n"
+        "    ai_session_id: uuid-cap-mid\n"
+        "    last_activity: %" G_GINT64_FORMAT "\n"
+        "  room-new:\n"
+        "    ai_session_id: uuid-cap-new\n"
+        "    last_activity: %" G_GINT64_FORMAT "\n",
+        now - 30, now - 20, now - 10);
+    g_assert_true(g_file_set_contents(path, body, -1, NULL));
+
+    mgr = create_test_manager(1);
+    /* Before persist_dir: the setter rewrites the file when one is set. */
+    lc_session_manager_set_max_parked(mgr, 1);
+    lc_session_manager_set_persist_dir(mgr, dir);
+    g_assert_true(lc_session_manager_load_sessions(mgr, &error));
+    g_assert_no_error(error);
+
+    g_assert_true(g_file_get_contents(path, &saved, NULL, NULL));
+    g_assert_nonnull(strstr(saved, "uuid-cap-new"));
+    g_assert_nonnull(strstr(saved, "uuid-cap-mid"));
+    g_assert_null(strstr(saved, "uuid-cap-old"));
+
+    assert_load_park_cap_kept_newer(mgr);
+    remove_temp_dir(dir);
+}
+
+static void
+test_session_manager_load_park_cap_keeps_newer_db(void)
+{
+    g_autoptr(LcSessionManager) mgr1 = create_test_manager(10);
+    g_autoptr(LcSessionManager) mgr2 = create_test_manager(1);
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *dir = create_temp_dir();
+    g_autoptr(GPtrArray) rows = NULL;
+    LcSqliteDatabase *db;
+    LcSession *s;
+    gboolean saw_old = FALSE;
+    gboolean saw_mid = FALSE;
+    gboolean saw_new = FALSE;
+    guint i;
+    gint64 now;
+
+    now = g_get_real_time() / G_USEC_PER_SEC;
+    lc_session_manager_set_max_parked(mgr2, 1);
+    db = open_shared_session_db(mgr1, mgr2, dir);
+
+    s = lc_session_manager_get_or_create(mgr1, "room-old");
+    lc_session_set_ai_session_id(s, "uuid-cap-old");
+    lc_session_set_last_activity(s, now - 30);
+    s = lc_session_manager_get_or_create(mgr1, "room-mid");
+    lc_session_set_ai_session_id(s, "uuid-cap-mid");
+    lc_session_set_last_activity(s, now - 20);
+    s = lc_session_manager_get_or_create(mgr1, "room-new");
+    lc_session_set_ai_session_id(s, "uuid-cap-new");
+    lc_session_set_last_activity(s, now - 10);
+
+    g_assert_true(lc_session_manager_save_sessions(mgr1, &error));
+    g_assert_no_error(error);
+
+    g_assert_true(lc_session_manager_load_sessions(mgr2, &error));
+    g_assert_no_error(error);
+
+    rows = lc_database_load_sessions(LC_DATABASE(db), &error);
+    g_assert_no_error(error);
+    g_assert_nonnull(rows);
+    for (i = 0; i < rows->len; i++) {
+        LcDbSession *row = (LcDbSession *)g_ptr_array_index(rows, i);
+
+        if (g_strcmp0(row->session_key, "room-old") == 0)
+            saw_old = TRUE;
+        if (g_strcmp0(row->session_key, "room-mid") == 0)
+            saw_mid = TRUE;
+        if (g_strcmp0(row->session_key, "room-new") == 0)
+            saw_new = TRUE;
+    }
+    g_assert_true(saw_new);
+    g_assert_true(saw_mid);
+    g_assert_false(saw_old);
+
+    assert_load_park_cap_kept_newer(mgr2);
+    g_object_unref(db);
+    remove_temp_dir(dir);
+}
+
 
 int
 main(int argc, char *argv[])
@@ -2971,6 +3105,10 @@ main(int argc, char *argv[])
                     test_session_manager_db_keeps_most_recent_live);
     g_test_add_func("/session-manager/limit/saved-parked-activity-dropped",
                     test_session_manager_saved_parked_activity_dropped);
+    g_test_add_func("/session-manager/limit/load-park-cap-keeps-newer-file",
+                    test_session_manager_load_park_cap_keeps_newer_file);
+    g_test_add_func("/session-manager/limit/load-park-cap-keeps-newer-db",
+                    test_session_manager_load_park_cap_keeps_newer_db);
 
     return g_test_run();
 }

@@ -123,7 +123,7 @@ gint64        lc_session_get_last_activity(LcSession *self);
  * clock through this. The reaper reads it back with
  * lc_session_get_last_activity().
  *
- * Since: 0.30.15
+ * Since: 0.30.14
  */
 void          lc_session_set_last_activity(LcSession *self,
                                            gint64     last_activity);
