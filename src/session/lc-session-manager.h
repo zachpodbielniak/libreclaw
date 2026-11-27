@@ -364,8 +364,9 @@ lc_session_manager_save_sessions(
  * so the caller is not blocked on the write. A deactivation that runs
  * after the snapshot has a newer persist generation, and the worker's
  * write does not put that session back. With neither a database nor a
- * persist directory, the call finishes on this thread and the callback
- * runs before the function returns.
+ * persist directory, the call reports the configuration error through
+ * @callback. #GTask dispatches that callback on the thread's main
+ * context, so it does not run before this function returns.
  */
 void
 lc_session_manager_save_sessions_async(

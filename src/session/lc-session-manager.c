@@ -139,6 +139,7 @@ struct _LcSessionManager
      */
     gint64          persist_generation;
     gboolean        persist_generation_loaded;
+    gboolean        persist_generation_warned;
     LcFileGate      file_gate;
 };
 
@@ -1533,8 +1534,10 @@ lc_session_manager_set_database(
     /*
      * The next bump reads this database.  The in-memory counter is
      * kept: a floor below it must not hand out an older generation.
+     * A new database may warn again if that read fails.
      */
     self->persist_generation_loaded = FALSE;
+    self->persist_generation_warned = FALSE;
 }
 
 /* ========================================================================= */
@@ -1686,35 +1689,53 @@ row_past_timeout(LcSessionManager *self, const LcDbSession *row)
 /*
  * Next persist generation, in the order this thread called it.
  * The database floor is one statement, with no application lock held
- * around it.  A failed read is not treated as zero: the flag stays
- * clear and the next bump tries again.  Until that read succeeds, a
- * generation handed out here can be behind the database, and a write
- * that old does not apply.  It does not resurrect a newer row.
+ * around it by this function.  The counter handed out is one past
+ * the greatest of the in-memory value, the stored floor, and the
+ * wall clock in microseconds.  A failed floor read used to leave the
+ * counter near zero: every later write lost the compare and still
+ * returned success, so a deactivation never landed.  The wall clock
+ * stays above generations this process has stored.  The read is
+ * retried on the next bump, and the warning is once per database.
+ * A clock step back does not go below a generation already handed out.
  */
 static gint64
 session_bump_generation(LcSessionManager *self)
 {
+    gint64 base;
+
+    base = self->persist_generation;
+
     if (self->database != NULL &&
         lc_database_is_open(self->database) &&
         !self->persist_generation_loaded)
     {
         gint64  floor = 0;
+        gint64  now;
         GError *error = NULL;
 
         if (lc_database_persist_generation_floor(self->database,
                                                  &floor, &error)) {
-            if (floor > self->persist_generation)
-                self->persist_generation = floor;
+            if (floor > base)
+                base = floor;
             self->persist_generation_loaded = TRUE;
         } else {
-            g_warning("Could not read the persist generation: %s",
-                      error != NULL ? error->message : "unknown error");
+            if (!self->persist_generation_warned) {
+                g_warning("Could not read the persist generation: %s",
+                          error != NULL ? error->message
+                                        : "unknown error");
+                self->persist_generation_warned = TRUE;
+            }
             g_clear_error(&error);
         }
+
+        now = g_get_real_time();
+        if (now > base)
+            base = now;
     }
 
-    self->persist_generation++;
-    return self->persist_generation;
+    base++;
+    self->persist_generation = base;
+    return base;
 }
 
 /*
@@ -1980,12 +2001,23 @@ save_worker_note_queued(void)
 static void
 save_worker_pause_if_armed(void)
 {
+    gint64 end;
+
     g_mutex_lock(&save_worker_mu);
     if (save_worker_armed) {
         save_worker_reached = TRUE;
         g_cond_broadcast(&save_worker_cond);
-        while (save_worker_armed && !save_worker_release)
-            g_cond_wait(&save_worker_cond, &save_worker_mu);
+        end = g_get_monotonic_time() + 10 * G_TIME_SPAN_SECOND;
+        while (save_worker_armed && !save_worker_release) {
+            if (!g_cond_wait_until(&save_worker_cond, &save_worker_mu, end)) {
+                save_worker_armed = FALSE;
+                save_worker_release = FALSE;
+                save_worker_reached = FALSE;
+                g_mutex_unlock(&save_worker_mu);
+                g_error("session save worker pause timed out");
+                return;
+            }
+        }
         save_worker_armed = FALSE;
         save_worker_release = FALSE;
         save_worker_reached = FALSE;
@@ -2023,9 +2055,17 @@ lc_session_manager_test_pause_save_worker(gboolean pause)
 void
 lc_session_manager_test_wait_save_worker_paused(void)
 {
+    gint64 end;
+
+    end = g_get_monotonic_time() + 10 * G_TIME_SPAN_SECOND;
     g_mutex_lock(&save_worker_mu);
-    while (save_worker_armed && !save_worker_reached)
-        g_cond_wait(&save_worker_cond, &save_worker_mu);
+    while (save_worker_armed && !save_worker_reached) {
+        if (!g_cond_wait_until(&save_worker_cond, &save_worker_mu, end)) {
+            g_mutex_unlock(&save_worker_mu);
+            g_error("timed out waiting for the session save worker");
+            return;
+        }
+    }
     g_mutex_unlock(&save_worker_mu);
 }
 
@@ -2041,9 +2081,17 @@ lc_session_manager_test_release_save_worker(void)
 void
 lc_session_manager_test_wait_save_worker_idle(void)
 {
+    gint64 end;
+
+    end = g_get_monotonic_time() + 10 * G_TIME_SPAN_SECOND;
     g_mutex_lock(&save_worker_mu);
-    while (save_worker_inflight > 0)
-        g_cond_wait(&save_worker_cond, &save_worker_mu);
+    while (save_worker_inflight > 0) {
+        if (!g_cond_wait_until(&save_worker_cond, &save_worker_mu, end)) {
+            g_mutex_unlock(&save_worker_mu);
+            g_error("timed out waiting for the session save worker to finish");
+            return;
+        }
+    }
     g_mutex_unlock(&save_worker_mu);
 }
 
@@ -2127,6 +2175,12 @@ write_sessions_yaml(const gchar *dir,
 
     root = yaml_mapping_new();
     sessions_map = yaml_mapping_new();
+    /*
+     * Informational only.  Load does not read persist_generation.
+     * The file gate remembers the generation it committed, in this
+     * process, and a database seeds its counter from the stored rows.
+     * The key lets a dump show which generation wrote the file.
+     */
     yaml_mapping_set_int_member(root, "persist_generation", generation);
 
     for (ri = 0; ri < rows->len; ri++) {
@@ -2359,8 +2413,10 @@ lc_session_manager_save_sessions(
  * The database and the sessions.yaml file both take that path.  A
  * deactivation that runs after the snapshot has a newer generation,
  * and the worker's write does not put that session back.  With
- * neither a database nor a persist directory, the call finishes on
- * this thread and reports the configuration error.
+ * neither a database nor a persist directory, the call reports the
+ * configuration error through the callback.  GTask dispatches that
+ * callback on the thread's main context, so it does not run before
+ * this function returns.
  */
 void
 lc_session_manager_save_sessions_async(
