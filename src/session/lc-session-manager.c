@@ -1111,6 +1111,12 @@ lc_session_manager_set_hooks(
 
 /*
  * lc_session_manager_set_max_sessions:
+ * @self: an #LcSessionManager
+ * @max_sessions: the new maximum session count; must be greater than zero
+ *
+ * The limit must be positive.  Zero or a negative value is not
+ * unlimited: the make-room loop would park every idle session and
+ * every message would wait forever.
  */
 void
 lc_session_manager_set_max_sessions(
@@ -1118,6 +1124,7 @@ lc_session_manager_set_max_sessions(
     gint              max_sessions
 ){
     g_return_if_fail(LC_IS_SESSION_MANAGER(self));
+    g_return_if_fail(max_sessions > 0);
     self->max_sessions = max_sessions;
 
     /* A raised limit is room for the waiters */

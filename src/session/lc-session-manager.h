@@ -398,11 +398,14 @@ lc_session_manager_format_sessions(LcSessionManager *self);
 /**
  * lc_session_manager_set_max_sessions:
  * @self: an #LcSessionManager
- * @max_sessions: the new maximum session count, or -1 for unlimited
+ * @max_sessions: the new maximum session count; must be greater than zero
  *
  * Updates the maximum number of concurrent sessions allowed.
- * Takes effect on the next session creation attempt; a raised limit
- * also answers callers waiting for a session.
+ * The limit must be positive.  Zero or a negative value is not
+ * unlimited: the make-room loop would park every idle session and
+ * every message would wait forever.  Takes effect on the next session
+ * creation attempt; a raised limit also answers callers waiting for a
+ * session.
  */
 void
 lc_session_manager_set_max_sessions(
