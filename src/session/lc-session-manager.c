@@ -285,6 +285,8 @@ lc_session_manager_class_init(LcSessionManagerClass *klass)
      * @session_key: the new session's key
      * @session: the new #LcSession
      *
+     * Also emitted when a parked session resumes.
+     *
      * Since: 0.25.0
      */
     sm_signals[SIGNAL_SESSION_CREATED] = g_signal_new(
@@ -299,6 +301,11 @@ lc_session_manager_class_init(LcSessionManagerClass *klass)
      *
      * Emitted after the session is gone, so the #LcSession itself is not
      * passed -- it may already have been finalized.
+     *
+     * Also emitted when a full table parks the session.  Its
+     * conversation is not over then: the key's next message resumes it,
+     * and #LcSessionManager::session-created is emitted again.  A
+     * listener must not treat this signal as the end of a conversation.
      *
      * Since: 0.25.0
      */
