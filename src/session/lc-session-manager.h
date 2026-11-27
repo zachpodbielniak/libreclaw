@@ -93,9 +93,12 @@ typedef void (*LcSessionReadyFunc)(LcSessionManager *manager,
  *   the manager is disposed before it could
  *
  * Waits for @session_key's session, for a caller that got %NULL from
- * lc_session_manager_get_or_create() because every session was in use.
- * Waiters are answered in the order they asked, from the main loop, as
- * sessions finish their turns -- never from inside this call.
+ * lc_session_manager_get_or_create() or
+ * lc_session_manager_get_for_message().  Waiters are answered from the
+ * main loop whenever a slot may have freed -- never from inside this
+ * call -- oldest first; a waiter whose session is already live needs
+ * no slot and is answered without waiting for older ones that do.
+ * Waiters for one key are always answered in the order they asked.
  *
  * Since: 0.30.13
  */
@@ -164,8 +167,8 @@ lc_session_manager_get(
  * @session_key: the unique session key to remove
  *
  * Removes and unrefs the session identified by @session_key, and
- * forgets its conversation if it was parked. The freed slot goes to
- * the oldest caller waiting in lc_session_manager_wait_for_session().
+ * forgets its conversation if it was parked. The freed slot is offered
+ * to the callers waiting in lc_session_manager_wait_for_session().
  * If no session exists for the key, this function does nothing.
  */
 void

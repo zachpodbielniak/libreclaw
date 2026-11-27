@@ -1894,6 +1894,124 @@ test_session_manager_limit_rerouted_waiters_for_one_key(void)
 }
 
 
+/* Counts destroy notifies, to see each waiter's data freed exactly once */
+static void
+limit_count_destroy(gpointer data)
+{
+    (*(guint *)data)++;
+}
+
+static void
+on_limit_count_ready(
+    LcSessionManager *manager,
+    LcSession        *session,
+    gpointer          user_data
+){
+    (void)manager;
+    (void)session;
+    (void)user_data;
+}
+
+/*
+ * A waiter's data is freed once: after its callback when it is
+ * answered, and by the manager going away when it never is.  lc-app's
+ * held message lives exactly that long.
+ */
+static void
+test_session_manager_limit_waiter_data_freed_once(void)
+{
+    LcSessionManager *mgr;
+    LcSession *held;
+    guint answered_freed = 0;
+    guint dropped_freed = 0;
+
+    mgr = create_test_manager(1);
+
+    held = g_object_ref(lc_session_manager_get_or_create(mgr, "room-a"));
+    lc_session_manager_wait_for_session(mgr, "room-b",
+                                        on_limit_count_ready,
+                                        &answered_freed,
+                                        limit_count_destroy);
+    while (g_main_context_iteration(NULL, FALSE))
+        ;
+    g_assert_cmpuint(answered_freed, ==, 0);
+
+    g_object_unref(held);
+    lc_session_manager_reap_expired(mgr);
+    while (g_main_context_iteration(NULL, FALSE))
+        ;
+    g_assert_cmpuint(answered_freed, ==, 1);
+    g_assert_cmpuint(lc_session_manager_get_waiting(mgr), ==, 0);
+
+    /* room-b is new and idle but held, so room-c waits -- and is dropped */
+    held = g_object_ref(lc_session_manager_get(mgr, "room-b"));
+    lc_session_manager_wait_for_session(mgr, "room-c",
+                                        on_limit_count_ready,
+                                        &dropped_freed,
+                                        limit_count_destroy);
+    while (g_main_context_iteration(NULL, FALSE))
+        ;
+    g_assert_cmpuint(dropped_freed, ==, 0);
+    g_test_expect_message("LibreClaw", G_LOG_LEVEL_WARNING,
+                          "*still waiting for a session*");
+    g_object_unref(mgr);
+    g_test_assert_expected_messages();
+    g_assert_cmpuint(dropped_freed, ==, 1);
+    g_assert_cmpuint(answered_freed, ==, 1);
+    g_object_unref(held);
+}
+
+/* A callback that waits again for its own key every time it is answered */
+static void
+on_limit_requeue_ready(
+    LcSessionManager *manager,
+    LcSession        *session,
+    gpointer          user_data
+){
+    guint *calls = (guint *)user_data;
+
+    (*calls)++;
+    if (*calls < 1000)
+        lc_session_manager_wait_for_session(manager,
+            lc_session_get_session_key(session),
+            on_limit_requeue_ready, user_data, NULL);
+}
+
+/*
+ * One pass answers only the waiters queued when it began.  A callback
+ * that queues again is answered by the next pass, from the main loop,
+ * so it cannot keep one pass -- and the main loop -- running.
+ */
+static void
+test_session_manager_limit_pass_is_bounded(void)
+{
+    LcSessionManager *mgr;
+    guint calls = 0;
+
+    mgr = create_test_manager(1);
+    g_assert_nonnull(lc_session_manager_get_or_create(mgr, "room-k"));
+
+    /* Two, so the first one's re-queue lands behind a link still due */
+    lc_session_manager_wait_for_session(mgr, "room-k",
+                                        on_limit_requeue_ready, &calls,
+                                        NULL);
+    lc_session_manager_wait_for_session(mgr, "room-k",
+                                        on_limit_requeue_ready, &calls,
+                                        NULL);
+    g_main_context_iteration(NULL, FALSE);
+    g_assert_cmpuint(calls, ==, 2);
+    g_assert_cmpuint(lc_session_manager_get_waiting(mgr), ==, 2);
+
+    g_main_context_iteration(NULL, FALSE);
+    g_assert_cmpuint(calls, ==, 4);
+
+    g_test_expect_message("LibreClaw", G_LOG_LEVEL_WARNING,
+                          "*still waiting for a session*");
+    g_object_unref(mgr);
+    g_test_assert_expected_messages();
+}
+
+
 int
 main(int argc, char *argv[])
 {
@@ -2003,6 +2121,10 @@ main(int argc, char *argv[])
                     test_session_manager_limit_late_release_answers_waiter);
     g_test_add_func("/session-manager/limit/rerouted-waiters-for-one-key",
                     test_session_manager_limit_rerouted_waiters_for_one_key);
+    g_test_add_func("/session-manager/limit/waiter-data-freed-once",
+                    test_session_manager_limit_waiter_data_freed_once);
+    g_test_add_func("/session-manager/limit/pass-is-bounded",
+                    test_session_manager_limit_pass_is_bounded);
 
     return g_test_run();
 }

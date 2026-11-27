@@ -796,9 +796,10 @@ session_retry_waiters_late(gpointer user_data)
  *   manager is disposed with @func never called
  *
  * Waits for @session_key's session, for a caller that got %NULL from
- * lc_session_manager_get_or_create() because every session was in use.
- * Waiters are answered in the order they asked, from the main loop,
- * each time a session finishes a turn -- never from inside this call.
+ * lc_session_manager_get_or_create() or
+ * lc_session_manager_get_for_message().  Answered from the main loop,
+ * oldest first, whenever a slot may have freed -- never from inside
+ * this call; see session_answer_waiters() for the order.
  *
  * Since: 0.30.13
  */
