@@ -680,6 +680,15 @@ session:
   #                             and sender shares it (orchestrators want this)
   # max_queue_depth: 0         # max messages queued per session (0 = unlimited)
   # queue_overflow: "reject"   # "reject" (drop new) or "drop_oldest"
+  #
+  # Messages waiting for a free session, not the per-session queue above.
+  # max_wait_queue_depth refuses the newest waiter; the oldest keeps its
+  # place.  0 refuses immediately and still sends the busy notice.
+  # max_queue_wait_seconds: 0 is no age limit.  max_parked: 0 keeps every
+  # parked conversation; a positive cap forgets the oldest parked row.
+  # max_wait_queue_depth: 32
+  # max_queue_wait_seconds: 300
+  # max_parked: 0
 
   # watchdog_timeout_seconds: optional duration limit for an entire AI
   #   turn, in seconds. Default 0 disables it so multi-hour work can
@@ -1600,8 +1609,12 @@ session:
 # from fast senders.
 #
 # session:
-#   max_queue_depth: 0             # 0 = unlimited (default)
+#   max_queue_depth: 0             # 0 = unlimited (default). Per-session
+#                                  # message queue, not the slot-wait queue.
 #   queue_overflow: "reject"       # "reject" (drop new) or "drop_oldest"
+#   max_wait_queue_depth: 32       # messages waiting for a free session
+#   max_queue_wait_seconds: 300    # then the waiter is refused
+#   max_parked: 0                  # parked conversations; 0 = unlimited
 
 # ──────────────────────────────────────────────────────────
 # Loop Detection

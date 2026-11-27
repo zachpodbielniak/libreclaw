@@ -1599,6 +1599,54 @@ guint lc_config_get_session_max_queue_depth(LcConfig *self);
  */
 const gchar * lc_config_get_session_queue_overflow(LcConfig *self);
 
+/**
+ * lc_config_get_session_max_wait_queue_depth:
+ * @self: an #LcConfig
+ *
+ * How many channel messages may wait for a free session.
+ * Read from "session.max_wait_queue_depth".  Defaults to 32.
+ * An explicit 0 refuses every new waiter.  A negative or unparseable
+ * value is rejected and the default is used.
+ *
+ * This is not "session.max_queue_depth".  That key is the per-session
+ * message queue (lc_config_get_session_max_queue_depth()), where 0
+ * means unlimited.
+ *
+ * Returns: the waiter-queue cap
+ *
+ * Since: 0.30.14
+ */
+guint lc_config_get_session_max_wait_queue_depth(LcConfig *self);
+
+/**
+ * lc_config_get_session_max_queue_wait_seconds:
+ * @self: an #LcConfig
+ *
+ * How long a message may wait for a free session, in seconds.
+ * Read from "session.max_queue_wait_seconds".  Defaults to 300.
+ * An explicit 0 is no age limit.  A negative or unparseable value is
+ * rejected and the default is used.
+ *
+ * Returns: the age limit in seconds
+ *
+ * Since: 0.30.14
+ */
+guint lc_config_get_session_max_queue_wait_seconds(LcConfig *self);
+
+/**
+ * lc_config_get_session_max_parked:
+ * @self: an #LcConfig
+ *
+ * How many parked conversations to keep.  Read from
+ * "session.max_parked".  Defaults to 0, which keeps all of them.
+ * A negative or unparseable value is rejected and the default is used.
+ *
+ * Returns: the parked-conversation cap; 0 means unlimited
+ *
+ * Since: 0.30.14
+ */
+guint lc_config_get_session_max_parked(LcConfig *self);
+
 /* ---- Loop detection ---- */
 
 /**

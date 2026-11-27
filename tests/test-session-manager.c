@@ -2064,6 +2064,311 @@ test_session_manager_limit_pass_is_bounded(void)
 }
 
 
+typedef struct {
+    GString *order;
+    GString *notices;
+    guint    answered;
+    guint    refused;
+} QueueCap;
+
+static void
+queue_cap_init(QueueCap *q)
+{
+    q->order    = g_string_new(NULL);
+    q->notices  = g_string_new(NULL);
+    q->answered = 0;
+    q->refused  = 0;
+}
+
+static void
+queue_cap_clear(QueueCap *q)
+{
+    g_string_free(q->order, TRUE);
+    g_string_free(q->notices, TRUE);
+}
+
+static void
+on_queue_cap_ready(
+    LcSessionManager *manager,
+    LcSession        *session,
+    gpointer          user_data
+){
+    QueueCap *q = (QueueCap *)user_data;
+
+    (void)manager;
+    if (q->order->len > 0)
+        g_string_append_c(q->order, ',');
+    g_string_append(q->order, lc_session_get_session_key(session));
+    q->answered++;
+}
+
+static void
+on_queue_cap_refused(
+    LcSessionManager *manager,
+    const gchar      *session_key,
+    const gchar      *notice,
+    gpointer          user_data
+){
+    QueueCap *q = (QueueCap *)user_data;
+
+    (void)manager;
+    if (q->notices->len > 0)
+        g_string_append_c(q->notices, '|');
+    g_string_append(q->notices, notice);
+    g_string_append_c(q->notices, '@');
+    g_string_append(q->notices, session_key);
+    q->refused++;
+}
+
+static void
+queue_cap_await(QueueCap *q, guint n)
+{
+    gint64 deadline = g_get_monotonic_time() + 2 * G_USEC_PER_SEC;
+
+    while (q->answered < n && g_get_monotonic_time() < deadline) {
+        if (!g_main_context_iteration(NULL, FALSE))
+            g_usleep(1000);
+    }
+}
+
+/*
+ * Every session is busy.  depth+1 messages from new rooms: the newest
+ * is refused with the notice, and the ones that fit are answered in
+ * the order they waited once a slot frees.  The oldest is not the one
+ * dropped.
+ */
+static void
+test_session_manager_limit_queue_depth_refuses_newest(void)
+{
+    g_autoptr(LcSessionManager) mgr = NULL;
+    QueueCap q;
+    LcSession *held;
+
+    queue_cap_init(&q);
+    mgr = create_test_manager(1);
+    lc_session_manager_set_max_wait_queue_depth(mgr, 2);
+
+    held = g_object_ref(lc_session_manager_get_or_create(mgr, "room-a"));
+    lc_session_manager_wait_for_session_notified(
+        mgr, "room-b", on_queue_cap_ready, on_queue_cap_refused, &q, NULL);
+    lc_session_manager_wait_for_session_notified(
+        mgr, "room-c", on_queue_cap_ready, on_queue_cap_refused, &q, NULL);
+    lc_session_manager_wait_for_session_notified(
+        mgr, "room-d", on_queue_cap_ready, on_queue_cap_refused, &q, NULL);
+
+    g_assert_cmpuint(q.refused, ==, 1);
+    g_assert_cmpuint(q.answered, ==, 0);
+    g_assert_cmpuint(lc_session_manager_get_waiting(mgr), ==, 2);
+    g_assert_cmpstr(q.notices->str, ==,
+                    "Busy -- every session is in use. Please try again "
+                    "in a moment.@room-d");
+
+    g_object_unref(held);
+    lc_session_manager_reap_expired(mgr);
+    queue_cap_await(&q, 2);
+
+    g_assert_cmpstr(q.order->str, ==, "room-b,room-c");
+    g_assert_cmpuint(q.refused, ==, 1);
+    g_assert_cmpuint(lc_session_manager_get_waiting(mgr), ==, 0);
+    g_assert_null(lc_session_manager_get(mgr, "room-d"));
+    queue_cap_clear(&q);
+}
+
+/*
+ * A waiter older than the age limit is refused on the next pass, by
+ * the retry pass and by the pass the reap timer schedules.  A younger
+ * waiter queued behind it keeps its place.
+ */
+static void
+queue_cap_pump(void)
+{
+    while (g_main_context_iteration(NULL, FALSE))
+        ;
+}
+
+static void
+test_session_manager_limit_queue_age_refuses_on_next_pass(void)
+{
+    g_autoptr(LcSessionManager) mgr = NULL;
+    QueueCap q;
+    LcSession *held;
+    g_autofree gchar *want = NULL;
+
+    queue_cap_init(&q);
+    mgr = create_test_manager(1);
+    lc_session_manager_set_max_queue_wait_seconds(mgr, 1);
+
+    held = g_object_ref(lc_session_manager_get_or_create(mgr, "room-a"));
+
+    /* The reap pass: an old waiter, nobody younger sitting with it. */
+    lc_session_manager_wait_for_session_notified(
+        mgr, "room-reap", on_queue_cap_ready, on_queue_cap_refused, &q, NULL);
+    g_usleep(1100 * 1000);
+    g_assert_cmpuint(q.refused, ==, 0);
+    lc_session_manager_reap_expired(mgr);
+    queue_cap_pump();
+    want = g_strdup_printf("%s@room-reap", lc_session_manager_busy_notice());
+    g_assert_cmpuint(q.refused, ==, 1);
+    g_assert_cmpuint(q.answered, ==, 0);
+    g_assert_cmpstr(q.notices->str, ==, want);
+    g_assert_cmpuint(lc_session_manager_get_waiting(mgr), ==, 0);
+
+    /* The retry pass: the old one goes, the one just queued stays. */
+    g_string_truncate(q.notices, 0);
+    q.refused = 0;
+    g_free(want);
+    want = NULL;
+    lc_session_manager_wait_for_session_notified(
+        mgr, "room-old", on_queue_cap_ready, on_queue_cap_refused, &q, NULL);
+    g_usleep(1100 * 1000);
+    lc_session_manager_wait_for_session_notified(
+        mgr, "room-young", on_queue_cap_ready, on_queue_cap_refused,
+        &q, NULL);
+    g_assert_cmpuint(q.refused, ==, 0);
+    lc_session_manager_retry_waiters(mgr);
+    queue_cap_pump();
+    want = g_strdup_printf("%s@room-old", lc_session_manager_busy_notice());
+    g_assert_cmpuint(q.answered, ==, 0);
+    g_assert_cmpuint(q.refused, ==, 1);
+    g_assert_cmpstr(q.notices->str, ==, want);
+    g_assert_cmpuint(lc_session_manager_get_waiting(mgr), ==, 1);
+
+    g_object_unref(held);
+    lc_session_manager_reap_expired(mgr);
+    queue_cap_await(&q, 1);
+    g_assert_cmpstr(q.order->str, ==, "room-young");
+    queue_cap_clear(&q);
+}
+
+/*
+ * Depth 0 is the old drop: the message is not queued, and the room is
+ * told.  A slot that frees later does not answer it.
+ */
+static void
+test_session_manager_limit_queue_depth_zero_refuses_immediately(void)
+{
+    g_autoptr(LcSessionManager) mgr = NULL;
+    QueueCap q;
+    LcSession *held;
+
+    queue_cap_init(&q);
+    mgr = create_test_manager(1);
+    lc_session_manager_set_max_wait_queue_depth(mgr, 0);
+
+    held = g_object_ref(lc_session_manager_get_or_create(mgr, "room-a"));
+    lc_session_manager_wait_for_session_notified(
+        mgr, "room-b", on_queue_cap_ready, on_queue_cap_refused, &q, NULL);
+
+    g_assert_cmpuint(q.refused, ==, 1);
+    g_assert_cmpuint(q.answered, ==, 0);
+    g_assert_cmpuint(lc_session_manager_get_waiting(mgr), ==, 0);
+    g_assert_cmpstr(q.notices->str, ==,
+                    "Busy -- every session is in use. Please try again "
+                    "in a moment.@room-b");
+
+    g_object_unref(held);
+    lc_session_manager_reap_expired(mgr);
+    queue_cap_pump();
+    g_assert_cmpuint(q.answered, ==, 0);
+    g_assert_cmpuint(q.refused, ==, 1);
+    queue_cap_clear(&q);
+}
+
+typedef struct {
+    guint  freed;
+    guint  refused;
+} RefuseOnce;
+
+static void
+refuse_once_destroy(gpointer data)
+{
+    ((RefuseOnce *)data)->freed++;
+}
+
+static void
+refuse_once_ready(
+    LcSessionManager *manager,
+    LcSession        *session,
+    gpointer          user_data
+){
+    (void)manager;
+    (void)session;
+    (void)user_data;
+}
+
+static void
+refuse_once_refused(
+    LcSessionManager *manager,
+    const gchar      *session_key,
+    const gchar      *notice,
+    gpointer          user_data
+){
+    RefuseOnce *once = (RefuseOnce *)user_data;
+
+    (void)manager;
+    (void)session_key;
+    g_assert_cmpstr(notice, ==, lc_session_manager_busy_notice());
+    /* Still alive: destroy has not run yet. */
+    g_assert_cmpuint(once->freed, ==, 0);
+    once->refused++;
+}
+
+/*
+ * A refused waiter's data is freed exactly once, through the same
+ * destroy notify an answered or shut-down waiter uses.  Removing that
+ * destroy call leaves freed at 0 and this test fails.
+ */
+static void
+test_session_manager_limit_refused_waiter_freed_once(void)
+{
+    g_autoptr(LcSessionManager) mgr = NULL;
+    LcSession *held;
+    RefuseOnce once = { 0, 0 };
+
+    mgr = create_test_manager(1);
+    lc_session_manager_set_max_wait_queue_depth(mgr, 0);
+
+    held = g_object_ref(lc_session_manager_get_or_create(mgr, "room-a"));
+    lc_session_manager_wait_for_session_notified(
+        mgr, "room-b",
+        refuse_once_ready, refuse_once_refused,
+        &once, refuse_once_destroy);
+
+    g_assert_cmpuint(once.refused, ==, 1);
+    g_assert_cmpuint(once.freed, ==, 1);
+    g_assert_cmpuint(lc_session_manager_get_waiting(mgr), ==, 0);
+    g_object_unref(held);
+}
+
+/*
+ * session.max_parked forgets the oldest parked conversation.  0, the
+ * default, keeps them.
+ */
+static void
+test_session_manager_limit_max_parked_forgets_oldest(void)
+{
+    g_autoptr(LcSessionManager) mgr = NULL;
+    LcSession *s;
+
+    mgr = create_test_manager(1);
+    lc_session_manager_set_max_parked(mgr, 1);
+
+    s = lc_session_manager_get_or_create(mgr, "room-a");
+    lc_session_set_ai_session_id(s, "uuid-a");
+    s = lc_session_manager_get_or_create(mgr, "room-b");
+    lc_session_set_ai_session_id(s, "uuid-b");
+    s = lc_session_manager_get_or_create(mgr, "room-c");
+    lc_session_set_ai_session_id(s, "uuid-c");
+
+    /* room-a was the oldest park and is gone.  room-b is the one kept. */
+    s = lc_session_manager_get_or_create(mgr, "room-b");
+    g_assert_cmpstr(lc_session_get_ai_session_id(s), ==, "uuid-b");
+
+    s = lc_session_manager_get_or_create(mgr, "room-a");
+    g_assert_null(lc_session_get_ai_session_id(s));
+}
+
+
 int
 main(int argc, char *argv[])
 {
@@ -2179,6 +2484,16 @@ main(int argc, char *argv[])
                     test_session_manager_limit_waiter_data_freed_once);
     g_test_add_func("/session-manager/limit/pass-is-bounded",
                     test_session_manager_limit_pass_is_bounded);
+    g_test_add_func("/session-manager/limit/queue-depth-refuses-newest",
+                    test_session_manager_limit_queue_depth_refuses_newest);
+    g_test_add_func("/session-manager/limit/queue-age-refuses-on-next-pass",
+                    test_session_manager_limit_queue_age_refuses_on_next_pass);
+    g_test_add_func("/session-manager/limit/queue-depth-zero-refuses-immediately",
+                    test_session_manager_limit_queue_depth_zero_refuses_immediately);
+    g_test_add_func("/session-manager/limit/refused-waiter-freed-once",
+                    test_session_manager_limit_refused_waiter_freed_once);
+    g_test_add_func("/session-manager/limit/max-parked-forgets-oldest",
+                    test_session_manager_limit_max_parked_forgets_oldest);
 
     return g_test_run();
 }

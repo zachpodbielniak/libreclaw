@@ -83,6 +83,36 @@ typedef void (*LcSessionReadyFunc)(LcSessionManager *manager,
                                    gpointer          user_data);
 
 /**
+ * LcSessionRefusedFunc:
+ * @manager: the #LcSessionManager
+ * @session_key: the session that was wanted
+ * @notice: (transfer none): the text to send back to the waiting room
+ * @user_data: the data passed to lc_session_manager_wait_for_session_notified()
+ *
+ * Called when a waiter is refused, before its #GDestroyNotify.  @user_data
+ * is still valid here; this function does not free it.
+ *
+ * Since: 0.30.14
+ */
+typedef void (*LcSessionRefusedFunc)(LcSessionManager *manager,
+                                     const gchar      *session_key,
+                                     const gchar      *notice,
+                                     gpointer          user_data);
+
+/**
+ * lc_session_manager_busy_notice:
+ *
+ * The text a refused waiter is told.  One sentence, the same for a queue
+ * that is full and a waiter that has waited too long.
+ *
+ * Returns: (transfer none): the notice
+ *
+ * Since: 0.30.14
+ */
+const gchar *
+lc_session_manager_busy_notice(void);
+
+/**
  * lc_session_manager_wait_for_session:
  * @self: an #LcSessionManager
  * @session_key: the session wanted
@@ -100,6 +130,13 @@ typedef void (*LcSessionReadyFunc)(LcSessionManager *manager,
  * no slot and is answered without waiting for older ones that do.
  * Waiters for one key are always answered in the order they asked.
  *
+ * Since 0.30.14 the queue is bounded (see
+ * lc_session_manager_set_max_wait_queue_depth()).  A waiter that does
+ * not fit, and one older than the age limit, is not answered: @func is
+ * not called, @destroy runs, and no notice is delivered.  Use
+ * lc_session_manager_wait_for_session_notified() when the room must be
+ * told.
+ *
  * Since: 0.30.13
  */
 void
@@ -109,6 +146,39 @@ lc_session_manager_wait_for_session(
     LcSessionReadyFunc  func,
     gpointer            user_data,
     GDestroyNotify      destroy
+);
+
+/**
+ * lc_session_manager_wait_for_session_notified:
+ * @self: an #LcSessionManager
+ * @session_key: the session wanted
+ * @func: (scope notified) (closure user_data) (destroy destroy): called
+ *   with the session once there is room for it
+ * @refused: (scope notified) (nullable) (closure user_data): called when
+ *   this waiter is refused, before @destroy
+ * @user_data: data for @func and @refused
+ * @destroy: (nullable): frees @user_data after @func or @refused, or when
+ *   the manager is disposed with neither called
+ *
+ * The same queue as lc_session_manager_wait_for_session(), and the one
+ * that can tell the caller it was refused.  The newest waiter is the one
+ * refused when the queue is already at its depth: the oldest has waited
+ * longest and keeps its place.  A depth of 0 refuses this call
+ * immediately.  A waiter older than the age limit is refused on the next
+ * reap or retry pass.  @refused is passed
+ * lc_session_manager_busy_notice().  @destroy is the same free either
+ * way, and it runs once.
+ *
+ * Since: 0.30.14
+ */
+void
+lc_session_manager_wait_for_session_notified(
+    LcSessionManager     *self,
+    const gchar          *session_key,
+    LcSessionReadyFunc    func,
+    LcSessionRefusedFunc  refused,
+    gpointer              user_data,
+    GDestroyNotify        destroy
 );
 
 /**
@@ -412,6 +482,87 @@ lc_session_manager_set_max_sessions(
     LcSessionManager *self,
     gint              max_sessions
 );
+
+/**
+ * lc_session_manager_set_max_wait_queue_depth:
+ * @self: an #LcSessionManager
+ * @depth: how many callers may wait for a session; 0 refuses every new one
+ *
+ * The cap checked when a caller waits.  The newest waiter past @depth is
+ * refused.  The ones already waiting keep their place.  Default 32.
+ *
+ * Since: 0.30.14
+ */
+void
+lc_session_manager_set_max_wait_queue_depth(
+    LcSessionManager *self,
+    guint             depth
+);
+
+/**
+ * lc_session_manager_get_max_wait_queue_depth:
+ * @self: an #LcSessionManager
+ *
+ * Returns: the waiter-queue cap; 0 refuses every new waiter
+ *
+ * Since: 0.30.14
+ */
+guint
+lc_session_manager_get_max_wait_queue_depth(LcSessionManager *self);
+
+/**
+ * lc_session_manager_set_max_queue_wait_seconds:
+ * @self: an #LcSessionManager
+ * @seconds: how long a waiter may sit; 0 is no age limit
+ *
+ * A waiter older than @seconds is refused on the next reap pass and on
+ * every retry pass.  Default 300.
+ *
+ * Since: 0.30.14
+ */
+void
+lc_session_manager_set_max_queue_wait_seconds(
+    LcSessionManager *self,
+    guint             seconds
+);
+
+/**
+ * lc_session_manager_get_max_queue_wait_seconds:
+ * @self: an #LcSessionManager
+ *
+ * Returns: the age limit in seconds; 0 is no age limit
+ *
+ * Since: 0.30.14
+ */
+guint
+lc_session_manager_get_max_queue_wait_seconds(LcSessionManager *self);
+
+/**
+ * lc_session_manager_set_max_parked:
+ * @self: an #LcSessionManager
+ * @max_parked: how many parked conversations to keep; 0 keeps all of them
+ *
+ * When a park would pass @max_parked, the oldest parked row is forgotten.
+ * Default 0.
+ *
+ * Since: 0.30.14
+ */
+void
+lc_session_manager_set_max_parked(
+    LcSessionManager *self,
+    guint             max_parked
+);
+
+/**
+ * lc_session_manager_get_max_parked:
+ * @self: an #LcSessionManager
+ *
+ * Returns: the parked-conversation cap; 0 means unlimited
+ *
+ * Since: 0.30.14
+ */
+guint
+lc_session_manager_get_max_parked(LcSessionManager *self);
 
 /**
  * lc_session_manager_set_timeout_minutes:

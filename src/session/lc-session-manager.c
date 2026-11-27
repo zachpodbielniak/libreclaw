@@ -101,6 +101,16 @@ struct _LcSessionManager
     guint           retry_late_source_id;
     const gchar    *answering_key;    /* the waiter being answered, or
                                        * NULL; borrowed from it */
+
+    /*
+     * Bounds on that queue (Since 0.30.14).  max_wait_queue_depth 0
+     * refuses every new waiter.  max_queue_wait_seconds 0 is no age
+     * limit.  max_parked 0 keeps every parked conversation.
+     */
+    guint           max_wait_queue_depth;
+    guint           max_queue_wait_seconds;
+    guint           max_parked;
+    guint64         park_clock;       /* order parked rows were added */
 };
 
 /*
@@ -112,15 +122,17 @@ struct _LcSessionManager
 typedef struct {
     LcDbSession *row;
     gint64       last_activity;   /* wall-clock seconds */
+    guint64      park_seq;        /* order added; oldest is the lowest */
 } LcParked;
 
 static LcParked *
-lc_parked_new(LcDbSession *row, gint64 last_activity)
+lc_parked_new(LcDbSession *row, gint64 last_activity, guint64 park_seq)
 {
     LcParked *p = g_slice_new(LcParked);
 
     p->row           = row;
     p->last_activity = last_activity;
+    p->park_seq      = park_seq;
     return p;
 }
 
@@ -149,11 +161,17 @@ parked_row(GHashTable *table, const gchar *key)
  * A caller that found every session in use, waiting for one.
  */
 typedef struct {
-    gchar              *session_key;
-    LcSessionReadyFunc  func;
-    gpointer            user_data;
-    GDestroyNotify      destroy;
+    gchar                *session_key;
+    LcSessionReadyFunc    func;
+    LcSessionRefusedFunc  refused;     /* nullable */
+    gpointer              user_data;
+    GDestroyNotify        destroy;
+    gint64                enqueued_at;  /* monotonic microseconds */
 } LcSessionWaiter;
+
+/* The one notice a refused waiter is told.  Tests compare this. */
+static const gchar LC_BUSY_NOTICE[] =
+    "Busy -- every session is in use. Please try again in a moment.";
 
 static void
 lc_session_waiter_free(LcSessionWaiter *w)
@@ -323,6 +341,11 @@ lc_session_manager_init(LcSessionManager *self)
     self->timeout_minutes = 0;
     self->reap_timer_id  = 0;
     self->watchdog_timeout_s = -1;
+
+    /* Ticket 36.  Overridden from config once lc-app has one. */
+    self->max_wait_queue_depth   = 32;
+    self->max_queue_wait_seconds = 300;
+    self->max_parked             = 0;
 }
 
 /* ========================================================================= */
@@ -440,6 +463,54 @@ session_is_evictable(LcSession *session)
 }
 
 /*
+ * Forget the oldest parked rows until the set fits session.max_parked.
+ * 0 keeps every row.  Oldest is the one parked first, not the one whose
+ * conversation was quietest: two parks in the same second still have
+ * an order, and a restore parks in file order.
+ */
+/*
+ * @keep stays.  Evicting to resume a parked key must not forget that
+ * key on the way in: it is still in the table until session_create()
+ * copies it out, and it is the oldest row.
+ */
+static void
+session_cap_parked(LcSessionManager *self, const gchar *keep)
+{
+    if (self->max_parked == 0 || self->parked == NULL)
+        return;
+
+    while (g_hash_table_size(self->parked) > self->max_parked) {
+        GHashTableIter  iter;
+        gpointer        key;
+        gpointer        value;
+        const gchar    *oldest = NULL;
+        guint64         oldest_seq = G_MAXUINT64;
+
+        g_hash_table_iter_init(&iter, self->parked);
+        while (g_hash_table_iter_next(&iter, &key, &value)) {
+            LcParked *p = (LcParked *)value;
+
+            if (keep != NULL &&
+                g_strcmp0((const gchar *)key, keep) == 0)
+                continue;
+
+            if (oldest == NULL || p->park_seq < oldest_seq) {
+                oldest     = (const gchar *)key;
+                oldest_seq = p->park_seq;
+            }
+        }
+
+        if (oldest == NULL)
+            break;
+
+        g_message("Parked-session cap (%u) reached: forgetting oldest "
+                  "parked session '%s'",
+                  self->max_parked, oldest);
+        g_hash_table_remove(self->parked, oldest);
+    }
+}
+
+/*
  * Park the conversation @session holds, so @session_key resumes it.
  * A session that never reached its backend has nothing to resume.
  */
@@ -463,7 +534,8 @@ session_park(
                               lc_session_get_room(session),
                               lc_session_get_prompt_preview(session),
                               lc_session_get_created_at(session)),
-            lc_session_get_last_activity(session)));
+            lc_session_get_last_activity(session),
+            ++self->park_clock));
 }
 
 /* Give @session what @row holds -- a parked or a persisted conversation */
@@ -519,6 +591,8 @@ session_evict_one(LcSessionManager *self, const gchar *wanted)
     session_park(self, victim_key,
                  LC_SESSION(g_hash_table_lookup(self->sessions,
                                                 victim_key)));
+    /* @wanted may be the oldest parked row, about to be resumed. */
+    session_cap_parked(self, wanted);
     g_hash_table_remove(self->sessions, victim_key);
     g_hash_table_remove(self->used, victim_key);
 
@@ -696,8 +770,43 @@ session_any_held_idle(LcSessionManager *self)
 }
 
 /*
+ * Tell @w it will not be answered, then free it the same way an
+ * answered waiter is freed: the refused callback, then the destroy
+ * notify, once.  @w must already be off the queue.
+ */
+static void
+session_refuse_waiter(
+    LcSessionManager *self,
+    LcSessionWaiter  *w,
+    const gchar      *reason
+){
+    g_message("Refusing waiter for session '%s': %s",
+              w->session_key, reason);
+
+    if (w->refused != NULL)
+        w->refused(self, w->session_key, LC_BUSY_NOTICE, w->user_data);
+
+    lc_session_waiter_free(w);
+}
+
+/* TRUE when @w has sat longer than the age limit.  0 is no limit. */
+static gboolean
+waiter_past_age(LcSessionManager *self, const LcSessionWaiter *w)
+{
+    gint64 limit_us;
+
+    if (self->max_queue_wait_seconds == 0)
+        return FALSE;
+
+    limit_us = (gint64)self->max_queue_wait_seconds * G_USEC_PER_SEC;
+    return g_get_monotonic_time() - w->enqueued_at > limit_us;
+}
+
+/*
  * Answer the waiters, oldest first, for as long as there is room.
  * @late is the one follow-up pass session_retry_waiters_late() makes.
+ * The same pass refuses a waiter that has sat too long, so the reap
+ * timer and every retry both apply the age limit.
  */
 static void
 session_answer_waiters(LcSessionManager *self, gboolean late)
@@ -726,6 +835,24 @@ session_answer_waiters(LcSessionManager *self, gboolean late)
         LcSessionWaiter *w = (LcSessionWaiter *)link->data;
         LcSession       *session;
         GList           *next;
+        gchar            reason[96];
+
+        done = (link == last);
+
+        /*
+         * Too old to keep.  Before a session is created for it, so it
+         * does not take a slot a younger waiter still fits.
+         */
+        if (waiter_past_age(self, w)) {
+            next = link->next;
+            g_queue_delete_link(self->waiters, link);
+            g_snprintf(reason, sizeof(reason),
+                       "waited past %u s",
+                       self->max_queue_wait_seconds);
+            session_refuse_waiter(self, w, reason);
+            link = next;
+            continue;
+        }
 
         session = lc_session_manager_get(self, w->session_key);
         if (session != NULL)
@@ -733,8 +860,6 @@ session_answer_waiters(LcSessionManager *self, gboolean late)
         else if (!full)
             session = lc_session_manager_get_or_create(self,
                                                        w->session_key);
-
-        done = (link == last);
 
         if (session == NULL) {
             full = TRUE;  /* the next slot to free retries */
@@ -797,32 +922,30 @@ session_retry_waiters_late(gpointer user_data)
 }
 
 /*
- * lc_session_manager_wait_for_session:
- * @self: an #LcSessionManager
- * @session_key: the session wanted
- * @func: (scope notified) (closure user_data) (destroy destroy): called
- *   with the session once there is room for it
- * @user_data: data for @func
- * @destroy: (nullable): frees @user_data after @func, or when the
- *   manager is disposed with @func never called
+ * lc_session_manager_busy_notice:
  *
- * Waits for @session_key's session, for a caller that got %NULL from
- * lc_session_manager_get_or_create() or
- * lc_session_manager_get_for_message().  Answered from the main loop,
- * oldest first, whenever a slot may have freed -- never from inside
- * this call; see session_answer_waiters() for the order.
+ * See the header.  One string so the room and the tests cannot drift.
  *
- * Since: 0.30.13
+ * Since: 0.30.14
  */
+const gchar *
+lc_session_manager_busy_notice(void)
+{
+    return LC_BUSY_NOTICE;
+}
+
 void
-lc_session_manager_wait_for_session(
-    LcSessionManager   *self,
-    const gchar        *session_key,
-    LcSessionReadyFunc  func,
-    gpointer            user_data,
-    GDestroyNotify      destroy
+lc_session_manager_wait_for_session_notified(
+    LcSessionManager     *self,
+    const gchar          *session_key,
+    LcSessionReadyFunc    func,
+    LcSessionRefusedFunc  refused,
+    gpointer              user_data,
+    GDestroyNotify        destroy
 ){
     LcSessionWaiter *w;
+    guint            depth;
+    gchar            reason[96];
 
     g_return_if_fail(LC_IS_SESSION_MANAGER(self));
     g_return_if_fail(session_key != NULL);
@@ -831,11 +954,39 @@ lc_session_manager_wait_for_session(
     w = g_slice_new0(LcSessionWaiter);
     w->session_key = g_strdup(session_key);
     w->func        = func;
+    w->refused     = refused;
     w->user_data   = user_data;
     w->destroy     = destroy;
-    g_queue_push_tail(self->waiters, w);
+    w->enqueued_at = g_get_monotonic_time();
 
+    /*
+     * The newest arrival is the one that does not fit.  The oldest has
+     * waited longest and keeps its place -- the opposite of dropping the
+     * head of the queue.  Depth 0 is no waiting at all.
+     */
+    depth = g_queue_get_length(self->waiters);
+    if (depth >= self->max_wait_queue_depth) {
+        g_snprintf(reason, sizeof(reason),
+                   "queue depth %u at limit %u",
+                   depth, self->max_wait_queue_depth);
+        session_refuse_waiter(self, w, reason);
+        return;
+    }
+
+    g_queue_push_tail(self->waiters, w);
     session_schedule_retry(self);
+}
+
+void
+lc_session_manager_wait_for_session(
+    LcSessionManager   *self,
+    const gchar        *session_key,
+    LcSessionReadyFunc  func,
+    gpointer            user_data,
+    GDestroyNotify      destroy
+){
+    lc_session_manager_wait_for_session_notified(
+        self, session_key, func, NULL, user_data, destroy);
 }
 
 /*
@@ -1131,6 +1282,58 @@ lc_session_manager_set_max_sessions(
     session_schedule_retry(self);
 }
 
+void
+lc_session_manager_set_max_wait_queue_depth(
+    LcSessionManager *self,
+    guint             depth
+){
+    g_return_if_fail(LC_IS_SESSION_MANAGER(self));
+    self->max_wait_queue_depth = depth;
+}
+
+guint
+lc_session_manager_get_max_wait_queue_depth(LcSessionManager *self)
+{
+    g_return_val_if_fail(LC_IS_SESSION_MANAGER(self), 0);
+    return self->max_wait_queue_depth;
+}
+
+void
+lc_session_manager_set_max_queue_wait_seconds(
+    LcSessionManager *self,
+    guint             seconds
+){
+    g_return_if_fail(LC_IS_SESSION_MANAGER(self));
+    self->max_queue_wait_seconds = seconds;
+
+    /* A tightened age limit applies on the next pass, not later. */
+    session_schedule_retry(self);
+}
+
+guint
+lc_session_manager_get_max_queue_wait_seconds(LcSessionManager *self)
+{
+    g_return_val_if_fail(LC_IS_SESSION_MANAGER(self), 0);
+    return self->max_queue_wait_seconds;
+}
+
+void
+lc_session_manager_set_max_parked(
+    LcSessionManager *self,
+    guint             max_parked
+){
+    g_return_if_fail(LC_IS_SESSION_MANAGER(self));
+    self->max_parked = max_parked;
+    session_cap_parked(self, NULL);
+}
+
+guint
+lc_session_manager_get_max_parked(LcSessionManager *self)
+{
+    g_return_val_if_fail(LC_IS_SESSION_MANAGER(self), 0);
+    return self->max_parked;
+}
+
 /*
  * lc_session_manager_set_timeout_minutes:
  */
@@ -1327,7 +1530,9 @@ session_restore_row(LcSessionManager *self, const LcDbSession *row)
             /* Restored now, as a live one's clock starts now */
             g_hash_table_replace(self->parked, g_strdup(row->session_key),
                 lc_parked_new(lc_db_session_copy(row),
-                              g_get_real_time() / G_USEC_PER_SEC));
+                              g_get_real_time() / G_USEC_PER_SEC,
+                              ++self->park_clock));
+            session_cap_parked(self, NULL);
             return;
         }
         session = session_create(self, row->session_key);

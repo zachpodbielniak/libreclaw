@@ -905,6 +905,11 @@ test_config_minimal(void)
     /* session defaults */
     g_assert_cmpint(lc_config_get_max_sessions(config), ==, 10);
     g_assert_cmpint(lc_config_get_session_timeout_minutes(config), ==, 30);
+    g_assert_cmpuint(lc_config_get_session_max_wait_queue_depth(config),
+                     ==, 32);
+    g_assert_cmpuint(lc_config_get_session_max_queue_wait_seconds(config),
+                     ==, 300);
+    g_assert_cmpuint(lc_config_get_session_max_parked(config), ==, 0);
     g_assert_cmpint(lc_config_get_routing_mode(config), ==,
                     LC_ROUTING_MODE_SENDER_ROOM);
 
@@ -3468,6 +3473,46 @@ test_config_ai_tmux_backoff_invalid(void)
         ==, -1);
 }
 
+/*
+ * 0 is a real setting on the waiter cap and the age limit.  A negative
+ * is not: it is rejected and the default stands.  session.max_queue_depth
+ * is the other queue and is left alone.
+ */
+static void
+test_config_session_wait_bounds(void)
+{
+    g_autoptr(LcConfig) present = NULL;
+    g_autoptr(LcConfig) negative = NULL;
+
+    present = load_yaml_string(
+        "agent:\n"
+        "  name: a\n"
+        "session:\n"
+        "  max_wait_queue_depth: 0\n"
+        "  max_queue_wait_seconds: 0\n"
+        "  max_parked: 4\n"
+        "  max_queue_depth: 7\n");
+    g_assert_cmpuint(lc_config_get_session_max_wait_queue_depth(present),
+                     ==, 0);
+    g_assert_cmpuint(lc_config_get_session_max_queue_wait_seconds(present),
+                     ==, 0);
+    g_assert_cmpuint(lc_config_get_session_max_parked(present), ==, 4);
+    g_assert_cmpuint(lc_config_get_session_max_queue_depth(present), ==, 7);
+
+    negative = load_yaml_string(
+        "agent:\n"
+        "  name: a\n"
+        "session:\n"
+        "  max_wait_queue_depth: -1\n"
+        "  max_queue_wait_seconds: -5\n"
+        "  max_parked: -2\n");
+    g_assert_cmpuint(lc_config_get_session_max_wait_queue_depth(negative),
+                     ==, 32);
+    g_assert_cmpuint(
+        lc_config_get_session_max_queue_wait_seconds(negative), ==, 300);
+    g_assert_cmpuint(lc_config_get_session_max_parked(negative), ==, 0);
+}
+
 /* ========================================================================= */
 /* main                                                                      */
 /* ========================================================================= */
@@ -3507,6 +3552,8 @@ main(int argc, char *argv[])
     /* edge cases */
     g_test_add_func("/config/minimal",
                     test_config_minimal);
+    g_test_add_func("/config/session-wait-bounds",
+                    test_config_session_wait_bounds);
     g_test_add_func("/config/timeout-never-expire",
                     test_config_timeout_never_expire);
     g_test_add_func("/config/timeout-zero-defaults",

@@ -112,6 +112,7 @@ typedef struct {
     LcApp            *self;                  /* borrowed */
     LcChannel        *channel;               /* owned ref */
     LcInboundMessage *filtered_msg;          /* owned */
+    gboolean          queue_refused;         /* busy notice already sent */
     gboolean          has_prompt_override;
     gchar            *prompt_override_model; /* owned */
     gchar            *tts_override;          /* owned */
@@ -2459,6 +2460,24 @@ apply_config_reload(LcApp *self)
     g_warning("  Reloaded: session limits (max=%d, timeout=%dmin)",
               max_sessions, timeout_minutes);
 
+    {
+        guint depth;
+        guint wait_s;
+        guint parked;
+
+        depth = lc_config_get_session_max_wait_queue_depth(self->config);
+        wait_s = lc_config_get_session_max_queue_wait_seconds(self->config);
+        parked = lc_config_get_session_max_parked(self->config);
+        lc_session_manager_set_max_wait_queue_depth(self->session_manager,
+                                                    depth);
+        lc_session_manager_set_max_queue_wait_seconds(self->session_manager,
+                                                      wait_s);
+        lc_session_manager_set_max_parked(self->session_manager, parked);
+        g_warning("  Reloaded: session queue (wait depth=%u, wait=%us, "
+                  "parked=%u)",
+                  depth, wait_s, parked);
+    }
+
     /* ---- Turn watchdog (new sessions only) ---- */
     {
         gint watchdog_s;
@@ -2795,6 +2814,23 @@ lc_app_run(LcApp *self)
 
     g_info("Session manager created: model='%s', max=%d, timeout=%dmin",
            model, max_sessions, timeout_minutes);
+
+    {
+        guint depth;
+        guint wait_s;
+        guint parked;
+
+        depth = lc_config_get_session_max_wait_queue_depth(self->config);
+        wait_s = lc_config_get_session_max_queue_wait_seconds(self->config);
+        parked = lc_config_get_session_max_parked(self->config);
+        lc_session_manager_set_max_wait_queue_depth(self->session_manager,
+                                                    depth);
+        lc_session_manager_set_max_queue_wait_seconds(self->session_manager,
+                                                      wait_s);
+        lc_session_manager_set_max_parked(self->session_manager, parked);
+        g_info("Session queue: wait depth %u, wait %u s, parked %u",
+               depth, wait_s, parked);
+    }
 
     /* Configure lifecycle hooks before loading persisted sessions,
      * so that restored sessions receive hooks via get_or_create. */
@@ -6086,10 +6122,77 @@ held_stt_ctx_free(SttCtx *ctx)
         return;
     }
 
-    g_warning("Dropping message from '%s': the session manager went "
-              "away while it waited for a session",
-              lc_inbound_message_get_sender_id(ctx->filtered_msg));
+    /*
+     * A refusal already sent the notice and set queue_refused.  This
+     * is still the one free of the held message.  Shutdown is the case
+     * that was neither answered nor refused.
+     */
+    if (!ctx->queue_refused)
+        g_warning("Dropping message from '%s': the session manager went "
+                  "away while it waited for a session",
+                  lc_inbound_message_get_sender_id(ctx->filtered_msg));
+
     stt_ctx_free(ctx);
+}
+
+/*
+ * The room a refused waiter came from, told that every session is busy.
+ * The context is not freed here: held_stt_ctx_free() is the destroy
+ * notify, and it runs after this returns.
+ */
+static void
+on_session_wait_refused(
+    LcSessionManager *manager,
+    const gchar      *session_key,
+    const gchar      *notice,
+    gpointer          user_data
+){
+    SttCtx             *ctx = (SttCtx *)user_data;
+    LcChannelInterface *iface;
+    LcOutboundMessage  *note;
+    const gchar        *channel_id;
+
+    (void)manager;
+
+    if (ctx == NULL || ctx->channel == NULL || ctx->filtered_msg == NULL) {
+        /* Still the one free.  Do not leave the shutdown warning. */
+        if (ctx != NULL)
+            ctx->queue_refused = TRUE;
+        g_message("Busy notice for session '%s' dropped: the waiting "
+                  "message has no channel",
+                  session_key);
+        return;
+    }
+
+    ctx->queue_refused = TRUE;
+
+    channel_id = lc_channel_get_id(ctx->channel);
+    iface = LC_CHANNEL_GET_IFACE(ctx->channel);
+
+    /*
+     * Webhook is input-only: its send vfunc discards the body.  A
+     * channel with no send vfunc cannot reply either.  Log and drop,
+     * which is what a reply to those channels already amounts to.
+     */
+    if (iface->send_message_async == NULL ||
+        LC_IS_WEBHOOK_CHANNEL(ctx->channel))
+    {
+        g_message("Busy notice for session '%s' dropped: channel '%s' "
+                  "cannot reply",
+                  session_key,
+                  channel_id != NULL ? channel_id : "(none)");
+        return;
+    }
+
+    note = lc_outbound_message_new(
+        lc_inbound_message_get_channel_id(ctx->filtered_msg),
+        lc_inbound_message_get_room_id(ctx->filtered_msg),
+        NULL,
+        notice,
+        NULL,
+        lc_inbound_message_get_thread_id(ctx->filtered_msg));
+    lc_channel_send_message_async(ctx->channel, note, NULL, NULL, NULL);
+    lc_outbound_message_free(note);
 }
 
 static void
@@ -6184,11 +6287,13 @@ process_msg_after_stt(SttCtx *ctx, gchar *transcript)
         ctx->tts_override          = g_steal_pointer(&tts_override);
         ctx->voice_override        = g_steal_pointer(&voice_override);
         ctx->effort_override       = g_steal_pointer(&effort_override);
-        lc_session_manager_wait_for_session(self->session_manager,
-                                            session_key,
-                                            on_session_free_for_message,
-                                            ctx,
-                                            (GDestroyNotify)held_stt_ctx_free);
+        lc_session_manager_wait_for_session_notified(
+            self->session_manager,
+            session_key,
+            on_session_free_for_message,
+            on_session_wait_refused,
+            ctx,
+            (GDestroyNotify)held_stt_ctx_free);
         return;
     }
 

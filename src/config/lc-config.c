@@ -5415,6 +5415,66 @@ lc_config_get_session_queue_overflow(LcConfig *self)
     return val;
 }
 
+/*
+ * A non-negative integer from the session section.  -1 means the key
+ * is absent, negative, or unparseable, and the caller keeps its
+ * default.  An explicit 0 is returned as 0: for these knobs it is a
+ * real setting, not "missing".
+ */
+static gint
+read_session_nonneg(LcConfig *self, const gchar *key)
+{
+    YamlMapping *session;
+
+    if (self->root == NULL)
+        return -1;
+
+    session = yaml_mapping_get_mapping_member(self->root, "session");
+    return read_nonneg_int_member(session, key);
+}
+
+guint
+lc_config_get_session_max_wait_queue_depth(LcConfig *self)
+{
+    gint val;
+
+    g_return_val_if_fail(LC_IS_CONFIG(self), 32);
+
+    val = read_session_nonneg(self, "max_wait_queue_depth");
+    if (val < 0)
+        return 32;
+
+    return (guint)val;
+}
+
+guint
+lc_config_get_session_max_queue_wait_seconds(LcConfig *self)
+{
+    gint val;
+
+    g_return_val_if_fail(LC_IS_CONFIG(self), 300);
+
+    val = read_session_nonneg(self, "max_queue_wait_seconds");
+    if (val < 0)
+        return 300;
+
+    return (guint)val;
+}
+
+guint
+lc_config_get_session_max_parked(LcConfig *self)
+{
+    gint val;
+
+    g_return_val_if_fail(LC_IS_CONFIG(self), 0);
+
+    val = read_session_nonneg(self, "max_parked");
+    if (val < 0)
+        return 0;
+
+    return (guint)val;
+}
+
 /* ---- Loop detection ---- */
 
 guint
