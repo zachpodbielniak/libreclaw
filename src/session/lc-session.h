@@ -139,7 +139,7 @@ gboolean      lc_session_is_expired(LcSession *self,
  *
  * Returns: %TRUE if a turn is running or queued
  *
- * Since: 0.30.9
+ * Since: 0.30.13
  */
 gboolean      lc_session_is_busy(LcSession *self);
 

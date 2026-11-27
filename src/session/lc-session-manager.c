@@ -85,7 +85,7 @@ struct _LcSessionManager
     guint           reap_timer_id;
 
     /*
-     * The session limit (Since 0.30.9).  A full table used to refuse the
+     * The session limit (Since 0.30.13).  A full table used to refuse the
      * next session, and lc-app dropped the message that wanted it.  Now
      * the least recently used session nobody is using makes room: it is
      * parked -- its conversation kept, here and in every save -- and its
@@ -93,12 +93,48 @@ struct _LcSessionManager
      * would.  Only when every session is in use does a caller wait, and
      * waiting is a queue (waiters), answered as turns finish.
      */
-    GHashTable     *parked;           /* gchar* -> LcDbSession* (owned) */
+    GHashTable     *parked;           /* gchar* -> LcParked* (owned) */
     GHashTable     *used;             /* gchar* -> guint64* use stamp */
     guint64         use_clock;
     GQueue         *waiters;          /* LcSessionWaiter* (owned) */
     guint           retry_source_id;
 };
+
+/*
+ * LcParked:
+ *
+ * A parked conversation, and when it was last active.  It expires
+ * under session.timeout_minutes exactly as it would have live.
+ */
+typedef struct {
+    LcDbSession *row;
+    gint64       last_activity;   /* wall-clock seconds */
+} LcParked;
+
+static LcParked *
+lc_parked_new(LcDbSession *row, gint64 last_activity)
+{
+    LcParked *p = g_slice_new(LcParked);
+
+    p->row           = row;
+    p->last_activity = last_activity;
+    return p;
+}
+
+static void
+lc_parked_free(LcParked *p)
+{
+    if (p == NULL)
+        return;
+
+    lc_db_session_free(p->row);
+    g_slice_free(LcParked, p);
+}
+
+/* @self's parked row for @key, or %NULL */
+#define PARKED_ROW(table, key) \
+    (g_hash_table_lookup((table), (key)) != NULL \
+        ? ((LcParked *)g_hash_table_lookup((table), (key)))->row : NULL)
 
 /*
  * LcSessionWaiter:
@@ -322,7 +358,7 @@ lc_session_manager_new(
         (GDestroyNotify)lc_archived_session_free);
 
     self->parked = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
-                                         (GDestroyNotify)lc_db_session_free);
+                                         (GDestroyNotify)lc_parked_free);
     self->used = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
                                        g_free);
     self->waiters = g_queue_new();
@@ -401,12 +437,14 @@ session_park(
         return;
 
     g_hash_table_replace(self->parked, g_strdup(session_key),
-        lc_db_session_new(session_key, sid,
-                          lc_session_get_sender(session),
-                          lc_session_get_channel(session),
-                          lc_session_get_room(session),
-                          lc_session_get_prompt_preview(session),
-                          lc_session_get_created_at(session)));
+        lc_parked_new(
+            lc_db_session_new(session_key, sid,
+                              lc_session_get_sender(session),
+                              lc_session_get_channel(session),
+                              lc_session_get_room(session),
+                              lc_session_get_prompt_preview(session),
+                              lc_session_get_created_at(session)),
+            lc_session_get_last_activity(session)));
 }
 
 /* Give @session what @row holds -- a parked or a persisted conversation */
@@ -535,7 +573,7 @@ session_create(LcSessionManager *self, const gchar *session_key)
                                         (guint)self->watchdog_timeout_s);
 
     /* The conversation this key was parked with, if it was */
-    row = (LcDbSession *)g_hash_table_lookup(self->parked, session_key);
+    row = PARKED_ROW(self->parked, session_key);
     if (row != NULL) {
         session_apply_row(session, row);
         g_info("Session '%s': resumed parked AI session '%s'",
@@ -600,8 +638,13 @@ lc_session_manager_get_or_create(
 
     /* Make room: a lowered limit may need more than one */
     while ((gint)g_hash_table_size(self->sessions) >= self->max_sessions) {
-        if (!session_evict_one(self, session_key))
+        if (!session_evict_one(self, session_key)) {
+            /* A lowered limit may have parked some before this one */
+            if (evicted)
+                lc_session_manager_save_sessions_async(self, NULL, NULL,
+                                                       NULL);
             return NULL;
+        }
         evicted = TRUE;
     }
 
@@ -659,7 +702,7 @@ session_retry_waiters(gpointer user_data)
  * Waiters are answered in the order they asked, from the main loop,
  * each time a session finishes a turn -- never from inside this call.
  *
- * Since: 0.30.9
+ * Since: 0.30.13
  */
 void
 lc_session_manager_wait_for_session(
@@ -691,7 +734,7 @@ lc_session_manager_wait_for_session(
  *
  * Returns: how many callers are waiting for a session
  *
- * Since: 0.30.9
+ * Since: 0.30.13
  */
 guint
 lc_session_manager_get_waiting(LcSessionManager *self)
@@ -745,6 +788,9 @@ lc_session_manager_remove(
     /* Removed is removed: a parked conversation is not resumed either */
     g_hash_table_remove(self->parked, session_key);
     g_hash_table_remove(self->used, session_key);
+
+    /* Its slot is free: a waiter may take it */
+    session_schedule_retry(self);
 }
 
 /*
@@ -783,10 +829,40 @@ lc_session_manager_reap_expired(LcSessionManager *self)
         }
     }
 
+    /*
+     * A parked conversation expires on the same clock.  Live, it would
+     * have been reaped by now; parked, it must not resume instead.
+     */
+    if (self->timeout_minutes != -1) {
+        gint64 now = g_get_real_time() / G_USEC_PER_SEC;
+
+        g_hash_table_iter_init(&iter, self->parked);
+        while (g_hash_table_iter_next(&iter, &key, &value)) {
+            LcParked *p = (LcParked *)value;
+
+            if (now - p->last_activity >
+                (gint64)self->timeout_minutes * 60)
+            {
+                g_info("Reaping expired parked session: '%s'",
+                       (const gchar *)key);
+                g_hash_table_iter_remove(&iter);
+                reaped++;
+            }
+        }
+    }
+
     /* Persist removal of reaped sessions (async) */
     if (reaped > 0) {
         lc_session_manager_save_sessions_async(self, NULL, NULL, NULL);
     }
+
+    /*
+     * And answer anyone waiting.  Every other way a slot frees retries
+     * on its own; this pass, every minute from the reap timer, is the
+     * backstop for the one that cannot: a caller that held a session
+     * and let go of it without a turn (a guardian BLOCK) emits nothing.
+     */
+    session_schedule_retry(self);
 }
 
 /*
@@ -875,6 +951,9 @@ lc_session_manager_set_max_sessions(
 ){
     g_return_if_fail(LC_IS_SESSION_MANAGER(self));
     self->max_sessions = max_sessions;
+
+    /* A raised limit is room for the waiters */
+    session_schedule_retry(self);
 }
 
 /*
@@ -1046,7 +1125,8 @@ session_rows(LcSessionManager *self)
 
     g_hash_table_iter_init(&iter, self->parked);
     while (g_hash_table_iter_next(&iter, &key, &value))
-        g_ptr_array_add(rows, lc_db_session_copy((LcDbSession *)value));
+        g_ptr_array_add(rows,
+                        lc_db_session_copy(((LcParked *)value)->row));
 
     return rows;
 }
@@ -1065,8 +1145,14 @@ session_restore_row(LcSessionManager *self, const LcDbSession *row)
     session = lc_session_manager_get(self, row->session_key);
     if (session == NULL) {
         if ((gint)g_hash_table_size(self->sessions) >= self->max_sessions) {
+            /* No conversation, nothing to resume: nothing to park */
+            if (row->ai_session_id == NULL || row->ai_session_id[0] == '\0')
+                return;
+
+            /* Restored now, as a live one's clock starts now */
             g_hash_table_replace(self->parked, g_strdup(row->session_key),
-                                 lc_db_session_copy(row));
+                lc_parked_new(lc_db_session_copy(row),
+                              g_get_real_time() / G_USEC_PER_SEC));
             return;
         }
         session = session_create(self, row->session_key);
@@ -1696,7 +1782,7 @@ lc_session_manager_archive_session(
          * A parked session is closed too.  Left parked, the room's next
          * message would resume the conversation it was told to close.
          */
-        row = (LcDbSession *)g_hash_table_lookup(self->parked, session_key);
+        row = PARKED_ROW(self->parked, session_key);
         if (row == NULL)
             return;
 
@@ -1837,7 +1923,7 @@ lc_session_manager_remove_archived(
 
         g_hash_table_iter_init(&iter, self->parked);
         while (g_hash_table_iter_next(&iter, &key, &value)) {
-            LcDbSession *row = (LcDbSession *)value;
+            LcDbSession *row = ((LcParked *)value)->row;
 
             if (g_strcmp0(row->ai_session_id, ai_session_id) == 0) {
                 g_info("Removed parked session '%s' (UUID '%s')",
@@ -1940,7 +2026,7 @@ lc_session_manager_format_sessions(LcSessionManager *self)
 
         g_hash_table_iter_init(&iter, self->parked);
         while (g_hash_table_iter_next(&iter, &key, &value)) {
-            LcDbSession *row = (LcDbSession *)value;
+            LcDbSession *row = ((LcParked *)value)->row;
 
             g_string_append_printf(buf,
                 "\n  %s\n"

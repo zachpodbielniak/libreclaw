@@ -76,7 +76,7 @@ lc_session_manager_get_or_create(
  *
  * Called when a session waited for has room.
  *
- * Since: 0.30.9
+ * Since: 0.30.13
  */
 typedef void (*LcSessionReadyFunc)(LcSessionManager *manager,
                                    LcSession        *session,
@@ -97,7 +97,7 @@ typedef void (*LcSessionReadyFunc)(LcSessionManager *manager,
  * Waiters are answered in the order they asked, from the main loop, as
  * sessions finish their turns -- never from inside this call.
  *
- * Since: 0.30.9
+ * Since: 0.30.13
  */
 void
 lc_session_manager_wait_for_session(
@@ -114,7 +114,7 @@ lc_session_manager_wait_for_session(
  *
  * Returns: how many callers are waiting for a session
  *
- * Since: 0.30.9
+ * Since: 0.30.13
  */
 guint
 lc_session_manager_get_waiting(LcSessionManager *self);
@@ -140,8 +140,9 @@ lc_session_manager_get(
  * @session_key: the unique session key to remove
  *
  * Removes and unrefs the session identified by @session_key, and
- * forgets its conversation if it was parked. If no session exists for
- * the key, this function does nothing.
+ * forgets its conversation if it was parked. The freed slot goes to
+ * the oldest caller waiting in lc_session_manager_wait_for_session().
+ * If no session exists for the key, this function does nothing.
  */
 void
 lc_session_manager_remove(
@@ -155,6 +156,9 @@ lc_session_manager_remove(
  *
  * Iterates over all managed sessions and removes any that have
  * exceeded the inactivity timeout configured at construction time.
+ * Parked conversations expire on the same timeout.  Then retries any
+ * caller waiting in lc_session_manager_wait_for_session(), so a slot
+ * freed without a turn finishing is still handed on.
  */
 void
 lc_session_manager_reap_expired(LcSessionManager *self);
@@ -351,7 +355,8 @@ lc_session_manager_format_sessions(LcSessionManager *self);
  * @max_sessions: the new maximum session count, or -1 for unlimited
  *
  * Updates the maximum number of concurrent sessions allowed.
- * Takes effect on the next session creation attempt.
+ * Takes effect on the next session creation attempt; a raised limit
+ * also answers callers waiting for a session.
  */
 void
 lc_session_manager_set_max_sessions(

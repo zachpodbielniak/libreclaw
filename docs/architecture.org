@@ -199,8 +199,12 @@ Nothing in =src/= constructs one. The routing and session paths pass session key
   nobody but the manager -- is *parked* (its conversation kept, saved with
   the rest, resumed by its key's next message).  When every session is in
   use, =lc_session_manager_wait_for_session()= queues the caller, answered
-  in order as sessions emit =turn-finished=.  On load, saved conversations
-  beyond the limit are restored parked rather than live.
+  in order whenever a slot may have freed: a session emits =turn-finished=,
+  a session is removed, the limit is raised, or the minute's reap pass
+  runs (the backstop for a hold released without a turn).  A parked
+  conversation expires under =timeout_minutes= on the clock it had live.
+  On load, saved conversations beyond the limit are restored parked rather
+  than live; an entry with no conversation is not restored at all.
 - Periodic reap timer (every 60 seconds) for expired sessions
 - Persistence to/from =sessions.yaml= via yaml-glib (enriched format with conversation metadata: sender, channel, room, prompt preview, creation time)
 - Session archive for closed sessions (archive/restore/remove)

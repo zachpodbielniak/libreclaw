@@ -1450,8 +1450,12 @@ test_session_manager_limit_close_parked_session(void)
 
     lc_session_manager_archive_session(mgr, "room-a");
 
+    /* In the archive, and no longer parked: a parked one is listed too */
     listing = lc_session_manager_format_sessions(mgr);
-    g_assert_nonnull(strstr(listing, "uuid-closed-a"));
+    g_assert_null(strstr(listing, "Parked sessions"));
+    g_assert_nonnull(strstr(listing, "Archived sessions"));
+    g_assert_nonnull(strstr(strstr(listing, "Archived sessions"),
+                            "uuid-closed-a"));
 
     s = lc_session_manager_get_or_create(mgr, "room-a");
     g_assert_nonnull(s);
@@ -1478,6 +1482,213 @@ test_session_manager_limit_remove_parked_session(void)
     s = lc_session_manager_get_or_create(mgr, "room-a");
     g_assert_nonnull(s);
     g_assert_null(lc_session_get_ai_session_id(s));
+}
+
+
+/*
+ * Waiters, in the order they were answered.
+ */
+typedef struct {
+    GString *order;
+    guint    answered;
+} LimitOrder;
+
+static void
+on_limit_order_ready(
+    LcSessionManager *manager,
+    LcSession        *session,
+    gpointer          user_data
+){
+    LimitOrder *o = (LimitOrder *)user_data;
+
+    (void)manager;
+    if (o->order->len > 0)
+        g_string_append_c(o->order, ',');
+    g_string_append(o->order, lc_session_get_session_key(session));
+    o->answered++;
+}
+
+/* Run the main loop until @o has @n answers, or two seconds pass */
+static void
+limit_order_await(LimitOrder *o, guint n)
+{
+    gint64 deadline = g_get_monotonic_time() + 2 * G_USEC_PER_SEC;
+
+    while (o->answered < n && g_get_monotonic_time() < deadline) {
+        if (!g_main_context_iteration(NULL, FALSE))
+            g_usleep(1000);
+    }
+}
+
+/*
+ * A full table whose only session is held (the guardian is judging its
+ * message) makes room-b wait.  The holder lets go without running a
+ * turn -- a guardian BLOCK does exactly that -- so no turn-finished
+ * comes.  The reap timer's pass is the backstop that answers it.
+ */
+static void
+test_session_manager_limit_released_hold_answers_waiter(void)
+{
+    g_autoptr(LcSessionManager) mgr = NULL;
+    LimitOrder o = { NULL, 0 };
+    LcSession *held;
+
+    o.order = g_string_new(NULL);
+    mgr = create_test_manager(1);
+
+    held = g_object_ref(lc_session_manager_get_or_create(mgr, "room-a"));
+    g_assert_null(lc_session_manager_get_or_create(mgr, "room-b"));
+    lc_session_manager_wait_for_session(mgr, "room-b",
+                                        on_limit_order_ready, &o, NULL);
+    limit_order_await(&o, 1);
+    g_assert_cmpuint(o.answered, ==, 0);
+
+    g_object_unref(held);
+    lc_session_manager_reap_expired(mgr);
+    limit_order_await(&o, 1);
+
+    g_assert_cmpstr(o.order->str, ==, "room-b");
+    g_assert_cmpuint(lc_session_manager_get_waiting(mgr), ==, 0);
+    g_assert_nonnull(lc_session_manager_get(mgr, "room-b"));
+    g_string_free(o.order, TRUE);
+}
+
+/*
+ * Removing a session frees its slot, and a waiter takes it.
+ */
+static void
+test_session_manager_limit_remove_answers_waiter(void)
+{
+    g_autoptr(LcSessionManager) mgr = NULL;
+    LimitOrder o = { NULL, 0 };
+    LcSession *held;
+
+    o.order = g_string_new(NULL);
+    mgr = create_test_manager(1);
+
+    held = g_object_ref(lc_session_manager_get_or_create(mgr, "room-a"));
+    g_assert_null(lc_session_manager_get_or_create(mgr, "room-b"));
+    lc_session_manager_wait_for_session(mgr, "room-b",
+                                        on_limit_order_ready, &o, NULL);
+    limit_order_await(&o, 1);
+    g_assert_cmpuint(o.answered, ==, 0);
+
+    lc_session_manager_remove(mgr, "room-a");
+    limit_order_await(&o, 1);
+
+    g_assert_cmpstr(o.order->str, ==, "room-b");
+    g_object_unref(held);
+    g_string_free(o.order, TRUE);
+}
+
+/*
+ * Raising the limit makes room, and the waiters take it, oldest first.
+ */
+static void
+test_session_manager_limit_raised_limit_answers_waiters_in_order(void)
+{
+    g_autoptr(LcSessionManager) mgr = NULL;
+    LimitOrder o = { NULL, 0 };
+    LcSession *held;
+
+    o.order = g_string_new(NULL);
+    mgr = create_test_manager(1);
+
+    held = g_object_ref(lc_session_manager_get_or_create(mgr, "room-a"));
+    lc_session_manager_wait_for_session(mgr, "room-c",
+                                        on_limit_order_ready, &o, NULL);
+    lc_session_manager_wait_for_session(mgr, "room-b",
+                                        on_limit_order_ready, &o, NULL);
+    limit_order_await(&o, 2);
+    g_assert_cmpuint(o.answered, ==, 0);
+    g_assert_cmpuint(lc_session_manager_get_waiting(mgr), ==, 2);
+
+    lc_session_manager_set_max_sessions(mgr, 3);
+    limit_order_await(&o, 2);
+
+    g_assert_cmpstr(o.order->str, ==, "room-c,room-b");
+    g_assert_cmpuint(lc_session_manager_get_count(mgr), ==, 3);
+    g_object_unref(held);
+    g_string_free(o.order, TRUE);
+}
+
+/*
+ * A parked conversation expires as a live one would.  Live, room-a
+ * would have been reaped at timeout_minutes; parked, it must not
+ * resume days later instead.
+ */
+static void
+test_session_manager_limit_parked_session_expires(void)
+{
+    g_autoptr(LcSessionManager) mgr = NULL;
+    g_autofree gchar *before = NULL;
+    g_autofree gchar *after = NULL;
+    LcSession *s;
+
+    mgr = create_test_manager(1);
+
+    s = lc_session_manager_get_or_create(mgr, "room-a");
+    lc_session_set_ai_session_id(s, "uuid-expiring-a");
+    g_assert_nonnull(lc_session_manager_get_or_create(mgr, "room-b"));
+
+    /* Within the timeout it stays parked */
+    lc_session_manager_reap_expired(mgr);
+    before = lc_session_manager_format_sessions(mgr);
+    g_assert_nonnull(strstr(before, "uuid-expiring-a"));
+
+    lc_session_manager_set_timeout_minutes(mgr, 0);
+    g_usleep(1100 * 1000);
+    lc_session_manager_reap_expired(mgr);
+
+    after = lc_session_manager_format_sessions(mgr);
+    g_assert_null(strstr(after, "uuid-expiring-a"));
+    s = lc_session_manager_get_or_create(mgr, "room-a");
+    g_assert_nonnull(s);
+    g_assert_null(lc_session_get_ai_session_id(s));
+}
+
+/*
+ * A saved entry with no conversation has nothing to resume, so loading
+ * it past the limit parks nothing -- and the next save writes no
+ * entry without an ai_session_id.
+ */
+static void
+test_session_manager_limit_load_skips_empty_conversation(void)
+{
+    g_autoptr(LcSessionManager) mgr = NULL;
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *dir = NULL;
+    g_autofree gchar *path = NULL;
+    g_autofree gchar *listing = NULL;
+    g_autofree gchar *saved = NULL;
+
+    dir = create_temp_dir();
+    path = g_build_filename(dir, "sessions.yaml", NULL);
+    g_assert_true(g_file_set_contents(path,
+        "sessions:\n"
+        "  room-a:\n"
+        "    ai_session_id: uuid-live-a\n"
+        "  room-b:\n"
+        "    sender: someone\n"
+        "  room-c: \"\"\n",
+        -1, NULL));
+
+    mgr = create_test_manager(1);
+    lc_session_manager_set_persist_dir(mgr, dir);
+    g_assert_true(lc_session_manager_load_sessions(mgr, &error));
+    g_assert_no_error(error);
+
+    listing = lc_session_manager_format_sessions(mgr);
+    g_assert_null(strstr(listing, "Parked sessions"));
+
+    g_assert_true(lc_session_manager_save_sessions(mgr, &error));
+    g_assert_no_error(error);
+    g_assert_true(g_file_get_contents(path, &saved, NULL, NULL));
+    g_assert_nonnull(strstr(saved, "room-a"));
+    g_assert_null(strstr(saved, "room-b"));
+    g_assert_null(strstr(saved, "room-c"));
+
+    remove_temp_dir(dir);
 }
 
 
@@ -1570,6 +1781,16 @@ main(int argc, char *argv[])
                     test_session_manager_limit_close_parked_session);
     g_test_add_func("/session-manager/limit/remove-parked-session",
                     test_session_manager_limit_remove_parked_session);
+    g_test_add_func("/session-manager/limit/released-hold-answers-waiter",
+                    test_session_manager_limit_released_hold_answers_waiter);
+    g_test_add_func("/session-manager/limit/remove-answers-waiter",
+                    test_session_manager_limit_remove_answers_waiter);
+    g_test_add_func("/session-manager/limit/raised-limit-answers-waiters-in-order",
+                    test_session_manager_limit_raised_limit_answers_waiters_in_order);
+    g_test_add_func("/session-manager/limit/parked-session-expires",
+                    test_session_manager_limit_parked_session_expires);
+    g_test_add_func("/session-manager/limit/load-skips-empty-conversation",
+                    test_session_manager_limit_load_skips_empty_conversation);
 
     return g_test_run();
 }

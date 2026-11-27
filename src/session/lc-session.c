@@ -1125,7 +1125,7 @@ lc_session_class_init(LcSessionClass *klass)
      * session from here.  Not emitted for a turn a failover sent back
      * to the queue, which has not ended.
      *
-     * Since: 0.30.9
+     * Since: 0.30.13
      */
     signals[SIGNAL_TURN_FINISHED] = g_signal_new(
         "turn-finished",
