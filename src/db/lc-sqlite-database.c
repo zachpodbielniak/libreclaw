@@ -8,6 +8,7 @@
  */
 
 #include "libreclaw.h"
+#include "lc-sqlite-database-private.h"
 #include <sqlite3.h>
 #include <string.h>
 
@@ -131,9 +132,215 @@ struct _LcSqliteDatabase
 {
     GObject   parent_instance;
     sqlite3  *db;
+    GMutex    lock;
 };
 
 static void lc_sqlite_database_iface_init(LcDatabaseInterface *iface);
+
+
+/*
+ * One mutex for the whole connection.  SQLITE_OPEN_FULLMUTEX serialises
+ * a single SQLite call.  A transaction belongs to the connection, so a
+ * statement from another thread between BEGIN and COMMIT joins it, and
+ * ROLLBACK undoes that statement too.  Hold this lock across every
+ * vfunc and across the whole archive transaction.  It is not recursive:
+ * a vfunc that calls another vfunc must call the unlocked body.
+ * sqlite_exec() is that body.  The iface points at the locked wrapper.
+ */
+static gint     sqlite_lock_enabled = 1;
+static gboolean sqlite_count_lock_waiters = FALSE;
+static gint     sqlite_lock_waiters = 0;
+static gboolean sqlite_overlap_finished = FALSE;
+static gboolean sqlite_archive_txn_pause = FALSE;
+static gboolean sqlite_archive_txn_paused = FALSE;
+static gboolean sqlite_archive_txn_release = FALSE;
+static GMutex   sqlite_seam_mu;
+static GCond    sqlite_seam_cond;
+
+static void
+sqlite_lock(LcSqliteDatabase *self)
+{
+    gboolean count;
+
+    g_mutex_lock(&sqlite_seam_mu);
+    count = sqlite_count_lock_waiters;
+    if (count) {
+        sqlite_lock_waiters++;
+        g_cond_broadcast(&sqlite_seam_cond);
+    }
+    g_mutex_unlock(&sqlite_seam_mu);
+
+    if (!g_atomic_int_get(&sqlite_lock_enabled))
+        return;
+
+    g_mutex_lock(&self->lock);
+}
+
+static void
+sqlite_unlock(LcSqliteDatabase *self)
+{
+    if (!g_atomic_int_get(&sqlite_lock_enabled))
+        return;
+
+    g_mutex_unlock(&self->lock);
+}
+
+/*
+ * Called from sqlite_replace_archived_generation() while the vfunc
+ * wrapper holds the connection lock, after the stored generation is
+ * known and before ROLLBACK or DELETE.  The one-shot is consumed on
+ * entry so a second worker does not pause inside the same transaction.
+ */
+static void
+sqlite_pause_inside_archive_txn(void)
+{
+    gint64 end;
+
+    g_mutex_lock(&sqlite_seam_mu);
+    if (!sqlite_archive_txn_pause) {
+        g_mutex_unlock(&sqlite_seam_mu);
+        return;
+    }
+
+    sqlite_archive_txn_pause = FALSE;
+    sqlite_count_lock_waiters = TRUE;
+    sqlite_lock_waiters = 0;
+    sqlite_overlap_finished = FALSE;
+    sqlite_archive_txn_paused = TRUE;
+    sqlite_archive_txn_release = FALSE;
+    g_cond_broadcast(&sqlite_seam_cond);
+
+    end = g_get_monotonic_time() + 10 * G_TIME_SPAN_SECOND;
+    while (!sqlite_archive_txn_release) {
+        if (!g_cond_wait_until(&sqlite_seam_cond, &sqlite_seam_mu, end)) {
+            sqlite_count_lock_waiters = FALSE;
+            sqlite_archive_txn_paused = FALSE;
+            g_mutex_unlock(&sqlite_seam_mu);
+            g_error("SQLite archive transaction pause timed out");
+        }
+    }
+
+    sqlite_count_lock_waiters = FALSE;
+    sqlite_archive_txn_paused = FALSE;
+    sqlite_archive_txn_release = FALSE;
+    g_mutex_unlock(&sqlite_seam_mu);
+}
+
+#ifndef __GI_SCANNER__
+
+void
+lc_sqlite_database_test_pause_archive_txn(gboolean pause)
+{
+    g_mutex_lock(&sqlite_seam_mu);
+    sqlite_archive_txn_pause = pause;
+    if (!pause)
+        sqlite_archive_txn_release = TRUE;
+    else {
+        sqlite_archive_txn_release = FALSE;
+        sqlite_archive_txn_paused = FALSE;
+    }
+    g_cond_broadcast(&sqlite_seam_cond);
+    g_mutex_unlock(&sqlite_seam_mu);
+}
+
+void
+lc_sqlite_database_test_wait_archive_txn_paused(void)
+{
+    gint64 end;
+
+    end = g_get_monotonic_time() + 10 * G_TIME_SPAN_SECOND;
+    g_mutex_lock(&sqlite_seam_mu);
+    while (!sqlite_archive_txn_paused) {
+        if (!g_cond_wait_until(&sqlite_seam_cond, &sqlite_seam_mu, end)) {
+            g_mutex_unlock(&sqlite_seam_mu);
+            g_error("timed out waiting for the archive transaction pause");
+        }
+    }
+    g_mutex_unlock(&sqlite_seam_mu);
+}
+
+void
+lc_sqlite_database_test_release_archive_txn(void)
+{
+    g_mutex_lock(&sqlite_seam_mu);
+    sqlite_archive_txn_release = TRUE;
+    g_cond_broadcast(&sqlite_seam_cond);
+    g_mutex_unlock(&sqlite_seam_mu);
+}
+
+gint
+lc_sqlite_database_test_wait_overlap(void)
+{
+    gint64   end;
+    gint     result = 0;
+    gboolean enabled;
+
+    end = g_get_monotonic_time() + 10 * G_TIME_SPAN_SECOND;
+    g_mutex_lock(&sqlite_seam_mu);
+    for (;;) {
+        enabled = g_atomic_int_get(&sqlite_lock_enabled) ? TRUE : FALSE;
+        if (!enabled && sqlite_overlap_finished) {
+            result = 2;
+            break;
+        }
+        if (enabled && sqlite_lock_waiters > 0) {
+            result = 1;
+            break;
+        }
+        if (!g_cond_wait_until(&sqlite_seam_cond, &sqlite_seam_mu, end))
+            break;
+    }
+    g_mutex_unlock(&sqlite_seam_mu);
+    return result;
+}
+
+void
+lc_sqlite_database_test_wait_outside_finished(void)
+{
+    gint64 end;
+
+    end = g_get_monotonic_time() + 10 * G_TIME_SPAN_SECOND;
+    g_mutex_lock(&sqlite_seam_mu);
+    while (!sqlite_overlap_finished) {
+        if (!g_cond_wait_until(&sqlite_seam_cond, &sqlite_seam_mu, end)) {
+            g_mutex_unlock(&sqlite_seam_mu);
+            g_error("timed out waiting for the outside statement");
+        }
+    }
+    g_mutex_unlock(&sqlite_seam_mu);
+}
+
+void
+lc_sqlite_database_test_note_finished_outside(void)
+{
+    g_mutex_lock(&sqlite_seam_mu);
+    sqlite_overlap_finished = TRUE;
+    g_cond_broadcast(&sqlite_seam_cond);
+    g_mutex_unlock(&sqlite_seam_mu);
+}
+
+void
+lc_sqlite_database_test_reset_overlap(void)
+{
+    g_mutex_lock(&sqlite_seam_mu);
+    sqlite_count_lock_waiters = FALSE;
+    sqlite_lock_waiters = 0;
+    sqlite_overlap_finished = FALSE;
+    sqlite_archive_txn_pause = FALSE;
+    sqlite_archive_txn_paused = FALSE;
+    sqlite_archive_txn_release = FALSE;
+    g_cond_broadcast(&sqlite_seam_cond);
+    g_mutex_unlock(&sqlite_seam_mu);
+}
+
+void
+lc_sqlite_database_test_set_connection_lock(gboolean enabled)
+{
+    g_atomic_int_set(&sqlite_lock_enabled, enabled ? 1 : 0);
+}
+
+#endif /* __GI_SCANNER__ */
+
 
 G_DEFINE_FINAL_TYPE_WITH_CODE(LcSqliteDatabase, lc_sqlite_database,
     G_TYPE_OBJECT,
@@ -1018,10 +1225,12 @@ lc_sqlite_database_dispose(GObject *object)
 {
     LcSqliteDatabase *self = LC_SQLITE_DATABASE(object);
 
+    sqlite_lock(self);
     if (self->db != NULL) {
         sqlite3_close(self->db);
         self->db = NULL;
     }
+    sqlite_unlock(self);
 
     G_OBJECT_CLASS(lc_sqlite_database_parent_class)->dispose(object);
 }
@@ -1909,7 +2118,9 @@ sqlite_insert_archived_row(LcSqliteDatabase *self, LcDbArchivedSession *row,
 
 /*
  * BEGIN IMMEDIATE so a newer save cannot delete between the generation
- * check and the replace.  The lock is SQLite's, taken inside this call.
+ * check and the replace.  The vfunc wrapper holds the connection mutex
+ * across this whole transaction, including ROLLBACK.  sqlite_exec() here
+ * is the unlocked body: the locked vfunc would deadlock.
  */
 static gboolean
 sqlite_replace_archived_generation(
@@ -1931,6 +2142,13 @@ sqlite_replace_archived_generation(
         sqlite_rollback(self->db);
         return FALSE;
     }
+
+    /*
+     * Test seam.  The connection mutex is already held.  Another
+     * thread's deactivation blocks on it and runs after COMMIT or
+     * ROLLBACK, so this rollback cannot undo the tombstone.
+     */
+    sqlite_pause_inside_archive_txn();
 
     /* A later save or a later snapshot already published the archive. */
     if (stored >= generation) {
@@ -1969,60 +2187,636 @@ sqlite_replace_archived_generation(
 }
 
 static void
+lc_sqlite_database_finalize(GObject *object)
+{
+    LcSqliteDatabase *self = LC_SQLITE_DATABASE(object);
+
+    g_mutex_clear(&self->lock);
+
+    G_OBJECT_CLASS(lc_sqlite_database_parent_class)->finalize(object);
+}
+
+static void
 lc_sqlite_database_class_init(LcSqliteDatabaseClass *klass)
 {
     GObjectClass *object_class = G_OBJECT_CLASS(klass);
 
     object_class->dispose = lc_sqlite_database_dispose;
+    object_class->finalize = lc_sqlite_database_finalize;
 }
 
 static void
 lc_sqlite_database_init(LcSqliteDatabase *self)
 {
     self->db = NULL;
+    g_mutex_init(&self->lock);
 }
+
+/* Locked iface entries.  The bodies above stay unlocked. */
+
+static gboolean
+sqlite_replace_archived_generation_locked(
+    LcDatabase *base,
+    GPtrArray  *rows,
+    gint64      generation,
+    GError    **error
+)
+{
+    LcSqliteDatabase *self = LC_SQLITE_DATABASE(base);
+    gboolean result = FALSE;
+
+    sqlite_lock(self);
+    result = sqlite_replace_archived_generation(base, rows, generation, error);
+    sqlite_unlock(self);
+    g_mutex_lock(&sqlite_seam_mu);
+    if (sqlite_count_lock_waiters &&
+        !g_atomic_int_get(&sqlite_lock_enabled)) {
+        sqlite_overlap_finished = TRUE;
+        g_cond_broadcast(&sqlite_seam_cond);
+    }
+    g_mutex_unlock(&sqlite_seam_mu);
+    return result;
+}
+
+
+static gboolean
+sqlite_deactivate_session_generation_locked(
+    LcDatabase  *base,
+    const gchar *session_key,
+    gint64       generation,
+    GError     **error
+)
+{
+    LcSqliteDatabase *self = LC_SQLITE_DATABASE(base);
+    gboolean result = FALSE;
+
+    sqlite_lock(self);
+    result = sqlite_deactivate_session_generation(base, session_key, generation, error);
+    sqlite_unlock(self);
+    return result;
+}
+
+
+static gboolean
+sqlite_save_session_generation_locked(
+    LcDatabase  *base,
+    const gchar *session_key,
+    const gchar *ai_session_id,
+    const gchar *sender,
+    const gchar *channel,
+    const gchar *room,
+    const gchar *prompt_preview,
+    gint64       created_at,
+    gint64       last_activity,
+    gint64       generation,
+    GError     **error
+)
+{
+    LcSqliteDatabase *self = LC_SQLITE_DATABASE(base);
+    gboolean result = FALSE;
+
+    sqlite_lock(self);
+    result = sqlite_save_session_generation(base, session_key, ai_session_id, sender, channel, room, prompt_preview, created_at, last_activity, generation, error);
+    sqlite_unlock(self);
+    return result;
+}
+
+
+static gboolean
+sqlite_persist_generation_floor_locked(
+    LcDatabase *base,
+    gint64     *generation,
+    GError    **error
+)
+{
+    LcSqliteDatabase *self = LC_SQLITE_DATABASE(base);
+    gboolean result = FALSE;
+
+    sqlite_lock(self);
+    result = sqlite_persist_generation_floor(base, generation, error);
+    sqlite_unlock(self);
+    return result;
+}
+
+
+static gboolean
+sqlite_set_session_last_activity_locked(
+    LcDatabase  *base,
+    const gchar *session_key,
+    gint64       last_activity,
+    GError     **error
+)
+{
+    LcSqliteDatabase *self = LC_SQLITE_DATABASE(base);
+    gboolean result = FALSE;
+
+    sqlite_lock(self);
+    result = sqlite_set_session_last_activity(base, session_key, last_activity, error);
+    sqlite_unlock(self);
+    return result;
+}
+
+
+static gboolean
+sqlite_save_archived_session_locked(
+    LcDatabase  *base,
+    const gchar *key,
+    const gchar *ai_session_id,
+    const gchar *prompt_preview,
+    gint64       created_at,
+    gint64       closed_at,
+    GError     **error
+)
+{
+    LcSqliteDatabase *self = LC_SQLITE_DATABASE(base);
+    gboolean result = FALSE;
+
+    sqlite_lock(self);
+    result = sqlite_save_archived_session(base, key, ai_session_id, prompt_preview, created_at, closed_at, error);
+    sqlite_unlock(self);
+    return result;
+}
+
+
+static GPtrArray *
+sqlite_load_archived_sessions_locked(LcDatabase *base, GError **error)
+{
+    LcSqliteDatabase *self = LC_SQLITE_DATABASE(base);
+    GPtrArray * result = NULL;
+
+    sqlite_lock(self);
+    result = sqlite_load_archived_sessions(base, error);
+    sqlite_unlock(self);
+    return result;
+}
+
+
+static gboolean
+sqlite_remove_archived_session_locked(
+    LcDatabase  *base,
+    const gchar *ai_session_id,
+    GError     **error
+)
+{
+    LcSqliteDatabase *self = LC_SQLITE_DATABASE(base);
+    gboolean result = FALSE;
+
+    sqlite_lock(self);
+    result = sqlite_remove_archived_session(base, ai_session_id, error);
+    sqlite_unlock(self);
+    return result;
+}
+
+
+static GPtrArray *
+sqlite_query_inbox_items_locked(
+    LcDatabase  *base,
+    const gchar *state,
+    const gchar *kind,
+    const gchar *session_key,
+    gint64       since,
+    gint         limit,
+    GError     **error
+)
+{
+    LcSqliteDatabase *self = LC_SQLITE_DATABASE(base);
+    GPtrArray * result = NULL;
+
+    sqlite_lock(self);
+    result = sqlite_query_inbox_items(base, state, kind, session_key, since, limit, error);
+    sqlite_unlock(self);
+    return result;
+}
+
+
+static gboolean
+sqlite_update_inbox_item_locked(
+    LcDatabase  *base,
+    gint64       id,
+    const gchar *state,
+    const gchar *answer,
+    gint64       answered_at,
+    GError     **error
+)
+{
+    LcSqliteDatabase *self = LC_SQLITE_DATABASE(base);
+    gboolean result = FALSE;
+
+    sqlite_lock(self);
+    result = sqlite_update_inbox_item(base, id, state, answer, answered_at, error);
+    sqlite_unlock(self);
+    return result;
+}
+
+
+static gboolean
+sqlite_delete_inbox_item_locked(LcDatabase *base, gint64 id, GError **error)
+{
+    LcSqliteDatabase *self = LC_SQLITE_DATABASE(base);
+    gboolean result = FALSE;
+
+    sqlite_lock(self);
+    result = sqlite_delete_inbox_item(base, id, error);
+    sqlite_unlock(self);
+    return result;
+}
+
+
+static gint64
+sqlite_add_inbox_item_locked(
+    LcDatabase  *base,
+    const gchar *session_key,
+    const gchar *agent,
+    const gchar *kind,
+    const gchar *title,
+    const gchar *body,
+    const gchar *priority,
+    gint64       due_at,
+    const gchar *links,
+    gint64       created_at,
+    GError     **error
+)
+{
+    LcSqliteDatabase *self = LC_SQLITE_DATABASE(base);
+    gint64 result = 0;
+
+    sqlite_lock(self);
+    result = sqlite_add_inbox_item(base, session_key, agent, kind, title, body, priority, due_at, links, created_at, error);
+    sqlite_unlock(self);
+    return result;
+}
+
+
+static LcDbInboxItem *
+sqlite_get_inbox_item_locked(LcDatabase *base, gint64 id, GError **error)
+{
+    LcSqliteDatabase *self = LC_SQLITE_DATABASE(base);
+    LcDbInboxItem * result = NULL;
+
+    sqlite_lock(self);
+    result = sqlite_get_inbox_item(base, id, error);
+    sqlite_unlock(self);
+    return result;
+}
+
+
+static GPtrArray *
+sqlite_query_skill_runs_locked(
+    LcDatabase  *base,
+    const gchar *skill_name,
+    const gchar *outcome,
+    gint64       since,
+    gint         limit,
+    GError     **error
+)
+{
+    LcSqliteDatabase *self = LC_SQLITE_DATABASE(base);
+    GPtrArray * result = NULL;
+
+    sqlite_lock(self);
+    result = sqlite_query_skill_runs(base, skill_name, outcome, since, limit, error);
+    sqlite_unlock(self);
+    return result;
+}
+
+
+static gboolean
+sqlite_add_skill_run_locked(
+    LcDatabase  *base,
+    const gchar *skill_name,
+    const gchar *session_key,
+    const gchar *channel,
+    const gchar *room,
+    const gchar *sender,
+    const gchar *trigger_matched,
+    const gchar *outcome,
+    const gchar *detail,
+    gint64       recorded_at,
+    GError     **error
+)
+{
+    LcSqliteDatabase *self = LC_SQLITE_DATABASE(base);
+    gboolean result = FALSE;
+
+    sqlite_lock(self);
+    result = sqlite_add_skill_run(base, skill_name, session_key, channel, room, sender, trigger_matched, outcome, detail, recorded_at, error);
+    sqlite_unlock(self);
+    return result;
+}
+
+
+static GPtrArray *
+sqlite_query_token_usage_locked(
+    LcDatabase  *base,
+    const gchar *model,
+    const gchar *channel,
+    gint64       since,
+    gint         limit,
+    GError     **error
+)
+{
+    LcSqliteDatabase *self = LC_SQLITE_DATABASE(base);
+    GPtrArray * result = NULL;
+
+    sqlite_lock(self);
+    result = sqlite_query_token_usage(base, model, channel, since, limit, error);
+    sqlite_unlock(self);
+    return result;
+}
+
+
+static gboolean
+sqlite_add_token_usage_locked(
+    LcDatabase  *base,
+    const gchar *session_key,
+    const gchar *channel,
+    const gchar *room,
+    const gchar *provider,
+    const gchar *model,
+    gint64       input_tokens,
+    gint64       output_tokens,
+    gint64       cost_usd_micros,
+    gint64       recorded_at,
+    GError     **error
+)
+{
+    LcSqliteDatabase *self = LC_SQLITE_DATABASE(base);
+    gboolean result = FALSE;
+
+    sqlite_lock(self);
+    result = sqlite_add_token_usage(base, session_key, channel, room, provider, model, input_tokens, output_tokens, cost_usd_micros, recorded_at, error);
+    sqlite_unlock(self);
+    return result;
+}
+
+
+static gboolean
+sqlite_add_audit_entry_locked(
+    LcDatabase  *base,
+    const gchar *action,
+    const gchar *channel,
+    const gchar *room,
+    const gchar *sender,
+    const gchar *session_key,
+    const gchar *detail,
+    GError     **error
+)
+{
+    LcSqliteDatabase *self = LC_SQLITE_DATABASE(base);
+    gboolean result = FALSE;
+
+    sqlite_lock(self);
+    result = sqlite_add_audit_entry(base, action, channel, room, sender, session_key, detail, error);
+    sqlite_unlock(self);
+    return result;
+}
+
+
+static GPtrArray *
+sqlite_query_audit_locked(
+    LcDatabase  *base,
+    const gchar *action,
+    const gchar *channel,
+    const gchar *sender,
+    gint64       since,
+    gint         limit,
+    GError     **error
+)
+{
+    LcSqliteDatabase *self = LC_SQLITE_DATABASE(base);
+    GPtrArray * result = NULL;
+
+    sqlite_lock(self);
+    result = sqlite_query_audit(base, action, channel, sender, since, limit, error);
+    sqlite_unlock(self);
+    return result;
+}
+
+
+static GPtrArray *
+sqlite_load_sessions_locked(LcDatabase *base, GError **error)
+{
+    LcSqliteDatabase *self = LC_SQLITE_DATABASE(base);
+    GPtrArray * result = NULL;
+
+    sqlite_lock(self);
+    result = sqlite_load_sessions(base, error);
+    sqlite_unlock(self);
+    return result;
+}
+
+
+static gboolean
+sqlite_save_session_locked(
+    LcDatabase  *base,
+    const gchar *session_key,
+    const gchar *ai_session_id,
+    const gchar *sender,
+    const gchar *channel,
+    const gchar *room,
+    const gchar *prompt_preview,
+    gint64       created_at,
+    GError     **error
+)
+{
+    LcSqliteDatabase *self = LC_SQLITE_DATABASE(base);
+    gboolean result = FALSE;
+
+    sqlite_lock(self);
+    result = sqlite_save_session(base, session_key, ai_session_id, sender, channel, room, prompt_preview, created_at, error);
+    sqlite_unlock(self);
+    return result;
+}
+
+
+static gboolean
+sqlite_remove_session_locked(
+    LcDatabase  *base,
+    const gchar *session_key,
+    GError     **error
+)
+{
+    LcSqliteDatabase *self = LC_SQLITE_DATABASE(base);
+    gboolean result = FALSE;
+
+    sqlite_lock(self);
+    result = sqlite_remove_session(base, session_key, error);
+    sqlite_unlock(self);
+    return result;
+}
+
+
+static GPtrArray *
+sqlite_load_messages_locked(LcDatabase *base, GError **error)
+{
+    LcSqliteDatabase *self = LC_SQLITE_DATABASE(base);
+    GPtrArray * result = NULL;
+
+    sqlite_lock(self);
+    result = sqlite_load_messages(base, error);
+    sqlite_unlock(self);
+    return result;
+}
+
+
+static gboolean
+sqlite_save_message_locked(
+    LcDatabase  *base,
+    const gchar *id,
+    const gchar *session_key,
+    const gchar *ai_session_id,
+    const gchar *channel,
+    const gchar *room,
+    const gchar *sender,
+    const gchar *body_preview,
+    gint64       received_at,
+    GError     **error
+)
+{
+    LcSqliteDatabase *self = LC_SQLITE_DATABASE(base);
+    gboolean result = FALSE;
+
+    sqlite_lock(self);
+    result = sqlite_save_message(base, id, session_key, ai_session_id, channel, room, sender, body_preview, received_at, error);
+    sqlite_unlock(self);
+    return result;
+}
+
+
+static gboolean
+sqlite_remove_message_locked(
+    LcDatabase  *base,
+    const gchar *id,
+    GError     **error
+)
+{
+    LcSqliteDatabase *self = LC_SQLITE_DATABASE(base);
+    gboolean result = FALSE;
+
+    sqlite_lock(self);
+    result = sqlite_remove_message(base, id, error);
+    sqlite_unlock(self);
+    return result;
+}
+
+
+static guint
+sqlite_load_next_seq_locked(LcDatabase *base)
+{
+    LcSqliteDatabase *self = LC_SQLITE_DATABASE(base);
+    guint result = 0;
+
+    sqlite_lock(self);
+    result = sqlite_load_next_seq(base);
+    sqlite_unlock(self);
+    return result;
+}
+
+
+static gboolean
+sqlite_save_next_seq_locked(LcDatabase *base, guint seq, GError **error)
+{
+    LcSqliteDatabase *self = LC_SQLITE_DATABASE(base);
+    gboolean result = FALSE;
+
+    sqlite_lock(self);
+    result = sqlite_save_next_seq(base, seq, error);
+    sqlite_unlock(self);
+    return result;
+}
+
+
+/*
+ * No connection lock.  is_open reads the pointer and runs no statement.
+ * save_sessions_async checks it on the calling thread while it builds
+ * the snapshot, before the worker is queued.  Taking the lock there
+ * waits out an archive transaction another thread already holds, and
+ * the second save is never started.
+ */
+static gboolean
+sqlite_is_open_locked(LcDatabase *base)
+{
+    return sqlite_is_open(base);
+}
+
+
+static gboolean
+sqlite_open_locked(LcDatabase *base, const gchar *path, GError **error)
+{
+    LcSqliteDatabase *self = LC_SQLITE_DATABASE(base);
+    gboolean result = FALSE;
+
+    sqlite_lock(self);
+    result = sqlite_open(base, path, error);
+    sqlite_unlock(self);
+    return result;
+}
+
+
+static void
+sqlite_close_locked(LcDatabase *base)
+{
+    LcSqliteDatabase *self = LC_SQLITE_DATABASE(base);
+    sqlite_lock(self);
+    sqlite_close(base);
+    sqlite_unlock(self);
+}
+
+
+static gboolean
+sqlite_exec_locked(LcDatabase *base, const gchar *sql, GError **error)
+{
+    LcSqliteDatabase *self = LC_SQLITE_DATABASE(base);
+    gboolean result = FALSE;
+
+    sqlite_lock(self);
+    result = sqlite_exec(base, sql, error);
+    sqlite_unlock(self);
+    return result;
+}
+
 
 static void
 lc_sqlite_database_iface_init(LcDatabaseInterface *iface)
 {
-    iface->open     = sqlite_open;
-    iface->close    = sqlite_close;
-    iface->is_open  = sqlite_is_open;
-    iface->exec     = sqlite_exec;
+    iface->open     = sqlite_open_locked;
+    iface->close    = sqlite_close_locked;
+    iface->is_open  = sqlite_is_open_locked;
+    iface->exec     = sqlite_exec_locked;
 
-    iface->save_session    = sqlite_save_session;
-    iface->load_sessions   = sqlite_load_sessions;
-    iface->remove_session  = sqlite_remove_session;
-    iface->set_session_last_activity = sqlite_set_session_last_activity;
-    iface->save_session_generation = sqlite_save_session_generation;
+    iface->save_session    = sqlite_save_session_locked;
+    iface->load_sessions   = sqlite_load_sessions_locked;
+    iface->remove_session  = sqlite_remove_session_locked;
+    iface->set_session_last_activity = sqlite_set_session_last_activity_locked;
+    iface->save_session_generation = sqlite_save_session_generation_locked;
     iface->deactivate_session_generation =
-        sqlite_deactivate_session_generation;
-    iface->persist_generation_floor = sqlite_persist_generation_floor;
+        sqlite_deactivate_session_generation_locked;
+    iface->persist_generation_floor = sqlite_persist_generation_floor_locked;
     iface->replace_archived_generation =
-        sqlite_replace_archived_generation;
+        sqlite_replace_archived_generation_locked;
 
-    iface->save_archived_session    = sqlite_save_archived_session;
-    iface->load_archived_sessions   = sqlite_load_archived_sessions;
-    iface->remove_archived_session  = sqlite_remove_archived_session;
+    iface->save_archived_session    = sqlite_save_archived_session_locked;
+    iface->load_archived_sessions   = sqlite_load_archived_sessions_locked;
+    iface->remove_archived_session  = sqlite_remove_archived_session_locked;
 
-    iface->save_message    = sqlite_save_message;
-    iface->load_messages   = sqlite_load_messages;
-    iface->remove_message  = sqlite_remove_message;
-    iface->load_next_seq   = sqlite_load_next_seq;
-    iface->save_next_seq   = sqlite_save_next_seq;
+    iface->save_message    = sqlite_save_message_locked;
+    iface->load_messages   = sqlite_load_messages_locked;
+    iface->remove_message  = sqlite_remove_message_locked;
+    iface->load_next_seq   = sqlite_load_next_seq_locked;
+    iface->save_next_seq   = sqlite_save_next_seq_locked;
 
-    iface->add_audit_entry = sqlite_add_audit_entry;
-    iface->add_skill_run      = sqlite_add_skill_run;
-    iface->query_skill_runs   = sqlite_query_skill_runs;
-    iface->add_token_usage    = sqlite_add_token_usage;
-    iface->query_token_usage  = sqlite_query_token_usage;
+    iface->add_audit_entry = sqlite_add_audit_entry_locked;
+    iface->add_skill_run      = sqlite_add_skill_run_locked;
+    iface->query_skill_runs   = sqlite_query_skill_runs_locked;
+    iface->add_token_usage    = sqlite_add_token_usage_locked;
+    iface->query_token_usage  = sqlite_query_token_usage_locked;
 
-    iface->add_inbox_item     = sqlite_add_inbox_item;
-    iface->query_inbox_items  = sqlite_query_inbox_items;
-    iface->get_inbox_item     = sqlite_get_inbox_item;
-    iface->update_inbox_item  = sqlite_update_inbox_item;
-    iface->delete_inbox_item  = sqlite_delete_inbox_item;
-    iface->query_audit     = sqlite_query_audit;
+    iface->add_inbox_item     = sqlite_add_inbox_item_locked;
+    iface->query_inbox_items  = sqlite_query_inbox_items_locked;
+    iface->get_inbox_item     = sqlite_get_inbox_item_locked;
+    iface->update_inbox_item  = sqlite_update_inbox_item_locked;
+    iface->delete_inbox_item  = sqlite_delete_inbox_item_locked;
+    iface->query_audit     = sqlite_query_audit_locked;
 }
 
 LcSqliteDatabase *

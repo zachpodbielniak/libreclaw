@@ -8,8 +8,11 @@
  *
  * LcSqliteDatabase is a concrete implementation of #LcDatabase that
  * stores sessions, messages, and audit entries in a single SQLite
- * file.  WAL mode and SQLITE_OPEN_FULLMUTEX are used for
- * thread-safe concurrent access.
+ * file.  WAL mode is on.  SQLITE_OPEN_FULLMUTEX serialises one API
+ * call at a time; it does not keep a transaction to itself, because
+ * the transaction belongs to the single shared connection.  The
+ * object mutex is held across every statement and across a whole
+ * BEGIN/COMMIT so another thread cannot join that transaction.
  */
 
 #pragma once

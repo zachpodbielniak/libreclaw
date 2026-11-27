@@ -1,0 +1,38 @@
+/*
+ * lc-sqlite-database-private.h - test seam for the SQLite connection lock.
+ *
+ * Not installed. Not part of the GIR. The archive-transaction pause
+ * holds the connection mutex: a statement on another thread blocks
+ * until COMMIT or ROLLBACK, so the test cannot call it on the thread
+ * that is waiting for the pause.
+ *
+ * Copyright (C) 2026
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ */
+
+#pragma once
+
+#ifndef __GI_SCANNER__
+
+#include <glib.h>
+
+G_BEGIN_DECLS
+
+void lc_sqlite_database_test_pause_archive_txn(gboolean pause);
+void lc_sqlite_database_test_wait_archive_txn_paused(void);
+void lc_sqlite_database_test_release_archive_txn(void);
+
+/* 1: a thread is blocked on the connection mutex.
+ * 2: a thread ran on the connection while the lock was disabled.
+ * 0: timed out. */
+gint lc_sqlite_database_test_wait_overlap(void);
+void lc_sqlite_database_test_wait_outside_finished(void);
+void lc_sqlite_database_test_note_finished_outside(void);
+void lc_sqlite_database_test_reset_overlap(void);
+
+/* Proof only. Committed tests leave the lock enabled. */
+void lc_sqlite_database_test_set_connection_lock(gboolean enabled);
+
+G_END_DECLS
+
+#endif /* __GI_SCANNER__ */
