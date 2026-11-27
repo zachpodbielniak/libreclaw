@@ -1864,13 +1864,63 @@ static const gchar *PERSIST_GENERATION_FLOOR_SQL =
     "  FROM metadata WHERE key = '" ARCHIVE_GENERATION_KEY "'"
     ") AS gens";
 
-/* Caller holds self->lock.  A failed rollback is already a failed transaction. */
+/*
+ * Statement inside an open transaction.  pg_exec() may PQreset, which
+ * drops the transaction and leaves the next statement in autocommit.
+ * These helpers do not reconnect.  Caller holds self->lock.
+ */
+static PGresult *
+pg_exec_in_txn(LcPostgresDatabase *self, const gchar *sql)
+{
+    if (self->conn == NULL)
+        return NULL;
+
+    return PQexec(self->conn, sql);
+}
+
+static PGresult *
+pg_exec_params_in_txn(LcPostgresDatabase *self,
+                      const char         *command,
+                      int                 n_params,
+                      const Oid          *param_types,
+                      const char *const  *param_values,
+                      const int          *param_lengths,
+                      const int          *param_formats,
+                      int                 result_format)
+{
+    if (self->conn == NULL)
+        return NULL;
+
+    return PQexecParams(self->conn, command, n_params, param_types,
+                        param_values, param_lengths, param_formats,
+                        result_format);
+}
+
+/* TRUE only while this connection is inside the archive transaction. */
+static gboolean
+pg_require_intrans(LcPostgresDatabase *self, const gchar *what, GError **error)
+{
+    if (self->conn != NULL &&
+        PQtransactionStatus(self->conn) == PQTRANS_INTRANS)
+        return TRUE;
+
+    g_set_error(error, LC_ERROR, LC_ERROR_CONFIG_IO,
+                "%s: PostgreSQL transaction is not open", what);
+    return FALSE;
+}
+
+/* Caller holds self->lock.  Does not reconnect.  Idle means there is nothing to undo. */
 static void
 pg_rollback(LcPostgresDatabase *self)
 {
     PGresult *res;
 
-    res = pg_exec(self, "ROLLBACK");
+    if (self->conn == NULL)
+        return;
+    if (PQtransactionStatus(self->conn) == PQTRANS_IDLE)
+        return;
+
+    res = PQexec(self->conn, "ROLLBACK");
     PQclear(res);
 }
 
@@ -1883,11 +1933,15 @@ pg_read_archive_generation(LcPostgresDatabase *self, gint64 *generation,
     const gchar *params[1];
 
     params[0] = ARCHIVE_GENERATION_KEY;
-    res = pg_exec_params(self,
+    res = pg_exec_params_in_txn(self,
         "SELECT CAST(value AS BIGINT) FROM metadata WHERE key = $1",
         1, NULL, params, NULL, NULL, 0);
     if (PQresultStatus(res) != PGRES_TUPLES_OK) {
         set_pg_error(error, self->conn, "archive generation read");
+        PQclear(res);
+        return FALSE;
+    }
+    if (!pg_require_intrans(self, "archive generation read", error)) {
         PQclear(res);
         return FALSE;
     }
@@ -1912,7 +1966,7 @@ pg_write_archive_generation(LcPostgresDatabase *self, gint64 generation,
     params[0] = ARCHIVE_GENERATION_KEY;
     params[1] = text;
 
-    res = pg_exec_params(self,
+    res = pg_exec_params_in_txn(self,
         "INSERT INTO metadata (key, value) VALUES ($1, $2) "
         "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value "
         "WHERE CAST(metadata.value AS BIGINT) < "
@@ -1920,6 +1974,10 @@ pg_write_archive_generation(LcPostgresDatabase *self, gint64 generation,
         2, NULL, params, NULL, NULL, 0);
     if (PQresultStatus(res) != PGRES_COMMAND_OK) {
         set_pg_error(error, self->conn, "archive generation write");
+        PQclear(res);
+        return FALSE;
+    }
+    if (!pg_require_intrans(self, "archive generation write", error)) {
         PQclear(res);
         return FALSE;
     }
@@ -2101,13 +2159,17 @@ pg_insert_archived_row(LcPostgresDatabase *self, LcDbArchivedSession *row,
     params[3] = created_str;
     params[4] = closed_str;
 
-    res = pg_exec_params(self,
+    res = pg_exec_params_in_txn(self,
         "INSERT INTO archived_sessions "
         "(key, ai_session_id, prompt_preview, created_at, closed_at) "
         "VALUES ($1, $2, $3, $4, $5)",
         5, NULL, params, NULL, NULL, 0);
     if (PQresultStatus(res) != PGRES_COMMAND_OK) {
         set_pg_error(error, self->conn, "replace_archived insert");
+        PQclear(res);
+        return FALSE;
+    }
+    if (!pg_require_intrans(self, "replace_archived insert", error)) {
         PQclear(res);
         return FALSE;
     }
@@ -2119,7 +2181,9 @@ pg_insert_archived_row(LcPostgresDatabase *self, LcDbArchivedSession *row,
 /*
  * One transaction: a newer save cannot delete between the generation
  * check and the replace.  self->lock is not recursive, so this calls
- * pg_exec directly and does not call postgres_exec.
+ * pg_exec directly and does not call postgres_exec.  After BEGIN, every
+ * statement uses the in-transaction helpers: a PQreset would commit
+ * nothing, run the rest in autocommit, and still let COMMIT look fine.
  */
 static gboolean
 postgres_replace_archived_generation(
@@ -2137,6 +2201,7 @@ postgres_replace_archived_generation(
 
     g_mutex_lock(&self->lock);
 
+    /* Reconnect is allowed before BEGIN.  Not after it. */
     res = pg_exec(self, "BEGIN");
     if (PQresultStatus(res) != PGRES_COMMAND_OK) {
         set_pg_error(error, self->conn, "replace_archived begin");
@@ -2145,6 +2210,11 @@ postgres_replace_archived_generation(
         return FALSE;
     }
     PQclear(res);
+    if (!pg_require_intrans(self, "replace_archived begin", error)) {
+        pg_rollback(self);
+        g_mutex_unlock(&self->lock);
+        return FALSE;
+    }
 
     if (!pg_read_archive_generation(self, &stored, error)) {
         pg_rollback(self);
@@ -2159,7 +2229,7 @@ postgres_replace_archived_generation(
         return TRUE;
     }
 
-    res = pg_exec(self, "DELETE FROM archived_sessions");
+    res = pg_exec_in_txn(self, "DELETE FROM archived_sessions");
     if (PQresultStatus(res) != PGRES_COMMAND_OK) {
         set_pg_error(error, self->conn, "replace_archived delete");
         PQclear(res);
@@ -2168,6 +2238,11 @@ postgres_replace_archived_generation(
         return FALSE;
     }
     PQclear(res);
+    if (!pg_require_intrans(self, "replace_archived delete", error)) {
+        pg_rollback(self);
+        g_mutex_unlock(&self->lock);
+        return FALSE;
+    }
 
     if (rows != NULL) {
         for (i = 0; i < rows->len; i++) {
@@ -2188,7 +2263,13 @@ postgres_replace_archived_generation(
         return FALSE;
     }
 
-    res = pg_exec(self, "COMMIT");
+    if (!pg_require_intrans(self, "replace_archived commit", error)) {
+        pg_rollback(self);
+        g_mutex_unlock(&self->lock);
+        return FALSE;
+    }
+
+    res = pg_exec_in_txn(self, "COMMIT");
     if (PQresultStatus(res) != PGRES_COMMAND_OK) {
         set_pg_error(error, self->conn, "replace_archived commit");
         PQclear(res);
