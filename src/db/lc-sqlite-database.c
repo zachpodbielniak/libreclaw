@@ -24,7 +24,8 @@ static const gchar *SCHEMA_SQL =
     "    room           TEXT,\n"
     "    prompt_preview TEXT,\n"
     "    created_at     INTEGER,\n"
-    "    active         INTEGER DEFAULT 1\n"
+    "    active         INTEGER DEFAULT 1,\n"
+    "    last_activity  INTEGER\n"
     ");\n"
     "\n"
     "CREATE TABLE IF NOT EXISTS archived_sessions (\n"
@@ -170,6 +171,9 @@ bind_text_or_null(sqlite3_stmt *stmt, gint idx, const gchar *value)
 /* Interface implementation: lifecycle                                */
 /* ================================================================= */
 
+static gboolean sqlite_sessions_have_column(sqlite3 *db,
+                                            const gchar *column);
+
 static gboolean
 sqlite_open(LcDatabase *base, const gchar *path, GError **error)
 {
@@ -224,8 +228,54 @@ sqlite_open(LcDatabase *base, const gchar *path, GError **error)
         return FALSE;
     }
 
+    /*
+     * last_activity arrived after the sessions table.  CREATE TABLE
+     * IF NOT EXISTS does not add a column to a database that already
+     * has the table, so an old file is altered here.  NULL loads as
+     * "now", not as the epoch.
+     */
+    if (!sqlite_sessions_have_column(self->db, "last_activity")) {
+        rc = sqlite3_exec(self->db,
+            "ALTER TABLE sessions ADD COLUMN last_activity INTEGER",
+            NULL, NULL, &errmsg);
+        if (rc != SQLITE_OK) {
+            g_set_error(error, LC_ERROR, LC_ERROR_CONFIG_IO,
+                        "Failed to add sessions.last_activity: %s",
+                        errmsg);
+            sqlite3_free(errmsg);
+            sqlite3_close(self->db);
+            self->db = NULL;
+            return FALSE;
+        }
+    }
+
     g_info("SQLite database opened: %s", path);
     return TRUE;
+}
+
+/* TRUE when sessions.column exists.  The table name is fixed SQL. */
+static gboolean
+sqlite_sessions_have_column(sqlite3 *db, const gchar *column)
+{
+    sqlite3_stmt *stmt = NULL;
+    gint          rc;
+    gboolean      found = FALSE;
+
+    rc = sqlite3_prepare_v2(db, "PRAGMA table_info(sessions)",
+                            -1, &stmt, NULL);
+    if (rc != SQLITE_OK)
+        return FALSE;
+
+    while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
+        const gchar *name;
+
+        name = (const gchar *)sqlite3_column_text(stmt, 1);
+        if (g_strcmp0(name, column) == 0)
+            found = TRUE;
+    }
+
+    sqlite3_finalize(stmt);
+    return found;
 }
 
 static void
@@ -299,11 +349,24 @@ sqlite_save_session(
 
     g_return_val_if_fail(self->db != NULL, FALSE);
 
+    /*
+     * ON CONFLICT updates the row in place.  INSERT OR REPLACE would
+     * delete it first and clear last_activity, which is written by a
+     * following statement.
+     */
     rc = sqlite3_prepare_v2(self->db,
-        "INSERT OR REPLACE INTO sessions "
+        "INSERT INTO sessions "
         "(session_key, ai_session_id, sender, channel, room, "
         " prompt_preview, created_at, active) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, 1)",
+        "VALUES (?, ?, ?, ?, ?, ?, ?, 1) "
+        "ON CONFLICT(session_key) DO UPDATE SET "
+        "  ai_session_id  = excluded.ai_session_id, "
+        "  sender         = excluded.sender, "
+        "  channel        = excluded.channel, "
+        "  room           = excluded.room, "
+        "  prompt_preview = excluded.prompt_preview, "
+        "  created_at     = excluded.created_at, "
+        "  active         = 1",
         -1, &stmt, NULL);
     if (rc != SQLITE_OK)
         return set_sqlite_error(error, self->db, "save_session prepare");
@@ -337,7 +400,7 @@ sqlite_load_sessions(LcDatabase *base, GError **error)
 
     rc = sqlite3_prepare_v2(self->db,
         "SELECT session_key, ai_session_id, sender, channel, room, "
-        "       prompt_preview, created_at "
+        "       prompt_preview, created_at, last_activity "
         "FROM sessions WHERE active = 1",
         -1, &stmt, NULL);
     if (rc != SQLITE_OK) {
@@ -349,14 +412,20 @@ sqlite_load_sessions(LcDatabase *base, GError **error)
         (GDestroyNotify)lc_db_session_free);
 
     while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
-        g_ptr_array_add(rows, lc_db_session_new(
+        LcDbSession *row;
+
+        row = lc_db_session_new(
             (const gchar *)sqlite3_column_text(stmt, 0),
             (const gchar *)sqlite3_column_text(stmt, 1),
             (const gchar *)sqlite3_column_text(stmt, 2),
             (const gchar *)sqlite3_column_text(stmt, 3),
             (const gchar *)sqlite3_column_text(stmt, 4),
             (const gchar *)sqlite3_column_text(stmt, 5),
-            sqlite3_column_int64(stmt, 6)));
+            sqlite3_column_int64(stmt, 6));
+        /* NULL is 0 from sqlite3_column_int64: no clock stored. */
+        if (sqlite3_column_type(stmt, 7) != SQLITE_NULL)
+            row->last_activity = sqlite3_column_int64(stmt, 7);
+        g_ptr_array_add(rows, row);
     }
 
     sqlite3_finalize(stmt);
@@ -396,6 +465,45 @@ sqlite_remove_session(
 
     if (rc != SQLITE_DONE)
         return set_sqlite_error(error, self->db, "remove_session step");
+
+    return TRUE;
+}
+
+static gboolean
+sqlite_set_session_last_activity(
+    LcDatabase  *base,
+    const gchar *session_key,
+    gint64       last_activity,
+    GError     **error
+){
+    LcSqliteDatabase *self = LC_SQLITE_DATABASE(base);
+    sqlite3_stmt     *stmt = NULL;
+    gint              rc;
+
+    g_return_val_if_fail(self->db != NULL, FALSE);
+
+    rc = sqlite3_prepare_v2(self->db,
+        "UPDATE sessions SET last_activity = ? WHERE session_key = ?",
+        -1, &stmt, NULL);
+    if (rc != SQLITE_OK)
+        return set_sqlite_error(error, self->db,
+                                "set_session_last_activity prepare");
+
+    sqlite3_bind_int64(stmt, 1, last_activity);
+    sqlite3_bind_text(stmt, 2, session_key, -1, SQLITE_TRANSIENT);
+
+    rc = sqlite3_step(stmt);
+    if (rc == SQLITE_DONE && sqlite3_changes(self->db) == 0) {
+        sqlite3_finalize(stmt);
+        g_set_error(error, LC_ERROR, LC_ERROR_API_NOT_FOUND,
+                    "No session with key '%s'", session_key);
+        return FALSE;
+    }
+    sqlite3_finalize(stmt);
+
+    if (rc != SQLITE_DONE)
+        return set_sqlite_error(error, self->db,
+                                "set_session_last_activity step");
 
     return TRUE;
 }
@@ -1547,6 +1655,7 @@ lc_sqlite_database_iface_init(LcDatabaseInterface *iface)
     iface->save_session    = sqlite_save_session;
     iface->load_sessions   = sqlite_load_sessions;
     iface->remove_session  = sqlite_remove_session;
+    iface->set_session_last_activity = sqlite_set_session_last_activity;
 
     iface->save_archived_session    = sqlite_save_archived_session;
     iface->load_archived_sessions   = sqlite_load_archived_sessions;

@@ -115,6 +115,20 @@ LcSessionState lc_session_get_state(LcSession *self);
 gint64        lc_session_get_last_activity(LcSession *self);
 
 /**
+ * lc_session_set_last_activity:
+ * @self: an #LcSession
+ * @last_activity: unix time, in seconds, of the last activity
+ *
+ * Sets the inactivity clock. The session manager restores a saved
+ * clock through this. The reaper reads it back with
+ * lc_session_get_last_activity().
+ *
+ * Since: 0.30.15
+ */
+void          lc_session_set_last_activity(LcSession *self,
+                                           gint64     last_activity);
+
+/**
  * lc_session_is_expired:
  * @self: an #LcSession
  * @timeout_minutes: the inactivity timeout in minutes, or -1 for never

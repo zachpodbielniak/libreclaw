@@ -340,6 +340,15 @@ remove_temp_dir(const gchar *dir)
 
     filepath = g_build_filename(dir, "sessions.yaml", NULL);
     g_unlink(filepath);
+    g_free(g_steal_pointer(&filepath));
+    filepath = g_build_filename(dir, "test.db", NULL);
+    g_unlink(filepath);
+    g_free(g_steal_pointer(&filepath));
+    filepath = g_build_filename(dir, "test.db-wal", NULL);
+    g_unlink(filepath);
+    g_free(g_steal_pointer(&filepath));
+    filepath = g_build_filename(dir, "test.db-shm", NULL);
+    g_unlink(filepath);
     g_rmdir(dir);
 }
 
@@ -2368,6 +2377,452 @@ test_session_manager_limit_max_parked_forgets_oldest(void)
     g_assert_null(lc_session_get_ai_session_id(s));
 }
 
+/*
+ * A parked row whose stored last activity is already past
+ * timeout_minutes is not reloaded.  Restarting must not start that
+ * clock over.
+ */
+static void
+test_session_manager_expired_activity_dropped_on_load(void)
+{
+    g_autoptr(LcSessionManager) mgr = NULL;
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *dir = NULL;
+    g_autofree gchar *path = NULL;
+    g_autofree gchar *saved = NULL;
+    LcSession *s;
+
+    dir = create_temp_dir();
+    path = g_build_filename(dir, "sessions.yaml", NULL);
+    g_assert_true(g_file_set_contents(path,
+        "sessions:\n"
+        "  room-old:\n"
+        "    ai_session_id: uuid-old\n"
+        "    last_activity: 1000\n"
+        "  room-fresh:\n"
+        "    ai_session_id: uuid-fresh\n"
+        "    last_activity: 9000000000\n",
+        -1, NULL));
+
+    mgr = create_test_manager(10);
+    lc_session_manager_set_persist_dir(mgr, dir);
+    g_assert_true(lc_session_manager_load_sessions(mgr, &error));
+    g_assert_no_error(error);
+
+    s = lc_session_manager_get(mgr, "room-fresh");
+    g_assert_nonnull(s);
+    g_assert_cmpstr(lc_session_get_ai_session_id(s), ==, "uuid-fresh");
+
+    s = lc_session_manager_get_or_create(mgr, "room-old");
+    g_assert_nonnull(s);
+    g_assert_null(lc_session_get_ai_session_id(s));
+
+    g_assert_true(g_file_get_contents(path, &saved, NULL, NULL));
+    g_assert_null(strstr(saved, "uuid-old"));
+    g_assert_nonnull(strstr(saved, "uuid-fresh"));
+
+    remove_temp_dir(dir);
+}
+
+/*
+ * A row written before last_activity was stored has no clock.  It
+ * loads.  It is not treated as epoch 0, which would expire every old
+ * file at once.  created_at in the past is not that clock.
+ */
+static void
+test_session_manager_missing_activity_loads(void)
+{
+    g_autoptr(LcSessionManager) mgr = NULL;
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *dir = NULL;
+    g_autofree gchar *path = NULL;
+    LcSession *s;
+
+    dir = create_temp_dir();
+    path = g_build_filename(dir, "sessions.yaml", NULL);
+    g_assert_true(g_file_set_contents(path,
+        "sessions:\n"
+        "  room-legacy:\n"
+        "    ai_session_id: uuid-legacy\n"
+        "    created_at: 1000\n",
+        -1, NULL));
+
+    mgr = create_test_manager(10);
+    lc_session_manager_set_persist_dir(mgr, dir);
+    g_assert_true(lc_session_manager_load_sessions(mgr, &error));
+    g_assert_no_error(error);
+
+    s = lc_session_manager_get(mgr, "room-legacy");
+    g_assert_nonnull(s);
+    g_assert_cmpstr(lc_session_get_ai_session_id(s), ==, "uuid-legacy");
+    g_assert_cmpint(lc_session_get_created_at(s), ==, 1000);
+
+    remove_temp_dir(dir);
+}
+
+/*
+ * With more saved rows than max_sessions, the most recently active
+ * come back live.  File order here is oldest first, which is what a
+ * load used to keep.
+ */
+static void
+test_session_manager_load_keeps_most_recent_live(void)
+{
+    g_autoptr(LcSessionManager) mgr = NULL;
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *dir = NULL;
+    g_autofree gchar *path = NULL;
+    LcSession *s;
+
+    dir = create_temp_dir();
+    path = g_build_filename(dir, "sessions.yaml", NULL);
+    g_assert_true(g_file_set_contents(path,
+        "sessions:\n"
+        "  room-old:\n"
+        "    ai_session_id: uuid-old\n"
+        "    last_activity: 1000\n"
+        "  room-mid:\n"
+        "    ai_session_id: uuid-mid\n"
+        "    last_activity: 2000\n"
+        "  room-new:\n"
+        "    ai_session_id: uuid-new\n"
+        "    last_activity: 3000\n",
+        -1, NULL));
+
+    /* -1: nothing is expired, so this is only about which row is live */
+    mgr = lc_session_manager_new(1, -1, "sonnet",
+                                 "Test system prompt.", "/tmp");
+    lc_session_manager_set_persist_dir(mgr, dir);
+    g_assert_true(lc_session_manager_load_sessions(mgr, &error));
+    g_assert_no_error(error);
+
+    g_assert_cmpuint(lc_session_manager_get_count(mgr), ==, 1);
+    s = lc_session_manager_get(mgr, "room-new");
+    g_assert_nonnull(s);
+    g_assert_cmpstr(lc_session_get_ai_session_id(s), ==, "uuid-new");
+    g_assert_cmpint(lc_session_get_last_activity(s), ==, 3000);
+    g_assert_null(lc_session_manager_get(mgr, "room-old"));
+    g_assert_null(lc_session_manager_get(mgr, "room-mid"));
+
+    s = lc_session_manager_get_or_create(mgr, "room-old");
+    g_assert_cmpstr(lc_session_get_ai_session_id(s), ==, "uuid-old");
+    g_assert_cmpint(lc_session_get_last_activity(s), ==, 1000);
+    s = lc_session_manager_get_or_create(mgr, "room-mid");
+    g_assert_cmpstr(lc_session_get_ai_session_id(s), ==, "uuid-mid");
+    g_assert_cmpint(lc_session_get_last_activity(s), ==, 2000);
+
+    remove_temp_dir(dir);
+}
+
+/* One SQLite database shared by two managers.  Caller unrefs @db. */
+static LcSqliteDatabase *
+open_shared_session_db(
+    LcSessionManager *mgr1,
+    LcSessionManager *mgr2,
+    const gchar      *dir
+){
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *db_path = NULL;
+    LcSqliteDatabase *db;
+
+    db_path = g_build_filename(dir, "test.db", NULL);
+    db = lc_sqlite_database_new();
+    g_assert_true(lc_database_open(LC_DATABASE(db), db_path, &error));
+    g_assert_no_error(error);
+    lc_session_manager_set_database(mgr1, LC_DATABASE(db));
+    if (mgr2 != NULL)
+        lc_session_manager_set_database(mgr2, LC_DATABASE(db));
+    return db;
+}
+
+/*
+ * Removing a session deactivates its row.  The next load does not
+ * bring the conversation back.  No second save: the remove itself
+ * has to stick.
+ */
+static void
+test_session_manager_removed_not_reloaded_db(void)
+{
+    g_autoptr(LcSessionManager) mgr1 = create_test_manager(10);
+    g_autoptr(LcSessionManager) mgr2 = create_test_manager(10);
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *dir = create_temp_dir();
+    LcSqliteDatabase *db;
+    LcSession *s;
+
+    db = open_shared_session_db(mgr1, mgr2, dir);
+
+    s = lc_session_manager_get_or_create(mgr1, "room-a");
+    lc_session_set_ai_session_id(s, "uuid-removed-db");
+    g_assert_true(lc_session_manager_save_sessions(mgr1, &error));
+    g_assert_no_error(error);
+
+    lc_session_manager_remove(mgr1, "room-a");
+
+    g_assert_true(lc_session_manager_load_sessions(mgr2, &error));
+    g_assert_no_error(error);
+    s = lc_session_manager_get_or_create(mgr2, "room-a");
+    g_assert_nonnull(s);
+    g_assert_null(lc_session_get_ai_session_id(s));
+
+    g_object_unref(db);
+    remove_temp_dir(dir);
+}
+
+/*
+ * Closing a session (live, or parked) archives it and deactivates
+ * the row.  A reload starts fresh instead of resuming it.
+ */
+static void
+test_session_manager_closed_not_reloaded_db(void)
+{
+    g_autoptr(LcSessionManager) mgr1 = create_test_manager(1);
+    g_autoptr(LcSessionManager) mgr2 = create_test_manager(1);
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *dir = create_temp_dir();
+    LcSqliteDatabase *db;
+    LcSession *s;
+
+    db = open_shared_session_db(mgr1, mgr2, dir);
+
+    s = lc_session_manager_get_or_create(mgr1, "room-a");
+    lc_session_set_ai_session_id(s, "uuid-closed-db");
+    g_assert_nonnull(lc_session_manager_get_or_create(mgr1, "room-b"));
+    lc_session_set_ai_session_id(
+        lc_session_manager_get(mgr1, "room-b"), "uuid-live-db");
+    g_assert_true(lc_session_manager_save_sessions(mgr1, &error));
+    g_assert_no_error(error);
+
+    lc_session_manager_archive_session(mgr1, "room-a");
+
+    g_assert_true(lc_session_manager_load_sessions(mgr2, &error));
+    g_assert_no_error(error);
+    s = lc_session_manager_get_or_create(mgr2, "room-a");
+    g_assert_nonnull(s);
+    g_assert_null(lc_session_get_ai_session_id(s));
+
+    g_object_unref(db);
+    remove_temp_dir(dir);
+}
+
+/*
+ * File mode rewrites sessions.yaml when a session is removed or
+ * closed.  A reload without a separate save does not bring it back.
+ */
+static void
+test_session_manager_removed_not_reloaded_file(void)
+{
+    g_autoptr(LcSessionManager) mgr1 = create_test_manager(10);
+    g_autoptr(LcSessionManager) mgr2 = create_test_manager(10);
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *dir = create_temp_dir();
+    LcSession *s;
+
+    lc_session_manager_set_persist_dir(mgr1, dir);
+    lc_session_manager_set_persist_dir(mgr2, dir);
+
+    s = lc_session_manager_get_or_create(mgr1, "room-a");
+    lc_session_set_ai_session_id(s, "uuid-removed-file");
+    g_assert_true(lc_session_manager_save_sessions(mgr1, &error));
+    g_assert_no_error(error);
+
+    lc_session_manager_remove(mgr1, "room-a");
+
+    g_assert_true(lc_session_manager_load_sessions(mgr2, &error));
+    g_assert_no_error(error);
+    s = lc_session_manager_get_or_create(mgr2, "room-a");
+    g_assert_nonnull(s);
+    g_assert_null(lc_session_get_ai_session_id(s));
+
+    remove_temp_dir(dir);
+}
+
+static void
+test_session_manager_closed_not_reloaded_file(void)
+{
+    g_autoptr(LcSessionManager) mgr1 = create_test_manager(10);
+    g_autoptr(LcSessionManager) mgr2 = create_test_manager(10);
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *dir = create_temp_dir();
+    LcSession *s;
+
+    lc_session_manager_set_persist_dir(mgr1, dir);
+    lc_session_manager_set_persist_dir(mgr2, dir);
+
+    s = lc_session_manager_get_or_create(mgr1, "room-a");
+    lc_session_set_ai_session_id(s, "uuid-closed-file");
+    g_assert_true(lc_session_manager_save_sessions(mgr1, &error));
+    g_assert_no_error(error);
+
+    lc_session_manager_archive_session(mgr1, "room-a");
+
+    g_assert_true(lc_session_manager_load_sessions(mgr2, &error));
+    g_assert_no_error(error);
+    s = lc_session_manager_get_or_create(mgr2, "room-a");
+    g_assert_nonnull(s);
+    g_assert_null(lc_session_get_ai_session_id(s));
+
+    remove_temp_dir(dir);
+}
+
+/*
+ * Reaping a parked session deactivates its database row.  The next
+ * load does not resume it.  timeout 0 is a zero-length timeout, the
+ * same one the in-memory expire test uses; -1 is what disables it.
+ */
+static void
+test_session_manager_reaped_parked_not_reloaded_db(void)
+{
+    g_autoptr(LcSessionManager) mgr1 = create_test_manager(1);
+    g_autoptr(LcSessionManager) mgr2 = create_test_manager(1);
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *dir = create_temp_dir();
+    LcSqliteDatabase *db;
+    LcSession *s;
+
+    db = open_shared_session_db(mgr1, mgr2, dir);
+
+    s = lc_session_manager_get_or_create(mgr1, "room-a");
+    lc_session_set_ai_session_id(s, "uuid-reaped-db");
+    g_assert_nonnull(lc_session_manager_get_or_create(mgr1, "room-b"));
+    g_assert_true(lc_session_manager_save_sessions(mgr1, &error));
+    g_assert_no_error(error);
+
+    lc_session_manager_set_timeout_minutes(mgr1, 0);
+    g_usleep(1100 * 1000);
+    lc_session_manager_reap_expired(mgr1);
+
+    g_assert_true(lc_session_manager_load_sessions(mgr2, &error));
+    g_assert_no_error(error);
+    s = lc_session_manager_get_or_create(mgr2, "room-a");
+    g_assert_nonnull(s);
+    g_assert_null(lc_session_get_ai_session_id(s));
+
+    g_object_unref(db);
+    remove_temp_dir(dir);
+}
+
+/*
+ * A database row with no last_activity (the column is null, as every
+ * row written before it existed) loads.  It is not expired.
+ */
+static void
+test_session_manager_db_null_activity_loads(void)
+{
+    g_autoptr(LcSessionManager) mgr = create_test_manager(10);
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *dir = create_temp_dir();
+    LcSqliteDatabase *db;
+    LcSession *s;
+
+    db = open_shared_session_db(mgr, NULL, dir);
+    g_assert_true(lc_database_save_session(LC_DATABASE(db),
+        "room-legacy", "uuid-db-legacy", NULL, NULL, NULL, NULL,
+        1000, &error));
+    g_assert_no_error(error);
+
+    g_assert_true(lc_session_manager_load_sessions(mgr, &error));
+    g_assert_no_error(error);
+    s = lc_session_manager_get(mgr, "room-legacy");
+    g_assert_nonnull(s);
+    g_assert_cmpstr(lc_session_get_ai_session_id(s), ==, "uuid-db-legacy");
+
+    g_object_unref(db);
+    remove_temp_dir(dir);
+}
+
+/*
+ * The clock on the session is what the database stores.  With more
+ * saved rows than max_sessions, the newest comes back live and keeps
+ * that clock.  An older one stays parked and resumes with its own.
+ */
+static void
+test_session_manager_db_keeps_most_recent_live(void)
+{
+    g_autoptr(LcSessionManager) mgr1 = NULL;
+    g_autoptr(LcSessionManager) mgr2 = NULL;
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *dir = create_temp_dir();
+    LcSqliteDatabase *db;
+    LcSession *s;
+
+    mgr1 = lc_session_manager_new(10, -1, "sonnet",
+                                  "Test system prompt.", "/tmp");
+    mgr2 = lc_session_manager_new(1, -1, "sonnet",
+                                  "Test system prompt.", "/tmp");
+    db = open_shared_session_db(mgr1, mgr2, dir);
+
+    s = lc_session_manager_get_or_create(mgr1, "room-old");
+    lc_session_set_ai_session_id(s, "uuid-old");
+    lc_session_set_last_activity(s, 1000);
+    s = lc_session_manager_get_or_create(mgr1, "room-mid");
+    lc_session_set_ai_session_id(s, "uuid-mid");
+    lc_session_set_last_activity(s, 2000);
+    s = lc_session_manager_get_or_create(mgr1, "room-new");
+    lc_session_set_ai_session_id(s, "uuid-new");
+    lc_session_set_last_activity(s, 3000);
+
+    g_assert_true(lc_session_manager_save_sessions(mgr1, &error));
+    g_assert_no_error(error);
+
+    g_assert_true(lc_session_manager_load_sessions(mgr2, &error));
+    g_assert_no_error(error);
+
+    g_assert_cmpuint(lc_session_manager_get_count(mgr2), ==, 1);
+    s = lc_session_manager_get(mgr2, "room-new");
+    g_assert_nonnull(s);
+    g_assert_cmpstr(lc_session_get_ai_session_id(s), ==, "uuid-new");
+    g_assert_cmpint(lc_session_get_last_activity(s), ==, 3000);
+    g_assert_null(lc_session_manager_get(mgr2, "room-old"));
+
+    s = lc_session_manager_get_or_create(mgr2, "room-old");
+    g_assert_cmpstr(lc_session_get_ai_session_id(s), ==, "uuid-old");
+    g_assert_cmpint(lc_session_get_last_activity(s), ==, 1000);
+
+    g_object_unref(db);
+    remove_temp_dir(dir);
+}
+
+/*
+ * A parked session's clock is written by save.  Idle past the timeout,
+ * a reload drops it.  Omitting the clock on save would load it as now
+ * and keep it.
+ */
+static void
+test_session_manager_saved_parked_activity_dropped(void)
+{
+    g_autoptr(LcSessionManager) mgr1 = create_test_manager(1);
+    g_autoptr(LcSessionManager) mgr2 = create_test_manager(10);
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *dir = create_temp_dir();
+    LcSession *s;
+
+    lc_session_manager_set_persist_dir(mgr1, dir);
+    lc_session_manager_set_persist_dir(mgr2, dir);
+
+    s = lc_session_manager_get_or_create(mgr1, "room-old");
+    lc_session_set_ai_session_id(s, "uuid-written-old");
+    lc_session_set_last_activity(s, 1000);
+    s = lc_session_manager_get_or_create(mgr1, "room-live");
+    lc_session_set_ai_session_id(s, "uuid-written-live");
+
+    g_assert_true(lc_session_manager_save_sessions(mgr1, &error));
+    g_assert_no_error(error);
+
+    g_assert_true(lc_session_manager_load_sessions(mgr2, &error));
+    g_assert_no_error(error);
+
+    s = lc_session_manager_get(mgr2, "room-live");
+    g_assert_nonnull(s);
+    g_assert_cmpstr(lc_session_get_ai_session_id(s), ==, "uuid-written-live");
+
+    s = lc_session_manager_get_or_create(mgr2, "room-old");
+    g_assert_nonnull(s);
+    g_assert_null(lc_session_get_ai_session_id(s));
+
+    remove_temp_dir(dir);
+}
+
 
 int
 main(int argc, char *argv[])
@@ -2494,6 +2949,28 @@ main(int argc, char *argv[])
                     test_session_manager_limit_refused_waiter_freed_once);
     g_test_add_func("/session-manager/limit/max-parked-forgets-oldest",
                     test_session_manager_limit_max_parked_forgets_oldest);
+    g_test_add_func("/session-manager/limit/expired-activity-dropped-on-load",
+                    test_session_manager_expired_activity_dropped_on_load);
+    g_test_add_func("/session-manager/limit/missing-activity-loads",
+                    test_session_manager_missing_activity_loads);
+    g_test_add_func("/session-manager/limit/load-keeps-most-recent-live",
+                    test_session_manager_load_keeps_most_recent_live);
+    g_test_add_func("/session-manager/limit/removed-not-reloaded-db",
+                    test_session_manager_removed_not_reloaded_db);
+    g_test_add_func("/session-manager/limit/closed-not-reloaded-db",
+                    test_session_manager_closed_not_reloaded_db);
+    g_test_add_func("/session-manager/limit/removed-not-reloaded-file",
+                    test_session_manager_removed_not_reloaded_file);
+    g_test_add_func("/session-manager/limit/closed-not-reloaded-file",
+                    test_session_manager_closed_not_reloaded_file);
+    g_test_add_func("/session-manager/limit/reaped-parked-not-reloaded-db",
+                    test_session_manager_reaped_parked_not_reloaded_db);
+    g_test_add_func("/session-manager/limit/db-null-activity-loads",
+                    test_session_manager_db_null_activity_loads);
+    g_test_add_func("/session-manager/limit/db-keeps-most-recent-live",
+                    test_session_manager_db_keeps_most_recent_live);
+    g_test_add_func("/session-manager/limit/saved-parked-activity-dropped",
+                    test_session_manager_saved_parked_activity_dropped);
 
     return g_test_run();
 }

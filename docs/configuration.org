@@ -1100,7 +1100,7 @@ Controls AI session lifecycle and persistence.
 | Key                     | Type            | Required | Default         | Description                                                                                                                                                                                                                                                                               |
 |-------------------------+-----------------+----------+-----------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | =max_sessions=          | integer         | no       | =10=            | Maximum number of live AI sessions. At the limit, a new session key parks the least recently used idle session (no turn running or queued) to make room; the parked conversation is saved and resumed when its key speaks again. A parked conversation expires under =timeout_minutes= as it would have live. A channel message that finds every session busy waits for a slot instead of being dropped. Other callers -- cron, webhooks, heartbeat, the dashboard and the API -- still skip or refuse when every session is busy. |
-| =timeout_minutes=       | integer         | no       | =30=            | Inactivity timeout in minutes. Sessions with no activity for this long are reaped (closed and removed). The reaper runs every 60 seconds. Set to =-1= to disable expiration (sessions never timeout).                                                                                     |
+| =timeout_minutes=       | integer         | no       | =30=            | Inactivity timeout in minutes. Sessions with no activity for this long are reaped (closed and removed). The reaper runs every 60 seconds. Set to =-1= to disable expiration (sessions never timeout). =0= expires anything already idle; it does not disable expiration. The clock is stored and restored, so a restart does not start it over. |
 | =persist_dir=           | string          | no       | ---             | Directory where =sessions.yaml= is stored for session persistence across restarts. Tilde-expanded. If omitted, sessions are not persisted.                                                                                                                                                |
 | =routing_mode=          | string          | no       | ="sender-room"= | Controls how messages are mapped to AI sessions. ="sender-room"= (also accepted as the legacy ="sender_room"=) creates one session per sender per room. ="room"= creates one shared session per room (all senders share it). ="agent"= creates a single session for the whole channel -- every room and every sender shares it, which is the right shape for an orchestrator carrying one operator's intent across many conversations, at the cost of processing one message at a time. DMs fall back to per-sender in the room modes; =agent= collapses them too. Unknown values warn and default to ="sender-room"=. Changing the mode changes every session key, so existing sessions are left behind (archived, not lost) and each conversation starts a fresh context once. |
 | =command_allowed_users= | list of strings | no       | ---             | Matrix user IDs allowed to run session management commands (=!list_sessions=, =!close_session=, =!switch_session=, =!rm_session=). If omitted, these commands are hidden and unavailable to all users.                                                                                    |
@@ -1131,6 +1131,7 @@ sessions:
     room: "!room:example.com"
     prompt_preview: "Can you help me with..."
     created_at: 1740000000
+    last_activity: 1740001000
   "cron::heartbeat":
     ai_session_id: "cron-session-uuid"
 
@@ -1143,6 +1144,8 @@ session_archive:
 #+end_src
 
 The old format (plain scalar =session_key: "uuid"=) is still supported for backward compatibility and is transparently upgraded on next save.
+
+What a restart keeps. Each saved conversation keeps its =last_activity= (unix seconds). A row whose clock is already past =timeout_minutes= is dropped on load and removed from storage, whether it was live or parked. A row with no clock -- a file or database written before the field existed -- loads as now and is not expired. =timeout_minutes= of =-1= does not expire anything. =0= does. If more conversations are saved than =max_sessions=, the most recently active ones come back live and the rest parked. A session that was closed, removed or reaped is not resumed: the database row is marked inactive and left in place, and =sessions.yaml= is rewritten without it.
 
 *** Session Archive
 Closed sessions are preserved in the archive section of =sessions.yaml=. Archived sessions can be switched back to via =!switch_session=, which swaps the active AI session ID with the archived one. The session management commands (=!list_sessions=, =!close_session=, =!switch_session=, =!rm_session=) are gated by =command_allowed_users=.

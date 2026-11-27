@@ -58,13 +58,15 @@ typedef struct _LcDbInboxItem LcDbInboxItem;
  * @get_inbox_item: fetch a single inbox item by id
  * @update_inbox_item: change an item's state and/or answer
  * @delete_inbox_item: remove an item permanently
+ * @set_session_last_activity: store a session's inactivity clock
  *
  * The virtual table for the #LcDatabase interface.
  *
  * ABI note: new vfuncs are appended and @_reserved is re-grown to keep
  * headroom.  0.24.0 took four of the original eight (skill runs, token
- * usage) and 0.25.0 took the remaining four (inbox), so the pad is back
- * to eight here.
+ * usage) and 0.25.0 took the remaining four (inbox), so that pad was
+ * exhausted and was grown again afterwards.  0.30.15 appends
+ * set_session_last_activity and the pad below is six.
  *
  * Growing the pad rather than exhausting it is safe for an interface
  * vtable, which is not the same situation as an instance or class
@@ -218,8 +220,14 @@ struct _LcDatabaseInterface {
                                     gint64      id,
                                     GError    **error);
 
+    /* session inactivity clock (Since 0.30.15) */
+    gboolean (*set_session_last_activity) (LcDatabase  *self,
+                                           const gchar *session_key,
+                                           gint64       last_activity,
+                                           GError     **error);
+
     /*< private >*/
-    gpointer _reserved[7];
+    gpointer _reserved[6];
 };
 
 /* ---- Convenience wrappers ---- */
@@ -251,6 +259,30 @@ gboolean    lc_database_save_session    (LcDatabase  *self,
 GPtrArray * lc_database_load_sessions   (LcDatabase *self, GError **error);
 gboolean    lc_database_remove_session  (LcDatabase *self, const gchar *key,
                                          GError **error);
+
+/**
+ * lc_database_set_session_last_activity:
+ * @self: the database
+ * @session_key: the session row to update
+ * @last_activity: unix time, in seconds, of the last activity
+ * @error: (nullable): return location for a #GError
+ *
+ * Stores the inactivity clock on an existing session row. A row
+ * written before this column existed has no clock. Loaders treat a
+ * missing clock as "now", not as the epoch, so old rows are not all
+ * expired on the first restart after the column appears.
+ *
+ * Does not reactivate a row. lc_database_remove_session() marks a
+ * row inactive and leaves it in place so the history is still there.
+ *
+ * Returns: %TRUE if a row was updated
+ *
+ * Since: 0.30.15
+ */
+gboolean    lc_database_set_session_last_activity (LcDatabase  *self,
+                                                   const gchar *session_key,
+                                                   gint64       last_activity,
+                                                   GError     **error);
 
 /* archived sessions */
 gboolean    lc_database_save_archived_session   (LcDatabase  *self,
@@ -522,6 +554,7 @@ typedef struct {
     gchar  *room;
     gchar  *prompt_preview;
     gint64  created_at;
+    gint64  last_activity; /* unix seconds; 0 means the row has no clock */
 } LcDbSession;
 
 LcDbSession * lc_db_session_new  (const gchar *session_key,

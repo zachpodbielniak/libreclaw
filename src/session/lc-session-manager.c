@@ -10,6 +10,7 @@
 #include "libreclaw.h"
 #include "util/lc-source.h"
 #include <yaml-glib.h>
+#include <stdlib.h>
 
 #define SESSION_PERSIST_FILENAME "sessions.yaml"
 
@@ -473,6 +474,10 @@ session_is_evictable(LcSession *session)
  * key on the way in: it is still in the table until session_create()
  * copies it out, and it is the oldest row.
  */
+static void session_deactivate_row(LcSessionManager *self,
+                                    const gchar *key);
+static void session_persist_memory(LcSessionManager *self);
+
 static void
 session_cap_parked(LcSessionManager *self, const gchar *keep)
 {
@@ -503,10 +508,15 @@ session_cap_parked(LcSessionManager *self, const gchar *keep)
         if (oldest == NULL)
             break;
 
-        g_message("Parked-session cap (%u) reached: forgetting oldest "
-                  "parked session '%s'",
-                  self->max_parked, oldest);
-        g_hash_table_remove(self->parked, oldest);
+        {
+            g_autofree gchar *doomed = g_strdup(oldest);
+
+            g_message("Parked-session cap (%u) reached: forgetting oldest "
+                      "parked session '%s'",
+                      self->max_parked, doomed);
+            g_hash_table_remove(self->parked, doomed);
+            session_deactivate_row(self, doomed);
+        }
     }
 }
 
@@ -526,16 +536,21 @@ session_park(
     if (sid == NULL || sid[0] == '\0')
         return;
 
-    g_hash_table_replace(self->parked, g_strdup(session_key),
-        lc_parked_new(
-            lc_db_session_new(session_key, sid,
-                              lc_session_get_sender(session),
-                              lc_session_get_channel(session),
-                              lc_session_get_room(session),
-                              lc_session_get_prompt_preview(session),
-                              lc_session_get_created_at(session)),
-            lc_session_get_last_activity(session),
-            ++self->park_clock));
+    {
+        LcDbSession *row;
+        gint64       activity;
+
+        activity = lc_session_get_last_activity(session);
+        row = lc_db_session_new(session_key, sid,
+                                lc_session_get_sender(session),
+                                lc_session_get_channel(session),
+                                lc_session_get_room(session),
+                                lc_session_get_prompt_preview(session),
+                                lc_session_get_created_at(session));
+        row->last_activity = activity;
+        g_hash_table_replace(self->parked, g_strdup(session_key),
+            lc_parked_new(row, activity, ++self->park_clock));
+    }
 }
 
 /* Give @session what @row holds -- a parked or a persisted conversation */
@@ -554,6 +569,8 @@ session_apply_row(LcSession *session, const LcDbSession *row)
         lc_session_set_prompt_preview(session, row->prompt_preview);
     if (row->created_at > 0)
         lc_session_set_created_at(session, row->created_at);
+    if (row->last_activity > 0)
+        lc_session_set_last_activity(session, row->last_activity);
 }
 
 /*
@@ -1096,17 +1113,32 @@ lc_session_manager_remove(
     LcSessionManager *self,
     const gchar      *session_key
 ){
+    gboolean dropped = FALSE;
+
     g_return_if_fail(LC_IS_SESSION_MANAGER(self));
     g_return_if_fail(session_key != NULL);
 
     if (g_hash_table_remove(self->sessions, session_key)) {
         g_info("Session removed: '%s' (%u remaining)",
                session_key, g_hash_table_size(self->sessions));
+        dropped = TRUE;
     }
 
     /* Removed is removed: a parked conversation is not resumed either */
+    if (g_hash_table_lookup(self->parked, session_key) != NULL)
+        dropped = TRUE;
     g_hash_table_remove(self->parked, session_key);
     g_hash_table_remove(self->used, session_key);
+
+    /*
+     * The row stays in the database with active = 0.  Deleting it
+     * would drop the history lc_database_remove_session() keeps.
+     * File mode rewrites sessions.yaml from what is still in memory.
+     */
+    if (dropped) {
+        session_deactivate_row(self, session_key);
+        session_persist_memory(self);
+    }
 
     /* Its slot is free: a waiter may take it */
     session_schedule_retry(self);
@@ -1140,6 +1172,7 @@ lc_session_manager_reap_expired(LcSessionManager *self)
             g_info("Reaping expired session: '%s'", reaped_key);
             g_hash_table_iter_remove(&iter);
             g_hash_table_remove(self->used, reaped_key);
+            session_deactivate_row(self, reaped_key);
             reaped++;
             /* Emitted after removal, and on a copy of the key: the hash
              * table owns the original and has already freed it. */
@@ -1162,9 +1195,12 @@ lc_session_manager_reap_expired(LcSessionManager *self)
             if (now - p->last_activity >
                 (gint64)self->timeout_minutes * 60)
             {
-                g_info("Reaping expired parked session: '%s'",
-                       (const gchar *)key);
+                g_autofree gchar *parked_key = NULL;
+
+                parked_key = g_strdup((const gchar *)key);
+                g_info("Reaping expired parked session: '%s'", parked_key);
                 g_hash_table_iter_remove(&iter);
+                session_deactivate_row(self, parked_key);
                 reaped++;
             }
         }
@@ -1325,6 +1361,9 @@ lc_session_manager_set_max_parked(
     g_return_if_fail(LC_IS_SESSION_MANAGER(self));
     self->max_parked = max_parked;
     session_cap_parked(self, NULL);
+    /* Load calls cap too, before every row is back.  Only this setter
+     * rewrites the file, and only once memory is the full set. */
+    session_persist_memory(self);
 }
 
 guint
@@ -1491,20 +1530,29 @@ session_rows(LcSessionManager *self)
         if (sid == NULL || sid[0] == '\0')
             continue;
 
-        g_ptr_array_add(rows,
-            lc_db_session_new(
+        {
+            LcDbSession *row;
+
+            row = lc_db_session_new(
                 (const gchar *)key, sid,
                 lc_session_get_sender(session),
                 lc_session_get_channel(session),
                 lc_session_get_room(session),
                 lc_session_get_prompt_preview(session),
-                lc_session_get_created_at(session)));
+                lc_session_get_created_at(session));
+            row->last_activity = lc_session_get_last_activity(session);
+            g_ptr_array_add(rows, row);
+        }
     }
 
     g_hash_table_iter_init(&iter, self->parked);
-    while (g_hash_table_iter_next(&iter, &key, &value))
-        g_ptr_array_add(rows,
-                        lc_db_session_copy(((LcParked *)value)->row));
+    while (g_hash_table_iter_next(&iter, &key, &value)) {
+        LcParked    *parked = (LcParked *)value;
+        LcDbSession *row = lc_db_session_copy(parked->row);
+
+        row->last_activity = parked->last_activity;
+        g_ptr_array_add(rows, row);
+    }
 
     return rows;
 }
@@ -1527,11 +1575,22 @@ session_restore_row(LcSessionManager *self, const LcDbSession *row)
             if (row->ai_session_id == NULL || row->ai_session_id[0] == '\0')
                 return;
 
-            /* Restored now, as a live one's clock starts now */
-            g_hash_table_replace(self->parked, g_strdup(row->session_key),
-                lc_parked_new(lc_db_session_copy(row),
-                              g_get_real_time() / G_USEC_PER_SEC,
-                              ++self->park_clock));
+            {
+                gint64 activity;
+
+                /*
+                 * No stored clock loads as now.  Epoch 0 would expire
+                 * every old row on the first restart that reads it.
+                 */
+                activity = row->last_activity > 0
+                    ? row->last_activity
+                    : g_get_real_time() / G_USEC_PER_SEC;
+                g_hash_table_replace(self->parked,
+                    g_strdup(row->session_key),
+                    lc_parked_new(lc_db_session_copy(row),
+                                  activity,
+                                  ++self->park_clock));
+            }
             session_cap_parked(self, NULL);
             return;
         }
@@ -1541,9 +1600,152 @@ session_restore_row(LcSessionManager *self, const LcDbSession *row)
     session_apply_row(session, row);
 }
 
+typedef struct {
+    LcDbSession *row;
+    guint        index;
+} LcRestoreItem;
+
+/* Newer clocks first.  A missing clock sorts as now.  Ties keep the
+ * order the store returned, which is what older files already did. */
+static int
+restore_item_cmp(const void *a, const void *b)
+{
+    const LcRestoreItem *ia = a;
+    const LcRestoreItem *ib = b;
+    gint64 aa;
+    gint64 bb;
+
+    aa = ia->row->last_activity > 0 ? ia->row->last_activity : G_MAXINT64;
+    bb = ib->row->last_activity > 0 ? ib->row->last_activity : G_MAXINT64;
+
+    if (aa > bb)
+        return -1;
+    if (aa < bb)
+        return 1;
+    if (ia->index < ib->index)
+        return -1;
+    if (ia->index > ib->index)
+        return 1;
+    return 0;
+}
+
+/*
+ * -1 disables expiration.  0 is a zero-length timeout, the same rule
+ * the reaper uses, not a second spelling of "disabled".  A row with
+ * no stored clock is not epoch 0.
+ */
+static gboolean
+row_past_timeout(LcSessionManager *self, const LcDbSession *row)
+{
+    gint64 now;
+
+    if (self->timeout_minutes == -1 || row->last_activity <= 0)
+        return FALSE;
+
+    now = g_get_real_time() / G_USEC_PER_SEC;
+    return now - row->last_activity > (gint64)self->timeout_minutes * 60;
+}
+
+/* active = 0, not DELETE.  The row is the history of that key. */
+static void
+session_deactivate_row(LcSessionManager *self, const gchar *key)
+{
+    GError *error = NULL;
+
+    if (key == NULL)
+        return;
+    if (self->database == NULL || !lc_database_is_open(self->database))
+        return;
+
+    if (!lc_database_remove_session(self->database, key, &error)) {
+        g_warning("Could not deactivate session '%s': %s",
+                  key,
+                  error != NULL ? error->message : "unknown error");
+        g_clear_error(&error);
+    }
+}
+
+/* File mode only.  Database rows are deactivated in place. */
+static void
+session_persist_memory(LcSessionManager *self)
+{
+    GError *error = NULL;
+
+    if (self->database != NULL && lc_database_is_open(self->database))
+        return;
+    if (self->persist_dir == NULL)
+        return;
+
+    if (!lc_session_manager_save_sessions(self, &error)) {
+        g_warning("Could not rewrite sessions in %s: %s",
+                  self->persist_dir,
+                  error != NULL ? error->message : "unknown error");
+        g_clear_error(&error);
+    }
+}
+
+/*
+ * Restore @rows newest-first, up to max_sessions live and the rest
+ * parked.  A clock already past timeout_minutes is removed from
+ * storage instead of being reloaded.
+ */
+static void
+session_restore_saved(LcSessionManager *self, GPtrArray *rows)
+{
+    LcRestoreItem *items;
+    guint          i;
+    guint          n;
+    gboolean       dropped = FALSE;
+
+    n = rows->len;
+    if (n == 0)
+        return;
+
+    items = g_new(LcRestoreItem, n);
+    for (i = 0; i < n; i++) {
+        items[i].row = (LcDbSession *)g_ptr_array_index(rows, i);
+        items[i].index = i;
+    }
+    qsort(items, n, sizeof(LcRestoreItem), restore_item_cmp);
+
+    for (i = 0; i < n; i++) {
+        LcDbSession *row = items[i].row;
+
+        if (row_past_timeout(self, row)) {
+            g_info("Not restoring session '%s': idle past timeout",
+                   row->session_key);
+            session_deactivate_row(self, row->session_key);
+            dropped = TRUE;
+            continue;
+        }
+        session_restore_row(self, row);
+    }
+    g_free(items);
+
+    if (dropped)
+        session_persist_memory(self);
+}
+
 /* ========================================================================= */
 /* Database-backed persistence                                               */
 /* ========================================================================= */
+
+static gboolean
+save_one_session_row(LcDatabase *database, LcDbSession *row, GError **error)
+{
+    if (!lc_database_save_session(database,
+            row->session_key, row->ai_session_id,
+            row->sender, row->channel, row->room,
+            row->prompt_preview, row->created_at,
+            error))
+        return FALSE;
+
+    if (row->last_activity <= 0)
+        return TRUE;
+
+    return lc_database_set_session_last_activity(database,
+        row->session_key, row->last_activity, error);
+}
 
 static gboolean
 save_sessions_to_db(LcSessionManager *self, GError **error)
@@ -1555,11 +1757,7 @@ save_sessions_to_db(LcSessionManager *self, GError **error)
     for (i = 0; i < rows->len; i++) {
         LcDbSession *row = (LcDbSession *)g_ptr_array_index(rows, i);
 
-        if (!lc_database_save_session(self->database,
-                row->session_key, row->ai_session_id,
-                row->sender, row->channel, row->room,
-                row->prompt_preview, row->created_at,
-                error))
+        if (!save_one_session_row(self->database, row, error))
             return FALSE;
     }
 
@@ -1594,9 +1792,7 @@ load_sessions_from_db(LcSessionManager *self, GError **error)
     if (rows == NULL)
         return FALSE;
 
-    for (i = 0; i < rows->len; i++)
-        session_restore_row(self,
-                            (LcDbSession *)g_ptr_array_index(rows, i));
+    session_restore_saved(self, rows);
 
     g_info("Restored %u session(s) from database (%u parked)",
            rows->len, g_hash_table_size(self->parked));
@@ -1708,10 +1904,7 @@ save_snapshot_thread_func(
 
         row = (LcDbSession *)g_ptr_array_index(snap->sessions, i);
 
-        if (!lc_database_save_session(snap->database,
-                row->session_key, row->ai_session_id,
-                row->sender, row->channel, row->room,
-                row->prompt_preview, row->created_at, &error))
+        if (!save_one_session_row(snap->database, row, &error))
         {
             g_task_return_error(task, error);
             return;
@@ -1820,6 +2013,9 @@ lc_session_manager_save_sessions(
         if (row->created_at > 0)
             yaml_mapping_set_int_member(entry, "created_at",
                                         row->created_at);
+        if (row->last_activity > 0)
+            yaml_mapping_set_int_member(entry, "last_activity",
+                                        row->last_activity);
 
         yaml_mapping_set_mapping_member(sessions_map, row->session_key,
                                          entry);
@@ -2032,8 +2228,12 @@ lc_session_manager_load_sessions(
     if (sessions_node != NULL &&
         yaml_node_get_node_type(sessions_node) == YAML_NODE_MAPPING)
     {
+        g_autoptr(GPtrArray) loaded = NULL;
+
         sessions_map = yaml_node_get_mapping(sessions_node);
         count = yaml_mapping_get_size(sessions_map);
+        loaded = g_ptr_array_new_with_free_func(
+            (GDestroyNotify)lc_db_session_free);
 
         for (i = 0; i < count; i++) {
             const gchar *session_key;
@@ -2066,13 +2266,17 @@ lc_session_manager_load_sessions(
                     yaml_mapping_has_member(entry, "created_at")
                         ? yaml_mapping_get_int_member(entry, "created_at")
                         : 0);
+                if (yaml_mapping_has_member(entry, "last_activity"))
+                    row->last_activity = yaml_mapping_get_int_member(
+                        entry, "last_activity");
             }
 
             if (row == NULL)
                 continue;
-            session_restore_row(self, row);
-            lc_db_session_free(row);
+            g_ptr_array_add(loaded, row);
         }
+
+        session_restore_saved(self, loaded);
 
         g_info("Restored %u session(s) from %s (%u parked)", count,
                filepath, g_hash_table_size(self->parked));
@@ -2173,6 +2377,8 @@ lc_session_manager_archive_session(
         g_info("Session '%s': archived parked AI session '%s'",
                session_key, row->ai_session_id);
         g_hash_table_remove(self->parked, session_key);
+        session_deactivate_row(self, session_key);
+        session_persist_memory(self);
         return;
     }
 
@@ -2187,9 +2393,14 @@ lc_session_manager_archive_session(
             lc_session_get_created_at(session),
             g_get_real_time() / G_USEC_PER_SEC));
 
-    lc_session_set_ai_session_id(session, NULL);
-
+    /*
+     * Log before the clear.  set_ai_session_id() frees the string
+     * @sid points at.
+     */
     g_info("Session '%s': archived AI session '%s'", session_key, sid);
+    lc_session_set_ai_session_id(session, NULL);
+    session_deactivate_row(self, session_key);
+    session_persist_memory(self);
 }
 
 /*
@@ -2290,6 +2501,8 @@ lc_session_manager_remove_archived(
                 lc_session_set_ai_session_id(session, NULL);
                 g_info("Cleared active session '%s' (UUID '%s')",
                        (const gchar *)key, ai_session_id);
+                session_deactivate_row(self, (const gchar *)key);
+                session_persist_memory(self);
                 return TRUE;
             }
         }
@@ -2306,9 +2519,14 @@ lc_session_manager_remove_archived(
             LcDbSession *row = ((LcParked *)value)->row;
 
             if (g_strcmp0(row->ai_session_id, ai_session_id) == 0) {
+                g_autofree gchar *parked_key = NULL;
+
+                parked_key = g_strdup((const gchar *)key);
                 g_info("Removed parked session '%s' (UUID '%s')",
-                       (const gchar *)key, ai_session_id);
+                       parked_key, ai_session_id);
                 g_hash_table_iter_remove(&iter);
+                session_deactivate_row(self, parked_key);
+                session_persist_memory(self);
                 return TRUE;
             }
         }

@@ -137,6 +137,44 @@ lc_database_remove_session(
     return iface->remove_session(self, session_key, error);
 }
 
+/*
+ * lc_database_set_session_last_activity:
+ * @self: the database
+ * @session_key: the session row to update
+ * @last_activity: unix time, in seconds, of the last activity
+ * @error: (nullable): return location for a #GError
+ *
+ * Stores the inactivity clock on an existing session row. A row
+ * written before this column existed has no clock. Loaders treat a
+ * missing clock as "now", not as the epoch, so old rows are not all
+ * expired on the first restart after the column appears.
+ *
+ * Does not reactivate a row. lc_database_remove_session() marks a
+ * row inactive and leaves it in place so the history is still there.
+ *
+ * Returns: %TRUE if a row was updated
+ *
+ * Since: 0.30.15
+ */
+gboolean
+lc_database_set_session_last_activity(
+    LcDatabase  *self,
+    const gchar *session_key,
+    gint64       last_activity,
+    GError     **error
+){
+    LcDatabaseInterface *iface;
+
+    g_return_val_if_fail(LC_IS_DATABASE(self), FALSE);
+    g_return_val_if_fail(session_key != NULL, FALSE);
+
+    iface = LC_DATABASE_GET_IFACE(self);
+    g_return_val_if_fail(iface->set_session_last_activity != NULL, FALSE);
+
+    return iface->set_session_last_activity(self, session_key,
+                                            last_activity, error);
+}
+
 /* ---- archived sessions ---- */
 
 gboolean

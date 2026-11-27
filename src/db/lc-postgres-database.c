@@ -25,7 +25,8 @@ static const gchar *SCHEMA_SQL =
     "    room           TEXT,\n"
     "    prompt_preview TEXT,\n"
     "    created_at     BIGINT,\n"
-    "    active         INTEGER DEFAULT 1\n"
+    "    active         INTEGER DEFAULT 1,\n"
+    "    last_activity  BIGINT\n"
     ");\n"
     "\n"
     "CREATE TABLE IF NOT EXISTS archived_sessions (\n"
@@ -389,6 +390,43 @@ postgres_open(LcDatabase *base, const gchar *connstr, GError **error)
     }
     PQclear(res);
 
+    /*
+     * last_activity arrived after the sessions table.  CREATE TABLE
+     * IF NOT EXISTS does not add a column to a database that already
+     * has the table.  NULL loads as "now", not as the epoch.
+     */
+    res = PQexec(self->conn,
+        "SELECT 1 FROM information_schema.columns "
+        "WHERE table_schema = current_schema() "
+        "  AND table_name = 'sessions' "
+        "  AND column_name = 'last_activity'");
+    if (PQresultStatus(res) != PGRES_TUPLES_OK) {
+        g_set_error(error, LC_ERROR, LC_ERROR_DATABASE,
+                    "Failed to inspect sessions columns: %s",
+                    PQerrorMessage(self->conn));
+        PQclear(res);
+        PQfinish(self->conn);
+        self->conn = NULL;
+        g_mutex_unlock(&self->lock);
+        return FALSE;
+    }
+    if (PQntuples(res) == 0) {
+        PQclear(res);
+        res = PQexec(self->conn,
+            "ALTER TABLE sessions ADD COLUMN last_activity BIGINT");
+        if (PQresultStatus(res) != PGRES_COMMAND_OK) {
+            g_set_error(error, LC_ERROR, LC_ERROR_DATABASE,
+                        "Failed to add sessions.last_activity: %s",
+                        PQerrorMessage(self->conn));
+            PQclear(res);
+            PQfinish(self->conn);
+            self->conn = NULL;
+            g_mutex_unlock(&self->lock);
+            return FALSE;
+        }
+    }
+    PQclear(res);
+
     g_info("PostgreSQL database opened: %s",
            PQhost(self->conn) ? PQhost(self->conn) : "(local)");
 
@@ -531,7 +569,7 @@ postgres_load_sessions(LcDatabase *base, GError **error)
     g_mutex_lock(&self->lock);
     res = pg_exec_params(self,
         "SELECT session_key, ai_session_id, sender, channel, room, "
-        "       prompt_preview, created_at "
+        "       prompt_preview, created_at, last_activity "
         "FROM sessions WHERE active = 1",
         0, NULL, NULL, NULL, NULL, 0);
 
@@ -547,14 +585,20 @@ postgres_load_sessions(LcDatabase *base, GError **error)
         (GDestroyNotify)lc_db_session_free);
 
     for (ri = 0; ri < ntuples; ri++) {
-        g_ptr_array_add(rows, lc_db_session_new(
+        LcDbSession *row;
+
+        row = lc_db_session_new(
             pg_getval(res, ri, 0),
             pg_getval(res, ri, 1),
             pg_getval(res, ri, 2),
             pg_getval(res, ri, 3),
             pg_getval(res, ri, 4),
             pg_getval(res, ri, 5),
-            g_ascii_strtoll(PQgetvalue(res, ri, 6), NULL, 10)));
+            g_ascii_strtoll(PQgetvalue(res, ri, 6), NULL, 10));
+        if (!PQgetisnull(res, ri, 7))
+            row->last_activity = g_ascii_strtoll(
+                PQgetvalue(res, ri, 7), NULL, 10);
+        g_ptr_array_add(rows, row);
     }
 
     PQclear(res);
@@ -584,6 +628,51 @@ postgres_remove_session(
 
     if (PQresultStatus(res) != PGRES_COMMAND_OK) {
         set_pg_error(error, self->conn, "remove_session");
+        PQclear(res);
+        g_mutex_unlock(&self->lock);
+        return FALSE;
+    }
+
+    PQclear(res);
+    g_mutex_unlock(&self->lock);
+    return TRUE;
+}
+
+static gboolean
+postgres_set_session_last_activity(
+    LcDatabase  *base,
+    const gchar *session_key,
+    gint64       last_activity,
+    GError     **error
+){
+    LcPostgresDatabase *self = LC_POSTGRES_DATABASE(base);
+    PGresult           *res;
+    g_autofree gchar   *activity = NULL;
+    const gchar        *params[2];
+    const gchar        *tuples;
+
+    g_return_val_if_fail(self->conn != NULL, FALSE);
+
+    activity = g_strdup_printf("%" G_GINT64_FORMAT, last_activity);
+    params[0] = activity;
+    params[1] = session_key;
+
+    g_mutex_lock(&self->lock);
+    res = pg_exec_params(self,
+        "UPDATE sessions SET last_activity = $1 WHERE session_key = $2",
+        2, NULL, params, NULL, NULL, 0);
+
+    if (PQresultStatus(res) != PGRES_COMMAND_OK) {
+        set_pg_error(error, self->conn, "set_session_last_activity");
+        PQclear(res);
+        g_mutex_unlock(&self->lock);
+        return FALSE;
+    }
+
+    tuples = PQcmdTuples(res);
+    if (tuples == NULL || tuples[0] == '\0' || g_strcmp0(tuples, "0") == 0) {
+        g_set_error(error, LC_ERROR, LC_ERROR_API_NOT_FOUND,
+                    "No session with key '%s'", session_key);
         PQclear(res);
         g_mutex_unlock(&self->lock);
         return FALSE;
@@ -1751,6 +1840,7 @@ lc_postgres_database_iface_init(LcDatabaseInterface *iface)
     iface->save_session    = postgres_save_session;
     iface->load_sessions   = postgres_load_sessions;
     iface->remove_session  = postgres_remove_session;
+    iface->set_session_last_activity = postgres_set_session_last_activity;
 
     iface->save_archived_session    = postgres_save_archived_session;
     iface->load_archived_sessions   = postgres_load_archived_sessions;

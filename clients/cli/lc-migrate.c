@@ -886,6 +886,14 @@ lc_migrate_run(
                         s->session_key, error->message);
             goto cleanup_both;
         }
+        if (s->last_activity > 0 &&
+            !lc_database_set_session_last_activity(target_db,
+                    s->session_key, s->last_activity, &error))
+        {
+            g_printerr("migrate: failed to save activity for '%s': %s\n",
+                        s->session_key, error->message);
+            goto cleanup_both;
+        }
     }
 
     /* Archived sessions */

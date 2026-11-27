@@ -218,11 +218,21 @@ Nothing in =src/= constructs one. The routing and session paths pass session key
   drops the notice.  =session.max_parked= (default 0, unlimited) forgets
   the oldest parked row when a park would exceed it, except the row a
   resume is about to take back.  A parked conversation
-  expires under =timeout_minutes= on the clock it had live.  On load, saved
-  conversations beyond the limit are restored parked rather than live; an
-  entry with no conversation is not parked.
+  expires under =timeout_minutes= on the clock it had live.  That clock
+  is saved with the row (YAML =last_activity=, and the same column in
+  the database).  A restart does not start it over.  On load, a row
+  already idle past =timeout_minutes= is removed from storage and not
+  restored.  =-1= disables that.  =0= is a zero-length timeout, not a
+  second way to disable it.  A row with no stored clock loads as now,
+  which is what a file written before the clock was stored does.  When
+  more rows are saved than =max_sessions=, the most recently active
+  =max_sessions= come back live and the rest parked.  A row with no
+  conversation is not parked.  Close, remove and reap mark the database
+  row inactive (the row stays, so the history stays) and rewrite
+  =sessions.yaml= from what is still held, so an ended conversation
+  does not come back on the next start.
 - Periodic reap timer (every 60 seconds) for expired sessions
-- Persistence to/from =sessions.yaml= via yaml-glib (enriched format with conversation metadata: sender, channel, room, prompt preview, creation time)
+- Persistence to/from =sessions.yaml= via yaml-glib (enriched format with conversation metadata: sender, channel, room, prompt preview, creation time, last activity)
 - Session archive for closed sessions (archive/restore/remove)
 - Get-or-create semantics
 
