@@ -338,8 +338,11 @@ lc_session_manager_set_persist_dir(
  * @self: an #LcSessionManager
  * @error: (nullable): return location for a #GError, or %NULL
  *
- * Persists the current session-key-to-AI-session-ID mapping to disk
- * as a YAML file in the configured persist_dir.
+ * Persists the current session-key-to-AI-session-ID mapping. When a
+ * database is set, the rows go there; otherwise they go to a YAML file
+ * in the configured persist_dir. The write carries a new persist
+ * generation. A snapshot taken before a session was closed, removed or
+ * reaped does not mark that session active again.
  *
  * Returns: %TRUE on success, %FALSE on error
  */
@@ -356,9 +359,13 @@ lc_session_manager_save_sessions(
  * @callback: (scope async) (closure user_data): callback to invoke when done
  * @user_data: user data for @callback
  *
- * Asynchronously persists sessions. When a database is configured
- * the SQLite writes run in a worker thread so the main loop is not
- * blocked. Falls back to synchronous YAML when no database is set.
+ * Snapshots sessions on the calling thread, then writes them from a
+ * worker. The database and the sessions.yaml file both take that path,
+ * so the caller is not blocked on the write. A deactivation that runs
+ * after the snapshot has a newer persist generation, and the worker's
+ * write does not put that session back. With neither a database nor a
+ * persist directory, the call finishes on this thread and the callback
+ * runs before the function returns.
  */
 void
 lc_session_manager_save_sessions_async(

@@ -59,6 +59,10 @@ typedef struct _LcDbInboxItem LcDbInboxItem;
  * @update_inbox_item: change an item's state and/or answer
  * @delete_inbox_item: remove an item permanently
  * @set_session_last_activity: store a session's inactivity clock
+ * @save_session_generation: persist a session if @generation is newer
+ * @deactivate_session_generation: mark a session inactive at @generation
+ * @persist_generation_floor: highest generation already stored
+ * @replace_archived_generation: replace the archive if @generation is newer
  *
  * The virtual table for the #LcDatabase interface.
  *
@@ -66,7 +70,8 @@ typedef struct _LcDbInboxItem LcDbInboxItem;
  * headroom.  0.24.0 took four of the original eight (skill runs, token
  * usage) and 0.25.0 took the remaining four (inbox), so that pad was
  * exhausted and was grown again afterwards.  0.30.14 appends
- * set_session_last_activity and the pad below is six.
+ * set_session_last_activity, then the generation-checked session
+ * writes, and the pad below is two.
  *
  * Growing the pad rather than exhausting it is safe for an interface
  * vtable, which is not the same situation as an instance or class
@@ -226,8 +231,37 @@ struct _LcDatabaseInterface {
                                            gint64       last_activity,
                                            GError     **error);
 
+    /*
+     * Generation-checked session writes (Since 0.30.14).  A snapshot
+     * applies only while its generation is still the newest one stored
+     * for that row, so a deactivation that landed after the snapshot
+     * was taken is not undone when the worker writes.
+     */
+    gboolean (*save_session_generation) (LcDatabase  *self,
+                                         const gchar *session_key,
+                                         const gchar *ai_session_id,
+                                         const gchar *sender,
+                                         const gchar *channel,
+                                         const gchar *room,
+                                         const gchar *prompt_preview,
+                                         gint64       created_at,
+                                         gint64       last_activity,
+                                         gint64       generation,
+                                         GError     **error);
+    gboolean (*deactivate_session_generation) (LcDatabase  *self,
+                                               const gchar *session_key,
+                                               gint64       generation,
+                                               GError     **error);
+    gboolean (*persist_generation_floor) (LcDatabase *self,
+                                          gint64     *generation,
+                                          GError    **error);
+    gboolean (*replace_archived_generation) (LcDatabase *self,
+                                             GPtrArray  *rows,
+                                             gint64      generation,
+                                             GError    **error);
+
     /*< private >*/
-    gpointer _reserved[6];
+    gpointer _reserved[2];
 };
 
 /* ---- Convenience wrappers ---- */
@@ -283,6 +317,113 @@ gboolean    lc_database_set_session_last_activity (LcDatabase  *self,
                                                    const gchar *session_key,
                                                    gint64       last_activity,
                                                    GError     **error);
+
+/**
+ * lc_database_save_session_generation:
+ * @self: the database
+ * @session_key: the session key
+ * @ai_session_id: (nullable): the AI session id
+ * @sender: (nullable): the sender
+ * @channel: (nullable): the channel
+ * @room: (nullable): the room
+ * @prompt_preview: (nullable): a short preview of the prompt
+ * @created_at: unix time the session was created, or 0
+ * @last_activity: unix time of the last activity, or 0 to leave a stored clock unchanged
+ * @generation: the persist generation of this write
+ * @error: (nullable): return location for a #GError
+ *
+ * Inserts or updates a session row and marks it active, but only when
+ * @generation is strictly newer than the generation stored on the row.
+ * A deactivation, or a later save, that already committed a higher
+ * generation is left as it is: this write does not set active back to
+ * 1 and does not replace the newer columns.
+ *
+ * A row that does not exist yet is inserted at @generation. A
+ * deactivation of a key that has no row yet inserts an inactive row at
+ * a newer generation, so this insert cannot recreate it afterwards.
+ *
+ * Returns: %TRUE if the statement succeeded, including when the row was
+ * left unchanged because a newer generation was already stored
+ *
+ * Since: 0.30.14
+ */
+gboolean    lc_database_save_session_generation (LcDatabase  *self,
+                                                 const gchar *session_key,
+                                                 const gchar *ai_session_id,
+                                                 const gchar *sender,
+                                                 const gchar *channel,
+                                                 const gchar *room,
+                                                 const gchar *prompt_preview,
+                                                 gint64       created_at,
+                                                 gint64       last_activity,
+                                                 gint64       generation,
+                                                 GError     **error);
+
+/**
+ * lc_database_deactivate_session_generation:
+ * @self: the database
+ * @session_key: the session key
+ * @generation: the persist generation of this deactivation
+ * @error: (nullable): return location for a #GError
+ *
+ * Marks the session inactive without deleting it, and stores
+ * @generation on the row. A save whose generation is older does not
+ * make the row active again. When no row exists yet, an inactive row
+ * is inserted so a snapshot that has not been written cannot create an
+ * active one afterwards.
+ *
+ * Does nothing to a row whose stored generation is already newer.
+ *
+ * Returns: %TRUE if the statement succeeded, including when the row was
+ * left unchanged
+ *
+ * Since: 0.30.14
+ */
+gboolean    lc_database_deactivate_session_generation (LcDatabase  *self,
+                                                       const gchar *session_key,
+                                                       gint64       generation,
+                                                       GError     **error);
+
+/**
+ * lc_database_persist_generation_floor:
+ * @self: the database
+ * @generation: (out): the highest generation already stored
+ * @error: (nullable): return location for a #GError
+ *
+ * The greater of the highest sessions.generation and the archive
+ * generation. A process that has just opened the database starts its
+ * counter above this, so a new save is newer than every row already
+ * stored.
+ *
+ * Returns: %TRUE if the query succeeded
+ *
+ * Since: 0.30.14
+ */
+gboolean    lc_database_persist_generation_floor (LcDatabase *self,
+                                                  gint64     *generation,
+                                                  GError    **error);
+
+/**
+ * lc_database_replace_archived_generation:
+ * @self: the database
+ * @rows: (nullable) (element-type LcDbArchivedSession) (transfer none): the archive to store
+ * @generation: the persist generation of this archive
+ * @error: (nullable): return location for a #GError
+ *
+ * Replaces every archived-session row with @rows when @generation is
+ * strictly newer than the archive generation already stored. An older
+ * snapshot does not delete rows written by a later save. The check and
+ * the replace commit together.
+ *
+ * Returns: %TRUE if the statement succeeded, including when nothing was
+ * written because a newer generation was already stored
+ *
+ * Since: 0.30.14
+ */
+gboolean    lc_database_replace_archived_generation (LcDatabase *self,
+                                                     GPtrArray  *rows,
+                                                     gint64      generation,
+                                                     GError    **error);
 
 /* archived sessions */
 gboolean    lc_database_save_archived_session   (LcDatabase  *self,

@@ -25,7 +25,8 @@ static const gchar *SCHEMA_SQL =
     "    prompt_preview TEXT,\n"
     "    created_at     INTEGER,\n"
     "    active         INTEGER DEFAULT 1,\n"
-    "    last_activity  INTEGER\n"
+    "    last_activity  INTEGER,\n"
+    "    generation     INTEGER NOT NULL DEFAULT 0\n"
     ");\n"
     "\n"
     "CREATE TABLE IF NOT EXISTS archived_sessions (\n"
@@ -241,6 +242,28 @@ sqlite_open(LcDatabase *base, const gchar *path, GError **error)
         if (rc != SQLITE_OK) {
             g_set_error(error, LC_ERROR, LC_ERROR_CONFIG_IO,
                         "Failed to add sessions.last_activity: %s",
+                        errmsg);
+            sqlite3_free(errmsg);
+            sqlite3_close(self->db);
+            self->db = NULL;
+            return FALSE;
+        }
+    }
+
+    /*
+     * generation is the persist counter a save or a deactivation
+     * stamps on the row.  An older snapshot's upsert loses to it.
+     * NULL is not a generation: the column is NOT NULL so a missing
+     * value compares as 0, which is older than every real write.
+     */
+    if (!sqlite_sessions_have_column(self->db, "generation")) {
+        rc = sqlite3_exec(self->db,
+            "ALTER TABLE sessions ADD COLUMN generation "
+            "INTEGER NOT NULL DEFAULT 0",
+            NULL, NULL, &errmsg);
+        if (rc != SQLITE_OK) {
+            g_set_error(error, LC_ERROR, LC_ERROR_CONFIG_IO,
+                        "Failed to add sessions.generation: %s",
                         errmsg);
             sqlite3_free(errmsg);
             sqlite3_close(self->db);
@@ -1630,6 +1653,321 @@ sqlite_delete_inbox_item(LcDatabase *base, gint64 id, GError **error)
     return TRUE;
 }
 
+#define ARCHIVE_GENERATION_KEY "session_archive_generation"
+
+static const gchar *PERSIST_GENERATION_FLOOR_SQL =
+    "SELECT MAX(v) FROM ("
+    "  SELECT COALESCE(MAX(generation), 0) AS v FROM sessions"
+    "  UNION ALL"
+    "  SELECT COALESCE(MAX(CAST(value AS INTEGER)), 0) AS v"
+    "  FROM metadata WHERE key = '" ARCHIVE_GENERATION_KEY "'"
+    ")";
+
+static void
+sqlite_rollback(sqlite3 *db)
+{
+    sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
+}
+
+static gboolean
+sqlite_read_archive_generation(sqlite3 *db, gint64 *generation, GError **error)
+{
+    sqlite3_stmt *stmt = NULL;
+    gint          rc;
+
+    rc = sqlite3_prepare_v2(db,
+        "SELECT CAST(value AS INTEGER) FROM metadata WHERE key = ?",
+        -1, &stmt, NULL);
+    if (rc != SQLITE_OK)
+        return set_sqlite_error(error, db, "archive generation prepare");
+
+    sqlite3_bind_text(stmt, 1, ARCHIVE_GENERATION_KEY, -1, SQLITE_STATIC);
+
+    *generation = 0;
+    rc = sqlite3_step(stmt);
+    if (rc == SQLITE_ROW)
+        *generation = sqlite3_column_int64(stmt, 0);
+    sqlite3_finalize(stmt);
+
+    if (rc != SQLITE_ROW && rc != SQLITE_DONE)
+        return set_sqlite_error(error, db, "archive generation step");
+
+    return TRUE;
+}
+
+static gboolean
+sqlite_write_archive_generation(sqlite3 *db, gint64 generation, GError **error)
+{
+    sqlite3_stmt *stmt = NULL;
+    gint          rc;
+    gchar         text[32];
+
+    g_snprintf(text, sizeof(text), "%" G_GINT64_FORMAT, generation);
+
+    rc = sqlite3_prepare_v2(db,
+        "INSERT INTO metadata (key, value) VALUES (?, ?) "
+        "ON CONFLICT(key) DO UPDATE SET value = excluded.value "
+        "WHERE CAST(metadata.value AS INTEGER) < CAST(excluded.value AS INTEGER)",
+        -1, &stmt, NULL);
+    if (rc != SQLITE_OK)
+        return set_sqlite_error(error, db, "archive generation write prepare");
+
+    sqlite3_bind_text(stmt, 1, ARCHIVE_GENERATION_KEY, -1, SQLITE_STATIC);
+    sqlite3_bind_text(stmt, 2, text, -1, SQLITE_TRANSIENT);
+
+    rc = sqlite3_step(stmt);
+    sqlite3_finalize(stmt);
+
+    if (rc != SQLITE_DONE)
+        return set_sqlite_error(error, db, "archive generation write step");
+
+    return TRUE;
+}
+
+/*
+ * Applies only when generation is newer than the stored row.  A lost
+ * comparison is success: the newer row stays, including one a
+ * deactivation has already marked inactive.
+ */
+static gboolean
+sqlite_save_session_generation(
+    LcDatabase  *base,
+    const gchar *session_key,
+    const gchar *ai_session_id,
+    const gchar *sender,
+    const gchar *channel,
+    const gchar *room,
+    const gchar *prompt_preview,
+    gint64       created_at,
+    gint64       last_activity,
+    gint64       generation,
+    GError     **error
+){
+    LcSqliteDatabase *self = LC_SQLITE_DATABASE(base);
+    sqlite3_stmt     *stmt = NULL;
+    gint              rc;
+
+    g_return_val_if_fail(self->db != NULL, FALSE);
+
+    rc = sqlite3_prepare_v2(self->db,
+        "INSERT INTO sessions "
+        "(session_key, ai_session_id, sender, channel, room, "
+        " prompt_preview, created_at, active, generation, last_activity) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?) "
+        "ON CONFLICT(session_key) DO UPDATE SET "
+        "  ai_session_id  = excluded.ai_session_id, "
+        "  sender         = excluded.sender, "
+        "  channel        = excluded.channel, "
+        "  room           = excluded.room, "
+        "  prompt_preview = excluded.prompt_preview, "
+        "  created_at     = excluded.created_at, "
+        "  active         = 1, "
+        "  generation     = excluded.generation, "
+        "  last_activity  = CASE "
+        "      WHEN excluded.last_activity IS NULL THEN sessions.last_activity "
+        "      ELSE excluded.last_activity "
+        "  END "
+        "WHERE COALESCE(sessions.generation, 0) < excluded.generation",
+        -1, &stmt, NULL);
+    if (rc != SQLITE_OK)
+        return set_sqlite_error(error, self->db,
+                                "save_session_generation prepare");
+
+    sqlite3_bind_text(stmt, 1, null_safe(session_key), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 2, null_safe(ai_session_id), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 3, null_safe(sender), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 4, null_safe(channel), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 5, null_safe(room), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 6, null_safe(prompt_preview), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(stmt, 7, created_at);
+    sqlite3_bind_int64(stmt, 8, generation);
+    if (last_activity > 0)
+        sqlite3_bind_int64(stmt, 9, last_activity);
+    else
+        sqlite3_bind_null(stmt, 9);
+
+    rc = sqlite3_step(stmt);
+    sqlite3_finalize(stmt);
+
+    if (rc != SQLITE_DONE)
+        return set_sqlite_error(error, self->db,
+                                "save_session_generation step");
+
+    return TRUE;
+}
+
+/*
+ * Inactive tombstone at this generation.  The INSERT covers a key that
+ * has never been written: a later snapshot must not be the statement
+ * that creates the row as active.
+ */
+static gboolean
+sqlite_deactivate_session_generation(
+    LcDatabase  *base,
+    const gchar *session_key,
+    gint64       generation,
+    GError     **error
+){
+    LcSqliteDatabase *self = LC_SQLITE_DATABASE(base);
+    sqlite3_stmt     *stmt = NULL;
+    gint              rc;
+
+    g_return_val_if_fail(self->db != NULL, FALSE);
+
+    rc = sqlite3_prepare_v2(self->db,
+        "INSERT INTO sessions "
+        "(session_key, ai_session_id, active, generation) "
+        "VALUES (?, '', 0, ?) "
+        "ON CONFLICT(session_key) DO UPDATE SET "
+        "  active     = 0, "
+        "  generation = excluded.generation "
+        "WHERE COALESCE(sessions.generation, 0) < excluded.generation",
+        -1, &stmt, NULL);
+    if (rc != SQLITE_OK)
+        return set_sqlite_error(error, self->db,
+                                "deactivate_session_generation prepare");
+
+    sqlite3_bind_text(stmt, 1, session_key, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(stmt, 2, generation);
+
+    rc = sqlite3_step(stmt);
+    sqlite3_finalize(stmt);
+
+    if (rc != SQLITE_DONE)
+        return set_sqlite_error(error, self->db,
+                                "deactivate_session_generation step");
+
+    return TRUE;
+}
+
+static gboolean
+sqlite_persist_generation_floor(
+    LcDatabase *base,
+    gint64     *generation,
+    GError    **error
+){
+    LcSqliteDatabase *self = LC_SQLITE_DATABASE(base);
+    sqlite3_stmt     *stmt = NULL;
+    gint              rc;
+
+    g_return_val_if_fail(self->db != NULL, FALSE);
+    g_return_val_if_fail(generation != NULL, FALSE);
+
+    rc = sqlite3_prepare_v2(self->db, PERSIST_GENERATION_FLOOR_SQL,
+                            -1, &stmt, NULL);
+    if (rc != SQLITE_OK)
+        return set_sqlite_error(error, self->db,
+                                "persist_generation_floor prepare");
+
+    rc = sqlite3_step(stmt);
+    if (rc == SQLITE_ROW)
+        *generation = sqlite3_column_int64(stmt, 0);
+    else
+        *generation = 0;
+    sqlite3_finalize(stmt);
+
+    if (rc != SQLITE_ROW && rc != SQLITE_DONE)
+        return set_sqlite_error(error, self->db,
+                                "persist_generation_floor step");
+
+    return TRUE;
+}
+
+static gboolean
+sqlite_insert_archived_row(LcSqliteDatabase *self, LcDbArchivedSession *row,
+                           GError **error)
+{
+    sqlite3_stmt *stmt = NULL;
+    gint          rc;
+
+    rc = sqlite3_prepare_v2(self->db,
+        "INSERT INTO archived_sessions "
+        "(key, ai_session_id, prompt_preview, created_at, closed_at) "
+        "VALUES (?, ?, ?, ?, ?)",
+        -1, &stmt, NULL);
+    if (rc != SQLITE_OK)
+        return set_sqlite_error(error, self->db,
+                                "replace_archived insert prepare");
+
+    sqlite3_bind_text(stmt, 1, null_safe(row->key), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 2, null_safe(row->ai_session_id), -1,
+                      SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 3, null_safe(row->prompt_preview), -1,
+                      SQLITE_TRANSIENT);
+    sqlite3_bind_int64(stmt, 4, row->created_at);
+    sqlite3_bind_int64(stmt, 5, row->closed_at);
+
+    rc = sqlite3_step(stmt);
+    sqlite3_finalize(stmt);
+
+    if (rc != SQLITE_DONE)
+        return set_sqlite_error(error, self->db,
+                                "replace_archived insert step");
+
+    return TRUE;
+}
+
+/*
+ * BEGIN IMMEDIATE so a newer save cannot delete between the generation
+ * check and the replace.  The lock is SQLite's, taken inside this call.
+ */
+static gboolean
+sqlite_replace_archived_generation(
+    LcDatabase *base,
+    GPtrArray  *rows,
+    gint64      generation,
+    GError    **error
+){
+    LcSqliteDatabase *self = LC_SQLITE_DATABASE(base);
+    gint64            stored = 0;
+    guint             i;
+
+    g_return_val_if_fail(self->db != NULL, FALSE);
+
+    if (!sqlite_exec(base, "BEGIN IMMEDIATE", error))
+        return FALSE;
+
+    if (!sqlite_read_archive_generation(self->db, &stored, error)) {
+        sqlite_rollback(self->db);
+        return FALSE;
+    }
+
+    /* A later save or a later snapshot already published the archive. */
+    if (stored >= generation) {
+        sqlite_rollback(self->db);
+        return TRUE;
+    }
+
+    if (!sqlite_exec(base, "DELETE FROM archived_sessions", error)) {
+        sqlite_rollback(self->db);
+        return FALSE;
+    }
+
+    if (rows != NULL) {
+        for (i = 0; i < rows->len; i++) {
+            LcDbArchivedSession *row;
+
+            row = (LcDbArchivedSession *)g_ptr_array_index(rows, i);
+            if (!sqlite_insert_archived_row(self, row, error)) {
+                sqlite_rollback(self->db);
+                return FALSE;
+            }
+        }
+    }
+
+    if (!sqlite_write_archive_generation(self->db, generation, error)) {
+        sqlite_rollback(self->db);
+        return FALSE;
+    }
+
+    if (!sqlite_exec(base, "COMMIT", error)) {
+        sqlite_rollback(self->db);
+        return FALSE;
+    }
+
+    return TRUE;
+}
+
 static void
 lc_sqlite_database_class_init(LcSqliteDatabaseClass *klass)
 {
@@ -1656,6 +1994,12 @@ lc_sqlite_database_iface_init(LcDatabaseInterface *iface)
     iface->load_sessions   = sqlite_load_sessions;
     iface->remove_session  = sqlite_remove_session;
     iface->set_session_last_activity = sqlite_set_session_last_activity;
+    iface->save_session_generation = sqlite_save_session_generation;
+    iface->deactivate_session_generation =
+        sqlite_deactivate_session_generation;
+    iface->persist_generation_floor = sqlite_persist_generation_floor;
+    iface->replace_archived_generation =
+        sqlite_replace_archived_generation;
 
     iface->save_archived_session    = sqlite_save_archived_session;
     iface->load_archived_sessions   = sqlite_load_archived_sessions;

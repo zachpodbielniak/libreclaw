@@ -26,7 +26,8 @@ static const gchar *SCHEMA_SQL =
     "    prompt_preview TEXT,\n"
     "    created_at     BIGINT,\n"
     "    active         INTEGER DEFAULT 1,\n"
-    "    last_activity  BIGINT\n"
+    "    last_activity  BIGINT,\n"
+    "    generation     BIGINT NOT NULL DEFAULT 0\n"
     ");\n"
     "\n"
     "CREATE TABLE IF NOT EXISTS archived_sessions (\n"
@@ -417,6 +418,45 @@ postgres_open(LcDatabase *base, const gchar *connstr, GError **error)
         if (PQresultStatus(res) != PGRES_COMMAND_OK) {
             g_set_error(error, LC_ERROR, LC_ERROR_DATABASE,
                         "Failed to add sessions.last_activity: %s",
+                        PQerrorMessage(self->conn));
+            PQclear(res);
+            PQfinish(self->conn);
+            self->conn = NULL;
+            g_mutex_unlock(&self->lock);
+            return FALSE;
+        }
+    }
+    PQclear(res);
+
+    /*
+     * generation is the persist counter a save or a deactivation
+     * stamps.  CREATE TABLE IF NOT EXISTS does not add it to a
+     * database that already has the table.  0 is older than every
+     * write this release makes.
+     */
+    res = PQexec(self->conn,
+        "SELECT 1 FROM information_schema.columns "
+        "WHERE table_schema = current_schema() "
+        "  AND table_name = 'sessions' "
+        "  AND column_name = 'generation'");
+    if (PQresultStatus(res) != PGRES_TUPLES_OK) {
+        g_set_error(error, LC_ERROR, LC_ERROR_DATABASE,
+                    "Failed to inspect sessions columns: %s",
+                    PQerrorMessage(self->conn));
+        PQclear(res);
+        PQfinish(self->conn);
+        self->conn = NULL;
+        g_mutex_unlock(&self->lock);
+        return FALSE;
+    }
+    if (PQntuples(res) == 0) {
+        PQclear(res);
+        res = PQexec(self->conn,
+            "ALTER TABLE sessions ADD COLUMN generation "
+            "BIGINT NOT NULL DEFAULT 0");
+        if (PQresultStatus(res) != PGRES_COMMAND_OK) {
+            g_set_error(error, LC_ERROR, LC_ERROR_DATABASE,
+                        "Failed to add sessions.generation: %s",
                         PQerrorMessage(self->conn));
             PQclear(res);
             PQfinish(self->conn);
@@ -1814,6 +1854,353 @@ postgres_delete_inbox_item(LcDatabase *base, gint64 id, GError **error)
     return TRUE;
 }
 
+#define ARCHIVE_GENERATION_KEY "session_archive_generation"
+
+static const gchar *PERSIST_GENERATION_FLOOR_SQL =
+    "SELECT MAX(v) FROM ("
+    "  SELECT COALESCE(MAX(generation), 0) AS v FROM sessions"
+    "  UNION ALL"
+    "  SELECT COALESCE(MAX(CAST(value AS BIGINT)), 0) AS v"
+    "  FROM metadata WHERE key = '" ARCHIVE_GENERATION_KEY "'"
+    ") AS gens";
+
+/* Caller holds self->lock.  A failed rollback is already a failed transaction. */
+static void
+pg_rollback(LcPostgresDatabase *self)
+{
+    PGresult *res;
+
+    res = pg_exec(self, "ROLLBACK");
+    PQclear(res);
+}
+
+/* Caller holds self->lock. */
+static gboolean
+pg_read_archive_generation(LcPostgresDatabase *self, gint64 *generation,
+                           GError **error)
+{
+    PGresult    *res;
+    const gchar *params[1];
+
+    params[0] = ARCHIVE_GENERATION_KEY;
+    res = pg_exec_params(self,
+        "SELECT CAST(value AS BIGINT) FROM metadata WHERE key = $1",
+        1, NULL, params, NULL, NULL, 0);
+    if (PQresultStatus(res) != PGRES_TUPLES_OK) {
+        set_pg_error(error, self->conn, "archive generation read");
+        PQclear(res);
+        return FALSE;
+    }
+
+    *generation = 0;
+    if (PQntuples(res) > 0 && !PQgetisnull(res, 0, 0))
+        *generation = g_ascii_strtoll(PQgetvalue(res, 0, 0), NULL, 10);
+    PQclear(res);
+    return TRUE;
+}
+
+/* Caller holds self->lock.  A lost comparison is success. */
+static gboolean
+pg_write_archive_generation(LcPostgresDatabase *self, gint64 generation,
+                            GError **error)
+{
+    PGresult         *res;
+    g_autofree gchar *text = NULL;
+    const gchar      *params[2];
+
+    text = g_strdup_printf("%" G_GINT64_FORMAT, generation);
+    params[0] = ARCHIVE_GENERATION_KEY;
+    params[1] = text;
+
+    res = pg_exec_params(self,
+        "INSERT INTO metadata (key, value) VALUES ($1, $2) "
+        "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value "
+        "WHERE CAST(metadata.value AS BIGINT) < "
+        "      CAST(EXCLUDED.value AS BIGINT)",
+        2, NULL, params, NULL, NULL, 0);
+    if (PQresultStatus(res) != PGRES_COMMAND_OK) {
+        set_pg_error(error, self->conn, "archive generation write");
+        PQclear(res);
+        return FALSE;
+    }
+
+    PQclear(res);
+    return TRUE;
+}
+
+/*
+ * Applies only when generation is newer than the stored row.  A lost
+ * comparison is success: the newer row stays, including one a
+ * deactivation has already marked inactive.
+ *
+ * The lock is the connection lock, taken and dropped inside this call.
+ * It is not held by the caller across other database work.
+ */
+static gboolean
+postgres_save_session_generation(
+    LcDatabase  *base,
+    const gchar *session_key,
+    const gchar *ai_session_id,
+    const gchar *sender,
+    const gchar *channel,
+    const gchar *room,
+    const gchar *prompt_preview,
+    gint64       created_at,
+    gint64       last_activity,
+    gint64       generation,
+    GError     **error
+){
+    LcPostgresDatabase *self = LC_POSTGRES_DATABASE(base);
+    PGresult           *res;
+    g_autofree gchar   *created_str = NULL;
+    g_autofree gchar   *generation_str = NULL;
+    g_autofree gchar   *activity_str = NULL;
+    const gchar        *params[9];
+
+    g_return_val_if_fail(self->conn != NULL, FALSE);
+
+    created_str = g_strdup_printf("%" G_GINT64_FORMAT, created_at);
+    generation_str = g_strdup_printf("%" G_GINT64_FORMAT, generation);
+    if (last_activity > 0)
+        activity_str = g_strdup_printf("%" G_GINT64_FORMAT, last_activity);
+
+    params[0] = null_safe(session_key);
+    params[1] = null_safe(ai_session_id);
+    params[2] = null_safe(sender);
+    params[3] = null_safe(channel);
+    params[4] = null_safe(room);
+    params[5] = null_safe(prompt_preview);
+    params[6] = created_str;
+    params[7] = generation_str;
+    params[8] = activity_str;
+
+    g_mutex_lock(&self->lock);
+    res = pg_exec_params(self,
+        "INSERT INTO sessions "
+        "(session_key, ai_session_id, sender, channel, room, "
+        " prompt_preview, created_at, active, generation, last_activity) "
+        "VALUES ($1, $2, $3, $4, $5, $6, $7, 1, $8, $9) "
+        "ON CONFLICT (session_key) DO UPDATE SET "
+        "  ai_session_id  = EXCLUDED.ai_session_id, "
+        "  sender         = EXCLUDED.sender, "
+        "  channel        = EXCLUDED.channel, "
+        "  room           = EXCLUDED.room, "
+        "  prompt_preview = EXCLUDED.prompt_preview, "
+        "  created_at     = EXCLUDED.created_at, "
+        "  active         = 1, "
+        "  generation     = EXCLUDED.generation, "
+        "  last_activity  = CASE "
+        "      WHEN EXCLUDED.last_activity IS NULL THEN sessions.last_activity "
+        "      ELSE EXCLUDED.last_activity "
+        "  END "
+        "WHERE COALESCE(sessions.generation, 0) < EXCLUDED.generation",
+        9, NULL, params, NULL, NULL, 0);
+
+    if (PQresultStatus(res) != PGRES_COMMAND_OK) {
+        set_pg_error(error, self->conn, "save_session_generation");
+        PQclear(res);
+        g_mutex_unlock(&self->lock);
+        return FALSE;
+    }
+
+    PQclear(res);
+    g_mutex_unlock(&self->lock);
+    return TRUE;
+}
+
+/*
+ * Inactive tombstone at this generation.  The INSERT covers a key that
+ * has never been written: a later snapshot must not be the statement
+ * that creates the row as active.
+ */
+static gboolean
+postgres_deactivate_session_generation(
+    LcDatabase  *base,
+    const gchar *session_key,
+    gint64       generation,
+    GError     **error
+){
+    LcPostgresDatabase *self = LC_POSTGRES_DATABASE(base);
+    PGresult           *res;
+    g_autofree gchar   *generation_str = NULL;
+    const gchar        *params[2];
+
+    g_return_val_if_fail(self->conn != NULL, FALSE);
+
+    generation_str = g_strdup_printf("%" G_GINT64_FORMAT, generation);
+    params[0] = session_key;
+    params[1] = generation_str;
+
+    g_mutex_lock(&self->lock);
+    res = pg_exec_params(self,
+        "INSERT INTO sessions "
+        "(session_key, ai_session_id, active, generation) "
+        "VALUES ($1, '', 0, $2) "
+        "ON CONFLICT (session_key) DO UPDATE SET "
+        "  active     = 0, "
+        "  generation = EXCLUDED.generation "
+        "WHERE COALESCE(sessions.generation, 0) < EXCLUDED.generation",
+        2, NULL, params, NULL, NULL, 0);
+
+    if (PQresultStatus(res) != PGRES_COMMAND_OK) {
+        set_pg_error(error, self->conn, "deactivate_session_generation");
+        PQclear(res);
+        g_mutex_unlock(&self->lock);
+        return FALSE;
+    }
+
+    PQclear(res);
+    g_mutex_unlock(&self->lock);
+    return TRUE;
+}
+
+static gboolean
+postgres_persist_generation_floor(
+    LcDatabase *base,
+    gint64     *generation,
+    GError    **error
+){
+    LcPostgresDatabase *self = LC_POSTGRES_DATABASE(base);
+    PGresult           *res;
+
+    g_return_val_if_fail(self->conn != NULL, FALSE);
+    g_return_val_if_fail(generation != NULL, FALSE);
+
+    g_mutex_lock(&self->lock);
+    res = pg_exec(self, PERSIST_GENERATION_FLOOR_SQL);
+    if (PQresultStatus(res) != PGRES_TUPLES_OK) {
+        set_pg_error(error, self->conn, "persist_generation_floor");
+        PQclear(res);
+        g_mutex_unlock(&self->lock);
+        return FALSE;
+    }
+
+    *generation = 0;
+    if (PQntuples(res) > 0 && !PQgetisnull(res, 0, 0))
+        *generation = g_ascii_strtoll(PQgetvalue(res, 0, 0), NULL, 10);
+    PQclear(res);
+    g_mutex_unlock(&self->lock);
+    return TRUE;
+}
+
+/* Caller holds self->lock. */
+static gboolean
+pg_insert_archived_row(LcPostgresDatabase *self, LcDbArchivedSession *row,
+                       GError **error)
+{
+    PGresult         *res;
+    g_autofree gchar *created_str = NULL;
+    g_autofree gchar *closed_str = NULL;
+    const gchar      *params[5];
+
+    created_str = g_strdup_printf("%" G_GINT64_FORMAT, row->created_at);
+    closed_str = g_strdup_printf("%" G_GINT64_FORMAT, row->closed_at);
+    params[0] = null_safe(row->key);
+    params[1] = null_safe(row->ai_session_id);
+    params[2] = null_safe(row->prompt_preview);
+    params[3] = created_str;
+    params[4] = closed_str;
+
+    res = pg_exec_params(self,
+        "INSERT INTO archived_sessions "
+        "(key, ai_session_id, prompt_preview, created_at, closed_at) "
+        "VALUES ($1, $2, $3, $4, $5)",
+        5, NULL, params, NULL, NULL, 0);
+    if (PQresultStatus(res) != PGRES_COMMAND_OK) {
+        set_pg_error(error, self->conn, "replace_archived insert");
+        PQclear(res);
+        return FALSE;
+    }
+
+    PQclear(res);
+    return TRUE;
+}
+
+/*
+ * One transaction: a newer save cannot delete between the generation
+ * check and the replace.  self->lock is not recursive, so this calls
+ * pg_exec directly and does not call postgres_exec.
+ */
+static gboolean
+postgres_replace_archived_generation(
+    LcDatabase *base,
+    GPtrArray  *rows,
+    gint64      generation,
+    GError    **error
+){
+    LcPostgresDatabase *self = LC_POSTGRES_DATABASE(base);
+    PGresult           *res;
+    gint64              stored = 0;
+    guint               i;
+
+    g_return_val_if_fail(self->conn != NULL, FALSE);
+
+    g_mutex_lock(&self->lock);
+
+    res = pg_exec(self, "BEGIN");
+    if (PQresultStatus(res) != PGRES_COMMAND_OK) {
+        set_pg_error(error, self->conn, "replace_archived begin");
+        PQclear(res);
+        g_mutex_unlock(&self->lock);
+        return FALSE;
+    }
+    PQclear(res);
+
+    if (!pg_read_archive_generation(self, &stored, error)) {
+        pg_rollback(self);
+        g_mutex_unlock(&self->lock);
+        return FALSE;
+    }
+
+    /* A later save already published the archive. */
+    if (stored >= generation) {
+        pg_rollback(self);
+        g_mutex_unlock(&self->lock);
+        return TRUE;
+    }
+
+    res = pg_exec(self, "DELETE FROM archived_sessions");
+    if (PQresultStatus(res) != PGRES_COMMAND_OK) {
+        set_pg_error(error, self->conn, "replace_archived delete");
+        PQclear(res);
+        pg_rollback(self);
+        g_mutex_unlock(&self->lock);
+        return FALSE;
+    }
+    PQclear(res);
+
+    if (rows != NULL) {
+        for (i = 0; i < rows->len; i++) {
+            LcDbArchivedSession *row;
+
+            row = (LcDbArchivedSession *)g_ptr_array_index(rows, i);
+            if (!pg_insert_archived_row(self, row, error)) {
+                pg_rollback(self);
+                g_mutex_unlock(&self->lock);
+                return FALSE;
+            }
+        }
+    }
+
+    if (!pg_write_archive_generation(self, generation, error)) {
+        pg_rollback(self);
+        g_mutex_unlock(&self->lock);
+        return FALSE;
+    }
+
+    res = pg_exec(self, "COMMIT");
+    if (PQresultStatus(res) != PGRES_COMMAND_OK) {
+        set_pg_error(error, self->conn, "replace_archived commit");
+        PQclear(res);
+        pg_rollback(self);
+        g_mutex_unlock(&self->lock);
+        return FALSE;
+    }
+    PQclear(res);
+    g_mutex_unlock(&self->lock);
+    return TRUE;
+}
+
 static void
 lc_postgres_database_class_init(LcPostgresDatabaseClass *klass)
 {
@@ -1841,6 +2228,12 @@ lc_postgres_database_iface_init(LcDatabaseInterface *iface)
     iface->load_sessions   = postgres_load_sessions;
     iface->remove_session  = postgres_remove_session;
     iface->set_session_last_activity = postgres_set_session_last_activity;
+    iface->save_session_generation = postgres_save_session_generation;
+    iface->deactivate_session_generation =
+        postgres_deactivate_session_generation;
+    iface->persist_generation_floor = postgres_persist_generation_floor;
+    iface->replace_archived_generation =
+        postgres_replace_archived_generation;
 
     iface->save_archived_session    = postgres_save_archived_session;
     iface->load_archived_sessions   = postgres_load_archived_sessions;

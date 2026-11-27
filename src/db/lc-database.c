@@ -175,6 +175,149 @@ lc_database_set_session_last_activity(
                                             last_activity, error);
 }
 
+/*
+ * lc_database_save_session_generation:
+ * @self: the database
+ * @session_key: the session key
+ * @ai_session_id: (nullable): the AI session id
+ * @sender: (nullable): the sender
+ * @channel: (nullable): the channel
+ * @room: (nullable): the room
+ * @prompt_preview: (nullable): a short preview of the prompt
+ * @created_at: unix time the session was created, or 0
+ * @last_activity: unix time of the last activity, or 0 to leave a stored clock unchanged
+ * @generation: the persist generation of this write
+ * @error: (nullable): return location for a #GError
+ *
+ * See the header. A write applies only when @generation is newer than
+ * the row already stored, so a worker holding an older snapshot cannot
+ * mark a closed session active again.
+ *
+ * Returns: %TRUE if the statement succeeded, including when the row was
+ * left unchanged because a newer generation was already stored
+ *
+ * Since: 0.30.14
+ */
+gboolean
+lc_database_save_session_generation(
+    LcDatabase  *self,
+    const gchar *session_key,
+    const gchar *ai_session_id,
+    const gchar *sender,
+    const gchar *channel,
+    const gchar *room,
+    const gchar *prompt_preview,
+    gint64       created_at,
+    gint64       last_activity,
+    gint64       generation,
+    GError     **error
+){
+    LcDatabaseInterface *iface;
+
+    g_return_val_if_fail(LC_IS_DATABASE(self), FALSE);
+    g_return_val_if_fail(session_key != NULL, FALSE);
+
+    iface = LC_DATABASE_GET_IFACE(self);
+    g_return_val_if_fail(iface->save_session_generation != NULL, FALSE);
+
+    return iface->save_session_generation(self, session_key, ai_session_id,
+                                          sender, channel, room,
+                                          prompt_preview, created_at,
+                                          last_activity, generation, error);
+}
+
+/*
+ * lc_database_deactivate_session_generation:
+ * @self: the database
+ * @session_key: the session key
+ * @generation: the persist generation of this deactivation
+ * @error: (nullable): return location for a #GError
+ *
+ * See the header. The row stays, inactive, at @generation. An older
+ * save does not set it active.
+ *
+ * Returns: %TRUE if the statement succeeded
+ *
+ * Since: 0.30.14
+ */
+gboolean
+lc_database_deactivate_session_generation(
+    LcDatabase  *self,
+    const gchar *session_key,
+    gint64       generation,
+    GError     **error
+){
+    LcDatabaseInterface *iface;
+
+    g_return_val_if_fail(LC_IS_DATABASE(self), FALSE);
+    g_return_val_if_fail(session_key != NULL, FALSE);
+
+    iface = LC_DATABASE_GET_IFACE(self);
+    g_return_val_if_fail(iface->deactivate_session_generation != NULL, FALSE);
+
+    return iface->deactivate_session_generation(self, session_key,
+                                                generation, error);
+}
+
+/*
+ * lc_database_persist_generation_floor:
+ * @self: the database
+ * @generation: (out): the highest generation already stored
+ * @error: (nullable): return location for a #GError
+ *
+ * See the header.
+ *
+ * Returns: %TRUE if the query succeeded
+ *
+ * Since: 0.30.14
+ */
+gboolean
+lc_database_persist_generation_floor(
+    LcDatabase *self,
+    gint64     *generation,
+    GError    **error
+){
+    LcDatabaseInterface *iface;
+
+    g_return_val_if_fail(LC_IS_DATABASE(self), FALSE);
+    g_return_val_if_fail(generation != NULL, FALSE);
+
+    iface = LC_DATABASE_GET_IFACE(self);
+    g_return_val_if_fail(iface->persist_generation_floor != NULL, FALSE);
+
+    return iface->persist_generation_floor(self, generation, error);
+}
+
+/*
+ * lc_database_replace_archived_generation:
+ * @self: the database
+ * @rows: (nullable) (element-type LcDbArchivedSession) (transfer none): the archive to store
+ * @generation: the persist generation of this archive
+ * @error: (nullable): return location for a #GError
+ *
+ * See the header. An older snapshot does not delete a newer archive.
+ *
+ * Returns: %TRUE if the statement succeeded
+ *
+ * Since: 0.30.14
+ */
+gboolean
+lc_database_replace_archived_generation(
+    LcDatabase *self,
+    GPtrArray  *rows,
+    gint64      generation,
+    GError    **error
+){
+    LcDatabaseInterface *iface;
+
+    g_return_val_if_fail(LC_IS_DATABASE(self), FALSE);
+
+    iface = LC_DATABASE_GET_IFACE(self);
+    g_return_val_if_fail(iface->replace_archived_generation != NULL, FALSE);
+
+    return iface->replace_archived_generation(self, rows, generation, error);
+}
+
 /* ---- archived sessions ---- */
 
 gboolean

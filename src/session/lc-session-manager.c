@@ -9,10 +9,20 @@
 
 #include "libreclaw.h"
 #include "util/lc-source.h"
+#include "session/lc-session-manager-private.h"
 #include <yaml-glib.h>
 #include <stdlib.h>
 
 #define SESSION_PERSIST_FILENAME "sessions.yaml"
+
+/*
+ * Newest sessions.yaml rewrite.  mu is held across the check and the
+ * write, and nowhere else.  It is not held across database I/O.
+ */
+typedef struct {
+    GMutex mu;
+    gint64 committed;
+} LcFileGate;
 
 /* ========================================================================= */
 /* LcSessionManager private structure                                        */
@@ -119,6 +129,17 @@ struct _LcSessionManager
      * the cap: load calls the cap before every row is restored.
      */
     gboolean        storage_dropped;
+
+    /*
+     * Persist generation.  Allocated on this thread, in call order.
+     * A deactivation taken after a snapshot has a greater generation
+     * than that snapshot, and the write keeps the greater one.
+     * Loaded from the database once, so a restart does not hand out
+     * a generation the database has already passed.
+     */
+    gint64          persist_generation;
+    gboolean        persist_generation_loaded;
+    LcFileGate      file_gate;
 };
 
 /*
@@ -286,6 +307,7 @@ lc_session_manager_finalize(GObject *object)
     g_free(self->prompt_suffix);
     g_free(self->workspace);
     g_free(self->persist_dir);
+    g_mutex_clear(&self->file_gate.mu);
     lc_hooks_free(self->hooks);
     g_strfreev(self->model_chain);
     g_clear_object(&self->failover);
@@ -354,6 +376,7 @@ lc_session_manager_init(LcSessionManager *self)
     self->max_wait_queue_depth   = 32;
     self->max_queue_wait_seconds = 300;
     self->max_parked             = 0;
+    g_mutex_init(&self->file_gate.mu);
 }
 
 /* ========================================================================= */
@@ -1506,6 +1529,12 @@ lc_session_manager_set_database(
     g_clear_object(&self->database);
     if (db != NULL)
         self->database = g_object_ref(db);
+
+    /*
+     * The next bump reads this database.  The in-memory counter is
+     * kept: a floor below it must not hand out an older generation.
+     */
+    self->persist_generation_loaded = FALSE;
 }
 
 /* ========================================================================= */
@@ -1654,18 +1683,61 @@ row_past_timeout(LcSessionManager *self, const LcDbSession *row)
     return now - row->last_activity > (gint64)self->timeout_minutes * 60;
 }
 
-/* active = 0, not DELETE.  The row is the history of that key. */
+/*
+ * Next persist generation, in the order this thread called it.
+ * The database floor is one statement, with no application lock held
+ * around it.  A failed read is not treated as zero: the flag stays
+ * clear and the next bump tries again.  Until that read succeeds, a
+ * generation handed out here can be behind the database, and a write
+ * that old does not apply.  It does not resurrect a newer row.
+ */
+static gint64
+session_bump_generation(LcSessionManager *self)
+{
+    if (self->database != NULL &&
+        lc_database_is_open(self->database) &&
+        !self->persist_generation_loaded)
+    {
+        gint64  floor = 0;
+        GError *error = NULL;
+
+        if (lc_database_persist_generation_floor(self->database,
+                                                 &floor, &error)) {
+            if (floor > self->persist_generation)
+                self->persist_generation = floor;
+            self->persist_generation_loaded = TRUE;
+        } else {
+            g_warning("Could not read the persist generation: %s",
+                      error != NULL ? error->message : "unknown error");
+            g_clear_error(&error);
+        }
+    }
+
+    self->persist_generation++;
+    return self->persist_generation;
+}
+
+/*
+ * active = 0 at a new generation, not DELETE.  The row is the history
+ * of that key.  A snapshot taken before this call has a smaller
+ * generation, and its upsert does not set the row active again.
+ * File mode has no row to mark: session_persist_memory rewrites the
+ * file from what is still held, at its own later generation.
+ */
 static void
 session_deactivate_row(LcSessionManager *self, const gchar *key)
 {
     GError *error = NULL;
+    gint64  generation;
 
     if (key == NULL)
         return;
     if (self->database == NULL || !lc_database_is_open(self->database))
         return;
 
-    if (!lc_database_remove_session(self->database, key, &error)) {
+    generation = session_bump_generation(self);
+    if (!lc_database_deactivate_session_generation(self->database, key,
+                                                   generation, &error)) {
         g_warning("Could not deactivate session '%s': %s",
                   key,
                   error != NULL ? error->message : "unknown error");
@@ -1763,55 +1835,66 @@ session_restore_saved(LcSessionManager *self, GPtrArray *rows)
 /* ========================================================================= */
 
 static gboolean
-save_one_session_row(LcDatabase *database, LcDbSession *row, GError **error)
+save_one_session_row(LcDatabase *database, LcDbSession *row,
+                     gint64 generation, GError **error)
 {
-    if (!lc_database_save_session(database,
+    /*
+     * last_activity rides in the same statement.  A second update
+     * after a lost comparison would fail when the row is not there,
+     * and would touch a row a newer deactivation already owns.
+     */
+    return lc_database_save_session_generation(database,
             row->session_key, row->ai_session_id,
             row->sender, row->channel, row->room,
             row->prompt_preview, row->created_at,
-            error))
-        return FALSE;
-
-    if (row->last_activity <= 0)
-        return TRUE;
-
-    return lc_database_set_session_last_activity(database,
-        row->session_key, row->last_activity, error);
+            row->last_activity, generation, error);
 }
 
-static gboolean
-save_sessions_to_db(LcSessionManager *self, GError **error)
+static GPtrArray *
+archive_rows_copy(LcSessionManager *self)
 {
-    g_autoptr(GPtrArray) rows = session_rows(self);
-    guint                i;
-    guint                ai;
+    GPtrArray *rows;
+    guint      ai;
 
-    for (i = 0; i < rows->len; i++) {
-        LcDbSession *row = (LcDbSession *)g_ptr_array_index(rows, i);
-
-        if (!save_one_session_row(self->database, row, error))
-            return FALSE;
-    }
-
-    /* Clear stale archived rows before re-inserting the full set.
-     * Without this, every save cycle duplicates all entries. */
-    if (!lc_database_exec(self->database,
-                          "DELETE FROM archived_sessions", error))
-        return FALSE;
+    rows = g_ptr_array_new_with_free_func(
+        (GDestroyNotify)lc_db_archived_session_free);
 
     for (ai = 0; ai < self->session_archive->len; ai++) {
         LcArchivedSession *a;
 
         a = (LcArchivedSession *)g_ptr_array_index(
             self->session_archive, ai);
-
-        if (!lc_database_save_archived_session(self->database,
+        g_ptr_array_add(rows,
+            lc_db_archived_session_new(
                 a->key, a->ai_session_id, a->prompt_preview,
-                a->created_at, a->closed_at, error))
+                a->created_at, a->closed_at));
+    }
+
+    return rows;
+}
+
+static gboolean
+save_sessions_to_db(LcSessionManager *self, gint64 generation, GError **error)
+{
+    g_autoptr(GPtrArray) rows = session_rows(self);
+    g_autoptr(GPtrArray) archived = NULL;
+    guint                i;
+
+    for (i = 0; i < rows->len; i++) {
+        LcDbSession *row = (LcDbSession *)g_ptr_array_index(rows, i);
+
+        if (!save_one_session_row(self->database, row, generation, error))
             return FALSE;
     }
 
-    return TRUE;
+    /*
+     * One generation for the rows and the archive.  An older snapshot
+     * does not delete archive entries this generation stored.
+     */
+    archived = archive_rows_copy(self);
+    return lc_database_replace_archived_generation(self->database,
+                                                   archived, generation,
+                                                   error);
 }
 
 static gboolean
@@ -1868,17 +1951,120 @@ load_sessions_from_db(LcSessionManager *self, GError **error)
 /* Async save snapshot                                                       */
 /* ========================================================================= */
 
-/**
+/*
+ * Test seam.  One process, one worker pause.  The worker that finds
+ * the pause armed waits before it writes, then clears the arm so the
+ * next save in this process does not wait.  Static storage is enough:
+ * the tests share a process, and nothing here is per manager.
+ *
+ * note_queued() runs on the calling thread before the worker is
+ * started.  note_finished() runs on every worker exit.  Waiting for
+ * idle before the worker is released deadlocks: the count stays up
+ * until the worker leaves this pause.
+ */
+static GMutex   save_worker_mu;
+static GCond    save_worker_cond;
+static gboolean save_worker_armed;
+static gboolean save_worker_reached;
+static gboolean save_worker_release;
+static guint    save_worker_inflight;
+
+static void
+save_worker_note_queued(void)
+{
+    g_mutex_lock(&save_worker_mu);
+    save_worker_inflight++;
+    g_mutex_unlock(&save_worker_mu);
+}
+
+static void
+save_worker_pause_if_armed(void)
+{
+    g_mutex_lock(&save_worker_mu);
+    if (save_worker_armed) {
+        save_worker_reached = TRUE;
+        g_cond_broadcast(&save_worker_cond);
+        while (save_worker_armed && !save_worker_release)
+            g_cond_wait(&save_worker_cond, &save_worker_mu);
+        save_worker_armed = FALSE;
+        save_worker_release = FALSE;
+        save_worker_reached = FALSE;
+    }
+    g_mutex_unlock(&save_worker_mu);
+}
+
+static void
+save_worker_note_finished(void)
+{
+    g_mutex_lock(&save_worker_mu);
+    if (save_worker_inflight > 0)
+        save_worker_inflight--;
+    g_cond_broadcast(&save_worker_cond);
+    g_mutex_unlock(&save_worker_mu);
+}
+
+#ifndef __GI_SCANNER__
+
+void
+lc_session_manager_test_pause_save_worker(gboolean pause)
+{
+    g_mutex_lock(&save_worker_mu);
+    save_worker_armed = pause;
+    if (!pause) {
+        save_worker_release = TRUE;
+        g_cond_broadcast(&save_worker_cond);
+    } else {
+        save_worker_release = FALSE;
+        save_worker_reached = FALSE;
+    }
+    g_mutex_unlock(&save_worker_mu);
+}
+
+void
+lc_session_manager_test_wait_save_worker_paused(void)
+{
+    g_mutex_lock(&save_worker_mu);
+    while (save_worker_armed && !save_worker_reached)
+        g_cond_wait(&save_worker_cond, &save_worker_mu);
+    g_mutex_unlock(&save_worker_mu);
+}
+
+void
+lc_session_manager_test_release_save_worker(void)
+{
+    g_mutex_lock(&save_worker_mu);
+    save_worker_release = TRUE;
+    g_cond_broadcast(&save_worker_cond);
+    g_mutex_unlock(&save_worker_mu);
+}
+
+void
+lc_session_manager_test_wait_save_worker_idle(void)
+{
+    g_mutex_lock(&save_worker_mu);
+    while (save_worker_inflight > 0)
+        g_cond_wait(&save_worker_cond, &save_worker_mu);
+    g_mutex_unlock(&save_worker_mu);
+}
+
+#endif /* __GI_SCANNER__ */
+
+/*
  * LcSaveSnapshot:
  *
- * Deep copy of all session state captured on the main thread.
- * Consumed by the worker thread to write to SQLite without
- * touching any main-thread-only objects.
+ * Deep copy of the session rows, taken on the calling thread before
+ * the worker writes.  generation was allocated before the copy, so a
+ * deactivation that runs after this snapshot has a greater one.
+ * database is a ref.  file_gate is borrowed from the manager; the
+ * GTask keeps that manager alive until the worker returns.
  */
 typedef struct {
-    LcDatabase  *database;    /* ref-counted */
-    GPtrArray   *sessions;    /* LcDbSession* (owned) */
-    GPtrArray   *archived;    /* LcDbArchivedSession* (owned) */
+    LcDatabase  *database;
+    GPtrArray   *sessions;      /* LcDbSession* (owned) */
+    GPtrArray   *archived;      /* LcDbArchivedSession* (owned) */
+    gint64       generation;
+    gchar       *persist_dir;
+    LcFileGate  *file_gate;
 } LcSaveSnapshot;
 
 static void
@@ -1892,6 +2078,7 @@ lc_save_snapshot_free(LcSaveSnapshot *snap)
         g_ptr_array_unref(snap->sessions);
     if (snap->archived != NULL)
         g_ptr_array_unref(snap->archived);
+    g_free(snap->persist_dir);
     g_slice_free(LcSaveSnapshot, snap);
 }
 
@@ -1899,140 +2086,49 @@ static LcSaveSnapshot *
 lc_save_snapshot_new(LcSessionManager *self)
 {
     LcSaveSnapshot *snap;
-    guint           ai;
 
     snap = g_slice_new0(LcSaveSnapshot);
-    snap->database = g_object_ref(self->database);
+    snap->generation = session_bump_generation(self);
 
-    /* Snapshot active and parked sessions */
-    snap->sessions = session_rows(self);
-    snap->archived = g_ptr_array_new_with_free_func(
-        (GDestroyNotify)lc_db_archived_session_free);
-
-    /* Snapshot archived sessions */
-    for (ai = 0; ai < self->session_archive->len; ai++) {
-        LcArchivedSession *a;
-
-        a = (LcArchivedSession *)g_ptr_array_index(
-            self->session_archive, ai);
-
-        g_ptr_array_add(snap->archived,
-            lc_db_archived_session_new(
-                a->key, a->ai_session_id, a->prompt_preview,
-                a->created_at, a->closed_at));
+    if (self->database != NULL && lc_database_is_open(self->database))
+        snap->database = g_object_ref(self->database);
+    else if (self->persist_dir != NULL) {
+        snap->persist_dir = g_strdup(self->persist_dir);
+        snap->file_gate = &self->file_gate;
     }
 
+    snap->sessions = session_rows(self);
+    snap->archived = archive_rows_copy(self);
     return snap;
 }
 
-static void
-save_snapshot_thread_func(
-    GTask        *task,
-    gpointer      source_object,
-    gpointer      task_data,
-    GCancellable *cancellable
-){
-    LcSaveSnapshot *snap = (LcSaveSnapshot *)task_data;
-    guint           i;
-
-    (void)source_object;
-    (void)cancellable;
-
-    for (i = 0; i < snap->sessions->len; i++) {
-        LcDbSession *row;
-        GError      *error = NULL;
-
-        row = (LcDbSession *)g_ptr_array_index(snap->sessions, i);
-
-        if (!save_one_session_row(snap->database, row, &error))
-        {
-            g_task_return_error(task, error);
-            return;
-        }
-    }
-
-    /* Clear stale archived rows before re-inserting the full set.
-     * Without this, every save cycle duplicates all entries. */
-    {
-        GError *error = NULL;
-
-        if (!lc_database_exec(snap->database,
-                              "DELETE FROM archived_sessions", &error))
-        {
-            g_task_return_error(task, error);
-            return;
-        }
-    }
-
-    for (i = 0; i < snap->archived->len; i++) {
-        LcDbArchivedSession *row;
-        GError              *error = NULL;
-
-        row = (LcDbArchivedSession *)g_ptr_array_index(snap->archived, i);
-
-        if (!lc_database_save_archived_session(snap->database,
-                row->key, row->ai_session_id, row->prompt_preview,
-                row->created_at, row->closed_at, &error))
-        {
-            g_task_return_error(task, error);
-            return;
-        }
-    }
-
-    g_task_return_boolean(task, TRUE);
-}
-
-/*
- * lc_session_manager_save_sessions:
- * @self: an #LcSessionManager
- * @error: (nullable): return location for a #GError
- *
- * Saves active sessions and the session archive. When a database
- * is configured, uses it; otherwise falls back to YAML.
- *
- * Returns: %TRUE on success
- */
-gboolean
-lc_session_manager_save_sessions(
-    LcSessionManager *self,
-    GError          **error
-){
-    g_autoptr(GPtrArray) rows = NULL;
-    guint           ri;
-    YamlMapping    *root;
-    YamlMapping    *sessions_map;
-    YamlDocument   *doc;
-    YamlGenerator  *gen;
-    YamlNode       *root_node;
+/* sessions.yaml from copies already taken.  Does not touch the manager. */
+static gboolean
+write_sessions_yaml(const gchar *dir,
+                    GPtrArray   *rows,
+                    GPtrArray   *archived,
+                    gint64       generation,
+                    GError     **error)
+{
+    guint             ri;
+    YamlMapping      *root;
+    YamlMapping      *sessions_map;
+    YamlDocument     *doc;
+    YamlGenerator    *gen;
+    YamlNode         *root_node;
     g_autofree gchar *filepath = NULL;
-    gboolean         ret;
+    gboolean          ret;
 
-    g_return_val_if_fail(LC_IS_SESSION_MANAGER(self), FALSE);
-
-    /* Database path: use SQLite when available */
-    if (self->database != NULL && lc_database_is_open(self->database))
-        return save_sessions_to_db(self, error);
-
-    /* YAML fallback */
-    if (self->persist_dir == NULL) {
-        g_set_error_literal(error, LC_ERROR, LC_ERROR_CONFIG_INVALID,
-                            "No persist_dir configured");
-        return FALSE;
-    }
-
-    /* Ensure the directory exists */
-    if (g_mkdir_with_parents(self->persist_dir, 0755) != 0) {
+    if (g_mkdir_with_parents(dir, 0755) != 0) {
         g_set_error(error, LC_ERROR, LC_ERROR_CONFIG_IO,
-                    "Failed to create persist directory: %s",
-                    self->persist_dir);
+                    "Failed to create persist directory: %s", dir);
         return FALSE;
     }
 
-    /* Build the YAML structure */
     root = yaml_mapping_new();
     sessions_map = yaml_mapping_new();
+    yaml_mapping_set_int_member(root, "persist_generation", generation);
 
-    rows = session_rows(self);
     for (ri = 0; ri < rows->len; ri++) {
         LcDbSession *row = (LcDbSession *)g_ptr_array_index(rows, ri);
         YamlMapping *entry;
@@ -2065,19 +2161,17 @@ lc_session_manager_save_sessions(
     yaml_mapping_set_mapping_member(root, "sessions", sessions_map);
     yaml_mapping_unref(sessions_map);
 
-    /* Save session archive */
-    if (self->session_archive->len > 0) {
+    if (archived->len > 0) {
         YamlSequence *archive_seq;
         guint         ai;
 
         archive_seq = yaml_sequence_new();
-        for (ai = 0; ai < self->session_archive->len; ai++) {
-            LcArchivedSession *a;
-            YamlMapping       *ae;
-            YamlNode          *ae_node;
+        for (ai = 0; ai < archived->len; ai++) {
+            LcDbArchivedSession *a;
+            YamlMapping         *ae;
+            YamlNode            *ae_node;
 
-            a = (LcArchivedSession *)g_ptr_array_index(
-                self->session_archive, ai);
+            a = (LcDbArchivedSession *)g_ptr_array_index(archived, ai);
 
             ae = yaml_mapping_new();
             yaml_mapping_set_string_member(ae, "key", a->key);
@@ -2104,7 +2198,6 @@ lc_session_manager_save_sessions(
         yaml_sequence_unref(archive_seq);
     }
 
-    /* Write to file */
     root_node = yaml_node_new_mapping(root);
     doc = yaml_document_new_with_root(root_node);
     yaml_node_unref(root_node);
@@ -2113,8 +2206,7 @@ lc_session_manager_save_sessions(
     gen = yaml_generator_new();
     yaml_generator_set_document(gen, doc);
 
-    filepath = g_build_filename(self->persist_dir,
-                                SESSION_PERSIST_FILENAME, NULL);
+    filepath = g_build_filename(dir, SESSION_PERSIST_FILENAME, NULL);
     ret = yaml_generator_to_file(gen, filepath, error);
 
     g_object_unref(gen);
@@ -2122,10 +2214,138 @@ lc_session_manager_save_sessions(
 
     if (ret)
         g_info("Persisted %u session(s) + %u archived to %s",
-               g_hash_table_size(self->sessions),
-               self->session_archive->len, filepath);
+               rows->len, archived->len, filepath);
 
     return ret;
+}
+
+/*
+ * Check and write under the file mutex.  A generation already
+ * committed is newer than this snapshot, and the file stays.
+ */
+static gboolean
+file_commit(LcFileGate  *gate,
+            const gchar *dir,
+            GPtrArray   *rows,
+            GPtrArray   *archived,
+            gint64       generation,
+            GError     **error)
+{
+    gboolean skip;
+    gboolean ok;
+
+    g_mutex_lock(&gate->mu);
+    skip = gate->committed > generation;
+    if (skip)
+        ok = TRUE;
+    else
+        ok = write_sessions_yaml(dir, rows, archived, generation, error);
+    if (!skip && ok)
+        gate->committed = generation;
+    g_mutex_unlock(&gate->mu);
+    return ok;
+}
+
+static gboolean
+apply_db_snapshot(LcSaveSnapshot *snap, GError **error)
+{
+    guint i;
+
+    for (i = 0; i < snap->sessions->len; i++) {
+        LcDbSession *row;
+
+        row = (LcDbSession *)g_ptr_array_index(snap->sessions, i);
+        if (!save_one_session_row(snap->database, row,
+                                  snap->generation, error))
+            return FALSE;
+    }
+
+    return lc_database_replace_archived_generation(snap->database,
+                                                   snap->archived,
+                                                   snap->generation,
+                                                   error);
+}
+
+static void
+save_snapshot_thread_func(
+    GTask        *task,
+    gpointer      source_object,
+    gpointer      task_data,
+    GCancellable *cancellable
+){
+    LcSaveSnapshot *snap = (LcSaveSnapshot *)task_data;
+    GError         *error = NULL;
+    gboolean        ok = FALSE;
+
+    (void)source_object;
+    (void)cancellable;
+
+    /* Before any write, and before the file mutex. */
+    save_worker_pause_if_armed();
+
+    if (snap->database != NULL)
+        ok = apply_db_snapshot(snap, &error);
+    else if (snap->persist_dir != NULL && snap->file_gate != NULL)
+        ok = file_commit(snap->file_gate, snap->persist_dir,
+                         snap->sessions, snap->archived,
+                         snap->generation, &error);
+    else
+        g_set_error_literal(&error, LC_ERROR, LC_ERROR_CONFIG_INVALID,
+                            "No persist_dir configured");
+
+    if (ok)
+        g_task_return_boolean(task, TRUE);
+    else {
+        if (error == NULL)
+            g_set_error_literal(&error, LC_ERROR, LC_ERROR_CONFIG_IO,
+                                "Session save failed");
+        g_task_return_error(task, error);
+    }
+
+    save_worker_note_finished();
+}
+
+/*
+ * lc_session_manager_save_sessions:
+ * @self: an #LcSessionManager
+ * @error: (nullable): return location for a #GError
+ *
+ * Saves active sessions and the session archive. When a database
+ * is configured, uses it; otherwise falls back to YAML.  The write
+ * carries a new persist generation.  A snapshot taken earlier does
+ * not replace it, and does not mark a session active again after
+ * this thread has deactivated it.
+ *
+ * Returns: %TRUE on success
+ */
+gboolean
+lc_session_manager_save_sessions(
+    LcSessionManager *self,
+    GError          **error
+){
+    gint64 generation;
+
+    g_return_val_if_fail(LC_IS_SESSION_MANAGER(self), FALSE);
+
+    if (self->database != NULL && lc_database_is_open(self->database)) {
+        generation = session_bump_generation(self);
+        return save_sessions_to_db(self, generation, error);
+    }
+
+    if (self->persist_dir == NULL) {
+        g_set_error_literal(error, LC_ERROR, LC_ERROR_CONFIG_INVALID,
+                            "No persist_dir configured");
+        return FALSE;
+    }
+
+    generation = session_bump_generation(self);
+    {
+        g_autoptr(GPtrArray) rows = session_rows(self);
+        g_autoptr(GPtrArray) archived = archive_rows_copy(self);
+
+        return file_commit(&self->file_gate, self->persist_dir,
+                           rows, archived, generation, error);
+    }
 }
 
 /*
@@ -2135,9 +2355,12 @@ lc_session_manager_save_sessions(
  * @callback: (scope async): callback to invoke when done
  * @user_data: (closure): user data for @callback
  *
- * Asynchronously saves sessions. When a database is configured the
- * SQLite writes run in a worker thread. YAML saves are performed
- * synchronously (rare fallback path).
+ * Snapshots sessions on this thread, then writes them from a worker.
+ * The database and the sessions.yaml file both take that path.  A
+ * deactivation that runs after the snapshot has a newer generation,
+ * and the worker's write does not put that session back.  With
+ * neither a database nor a persist directory, the call finishes on
+ * this thread and reports the configuration error.
  */
 void
 lc_session_manager_save_sessions_async(
@@ -2152,10 +2375,13 @@ lc_session_manager_save_sessions_async(
 
     task = g_task_new(self, cancellable, callback, user_data);
 
-    /* Fast path: database available -> snapshot + thread */
-    if (self->database != NULL && lc_database_is_open(self->database)) {
+    if ((self->database != NULL && lc_database_is_open(self->database)) ||
+        self->persist_dir != NULL)
+    {
         LcSaveSnapshot *snap;
 
+        /* Count the worker before it can run, or idle-wait misses it. */
+        save_worker_note_queued();
         snap = lc_save_snapshot_new(self);
         g_task_set_task_data(task, snap,
                              (GDestroyNotify)lc_save_snapshot_free);
@@ -2164,7 +2390,6 @@ lc_session_manager_save_sessions_async(
         return;
     }
 
-    /* Slow path: YAML fallback (synchronous, one-shot) */
     {
         GError   *error = NULL;
         gboolean  ok;

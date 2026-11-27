@@ -9,6 +9,7 @@
  */
 
 #include "libreclaw.h"
+#include "session/lc-session-manager-private.h"
 #include <glib/gstdio.h>
 #include <string.h>
 
@@ -2536,6 +2537,99 @@ open_shared_session_db(
 }
 
 /*
+ * The save worker is paused after it has snapshotted and before it
+ * writes.  Closing the snapshotted session on this thread has to win
+ * when the worker is released.  No sleep: the pause is the seam.
+ * Drains any worker a previous test left in flight first, or that
+ * worker would take the one-shot pause.
+ */
+static void
+stale_save_pause_and_close(LcSessionManager *mgr)
+{
+    LcSession *s;
+
+    lc_session_manager_test_wait_save_worker_idle();
+    lc_session_manager_test_pause_save_worker(TRUE);
+
+    s = lc_session_manager_get_or_create(mgr, "room-a");
+    g_assert_nonnull(s);
+    lc_session_set_ai_session_id(s, "uuid-stale-save");
+    g_assert_nonnull(lc_session_manager_get_or_create(mgr, "room-b"));
+    g_assert_null(lc_session_manager_get(mgr, "room-a"));
+
+    lc_session_manager_test_wait_save_worker_paused();
+    lc_session_manager_archive_session(mgr, "room-a");
+    lc_session_manager_test_release_save_worker();
+    lc_session_manager_test_wait_save_worker_idle();
+    lc_session_manager_test_pause_save_worker(FALSE);
+}
+
+/* load_sessions returns active rows only.  room-a must not be among them. */
+static void
+assert_room_a_inactive(LcDatabase *db)
+{
+    g_autoptr(GError) error = NULL;
+    g_autoptr(GPtrArray) rows = NULL;
+    guint i;
+
+    rows = lc_database_load_sessions(db, &error);
+    g_assert_no_error(error);
+    g_assert_nonnull(rows);
+    for (i = 0; i < rows->len; i++) {
+        LcDbSession *row;
+
+        row = (LcDbSession *)g_ptr_array_index(rows, i);
+        g_assert_cmpstr(row->session_key, !=, "room-a");
+    }
+}
+
+static void
+test_session_manager_stale_async_save_does_not_revive_db(void)
+{
+    g_autoptr(LcSessionManager) mgr1 = create_test_manager(1);
+    g_autoptr(LcSessionManager) mgr2 = create_test_manager(1);
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *dir = create_temp_dir();
+    LcSqliteDatabase *db;
+    LcSession *s;
+
+    db = open_shared_session_db(mgr1, mgr2, dir);
+    stale_save_pause_and_close(mgr1);
+    assert_room_a_inactive(LC_DATABASE(db));
+
+    g_assert_true(lc_session_manager_load_sessions(mgr2, &error));
+    g_assert_no_error(error);
+    s = lc_session_manager_get_or_create(mgr2, "room-a");
+    g_assert_nonnull(s);
+    g_assert_null(lc_session_get_ai_session_id(s));
+
+    g_object_unref(db);
+    remove_temp_dir(dir);
+}
+
+static void
+test_session_manager_stale_async_save_does_not_revive_file(void)
+{
+    g_autoptr(LcSessionManager) mgr1 = create_test_manager(1);
+    g_autoptr(LcSessionManager) mgr2 = create_test_manager(1);
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *dir = create_temp_dir();
+    LcSession *s;
+
+    lc_session_manager_set_persist_dir(mgr1, dir);
+    lc_session_manager_set_persist_dir(mgr2, dir);
+    stale_save_pause_and_close(mgr1);
+
+    g_assert_true(lc_session_manager_load_sessions(mgr2, &error));
+    g_assert_no_error(error);
+    s = lc_session_manager_get_or_create(mgr2, "room-a");
+    g_assert_nonnull(s);
+    g_assert_null(lc_session_get_ai_session_id(s));
+
+    remove_temp_dir(dir);
+}
+
+/*
  * Removing a session deactivates its row.  The next load does not
  * bring the conversation back.  No second save: the remove itself
  * has to stick.
@@ -3223,6 +3317,10 @@ main(int argc, char *argv[])
                     test_session_manager_missing_activity_loads);
     g_test_add_func("/session-manager/limit/load-keeps-most-recent-live",
                     test_session_manager_load_keeps_most_recent_live);
+    g_test_add_func("/session-manager/limit/stale-async-save-does-not-revive-db",
+                    test_session_manager_stale_async_save_does_not_revive_db);
+    g_test_add_func("/session-manager/limit/stale-async-save-does-not-revive-file",
+                    test_session_manager_stale_async_save_does_not_revive_file);
     g_test_add_func("/session-manager/limit/removed-not-reloaded-db",
                     test_session_manager_removed_not_reloaded_db);
     g_test_add_func("/session-manager/limit/closed-not-reloaded-db",
