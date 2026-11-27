@@ -10,7 +10,9 @@
 
 #include "libreclaw.h"
 #include "session/lc-session-manager-private.h"
+#include "db/lc-sqlite-database-private.h"
 #include <glib/gstdio.h>
+#include <sqlite3.h>
 #include <string.h>
 
 /* ========================================================================= */
@@ -2629,6 +2631,718 @@ test_session_manager_stale_async_save_does_not_revive_file(void)
     remove_temp_dir(dir);
 }
 
+/* ---- round 2: connection lock, fallbacks, floor, schema ---- */
+
+typedef struct {
+    LcDatabase  *db;
+    const gchar *key;
+    gint64       generation;
+} TombstoneJob;
+
+static gpointer
+tombstone_thread(gpointer data)
+{
+    TombstoneJob      *job = (TombstoneJob *)data;
+    g_autoptr(GError)  error = NULL;
+
+    g_assert_true(lc_database_deactivate_session_generation(
+        job->db, job->key, job->generation, &error));
+    g_assert_no_error(error);
+    lc_sqlite_database_test_note_finished_outside();
+    return NULL;
+}
+
+static gboolean
+active_has(LcDatabase *db, const gchar *key, const gchar *ai_id)
+{
+    g_autoptr(GError)    error = NULL;
+    g_autoptr(GPtrArray) rows = NULL;
+    guint                i;
+
+    rows = lc_database_load_sessions(db, &error);
+    g_assert_no_error(error);
+    g_assert_nonnull(rows);
+    for (i = 0; i < rows->len; i++) {
+        LcDbSession *row;
+
+        row = (LcDbSession *)g_ptr_array_index(rows, i);
+        if (g_strcmp0(row->session_key, key) != 0)
+            continue;
+        if (ai_id != NULL)
+            g_assert_cmpstr(row->ai_session_id, ==, ai_id);
+        return TRUE;
+    }
+    return FALSE;
+}
+
+static gboolean
+archived_has(GPtrArray *rows, const gchar *key, const gchar *ai_id)
+{
+    guint i;
+
+    g_assert_nonnull(rows);
+    for (i = 0; i < rows->len; i++) {
+        LcDbArchivedSession *row;
+
+        row = (LcDbArchivedSession *)g_ptr_array_index(rows, i);
+        if (g_strcmp0(row->key, key) == 0 &&
+            (ai_id == NULL || g_strcmp0(row->ai_session_id, ai_id) == 0))
+            return TRUE;
+    }
+    return FALSE;
+}
+
+/*
+ * The worker holds the connection mutex inside the archive transaction.
+ * Deactivating on this thread would deadlock on that mutex, so the
+ * tombstone runs on a side thread.  With the lock it blocks until
+ * ROLLBACK, and the tombstone commits after.  Without the lock the
+ * tombstone joins the open transaction and the rollback undoes it.
+ */
+static void
+test_tombstone_survives_archive_rollback(void)
+{
+    g_autoptr(LcSessionManager) mgr = create_test_manager(10);
+    g_autoptr(GError)           error = NULL;
+    g_autofree gchar           *dir = create_temp_dir();
+    LcSqliteDatabase           *db;
+    LcSession                  *s;
+    TombstoneJob                job;
+    GThread                    *thread;
+    gint                        overlap;
+
+    lc_sqlite_database_test_reset_overlap();
+    db = open_shared_session_db(mgr, NULL, dir);
+
+    s = lc_session_manager_get_or_create(mgr, "room-a");
+    g_assert_nonnull(s);
+    lc_session_set_ai_session_id(s, "uuid-1");
+    g_assert_true(lc_session_manager_save_sessions(mgr, &error));
+    g_assert_no_error(error);
+    g_assert_true(active_has(LC_DATABASE(db), "room-a", "uuid-1"));
+
+    lc_session_manager_test_wait_save_worker_idle();
+    lc_session_manager_test_pause_save_worker(TRUE);
+    lc_session_manager_save_sessions_async(mgr, NULL, NULL, NULL);
+    lc_session_manager_test_wait_save_worker_paused();
+
+    /* Newer sync save, lock still free.  The worker then takes the rollback path. */
+    g_assert_true(lc_session_manager_save_sessions(mgr, &error));
+    g_assert_no_error(error);
+
+    lc_sqlite_database_test_pause_archive_txn(TRUE);
+    lc_session_manager_test_release_save_worker();
+    lc_sqlite_database_test_wait_archive_txn_paused();
+
+    job.db = LC_DATABASE(db);
+    job.key = "room-a";
+    /*
+     * A failed floor read seeds the counter from the wall clock, so a
+     * small constant loses the compare and the row stays active.
+     */
+    job.generation = G_MAXINT64;
+    thread = g_thread_new("tombstone", tombstone_thread, &job);
+    overlap = lc_sqlite_database_test_wait_overlap();
+    g_assert_cmpint(overlap, !=, 0);
+
+    lc_sqlite_database_test_release_archive_txn();
+    lc_sqlite_database_test_wait_outside_finished();
+    g_thread_join(thread);
+    lc_session_manager_test_wait_save_worker_idle();
+    lc_session_manager_test_pause_save_worker(FALSE);
+    lc_sqlite_database_test_pause_archive_txn(FALSE);
+
+    g_assert_false(active_has(LC_DATABASE(db), "room-a", NULL));
+
+    g_object_unref(db);
+    remove_temp_dir(dir);
+}
+
+/*
+ * Two async saves.  The first is paused inside its archive transaction.
+ * The second carries a newer archive and must win.  Without the
+ * connection mutex the second BEGIN joins the first transaction and
+ * the newer archive is never written.
+ */
+static void
+test_overlapping_saves_newer_archive_wins(void)
+{
+    g_autoptr(LcSessionManager) mgr = create_test_manager(10);
+    g_autoptr(GError)           error = NULL;
+    g_autoptr(GPtrArray)        archived = NULL;
+    g_autofree gchar           *dir = create_temp_dir();
+    LcSqliteDatabase           *db;
+    LcSession                  *s;
+    gint                        overlap;
+
+    lc_sqlite_database_test_reset_overlap();
+    db = open_shared_session_db(mgr, NULL, dir);
+
+    s = lc_session_manager_get_or_create(mgr, "room-a");
+    g_assert_nonnull(s);
+    lc_session_set_ai_session_id(s, "uuid-a");
+
+    lc_session_manager_test_wait_save_worker_idle();
+    lc_session_manager_test_pause_save_worker(TRUE);
+    lc_session_manager_save_sessions_async(mgr, NULL, NULL, NULL);
+    lc_session_manager_test_wait_save_worker_paused();
+
+    lc_session_manager_archive_session(mgr, "room-a");
+
+    lc_sqlite_database_test_pause_archive_txn(TRUE);
+    lc_session_manager_test_release_save_worker();
+    lc_sqlite_database_test_wait_archive_txn_paused();
+
+    lc_session_manager_save_sessions_async(mgr, NULL, NULL, NULL);
+    overlap = lc_sqlite_database_test_wait_overlap();
+    g_assert_cmpint(overlap, !=, 0);
+
+    lc_sqlite_database_test_release_archive_txn();
+    lc_session_manager_test_wait_save_worker_idle();
+    lc_session_manager_test_pause_save_worker(FALSE);
+    lc_sqlite_database_test_pause_archive_txn(FALSE);
+
+    archived = lc_database_load_archived_sessions(LC_DATABASE(db), &error);
+    g_assert_no_error(error);
+    g_assert_true(archived_has(archived, "room-a", "uuid-a"));
+
+    g_object_unref(db);
+    remove_temp_dir(dir);
+}
+
+/* Out-of-tree backend: generation vfuncs stay NULL. */
+typedef struct _FakeDbLegacy      FakeDbLegacy;
+typedef struct _FakeDbLegacyClass FakeDbLegacyClass;
+
+struct _FakeDbLegacy {
+    GObject parent_instance;
+    gint    save_calls;
+    gint    activity_calls;
+    gint64  last_activity;
+    gint    remove_calls;
+    gint    exec_calls;
+    gint    archive_calls;
+    gchar   last_sql[64];
+};
+
+struct _FakeDbLegacyClass {
+    GObjectClass parent_class;
+};
+
+static void fake_db_legacy_iface_init(LcDatabaseInterface *iface);
+
+G_DEFINE_TYPE_WITH_CODE(FakeDbLegacy, fake_db_legacy, G_TYPE_OBJECT,
+                        G_IMPLEMENT_INTERFACE(LC_TYPE_DATABASE,
+                                              fake_db_legacy_iface_init))
+
+static void
+fake_db_legacy_init(FakeDbLegacy *self)
+{
+    self->last_sql[0] = '\0';
+}
+
+static void
+fake_db_legacy_class_init(FakeDbLegacyClass *klass)
+{
+    (void)klass;
+}
+
+static gboolean
+fake_legacy_is_open(LcDatabase *base)
+{
+    (void)base;
+    return TRUE;
+}
+
+static gboolean
+fake_legacy_save(LcDatabase *base, const gchar *session_key,
+                 const gchar *ai_session_id, const gchar *sender,
+                 const gchar *channel, const gchar *room,
+                 const gchar *prompt_preview, gint64 created_at,
+                 GError **error)
+{
+    FakeDbLegacy *self = (FakeDbLegacy *)base;
+
+    (void)session_key;
+    (void)ai_session_id;
+    (void)sender;
+    (void)channel;
+    (void)room;
+    (void)prompt_preview;
+    (void)created_at;
+    (void)error;
+    self->save_calls++;
+    return TRUE;
+}
+
+static gboolean
+fake_legacy_activity(LcDatabase *base, const gchar *session_key,
+                     gint64 last_activity, GError **error)
+{
+    FakeDbLegacy *self = (FakeDbLegacy *)base;
+
+    (void)session_key;
+    (void)error;
+    self->activity_calls++;
+    self->last_activity = last_activity;
+    return TRUE;
+}
+
+static gboolean
+fake_legacy_remove(LcDatabase *base, const gchar *session_key, GError **error)
+{
+    FakeDbLegacy *self = (FakeDbLegacy *)base;
+
+    (void)session_key;
+    (void)error;
+    self->remove_calls++;
+    return TRUE;
+}
+
+static gboolean
+fake_legacy_exec(LcDatabase *base, const gchar *sql, GError **error)
+{
+    FakeDbLegacy *self = (FakeDbLegacy *)base;
+
+    (void)error;
+    self->exec_calls++;
+    g_strlcpy(self->last_sql, sql, sizeof(self->last_sql));
+    return TRUE;
+}
+
+static gboolean
+fake_legacy_save_archived(LcDatabase *base, const gchar *key,
+                          const gchar *ai_session_id,
+                          const gchar *prompt_preview,
+                          gint64 created_at, gint64 closed_at,
+                          GError **error)
+{
+    FakeDbLegacy *self = (FakeDbLegacy *)base;
+
+    (void)key;
+    (void)ai_session_id;
+    (void)prompt_preview;
+    (void)created_at;
+    (void)closed_at;
+    (void)error;
+    self->archive_calls++;
+    return TRUE;
+}
+
+static void
+fake_db_legacy_iface_init(LcDatabaseInterface *iface)
+{
+    iface->is_open = fake_legacy_is_open;
+    iface->exec = fake_legacy_exec;
+    iface->save_session = fake_legacy_save;
+    iface->remove_session = fake_legacy_remove;
+    iface->set_session_last_activity = fake_legacy_activity;
+    iface->save_archived_session = fake_legacy_save_archived;
+}
+
+static void
+test_legacy_vfunc_fallback(void)
+{
+    FakeDbLegacy                *db;
+    g_autoptr(LcSessionManager)  mgr = create_test_manager(10);
+    g_autoptr(GError)            error = NULL;
+    g_autoptr(GPtrArray)         rows = NULL;
+    LcDbArchivedSession         *archived;
+    LcSession                   *s;
+    gint64                       floor = 99;
+
+    db = g_object_new(fake_db_legacy_get_type(), NULL);
+    rows = g_ptr_array_new_with_free_func(
+        (GDestroyNotify)lc_db_archived_session_free);
+
+    g_assert_true(lc_database_save_session_generation(
+        LC_DATABASE(db), "room-a", "uuid", NULL, NULL, NULL, NULL,
+        1, 50, 3, &error));
+    g_assert_no_error(error);
+    g_assert_cmpint(db->save_calls, ==, 1);
+    g_assert_cmpint(db->activity_calls, ==, 1);
+    g_assert_cmpint(db->last_activity, ==, 50);
+
+    g_assert_true(lc_database_save_session_generation(
+        LC_DATABASE(db), "room-a", "uuid", NULL, NULL, NULL, NULL,
+        1, 0, 4, &error));
+    g_assert_no_error(error);
+    g_assert_cmpint(db->activity_calls, ==, 1);
+
+    g_assert_true(lc_database_deactivate_session_generation(
+        LC_DATABASE(db), "room-a", 5, &error));
+    g_assert_no_error(error);
+    g_assert_cmpint(db->remove_calls, ==, 1);
+
+    archived = lc_db_archived_session_new("room-a", "uuid", NULL, 1, 2);
+    g_ptr_array_add(rows, archived);
+    g_assert_true(lc_database_replace_archived_generation(
+        LC_DATABASE(db), rows, 6, &error));
+    g_assert_no_error(error);
+    g_assert_cmpint(db->exec_calls, ==, 1);
+    g_assert_cmpstr(db->last_sql, ==, "DELETE FROM archived_sessions");
+    g_assert_cmpint(db->archive_calls, ==, 1);
+
+    g_assert_true(lc_database_persist_generation_floor(
+        LC_DATABASE(db), &floor, &error));
+    g_assert_no_error(error);
+    g_assert_cmpint(floor, ==, 0);
+
+    lc_session_manager_set_database(mgr, LC_DATABASE(db));
+    s = lc_session_manager_get_or_create(mgr, "room-legacy");
+    g_assert_nonnull(s);
+    lc_session_set_ai_session_id(s, "uuid-legacy");
+    g_assert_true(lc_session_manager_save_sessions(mgr, &error));
+    g_assert_no_error(error);
+    g_assert_cmpint(db->save_calls, >=, 2);
+    lc_session_manager_remove(mgr, "room-legacy");
+    g_assert_cmpint(db->remove_calls, ==, 2);
+
+    g_object_unref(db);
+}
+
+typedef struct _FakeDbFloorFail      FakeDbFloorFail;
+typedef struct _FakeDbFloorFailClass FakeDbFloorFailClass;
+
+struct _FakeDbFloorFail {
+    GObject parent_instance;
+    gint64  deactivated_generation;
+    gint    floor_calls;
+};
+
+struct _FakeDbFloorFailClass {
+    GObjectClass parent_class;
+};
+
+static void fake_db_floor_fail_iface_init(LcDatabaseInterface *iface);
+
+G_DEFINE_TYPE_WITH_CODE(FakeDbFloorFail, fake_db_floor_fail, G_TYPE_OBJECT,
+                        G_IMPLEMENT_INTERFACE(LC_TYPE_DATABASE,
+                                              fake_db_floor_fail_iface_init))
+
+static void
+fake_db_floor_fail_init(FakeDbFloorFail *self)
+{
+    self->deactivated_generation = 0;
+    self->floor_calls = 0;
+}
+
+static void
+fake_db_floor_fail_class_init(FakeDbFloorFailClass *klass)
+{
+    (void)klass;
+}
+
+static gboolean
+fake_floor_is_open(LcDatabase *base)
+{
+    (void)base;
+    return TRUE;
+}
+
+static gboolean
+fake_floor_read(LcDatabase *base, gint64 *generation, GError **error)
+{
+    FakeDbFloorFail *self = (FakeDbFloorFail *)base;
+
+    (void)generation;
+    self->floor_calls++;
+    g_set_error_literal(error, LC_ERROR, LC_ERROR_CONFIG_IO, "floor failed");
+    return FALSE;
+}
+
+static gboolean
+fake_floor_deactivate(LcDatabase *base, const gchar *session_key,
+                      gint64 generation, GError **error)
+{
+    FakeDbFloorFail *self = (FakeDbFloorFail *)base;
+
+    (void)session_key;
+    (void)error;
+    self->deactivated_generation = generation;
+    return TRUE;
+}
+
+static gboolean
+fake_floor_save_gen(LcDatabase *base, const gchar *session_key,
+                    const gchar *ai_session_id, const gchar *sender,
+                    const gchar *channel, const gchar *room,
+                    const gchar *prompt_preview, gint64 created_at,
+                    gint64 last_activity, gint64 generation,
+                    GError **error)
+{
+    (void)base;
+    (void)session_key;
+    (void)ai_session_id;
+    (void)sender;
+    (void)channel;
+    (void)room;
+    (void)prompt_preview;
+    (void)created_at;
+    (void)last_activity;
+    (void)generation;
+    (void)error;
+    return TRUE;
+}
+
+static gboolean
+fake_floor_replace(LcDatabase *base, GPtrArray *rows, gint64 generation,
+                   GError **error)
+{
+    (void)base;
+    (void)rows;
+    (void)generation;
+    (void)error;
+    return TRUE;
+}
+
+static void
+fake_db_floor_fail_iface_init(LcDatabaseInterface *iface)
+{
+    iface->is_open = fake_floor_is_open;
+    iface->persist_generation_floor = fake_floor_read;
+    iface->deactivate_session_generation = fake_floor_deactivate;
+    iface->save_session_generation = fake_floor_save_gen;
+    iface->replace_archived_generation = fake_floor_replace;
+}
+
+static void
+test_floor_read_failure_stays_monotonic(void)
+{
+    FakeDbFloorFail             *db;
+    g_autoptr(LcSessionManager)  mgr = create_test_manager(10);
+    LcSession                   *s;
+    gint64                       before;
+
+    db = g_object_new(fake_db_floor_fail_get_type(), NULL);
+    lc_session_manager_set_database(mgr, LC_DATABASE(db));
+    before = g_get_real_time();
+
+    s = lc_session_manager_get_or_create(mgr, "room-a");
+    g_assert_nonnull(s);
+    lc_session_set_ai_session_id(s, "uuid-a");
+    /*
+     * save_sessions bumps before it logs.  remove() logs "Session
+     * removed" first, and that info does not match the expected
+     * warning, so the expectation wraps the save.  A second warning
+     * from the remove is fatal: the test suite treats an unexpected
+     * warning as a failure, which is the "warn once" check.
+     */
+    g_test_expect_message("LibreClaw", G_LOG_LEVEL_WARNING,
+                          "*Could not read the persist generation*");
+    g_assert_true(lc_session_manager_save_sessions(mgr, NULL));
+    g_test_assert_expected_messages();
+
+    lc_session_manager_remove(mgr, "room-a");
+
+    g_assert_cmpint(db->floor_calls, >=, 2);
+    g_assert_true(db->deactivated_generation > before);
+
+    g_object_unref(db);
+}
+
+static void
+test_old_schema_save_and_deactivate(void)
+{
+    sqlite3              *raw = NULL;
+    gchar                *errmsg = NULL;
+    g_autofree gchar     *dir = create_temp_dir();
+    g_autofree gchar     *path = NULL;
+    g_autoptr(GError)     error = NULL;
+    LcSqliteDatabase     *db;
+    gint                  rc;
+
+    path = g_build_filename(dir, "test.db", NULL);
+    rc = sqlite3_open(path, &raw);
+    g_assert_cmpint(rc, ==, SQLITE_OK);
+    rc = sqlite3_exec(raw,
+        "CREATE TABLE sessions ("
+        " session_key TEXT PRIMARY KEY,"
+        " ai_session_id TEXT,"
+        " sender TEXT,"
+        " channel TEXT,"
+        " room TEXT,"
+        " prompt_preview TEXT,"
+        " created_at INTEGER,"
+        " active INTEGER NOT NULL DEFAULT 1)",
+        NULL, NULL, &errmsg);
+    g_assert_cmpint(rc, ==, SQLITE_OK);
+    g_assert_null(errmsg);
+    sqlite3_close(raw);
+
+    db = lc_sqlite_database_new();
+    g_assert_true(lc_database_open(LC_DATABASE(db), path, &error));
+    g_assert_no_error(error);
+
+    g_assert_true(lc_database_save_session_generation(
+        LC_DATABASE(db), "room-a", "uuid-1", NULL, NULL, NULL, NULL,
+        1, 0, 1, &error));
+    g_assert_no_error(error);
+    g_assert_true(active_has(LC_DATABASE(db), "room-a", "uuid-1"));
+
+    g_assert_true(lc_database_deactivate_session_generation(
+        LC_DATABASE(db), "room-a", 2, &error));
+    g_assert_no_error(error);
+    g_assert_false(active_has(LC_DATABASE(db), "room-a", NULL));
+
+    g_assert_true(lc_database_save_session_generation(
+        LC_DATABASE(db), "room-a", "uuid-1", NULL, NULL, NULL, NULL,
+        1, 0, 1, &error));
+    g_assert_no_error(error);
+    g_assert_false(active_has(LC_DATABASE(db), "room-a", NULL));
+
+    g_assert_true(lc_database_save_session_generation(
+        LC_DATABASE(db), "room-a", "uuid-3", NULL, NULL, NULL, NULL,
+        1, 0, 3, &error));
+    g_assert_no_error(error);
+    g_assert_true(active_has(LC_DATABASE(db), "room-a", "uuid-3"));
+
+    g_object_unref(db);
+    remove_temp_dir(dir);
+}
+
+static void
+test_older_archive_does_not_replace_newer(void)
+{
+    g_autoptr(LcSessionManager) mgr = create_test_manager(10);
+    g_autoptr(GError)           error = NULL;
+    g_autoptr(GPtrArray)        archived = NULL;
+    g_autofree gchar           *dir = create_temp_dir();
+    LcSqliteDatabase           *db;
+    LcSession                  *s;
+
+    db = open_shared_session_db(mgr, NULL, dir);
+    s = lc_session_manager_get_or_create(mgr, "room-a");
+    g_assert_nonnull(s);
+    lc_session_set_ai_session_id(s, "uuid-old");
+    lc_session_manager_archive_session(mgr, "room-a");
+    g_assert_true(lc_session_manager_save_sessions(mgr, &error));
+    g_assert_no_error(error);
+
+    s = lc_session_manager_get_or_create(mgr, "room-a");
+    g_assert_nonnull(s);
+    lc_session_set_ai_session_id(s, "uuid-new");
+
+    lc_session_manager_test_wait_save_worker_idle();
+    lc_session_manager_test_pause_save_worker(TRUE);
+    lc_session_manager_save_sessions_async(mgr, NULL, NULL, NULL);
+    lc_session_manager_test_wait_save_worker_paused();
+
+    lc_session_manager_archive_session(mgr, "room-a");
+    g_assert_true(lc_session_manager_save_sessions(mgr, &error));
+    g_assert_no_error(error);
+
+    lc_session_manager_test_release_save_worker();
+    lc_session_manager_test_wait_save_worker_idle();
+    lc_session_manager_test_pause_save_worker(FALSE);
+
+    archived = lc_database_load_archived_sessions(LC_DATABASE(db), &error);
+    g_assert_no_error(error);
+    g_assert_true(archived_has(archived, "room-a", "uuid-new"));
+
+    g_object_unref(db);
+    remove_temp_dir(dir);
+}
+
+static void
+test_tombstone_for_missing_row(void)
+{
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *dir = create_temp_dir();
+    g_autofree gchar *path = NULL;
+    LcSqliteDatabase *db;
+
+    path = g_build_filename(dir, "test.db", NULL);
+    db = lc_sqlite_database_new();
+    g_assert_true(lc_database_open(LC_DATABASE(db), path, &error));
+    g_assert_no_error(error);
+
+    g_assert_true(lc_database_deactivate_session_generation(
+        LC_DATABASE(db), "ghost", 5, &error));
+    g_assert_no_error(error);
+    g_assert_true(lc_database_save_session_generation(
+        LC_DATABASE(db), "ghost", "uuid-old", NULL, NULL, NULL, NULL,
+        1, 0, 3, &error));
+    g_assert_no_error(error);
+    g_assert_false(active_has(LC_DATABASE(db), "ghost", NULL));
+
+    g_assert_true(lc_database_save_session_generation(
+        LC_DATABASE(db), "ghost", "uuid-new", NULL, NULL, NULL, NULL,
+        1, 0, 6, &error));
+    g_assert_no_error(error);
+    g_assert_true(active_has(LC_DATABASE(db), "ghost", "uuid-new"));
+
+    g_object_unref(db);
+    remove_temp_dir(dir);
+}
+
+static void
+test_paused_snapshot_does_not_create_tombstoned_key(void)
+{
+    g_autoptr(LcSessionManager) mgr = create_test_manager(10);
+    g_autofree gchar           *dir = create_temp_dir();
+    LcSqliteDatabase           *db;
+    LcSession                  *s;
+
+    db = open_shared_session_db(mgr, NULL, dir);
+    lc_session_manager_test_wait_save_worker_idle();
+    lc_session_manager_test_pause_save_worker(TRUE);
+
+    s = lc_session_manager_get_or_create(mgr, "room-ghost");
+    g_assert_nonnull(s);
+    lc_session_set_ai_session_id(s, "uuid-ghost");
+    lc_session_manager_save_sessions_async(mgr, NULL, NULL, NULL);
+    lc_session_manager_test_wait_save_worker_paused();
+
+    lc_session_manager_remove(mgr, "room-ghost");
+    lc_session_manager_test_release_save_worker();
+    lc_session_manager_test_wait_save_worker_idle();
+    lc_session_manager_test_pause_save_worker(FALSE);
+
+    g_assert_false(active_has(LC_DATABASE(db), "room-ghost", NULL));
+
+    g_object_unref(db);
+    remove_temp_dir(dir);
+}
+
+static void
+test_restart_newer_save_wins(void)
+{
+    g_autoptr(LcSessionManager) mgr1 = create_test_manager(10);
+    g_autoptr(LcSessionManager) mgr2 = create_test_manager(10);
+    g_autoptr(LcSessionManager) mgr3 = create_test_manager(10);
+    g_autoptr(GError)           error = NULL;
+    g_autofree gchar           *dir = create_temp_dir();
+    LcSqliteDatabase           *db;
+    LcSession                  *s;
+
+    db = open_shared_session_db(mgr1, NULL, dir);
+    s = lc_session_manager_get_or_create(mgr1, "room-a");
+    g_assert_nonnull(s);
+    lc_session_set_ai_session_id(s, "uuid-1");
+    g_assert_true(lc_session_manager_save_sessions(mgr1, &error));
+    g_assert_no_error(error);
+    g_clear_object(&mgr1);
+
+    lc_session_manager_set_database(mgr2, LC_DATABASE(db));
+    s = lc_session_manager_get_or_create(mgr2, "room-a");
+    g_assert_nonnull(s);
+    lc_session_set_ai_session_id(s, "uuid-2");
+    g_assert_true(lc_session_manager_save_sessions(mgr2, &error));
+    g_assert_no_error(error);
+
+    lc_session_manager_set_database(mgr3, LC_DATABASE(db));
+    g_assert_true(lc_session_manager_load_sessions(mgr3, &error));
+    g_assert_no_error(error);
+    s = lc_session_manager_get_or_create(mgr3, "room-a");
+    g_assert_nonnull(s);
+    g_assert_cmpstr(lc_session_get_ai_session_id(s), ==, "uuid-2");
+
+    g_object_unref(db);
+    remove_temp_dir(dir);
+}
+
+
 /*
  * Removing a session deactivates its row.  The next load does not
  * bring the conversation back.  No second save: the remove itself
@@ -3321,6 +4035,24 @@ main(int argc, char *argv[])
                     test_session_manager_stale_async_save_does_not_revive_db);
     g_test_add_func("/session-manager/limit/stale-async-save-does-not-revive-file",
                     test_session_manager_stale_async_save_does_not_revive_file);
+    g_test_add_func("/session-manager/limit/tombstone-survives-archive-rollback",
+                    test_tombstone_survives_archive_rollback);
+    g_test_add_func("/session-manager/limit/overlapping-saves-newer-archive-wins",
+                    test_overlapping_saves_newer_archive_wins);
+    g_test_add_func("/session-manager/limit/legacy-vfunc-fallback",
+                    test_legacy_vfunc_fallback);
+    g_test_add_func("/session-manager/limit/floor-read-failure-stays-monotonic",
+                    test_floor_read_failure_stays_monotonic);
+    g_test_add_func("/session-manager/limit/old-schema-save-and-deactivate",
+                    test_old_schema_save_and_deactivate);
+    g_test_add_func("/session-manager/limit/older-archive-does-not-replace-newer",
+                    test_older_archive_does_not_replace_newer);
+    g_test_add_func("/session-manager/limit/tombstone-for-missing-row",
+                    test_tombstone_for_missing_row);
+    g_test_add_func("/session-manager/limit/paused-snapshot-does-not-create-tombstoned-key",
+                    test_paused_snapshot_does_not_create_tombstoned_key);
+    g_test_add_func("/session-manager/limit/restart-newer-save-wins",
+                    test_restart_newer_save_wins);
     g_test_add_func("/session-manager/limit/removed-not-reloaded-db",
                     test_session_manager_removed_not_reloaded_db);
     g_test_add_func("/session-manager/limit/closed-not-reloaded-db",
