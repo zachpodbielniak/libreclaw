@@ -2957,6 +2957,140 @@ test_session_manager_load_park_cap_keeps_newer_db(void)
     remove_temp_dir(dir);
 }
 
+/*
+ * max_sessions 1, max_parked unlimited.  room-new is live.  room-mid
+ * is inside the timeout and is the overflow row that fills the live
+ * table, so the first restore loop breaks on it.  room-stale is older
+ * than that and already idle past timeout_minutes.  It must not be
+ * parked, and storage must drop it.  Check storage before
+ * get_or_create: a resume rewrites the file.
+ *
+ * Two rows are not enough.  The expiry check runs before the break,
+ * so the row right after the live share is still examined.  Only rows
+ * after the first non-expired overflow row skip that check.
+ */
+static void
+assert_overflow_expired_dropped(LcSessionManager *mgr)
+{
+    LcSession *s;
+
+    s = lc_session_manager_get(mgr, "room-new");
+    g_assert_nonnull(s);
+    g_assert_cmpstr(lc_session_get_ai_session_id(s), ==, "uuid-new");
+    g_assert_null(lc_session_manager_get(mgr, "room-stale"));
+    g_assert_null(lc_session_manager_get(mgr, "room-mid"));
+
+    s = lc_session_manager_get_or_create(mgr, "room-mid");
+    g_assert_nonnull(s);
+    g_assert_cmpstr(lc_session_get_ai_session_id(s), ==, "uuid-mid");
+
+    s = lc_session_manager_get_or_create(mgr, "room-stale");
+    g_assert_nonnull(s);
+    g_assert_null(lc_session_get_ai_session_id(s));
+}
+
+static void
+test_session_manager_load_overflow_expired_file(void)
+{
+    g_autoptr(LcSessionManager) mgr = NULL;
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *dir = NULL;
+    g_autofree gchar *path = NULL;
+    g_autofree gchar *body = NULL;
+    g_autofree gchar *saved = NULL;
+    gint64 now;
+
+    now = g_get_real_time() / G_USEC_PER_SEC;
+    dir = create_temp_dir();
+    path = g_build_filename(dir, "sessions.yaml", NULL);
+    body = g_strdup_printf(
+        "sessions:\n"
+        "  room-new:\n"
+        "    ai_session_id: uuid-new\n"
+        "    last_activity: %" G_GINT64_FORMAT "\n"
+        "  room-mid:\n"
+        "    ai_session_id: uuid-mid\n"
+        "    last_activity: %" G_GINT64_FORMAT "\n"
+        "  room-stale:\n"
+        "    ai_session_id: uuid-stale\n"
+        "    last_activity: %" G_GINT64_FORMAT "\n",
+        now - 10, now - 20, now - 2 * 3600);
+    g_assert_true(g_file_set_contents(path, body, -1, NULL));
+
+    mgr = create_test_manager(1);
+    /* Before persist_dir: the setter rewrites the file when one is set. */
+    lc_session_manager_set_max_parked(mgr, 0);
+    lc_session_manager_set_persist_dir(mgr, dir);
+    g_assert_true(lc_session_manager_load_sessions(mgr, &error));
+    g_assert_no_error(error);
+
+    g_assert_true(g_file_get_contents(path, &saved, NULL, NULL));
+    g_assert_nonnull(strstr(saved, "uuid-new"));
+    g_assert_nonnull(strstr(saved, "uuid-mid"));
+    g_assert_null(strstr(saved, "uuid-stale"));
+
+    assert_overflow_expired_dropped(mgr);
+    remove_temp_dir(dir);
+}
+
+static void
+test_session_manager_load_overflow_expired_db(void)
+{
+    g_autoptr(LcSessionManager) mgr1 = create_test_manager(10);
+    g_autoptr(LcSessionManager) mgr2 = create_test_manager(1);
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *dir = create_temp_dir();
+    g_autoptr(GPtrArray) rows = NULL;
+    LcSqliteDatabase *db;
+    LcSession *s;
+    gboolean saw_stale = FALSE;
+    gboolean saw_mid = FALSE;
+    gboolean saw_new = FALSE;
+    guint i;
+    gint64 now;
+
+    now = g_get_real_time() / G_USEC_PER_SEC;
+    lc_session_manager_set_max_parked(mgr2, 0);
+    db = open_shared_session_db(mgr1, mgr2, dir);
+
+    s = lc_session_manager_get_or_create(mgr1, "room-new");
+    lc_session_set_ai_session_id(s, "uuid-new");
+    lc_session_set_last_activity(s, now - 10);
+    s = lc_session_manager_get_or_create(mgr1, "room-mid");
+    lc_session_set_ai_session_id(s, "uuid-mid");
+    lc_session_set_last_activity(s, now - 20);
+    s = lc_session_manager_get_or_create(mgr1, "room-stale");
+    lc_session_set_ai_session_id(s, "uuid-stale");
+    lc_session_set_last_activity(s, now - 2 * 3600);
+
+    g_assert_true(lc_session_manager_save_sessions(mgr1, &error));
+    g_assert_no_error(error);
+
+    g_assert_true(lc_session_manager_load_sessions(mgr2, &error));
+    g_assert_no_error(error);
+
+    rows = lc_database_load_sessions(LC_DATABASE(db), &error);
+    g_assert_no_error(error);
+    g_assert_nonnull(rows);
+    for (i = 0; i < rows->len; i++) {
+        LcDbSession *row = (LcDbSession *)g_ptr_array_index(rows, i);
+
+        if (g_strcmp0(row->session_key, "room-stale") == 0)
+            saw_stale = TRUE;
+        if (g_strcmp0(row->session_key, "room-mid") == 0)
+            saw_mid = TRUE;
+        if (g_strcmp0(row->session_key, "room-new") == 0)
+            saw_new = TRUE;
+    }
+    g_assert_true(saw_new);
+    g_assert_true(saw_mid);
+    g_assert_false(saw_stale);
+
+    assert_overflow_expired_dropped(mgr2);
+    g_object_unref(db);
+    remove_temp_dir(dir);
+}
+
 
 int
 main(int argc, char *argv[])
@@ -3109,6 +3243,10 @@ main(int argc, char *argv[])
                     test_session_manager_load_park_cap_keeps_newer_file);
     g_test_add_func("/session-manager/limit/load-park-cap-keeps-newer-db",
                     test_session_manager_load_park_cap_keeps_newer_db);
+    g_test_add_func("/session-manager/limit/load-overflow-expired-file",
+                    test_session_manager_load_overflow_expired_file);
+    g_test_add_func("/session-manager/limit/load-overflow-expired-db",
+                    test_session_manager_load_overflow_expired_db);
 
     return g_test_run();
 }

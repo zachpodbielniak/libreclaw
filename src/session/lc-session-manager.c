@@ -1698,8 +1698,11 @@ session_persist_memory(LcSessionManager *self)
  * park_seq grows as rows are parked, and the cap forgets the lowest
  * seq: that has to be the quietest overflow row, not the newest.
  * A clock already past timeout_minutes is removed from storage
- * instead of being reloaded.  The file rewrite waits until the
- * archive is loaded; doing it here would save an empty archive.
+ * instead of being reloaded, including a row the live loop never
+ * reaches.  That loop breaks on the first non-expired overflow row,
+ * so an older expired row has to be dropped in its own pass.  The
+ * file rewrite waits until the archive is loaded; doing it here
+ * would save an empty archive.
  */
 static void
 session_restore_saved(LcSessionManager *self, GPtrArray *rows)
@@ -1721,21 +1724,26 @@ session_restore_saved(LcSessionManager *self, GPtrArray *rows)
     }
     qsort(items, n, sizeof(LcRestoreItem), restore_item_cmp);
 
-    /* Live share, newest first.  A missing clock sorts as now. */
+    /* Expired rows first.  Both loops below only see live-eligible rows. */
     for (i = 0; i < n; i++) {
         LcDbSession *row = items[i].row;
 
-        if (row_past_timeout(self, row)) {
-            g_info("Not restoring session '%s': idle past timeout",
-                   row->session_key);
-            session_deactivate_row(self, row->session_key);
-            self->storage_dropped = TRUE;
-            done[i] = TRUE;
+        if (!row_past_timeout(self, row))
             continue;
-        }
+        g_info("Not restoring session '%s': idle past timeout",
+               row->session_key);
+        session_deactivate_row(self, row->session_key);
+        self->storage_dropped = TRUE;
+        done[i] = TRUE;
+    }
+
+    /* Live share, newest first.  A missing clock sorts as now. */
+    for (i = 0; i < n; i++) {
+        if (done[i])
+            continue;
         if ((gint)g_hash_table_size(self->sessions) >= self->max_sessions)
             break;
-        session_restore_row(self, row);
+        session_restore_row(self, items[i].row);
         done[i] = TRUE;
     }
 
