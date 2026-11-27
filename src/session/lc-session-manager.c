@@ -99,6 +99,8 @@ struct _LcSessionManager
     GQueue         *waiters;          /* LcSessionWaiter* (owned) */
     guint           retry_source_id;
     guint           retry_late_source_id;
+    const gchar    *answering_key;    /* the waiter being answered, or
+                                       * NULL; borrowed from it */
 };
 
 /*
@@ -690,7 +692,9 @@ static void
 session_answer_waiters(LcSessionManager *self, gboolean late)
 {
     GList    *link;
+    GList    *last;
     gboolean  full = FALSE;
+    gboolean  done = FALSE;
 
     /*
      * Oldest first.  Once one cannot be placed the table is full, and no
@@ -700,8 +704,14 @@ session_answer_waiters(LcSessionManager *self, gboolean late)
      * key are answered in their order, since a later one is only
      * answered once an earlier one has brought its session live.
      */
+    /*
+     * Only the waiters there when the pass began.  One a callback queues
+     * is retried by the pass that queueing schedules, so a callback that
+     * always queues again cannot keep this loop going.
+     */
+    last = self->waiters->tail;
     link = self->waiters->head;
-    while (link != NULL) {
+    while (link != NULL && !done) {
         LcSessionWaiter *w = (LcSessionWaiter *)link->data;
         LcSession       *session;
         GList           *next;
@@ -712,6 +722,8 @@ session_answer_waiters(LcSessionManager *self, gboolean late)
         else if (!full)
             session = lc_session_manager_get_or_create(self,
                                                        w->session_key);
+
+        done = (link == last);
 
         if (session == NULL) {
             full = TRUE;  /* the next slot to free retries */
@@ -725,7 +737,15 @@ session_answer_waiters(LcSessionManager *self, gboolean late)
         g_info("Session '%s' is free for a waiting message (%u still "
                "waiting)", w->session_key,
                g_queue_get_length(self->waiters));
+
+        /*
+         * It is the head of its key's line now, so routing it again from
+         * the callback -- as lc-app does -- hands it the session rather
+         * than queueing it behind the next message for the same key.
+         */
+        self->answering_key = w->session_key;
         w->func(self, session, w->user_data);
+        self->answering_key = NULL;
         lc_session_waiter_free(w);
         link = next;
     }
@@ -826,12 +846,17 @@ lc_session_manager_get_for_message(
     g_return_val_if_fail(LC_IS_SESSION_MANAGER(self), NULL);
     g_return_val_if_fail(session_key != NULL, NULL);
 
-    /* Behind a message of its own that is still waiting, live or not */
-    for (link = self->waiters->head; link != NULL; link = link->next) {
-        LcSessionWaiter *w = (LcSessionWaiter *)link->data;
+    /*
+     * Behind a message of its own that is still waiting, live or not --
+     * unless this is that message, being answered.
+     */
+    if (g_strcmp0(self->answering_key, session_key) != 0) {
+        for (link = self->waiters->head; link != NULL; link = link->next) {
+            LcSessionWaiter *w = (LcSessionWaiter *)link->data;
 
-        if (g_strcmp0(w->session_key, session_key) == 0)
-            return NULL;
+            if (g_strcmp0(w->session_key, session_key) == 0)
+                return NULL;
+        }
     }
 
     /* Live: get_or_create() stamps it as used, which get() does not */

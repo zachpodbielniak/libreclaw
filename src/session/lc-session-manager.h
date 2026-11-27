@@ -116,7 +116,10 @@ lc_session_manager_wait_for_session(
  * The session for a channel message, under the rule that keeps waiting
  * messages in order: a live session takes the message, and counts as
  * used; a new one is created only when nobody is waiting, so a room
- * that has been waiting is not overtaken by one that has not.
+ * that has been waiting is not overtaken by one that has not.  A
+ * message for a key that already has a message waiting waits behind
+ * it -- except the waiting message itself, routed again from its
+ * #LcSessionReadyFunc, which is handed the session.
  *
  * Returns: (transfer none) (nullable): the session, or %NULL when the
  *   caller must lc_session_manager_wait_for_session()

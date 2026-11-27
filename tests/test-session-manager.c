@@ -1843,6 +1843,57 @@ test_session_manager_limit_late_release_answers_waiter(void)
 }
 
 
+/*
+ * What lc-app does when a waiting message is answered: route it again
+ * with lc_session_manager_get_for_message().  That must hand over the
+ * session -- the message answered is the head of its key's line -- and
+ * not send it back to wait behind the next message for the same key.
+ * Sent back, two messages for one room took turns re-queueing each
+ * other inside one pass, forever.
+ */
+static void
+on_limit_reroute_ready(
+    LcSessionManager *manager,
+    LcSession        *session,
+    gpointer          user_data
+){
+    LcSession *routed;
+
+    routed = lc_session_manager_get_for_message(manager,
+        lc_session_get_session_key(session));
+    g_assert_true(routed == session);
+    on_limit_order_ready(manager, session, user_data);
+}
+
+static void
+test_session_manager_limit_rerouted_waiters_for_one_key(void)
+{
+    g_autoptr(LcSessionManager) mgr = NULL;
+    LimitOrder o = { NULL, 0 };
+    LcSession *held;
+
+    o.order = g_string_new(NULL);
+    mgr = create_test_manager(1);
+
+    held = g_object_ref(lc_session_manager_get_or_create(mgr, "room-a"));
+    lc_session_manager_wait_for_session(mgr, "room-k",
+                                        on_limit_reroute_ready, &o, NULL);
+    lc_session_manager_wait_for_session(mgr, "room-k",
+                                        on_limit_reroute_ready, &o, NULL);
+    while (g_main_context_iteration(NULL, FALSE))
+        ;
+    g_assert_cmpuint(o.answered, ==, 0);
+
+    g_object_unref(held);
+    lc_session_manager_reap_expired(mgr);
+    limit_order_await(&o, 2);
+
+    g_assert_cmpstr(o.order->str, ==, "room-k,room-k");
+    g_assert_cmpuint(lc_session_manager_get_waiting(mgr), ==, 0);
+    g_string_free(o.order, TRUE);
+}
+
+
 int
 main(int argc, char *argv[])
 {
@@ -1950,6 +2001,8 @@ main(int argc, char *argv[])
                     test_session_manager_limit_live_waiter_passes_a_blocked_one);
     g_test_add_func("/session-manager/limit/late-release-answers-waiter",
                     test_session_manager_limit_late_release_answers_waiter);
+    g_test_add_func("/session-manager/limit/rerouted-waiters-for-one-key",
+                    test_session_manager_limit_rerouted_waiters_for_one_key);
 
     return g_test_run();
 }
