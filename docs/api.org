@@ -212,7 +212,9 @@ List all channels with their connection state.
 #+end_src
 
 **** =GET /api/v1/sessions=
-List all active sessions.
+List all live sessions.  A conversation parked at =session.max_sessions=
+is not listed: it is not live, and resumes when its key next has a
+message.  =!sessions= in chat lists parked conversations too.
 
 #+begin_src json
 {
@@ -229,7 +231,8 @@ List all active sessions.
 #+end_src
 
 **** =GET /api/v1/sessions/{key}=
-Single session detail. URL-encode the session key.
+Single session detail. URL-encode the session key.  A parked key
+answers 404, as it is not live.
 
 **** =GET /api/v1/messages=
 List in-flight messages.

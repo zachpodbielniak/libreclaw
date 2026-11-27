@@ -6155,7 +6155,7 @@ process_msg_after_stt(SttCtx *ctx, gchar *transcript)
          * said to its sender.  Put back what was taken from ctx above
          * and re-enter with the transcript already applied.
          */
-        g_warning("Session limit reached and every session is busy; "
+        g_message("Session limit reached and every session is busy; "
                   "message from '%s' for '%s' waits for a free one "
                   "(%u already waiting)",
                   lc_inbound_message_get_sender_id(filtered_msg),

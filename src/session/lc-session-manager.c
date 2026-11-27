@@ -134,10 +134,14 @@ lc_parked_free(LcParked *p)
     g_slice_free(LcParked, p);
 }
 
-/* @self's parked row for @key, or %NULL */
-#define PARKED_ROW(table, key) \
-    (g_hash_table_lookup((table), (key)) != NULL \
-        ? ((LcParked *)g_hash_table_lookup((table), (key)))->row : NULL)
+/* @table's parked row for @key, or %NULL */
+static LcDbSession *
+parked_row(GHashTable *table, const gchar *key)
+{
+    LcParked *p = (LcParked *)g_hash_table_lookup(table, key);
+
+    return (p != NULL) ? p->row : NULL;
+}
 
 /*
  * LcSessionWaiter:
@@ -582,7 +586,7 @@ session_create(LcSessionManager *self, const gchar *session_key)
                                         (guint)self->watchdog_timeout_s);
 
     /* The conversation this key was parked with, if it was */
-    row = PARKED_ROW(self->parked, session_key);
+    row = parked_row(self->parked, session_key);
     if (row != NULL) {
         session_apply_row(session, row);
         g_info("Session '%s': resumed parked AI session '%s'",
@@ -1922,7 +1926,7 @@ lc_session_manager_archive_session(
          * A parked session is closed too.  Left parked, the room's next
          * message would resume the conversation it was told to close.
          */
-        row = PARKED_ROW(self->parked, session_key);
+        row = parked_row(self->parked, session_key);
         if (row == NULL)
             return;
 

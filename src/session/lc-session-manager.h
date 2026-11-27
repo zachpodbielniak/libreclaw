@@ -139,6 +139,9 @@ lc_session_manager_get_for_message(
  * lc_session_manager_get_waiting:
  * @self: an #LcSessionManager
  *
+ * How many callers are queued in lc_session_manager_wait_for_session()
+ * and not yet answered.
+ *
  * Returns: how many callers are waiting for a session
  *
  * Since: 0.30.13
