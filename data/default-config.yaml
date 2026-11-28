@@ -308,6 +308,13 @@ ai:
   #   turn fails. The tmux provider uses its own command and inactivity
   #   bounds instead.
   #
+  # background_wait_ms: how long a streamed turn keeps going after the
+  #   CLI ended it with background work still running (a Claude Code
+  #   sub-agent or background shell), waiting for the turn the CLI runs
+  #   by itself when that work finishes. On expiry the CLI is stopped
+  #   and the reply says what was left running. 0 waits as long as the
+  #   CLI runs. Default 1800000 (30 minutes).
+  #
   # tmux.socket: the tmux server socket LibreClaw runs its
   #   claude-code-tmux sessions on (tmux -L <name>).  Default
   #   "libreclaw".
@@ -333,6 +340,7 @@ ai:
   #   worker thread forever.  Default 30000 (30 s).
   #
   process_timeout_ms: 0
+  background_wait_ms: 1800000
   # tmux:
   #   socket: "libreclaw"
   #   command_timeout_ms: 30000

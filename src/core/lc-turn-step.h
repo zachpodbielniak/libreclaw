@@ -43,6 +43,37 @@ typedef enum {
     LC_TURN_STEP_STATUS
 } LcTurnStepKind;
 
+/**
+ * LC_TURN_STEP_DETAIL_TURN_CONTINUED:
+ *
+ * The detail of a %LC_TURN_STEP_STATUS step that says the backend ended a
+ * turn and then started another by itself in the same run -- a Claude
+ * Code sub-agent or background shell finished, and the CLI ran the turn
+ * its notification asked for.  What follows belongs to that later turn,
+ * and the reply carries both (VENTURE #58).  Set only by libreclaw, from
+ * ai-glib's %AI_EVENT_TURN_CONTINUED; never by the model.
+ *
+ * A marker on a status step rather than a kind of its own, so a consumer
+ * that does not know it -- every client drawing the conversation --
+ * renders it as the notice it also is.
+ *
+ * Since: 0.30.15
+ */
+#define LC_TURN_STEP_DETAIL_TURN_CONTINUED "turn-continued"
+
+/**
+ * LC_TURN_STEP_DETAIL_BACKGROUND_ABANDONED:
+ *
+ * The detail of a %LC_TURN_STEP_STATUS step that says the backend ended a
+ * turn with background work still running, and the run stopped waiting
+ * for it at `ai.background_wait_ms`.  The step's text names the work; its
+ * result was never delivered.  From ai-glib's
+ * %AI_EVENT_BACKGROUND_ABANDONED.
+ *
+ * Since: 0.30.15
+ */
+#define LC_TURN_STEP_DETAIL_BACKGROUND_ABANDONED "background-abandoned"
+
 #define LC_TYPE_TURN_STEP (lc_turn_step_get_type())
 
 GType lc_turn_step_get_type(void) G_GNUC_CONST;

@@ -569,6 +569,7 @@ startup and inactivity bounds; it does not use the subprocess deadline.
 | Key                       | Type    | Required | Default          | Description                                                                                                                                                                                                                                                                                             |
 |---------------------------+---------+----------+------------------+---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | =process_timeout_ms= | integer | no | =0= (disabled) | Optional wall-clock deadline in milliseconds for one synchronous or streaming CLI subprocess run. A positive value kills the child and fails the turn on expiry. The tmux provider uses its own command and inactivity bounds. |
+| =background_wait_ms= | integer | no | =1800000= (30 min) | (Since 0.30.15) How long a streamed turn keeps going after the CLI ended it with background work of its own still running (a Claude Code sub-agent or background shell). The CLI runs another turn by itself when the work finishes, and that turn's text is appended to the reply. On expiry the CLI is stopped and the reply ends with a note naming the work. =0= waits as long as the CLI runs. See [[*Late turns (Since 0.30.15)][Late turns]]. |
 | =tmux.socket=             | string  | no       | ="libreclaw"=    | (Since 0.23.7) tmux server socket the =claude-code-tmux= provider runs sessions on (=tmux -L <name>=). Inspect with =tmux -L libreclaw list-sessions=. *Do not set this to ="default"=*: that is the socket a bare =tmux= uses, and a tmux server is all-or-nothing --- anything that kills it kills every session on it, so sharing it lets a LibreClaw teardown destroy your own hand-started tmux sessions. |
 | =tmux.command_timeout_ms= | integer | no       | =30000= (30 s)   | Deadline for each tmux plumbing command the =claude-code-tmux= provider runs (=new-session=, =send-keys=, =load-buffer=, =paste-buffer=, =kill-session=, ...). These complete in milliseconds when tmux is healthy; the deadline only matters when the tmux server wedges. On expiry the command is killed. |
 
@@ -579,6 +580,38 @@ ai:
     socket: "libreclaw"
     command_timeout_ms: 30000
 #+end_src
+
+*** Late turns (Since 0.30.15)
+Claude Code can end a turn -- write its =result= -- while a sub-agent or
+background shell it started is still running. It does not exit then: it
+waits, and when the work finishes runs *another turn by itself*, with no
+new message, and writes a second =result=. Before 0.30.15 (ai-glib before
+0.16.1) that second turn was read and dropped: the reply carried the
+first turn's text only, so an agent that said "the rest is coming from a
+sub-agent" never delivered the rest. VENTURE #58.
+
+Now, on a streamed turn (steps on, or steering on):
+
+- the reply is every turn of the run, joined by a blank line, as one
+  message;
+- when the later turn begins, a =LC_TURN_STEP_STATUS= step is emitted
+  with detail =LC_TURN_STEP_DETAIL_TURN_CONTINUED= (="turn-continued"=)
+  and text ="Continuing the turn: background work finished: <id> (completed)"=;
+- if the work never reports back, at =ai.background_wait_ms= the CLI is
+  stopped, the reply ends with a note naming the work, and a status step
+  with detail =LC_TURN_STEP_DETAIL_BACKGROUND_ABANDONED=
+  (="background-abandoned"=) is emitted.
+
+Both steps are queued before the reply is collected
+(=lc_session_process_message_finish()= drains the step queue first), so a
+consumer always sees the marker before the reply it qualifies. clawtilla
+uses them: a =clawtilla_task_progress= hold from the earlier turn is spent
+on "turn-continued", and the task fails on "background-abandoned".
+
+The session stays busy for the whole run, as it always did while the CLI
+was alive; messages for it queue until the run ends. A one-shot turn
+(steps and steering both off) uses the synchronous path and is
+unchanged.
 
 *** Persistent-Worker Subagent (=ai.subagent=) (Since 0.23.0)
 Opt-in registry of session-detached background workers.  LibreClaw kills

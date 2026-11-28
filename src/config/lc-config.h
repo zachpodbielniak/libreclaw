@@ -380,6 +380,25 @@ gint
 lc_config_get_ai_process_timeout_ms(LcConfig *self);
 
 /**
+ * lc_config_get_ai_background_wait_ms:
+ * @self: an #LcConfig
+ *
+ * Returns "ai.background_wait_ms" -- how long a streamed CLI turn keeps
+ * reading after the CLI ended it with background work of its own still
+ * running (a Claude Code sub-agent or background shell), waiting for the
+ * turn the CLI runs by itself when that work finishes.  On expiry the CLI
+ * is stopped and the reply says what was left running.  0 waits for as
+ * long as the CLI runs.  See ai-glib's AiCliClient:background-wait-ms.
+ *
+ * Returns: the bound in milliseconds, or -1 when the key is absent or
+ *   unparseable, which keeps ai-glib's default (30 minutes)
+ *
+ * Since: 0.30.15
+ */
+gint
+lc_config_get_ai_background_wait_ms(LcConfig *self);
+
+/**
  * lc_config_get_ai_command_for:
  * @self: an #LcConfig
  * @cli_type: (nullable): a canonical CLI type ("acp")

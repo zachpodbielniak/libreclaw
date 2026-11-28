@@ -1098,6 +1098,19 @@ lc_config_get_ai_process_timeout_ms(LcConfig *self)
     return MAX(read_nonneg_int_member(ai, "process_timeout_ms"), 0);
 }
 
+gint
+lc_config_get_ai_background_wait_ms(LcConfig *self)
+{
+    YamlMapping *ai;
+
+    g_return_val_if_fail(LC_IS_CONFIG(self), -1);
+    if (self->root == NULL)
+        return -1;
+
+    ai = yaml_mapping_get_mapping_member(self->root, "ai");
+    return read_nonneg_int_member(ai, "background_wait_ms");
+}
+
 const gchar *
 lc_config_get_ai_command_for(LcConfig    *self,
                              const gchar *cli_type)
