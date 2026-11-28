@@ -536,7 +536,7 @@ lc_failover_to_json(LcFailover *self);
  *
  * Returns: (transfer full): the payload
  *
- * Since: 0.30.15
+ * Since: 0.30.16
  */
 JsonObject *
 lc_failover_held_to_json(LcFailoverReason  reason,

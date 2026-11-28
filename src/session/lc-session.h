@@ -705,7 +705,7 @@ gint lc_session_get_last_stop_reason(LcSession *self);
  *
  * Set before #LcSession::turn-finished is emitted.
  *
- * Since: 0.30.15
+ * Since: 0.30.16
  *
  * Returns: the reason, or %LC_FAILOVER_REASON_NONE when the turn was
  *   answered or failed for a reason of its own
@@ -721,7 +721,7 @@ LcFailoverReason lc_session_get_last_refusal(LcSession    *self,
  * Whether the last turn that ended was answered: no error, and no
  * response the CLI marked as one.
  *
- * Since: 0.30.15
+ * Since: 0.30.16
  *
  * Returns: %TRUE when it was
  */

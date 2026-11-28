@@ -199,7 +199,7 @@ struct _LcSession
 
     /*
      * Why the last turn could not be answered, whatever the failover
-     * list says (Since 0.30.15).  The worker records what failed --
+     * list says (Since 0.30.16).  The worker records what failed --
      * the client's error, or a response the CLI itself marked as an
      * error -- and the main thread classifies it when the turn ends,
      * so an agent with no fallbacks still knows its login is gone.

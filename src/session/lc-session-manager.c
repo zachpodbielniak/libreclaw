@@ -140,7 +140,7 @@ struct _LcSessionManager
     gint64          persist_generation;
 
     /*
-     * The account-wide hold (Since 0.30.15): the last ended turn was
+     * The account-wide hold (Since 0.30.16): the last ended turn was
      * refused for a reason that is the account's, not the turn's.
      */
     LcFailoverReason held_reason;
@@ -382,7 +382,7 @@ lc_session_manager_class_init(LcSessionManagerClass *klass)
      * thread as a turn ends, so a refusal repeated by every session
      * behind the same dead login is one emission, not one per turn.
      *
-     * Since: 0.30.15
+     * Since: 0.30.16
      */
     sm_signals[SIGNAL_HOLD_CHANGED] = g_signal_new(
         "hold-changed", G_TYPE_FROM_CLASS(klass), G_SIGNAL_RUN_LAST,
