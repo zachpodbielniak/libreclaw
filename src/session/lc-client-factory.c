@@ -383,4 +383,19 @@ lc_client_factory_apply_config(AiCliClient *client,
             ai_cli_client_set_process_timeout_ms(client,
                                                  process_timeout_ms);
     }
+
+    /*
+     * The background-work wait (VENTURE #58), on the same rule: absent
+     * resolves to ai-glib's default rather than leaving whatever a
+     * reused client last had.
+     */
+    {
+        gint background_wait_ms;
+
+        background_wait_ms = lc_config_get_ai_background_wait_ms(config);
+        ai_cli_client_set_background_wait_ms(
+            client, background_wait_ms >= 0
+                ? background_wait_ms
+                : AI_CLI_CLIENT_DEFAULT_BACKGROUND_WAIT_MS);
+    }
 }

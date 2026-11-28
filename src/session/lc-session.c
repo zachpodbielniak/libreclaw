@@ -1847,10 +1847,30 @@ step_arm_drain_locked(LcSession *self)
 /*
  * Main thread: hand every queued step to whoever is listening.
  */
+static void step_drain_now(LcSession *self);
+
 static gboolean
 step_drain_idle(gpointer user_data)
 {
-    LcSession *self = LC_SESSION(user_data);
+    step_drain_now(LC_SESSION(user_data));
+
+    return G_SOURCE_REMOVE;
+}
+
+/*
+ * Main thread: hand every queued step to whoever is listening, now.
+ *
+ * The idle does this in the ordinary course.  It is also called when a
+ * turn's answer is collected, because the idle runs at
+ * %G_PRIORITY_DEFAULT_IDLE and the worker's completion at
+ * %G_PRIORITY_DEFAULT: the answer could otherwise overtake the last
+ * steps of its own turn.  That ordering matters for a turn-continued or
+ * background-abandoned step, which clawtilla must see before the reply
+ * it qualifies.
+ */
+static void
+step_drain_now(LcSession *self)
+{
     g_autoptr(GPtrArray) batch = g_ptr_array_new_with_free_func(
         (GDestroyNotify)lc_turn_step_free);
     guint dropped;
@@ -1886,8 +1906,6 @@ step_drain_idle(gpointer user_data)
 
         g_signal_emit(self, signals[SIGNAL_TURN_STEP], 0, step);
     }
-
-    return G_SOURCE_REMOVE;
 }
 
 /*
@@ -1997,6 +2015,44 @@ on_ai_event(AiEventSource *source, AiEvent *event, gpointer user_data)
                 LC_TURN_STEP_TOOL, NULL,
                 ai_tool_result_get_tool_name(result), NULL, TRUE));
         }
+        break;
+    }
+
+    case AI_EVENT_TURN_CONTINUED:
+    case AI_EVENT_BACKGROUND_ABANDONED: {
+        const gchar *what = ai_event_get_text(event);
+        gboolean continued = (kind == AI_EVENT_TURN_CONTINUED);
+        g_autofree gchar *text = NULL;
+
+        /*
+         * A turn boundary inside one run (VENTURE #58).  The prose still
+         * buffered is the earlier turn's closing text, which the reply
+         * carries -- ai-glib joins every turn of the run into it -- so it
+         * is discarded here exactly as at the end of the stream.
+         *
+         * Then one status step, with a marker in its detail.  Unlike the
+         * CLI's own system chatter this has a known meaning: it is the
+         * only thing that tells clawtilla, while it is happening, that
+         * the turn the agent's clawtilla_task_progress call held open
+         * has ended and a later one has begun -- or that the run gave up
+         * on the work that later turn was waiting for.
+         */
+        g_string_truncate(self->step_text, 0);
+
+        if (continued)
+            text = g_strdup_printf("Continuing the turn: %s",
+                                   what != NULL && what[0] != '\0'
+                                       ? what : "the backend started "
+                                                "another turn");
+        else
+            text = g_strdup(what != NULL && what[0] != '\0'
+                                ? what : "Background work was abandoned");
+
+        step_enqueue_locked(self, lc_turn_step_new(
+            LC_TURN_STEP_STATUS, text, NULL,
+            continued ? LC_TURN_STEP_DETAIL_TURN_CONTINUED
+                      : LC_TURN_STEP_DETAIL_BACKGROUND_ABANDONED,
+            FALSE));
         break;
     }
 
@@ -4065,6 +4121,15 @@ lc_session_process_message_finish(
 ){
     g_return_val_if_fail(LC_IS_SESSION(self), NULL);
     g_return_val_if_fail(g_task_is_valid(result, self), NULL);
+
+    /*
+     * The turn's steps before its answer; see step_drain_now().  Only on
+     * the thread that owns the context they are delivered on, which is
+     * where the answer is being collected in every caller.
+     */
+    if (self->step_context != NULL &&
+        g_main_context_is_owner(self->step_context))
+        step_drain_now(self);
 
     return (LcOutboundMessage *)g_task_propagate_pointer(
         G_TASK(result), error
