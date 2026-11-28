@@ -138,6 +138,14 @@ struct _LcSessionManager
      * a generation the database has already passed.
      */
     gint64          persist_generation;
+
+    /*
+     * The account-wide hold (Since 0.30.15): the last ended turn was
+     * refused for a reason that is the account's, not the turn's.
+     */
+    LcFailoverReason held_reason;
+    gint64           held_reset;
+    gchar           *held_message;
     gboolean        persist_generation_loaded;
     gboolean        persist_generation_warned;
     LcFileGate      file_gate;
@@ -226,6 +234,7 @@ lc_session_waiter_free(LcSessionWaiter *w)
 enum {
     SIGNAL_SESSION_CREATED,
     SIGNAL_SESSION_REMOVED,
+    SIGNAL_HOLD_CHANGED,
     N_SM_SIGNALS
 };
 
@@ -312,6 +321,7 @@ lc_session_manager_finalize(GObject *object)
     lc_hooks_free(self->hooks);
     g_strfreev(self->model_chain);
     g_clear_object(&self->failover);
+    g_free(self->held_message);
 
     G_OBJECT_CLASS(lc_session_manager_parent_class)->finalize(object);
 }
@@ -362,6 +372,21 @@ lc_session_manager_class_init(LcSessionManagerClass *klass)
         "session-removed", G_TYPE_FROM_CLASS(klass), G_SIGNAL_RUN_LAST,
         0, NULL, NULL, NULL, G_TYPE_NONE, 1,
         G_TYPE_STRING);
+
+    /**
+     * LcSessionManager::hold-changed:
+     * @self: the manager
+     *
+     * The account-wide hold began, changed its reason or reset, or
+     * ended -- see lc_session_manager_get_hold().  Emitted on the main
+     * thread as a turn ends, so a refusal repeated by every session
+     * behind the same dead login is one emission, not one per turn.
+     *
+     * Since: 0.30.15
+     */
+    sm_signals[SIGNAL_HOLD_CHANGED] = g_signal_new(
+        "hold-changed", G_TYPE_FROM_CLASS(klass), G_SIGNAL_RUN_LAST,
+        0, NULL, NULL, NULL, G_TYPE_NONE, 0);
 }
 
 static void
@@ -672,10 +697,58 @@ session_schedule_retry(LcSessionManager *self)
     self->retry_source_id = lc_idle_add(session_retry_waiters, self);
 }
 
+/*
+ * A turn ended: does it start, move or end the account-wide hold?  A
+ * turn that failed for a reason of its own (a timeout, a cancel) says
+ * nothing about the account either way, so only an answered turn ends
+ * a hold.
+ */
+static void
+session_update_hold(LcSessionManager *self, LcSession *session)
+{
+    const gchar *message = NULL;
+    gint64 reset = 0;
+    LcFailoverReason reason;
+
+    reason = lc_session_get_last_refusal(session, &reset, &message);
+
+    if (reason != LC_FAILOVER_REASON_NONE) {
+        gboolean moved = reason != self->held_reason ||
+                         reset != self->held_reset;
+
+        g_free(self->held_message);
+        self->held_message = g_strdup(message);
+        self->held_reason = reason;
+        self->held_reset = reset;
+
+        if (moved) {
+            g_message("Turns are held: %s%s%s",
+                      lc_failover_reason_describe(reason),
+                      message != NULL ? ": " : "",
+                      message != NULL ? message : "");
+            g_signal_emit(self, sm_signals[SIGNAL_HOLD_CHANGED], 0);
+        }
+        return;
+    }
+
+    if (self->held_reason == LC_FAILOVER_REASON_NONE ||
+        !lc_session_get_last_turn_answered(session))
+        return;
+
+    self->held_reason = LC_FAILOVER_REASON_NONE;
+    self->held_reset = 0;
+    g_clear_pointer(&self->held_message, g_free);
+    g_message("Turns are answered again; the hold is over");
+    g_signal_emit(self, sm_signals[SIGNAL_HOLD_CHANGED], 0);
+}
+
 static void
 on_session_turn_finished(LcSession *session, gpointer user_data)
 {
-    session_schedule_retry(LC_SESSION_MANAGER(user_data));
+    LcSessionManager *self = LC_SESSION_MANAGER(user_data);
+
+    session_update_hold(self, session);
+    session_schedule_retry(self);
 }
 
 /*
@@ -3011,4 +3084,29 @@ lc_session_manager_format_sessions(LcSessionManager *self)
     }
 
     return g_string_free(buf, FALSE);
+}
+
+LcFailoverReason
+lc_session_manager_get_hold(LcSessionManager *self,
+                            gint64           *reset_out,
+                            const gchar     **message_out)
+{
+    g_return_val_if_fail(LC_IS_SESSION_MANAGER(self),
+                         LC_FAILOVER_REASON_NONE);
+
+    if (reset_out != NULL)
+        *reset_out = self->held_reset;
+    if (message_out != NULL)
+        *message_out = self->held_message;
+
+    return self->held_reason;
+}
+
+JsonObject *
+lc_session_manager_hold_to_json(LcSessionManager *self)
+{
+    g_return_val_if_fail(LC_IS_SESSION_MANAGER(self), NULL);
+
+    return lc_failover_held_to_json(self->held_reason, self->held_reset,
+                                    self->held_message);
 }

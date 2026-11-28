@@ -619,6 +619,43 @@ test_failover_sent_and_repeated_on_connect(void)
     fixture_teardown(&fixture);
 }
 
+/*
+ * A hold is repeated after the next hello too.  A daemon restarted while
+ * every turn is refused -- a login that is gone -- would otherwise go on
+ * delivering into it, since nothing else would ever tell it again.
+ */
+static void
+test_held_repeated_on_connect(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(LcClawtillaChannel) channel = NULL;
+    g_autoptr(JsonObject) held = lc_failover_held_to_json(
+        LC_FAILOVER_REASON_SIGNED_OUT, 0, "Not logged in");
+    g_autoptr(JsonObject) hello = NULL;
+    g_autoptr(JsonObject) repeated = NULL;
+    g_autofree gchar *kind = NULL;
+    JsonObject *payload;
+
+    fixture_setup(&fixture);
+
+    channel = lc_clawtilla_channel_new(fixture.socket_path, "chief");
+    lc_clawtilla_channel_send_failover(channel, held);
+
+    lc_channel_connect_async(LC_CHANNEL(channel), NULL, NULL, NULL);
+    g_assert_true(pump_until(have_connection, &fixture, 2000));
+    hello = read_frame(&fixture, NULL);
+
+    repeated = read_frame(&fixture, &kind);
+    g_assert_cmpstr(kind, ==, "agent.failover");
+    payload = json_object_get_object_member(repeated, "payload");
+    g_assert_cmpstr(json_object_get_string_member(payload, "state"), ==,
+                    "held");
+    g_assert_cmpstr(json_object_get_string_member(payload, "reason"), ==,
+                    "signed-out");
+
+    fixture_teardown(&fixture);
+}
+
 /* A keepalive must be answered, or the daemon will conclude the agent died. */
 static void
 test_ping_is_answered(void)
@@ -766,6 +803,8 @@ main(int argc, char *argv[])
     g_test_add_func("/clawtilla-channel/ping", test_ping_is_answered);
     g_test_add_func("/clawtilla-channel/failover",
                     test_failover_sent_and_repeated_on_connect);
+    g_test_add_func("/clawtilla-channel/held-repeated-on-connect",
+                    test_held_repeated_on_connect);
     g_test_add_func("/clawtilla-channel/unknown-frames",
                     test_unknown_frames_are_ignored);
     g_test_add_func("/clawtilla-channel/absent-daemon",

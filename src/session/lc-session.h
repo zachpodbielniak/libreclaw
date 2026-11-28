@@ -687,6 +687,46 @@ gint64 lc_session_get_last_cost_micros(LcSession *self);
  */
 gint lc_session_get_last_stop_reason(LcSession *self);
 
+/**
+ * lc_session_get_last_refusal:
+ * @self: an #LcSession
+ * @reset_out: (out) (optional): when the failure says it lifts, as Unix
+ *   seconds, or 0 when it does not say
+ * @message_out: (out) (optional) (transfer none) (nullable): the
+ *   failure's own words
+ *
+ * Why the last turn that ended could not be answered, when the reason
+ * holds the whole account rather than this one turn: a usage or rate
+ * limit, a login that is gone, a provider that is down.  Classified
+ * with lc_failover_classify() whether or not the session has a failover
+ * list, so an agent with none still knows.  A CLI that reports a
+ * failure as a response rather than an error (Claude Code's "is_error"
+ * result, %AI_STOP_REASON_ERROR) counts as failed.
+ *
+ * Set before #LcSession::turn-finished is emitted.
+ *
+ * Since: 0.30.15
+ *
+ * Returns: the reason, or %LC_FAILOVER_REASON_NONE when the turn was
+ *   answered or failed for a reason of its own
+ */
+LcFailoverReason lc_session_get_last_refusal(LcSession    *self,
+                                             gint64       *reset_out,
+                                             const gchar **message_out);
+
+/**
+ * lc_session_get_last_turn_answered:
+ * @self: an #LcSession
+ *
+ * Whether the last turn that ended was answered: no error, and no
+ * response the CLI marked as one.
+ *
+ * Since: 0.30.15
+ *
+ * Returns: %TRUE when it was
+ */
+gboolean lc_session_get_last_turn_answered(LcSession *self);
+
 /* =========================================================================
  * AI response classification
  *

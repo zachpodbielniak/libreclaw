@@ -67,6 +67,7 @@ queued_message_free(QueuedMessage *qm)
 
 static void session_watch_client(LcSession *self, AiCliClient *client);
 static void session_flush_deferred(LcSession *self);
+static void session_record_failure(LcSession *self, const GError *error);
 
 struct _LcSession
 {
@@ -195,6 +196,19 @@ struct _LcSession
     gchar               *login_override;     /* its directory; NULL = CLI default */
     gchar               *login_override_type; /* the CLI type it is for */
     GError              *turn_error;         /* the turn's error; step_lock */
+
+    /*
+     * Why the last turn could not be answered, whatever the failover
+     * list says (Since 0.30.15).  The worker records what failed --
+     * the client's error, or a response the CLI itself marked as an
+     * error -- and the main thread classifies it when the turn ends,
+     * so an agent with no fallbacks still knows its login is gone.
+     */
+    GError              *turn_failure;       /* worker -> main; step_lock */
+    LcFailoverReason     last_refusal;
+    gint64               last_refusal_reset;
+    gchar               *last_refusal_message;
+    gboolean             last_turn_answered;
 
     /*
      * Steering (Since 0.30.0): words for a running turn handed to it
@@ -950,6 +964,8 @@ lc_session_finalize(GObject *object)
     g_free(self->login_override);
     g_free(self->login_override_type);
     g_clear_error(&self->turn_error);
+    g_clear_error(&self->turn_failure);
+    g_clear_pointer(&self->last_refusal_message, g_free);
     g_clear_object(&self->steer_client);
     g_free(self->steer_turn);
     g_clear_object(&self->steer_journal);
@@ -2787,6 +2803,8 @@ process_message_thread_func(
             g_mutex_unlock(&self->step_lock);
         }
 
+        session_record_failure(self, error);
+
         self->state = LC_SESSION_STATE_ERROR;
         g_task_return_error(task, error);
         return;
@@ -2841,6 +2859,7 @@ process_message_thread_func(
         if (error != NULL) {
             g_warning("Session '%s': non-answer retry failed: %s",
                       self->session_key, error->message);
+            session_record_failure(self, error);
             self->state = LC_SESSION_STATE_ERROR;
             g_task_return_error(task, error);
             return;
@@ -3068,6 +3087,22 @@ process_message_thread_func(
         self->last_ai_provider =
             g_strdup(lc_client_factory_type_name(cli_client));
         self->last_stop_reason = (gint)ai_response_get_stop_reason(response);
+
+        /*
+         * A response the CLI itself marked as an error -- Claude Code's
+         * "is_error" result, which carries the failure as its text --
+         * is still delivered as the reply, since that text is the only
+         * account of what happened.  It is also a failed turn, and is
+         * recorded as one for the classifier.
+         */
+        if (self->last_stop_reason == (gint)AI_STOP_REASON_ERROR) {
+            g_autoptr(GError) failed = g_error_new_literal(
+                AI_ERROR, AI_ERROR_CLI_EXECUTION,
+                (response_text != NULL && *response_text != '\0')
+                    ? response_text : "the turn ended in an error");
+
+            session_record_failure(self, failed);
+        }
         if (usage != NULL) {
             self->last_input_tokens  = ai_usage_get_input_tokens(usage);
             self->last_output_tokens = ai_usage_get_output_tokens(usage);
@@ -3333,6 +3368,64 @@ session_failover_route(LcSession *self)
 }
 
 /*
+ * session_record_failure:
+ *
+ * The worker's note of what failed this turn, for session_note_refusal()
+ * on the main thread.  Kept apart from turn_error, which only exists
+ * while a failover list routes the turn.
+ */
+static void
+session_record_failure(LcSession *self, const GError *error)
+{
+    g_mutex_lock(&self->step_lock);
+    g_clear_error(&self->turn_failure);
+    if (error != NULL)
+        self->turn_failure = g_error_copy(error);
+    g_mutex_unlock(&self->step_lock);
+}
+
+/*
+ * session_note_refusal:
+ *
+ * The turn is over.  Records whether it was answered and, if it failed,
+ * whether for a reason that holds the whole account -- a usage or rate
+ * limit, a login that is gone, a provider that is down -- with the reset
+ * the error states.  @requeued is a turn a fallback is about to take
+ * again, which has not ended and decides nothing.
+ */
+static void
+session_note_refusal(LcSession *self, GAsyncResult *result, gboolean requeued)
+{
+    g_autoptr(GError) failure = NULL;
+    gint64 now;
+    gint64 reset = 0;
+
+    g_mutex_lock(&self->step_lock);
+    failure = g_steal_pointer(&self->turn_failure);
+    g_mutex_unlock(&self->step_lock);
+
+    if (requeued)
+        return;
+
+    self->last_refusal = LC_FAILOVER_REASON_NONE;
+    self->last_refusal_reset = 0;
+    g_clear_pointer(&self->last_refusal_message, g_free);
+    self->last_turn_answered =
+        failure == NULL && !g_task_had_error(G_TASK(result));
+
+    if (failure == NULL)
+        return;
+
+    now = g_get_real_time() / G_USEC_PER_SEC;
+    self->last_refusal = lc_failover_classify(failure, now, &reset);
+    if (self->last_refusal == LC_FAILOVER_REASON_NONE)
+        return;
+
+    self->last_refusal_reset = reset;
+    self->last_refusal_message = g_strdup(failure->message);
+}
+
+/*
  * session_failover_settle:
  *
  * The turn on the failover list's entry is over.  A success ends that
@@ -3467,9 +3560,12 @@ on_internal_process_finish(
      * the queue, and the next drain routes it to that backend.
      */
     if (session_failover_settle(self, result, qm)) {
+        session_note_refusal(self, result, TRUE);
         drain_next_message(self);
         return;
     }
+
+    session_note_refusal(self, result, FALSE);
 
     /* Invoke the original caller's callback */
     if (qm != NULL && qm->cb != NULL)
@@ -4610,4 +4706,27 @@ lc_session_get_last_stop_reason(LcSession *self)
 {
     g_return_val_if_fail(LC_IS_SESSION(self), 0);
     return self->last_stop_reason;
+}
+
+LcFailoverReason
+lc_session_get_last_refusal(LcSession    *self,
+                            gint64       *reset_out,
+                            const gchar **message_out)
+{
+    g_return_val_if_fail(LC_IS_SESSION(self), LC_FAILOVER_REASON_NONE);
+
+    if (reset_out != NULL)
+        *reset_out = self->last_refusal_reset;
+    if (message_out != NULL)
+        *message_out = self->last_refusal_message;
+
+    return self->last_refusal;
+}
+
+gboolean
+lc_session_get_last_turn_answered(LcSession *self)
+{
+    g_return_val_if_fail(LC_IS_SESSION(self), FALSE);
+
+    return self->last_turn_answered;
 }

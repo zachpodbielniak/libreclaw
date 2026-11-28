@@ -995,6 +995,37 @@ lc_failover_to_json(LcFailover *self)
     return object;
 }
 
+JsonObject *
+lc_failover_held_to_json(LcFailoverReason  reason,
+                         gint64            reset_at,
+                         const gchar      *message)
+{
+    JsonObject *object = json_object_new();
+    gboolean held = reason != LC_FAILOVER_REASON_NONE;
+    g_autofree gchar *line = NULL;
+
+    json_object_set_string_member(object, "state",
+                                  held ? "held" : "primary");
+    json_object_set_string_member(object, "reason",
+                                  lc_failover_reason_to_string(reason));
+    json_object_set_int_member(object, "reset_at", held ? reset_at : 0);
+    json_object_set_int_member(object, "retry_at",
+                               held && reset_at > 0 ? reset_at : 0);
+    json_object_set_boolean_member(object, "context_lost", FALSE);
+
+    if (!held)
+        line = g_strdup("its turns are answered again");
+    else if (message != NULL && *message != '\0')
+        line = g_strdup_printf("every turn %s: %s",
+                               lc_failover_reason_describe(reason), message);
+    else
+        line = g_strdup_printf("every turn %s",
+                               lc_failover_reason_describe(reason));
+    json_object_set_string_member(object, "message", line);
+
+    return object;
+}
+
 void
 lc_failover_set_client_config(LcFailover *self,
                               GObject    *config)

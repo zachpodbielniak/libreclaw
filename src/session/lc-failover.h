@@ -519,6 +519,31 @@ JsonObject *
 lc_failover_to_json(LcFailover *self);
 
 /**
+ * lc_failover_held_to_json:
+ * @reason: why the agent's turns fail, or %LC_FAILOVER_REASON_NONE when
+ *   they answer again
+ * @reset_at: when the failure says it lifts, as Unix seconds, or 0
+ * @message: (nullable): the failure's own words
+ *
+ * The `agent.failover` frame for an agent with nowhere to go: every
+ * turn on its own backend is refused for @reason, and no failover list
+ * can take it.  `state` is "held" (or "primary" once a turn answers
+ * again, @reason %LC_FAILOVER_REASON_NONE), with `reason`, `reset_at`,
+ * `retry_at` (the reset when one is known, else 0: nobody can say when
+ * a login that is gone comes back) and `message`.  The supervisor holds
+ * the agent's deliveries on it, so it is sent whether or not the agent
+ * has fallbacks.
+ *
+ * Returns: (transfer full): the payload
+ *
+ * Since: 0.30.15
+ */
+JsonObject *
+lc_failover_held_to_json(LcFailoverReason  reason,
+                         gint64            reset_at,
+                         const gchar      *message);
+
+/**
  * lc_failover_describe:
  * @self: a #LcFailover
  *

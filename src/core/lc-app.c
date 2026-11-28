@@ -1662,6 +1662,8 @@ lc_app_dispose(GObject *object)
 
     g_clear_object(&self->config);
     g_clear_object(&self->agent_context);
+    if (self->session_manager != NULL)
+        g_signal_handlers_disconnect_by_data(self->session_manager, self);
     g_clear_object(&self->session_manager);
     g_clear_object(&self->channel_manager);
     g_clear_object(&self->message_tracker);
@@ -2267,15 +2269,10 @@ build_provider_table(LcApp *self)
  * a message any conversation receives.
  */
 static void
-on_failover_changed(LcFailover *failover, gpointer user_data)
+send_failover_frame(LcApp *self, JsonObject *payload)
 {
-    LcApp *self = (LcApp *)user_data;
-    g_autoptr(JsonObject) payload = lc_failover_to_json(failover);
-    g_autofree gchar *line = lc_failover_describe(failover);
     GList *channels;
     GList *l;
-
-    g_message("Failover: %s", line);
 
     if (self->channel_manager == NULL)
         return;
@@ -2286,6 +2283,48 @@ on_failover_changed(LcFailover *failover, gpointer user_data)
             lc_clawtilla_channel_send_failover(
                 LC_CLAWTILLA_CHANNEL(l->data), payload);
     g_list_free(channels);
+}
+
+static void
+on_failover_changed(LcFailover *failover, gpointer user_data)
+{
+    LcApp *self = (LcApp *)user_data;
+    g_autoptr(JsonObject) payload = lc_failover_to_json(failover);
+    g_autofree gchar *line = lc_failover_describe(failover);
+
+    g_message("Failover: %s", line);
+
+    send_failover_frame(self, payload);
+}
+
+/*
+ * Every turn is refused for a reason that is the account's -- a login
+ * that is gone, a usage limit -- and nothing could take it elsewhere; or
+ * a turn has been answered again.  Sent as `agent.failover` with state
+ * "held" (and "primary" after it) whether or not ai.fallbacks is set:
+ * the failover list only reports moving between backends, and an agent
+ * with no list never moves, so it used to say nothing at all while
+ * every turn it took failed.  The supervisor holds the agent's
+ * deliveries on it.
+ *
+ * The end of a hold, while the list has the agent on a fallback, is the
+ * list's own state rather than "primary": the agent is answering, but
+ * not on its primary.
+ */
+static void
+on_turn_hold_changed(LcSessionManager *manager, gpointer user_data)
+{
+    LcApp *self = (LcApp *)user_data;
+    g_autoptr(JsonObject) payload = NULL;
+
+    if (lc_session_manager_get_hold(manager, NULL, NULL) ==
+            LC_FAILOVER_REASON_NONE &&
+        self->failover != NULL && lc_failover_get_active(self->failover) != 0)
+        payload = lc_failover_to_json(self->failover);
+    else
+        payload = lc_session_manager_hold_to_json(manager);
+
+    send_failover_frame(self, payload);
 }
 
 /*
@@ -2914,6 +2953,8 @@ lc_app_run(LcApp *self)
     /* Build the named provider table and configure the session manager */
     build_provider_table(self);
     build_failover(self);
+    g_signal_connect(self->session_manager, "hold-changed",
+                     G_CALLBACK(on_turn_hold_changed), self);
 
     /* Configure session persistence if persist_dir is set */
     {

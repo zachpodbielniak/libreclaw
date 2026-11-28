@@ -62,14 +62,14 @@ Receivers must *tolerate unknown fields* at the top level for forward compatibil
 |           | =mcp.notify=                    | both      | JSON-RPC notification                         |
 |           | =mcp.endpoints_changed=         | C → S     | Host re-broadcasts its endpoint roster        |
 |           | =chat.steered=                  | C → S     | What became of a =chat.message_in= that asked to steer (since 0.30.0) |
-| agent.*   | =agent.failover=                | C → S     | The agent moved to a fallback backend, or came back (since 0.29.0) |
+| agent.*   | =agent.failover=                | C → S     | The agent moved to a fallback backend, or came back (since 0.29.0); or every turn is refused and it is held (since 0.30.15) |
 
 *** =agent.failover= payload (the clawtilla channel, since 0.29.0)
 Sent when the agent's limit failover (=ai.fallbacks=) changes state: a turn started on a fallback, the primary refused again while a fallback was active (the retry time moved), or the primary answered again. While the agent is on a fallback, the last payload is sent again after every =control.hello=. A restarted daemon thus learns the state without waiting for the next change. Telemetry, never a message: it starts no turn.
 
 | Member         | Type    | Meaning |
 |----------------+---------+---------|
-| =state=        | string  | =fallback= or =primary=. |
+| =state=        | string  | =fallback=, =primary=, or =held= (below). |
 | =primary=      | object  | The agent's own backend: =provider= (normalised CLI type) and =model=. |
 | =active=       | object  | The backend turns now run on: =provider=, =model=, and =index= (0 is the primary, 1.. the fallbacks in order). |
 | =reason=       | string  | Why the primary is held: =usage-limit=, =rate-limit=, =signed-out= or =unavailable=. =none= when =state= is =primary=. |
@@ -77,6 +77,13 @@ Sent when the agent's limit failover (=ai.fallbacks=) changes state: a turn star
 | =retry_at=     | int     | When the primary is tried again. This is =reset_at= when the provider named one, or the end of the backoff when it did not. =0= when =state= is =primary=. |
 | =context_lost= | boolean | =true= when the active backend is another CLI or another login. The conversation did not come along. |
 | =message=      | string  | One line for a person, from =lc_failover_describe()=. |
+
+**** =state: held= (since 0.30.15)
+Sent whether or not =ai.fallbacks= is set, when a turn ends refused for a reason that is the account's rather than the turn's -- a usage or rate limit, a login that is gone, a provider that is down -- and no fallback took the message. Every session is classified with =lc_failover_classify()=, the same rules the failover list uses; before, only a list classified anything, so an agent with no =ai.fallbacks= said nothing while every turn failed. A CLI that reports the failure as an answer counts: Claude Code's =is_error= result line (=AI_STOP_REASON_ERROR=) is a failed turn, though its text still goes out as the reply.
+
+The payload has =state=, =reason=, =reset_at= and =retry_at= (the reset when the error named one, else =0=: nobody can say when a login that is gone comes back), =context_lost= (=false=) and =message= (the refusal's own words). There is no =primary= or =active=. It is sent once when the hold begins, and again only when its reason or reset changes, so a dozen sessions behind one dead login are one frame. It is repeated after every =control.hello=, like a fallback. The first answered turn ends it with =state: primary= and =reason: none= -- or with the list's own state, when the list has the agent on a fallback. A turn that fails for a reason of its own (a crash, a timeout, a cancel) neither starts nor ends a hold.
+
+=lc_session_get_last_refusal()= and =lc_session_manager_get_hold()= are the same facts in-process, and =LcSessionManager::hold-changed= is emitted each time the frame would be.
 
 *** =chat.message_in= payload (the clawtilla channel)
 | Member         | Type    | Meaning |

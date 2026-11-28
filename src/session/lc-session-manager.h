@@ -668,4 +668,36 @@ lc_session_manager_set_database(
     LcDatabase       *db
 );
 
+/**
+ * lc_session_manager_get_hold:
+ * @self: a #LcSessionManager
+ * @reset_out: (out) (optional): when the hold says it lifts, or 0
+ * @message_out: (out) (optional) (transfer none) (nullable): the last
+ *   refusal's own words
+ *
+ * Whether this agent's turns are being refused for a reason that holds
+ * its whole account: the last turn to end, in any session, failed with
+ * lc_session_get_last_refusal() saying why, and none has been answered
+ * since.  The first answered turn ends it.
+ *
+ * Since: 0.30.15
+ *
+ * Returns: the reason, or %LC_FAILOVER_REASON_NONE when not held
+ */
+LcFailoverReason lc_session_manager_get_hold(LcSessionManager *self,
+                                             gint64           *reset_out,
+                                             const gchar     **message_out);
+
+/**
+ * lc_session_manager_hold_to_json:
+ * @self: a #LcSessionManager
+ *
+ * The hold as lc_failover_held_to_json() puts it.
+ *
+ * Since: 0.30.15
+ *
+ * Returns: (transfer full): the `agent.failover` payload
+ */
+JsonObject *lc_session_manager_hold_to_json(LcSessionManager *self);
+
 G_END_DECLS

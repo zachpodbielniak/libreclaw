@@ -971,12 +971,19 @@ lc_clawtilla_channel_send_failover(LcClawtillaChannel *self,
     /*
      * Back on the primary is remembered as nothing: there is no state
      * left to repeat on a reconnect, and a daemon that never heard the
-     * agent had left needs no news that it is back.
+     * agent had left needs no news that it is back.  A fallback is
+     * remembered, and so is a hold: a daemon that restarts while every
+     * turn is refused must hear it again, or it delivers into a login
+     * that is gone.
      */
-    if (g_strcmp0(json_object_get_string_member_with_default(payload,
-                                                             "state", ""),
-                  "fallback") == 0)
-        self->failover = json_object_ref(payload);
+    {
+        const gchar *state = json_object_get_string_member_with_default(
+            payload, "state", "");
+
+        if (g_strcmp0(state, "fallback") == 0 ||
+            g_strcmp0(state, "held") == 0)
+            self->failover = json_object_ref(payload);
+    }
 
     if (!self->connected)
         return;

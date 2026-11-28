@@ -735,6 +735,261 @@ test_session_persists_the_primary_id(void)
 }
 
 /*
+ * The two lines a real `claude -p --output-format stream-json` wrote for a
+ * login that had reached its time limit, then its exit status.  The CLI
+ * answers rather than failing: the failure is the text of a synthetic
+ * assistant message and of a result line marked "is_error".
+ */
+#define LOGIN_ENDED_TEXT \
+    "Failed to authenticate: this login reached its time limit and " \
+    "cannot be renewed. Run `claude auth login` to sign in again, or use " \
+    "`claude setup-token` and set CLAUDE_CODE_OAUTH_TOKEN for unattended " \
+    "jobs"
+
+static const gchar *LOGIN_ENDED_CLI =
+    "#!/bin/sh\n"
+    "cat > /dev/null\n"
+    "if [ -e \"$(dirname \"$0\")/answer\" ]; then\n"
+    "  printf '{\"type\":\"result\",\"subtype\":\"success\","
+    "\"is_error\":false,\"result\":\"answered\",\"session_id\":\"s1\"}\\n'\n"
+    "  exit 0\n"
+    "fi\n"
+    "printf '%s\\n' '{\"type\":\"assistant\",\"message\":{\"id\":\"m1\","
+    "\"model\":\"<synthetic>\",\"role\":\"assistant\",\"type\":\"message\","
+    "\"content\":[{\"type\":\"text\",\"text\":\"" LOGIN_ENDED_TEXT "\"}]},"
+    "\"session_id\":\"s1\",\"error\":\"authentication_failed\","
+    "\"is_api_error_message\":true}'\n"
+    "printf '%s\\n' '{\"type\":\"result\",\"subtype\":\"success\","
+    "\"is_error\":true,\"terminal_reason\":\"api_error\","
+    "\"session_id\":\"s1\",\"total_cost_usd\":0,"
+    "\"result\":\"" LOGIN_ENDED_TEXT "\"}'\n"
+    "exit 1\n";
+
+static gchar *
+write_cli(const gchar *dir, const gchar *body)
+{
+    gchar *script = g_build_filename(dir, "claude", NULL);
+
+    g_assert_true(g_file_set_contents(script, body, -1, NULL));
+    g_assert_cmpint(g_chmod(script, 0755), ==, 0);
+    g_setenv("CLAUDE_CODE_PATH", script, TRUE);
+
+    return script;
+}
+
+/*
+ * A login that is gone is a refusal even with no failover list.
+ *
+ * Streamed, as a session that reports steps runs every turn (the
+ * clawtilla channel's sessions do): the exit status is not read, so the
+ * turn is answered with the CLI's text, which is the only account of
+ * what happened.  The session still says the turn was not answered, and
+ * why.  Before, the turn was an ordinary answer, and only a failover
+ * list ever classified a failure, so an agent with no ai.fallbacks
+ * reported nothing at all while every turn it took failed.
+ */
+static void
+test_session_login_ended_is_a_refusal(void)
+{
+    g_autofree gchar *dir = g_dir_make_tmp("lc-failover-XXXXXX", NULL);
+    g_autofree gchar *script = write_cli(dir, LOGIN_ENDED_CLI);
+    g_autoptr(LcSession) session = NULL;
+    TurnResult result = { FALSE, NULL, NULL };
+    const gchar *message = NULL;
+    gint64 reset = -1;
+
+    session = lc_session_new("refusal:login", "opus", "sys", dir);
+    lc_session_set_steps_enabled(session, TRUE);
+    g_assert_null(lc_session_get_failover(session));
+
+    run_turn(session, &result);
+    g_assert_no_error(result.error);
+    g_assert_nonnull(result.out);
+    g_assert_cmpstr(lc_outbound_message_get_body(result.out), ==,
+                    LOGIN_ENDED_TEXT);
+
+    g_assert_cmpint(lc_session_get_last_refusal(session, &reset, &message),
+                    ==, LC_FAILOVER_REASON_SIGNED_OUT);
+    g_assert_cmpint(reset, ==, 0);
+    g_assert_nonnull(message);
+    g_assert_nonnull(strstr(message, "reached its time limit"));
+    g_assert_false(lc_session_get_last_turn_answered(session));
+
+    lc_outbound_message_free(result.out);
+    g_unsetenv("CLAUDE_CODE_PATH");
+    g_unlink(script);
+    g_rmdir(dir);
+}
+
+/*
+ * Not streamed, the same CLI's exit status makes the turn an error; it
+ * is classified the same way.
+ */
+static void
+test_session_login_ended_unstreamed_is_a_refusal(void)
+{
+    g_autofree gchar *dir = g_dir_make_tmp("lc-failover-XXXXXX", NULL);
+    g_autofree gchar *script = write_cli(dir, LOGIN_ENDED_CLI);
+    g_autoptr(LcSession) session = NULL;
+    TurnResult result = { FALSE, NULL, NULL };
+
+    session = lc_session_new("refusal:login-sync", "opus", "sys", dir);
+
+    run_turn(session, &result);
+    g_assert_nonnull(result.error);
+    g_assert_cmpint(lc_session_get_last_refusal(session, NULL, NULL), ==,
+                    LC_FAILOVER_REASON_SIGNED_OUT);
+    g_assert_false(lc_session_get_last_turn_answered(session));
+
+    g_clear_error(&result.error);
+    g_unsetenv("CLAUDE_CODE_PATH");
+    g_unlink(script);
+    g_rmdir(dir);
+}
+
+/*
+ * A refusal the client reports as an error is classified the same way
+ * with no list: a usage limit, with the reset it states.
+ */
+static void
+test_session_error_with_no_list_is_a_refusal(void)
+{
+    g_autofree gchar *dir = g_dir_make_tmp("lc-failover-XXXXXX", NULL);
+    g_autofree gchar *script = write_cli(dir,
+        "#!/bin/sh\ncat > /dev/null\n"
+        "echo 'API Error: Claude usage limit reached, try again in 2 "
+        "hours' >&2\nexit 1\n");
+    g_autoptr(LcSession) session = NULL;
+    TurnResult result = { FALSE, NULL, NULL };
+    gint64 reset = 0;
+
+    session = lc_session_new("refusal:usage", "opus", "sys", dir);
+
+    run_turn(session, &result);
+    g_assert_nonnull(result.error);
+    g_assert_cmpint(lc_session_get_last_refusal(session, &reset, NULL), ==,
+                    LC_FAILOVER_REASON_USAGE_LIMIT);
+    g_assert_cmpint(reset, >, g_get_real_time() / G_USEC_PER_SEC);
+    g_assert_false(lc_session_get_last_turn_answered(session));
+
+    g_clear_error(&result.error);
+    g_unsetenv("CLAUDE_CODE_PATH");
+    g_unlink(script);
+    g_rmdir(dir);
+}
+
+static void
+run_streamed(LcSessionManager *manager, const gchar *key, TurnResult *r)
+{
+    LcSession *session = lc_session_manager_get_or_create(manager, key);
+
+    g_assert_nonnull(session);
+    lc_session_set_steps_enabled(session, TRUE);
+    run_turn(session, r);
+}
+
+static void
+on_hold_changed(LcSessionManager *manager, gpointer data)
+{
+    (*(guint *)data)++;
+}
+
+/*
+ * The account-wide hold, as the supervisor hears it.  Two sessions behind
+ * the same dead login are one hold, not two: the frame says "held" with
+ * the reason and the CLI's words.  The first answered turn ends it, and
+ * the frame says so.  A turn that fails for a reason of its own -- here
+ * a plain crash -- neither starts a hold nor ends one.
+ */
+static void
+test_manager_holds_once_and_releases(void)
+{
+    g_autofree gchar *dir = g_dir_make_tmp("lc-failover-XXXXXX", NULL);
+    g_autofree gchar *script = write_cli(dir, LOGIN_ENDED_CLI);
+    g_autofree gchar *answer = g_build_filename(dir, "answer", NULL);
+    g_autoptr(LcSessionManager) manager = NULL;
+    g_autoptr(JsonObject) held = NULL;
+    g_autoptr(JsonObject) released = NULL;
+    TurnResult a = { FALSE, NULL, NULL };
+    TurnResult b = { FALSE, NULL, NULL };
+    TurnResult c = { FALSE, NULL, NULL };
+    guint changes = 0;
+
+    manager = lc_session_manager_new(4, -1, "opus", "sys", dir);
+    g_signal_connect(manager, "hold-changed", G_CALLBACK(on_hold_changed),
+                     &changes);
+    g_assert_cmpint(lc_session_manager_get_hold(manager, NULL, NULL), ==,
+                    LC_FAILOVER_REASON_NONE);
+
+    run_streamed(manager, "room-a", &a);
+    run_streamed(manager, "room-b", &b);
+    g_assert_cmpuint(changes, ==, 1);
+    g_assert_cmpint(lc_session_manager_get_hold(manager, NULL, NULL), ==,
+                    LC_FAILOVER_REASON_SIGNED_OUT);
+
+    held = lc_session_manager_hold_to_json(manager);
+    g_assert_cmpstr(json_object_get_string_member(held, "state"), ==,
+                    "held");
+    g_assert_cmpstr(json_object_get_string_member(held, "reason"), ==,
+                    "signed-out");
+    g_assert_cmpint(json_object_get_int_member(held, "retry_at"), ==, 0);
+    g_assert_nonnull(strstr(json_object_get_string_member(held, "message"),
+                            "reached its time limit"));
+
+    /* the login is back */
+    g_assert_true(g_file_set_contents(answer, "", -1, NULL));
+    run_streamed(manager, "room-a", &c);
+    g_assert_no_error(c.error);
+    g_assert_cmpuint(changes, ==, 2);
+    g_assert_cmpint(lc_session_manager_get_hold(manager, NULL, NULL), ==,
+                    LC_FAILOVER_REASON_NONE);
+
+    released = lc_session_manager_hold_to_json(manager);
+    g_assert_cmpstr(json_object_get_string_member(released, "state"), ==,
+                    "primary");
+    g_assert_cmpstr(json_object_get_string_member(released, "reason"), ==,
+                    "none");
+
+    lc_outbound_message_free(a.out);
+    lc_outbound_message_free(b.out);
+    lc_outbound_message_free(c.out);
+    g_clear_object(&manager);
+    g_unsetenv("CLAUDE_CODE_PATH");
+    g_unlink(answer);
+    g_unlink(script);
+    g_rmdir(dir);
+}
+
+/* A crash is the turn's own failure: no hold. */
+static void
+test_manager_crash_is_not_a_hold(void)
+{
+    g_autofree gchar *dir = g_dir_make_tmp("lc-failover-XXXXXX", NULL);
+    g_autofree gchar *script = write_cli(dir,
+        "#!/bin/sh\ncat > /dev/null\necho 'segmentation fault' >&2\n"
+        "exit 139\n");
+    g_autoptr(LcSessionManager) manager = NULL;
+    TurnResult a = { FALSE, NULL, NULL };
+    guint changes = 0;
+
+    manager = lc_session_manager_new(4, -1, "opus", "sys", dir);
+    g_signal_connect(manager, "hold-changed", G_CALLBACK(on_hold_changed),
+                     &changes);
+
+    run_turn(lc_session_manager_get_or_create(manager, "room-a"), &a);
+    g_assert_nonnull(a.error);
+    g_assert_cmpuint(changes, ==, 0);
+    g_assert_cmpint(lc_session_manager_get_hold(manager, NULL, NULL), ==,
+                    LC_FAILOVER_REASON_NONE);
+
+    g_clear_error(&a.error);
+    g_clear_object(&manager);
+    g_unsetenv("CLAUDE_CODE_PATH");
+    g_unlink(script);
+    g_rmdir(dir);
+}
+
+/*
  * Nowhere left to go: the refusal is the turn's answer, reported as the
  * error it is rather than swallowed.
  */
@@ -798,6 +1053,16 @@ main(int argc, char *argv[])
                     test_session_fails_over_and_back);
     g_test_add_func("/failover/session/persists-the-primary-id",
                     test_session_persists_the_primary_id);
+    g_test_add_func("/failover/session/login-ended-is-a-refusal",
+                    test_session_login_ended_is_a_refusal);
+    g_test_add_func("/failover/session/login-ended-unstreamed-is-a-refusal",
+                    test_session_login_ended_unstreamed_is_a_refusal);
+    g_test_add_func("/failover/session/error-with-no-list-is-a-refusal",
+                    test_session_error_with_no_list_is_a_refusal);
+    g_test_add_func("/failover/manager/holds-once-and-releases",
+                    test_manager_holds_once_and_releases);
+    g_test_add_func("/failover/manager/crash-is-not-a-hold",
+                    test_manager_crash_is_not_a_hold);
     g_test_add_func("/failover/session/all-held-reports",
                     test_session_all_held_reports);
 
