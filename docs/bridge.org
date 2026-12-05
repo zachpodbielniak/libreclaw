@@ -64,6 +64,8 @@ Receivers must *tolerate unknown fields* at the top level for forward compatibil
 |           | =chat.steered=                  | C → S     | What became of a =chat.message_in= that asked to steer (since 0.30.0) |
 |           | =chat.session_drop=             | S → C     | Forget one session by key (since 0.30.18) |
 |           | =chat.session_dropped=          | C → S     | The answer to a =chat.session_drop=, echoing its envelope =id= (since 0.30.18) |
+|           | =chat.session_fork=             | S → C     | Start a session as a copy of another at one of its messages (since 0.31.0) |
+|           | =chat.session_forked=           | C → S     | The answer to a =chat.session_fork=, echoing its envelope =id= (since 0.31.0) |
 | agent.*   | =agent.failover=                | C → S     | The agent moved to a fallback backend, or came back (since 0.29.0); or every turn is refused and it is held (since 0.30.16) |
 
 *** =agent.failover= payload (the clawtilla channel, since 0.29.0)
@@ -111,6 +113,8 @@ A list of what this build does beyond the protocol version, by name. ="steer"= m
 ="session_key"= (since 0.30.18) means a =chat.message_in= may carry =session_key= and the turn runs in exactly that session. Sent to an older agent the member is ignored and the message runs in whatever session the routing mode gives -- under agent mode, the agent's main conversation, with everything else it has -- so a daemon must check first.
 
 ="session_drop"= (since 0.30.18) means the agent answers every =chat.session_drop= with one =chat.session_dropped=. An older agent ignores the frame and never answers.
+
+="session_fork"= (since 0.31.0) means the agent answers every =chat.session_fork= with one =chat.session_forked=, and records the CLI session each answered turn leaves so that it can. An older agent ignores the frame and never answers, so a daemon must not send it one: without the feature its only way to start a conversation from another is to replay the transcript into a fresh session.
 
 *** What a turn tells the daemon about its conversation
 Each turn exports three variables to the AI CLI, and through it to the daemon's tools: =CLAWTILLA_ROOM_ID= (the room), and since 0.30.4 =CLAWTILLA_CHANNEL_ID= (the channel the room is on) and =CLAWTILLA_SESSION_PEER= (the counterparty the session is keyed on: the message's =session_peer=, or its sender). A room id alone does not name a session -- under the default routing a Matrix room is one session per sender -- so the last two are what let a daemon name this conversation again in a later =channel= frame.
@@ -175,6 +179,84 @@ Answer, one per request, with the request's envelope =id=:
 | =error=       | string  | The storage error, with =failed=. |
 
 Every drop is audited (=session_dropped=, with the outcome as detail).
+
+Since 0.31.0 a drop also deletes every per-turn record the session kept (see =chat.session_fork= below), in the same transaction, so a fork of a dropped session has nothing to fork from (=no_record=).
+
+*** =chat.session_fork= / =chat.session_forked= (the clawtilla channel, since 0.31.0)
+The daemon starts a new conversation as a copy of an existing one *as it stood after one of its messages* -- "branch from here" -- using the CLI's own fork (Claude Code's =--fork-session=, opencode's =--fork=) instead of replaying the transcript into a fresh session. The source conversation is never written to.
+
+**** What it rests on: the per-turn record
+After every turn that was answered, the agent records, in the session database (SQLite or PostgreSQL, table =session_turns=):
+
+| Column           | Meaning |
+|------------------+---------|
+| =session_key=    | The libreclaw session the turn ran in. |
+| =login=          | The login that ran it: the CLI type and its config directory, as the session keys its CLI session ids (=lc_session_login_key()=). A turn a failover moved to a fallback is recorded under the fallback's login. |
+| =message_id=     | The =message_id= of the =chat.message_in= the turn answered. One record per message; a second answer to the same message replaces the first. |
+| =cli_session_id= | The CLI session the turn left the client on -- what a =--resume= would name. |
+| =recorded_at=    | When, Unix seconds. |
+
+Nothing is recorded for a turn that failed (an error, or a response the CLI itself marked as one), for a turn a failover sent back to the queue, for a message without a =message_id=, or when the agent has no session database (=sessions.yaml= keeps no history). Each session keeps its newest =session.fork_history= records (default 200, see [[file:configuration.org][configuration.org]]); the oldest are pruned in the same transaction as the insert. The normal resume path is unchanged: a session still resumes its own latest id per login.
+
+**** Request
+#+begin_src json
+{"v": 1, "kind": "chat.session_fork", "id": "f-3",
+ "payload": {"from_key": "clawtilla:session:chief:01m9a:operator",
+             "at_message": "01m9b2...",
+             "new_key": "clawtilla:session:chief:01m9c:operator"}}
+#+end_src
+
+| Member       | Type   | Meaning |
+|--------------+--------+---------|
+| =from_key=   | string | The session to fork. One of this link's own sessions, by the same rule =chat.session_drop= applies (=clawtilla:= and something). |
+| =at_message= | string | The =message_id= whose turn to fork at -- the latest one, or any earlier one still within =session.fork_history=. |
+| =new_key=    | string | The new session's key. Same rule as =from_key=, and it must be free: no session of any kind (live, parked, archived, or a fork not yet made) may have it, and it may not be =from_key=. |
+
+**** What a native fork does
+The record for (=from_key=, =at_message=) names a CLI session and a login. The new session =new_key= is created (when the session limit leaves a slot; otherwise when its key is next used) holding that as its *fork seed*. The first turn that runs on that login sets the client to the recorded id with ai-glib's one-shot =AiCliClient:fork-session= on: the CLI resumes the recorded conversation *as a copy*, and the copy's id is the new session's own. ai-glib clears the flag after that turn succeeds, so every later turn resumes the copy without it. A turn of the new session that runs on a different login (a failover elsewhere) runs as it would have, fresh there; the seed waits for its login.
+
+Until a turn has made the copy, the new session has no CLI session id of its own: =lc_session_get_ai_session_id()= is =NULL=, so nothing saves, archives or resumes the source's id under =new_key=. A fork turn that fails leaves the fork to be retried by the next turn. A session parked before its fork is made hands the seed back to its key. The seed is held in memory only: a restart before the new session's first turn loses it, and =new_key= then starts a fresh conversation.
+
+The source is never written to: no record, row or id of =from_key= changes, and its next turn resumes its own latest id, without the fork flag.
+
+**** Answer
+One per request, with the request's envelope =id=:
+
+#+begin_src json
+{"v": 1, "kind": "chat.session_forked", "id": "f-3",
+ "payload": {"from_key": "clawtilla:session:chief:01m9a:operator",
+             "at_message": "01m9b2...",
+             "new_key": "clawtilla:session:chief:01m9c:operator",
+             "mode": "native"}}
+#+end_src
+
+| Member       | Type   | Meaning |
+|--------------+--------+---------|
+| =from_key=, =at_message=, =new_key= | string | The request's, echoed (each absent only when the request did not carry it as a string). |
+| =mode=       | string | =native=: the fork is set up as above. =unavailable=: it is not, and =reason= says why. |
+| =reason=     | string | Only with =unavailable=. One of the four below, or one of the request errors after them. |
+| =error=      | string | With =invalid= and =failed=: what was wrong. |
+
+The four reasons a fork cannot be native. On any of them clawtilla falls back to transcript replay -- starting =new_key= fresh and handing it the conversation up to =at_message= as text:
+
+| =reason=          | Meaning |
+|-------------------+---------|
+| =cli_cannot_fork= | The CLI that ran the recorded turn cannot resume a session as a copy (=ai_cli_client_supports_fork()= is =FALSE= for it). |
+| =no_record=       | There is no record for that message in that session: it was never answered there, its turn failed, it was pruned past =session.fork_history=, the session was dropped, or the agent has no session database. |
+| =login_gone=      | The login that ran the recorded turn is no longer one this agent runs: not a configured provider's (its CLI type with its config directory, or that CLI's default login), not a failover fallback's own, and not claude-code's default login on an agent with no providers. A CLI session id means nothing to another login. |
+| =busy=            | =from_key= is mid-turn (or held for a turn about to be queued). Ask again after the turn. |
+
+Request errors, in the same answer shape (=mode: unavailable=). These are the request's fault, not the fork's, and a replay into =new_key= would be wrong too:
+
+| =reason=      | Meaning |
+|---------------+---------|
+| =invalid=     | A key that is not one of this link's sessions, a missing or non-string member, an empty =at_message= -- or a =new_key= that is already in use (=error= says ="session '...' already exists"=). The same word =chat.session_dropped= uses for a key it cannot use, with =error= saying which. |
+| =unsupported= | The agent has no session manager to fork in. |
+| =failed=      | Reading the record failed (=error= says how). Nothing was changed. |
+
+Checked in this order: the request (=invalid=), =new_key= free (=invalid=), the source not busy (=busy=), the record (=no_record= / =failed=), the login (=login_gone=), the CLI (=cli_cannot_fork=). Every fork is audited (=session_forked=, the new key as the session, =from=, =at= and the outcome as detail).
+
+In-process this is =lc_session_manager_fork()= (=LC_SESSION_FORK_*= reasons), =lc_session_set_fork_seed()=, =LcSession::turn-answered=, and =lc_database_add_turn_record()= / =lc_database_get_turn_record()=.
 
 *** Steering
 A message for a session whose turn is running normally waits in the session's queue and becomes the next turn. With =steer: true= the session hands it to the running turn instead, through ai-glib's =AiSteerable= (=docs/steering.org= in ai-glib), at the next point the engine accepts input --- before its next model call, or the top of the next round of its tool loop. Nothing is killed or restarted.

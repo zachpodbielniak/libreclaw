@@ -122,7 +122,23 @@ static const gchar *SCHEMA_SQL =
     "\n"
     "CREATE INDEX IF NOT EXISTS idx_inbox_state   ON inbox_items(state);\n"
     "CREATE INDEX IF NOT EXISTS idx_inbox_created ON inbox_items(created_at);\n"
-    "CREATE INDEX IF NOT EXISTS idx_inbox_session ON inbox_items(session_key);\n";
+    "CREATE INDEX IF NOT EXISTS idx_inbox_session ON inbox_items(session_key);\n"
+    "\n"
+    /*
+     * One row per successful turn (Since 0.31.0); see the SQLite schema.
+     * id orders the rows for pruning.
+     */
+    "CREATE TABLE IF NOT EXISTS session_turns (\n"
+    "    id             BIGSERIAL PRIMARY KEY,\n"
+    "    session_key    TEXT NOT NULL,\n"
+    "    login          TEXT NOT NULL,\n"
+    "    message_id     TEXT NOT NULL,\n"
+    "    cli_session_id TEXT NOT NULL,\n"
+    "    recorded_at    BIGINT NOT NULL\n"
+    ");\n"
+    "\n"
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_session_turns_message\n"
+    "    ON session_turns(session_key, message_id);\n";
 
 /* ================================================================= */
 /* Private structure                                                  */
@@ -2214,6 +2230,10 @@ postgres_drop_session_generation(
             "DELETE FROM archived_sessions WHERE key = $1",
             1, params, PGRES_COMMAND_OK, NULL, "drop_session archive",
             error) ||
+        !pg_drop_step(self,
+            "DELETE FROM session_turns WHERE session_key = $1",
+            1, params, PGRES_COMMAND_OK, NULL, "drop_session turns",
+            error) ||
         !pg_write_archive_generation(self, generation, error) ||
         !pg_require_intrans(self, "drop_session commit", error))
         goto fail;
@@ -2406,6 +2426,148 @@ postgres_replace_archived_generation(
     return TRUE;
 }
 
+/* ================================================================= */
+/* Per-turn CLI session records (Since 0.31.0)                        */
+/* ================================================================= */
+
+/*
+ * Record one successful turn and prune the session's oldest records past
+ * @keep, in one transaction -- the same three statements as the SQLite
+ * backend.  Reconnecting is allowed before BEGIN and not after it.
+ */
+static gboolean
+postgres_add_turn_record(
+    LcDatabase  *base,
+    const gchar *session_key,
+    const gchar *login,
+    const gchar *message_id,
+    const gchar *cli_session_id,
+    gint64       recorded_at,
+    guint        keep,
+    GError     **error
+){
+    LcPostgresDatabase *self = LC_POSTGRES_DATABASE(base);
+    PGresult           *res;
+    g_autofree gchar   *at_str = NULL;
+    g_autofree gchar   *keep_str = NULL;
+    const gchar        *params[5];
+
+    g_return_val_if_fail(self->conn != NULL, FALSE);
+
+    at_str = g_strdup_printf("%" G_GINT64_FORMAT, recorded_at);
+    keep_str = g_strdup_printf("%u", keep);
+
+    g_mutex_lock(&self->lock);
+
+    res = pg_exec(self, "BEGIN");
+    if (PQresultStatus(res) != PGRES_COMMAND_OK) {
+        set_pg_error(error, self->conn, "add_turn_record begin");
+        PQclear(res);
+        g_mutex_unlock(&self->lock);
+        return FALSE;
+    }
+    PQclear(res);
+
+    if (!pg_require_intrans(self, "add_turn_record begin", error))
+        goto fail;
+
+    /* ---- A record for this message already: it is replaced ---- */
+    params[0] = session_key;
+    params[1] = message_id;
+    if (!pg_drop_step(self,
+            "DELETE FROM session_turns WHERE session_key = $1 "
+            "AND message_id = $2",
+            2, params, PGRES_COMMAND_OK, NULL, "add_turn_record replace",
+            error))
+        goto fail;
+
+    /* ---- The record ---- */
+    params[0] = session_key;
+    params[1] = login;
+    params[2] = message_id;
+    params[3] = cli_session_id;
+    params[4] = at_str;
+    if (!pg_drop_step(self,
+            "INSERT INTO session_turns "
+            "(session_key, login, message_id, cli_session_id, recorded_at) "
+            "VALUES ($1, $2, $3, $4, $5)",
+            5, params, PGRES_COMMAND_OK, NULL, "add_turn_record insert",
+            error))
+        goto fail;
+
+    /* ---- The bound: everything older than the newest @keep goes ---- */
+    params[0] = session_key;
+    params[1] = keep_str;
+    if (!pg_drop_step(self,
+            "DELETE FROM session_turns WHERE session_key = $1 AND id NOT IN "
+            "(SELECT id FROM session_turns WHERE session_key = $1 "
+            " ORDER BY id DESC LIMIT $2::bigint)",
+            2, params, PGRES_COMMAND_OK, NULL, "add_turn_record prune",
+            error))
+        goto fail;
+
+    res = pg_exec_in_txn(self, "COMMIT");
+    if (PQresultStatus(res) != PGRES_COMMAND_OK) {
+        set_pg_error(error, self->conn, "add_turn_record commit");
+        PQclear(res);
+        goto fail;
+    }
+    PQclear(res);
+    g_mutex_unlock(&self->lock);
+    return TRUE;
+
+fail:
+    pg_rollback(self);
+    g_mutex_unlock(&self->lock);
+    return FALSE;
+}
+
+/* Look up one turn's record.  None is not an error. */
+static gboolean
+postgres_get_turn_record(
+    LcDatabase  *base,
+    const gchar *session_key,
+    const gchar *message_id,
+    gboolean    *found,
+    gchar      **login,
+    gchar      **cli_session_id,
+    gint64      *recorded_at,
+    GError     **error
+){
+    LcPostgresDatabase *self = LC_POSTGRES_DATABASE(base);
+    PGresult           *res;
+    const gchar        *params[2];
+
+    g_return_val_if_fail(self->conn != NULL, FALSE);
+
+    *found = FALSE;
+    params[0] = session_key;
+    params[1] = message_id;
+
+    g_mutex_lock(&self->lock);
+    res = pg_exec_params(self,
+        "SELECT login, cli_session_id, recorded_at FROM session_turns "
+        "WHERE session_key = $1 AND message_id = $2",
+        2, NULL, params, NULL, NULL, 0);
+    if (PQresultStatus(res) != PGRES_TUPLES_OK) {
+        set_pg_error(error, self->conn, "get_turn_record");
+        PQclear(res);
+        g_mutex_unlock(&self->lock);
+        return FALSE;
+    }
+
+    if (PQntuples(res) > 0) {
+        *found = TRUE;
+        *login = g_strdup(pg_getval(res, 0, 0));
+        *cli_session_id = g_strdup(pg_getval(res, 0, 1));
+        *recorded_at = g_ascii_strtoll(PQgetvalue(res, 0, 2), NULL, 10);
+    }
+
+    PQclear(res);
+    g_mutex_unlock(&self->lock);
+    return TRUE;
+}
+
 static void
 lc_postgres_database_class_init(LcPostgresDatabaseClass *klass)
 {
@@ -2441,6 +2603,8 @@ lc_postgres_database_iface_init(LcDatabaseInterface *iface)
         postgres_replace_archived_generation;
     iface->drop_session_generation =
         postgres_drop_session_generation;
+    iface->add_turn_record = postgres_add_turn_record;
+    iface->get_turn_record = postgres_get_turn_record;
 
     iface->save_archived_session    = postgres_save_archived_session;
     iface->load_archived_sessions   = postgres_load_archived_sessions;

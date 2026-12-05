@@ -1141,6 +1141,7 @@ Controls AI session lifecycle and persistence.
 | =max_wait_queue_depth= | integer | no | =32= | How many channel messages may wait when every session is busy. The newest past this depth is refused, not the oldest: the oldest has waited longest and keeps its place. =0= does not wait at all (the old drop) and still sends the notice. A negative value is rejected and the default is used. This is not =max_queue_depth=, which is the per-session message queue. |
 | =max_queue_wait_seconds= | integer | no | =300= | A message that has waited longer than this is refused on the next reap pass and on every retry pass, with the same notice. =0= is no age limit. A negative value is rejected and the default is used. |
 | =max_parked= | integer | no | =0= | How many parked conversations to keep. =0= keeps all of them. Past the cap, the oldest parked row is forgotten, except a row a resume is about to take back. A negative value is rejected and the default is used. |
+| =fork_history= | integer | no | =200= | How many per-turn records each session keeps in the session database for native forks (since 0.31.0): one per answered turn whose message had an id, naming the CLI session the turn left. The oldest past the bound are pruned in the same transaction as each insert, so a lowered value takes effect on a session's next turn. =0= records nothing, and every =chat.session_fork= is then answered =no_record=. Needs a session database (=persist_dir=, or PostgreSQL); =sessions.yaml= keeps no records. A negative value is rejected and the default is used. See [[file:bridge.org][bridge.org]], =chat.session_fork=. |
 
 A refused message is told, on the channel it came from: "Busy -- every session is in use. Please try again in a moment." A channel that cannot deliver a reply (the webhook channel, which is input-only, or a channel with no send) logs that and drops the notice. The message itself is freed on the same path as one the manager drops at shutdown.
 
@@ -1230,6 +1231,15 @@ a Matrix user must not choose a session -- is ignored with a warning naming
 the channel, and the message routes as if it had none. Without a key,
 nothing above changes. =chat.session_drop= forgets one such session by its
 key.
+
+*A key may start as a fork of another* (since 0.31.0).
+=chat.session_fork= creates a session under a new explicit key whose first
+turn resumes another session's conversation, as one of its turns left it,
+with the CLI's own fork flag; later turns resume the copy. The new key
+must be free and follows the same rules as any explicit key. Routing is
+unchanged by it: messages reach the new session by its key like any
+other. The records it rests on are bounded by =session.fork_history=
+above, and a drop deletes them with the session.
 
 Key components:
 

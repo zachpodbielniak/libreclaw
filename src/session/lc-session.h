@@ -1073,4 +1073,95 @@ lc_session_set_steer_journal(LcSession      *self,
 gboolean
 lc_session_can_steer_now(LcSession *self);
 
+/**
+ * lc_session_login_key:
+ * @cli_type: (nullable): the CLI type ("claude-code" when %NULL)
+ * @config_dir: (nullable): the login's config directory, or %NULL for
+ *   the CLI's default login
+ *
+ * The key a session keeps a CLI session id under: the CLI type and its
+ * config directory.  A CLI session id means something only to the CLI
+ * and login that issued it.  Opaque -- compare it, do not parse it.
+ *
+ * Returns: (transfer full): the login key
+ *
+ * Since: 0.31.0
+ */
+gchar *
+lc_session_login_key(const gchar *cli_type,
+                     const gchar *config_dir);
+
+/**
+ * lc_session_get_login:
+ * @self: an #LcSession
+ *
+ * The login the session's current client is set up for, as
+ * lc_session_login_key() builds it.
+ *
+ * Returns: (transfer none) (nullable): the login key
+ *
+ * Since: 0.31.0
+ */
+const gchar *
+lc_session_get_login(LcSession *self);
+
+/**
+ * lc_session_set_fork_seed:
+ * @self: an #LcSession
+ * @login: the login @cli_session_id belongs to
+ * @cli_session_id: the CLI session to copy
+ *
+ * Starts this session as a copy of another conversation.  The first
+ * turn that runs on @login resumes @cli_session_id with
+ * #AiCliClient:fork-session on, so the CLI makes a new session holding
+ * all of it and leaves the original untouched; that turn's own id is
+ * the copy's, and later turns resume the copy.
+ *
+ * Until a turn has made the copy, lc_session_get_ai_session_id() is
+ * %NULL: the only id there is is the source's, which this session must
+ * not save or resume without forking.  A turn that fails leaves the
+ * fork to be tried again by the next one.  A client that cannot fork
+ * drops the seed and starts fresh.  The seed lives in memory only.
+ *
+ * Since: 0.31.0
+ */
+void
+lc_session_set_fork_seed(LcSession   *self,
+                         const gchar *login,
+                         const gchar *cli_session_id);
+
+/**
+ * lc_session_take_fork_seed:
+ * @self: an #LcSession
+ * @login: (out) (transfer full) (nullable): the seed's login
+ * @cli_session_id: (out) (transfer full) (nullable): the seed's CLI
+ *   session id
+ *
+ * Takes back a fork that has not been made yet -- one set and not yet
+ * applied, or applied and not yet made by a successful turn -- so a
+ * session leaving memory (parked) can hand it to its next incarnation.
+ * Between turns only.
+ *
+ * Returns: %TRUE if there was one
+ *
+ * Since: 0.31.0
+ */
+gboolean
+lc_session_take_fork_seed(LcSession  *self,
+                          gchar     **login,
+                          gchar     **cli_session_id);
+
+/**
+ * lc_session_has_fork_seed:
+ * @self: an #LcSession
+ *
+ * Whether the session is a fork that has not been made yet.
+ *
+ * Returns: %TRUE if so
+ *
+ * Since: 0.31.0
+ */
+gboolean
+lc_session_has_fork_seed(LcSession *self);
+
 G_END_DECLS

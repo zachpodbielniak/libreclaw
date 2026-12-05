@@ -63,6 +63,12 @@ typedef struct _LcDbInboxItem LcDbInboxItem;
  * @deactivate_session_generation: mark a session inactive at @generation
  * @persist_generation_floor: highest generation already stored
  * @replace_archived_generation: replace the archive if @generation is newer
+ * @drop_session_generation: forget one session by key, its archived rows
+ *   and (Since 0.31.0) its per-turn records
+ * @add_turn_record: record which CLI session a successful turn left,
+ *   pruning the session's oldest records past a bound (Since 0.31.0)
+ * @get_turn_record: look up the record of the turn that answered one
+ *   message (Since 0.31.0)
  *
  * The virtual table for the #LcDatabase interface.
  *
@@ -72,7 +78,8 @@ typedef struct _LcDbInboxItem LcDbInboxItem;
  * exhausted and was grown again afterwards.  0.30.14 appends
  * set_session_last_activity, then the generation-checked session
  * writes, and the pad below is two.  0.30.18 appends
- * drop_session_generation and leaves one.
+ * drop_session_generation and leaves one.  0.31.0 appends the two
+ * per-turn record vfuncs and grows the pad back to two.
  *
  * Growing the pad rather than exhausting it is safe for an interface
  * vtable, which is not the same situation as an instance or class
@@ -268,8 +275,26 @@ struct _LcDatabaseInterface {
                                          gboolean    *existed,
                                          GError     **error);
 
+    /* per-turn CLI session records (Since 0.31.0) */
+    gboolean (*add_turn_record) (LcDatabase  *self,
+                                 const gchar *session_key,
+                                 const gchar *login,
+                                 const gchar *message_id,
+                                 const gchar *cli_session_id,
+                                 gint64       recorded_at,
+                                 guint        keep,
+                                 GError     **error);
+    gboolean (*get_turn_record) (LcDatabase  *self,
+                                 const gchar *session_key,
+                                 const gchar *message_id,
+                                 gboolean    *found,
+                                 gchar      **login,
+                                 gchar      **cli_session_id,
+                                 gint64      *recorded_at,
+                                 GError     **error);
+
     /*< private >*/
-    gpointer _reserved[1];
+    gpointer _reserved[2];
 };
 
 /* ---- Convenience wrappers ---- */
@@ -415,8 +440,9 @@ gboolean    lc_database_deactivate_session_generation (LcDatabase  *self,
  * @error: (nullable): return location for a #GError
  *
  * Forgets one session: everything its row held -- the AI session id,
- * sender, channel, room, preview and clocks -- and every archived
- * session stored under @session_key, in one transaction.
+ * sender, channel, room, preview and clocks -- every archived
+ * session stored under @session_key and (Since 0.31.0) every per-turn
+ * record lc_database_add_turn_record() kept for it, in one transaction.
  *
  * What is left is a tombstone: the key, inactive, at @generation.  It
  * is not a DELETE on purpose.  A save snapshotted before the drop and
@@ -440,6 +466,70 @@ gboolean    lc_database_drop_session_generation (LcDatabase  *self,
                                                  gint64       generation,
                                                  gboolean    *existed,
                                                  GError     **error);
+
+/**
+ * lc_database_add_turn_record:
+ * @self: the database
+ * @session_key: the libreclaw session the turn ran in
+ * @login: the login that ran the turn: the CLI type and its config
+ *   directory, as #LcSession keys its CLI session ids
+ * @message_id: the id of the inbound message the turn answered
+ * @cli_session_id: the CLI session id the turn left the client on
+ * @recorded_at: when, in unix seconds
+ * @keep: how many records @session_key keeps; the oldest past it are
+ *   deleted.  0 keeps none, and nothing is written.
+ * @error: (nullable): return location for a #GError
+ *
+ * Records one successful turn, so a later fork can resume the CLI
+ * session exactly as that turn left it.  The insert and the pruning run
+ * in one transaction.  A second record for the same @session_key and
+ * @message_id replaces the first and counts as the newest.
+ *
+ * A backend without the vfunc stores nothing and returns %TRUE: it has
+ * no records, and a fork against it finds none.
+ *
+ * Returns: %TRUE if the statements succeeded
+ *
+ * Since: 0.31.0
+ */
+gboolean    lc_database_add_turn_record (LcDatabase  *self,
+                                         const gchar *session_key,
+                                         const gchar *login,
+                                         const gchar *message_id,
+                                         const gchar *cli_session_id,
+                                         gint64       recorded_at,
+                                         guint        keep,
+                                         GError     **error);
+
+/**
+ * lc_database_get_turn_record:
+ * @self: the database
+ * @session_key: the libreclaw session
+ * @message_id: the inbound message whose turn is wanted
+ * @found: (out): whether there is a record
+ * @login: (out) (optional) (transfer full) (nullable): the login that ran
+ *   the turn
+ * @cli_session_id: (out) (optional) (transfer full) (nullable): the CLI
+ *   session id the turn left
+ * @recorded_at: (out) (optional): when, in unix seconds
+ * @error: (nullable): return location for a #GError
+ *
+ * Looks up the record lc_database_add_turn_record() wrote for the turn
+ * that answered @message_id in @session_key.  No record is not an
+ * error: @found is %FALSE and the call returns %TRUE.
+ *
+ * Returns: %TRUE if the query succeeded
+ *
+ * Since: 0.31.0
+ */
+gboolean    lc_database_get_turn_record (LcDatabase  *self,
+                                         const gchar *session_key,
+                                         const gchar *message_id,
+                                         gboolean    *found,
+                                         gchar      **login,
+                                         gchar      **cli_session_id,
+                                         gint64      *recorded_at,
+                                         GError     **error);
 
 /**
  * lc_database_persist_generation_floor:

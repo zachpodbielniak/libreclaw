@@ -341,6 +341,98 @@ lc_database_drop_session_generation(
 }
 
 /*
+ * lc_database_add_turn_record:
+ *
+ * See the header.  @keep 0 writes nothing: the bound is the whole of
+ * what the session keeps, so a bound of none is a record of none.
+ *
+ * Since: 0.31.0
+ */
+gboolean
+lc_database_add_turn_record(
+    LcDatabase  *self,
+    const gchar *session_key,
+    const gchar *login,
+    const gchar *message_id,
+    const gchar *cli_session_id,
+    gint64       recorded_at,
+    guint        keep,
+    GError     **error
+){
+    LcDatabaseInterface *iface;
+
+    g_return_val_if_fail(LC_IS_DATABASE(self), FALSE);
+    g_return_val_if_fail(session_key != NULL, FALSE);
+    g_return_val_if_fail(login != NULL, FALSE);
+    g_return_val_if_fail(message_id != NULL, FALSE);
+    g_return_val_if_fail(cli_session_id != NULL, FALSE);
+
+    iface = LC_DATABASE_GET_IFACE(self);
+    if (iface->add_turn_record == NULL || keep == 0)
+        return TRUE;
+
+    return iface->add_turn_record(self, session_key, login, message_id,
+                                  cli_session_id, recorded_at, keep, error);
+}
+
+/*
+ * lc_database_get_turn_record:
+ *
+ * See the header.  The out values are cleared first, so a caller sees
+ * NULL rather than whatever it left there when nothing is found.
+ *
+ * Since: 0.31.0
+ */
+gboolean
+lc_database_get_turn_record(
+    LcDatabase  *self,
+    const gchar *session_key,
+    const gchar *message_id,
+    gboolean    *found,
+    gchar      **login,
+    gchar      **cli_session_id,
+    gint64      *recorded_at,
+    GError     **error
+){
+    LcDatabaseInterface *iface;
+    g_autofree gchar    *got_login = NULL;
+    g_autofree gchar    *got_sid = NULL;
+    gint64               got_at = 0;
+    gboolean             got = FALSE;
+
+    g_return_val_if_fail(LC_IS_DATABASE(self), FALSE);
+    g_return_val_if_fail(session_key != NULL, FALSE);
+    g_return_val_if_fail(message_id != NULL, FALSE);
+    g_return_val_if_fail(found != NULL, FALSE);
+
+    *found = FALSE;
+    if (login != NULL)
+        *login = NULL;
+    if (cli_session_id != NULL)
+        *cli_session_id = NULL;
+    if (recorded_at != NULL)
+        *recorded_at = 0;
+
+    iface = LC_DATABASE_GET_IFACE(self);
+    if (iface->get_turn_record == NULL)
+        return TRUE;
+
+    if (!iface->get_turn_record(self, session_key, message_id, &got,
+                                &got_login, &got_sid, &got_at, error))
+        return FALSE;
+
+    *found = got;
+    if (login != NULL)
+        *login = g_steal_pointer(&got_login);
+    if (cli_session_id != NULL)
+        *cli_session_id = g_steal_pointer(&got_sid);
+    if (recorded_at != NULL)
+        *recorded_at = got_at;
+
+    return TRUE;
+}
+
+/*
  * lc_database_persist_generation_floor:
  * @self: the database
  * @generation: (out): the highest generation already stored

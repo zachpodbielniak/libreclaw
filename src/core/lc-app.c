@@ -1380,6 +1380,139 @@ on_clawtilla_session_drop(
     return dropped;
 }
 
+/* ------------------------------------------------------------------ */
+/* Forking one session                                                 */
+/* ------------------------------------------------------------------ */
+
+/*
+ * Whether the login a recorded turn ran on can still be forked from
+ * (Since 0.31.0): it must be one this agent still runs -- a configured
+ * provider's (its CLI type with its config directory, or the CLI's
+ * default login), a failover fallback's own, or, with no providers at
+ * all, claude-code's default -- and that CLI must be able to fork.
+ *
+ * Matched by building the key every such login has and comparing, never
+ * by parsing the recorded one: the key is the session's to define.
+ */
+static const gchar *
+app_fork_login_check(LcSessionManager *manager,
+                     const gchar      *login,
+                     gpointer          user_data)
+{
+    LcApp            *self = LC_APP(user_data);
+    GPtrArray        *providers;
+    g_autofree gchar *matched_type = NULL;
+    guint             i;
+
+    (void)manager;
+
+    /* ---- Which configured login is it? ---- */
+    providers = lc_config_get_ai_providers(self->config);
+    for (i = 0; matched_type == NULL && providers != NULL &&
+                i < providers->len; i++)
+    {
+        LcProviderConfig *pc = g_ptr_array_index(providers, i);
+        const gchar *type = lc_provider_type_normalize(
+            lc_provider_config_get_provider_type(pc),
+            lc_provider_config_get_name(pc));
+        g_autofree gchar *with_dir = NULL;
+        g_autofree gchar *without = NULL;
+
+        if (type == NULL)
+            continue;
+
+        with_dir = lc_session_login_key(
+            type, lc_provider_config_get_config_dir(pc));
+        without = lc_session_login_key(type, NULL);
+        if (g_strcmp0(login, with_dir) == 0 || g_strcmp0(login, without) == 0)
+            matched_type = g_strdup(type);
+    }
+
+    if (matched_type == NULL && self->failover != NULL) {
+        guint n = lc_failover_get_n_entries(self->failover);
+
+        for (i = 0; matched_type == NULL && i < n; i++) {
+            const LcFailoverEntry *entry =
+                lc_failover_get_entry(self->failover, i);
+            g_autofree gchar *key = lc_session_login_key(
+                lc_failover_entry_get_provider(entry),
+                lc_failover_entry_get_config_dir(entry));
+
+            if (g_strcmp0(login, key) == 0)
+                matched_type = g_strdup(
+                    lc_failover_entry_get_provider(entry) != NULL
+                        ? lc_failover_entry_get_provider(entry)
+                        : "claude-code");
+        }
+    }
+
+    if (matched_type == NULL &&
+        (providers == NULL || providers->len == 0))
+    {
+        g_autofree gchar *key = lc_session_login_key("claude-code", NULL);
+
+        if (g_strcmp0(login, key) == 0)
+            matched_type = g_strdup("claude-code");
+    }
+
+    if (matched_type == NULL)
+        return LC_SESSION_FORK_LOGIN_GONE;
+
+    /* ---- And can its CLI fork?  A class datum, asked of an instance ---- */
+    {
+        g_autoptr(AiCliClient) probe = lc_client_factory_new(
+            matched_type, "sonnet", NULL, NULL, TRUE);
+
+        if (probe == NULL || !ai_cli_client_supports_fork(probe))
+            return LC_SESSION_FORK_CLI_CANNOT_FORK;
+    }
+
+    return NULL;
+}
+
+/*
+ * chat.session_fork, from the clawtilla channel (Since 0.31.0): start a
+ * session as a copy of another at one of its messages, with the CLI's
+ * own fork.  Reached through a weak reference, like the drop.  Audited.
+ */
+static gboolean
+on_clawtilla_session_fork(
+    LcClawtillaChannel  *channel,
+    const gchar         *from_key,
+    const gchar         *at_message,
+    const gchar         *new_key,
+    const gchar        **reason,
+    GError             **error,
+    gpointer             user_data
+){
+    g_autoptr(LcApp) self = g_weak_ref_get((GWeakRef *)user_data);
+    g_autofree gchar *detail = NULL;
+    gboolean         forked;
+
+    (void)channel;
+
+    if (self == NULL || self->session_manager == NULL) {
+        *reason = "unsupported";
+        return FALSE;
+    }
+
+    forked = lc_session_manager_fork(self->session_manager, from_key,
+                                     at_message, new_key,
+                                     app_fork_login_check, self,
+                                     reason, error);
+
+    if (self->audit_log != NULL) {
+        detail = g_strdup_printf("from=%s at=%s %s", from_key, at_message,
+                                 forked ? "native"
+                                        : (*reason != NULL ? *reason
+                                                           : "unavailable"));
+        lc_audit_log_record(self->audit_log, "session_forked", "clawtilla",
+                            NULL, NULL, new_key, detail);
+    }
+
+    return forked;
+}
+
 static void
 clawtilla_drop_ref_free(gpointer data)
 {
@@ -2605,6 +2738,16 @@ apply_config_reload(LcApp *self)
                   depth, wait_s, parked);
     }
 
+    /* ---- Per-turn records for native forks (0.31.0) ---- */
+    {
+        guint fork_history = lc_config_get_session_fork_history(self->config);
+
+        lc_session_manager_set_fork_history(self->session_manager,
+                                            fork_history);
+        g_warning("  Reloaded: session fork history (%u per session)",
+                  fork_history);
+    }
+
     /* ---- Turn watchdog (new sessions only) ---- */
     {
         gint watchdog_s;
@@ -2957,6 +3100,9 @@ lc_app_run(LcApp *self)
         lc_session_manager_set_max_parked(self->session_manager, parked);
         g_info("Session queue: wait depth %u, wait %u s, parked %u",
                depth, wait_s, parked);
+        lc_session_manager_set_fork_history(
+            self->session_manager,
+            lc_config_get_session_fork_history(self->config));
     }
 
     /* Configure lifecycle hooks before loading persisted sessions,
@@ -3629,6 +3775,16 @@ lc_app_run(LcApp *self)
                 g_weak_ref_init(ref, self);
                 lc_clawtilla_channel_set_session_drop_func(
                     clawtilla, on_clawtilla_session_drop, ref,
+                    clawtilla_drop_ref_free);
+            }
+
+            /* chat.session_fork too, with a weak reference of its own */
+            {
+                GWeakRef *ref = g_new0(GWeakRef, 1);
+
+                g_weak_ref_init(ref, self);
+                lc_clawtilla_channel_set_session_fork_func(
+                    clawtilla, on_clawtilla_session_fork, ref,
                     clawtilla_drop_ref_free);
             }
 

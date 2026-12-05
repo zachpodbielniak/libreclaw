@@ -221,6 +221,7 @@ test_hello_names_the_agent(void)
         {
             gboolean has_key = FALSE;
             gboolean has_drop = FALSE;
+            gboolean has_fork = FALSE;
             guint i;
 
             for (i = 0; i < json_array_get_length(features); i++) {
@@ -228,9 +229,17 @@ test_hello_names_the_agent(void)
 
                 has_key  = has_key  || g_strcmp0(f, "session_key") == 0;
                 has_drop = has_drop || g_strcmp0(f, "session_drop") == 0;
+                has_fork = has_fork || g_strcmp0(f, "session_fork") == 0;
             }
             g_assert_true(has_key);
             g_assert_true(has_drop);
+
+            /*
+             * And chat.session_fork (Since 0.31.0): without the feature a
+             * daemon must replay the transcript instead, since an older
+             * agent would never answer the request.
+             */
+            g_assert_true(has_fork);
         }
     }
 
@@ -1054,6 +1063,237 @@ test_capabilities(void)
     g_assert_true((caps & LC_CHANNEL_CAPABILITY_STEER) != 0);
 }
 
+/* ========================================================================= */
+/* chat.session_fork (VENTURE #155)                                          */
+/* ========================================================================= */
+
+/* What the fork function in the test was asked, and what it answers */
+typedef struct {
+    guint        calls;
+    gchar       *from_key;
+    gchar       *at_message;
+    gchar       *new_key;
+    const gchar *reason;      /* NULL = forked */
+    gboolean     fail;
+} ForkProbe;
+
+static gboolean
+probe_fork(LcClawtillaChannel  *channel,
+           const gchar         *from_key,
+           const gchar         *at_message,
+           const gchar         *new_key,
+           const gchar        **reason,
+           GError             **error,
+           gpointer             user_data)
+{
+    ForkProbe *probe = user_data;
+
+    (void)channel;
+
+    probe->calls++;
+    g_free(probe->from_key);
+    probe->from_key = g_strdup(from_key);
+    g_free(probe->at_message);
+    probe->at_message = g_strdup(at_message);
+    g_free(probe->new_key);
+    probe->new_key = g_strdup(new_key);
+
+    if (probe->fail) {
+        g_set_error_literal(error, LC_ERROR, LC_ERROR_DATABASE,
+                            "disk on fire");
+        *reason = LC_SESSION_FORK_FAILED;
+        return FALSE;
+    }
+
+    *reason = probe->reason;
+    return probe->reason == NULL;
+}
+
+/* One chat.session_fork; returns the chat.session_forked answering it */
+static JsonObject *
+fork_round_trip(Fixture *fixture, const gchar *id, const gchar *payload_json)
+{
+    g_autofree gchar *frame = NULL;
+    g_autofree gchar *kind = NULL;
+    g_autoptr(JsonObject) envelope = NULL;
+
+    frame = g_strdup_printf("{\"v\":1,\"kind\":\"chat.session_fork\","
+                            "\"id\":\"%s\",\"payload\":%s}",
+                            id, payload_json);
+    write_frame(fixture, frame);
+    g_assert_true(pump_until(have_input, fixture, 2000));
+
+    envelope = read_frame(fixture, &kind);
+    g_assert_cmpstr(kind, ==, "chat.session_forked");
+    g_assert_cmpstr(json_object_get_string_member(envelope, "id"), ==, id);
+
+    return json_object_ref(json_object_get_object_member(envelope,
+                                                         "payload"));
+}
+
+#define FORK_REQUEST                                                          \
+    "{\"from_key\":\"clawtilla:session:chief:01a:operator\","                 \
+    "\"at_message\":\"m-7\","                                                 \
+    "\"new_key\":\"clawtilla:session:chief:01b:operator\"}"
+
+/* "unavailable" with exactly @reason */
+static void
+assert_unavailable(JsonObject *answer, const gchar *reason)
+{
+    g_assert_cmpstr(json_object_get_string_member(answer, "mode"), ==,
+                    "unavailable");
+    g_assert_cmpstr(json_object_get_string_member(answer, "reason"), ==,
+                    reason);
+}
+
+/*
+ * An agent with nothing installed to fork in still answers a
+ * chat.session_fork -- "unsupported", never silence.  Uses nothing but
+ * the frame, so it also says what an agent without the feature does: it
+ * never answers, and this fails.
+ */
+static void
+test_session_fork_unsupported(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(LcClawtillaChannel) channel = NULL;
+    g_autoptr(JsonObject) hello = NULL;
+    JsonObject *answer;
+
+    fixture_setup(&fixture);
+
+    channel = lc_clawtilla_channel_new(fixture.socket_path, "chief");
+    lc_channel_connect_async(LC_CHANNEL(channel), NULL, NULL, NULL);
+    g_assert_true(pump_until(have_connection, &fixture, 2000));
+    hello = read_frame(&fixture, NULL);
+
+    answer = fork_round_trip(&fixture, "f0", FORK_REQUEST);
+    assert_unavailable(answer, "unsupported");
+    g_assert_cmpstr(json_object_get_string_member(answer, "new_key"), ==,
+                    "clawtilla:session:chief:01b:operator");
+    json_object_unref(answer);
+
+    fixture_teardown(&fixture);
+}
+
+/*
+ * chat.session_fork is answered exactly once, with the request's id, in
+ * every case (R3 at the wire): native; each unavailable reason as its
+ * own string; a storage failure with its message; keys that are not
+ * this channel's or a missing message id ("invalid", with an error, the
+ * function not called); and an existing new_key passed on as "invalid".
+ */
+static void
+test_session_fork_is_answered(void)
+{
+    static const gchar * const reasons[] = {
+        LC_SESSION_FORK_CLI_CANNOT_FORK, LC_SESSION_FORK_NO_RECORD,
+        LC_SESSION_FORK_LOGIN_GONE, LC_SESSION_FORK_BUSY, NULL
+    };
+    static const gchar * const wire[] = {
+        "cli_cannot_fork", "no_record", "login_gone", "busy", NULL
+    };
+    Fixture fixture = { 0 };
+    g_autoptr(LcClawtillaChannel) channel = NULL;
+    g_autoptr(JsonObject) hello = NULL;
+    ForkProbe probe = { 0 };
+    JsonObject *answer;
+    guint i;
+
+    fixture_setup(&fixture);
+
+    channel = lc_clawtilla_channel_new(fixture.socket_path, "chief");
+    lc_channel_connect_async(LC_CHANNEL(channel), NULL, NULL, NULL);
+    g_assert_true(pump_until(have_connection, &fixture, 2000));
+    hello = read_frame(&fixture, NULL);
+
+    lc_clawtilla_channel_set_session_fork_func(channel, probe_fork, &probe,
+                                               NULL);
+
+    /* Native: no reason, the request echoed, the function told */
+    answer = fork_round_trip(&fixture, "f1", FORK_REQUEST);
+    g_assert_cmpstr(json_object_get_string_member(answer, "mode"), ==,
+                    "native");
+    g_assert_false(json_object_has_member(answer, "reason"));
+    g_assert_cmpstr(json_object_get_string_member(answer, "from_key"), ==,
+                    "clawtilla:session:chief:01a:operator");
+    g_assert_cmpstr(json_object_get_string_member(answer, "at_message"), ==,
+                    "m-7");
+    g_assert_cmpstr(json_object_get_string_member(answer, "new_key"), ==,
+                    "clawtilla:session:chief:01b:operator");
+    g_assert_cmpstr(probe.from_key, ==,
+                    "clawtilla:session:chief:01a:operator");
+    g_assert_cmpstr(probe.at_message, ==, "m-7");
+    g_assert_cmpstr(probe.new_key, ==,
+                    "clawtilla:session:chief:01b:operator");
+    json_object_unref(answer);
+
+    /* Each reason arrives as its own string, without an error */
+    for (i = 0; reasons[i] != NULL; i++) {
+        g_autofree gchar *id = g_strdup_printf("f-r%u", i);
+
+        probe.reason = reasons[i];
+        answer = fork_round_trip(&fixture, id, FORK_REQUEST);
+        assert_unavailable(answer, wire[i]);
+        g_assert_false(json_object_has_member(answer, "error"));
+        json_object_unref(answer);
+    }
+
+    /* A failure says so, with the message */
+    probe.fail = TRUE;
+    answer = fork_round_trip(&fixture, "f2", FORK_REQUEST);
+    assert_unavailable(answer, "failed");
+    g_assert_cmpstr(json_object_get_string_member(answer, "error"), ==,
+                    "disk on fire");
+    json_object_unref(answer);
+    probe.fail = FALSE;
+
+    /* Not this channel's keys, or no message: invalid, func not called */
+    probe.calls = 0;
+    g_test_expect_message(G_LOG_DOMAIN, G_LOG_LEVEL_WARNING,
+                          "*session_fork refused*new_key*");
+    answer = fork_round_trip(&fixture, "f3",
+        "{\"from_key\":\"clawtilla:session:chief:01a:operator\","
+        "\"at_message\":\"m-7\","
+        "\"new_key\":\"matrix:!ops:example.org:@zach:example.org\"}");
+    g_test_assert_expected_messages();
+    assert_unavailable(answer, "invalid");
+    g_assert_nonnull(strstr(json_object_get_string_member(answer, "error"),
+                            "new_key"));
+    json_object_unref(answer);
+
+    g_test_expect_message(G_LOG_DOMAIN, G_LOG_LEVEL_WARNING,
+                          "*session_fork refused*from_key*");
+    answer = fork_round_trip(&fixture, "f4",
+        "{\"from_key\":7,\"at_message\":\"m-7\","
+        "\"new_key\":\"clawtilla:session:chief:01b:operator\"}");
+    g_test_assert_expected_messages();
+    assert_unavailable(answer, "invalid");
+    g_assert_false(json_object_has_member(answer, "from_key"));
+    json_object_unref(answer);
+
+    g_test_expect_message(G_LOG_DOMAIN, G_LOG_LEVEL_WARNING,
+                          "*session_fork refused*at_message*");
+    answer = fork_round_trip(&fixture, "f5",
+        "{\"from_key\":\"clawtilla:session:chief:01a:operator\","
+        "\"new_key\":\"clawtilla:session:chief:01b:operator\"}");
+    g_test_assert_expected_messages();
+    assert_unavailable(answer, "invalid");
+    json_object_unref(answer);
+    g_assert_cmpuint(probe.calls, ==, 0);
+
+    /* An existing new_key is the fork function's "invalid", passed on */
+    probe.reason = LC_SESSION_FORK_INVALID;
+    answer = fork_round_trip(&fixture, "f6", FORK_REQUEST);
+    assert_unavailable(answer, "invalid");
+    json_object_unref(answer);
+
+    g_free(probe.from_key);
+    g_free(probe.at_message);
+    g_free(probe.new_key);
+    fixture_teardown(&fixture);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -1087,6 +1327,10 @@ main(int argc, char *argv[])
                     test_inbound_session_key);
     g_test_add_func("/clawtilla-channel/session-drop",
                     test_session_drop_is_answered);
+    g_test_add_func("/clawtilla-channel/session-fork-unsupported",
+                    test_session_fork_unsupported);
+    g_test_add_func("/clawtilla-channel/session-fork",
+                    test_session_fork_is_answered);
 
     return g_test_run();
 }

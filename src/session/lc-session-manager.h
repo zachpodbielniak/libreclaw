@@ -311,7 +311,8 @@ lc_session_manager_remove(
  * conversation: the live #LcSession (and with it the CLI session id of
  * every login it used), a parked conversation, every archived one under
  * the key, the stored row in the session database -- SQLite or
- * PostgreSQL -- and the entry in sessions.yaml.  Every other session is
+ * PostgreSQL -- with (Since 0.31.0) its per-turn records, and the entry
+ * in sessions.yaml.  Every other session is
  * left as it was.
  *
  * lc_session_manager_remove() is not this: it keeps the stored row (the
@@ -334,6 +335,170 @@ lc_session_manager_drop(
     const gchar      **reason,
     GError           **error
 );
+
+/**
+ * LC_SESSION_FORK_HISTORY_DEFAULT:
+ *
+ * How many per-turn records a session keeps when session.fork_history
+ * is not set.
+ *
+ * Since: 0.31.0
+ */
+#define LC_SESSION_FORK_HISTORY_DEFAULT (200)
+
+/**
+ * LC_SESSION_FORK_CLI_CANNOT_FORK:
+ *
+ * The reason lc_session_manager_fork() gives when the CLI that ran the
+ * recorded turn cannot resume a session as a copy
+ * (ai_cli_client_supports_fork() is %FALSE).
+ *
+ * Since: 0.31.0
+ */
+#define LC_SESSION_FORK_CLI_CANNOT_FORK "cli_cannot_fork"
+
+/**
+ * LC_SESSION_FORK_NO_RECORD:
+ *
+ * The reason lc_session_manager_fork() gives when there is no record of
+ * a turn that answered the message: no such message, a turn that
+ * failed, one pruned past session.fork_history, or no session database.
+ *
+ * Since: 0.31.0
+ */
+#define LC_SESSION_FORK_NO_RECORD "no_record"
+
+/**
+ * LC_SESSION_FORK_LOGIN_GONE:
+ *
+ * The reason lc_session_manager_fork() gives when the login that ran
+ * the recorded turn is no longer one this agent runs.
+ *
+ * Since: 0.31.0
+ */
+#define LC_SESSION_FORK_LOGIN_GONE "login_gone"
+
+/**
+ * LC_SESSION_FORK_BUSY:
+ *
+ * The reason lc_session_manager_fork() gives when the source session is
+ * mid-turn.  Ask again after the turn.
+ *
+ * Since: 0.31.0
+ */
+#define LC_SESSION_FORK_BUSY "busy"
+
+/**
+ * LC_SESSION_FORK_INVALID:
+ *
+ * The reason lc_session_manager_fork() gives when the new key is not
+ * free -- a session of any kind (live, parked, archived, or a fork not
+ * yet made) already has it, or it is the source's own key.  @error says
+ * which.  The same word chat.session_drop uses for a key it cannot use.
+ *
+ * Since: 0.31.0
+ */
+#define LC_SESSION_FORK_INVALID "invalid"
+
+/**
+ * LC_SESSION_FORK_FAILED:
+ *
+ * The reason lc_session_manager_fork() gives when reading the record
+ * failed; the #GError says how.
+ *
+ * Since: 0.31.0
+ */
+#define LC_SESSION_FORK_FAILED "failed"
+
+/**
+ * LcSessionForkLoginFunc:
+ * @manager: the session manager
+ * @login: the login that ran the recorded turn (lc_session_login_key())
+ * @user_data: (closure): the data given with the function
+ *
+ * Judges whether a recorded login can still be forked from: this agent
+ * still runs it, and its CLI can fork.
+ *
+ * Returns: (nullable): %NULL when it can, else %LC_SESSION_FORK_LOGIN_GONE
+ *   or %LC_SESSION_FORK_CLI_CANNOT_FORK
+ *
+ * Since: 0.31.0
+ */
+typedef const gchar *(*LcSessionForkLoginFunc)(LcSessionManager *manager,
+                                               const gchar      *login,
+                                               gpointer          user_data);
+
+/**
+ * lc_session_manager_fork:
+ * @self: an #LcSessionManager
+ * @from_key: the session to fork
+ * @at_message: the inbound message id whose turn to fork at
+ * @new_key: the key of the new session; must not be in use
+ * @login_func: (nullable) (scope call) (closure user_data): judges the
+ *   recorded login, or %NULL to accept any
+ * @user_data: data for @login_func
+ * @reason: (out) (optional) (transfer none): when nothing was forked,
+ *   why: one of the LC_SESSION_FORK_* reasons
+ * @error: (nullable): return location for a #GError, set with
+ *   %LC_SESSION_FORK_INVALID and %LC_SESSION_FORK_FAILED
+ *
+ * Starts @new_key as a copy of @from_key's conversation as the turn
+ * that answered @at_message left it.  The record of that turn (see
+ * #LcSession::turn-answered) names the CLI session and login; the new
+ * session gets them as its fork seed (lc_session_set_fork_seed()), so
+ * its first turn on that login resumes the recorded session with
+ * #AiCliClient:fork-session on and every turn after resumes the copy.
+ * The source is never written to: no record, row or id of it changes.
+ *
+ * Checked in this order: @new_key free (%LC_SESSION_FORK_INVALID), the
+ * source not mid-turn (%LC_SESSION_FORK_BUSY), a record
+ * (%LC_SESSION_FORK_NO_RECORD, or %LC_SESSION_FORK_FAILED on a storage
+ * error), then @login_func.
+ *
+ * The new session is created at once when a slot is free.  The seed
+ * lives in memory: a restart before the new session's first turn loses
+ * it, and the key then starts fresh.
+ *
+ * Returns: %TRUE if the fork was set up
+ *
+ * Since: 0.31.0
+ */
+gboolean
+lc_session_manager_fork(
+    LcSessionManager       *self,
+    const gchar            *from_key,
+    const gchar            *at_message,
+    const gchar            *new_key,
+    LcSessionForkLoginFunc  login_func,
+    gpointer                user_data,
+    const gchar           **reason,
+    GError                **error
+);
+
+/**
+ * lc_session_manager_set_fork_history:
+ * @self: an #LcSessionManager
+ * @keep: how many per-turn records each session keeps; 0 records none
+ *
+ * Bounds the per-turn records (session.fork_history).  Applies from the
+ * next record written; a lowered bound prunes a session on its next turn.
+ *
+ * Since: 0.31.0
+ */
+void
+lc_session_manager_set_fork_history(LcSessionManager *self,
+                                    guint             keep);
+
+/**
+ * lc_session_manager_get_fork_history:
+ * @self: an #LcSessionManager
+ *
+ * Returns: the per-turn record bound
+ *
+ * Since: 0.31.0
+ */
+guint
+lc_session_manager_get_fork_history(LcSessionManager *self);
 
 /**
  * lc_session_manager_reap_expired:

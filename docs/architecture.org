@@ -148,6 +148,8 @@ The thread is *not* part of the key, in either routing mode. It anchors a Matrix
 
 An explicit key wins over all of that (since 0.30.18). A clawtilla message carrying =session_key= (=lc_inbound_message_set_session_key()=) is routed to that key verbatim, before the routing mode is consulted; the key must parse with =lc_session_key_parse()= and name a =clawtilla:= session, and a message from any other channel cannot use one. A key that fails either check is a warning, and the message falls back to normal resolution. See [[file:configuration.org][configuration.org]], "Session Keys".
 
+A session can also start as a fork of another (since 0.31.0). Every answered turn is recorded -- =LcSession::turn-answered= names the message, the login that ran the turn and the CLI session id it left, and =LcSessionManager= writes it to the session database, bounded per session by =session.fork_history=. =lc_session_manager_fork()= (=chat.session_fork= on the clawtilla channel) looks up one such record and gives the new session a fork seed (=lc_session_set_fork_seed()=); the first turn on that login resumes the recorded id with =AiCliClient:fork-session= on, and ai-glib's one-shot makes later turns resume the copy. Until the copy exists the new session reports no AI session id, so the source's id is never saved or resumed under the new key. See [[file:bridge.org][bridge.org]], =chat.session_fork=.
+
 *LcMessage* -- Two boxed types for normalized messages:
 
 - =LcInboundMessage=: channel_id, sender_id, sender_name, room_id, thread_id, body, timestamp

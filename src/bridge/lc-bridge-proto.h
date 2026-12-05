@@ -92,6 +92,20 @@ G_BEGIN_DECLS
  *   "invalid" (no usable key), "unsupported" (this agent has no session
  *   manager to drop from) or "failed" (with an `error` message).
  *   Since: 0.30.18
+ * @LC_BRIDGE_FRAME_CHAT_SESSION_FORK: Server → client: start a new
+ *   session `new_key` as a copy of session `from_key` as the turn that
+ *   answered message `at_message` left it, resuming that turn's CLI
+ *   session with the CLI's own fork.  The source is never written to.
+ *   Answered with one chat.session_forked carrying the request's
+ *   envelope id.  Since: 0.31.0
+ * @LC_BRIDGE_FRAME_CHAT_SESSION_FORKED: Client → server: the answer to a
+ *   chat.session_fork: `from_key`, `at_message`, `new_key` echoed, and
+ *   `mode` -- "native" (the new session's first turn forks the recorded
+ *   CLI session) or "unavailable" with a `reason`: "cli_cannot_fork",
+ *   "no_record", "login_gone" or "busy"; or, for a request that cannot be
+ *   used at all, "invalid" (with an `error` -- a missing or malformed
+ *   member, or a `new_key` already in use), "unsupported" (no session
+ *   manager) or "failed" (storage; with an `error`).  Since: 0.31.0
  *   the list of MCP endpoints the client exposes
  *
  * Enumeration of bridge frame kinds, derived from the "kind" string
@@ -119,7 +133,9 @@ typedef enum {
     LC_BRIDGE_FRAME_AGENT_FAILOVER,
     LC_BRIDGE_FRAME_CHAT_STEERED,
     LC_BRIDGE_FRAME_CHAT_SESSION_DROP,
-    LC_BRIDGE_FRAME_CHAT_SESSION_DROPPED
+    LC_BRIDGE_FRAME_CHAT_SESSION_DROPPED,
+    LC_BRIDGE_FRAME_CHAT_SESSION_FORK,
+    LC_BRIDGE_FRAME_CHAT_SESSION_FORKED
 } LcBridgeFrameKind;
 
 /**

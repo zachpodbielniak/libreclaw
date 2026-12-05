@@ -122,7 +122,26 @@ static const gchar *SCHEMA_SQL =
     "\n"
     "CREATE INDEX IF NOT EXISTS idx_inbox_state   ON inbox_items(state);\n"
     "CREATE INDEX IF NOT EXISTS idx_inbox_created ON inbox_items(created_at);\n"
-    "CREATE INDEX IF NOT EXISTS idx_inbox_session ON inbox_items(session_key);\n";
+    "CREATE INDEX IF NOT EXISTS idx_inbox_session ON inbox_items(session_key);\n"
+    "\n"
+    /*
+     * One row per successful turn (Since 0.31.0): the CLI session id the
+     * turn left, keyed by the message it answered, so a fork can resume
+     * the conversation as it stood then.  id orders the rows: two turns
+     * in the same second still have an order, and pruning keeps the
+     * newest by it.
+     */
+    "CREATE TABLE IF NOT EXISTS session_turns (\n"
+    "    id             INTEGER PRIMARY KEY AUTOINCREMENT,\n"
+    "    session_key    TEXT NOT NULL,\n"
+    "    login          TEXT NOT NULL,\n"
+    "    message_id     TEXT NOT NULL,\n"
+    "    cli_session_id TEXT NOT NULL,\n"
+    "    recorded_at    INTEGER NOT NULL\n"
+    ");\n"
+    "\n"
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_session_turns_message\n"
+    "    ON session_turns(session_key, message_id);\n";
 
 /* ================================================================= */
 /* Private structure                                                  */
@@ -2144,6 +2163,9 @@ sqlite_drop_session_generation(
         !sqlite_drop_step(self->db,
             "DELETE FROM archived_sessions WHERE key = ?1",
             session_key, 0, "drop_session archive", error) ||
+        !sqlite_drop_step(self->db,
+            "DELETE FROM session_turns WHERE session_key = ?1",
+            session_key, 0, "drop_session turns", error) ||
         !sqlite_write_archive_generation(self->db, generation, error))
     {
         sqlite_rollback(self->db);
@@ -2907,6 +2929,190 @@ sqlite_exec_locked(LcDatabase *base, const gchar *sql, GError **error)
 }
 
 
+/* ================================================================= */
+/* Per-turn CLI session records (Since 0.31.0)                        */
+/* ================================================================= */
+
+/*
+ * Record one successful turn and prune the session's oldest records past
+ * @keep, in one IMMEDIATE transaction: a reader never sees the session
+ * over its bound, and a failed prune does not leave the insert behind.
+ * The DELETE first makes a second record for one message replace the
+ * first as the newest, rather than keep its old place in the order.
+ * The vfunc wrapper holds the connection mutex.
+ */
+static gboolean
+sqlite_add_turn_record(
+    LcDatabase  *base,
+    const gchar *session_key,
+    const gchar *login,
+    const gchar *message_id,
+    const gchar *cli_session_id,
+    gint64       recorded_at,
+    guint        keep,
+    GError     **error
+){
+    LcSqliteDatabase *self = LC_SQLITE_DATABASE(base);
+    sqlite3_stmt     *stmt = NULL;
+    gint              rc;
+
+    g_return_val_if_fail(self->db != NULL, FALSE);
+
+    if (!sqlite_exec(base, "BEGIN IMMEDIATE", error))
+        return FALSE;
+
+    /* ---- A record for this message already: it is replaced ---- */
+    rc = sqlite3_prepare_v2(self->db,
+        "DELETE FROM session_turns WHERE session_key = ?1 "
+        "AND message_id = ?2",
+        -1, &stmt, NULL);
+    if (rc != SQLITE_OK)
+        goto fail;
+    sqlite3_bind_text(stmt, 1, session_key, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 2, message_id, -1, SQLITE_TRANSIENT);
+    rc = sqlite3_step(stmt);
+    sqlite3_finalize(stmt);
+    stmt = NULL;
+    if (rc != SQLITE_DONE)
+        goto fail;
+
+    /* ---- The record ---- */
+    rc = sqlite3_prepare_v2(self->db,
+        "INSERT INTO session_turns "
+        "(session_key, login, message_id, cli_session_id, recorded_at) "
+        "VALUES (?1, ?2, ?3, ?4, ?5)",
+        -1, &stmt, NULL);
+    if (rc != SQLITE_OK)
+        goto fail;
+    sqlite3_bind_text(stmt, 1, session_key, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 2, login, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 3, message_id, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 4, cli_session_id, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(stmt, 5, recorded_at);
+    rc = sqlite3_step(stmt);
+    sqlite3_finalize(stmt);
+    stmt = NULL;
+    if (rc != SQLITE_DONE)
+        goto fail;
+
+    /* ---- The bound: everything older than the newest @keep goes ---- */
+    rc = sqlite3_prepare_v2(self->db,
+        "DELETE FROM session_turns WHERE session_key = ?1 AND id NOT IN "
+        "(SELECT id FROM session_turns WHERE session_key = ?1 "
+        " ORDER BY id DESC LIMIT ?2)",
+        -1, &stmt, NULL);
+    if (rc != SQLITE_OK)
+        goto fail;
+    sqlite3_bind_text(stmt, 1, session_key, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(stmt, 2, (sqlite3_int64)keep);
+    rc = sqlite3_step(stmt);
+    sqlite3_finalize(stmt);
+    stmt = NULL;
+    if (rc != SQLITE_DONE)
+        goto fail;
+
+    if (!sqlite_exec(base, "COMMIT", error)) {
+        sqlite_rollback(self->db);
+        return FALSE;
+    }
+    return TRUE;
+
+fail:
+    set_sqlite_error(error, self->db, "add_turn_record");
+    sqlite_rollback(self->db);
+    return FALSE;
+}
+
+/* Look up one turn's record.  None is not an error. */
+static gboolean
+sqlite_get_turn_record(
+    LcDatabase  *base,
+    const gchar *session_key,
+    const gchar *message_id,
+    gboolean    *found,
+    gchar      **login,
+    gchar      **cli_session_id,
+    gint64      *recorded_at,
+    GError     **error
+){
+    LcSqliteDatabase *self = LC_SQLITE_DATABASE(base);
+    sqlite3_stmt     *stmt = NULL;
+    gint              rc;
+
+    g_return_val_if_fail(self->db != NULL, FALSE);
+
+    *found = FALSE;
+
+    rc = sqlite3_prepare_v2(self->db,
+        "SELECT login, cli_session_id, recorded_at FROM session_turns "
+        "WHERE session_key = ?1 AND message_id = ?2",
+        -1, &stmt, NULL);
+    if (rc != SQLITE_OK)
+        return set_sqlite_error(error, self->db, "get_turn_record prepare");
+
+    sqlite3_bind_text(stmt, 1, session_key, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 2, message_id, -1, SQLITE_TRANSIENT);
+
+    rc = sqlite3_step(stmt);
+    if (rc == SQLITE_ROW) {
+        *found = TRUE;
+        *login = g_strdup((const gchar *)sqlite3_column_text(stmt, 0));
+        *cli_session_id = g_strdup(
+            (const gchar *)sqlite3_column_text(stmt, 1));
+        *recorded_at = sqlite3_column_int64(stmt, 2);
+    }
+    sqlite3_finalize(stmt);
+
+    if (rc != SQLITE_ROW && rc != SQLITE_DONE)
+        return set_sqlite_error(error, self->db, "get_turn_record step");
+
+    return TRUE;
+}
+
+static gboolean
+sqlite_add_turn_record_locked(
+    LcDatabase  *base,
+    const gchar *session_key,
+    const gchar *login,
+    const gchar *message_id,
+    const gchar *cli_session_id,
+    gint64       recorded_at,
+    guint        keep,
+    GError     **error
+){
+    LcSqliteDatabase *self = LC_SQLITE_DATABASE(base);
+    gboolean result;
+
+    sqlite_lock(self);
+    result = sqlite_add_turn_record(base, session_key, login, message_id,
+                                    cli_session_id, recorded_at, keep,
+                                    error);
+    sqlite_unlock(self);
+    return result;
+}
+
+static gboolean
+sqlite_get_turn_record_locked(
+    LcDatabase  *base,
+    const gchar *session_key,
+    const gchar *message_id,
+    gboolean    *found,
+    gchar      **login,
+    gchar      **cli_session_id,
+    gint64      *recorded_at,
+    GError     **error
+){
+    LcSqliteDatabase *self = LC_SQLITE_DATABASE(base);
+    gboolean result;
+
+    sqlite_lock(self);
+    result = sqlite_get_turn_record(base, session_key, message_id, found,
+                                    login, cli_session_id, recorded_at,
+                                    error);
+    sqlite_unlock(self);
+    return result;
+}
+
 static void
 lc_sqlite_database_iface_init(LcDatabaseInterface *iface)
 {
@@ -2927,6 +3133,8 @@ lc_sqlite_database_iface_init(LcDatabaseInterface *iface)
         sqlite_replace_archived_generation_locked;
     iface->drop_session_generation =
         sqlite_drop_session_generation_locked;
+    iface->add_turn_record = sqlite_add_turn_record_locked;
+    iface->get_turn_record = sqlite_get_turn_record_locked;
 
     iface->save_archived_session    = sqlite_save_archived_session_locked;
     iface->load_archived_sessions   = sqlite_load_archived_sessions_locked;

@@ -55,6 +55,11 @@ struct _LcClawtillaChannel {
     LcClawtillaSessionDropFunc session_drop_func;
     gpointer                   session_drop_data;
     GDestroyNotify             session_drop_notify;
+
+    /* What answers chat.session_fork (Since 0.31.0) */
+    LcClawtillaSessionForkFunc session_fork_func;
+    gpointer                   session_fork_data;
+    GDestroyNotify             session_fork_notify;
 };
 
 static void lc_clawtilla_channel_iface_init(LcChannelInterface *iface);
@@ -159,6 +164,13 @@ send_hello(LcClawtillaChannel *self, GError **error)
          */
         json_array_add_string_element(features, "session_key");
         json_array_add_string_element(features, "session_drop");
+
+        /*
+         * "session_fork": it answers chat.session_fork with
+         * chat.session_forked (Since 0.31.0).  Without it a daemon has
+         * only transcript replay to start a conversation from another.
+         */
+        json_array_add_string_element(features, "session_fork");
         json_object_set_array_member(payload, "features", features);
     }
 
@@ -394,6 +406,116 @@ handle_session_drop(LcClawtillaChannel  *self,
                   send_error->message);
 }
 
+/*
+ * A usable session key of this channel's: `clawtilla:` and something,
+ * valid UTF-8, within the length a key may have.  The same rule
+ * chat.session_drop applies.
+ */
+static gboolean
+session_key_usable(const gchar *key)
+{
+    return key != NULL &&
+           g_str_has_prefix(key, "clawtilla:") &&
+           key[strlen("clawtilla:")] != '\0' &&
+           strlen(key) <= LC_SESSION_KEY_MAX_LENGTH &&
+           g_utf8_validate(key, -1, NULL);
+}
+
+/* A string member of @payload, or NULL for anything else. */
+static const gchar *
+payload_string(JsonObject *payload, const gchar *name)
+{
+    JsonNode *node;
+
+    if (payload == NULL || !json_object_has_member(payload, name))
+        return NULL;
+
+    node = json_object_get_member(payload, name);
+    if (node == NULL || !JSON_NODE_HOLDS_VALUE(node) ||
+        json_node_get_value_type(node) != G_TYPE_STRING)
+        return NULL;
+
+    return json_node_get_string(node);
+}
+
+/*
+ * Answers one chat.session_fork with one chat.session_forked (Since
+ * 0.31.0), echoing the request's envelope id -- always exactly one
+ * answer, as chat.session_drop does, for the same reason.
+ *
+ * The keys must both be this channel's own sessions, and at_message a
+ * non-empty string.  Anything else is "invalid" with an `error` saying
+ * which, and the fork function is not called.
+ */
+static void
+handle_session_fork(LcClawtillaChannel  *self,
+                    const LcBridgeFrame *frame)
+{
+    g_autoptr(JsonObject) answer = json_object_new();
+    g_autoptr(GError) error = NULL;
+    g_autoptr(GError) send_error = NULL;
+    g_autofree gchar *invalid = NULL;
+    const gchar *from_key;
+    const gchar *at_message;
+    const gchar *new_key;
+    const gchar *reason = NULL;
+    gboolean     forked = FALSE;
+
+    from_key   = payload_string(frame->payload, "from_key");
+    at_message = payload_string(frame->payload, "at_message");
+    new_key    = payload_string(frame->payload, "new_key");
+
+    /* ---- The request: two keys of this channel's and a message id ---- */
+    if (!session_key_usable(from_key))
+        invalid = g_strdup_printf("from_key '%s' is not a session key of "
+                                  "this channel",
+                                  from_key != NULL ? from_key : "(none)");
+    else if (!session_key_usable(new_key))
+        invalid = g_strdup_printf("new_key '%s' is not a session key of "
+                                  "this channel",
+                                  new_key != NULL ? new_key : "(none)");
+    else if (at_message == NULL || at_message[0] == '\0' ||
+             !g_utf8_validate(at_message, -1, NULL))
+        invalid = g_strdup("at_message is missing or not a message id");
+
+    if (invalid != NULL) {
+        g_warning("clawtilla: chat.session_fork refused: %s", invalid);
+        reason = LC_SESSION_FORK_INVALID;
+    } else if (self->session_fork_func == NULL) {
+        reason = "unsupported";
+    } else {
+        forked = self->session_fork_func(self, from_key, at_message,
+                                         new_key, &reason, &error,
+                                         self->session_fork_data);
+        if (!forked && reason == NULL)
+            reason = (error != NULL) ? LC_SESSION_FORK_FAILED
+                                     : LC_SESSION_FORK_NO_RECORD;
+    }
+
+    /* ---- The answer ---- */
+    if (from_key != NULL)
+        json_object_set_string_member(answer, "from_key", from_key);
+    if (at_message != NULL)
+        json_object_set_string_member(answer, "at_message", at_message);
+    if (new_key != NULL)
+        json_object_set_string_member(answer, "new_key", new_key);
+    json_object_set_string_member(answer, "mode",
+                                  forked ? "native" : "unavailable");
+    if (!forked) {
+        json_object_set_string_member(answer, "reason", reason);
+        if (invalid != NULL)
+            json_object_set_string_member(answer, "error", invalid);
+        else if (error != NULL)
+            json_object_set_string_member(answer, "error", error->message);
+    }
+
+    if (!send_frame(self, LC_BRIDGE_FRAME_CHAT_SESSION_FORKED, frame->id,
+                    answer, &send_error))
+        g_warning("clawtilla: chat.session_forked for %s not sent: %s",
+                  new_key != NULL ? new_key : "(none)",
+                  send_error->message);
+}
+
 static void
 handle_frame(LcClawtillaChannel *self, const LcBridgeFrame *frame)
 {
@@ -419,6 +541,10 @@ handle_frame(LcClawtillaChannel *self, const LcBridgeFrame *frame)
 
     case LC_BRIDGE_FRAME_CHAT_SESSION_DROP:
         handle_session_drop(self, frame);
+        break;
+
+    case LC_BRIDGE_FRAME_CHAT_SESSION_FORK:
+        handle_session_fork(self, frame);
         break;
 
     case LC_BRIDGE_FRAME_CONTROL_ERROR: {
@@ -1009,6 +1135,12 @@ lc_clawtilla_channel_finalize(GObject *object)
     self->session_drop_data = NULL;
     self->session_drop_notify = NULL;
 
+    if (self->session_fork_notify != NULL)
+        self->session_fork_notify(self->session_fork_data);
+    self->session_fork_func = NULL;
+    self->session_fork_data = NULL;
+    self->session_fork_notify = NULL;
+
     /*
      * The token is a shared secret, so it is wiped rather than merely
      * freed: a core dump taken after shutdown should not still hold it.
@@ -1149,6 +1281,29 @@ lc_clawtilla_channel_set_session_drop_func(LcClawtillaChannel         *self,
     self->session_drop_func   = func;
     self->session_drop_data   = user_data;
     self->session_drop_notify = notify;
+
+    if (old_notify != NULL)
+        old_notify(old_data);
+}
+
+void
+lc_clawtilla_channel_set_session_fork_func(LcClawtillaChannel         *self,
+                                           LcClawtillaSessionForkFunc  func,
+                                           gpointer                    user_data,
+                                           GDestroyNotify              notify)
+{
+    GDestroyNotify old_notify;
+    gpointer       old_data;
+
+    g_return_if_fail(LC_IS_CLAWTILLA_CHANNEL(self));
+
+    /* Swap first, free after: the notify may not see a half-set channel */
+    old_notify = self->session_fork_notify;
+    old_data   = self->session_fork_data;
+
+    self->session_fork_func   = func;
+    self->session_fork_data   = user_data;
+    self->session_fork_notify = notify;
 
     if (old_notify != NULL)
         old_notify(old_data);

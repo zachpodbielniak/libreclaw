@@ -35,7 +35,9 @@ static const gchar * const KIND_STRINGS[] = {
     "agent.failover",
     "chat.steered",
     "chat.session_drop",
-    "chat.session_dropped"
+    "chat.session_dropped",
+    "chat.session_fork",
+    "chat.session_forked"
 };
 
 #define KIND_COUNT G_N_ELEMENTS (KIND_STRINGS)

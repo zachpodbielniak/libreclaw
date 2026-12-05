@@ -149,7 +149,51 @@ struct _LcSessionManager
     gboolean        persist_generation_loaded;
     gboolean        persist_generation_warned;
     LcFileGate      file_gate;
+
+    /*
+     * Native forks (Since 0.31.0).  fork_history bounds the per-turn
+     * records each session keeps in the database (session.fork_history).
+     * pending_forks holds a fork seed for a key whose session is not in
+     * memory -- forked while every slot was in use, or parked before
+     * its first turn made the copy -- and session_create() hands it to
+     * the session when the key comes back.  Memory only.
+     */
+    guint           fork_history;
+    GHashTable     *pending_forks;    /* gchar* -> LcForkSeed* (owned) */
 };
+
+/*
+ * LcForkSeed:
+ *
+ * A fork not yet made: the CLI session to copy and the login it
+ * belongs to.
+ */
+typedef struct {
+    gchar *login;
+    gchar *cli_session_id;
+} LcForkSeed;
+
+static LcForkSeed *
+lc_fork_seed_new(gchar *login, gchar *cli_session_id)
+{
+    LcForkSeed *seed = g_new0(LcForkSeed, 1);
+
+    seed->login = login;                      /* takes ownership */
+    seed->cli_session_id = cli_session_id;    /* takes ownership */
+    return seed;
+}
+
+static void
+lc_fork_seed_free(gpointer data)
+{
+    LcForkSeed *seed = (LcForkSeed *)data;
+
+    if (seed == NULL)
+        return;
+    g_free(seed->login);
+    g_free(seed->cli_session_id);
+    g_free(seed);
+}
 
 /*
  * LcParked:
@@ -322,6 +366,7 @@ lc_session_manager_finalize(GObject *object)
     g_strfreev(self->model_chain);
     g_clear_object(&self->failover);
     g_free(self->held_message);
+    g_clear_pointer(&self->pending_forks, g_hash_table_unref);
 
     G_OBJECT_CLASS(lc_session_manager_parent_class)->finalize(object);
 }
@@ -403,6 +448,11 @@ lc_session_manager_init(LcSessionManager *self)
     self->max_queue_wait_seconds = 300;
     self->max_parked             = 0;
     g_mutex_init(&self->file_gate.mu);
+
+    /* session.fork_history's default; lc-app sets the configured one */
+    self->fork_history  = LC_SESSION_FORK_HISTORY_DEFAULT;
+    self->pending_forks = g_hash_table_new_full(g_str_hash, g_str_equal,
+                                                g_free, lc_fork_seed_free);
 }
 
 /* ========================================================================= */
@@ -588,6 +638,19 @@ session_park(
     LcSession        *session
 ){
     const gchar *sid;
+    gchar       *fork_login = NULL;
+    gchar       *fork_sid = NULL;
+
+    /*
+     * A fork not yet made goes with the key, not the session object: the
+     * key's next incarnation makes it (Since 0.31.0).  It has no id of
+     * its own to park yet, so nothing else is.
+     */
+    if (lc_session_take_fork_seed(session, &fork_login, &fork_sid)) {
+        g_hash_table_replace(self->pending_forks, g_strdup(session_key),
+                             lc_fork_seed_new(fork_login, fork_sid));
+        return;
+    }
 
     sid = lc_session_get_persistent_session_id(session);
     if (sid == NULL || sid[0] == '\0')
@@ -742,6 +805,39 @@ session_update_hold(LcSessionManager *self, LcSession *session)
     g_signal_emit(self, sm_signals[SIGNAL_HOLD_CHANGED], 0);
 }
 
+/*
+ * One answered turn, recorded (Since 0.31.0): the CLI session id it left,
+ * under the message it answered and the login that ran it, so a later
+ * chat.session_fork can resume the conversation as it stood then.  Only
+ * with a database: sessions.yaml keeps no history.  A failure is a
+ * warning -- the turn itself was answered, and a missing record costs a
+ * native fork at that message, nothing more.
+ */
+static void
+on_session_turn_answered(LcSession        *session,
+                         LcInboundMessage *message,
+                         const gchar      *login,
+                         const gchar      *cli_session_id,
+                         gpointer          user_data)
+{
+    LcSessionManager *self = LC_SESSION_MANAGER(user_data);
+    g_autoptr(GError) error = NULL;
+    const gchar *key = lc_session_get_session_key(session);
+    const gchar *message_id = lc_inbound_message_get_message_id(message);
+
+    if (self->database == NULL || !lc_database_is_open(self->database) ||
+        self->fork_history == 0 || message_id == NULL)
+        return;
+
+    if (!lc_database_add_turn_record(self->database, key, login, message_id,
+                                     cli_session_id,
+                                     g_get_real_time() / G_USEC_PER_SEC,
+                                     self->fork_history, &error))
+        g_warning("Session '%s': the turn answering '%s' was not recorded "
+                  "(a fork at that message will not be native): %s",
+                  key, message_id, error->message);
+}
+
 static void
 on_session_turn_finished(LcSession *session, gpointer user_data)
 {
@@ -797,8 +893,24 @@ session_create(LcSessionManager *self, const gchar *session_key)
         g_hash_table_remove(self->parked, session_key);
     }
 
+    /* A fork made for this key while it was not in memory (0.31.0) */
+    {
+        LcForkSeed *seed = g_hash_table_lookup(self->pending_forks,
+                                               session_key);
+
+        if (seed != NULL) {
+            lc_session_set_fork_seed(session, seed->login,
+                                     seed->cli_session_id);
+            g_info("Session '%s': a fork of CLI session '%s', made on its "
+                   "first turn", session_key, seed->cli_session_id);
+            g_hash_table_remove(self->pending_forks, session_key);
+        }
+    }
+
     g_signal_connect_object(session, "turn-finished",
                             G_CALLBACK(on_session_turn_finished), self, 0);
+    g_signal_connect_object(session, "turn-answered",
+                            G_CALLBACK(on_session_turn_answered), self, 0);
 
     g_hash_table_insert(self->sessions,
                         g_strdup(session_key),
@@ -1339,6 +1451,8 @@ lc_session_manager_drop(
     }
     if (g_hash_table_remove(self->parked, session_key))
         found = TRUE;
+    if (g_hash_table_remove(self->pending_forks, session_key))
+        found = TRUE;
     g_hash_table_remove(self->used, session_key);
 
     archived = session_archive_drop_key(self, session_key);
@@ -1379,6 +1493,137 @@ lc_session_manager_drop(
     }
 
     return TRUE;
+}
+
+/* Is @key a session of any kind: live, parked, archived or a fork? */
+static gboolean
+session_key_exists(LcSessionManager *self, const gchar *key)
+{
+    guint i;
+
+    if (g_hash_table_contains(self->sessions, key) ||
+        g_hash_table_contains(self->parked, key) ||
+        g_hash_table_contains(self->pending_forks, key))
+        return TRUE;
+
+    for (i = 0; i < self->session_archive->len; i++) {
+        LcArchivedSession *a = g_ptr_array_index(self->session_archive, i);
+
+        if (g_strcmp0(a->key, key) == 0)
+            return TRUE;
+    }
+
+    return FALSE;
+}
+
+gboolean
+lc_session_manager_fork(
+    LcSessionManager       *self,
+    const gchar            *from_key,
+    const gchar            *at_message,
+    const gchar            *new_key,
+    LcSessionForkLoginFunc  login_func,
+    gpointer                user_data,
+    const gchar           **reason,
+    GError                **error
+){
+    g_autofree gchar *login = NULL;
+    g_autofree gchar *cli_session_id = NULL;
+    LcSession        *source;
+    gboolean          found = FALSE;
+    GError           *local = NULL;
+
+    if (reason != NULL)
+        *reason = NULL;
+
+    g_return_val_if_fail(LC_IS_SESSION_MANAGER(self), FALSE);
+    g_return_val_if_fail(from_key != NULL, FALSE);
+    g_return_val_if_fail(at_message != NULL, FALSE);
+    g_return_val_if_fail(new_key != NULL, FALSE);
+
+    /* ---- The new key must be free: a fork never lands on a session ---- */
+    if (g_strcmp0(from_key, new_key) == 0 ||
+        session_key_exists(self, new_key))
+    {
+        g_set_error(error, LC_ERROR, LC_ERROR_CONFIG_INVALID,
+                    "session '%s' already exists", new_key);
+        if (reason != NULL)
+            *reason = LC_SESSION_FORK_INVALID;
+        return FALSE;
+    }
+
+    /* ---- The source mid-turn: its newest record may be about to change */
+    source = lc_session_manager_get(self, from_key);
+    if (source != NULL && !session_is_evictable(source)) {
+        if (reason != NULL)
+            *reason = LC_SESSION_FORK_BUSY;
+        return FALSE;
+    }
+
+    /* ---- The record of the turn that answered @at_message ---- */
+    if (self->database == NULL || !lc_database_is_open(self->database)) {
+        if (reason != NULL)
+            *reason = LC_SESSION_FORK_NO_RECORD;
+        return FALSE;
+    }
+
+    if (!lc_database_get_turn_record(self->database, from_key, at_message,
+                                     &found, &login, &cli_session_id, NULL,
+                                     &local))
+    {
+        g_propagate_error(error, local);
+        if (reason != NULL)
+            *reason = LC_SESSION_FORK_FAILED;
+        return FALSE;
+    }
+
+    if (!found || cli_session_id == NULL || cli_session_id[0] == '\0') {
+        if (reason != NULL)
+            *reason = LC_SESSION_FORK_NO_RECORD;
+        return FALSE;
+    }
+
+    /* ---- The login that ran it: still this agent's, and able to fork ---- */
+    if (login_func != NULL) {
+        const gchar *why = login_func(self, login, user_data);
+
+        if (why != NULL) {
+            if (reason != NULL)
+                *reason = why;
+            return FALSE;
+        }
+    }
+
+    /*
+     * ---- The fork: a seed under the new key, made on its first turn ----
+     * The session is created now when a slot is free, and the seed waits
+     * in pending_forks otherwise -- session_create() hands it over either
+     * way, so both paths are one.
+     */
+    g_hash_table_replace(self->pending_forks, g_strdup(new_key),
+                         lc_fork_seed_new(g_steal_pointer(&login),
+                                          g_steal_pointer(&cli_session_id)));
+    (void)lc_session_manager_get_or_create(self, new_key);
+
+    g_info("Session '%s': forked from '%s' at message '%s'",
+           new_key, from_key, at_message);
+    return TRUE;
+}
+
+void
+lc_session_manager_set_fork_history(LcSessionManager *self, guint keep)
+{
+    g_return_if_fail(LC_IS_SESSION_MANAGER(self));
+
+    self->fork_history = keep;
+}
+
+guint
+lc_session_manager_get_fork_history(LcSessionManager *self)
+{
+    g_return_val_if_fail(LC_IS_SESSION_MANAGER(self), 0);
+
+    return self->fork_history;
 }
 
 /*

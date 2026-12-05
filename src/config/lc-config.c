@@ -5488,6 +5488,20 @@ lc_config_get_session_max_parked(LcConfig *self)
     return (guint)val;
 }
 
+guint
+lc_config_get_session_fork_history(LcConfig *self)
+{
+    gint val;
+
+    g_return_val_if_fail(LC_IS_CONFIG(self), LC_SESSION_FORK_HISTORY_DEFAULT);
+
+    val = read_session_nonneg(self, "fork_history");
+    if (val < 0)
+        return LC_SESSION_FORK_HISTORY_DEFAULT;
+
+    return (guint)val;
+}
+
 /* ---- Loop detection ---- */
 
 guint

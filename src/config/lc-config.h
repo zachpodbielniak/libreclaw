@@ -1666,6 +1666,22 @@ guint lc_config_get_session_max_queue_wait_seconds(LcConfig *self);
  */
 guint lc_config_get_session_max_parked(LcConfig *self);
 
+/**
+ * lc_config_get_session_fork_history:
+ * @self: an #LcConfig
+ *
+ * How many per-turn records each session keeps for native forks.  Read
+ * from "session.fork_history".  Defaults to 200
+ * (%LC_SESSION_FORK_HISTORY_DEFAULT).  0 records nothing, so every fork
+ * is answered "no_record".  A negative or unparseable value is rejected
+ * and the default is used.
+ *
+ * Returns: the per-session record bound
+ *
+ * Since: 0.31.0
+ */
+guint lc_config_get_session_fork_history(LcConfig *self);
+
 /* ---- Loop detection ---- */
 
 /**

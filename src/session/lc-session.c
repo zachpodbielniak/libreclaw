@@ -286,6 +286,21 @@ struct _LcSession
     gchar               *pending_session_id;
     gchar               *session_id_snapshot; /* the client's, at turn start */
     LcConfig            *client_config;    /* lc_client_factory_apply_config() */
+
+    /*
+     * A native fork (Since 0.31.0).  fork_login/fork_session_id are the
+     * seed lc_session_set_fork_seed() was given: the CLI session to copy
+     * and the login whose id it is.  Applied at the start of the first
+     * turn that runs on that login -- the client is set to the id with
+     * #AiCliClient:fork-session on -- and then cleared.  From there
+     * fork_in_flight says the copy has not been made yet: ai-glib keeps
+     * fork-session on until a turn succeeds, and until then the client's
+     * id is the *source's*, which this session must never save or
+     * resume as its own.  Main thread only.
+     */
+    gchar               *fork_login;
+    gchar               *fork_session_id;
+    gboolean             fork_in_flight;
 };
 
 /* Property identifiers */
@@ -303,6 +318,7 @@ enum {
     SIGNAL_TURN_STEP,
     SIGNAL_MESSAGE_STEERED,
     SIGNAL_TURN_FINISHED,
+    SIGNAL_TURN_ANSWERED,
     N_SIGNALS
 };
 
@@ -977,6 +993,8 @@ lc_session_finalize(GObject *object)
     g_free(self->pending_session_id);
     g_free(self->session_id_snapshot);
     g_clear_object(&self->client_config);
+    g_free(self->fork_login);
+    g_free(self->fork_session_id);
 
     if (self->watchdog_source != NULL) {
         g_source_destroy(self->watchdog_source);
@@ -1150,6 +1168,40 @@ lc_session_class_init(LcSessionClass *klass)
         0, NULL, NULL, NULL,
         G_TYPE_NONE,
         0);
+
+    /**
+     * LcSession::turn-answered:
+     * @self: the session
+     * @message: (type LcInboundMessage): the message the turn answered
+     * @login: the login that ran the turn -- see lc_session_login_key()
+     * @cli_session_id: the CLI session id the turn left the client on
+     *
+     * Emitted once for every turn that was answered -- no error, and no
+     * response the CLI marked as one -- whose message carries an id
+     * (lc_inbound_message_get_message_id()) and whose client reports a
+     * session id.  A failed turn, and a turn a failover sent back to the
+     * queue, emit nothing.  #LcSessionManager records it, so a later
+     * chat.session_fork can resume the conversation as this turn left
+     * it.
+     *
+     * @login is the login that actually ran the turn: a turn a fallback
+     * answered is the fallback's.  Emitted before the caller is
+     * answered and before #LcSession::turn-finished.
+     *
+     * The message is valid only for the duration of the emission.
+     *
+     * Since: 0.31.0
+     */
+    signals[SIGNAL_TURN_ANSWERED] = g_signal_new(
+        "turn-answered",
+        G_TYPE_FROM_CLASS(klass),
+        G_SIGNAL_RUN_LAST,
+        0, NULL, NULL, NULL,
+        G_TYPE_NONE,
+        3,
+        LC_TYPE_INBOUND_MESSAGE | G_SIGNAL_TYPE_STATIC_SCOPE,
+        G_TYPE_STRING,
+        G_TYPE_STRING);
 }
 
 static void
@@ -3595,9 +3647,27 @@ on_internal_process_finish(
 ){
     LcSession     *self = LC_SESSION(source);
     QueuedMessage *qm   = (QueuedMessage *)user_data;
+    g_autofree gchar *ran_login = NULL;
+    g_autofree gchar *ran_session_id = NULL;
 
     /* The worker is done with the client: it is the session's again. */
     self->turn_running = FALSE;
+
+    /*
+     * Which login ran the turn, and the CLI session it left -- read
+     * before anything deferred is applied, because a swap asked for
+     * mid-turn replaces the client and moves the id it held.  A fork in
+     * flight is made once fork-session has been cleared, which ai-glib
+     * does only on a turn that succeeded.
+     */
+    if (self->ai_client != NULL) {
+        ran_login = g_strdup(self->client_login);
+        ran_session_id = g_strdup(
+            ai_cli_client_get_session_id(self->ai_client));
+        if (self->fork_in_flight &&
+            !ai_cli_client_get_fork_session(self->ai_client))
+            self->fork_in_flight = FALSE;
+    }
 
     /* The turn is over — disarm its watchdog before anything else */
     clear_turn_watchdog(self);
@@ -3622,6 +3692,22 @@ on_internal_process_finish(
     }
 
     session_note_refusal(self, result, FALSE);
+
+    /*
+     * The per-turn record (Since 0.31.0): an answered turn, for a
+     * message with an id, on a client with a session to resume.  The
+     * fork guard covers a turn that "succeeded" without consuming
+     * fork-session (a class that ignores it): the id is still the
+     * source's then, and recording it would let a fork of this session
+     * write into the source.
+     */
+    if (self->last_turn_answered && !self->fork_in_flight && qm != NULL &&
+        qm->msg != NULL && ran_login != NULL &&
+        ran_session_id != NULL && ran_session_id[0] != '\0' &&
+        lc_inbound_message_get_message_id(qm->msg) != NULL &&
+        lc_inbound_message_get_message_id(qm->msg)[0] != '\0')
+        g_signal_emit(self, signals[SIGNAL_TURN_ANSWERED], 0, qm->msg,
+                      ran_login, ran_session_id);
 
     /* Invoke the original caller's callback */
     if (qm != NULL && qm->cb != NULL)
@@ -3682,6 +3768,41 @@ session_flush_deferred(LcSession *self)
                                          self->pending_session_id);
         g_clear_pointer(&self->pending_session_id, g_free);
     }
+}
+
+/*
+ * session_apply_fork:
+ *
+ * A fork seed meets the turn that starts it (Since 0.31.0).  Only on
+ * the seed's own login: a CLI session id means something only to the
+ * CLI and login that issued it, so a turn on any other login runs as it
+ * would have (a fresh conversation there) and the seed waits for the
+ * first turn on its login.  A client that cannot fork drops the seed
+ * rather than resume the source without forking, which would write the
+ * new conversation into the old one.  Main thread, between turns.
+ */
+static void
+session_apply_fork(LcSession *self)
+{
+    if (self->fork_login == NULL || self->ai_client == NULL ||
+        g_strcmp0(self->fork_login, self->client_login) != 0)
+        return;
+
+    if (!ai_cli_client_supports_fork(self->ai_client)) {
+        g_warning("Session '%s': the client for this login cannot fork a "
+                  "session; the fork of '%s' is dropped and the "
+                  "conversation starts fresh", self->session_key,
+                  self->fork_session_id);
+    } else {
+        ai_cli_client_set_session_id(self->ai_client, self->fork_session_id);
+        ai_cli_client_set_fork_session(self->ai_client, TRUE);
+        self->fork_in_flight = TRUE;
+        g_info("Session '%s': this turn forks CLI session '%s'",
+               self->session_key, self->fork_session_id);
+    }
+
+    g_clear_pointer(&self->fork_login, g_free);
+    g_clear_pointer(&self->fork_session_id, g_free);
 }
 
 /**
@@ -3845,6 +3966,7 @@ drain_next_message(LcSession *self)
      * until on_internal_process_finish().
      */
     session_flush_deferred(self);
+    session_apply_fork(self);
     g_free(self->session_id_snapshot);
     self->session_id_snapshot = (self->ai_client != NULL)
         ? g_strdup(ai_cli_client_get_session_id(self->ai_client)) : NULL;
@@ -4382,6 +4504,14 @@ lc_session_get_ai_session_id(LcSession *self)
         return NULL;
 
     /*
+     * A fork not yet made (Since 0.31.0): the client holds the source
+     * session's id, which is not this session's to save, archive or
+     * resume without the fork.  It has no id of its own yet.
+     */
+    if (self->fork_in_flight)
+        return NULL;
+
+    /*
      * Mid-turn the worker may replace the client's session id, freeing
      * the string a reader here would be holding: such a reader gets the
      * id the turn started from.  It is the one a resume needs anyway --
@@ -4794,4 +4924,85 @@ lc_session_get_last_turn_answered(LcSession *self)
     g_return_val_if_fail(LC_IS_SESSION(self), FALSE);
 
     return self->last_turn_answered;
+}
+
+/* ========================================================================= */
+/* Logins and native forks (Since 0.31.0)                                    */
+/* ========================================================================= */
+
+gchar *
+lc_session_login_key(const gchar *cli_type, const gchar *config_dir)
+{
+    return session_login_key(cli_type,
+                             (config_dir != NULL && *config_dir != '\0')
+                                 ? config_dir : NULL);
+}
+
+const gchar *
+lc_session_get_login(LcSession *self)
+{
+    g_return_val_if_fail(LC_IS_SESSION(self), NULL);
+
+    return self->client_login;
+}
+
+void
+lc_session_set_fork_seed(LcSession   *self,
+                         const gchar *login,
+                         const gchar *cli_session_id)
+{
+    g_return_if_fail(LC_IS_SESSION(self));
+    g_return_if_fail(login != NULL);
+    g_return_if_fail(cli_session_id != NULL && *cli_session_id != '\0');
+
+    g_free(self->fork_login);
+    self->fork_login = g_strdup(login);
+    g_free(self->fork_session_id);
+    self->fork_session_id = g_strdup(cli_session_id);
+}
+
+gboolean
+lc_session_take_fork_seed(LcSession  *self,
+                          gchar     **login,
+                          gchar     **cli_session_id)
+{
+    g_return_val_if_fail(LC_IS_SESSION(self), FALSE);
+    g_return_val_if_fail(login != NULL, FALSE);
+    g_return_val_if_fail(cli_session_id != NULL, FALSE);
+
+    *login = NULL;
+    *cli_session_id = NULL;
+
+    /* Not applied yet: the seed as it was given */
+    if (self->fork_login != NULL) {
+        *login = g_steal_pointer(&self->fork_login);
+        *cli_session_id = g_steal_pointer(&self->fork_session_id);
+        return TRUE;
+    }
+
+    /*
+     * Applied, and no turn has made the copy yet: the client holds the
+     * source's id with fork-session still on, which is the same seed.
+     * Only between turns -- mid-turn the client is the worker's.
+     */
+    if (self->fork_in_flight && !self->turn_running &&
+        self->ai_client != NULL &&
+        ai_cli_client_get_session_id(self->ai_client) != NULL)
+    {
+        *login = g_strdup(self->client_login);
+        *cli_session_id = g_strdup(
+            ai_cli_client_get_session_id(self->ai_client));
+        self->fork_in_flight = FALSE;
+        return TRUE;
+    }
+
+    return FALSE;
+}
+
+gboolean
+lc_session_has_fork_seed(LcSession *self)
+{
+    g_return_val_if_fail(LC_IS_SESSION(self), FALSE);
+
+    return self->fork_login != NULL || self->fork_in_flight;
 }

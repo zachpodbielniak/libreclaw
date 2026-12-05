@@ -192,4 +192,57 @@ lc_clawtilla_channel_set_session_drop_func(LcClawtillaChannel         *self,
                                            gpointer                    user_data,
                                            GDestroyNotify              notify);
 
+/**
+ * LcClawtillaSessionForkFunc:
+ * @channel: the channel the request arrived on
+ * @from_key: the session to fork
+ * @at_message: the message whose turn to fork at
+ * @new_key: the new session's key
+ * @reason: (out) (transfer none): when nothing was forked, why -- one of
+ *   the LC_SESSION_FORK_* reasons
+ * @error: (nullable): return location for a #GError, set with reasons
+ *   %LC_SESSION_FORK_INVALID and %LC_SESSION_FORK_FAILED
+ * @user_data: (closure): the data given with the function
+ *
+ * Forks one session for a `chat.session_fork` request.  The app
+ * installs one that calls lc_session_manager_fork().
+ *
+ * Returns: %TRUE if the fork was set up (answered `mode: "native"`)
+ *
+ * Since: 0.31.0
+ */
+typedef gboolean (*LcClawtillaSessionForkFunc)(LcClawtillaChannel  *channel,
+                                               const gchar         *from_key,
+                                               const gchar         *at_message,
+                                               const gchar         *new_key,
+                                               const gchar        **reason,
+                                               GError             **error,
+                                               gpointer             user_data);
+
+/**
+ * lc_clawtilla_channel_set_session_fork_func:
+ * @self: an #LcClawtillaChannel
+ * @func: (nullable) (scope notified) (closure user_data) (destroy notify):
+ *   what answers a `chat.session_fork`, or %NULL for none
+ * @user_data: data for @func
+ * @notify: (nullable): frees @user_data when @func is replaced or the
+ *   channel is finalized
+ *
+ * Every `chat.session_fork {from_key, at_message, new_key}` the daemon
+ * sends is answered with one `chat.session_forked` echoing its envelope
+ * id: `{from_key, at_message, new_key, mode, reason?, error?}`, `mode`
+ * being "native" or "unavailable".  A request whose keys are not both
+ * this channel's own sessions (`clawtilla:...`), or without an
+ * `at_message`, is answered `reason: "invalid"` with an `error` and
+ * @func is not called.  Without a function the answer is
+ * `reason: "unsupported"`.
+ *
+ * Since: 0.31.0
+ */
+void
+lc_clawtilla_channel_set_session_fork_func(LcClawtillaChannel         *self,
+                                           LcClawtillaSessionForkFunc  func,
+                                           gpointer                    user_data,
+                                           GDestroyNotify              notify);
+
 G_END_DECLS
