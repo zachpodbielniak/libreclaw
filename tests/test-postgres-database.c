@@ -376,6 +376,129 @@ test_pg_remove_session(void)
     g_object_unref(db);
 }
 
+/*
+ * lc_database_drop_session_generation() (VENTURE #153): the row and the
+ * key's archived conversations go, other rows and other keys' archive
+ * stay, @existed says whether there was an active row, and a save that
+ * was snapshotted before the drop -- an older generation -- does not put
+ * the conversation back.  A newer one reuses the key normally.
+ */
+static void
+check_drop_session_generation(LcDatabase *db)
+{
+    g_autoptr(GPtrArray) rows = NULL;
+    g_autoptr(GPtrArray) archived = NULL;
+    GError  *error = NULL;
+    gboolean existed = FALSE;
+    gboolean saw_b = FALSE;
+    guint    i;
+
+    g_assert_true(lc_database_save_session_generation(db, "key-a", "uuid-a",
+        "op", "clawtilla", "session:chief:01a", "a", 1000, 2000, 10, &error));
+    g_assert_true(lc_database_save_session_generation(db, "key-b", "uuid-b",
+        "op", "clawtilla", "session:chief:01b", "b", 1000, 2000, 10, &error));
+    g_assert_no_error(error);
+    archived = g_ptr_array_new_with_free_func(
+        (GDestroyNotify)lc_db_archived_session_free);
+    g_ptr_array_add(archived,
+        lc_db_archived_session_new("key-a", "uuid-a-old", "a", 900, 950));
+    g_ptr_array_add(archived,
+        lc_db_archived_session_new("key-b", "uuid-b-old", "b", 900, 950));
+    g_assert_true(lc_database_replace_archived_generation(db, archived, 10,
+                                                          &error));
+    g_assert_no_error(error);
+    g_clear_pointer(&archived, g_ptr_array_unref);
+
+    /* Drop A at generation 20 */
+    g_assert_true(lc_database_drop_session_generation(db, "key-a", 20,
+                                                      &existed, &error));
+    g_assert_no_error(error);
+    g_assert_true(existed);
+
+    rows = lc_database_load_sessions(db, &error);
+    g_assert_no_error(error);
+    for (i = 0; i < rows->len; i++) {
+        LcDbSession *row = g_ptr_array_index(rows, i);
+
+        g_assert_cmpstr(row->session_key, !=, "key-a");
+        if (g_strcmp0(row->session_key, "key-b") == 0)
+            saw_b = TRUE;
+    }
+    g_assert_true(saw_b);
+    g_clear_pointer(&rows, g_ptr_array_unref);
+
+    archived = lc_database_load_archived_sessions(db, &error);
+    g_assert_no_error(error);
+    g_assert_cmpuint(archived->len, ==, 1);
+    g_assert_cmpstr(((LcDbArchivedSession *)
+                     g_ptr_array_index(archived, 0))->key, ==, "key-b");
+    g_clear_pointer(&archived, g_ptr_array_unref);
+
+    /* A snapshot from before the drop loses, for the row and the archive */
+    g_assert_true(lc_database_save_session_generation(db, "key-a", "uuid-a",
+        "op", "clawtilla", "session:chief:01a", "a", 1000, 2000, 15, &error));
+    g_assert_no_error(error);
+    archived = g_ptr_array_new_with_free_func(
+        (GDestroyNotify)lc_db_archived_session_free);
+    g_ptr_array_add(archived,
+        lc_db_archived_session_new("key-a", "uuid-a-old", "a", 900, 950));
+    g_assert_true(lc_database_replace_archived_generation(db, archived, 15,
+                                                          &error));
+    g_assert_no_error(error);
+    g_clear_pointer(&archived, g_ptr_array_unref);
+
+    rows = lc_database_load_sessions(db, &error);
+    for (i = 0; i < rows->len; i++)
+        g_assert_cmpstr(((LcDbSession *)g_ptr_array_index(rows, i))
+                            ->session_key, !=, "key-a");
+    g_clear_pointer(&rows, g_ptr_array_unref);
+    archived = lc_database_load_archived_sessions(db, &error);
+    for (i = 0; i < archived->len; i++)
+        g_assert_cmpstr(((LcDbArchivedSession *)
+                         g_ptr_array_index(archived, i))->key, !=, "key-a");
+    g_clear_pointer(&archived, g_ptr_array_unref);
+
+    /* Dropping again: nothing active was there */
+    g_assert_true(lc_database_drop_session_generation(db, "key-a", 30,
+                                                      &existed, &error));
+    g_assert_no_error(error);
+    g_assert_false(existed);
+
+    /* A never-seen key: no row, nothing existed, and no error */
+    g_assert_true(lc_database_drop_session_generation(db, "key-z", 31,
+                                                      &existed, &error));
+    g_assert_no_error(error);
+    g_assert_false(existed);
+
+    /* A later conversation under the same key is stored as usual */
+    g_assert_true(lc_database_save_session_generation(db, "key-a", "uuid-a2",
+        "op", "clawtilla", "session:chief:01a", "a2", 3000, 3000, 40, &error));
+    g_assert_no_error(error);
+    rows = lc_database_load_sessions(db, &error);
+    saw_b = FALSE;
+    for (i = 0; i < rows->len; i++) {
+        LcDbSession *row = g_ptr_array_index(rows, i);
+
+        if (g_strcmp0(row->session_key, "key-a") == 0) {
+            g_assert_cmpstr(row->ai_session_id, ==, "uuid-a2");
+            saw_b = TRUE;
+        }
+    }
+    g_assert_true(saw_b);
+    g_clear_pointer(&rows, g_ptr_array_unref);
+}
+
+static void
+test_pg_drop_session_generation(void)
+{
+    LcDatabase *db = create_test_db();
+
+    if (db == NULL) return;
+
+    check_drop_session_generation(db);
+    g_object_unref(db);
+}
+
 /* ================================================================= */
 /* Tests: archived sessions                                           */
 /* ================================================================= */
@@ -1158,6 +1281,8 @@ main(int argc, char *argv[])
                     test_pg_save_load_sessions);
     g_test_add_func("/database/postgres/sessions/upsert",
                     test_pg_save_session_upsert);
+    g_test_add_func("/database/postgres/sessions/drop-generation",
+                    test_pg_drop_session_generation);
     g_test_add_func("/database/postgres/sessions/remove",
                     test_pg_remove_session);
     g_test_add_func("/database/postgres/sessions/load-empty",

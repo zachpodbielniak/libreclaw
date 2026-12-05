@@ -9,6 +9,8 @@
 
 #include "libreclaw.h"
 
+#include <string.h>
+
 /* ========================================================================= */
 /* LcSessionKey                                                              */
 /* ========================================================================= */
@@ -231,4 +233,80 @@ lc_session_key_equal(const LcSessionKey *a,
             g_strcmp0(a->room, b->room) == 0 &&
             g_strcmp0(a->sender, b->sender) == 0 &&
             g_strcmp0(a->thread, b->thread) == 0);
+}
+
+/*
+ * lc_session_key_parse:
+ * @string: (nullable): a key in the form `channel:room:sender`
+ * @error: (nullable): return location for a #GError
+ *
+ * See the header.  Split on the first and the last ':' -- never on
+ * every one -- because the room is the part that may hold colons of its
+ * own: a clawtilla session room is `session:<agent>:<sid>`, a Matrix
+ * room is `!id:server`.  The channel and the sender are names this
+ * library chose and never contain one.
+ *
+ * Returns: (transfer full) (nullable): the key, or %NULL with @error set
+ *
+ * Since: 0.30.18
+ */
+LcSessionKey *
+lc_session_key_parse(
+    const gchar  *string,
+    GError      **error
+){
+    const gchar      *first;
+    const gchar      *last;
+    const gchar      *p;
+    gsize             length;
+    g_autofree gchar *channel = NULL;
+    g_autofree gchar *room = NULL;
+
+    if (string == NULL) {
+        g_set_error_literal(error, LC_ERROR, LC_ERROR_CONFIG_INVALID,
+                            "session key is missing");
+        return NULL;
+    }
+
+    /* Bounded, and text: it is written into every row and file entry */
+    length = strlen(string);
+    if (length > LC_SESSION_KEY_MAX_LENGTH) {
+        g_set_error(error, LC_ERROR, LC_ERROR_CONFIG_INVALID,
+                    "session key is %" G_GSIZE_FORMAT " bytes; at most %d "
+                    "are accepted", length, LC_SESSION_KEY_MAX_LENGTH);
+        return NULL;
+    }
+    if (!g_utf8_validate(string, (gssize)length, NULL)) {
+        g_set_error_literal(error, LC_ERROR, LC_ERROR_CONFIG_INVALID,
+                            "session key is not valid UTF-8");
+        return NULL;
+    }
+    for (p = string; *p != '\0'; p++) {
+        if (g_ascii_iscntrl(*p)) {
+            g_set_error_literal(error, LC_ERROR, LC_ERROR_CONFIG_INVALID,
+                                "session key contains a control character");
+            return NULL;
+        }
+    }
+
+    /* channel : room : sender, the room taking every middle colon */
+    first = strchr(string, ':');
+    last  = strrchr(string, ':');
+    if (first == NULL || first == last) {
+        g_set_error(error, LC_ERROR, LC_ERROR_CONFIG_INVALID,
+                    "session key '%s' is not channel:room:sender", string);
+        return NULL;
+    }
+
+    if (first == string || last[1] == '\0' || last == first + 1) {
+        g_set_error(error, LC_ERROR, LC_ERROR_CONFIG_INVALID,
+                    "session key '%s' has an empty channel, room or sender",
+                    string);
+        return NULL;
+    }
+
+    channel = g_strndup(string, (gsize)(first - string));
+    room    = g_strndup(first + 1, (gsize)(last - first - 1));
+
+    return lc_session_key_new(channel, room, last + 1, NULL);
 }

@@ -80,6 +80,18 @@ G_BEGIN_DECLS
  *   own) or "refused" (queued as an ordinary message), with a `reason`
  *   when refused.  Sent before anything the refused message's own turn
  *   sends.  Since: 0.30.0
+ * @LC_BRIDGE_FRAME_CHAT_SESSION_DROP: Server → client: forget one
+ *   session by its `session_key` -- the live session, its stored rows and
+ *   its CLI session ids -- so the key's next message starts a fresh
+ *   conversation.  Answered with one chat.session_dropped carrying the
+ *   request's envelope id.  Since: 0.30.18
+ * @LC_BRIDGE_FRAME_CHAT_SESSION_DROPPED: Client → server: the answer to a
+ *   chat.session_drop: the `session_key`, `dropped` (a boolean) and, when
+ *   nothing was dropped, a `reason` -- "absent" (no such session, which
+ *   is not a failure), "busy" (mid-turn; ask again after the turn),
+ *   "invalid" (no usable key), "unsupported" (this agent has no session
+ *   manager to drop from) or "failed" (with an `error` message).
+ *   Since: 0.30.18
  *   the list of MCP endpoints the client exposes
  *
  * Enumeration of bridge frame kinds, derived from the "kind" string
@@ -105,7 +117,9 @@ typedef enum {
     LC_BRIDGE_FRAME_MCP_ENDPOINTS_CHANGED,
     LC_BRIDGE_FRAME_CHAT_STEP,
     LC_BRIDGE_FRAME_AGENT_FAILOVER,
-    LC_BRIDGE_FRAME_CHAT_STEERED
+    LC_BRIDGE_FRAME_CHAT_STEERED,
+    LC_BRIDGE_FRAME_CHAT_SESSION_DROP,
+    LC_BRIDGE_FRAME_CHAT_SESSION_DROPPED
 } LcBridgeFrameKind;
 
 /**

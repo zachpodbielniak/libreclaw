@@ -267,6 +267,75 @@ lc_session_manager_remove(
 );
 
 /**
+ * LC_SESSION_DROP_ABSENT:
+ *
+ * The reason lc_session_manager_drop() gives when there was no session
+ * under the key: nothing live, parked, archived or stored.  Not a
+ * failure -- the key is in the state a drop would have left it in.
+ *
+ * Since: 0.30.18
+ */
+#define LC_SESSION_DROP_ABSENT "absent"
+
+/**
+ * LC_SESSION_DROP_BUSY:
+ *
+ * The reason lc_session_manager_drop() gives for a session that is in
+ * use: a turn running or queued, or the session held by a caller that
+ * is about to queue one.  Ask again after the turn.
+ *
+ * Since: 0.30.18
+ */
+#define LC_SESSION_DROP_BUSY "busy"
+
+/**
+ * LC_SESSION_DROP_FAILED:
+ *
+ * The reason lc_session_manager_drop() gives when storage failed; the
+ * #GError says how.
+ *
+ * Since: 0.30.18
+ */
+#define LC_SESSION_DROP_FAILED "failed"
+
+/**
+ * lc_session_manager_drop:
+ * @self: an #LcSessionManager
+ * @session_key: the session to forget
+ * @reason: (out) (optional) (transfer none): when nothing was dropped,
+ *   why: %LC_SESSION_DROP_ABSENT, %LC_SESSION_DROP_BUSY, or
+ *   %LC_SESSION_DROP_FAILED with @error set; %NULL when the session was dropped
+ * @error: (nullable): return location for a storage #GError
+ *
+ * Forgets one session entirely, so the key's next message starts a new
+ * conversation: the live #LcSession (and with it the CLI session id of
+ * every login it used), a parked conversation, every archived one under
+ * the key, the stored row in the session database -- SQLite or
+ * PostgreSQL -- and the entry in sessions.yaml.  Every other session is
+ * left as it was.
+ *
+ * lc_session_manager_remove() is not this: it keeps the stored row (the
+ * history) and the archive, and is what the session lifecycle uses.
+ *
+ * A session in use is refused with %LC_SESSION_DROP_BUSY and nothing is
+ * changed.  A storage failure is reported through @error after the
+ * session has left memory; the stored copy may then still be there.
+ *
+ * Emits #LcSessionManager::session-removed when something was dropped.
+ *
+ * Returns: %TRUE if a session was dropped
+ *
+ * Since: 0.30.18
+ */
+gboolean
+lc_session_manager_drop(
+    LcSessionManager  *self,
+    const gchar       *session_key,
+    const gchar      **reason,
+    GError           **error
+);
+
+/**
  * lc_session_manager_reap_expired:
  * @self: an #LcSessionManager
  *

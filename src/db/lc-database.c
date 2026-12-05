@@ -297,6 +297,50 @@ lc_database_deactivate_session_generation(
 }
 
 /*
+ * lc_database_drop_session_generation:
+ * @self: the database
+ * @session_key: the session key
+ * @generation: the persist generation of this drop
+ * @existed: (out) (optional): whether an active row was there to drop
+ * @error: (nullable): return location for a #GError
+ *
+ * See the header.  The fallback for a backend that predates the vfunc
+ * is the deactivation: not resumable, though not scrubbed either.
+ *
+ * Returns: %TRUE if the statements succeeded
+ *
+ * Since: 0.30.18
+ */
+gboolean
+lc_database_drop_session_generation(
+    LcDatabase  *self,
+    const gchar *session_key,
+    gint64       generation,
+    gboolean    *existed,
+    GError     **error
+){
+    LcDatabaseInterface *iface;
+    gboolean             found = FALSE;
+    gboolean             ok;
+
+    g_return_val_if_fail(LC_IS_DATABASE(self), FALSE);
+    g_return_val_if_fail(session_key != NULL, FALSE);
+
+    iface = LC_DATABASE_GET_IFACE(self);
+    if (iface->drop_session_generation != NULL)
+        ok = iface->drop_session_generation(self, session_key, generation,
+                                            &found, error);
+    else
+        ok = lc_database_deactivate_session_generation(self, session_key,
+                                                       generation, error);
+
+    if (existed != NULL)
+        *existed = ok && found;
+
+    return ok;
+}
+
+/*
  * lc_database_persist_generation_floor:
  * @self: the database
  * @generation: (out): the highest generation already stored

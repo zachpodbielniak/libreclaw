@@ -397,7 +397,7 @@ test_every_frame_kind_round_trips (void)
     LcBridgeFrameKind kind;
 
     for (kind = LC_BRIDGE_FRAME_UNKNOWN;
-         kind <= LC_BRIDGE_FRAME_CHAT_STEERED;
+         kind <= LC_BRIDGE_FRAME_CHAT_SESSION_DROPPED;
          kind++)
     {
         const gchar *name = lc_bridge_frame_kind_to_string (kind);
@@ -420,6 +420,16 @@ test_every_frame_kind_round_trips (void)
                      ==, LC_BRIDGE_FRAME_CHAT_STEERED);
     g_assert_cmpstr (lc_bridge_frame_kind_to_string (LC_BRIDGE_FRAME_CHAT_TYPING),
                      ==, "chat.typing");
+
+    /* The session-drop pair (Since 0.30.18), the new far end. */
+    g_assert_cmpstr (lc_bridge_frame_kind_to_string (LC_BRIDGE_FRAME_CHAT_SESSION_DROP),
+                     ==, "chat.session_drop");
+    g_assert_cmpstr (lc_bridge_frame_kind_to_string (LC_BRIDGE_FRAME_CHAT_SESSION_DROPPED),
+                     ==, "chat.session_dropped");
+    g_assert_cmpint (lc_bridge_frame_kind_from_string ("chat.session_dropped"),
+                     ==, LC_BRIDGE_FRAME_CHAT_SESSION_DROPPED);
+    g_assert_cmpstr (lc_bridge_frame_kind_to_string ((LcBridgeFrameKind) (LC_BRIDGE_FRAME_CHAT_SESSION_DROPPED + 1)),
+                     ==, "unknown");
 }
 
 static void

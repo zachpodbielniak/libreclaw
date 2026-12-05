@@ -211,6 +211,27 @@ test_hello_names_the_agent(void)
         g_assert_cmpuint(json_array_get_length(features), >=, 1);
         g_assert_cmpstr(json_array_get_string_element(features, 0), ==,
                         "steer");
+
+        /*
+         * And that it takes an explicit session_key and answers
+         * chat.session_drop (Since 0.30.18): a daemon sends neither to an
+         * agent that does not say so, since an older one would route the
+         * message into its main session and never answer the drop.
+         */
+        {
+            gboolean has_key = FALSE;
+            gboolean has_drop = FALSE;
+            guint i;
+
+            for (i = 0; i < json_array_get_length(features); i++) {
+                const gchar *f = json_array_get_string_element(features, i);
+
+                has_key  = has_key  || g_strcmp0(f, "session_key") == 0;
+                has_drop = has_drop || g_strcmp0(f, "session_drop") == 0;
+            }
+            g_assert_true(has_key);
+            g_assert_true(has_drop);
+        }
     }
 
     fixture_teardown(&fixture);
@@ -771,6 +792,256 @@ test_absent_daemon_fails_without_reconnect(void)
     g_assert_false(lc_channel_is_connected(LC_CHANNEL(channel)));
 }
 
+/*
+ * session_key on chat.message_in reaches the message (VENTURE #153).  On
+ * a message built as another channel's it is refused with a warning
+ * naming that channel (R2), and a member that is not a string is a
+ * warning, not a crash.
+ */
+static void
+test_inbound_session_key(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(LcClawtillaChannel) channel = NULL;
+    g_autoptr(JsonObject) hello = NULL;
+    InboundCapture capture = { 0 };
+
+    fixture_setup(&fixture);
+    capture.fixture = &fixture;
+
+    channel = lc_clawtilla_channel_new(fixture.socket_path, "chief");
+    g_signal_connect(channel, "message-received",
+                     G_CALLBACK(on_message_received), &capture);
+
+    lc_channel_connect_async(LC_CHANNEL(channel), NULL, NULL, NULL);
+    g_assert_true(pump_until(have_connection, &fixture, 2000));
+    hello = read_frame(&fixture, NULL);
+
+    /* Its own conversation: the key rides through */
+    write_frame(&fixture,
+        "{\"v\":1,\"kind\":\"chat.message_in\",\"payload\":{"
+        "\"room_id\":\"session:chief:01a\",\"sender\":\"operator\","
+        "\"session_key\":\"clawtilla:session:chief:01a:operator\","
+        "\"body\":\"plan the office\"}}");
+    g_assert_true(pump_until(have_message, &capture, 2000));
+    g_assert_cmpstr(lc_inbound_message_get_session_key(capture.received), ==,
+                    "clawtilla:session:chief:01a:operator");
+    g_assert_cmpstr(lc_inbound_message_get_room_id(capture.received), ==,
+                    "session:chief:01a");
+    g_clear_pointer(&capture.received, lc_inbound_message_free);
+
+    /* Without the member: no key, as every frame before this */
+    write_frame(&fixture,
+        "{\"v\":1,\"kind\":\"chat.message_in\",\"payload\":{"
+        "\"room_id\":\"dm:chief:operator\",\"sender\":\"operator\","
+        "\"body\":\"hi\"}}");
+    g_assert_true(pump_until(have_message, &capture, 2000));
+    g_assert_null(lc_inbound_message_get_session_key(capture.received));
+    g_clear_pointer(&capture.received, lc_inbound_message_free);
+
+    /* Built as Matrix's: refused, and the warning names the channel */
+    g_test_expect_message(G_LOG_DOMAIN, G_LOG_LEVEL_WARNING,
+                          "*ignoring session_key*channel 'matrix'*");
+    write_frame(&fixture,
+        "{\"v\":1,\"kind\":\"chat.message_in\",\"payload\":{"
+        "\"channel\":\"matrix\",\"room_id\":\"!ops:example.org\","
+        "\"sender\":\"clawtilla\",\"session_peer\":\"@zach:example.org\","
+        "\"session_key\":\"clawtilla:session:chief:01a:operator\","
+        "\"body\":\"answered\"}}");
+    g_assert_true(pump_until(have_message, &capture, 2000));
+    g_test_assert_expected_messages();
+    g_assert_cmpstr(lc_inbound_message_get_channel_id(capture.received), ==,
+                    "matrix");
+    g_assert_null(lc_inbound_message_get_session_key(capture.received));
+    g_clear_pointer(&capture.received, lc_inbound_message_free);
+
+    /* Not a string: a warning, and no key */
+    g_test_expect_message(G_LOG_DOMAIN, G_LOG_LEVEL_WARNING,
+                          "*session_key is not a string*");
+    write_frame(&fixture,
+        "{\"v\":1,\"kind\":\"chat.message_in\",\"payload\":{"
+        "\"room_id\":\"dm:chief:operator\",\"sender\":\"operator\","
+        "\"session_key\":{\"x\":1},\"body\":\"hi\"}}");
+    g_assert_true(pump_until(have_message, &capture, 2000));
+    g_test_assert_expected_messages();
+    g_assert_null(lc_inbound_message_get_session_key(capture.received));
+    g_clear_pointer(&capture.received, lc_inbound_message_free);
+
+    fixture_teardown(&fixture);
+}
+
+/* What the drop function in the test was asked, and what it answers */
+typedef struct {
+    guint        calls;
+    gchar       *key;
+    gboolean     dropped;
+    const gchar *reason;
+    gboolean     fail;
+} DropProbe;
+
+static gboolean
+probe_drop(LcClawtillaChannel  *channel,
+           const gchar         *session_key,
+           const gchar        **reason,
+           GError             **error,
+           gpointer             user_data)
+{
+    DropProbe *probe = user_data;
+
+    (void)channel;
+
+    probe->calls++;
+    g_free(probe->key);
+    probe->key = g_strdup(session_key);
+
+    if (probe->fail) {
+        g_set_error_literal(error, LC_ERROR, LC_ERROR_DATABASE,
+                            "disk on fire");
+        *reason = LC_SESSION_DROP_FAILED;
+        return FALSE;
+    }
+
+    *reason = probe->dropped ? NULL : probe->reason;
+    return probe->dropped;
+}
+
+static gboolean
+have_input(gpointer data)
+{
+    Fixture *fixture = data;
+    GSocket *socket = g_socket_connection_get_socket(fixture->accepted);
+
+    return g_input_stream_has_pending(G_INPUT_STREAM(fixture->input)) ||
+           g_buffered_input_stream_get_available(
+               G_BUFFERED_INPUT_STREAM(fixture->input)) > 0 ||
+           (g_socket_condition_check(socket, G_IO_IN) & G_IO_IN) != 0;
+}
+
+/*
+ * Sends one chat.session_drop and returns the chat.session_dropped that
+ * answers it, after checking it echoes the request's envelope id.
+ */
+static JsonObject *
+drop_round_trip(Fixture *fixture, const gchar *id, const gchar *payload_json)
+{
+    g_autofree gchar *frame = NULL;
+    g_autofree gchar *kind = NULL;
+    g_autoptr(JsonObject) envelope = NULL;
+
+    frame = g_strdup_printf("{\"v\":1,\"kind\":\"chat.session_drop\","
+                            "\"id\":\"%s\",\"payload\":%s}",
+                            id, payload_json);
+    write_frame(fixture, frame);
+    g_assert_true(pump_until(have_input, fixture, 2000));
+
+    envelope = read_frame(fixture, &kind);
+    g_assert_cmpstr(kind, ==, "chat.session_dropped");
+    g_assert_cmpstr(json_object_get_string_member(envelope, "id"), ==, id);
+
+    return json_object_ref(json_object_get_object_member(envelope,
+                                                         "payload"));
+}
+
+/*
+ * chat.session_drop is answered exactly once, with the request's id, in
+ * every case (R3): dropped, absent (distinct from a failure), busy, a
+ * storage failure with its message, a key that is not this channel's,
+ * and an agent with nothing installed to drop from.
+ */
+static void
+test_session_drop_is_answered(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(LcClawtillaChannel) channel = NULL;
+    g_autoptr(JsonObject) hello = NULL;
+    DropProbe probe = { 0 };
+    JsonObject *answer;
+
+    fixture_setup(&fixture);
+
+    channel = lc_clawtilla_channel_new(fixture.socket_path, "chief");
+    lc_channel_connect_async(LC_CHANNEL(channel), NULL, NULL, NULL);
+    g_assert_true(pump_until(have_connection, &fixture, 2000));
+    hello = read_frame(&fixture, NULL);
+
+    /* Nothing installed: "unsupported", never silence */
+    answer = drop_round_trip(&fixture, "d0",
+        "{\"session_key\":\"clawtilla:session:chief:01a:operator\"}");
+    g_assert_false(json_object_get_boolean_member(answer, "dropped"));
+    g_assert_cmpstr(json_object_get_string_member(answer, "reason"), ==,
+                    "unsupported");
+    json_object_unref(answer);
+
+    lc_clawtilla_channel_set_session_drop_func(channel, probe_drop, &probe,
+                                               NULL);
+
+    /* Dropped: no reason member at all */
+    probe.dropped = TRUE;
+    answer = drop_round_trip(&fixture, "d1",
+        "{\"session_key\":\"clawtilla:session:chief:01a:operator\"}");
+    g_assert_true(json_object_get_boolean_member(answer, "dropped"));
+    g_assert_false(json_object_has_member(answer, "reason"));
+    g_assert_cmpstr(json_object_get_string_member(answer, "session_key"), ==,
+                    "clawtilla:session:chief:01a:operator");
+    g_assert_cmpstr(probe.key, ==, "clawtilla:session:chief:01a:operator");
+    json_object_unref(answer);
+
+    /* Absent: dropped false, reason absent, no error */
+    probe.dropped = FALSE;
+    probe.reason = LC_SESSION_DROP_ABSENT;
+    answer = drop_round_trip(&fixture, "d2",
+        "{\"session_key\":\"clawtilla:session:chief:01z:operator\"}");
+    g_assert_false(json_object_get_boolean_member(answer, "dropped"));
+    g_assert_cmpstr(json_object_get_string_member(answer, "reason"), ==,
+                    "absent");
+    g_assert_false(json_object_has_member(answer, "error"));
+    json_object_unref(answer);
+
+    /* Busy */
+    probe.reason = LC_SESSION_DROP_BUSY;
+    answer = drop_round_trip(&fixture, "d3",
+        "{\"session_key\":\"clawtilla:session:chief:01a:operator\"}");
+    g_assert_cmpstr(json_object_get_string_member(answer, "reason"), ==,
+                    "busy");
+    json_object_unref(answer);
+
+    /* A failure says so, with the message */
+    probe.fail = TRUE;
+    answer = drop_round_trip(&fixture, "d4",
+        "{\"session_key\":\"clawtilla:session:chief:01a:operator\"}");
+    g_assert_false(json_object_get_boolean_member(answer, "dropped"));
+    g_assert_cmpstr(json_object_get_string_member(answer, "reason"), ==,
+                    "failed");
+    g_assert_cmpstr(json_object_get_string_member(answer, "error"), ==,
+                    "disk on fire");
+    json_object_unref(answer);
+    probe.fail = FALSE;
+
+    /* Not this channel's session, or no key: invalid, func not called */
+    probe.calls = 0;
+    g_test_expect_message(G_LOG_DOMAIN, G_LOG_LEVEL_WARNING,
+                          "*session_drop without a usable session_key*");
+    answer = drop_round_trip(&fixture, "d5",
+        "{\"session_key\":\"matrix:!ops:example.org:@zach:example.org\"}");
+    g_test_assert_expected_messages();
+    g_assert_cmpstr(json_object_get_string_member(answer, "reason"), ==,
+                    "invalid");
+    json_object_unref(answer);
+
+    g_test_expect_message(G_LOG_DOMAIN, G_LOG_LEVEL_WARNING,
+                          "*session_drop without a usable session_key*");
+    answer = drop_round_trip(&fixture, "d6", "{\"session_key\":7}");
+    g_test_assert_expected_messages();
+    g_assert_cmpstr(json_object_get_string_member(answer, "reason"), ==,
+                    "invalid");
+    g_assert_false(json_object_has_member(answer, "session_key"));
+    json_object_unref(answer);
+    g_assert_cmpuint(probe.calls, ==, 0);
+
+    g_free(probe.key);
+    fixture_teardown(&fixture);
+}
+
 static void
 test_capabilities(void)
 {
@@ -812,6 +1083,10 @@ main(int argc, char *argv[])
     g_test_add_func("/clawtilla-channel/absent-daemon-no-reconnect",
                     test_absent_daemon_fails_without_reconnect);
     g_test_add_func("/clawtilla-channel/capabilities", test_capabilities);
+    g_test_add_func("/clawtilla-channel/inbound-session-key",
+                    test_inbound_session_key);
+    g_test_add_func("/clawtilla-channel/session-drop",
+                    test_session_drop_is_answered);
 
     return g_test_run();
 }

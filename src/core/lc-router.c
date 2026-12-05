@@ -65,6 +65,68 @@ lc_router_new(LcRoutingMode mode)
 /* ========================================================================= */
 
 /*
+ * The one channel whose messages may name their own session.  It is the
+ * daemon's link: what arrives on it was put there by clawtilla, not
+ * typed by whoever is on the far side of a chat network.
+ */
+#define ROUTER_EXPLICIT_KEY_CHANNEL "clawtilla"
+
+/*
+ * The explicit key @msg carries, if it may use one (Since 0.30.18).
+ *
+ * %NULL when it has none, and %NULL -- with a warning -- when it has one
+ * it may not use: a message from any other channel, a key that does not
+ * parse as channel:room:sender, or a key naming another channel's
+ * session.  Never silently: a key the daemon set and the router dropped
+ * would put a conversation in the agent's main session with nothing to
+ * say why.  The message then routes exactly as it would without one.
+ */
+static gchar *
+router_explicit_key(const LcInboundMessage *msg)
+{
+    const gchar *wanted;
+    const gchar *channel_id;
+    g_autoptr(LcSessionKey) parsed = NULL;
+    g_autoptr(GError) error = NULL;
+
+    wanted = lc_inbound_message_get_session_key(msg);
+    if (wanted == NULL)
+        return NULL;
+
+    channel_id = lc_inbound_message_get_channel_id(msg);
+    if (g_strcmp0(channel_id, ROUTER_EXPLICIT_KEY_CHANNEL) != 0) {
+        g_warning("Router: ignoring session_key '%s' on a message from "
+                  "channel '%s': only the " ROUTER_EXPLICIT_KEY_CHANNEL
+                  " channel may name a session",
+                  wanted, channel_id);
+        return NULL;
+    }
+
+    parsed = lc_session_key_parse(wanted, &error);
+    if (parsed == NULL) {
+        g_warning("Router: ignoring session_key from channel '%s': %s; "
+                  "routing the message as if it had none",
+                  channel_id, error->message);
+        return NULL;
+    }
+
+    /*
+     * The key's own channel too.  The daemon may name any of its own
+     * sessions, never a Matrix one: reaching another channel's
+     * conversation is chat.message_in's `channel` member, which has a
+     * gate of its own (channels.clawtilla.inject_channels).
+     */
+    if (g_strcmp0(lc_session_key_get_channel(parsed), channel_id) != 0) {
+        g_warning("Router: ignoring session_key '%s' from channel '%s': "
+                  "it names a session on channel '%s'",
+                  wanted, channel_id, lc_session_key_get_channel(parsed));
+        return NULL;
+    }
+
+    return lc_session_key_to_string(parsed);
+}
+
+/*
  * lc_router_resolve_session_key:
  * @self: an #LcRouter
  * @msg: the inbound message to resolve
@@ -105,8 +167,18 @@ lc_router_new(LcRoutingMode mode)
  * was the only thing distinguishing it, and every run had in fact been
  * sharing one session with whoever was talking to that agent.
  *
- * Anything wanting a session to itself has to differ in the channel,
- * the room or the sender. /router/resolve-with-thread and
+ * An explicit key wins over every mode (Since 0.30.18).  A message the
+ * clawtilla channel delivered with a session_key
+ * (lc_inbound_message_set_session_key()) is routed to that key verbatim,
+ * before the mode is consulted -- so agent mode, which would otherwise
+ * collapse it into `channel:agent`, leaves it alone.  It must parse as
+ * `channel:room:sender` with the clawtilla channel's own name first; a
+ * key that does not, or one on another channel's message, is ignored
+ * with a warning and the message routes as if it had none.  Without
+ * one, nothing below changes.
+ *
+ * Anything else wanting a session to itself has to differ in the
+ * channel, the room or the sender. /router/resolve-with-thread and
  * /router/room-mode-with-thread pin that, and were
  * asserting the truth throughout -- a doc can contradict a passing test
  * indefinitely, because nothing compares them.
@@ -126,6 +198,18 @@ lc_router_resolve_session_key(
 
     g_return_val_if_fail(LC_IS_ROUTER(self), NULL);
     g_return_val_if_fail(msg != NULL, NULL);
+
+    /*
+     * An explicit key first, in every mode.  See the function comment.
+     */
+    {
+        gchar *explicit_key = router_explicit_key(msg);
+
+        if (explicit_key != NULL) {
+            g_debug("Router: explicit session key '%s'", explicit_key);
+            return explicit_key;
+        }
+    }
 
     channel_id = lc_inbound_message_get_channel_id(msg);
     room_id    = lc_inbound_message_get_room_id(msg);

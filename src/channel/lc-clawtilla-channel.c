@@ -50,6 +50,11 @@ struct _LcClawtillaChannel {
     guint reconnect_backoff;   /* base, seconds; 0 disables reconnection */
     guint reconnect_attempts;
     guint reconnect_source_id;
+
+    /* What answers chat.session_drop (Since 0.30.18) */
+    LcClawtillaSessionDropFunc session_drop_func;
+    gpointer                   session_drop_data;
+    GDestroyNotify             session_drop_notify;
 };
 
 static void lc_clawtilla_channel_iface_init(LcChannelInterface *iface);
@@ -142,6 +147,18 @@ send_hello(LcClawtillaChannel *self, GError **error)
          * it was meant for.
          */
         json_array_add_string_element(features, "inject");
+
+        /*
+         * "session_key": a chat.message_in may carry `session_key`, and
+         * the turn runs in exactly that session whatever the routing
+         * mode (Since 0.30.18).  An older agent would ignore the member
+         * and run the message in its main session -- in agent mode, with
+         * every other conversation it has.  "session_drop": it answers
+         * chat.session_drop with chat.session_dropped; an older one
+         * would never answer.
+         */
+        json_array_add_string_element(features, "session_key");
+        json_array_add_string_element(features, "session_drop");
         json_object_set_array_member(payload, "features", features);
     }
 
@@ -168,6 +185,7 @@ handle_chat_message(LcClawtillaChannel *self, JsonObject *payload)
     const gchar *body = NULL;
     const gchar *thread_id = NULL;
     const gchar *session_peer = NULL;
+    const gchar *session_key = NULL;
     const gchar *model = NULL;
     const gchar *message_id = NULL;
     const gchar *channel = NULL;
@@ -205,6 +223,23 @@ handle_chat_message(LcClawtillaChannel *self, JsonObject *payload)
         session_peer = json_object_get_string_member(payload, "session_peer");
     if (json_object_has_member(payload, "model"))
         model = json_object_get_string_member(payload, "model");
+
+    /*
+     * The session the message belongs to, named outright (Since 0.30.18).
+     * Read by type rather than with get_string_member(), which is a
+     * critical on anything but a value: a malformed member is a warning
+     * here, not a crash in a test harness.
+     */
+    if (json_object_has_member(payload, "session_key")) {
+        JsonNode *node = json_object_get_member(payload, "session_key");
+
+        if (node != NULL && JSON_NODE_HOLDS_VALUE(node) &&
+            json_node_get_value_type(node) == G_TYPE_STRING)
+            session_key = json_node_get_string(node);
+        else if (node != NULL && !JSON_NODE_HOLDS_NULL(node))
+            g_warning("clawtilla: chat.message_in session_key is not a "
+                      "string; ignored");
+    }
     if (json_object_has_member(payload, "message_id"))
         message_id = json_object_get_string_member(payload, "message_id");
 
@@ -230,6 +265,25 @@ handle_chat_message(LcClawtillaChannel *self, JsonObject *payload)
      */
     if (session_peer != NULL)
         lc_inbound_message_set_session_peer(message, session_peer);
+
+    /*
+     * An explicit session, which the router uses verbatim in every
+     * routing mode -- clawtilla's session rooms, each its own
+     * conversation with one agent.  Only for this channel's own
+     * conversations: a message built as another channel's (`channel`
+     * above) keeps that channel's routing, because a key naming a
+     * session there is exactly what no other channel may do.  The
+     * router would refuse it too; refusing here says where it came from.
+     */
+    if (session_key != NULL) {
+        if (channel != NULL)
+            g_warning("clawtilla: ignoring session_key '%s' on a message "
+                      "for channel '%s': only the clawtilla channel's own "
+                      "conversations may name a session",
+                      session_key, channel);
+        else
+            lc_inbound_message_set_session_key(message, session_key);
+    }
 
     /*
      * The model the daemon chose for this one turn -- a routine's or a
@@ -268,6 +322,78 @@ handle_chat_message(LcClawtillaChannel *self, JsonObject *payload)
     g_signal_emit_by_name(LC_CHANNEL(self), "message-received", message);
 }
 
+/*
+ * Answers one chat.session_drop with one chat.session_dropped (Since
+ * 0.30.18).  Always exactly one answer, whatever happens, echoing the
+ * request's envelope id: a daemon that hears nothing cannot tell "it
+ * said no" from "it never said", which is the distinction the answer
+ * exists to make.
+ *
+ * The key must be one of this channel's own sessions -- `clawtilla:`
+ * followed by something.  The daemon may forget its own conversations,
+ * including the agent-mode main one (`clawtilla:agent`), never a Matrix
+ * room's.
+ */
+static void
+handle_session_drop(LcClawtillaChannel  *self,
+                    const LcBridgeFrame *frame)
+{
+    g_autoptr(JsonObject) answer = json_object_new();
+    g_autoptr(GError) error = NULL;
+    g_autoptr(GError) send_error = NULL;
+    const gchar *session_key = NULL;
+    const gchar *reason = NULL;
+    gboolean     dropped = FALSE;
+
+    /* ---- The key: a string, and one of this channel's sessions ---- */
+    if (frame->payload != NULL &&
+        json_object_has_member(frame->payload, "session_key"))
+    {
+        JsonNode *node = json_object_get_member(frame->payload,
+                                                "session_key");
+
+        if (node != NULL && JSON_NODE_HOLDS_VALUE(node) &&
+            json_node_get_value_type(node) == G_TYPE_STRING)
+            session_key = json_node_get_string(node);
+    }
+
+    if (session_key == NULL ||
+        !g_str_has_prefix(session_key, "clawtilla:") ||
+        session_key[strlen("clawtilla:")] == '\0' ||
+        strlen(session_key) > LC_SESSION_KEY_MAX_LENGTH ||
+        !g_utf8_validate(session_key, -1, NULL))
+    {
+        g_warning("clawtilla: chat.session_drop without a usable "
+                  "session_key ('%s'); refused",
+                  session_key != NULL ? session_key : "(none)");
+        reason = "invalid";
+    } else if (self->session_drop_func == NULL) {
+        reason = "unsupported";
+    } else {
+        dropped = self->session_drop_func(self, session_key, &reason,
+                                          &error,
+                                          self->session_drop_data);
+        if (!dropped && reason == NULL)
+            reason = (error != NULL) ? LC_SESSION_DROP_FAILED
+                                     : LC_SESSION_DROP_ABSENT;
+    }
+
+    /* ---- The answer ---- */
+    if (session_key != NULL)
+        json_object_set_string_member(answer, "session_key", session_key);
+    json_object_set_boolean_member(answer, "dropped", dropped);
+    if (!dropped && reason != NULL)
+        json_object_set_string_member(answer, "reason", reason);
+    if (!dropped && error != NULL)
+        json_object_set_string_member(answer, "error", error->message);
+
+    if (!send_frame(self, LC_BRIDGE_FRAME_CHAT_SESSION_DROPPED, frame->id,
+                    answer, &send_error))
+        g_warning("clawtilla: chat.session_dropped for %s not sent: %s",
+                  session_key != NULL ? session_key : "(none)",
+                  send_error->message);
+}
+
 static void
 handle_frame(LcClawtillaChannel *self, const LcBridgeFrame *frame)
 {
@@ -289,6 +415,10 @@ handle_frame(LcClawtillaChannel *self, const LcBridgeFrame *frame)
 
     case LC_BRIDGE_FRAME_CHAT_MESSAGE_IN:
         handle_chat_message(self, frame->payload);
+        break;
+
+    case LC_BRIDGE_FRAME_CHAT_SESSION_DROP:
+        handle_session_drop(self, frame);
         break;
 
     case LC_BRIDGE_FRAME_CONTROL_ERROR: {
@@ -873,6 +1003,12 @@ lc_clawtilla_channel_finalize(GObject *object)
     g_clear_pointer(&self->agent_name, g_free);
     g_clear_pointer(&self->failover, json_object_unref);
 
+    if (self->session_drop_notify != NULL)
+        self->session_drop_notify(self->session_drop_data);
+    self->session_drop_func = NULL;
+    self->session_drop_data = NULL;
+    self->session_drop_notify = NULL;
+
     /*
      * The token is a shared secret, so it is wiped rather than merely
      * freed: a core dump taken after shutdown should not still hold it.
@@ -993,4 +1129,27 @@ lc_clawtilla_channel_send_failover(LcClawtillaChannel *self,
                     &error))
         g_debug("clawtilla channel: agent.failover not sent: %s",
                 error->message);
+}
+
+void
+lc_clawtilla_channel_set_session_drop_func(LcClawtillaChannel         *self,
+                                           LcClawtillaSessionDropFunc  func,
+                                           gpointer                    user_data,
+                                           GDestroyNotify              notify)
+{
+    GDestroyNotify old_notify;
+    gpointer       old_data;
+
+    g_return_if_fail(LC_IS_CLAWTILLA_CHANNEL(self));
+
+    /* Swap first, free after: the notify may not see a half-set channel */
+    old_notify = self->session_drop_notify;
+    old_data   = self->session_drop_data;
+
+    self->session_drop_func   = func;
+    self->session_drop_data   = user_data;
+    self->session_drop_notify = notify;
+
+    if (old_notify != NULL)
+        old_notify(old_data);
 }

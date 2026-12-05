@@ -71,7 +71,8 @@ typedef struct _LcDbInboxItem LcDbInboxItem;
  * usage) and 0.25.0 took the remaining four (inbox), so that pad was
  * exhausted and was grown again afterwards.  0.30.14 appends
  * set_session_last_activity, then the generation-checked session
- * writes, and the pad below is two.
+ * writes, and the pad below is two.  0.30.18 appends
+ * drop_session_generation and leaves one.
  *
  * Growing the pad rather than exhausting it is safe for an interface
  * vtable, which is not the same situation as an instance or class
@@ -260,8 +261,15 @@ struct _LcDatabaseInterface {
                                              gint64      generation,
                                              GError    **error);
 
+    /* drop one session by key (Since 0.30.18) */
+    gboolean (*drop_session_generation) (LcDatabase  *self,
+                                         const gchar *session_key,
+                                         gint64       generation,
+                                         gboolean    *existed,
+                                         GError     **error);
+
     /*< private >*/
-    gpointer _reserved[2];
+    gpointer _reserved[1];
 };
 
 /* ---- Convenience wrappers ---- */
@@ -396,6 +404,42 @@ gboolean    lc_database_deactivate_session_generation (LcDatabase  *self,
                                                        const gchar *session_key,
                                                        gint64       generation,
                                                        GError     **error);
+
+/**
+ * lc_database_drop_session_generation:
+ * @self: the database
+ * @session_key: the session key
+ * @generation: the persist generation of this drop
+ * @existed: (out) (optional): set to %TRUE when an active row for
+ *   @session_key was there to drop
+ * @error: (nullable): return location for a #GError
+ *
+ * Forgets one session: everything its row held -- the AI session id,
+ * sender, channel, room, preview and clocks -- and every archived
+ * session stored under @session_key, in one transaction.
+ *
+ * What is left is a tombstone: the key, inactive, at @generation.  It
+ * is not a DELETE on purpose.  A save snapshotted before the drop and
+ * written after it carries an older generation; against a tombstone it
+ * loses the comparison, while against no row at all it would insert the
+ * dropped conversation back as active, and the next restart would resume
+ * it.  The archive generation moves to @generation for the same reason,
+ * so an older archive snapshot does not put the archived rows back.
+ *
+ * A newer row (stored generation at or above @generation) is left alone;
+ * its archived rows are still deleted.  A backend without the vfunc
+ * falls back to lc_database_deactivate_session_generation(), which
+ * leaves the row's contents, and reports @existed as %FALSE.
+ *
+ * Returns: %TRUE if the statements succeeded
+ *
+ * Since: 0.30.18
+ */
+gboolean    lc_database_drop_session_generation (LcDatabase  *self,
+                                                 const gchar *session_key,
+                                                 gint64       generation,
+                                                 gboolean    *existed,
+                                                 GError     **error);
 
 /**
  * lc_database_persist_generation_floor:

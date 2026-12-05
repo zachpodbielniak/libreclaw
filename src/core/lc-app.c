@@ -1337,6 +1337,59 @@ on_session_message_steered(
 }
 
 /* ------------------------------------------------------------------ */
+/* Dropping one session                                                */
+/* ------------------------------------------------------------------ */
+
+/*
+ * chat.session_drop, from the clawtilla channel (Since 0.30.18): forget
+ * one session by key, so the daemon can reset one of an agent's
+ * conversations without wiping the rest.  The app is reached through a
+ * weak reference: the channel is the app's, but a reference here would
+ * be a cycle, and a request arriving during shutdown is answered
+ * "unsupported" rather than touching a disposed manager.  Audited, as a
+ * drop removes a conversation nobody can get back.
+ */
+static gboolean
+on_clawtilla_session_drop(
+    LcClawtillaChannel  *channel,
+    const gchar         *session_key,
+    const gchar        **reason,
+    GError             **error,
+    gpointer             user_data
+){
+    g_autoptr(LcApp) self = g_weak_ref_get((GWeakRef *)user_data);
+    gboolean         dropped;
+
+    (void)channel;
+
+    if (self == NULL || self->session_manager == NULL) {
+        *reason = "unsupported";
+        return FALSE;
+    }
+
+    dropped = lc_session_manager_drop(self->session_manager, session_key,
+                                      reason, error);
+
+    if (self->audit_log != NULL)
+        lc_audit_log_record(self->audit_log, "session_dropped",
+                            "clawtilla", NULL, NULL, session_key,
+                            dropped ? "dropped"
+                                    : (*reason != NULL ? *reason
+                                                       : "not dropped"));
+
+    return dropped;
+}
+
+static void
+clawtilla_drop_ref_free(gpointer data)
+{
+    GWeakRef *ref = (GWeakRef *)data;
+
+    g_weak_ref_clear(ref);
+    g_free(ref);
+}
+
+/* ------------------------------------------------------------------ */
 /* Turn steps                                                          */
 /* ------------------------------------------------------------------ */
 
@@ -3568,6 +3621,16 @@ lc_app_run(LcApp *self)
             gint backoff;
 
             clawtilla = lc_clawtilla_channel_new(socket_path, agent_id);
+
+            /* chat.session_drop answers from the session manager */
+            {
+                GWeakRef *ref = g_new0(GWeakRef, 1);
+
+                g_weak_ref_init(ref, self);
+                lc_clawtilla_channel_set_session_drop_func(
+                    clawtilla, on_clawtilla_session_drop, ref,
+                    clawtilla_drop_ref_free);
+            }
 
             if (self->agent_context != NULL)
                 lc_clawtilla_channel_set_agent_name(

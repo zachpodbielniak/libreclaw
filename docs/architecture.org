@@ -146,6 +146,8 @@ Shutdown sequence (=lc_app_quit=):
 
 The thread is *not* part of the key, in either routing mode. It anchors a Matrix reply (=m.in_reply_to=) back to the event that triggered it, and nothing more: every message from one sender in one room shares a session whichever event started it. This page said a thread was appended for a long time, and so did the function's own doc block, one line above a note saying the opposite. Anything that needs a session of its own has to differ in the channel, the room or the sender -- a distinct thread will not do it.
 
+An explicit key wins over all of that (since 0.30.18). A clawtilla message carrying =session_key= (=lc_inbound_message_set_session_key()=) is routed to that key verbatim, before the routing mode is consulted; the key must parse with =lc_session_key_parse()= and name a =clawtilla:= session, and a message from any other channel cannot use one. A key that fails either check is a warning, and the message falls back to normal resolution. See [[file:configuration.org][configuration.org]], "Session Keys".
+
 *LcMessage* -- Two boxed types for normalized messages:
 
 - =LcInboundMessage=: channel_id, sender_id, sender_name, room_id, thread_id, body, timestamp
@@ -190,9 +192,20 @@ GObject properties: ="state"= (LcSessionState), ="session-key"= (string).
 
 *LcSessionKey* -- Boxed type that parses session key strings into components: channel, room, sender, thread. Implements =GHashFunc= and =GEqualFunc= for use as hash table keys.
 
-Nothing in =src/= constructs one. The routing and session paths pass session keys as plain strings, so the only callers of =lc_session_key_new()= are =lc_session_key_copy()= and =tests/test-session-key.c=. It is listed here because it exists and is public, not because it is on any live path -- and its thread component is a further reason people have read a thread as dividing a session, which it has never done. Treat a change to it as a change to nothing until something calls it.
+The routing and session paths pass session keys as plain strings. Since 0.30.18 one live path does build one: the router checks an explicit =session_key= with =lc_session_key_parse()= (channel to the first =:=, sender after the last, the room between, never a thread) and stores =lc_session_key_to_string()= of the result, which is the input again. Nothing else constructs one, and its thread component is still a reason people have read a thread as dividing a session, which it has never done.
 
 *LcSessionManager* -- Hash table (=gchar* -> LcSession*=) with:
+
+- Dropping one session by key (=lc_session_manager_drop()=, since
+  0.30.18; the clawtilla channel's =chat.session_drop=).  Unlike
+  =lc_session_manager_remove()=, which the lifecycle uses and which keeps
+  the stored row as history, a drop forgets everything: the live session
+  (and its per-login CLI session ids), a parked conversation, the archive
+  entries under the key, and the stored row -- scrubbed to an inactive
+  tombstone at a new persist generation, so a save already snapshotted
+  cannot write it back.  A session in use (the same test eviction uses)
+  is refused with =LC_SESSION_DROP_BUSY= and nothing changes; no such
+  session is =LC_SESSION_DROP_ABSENT=, which is not an error.
 
 - Maximum session limit enforcement: at the limit the least recently used
   session that nothing is using -- no turn running or queued, held by

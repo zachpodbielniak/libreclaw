@@ -535,6 +535,227 @@ test_router_session_peer_without_room_keys_the_dm(void)
 }
 
 /* ========================================================================= */
+/* Explicit session keys (VENTURE #153)                                      */
+/* ========================================================================= */
+
+/*
+ * A clawtilla message with a session_key: the explicit key and the key
+ * the router would have derived without it.
+ */
+static LcInboundMessage *
+explicit_message(const gchar *channel, const gchar *room,
+                 const gchar *session_key)
+{
+    LcInboundMessage *msg;
+
+    msg = lc_inbound_message_new(channel, "operator", NULL, room, NULL,
+                                 "hello", 0);
+    lc_inbound_message_set_session_key(msg, session_key);
+    return msg;
+}
+
+/**
+ * test_router_explicit_key_wins_in_every_mode:
+ *
+ * R1.  The key is returned verbatim in all three modes -- agent mode
+ * included, which would otherwise collapse every room on the channel
+ * into one `clawtilla:agent` session.
+ */
+static void
+test_router_explicit_key_wins_in_every_mode(void)
+{
+    static const LcRoutingMode modes[] = {
+        LC_ROUTING_MODE_SENDER_ROOM,
+        LC_ROUTING_MODE_ROOM,
+        LC_ROUTING_MODE_AGENT
+    };
+    const gchar *wanted = "clawtilla:session:chief:01m9a:operator";
+    guint i;
+
+    for (i = 0; i < G_N_ELEMENTS(modes); i++) {
+        g_autoptr(LcRouter) router = lc_router_new(modes[i]);
+        g_autoptr(LcInboundMessage) msg = NULL;
+        g_autofree gchar *key = NULL;
+
+        msg = explicit_message("clawtilla", "session:chief:01m9a", wanted);
+        key = lc_router_resolve_session_key(router, msg);
+        g_assert_cmpstr(key, ==, wanted);
+    }
+
+    /* Even with a session_peer, and without a room */
+    {
+        g_autoptr(LcRouter) router = lc_router_new(LC_ROUTING_MODE_AGENT);
+        g_autoptr(LcInboundMessage) msg = NULL;
+        g_autofree gchar *key = NULL;
+
+        msg = explicit_message("clawtilla", NULL, wanted);
+        lc_inbound_message_set_session_peer(msg, "someone-else");
+        key = lc_router_resolve_session_key(router, msg);
+        g_assert_cmpstr(key, ==, wanted);
+    }
+}
+
+/**
+ * test_router_agent_mode_explicit_keys_are_distinct:
+ *
+ * R1.  Two session rooms on one agent in agent mode are two sessions,
+ * and the agent's main conversation -- a message with no key -- is
+ * still the one `clawtilla:agent` session it was.
+ */
+static void
+test_router_agent_mode_explicit_keys_are_distinct(void)
+{
+    g_autoptr(LcRouter) router = lc_router_new(LC_ROUTING_MODE_AGENT);
+    g_autoptr(LcInboundMessage) a = NULL;
+    g_autoptr(LcInboundMessage) b = NULL;
+    g_autoptr(LcInboundMessage) main_msg = NULL;
+    g_autofree gchar *key_a = NULL;
+    g_autofree gchar *key_b = NULL;
+    g_autofree gchar *key_main = NULL;
+
+    a = explicit_message("clawtilla", "session:chief:01a",
+                         "clawtilla:session:chief:01a:operator");
+    b = explicit_message("clawtilla", "session:chief:01b",
+                         "clawtilla:session:chief:01b:operator");
+    main_msg = lc_inbound_message_new("clawtilla", "operator", NULL,
+                                      "dm:chief:operator", NULL, "hi", 0);
+
+    key_a = lc_router_resolve_session_key(router, a);
+    key_b = lc_router_resolve_session_key(router, b);
+    key_main = lc_router_resolve_session_key(router, main_msg);
+
+    g_assert_cmpstr(key_a, !=, key_b);
+    g_assert_cmpstr(key_main, ==, "clawtilla:agent");
+    g_assert_cmpstr(key_a, !=, key_main);
+}
+
+/**
+ * test_router_explicit_key_from_another_channel:
+ *
+ * R2.  A Matrix user must not choose a session: a key on any other
+ * channel's message is ignored, with a warning naming the channel, and
+ * the message routes exactly as it would without one.
+ */
+static void
+test_router_explicit_key_from_another_channel(void)
+{
+    g_autoptr(LcRouter) router = lc_router_new(LC_ROUTING_MODE_AGENT);
+    g_autoptr(LcInboundMessage) msg = NULL;
+    g_autofree gchar *key = NULL;
+
+    msg = explicit_message("matrix", "!ops:example.org",
+                           "clawtilla:session:chief:01a:operator");
+
+    g_test_expect_message(G_LOG_DOMAIN, G_LOG_LEVEL_WARNING,
+                          "*session_key*channel 'matrix'*only the clawtilla "
+                          "channel may name a session*");
+    key = lc_router_resolve_session_key(router, msg);
+    g_test_assert_expected_messages();
+
+    g_assert_cmpstr(key, ==, "matrix:agent");
+
+    /*
+     * And a key naming a Matrix session, on a Matrix message: well
+     * formed, consistent with its own channel, and still refused -- the
+     * channel gate is what stops it, not the key's shape.
+     */
+    {
+        g_autoptr(LcInboundMessage) own = NULL;
+        g_autofree gchar *own_key = NULL;
+
+        own = explicit_message("matrix", "!ops:example.org",
+                               "matrix:!other:example.org:@eve:example.org");
+
+        g_test_expect_message(G_LOG_DOMAIN, G_LOG_LEVEL_WARNING,
+                              "*session_key*channel 'matrix'*only the "
+                              "clawtilla channel may name a session*");
+        own_key = lc_router_resolve_session_key(router, own);
+        g_test_assert_expected_messages();
+
+        g_assert_cmpstr(own_key, ==, "matrix:agent");
+    }
+}
+
+/**
+ * test_router_explicit_key_that_does_not_parse:
+ *
+ * A key the daemon set and the router could not read is said out loud
+ * and the message falls back to normal resolution -- never silently
+ * ignored, and never a session of its own under a malformed key.
+ */
+static void
+test_router_explicit_key_that_does_not_parse(void)
+{
+    g_autoptr(LcRouter) router = lc_router_new(LC_ROUTING_MODE_SENDER_ROOM);
+    g_autoptr(LcInboundMessage) msg = NULL;
+    g_autofree gchar *key = NULL;
+
+    msg = explicit_message("clawtilla", "dm:chief:operator", "clawtilla:agent");
+
+    g_test_expect_message(G_LOG_DOMAIN, G_LOG_LEVEL_WARNING,
+                          "*ignoring session_key*not channel:room:sender*");
+    key = lc_router_resolve_session_key(router, msg);
+    g_test_assert_expected_messages();
+
+    g_assert_cmpstr(key, ==, "clawtilla:dm:chief:operator:operator");
+}
+
+/**
+ * test_router_explicit_key_naming_another_channel:
+ *
+ * The daemon may name its own sessions only.  A key whose channel part
+ * is Matrix would let the link reach a Matrix room's conversation
+ * without the inject gate, so it is refused like any bad key.
+ */
+static void
+test_router_explicit_key_naming_another_channel(void)
+{
+    g_autoptr(LcRouter) router = lc_router_new(LC_ROUTING_MODE_AGENT);
+    g_autoptr(LcInboundMessage) msg = NULL;
+    g_autofree gchar *key = NULL;
+
+    msg = explicit_message("clawtilla", "dm:chief:operator",
+                           "matrix:!ops:example.org:@zach:example.org");
+
+    g_test_expect_message(G_LOG_DOMAIN, G_LOG_LEVEL_WARNING,
+                          "*names a session on channel 'matrix'*");
+    key = lc_router_resolve_session_key(router, msg);
+    g_test_assert_expected_messages();
+
+    g_assert_cmpstr(key, ==, "clawtilla:agent");
+}
+
+/**
+ * test_router_explicit_key_survives_derivation:
+ *
+ * The app copies and rebuilds a message between the channel and the
+ * router (hooks, STT, directive stripping).  A key dropped on the way
+ * would pass every direct router test and still route into the main
+ * session in the product.
+ */
+static void
+test_router_explicit_key_survives_derivation(void)
+{
+    g_autoptr(LcInboundMessage) msg = NULL;
+    g_autoptr(LcInboundMessage) copy = NULL;
+    g_autoptr(LcInboundMessage) rewritten = NULL;
+
+    msg = explicit_message("clawtilla", "session:chief:01a",
+                           "clawtilla:session:chief:01a:operator");
+    copy = lc_inbound_message_copy(msg);
+    rewritten = lc_inbound_message_with_body(msg, "[Transcribed audio]: hi");
+
+    g_assert_cmpstr(lc_inbound_message_get_session_key(copy), ==,
+                    "clawtilla:session:chief:01a:operator");
+    g_assert_cmpstr(lc_inbound_message_get_session_key(rewritten), ==,
+                    "clawtilla:session:chief:01a:operator");
+
+    /* And unset is unset */
+    lc_inbound_message_set_session_key(msg, NULL);
+    g_assert_null(lc_inbound_message_get_session_key(msg));
+}
+
+/* ========================================================================= */
 /* main                                                                      */
 /* ========================================================================= */
 
@@ -582,6 +803,20 @@ main(int argc, char *argv[])
                     test_router_session_peer_survives_a_copy);
     g_test_add_func("/router/session-peer-without-room-keys-the-dm",
                     test_router_session_peer_without_room_keys_the_dm);
+
+    /* explicit session keys (VENTURE #153) */
+    g_test_add_func("/router/explicit-key-wins-in-every-mode",
+                    test_router_explicit_key_wins_in_every_mode);
+    g_test_add_func("/router/agent-mode-explicit-keys-are-distinct",
+                    test_router_agent_mode_explicit_keys_are_distinct);
+    g_test_add_func("/router/explicit-key-from-another-channel",
+                    test_router_explicit_key_from_another_channel);
+    g_test_add_func("/router/explicit-key-that-does-not-parse",
+                    test_router_explicit_key_that_does_not_parse);
+    g_test_add_func("/router/explicit-key-naming-another-channel",
+                    test_router_explicit_key_naming_another_channel);
+    g_test_add_func("/router/explicit-key-survives-derivation",
+                    test_router_explicit_key_survives_derivation);
 
     return g_test_run();
 }

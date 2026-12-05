@@ -1249,6 +1249,138 @@ lc_session_manager_remove(
     session_schedule_retry(self);
 }
 
+static gint64 session_bump_generation(LcSessionManager *self);
+
+/*
+ * Remove every archived conversation filed under @session_key.
+ * Returns how many there were.
+ */
+static guint
+session_archive_drop_key(LcSessionManager *self, const gchar *session_key)
+{
+    guint i = 0;
+    guint dropped = 0;
+
+    while (i < self->session_archive->len) {
+        LcArchivedSession *a;
+
+        a = (LcArchivedSession *)g_ptr_array_index(self->session_archive, i);
+        if (g_strcmp0(a->key, session_key) == 0) {
+            g_ptr_array_remove_index(self->session_archive, i);
+            dropped++;
+            continue;
+        }
+        i++;
+    }
+
+    return dropped;
+}
+
+/*
+ * lc_session_manager_drop:
+ * @self: an #LcSessionManager
+ * @session_key: the session to forget
+ * @reason: (out) (optional) (transfer none): why nothing was dropped
+ * @error: (nullable): return location for a storage #GError
+ *
+ * See the header.  The order matters in two places.
+ *
+ * The busy check comes before anything is touched, so a refusal changes
+ * nothing.  It is the same test eviction uses: a turn running or queued,
+ * or anybody but this manager holding the session -- lc-app holds it
+ * while the guardian judges a message, and a session dropped in that
+ * window would run its turn outside the table, resuming the very
+ * conversation it was told to forget.
+ *
+ * Memory goes before storage.  The live session is freed here, and the
+ * CLI session ids of every login it used (LcSession's session_ids) go
+ * with it; nothing else holds them.  The database is then scrubbed at a
+ * generation newer than any save already snapshotted, so a save in
+ * flight cannot write the conversation back.  In file mode sessions.yaml
+ * is rewritten from what is left in memory.
+ *
+ * Returns: %TRUE if a session was dropped
+ *
+ * Since: 0.30.18
+ */
+gboolean
+lc_session_manager_drop(
+    LcSessionManager  *self,
+    const gchar       *session_key,
+    const gchar      **reason,
+    GError           **error
+){
+    LcSession *session;
+    gboolean   found = FALSE;
+    gboolean   stored = FALSE;
+    gboolean   ok = TRUE;
+    guint      archived;
+
+    if (reason != NULL)
+        *reason = NULL;
+
+    g_return_val_if_fail(LC_IS_SESSION_MANAGER(self), FALSE);
+    g_return_val_if_fail(session_key != NULL, FALSE);
+
+    /* ---- Refuse a session in use, before touching anything ---- */
+    session = lc_session_manager_get(self, session_key);
+    if (session != NULL && !session_is_evictable(session)) {
+        g_message("Session '%s': drop refused, a turn is running or "
+                  "about to", session_key);
+        if (reason != NULL)
+            *reason = LC_SESSION_DROP_BUSY;
+        return FALSE;
+    }
+
+    /* ---- Memory: live, parked, the use stamp and the archive ---- */
+    if (session != NULL) {
+        g_hash_table_remove(self->sessions, session_key);
+        found = TRUE;
+    }
+    if (g_hash_table_remove(self->parked, session_key))
+        found = TRUE;
+    g_hash_table_remove(self->used, session_key);
+
+    archived = session_archive_drop_key(self, session_key);
+    if (archived > 0)
+        found = TRUE;
+
+    /* ---- Storage: the database, or sessions.yaml ---- */
+    if (self->database != NULL && lc_database_is_open(self->database)) {
+        gint64 generation = session_bump_generation(self);
+
+        ok = lc_database_drop_session_generation(self->database, session_key,
+                                                 generation, &stored, error);
+        if (stored)
+            found = TRUE;
+    } else if (found && self->persist_dir != NULL) {
+        ok = lc_session_manager_save_sessions(self, error);
+    }
+
+    if (found) {
+        g_info("Session dropped: '%s' (%u archived with it; %u remaining)",
+               session_key, archived, g_hash_table_size(self->sessions));
+        g_signal_emit(self, sm_signals[SIGNAL_SESSION_REMOVED], 0,
+                      session_key);
+        /* Its slot is free: a waiter may take it */
+        session_schedule_retry(self);
+    }
+
+    if (!ok) {
+        if (reason != NULL)
+            *reason = LC_SESSION_DROP_FAILED;
+        return FALSE;
+    }
+
+    if (!found) {
+        if (reason != NULL)
+            *reason = LC_SESSION_DROP_ABSENT;
+        return FALSE;
+    }
+
+    return TRUE;
+}
+
 /*
  * lc_session_manager_reap_expired:
  * @self: an #LcSessionManager

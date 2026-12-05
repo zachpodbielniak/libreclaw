@@ -144,4 +144,52 @@ void
 lc_clawtilla_channel_send_failover(LcClawtillaChannel *self,
                                    JsonObject         *payload);
 
+/**
+ * LcClawtillaSessionDropFunc:
+ * @channel: the channel the request arrived on
+ * @session_key: the session the daemon asked to drop
+ * @reason: (out) (transfer none): when nothing was dropped, why -- one of
+ *   the LC_SESSION_DROP_* reasons
+ * @error: (nullable): return location for a #GError, set with reason
+ *   %LC_SESSION_DROP_FAILED
+ * @user_data: (closure): the data given with the function
+ *
+ * Drops one session for a `chat.session_drop` request.  The app installs
+ * one that calls lc_session_manager_drop().
+ *
+ * Returns: %TRUE if a session was dropped
+ *
+ * Since: 0.30.18
+ */
+typedef gboolean (*LcClawtillaSessionDropFunc)(LcClawtillaChannel  *channel,
+                                               const gchar         *session_key,
+                                               const gchar        **reason,
+                                               GError             **error,
+                                               gpointer             user_data);
+
+/**
+ * lc_clawtilla_channel_set_session_drop_func:
+ * @self: an #LcClawtillaChannel
+ * @func: (nullable) (scope notified) (closure user_data) (destroy notify):
+ *   what answers a `chat.session_drop`, or %NULL for none
+ * @user_data: data for @func
+ * @notify: (nullable): frees @user_data when @func is replaced or the
+ *   channel is finalized
+ *
+ * Every `chat.session_drop` the daemon sends is answered with one
+ * `chat.session_dropped` echoing its envelope id: `{session_key,
+ * dropped, reason?, error?}`.  Without a function the answer is
+ * `dropped: false, reason: "unsupported"`, so a daemon is never left
+ * waiting.  A request without a usable key -- missing, not a string, or
+ * not one of this channel's own sessions (`clawtilla:...`) -- is answered
+ * `reason: "invalid"` without calling @func.
+ *
+ * Since: 0.30.18
+ */
+void
+lc_clawtilla_channel_set_session_drop_func(LcClawtillaChannel         *self,
+                                           LcClawtillaSessionDropFunc  func,
+                                           gpointer                    user_data,
+                                           GDestroyNotify              notify);
+
 G_END_DECLS

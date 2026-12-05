@@ -62,6 +62,8 @@ Receivers must *tolerate unknown fields* at the top level for forward compatibil
 |           | =mcp.notify=                    | both      | JSON-RPC notification                         |
 |           | =mcp.endpoints_changed=         | C → S     | Host re-broadcasts its endpoint roster        |
 |           | =chat.steered=                  | C → S     | What became of a =chat.message_in= that asked to steer (since 0.30.0) |
+|           | =chat.session_drop=             | S → C     | Forget one session by key (since 0.30.18) |
+|           | =chat.session_dropped=          | C → S     | The answer to a =chat.session_drop=, echoing its envelope =id= (since 0.30.18) |
 | agent.*   | =agent.failover=                | C → S     | The agent moved to a fallback backend, or came back (since 0.29.0); or every turn is refused and it is held (since 0.30.16) |
 
 *** =agent.failover= payload (the clawtilla channel, since 0.29.0)
@@ -99,11 +101,16 @@ The payload has =state=, =reason=, =reset_at= and =retry_at= (the reset when the
 | =message_id=   | string  | The daemon's id for the message (since 0.30.0). What =chat.steered= names. |
 | =steer=        | boolean | Ask for the message to be handed to the turn its session is already running instead of queued behind it (since 0.30.0). Honoured only with a =message_id=, and only from an agent whose =control.hello= listed ="steer"= in =features=. See "Steering" below. |
 | =channel=      | string  | Run the message in *another channel's* conversation: the turn uses that channel's session for =room_id= (keyed on =session_peer=) and its reply is posted there. Honoured only for a channel listed in =channels.clawtilla.inject_channels=; otherwise the message is dropped with a warning. Never steers, and never honours an =$OVERRIDE=. Since 0.30.4. |
+| =session_key=  | string  | The session the message belongs to, named outright (since 0.30.18). The router uses it verbatim, before the routing mode is consulted -- under =routing_mode: agent= too, which would otherwise put the message in the one =clawtilla:agent= session. The form is =clawtilla:<room>:<sender>= (=lc_session_key_parse()=: channel up to the first =:=, sender after the last, the room everything between, so the room may hold colons). A key that does not parse, or names another channel's session, is ignored with a warning and the message routes as if it had none. Ignored, with a warning naming the channel, on a message that also carries =channel=: only this link's own conversations may name a session. A member that is not a string is a warning, not an error. Absent: routing is exactly as before. |
 
 *** =control.hello= =features= (the clawtilla channel, since 0.30.0)
 A list of what this build does beyond the protocol version, by name. ="steer"= means a =chat.message_in= may carry =steer: true= and every one that does is answered with exactly one =chat.steered=. A daemon must not ask an agent that did not list it: an older agent takes the message as an ordinary turn and never answers, so the daemon would hold the message's description waiting for an answer that does not come.
 
 ="inject"= (since 0.30.4) means a =chat.message_in= may carry =channel=. A daemon uses it to hand an agent the answer to something it asked a teammate *in the conversation it asked from* when that conversation is on another channel -- a Matrix room -- so the turn runs with that conversation behind it and answers in that room. Sent to an older agent the field is ignored and the message runs on the link, so a daemon must check for the feature first.
+
+="session_key"= (since 0.30.18) means a =chat.message_in= may carry =session_key= and the turn runs in exactly that session. Sent to an older agent the member is ignored and the message runs in whatever session the routing mode gives -- under agent mode, the agent's main conversation, with everything else it has -- so a daemon must check first.
+
+="session_drop"= (since 0.30.18) means the agent answers every =chat.session_drop= with one =chat.session_dropped=. An older agent ignores the frame and never answers.
 
 *** What a turn tells the daemon about its conversation
 Each turn exports three variables to the AI CLI, and through it to the daemon's tools: =CLAWTILLA_ROOM_ID= (the room), and since 0.30.4 =CLAWTILLA_CHANNEL_ID= (the channel the room is on) and =CLAWTILLA_SESSION_PEER= (the counterparty the session is keyed on: the message's =session_peer=, or its sender). A room id alone does not name a session -- under the default routing a Matrix room is one session per sender -- so the last two are what let a daemon name this conversation again in a later =channel= frame.
@@ -127,6 +134,47 @@ The channels a =chat.message_in= may name. Empty (the default) refuses all of th
 | =asked=      | bool   | Whether the running turn's engine was asked. =false= for a refusal decided before asking (and for an answer from the journal): a refused message was queued the moment it arrived, in arrival order. =true= for the engine's answer: a refused message joins the queue's tail, behind anything that arrived while the engine was deciding. A daemon that keeps its own list in the session's queue order reads its position from this. |
 
 A =refused= answer is sent *before* the message is queued, so on the one ordered socket it always precedes the =chat.typing= that starts the message's own turn. A message steered once and delivered again -- either end restarted, or a rescue handed the turn it joined back to be rerun -- is answered from the steer journal with its first outcome (=asked: false=) and is not delivered twice, whether or not the new delivery asks to steer: the conversation the CLI resumes already holds the words.
+
+*** =chat.session_drop= / =chat.session_dropped= (the clawtilla channel, since 0.30.18)
+The daemon forgets one of an agent's sessions -- a clawtilla session room's conversation, say -- without touching the others. Request:
+
+#+begin_src json
+{"v": 1, "kind": "chat.session_drop", "id": "d-17",
+ "payload": {"session_key": "clawtilla:session:chief:01m9a:operator"}}
+#+end_src
+
+| Member        | Type   | Meaning |
+|---------------+--------+---------|
+| =session_key= | string | The session to forget. Must be one of this link's own sessions: =clawtilla:= followed by something (the agent-mode main session =clawtilla:agent= included). Anything else -- missing, not a string, another channel's key -- is answered =invalid= and nothing is touched. |
+
+What a drop removes (=lc_session_manager_drop()=):
+
+- the live =LcSession=, and with it the CLI session id of every login it used (=session_ids=; nothing else holds them);
+- a parked conversation under the key (one the session limit set aside);
+- every archived conversation under the key (=!sessions= / =!switch_session= entries);
+- the stored row, SQLite or PostgreSQL: scrubbed to a tombstone -- the key, inactive, at a new persist generation, with no AI session id, sender, room, preview or clocks -- and the key's =archived_sessions= rows deleted, in one transaction;
+- the key's entry in =sessions.yaml=, which in file mode is rewritten from what is left in memory.
+
+It is a tombstone rather than a =DELETE= because session saves are snapshotted on the main thread and written by a worker: a save snapshotted before the drop and written after it would, against no row at all, insert the conversation back as active, and the next restart would resume it. Against the tombstone its older generation loses. The archive generation moves on for the same reason. Every other session, the agent-mode main one included, is untouched.
+
+The key's next message starts a new session and a new CLI conversation -- no =--resume= of the dropped id -- live and after a restart.
+
+Answer, one per request, with the request's envelope =id=:
+
+#+begin_src json
+{"v": 1, "kind": "chat.session_dropped", "id": "d-17",
+ "payload": {"session_key": "clawtilla:session:chief:01m9a:operator",
+             "dropped": false, "reason": "busy"}}
+#+end_src
+
+| Member        | Type    | Meaning |
+|---------------+---------+---------|
+| =session_key= | string  | The key asked about (absent only when the request had no usable one). |
+| =dropped=     | boolean | =true= when a session was dropped. |
+| =reason=      | string  | Only when =dropped= is =false=. =absent=: there was no such session -- nothing live, parked, archived or stored. Not a failure: the key is already in the state a drop leaves. =busy=: the session has a turn running or queued, or is held for one about to be queued; nothing was changed; ask again after the turn. =invalid=: no usable key. =unsupported=: the agent has no session manager to drop from. =failed=: storage failed (=error= says how); the session has already left memory, the stored copy may remain. |
+| =error=       | string  | The storage error, with =failed=. |
+
+Every drop is audited (=session_dropped=, with the outcome as detail).
 
 *** Steering
 A message for a session whose turn is running normally waits in the session's queue and becomes the next turn. With =steer: true= the session hands it to the running turn instead, through ai-glib's =AiSteerable= (=docs/steering.org= in ai-glib), at the next point the engine accepts input --- before its next model call, or the top of the next round of its tool loop. Nothing is killed or restarted.

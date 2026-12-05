@@ -2049,6 +2049,117 @@ sqlite_deactivate_session_generation(
     return TRUE;
 }
 
+/*
+ * One prepared statement with the key bound at ?1 and, when @generation
+ * is above zero, the generation at ?2.  Run inside the drop's
+ * transaction; the caller rolls back on failure.
+ */
+static gboolean
+sqlite_drop_step(sqlite3 *db, const gchar *sql, const gchar *session_key,
+                 gint64 generation, const gchar *context, GError **error)
+{
+    sqlite3_stmt *stmt = NULL;
+    gint          rc;
+
+    rc = sqlite3_prepare_v2(db, sql, -1, &stmt, NULL);
+    if (rc != SQLITE_OK)
+        return set_sqlite_error(error, db, context);
+
+    sqlite3_bind_text(stmt, 1, session_key, -1, SQLITE_TRANSIENT);
+    if (generation > 0)
+        sqlite3_bind_int64(stmt, 2, generation);
+
+    rc = sqlite3_step(stmt);
+    sqlite3_finalize(stmt);
+
+    if (rc != SQLITE_DONE)
+        return set_sqlite_error(error, db, context);
+
+    return TRUE;
+}
+
+/*
+ * Drop one session (Since 0.30.18).  See lc_database_drop_session_generation()
+ * for why the row is scrubbed to a tombstone rather than deleted.  One
+ * IMMEDIATE transaction: whether the row was active, the scrub, the
+ * archived rows and the archive generation move together.  The vfunc
+ * wrapper holds the connection mutex; sqlite_exec() is the unlocked body.
+ */
+static gboolean
+sqlite_drop_session_generation(
+    LcDatabase  *base,
+    const gchar *session_key,
+    gint64       generation,
+    gboolean    *existed,
+    GError     **error
+){
+    LcSqliteDatabase *self = LC_SQLITE_DATABASE(base);
+    sqlite3_stmt     *stmt = NULL;
+    gint              rc;
+
+    g_return_val_if_fail(self->db != NULL, FALSE);
+
+    *existed = FALSE;
+
+    if (!sqlite_exec(base, "BEGIN IMMEDIATE", error))
+        return FALSE;
+
+    /* Was there a conversation to drop?  Read before the scrub. */
+    rc = sqlite3_prepare_v2(self->db,
+        "SELECT active FROM sessions WHERE session_key = ?",
+        -1, &stmt, NULL);
+    if (rc != SQLITE_OK) {
+        set_sqlite_error(error, self->db, "drop_session read prepare");
+        sqlite_rollback(self->db);
+        return FALSE;
+    }
+    sqlite3_bind_text(stmt, 1, session_key, -1, SQLITE_TRANSIENT);
+    rc = sqlite3_step(stmt);
+    if (rc == SQLITE_ROW)
+        *existed = sqlite3_column_int(stmt, 0) != 0;
+    sqlite3_finalize(stmt);
+    if (rc != SQLITE_ROW && rc != SQLITE_DONE) {
+        set_sqlite_error(error, self->db, "drop_session read step");
+        sqlite_rollback(self->db);
+        return FALSE;
+    }
+
+    /* The tombstone: the key and the generation, nothing else. */
+    if (!sqlite_drop_step(self->db,
+            "INSERT INTO sessions "
+            "(session_key, ai_session_id, active, generation) "
+            "VALUES (?1, '', 0, ?2) "
+            "ON CONFLICT(session_key) DO UPDATE SET "
+            "  ai_session_id  = '', "
+            "  sender         = NULL, "
+            "  channel        = NULL, "
+            "  room           = NULL, "
+            "  prompt_preview = NULL, "
+            "  created_at     = NULL, "
+            "  last_activity  = NULL, "
+            "  active         = 0, "
+            "  generation     = excluded.generation "
+            "WHERE COALESCE(sessions.generation, 0) < excluded.generation",
+            session_key, generation, "drop_session scrub", error) ||
+        !sqlite_drop_step(self->db,
+            "DELETE FROM archived_sessions WHERE key = ?1",
+            session_key, 0, "drop_session archive", error) ||
+        !sqlite_write_archive_generation(self->db, generation, error))
+    {
+        sqlite_rollback(self->db);
+        *existed = FALSE;
+        return FALSE;
+    }
+
+    if (!sqlite_exec(base, "COMMIT", error)) {
+        sqlite_rollback(self->db);
+        *existed = FALSE;
+        return FALSE;
+    }
+
+    return TRUE;
+}
+
 static gboolean
 sqlite_persist_generation_floor(
     LcDatabase *base,
@@ -2252,6 +2363,26 @@ sqlite_deactivate_session_generation_locked(
 
     sqlite_lock(self);
     result = sqlite_deactivate_session_generation(base, session_key, generation, error);
+    sqlite_unlock(self);
+    return result;
+}
+
+
+static gboolean
+sqlite_drop_session_generation_locked(
+    LcDatabase  *base,
+    const gchar *session_key,
+    gint64       generation,
+    gboolean    *existed,
+    GError     **error
+)
+{
+    LcSqliteDatabase *self = LC_SQLITE_DATABASE(base);
+    gboolean result = FALSE;
+
+    sqlite_lock(self);
+    result = sqlite_drop_session_generation(base, session_key, generation,
+                                            existed, error);
     sqlite_unlock(self);
     return result;
 }
@@ -2794,6 +2925,8 @@ lc_sqlite_database_iface_init(LcDatabaseInterface *iface)
     iface->persist_generation_floor = sqlite_persist_generation_floor_locked;
     iface->replace_archived_generation =
         sqlite_replace_archived_generation_locked;
+    iface->drop_session_generation =
+        sqlite_drop_session_generation_locked;
 
     iface->save_archived_session    = sqlite_save_archived_session_locked;
     iface->load_archived_sessions   = sqlite_load_archived_sessions_locked;

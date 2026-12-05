@@ -136,6 +136,41 @@ guint          lc_session_key_hash(const LcSessionKey *key);
 gboolean       lc_session_key_equal(const LcSessionKey *a,
                                     const LcSessionKey *b);
 
+/**
+ * LC_SESSION_KEY_MAX_LENGTH:
+ *
+ * The longest string lc_session_key_parse() accepts, in bytes.  A key
+ * is stored in every session row and file entry, so one that arrived
+ * on the wire is bounded.
+ *
+ * Since: 0.30.18
+ */
+#define LC_SESSION_KEY_MAX_LENGTH (1024)
+
+/**
+ * lc_session_key_parse:
+ * @string: (nullable): a key in the form `channel:room:sender`
+ * @error: (nullable): return location for a #GError
+ *
+ * Parses the string form lc_session_key_to_string() writes for a key
+ * with no thread.  The channel is everything before the first ':', the
+ * sender everything after the last one, and the room everything in
+ * between, so a room may itself contain ':' (`session:chief:01abc`, a
+ * Matrix `!id:server`).  A thread cannot be told apart from a room
+ * written that way, so the parsed key never has one, and
+ * lc_session_key_to_string() of the result is @string again.
+ *
+ * Refused, with %LC_ERROR_CONFIG_INVALID: %NULL, a string longer than
+ * %LC_SESSION_KEY_MAX_LENGTH, invalid UTF-8, a control character, fewer
+ * than two ':', or an empty channel, room or sender.
+ *
+ * Returns: (transfer full) (nullable): the key, or %NULL with @error set
+ *
+ * Since: 0.30.18
+ */
+LcSessionKey * lc_session_key_parse(const gchar  *string,
+                                    GError      **error);
+
 G_DEFINE_AUTOPTR_CLEANUP_FUNC(LcSessionKey, lc_session_key_free)
 
 G_END_DECLS

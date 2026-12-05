@@ -1135,7 +1135,7 @@ Controls AI session lifecycle and persistence.
 | =max_sessions=          | integer         | no       | =10=            | Maximum number of live AI sessions. At the limit, a new session key parks the least recently used idle session (no turn running or queued) to make room; the parked conversation is saved and resumed when its key speaks again. A parked conversation expires under =timeout_minutes= as it would have live. A channel message that finds every session busy waits for a slot instead of being dropped. Other callers -- cron, webhooks, heartbeat, the dashboard and the API -- still skip or refuse when every session is busy. |
 | =timeout_minutes=       | integer         | no       | =30=            | Inactivity timeout in minutes. Sessions with no activity for this long are reaped (closed and removed). The reaper runs every 60 seconds. Set to =-1= to disable expiration (sessions never timeout). =0= expires anything already idle; it does not disable expiration. The clock is stored and restored, so a restart does not start it over. |
 | =persist_dir=           | string          | no       | ---             | Directory where =sessions.yaml= is stored for session persistence across restarts. Tilde-expanded. If omitted, sessions are not persisted.                                                                                                                                                |
-| =routing_mode=          | string          | no       | ="sender-room"= | Controls how messages are mapped to AI sessions. ="sender-room"= (also accepted as the legacy ="sender_room"=) creates one session per sender per room. ="room"= creates one shared session per room (all senders share it). ="agent"= creates a single session for the whole channel -- every room and every sender shares it, which is the right shape for an orchestrator carrying one operator's intent across many conversations, at the cost of processing one message at a time. DMs fall back to per-sender in the room modes; =agent= collapses them too. Unknown values warn and default to ="sender-room"=. Changing the mode changes every session key, so existing sessions are left behind (archived, not lost) and each conversation starts a fresh context once. |
+| =routing_mode=          | string          | no       | ="sender-room"= | Controls how messages are mapped to AI sessions. ="sender-room"= (also accepted as the legacy ="sender_room"=) creates one session per sender per room. ="room"= creates one shared session per room (all senders share it). ="agent"= creates a single session for the whole channel -- every room and every sender shares it, which is the right shape for an orchestrator carrying one operator's intent across many conversations, at the cost of processing one message at a time. DMs fall back to per-sender in the room modes; =agent= collapses them too. Unknown values warn and default to ="sender-room"=. Changing the mode changes every session key, so existing sessions are left behind (archived, not lost) and each conversation starts a fresh context once. A clawtilla message carrying an explicit =session_key= is not routed by the mode at all (since 0.30.18; see "Session Keys" below). |
 | =command_allowed_users= | list of strings | no       | ---             | Matrix user IDs allowed to run session management commands (=!list_sessions=, =!close_session=, =!switch_session=, =!rm_session=). If omitted, these commands are hidden and unavailable to all users.                                                                                    |
 | =watchdog_timeout_seconds= | integer | no | =0= (disabled) | Optional elapsed-time budget in seconds for an entire AI turn. A positive value cancels the turn and unwinds its worker so queued messages can drain. Measures duration even when output is arriving; choose a budget longer than legitimate work. Applies to all providers, including tmux. |
 | =max_wait_queue_depth= | integer | no | =32= | How many channel messages may wait when every session is busy. The newest past this depth is refused, not the oldest: the oldest has waited longest and keeps its place. =0= does not wait at all (the old drop) and still sends the notice. A negative value is rejected and the default is used. This is not =max_queue_depth=, which is the per-session message queue. |
@@ -1216,6 +1216,20 @@ sender in the key without changing who the message is from. The clawtilla
 channel uses it on system notices, so a task-settle notice resumes the
 conversation the delegation lives in instead of opening a session keyed
 on the system's own name.
+
+*An explicit key wins over every mode* (since 0.30.18). A message the
+clawtilla channel delivered with =session_key= (see
+[[file:bridge.org][bridge.org]], =chat.message_in=) is routed to that key
+verbatim, before =routing_mode= is consulted. This is how one agent in
+=agent= mode still holds several separate conversations: clawtilla's
+session rooms each send their own key, while the agent's main room sends
+none and keeps the one =channel:agent= session. The key must parse as
+=clawtilla:room:sender= (the room may hold colons); one that does not, one
+naming another channel's session, or one on any other channel's message --
+a Matrix user must not choose a session -- is ignored with a warning naming
+the channel, and the message routes as if it had none. Without a key,
+nothing above changes. =chat.session_drop= forgets one such session by its
+key.
 
 Key components:
 

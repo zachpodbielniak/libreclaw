@@ -129,6 +129,41 @@ void          lc_inbound_message_set_session_peer(LcInboundMessage *msg,
 const gchar * lc_inbound_message_get_session_peer(const LcInboundMessage *msg);
 
 /**
+ * lc_inbound_message_set_session_key:
+ * @msg: an #LcInboundMessage
+ * @session_key: (nullable): the session this message belongs to, in
+ *   lc_session_key_parse() form (`channel:room:sender`), or %NULL to let
+ *   the router derive one
+ *
+ * Names the session outright.  lc_router_resolve_session_key() returns
+ * it verbatim, before any routing mode is consulted -- agent mode
+ * included -- so one agent can hold any number of separate
+ * conversations a daemon keeps apart (clawtilla's session rooms).
+ *
+ * Only the clawtilla channel's own messages may carry one: the router
+ * ignores it, with a warning naming the channel, on a message from any
+ * other channel, so a Matrix user cannot choose a session.  A key that
+ * does not parse is likewise warned about and ignored.
+ *
+ * Like session_peer it affects routing only.
+ *
+ * Since: 0.30.18
+ */
+void          lc_inbound_message_set_session_key(LcInboundMessage *msg,
+                                                 const gchar      *session_key);
+
+/**
+ * lc_inbound_message_get_session_key:
+ * @msg: an #LcInboundMessage
+ *
+ * Returns: (transfer none) (nullable): the key set with
+ *   lc_inbound_message_set_session_key(), or %NULL
+ *
+ * Since: 0.30.18
+ */
+const gchar * lc_inbound_message_get_session_key(const LcInboundMessage *msg);
+
+/**
  * lc_inbound_message_set_model:
  * @msg: an #LcInboundMessage
  * @model: (nullable): the model the turn this message starts runs on, or

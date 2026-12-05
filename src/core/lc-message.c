@@ -22,6 +22,7 @@ struct _LcInboundMessage
     gchar     *thread_id;
     gchar     *body;
     gchar     *session_peer;
+    gchar     *session_key; /* the daemon's explicit key (Since 0.30.18) */
     gchar     *model;
     gboolean   overrides_refused;
     gchar     *message_id;  /* the sender's own id for it (Since 0.30.0) */
@@ -84,6 +85,7 @@ lc_inbound_message_copy(const LcInboundMessage *msg)
     }
 
     copy->session_peer = g_strdup(msg->session_peer);
+    copy->session_key = g_strdup(msg->session_key);
     copy->model = g_strdup(msg->model);
     copy->overrides_refused = msg->overrides_refused;
     copy->message_id = g_strdup(msg->message_id);
@@ -105,6 +107,7 @@ lc_inbound_message_free(LcInboundMessage *msg)
     g_free(msg->thread_id);
     g_free(msg->body);
     g_free(msg->session_peer);
+    g_free(msg->session_key);
     g_free(msg->model);
     g_free(msg->message_id);
     g_ptr_array_unref(msg->attachments);
@@ -209,6 +212,42 @@ lc_inbound_message_get_session_peer(const LcInboundMessage *msg)
 {
     g_return_val_if_fail(msg != NULL, NULL);
     return msg->session_peer;
+}
+
+/*
+ * lc_inbound_message_set_session_key:
+ * @msg: an #LcInboundMessage
+ * @session_key: (nullable): the session the message belongs to, or %NULL
+ *   to let the router derive one
+ *
+ * See the header.  Stored as given; lc_router_resolve_session_key() is
+ * what checks it, so a bad key is reported once, where it would be used.
+ *
+ * Since: 0.30.18
+ */
+void
+lc_inbound_message_set_session_key(LcInboundMessage *msg,
+                                   const gchar      *session_key)
+{
+    g_return_if_fail(msg != NULL);
+
+    g_free(msg->session_key);
+    msg->session_key = g_strdup(session_key);
+}
+
+/*
+ * lc_inbound_message_get_session_key:
+ * @msg: an #LcInboundMessage
+ *
+ * Returns: (transfer none) (nullable): the explicit session key, or %NULL
+ *
+ * Since: 0.30.18
+ */
+const gchar *
+lc_inbound_message_get_session_key(const LcInboundMessage *msg)
+{
+    g_return_val_if_fail(msg != NULL, NULL);
+    return msg->session_key;
 }
 
 void

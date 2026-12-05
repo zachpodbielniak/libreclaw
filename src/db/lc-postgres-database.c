@@ -2112,6 +2112,130 @@ postgres_deactivate_session_generation(
     return TRUE;
 }
 
+/*
+ * One parameterised statement inside the drop's transaction.  Caller
+ * holds self->lock and rolls back on failure.
+ */
+static gboolean
+pg_drop_step(LcPostgresDatabase *self, const gchar *sql, gint n_params,
+             const gchar *const *params, ExecStatusType want,
+             PGresult **out_res, const gchar *context, GError **error)
+{
+    PGresult *res;
+
+    res = pg_exec_params_in_txn(self, sql, n_params, NULL, params, NULL,
+                                NULL, 0);
+    if (PQresultStatus(res) != want) {
+        set_pg_error(error, self->conn, context);
+        PQclear(res);
+        return FALSE;
+    }
+    if (!pg_require_intrans(self, context, error)) {
+        PQclear(res);
+        return FALSE;
+    }
+
+    if (out_res != NULL)
+        *out_res = res;
+    else
+        PQclear(res);
+    return TRUE;
+}
+
+/*
+ * Drop one session (Since 0.30.18).  The same three steps as the SQLite
+ * backend, in one transaction: read whether the row is active, scrub it
+ * to a tombstone at @generation, delete its archived rows and move the
+ * archive generation.  See lc_database_drop_session_generation() for why
+ * it is a tombstone and not a DELETE.
+ */
+static gboolean
+postgres_drop_session_generation(
+    LcDatabase  *base,
+    const gchar *session_key,
+    gint64       generation,
+    gboolean    *existed,
+    GError     **error
+){
+    LcPostgresDatabase *self = LC_POSTGRES_DATABASE(base);
+    PGresult           *res = NULL;
+    g_autofree gchar   *generation_str = NULL;
+    const gchar        *params[2];
+
+    g_return_val_if_fail(self->conn != NULL, FALSE);
+
+    *existed = FALSE;
+    generation_str = g_strdup_printf("%" G_GINT64_FORMAT, generation);
+    params[0] = session_key;
+    params[1] = generation_str;
+
+    g_mutex_lock(&self->lock);
+
+    /* Reconnect is allowed before BEGIN.  Not after it. */
+    res = pg_exec(self, "BEGIN");
+    if (PQresultStatus(res) != PGRES_COMMAND_OK) {
+        set_pg_error(error, self->conn, "drop_session begin");
+        PQclear(res);
+        g_mutex_unlock(&self->lock);
+        return FALSE;
+    }
+    PQclear(res);
+    res = NULL;
+
+    /* Was there a conversation to drop?  Read before the scrub. */
+    if (!pg_require_intrans(self, "drop_session begin", error) ||
+        !pg_drop_step(self,
+            "SELECT active FROM sessions WHERE session_key = $1",
+            1, params, PGRES_TUPLES_OK, &res, "drop_session read", error))
+        goto fail;
+
+    if (PQntuples(res) > 0 && !PQgetisnull(res, 0, 0))
+        *existed = g_ascii_strtoll(PQgetvalue(res, 0, 0), NULL, 10) != 0;
+    PQclear(res);
+    res = NULL;
+
+    if (!pg_drop_step(self,
+            "INSERT INTO sessions "
+            "(session_key, ai_session_id, active, generation) "
+            "VALUES ($1, '', 0, $2) "
+            "ON CONFLICT (session_key) DO UPDATE SET "
+            "  ai_session_id  = '', "
+            "  sender         = NULL, "
+            "  channel        = NULL, "
+            "  room           = NULL, "
+            "  prompt_preview = NULL, "
+            "  created_at     = NULL, "
+            "  last_activity  = NULL, "
+            "  active         = 0, "
+            "  generation     = EXCLUDED.generation "
+            "WHERE COALESCE(sessions.generation, 0) < EXCLUDED.generation",
+            2, params, PGRES_COMMAND_OK, NULL, "drop_session scrub", error) ||
+        !pg_drop_step(self,
+            "DELETE FROM archived_sessions WHERE key = $1",
+            1, params, PGRES_COMMAND_OK, NULL, "drop_session archive",
+            error) ||
+        !pg_write_archive_generation(self, generation, error) ||
+        !pg_require_intrans(self, "drop_session commit", error))
+        goto fail;
+
+    res = pg_exec_in_txn(self, "COMMIT");
+    if (PQresultStatus(res) != PGRES_COMMAND_OK) {
+        set_pg_error(error, self->conn, "drop_session commit");
+        PQclear(res);
+        res = NULL;
+        goto fail;
+    }
+    PQclear(res);
+    g_mutex_unlock(&self->lock);
+    return TRUE;
+
+fail:
+    pg_rollback(self);
+    g_mutex_unlock(&self->lock);
+    *existed = FALSE;
+    return FALSE;
+}
+
 static gboolean
 postgres_persist_generation_floor(
     LcDatabase *base,
@@ -2315,6 +2439,8 @@ lc_postgres_database_iface_init(LcDatabaseInterface *iface)
     iface->persist_generation_floor = postgres_persist_generation_floor;
     iface->replace_archived_generation =
         postgres_replace_archived_generation;
+    iface->drop_session_generation =
+        postgres_drop_session_generation;
 
     iface->save_archived_session    = postgres_save_archived_session;
     iface->load_archived_sessions   = postgres_load_archived_sessions;

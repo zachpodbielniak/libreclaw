@@ -47,6 +47,12 @@ lc_router_new(LcRoutingMode mode);
  * the message's channel, sender, and room/thread identifiers so that
  * related messages map to the same session.
  *
+ * An explicit key on a clawtilla message
+ * (lc_inbound_message_set_session_key()) is returned verbatim instead,
+ * before the routing mode is consulted (Since 0.30.18).  One on another
+ * channel's message, or one that does not parse as `clawtilla:room:sender`,
+ * is ignored with a warning.
+ *
  * Returns: (transfer full): a newly allocated session key string;
  *   free with g_free()
  */
