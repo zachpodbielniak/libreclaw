@@ -203,6 +203,17 @@ Two bots in one room answer each other until something stops them: every reply i
 
 Without =bot_users= nothing is limited: LibreClaw cannot tell a bot from a person by its Matrix id, so the accounts have to be named. clawtilla fills the list in for a fleet's own agents.
 
+*** Reactions (Since 0.32.0)
+Matrix reactions are =m.reaction= events with an =m.annotation= relation (the reacted-to event id and the emoji as =key=); taking one back is a redaction of that event. The channel:
+
+- *Sends* one with =lc_channel_react()=, and remembers the reaction's event id from the server's reply so a later removal can redact it. Removing a reaction it never sent (or has forgotten, past 4096 entries) is logged and sends nothing.
+- *Receives* other people's =m.reaction= events (never its own) and emits =reaction-received=, and reports a redaction of a reaction it saw as that reaction taken back. Room version 11's =content.redacts= and the older top-level =redacts= are both read.
+- *Gives every inbound message its event id* (=lc_inbound_message_get_message_id()=), which is what a reaction to it names.
+- *Remembers the event ids of messages it sent*, with their first 120 characters, so a reaction on one is marked as on the agent's own words (=lc_inbound_reaction_get_target_is_own()=).
+- Declares =LC_CHANNEL_CAPABILITY_REACTIONS=.
+
+Bridged rooms (mautrix Discord, Signal) carry =m.reaction= both ways, so a reaction made in Discord reaches the agent and the agent's reaction shows in Discord. What a reaction *does* to a turn is in "Reactions" under "Channel Interface".
+
 *** Example: Full Matrix Setup
 #+begin_src yaml
 agent:
@@ -392,6 +403,7 @@ The interface requires:
 - =connect_async= / =disconnect_async= -- lifecycle
 - =send_message_async= -- outbound message delivery
 - ="message-received"= signal emission for inbound messages
+- optionally =send_reaction= and the ="reaction-received"= signal, with =LC_CHANNEL_CAPABILITY_REACTIONS= (since 0.32.0; see "Reactions" below)
 
 See =src/channel/lc-channel.h= for the full interface definition and =src/channel/lc-local-channel.c= for the simplest implementation reference.
 
@@ -438,3 +450,36 @@ answer, not ours.
 Whether a provider produces more than one text block is the provider's
 decision --- see =ai_cli_client_set_splits_text_at_tool_use()= in ai-glib,
 which =grok-build= opts into and the others do not.
+
+*** Reactions (Since 0.32.0)
+A reaction is an emoji a participant puts on another's message. libreclaw handles them in four places.
+
+**** The API
+| Call | What it does |
+|------+--------------|
+| =lc_channel_react(channel, room, message_id, key, add)= | Puts a reaction on a message (=add= =TRUE=) or takes it back. Native on a channel that declares =LC_CHANNEL_CAPABILITY_REACTIONS= and implements the =send_reaction= vfunc. *On any other channel the emoji is sent as a text message*, so it is never silently dropped; taking one back there does nothing, since a sent message cannot be unsent. Returns =TRUE= when it went as a reaction. |
+| ="reaction-received"= (=LcChannel=, re-emitted by =LcChannelManager=) | Someone reacted, or took a reaction back. Carries an =LcInboundReaction=: channel, sender (id and display name), room, the reacted-to message id, the key, =added=, a timestamp, and -- when the channel knows -- whether the message was the agent's own and its first words. |
+| =lc_channel_emit_reaction()= | For channel implementations: emits the signal. |
+
+| Channel   | Reactions |
+|-----------+-----------|
+| Matrix    | Native (=m.reaction=, redaction to remove); see "Matrix Channel", "Reactions". |
+| clawtilla | Native (=chat.reaction= frames); see [[file:bridge.org][bridge.org]]. The daemon decides the emoji-only rule and the wake. |
+| cmacs     | Native while the host has set =lc_cmacs_channel_set_reaction_callback()=; reactions from Emacs come in with =lc_cmacs_channel_inject_reaction()=, and =lc_cmacs_channel_inject_message_with_id()= gives a message the id a reaction names. Without a callback, text. |
+| email, local | Text: the emoji is mailed or printed as the reply. |
+| webhook   | Input only; nothing is sent, as for any reply. |
+
+**** The emoji-only rule
+When a person's message arrives on a channel that has reactions, with an id, and the channel's =reactions_enabled= is on (the default; see [[file:configuration.org][configuration.org]]), the message is marked (=lc_inbound_message_get_reactions()=). For a marked message:
+
+1. Its turn is sent =LC_REACTION_TURN_SUFFIX= as the per-turn instruction (ai-glib's =AiCliClient:turn-suffix=) instead of ai-glib's default. It still asks for a real answer after any work, and says that a reply of only one to three emoji is posted as a reaction. Every unmarked turn keeps the default, byte for byte.
+2. If the whole reply is one to three emoji and nothing else, with no attachment, it is posted as that many reactions on the message (one per distinct emoji) and no message is sent (=lc_reaction_keys_for_reply()=). "👍" and "👍 🎉" are reactions; "👍 done" and four emoji are messages.
+
+The clawtilla channel's messages are marked by the daemon (=reactions= on =chat.message_in=), and its replies are never turned into reactions here: the daemon applies the rule, because only it can tell a person from a delegated task, whose result must never be a bare reaction.
+
+**** What counts as an emoji
+One emoji is one grapheme cluster as Unicode lists it: a ZWJ family, a skin-tone variant, a flag (two regional indicators, or a tag sequence), a keycap and a VS16 form each count once. Detection is a longest match against the generated emoji table (=LcEmoji=, =src/util/lc-emoji.h=), so it agrees with =:shortcode:= lookup and completion. A complete known =:shortcode:= in a reply counts as its emoji. See =data/emoji/PROVENANCE.org= for where the table comes from.
+
+**** Waking on a reaction
+A reaction put on one of the agent's own messages starts a turn, unless the channel's =reaction_wakes= is off: it arrives as a message from the person who reacted, reading =[Zach reacted 👍 (thumbs up) to your message: “Deployed.”]= (=lc_reaction_wake_body()=). Off, the reaction is only audited (=reaction_received= / =reaction_removed=) and broadcast as a =reaction= event on the API server's stream. Removals never wake, and the clawtilla channel never wakes from here (the daemon does it).
+

@@ -325,6 +325,21 @@ channels:
     steer_enabled: true  # per channel, over ai.steer
 #+end_src
 
+*** Reactions (=channels.<id>.reactions_enabled=, =channels.<id>.reaction_wakes=) (Since 0.32.0)
+Two per-channel switches over the emoji reactions described in [[file:channels.org][channels.org]], "Reactions". Both apply only to a channel that declares =LC_CHANNEL_CAPABILITY_REACTIONS= (Matrix; cmacs once its host sets a reaction callback). The clawtilla channel ignores them: the daemon has its own (=orchestration.reactions=, =orchestration.reaction_wakes= in clawtilla).
+
+| Key                                 | Type | Default | Description |
+|-------------------------------------+------+---------+-------------|
+| =channels.<id>.reactions_enabled=   | bool | =true=  | A reply of only one to three emoji, to a message with an id, is posted as that many reactions on the message instead of as a message, and such turns are told so (=LC_REACTION_TURN_SUFFIX=). Off: every reply is a message and every turn keeps ai-glib's default instruction. |
+| =channels.<id>.reaction_wakes=      | bool | =true=  | Someone's reaction on one of the agent's own messages starts a turn, as a message from them: =[Zach reacted 👍 (thumbs up) to your message: “Deployed.”]=. Off: the reaction is only audited (=reaction_received=) and broadcast on the API's event stream. A removal never wakes. |
+
+#+begin_src yaml
+channels:
+  matrix:
+    reactions_enabled: true   # emoji-only replies become reactions
+    reaction_wakes: false     # a 👍 on the agent's message is noted, not answered
+#+end_src
+
 *** Claude settings (=ai.claude.settings_path=) (Since 0.27.0)
 Extra Claude settings for claude-code and claude-code-tmux sessions, as a file path (or a JSON string): hooks, usually. claude-code passes them as =--settings=; claude-code-tmux already writes =--settings= for its readiness hooks and merges these in, appending hook arrays per event. A host that gates tool calls with a =PreToolUse= hook names its settings file here.
 

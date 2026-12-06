@@ -318,6 +318,11 @@ static void on_message_received(LcChannelManager   *manager,
                                 LcInboundMessage   *msg,
                                 gpointer            user_data);
 
+static void on_reaction_received(LcChannelManager  *manager,
+                                 LcChannel         *channel,
+                                 LcInboundReaction *reaction,
+                                 gpointer           user_data);
+
 static void process_msg_after_hooks(LcApp            *self,
                                     LcChannel        *channel,
                                     LcInboundMessage *msg,
@@ -4292,6 +4297,8 @@ lc_app_run(LcApp *self)
     /* ---- 8. Connect message-received signal ---- */
     g_signal_connect(self->channel_manager, "message-received",
                      G_CALLBACK(on_message_received), self);
+    g_signal_connect(self->channel_manager, "reaction-received",
+                     G_CALLBACK(on_reaction_received), self);
 
     /* ---- 9. Create and start cron scheduler ---- */
     self->cron_scheduler = lc_cron_scheduler_new();
@@ -5686,6 +5693,123 @@ inject_target(
     return lc_channel_manager_get_channel(self->channel_manager, channel_id);
 }
 
+/*
+ * app_mark_reactions:
+ *
+ * Marks MSG when its reply may be a reaction (Since 0.32.0): it carries
+ * the channel's own id for it, the channel declares
+ * LC_CHANNEL_CAPABILITY_REACTIONS, and the channel's reactions_enabled
+ * (default true) is on.  The clawtilla channel is not judged here: the
+ * daemon knows whether a conversation is with a person, and says so in
+ * the frame, which the channel has already applied.  A message the
+ * daemon injected for another channel keeps the daemon's id, which that
+ * channel cannot react to, so it is not marked either.
+ */
+static void
+app_mark_reactions(
+    LcApp            *self,
+    LcChannel        *channel,
+    LcInboundMessage *msg
+){
+    gboolean enabled;
+
+    if (channel == NULL || LC_IS_CLAWTILLA_CHANNEL(channel))
+        return;
+    if (lc_inbound_message_get_message_id(msg) == NULL)
+        return;
+    if ((lc_channel_get_capabilities(channel) &
+         LC_CHANNEL_CAPABILITY_REACTIONS) == 0)
+        return;
+
+    enabled = TRUE;
+    if (self->config != NULL)
+        enabled = lc_config_get_channel_boolean(
+            self->config, lc_inbound_message_get_channel_id(msg),
+            "reactions_enabled", TRUE);
+
+    lc_inbound_message_set_reactions(msg, enabled);
+}
+
+/*
+ * on_reaction_received:
+ *
+ * Someone reacted to a message, or took a reaction back (Since 0.32.0).
+ * Always audited and broadcast to the dashboard's event stream.  A
+ * reaction *put on the agent's own message* also wakes the agent, unless
+ * the channel's reaction_wakes is false: it arrives as an ordinary
+ * message from the person who reacted, saying what they reacted with and
+ * to what, and runs a turn like any other.  The clawtilla channel never
+ * wakes from here -- the daemon delivers that wake itself -- and a
+ * removal wakes nobody.
+ */
+static void
+on_reaction_received(
+    LcChannelManager  *manager,
+    LcChannel         *channel,
+    LcInboundReaction *reaction,
+    gpointer           user_data
+){
+    LcApp *self = LC_APP(user_data);
+    const gchar *channel_id = lc_inbound_reaction_get_channel_id(reaction);
+    g_autofree gchar *body = NULL;
+    LcInboundMessage *msg;
+    gboolean wakes;
+
+    if (self->audit_log != NULL)
+        lc_audit_log_record(self->audit_log,
+                            lc_inbound_reaction_get_added(reaction)
+                                ? "reaction_received" : "reaction_removed",
+                            channel_id,
+                            lc_inbound_reaction_get_room_id(reaction),
+                            lc_inbound_reaction_get_sender_id(reaction),
+                            NULL, lc_inbound_reaction_get_key(reaction));
+
+    if (self->api_server != NULL) {
+        g_autoptr(JsonObject) o = json_object_new();
+        g_autoptr(JsonNode) n = json_node_new(JSON_NODE_OBJECT);
+        g_autofree gchar *evt = NULL;
+
+        json_object_set_string_member(o, "channel", channel_id);
+        json_object_set_string_member(o, "room",
+            lc_inbound_reaction_get_room_id(reaction) ?: "");
+        json_object_set_string_member(o, "sender",
+            lc_inbound_reaction_get_sender_id(reaction));
+        json_object_set_string_member(o, "message_id",
+            lc_inbound_reaction_get_message_id(reaction));
+        json_object_set_string_member(o, "key",
+            lc_inbound_reaction_get_key(reaction));
+        json_object_set_boolean_member(o, "added",
+            lc_inbound_reaction_get_added(reaction));
+        json_node_set_object(n, o);
+        evt = json_to_string(n, FALSE);
+        lc_api_server_broadcast_event(self->api_server, "reaction", evt);
+    }
+
+    if (!lc_inbound_reaction_get_added(reaction) ||
+        !lc_inbound_reaction_get_target_is_own(reaction) ||
+        LC_IS_CLAWTILLA_CHANNEL(channel))
+        return;
+
+    wakes = TRUE;
+    if (self->config != NULL)
+        wakes = lc_config_get_channel_boolean(self->config, channel_id,
+                                              "reaction_wakes", TRUE);
+    if (!wakes)
+        return;
+
+    /* The wake, in words the model can act on. */
+    body = lc_reaction_wake_body(reaction);
+
+    msg = lc_inbound_message_new(channel_id,
+                                 lc_inbound_reaction_get_sender_id(reaction),
+                                 lc_inbound_reaction_get_sender_name(reaction),
+                                 lc_inbound_reaction_get_room_id(reaction),
+                                 NULL, body,
+                                 lc_inbound_reaction_get_timestamp(reaction));
+    on_message_received(manager, channel, msg, self);
+    lc_inbound_message_free(msg);
+}
+
 static void
 on_message_received(
     LcChannelManager *manager,
@@ -5697,6 +5821,9 @@ on_message_received(
     LcHooks *hooks;
 
     (void)manager;
+
+    /* May the reply be a reaction?  (Since 0.32.0; see the helper.) */
+    app_mark_reactions(self, channel, msg);
 
     /*
      * A message the daemon delivered for another channel's conversation
@@ -8966,6 +9093,42 @@ lc_app_segments_match_body(LcOutboundMessage *msg)
                      lc_outbound_message_get_body(msg)) == 0;
 }
 
+/*
+ * app_reply_as_reaction:
+ *
+ * The emoji-only rule (Since 0.32.0).  When the message being answered
+ * was marked by app_mark_reactions() -- a channel with reactions, which
+ * has them on, and an id to point at -- and the whole reply is one to
+ * LC_EMOJI_REACTION_MAX emoji with no attachment, the reply is posted as
+ * that many reactions on the message instead of as a message.  Returns
+ * TRUE when it did, so the caller sends nothing else.
+ *
+ * The clawtilla channel is never answered this way here: the daemon
+ * applies its own rule, which knows a delegated task from a person.
+ */
+static gboolean
+app_reply_as_reaction(
+    MessageHandlerData *data,
+    LcChannel          *channel,
+    LcOutboundMessage  *outbound
+){
+    g_auto(GStrv) keys = NULL;
+    const gchar *message_id;
+    guint i;
+
+    keys = lc_reaction_keys_for_reply(channel, data->inbound, outbound);
+    if (keys == NULL)
+        return FALSE;
+
+    message_id = lc_inbound_message_get_message_id(data->inbound);
+    for (i = 0; keys[i] != NULL; i++)
+        lc_channel_react(channel, data->room_id, message_id, keys[i], TRUE);
+
+    g_debug("Reply in %s sent as %u reaction(s) on %s",
+            data->room_id ? data->room_id : "(no room)", i, message_id);
+    return TRUE;
+}
+
 static void
 on_process_message_finish(
     GObject      *source,
@@ -9426,6 +9589,7 @@ on_process_message_finish(
      * to what is actually being sent, and one message is the fallback
      * -- which is exactly the behaviour every turn had before.
      */
+    if (!app_reply_as_reaction(data, channel, outbound))
     {
         GPtrArray *segments = lc_outbound_message_get_segments(outbound);
 

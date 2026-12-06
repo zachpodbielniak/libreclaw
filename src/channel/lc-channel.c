@@ -14,6 +14,7 @@ enum {
     SIGNAL_MESSAGE_RECEIVED,
     SIGNAL_CONNECTION_CHANGED,
     SIGNAL_ERROR,
+    SIGNAL_REACTION_RECEIVED,
     N_SIGNALS
 };
 
@@ -86,6 +87,28 @@ lc_channel_default_init(LcChannelInterface *iface)
                       G_TYPE_NONE,
                       1,
                       G_TYPE_POINTER);
+
+    /**
+     * LcChannel::reaction-received:
+     * @self: the channel the reaction arrived on
+     * @reaction: (type LcInboundReaction): the reaction
+     *
+     * Emitted when someone reacts to a message, or takes a reaction
+     * back (lc_inbound_reaction_get_added() is then %FALSE).
+     *
+     * Since: 0.32.0
+     */
+    channel_signals[SIGNAL_REACTION_RECEIVED] =
+        g_signal_new("reaction-received",
+                      G_TYPE_FROM_INTERFACE(iface),
+                      G_SIGNAL_RUN_LAST,
+                      0,
+                      NULL,
+                      NULL,
+                      NULL,
+                      G_TYPE_NONE,
+                      1,
+                      LC_TYPE_INBOUND_REACTION);
 }
 
 G_DEFINE_INTERFACE(LcChannel, lc_channel, G_TYPE_OBJECT)
@@ -435,4 +458,68 @@ lc_channel_get_capabilities(LcChannel *self)
         return LC_CHANNEL_CAPABILITY_NONE;
 
     return iface->get_capabilities(self);
+}
+
+/*
+ * lc_channel_react:
+ *
+ * Native when the channel can, text otherwise (see the header).  The
+ * fallback goes through send_message like any reply, to the room the
+ * message is in, so the person still sees the agent's answer.
+ */
+gboolean
+lc_channel_react(
+    LcChannel   *self,
+    const gchar *room_id,
+    const gchar *message_id,
+    const gchar *key,
+    gboolean     add
+){
+    LcChannelInterface *iface;
+    LcOutboundMessage  *text;
+
+    g_return_val_if_fail(LC_IS_CHANNEL(self), FALSE);
+    g_return_val_if_fail(key != NULL && *key != '\0', FALSE);
+
+    iface = LC_CHANNEL_GET_IFACE(self);
+
+    /* Native: the channel has reactions and knows how to send one. */
+    if (iface->send_reaction != NULL && message_id != NULL &&
+        (lc_channel_get_capabilities(self) & LC_CHANNEL_CAPABILITY_REACTIONS))
+    {
+        iface->send_reaction(self, room_id, message_id, key, add);
+        return TRUE;
+    }
+
+    /* No reactions here.  Taking one back has nothing to undo. */
+    if (!add)
+    {
+        g_debug("lc_channel_react: %s has no reactions; removal of %s ignored",
+                lc_channel_get_id(self), key);
+        return FALSE;
+    }
+
+    /* The emoji as a message, never dropped. */
+    text = lc_outbound_message_new(lc_channel_get_id(self), room_id, NULL,
+                                   key, NULL, NULL);
+    lc_channel_send_message_async(self, text, NULL, NULL, NULL);
+    lc_outbound_message_free(text);
+    return FALSE;
+}
+
+/*
+ * lc_channel_emit_reaction:
+ *
+ * One place that names the signal, so a channel cannot misspell it.
+ */
+void
+lc_channel_emit_reaction(
+    LcChannel               *self,
+    const LcInboundReaction *reaction
+){
+    g_return_if_fail(LC_IS_CHANNEL(self));
+    g_return_if_fail(reaction != NULL);
+
+    g_signal_emit(self, channel_signals[SIGNAL_REACTION_RECEIVED], 0,
+                  reaction);
 }

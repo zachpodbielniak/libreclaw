@@ -59,6 +59,10 @@ G_DECLARE_INTERFACE(LcChannel, lc_channel, LC, CHANNEL, GObject)
  * - "connection-changed": emitted when the connection state changes,
  *   with a #gboolean parameter indicating the new connected state.
  * - "error": emitted when an error occurs, with a #GError parameter.
+ * - "reaction-received" (Since 0.32.0): emitted when someone puts a
+ *   reaction on a message or takes one back, with an
+ *   #LcInboundReaction parameter.  Only channels that declare
+ *   %LC_CHANNEL_CAPABILITY_REACTIONS emit it.
  */
 struct _LcChannelInterface {
     GTypeInterface parent_iface;
@@ -109,8 +113,14 @@ struct _LcChannelInterface {
                                            const gchar *reason,
                                            gboolean     asked);
 
+    void           (*send_reaction)       (LcChannel   *self,
+                                           const gchar *room_id,
+                                           const gchar *message_id,
+                                           const gchar *key,
+                                           gboolean     add);
+
     /*< private >*/
-    gpointer _reserved[4];
+    gpointer _reserved[3];
 };
 
 /**
@@ -309,5 +319,52 @@ void          lc_channel_send_steered(LcChannel   *self,
  * Returns: a bitmask of #LcChannelCapability flags
  */
 LcChannelCapability lc_channel_get_capabilities(LcChannel *self);
+
+/**
+ * lc_channel_react:
+ * @self: an object implementing #LcChannel
+ * @room_id: (nullable): the room the message is in
+ * @message_id: the message to react to, as the channel identifies it
+ * @key: the reaction, normally one emoji
+ * @add: %TRUE to put the reaction on, %FALSE to take it back
+ *
+ * Reacts to a message.  On a channel that declares
+ * %LC_CHANNEL_CAPABILITY_REACTIONS and implements the send_reaction
+ * vfunc the reaction is sent as one (a Matrix m.reaction, a clawtilla
+ * chat.reaction frame).  On any other channel -- email, a terminal -- a
+ * reaction is *sent as a text message* holding the emoji, so it is never
+ * silently dropped; taking a reaction back there does nothing, since a
+ * sent message cannot be unsent.
+ *
+ * Fire-and-forget, like lc_channel_set_typing(): a failure is logged by
+ * the channel.
+ *
+ * Returns: %TRUE when it went as a reaction, %FALSE when it went as
+ *   text (or, for a removal, nowhere)
+ *
+ * Since: 0.32.0
+ */
+gboolean      lc_channel_react(LcChannel   *self,
+                               const gchar *room_id,
+                               const gchar *message_id,
+                               const gchar *key,
+                               gboolean     add);
+
+/**
+ * lc_channel_emit_reaction:
+ * @self: an object implementing #LcChannel
+ * @reaction: the reaction that arrived
+ *
+ * Emits #LcChannel::reaction-received.  For channel implementations.
+ *
+ * Since: 0.32.0
+ */
+void          lc_channel_emit_reaction(LcChannel               *self,
+                                       const LcInboundReaction *reaction);
+
+/* The emoji-only rule; documented in lc-reaction.c.  Since: 0.32.0 */
+gchar **      lc_reaction_keys_for_reply(LcChannel               *channel,
+                                         const LcInboundMessage  *inbound,
+                                         const LcOutboundMessage *outbound);
 
 G_END_DECLS

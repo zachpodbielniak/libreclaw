@@ -3888,6 +3888,20 @@ drain_next_message(LcSession *self)
     }
 
     /*
+     * The turn suffix (Since 0.32.0), set per turn for the reason the
+     * room is.  A turn whose reply may be a reaction -- a person's
+     * message on a channel that shows them, see
+     * lc_inbound_message_set_reactions() -- is told that an emoji-only
+     * reply becomes one.  Every other turn, and every turn in a session
+     * that has never seen such a message, keeps ai-glib's default
+     * instruction (NULL), byte for byte what was always sent.
+     */
+    if (self->ai_client != NULL)
+        ai_cli_client_set_turn_suffix(self->ai_client,
+            lc_inbound_message_get_reactions(qm->msg)
+                ? LC_REACTION_TURN_SUFFIX : NULL);
+
+    /*
      * A model for this turn only, for the same enqueue-versus-drain
      * reason: set when the message arrived, it would describe whichever
      * turn ran next, which for a busy session is another message's.  Put

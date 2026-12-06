@@ -61,6 +61,11 @@ struct _LcCmacsChannel {
     LcCmacsChannelResponseFunc  response_cb;
     gpointer                    response_cb_data;
     GDestroyNotify              response_cb_destroy;
+
+    /* Reaction callback state (Since 0.32.0), set together. */
+    LcCmacsChannelReactionFunc  reaction_cb;
+    gpointer                    reaction_cb_data;
+    GDestroyNotify              reaction_cb_destroy;
 };
 
 static void lc_cmacs_channel_iface_init(LcChannelInterface *iface);
@@ -225,17 +230,34 @@ cmacs_channel_send_message_finish(
 static LcChannelCapability
 cmacs_channel_get_capabilities(LcChannel *channel)
 {
-    (void)channel;
-    /* Cmacs buffers render HTML the same way org-mode does; we
-     * advertise no special capability flags for now.  Extend this
-     * later if the host wants to surface attachments, reactions, or
-     * typing indicators as capability bits. */
-    return LC_CHANNEL_CAPABILITY_NONE;
+    LcCmacsChannel *self = LC_CMACS_CHANNEL(channel);
+
+    /* Reactions only while the host has said how to show one; without
+     * that, lc_channel_react() falls back to a text message. */
+    return self->reaction_cb != NULL ? LC_CHANNEL_CAPABILITY_REACTIONS
+                                     : LC_CHANNEL_CAPABILITY_NONE;
+}
+
+/* Hands a reaction to the host's callback (Since 0.32.0). */
+static void
+cmacs_channel_send_reaction(
+    LcChannel   *channel,
+    const gchar *room_id,
+    const gchar *message_id,
+    const gchar *key,
+    gboolean     add
+){
+    LcCmacsChannel *self = LC_CMACS_CHANNEL(channel);
+
+    if (self->reaction_cb != NULL)
+        self->reaction_cb(self, room_id, message_id, key, add,
+                          self->reaction_cb_data);
 }
 
 static void
 lc_cmacs_channel_iface_init(LcChannelInterface *iface)
 {
+    iface->send_reaction       = cmacs_channel_send_reaction;
     iface->get_id              = cmacs_channel_get_id;
     iface->get_display_name    = cmacs_channel_get_display_name;
     iface->is_connected        = cmacs_channel_is_connected;
@@ -265,6 +287,11 @@ lc_cmacs_channel_dispose(GObject *object)
     self->response_cb         = NULL;
     self->response_cb_data    = NULL;
     self->response_cb_destroy = NULL;
+    if (self->reaction_cb_destroy != NULL && self->reaction_cb_data != NULL)
+        self->reaction_cb_destroy(self->reaction_cb_data);
+    self->reaction_cb         = NULL;
+    self->reaction_cb_data    = NULL;
+    self->reaction_cb_destroy = NULL;
 
     g_clear_pointer(&self->rooms, g_hash_table_unref);
 
@@ -412,4 +439,84 @@ lc_cmacs_channel_has_room(LcCmacsChannel *self, const gchar *room_id)
     g_return_val_if_fail(room_id != NULL, FALSE);
 
     return g_hash_table_contains(self->rooms, room_id);
+}
+
+void
+lc_cmacs_channel_set_reaction_callback(
+    LcCmacsChannel             *self,
+    LcCmacsChannelReactionFunc  cb,
+    gpointer                    user_data,
+    GDestroyNotify              destroy
+){
+    g_return_if_fail(LC_IS_CMACS_CHANNEL(self));
+
+    if (self->reaction_cb_destroy != NULL && self->reaction_cb_data != NULL)
+        self->reaction_cb_destroy(self->reaction_cb_data);
+
+    self->reaction_cb         = cb;
+    self->reaction_cb_data    = user_data;
+    self->reaction_cb_destroy = destroy;
+}
+
+void
+lc_cmacs_channel_inject_message_with_id(
+    LcCmacsChannel *self,
+    const gchar    *room_id,
+    const gchar    *sender_id,
+    const gchar    *sender_name,
+    const gchar    *body,
+    const gchar    *thread_id,
+    const gchar    *message_id
+){
+    LcInboundMessage *msg;
+
+    g_return_if_fail(LC_IS_CMACS_CHANNEL(self));
+    g_return_if_fail(room_id != NULL);
+    g_return_if_fail(sender_id != NULL);
+    g_return_if_fail(body != NULL);
+
+    if (!self->connected) {
+        g_warning("Cmacs channel: inject rejected — channel not connected "
+                  "(room=%s)", room_id);
+        return;
+    }
+
+    cmacs_channel_touch_room(self, room_id);
+
+    msg = lc_inbound_message_new(
+        "cmacs", sender_id,
+        sender_name != NULL ? sender_name : sender_id,
+        room_id, thread_id, body,
+        (gint64) g_get_real_time() / G_USEC_PER_SEC);
+    lc_inbound_message_set_message_id(msg, message_id);
+
+    g_signal_emit_by_name(LC_CHANNEL(self), "message-received", msg);
+
+    lc_inbound_message_free(msg);
+}
+
+void
+lc_cmacs_channel_inject_reaction(
+    LcCmacsChannel *self,
+    const gchar    *room_id,
+    const gchar    *sender_id,
+    const gchar    *sender_name,
+    const gchar    *message_id,
+    const gchar    *key,
+    gboolean        added
+){
+    g_autoptr(LcInboundReaction) reaction = NULL;
+
+    g_return_if_fail(LC_IS_CMACS_CHANNEL(self));
+    g_return_if_fail(room_id != NULL);
+    g_return_if_fail(sender_id != NULL);
+    g_return_if_fail(message_id != NULL);
+    g_return_if_fail(key != NULL);
+
+    cmacs_channel_touch_room(self, room_id);
+
+    reaction = lc_inbound_reaction_new("cmacs", sender_id, room_id,
+                                       message_id, key, added);
+    lc_inbound_reaction_set_sender_name(reaction, sender_name);
+    lc_channel_emit_reaction(LC_CHANNEL(self), reaction);
 }

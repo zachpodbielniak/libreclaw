@@ -171,6 +171,15 @@ send_hello(LcClawtillaChannel *self, GError **error)
          * only transcript replay to start a conversation from another.
          */
         json_array_add_string_element(features, "session_fork");
+
+        /*
+         * "reactions": it sends and takes chat.reaction frames, and
+         * reads `reactions` on a chat.message_in (Since 0.32.0).  The
+         * daemon decides whether a conversation is with a person; it
+         * sets `reactions: true` on such a turn, and this agent then
+         * tells the model that an emoji-only reply is a reaction.
+         */
+        json_array_add_string_element(features, "reactions");
         json_object_set_array_member(payload, "features", features);
     }
 
@@ -331,7 +340,55 @@ handle_chat_message(LcClawtillaChannel *self, JsonObject *payload)
         json_object_get_boolean_member_with_default(payload, "steer", FALSE))
         lc_inbound_message_set_steer(message, TRUE);
 
+    /*
+     * Whether the daemon lets this turn's reply be a reaction: it sets
+     * `reactions: true` only for a person's message in a conversation
+     * whose clients show reactions.  Only on this link -- a message
+     * injected into another channel is that channel's to judge.
+     */
+    if (channel == NULL &&
+        json_object_get_boolean_member_with_default(payload, "reactions",
+                                                    FALSE))
+        lc_inbound_message_set_reactions(message, TRUE);
+
     g_signal_emit_by_name(LC_CHANNEL(self), "message-received", message);
+}
+
+/*
+ * Turns a chat.reaction frame from the daemon into "reaction-received"
+ * (Since 0.32.0): someone reacted to a message in one of this agent's
+ * rooms, or took a reaction back.  A frame without a message id or a key
+ * says nothing and is dropped.
+ */
+static void
+handle_chat_reaction(LcClawtillaChannel *self, JsonObject *payload)
+{
+    const gchar *room_id;
+    const gchar *message_id;
+    const gchar *key;
+    const gchar *sender;
+    g_autoptr(LcInboundReaction) reaction = NULL;
+
+    if (payload == NULL)
+        return;
+
+    room_id    = json_object_get_string_member_with_default(payload, "room_id", NULL);
+    message_id = json_object_get_string_member_with_default(payload, "message_id", NULL);
+    key        = json_object_get_string_member_with_default(payload, "key", NULL);
+    sender     = json_object_get_string_member_with_default(payload, "sender", "clawtilla");
+    if (message_id == NULL || key == NULL || *key == '\0')
+        return;
+
+    reaction = lc_inbound_reaction_new(
+        "clawtilla", sender, room_id, message_id, key,
+        json_object_get_boolean_member_with_default(payload, "added", TRUE));
+    lc_inbound_reaction_set_sender_name(reaction,
+        json_object_get_string_member_with_default(payload, "sender_name", NULL));
+    lc_inbound_reaction_set_target(reaction,
+        json_object_get_boolean_member_with_default(payload, "own", FALSE),
+        json_object_get_string_member_with_default(payload, "excerpt", NULL));
+
+    lc_channel_emit_reaction(LC_CHANNEL(self), reaction);
 }
 
 /*
@@ -537,6 +594,10 @@ handle_frame(LcClawtillaChannel *self, const LcBridgeFrame *frame)
 
     case LC_BRIDGE_FRAME_CHAT_MESSAGE_IN:
         handle_chat_message(self, frame->payload);
+        break;
+
+    case LC_BRIDGE_FRAME_CHAT_REACTION:
+        handle_chat_reaction(self, frame->payload);
         break;
 
     case LC_BRIDGE_FRAME_CHAT_SESSION_DROP:
@@ -1065,12 +1126,46 @@ clawtilla_channel_send_steered(LcChannel   *channel,
                   message_id, error->message);
 }
 
+/*
+ * Sends one chat.reaction (Since 0.32.0): this agent puts a reaction on
+ * a message in a clawtilla room, or takes one back.  The daemon applies
+ * it as the agent's, by the message's daemon id.
+ */
+static void
+clawtilla_channel_send_reaction(
+    LcChannel   *channel,
+    const gchar *room_id,
+    const gchar *message_id,
+    const gchar *key,
+    gboolean     add
+){
+    LcClawtillaChannel *self = LC_CLAWTILLA_CHANNEL(channel);
+    g_autoptr(JsonObject) payload = json_object_new();
+    g_autoptr(GError) error = NULL;
+
+    if (!self->connected)
+        return;
+
+    if (room_id != NULL)
+        json_object_set_string_member(payload, "room_id", room_id);
+    json_object_set_string_member(payload, "sender", self->agent_id);
+    json_object_set_string_member(payload, "message_id", message_id);
+    json_object_set_string_member(payload, "key", key);
+    json_object_set_boolean_member(payload, "added", add);
+
+    if (!send_frame(self, LC_BRIDGE_FRAME_CHAT_REACTION, NULL, payload,
+                    &error))
+        g_warning("clawtilla: chat.reaction on %s not sent: %s",
+                  message_id, error->message);
+}
+
 static LcChannelCapability
 clawtilla_channel_get_capabilities(LcChannel *channel)
 {
     (void)channel;
 
-    return LC_CHANNEL_CAPABILITY_SEND_TEXT |
+    return LC_CHANNEL_CAPABILITY_REACTIONS |
+           LC_CHANNEL_CAPABILITY_SEND_TEXT |
            LC_CHANNEL_CAPABILITY_SEND_HTML |
            LC_CHANNEL_CAPABILITY_TYPING |
            LC_CHANNEL_CAPABILITY_STEPS |
@@ -1093,6 +1188,7 @@ lc_clawtilla_channel_iface_init(LcChannelInterface *iface)
     iface->set_typing          = clawtilla_channel_set_typing;
     iface->send_step           = clawtilla_channel_send_step;
     iface->send_steered        = clawtilla_channel_send_steered;
+    iface->send_reaction       = clawtilla_channel_send_reaction;
     iface->get_capabilities    = clawtilla_channel_get_capabilities;
 }
 

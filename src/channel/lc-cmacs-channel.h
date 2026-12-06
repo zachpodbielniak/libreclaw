@@ -76,6 +76,27 @@ typedef void (*LcCmacsChannelResponseFunc)(LcCmacsChannel          *channel,
                                            gpointer                 user_data);
 
 /**
+ * LcCmacsChannelReactionFunc:
+ * @channel: the #LcCmacsChannel
+ * @room_id: (nullable): the room the message is in
+ * @message_id: the message to react to, as the host identified it
+ * @key: the reaction, normally one emoji
+ * @add: %TRUE to show it, %FALSE to take it away
+ * @user_data: user data from lc_cmacs_channel_set_reaction_callback()
+ *
+ * Invoked when libreclaw reacts to a message in a cmacs buffer.  All
+ * strings are borrowed for the call.
+ *
+ * Since: 0.32.0
+ */
+typedef void (*LcCmacsChannelReactionFunc)(LcCmacsChannel *channel,
+                                           const gchar    *room_id,
+                                           const gchar    *message_id,
+                                           const gchar    *key,
+                                           gboolean        add,
+                                           gpointer        user_data);
+
+/**
  * lc_cmacs_channel_new:
  *
  * Creates a new in-process cmacs channel with the fixed id
@@ -202,5 +223,74 @@ lc_cmacs_channel_list_rooms(LcCmacsChannel *self);
  */
 gboolean
 lc_cmacs_channel_has_room(LcCmacsChannel *self, const gchar *room_id);
+
+/**
+ * lc_cmacs_channel_set_reaction_callback:
+ * @self: an #LcCmacsChannel
+ * @cb: (nullable) (scope notified) (closure user_data) (destroy destroy):
+ *   the reaction callback, or %NULL to clear
+ * @user_data: (nullable): user data passed to @cb
+ * @destroy: (nullable): GDestroyNotify for @user_data
+ *
+ * Registers how the host shows a reaction.  The channel declares
+ * %LC_CHANNEL_CAPABILITY_REACTIONS only while a callback is set; without
+ * one, lc_channel_react() sends the emoji as a text message through the
+ * response callback instead, so nothing is lost.
+ *
+ * Since: 0.32.0
+ */
+void
+lc_cmacs_channel_set_reaction_callback(LcCmacsChannel             *self,
+                                       LcCmacsChannelReactionFunc  cb,
+                                       gpointer                    user_data,
+                                       GDestroyNotify              destroy);
+
+/**
+ * lc_cmacs_channel_inject_message_with_id:
+ * @self: an #LcCmacsChannel
+ * @room_id: (not nullable): the room identifier
+ * @sender_id: (not nullable): who sent it
+ * @sender_name: (nullable): display name; @sender_id when %NULL
+ * @body: (not nullable): the message body
+ * @thread_id: (nullable): reply-thread identifier
+ * @message_id: (nullable): the host's own id for this message
+ *
+ * As lc_cmacs_channel_inject_message(), with the host's id for the
+ * message, which a reaction to it names.
+ *
+ * Since: 0.32.0
+ */
+void
+lc_cmacs_channel_inject_message_with_id(LcCmacsChannel *self,
+                                        const gchar    *room_id,
+                                        const gchar    *sender_id,
+                                        const gchar    *sender_name,
+                                        const gchar    *body,
+                                        const gchar    *thread_id,
+                                        const gchar    *message_id);
+
+/**
+ * lc_cmacs_channel_inject_reaction:
+ * @self: an #LcCmacsChannel
+ * @room_id: (not nullable): the room identifier
+ * @sender_id: (not nullable): who reacted
+ * @sender_name: (nullable): display name
+ * @message_id: (not nullable): the message reacted to
+ * @key: (not nullable): the reaction, normally one emoji
+ * @added: %TRUE when put on, %FALSE when taken back
+ *
+ * Reports a reaction made in the Emacs host: emits
+ * #LcChannel::reaction-received.
+ *
+ * Since: 0.32.0
+ */
+void
+lc_cmacs_channel_inject_reaction(LcCmacsChannel *self,
+                                 const gchar    *room_id,
+                                 const gchar    *sender_id,
+                                 const gchar    *sender_name,
+                                 const gchar    *message_id,
+                                 const gchar    *key,
+                                 gboolean        added);
 
 G_END_DECLS

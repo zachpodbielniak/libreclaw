@@ -241,6 +241,18 @@ test_hello_names_the_agent(void)
              */
             g_assert_true(has_fork);
         }
+
+        /* And chat.reaction both ways (Since 0.32.0). */
+        {
+            gboolean has_reactions = FALSE;
+            guint i;
+
+            for (i = 0; i < json_array_get_length(features); i++)
+                has_reactions = has_reactions ||
+                    g_strcmp0(json_array_get_string_element(features, i),
+                              "reactions") == 0;
+            g_assert_true(has_reactions);
+        }
     }
 
     fixture_teardown(&fixture);
@@ -1061,6 +1073,110 @@ test_capabilities(void)
     g_assert_true((caps & LC_CHANNEL_CAPABILITY_SEND_TEXT) != 0);
     g_assert_true((caps & LC_CHANNEL_CAPABILITY_TYPING) != 0);
     g_assert_true((caps & LC_CHANNEL_CAPABILITY_STEER) != 0);
+    g_assert_true((caps & LC_CHANNEL_CAPABILITY_REACTIONS) != 0);
+}
+
+static void
+on_reaction_captured(LcChannel *channel, LcInboundReaction *r, gpointer data)
+{
+    (void)channel;
+    *(LcInboundReaction **)data = lc_inbound_reaction_copy(r);
+}
+
+static gboolean
+have_reaction(gpointer data)
+{
+    return *(LcInboundReaction **)data != NULL;
+}
+
+/*
+ * Reactions over the link (Since 0.32.0): `reactions: true` on a
+ * chat.message_in marks the message (and only on this link's own
+ * messages); a chat.reaction from the daemon is reported; the agent's
+ * reaction goes out as a chat.reaction.
+ */
+static void
+test_reactions_over_the_link(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(LcClawtillaChannel) channel = NULL;
+    g_autoptr(JsonObject) hello = NULL;
+    g_autoptr(JsonObject) envelope = NULL;
+    g_autofree gchar *kind = NULL;
+    g_autoptr(LcInboundReaction) got = NULL;
+    InboundCapture capture = { 0 };
+    JsonObject *payload;
+
+    fixture_setup(&fixture);
+    capture.fixture = &fixture;
+
+    channel = lc_clawtilla_channel_new(fixture.socket_path, "kudu");
+    g_signal_connect(channel, "message-received",
+                     G_CALLBACK(on_message_received), &capture);
+    g_signal_connect(channel, "reaction-received",
+                     G_CALLBACK(on_reaction_captured), &got);
+
+    lc_channel_connect_async(LC_CHANNEL(channel), NULL, NULL, NULL);
+    g_assert_true(pump_until(have_connection, &fixture, 2000));
+    hello = read_frame(&fixture, NULL);
+
+    /* Marked by the daemon. */
+    write_frame(&fixture,
+        "{\"v\":1,\"kind\":\"chat.message_in\",\"payload\":{"
+        "\"room_id\":\"dm:kudu:user\",\"sender\":\"user\","
+        "\"message_id\":\"m-41\",\"reactions\":true,"
+        "\"body\":\"deploy that\""
+        "}}");
+    g_assert_true(pump_until(have_message, &capture, 2000));
+    g_assert_true(lc_inbound_message_get_reactions(capture.received));
+    lc_inbound_message_free(capture.received);
+    capture.received = NULL;
+
+    /* Not marked: absent means no. */
+    write_frame(&fixture,
+        "{\"v\":1,\"kind\":\"chat.message_in\",\"payload\":{"
+        "\"room_id\":\"dm:chief:kudu\",\"sender\":\"chief\","
+        "\"message_id\":\"m-42\",\"body\":\"status?\""
+        "}}");
+    g_assert_true(pump_until(have_message, &capture, 2000));
+    g_assert_false(lc_inbound_message_get_reactions(capture.received));
+    lc_inbound_message_free(capture.received);
+    capture.received = NULL;
+
+    /* Someone reacted. */
+    write_frame(&fixture,
+        "{\"v\":1,\"kind\":\"chat.reaction\",\"payload\":{"
+        "\"room_id\":\"dm:kudu:user\",\"sender\":\"user\","
+        "\"sender_name\":\"Zach\",\"message_id\":\"m-43\","
+        "\"key\":\"\\ud83d\\udc4d\",\"added\":true,\"own\":true,"
+        "\"excerpt\":\"Deployed.\""
+        "}}");
+    g_assert_true(pump_until(have_reaction, &got, 2000));
+    g_assert_cmpstr(lc_inbound_reaction_get_channel_id(got), ==, "clawtilla");
+    g_assert_cmpstr(lc_inbound_reaction_get_sender_id(got), ==, "user");
+    g_assert_cmpstr(lc_inbound_reaction_get_sender_name(got), ==, "Zach");
+    g_assert_cmpstr(lc_inbound_reaction_get_message_id(got), ==, "m-43");
+    g_assert_cmpstr(lc_inbound_reaction_get_key(got), ==, "\360\237\221\215");
+    g_assert_true(lc_inbound_reaction_get_added(got));
+    g_assert_true(lc_inbound_reaction_get_target_is_own(got));
+    g_assert_cmpstr(lc_inbound_reaction_get_target_excerpt(got), ==, "Deployed.");
+
+    /* The agent reacts. */
+    g_assert_true(lc_channel_react(LC_CHANNEL(channel), "dm:kudu:user", "m-41",
+                                   "\360\237\221\215", TRUE));
+    envelope = read_frame(&fixture, &kind);
+    g_assert_cmpstr(kind, ==, "chat.reaction");
+    payload = json_object_get_object_member(envelope, "payload");
+    g_assert_cmpstr(json_object_get_string_member(payload, "room_id"), ==,
+                    "dm:kudu:user");
+    g_assert_cmpstr(json_object_get_string_member(payload, "message_id"), ==,
+                    "m-41");
+    g_assert_cmpstr(json_object_get_string_member(payload, "key"), ==,
+                    "\360\237\221\215");
+    g_assert_cmpstr(json_object_get_string_member(payload, "sender"), ==, "kudu");
+    g_assert_true(json_object_get_boolean_member(payload, "added"));
+
+    fixture_teardown(&fixture);
 }
 
 /* ========================================================================= */
@@ -1323,6 +1439,8 @@ main(int argc, char *argv[])
     g_test_add_func("/clawtilla-channel/absent-daemon-no-reconnect",
                     test_absent_daemon_fails_without_reconnect);
     g_test_add_func("/clawtilla-channel/capabilities", test_capabilities);
+    g_test_add_func("/clawtilla-channel/reactions",
+                    test_reactions_over_the_link);
     g_test_add_func("/clawtilla-channel/inbound-session-key",
                     test_inbound_session_key);
     g_test_add_func("/clawtilla-channel/session-drop",

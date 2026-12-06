@@ -27,6 +27,7 @@ struct _LcInboundMessage
     gboolean   overrides_refused;
     gchar     *message_id;  /* the sender's own id for it (Since 0.30.0) */
     gboolean   steer;       /* fold into a running turn if one can take it */
+    gboolean   reactions;   /* the reply may be a reaction (Since 0.32.0) */
     gint64     timestamp;
     GPtrArray *attachments;
     gint       ref_count;
@@ -90,6 +91,7 @@ lc_inbound_message_copy(const LcInboundMessage *msg)
     copy->overrides_refused = msg->overrides_refused;
     copy->message_id = g_strdup(msg->message_id);
     copy->steer = msg->steer;
+    copy->reactions = msg->reactions;
 
     return copy;
 }
@@ -315,6 +317,21 @@ lc_inbound_message_get_steer(const LcInboundMessage *msg)
 {
     g_return_val_if_fail(msg != NULL, FALSE);
     return msg->steer;
+}
+
+void
+lc_inbound_message_set_reactions(LcInboundMessage *msg,
+                                 gboolean          reactions)
+{
+    g_return_if_fail(msg != NULL);
+    msg->reactions = reactions;
+}
+
+gboolean
+lc_inbound_message_get_reactions(const LcInboundMessage *msg)
+{
+    g_return_val_if_fail(msg != NULL, FALSE);
+    return msg->reactions;
 }
 
 /* ========================================================================= */

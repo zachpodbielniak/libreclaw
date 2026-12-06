@@ -45,6 +45,11 @@
 #define PENDING_TEXT_MAX           (32)
 #define PENDING_TEXT_MAX_AGE_US    (G_USEC_PER_SEC * 300)
 
+/* The reaction maps forget everything past this many entries: losing an
+ * old entry only means an old reaction's removal goes unreported. */
+#define REACTION_MAP_MAX           (4096)
+#define OWN_EXCERPT_CHARS          (120)
+
 static void lc_matrix_channel_iface_init(LcChannelInterface *iface);
 
 struct _LcMatrixChannel
@@ -125,6 +130,21 @@ struct _LcMatrixChannel
      * queued GTask is always completed exactly once.
      */
     GQueue         *pending_text;
+
+    /*
+     * Reactions (Since 0.32.0).
+     *
+     * own_messages: event id of every message this channel sent ->
+     *   the start of its body, so a reaction on one of them is known to
+     *   be on the agent's own words.  Bounded by REACTION_MAP_MAX.
+     * own_reactions: "room\x1ftarget\x1fkey" -> the event id of a
+     *   reaction this channel put on, which removing it redacts.
+     * seen_reactions: event id of someone else's m.reaction ->
+     *   LcInboundReaction, so its redaction is reported as a removal.
+     */
+    GHashTable     *own_messages;
+    GHashTable     *own_reactions;
+    GHashTable     *seen_reactions;
 };
 
 G_DEFINE_FINAL_TYPE_WITH_CODE(
@@ -1654,6 +1674,175 @@ admit_sender(
  * for each qualifying message. Uses @display_names to resolve
  * human-readable sender names when available.
  */
+/* ========================================================================= */
+/* Reactions (Since 0.32.0)                                                  */
+/* ========================================================================= */
+
+/* Bound a reaction map: past the limit it starts again empty. */
+static void
+reaction_map_bound(GHashTable *map)
+{
+    if (g_hash_table_size(map) >= REACTION_MAP_MAX)
+        g_hash_table_remove_all(map);
+}
+
+static gchar *
+own_reaction_key(
+    const gchar *room_id,
+    const gchar *target,
+    const gchar *key
+){
+    return g_strdup_printf("%s\x1f%s\x1f%s", room_id ? room_id : "",
+                           target, key);
+}
+
+/*
+ * remember_own_message:
+ *
+ * Records that EVENT_ID is a message this channel sent, with the start
+ * of its body, so a reaction to it can say what was reacted to.
+ */
+static void
+remember_own_message(
+    LcMatrixChannel *self,
+    const gchar     *event_id,
+    const gchar     *body
+){
+    g_autofree gchar *excerpt = NULL;
+
+    if (event_id == NULL || *event_id == '\0')
+        return;
+
+    if (body != NULL && g_utf8_strlen(body, -1) > OWN_EXCERPT_CHARS) {
+        g_autofree gchar *head = g_utf8_substring(body, 0, OWN_EXCERPT_CHARS);
+
+        excerpt = g_strconcat(head, "...", NULL);
+    } else
+        excerpt = g_strdup(body != NULL ? body : "");
+
+    reaction_map_bound(self->own_messages);
+    g_hash_table_replace(self->own_messages, g_strdup(event_id),
+                         g_steal_pointer(&excerpt));
+}
+
+/*
+ * process_reaction_event:
+ *
+ * An m.reaction is an m.annotation relation: content["m.relates_to"]
+ * holds the reacted-to event id and the key (the emoji).  Our own are
+ * skipped; another sender's is reported with "reaction-received" and
+ * remembered so its redaction can be reported as a removal.
+ */
+static void
+process_reaction_event(
+    LcMatrixChannel *self,
+    const gchar     *room_id,
+    JsonObject      *event,
+    GHashTable      *display_names
+){
+    const gchar *sender;
+    const gchar *event_id;
+    const gchar *target;
+    const gchar *key;
+    const gchar *rel_type;
+    const gchar *excerpt;
+    const gchar *sender_name = NULL;
+    JsonObject  *content;
+    JsonObject  *relates;
+    g_autoptr(LcInboundReaction) reaction = NULL;
+
+    sender   = json_object_get_string_member_with_default(event, "sender", NULL);
+    event_id = json_object_get_string_member_with_default(event, "event_id", NULL);
+    if (sender == NULL || g_strcmp0(sender, self->user_id) == 0)
+        return;
+
+    content = json_object_get_object_member(event, "content");
+    if (content == NULL || !json_object_has_member(content, "m.relates_to"))
+        return;
+    relates = json_object_get_object_member(content, "m.relates_to");
+    if (relates == NULL)
+        return;
+
+    rel_type = json_object_get_string_member_with_default(relates, "rel_type", NULL);
+    target   = json_object_get_string_member_with_default(relates, "event_id", NULL);
+    key      = json_object_get_string_member_with_default(relates, "key", NULL);
+    if (g_strcmp0(rel_type, "m.annotation") != 0 || target == NULL ||
+        key == NULL || *key == '\0')
+        return;
+
+    if (display_names != NULL)
+        sender_name = g_hash_table_lookup(display_names, sender);
+    if (sender_name == NULL)
+        sender_name = g_hash_table_lookup(self->display_name_cache, sender);
+
+    reaction = lc_inbound_reaction_new("matrix", sender, room_id, target,
+                                       key, TRUE);
+    lc_inbound_reaction_set_sender_name(reaction, sender_name);
+    if (json_object_has_member(event, "origin_server_ts"))
+        lc_inbound_reaction_set_timestamp(
+            reaction, json_object_get_int_member(event, "origin_server_ts") / 1000);
+
+    excerpt = g_hash_table_lookup(self->own_messages, target);
+    lc_inbound_reaction_set_target(reaction, excerpt != NULL, excerpt);
+
+    if (event_id != NULL) {
+        reaction_map_bound(self->seen_reactions);
+        g_hash_table_replace(self->seen_reactions, g_strdup(event_id),
+                             lc_inbound_reaction_copy(reaction));
+    }
+
+    g_debug("matrix-channel: reaction %s from %s on %s in %s",
+            key, sender, target, room_id);
+    lc_channel_emit_reaction(LC_CHANNEL(self), reaction);
+}
+
+/*
+ * process_redaction_event:
+ *
+ * A redaction of a reaction we saw is that reaction taken back.  The
+ * redacted event id is top-level "redacts" before room version 11 and
+ * content["redacts"] from 11 on; both are read.  Any other redaction is
+ * not ours to report.
+ */
+static void
+process_redaction_event(
+    LcMatrixChannel *self,
+    JsonObject      *event
+){
+    const gchar *redacts;
+    JsonObject  *content;
+    LcInboundReaction *seen;
+    g_autoptr(LcInboundReaction) removed = NULL;
+
+    redacts = json_object_get_string_member_with_default(event, "redacts", NULL);
+    content = json_object_has_member(event, "content")
+        ? json_object_get_object_member(event, "content") : NULL;
+    if (redacts == NULL && content != NULL)
+        redacts = json_object_get_string_member_with_default(content, "redacts", NULL);
+    if (redacts == NULL)
+        return;
+
+    seen = g_hash_table_lookup(self->seen_reactions, redacts);
+    if (seen == NULL)
+        return;
+
+    removed = lc_inbound_reaction_new(
+        "matrix",
+        lc_inbound_reaction_get_sender_id(seen),
+        lc_inbound_reaction_get_room_id(seen),
+        lc_inbound_reaction_get_message_id(seen),
+        lc_inbound_reaction_get_key(seen),
+        FALSE);
+    lc_inbound_reaction_set_sender_name(removed,
+        lc_inbound_reaction_get_sender_name(seen));
+    lc_inbound_reaction_set_target(removed,
+        lc_inbound_reaction_get_target_is_own(seen),
+        lc_inbound_reaction_get_target_excerpt(seen));
+    g_hash_table_remove(self->seen_reactions, redacts);
+
+    lc_channel_emit_reaction(LC_CHANNEL(self), removed);
+}
+
 static void
 process_timeline_events(
     LcMatrixChannel *self,
@@ -1687,6 +1876,16 @@ process_timeline_events(
         type = json_object_get_string_member(event, "type");
         g_debug("matrix-channel: event type=%s in room=%s\n",
                 type ? type : "(null)", room_id);
+        /* Reactions and their removal (Since 0.32.0). */
+        if (g_strcmp0(type, "m.reaction") == 0) {
+            process_reaction_event(self, room_id, event, display_names);
+            continue;
+        }
+        if (g_strcmp0(type, "m.room.redaction") == 0) {
+            process_redaction_event(self, event);
+            continue;
+        }
+
         if (g_strcmp0(type, "m.room.message") != 0)
             continue;
 
@@ -1911,6 +2110,9 @@ process_timeline_events(
          * msgtype is not a media type.
          */
         try_attach_media(self, content, event_id, msg);
+
+        /* The event id is the message's own id: a reaction points at it. */
+        lc_inbound_message_set_message_id(msg, event_id);
 
         /* Past every filter, so this one is being answered: counted. */
         admit_sender(self, room_id, sender, TRUE);
@@ -2710,6 +2912,35 @@ lc_matrix_channel_disconnect_finish(
 /* LcChannel interface: send_message                                         */
 /* ========================================================================= */
 
+/*
+ * event_id_of_reply:
+ *
+ * The "event_id" of a send or redact reply, or NULL.
+ */
+static gchar *
+event_id_of_reply(GBytes *body)
+{
+    g_autoptr(JsonParser) parser = NULL;
+    JsonNode *root;
+    gsize len = 0;
+    const gchar *data;
+
+    if (body == NULL)
+        return NULL;
+    data = g_bytes_get_data(body, &len);
+    if (data == NULL || len == 0)
+        return NULL;
+
+    parser = json_parser_new();
+    if (!json_parser_load_from_data(parser, data, (gssize)len, NULL))
+        return NULL;
+    root = json_parser_get_root(parser);
+    if (root == NULL || !JSON_NODE_HOLDS_OBJECT(root))
+        return NULL;
+    return g_strdup(json_object_get_string_member_with_default(
+        json_node_get_object(root), "event_id", NULL));
+}
+
 static void
 on_send_response(
     GObject      *source,
@@ -2718,9 +2949,18 @@ on_send_response(
 ){
     GTask *task = G_TASK(user_data);
     GError *error = NULL;
-    g_autoptr(GInputStream) stream = NULL;
+    g_autoptr(GBytes) reply = NULL;
 
-    stream = lc_http_send_finish(SOUP_SESSION(source), res, &error);
+    reply = lc_http_send_and_read_finish(SOUP_SESSION(source), res, &error);
+
+    /* Keep the sent event's id: a reaction on it is on our words. */
+    if (error == NULL) {
+        LcMatrixChannel *self = LC_MATRIX_CHANNEL(g_task_get_source_object(task));
+        g_autofree gchar *event_id = event_id_of_reply(reply);
+
+        remember_own_message(self, event_id,
+            g_object_get_data(G_OBJECT(task), "lc-matrix-sent-body"));
+    }
 
     if (error != NULL) {
         /*
@@ -3434,7 +3674,11 @@ matrix_send_text_async(
     soup_message_set_request_body_from_bytes(
         soup_msg, "application/json", request_body);
 
-    soup_session_send_async(
+    /* The body, for the excerpt kept with the sent event's id. */
+    g_object_set_data_full(G_OBJECT(task), "lc-matrix-sent-body",
+                           g_strdup(body), g_free);
+
+    soup_session_send_and_read_async(
         self->soup, soup_msg,
         G_PRIORITY_DEFAULT,
         NULL,
@@ -3665,6 +3909,174 @@ lc_matrix_channel_set_typing_impl(
 }
 
 /* ========================================================================= */
+/* LcChannel interface: send_reaction / get_capabilities (Since 0.32.0)      */
+/* ========================================================================= */
+
+typedef struct {
+    GWeakRef self;
+    gchar   *map_key;  /* own_reactions key, for a reaction put on */
+} ReactionSendData;
+
+static void
+reaction_send_data_free(ReactionSendData *d)
+{
+    g_weak_ref_clear(&d->self);
+    g_free(d->map_key);
+    g_free(d);
+}
+
+/* A reaction's or a redaction's reply: keep a new reaction's event id. */
+static void
+on_reaction_response(
+    GObject      *source,
+    GAsyncResult *res,
+    gpointer      user_data
+){
+    ReactionSendData *d = user_data;
+    g_autoptr(LcMatrixChannel) self = g_weak_ref_get(&d->self);
+    g_autoptr(GBytes) reply = NULL;
+    GError *error = NULL;
+
+    reply = lc_http_send_and_read_finish(SOUP_SESSION(source), res, &error);
+    if (error != NULL) {
+        g_warning("matrix-channel: reaction failed to send: %s", error->message);
+        g_error_free(error);
+    } else if (self != NULL && d->map_key != NULL) {
+        g_autofree gchar *event_id = event_id_of_reply(reply);
+
+        if (event_id != NULL) {
+            reaction_map_bound(self->own_reactions);
+            g_hash_table_replace(self->own_reactions, g_strdup(d->map_key),
+                                 g_steal_pointer(&event_id));
+        }
+    }
+    reaction_send_data_free(d);
+}
+
+/* PUT a JSON body to URL, with on_reaction_response() as the callback. */
+static void
+reaction_put(
+    LcMatrixChannel *self,
+    const gchar     *url,
+    const gchar     *json,
+    gchar           *map_key   /* (transfer full) (nullable) */
+){
+    g_autoptr(SoupMessage) soup_msg = NULL;
+    g_autoptr(GBytes) request_body = NULL;
+    ReactionSendData *d;
+
+    soup_msg = lc_http_message_new("PUT", url, LC_HTTP_CARRIES_CREDENTIALS);
+    if (soup_msg == NULL) {
+        g_warning("matrix-channel: bad reaction URL %s", url);
+        g_free(map_key);
+        return;
+    }
+    add_auth_headers(self, soup_msg);
+    request_body = g_bytes_new(json, strlen(json));
+    soup_message_set_request_body_from_bytes(soup_msg, "application/json",
+                                             request_body);
+
+    d = g_new0(ReactionSendData, 1);
+    g_weak_ref_init(&d->self, self);
+    d->map_key = map_key;
+    soup_session_send_and_read_async(self->soup, soup_msg, G_PRIORITY_DEFAULT,
+                                     NULL, on_reaction_response, d);
+}
+
+/*
+ * lc_matrix_channel_send_reaction:
+ *
+ * Putting a reaction on sends an m.reaction event whose m.relates_to is
+ * an m.annotation of MESSAGE_ID with KEY.  Taking it back redacts that
+ * event, which this channel remembers from the send's reply; a reaction
+ * it never put on (or has forgotten) is not there to take back, so that
+ * is logged and nothing is sent.  Bridged rooms (mautrix Discord,
+ * Signal) carry m.reaction both ways, so nothing more is needed there.
+ */
+static void
+lc_matrix_channel_send_reaction(
+    LcChannel   *channel,
+    const gchar *room_id,
+    const gchar *message_id,
+    const gchar *key,
+    gboolean     add
+){
+    LcMatrixChannel *self = LC_MATRIX_CHANNEL(channel);
+    g_autofree gchar *encoded_room = NULL;
+    g_autofree gchar *txn_id = NULL;
+    g_autofree gchar *url = NULL;
+    g_autofree gchar *map_key = NULL;
+    g_autofree gchar *json = NULL;
+
+    if (self->soup == NULL || self->state != LC_CHANNEL_STATE_CONNECTED ||
+        room_id == NULL || message_id == NULL || key == NULL)
+    {
+        g_debug("matrix-channel: reaction not sent (not connected or no target)");
+        return;
+    }
+
+    encoded_room = g_uri_escape_string(room_id, NULL, FALSE);
+    txn_id = g_uuid_string_random();
+    map_key = own_reaction_key(room_id, message_id, key);
+
+    if (add) {
+        g_autoptr(JsonBuilder) b = json_builder_new();
+        g_autoptr(JsonGenerator) gen = json_generator_new();
+        g_autoptr(JsonNode) root = NULL;
+
+        /* Already on: Matrix would show it once anyway. */
+        if (g_hash_table_contains(self->own_reactions, map_key))
+            return;
+
+        json_builder_begin_object(b);
+        json_builder_set_member_name(b, "m.relates_to");
+        json_builder_begin_object(b);
+        json_builder_set_member_name(b, "rel_type");
+        json_builder_add_string_value(b, "m.annotation");
+        json_builder_set_member_name(b, "event_id");
+        json_builder_add_string_value(b, message_id);
+        json_builder_set_member_name(b, "key");
+        json_builder_add_string_value(b, key);
+        json_builder_end_object(b);
+        json_builder_end_object(b);
+        root = json_builder_get_root(b);
+        json_generator_set_root(gen, root);
+        json = json_generator_to_data(gen, NULL);
+
+        url = g_strdup_printf("%s/_matrix/client/v3/rooms/%s/send/m.reaction/%s",
+                              self->homeserver, encoded_room, txn_id);
+        reaction_put(self, url, json, g_steal_pointer(&map_key));
+        return;
+    }
+
+    /* Removal: redact the reaction event we sent. */
+    {
+        const gchar *reaction_event = g_hash_table_lookup(self->own_reactions,
+                                                          map_key);
+        g_autofree gchar *encoded_event = NULL;
+
+        if (reaction_event == NULL) {
+            g_debug("matrix-channel: no reaction %s of ours on %s to remove",
+                    key, message_id);
+            return;
+        }
+        encoded_event = g_uri_escape_string(reaction_event, NULL, FALSE);
+        url = g_strdup_printf("%s/_matrix/client/v3/rooms/%s/redact/%s/%s",
+                              self->homeserver, encoded_room, encoded_event,
+                              txn_id);
+        reaction_put(self, url, "{}", NULL);
+        g_hash_table_remove(self->own_reactions, map_key);
+    }
+}
+
+static LcChannelCapability
+lc_matrix_channel_get_capabilities(LcChannel *channel)
+{
+    (void)channel;
+    return LC_CHANNEL_CAPABILITY_REACTIONS;
+}
+
+/* ========================================================================= */
 /* LcChannel interface: get_id / get_display_name / is_connected             */
 /* ========================================================================= */
 
@@ -3707,6 +4119,8 @@ lc_matrix_channel_iface_init(LcChannelInterface *iface)
     iface->send_message_async  = lc_matrix_channel_send_message_async;
     iface->send_message_finish = lc_matrix_channel_send_message_finish;
     iface->set_typing          = lc_matrix_channel_set_typing_impl;
+    iface->send_reaction       = lc_matrix_channel_send_reaction;
+    iface->get_capabilities    = lc_matrix_channel_get_capabilities;
 }
 
 /* ========================================================================= */
@@ -3758,6 +4172,9 @@ lc_matrix_channel_finalize(GObject *object)
     g_hash_table_unref(self->display_name_cache);
     g_clear_pointer(&self->attachments_config, lc_attachments_config_free);
     g_clear_pointer(&self->pending_text, g_queue_free);
+    g_clear_pointer(&self->own_messages, g_hash_table_unref);
+    g_clear_pointer(&self->own_reactions, g_hash_table_unref);
+    g_clear_pointer(&self->seen_reactions, g_hash_table_unref);
 
     G_OBJECT_CLASS(lc_matrix_channel_parent_class)->finalize(object);
 }
@@ -3793,6 +4210,13 @@ lc_matrix_channel_init(LcMatrixChannel *self)
     self->reconnect_delay_ms  = INITIAL_RECONNECT_DELAY_MS;
     self->display_name_cache  = g_hash_table_new_full(
         g_str_hash, g_str_equal, g_free, g_free);
+    self->own_messages        = g_hash_table_new_full(
+        g_str_hash, g_str_equal, g_free, g_free);
+    self->own_reactions       = g_hash_table_new_full(
+        g_str_hash, g_str_equal, g_free, g_free);
+    self->seen_reactions      = g_hash_table_new_full(
+        g_str_hash, g_str_equal, g_free,
+        (GDestroyNotify)lc_inbound_reaction_free);
     self->sync_cancellable    = NULL;
     self->sync_watchdog_id    = 0;
     self->attachments_config  = NULL;

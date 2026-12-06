@@ -66,6 +66,7 @@ Receivers must *tolerate unknown fields* at the top level for forward compatibil
 |           | =chat.session_dropped=          | C → S     | The answer to a =chat.session_drop=, echoing its envelope =id= (since 0.30.18) |
 |           | =chat.session_fork=             | S → C     | Start a session as a copy of another at one of its messages (since 0.31.0) |
 |           | =chat.session_forked=           | C → S     | The answer to a =chat.session_fork=, echoing its envelope =id= (since 0.31.0) |
+|           | =chat.reaction=                 | both      | An emoji reaction on a message, put on or taken back (since 0.32.0) |
 | agent.*   | =agent.failover=                | C → S     | The agent moved to a fallback backend, or came back (since 0.29.0); or every turn is refused and it is held (since 0.30.16) |
 
 *** =agent.failover= payload (the clawtilla channel, since 0.29.0)
@@ -103,6 +104,7 @@ The payload has =state=, =reason=, =reset_at= and =retry_at= (the reset when the
 | =message_id=   | string  | The daemon's id for the message (since 0.30.0). What =chat.steered= names. |
 | =steer=        | boolean | Ask for the message to be handed to the turn its session is already running instead of queued behind it (since 0.30.0). Honoured only with a =message_id=, and only from an agent whose =control.hello= listed ="steer"= in =features=. See "Steering" below. |
 | =channel=      | string  | Run the message in *another channel's* conversation: the turn uses that channel's session for =room_id= (keyed on =session_peer=) and its reply is posted there. Honoured only for a channel listed in =channels.clawtilla.inject_channels=; otherwise the message is dropped with a warning. Never steers, and never honours an =$OVERRIDE=. Since 0.30.4. |
+| =reactions=    | boolean | The reply to this message may be a reaction (since 0.32.0). The daemon sets it only for a person's message in a conversation whose clients show reactions; the agent then sends the turn =LC_REACTION_TURN_SUFFIX= as its per-turn instruction (an emoji-only reply becomes a reaction). Read only on the link's own messages, never on one carrying =channel=. Absent means =false=. libreclaw never turns the reply into a reaction itself on this link: the daemon applies the emoji-only rule, because only it can tell a delegated task from a person. |
 | =session_key=  | string  | The session the message belongs to, named outright (since 0.30.18). The router uses it verbatim, before the routing mode is consulted -- under =routing_mode: agent= too, which would otherwise put the message in the one =clawtilla:agent= session. The form is =clawtilla:<room>:<sender>= (=lc_session_key_parse()=: channel up to the first =:=, sender after the last, the room everything between, so the room may hold colons). A key that does not parse, or names another channel's session, is ignored with a warning and the message routes as if it had none. Ignored, with a warning naming the channel, on a message that also carries =channel=: only this link's own conversations may name a session. A member that is not a string is a warning, not an error. Absent: routing is exactly as before. |
 
 *** =control.hello= =features= (the clawtilla channel, since 0.30.0)
@@ -115,6 +117,24 @@ A list of what this build does beyond the protocol version, by name. ="steer"= m
 ="session_drop"= (since 0.30.18) means the agent answers every =chat.session_drop= with one =chat.session_dropped=. An older agent ignores the frame and never answers.
 
 ="session_fork"= (since 0.31.0) means the agent answers every =chat.session_fork= with one =chat.session_forked=, and records the CLI session each answered turn leaves so that it can. An older agent ignores the frame and never answers, so a daemon must not send it one: without the feature its only way to start a conversation from another is to replay the transcript into a fresh session.
+
+="reactions"= (since 0.32.0) means the agent reads =reactions= on a =chat.message_in= and sends and takes =chat.reaction= frames. A daemon must not send =chat.reaction= to an agent that did not list it; an older one ignores the frame, which loses nothing but the report.
+
+*** =chat.reaction= payload (the clawtilla channel, since 0.32.0)
+One reaction, put on or taken back.
+
+| Member        | Type    | Meaning |
+|---------------+---------+---------|
+| =room_id=     | string  | The room the message is in. |
+| =message_id=  | string  | The reacted-to message, by the daemon's id for it. A frame without one is dropped. |
+| =key=         | string  | The reaction: one emoji, fully qualified. A frame without one is dropped. |
+| =added=       | boolean | =false= when the reaction is taken back. Absent means =true=. |
+| =sender=      | string  | Who reacted: the agent's id agent → daemon; daemon → agent, the person or agent that reacted. |
+| =sender_name= | string  | Daemon → agent only: display name. |
+| =own=         | boolean | Daemon → agent only: the reacted-to message is this agent's own. |
+| =excerpt=     | string  | Daemon → agent only: the start of the reacted-to message. |
+
+Agent → daemon: the agent reacts (=lc_channel_react()= on the clawtilla channel, e.g. from a plugin); the daemon applies it as the agent's reaction. Daemon → agent: the channel emits =reaction-received=. The daemon delivers the *wake* for a person's reaction itself, as an ordinary message, so libreclaw does not wake the agent from this frame.
 
 *** What a turn tells the daemon about its conversation
 Each turn exports three variables to the AI CLI, and through it to the daemon's tools: =CLAWTILLA_ROOM_ID= (the room), and since 0.30.4 =CLAWTILLA_CHANNEL_ID= (the channel the room is on) and =CLAWTILLA_SESSION_PEER= (the counterparty the session is keyed on: the message's =session_peer=, or its sender). A room id alone does not name a session -- under the default routing a Matrix room is one session per sender -- so the last two are what let a daemon name this conversation again in a later =channel= frame.
@@ -461,6 +481,9 @@ The bridge client's WebSocket upgrade carries its bearer token, so it never foll
 - =error= (GError) --- wire-level error.
 
 *** =LcChannelManager=
+- =message-received= (LcChannel, LcInboundMessage) --- any registered channel received a message.
+- =reaction-received= (LcChannel, LcInboundReaction) --- any registered channel reported a reaction (since 0.32.0).
+
 Bridges show up via the normal =channel-registered= signal. The channel's =id= is =bridge:<key-name>:<seq>=; its =get_capabilities()= matches the standard =LcChannel= defaults.
 
 ** Tool registry semantics

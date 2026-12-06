@@ -1,0 +1,26 @@
+#+title: Emoji data: provenance and licences
+#+description: Where libreclaw's emoji table comes from, under which licences, and how to update it
+#+created: 2026-12-06T08:30:00-05:00
+#+updated: 2026-12-06T08:30:00-05:00
+
+* What is here
+The files in this directory are the inputs to =src/util/lc-emoji-table.c=, the one emoji table behind =LcEmoji= (=src/util/lc-emoji.h=): emoji-only detection, reaction keys, =:shortcode:= lookup and completion. clawtilla's daemon and clients use the same table through libreclaw.
+
+| File                  | What it is | Source | Version | Retrieved | SHA-256 | Licence |
+|-----------------------+------------+--------+---------+-----------+---------+---------|
+| =emoji-test.txt=      | Unicode UTS #51 emoji test data: every emoji sequence with its CLDR name, group and qualification | https://www.unicode.org/Public/emoji/latest/emoji-test.txt | Emoji 18.0 (file dated 2026-04-30) | 2026-12-06 | =8f3735cda1f92a779d78af67cf86066bb1f07143dc22f2ac29394d9bc57ab21a= | Unicode License v3 (=LICENSE-unicode.txt=) |
+| =gemoji.json=         | GitHub's gemoji database: the =:shortcode:= aliases (=aliases=) | https://raw.githubusercontent.com/github/gemoji/master/db/emoji.json | gemoji commit =fadaeaf1f1a9be82b321316a6c5502e43138b2f6= | 2026-12-06 | =b174ae2aeb321b52f64adb9ff412f966a7f338839d780784dd15dcad702c2dd6= | MIT (=LICENSE-gemoji.txt=) |
+| =LICENSE-unicode.txt= | The Unicode licence text | https://www.unicode.org/license.txt | -- | 2026-12-06 | =e7a93b009565cfce55919a381437ac4db883e9da2126fa28b91d12732bc53d96= | -- |
+| =LICENSE-gemoji.txt=  | gemoji's MIT licence | https://raw.githubusercontent.com/github/gemoji/master/LICENSE | -- | 2026-12-06 | =7ea1d1fd0602e6623b9a65e791499a0ea5a2f5f60f91bfad78cbaeee19da26e6= | -- |
+
+Both licences permit redistribution and derived data with the notice kept; the generated table's header names both, and these files ship beside it.
+
+* What is used from each
+- From =emoji-test.txt=: every line (fully-qualified, minimally-qualified, unqualified and component), its code points, CLDR name and group. All statuses are kept so text typed without VS16 is still recognised; only fully-qualified rows are offered for entry.
+- From =gemoji.json=: =emoji= and =aliases= only. An alias is attached to the fully-qualified row whose code points match once U+FE0F is ignored. At the 2026-12-06 import all 1870 gemoji entries matched a row.
+
+* Updating
+1. Download the newer files over the ones here, keeping their names.
+2. Update the table above: version, date, SHA-256 (=sha256sum data/emoji/*=).
+3. =make emoji-table= (needs =yq= v4 and gawk), then =make test= -- =tests/test-emoji-table.sh= checks the committed table matches the data, and =tests/test-emoji.c= checks the classifier.
+4. Commit the data, this file and =src/util/lc-emoji-table.c= together.

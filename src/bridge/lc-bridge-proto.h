@@ -106,6 +106,14 @@ G_BEGIN_DECLS
  *   used at all, "invalid" (with an `error` -- a missing or malformed
  *   member, or a `new_key` already in use), "unsupported" (no session
  *   manager) or "failed" (storage; with an `error`).  Since: 0.31.0
+ * @LC_BRIDGE_FRAME_CHAT_REACTION: Either side: an emoji reaction on a
+ *   message, `room_id`, `message_id` (the id the daemon gave the
+ *   message), `key` (the emoji) and `added` (%FALSE when it is taken
+ *   back).  Client → server: the agent reacts (lc_channel_react()).
+ *   Server → client: someone reacted, with `sender` and `sender_name`;
+ *   the channel emits #LcChannel::reaction-received.  Only sent to a
+ *   peer whose control.hello listed the "reactions" feature.
+ *   Since: 0.32.0
  *   the list of MCP endpoints the client exposes
  *
  * Enumeration of bridge frame kinds, derived from the "kind" string
@@ -135,7 +143,8 @@ typedef enum {
     LC_BRIDGE_FRAME_CHAT_SESSION_DROP,
     LC_BRIDGE_FRAME_CHAT_SESSION_DROPPED,
     LC_BRIDGE_FRAME_CHAT_SESSION_FORK,
-    LC_BRIDGE_FRAME_CHAT_SESSION_FORKED
+    LC_BRIDGE_FRAME_CHAT_SESSION_FORKED,
+    LC_BRIDGE_FRAME_CHAT_REACTION
 } LcBridgeFrameKind;
 
 /**

@@ -293,7 +293,12 @@ data: {"channel":"matrix","room":"!room:server","sender":"@user:server","body":"
 
 event: session
 data: {"key":"...","state":"ready"}
+
+event: reaction
+data: {"channel":"matrix","room":"!room:server","sender":"@user:server","message_id":"$event","key":"👍","added":true}
 #+end_example
+
+=reaction= (since 0.32.0) is someone putting a reaction on a message, or taking it back (=added: false=).
 
 Connect with:
 

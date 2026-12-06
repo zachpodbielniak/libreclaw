@@ -277,6 +277,37 @@ void          lc_inbound_message_set_steer(LcInboundMessage *msg,
 gboolean      lc_inbound_message_get_steer(const LcInboundMessage *msg);
 
 /**
+ * lc_inbound_message_set_reactions:
+ * @msg: an #LcInboundMessage
+ * @reactions: whether the reply to this message may be a reaction
+ *
+ * Marks a message whose answer may be a reaction rather than a message:
+ * it came from a person, on a channel that shows reactions (and has
+ * them switched on), and carries a message id a reaction can point at.
+ * #LcApp sets it for channels that declare
+ * %LC_CHANNEL_CAPABILITY_REACTIONS; the clawtilla channel takes it from
+ * the daemon, which knows whether the conversation is with a person.
+ *
+ * A marked turn is sent %LC_REACTION_TURN_SUFFIX as its turn suffix, and
+ * an emoji-only reply to it is posted as a reaction (see
+ * lc_channel_react()).
+ *
+ * Since: 0.32.0
+ */
+void          lc_inbound_message_set_reactions(LcInboundMessage *msg,
+                                               gboolean          reactions);
+
+/**
+ * lc_inbound_message_get_reactions:
+ * @msg: an #LcInboundMessage
+ *
+ * Returns: %TRUE when the reply to @msg may be a reaction
+ *
+ * Since: 0.32.0
+ */
+gboolean      lc_inbound_message_get_reactions(const LcInboundMessage *msg);
+
+/**
  * lc_outbound_message_new:
  * @channel_id: the target channel identifier
  * @target_room: (nullable): the target room identifier

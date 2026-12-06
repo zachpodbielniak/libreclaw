@@ -50,8 +50,10 @@ PUBLIC_HEADERS = \
 	$(SRCDIR)/core/lc-audio-manager.h \
 	$(SRCDIR)/core/lc-attachment.h \
 	$(SRCDIR)/core/lc-message.h \
+	$(SRCDIR)/core/lc-reaction.h \
 	$(SRCDIR)/core/lc-turn-step.h \
 	$(SRCDIR)/channel/lc-channel.h \
+	$(SRCDIR)/util/lc-emoji.h \
 	$(SRCDIR)/channel/lc-channel-manager.h \
 	$(SRCDIR)/channel/lc-channel-info.h \
 	$(SRCDIR)/channel/lc-matrix-channel.h \
@@ -140,6 +142,7 @@ LIB_SOURCES = \
 	$(SRCDIR)/lc-error.c \
 	$(SRCDIR)/core/lc-attachment.c \
 	$(SRCDIR)/core/lc-message.c \
+	$(SRCDIR)/core/lc-reaction.c \
 	$(SRCDIR)/core/lc-turn-step.c \
 	$(SRCDIR)/core/lc-router.c \
 	$(SRCDIR)/core/lc-app.c \
@@ -232,6 +235,8 @@ LIB_SOURCES = \
 	$(SRCDIR)/util/lc-source.c \
 	$(SRCDIR)/util/lc-http.c \
 	$(SRCDIR)/util/lc-text-transform.c \
+	$(SRCDIR)/util/lc-emoji.c \
+	$(SRCDIR)/util/lc-emoji-table.c \
 	$(SRCDIR)/util/lc-audio-compress.c
 
 # Object files
@@ -263,6 +268,19 @@ $(PODOMATION_STATIC):
 
 # Build podomation loadable modules into $(OUTDIR)/modules/ so the
 # locally-built binary finds them instead of system-installed ones.
+.PHONY: emoji-table emoji-table-check
+
+# The emoji table (src/util/lc-emoji-table.c) is generated from the
+# vendored data in data/emoji/ and committed, so a build needs neither
+# yq nor the data.  Regenerate after updating data/emoji/ (see
+# data/emoji/PROVENANCE.org); emoji-table-check fails if the committed
+# table no longer matches the data.
+emoji-table:
+	@bash tools/gen-emoji-table.sh
+
+emoji-table-check:
+	@bash $(TESTDIR)/test-emoji-table.sh
+
 .PHONY: pod-modules
 pod-modules: $(PODOMATION_STATIC) $(PODOMATION_VERSION_H)
 	@echo "Building podomation modules..."
@@ -685,6 +703,7 @@ test: $(BIN_TARGET) $(TEST_BINARIES) pod-modules
 	@bash $(TESTDIR)/test-source-helpers.sh || exit 1
 	@bash $(TESTDIR)/test-http-constructors.sh || exit 1
 	@bash $(TESTDIR)/test-dashboard-routes.sh || exit 1
+	@bash $(TESTDIR)/test-emoji-table.sh || exit 1
 	@rc=0; LC_BUILD_DIR=$(OUTDIR) LC_POD_MODULE_DIR=$(abspath $(OUTDIR)/modules) \
 		bash $(TESTDIR)/test-pod-module-symbols.sh || rc=$$?; \
 		if [ "$$rc" -eq 77 ]; then echo "test-pod-module-symbols.sh skipped (exit 77)"; \

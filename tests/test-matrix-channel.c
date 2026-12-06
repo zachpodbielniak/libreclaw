@@ -313,16 +313,12 @@ test_capabilities_none(void)
     g_autoptr(LcMatrixChannel) ch = NULL;
     LcChannelCapability caps;
 
-    /* The matrix channel does not implement get_capabilities yet —
-     * the interface default returns NONE.  Test that the call does
-     * not crash and returns a defined value. */
     ch = lc_matrix_channel_new(
         "https://matrix.example.com", "@bot:example.com", "tok", FALSE);
 
     caps = lc_channel_get_capabilities(LC_CHANNEL(ch));
-    UNUSED(caps);
-    /* No assertion on the exact value since it may be extended later;
-     * the important invariant is that the call completes without crash. */
+    /* Since 0.32.0 Matrix declares reactions (m.reaction). */
+    g_assert_true((caps & LC_CHANNEL_CAPABILITY_REACTIONS) != 0);
     g_assert_true(LC_IS_MATRIX_CHANNEL(ch));
 }
 
@@ -1775,6 +1771,8 @@ typedef struct {
                                          * RECONNECTING until cleared */
     gchar       *last_sync_token;  /* since token from most recent /sync */
     GMainLoop   *loop;
+    GPtrArray   *room_paths;       /* every /rooms request path, in order */
+    GPtrArray   *room_bodies;      /* and its request body */
 } MockMatrixServer;
 
 static gchar *
@@ -1963,6 +1961,16 @@ mock_server_room_event_cb(
     mock->media_hits++;
     mock_record_msgtype(mock, msg);
 
+    /* Path and body, so reaction and redaction requests can be read. */
+    {
+        SoupMessageBody *req = soup_server_message_get_request_body(msg);
+
+        g_ptr_array_add(mock->room_paths, g_strdup(path));
+        g_ptr_array_add(mock->room_bodies,
+                        g_strndup(req != NULL && req->data != NULL ? req->data : "",
+                                  req != NULL ? (gsize)req->length : 0));
+    }
+
     if (mock->media_should_stall && mock->held_media == NULL) {
         mock->held_media = msg;
         soup_server_message_pause(msg);
@@ -2004,6 +2012,8 @@ mock_matrix_server_start(void)
     mock->server = soup_server_new(NULL, NULL);
     mock->upload_should_stall = TRUE;
     mock->msgtypes = g_ptr_array_new_with_free_func(g_free);
+    mock->room_paths = g_ptr_array_new_with_free_func(g_free);
+    mock->room_bodies = g_ptr_array_new_with_free_func(g_free);
 
     soup_server_add_handler(mock->server,
                              "/_matrix/client/v3/sync",
@@ -2045,6 +2055,8 @@ mock_matrix_server_free(MockMatrixServer *mock)
     g_clear_object(&mock->server);
     g_clear_pointer(&mock->last_sync_token, g_free);
     g_clear_pointer(&mock->msgtypes, g_ptr_array_unref);
+    g_clear_pointer(&mock->room_paths, g_ptr_array_unref);
+    g_clear_pointer(&mock->room_bodies, g_ptr_array_unref);
     g_free(mock);
 }
 
@@ -3522,6 +3534,213 @@ test_send_queue_sheds_oldest_when_full(void)
     mock_matrix_server_free(mock);
 }
 
+/* ========================================================================= */
+/* /matrix-channel/reactions (Since 0.32.0)                                  */
+/* ========================================================================= */
+
+#define RX_THUMBS "\360\237\221\215"
+
+typedef struct {
+    GPtrArray *reactions;   /* LcInboundReaction copies */
+    gchar     *message_id;  /* the last message's id */
+} RxLog;
+
+static void
+rx_on_reaction(LcChannel *channel, LcInboundReaction *r, gpointer data)
+{
+    RxLog *log = data;
+
+    UNUSED(channel);
+    g_ptr_array_add(log->reactions, lc_inbound_reaction_copy(r));
+}
+
+static void
+rx_on_message(LcChannel *channel, LcInboundMessage *m, gpointer data)
+{
+    RxLog *log = data;
+
+    UNUSED(channel);
+    g_free(log->message_id);
+    log->message_id = g_strdup(lc_inbound_message_get_message_id(m));
+}
+
+/* Feeds a raw JSON array of timeline events. */
+static void
+rx_feed(LcMatrixChannel *ch, const gchar *room, const gchar *json)
+{
+    g_autoptr(JsonParser) parser = json_parser_new();
+
+    g_assert_true(json_parser_load_from_data(parser, json, -1, NULL));
+    lc_matrix_channel_process_timeline(ch, room,
+                                       json_node_get_array(json_parser_get_root(parser)));
+}
+
+/*
+ * Inbound: a message carries its event id; someone's m.reaction is
+ * reported with who, what and on which event; its redaction is reported
+ * as the same reaction taken back; our own reaction and a redaction of
+ * anything else are not reported.
+ */
+static void
+test_reactions_inbound(void)
+{
+    g_autoptr(LcMatrixChannel) ch = lc_matrix_channel_new(
+        "https://matrix.example.com", "@alpha:example.com", "token", FALSE);
+    RxLog log = { g_ptr_array_new_with_free_func((GDestroyNotify)lc_inbound_reaction_free), NULL };
+    LcInboundReaction *r;
+
+    g_signal_connect(ch, "reaction-received", G_CALLBACK(rx_on_reaction), &log);
+    g_signal_connect(ch, "message-received", G_CALLBACK(rx_on_message), &log);
+
+    rx_feed(ch, "!r:x",
+        "[{\"type\":\"m.room.message\",\"event_id\":\"$m1\",\"sender\":\"@z:x\","
+        "\"content\":{\"msgtype\":\"m.text\",\"body\":\"deploy that\"}}]");
+    g_assert_cmpstr(log.message_id, ==, "$m1");
+
+    rx_feed(ch, "!r:x",
+        "[{\"type\":\"m.reaction\",\"event_id\":\"$rx1\",\"sender\":\"@z:x\","
+        "\"origin_server_ts\":1700000000000,"
+        "\"content\":{\"m.relates_to\":{\"rel_type\":\"m.annotation\","
+        "\"event_id\":\"$m1\",\"key\":\"" RX_THUMBS "\"}}},"
+        /* our own: skipped */
+        "{\"type\":\"m.reaction\",\"event_id\":\"$rx2\",\"sender\":\"@alpha:example.com\","
+        "\"content\":{\"m.relates_to\":{\"rel_type\":\"m.annotation\","
+        "\"event_id\":\"$m1\",\"key\":\"x\"}}},"
+        /* not an annotation: skipped */
+        "{\"type\":\"m.reaction\",\"event_id\":\"$rx3\",\"sender\":\"@z:x\","
+        "\"content\":{\"m.relates_to\":{\"rel_type\":\"m.reference\","
+        "\"event_id\":\"$m1\",\"key\":\"y\"}}}]");
+    g_assert_cmpuint(log.reactions->len, ==, 1);
+    r = g_ptr_array_index(log.reactions, 0);
+    g_assert_cmpstr(lc_inbound_reaction_get_sender_id(r), ==, "@z:x");
+    g_assert_cmpstr(lc_inbound_reaction_get_room_id(r), ==, "!r:x");
+    g_assert_cmpstr(lc_inbound_reaction_get_message_id(r), ==, "$m1");
+    g_assert_cmpstr(lc_inbound_reaction_get_key(r), ==, RX_THUMBS);
+    g_assert_true(lc_inbound_reaction_get_added(r));
+    g_assert_cmpint(lc_inbound_reaction_get_timestamp(r), ==, 1700000000);
+    /* $m1 is the person's message, not ours. */
+    g_assert_false(lc_inbound_reaction_get_target_is_own(r));
+
+    /* A redaction of something else says nothing; of $rx1, a removal
+     * (room v11 puts "redacts" in content). */
+    rx_feed(ch, "!r:x",
+        "[{\"type\":\"m.room.redaction\",\"event_id\":\"$red0\",\"sender\":\"@z:x\","
+        "\"redacts\":\"$m1\",\"content\":{}},"
+        "{\"type\":\"m.room.redaction\",\"event_id\":\"$red1\",\"sender\":\"@z:x\","
+        "\"content\":{\"redacts\":\"$rx1\"}}]");
+    g_assert_cmpuint(log.reactions->len, ==, 2);
+    r = g_ptr_array_index(log.reactions, 1);
+    g_assert_false(lc_inbound_reaction_get_added(r));
+    g_assert_cmpstr(lc_inbound_reaction_get_key(r), ==, RX_THUMBS);
+    g_assert_cmpstr(lc_inbound_reaction_get_message_id(r), ==, "$m1");
+
+    /* Only once: the same redaction again is not a second removal. */
+    rx_feed(ch, "!r:x",
+        "[{\"type\":\"m.room.redaction\",\"event_id\":\"$red2\",\"sender\":\"@z:x\","
+        "\"redacts\":\"$rx1\",\"content\":{}}]");
+    g_assert_cmpuint(log.reactions->len, ==, 2);
+
+    g_ptr_array_unref(log.reactions);
+    g_free(log.message_id);
+}
+
+static void
+rx_on_sent(GObject *src, GAsyncResult *res, gpointer data)
+{
+    g_assert_true(lc_channel_send_message_finish(LC_CHANNEL(src), res, NULL));
+    *(gboolean *)data = TRUE;
+}
+
+/* The index of the first recorded /rooms path containing NEEDLE, or -1. */
+static gint
+rx_find_path(MockMatrixServer *mock, const gchar *needle)
+{
+    guint i;
+
+    for (i = 0; i < mock->room_paths->len; i++)
+        if (strstr(g_ptr_array_index(mock->room_paths, i), needle) != NULL)
+            return (gint)i;
+    return -1;
+}
+
+/*
+ * Against the mock homeserver: putting a reaction on is a PUT of an
+ * m.reaction with an m.annotation relation; taking it back redacts the
+ * event id the server gave it; a reaction on a message this channel sent
+ * is reported as on our own words, with an excerpt.
+ */
+static void
+test_reactions_send_and_remove(void)
+{
+    MockMatrixServer *mock = mock_matrix_server_start();
+    g_autofree gchar *homeserver = g_strdup_printf("http://127.0.0.1:%u", mock->port);
+    g_autoptr(LcMatrixChannel) ch = NULL;
+    g_autoptr(LcOutboundMessage) out = NULL;
+    g_autoptr(JsonParser) parser = json_parser_new();
+    RxLog log = { g_ptr_array_new_with_free_func((GDestroyNotify)lc_inbound_reaction_free), NULL };
+    JsonObject *rel;
+    gboolean sent = FALSE;
+    gint at;
+
+    ch = lc_matrix_channel_new(homeserver, "@bot:example.com", "tok", FALSE);
+    lc_channel_connect_async(LC_CHANNEL(ch), NULL, NULL, NULL);
+    WAIT_UNTIL(lc_channel_is_connected(LC_CHANNEL(ch)), 5000);
+
+    /* Put on. */
+    g_assert_true(lc_channel_react(LC_CHANNEL(ch), "!r:x", "$m1", RX_THUMBS, TRUE));
+    WAIT_UNTIL(rx_find_path(mock, "/send/m.reaction/") >= 0, 5000);
+    at = rx_find_path(mock, "/send/m.reaction/");
+    g_assert_true(json_parser_load_from_data(parser,
+        g_ptr_array_index(mock->room_bodies, at), -1, NULL));
+    rel = json_object_get_object_member(
+        json_node_get_object(json_parser_get_root(parser)), "m.relates_to");
+    g_assert_cmpstr(json_object_get_string_member(rel, "rel_type"), ==, "m.annotation");
+    g_assert_cmpstr(json_object_get_string_member(rel, "event_id"), ==, "$m1");
+    g_assert_cmpstr(json_object_get_string_member(rel, "key"), ==, RX_THUMBS);
+
+    /* Let the reply (event id "$evt") land, then take it back. */
+    drain_main_loop(200);
+    lc_channel_react(LC_CHANNEL(ch), "!r:x", "$m1", RX_THUMBS, FALSE);
+    WAIT_UNTIL(rx_find_path(mock, "/redact/") >= 0, 5000);
+    g_assert_nonnull(strstr(g_ptr_array_index(mock->room_paths,
+                                              rx_find_path(mock, "/redact/")),
+                            "$evt"));
+
+    /* A second removal has nothing left to redact. */
+    lc_channel_react(LC_CHANNEL(ch), "!r:x", "$m1", RX_THUMBS, FALSE);
+    drain_main_loop(200);
+    {
+        guint redacts = 0;
+        guint i;
+
+        for (i = 0; i < mock->room_paths->len; i++)
+            if (strstr(g_ptr_array_index(mock->room_paths, i), "/redact/"))
+                redacts++;
+        g_assert_cmpuint(redacts, ==, 1);
+    }
+
+    /* A message we send becomes "ours": a reaction on it says so. */
+    out = lc_outbound_message_new("matrix", "!r:x", NULL, "Deployed to prod.",
+                                  NULL, NULL);
+    lc_channel_send_message_async(LC_CHANNEL(ch), out, NULL, rx_on_sent, &sent);
+    WAIT_UNTIL(sent, 5000);
+    g_signal_connect(ch, "reaction-received", G_CALLBACK(rx_on_reaction), &log);
+    rx_feed(ch, "!r:x",
+        "[{\"type\":\"m.reaction\",\"event_id\":\"$rx9\",\"sender\":\"@z:x\","
+        "\"content\":{\"m.relates_to\":{\"rel_type\":\"m.annotation\","
+        "\"event_id\":\"$evt\",\"key\":\"" RX_THUMBS "\"}}}]");
+    g_assert_cmpuint(log.reactions->len, ==, 1);
+    g_assert_true(lc_inbound_reaction_get_target_is_own(
+        g_ptr_array_index(log.reactions, 0)));
+    g_assert_cmpstr(lc_inbound_reaction_get_target_excerpt(
+        g_ptr_array_index(log.reactions, 0)), ==, "Deployed to prod.");
+
+    lc_channel_disconnect_async(LC_CHANNEL(ch), NULL, NULL, NULL);
+    drain_main_loop(200);
+    g_ptr_array_unref(log.reactions);
+    mock_matrix_server_free(mock);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -3568,6 +3787,10 @@ main(int argc, char *argv[])
     /* LcChannel interface */
     g_test_add_func("/matrix-channel/interface/type-checks",
                     test_interface_type_checks);
+    g_test_add_func("/matrix-channel/reactions/inbound",
+                    test_reactions_inbound);
+    g_test_add_func("/matrix-channel/reactions/send-and-remove",
+                    test_reactions_send_and_remove);
     g_test_add_func("/matrix-channel/interface/capabilities",
                     test_capabilities_none);
 

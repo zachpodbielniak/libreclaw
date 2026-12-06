@@ -12,6 +12,7 @@
 /* Signal identifiers */
 enum {
     SIGNAL_MESSAGE_RECEIVED,
+    SIGNAL_REACTION_RECEIVED,
     SIGNAL_CHANNEL_REGISTERED,
     N_SIGNALS
 };
@@ -97,6 +98,24 @@ on_channel_message_received(
     LcChannelManager *self = LC_CHANNEL_MANAGER(user_data);
 
     g_signal_emit(self, signals[SIGNAL_MESSAGE_RECEIVED], 0, channel, msg);
+}
+
+/*
+ * on_channel_reaction_received:
+ *
+ * The reaction twin of on_channel_message_received(): re-emits a
+ * channel's reaction on the manager (Since 0.32.0).
+ */
+static void
+on_channel_reaction_received(
+    LcChannel         *channel,
+    LcInboundReaction *reaction,
+    gpointer           user_data
+){
+    LcChannelManager *self = LC_CHANNEL_MANAGER(user_data);
+
+    g_signal_emit(self, signals[SIGNAL_REACTION_RECEIVED], 0, channel,
+                  reaction);
 }
 
 /* ========================================================================= */
@@ -186,6 +205,9 @@ lc_channel_manager_dispose(GObject *object)
             if (channel != NULL && handler_id != 0) {
                 g_signal_handler_disconnect(channel, handler_id);
             }
+            if (channel != NULL)
+                g_signal_handlers_disconnect_by_func(
+                    channel, on_channel_reaction_received, self);
         }
     }
 
@@ -222,6 +244,29 @@ lc_channel_manager_class_init(LcChannelManagerClass *klass)
                       2,
                       G_TYPE_OBJECT,
                       LC_TYPE_INBOUND_MESSAGE);
+
+    /**
+     * LcChannelManager::reaction-received:
+     * @self: the channel manager
+     * @channel: (type LcChannel): the channel the reaction arrived on
+     * @reaction: (type LcInboundReaction): the reaction
+     *
+     * Re-emitted when any registered channel reports a reaction.
+     *
+     * Since: 0.32.0
+     */
+    signals[SIGNAL_REACTION_RECEIVED] =
+        g_signal_new("reaction-received",
+                      G_TYPE_FROM_CLASS(klass),
+                      G_SIGNAL_RUN_LAST,
+                      0,
+                      NULL,
+                      NULL,
+                      NULL,
+                      G_TYPE_NONE,
+                      2,
+                      G_TYPE_OBJECT,
+                      LC_TYPE_INBOUND_REACTION);
 
     /**
      * LcChannelManager::channel-registered:
@@ -314,6 +359,8 @@ lc_channel_manager_register(
     g_hash_table_insert(self->handler_ids,
                         g_strdup(id),
                         GSIZE_TO_POINTER((gsize)handler_id));
+    g_signal_connect(channel, "reaction-received",
+                     G_CALLBACK(on_channel_reaction_received), self);
 
     g_info("Channel registered: '%s' (%s)",
            id, lc_channel_get_display_name(channel));
@@ -355,6 +402,8 @@ lc_channel_manager_unregister(
             g_signal_handler_disconnect(channel, handler_id);
         g_hash_table_remove(self->handler_ids, id);
     }
+    g_signal_handlers_disconnect_by_func(channel,
+                                         on_channel_reaction_received, self);
 
     g_info("Channel unregistered: '%s'", id);
     g_hash_table_remove(self->channels, id);

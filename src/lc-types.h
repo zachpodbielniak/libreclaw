@@ -24,6 +24,7 @@ typedef struct _LcRouter LcRouter;
 /* Boxed types */
 typedef struct _LcInboundMessage LcInboundMessage;
 typedef struct _LcOutboundMessage LcOutboundMessage;
+typedef struct _LcInboundReaction LcInboundReaction;
 typedef struct _LcAttachment LcAttachment;
 typedef struct _LcTurnStep LcTurnStep;
 
