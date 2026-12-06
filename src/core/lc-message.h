@@ -340,6 +340,33 @@ const gchar * lc_outbound_message_get_body(const LcOutboundMessage *msg);
 const gchar * lc_outbound_message_get_html_body(const LcOutboundMessage *msg);
 const gchar * lc_outbound_message_get_thread_id(const LcOutboundMessage *msg);
 
+/**
+ * lc_outbound_message_set_failure:
+ * @msg: an #LcOutboundMessage
+ * @failure: (nullable): why the turn failed, short; %NULL for none
+ *
+ * Marks the reply as the account of a failed turn rather than an answer:
+ * the CLI ended the turn with an error (Claude Code's `"is_error": true`,
+ * an expired login, a rate limit), or processing failed.  The text is
+ * still delivered; a channel that can say so (the clawtilla bridge's
+ * `failed` and `failure` members) does, so a task is not settled as
+ * done on it.
+ *
+ * Since: 0.32.1
+ */
+void          lc_outbound_message_set_failure(LcOutboundMessage *msg,
+                                              const gchar       *failure);
+
+/**
+ * lc_outbound_message_get_failure:
+ * @msg: an #LcOutboundMessage
+ *
+ * Returns: (nullable): why the turn failed, or %NULL for an ordinary reply
+ *
+ * Since: 0.32.1
+ */
+const gchar * lc_outbound_message_get_failure(const LcOutboundMessage *msg);
+
 void          lc_outbound_message_add_mention(LcOutboundMessage *msg, const gchar *user_id);
 /**
  * lc_outbound_message_get_mentions:

@@ -975,6 +975,17 @@ clawtilla_channel_send_message_async(LcChannel          *channel,
     if (self->agent_name != NULL)
         json_object_set_string_member(payload, "sender_name", self->agent_name);
 
+    /*
+     * A failed turn says so (0.32.1): the daemon settles a task on the
+     * last reply of a turn, and without this an expired login's error
+     * text was settled as the task's completed result.
+     */
+    if (lc_outbound_message_get_failure(message) != NULL) {
+        json_object_set_boolean_member(payload, "failed", TRUE);
+        json_object_set_string_member(payload, "failure",
+                                      lc_outbound_message_get_failure(message));
+    }
+
     if (!send_frame(self, LC_BRIDGE_FRAME_CHAT_MESSAGE_OUT, NULL, payload,
                     &error)) {
         g_task_return_error(task, g_steal_pointer(&error));

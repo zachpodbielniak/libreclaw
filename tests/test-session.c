@@ -1397,6 +1397,75 @@ test_session_records_provider(void)
     g_assert_cmpint(g_rmdir(dir), ==, 0);
 }
 
+/*
+ * A turn the CLI ended in an error is delivered marked as failed
+ * (clawtilla VENTURE #229).  Claude Code reports an expired login, an API
+ * error or a crash as a result line with "is_error": true and the
+ * failure as its text; the reply still carries that text, and now says
+ * the turn failed, with the text's first line as the reason, so the
+ * clawtilla bridge does not settle a task as done on it.  An ordinary
+ * result is not marked.
+ */
+static void
+run_fake_claude_turn(const gchar *result_line, WatchdogTurnResult *result)
+{
+    g_autofree gchar *dir = g_dir_make_tmp("lc-failed-XXXXXX", NULL);
+    g_autofree gchar *script = g_build_filename(dir, "claude", NULL);
+    g_autofree gchar *body = g_strdup_printf(
+        "#!/bin/sh\ncat >/dev/null\nprintf '%%s\\n' '%s'\n", result_line);
+    g_autofree gchar *old_path = g_strdup(g_getenv("CLAUDE_CODE_PATH"));
+    g_autoptr(LcSession) session = NULL;
+    LcInboundMessage *msg;
+
+    g_assert_true(g_file_set_contents(script, body, -1, NULL));
+    g_assert_cmpint(g_chmod(script, 0700), ==, 0);
+    g_setenv("CLAUDE_CODE_PATH", script, TRUE);
+
+    session = lc_session_new("test:failed-turn", "sonnet", "sys", dir);
+    msg = lc_inbound_message_new("test", "user", NULL, "room", NULL,
+                                 "hello", 0);
+    lc_session_process_message_async(session, msg, NULL,
+                                     on_watchdog_turn_finish, result);
+    lc_inbound_message_free(msg);
+    pump_until_done(&result->done, 10 * G_USEC_PER_SEC);
+
+    g_clear_object(&session);
+    if (old_path != NULL)
+        g_setenv("CLAUDE_CODE_PATH", old_path, TRUE);
+    else
+        g_unsetenv("CLAUDE_CODE_PATH");
+    g_unlink(script);
+    g_rmdir(dir);
+}
+
+static void
+test_session_marks_a_failed_turn(void)
+{
+    WatchdogTurnResult failed = { FALSE, NULL, NULL };
+    WatchdogTurnResult fine = { FALSE, NULL, NULL };
+
+    run_fake_claude_turn(
+        "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":true,"
+        "\"result\":\"Invalid API key \\u00b7 Please run /login\\nmore\","
+        "\"session_id\":\"failed\"}", &failed);
+    g_assert_true(failed.done);
+    g_assert_no_error(failed.error);
+    g_assert_nonnull(failed.out);
+    g_assert_nonnull(strstr(lc_outbound_message_get_body(failed.out),
+                            "Please run /login"));
+    g_assert_cmpstr(lc_outbound_message_get_failure(failed.out), ==,
+                    "Invalid API key · Please run /login");
+    g_clear_pointer(&failed.out, lc_outbound_message_free);
+
+    run_fake_claude_turn(
+        "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,"
+        "\"result\":\"all done\",\"session_id\":\"fine\"}", &fine);
+    g_assert_true(fine.done);
+    g_assert_nonnull(fine.out);
+    g_assert_null(lc_outbound_message_get_failure(fine.out));
+    g_clear_pointer(&fine.out, lc_outbound_message_free);
+}
+
 /**
  * test_session_watchdog_cancels_stuck_turn:
  *
@@ -2179,6 +2248,7 @@ main(int argc, char *argv[])
     g_test_add_func("/session/watchdog/defaults",
                     test_session_watchdog_defaults);
     g_test_add_func("/lc/session/last-ai-provider", test_session_records_provider);
+    g_test_add_func("/lc/session/failed-turn-is-marked", test_session_marks_a_failed_turn);
     g_test_add_data_func("/lc/session/process-timeout/sync", GINT_TO_POINTER(FALSE),
                          test_session_process_timeout);
     g_test_add_data_func("/lc/session/process-timeout/stream", GINT_TO_POINTER(TRUE),

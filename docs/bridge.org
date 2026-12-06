@@ -107,6 +107,20 @@ The payload has =state=, =reason=, =reset_at= and =retry_at= (the reset when the
 | =reactions=    | boolean | The reply to this message may be a reaction (since 0.32.0). The daemon sets it only for a person's message in a conversation whose clients show reactions; the agent then sends the turn =LC_REACTION_TURN_SUFFIX= as its per-turn instruction (an emoji-only reply becomes a reaction). Read only on the link's own messages, never on one carrying =channel=. Absent means =false=. libreclaw never turns the reply into a reaction itself on this link: the daemon applies the emoji-only rule, because only it can tell a delegated task from a person. |
 | =session_key=  | string  | The session the message belongs to, named outright (since 0.30.18). The router uses it verbatim, before the routing mode is consulted -- under =routing_mode: agent= too, which would otherwise put the message in the one =clawtilla:agent= session. The form is =clawtilla:<room>:<sender>= (=lc_session_key_parse()=: channel up to the first =:=, sender after the last, the room everything between, so the room may hold colons). A key that does not parse, or names another channel's session, is ignored with a warning and the message routes as if it had none. Ignored, with a warning naming the channel, on a message that also carries =channel=: only this link's own conversations may name a session. A member that is not a string is a warning, not an error. Absent: routing is exactly as before. |
 
+*** =chat.message_out= payload (the clawtilla channel)
+| Member        | Type    | Meaning |
+|---------------+---------+---------|
+| =body=        | string  | The reply, or one part of it (a turn that wrote several things sends one frame per part). |
+| =room_id=     | string  | The conversation it answers in. |
+| =thread_id=   | string  | Matrix-style thread, if any. |
+| =html_body=   | string  | The body as HTML. |
+| =sender=      | string  | The agent's id. |
+| =sender_name= | string  | The agent's display name. |
+| =failed=      | boolean | =true= when the turn behind this reply failed and the body is the account of that failure rather than an answer (since 0.32.1): the AI CLI ended the turn with an error -- Claude Code's ="is_error": true=, an expired login, an API or rate-limit error, a crash -- or processing failed outright.  On a reply in parts only the last part carries it.  Absent means an ordinary reply. |
+| =failure=     | string  | With =failed=: why, short -- the first line of the CLI's error text, at most 300 characters, or the processing error. |
+
+The body is still sent either way: it is the only account of what happened.  A daemon that settles a task on a turn's last reply reads =failed= so a failed turn fails the task rather than completing it with the error text as its result (clawtilla VENTURE #229).  =lc_outbound_message_set_failure()= and =lc_outbound_message_get_failure()= are the same fact in-process; a channel without a way to say it delivers the text as before.
+
 *** =control.hello= =features= (the clawtilla channel, since 0.30.0)
 A list of what this build does beyond the protocol version, by name. ="steer"= means a =chat.message_in= may carry =steer: true= and every one that does is answered with exactly one =chat.steered=. A daemon must not ask an agent that did not list it: an older agent takes the message as an ordinary turn and never answers, so the daemon would hold the message's description waiting for an answer that does not come.
 

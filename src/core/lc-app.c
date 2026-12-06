@@ -9229,6 +9229,9 @@ on_process_message_finish(
                     lc_inbound_message_get_thread_id(data->inbound)
                 );
 
+                /* Not an answer: the turn failed, and says why. */
+                lc_outbound_message_set_failure(err_reply, err_msg);
+
                 lc_channel_send_message_async(err_channel, err_reply,
                                                NULL, NULL, NULL);
                 lc_outbound_message_free(err_reply);
@@ -9629,6 +9632,10 @@ on_process_message_finish(
                     for (k = 0; files != NULL && k < files->len; k++)
                         lc_outbound_message_add_attachment(
                             part, g_ptr_array_index(files, k));
+
+                    /* ...and so does a failed turn's mark. */
+                    lc_outbound_message_set_failure(part,
+                        lc_outbound_message_get_failure(outbound));
                 }
 
                 lc_channel_send_message_async(channel, part, NULL, NULL,

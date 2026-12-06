@@ -3297,6 +3297,27 @@ process_message_thread_func(
                 lc_outbound_message_add_segment(outbound, part, part_html);
             }
         }
+
+        /*
+         * A turn the CLI ended in an error is delivered as before -- the
+         * text is the only account of what happened -- and marked, so a
+         * channel that can carry it says the turn failed (clawtilla: a
+         * task settled on it fails instead of completing).  The reason
+         * is the text's first line, cut short.
+         */
+        if (self->last_stop_reason == (gint)AI_STOP_REASON_ERROR) {
+            g_autofree gchar *first = g_strdup(
+                (response_text != NULL && *response_text != '\0')
+                    ? response_text : "the turn ended in an error");
+            gchar *newline = strchr(first, '\n');
+            g_autofree gchar *reason = NULL;
+
+            if (newline != NULL)
+                *newline = '\0';
+            reason = g_utf8_substring(first, 0,
+                MIN(g_utf8_strlen(first, -1), (glong)300));
+            lc_outbound_message_set_failure(outbound, reason);
+        }
     }
 
     /* Update session bookkeeping */

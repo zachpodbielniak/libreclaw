@@ -364,6 +364,14 @@ struct _LcOutboundMessage
     GPtrArray *segments;   /* gchar*, plain bodies */
     GPtrArray *segments_html;
 
+    /*
+     * Set when the turn behind this reply failed -- the CLI ended it with
+     * an error (an expired login, an API or rate-limit error, a crash),
+     * or processing failed outright -- and the text is the account of
+     * that failure rather than an answer.  NULL for an ordinary reply.
+     */
+    gchar     *failure;
+
     gint       ref_count;
 };
 
@@ -433,7 +441,27 @@ lc_outbound_message_copy(const LcOutboundMessage *msg)
                 ? g_ptr_array_index(msg->segments_html, i) : NULL);
     }
 
+    copy->failure = g_strdup(msg->failure);
+
     return copy;
+}
+
+void
+lc_outbound_message_set_failure(LcOutboundMessage *msg,
+                                const gchar       *failure)
+{
+    g_return_if_fail(msg != NULL);
+
+    g_free(msg->failure);
+    msg->failure = g_strdup(failure);
+}
+
+const gchar *
+lc_outbound_message_get_failure(const LcOutboundMessage *msg)
+{
+    g_return_val_if_fail(msg != NULL, NULL);
+
+    return msg->failure;
 }
 
 void
@@ -452,6 +480,7 @@ lc_outbound_message_free(LcOutboundMessage *msg)
     g_ptr_array_unref(msg->attachments);
     g_clear_pointer(&msg->segments, g_ptr_array_unref);
     g_clear_pointer(&msg->segments_html, g_ptr_array_unref);
+    g_free(msg->failure);
     g_free(msg);
 }
 
