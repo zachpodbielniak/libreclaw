@@ -81,6 +81,7 @@ struct _LcSession
     LcSessionState       state;
     gint64               last_activity;
     AiCliClient         *ai_client;
+    gboolean             said_no_cgroup;
     GQueue              *message_queue;
     gboolean             processing;      /* TRUE while an AI call is in-flight */
 
@@ -1615,6 +1616,7 @@ lc_session_swap_cli_client(
     session_watch_client(self, new_client);
 
     self->ai_client = new_client;
+    self->said_no_cgroup = FALSE;
     g_free(self->model);
     self->model = g_strdup(model);
     g_free(self->cli_type);
@@ -3826,6 +3828,34 @@ session_apply_fork(LcSession *self)
     g_clear_pointer(&self->fork_session_id, g_free);
 }
 
+static void
+session_apply_task(LcSession *self, const LcInboundMessage *msg,
+                   GError **error)
+{
+    const gchar *task_id = lc_inbound_message_get_task_id(msg);
+    const gchar *cgroup_dir = lc_inbound_message_get_task_cgroup(msg);
+    g_autoptr(GError) local_error = NULL;
+
+    if (task_id != NULL)
+        ai_cli_client_set_env(self->ai_client, "CLAWTILLA_TASK_ID", task_id);
+    else
+        ai_cli_client_unset_env(self->ai_client, "CLAWTILLA_TASK_ID");
+
+    if (ai_cli_client_set_cgroup(self->ai_client, cgroup_dir, &local_error))
+        return;
+
+    if (g_error_matches(local_error, AI_ERROR, AI_ERROR_NOT_SUPPORTED)) {
+        if (!self->said_no_cgroup)
+            g_message("Session '%s': tasks run outside their cgroups: %s",
+                      self->session_key, local_error->message);
+        self->said_no_cgroup = TRUE;
+        return;
+    }
+
+    g_propagate_prefixed_error(error, g_steal_pointer(&local_error),
+                               "task %s: ", task_id);
+}
+
 /**
  * drain_next_message:
  * @self: an #LcSession
@@ -3839,6 +3869,7 @@ drain_next_message(LcSession *self)
 {
     QueuedMessage *qm;
     GTask         *task;
+    GError        *task_scope_error = NULL;
 
     if (self->processing)
         return;
@@ -3921,6 +3952,9 @@ drain_next_message(LcSession *self)
         ai_cli_client_set_turn_suffix(self->ai_client,
             lc_inbound_message_get_reactions(qm->msg)
                 ? LC_REACTION_TURN_SUFFIX : NULL);
+
+    if (self->ai_client != NULL)
+        session_apply_task(self, qm->msg, &task_scope_error);
 
     /*
      * A model for this turn only, for the same enqueue-versus-drain
@@ -4007,7 +4041,10 @@ drain_next_message(LcSession *self)
         ? g_strdup(ai_cli_client_get_session_id(self->ai_client)) : NULL;
     self->turn_running = TRUE;
 
-    g_task_run_in_thread(task, process_message_thread_func);
+    if (task_scope_error != NULL)
+        g_task_return_error(task, task_scope_error);
+    else
+        g_task_run_in_thread(task, process_message_thread_func);
     g_object_unref(task);
 }
 

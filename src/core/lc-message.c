@@ -28,6 +28,8 @@ struct _LcInboundMessage
     gchar     *message_id;  /* the sender's own id for it (Since 0.30.0) */
     gboolean   steer;       /* fold into a running turn if one can take it */
     gboolean   reactions;   /* the reply may be a reaction (Since 0.32.0) */
+    gchar     *task_id;
+    gchar     *task_cgroup;
     gint64     timestamp;
     GPtrArray *attachments;
     gint       ref_count;
@@ -92,6 +94,8 @@ lc_inbound_message_copy(const LcInboundMessage *msg)
     copy->message_id = g_strdup(msg->message_id);
     copy->steer = msg->steer;
     copy->reactions = msg->reactions;
+    copy->task_id = g_strdup(msg->task_id);
+    copy->task_cgroup = g_strdup(msg->task_cgroup);
 
     return copy;
 }
@@ -112,6 +116,8 @@ lc_inbound_message_free(LcInboundMessage *msg)
     g_free(msg->session_key);
     g_free(msg->model);
     g_free(msg->message_id);
+    g_free(msg->task_id);
+    g_free(msg->task_cgroup);
     g_ptr_array_unref(msg->attachments);
     g_free(msg);
 }
@@ -332,6 +338,37 @@ lc_inbound_message_get_reactions(const LcInboundMessage *msg)
 {
     g_return_val_if_fail(msg != NULL, FALSE);
     return msg->reactions;
+}
+
+void
+lc_inbound_message_set_task(LcInboundMessage *msg,
+                            const gchar      *task_id,
+                            const gchar      *cgroup_dir)
+{
+    g_return_if_fail(msg != NULL);
+
+    g_clear_pointer(&msg->task_id, g_free);
+    g_clear_pointer(&msg->task_cgroup, g_free);
+    if (task_id == NULL || *task_id == '\0')
+        return;
+
+    msg->task_id = g_strdup(task_id);
+    if (cgroup_dir != NULL && *cgroup_dir != '\0')
+        msg->task_cgroup = g_strdup(cgroup_dir);
+}
+
+const gchar *
+lc_inbound_message_get_task_id(const LcInboundMessage *msg)
+{
+    g_return_val_if_fail(msg != NULL, NULL);
+    return msg->task_id;
+}
+
+const gchar *
+lc_inbound_message_get_task_cgroup(const LcInboundMessage *msg)
+{
+    g_return_val_if_fail(msg != NULL, NULL);
+    return msg->task_cgroup;
 }
 
 /* ========================================================================= */

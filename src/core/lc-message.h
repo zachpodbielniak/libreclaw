@@ -308,6 +308,50 @@ void          lc_inbound_message_set_reactions(LcInboundMessage *msg,
 gboolean      lc_inbound_message_get_reactions(const LcInboundMessage *msg);
 
 /**
+ * lc_inbound_message_set_task:
+ * @msg: an #LcInboundMessage
+ * @task_id: (nullable): the id of the task this message is a turn of
+ * @cgroup_dir: (nullable): the cgroup v2 directory the task's CLI runs in
+ *
+ * Marks @msg as a turn of the sender's task @task_id.  The session puts
+ * the id in the CLI's environment as `CLAWTILLA_TASK_ID`, and starts the
+ * CLI in @cgroup_dir when there is one, so whatever the CLI starts stays
+ * in the task's cgroup and the sender can end it all when the task ends
+ * (see ai_cli_client_set_cgroup()).  A turn of a message with no task
+ * has neither.  @cgroup_dir without @task_id is ignored.
+ *
+ * Applied when the turn is taken off the session's queue, for the reason
+ * lc_inbound_message_set_model() is.
+ *
+ * Since: 0.32.3
+ */
+void          lc_inbound_message_set_task(LcInboundMessage *msg,
+                                          const gchar      *task_id,
+                                          const gchar      *cgroup_dir);
+
+/**
+ * lc_inbound_message_get_task_id:
+ * @msg: an #LcInboundMessage
+ *
+ * Returns: (transfer none) (nullable): the task id set with
+ *   lc_inbound_message_set_task(), or %NULL
+ *
+ * Since: 0.32.3
+ */
+const gchar * lc_inbound_message_get_task_id(const LcInboundMessage *msg);
+
+/**
+ * lc_inbound_message_get_task_cgroup:
+ * @msg: an #LcInboundMessage
+ *
+ * Returns: (transfer none) (nullable): the task's cgroup directory set
+ *   with lc_inbound_message_set_task(), or %NULL
+ *
+ * Since: 0.32.3
+ */
+const gchar * lc_inbound_message_get_task_cgroup(const LcInboundMessage *msg);
+
+/**
  * lc_outbound_message_new:
  * @channel_id: the target channel identifier
  * @target_room: (nullable): the target room identifier

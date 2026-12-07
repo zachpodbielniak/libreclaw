@@ -253,6 +253,17 @@ test_hello_names_the_agent(void)
                               "reactions") == 0;
             g_assert_true(has_reactions);
         }
+
+        {
+            gboolean has_task_scope = FALSE;
+            guint i;
+
+            for (i = 0; i < json_array_get_length(features); i++)
+                has_task_scope = has_task_scope ||
+                    g_strcmp0(json_array_get_string_element(features, i),
+                              "task_scope") == 0;
+            g_assert_true(has_task_scope);
+        }
     }
 
     fixture_teardown(&fixture);
@@ -937,6 +948,71 @@ test_inbound_session_key(void)
     fixture_teardown(&fixture);
 }
 
+static void
+test_inbound_task(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(LcClawtillaChannel) channel = NULL;
+    g_autoptr(JsonObject) hello = NULL;
+    InboundCapture capture = { 0 };
+
+    fixture_setup(&fixture);
+    capture.fixture = &fixture;
+
+    channel = lc_clawtilla_channel_new(fixture.socket_path, "chief");
+    g_signal_connect(channel, "message-received",
+                     G_CALLBACK(on_message_received), &capture);
+
+    lc_channel_connect_async(LC_CHANNEL(channel), NULL, NULL, NULL);
+    g_assert_true(pump_until(have_connection, &fixture, 2000));
+    hello = read_frame(&fixture, NULL);
+
+    write_frame(&fixture,
+        "{\"v\":1,\"kind\":\"chat.message_in\",\"payload\":{"
+        "\"room_id\":\"dm:chief:operator\",\"sender\":\"operator\","
+        "\"task_id\":\"task-01a\","
+        "\"task_cgroup\":\"/sys/fs/cgroup/x/clawtilla-task-01a\","
+        "\"body\":\"do the work\"}}");
+    g_assert_true(pump_until(have_message, &capture, 2000));
+    g_assert_cmpstr(lc_inbound_message_get_task_id(capture.received), ==,
+                    "task-01a");
+    g_assert_cmpstr(lc_inbound_message_get_task_cgroup(capture.received), ==,
+                    "/sys/fs/cgroup/x/clawtilla-task-01a");
+    g_clear_pointer(&capture.received, lc_inbound_message_free);
+
+    write_frame(&fixture,
+        "{\"v\":1,\"kind\":\"chat.message_in\",\"payload\":{"
+        "\"room_id\":\"dm:chief:operator\",\"sender\":\"operator\","
+        "\"body\":\"hi\"}}");
+    g_assert_true(pump_until(have_message, &capture, 2000));
+    g_assert_null(lc_inbound_message_get_task_id(capture.received));
+    g_assert_null(lc_inbound_message_get_task_cgroup(capture.received));
+    g_clear_pointer(&capture.received, lc_inbound_message_free);
+
+    write_frame(&fixture,
+        "{\"v\":1,\"kind\":\"chat.message_in\",\"payload\":{"
+        "\"room_id\":\"dm:chief:operator\",\"sender\":\"operator\","
+        "\"task_cgroup\":\"/sys/fs/cgroup/x/stray\","
+        "\"body\":\"hi\"}}");
+    g_assert_true(pump_until(have_message, &capture, 2000));
+    g_assert_null(lc_inbound_message_get_task_id(capture.received));
+    g_assert_null(lc_inbound_message_get_task_cgroup(capture.received));
+    g_clear_pointer(&capture.received, lc_inbound_message_free);
+
+    g_test_expect_message(G_LOG_DOMAIN, G_LOG_LEVEL_WARNING,
+                          "*task_id is not a string*");
+    write_frame(&fixture,
+        "{\"v\":1,\"kind\":\"chat.message_in\",\"payload\":{"
+        "\"room_id\":\"dm:chief:operator\",\"sender\":\"operator\","
+        "\"task_id\":7,\"body\":\"hi\"}}");
+    g_assert_true(pump_until(have_message, &capture, 2000));
+    g_test_assert_expected_messages();
+    g_assert_null(lc_inbound_message_get_task_id(capture.received));
+    g_clear_pointer(&capture.received, lc_inbound_message_free);
+
+    fixture_teardown(&fixture);
+}
+
 /* What the drop function in the test was asked, and what it answers */
 typedef struct {
     guint        calls;
@@ -1489,6 +1565,7 @@ main(int argc, char *argv[])
     g_test_add_func("/clawtilla-channel/capabilities", test_capabilities);
     g_test_add_func("/clawtilla-channel/reactions",
                     test_reactions_over_the_link);
+    g_test_add_func("/clawtilla-channel/inbound-task", test_inbound_task);
     g_test_add_func("/clawtilla-channel/inbound-session-key",
                     test_inbound_session_key);
     g_test_add_func("/clawtilla-channel/session-drop",

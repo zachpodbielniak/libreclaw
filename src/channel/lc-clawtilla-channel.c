@@ -180,6 +180,7 @@ send_hello(LcClawtillaChannel *self, GError **error)
          * tells the model that an emoji-only reply is a reaction.
          */
         json_array_add_string_element(features, "reactions");
+        json_array_add_string_element(features, "task_scope");
         json_object_set_array_member(payload, "features", features);
     }
 
@@ -188,6 +189,28 @@ send_hello(LcClawtillaChannel *self, GError **error)
 }
 
 /* ── Receiving ───────────────────────────────────────────────────── */
+
+/*
+ * json_object_get_string_member() is a critical on anything but a
+ * value, so a malformed member is a warning here.
+ */
+static const gchar *
+frame_string_member(JsonObject *payload, const gchar *name)
+{
+    JsonNode *node;
+
+    if (!json_object_has_member(payload, name))
+        return NULL;
+
+    node = json_object_get_member(payload, name);
+    if (JSON_NODE_HOLDS_VALUE(node) &&
+        json_node_get_value_type(node) == G_TYPE_STRING)
+        return json_node_get_string(node);
+    if (!JSON_NODE_HOLDS_NULL(node))
+        g_warning("clawtilla: chat.message_in %s is not a string; ignored",
+                  name);
+    return NULL;
+}
 
 /*
  * Turns a chat.message_in frame into an inbound message and emits it.
@@ -350,6 +373,10 @@ handle_chat_message(LcClawtillaChannel *self, JsonObject *payload)
         json_object_get_boolean_member_with_default(payload, "reactions",
                                                     FALSE))
         lc_inbound_message_set_reactions(message, TRUE);
+
+    lc_inbound_message_set_task(message,
+        frame_string_member(payload, "task_id"),
+        frame_string_member(payload, "task_cgroup"));
 
     g_signal_emit_by_name(LC_CHANNEL(self), "message-received", message);
 }
