@@ -11,7 +11,12 @@
 #include "ai-glib.h"
 
 #include <cmark.h>
+#include <glib-unix.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <string.h>
+#include <unistd.h>
+#include <sys/xattr.h>
 #include <glib/gstdio.h>
 
 /* ========================================================================= */
@@ -82,6 +87,7 @@ struct _LcSession
     gint64               last_activity;
     AiCliClient         *ai_client;
     gboolean             said_no_cgroup;
+    gint                 task_cgroup_fd;
     GQueue              *message_queue;
     gboolean             processing;      /* TRUE while an AI call is in-flight */
 
@@ -948,6 +954,7 @@ lc_session_finalize(GObject *object)
         g_string_free(self->step_text, TRUE);
     g_clear_pointer(&self->step_context, g_main_context_unref);
     g_mutex_clear(&self->step_lock);
+    g_clear_fd(&self->task_cgroup_fd, NULL);
 
     g_free(self->session_key);
     g_free(self->model);
@@ -1210,6 +1217,7 @@ lc_session_init(LcSession *self)
 {
     self->state                 = LC_SESSION_STATE_IDLE;
     self->last_activity         = 0;
+    self->task_cgroup_fd        = -1;
     self->ai_client             = NULL;
     self->message_queue         = g_queue_new();
     self->processing            = FALSE;
@@ -2560,6 +2568,36 @@ lc_session_build_sender_header(const gchar *channel_id,
 }
 
 /*
+ * Read through @fd, not the path: the kernel still returns the xattr of
+ * a removed cgroup directory through an fd open on it, and a new cgroup
+ * made at the same path does not carry it.
+ */
+static gboolean
+task_cgroup_has_ended(gint fd)
+{
+    return fd >= 0 &&
+           fgetxattr(fd, LC_TASK_CGROUP_ENDED_XATTR, NULL, 0) >= 0;
+}
+
+static gboolean
+session_replace_error_if_task_ended(LcSession              *self,
+                                    const LcInboundMessage *msg,
+                                    GError                **error)
+{
+    const gchar *task_id = lc_inbound_message_get_task_id(msg);
+
+    if (!task_cgroup_has_ended(self->task_cgroup_fd))
+        return FALSE;
+
+    g_message("Session '%s': task %s ended during the turn: %s",
+              self->session_key, task_id, (*error)->message);
+    g_clear_error(error);
+    g_set_error(error, LC_ERROR, LC_ERROR_TASK_ENDED,
+                "task %s has ended", task_id);
+    return TRUE;
+}
+
+/*
  * Thread function for processing a message synchronously via the
  * AI CLI client. Runs in a GTask worker thread to avoid blocking
  * the main loop.
@@ -2865,6 +2903,12 @@ process_message_thread_func(
         response_text = ai_response_get_text(response);
     }
 
+    if (error != NULL && session_replace_error_if_task_ended(self, msg, &error)) {
+        self->state = LC_SESSION_STATE_IDLE;
+        g_task_return_error(task, error);
+        return;
+    }
+
     if (error != NULL) {
         /*
          * A session limit is reported as the pause it is, not as a
@@ -2965,6 +3009,12 @@ process_message_thread_func(
             cli_client, retry_messages, cancellable, &error);
 
         g_list_free(retry_messages);
+
+        if (error != NULL && session_replace_error_if_task_ended(self, msg, &error)) {
+            self->state = LC_SESSION_STATE_IDLE;
+            g_task_return_error(task, error);
+            return;
+        }
 
         if (error != NULL) {
             g_warning("Session '%s': non-answer retry failed: %s",
@@ -3694,6 +3744,7 @@ on_internal_process_finish(
 
     /* The turn is over — disarm its watchdog before anything else */
     clear_turn_watchdog(self);
+    g_clear_fd(&self->task_cgroup_fd, NULL);
 
     /* Mark processing as done so drain_next_message can fire */
     self->processing = FALSE;
@@ -3840,6 +3891,20 @@ session_apply_task(LcSession *self, const LcInboundMessage *msg,
         ai_cli_client_set_env(self->ai_client, "CLAWTILLA_TASK_ID", task_id);
     else
         ai_cli_client_unset_env(self->ai_client, "CLAWTILLA_TASK_ID");
+
+    g_clear_fd(&self->task_cgroup_fd, NULL);
+    if (task_id != NULL && cgroup_dir != NULL) {
+        self->task_cgroup_fd = open(cgroup_dir,
+                                    O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        if ((self->task_cgroup_fd < 0 && errno == ENOENT) ||
+            task_cgroup_has_ended(self->task_cgroup_fd)) {
+            g_message("Session '%s': skipped a turn of task %s, which has "
+                      "ended", self->session_key, task_id);
+            g_set_error(error, LC_ERROR, LC_ERROR_TASK_ENDED,
+                        "task %s has ended", task_id);
+            return;
+        }
+    }
 
     if (ai_cli_client_set_cgroup(self->ai_client, cgroup_dir, &local_error))
         return;

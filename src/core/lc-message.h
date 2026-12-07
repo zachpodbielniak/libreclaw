@@ -341,6 +341,19 @@ void          lc_inbound_message_set_task(LcInboundMessage *msg,
 const gchar * lc_inbound_message_get_task_id(const LcInboundMessage *msg);
 
 /**
+ * LC_TASK_CGROUP_ENDED_XATTR:
+ *
+ * The extended attribute a daemon sets on a task's cgroup directory
+ * before it ends the cgroup.  A turn whose cgroup carries it, or whose
+ * cgroup is gone, belongs to a task that has ended: it does not run,
+ * and one that was running when the cgroup ended fails with
+ * %LC_ERROR_TASK_ENDED rather than as a failed turn.
+ *
+ * Since: 0.32.3
+ */
+#define LC_TASK_CGROUP_ENDED_XATTR "user.clawtilla.ended"
+
+/**
  * lc_inbound_message_get_task_cgroup:
  * @msg: an #LcInboundMessage
  *

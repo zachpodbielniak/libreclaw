@@ -794,6 +794,15 @@ test_error_msg_cancelled(void)
     g_assert_null(lc_app_error_to_user_message(error));
 }
 
+static void
+test_error_msg_task_ended(void)
+{
+    g_autoptr(GError) error = g_error_new_literal(
+        LC_ERROR, LC_ERROR_TASK_ENDED, "task task-01a has ended");
+
+    g_assert_null(lc_app_error_to_user_message(error));
+}
+
 /**
  * test_error_msg_context_length:
  *
@@ -1087,6 +1096,8 @@ main(int argc, char *argv[])
                     test_error_msg_null);
     g_test_add_func("/app/error-to-user-message/cancelled",
                     test_error_msg_cancelled);
+    g_test_add_func("/app/error-to-user-message/task-ended",
+                    test_error_msg_task_ended);
     g_test_add_func("/app/error-to-user-message/context-length",
                     test_error_msg_context_length);
     g_test_add_func("/app/error-to-user-message/generic-ai-error",
