@@ -188,6 +188,24 @@ own_cgroup_relpath(void)
     return NULL;
 }
 
+/*
+ * /proc/self/cgroup's path is absolute from the hierarchy root
+ * ("/user.slice/..."). g_build_filename() drops every element before an
+ * absolute one, so joining "/sys/fs/cgroup" with that path yields the
+ * path itself. The test then looks for a directory that is not there,
+ * skips, and never sees a child move. Same mistake ai-glib's cgroup
+ * tests had before 0.18.3.
+ */
+static gchar *
+cgroup_fs_dir(const gchar *proc_path)
+{
+    while (*proc_path == '/')
+        proc_path++;
+    if (*proc_path == '\0')
+        return g_strdup("/sys/fs/cgroup");
+    return g_build_filename("/sys/fs/cgroup", proc_path, NULL);
+}
+
 static void
 test_task_id_only_in_a_task_turn(Fixture *fx, gconstpointer data)
 {
@@ -224,7 +242,8 @@ make_child_cgroup(gchar **name)
         g_test_skip("no cgroup v2 hierarchy");
         return NULL;
     }
-    own_dir = g_build_filename("/sys/fs/cgroup", own, NULL);
+    own_dir = cgroup_fs_dir(own);
+    g_assert_true(g_str_has_prefix(own_dir, "/sys/fs/cgroup"));
     subtree_path = g_build_filename(own_dir, "cgroup.subtree_control", NULL);
     if (!g_file_get_contents(subtree_path, &subtree, NULL, NULL) ||
         g_strstrip(subtree)[0] != '\0') {
