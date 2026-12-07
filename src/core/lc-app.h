@@ -184,8 +184,9 @@ lc_app_parse_message_override(const gchar *body, gchar **stripped_body);
  * should be delivered back to the originating room.
  *
  * - Intentional cancellation (%G_IO_ERROR_CANCELLED, from !stop /
- *   !kill) and a %NULL @error both return %NULL: there is nothing to
- *   tell the user, and the caller drops these silently.
+ *   !kill), a turn of a task that has ended (%LC_ERROR_TASK_ENDED,
+ *   since 0.32.3) and a %NULL @error all return %NULL: there is
+ *   nothing to tell the user, and the caller drops these silently.
  * - A context-window-exceeded error returns a tailored, actionable
  *   message pointing the user at !new.
  * - Every other error passes its detail through verbatim as

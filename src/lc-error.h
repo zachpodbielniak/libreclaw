@@ -55,6 +55,9 @@ G_BEGIN_DECLS
  * @LC_ERROR_API_NOT_FOUND: API endpoint or resource not found
  * @LC_ERROR_API_BAD_REQUEST: malformed API request
  * @LC_ERROR_QUEUE_FULL: session message queue is at capacity
+ * @LC_ERROR_STEERED: folded into the running turn (Since: 0.30.0)
+ * @LC_ERROR_TASK_ENDED: the turn's task ended, so the turn did not run
+ *   or was ended with it (Since: 0.32.3)
  *
  * Error codes for libreclaw operations.
  */
@@ -88,7 +91,8 @@ typedef enum {
     LC_ERROR_API_NOT_FOUND,      /* API endpoint/resource not found */
     LC_ERROR_API_BAD_REQUEST,    /* malformed API request */
     LC_ERROR_QUEUE_FULL,         /* session message queue is at capacity */
-    LC_ERROR_STEERED             /* folded into the running turn (0.30.0) */
+    LC_ERROR_STEERED,
+    LC_ERROR_TASK_ENDED
 } LcError;
 
 GQuark lc_error_quark(void);

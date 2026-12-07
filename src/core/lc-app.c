@@ -5299,6 +5299,9 @@ lc_app_error_to_user_message(const GError *error)
     if (g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
         return NULL;
 
+    if (g_error_matches(error, LC_ERROR, LC_ERROR_TASK_ENDED))
+        return NULL;
+
     /* Context window full: a tailored, actionable message. */
     if (g_error_matches(error, AI_ERROR, AI_ERROR_CONTEXT_LENGTH_EXCEEDED))
         return g_strdup("My context window is full. I need to start a fresh conversation. "
@@ -9186,18 +9189,12 @@ on_process_message_finish(
 
     if (outbound == NULL && error != NULL) {
         const gchar  *err_msg = error->message;
-        g_autofree gchar *user_msg = NULL;
+        g_autofree gchar *user_msg = lc_app_error_to_user_message(error);
 
-        /* Cancellation is intentional (!stop / !kill) -- drop silently */
-        if (g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED)) {
+        if (user_msg == NULL) {
             g_clear_error(&error);
             goto out;
         }
-
-        /* Map the error to user-facing text: context-window overflow
-         * gets a tailored message, everything else passes the detail
-         * through.  (Cancellation was already handled above.) */
-        user_msg = lc_app_error_to_user_message(error);
 
         g_warning("Message processing failed: %s", err_msg);
 
