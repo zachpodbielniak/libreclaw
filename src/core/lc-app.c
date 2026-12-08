@@ -9841,9 +9841,10 @@ lc_app_record_usage(
     const gchar *model,
     gint64       input_tokens,
     gint64       output_tokens,
-    gint64       reported_cost_micros
+    gint64       reported_cost_micros,
+    const gchar *provider_session,
+    gint64       provider_total_micros
 ){
-    gint64 cost_micros = 0;
     gint64 now;
 
     if (input_tokens <= 0 && output_tokens <= 0)
@@ -9851,49 +9852,45 @@ lc_app_record_usage(
 
     now = g_get_real_time() / G_USEC_PER_SEC;
 
-    /*
-     * The provider's own total wins over the price table.
-     *
-     * A CLI backend bills for cache reads and cache writes, and neither
-     * appears in the token counts it reports -- so pricing those two
-     * numbers gives a figure well under the real one on any turn with a
-     * warm context, which for an agent with a persistent session is
-     * every turn after the first.  The price table stays for the
-     * providers that report no cost at all; it is an estimate, and it
-     * is now only used where there is nothing better.
-     */
-    if (reported_cost_micros >= 0) {
-        cost_micros = reported_cost_micros;
-    } else if (self->price_table != NULL) {
-        cost_micros = lc_model_price_table_cost_micros(
-            self->price_table, model, input_tokens, output_tokens);
-    }
-
     if (self->database != NULL && lc_database_is_open(self->database)) {
         g_autoptr(GError) error = NULL;
+        gboolean          ok;
 
-        if (!lc_database_add_token_usage(self->database,
-                                         session_key,
-                                         channel_id,
-                                         room_id,
-                                         /*
-                                          * The backend that answered.
-                                          * Before 0.30.0 this was the
-                                          * model a second time, so
-                                          * older rows hold a model
-                                          * name here.
-                                          */
-                                         provider,
-                                         model,
-                                         input_tokens,
-                                         output_tokens,
-                                         cost_micros,
-                                         now,
-                                         &error))
-        {
+        if (reported_cost_micros < 0 && provider_total_micros >= 0) {
+            ok = lc_database_add_token_usage_total(self->database,
+                                                   session_key, channel_id,
+                                                   room_id, provider, model,
+                                                   input_tokens,
+                                                   output_tokens,
+                                                   provider_session,
+                                                   provider_total_micros,
+                                                   now, &error);
+        } else {
+            gint64 cost_micros = 0;
+
+            if (reported_cost_micros >= 0) {
+                cost_micros = reported_cost_micros;
+            } else if (self->price_table != NULL) {
+                cost_micros = lc_model_price_table_cost_micros(
+                    self->price_table, model, input_tokens, output_tokens);
+            }
+
+            ok = lc_database_add_token_usage(self->database,
+                                             session_key,
+                                             channel_id,
+                                             room_id,
+                                             provider,
+                                             model,
+                                             input_tokens,
+                                             output_tokens,
+                                             cost_micros,
+                                             now,
+                                             &error);
+        }
+
+        if (!ok)
             g_warning("Usage: cannot record token usage: %s",
                       error != NULL ? error->message : "unknown error");
-        }
     }
 
     /* Budget enforcement is opt-in per channel/room; record_usage is a
@@ -9924,7 +9921,9 @@ lc_app_record_turn_usage(
         lc_session_get_last_ai_model(session),
         (gint64)lc_session_get_last_input_tokens(session),
         (gint64)lc_session_get_last_output_tokens(session),
-        lc_session_get_last_cost_micros(session));
+        lc_session_get_last_cost_micros(session),
+        lc_session_get_last_provider_session(session),
+        lc_session_get_last_provider_total_micros(session));
 }
 
 /* ------------------------------------------------------------------ */
@@ -10138,7 +10137,7 @@ on_subagent_job_completed(
                                 /* The sidecar carries tokens and no
                                  * cost, so this one is still estimated
                                  * from the price table. */
-                                -1);
+                                -1, NULL, -1);
         }
     }
 

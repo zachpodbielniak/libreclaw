@@ -179,6 +179,8 @@ struct _LcSession
     gint                 last_input_tokens;  /* input tokens from last call */
     gint                 last_output_tokens; /* output tokens from last call */
     gint64               last_cost_micros;   /* provider's own figure, or -1 */
+    gint64               last_provider_total_micros;
+    gchar               *last_provider_session;
     gint                 last_stop_reason;   /* AiStopReason cast to gint */
 
     /*
@@ -974,6 +976,7 @@ lc_session_finalize(GObject *object)
     lc_route_decision_free(self->last_route);
     g_free(self->last_ai_model);
     g_free(self->last_ai_provider);
+    g_free(self->last_provider_session);
     g_free(self->mcp_config_path);
     g_clear_pointer(&self->config_dirs, g_hash_table_unref);
     g_free(self->claude_settings);
@@ -1239,6 +1242,7 @@ lc_session_init(LcSession *self)
     self->turn_cancellable      = NULL;
     /* -1 rather than 0: nothing has been priced yet, which is not free. */
     self->last_cost_micros      = -1;
+    self->last_provider_total_micros = -1;
     self->failover_index        = -1;
     self->cli_type              = g_strdup("claude-code");
     self->session_ids           = g_hash_table_new_full(g_str_hash,
@@ -3280,6 +3284,11 @@ process_message_thread_func(
          * is what gets recorded.
          */
         self->last_cost_micros = ai_response_get_cost_micros(response);
+        self->last_provider_total_micros =
+            ai_response_get_session_cost_micros(response);
+        g_free(self->last_provider_session);
+        self->last_provider_session =
+            g_strdup(ai_cli_client_get_session_id(cli_client));
     }
 
     /*
@@ -5031,6 +5040,22 @@ lc_session_get_last_cost_micros(LcSession *self)
     g_return_val_if_fail(LC_IS_SESSION(self), -1);
 
     return self->last_cost_micros;
+}
+
+gint64
+lc_session_get_last_provider_total_micros(LcSession *self)
+{
+    g_return_val_if_fail(LC_IS_SESSION(self), -1);
+
+    return self->last_provider_total_micros;
+}
+
+const gchar *
+lc_session_get_last_provider_session(LcSession *self)
+{
+    g_return_val_if_fail(LC_IS_SESSION(self), NULL);
+
+    return self->last_provider_session;
 }
 
 gint

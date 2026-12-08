@@ -9,6 +9,7 @@
 
 #include "libreclaw.h"
 #include "lc-sqlite-database-private.h"
+#include "lc-database-private.h"
 #include <sqlite3.h>
 #include <string.h>
 
@@ -96,7 +97,9 @@ static const gchar *SCHEMA_SQL =
     "    model           TEXT,\n"
     "    input_tokens    INTEGER NOT NULL DEFAULT 0,\n"
     "    output_tokens   INTEGER NOT NULL DEFAULT 0,\n"
-    "    cost_usd_micros INTEGER NOT NULL DEFAULT 0\n"
+    "    cost_usd_micros INTEGER NOT NULL DEFAULT 0,\n"
+    "    provider_session      TEXT,\n"
+    "    provider_total_micros INTEGER\n"
     ");\n"
     "\n"
     "CREATE INDEX IF NOT EXISTS idx_token_usage_time  ON token_usage(recorded_at);\n"
@@ -398,8 +401,12 @@ bind_text_or_null(sqlite3_stmt *stmt, gint idx, const gchar *value)
 /* Interface implementation: lifecycle                                */
 /* ================================================================= */
 
-static gboolean sqlite_sessions_have_column(sqlite3 *db,
-                                            const gchar *column);
+static gboolean sqlite_table_has_column(sqlite3     *db,
+                                        const gchar *table,
+                                        const gchar *column);
+static gboolean sqlite_restate_token_usage_totals(sqlite3  *db,
+                                                  GError  **error);
+static void     sqlite_rollback(sqlite3 *db);
 
 static gboolean
 sqlite_open(LcDatabase *base, const gchar *path, GError **error)
@@ -461,7 +468,7 @@ sqlite_open(LcDatabase *base, const gchar *path, GError **error)
      * has the table, so an old file is altered here.  NULL loads as
      * "now", not as the epoch.
      */
-    if (!sqlite_sessions_have_column(self->db, "last_activity")) {
+    if (!sqlite_table_has_column(self->db, "sessions", "last_activity")) {
         rc = sqlite3_exec(self->db,
             "ALTER TABLE sessions ADD COLUMN last_activity INTEGER",
             NULL, NULL, &errmsg);
@@ -482,7 +489,7 @@ sqlite_open(LcDatabase *base, const gchar *path, GError **error)
      * NULL is not a generation: the column is NOT NULL so a missing
      * value compares as 0, which is older than every real write.
      */
-    if (!sqlite_sessions_have_column(self->db, "generation")) {
+    if (!sqlite_table_has_column(self->db, "sessions", "generation")) {
         rc = sqlite3_exec(self->db,
             "ALTER TABLE sessions ADD COLUMN generation "
             "INTEGER NOT NULL DEFAULT 0",
@@ -498,33 +505,175 @@ sqlite_open(LcDatabase *base, const gchar *path, GError **error)
         }
     }
 
+    if (!sqlite_table_has_column(self->db, "token_usage",
+                                 "provider_total_micros") &&
+        !sqlite_restate_token_usage_totals(self->db, error)) {
+        sqlite3_close(self->db);
+        self->db = NULL;
+        return FALSE;
+    }
+
+    rc = sqlite3_exec(self->db,
+        "CREATE INDEX IF NOT EXISTS idx_token_usage_provider_session "
+        "ON token_usage(provider_session)",
+        NULL, NULL, &errmsg);
+    if (rc != SQLITE_OK) {
+        g_set_error(error, LC_ERROR, LC_ERROR_CONFIG_IO,
+                    "Failed to index token_usage.provider_session: %s",
+                    errmsg);
+        sqlite3_free(errmsg);
+        sqlite3_close(self->db);
+        self->db = NULL;
+        return FALSE;
+    }
+
     g_info("SQLite database opened: %s", path);
     return TRUE;
 }
 
-/* TRUE when sessions.column exists.  The table name is fixed SQL. */
 static gboolean
-sqlite_sessions_have_column(sqlite3 *db, const gchar *column)
+sqlite_table_has_column(sqlite3 *db, const gchar *table, const gchar *column)
 {
     sqlite3_stmt *stmt = NULL;
-    gint          rc;
-    gboolean      found = FALSE;
+    gboolean      found;
 
-    rc = sqlite3_prepare_v2(db, "PRAGMA table_info(sessions)",
-                            -1, &stmt, NULL);
-    if (rc != SQLITE_OK)
+    if (sqlite3_prepare_v2(db,
+            "SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2",
+            -1, &stmt, NULL) != SQLITE_OK)
         return FALSE;
 
-    while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
-        const gchar *name;
-
-        name = (const gchar *)sqlite3_column_text(stmt, 1);
-        if (g_strcmp0(name, column) == 0)
-            found = TRUE;
-    }
+    sqlite3_bind_text(stmt, 1, table, -1, SQLITE_STATIC);
+    sqlite3_bind_text(stmt, 2, column, -1, SQLITE_STATIC);
+    found = sqlite3_step(stmt) == SQLITE_ROW;
 
     sqlite3_finalize(stmt);
     return found;
+}
+
+static GHashTable *
+sqlite_read_cli_sessions(sqlite3 *db)
+{
+    GHashTable   *cli_sessions;
+    sqlite3_stmt *stmt = NULL;
+
+    cli_sessions = g_hash_table_new_full(g_str_hash, g_str_equal,
+                                         g_free, g_free);
+
+    if (sqlite3_prepare_v2(db,
+            "SELECT session_key, ai_session_id FROM sessions "
+            "WHERE ai_session_id IS NOT NULL",
+            -1, &stmt, NULL) != SQLITE_OK) {
+        g_hash_table_unref(cli_sessions);
+        return NULL;
+    }
+
+    while (sqlite3_step(stmt) == SQLITE_ROW) {
+        g_hash_table_insert(cli_sessions,
+            g_strdup((const gchar *)sqlite3_column_text(stmt, 0)),
+            g_strdup((const gchar *)sqlite3_column_text(stmt, 1)));
+    }
+
+    if (sqlite3_finalize(stmt) != SQLITE_OK) {
+        g_hash_table_unref(cli_sessions);
+        return NULL;
+    }
+
+    return cli_sessions;
+}
+
+static gboolean
+sqlite_restate_token_usage_totals(sqlite3 *db, GError **error)
+{
+    g_autoptr(GPtrArray)  rows = NULL;
+    g_autoptr(GHashTable) cli_sessions = NULL;
+    sqlite3_stmt         *stmt = NULL;
+    guint                 i;
+
+    if (sqlite3_exec(db, "BEGIN IMMEDIATE", NULL, NULL, NULL) != SQLITE_OK)
+        return set_sqlite_error(error, db, "restate token usage begin");
+
+    if (sqlite_table_has_column(db, "token_usage", "provider_total_micros"))
+        goto commit;
+
+    if (sqlite3_exec(db,
+            "ALTER TABLE token_usage ADD COLUMN provider_session TEXT;"
+            "ALTER TABLE token_usage ADD COLUMN provider_total_micros INTEGER",
+            NULL, NULL, NULL) != SQLITE_OK)
+        goto fail;
+
+    if (sqlite3_prepare_v2(db,
+            "SELECT id, recorded_at, session_key, channel, room, provider, "
+            "       model, input_tokens, output_tokens, cost_usd_micros "
+            "FROM token_usage ORDER BY id",
+            -1, &stmt, NULL) != SQLITE_OK)
+        goto fail;
+
+    rows = g_ptr_array_new_with_free_func(
+        (GDestroyNotify)lc_db_token_usage_free);
+
+    while (sqlite3_step(stmt) == SQLITE_ROW) {
+        g_ptr_array_add(rows, lc_db_token_usage_new(
+            sqlite3_column_int64(stmt, 0),
+            sqlite3_column_int64(stmt, 1),
+            (const gchar *)sqlite3_column_text(stmt, 2),
+            (const gchar *)sqlite3_column_text(stmt, 3),
+            (const gchar *)sqlite3_column_text(stmt, 4),
+            (const gchar *)sqlite3_column_text(stmt, 5),
+            (const gchar *)sqlite3_column_text(stmt, 6),
+            sqlite3_column_int64(stmt, 7),
+            sqlite3_column_int64(stmt, 8),
+            sqlite3_column_int64(stmt, 9)));
+    }
+    if (sqlite3_finalize(stmt) != SQLITE_OK)
+        goto fail;
+
+    cli_sessions = sqlite_read_cli_sessions(db);
+    if (cli_sessions == NULL)
+        goto fail;
+
+    lc_db_token_usage_restate_totals(rows, cli_sessions);
+
+    if (sqlite3_prepare_v2(db,
+            "UPDATE token_usage SET cost_usd_micros = ?1, "
+            "provider_session = ?2, provider_total_micros = ?3 "
+            "WHERE id = ?4",
+            -1, &stmt, NULL) != SQLITE_OK)
+        goto fail;
+
+    for (i = 0; i < rows->len; i++) {
+        LcDbTokenUsage *row = g_ptr_array_index(rows, i);
+
+        if (row->provider_total_micros < 0)
+            continue;
+
+        sqlite3_bind_int64(stmt, 1, row->cost_usd_micros);
+        if (row->provider_session != NULL)
+            sqlite3_bind_text(stmt, 2, row->provider_session, -1,
+                              SQLITE_TRANSIENT);
+        else
+            sqlite3_bind_null(stmt, 2);
+        sqlite3_bind_int64(stmt, 3, row->provider_total_micros);
+        sqlite3_bind_int64(stmt, 4, row->id);
+
+        if (sqlite3_step(stmt) != SQLITE_DONE) {
+            sqlite3_finalize(stmt);
+            goto fail;
+        }
+        sqlite3_reset(stmt);
+        sqlite3_clear_bindings(stmt);
+    }
+    sqlite3_finalize(stmt);
+
+commit:
+    if (sqlite3_exec(db, "COMMIT", NULL, NULL, NULL) != SQLITE_OK)
+        goto fail;
+
+    return TRUE;
+
+fail:
+    set_sqlite_error(error, db, "restate token usage");
+    sqlite_rollback(db);
+    return FALSE;
 }
 
 static void
@@ -1415,6 +1564,75 @@ sqlite_query_skill_runs(
 /* ------------------------------------------------------------------ */
 
 static gboolean
+sqlite_insert_token_usage(
+    sqlite3     *db,
+    const gchar *session_key,
+    const gchar *channel,
+    const gchar *room,
+    const gchar *provider,
+    const gchar *model,
+    gint64       input_tokens,
+    gint64       output_tokens,
+    gint64       cost_usd_micros,
+    const gchar *provider_session,
+    gint64       provider_total_micros,
+    gint64       recorded_at,
+    GError     **error
+){
+    sqlite3_stmt     *stmt = NULL;
+    gint              rc;
+    const gchar      *opt[6];
+    gint              i;
+
+    /* Unlike audit_log, the caller supplies the timestamp so that
+     * migrating between backends preserves cost history. */
+    if (recorded_at <= 0)
+        recorded_at = g_get_real_time() / G_USEC_PER_SEC;
+
+    rc = sqlite3_prepare_v2(db,
+        "INSERT INTO token_usage "
+        "(recorded_at, session_key, channel, room, provider, model, "
+        " provider_session, input_tokens, output_tokens, cost_usd_micros, "
+        " provider_total_micros) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        -1, &stmt, NULL);
+    if (rc != SQLITE_OK)
+        return set_sqlite_error(error, db, "add_token_usage prepare");
+
+    sqlite3_bind_int64(stmt, 1, recorded_at);
+
+    opt[0] = session_key;
+    opt[1] = channel;
+    opt[2] = room;
+    opt[3] = provider;
+    opt[4] = model;
+    opt[5] = provider_session;
+
+    for (i = 0; i < 6; i++) {
+        if (opt[i] != NULL)
+            sqlite3_bind_text(stmt, 2 + i, opt[i], -1, SQLITE_TRANSIENT);
+        else
+            sqlite3_bind_null(stmt, 2 + i);
+    }
+
+    sqlite3_bind_int64(stmt, 8, input_tokens);
+    sqlite3_bind_int64(stmt, 9, output_tokens);
+    sqlite3_bind_int64(stmt, 10, cost_usd_micros);
+    if (provider_total_micros >= 0)
+        sqlite3_bind_int64(stmt, 11, provider_total_micros);
+    else
+        sqlite3_bind_null(stmt, 11);
+
+    rc = sqlite3_step(stmt);
+    sqlite3_finalize(stmt);
+
+    if (rc != SQLITE_DONE)
+        return set_sqlite_error(error, db, "add_token_usage step");
+
+    return TRUE;
+}
+
+static gboolean
 sqlite_add_token_usage(
     LcDatabase  *base,
     const gchar *session_key,
@@ -1429,53 +1647,81 @@ sqlite_add_token_usage(
     GError     **error
 ){
     LcSqliteDatabase *self = LC_SQLITE_DATABASE(base);
-    sqlite3_stmt     *stmt = NULL;
-    gint              rc;
-    const gchar      *opt[5];
-    gint              i;
 
     g_return_val_if_fail(self->db != NULL, FALSE);
 
-    /* Unlike audit_log, the caller supplies the timestamp so that
-     * migrating between backends preserves cost history. */
-    if (recorded_at <= 0)
-        recorded_at = g_get_real_time() / G_USEC_PER_SEC;
+    return sqlite_insert_token_usage(self->db, session_key, channel, room,
+                                     provider, model, input_tokens,
+                                     output_tokens, cost_usd_micros, NULL,
+                                     -1, recorded_at, error);
+}
 
-    rc = sqlite3_prepare_v2(self->db,
-        "INSERT INTO token_usage "
-        "(recorded_at, session_key, channel, room, provider, model, "
-        " input_tokens, output_tokens, cost_usd_micros) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        -1, &stmt, NULL);
-    if (rc != SQLITE_OK)
-        return set_sqlite_error(error, self->db, "add_token_usage prepare");
+static gboolean
+sqlite_add_token_usage_total(
+    LcDatabase  *base,
+    const gchar *session_key,
+    const gchar *channel,
+    const gchar *room,
+    const gchar *provider,
+    const gchar *model,
+    gint64       input_tokens,
+    gint64       output_tokens,
+    const gchar *provider_session,
+    gint64       provider_total_micros,
+    gint64       recorded_at,
+    GError     **error
+){
+    LcSqliteDatabase *self = LC_SQLITE_DATABASE(base);
+    sqlite3_stmt     *stmt = NULL;
+    gint64            previous = -1;
+    gint              rc;
 
-    sqlite3_bind_int64(stmt, 1, recorded_at);
+    g_return_val_if_fail(self->db != NULL, FALSE);
 
-    opt[0] = session_key;
-    opt[1] = channel;
-    opt[2] = room;
-    opt[3] = provider;
-    opt[4] = model;
+    if (!sqlite_exec(base, "BEGIN IMMEDIATE", error))
+        return FALSE;
 
-    for (i = 0; i < 5; i++) {
-        if (opt[i] != NULL)
-            sqlite3_bind_text(stmt, 2 + i, opt[i], -1, SQLITE_TRANSIENT);
-        else
-            sqlite3_bind_null(stmt, 2 + i);
+    if (provider_session != NULL) {
+        rc = sqlite3_prepare_v2(self->db,
+            "SELECT provider_total_micros FROM token_usage "
+            "WHERE provider_session = ?1 "
+            "AND provider_total_micros IS NOT NULL "
+            "ORDER BY id DESC LIMIT 1",
+            -1, &stmt, NULL);
+        if (rc != SQLITE_OK)
+            goto fail;
+
+        sqlite3_bind_text(stmt, 1, provider_session, -1, SQLITE_TRANSIENT);
+        rc = sqlite3_step(stmt);
+        if (rc == SQLITE_ROW)
+            previous = sqlite3_column_int64(stmt, 0);
+        sqlite3_finalize(stmt);
+        if (rc != SQLITE_ROW && rc != SQLITE_DONE)
+            goto fail;
     }
 
-    sqlite3_bind_int64(stmt, 7, input_tokens);
-    sqlite3_bind_int64(stmt, 8, output_tokens);
-    sqlite3_bind_int64(stmt, 9, cost_usd_micros);
+    if (!sqlite_insert_token_usage(self->db, session_key, channel, room,
+                                   provider, model, input_tokens,
+                                   output_tokens,
+                                   lc_db_token_usage_step(
+                                       previous, provider_total_micros),
+                                   provider_session, provider_total_micros,
+                                   recorded_at, error)) {
+        sqlite_rollback(self->db);
+        return FALSE;
+    }
 
-    rc = sqlite3_step(stmt);
-    sqlite3_finalize(stmt);
-
-    if (rc != SQLITE_DONE)
-        return set_sqlite_error(error, self->db, "add_token_usage step");
+    if (!sqlite_exec(base, "COMMIT", error)) {
+        sqlite_rollback(self->db);
+        return FALSE;
+    }
 
     return TRUE;
+
+fail:
+    set_sqlite_error(error, self->db, "add_token_usage_total");
+    sqlite_rollback(self->db);
+    return FALSE;
 }
 
 static GPtrArray *
@@ -1500,7 +1746,8 @@ sqlite_query_token_usage(
 
     sql = g_string_new(
         "SELECT id, recorded_at, session_key, channel, room, provider, "
-        "       model, input_tokens, output_tokens, cost_usd_micros "
+        "       model, input_tokens, output_tokens, cost_usd_micros, "
+        "       provider_session, provider_total_micros "
         "FROM token_usage WHERE 1=1");
     params = g_ptr_array_new();
 
@@ -1515,7 +1762,7 @@ sqlite_query_token_usage(
     if (since > 0)
         g_string_append(sql, " AND recorded_at >= ?");
 
-    g_string_append(sql, " ORDER BY recorded_at DESC");
+    g_string_append(sql, " ORDER BY recorded_at DESC, id DESC");
 
     if (limit > 0)
         g_string_append_printf(sql, " LIMIT %d", limit);
@@ -1544,7 +1791,9 @@ sqlite_query_token_usage(
         (GDestroyNotify)lc_db_token_usage_free);
 
     while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
-        g_ptr_array_add(rows, lc_db_token_usage_new(
+        LcDbTokenUsage *row;
+
+        row = lc_db_token_usage_new(
             sqlite3_column_int64(stmt, 0),
             sqlite3_column_int64(stmt, 1),
             (const gchar *)sqlite3_column_text(stmt, 2),
@@ -1554,7 +1803,12 @@ sqlite_query_token_usage(
             (const gchar *)sqlite3_column_text(stmt, 6),
             sqlite3_column_int64(stmt, 7),
             sqlite3_column_int64(stmt, 8),
-            sqlite3_column_int64(stmt, 9)));
+            sqlite3_column_int64(stmt, 9));
+        row->provider_session =
+            g_strdup((const gchar *)sqlite3_column_text(stmt, 10));
+        if (sqlite3_column_type(stmt, 11) != SQLITE_NULL)
+            row->provider_total_micros = sqlite3_column_int64(stmt, 11);
+        g_ptr_array_add(rows, row);
     }
 
     sqlite3_finalize(stmt);
@@ -2679,6 +2933,32 @@ sqlite_query_token_usage_locked(
 
 
 static gboolean
+sqlite_add_token_usage_total_locked(
+    LcDatabase  *base,
+    const gchar *session_key,
+    const gchar *channel,
+    const gchar *room,
+    const gchar *provider,
+    const gchar *model,
+    gint64       input_tokens,
+    gint64       output_tokens,
+    const gchar *provider_session,
+    gint64       provider_total_micros,
+    gint64       recorded_at,
+    GError     **error
+)
+{
+    LcSqliteDatabase *self = LC_SQLITE_DATABASE(base);
+    gboolean result = FALSE;
+
+    sqlite_lock(self);
+    result = sqlite_add_token_usage_total(base, session_key, channel, room, provider, model, input_tokens, output_tokens, provider_session, provider_total_micros, recorded_at, error);
+    sqlite_unlock(self);
+    return result;
+}
+
+
+static gboolean
 sqlite_add_token_usage_locked(
     LcDatabase  *base,
     const gchar *session_key,
@@ -3150,6 +3430,7 @@ lc_sqlite_database_iface_init(LcDatabaseInterface *iface)
     iface->add_skill_run      = sqlite_add_skill_run_locked;
     iface->query_skill_runs   = sqlite_query_skill_runs_locked;
     iface->add_token_usage    = sqlite_add_token_usage_locked;
+    iface->add_token_usage_total = sqlite_add_token_usage_total_locked;
     iface->query_token_usage  = sqlite_query_token_usage_locked;
 
     iface->add_inbox_item     = sqlite_add_inbox_item_locked;

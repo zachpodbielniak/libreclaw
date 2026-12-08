@@ -8,6 +8,7 @@
  */
 
 #include "libreclaw.h"
+#include "lc-database-private.h"
 #include <libpq-fe.h>
 #include <poll.h>
 #include <string.h>
@@ -96,7 +97,9 @@ static const gchar *SCHEMA_SQL =
     "    model           TEXT,\n"
     "    input_tokens    BIGINT NOT NULL DEFAULT 0,\n"
     "    output_tokens   BIGINT NOT NULL DEFAULT 0,\n"
-    "    cost_usd_micros BIGINT NOT NULL DEFAULT 0\n"
+    "    cost_usd_micros BIGINT NOT NULL DEFAULT 0,\n"
+    "    provider_session      TEXT,\n"
+    "    provider_total_micros BIGINT\n"
     ");\n"
     "\n"
     "CREATE INDEX IF NOT EXISTS idx_token_usage_time  ON token_usage(recorded_at);\n"
@@ -362,6 +365,160 @@ pg_getval(PGresult *res, int row, int col)
     return PQgetvalue(res, row, col);
 }
 
+static gboolean
+pg_exec_expect(PGconn *conn, const gchar *sql, gint n_params,
+               const gchar *const *params, ExecStatusType want,
+               PGresult **out_res)
+{
+    PGresult *res;
+
+    res = PQexecParams(conn, sql, n_params, NULL, params, NULL, NULL, 0);
+    if (PQresultStatus(res) != want) {
+        PQclear(res);
+        return FALSE;
+    }
+
+    if (out_res != NULL)
+        *out_res = res;
+    else
+        PQclear(res);
+    return TRUE;
+}
+
+static gboolean
+pg_token_usage_has_totals(PGconn *conn, gboolean *has)
+{
+    PGresult *res;
+
+    if (!pg_exec_expect(conn,
+            "SELECT 1 FROM information_schema.columns "
+            "WHERE table_schema = current_schema() "
+            "  AND table_name = 'token_usage' "
+            "  AND column_name = 'provider_total_micros'",
+            0, NULL, PGRES_TUPLES_OK, &res))
+        return FALSE;
+
+    *has = PQntuples(res) > 0;
+    PQclear(res);
+    return TRUE;
+}
+
+static gboolean
+pg_restate_token_usage_totals(PGconn *conn, GError **error)
+{
+    g_autoptr(GPtrArray)  rows = NULL;
+    g_autoptr(GHashTable) cli_sessions = NULL;
+    PGresult             *res = NULL;
+    gboolean              has = FALSE;
+    gint                  ntuples;
+    gint                  ri;
+    guint                 i;
+
+    if (!pg_token_usage_has_totals(conn, &has))
+        return set_pg_error(error, conn, "inspect token_usage columns");
+    if (has)
+        return TRUE;
+
+    if (!pg_exec_expect(conn, "BEGIN", 0, NULL, PGRES_COMMAND_OK, NULL))
+        goto fail;
+    if (!pg_exec_expect(conn,
+            "LOCK TABLE token_usage IN ACCESS EXCLUSIVE MODE",
+            0, NULL, PGRES_COMMAND_OK, NULL))
+        goto fail;
+    if (!pg_token_usage_has_totals(conn, &has))
+        goto fail;
+    if (has)
+        goto commit;
+
+    if (!pg_exec_expect(conn,
+            "ALTER TABLE token_usage ADD COLUMN provider_session TEXT, "
+            "ADD COLUMN provider_total_micros BIGINT",
+            0, NULL, PGRES_COMMAND_OK, NULL))
+        goto fail;
+
+    if (!pg_exec_expect(conn,
+            "SELECT id, recorded_at, session_key, channel, room, provider, "
+            "       model, input_tokens, output_tokens, cost_usd_micros "
+            "FROM token_usage ORDER BY id",
+            0, NULL, PGRES_TUPLES_OK, &res))
+        goto fail;
+
+    rows = g_ptr_array_new_with_free_func(
+        (GDestroyNotify)lc_db_token_usage_free);
+    ntuples = PQntuples(res);
+    for (ri = 0; ri < ntuples; ri++) {
+        g_ptr_array_add(rows, lc_db_token_usage_new(
+            g_ascii_strtoll(PQgetvalue(res, ri, 0), NULL, 10),
+            g_ascii_strtoll(PQgetvalue(res, ri, 1), NULL, 10),
+            pg_getval(res, ri, 2),
+            pg_getval(res, ri, 3),
+            pg_getval(res, ri, 4),
+            pg_getval(res, ri, 5),
+            pg_getval(res, ri, 6),
+            g_ascii_strtoll(PQgetvalue(res, ri, 7), NULL, 10),
+            g_ascii_strtoll(PQgetvalue(res, ri, 8), NULL, 10),
+            g_ascii_strtoll(PQgetvalue(res, ri, 9), NULL, 10)));
+    }
+    PQclear(res);
+
+    if (!pg_exec_expect(conn,
+            "SELECT session_key, ai_session_id FROM sessions "
+            "WHERE ai_session_id IS NOT NULL",
+            0, NULL, PGRES_TUPLES_OK, &res))
+        goto fail;
+
+    cli_sessions = g_hash_table_new_full(g_str_hash, g_str_equal,
+                                         g_free, g_free);
+    ntuples = PQntuples(res);
+    for (ri = 0; ri < ntuples; ri++) {
+        g_hash_table_insert(cli_sessions,
+                            g_strdup(PQgetvalue(res, ri, 0)),
+                            g_strdup(PQgetvalue(res, ri, 1)));
+    }
+    PQclear(res);
+
+    lc_db_token_usage_restate_totals(rows, cli_sessions);
+
+    for (i = 0; i < rows->len; i++) {
+        LcDbTokenUsage   *row = g_ptr_array_index(rows, i);
+        g_autofree gchar *cost_str = NULL;
+        g_autofree gchar *total_str = NULL;
+        g_autofree gchar *id_str = NULL;
+        const gchar      *params[4];
+
+        if (row->provider_total_micros < 0)
+            continue;
+
+        cost_str = g_strdup_printf("%" G_GINT64_FORMAT, row->cost_usd_micros);
+        total_str = g_strdup_printf("%" G_GINT64_FORMAT,
+                                    row->provider_total_micros);
+        id_str = g_strdup_printf("%" G_GINT64_FORMAT, row->id);
+        params[0] = cost_str;
+        params[1] = row->provider_session;
+        params[2] = total_str;
+        params[3] = id_str;
+
+        if (!pg_exec_expect(conn,
+                "UPDATE token_usage SET cost_usd_micros = $1, "
+                "provider_session = $2, provider_total_micros = $3 "
+                "WHERE id = $4",
+                4, params, PGRES_COMMAND_OK, NULL))
+            goto fail;
+    }
+
+commit:
+    if (!pg_exec_expect(conn, "COMMIT", 0, NULL, PGRES_COMMAND_OK, NULL))
+        goto fail;
+
+    return TRUE;
+
+fail:
+    set_pg_error(error, conn, "restate token usage");
+    res = PQexec(conn, "ROLLBACK");
+    PQclear(res);
+    return FALSE;
+}
+
 /* ================================================================= */
 /* Interface implementation: lifecycle                                */
 /* ================================================================= */
@@ -480,6 +637,28 @@ postgres_open(LcDatabase *base, const gchar *connstr, GError **error)
             g_mutex_unlock(&self->lock);
             return FALSE;
         }
+    }
+    PQclear(res);
+
+    if (!pg_restate_token_usage_totals(self->conn, error)) {
+        PQfinish(self->conn);
+        self->conn = NULL;
+        g_mutex_unlock(&self->lock);
+        return FALSE;
+    }
+
+    res = PQexec(self->conn,
+        "CREATE INDEX IF NOT EXISTS idx_token_usage_provider_session "
+        "ON token_usage(provider_session)");
+    if (PQresultStatus(res) != PGRES_COMMAND_OK) {
+        g_set_error(error, LC_ERROR, LC_ERROR_DATABASE,
+                    "Failed to index token_usage.provider_session: %s",
+                    PQerrorMessage(self->conn));
+        PQclear(res);
+        PQfinish(self->conn);
+        self->conn = NULL;
+        g_mutex_unlock(&self->lock);
+        return FALSE;
     }
     PQclear(res);
 
@@ -1385,6 +1564,81 @@ postgres_query_skill_runs(
 /* Token usage (Since 0.24.0)                                         */
 /* ================================================================= */
 
+typedef PGresult *(*PgExecParamsFunc) (LcPostgresDatabase *self,
+                                       const char         *command,
+                                       int                 n_params,
+                                       const Oid          *param_types,
+                                       const char *const  *param_values,
+                                       const int          *param_lengths,
+                                       const int          *param_formats,
+                                       int                 result_format);
+
+static gboolean
+pg_insert_token_usage(
+    LcPostgresDatabase *self,
+    PgExecParamsFunc    exec,
+    const gchar        *session_key,
+    const gchar        *channel,
+    const gchar        *room,
+    const gchar        *provider,
+    const gchar        *model,
+    gint64              input_tokens,
+    gint64              output_tokens,
+    gint64              cost_usd_micros,
+    const gchar        *provider_session,
+    gint64              provider_total_micros,
+    gint64              recorded_at,
+    GError            **error
+){
+    PGresult           *res;
+    g_autofree gchar   *ts_str  = NULL;
+    g_autofree gchar   *in_str  = NULL;
+    g_autofree gchar   *out_str = NULL;
+    g_autofree gchar   *cost_str = NULL;
+    g_autofree gchar   *total_str = NULL;
+    const gchar        *params[11];
+
+    if (recorded_at <= 0)
+        recorded_at = g_get_real_time() / G_USEC_PER_SEC;
+
+    ts_str   = g_strdup_printf("%" G_GINT64_FORMAT, recorded_at);
+    in_str   = g_strdup_printf("%" G_GINT64_FORMAT, input_tokens);
+    out_str  = g_strdup_printf("%" G_GINT64_FORMAT, output_tokens);
+    cost_str = g_strdup_printf("%" G_GINT64_FORMAT, cost_usd_micros);
+    if (provider_total_micros >= 0)
+        total_str = g_strdup_printf("%" G_GINT64_FORMAT,
+                                    provider_total_micros);
+
+    params[0]  = ts_str;
+    params[1]  = session_key;
+    params[2]  = channel;
+    params[3]  = room;
+    params[4]  = provider;
+    params[5]  = model;
+    params[6]  = in_str;
+    params[7]  = out_str;
+    params[8]  = cost_str;
+    params[9]  = provider_session;
+    params[10] = total_str;
+
+    res = exec(self,
+        "INSERT INTO token_usage "
+        "(recorded_at, session_key, channel, room, provider, model, "
+        " input_tokens, output_tokens, cost_usd_micros, provider_session, "
+        " provider_total_micros) "
+        "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
+        11, NULL, params, NULL, NULL, 0);
+
+    if (PQresultStatus(res) != PGRES_COMMAND_OK) {
+        set_pg_error(error, self->conn, "add_token_usage");
+        PQclear(res);
+        return FALSE;
+    }
+
+    PQclear(res);
+    return TRUE;
+}
+
 static gboolean
 postgres_add_token_usage(
     LcDatabase  *base,
@@ -1400,52 +1654,122 @@ postgres_add_token_usage(
     GError     **error
 ){
     LcPostgresDatabase *self = LC_POSTGRES_DATABASE(base);
-    PGresult           *res;
-    g_autofree gchar   *ts_str  = NULL;
-    g_autofree gchar   *in_str  = NULL;
-    g_autofree gchar   *out_str = NULL;
-    g_autofree gchar   *cost_str = NULL;
-    const gchar        *params[9];
+    gboolean            ok;
 
     g_return_val_if_fail(self->conn != NULL, FALSE);
 
-    /* Caller-supplied so migrating backends preserves cost history. */
-    if (recorded_at <= 0)
-        recorded_at = g_get_real_time() / G_USEC_PER_SEC;
+    g_mutex_lock(&self->lock);
+    ok = pg_insert_token_usage(self, pg_exec_params, session_key, channel,
+                               room, provider, model, input_tokens,
+                               output_tokens, cost_usd_micros, NULL, -1,
+                               recorded_at, error);
+    g_mutex_unlock(&self->lock);
+    return ok;
+}
 
-    ts_str   = g_strdup_printf("%" G_GINT64_FORMAT, recorded_at);
-    in_str   = g_strdup_printf("%" G_GINT64_FORMAT, input_tokens);
-    out_str  = g_strdup_printf("%" G_GINT64_FORMAT, output_tokens);
-    cost_str = g_strdup_printf("%" G_GINT64_FORMAT, cost_usd_micros);
+static gboolean pg_require_intrans(LcPostgresDatabase *self,
+                                   const gchar        *what,
+                                   GError            **error);
+static void     pg_rollback(LcPostgresDatabase *self);
+static PGresult *pg_exec_in_txn(LcPostgresDatabase *self, const gchar *sql);
+static PGresult *pg_exec_params_in_txn(LcPostgresDatabase *self,
+                                       const char         *command,
+                                       int                 n_params,
+                                       const Oid          *param_types,
+                                       const char *const  *param_values,
+                                       const int          *param_lengths,
+                                       const int          *param_formats,
+                                       int                 result_format);
 
-    params[0] = ts_str;
-    params[1] = session_key;     /* NULL passes SQL NULL */
-    params[2] = channel;
-    params[3] = room;
-    params[4] = provider;
-    params[5] = model;
-    params[6] = in_str;
-    params[7] = out_str;
-    params[8] = cost_str;
+static gboolean
+postgres_add_token_usage_total(
+    LcDatabase  *base,
+    const gchar *session_key,
+    const gchar *channel,
+    const gchar *room,
+    const gchar *provider,
+    const gchar *model,
+    gint64       input_tokens,
+    gint64       output_tokens,
+    const gchar *provider_session,
+    gint64       provider_total_micros,
+    gint64       recorded_at,
+    GError     **error
+){
+    LcPostgresDatabase *self = LC_POSTGRES_DATABASE(base);
+    PGresult           *res;
+    gint64              previous = -1;
+    const gchar        *params[1];
+
+    g_return_val_if_fail(self->conn != NULL, FALSE);
 
     g_mutex_lock(&self->lock);
-    res = pg_exec_params(self,
-        "INSERT INTO token_usage "
-        "(recorded_at, session_key, channel, room, provider, model, "
-        " input_tokens, output_tokens, cost_usd_micros) "
-        "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
-        9, NULL, params, NULL, NULL, 0);
 
+    res = pg_exec(self, "BEGIN");
     if (PQresultStatus(res) != PGRES_COMMAND_OK) {
-        set_pg_error(error, self->conn, "add_token_usage");
+        set_pg_error(error, self->conn, "add_token_usage_total begin");
         PQclear(res);
         g_mutex_unlock(&self->lock);
         return FALSE;
     }
+    PQclear(res);
 
+    if (!pg_require_intrans(self, "add_token_usage_total begin", error))
+        goto fail;
+
+    if (provider_session != NULL) {
+        params[0] = provider_session;
+        res = pg_exec_params_in_txn(self,
+            "SELECT pg_advisory_xact_lock(hashtext($1))",
+            1, NULL, params, NULL, NULL, 0);
+        if (PQresultStatus(res) != PGRES_TUPLES_OK) {
+            set_pg_error(error, self->conn, "add_token_usage_total lock");
+            PQclear(res);
+            goto fail;
+        }
+        PQclear(res);
+
+        res = pg_exec_params_in_txn(self,
+            "SELECT provider_total_micros FROM token_usage "
+            "WHERE provider_session = $1 "
+            "AND provider_total_micros IS NOT NULL "
+            "ORDER BY id DESC LIMIT 1",
+            1, NULL, params, NULL, NULL, 0);
+        if (PQresultStatus(res) != PGRES_TUPLES_OK) {
+            set_pg_error(error, self->conn, "add_token_usage_total read");
+            PQclear(res);
+            goto fail;
+        }
+        if (PQntuples(res) > 0)
+            previous = g_ascii_strtoll(PQgetvalue(res, 0, 0), NULL, 10);
+        PQclear(res);
+    }
+
+    if (!pg_insert_token_usage(self, pg_exec_params_in_txn, session_key,
+                               channel, room, provider, model, input_tokens,
+                               output_tokens,
+                               lc_db_token_usage_step(previous,
+                                                      provider_total_micros),
+                               provider_session, provider_total_micros,
+                               recorded_at, error))
+        goto fail;
+    if (!pg_require_intrans(self, "add_token_usage_total insert", error))
+        goto fail;
+
+    res = pg_exec_in_txn(self, "COMMIT");
+    if (PQresultStatus(res) != PGRES_COMMAND_OK) {
+        set_pg_error(error, self->conn, "add_token_usage_total commit");
+        PQclear(res);
+        goto fail;
+    }
     PQclear(res);
     g_mutex_unlock(&self->lock);
     return TRUE;
+
+fail:
+    pg_rollback(self);
+    g_mutex_unlock(&self->lock);
+    return FALSE;
 }
 
 static GPtrArray *
@@ -1471,7 +1795,8 @@ postgres_query_token_usage(
 
     sql = g_string_new(
         "SELECT id, recorded_at, session_key, channel, room, provider, "
-        "       model, input_tokens, output_tokens, cost_usd_micros "
+        "       model, input_tokens, output_tokens, cost_usd_micros, "
+        "       provider_session, provider_total_micros "
         "FROM token_usage WHERE 1=1");
     param_values = g_ptr_array_new();
 
@@ -1489,7 +1814,7 @@ postgres_query_token_usage(
         g_ptr_array_add(param_values, since_str);
     }
 
-    g_string_append(sql, " ORDER BY recorded_at DESC");
+    g_string_append(sql, " ORDER BY recorded_at DESC, id DESC");
 
     if (limit > 0) {
         limit_str = g_strdup_printf("%d", limit);
@@ -1518,7 +1843,9 @@ postgres_query_token_usage(
         (GDestroyNotify)lc_db_token_usage_free);
 
     for (ri = 0; ri < ntuples; ri++) {
-        g_ptr_array_add(rows, lc_db_token_usage_new(
+        LcDbTokenUsage *row;
+
+        row = lc_db_token_usage_new(
             g_ascii_strtoll(PQgetvalue(res, ri, 0), NULL, 10),
             g_ascii_strtoll(PQgetvalue(res, ri, 1), NULL, 10),
             pg_getval(res, ri, 2),
@@ -1528,7 +1855,12 @@ postgres_query_token_usage(
             pg_getval(res, ri, 6),
             g_ascii_strtoll(PQgetvalue(res, ri, 7), NULL, 10),
             g_ascii_strtoll(PQgetvalue(res, ri, 8), NULL, 10),
-            g_ascii_strtoll(PQgetvalue(res, ri, 9), NULL, 10)));
+            g_ascii_strtoll(PQgetvalue(res, ri, 9), NULL, 10));
+        row->provider_session = g_strdup(pg_getval(res, ri, 10));
+        if (!PQgetisnull(res, ri, 11))
+            row->provider_total_micros =
+                g_ascii_strtoll(PQgetvalue(res, ri, 11), NULL, 10);
+        g_ptr_array_add(rows, row);
     }
 
     PQclear(res);
@@ -2620,6 +2952,7 @@ lc_postgres_database_iface_init(LcDatabaseInterface *iface)
     iface->add_skill_run      = postgres_add_skill_run;
     iface->query_skill_runs   = postgres_query_skill_runs;
     iface->add_token_usage    = postgres_add_token_usage;
+    iface->add_token_usage_total = postgres_add_token_usage_total;
     iface->query_token_usage  = postgres_query_token_usage;
 
     iface->add_inbox_item     = postgres_add_inbox_item;

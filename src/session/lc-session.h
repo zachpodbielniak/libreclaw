@@ -677,6 +677,38 @@ gint lc_session_get_last_output_tokens(LcSession *self);
 gint64 lc_session_get_last_cost_micros(LcSession *self);
 
 /**
+ * lc_session_get_last_provider_total_micros:
+ * @self: an #LcSession
+ *
+ * What the provider's own session had cost so far when the last AI call
+ * ended, that call included, in millionths of a US dollar.  Claude Code
+ * reports this running total and not the cost of a turn, so
+ * lc_session_get_last_cost_micros() is -1 for it.  The step from the
+ * previous total of the same provider session is the cost of the call:
+ * see lc_database_add_token_usage_total().
+ *
+ * Since: 0.32.4
+ *
+ * Returns: the running total in micro-dollars, or -1 if not reported
+ */
+gint64 lc_session_get_last_provider_total_micros(LcSession *self);
+
+/**
+ * lc_session_get_last_provider_session:
+ * @self: an #LcSession
+ *
+ * The provider session that lc_session_get_last_provider_total_micros()
+ * belongs to: the CLI session id the client that ran the last call
+ * holds.  %NULL when the client keeps no session, so each call starts a
+ * new one.
+ *
+ * Since: 0.32.4
+ *
+ * Returns: (transfer none) (nullable): the CLI session id
+ */
+const gchar *lc_session_get_last_provider_session(LcSession *self);
+
+/**
  * lc_session_get_last_stop_reason:
  * @self: an #LcSession
  *
