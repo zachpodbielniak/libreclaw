@@ -6,6 +6,8 @@
  */
 
 #include "libreclaw.h"
+#include <glib/gstdio.h>
+#include <sqlite3.h>
 #include <string.h>
 
 /* ================================================================= */
@@ -1019,6 +1021,269 @@ test_token_usage_query_empty(void)
     g_assert_cmpuint(rows->len, ==, 0);
 }
 
+static void
+add_total(LcDatabase  *db,
+          const gchar *session_key,
+          const gchar *provider_session,
+          gint64       total)
+{
+    GError *error = NULL;
+
+    g_assert_true(lc_database_add_token_usage_total(db,
+        session_key, "matrix", "!r", "claude-code", "opus",
+        10, 20, provider_session, total, 1700000000, &error));
+    g_assert_no_error(error);
+}
+
+static GArray *
+row_costs(LcDatabase *db)
+{
+    GError               *error = NULL;
+    g_autoptr(GPtrArray)  rows = NULL;
+    GArray               *costs = g_array_new(FALSE, FALSE, sizeof(gint64));
+    guint                 i;
+
+    rows = lc_database_query_token_usage(db, NULL, NULL, 0, 0, &error);
+    g_assert_no_error(error);
+    for (i = rows->len; i > 0; i--) {
+        LcDbTokenUsage *r = g_ptr_array_index(rows, i - 1);
+
+        g_assert_cmpint(r->cost_usd_micros, >=, 0);
+        g_array_append_val(costs, r->cost_usd_micros);
+    }
+    return costs;
+}
+
+static void
+assert_costs(LcDatabase *db, const gint64 *want, guint n)
+{
+    g_autoptr(GArray) costs = row_costs(db);
+    guint             i;
+
+    g_assert_cmpuint(costs->len, ==, n);
+    for (i = 0; i < n; i++)
+        g_assert_cmpint(g_array_index(costs, gint64, i), ==, want[i]);
+}
+
+static void
+test_token_usage_total_two_turns(void)
+{
+    LcDatabase         *db = create_test_db();
+    g_autoptr(GObject)  obj = G_OBJECT(db);
+    const gint64        want[] = { 100, 150 };
+
+    add_total(db, "k", "cli-a", 100);
+    add_total(db, "k", "cli-a", 250);
+
+    assert_costs(db, want, G_N_ELEMENTS(want));
+}
+
+static void
+test_token_usage_total_three_turns(void)
+{
+    LcDatabase         *db = create_test_db();
+    g_autoptr(GObject)  obj = G_OBJECT(db);
+    const gint64        want[] = { 100, 150, 150 };
+
+    add_total(db, "k", "cli-a", 100);
+    add_total(db, "k", "cli-a", 250);
+    add_total(db, "k", "cli-a", 400);
+
+    assert_costs(db, want, G_N_ELEMENTS(want));
+}
+
+static gchar *
+temp_db_path(gchar **dir)
+{
+    GError *error = NULL;
+
+    *dir = g_dir_make_tmp("lc-token-usage-XXXXXX", &error);
+    g_assert_no_error(error);
+    return g_build_filename(*dir, "libreclaw.db", NULL);
+}
+
+static LcDatabase *
+open_file_db(const gchar *path)
+{
+    LcSqliteDatabase *sqlite = lc_sqlite_database_new();
+    GError           *error = NULL;
+
+    g_assert_true(lc_database_open(LC_DATABASE(sqlite), path, &error));
+    g_assert_no_error(error);
+    return LC_DATABASE(sqlite);
+}
+
+static void
+remove_temp_db(const gchar *dir, const gchar *path)
+{
+    g_autofree gchar *wal = g_strconcat(path, "-wal", NULL);
+    g_autofree gchar *shm = g_strconcat(path, "-shm", NULL);
+
+    g_remove(wal);
+    g_remove(shm);
+    g_remove(path);
+    g_rmdir(dir);
+}
+
+static void
+test_token_usage_total_survives_restart(void)
+{
+    g_autofree gchar *dir = NULL;
+    g_autofree gchar *path = temp_db_path(&dir);
+    const gint64      want[] = { 100, 150, 150 };
+    LcDatabase       *db;
+
+    db = open_file_db(path);
+    add_total(db, "k", "cli-a", 100);
+    add_total(db, "k", "cli-a", 250);
+    g_object_unref(db);
+
+    db = open_file_db(path);
+    add_total(db, "k", "cli-a", 400);
+    assert_costs(db, want, G_N_ELEMENTS(want));
+    g_object_unref(db);
+
+    remove_temp_db(dir, path);
+}
+
+static void
+test_token_usage_total_counter_restarts(void)
+{
+    LcDatabase         *db = create_test_db();
+    g_autoptr(GObject)  obj = G_OBJECT(db);
+    const gint64        want[] = { 100, 150, 30, 20 };
+
+    add_total(db, "k", "cli-a", 100);
+    add_total(db, "k", "cli-a", 250);
+    add_total(db, "k", "cli-a", 30);
+    add_total(db, "k", "cli-a", 50);
+
+    assert_costs(db, want, G_N_ELEMENTS(want));
+}
+
+static void
+test_token_usage_total_new_cli_session(void)
+{
+    LcDatabase         *db = create_test_db();
+    g_autoptr(GObject)  obj = G_OBJECT(db);
+    const gint64        want[] = { 100, 150, 300, 50 };
+
+    add_total(db, "k", "cli-a", 100);
+    add_total(db, "k", "cli-a", 250);
+    add_total(db, "k", "cli-b", 300);
+    add_total(db, "k", "cli-a", 300);
+
+    assert_costs(db, want, G_N_ELEMENTS(want));
+}
+
+static void
+test_token_usage_total_without_cli_session(void)
+{
+    LcDatabase         *db = create_test_db();
+    g_autoptr(GObject)  obj = G_OBJECT(db);
+    const gint64        want[] = { 100, 120 };
+
+    add_total(db, "k", NULL, 100);
+    add_total(db, "k", NULL, 120);
+
+    assert_costs(db, want, G_N_ELEMENTS(want));
+}
+
+static void
+test_token_usage_total_row_keeps_the_total(void)
+{
+    LcDatabase           *db = create_test_db();
+    g_autoptr(GObject)    obj = G_OBJECT(db);
+    GError               *error = NULL;
+    g_autoptr(GPtrArray)  rows = NULL;
+    LcDbTokenUsage       *r;
+
+    add_total(db, "k", "cli-a", 100);
+    add_total(db, "k", "cli-a", 250);
+    g_assert_true(lc_database_add_token_usage(db, "k", NULL, NULL,
+        "grok-build", "grok", 1, 2, 7, 1700000000, &error));
+    g_assert_no_error(error);
+
+    rows = lc_database_query_token_usage(db, NULL, NULL, 0, 0, &error);
+    g_assert_no_error(error);
+    g_assert_cmpuint(rows->len, ==, 3);
+
+    r = g_ptr_array_index(rows, 1);
+    g_assert_cmpstr(r->provider_session, ==, "cli-a");
+    g_assert_cmpint(r->provider_total_micros, ==, 250);
+    g_assert_cmpint(r->cost_usd_micros, ==, 150);
+
+    r = g_ptr_array_index(rows, 0);
+    g_assert_null(r->provider_session);
+    g_assert_cmpint(r->provider_total_micros, ==, -1);
+    g_assert_cmpint(r->cost_usd_micros, ==, 7);
+}
+
+static void
+exec_sql(sqlite3 *db, const gchar *sql)
+{
+    gchar *errmsg = NULL;
+
+    if (sqlite3_exec(db, sql, NULL, NULL, &errmsg) != SQLITE_OK)
+        g_error("%s: %s", sql, errmsg);
+}
+
+static void
+test_token_usage_legacy_totals_restated(void)
+{
+    g_autofree gchar     *dir = NULL;
+    g_autofree gchar     *path = temp_db_path(&dir);
+    const gint64          want[] = { 1000, 2000, 150, 500, 777, 400, 90, 400 };
+    const gint64          totals[] = { 1000, 3000, -1, 500, -1, 900, 90, 1300 };
+    sqlite3              *raw = NULL;
+    LcDatabase           *db;
+    GError               *error = NULL;
+    g_autoptr(GPtrArray)  rows = NULL;
+    guint                 i;
+
+    g_assert_cmpint(sqlite3_open(path, &raw), ==, SQLITE_OK);
+    exec_sql(raw,
+        "CREATE TABLE sessions (session_key TEXT PRIMARY KEY,"
+        " ai_session_id TEXT, sender TEXT, channel TEXT, room TEXT,"
+        " prompt_preview TEXT, created_at INTEGER, active INTEGER DEFAULT 1);"
+        "CREATE TABLE token_usage (id INTEGER PRIMARY KEY AUTOINCREMENT,"
+        " recorded_at INTEGER NOT NULL, session_key TEXT, channel TEXT,"
+        " room TEXT, provider TEXT, model TEXT,"
+        " input_tokens INTEGER NOT NULL DEFAULT 0,"
+        " output_tokens INTEGER NOT NULL DEFAULT 0,"
+        " cost_usd_micros INTEGER NOT NULL DEFAULT 0);"
+        "INSERT INTO sessions (session_key, ai_session_id)"
+        " VALUES ('k', 'cli-x');"
+        "INSERT INTO token_usage (recorded_at, session_key, provider, model,"
+        " input_tokens, output_tokens, cost_usd_micros) VALUES"
+        " (1, 'k', 'claude-code', 'opus', 1, 1, 1000),"
+        " (2, 'k', 'claude-code', 'opus', 1, 1, 3000),"
+        " (3, 'k', 'claude-code', 'opus', 10, 4, 150),"
+        " (4, 'k', 'claude-code', 'opus', 1, 1, 500),"
+        " (5, 'k', 'grok-build', 'grok', 1, 1, 777),"
+        " (6, 'k', 'claude-code', 'opus', 1, 1, 900),"
+        " (7, 'other', 'claude-code', 'opus', 1, 1, 90);");
+    sqlite3_close(raw);
+
+    db = open_file_db(path);
+    add_total(db, "k", "cli-x", 1300);
+    g_object_unref(db);
+
+    db = open_file_db(path);
+    rows = lc_database_query_token_usage(db, NULL, NULL, 0, 0, &error);
+    g_assert_no_error(error);
+    g_assert_cmpuint(rows->len, ==, G_N_ELEMENTS(want));
+    for (i = 0; i < rows->len; i++) {
+        LcDbTokenUsage *r = g_ptr_array_index(rows, rows->len - 1 - i);
+
+        g_assert_cmpint(r->cost_usd_micros, ==, want[i]);
+        g_assert_cmpint(r->provider_total_micros, ==, totals[i]);
+    }
+    g_object_unref(db);
+
+    remove_temp_db(dir, path);
+}
+
 /* ================================================================= */
 /* Tests: new row types                                               */
 /* ================================================================= */
@@ -1056,6 +1321,8 @@ test_db_token_usage_new_free(void)
     g_assert_cmpstr(row->provider, ==, "pv");
     g_assert_cmpint(row->output_tokens, ==, 22);
     g_assert_cmpint(row->cost_usd_micros, ==, 33);
+    g_assert_null(row->provider_session);
+    g_assert_cmpint(row->provider_total_micros, ==, -1);
     lc_db_token_usage_free(row);
 
     row = lc_db_token_usage_new(0, 0, NULL, NULL, NULL, NULL, NULL,
@@ -1164,6 +1431,22 @@ main(int argc, char *argv[])
                     test_token_usage_large_values);
     g_test_add_func("/database/token-usage/query-empty",
                     test_token_usage_query_empty);
+    g_test_add_func("/database/token-usage/total-two-turns",
+                    test_token_usage_total_two_turns);
+    g_test_add_func("/database/token-usage/total-three-turns",
+                    test_token_usage_total_three_turns);
+    g_test_add_func("/database/token-usage/total-survives-restart",
+                    test_token_usage_total_survives_restart);
+    g_test_add_func("/database/token-usage/total-counter-restarts",
+                    test_token_usage_total_counter_restarts);
+    g_test_add_func("/database/token-usage/total-new-cli-session",
+                    test_token_usage_total_new_cli_session);
+    g_test_add_func("/database/token-usage/total-without-cli-session",
+                    test_token_usage_total_without_cli_session);
+    g_test_add_func("/database/token-usage/total-row-keeps-the-total",
+                    test_token_usage_total_row_keeps_the_total);
+    g_test_add_func("/database/token-usage/legacy-totals-restated",
+                    test_token_usage_legacy_totals_restated);
 
     /* new row types */
     g_test_add_func("/database/row-types/skill-run",

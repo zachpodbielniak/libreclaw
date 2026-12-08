@@ -247,7 +247,10 @@ test_lc_db_token_usage(void)
 	row->input_tokens = 3;
 	row->output_tokens = 4;
 	row->cost_usd_micros = 5;
+	row->provider_session = g_strdup("provider_session");
+	row->provider_total_micros = 6;
 	copy = g_boxed_copy(LC_TYPE_DB_TOKEN_USAGE, row);
+	g_assert_true(copy->provider_session != row->provider_session);
 	g_assert_true(copy != row);
 	g_assert_true(copy->session_key != row->session_key);
 	g_assert_true(copy->channel != row->channel);
@@ -265,6 +268,8 @@ test_lc_db_token_usage(void)
 	g_assert_cmpint(copy->input_tokens, ==, 3);
 	g_assert_cmpint(copy->output_tokens, ==, 4);
 	g_assert_cmpint(copy->cost_usd_micros, ==, 5);
+	g_assert_cmpstr(copy->provider_session, ==, "provider_session");
+	g_assert_cmpint(copy->provider_total_micros, ==, 6);
 	g_boxed_free(LC_TYPE_DB_TOKEN_USAGE, copy);
 	row = g_new0(LcDbTokenUsage, 1);
 	copy = g_boxed_copy(LC_TYPE_DB_TOKEN_USAGE, row);
@@ -274,6 +279,7 @@ test_lc_db_token_usage(void)
 	g_assert_null(copy->room);
 	g_assert_null(copy->provider);
 	g_assert_null(copy->model);
+	g_assert_null(copy->provider_session);
 	g_boxed_free(LC_TYPE_DB_TOKEN_USAGE, copy);
 }
 

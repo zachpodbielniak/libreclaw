@@ -35,7 +35,7 @@ get_connstr(void)
 /* ================================================================= */
 
 static LcDatabase *
-create_test_db(void)
+open_test_db(void)
 {
     const gchar          *cs;
     LcPostgresDatabase   *pg;
@@ -52,6 +52,17 @@ create_test_db(void)
     g_assert_true(ok);
     g_assert_true(lc_database_is_open(LC_DATABASE(pg)));
 
+    return LC_DATABASE(pg);
+}
+
+static LcDatabase *
+create_test_db(void)
+{
+    LcDatabase *pg = open_test_db();
+
+    if (pg == NULL)
+        return NULL;
+
     /* Clean tables before each test so state is fresh.
      *
      * These must match SCHEMA_SQL in lc-postgres-database.c.  Until
@@ -67,7 +78,7 @@ create_test_db(void)
     lc_database_exec(LC_DATABASE(pg), "DELETE FROM token_usage", NULL);
     lc_database_exec(LC_DATABASE(pg), "DELETE FROM inbox_items", NULL);
 
-    return LC_DATABASE(pg);
+    return pg;
 }
 
 /* ================================================================= */
@@ -1239,6 +1250,104 @@ test_pg_token_usage_large_values(void)
 }
 
 static void
+pg_add_total(LcDatabase  *db,
+             const gchar *session_key,
+             const gchar *provider_session,
+             gint64       total)
+{
+    GError *error = NULL;
+
+    g_assert_true(lc_database_add_token_usage_total(db,
+        session_key, "matrix", "!r", "claude-code", "opus",
+        10, 20, provider_session, total, 1700000000, &error));
+    g_assert_no_error(error);
+}
+
+static void
+pg_assert_usage(LcDatabase   *db,
+                const gint64 *costs,
+                const gint64 *totals,
+                guint         n)
+{
+    GError               *error = NULL;
+    g_autoptr(GPtrArray)  rows = NULL;
+    guint                 i;
+
+    rows = lc_database_query_token_usage(db, NULL, NULL, 0, 0, &error);
+    g_assert_no_error(error);
+    g_assert_cmpuint(rows->len, ==, n);
+    for (i = 0; i < n; i++) {
+        LcDbTokenUsage *r = g_ptr_array_index(rows, n - 1 - i);
+
+        g_assert_cmpint(r->cost_usd_micros, ==, costs[i]);
+        g_assert_cmpint(r->provider_total_micros, ==, totals[i]);
+    }
+}
+
+static void
+test_pg_token_usage_totals(void)
+{
+    LcDatabase   *db = create_test_db();
+    const gint64  costs[] = { 100, 150, 150, 30, 300, 20, 70, 80 };
+    const gint64  totals[] = { 100, 250, 400, 30, 300, 50, 70, 80 };
+
+    if (db == NULL) return;
+
+    pg_add_total(db, "k", "cli-a", 100);
+    pg_add_total(db, "k", "cli-a", 250);
+    pg_add_total(db, "k", "cli-a", 400);
+    pg_add_total(db, "k", "cli-a", 30);
+    pg_add_total(db, "k", "cli-b", 300);
+    pg_add_total(db, "k", "cli-a", 50);
+    pg_add_total(db, "k", NULL, 70);
+    pg_add_total(db, "k", NULL, 80);
+
+    pg_assert_usage(db, costs, totals, G_N_ELEMENTS(costs));
+
+    lc_database_close(db);
+    g_object_unref(db);
+}
+
+static void
+test_pg_token_usage_legacy_totals_restated(void)
+{
+    LcDatabase   *db = create_test_db();
+    const gint64  costs[] = { 1000, 2000, 150, 500, 777, 400, 90, 400 };
+    const gint64  totals[] = { 1000, 3000, -1, 500, -1, 900, 90, 1300 };
+
+    if (db == NULL) return;
+
+    g_assert_true(lc_database_exec(db,
+        "ALTER TABLE token_usage DROP COLUMN provider_session, "
+        "DROP COLUMN provider_total_micros", NULL));
+    g_assert_true(lc_database_exec(db,
+        "INSERT INTO sessions (session_key, ai_session_id) "
+        "VALUES ('k', 'cli-x')", NULL));
+    g_assert_true(lc_database_exec(db,
+        "INSERT INTO token_usage (recorded_at, session_key, provider, model,"
+        " input_tokens, output_tokens, cost_usd_micros) VALUES"
+        " (1, 'k', 'claude-code', 'opus', 1, 1, 1000),"
+        " (2, 'k', 'claude-code', 'opus', 1, 1, 3000),"
+        " (3, 'k', 'claude-code', 'opus', 10, 4, 150),"
+        " (4, 'k', 'claude-code', 'opus', 1, 1, 500),"
+        " (5, 'k', 'grok-build', 'grok', 1, 1, 777),"
+        " (6, 'k', 'claude-code', 'opus', 1, 1, 900),"
+        " (7, 'other', 'claude-code', 'opus', 1, 1, 90)", NULL));
+    lc_database_close(db);
+    g_object_unref(db);
+
+    db = open_test_db();
+    pg_add_total(db, "k", "cli-x", 1300);
+    lc_database_close(db);
+    g_object_unref(db);
+
+    db = open_test_db();
+    pg_assert_usage(db, costs, totals, G_N_ELEMENTS(costs));
+    lc_database_close(db);
+    g_object_unref(db);
+}
+
+static void
 test_pg_new_tables_query_empty(void)
 {
     LcDatabase          *db = create_test_db();
@@ -1327,6 +1436,10 @@ main(int argc, char *argv[])
                     test_pg_token_usage_add_and_query);
     g_test_add_func("/database/postgres/token-usage/large-values",
                     test_pg_token_usage_large_values);
+    g_test_add_func("/database/postgres/token-usage/totals",
+                    test_pg_token_usage_totals);
+    g_test_add_func("/database/postgres/token-usage/legacy-totals-restated",
+                    test_pg_token_usage_legacy_totals_restated);
     g_test_add_func("/database/postgres/new-tables/query-empty",
                     test_pg_new_tables_query_empty);
 

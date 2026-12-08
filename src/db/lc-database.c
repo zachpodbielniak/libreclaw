@@ -8,6 +8,7 @@
  */
 
 #include "libreclaw.h"
+#include "lc-database-private.h"
 #include <string.h>
 
 static void
@@ -1018,6 +1019,98 @@ lc_database_query_token_usage(
                                     since, limit, error);
 }
 
+gboolean
+lc_database_add_token_usage_total(
+    LcDatabase  *self,
+    const gchar *session_key,
+    const gchar *channel,
+    const gchar *room,
+    const gchar *provider,
+    const gchar *model,
+    gint64       input_tokens,
+    gint64       output_tokens,
+    const gchar *provider_session,
+    gint64       provider_total_micros,
+    gint64       recorded_at,
+    GError     **error
+){
+    LcDatabaseInterface *iface;
+
+    g_return_val_if_fail(LC_IS_DATABASE(self), FALSE);
+    g_return_val_if_fail(provider_total_micros >= 0, FALSE);
+
+    iface = LC_DATABASE_GET_IFACE(self);
+    g_return_val_if_fail(iface->add_token_usage_total != NULL, FALSE);
+
+    return iface->add_token_usage_total(self, session_key, channel, room,
+                                        provider, model, input_tokens,
+                                        output_tokens, provider_session,
+                                        provider_total_micros, recorded_at,
+                                        error);
+}
+
+gint64
+lc_db_token_usage_step(gint64 previous_total, gint64 total)
+{
+    if (previous_total < 0 || total < previous_total)
+        return total;
+
+    return total - previous_total;
+}
+
+static gboolean
+token_usage_holds_cli_total(
+    LcModelPriceTable    *prices,
+    const LcDbTokenUsage *row
+){
+    gint64 estimate;
+
+    if (g_strcmp0(row->provider, "claude-code") != 0 ||
+        row->session_key == NULL || row->cost_usd_micros <= 0)
+        return FALSE;
+
+    estimate = lc_model_price_table_cost_micros(prices, row->model,
+                                                row->input_tokens,
+                                                row->output_tokens);
+    return row->cost_usd_micros != estimate;
+}
+
+void
+lc_db_token_usage_restate_totals(
+    GPtrArray  *rows,
+    GHashTable *cli_sessions
+){
+    g_autoptr(LcModelPriceTable) prices = lc_model_price_table_new();
+    g_autoptr(GHashTable) last = g_hash_table_new(g_str_hash, g_str_equal);
+    GHashTableIter iter;
+    gpointer       key;
+    gpointer       value;
+    guint          i;
+
+    for (i = 0; i < rows->len; i++) {
+        LcDbTokenUsage *row = g_ptr_array_index(rows, i);
+        LcDbTokenUsage *previous;
+        gint64          total = row->cost_usd_micros;
+
+        if (!token_usage_holds_cli_total(prices, row))
+            continue;
+
+        previous = g_hash_table_lookup(last, row->session_key);
+        row->cost_usd_micros = lc_db_token_usage_step(
+            previous != NULL ? previous->provider_total_micros : -1, total);
+        row->provider_total_micros = total;
+        g_hash_table_insert(last, row->session_key, row);
+    }
+
+    g_hash_table_iter_init(&iter, last);
+    while (g_hash_table_iter_next(&iter, &key, &value)) {
+        LcDbTokenUsage *row = value;
+
+        row->provider_session =
+            g_strdup(g_hash_table_lookup(cli_sessions, key));
+    }
+}
+
 LcDbTokenUsage *
 lc_db_token_usage_new(
     gint64       id,
@@ -1044,6 +1137,7 @@ lc_db_token_usage_new(
     row->input_tokens    = input_tokens;
     row->output_tokens   = output_tokens;
     row->cost_usd_micros = cost_usd_micros;
+    row->provider_total_micros = -1;
 
     return row;
 }
@@ -1059,6 +1153,7 @@ lc_db_token_usage_free(LcDbTokenUsage *row)
     g_free(row->room);
     g_free(row->provider);
     g_free(row->model);
+    g_free(row->provider_session);
     g_slice_free(LcDbTokenUsage, row);
 }
 
@@ -1418,6 +1513,7 @@ lc_db_token_usage_copy(const LcDbTokenUsage *row)
 	copy->room = g_strdup(row->room);
 	copy->provider = g_strdup(row->provider);
 	copy->model = g_strdup(row->model);
+	copy->provider_session = g_strdup(row->provider_session);
 	return copy;
 }
 

@@ -69,6 +69,9 @@ typedef struct _LcDbInboxItem LcDbInboxItem;
  *   pruning the session's oldest records past a bound (Since 0.31.0)
  * @get_turn_record: look up the record of the turn that answered one
  *   message (Since 0.31.0)
+ * @add_token_usage_total: append a usage record priced by the provider's
+ *   running total, storing the step from the previous total of the same
+ *   provider session (Since 0.32.4)
  *
  * The virtual table for the #LcDatabase interface.
  *
@@ -79,7 +82,8 @@ typedef struct _LcDbInboxItem LcDbInboxItem;
  * set_session_last_activity, then the generation-checked session
  * writes, and the pad below is two.  0.30.18 appends
  * drop_session_generation and leaves one.  0.31.0 appends the two
- * per-turn record vfuncs and grows the pad back to two.
+ * per-turn record vfuncs and grows the pad back to two.  0.32.4 appends
+ * add_token_usage_total and grows the pad back to two.
  *
  * Growing the pad rather than exhausting it is safe for an interface
  * vtable, which is not the same situation as an instance or class
@@ -292,6 +296,19 @@ struct _LcDatabaseInterface {
                                  gchar      **cli_session_id,
                                  gint64      *recorded_at,
                                  GError     **error);
+
+    gboolean (*add_token_usage_total) (LcDatabase  *self,
+                                       const gchar *session_key,
+                                       const gchar *channel,
+                                       const gchar *room,
+                                       const gchar *provider,
+                                       const gchar *model,
+                                       gint64       input_tokens,
+                                       gint64       output_tokens,
+                                       const gchar *provider_session,
+                                       gint64       provider_total_micros,
+                                       gint64       recorded_at,
+                                       GError     **error);
 
     /*< private >*/
     gpointer _reserved[2];
@@ -717,6 +734,51 @@ GPtrArray * lc_database_query_token_usage (LcDatabase  *self,
                                            gint         limit,
                                            GError     **error);
 
+/**
+ * lc_database_add_token_usage_total:
+ * @self: an #LcDatabase
+ * @session_key: (nullable): the session that ran the turn
+ * @channel: (nullable): originating channel
+ * @room: (nullable): originating room
+ * @provider: (nullable): the backend that answered
+ * @model: (nullable): the model that answered
+ * @input_tokens: input tokens of the turn
+ * @output_tokens: output tokens of the turn
+ * @provider_session: (nullable): the provider's own session the total
+ *   belongs to, such as Claude Code's CLI session id
+ * @provider_total_micros: what @provider_session has cost so far, this
+ *   turn included, in micro-dollars
+ * @recorded_at: unix seconds
+ * @error: (nullable): return location for an error
+ *
+ * Records a turn whose provider reports a running total rather than the
+ * cost of the turn.  The row's cost is the step from the last total
+ * recorded for @provider_session, so the rows of one provider session
+ * add up to its latest total.  A total below the previous one means the
+ * provider started its count again, and the turn cost all of it.  With
+ * no earlier total, or no @provider_session (nothing was resumed), the
+ * turn cost the whole total.
+ *
+ * The lookup and the insert are one transaction.  The row keeps
+ * @provider_session and @provider_total_micros.
+ *
+ * Returns: %TRUE on success
+ *
+ * Since: 0.32.4
+ */
+gboolean    lc_database_add_token_usage_total (LcDatabase  *self,
+                                               const gchar *session_key,
+                                               const gchar *channel,
+                                               const gchar *room,
+                                               const gchar *provider,
+                                               const gchar *model,
+                                               gint64       input_tokens,
+                                               gint64       output_tokens,
+                                               const gchar *provider_session,
+                                               gint64       provider_total_micros,
+                                               gint64       recorded_at,
+                                               GError     **error);
+
 /* inbox (Since 0.25.0) */
 
 /**
@@ -1040,7 +1102,12 @@ LcDbSkillRun *lc_db_skill_run_copy(const LcDbSkillRun *row);
 
 /**
  * LcDbTokenUsage:
- * @cost_usd_micros: cost in millionths of a US dollar
+ * @cost_usd_micros: cost of the turn in millionths of a US dollar
+ * @provider_session: the provider session @provider_total_micros
+ *   belongs to, or %NULL (Since 0.32.4)
+ * @provider_total_micros: what the provider reported its session had
+ *   cost so far, or -1 when the turn was not priced by a running total
+ *   (Since 0.32.4)
  *
  * A row from the token_usage table: one record per AI turn.
  *
@@ -1061,6 +1128,8 @@ typedef struct {
     gint64  input_tokens;
     gint64  output_tokens;
     gint64  cost_usd_micros;
+    gchar  *provider_session;
+    gint64  provider_total_micros;
 } LcDbTokenUsage;
 
 LcDbTokenUsage * lc_db_token_usage_new  (gint64       id,
