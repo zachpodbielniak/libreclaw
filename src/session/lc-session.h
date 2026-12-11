@@ -836,10 +836,14 @@ lc_session_classify_ai_response(
  *   - "No response needed"
  *   - "No response required"
  *
- * Comparison is case-insensitive, ignores surrounding whitespace and
- * a single trailing period.  Pure function with no side effects —
- * intended for unit tests and as the trigger for the session-level
- * non-answer recovery retry.
+ * Comparison is case-insensitive and ignores surrounding whitespace,
+ * matching quotes around the whole text and a single trailing period
+ * inside or outside them.  Only the whole text matches.  Pure function
+ * with no side effects.
+ *
+ * A session never posts such text: matching content blocks and text
+ * steps are left out of the reply, a turn with nothing else is retried
+ * once, and a second such answer is dropped.
  *
  * Returns: %TRUE if @response_text is a known non-answer artifact
  *

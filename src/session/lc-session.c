@@ -1894,6 +1894,11 @@ step_flush_text_locked(LcSession *self)
         if (text[0] == '\0')
             return;
 
+        /* A step is posted too, so the same rule applies to it. */
+        if (self->step_text_kind == LC_TURN_STEP_TEXT &&
+            lc_session_is_non_answer_artifact(text))
+            return;
+
         step = lc_turn_step_new(self->step_text_kind, text, NULL, NULL, FALSE);
     }
 
@@ -2355,7 +2360,8 @@ session_watch_client(LcSession *self, AiCliClient *client)
                                              G_CALLBACK(on_ai_event), self);
 }
 
-static GPtrArray *lc_session_split_text_blocks(AiResponse *response);
+static GPtrArray *lc_session_split_text_blocks(AiResponse *response,
+                                               guint      *dropped);
 
 /**
  * run_session_start_hooks:
@@ -2491,36 +2497,124 @@ static const gchar * const NON_ANSWER_ARTIFACTS[] = {
     NULL
 };
 
+/*
+ * Quotation marks the model has been seen to, or may, wrap the whole
+ * phrase in: straight, backtick, and the typographic pairs.
+ */
+static const struct {
+    const gchar *open;
+    const gchar *close;
+} NON_ANSWER_QUOTES[] = {
+    { "\"", "\"" },
+    { "'", "'" },
+    { "`", "`" },
+    { "\xe2\x80\x9c", "\xe2\x80\x9d" },
+    { "\xe2\x80\x98", "\xe2\x80\x99" }
+};
+
 gboolean
 lc_session_is_non_answer_artifact(const gchar *response_text)
 {
     g_autofree gchar *folded = NULL;
-    gsize len;
+    gchar *text;
+    gboolean had_period = FALSE;
+    gboolean peeled = TRUE;
     guint i;
 
     if (response_text == NULL || response_text[0] == '\0')
         return FALSE;
 
-    /*
-     * Normalise for comparison: strip leading/trailing whitespace,
-     * lowercase, then drop a single trailing '.' if present.  The
-     * model's exact emission seen in the wild has been
-     * "No response requested." but variants without the period and
-     * with different casing are equally degenerate, so accept all.
-     */
     folded = g_ascii_strdown(response_text, -1);
-    g_strstrip(folded);
+    text = g_strstrip(folded);
 
-    len = strlen(folded);
-    if (len > 0 && folded[len - 1] == '.')
-        folded[len - 1] = '\0';
+    /*
+     * Peel one layer at a time: a single trailing period, which may
+     * sit inside the quotes or outside them, or one matching pair of
+     * quotes around everything.  A quote on one side only is not
+     * peeled, so a reply that merely ends by quoting the phrase stays
+     * a reply.
+     */
+    while (peeled) {
+        gsize len = strlen(text);
+
+        peeled = FALSE;
+
+        if (!had_period && len > 0 && text[len - 1] == '.') {
+            text[len - 1] = '\0';
+            had_period = TRUE;
+            peeled = TRUE;
+        } else {
+            for (i = 0; i < G_N_ELEMENTS(NON_ANSWER_QUOTES); i++) {
+                gsize open = strlen(NON_ANSWER_QUOTES[i].open);
+                gsize close = strlen(NON_ANSWER_QUOTES[i].close);
+
+                if (len >= open + close &&
+                    g_str_has_prefix(text, NON_ANSWER_QUOTES[i].open) &&
+                    g_str_has_suffix(text, NON_ANSWER_QUOTES[i].close)) {
+                    text[len - close] = '\0';
+                    text += open;
+                    peeled = TRUE;
+                    break;
+                }
+            }
+        }
+
+        text = g_strstrip(text);
+    }
 
     for (i = 0; NON_ANSWER_ARTIFACTS[i] != NULL; i++) {
-        if (g_strcmp0(folded, NON_ANSWER_ARTIFACTS[i]) == 0)
+        if (g_strcmp0(text, NON_ANSWER_ARTIFACTS[i]) == 0)
             return TRUE;
     }
 
     return FALSE;
+}
+
+/*
+ * session_response_text:
+ * @response: (nullable): what the turn returned
+ * @non_answer: (out): set when the turn wrote nothing but the phrase
+ *
+ * ai_response_get_text() with every block that is exactly a non-answer
+ * artifact left out.  A response without one comes back untouched.  When
+ * nothing else is left, @non_answer is set and the full text is returned
+ * so it can be logged and quoted in the retry.
+ *
+ * Returns: (transfer full) (nullable): the text, free with g_free()
+ */
+static gchar *
+session_response_text(AiResponse *response, gboolean *non_answer)
+{
+    g_autoptr(GPtrArray) parts = NULL;
+    g_autofree gchar *text = NULL;
+    GString *kept;
+    guint dropped = 0;
+    guint i;
+
+    *non_answer = FALSE;
+
+    if (response == NULL)
+        return NULL;
+
+    text = ai_response_get_text(response);
+    parts = lc_session_split_text_blocks(response, &dropped);
+
+    if (dropped == 0)
+        return g_steal_pointer(&text);
+
+    if (parts->len == 0) {
+        *non_answer = TRUE;
+        return g_steal_pointer(&text);
+    }
+
+    kept = g_string_new(NULL);
+    for (i = 0; i < parts->len; i++) {
+        if (i > 0)
+            g_string_append_c(kept, '\n');
+        g_string_append(kept, g_ptr_array_index(parts, i));
+    }
+
+    return g_string_free(kept, FALSE);
 }
 
 gchar *
@@ -2618,6 +2712,7 @@ process_message_thread_func(
     g_autoptr(AiMessage)  user_msg = NULL;
     g_autoptr(AiResponse) response = NULL;
     g_autofree gchar     *response_text = NULL;
+    gboolean              non_answer = FALSE;
     g_autofree gchar     *final_body = NULL;
     g_autofree gchar     *used_model = NULL;
     LcOutboundMessage    *outbound = NULL;
@@ -2903,9 +2998,7 @@ process_message_thread_func(
 
     g_list_free(messages);
 
-    if (response != NULL) {
-        response_text = ai_response_get_text(response);
-    }
+    response_text = session_response_text(response, &non_answer);
 
     if (error != NULL && session_replace_error_if_task_ended(self, msg, &error)) {
         self->state = LC_SESSION_STATE_IDLE;
@@ -2976,12 +3069,10 @@ process_message_thread_func(
      * original question in fresh context so the model has it
      * regardless of what was summarised.  Bounded to one retry to
      * avoid burning turns if the model genuinely intends no answer
-     * — if the retry also produces an artifact, fall through to the
-     * normal classifier path so the user at least sees the artifact
-     * instead of an endless silent loop.
+     * -- if the retry also produces an artifact, the turn is treated
+     * as empty and nothing is posted.
      */
-    if (response != NULL &&
-        lc_session_is_non_answer_artifact(response_text))
+    if (non_answer)
     {
         g_autoptr(AiMessage) retry_msg = NULL;
         g_autofree gchar    *retry_body = NULL;
@@ -3007,6 +3098,7 @@ process_message_thread_func(
         g_clear_object(&response);
         g_free(response_text);
         response_text = NULL;
+        non_answer = FALSE;
 
         response = session_chat_blocking(
             self,
@@ -3029,8 +3121,14 @@ process_message_thread_func(
             return;
         }
 
-        if (response != NULL)
-            response_text = ai_response_get_text(response);
+        response_text = session_response_text(response, &non_answer);
+
+        if (non_answer)
+            g_warning("Session '%s' (room '%s'): non-answer artifact again "
+                      "after the retry -- dropping the reply",
+                      self->session_key,
+                      lc_inbound_message_get_room_id(msg) != NULL
+                          ? lc_inbound_message_get_room_id(msg) : "<none>");
     }
 
     /*
@@ -3044,7 +3142,10 @@ process_message_thread_func(
         LcResponseClass cls;
         const gchar    *stop_name;
 
-        cls = lc_session_classify_ai_response(response, response_text);
+        /* A dropped non-answer is a turn that said nothing. */
+        cls = non_answer
+            ? LC_RESPONSE_CLASS_EMPTY_OK
+            : lc_session_classify_ai_response(response, response_text);
 
         stop_name = response != NULL
             ? ai_stop_reason_to_string(ai_response_get_stop_reason(response))
@@ -3321,7 +3422,7 @@ process_message_thread_func(
      */
     {
         g_autoptr(GPtrArray) parts = text_augmented
-            ? NULL : lc_session_split_text_blocks(response);
+            ? NULL : lc_session_split_text_blocks(response, NULL);
         g_autofree gchar *html_body = NULL;
         guint i;
 
@@ -4962,7 +5063,7 @@ lc_session_set_last_route_decision(LcSession             *self,
  *   empty
  */
 static GPtrArray *
-lc_session_split_text_blocks(AiResponse *response)
+lc_session_split_text_blocks(AiResponse *response, guint *dropped)
 {
     GPtrArray *parts = g_ptr_array_new_with_free_func(g_free);
     GList *blocks;
@@ -4987,10 +5088,15 @@ lc_session_split_text_blocks(AiResponse *response)
 
         stripped = g_strstrip(g_strdup(text));
 
-        if (*stripped == '\0')
+        if (*stripped == '\0') {
             g_free(stripped);
-        else
+        } else if (lc_session_is_non_answer_artifact(stripped)) {
+            if (dropped != NULL)
+                (*dropped)++;
+            g_free(stripped);
+        } else {
             g_ptr_array_add(parts, stripped);
+        }
     }
 
     return parts;
