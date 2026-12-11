@@ -614,6 +614,65 @@ test_outbound_message_is_sent(void)
 }
 
 /*
+ * A typing frame names the turn's CLI session only when asked to, and
+ * only while typing (VENTURE #230); the hello says it can.
+ */
+static void
+test_typing_names_the_cli_session(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(LcClawtillaChannel) channel = NULL;
+    g_autoptr(JsonObject) hello = NULL;
+    g_autoptr(JsonObject) plain = NULL;
+    g_autoptr(JsonObject) named = NULL;
+    g_autoptr(JsonObject) falling = NULL;
+    g_autofree gchar *kind = NULL;
+    JsonObject *payload;
+    JsonArray *features;
+    gboolean has_turn_session = FALSE;
+    guint i;
+
+    fixture_setup(&fixture);
+    channel = lc_clawtilla_channel_new(fixture.socket_path, "chief");
+    lc_channel_connect_async(LC_CHANNEL(channel), NULL, NULL, NULL);
+    g_assert_true(pump_until(have_connection, &fixture, 2000));
+    hello = read_frame(&fixture, NULL);
+
+    features = json_object_get_array_member(
+        json_object_get_object_member(hello, "payload"), "features");
+    for (i = 0; i < json_array_get_length(features); i++)
+        has_turn_session = has_turn_session ||
+            g_strcmp0(json_array_get_string_element(features, i),
+                      "turn_session") == 0;
+    g_assert_true(has_turn_session);
+
+    /* The interface's own indicator says nothing about a session. */
+    lc_channel_set_typing(LC_CHANNEL(channel), "standup", TRUE);
+    plain = read_frame(&fixture, &kind);
+    g_assert_cmpstr(kind, ==, "chat.typing");
+    payload = json_object_get_object_member(plain, "payload");
+    g_assert_false(json_object_has_member(payload, "cli_session"));
+
+    lc_clawtilla_channel_set_typing_with_session(channel, "standup", TRUE,
+                                                 "sess-230");
+    named = read_frame(&fixture, NULL);
+    payload = json_object_get_object_member(named, "payload");
+    g_assert_true(json_object_get_boolean_member(payload, "typing"));
+    g_assert_cmpstr(json_object_get_string_member(payload, "cli_session"),
+                    ==, "sess-230");
+
+    /* A falling edge names no session: that turn is over. */
+    lc_clawtilla_channel_set_typing_with_session(channel, "standup", FALSE,
+                                                 "sess-230");
+    falling = read_frame(&fixture, NULL);
+    payload = json_object_get_object_member(falling, "payload");
+    g_assert_false(json_object_get_boolean_member(payload, "typing"));
+    g_assert_false(json_object_has_member(payload, "cli_session"));
+
+    fixture_teardown(&fixture);
+}
+
+/*
  * A failed turn's reply says so on the wire (0.32.1): "failed" and the
  * reason, so the daemon fails the task instead of completing it with the
  * error text.  An ordinary reply carries neither member.
@@ -2301,6 +2360,8 @@ main(int argc, char *argv[])
                     test_inbound_model_and_overrides_reach_the_message);
     g_test_add_func("/clawtilla-channel/steer", test_steer_request_and_answer);
     g_test_add_func("/clawtilla-channel/outbound", test_outbound_message_is_sent);
+    g_test_add_func("/clawtilla-channel/typing-names-the-cli-session",
+                    test_typing_names_the_cli_session);
     g_test_add_func("/clawtilla-channel/failed-reply-is-marked",
                     test_failed_reply_is_marked);
     g_test_add_func("/clawtilla-channel/failure-reason-is-cut",

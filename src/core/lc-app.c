@@ -1214,9 +1214,18 @@ is_user_allowed_for(
  */
 typedef struct {
     GWeakRef  app;
+    GWeakRef  session;
     gchar    *channel_id;
     gchar    *room_id;
     GSource  *refresh;
+
+    /*
+     * The CLI session the turn runs in, for clawtilla (VENTURE #230):
+     * @saving while the session is being saved with it, @reported once
+     * that save has landed and the id may be named on a typing frame.
+     */
+    gchar    *saving;
+    gchar    *reported;
 } TurnTyping;
 
 #define TURN_TYPING_KEY "lc-app-turn-typing"
@@ -1235,9 +1244,124 @@ turn_typing_free(gpointer boxed)
     }
 
     g_weak_ref_clear(&tt->app);
+    g_weak_ref_clear(&tt->session);
     g_free(tt->channel_id);
     g_free(tt->room_id);
+    g_free(tt->saving);
+    g_free(tt->reported);
     g_slice_free(TurnTyping, tt);
+}
+
+/* A save started for one turn's CLI session, and what it was for. */
+typedef struct {
+    GWeakRef  session;
+    gchar    *cli_session;
+} TurnSessionSave;
+
+static void
+turn_session_save_free(TurnSessionSave *save)
+{
+    g_weak_ref_clear(&save->session);
+    g_free(save->cli_session);
+    g_slice_free(TurnSessionSave, save);
+}
+
+/*
+ * The save landed: the id is now what this agent resumes after its own
+ * restart, so it may be named to clawtilla.  Said at once, on a typing
+ * frame for the turn's room, and on every refresh after.  A turn that
+ * ended meanwhile, or moved on to another id, is left alone.
+ */
+static void
+on_turn_session_saved(GObject      *source,
+                      GAsyncResult *result,
+                      gpointer      user_data)
+{
+    TurnSessionSave *save = (TurnSessionSave *)user_data;
+    g_autoptr(LcSession) session = NULL;
+    g_autoptr(LcApp) app = NULL;
+    g_autoptr(GError) error = NULL;
+    TurnTyping *tt;
+    LcChannel *channel;
+
+    if (!lc_session_manager_save_sessions_finish(LC_SESSION_MANAGER(source),
+                                                 result, &error)) {
+        g_warning("Could not save the session a turn runs in, so a "
+                  "clawtilla restart will not resume it: %s",
+                  error != NULL ? error->message : "unknown error");
+        turn_session_save_free(save);
+        return;
+    }
+
+    session = (LcSession *)g_weak_ref_get(&save->session);
+    tt = session != NULL
+        ? (TurnTyping *)g_object_get_data(G_OBJECT(session), TURN_TYPING_KEY)
+        : NULL;
+
+    if (tt == NULL || g_strcmp0(tt->saving, save->cli_session) != 0) {
+        turn_session_save_free(save);
+        return;
+    }
+
+    g_free(tt->reported);
+    tt->reported = g_steal_pointer(&tt->saving);
+
+    app = (LcApp *)g_weak_ref_get(&tt->app);
+    channel = app != NULL
+        ? lc_channel_manager_get_channel(app->channel_manager, tt->channel_id)
+        : NULL;
+
+    if (channel != NULL && LC_IS_CLAWTILLA_CHANNEL(channel))
+        lc_clawtilla_channel_set_typing_with_session(
+            LC_CLAWTILLA_CHANNEL(channel), tt->room_id, TRUE, tt->reported);
+
+    turn_session_save_free(save);
+}
+
+/*
+ * Raises (or refreshes) one turn's typing indicator.  On the clawtilla
+ * channel it also names the CLI session the turn runs in -- but only an
+ * id this agent has saved with its session, because clawtilla acts on it
+ * after a restart by sending the turn's room a note to carry on, which
+ * only resumes the turn if the restarted agent comes back in that
+ * session.  A new id is saved first (on the session manager's worker)
+ * and named when the save lands.  The id is known once the CLI has
+ * started the turn, so the first refresh, 25 s in, is usually the one
+ * that names it: a turn cut before that is handed back instead.
+ */
+static void
+turn_typing_raise(LcApp      *app,
+                  TurnTyping *tt,
+                  LcChannel  *channel)
+{
+    g_autoptr(LcSession) session = NULL;
+    const gchar *sid = NULL;
+
+    if (!LC_IS_CLAWTILLA_CHANNEL(channel)) {
+        lc_channel_set_typing(channel, tt->room_id, TRUE);
+        return;
+    }
+
+    session = (LcSession *)g_weak_ref_get(&tt->session);
+
+    if (session != NULL)
+        sid = lc_session_get_persistent_session_id(session);
+
+    if (sid != NULL && *sid != '\0' && app->session_manager != NULL &&
+        g_strcmp0(sid, tt->reported) != 0 &&
+        g_strcmp0(sid, tt->saving) != 0) {
+        TurnSessionSave *save = g_slice_new0(TurnSessionSave);
+
+        g_free(tt->saving);
+        tt->saving = g_strdup(sid);
+        g_weak_ref_init(&save->session, session);
+        save->cli_session = g_strdup(sid);
+        lc_session_manager_save_sessions_async(app->session_manager, NULL,
+                                               on_turn_session_saved, save);
+    }
+
+    lc_clawtilla_channel_set_typing_with_session(
+        LC_CLAWTILLA_CHANNEL(channel), tt->room_id, TRUE, tt->reported);
 }
 
 /*
@@ -1261,7 +1385,7 @@ on_turn_typing_refresh(gpointer user_data)
     if (channel == NULL)
         return G_SOURCE_REMOVE;
 
-    lc_channel_set_typing(channel, tt->room_id, TRUE);
+    turn_typing_raise(app, tt, channel);
 
     return G_SOURCE_CONTINUE;
 }
@@ -1321,10 +1445,11 @@ on_session_turn_started(
 
     tt = g_slice_new0(TurnTyping);
     g_weak_ref_init(&tt->app, self);
+    g_weak_ref_init(&tt->session, session);
     tt->channel_id = g_strdup(lc_inbound_message_get_channel_id(msg));
     tt->room_id    = g_strdup(lc_inbound_message_get_room_id(msg));
 
-    lc_channel_set_typing(channel, tt->room_id, TRUE);
+    turn_typing_raise(self, tt, channel);
 
     /*
      * Attached to the context this drain is dispatching on -- captured

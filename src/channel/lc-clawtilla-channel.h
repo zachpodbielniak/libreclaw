@@ -245,4 +245,10 @@ lc_clawtilla_channel_set_session_fork_func(LcClawtillaChannel         *self,
                                            gpointer                    user_data,
                                            GDestroyNotify              notify);
 
+void
+lc_clawtilla_channel_set_typing_with_session(LcClawtillaChannel *self,
+                                             const gchar        *room_id,
+                                             gboolean            typing,
+                                             const gchar        *cli_session);
+
 G_END_DECLS

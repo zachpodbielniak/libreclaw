@@ -537,6 +537,13 @@ send_hello(LcClawtillaChannel *self, GTask *task, GError **error)
         json_array_add_string_element(features, "session_fork");
 
         /*
+         * "turn_session": a typing frame may name the CLI session the
+         * turn runs in, once it is saved (Since 0.34.1, VENTURE #230),
+         * so a daemon restart can carry the turn on in that session.
+         */
+        json_array_add_string_element(features, "turn_session");
+
+        /*
          * "reactions": it sends and takes chat.reaction frames, and
          * reads `reactions` on a chat.message_in (Since 0.32.0).  The
          * daemon decides whether a conversation is with a person; it
@@ -1628,17 +1635,36 @@ clawtilla_channel_send_message_finish(LcChannel     *channel,
     return g_task_propagate_boolean(G_TASK(result), error);
 }
 
-static void
-clawtilla_channel_set_typing(LcChannel   *channel,
-                             const gchar *room_id,
-                             gboolean     typing)
+/**
+ * lc_clawtilla_channel_set_typing_with_session:
+ * @self: an #LcClawtillaChannel
+ * @room_id: (nullable): the room
+ * @typing: whether a turn is running there
+ * @cli_session: (nullable): the CLI session the turn runs in, already
+ *   saved with its session; %NULL to say nothing about it
+ *
+ * The typing indicator, naming the CLI session the turn runs in
+ * (`cli_session`, Since 0.34.1, VENTURE #230).  clawtilla keeps it on
+ * the turn's record, and a restart that cuts the turn sends a short note
+ * into the same room to carry it on, rather than the message again --
+ * which only works if this agent resumes that session after its own
+ * restart, so name only a session that has been saved.
+ */
+void
+lc_clawtilla_channel_set_typing_with_session(LcClawtillaChannel *self,
+                                             const gchar        *room_id,
+                                             gboolean            typing,
+                                             const gchar        *cli_session)
 {
-    LcClawtillaChannel *self = LC_CLAWTILLA_CHANNEL(channel);
-    g_autoptr(JsonObject) payload = json_object_new();
+    g_autoptr(JsonObject) payload = NULL;
     g_autoptr(GError) error = NULL;
+
+    g_return_if_fail(LC_IS_CLAWTILLA_CHANNEL(self));
 
     if (!self->connected)
         return;
+
+    payload = json_object_new();
 
     if (room_id != NULL)
         json_object_set_string_member(payload, "room_id", room_id);
@@ -1646,11 +1672,23 @@ clawtilla_channel_set_typing(LcChannel   *channel,
     json_object_set_string_member(payload, "sender", self->agent_id);
     json_object_set_boolean_member(payload, "typing", typing);
 
+    if (typing && cli_session != NULL && *cli_session != '\0')
+        json_object_set_string_member(payload, "cli_session", cli_session);
+
     /*
      * Best effort.  A typing indicator that failed to send is not worth
      * telling anybody about, and definitely not worth failing a turn over.
      */
     send_frame(self, LC_BRIDGE_FRAME_CHAT_TYPING, NULL, payload, &error);
+}
+
+static void
+clawtilla_channel_set_typing(LcChannel   *channel,
+                             const gchar *room_id,
+                             gboolean     typing)
+{
+    lc_clawtilla_channel_set_typing_with_session(LC_CLAWTILLA_CHANNEL(channel),
+                                                 room_id, typing, NULL);
 }
 
 /*
