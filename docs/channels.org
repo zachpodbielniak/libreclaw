@@ -183,8 +183,11 @@ channels:
 
 - The original event is fetched via =GET /_matrix/client/v3/rooms/{roomId}/event/{eventId}=
 - The legacy Matrix reply fallback (=> = quoted lines) is stripped from the reply body to avoid duplication
+- The fetch is asynchronous (since VENTURE #298): a slow or unreachable homeserver delays only the reply and what comes after it in the same room, never the main loop, other rooms, the bridge or timers. It is bounded by =http_timeout_seconds= like every other request.
+- Messages in one room are handed on in the order they were sent. A message after a reply waits for the reply's context; a message in another room does not wait. Reactions in a room with something waiting take their place behind it.
+- The sync token written to =sync_token_file= is the last batch whose messages have all been handed on, not simply the newest one read. A restart while a reply's context is still being fetched therefore fetches that batch again instead of skipping it. Stopping the channel drops what was still waiting without delivering it, and the next connect resumes =/sync= from that same point; messages already delivered from those batches are not delivered twice.
 - Display names are resolved from the room member cache when available
-- If the fetch fails (deleted message, network error), the message is processed normally without context -- no error is raised
+- If the fetch fails (deleted message, network error, timeout), the message is processed normally without context, with the quoted fallback still stripped -- no error is raised
 
 *** Mention Filtering
 The =require_mention= option is useful in group rooms where you do not want the bot to respond to every message. When enabled:
