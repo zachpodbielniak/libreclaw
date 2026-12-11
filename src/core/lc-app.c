@@ -9,6 +9,7 @@
 
 #include "libreclaw.h"
 #include "util/lc-source.h"
+#include "session/lc-session-manager-private.h"
 
 #include <cmark.h>
 #include <execinfo.h>
@@ -1037,6 +1038,7 @@ typedef struct {
     gchar    *tracked_message_id;
     gchar    *channel_id;
     gchar    *room_id;
+    gchar    *ai_session_id;  /* the conversation to resume, nullable */
 } ResumeData;
 
 static ResumeData *
@@ -1067,7 +1069,61 @@ resume_data_free(ResumeData *data)
     g_free(data->tracked_message_id);
     g_free(data->channel_id);
     g_free(data->room_id);
+    g_free(data->ai_session_id);
     g_slice_free(ResumeData, data);
+}
+
+/* The conversation a resumed turn continues, for --resume */
+static void
+resume_prepare(LcSession *session, gpointer user_data)
+{
+    ResumeData *data = (ResumeData *)user_data;
+
+    if (data->ai_session_id != NULL)
+        lc_session_set_ai_session_id(session, data->ai_session_id);
+}
+
+/*
+ * resume_refused:
+ *
+ * A resumed turn the wait queue refused: tell the room it came from,
+ * on the same channel its answer would have taken.  The message stays
+ * in the tracker, so the next start resumes it again.
+ */
+static void
+resume_refused(
+    LcSessionManager *manager,
+    const gchar      *session_key,
+    const gchar      *notice,
+    gpointer          user_data
+){
+    ResumeData        *data = (ResumeData *)user_data;
+    g_autoptr(LcApp)   app = (LcApp *)g_weak_ref_get(&data->app_ref);
+    LcChannel         *channel;
+    LcOutboundMessage *note;
+
+    (void)manager;
+
+    if (app == NULL)
+        return;
+
+    channel = lc_channel_manager_get_channel(app->channel_manager,
+                                             data->channel_id);
+    if (channel == NULL ||
+        LC_CHANNEL_GET_IFACE(channel)->send_message_async == NULL ||
+        LC_IS_WEBHOOK_CHANNEL(channel))
+    {
+        g_message("Busy notice for resumed message '%s' (session '%s') "
+                  "dropped: channel '%s' cannot reply",
+                  data->tracked_message_id, session_key,
+                  data->channel_id != NULL ? data->channel_id : "(none)");
+        return;
+    }
+
+    note = lc_outbound_message_new(data->channel_id, data->room_id, NULL,
+                                   notice, NULL, NULL);
+    lc_channel_send_message_async(channel, note, NULL, NULL, NULL);
+    lc_outbound_message_free(note);
 }
 
 /* ------------------------------------------------------------------ */
@@ -4961,7 +5017,6 @@ on_channels_connected(
             const gchar      *msg_room;
             const gchar      *msg_id;
             LcChannel        *chan;
-            LcSession        *session;
             LcInboundMessage *resume_msg;
             ResumeData       *rdata;
 
@@ -4981,19 +5036,6 @@ on_channels_connected(
                 continue;
             }
 
-            /* Get or create the session */
-            session = lc_session_manager_get_or_create(
-                self->session_manager, msg_session_key);
-            if (session == NULL) {
-                g_warning("Resume '%s': session limit reached, skipping",
-                          msg_id);
-                continue;
-            }
-
-            /* Restore the AI session UUID for --resume */
-            if (msg_ai_session_id != NULL)
-                lc_session_set_ai_session_id(session, msg_ai_session_id);
-
             /* Send "continue" as a synthetic inbound message */
             resume_msg = lc_inbound_message_new(
                 msg_channel,
@@ -5006,14 +5048,22 @@ on_channels_connected(
             );
 
             rdata = resume_data_new(self, msg_id, msg_channel, msg_room);
+            /* Restored by resume_prepare() for --resume */
+            rdata->ai_session_id = g_strdup(msg_ai_session_id);
 
             g_info("Resume '%s': sending 'continue' to session '%s'",
                    msg_id, msg_session_key);
 
-            lc_session_process_message_async(
-                session, resume_msg, NULL,
-                on_resume_message_finish,
-                rdata);
+            /*
+             * Now, or once a session is free.  Every resumed turn is
+             * busy until it answers, so more of them than the session
+             * limit used to skip the rest; now they wait their turn.
+             */
+            lc_session_manager_process_when_free(
+                self->session_manager, msg_session_key, resume_msg,
+                resume_prepare, resume_refused,
+                on_resume_message_finish, rdata,
+                (GDestroyNotify)resume_data_free);
 
             lc_inbound_message_free(resume_msg);
             resumed++;
@@ -6609,6 +6659,15 @@ on_session_wait_refused(
     }
 
     ctx->queue_refused = TRUE;
+
+    g_message("Dropping message from '%s' in room '%s' for '%s': every "
+              "session stayed busy and the wait queue refused it; the "
+              "sender is told",
+              lc_inbound_message_get_sender_id(ctx->filtered_msg),
+              lc_inbound_message_get_room_id(ctx->filtered_msg) != NULL
+                  ? lc_inbound_message_get_room_id(ctx->filtered_msg)
+                  : "(none)",
+              session_key);
 
     channel_id = lc_channel_get_id(ctx->channel);
     iface = LC_CHANNEL_GET_IFACE(ctx->channel);
@@ -9623,6 +9682,7 @@ typedef struct {
     gchar    *out_room;
     gchar    *out_thread;
     gboolean  suppress_heartbeat_ok;
+    gchar    *model;       /* per-job model override, nullable */
 } CronFinishData;
 
 static CronFinishData *
@@ -9658,7 +9718,59 @@ cron_finish_data_free(CronFinishData *data)
     g_free(data->out_channel);
     g_free(data->out_room);
     g_free(data->out_thread);
+    g_free(data->model);
     g_slice_free(CronFinishData, data);
+}
+
+/*
+ * cron_ai_prepare:
+ * @session: the session the cron prompt is about to run on
+ * @user_data: the #CronFinishData
+ *
+ * The per-job model override, applied when the prompt gets its session
+ * -- which may be later than the job fired, if every session was busy.
+ */
+static void
+cron_ai_prepare(LcSession *session, gpointer user_data)
+{
+    CronFinishData   *data = (CronFinishData *)user_data;
+    g_autoptr(LcApp)  app = (LcApp *)g_weak_ref_get(&data->app_ref);
+
+    if (app == NULL || data->model == NULL)
+        return;
+
+    apply_provider_to_session(app, session, data->model);
+    g_info("Cron '%s': using provider/model override '%s'",
+           data->name, data->model);
+}
+
+/*
+ * heartbeat_ai_prepare:
+ * @session: the heartbeat session
+ * @user_data: the #CronFinishData the heartbeat reuses
+ *
+ * The one session that does NOT carry the subagent routing directive.
+ * A heartbeat is a liveness ping; it has no business dispatching
+ * background work, so the directive would be a few hundred tokens spent
+ * on every beat to no effect.  Cleared on each fire rather than once,
+ * because the manager re-pushes the suffix to live sessions whenever it
+ * changes.  Then the per-heartbeat model override, if configured.
+ */
+static void
+heartbeat_ai_prepare(LcSession *session, gpointer user_data)
+{
+    CronFinishData   *data = (CronFinishData *)user_data;
+    g_autoptr(LcApp)  app = (LcApp *)g_weak_ref_get(&data->app_ref);
+    const gchar      *hb_model;
+
+    lc_session_set_prompt_suffix(session, NULL);
+
+    if (app == NULL)
+        return;
+
+    hb_model = lc_config_get_heartbeat_model(app->config);
+    if (hb_model != NULL)
+        apply_provider_to_session(app, session, hb_model);
 }
 
 /**
@@ -10372,31 +10484,12 @@ on_cron_job_triggered(
          * its own persistent conversation context.
          */
         g_autofree gchar *session_key = NULL;
-        LcSession        *session;
         LcInboundMessage *msg;
 
         session_key = g_strdup_printf("cron::%s", name);
 
-        session = lc_session_manager_get_or_create(
-            self->session_manager, session_key);
-
-        if (session == NULL) {
-            g_warning("Cron '%s': session limit reached, skipping", name);
-            cron_finish_data_free(data);
-            return;
-        }
-
-        /* Apply per-job model override if configured */
-        {
-            const gchar *job_model;
-
-            job_model = lc_cron_job_get_model(job);
-            if (job_model != NULL) {
-                apply_provider_to_session(self, session, job_model);
-                g_info("Cron '%s': using provider/model override '%s'",
-                       name, job_model);
-            }
-        }
+        /* Applied by cron_ai_prepare() when the turn gets its session */
+        data->model = g_strdup(lc_cron_job_get_model(job));
 
         /* Build a synthetic inbound message for the AI session */
         msg = lc_inbound_message_new(
@@ -10409,11 +10502,12 @@ on_cron_job_triggered(
             0              /* timestamp  */
         );
 
-        lc_session_process_message_async(
-            session, msg, NULL,
-            on_cron_ai_finish,
-            data
-        );
+        /* Now, or once a session is free -- never dropped silently */
+        lc_session_manager_process_when_free(
+            self->session_manager, session_key, msg,
+            cron_ai_prepare, NULL,
+            on_cron_ai_finish, data,
+            (GDestroyNotify)cron_finish_data_free);
 
         lc_inbound_message_free(msg);
     } else if (kind == LC_CRON_PAYLOAD_THREAD_DUMP) {
@@ -10902,7 +10996,6 @@ on_webhook_request_received(
         const gchar      *prompt_template;
         g_autofree gchar *rendered = NULL;
         g_autofree gchar *session_key = NULL;
-        LcSession        *session;
         LcInboundMessage *msg;
 
         prompt_template = lc_webhook_endpoint_get_prompt(endpoint);
@@ -10921,15 +11014,6 @@ on_webhook_request_received(
 
         session_key = g_strdup_printf("webhook::%s", name);
 
-        session = lc_session_manager_get_or_create(
-            self->session_manager, session_key);
-
-        if (session == NULL) {
-            g_warning("Webhook '%s': session limit reached, skipping", name);
-            webhook_finish_data_free(data);
-            return;
-        }
-
         /* Build synthetic inbound message for the AI session */
         msg = lc_inbound_message_new(
             "webhook",     /* channel_id */
@@ -10941,11 +11025,12 @@ on_webhook_request_received(
             0              /* timestamp  */
         );
 
-        lc_session_process_message_async(
-            session, msg, NULL,
-            on_webhook_ai_finish,
-            data
-        );
+        /* Now, or once a session is free -- never dropped silently */
+        lc_session_manager_process_when_free(
+            self->session_manager, session_key, msg,
+            NULL, NULL,
+            on_webhook_ai_finish, data,
+            (GDestroyNotify)webhook_finish_data_free);
 
         lc_inbound_message_free(msg);
 
@@ -11020,7 +11105,6 @@ on_heartbeat_file_read_done(
     LcApp              *self = d->self;
     gchar              *file_contents;
     g_autofree gchar   *full_prompt = NULL;
-    LcSession          *session;
     LcInboundMessage   *msg;
     CronFinishData     *data;
 
@@ -11046,35 +11130,6 @@ on_heartbeat_file_read_done(
     g_info("Heartbeat: firing (file=%s, prompt=%zu bytes)",
            d->hb_filename, strlen(full_prompt));
 
-    /* Get or create the dedicated heartbeat session */
-    session = lc_session_manager_get_or_create(
-        self->session_manager, "heartbeat::");
-
-    if (session == NULL) {
-        g_warning("Heartbeat: session limit reached, skipping");
-        heartbeat_read_data_free(d);
-        return;
-    }
-
-    /*
-     * The one session that does NOT carry the subagent routing
-     * directive.  A heartbeat is a liveness ping; it has no business
-     * dispatching background work, so the directive would be a few
-     * hundred tokens spent on every beat to no effect.  Cleared on each
-     * fire rather than once, because the manager re-pushes the suffix to
-     * live sessions whenever it changes.
-     */
-    lc_session_set_prompt_suffix(session, NULL);
-
-    /* Apply per-heartbeat model override if configured */
-    {
-        const gchar *hb_model;
-
-        hb_model = lc_config_get_heartbeat_model(self->config);
-        if (hb_model != NULL)
-            apply_provider_to_session(self, session, hb_model);
-    }
-
     /* Build a synthetic inbound message */
     msg = lc_inbound_message_new(
         "heartbeat",       /* channel_id  */
@@ -11095,11 +11150,12 @@ on_heartbeat_file_read_done(
         lc_config_get_heartbeat_suppress_ok(self->config)
     );
 
-    lc_session_process_message_async(
-        session, msg, NULL,
-        on_heartbeat_ai_finish,
-        data
-    );
+    /* Now, or once a session is free -- never dropped silently */
+    lc_session_manager_process_when_free(
+        self->session_manager, "heartbeat::", msg,
+        heartbeat_ai_prepare, NULL,
+        on_heartbeat_ai_finish, data,
+        (GDestroyNotify)cron_finish_data_free);
 
     lc_inbound_message_free(msg);
     heartbeat_read_data_free(d);

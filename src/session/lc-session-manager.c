@@ -725,17 +725,33 @@ session_evict_one(LcSessionManager *self, const gchar *wanted)
         return FALSE;
 
     victim_key = g_strdup(victim);
-    session_park(self, victim_key,
-                 LC_SESSION(g_hash_table_lookup(self->sessions,
-                                                victim_key)));
+    {
+        LcSession   *vs = LC_SESSION(g_hash_table_lookup(self->sessions,
+                                                         victim_key));
+        const gchar *sender = lc_session_get_sender(vs);
+        const gchar *room = lc_session_get_room(vs);
+
+        /*
+         * Logged first: the session is gone once it is removed below.
+         * Sender and room say whose conversation was put away, so the
+         * journal answers "why did my session restart" without a
+         * second lookup.  The parked row reaches storage through the
+         * caller's lc_session_manager_save_sessions_async(), on a
+         * worker.
+         */
+        g_message("Session limit (%d) reached: parking idle session '%s' "
+                  "(sender '%s', room '%s'), the least recently used, to "
+                  "make room for '%s'",
+                  self->max_sessions, victim_key,
+                  sender != NULL ? sender : "(unknown)",
+                  room != NULL ? room : "(none)",
+                  wanted);
+        session_park(self, victim_key, vs);
+    }
     /* @wanted may be the oldest parked row, about to be resumed. */
     session_cap_parked(self, wanted);
     g_hash_table_remove(self->sessions, victim_key);
     g_hash_table_remove(self->used, victim_key);
-
-    g_message("Session limit (%d) reached: parked idle session '%s', "
-              "the least recently used, to make room for '%s'",
-              self->max_sessions, victim_key, wanted);
 
     g_signal_emit(self, sm_signals[SIGNAL_SESSION_REMOVED], 0, victim_key);
 
@@ -1295,6 +1311,178 @@ lc_session_manager_get_waiting(LcSessionManager *self)
     g_return_val_if_fail(LC_IS_SESSION_MANAGER(self), 0);
 
     return g_queue_get_length(self->waiters);
+}
+
+/*
+ * LcPendingTurn:
+ *
+ * A message nobody typed -- cron, webhook, heartbeat, resume -- waiting
+ * in lc_session_manager_process_when_free() for a session.  @user_data
+ * is NULL once @callback has been handed it.
+ */
+typedef struct {
+    LcInboundMessage     *message;
+    LcSessionPrepareFunc  prepare;
+    LcSessionRefusedFunc  refused;
+    GAsyncReadyCallback   callback;
+    gpointer              user_data;
+    GDestroyNotify        destroy;
+    gboolean              was_refused;
+} LcPendingTurn;
+
+/* Sender and room of @message for a log line; never NULL */
+static const gchar *
+pending_sender(LcInboundMessage *message)
+{
+    const gchar *s = lc_inbound_message_get_sender_id(message);
+
+    return (s != NULL && s[0] != '\0') ? s : "(unknown)";
+}
+
+static const gchar *
+pending_room(LcInboundMessage *message)
+{
+    const gchar *r = lc_inbound_message_get_room_id(message);
+
+    return (r != NULL && r[0] != '\0') ? r : "(none)";
+}
+
+/*
+ * Hand @message to @session: prepare it, then start the turn.  From
+ * here on @callback owns @user_data.
+ */
+static void
+pending_run(
+    LcSession            *session,
+    LcInboundMessage     *message,
+    LcSessionPrepareFunc  prepare,
+    GAsyncReadyCallback   callback,
+    gpointer              user_data
+){
+    if (prepare != NULL)
+        prepare(session, user_data);
+
+    lc_session_process_message_async(session, message, NULL,
+                                     callback, user_data);
+}
+
+static void
+on_pending_turn_ready(
+    LcSessionManager *manager,
+    LcSession        *session,
+    gpointer          user_data
+){
+    LcPendingTurn *p = (LcPendingTurn *)user_data;
+    gpointer       data;
+
+    (void)manager;
+
+    g_info("Session '%s' is free: running the waiting message from '%s'",
+           lc_session_get_session_key(session),
+           pending_sender(p->message));
+
+    /* Ownership moves to the callback, so the destroy notify skips it */
+    data = g_steal_pointer(&p->user_data);
+    pending_run(session, p->message, p->prepare, p->callback, data);
+}
+
+static void
+on_pending_turn_refused(
+    LcSessionManager *manager,
+    const gchar      *session_key,
+    const gchar      *notice,
+    gpointer          user_data
+){
+    LcPendingTurn *p = (LcPendingTurn *)user_data;
+
+    p->was_refused = TRUE;
+    if (p->refused != NULL)
+        p->refused(manager, session_key, notice, p->user_data);
+}
+
+/*
+ * The waiter's destroy notify.  A message that never ran is logged
+ * here, once, whichever way it ended: refused by the queue, or left
+ * behind when the manager went away.
+ */
+static void
+lc_pending_turn_free(LcPendingTurn *p)
+{
+    if (p == NULL)
+        return;
+
+    if (p->user_data != NULL) {
+        g_message("Dropping message from '%s' in room '%s' for channel "
+                  "'%s': %s",
+                  pending_sender(p->message),
+                  pending_room(p->message),
+                  lc_inbound_message_get_channel_id(p->message),
+                  p->was_refused
+                      ? "every session stayed busy and the wait queue "
+                        "refused it"
+                      : "the session manager went away while it waited");
+        if (p->destroy != NULL)
+            p->destroy(p->user_data);
+    }
+
+    lc_inbound_message_free(p->message);
+    g_slice_free(LcPendingTurn, p);
+}
+
+/*
+ * lc_session_manager_process_when_free:
+ *
+ * See the header.
+ *
+ * Since: 0.32.4
+ */
+void
+lc_session_manager_process_when_free(
+    LcSessionManager      *self,
+    const gchar           *session_key,
+    LcInboundMessage      *message,
+    LcSessionPrepareFunc   prepare,
+    LcSessionRefusedFunc   refused,
+    GAsyncReadyCallback    callback,
+    gpointer               user_data,
+    GDestroyNotify         destroy
+){
+    LcSession     *session;
+    LcPendingTurn *p;
+
+    g_return_if_fail(LC_IS_SESSION_MANAGER(self));
+    g_return_if_fail(session_key != NULL);
+    g_return_if_fail(message != NULL);
+    g_return_if_fail(callback != NULL);
+
+    /* The same ordering rule a channel message follows */
+    session = lc_session_manager_get_for_message(self, session_key);
+    if (session != NULL) {
+        pending_run(session, message, prepare, callback, user_data);
+        return;
+    }
+
+    g_message("Session limit (%d) reached and every session is busy; "
+              "message from '%s' in room '%s' for '%s' waits for a free "
+              "one (%u already waiting)",
+              self->max_sessions,
+              pending_sender(message), pending_room(message),
+              session_key, g_queue_get_length(self->waiters));
+
+    p = g_slice_new0(LcPendingTurn);
+    p->message   = lc_inbound_message_copy(message);
+    p->prepare   = prepare;
+    p->refused   = refused;
+    p->callback  = callback;
+    p->user_data = user_data;
+    p->destroy   = destroy;
+
+    lc_session_manager_wait_for_session_notified(
+        self, session_key,
+        on_pending_turn_ready,
+        on_pending_turn_refused,
+        p,
+        (GDestroyNotify)lc_pending_turn_free);
 }
 
 /*
@@ -2058,36 +2246,40 @@ session_restore_row(LcSessionManager *self, const LcDbSession *row)
 {
     LcSession *session;
 
+    /*
+     * A key already live in this process (a second load) takes the
+     * stored conversation in place.  Every other row is parked: a
+     * restored session is idle by definition, and holding a slot for
+     * it would fill the session limit with conversations nobody is
+     * having (Since 0.32.4).  The key's next message resumes it.
+     */
     session = lc_session_manager_get(self, row->session_key);
-    if (session == NULL) {
-        if ((gint)g_hash_table_size(self->sessions) >= self->max_sessions) {
-            /* No conversation, nothing to resume: nothing to park */
-            if (row->ai_session_id == NULL || row->ai_session_id[0] == '\0')
-                return;
-
-            {
-                gint64 activity;
-
-                /*
-                 * No stored clock loads as now.  Epoch 0 would expire
-                 * every old row on the first restart that reads it.
-                 */
-                activity = row->last_activity > 0
-                    ? row->last_activity
-                    : g_get_real_time() / G_USEC_PER_SEC;
-                g_hash_table_replace(self->parked,
-                    g_strdup(row->session_key),
-                    lc_parked_new(lc_db_session_copy(row),
-                                  activity,
-                                  ++self->park_clock));
-            }
-            session_cap_parked(self, NULL);
-            return;
-        }
-        session = session_create(self, row->session_key);
+    if (session != NULL) {
+        session_apply_row(session, row);
+        return;
     }
 
-    session_apply_row(session, row);
+    /* No conversation, nothing to resume: nothing to park */
+    if (row->ai_session_id == NULL || row->ai_session_id[0] == '\0')
+        return;
+
+    {
+        gint64 activity;
+
+        /*
+         * No stored clock loads as now.  Epoch 0 would expire every
+         * old row on the first restart that reads it.
+         */
+        activity = row->last_activity > 0
+            ? row->last_activity
+            : g_get_real_time() / G_USEC_PER_SEC;
+        g_hash_table_replace(self->parked,
+            g_strdup(row->session_key),
+            lc_parked_new(lc_db_session_copy(row),
+                          activity,
+                          ++self->park_clock));
+    }
+    session_cap_parked(self, NULL);
 }
 
 typedef struct {
@@ -2236,16 +2428,16 @@ session_persist_memory(LcSessionManager *self)
 }
 
 /*
- * Restore @rows.  The newest max_sessions come back live.  The rest
- * are parked oldest-first, so the newest parked row is parked last.
- * park_seq grows as rows are parked, and the cap forgets the lowest
- * seq: that has to be the quietest overflow row, not the newest.
- * A clock already past timeout_minutes is removed from storage
- * instead of being reloaded, including a row the live loop never
- * reaches.  That loop breaks on the first non-expired overflow row,
- * so an older expired row has to be dropped in its own pass.  The
- * file rewrite waits until the archive is loaded; doing it here
- * would save an empty archive.
+ * Restore @rows.  None comes back live (Since 0.32.4): a row is a
+ * conversation that was idle when the process stopped, so it is parked
+ * and counts against nothing until its key gets a message again.  Rows
+ * are parked oldest-first, so the newest is parked last.  park_seq
+ * grows as rows are parked, and the cap forgets the lowest seq: that
+ * has to be the quietest row, not the newest.  A clock already past
+ * timeout_minutes is removed from storage instead of being reloaded,
+ * in its own pass before any row is parked.  The file rewrite waits
+ * until the archive is loaded; doing it here would save an empty
+ * archive.
  */
 static void
 session_restore_saved(LcSessionManager *self, GPtrArray *rows)
@@ -2280,17 +2472,11 @@ session_restore_saved(LcSessionManager *self, GPtrArray *rows)
         done[i] = TRUE;
     }
 
-    /* Live share, newest first.  A missing clock sorts as now. */
-    for (i = 0; i < n; i++) {
-        if (done[i])
-            continue;
-        if ((gint)g_hash_table_size(self->sessions) >= self->max_sessions)
-            break;
-        session_restore_row(self, items[i].row);
-        done[i] = TRUE;
-    }
-
-    /* Overflow, oldest first.  i-- on a guint stops after index 0. */
+    /*
+     * Every row parked, oldest first, so the newest is parked last and
+     * the parked cap forgets the quietest.  i-- on a guint stops after
+     * index 0.
+     */
     for (i = n; i-- > 0; ) {
         if (done[i])
             continue;

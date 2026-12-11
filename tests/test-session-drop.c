@@ -528,13 +528,20 @@ check_drop_in_database(Fixture *fx, LcDatabase *db)
     lc_session_manager_set_database(reloaded, db);
     g_assert_true(lc_session_manager_load_sessions(reloaded, &error));
     g_assert_no_error(error);
-    g_assert_null(lc_session_manager_get(reloaded, KEY_A));
+    /*
+     * A load restores every row parked (0.32.4), so what a key holds
+     * shows when its next message resumes it: the dropped key starts
+     * fresh, the others come back with their conversations.
+     */
+    g_assert_null(lc_session_get_ai_session_id(
+                      lc_session_manager_get_or_create(reloaded, KEY_A)));
     g_assert_cmpstr(lc_session_get_ai_session_id(
-                        lc_session_manager_get(reloaded, KEY_B)), ==,
-                    "sid-b");
+                        lc_session_manager_get_or_create(reloaded, KEY_B)),
+                    ==, "sid-b");
     g_assert_cmpstr(lc_session_get_ai_session_id(
-                        lc_session_manager_get(reloaded, KEY_MAIN)), ==,
-                    "sid-main");
+                        lc_session_manager_get_or_create(reloaded,
+                                                         KEY_MAIN)),
+                    ==, "sid-main");
 
     /* Again: there is nothing left, which is "absent", not a failure */
     reason = NULL;
@@ -636,8 +643,11 @@ test_drop_file(Fixture *fx, gconstpointer data)
     lc_session_manager_set_persist_dir(reloaded, fx->dir);
     g_assert_true(lc_session_manager_load_sessions(reloaded, &error));
     g_assert_no_error(error);
-    g_assert_null(lc_session_manager_get(reloaded, KEY_A));
-    g_assert_nonnull(lc_session_manager_get(reloaded, KEY_B));
+    /* Restored rows are parked: resuming shows what each key holds */
+    g_assert_null(lc_session_get_ai_session_id(
+                      lc_session_manager_get_or_create(reloaded, KEY_A)));
+    g_assert_nonnull(lc_session_get_ai_session_id(
+                         lc_session_manager_get_or_create(reloaded, KEY_B)));
 }
 
 /* A parked conversation is dropped too, not left to resume */
@@ -734,7 +744,9 @@ test_drop_beats_a_save_in_flight(Fixture *fx, gconstpointer data)
     lc_session_manager_set_database(reloaded, fx->db);
     g_assert_true(lc_session_manager_load_sessions(reloaded, &error));
     g_assert_no_error(error);
-    g_assert_null(lc_session_manager_get(reloaded, KEY_A));
+    /* Restored rows are parked: resuming shows the dropped key is empty */
+    g_assert_null(lc_session_get_ai_session_id(
+                      lc_session_manager_get_or_create(reloaded, KEY_A)));
 }
 
 /*
