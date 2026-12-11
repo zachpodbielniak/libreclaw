@@ -1773,6 +1773,9 @@ typedef struct {
     GMainLoop   *loop;
     GPtrArray   *room_paths;       /* every /rooms request path, in order */
     GPtrArray   *room_bodies;      /* and its request body */
+    guint        members_hits;     /* GET .../members */
+    GHashTable  *members_bodies;   /* room id -> /members JSON */
+    gchar       *sync_body;        /* full /sync body, or NULL */
 } MockMatrixServer;
 
 static gchar *
@@ -1837,8 +1840,12 @@ mock_server_sync_cb(
         return;
     }
 
-    batch = g_strdup_printf("batch-%u", mock->sync_hits);
-    body  = mock_server_make_sync_body(batch);
+    if (mock->sync_body != NULL)
+        body = g_strdup(mock->sync_body);
+    else {
+        batch = g_strdup_printf("batch-%u", mock->sync_hits);
+        body  = mock_server_make_sync_body(batch);
+    }
 
     soup_server_message_set_status(msg, 200, NULL);
     soup_server_message_set_response(
@@ -1941,8 +1948,32 @@ mock_record_msgtype(MockMatrixServer *mock, SoupServerMessage *msg)
 }
 
 /*
+ * The room id in /_matrix/client/v3/rooms/<room>/..., decoded. Soup may
+ * hand the handler either the raw or the percent-encoded segment.
+ */
+static gchar *
+mock_room_id_from_path(const gchar *path)
+{
+    const gchar *start;
+    const gchar *end;
+    g_autofree gchar *enc = NULL;
+
+    start = strstr(path, "/rooms/");
+    if (start == NULL)
+        return NULL;
+    start += strlen("/rooms/");
+    end = strchr(start, '/');
+    if (end == NULL)
+        return NULL;
+    enc = g_strndup(start, (gsize)(end - start));
+    return g_uri_unescape_string(enc, NULL);
+}
+
+/*
  * Room event endpoint.  Can hold the media event open so a test can
  * change the channel's state underneath an upload that is midway done.
+ * GET .../members is the member list, not a send, and is answered here
+ * so a test can supply display names that never appear in /sync.
  */
 static void
 mock_server_room_event_cb(
@@ -1953,10 +1984,28 @@ mock_server_room_event_cb(
     gpointer           user_data
 ){
     MockMatrixServer *mock = user_data;
+    const char *method;
 
     (void)server;
-    (void)path;
     (void)query;
+
+    method = soup_server_message_get_method(msg);
+    if (g_strcmp0(method, "GET") == 0 && path != NULL &&
+        g_str_has_suffix(path, "/members")) {
+        g_autofree gchar *room_id = NULL;
+        const gchar *body = NULL;
+
+        mock->members_hits++;
+        room_id = mock_room_id_from_path(path);
+        if (room_id != NULL && mock->members_bodies != NULL)
+            body = g_hash_table_lookup(mock->members_bodies, room_id);
+        if (body == NULL)
+            body = "{\"chunk\":[]}";
+        soup_server_message_set_status(msg, 200, NULL);
+        soup_server_message_set_response(
+            msg, "application/json", SOUP_MEMORY_COPY, body, strlen(body));
+        return;
+    }
 
     mock->media_hits++;
     mock_record_msgtype(mock, msg);
@@ -2014,6 +2063,8 @@ mock_matrix_server_start(void)
     mock->msgtypes = g_ptr_array_new_with_free_func(g_free);
     mock->room_paths = g_ptr_array_new_with_free_func(g_free);
     mock->room_bodies = g_ptr_array_new_with_free_func(g_free);
+    mock->members_bodies = g_hash_table_new_full(
+        g_str_hash, g_str_equal, g_free, g_free);
 
     soup_server_add_handler(mock->server,
                              "/_matrix/client/v3/sync",
@@ -2057,6 +2108,8 @@ mock_matrix_server_free(MockMatrixServer *mock)
     g_clear_pointer(&mock->msgtypes, g_ptr_array_unref);
     g_clear_pointer(&mock->room_paths, g_ptr_array_unref);
     g_clear_pointer(&mock->room_bodies, g_ptr_array_unref);
+    g_clear_pointer(&mock->members_bodies, g_hash_table_unref);
+    g_clear_pointer(&mock->sync_body, g_free);
     g_free(mock);
 }
 
@@ -3741,6 +3794,219 @@ test_reactions_send_and_remove(void)
     mock_matrix_server_free(mock);
 }
 
+/* ========================================================================= */
+/* /matrix-channel/mentions                                                  */
+/*                                                                           */
+/* A restarted channel (since token already on disk) still has to name      */
+/* people whose membership did not change in this sync. /members is the     */
+/* only place those display names exist, and a name belongs to one room.    */
+/* ========================================================================= */
+
+#define MENTION_SYNC_PARTY \
+    "{\"next_batch\":\"batch-mentions\"," \
+    "\"rooms\":{\"join\":{" \
+    "\"!party:example.com\":{\"timeline\":{\"events\":[]}}" \
+    "}}}"
+
+#define MENTION_SYNC_TWO \
+    "{\"next_batch\":\"batch-mentions\"," \
+    "\"rooms\":{\"join\":{" \
+    "\"!party:example.com\":{\"timeline\":{\"events\":[]}}," \
+    "\"!other:example.com\":{\"timeline\":{\"events\":[]}}" \
+    "}}}"
+
+#define MENTION_MEMBER_UNCLE \
+    "{\"chunk\":[{\"type\":\"m.room.member\"," \
+    "\"state_key\":\"@zach:example.com\"," \
+    "\"content\":{\"membership\":\"join\",\"displayname\":\"Uncle Zach\"}}]}"
+
+#define MENTION_MEMBER_ZACH \
+    "{\"chunk\":[{\"type\":\"m.room.member\"," \
+    "\"state_key\":\"@zach:example.com\"," \
+    "\"content\":{\"membership\":\"join\",\"displayname\":\"Zach Podbielniak\"}}]}"
+
+typedef struct {
+    MockMatrixServer *mock;
+    LcMatrixChannel  *ch;
+    gchar            *token_path;
+} MentionFixture;
+
+static void
+mention_fixture_start(MentionFixture *fx, const gchar *sync_json)
+{
+    g_autoptr(GError) error = NULL;
+    gint fd;
+
+    memset(fx, 0, sizeof(*fx));
+    fx->mock = mock_matrix_server_start();
+    fx->mock->sync_body = g_strdup(sync_json);
+
+    fd = g_file_open_tmp("lc-since-XXXXXX", &fx->token_path, &error);
+    g_assert_no_error(error);
+    g_close(fd, NULL);
+    g_assert_true(g_file_set_contents(
+        fx->token_path, "saved-since-token\n", -1, &error));
+    g_assert_no_error(error);
+}
+
+static void
+mention_fixture_add(MentionFixture *fx, const gchar *room, const gchar *json)
+{
+    g_hash_table_insert(
+        fx->mock->members_bodies, g_strdup(room), g_strdup(json));
+}
+
+static void
+mention_fixture_connect(MentionFixture *fx)
+{
+    g_autofree gchar *homeserver = NULL;
+
+    homeserver = g_strdup_printf("http://127.0.0.1:%u", fx->mock->port);
+    fx->ch = lc_matrix_channel_new(
+        homeserver, "@bot:example.com", "syt_token_xyz", FALSE);
+    g_assert_nonnull(fx->ch);
+    lc_matrix_channel_set_sync_token_file(fx->ch, fx->token_path);
+    lc_channel_connect_async(LC_CHANNEL(fx->ch), NULL, NULL, NULL);
+    WAIT_UNTIL(lc_channel_is_connected(LC_CHANNEL(fx->ch)), 5000);
+    g_assert_cmpstr(fx->mock->last_sync_token, ==, "saved-since-token");
+}
+
+/*
+ * /members is counted when the request arrives. The channel still has
+ * to read the body before a reply can use the display name. Bounded so
+ * a channel that never asks still reaches the mention assertion.
+ */
+static void
+mention_fixture_wait_members(MentionFixture *fx, guint n)
+{
+    gint64 start;
+
+    start = g_get_monotonic_time();
+    while (fx->mock->members_hits < n) {
+        if ((g_get_monotonic_time() - start) / 1000 > 1500)
+            break;
+        g_main_context_iteration(NULL, FALSE);
+    }
+    if (fx->mock->members_hits >= n)
+        drain_main_loop(400);
+}
+
+static const gchar *
+mention_send(MentionFixture *fx, const gchar *room, const gchar *text)
+{
+    LcOutboundMessage *msg;
+    gboolean sent = FALSE;
+    guint before;
+
+    before = fx->mock->room_bodies->len;
+    msg = lc_outbound_message_new("matrix", room, NULL, text, text, NULL);
+    lc_channel_send_message_async(
+        LC_CHANNEL(fx->ch), msg, NULL, rx_on_sent, &sent);
+    lc_outbound_message_free(msg);
+    WAIT_UNTIL(sent && fx->mock->room_bodies->len > before, 5000);
+    return (const gchar *)g_ptr_array_index(fx->mock->room_bodies, before);
+}
+
+static void
+mention_fixture_stop(MentionFixture *fx)
+{
+    if (fx->ch != NULL) {
+        lc_channel_disconnect_async(LC_CHANNEL(fx->ch), NULL, NULL, NULL);
+        drain_main_loop(200);
+        g_object_unref(fx->ch);
+        fx->ch = NULL;
+    }
+    if (fx->token_path != NULL) {
+        g_unlink(fx->token_path);
+        g_free(fx->token_path);
+        fx->token_path = NULL;
+    }
+    mock_matrix_server_free(fx->mock);
+    fx->mock = NULL;
+}
+
+static void
+test_mentions_saved_since_unchanged_member(void)
+{
+    MentionFixture fx;
+    const gchar *body;
+
+    mention_fixture_start(&fx, MENTION_SYNC_PARTY);
+    mention_fixture_add(&fx, "!party:example.com", MENTION_MEMBER_UNCLE);
+    mention_fixture_connect(&fx);
+    mention_fixture_wait_members(&fx, 1);
+
+    /*
+     * No m.room.member in this sync: the name exists only on /members.
+     * The reply must still carry m.mentions.user_ids and a pill.
+     */
+    body = mention_send(&fx, "!party:example.com", "Hey @Uncle Zach");
+    g_assert_nonnull(strstr(body, "\"m.mentions\""));
+    g_assert_nonnull(strstr(body, "@zach:example.com"));
+    g_assert_nonnull(strstr(body, "https://matrix.to/#/@zach:example.com"));
+    g_assert_nonnull(strstr(body, ">Uncle Zach</a>"));
+
+    mention_fixture_stop(&fx);
+}
+
+static void
+test_mentions_per_room_display_names(void)
+{
+    MentionFixture fx;
+    const gchar *party;
+    const gchar *other;
+    const gchar *party_wrong;
+    const gchar *other_wrong;
+
+    mention_fixture_start(&fx, MENTION_SYNC_TWO);
+    mention_fixture_add(&fx, "!party:example.com", MENTION_MEMBER_UNCLE);
+    mention_fixture_add(&fx, "!other:example.com", MENTION_MEMBER_ZACH);
+    mention_fixture_connect(&fx);
+    mention_fixture_wait_members(&fx, 2);
+
+    party = mention_send(&fx, "!party:example.com", "Hey @Uncle Zach");
+    other = mention_send(&fx, "!other:example.com", "Hey @Zach Podbielniak");
+    party_wrong = mention_send(
+        &fx, "!party:example.com", "Hey @Zach Podbielniak");
+    other_wrong = mention_send(
+        &fx, "!other:example.com", "Hey @Uncle Zach");
+
+    g_assert_nonnull(strstr(party, "\"m.mentions\""));
+    g_assert_nonnull(strstr(party, ">Uncle Zach</a>"));
+    g_assert_nonnull(strstr(other, "\"m.mentions\""));
+    g_assert_nonnull(strstr(other, ">Zach Podbielniak</a>"));
+    g_assert_null(strstr(party_wrong, "\"m.mentions\""));
+    g_assert_null(strstr(other_wrong, "\"m.mentions\""));
+
+    mention_fixture_stop(&fx);
+}
+
+static void
+test_mentions_localpart_and_mxid(void)
+{
+    MentionFixture fx;
+    const gchar *localpart;
+    const gchar *mxid;
+    const gchar *prefix;
+
+    mention_fixture_start(&fx, MENTION_SYNC_PARTY);
+    mention_fixture_add(&fx, "!party:example.com", MENTION_MEMBER_UNCLE);
+    mention_fixture_connect(&fx);
+    mention_fixture_wait_members(&fx, 1);
+
+    localpart = mention_send(&fx, "!party:example.com", "ping @zach");
+    mxid = mention_send(&fx, "!party:example.com", "ping @zach:example.com");
+    prefix = mention_send(&fx, "!party:example.com", "ping @zachary");
+
+    g_assert_nonnull(strstr(localpart, "\"m.mentions\""));
+    g_assert_nonnull(strstr(localpart, "https://matrix.to/#/@zach:example.com"));
+    g_assert_nonnull(strstr(mxid, "\"m.mentions\""));
+    g_assert_nonnull(strstr(mxid, "https://matrix.to/#/@zach:example.com"));
+    g_assert_null(strstr(prefix, "\"m.mentions\""));
+
+    mention_fixture_stop(&fx);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -3805,6 +4071,12 @@ main(int argc, char *argv[])
                     test_resolve_mentions_repeated_calls_independent);
     g_test_add_func("/matrix-channel/resolve-mentions/no-at-prefix",
                     test_resolve_mentions_no_at_prefix);
+    g_test_add_func("/matrix-channel/mentions/saved-since-unchanged-member",
+                    test_mentions_saved_since_unchanged_member);
+    g_test_add_func("/matrix-channel/mentions/per-room-display-names",
+                    test_mentions_per_room_display_names);
+    g_test_add_func("/matrix-channel/mentions/localpart-and-mxid",
+                    test_mentions_localpart_and_mxid);
 
     /* Smart-reply thread_id decision logic */
     g_test_add_func("/matrix-channel/smart-reply/require-mention-set-gets-thread-id",
