@@ -825,6 +825,13 @@ test_session_login_ended_is_a_refusal(void)
 /*
  * Not streamed, the same CLI's turn is an error as well; it is
  * classified the same way.
+ *
+ * The error is asserted before the reason.  Since ai-glib 0.22.0 the
+ * non-streaming path reads the CLI's stream-json transcript, and the
+ * login-ended assistant line has the session limit's shape (a
+ * <synthetic> model, no tokens); read as a limit, the turn ended as
+ * AI_ERROR_SESSION_LIMIT with the CLI's words gone and was classified a
+ * usage limit.  Checking the code first says which layer went wrong.
  */
 static void
 test_session_login_ended_unstreamed_is_a_refusal(void)
@@ -837,7 +844,8 @@ test_session_login_ended_unstreamed_is_a_refusal(void)
     session = lc_session_new("refusal:login-sync", "opus", "sys", dir);
 
     run_turn(session, &result);
-    g_assert_nonnull(result.error);
+    g_assert_error(result.error, AI_ERROR, AI_ERROR_CLI_EXECUTION);
+    g_assert_nonnull(strstr(result.error->message, LOGIN_ENDED_TEXT));
     g_assert_cmpint(lc_session_get_last_refusal(session, NULL, NULL), ==,
                     LC_FAILOVER_REASON_SIGNED_OUT);
     g_assert_false(lc_session_get_last_turn_answered(session));
