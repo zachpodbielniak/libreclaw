@@ -1,0 +1,48 @@
+/*
+ * lc-matrix-channel-private.h - Library-internal LcMatrixChannel API.
+ *
+ * Not installed and not part of the GIR.  Holds the test seam for the
+ * asynchronous sync-token writer (VENTURE #298): a test counts the
+ * writes a burst of deliveries causes and catches one in flight.
+ * Include after libreclaw.h.
+ *
+ * Copyright (C) 2026
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ */
+
+#ifndef LC_MATRIX_CHANNEL_PRIVATE_H
+#define LC_MATRIX_CHANNEL_PRIVATE_H
+
+#include <glib.h>
+
+G_BEGIN_DECLS
+
+#ifndef __GI_SCANNER__
+
+/*
+ * lc_matrix_channel_test_get_token_writes:
+ * @self: an #LcMatrixChannel
+ *
+ * How many sync-token file writes this channel has started, for its
+ * current sync_token_file.  Main thread only.
+ *
+ * Returns: the number of writes started
+ */
+guint lc_matrix_channel_test_get_token_writes(LcMatrixChannel *self);
+
+/*
+ * lc_matrix_channel_test_token_write_in_flight:
+ * @self: an #LcMatrixChannel
+ *
+ * Whether a sync-token write has been started and its completion has
+ * not run yet.  Main thread only.
+ *
+ * Returns: %TRUE while a write is in flight
+ */
+gboolean lc_matrix_channel_test_token_write_in_flight(LcMatrixChannel *self);
+
+#endif /* __GI_SCANNER__ */
+
+G_END_DECLS
+
+#endif /* LC_MATRIX_CHANNEL_PRIVATE_H */

@@ -8,6 +8,7 @@
  */
 
 #include "libreclaw.h"
+#include "channel/lc-matrix-channel-private.h"
 #include "util/lc-source.h"
 #include "util/lc-http.h"
 #include "util/lc-text-transform.h"
@@ -54,6 +55,9 @@ static void lc_matrix_channel_iface_init(LcChannelInterface *iface);
 
 /* One /sync batch whose messages are not all delivered yet (see below). */
 typedef struct _MatrixInboundBatch MatrixInboundBatch;
+
+/* The asynchronous, coalescing sync-token writer (see save_sync_token). */
+typedef struct _MatrixTokenWriter MatrixTokenWriter;
 
 struct _LcMatrixChannel
 {
@@ -180,6 +184,10 @@ struct _LcMatrixChannel
     guint                inbound_epoch;
     gchar               *delivered_token;
     GHashTable          *delivered_events;
+
+    /* Persists the delivery watermark off the main loop; NULL until
+     * the first save.  Refcounted: an in-flight write holds its own. */
+    MatrixTokenWriter   *token_writer;
 };
 
 G_DEFINE_FINAL_TYPE_WITH_CODE(
@@ -400,6 +408,120 @@ add_auth_headers(
     soup_message_headers_replace(headers, "User-Agent", "LibreClaw/1.0");
 }
 
+/* ========================================================================= */
+/* Sync-token persistence (VENTURE #298)                                     */
+/*                                                                           */
+/* The delivery watermark moves whenever a batch finishes delivering, which  */
+/* since #298 is on every reply-fetch completion as well as every /sync.     */
+/* Writing it with g_file_set_contents() there would be synchronous file     */
+/* I/O on the main context, so it is written asynchronously instead:         */
+/*                                                                           */
+/*   - g_file_replace_contents_bytes_async() does the write on GIO's worker  */
+/*     threads, to a temporary file renamed over the old one, as             */
+/*     g_file_set_contents() did;                                            */
+/*   - at most one write is in flight; a newer token arriving meanwhile only */
+/*     replaces the one remembered as pending, and that one is written when  */
+/*     the current write completes -- so a burst of settles is at most two   */
+/*     writes, and the last write is always the newest token;                */
+/*   - tokens are written in the order they were produced, one at a time,    */
+/*     so an older token can never land after a newer one;                   */
+/*   - the writer is a refcounted struct owning copies of the path and the   */
+/*     tokens, with no pointer back to the channel.  A write in flight       */
+/*     holds its own reference, so it completes (and writes any pending      */
+/*     token) safely after the channel is gone.                              */
+/* ========================================================================= */
+
+struct _MatrixTokenWriter {
+    gint      ref_count;   /* main thread only */
+    GFile    *file;
+    gchar    *path;
+    gboolean  in_flight;
+    gchar    *pending;     /* newest token not yet started, or NULL */
+    guint     writes;      /* writes started, for the test seam */
+};
+
+static MatrixTokenWriter *
+token_writer_new(const gchar *path)
+{
+    MatrixTokenWriter *writer;
+
+    writer = g_new0(MatrixTokenWriter, 1);
+    writer->ref_count = 1;
+    writer->path      = g_strdup(path);
+    writer->file      = g_file_new_for_path(path);
+    return writer;
+}
+
+static MatrixTokenWriter *
+token_writer_ref(MatrixTokenWriter *writer)
+{
+    writer->ref_count++;
+    return writer;
+}
+
+static void
+token_writer_unref(MatrixTokenWriter *writer)
+{
+    if (writer == NULL || --writer->ref_count > 0)
+        return;
+
+    g_object_unref(writer->file);
+    g_free(writer->path);
+    g_free(writer->pending);
+    g_free(writer);
+}
+
+static void token_writer_start(MatrixTokenWriter *writer, gchar *token);
+
+/*
+ * on_token_written:
+ *
+ * One write finished.  Logs a failure the way the synchronous save
+ * did, then starts the pending token, if a newer one came in.  Touches
+ * only the writer, which this write holds a reference on.
+ */
+static void
+on_token_written(
+    GObject      *source,
+    GAsyncResult *res,
+    gpointer      user_data
+){
+    MatrixTokenWriter *writer = user_data;
+    g_autoptr(GError)  error = NULL;
+
+    if (!g_file_replace_contents_finish(G_FILE(source), res, NULL, &error))
+        g_warning("matrix-channel: failed to persist sync token to '%s': %s",
+                  writer->path, error->message);
+
+    writer->in_flight = FALSE;
+    if (writer->pending != NULL)
+        token_writer_start(writer, g_steal_pointer(&writer->pending));
+
+    token_writer_unref(writer);
+}
+
+/*
+ * token_writer_start:
+ *
+ * Starts writing @token (taking ownership).  Not cancellable: the
+ * write is a few bytes, and abandoning it half way could only leave
+ * an older token on disk than the one being written.
+ */
+static void
+token_writer_start(
+    MatrixTokenWriter *writer,
+    gchar             *token
+){
+    g_autoptr(GBytes) bytes = NULL;
+
+    bytes = g_bytes_new_take(token, strlen(token));
+    writer->in_flight = TRUE;
+    writer->writes++;
+    g_file_replace_contents_bytes_async(
+        writer->file, bytes, NULL, FALSE, G_FILE_CREATE_NONE,
+        NULL, on_token_written, token_writer_ref(writer));
+}
+
 /**
  * save_sync_token:
  * @self: the matrix channel
@@ -410,28 +532,35 @@ add_auth_headers(
  * from where it left off instead of replaying the entire room history.
  * The caller passes the delivery watermark, not the newest token: a
  * batch whose messages are still waiting for a reply context must be
- * fetched again after a restart, not skipped.
- *
- * Note: g_file_set_contents() is synchronous file I/O on the main
- * context.  That predates VENTURE #298 and is listed in its audit.
+ * fetched again after a restart, not skipped.  Asynchronous and
+ * coalesced; see "Sync-token persistence" above.
  */
 static void
 save_sync_token(
     LcMatrixChannel *self,
     const gchar     *token
 ){
-    GError *error = NULL;
+    MatrixTokenWriter *writer;
 
     if (self->sync_token_file == NULL || token == NULL)
         return;
 
-    if (!g_file_set_contents(self->sync_token_file,
-                             token, -1, &error))
-    {
-        g_warning("matrix-channel: failed to persist sync token to '%s': %s",
-                  self->sync_token_file, error->message);
-        g_error_free(error);
+    /* A different file is a different writer; the old one finishes. */
+    writer = self->token_writer;
+    if (writer != NULL && g_strcmp0(writer->path, self->sync_token_file) != 0) {
+        g_clear_pointer(&self->token_writer, token_writer_unref);
+        writer = NULL;
     }
+    if (writer == NULL)
+        writer = self->token_writer = token_writer_new(self->sync_token_file);
+
+    if (writer->in_flight) {
+        g_free(writer->pending);
+        writer->pending = g_strdup(token);
+        return;
+    }
+
+    token_writer_start(writer, g_strdup(token));
 }
 
 /**
@@ -5013,6 +5142,7 @@ lc_matrix_channel_finalize(GObject *object)
     g_clear_pointer(&self->inbound_batches, g_queue_free);
     g_clear_pointer(&self->delivered_events, g_hash_table_unref);
     g_free(self->delivered_token);
+    g_clear_pointer(&self->token_writer, token_writer_unref);
 
     G_OBJECT_CLASS(lc_matrix_channel_parent_class)->finalize(object);
 }
@@ -5073,6 +5203,7 @@ lc_matrix_channel_init(LcMatrixChannel *self)
     self->delivered_token     = NULL;
     self->delivered_events    = g_hash_table_new_full(
         g_str_hash, g_str_equal, g_free, NULL);
+    self->token_writer        = NULL;
 }
 
 /* ========================================================================= */
@@ -5461,4 +5592,24 @@ lc_matrix_channel_resolve_mentions(
     g_return_val_if_fail(body != NULL, NULL);
 
     return lc_matrix_channel_resolve_mentions_in_room(self, NULL, body);
+}
+
+/* ========================================================================= */
+/* Test seam (lc-matrix-channel-private.h)                                   */
+/* ========================================================================= */
+
+guint
+lc_matrix_channel_test_get_token_writes(LcMatrixChannel *self)
+{
+    g_return_val_if_fail(LC_IS_MATRIX_CHANNEL(self), 0);
+
+    return self->token_writer != NULL ? self->token_writer->writes : 0;
+}
+
+gboolean
+lc_matrix_channel_test_token_write_in_flight(LcMatrixChannel *self)
+{
+    g_return_val_if_fail(LC_IS_MATRIX_CHANNEL(self), FALSE);
+
+    return self->token_writer != NULL && self->token_writer->in_flight;
 }

@@ -20,6 +20,7 @@
  */
 
 #include "libreclaw.h"
+#include "channel/lc-matrix-channel-private.h"
 #include <json-glib/json-glib.h>
 #include <libsoup/soup.h>
 #include <glib/gstdio.h>
@@ -2723,6 +2724,15 @@ rx298_read_token(const gchar *path)
     return contents;
 }
 
+/* Whether the token file holds exactly @want right now. */
+static gboolean
+rx298_token_is(const gchar *path, const gchar *want)
+{
+    g_autofree gchar *have = rx298_read_token(path);
+
+    return g_strcmp0(have, want) == 0;
+}
+
 static void
 rx298_stop(LcMatrixChannel *ch, MockMatrixServer *mock)
 {
@@ -2815,6 +2825,10 @@ test_reply_context_room_order_child(void)
     g_assert_cmpstr(g_ptr_array_index(log.log, 0), ==, "!b:x|in B");
     g_assert_cmpuint(log.log->len, ==, 1);
 
+    /* While A waits, b1 is the only token that may be written. */
+    WAIT_UNTIL(!lc_matrix_channel_test_token_write_in_flight(ch) &&
+               g_file_test(token_file, G_FILE_TEST_EXISTS), 5000);
+    g_assert_cmpuint(log.log->len, ==, 1);
     token = rx298_read_token(token_file);
     g_assert_cmpstr(token, ==, "b1");
     g_clear_pointer(&token, g_free);
@@ -2825,11 +2839,13 @@ test_reply_context_room_order_child(void)
     g_assert_cmpstr(g_ptr_array_index(log.log, 2), ==, "!a:x|second in A");
     g_assert_cmpstr(g_ptr_array_index(log.log, 3), ==, "!a:x|third in A");
 
-    /* Everything delivered: the watermark is past b3 now. */
+    /* Everything delivered: the watermark moves past b3, written
+     * asynchronously, so wait for it to land. */
+    WAIT_UNTIL(!lc_matrix_channel_test_token_write_in_flight(ch) &&
+               !rx298_token_is(token_file, "b1") &&
+               !rx298_token_is(token_file, "b2"), 5000);
     token = rx298_read_token(token_file);
     g_assert_nonnull(token);
-    g_assert_cmpstr(token, !=, "b1");
-    g_assert_cmpstr(token, !=, "b2");
 
     rx298_stop(ch, mock);
     g_ptr_array_unref(log.log);
@@ -2937,6 +2953,148 @@ test_reply_context_stop_in_flight(void)
     g_test_trap_assert_passed();
 }
 
+
+/*
+ * Queues the burst the token tests use: b2 is a reply in !a:x whose
+ * context takes 2 s, then @n batches b3.. each with one plain message
+ * in the same room.  All of them wait behind the reply, so when its
+ * context arrives the room delivers n + 1 messages in one go and the
+ * delivery watermark moves n + 1 times in a row.  Idle polls after the
+ * burst are held 10 s, so no other batch moves it meanwhile.  Returns
+ * the last batch's token.
+ */
+static gchar *
+rx298_queue_burst(MockMatrixServer *mock, guint n)
+{
+    guint i;
+
+    rx298_add_event(mock, "$orig", 2000, 200, RX298_ORIGINAL);
+    rx298_queue_sync(mock, RX298_SYNC("b2",
+        RX298_ROOM("!a:x", RX298_REPLY("$r1", "$orig"))));
+    for (i = 0; i < n; i++) {
+        g_autofree gchar *body = g_strdup_printf(
+            "{\"next_batch\":\"b%u\",\"rooms\":{\"join\":{"
+            "\"!a:x\":{\"timeline\":{\"events\":["
+            "{\"type\":\"m.room.message\",\"event_id\":\"$burst%u\","
+            "\"sender\":\"@ann:x\",\"content\":{\"msgtype\":\"m.text\","
+            "\"body\":\"burst %u\"}}]}}}}}", i + 3, i, i);
+
+        rx298_queue_sync(mock, body);
+    }
+    g_mutex_lock(&mock->lock);
+    mock->sync_hold_ms = 10000;
+    g_mutex_unlock(&mock->lock);
+
+    return g_strdup_printf("b%u", n + 2);
+}
+
+/*
+ * Twenty fetch completions' worth of settles in one room, back to back:
+ * at most two token writes (one in flight, one for the newest token
+ * that came in meanwhile), and the file ends at the newest watermark.
+ * On 47f60ed every settle was a synchronous g_file_set_contents().
+ */
+static void
+test_reply_context_token_writes_coalesce_child(void)
+{
+    MockMatrixServer *mock = rx298_server();
+    Rx298Log log = { g_ptr_array_new_with_free_func(g_free), 0, 0, 0 };
+    LcMatrixChannel *ch;
+    g_autofree gchar *dir = NULL;
+    g_autofree gchar *token_file = NULL;
+    g_autofree gchar *last = NULL;
+    guint before;
+    guint during;
+
+    dir = g_dir_make_tmp("lc-298-XXXXXX", NULL);
+    g_assert_nonnull(dir);
+    token_file = g_build_filename(dir, "sync-token", NULL);
+    last = rx298_queue_burst(mock, 20);
+
+    ch = rx298_channel(mock, &log, token_file);
+
+    /* Every batch is in (b1..b22 plus the held idle poll) and the
+     * only write so far is b1's, finished. */
+    WAIT_UNTIL(mock->sync_hits >= 23, 10000);
+    WAIT_UNTIL(rx298_token_is(token_file, "b1") &&
+               !lc_matrix_channel_test_token_write_in_flight(ch), 5000);
+    g_assert_cmpuint(log.log->len, ==, 0);
+    before = lc_matrix_channel_test_get_token_writes(ch);
+
+    WAIT_UNTIL(log.log->len >= 21, 10000);
+    WAIT_UNTIL(rx298_token_is(token_file, last) &&
+               !lc_matrix_channel_test_token_write_in_flight(ch), 5000);
+    drain_main_loop(200);
+
+    during = lc_matrix_channel_test_get_token_writes(ch) - before;
+    g_test_message("token writes for 21 settles: %u", during);
+    g_assert_cmpuint(during, >=, 1);
+    g_assert_cmpuint(during, <=, 2);
+    g_assert_true(rx298_token_is(token_file, last));
+
+    rx298_stop(ch, mock);
+    g_ptr_array_unref(log.log);
+    g_unlink(token_file);
+    g_rmdir(dir);
+}
+
+static void
+test_reply_context_token_writes_coalesce(void)
+{
+    g_test_trap_subprocess(
+        "/matrix-channel/reply-context/token-writes-coalesce/child",
+        30 * G_USEC_PER_SEC, G_TEST_SUBPROCESS_INHERIT_STDERR);
+    g_test_trap_assert_passed();
+}
+
+/*
+ * The channel stopped and dropped while a token write is in flight
+ * (and a newer token pending behind it): the write completes against
+ * the writer alone, the pending newest token is still written, and
+ * nothing touches the freed channel.  Run under ASan for the leak and
+ * use-after-free half.
+ */
+static void
+test_reply_context_stop_with_token_write_child(void)
+{
+    MockMatrixServer *mock = rx298_server();
+    Rx298Log log = { g_ptr_array_new_with_free_func(g_free), 0, 0, 0 };
+    LcMatrixChannel *ch;
+    g_autofree gchar *dir = NULL;
+    g_autofree gchar *token_file = NULL;
+    g_autofree gchar *last = NULL;
+
+    dir = g_dir_make_tmp("lc-298-XXXXXX", NULL);
+    g_assert_nonnull(dir);
+    token_file = g_build_filename(dir, "sync-token", NULL);
+    last = rx298_queue_burst(mock, 5);
+
+    ch = rx298_channel(mock, &log, token_file);
+
+    WAIT_UNTIL(log.log->len >= 6, 10000);
+    g_assert_true(lc_matrix_channel_test_token_write_in_flight(ch));
+
+    lc_channel_disconnect_async(LC_CHANNEL(ch), NULL, NULL, NULL);
+    g_object_unref(ch);
+
+    WAIT_UNTIL(rx298_token_is(token_file, last), 5000);
+    drain_main_loop(300);
+    g_assert_cmpuint(log.log->len, ==, 6);
+
+    mock_matrix_server_free(mock);
+    g_ptr_array_unref(log.log);
+    g_unlink(token_file);
+    g_rmdir(dir);
+}
+
+static void
+test_reply_context_stop_with_token_write(void)
+{
+    g_test_trap_subprocess(
+        "/matrix-channel/reply-context/stop-with-token-write-in-flight/child",
+        30 * G_USEC_PER_SEC, G_TEST_SUBPROCESS_INHERIT_STDERR);
+    g_test_trap_assert_passed();
+}
 
 /* ========================================================================= */
 /* /matrix-channel/attachments                                               */
@@ -4828,6 +4986,14 @@ main(int argc, char *argv[])
                     test_reply_context_stop_in_flight);
     g_test_add_func("/matrix-channel/reply-context/stop-with-fetch-in-flight/child",
                     test_reply_context_stop_in_flight_child);
+    g_test_add_func("/matrix-channel/reply-context/token-writes-coalesce",
+                    test_reply_context_token_writes_coalesce);
+    g_test_add_func("/matrix-channel/reply-context/token-writes-coalesce/child",
+                    test_reply_context_token_writes_coalesce_child);
+    g_test_add_func("/matrix-channel/reply-context/stop-with-token-write-in-flight",
+                    test_reply_context_stop_with_token_write);
+    g_test_add_func("/matrix-channel/reply-context/stop-with-token-write-in-flight/child",
+                    test_reply_context_stop_with_token_write_child);
     g_test_add_func("/matrix-channel/recovery/live/disconnect-clean",
                     test_recovery_live_disconnect_cancels_sync_cleanly);
 
