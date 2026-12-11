@@ -451,13 +451,13 @@ answer, not ours.
 
 Each part knows its position, =segment= of =segments=
 (=lc_outbound_message_get_segment_index()= and
-=lc_outbound_message_get_segment_count()=, since 0.32.4); both are 0 on a
+=lc_outbound_message_get_segment_count()=, since 0.33.0); both are 0 on a
 reply sent whole. The clawtilla channel puts them on =chat.message_out= (see
 [[file:bridge.org][bridge.org]]). =lc_channel_send_reply()= is the call that does the
 splitting.
 
 The typing indicator stays up while the earlier parts go out and stops
-immediately before the last one (since 0.32.4), through the
+immediately before the last one (since 0.33.0), through the
 =before_last= callback of =lc_channel_send_reply()=. A reply sent whole, and a
 failed turn's error, stop it just before the one message.
 

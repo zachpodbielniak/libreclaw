@@ -410,7 +410,7 @@ const gchar * lc_outbound_message_get_thread_id(const LcOutboundMessage *msg);
  * done on it.
  *
  * Only the first line of @failure is kept, at most 300 characters, cut
- * on a UTF-8 character boundary (since 0.32.4): an error message can
+ * on a UTF-8 character boundary (since 0.33.0): an error message can
  * carry a CLI's stderr after its first line, and a reason is a label,
  * not the account.  Pass the whole error; the cut is made here.
  *
@@ -515,7 +515,7 @@ const gchar * lc_outbound_message_get_segment_html(
  * members) tells the far end which part ends the turn.  Set by
  * lc_channel_send_reply().
  *
- * Since: 0.32.4
+ * Since: 0.33.0
  */
 void          lc_outbound_message_set_segment_position(
                   LcOutboundMessage *msg,
@@ -529,7 +529,7 @@ void          lc_outbound_message_set_segment_position(
  * Returns: which part of the reply this is, counting from 1, or 0 when
  *   the message is the whole reply
  *
- * Since: 0.32.4
+ * Since: 0.33.0
  */
 guint         lc_outbound_message_get_segment_index(
                   const LcOutboundMessage *msg);
@@ -541,7 +541,7 @@ guint         lc_outbound_message_get_segment_index(
  * Returns: how many parts the reply is sent in, or 0 when the message is
  *   the whole reply
  *
- * Since: 0.32.4
+ * Since: 0.33.0
  */
 guint         lc_outbound_message_get_segment_count(
                   const LcOutboundMessage *msg);

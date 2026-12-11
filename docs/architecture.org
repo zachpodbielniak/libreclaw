@@ -245,7 +245,7 @@ The routing and session paths pass session keys as plain strings. Since 0.30.18 
   restored.  =-1= disables that.  =0= is a zero-length timeout, not a
   second way to disable it.  A row with no stored clock loads as now,
   which is what a file written before the clock was stored does.  Every
-  restored row is parked, not live (since 0.32.4): it was idle when the
+  restored row is parked, not live (since 0.33.0): it was idle when the
   process stopped, so it holds no slot until its key speaks again.
   Rows are parked oldest first, so the parked cap still forgets the
   lowest park sequence, which after that load is the quietest parked

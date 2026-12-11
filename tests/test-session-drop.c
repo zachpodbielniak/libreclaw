@@ -529,7 +529,7 @@ check_drop_in_database(Fixture *fx, LcDatabase *db)
     g_assert_true(lc_session_manager_load_sessions(reloaded, &error));
     g_assert_no_error(error);
     /*
-     * A load restores every row parked (0.32.4), so what a key holds
+     * A load restores every row parked (0.33.0), so what a key holds
      * shows when its next message resumes it: the dropped key starts
      * fresh, the others come back with their conversations.
      */

@@ -1434,7 +1434,7 @@ lc_pending_turn_free(LcPendingTurn *p)
  *
  * See the header.
  *
- * Since: 0.32.4
+ * Since: 0.33.0
  */
 void
 lc_session_manager_process_when_free(
@@ -2251,7 +2251,7 @@ session_restore_row(LcSessionManager *self, const LcDbSession *row)
      * stored conversation in place.  Every other row is parked: a
      * restored session is idle by definition, and holding a slot for
      * it would fill the session limit with conversations nobody is
-     * having (Since 0.32.4).  The key's next message resumes it.
+     * having (Since 0.33.0).  The key's next message resumes it.
      */
     session = lc_session_manager_get(self, row->session_key);
     if (session != NULL) {
@@ -2428,7 +2428,7 @@ session_persist_memory(LcSessionManager *self)
 }
 
 /*
- * Restore @rows.  None comes back live (Since 0.32.4): a row is a
+ * Restore @rows.  None comes back live (Since 0.33.0): a row is a
  * conversation that was idle when the process stopped, so it is parked
  * and counts against nothing until its key gets a message again.  Rows
  * are parked oldest-first, so the newest is parked last.  park_seq

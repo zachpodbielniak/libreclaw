@@ -687,7 +687,7 @@ gint64 lc_session_get_last_cost_micros(LcSession *self);
  * previous total of the same provider session is the cost of the call:
  * see lc_database_add_token_usage_total().
  *
- * Since: 0.32.4
+ * Since: 0.33.0
  *
  * Returns: the running total in micro-dollars, or -1 if not reported
  */
@@ -702,7 +702,7 @@ gint64 lc_session_get_last_provider_total_micros(LcSession *self);
  * holds.  %NULL when the client keeps no session, so each call starts a
  * new one.
  *
- * Since: 0.32.4
+ * Since: 0.33.0
  *
  * Returns: (transfer none) (nullable): the CLI session id
  */

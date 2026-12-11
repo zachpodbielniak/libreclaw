@@ -35,7 +35,7 @@ void lc_session_manager_test_wait_save_worker_idle(void);
  * override, a cleared prompt suffix, a restored conversation id.  Runs
  * at most once, on the thread that owns the manager.
  *
- * Since: 0.32.4
+ * Since: 0.33.0
  */
 typedef void (*LcSessionPrepareFunc)(LcSession *session,
                                      gpointer   user_data);
@@ -65,7 +65,7 @@ typedef void (*LcSessionPrepareFunc)(LcSession *session,
  * room and the reason, @refused is called if the queue refused it, and
  * then @destroy frees @user_data.
  *
- * Since: 0.32.4
+ * Since: 0.33.0
  */
 void
 lc_session_manager_process_when_free(

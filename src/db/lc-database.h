@@ -71,7 +71,7 @@ typedef struct _LcDbInboxItem LcDbInboxItem;
  *   message (Since 0.31.0)
  * @add_token_usage_total: append a usage record priced by the provider's
  *   running total, storing the step from the previous total of the same
- *   provider session (Since 0.32.4)
+ *   provider session (Since 0.33.0)
  *
  * The virtual table for the #LcDatabase interface.
  *
@@ -82,7 +82,7 @@ typedef struct _LcDbInboxItem LcDbInboxItem;
  * set_session_last_activity, then the generation-checked session
  * writes, and the pad below is two.  0.30.18 appends
  * drop_session_generation and leaves one.  0.31.0 appends the two
- * per-turn record vfuncs and grows the pad back to two.  0.32.4 appends
+ * per-turn record vfuncs and grows the pad back to two.  0.33.0 appends
  * add_token_usage_total and grows the pad back to two.
  *
  * Growing the pad rather than exhausting it is safe for an interface
@@ -764,7 +764,7 @@ GPtrArray * lc_database_query_token_usage (LcDatabase  *self,
  *
  * Returns: %TRUE on success
  *
- * Since: 0.32.4
+ * Since: 0.33.0
  */
 gboolean    lc_database_add_token_usage_total (LcDatabase  *self,
                                                const gchar *session_key,
@@ -1104,10 +1104,10 @@ LcDbSkillRun *lc_db_skill_run_copy(const LcDbSkillRun *row);
  * LcDbTokenUsage:
  * @cost_usd_micros: cost of the turn in millionths of a US dollar
  * @provider_session: the provider session @provider_total_micros
- *   belongs to, or %NULL (Since 0.32.4)
+ *   belongs to, or %NULL (Since 0.33.0)
  * @provider_total_micros: what the provider reported its session had
  *   cost so far, or -1 when the turn was not priced by a running total
- *   (Since 0.32.4)
+ *   (Since 0.33.0)
  *
  * A row from the token_usage table: one record per AI turn.
  *

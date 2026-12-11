@@ -239,7 +239,7 @@ void          lc_channel_send_message_async(LcChannel          *self,
  * Called by lc_channel_send_reply() immediately before it sends the
  * message that completes a reply.
  *
- * Since: 0.32.4
+ * Since: 0.33.0
  */
 typedef void (*LcChannelLastPartFunc)(gpointer user_data);
 
@@ -260,7 +260,7 @@ typedef void (*LcChannelLastPartFunc)(gpointer user_data);
  * ride with the last part.  Fire and forget, like
  * lc_channel_send_message_async() with no callback.
  *
- * Since: 0.32.4
+ * Since: 0.33.0
  */
 void          lc_channel_send_reply(LcChannel            *self,
                                     LcOutboundMessage    *reply,

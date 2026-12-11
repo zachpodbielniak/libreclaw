@@ -2469,7 +2469,7 @@ test_session_manager_missing_activity_loads(void)
  * Every saved row is parked on load, however many there are and
  * whatever the limit (libreclaw #2): none comes back live, so none
  * counts against max_sessions.  Each resumes with its own
- * conversation and clock.  Before 0.32.4 the newest max_sessions rows
+ * conversation and clock.  Before 0.33.0 the newest max_sessions rows
  * came back live.
  */
 static void

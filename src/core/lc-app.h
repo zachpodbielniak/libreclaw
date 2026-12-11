@@ -192,7 +192,7 @@ lc_app_parse_message_override(const gchar *body, gchar **stripped_body);
  * - Every other error passes its detail through as "Error: <message>"
  *   so the failure is visible without digging through the journal.
  *   Only the message's first line is used, at most 300 characters, cut
- *   on a UTF-8 character boundary (since 0.32.4): a CLI error can carry
+ *   on a UTF-8 character boundary (since 0.33.0): a CLI error can carry
  *   its stderr after that line, which stays in the log.
  *
  * Returns: (transfer full) (nullable): a newly-allocated user-facing
