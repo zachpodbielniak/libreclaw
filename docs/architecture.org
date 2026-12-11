@@ -244,12 +244,19 @@ The routing and session paths pass session keys as plain strings. Since 0.30.18 
   already idle past =timeout_minutes= is removed from storage and not
   restored.  =-1= disables that.  =0= is a zero-length timeout, not a
   second way to disable it.  A row with no stored clock loads as now,
-  which is what a file written before the clock was stored does.  When
-  more rows are saved than =max_sessions=, the most recently active
-  =max_sessions= come back live and the rest are parked oldest first.
-  The parked cap still forgets the lowest park sequence, which after
-  that load is the quietest parked row, same as a row parked at
-  runtime.  A row with no
+  which is what a file written before the clock was stored does.  Every
+  restored row is parked, not live (since 0.32.4): it was idle when the
+  process stopped, so it holds no slot until its key speaks again.
+  Rows are parked oldest first, so the parked cap still forgets the
+  lowest park sequence, which after that load is the quietest parked
+  row, same as a row parked at runtime.  Messages nobody types -- cron
+  and webhook prompts, the heartbeat, the turns resumed at start -- go
+  through =lc_session_manager_process_when_free()= (library-internal,
+  =lc-session-manager-private.h=): the same ordering rule and the same
+  bounded queue as a channel message, with the per-path session setup
+  (a model override, the heartbeat's cleared suffix, the resumed
+  conversation id) applied when the message gets its session.  Each
+  eviction and each refusal is a =g_message()= naming sender and room.  A row with no
   conversation is not parked.  Close, remove and reap mark the database
   row inactive (the row stays, so the history stays) and rewrite
   =sessions.yaml= from what is still held, so an ended conversation
