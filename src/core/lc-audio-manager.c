@@ -24,6 +24,7 @@ struct _LcAudioManager {
      * we don't reattempt every synth on a broken path. */
     GHashTable    *pron_dict;
     gboolean       pron_load_attempted;
+    GMutex         pron_lock;        /* guards the two above while loading */
 
     /* Deadline for the synchronous transcribe/synthesize calls.  Without
      * this, an unreachable provider hangs the response thread inside the
@@ -46,6 +47,7 @@ lc_audio_manager_finalize(GObject *object)
     g_ptr_array_unref(self->audio_filters);
     if (self->pron_dict != NULL)
         g_hash_table_unref(self->pron_dict);
+    g_mutex_clear(&self->pron_lock);
 
     G_OBJECT_CLASS(lc_audio_manager_parent_class)->finalize(object);
 }
@@ -66,6 +68,7 @@ lc_audio_manager_init(LcAudioManager *self)
                                                  g_free, g_object_unref);
     self->audio_filters = g_ptr_array_new_with_free_func(g_object_unref);
     self->sync_timeout_ms = LC_AUDIO_MANAGER_DEFAULT_SYNC_TIMEOUT_MS;
+    g_mutex_init(&self->pron_lock);
 }
 
 void
@@ -224,30 +227,36 @@ lc_audio_manager_add_filter(LcAudioManager *self,
 /* Lazily loads the pronunciation dictionary on first use. The path
  * lives in tts_options["pronunciation_file"] — leaving it unset means
  * no pronunciation overrides. Failures are logged once and not
- * retried so a broken path doesn't spam the log on every synth. */
+ * retried so a broken path doesn't spam the log on every synth.
+ *
+ * Synthesis runs on worker threads (VENTURE #285), two at once when two
+ * rooms are answered together, so the load happens under pron_lock.
+ * The table is never changed once loaded, so reading it afterwards
+ * needs no lock. */
 static GHashTable *
 audio_manager_get_pronunciation(LcAudioManager *self)
 {
     GHashTable *opts;
+    GHashTable *dict;
     const gchar *path;
 
-    if (self->pron_dict != NULL)
-        return self->pron_dict;
-    if (self->pron_load_attempted)
-        return NULL;
+    g_mutex_lock(&self->pron_lock);
+
+    if (self->pron_dict != NULL || self->pron_load_attempted) {
+        dict = self->pron_dict;
+        g_mutex_unlock(&self->pron_lock);
+        return dict;
+    }
 
     self->pron_load_attempted = TRUE;
 
-    if (self->config == NULL)
-        return NULL;
-    opts = lc_audio_config_get_tts_options(self->config);
-    if (opts == NULL)
-        return NULL;
-    path = g_hash_table_lookup(opts, "pronunciation_file");
-    if (path == NULL || *path == '\0')
-        return NULL;
+    opts = (self->config != NULL)
+        ? lc_audio_config_get_tts_options(self->config)
+        : NULL;
+    path = (opts != NULL) ? g_hash_table_lookup(opts, "pronunciation_file")
+                          : NULL;
 
-    {
+    if (path != NULL && *path != '\0') {
         GError *err = NULL;
         self->pron_dict = lc_text_load_pronunciation_file(path, &err);
         if (self->pron_dict == NULL) {
@@ -259,7 +268,10 @@ audio_manager_get_pronunciation(LcAudioManager *self)
                    g_hash_table_size(self->pron_dict), path);
         }
     }
-    return self->pron_dict;
+
+    dict = self->pron_dict;
+    g_mutex_unlock(&self->pron_lock);
+    return dict;
 }
 
 /* ---- Synchronous helpers using nested GMainContext ---- */

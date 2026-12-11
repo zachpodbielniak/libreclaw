@@ -11,8 +11,10 @@
 #include "util/lc-source.h"
 #include "session/lc-session-manager-private.h"
 #include "core/lc-message-private.h"
+#include "core/lc-app-private.h"
 
 #include <cmark.h>
+#include <errno.h>
 #include <execinfo.h>
 #include <glib-unix.h>
 #include <glib/gstdio.h>
@@ -5392,6 +5394,15 @@ lc_app_error_to_user_message(const GError *error)
 /* Component accessors for podomation integration                      */
 /* ------------------------------------------------------------------ */
 
+/* Test seam (lc-app-private.h): the audio manager, transfer none. */
+LcAudioManager *
+lc_app_peek_audio_manager(LcApp *self)
+{
+    g_return_val_if_fail(LC_IS_APP(self), NULL);
+
+    return self->audio_manager;
+}
+
 LcConfig *
 lc_app_get_config(LcApp *self)
 {
@@ -9180,6 +9191,513 @@ app_reply_as_reaction(
     return TRUE;
 }
 
+/* ------------------------------------------------------------------ */
+/* Outbound TTS, on a worker (VENTURE #285)                            */
+/* ------------------------------------------------------------------ */
+
+/*
+ * TtsJob:
+ *
+ * One reply's text-to-speech step.  It used to run inside
+ * on_process_message_finish(), on the main loop: the pre-TTS hooks
+ * (g_spawn_sync), lc_audio_manager_synthesize_sync() -- which waits up
+ * to its sync timeout on a nested context, then runs ffmpeg -- and the
+ * temp-file write, so a slow synthesiser froze every channel and timer
+ * for as long as it took.  All of that now runs in one GTask on a worker
+ * thread, and the reply is sent from the task's callback, back on the
+ * main context.
+ *
+ * The worker touches only what is in the first block: copies, and a
+ * reference to the audio manager, made before it starts.  The second
+ * block is its answer.  The third is the reply waiting to be sent; the
+ * worker never reads it, and the callback takes it back.
+ */
+typedef struct {
+    /* ---- what the worker reads (owned) ---- */
+    LcAudioManager *audio_manager;      /* ref */
+    LcHooks        *hooks;              /* copy, nullable */
+    gchar          *text;               /* the reply body */
+    gchar          *channel_id;
+    gchar          *room_id;
+    gchar          *tts_override;       /* nullable */
+    gchar          *voice;              /* nullable */
+    gboolean        strip_code_blocks;
+
+    /* ---- what the worker answers (owned) ---- */
+    gchar          *tmp_path;           /* the audio file, or NULL */
+    gchar          *mime;
+    gsize           audio_len;
+    gchar          *failure;            /* why there is no audio, or NULL */
+
+    /* ---- the reply, main thread only (owned) ---- */
+    LcSession          *session;        /* ref */
+    MessageHandlerData *data;
+    LcOutboundMessage  *outbound;
+} TtsJob;
+
+static void
+tts_job_free(gpointer ptr)
+{
+    TtsJob *job = (TtsJob *)ptr;
+
+    g_clear_object(&job->audio_manager);
+    g_clear_pointer(&job->hooks, lc_hooks_free);
+    g_free(job->text);
+    g_free(job->channel_id);
+    g_free(job->room_id);
+    g_free(job->tts_override);
+    g_free(job->voice);
+    g_free(job->tmp_path);
+    g_free(job->mime);
+    g_free(job->failure);
+    g_clear_object(&job->session);
+
+    /*
+     * Only still here when the callback never ran (the main context was
+     * never iterated again).  Then nothing else is running either.
+     */
+    if (job->data != NULL) {
+        lc_otel_span_end(job->data->otel_span);
+        job->data->otel_span = NULL;
+        message_handler_data_free(job->data);
+    }
+    g_clear_pointer(&job->outbound, lc_outbound_message_free);
+
+    g_slice_free(TtsJob, job);
+}
+
+/* The file name a synthesised reply is written to, by its MIME type. */
+static const gchar *
+tts_extension_for_mime(const gchar *mime)
+{
+    if (g_strcmp0(mime, "audio/mpeg") == 0)
+        return ".mp3";
+    if (g_strcmp0(mime, "audio/ogg") == 0)
+        return ".ogg";
+    if (g_strcmp0(mime, "audio/wav") == 0
+        || g_strcmp0(mime, "audio/x-wav") == 0)
+        return ".wav";
+    return ".audio";
+}
+
+/*
+ * tts_write_temp_file:
+ *
+ * Writes @audio to a new temp file named for @mime.  Returns the path,
+ * or NULL with @error set.  Worker thread only: this is file I/O.
+ */
+static gchar *
+tts_write_temp_file(GBytes *audio, const gchar *mime, GError **error)
+{
+    g_autofree gchar *tmpl = NULL;
+    g_autofree gchar *path = NULL;
+    const guint8 *bytes;
+    gsize length;
+    gsize done = 0;
+    gint fd;
+
+    tmpl = g_strconcat("lc-tts-XXXXXX", tts_extension_for_mime(mime), NULL);
+    fd = g_file_open_tmp(tmpl, &path, error);
+    if (fd < 0)
+        return NULL;
+
+    bytes = g_bytes_get_data(audio, &length);
+
+    /* write() may take less than asked; a signal may interrupt it. */
+    while (done < length) {
+        gssize n = write(fd, bytes + done, length - done);
+
+        if (n < 0 && errno == EINTR)
+            continue;
+        if (n < 0) {
+            gint saved = errno;
+
+            g_set_error(error, G_FILE_ERROR, g_file_error_from_errno(saved),
+                        "writing %s: %s", path, g_strerror(saved));
+            close(fd);
+            g_unlink(path);
+            return NULL;
+        }
+        done += (gsize)n;
+    }
+
+    if (close(fd) != 0) {
+        gint saved = errno;
+
+        g_set_error(error, G_FILE_ERROR, g_file_error_from_errno(saved),
+                    "closing %s: %s", path, g_strerror(saved));
+        g_unlink(path);
+        return NULL;
+    }
+
+    return g_steal_pointer(&path);
+}
+
+/*
+ * tts_job_run:
+ *
+ * The worker: pre-TTS hooks, synthesis, the temp file, post-TTS hooks.
+ * Reads only the job's own copies.  Its answer is tmp_path/mime/
+ * audio_len when there is audio, or failure when synthesis gave none --
+ * the reply goes out as text either way.
+ */
+static void
+tts_job_run(
+    GTask        *task,
+    gpointer      source_obj,
+    gpointer      task_data,
+    GCancellable *cancellable
+){
+    TtsJob           *job = (TtsJob *)task_data;
+    g_autofree gchar *hook_text = NULL;
+    g_autofree gchar *stripped_text = NULL;
+    g_autofree gchar *out_mime = NULL;
+    g_autoptr(GError) tts_err = NULL;
+    g_autoptr(GError) file_err = NULL;
+    GBytes           *tts_audio;
+    const gchar      *tts_text;
+
+    (void)source_obj;
+    (void)cancellable;
+
+    tts_text = job->text;
+
+    /* Pre-TTS shell hooks (may replace text) */
+    if (job->hooks != NULL
+        && lc_hooks_has_commands_for_channel(job->hooks, job->channel_id,
+                                              LC_HOOK_PRE_TTS))
+    {
+        hook_text = lc_hooks_run(
+            job->hooks, LC_HOOK_PRE_TTS,
+            job->channel_id, job->room_id,
+            NULL, NULL, tts_text,
+            NULL, NULL, NULL, NULL);
+
+        if (hook_text != NULL && hook_text[0] != '\0')
+            tts_text = hook_text;
+    }
+
+    /* Strip markdown code blocks before synthesis */
+    if (job->strip_code_blocks) {
+        stripped_text = tts_strip_code_blocks(tts_text);
+        if (stripped_text != NULL && stripped_text[0] != '\0')
+            tts_text = stripped_text;
+    }
+
+    tts_audio = lc_audio_manager_synthesize_sync(
+        job->audio_manager,
+        tts_text,
+        job->channel_id,
+        job->room_id,
+        job->tts_override,
+        job->voice,
+        &out_mime,
+        &tts_err);
+
+    if (tts_audio == NULL) {
+        /* TTS failed (or returned no audio): the text still goes out,
+         * marked so the user knows audio was dropped. */
+        job->failure = g_strdup(
+            (tts_err != NULL && tts_err->message != NULL)
+                ? tts_err->message : "no audio produced");
+        g_task_return_boolean(task, TRUE);
+        return;
+    }
+
+    /* Write to a temp file for the channel to upload */
+    job->tmp_path = tts_write_temp_file(tts_audio, out_mime, &file_err);
+    job->audio_len = g_bytes_get_size(tts_audio);
+    g_bytes_unref(tts_audio);
+
+    if (job->tmp_path == NULL) {
+        g_warning("TTS: failed to write the audio file: %s",
+                  file_err->message);
+        g_task_return_boolean(task, TRUE);
+        return;
+    }
+
+    job->mime = g_steal_pointer(&out_mime);
+
+    /* Post-TTS shell hooks (channel-aware) */
+    if (job->hooks != NULL
+        && lc_hooks_has_commands_for_channel(job->hooks, job->channel_id,
+                                              LC_HOOK_POST_TTS))
+    {
+        g_free(lc_hooks_run(
+            job->hooks, LC_HOOK_POST_TTS,
+            job->channel_id, job->room_id,
+            NULL, NULL, NULL,
+            NULL, NULL,
+            job->tmp_path, job->mime));
+    }
+
+    g_task_return_boolean(task, TRUE);
+}
+
+static void app_send_reply(LcApp *app, LcSession *session,
+                           MessageHandlerData *data,
+                           LcOutboundMessage *outbound);
+
+/*
+ * on_tts_job_done:
+ *
+ * Back on the main context.  Attaches the audio (or marks the text as
+ * having lost it) and sends the reply exactly as the inline path did.
+ * The app may have gone while the worker ran: then nothing is sent, and
+ * the job's reply is freed with it.  The channel is looked up afresh in
+ * app_send_reply(), so one that went away meanwhile is reported there.
+ */
+static void
+on_tts_job_done(
+    GObject      *source,
+    GAsyncResult *result,
+    gpointer      user_data
+){
+    TtsJob                      *job  = (TtsJob *)g_task_get_task_data(
+                                            G_TASK(result));
+    g_autoptr(LcApp)             app  = NULL;
+    g_autoptr(LcOutboundMessage) outbound = NULL;
+    g_autoptr(LcSession)         session = NULL;
+    g_autoptr(LcAudioManager)    audio_manager = NULL;
+    MessageHandlerData          *data;
+
+    (void)source;
+    (void)user_data;
+
+    /*
+     * Everything of the main thread's comes out of the job here, and is
+     * released here: the worker may hold the last reference to the task,
+     * and then tts_job_free() runs on the worker thread.
+     */
+    data          = g_steal_pointer(&job->data);
+    outbound      = g_steal_pointer(&job->outbound);
+    session       = g_steal_pointer(&job->session);
+    audio_manager = g_steal_pointer(&job->audio_manager);
+
+    app = (LcApp *)g_weak_ref_get(&data->app);
+    if (app == NULL) {
+        g_debug("TTS: the app went away during synthesis; reply dropped");
+        lc_otel_span_end(data->otel_span);
+        data->otel_span = NULL;
+        message_handler_data_free(data);
+        return;
+    }
+
+    if (job->tmp_path != NULL) {
+        g_autoptr(LcAttachment) tts_att = NULL;
+
+        /* add_attachment() copies; this one is freed at the brace (the
+         * inline code it replaces leaked it on every spoken reply). */
+        tts_att = lc_attachment_new(
+            LC_ATTACHMENT_KIND_AUDIO,
+            "tts-response",
+            job->mime,
+            NULL,       /* url */
+            job->tmp_path,
+            (gint64)job->audio_len);
+        lc_outbound_message_add_attachment(outbound, tts_att);
+
+        g_info("TTS: synthesized %zu bytes (%s)", job->audio_len, job->mime);
+    } else if (job->failure != NULL) {
+        g_warning("TTS: synthesis failed: %s — falling back to "
+                  "text-only delivery", job->failure);
+        lc_outbound_message_mark_tts_failed(outbound, job->failure);
+    }
+
+    app_send_reply(app, session, data, outbound);
+
+    lc_otel_span_end(data->otel_span);
+    data->otel_span = NULL;
+    message_handler_data_free(data);
+}
+
+/*
+ * app_start_tts:
+ *
+ * When TTS is on for this reply, hands it to a worker and takes @data
+ * and *@outbound with it: the reply is sent from on_tts_job_done().
+ * Returns FALSE, taking nothing, when there is nothing to synthesise.
+ * Everything the worker needs is copied here, on the main thread.
+ */
+static gboolean
+app_start_tts(
+    LcApp               *app,
+    LcSession           *session,
+    MessageHandlerData  *data,
+    LcOutboundMessage  **outbound
+){
+    LcAudioConfig *tts_ac;
+    LcHooks       *hooks;
+    TtsJob        *job;
+    GTask         *task;
+    gboolean       tts_active;
+
+    if (app->audio_manager == NULL
+        || g_strcmp0(data->tts_override, "off") == 0)
+        return FALSE;
+
+    tts_ac = lc_config_resolve_audio_config(
+        app->config, data->channel_id, data->room_id);
+
+    tts_active = (data->tts_override != NULL)
+        ? TRUE
+        : (tts_ac != NULL
+           && lc_audio_config_get_tts_enabled(tts_ac) == 1);
+
+    if (!tts_active) {
+        lc_audio_config_free(tts_ac);
+        return FALSE;
+    }
+
+    job = g_slice_new0(TtsJob);
+    job->audio_manager = g_object_ref(app->audio_manager);
+
+    hooks = lc_config_get_hooks(app->config);
+    job->hooks = (hooks != NULL) ? lc_hooks_copy(hooks) : NULL;
+
+    job->text         = g_strdup(lc_outbound_message_get_body(*outbound));
+    job->channel_id   = g_strdup(data->channel_id);
+    job->room_id      = g_strdup(data->room_id);
+    job->tts_override = g_strdup(data->tts_override);
+
+    /* Voice precedence: $OVERRIDE(voice=) beats the resolved
+     * config, which already carries global -> channel -> room
+     * inheritance.
+     *
+     * tts_ac was resolved for this exact room a few lines up but
+     * only its "enabled" flag was ever read, so the per-room
+     * "voice:" key documented in default-config.yaml resolved
+     * correctly and was then thrown away -- every room spoke in
+     * the global voice.  Passing it as the override keeps the
+     * manager's own global fallback as the last resort. */
+    if (data->voice_override != NULL)
+        job->voice = g_strdup(data->voice_override);
+    else if (tts_ac != NULL)
+        job->voice = g_strdup(lc_audio_config_get_tts_voice(tts_ac));
+
+    job->strip_code_blocks = lc_config_get_tts_strip_code_blocks(app->config);
+    lc_audio_config_free(tts_ac);
+
+    job->session  = g_object_ref(session);
+    job->data     = data;
+    job->outbound = g_steal_pointer(outbound);
+
+    task = g_task_new(NULL, NULL, on_tts_job_done, NULL);
+    g_task_set_source_tag(task, app_start_tts);
+    g_task_set_task_data(task, job, tts_job_free);
+    g_task_run_in_thread(task, tts_job_run);
+    g_object_unref(task);
+
+    return TRUE;
+}
+
+/*
+ * app_send_reply:
+ *
+ * The last step of a turn's answer: finds the originating channel and
+ * sends @outbound there (or as reactions), then records usage and the
+ * audit line.  Takes nothing: the caller frees @data and @outbound.
+ * Called from on_process_message_finish(), or from on_tts_job_done()
+ * once the reply's audio is ready.
+ */
+static void
+app_send_reply(
+    LcApp              *app,
+    LcSession          *session,
+    MessageHandlerData *data,
+    LcOutboundMessage  *outbound
+){
+    LcChannel *channel;
+
+    /* look up the originating channel and send the response */
+    channel = lc_channel_manager_get_channel(app->channel_manager,
+                                             data->channel_id);
+    if (channel == NULL) {
+        g_warning("Originating channel '%s' no longer registered",
+                  data->channel_id);
+        turn_typing_stop(app, session);
+        return;
+    }
+
+    /* Resolve @name mentions in the response body for Matrix channels */
+    if (LC_IS_MATRIX_CHANNEL(channel)) {
+        g_autoptr(GPtrArray) user_ids = NULL;
+        guint mi;
+
+        user_ids = lc_matrix_channel_resolve_mentions_in_room(
+            LC_MATRIX_CHANNEL(channel),
+            data->room_id,
+            lc_outbound_message_get_body(outbound)
+        );
+
+        for (mi = 0; mi < user_ids->len; mi++) {
+            lc_outbound_message_add_mention(
+                outbound,
+                (const gchar *)g_ptr_array_index(user_ids, mi)
+            );
+        }
+    }
+
+    g_info("Sending response to channel '%s' (%zu bytes)",
+           data->channel_id,
+           strlen(lc_outbound_message_get_body(outbound)));
+
+    /* SSE: broadcast session response event */
+    if (app->api_server != NULL) {
+        JsonBuilder  *b;
+        JsonNode     *root;
+        g_autofree gchar *evt = NULL;
+        gint input_tokens  = lc_session_get_last_input_tokens(session);
+        gint output_tokens = lc_session_get_last_output_tokens(session);
+
+        b = json_builder_new();
+        json_builder_begin_object(b);
+        json_builder_set_member_name(b, "channel");
+        json_builder_add_string_value(b, data->channel_id);
+        json_builder_set_member_name(b, "room");
+        json_builder_add_string_value(b,
+            data->room_id ? data->room_id : "");
+        json_builder_set_member_name(b, "bytes");
+        json_builder_add_int_value(b,
+            (gint64)strlen(lc_outbound_message_get_body(outbound)));
+        json_builder_set_member_name(b, "tokens_used");
+        json_builder_add_int_value(b,
+            (gint64)(input_tokens + output_tokens));
+        json_builder_end_object(b);
+        root = json_builder_get_root(b);
+        evt  = json_to_string(root, FALSE);
+        json_node_free(root);
+        g_object_unref(b);
+
+        lc_api_server_broadcast_event(app->api_server,
+                                       "session_response", evt);
+    }
+
+    if (app_reply_as_reaction(data, channel, outbound)) {
+        turn_typing_stop(app, session);
+    } else {
+        TurnTypingRef typing = { app, session };
+
+        lc_channel_send_reply(channel, outbound, on_reply_last_part,
+                              &typing);
+    }
+
+    /* Usage accounting: persist tokens + cost for this turn. */
+    lc_app_record_turn_usage(app, session, data->channel_id, data->room_id);
+
+    /* Audit: record AI response sent */
+    if (app->audit_log != NULL) {
+        const gchar *resp_detail = NULL;
+
+        if (lc_config_get_audit_log_responses(app->config))
+            resp_detail = lc_outbound_message_get_body(outbound);
+
+        lc_audit_log_record(app->audit_log, "ai_response_sent",
+                             data->channel_id, data->room_id,
+                             NULL, NULL, resp_detail);
+    }
+}
+
 static void
 on_process_message_finish(
     GObject      *source,
@@ -9191,7 +9709,6 @@ on_process_message_finish(
     g_autoptr(LcApp)             app      = NULL;
     g_autoptr(LcOutboundMessage) outbound = NULL;
     GError                      *error    = NULL;
-    LcChannel                   *channel;
 
     app = (LcApp *)g_weak_ref_get(&data->app);
     if (app == NULL)
@@ -9400,263 +9917,15 @@ on_process_message_finish(
         }
     }
 
-    /* Outbound TTS: synthesize audio from response text */
-    if (app->audio_manager != NULL
-        && g_strcmp0(data->tts_override, "off") != 0)
-    {
-        LcAudioConfig *tts_ac;
-        gboolean       tts_active;
+    /*
+     * Outbound TTS runs on a worker (VENTURE #285): when it is on, the
+     * job takes @data and @outbound, and on_tts_job_done() sends the
+     * reply once the audio is written.  Nothing here waits for it.
+     */
+    if (app_start_tts(app, session, data, &outbound))
+        return;
 
-        tts_ac = lc_config_resolve_audio_config(
-            app->config, data->channel_id, data->room_id);
-
-        tts_active = (data->tts_override != NULL)
-            ? TRUE
-            : (tts_ac != NULL
-               && lc_audio_config_get_tts_enabled(tts_ac) == 1);
-
-        if (tts_active) {
-            GError      *tts_err = NULL;
-            gchar       *out_mime = NULL;
-            GBytes      *tts_audio;
-            LcHooks     *hooks;
-            const gchar *tts_voice;
-
-            hooks = lc_config_get_hooks(app->config);
-
-            /* Voice precedence: $OVERRIDE(voice=) beats the resolved
-             * config, which already carries global -> channel -> room
-             * inheritance.
-             *
-             * tts_ac was resolved for this exact room a few lines up but
-             * only its "enabled" flag was ever read, so the per-room
-             * "voice:" key documented in default-config.yaml resolved
-             * correctly and was then thrown away -- every room spoke in
-             * the global voice.  Passing it as the override keeps the
-             * manager's own global fallback as the last resort. */
-            tts_voice = data->voice_override;
-            if (tts_voice == NULL && tts_ac != NULL)
-                tts_voice = lc_audio_config_get_tts_voice(tts_ac);
-
-            /* Pre-TTS shell hooks (may replace text) */
-            {
-                const gchar     *tts_text;
-                g_autofree gchar *hook_text     = NULL;
-                g_autofree gchar *stripped_text = NULL;
-
-                tts_text = lc_outbound_message_get_body(outbound);
-
-                if (hooks != NULL
-                    && lc_hooks_has_commands_for_channel(hooks,
-                                                          data->channel_id,
-                                                          LC_HOOK_PRE_TTS))
-                {
-                    hook_text = lc_hooks_run(
-                        hooks, LC_HOOK_PRE_TTS,
-                        data->channel_id, data->room_id,
-                        NULL, NULL, tts_text,
-                        NULL, NULL, NULL, NULL);
-
-                    if (hook_text != NULL && hook_text[0] != '\0')
-                        tts_text = hook_text;
-                }
-
-                /* Strip markdown code blocks before synthesis */
-                if (lc_config_get_tts_strip_code_blocks(app->config)) {
-                    stripped_text = tts_strip_code_blocks(tts_text);
-                    if (stripped_text != NULL && stripped_text[0] != '\0')
-                        tts_text = stripped_text;
-                }
-
-                tts_audio = lc_audio_manager_synthesize_sync(
-                    app->audio_manager,
-                    tts_text,
-                    data->channel_id,
-                    data->room_id,
-                    data->tts_override,
-                    tts_voice,
-                    &out_mime,
-                    &tts_err);
-            }
-
-            if (tts_audio != NULL) {
-                LcAttachment *tts_att;
-                g_autofree gchar *tmp_path = NULL;
-                GError *ferr = NULL;
-                const gchar *ext;
-                gint fd;
-
-                /* Determine file extension from MIME type */
-                if (g_strcmp0(out_mime, "audio/mpeg") == 0)
-                    ext = ".mp3";
-                else if (g_strcmp0(out_mime, "audio/ogg") == 0)
-                    ext = ".ogg";
-                else if (g_strcmp0(out_mime, "audio/wav") == 0
-                         || g_strcmp0(out_mime, "audio/x-wav") == 0)
-                    ext = ".wav";
-                else
-                    ext = ".audio";
-
-                /* Write to a temp file for the channel to upload */
-                {
-                    gchar *tmpl;
-                    tmpl = g_strconcat("lc-tts-XXXXXX", ext, NULL);
-                    fd = g_file_open_tmp(tmpl, &tmp_path, &ferr);
-                    g_free(tmpl);
-                }
-
-                if (fd >= 0) {
-                    gconstpointer data_ptr;
-                    gsize         data_len;
-
-                    data_ptr = g_bytes_get_data(tts_audio, &data_len);
-                    if (write(fd, data_ptr, data_len) < 0)
-                        g_warning("TTS: failed to write temp file");
-                    close(fd);
-
-                    tts_att = lc_attachment_new(
-                        LC_ATTACHMENT_KIND_AUDIO,
-                        "tts-response",
-                        out_mime,
-                        NULL,       /* url */
-                        tmp_path,
-                        (gint64)data_len);
-                    lc_outbound_message_add_attachment(outbound,
-                                                       tts_att);
-
-                    /* Post-TTS shell hooks (channel-aware) */
-                    if (hooks != NULL
-                        && lc_hooks_has_commands_for_channel(hooks,
-                                                data->channel_id,
-                                                LC_HOOK_POST_TTS))
-                    {
-                        lc_hooks_run(
-                            hooks, LC_HOOK_POST_TTS,
-                            data->channel_id, data->room_id,
-                            NULL, NULL, NULL,
-                            NULL, NULL,
-                            tmp_path, out_mime);
-                    }
-
-                    g_info("TTS: synthesized %zu bytes (%s)",
-                           data_len, out_mime);
-                } else {
-                    g_warning("TTS: failed to create temp file: %s",
-                              ferr->message);
-                    g_error_free(ferr);
-                }
-
-                g_bytes_unref(tts_audio);
-            } else {
-                /* TTS failed (or returned no audio): keep the text
-                 * response flowing to the channel and annotate it so
-                 * the user knows audio was dropped rather than silently
-                 * losing the reply. */
-                const gchar *reason;
-
-                reason = (tts_err != NULL && tts_err->message != NULL)
-                       ? tts_err->message
-                       : "no audio produced";
-                g_warning("TTS: synthesis failed: %s — falling back to "
-                          "text-only delivery", reason);
-                lc_outbound_message_mark_tts_failed(outbound, reason);
-                if (tts_err != NULL)
-                    g_error_free(tts_err);
-            }
-
-            g_free(out_mime);
-        }
-
-        lc_audio_config_free(tts_ac);
-    }
-
-    /* look up the originating channel and send the response */
-    channel = lc_channel_manager_get_channel(app->channel_manager,
-                                             data->channel_id);
-    if (channel == NULL) {
-        g_warning("Originating channel '%s' no longer registered",
-                  data->channel_id);
-        turn_typing_stop(app, session);
-        goto out;
-    }
-
-    /* Resolve @name mentions in the response body for Matrix channels */
-    if (LC_IS_MATRIX_CHANNEL(channel)) {
-        g_autoptr(GPtrArray) user_ids = NULL;
-        guint mi;
-
-        user_ids = lc_matrix_channel_resolve_mentions_in_room(
-            LC_MATRIX_CHANNEL(channel),
-            data->room_id,
-            lc_outbound_message_get_body(outbound)
-        );
-
-        for (mi = 0; mi < user_ids->len; mi++) {
-            lc_outbound_message_add_mention(
-                outbound,
-                (const gchar *)g_ptr_array_index(user_ids, mi)
-            );
-        }
-    }
-
-    g_info("Sending response to channel '%s' (%zu bytes)",
-           data->channel_id,
-           strlen(lc_outbound_message_get_body(outbound)));
-
-    /* SSE: broadcast session response event */
-    if (app->api_server != NULL) {
-        JsonBuilder  *b;
-        JsonNode     *root;
-        g_autofree gchar *evt = NULL;
-        gint input_tokens  = lc_session_get_last_input_tokens(session);
-        gint output_tokens = lc_session_get_last_output_tokens(session);
-
-        b = json_builder_new();
-        json_builder_begin_object(b);
-        json_builder_set_member_name(b, "channel");
-        json_builder_add_string_value(b, data->channel_id);
-        json_builder_set_member_name(b, "room");
-        json_builder_add_string_value(b,
-            data->room_id ? data->room_id : "");
-        json_builder_set_member_name(b, "bytes");
-        json_builder_add_int_value(b,
-            (gint64)strlen(lc_outbound_message_get_body(outbound)));
-        json_builder_set_member_name(b, "tokens_used");
-        json_builder_add_int_value(b,
-            (gint64)(input_tokens + output_tokens));
-        json_builder_end_object(b);
-        root = json_builder_get_root(b);
-        evt  = json_to_string(root, FALSE);
-        json_node_free(root);
-        g_object_unref(b);
-
-        lc_api_server_broadcast_event(app->api_server,
-                                       "session_response", evt);
-    }
-
-    if (app_reply_as_reaction(data, channel, outbound)) {
-        turn_typing_stop(app, session);
-    } else {
-        TurnTypingRef typing = { app, session };
-
-        lc_channel_send_reply(channel, outbound, on_reply_last_part,
-                              &typing);
-    }
-
-    /* Usage accounting: persist tokens + cost for this turn. */
-    lc_app_record_turn_usage(app, session, data->channel_id, data->room_id);
-
-    /* Audit: record AI response sent */
-    if (app->audit_log != NULL) {
-        const gchar *resp_detail = NULL;
-
-        if (lc_config_get_audit_log_responses(app->config))
-            resp_detail = lc_outbound_message_get_body(outbound);
-
-        lc_audit_log_record(app->audit_log, "ai_response_sent",
-                             data->channel_id, data->room_id,
-                             NULL, NULL, resp_detail);
-    }
+    app_send_reply(app, session, data, outbound);
 
 out:
     /* End root OTel span (no-op when OTel disabled or span is NULL) */

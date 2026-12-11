@@ -13,6 +13,13 @@
  *
  * Filters run in priority order (lower values first), matching
  * the convention used by #LcMessageFilter.
+ *
+ * Threads: every vfunc is called on a worker thread, never the main
+ * loop -- transcription has always run on one, and synthesis does
+ * since VENTURE #285 -- and two calls may run at once when two rooms
+ * are answered together.  A filter must not touch main-thread-only
+ * state (GTK, an object owned by the main loop) from a vfunc; hand
+ * such work back with g_main_context_invoke().
  */
 
 #pragma once

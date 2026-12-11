@@ -130,6 +130,12 @@ lc_audio_manager_transcribe_sync(LcAudioManager  *self,
  * Synchronous synthesis: runs the audio filter chain, calls the
  * TTS provider, runs post-synthesis filters and hooks.
  *
+ * This blocks for as long as the provider takes (up to the sync
+ * timeout) and then runs ffmpeg, so call it from a worker thread,
+ * never the main loop.  It waits on a #GMainContext of its own, pushed
+ * as the calling thread's default, and is safe to call from several
+ * threads at once.
+ *
  * Returns: (transfer full) (nullable): the synthesized audio bytes,
  *   or %NULL on error or if blocked by a filter
  */
