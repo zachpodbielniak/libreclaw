@@ -1,0 +1,279 @@
+/* SPDX-License-Identifier: AGPL-3.0-or-later
+ * Copyright (C) 2026
+ *
+ * test-reply-parts.c - Typing lasts until the last part of a reply
+ *
+ * A turn that wrote several things is sent as one message per part.  The
+ * typing indicator used to stop before the first of them, so a host saw
+ * typing=false and settled on the preamble as the whole answer.
+ *
+ * This runs a real embedded #LcApp with the clawtilla channel dialled
+ * into a socket this test listens on, and a stub grok CLI, and reads the
+ * order of the chat.typing and chat.message_out frames off the wire.
+ */
+
+#include <libreclaw.h>
+
+#include <gio/gunixsocketaddress.h>
+#include <glib/gstdio.h>
+#include <json-glib/json-glib.h>
+#include <string.h>
+
+/* One text delta, and one tool call, as grok's stream says them. */
+#define STUB_TEXT(t) \
+	"{\"type\":\"stream_event\",\"event\":{\"type\":\"content_block_delta\"," \
+	"\"delta\":{\"type\":\"text_delta\",\"text\":\"" t "\"}}}\n"
+#define STUB_TOOL \
+	"{\"type\":\"stream_event\",\"event\":{\"type\":\"content_block_start\"," \
+	"\"content_block\":{\"type\":\"tool_use\",\"id\":\"t\",\"name\":\"Bash\"," \
+	"\"input\":{}}}}\n"
+#define STUB_RESULT \
+	"{\"type\":\"result\",\"stop_reason\":\"end_turn\"}\n"
+
+static gchar *test_dir;
+
+typedef struct {
+	GSocketService    *service;
+	gchar             *socket_path;
+	GSocketConnection *accepted;
+	GDataInputStream  *input;
+	GCancellable      *cancellable;
+	/* "typing:true", "typing:false" and "message:<body>", in order. */
+	GPtrArray         *frames;
+	guint              messages;
+} Wire;
+
+static void read_next_line(Wire *wire);
+
+static void
+on_line(
+	GObject      *source,
+	GAsyncResult *result,
+	gpointer      user_data
+){
+	Wire *wire = (Wire *)user_data;
+	g_autofree gchar *line = NULL;
+	g_autoptr(JsonParser) parser = NULL;
+	JsonObject *envelope;
+	JsonObject *payload;
+	const gchar *kind;
+
+	line = g_data_input_stream_read_line_finish(
+		G_DATA_INPUT_STREAM(source), result, NULL, NULL);
+
+	/* Cancelled or closed: @wire may already be gone. */
+	if (line == NULL)
+		return;
+
+	parser = json_parser_new();
+	g_assert_true(json_parser_load_from_data(parser, line, -1, NULL));
+	envelope = json_node_get_object(json_parser_get_root(parser));
+	kind = json_object_get_string_member(envelope, "kind");
+
+	if (g_strcmp0(kind, "chat.typing") == 0) {
+		payload = json_object_get_object_member(envelope, "payload");
+		g_ptr_array_add(wire->frames, g_strdup_printf("typing:%s",
+			json_object_get_boolean_member(payload, "typing")
+				? "true" : "false"));
+	} else if (g_strcmp0(kind, "chat.message_out") == 0) {
+		payload = json_object_get_object_member(envelope, "payload");
+		g_ptr_array_add(wire->frames, g_strdup_printf("message:%s",
+			json_object_get_string_member(payload, "body")));
+		wire->messages++;
+	}
+
+	read_next_line(wire);
+}
+
+static void
+read_next_line(Wire *wire)
+{
+	g_data_input_stream_read_line_async(wire->input, G_PRIORITY_DEFAULT,
+		wire->cancellable, on_line, wire);
+}
+
+static gboolean
+on_incoming(
+	GSocketService    *service,
+	GSocketConnection *connection,
+	GObject           *source,
+	gpointer           user_data
+){
+	Wire *wire = (Wire *)user_data;
+
+	(void)service;
+	(void)source;
+
+	wire->accepted = g_object_ref(connection);
+	wire->input = g_data_input_stream_new(
+		g_io_stream_get_input_stream(G_IO_STREAM(connection)));
+	read_next_line(wire);
+
+	return TRUE;
+}
+
+/* Drive the loop until @done or ten seconds have passed. */
+#define PUMP_UNTIL(done) \
+	do { \
+		gint64 deadline = g_get_monotonic_time() + 10 * G_USEC_PER_SEC; \
+		while (!(done) && g_get_monotonic_time() < deadline) { \
+			g_main_context_iteration(NULL, FALSE); \
+			g_usleep(1000); \
+		} \
+		g_assert_true(done); \
+	} while (0)
+
+/*
+ * Run one turn whose stub CLI prints @stream, and compare the typing and
+ * message frames it produced against @expected.
+ */
+static void
+run_turn(
+	const gchar        *name,
+	const gchar        *stream,
+	const gchar *const *expected
+){
+	Wire wire = { 0 };
+	g_autofree gchar *stream_path = NULL;
+	g_autofree gchar *script_path = NULL;
+	g_autofree gchar *script = NULL;
+	g_autofree gchar *config_path = NULL;
+	g_autofree gchar *config = NULL;
+	g_autoptr(GSocketAddress) address = NULL;
+	g_autoptr(LcApp) app = NULL;
+	g_autoptr(GError) error = NULL;
+	GOutputStream *out;
+	const gchar *inbound =
+		"{\"v\":1,\"kind\":\"chat.message_in\",\"payload\":{"
+		"\"room_id\":\"standup\",\"sender\":\"zach\",\"body\":\"go\"}}\n";
+	guint expected_messages = 0;
+	guint i;
+
+	for (i = 0; expected[i] != NULL; i++) {
+		if (g_str_has_prefix(expected[i], "message:"))
+			expected_messages++;
+	}
+
+	stream_path = g_strdup_printf("%s/%s.jsonl", test_dir, name);
+	script_path = g_strdup_printf("%s/%s.sh", test_dir, name);
+	script = g_strdup_printf("#!/bin/sh\ncat '%s'\n", stream_path);
+	g_assert_true(g_file_set_contents(stream_path, stream, -1, NULL));
+	g_assert_true(g_file_set_contents(script_path, script, -1, NULL));
+	g_assert_cmpint(g_chmod(script_path, 0700), ==, 0);
+	g_setenv("GROK_PATH", script_path, TRUE);
+
+	wire.socket_path = g_strdup_printf("%s/%s.sock", test_dir, name);
+	wire.frames = g_ptr_array_new_with_free_func(g_free);
+	wire.cancellable = g_cancellable_new();
+	wire.service = g_socket_service_new();
+	address = g_unix_socket_address_new(wire.socket_path);
+	g_socket_listener_add_address(G_SOCKET_LISTENER(wire.service), address,
+		G_SOCKET_TYPE_STREAM, G_SOCKET_PROTOCOL_DEFAULT, NULL, NULL,
+		&error);
+	g_assert_no_error(error);
+	g_signal_connect(wire.service, "incoming", G_CALLBACK(on_incoming),
+		&wire);
+	g_socket_service_start(wire.service);
+
+	config_path = g_strdup_printf("%s/%s.yaml", test_dir, name);
+	config = g_strdup_printf(
+		"agent:\n"
+		"  name: chief\n"
+		"  workspace: %s\n"
+		"ai:\n"
+		"  provider: grok-build\n"
+		"  model: grok-4.7\n"
+		"channels:\n"
+		"  clawtilla:\n"
+		"    enabled: true\n"
+		"    socket: %s\n"
+		"    agent_id: chief\n",
+		test_dir, wire.socket_path);
+	g_assert_true(g_file_set_contents(config_path, config, -1, NULL));
+
+	app = lc_app_new_embedded(config_path, NULL, NULL);
+	g_assert_true(lc_app_start_embedded(app, &error));
+	g_assert_no_error(error);
+
+	PUMP_UNTIL(wire.accepted != NULL);
+
+	out = g_io_stream_get_output_stream(G_IO_STREAM(wire.accepted));
+	g_assert_true(g_output_stream_write_all(out, inbound, strlen(inbound),
+		NULL, NULL, &error));
+
+	PUMP_UNTIL(wire.messages >= expected_messages);
+
+	for (i = 0; expected[i] != NULL; i++) {
+		g_assert_cmpuint(i, <, wire.frames->len);
+		g_assert_cmpstr(g_ptr_array_index(wire.frames, i), ==, expected[i]);
+	}
+	g_assert_cmpuint(wire.frames->len, ==, i);
+
+	lc_app_stop_embedded(app);
+	g_cancellable_cancel(wire.cancellable);
+	g_socket_service_stop(wire.service);
+	g_clear_object(&wire.service);
+	g_clear_object(&wire.input);
+	g_clear_object(&wire.accepted);
+	g_clear_object(&wire.cancellable);
+	g_clear_pointer(&wire.frames, g_ptr_array_unref);
+	g_free(wire.socket_path);
+}
+
+/* typing=false comes after part N-1 and before part N. */
+static void
+test_typing_stops_before_the_last_part(void)
+{
+	static const gchar *const expected[] = {
+		"typing:true",
+		"message:let me look",
+		"message:found it",
+		"typing:false",
+		"message:all done",
+		NULL
+	};
+
+	run_turn("split",
+		STUB_TEXT("let me look") STUB_TOOL
+		STUB_TEXT("found it") STUB_TOOL
+		STUB_TEXT("all done") STUB_RESULT,
+		expected);
+}
+
+/* A reply sent whole: typing=false, then the message. */
+static void
+test_typing_stops_before_a_whole_reply(void)
+{
+	static const gchar *const expected[] = {
+		"typing:true",
+		"typing:false",
+		"message:all done",
+		NULL
+	};
+
+	run_turn("whole", STUB_TEXT("all done") STUB_RESULT, expected);
+}
+
+int
+main(int argc, char *argv[])
+{
+	g_autofree gchar *dir = g_dir_make_tmp("lc-parts-XXXXXX", NULL);
+
+	/* The app writes sessions and state; keep all of it out of $HOME.
+	 * Before g_test_init(), since GLib caches these on first use. */
+	g_setenv("HOME", dir, TRUE);
+	g_setenv("XDG_CONFIG_HOME", dir, TRUE);
+	g_setenv("XDG_DATA_HOME", dir, TRUE);
+	g_setenv("XDG_STATE_HOME", dir, TRUE);
+	g_setenv("XDG_CACHE_HOME", dir, TRUE);
+	test_dir = dir;
+
+	g_test_init(&argc, &argv, NULL);
+
+	g_test_add_func("/reply-parts/typing-stops-before-the-last-part",
+		test_typing_stops_before_the_last_part);
+	g_test_add_func("/reply-parts/typing-stops-before-a-whole-reply",
+		test_typing_stops_before_a_whole_reply);
+
+	return g_test_run();
+}

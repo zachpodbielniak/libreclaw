@@ -1299,6 +1299,20 @@ turn_typing_stop(
     turn_typing_free(tt);
 }
 
+typedef struct {
+    LcApp     *app;
+    LcSession *session;
+} TurnTypingRef;
+
+/* lc_channel_send_reply()'s hook: typing stops as the last part goes. */
+static void
+on_reply_last_part(gpointer user_data)
+{
+    TurnTypingRef *ref = (TurnTypingRef *)user_data;
+
+    turn_typing_stop(ref->app, ref->session);
+}
+
 /* ------------------------------------------------------------------ */
 /* Steering                                                            */
 /* ------------------------------------------------------------------ */
@@ -9136,8 +9150,14 @@ on_process_message_finish(
         goto out;
     }
 
-    /* Stop the turn's typing indicator -- response is ready or failed */
-    turn_typing_stop(app, session);
+    /*
+     * With no reply to send -- the turn failed, or wrote no text -- the
+     * typing indicator stops here.  With one, it stays up until the
+     * reply's last part goes out, so a host does not settle on the first;
+     * every path below that ends without sending stops it itself.
+     */
+    if (outbound == NULL)
+        turn_typing_stop(app, session);
 
     /* Stop progress timer */
     stop_progress_timer(data);
@@ -9282,6 +9302,7 @@ on_process_message_finish(
 
             if (outbound == NULL) {
                 g_debug("Outbound message suppressed by filter plugin");
+                turn_typing_stop(app, session);
                 goto out;
             }
         }
@@ -9300,6 +9321,7 @@ on_process_message_finish(
 
         if (outbound == NULL) {
             g_info("Outbound message suppressed by podomation filter");
+            turn_typing_stop(app, session);
             goto out;
         }
     }
@@ -9480,6 +9502,7 @@ on_process_message_finish(
     if (channel == NULL) {
         g_warning("Originating channel '%s' no longer registered",
                   data->channel_id);
+        turn_typing_stop(app, session);
         goto out;
     }
 
@@ -9536,8 +9559,14 @@ on_process_message_finish(
                                        "session_response", evt);
     }
 
-    if (!app_reply_as_reaction(data, channel, outbound))
-        lc_channel_send_reply(channel, outbound);
+    if (app_reply_as_reaction(data, channel, outbound)) {
+        turn_typing_stop(app, session);
+    } else {
+        TurnTypingRef typing = { app, session };
+
+        lc_channel_send_reply(channel, outbound, on_reply_last_part,
+                              &typing);
+    }
 
     /* Usage accounting: persist tokens + cost for this turn. */
     lc_app_record_turn_usage(app, session, data->channel_id, data->room_id);

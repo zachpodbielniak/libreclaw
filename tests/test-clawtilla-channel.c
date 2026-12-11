@@ -685,7 +685,7 @@ test_split_reply_is_numbered(void)
     for (i = 0; i < G_N_ELEMENTS(parts); i++)
         lc_outbound_message_add_segment(reply, parts[i], NULL);
 
-    lc_channel_send_reply(LC_CHANNEL(channel), reply);
+    lc_channel_send_reply(LC_CHANNEL(channel), reply, NULL, NULL);
 
     for (i = 0; i < G_N_ELEMENTS(parts); i++) {
         g_autoptr(JsonObject) envelope = read_frame(&fixture, NULL);
@@ -745,7 +745,8 @@ test_unsplit_reply_is_not_numbered(void)
         g_autoptr(JsonObject) envelope = NULL;
         JsonObject *payload;
 
-        lc_channel_send_reply(LC_CHANNEL(channel), replies[i]);
+        lc_channel_send_reply(LC_CHANNEL(channel), replies[i], NULL,
+                              NULL);
         envelope = read_frame(&fixture, NULL);
         payload = json_object_get_object_member(envelope, "payload");
 

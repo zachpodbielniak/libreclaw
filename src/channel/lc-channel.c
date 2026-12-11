@@ -394,8 +394,10 @@ channel_segments_match_body(LcOutboundMessage *msg)
  */
 void
 lc_channel_send_reply(
-    LcChannel         *self,
-    LcOutboundMessage *reply
+    LcChannel            *self,
+    LcOutboundMessage    *reply,
+    LcChannelLastPartFunc before_last,
+    gpointer              user_data
 ){
     GPtrArray *segments;
     guint si;
@@ -408,6 +410,9 @@ lc_channel_send_reply(
     if (segments == NULL || segments->len < 2 ||
         !channel_segments_match_body(reply))
     {
+        if (before_last != NULL)
+            before_last(user_data);
+
         lc_channel_send_message_async(self, reply, NULL, NULL, NULL);
         return;
     }
@@ -447,6 +452,9 @@ lc_channel_send_reply(
             /* ...and so does a failed turn's mark. */
             lc_outbound_message_set_failure(part,
                 lc_outbound_message_get_failure(reply));
+
+            if (before_last != NULL)
+                before_last(user_data);
         }
 
         lc_channel_send_message_async(self, part, NULL, NULL, NULL);

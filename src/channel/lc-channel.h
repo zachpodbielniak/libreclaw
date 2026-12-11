@@ -233,9 +233,24 @@ void          lc_channel_send_message_async(LcChannel          *self,
                                             gpointer            data);
 
 /**
+ * LcChannelLastPartFunc:
+ * @user_data: the data given to lc_channel_send_reply()
+ *
+ * Called by lc_channel_send_reply() immediately before it sends the
+ * message that completes a reply.
+ *
+ * Since: 0.32.4
+ */
+typedef void (*LcChannelLastPartFunc)(gpointer user_data);
+
+/**
  * lc_channel_send_reply:
  * @self: an object implementing #LcChannel
  * @reply: the whole reply to a turn
+ * @before_last: (nullable) (scope call) (closure user_data): called once,
+ *   immediately before the last part is sent, or before @reply when it is
+ *   sent whole; the place to stop a typing indicator
+ * @user_data: data for @before_last
  *
  * Sends a reply, as one message per segment when it is made of more than
  * one thing the model wrote and the segments still add up to its body,
@@ -247,8 +262,10 @@ void          lc_channel_send_message_async(LcChannel          *self,
  *
  * Since: 0.32.4
  */
-void          lc_channel_send_reply(LcChannel         *self,
-                                    LcOutboundMessage *reply);
+void          lc_channel_send_reply(LcChannel            *self,
+                                    LcOutboundMessage    *reply,
+                                    LcChannelLastPartFunc before_last,
+                                    gpointer              user_data);
 
 /**
  * lc_channel_send_message_finish:

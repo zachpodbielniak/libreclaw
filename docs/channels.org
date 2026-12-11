@@ -454,6 +454,11 @@ reply sent whole. The clawtilla channel puts them on =chat.message_out= (see
 [[file:bridge.org][bridge.org]]). =lc_channel_send_reply()= is the call that does the
 splitting.
 
+The typing indicator stays up while the earlier parts go out and stops
+immediately before the last one (since 0.32.4), through the
+=before_last= callback of =lc_channel_send_reply()=. A reply sent whole, and a
+failed turn's error, stop it just before the one message.
+
 Whether a provider produces more than one text block is the provider's
 decision --- see =ai_cli_client_set_splits_text_at_tool_use()= in ai-glib,
 which =grok-build= opts into and the others do not.
