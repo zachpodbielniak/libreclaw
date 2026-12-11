@@ -34,6 +34,13 @@ void lc_session_manager_test_wait_save_worker_idle(void);
  */
 void lc_session_manager_test_set_store_delay_ms(guint delay_ms);
 
+/*
+ * Next shutdown barrier waits this many milliseconds instead of the
+ * default.  0 restores the default.  The synchronous load keeps its
+ * own bound and does not read this.
+ */
+void lc_session_manager_test_set_shutdown_bound_ms(guint bound_ms);
+
 /* Jobs queued and not yet finished, including a barrier. */
 guint lc_session_manager_test_store_inflight(void);
 

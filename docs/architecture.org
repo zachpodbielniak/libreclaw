@@ -279,7 +279,11 @@ The routing and session paths pass session keys as plain strings. Since 0.30.18 
   on the connection serialises a single API call; it does not keep a
   transaction private.  Shutdown waits for the queued writes and then
   writes one synchronous save, so the last park is not dropped when the
-  process exits.  That wait runs only while the process is exiting.
+  process exits.  A wait that expires logs how many jobs are still queued
+  and continues; it does not abort the process.  That wait runs only
+  while the process is exiting.  The stored generation floor is read on
+  the worker during the load and applied on the owning thread, so a park
+  does not query the database.
 - Periodic reap timer (every 60 seconds) for expired sessions
 - Persistence to/from =sessions.yaml= via yaml-glib (enriched format with conversation metadata: sender, channel, room, prompt preview, creation time, last activity)
 - Session archive for closed sessions (archive/restore/remove)

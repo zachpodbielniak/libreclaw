@@ -81,6 +81,7 @@ static void
 store_test_begin(void)
 {
     lc_session_manager_test_set_store_delay_ms(0);
+    lc_session_manager_test_set_shutdown_bound_ms(0);
     lc_session_manager_test_pause_save_worker(FALSE);
     lc_session_manager_test_release_save_worker();
     lc_session_manager_test_wait_save_worker_idle();
@@ -97,6 +98,7 @@ static void
 store_test_end(void)
 {
     lc_session_manager_test_set_store_delay_ms(0);
+    lc_session_manager_test_set_shutdown_bound_ms(0);
     lc_session_manager_test_pause_save_worker(FALSE);
     lc_session_manager_test_release_save_worker();
     lc_session_manager_test_wait_save_worker_idle();
@@ -621,6 +623,190 @@ test_shutdown_db(void)
     remove_temp_dir(dir);
 }
 
+/*
+ * A database whose stored floor is in the future.  The startup load
+ * reads that floor on the worker.  The first park after the load must
+ * hand out a generation above it, and that bump must not call
+ * persist_generation_floor on this thread.
+ */
+#define FUTURE_FLOOR ((gint64)9000000000000000000)
+
+typedef struct _FakeDbFuture      FakeDbFuture;
+typedef struct _FakeDbFutureClass FakeDbFutureClass;
+
+struct _FakeDbFuture {
+    GObject  parent_instance;
+    GThread *caller;
+    gint     floor_calls;
+    gint     caller_hits;
+    gint64   parked_generation;
+    gboolean parked;
+};
+
+struct _FakeDbFutureClass {
+    GObjectClass parent_class;
+};
+
+static void fake_db_future_iface_init(LcDatabaseInterface *iface);
+
+G_DEFINE_TYPE_WITH_CODE(FakeDbFuture, fake_db_future, G_TYPE_OBJECT,
+                        G_IMPLEMENT_INTERFACE(LC_TYPE_DATABASE,
+                                              fake_db_future_iface_init))
+
+static void
+fake_db_future_init(FakeDbFuture *self)
+{
+    self->caller = NULL;
+    self->floor_calls = 0;
+    self->caller_hits = 0;
+    self->parked_generation = 0;
+    self->parked = FALSE;
+}
+
+static void
+fake_db_future_class_init(FakeDbFutureClass *klass)
+{
+    (void)klass;
+}
+
+static gboolean
+fake_future_is_open(LcDatabase *base)
+{
+    (void)base;
+    return TRUE;
+}
+
+static GPtrArray *
+fake_future_load_sessions(LcDatabase *base, GError **error)
+{
+    (void)base;
+    (void)error;
+    return g_ptr_array_new_with_free_func((GDestroyNotify)lc_db_session_free);
+}
+
+static GPtrArray *
+fake_future_load_archived(LcDatabase *base, GError **error)
+{
+    (void)base;
+    (void)error;
+    return g_ptr_array_new_with_free_func(
+        (GDestroyNotify)lc_db_archived_session_free);
+}
+
+static gboolean
+fake_future_floor(LcDatabase *base, gint64 *generation, GError **error)
+{
+    FakeDbFuture *self = (FakeDbFuture *)base;
+
+    (void)error;
+    self->floor_calls++;
+    if (self->caller != NULL && g_thread_self() == self->caller)
+        self->caller_hits++;
+    *generation = FUTURE_FLOOR;
+    return TRUE;
+}
+
+static gboolean
+fake_future_deactivate(LcDatabase *base, const gchar *session_key,
+                       gint64 generation, GError **error)
+{
+    FakeDbFuture *self = (FakeDbFuture *)base;
+
+    (void)session_key;
+    (void)error;
+    self->parked_generation = generation;
+    self->parked = TRUE;
+    return TRUE;
+}
+
+static void
+fake_db_future_iface_init(LcDatabaseInterface *iface)
+{
+    iface->is_open = fake_future_is_open;
+    iface->load_sessions = fake_future_load_sessions;
+    iface->load_archived_sessions = fake_future_load_archived;
+    iface->persist_generation_floor = fake_future_floor;
+    iface->deactivate_session_generation = fake_future_deactivate;
+}
+
+static void
+test_floor_future(void)
+{
+    FakeDbFuture                *db;
+    g_autoptr(LcSessionManager)  mgr = NULL;
+    Beat                         beat;
+    gint                         calls_after_load;
+
+    store_test_begin();
+    memset(&beat, 0, sizeof(beat));
+    mgr = create_test_manager(10);
+    db = g_object_new(fake_db_future_get_type(), NULL);
+    db->caller = g_thread_self();
+    lc_session_manager_set_database(mgr, LC_DATABASE(db));
+
+    lc_session_manager_startup_load_async(mgr, LC_DATABASE(db), NULL, FALSE,
+                                          NULL, on_startup_loaded, &beat);
+    while (!beat.settled)
+        g_main_context_iteration(NULL, TRUE);
+
+    g_assert_no_error(beat.load_error);
+    g_assert_true(beat.load_ok);
+    g_clear_error(&beat.load_error);
+
+    /*
+     * The load itself read the floor, on the worker.  A bump that
+     * still queries on this thread shows up in caller_hits.
+     */
+    g_assert_cmpint(db->floor_calls, >=, 1);
+    g_assert_cmpint(db->caller_hits, ==, 0);
+    calls_after_load = db->floor_calls;
+
+    give_id(mgr, "room-floor", "uuid-floor");
+    lc_session_manager_remove(mgr, "room-floor");
+    lc_session_manager_test_wait_save_worker_idle();
+
+    g_assert_cmpint(db->floor_calls, ==, calls_after_load);
+    g_assert_cmpint(db->caller_hits, ==, 0);
+    g_assert_true(db->parked);
+    g_assert_true(db->parked_generation > FUTURE_FLOOR);
+
+    g_object_unref(db);
+    store_test_end();
+}
+
+/*
+ * A real save is queued with a delay longer than the shutdown bound.
+ * A barrier does not take that delay, so flush returns as soon as the
+ * bound passes while the save is still on the worker.  da33d70 aborts
+ * from g_error on that path.  The fixed path warns and returns.
+ */
+static void
+test_shutdown_timeout(void)
+{
+    g_autoptr(LcSessionManager) mgr = NULL;
+    g_autofree gchar           *dir = NULL;
+
+    store_test_begin();
+    dir = create_temp_dir();
+    mgr = create_test_manager(10);
+    lc_session_manager_set_persist_dir(mgr, dir);
+    give_id(mgr, "room-a", "uuid-timeout");
+
+    lc_session_manager_test_set_store_delay_ms(400);
+    lc_session_manager_test_set_shutdown_bound_ms(50);
+    lc_session_manager_save_sessions_async(mgr, NULL, NULL, NULL);
+
+    g_test_expect_message("LibreClaw", G_LOG_LEVEL_WARNING, "*still queued*");
+    lc_session_manager_flush_store(mgr);
+    g_test_assert_expected_messages();
+
+    lc_session_manager_test_set_store_delay_ms(0);
+    lc_session_manager_test_set_shutdown_bound_ms(0);
+    lc_session_manager_test_wait_save_worker_idle();
+    store_test_end();
+    remove_temp_dir(dir);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -638,6 +824,9 @@ main(int argc, char **argv)
     g_test_add_func("/session/store-worker/order-db", test_order_db);
     g_test_add_func("/session/store-worker/shutdown-yaml", test_shutdown_yaml);
     g_test_add_func("/session/store-worker/shutdown-db", test_shutdown_db);
+    g_test_add_func("/session/store-worker/floor-future", test_floor_future);
+    g_test_add_func("/session/store-worker/shutdown-timeout",
+                    test_shutdown_timeout);
 
     return g_test_run();
 }

@@ -639,8 +639,9 @@ lc_session_manager_save_sessions_finish(
  * session with its AI session ID for resume support.  The read runs
  * on the session store worker.  This call blocks until that read has
  * been applied and any follow-up park write it queued has landed.
- * The daemon does not use it: see
- * lc_session_manager_load_sessions_async().  The CLI does.
+ * Each of those waits is 10 seconds.  Past that this returns %FALSE
+ * with %LC_ERROR_CONFIG_IO and does not abort.  The daemon does not
+ * use it: see lc_session_manager_load_sessions_async().  The CLI does.
  *
  * Returns: %TRUE on success, %FALSE on error
  */

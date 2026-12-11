@@ -3038,6 +3038,23 @@ fake_floor_is_open(LcDatabase *base)
     return TRUE;
 }
 
+static GPtrArray *
+fake_floor_load_sessions(LcDatabase *base, GError **error)
+{
+    (void)base;
+    (void)error;
+    return g_ptr_array_new_with_free_func((GDestroyNotify)lc_db_session_free);
+}
+
+static GPtrArray *
+fake_floor_load_archived(LcDatabase *base, GError **error)
+{
+    (void)base;
+    (void)error;
+    return g_ptr_array_new_with_free_func(
+        (GDestroyNotify)lc_db_archived_session_free);
+}
+
 static gboolean
 fake_floor_read(LcDatabase *base, gint64 *generation, GError **error)
 {
@@ -3098,6 +3115,8 @@ static void
 fake_db_floor_fail_iface_init(LcDatabaseInterface *iface)
 {
     iface->is_open = fake_floor_is_open;
+    iface->load_sessions = fake_floor_load_sessions;
+    iface->load_archived_sessions = fake_floor_load_archived;
     iface->persist_generation_floor = fake_floor_read;
     iface->deactivate_session_generation = fake_floor_deactivate;
     iface->save_session_generation = fake_floor_save_gen;
@@ -3116,26 +3135,26 @@ test_floor_read_failure_stays_monotonic(void)
     lc_session_manager_set_database(mgr, LC_DATABASE(db));
     before = g_get_real_time();
 
-    s = lc_session_manager_get_or_create(mgr, "room-a");
-    g_assert_nonnull(s);
-    lc_session_set_ai_session_id(s, "uuid-a");
     /*
-     * save_sessions bumps before it logs.  remove() logs "Session
-     * removed" first, and that info does not match the expected
-     * warning, so the expectation wraps the save.  A second warning
-     * from the remove is fatal: the test suite treats an unexpected
-     * warning as a failure, which is the "warn once" check.
+     * The floor read is the load, on the worker.  It warns once.
+     * save and remove bump without another read and without another
+     * warning.  An unexpected warning fails the suite.
      */
     g_test_expect_message("LibreClaw", G_LOG_LEVEL_WARNING,
                           "*Could not read the persist generation*");
-    g_assert_true(lc_session_manager_save_sessions(mgr, NULL));
+    g_assert_true(lc_session_manager_load_sessions(mgr, NULL));
     g_test_assert_expected_messages();
+    g_assert_cmpint(db->floor_calls, ==, 1);
+
+    s = lc_session_manager_get_or_create(mgr, "room-a");
+    g_assert_nonnull(s);
+    lc_session_set_ai_session_id(s, "uuid-a");
+    g_assert_true(lc_session_manager_save_sessions(mgr, NULL));
 
     lc_session_manager_remove(mgr, "room-a");
-    /* floor_calls is the caller's bump. The generation is the worker's write. */
     lc_session_manager_test_wait_save_worker_idle();
 
-    g_assert_cmpint(db->floor_calls, >=, 2);
+    g_assert_cmpint(db->floor_calls, ==, 1);
     g_assert_true(db->deactivated_generation > before);
 
     g_object_unref(db);

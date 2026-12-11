@@ -135,8 +135,9 @@ struct _LcSessionManager
      * Persist generation.  Allocated on this thread, in call order.
      * A deactivation taken after a snapshot has a greater generation
      * than that snapshot, and the write keeps the greater one.
-     * Loaded from the database once, so a restart does not hand out
-     * a generation the database has already passed.
+     * The floor is read on the store worker during the load and
+     * applied here, so a restart does not hand out a generation
+     * the database has already passed.
      */
     gint64          persist_generation;
 
@@ -148,7 +149,6 @@ struct _LcSessionManager
     gint64           held_reset;
     gchar           *held_message;
     gboolean        persist_generation_loaded;
-    gboolean        persist_generation_warned;
     LcFileGate      file_gate;
 
     /*
@@ -287,7 +287,7 @@ static guint sm_signals[N_SM_SIGNALS];
 
 G_DEFINE_FINAL_TYPE(LcSessionManager, lc_session_manager, G_TYPE_OBJECT)
 
-static void store_barrier_wait(void);
+static void store_barrier_wait_shutdown(void);
 static void store_enqueue_deactivate(LcDatabase *database,
                                      const gchar *key,
                                      gint64 generation);
@@ -360,7 +360,7 @@ lc_session_manager_dispose(GObject *object)
      * returned.  Waiting is shutdown only: the worker does not need
      * this thread, and a request path must not call this.
      */
-    store_barrier_wait();
+    store_barrier_wait_shutdown();
     g_clear_object(&self->database);
 
     G_OBJECT_CLASS(lc_session_manager_parent_class)->dispose(object);
@@ -2185,12 +2185,13 @@ lc_session_manager_set_database(
         self->database = g_object_ref(db);
 
     /*
-     * The next bump reads this database.  The in-memory counter is
-     * kept: a floor below it must not hand out an older generation.
-     * A new database may warn again if that read fails.
+     * The in-memory counter is kept.  A later load applies the new
+     * database's floor with max(), so a floor below this counter
+     * does not hand out an older generation.  Bump does not read
+     * the database.  Attaching a database must not forget a floor
+     * the load already applied: the yaml startup path applies, then
+     * attaches.
      */
-    self->persist_generation_loaded = FALSE;
-    self->persist_generation_warned = FALSE;
 }
 
 /* ========================================================================= */
@@ -2345,46 +2346,22 @@ row_past_timeout(LcSessionManager *self, const LcDbSession *row)
 
 /*
  * Next persist generation, in the order this thread called it.
- * The database floor is one statement, with no application lock held
- * around it by this function.  The counter handed out is one past
- * the greatest of the in-memory value, the stored floor, and the
- * wall clock in microseconds.  A failed floor read used to leave the
- * counter near zero: every later write lost the compare and still
- * returned success, so a deactivation never landed.  The wall clock
- * stays above generations this process has stored.  The read is
- * retried on the next bump, and the warning is once per database.
- * A clock step back does not go below a generation already handed out.
+ * The stored floor is applied when a load is applied, from a read
+ * the worker already did.  This function does not touch the database.
+ * Before that apply, the counter is the wall clock.  Delivery does
+ * not run until the load has been applied, and the apply still takes
+ * the max, so a future floor wins for the next bump.  Once the floor
+ * has been applied, only increment: a clock step back must not go
+ * below a generation already handed out.
  */
 static gint64
 session_bump_generation(LcSessionManager *self)
 {
     gint64 base;
+    gint64 now;
 
     base = self->persist_generation;
-
-    if (self->database != NULL &&
-        lc_database_is_open(self->database) &&
-        !self->persist_generation_loaded)
-    {
-        gint64  floor = 0;
-        gint64  now;
-        GError *error = NULL;
-
-        if (lc_database_persist_generation_floor(self->database,
-                                                 &floor, &error)) {
-            if (floor > base)
-                base = floor;
-            self->persist_generation_loaded = TRUE;
-        } else {
-            if (!self->persist_generation_warned) {
-                g_warning("Could not read the persist generation: %s",
-                          error != NULL ? error->message
-                                        : "unknown error");
-                self->persist_generation_warned = TRUE;
-            }
-            g_clear_error(&error);
-        }
-
+    if (!self->persist_generation_loaded) {
         now = g_get_real_time();
         if (now > base)
             base = now;
@@ -2416,9 +2393,9 @@ session_deactivate_row(LcSessionManager *self, const gchar *key)
      * The generation is taken here, on the thread that owns the
      * manager, so a snapshot queued after this forgets a smaller one.
      * The worker writes that pair.  It does not read the hash tables.
-     * The floor SELECT inside the first bump is still this thread;
-     * moving it would hand out a generation before the stored floor
-     * was known.
+     * The stored floor was applied when the load finished.  This bump
+     * does not touch the database.  A bump before that apply uses the
+     * wall clock, and the apply still takes the max.
      */
     generation = session_bump_generation(self);
     store_enqueue_deactivate(self->database, key, generation);
@@ -2610,6 +2587,8 @@ typedef struct {
     gboolean   from_database;
     gboolean   migrate_failed;
     gchar     *origin;
+    gboolean   have_floor;
+    gint64     floor;
 } LoadResult;
 
 static void
@@ -2765,6 +2744,31 @@ store_parse_yaml(const gchar *filepath,
 }
 
 /*
+ * Highest generation already stored.  A failed read warns and leaves
+ * have_floor clear: the load still succeeds, and the apply falls
+ * back to the wall clock.  No read when there is no open database.
+ */
+static void
+store_read_floor(LoadResult *result, LcDatabase *database)
+{
+    gint64  floor = 0;
+    GError *error = NULL;
+
+    if (database == NULL || !lc_database_is_open(database))
+        return;
+
+    if (!lc_database_persist_generation_floor(database, &floor, &error)) {
+        g_warning("Could not read the persist generation: %s",
+                  error != NULL ? error->message : "unknown error");
+        g_clear_error(&error);
+        return;
+    }
+
+    result->have_floor = TRUE;
+    result->floor = floor;
+}
+
+/*
  * Read the store into @result.  @database and @persist_dir are the
  * worker's copies.  An empty database plus sessions.yaml, when
  * migration is allowed, becomes a YAML read and from_yaml is set so
@@ -2810,8 +2814,10 @@ store_fill_load(LoadResult  *result,
             result->origin = g_strdup(yaml_path);
             parsed = store_parse_yaml(yaml_path, result->sessions,
                                       result->archived, error);
-            if (parsed)
+            if (parsed) {
                 result->migrate_failed = FALSE;
+                store_read_floor(result, database);
+            }
             return parsed;
         }
 
@@ -2830,6 +2836,7 @@ store_fill_load(LoadResult  *result,
 
         result->from_database = TRUE;
         result->origin = g_strdup("database");
+        store_read_floor(result, database);
         return TRUE;
     }
 
@@ -2841,6 +2848,29 @@ store_fill_load(LoadResult  *result,
     result->origin = g_strdup(yaml_path);
     return store_parse_yaml(yaml_path, result->sessions,
                             result->archived, error);
+}
+
+/*
+ * The worker's floor, the counter already handed out, and the wall
+ * clock.  The greatest of those is the base for the next bump.
+ * have_floor clear (yaml only, or the read failed) still marks the
+ * counter loaded, so a later bump does not query the database.
+ * Runs before restore: a cap drop during restore bumps above this.
+ */
+static void
+session_apply_persist_floor(LcSessionManager *self, LoadResult *result)
+{
+    gint64 base;
+    gint64 now;
+
+    base = self->persist_generation;
+    if (result->have_floor && result->floor > base)
+        base = result->floor;
+    now = g_get_real_time();
+    if (now > base)
+        base = now;
+    self->persist_generation = base;
+    self->persist_generation_loaded = TRUE;
 }
 
 /*
@@ -2858,6 +2888,7 @@ session_apply_load_result(LcSessionManager *self, LoadResult *result)
     if (result == NULL)
         return;
 
+    session_apply_persist_floor(self, result);
     self->storage_dropped = FALSE;
     if (result->sessions != NULL) {
         n_sessions = result->sessions->len;
@@ -2919,6 +2950,7 @@ static gboolean save_worker_reached;
 static gboolean save_worker_release;
 static guint    save_worker_inflight;
 static gint     store_delay_ms;
+static gint     store_shutdown_bound_ms;
 
 static void
 save_worker_note_queued(void)
@@ -3049,6 +3081,16 @@ lc_session_manager_test_set_store_delay_ms(guint delay_ms)
     g_atomic_int_set(&store_delay_ms, (gint)delay_ms);
 }
 
+/*
+ * Shorten the shutdown barrier.  0 keeps the default.  The
+ * synchronous load does not read this: its bound stays 10 seconds.
+ */
+void
+lc_session_manager_test_set_shutdown_bound_ms(guint bound_ms)
+{
+    g_atomic_int_set(&store_shutdown_bound_ms, (gint)bound_ms);
+}
+
 guint
 lc_session_manager_test_store_inflight(void)
 {
@@ -3141,10 +3183,11 @@ write_sessions_yaml(const gchar *dir,
     root = yaml_mapping_new();
     sessions_map = yaml_mapping_new();
     /*
-     * Informational only.  Load does not read persist_generation.
-     * The file gate remembers the generation it committed, in this
-     * process, and a database seeds its counter from the stored rows.
-     * The key lets a dump show which generation wrote the file.
+     * Informational only.  Load does not read this key.  The file
+     * gate remembers the generation it committed, in this process.
+     * A database floor is read on the store worker during the load
+     * and applied on the owning thread.  The key lets a dump show
+     * which generation wrote the file.
      */
     yaml_mapping_set_int_member(root, "persist_generation", generation);
 
@@ -3304,6 +3347,21 @@ typedef enum {
     STORE_JOB_BARRIER
 } StoreJobKind;
 
+/*
+ * Heap wait shared by a barrier or a synchronous load and the worker.
+ * A timeout sets abandoned and returns without freeing: the worker
+ * still owns the mutex and, for a load, the LoadResult.  The worker
+ * frees both when it sees abandoned.  The waiter frees them only
+ * after done is set.
+ */
+typedef struct {
+    GMutex   mu;
+    GCond    cond;
+    gboolean done;
+    gboolean abandoned;
+    GError  *error;
+} StoreWait;
+
 typedef struct {
     StoreJobKind  kind;
     GTask        *task;
@@ -3313,10 +3371,7 @@ typedef struct {
     gchar        *persist_dir;
     gboolean      allow_yaml_migrate;
     LoadResult   *load;
-    GMutex       *wait_mu;
-    GCond        *wait_cond;
-    gboolean     *wait_done;
-    GError      **wait_error;
+    StoreWait    *wait;
     gchar        *rename_from;
     gchar        *rename_to;
 } StoreJob;
@@ -3342,7 +3397,57 @@ store_job_free(StoreJob *job)
     g_free(job->persist_dir);
     g_free(job->rename_from);
     g_free(job->rename_to);
+    /* wait and load belong to the waiter, or to the worker on abandon. */
     g_free(job);
+}
+
+static StoreWait *
+store_wait_new(void)
+{
+    StoreWait *wait;
+
+    wait = g_new0(StoreWait, 1);
+    g_mutex_init(&wait->mu);
+    g_cond_init(&wait->cond);
+    return wait;
+}
+
+static void
+store_wait_free(StoreWait *wait)
+{
+    if (wait == NULL)
+        return;
+
+    g_clear_error(&wait->error);
+    g_mutex_clear(&wait->mu);
+    g_cond_clear(&wait->cond);
+    g_free(wait);
+}
+
+/*
+ * TRUE when the worker finished.  FALSE when this side abandoned
+ * @wait: the caller must not free it.
+ * A signal that lands as the clock expires is not an abandon.
+ */
+static gboolean
+store_wait_until_done(StoreWait *wait, gint64 bound_us)
+{
+    gint64   end;
+    gboolean timed_out = FALSE;
+
+    end = g_get_monotonic_time() + bound_us;
+    g_mutex_lock(&wait->mu);
+    while (!wait->done) {
+        if (!g_cond_wait_until(&wait->cond, &wait->mu, end)) {
+            if (wait->done)
+                break;
+            wait->abandoned = TRUE;
+            timed_out = TRUE;
+            break;
+        }
+    }
+    g_mutex_unlock(&wait->mu);
+    return !timed_out;
 }
 
 static void
@@ -3392,16 +3497,25 @@ store_do_load(StoreJob *job)
         return;
     }
 
-    g_mutex_lock(job->wait_mu);
+    g_mutex_lock(&job->wait->mu);
+    if (job->wait->abandoned) {
+        g_mutex_unlock(&job->wait->mu);
+        load_result_free(job->load);
+        job->load = NULL;
+        g_clear_error(&error);
+        store_wait_free(job->wait);
+        job->wait = NULL;
+        return;
+    }
     if (!ok) {
         if (error == NULL)
             g_set_error_literal(&error, LC_ERROR, LC_ERROR_CONFIG_IO,
                                 "Session load failed");
-        g_propagate_error(job->wait_error, error);
+        g_propagate_error(&job->wait->error, error);
     }
-    *job->wait_done = TRUE;
-    g_cond_signal(job->wait_cond);
-    g_mutex_unlock(job->wait_mu);
+    job->wait->done = TRUE;
+    g_cond_signal(&job->wait->cond);
+    g_mutex_unlock(&job->wait->mu);
 }
 
 static void
@@ -3456,10 +3570,16 @@ store_execute(StoreJob *job)
         store_do_rename(job);
         break;
     case STORE_JOB_BARRIER:
-        g_mutex_lock(job->wait_mu);
-        *job->wait_done = TRUE;
-        g_cond_signal(job->wait_cond);
-        g_mutex_unlock(job->wait_mu);
+        g_mutex_lock(&job->wait->mu);
+        if (job->wait->abandoned) {
+            g_mutex_unlock(&job->wait->mu);
+            store_wait_free(job->wait);
+            job->wait = NULL;
+            break;
+        }
+        job->wait->done = TRUE;
+        g_cond_signal(&job->wait->cond);
+        g_mutex_unlock(&job->wait->mu);
         break;
     default:
         break;
@@ -3521,55 +3641,82 @@ store_enqueue_deactivate(LcDatabase *database,
     store_submit(job);
 }
 
-static void
-store_barrier_wait(void)
+#define STORE_SYNC_BOUND_US     ((gint64)10 * G_TIME_SPAN_SECOND)
+#define STORE_SHUTDOWN_BOUND_US ((gint64)60 * G_TIME_SPAN_SECOND)
+
+static gint64
+store_shutdown_bound_us(void)
 {
-    StoreJob *job;
-    GMutex    mu;
-    GCond     cond;
-    gboolean  done = FALSE;
-    gint64    end;
+    gint ms;
+
+    ms = g_atomic_int_get(&store_shutdown_bound_ms);
+    if (ms > 0)
+        return (gint64)ms * G_TIME_SPAN_MILLISECOND;
+    return STORE_SHUTDOWN_BOUND_US;
+}
+
+/*
+ * TRUE when every job queued so far has finished.  FALSE on timeout:
+ * the barrier job is abandoned for the worker to free, and @still
+ * (when non-NULL) is how many jobs were still in flight, including
+ * this barrier.  The count is taken after the wait mutex is released.
+ */
+static gboolean
+store_barrier_wait_bound(gint64 bound_us, guint *still)
+{
+    StoreJob  *job;
+    StoreWait *wait;
 
     if (store_thread_self != NULL && g_thread_self() == store_thread_self) {
         g_warning("session store barrier called on the store thread");
-        return;
+        return TRUE;
     }
 
     /* Nothing has ever been queued. */
     if (store_queue == NULL)
-        return;
+        return TRUE;
 
-    g_mutex_init(&mu);
-    g_cond_init(&cond);
-
+    wait = store_wait_new();
     job = g_new0(StoreJob, 1);
     job->kind = STORE_JOB_BARRIER;
-    job->wait_mu = &mu;
-    job->wait_cond = &cond;
-    job->wait_done = &done;
+    job->wait = wait;
     store_submit(job);
 
-    end = g_get_monotonic_time() + 10 * G_TIME_SPAN_SECOND;
-    g_mutex_lock(&mu);
-    while (!done) {
-        if (!g_cond_wait_until(&cond, &mu, end)) {
-            g_mutex_unlock(&mu);
-            g_mutex_clear(&mu);
-            g_cond_clear(&cond);
-            g_error("timed out waiting for the session store");
-            return;
-        }
+    if (store_wait_until_done(wait, bound_us)) {
+        store_wait_free(wait);
+        return TRUE;
     }
-    g_mutex_unlock(&mu);
-    g_mutex_clear(&mu);
-    g_cond_clear(&cond);
+
+    if (still != NULL) {
+        g_mutex_lock(&save_worker_mu);
+        *still = save_worker_inflight;
+        g_mutex_unlock(&save_worker_mu);
+    }
+    return FALSE;
+}
+
+/*
+ * Shutdown only.  A slow disk must not abort the process and drop
+ * the writes this wait exists to keep.  Past the bound, name how
+ * many jobs are still queued and continue.
+ */
+static void
+store_barrier_wait_shutdown(void)
+{
+    guint left = 0;
+
+    if (store_barrier_wait_bound(store_shutdown_bound_us(), &left))
+        return;
+
+    g_warning("%u session store job(s) still queued after the shutdown wait",
+              left);
 }
 
 void
 lc_session_manager_flush_store(LcSessionManager *self)
 {
     g_return_if_fail(LC_IS_SESSION_MANAGER(self));
-    store_barrier_wait();
+    store_barrier_wait_shutdown();
 }
 
 static void
@@ -3820,6 +3967,9 @@ lc_session_manager_save_sessions_finish(
  * Blocks the caller while the store worker reads, then applies the
  * copies here and waits again so a follow-up park write has landed.
  * The CLI and the tests use this.  The daemon uses the async pair.
+ * Each wait is 10 seconds.  Past that this returns %FALSE with
+ * %LC_ERROR_CONFIG_IO and does not abort.  The worker may still
+ * finish the job.
  *
  * Returns: %TRUE on success (including when nothing is configured)
  */
@@ -3830,13 +3980,10 @@ lc_session_manager_load_sessions(
 ){
     LoadResult *result;
     StoreJob   *job;
-    GMutex      mu;
-    GCond       cond;
-    gboolean    done = FALSE;
+    StoreWait  *wait;
     GError     *local = NULL;
     gboolean    ok;
     gboolean    have_db;
-    gint64      end;
 
     g_return_val_if_fail(LC_IS_SESSION_MANAGER(self), FALSE);
 
@@ -3848,40 +3995,34 @@ lc_session_manager_load_sessions(
         return TRUE;
 
     /* Writes queued before this load, so a remove is visible. */
-    store_barrier_wait();
+    if (!store_barrier_wait_bound(STORE_SYNC_BOUND_US, NULL)) {
+        g_set_error_literal(error, LC_ERROR, LC_ERROR_CONFIG_IO,
+                            "timed out waiting for the session store");
+        return FALSE;
+    }
 
     result = g_new0(LoadResult, 1);
-    g_mutex_init(&mu);
-    g_cond_init(&cond);
+    wait = store_wait_new();
 
     job = g_new0(StoreJob, 1);
     job->kind = STORE_JOB_LOAD;
     job->load = result;
     job->persist_dir = g_strdup(self->persist_dir);
     job->allow_yaml_migrate = FALSE;
-    job->wait_mu = &mu;
-    job->wait_cond = &cond;
-    job->wait_done = &done;
-    job->wait_error = &local;
+    job->wait = wait;
     if (have_db)
         job->database = g_object_ref(self->database);
     store_submit(job);
 
-    end = g_get_monotonic_time() + 10 * G_TIME_SPAN_SECOND;
-    g_mutex_lock(&mu);
-    while (!done) {
-        if (!g_cond_wait_until(&cond, &mu, end)) {
-            g_mutex_unlock(&mu);
-            g_mutex_clear(&mu);
-            g_cond_clear(&cond);
-            load_result_free(result);
-            g_error("timed out waiting for the session store to load");
-            return FALSE;
-        }
+    if (!store_wait_until_done(wait, STORE_SYNC_BOUND_US)) {
+        /* The worker frees @result and @wait. */
+        g_set_error_literal(error, LC_ERROR, LC_ERROR_CONFIG_IO,
+                            "timed out waiting for the session store to load");
+        return FALSE;
     }
-    g_mutex_unlock(&mu);
-    g_mutex_clear(&mu);
-    g_cond_clear(&cond);
+
+    local = g_steal_pointer(&wait->error);
+    store_wait_free(wait);
 
     ok = local == NULL;
     if (!ok)
@@ -3891,8 +4032,11 @@ lc_session_manager_load_sessions(
     load_result_free(result);
 
     /* Deactivate and file rewrite queued by the apply. */
-    if (ok)
-        store_barrier_wait();
+    if (ok && !store_barrier_wait_bound(STORE_SYNC_BOUND_US, NULL)) {
+        g_set_error_literal(error, LC_ERROR, LC_ERROR_CONFIG_IO,
+                            "timed out waiting for the session store");
+        return FALSE;
+    }
     return ok;
 }
 
