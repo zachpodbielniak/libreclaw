@@ -4171,6 +4171,28 @@ drain_next_message(LcSession *self)
     }
 
     /*
+     * The room's own directory (Since 0.34.0), set or cleared every turn
+     * for the reason the room is: a session that serves several rooms
+     * must not hand one room's directory to the next room's turn.
+     *
+     * On the client's own environment, which ai-glib copies onto the
+     * spawn's GSubprocessLauncher -- the child's envp -- and never onto
+     * this process: a process-wide setenv() is not thread-safe here and
+     * would reach every session.  Advisory: the daemon made the
+     * directory, and nothing here touches it.
+     */
+    if (self->ai_client != NULL) {
+        const gchar *session_dir =
+            lc_inbound_message_get_session_dir(qm->msg);
+
+        if (session_dir != NULL)
+            ai_cli_client_set_env(self->ai_client, "CLAWT_SESSION_DIR",
+                                  session_dir);
+        else
+            ai_cli_client_unset_env(self->ai_client, "CLAWT_SESSION_DIR");
+    }
+
+    /*
      * The turn suffix (Since 0.32.0), set per turn for the reason the
      * room is.  A turn whose reply may be a reaction -- a person's
      * message on a channel that shows them, see

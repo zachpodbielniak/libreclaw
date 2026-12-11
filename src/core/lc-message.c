@@ -32,6 +32,7 @@ struct _LcInboundMessage
     gboolean   reactions;   /* the reply may be a reaction (Since 0.32.0) */
     gchar     *task_id;
     gchar     *task_cgroup;
+    gchar     *session_dir; /* the room's own directory (Since 0.34.0) */
     gint64     timestamp;
     GPtrArray *attachments;
     gint       ref_count;
@@ -98,6 +99,7 @@ lc_inbound_message_copy(const LcInboundMessage *msg)
     copy->reactions = msg->reactions;
     copy->task_id = g_strdup(msg->task_id);
     copy->task_cgroup = g_strdup(msg->task_cgroup);
+    copy->session_dir = g_strdup(msg->session_dir);
 
     return copy;
 }
@@ -120,6 +122,7 @@ lc_inbound_message_free(LcInboundMessage *msg)
     g_free(msg->message_id);
     g_free(msg->task_id);
     g_free(msg->task_cgroup);
+    g_free(msg->session_dir);
     g_ptr_array_unref(msg->attachments);
     g_free(msg);
 }
@@ -371,6 +374,24 @@ lc_inbound_message_get_task_cgroup(const LcInboundMessage *msg)
 {
     g_return_val_if_fail(msg != NULL, NULL);
     return msg->task_cgroup;
+}
+
+void
+lc_inbound_message_set_session_dir(LcInboundMessage *msg,
+                                   const gchar      *session_dir)
+{
+    g_return_if_fail(msg != NULL);
+
+    g_clear_pointer(&msg->session_dir, g_free);
+    if (session_dir != NULL && *session_dir != '\0')
+        msg->session_dir = g_strdup(session_dir);
+}
+
+const gchar *
+lc_inbound_message_get_session_dir(const LcInboundMessage *msg)
+{
+    g_return_val_if_fail(msg != NULL, NULL);
+    return msg->session_dir;
 }
 
 /* ========================================================================= */

@@ -577,6 +577,33 @@ frame_string_member(JsonObject *payload, const gchar *name)
 }
 
 /*
+ * The frame's session_dir (Since 0.34.0), or %NULL.  Advisory: the
+ * daemon made the directory and owns it, and nothing here looks at the
+ * disk.  But the frame is parsed input, so only an absolute path on one
+ * line is taken -- a newline or carriage return would let the value pass
+ * for more than one variable to whatever reads the environment back --
+ * and anything else is ignored with one warning.  An empty value is
+ * simply none.
+ */
+static const gchar *
+frame_session_dir(JsonObject *payload)
+{
+    const gchar *value = frame_string_member(payload, "session_dir");
+
+    if (value == NULL || *value == '\0')
+        return NULL;
+
+    if (!g_path_is_absolute(value) || strpbrk(value, "\n\r") != NULL ||
+        !g_utf8_validate(value, -1, NULL)) {
+        g_warning("clawtilla: chat.message_in session_dir is not an "
+                  "absolute single-line path; ignored");
+        return NULL;
+    }
+
+    return value;
+}
+
+/*
  * Turns a chat.message_in frame into an inbound message and emits it.
  *
  * Everything downstream -- routing, sessions, hooks -- then treats it as it
@@ -741,6 +768,16 @@ handle_chat_message(LcClawtillaChannel *self, JsonObject *payload)
     lc_inbound_message_set_task(message,
         frame_string_member(payload, "task_id"),
         frame_string_member(payload, "task_cgroup"));
+
+    /*
+     * The room's own directory (Since 0.34.0), exported to the turn as
+     * CLAWT_SESSION_DIR.  Only from this link: it names a path the
+     * daemon made, and a message injected into another channel has no
+     * daemon behind it.
+     */
+    if (channel == NULL)
+        lc_inbound_message_set_session_dir(message,
+            frame_session_dir(payload));
 
     g_signal_emit_by_name(LC_CHANNEL(self), "message-received", message);
 }

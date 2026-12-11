@@ -1189,6 +1189,58 @@ test_inbound_task(void)
     fixture_teardown(&fixture);
 }
 
+/*
+ * session_dir (Since 0.34.0): the room's own directory, read off the
+ * frame onto the message; absent or empty is none.
+ */
+static void
+test_inbound_session_dir(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(LcClawtillaChannel) channel = NULL;
+    g_autoptr(JsonObject) hello = NULL;
+    InboundCapture capture = { 0 };
+
+    fixture_setup(&fixture);
+    capture.fixture = &fixture;
+
+    channel = lc_clawtilla_channel_new(fixture.socket_path, "chief");
+    g_signal_connect(channel, "message-received",
+                     G_CALLBACK(on_message_received), &capture);
+
+    lc_channel_connect_async(LC_CHANNEL(channel), NULL, NULL, NULL);
+    g_assert_true(pump_until(have_connection, &fixture, 2000));
+    hello = read_frame(&fixture, NULL);
+
+    write_frame(&fixture,
+        "{\"v\":1,\"kind\":\"chat.message_in\",\"payload\":{"
+        "\"room_id\":\"task:task-01a\",\"sender\":\"operator\","
+        "\"session_dir\":\"/w/session-scratch/task%3Atask-01a\","
+        "\"body\":\"do the work\"}}");
+    g_assert_true(pump_until(have_message, &capture, 2000));
+    g_assert_cmpstr(lc_inbound_message_get_session_dir(capture.received),
+                    ==, "/w/session-scratch/task%3Atask-01a");
+    g_clear_pointer(&capture.received, lc_inbound_message_free);
+
+    write_frame(&fixture,
+        "{\"v\":1,\"kind\":\"chat.message_in\",\"payload\":{"
+        "\"room_id\":\"dm:chief:operator\",\"sender\":\"operator\","
+        "\"session_dir\":\"\",\"body\":\"hi\"}}");
+    g_assert_true(pump_until(have_message, &capture, 2000));
+    g_assert_null(lc_inbound_message_get_session_dir(capture.received));
+    g_clear_pointer(&capture.received, lc_inbound_message_free);
+
+    write_frame(&fixture,
+        "{\"v\":1,\"kind\":\"chat.message_in\",\"payload\":{"
+        "\"room_id\":\"dm:chief:operator\",\"sender\":\"operator\","
+        "\"body\":\"hi\"}}");
+    g_assert_true(pump_until(have_message, &capture, 2000));
+    g_assert_null(lc_inbound_message_get_session_dir(capture.received));
+    g_clear_pointer(&capture.received, lc_inbound_message_free);
+
+    fixture_teardown(&fixture);
+}
+
 /* What the drop function in the test was asked, and what it answers */
 typedef struct {
     guint        calls;
@@ -2272,6 +2324,8 @@ main(int argc, char *argv[])
     g_test_add_func("/clawtilla-channel/reactions",
                     test_reactions_over_the_link);
     g_test_add_func("/clawtilla-channel/inbound-task", test_inbound_task);
+    g_test_add_func("/clawtilla-channel/inbound-session-dir",
+                    test_inbound_session_dir);
     g_test_add_func("/clawtilla-channel/inbound-session-key",
                     test_inbound_session_key);
     g_test_add_func("/clawtilla-channel/session-drop",

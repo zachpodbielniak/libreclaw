@@ -365,6 +365,36 @@ const gchar * lc_inbound_message_get_task_id(const LcInboundMessage *msg);
 const gchar * lc_inbound_message_get_task_cgroup(const LcInboundMessage *msg);
 
 /**
+ * lc_inbound_message_set_session_dir:
+ * @msg: an #LcInboundMessage
+ * @session_dir: (nullable): the directory the daemon made for this
+ *   message's room alone, or %NULL (or "") for none
+ *
+ * The room's own directory, which the turn this message starts exports
+ * to its CLI as `CLAWT_SESSION_DIR`.  clawtilla makes one per room so
+ * that two sessions of one agent running at once -- a trigger's room
+ * and a task's, say -- do not build in each other's trees (its VENTURE
+ * #213).  Set per message, and applied when the turn is taken off the
+ * queue, for the reason the room id is: under routing mode `agent` one
+ * session serves every room.
+ *
+ * Since: 0.34.0
+ */
+void lc_inbound_message_set_session_dir(LcInboundMessage *msg,
+                                        const gchar      *session_dir);
+
+/**
+ * lc_inbound_message_get_session_dir:
+ * @msg: an #LcInboundMessage
+ *
+ * Returns: (transfer none) (nullable): the directory set with
+ *   lc_inbound_message_set_session_dir(), or %NULL
+ *
+ * Since: 0.34.0
+ */
+const gchar * lc_inbound_message_get_session_dir(const LcInboundMessage *msg);
+
+/**
  * lc_outbound_message_new:
  * @channel_id: the target channel identifier
  * @target_room: (nullable): the target room identifier
