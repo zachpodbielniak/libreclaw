@@ -3069,17 +3069,30 @@ test_reply_context_stop_with_token_write_child(void)
     token_file = g_build_filename(dir, "sync-token", NULL);
     last = rx298_queue_burst(mock, 5);
 
+    /* Every write is held 1 s before GIO sees it, so it is certainly
+     * still in flight when the channel goes. */
+    lc_matrix_channel_test_set_token_write_delay(1000);
     ch = rx298_channel(mock, &log, token_file);
 
     WAIT_UNTIL(log.log->len >= 6, 10000);
     g_assert_true(lc_matrix_channel_test_token_write_in_flight(ch));
 
+    /*
+     * Stop, and let the cancelled /sync callback run before the last
+     * reference goes: that callback takes the channel unreffed, which
+     * is VENTURE #356, not this test's subject.  100 ms is well inside
+     * the 1 s hold.
+     */
     lc_channel_disconnect_async(LC_CHANNEL(ch), NULL, NULL, NULL);
+    drain_main_loop(100);
+    g_assert_true(lc_matrix_channel_test_token_write_in_flight(ch));
     g_object_unref(ch);
 
-    WAIT_UNTIL(rx298_token_is(token_file, last), 5000);
+    /* The held write, then the pending newest token, land without it. */
+    WAIT_UNTIL(rx298_token_is(token_file, last), 10000);
     drain_main_loop(300);
     g_assert_cmpuint(log.log->len, ==, 6);
+    lc_matrix_channel_test_set_token_write_delay(0);
 
     mock_matrix_server_free(mock);
     g_ptr_array_unref(log.log);

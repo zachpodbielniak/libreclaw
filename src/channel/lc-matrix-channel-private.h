@@ -41,6 +41,18 @@ guint lc_matrix_channel_test_get_token_writes(LcMatrixChannel *self);
  */
 gboolean lc_matrix_channel_test_token_write_in_flight(LcMatrixChannel *self);
 
+/*
+ * lc_matrix_channel_test_set_token_write_delay:
+ * @delay_ms: how long to hold each sync-token write before starting it,
+ *   0 (the default) for none
+ *
+ * Holds every channel's token writes for @delay_ms, still counted as in
+ * flight, so a test can stop and drop a channel while one certainly is.
+ * The held write refers only to its writer, never the channel.  Process
+ * wide; main thread only.
+ */
+void lc_matrix_channel_test_set_token_write_delay(guint delay_ms);
+
 #endif /* __GI_SCANNER__ */
 
 G_END_DECLS

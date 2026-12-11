@@ -474,6 +474,20 @@ token_writer_unref(MatrixTokenWriter *writer)
 static void token_writer_start(MatrixTokenWriter *writer, gchar *token);
 
 /*
+ * Test seam only (lc_matrix_channel_test_set_token_write_delay): holds
+ * each write this long before it is handed to GIO, so a test can stop
+ * and drop the channel with a write certainly in flight.  0 in
+ * production.  Main thread only.
+ */
+static guint token_write_delay_ms = 0;
+
+/* A write held by token_write_delay_ms: its bytes and its writer ref. */
+typedef struct {
+    MatrixTokenWriter *writer;
+    GBytes            *bytes;
+} MatrixTokenDelayed;
+
+/*
  * on_token_written:
  *
  * One write finished.  Logs a failure the way the synchronous save
@@ -508,6 +522,28 @@ on_token_written(
  * an older token on disk than the one being written.
  */
 static void
+token_writer_begin(
+    MatrixTokenWriter *writer,
+    GBytes            *bytes
+){
+    /* Takes over a writer reference, released in on_token_written(). */
+    g_file_replace_contents_bytes_async(
+        writer->file, bytes, NULL, FALSE, G_FILE_CREATE_NONE,
+        NULL, on_token_written, writer);
+}
+
+static gboolean
+on_token_write_delayed(gpointer data)
+{
+    MatrixTokenDelayed *delayed = data;
+
+    token_writer_begin(delayed->writer, delayed->bytes);
+    g_bytes_unref(delayed->bytes);
+    g_free(delayed);
+    return G_SOURCE_REMOVE;
+}
+
+static void
 token_writer_start(
     MatrixTokenWriter *writer,
     gchar             *token
@@ -517,9 +553,17 @@ token_writer_start(
     bytes = g_bytes_new_take(token, strlen(token));
     writer->in_flight = TRUE;
     writer->writes++;
-    g_file_replace_contents_bytes_async(
-        writer->file, bytes, NULL, FALSE, G_FILE_CREATE_NONE,
-        NULL, on_token_written, token_writer_ref(writer));
+
+    if (token_write_delay_ms > 0) {
+        MatrixTokenDelayed *delayed = g_new0(MatrixTokenDelayed, 1);
+
+        delayed->writer = token_writer_ref(writer);
+        delayed->bytes  = g_bytes_ref(bytes);
+        lc_timeout_add(token_write_delay_ms, on_token_write_delayed, delayed);
+        return;
+    }
+
+    token_writer_begin(token_writer_ref(writer), bytes);
 }
 
 /**
@@ -5612,4 +5656,10 @@ lc_matrix_channel_test_token_write_in_flight(LcMatrixChannel *self)
     g_return_val_if_fail(LC_IS_MATRIX_CHANNEL(self), FALSE);
 
     return self->token_writer != NULL && self->token_writer->in_flight;
+}
+
+void
+lc_matrix_channel_test_set_token_write_delay(guint delay_ms)
+{
+    token_write_delay_ms = delay_ms;
 }
