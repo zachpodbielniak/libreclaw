@@ -273,9 +273,10 @@ lc_matrix_channel_get_user_id(LcMatrixChannel *self);
  * @self: an #LcMatrixChannel
  * @body: the message body to scan for @name mentions
  *
- * Scans @body for @display_name patterns and resolves them to Matrix
- * user IDs using the channel's persistent display name cache. Matching
- * is case-insensitive with word-boundary enforcement.
+ * Room-blind scan. Display names belong to one room, so this returns
+ * an empty array. Prefer
+ * lc_matrix_channel_resolve_mentions_in_room(). A %NULL @body is a
+ * caller error.
  *
  * Returns: (transfer full) (element-type utf8): a #GPtrArray of
  *   matched Matrix user ID strings. May be empty but never %NULL.
@@ -283,6 +284,27 @@ lc_matrix_channel_get_user_id(LcMatrixChannel *self);
 GPtrArray *
 lc_matrix_channel_resolve_mentions(
     LcMatrixChannel *self,
+    const gchar     *body
+);
+
+/**
+ * lc_matrix_channel_resolve_mentions_in_room:
+ * @self: an #LcMatrixChannel
+ * @room_id: (nullable): the room the reply is going to
+ * @body: the message body to scan
+ *
+ * Resolves @display-name, @localpart and full MXID mentions against
+ * the members of @room_id. Matching is case-insensitive and stops at
+ * a non-alphanumeric boundary. A %NULL or empty @room_id returns an
+ * empty array.
+ *
+ * Returns: (transfer full) (element-type utf8): matched user ids.
+ *   May be empty but never %NULL when @self and @body are valid.
+ */
+GPtrArray *
+lc_matrix_channel_resolve_mentions_in_room(
+    LcMatrixChannel *self,
+    const gchar     *room_id,
     const gchar     *body
 );
 

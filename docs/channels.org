@@ -122,6 +122,8 @@ channels:
 
 4. *Sending responses*: Outbound messages are sent via HTTP PUT to the Matrix =/send= endpoint. If =html_body= is present, the message includes =formatted_body= with =org.matrix.custom.html= format. User mentions are included in the =m.mentions= field.
 
+   Display names are stored per room. The first time a monitored room appears in any sync, including a sync that resumes from a saved =since= token and a room whose timeline is empty, the channel requests =/members= once for that room in this process. A reply resolves =@Display Name=, =@localpart= and the full MXID against that room only, and the formatted body carries a matrix.to pill.
+
    A reply carrying an attachment goes out in two stages: every attachment is uploaded first (on a worker thread --- see [[file:debugging.org][Debugging]]), and the =m.text= event follows only once they are all up, so clients render the media beside the words. The second stage therefore lands an arbitrary amount of time after the send was requested --- as long as the upload took.
 
 5. *Reconnection*: If the =/sync= request fails, the bot waits with exponential backoff before retrying. The connection state transitions through =CONNECTING -> CONNECTED -> RECONNECTING -> CONNECTED=.

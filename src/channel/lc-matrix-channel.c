@@ -91,12 +91,17 @@ struct _LcMatrixChannel
     gint            reconnect_delay_ms;
 
     /*
-     * Persistent display name cache: maps user_id (gchar*) to
-     * display_name (gchar*). Updated from m.room.member state events
-     * on each sync so display names are available even when state
-     * events are not re-sent in incremental syncs.
+     * Display names are per room. One user is "ben" in thirty rooms
+     * and something else in one, so a single user_id -> name map
+     * cannot resolve a mention. Outer key is the room id, inner key
+     * is the user id, inner value is the display name (possibly "").
+     * members_fetched is the set of room ids whose /members list has
+     * been requested this process. A restarted channel already has a
+     * since token, so the first sync is incremental and will not
+     * repeat membership that did not change.
      */
     GHashTable     *display_name_cache;
+    GHashTable     *members_fetched;
 
     /* Cancellable for the sync loop so we can stop it on disconnect */
     GCancellable   *sync_cancellable;
@@ -674,6 +679,59 @@ read_access_token_from_file(
 /* Sync response processing                                                  */
 /* ========================================================================= */
 
+/*
+ * room_display_names:
+ *
+ * The user_id -> display name table for one room. Created on demand
+ * so a /members reply and a later state event land in the same map.
+ * Returns %NULL when @create is %FALSE and the room has not been seen.
+ */
+static GHashTable *
+room_display_names(
+    LcMatrixChannel *self,
+    const gchar     *room_id,
+    gboolean         create
+){
+    GHashTable *names;
+
+    if (self->display_name_cache == NULL || room_id == NULL)
+        return NULL;
+
+    names = g_hash_table_lookup(self->display_name_cache, room_id);
+    if (names == NULL && create) {
+        names = g_hash_table_new_full(
+            g_str_hash, g_str_equal, g_free, g_free);
+        g_hash_table_insert(
+            self->display_name_cache, g_strdup(room_id), names);
+    }
+    return names;
+}
+
+/*
+ * lookup_display_name:
+ *
+ * The display name of @user_id in @room_id, or %NULL when this room
+ * has no non-empty name for them.
+ */
+static const gchar *
+lookup_display_name(
+    LcMatrixChannel *self,
+    const gchar     *room_id,
+    const gchar     *user_id
+){
+    GHashTable *names;
+    const gchar *display_name;
+
+    names = room_display_names(self, room_id, FALSE);
+    if (names == NULL || user_id == NULL)
+        return NULL;
+
+    display_name = g_hash_table_lookup(names, user_id);
+    if (display_name == NULL || display_name[0] == '\0')
+        return NULL;
+    return display_name;
+}
+
 /**
  * extract_member_display_names:
  * @events: a JSON array of state or timeline events
@@ -682,7 +740,9 @@ read_access_token_from_file(
  * Scans a JSON array of Matrix events for m.room.member events and
  * extracts the displayname from their content. Populates @table with
  * user_id (state_key) as key and display name as value. If a user
- * appears multiple times, the last occurrence wins.
+ * appears multiple times, the last occurrence wins. A member with no
+ * display name is stored as "" so their localpart and MXID can still
+ * be resolved as mentions.
  */
 static void
 extract_member_display_names(
@@ -721,14 +781,15 @@ extract_member_display_names(
             continue;
 
         if (!json_object_has_member(content, "displayname"))
-            continue;
+            displayname = NULL;
+        else
+            displayname = json_object_get_string_member(content, "displayname");
+        if (displayname == NULL)
+            displayname = "";
 
-        displayname = json_object_get_string_member(content, "displayname");
-        if (displayname != NULL && displayname[0] != '\0') {
-            g_hash_table_replace(table,
-                                 g_strdup(state_key),
-                                 g_strdup(displayname));
-        }
+        g_hash_table_replace(table,
+                             g_strdup(state_key),
+                             g_strdup(displayname));
     }
 }
 
@@ -736,16 +797,38 @@ extract_member_display_names(
 /* Room member pre-fetch                                                     */
 /* ========================================================================= */
 
+/*
+ * One in-flight GET /rooms/{id}/members. The channel is reffed for the
+ * life of the request so finalize cannot free the name tables while
+ * the callback still writes them. room_id says which inner table the
+ * chunk belongs to.
+ */
+typedef struct {
+    LcMatrixChannel *self;
+    gchar           *room_id;
+} MembersFetch;
+
+static void
+members_fetch_free(MembersFetch *fetch)
+{
+    if (fetch == NULL)
+        return;
+
+    g_free(fetch->room_id);
+    g_clear_object(&fetch->self);
+    g_free(fetch);
+}
+
 /**
  * on_members_body_spliced:
  * @source: the #GOutputStream (memory stream)
  * @res: the async result
- * @user_data: the #LcMatrixChannel
+ * @user_data: the #MembersFetch for this room
  *
  * Callback after the /members response body has been fully spliced
- * into memory. Parses the JSON response, extracts the "chunk" array
- * of m.room.member events, and feeds them to
- * extract_member_display_names() to populate the display name cache.
+ * into memory. Parses the JSON on this callback's context, the same
+ * place on_sync_body_spliced parses /sync, and stores the chunk in
+ * that room's display-name table.
  */
 static void
 on_members_body_spliced(
@@ -753,24 +836,26 @@ on_members_body_spliced(
     GAsyncResult *res,
     gpointer      user_data
 ){
-    LcMatrixChannel *self = LC_MATRIX_CHANNEL(user_data);
+    MembersFetch *fetch = user_data;
+    LcMatrixChannel *self;
     GError *error = NULL;
     GOutputStream *mem_stream = G_OUTPUT_STREAM(source);
     g_autoptr(JsonParser) parser = NULL;
-    JsonNode *root_node;
+    JsonNode *root_node = NULL;
     JsonObject *root_obj;
+    GHashTable *names;
     const gchar *data;
     gsize data_len;
-    guint cache_size;
+    guint cache_size = 0;
 
+    self = fetch->self;
     g_output_stream_splice_finish(mem_stream, res, &error);
 
     if (error != NULL) {
         g_debug("matrix-channel: failed to read members response: %s",
                 error->message);
         g_error_free(error);
-        g_object_unref(mem_stream);
-        return;
+        goto out;
     }
 
     g_output_stream_close(mem_stream, NULL, NULL);
@@ -782,8 +867,7 @@ on_members_body_spliced(
 
     if (data == NULL || data_len == 0) {
         g_debug("matrix-channel: empty members response");
-        g_object_unref(mem_stream);
-        return;
+        goto out;
     }
 
     parser = json_parser_new();
@@ -791,36 +875,40 @@ on_members_body_spliced(
         g_debug("matrix-channel: failed to parse members JSON: %s",
                 error->message);
         g_error_free(error);
-        g_object_unref(mem_stream);
-        return;
+        goto out;
     }
-
-    g_object_unref(mem_stream);
 
     root_node = json_parser_get_root(parser);
     if (root_node == NULL || !JSON_NODE_HOLDS_OBJECT(root_node))
-        return;
+        goto out;
 
     root_obj = json_node_get_object(root_node);
 
     /* The /members response has a "chunk" array of m.room.member events */
     if (!json_object_has_member(root_obj, "chunk"))
-        return;
+        goto out;
 
+    names = room_display_names(self, fetch->room_id, TRUE);
     extract_member_display_names(
         json_object_get_array_member(root_obj, "chunk"),
-        self->display_name_cache);
+        names);
 
-    cache_size = g_hash_table_size(self->display_name_cache);
-    g_debug("matrix-channel: members pre-fetch complete, "
-            "display name cache now has %u entries\n", cache_size);
+    if (names != NULL)
+        cache_size = g_hash_table_size(names);
+    g_debug("matrix-channel: members pre-fetch complete for %s, "
+            "display name cache now has %u entries\n",
+            fetch->room_id, cache_size);
+
+out:
+    g_object_unref(mem_stream);
+    members_fetch_free(fetch);
 }
 
 /**
  * on_members_response:
  * @source: the #SoupSession
  * @res: the async result
- * @user_data: the #LcMatrixChannel
+ * @user_data: the #MembersFetch for this room
  *
  * Callback for the /members GET request. Splices the response body
  * into a memory buffer for JSON parsing.
@@ -831,7 +919,7 @@ on_members_response(
     GAsyncResult *res,
     gpointer      user_data
 ){
-    LcMatrixChannel *self = LC_MATRIX_CHANNEL(user_data);
+    MembersFetch *fetch = user_data;
     GError *error = NULL;
     g_autoptr(GInputStream) stream = NULL;
     GOutputStream *mem_stream;
@@ -843,6 +931,7 @@ on_members_response(
             g_debug("matrix-channel: members request failed: %s",
                     error->message);
         g_error_free(error);
+        members_fetch_free(fetch);
         return;
     }
 
@@ -855,7 +944,7 @@ on_members_response(
         G_PRIORITY_DEFAULT,
         NULL,
         on_members_body_spliced,
-        self);
+        fetch);
 }
 
 /**
@@ -863,13 +952,13 @@ on_members_response(
  * @self: the matrix channel
  * @room_id: the Matrix room ID to fetch members for
  *
- * Sends a fire-and-forget GET request to the /members endpoint for
- * the given room, filtered to joined members only. The response is
- * parsed asynchronously and used to populate the display name cache
- * so that resolve_mentions() can resolve @name patterns to Matrix
- * user IDs.
+ * Queues a GET of the joined /members list. The body is parsed on the
+ * splice callback and stored in this room's display-name table.
+ *
+ * Returns: %TRUE only when the request was actually queued. A %FALSE
+ * return leaves the room unmarked so a later sync can try again.
  */
-static void
+static gboolean
 fetch_room_members(
     LcMatrixChannel *self,
     const gchar     *room_id
@@ -877,9 +966,10 @@ fetch_room_members(
     g_autofree gchar *encoded_room = NULL;
     g_autofree gchar *url = NULL;
     g_autoptr(SoupMessage) msg = NULL;
+    MembersFetch *fetch;
 
-    if (self->soup == NULL)
-        return;
+    if (self->soup == NULL || room_id == NULL)
+        return FALSE;
 
     encoded_room = g_uri_escape_string(room_id, NULL, FALSE);
 
@@ -891,10 +981,14 @@ fetch_room_members(
     if (msg == NULL) {
         g_debug("matrix-channel: failed to create members request for: %s",
                 url);
-        return;
+        return FALSE;
     }
 
     add_auth_headers(self, msg);
+
+    fetch = g_new0(MembersFetch, 1);
+    fetch->self = g_object_ref(self);
+    fetch->room_id = g_strdup(room_id);
 
     g_debug("matrix-channel: fetching room members for %s\n", room_id);
 
@@ -903,7 +997,8 @@ fetch_room_members(
         G_PRIORITY_DEFAULT,
         self->sync_cancellable,
         on_members_response,
-        self);
+        fetch);
+    return TRUE;
 }
 
 /* ========================================================================= */
@@ -1026,11 +1121,8 @@ fetch_reply_context(
     if (body == NULL)
         return NULL;
 
-    /* Resolve display name if available */
-    display_name = NULL;
-    if (sender != NULL && self->display_name_cache != NULL)
-        display_name = (const gchar *)g_hash_table_lookup(
-            self->display_name_cache, sender);
+    /* Resolve display name if this room has a non-empty one. */
+    display_name = lookup_display_name(self, room_id, sender);
     if (display_name == NULL)
         display_name = sender;
 
@@ -1772,8 +1864,8 @@ process_reaction_event(
 
     if (display_names != NULL)
         sender_name = g_hash_table_lookup(display_names, sender);
-    if (sender_name == NULL)
-        sender_name = g_hash_table_lookup(self->display_name_cache, sender);
+    if (sender_name == NULL || sender_name[0] == '\0')
+        sender_name = lookup_display_name(self, room_id, sender);
 
     reaction = lc_inbound_reaction_new("matrix", sender, room_id, target,
                                        key, TRUE);
@@ -2028,7 +2120,7 @@ process_timeline_events(
         sender_name = NULL;
         if (display_names != NULL)
             sender_name = (const gchar *)g_hash_table_lookup(display_names, sender);
-        if (sender_name == NULL)
+        if (sender_name == NULL || sender_name[0] == '\0')
             sender_name = sender;
 
         /*
@@ -2200,7 +2292,8 @@ process_sync_response(
         const gchar *room_id = (const gchar *)iter->data;
         JsonObject *room_data;
         JsonObject *timeline;
-        JsonArray *events;
+        JsonArray *events = NULL;
+        GHashTable *names;
 
         /* Skip rooms we're not monitoring */
         if (!is_room_monitored(self, room_id)) {
@@ -2208,58 +2301,63 @@ process_sync_response(
             continue;
         }
 
-        room_data = json_object_get_object_member(join_obj, room_id);
-        if (room_data == NULL || !json_object_has_member(room_data, "timeline"))
-            continue;
-
-        timeline = json_object_get_object_member(room_data, "timeline");
-        if (timeline == NULL || !json_object_has_member(timeline, "events"))
-            continue;
-
-        events = json_object_get_array_member(timeline, "events");
-        if (events == NULL)
-            continue;
-
         /*
-         * Update the persistent display name cache from m.room.member
-         * state events. Check both the room's state block and the
-         * timeline itself, since membership events can appear in either.
-         * The cache persists across syncs so display names are available
-         * even when incremental syncs don't re-send member state.
+         * Names live in this room's table, not a process-wide map.
+         * A room with no timeline still needs /members: a restarted
+         * channel already has a since token, and an incremental sync
+         * does not repeat membership that did not change.
          */
+        names = room_display_names(self, room_id, TRUE);
 
-        /* State events (room member info from the sync state block) */
-        if (json_object_has_member(room_data, "state")) {
+        room_data = json_object_get_object_member(join_obj, room_id);
+        if (room_data != NULL &&
+            json_object_has_member(room_data, "state")) {
             JsonObject *state_obj;
 
             state_obj = json_object_get_object_member(room_data, "state");
             if (state_obj != NULL &&
                 json_object_has_member(state_obj, "events"))
             {
-                JsonArray *state_events;
-
-                state_events = json_object_get_array_member(
-                    state_obj, "events");
                 extract_member_display_names(
-                    state_events, self->display_name_cache);
+                    json_object_get_array_member(state_obj, "events"),
+                    names);
             }
         }
 
-        /* Timeline events (membership changes within this sync batch) */
-        extract_member_display_names(events, self->display_name_cache);
+        if (room_data != NULL &&
+            json_object_has_member(room_data, "timeline")) {
+            timeline = json_object_get_object_member(room_data, "timeline");
+            if (timeline != NULL &&
+                json_object_has_member(timeline, "events"))
+                events = json_object_get_array_member(timeline, "events");
+        }
+
+        if (events != NULL)
+            extract_member_display_names(events, names);
+
+        /*
+         * One /members request per room per process. Mark the room
+         * only after the request is queued, so a missing session can
+         * try again on the next sync.
+         */
+        if (self->members_fetched != NULL &&
+            !g_hash_table_contains(self->members_fetched, room_id) &&
+            fetch_room_members(self, room_id))
+        {
+            g_hash_table_insert(
+                self->members_fetched,
+                g_strdup(room_id),
+                GINT_TO_POINTER(1));
+        }
 
         /*
          * Skip processing messages from the initial sync -- these are
-         * old messages. We still extract display names above so the
-         * cache is populated for subsequent incremental syncs.
+         * old messages. Display names were still recorded above.
          */
-        if (is_initial_sync) {
-            fetch_room_members(self, room_id);
+        if (is_initial_sync || events == NULL)
             continue;
-        }
 
-        process_timeline_events(
-            self, room_id, events, self->display_name_cache);
+        process_timeline_events(self, room_id, events, names);
     }
 
     g_list_free(room_ids);
@@ -2978,15 +3076,137 @@ on_send_response(
     g_object_unref(task);
 }
 
+/*
+ * mxid_localpart:
+ *
+ * The slice of a Matrix user id between '@' and the first ':'.
+ * "@ben:example.com" yields "ben". Returns %NULL when @user_id is
+ * not an MXID.
+ *
+ * Returns: (transfer full) (nullable): the localpart
+ */
+static gchar *
+mxid_localpart(const gchar *user_id)
+{
+    const gchar *start;
+    const gchar *colon;
+
+    if (user_id == NULL || user_id[0] != '@')
+        return NULL;
+
+    start = user_id + 1;
+    colon = strchr(start, ':');
+    if (colon == NULL || colon == start)
+        return NULL;
+
+    return g_strndup(start, (gsize)(colon - start));
+}
+
+/*
+ * mention_token_in_body:
+ * @lower_body: the message, already lowercased
+ * @token: a display name, a localpart, or a full MXID
+ * @offset: (out): byte offset of the match in @lower_body
+ * @pat_len: (out): byte length of the matched pattern
+ *
+ * A token that does not already start with '@' is matched as @token.
+ * The character after the match must be the end of the string or not
+ * alphanumeric, so "@zachary" does not match the localpart "zach".
+ * ':' is a boundary, so "@zach:example.com" does match "zach".
+ *
+ * @space_is_end is %FALSE for a localpart. A space there continues a
+ * display name ("@Zach Podbielniak"), and that name belongs to one
+ * room. Treating the space as the end of "zach" would mention the
+ * wrong person. Display names and full MXIDs pass %TRUE.
+ *
+ * Returns: %TRUE when a bounded match was found.
+ */
+static gboolean
+mention_token_in_body(
+    const gchar *lower_body,
+    const gchar *token,
+    gboolean     space_is_end,
+    gsize       *offset,
+    gsize       *pat_len
+){
+    g_autofree gchar *pattern = NULL;
+    g_autofree gchar *lower_pat = NULL;
+    const gchar *pat;
+    const gchar *pos;
+    gsize len;
+
+    if (lower_body == NULL || token == NULL || token[0] == '\0')
+        return FALSE;
+
+    if (token[0] == '@')
+        pat = token;
+    else {
+        pattern = g_strdup_printf("@%s", token);
+        pat = pattern;
+    }
+
+    lower_pat = g_utf8_strdown(pat, -1);
+    len = strlen(lower_pat);
+    pos = lower_body;
+
+    while ((pos = strstr(pos, lower_pat)) != NULL) {
+        gchar next_ch = pos[len];
+
+        if (!space_is_end && g_ascii_isspace(next_ch)) {
+            pos++;
+            continue;
+        }
+
+        if (next_ch == '\0' || !g_ascii_isalnum(next_ch)) {
+            if (offset != NULL)
+                *offset = (gsize)(pos - lower_body);
+            if (pat_len != NULL)
+                *pat_len = len;
+            return TRUE;
+        }
+        pos++;
+    }
+
+    return FALSE;
+}
+
+/*
+ * mentions_contains:
+ *
+ * %TRUE when @user_id is already in the outbound mention list, so the
+ * send path and lc-app do not add the same id twice.
+ */
+static gboolean
+mentions_contains(
+    GPtrArray   *mentions,
+    const gchar *user_id
+){
+    guint i;
+
+    if (mentions == NULL || user_id == NULL)
+        return FALSE;
+
+    for (i = 0; i < mentions->len; i++) {
+        if (g_strcmp0((const gchar *)g_ptr_array_index(mentions, i),
+                      user_id) == 0)
+            return TRUE;
+    }
+
+    return FALSE;
+}
+
 /**
  * inject_mention_pills:
  * @html_body: the HTML body to modify
  * @mentions: (element-type utf8): array of Matrix user IDs to pill-ify
- * @display_name_cache: a #GHashTable mapping user_id to display_name
+ * @display_name_cache: (nullable): this room's user_id -> display_name table
  *
- * Scans @html_body for @display_name patterns matching entries in
- * @mentions and replaces them with Matrix mention pill links:
- * <a href="https://matrix.to/#/@user:server">DisplayName</a>
+ * Scans @html_body for this room's display name, the user's localpart,
+ * and the full MXID. The earliest match wins; a longer token at the
+ * same offset wins, so "@zach:example.com" is not cut down to "@zach".
+ * The link text is the display name when that name is non-empty, and
+ * the matched token otherwise. The href is always matrix.to for the
+ * user id.
  *
  * Matching is case-insensitive with word-boundary enforcement.
  *
@@ -3016,61 +3236,85 @@ inject_mention_pills(
     seen = g_hash_table_new(g_str_hash, g_str_equal);
 
     for (i = 0; i < mentions->len; i++) {
-        const gchar      *user_id      = (const gchar *)g_ptr_array_index(mentions, i);
+        const gchar      *user_id = (const gchar *)g_ptr_array_index(mentions, i);
         const gchar      *display_name = NULL;
-        g_autofree gchar *pattern      = NULL;
-        g_autofree gchar *lower_pat    = NULL;
-        g_autofree gchar *pill         = NULL;
+        const gchar      *visible;
+        const gchar      *best_token = NULL;
+        g_autofree gchar *localpart = NULL;
+        g_autofree gchar *pill = NULL;
         g_autofree gchar *lower_result = NULL;
-        const gchar      *pos;
-        gsize             pat_len;
+        gsize             best_offset = 0;
+        gsize             best_len = 0;
+        gboolean          best_found = FALSE;
         gsize             offset;
+        gsize             pat_len;
+        guint             attempt;
 
         /* Skip if we already injected a pill for this user */
-        if (g_hash_table_contains(seen, user_id))
+        if (user_id == NULL || g_hash_table_contains(seen, user_id))
             continue;
 
         g_hash_table_add(seen, (gpointer)user_id);
 
-        display_name = (const gchar *)g_hash_table_lookup(
-            display_name_cache, user_id);
+        if (display_name_cache != NULL)
+            display_name = (const gchar *)g_hash_table_lookup(
+                display_name_cache, user_id);
+        if (display_name != NULL && display_name[0] == '\0')
+            display_name = NULL;
 
-        if (display_name == NULL || display_name[0] == '\0')
-            continue;
-
-        /* Build the @name pattern and pill replacement */
-        pattern   = g_strdup_printf("@%s", display_name);
-        lower_pat = g_utf8_strdown(pattern, -1);
-        pat_len   = strlen(lower_pat);
-
-        pill = g_strdup_printf(
-            "<a href=\"https://matrix.to/#/%s\">%s</a>",
-            user_id, display_name);
+        localpart = mxid_localpart(user_id);
+        lower_result = g_utf8_strdown(result, -1);
 
         /*
-         * Search case-insensitively for the pattern in the HTML.
-         * Only replace the first occurrence to avoid double-replacing.
+         * Display name, then the full MXID, then the localpart.
+         * Same-offset longer match wins so a localpart does not
+         * eat the front of an MXID.
          */
-        lower_result = g_utf8_strdown(result, -1);
-        pos = strstr(lower_result, lower_pat);
+        for (attempt = 0; attempt < 3; attempt++) {
+            const gchar *token = NULL;
 
-        if (pos != NULL) {
-            gchar next_ch = pos[pat_len];
+            if (attempt == 0)
+                token = display_name;
+            else if (attempt == 1)
+                token = user_id;
+            else
+                token = localpart;
 
-            if (next_ch == '\0' || !g_ascii_isalnum(next_ch)) {
-                gchar *new_result;
-                gchar *before;
+            if (token == NULL)
+                continue;
+            if (!mention_token_in_body(
+                    lower_result, token, attempt != 2,
+                    &offset, &pat_len))
+                continue;
+            if (best_found &&
+                (offset > best_offset ||
+                 (offset == best_offset && pat_len <= best_len)))
+                continue;
 
-                offset = (gsize)(pos - lower_result);
-                before = g_strndup(result, offset);
+            best_found = TRUE;
+            best_offset = offset;
+            best_len = pat_len;
+            best_token = token;
+        }
 
-                new_result = g_strdup_printf(
-                    "%s%s%s", before, pill, result + offset + pat_len);
+        if (!best_found || best_token == NULL)
+            continue;
 
-                g_free(before);
-                g_free(result);
-                result = new_result;
-            }
+        visible = (display_name != NULL) ? display_name : best_token;
+        pill = g_strdup_printf(
+            "<a href=\"https://matrix.to/#/%s\">%s</a>",
+            user_id, visible);
+
+        {
+            gchar *new_result;
+            gchar *before;
+
+            before = g_strndup(result, best_offset);
+            new_result = g_strdup_printf(
+                "%s%s%s", before, pill, result + best_offset + best_len);
+            g_free(before);
+            g_free(result);
+            result = new_result;
         }
     }
 
@@ -3576,6 +3820,29 @@ matrix_send_text_async(
     thread_id = lc_outbound_message_get_thread_id(msg);
     mentions  = lc_outbound_message_get_mentions(msg);
 
+    /*
+     * Resolve against this room even when the caller did not. lc-app
+     * may already have filled the list; mentions_contains keeps one
+     * id from being written twice.
+     */
+    if (body != NULL) {
+        g_autoptr(GPtrArray) resolved = NULL;
+        guint ri;
+
+        resolved = lc_matrix_channel_resolve_mentions_in_room(
+            self, room, body);
+        if (resolved != NULL) {
+            for (ri = 0; ri < resolved->len; ri++) {
+                const gchar *uid;
+
+                uid = (const gchar *)g_ptr_array_index(resolved, ri);
+                if (!mentions_contains(mentions, uid))
+                    lc_outbound_message_add_mention(msg, uid);
+            }
+        }
+        mentions = lc_outbound_message_get_mentions(msg);
+    }
+
     /* Generate a unique transaction ID */
     txn_id = g_uuid_string_random();
 
@@ -3607,7 +3874,7 @@ matrix_send_text_async(
         display_html = lc_text_strip_speech_tags(html_body);
         pilled_html = inject_mention_pills(
             display_html != NULL ? display_html : html_body,
-            mentions, self->display_name_cache);
+            mentions, room_display_names(self, room, FALSE));
     }
 
     /* Include HTML body if provided */
@@ -4170,6 +4437,7 @@ lc_matrix_channel_finalize(GObject *object)
     g_strfreev(self->bot_users);
     g_hash_table_unref(self->bot_runs);
     g_hash_table_unref(self->display_name_cache);
+    g_hash_table_unref(self->members_fetched);
     g_clear_pointer(&self->attachments_config, lc_attachments_config_free);
     g_clear_pointer(&self->pending_text, g_queue_free);
     g_clear_pointer(&self->own_messages, g_hash_table_unref);
@@ -4209,7 +4477,10 @@ lc_matrix_channel_init(LcMatrixChannel *self)
     self->reconnect_timer_id  = 0;
     self->reconnect_delay_ms  = INITIAL_RECONNECT_DELAY_MS;
     self->display_name_cache  = g_hash_table_new_full(
-        g_str_hash, g_str_equal, g_free, g_free);
+        g_str_hash, g_str_equal, g_free,
+        (GDestroyNotify)g_hash_table_unref);
+    self->members_fetched     = g_hash_table_new_full(
+        g_str_hash, g_str_equal, g_free, NULL);
     self->own_messages        = g_hash_table_new_full(
         g_str_hash, g_str_equal, g_free, g_free);
     self->own_reactions       = g_hash_table_new_full(
@@ -4509,14 +4780,95 @@ lc_matrix_channel_get_user_id(LcMatrixChannel *self)
 }
 
 /*
+ * user_mentioned_in:
+ *
+ * %TRUE when @lower_body names this user by display name, localpart,
+ * or full MXID. One user is reported once even when several forms hit.
+ */
+static gboolean
+user_mentioned_in(
+    const gchar *lower_body,
+    const gchar *user_id,
+    const gchar *display_name
+){
+    g_autofree gchar *localpart = NULL;
+
+    if (display_name != NULL && display_name[0] != '\0' &&
+        mention_token_in_body(lower_body, display_name, TRUE, NULL, NULL))
+        return TRUE;
+
+    localpart = mxid_localpart(user_id);
+    if (localpart != NULL &&
+        mention_token_in_body(lower_body, localpart, FALSE, NULL, NULL))
+        return TRUE;
+
+    if (user_id != NULL &&
+        mention_token_in_body(lower_body, user_id, TRUE, NULL, NULL))
+        return TRUE;
+
+    return FALSE;
+}
+
+/*
+ * lc_matrix_channel_resolve_mentions_in_room:
+ * @self: an #LcMatrixChannel
+ * @room_id: (nullable): the room whose member names to scan
+ * @body: the message body to scan
+ *
+ * Resolves @display-name, @localpart and full-MXID mentions against
+ * @room_id only. A %NULL or empty @room_id returns an empty array:
+ * names are not unique across rooms, so there is nothing to scan.
+ *
+ * Returns: (transfer full) (element-type utf8): matched user ids.
+ *   May be empty but never %NULL when @self and @body are valid.
+ */
+GPtrArray *
+lc_matrix_channel_resolve_mentions_in_room(
+    LcMatrixChannel *self,
+    const gchar     *room_id,
+    const gchar     *body
+){
+    GPtrArray *result;
+    GHashTable *names;
+    GHashTableIter iter;
+    gpointer key;
+    gpointer value;
+    g_autofree gchar *lower_body = NULL;
+
+    g_return_val_if_fail(LC_IS_MATRIX_CHANNEL(self), NULL);
+    g_return_val_if_fail(body != NULL, NULL);
+
+    result = g_ptr_array_new_with_free_func(g_free);
+
+    if (room_id == NULL || room_id[0] == '\0')
+        return result;
+
+    names = room_display_names(self, room_id, FALSE);
+    if (names == NULL)
+        return result;
+
+    lower_body = g_utf8_strdown(body, -1);
+    g_hash_table_iter_init(&iter, names);
+
+    while (g_hash_table_iter_next(&iter, &key, &value)) {
+        const gchar *user_id = (const gchar *)key;
+        const gchar *display_name = (const gchar *)value;
+
+        if (user_mentioned_in(lower_body, user_id, display_name))
+            g_ptr_array_add(result, g_strdup(user_id));
+    }
+
+    return result;
+}
+
+/*
  * lc_matrix_channel_resolve_mentions:
  * @self: an #LcMatrixChannel
  * @body: the message body to scan for @name mentions
  *
- * Scans @body for @display_name patterns and resolves them to Matrix
- * user IDs using the channel's persistent display name cache. Matching
- * is case-insensitive and requires a word boundary (non-alphanumeric
- * character or end-of-string) after the display name.
+ * Room-blind entry point kept for existing callers. Display names are
+ * per room, so this returns an empty array. Use
+ * lc_matrix_channel_resolve_mentions_in_room() with the reply's room.
  *
  * Returns: (transfer full) (element-type utf8): a #GPtrArray of
  *   matched Matrix user ID strings. May be empty but never %NULL.
@@ -4526,48 +4878,8 @@ lc_matrix_channel_resolve_mentions(
     LcMatrixChannel *self,
     const gchar     *body
 ){
-    GPtrArray       *result;
-    GHashTableIter   iter;
-    gpointer         key;
-    gpointer         value;
-    g_autofree gchar *lower_body = NULL;
-
     g_return_val_if_fail(LC_IS_MATRIX_CHANNEL(self), NULL);
     g_return_val_if_fail(body != NULL, NULL);
 
-    result = g_ptr_array_new_with_free_func(g_free);
-    lower_body = g_utf8_strdown(body, -1);
-
-    g_hash_table_iter_init(&iter, self->display_name_cache);
-
-    while (g_hash_table_iter_next(&iter, &key, &value)) {
-        const gchar      *user_id      = (const gchar *)key;
-        const gchar      *display_name = (const gchar *)value;
-        g_autofree gchar *pattern      = NULL;
-        g_autofree gchar *lower_pat    = NULL;
-        const gchar      *pos;
-        gsize             pat_len;
-
-        if (display_name == NULL || display_name[0] == '\0')
-            continue;
-
-        /* Build "@display_name" and lowercase it for matching */
-        pattern   = g_strdup_printf("@%s", display_name);
-        lower_pat = g_utf8_strdown(pattern, -1);
-        pat_len   = strlen(lower_pat);
-
-        /* Scan for the pattern with word-boundary check */
-        pos = lower_body;
-        while ((pos = strstr(pos, lower_pat)) != NULL) {
-            gchar next_ch = pos[pat_len];
-
-            if (next_ch == '\0' || !g_ascii_isalnum(next_ch)) {
-                g_ptr_array_add(result, g_strdup(user_id));
-                break;
-            }
-            pos++;
-        }
-    }
-
-    return result;
+    return lc_matrix_channel_resolve_mentions_in_room(self, NULL, body);
 }

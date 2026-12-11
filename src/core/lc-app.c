@@ -9570,8 +9570,9 @@ on_process_message_finish(
         g_autoptr(GPtrArray) user_ids = NULL;
         guint mi;
 
-        user_ids = lc_matrix_channel_resolve_mentions(
+        user_ids = lc_matrix_channel_resolve_mentions_in_room(
             LC_MATRIX_CHANNEL(channel),
+            data->room_id,
             lc_outbound_message_get_body(outbound)
         );
 
