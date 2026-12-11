@@ -277,6 +277,80 @@ test_embedded_is_unchanged(Fixture *fx, gconstpointer data)
     g_assert_cmpstr(lc_outbound_message_get_body(fx->out), ==, answer);
 }
 
+/*
+ * One block holding several paragraphs, as ai-glib builds it when the CLI
+ * runs a later turn by itself.  "\\n" in @reply is a JSON escape the
+ * stand-in passes through.
+ */
+static void
+check_paragraphs(Fixture *fx, const gchar *reply, const gchar *body)
+{
+    set_reply(fx, 1, reply);
+    run_turn(fx);
+
+    g_assert_cmpuint(run_count(fx), ==, 1);
+    g_assert_nonnull(fx->out);
+    g_assert_cmpstr(lc_outbound_message_get_body(fx->out), ==, body);
+}
+
+static void
+test_paragraph_trailing(Fixture *fx, gconstpointer data)
+{
+    (void)data;
+    check_paragraphs(fx, "real answer\\n\\n" PHRASE, "real answer");
+}
+
+static void
+test_paragraph_leading(Fixture *fx, gconstpointer data)
+{
+    (void)data;
+    check_paragraphs(fx, "'No response requested.'\\n\\nreal answer",
+                     "real answer");
+}
+
+static void
+test_paragraph_middle_is_unchanged(Fixture *fx, gconstpointer data)
+{
+    (void)data;
+    check_paragraphs(fx, "a\\n\\n" PHRASE "\\n\\nb",
+                     "a\n\n" PHRASE "\n\nb");
+}
+
+static void
+test_paragraph_surrounding_space(Fixture *fx, gconstpointer data)
+{
+    (void)data;
+    check_paragraphs(fx, "real answer\\n\\n  No response requested.  \\n",
+                     "real answer");
+}
+
+/* Text that goes out as a step, ahead of a tool call, is trimmed too. */
+static void
+test_paragraph_in_step(Fixture *fx, gconstpointer data)
+{
+    (void)data;
+    set_reply(fx, 1, "Looking.\\n\\n" PHRASE "\nDone.");
+    run_turn(fx);
+
+    g_assert_cmpuint(run_count(fx), ==, 1);
+    g_assert_nonnull(fx->out);
+    g_assert_cmpstr(lc_outbound_message_get_body(fx->out), ==,
+                    "Looking.\nDone.");
+    g_assert_cmpstr(fx->text_steps->str, ==, "Looking.\n");
+}
+
+static void
+test_paragraphs_nothing_left(Fixture *fx, gconstpointer data)
+{
+    (void)data;
+    set_reply(fx, 1, PHRASE "\\n\\n" PHRASE);
+    set_reply(fx, 2, PHRASE "\\n\\n" PHRASE);
+    run_turn(fx);
+
+    g_assert_cmpuint(run_count(fx), ==, 2);
+    g_assert_null(fx->out);
+}
+
 static void
 test_match_variants(void)
 {
@@ -341,6 +415,12 @@ main(int argc, char *argv[])
     ADD("split/drops-leading-block", test_split_drops_leading_block);
     ADD("split/nothing-left", test_split_nothing_left);
     ADD("embedded-is-unchanged", test_embedded_is_unchanged);
+    ADD("paragraph/trailing", test_paragraph_trailing);
+    ADD("paragraph/leading", test_paragraph_leading);
+    ADD("paragraph/middle-is-unchanged", test_paragraph_middle_is_unchanged);
+    ADD("paragraph/surrounding-space", test_paragraph_surrounding_space);
+    ADD("paragraph/in-step", test_paragraph_in_step);
+    ADD("paragraph/nothing-left", test_paragraphs_nothing_left);
 
 #undef ADD
 

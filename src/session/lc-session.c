@@ -1878,6 +1878,8 @@ step_enqueue_locked(LcSession *self, LcTurnStep *step)
 /*
  * Turn whatever prose has accumulated into a step.  Lock held.
  */
+static gboolean session_strip_non_answer(gchar *text);
+
 static void
 step_flush_text_locked(LcSession *self)
 {
@@ -1895,9 +1897,12 @@ step_flush_text_locked(LcSession *self)
             return;
 
         /* A step is posted too, so the same rule applies to it. */
-        if (self->step_text_kind == LC_TURN_STEP_TEXT &&
-            lc_session_is_non_answer_artifact(text))
-            return;
+        if (self->step_text_kind == LC_TURN_STEP_TEXT) {
+            session_strip_non_answer(text);
+
+            if (text[0] == '\0')
+                return;
+        }
 
         step = lc_turn_step_new(self->step_text_kind, text, NULL, NULL, FALSE);
     }
@@ -2571,14 +2576,70 @@ lc_session_is_non_answer_artifact(const gchar *response_text)
 }
 
 /*
+ * session_strip_non_answer:
+ * @text: (inout): text without surrounding whitespace, edited in place
+ *
+ * Removes every leading and trailing paragraph that is a non-answer
+ * artifact, along with the blank lines that set it off.  ai-glib appends
+ * the text of a turn the CLI ran by itself to the same block after a
+ * blank line, so this is how the phrase usually arrives behind a real
+ * answer.  A paragraph in the middle is left alone.  Text that is
+ * nothing but the phrase comes out empty.
+ *
+ * Returns: %TRUE if anything was removed
+ */
+static gboolean
+session_strip_non_answer(gchar *text)
+{
+    gboolean cut = FALSE;
+    gchar *split;
+
+    /* Trailing paragraphs, last one first. */
+    while ((split = g_strrstr(text, "\n\n")) != NULL &&
+           lc_session_is_non_answer_artifact(split + 2)) {
+        *split = '\0';
+        g_strchomp(text);
+        cut = TRUE;
+    }
+
+    /* Leading paragraphs. */
+    while ((split = strstr(text, "\n\n")) != NULL) {
+        g_autofree gchar *first = g_strndup(text, (gsize)(split - text));
+        const gchar *rest = split + 2;
+        const gchar *p;
+
+        if (!lc_session_is_non_answer_artifact(first))
+            break;
+
+        /* Skip further blank lines, but keep the next line's indent. */
+        for (p = rest; g_ascii_isspace(*p); p++) {
+            if (*p == '\n')
+                rest = p + 1;
+        }
+
+        memmove(text, rest, strlen(rest) + 1);
+        cut = TRUE;
+    }
+
+    /* What is left, or all there ever was, may be the phrase itself. */
+    if (lc_session_is_non_answer_artifact(text)) {
+        text[0] = '\0';
+        cut = TRUE;
+    }
+
+    return cut;
+}
+
+/*
  * session_response_text:
  * @response: (nullable): what the turn returned
  * @non_answer: (out): set when the turn wrote nothing but the phrase
  *
- * ai_response_get_text() with every block that is exactly a non-answer
- * artifact left out.  A response without one comes back untouched.  When
- * nothing else is left, @non_answer is set and the full text is returned
- * so it can be logged and quoted in the retry.
+ * ai_response_get_text() with every non-answer artifact left out: whole
+ * blocks, and leading or trailing paragraphs of a block.  A response
+ * without one comes back untouched.  When nothing else is left,
+ * @non_answer is set and the full text is returned so it can be logged
+ * and quoted in the retry.
  *
  * Returns: (transfer full) (nullable): the text, free with g_free()
  */
@@ -5059,6 +5120,9 @@ lc_session_set_last_route_decision(LcSession             *self,
  * message is worse than a missing one, because it is a reply with no
  * body and reads as the agent having deliberately said nothing.
  *
+ * Non-answer artifacts are removed as session_strip_non_answer() does;
+ * @dropped, if given, counts the blocks that lost something.
+ *
  * Returns: (transfer full) (element-type utf8): the parts, possibly
  *   empty
  */
@@ -5088,15 +5152,13 @@ lc_session_split_text_blocks(AiResponse *response, guint *dropped)
 
         stripped = g_strstrip(g_strdup(text));
 
-        if (*stripped == '\0') {
+        if (session_strip_non_answer(stripped) && dropped != NULL)
+            (*dropped)++;
+
+        if (*stripped == '\0')
             g_free(stripped);
-        } else if (lc_session_is_non_answer_artifact(stripped)) {
-            if (dropped != NULL)
-                (*dropped)++;
-            g_free(stripped);
-        } else {
+        else
             g_ptr_array_add(parts, stripped);
-        }
     }
 
     return parts;

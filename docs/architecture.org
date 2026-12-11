@@ -193,7 +193,7 @@ Signals:
 - *Session persistence*: AI session IDs tracked for =--resume=.
 - *Markdown-to-HTML*: AI responses converted from markdown to HTML for Matrix =formatted_body= (fenced code blocks, inline code, bold, italic, line breaks).
 - *Inactivity tracking*: =last_activity= timestamp for timeout-based reaping.
-- *Non-answers are never posted*: text that is, as a whole, "No response requested" (or "needed" / "required"; any case, with or without the period or surrounding quotes) is dropped from the reply and from the turn's text steps. In a reply of several content blocks only the matching blocks are dropped. A turn with nothing else is run once more with the original message quoted; if that answers the same way the turn is treated as empty and a warning names the session and room. A longer text that merely contains the phrase is posted unchanged.
+- *Non-answers are never posted*: text that is, as a whole, "No response requested" (or "needed" / "required"; any case, with or without the period or surrounding quotes) is dropped from the reply and from the turn's text steps. In a reply of several content blocks only the matching blocks are dropped. A leading or trailing paragraph of a block (set off by a blank line) that matches is stripped the same way and the rest is posted; this is how the phrase arrives when the CLI runs a later turn by itself and ai-glib appends its text to the same block. A turn with nothing else is run once more with the original message quoted; if that answers the same way the turn is treated as empty and a warning names the session and room. A paragraph in the middle, or a sentence that merely contains the phrase, is posted unchanged.
 
 GObject properties: ="state"= (LcSessionState), ="session-key"= (string).
 
