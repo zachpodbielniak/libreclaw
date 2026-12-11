@@ -8,6 +8,8 @@
  */
 
 #include "libreclaw.h"
+#include "lc-message-private.h"
+#include <string.h>
 
 /* ========================================================================= */
 /* LcInboundMessage                                                          */
@@ -523,6 +525,46 @@ lc_outbound_message_get_segment_count(const LcOutboundMessage *msg)
     return msg->segment_count;
 }
 
+/*
+ * lc_failure_reason_cut:
+ *
+ * See lc-message-private.h.  The first line only, then at most
+ * LC_FAILURE_REASON_MAX_CHARS whole characters; invalid UTF-8 ends it.
+ */
+gchar *
+lc_failure_reason_cut(const gchar *text)
+{
+    const gchar *end;
+    const gchar *valid_end;
+    const gchar *p;
+    glong n;
+
+    if (text == NULL)
+        return NULL;
+
+    /* The first line only. */
+    end = strchr(text, '\n');
+    if (end == NULL)
+        end = text + strlen(text);
+
+    /* Never past invalid UTF-8. */
+    if (!g_utf8_validate(text, end - text, &valid_end))
+        end = valid_end;
+
+    /* At most LC_FAILURE_REASON_MAX_CHARS whole characters. */
+    p = text;
+    for (n = 0; n < LC_FAILURE_REASON_MAX_CHARS && p < end; n++)
+        p = g_utf8_next_char(p);
+    if (p < end)
+        end = p;
+
+    /* A CRLF line ending leaves its CR behind. */
+    if (end > text && end[-1] == '\r')
+        end--;
+
+    return g_strndup(text, end - text);
+}
+
 void
 lc_outbound_message_set_failure(LcOutboundMessage *msg,
                                 const gchar       *failure)
@@ -530,7 +572,7 @@ lc_outbound_message_set_failure(LcOutboundMessage *msg,
     g_return_if_fail(msg != NULL);
 
     g_free(msg->failure);
-    msg->failure = g_strdup(failure);
+    msg->failure = lc_failure_reason_cut(failure);
 }
 
 const gchar *

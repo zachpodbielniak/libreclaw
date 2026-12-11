@@ -17,6 +17,7 @@
 #include <gio/gunixsocketaddress.h>
 #include <glib/gstdio.h>
 #include <json-glib/json-glib.h>
+#include <string.h>
 
 typedef struct {
     GSocketService    *service;
@@ -654,6 +655,80 @@ test_failed_reply_is_marked(void)
     payload = json_object_get_object_member(fine, "payload");
     g_assert_false(json_object_has_member(payload, "failed"));
     g_assert_false(json_object_has_member(payload, "failure"));
+
+    fixture_teardown(&fixture);
+}
+
+/*
+ * A failure reason is a label, not the account: the first line of the
+ * error, at most 300 characters.  With ai-glib 0.20.0 a CLI error can
+ * carry "(exit N; stderr: ...)" -- up to 4 KiB -- after its first line,
+ * and lc-app passes the whole GError message to the setter; none of the
+ * stderr may reach chat.message_out's "failure".  A long first line is
+ * cut on a UTF-8 character boundary.
+ */
+static void
+test_failed_reply_reason_is_cut(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(LcClawtillaChannel) channel = NULL;
+    g_autoptr(JsonObject) hello = NULL;
+    g_autoptr(JsonObject) failed = NULL;
+    g_autoptr(JsonObject) wide = NULL;
+    g_autoptr(LcOutboundMessage) message = NULL;
+    g_autoptr(LcOutboundMessage) long_line = NULL;
+    g_autoptr(GString) error_text = NULL;
+    g_autoptr(GString) wide_text = NULL;
+    const gchar *reason;
+    JsonObject *payload;
+    guint i;
+
+    fixture_setup(&fixture);
+    channel = lc_clawtilla_channel_new(fixture.socket_path, "chief");
+    lc_channel_connect_async(LC_CHANNEL(channel), NULL, NULL, NULL);
+    g_assert_true(pump_until(have_connection, &fixture, 2000));
+    hello = read_frame(&fixture, NULL);
+
+    /* The GError message lc-app is handed, with 5000 bytes of stderr. */
+    error_text = g_string_new("CLI error: x\n(exit 1; stderr: ");
+    for (i = 0; i < 5000; i++)
+        g_string_append_c(error_text, 'e');
+    g_string_append_c(error_text, ')');
+
+    message = lc_outbound_message_new("clawtilla", "task:1", NULL,
+                                      "Error: CLI error: x", NULL, NULL);
+    lc_outbound_message_set_failure(message, error_text->str);
+    g_assert_cmpstr(lc_outbound_message_get_failure(message), ==,
+                    "CLI error: x");
+    lc_channel_send_message_async(LC_CHANNEL(channel), message, NULL, NULL,
+                                  NULL);
+    failed = read_frame(&fixture, NULL);
+    payload = json_object_get_object_member(failed, "payload");
+    g_assert_true(json_object_get_boolean_member(payload, "failed"));
+    reason = json_object_get_string_member(payload, "failure");
+    g_assert_cmpstr(reason, ==, "CLI error: x");
+    g_assert_cmpuint(strlen(reason), <=, 300);
+    g_assert_null(strchr(reason, '\n'));
+
+    /* One long line of two-byte characters: 300 of them, whole. */
+    wide_text = g_string_new(NULL);
+    for (i = 0; i < 400; i++)
+        g_string_append(wide_text, "\xc3\xa9");
+    long_line = lc_outbound_message_new("clawtilla", "task:1", NULL,
+                                        "Error", NULL, NULL);
+    lc_outbound_message_set_failure(long_line, wide_text->str);
+    lc_channel_send_message_async(LC_CHANNEL(channel), long_line, NULL,
+                                  NULL, NULL);
+    wide = read_frame(&fixture, NULL);
+    payload = json_object_get_object_member(wide, "payload");
+    reason = json_object_get_string_member(payload, "failure");
+    g_assert_true(g_utf8_validate(reason, -1, NULL));
+    g_assert_cmpint(g_utf8_strlen(reason, -1), ==, 300);
+    g_assert_cmpuint(strlen(reason), ==, 600);
+
+    /* None stays none. */
+    lc_outbound_message_set_failure(long_line, NULL);
+    g_assert_null(lc_outbound_message_get_failure(long_line));
 
     fixture_teardown(&fixture);
 }
@@ -1652,6 +1727,8 @@ main(int argc, char *argv[])
     g_test_add_func("/clawtilla-channel/outbound", test_outbound_message_is_sent);
     g_test_add_func("/clawtilla-channel/failed-reply-is-marked",
                     test_failed_reply_is_marked);
+    g_test_add_func("/clawtilla-channel/failure-reason-is-cut",
+                    test_failed_reply_reason_is_cut);
     g_test_add_func("/clawtilla-channel/split-reply-is-numbered",
                     test_split_reply_is_numbered);
     g_test_add_func("/clawtilla-channel/unsplit-reply-is-not-numbered",

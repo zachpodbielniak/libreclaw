@@ -400,7 +400,7 @@ const gchar * lc_outbound_message_get_thread_id(const LcOutboundMessage *msg);
 /**
  * lc_outbound_message_set_failure:
  * @msg: an #LcOutboundMessage
- * @failure: (nullable): why the turn failed, short; %NULL for none
+ * @failure: (nullable): why the turn failed; %NULL for none
  *
  * Marks the reply as the account of a failed turn rather than an answer:
  * the CLI ended the turn with an error (Claude Code's `"is_error": true`,
@@ -408,6 +408,11 @@ const gchar * lc_outbound_message_get_thread_id(const LcOutboundMessage *msg);
  * still delivered; a channel that can say so (the clawtilla bridge's
  * `failed` and `failure` members) does, so a task is not settled as
  * done on it.
+ *
+ * Only the first line of @failure is kept, at most 300 characters, cut
+ * on a UTF-8 character boundary (since 0.32.4): an error message can
+ * carry a CLI's stderr after its first line, and a reason is a label,
+ * not the account.  Pass the whole error; the cut is made here.
  *
  * Since: 0.32.1
  */

@@ -10,6 +10,7 @@
 #include "libreclaw.h"
 #include "util/lc-source.h"
 #include "session/lc-session-manager-private.h"
+#include "core/lc-message-private.h"
 
 #include <cmark.h>
 #include <execinfo.h>
@@ -5371,11 +5372,20 @@ lc_app_error_to_user_message(const GError *error)
         return g_strdup("My context window is full. I need to start a fresh conversation. "
                         "Use !new to create a new session when ready.");
 
-    /* Everything else: pass the underlying detail through verbatim so
-     * the failure is visible without digging through the journal.
-     * error->message is the printf ARGUMENT here, so any '%' in it is
-     * treated literally -- no format-string hazard. */
-    return g_strdup_printf("Error: %s", error->message);
+    /*
+     * Everything else: pass the underlying detail through so the
+     * failure is visible without digging through the journal -- its
+     * first line, cut as a failure reason is.  A CLI error can carry
+     * its stderr after that line (up to 4 KiB), which stays in the log
+     * and the recorded refusal and never reaches a room.  The cut text
+     * is the printf ARGUMENT here, so any '%' in it is treated
+     * literally -- no format-string hazard.
+     */
+    {
+        g_autofree gchar *first = lc_failure_reason_cut(error->message);
+
+        return g_strdup_printf("Error: %s", first != NULL ? first : "");
+    }
 }
 
 /* ------------------------------------------------------------------ */
@@ -9270,7 +9280,12 @@ on_process_message_finish(
                     lc_inbound_message_get_thread_id(data->inbound)
                 );
 
-                /* Not an answer: the turn failed, and says why. */
+                /*
+                 * Not an answer: the turn failed, and says why.  The
+                 * setter keeps the first line only, at most 300
+                 * characters: a CLI error can carry its stderr after
+                 * that, which belongs in the log above, not the room.
+                 */
                 lc_outbound_message_set_failure(err_reply, err_msg);
 
                 lc_channel_send_message_async(err_channel, err_reply,

@@ -5,6 +5,7 @@
  */
 
 #include "libreclaw.h"
+#include <string.h>
 
 /* ========================================================================= */
 /* lc_app_skip_reply_context tests                                           */
@@ -906,6 +907,46 @@ test_error_msg_empty_message(void)
     g_assert_cmpstr(msg, ==, "Error: ");
 }
 
+/**
+ * test_error_msg_stderr_is_cut:
+ *
+ * A CLI error that carries its stderr after the first line -- ai-glib
+ * 0.20.0 appends "(exit N; stderr: ...)", up to 4 KiB -- reaches the
+ * room as "Error: " and the first line only: no newline, and no more
+ * than "Error: " plus 300 bytes for an ASCII message.
+ */
+static void
+test_error_msg_stderr_is_cut(void)
+{
+    g_autoptr(GString) text = g_string_new("CLI error: x\n(exit 1; stderr: ");
+    g_autoptr(GError) error = NULL;
+    g_autoptr(GString) long_line = g_string_new(NULL);
+    g_autoptr(GError) long_error = NULL;
+    g_autofree gchar *msg = NULL;
+    g_autofree gchar *long_msg = NULL;
+    guint i;
+
+    for (i = 0; i < 5000; i++)
+        g_string_append_c(text, 'e');
+    g_string_append_c(text, ')');
+    error = g_error_new_literal(AI_ERROR, AI_ERROR_CLI_EXECUTION,
+                                text->str);
+
+    msg = lc_app_error_to_user_message(error);
+    g_assert_cmpstr(msg, ==, "Error: CLI error: x");
+    g_assert_null(strchr(msg, '\n'));
+    g_assert_cmpuint(strlen(msg), <=, 307);
+
+    /* One long ASCII line: "Error: " and 300 of it. */
+    for (i = 0; i < 5000; i++)
+        g_string_append_c(long_line, 'w');
+    long_error = g_error_new_literal(AI_ERROR, AI_ERROR_CLI_EXECUTION,
+                                     long_line->str);
+    long_msg = lc_app_error_to_user_message(long_error);
+    g_assert_cmpuint(strlen(long_msg), ==, 307);
+    g_assert_true(g_str_has_prefix(long_msg, "Error: www"));
+}
+
 /* ========================================================================= */
 /* main                                                                      */
 /* ========================================================================= */
@@ -1110,6 +1151,8 @@ main(int argc, char *argv[])
                     test_error_msg_percent_in_message);
     g_test_add_func("/app/error-to-user-message/empty-message",
                     test_error_msg_empty_message);
+    g_test_add_func("/app/error-to-user-message/stderr-is-cut",
+                    test_error_msg_stderr_is_cut);
 
     g_test_add_func("/app/subagent-verbs/help-form",
                     test_subagent_verbs_help_form);
