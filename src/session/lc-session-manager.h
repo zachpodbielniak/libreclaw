@@ -667,7 +667,7 @@ lc_session_manager_load_sessions(
  * database nor a persist directory the call reports success and
  * restores nothing.
  *
- * Since: 0.33.0
+ * Since: 0.34.0
  */
 void
 lc_session_manager_load_sessions_async(
@@ -688,7 +688,7 @@ lc_session_manager_load_sessions_async(
  *
  * Returns: %TRUE on success, %FALSE on error
  *
- * Since: 0.33.0
+ * Since: 0.34.0
  */
 gboolean
 lc_session_manager_load_sessions_finish(
