@@ -1708,6 +1708,530 @@ test_session_fork_is_answered(void)
     fixture_teardown(&fixture);
 }
 
+/* ── The outbound queue (VENTURE #285) ───────────────────────────── */
+
+/*
+ * A daemon that stops reading must not stop libreclaw.  Every frame used
+ * to be a blocking write on the main loop, so the first one that did not
+ * fit in the socket's send buffer froze every channel, timer and turn.
+ *
+ * These run in a child (g_test_trap_subprocess) with a deadline: against
+ * the blocking writer the child hangs inside a send, and the parent sees
+ * a timeout instead of the suite hanging.
+ */
+
+#define QUEUE_FRAMES       80
+#define QUEUE_BODY_BYTES   (16 * 1024)   /* 80 x 16 KiB: 1.25 MiB queued */
+#define QUEUE_CHILD_USEC   (60 * G_USEC_PER_SEC)
+
+/* What the send callbacks saw, in the order they fired. */
+typedef struct {
+    guint    fired;
+    guint    order[QUEUE_FRAMES];
+    guint    calls[QUEUE_FRAMES];
+    gboolean ok[QUEUE_FRAMES];
+    GError  *errors[QUEUE_FRAMES];
+} SendLog;
+
+static SendLog send_log;
+
+static void
+on_queued_send(GObject *source, GAsyncResult *result, gpointer user_data)
+{
+    guint index = GPOINTER_TO_UINT(user_data);
+    GError *error = NULL;
+
+    g_assert_cmpuint(index, <, QUEUE_FRAMES);
+
+    send_log.ok[index] = lc_channel_send_message_finish(LC_CHANNEL(source),
+                                                        result, &error);
+    send_log.errors[index] = error;
+    send_log.calls[index]++;
+    send_log.order[send_log.fired++] = index;
+}
+
+static void
+send_log_reset(void)
+{
+    guint i;
+
+    for (i = 0; i < QUEUE_FRAMES; i++)
+        g_clear_error(&send_log.errors[i]);
+    memset(&send_log, 0, sizeof send_log);
+}
+
+/* Every callback fired exactly once, and in the order of the sends. */
+static void
+assert_fired_once_in_order(void)
+{
+    guint i;
+
+    g_assert_cmpuint(send_log.fired, ==, QUEUE_FRAMES);
+    for (i = 0; i < QUEUE_FRAMES; i++) {
+        g_assert_cmpuint(send_log.calls[i], ==, 1);
+        g_assert_cmpuint(send_log.order[i], ==, i);
+    }
+}
+
+/* A timer on the main loop: how often it ran, and its longest silence. */
+typedef struct {
+    guint  ticks;
+    gint64 last;
+    gint64 max_gap;
+} Ticker;
+
+static gboolean
+on_tick(gpointer user_data)
+{
+    Ticker *ticker = user_data;
+    gint64 now = g_get_monotonic_time();
+
+    if (ticker->last != 0)
+        ticker->max_gap = MAX(ticker->max_gap, now - ticker->last);
+    ticker->last = now;
+    ticker->ticks++;
+
+    return G_SOURCE_CONTINUE;
+}
+
+/* Runs the default main loop for @ms milliseconds. */
+static void
+run_for(guint ms)
+{
+    gint64 deadline = g_get_monotonic_time() + (gint64)ms * 1000;
+
+    while (g_get_monotonic_time() < deadline) {
+        if (!g_main_context_iteration(NULL, FALSE))
+            g_usleep(500);
+    }
+}
+
+static gboolean
+all_sends_fired(gpointer data)
+{
+    (void)data;
+    return send_log.fired == QUEUE_FRAMES;
+}
+
+/* Queues QUEUE_FRAMES messages; their bodies start "#<index>:". */
+static void
+queue_big_messages(LcClawtillaChannel *channel)
+{
+    g_autofree gchar *filler = g_strnfill(QUEUE_BODY_BYTES, 'x');
+    guint i;
+
+    for (i = 0; i < QUEUE_FRAMES; i++) {
+        g_autofree gchar *body = g_strdup_printf("#%05u:%s", i, filler);
+        g_autoptr(LcOutboundMessage) message =
+            lc_outbound_message_new("clawtilla", "standup", NULL, body,
+                                    NULL, NULL);
+
+        lc_channel_send_message_async(LC_CHANNEL(channel), message, NULL,
+                                      on_queued_send, GUINT_TO_POINTER(i));
+    }
+}
+
+/* Connects @channel to @fixture's socket and takes the hello off it. */
+static void
+connect_and_take_hello(Fixture *fixture, LcClawtillaChannel *channel)
+{
+    g_autoptr(JsonObject) hello = NULL;
+    g_autofree gchar *kind = NULL;
+
+    lc_clawtilla_channel_set_reconnect_backoff(channel, 0);
+    lc_channel_connect_async(LC_CHANNEL(channel), NULL, NULL, NULL);
+    g_assert_true(pump_until(have_connection, fixture, 2000));
+
+    hello = read_frame(fixture, &kind);
+    g_assert_cmpstr(kind, ==, "control.hello");
+}
+
+/* The peer's side: every line it has read, collected off the main loop. */
+typedef struct {
+    GDataInputStream *input;
+    GPtrArray        *lines;
+    gboolean          ended;
+} PeerReader;
+
+static void peer_read_next(PeerReader *reader);
+
+static void
+on_peer_line(GObject *source, GAsyncResult *result, gpointer user_data)
+{
+    PeerReader *reader = user_data;
+    g_autoptr(GError) error = NULL;
+    gchar *line;
+
+    line = g_data_input_stream_read_line_finish(G_DATA_INPUT_STREAM(source),
+                                                result, NULL, &error);
+    if (line == NULL) {
+        reader->ended = TRUE;
+        return;
+    }
+
+    g_ptr_array_add(reader->lines, line);
+    peer_read_next(reader);
+}
+
+static void
+peer_read_next(PeerReader *reader)
+{
+    g_data_input_stream_read_line_async(reader->input, G_PRIORITY_DEFAULT,
+                                        NULL, on_peer_line, reader);
+}
+
+static gboolean
+peer_has_all(gpointer data)
+{
+    PeerReader *reader = data;
+
+    return reader->lines->len >= QUEUE_FRAMES && send_log.fired == QUEUE_FRAMES;
+}
+
+static void
+queue_unread_peer_child(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(LcClawtillaChannel) channel = NULL;
+    PeerReader reader = { 0 };
+    Ticker ticker = { 0 };
+    guint tick_id;
+    guint ticks_while_queued;
+    guint i;
+
+    send_log_reset();
+    fixture_setup(&fixture);
+
+    channel = lc_clawtilla_channel_new(fixture.socket_path, "chief");
+    connect_and_take_hello(&fixture, channel);
+
+    tick_id = g_timeout_add(10, on_tick, &ticker);
+
+    /* The peer reads nothing: 1.25 MiB cannot all fit in the socket. */
+    queue_big_messages(channel);
+
+    /* Every send returned, and the loop keeps turning while they wait. */
+    run_for(500);
+    ticks_while_queued = ticker.ticks;
+    g_assert_cmpuint(ticks_while_queued, >=, 10);
+    g_assert_cmpint(ticker.max_gap, <, 250 * 1000);
+
+    /* Some are still waiting -- the queue really did back up. */
+    g_assert_cmpuint(send_log.fired, <, QUEUE_FRAMES);
+    g_assert_true(lc_channel_is_connected(LC_CHANNEL(channel)));
+
+    /* Now the peer reads: every frame arrives, whole and in order. */
+    reader.input = fixture.input;
+    reader.lines = g_ptr_array_new_with_free_func(g_free);
+    peer_read_next(&reader);
+    g_assert_true(pump_until(peer_has_all, &reader, 20000));
+
+    g_assert_cmpuint(reader.lines->len, ==, QUEUE_FRAMES);
+    for (i = 0; i < QUEUE_FRAMES; i++) {
+        g_autoptr(JsonParser) parser = json_parser_new();
+        g_autofree gchar *prefix = g_strdup_printf("#%05u:", i);
+        const gchar *line = g_ptr_array_index(reader.lines, i);
+        JsonObject *envelope;
+        JsonObject *payload;
+        const gchar *body;
+
+        g_assert_true(json_parser_load_from_data(parser, line, -1, NULL));
+        envelope = json_node_get_object(json_parser_get_root(parser));
+        g_assert_cmpstr(json_object_get_string_member(envelope, "kind"), ==,
+                        "chat.message_out");
+        payload = json_object_get_object_member(envelope, "payload");
+        body = json_object_get_string_member(payload, "body");
+        g_assert_true(g_str_has_prefix(body, prefix));
+        g_assert_cmpuint(strlen(body), ==, strlen(prefix) + QUEUE_BODY_BYTES);
+    }
+
+    /* Each callback once, in send order, and every one a success. */
+    assert_fired_once_in_order();
+    for (i = 0; i < QUEUE_FRAMES; i++) {
+        g_assert_no_error(send_log.errors[i]);
+        g_assert_true(send_log.ok[i]);
+    }
+
+    /* The timer never stopped. */
+    g_assert_cmpuint(ticker.ticks, >, ticks_while_queued);
+    g_assert_cmpint(ticker.max_gap, <, 250 * 1000);
+
+    g_source_remove(tick_id);
+    /* The reader's input is the fixture's; the teardown frees it. */
+    g_ptr_array_unref(reader.lines);
+    g_clear_object(&channel);
+    fixture_teardown(&fixture);
+    send_log_reset();
+}
+
+static void
+test_queue_unread_peer(void)
+{
+    if (g_test_subprocess()) {
+        queue_unread_peer_child();
+        return;
+    }
+
+    g_test_trap_subprocess(NULL, QUEUE_CHILD_USEC, G_TEST_SUBPROCESS_DEFAULT);
+    g_test_trap_assert_passed();
+}
+
+/* How often connection-changed said FALSE. */
+static void
+on_connection_changed(LcChannel *channel, gboolean connected,
+                      gpointer user_data)
+{
+    guint *downs = user_data;
+
+    (void)channel;
+    if (!connected)
+        (*downs)++;
+}
+
+/*
+ * The peer goes away with frames queued.  The write fails, and with it
+ * every frame behind it: each callback once, in order, with an error;
+ * the channel is down, said once.
+ */
+static void
+queue_write_error_child(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(LcClawtillaChannel) channel = NULL;
+    GWeakRef weak;
+    guint downs = 0;
+    guint first_failed = G_MAXUINT;
+    guint i;
+
+    /* The write failure is a warning; here it is expected, not fatal. */
+    g_log_set_always_fatal(G_LOG_FATAL_MASK | G_LOG_LEVEL_CRITICAL);
+
+    send_log_reset();
+    fixture_setup(&fixture);
+
+    channel = lc_clawtilla_channel_new(fixture.socket_path, "chief");
+    g_signal_connect(channel, "connection-changed",
+                     G_CALLBACK(on_connection_changed), &downs);
+    connect_and_take_hello(&fixture, channel);
+
+    queue_big_messages(channel);
+    run_for(100);
+    g_assert_cmpuint(send_log.fired, <, QUEUE_FRAMES);
+
+    /* The daemon dies: its end of the socket closes unread. */
+    g_io_stream_close(G_IO_STREAM(fixture.accepted), NULL, NULL);
+    g_clear_object(&fixture.input);
+    g_clear_object(&fixture.accepted);
+
+    g_assert_true(pump_until(all_sends_fired, NULL, 10000));
+    assert_fired_once_in_order();
+
+    /* Some went out before the close; none after the first failure. */
+    for (i = 0; i < QUEUE_FRAMES; i++) {
+        if (!send_log.ok[i] && first_failed == G_MAXUINT)
+            first_failed = i;
+        if (first_failed != G_MAXUINT) {
+            g_assert_false(send_log.ok[i]);
+            g_assert_nonnull(send_log.errors[i]);
+            g_assert_true(send_log.errors[i]->domain == G_IO_ERROR);
+        }
+    }
+    g_assert_cmpuint(first_failed, <, QUEUE_FRAMES);
+
+    g_assert_false(lc_channel_is_connected(LC_CHANNEL(channel)));
+    run_for(50);
+    g_assert_cmpuint(downs, ==, 1);
+
+    /* Nothing holds the channel once its sends have all answered. */
+    g_weak_ref_init(&weak, channel);
+    g_clear_object(&channel);
+    run_for(50);
+    g_assert_null(g_weak_ref_get(&weak));
+    g_weak_ref_clear(&weak);
+
+    fixture_teardown(&fixture);
+    send_log_reset();
+}
+
+static void
+test_queue_write_error(void)
+{
+    if (g_test_subprocess()) {
+        queue_write_error_child();
+        return;
+    }
+
+    g_test_trap_subprocess(NULL, QUEUE_CHILD_USEC, G_TEST_SUBPROCESS_DEFAULT);
+    g_test_trap_assert_passed();
+    g_test_trap_assert_stderr("*clawtilla: write failed*");
+}
+
+/* Disposed with frames queued: every one fails cancelled, in order. */
+static void
+queue_dispose_child(void)
+{
+    Fixture fixture = { 0 };
+    LcClawtillaChannel *channel;
+    GWeakRef weak;
+    guint i;
+
+    send_log_reset();
+    fixture_setup(&fixture);
+
+    channel = lc_clawtilla_channel_new(fixture.socket_path, "chief");
+    connect_and_take_hello(&fixture, channel);
+
+    queue_big_messages(channel);
+    run_for(100);
+    g_assert_cmpuint(send_log.fired, <, QUEUE_FRAMES);
+
+    /* What an owner tearing down a channel with sends in flight does. */
+    g_weak_ref_init(&weak, channel);
+    g_object_run_dispose(G_OBJECT(channel));
+    g_object_unref(channel);
+
+    g_assert_true(pump_until(all_sends_fired, NULL, 5000));
+    assert_fired_once_in_order();
+
+    for (i = 0; i < QUEUE_FRAMES; i++) {
+        if (send_log.ok[i])
+            continue;
+        g_assert_error(send_log.errors[i], G_IO_ERROR, G_IO_ERROR_CANCELLED);
+    }
+    g_assert_false(send_log.ok[QUEUE_FRAMES - 1]);
+
+    /* The last task let go of it: the channel is gone. */
+    run_for(50);
+    g_assert_null(g_weak_ref_get(&weak));
+    g_weak_ref_clear(&weak);
+
+    fixture_teardown(&fixture);
+    send_log_reset();
+}
+
+static void
+test_queue_dispose(void)
+{
+    if (g_test_subprocess()) {
+        queue_dispose_child();
+        return;
+    }
+
+    g_test_trap_subprocess(NULL, QUEUE_CHILD_USEC, G_TEST_SUBPROCESS_DEFAULT);
+    g_test_trap_assert_passed();
+}
+
+static void
+on_disconnected(GObject *source, GAsyncResult *result, gpointer user_data)
+{
+    gboolean *done = user_data;
+
+    g_assert_true(lc_channel_disconnect_finish(LC_CHANNEL(source), result,
+                                               NULL));
+    *done = TRUE;
+}
+
+static gboolean
+flag_is_set(gpointer data)
+{
+    return *(gboolean *)data;
+}
+
+/*
+ * Disconnecting while the daemon is not reading: the bye cannot get out,
+ * so the disconnect gives up after its flush deadline instead of hanging,
+ * and every queued frame fails cancelled.
+ */
+static void
+queue_disconnect_child(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(LcClawtillaChannel) channel = NULL;
+    gboolean done = FALSE;
+    gint64 started;
+    guint i;
+
+    send_log_reset();
+    fixture_setup(&fixture);
+
+    channel = lc_clawtilla_channel_new(fixture.socket_path, "chief");
+    connect_and_take_hello(&fixture, channel);
+
+    queue_big_messages(channel);
+    run_for(100);
+    g_assert_cmpuint(send_log.fired, <, QUEUE_FRAMES);
+
+    started = g_get_monotonic_time();
+    lc_channel_disconnect_async(LC_CHANNEL(channel), NULL, on_disconnected,
+                                &done);
+    g_assert_false(lc_channel_is_connected(LC_CHANNEL(channel)));
+
+    g_assert_true(pump_until(flag_is_set, &done, 10000));
+    g_assert_cmpint(g_get_monotonic_time() - started, <, 6 * G_USEC_PER_SEC);
+    g_assert_true(pump_until(all_sends_fired, NULL, 5000));
+    assert_fired_once_in_order();
+
+    for (i = 0; i < QUEUE_FRAMES; i++) {
+        if (!send_log.ok[i])
+            g_assert_error(send_log.errors[i], G_IO_ERROR,
+                           G_IO_ERROR_CANCELLED);
+    }
+    g_assert_false(send_log.ok[QUEUE_FRAMES - 1]);
+
+    g_clear_object(&channel);
+    fixture_teardown(&fixture);
+    send_log_reset();
+}
+
+static void
+test_queue_disconnect(void)
+{
+    if (g_test_subprocess()) {
+        queue_disconnect_child();
+        return;
+    }
+
+    g_test_trap_subprocess(NULL, QUEUE_CHILD_USEC, G_TEST_SUBPROCESS_DEFAULT);
+    g_test_trap_assert_passed();
+}
+
+/*
+ * With room in the socket the bye still goes out on a disconnect, after
+ * everything sent before it.
+ */
+static void
+test_disconnect_says_bye(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(LcClawtillaChannel) channel = NULL;
+    g_autoptr(LcOutboundMessage) message = NULL;
+    g_autoptr(JsonObject) sent = NULL;
+    g_autoptr(JsonObject) bye = NULL;
+    g_autofree gchar *kind = NULL;
+    g_autofree gchar *bye_kind = NULL;
+    gboolean done = FALSE;
+
+    fixture_setup(&fixture);
+
+    channel = lc_clawtilla_channel_new(fixture.socket_path, "chief");
+    connect_and_take_hello(&fixture, channel);
+
+    message = lc_outbound_message_new("clawtilla", "standup", NULL,
+                                      "last words", NULL, NULL);
+    lc_channel_send_message_async(LC_CHANNEL(channel), message, NULL, NULL,
+                                  NULL);
+    lc_channel_disconnect_async(LC_CHANNEL(channel), NULL, on_disconnected,
+                                &done);
+    g_assert_true(pump_until(flag_is_set, &done, 2000));
+
+    sent = read_frame(&fixture, &kind);
+    g_assert_cmpstr(kind, ==, "chat.message_out");
+    bye = read_frame(&fixture, &bye_kind);
+    g_assert_cmpstr(bye_kind, ==, "control.bye");
+
+    fixture_teardown(&fixture);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -1756,6 +2280,16 @@ main(int argc, char *argv[])
                     test_session_fork_unsupported);
     g_test_add_func("/clawtilla-channel/session-fork",
                     test_session_fork_is_answered);
+    g_test_add_func("/clawtilla-channel/queue/unread-peer-keeps-loop-running",
+                    test_queue_unread_peer);
+    g_test_add_func("/clawtilla-channel/queue/write-error-fails-pending",
+                    test_queue_write_error);
+    g_test_add_func("/clawtilla-channel/queue/dispose-fails-pending",
+                    test_queue_dispose);
+    g_test_add_func("/clawtilla-channel/queue/disconnect-gives-up-on-a-stalled-daemon",
+                    test_queue_disconnect);
+    g_test_add_func("/clawtilla-channel/queue/disconnect-says-bye",
+                    test_disconnect_says_bye);
 
     return g_test_run();
 }

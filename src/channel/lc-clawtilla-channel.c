@@ -29,6 +29,16 @@
 #define MAX_FRAME_BYTES (8 * 1024 * 1024)
 #define RECONNECT_BACKOFF_CAP_SECONDS 300
 
+/*
+ * How long a disconnect waits for its control.bye to reach the socket when
+ * frames are still queued ahead of it.  A daemon that has stopped reading
+ * would otherwise hold the disconnect -- and the shutdown behind it --
+ * forever; this is what the blocking write used to do.
+ */
+#define DISCONNECT_FLUSH_MS 2000
+
+typedef struct _FrameQueue FrameQueue;
+
 struct _LcClawtillaChannel {
     GObject parent_instance;
 
@@ -39,8 +49,11 @@ struct _LcClawtillaChannel {
 
     GSocketConnection *connection;
     GDataInputStream  *input;
-    GOutputStream     *output;
+    FrameQueue        *queue;            /* outbound frames; see below */
+    GCancellable      *conn_cancellable; /* this connection's read and writes */
     GCancellable      *cancellable;
+
+    guint bye_timeout_id;      /* disconnect's flush deadline (lc_source token) */
 
     gboolean connected;
     gboolean shutting_down;
@@ -65,26 +78,354 @@ struct _LcClawtillaChannel {
 static void lc_clawtilla_channel_iface_init(LcChannelInterface *iface);
 static void start_read(LcClawtillaChannel *self);
 static void schedule_reconnect(LcClawtillaChannel *self);
+static void drop_connection(LcClawtillaChannel *self);
+static void on_queue_broken(LcClawtillaChannel *self, FrameQueue *queue,
+                            const GError *error);
 
 G_DEFINE_FINAL_TYPE_WITH_CODE(
     LcClawtillaChannel, lc_clawtilla_channel, G_TYPE_OBJECT,
     G_IMPLEMENT_INTERFACE(LC_TYPE_CHANNEL, lc_clawtilla_channel_iface_init))
 
-/* ── Sending ─────────────────────────────────────────────────────── */
+/* ── The outbound frame queue ────────────────────────────────────── */
+
+/*
+ * Every frame this channel sends goes through one FIFO per connection, and
+ * the main loop never waits on the socket (VENTURE #285).  This used to be
+ * a blocking g_output_stream_write_all() per frame: a daemon that stopped
+ * reading filled the socket's send buffer, and the next typing indicator
+ * froze libreclaw's whole main loop -- every channel, timer and turn.
+ *
+ * How a frame travels:
+ *
+ *   - It is serialised up front, line and "\n" in one GBytes, so a frame
+ *     is never split by anything but the socket.
+ *   - While nothing is waiting for the socket, it is written at once with
+ *     g_pollable_output_stream_write_nonblocking(): as much as the send
+ *     buffer takes, never a wait.  A frame the buffer took whole is done.
+ *   - When the buffer is full the queue arms ONE writable source and
+ *     stops.  Everything sent meanwhile queues behind the head, and the
+ *     source resumes from the byte the head stopped at.  At most one
+ *     source is armed, so frames reach the socket in the order they were
+ *     sent and never interleave.
+ *
+ * (Not g_output_stream_write_all_async(): that always completes in a
+ * later iteration, so a frame queued behind one whose bytes were already
+ * out waited for that callback.  The non-blocking first attempt sends a
+ * frame immediately whenever the socket has room, exactly as the blocking
+ * write did, and is the same non-blocking send GIO's own async write path
+ * makes on a socket.)
+ *
+ * Completion: a frame's GTask (if it has one) completes once the frame's
+ * last byte is in the socket, or with the error that stopped it.  Written
+ * and failed frames go to the queue's `done` list in queue order and one
+ * idle on the queue's context completes them in that order, so every
+ * callback fires once, in send order, never from inside the call that
+ * sent the frame.
+ *
+ * Failure: a write error fails the frame being written and every frame
+ * behind it with that error, closes the queue, and tells the channel,
+ * which marks itself disconnected and reconnects just as a failed read
+ * does (on_queue_broken()).  Closing the queue -- drop_connection(), so
+ * a disconnect, a reconnect or dispose -- fails every pending frame with
+ * G_IO_ERROR_CANCELLED.  A closed queue never writes again; the next
+ * connection gets a new one.
+ *
+ * Ownership:
+ *
+ *   - FrameQueue is refcounted.  The channel holds one reference while it
+ *     is the connection's queue (self->queue), the armed writable source
+ *     holds one, and the done idle holds one, so a queue outlives the
+ *     channel that dropped it until its last callback has run.
+ *   - queue->channel is a plain back pointer for error reports, never a
+ *     reference.  frame_queue_close() clears it, and the channel always
+ *     closes its queue before letting go of it (drop_connection(), which
+ *     dispose runs), so it never dangles.
+ *   - An OutFrame belongs to the queue from frame_queue_push() on: in
+ *     `frames` while pending, in `done` once written or failed, and freed
+ *     by the done idle right after its task is completed -- on success,
+ *     error and cancel alike.  Frames still in `done` when the last
+ *     queue reference goes (the context was never iterated again) are
+ *     freed with it, their tasks unreturned.
+ *   - An OutFrame's task is a reference of its own: the caller keeps and
+ *     drops its own.  A GTask holds its source object, so a channel with
+ *     sends pending lives until they complete; dispose (or disconnect)
+ *     fails them.
+ */
+typedef struct {
+    GBytes *bytes;    /* line + "\n" */
+    gsize   offset;   /* bytes of it already in the socket */
+    GTask  *task;     /* (nullable) completed when written or failed */
+    gchar  *what;     /* (nullable) names it in the warning if it fails */
+    GError *error;    /* set once it failed */
+} OutFrame;
+
+struct _FrameQueue {
+    gint                ref_count;
+    LcClawtillaChannel *channel;      /* (unowned) (nullable) */
+    GOutputStream      *output;       /* owned */
+    GCancellable       *cancellable;  /* owned; cancelled on close */
+    GMainContext       *context;      /* owned; where its sources run */
+    GQueue              frames;       /* OutFrame *, pending, head first */
+    GQueue              done;         /* OutFrame *, awaiting completion */
+    GSource            *wait_source;  /* owned; the one writable watch */
+    GSource            *done_source;  /* owned; the completion idle */
+    gboolean            closed;
+};
+
+static void
+out_frame_free(OutFrame *frame)
+{
+    g_bytes_unref(frame->bytes);
+    g_clear_object(&frame->task);
+    g_free(frame->what);
+    g_clear_error(&frame->error);
+    g_free(frame);
+}
+
+static FrameQueue *
+frame_queue_ref(FrameQueue *queue)
+{
+    g_atomic_int_inc(&queue->ref_count);
+    return queue;
+}
+
+static void
+frame_queue_unref(gpointer data)
+{
+    FrameQueue *queue = data;
+
+    if (!g_atomic_int_dec_and_test(&queue->ref_count))
+        return;
+
+    /* Both sources hold a reference, so neither can still be armed. */
+    g_assert(queue->wait_source == NULL);
+    g_assert(queue->done_source == NULL);
+
+    g_queue_clear_full(&queue->frames, (GDestroyNotify)out_frame_free);
+    g_queue_clear_full(&queue->done, (GDestroyNotify)out_frame_free);
+    g_clear_object(&queue->output);
+    g_clear_object(&queue->cancellable);
+    g_main_context_unref(queue->context);
+    g_free(queue);
+}
+
+static FrameQueue *
+frame_queue_new(LcClawtillaChannel *channel,
+                GOutputStream      *output,
+                GCancellable       *cancellable)
+{
+    FrameQueue *queue = g_new0(FrameQueue, 1);
+
+    queue->ref_count = 1;
+    queue->channel = channel;
+    queue->output = g_object_ref(output);
+    queue->cancellable = g_object_ref(cancellable);
+    queue->context = g_main_context_ref_thread_default();
+    g_queue_init(&queue->frames);
+    g_queue_init(&queue->done);
+
+    return queue;
+}
+
+/*
+ * The done idle: completes every written or failed frame, oldest first.
+ * A frame that has no task and failed for any reason but cancellation is
+ * logged under its `what`, when it has one; one with neither is a best
+ * effort frame (typing, a step) whose loss nobody needs to hear about.
+ */
+static gboolean
+frame_queue_on_done(gpointer data)
+{
+    FrameQueue *queue = data;
+    OutFrame *frame;
+
+    g_clear_pointer(&queue->done_source, g_source_unref);
+
+    while ((frame = g_queue_pop_head(&queue->done)) != NULL) {
+        if (frame->task != NULL) {
+            if (frame->error != NULL)
+                g_task_return_error(frame->task,
+                                    g_steal_pointer(&frame->error));
+            else
+                g_task_return_boolean(frame->task, TRUE);
+        } else if (frame->error != NULL && frame->what != NULL &&
+                   !g_error_matches(frame->error, G_IO_ERROR,
+                                    G_IO_ERROR_CANCELLED)) {
+            g_warning("clawtilla: %s not sent: %s", frame->what,
+                      frame->error->message);
+        }
+
+        out_frame_free(frame);
+    }
+
+    return G_SOURCE_REMOVE;
+}
+
+/* Moves @frame to the done list and makes sure the idle will run. */
+static void
+frame_queue_finish(FrameQueue *queue, OutFrame *frame, const GError *error)
+{
+    if (error != NULL)
+        frame->error = g_error_copy(error);
+
+    g_queue_push_tail(&queue->done, frame);
+
+    if (queue->done_source == NULL) {
+        queue->done_source = g_idle_source_new();
+        g_source_set_priority(queue->done_source, G_PRIORITY_DEFAULT);
+        g_source_set_callback(queue->done_source, frame_queue_on_done,
+                              frame_queue_ref(queue), frame_queue_unref);
+        g_source_set_static_name(queue->done_source,
+                                 "[libreclaw] clawtilla frames done");
+        g_source_attach(queue->done_source, queue->context);
+    }
+}
+
+/* Fails every pending frame with @error, in queue order. */
+static void
+frame_queue_fail_pending(FrameQueue *queue, const GError *error)
+{
+    OutFrame *frame;
+
+    while ((frame = g_queue_pop_head(&queue->frames)) != NULL)
+        frame_queue_finish(queue, frame, error);
+}
+
+static void
+frame_queue_disarm(FrameQueue *queue)
+{
+    if (queue->wait_source != NULL) {
+        g_source_destroy(queue->wait_source);
+        g_clear_pointer(&queue->wait_source, g_source_unref);
+    }
+}
+
+/*
+ * Closes @queue for good: no frame is written after this, and every one
+ * still pending fails with G_IO_ERROR_CANCELLED.  Idempotent.
+ */
+static void
+frame_queue_close(FrameQueue *queue)
+{
+    g_autoptr(GError) error = NULL;
+
+    if (queue->closed)
+        return;
+
+    queue->closed = TRUE;
+    queue->channel = NULL;
+    g_cancellable_cancel(queue->cancellable);
+    frame_queue_disarm(queue);
+
+    error = g_error_new_literal(G_IO_ERROR, G_IO_ERROR_CANCELLED,
+                                "the clawtilla connection was closed");
+    frame_queue_fail_pending(queue, error);
+}
+
+static void frame_queue_pump(FrameQueue *queue);
 
 static gboolean
-send_frame(LcClawtillaChannel *self,
-           LcBridgeFrameKind   kind,
-           const gchar        *id,
-           JsonObject         *payload,
-           GError            **error)
+frame_queue_on_writable(GObject *stream, gpointer data)
+{
+    FrameQueue *queue = data;
+
+    (void)stream;
+
+    /* The source is done either way; the pump arms a new one if needed. */
+    g_clear_pointer(&queue->wait_source, g_source_unref);
+    frame_queue_pump(queue);
+
+    return G_SOURCE_REMOVE;
+}
+
+/*
+ * Writes as much of the queue as the socket takes without waiting.  Stops
+ * at the first frame the socket cannot take whole, and arms the one
+ * writable source to carry on from there.
+ */
+static void
+frame_queue_pump(FrameQueue *queue)
+{
+    GPollableOutputStream *pollable = G_POLLABLE_OUTPUT_STREAM(queue->output);
+    OutFrame *frame;
+
+    /* on_queue_broken() may drop the channel's reference mid-pump. */
+    frame_queue_ref(queue);
+
+    while (!queue->closed && queue->wait_source == NULL &&
+           (frame = g_queue_peek_head(&queue->frames)) != NULL)
+    {
+        g_autoptr(GError) error = NULL;
+        const guint8 *data;
+        gsize length;
+        gssize written;
+
+        data = g_bytes_get_data(frame->bytes, &length);
+        written = g_pollable_output_stream_write_nonblocking(
+            pollable, data + frame->offset, length - frame->offset,
+            queue->cancellable, &error);
+
+        if (written < 0 &&
+            g_error_matches(error, G_IO_ERROR, G_IO_ERROR_WOULD_BLOCK))
+        {
+            /* Full: wait for room, holding a reference while armed. */
+            queue->wait_source = g_pollable_output_stream_create_source(
+                pollable, queue->cancellable);
+            g_source_set_callback(queue->wait_source,
+                                  G_SOURCE_FUNC(frame_queue_on_writable),
+                                  frame_queue_ref(queue), frame_queue_unref);
+            g_source_set_static_name(queue->wait_source,
+                                     "[libreclaw] clawtilla frames writable");
+            g_source_attach(queue->wait_source, queue->context);
+            break;
+        }
+
+        if (written < 0) {
+            LcClawtillaChannel *channel = queue->channel;
+
+            /* The connection is unusable: nothing behind this goes out. */
+            queue->closed = TRUE;
+            queue->channel = NULL;
+            frame_queue_fail_pending(queue, error);
+
+            if (channel != NULL)
+                on_queue_broken(channel, queue, error);
+            break;
+        }
+
+        frame->offset += (gsize)written;
+        if (frame->offset == length)
+            frame_queue_finish(queue, g_queue_pop_head(&queue->frames),
+                               NULL);
+    }
+
+    frame_queue_unref(queue);
+}
+
+/*
+ * Queues one frame.  @task (nullable) is referenced and completed once
+ * the frame is written or has failed; @what (nullable) names the frame in
+ * the warning a failure without a task is logged as.  Returns FALSE with
+ * @error set, and @task untouched, only when the frame could not be
+ * queued at all: no connection, or a payload that would not serialise.
+ */
+static gboolean
+send_frame_full(LcClawtillaChannel *self,
+                LcBridgeFrameKind   kind,
+                const gchar        *id,
+                JsonObject         *payload,
+                GTask              *task,
+                const gchar        *what,
+                GError            **error)
 {
     g_autoptr(JsonNode) envelope = NULL;
     g_autoptr(JsonGenerator) generator = NULL;
     g_autofree gchar *line = NULL;
+    OutFrame *frame;
     gsize length;
 
-    if (self->output == NULL) {
+    /* Nothing is queued behind a disconnect's bye, or on a dead queue. */
+    if (self->queue == NULL || self->queue->closed || self->shutting_down) {
         g_set_error_literal(error, LC_ERROR, LC_ERROR_CHANNEL_SEND,
                             "clawtilla channel is not connected");
         return FALSE;
@@ -101,20 +442,43 @@ send_frame(LcClawtillaChannel *self,
         return FALSE;
     }
 
-    if (!g_output_stream_write_all(self->output, line, length, NULL,
-                                   self->cancellable, error))
-        return FALSE;
+    /* The line and its newline as one buffer, so they leave together. */
+    line = g_realloc(line, length + 1);
+    line[length] = '\n';
 
-    return g_output_stream_write_all(self->output, "\n", 1, NULL,
-                                     self->cancellable, error);
+    frame = g_new0(OutFrame, 1);
+    frame->bytes = g_bytes_new_take(g_steal_pointer(&line), length + 1);
+    frame->task = (task != NULL) ? g_object_ref(task) : NULL;
+    frame->what = g_strdup(what);
+
+    g_queue_push_tail(&self->queue->frames, frame);
+
+    /* Behind an armed source it waits its turn; otherwise it goes now. */
+    if (self->queue->wait_source == NULL)
+        frame_queue_pump(self->queue);
+
+    return TRUE;
+}
+
+/* A best-effort frame: nobody is told when it lands or fails. */
+static gboolean
+send_frame(LcClawtillaChannel *self,
+           LcBridgeFrameKind   kind,
+           const gchar        *id,
+           JsonObject         *payload,
+           GError            **error)
+{
+    return send_frame_full(self, kind, id, payload, NULL, NULL, error);
 }
 
 /*
  * The handshake.  Says who we are and what protocol version we speak, so
  * the daemon can bind the connection to an agent before any chat flows.
+ * It is the first frame on a new connection's queue, so nothing can go
+ * out ahead of it; @task (nullable) completes when it has been written.
  */
 static gboolean
-send_hello(LcClawtillaChannel *self, GError **error)
+send_hello(LcClawtillaChannel *self, GTask *task, GError **error)
 {
     g_autoptr(JsonObject) payload = json_object_new();
 
@@ -184,8 +548,8 @@ send_hello(LcClawtillaChannel *self, GError **error)
         json_object_set_array_member(payload, "features", features);
     }
 
-    return send_frame(self, LC_BRIDGE_FRAME_CONTROL_HELLO, NULL, payload,
-                      error);
+    return send_frame_full(self, LC_BRIDGE_FRAME_CONTROL_HELLO, NULL, payload,
+                           task, "control.hello", error);
 }
 
 /* ── Receiving ───────────────────────────────────────────────────── */
@@ -437,6 +801,7 @@ handle_session_drop(LcClawtillaChannel  *self,
     g_autoptr(JsonObject) answer = json_object_new();
     g_autoptr(GError) error = NULL;
     g_autoptr(GError) send_error = NULL;
+    g_autofree gchar *what = NULL;
     const gchar *session_key = NULL;
     const gchar *reason = NULL;
     gboolean     dropped = FALSE;
@@ -483,11 +848,12 @@ handle_session_drop(LcClawtillaChannel  *self,
     if (!dropped && error != NULL)
         json_object_set_string_member(answer, "error", error->message);
 
-    if (!send_frame(self, LC_BRIDGE_FRAME_CHAT_SESSION_DROPPED, frame->id,
-                    answer, &send_error))
-        g_warning("clawtilla: chat.session_dropped for %s not sent: %s",
-                  session_key != NULL ? session_key : "(none)",
-                  send_error->message);
+    /* Queued: a failure to write it is logged under this name. */
+    what = g_strdup_printf("chat.session_dropped for %s",
+                           session_key != NULL ? session_key : "(none)");
+    if (!send_frame_full(self, LC_BRIDGE_FRAME_CHAT_SESSION_DROPPED,
+                         frame->id, answer, NULL, what, &send_error))
+        g_warning("clawtilla: %s not sent: %s", what, send_error->message);
 }
 
 /*
@@ -539,6 +905,7 @@ handle_session_fork(LcClawtillaChannel  *self,
     g_autoptr(GError) error = NULL;
     g_autoptr(GError) send_error = NULL;
     g_autofree gchar *invalid = NULL;
+    g_autofree gchar *what = NULL;
     const gchar *from_key;
     const gchar *at_message;
     const gchar *new_key;
@@ -593,11 +960,12 @@ handle_session_fork(LcClawtillaChannel  *self,
             json_object_set_string_member(answer, "error", error->message);
     }
 
-    if (!send_frame(self, LC_BRIDGE_FRAME_CHAT_SESSION_FORKED, frame->id,
-                    answer, &send_error))
-        g_warning("clawtilla: chat.session_forked for %s not sent: %s",
-                  new_key != NULL ? new_key : "(none)",
-                  send_error->message);
+    /* Queued: a failure to write it is logged under this name. */
+    what = g_strdup_printf("chat.session_forked for %s",
+                           new_key != NULL ? new_key : "(none)");
+    if (!send_frame_full(self, LC_BRIDGE_FRAME_CHAT_SESSION_FORKED,
+                         frame->id, answer, NULL, what, &send_error))
+        g_warning("clawtilla: %s not sent: %s", what, send_error->message);
 }
 
 static void
@@ -612,8 +980,8 @@ handle_frame(LcClawtillaChannel *self, const LcBridgeFrame *frame)
     case LC_BRIDGE_FRAME_CONTROL_PING: {
         g_autoptr(GError) error = NULL;
 
-        if (!send_frame(self, LC_BRIDGE_FRAME_CONTROL_PONG, frame->id, NULL,
-                        &error))
+        if (!send_frame_full(self, LC_BRIDGE_FRAME_CONTROL_PONG, frame->id,
+                             NULL, NULL, "keepalive answer", &error))
             g_warning("clawtilla: could not answer a keepalive: %s",
                       error->message);
         break;
@@ -739,16 +1107,32 @@ start_read(LcClawtillaChannel *self)
         return;
 
     g_data_input_stream_read_line_async(self->input, G_PRIORITY_DEFAULT,
-                                        self->cancellable, on_line_read, self);
+                                        self->conn_cancellable, on_line_read,
+                                        self);
 }
 
 /* ── Connecting ──────────────────────────────────────────────────── */
 
+/*
+ * Lets go of the connection.  The queue is closed first, so every frame
+ * still pending fails with G_IO_ERROR_CANCELLED (its callback runs from
+ * the queue's done idle), and the connection's cancellable stops the
+ * pending read, whose callback then touches nothing.
+ */
 static void
 drop_connection(LcClawtillaChannel *self)
 {
+    if (self->queue != NULL) {
+        frame_queue_close(self->queue);
+        g_clear_pointer(&self->queue, frame_queue_unref);
+    }
+
+    if (self->conn_cancellable != NULL) {
+        g_cancellable_cancel(self->conn_cancellable);
+        g_clear_object(&self->conn_cancellable);
+    }
+
     g_clear_object(&self->input);
-    self->output = NULL;
 
     if (self->connection != NULL) {
         g_io_stream_close(G_IO_STREAM(self->connection), NULL, NULL);
@@ -758,14 +1142,88 @@ drop_connection(LcClawtillaChannel *self)
     self->connected = FALSE;
 }
 
-static gboolean
-connect_now(LcClawtillaChannel *self, GError **error)
+/*
+ * A write failed: the queue has already failed every frame it held and
+ * closed itself.  The channel is down the same way a failed read leaves
+ * it -- marked disconnected, connection-changed(FALSE) said once, and a
+ * reconnect scheduled -- and the dead connection is let go now rather
+ * than at the next connect, so its read stops too.
+ */
+static void
+on_queue_broken(LcClawtillaChannel *self,
+                FrameQueue         *queue,
+                const GError       *error)
 {
-    g_autoptr(GSocketClient) client = NULL;
-    g_autoptr(GSocketAddress) address = NULL;
+    gboolean was_connected;
+
+    if (self->queue != queue)
+        return;
+
+    was_connected = self->connected;
+    g_warning("clawtilla: write failed: %s", error->message);
 
     drop_connection(self);
 
+    if (was_connected)
+        g_signal_emit_by_name(LC_CHANNEL(self), "connection-changed", FALSE);
+
+    schedule_reconnect(self);
+}
+
+/*
+ * The hello is on the wire (or is not): connect_async's answer.  A hello
+ * that could not be written left the channel down with a reconnect
+ * scheduled, which is the same "not up yet, will keep trying" success a
+ * daemon that refused the connection gets; with reconnection off it is
+ * the error.
+ */
+static void
+on_hello_written(GObject      *source,
+                 GAsyncResult *result,
+                 gpointer      user_data)
+{
+    LcClawtillaChannel *self = LC_CLAWTILLA_CHANNEL(source);
+    g_autoptr(GTask) task = G_TASK(user_data);
+    g_autoptr(GError) error = NULL;
+
+    if (g_task_propagate_boolean(G_TASK(result), &error)) {
+        g_task_return_boolean(task, TRUE);
+        return;
+    }
+
+    if (self->reconnect_backoff > 0 && !self->shutting_down) {
+        g_info("clawtilla: hello not delivered (%s); will keep trying",
+               error->message);
+        g_task_return_boolean(task, TRUE);
+        return;
+    }
+
+    g_task_return_error(task, g_steal_pointer(&error));
+}
+
+/*
+ * Dials the daemon and queues the hello.  Returns FALSE only when the
+ * socket could not be connected.  From then on the outcome is the
+ * hello's: with @connect_task (nullable, not consumed) given, it is
+ * answered by on_hello_written() once the hello has been written or has
+ * failed -- and a hello that failed to write has already marked the
+ * channel down and scheduled the reconnect (on_queue_broken()).
+ */
+static gboolean
+connect_now(LcClawtillaChannel *self, GTask *connect_task, GError **error)
+{
+    g_autoptr(GSocketClient) client = NULL;
+    g_autoptr(GSocketAddress) address = NULL;
+    g_autoptr(GTask) hello_task = NULL;
+    g_autoptr(GError) hello_error = NULL;
+
+    drop_connection(self);
+
+    /*
+     * Still a blocking connect on the calling thread.  On a unix socket it
+     * returns at once unless the daemon's listen backlog is full; it is
+     * not part of VENTURE #285 and is left as it was.
+     */
     address = g_unix_socket_address_new(self->socket_path);
     client = g_socket_client_new();
 
@@ -777,16 +1235,34 @@ connect_now(LcClawtillaChannel *self, GError **error)
         return FALSE;
     }
 
+    self->conn_cancellable = g_cancellable_new();
+
     self->input = g_data_input_stream_new(
         g_io_stream_get_input_stream(G_IO_STREAM(self->connection)));
     g_data_input_stream_set_newline_type(self->input,
                                          G_DATA_STREAM_NEWLINE_TYPE_LF);
 
-    self->output = g_io_stream_get_output_stream(G_IO_STREAM(self->connection));
+    self->queue = frame_queue_new(
+        self,
+        g_io_stream_get_output_stream(G_IO_STREAM(self->connection)),
+        self->conn_cancellable);
 
-    if (!send_hello(self, error)) {
+    if (connect_task != NULL)
+        hello_task = g_task_new(self, NULL, on_hello_written,
+                                g_object_ref(connect_task));
+
+    /*
+     * The hello heads a fresh queue: it is the first frame out.  It can
+     * only fail to queue if it would not serialise, which leaves nothing
+     * to talk to the daemon with; that is handled as a failed write.
+     */
+    if (!send_hello(self, hello_task, &hello_error)) {
+        g_warning("clawtilla: hello not sent: %s", hello_error->message);
         drop_connection(self);
-        return FALSE;
+        schedule_reconnect(self);
+        if (hello_task != NULL)
+            g_task_return_error(hello_task, g_steal_pointer(&hello_error));
+        return TRUE;
     }
 
     self->connected = TRUE;
@@ -822,8 +1298,10 @@ on_reconnect_timeout(gpointer user_data)
     if (self->shutting_down)
         return G_SOURCE_REMOVE;
 
-    if (connect_now(self, &error)) {
-        g_info("clawtilla: reconnected as '%s'", self->agent_id);
+    /* A hello that then fails to write reconnects via on_queue_broken(). */
+    if (connect_now(self, NULL, &error)) {
+        if (self->connected)
+            g_info("clawtilla: reconnected as '%s'", self->agent_id);
         return G_SOURCE_REMOVE;
     }
 
@@ -895,10 +1373,15 @@ clawtilla_channel_connect_async(LcChannel          *channel,
 
     self->shutting_down = FALSE;
 
-    if (connect_now(self, &error)) {
-        g_task_return_boolean(task, TRUE);
-        return;
+    /* A disconnect cancelled the old one; a new connect needs a live one. */
+    if (g_cancellable_is_cancelled(self->cancellable)) {
+        g_object_unref(self->cancellable);
+        self->cancellable = g_cancellable_new();
     }
+
+    /* Connected: on_hello_written() answers once the hello is out. */
+    if (connect_now(self, task, &error))
+        return;
 
     /*
      * A daemon that is not up yet is not a startup failure.  The agent and
@@ -926,6 +1409,54 @@ clawtilla_channel_connect_finish(LcChannel     *channel,
     return g_task_propagate_boolean(G_TASK(result), error);
 }
 
+/*
+ * The end of a disconnect: the bye was written, failed, or ran out of
+ * time.  Everything still queued fails with G_IO_ERROR_CANCELLED here.
+ */
+static void
+finish_disconnect(LcClawtillaChannel *self, GTask *task)
+{
+    if (self->bye_timeout_id != 0) {
+        lc_source_remove(self->bye_timeout_id);
+        self->bye_timeout_id = 0;
+    }
+
+    g_cancellable_cancel(self->cancellable);
+    drop_connection(self);
+
+    g_signal_emit_by_name(LC_CHANNEL(self), "connection-changed", FALSE);
+    g_task_return_boolean(task, TRUE);
+}
+
+static void
+on_bye_written(GObject      *source,
+               GAsyncResult *result,
+               gpointer      user_data)
+{
+    LcClawtillaChannel *self = LC_CLAWTILLA_CHANNEL(source);
+    g_autoptr(GTask) task = G_TASK(user_data);
+
+    /* Written or not, we are closing: the outcome is not worth a word. */
+    (void)result;
+
+    finish_disconnect(self, task);
+}
+
+/*
+ * The bye did not reach the socket in time: the daemon is not reading.
+ * Closing the connection fails the bye, and on_bye_written() finishes.
+ */
+static gboolean
+on_bye_timeout(gpointer user_data)
+{
+    LcClawtillaChannel *self = user_data;
+
+    self->bye_timeout_id = 0;
+    drop_connection(self);
+
+    return G_SOURCE_REMOVE;
+}
+
 static void
 clawtilla_channel_disconnect_async(LcChannel          *channel,
                                    GCancellable       *cancellable,
@@ -934,9 +1465,7 @@ clawtilla_channel_disconnect_async(LcChannel          *channel,
 {
     LcClawtillaChannel *self = LC_CLAWTILLA_CHANNEL(channel);
     g_autoptr(GTask) task = g_task_new(self, cancellable, callback, user_data);
-    g_autoptr(GError) error = NULL;
-
-    self->shutting_down = TRUE;
+    g_autoptr(GTask) bye_task = NULL;
 
     if (self->reconnect_source_id != 0) {
         lc_source_remove(self->reconnect_source_id);
@@ -946,16 +1475,35 @@ clawtilla_channel_disconnect_async(LcChannel          *channel,
     /*
      * Say goodbye before closing, so the daemon can mark the agent stopped
      * rather than waiting for a keepalive to time out and reporting it as a
-     * crash.  A failure here is not worth surfacing: we are closing anyway.
+     * crash.  The bye queues behind whatever is still going out, and the
+     * close waits for it -- at most DISCONNECT_FLUSH_MS, since a daemon
+     * that is not reading would otherwise hold the disconnect forever.  A
+     * failure here is not worth surfacing: we are closing anyway.
      */
-    if (self->connected)
-        send_frame(self, LC_BRIDGE_FRAME_CONTROL_BYE, NULL, NULL, &error);
+    if (self->connected && !self->shutting_down) {
+        g_autoptr(GError) error = NULL;
 
-    g_cancellable_cancel(self->cancellable);
-    drop_connection(self);
+        bye_task = g_task_new(self, NULL, on_bye_written, g_object_ref(task));
 
-    g_signal_emit_by_name(LC_CHANNEL(self), "connection-changed", FALSE);
-    g_task_return_boolean(task, TRUE);
+        if (send_frame_full(self, LC_BRIDGE_FRAME_CONTROL_BYE, NULL, NULL,
+                            bye_task, NULL, &error))
+        {
+            /* Nothing goes out after the bye. */
+            self->shutting_down = TRUE;
+            self->connected = FALSE;
+            self->bye_timeout_id = lc_timeout_add(DISCONNECT_FLUSH_MS,
+                                                  on_bye_timeout, self);
+            return;
+        }
+
+        /* Not queued: on_bye_written() finishes all the same. */
+        self->shutting_down = TRUE;
+        g_task_return_error(bye_task, g_steal_pointer(&error));
+        return;
+    }
+
+    self->shutting_down = TRUE;
+    finish_disconnect(self, task);
 }
 
 static gboolean
@@ -1024,13 +1572,14 @@ clawtilla_channel_send_message_async(LcChannel          *channel,
             (gint64)lc_outbound_message_get_segment_count(message));
     }
 
-    if (!send_frame(self, LC_BRIDGE_FRAME_CHAT_MESSAGE_OUT, NULL, payload,
-                    &error)) {
+    /*
+     * Queued, not written: @task completes from the queue once this frame
+     * is in the socket, or with the error that kept it out (a write
+     * error, or G_IO_ERROR_CANCELLED on disconnect and dispose).
+     */
+    if (!send_frame_full(self, LC_BRIDGE_FRAME_CHAT_MESSAGE_OUT, NULL,
+                         payload, task, NULL, &error))
         g_task_return_error(task, g_steal_pointer(&error));
-        return;
-    }
-
-    g_task_return_boolean(task, TRUE);
 }
 
 static gboolean
@@ -1146,6 +1695,7 @@ clawtilla_channel_send_steered(LcChannel   *channel,
     LcClawtillaChannel *self = LC_CLAWTILLA_CHANNEL(channel);
     g_autoptr(JsonObject) payload = json_object_new();
     g_autoptr(GError) error = NULL;
+    g_autofree gchar *what = NULL;
 
     if (!self->connected)
         return;
@@ -1169,10 +1719,10 @@ clawtilla_channel_send_steered(LcChannel   *channel,
      */
     json_object_set_boolean_member(payload, "asked", asked);
 
-    if (!send_frame(self, LC_BRIDGE_FRAME_CHAT_STEERED, NULL, payload,
-                    &error))
-        g_warning("clawtilla: chat.steered for %s not sent: %s",
-                  message_id, error->message);
+    what = g_strdup_printf("chat.steered for %s", message_id);
+    if (!send_frame_full(self, LC_BRIDGE_FRAME_CHAT_STEERED, NULL, payload,
+                         NULL, what, &error))
+        g_warning("clawtilla: %s not sent: %s", what, error->message);
 }
 
 /*
@@ -1191,6 +1741,7 @@ clawtilla_channel_send_reaction(
     LcClawtillaChannel *self = LC_CLAWTILLA_CHANNEL(channel);
     g_autoptr(JsonObject) payload = json_object_new();
     g_autoptr(GError) error = NULL;
+    g_autofree gchar *what = NULL;
 
     if (!self->connected)
         return;
@@ -1202,10 +1753,10 @@ clawtilla_channel_send_reaction(
     json_object_set_string_member(payload, "key", key);
     json_object_set_boolean_member(payload, "added", add);
 
-    if (!send_frame(self, LC_BRIDGE_FRAME_CHAT_REACTION, NULL, payload,
-                    &error))
-        g_warning("clawtilla: chat.reaction on %s not sent: %s",
-                  message_id, error->message);
+    what = g_strdup_printf("chat.reaction on %s", message_id);
+    if (!send_frame_full(self, LC_BRIDGE_FRAME_CHAT_REACTION, NULL, payload,
+                         NULL, what, &error))
+        g_warning("clawtilla: %s not sent: %s", what, error->message);
 }
 
 static LcChannelCapability
@@ -1255,9 +1806,19 @@ lc_clawtilla_channel_dispose(GObject *object)
         self->reconnect_source_id = 0;
     }
 
+    if (self->bye_timeout_id != 0) {
+        lc_source_remove(self->bye_timeout_id);
+        self->bye_timeout_id = 0;
+    }
+
     if (self->cancellable != NULL)
         g_cancellable_cancel(self->cancellable);
 
+    /*
+     * Closes the frame queue: every frame still pending fails with
+     * G_IO_ERROR_CANCELLED from the queue's done idle, which holds the
+     * queue (not the channel) and so runs after this object is gone.
+     */
     drop_connection(self);
     g_clear_object(&self->cancellable);
 
