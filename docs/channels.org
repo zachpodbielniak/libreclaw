@@ -447,6 +447,13 @@ footer has appended something. Those are trailers on the reply as a whole
 and there is no honest segment to hang them on: the last one is the model's
 answer, not ours.
 
+Each part knows its position, =segment= of =segments=
+(=lc_outbound_message_get_segment_index()= and
+=lc_outbound_message_get_segment_count()=, since 0.32.4); both are 0 on a
+reply sent whole. The clawtilla channel puts them on =chat.message_out= (see
+[[file:bridge.org][bridge.org]]). =lc_channel_send_reply()= is the call that does the
+splitting.
+
 Whether a provider produces more than one text block is the provider's
 decision --- see =ai_cli_client_set_splits_text_at_tool_use()= in ai-glib,
 which =grok-build= opts into and the others do not.

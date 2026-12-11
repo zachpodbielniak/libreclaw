@@ -341,6 +341,120 @@ lc_channel_send_message_finish(
 }
 
 /*
+ * Whether a message's segments still describe its body.
+ *
+ * Anything between where they were built and where they are sent may
+ * rewrite the body -- a filter plugin, podomation, a TTS failure notice
+ * -- and the segments would then be the text as it was *before* that.
+ * Sending them would be a way round a redaction filter, so they are
+ * spent only while they still add up to what is being sent.
+ *
+ * Joined with "\n", which is what ai_response_get_text() puts between
+ * content blocks and therefore what the body was built from.
+ */
+static gboolean
+channel_segments_match_body(LcOutboundMessage *msg)
+{
+    GPtrArray *segments = lc_outbound_message_get_segments(msg);
+    g_autoptr(GString) joined = NULL;
+    guint i;
+
+    if (segments == NULL || segments->len == 0)
+        return FALSE;
+
+    joined = g_string_new(NULL);
+
+    for (i = 0; i < segments->len; i++) {
+        if (i > 0)
+            g_string_append_c(joined, '\n');
+
+        g_string_append(joined, g_ptr_array_index(segments, i));
+    }
+
+    return g_strcmp0(joined->str,
+                     lc_outbound_message_get_body(msg)) == 0;
+}
+
+/*
+ * One message per segment, when the reply is made of more than one thing
+ * the model wrote.
+ *
+ * An AI CLI executes tools inside its own subprocess, so a turn that
+ * wrote a preamble, called tools and then wrote the answer arrives as one
+ * result -- and those are two replies, not one paragraph.  They used to
+ * be concatenated with nothing between them.
+ *
+ * Guarded by comparing the segments back against the body, rather than by
+ * trusting them.  Everything between where they were built and here may
+ * rewrite the body: a filter plugin, podomation, a TTS failure notice.
+ * If any of them did, the segments are the *unfiltered* text, and sending
+ * them would be a way round a redaction filter.  So they are used only
+ * while they still add up to what is actually being sent, and one message
+ * is the fallback -- which is exactly the behaviour every turn had before.
+ */
+void
+lc_channel_send_reply(
+    LcChannel         *self,
+    LcOutboundMessage *reply
+){
+    GPtrArray *segments;
+    guint si;
+
+    g_return_if_fail(LC_IS_CHANNEL(self));
+    g_return_if_fail(reply != NULL);
+
+    segments = lc_outbound_message_get_segments(reply);
+
+    if (segments == NULL || segments->len < 2 ||
+        !channel_segments_match_body(reply))
+    {
+        lc_channel_send_message_async(self, reply, NULL, NULL, NULL);
+        return;
+    }
+
+    for (si = 0; si < segments->len; si++) {
+        LcOutboundMessage *part;
+
+        part = lc_outbound_message_new(
+            lc_outbound_message_get_channel_id(reply),
+            lc_outbound_message_get_target_room(reply),
+            lc_outbound_message_get_target_user(reply),
+            g_ptr_array_index(segments, si),
+            lc_outbound_message_get_segment_html(reply, si),
+            lc_outbound_message_get_thread_id(reply));
+
+        lc_outbound_message_set_segment_position(part, si + 1,
+                                                 segments->len);
+
+        /*
+         * Attachments and mentions ride with the last part.  They belong
+         * to the reply rather than to any one thing the model said, and
+         * repeating them would send the same file once per segment.
+         */
+        if (si + 1 == segments->len) {
+            GPtrArray *mentions = lc_outbound_message_get_mentions(reply);
+            GPtrArray *files = lc_outbound_message_get_attachments(reply);
+            guint k;
+
+            for (k = 0; mentions != NULL && k < mentions->len; k++)
+                lc_outbound_message_add_mention(
+                    part, g_ptr_array_index(mentions, k));
+
+            for (k = 0; files != NULL && k < files->len; k++)
+                lc_outbound_message_add_attachment(
+                    part, g_ptr_array_index(files, k));
+
+            /* ...and so does a failed turn's mark. */
+            lc_outbound_message_set_failure(part,
+                lc_outbound_message_get_failure(reply));
+        }
+
+        lc_channel_send_message_async(self, part, NULL, NULL, NULL);
+        lc_outbound_message_free(part);
+    }
+}
+
+/*
  * lc_channel_set_typing:
  * @self: an object implementing #LcChannel
  * @room_id: (nullable): the room identifier to set typing state in

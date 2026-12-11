@@ -658,6 +658,106 @@ test_failed_reply_is_marked(void)
     fixture_teardown(&fixture);
 }
 
+/*
+ * A reply in parts says which part each frame is (VENTURE #206):
+ * "segment" 1..N of "segments" N, in order, so the daemon knows which one
+ * ends the turn instead of guessing with a timer.
+ */
+static void
+test_split_reply_is_numbered(void)
+{
+    static const gchar *parts[] = { "let me look", "found it", "all done" };
+    Fixture fixture = { 0 };
+    g_autoptr(LcClawtillaChannel) channel = NULL;
+    g_autoptr(JsonObject) hello = NULL;
+    g_autoptr(LcOutboundMessage) reply = NULL;
+    guint i;
+
+    fixture_setup(&fixture);
+    channel = lc_clawtilla_channel_new(fixture.socket_path, "chief");
+    lc_channel_connect_async(LC_CHANNEL(channel), NULL, NULL, NULL);
+    g_assert_true(pump_until(have_connection, &fixture, 2000));
+    hello = read_frame(&fixture, NULL);
+
+    reply = lc_outbound_message_new("clawtilla", "task:1", NULL,
+                                    "let me look\nfound it\nall done",
+                                    NULL, NULL);
+    for (i = 0; i < G_N_ELEMENTS(parts); i++)
+        lc_outbound_message_add_segment(reply, parts[i], NULL);
+
+    lc_channel_send_reply(LC_CHANNEL(channel), reply);
+
+    for (i = 0; i < G_N_ELEMENTS(parts); i++) {
+        g_autoptr(JsonObject) envelope = read_frame(&fixture, NULL);
+        JsonObject *payload =
+            json_object_get_object_member(envelope, "payload");
+
+        g_assert_cmpstr(json_object_get_string_member(payload, "body"), ==,
+                        parts[i]);
+        g_assert_true(json_object_has_member(payload, "segment"));
+        g_assert_cmpint(json_object_get_int_member(payload, "segment"), ==,
+                        (gint64)i + 1);
+        g_assert_cmpint(json_object_get_int_member(payload, "segments"), ==,
+                        (gint64)G_N_ELEMENTS(parts));
+    }
+
+    fixture_teardown(&fixture);
+}
+
+/*
+ * A reply sent whole carries neither member: one with no segments, one
+ * with a single segment, and one whose body was rewritten so that its
+ * segments no longer add up to it.
+ */
+static void
+test_unsplit_reply_is_not_numbered(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(LcClawtillaChannel) channel = NULL;
+    g_autoptr(JsonObject) hello = NULL;
+    g_autoptr(LcOutboundMessage) plain = NULL;
+    g_autoptr(LcOutboundMessage) single = NULL;
+    g_autoptr(LcOutboundMessage) rewritten = NULL;
+    LcOutboundMessage *replies[3];
+    guint i;
+
+    fixture_setup(&fixture);
+    channel = lc_clawtilla_channel_new(fixture.socket_path, "chief");
+    lc_channel_connect_async(LC_CHANNEL(channel), NULL, NULL, NULL);
+    g_assert_true(pump_until(have_connection, &fixture, 2000));
+    hello = read_frame(&fixture, NULL);
+
+    plain = lc_outbound_message_new("clawtilla", "task:1", NULL, "done",
+                                    NULL, NULL);
+    single = lc_outbound_message_new("clawtilla", "task:1", NULL, "done",
+                                     NULL, NULL);
+    lc_outbound_message_add_segment(single, "done", NULL);
+    rewritten = lc_outbound_message_new("clawtilla", "task:1", NULL,
+                                        "[redacted]", NULL, NULL);
+    lc_outbound_message_add_segment(rewritten, "the", NULL);
+    lc_outbound_message_add_segment(rewritten, "secret", NULL);
+
+    replies[0] = plain;
+    replies[1] = single;
+    replies[2] = rewritten;
+
+    for (i = 0; i < G_N_ELEMENTS(replies); i++) {
+        g_autoptr(JsonObject) envelope = NULL;
+        JsonObject *payload;
+
+        lc_channel_send_reply(LC_CHANNEL(channel), replies[i]);
+        envelope = read_frame(&fixture, NULL);
+        payload = json_object_get_object_member(envelope, "payload");
+
+        g_assert_cmpstr(json_object_get_string_member(payload, "body"), ==,
+                        lc_outbound_message_get_body(replies[i]));
+        g_assert_false(json_object_has_member(payload, "segment"));
+        g_assert_false(json_object_has_member(payload, "segments"));
+    }
+
+    fixture_teardown(&fixture);
+}
+
 static JsonObject *
 failover_payload(const gchar *state)
 {
@@ -1551,6 +1651,10 @@ main(int argc, char *argv[])
     g_test_add_func("/clawtilla-channel/outbound", test_outbound_message_is_sent);
     g_test_add_func("/clawtilla-channel/failed-reply-is-marked",
                     test_failed_reply_is_marked);
+    g_test_add_func("/clawtilla-channel/split-reply-is-numbered",
+                    test_split_reply_is_numbered);
+    g_test_add_func("/clawtilla-channel/unsplit-reply-is-not-numbered",
+                    test_unsplit_reply_is_not_numbered);
     g_test_add_func("/clawtilla-channel/ping", test_ping_is_answered);
     g_test_add_func("/clawtilla-channel/failover",
                     test_failover_sent_and_repeated_on_connect);

@@ -498,6 +498,50 @@ const gchar * lc_outbound_message_get_segment_html(
                   guint                    index);
 
 /**
+ * lc_outbound_message_set_segment_position:
+ * @msg: an #LcOutboundMessage
+ * @segment: which part of the reply this message is, counting from 1;
+ *   0 when it is the whole reply
+ * @segments: how many parts the reply is sent in; 0 when it is the whole
+ *   reply
+ *
+ * Marks the message as one part of a reply sent in several, so a channel
+ * that can say so (the clawtilla bridge's `segment` and `segments`
+ * members) tells the far end which part ends the turn.  Set by
+ * lc_channel_send_reply().
+ *
+ * Since: 0.32.4
+ */
+void          lc_outbound_message_set_segment_position(
+                  LcOutboundMessage *msg,
+                  guint              segment,
+                  guint              segments);
+
+/**
+ * lc_outbound_message_get_segment_index:
+ * @msg: an #LcOutboundMessage
+ *
+ * Returns: which part of the reply this is, counting from 1, or 0 when
+ *   the message is the whole reply
+ *
+ * Since: 0.32.4
+ */
+guint         lc_outbound_message_get_segment_index(
+                  const LcOutboundMessage *msg);
+
+/**
+ * lc_outbound_message_get_segment_count:
+ * @msg: an #LcOutboundMessage
+ *
+ * Returns: how many parts the reply is sent in, or 0 when the message is
+ *   the whole reply
+ *
+ * Since: 0.32.4
+ */
+guint         lc_outbound_message_get_segment_count(
+                  const LcOutboundMessage *msg);
+
+/**
  * lc_outbound_message_mark_tts_failed:
  * @msg: an #LcOutboundMessage
  * @reason: (nullable): short human-readable cause (e.g. "timed out"),

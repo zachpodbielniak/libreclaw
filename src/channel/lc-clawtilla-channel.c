@@ -1013,6 +1013,17 @@ clawtilla_channel_send_message_async(LcChannel          *channel,
                                       lc_outbound_message_get_failure(message));
     }
 
+    /*
+     * One part of a reply in parts says which one it is, so the daemon
+     * knows which frame ends the turn.  A whole reply carries neither.
+     */
+    if (lc_outbound_message_get_segment_count(message) > 0) {
+        json_object_set_int_member(payload, "segment",
+            (gint64)lc_outbound_message_get_segment_index(message));
+        json_object_set_int_member(payload, "segments",
+            (gint64)lc_outbound_message_get_segment_count(message));
+    }
+
     if (!send_frame(self, LC_BRIDGE_FRAME_CHAT_MESSAGE_OUT, NULL, payload,
                     &error)) {
         g_task_return_error(task, g_steal_pointer(&error));

@@ -233,6 +233,24 @@ void          lc_channel_send_message_async(LcChannel          *self,
                                             gpointer            data);
 
 /**
+ * lc_channel_send_reply:
+ * @self: an object implementing #LcChannel
+ * @reply: the whole reply to a turn
+ *
+ * Sends a reply, as one message per segment when it is made of more than
+ * one thing the model wrote and the segments still add up to its body,
+ * and as the single message @reply otherwise.  Each part carries its
+ * position (lc_outbound_message_set_segment_position()); @reply sent
+ * whole carries none.  Attachments, mentions and a failed turn's mark
+ * ride with the last part.  Fire and forget, like
+ * lc_channel_send_message_async() with no callback.
+ *
+ * Since: 0.32.4
+ */
+void          lc_channel_send_reply(LcChannel         *self,
+                                    LcOutboundMessage *reply);
+
+/**
  * lc_channel_send_message_finish:
  * @self: an object implementing #LcChannel
  * @res: the #GAsyncResult from the callback

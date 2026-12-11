@@ -409,6 +409,14 @@ struct _LcOutboundMessage
      */
     gchar     *failure;
 
+    /*
+     * Set on one part of a reply sent in parts: which part this is,
+     * counting from 1, and how many there are.  Both 0 for a message
+     * that is the whole reply.
+     */
+    guint      segment_index;
+    guint      segment_count;
+
     gint       ref_count;
 };
 
@@ -479,8 +487,40 @@ lc_outbound_message_copy(const LcOutboundMessage *msg)
     }
 
     copy->failure = g_strdup(msg->failure);
+    copy->segment_index = msg->segment_index;
+    copy->segment_count = msg->segment_count;
 
     return copy;
+}
+
+void
+lc_outbound_message_set_segment_position(
+    LcOutboundMessage *msg,
+    guint              segment,
+    guint              segments
+){
+    g_return_if_fail(msg != NULL);
+    g_return_if_fail(segment <= segments);
+    g_return_if_fail((segment == 0) == (segments == 0));
+
+    msg->segment_index = segment;
+    msg->segment_count = segments;
+}
+
+guint
+lc_outbound_message_get_segment_index(const LcOutboundMessage *msg)
+{
+    g_return_val_if_fail(msg != NULL, 0);
+
+    return msg->segment_index;
+}
+
+guint
+lc_outbound_message_get_segment_count(const LcOutboundMessage *msg)
+{
+    g_return_val_if_fail(msg != NULL, 0);
+
+    return msg->segment_count;
 }
 
 void
