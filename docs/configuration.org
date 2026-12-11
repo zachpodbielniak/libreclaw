@@ -1140,6 +1140,8 @@ hooks:
     - "/usr/local/bin/post-tts-hook.sh"
 #+end_src
 
+All four run on a worker thread, never the main loop, so a slow hook delays only the message it belongs to. For TTS that thread does the whole step for one reply (since VENTURE #285): the =pre_tts= hooks, synthesis (the provider call, bounded by its timeout, then the Opus conversion with =ffmpeg=), writing the audio file, and the =post_tts= hooks. The reply is sent from the main loop once that step is done, and the typing indicator stays up meanwhile. Audio filter plugins (=LcAudioFilter=) are called on that thread as well, and two replies may synthesise at once.
+
 --------------
 
 ** Section: =session=
