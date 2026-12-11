@@ -123,6 +123,11 @@ lc_matrix_channel_set_max_bot_replies(
  * passes, exactly as the sync loop does.  For tests, which otherwise
  * need a homeserver to reach any of it.
  *
+ * A message is emitted before this returns unless it has to wait: a
+ * reply whose replied-to event is being fetched (only while the channel
+ * is connected), or anything after one in the same room.  Those are
+ * emitted, in the room's order, once the fetch finishes.
+ *
  * Since: 0.30.3
  */
 void

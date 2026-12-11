@@ -15,6 +15,8 @@
  *   /matrix-channel/recovery          Sync watchdog + reconnect + presence
  *                                     (logic mirrored, plus live SoupServer
  *                                      integration tests)
+ *   /matrix-channel/reply-context     Asynchronous reply-context fetch,
+ *                                     per-room order, stop (VENTURE #298)
  */
 
 #include "libreclaw.h"
@@ -1776,7 +1778,93 @@ typedef struct {
     guint        members_hits;     /* GET .../members */
     GHashTable  *members_bodies;   /* room id -> /members JSON */
     gchar       *sync_body;        /* full /sync body, or NULL */
+
+    /*
+     * VENTURE #298: reply-context fetches.  A server started with
+     * mock_matrix_server_start_threaded() answers from a thread of its
+     * own, so a client that blocks its main context on a request still
+     * gets an answer (late) instead of deadlocking against its own
+     * server.  lock guards these fields in that mode.
+     */
+    GThread      *thread;
+    GMainContext *context;
+    GMainLoop    *thread_loop;
+    GMutex        lock;
+    GQueue       *sync_queue;      /* /sync bodies to answer first, in order */
+    GHashTable   *events;          /* event id -> MockEvent */
+    guint         event_hits;      /* GET .../event/... */
+    guint         sync_hold_ms;    /* hold an idle /sync this long */
 } MockMatrixServer;
+
+/* What GET /rooms/{room}/event/{event} answers for one event id. */
+typedef struct {
+    guint  delay_ms;
+    guint  status;
+    gchar *body;
+} MockEvent;
+
+static void
+mock_event_free(MockEvent *ev)
+{
+    g_free(ev->body);
+    g_free(ev);
+}
+
+/* A held response, answered by a timer on the server's context. */
+typedef struct {
+    SoupServerMessage *msg;
+    guint              status;
+    gchar             *body;
+} MockHeld;
+
+static void
+mock_held_free(gpointer data)
+{
+    MockHeld *held = data;
+
+    g_object_unref(held->msg);
+    g_free(held->body);
+    g_free(held);
+}
+
+static gboolean
+mock_held_answer(gpointer data)
+{
+    MockHeld *held = data;
+
+    soup_server_message_set_status(held->msg, held->status, NULL);
+    soup_server_message_set_response(
+        held->msg, "application/json", SOUP_MEMORY_COPY,
+        held->body, strlen(held->body));
+    soup_server_message_unpause(held->msg);
+    return G_SOURCE_REMOVE;
+}
+
+/*
+ * Pauses @msg and answers it @delay_ms later from the server's own
+ * context (the thread-default one inside a handler).
+ */
+static void
+mock_answer_later(
+    SoupServerMessage *msg,
+    guint              delay_ms,
+    guint              status,
+    const gchar       *body
+){
+    MockHeld *held;
+    GSource  *src;
+
+    held = g_new0(MockHeld, 1);
+    held->msg    = g_object_ref(msg);
+    held->status = status;
+    held->body   = g_strdup(body);
+
+    soup_server_message_pause(msg);
+    src = g_timeout_source_new(delay_ms);
+    g_source_set_callback(src, mock_held_answer, held, mock_held_free);
+    g_source_attach(src, g_main_context_get_thread_default());
+    g_source_unref(src);
+}
 
 static gchar *
 mock_server_make_sync_body(const gchar *next_batch)
@@ -1816,11 +1904,24 @@ mock_server_sync_cb(
     MockMatrixServer *mock = user_data;
     g_autofree gchar *body = NULL;
     g_autofree gchar *batch = NULL;
+    guint hold_ms;
 
     (void)server;
     (void)path;
 
+    g_mutex_lock(&mock->lock);
     mock->sync_hits++;
+    body = g_queue_pop_head(mock->sync_queue);
+    hold_ms = mock->sync_hold_ms;
+    g_mutex_unlock(&mock->lock);
+
+    /* A queued body goes out first, in order (VENTURE #298 tests). */
+    if (body != NULL) {
+        soup_server_message_set_status(msg, 200, NULL);
+        soup_server_message_set_response(
+            msg, "application/json", SOUP_MEMORY_COPY, body, strlen(body));
+        return;
+    }
 
     /* Remember the latest since token so tests can assert pagination */
     if (query != NULL) {
@@ -1845,6 +1946,12 @@ mock_server_sync_cb(
     else {
         batch = g_strdup_printf("batch-%u", mock->sync_hits);
         body  = mock_server_make_sync_body(batch);
+    }
+
+    /* An idle long-poll, held so the client does not spin. */
+    if (hold_ms > 0) {
+        mock_answer_later(msg, hold_ms, 200, body);
+        return;
     }
 
     soup_server_message_set_status(msg, 200, NULL);
@@ -2007,6 +2114,43 @@ mock_server_room_event_cb(
         return;
     }
 
+    /* GET .../event/{id}: the replied-to event (VENTURE #298). */
+    if (g_strcmp0(method, "GET") == 0 && path != NULL &&
+        strstr(path, "/event/") != NULL) {
+        g_autofree gchar *event_id = NULL;
+        const gchar *not_found =
+            "{\"errcode\":\"M_NOT_FOUND\",\"error\":\"Event not found\"}";
+        MockEvent *ev;
+        guint delay_ms = 0;
+        guint status = 404;
+        g_autofree gchar *ev_body = NULL;
+
+        event_id = g_uri_unescape_string(strrchr(path, '/') + 1, NULL);
+
+        g_mutex_lock(&mock->lock);
+        mock->event_hits++;
+        ev = g_hash_table_lookup(mock->events, event_id);
+        if (ev != NULL) {
+            delay_ms = ev->delay_ms;
+            status   = ev->status;
+            ev_body  = g_strdup(ev->body);
+        }
+        g_mutex_unlock(&mock->lock);
+
+        if (ev_body == NULL)
+            ev_body = g_strdup(not_found);
+
+        if (delay_ms > 0) {
+            mock_answer_later(msg, delay_ms, status, ev_body);
+            return;
+        }
+        soup_server_message_set_status(msg, status, NULL);
+        soup_server_message_set_response(
+            msg, "application/json", SOUP_MEMORY_COPY,
+            ev_body, strlen(ev_body));
+        return;
+    }
+
     mock->media_hits++;
     mock_record_msgtype(mock, msg);
 
@@ -2050,14 +2194,23 @@ mock_release_media(MockMatrixServer *mock)
     soup_server_message_unpause(held);
 }
 
+/*
+ * Creates the server and listens.  The listening socket's sources are
+ * attached to the thread-default context at this point, which is what
+ * mock_matrix_server_start_threaded() relies on.
+ */
 static MockMatrixServer *
-mock_matrix_server_start(void)
+mock_matrix_server_new(void)
 {
     MockMatrixServer *mock;
     g_autoptr(GError) error = NULL;
     GSList *uris;
 
     mock = g_new0(MockMatrixServer, 1);
+    g_mutex_init(&mock->lock);
+    mock->sync_queue = g_queue_new();
+    mock->events = g_hash_table_new_full(
+        g_str_hash, g_str_equal, g_free, (GDestroyNotify)mock_event_free);
     mock->server = soup_server_new(NULL, NULL);
     mock->upload_should_stall = TRUE;
     mock->msgtypes = g_ptr_array_new_with_free_func(g_free);
@@ -2097,13 +2250,72 @@ mock_matrix_server_start(void)
     return mock;
 }
 
+static MockMatrixServer *
+mock_matrix_server_start(void)
+{
+    return mock_matrix_server_new();
+}
+
+static gpointer
+mock_server_thread(gpointer data)
+{
+    MockMatrixServer *mock = data;
+
+    g_main_context_push_thread_default(mock->context);
+    g_main_loop_run(mock->thread_loop);
+    g_main_context_pop_thread_default(mock->context);
+    return NULL;
+}
+
+/*
+ * The same server, answering from a thread of its own (VENTURE #298):
+ * its handlers and timers run on mock->context, not the default one.
+ */
+static MockMatrixServer *
+mock_matrix_server_start_threaded(void)
+{
+    MockMatrixServer *mock;
+    GMainContext *context = g_main_context_new();
+
+    g_main_context_push_thread_default(context);
+    mock = mock_matrix_server_new();
+    g_main_context_pop_thread_default(context);
+
+    mock->context     = context;
+    mock->thread_loop = g_main_loop_new(context, FALSE);
+    mock->thread      = g_thread_new("mock-homeserver", mock_server_thread,
+                                     mock);
+    return mock;
+}
+
+/* Stops the server from inside its own thread, then ends the loop. */
+static gboolean
+mock_server_stop_in_thread(gpointer data)
+{
+    MockMatrixServer *mock = data;
+
+    soup_server_disconnect(mock->server);
+    g_main_loop_quit(mock->thread_loop);
+    return G_SOURCE_REMOVE;
+}
+
 static void
 mock_matrix_server_free(MockMatrixServer *mock)
 {
     if (mock == NULL)
         return;
-    soup_server_disconnect(mock->server);
+    if (mock->thread != NULL) {
+        g_main_context_invoke(mock->context, mock_server_stop_in_thread,
+                              mock);
+        g_thread_join(mock->thread);
+        g_clear_pointer(&mock->thread_loop, g_main_loop_unref);
+    } else
+        soup_server_disconnect(mock->server);
     g_clear_object(&mock->server);
+    g_clear_pointer(&mock->context, g_main_context_unref);
+    g_queue_free_full(mock->sync_queue, g_free);
+    g_clear_pointer(&mock->events, g_hash_table_unref);
+    g_mutex_clear(&mock->lock);
     g_clear_pointer(&mock->last_sync_token, g_free);
     g_clear_pointer(&mock->msgtypes, g_ptr_array_unref);
     g_clear_pointer(&mock->room_paths, g_ptr_array_unref);
@@ -2361,6 +2573,370 @@ test_recovery_live_disconnect_cancels_sync_cleanly(void)
 
     mock_matrix_server_free(mock);
 }
+
+/* ========================================================================= */
+/* /matrix-channel/reply-context (VENTURE #298)                              */
+/*                                                                           */
+/* A reply's context (the replied-to event) is fetched asynchronously: the   */
+/* main context keeps running while the homeserver is slow, the room keeps   */
+/* its order, other rooms do not wait, a failed fetch still delivers the     */
+/* stripped body, and nothing is delivered after stop.  The homeserver is    */
+/* the mock above, answering from its own thread so that a client which      */
+/* blocks its main context (the bug) is answered late rather than            */
+/* deadlocking against its own server.  Each case runs in a subprocess with  */
+/* a timeout, so a blocking client fails instead of hanging the suite.       */
+/* ========================================================================= */
+
+#define RX298_ORIGINAL \
+    "{\"event_id\":\"$orig\",\"sender\":\"@ann:x\",\"type\":\"m.room.message\"," \
+    "\"content\":{\"msgtype\":\"m.text\",\"body\":\"the original\"}}"
+
+/* A reply from @ann:x to TO, with the legacy fallback in its body. */
+#define RX298_REPLY(ID, TO) \
+    "{\"type\":\"m.room.message\",\"event_id\":\"" ID "\",\"sender\":\"@ann:x\"," \
+    "\"content\":{\"msgtype\":\"m.text\"," \
+    "\"body\":\"> <@ann:x> the original\\n\\nmy answer\"," \
+    "\"m.relates_to\":{\"m.in_reply_to\":{\"event_id\":\"" TO "\"}}}}"
+
+#define RX298_PLAIN(ID, BODY) \
+    "{\"type\":\"m.room.message\",\"event_id\":\"" ID "\",\"sender\":\"@ann:x\"," \
+    "\"content\":{\"msgtype\":\"m.text\",\"body\":\"" BODY "\"}}"
+
+/* A /sync body: NEXT, and JOIN as the inside of rooms.join. */
+#define RX298_SYNC(NEXT, JOIN) \
+    "{\"next_batch\":\"" NEXT "\",\"rooms\":{\"join\":{" JOIN "}}}"
+
+#define RX298_ROOM(ROOM, EVENTS) \
+    "\"" ROOM "\":{\"timeline\":{\"events\":[" EVENTS "]}}"
+
+#define RX298_CONTEXT_BODY "[reply to @ann:x: the original]\n\nmy answer"
+
+typedef struct {
+    GPtrArray *log;         /* "room|body" per delivered message, in order */
+    guint      ticks;       /* main-context timer firings */
+    gint64     last_tick;
+    gint64     max_gap_us;  /* the longest the timer was kept waiting */
+} Rx298Log;
+
+static void
+rx298_on_message(LcChannel *channel, LcInboundMessage *m, gpointer data)
+{
+    Rx298Log *log = data;
+
+    UNUSED(channel);
+    g_ptr_array_add(log->log, g_strdup_printf(
+        "%s|%s", lc_inbound_message_get_room_id(m),
+        lc_inbound_message_get_body(m)));
+}
+
+/* A 50 ms timer on the main context: what a blocked loop starves. */
+static gboolean
+rx298_tick(gpointer data)
+{
+    Rx298Log *log = data;
+    gint64 now = g_get_monotonic_time();
+
+    if (log->last_tick != 0 && now - log->last_tick > log->max_gap_us)
+        log->max_gap_us = now - log->last_tick;
+    log->last_tick = now;
+    log->ticks++;
+    return G_SOURCE_CONTINUE;
+}
+
+static void
+rx298_queue_sync(MockMatrixServer *mock, const gchar *body)
+{
+    g_mutex_lock(&mock->lock);
+    g_queue_push_tail(mock->sync_queue, g_strdup(body));
+    g_mutex_unlock(&mock->lock);
+}
+
+static void
+rx298_add_event(
+    MockMatrixServer *mock,
+    const gchar      *event_id,
+    guint             delay_ms,
+    guint             status,
+    const gchar      *body
+){
+    MockEvent *ev = g_new0(MockEvent, 1);
+
+    ev->delay_ms = delay_ms;
+    ev->status   = status;
+    ev->body     = g_strdup(body);
+    g_mutex_lock(&mock->lock);
+    g_hash_table_replace(mock->events, g_strdup(event_id), ev);
+    g_mutex_unlock(&mock->lock);
+}
+
+static guint
+rx298_event_hits(MockMatrixServer *mock)
+{
+    guint hits;
+
+    g_mutex_lock(&mock->lock);
+    hits = mock->event_hits;
+    g_mutex_unlock(&mock->lock);
+    return hits;
+}
+
+/*
+ * A threaded mock whose first /sync is the (skipped) initial one with
+ * next_batch "b1", and whose idle long-polls are held 200 ms.
+ */
+static MockMatrixServer *
+rx298_server(void)
+{
+    MockMatrixServer *mock = mock_matrix_server_start_threaded();
+
+    mock->sync_hold_ms = 200;
+    rx298_queue_sync(mock, "{\"next_batch\":\"b1\",\"rooms\":{}}");
+    return mock;
+}
+
+static LcMatrixChannel *
+rx298_channel(
+    MockMatrixServer *mock,
+    Rx298Log         *log,
+    const gchar      *token_file
+){
+    g_autofree gchar *homeserver = NULL;
+    LcMatrixChannel  *ch;
+
+    homeserver = g_strdup_printf("http://127.0.0.1:%u", mock->port);
+    ch = lc_matrix_channel_new(homeserver, "@bot:x", "syt_token", FALSE);
+    if (token_file != NULL)
+        lc_matrix_channel_set_sync_token_file(ch, token_file);
+    g_signal_connect(ch, "message-received",
+                     G_CALLBACK(rx298_on_message), log);
+    lc_channel_connect_async(LC_CHANNEL(ch), NULL, NULL, NULL);
+    return ch;
+}
+
+static gchar *
+rx298_read_token(const gchar *path)
+{
+    gchar *contents = NULL;
+
+    if (!g_file_get_contents(path, &contents, NULL, NULL))
+        return NULL;
+    return contents;
+}
+
+static void
+rx298_stop(LcMatrixChannel *ch, MockMatrixServer *mock)
+{
+    lc_channel_disconnect_async(LC_CHANNEL(ch), NULL, NULL, NULL);
+    drain_main_loop(300);
+    g_object_unref(ch);
+    drain_main_loop(100);
+    mock_matrix_server_free(mock);
+}
+
+/*
+ * The replied-to event takes 2 s to come back.  A timer on the main
+ * context goes on firing all that while, and the reply still arrives
+ * with its context.  On b9345f1 the fetch was synchronous on this
+ * context: the timer stood still for the whole 2 s.
+ */
+static void
+test_reply_context_does_not_block_child(void)
+{
+    MockMatrixServer *mock = rx298_server();
+    Rx298Log log = { g_ptr_array_new_with_free_func(g_free), 0, 0, 0 };
+    LcMatrixChannel *ch;
+    guint tick_id;
+
+    rx298_add_event(mock, "$orig", 2000, 200, RX298_ORIGINAL);
+    rx298_queue_sync(mock, RX298_SYNC("b2",
+        RX298_ROOM("!a:x", RX298_REPLY("$r1", "$orig"))));
+
+    tick_id = g_timeout_add(50, rx298_tick, &log);
+    ch = rx298_channel(mock, &log, NULL);
+
+    WAIT_UNTIL(rx298_event_hits(mock) >= 1, 5000);
+    log.ticks = 0;
+    WAIT_UNTIL(log.log->len >= 1, 10000);
+
+    g_assert_cmpstr(g_ptr_array_index(log.log, 0), ==,
+                    "!a:x|" RX298_CONTEXT_BODY);
+    g_test_message("ticks during the fetch: %u, longest gap: %"
+                   G_GINT64_FORMAT " ms", log.ticks, log.max_gap_us / 1000);
+    g_assert_cmpuint(log.ticks, >=, 20);
+    g_assert_cmpint(log.max_gap_us, <, G_USEC_PER_SEC);
+
+    g_source_remove(tick_id);
+    rx298_stop(ch, mock);
+    g_ptr_array_unref(log.log);
+}
+
+static void
+test_reply_context_does_not_block(void)
+{
+    g_test_trap_subprocess(
+        "/matrix-channel/reply-context/does-not-block-main-loop/child",
+        30 * G_USEC_PER_SEC, G_TEST_SUBPROCESS_INHERIT_STDERR);
+    g_test_trap_assert_passed();
+}
+
+/*
+ * Room A: a reply (2 s fetch), then a plain message, then -- in the next
+ * /sync -- a third.  Room B's message, in that next /sync, is delivered
+ * while A waits.  A's arrive in order once the context is in.  The token
+ * file stays at the last batch fully delivered ("b1") while A waits, and
+ * moves on once it is delivered.
+ */
+static void
+test_reply_context_room_order_child(void)
+{
+    MockMatrixServer *mock = rx298_server();
+    Rx298Log log = { g_ptr_array_new_with_free_func(g_free), 0, 0, 0 };
+    LcMatrixChannel *ch;
+    g_autofree gchar *dir = NULL;
+    g_autofree gchar *token_file = NULL;
+    g_autofree gchar *token = NULL;
+
+    dir = g_dir_make_tmp("lc-298-XXXXXX", NULL);
+    g_assert_nonnull(dir);
+    token_file = g_build_filename(dir, "sync-token", NULL);
+
+    rx298_add_event(mock, "$orig", 2000, 200, RX298_ORIGINAL);
+    rx298_queue_sync(mock, RX298_SYNC("b2",
+        RX298_ROOM("!a:x", RX298_REPLY("$r1", "$orig") ","
+                           RX298_PLAIN("$p2", "second in A"))));
+    rx298_queue_sync(mock, RX298_SYNC("b3",
+        RX298_ROOM("!b:x", RX298_PLAIN("$p3", "in B")) ","
+        RX298_ROOM("!a:x", RX298_PLAIN("$p4", "third in A"))));
+
+    ch = rx298_channel(mock, &log, token_file);
+
+    /* B first, while A's context is still being fetched. */
+    WAIT_UNTIL(log.log->len >= 1, 10000);
+    g_assert_cmpstr(g_ptr_array_index(log.log, 0), ==, "!b:x|in B");
+    g_assert_cmpuint(log.log->len, ==, 1);
+
+    token = rx298_read_token(token_file);
+    g_assert_cmpstr(token, ==, "b1");
+    g_clear_pointer(&token, g_free);
+
+    WAIT_UNTIL(log.log->len >= 4, 10000);
+    g_assert_cmpstr(g_ptr_array_index(log.log, 1), ==,
+                    "!a:x|" RX298_CONTEXT_BODY);
+    g_assert_cmpstr(g_ptr_array_index(log.log, 2), ==, "!a:x|second in A");
+    g_assert_cmpstr(g_ptr_array_index(log.log, 3), ==, "!a:x|third in A");
+
+    /* Everything delivered: the watermark is past b3 now. */
+    token = rx298_read_token(token_file);
+    g_assert_nonnull(token);
+    g_assert_cmpstr(token, !=, "b1");
+    g_assert_cmpstr(token, !=, "b2");
+
+    rx298_stop(ch, mock);
+    g_ptr_array_unref(log.log);
+    g_unlink(token_file);
+    g_rmdir(dir);
+}
+
+static void
+test_reply_context_room_order(void)
+{
+    g_test_trap_subprocess(
+        "/matrix-channel/reply-context/room-order/child",
+        30 * G_USEC_PER_SEC, G_TEST_SUBPROCESS_INHERIT_STDERR);
+    g_test_trap_assert_passed();
+}
+
+/*
+ * A replied-to event that is not there (404) and one whose server fails
+ * (500, after a delay, with a body that is not an event): both messages
+ * are delivered, in order, with the reply fallback stripped and no
+ * context -- what a failed synchronous fetch did.
+ */
+static void
+test_reply_context_fetch_failure_child(void)
+{
+    MockMatrixServer *mock = rx298_server();
+    Rx298Log log = { g_ptr_array_new_with_free_func(g_free), 0, 0, 0 };
+    LcMatrixChannel *ch;
+
+    rx298_add_event(mock, "$broken", 300, 500, "oops");
+    rx298_queue_sync(mock, RX298_SYNC("b2",
+        RX298_ROOM("!a:x", RX298_REPLY("$r1", "$broken") ","
+                           RX298_REPLY("$r2", "$missing"))));
+
+    ch = rx298_channel(mock, &log, NULL);
+
+    WAIT_UNTIL(log.log->len >= 2, 10000);
+    g_assert_cmpuint(rx298_event_hits(mock), ==, 2);
+    g_assert_cmpstr(g_ptr_array_index(log.log, 0), ==, "!a:x|my answer");
+    g_assert_cmpstr(g_ptr_array_index(log.log, 1), ==, "!a:x|my answer");
+
+    rx298_stop(ch, mock);
+    g_ptr_array_unref(log.log);
+}
+
+static void
+test_reply_context_fetch_failure(void)
+{
+    g_test_trap_subprocess(
+        "/matrix-channel/reply-context/fetch-failure-strips/child",
+        30 * G_USEC_PER_SEC, G_TEST_SUBPROCESS_INHERIT_STDERR);
+    g_test_trap_assert_passed();
+}
+
+/*
+ * Disconnect while the context is being fetched: nothing is delivered
+ * afterwards, even once the server answers; and the next connect asks
+ * /sync from the last batch fully delivered ("b1"), so the dropped
+ * message is fetched again rather than lost.  Leaks are checked by
+ * running this under ASan (make ASAN=1): LeakSanitizer fails the
+ * subprocess at exit.
+ */
+static void
+test_reply_context_stop_in_flight_child(void)
+{
+    MockMatrixServer *mock = rx298_server();
+    Rx298Log log = { g_ptr_array_new_with_free_func(g_free), 0, 0, 0 };
+    LcMatrixChannel *ch;
+    guint syncs;
+
+    rx298_add_event(mock, "$orig", 1000, 200, RX298_ORIGINAL);
+    rx298_queue_sync(mock, RX298_SYNC("b2",
+        RX298_ROOM("!a:x", RX298_REPLY("$r1", "$orig") ","
+                           RX298_PLAIN("$p2", "second in A"))));
+
+    ch = rx298_channel(mock, &log, NULL);
+    WAIT_UNTIL(rx298_event_hits(mock) >= 1, 5000);
+
+    lc_channel_disconnect_async(LC_CHANNEL(ch), NULL, NULL, NULL);
+
+    /* Well past the server's answer: still nothing. */
+    drain_main_loop(2000);
+    g_assert_cmpuint(log.log->len, ==, 0);
+
+    /* Connect again: /sync resumes from the delivery watermark. */
+    g_mutex_lock(&mock->lock);
+    syncs = mock->sync_hits;
+    g_mutex_unlock(&mock->lock);
+    lc_channel_connect_async(LC_CHANNEL(ch), NULL, NULL, NULL);
+    WAIT_UNTIL(mock->sync_hits > syncs, 5000);
+    g_mutex_lock(&mock->lock);
+    g_assert_cmpstr(mock->last_sync_token, ==, "b1");
+    g_mutex_unlock(&mock->lock);
+
+    rx298_stop(ch, mock);
+    g_ptr_array_unref(log.log);
+}
+
+static void
+test_reply_context_stop_in_flight(void)
+{
+    g_test_trap_subprocess(
+        "/matrix-channel/reply-context/stop-with-fetch-in-flight/child",
+        30 * G_USEC_PER_SEC, G_TEST_SUBPROCESS_INHERIT_STDERR);
+    g_test_trap_assert_passed();
+}
+
 
 /* ========================================================================= */
 /* /matrix-channel/attachments                                               */
@@ -4236,6 +4812,22 @@ main(int argc, char *argv[])
                     test_recovery_live_server_error_triggers_reconnect);
     g_test_add_func("/matrix-channel/recovery/live/reconnect-keeps-pagination",
                     test_recovery_live_reconnect_advances_pagination);
+    g_test_add_func("/matrix-channel/reply-context/does-not-block-main-loop",
+                    test_reply_context_does_not_block);
+    g_test_add_func("/matrix-channel/reply-context/does-not-block-main-loop/child",
+                    test_reply_context_does_not_block_child);
+    g_test_add_func("/matrix-channel/reply-context/room-order",
+                    test_reply_context_room_order);
+    g_test_add_func("/matrix-channel/reply-context/room-order/child",
+                    test_reply_context_room_order_child);
+    g_test_add_func("/matrix-channel/reply-context/fetch-failure-strips",
+                    test_reply_context_fetch_failure);
+    g_test_add_func("/matrix-channel/reply-context/fetch-failure-strips/child",
+                    test_reply_context_fetch_failure_child);
+    g_test_add_func("/matrix-channel/reply-context/stop-with-fetch-in-flight",
+                    test_reply_context_stop_in_flight);
+    g_test_add_func("/matrix-channel/reply-context/stop-with-fetch-in-flight/child",
+                    test_reply_context_stop_in_flight_child);
     g_test_add_func("/matrix-channel/recovery/live/disconnect-clean",
                     test_recovery_live_disconnect_cancels_sync_cleanly);
 

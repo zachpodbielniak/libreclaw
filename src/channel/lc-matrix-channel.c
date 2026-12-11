@@ -52,6 +52,9 @@
 
 static void lc_matrix_channel_iface_init(LcChannelInterface *iface);
 
+/* One /sync batch whose messages are not all delivered yet (see below). */
+typedef struct _MatrixInboundBatch MatrixInboundBatch;
+
 struct _LcMatrixChannel
 {
     GObject         parent_instance;
@@ -150,6 +153,33 @@ struct _LcMatrixChannel
     GHashTable     *own_messages;
     GHashTable     *own_reactions;
     GHashTable     *seen_reactions;
+
+    /*
+     * Ordered inbound delivery (VENTURE #298).  See "Inbound delivery
+     * queue" below for the whole design.
+     *
+     * inbound_rooms: room id -> GQueue of MatrixInboundItem, oldest
+     *   first.  A room is present only while something in it waits.
+     * inbound_batches: MatrixInboundBatch, oldest /sync first; the
+     *   persisted sync token only moves past a batch once every item
+     *   from it (and from every older batch) has been delivered.
+     * inbound_batch: the batch process_sync_response() is filling, or
+     *   NULL outside it.
+     * inbound_cancellable: cancels every receive-path fetch; replaced
+     *   after each drop so a later connect starts clean.
+     * inbound_epoch: bumped by every drop, so a drain that emitted a
+     *   signal can tell its queue went away underneath it.
+     * delivered_token: next_batch of the newest batch fully delivered.
+     * delivered_events: event ids already handed on, so the batches a
+     *   disconnect rewinds to are not delivered twice.
+     */
+    GHashTable          *inbound_rooms;
+    GQueue              *inbound_batches;
+    MatrixInboundBatch  *inbound_batch;
+    GCancellable        *inbound_cancellable;
+    guint                inbound_epoch;
+    gchar               *delivered_token;
+    GHashTable          *delivered_events;
 };
 
 G_DEFINE_FINAL_TYPE_WITH_CODE(
@@ -178,6 +208,7 @@ static void     try_attach_media(LcMatrixChannel *self,
                                  JsonObject      *content,
                                  const gchar     *event_id,
                                  LcInboundMessage *msg);
+static void     inbound_drop_all(LcMatrixChannel *self);
 
 /* ========================================================================= */
 /* Deferred m.text sends                                                     */
@@ -372,21 +403,30 @@ add_auth_headers(
 /**
  * save_sync_token:
  * @self: the matrix channel
+ * @token: the next_batch token every message before which has been
+ *   delivered
  *
- * Persists the current since_token to disk so that after a restart
- * the sync resumes from where it left off instead of replaying
- * the entire room history.
+ * Persists @token to disk so that after a restart the sync resumes
+ * from where it left off instead of replaying the entire room history.
+ * The caller passes the delivery watermark, not the newest token: a
+ * batch whose messages are still waiting for a reply context must be
+ * fetched again after a restart, not skipped.
+ *
+ * Note: g_file_set_contents() is synchronous file I/O on the main
+ * context.  That predates VENTURE #298 and is listed in its audit.
  */
 static void
-save_sync_token(LcMatrixChannel *self)
-{
+save_sync_token(
+    LcMatrixChannel *self,
+    const gchar     *token
+){
     GError *error = NULL;
 
-    if (self->sync_token_file == NULL || self->since_token == NULL)
+    if (self->sync_token_file == NULL || token == NULL)
         return;
 
     if (!g_file_set_contents(self->sync_token_file,
-                             self->since_token, -1, &error))
+                             token, -1, &error))
     {
         g_warning("matrix-channel: failed to persist sync token to '%s': %s",
                   self->sync_token_file, error->message);
@@ -423,6 +463,8 @@ load_sync_token(LcMatrixChannel *self)
     g_strstrip(contents);
     if (contents[0] != '\0') {
         g_free(self->since_token);
+        g_free(self->delivered_token);
+        self->delivered_token = g_strdup(contents);
         self->since_token = g_steal_pointer(&contents);
         g_info("matrix-channel: restored sync token from '%s'",
                self->sync_token_file);
@@ -1002,38 +1044,33 @@ fetch_room_members(
 }
 
 /* ========================================================================= */
-/* Reply context fetching                                                    */
+/* Reply context                                                             */
 /* ========================================================================= */
 
 /**
- * fetch_reply_context:
+ * reply_context_from_body:
  * @self: the matrix channel
  * @room_id: the room containing the event
- * @event_id: the event ID to fetch
+ * @data: the GET /rooms/{room}/event/{event} response body
+ * @data_len: its length in bytes
  *
- * Synchronously fetches a Matrix event by ID and returns a formatted
- * string with the original sender and body for use as reply context.
- * Returns %NULL on any failure (network, parse, missing fields).
+ * Builds the "[reply to NAME: BODY]" prefix from a fetched event.  The
+ * fetch itself is asynchronous (see reply_fetch_start()); this is only
+ * the parse of one event, run on the callback's context like every
+ * other response this channel reads.
  *
- * Returns: (transfer full) (nullable): a context string, or %NULL
+ * Returns: (transfer full) (nullable): a context string, or %NULL when
+ *   the body is not an event with a string content.body (a 404's
+ *   errcode body included)
  */
 static gchar *
-fetch_reply_context(
+reply_context_from_body(
     LcMatrixChannel *self,
     const gchar     *room_id,
-    const gchar     *event_id
-)
-{
-    g_autofree gchar       *encoded_room  = NULL;
-    g_autofree gchar       *encoded_event = NULL;
-    g_autofree gchar       *url           = NULL;
-    g_autoptr(SoupMessage)  msg           = NULL;
-    g_autoptr(GInputStream) stream        = NULL;
-    g_autoptr(JsonParser)   parser        = NULL;
-    GError                 *error         = NULL;
-    GOutputStream          *mem_stream    = NULL;
-    const gchar            *data;
-    gsize                   data_len;
+    const gchar     *data,
+    gsize            data_len
+){
+    g_autoptr(JsonParser)   parser = NULL;
     JsonNode               *root_node;
     JsonObject             *root_obj;
     JsonObject             *content;
@@ -1042,63 +1079,12 @@ fetch_reply_context(
     const gchar            *display_name;
     gchar                  *result;
 
-    if (self->soup == NULL || room_id == NULL || event_id == NULL)
+    if (data == NULL || data_len == 0)
         return NULL;
-
-    encoded_room  = g_uri_escape_string(room_id, NULL, FALSE);
-    encoded_event = g_uri_escape_string(event_id, NULL, FALSE);
-
-    url = g_strdup_printf(
-        "%s/_matrix/client/v3/rooms/%s/event/%s",
-        self->homeserver, encoded_room, encoded_event);
-
-    msg = lc_http_message_new("GET", url, LC_HTTP_CARRIES_CREDENTIALS);
-    if (msg == NULL)
-        return NULL;
-
-    add_auth_headers(self, msg);
-
-    stream = lc_http_send(self->soup, msg, NULL, &error);
-    if (stream == NULL) {
-        g_debug("matrix-channel: reply context fetch failed: %s",
-                error ? error->message : "unknown");
-        g_clear_error(&error);
-        return NULL;
-    }
-
-    /* Splice response into memory buffer */
-    mem_stream = g_memory_output_stream_new_resizable();
-    g_output_stream_splice(
-        mem_stream, stream,
-        G_OUTPUT_STREAM_SPLICE_CLOSE_SOURCE |
-        G_OUTPUT_STREAM_SPLICE_CLOSE_TARGET,
-        NULL, &error);
-
-    if (error != NULL) {
-        g_debug("matrix-channel: reply context read failed: %s",
-                error->message);
-        g_error_free(error);
-        g_object_unref(mem_stream);
-        return NULL;
-    }
-
-    data = (const gchar *)g_memory_output_stream_get_data(
-        G_MEMORY_OUTPUT_STREAM(mem_stream));
-    data_len = g_memory_output_stream_get_data_size(
-        G_MEMORY_OUTPUT_STREAM(mem_stream));
-
-    if (data == NULL || data_len == 0) {
-        g_object_unref(mem_stream);
-        return NULL;
-    }
 
     parser = json_parser_new();
-    if (!json_parser_load_from_data(parser, data, (gssize)data_len, NULL)) {
-        g_object_unref(mem_stream);
+    if (!json_parser_load_from_data(parser, data, (gssize)data_len, NULL))
         return NULL;
-    }
-
-    g_object_unref(mem_stream);
 
     root_node = json_parser_get_root(parser);
     if (root_node == NULL || !JSON_NODE_HOLDS_OBJECT(root_node))
@@ -1106,7 +1092,8 @@ fetch_reply_context(
 
     root_obj = json_node_get_object(root_node);
 
-    sender = json_object_get_string_member(root_obj, "sender");
+    sender = json_object_get_string_member_with_default(
+        root_obj, "sender", NULL);
     content = json_object_has_member(root_obj, "content")
         ? json_object_get_object_member(root_obj, "content")
         : NULL;
@@ -1145,7 +1132,6 @@ fetch_reply_context(
         }
     }
 
-    g_debug("matrix-channel: fetched reply context for %s", event_id);
     return result;
 }
 
@@ -1751,6 +1737,539 @@ admit_sender(
 }
 
 /* ========================================================================= */
+/* Inbound delivery queue (VENTURE #298)                                     */
+/*                                                                           */
+/* A message that replies to another event is handed on with the replied-to  */
+/* text in front of it ("[reply to NAME: BODY]"), which takes a GET of that  */
+/* event.  That GET used to be synchronous, on the channel's main context,   */
+/* in the middle of reading a /sync: a slow homeserver stalled every         */
+/* channel, the bridge and every timer for as long as it took.               */
+/*                                                                           */
+/* The GET is now asynchronous, and what it delays is only what has to wait  */
+/* for it: the rest of the same room.  Each room has a FIFO of items; an     */
+/* item is "ready" when its pending count is zero, and a room hands on items */
+/* from its head while the head is ready.  So                                */
+/*                                                                           */
+/*   - a reply and the plain message after it in room A arrive in order,     */
+/*     the second waiting for the first's context;                           */
+/*   - room B has its own queue and never waits for room A;                  */
+/*   - a room with nothing waiting delivers at once, without a queue, which  */
+/*     is the old behaviour for every message that is not a reply.           */
+/*                                                                           */
+/* pending is a count, not a flag, so any other asynchronous step on the     */
+/* receive path (download_attachment_sync is the obvious next one) can join  */
+/* the same item: take a count, start the work, and on completion store the  */
+/* result, drop the count and call inbound_room_drain().                     */
+/*                                                                           */
+/* Reactions and their removal ride the same queue when their room has       */
+/* something waiting, so they are not handed on ahead of an earlier message. */
+/*                                                                           */
+/* The sync token.  since_token (what the next /sync asks from) still moves  */
+/* the moment a /sync is read, so the long-poll never waits for a reply      */
+/* fetch, and a /sync that returns while an earlier batch is still fetching  */
+/* just queues its messages behind it.  What is *persisted* is the delivery  */
+/* watermark: every /sync is a MatrixInboundBatch counting the items it      */
+/* queued, and the token file is written with the next_batch of the newest   */
+/* batch that, with every batch before it, has nothing left outstanding.  A  */
+/* restart therefore fetches again whatever had not been handed on.          */
+/*                                                                           */
+/* Stop.  Disconnect and dispose cancel inbound_cancellable and drop every    */
+/* queued item without delivering it.  An item whose GET is in flight is     */
+/* marked dropped and detached; its callback (which always runs, cancelled)  */
+/* frees it and touches nothing else, so it is safe after finalize too.  If  */
+/* anything undelivered was dropped, since_token is rewound to the           */
+/* watermark, so the next connect fetches those messages again;              */
+/* delivered_events keeps what had already been handed on from that rewound */
+/* window from being handed on twice.                                        */
+/* ========================================================================= */
+
+struct _MatrixInboundBatch {
+    gchar *token;        /* next_batch of this /sync, or NULL */
+    guint  outstanding;  /* items from it not yet delivered */
+};
+
+typedef enum {
+    MATRIX_INBOUND_MESSAGE,
+    MATRIX_INBOUND_REACTION
+} MatrixInboundKind;
+
+/*
+ * One thing waiting its turn in its room.  A message keeps the pieces
+ * it is built from, and is built only when it is handed on, because
+ * its body is not known until the reply context arrives.
+ */
+typedef struct {
+    LcMatrixChannel    *self;           /* borrowed; NULL once dropped */
+    MatrixInboundBatch *batch;          /* borrowed; NULL if none */
+    MatrixInboundKind   kind;
+    guint               pending;        /* async steps still running */
+    gboolean            in_flight;      /* a reply GET holds this item */
+    gboolean            dropped;        /* stopped: free, never deliver */
+
+    gchar              *room_id;
+    gchar              *event_id;
+
+    /* MATRIX_INBOUND_MESSAGE */
+    gchar              *sender;
+    gchar              *sender_name;
+    gchar              *body;           /* as sent, or with the reply
+                                         * fallback already stripped */
+    gboolean            use_reply_to;
+    gint64              origin_ts;
+    JsonObject         *content;        /* ref: read by try_attach_media */
+    gchar              *reply_context;  /* filled in by the GET, or NULL */
+
+    /* MATRIX_INBOUND_REACTION */
+    LcInboundReaction  *reaction;
+} MatrixInboundItem;
+
+static void
+inbound_batch_free(MatrixInboundBatch *batch)
+{
+    if (batch == NULL)
+        return;
+    g_free(batch->token);
+    g_free(batch);
+}
+
+static void
+inbound_item_free(MatrixInboundItem *item)
+{
+    if (item == NULL)
+        return;
+
+    g_free(item->room_id);
+    g_free(item->event_id);
+    g_free(item->sender);
+    g_free(item->sender_name);
+    g_free(item->body);
+    g_clear_pointer(&item->content, json_object_unref);
+    g_free(item->reply_context);
+    g_clear_pointer(&item->reaction, lc_inbound_reaction_free);
+    g_free(item);
+}
+
+/*
+ * inbound_item_new:
+ *
+ * An item counted against the batch being read, if there is one.
+ */
+static MatrixInboundItem *
+inbound_item_new(
+    LcMatrixChannel   *self,
+    MatrixInboundKind  kind,
+    const gchar       *room_id,
+    const gchar       *event_id
+){
+    MatrixInboundItem *item;
+
+    item = g_new0(MatrixInboundItem, 1);
+    item->self     = self;
+    item->kind     = kind;
+    item->room_id  = g_strdup(room_id);
+    item->event_id = g_strdup(event_id);
+    item->batch    = self->inbound_batch;
+    if (item->batch != NULL)
+        item->batch->outstanding++;
+
+    return item;
+}
+
+/*
+ * inbound_remember_delivered:
+ *
+ * Records @event_id as handed on.  Bounded like the reaction maps:
+ * forgetting an old id only matters if a rewind reaches back that far.
+ */
+static void
+inbound_remember_delivered(
+    LcMatrixChannel *self,
+    const gchar     *event_id
+){
+    if (event_id == NULL || *event_id == '\0')
+        return;
+
+    if (g_hash_table_size(self->delivered_events) >= REACTION_MAP_MAX)
+        g_hash_table_remove_all(self->delivered_events);
+    g_hash_table_add(self->delivered_events, g_strdup(event_id));
+}
+
+/*
+ * inbound_settle_batches:
+ *
+ * Moves the delivery watermark past every leading batch with nothing
+ * outstanding, and persists the newest token it passed.  A batch still
+ * being read (inbound_batch) is never settled: its items are not all
+ * counted yet.
+ */
+static void
+inbound_settle_batches(LcMatrixChannel *self)
+{
+    const gchar *passed = NULL;
+    g_autofree gchar *last = NULL;
+
+    while (!g_queue_is_empty(self->inbound_batches)) {
+        MatrixInboundBatch *head = g_queue_peek_head(self->inbound_batches);
+
+        if (head == self->inbound_batch || head->outstanding > 0)
+            break;
+
+        g_queue_pop_head(self->inbound_batches);
+        if (head->token != NULL) {
+            g_free(last);
+            last = g_steal_pointer(&head->token);
+            passed = last;
+        }
+        inbound_batch_free(head);
+    }
+
+    if (passed == NULL)
+        return;
+
+    g_free(self->delivered_token);
+    self->delivered_token = g_strdup(passed);
+    save_sync_token(self, passed);
+}
+
+/*
+ * inbound_item_done:
+ *
+ * The item has been handed on: release its count on its batch.
+ */
+static void
+inbound_item_done(
+    LcMatrixChannel   *self,
+    MatrixInboundItem *item
+){
+    if (item->batch != NULL) {
+        item->batch->outstanding--;
+        item->batch = NULL;
+        inbound_settle_batches(self);
+    }
+}
+
+/*
+ * inbound_deliver:
+ *
+ * Hands one ready item on.  A message is built here, from the stripped
+ * body and the reply context if the GET found one -- with none (failed,
+ * timed out, not found) it is the stripped body alone, as it always
+ * was.  Media are still attached synchronously here (try_attach_media;
+ * see the #298 audit).
+ */
+static void
+inbound_deliver(
+    LcMatrixChannel   *self,
+    MatrixInboundItem *item
+){
+    inbound_remember_delivered(self, item->event_id);
+
+    if (item->kind == MATRIX_INBOUND_REACTION) {
+        lc_channel_emit_reaction(LC_CHANNEL(self), item->reaction);
+        return;
+    }
+
+    {
+        g_autofree gchar *augmented = NULL;
+        const gchar      *effective = item->body;
+        LcInboundMessage *msg;
+
+        if (item->reply_context != NULL) {
+            augmented = g_strconcat(item->reply_context, item->body, NULL);
+            effective = augmented;
+        }
+
+        g_debug("matrix-channel: message from %s in %s: %s\n",
+                item->sender, item->room_id, effective);
+
+        msg = lc_inbound_message_new(
+            "matrix",                                   /* channel_id  */
+            item->sender,                               /* sender_id   */
+            item->sender_name,                          /* sender_name */
+            item->room_id,                              /* room_id     */
+            item->use_reply_to ? item->event_id : NULL, /* thread_id   */
+            effective,                                  /* body        */
+            item->origin_ts                             /* timestamp   */
+        );
+
+        /*
+         * Inspect content for media message types and, when enabled,
+         * download the bytes to a local tmp path so downstream AI
+         * providers (claude-code, opencode) can Read the file.  The
+         * helper is a no-op when attachments_config is NULL or the
+         * msgtype is not a media type.
+         */
+        try_attach_media(self, item->content, item->event_id, msg);
+
+        /* The event id is the message's own id: a reaction points at it. */
+        lc_inbound_message_set_message_id(msg, item->event_id);
+
+        g_signal_emit_by_name(LC_CHANNEL(self), "message-received", msg);
+        lc_inbound_message_free(msg);
+    }
+}
+
+/*
+ * inbound_room_drain:
+ *
+ * Hands on items from the head of @room_id's queue while the head is
+ * ready, and forgets the room once its queue is empty.  A signal
+ * handler may disconnect the channel underneath the loop; the epoch
+ * says when that happened, and the loop stops without touching the
+ * queue it no longer owns.
+ */
+static void
+inbound_room_drain(
+    LcMatrixChannel *self,
+    const gchar     *room_id
+){
+    g_autoptr(LcMatrixChannel) hold = g_object_ref(self);
+    g_autofree gchar *room = g_strdup(room_id);
+    guint epoch = self->inbound_epoch;
+
+    for (;;) {
+        GQueue            *queue;
+        MatrixInboundItem *head;
+
+        queue = g_hash_table_lookup(self->inbound_rooms, room);
+        if (queue == NULL)
+            return;
+
+        head = g_queue_peek_head(queue);
+        if (head == NULL) {
+            g_hash_table_remove(self->inbound_rooms, room);
+            g_queue_free(queue);
+            return;
+        }
+
+        if (head->pending > 0)
+            return;
+
+        g_queue_pop_head(queue);
+        inbound_deliver(self, head);
+        if (self->inbound_epoch != epoch) {
+            /* Dropped while emitting: the item is ours alone now. */
+            inbound_item_free(head);
+            return;
+        }
+        inbound_item_done(self, head);
+        inbound_item_free(head);
+    }
+}
+
+/*
+ * inbound_submit:
+ *
+ * Takes ownership of @item.  With nothing waiting in its room and
+ * nothing pending on it, it is handed on now; otherwise it joins the
+ * back of the room's queue.  The caller starts any asynchronous step
+ * (and takes its pending count) before submitting.
+ */
+static void
+inbound_submit(
+    LcMatrixChannel   *self,
+    MatrixInboundItem *item
+){
+    GQueue *queue;
+
+    queue = g_hash_table_lookup(self->inbound_rooms, item->room_id);
+    if (queue == NULL && item->pending == 0) {
+        guint epoch = self->inbound_epoch;
+
+        inbound_deliver(self, item);
+        if (self->inbound_epoch == epoch)
+            inbound_item_done(self, item);
+        inbound_item_free(item);
+        return;
+    }
+
+    if (queue == NULL) {
+        queue = g_queue_new();
+        g_hash_table_insert(self->inbound_rooms,
+                            g_strdup(item->room_id), queue);
+    }
+    g_queue_push_tail(queue, item);
+}
+
+/*
+ * inbound_drop_all:
+ * @self: the matrix channel
+ *
+ * Stop: nothing queued is delivered.  Cancels every receive-path fetch,
+ * frees every queued item (an item whose GET is in flight is only
+ * marked dropped; its callback frees it), forgets the open batches,
+ * and -- when something undelivered was dropped -- rewinds since_token
+ * to the delivery watermark so the next connect fetches it again.
+ */
+static void
+inbound_drop_all(LcMatrixChannel *self)
+{
+    GHashTableIter iter;
+    gpointer       value;
+    gboolean       undelivered = FALSE;
+
+    if (self->inbound_rooms == NULL)
+        return;
+
+    self->inbound_epoch++;
+
+    if (self->inbound_cancellable != NULL) {
+        g_cancellable_cancel(self->inbound_cancellable);
+        g_clear_object(&self->inbound_cancellable);
+    }
+    self->inbound_cancellable = g_cancellable_new();
+
+    g_hash_table_iter_init(&iter, self->inbound_rooms);
+    while (g_hash_table_iter_next(&iter, NULL, &value)) {
+        GQueue            *queue = value;
+        MatrixInboundItem *item;
+
+        while ((item = g_queue_pop_head(queue)) != NULL) {
+            undelivered = TRUE;
+            item->batch = NULL;
+            if (item->in_flight) {
+                item->dropped = TRUE;
+                item->self    = NULL;
+            } else {
+                inbound_item_free(item);
+            }
+        }
+        g_queue_free(queue);
+        g_hash_table_iter_remove(&iter);
+    }
+
+    g_queue_free_full(self->inbound_batches,
+                      (GDestroyNotify)inbound_batch_free);
+    self->inbound_batches = g_queue_new();
+    self->inbound_batch   = NULL;
+
+    if (undelivered && self->delivered_token != NULL &&
+        g_strcmp0(self->since_token, self->delivered_token) != 0)
+    {
+        g_info("matrix-channel: undelivered messages dropped at stop; "
+               "the next sync resumes from the last delivered batch");
+        g_free(self->since_token);
+        self->since_token = g_strdup(self->delivered_token);
+    }
+}
+
+/*
+ * on_reply_context_read:
+ *
+ * The GET of the replied-to event finished, one way or another.  A
+ * dropped item (stop) is freed and nothing else is touched -- @self may
+ * be gone.  Otherwise the context is stored when the body parses into
+ * one, and the room is drained; any failure leaves the context NULL,
+ * which delivers the stripped body exactly as a failed synchronous
+ * fetch did.
+ */
+static void
+on_reply_context_read(
+    GObject      *source,
+    GAsyncResult *res,
+    gpointer      user_data
+){
+    MatrixInboundItem *item = user_data;
+    LcMatrixChannel   *self;
+    g_autoptr(GBytes)  body = NULL;
+    g_autoptr(GError)  error = NULL;
+
+    body = lc_http_send_and_read_finish(SOUP_SESSION(source), res, &error);
+
+    item->in_flight = FALSE;
+    if (item->dropped) {
+        inbound_item_free(item);
+        return;
+    }
+
+    self = item->self;
+
+    if (body == NULL) {
+        g_debug("matrix-channel: reply context fetch failed: %s",
+                error != NULL ? error->message : "unknown");
+    } else {
+        gsize        len  = 0;
+        const gchar *data = g_bytes_get_data(body, &len);
+
+        item->reply_context = reply_context_from_body(
+            self, item->room_id, data, len);
+        if (item->reply_context != NULL)
+            g_debug("matrix-channel: fetched reply context for %s",
+                    item->event_id != NULL ? item->event_id : "(no-id)");
+    }
+
+    item->pending--;
+    inbound_room_drain(self, item->room_id);
+}
+
+/*
+ * reply_fetch_start:
+ *
+ * Starts the asynchronous GET of @reply_event_id for @item and takes a
+ * pending count on it.  Without a session (the channel is not
+ * connected, or the request cannot be built) nothing is started and
+ * the item goes on without a context, as before.
+ */
+static void
+reply_fetch_start(
+    LcMatrixChannel   *self,
+    MatrixInboundItem *item,
+    const gchar       *reply_event_id
+){
+    g_autofree gchar       *encoded_room  = NULL;
+    g_autofree gchar       *encoded_event = NULL;
+    g_autofree gchar       *url           = NULL;
+    g_autoptr(SoupMessage)  msg           = NULL;
+
+    if (self->soup == NULL || item->room_id == NULL || reply_event_id == NULL)
+        return;
+
+    encoded_room  = g_uri_escape_string(item->room_id, NULL, FALSE);
+    encoded_event = g_uri_escape_string(reply_event_id, NULL, FALSE);
+
+    url = g_strdup_printf(
+        "%s/_matrix/client/v3/rooms/%s/event/%s",
+        self->homeserver, encoded_room, encoded_event);
+
+    msg = lc_http_message_new("GET", url, LC_HTTP_CARRIES_CREDENTIALS);
+    if (msg == NULL)
+        return;
+
+    add_auth_headers(self, msg);
+
+    item->pending++;
+    item->in_flight = TRUE;
+    soup_session_send_and_read_async(
+        self->soup, msg,
+        G_PRIORITY_DEFAULT,
+        self->inbound_cancellable,
+        on_reply_context_read,
+        item);
+}
+
+/*
+ * inbound_emit_reaction:
+ *
+ * Hands @reaction on in its place in @room_id: now, unless the room
+ * has something waiting, in which case it waits behind it.  Takes
+ * ownership of @reaction.
+ */
+static void
+inbound_emit_reaction(
+    LcMatrixChannel   *self,
+    const gchar       *room_id,
+    const gchar       *event_id,
+    LcInboundReaction *reaction
+){
+    MatrixInboundItem *item;
+
+    item = inbound_item_new(self, MATRIX_INBOUND_REACTION,
+                            room_id != NULL ? room_id : "", event_id);
+    item->reaction = reaction;
+    inbound_submit(self, item);
+}
+
+/* ========================================================================= */
 /* Timeline event processing                                                 */
 /* ========================================================================= */
 
@@ -1885,7 +2404,8 @@ process_reaction_event(
 
     g_debug("matrix-channel: reaction %s from %s on %s in %s",
             key, sender, target, room_id);
-    lc_channel_emit_reaction(LC_CHANNEL(self), reaction);
+    inbound_emit_reaction(self, room_id, event_id,
+                          (LcInboundReaction *)g_steal_pointer(&reaction));
 }
 
 /*
@@ -1905,6 +2425,7 @@ process_redaction_event(
     JsonObject  *content;
     LcInboundReaction *seen;
     g_autoptr(LcInboundReaction) removed = NULL;
+    g_autofree gchar *room_id = NULL;
 
     redacts = json_object_get_string_member_with_default(event, "redacts", NULL);
     content = json_object_has_member(event, "content")
@@ -1932,7 +2453,12 @@ process_redaction_event(
         lc_inbound_reaction_get_target_excerpt(seen));
     g_hash_table_remove(self->seen_reactions, redacts);
 
-    lc_channel_emit_reaction(LC_CHANNEL(self), removed);
+    /* The room is copied first: @removed is handed over below. */
+    room_id = g_strdup(lc_inbound_reaction_get_room_id(removed));
+    inbound_emit_reaction(
+        self, room_id,
+        json_object_get_string_member_with_default(event, "event_id", NULL),
+        (LcInboundReaction *)g_steal_pointer(&removed));
 }
 
 static void
@@ -1957,7 +2483,7 @@ process_timeline_events(
         const gchar *mention_body;
         const gchar *sender_name;
         gboolean     use_reply_to;
-        LcInboundMessage *msg;
+        MatrixInboundItem *item;
 
         event = json_array_get_object_element(events, i);
         if (event == NULL)
@@ -1968,6 +2494,18 @@ process_timeline_events(
         type = json_object_get_string_member(event, "type");
         g_debug("matrix-channel: event type=%s in room=%s\n",
                 type ? type : "(null)", room_id);
+
+        /*
+         * Already handed on: only possible after a stop rewound
+         * since_token to the delivery watermark (inbound_drop_all), and
+         * then only for what was delivered from the rewound window.
+         */
+        if (event_id != NULL &&
+            g_hash_table_contains(self->delivered_events, event_id))
+        {
+            g_debug("matrix-channel: %s already delivered\n", event_id);
+            continue;
+        }
         /* Reactions and their removal (Since 0.32.0). */
         if (g_strcmp0(type, "m.reaction") == 0) {
             process_reaction_event(self, room_id, event, display_names);
@@ -2125,14 +2663,14 @@ process_timeline_events(
 
         /*
          * Reply context: if this message is a reply to another event,
-         * fetch the original message and prepend it as context so the
-         * AI knows what is being replied to.
+         * the original message is fetched and prepended as context so
+         * the AI knows what is being replied to.  The fetch is
+         * asynchronous and the message waits for it in its room's
+         * queue (see "Inbound delivery queue"); the rest of this /sync,
+         * and every other room, goes on meanwhile.
          */
         {
-            g_autofree gchar *augmented_body  = NULL;
-            g_autofree gchar *reply_context   = NULL;
-            const gchar      *effective_body  = body;
-            const gchar      *reply_event_id  = NULL;
+            const gchar *reply_event_id = NULL;
 
             if (json_object_has_member(content, "m.relates_to")) {
                 JsonObject *relates_to;
@@ -2157,60 +2695,30 @@ process_timeline_events(
                 }
             }
 
-            if (reply_event_id != NULL) {
-                const gchar *stripped = strip_reply_fallback(body);
+            item = inbound_item_new(self, MATRIX_INBOUND_MESSAGE,
+                                    room_id, event_id);
+            item->sender       = g_strdup(sender);
+            item->sender_name  = g_strdup(sender_name);
+            item->use_reply_to = use_reply_to;
+            item->content      = json_object_ref(content);
+            item->body         = g_strdup(reply_event_id != NULL
+                                          ? strip_reply_fallback(body)
+                                          : body);
+            if (json_object_has_member(event, "origin_server_ts"))
+                item->origin_ts = json_object_get_int_member(
+                    event, "origin_server_ts") / 1000;
 
-                reply_context = fetch_reply_context(
-                    self, room_id, reply_event_id);
-
-                if (reply_context != NULL) {
-                    augmented_body = g_strdup_printf(
-                        "%s%s", reply_context, stripped);
-                    effective_body = augmented_body;
-                } else {
-                    effective_body = stripped;
-                }
-            }
-
-            g_debug("matrix-channel: message from %s in %s: %s\n",
-                    sender, room_id, effective_body);
-
-            {
-                gint64 origin_ts = 0;
-
-                if (json_object_has_member(event, "origin_server_ts"))
-                    origin_ts = json_object_get_int_member(
-                        event, "origin_server_ts") / 1000;
-
-                msg = lc_inbound_message_new(
-                    "matrix",                               /* channel_id  */
-                    sender,                                 /* sender_id   */
-                    sender_name,                            /* sender_name */
-                    room_id,                                /* room_id     */
-                    use_reply_to ? event_id : NULL,         /* thread_id   */
-                    effective_body,                         /* body        */
-                    origin_ts                               /* timestamp   */
-                );
-            }
+            if (reply_event_id != NULL)
+                reply_fetch_start(self, item, reply_event_id);
         }
 
         /*
-         * Inspect content for media message types and, when enabled,
-         * download the bytes to a local tmp path so downstream AI
-         * providers (claude-code, opencode) can Read the file.  The
-         * helper is a no-op when attachments_config is NULL or the
-         * msgtype is not a media type.
+         * Past every filter, so this one is being answered: counted
+         * now, in the room's order, even if it is handed on later.
          */
-        try_attach_media(self, content, event_id, msg);
-
-        /* The event id is the message's own id: a reaction points at it. */
-        lc_inbound_message_set_message_id(msg, event_id);
-
-        /* Past every filter, so this one is being answered: counted. */
         admit_sender(self, room_id, sender, TRUE);
 
-        g_signal_emit_by_name(LC_CHANNEL(self), "message-received", msg);
-        lc_inbound_message_free(msg);
+        inbound_submit(self, item);
     }
 }
 
@@ -2222,6 +2730,10 @@ process_timeline_events(
  * Parses the /sync response, extracts the next_batch token and
  * processes timeline events from all joined rooms.
  */
+static void process_sync_rooms(LcMatrixChannel *self,
+                               JsonObject      *root,
+                               gboolean         is_initial_sync);
+
 static void
 process_sync_response(
     LcMatrixChannel *self,
@@ -2229,10 +2741,6 @@ process_sync_response(
 ){
     const gchar *next_batch;
     gboolean is_initial_sync;
-    JsonObject *rooms_obj;
-    JsonObject *join_obj;
-    GList *room_ids;
-    GList *iter;
 
     /*
      * Track whether this is the initial sync (no prior since_token).
@@ -2241,13 +2749,23 @@ process_sync_response(
      */
     is_initial_sync = (self->since_token == NULL);
 
-    /* Store the pagination token and persist to disk */
-    next_batch = json_object_get_string_member(root, "next_batch");
+    /*
+     * The next /sync asks from next_batch at once: it never waits for
+     * a reply fetch.  The token is persisted only when every message
+     * of this batch and the ones before it is delivered -- see
+     * inbound_settle_batches() -- which, with nothing to fetch, is
+     * at the end of this function as before.
+     */
+    next_batch = json_object_get_string_member_with_default(
+        root, "next_batch", NULL);
     if (next_batch != NULL) {
         g_free(self->since_token);
         self->since_token = g_strdup(next_batch);
-        save_sync_token(self);
     }
+
+    self->inbound_batch = g_new0(MatrixInboundBatch, 1);
+    self->inbound_batch->token = g_strdup(next_batch);
+    g_queue_push_tail(self->inbound_batches, self->inbound_batch);
 
     /* Transition from CONNECTING to CONNECTED on first successful sync */
     if (self->state == LC_CHANNEL_STATE_CONNECTING ||
@@ -2273,6 +2791,33 @@ process_sync_response(
 
     if (is_initial_sync)
         g_debug("matrix-channel: initial sync -- caching display names, skipping historical events\n");
+
+    process_sync_rooms(self, root, is_initial_sync);
+
+    /*
+     * Every item of this batch is counted now; let it settle (and the
+     * token be persisted) as soon as nothing of it is outstanding.
+     */
+    self->inbound_batch = NULL;
+    inbound_settle_batches(self);
+}
+
+/*
+ * process_sync_rooms:
+ *
+ * The rooms.join part of a /sync, split out of process_sync_response()
+ * so the batch bookkeeping around it has one exit.
+ */
+static void
+process_sync_rooms(
+    LcMatrixChannel *self,
+    JsonObject      *root,
+    gboolean         is_initial_sync
+){
+    JsonObject *rooms_obj;
+    JsonObject *join_obj;
+    GList *room_ids;
+    GList *iter;
 
     /* Parse rooms.join */
     if (!json_object_has_member(root, "rooms"))
@@ -2436,9 +2981,10 @@ arm_sync_watchdog(LcMatrixChannel *self)
  *
  * Builds the channel's SoupSession with the configured io-inactivity
  * timeout.  Without one (the libsoup3 default), a network flip during
- * one of the receive path's synchronous sends (fetch_reply_context,
- * download_attachment_sync, the send_and_read callers) would block
- * the whole main loop — sync included — indefinitely.  The timeout
+ * one of the receive path's synchronous sends (download_attachment_sync,
+ * the send_and_read callers) would block the whole main loop — sync
+ * included — indefinitely.  The reply-context fetch is asynchronous
+ * since VENTURE #298; the timeout bounds how long its room waits.  The timeout
  * must exceed the /sync long-poll hold (SYNC_TIMEOUT_MS, 30 s), which
  * legitimately moves no bytes while the server waits for events.
  */
@@ -2989,6 +3535,14 @@ lc_matrix_channel_disconnect_async(
      * with an error rather than leaving the callers hanging.
      */
     fail_pending_text(self, "channel disconnected");
+
+    /*
+     * Nothing is delivered after stop: cancel every reply-context
+     * fetch and drop what was waiting.  inbound_drop_all() also
+     * rewinds since_token to the delivery watermark, so a later
+     * connect fetches the dropped messages again.
+     */
+    inbound_drop_all(self);
 
     self->state = LC_CHANNEL_STATE_DISCONNECTED;
     g_signal_emit_by_name(LC_CHANNEL(self), "connection-changed", FALSE);
@@ -4418,6 +4972,18 @@ lc_matrix_channel_dispose(GObject *object)
 
     fail_pending_text(self, "channel shutting down");
 
+    /*
+     * Nothing waiting for a reply context is delivered once the
+     * channel goes away: the fetches are cancelled and every queued
+     * message is dropped.  A fetch still in flight frees its item
+     * when its (cancelled) callback runs, without touching @self.
+     */
+    inbound_drop_all(self);
+    if (self->inbound_cancellable != NULL) {
+        g_cancellable_cancel(self->inbound_cancellable);
+        g_clear_object(&self->inbound_cancellable);
+    }
+
     G_OBJECT_CLASS(lc_matrix_channel_parent_class)->dispose(object);
 }
 
@@ -4443,6 +5009,10 @@ lc_matrix_channel_finalize(GObject *object)
     g_clear_pointer(&self->own_messages, g_hash_table_unref);
     g_clear_pointer(&self->own_reactions, g_hash_table_unref);
     g_clear_pointer(&self->seen_reactions, g_hash_table_unref);
+    g_clear_pointer(&self->inbound_rooms, g_hash_table_unref);
+    g_clear_pointer(&self->inbound_batches, g_queue_free);
+    g_clear_pointer(&self->delivered_events, g_hash_table_unref);
+    g_free(self->delivered_token);
 
     G_OBJECT_CLASS(lc_matrix_channel_parent_class)->finalize(object);
 }
@@ -4494,6 +5064,15 @@ lc_matrix_channel_init(LcMatrixChannel *self)
     self->http_timeout_s      = 60;
     self->upload_deadline_s   = 120;
     self->pending_text        = g_queue_new();
+    self->inbound_rooms       = g_hash_table_new_full(
+        g_str_hash, g_str_equal, g_free, NULL);
+    self->inbound_batches     = g_queue_new();
+    self->inbound_batch       = NULL;
+    self->inbound_cancellable = g_cancellable_new();
+    self->inbound_epoch       = 0;
+    self->delivered_token     = NULL;
+    self->delivered_events    = g_hash_table_new_full(
+        g_str_hash, g_str_equal, g_free, NULL);
 }
 
 /* ========================================================================= */
