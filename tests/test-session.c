@@ -1398,13 +1398,14 @@ test_session_records_provider(void)
 }
 
 /*
- * A turn the CLI ended in an error is delivered marked as failed
+ * A turn the CLI ended in an error is not delivered as an answer
  * (clawtilla VENTURE #229).  Claude Code reports an expired login, an API
  * error or a crash as a result line with "is_error": true and the
- * failure as its text; the reply still carries that text, and now says
- * the turn failed, with the text's first line as the reason, so the
- * clawtilla bridge does not settle a task as done on it.  An ordinary
- * result is not marked.
+ * failure as its text.  Since ai-glib 0.20.0 that line is a GError
+ * carrying the text, so the turn fails: lc-app's
+ * on_process_message_finish() then tells the room "Error: <text>",
+ * marked as a failure, and the clawtilla bridge does not settle a task
+ * as done on it.  An ordinary result is an answer and is not marked.
  */
 static void
 run_fake_claude_turn(const gchar *result_line, WatchdogTurnResult *result)
@@ -1416,6 +1417,7 @@ run_fake_claude_turn(const gchar *result_line, WatchdogTurnResult *result)
     g_autofree gchar *old_path = g_strdup(g_getenv("CLAUDE_CODE_PATH"));
     g_autoptr(LcSession) session = NULL;
     LcInboundMessage *msg;
+    GLogLevelFlags old_fatal;
 
     g_assert_true(g_file_set_contents(script, body, -1, NULL));
     g_assert_cmpint(g_chmod(script, 0700), ==, 0);
@@ -1424,10 +1426,14 @@ run_fake_claude_turn(const gchar *result_line, WatchdogTurnResult *result)
     session = lc_session_new("test:failed-turn", "sonnet", "sys", dir);
     msg = lc_inbound_message_new("test", "user", NULL, "room", NULL,
                                  "hello", 0);
+
+    /* A failed turn warns ("AI call failed"), which GTest makes fatal. */
+    old_fatal = g_log_set_always_fatal(G_LOG_FATAL_MASK);
     lc_session_process_message_async(session, msg, NULL,
                                      on_watchdog_turn_finish, result);
     lc_inbound_message_free(msg);
     pump_until_done(&result->done, 10 * G_USEC_PER_SEC);
+    g_log_set_always_fatal(old_fatal);
 
     g_clear_object(&session);
     if (old_path != NULL)
@@ -1449,13 +1455,11 @@ test_session_marks_a_failed_turn(void)
         "\"result\":\"Invalid API key \\u00b7 Please run /login\\nmore\","
         "\"session_id\":\"failed\"}", &failed);
     g_assert_true(failed.done);
-    g_assert_no_error(failed.error);
-    g_assert_nonnull(failed.out);
-    g_assert_nonnull(strstr(lc_outbound_message_get_body(failed.out),
-                            "Please run /login"));
-    g_assert_cmpstr(lc_outbound_message_get_failure(failed.out), ==,
-                    "Invalid API key · Please run /login");
-    g_clear_pointer(&failed.out, lc_outbound_message_free);
+    g_assert_error(failed.error, AI_ERROR, AI_ERROR_CLI_EXECUTION);
+    g_assert_nonnull(strstr(failed.error->message,
+                            "Invalid API key · Please run /login"));
+    g_assert_null(failed.out);
+    g_clear_error(&failed.error);
 
     run_fake_claude_turn(
         "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,"

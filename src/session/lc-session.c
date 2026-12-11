@@ -3415,11 +3415,14 @@ process_message_thread_func(
         self->last_stop_reason = (gint)ai_response_get_stop_reason(response);
 
         /*
-         * A response the CLI itself marked as an error -- Claude Code's
-         * "is_error" result, which carries the failure as its text --
-         * is still delivered as the reply, since that text is the only
-         * account of what happened.  It is also a failed turn, and is
-         * recorded as one for the classifier.
+         * A response the CLI itself marked as an error, which carries
+         * the failure as its text (grok-build and antigravity answer
+         * this way), is still delivered as the reply, since that text
+         * is the only account of what happened.  It is also a failed
+         * turn, and is recorded as one for the classifier.  Claude
+         * Code's "is_error" result no longer arrives here: since
+         * ai-glib 0.20.0 it is a GError, recorded by the error branch
+         * above.
          */
         if (self->last_stop_reason == (gint)AI_STOP_REASON_ERROR) {
             g_autoptr(GError) failed = g_error_new_literal(

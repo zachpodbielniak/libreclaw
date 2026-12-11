@@ -781,12 +781,14 @@ write_cli(const gchar *dir, const gchar *body)
  * A login that is gone is a refusal even with no failover list.
  *
  * Streamed, as a session that reports steps runs every turn (the
- * clawtilla channel's sessions do): the exit status is not read, so the
- * turn is answered with the CLI's text, which is the only account of
- * what happened.  The session still says the turn was not answered, and
- * why.  Before, the turn was an ordinary answer, and only a failover
- * list ever classified a failure, so an agent with no ai.fallbacks
- * reported nothing at all while every turn it took failed.
+ * clawtilla channel's sessions do).  Since ai-glib 0.20.0 the CLI's
+ * "is_error" result line ends the turn in a GError on the stream path
+ * too, with the CLI's text in its message, so the turn is not answered
+ * with that text any more: the worker's error branch records the
+ * failure, session_note_refusal() classifies it, and lc-app tells the
+ * room the turn failed and why.  Before, only a failover list ever
+ * classified a failure, so an agent with no ai.fallbacks reported
+ * nothing at all while every turn it took failed.
  */
 static void
 test_session_login_ended_is_a_refusal(void)
@@ -803,10 +805,9 @@ test_session_login_ended_is_a_refusal(void)
     g_assert_null(lc_session_get_failover(session));
 
     run_turn(session, &result);
-    g_assert_no_error(result.error);
-    g_assert_nonnull(result.out);
-    g_assert_cmpstr(lc_outbound_message_get_body(result.out), ==,
-                    LOGIN_ENDED_TEXT);
+    g_assert_error(result.error, AI_ERROR, AI_ERROR_CLI_EXECUTION);
+    g_assert_nonnull(strstr(result.error->message, LOGIN_ENDED_TEXT));
+    g_assert_null(result.out);
 
     g_assert_cmpint(lc_session_get_last_refusal(session, &reset, &message),
                     ==, LC_FAILOVER_REASON_SIGNED_OUT);
@@ -815,15 +816,15 @@ test_session_login_ended_is_a_refusal(void)
     g_assert_nonnull(strstr(message, "reached its time limit"));
     g_assert_false(lc_session_get_last_turn_answered(session));
 
-    lc_outbound_message_free(result.out);
+    g_clear_error(&result.error);
     g_unsetenv("CLAUDE_CODE_PATH");
     g_unlink(script);
     g_rmdir(dir);
 }
 
 /*
- * Not streamed, the same CLI's exit status makes the turn an error; it
- * is classified the same way.
+ * Not streamed, the same CLI's turn is an error as well; it is
+ * classified the same way.
  */
 static void
 test_session_login_ended_unstreamed_is_a_refusal(void)
