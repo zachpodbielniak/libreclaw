@@ -593,11 +593,13 @@ lc_session_manager_save_sessions(
  * @callback: (scope async) (closure user_data): callback to invoke when done
  * @user_data: user data for @callback
  *
- * Snapshots sessions on the calling thread, then writes them from a
- * worker. The database and the sessions.yaml file both take that path,
- * so the caller is not blocked on the write. A deactivation that runs
- * after the snapshot has a newer persist generation, and the worker's
- * write does not put that session back. With neither a database nor a
+ * Snapshots sessions on the calling thread, then writes them from the
+ * one serial session-store worker. A park, archive or close queued
+ * before this call is written first; this snapshot cannot pass it.
+ * The database and the sessions.yaml file both take that path, so the
+ * caller is not blocked on the write. A deactivation that runs after
+ * the snapshot has a newer persist generation, and the worker's write
+ * does not put that session back. With neither a database nor a
  * persist directory, the call reports the configuration error through
  * @callback. #GTask dispatches that callback on the thread's main
  * context, so it does not run before this function returns.
@@ -633,14 +635,64 @@ lc_session_manager_save_sessions_finish(
  * @self: an #LcSessionManager
  * @error: (nullable): return location for a #GError, or %NULL
  *
- * Loads previously persisted session mappings from disk and restores
- * each session with its AI session ID for resume support.
+ * Loads previously persisted session mappings and restores each
+ * session with its AI session ID for resume support.  The read runs
+ * on the session store worker.  This call blocks until that read has
+ * been applied and any follow-up park write it queued has landed.
+ * The daemon does not use it: see
+ * lc_session_manager_load_sessions_async().  The CLI does.
  *
  * Returns: %TRUE on success, %FALSE on error
  */
 gboolean
 lc_session_manager_load_sessions(
     LcSessionManager *self,
+    GError          **error
+);
+
+/**
+ * lc_session_manager_load_sessions_async:
+ * @self: an #LcSessionManager
+ * @cancellable: (nullable): a #GCancellable, or %NULL
+ * @callback: (scope async) (closure user_data): called on the calling
+ *   thread's main context when the load has been read
+ * @user_data: user data for @callback
+ *
+ * Reads the database, or sessions.yaml when there is no database, on
+ * the session store worker.  The worker returns copies of the rows.
+ * lc_session_manager_load_sessions_finish() applies those copies on
+ * the thread that runs @callback, which is the thread that owns
+ * @self.  Nothing is restored before @callback runs.  With neither a
+ * database nor a persist directory the call reports success and
+ * restores nothing.
+ *
+ * Since: 0.33.0
+ */
+void
+lc_session_manager_load_sessions_async(
+    LcSessionManager    *self,
+    GCancellable        *cancellable,
+    GAsyncReadyCallback  callback,
+    gpointer             user_data
+);
+
+/**
+ * lc_session_manager_load_sessions_finish:
+ * @self: an #LcSessionManager
+ * @result: the #GAsyncResult from the callback
+ * @error: (nullable): return location for a #GError, or %NULL
+ *
+ * Applies a load started with lc_session_manager_load_sessions_async().
+ * Call it from @callback, on the thread that owns @self.
+ *
+ * Returns: %TRUE on success, %FALSE on error
+ *
+ * Since: 0.33.0
+ */
+gboolean
+lc_session_manager_load_sessions_finish(
+    LcSessionManager *self,
+    GAsyncResult     *result,
     GError          **error
 );
 

@@ -260,16 +260,26 @@ The routing and session paths pass session keys as plain strings. Since 0.30.18 
   conversation is not parked.  Close, remove and reap mark the database
   row inactive (the row stays, so the history stays) and rewrite
   =sessions.yaml= from what is still held, so an ended conversation
-  does not come back on the next start.  A save that was already
-  snapshotted when that happened does not put the session back: the
-  close is a newer persist generation than the snapshot, and both the
-  database upsert and the =sessions.yaml= rewrite keep the newer one.
-  SQLite holds the database object's mutex across every statement and
-  across an archive transaction, so one thread's ROLLBACK cannot undo
-  another thread's tombstone.  FULLMUTEX on the connection serialises
-  a single API call; it does not keep a transaction private.  Shutdown
-  writes one synchronous save before the session manager is dropped, so
-  the last turn is not left only in an async worker.
+  does not come back on the next start.  That database update, that
+  file rewrite, and the startup read run on one serial worker,
+  =lc-session-store=.  The thread that owns the manager copies the rows,
+  or copies the key and the generation, and queues that copy.  The
+  worker never touches the manager's tables, and a later save cannot
+  pass an earlier park: one queue, in the order the owner queued it.
+  A pool would not keep that order.  Channels connect only after the
+  startup load finishes.  A load that fails logs the same warning it
+  logged when the read was synchronous, and then connects.  The CLI
+  still calls the synchronous load, which waits while the worker reads.
+  A save that was already snapshotted when a close happened does not
+  put the session back: the close is a newer persist generation than
+  the snapshot, and both the database upsert and the =sessions.yaml=
+  rewrite keep the newer one.  SQLite holds the database object's mutex
+  across every statement and across an archive transaction, so one
+  thread's ROLLBACK cannot undo another thread's tombstone.  FULLMUTEX
+  on the connection serialises a single API call; it does not keep a
+  transaction private.  Shutdown waits for the queued writes and then
+  writes one synchronous save, so the last park is not dropped when the
+  process exits.  That wait runs only while the process is exiting.
 - Periodic reap timer (every 60 seconds) for expired sessions
 - Persistence to/from =sessions.yaml= via yaml-glib (enriched format with conversation metadata: sender, channel, room, prompt preview, creation time, last activity)
 - Session archive for closed sessions (archive/restore/remove)

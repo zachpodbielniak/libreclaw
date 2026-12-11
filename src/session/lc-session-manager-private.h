@@ -23,8 +23,74 @@ G_BEGIN_DECLS
 
 void lc_session_manager_test_pause_save_worker(gboolean pause);
 void lc_session_manager_test_wait_save_worker_paused(void);
+gboolean lc_session_manager_test_wait_save_worker_paused_for(guint timeout_ms);
 void lc_session_manager_test_release_save_worker(void);
 void lc_session_manager_test_wait_save_worker_idle(void);
+
+/*
+ * Sleep this many milliseconds at the start of each real store job,
+ * on the worker, after the pause seam.  0 is the default.  Barriers
+ * do not sleep.  The heartbeat tests stall the store this way.
+ */
+void lc_session_manager_test_set_store_delay_ms(guint delay_ms);
+
+/* Jobs queued and not yet finished, including a barrier. */
+guint lc_session_manager_test_store_inflight(void);
+
+/*
+ * Block until every store job queued so far has finished.
+ * Shutdown and dispose use this.  It is a wait, so a main-loop
+ * callback that is not shutting down must not call it.
+ */
+void lc_session_manager_flush_store(LcSessionManager *self);
+
+/*
+ * Startup load.  @database may be open and not yet attached to
+ * @self: the worker reads that object, and the callback attaches
+ * it before or after apply depending on whether the rows came
+ * from sessions.yaml.  @allow_yaml_migrate: an empty database
+ * whose persist directory still has sessions.yaml is parsed as
+ * that file and reported through @from_yaml.  The callback applies
+ * with lc_session_manager_startup_load_apply(); finish does not.
+ */
+void lc_session_manager_startup_load_async(
+    LcSessionManager    *self,
+    LcDatabase          *database,
+    const gchar         *persist_dir,
+    gboolean             allow_yaml_migrate,
+    GCancellable        *cancellable,
+    GAsyncReadyCallback  callback,
+    gpointer             user_data
+);
+
+gboolean lc_session_manager_startup_load_finish(
+    LcSessionManager *self,
+    GAsyncResult     *result,
+    gboolean         *from_yaml,
+    gboolean         *migrate_failed,
+    GError          **error
+);
+
+void lc_session_manager_startup_load_apply(
+    LcSessionManager *self,
+    GAsyncResult     *result
+);
+
+/* g_rename on the store worker, so a migration backup is not a main-thread syscall. */
+void lc_session_manager_rename_file_async(
+    LcSessionManager    *self,
+    const gchar         *from_path,
+    const gchar         *to_path,
+    GCancellable        *cancellable,
+    GAsyncReadyCallback  callback,
+    gpointer             user_data
+);
+
+gboolean lc_session_manager_rename_file_finish(
+    LcSessionManager *self,
+    GAsyncResult     *result,
+    GError          **error
+);
 
 /**
  * LcSessionPrepareFunc:

@@ -11,6 +11,7 @@
 #include "util/lc-source.h"
 #include "session/lc-session-manager-private.h"
 #include <yaml-glib.h>
+#include <glib/gstdio.h>
 #include <stdlib.h>
 
 #define SESSION_PERSIST_FILENAME "sessions.yaml"
@@ -286,6 +287,11 @@ static guint sm_signals[N_SM_SIGNALS];
 
 G_DEFINE_FINAL_TYPE(LcSessionManager, lc_session_manager, G_TYPE_OBJECT)
 
+static void store_barrier_wait(void);
+static void store_enqueue_deactivate(LcDatabase *database,
+                                     const gchar *key,
+                                     gint64 generation);
+
 /* ========================================================================= */
 /* Reap timer callback                                                       */
 /* ========================================================================= */
@@ -346,6 +352,15 @@ lc_session_manager_dispose(GObject *object)
         g_ptr_array_unref(self->session_archive);
         self->session_archive = NULL;
     }
+
+    /*
+     * A deactivate job holds its own database ref and does not hold
+     * this object, so it can still be queued here.  A save job holds
+     * a GTask ref, so this dispose does not run until that write has
+     * returned.  Waiting is shutdown only: the worker does not need
+     * this thread, and a request path must not call this.
+     */
+    store_barrier_wait();
     g_clear_object(&self->database);
 
     G_OBJECT_CLASS(lc_session_manager_parent_class)->dispose(object);
@@ -2390,41 +2405,68 @@ session_bump_generation(LcSessionManager *self)
 static void
 session_deactivate_row(LcSessionManager *self, const gchar *key)
 {
-    GError *error = NULL;
-    gint64  generation;
+    gint64 generation;
 
     if (key == NULL)
         return;
     if (self->database == NULL || !lc_database_is_open(self->database))
         return;
 
+    /*
+     * The generation is taken here, on the thread that owns the
+     * manager, so a snapshot queued after this forgets a smaller one.
+     * The worker writes that pair.  It does not read the hash tables.
+     * The floor SELECT inside the first bump is still this thread;
+     * moving it would hand out a generation before the stored floor
+     * was known.
+     */
     generation = session_bump_generation(self);
-    if (!lc_database_deactivate_session_generation(self->database, key,
-                                                   generation, &error)) {
-        g_warning("Could not deactivate session '%s': %s",
-                  key,
+    store_enqueue_deactivate(self->database, key, generation);
+}
+
+typedef struct {
+    gchar *dir;
+} PersistWarn;
+
+static void
+on_persist_memory_saved(GObject *source, GAsyncResult *result, gpointer data)
+{
+    PersistWarn *warn = (PersistWarn *)data;
+    GError      *error = NULL;
+
+    if (!lc_session_manager_save_sessions_finish(LC_SESSION_MANAGER(source),
+                                                 result, &error)) {
+        g_warning("Could not rewrite sessions in %s: %s",
+                  warn->dir,
                   error != NULL ? error->message : "unknown error");
         g_clear_error(&error);
     }
+
+    g_free(warn->dir);
+    g_free(warn);
 }
 
 /* File mode only.  Database rows are deactivated in place. */
 static void
 session_persist_memory(LcSessionManager *self)
 {
-    GError *error = NULL;
+    PersistWarn *warn;
 
     if (self->database != NULL && lc_database_is_open(self->database))
         return;
     if (self->persist_dir == NULL)
         return;
 
-    if (!lc_session_manager_save_sessions(self, &error)) {
-        g_warning("Could not rewrite sessions in %s: %s",
-                  self->persist_dir,
-                  error != NULL ? error->message : "unknown error");
-        g_clear_error(&error);
-    }
+    /*
+     * Same snapshot path as save_sessions_async, queued behind any
+     * park write this thread already handed to the worker.  The
+     * warning is delivered on this thread's main context when the
+     * write finishes, which is where it used to be logged.
+     */
+    warn = g_new0(PersistWarn, 1);
+    warn->dir = g_strdup(self->persist_dir);
+    lc_session_manager_save_sessions_async(self, NULL,
+                                           on_persist_memory_saved, warn);
 }
 
 /*
@@ -2554,54 +2596,305 @@ save_sessions_to_db(LcSessionManager *self, gint64 generation, GError **error)
                                                    error);
 }
 
-static gboolean
-load_sessions_from_db(LcSessionManager *self, GError **error)
+/*
+ * LoadResult:
+ *
+ * Rows the store worker read.  Allocated on the calling thread and
+ * filled by the worker.  The worker does not apply them and does not
+ * touch the manager's hash tables.  sessions and archived are owned.
+ */
+typedef struct {
+    GPtrArray *sessions;        /* LcDbSession, owned */
+    GPtrArray *archived;        /* LcDbArchivedSession, owned */
+    gboolean   from_yaml;
+    gboolean   from_database;
+    gboolean   migrate_failed;
+    gchar     *origin;
+} LoadResult;
+
+static void
+load_result_free(LoadResult *result)
 {
-    GPtrArray *rows;
-    guint      i;
+    if (result == NULL)
+        return;
 
-    rows = lc_database_load_sessions(self->database, error);
-    if (rows == NULL)
+    if (result->sessions != NULL)
+        g_ptr_array_unref(result->sessions);
+    if (result->archived != NULL)
+        g_ptr_array_unref(result->archived);
+    g_free(result->origin);
+    g_free(result);
+}
+
+static void
+store_steal_into(GPtrArray *dest, GPtrArray *src)
+{
+    guint i;
+
+    g_ptr_array_set_free_func(src, NULL);
+    for (i = 0; i < src->len; i++)
+        g_ptr_array_add(dest, g_ptr_array_index(src, i));
+    g_ptr_array_unref(src);
+}
+
+/*
+ * Parse sessions.yaml into owned row copies.  A missing document or a
+ * root that is not a mapping is success and leaves the arrays empty,
+ * which is what a first-run file used to do.  A parser error is not.
+ */
+static gboolean
+store_parse_yaml(const gchar *filepath,
+                 GPtrArray   *sessions,
+                 GPtrArray   *archived,
+                 GError     **error)
+{
+    YamlParser  *parser;
+    YamlNode    *root_node;
+    YamlMapping *root;
+    YamlNode    *sessions_node;
+    GError      *local_error = NULL;
+    guint        i;
+    guint        count;
+
+    parser = yaml_parser_new();
+    if (!yaml_parser_load_from_file(parser, filepath, &local_error)) {
+        g_object_unref(parser);
+        g_propagate_error(error, local_error);
         return FALSE;
+    }
 
-    session_restore_saved(self, rows);
+    root_node = yaml_parser_get_root(parser);
+    if (root_node == NULL ||
+        yaml_node_get_node_type(root_node) != YAML_NODE_MAPPING) {
+        g_object_unref(parser);
+        return TRUE;
+    }
 
-    g_info("Restored %u session(s) from database (%u parked)",
-           rows->len, g_hash_table_size(self->parked));
-    g_ptr_array_unref(rows);
-
-    /* Load archived sessions */
+    root = yaml_node_get_mapping(root_node);
+    sessions_node = yaml_mapping_get_member(root, "sessions");
+    if (sessions_node != NULL &&
+        yaml_node_get_node_type(sessions_node) == YAML_NODE_MAPPING)
     {
-        GPtrArray *archived;
+        YamlMapping *sessions_map;
 
-        archived = lc_database_load_archived_sessions(self->database, error);
-        if (archived == NULL)
+        sessions_map = yaml_node_get_mapping(sessions_node);
+        count = yaml_mapping_get_size(sessions_map);
+        for (i = 0; i < count; i++) {
+            const gchar *session_key;
+            YamlNode    *value_node;
+            LcDbSession *row = NULL;
+
+            session_key = yaml_mapping_get_key(sessions_map, i);
+            value_node = yaml_mapping_get_member(sessions_map, session_key);
+            if (session_key == NULL || value_node == NULL)
+                continue;
+
+            if (yaml_node_get_node_type(value_node) == YAML_NODE_SCALAR) {
+                row = lc_db_session_new(session_key,
+                                        yaml_node_get_string(value_node),
+                                        NULL, NULL, NULL, NULL, 0);
+            } else if (yaml_node_get_node_type(value_node) == YAML_NODE_MAPPING) {
+                YamlMapping *entry;
+
+                entry = yaml_node_get_mapping(value_node);
+                row = lc_db_session_new(session_key,
+                    yaml_mapping_get_string_member(entry, "ai_session_id"),
+                    yaml_mapping_get_string_member(entry, "sender"),
+                    yaml_mapping_get_string_member(entry, "channel"),
+                    yaml_mapping_get_string_member(entry, "room"),
+                    yaml_mapping_get_string_member(entry, "prompt_preview"),
+                    yaml_mapping_has_member(entry, "created_at")
+                        ? yaml_mapping_get_int_member(entry, "created_at")
+                        : 0);
+                if (yaml_mapping_has_member(entry, "last_activity"))
+                    row->last_activity = yaml_mapping_get_int_member(
+                        entry, "last_activity");
+            }
+
+            if (row != NULL)
+                g_ptr_array_add(sessions, row);
+        }
+    }
+
+    {
+        YamlNode *archive_node;
+
+        archive_node = yaml_mapping_get_member(root, "session_archive");
+        if (archive_node != NULL &&
+            yaml_node_get_node_type(archive_node) == YAML_NODE_SEQUENCE)
+        {
+            YamlSequence *archive_seq;
+            guint         ac;
+            guint         acount;
+
+            archive_seq = yaml_node_get_sequence(archive_node);
+            acount = yaml_sequence_get_length(archive_seq);
+            for (ac = 0; ac < acount; ac++) {
+                YamlNode    *elem;
+                YamlMapping *ae;
+                const gchar *akey;
+                const gchar *asid;
+
+                elem = yaml_sequence_get_element(archive_seq, ac);
+                if (elem == NULL ||
+                    yaml_node_get_node_type(elem) != YAML_NODE_MAPPING)
+                    continue;
+
+                ae = yaml_node_get_mapping(elem);
+                akey = yaml_mapping_get_string_member(ae, "key");
+                asid = yaml_mapping_get_string_member(ae, "ai_session_id");
+                if (akey == NULL || asid == NULL)
+                    continue;
+
+                g_ptr_array_add(archived,
+                    lc_db_archived_session_new(
+                        akey, asid,
+                        yaml_mapping_get_string_member(ae, "prompt_preview"),
+                        yaml_mapping_has_member(ae, "created_at")
+                            ? yaml_mapping_get_int_member(ae, "created_at")
+                            : 0,
+                        yaml_mapping_has_member(ae, "closed_at")
+                            ? yaml_mapping_get_int_member(ae, "closed_at")
+                            : 0));
+            }
+        }
+    }
+
+    g_object_unref(parser);
+    return TRUE;
+}
+
+/*
+ * Read the store into @result.  @database and @persist_dir are the
+ * worker's copies.  An empty database plus sessions.yaml, when
+ * migration is allowed, becomes a YAML read and from_yaml is set so
+ * the caller can apply it before attaching the database.
+ */
+static gboolean
+store_fill_load(LoadResult  *result,
+                LcDatabase  *database,
+                const gchar *persist_dir,
+                gboolean     allow_yaml_migrate,
+                GError     **error)
+{
+    g_autofree gchar *yaml_path = NULL;
+
+    result->sessions = g_ptr_array_new_with_free_func(
+        (GDestroyNotify)lc_db_session_free);
+    result->archived = g_ptr_array_new_with_free_func(
+        (GDestroyNotify)lc_db_archived_session_free);
+
+    if (persist_dir != NULL)
+        yaml_path = g_build_filename(persist_dir, SESSION_PERSIST_FILENAME,
+                                     NULL);
+
+    if (database != NULL && lc_database_is_open(database)) {
+        GPtrArray *rows;
+        GError    *local = NULL;
+
+        rows = lc_database_load_sessions(database, &local);
+        if (rows == NULL) {
+            g_propagate_error(error, local);
             return FALSE;
+        }
 
-        for (i = 0; i < archived->len; i++) {
+        if (allow_yaml_migrate && rows->len == 0 &&
+            yaml_path != NULL &&
+            g_file_test(yaml_path, G_FILE_TEST_EXISTS))
+        {
+            gboolean parsed;
+
+            g_ptr_array_unref(rows);
+            result->from_yaml = TRUE;
+            result->migrate_failed = TRUE;
+            result->origin = g_strdup(yaml_path);
+            parsed = store_parse_yaml(yaml_path, result->sessions,
+                                      result->archived, error);
+            if (parsed)
+                result->migrate_failed = FALSE;
+            return parsed;
+        }
+
+        store_steal_into(result->sessions, rows);
+
+        {
+            GPtrArray *archived;
+
+            archived = lc_database_load_archived_sessions(database, &local);
+            if (archived == NULL) {
+                g_propagate_error(error, local);
+                return FALSE;
+            }
+            store_steal_into(result->archived, archived);
+        }
+
+        result->from_database = TRUE;
+        result->origin = g_strdup("database");
+        return TRUE;
+    }
+
+    if (yaml_path == NULL)
+        return TRUE;
+    if (!g_file_test(yaml_path, G_FILE_TEST_EXISTS))
+        return TRUE;
+
+    result->origin = g_strdup(yaml_path);
+    return store_parse_yaml(yaml_path, result->sessions,
+                            result->archived, error);
+}
+
+/*
+ * Apply a worker's copies on the thread that owns @self.  Expired and
+ * over-cap rows enqueue their own store jobs from here; they are not
+ * written before this returns.
+ */
+static void
+session_apply_load_result(LcSessionManager *self, LoadResult *result)
+{
+    guint n_sessions = 0;
+    guint n_archived = 0;
+    guint i;
+
+    if (result == NULL)
+        return;
+
+    self->storage_dropped = FALSE;
+    if (result->sessions != NULL) {
+        n_sessions = result->sessions->len;
+        if (n_sessions > 0)
+            session_restore_saved(self, result->sessions);
+    }
+    if (result->archived != NULL) {
+        n_archived = result->archived->len;
+        for (i = 0; i < n_archived; i++) {
             LcDbArchivedSession *a;
 
-            a = (LcDbArchivedSession *)g_ptr_array_index(archived, i);
+            a = (LcDbArchivedSession *)g_ptr_array_index(result->archived, i);
             g_ptr_array_add(self->session_archive,
                 lc_archived_session_new(
                     a->key, a->ai_session_id, a->prompt_preview,
                     a->created_at, a->closed_at));
         }
-
-        g_info("Restored %u archived session(s) from database",
-               archived->len);
-        g_ptr_array_unref(archived);
     }
 
-    /*
-     * File mode only; a database load already deactivated the rows.
-     * After the archive is in memory, so the rewrite keeps it.
-     */
+    if (result->from_database && !result->from_yaml) {
+        g_info("Restored %u session(s) from database (%u parked)",
+               n_sessions, g_hash_table_size(self->parked));
+        g_info("Restored %u archived session(s) from database",
+               n_archived);
+    } else if (result->origin != NULL) {
+        g_info("Restored %u session(s) from %s (%u parked)",
+               n_sessions, result->origin,
+               g_hash_table_size(self->parked));
+        if (n_archived > 0)
+            g_info("Restored %u archived session(s) from %s",
+                   n_archived, result->origin);
+    }
+
+    /* After the archive is in memory, so a file rewrite keeps it. */
     if (self->storage_dropped)
         session_persist_memory(self);
     self->storage_dropped = FALSE;
-
-    return TRUE;
 }
 
 /* ========================================================================= */
@@ -2625,6 +2918,7 @@ static gboolean save_worker_armed;
 static gboolean save_worker_reached;
 static gboolean save_worker_release;
 static guint    save_worker_inflight;
+static gint     store_delay_ms;
 
 static void
 save_worker_note_queued(void)
@@ -2729,6 +3023,41 @@ lc_session_manager_test_wait_save_worker_idle(void)
         }
     }
     g_mutex_unlock(&save_worker_mu);
+}
+
+gboolean
+lc_session_manager_test_wait_save_worker_paused_for(guint timeout_ms)
+{
+    gint64   end;
+    gboolean reached;
+
+    end = g_get_monotonic_time()
+        + (gint64)timeout_ms * G_TIME_SPAN_MILLISECOND;
+    g_mutex_lock(&save_worker_mu);
+    while (save_worker_armed && !save_worker_reached) {
+        if (!g_cond_wait_until(&save_worker_cond, &save_worker_mu, end))
+            break;
+    }
+    reached = save_worker_reached;
+    g_mutex_unlock(&save_worker_mu);
+    return reached;
+}
+
+void
+lc_session_manager_test_set_store_delay_ms(guint delay_ms)
+{
+    g_atomic_int_set(&store_delay_ms, (gint)delay_ms);
+}
+
+guint
+lc_session_manager_test_store_inflight(void)
+{
+    guint n;
+
+    g_mutex_lock(&save_worker_mu);
+    n = save_worker_inflight;
+    g_mutex_unlock(&save_worker_mu);
+    return n;
 }
 
 #endif /* __GI_SCANNER__ */
@@ -2956,22 +3285,366 @@ apply_db_snapshot(LcSaveSnapshot *snap, GError **error)
                                                    error);
 }
 
+/* ========================================================================= */
+/* One serial store worker                                                  */
+/*                                                                          */
+/* Every session-store read and write except the synchronous save and the  */
+/* synchronous drop is a job on this queue, in the order the owning thread */
+/* queued it.  A pool would let a later save pass a park write.  The       */
+/* worker never touches the manager's hash tables: a save job carries the  */
+/* snapshot already taken, a deactivate carries the key and generation, a  */
+/* load job fills a LoadResult the caller allocated.                       */
+/* ========================================================================= */
+
+typedef enum {
+    STORE_JOB_SAVE = 1,
+    STORE_JOB_DEACTIVATE,
+    STORE_JOB_LOAD,
+    STORE_JOB_RENAME,
+    STORE_JOB_BARRIER
+} StoreJobKind;
+
+typedef struct {
+    StoreJobKind  kind;
+    GTask        *task;
+    LcDatabase   *database;
+    gchar        *key;
+    gint64        generation;
+    gchar        *persist_dir;
+    gboolean      allow_yaml_migrate;
+    LoadResult   *load;
+    GMutex       *wait_mu;
+    GCond        *wait_cond;
+    gboolean     *wait_done;
+    GError      **wait_error;
+    gchar        *rename_from;
+    gchar        *rename_to;
+} StoreJob;
+
+static GAsyncQueue *store_queue;
+static GMutex       store_init_mu;
+static GThread     *store_thread;
+static GThread     *store_thread_self;
+
+static void save_snapshot_execute(GTask *task);
+static void store_execute(StoreJob *job);
+static void store_submit(StoreJob *job);
+
 static void
-save_snapshot_thread_func(
-    GTask        *task,
-    gpointer      source_object,
-    gpointer      task_data,
-    GCancellable *cancellable
-){
-    LcSaveSnapshot *snap = (LcSaveSnapshot *)task_data;
+store_job_free(StoreJob *job)
+{
+    if (job == NULL)
+        return;
+
+    g_clear_object(&job->task);
+    g_clear_object(&job->database);
+    g_free(job->key);
+    g_free(job->persist_dir);
+    g_free(job->rename_from);
+    g_free(job->rename_to);
+    g_free(job);
+}
+
+static void
+store_delay_if_set(void)
+{
+    gint ms;
+
+    ms = g_atomic_int_get(&store_delay_ms);
+    if (ms > 0)
+        g_usleep((gulong)ms * G_USEC_PER_SEC / 1000);
+}
+
+static void
+store_do_deactivate(StoreJob *job)
+{
+    GError *error = NULL;
+
+    if (!lc_database_deactivate_session_generation(job->database, job->key,
+                                                   job->generation, &error)) {
+        g_warning("Could not deactivate session '%s': %s",
+                  job->key,
+                  error != NULL ? error->message : "unknown error");
+        g_clear_error(&error);
+    }
+}
+
+static void
+store_do_load(StoreJob *job)
+{
+    GError  *error = NULL;
+    gboolean ok;
+
+    if (job->task != NULL && g_task_return_error_if_cancelled(job->task))
+        return;
+
+    ok = store_fill_load(job->load, job->database, job->persist_dir,
+                         job->allow_yaml_migrate, &error);
+    if (job->task != NULL) {
+        if (ok)
+            g_task_return_boolean(job->task, TRUE);
+        else {
+            if (error == NULL)
+                g_set_error_literal(&error, LC_ERROR, LC_ERROR_CONFIG_IO,
+                                    "Session load failed");
+            g_task_return_error(job->task, error);
+        }
+        return;
+    }
+
+    g_mutex_lock(job->wait_mu);
+    if (!ok) {
+        if (error == NULL)
+            g_set_error_literal(&error, LC_ERROR, LC_ERROR_CONFIG_IO,
+                                "Session load failed");
+        g_propagate_error(job->wait_error, error);
+    }
+    *job->wait_done = TRUE;
+    g_cond_signal(job->wait_cond);
+    g_mutex_unlock(job->wait_mu);
+}
+
+static void
+store_do_rename(StoreJob *job)
+{
+    GError  *error = NULL;
+    gboolean ok = FALSE;
+
+    if (g_task_return_error_if_cancelled(job->task))
+        return;
+
+    if (g_rename(job->rename_from, job->rename_to) == 0)
+        ok = TRUE;
+    else
+        g_set_error(&error, LC_ERROR, LC_ERROR_CONFIG_IO,
+                    "Could not rename %s to %s",
+                    job->rename_from, job->rename_to);
+
+    if (ok)
+        g_task_return_boolean(job->task, TRUE);
+    else
+        g_task_return_error(job->task, error);
+}
+
+/*
+ * One job.  Barriers are instant: a drain must not take the one-shot
+ * pause or the test delay, or a sync load behind a paused save deadlocks
+ * and every idle wait sleeps.
+ */
+static void
+store_execute(StoreJob *job)
+{
+    gboolean real;
+
+    real = job->kind != STORE_JOB_BARRIER;
+    if (real)
+        save_worker_pause_if_armed();
+    if (real)
+        store_delay_if_set();
+
+    switch (job->kind) {
+    case STORE_JOB_SAVE:
+        save_snapshot_execute(job->task);
+        break;
+    case STORE_JOB_DEACTIVATE:
+        store_do_deactivate(job);
+        break;
+    case STORE_JOB_LOAD:
+        store_do_load(job);
+        break;
+    case STORE_JOB_RENAME:
+        store_do_rename(job);
+        break;
+    case STORE_JOB_BARRIER:
+        g_mutex_lock(job->wait_mu);
+        *job->wait_done = TRUE;
+        g_cond_signal(job->wait_cond);
+        g_mutex_unlock(job->wait_mu);
+        break;
+    default:
+        break;
+    }
+
+    save_worker_note_finished();
+}
+
+static gpointer
+store_thread_main(gpointer data)
+{
+    (void)data;
+
+    store_thread_self = g_thread_self();
+    for (;;) {
+        StoreJob *job;
+
+        job = (StoreJob *)g_async_queue_pop(store_queue);
+        store_execute(job);
+        store_job_free(job);
+    }
+
+    return NULL;
+}
+
+static void
+store_ensure(void)
+{
+    g_mutex_lock(&store_init_mu);
+    if (store_queue == NULL) {
+        store_queue = g_async_queue_new();
+        store_thread = g_thread_new("lc-session-store", store_thread_main,
+                                    NULL);
+    }
+    g_mutex_unlock(&store_init_mu);
+}
+
+static void
+store_submit(StoreJob *job)
+{
+    /* Counted before the job can finish, or idle-wait misses it. */
+    save_worker_note_queued();
+    store_ensure();
+    g_async_queue_push(store_queue, job);
+}
+
+static void
+store_enqueue_deactivate(LcDatabase *database,
+                         const gchar *key,
+                         gint64 generation)
+{
+    StoreJob *job;
+
+    job = g_new0(StoreJob, 1);
+    job->kind = STORE_JOB_DEACTIVATE;
+    job->database = g_object_ref(database);
+    job->key = g_strdup(key);
+    job->generation = generation;
+    store_submit(job);
+}
+
+static void
+store_barrier_wait(void)
+{
+    StoreJob *job;
+    GMutex    mu;
+    GCond     cond;
+    gboolean  done = FALSE;
+    gint64    end;
+
+    if (store_thread_self != NULL && g_thread_self() == store_thread_self) {
+        g_warning("session store barrier called on the store thread");
+        return;
+    }
+
+    /* Nothing has ever been queued. */
+    if (store_queue == NULL)
+        return;
+
+    g_mutex_init(&mu);
+    g_cond_init(&cond);
+
+    job = g_new0(StoreJob, 1);
+    job->kind = STORE_JOB_BARRIER;
+    job->wait_mu = &mu;
+    job->wait_cond = &cond;
+    job->wait_done = &done;
+    store_submit(job);
+
+    end = g_get_monotonic_time() + 10 * G_TIME_SPAN_SECOND;
+    g_mutex_lock(&mu);
+    while (!done) {
+        if (!g_cond_wait_until(&cond, &mu, end)) {
+            g_mutex_unlock(&mu);
+            g_mutex_clear(&mu);
+            g_cond_clear(&cond);
+            g_error("timed out waiting for the session store");
+            return;
+        }
+    }
+    g_mutex_unlock(&mu);
+    g_mutex_clear(&mu);
+    g_cond_clear(&cond);
+}
+
+void
+lc_session_manager_flush_store(LcSessionManager *self)
+{
+    g_return_if_fail(LC_IS_SESSION_MANAGER(self));
+    store_barrier_wait();
+}
+
+static void
+session_load_submit(LcSessionManager   *self,
+                    LcDatabase         *database,
+                    const gchar        *persist_dir,
+                    gboolean            allow_yaml_migrate,
+                    GCancellable       *cancellable,
+                    GAsyncReadyCallback callback,
+                    gpointer            user_data,
+                    GTask             **task_out)
+{
+    GTask      *task;
+    LoadResult *result;
+    StoreJob   *job;
+    gboolean    have_db;
+
+    have_db = database != NULL && lc_database_is_open(database);
+    task = g_task_new(self, cancellable, callback, user_data);
+    g_task_set_source_tag(task, lc_session_manager_load_sessions_async);
+
+    if (!have_db && persist_dir == NULL) {
+        g_task_return_boolean(task, TRUE);
+        if (task_out != NULL)
+            *task_out = task;
+        else
+            g_object_unref(task);
+        return;
+    }
+
+    result = g_new0(LoadResult, 1);
+    g_task_set_task_data(task, result, (GDestroyNotify)load_result_free);
+
+    job = g_new0(StoreJob, 1);
+    job->kind = STORE_JOB_LOAD;
+    job->task = g_object_ref(task);
+    job->load = result;
+    job->persist_dir = g_strdup(persist_dir);
+    job->allow_yaml_migrate = allow_yaml_migrate;
+    if (have_db)
+        job->database = g_object_ref(database);
+    store_submit(job);
+
+    if (task_out != NULL)
+        *task_out = task;
+    else
+        g_object_unref(task);
+}
+
+static gboolean
+session_load_task_ok(GAsyncResult *result,
+                     gboolean     *from_yaml,
+                     gboolean     *migrate_failed,
+                     GError      **error)
+{
+    LoadResult *loaded;
+    gboolean    ok;
+
+    loaded = (LoadResult *)g_task_get_task_data(G_TASK(result));
+    if (from_yaml != NULL)
+        *from_yaml = loaded != NULL && loaded->from_yaml;
+    if (migrate_failed != NULL)
+        *migrate_failed = loaded != NULL && loaded->migrate_failed;
+
+    ok = g_task_propagate_boolean(G_TASK(result), error);
+    return ok;
+}
+static void
+save_snapshot_execute(GTask *task)
+{
+    LcSaveSnapshot *snap;
     GError         *error = NULL;
     gboolean        ok = FALSE;
 
-    (void)source_object;
-    (void)cancellable;
-
-    /* Before any write, and before the file mutex. */
-    save_worker_pause_if_armed();
+    snap = (LcSaveSnapshot *)g_task_get_task_data(task);
 
     if (snap->database != NULL)
         ok = apply_db_snapshot(snap, &error);
@@ -2991,8 +3664,6 @@ save_snapshot_thread_func(
                                 "Session save failed");
         g_task_return_error(task, error);
     }
-
-    save_worker_note_finished();
 }
 
 /*
@@ -3054,6 +3725,23 @@ lc_session_manager_save_sessions(
  * callback on the thread's main context, so it does not run before
  * this function returns.
  */
+static void
+store_save_quiet_cb(GObject *source, GAsyncResult *result, gpointer data)
+{
+    GError *error = NULL;
+
+    (void)data;
+    /*
+     * A NULL callback used to drop the GTask on the worker, and the
+     * manager's last ref with it, so dispose ran on that thread and
+     * could not wait for the queue.  Finishing here keeps that ref
+     * on the context the task was created on.
+     */
+    (void)lc_session_manager_save_sessions_finish(LC_SESSION_MANAGER(source),
+                                                  result, &error);
+    g_clear_error(&error);
+}
+
 void
 lc_session_manager_save_sessions_async(
     LcSessionManager    *self,
@@ -3061,23 +3749,28 @@ lc_session_manager_save_sessions_async(
     GAsyncReadyCallback  callback,
     gpointer             user_data
 ){
-    GTask *task;
+    GTask               *task;
+    GAsyncReadyCallback  cb;
 
     g_return_if_fail(LC_IS_SESSION_MANAGER(self));
 
-    task = g_task_new(self, cancellable, callback, user_data);
+    cb = callback != NULL ? callback : store_save_quiet_cb;
+    task = g_task_new(self, cancellable, cb, user_data);
+    g_task_set_source_tag(task, lc_session_manager_save_sessions_async);
 
     if ((self->database != NULL && lc_database_is_open(self->database)) ||
         self->persist_dir != NULL)
     {
         LcSaveSnapshot *snap;
+        StoreJob       *job;
 
-        /* Count the worker before it can run, or idle-wait misses it. */
-        save_worker_note_queued();
         snap = lc_save_snapshot_new(self);
         g_task_set_task_data(task, snap,
                              (GDestroyNotify)lc_save_snapshot_free);
-        g_task_run_in_thread(task, save_snapshot_thread_func);
+        job = g_new0(StoreJob, 1);
+        job->kind = STORE_JOB_SAVE;
+        job->task = g_object_ref(task);
+        store_submit(job);
         g_object_unref(task);
         return;
     }
@@ -3124,182 +3817,209 @@ lc_session_manager_save_sessions_finish(
  * @self: an #LcSessionManager
  * @error: (nullable): return location for a #GError
  *
- * Loads session mappings from the persist_dir. Handles both the old
- * format (session_key -> "uuid" string) and the new enriched format
- * (session_key -> mapping with metadata). Also loads the session
- * archive if present.
+ * Blocks the caller while the store worker reads, then applies the
+ * copies here and waits again so a follow-up park write has landed.
+ * The CLI and the tests use this.  The daemon uses the async pair.
  *
- * Returns: %TRUE on success (including when the file doesn't exist)
+ * Returns: %TRUE on success (including when nothing is configured)
  */
 gboolean
 lc_session_manager_load_sessions(
     LcSessionManager *self,
     GError          **error
 ){
-    g_autofree gchar *filepath = NULL;
-    YamlParser       *parser;
-    YamlNode         *root_node;
-    YamlMapping      *root;
-    YamlNode         *sessions_node;
-    YamlMapping      *sessions_map;
-    GError           *local_error = NULL;
-    guint             i;
-    guint             count;
+    LoadResult *result;
+    StoreJob   *job;
+    GMutex      mu;
+    GCond       cond;
+    gboolean    done = FALSE;
+    GError     *local = NULL;
+    gboolean    ok;
+    gboolean    have_db;
+    gint64      end;
 
     g_return_val_if_fail(LC_IS_SESSION_MANAGER(self), FALSE);
 
     /* A cap at runtime may have set this.  This load starts clean. */
     self->storage_dropped = FALSE;
 
-    /* Database path: use SQLite when available */
-    if (self->database != NULL && lc_database_is_open(self->database))
-        return load_sessions_from_db(self, error);
-
-    /* YAML fallback */
-    if (self->persist_dir == NULL)
-        return TRUE;  /* no persistence configured, nothing to load */
-
-    filepath = g_build_filename(self->persist_dir,
-                                SESSION_PERSIST_FILENAME, NULL);
-
-    /* If the file doesn't exist, that's fine -- first run */
-    if (!g_file_test(filepath, G_FILE_TEST_EXISTS))
+    have_db = self->database != NULL && lc_database_is_open(self->database);
+    if (!have_db && self->persist_dir == NULL)
         return TRUE;
 
-    /* Parse the YAML file */
-    parser = yaml_parser_new();
-    if (!yaml_parser_load_from_file(parser, filepath, &local_error)) {
-        g_object_unref(parser);
-        g_propagate_error(error, local_error);
+    /* Writes queued before this load, so a remove is visible. */
+    store_barrier_wait();
+
+    result = g_new0(LoadResult, 1);
+    g_mutex_init(&mu);
+    g_cond_init(&cond);
+
+    job = g_new0(StoreJob, 1);
+    job->kind = STORE_JOB_LOAD;
+    job->load = result;
+    job->persist_dir = g_strdup(self->persist_dir);
+    job->allow_yaml_migrate = FALSE;
+    job->wait_mu = &mu;
+    job->wait_cond = &cond;
+    job->wait_done = &done;
+    job->wait_error = &local;
+    if (have_db)
+        job->database = g_object_ref(self->database);
+    store_submit(job);
+
+    end = g_get_monotonic_time() + 10 * G_TIME_SPAN_SECOND;
+    g_mutex_lock(&mu);
+    while (!done) {
+        if (!g_cond_wait_until(&cond, &mu, end)) {
+            g_mutex_unlock(&mu);
+            g_mutex_clear(&mu);
+            g_cond_clear(&cond);
+            load_result_free(result);
+            g_error("timed out waiting for the session store to load");
+            return FALSE;
+        }
+    }
+    g_mutex_unlock(&mu);
+    g_mutex_clear(&mu);
+    g_cond_clear(&cond);
+
+    ok = local == NULL;
+    if (!ok)
+        g_propagate_error(error, local);
+    else
+        session_apply_load_result(self, result);
+    load_result_free(result);
+
+    /* Deactivate and file rewrite queued by the apply. */
+    if (ok)
+        store_barrier_wait();
+    return ok;
+}
+
+static LoadResult *
+session_load_result_from_task(GAsyncResult *result)
+{
+    return (LoadResult *)g_task_get_task_data(G_TASK(result));
+}
+
+void
+lc_session_manager_load_sessions_async(
+    LcSessionManager    *self,
+    GCancellable        *cancellable,
+    GAsyncReadyCallback  callback,
+    gpointer             user_data
+){
+    g_return_if_fail(LC_IS_SESSION_MANAGER(self));
+
+    session_load_submit(self, self->database, self->persist_dir,
+                        FALSE, cancellable, callback, user_data, NULL);
+}
+
+gboolean
+lc_session_manager_load_sessions_finish(
+    LcSessionManager *self,
+    GAsyncResult     *result,
+    GError          **error
+){
+    LoadResult *loaded;
+    gboolean    ok;
+
+    g_return_val_if_fail(LC_IS_SESSION_MANAGER(self), FALSE);
+    g_return_val_if_fail(g_task_is_valid(result, self), FALSE);
+
+    ok = session_load_task_ok(result, NULL, NULL, error);
+    if (!ok)
         return FALSE;
-    }
 
-    /* Get the root node from the first (and only) document */
-    root_node = yaml_parser_get_root(parser);
-    if (root_node == NULL || yaml_node_get_node_type(root_node) != YAML_NODE_MAPPING) {
-        g_object_unref(parser);
-        return TRUE;  /* empty or invalid doc, skip */
-    }
-
-    root = yaml_node_get_mapping(root_node);
-
-    /* Load sessions with backwards-compatible format detection */
-    sessions_node = yaml_mapping_get_member(root, "sessions");
-    if (sessions_node != NULL &&
-        yaml_node_get_node_type(sessions_node) == YAML_NODE_MAPPING)
-    {
-        g_autoptr(GPtrArray) loaded = NULL;
-
-        sessions_map = yaml_node_get_mapping(sessions_node);
-        count = yaml_mapping_get_size(sessions_map);
-        loaded = g_ptr_array_new_with_free_func(
-            (GDestroyNotify)lc_db_session_free);
-
-        for (i = 0; i < count; i++) {
-            const gchar *session_key;
-            YamlNode    *value_node;
-            LcDbSession *row = NULL;
-
-            session_key = yaml_mapping_get_key(sessions_map, i);
-            value_node  = yaml_mapping_get_member(sessions_map,
-                                                   session_key);
-
-            if (session_key == NULL || value_node == NULL)
-                continue;
-
-            if (yaml_node_get_node_type(value_node) == YAML_NODE_SCALAR) {
-                /* Old format: plain string = ai_session_id */
-                row = lc_db_session_new(session_key,
-                                        yaml_node_get_string(value_node),
-                                        NULL, NULL, NULL, NULL, 0);
-            } else if (yaml_node_get_node_type(value_node) == YAML_NODE_MAPPING) {
-                /* New format: mapping with metadata */
-                YamlMapping *entry;
-
-                entry = yaml_node_get_mapping(value_node);
-                row = lc_db_session_new(session_key,
-                    yaml_mapping_get_string_member(entry, "ai_session_id"),
-                    yaml_mapping_get_string_member(entry, "sender"),
-                    yaml_mapping_get_string_member(entry, "channel"),
-                    yaml_mapping_get_string_member(entry, "room"),
-                    yaml_mapping_get_string_member(entry, "prompt_preview"),
-                    yaml_mapping_has_member(entry, "created_at")
-                        ? yaml_mapping_get_int_member(entry, "created_at")
-                        : 0);
-                if (yaml_mapping_has_member(entry, "last_activity"))
-                    row->last_activity = yaml_mapping_get_int_member(
-                        entry, "last_activity");
-            }
-
-            if (row == NULL)
-                continue;
-            g_ptr_array_add(loaded, row);
-        }
-
-        session_restore_saved(self, loaded);
-
-        g_info("Restored %u session(s) from %s (%u parked)", count,
-               filepath, g_hash_table_size(self->parked));
-    }
-
-    /* Load session archive */
-    {
-        YamlNode *archive_node;
-
-        archive_node = yaml_mapping_get_member(root, "session_archive");
-        if (archive_node != NULL &&
-            yaml_node_get_node_type(archive_node) == YAML_NODE_SEQUENCE)
-        {
-            YamlSequence *archive_seq;
-            guint         ac;
-            guint         acount;
-
-            archive_seq = yaml_node_get_sequence(archive_node);
-            acount = yaml_sequence_get_length(archive_seq);
-
-            for (ac = 0; ac < acount; ac++) {
-                YamlNode    *elem;
-                YamlMapping *ae;
-                const gchar *akey;
-                const gchar *asid;
-
-                elem = yaml_sequence_get_element(archive_seq, ac);
-                if (elem == NULL ||
-                    yaml_node_get_node_type(elem) != YAML_NODE_MAPPING)
-                    continue;
-
-                ae   = yaml_node_get_mapping(elem);
-                akey = yaml_mapping_get_string_member(ae, "key");
-                asid = yaml_mapping_get_string_member(ae, "ai_session_id");
-
-                if (akey == NULL || asid == NULL)
-                    continue;
-
-                g_ptr_array_add(self->session_archive,
-                    lc_archived_session_new(
-                        akey, asid,
-                        yaml_mapping_get_string_member(ae, "prompt_preview"),
-                        yaml_mapping_has_member(ae, "created_at")
-                            ? yaml_mapping_get_int_member(ae, "created_at")
-                            : 0,
-                        yaml_mapping_has_member(ae, "closed_at")
-                            ? yaml_mapping_get_int_member(ae, "closed_at")
-                            : 0));
-            }
-
-            g_info("Restored %u archived session(s) from %s",
-                   self->session_archive->len, filepath);
-        }
-    }
-
-    /* After the archive is in memory, so the rewrite keeps it. */
-    if (self->storage_dropped)
-        session_persist_memory(self);
-    self->storage_dropped = FALSE;
-
-    g_object_unref(parser);
-
+    loaded = session_load_result_from_task(result);
+    if (loaded != NULL)
+        session_apply_load_result(self, loaded);
     return TRUE;
+}
+
+void
+lc_session_manager_startup_load_async(
+    LcSessionManager    *self,
+    LcDatabase          *database,
+    const gchar         *persist_dir,
+    gboolean             allow_yaml_migrate,
+    GCancellable        *cancellable,
+    GAsyncReadyCallback  callback,
+    gpointer             user_data
+){
+    g_return_if_fail(LC_IS_SESSION_MANAGER(self));
+
+    session_load_submit(self, database, persist_dir, allow_yaml_migrate,
+                        cancellable, callback, user_data, NULL);
+}
+
+gboolean
+lc_session_manager_startup_load_finish(
+    LcSessionManager *self,
+    GAsyncResult     *result,
+    gboolean         *from_yaml,
+    gboolean         *migrate_failed,
+    GError          **error
+){
+    g_return_val_if_fail(LC_IS_SESSION_MANAGER(self), FALSE);
+    g_return_val_if_fail(g_task_is_valid(result, self), FALSE);
+
+    return session_load_task_ok(result, from_yaml, migrate_failed, error);
+}
+
+void
+lc_session_manager_startup_load_apply(
+    LcSessionManager *self,
+    GAsyncResult     *result
+){
+    LoadResult *loaded;
+
+    g_return_if_fail(LC_IS_SESSION_MANAGER(self));
+    g_return_if_fail(g_task_is_valid(result, self));
+
+    loaded = session_load_result_from_task(result);
+    if (loaded != NULL)
+        session_apply_load_result(self, loaded);
+}
+
+void
+lc_session_manager_rename_file_async(
+    LcSessionManager    *self,
+    const gchar         *from_path,
+    const gchar         *to_path,
+    GCancellable        *cancellable,
+    GAsyncReadyCallback  callback,
+    gpointer             user_data
+){
+    GTask    *task;
+    StoreJob *job;
+
+    g_return_if_fail(LC_IS_SESSION_MANAGER(self));
+    g_return_if_fail(from_path != NULL);
+    g_return_if_fail(to_path != NULL);
+
+    task = g_task_new(self, cancellable, callback, user_data);
+    g_task_set_source_tag(task, lc_session_manager_rename_file_async);
+
+    job = g_new0(StoreJob, 1);
+    job->kind = STORE_JOB_RENAME;
+    job->task = g_object_ref(task);
+    job->rename_from = g_strdup(from_path);
+    job->rename_to = g_strdup(to_path);
+    store_submit(job);
+    g_object_unref(task);
+}
+
+gboolean
+lc_session_manager_rename_file_finish(
+    LcSessionManager *self,
+    GAsyncResult     *result,
+    GError          **error
+){
+    g_return_val_if_fail(LC_IS_SESSION_MANAGER(self), FALSE);
+    g_return_val_if_fail(g_task_is_valid(result, self), FALSE);
+
+    return g_task_propagate_boolean(G_TASK(result), error);
 }
 
 /* ========================================================================= */

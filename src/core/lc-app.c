@@ -299,6 +299,17 @@ struct _LcApp {
     gboolean          embedded_mode;
     GMainContext     *main_context;       /* borrowed; caller owns */
     PodEngine        *shared_pod_engine;  /* borrowed; caller owns */
+
+    /*
+     * Startup load is async.  Channels connect only when the load has
+     * finished (or failed) and setup has reached step 10, so a callback
+     * that runs early cannot connect before the message signal is wired.
+     * sessions_loaded starts TRUE: no persist dir means there is nothing
+     * to wait for.
+     */
+    gboolean          sessions_loaded;
+    gboolean          channel_connect_ready;
+    gboolean          channels_connect_started;
 };
 
 G_DEFINE_FINAL_TYPE(LcApp, lc_app, G_TYPE_OBJECT)
@@ -1874,11 +1885,164 @@ stop_progress_timer(MessageHandlerData *data)
 /* ------------------------------------------------------------------ */
 
 /*
- * One synchronous save before the manager goes away.  It takes a newer
- * persist generation than any worker still in flight, so that worker's
- * snapshot does not replace this write.  No database and no persist
- * directory is not a failure: there is nothing to flush.  A real write
- * error is logged and shutdown continues.
+ * Channels connect once, after startup load has settled and after
+ * step 10.  Whichever happens second connects.
+ */
+static void
+app_maybe_connect_channels(LcApp *self)
+{
+    if (!self->sessions_loaded || !self->channel_connect_ready)
+        return;
+    if (self->channels_connect_started || self->channel_manager == NULL)
+        return;
+
+    self->channels_connect_started = TRUE;
+    lc_channel_manager_connect_all_async(self->channel_manager,
+                                         NULL,
+                                         on_channels_connected,
+                                         self);
+}
+
+static void
+app_sessions_mark_loaded(LcApp *self)
+{
+    self->sessions_loaded = TRUE;
+    app_maybe_connect_channels(self);
+}
+
+static void
+on_migrate_rename_done(GObject *source, GAsyncResult *result, gpointer data)
+{
+    LcApp       *self = (LcApp *)data;
+    GError      *error = NULL;
+    const gchar *from;
+    const gchar *to;
+
+    from = g_object_get_data(source, "lc-migrate-yaml");
+    to = g_object_get_data(source, "lc-migrate-bak");
+    if (lc_session_manager_rename_file_finish(LC_SESSION_MANAGER(source),
+                                              result, &error) &&
+        from != NULL && to != NULL)
+        g_warning("Renamed %s -> %s", from, to);
+    g_clear_error(&error);
+    app_sessions_mark_loaded(self);
+}
+
+static void
+on_migrate_saved(GObject *source, GAsyncResult *result, gpointer data)
+{
+    LcApp            *self = (LcApp *)data;
+    LcSessionManager *mgr = LC_SESSION_MANAGER(source);
+    GError           *error = NULL;
+    const gchar      *yaml_path;
+    gchar            *bak;
+
+    if (!lc_session_manager_save_sessions_finish(mgr, result, &error)) {
+        g_warning("Session migration save failed: %s",
+                  error != NULL ? error->message : "unknown error");
+        g_clear_error(&error);
+        app_sessions_mark_loaded(self);
+        return;
+    }
+
+    /*
+     * get_count is live sessions only.  Since 0.33.0 a restore parks
+     * every row, so this is often 0.  The warning text is the one
+     * startup logged before the load moved off this thread.
+     */
+    g_warning("Migrated %u session(s) from YAML to SQLite",
+              lc_session_manager_get_count(mgr));
+
+    yaml_path = g_object_get_data(G_OBJECT(mgr), "lc-migrate-yaml");
+    if (yaml_path == NULL) {
+        app_sessions_mark_loaded(self);
+        return;
+    }
+
+    bak = g_strconcat(yaml_path, ".not-needed", NULL);
+    g_object_set_data_full(G_OBJECT(mgr), "lc-migrate-bak", bak, g_free);
+    lc_session_manager_rename_file_async(mgr, yaml_path, bak, NULL,
+                                         on_migrate_rename_done, self);
+}
+
+static void
+on_sessions_startup_loaded(GObject *source, GAsyncResult *result, gpointer data)
+{
+    LcApp            *self = (LcApp *)data;
+    LcSessionManager *mgr = LC_SESSION_MANAGER(source);
+    GError           *error = NULL;
+    gboolean          from_yaml = FALSE;
+    gboolean          migrate_failed = FALSE;
+    gboolean          ok;
+
+    ok = lc_session_manager_startup_load_finish(mgr, result, &from_yaml,
+                                                &migrate_failed, &error);
+    if (!ok) {
+        if (migrate_failed)
+            g_warning("Session migration load failed: %s",
+                      error != NULL ? error->message : "unknown error");
+        else if (self->database != NULL)
+            g_warning("Failed to load sessions from database: %s",
+                      error != NULL ? error->message : "unknown error");
+        else
+            g_warning("Failed to load persisted sessions: %s",
+                      error != NULL ? error->message : "unknown error");
+        g_clear_error(&error);
+        if (self->database != NULL)
+            lc_session_manager_set_database(mgr, self->database);
+        app_sessions_mark_loaded(self);
+        return;
+    }
+
+    if (from_yaml) {
+        /*
+         * Apply before the database is attached.  A row the cap or the
+         * timeout drops then rewrites sessions.yaml, and the SQLite
+         * save after set_database is queued behind that rewrite.
+         */
+        lc_session_manager_startup_load_apply(mgr, result);
+        if (self->database != NULL)
+            lc_session_manager_set_database(mgr, self->database);
+        lc_session_manager_save_sessions_async(mgr, NULL,
+                                               on_migrate_saved, self);
+        return;
+    }
+
+    if (self->database != NULL)
+        lc_session_manager_set_database(mgr, self->database);
+    lc_session_manager_startup_load_apply(mgr, result);
+    app_sessions_mark_loaded(self);
+}
+
+static void
+app_schedule_session_load(LcApp *self, const gchar *persist_dir, gboolean migrate)
+{
+    self->sessions_loaded = FALSE;
+    if (migrate && persist_dir != NULL) {
+        g_object_set_data_full(G_OBJECT(self->session_manager),
+                               "lc-migrate-yaml",
+                               g_build_filename(persist_dir,
+                                                "sessions.yaml", NULL),
+                               g_free);
+    }
+    lc_session_manager_startup_load_async(self->session_manager,
+                                          self->database,
+                                          persist_dir,
+                                          migrate,
+                                          NULL,
+                                          on_sessions_startup_loaded,
+                                          self);
+}
+
+/*
+ * One synchronous save before the manager goes away.  Queued park and
+ * archive writes are awaited first, on this thread, so the last of
+ * them is not dropped when the process exits.  That wait is shutdown
+ * only.  The save then takes a newer persist generation than any
+ * snapshot already taken, so that snapshot does not replace this
+ * write.  No database and no persist directory is not a failure:
+ * there is nothing to flush.  A real write error is logged and
+ * shutdown continues.
  */
 static void
 lc_app_save_sessions_for_shutdown(LcApp *self)
@@ -1887,6 +2051,8 @@ lc_app_save_sessions_for_shutdown(LcApp *self)
 
     if (self->session_manager == NULL)
         return;
+
+    lc_session_manager_flush_store(self->session_manager);
 
     if (lc_session_manager_save_sessions(self->session_manager, &error))
         return;
@@ -2027,6 +2193,9 @@ lc_app_init(LcApp *self)
     self->embedded_mode          = FALSE;
     self->main_context           = NULL;
     self->shared_pod_engine      = NULL;
+    self->sessions_loaded        = TRUE;
+    self->channel_connect_ready  = FALSE;
+    self->channels_connect_started = FALSE;
 }
 
 /* ------------------------------------------------------------------ */
@@ -3279,17 +3448,8 @@ lc_app_run(LcApp *self)
                                 g_object_unref(pg_db);
                             } else {
                                 self->database = LC_DATABASE(pg_db);
-                                lc_session_manager_set_database(
-                                    self->session_manager,
-                                    self->database);
-                                if (!lc_session_manager_load_sessions(
-                                        self->session_manager, &error))
-                                {
-                                    g_warning("Failed to load sessions "
-                                              "from database: %s",
-                                              error->message);
-                                    g_clear_error(&error);
-                                }
+                                app_schedule_session_load(self, persist_dir,
+                                                          FALSE);
                                 g_info("PostgreSQL database opened");
                             }
                         }
@@ -3315,89 +3475,15 @@ lc_app_run(LcApp *self)
                             g_clear_error(&error);
                             g_object_unref(sqlite_db);
                         } else {
-                            gboolean     need_migration = FALSE;
-                            GPtrArray   *existing;
-
                             self->database = LC_DATABASE(sqlite_db);
-
-                            /* Check for YAML -> SQLite migration */
-                            existing = lc_database_load_sessions(
-                                self->database, NULL);
-                            if (existing != NULL) {
-                                need_migration = (existing->len == 0);
-                                g_ptr_array_unref(existing);
-                            }
-
-                            if (need_migration) {
-                                g_autofree gchar *yaml_path = NULL;
-
-                                yaml_path = g_build_filename(persist_dir,
-                                    "sessions.yaml", NULL);
-                                if (g_file_test(yaml_path,
-                                                G_FILE_TEST_EXISTS))
-                                {
-                                    if (lc_session_manager_load_sessions(
-                                            self->session_manager, &error))
-                                    {
-                                        lc_session_manager_set_database(
-                                            self->session_manager,
-                                            self->database);
-                                        if (lc_session_manager_save_sessions(
-                                                self->session_manager,
-                                                &error))
-                                        {
-                                            g_warning(
-                                                "Migrated %u session(s) "
-                                                "from YAML to SQLite",
-                                                lc_session_manager_get_count(
-                                                    self->session_manager));
-                                            {
-                                                g_autofree gchar *bak = NULL;
-                                                bak = g_strconcat(
-                                                    yaml_path,
-                                                    ".not-needed", NULL);
-                                                if (g_rename(yaml_path,
-                                                             bak) == 0)
-                                                    g_warning(
-                                                        "Renamed %s -> %s",
-                                                        yaml_path, bak);
-                                            }
-                                        } else {
-                                            g_warning(
-                                                "Session migration save "
-                                                "failed: %s",
-                                                error->message);
-                                            g_clear_error(&error);
-                                        }
-                                    } else {
-                                        g_warning(
-                                            "Session migration load "
-                                            "failed: %s",
-                                            error->message);
-                                        g_clear_error(&error);
-                                        lc_session_manager_set_database(
-                                            self->session_manager,
-                                            self->database);
-                                    }
-                                } else {
-                                    lc_session_manager_set_database(
-                                        self->session_manager,
-                                        self->database);
-                                }
-                            } else {
-                                lc_session_manager_set_database(
-                                    self->session_manager,
-                                    self->database);
-                                if (!lc_session_manager_load_sessions(
-                                        self->session_manager, &error))
-                                {
-                                    g_warning("Failed to load sessions "
-                                              "from database: %s",
-                                              error->message);
-                                    g_clear_error(&error);
-                                }
-                            }
-
+                            /*
+                             * The worker checks emptiness and, when
+                             * sessions.yaml is still there, reads that
+                             * instead.  The database stays off the
+                             * manager until the callback knows which.
+                             */
+                            app_schedule_session_load(self, persist_dir,
+                                                      TRUE);
                             g_info("Database opened: %s", db_path);
                         }
                     }
@@ -3405,15 +3491,8 @@ lc_app_run(LcApp *self)
             }
 
             /* YAML fallback: load if no database is available */
-            if (self->database == NULL) {
-                if (!lc_session_manager_load_sessions(
-                        self->session_manager, &error))
-                {
-                    g_warning("Failed to load persisted sessions: %s",
-                              error->message);
-                    g_clear_error(&error);
-                }
-            }
+            if (self->database == NULL)
+                app_schedule_session_load(self, persist_dir, FALSE);
         }
     }
 
@@ -4686,11 +4765,14 @@ lc_app_run(LcApp *self)
         g_info("MCP provisioning: enabled (%s)", url);
     }
 
-    /* ---- 10. Connect all channels asynchronously ---- */
-    lc_channel_manager_connect_all_async(self->channel_manager,
-                                         NULL,
-                                         on_channels_connected,
-                                         self);
+    /*
+     * ---- 10. Connect channels once startup load has finished ----
+     * The load callback connects instead when it is the later of the
+     * two.  A load failure logs and then connects, as a failed sync
+     * load used to fall through to this call.
+     */
+    self->channel_connect_ready = TRUE;
+    app_maybe_connect_channels(self);
 
     /* ---- 11. Set up signal handlers and run main loop ----
      *

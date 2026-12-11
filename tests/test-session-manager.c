@@ -2763,10 +2763,12 @@ test_tombstone_survives_archive_rollback(void)
 }
 
 /*
- * Two async saves.  The first is paused inside its archive transaction.
- * The second carries a newer archive and must win.  Without the
- * connection mutex the second BEGIN joins the first transaction and
- * the newer archive is never written.
+ * Two async saves.  The worker is one queue, so the second save cannot
+ * join the first transaction: overlap is not possible, and waiting for
+ * it would time out.  The first save is paused before it writes.
+ * Archiving then queues the newer archive behind it.  The connection
+ * mutex that used to make an overlapped second save safe stays covered
+ * by test_tombstone_survives_archive_rollback.
  */
 static void
 test_overlapping_saves_newer_archive_wins(void)
@@ -2777,9 +2779,7 @@ test_overlapping_saves_newer_archive_wins(void)
     g_autofree gchar           *dir = create_temp_dir();
     LcSqliteDatabase           *db;
     LcSession                  *s;
-    gint                        overlap;
 
-    lc_sqlite_database_test_reset_overlap();
     db = open_shared_session_db(mgr, NULL, dir);
 
     s = lc_session_manager_get_or_create(mgr, "room-a");
@@ -2792,19 +2792,11 @@ test_overlapping_saves_newer_archive_wins(void)
     lc_session_manager_test_wait_save_worker_paused();
 
     lc_session_manager_archive_session(mgr, "room-a");
-
-    lc_sqlite_database_test_pause_archive_txn(TRUE);
-    lc_session_manager_test_release_save_worker();
-    lc_sqlite_database_test_wait_archive_txn_paused();
-
     lc_session_manager_save_sessions_async(mgr, NULL, NULL, NULL);
-    overlap = lc_sqlite_database_test_wait_overlap();
-    g_assert_cmpint(overlap, !=, 0);
 
-    lc_sqlite_database_test_release_archive_txn();
+    lc_session_manager_test_release_save_worker();
     lc_session_manager_test_wait_save_worker_idle();
     lc_session_manager_test_pause_save_worker(FALSE);
-    lc_sqlite_database_test_pause_archive_txn(FALSE);
 
     archived = lc_database_load_archived_sessions(LC_DATABASE(db), &error);
     g_assert_no_error(error);
@@ -3000,6 +2992,8 @@ test_legacy_vfunc_fallback(void)
     g_assert_no_error(error);
     g_assert_cmpint(db->save_calls, >=, 2);
     lc_session_manager_remove(mgr, "room-legacy");
+    /* The deactivate is a job on the store worker, not this thread. */
+    lc_session_manager_test_wait_save_worker_idle();
     g_assert_cmpint(db->remove_calls, ==, 2);
 
     g_object_unref(db);
@@ -3138,6 +3132,8 @@ test_floor_read_failure_stays_monotonic(void)
     g_test_assert_expected_messages();
 
     lc_session_manager_remove(mgr, "room-a");
+    /* floor_calls is the caller's bump. The generation is the worker's write. */
+    lc_session_manager_test_wait_save_worker_idle();
 
     g_assert_cmpint(db->floor_calls, >=, 2);
     g_assert_true(db->deactivated_generation > before);
