@@ -98,9 +98,14 @@ lc_active_provider_free(LcActiveProvider *ap)
  * Carries state across the async pre_receive hooks boundary so the
  * continuation (process_msg_after_hooks) can resume message processing
  * on the main thread after hooks complete on a worker thread.
+ *
+ * The app is a weak reference (VENTURE #342): the hooks run on a worker
+ * for as long as they take, and the app can be disposed meanwhile -- a
+ * shutdown, or a reload that rebuilds it.  The callback takes a strong
+ * reference for the continuation, or drops the message if it is gone.
  */
 typedef struct {
-    LcApp            *self;     /* borrowed — app outlives msg processing */
+    GWeakRef          app;      /* the #LcApp; may be gone by the callback */
     LcChannel        *channel;  /* owned ref */
     LcInboundMessage *msg;      /* owned copy */
 } PreRecvCtx;
@@ -111,9 +116,18 @@ typedef struct {
  * Carries state across the async STT boundary so that session routing
  * can resume on the main thread after transcription completes on a
  * worker thread.
+ *
+ * @self is borrowed, and only read on the main thread.  Across the STT
+ * worker, on_stt_done() checks the app is still alive through the
+ * #SttThreadData weak reference, and holds it for the continuation,
+ * before it reads @self (VENTURE #342).  A context held by the session
+ * manager is released by the manager, which the app owns: its callbacks
+ * cannot outlive the app, and held_stt_ctx_free() does not read @self.
+ * The struct is moved with g_slice_dup() in on_session_free_for_message(),
+ * which is why it carries no #GWeakRef of its own.
  */
 typedef struct {
-    LcApp            *self;                  /* borrowed */
+    LcApp            *self;                  /* borrowed, see above */
     LcChannel        *channel;               /* owned ref */
     LcInboundMessage *filtered_msg;          /* owned */
     gboolean          queue_refused;         /* busy notice already sent */
@@ -130,9 +144,17 @@ typedef struct {
  *
  * All data needed to perform STT on a worker thread: file read,
  * pre/post-STT hooks, and the transcribe call itself.
+ *
+ * The audio manager is a strong reference (VENTURE #342).  It used to
+ * be borrowed from the app, which drops its own reference in dispose,
+ * so disposing the app while a transcription ran freed the manager
+ * under the worker.  @app is a weak reference the completion callback
+ * reads, on the main thread, to drop the transcript when the app has
+ * gone; the worker never touches it.
  */
 typedef struct {
-    LcAudioManager *audio_manager; /* borrowed — stable after construction */
+    LcAudioManager *audio_manager; /* ref: the worker uses it (VENTURE #342) */
+    GWeakRef        app;           /* main thread only, in on_stt_done() */
     LcHooks        *hooks;         /* owned deep copy */
     gchar          *att_path;      /* owned */
     gchar          *att_mime;      /* owned */
@@ -348,6 +370,7 @@ static void on_pre_receive_done(GObject      *source,
                                 gpointer      user_data);
 
 static void process_msg_after_stt(SttCtx *ctx, gchar *transcript);
+static void stt_ctx_free(SttCtx *ctx);
 
 static void stt_transcribe_thread(GTask        *task,
                                   gpointer      source_obj,
@@ -6163,7 +6186,7 @@ on_message_received(
         PreRecvCtx *ctx;
 
         ctx = g_slice_new0(PreRecvCtx);
-        ctx->self    = self;
+        g_weak_ref_init(&ctx->app, self);
         ctx->channel = g_object_ref(channel);
         ctx->msg     = lc_inbound_message_copy(msg);
 
@@ -6199,15 +6222,25 @@ on_pre_receive_done(
     GAsyncResult *res,
     gpointer      user_data
 ){
-    PreRecvCtx *ctx = (PreRecvCtx *)user_data;
-    gchar      *output;
+    PreRecvCtx       *ctx = (PreRecvCtx *)user_data;
+    g_autoptr(LcApp)  app = NULL;
+    gchar            *output;
 
     (void)source;
 
     output = lc_hooks_run_finish(res, NULL);
-    process_msg_after_hooks(ctx->self, ctx->channel, ctx->msg, output);
+
+    /* The app went away while the hooks ran: nothing left to route to */
+    app = (LcApp *)g_weak_ref_get(&ctx->app);
+    if (app != NULL)
+        process_msg_after_hooks(app, ctx->channel, ctx->msg, output);
+    else
+        g_message("Dropping message from '%s': the app was disposed "
+                  "while its pre_receive hooks ran",
+                  lc_inbound_message_get_sender_id(ctx->msg));
 
     g_free(output);
+    g_weak_ref_clear(&ctx->app);
     g_object_unref(ctx->channel);
     lc_inbound_message_free(ctx->msg);
     g_slice_free(PreRecvCtx, ctx);
@@ -6225,6 +6258,8 @@ stt_thread_data_free(gpointer ptr)
     if (d == NULL)
         return;
 
+    g_clear_object(&d->audio_manager);
+    g_weak_ref_clear(&d->app);
     lc_hooks_free(d->hooks);
     g_free(d->att_path);
     g_free(d->att_mime);
@@ -6355,12 +6390,32 @@ on_stt_done(
     GAsyncResult *res,
     gpointer      user_data
 ){
-    SttCtx *ctx = (SttCtx *)user_data;
-    gchar  *transcript;
+    SttCtx           *ctx = (SttCtx *)user_data;
+    SttThreadData    *td;
+    g_autoptr(LcApp)  app = NULL;
+    gchar            *transcript;
 
     (void)source;
 
     transcript = (gchar *)g_task_propagate_pointer(G_TASK(res), NULL);
+
+    /*
+     * The app can be disposed while the worker transcribes (VENTURE
+     * #342).  Then the transcript has nowhere to go: drop it, and the
+     * context with it, without reaching into the app.  Otherwise hold
+     * the app for the length of the continuation.
+     */
+    td = (SttThreadData *)g_task_get_task_data(G_TASK(res));
+    app = (LcApp *)g_weak_ref_get(&td->app);
+    if (app == NULL) {
+        g_message("Dropping transcribed message from '%s': the app was "
+                  "disposed while it was transcribed",
+                  lc_inbound_message_get_sender_id(ctx->filtered_msg));
+        g_free(transcript);
+        stt_ctx_free(ctx);
+        return;
+    }
+
     process_msg_after_stt(ctx, transcript);
     g_free(transcript);
 }
@@ -9243,7 +9298,8 @@ process_msg_after_hooks(
             hooks = lc_config_get_hooks(self->config);
 
             td = g_slice_new0(SttThreadData);
-            td->audio_manager = self->audio_manager;
+            td->audio_manager = g_object_ref(self->audio_manager);
+            g_weak_ref_init(&td->app, self);
             td->hooks         = (hooks != NULL) ? lc_hooks_copy(hooks) : NULL;
             td->att_path      = g_strdup(found_att_path);
             td->att_mime      = g_strdup(found_att_mime);
@@ -10707,7 +10763,7 @@ on_subagent_job_completed(
  * @session_count: snapshot of active session count
  * @message_count: snapshot of tracked message count
  * @start_time: app start timestamp (seconds since epoch)
- * @audit_log: (nullable): borrowed audit log for querying
+ * @audit_log: (nullable): a reference to the audit log for querying
  * @audit_messages: whether to include messages in audit summary
  * @audit_responses: whether to include responses in audit summary
  *
@@ -10720,7 +10776,7 @@ typedef struct {
     guint           session_count;
     guint           message_count;
     gint64          start_time;
-    LcAuditLog     *audit_log;
+    LcAuditLog     *audit_log;       /* ref: read on the worker (#342) */
     gboolean        audit_messages;
     gboolean        audit_responses;
 } CronReportTaskData;
@@ -10734,6 +10790,7 @@ cron_report_task_data_free(gpointer ptr)
         return;
 
     g_free(rd->payload);
+    g_clear_object(&rd->audit_log);
     /* data is freed separately in the done callback */
     g_slice_free(CronReportTaskData, rd);
 }
@@ -10958,7 +11015,8 @@ on_cron_job_triggered(
         rd->message_count   = lc_message_tracker_get_count(
                                   self->message_tracker);
         rd->start_time      = self->start_time;
-        rd->audit_log       = self->audit_log;
+        rd->audit_log       = (self->audit_log != NULL)
+                              ? g_object_ref(self->audit_log) : NULL;
         rd->audit_messages  = lc_config_get_audit_log_messages(
                                   self->config);
         rd->audit_responses = lc_config_get_audit_log_responses(
@@ -11539,10 +11597,12 @@ on_webhook_request_received(
 /*
  * HeartbeatReadData:
  *
- * Data for the async heartbeat file read.
+ * Data for the async heartbeat file read.  The read runs on a worker,
+ * so the app is a weak reference (VENTURE #342): a heartbeat that lands
+ * after the app was disposed is dropped.
  */
 typedef struct {
-    LcApp  *self;        /* borrowed — app outlives heartbeat */
+    GWeakRef app;        /* the #LcApp; may be gone by the callback */
     gchar  *hb_path;     /* owned */
     gchar  *hb_filename; /* owned */
     gchar  *hb_prompt;   /* owned */
@@ -11556,6 +11616,7 @@ heartbeat_read_data_free(gpointer ptr)
     if (d == NULL)
         return;
 
+    g_weak_ref_clear(&d->app);
     g_free(d->hb_path);
     g_free(d->hb_filename);
     g_free(d->hb_prompt);
@@ -11594,7 +11655,7 @@ on_heartbeat_file_read_done(
     gpointer      user_data
 ){
     HeartbeatReadData  *d = (HeartbeatReadData *)user_data;
-    LcApp              *self = d->self;
+    g_autoptr(LcApp)    self = NULL;
     gchar              *file_contents;
     g_autofree gchar   *full_prompt = NULL;
     LcInboundMessage   *msg;
@@ -11603,6 +11664,15 @@ on_heartbeat_file_read_done(
     (void)source;
 
     file_contents = (gchar *)g_task_propagate_pointer(G_TASK(res), NULL);
+
+    /* The app was disposed while the file was read: drop the beat */
+    self = (LcApp *)g_weak_ref_get(&d->app);
+    if (self == NULL) {
+        g_free(file_contents);
+        heartbeat_read_data_free(d);
+        return;
+    }
+
     if (file_contents == NULL) {
         /* File not found — skip this heartbeat */
         heartbeat_read_data_free(d);
@@ -11678,7 +11748,7 @@ on_heartbeat_timer(gpointer user_data)
     hb_prompt   = lc_config_get_heartbeat_prompt(self->config);
 
     d = g_slice_new0(HeartbeatReadData);
-    d->self        = self;
+    g_weak_ref_init(&d->app, self);
     d->hb_path     = g_build_filename(workspace, hb_filename, NULL);
     d->hb_filename = g_strdup(hb_filename);
     d->hb_prompt   = g_strdup(hb_prompt);
