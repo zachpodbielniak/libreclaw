@@ -2317,6 +2317,15 @@ lc_app_dispose(GObject *object)
         g_clear_object(&self->bridge_server);
     }
     g_clear_pointer(&self->bridge_registry, lc_bridge_tool_registry_unref);
+    /*
+     * Audit entries are written by the log's own thread (VENTURE #397).
+     * Wait for them here, before the database is closed below: another
+     * holder of the log (a cron report in flight) would otherwise keep it
+     * alive past the close, and its last entries would be dropped.
+     */
+    if (self->audit_log != NULL &&
+        !lc_audit_log_flush(self->audit_log, 10 * 1000))
+        g_warning("Audit log: entries still being written at shutdown");
     g_clear_object(&self->audit_log);
     g_clear_object(&self->skill_manager);
 

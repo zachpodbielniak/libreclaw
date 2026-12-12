@@ -2330,6 +2330,8 @@ podomation:
 ** Audit Log
 When =persist_dir= is configured, all significant actions are logged to the SQLite database automatically. The audit log provides a queryable history of all agent activity.
 
+Recording an action never waits on the database (since 0.39.0, VENTURE #397). Audit hooks run at once, on the thread that recorded the action; the row itself is queued and written by the audit log's own writer thread, in the order the actions were recorded. A query through the audit log (=libreclaw audit=, ={{audit_summary}}=) first waits, up to 10 seconds, for what was recorded before it. At shutdown the queue is written out, up to 10 seconds, before the database is closed; past that a warning names how many entries were still being written.
+
 *** Logged Actions
 | Action             | Description                                             |
 |--------------------+---------------------------------------------------------|
