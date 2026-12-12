@@ -158,7 +158,8 @@ pump_until(gboolean *flag)
     g_assert_true(*flag);
 }
 
-/* Pumps until the session would steer, i.e. its turn has an engine. */
+/* Pumps until the session would steer: its turn has a running engine
+ * with its input open, not one still being prepared. */
 static void
 pump_until_steerable(Fixture *fx)
 {

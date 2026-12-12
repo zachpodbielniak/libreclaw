@@ -887,9 +887,23 @@ lc_session_can_steer_now(LcSession *self)
     if (!self->steer_enabled || !self->processing)
         return FALSE;
 
+    /*
+     * ai_steerable_can_steer() is about the engine's kind, not this
+     * turn.  Since ai-glib 0.22.2 a run is prepared on a worker before
+     * it is spawned, and a steer in that window is refused as "still
+     * starting" -- so ask whether the turn has its input channel yet
+     * (it has a turn id once it does).
+     */
     g_mutex_lock(&self->step_lock);
     can = self->steer_client != NULL &&
           ai_steerable_can_steer(AI_STEERABLE(self->steer_client));
+    if (can) {
+        g_autofree gchar *turn_id = NULL;
+
+        turn_id = ai_steerable_dup_turn_id(
+            AI_STEERABLE(self->steer_client));
+        can = turn_id != NULL;
+    }
     g_mutex_unlock(&self->step_lock);
 
     return can;

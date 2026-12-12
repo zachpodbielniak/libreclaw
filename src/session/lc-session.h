@@ -1101,7 +1101,9 @@ lc_session_set_steer_journal(LcSession      *self,
  *
  * Whether a message asking to steer would be handed to the running
  * turn now: the session steers, a turn is running, and the engine it
- * runs on can take input.  The engine may still refuse when asked.
+ * runs on can take input -- its process is up with its input channel
+ * open, not still being prepared.  The engine may still refuse when
+ * asked.
  *
  * Returns: %TRUE if a steer would be attempted
  *
