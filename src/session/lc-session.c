@@ -9,6 +9,7 @@
 
 #include "libreclaw.h"
 #include "ai-glib.h"
+#include "session/lc-session-private.h"
 
 #include <cmark.h>
 #include <glib-unix.h>
@@ -172,6 +173,20 @@ struct _LcSession
     GHashTable          *config_dirs;        /* cli_type -> dir, owned */
     gchar               *claude_settings;    /* path or JSON, owned */
     gchar               *endpoint_file;      /* translated MCP file we wrote */
+
+    /*
+     * The MCP grant is read, translated and applied off the main loop
+     * (VENTURE #413).  One round at a time per session, because ai-glib
+     * takes one apply at a time per client: a request made while a round
+     * is in flight sets mcp_rerun, and the round that ends starts another
+     * from the session's state as it is then.  A turn that is ready while
+     * a round is in flight is parked (parked_turn) and its worker started
+     * only when the last round is done, so no CLI runs without the grant
+     * the session meant it to have.
+     */
+    gboolean             mcp_inflight;
+    gboolean             mcp_rerun;
+    GTask               *parked_turn;
     GError              *setup_error;        /* guarded by step_lock */
 
     gchar               *last_ai_model;      /* model used for last call (owned) */
@@ -449,16 +464,243 @@ session_apply_claude_settings(LcSession *self)
         g_object_set(self->ai_client, "settings", self->claude_settings, NULL);
 }
 
+static void process_message_thread_func(GTask *task, gpointer source_object,
+                                        gpointer task_data,
+                                        GCancellable *cancellable);
+
+/* Test seam: run on the MCP worker before it reads anything. */
+static LcSessionMcpHook mcp_test_hook;
+static gpointer         mcp_test_hook_data;
+
+void
+lc_session_test_set_mcp_hook(LcSessionMcpHook hook, gpointer user_data)
+{
+    mcp_test_hook_data = user_data;
+    g_atomic_pointer_set(&mcp_test_hook, hook);
+}
+
+gboolean
+lc_session_test_is_mcp_pending(LcSession *self)
+{
+    g_return_val_if_fail(LC_IS_SESSION(self), FALSE);
+
+    return self->mcp_inflight || self->parked_turn != NULL;
+}
+
+static void
+session_unlink_worker(GTask *task, gpointer source, gpointer data,
+                      GCancellable *cancellable)
+{
+    (void)source;
+    (void)cancellable;
+
+    g_unlink(data);
+    g_task_return_boolean(task, TRUE);
+}
+
 /*
- * Push the session's MCP config path onto whichever CLI client type we
- * ended up with.
- *
- * This is one function on purpose.  The client is rebuilt on every
- * message when a per-room provider override or smart routing is active,
- * across three branches in lc_session_swap_cli_client() -- and a
- * per-branch copy of this logic is precisely how a session silently
- * loses its callback token after the first model swap.
+ * A file the session wrote, removed on a worker: the main loop does no
+ * file I/O (AGENTS.md, Event Loop).  Nothing waits for it.
  */
+static void
+session_unlink_in_background(const gchar *path)
+{
+    GTask *task;
+
+    if (path == NULL)
+        return;
+    task = g_task_new(NULL, NULL, NULL, NULL);
+    g_task_set_task_data(task, g_strdup(path), g_free);
+    g_task_run_in_thread(task, session_unlink_worker);
+    g_object_unref(task);
+}
+
+static gboolean
+session_client_takes_endpoint(AiCliClient *client)
+{
+    return client != NULL && !AI_IS_CLAUDE_CODE_CLIENT(client) &&
+           !AI_IS_CLAUDE_TMUX_CLIENT(client);
+}
+
+/* One round: what the worker reads and writes, copied from the session. */
+typedef struct {
+    AiCliClient     *client;     /* the client the grant is for, ref */
+    gchar           *key;        /* session key, for the log */
+    gchar           *paths[3];
+    gchar           *dir;
+    JsonObject      *servers;    /* worker: merged, or NULL */
+    AiAgentEndpoint *endpoint;   /* worker: written, or NULL to revoke */
+    GPtrArray       *skipped;
+    GError          *error;      /* worker: why nothing was delivered */
+} McpRound;
+
+static void
+mcp_round_free(gpointer data)
+{
+    McpRound *round = data;
+    guint i;
+
+    g_clear_object(&round->client);
+    g_free(round->key);
+    for (i = 0; i < G_N_ELEMENTS(round->paths); i++)
+        g_free(round->paths[i]);
+    g_free(round->dir);
+    g_clear_pointer(&round->servers, json_object_unref);
+    g_clear_pointer(&round->endpoint, ai_agent_endpoint_free);
+    g_clear_pointer(&round->skipped, g_ptr_array_unref);
+    g_clear_error(&round->error);
+    g_free(round);
+}
+
+/*
+ * Worker: merge the workspace's .mcp.json and the session's own config
+ * and write them in the client's dialect.  ai_mcp_config_endpoint_for()
+ * reads only the client's class data (its endpoint kinds), so the client
+ * is safe to hand here; nothing on it is changed until the apply, on
+ * the main loop.
+ */
+static void
+mcp_round_worker(GTask *task, gpointer source, gpointer data,
+                 GCancellable *cancellable)
+{
+    McpRound *round = data;
+    const gchar *paths[3] = { round->paths[0], round->paths[1], NULL };
+    LcSessionMcpHook hook = g_atomic_pointer_get(&mcp_test_hook);
+
+    (void)source;
+    (void)cancellable;
+
+    if (hook != NULL)
+        hook(mcp_test_hook_data);
+
+    if (paths[0] != NULL) {
+        round->servers = ai_mcp_config_load_servers(paths, &round->error);
+        if (round->servers != NULL)
+            round->endpoint = ai_mcp_config_endpoint_for(round->client,
+                round->servers, round->dir, round->skipped, &round->error);
+    }
+    g_task_return_boolean(task, TRUE);
+}
+
+static void session_mcp_round_start(LcSession *self);
+
+/*
+ * The last round is done: start the next one if the session's state
+ * moved on meanwhile, or let a parked turn run.
+ */
+static void
+session_mcp_round_end(LcSession *self)
+{
+    GTask *task;
+
+    self->mcp_inflight = FALSE;
+    if (self->mcp_rerun) {
+        self->mcp_rerun = FALSE;
+        if (session_client_takes_endpoint(self->ai_client)) {
+            session_mcp_round_start(self);
+            return;
+        }
+    }
+
+    task = g_steal_pointer(&self->parked_turn);
+    if (task != NULL) {
+        g_info("Session '%s': MCP servers applied; the waiting turn starts",
+               self->session_key);
+        g_task_run_in_thread(task, process_message_thread_func);
+        g_object_unref(task);
+    }
+}
+
+/* Main loop: the client has the grant, or refused it. */
+static void
+on_mcp_applied(GObject *source, GAsyncResult *result, gpointer user_data)
+{
+    GTask *task = user_data;
+    LcSession *self = g_task_get_source_object(task);
+    McpRound *round = g_task_get_task_data(task);
+    g_autoptr(GError) error = NULL;
+    gboolean ok;
+
+    ok = ai_tool_endpoint_consumer_apply_finish(
+        AI_TOOL_ENDPOINT_CONSUMER(source), result, &error);
+    if (!ok)
+        g_warning("session %s: MCP servers refused by %s: %s", round->key,
+                  G_OBJECT_TYPE_NAME(source), error->message);
+
+    if (round->endpoint != NULL) {
+        if (ok && round->client == self->ai_client) {
+            /* The previous file went when this round was asked for. */
+            g_free(self->endpoint_file);
+            self->endpoint_file = g_strdup(round->endpoint->value);
+        } else {
+            session_unlink_in_background(round->endpoint->value);
+        }
+    }
+
+    session_mcp_round_end(self);
+    g_object_unref(task);
+}
+
+/* Main loop: the worker is done; apply what it wrote, unless superseded. */
+static void
+on_mcp_round_prepared(GObject *source, GAsyncResult *result,
+                      gpointer user_data)
+{
+    LcSession *self = LC_SESSION(source);
+    GTask *task = G_TASK(result);
+    McpRound *round = g_task_get_task_data(task);
+    guint i;
+
+    (void)user_data;
+
+    if (round->error != NULL)
+        g_warning("session %s: MCP servers not delivered: %s", round->key,
+                  round->error->message);
+    for (i = 0; round->skipped != NULL && i < round->skipped->len; i++)
+        g_warning("session %s: MCP server left out: %s", round->key,
+                  (const gchar *)g_ptr_array_index(round->skipped, i));
+
+    /*
+     * Superseded: the client was swapped, or the paths changed, while the
+     * worker ran.  What it wrote is for a state that is gone; the next
+     * round (if any) starts from the current one.
+     */
+    if (round->client != self->ai_client || self->mcp_rerun) {
+        if (round->endpoint != NULL)
+            session_unlink_in_background(round->endpoint->value);
+        session_mcp_round_end(self);
+        return;
+    }
+
+    /* NULL revokes: no servers now means none for this client. */
+    ai_tool_endpoint_consumer_apply_async(
+        AI_TOOL_ENDPOINT_CONSUMER(round->client), round->endpoint, NULL,
+        on_mcp_applied, g_object_ref(task));
+}
+
+static void
+session_mcp_round_start(LcSession *self)
+{
+    McpRound *round = g_new0(McpRound, 1);
+    GTask *task;
+    guint n = 0;
+
+    self->mcp_inflight = TRUE;
+    round->client = g_object_ref(self->ai_client);
+    round->key = g_strdup(self->session_key);
+    if (self->workspace != NULL)
+        round->paths[n++] = g_build_filename(self->workspace, ".mcp.json", NULL);
+    if (self->mcp_config_path != NULL)
+        round->paths[n++] = g_strdup(self->mcp_config_path);
+    round->dir = g_build_filename(g_get_user_runtime_dir(), "libreclaw", NULL);
+    round->skipped = g_ptr_array_new_with_free_func(g_free);
+
+    task = g_task_new(self, NULL, on_mcp_round_prepared, NULL);
+    g_task_set_task_data(task, round, mcp_round_free);
+    g_task_run_in_thread(task, mcp_round_worker);
+    g_object_unref(task);
+}
+
 /*
  * Every CLI but Claude Code: hand it the servers the workspace declares.
  *
@@ -469,61 +711,34 @@ session_apply_claude_settings(LcSession *self)
  * whatever endpoint dialect the client takes (ai_mcp_config_*()), written
  * to libreclaw's private runtime directory, and applied.  A server the
  * dialect cannot carry is named in the log rather than approximated.
+ *
+ * Asynchronous (VENTURE #413): the reads, the translation and the write
+ * run on a worker, and the apply is ai_tool_endpoint_consumer_apply_async(),
+ * whose own file I/O (ACP and Codex read the grant, Grok Build builds an
+ * overlay) is on ai-glib's worker.  It used to be all of that, plus the
+ * synchronous apply, on the main loop.  A turn started meanwhile waits in
+ * drain_next_message() for the round to end.
  */
 static void
 session_apply_mcp_endpoint(LcSession *self)
 {
-    g_autofree gchar     *project_file = NULL;
-    g_autofree gchar     *dir = NULL;
-    g_autoptr(JsonObject) servers = NULL;
-    g_autoptr(GPtrArray)  skipped = g_ptr_array_new_with_free_func(g_free);
-    g_autoptr(AiAgentEndpoint) endpoint = NULL;
-    g_autoptr(GError)     error = NULL;
-    const gchar          *paths[3] = { NULL, NULL, NULL };
-    guint                 n = 0;
-    guint                 i;
-
-    /* Revoke what this client got before; the file is removed by the caller. */
-    ai_tool_endpoint_consumer_clear(AI_TOOL_ENDPOINT_CONSUMER(self->ai_client), NULL);
-
-    if (self->workspace != NULL) {
-        project_file = g_build_filename(self->workspace, ".mcp.json", NULL);
-        paths[n++] = project_file;
-    }
-    if (self->mcp_config_path != NULL)
-        paths[n++] = self->mcp_config_path;
-    if (n == 0)
-        return;
-
-    servers = ai_mcp_config_load_servers(paths, &error);
-    if (servers == NULL) {
-        g_warning("session %s: MCP servers not delivered: %s",
-                  self->session_key, error->message);
+    if (self->mcp_inflight) {
+        self->mcp_rerun = TRUE;
         return;
     }
-
-    dir = g_build_filename(g_get_user_runtime_dir(), "libreclaw", NULL);
-    endpoint = ai_mcp_config_endpoint_for(self->ai_client, servers, dir, skipped, &error);
-    for (i = 0; i < skipped->len; i++)
-        g_warning("session %s: MCP server left out: %s", self->session_key,
-                  (const gchar *)g_ptr_array_index(skipped, i));
-    if (endpoint == NULL) {
-        if (error != NULL)
-            g_warning("session %s: MCP servers not delivered: %s",
-                      self->session_key, error->message);
-        return;
-    }
-
-    if (!ai_tool_endpoint_consumer_apply(AI_TOOL_ENDPOINT_CONSUMER(self->ai_client),
-                                         endpoint, &error)) {
-        g_warning("session %s: MCP servers refused by %s: %s", self->session_key,
-                  G_OBJECT_TYPE_NAME(self->ai_client), error->message);
-        g_unlink(endpoint->value);
-        return;
-    }
-    self->endpoint_file = g_strdup(endpoint->value);
+    session_mcp_round_start(self);
 }
 
+/*
+ * Push the session's MCP config path onto whichever CLI client type we
+ * ended up with.
+ *
+ * This is one function on purpose.  The client is rebuilt on every
+ * message when a per-room provider override or smart routing is active,
+ * across three branches in lc_session_swap_cli_client() -- and a
+ * per-branch copy of this logic is precisely how a session silently
+ * loses its callback token after the first model swap.
+ */
 static void
 session_apply_mcp_config(LcSession *self)
 {
@@ -533,10 +748,12 @@ session_apply_mcp_config(LcSession *self)
     /*
      * Whatever an earlier client was given is ours to remove, whichever
      * branch runs now: a codex session swapped to claude must not leave
-     * its translated file (which may hold resolved secrets) behind.
+     * its translated file (which may hold resolved secrets) behind.  On a
+     * worker; no turn reads it again, since a turn waits for the round
+     * this starts.
      */
     if (self->endpoint_file != NULL) {
-        g_unlink(self->endpoint_file);
+        session_unlink_in_background(self->endpoint_file);
         g_clear_pointer(&self->endpoint_file, g_free);
     }
 
@@ -995,7 +1212,7 @@ lc_session_finalize(GObject *object)
     g_clear_pointer(&self->config_dirs, g_hash_table_unref);
     g_free(self->claude_settings);
     if (self->endpoint_file != NULL)
-        g_unlink(self->endpoint_file);
+        session_unlink_in_background(self->endpoint_file);
     g_free(self->endpoint_file);
     g_clear_error(&self->setup_error);
     g_clear_object(&self->failover);
@@ -4310,6 +4527,18 @@ drain_next_message(LcSession *self)
 
     if (task_scope_error != NULL)
         g_task_return_error(task, task_scope_error);
+    else if (self->mcp_inflight) {
+        /*
+         * The client's MCP grant is still being read or applied (VENTURE
+         * #413) -- often by session_flush_deferred() just above.  The turn
+         * is the client's from here, but its worker waits: started now,
+         * the CLI would run with the old grant or none.
+         * session_mcp_round_end() starts it.
+         */
+        g_info("Session '%s': turn waits for its MCP servers",
+               self->session_key);
+        self->parked_turn = g_object_ref(task);
+    }
     else
         g_task_run_in_thread(task, process_message_thread_func);
     g_object_unref(task);

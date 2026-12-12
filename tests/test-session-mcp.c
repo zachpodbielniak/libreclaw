@@ -17,6 +17,7 @@
 
 #include "libreclaw.h"
 #include "ai-glib.h"
+#include "session/lc-session-private.h"
 #include <string.h>
 
 #include <glib/gstdio.h>
@@ -705,6 +706,237 @@ test_session_account_refused(void)
     g_assert_null(error);
 }
 
+/* ── the MCP grant off the main loop (VENTURE #413) ───────────────── */
+
+static void
+wait_mcp_applied(LcSession *session)
+{
+    gint64 deadline = g_get_monotonic_time() + 20 * G_USEC_PER_SEC;
+
+    while (lc_session_test_is_mcp_pending(session) &&
+           g_get_monotonic_time() < deadline)
+        g_main_context_iteration(NULL, FALSE);
+    g_assert_false(lc_session_test_is_mcp_pending(session));
+}
+
+static gboolean
+wait_gone(const gchar *path)
+{
+    gint64 deadline = g_get_monotonic_time() + 5 * G_USEC_PER_SEC;
+
+    while (g_file_test(path, G_FILE_TEST_EXISTS) &&
+           g_get_monotonic_time() < deadline) {
+        g_main_context_iteration(NULL, FALSE);
+        g_usleep(1000);
+    }
+    return !g_file_test(path, G_FILE_TEST_EXISTS);
+}
+
+#define HELD_TICKS 5
+
+typedef struct {
+    gint     ticks;         /* atomic: the main loop's 10 ms timer */
+    gint     ran;           /* atomic: the hook ran */
+    gint     on_main;       /* atomic: ... on the thread owning the loop */
+    gint     ticks_held;    /* atomic: ticks seen while it held */
+    gint     release;       /* atomic: let the worker go */
+    GThread *main_thread;   /* the test's, which runs the main loop */
+} McpProbe;
+
+static gboolean
+on_probe_tick(gpointer data)
+{
+    McpProbe *probe = data;
+
+    g_atomic_int_inc(&probe->ticks);
+    return G_SOURCE_CONTINUE;
+}
+
+/*
+ * The round's worker.  It holds until the main loop's timer has fired
+ * HELD_TICKS times (or the test releases it), with a deadline so a round
+ * run on the main loop -- where the timer cannot fire -- fails the test
+ * instead of hanging it.
+ */
+static void
+mcp_probe_hook(gpointer data)
+{
+    McpProbe *probe = data;
+    gint start = g_atomic_int_get(&probe->ticks);
+    gint64 deadline = g_get_monotonic_time() + 3 * G_USEC_PER_SEC;
+
+    g_atomic_int_set(&probe->ran, 1);
+    if (g_thread_self() == probe->main_thread)
+        g_atomic_int_set(&probe->on_main, 1);
+    while (g_get_monotonic_time() < deadline &&
+           g_atomic_int_get(&probe->ticks) - start < HELD_TICKS)
+        g_usleep(1000);
+    while (g_get_monotonic_time() < deadline + 7 * G_USEC_PER_SEC &&
+           g_atomic_int_get(&probe->release) == 0)
+        g_usleep(1000);
+    g_atomic_int_set(&probe->ticks_held, g_atomic_int_get(&probe->ticks) - start);
+}
+
+static gchar *
+mcp_workspace(void)
+{
+    g_autoptr(GError) error = NULL;
+    gchar *workspace = g_dir_make_tmp("lc-ws-XXXXXX", &error);
+    g_autofree gchar *mcp = NULL;
+
+    g_assert_no_error(error);
+    mcp = g_build_filename(workspace, ".mcp.json", NULL);
+    g_assert_true(g_file_set_contents(mcp,
+        "{\"mcpServers\":{\"clawtilla\":{\"command\":\"clawtilla-mcp-server\","
+        "\"args\":[\"--agent\",\"a\"]}}}", -1, NULL));
+    return workspace;
+}
+
+/*
+ * The grant is read, written and applied while the main loop keeps
+ * dispatching: swapping to codex returns at once, the worker that reads
+ * .mcp.json is not the loop's thread, and a 10 ms timer on the loop
+ * fires while it is held.  Before VENTURE #413 all of it -- and ai-glib's
+ * synchronous apply -- ran inside lc_session_swap_cli_client().
+ */
+static void
+test_session_mcp_grant_off_main_loop(void)
+{
+    g_autofree gchar *workspace = mcp_workspace();
+    g_autofree gchar *mcp = g_build_filename(workspace, ".mcp.json", NULL);
+    g_autoptr(LcSession) session = NULL;
+    McpProbe probe = { 0, 0, 0, 0, 1, NULL };
+    GSource *timer;
+    const AiAgentEndpoint *endpoint;
+    g_autofree gchar *written = NULL;
+
+    probe.main_thread = g_thread_self();
+    session = lc_session_new("s", "gpt-6-astra", "test", workspace);
+    timer = g_timeout_source_new(10);
+    g_source_set_callback(timer, on_probe_tick, &probe, NULL);
+    g_source_attach(timer, g_main_context_default());
+    lc_session_test_set_mcp_hook(mcp_probe_hook, &probe);
+
+    lc_session_swap_cli_client(session, "gpt-6-astra", "codex-cli");
+    g_assert_true(lc_session_test_is_mcp_pending(session));
+    wait_mcp_applied(session);
+
+    lc_session_test_set_mcp_hook(NULL, NULL);
+    g_source_destroy(timer);
+    g_source_unref(timer);
+
+    g_assert_cmpint(g_atomic_int_get(&probe.ran), ==, 1);
+    g_assert_cmpint(g_atomic_int_get(&probe.on_main), ==, 0);
+    g_assert_cmpint(g_atomic_int_get(&probe.ticks_held), >=, HELD_TICKS);
+    endpoint = ai_cli_client_get_tool_endpoint(lc_session_get_ai_client(session));
+    g_assert_nonnull(endpoint);
+    g_assert_cmpstr(endpoint->kind, ==, AI_ENDPOINT_KIND_MCP_CONFIG_CODEX);
+    written = g_strdup(endpoint->value);
+
+    g_clear_object(&session);
+    g_assert_true(wait_gone(written));
+    g_unlink(mcp);
+    g_rmdir(workspace);
+}
+
+typedef struct {
+    gboolean done;
+    GError  *error;
+} TurnDone;
+
+static void
+on_turn_done(GObject *source, GAsyncResult *result, gpointer data)
+{
+    TurnDone *done = data;
+    LcOutboundMessage *out;
+
+    out = lc_session_process_message_finish(LC_SESSION(source), result,
+                                            &done->error);
+    if (out != NULL)
+        lc_outbound_message_free(out);
+    done->done = TRUE;
+}
+
+/*
+ * A turn never runs ahead of its grant.  A message that arrives while the
+ * round is held is taken off the queue but its CLI is not started; when
+ * the round ends the CLI starts, and its argv carries the grant.  A
+ * second request made meanwhile (the paths changed) is folded into one
+ * more round, and the turn waits for that one too.
+ */
+static void
+test_session_mcp_turn_waits_for_grant(void)
+{
+    g_autofree gchar *workspace = mcp_workspace();
+    g_autofree gchar *mcp = g_build_filename(workspace, ".mcp.json", NULL);
+    g_autofree gchar *cli = g_build_filename(workspace, "codex", NULL);
+    g_autofree gchar *argv_file = g_build_filename(workspace, "argv", NULL);
+    g_autofree gchar *script = NULL;
+    g_autofree gchar *seen = NULL;
+    g_autoptr(LcSession) session = NULL;
+    g_autoptr(LcInboundMessage) msg = NULL;
+    McpProbe probe = { 0, 0, 0, 0, 0, NULL };
+    TurnDone done = { FALSE, NULL };
+    GSource *timer;
+    gint64 until;
+
+    script = g_strdup_printf("#!/bin/sh\nprintf '%%s\\n' \"$@\" > '%s'\n"
+        "cat > /dev/null\n"
+        "echo '{\"type\":\"thread.started\",\"thread_id\":\"t\"}'\n"
+        "echo '{\"type\":\"item.completed\",\"item\":{\"id\":\"m\","
+        "\"type\":\"agent_message\",\"text\":\"hi\"}}'\n"
+        "echo '{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":1,"
+        "\"output_tokens\":1}}'\n", argv_file);
+    g_assert_true(g_file_set_contents(cli, script, -1, NULL));
+    g_assert_cmpint(g_chmod(cli, 0700), ==, 0);
+
+    probe.main_thread = g_thread_self();
+    session = lc_session_new("s", "gpt-6-astra", "test", workspace);
+    timer = g_timeout_source_new(10);
+    g_source_set_callback(timer, on_probe_tick, &probe, NULL);
+    g_source_attach(timer, g_main_context_default());
+    lc_session_test_set_mcp_hook(mcp_probe_hook, &probe);
+    lc_session_swap_cli_client(session, "gpt-6-astra", "codex-cli");
+    ai_cli_client_set_executable_path(lc_session_get_ai_client(session), cli);
+    g_assert_true(lc_session_test_is_mcp_pending(session));
+
+    /* A second request while the first round is held: one more round. */
+    lc_session_set_mcp_config_path(session, NULL);
+
+    msg = lc_inbound_message_new("test", "u", "U", "!r", NULL, "hello", 0);
+    lc_session_process_message_async(session, msg, NULL, on_turn_done, &done);
+
+    /* Held: the turn is taken but its CLI has not started. */
+    until = g_get_monotonic_time() + 300 * 1000;
+    while (g_get_monotonic_time() < until) {
+        g_main_context_iteration(NULL, FALSE);
+        g_usleep(1000);
+    }
+    g_assert_false(done.done);
+    g_assert_false(g_file_test(argv_file, G_FILE_TEST_EXISTS));
+    g_assert_true(lc_session_test_is_mcp_pending(session));
+
+    g_atomic_int_set(&probe.release, 1);
+    until = g_get_monotonic_time() + 30 * G_USEC_PER_SEC;
+    while (!done.done && g_get_monotonic_time() < until)
+        g_main_context_iteration(NULL, TRUE);
+    g_assert_true(done.done);
+    g_assert_no_error(done.error);
+    lc_session_test_set_mcp_hook(NULL, NULL);
+    g_source_destroy(timer);
+    g_source_unref(timer);
+
+    g_assert_true(g_file_get_contents(argv_file, &seen, NULL, NULL));
+    g_assert_nonnull(strstr(seen, "mcp_servers.clawtilla.command="));
+    g_assert_false(lc_session_test_is_mcp_pending(session));
+
+    g_clear_object(&session);
+    g_unlink(argv_file);
+    g_unlink(cli);
+    g_unlink(mcp);
+    g_rmdir(workspace);
+}
+
 /*
  * codex never reads <workspace>/.mcp.json, so the session translates it;
  * the file it writes is private and goes when the client does.
@@ -726,6 +958,7 @@ test_session_workspace_mcp_reaches_codex(void)
     session = lc_session_new("s", "gpt-6-astra", "test", workspace);
 
     lc_session_swap_cli_client(session, "gpt-6-astra", "codex-cli");
+    wait_mcp_applied(session);
     endpoint = ai_cli_client_get_tool_endpoint(lc_session_get_ai_client(session));
     g_assert_nonnull(endpoint);
     g_assert_cmpstr(endpoint->kind, ==, AI_ENDPOINT_KIND_MCP_CONFIG_CODEX);
@@ -733,10 +966,11 @@ test_session_workspace_mcp_reaches_codex(void)
     g_assert_cmpint(g_stat(written, &st), ==, 0);
     g_assert_cmpint(st.st_mode & 0777, ==, 0600);
 
-    /* claude finds .mcp.json itself; the codex file is removed on the swap. */
+    /* claude finds .mcp.json itself; the codex file is removed on the swap
+     * (on a worker, so wait for it). */
     lc_session_swap_cli_client(session, "opus", "claude-code");
     g_assert_null(ai_cli_client_get_tool_endpoint(lc_session_get_ai_client(session)));
-    g_assert_false(g_file_test(written, G_FILE_TEST_EXISTS));
+    g_assert_true(wait_gone(written));
 
     g_clear_object(&session);
     g_unlink(mcp);
@@ -916,6 +1150,8 @@ main(int argc, char **argv)
     g_test_add_func("/lc/session/account-per-cli-type", test_session_account_per_cli_type);
     g_test_add_func("/lc/session/account-refused", test_session_account_refused);
     g_test_add_func("/lc/session/workspace-mcp-reaches-codex", test_session_workspace_mcp_reaches_codex);
+    g_test_add_func("/lc/session/mcp-grant-off-main-loop", test_session_mcp_grant_off_main_loop);
+    g_test_add_func("/lc/session/mcp-turn-waits-for-grant", test_session_mcp_turn_waits_for_grant);
 
     g_test_add_func("/lc/api-key/unbound-default",
                     test_key_unbound_by_default);
