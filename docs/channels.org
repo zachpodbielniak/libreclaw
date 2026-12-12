@@ -114,9 +114,9 @@ channels:
 | =max_bot_replies=         | integer         | no       | =3=     | How many messages from =bot_users= a room answers in a row before it stops; anybody else writing in the room starts the count again. =0= disables the limit. Since 0.30.3. |
 
 *** How It Works
-1. *Initial sync*: On connect, the bot performs a Matrix =/sync= call to establish a =since= token. Historical messages from this initial sync are skipped (no backfill).
+1. *Initial sync*: On connect, the bot performs a Matrix =/sync= call to establish a =since= token. Historical messages from this initial sync are skipped (no backfill). When =access_token_file= or =sync_token_file= is set, both files are read on a worker thread before that first =/sync=, and connect completes after the read. The main context does not read them.
 
-2. *Long-poll loop*: After the initial sync, the bot enters a long-poll loop using =/sync?since=<token>&timeout=30000=. New =m.room.message= events are parsed and emitted as =LcInboundMessage= signals.
+2. *Long-poll loop*: After the initial sync, the bot enters a long-poll loop using =/sync?since=<token>&timeout=30000=. The =/sync= body and each =/members= body are parsed on a worker thread; the main context only applies the result. New =m.room.message= events are then emitted as =LcInboundMessage= signals. An inbound media download (=mxc://=) also runs on a worker, and it holds only the later messages of that same room, the same way a reply-context fetch does. Room order and the delivery watermark are unchanged: a token is saved only after every item of that batch has been handed on, and a download still in flight keeps its batch outstanding.
 
 3. *Filtering*: The bot's own messages are skipped, and so is every =m.notice= (Since 0.30.3; see [[#bots-answering-bots][Bots Answering Bots]]). If =require_mention= is =true=, messages that do not contain the bot's user ID are silently dropped, except in rooms listed in =allowed_without_mention=.
 
@@ -183,7 +183,7 @@ channels:
 
 - The original event is fetched via =GET /_matrix/client/v3/rooms/{roomId}/event/{eventId}=
 - The legacy Matrix reply fallback (=> = quoted lines) is stripped from the reply body to avoid duplication
-- The fetch is asynchronous (since VENTURE #298): a slow or unreachable homeserver delays only the reply and what comes after it in the same room, never the main loop, other rooms, the bridge or timers. It is bounded by =http_timeout_seconds= like every other request.
+- The fetch is asynchronous (since VENTURE #298): a slow or unreachable homeserver delays only the reply and what comes after it in the same room, never the main loop, other rooms, the bridge or timers. It is bounded by =http_timeout_seconds= like every other request. The JSON of that one event is parsed on a worker; the display name is resolved on the main context when the parse comes back.
 - Messages in one room are handed on in the order they were sent. A message after a reply waits for the reply's context; a message in another room does not wait. Reactions in a room with something waiting take their place behind it.
 - The sync token written to =sync_token_file= is the last batch whose messages have all been handed on, not simply the newest one read. It is written off the main loop, at most one write at a time: tokens that arrive while a write is in progress are coalesced, and only the newest is written next, so a burst of deliveries costs at most two writes and an older token never overwrites a newer one. A restart while a reply's context is still being fetched therefore fetches that batch again instead of skipping it. Stopping the channel drops what was still waiting without delivering it, and the next connect resumes =/sync= from that same point; messages already delivered from those batches are not delivered twice.
 - Display names are resolved from the room member cache when available

@@ -53,6 +53,17 @@ gboolean lc_matrix_channel_test_token_write_in_flight(LcMatrixChannel *self);
  */
 void lc_matrix_channel_test_set_token_write_delay(guint delay_ms);
 
+/*
+ * lc_matrix_channel_test_set_credential_read_delay:
+ * @delay_ms: how long the credential-file worker sleeps before
+ *   reading, 0 (the default) for none
+ *
+ * Process wide.  The sleep is inside the worker, never on the
+ * main context.  A test that counts main-context ticks across
+ * connect can tell a blocking read from a worker read.
+ */
+void lc_matrix_channel_test_set_credential_read_delay(guint delay_ms);
+
 #endif /* __GI_SCANNER__ */
 
 G_END_DECLS

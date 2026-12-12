@@ -132,7 +132,7 @@ These bounds are configurable (see [[file:configuration.org][Configuration]]). O
 - =ai.tmux.command_timeout_ms= (30 s) --- every tmux plumbing command the =claude-code-tmux= provider runs is killed on expiry.
 - =ai.process_timeout_ms= (default =0=, disabled) --- an optional deadline for one whole synchronous or streaming CLI subprocess run, including background prompt jobs.
 - =session.watchdog_timeout_seconds= (default =0=, disabled) --- an optional outer backstop: an in-flight turn that exceeds this budget has its cancellable fired, which kills the child process and unwinds the worker through its normal error path, releasing the session and draining the queued backlog.
-- =channels.matrix.http_timeout_seconds= (60 s) --- io-inactivity bound on Matrix HTTP requests, protecting the main loop's synchronous receive-path requests.
+- =channels.matrix.http_timeout_seconds= (60 s) --- io-inactivity bound on Matrix HTTP requests. It bounds how long a room waits for an inbound media download or a reply-context fetch; those run on a worker, not on the main loop.
 - =channels.matrix.upload_deadline_seconds= (120 s) --- wall-clock bound on one send's outbound media uploads. See [[#stalled-media-upload][Stalled Media Uploads]] below --- the failure it bounds is a different one, and the inactivity timer above cannot cover it.
 
 What to look for in the logs when the watchdog fires:

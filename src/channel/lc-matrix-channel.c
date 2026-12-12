@@ -19,6 +19,7 @@
 
 #include <errno.h>
 #include <string.h>
+#include <glib/gstdio.h>
 
 #define INITIAL_RECONNECT_DELAY_MS (1000)
 #define MAX_RECONNECT_DELAY_MS     (60000)
@@ -188,6 +189,16 @@ struct _LcMatrixChannel
     /* Persists the delivery watermark off the main loop; NULL until
      * the first save.  Refcounted: an in-flight write holds its own. */
     MatrixTokenWriter   *token_writer;
+
+    /*
+     * Bumped before a session reset (sync_gen) and at the start of
+     * disconnect and dispose (both).  A parse or a credential read
+     * that finishes afterwards must not deliver, start /sync, or
+     * schedule a reconnect: the path that bumped the generation
+     * owns what happens next.
+     */
+    guint                sync_gen;
+    guint                connect_gen;
 };
 
 G_DEFINE_FINAL_TYPE_WITH_CODE(
@@ -212,10 +223,6 @@ static void     matrix_send_text_async(LcMatrixChannel   *self,
 static void     flush_pending_text(LcMatrixChannel *self);
 static void     fail_pending_text(LcMatrixChannel *self,
                                   const gchar     *reason);
-static void     try_attach_media(LcMatrixChannel *self,
-                                 JsonObject      *content,
-                                 const gchar     *event_id,
-                                 LcInboundMessage *msg);
 static void     inbound_drop_all(LcMatrixChannel *self);
 
 /* ========================================================================= */
@@ -481,6 +488,12 @@ static void token_writer_start(MatrixTokenWriter *writer, gchar *token);
  */
 static guint token_write_delay_ms = 0;
 
+/* Test seam: milliseconds the credential-file worker sleeps before
+ * it reads.  0 in production.  The worker reads it with g_atomic_int.
+ * A sleep on the main context would already be over before a test
+ * could count ticks. */
+static gint credential_read_delay_ms = 0;
+
 /* A write held by token_write_delay_ms: its bytes and its writer ref. */
 typedef struct {
     MatrixTokenWriter *writer;
@@ -605,43 +618,6 @@ save_sync_token(
     }
 
     token_writer_start(writer, g_strdup(token));
-}
-
-/**
- * load_sync_token:
- * @self: the matrix channel
- *
- * Loads a previously saved sync token from disk so that the
- * first /sync resumes from where the previous session stopped.
- */
-static void
-load_sync_token(LcMatrixChannel *self)
-{
-    g_autofree gchar *contents = NULL;
-    GError *error = NULL;
-
-    if (self->sync_token_file == NULL)
-        return;
-
-    if (!g_file_test(self->sync_token_file, G_FILE_TEST_EXISTS))
-        return;
-
-    if (!g_file_get_contents(self->sync_token_file, &contents, NULL, &error)) {
-        g_warning("matrix-channel: failed to read sync token from '%s': %s",
-                  self->sync_token_file, error->message);
-        g_error_free(error);
-        return;
-    }
-
-    g_strstrip(contents);
-    if (contents[0] != '\0') {
-        g_free(self->since_token);
-        g_free(self->delivered_token);
-        self->delivered_token = g_strdup(contents);
-        self->since_token = g_steal_pointer(&contents);
-        g_info("matrix-channel: restored sync token from '%s'",
-               self->sync_token_file);
-    }
 }
 
 /**
@@ -1034,76 +1010,170 @@ members_fetch_free(MembersFetch *fetch)
     g_free(fetch);
 }
 
-/**
- * on_members_body_spliced:
- * @source: the #GOutputStream (memory stream)
- * @res: the async result
- * @user_data: the #MembersFetch for this room
+/*
+ * One buffer handed to a parse worker.  sync_gen is the channel
+ * generation captured when a /sync body was queued; member parses
+ * leave it 0 and do not read it.  The worker never touches the channel.
+ */
+typedef struct {
+    gchar *data;
+    gsize  len;
+    guint  sync_gen;
+} JsonBytes;
+
+static void
+json_bytes_free(gpointer data)
+{
+    JsonBytes *bytes = data;
+
+    if (bytes == NULL)
+        return;
+    g_free(bytes->data);
+    g_free(bytes);
+}
+
+/*
+ * json_object_parse_worker:
  *
- * Callback after the /members response body has been fully spliced
- * into memory. Parses the JSON on this callback's context, the same
- * place on_sync_body_spliced parses /sync, and stores the chunk in
- * that room's display-name table.
+ * Parses one JSON object off the main context.  The node is reffed out
+ * of the parser so the parser can be freed on this thread; the callback
+ * on the main context owns the reference.
  */
 static void
-on_members_body_spliced(
+json_object_parse_worker(
+    GTask        *task,
+    gpointer      source,
+    gpointer      task_data,
+    GCancellable *cancellable
+){
+    JsonBytes *bytes = task_data;
+    JsonParser *parser;
+    JsonNode *root;
+    GError *error = NULL;
+
+    (void)source;
+    (void)cancellable;
+
+    parser = json_parser_new();
+    if (!json_parser_load_from_data(parser, bytes->data,
+                                   (gssize)bytes->len, &error)) {
+        g_object_unref(parser);
+        g_task_return_error(task, error);
+        return;
+    }
+
+    root = json_parser_get_root(parser);
+    if (root == NULL || !JSON_NODE_HOLDS_OBJECT(root)) {
+        g_object_unref(parser);
+        g_task_return_new_error(task, G_IO_ERROR, G_IO_ERROR_INVALID_DATA,
+                                "JSON body is not an object");
+        return;
+    }
+
+    json_node_ref(root);
+    g_object_unref(parser);
+    g_task_return_pointer(task, root, (GDestroyNotify)json_node_unref);
+}
+
+/*
+ * json_parse_async:
+ *
+ * Takes ownership of @data and parses it on a worker.  @source is
+ * reffed for the life of the task when it is not NULL (the channel,
+ * for /sync).  A member parse passes NULL and keeps the channel alive
+ * with the MembersFetch reference instead.
+ */
+static void
+json_parse_async(
+    GObject            *source,
+    gchar              *data,
+    gsize               len,
+    guint               sync_gen,
+    GAsyncReadyCallback callback,
+    gpointer            user_data
+){
+    JsonBytes *bytes;
+    GTask *task;
+
+    bytes = g_new0(JsonBytes, 1);
+    bytes->data = data;
+    bytes->len = len;
+    bytes->sync_gen = sync_gen;
+
+    task = g_task_new(source, NULL, callback, user_data);
+    g_task_set_task_data(task, bytes, json_bytes_free);
+    g_task_run_in_thread(task, json_object_parse_worker);
+    g_object_unref(task);
+}
+
+/*
+ * steal_memory_stream:
+ *
+ * Closes @mem_stream and takes its bytes.  The size is read first:
+ * steal_data does not promise a trailing NUL, and the length is what
+ * the parser is given.  Caller frees the returned buffer.
+ */
+static gchar *
+steal_memory_stream(
+    GOutputStream *mem_stream,
+    gsize         *len
+){
+    gsize n;
+    gpointer data;
+
+    g_output_stream_close(mem_stream, NULL, NULL);
+    n = g_memory_output_stream_get_data_size(
+        G_MEMORY_OUTPUT_STREAM(mem_stream));
+    data = g_memory_output_stream_steal_data(
+        G_MEMORY_OUTPUT_STREAM(mem_stream));
+    if (len != NULL)
+        *len = n;
+    return (gchar *)data;
+}
+
+static void
+on_members_parsed(
+    GObject      *source,
+    GAsyncResult *res,
+    gpointer      user_data
+);
+
+static void
+on_members_parsed(
     GObject      *source,
     GAsyncResult *res,
     gpointer      user_data
 ){
     MembersFetch *fetch = user_data;
-    LcMatrixChannel *self;
-    GError *error = NULL;
-    GOutputStream *mem_stream = G_OUTPUT_STREAM(source);
-    g_autoptr(JsonParser) parser = NULL;
-    JsonNode *root_node = NULL;
+    JsonNode *root;
     JsonObject *root_obj;
     GHashTable *names;
-    const gchar *data;
-    gsize data_len;
+    GError *error = NULL;
     guint cache_size = 0;
 
-    self = fetch->self;
-    g_output_stream_splice_finish(mem_stream, res, &error);
+    (void)source;
 
+    root = g_task_propagate_pointer(G_TASK(res), &error);
     if (error != NULL) {
-        g_debug("matrix-channel: failed to read members response: %s",
-                error->message);
-        g_error_free(error);
-        goto out;
-    }
-
-    g_output_stream_close(mem_stream, NULL, NULL);
-
-    data = (const gchar *)g_memory_output_stream_get_data(
-        G_MEMORY_OUTPUT_STREAM(mem_stream));
-    data_len = g_memory_output_stream_get_data_size(
-        G_MEMORY_OUTPUT_STREAM(mem_stream));
-
-    if (data == NULL || data_len == 0) {
-        g_debug("matrix-channel: empty members response");
-        goto out;
-    }
-
-    parser = json_parser_new();
-    if (!json_parser_load_from_data(parser, data, (gssize)data_len, &error)) {
         g_debug("matrix-channel: failed to parse members JSON: %s",
                 error->message);
         g_error_free(error);
         goto out;
     }
 
-    root_node = json_parser_get_root(parser);
-    if (root_node == NULL || !JSON_NODE_HOLDS_OBJECT(root_node))
+    if (root == NULL || !JSON_NODE_HOLDS_OBJECT(root))
         goto out;
 
-    root_obj = json_node_get_object(root_node);
-
-    /* The /members response has a "chunk" array of m.room.member events */
+    root_obj = json_node_get_object(root);
     if (!json_object_has_member(root_obj, "chunk"))
         goto out;
 
-    names = room_display_names(self, fetch->room_id, TRUE);
+    /*
+     * The fetch holds a reference, so the name table is still alive
+     * even if the channel has disconnected.  Writing it then is
+     * harmless: finalize is the only thing that frees the cache.
+     */
+    names = room_display_names(fetch->self, fetch->room_id, TRUE);
     extract_member_display_names(
         json_object_get_array_member(root_obj, "chunk"),
         names);
@@ -1115,8 +1185,56 @@ on_members_body_spliced(
             fetch->room_id, cache_size);
 
 out:
-    g_object_unref(mem_stream);
+    if (root != NULL)
+        json_node_unref(root);
     members_fetch_free(fetch);
+}
+
+/**
+ * on_members_body_spliced:
+ * @source: the #GOutputStream (memory stream)
+ * @res: the async result
+ * @user_data: the #MembersFetch for this room
+ *
+ * Callback after the /members response body has been fully spliced
+ * into memory.  The bytes are stolen and parsed on a worker; the name
+ * table is updated on this context when that returns.  A room
+ * membership list is unbounded.
+ */
+static void
+on_members_body_spliced(
+    GObject      *source,
+    GAsyncResult *res,
+    gpointer      user_data
+){
+    MembersFetch *fetch = user_data;
+    GError *error = NULL;
+    GOutputStream *mem_stream = G_OUTPUT_STREAM(source);
+    g_autofree gchar *data = NULL;
+    gsize data_len = 0;
+
+    g_output_stream_splice_finish(mem_stream, res, &error);
+
+    if (error != NULL) {
+        g_debug("matrix-channel: failed to read members response: %s",
+                error->message);
+        g_error_free(error);
+        g_object_unref(mem_stream);
+        members_fetch_free(fetch);
+        return;
+    }
+
+    data = steal_memory_stream(mem_stream, &data_len);
+    g_object_unref(mem_stream);
+
+    if (data == NULL || data_len == 0) {
+        g_debug("matrix-channel: empty members response");
+        members_fetch_free(fetch);
+        return;
+    }
+
+    json_parse_async(NULL, g_steal_pointer(&data), data_len, 0,
+                     on_members_parsed, fetch);
 }
 
 /**
@@ -1220,89 +1338,124 @@ fetch_room_members(
 /* Reply context                                                             */
 /* ========================================================================= */
 
-/**
- * reply_context_from_body:
- * @self: the matrix channel
- * @room_id: the room containing the event
- * @data: the GET /rooms/{room}/event/{event} response body
- * @data_len: its length in bytes
- *
- * Builds the "[reply to NAME: BODY]" prefix from a fetched event.  The
- * fetch itself is asynchronous (see reply_fetch_start()); this is only
- * the parse of one event, run on the callback's context like every
- * other response this channel reads.
- *
- * Returns: (transfer full) (nullable): a context string, or %NULL when
- *   the body is not an event with a string content.body (a 404's
- *   errcode body included)
- */
-static gchar *
-reply_context_from_body(
-    LcMatrixChannel *self,
-    const gchar     *room_id,
-    const gchar     *data,
-    gsize            data_len
-){
-    g_autoptr(JsonParser)   parser = NULL;
-    JsonNode               *root_node;
-    JsonObject             *root_obj;
-    JsonObject             *content;
-    const gchar            *sender;
-    const gchar            *body;
-    const gchar            *display_name;
-    gchar                  *result;
+typedef struct {
+    gchar *sender;
+    gchar *body;
+} ReplyParts;
 
-    if (data == NULL || data_len == 0)
+static void
+reply_parts_free(gpointer data)
+{
+    ReplyParts *parts = data;
+
+    if (parts == NULL)
+        return;
+    g_free(parts->sender);
+    g_free(parts->body);
+    g_free(parts);
+}
+
+/*
+ * reply_parts_from_data:
+ *
+ * The sender and content.body of one event, or NULL.  No channel:
+ * this is the part a worker may run.  Display-name lookup and the
+ * truncation limit stay on the main context (reply_context_format).
+ */
+static ReplyParts *
+reply_parts_from_data(
+    const gchar *data,
+    gsize        len
+){
+    JsonParser *parser;
+    JsonNode *root;
+    JsonObject *root_obj;
+    JsonObject *content;
+    const gchar *sender;
+    const gchar *body;
+    ReplyParts *parts;
+
+    if (data == NULL || len == 0)
         return NULL;
 
     parser = json_parser_new();
-    if (!json_parser_load_from_data(parser, data, (gssize)data_len, NULL))
+    if (!json_parser_load_from_data(parser, data, (gssize)len, NULL)) {
+        g_object_unref(parser);
         return NULL;
+    }
 
-    root_node = json_parser_get_root(parser);
-    if (root_node == NULL || !JSON_NODE_HOLDS_OBJECT(root_node))
+    root = json_parser_get_root(parser);
+    if (root == NULL || !JSON_NODE_HOLDS_OBJECT(root)) {
+        g_object_unref(parser);
         return NULL;
+    }
 
-    root_obj = json_node_get_object(root_node);
-
+    root_obj = json_node_get_object(root);
     sender = json_object_get_string_member_with_default(
         root_obj, "sender", NULL);
     content = json_object_has_member(root_obj, "content")
         ? json_object_get_object_member(root_obj, "content")
         : NULL;
-
-    if (content == NULL)
+    if (content == NULL) {
+        g_object_unref(parser);
         return NULL;
+    }
 
     body = json_object_has_member(content, "body")
         ? json_object_get_string_member(content, "body")
         : NULL;
+    if (body == NULL) {
+        g_object_unref(parser);
+        return NULL;
+    }
+
+    parts = g_new0(ReplyParts, 1);
+    parts->sender = g_strdup(sender);
+    parts->body = g_strdup(body);
+    g_object_unref(parser);
+    return parts;
+}
+
+/*
+ * reply_context_format:
+ *
+ * The "[reply to NAME: BODY]" prefix.  NAME comes from this room's
+ * display-name table, which only the main context may read.
+ */
+static gchar *
+reply_context_format(
+    LcMatrixChannel *self,
+    const gchar     *room_id,
+    const gchar     *sender,
+    const gchar     *body
+){
+    const gchar *display_name;
+    gchar *result;
+    gsize body_len;
+    gsize limit;
 
     if (body == NULL)
         return NULL;
 
-    /* Resolve display name if this room has a non-empty one. */
     display_name = lookup_display_name(self, room_id, sender);
     if (display_name == NULL)
         display_name = sender;
 
-    /* Truncate very long original bodies to prevent unbounded growth.
-     * The limit is configurable via reply_context_limit (default 500).
-     * A limit of 0 disables truncation entirely. */
-    {
-        gsize body_len = strlen(body);
-        gsize limit    = self->reply_context_limit;
+    body_len = strlen(body);
+    limit = self->reply_context_limit;
 
-        if (limit > 0 && body_len > limit) {
-            g_autofree gchar *truncated = g_strndup(body, limit);
-            result = g_strdup_printf("[reply to %s: %s...]\n\n",
-                                     display_name ? display_name : "unknown",
-                                     truncated);
-        } else {
-            result = g_strdup_printf("[reply to %s: %s]\n\n",
-                                     display_name ? display_name : "unknown",
-                                     body);
-        }
+    if (limit > 0 && body_len > limit) {
+        g_autofree gchar *truncated = g_strndup(body, limit);
+
+        result = g_strdup_printf("[reply to %s: %s...]\n\n",
+                                 display_name != NULL ? display_name
+                                                      : "unknown",
+                                 truncated);
+    } else {
+        result = g_strdup_printf("[reply to %s: %s]\n\n",
+                                 display_name != NULL ? display_name
+                                                      : "unknown",
+                                 body);
     }
 
     return result;
@@ -1461,146 +1614,6 @@ sanitize_filename(
 }
 
 /**
- * download_attachment_sync:
- * @self: the matrix channel
- * @download_url: the resolved HTTPS URL for the media
- * @dest_path: absolute path where the bytes should be written
- * @max_bytes: hard cap on response size; bytes beyond this are rejected
- * @err: (out): return location for a GError
- *
- * Performs a synchronous authenticated GET against the Matrix media
- * endpoint, streaming the body into @dest_path while enforcing the
- * configured size cap.
- *
- * Runs on the matrix sync thread (the GLib main loop) so this call
- * blocks the sync loop for the duration of the download.  That is
- * acceptable for the typical 50MB cap but callers who need to scale
- * to larger media should move this to a worker thread.
- *
- * Returns: %TRUE on success, %FALSE on any error
- */
-static gboolean
-download_attachment_sync(
-    LcMatrixChannel *self,
-    const gchar     *download_url,
-    const gchar     *dest_path,
-    gint64           max_bytes,
-    GError         **err
-){
-    g_autoptr(SoupMessage) dmsg = NULL;
-    g_autoptr(GInputStream) stream = NULL;
-    g_autoptr(GFile) out_file = NULL;
-    g_autoptr(GFileOutputStream) out_stream = NULL;
-    goffset  total_written;
-    guint8   buf[8192];
-    gssize   n;
-
-    dmsg = lc_http_message_new("GET", download_url,
-                               LC_HTTP_CARRIES_CREDENTIALS);
-    if (dmsg == NULL) {
-        g_set_error(err, G_IO_ERROR, G_IO_ERROR_FAILED,
-                    "failed to build download request for %s", download_url);
-        return FALSE;
-    }
-
-    add_auth_headers(self, dmsg);
-
-    stream = soup_session_send(self->soup, dmsg, NULL, err);
-    if (stream == NULL)
-        return FALSE;
-
-    /*
-     * Authenticated media may be redirected (spec v1.11: a homeserver
-     * can answer /download with a 307 to a CDN or object store holding a
-     * signed URL).  The request above refused to follow it, because it
-     * carries the access token.  The target is fetched with a fresh
-     * request that carries no credential at all -- what a browser does
-     * across origins -- so the token never leaves the homeserver.
-     */
-    {
-        g_autofree gchar *target = lc_http_redirect_target(dmsg);
-
-        if (target != NULL) {
-            g_clear_object(&stream);
-            g_clear_object(&dmsg);
-
-            dmsg = lc_http_message_new("GET", target,
-                                       LC_HTTP_NO_CREDENTIALS);
-            if (dmsg == NULL) {
-                g_set_error(err, G_IO_ERROR, G_IO_ERROR_FAILED,
-                            "media download redirected to an address "
-                            "libsoup cannot request");
-                return FALSE;
-            }
-            soup_message_headers_replace(
-                soup_message_get_request_headers(dmsg),
-                "User-Agent", "LibreClaw/1.0");
-
-            stream = soup_session_send(self->soup, dmsg, NULL, err);
-            if (stream == NULL)
-                return FALSE;
-        }
-    }
-
-    /*
-     * Reject up-front when the server advertises a body larger than
-     * the configured cap.  Some servers will omit Content-Length so
-     * we also enforce the cap incrementally below.
-     */
-    {
-        SoupMessageHeaders *hdrs;
-        goffset             content_length;
-
-        hdrs = soup_message_get_response_headers(dmsg);
-        content_length = soup_message_headers_get_content_length(hdrs);
-        if (content_length > 0 && content_length > max_bytes) {
-            g_set_error(err, G_IO_ERROR, G_IO_ERROR_NO_SPACE,
-                        "attachment too large: Content-Length %" G_GOFFSET_FORMAT
-                        " exceeds cap %" G_GINT64_FORMAT,
-                        content_length, max_bytes);
-            return FALSE;
-        }
-    }
-
-    out_file = g_file_new_for_path(dest_path);
-    out_stream = g_file_replace(out_file, NULL, FALSE,
-                                G_FILE_CREATE_PRIVATE,
-                                NULL, err);
-    if (out_stream == NULL)
-        return FALSE;
-
-    total_written = 0;
-    while ((n = g_input_stream_read(stream, buf, sizeof(buf),
-                                    NULL, err)) > 0) {
-        gsize written;
-
-        /*
-         * Enforce the cap on every chunk so a server that lies about
-         * Content-Length (or omits it) still can't fill the disk.
-         */
-        if ((goffset)total_written + (goffset)n > (goffset)max_bytes) {
-            g_set_error(err, G_IO_ERROR, G_IO_ERROR_NO_SPACE,
-                        "attachment exceeded cap %" G_GINT64_FORMAT
-                        " bytes during download", max_bytes);
-            return FALSE;
-        }
-
-        if (!g_output_stream_write_all(G_OUTPUT_STREAM(out_stream),
-                                       buf, (gsize)n,
-                                       &written, NULL, err))
-            return FALSE;
-        total_written += (goffset)written;
-    }
-    if (n < 0)
-        return FALSE;
-
-    if (!g_output_stream_close(G_OUTPUT_STREAM(out_stream), NULL, err))
-        return FALSE;
-
-    return TRUE;
-}
-
-/**
  * extension_for_mime:
  * @mime: (nullable): a MIME type string like "image/png"
  *
@@ -1626,193 +1639,6 @@ extension_for_mime(const gchar *mime)
     if (g_strcmp0(mime, "application/pdf") == 0) return ".pdf";
     if (g_strcmp0(mime, "text/plain") == 0) return ".txt";
     return NULL;
-}
-
-/**
- * try_attach_media:
- * @self: the matrix channel
- * @content: the m.room.message content object
- * @event_id: the Matrix event_id (used as a per-message subdir)
- * @msg: the LcInboundMessage to decorate
- *
- * If @content represents a media message (msgtype = m.image/.file/
- * .audio/.video/.sticker) and attachments are configured and enabled,
- * resolves the mxc:// URI, downloads the bytes into a per-event
- * subdirectory of the configured tmpdir, and attaches an
- * #LcAttachment carrying the local file_path to @msg.
- *
- * On any failure (bad URI, HTTP error, size cap exceeded, disk full)
- * the message is still dispatched -- we degrade to the old behaviour
- * of the sender's filename text appearing only in the body.  Every
- * error is logged so operators can diagnose.
- */
-static void
-try_attach_media(
-    LcMatrixChannel  *self,
-    JsonObject       *content,
-    const gchar      *event_id,
-    LcInboundMessage *msg
-){
-    const gchar *msgtype;
-    const gchar *mxc_url;
-    const gchar *filename_raw;
-    const gchar *mime_type = NULL;
-    JsonObject  *info;
-    gint64       size = -1;
-    gint         kind;
-    g_autofree gchar *server_name  = NULL;
-    g_autofree gchar *media_id     = NULL;
-    g_autofree gchar *enc_server   = NULL;
-    g_autofree gchar *enc_media    = NULL;
-    g_autofree gchar *download_url = NULL;
-    g_autofree gchar *sanitized    = NULL;
-    g_autofree gchar *subdir       = NULL;
-    g_autofree gchar *dest_path    = NULL;
-    g_autofree gchar *event_dir    = NULL;
-    GError           *error = NULL;
-    LcAttachment     *att;
-    gint64            max_bytes;
-    const gchar      *tmpdir;
-
-    if (self->attachments_config == NULL ||
-        !lc_attachments_config_get_enabled(self->attachments_config))
-        return;
-
-    msgtype = json_object_get_string_member(content, "msgtype");
-    kind    = msgtype_to_attachment_kind(msgtype);
-    if (kind < 0)
-        return;
-
-    /*
-     * Encrypted media uses `content.file` (JWK + hash) instead of
-     * `content.url`.  We cannot decrypt that without megolm keys so
-     * skip with a debug message rather than silently attaching
-     * unreadable ciphertext.
-     */
-    if (!json_object_has_member(content, "url") &&
-        json_object_has_member(content, "file"))
-    {
-        g_debug("matrix-channel: skipping encrypted media attachment "
-                "(msgtype=%s, event=%s) -- e2ee media not supported",
-                msgtype, event_id ? event_id : "(no-id)");
-        return;
-    }
-
-    mxc_url = json_object_get_string_member(content, "url");
-    if (mxc_url == NULL)
-        return;
-
-    if (!parse_mxc_uri(mxc_url, &server_name, &media_id)) {
-        g_warning("matrix-channel: malformed mxc URI '%s' in event %s",
-                  mxc_url, event_id ? event_id : "(no-id)");
-        return;
-    }
-
-    /*
-     * Extract info.mimetype + info.size when available.  Both are
-     * optional per the Matrix spec; missing values fall back to
-     * defaults downstream.
-     */
-    if (json_object_has_member(content, "info")) {
-        info = json_object_get_object_member(content, "info");
-        if (info != NULL) {
-            mime_type = json_object_get_string_member(info, "mimetype");
-            if (json_object_has_member(info, "size"))
-                size = json_object_get_int_member(info, "size");
-        }
-    }
-
-    /* Matrix convention: the user-visible filename sits in content.body */
-    filename_raw = json_object_get_string_member(content, "body");
-    sanitized    = sanitize_filename(filename_raw, "attachment",
-                                     extension_for_mime(mime_type));
-
-    /*
-     * Bail before touching the filesystem if size is already known to
-     * exceed the configured cap.  Saves a wasted round-trip.
-     */
-    max_bytes = lc_attachments_config_get_max_size_bytes(
-        self->attachments_config);
-    if (size > 0 && size > max_bytes) {
-        g_warning("matrix-channel: attachment '%s' in event %s is %"
-                  G_GINT64_FORMAT " bytes, exceeds cap %"
-                  G_GINT64_FORMAT " -- attaching URL only",
-                  sanitized, event_id ? event_id : "(no-id)",
-                  size, max_bytes);
-        /* still attach metadata so AI knows there was something */
-        att = lc_attachment_new((LcAttachmentKind)kind, sanitized,
-                                mime_type, mxc_url, NULL, size);
-        lc_inbound_message_add_attachment(msg, att);
-        lc_attachment_free(att);
-        return;
-    }
-
-    /*
-     * Build a per-event subdirectory under the configured tmpdir so
-     * two messages carrying the same filename don't stomp on each
-     * other.  The event_id already has ':' and '$' characters that
-     * need escaping; sanitize it the same way as the filename.
-     */
-    tmpdir = lc_attachments_config_get_tmpdir(self->attachments_config);
-    {
-        g_autofree gchar *safe_event =
-            sanitize_filename(event_id, "event", NULL);
-        event_dir = g_build_filename(tmpdir, safe_event, NULL);
-    }
-
-    if (g_mkdir_with_parents(event_dir, 0700) != 0) {
-        int saved_errno = errno;
-        g_warning("matrix-channel: cannot create attachment dir '%s': %s",
-                  event_dir, g_strerror(saved_errno));
-        return;
-    }
-
-    dest_path = g_build_filename(event_dir, sanitized, NULL);
-
-    /*
-     * Prefer the authenticated media endpoint (v1.11+) so modern
-     * homeservers work without deprecation warnings.  Older servers
-     * that only support /_matrix/media/v3/download will 404 here --
-     * a future enhancement could try that as a fallback.
-     */
-    enc_server = g_uri_escape_string(server_name, NULL, FALSE);
-    enc_media  = g_uri_escape_string(media_id,    NULL, FALSE);
-    download_url = g_strdup_printf(
-        "%s/_matrix/client/v1/media/download/%s/%s",
-        self->homeserver, enc_server, enc_media);
-
-    g_debug("matrix-channel: downloading attachment '%s' (%"
-            G_GINT64_FORMAT " bytes declared) from %s to %s",
-            sanitized, size, mxc_url, dest_path);
-
-    if (!download_attachment_sync(self, download_url, dest_path,
-                                  max_bytes, &error))
-    {
-        g_warning("matrix-channel: attachment download failed for '%s' "
-                  "in event %s: %s",
-                  sanitized, event_id ? event_id : "(no-id)",
-                  error ? error->message : "unknown error");
-        g_clear_error(&error);
-        /*
-         * Leave the empty subdir in place -- the TTL cleanup will
-         * remove it on the next pass.  No point attaching a
-         * file_path we know doesn't exist.
-         */
-        att = lc_attachment_new((LcAttachmentKind)kind, sanitized,
-                                mime_type, mxc_url, NULL, size);
-        lc_inbound_message_add_attachment(msg, att);
-        lc_attachment_free(att);
-        return;
-    }
-
-    att = lc_attachment_new((LcAttachmentKind)kind, sanitized,
-                            mime_type, mxc_url, dest_path, size);
-    lc_inbound_message_add_attachment(msg, att);
-    lc_attachment_free(att);
-
-    g_info("matrix-channel: attached '%s' (%s) at %s for event %s",
-           sanitized, mime_type ? mime_type : "application/octet-stream",
-           dest_path, event_id ? event_id : "(no-id)");
 }
 
 /* ========================================================================= */
@@ -1929,10 +1755,11 @@ admit_sender(
 /*   - a room with nothing waiting delivers at once, without a queue, which  */
 /*     is the old behaviour for every message that is not a reply.           */
 /*                                                                           */
-/* pending is a count, not a flag, so any other asynchronous step on the     */
-/* receive path (download_attachment_sync is the obvious next one) can join  */
-/* the same item: take a count, start the work, and on completion store the  */
-/* result, drop the count and call inbound_room_drain().                     */
+/* pending is a count, not a flag.  A reply-context fetch and an inbound     */
+/* media download each take one, and flights counts the callbacks that      */
+/* still hold the item.  On completion the callback stores the result,      */
+/* drops the count and calls inbound_room_drain().  The download is that    */
+/* step: the bytes are fetched on a worker, and only this room waits.       */
 /*                                                                           */
 /* Reactions and their removal ride the same queue when their room has       */
 /* something waiting, so they are not handed on ahead of an earlier message. */
@@ -1947,8 +1774,9 @@ admit_sender(
 /* restart therefore fetches again whatever had not been handed on.          */
 /*                                                                           */
 /* Stop.  Disconnect and dispose cancel inbound_cancellable and drop every    */
-/* queued item without delivering it.  An item whose GET is in flight is     */
-/* marked dropped and detached; its callback (which always runs, cancelled)  */
+/* queued item without delivering it.  An item with a reply GET, a reply    */
+/* parse or a media download still in flight is marked dropped and          */
+/* detached; its callback (which always runs, cancelled or not)             */
 /* frees it and touches nothing else, so it is safe after finalize too.  If  */
 /* anything undelivered was dropped, since_token is rewound to the           */
 /* watermark, so the next connect fetches those messages again;              */
@@ -1976,7 +1804,7 @@ typedef struct {
     MatrixInboundBatch *batch;          /* borrowed; NULL if none */
     MatrixInboundKind   kind;
     guint               pending;        /* async steps still running */
-    gboolean            in_flight;      /* a reply GET holds this item */
+    guint               flights;        /* callbacks that still hold it */
     gboolean            dropped;        /* stopped: free, never deliver */
 
     gchar              *room_id;
@@ -1989,12 +1817,26 @@ typedef struct {
                                          * fallback already stripped */
     gboolean            use_reply_to;
     gint64              origin_ts;
-    JsonObject         *content;        /* ref: read by try_attach_media */
+    JsonObject         *content;        /* ref: read by media_prepare */
     gchar              *reply_context;  /* filled in by the GET, or NULL */
+
+    /* Filled by media_prepare and the download callback.  media_attach
+     * stays clear until that callback, except a known-oversize file,
+     * which is URL-only and never starts a download. */
+    gboolean            media_attach;
+    gboolean            media_have_file;
+    gint                media_kind;
+    gchar              *media_filename;
+    gchar              *media_mime;
+    gchar              *media_mxc;
+    gchar              *media_path;
+    gint64              media_size;
 
     /* MATRIX_INBOUND_REACTION */
     LcInboundReaction  *reaction;
 } MatrixInboundItem;
+
+static void media_apply(MatrixInboundItem *item, LcInboundMessage *msg);
 
 static void
 inbound_batch_free(MatrixInboundBatch *batch)
@@ -2017,6 +1859,10 @@ inbound_item_free(MatrixInboundItem *item)
     g_free(item->sender_name);
     g_free(item->body);
     g_clear_pointer(&item->content, json_object_unref);
+    g_free(item->media_filename);
+    g_free(item->media_mime);
+    g_free(item->media_mxc);
+    g_free(item->media_path);
     g_free(item->reply_context);
     g_clear_pointer(&item->reaction, lc_inbound_reaction_free);
     g_free(item);
@@ -2127,8 +1973,9 @@ inbound_item_done(
  * Hands one ready item on.  A message is built here, from the stripped
  * body and the reply context if the GET found one -- with none (failed,
  * timed out, not found) it is the stripped body alone, as it always
- * was.  Media are still attached synchronously here (try_attach_media;
- * see the #298 audit).
+ * was.  Media were prepared before the item was submitted; this only
+ * attaches that result.  The download itself is a flight, not work
+ * done here.
  */
 static void
 inbound_deliver(
@@ -2165,14 +2012,8 @@ inbound_deliver(
             item->origin_ts                             /* timestamp   */
         );
 
-        /*
-         * Inspect content for media message types and, when enabled,
-         * download the bytes to a local tmp path so downstream AI
-         * providers (claude-code, opencode) can Read the file.  The
-         * helper is a no-op when attachments_config is NULL or the
-         * msgtype is not a media type.
-         */
-        try_attach_media(self, item->content, item->event_id, msg);
+        /* Path and metadata were decided before submit.  No I/O. */
+        media_apply(item, msg);
 
         /* The event id is the message's own id: a reaction points at it. */
         lc_inbound_message_set_message_id(msg, item->event_id);
@@ -2300,7 +2141,7 @@ inbound_drop_all(LcMatrixChannel *self)
         while ((item = g_queue_pop_head(queue)) != NULL) {
             undelivered = TRUE;
             item->batch = NULL;
-            if (item->in_flight) {
+            if (item->flights > 0) {
                 item->dropped = TRUE;
                 item->self    = NULL;
             } else {
@@ -2326,15 +2167,84 @@ inbound_drop_all(LcMatrixChannel *self)
     }
 }
 
+static void inbound_flight_done(MatrixInboundItem *item);
+
+typedef struct {
+    gchar *data;
+    gsize  len;
+} ReplyParseJob;
+
+static void
+reply_parse_job_free(gpointer data)
+{
+    ReplyParseJob *job = data;
+
+    if (job == NULL)
+        return;
+    g_free(job->data);
+    g_free(job);
+}
+
+static void
+reply_parse_worker(
+    GTask        *task,
+    gpointer      source,
+    gpointer      task_data,
+    GCancellable *cancellable
+){
+    ReplyParseJob *job = task_data;
+
+    (void)source;
+    (void)cancellable;
+
+    g_task_return_pointer(
+        task,
+        reply_parts_from_data(job->data, job->len),
+        reply_parts_free);
+}
+
+static void
+on_reply_parsed(
+    GObject      *source,
+    GAsyncResult *res,
+    gpointer      user_data
+){
+    MatrixInboundItem *item = user_data;
+    ReplyParts *parts;
+    GError *error = NULL;
+
+    (void)source;
+
+    parts = g_task_propagate_pointer(G_TASK(res), &error);
+    g_clear_error(&error);
+
+    if (item->dropped) {
+        reply_parts_free(parts);
+        inbound_flight_done(item);
+        return;
+    }
+
+    if (parts != NULL) {
+        item->reply_context = reply_context_format(
+            item->self, item->room_id, parts->sender, parts->body);
+        reply_parts_free(parts);
+        if (item->reply_context != NULL)
+            g_debug("matrix-channel: fetched reply context for %s",
+                    item->event_id != NULL ? item->event_id : "(no-id)");
+    }
+
+    inbound_flight_done(item);
+}
+
 /*
  * on_reply_context_read:
  *
- * The GET of the replied-to event finished, one way or another.  A
- * dropped item (stop) is freed and nothing else is touched -- @self may
- * be gone.  Otherwise the context is stored when the body parses into
- * one, and the room is drained; any failure leaves the context NULL,
- * which delivers the stripped body exactly as a failed synchronous
- * fetch did.
+ * The GET of the replied-to event finished.  A dropped item ends its
+ * flight and, if it was the last one, is freed -- @self may be gone.
+ * A body is copied and parsed on a worker; the flight stays taken
+ * until that parse comes back, so the room does not deliver early.
+ * Any failure leaves the context NULL, which delivers the stripped
+ * body exactly as a failed synchronous fetch did.
  */
 static void
 on_reply_context_read(
@@ -2343,36 +2253,42 @@ on_reply_context_read(
     gpointer      user_data
 ){
     MatrixInboundItem *item = user_data;
-    LcMatrixChannel   *self;
-    g_autoptr(GBytes)  body = NULL;
-    g_autoptr(GError)  error = NULL;
+    g_autoptr(GBytes) body = NULL;
+    g_autoptr(GError) error = NULL;
+    ReplyParseJob *job;
+    GTask *task;
+    gsize len = 0;
+    const gchar *data;
 
     body = lc_http_send_and_read_finish(SOUP_SESSION(source), res, &error);
 
-    item->in_flight = FALSE;
     if (item->dropped) {
-        inbound_item_free(item);
+        inbound_flight_done(item);
         return;
     }
-
-    self = item->self;
 
     if (body == NULL) {
         g_debug("matrix-channel: reply context fetch failed: %s",
                 error != NULL ? error->message : "unknown");
-    } else {
-        gsize        len  = 0;
-        const gchar *data = g_bytes_get_data(body, &len);
-
-        item->reply_context = reply_context_from_body(
-            self, item->room_id, data, len);
-        if (item->reply_context != NULL)
-            g_debug("matrix-channel: fetched reply context for %s",
-                    item->event_id != NULL ? item->event_id : "(no-id)");
+        inbound_flight_done(item);
+        return;
     }
 
-    item->pending--;
-    inbound_room_drain(self, item->room_id);
+    data = g_bytes_get_data(body, &len);
+    if (data == NULL || len == 0) {
+        inbound_flight_done(item);
+        return;
+    }
+
+    job = g_new0(ReplyParseJob, 1);
+    job->len = len;
+    job->data = g_malloc(len);
+    memcpy(job->data, data, len);
+
+    task = g_task_new(NULL, NULL, on_reply_parsed, item);
+    g_task_set_task_data(task, job, reply_parse_job_free);
+    g_task_run_in_thread(task, reply_parse_worker);
+    g_object_unref(task);
 }
 
 /*
@@ -2411,7 +2327,7 @@ reply_fetch_start(
     add_auth_headers(self, msg);
 
     item->pending++;
-    item->in_flight = TRUE;
+    item->flights++;
     soup_session_send_and_read_async(
         self->soup, msg,
         G_PRIORITY_DEFAULT,
@@ -2440,6 +2356,549 @@ inbound_emit_reaction(
                             room_id != NULL ? room_id : "", event_id);
     item->reaction = reaction;
     inbound_submit(self, item);
+}
+
+/*
+ * inbound_flight_done:
+ *
+ * One receive-path callback (reply GET, reply-body parse, or media
+ * download) has finished with this item.  pending and flights were
+ * both taken when that step started.  A stop marks the item dropped
+ * and detaches it; the last such callback frees it and must not touch
+ * the channel.  Otherwise the room is drained, which delivers the item
+ * once nothing is still pending.
+ */
+static void
+inbound_flight_done(MatrixInboundItem *item)
+{
+    LcMatrixChannel *self;
+    g_autofree gchar *room = NULL;
+
+    if (item->flights > 0)
+        item->flights--;
+
+    if (item->dropped) {
+        if (item->flights == 0)
+            inbound_item_free(item);
+        return;
+    }
+
+    self = item->self;
+    room = g_strdup(item->room_id);
+    if (item->pending > 0)
+        item->pending--;
+    inbound_room_drain(self, room);
+}
+
+/*
+ * media_apply:
+ *
+ * Attaches what media_prepare stored.  No I/O: the download, the
+ * directory and the file write already finished on a worker, or the
+ * item is URL-only (oversize, or the download failed).  A mkdir
+ * failure leaves media_attach clear, so the message goes out with no
+ * attachment at all, as try_attach_media used to.
+ */
+static void
+media_apply(
+    MatrixInboundItem *item,
+    LcInboundMessage  *msg
+){
+    LcAttachment *att;
+
+    if (!item->media_attach)
+        return;
+
+    att = lc_attachment_new(
+        (LcAttachmentKind)item->media_kind,
+        item->media_filename,
+        item->media_mime,
+        item->media_mxc,
+        item->media_have_file ? item->media_path : NULL,
+        item->media_size);
+    lc_inbound_message_add_attachment(msg, att);
+    lc_attachment_free(att);
+}
+
+/* Result of one media download.  The worker allocates it; the main
+ * callback logs it and frees it.  The worker does not log: it has no
+ * channel, and a dropped channel must not be touched. */
+typedef enum {
+    MEDIA_DL_MKDIR = 1,
+    MEDIA_DL_FAIL  = 2,
+    MEDIA_DL_OK    = 3
+} MediaDlKind;
+
+typedef struct {
+    MediaDlKind kind;
+    gchar      *message;
+} MediaDlResult;
+
+typedef struct {
+    gchar        *download_url;
+    gchar        *dest_path;
+    gchar        *event_dir;
+    gchar        *access_token;
+    gint64        max_bytes;
+    guint         timeout_s;
+} MediaDownloadJob;
+
+static void
+media_dl_result_free(gpointer data)
+{
+    MediaDlResult *result = data;
+
+    if (result == NULL)
+        return;
+    g_free(result->message);
+    g_free(result);
+}
+
+static void
+media_download_job_free(gpointer data)
+{
+    MediaDownloadJob *job = data;
+
+    if (job == NULL)
+        return;
+    g_free(job->download_url);
+    g_free(job->dest_path);
+    g_free(job->event_dir);
+    g_free(job->access_token);
+    g_free(job);
+}
+
+/*
+ * add_bearer:
+ *
+ * Authorization and User-Agent, copied from add_auth_headers without
+ * reading the channel.  The worker must not touch channel fields.
+ */
+static void
+add_bearer(
+    SoupMessage *msg,
+    const gchar *access_token
+){
+    SoupMessageHeaders *headers;
+    g_autofree gchar *auth_value = NULL;
+
+    headers = soup_message_get_request_headers(msg);
+    auth_value = g_strdup_printf("Bearer %s",
+                                 access_token != NULL ? access_token : "");
+    soup_message_headers_replace(headers, "Authorization", auth_value);
+    soup_message_headers_replace(headers, "User-Agent", "LibreClaw/1.0");
+}
+
+/*
+ * media_session_send:
+ *
+ * One GET on a session that belongs to this worker.  @authed adds the
+ * bearer token; a redirect follow-up passes FALSE and sends no
+ * Authorization, matching download_attachment_sync.
+ */
+static gboolean
+media_session_send(
+    SoupSession   *session,
+    const gchar   *url,
+    gboolean       authed,
+    const gchar   *access_token,
+    GCancellable  *cancellable,
+    SoupMessage  **msg_out,
+    GInputStream **stream_out,
+    GError       **error
+){
+    SoupMessage *msg;
+    GInputStream *stream;
+
+    msg = lc_http_message_new(
+        "GET", url,
+        authed ? LC_HTTP_CARRIES_CREDENTIALS : LC_HTTP_NO_CREDENTIALS);
+    if (msg == NULL) {
+        g_set_error(error, G_IO_ERROR, G_IO_ERROR_FAILED,
+                    "failed to build download request for %s", url);
+        return FALSE;
+    }
+
+    if (authed)
+        add_bearer(msg, access_token);
+    else
+        soup_message_headers_replace(
+            soup_message_get_request_headers(msg),
+            "User-Agent", "LibreClaw/1.0");
+
+    stream = soup_session_send(session, msg, cancellable, error);
+    if (stream == NULL) {
+        g_object_unref(msg);
+        return FALSE;
+    }
+
+    *msg_out = msg;
+    *stream_out = stream;
+    return TRUE;
+}
+
+/*
+ * media_write_body:
+ *
+ * Streams @stream into @dest_path, refusing a body over @max_bytes
+ * whether or not Content-Length told the truth.  A partial file is
+ * removed so a failed download is not attached later.
+ */
+static gboolean
+media_write_body(
+    SoupMessage   *msg,
+    GInputStream  *stream,
+    const gchar   *dest_path,
+    gint64         max_bytes,
+    GCancellable  *cancellable,
+    GError       **error
+){
+    g_autoptr(GFile) out_file = NULL;
+    g_autoptr(GFileOutputStream) out_stream = NULL;
+    goffset total_written = 0;
+    guint8 buf[8192];
+    gssize n;
+    goffset content_length;
+
+    content_length = soup_message_headers_get_content_length(
+        soup_message_get_response_headers(msg));
+    if (content_length > 0 && content_length > max_bytes) {
+        g_set_error(error, G_IO_ERROR, G_IO_ERROR_NO_SPACE,
+                    "attachment too large: Content-Length %"
+                    G_GOFFSET_FORMAT " exceeds cap %" G_GINT64_FORMAT,
+                    content_length, max_bytes);
+        return FALSE;
+    }
+
+    out_file = g_file_new_for_path(dest_path);
+    out_stream = g_file_replace(out_file, NULL, FALSE,
+                                G_FILE_CREATE_PRIVATE,
+                                cancellable, error);
+    if (out_stream == NULL)
+        return FALSE;
+
+    while ((n = g_input_stream_read(stream, buf, sizeof(buf),
+                                    cancellable, error)) > 0) {
+        gsize written;
+
+        if ((goffset)total_written + (goffset)n > (goffset)max_bytes) {
+            g_set_error(error, G_IO_ERROR, G_IO_ERROR_NO_SPACE,
+                        "attachment exceeded cap %" G_GINT64_FORMAT
+                        " bytes during download", max_bytes);
+            g_unlink(dest_path);
+            return FALSE;
+        }
+
+        if (!g_output_stream_write_all(G_OUTPUT_STREAM(out_stream),
+                                       buf, (gsize)n,
+                                       &written, cancellable, error)) {
+            g_unlink(dest_path);
+            return FALSE;
+        }
+        total_written += (goffset)written;
+    }
+
+    if (n < 0) {
+        g_unlink(dest_path);
+        return FALSE;
+    }
+
+    if (!g_output_stream_close(G_OUTPUT_STREAM(out_stream),
+                               cancellable, error)) {
+        g_unlink(dest_path);
+        return FALSE;
+    }
+
+    return TRUE;
+}
+
+/*
+ * media_download_worker:
+ *
+ * The whole download, on a GTask thread.  A private main context is
+ * pushed before the SoupSession exists: a session created with no
+ * thread-default binds the process default context, and
+ * soup_session_send would then iterate the channel's loop from this
+ * thread.  Nothing in the job aliases the channel.
+ */
+static void
+media_download_worker(
+    GTask        *task,
+    gpointer      source,
+    gpointer      task_data,
+    GCancellable *cancellable
+){
+    MediaDownloadJob *job = task_data;
+    MediaDlResult *result;
+    GMainContext *context;
+    SoupSession *session = NULL;
+    SoupMessage *msg = NULL;
+    GInputStream *stream = NULL;
+    GError *error = NULL;
+    g_autofree gchar *target = NULL;
+    gboolean ok;
+
+    (void)source;
+
+    result = g_new0(MediaDlResult, 1);
+
+    if (g_mkdir_with_parents(job->event_dir, 0700) != 0) {
+        int saved = errno;
+
+        result->kind = MEDIA_DL_MKDIR;
+        result->message = g_strdup_printf(
+            "cannot create attachment dir '%s': %s",
+            job->event_dir, g_strerror(saved));
+        g_task_return_pointer(task, result, media_dl_result_free);
+        return;
+    }
+
+    context = g_main_context_new();
+    g_main_context_push_thread_default(context);
+
+    if (job->timeout_s == 0)
+        session = soup_session_new();
+    else
+        session = soup_session_new_with_options(
+            "timeout", job->timeout_s,
+            NULL);
+
+    ok = media_session_send(session, job->download_url, TRUE,
+                            job->access_token, cancellable,
+                            &msg, &stream, &error);
+    if (ok) {
+        target = lc_http_redirect_target(msg);
+        if (target != NULL) {
+            g_object_unref(stream);
+            g_object_unref(msg);
+            stream = NULL;
+            msg = NULL;
+            ok = media_session_send(session, target, FALSE, NULL,
+                                    cancellable, &msg, &stream, &error);
+        }
+    }
+
+    if (ok)
+        ok = media_write_body(msg, stream, job->dest_path, job->max_bytes,
+                              cancellable, &error);
+
+    if (stream != NULL)
+        g_object_unref(stream);
+    if (msg != NULL)
+        g_object_unref(msg);
+    if (session != NULL)
+        g_object_unref(session);
+    g_main_context_pop_thread_default(context);
+    g_main_context_unref(context);
+
+    if (!ok) {
+        result->kind = MEDIA_DL_FAIL;
+        result->message = g_strdup(error != NULL ? error->message
+                                                 : "unknown error");
+        g_clear_error(&error);
+    } else {
+        result->kind = MEDIA_DL_OK;
+    }
+
+    g_task_return_pointer(task, result, media_dl_result_free);
+}
+
+static void
+on_media_downloaded(
+    GObject      *source,
+    GAsyncResult *res,
+    gpointer      user_data
+){
+    MatrixInboundItem *item = user_data;
+    MediaDlResult *result;
+    GError *error = NULL;
+
+    (void)source;
+
+    result = g_task_propagate_pointer(G_TASK(res), &error);
+    g_clear_error(&error);
+
+    if (item->dropped) {
+        media_dl_result_free(result);
+        inbound_flight_done(item);
+        return;
+    }
+
+    if (result == NULL) {
+        item->media_attach = TRUE;
+        item->media_have_file = FALSE;
+        inbound_flight_done(item);
+        return;
+    }
+
+    if (result->kind == MEDIA_DL_MKDIR) {
+        g_warning("matrix-channel: %s",
+                  result->message != NULL ? result->message : "mkdir failed");
+    } else if (result->kind == MEDIA_DL_FAIL) {
+        g_warning("matrix-channel: attachment download failed for '%s' "
+                  "in event %s: %s",
+                  item->media_filename != NULL ? item->media_filename
+                                               : "(no-name)",
+                  item->event_id != NULL ? item->event_id : "(no-id)",
+                  result->message != NULL ? result->message
+                                         : "unknown error");
+        item->media_attach = TRUE;
+        item->media_have_file = FALSE;
+    } else {
+        item->media_attach = TRUE;
+        item->media_have_file = TRUE;
+        g_info("matrix-channel: attached '%s' (%s) at %s for event %s",
+               item->media_filename != NULL ? item->media_filename
+                                            : "(no-name)",
+               item->media_mime != NULL ? item->media_mime
+                                       : "application/octet-stream",
+               item->media_path != NULL ? item->media_path : "(no-path)",
+               item->event_id != NULL ? item->event_id : "(no-id)");
+    }
+
+    media_dl_result_free(result);
+    inbound_flight_done(item);
+}
+
+/*
+ * media_prepare:
+ *
+ * The main-thread half of try_attach_media: JSON and string work only.
+ * A download (directory, HTTP, file write) is a flight on @item, taken
+ * before inbound_submit so a later message in this room waits behind
+ * it.  Oversize files attach URL-only metadata and do not start a
+ * download.  Encrypted media and a malformed mxc are skipped.
+ */
+static void
+media_prepare(
+    LcMatrixChannel   *self,
+    MatrixInboundItem *item
+){
+    JsonObject *content;
+    const gchar *msgtype;
+    const gchar *mxc_url;
+    const gchar *filename_raw;
+    const gchar *mime_type = NULL;
+    JsonObject *info;
+    gint64 size = -1;
+    gint kind;
+    g_autofree gchar *server_name = NULL;
+    g_autofree gchar *media_id = NULL;
+    g_autofree gchar *enc_server = NULL;
+    g_autofree gchar *enc_media = NULL;
+    g_autofree gchar *download_url = NULL;
+    g_autofree gchar *sanitized = NULL;
+    g_autofree gchar *dest_path = NULL;
+    g_autofree gchar *event_dir = NULL;
+    gint64 max_bytes;
+    const gchar *tmpdir;
+    MediaDownloadJob *job;
+    GTask *task;
+
+    if (item == NULL || item->content == NULL)
+        return;
+    if (self->attachments_config == NULL ||
+        !lc_attachments_config_get_enabled(self->attachments_config))
+        return;
+
+    content = item->content;
+    msgtype = json_object_get_string_member(content, "msgtype");
+    kind = msgtype_to_attachment_kind(msgtype);
+    if (kind < 0)
+        return;
+
+    if (!json_object_has_member(content, "url") &&
+        json_object_has_member(content, "file")) {
+        g_debug("matrix-channel: skipping encrypted media attachment "
+                "(msgtype=%s, event=%s) -- e2ee media not supported",
+                msgtype, item->event_id != NULL ? item->event_id : "(no-id)");
+        return;
+    }
+
+    mxc_url = json_object_get_string_member(content, "url");
+    if (mxc_url == NULL)
+        return;
+
+    if (!parse_mxc_uri(mxc_url, &server_name, &media_id)) {
+        g_warning("matrix-channel: malformed mxc URI '%s' in event %s",
+                  mxc_url,
+                  item->event_id != NULL ? item->event_id : "(no-id)");
+        return;
+    }
+
+    if (json_object_has_member(content, "info")) {
+        info = json_object_get_object_member(content, "info");
+        if (info != NULL) {
+            mime_type = json_object_get_string_member(info, "mimetype");
+            if (json_object_has_member(info, "size"))
+                size = json_object_get_int_member(info, "size");
+        }
+    }
+
+    filename_raw = json_object_get_string_member(content, "body");
+    sanitized = sanitize_filename(filename_raw, "attachment",
+                                  extension_for_mime(mime_type));
+
+    max_bytes = lc_attachments_config_get_max_size_bytes(
+        self->attachments_config);
+
+    item->media_kind = kind;
+    item->media_filename = g_steal_pointer(&sanitized);
+    item->media_mime = g_strdup(mime_type);
+    item->media_mxc = g_strdup(mxc_url);
+    item->media_size = size;
+
+    if (size > 0 && size > max_bytes) {
+        g_warning("matrix-channel: attachment '%s' in event %s is %"
+                  G_GINT64_FORMAT " bytes, exceeds cap %"
+                  G_GINT64_FORMAT " -- attaching URL only",
+                  item->media_filename,
+                  item->event_id != NULL ? item->event_id : "(no-id)",
+                  size, max_bytes);
+        item->media_attach = TRUE;
+        return;
+    }
+
+    tmpdir = lc_attachments_config_get_tmpdir(self->attachments_config);
+    {
+        g_autofree gchar *safe_event =
+            sanitize_filename(item->event_id, "event", NULL);
+
+        event_dir = g_build_filename(tmpdir, safe_event, NULL);
+    }
+    dest_path = g_build_filename(event_dir, item->media_filename, NULL);
+    item->media_path = g_strdup(dest_path);
+
+    enc_server = g_uri_escape_string(server_name, NULL, FALSE);
+    enc_media = g_uri_escape_string(media_id, NULL, FALSE);
+    download_url = g_strdup_printf(
+        "%s/_matrix/client/v1/media/download/%s/%s",
+        self->homeserver, enc_server, enc_media);
+
+    g_debug("matrix-channel: downloading attachment '%s' (%"
+            G_GINT64_FORMAT " bytes declared) from %s to %s",
+            item->media_filename, size, mxc_url, dest_path);
+
+    if (self->inbound_cancellable == NULL)
+        return;
+
+    job = g_new0(MediaDownloadJob, 1);
+    job->download_url = g_steal_pointer(&download_url);
+    job->dest_path = g_steal_pointer(&dest_path);
+    job->event_dir = g_steal_pointer(&event_dir);
+    job->access_token = g_strdup(self->access_token);
+    job->max_bytes = max_bytes;
+    job->timeout_s = self->http_timeout_s;
+
+    item->pending++;
+    item->flights++;
+
+    task = g_task_new(NULL, self->inbound_cancellable,
+                      on_media_downloaded, item);
+    g_task_set_return_on_cancel(task, FALSE);
+    g_task_set_task_data(task, job, media_download_job_free);
+    g_task_run_in_thread(task, media_download_worker);
+    g_object_unref(task);
 }
 
 /* ========================================================================= */
@@ -2891,6 +3350,10 @@ process_timeline_events(
          */
         admit_sender(self, room_id, sender, TRUE);
 
+        /* A download takes its flight before the item is queued, so
+         * a later message in this room waits behind the file. */
+        media_prepare(self, item);
+
         inbound_submit(self, item);
     }
 }
@@ -3153,13 +3616,12 @@ arm_sync_watchdog(LcMatrixChannel *self)
  * @self: the matrix channel
  *
  * Builds the channel's SoupSession with the configured io-inactivity
- * timeout.  Without one (the libsoup3 default), a network flip during
- * one of the receive path's synchronous sends (download_attachment_sync,
- * the send_and_read callers) would block the whole main loop — sync
- * included — indefinitely.  The reply-context fetch is asynchronous
- * since VENTURE #298; the timeout bounds how long its room waits.  The timeout
- * must exceed the /sync long-poll hold (SYNC_TIMEOUT_MS, 30 s), which
- * legitimately moves no bytes while the server waits for events.
+ * timeout.  Without one (the libsoup3 default), a stalled request
+ * would sit open.  The timeout must exceed the /sync long-poll hold
+ * (SYNC_TIMEOUT_MS, 30 s), which legitimately moves no bytes while
+ * the server waits for events.  Inbound media download and the
+ * reply-context fetch run on a worker; this timeout bounds how long
+ * that room waits, not the main loop.
  */
 static SoupSession *
 create_http_session(LcMatrixChannel *self)
@@ -3186,6 +3648,11 @@ create_http_session(LcMatrixChannel *self)
 static void
 reset_http_session(LcMatrixChannel *self)
 {
+    /* An in-flight /sync parse must not process into the new session
+     * or start a second sync.  The callback sees the new generation
+     * and returns. */
+    self->sync_gen++;
+
     /*
      * Cancel the old cancellable first so any pending async callbacks
      * know to short-circuit.  Orphaned callbacks that do still fire
@@ -3350,12 +3817,83 @@ schedule_reconnect(LcMatrixChannel *self)
         self->reconnect_delay_ms = MAX_RECONNECT_DELAY_MS;
 }
 
+static void
+on_sync_parsed(
+    GObject      *source,
+    GAsyncResult *res,
+    gpointer      user_data
+){
+    LcMatrixChannel *self = LC_MATRIX_CHANNEL(source);
+    JsonBytes *job;
+    JsonNode *root;
+    JsonObject *root_obj;
+    GError *error = NULL;
+
+    (void)user_data;
+
+    job = g_task_get_task_data(G_TASK(res));
+    root = g_task_propagate_pointer(G_TASK(res), &error);
+
+    /*
+     * Disconnect, dispose and a session reset bump sync_gen.  This
+     * completion must not deliver, and must not schedule a reconnect:
+     * the path that bumped the generation owns what happens next.
+     * Parse time is not a network stall; the watchdog was cleared
+     * when the body finished splicing.
+     */
+    if (job == NULL ||
+        self->sync_gen != job->sync_gen ||
+        self->state == LC_CHANNEL_STATE_DISCONNECTED ||
+        self->soup == NULL) {
+        g_clear_error(&error);
+        if (root != NULL)
+            json_node_unref(root);
+        return;
+    }
+
+    if (error != NULL || root == NULL || !JSON_NODE_HOLDS_OBJECT(root)) {
+        g_warning("matrix-channel: failed to parse sync JSON: %s",
+                  error != NULL ? error->message : "not a JSON object");
+        g_clear_error(&error);
+        if (root != NULL)
+            json_node_unref(root);
+        schedule_reconnect(self);
+        return;
+    }
+
+    root_obj = json_node_get_object(root);
+
+    if (json_object_has_member(root_obj, "errcode")) {
+        const gchar *errcode;
+        const gchar *errmsg;
+
+        errcode = json_object_get_string_member(root_obj, "errcode");
+        errmsg = json_object_get_string_member(root_obj, "error");
+        g_warning("matrix-channel: server error: %s: %s",
+                  errcode != NULL ? errcode : "unknown",
+                  errmsg != NULL ? errmsg : "no message");
+        json_node_unref(root);
+        schedule_reconnect(self);
+        return;
+    }
+
+    g_debug("matrix-channel: sync parsed OK, processing events...\n");
+    process_sync_response(self, root_obj);
+    json_node_unref(root);
+
+    self->reconnect_delay_ms = INITIAL_RECONNECT_DELAY_MS;
+    start_sync(self);
+}
+
 /**
  * on_sync_body_spliced:
  *
- * Callback after the entire sync response body has been spliced
- * into a GMemoryOutputStream. Extracts the buffered data, parses
- * it as JSON, and processes the sync response.
+ * Callback after the entire sync response body has been spliced into
+ * a GMemoryOutputStream.  The bytes are stolen and parsed on a worker.
+ * process_sync_response() runs on this context only after that parse
+ * returns, and the next /sync is not started until then, so per-room
+ * order and the delivery watermark stay what #298 defined.  A token
+ * is still persisted only once its batch has settled.
  */
 static void
 on_sync_body_spliced(
@@ -3366,16 +3904,14 @@ on_sync_body_spliced(
     LcMatrixChannel *self = LC_MATRIX_CHANNEL(user_data);
     GError *error = NULL;
     GOutputStream *mem_stream = G_OUTPUT_STREAM(source);
-    g_autoptr(JsonParser) parser = NULL;
-    JsonNode *root_node;
-    JsonObject *root_obj;
-    const gchar *data;
-    gsize data_len;
+    g_autofree gchar *data = NULL;
+    gsize data_len = 0;
+    guint sync_gen;
 
     /*
      * Body read completed one way or another -- disarm the watchdog
-     * we armed in on_sync_response.  If we schedule a reconnect below
-     * schedule_reconnect() clears it again, which is harmless.
+     * we armed in on_sync_response.  Parsing is not a network stall,
+     * so it stays disarmed across the worker.
      */
     clear_sync_watchdog(self);
 
@@ -3396,64 +3932,20 @@ on_sync_body_spliced(
         return;
     }
 
-    /* Close the memory stream so we can read the buffered data */
-    g_output_stream_close(mem_stream, NULL, NULL);
-
-    data = (const gchar *)g_memory_output_stream_get_data(
-        G_MEMORY_OUTPUT_STREAM(mem_stream));
-    data_len = g_memory_output_stream_get_data_size(
-        G_MEMORY_OUTPUT_STREAM(mem_stream));
+    data = steal_memory_stream(mem_stream, &data_len);
+    g_object_unref(mem_stream);
 
     if (data == NULL || data_len == 0) {
         g_warning("matrix-channel: empty sync response");
-        g_object_unref(mem_stream);
         schedule_reconnect(self);
         return;
     }
 
     g_debug("matrix-channel: sync body received (%zu bytes)\n", data_len);
 
-    parser = json_parser_new();
-    if (!json_parser_load_from_data(parser, data, (gssize)data_len, &error)) {
-        g_warning("matrix-channel: failed to parse sync JSON: %s",
-                  error->message);
-        g_error_free(error);
-        g_object_unref(mem_stream);
-        schedule_reconnect(self);
-        return;
-    }
-
-    /* mem_stream data is no longer needed after JSON parsing */
-    g_object_unref(mem_stream);
-
-    root_node = json_parser_get_root(parser);
-    if (root_node == NULL || !JSON_NODE_HOLDS_OBJECT(root_node)) {
-        g_warning("matrix-channel: sync response is not a JSON object");
-        schedule_reconnect(self);
-        return;
-    }
-
-    root_obj = json_node_get_object(root_node);
-
-    /* Check for error responses from the server */
-    if (json_object_has_member(root_obj, "errcode")) {
-        const gchar *errcode = json_object_get_string_member(root_obj, "errcode");
-        const gchar *errmsg = json_object_get_string_member(root_obj, "error");
-        g_warning("matrix-channel: server error: %s: %s",
-                  errcode ? errcode : "unknown",
-                  errmsg ? errmsg : "no message");
-        schedule_reconnect(self);
-        return;
-    }
-
-    g_debug("matrix-channel: sync parsed OK, processing events...\n");
-    process_sync_response(self, root_obj);
-
-    /* Reset reconnect delay on successful sync */
-    self->reconnect_delay_ms = INITIAL_RECONNECT_DELAY_MS;
-
-    /* Chain the next sync request */
-    start_sync(self);
+    sync_gen = self->sync_gen;
+    json_parse_async(G_OBJECT(self), g_steal_pointer(&data), data_len,
+                     sync_gen, on_sync_parsed, NULL);
 }
 
 /**
@@ -3597,63 +4089,282 @@ start_sync(LcMatrixChannel *self)
 /* LcChannel interface: connect                                              */
 /* ========================================================================= */
 
-static void
-lc_matrix_channel_connect_async(
-    LcChannel          *channel,
-    GCancellable       *cancellable,
-    GAsyncReadyCallback cb,
-    gpointer            data
+/*
+ * read_sync_token_contents:
+ *
+ * The bytes of a sync-token file, or NULL when there is no file.
+ * A read error is returned as @warning and is not fatal: the channel
+ * syncs from the beginning, which is what load_sync_token did.  No
+ * channel, so a worker may call it.
+ */
+static gchar *
+read_sync_token_contents(
+    const gchar  *path,
+    gchar       **warning
 ){
-    LcMatrixChannel *self = LC_MATRIX_CHANNEL(channel);
-    g_autoptr(GTask) task = NULL;
+    gchar *contents = NULL;
+    GError *error = NULL;
 
+    if (warning != NULL)
+        *warning = NULL;
+
+    if (path == NULL)
+        return NULL;
+
+    if (!g_file_test(path, G_FILE_TEST_EXISTS))
+        return NULL;
+
+    if (!g_file_get_contents(path, &contents, NULL, &error)) {
+        if (warning != NULL)
+            *warning = g_strdup(error->message);
+        g_clear_error(&error);
+        return NULL;
+    }
+
+    return contents;
+}
+
+/*
+ * apply_sync_token_text:
+ *
+ * Installs a token read off the main context.  Empty text is ignored.
+ */
+static void
+apply_sync_token_text(
+    LcMatrixChannel *self,
+    const gchar     *contents
+){
+    g_autofree gchar *copy = NULL;
+
+    if (contents == NULL)
+        return;
+
+    copy = g_strdup(contents);
+    g_strstrip(copy);
+    if (copy[0] == '\0')
+        return;
+
+    g_free(self->since_token);
+    g_free(self->delivered_token);
+    self->delivered_token = g_strdup(copy);
+    self->since_token = g_steal_pointer(&copy);
+    g_info("matrix-channel: restored sync token from '%s'",
+           self->sync_token_file);
+}
+
+typedef struct {
+    gchar *access_path;
+    gchar *sync_path;
+    guint  connect_gen;
+} CredentialJob;
+
+typedef struct {
+    gchar  *access_token;
+    GError *access_error;
+    gchar  *since;
+    gchar  *sync_warning;
+} CredentialResult;
+
+static void
+credential_job_free(gpointer data)
+{
+    CredentialJob *job = data;
+
+    if (job == NULL)
+        return;
+    g_free(job->access_path);
+    g_free(job->sync_path);
+    g_free(job);
+}
+
+static void
+credential_result_free(gpointer data)
+{
+    CredentialResult *result = data;
+
+    if (result == NULL)
+        return;
+    g_free(result->access_token);
+    g_clear_error(&result->access_error);
+    g_free(result->since);
+    g_free(result->sync_warning);
+    g_free(result);
+}
+
+/*
+ * credential_read_worker:
+ *
+ * Reads the access-token file and the sync-token file.  The delay is
+ * a test seam and runs only here, never on the main context: a sleep
+ * inside connect_async would already be over by the time the caller
+ * could count ticks.
+ */
+static void
+credential_read_worker(
+    GTask        *task,
+    gpointer      source,
+    gpointer      task_data,
+    GCancellable *cancellable
+){
+    CredentialJob *job = task_data;
+    CredentialResult *result;
+    gint delay;
+
+    (void)source;
     (void)cancellable;
 
-    task = g_task_new(self, NULL, cb, data);
-    g_task_set_source_tag(task, lc_matrix_channel_connect_async);
+    delay = g_atomic_int_get(&credential_read_delay_ms);
+    if (delay > 0)
+        g_usleep((gulong)delay * 1000);
 
-    /* If access_token_file is set, read the token from the file */
-    if (self->access_token_file != NULL) {
-        GError *error = NULL;
-        gchar *token;
+    result = g_new0(CredentialResult, 1);
 
-        token = read_access_token_from_file(self->access_token_file, &error);
-        if (token == NULL) {
-            g_task_return_error(task, error);
-            return;
-        }
-
-        g_free(self->access_token);
-        self->access_token = token;
+    if (job->access_path != NULL) {
+        result->access_token = read_access_token_from_file(
+            job->access_path, &result->access_error);
     }
 
-    if (self->access_token == NULL || self->access_token[0] == '\0') {
-        g_task_return_new_error(task, LC_ERROR, LC_ERROR_CHANNEL_AUTH,
-                                "No access token configured for Matrix channel");
-        return;
+    if (job->sync_path != NULL) {
+        result->since = read_sync_token_contents(
+            job->sync_path, &result->sync_warning);
     }
 
-    /* Create the HTTP session */
+    g_task_return_pointer(task, result, credential_result_free);
+}
+
+/*
+ * connect_begin_sync:
+ *
+ * The half of connect that used to run inline, after the token files
+ * have been applied.  CONNECTING is set here, not before the read, so
+ * a failed read does not emit a false transition.
+ */
+static void
+connect_begin_sync(LcMatrixChannel *self)
+{
     self->soup = create_http_session(self);
-
-    /* Create a cancellable for the sync loop */
     self->sync_cancellable = g_cancellable_new();
-
     self->state = LC_CHANNEL_STATE_CONNECTING;
     self->reconnect_delay_ms = INITIAL_RECONNECT_DELAY_MS;
 
     g_debug("matrix-channel: connecting to %s as %s\n",
             self->homeserver, self->user_id);
 
-    /* Restore sync token from previous session (if available) */
-    load_sync_token(self);
-
-    /* Start the initial sync */
     start_sync(self);
+}
 
-    /* The task completes immediately -- actual connection state is tracked
-     * via the "connection-changed" signal emitted from the sync loop */
-    g_task_return_boolean(task, TRUE);
+static void
+on_credentials_read(
+    GObject      *source,
+    GAsyncResult *res,
+    gpointer      user_data
+){
+    LcMatrixChannel *self = LC_MATRIX_CHANNEL(source);
+    GTask *connect_task = user_data;
+    CredentialJob *job;
+    CredentialResult *result;
+    GError *error = NULL;
+
+    job = g_task_get_task_data(G_TASK(res));
+    result = g_task_propagate_pointer(G_TASK(res), &error);
+    g_clear_error(&error);
+
+    if (job == NULL || self->connect_gen != job->connect_gen) {
+        credential_result_free(result);
+        g_task_return_new_error(
+            connect_task, G_IO_ERROR, G_IO_ERROR_CANCELLED,
+            "Matrix connect cancelled");
+        g_object_unref(connect_task);
+        return;
+    }
+
+    if (job->access_path != NULL &&
+        (result == NULL || result->access_token == NULL)) {
+        if (result != NULL && result->access_error != NULL)
+            g_task_return_error(
+                connect_task, g_steal_pointer(&result->access_error));
+        else
+            g_task_return_new_error(
+                connect_task, LC_ERROR, LC_ERROR_CHANNEL_AUTH,
+                "No access token configured for Matrix channel");
+        credential_result_free(result);
+        g_object_unref(connect_task);
+        return;
+    }
+
+    if (result != NULL && result->access_token != NULL) {
+        g_free(self->access_token);
+        self->access_token = g_steal_pointer(&result->access_token);
+    }
+
+    if (self->access_token == NULL || self->access_token[0] == '\0') {
+        credential_result_free(result);
+        g_task_return_new_error(
+            connect_task, LC_ERROR, LC_ERROR_CHANNEL_AUTH,
+            "No access token configured for Matrix channel");
+        g_object_unref(connect_task);
+        return;
+    }
+
+    if (result != NULL && result->sync_warning != NULL)
+        g_warning("matrix-channel: failed to read sync token from '%s': %s",
+                  job->sync_path, result->sync_warning);
+    else if (result != NULL && result->since != NULL)
+        apply_sync_token_text(self, result->since);
+
+    credential_result_free(result);
+    connect_begin_sync(self);
+    g_task_return_boolean(connect_task, TRUE);
+    g_object_unref(connect_task);
+}
+
+static void
+lc_matrix_channel_connect_async(
+    LcChannel           *channel,
+    GCancellable        *cancellable,
+    GAsyncReadyCallback  callback,
+    gpointer             user_data
+){
+    LcMatrixChannel *self = LC_MATRIX_CHANNEL(channel);
+    g_autoptr(GTask) task = NULL;
+
+    (void)cancellable;
+
+    task = g_task_new(self, NULL, callback, user_data);
+    g_task_set_source_tag(task, lc_matrix_channel_connect_async);
+
+    /*
+     * No file to read: the old inline path.  A configured file is
+     * read on a worker, and this task completes only after that, so
+     * the first /sync sees the restored since token.
+     */
+    if (self->access_token_file == NULL && self->sync_token_file == NULL) {
+        if (self->access_token == NULL || self->access_token[0] == '\0') {
+            g_task_return_new_error(
+                task, LC_ERROR, LC_ERROR_CHANNEL_AUTH,
+                "No access token configured for Matrix channel");
+            return;
+        }
+        connect_begin_sync(self);
+        g_task_return_boolean(task, TRUE);
+        return;
+    }
+
+    {
+        CredentialJob *job;
+        GTask *read_task;
+
+        job = g_new0(CredentialJob, 1);
+        job->access_path = g_strdup(self->access_token_file);
+        job->sync_path = g_strdup(self->sync_token_file);
+        job->connect_gen = self->connect_gen;
+
+        read_task = g_task_new(self, NULL, on_credentials_read,
+                               g_steal_pointer(&task));
+        g_task_set_task_data(read_task, job, credential_job_free);
+        g_task_run_in_thread(read_task, credential_read_worker);
+        g_object_unref(read_task);
+    }
 }
 
 static gboolean
@@ -3681,6 +4392,11 @@ lc_matrix_channel_disconnect_async(
     g_autoptr(GTask) task = NULL;
 
     (void)cancellable;
+
+    /* Before cancel, so a parse or a credential read already queued
+     * sees the new generation and does not start another /sync. */
+    self->connect_gen++;
+    self->sync_gen++;
 
     task = g_task_new(self, NULL, cb, data);
     g_task_set_source_tag(task, lc_matrix_channel_disconnect_async);
@@ -5126,6 +5842,9 @@ lc_matrix_channel_dispose(GObject *object)
 {
     LcMatrixChannel *self = LC_MATRIX_CHANNEL(object);
 
+    self->connect_gen++;
+    self->sync_gen++;
+
     /* Cancel any pending sync */
     if (self->sync_cancellable != NULL) {
         g_cancellable_cancel(self->sync_cancellable);
@@ -5248,6 +5967,8 @@ lc_matrix_channel_init(LcMatrixChannel *self)
     self->delivered_events    = g_hash_table_new_full(
         g_str_hash, g_str_equal, g_free, NULL);
     self->token_writer        = NULL;
+    self->sync_gen            = 0;
+    self->connect_gen         = 0;
 }
 
 /* ========================================================================= */
@@ -5662,4 +6383,10 @@ void
 lc_matrix_channel_test_set_token_write_delay(guint delay_ms)
 {
     token_write_delay_ms = delay_ms;
+}
+
+void
+lc_matrix_channel_test_set_credential_read_delay(guint delay_ms)
+{
+    g_atomic_int_set(&credential_read_delay_ms, (gint)delay_ms);
 }

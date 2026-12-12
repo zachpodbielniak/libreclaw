@@ -17,6 +17,9 @@
  *                                      integration tests)
  *   /matrix-channel/reply-context     Asynchronous reply-context fetch,
  *                                     per-room order, stop (VENTURE #298)
+ *   /matrix-channel/receive-offload   Inbound media, /sync parse and
+ *                                     connect file reads stay off the
+ *                                     main context (VENTURE #355)
  */
 
 #include "libreclaw.h"
@@ -1795,6 +1798,8 @@ typedef struct {
     GHashTable   *events;          /* event id -> MockEvent */
     guint         event_hits;      /* GET .../event/... */
     guint         sync_hold_ms;    /* hold an idle /sync this long */
+    guint         download_hits;   /* GET /_matrix/client/v1/media/download */
+    guint         download_delay_ms;
 } MockMatrixServer;
 
 /* What GET /rooms/{room}/event/{event} answers for one event id. */
@@ -2178,6 +2183,42 @@ mock_server_room_event_cb(
 }
 
 /*
+ * Authenticated media download.  delay_ms holds the body so a client
+ * that fetches on its main context stalls there (VENTURE #355).
+ */
+static void
+mock_server_media_download_cb(
+    SoupServer        *server,
+    SoupServerMessage *msg,
+    const char        *path,
+    GHashTable        *query,
+    gpointer           user_data
+){
+    MockMatrixServer *mock = user_data;
+    guint delay;
+    const gchar *body = "PNG!";
+
+    (void)server;
+    (void)path;
+    (void)query;
+
+    g_mutex_lock(&mock->lock);
+    mock->download_hits++;
+    delay = mock->download_delay_ms;
+    g_mutex_unlock(&mock->lock);
+
+    if (delay > 0) {
+        mock_answer_later(msg, delay, 200, body);
+        return;
+    }
+
+    soup_server_message_set_status(msg, 200, NULL);
+    soup_server_message_set_response(
+        msg, "application/octet-stream", SOUP_MEMORY_COPY,
+        body, strlen(body));
+}
+
+/*
  * Answers a held media event and lets the worker thread proceed.
  */
 static void
@@ -2235,6 +2276,10 @@ mock_matrix_server_new(void)
     soup_server_add_handler(mock->server,
                              "/_matrix/client/v3/rooms",
                              mock_server_room_event_cb, mock, NULL);
+
+    soup_server_add_handler(mock->server,
+                             "/_matrix/client/v1/media/download",
+                             mock_server_media_download_cb, mock, NULL);
 
     if (!soup_server_listen_local(
             mock->server, 0,
@@ -4754,6 +4799,431 @@ test_mentions_localpart_and_mxid(void)
     mention_fixture_stop(&fx);
 }
 
+/* ========================================================================= */
+/* /matrix-channel/receive-offload (VENTURE #355)                            */
+/*                                                                           */
+/* Inbound media download, the /sync JSON parse and the connect-time        */
+/* credential reads run off the channel's main context.  The homeserver is  */
+/* threaded, so a client that blocks that context is answered late instead  */
+/* of deadlocking against its own server.  Each case runs in a subprocess   */
+/* with a timeout, so a blocking client fails instead of hanging the suite. */
+/* ========================================================================= */
+
+#define RX355_IMAGE \
+    "{\"type\":\"m.room.message\",\"event_id\":\"$img\"," \
+    "\"sender\":\"@ann:x\",\"content\":{\"msgtype\":\"m.image\"," \
+    "\"body\":\"pic.png\",\"url\":\"mxc://example.com/MEDIA1\"," \
+    "\"info\":{\"mimetype\":\"image/png\",\"size\":4}}}"
+
+#define RX355_AFTER RX298_PLAIN("$txt", "after the picture")
+
+/* Several MB of JSON that is not the message body, so applying the one
+ * event stays cheap once the parse itself is off the main context. */
+#define RX355_PAD_BYTES (32 * 1024 * 1024)
+
+typedef struct {
+    gint  *ticks;
+    gint   stop;
+    gint64 max_stall_us;
+} Rx355Stall;
+
+static gpointer
+rx355_watch_stall(gpointer data)
+{
+    Rx355Stall *stall = data;
+    gint        last;
+    gint64      last_move;
+
+    last = g_atomic_int_get(stall->ticks);
+    last_move = g_get_monotonic_time();
+
+    while (g_atomic_int_get(&stall->stop) == 0) {
+        gint   now_ticks;
+        gint64 now;
+
+        g_usleep(5 * 1000);
+        now_ticks = g_atomic_int_get(stall->ticks);
+        now = g_get_monotonic_time();
+        if (now_ticks != last) {
+            last = now_ticks;
+            last_move = now;
+        } else if (now - last_move > stall->max_stall_us) {
+            stall->max_stall_us = now - last_move;
+        }
+    }
+
+    return NULL;
+}
+
+static gboolean
+rx355_atomic_tick(gpointer data)
+{
+    g_atomic_int_inc((gint *)data);
+    return G_SOURCE_CONTINUE;
+}
+
+static guint
+rx355_download_hits(MockMatrixServer *mock)
+{
+    guint hits;
+
+    g_mutex_lock(&mock->lock);
+    hits = mock->download_hits;
+    g_mutex_unlock(&mock->lock);
+    return hits;
+}
+
+/*
+ * "body|path" for a short message.  A multi-megabyte body is recorded
+ * as a prefix only, so the callback itself does not copy it.
+ */
+static void
+rx355_on_message(LcChannel *channel, LcInboundMessage *m, gpointer data)
+{
+    Rx298Log  *log = data;
+    GPtrArray *atts;
+    const gchar *path = NULL;
+    const gchar *body;
+    guint i;
+
+    UNUSED(channel);
+    body = lc_inbound_message_get_body(m);
+    atts = lc_inbound_message_get_attachments(m);
+    if (atts != NULL && atts->len > 0) {
+        LcAttachment *att = g_ptr_array_index(atts, 0);
+
+        path = lc_attachment_get_file_path(att);
+    }
+
+    if (body != NULL && body[0] == 'a') {
+        gboolean huge = TRUE;
+
+        for (i = 0; i < 64; i++) {
+            if (body[i] != 'a') {
+                huge = FALSE;
+                break;
+            }
+        }
+        if (huge) {
+            g_ptr_array_add(log->log, g_strdup_printf(
+                "BIG|%c|%c", body[0], body[1000]));
+            return;
+        }
+    }
+
+    g_ptr_array_add(log->log, g_strdup_printf(
+        "%s|%s",
+        body != NULL ? body : "",
+        path != NULL ? path : "-"));
+}
+
+static LcMatrixChannel *
+rx355_channel(
+    MockMatrixServer *mock,
+    Rx298Log         *log,
+    const gchar      *tmpdir
+){
+    g_autofree gchar *homeserver = NULL;
+    LcMatrixChannel *ch;
+    LcAttachmentsConfig *cfg;
+
+    homeserver = g_strdup_printf("http://127.0.0.1:%u", mock->port);
+    ch = lc_matrix_channel_new(homeserver, "@bot:x", "syt_token", FALSE);
+    if (tmpdir != NULL) {
+        cfg = lc_attachments_config_new(TRUE, tmpdir, 10, 60);
+        lc_matrix_channel_set_attachments_config(ch, cfg);
+        lc_attachments_config_free(cfg);
+    }
+    g_signal_connect(ch, "message-received",
+                     G_CALLBACK(rx355_on_message), log);
+    return ch;
+}
+
+/*
+ * An image whose bytes take 2 s, then a text message in the same room.
+ * The 50 ms timer keeps firing through the download, the file arrives,
+ * and the text is still delivered after the image.
+ */
+static void
+test_receive_offload_download_child(void)
+{
+    MockMatrixServer *mock = rx298_server();
+    Rx298Log log = { g_ptr_array_new_with_free_func(g_free), 0, 0, 0 };
+    LcMatrixChannel *ch;
+    g_autofree gchar *dir = NULL;
+    g_autofree gchar *row0 = NULL;
+    g_autofree gchar *path = NULL;
+    g_autofree gchar *bytes = NULL;
+    gchar *sep;
+    guint tick_id;
+
+    dir = g_dir_make_tmp("lc-355-XXXXXX", NULL);
+    g_assert_nonnull(dir);
+
+    g_mutex_lock(&mock->lock);
+    mock->download_delay_ms = 2000;
+    g_mutex_unlock(&mock->lock);
+    rx298_queue_sync(mock, RX298_SYNC("b2",
+        RX298_ROOM("!a:x", RX355_IMAGE "," RX355_AFTER)));
+
+    tick_id = g_timeout_add(50, rx298_tick, &log);
+    ch = rx355_channel(mock, &log, dir);
+    lc_channel_connect_async(LC_CHANNEL(ch), NULL, NULL, NULL);
+
+    WAIT_UNTIL(rx355_download_hits(mock) >= 1, 5000);
+    log.ticks = 0;
+    log.last_tick = 0;
+    log.max_gap_us = 0;
+    WAIT_UNTIL(log.log->len >= 2, 10000);
+
+    g_test_message("ticks during the download: %u, longest gap: %"
+                   G_GINT64_FORMAT " ms",
+                   log.ticks, log.max_gap_us / 1000);
+    g_assert_cmpuint(log.ticks, >=, 20);
+    g_assert_cmpint(log.max_gap_us, <, G_USEC_PER_SEC);
+
+    row0 = g_strdup(g_ptr_array_index(log.log, 0));
+    g_assert_true(g_str_has_prefix(row0, "pic.png|"));
+    sep = strchr(row0, '|');
+    g_assert_nonnull(sep);
+    path = g_strdup(sep + 1);
+    g_assert_false(g_str_equal(path, "-"));
+    g_assert_true(g_file_test(path, G_FILE_TEST_EXISTS));
+    g_assert_true(g_file_get_contents(path, &bytes, NULL, NULL));
+    g_assert_cmpstr(bytes, ==, "PNG!");
+    g_assert_cmpstr(g_ptr_array_index(log.log, 1), ==,
+                    "after the picture|-");
+
+    g_source_remove(tick_id);
+    rx298_stop(ch, mock);
+    g_ptr_array_unref(log.log);
+    g_unlink(path);
+    g_rmdir(dir);
+}
+
+static void
+test_receive_offload_download(void)
+{
+    g_test_trap_subprocess(
+        "/matrix-channel/receive-offload/download-keeps-the-loop/child",
+        30 * G_USEC_PER_SEC, G_TEST_SUBPROCESS_INHERIT_STDERR);
+    g_test_trap_assert_passed();
+}
+
+/*
+ * One incremental /sync whose JSON is tens of MB.  A side thread
+ * records the longest stretch with no 50 ms tick.  Parsing that body
+ * on the main context holds the timer; parsing it on a worker does not.
+ */
+static void
+test_receive_offload_large_sync_child(void)
+{
+    MockMatrixServer *mock = rx298_server();
+    Rx298Log log = { g_ptr_array_new_with_free_func(g_free), 0, 0, 0 };
+    LcMatrixChannel *ch;
+    Rx355Stall stall;
+    GThread *watcher;
+    gint ticks = 0;
+    guint tick_id;
+    gchar *pad;
+    GString *body;
+    gchar *sync_body;
+
+    pad = g_malloc(RX355_PAD_BYTES);
+    memset(pad, 'a', RX355_PAD_BYTES);
+    body = g_string_sized_new(RX355_PAD_BYTES + 256);
+    g_string_append(body,
+        "{\"next_batch\":\"b2\",\"rooms\":{\"join\":{"
+        "\"!a:x\":{\"timeline\":{\"events\":[{"
+        "\"type\":\"m.room.message\",\"event_id\":\"$big\","
+        "\"sender\":\"@ann:x\",\"content\":{"
+        "\"msgtype\":\"m.text\",\"body\":\"hello-big\",\"pad\":\"");
+    g_string_append_len(body, pad, RX355_PAD_BYTES);
+    g_string_append(body, "\"}}]}}}}}");
+    g_free(pad);
+    sync_body = g_string_free(body, FALSE);
+    rx298_queue_sync(mock, sync_body);
+    g_free(sync_body);
+
+    stall.ticks = &ticks;
+    stall.stop = 0;
+    stall.max_stall_us = 0;
+    tick_id = g_timeout_add(50, rx355_atomic_tick, &ticks);
+    watcher = g_thread_new("rx355-stall", rx355_watch_stall, &stall);
+
+    ch = rx355_channel(mock, &log, NULL);
+    lc_channel_connect_async(LC_CHANNEL(ch), NULL, NULL, NULL);
+
+    /*
+     * Block in the context instead of WAIT_UNTIL.  That helper sleeps
+     * 10 ms after every iteration, and a multi-megabyte splice needs
+     * one iteration per chunk, so the body never arrives before its
+     * deadline.  The side thread is what records a stall; this loop
+     * only waits for the message.
+     */
+    {
+        gint64 start = g_get_monotonic_time();
+
+        while (log.log->len < 1) {
+            if (g_get_monotonic_time() - start > 30 * G_USEC_PER_SEC)
+                g_error("timed out waiting for the large sync message");
+            g_main_context_iteration(NULL, TRUE);
+        }
+    }
+    g_assert_cmpstr(g_ptr_array_index(log.log, 0), ==, "hello-big|-");
+
+    g_atomic_int_set(&stall.stop, 1);
+    g_thread_join(watcher);
+    g_source_remove(tick_id);
+
+    /*
+     * The 32 MB object parses in well under half a second once it is
+     * off this thread, so ten ticks (half a second) is more than the
+     * work takes.  Two ticks shows the timer ran; the stall bound is
+     * what shows it was not blocked for the parse.
+     */
+    g_test_message("longest stretch without a tick: %"
+                   G_GINT64_FORMAT " ms (ticks %d)",
+                   stall.max_stall_us / 1000, g_atomic_int_get(&ticks));
+    g_assert_cmpint(stall.max_stall_us, <, 200 * 1000);
+    g_assert_cmpint(g_atomic_int_get(&ticks), >=, 2);
+
+    rx298_stop(ch, mock);
+    g_ptr_array_unref(log.log);
+}
+
+static void
+test_receive_offload_large_sync(void)
+{
+    g_test_trap_subprocess(
+        "/matrix-channel/receive-offload/large-sync-keeps-the-loop/child",
+        30 * G_USEC_PER_SEC, G_TEST_SUBPROCESS_INHERIT_STDERR);
+    g_test_trap_assert_passed();
+}
+
+/*
+ * Disconnect once the media GET is in flight.  Nothing is delivered
+ * after stop, and freeing the channel while the worker is still in
+ * the download does not crash.
+ */
+static void
+test_receive_offload_stop_download_child(void)
+{
+    MockMatrixServer *mock = rx298_server();
+    Rx298Log log = { g_ptr_array_new_with_free_func(g_free), 0, 0, 0 };
+    LcMatrixChannel *ch;
+    g_autofree gchar *dir = NULL;
+
+    dir = g_dir_make_tmp("lc-355-XXXXXX", NULL);
+    g_assert_nonnull(dir);
+
+    g_mutex_lock(&mock->lock);
+    mock->download_delay_ms = 2000;
+    g_mutex_unlock(&mock->lock);
+    rx298_queue_sync(mock, RX298_SYNC("b2",
+        RX298_ROOM("!a:x", RX355_IMAGE "," RX355_AFTER)));
+
+    ch = rx355_channel(mock, &log, dir);
+    lc_channel_connect_async(LC_CHANNEL(ch), NULL, NULL, NULL);
+
+    WAIT_UNTIL(rx355_download_hits(mock) >= 1, 5000);
+    lc_channel_disconnect_async(LC_CHANNEL(ch), NULL, NULL, NULL);
+    g_object_unref(ch);
+    drain_main_loop(2500);
+    g_assert_cmpuint(log.log->len, ==, 0);
+
+    mock_matrix_server_free(mock);
+    g_ptr_array_unref(log.log);
+    g_rmdir(dir);
+}
+
+static void
+test_receive_offload_stop_download(void)
+{
+    g_test_trap_subprocess(
+        "/matrix-channel/receive-offload/stop-mid-download/child",
+        30 * G_USEC_PER_SEC, G_TEST_SUBPROCESS_INHERIT_STDERR);
+    g_test_trap_assert_passed();
+}
+
+
+/*
+ * Token files are present and the reader is stalled for a second.
+ * The 50 ms timer keeps firing, and the first /sync asks for the
+ * since token from the file.  No body is queued: a queued initial
+ * sync does not record its since parameter, and the next idle poll
+ * would then record the next_batch it just applied.
+ */
+static void
+test_receive_offload_connect_files_child(void)
+{
+    MockMatrixServer *mock;
+    g_autofree gchar *dir = NULL;
+    g_autofree gchar *access_path = NULL;
+    g_autofree gchar *since_path = NULL;
+    g_autofree gchar *homeserver = NULL;
+    g_autofree gchar *seen = NULL;
+    LcMatrixChannel *ch;
+    Rx355Stall stall;
+    GThread *watcher;
+    gint ticks = 0;
+    guint tick_id;
+
+    dir = g_dir_make_tmp("lc-355-conn-XXXXXX", NULL);
+    g_assert_nonnull(dir);
+    access_path = g_build_filename(dir, "token.json", NULL);
+    since_path = g_build_filename(dir, "since", NULL);
+    g_assert_true(g_file_set_contents(
+        access_path, "{\"access_token\":\"syt_from_file\"}", -1, NULL));
+    g_assert_true(g_file_set_contents(since_path, "saved-batch\n", -1, NULL));
+
+    mock = mock_matrix_server_start_threaded();
+    mock->sync_hold_ms = 200;
+
+    stall.ticks = &ticks;
+    stall.stop = 0;
+    stall.max_stall_us = 0;
+    tick_id = g_timeout_add(50, rx355_atomic_tick, &ticks);
+    watcher = g_thread_new("rx355-conn", rx355_watch_stall, &stall);
+
+    homeserver = g_strdup_printf("http://127.0.0.1:%u", mock->port);
+    ch = lc_matrix_channel_new(homeserver, "@bot:x", NULL, FALSE);
+    g_assert_nonnull(ch);
+    lc_matrix_channel_set_access_token_file(ch, access_path);
+    lc_matrix_channel_set_sync_token_file(ch, since_path);
+    lc_matrix_channel_test_set_credential_read_delay(1000);
+    lc_channel_connect_async(LC_CHANNEL(ch), NULL, NULL, NULL);
+
+    WAIT_UNTIL(mock->last_sync_token != NULL, 5000);
+    seen = g_strdup(mock->last_sync_token);
+    g_assert_cmpstr(seen, ==, "saved-batch");
+
+    g_atomic_int_set(&stall.stop, 1);
+    g_thread_join(watcher);
+    g_source_remove(tick_id);
+    lc_matrix_channel_test_set_credential_read_delay(0);
+
+    g_test_message("connect file read: longest stretch %"
+                   G_GINT64_FORMAT " ms (ticks %d)",
+                   stall.max_stall_us / 1000, g_atomic_int_get(&ticks));
+    g_assert_cmpint(stall.max_stall_us, <, 400 * 1000);
+    g_assert_cmpint(g_atomic_int_get(&ticks), >=, 10);
+
+    rx298_stop(ch, mock);
+    g_unlink(access_path);
+    g_unlink(since_path);
+    g_rmdir(dir);
+}
+
+static void
+test_receive_offload_connect_files(void)
+{
+    g_test_trap_subprocess(
+        "/matrix-channel/receive-offload/connect-files-keep-the-loop/child",
+        30 * G_USEC_PER_SEC, G_TEST_SUBPROCESS_INHERIT_STDERR);
+    g_test_trap_assert_passed();
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -5053,6 +5523,31 @@ main(int argc, char *argv[])
                     test_no_bot_users_no_limit);
     g_test_add_func("/matrix-channel/send/queue-sheds-oldest-when-full",
                     test_send_queue_sheds_oldest_when_full);
+
+    g_test_add_func(
+        "/matrix-channel/receive-offload/download-keeps-the-loop",
+        test_receive_offload_download);
+    g_test_add_func(
+        "/matrix-channel/receive-offload/download-keeps-the-loop/child",
+        test_receive_offload_download_child);
+    g_test_add_func(
+        "/matrix-channel/receive-offload/large-sync-keeps-the-loop",
+        test_receive_offload_large_sync);
+    g_test_add_func(
+        "/matrix-channel/receive-offload/large-sync-keeps-the-loop/child",
+        test_receive_offload_large_sync_child);
+    g_test_add_func(
+        "/matrix-channel/receive-offload/stop-mid-download",
+        test_receive_offload_stop_download);
+    g_test_add_func(
+        "/matrix-channel/receive-offload/stop-mid-download/child",
+        test_receive_offload_stop_download_child);
+    g_test_add_func(
+        "/matrix-channel/receive-offload/connect-files-keep-the-loop",
+        test_receive_offload_connect_files);
+    g_test_add_func(
+        "/matrix-channel/receive-offload/connect-files-keep-the-loop/child",
+        test_receive_offload_connect_files_child);
 
     return g_test_run();
 }
