@@ -826,6 +826,206 @@ handle_chat_reaction(LcClawtillaChannel *self, JsonObject *payload)
     lc_channel_emit_reaction(LC_CHANNEL(self), reaction);
 }
 
+/* ── chat.session_drop: a request answered later ───────────────── */
+
+/*
+ * One chat.session_drop waiting for its answer (Since 0.36.0).  The
+ * channel is held weakly: the app's drop may outlive it.  The queue --
+ * the connection the request came on -- is held strongly, by its own
+ * refcount, so it can be compared with the channel's current one when
+ * the answer is ready: an answer is only sent where it was asked.
+ */
+struct _LcClawtillaSessionDrop {
+    GObject parent_instance;
+
+    GWeakRef    channel;
+    FrameQueue *queue;
+    gchar      *id;
+    gchar      *session_key;
+    gboolean    answered;
+};
+
+G_DEFINE_FINAL_TYPE(LcClawtillaSessionDrop, lc_clawtilla_session_drop,
+                    G_TYPE_OBJECT)
+
+/*
+ * Builds and queues one chat.session_dropped on @self's current
+ * connection.  Always the same shape: {session_key?, dropped, reason?,
+ * error?}.  A failure to queue it is logged.
+ */
+static void
+send_session_dropped(LcClawtillaChannel *self,
+                     const gchar        *id,
+                     const gchar        *session_key,
+                     gboolean            dropped,
+                     const gchar        *reason,
+                     const gchar        *error_message)
+{
+    g_autoptr(JsonObject) answer = json_object_new();
+    g_autoptr(GError) send_error = NULL;
+    g_autofree gchar *what = NULL;
+
+    if (session_key != NULL)
+        json_object_set_string_member(answer, "session_key", session_key);
+    json_object_set_boolean_member(answer, "dropped", dropped);
+    if (!dropped && reason != NULL)
+        json_object_set_string_member(answer, "reason", reason);
+    if (!dropped && error_message != NULL)
+        json_object_set_string_member(answer, "error", error_message);
+
+    /* Queued: a failure to write it is logged under this name. */
+    what = g_strdup_printf("chat.session_dropped for %s",
+                           session_key != NULL ? session_key : "(none)");
+    if (!send_frame_full(self, LC_BRIDGE_FRAME_CHAT_SESSION_DROPPED,
+                         id, answer, NULL, what, &send_error))
+        g_warning("clawtilla: %s not sent: %s", what, send_error->message);
+}
+
+/*
+ * Sends the answer if the channel and the connection the request came
+ * on are both still there.  The one place an answer leaves.
+ */
+static void
+session_drop_answer(LcClawtillaSessionDrop *self,
+                    gboolean                dropped,
+                    const gchar            *reason,
+                    const gchar            *error_message)
+{
+    g_autoptr(LcClawtillaChannel) channel = NULL;
+
+    self->answered = TRUE;
+
+    if (!dropped && reason == NULL)
+        reason = (error_message != NULL) ? LC_SESSION_DROP_FAILED
+                                         : LC_SESSION_DROP_ABSENT;
+
+    channel = g_weak_ref_get(&self->channel);
+    if (channel == NULL) {
+        g_message("clawtilla: chat.session_dropped for %s not sent: the "
+                  "channel is gone (dropped=%s%s%s)", self->session_key,
+                  dropped ? "true" : "false",
+                  dropped ? "" : ", reason=", dropped ? "" : reason);
+        return;
+    }
+    if (channel->queue == NULL || channel->queue != self->queue) {
+        g_message("clawtilla: chat.session_dropped for %s not sent: the "
+                  "connection it was asked on is gone (dropped=%s%s%s)",
+                  self->session_key, dropped ? "true" : "false",
+                  dropped ? "" : ", reason=", dropped ? "" : reason);
+        return;
+    }
+
+    send_session_dropped(channel, self->id, self->session_key, dropped,
+                         reason, error_message);
+}
+
+static void
+lc_clawtilla_session_drop_dispose(GObject *object)
+{
+    LcClawtillaSessionDrop *self = LC_CLAWTILLA_SESSION_DROP(object);
+
+    /* Released without an answer: the daemon still gets one */
+    if (!self->answered) {
+        g_warning("clawtilla: chat.session_drop for %s released without "
+                  "an answer; answering failed", self->session_key);
+        session_drop_answer(self, FALSE, LC_SESSION_DROP_FAILED,
+                            "the session drop ended without an answer");
+    }
+
+    G_OBJECT_CLASS(lc_clawtilla_session_drop_parent_class)->dispose(object);
+}
+
+static void
+lc_clawtilla_session_drop_finalize(GObject *object)
+{
+    LcClawtillaSessionDrop *self = LC_CLAWTILLA_SESSION_DROP(object);
+
+    g_weak_ref_clear(&self->channel);
+    g_clear_pointer(&self->queue, frame_queue_unref);
+    g_free(self->id);
+    g_free(self->session_key);
+
+    G_OBJECT_CLASS(lc_clawtilla_session_drop_parent_class)->finalize(object);
+}
+
+static void
+lc_clawtilla_session_drop_class_init(LcClawtillaSessionDropClass *klass)
+{
+    GObjectClass *object_class = G_OBJECT_CLASS(klass);
+
+    object_class->dispose = lc_clawtilla_session_drop_dispose;
+    object_class->finalize = lc_clawtilla_session_drop_finalize;
+}
+
+static void
+lc_clawtilla_session_drop_init(LcClawtillaSessionDrop *self)
+{
+    g_weak_ref_init(&self->channel, NULL);
+}
+
+/* A request on @channel's current connection. */
+static LcClawtillaSessionDrop *
+session_drop_new(LcClawtillaChannel *channel,
+                 const gchar        *id,
+                 const gchar        *session_key)
+{
+    LcClawtillaSessionDrop *self;
+
+    self = g_object_new(LC_TYPE_CLAWTILLA_SESSION_DROP, NULL);
+    g_weak_ref_set(&self->channel, channel);
+    self->queue = (channel->queue != NULL) ? frame_queue_ref(channel->queue)
+                                           : NULL;
+    self->id = g_strdup(id);
+    self->session_key = g_strdup(session_key);
+    return self;
+}
+
+const gchar *
+lc_clawtilla_session_drop_get_session_key(LcClawtillaSessionDrop *self)
+{
+    g_return_val_if_fail(LC_IS_CLAWTILLA_SESSION_DROP(self), NULL);
+
+    return self->session_key;
+}
+
+const gchar *
+lc_clawtilla_session_drop_get_request_id(LcClawtillaSessionDrop *self)
+{
+    g_return_val_if_fail(LC_IS_CLAWTILLA_SESSION_DROP(self), NULL);
+
+    return self->id;
+}
+
+LcClawtillaChannel *
+lc_clawtilla_session_drop_dup_channel(LcClawtillaSessionDrop *self)
+{
+    g_return_val_if_fail(LC_IS_CLAWTILLA_SESSION_DROP(self), NULL);
+
+    return g_weak_ref_get(&self->channel);
+}
+
+gboolean
+lc_clawtilla_session_drop_is_answered(LcClawtillaSessionDrop *self)
+{
+    g_return_val_if_fail(LC_IS_CLAWTILLA_SESSION_DROP(self), FALSE);
+
+    return self->answered;
+}
+
+void
+lc_clawtilla_session_drop_return(LcClawtillaSessionDrop *self,
+                                 gboolean                dropped,
+                                 const gchar            *reason,
+                                 const GError           *error)
+{
+    g_return_if_fail(LC_IS_CLAWTILLA_SESSION_DROP(self));
+    g_return_if_fail(!self->answered);
+
+    session_drop_answer(self, dropped, dropped ? NULL : reason,
+                        (!dropped && error != NULL) ? error->message
+                                                    : NULL);
+}
+
 /*
  * Answers one chat.session_drop with one chat.session_dropped (Since
  * 0.30.18).  Always exactly one answer, whatever happens, echoing the
@@ -837,18 +1037,18 @@ handle_chat_reaction(LcClawtillaChannel *self, JsonObject *payload)
  * followed by something.  The daemon may forget its own conversations,
  * including the agent-mode main one (`clawtilla:agent`), never a Matrix
  * room's.
+ *
+ * Since 0.36.0 a usable request is handed to the drop function as an
+ * #LcClawtillaSessionDrop and answered whenever that is returned: the
+ * storage write runs off the main loop, and this handler returns at
+ * once.  "invalid" and "unsupported" are still answered here.
  */
 static void
 handle_session_drop(LcClawtillaChannel  *self,
                     const LcBridgeFrame *frame)
 {
-    g_autoptr(JsonObject) answer = json_object_new();
-    g_autoptr(GError) error = NULL;
-    g_autoptr(GError) send_error = NULL;
-    g_autofree gchar *what = NULL;
+    g_autoptr(LcClawtillaSessionDrop) drop = NULL;
     const gchar *session_key = NULL;
-    const gchar *reason = NULL;
-    gboolean     dropped = FALSE;
 
     /* ---- The key: a string, and one of this channel's sessions ---- */
     if (frame->payload != NULL &&
@@ -871,33 +1071,25 @@ handle_session_drop(LcClawtillaChannel  *self,
         g_warning("clawtilla: chat.session_drop without a usable "
                   "session_key ('%s'); refused",
                   session_key != NULL ? session_key : "(none)");
-        reason = "invalid";
-    } else if (self->session_drop_func == NULL) {
-        reason = "unsupported";
-    } else {
-        dropped = self->session_drop_func(self, session_key, &reason,
-                                          &error,
-                                          self->session_drop_data);
-        if (!dropped && reason == NULL)
-            reason = (error != NULL) ? LC_SESSION_DROP_FAILED
-                                     : LC_SESSION_DROP_ABSENT;
+        send_session_dropped(self, frame->id, session_key, FALSE,
+                             "invalid", NULL);
+        return;
     }
 
-    /* ---- The answer ---- */
-    if (session_key != NULL)
-        json_object_set_string_member(answer, "session_key", session_key);
-    json_object_set_boolean_member(answer, "dropped", dropped);
-    if (!dropped && reason != NULL)
-        json_object_set_string_member(answer, "reason", reason);
-    if (!dropped && error != NULL)
-        json_object_set_string_member(answer, "error", error->message);
+    if (self->session_drop_func == NULL) {
+        send_session_dropped(self, frame->id, session_key, FALSE,
+                             "unsupported", NULL);
+        return;
+    }
 
-    /* Queued: a failure to write it is logged under this name. */
-    what = g_strdup_printf("chat.session_dropped for %s",
-                           session_key != NULL ? session_key : "(none)");
-    if (!send_frame_full(self, LC_BRIDGE_FRAME_CHAT_SESSION_DROPPED,
-                         frame->id, answer, NULL, what, &send_error))
-        g_warning("clawtilla: %s not sent: %s", what, send_error->message);
+    /*
+     * The function answers @drop now or later.  Ours is released here;
+     * one the function did not keep, and did not answer, answers
+     * "failed" as it goes.
+     */
+    drop = session_drop_new(self, frame->id, session_key);
+    self->session_drop_func(self, session_key, drop,
+                            self->session_drop_data);
 }
 
 /*

@@ -811,6 +811,462 @@ test_drop_starts_fresh(Fixture *fx, gconstpointer data)
 }
 
 /* ========================================================================= */
+/* Dropping without blocking the main loop (VENTURE #337)                   */
+/* ========================================================================= */
+
+/* One lc_session_manager_drop_async() and what it answered */
+typedef struct {
+    gboolean     done;
+    gboolean     dropped;
+    const gchar *reason;
+    GError      *error;
+    guint        ticks_at_done;
+    guint       *ticks;
+    guint        order;      /* when it finished, from a shared counter */
+    guint       *counter;
+} AsyncDrop;
+
+static void
+on_async_dropped(GObject *source, GAsyncResult *result, gpointer data)
+{
+    AsyncDrop *ad = data;
+
+    ad->dropped = lc_session_manager_drop_finish(LC_SESSION_MANAGER(source),
+                                                 result, &ad->reason,
+                                                 &ad->error);
+    if (ad->ticks != NULL)
+        ad->ticks_at_done = *ad->ticks;
+    if (ad->counter != NULL)
+        ad->order = ++(*ad->counter);
+    ad->done = TRUE;
+}
+
+/* A 10 ms timer on the default context: counts how often it ran */
+static gboolean
+on_tick(gpointer data)
+{
+    guint *ticks = data;
+
+    (*ticks)++;
+    return G_SOURCE_CONTINUE;
+}
+
+static guint
+start_ticker(guint *ticks)
+{
+    *ticks = 0;
+    return g_timeout_add(10, on_tick, ticks);
+}
+
+/*
+ * Starts a drop with the store worker slowed by @delay_ms and checks the
+ * main loop's side of it: the call returns at once, memory has already
+ * changed by then, the answer is not there yet, and the 10 ms timer keeps
+ * firing until it is.
+ */
+static void
+drop_while_ticking(Fixture *fx, const gchar *key, guint delay_ms,
+                   AsyncDrop *ad)
+{
+    guint  ticks = 0;
+    guint  ticker;
+    gint64 start;
+    gint64 took;
+
+    memset(ad, 0, sizeof(*ad));
+    ad->ticks = &ticks;
+
+    lc_session_manager_test_set_store_delay_ms(delay_ms);
+    ticker = start_ticker(&ticks);
+
+    start = g_get_monotonic_time();
+    lc_session_manager_drop_async(fx->mgr, key, NULL, on_async_dropped, ad);
+    took = g_get_monotonic_time() - start;
+
+    /* The storage half is the worker's: the call does not wait for it */
+    g_assert_cmpint(took, <, (gint64)(delay_ms / 2) * 1000);
+    g_assert_false(ad->done);
+    g_assert_null(lc_session_manager_get(fx->mgr, key));
+
+    pump_until(&ad->done);
+    g_source_remove(ticker);
+    lc_session_manager_test_set_store_delay_ms(0);
+
+    /* The loop ran its timer while the answer was on its way */
+    g_assert_cmpuint(ad->ticks_at_done, >=, 5);
+    ad->ticks = NULL;
+}
+
+/*
+ * Dropped, from the database, with the store slowed: the timer keeps
+ * firing, ::session-removed is emitted before the call returns, and the
+ * stored row is gone once the answer arrives.
+ */
+static void
+test_async_dropped_keeps_loop_running(Fixture *fx, gconstpointer data)
+{
+    g_autoptr(GPtrArray) removed = g_ptr_array_new_with_free_func(g_free);
+    g_autoptr(GError) error = NULL;
+    AsyncDrop ad;
+
+    (void)data;
+
+    use_sqlite(fx, fx->mgr);
+    seed(fx->mgr, KEY_A, "sid-a", "session:chief:01a");
+    seed(fx->mgr, KEY_B, "sid-b", "session:chief:01b");
+    g_assert_true(lc_session_manager_save_sessions(fx->mgr, &error));
+    g_assert_no_error(error);
+    g_assert_true(db_restores(fx->db, KEY_A));
+
+    g_signal_connect(fx->mgr, "session-removed", G_CALLBACK(on_removed),
+                     removed);
+    drop_while_ticking(fx, KEY_A, 300, &ad);
+    g_signal_handlers_disconnect_by_data(fx->mgr, removed);
+
+    g_assert_no_error(ad.error);
+    g_assert_true(ad.dropped);
+    g_assert_null(ad.reason);
+    g_assert_cmpuint(removed->len, ==, 1);
+    g_assert_cmpstr(g_ptr_array_index(removed, 0), ==, KEY_A);
+
+    g_assert_false(db_restores(fx->db, KEY_A));
+    g_assert_true(db_restores(fx->db, KEY_B));
+    g_assert_nonnull(lc_session_manager_get(fx->mgr, KEY_B));
+}
+
+/* Absent: nothing in memory or the database; still answered off the loop */
+static void
+test_async_absent(Fixture *fx, gconstpointer data)
+{
+    g_autoptr(GPtrArray) removed = g_ptr_array_new_with_free_func(g_free);
+    AsyncDrop ad;
+
+    (void)data;
+
+    use_sqlite(fx, fx->mgr);
+    g_signal_connect(fx->mgr, "session-removed", G_CALLBACK(on_removed),
+                     removed);
+    drop_while_ticking(fx, KEY_A, 300, &ad);
+    g_signal_handlers_disconnect_by_data(fx->mgr, removed);
+
+    g_assert_no_error(ad.error);
+    g_assert_false(ad.dropped);
+    g_assert_cmpstr(ad.reason, ==, LC_SESSION_DROP_ABSENT);
+    g_assert_cmpuint(removed->len, ==, 0);
+}
+
+/*
+ * Only the database still holds the key (a restart's row, never
+ * restored): dropped, and announced when the worker answers.
+ */
+static void
+test_async_stored_only(Fixture *fx, gconstpointer data)
+{
+    g_autoptr(LcSessionManager) writer = NULL;
+    g_autoptr(GPtrArray) removed = g_ptr_array_new_with_free_func(g_free);
+    g_autoptr(GError) error = NULL;
+    AsyncDrop ad;
+
+    (void)data;
+
+    use_sqlite(fx, fx->mgr);
+    writer = lc_session_manager_new(10, -1, "sonnet", "sys", fx->dir);
+    lc_session_manager_set_database(writer, fx->db);
+    seed(writer, KEY_A, "sid-a", "session:chief:01a");
+    g_assert_true(lc_session_manager_save_sessions(writer, &error));
+    g_assert_no_error(error);
+
+    g_signal_connect(fx->mgr, "session-removed", G_CALLBACK(on_removed),
+                     removed);
+    drop_while_ticking(fx, KEY_A, 200, &ad);
+    g_signal_handlers_disconnect_by_data(fx->mgr, removed);
+
+    g_assert_no_error(ad.error);
+    g_assert_true(ad.dropped);
+    g_assert_cmpuint(removed->len, ==, 1);
+    g_assert_false(db_restores(fx->db, KEY_A));
+}
+
+/*
+ * A storage failure answers "failed" with the database's error.  The
+ * session table is dropped behind the manager's back, so the tombstone
+ * cannot be written.  Memory stays as the drop left it: the session is
+ * not put back.
+ */
+static void
+test_async_database_failure(Fixture *fx, gconstpointer data)
+{
+    g_autoptr(GError) error = NULL;
+    sqlite3 *raw = NULL;
+    AsyncDrop ad;
+
+    (void)data;
+
+    use_sqlite(fx, fx->mgr);
+    seed(fx->mgr, KEY_A, "sid-a", "session:chief:01a");
+    g_assert_true(lc_session_manager_save_sessions(fx->mgr, &error));
+    g_assert_no_error(error);
+
+    g_assert_cmpint(sqlite3_open(fx->db_path, &raw), ==, SQLITE_OK);
+    g_assert_cmpint(sqlite3_exec(raw, "DROP TABLE sessions", NULL, NULL,
+                                 NULL), ==, SQLITE_OK);
+    sqlite3_close(raw);
+
+    /* The memory half announces first (g_info), then storage fails */
+    g_test_expect_message(G_LOG_DOMAIN, G_LOG_LEVEL_INFO,
+                          "*Session dropped*");
+    g_test_expect_message(G_LOG_DOMAIN, G_LOG_LEVEL_WARNING,
+                          "*dropped from memory, but storage failed*");
+    drop_while_ticking(fx, KEY_A, 200, &ad);
+    g_test_assert_expected_messages();
+
+    g_assert_false(ad.dropped);
+    g_assert_cmpstr(ad.reason, ==, LC_SESSION_DROP_FAILED);
+    g_assert_nonnull(ad.error);
+    g_assert_cmpstr(ad.error->message, !=, "");
+    g_clear_error(&ad.error);
+
+    /* Not put back: the key's next message starts a new session */
+    g_assert_null(lc_session_manager_get(fx->mgr, KEY_A));
+}
+
+/*
+ * File mode: sessions.yaml is rewritten on the worker, and a write that
+ * cannot happen answers "failed".  The persist directory is a regular
+ * file, which no user -- root included -- can create sessions.yaml in.
+ */
+static void
+test_async_file(Fixture *fx, gconstpointer data)
+{
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *yaml_path = NULL;
+    g_autofree gchar *yaml = NULL;
+    g_autofree gchar *blocker = NULL;
+    g_autofree gchar *bad_dir = NULL;
+    AsyncDrop ad;
+
+    (void)data;
+
+    lc_session_manager_set_persist_dir(fx->mgr, fx->dir);
+    seed(fx->mgr, KEY_A, "sid-a", "session:chief:01a");
+    seed(fx->mgr, KEY_B, "sid-b", "session:chief:01b");
+    g_assert_true(lc_session_manager_save_sessions(fx->mgr, &error));
+    g_assert_no_error(error);
+
+    drop_while_ticking(fx, KEY_A, 200, &ad);
+    g_assert_no_error(ad.error);
+    g_assert_true(ad.dropped);
+
+    yaml_path = g_build_filename(fx->dir, "sessions.yaml", NULL);
+    g_assert_true(g_file_get_contents(yaml_path, &yaml, NULL, NULL));
+    g_assert_null(strstr(yaml, "sid-a"));
+    g_assert_nonnull(strstr(yaml, "sid-b"));
+
+    /* Now one that cannot be written */
+    blocker = g_build_filename(fx->dir, "not-a-dir", NULL);
+    g_assert_true(g_file_set_contents(blocker, "x", -1, NULL));
+    bad_dir = g_build_filename(blocker, "persist", NULL);
+    lc_session_manager_set_persist_dir(fx->mgr, bad_dir);
+
+    /* The memory half announces first (g_info), then storage fails */
+    g_test_expect_message(G_LOG_DOMAIN, G_LOG_LEVEL_INFO,
+                          "*Session dropped*");
+    g_test_expect_message(G_LOG_DOMAIN, G_LOG_LEVEL_WARNING,
+                          "*dropped from memory, but storage failed*");
+    drop_while_ticking(fx, KEY_B, 200, &ad);
+    g_test_assert_expected_messages();
+
+    g_assert_false(ad.dropped);
+    g_assert_cmpstr(ad.reason, ==, LC_SESSION_DROP_FAILED);
+    g_assert_nonnull(ad.error);
+    g_clear_error(&ad.error);
+    g_assert_null(lc_session_manager_get(fx->mgr, KEY_B));
+}
+
+/* Busy is refused before anything changes, and nothing is queued */
+static void
+test_async_busy(Fixture *fx, gconstpointer data)
+{
+    g_autoptr(GError) error = NULL;
+    AsyncDrop ad = { 0 };
+    LcSession *a;
+
+    (void)data;
+
+    use_sqlite(fx, fx->mgr);
+    a = seed(fx->mgr, KEY_A, "sid-a", "session:chief:01a");
+    g_assert_true(lc_session_manager_save_sessions(fx->mgr, &error));
+    g_assert_no_error(error);
+
+    g_object_ref(a);
+    lc_session_manager_drop_async(fx->mgr, KEY_A, NULL, on_async_dropped,
+                                  &ad);
+    pump_until(&ad.done);
+    g_assert_no_error(ad.error);
+    g_assert_false(ad.dropped);
+    g_assert_cmpstr(ad.reason, ==, LC_SESSION_DROP_BUSY);
+    g_assert_true(lc_session_manager_get(fx->mgr, KEY_A) == a);
+    g_assert_true(db_restores(fx->db, KEY_A));
+    g_object_unref(a);
+}
+
+/* Where a save's callback records when it ran */
+typedef struct {
+    guint    *counter;
+    guint    *order;
+    gboolean *done;
+} SaveMark;
+
+static void
+on_ordered_save(GObject *source, GAsyncResult *result, gpointer data)
+{
+    SaveMark *s = data;
+    GError *error = NULL;
+
+    g_assert_true(lc_session_manager_save_sessions_finish(
+                      LC_SESSION_MANAGER(source), result, &error));
+    g_assert_no_error(error);
+    *s->order = ++(*s->counter);
+    *s->done = TRUE;
+}
+
+/*
+ * The storage half shares the serial store worker with parks and saves,
+ * in the order the main thread queued them.  The worker is held on a
+ * park queued first; the drop and then a save are queued behind it.
+ * Released, the park is written before the drop and the save after it:
+ * the save's snapshot was taken after the drop and does not hold A, and
+ * the tombstone is what the row says at the end.
+ */
+static void
+test_async_ordered_with_park_and_save(Fixture *fx, gconstpointer data)
+{
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *sid = NULL;
+    g_autofree gchar *room = NULL;
+    AsyncDrop ad = { 0 };
+    SaveMark  mark;
+    guint     counter = 0;
+    guint     save_order = 0;
+    gboolean  save_done = FALSE;
+    gboolean  present;
+    gint      active;
+
+    (void)data;
+
+    /* A table of one: B's arrival parks A, and the park is a store job */
+    g_clear_object(&fx->mgr);
+    fx->mgr = lc_session_manager_new(1, -1, "sonnet", "sys", fx->dir);
+    use_sqlite(fx, fx->mgr);
+    seed(fx->mgr, KEY_A, "sid-a", "session:chief:01a");
+    g_assert_true(lc_session_manager_save_sessions(fx->mgr, &error));
+    g_assert_no_error(error);
+
+    lc_session_manager_test_pause_save_worker(TRUE);
+    seed(fx->mgr, KEY_B, "sid-b", "session:chief:01b");
+    g_assert_null(lc_session_manager_get(fx->mgr, KEY_A));
+    lc_session_manager_test_wait_save_worker_paused();
+
+    /* Queued behind the held park: the drop, then a save */
+    ad.counter = &counter;
+    lc_session_manager_drop_async(fx->mgr, KEY_A, NULL, on_async_dropped,
+                                  &ad);
+    mark.counter = &counter;
+    mark.order = &save_order;
+    mark.done = &save_done;
+    lc_session_manager_save_sessions_async(fx->mgr, NULL, on_ordered_save,
+                                           &mark);
+
+    /* Nothing written yet: A's row is still active in the database */
+    g_assert_true(db_restores(fx->db, KEY_A));
+
+    lc_session_manager_test_release_save_worker();
+    pump_until(&ad.done);
+    pump_until(&save_done);
+
+    g_assert_no_error(ad.error);
+    g_assert_true(ad.dropped);
+    g_assert_cmpuint(ad.order, ==, 1);
+    g_assert_cmpuint(save_order, ==, 2);
+
+    /* The drop's tombstone is what is left: inactive and scrubbed */
+    sqlite_row(fx->db_path, KEY_A, &present, &active, &sid, &room);
+    g_assert_true(present);
+    g_assert_cmpint(active, ==, 0);
+    g_assert_cmpstr(sid, ==, "");
+    g_assert_false(db_restores(fx->db, KEY_A));
+    g_assert_true(db_restores(fx->db, KEY_B));
+}
+
+/*
+ * The storage write waits on a lock in the database itself: another
+ * connection holds an exclusive transaction, released by a main-loop
+ * timer 300 ms later.  A drop that wrote on the main thread would sit in
+ * SQLite's busy wait with the loop stopped -- the release could never
+ * run, and the drop would fail after the busy timeout.  Off the loop,
+ * the timer runs, the lock goes, and the drop succeeds.
+ */
+typedef struct {
+    sqlite3  *raw;
+    gboolean  released;
+} Locker;
+
+static gboolean
+release_lock(gpointer data)
+{
+    Locker *locker = data;
+
+    g_assert_cmpint(sqlite3_exec(locker->raw, "COMMIT", NULL, NULL, NULL),
+                    ==, SQLITE_OK);
+    locker->released = TRUE;
+    return G_SOURCE_REMOVE;
+}
+
+static void
+test_async_locked_database_keeps_loop_running(Fixture *fx,
+                                              gconstpointer data)
+{
+    g_autoptr(GError) error = NULL;
+    Locker    locker = { NULL, FALSE };
+    AsyncDrop ad = { 0 };
+    guint     ticks = 0;
+    guint     ticker;
+    gint64    start;
+    gint64    took;
+
+    (void)data;
+
+    use_sqlite(fx, fx->mgr);
+    seed(fx->mgr, KEY_A, "sid-a", "session:chief:01a");
+    g_assert_true(lc_session_manager_save_sessions(fx->mgr, &error));
+    g_assert_no_error(error);
+
+    g_assert_cmpint(sqlite3_open(fx->db_path, &locker.raw), ==, SQLITE_OK);
+    g_assert_cmpint(sqlite3_exec(locker.raw, "BEGIN EXCLUSIVE", NULL, NULL,
+                                 NULL), ==, SQLITE_OK);
+    g_timeout_add(300, release_lock, &locker);
+    ticker = start_ticker(&ticks);
+    ad.ticks = &ticks;
+
+    start = g_get_monotonic_time();
+    lc_session_manager_drop_async(fx->mgr, KEY_A, NULL, on_async_dropped,
+                                  &ad);
+    took = g_get_monotonic_time() - start;
+    g_assert_cmpint(took, <, 150 * 1000);
+    g_assert_false(ad.done);
+
+    pump_until(&ad.done);
+    g_source_remove(ticker);
+    sqlite3_close(locker.raw);
+
+    g_assert_true(locker.released);
+    g_assert_cmpuint(ad.ticks_at_done, >=, 10);
+    g_assert_no_error(ad.error);
+    g_assert_true(ad.dropped);
+    g_assert_false(db_restores(fx->db, KEY_A));
+}
+
+/* ========================================================================= */
 /* main                                                                      */
 /* ========================================================================= */
 
@@ -836,6 +1292,26 @@ main(int argc, char *argv[])
                fixture_teardown);
     g_test_add("/session-drop/starts-fresh", Fixture, NULL,
                fixture_setup, test_drop_starts_fresh, fixture_teardown);
+    g_test_add("/session-drop/async/dropped-keeps-loop-running", Fixture,
+               NULL, fixture_setup, test_async_dropped_keeps_loop_running,
+               fixture_teardown);
+    g_test_add("/session-drop/async/absent", Fixture, NULL,
+               fixture_setup, test_async_absent, fixture_teardown);
+    g_test_add("/session-drop/async/stored-only", Fixture, NULL,
+               fixture_setup, test_async_stored_only, fixture_teardown);
+    g_test_add("/session-drop/async/database-failure", Fixture, NULL,
+               fixture_setup, test_async_database_failure, fixture_teardown);
+    g_test_add("/session-drop/async/file", Fixture, NULL,
+               fixture_setup, test_async_file, fixture_teardown);
+    g_test_add("/session-drop/async/busy", Fixture, NULL,
+               fixture_setup, test_async_busy, fixture_teardown);
+    g_test_add("/session-drop/async/ordered-with-park-and-save", Fixture,
+               NULL, fixture_setup, test_async_ordered_with_park_and_save,
+               fixture_teardown);
+    g_test_add("/session-drop/async/locked-database-keeps-loop-running",
+               Fixture, NULL, fixture_setup,
+               test_async_locked_database_keeps_loop_running,
+               fixture_teardown);
 
     return g_test_run();
 }

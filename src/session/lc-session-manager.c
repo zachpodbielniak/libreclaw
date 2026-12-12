@@ -1592,13 +1592,9 @@ session_archive_drop_key(LcSessionManager *self, const gchar *session_key)
 }
 
 /*
- * lc_session_manager_drop:
- * @self: an #LcSessionManager
- * @session_key: the session to forget
- * @reason: (out) (optional) (transfer none): why nothing was dropped
- * @error: (nullable): return location for a storage #GError
- *
- * See the header.  The order matters in two places.
+ * The memory half of a drop, shared by lc_session_manager_drop() and
+ * lc_session_manager_drop_async().  Runs on the thread that owns the
+ * manager and touches nothing but the hash tables and the archive.
  *
  * The busy check comes before anything is touched, so a refusal changes
  * nothing.  It is the same test eviction uses: a turn running or queued,
@@ -1607,9 +1603,78 @@ session_archive_drop_key(LcSessionManager *self, const gchar *session_key)
  * window would run its turn outside the table, resuming the very
  * conversation it was told to forget.
  *
- * Memory goes before storage.  The live session is freed here, and the
- * CLI session ids of every login it used (LcSession's session_ids) go
- * with it; nothing else holds them.  The database is then scrubbed at a
+ * The live session is freed here, and the CLI session ids of every login
+ * it used (LcSession's session_ids) go with it; nothing else holds them.
+ *
+ * Returns FALSE when the session is busy (nothing changed).  Otherwise
+ * TRUE, with *found saying whether memory held anything under the key
+ * and *archived how many archived conversations went with it.
+ */
+static gboolean
+session_drop_memory(LcSessionManager *self,
+                    const gchar      *session_key,
+                    gboolean         *found,
+                    guint            *archived)
+{
+    LcSession *session;
+
+    *found = FALSE;
+    *archived = 0;
+
+    /* ---- Refuse a session in use, before touching anything ---- */
+    session = lc_session_manager_get(self, session_key);
+    if (session != NULL && !session_is_evictable(session)) {
+        g_message("Session '%s': drop refused, a turn is running or "
+                  "about to", session_key);
+        return FALSE;
+    }
+
+    /* ---- Memory: live, parked, the use stamp and the archive ---- */
+    if (session != NULL) {
+        g_hash_table_remove(self->sessions, session_key);
+        *found = TRUE;
+    }
+    if (g_hash_table_remove(self->parked, session_key))
+        *found = TRUE;
+    if (g_hash_table_remove(self->pending_forks, session_key))
+        *found = TRUE;
+    g_hash_table_remove(self->used, session_key);
+
+    *archived = session_archive_drop_key(self, session_key);
+    if (*archived > 0)
+        *found = TRUE;
+
+    return TRUE;
+}
+
+/*
+ * Announce a drop: the log line, ::session-removed, and a retry for the
+ * waiters, since a slot may have come free.  On the owning thread.
+ */
+static void
+session_drop_announce(LcSessionManager *self,
+                      const gchar      *session_key,
+                      guint             archived)
+{
+    g_info("Session dropped: '%s' (%u archived with it; %u remaining)",
+           session_key, archived, g_hash_table_size(self->sessions));
+    g_signal_emit(self, sm_signals[SIGNAL_SESSION_REMOVED], 0, session_key);
+    /* Its slot is free: a waiter may take it */
+    session_schedule_retry(self);
+}
+
+/*
+ * lc_session_manager_drop:
+ * @self: an #LcSessionManager
+ * @session_key: the session to forget
+ * @reason: (out) (optional) (transfer none): why nothing was dropped
+ * @error: (nullable): return location for a storage #GError
+ *
+ * See the header.  The synchronous form: the storage half runs on the
+ * calling thread, so this must never be called from a main loop.  The
+ * daemon uses lc_session_manager_drop_async().
+ *
+ * Memory goes before storage.  The database is then scrubbed at a
  * generation newer than any save already snapshotted, so a save in
  * flight cannot write the conversation back.  In file mode sessions.yaml
  * is rewritten from what is left in memory.
@@ -1625,11 +1690,10 @@ lc_session_manager_drop(
     const gchar      **reason,
     GError           **error
 ){
-    LcSession *session;
     gboolean   found = FALSE;
     gboolean   stored = FALSE;
     gboolean   ok = TRUE;
-    guint      archived;
+    guint      archived = 0;
 
     if (reason != NULL)
         *reason = NULL;
@@ -1637,30 +1701,11 @@ lc_session_manager_drop(
     g_return_val_if_fail(LC_IS_SESSION_MANAGER(self), FALSE);
     g_return_val_if_fail(session_key != NULL, FALSE);
 
-    /* ---- Refuse a session in use, before touching anything ---- */
-    session = lc_session_manager_get(self, session_key);
-    if (session != NULL && !session_is_evictable(session)) {
-        g_message("Session '%s': drop refused, a turn is running or "
-                  "about to", session_key);
+    if (!session_drop_memory(self, session_key, &found, &archived)) {
         if (reason != NULL)
             *reason = LC_SESSION_DROP_BUSY;
         return FALSE;
     }
-
-    /* ---- Memory: live, parked, the use stamp and the archive ---- */
-    if (session != NULL) {
-        g_hash_table_remove(self->sessions, session_key);
-        found = TRUE;
-    }
-    if (g_hash_table_remove(self->parked, session_key))
-        found = TRUE;
-    if (g_hash_table_remove(self->pending_forks, session_key))
-        found = TRUE;
-    g_hash_table_remove(self->used, session_key);
-
-    archived = session_archive_drop_key(self, session_key);
-    if (archived > 0)
-        found = TRUE;
 
     /* ---- Storage: the database, or sessions.yaml ---- */
     if (self->database != NULL && lc_database_is_open(self->database)) {
@@ -1674,14 +1719,8 @@ lc_session_manager_drop(
         ok = lc_session_manager_save_sessions(self, error);
     }
 
-    if (found) {
-        g_info("Session dropped: '%s' (%u archived with it; %u remaining)",
-               session_key, archived, g_hash_table_size(self->sessions));
-        g_signal_emit(self, sm_signals[SIGNAL_SESSION_REMOVED], 0,
-                      session_key);
-        /* Its slot is free: a waiter may take it */
-        session_schedule_retry(self);
-    }
+    if (found)
+        session_drop_announce(self, session_key, archived);
 
     if (!ok) {
         if (reason != NULL)
@@ -3333,7 +3372,8 @@ apply_db_snapshot(LcSaveSnapshot *snap, GError **error)
 /*                                                                          */
 /* Every session-store read and write except the synchronous save and the  */
 /* synchronous drop is a job on this queue, in the order the owning thread */
-/* queued it.  A pool would let a later save pass a park write.  The       */
+/* queued it -- lc_session_manager_drop_async()'s storage half included.   */
+/* A pool would let a later save pass a park write.  The                   */
 /* worker never touches the manager's hash tables: a save job carries the  */
 /* snapshot already taken, a deactivate carries the key and generation, a  */
 /* load job fills a LoadResult the caller allocated.                       */
@@ -3344,7 +3384,8 @@ typedef enum {
     STORE_JOB_DEACTIVATE,
     STORE_JOB_LOAD,
     STORE_JOB_RENAME,
-    STORE_JOB_BARRIER
+    STORE_JOB_BARRIER,
+    STORE_JOB_DROP
 } StoreJobKind;
 
 /*
@@ -3541,6 +3582,31 @@ store_do_rename(StoreJob *job)
 }
 
 /*
+ * The storage half of lc_session_manager_drop_async() in database mode:
+ * the tombstone at the generation the owning thread allocated.  The task
+ * returns whether there was an active row to drop.
+ */
+static void
+store_do_drop(StoreJob *job)
+{
+    GError  *error = NULL;
+    gboolean existed = FALSE;
+
+    if (!lc_database_drop_session_generation(job->database, job->key,
+                                             job->generation, &existed,
+                                             &error))
+    {
+        if (error == NULL)
+            g_set_error(&error, LC_ERROR, LC_ERROR_DATABASE,
+                        "Could not drop session '%s'", job->key);
+        g_task_return_error(job->task, error);
+        return;
+    }
+
+    g_task_return_boolean(job->task, existed);
+}
+
+/*
  * One job.  Barriers are instant: a drain must not take the one-shot
  * pause or the test delay, or a sync load behind a paused save deadlocks
  * and every idle wait sleeps.
@@ -3568,6 +3634,9 @@ store_execute(StoreJob *job)
         break;
     case STORE_JOB_RENAME:
         store_do_rename(job);
+        break;
+    case STORE_JOB_DROP:
+        store_do_drop(job);
         break;
     case STORE_JOB_BARRIER:
         g_mutex_lock(&job->wait->mu);
@@ -4164,6 +4233,212 @@ lc_session_manager_rename_file_finish(
     g_return_val_if_fail(g_task_is_valid(result, self), FALSE);
 
     return g_task_propagate_boolean(G_TASK(result), error);
+}
+
+/* ========================================================================= */
+/* Dropping one session without blocking                                     */
+/* ========================================================================= */
+
+/*
+ * What a drop knows between its two halves.  Task data of the outer
+ * task (the caller's), owned by it.  Written on the owning thread only:
+ * the worker answers through the inner task instead.
+ */
+typedef struct {
+    gchar       *key;
+    gboolean     found;     /* memory held something under the key */
+    guint        archived;  /* archived conversations that went with it */
+    gboolean     database;  /* the storage half was a database drop */
+    const gchar *reason;    /* LC_SESSION_DROP_* when nothing was dropped */
+} DropState;
+
+static void
+drop_state_free(DropState *state)
+{
+    if (state == NULL)
+        return;
+
+    g_free(state->key);
+    g_free(state);
+}
+
+/*
+ * The storage half has finished on the worker; this runs on the context
+ * lc_session_manager_drop_async() was called from.  @data is the outer
+ * task (a reference, released here).
+ *
+ * A database drop answers whether the store held an active row; a key
+ * known only to storage is announced now, as the synchronous drop does.
+ * A failure answers the outer task with the error and leaves memory as
+ * it is: see lc_session_manager_drop_async() in the header for why.
+ */
+static void
+drop_store_done(GObject *source, GAsyncResult *result, gpointer data)
+{
+    LcSessionManager *self = LC_SESSION_MANAGER(source);
+    g_autoptr(GTask)  outer = (GTask *)data;
+    DropState        *state;
+    GError           *error = NULL;
+    gboolean          stored;
+
+    state = (DropState *)g_task_get_task_data(outer);
+    stored = g_task_propagate_boolean(G_TASK(result), &error);
+
+    if (error != NULL) {
+        g_warning("Session '%s': dropped from memory, but storage failed: "
+                  "%s", state->key, error->message);
+        state->reason = LC_SESSION_DROP_FAILED;
+        g_task_return_error(outer, error);
+        return;
+    }
+
+    /* A save in file mode answers TRUE for "written", not "was there" */
+    if (state->database && stored && !state->found) {
+        state->found = TRUE;
+        session_drop_announce(self, state->key, state->archived);
+    }
+
+    if (!state->found) {
+        state->reason = LC_SESSION_DROP_ABSENT;
+        g_task_return_boolean(outer, FALSE);
+        return;
+    }
+
+    g_task_return_boolean(outer, TRUE);
+}
+
+void
+lc_session_manager_drop_async(
+    LcSessionManager    *self,
+    const gchar         *session_key,
+    GCancellable        *cancellable,
+    GAsyncReadyCallback  callback,
+    gpointer             user_data
+){
+    g_autoptr(GTask) task = NULL;
+    GTask           *inner;
+    DropState       *state;
+    StoreJob        *job;
+
+    g_return_if_fail(LC_IS_SESSION_MANAGER(self));
+    g_return_if_fail(session_key != NULL);
+
+    task = g_task_new(self, cancellable, callback, user_data);
+    g_task_set_source_tag(task, lc_session_manager_drop_async);
+
+    state = g_new0(DropState, 1);
+    state->key = g_strdup(session_key);
+    g_task_set_task_data(task, state, (GDestroyNotify)drop_state_free);
+
+    /* ---- Cancelled before anything is touched: nothing changes ---- */
+    if (g_task_return_error_if_cancelled(task)) {
+        state->reason = LC_SESSION_DROP_FAILED;
+        return;
+    }
+    /*
+     * From here the drop goes to the end: once memory has changed, a
+     * cancel must not turn a finished storage write into an error.
+     */
+    g_task_set_check_cancellable(task, FALSE);
+
+    /* ---- Busy: refused, nothing changes ---- */
+    if (!session_drop_memory(self, session_key, &state->found,
+                             &state->archived))
+    {
+        state->reason = LC_SESSION_DROP_BUSY;
+        g_task_return_boolean(task, FALSE);
+        return;
+    }
+
+    /* ---- Memory is done: announce it now, not after the write ---- */
+    if (state->found)
+        session_drop_announce(self, session_key, state->archived);
+
+    /* ---- Storage: queued on the serial store worker ---- */
+    if (self->database != NULL && lc_database_is_open(self->database)) {
+        /*
+         * The generation is taken here, on the owning thread, after
+         * every snapshot already queued and before any queued later:
+         * the tombstone beats the first and loses to the second, and
+         * the serial queue writes them in that order.
+         */
+        state->database = TRUE;
+        inner = g_task_new(self, NULL, drop_store_done,
+                           g_object_ref(task));
+        g_task_set_source_tag(inner, drop_store_done);
+
+        job = g_new0(StoreJob, 1);
+        job->kind = STORE_JOB_DROP;
+        job->task = inner;
+        job->database = g_object_ref(self->database);
+        job->key = g_strdup(session_key);
+        job->generation = session_bump_generation(self);
+        store_submit(job);
+        return;
+    }
+
+    if (state->found && self->persist_dir != NULL) {
+        /*
+         * File mode: sessions.yaml rewritten from what memory now
+         * holds, the same snapshot-and-queue a save takes.
+         */
+        LcSaveSnapshot *snap;
+
+        snap = lc_save_snapshot_new(self);
+        inner = g_task_new(self, NULL, drop_store_done,
+                           g_object_ref(task));
+        g_task_set_source_tag(inner, drop_store_done);
+        g_task_set_task_data(inner, snap,
+                             (GDestroyNotify)lc_save_snapshot_free);
+
+        job = g_new0(StoreJob, 1);
+        job->kind = STORE_JOB_SAVE;
+        job->task = inner;
+        store_submit(job);
+        return;
+    }
+
+    /* ---- No storage to touch: memory decided it ---- */
+    if (!state->found) {
+        state->reason = LC_SESSION_DROP_ABSENT;
+        g_task_return_boolean(task, FALSE);
+        return;
+    }
+    g_task_return_boolean(task, TRUE);
+}
+
+gboolean
+lc_session_manager_drop_finish(
+    LcSessionManager  *self,
+    GAsyncResult      *result,
+    const gchar      **reason,
+    GError           **error
+){
+    DropState *state;
+    GError    *local = NULL;
+    gboolean   dropped;
+
+    if (reason != NULL)
+        *reason = NULL;
+
+    g_return_val_if_fail(LC_IS_SESSION_MANAGER(self), FALSE);
+    g_return_val_if_fail(g_task_is_valid(result, self), FALSE);
+    g_return_val_if_fail(g_task_get_source_tag(G_TASK(result)) ==
+                         lc_session_manager_drop_async, FALSE);
+
+    state = (DropState *)g_task_get_task_data(G_TASK(result));
+    dropped = g_task_propagate_boolean(G_TASK(result), &local);
+
+    if (local != NULL) {
+        if (reason != NULL)
+            *reason = LC_SESSION_DROP_FAILED;
+        g_propagate_error(error, local);
+        return FALSE;
+    }
+
+    if (!dropped && reason != NULL)
+        *reason = state->reason;
+    return dropped;
 }
 
 /* ========================================================================= */

@@ -13,10 +13,12 @@
  */
 
 #include "libreclaw.h"
+#include "session/lc-session-manager-private.h"
 
 #include <gio/gunixsocketaddress.h>
 #include <glib/gstdio.h>
 #include <json-glib/json-glib.h>
+#include <sqlite3.h>
 #include <string.h>
 
 typedef struct {
@@ -1302,19 +1304,21 @@ test_inbound_session_dir(void)
 
 /* What the drop function in the test was asked, and what it answers */
 typedef struct {
-    guint        calls;
-    gchar       *key;
-    gboolean     dropped;
-    const gchar *reason;
-    gboolean     fail;
+    guint                   calls;
+    gchar                  *key;
+    gboolean                dropped;
+    const gchar            *reason;
+    gboolean                fail;
+    gboolean                later;    /* keep the request, answer nothing */
+    gboolean                discard;  /* answer nothing, keep nothing */
+    LcClawtillaSessionDrop *held;
 } DropProbe;
 
-static gboolean
-probe_drop(LcClawtillaChannel  *channel,
-           const gchar         *session_key,
-           const gchar        **reason,
-           GError             **error,
-           gpointer             user_data)
+static void
+probe_drop(LcClawtillaChannel     *channel,
+           const gchar            *session_key,
+           LcClawtillaSessionDrop *drop,
+           gpointer                user_data)
 {
     DropProbe *probe = user_data;
 
@@ -1323,16 +1327,30 @@ probe_drop(LcClawtillaChannel  *channel,
     probe->calls++;
     g_free(probe->key);
     probe->key = g_strdup(session_key);
+    g_assert_cmpstr(lc_clawtilla_session_drop_get_session_key(drop), ==,
+                    session_key);
+
+    if (probe->later) {
+        g_clear_object(&probe->held);
+        probe->held = g_object_ref(drop);
+        return;
+    }
+    if (probe->discard)
+        return;
 
     if (probe->fail) {
-        g_set_error_literal(error, LC_ERROR, LC_ERROR_DATABASE,
+        g_autoptr(GError) error = NULL;
+
+        g_set_error_literal(&error, LC_ERROR, LC_ERROR_DATABASE,
                             "disk on fire");
-        *reason = LC_SESSION_DROP_FAILED;
-        return FALSE;
+        lc_clawtilla_session_drop_return(drop, FALSE, LC_SESSION_DROP_FAILED,
+                                         error);
+        return;
     }
 
-    *reason = probe->dropped ? NULL : probe->reason;
-    return probe->dropped;
+    lc_clawtilla_session_drop_return(drop, probe->dropped,
+                                     probe->dropped ? NULL : probe->reason,
+                                     NULL);
 }
 
 static gboolean
@@ -1467,6 +1485,362 @@ test_session_drop_is_answered(void)
     g_assert_false(json_object_has_member(answer, "session_key"));
     json_object_unref(answer);
     g_assert_cmpuint(probe.calls, ==, 0);
+
+    g_free(probe.key);
+    fixture_teardown(&fixture);
+}
+
+static gboolean
+on_drop_tick(gpointer data)
+{
+    (*(guint *)data)++;
+    return G_SOURCE_CONTINUE;
+}
+
+/*
+ * The answer may come after the drop function has returned (VENTURE
+ * #337): the request is held, nothing is sent while it is, a 10 ms timer
+ * keeps firing, and the answer -- when it is given -- echoes the
+ * request's envelope id.  Exactly once: a second return is refused.
+ */
+static void
+test_session_drop_answered_later(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(LcClawtillaChannel) channel = NULL;
+    g_autoptr(JsonObject) hello = NULL;
+    g_autoptr(JsonObject) envelope = NULL;
+    g_autofree gchar *kind = NULL;
+    g_autofree gchar *frame = NULL;
+    g_autoptr(GError) error = NULL;
+    DropProbe probe = { 0 };
+    JsonObject *answer;
+    guint ticks = 0;
+    guint ticker;
+    gint64 until;
+
+    fixture_setup(&fixture);
+
+    channel = lc_clawtilla_channel_new(fixture.socket_path, "chief");
+    lc_channel_connect_async(LC_CHANNEL(channel), NULL, NULL, NULL);
+    g_assert_true(pump_until(have_connection, &fixture, 2000));
+    hello = read_frame(&fixture, NULL);
+
+    probe.later = TRUE;
+    lc_clawtilla_channel_set_session_drop_func(channel, probe_drop, &probe,
+                                               NULL);
+
+    frame = g_strdup_printf("{\"v\":1,\"kind\":\"chat.session_drop\","
+                            "\"id\":\"late-1\",\"payload\":"
+                            "{\"session_key\":\"%s\"}}",
+                            "clawtilla:session:chief:01a:operator");
+    write_frame(&fixture, frame);
+
+    /* Running the loop for 200 ms: the request arrives, nothing answers */
+    ticker = g_timeout_add(10, on_drop_tick, &ticks);
+    until = g_get_monotonic_time() + 200 * 1000;
+    while (g_get_monotonic_time() < until) {
+        g_main_context_iteration(NULL, FALSE);
+        g_usleep(1000);
+    }
+    g_assert_cmpuint(probe.calls, ==, 1);
+    g_assert_nonnull(probe.held);
+    g_assert_false(lc_clawtilla_session_drop_is_answered(probe.held));
+    g_assert_cmpstr(lc_clawtilla_session_drop_get_request_id(probe.held),
+                    ==, "late-1");
+    g_assert_false(have_input(&fixture));
+    g_assert_cmpuint(ticks, >=, 5);
+    g_source_remove(ticker);
+
+    /* Answered now: one frame, the request's id, the same shape */
+    g_set_error_literal(&error, LC_ERROR, LC_ERROR_DATABASE, "disk on fire");
+    lc_clawtilla_session_drop_return(probe.held, FALSE, NULL, error);
+    g_assert_true(lc_clawtilla_session_drop_is_answered(probe.held));
+    g_assert_true(pump_until(have_input, &fixture, 2000));
+    envelope = read_frame(&fixture, &kind);
+    g_assert_cmpstr(kind, ==, "chat.session_dropped");
+    g_assert_cmpstr(json_object_get_string_member(envelope, "id"), ==,
+                    "late-1");
+    answer = json_object_get_object_member(envelope, "payload");
+    g_assert_false(json_object_get_boolean_member(answer, "dropped"));
+    g_assert_cmpstr(json_object_get_string_member(answer, "reason"), ==,
+                    "failed");
+    g_assert_cmpstr(json_object_get_string_member(answer, "error"), ==,
+                    "disk on fire");
+    g_assert_cmpstr(json_object_get_string_member(answer, "session_key"), ==,
+                    "clawtilla:session:chief:01a:operator");
+
+    /* Once only */
+    g_test_expect_message(G_LOG_DOMAIN, G_LOG_LEVEL_CRITICAL,
+                          "*!self->answered*");
+    lc_clawtilla_session_drop_return(probe.held, TRUE, NULL, NULL);
+    g_test_assert_expected_messages();
+
+    g_clear_object(&probe.held);
+    g_free(probe.key);
+    fixture_teardown(&fixture);
+}
+
+/*
+ * A request the drop function neither answered nor kept is answered
+ * "failed" as it is released, so the daemon is never left waiting.
+ */
+static void
+test_session_drop_released_unanswered(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(LcClawtillaChannel) channel = NULL;
+    g_autoptr(JsonObject) hello = NULL;
+    DropProbe probe = { 0 };
+    JsonObject *answer;
+
+    fixture_setup(&fixture);
+
+    channel = lc_clawtilla_channel_new(fixture.socket_path, "chief");
+    lc_channel_connect_async(LC_CHANNEL(channel), NULL, NULL, NULL);
+    g_assert_true(pump_until(have_connection, &fixture, 2000));
+    hello = read_frame(&fixture, NULL);
+
+    probe.discard = TRUE;
+    lc_clawtilla_channel_set_session_drop_func(channel, probe_drop, &probe,
+                                               NULL);
+
+    g_test_expect_message(G_LOG_DOMAIN, G_LOG_LEVEL_WARNING,
+                          "*released without an answer*");
+    answer = drop_round_trip(&fixture, "lost-1",
+        "{\"session_key\":\"clawtilla:session:chief:01a:operator\"}");
+    g_test_assert_expected_messages();
+    g_assert_false(json_object_get_boolean_member(answer, "dropped"));
+    g_assert_cmpstr(json_object_get_string_member(answer, "reason"), ==,
+                    "failed");
+    g_assert_true(json_object_has_member(answer, "error"));
+    json_object_unref(answer);
+
+    g_free(probe.key);
+    fixture_teardown(&fixture);
+}
+
+/*
+ * The app's shape, end to end (VENTURE #337): the drop function starts
+ * lc_session_manager_drop_async() on a real manager over SQLite and
+ * answers from its callback, with the store worker slowed to 250 ms.
+ * The 10 ms timer keeps firing until each answer arrives, and the
+ * answers are right: dropped, absent, and -- with the session table gone
+ * behind the manager's back -- failed with the database's error.
+ */
+typedef struct {
+    LcSessionManager *mgr;
+} ManagerDrop;
+
+static void
+on_manager_dropped(GObject *source, GAsyncResult *result, gpointer data)
+{
+    g_autoptr(LcClawtillaSessionDrop) drop = data;
+    g_autoptr(GError) error = NULL;
+    const gchar *reason = NULL;
+    gboolean dropped;
+
+    dropped = lc_session_manager_drop_finish(LC_SESSION_MANAGER(source),
+                                             result, &reason, &error);
+    lc_clawtilla_session_drop_return(drop, dropped, reason, error);
+}
+
+static void
+manager_drop(LcClawtillaChannel     *channel,
+             const gchar            *session_key,
+             LcClawtillaSessionDrop *drop,
+             gpointer                user_data)
+{
+    ManagerDrop *md = user_data;
+
+    (void)channel;
+    lc_session_manager_drop_async(md->mgr, session_key, NULL,
+                                  on_manager_dropped, g_object_ref(drop));
+}
+
+/*
+ * Sends one chat.session_drop and pumps until its answer, counting the
+ * 10 ms timer's runs from the request to the answer.
+ */
+static JsonObject *
+drop_round_trip_ticking(Fixture *fixture, const gchar *id, const gchar *key,
+                        guint *ticks_out)
+{
+    g_autofree gchar *frame = NULL;
+    g_autofree gchar *kind = NULL;
+    g_autoptr(JsonObject) envelope = NULL;
+    guint ticks = 0;
+    guint ticker;
+
+    frame = g_strdup_printf("{\"v\":1,\"kind\":\"chat.session_drop\","
+                            "\"id\":\"%s\",\"payload\":"
+                            "{\"session_key\":\"%s\"}}", id, key);
+    ticker = g_timeout_add(10, on_drop_tick, &ticks);
+    write_frame(fixture, frame);
+    g_assert_true(pump_until(have_input, fixture, 5000));
+    g_source_remove(ticker);
+    *ticks_out = ticks;
+
+    envelope = read_frame(fixture, &kind);
+    g_assert_cmpstr(kind, ==, "chat.session_dropped");
+    g_assert_cmpstr(json_object_get_string_member(envelope, "id"), ==, id);
+    return json_object_ref(json_object_get_object_member(envelope,
+                                                         "payload"));
+}
+
+static void
+test_session_drop_from_the_manager_keeps_loop_running(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(LcClawtillaChannel) channel = NULL;
+    g_autoptr(JsonObject) hello = NULL;
+    g_autoptr(LcSessionManager) mgr = NULL;
+    g_autoptr(LcDatabase) db = NULL;
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *db_path = NULL;
+    ManagerDrop md;
+    JsonObject *answer;
+    LcSession  *session;
+    sqlite3    *raw = NULL;
+    guint       ticks = 0;
+    const gchar *key_a = "clawtilla:session:chief:01a:operator";
+    const gchar *key_b = "clawtilla:session:chief:01b:operator";
+
+    fixture_setup(&fixture);
+
+    db_path = g_build_filename(fixture.dir, "libreclaw.db", NULL);
+    db = LC_DATABASE(lc_sqlite_database_new());
+    g_assert_true(lc_database_open(db, db_path, &error));
+    g_assert_no_error(error);
+    mgr = lc_session_manager_new(10, -1, "sonnet", "sys", fixture.dir);
+    lc_session_manager_set_database(mgr, db);
+    session = lc_session_manager_get_or_create(mgr, key_a);
+    lc_session_set_ai_session_id(session, "sid-a");
+    session = lc_session_manager_get_or_create(mgr, key_b);
+    lc_session_set_ai_session_id(session, "sid-b");
+    g_assert_true(lc_session_manager_save_sessions(mgr, &error));
+    g_assert_no_error(error);
+
+    channel = lc_clawtilla_channel_new(fixture.socket_path, "chief");
+    lc_channel_connect_async(LC_CHANNEL(channel), NULL, NULL, NULL);
+    g_assert_true(pump_until(have_connection, &fixture, 2000));
+    hello = read_frame(&fixture, NULL);
+
+    md.mgr = mgr;
+    lc_clawtilla_channel_set_session_drop_func(channel, manager_drop, &md,
+                                               NULL);
+    lc_session_manager_test_set_store_delay_ms(250);
+
+    /* Dropped */
+    answer = drop_round_trip_ticking(&fixture, "m1", key_a, &ticks);
+    g_assert_true(json_object_get_boolean_member(answer, "dropped"));
+    g_assert_false(json_object_has_member(answer, "reason"));
+    g_assert_cmpuint(ticks, >=, 5);
+    g_assert_null(lc_session_manager_get(mgr, key_a));
+    json_object_unref(answer);
+
+    /* Absent: the same key again */
+    answer = drop_round_trip_ticking(&fixture, "m2", key_a, &ticks);
+    g_assert_false(json_object_get_boolean_member(answer, "dropped"));
+    g_assert_cmpstr(json_object_get_string_member(answer, "reason"), ==,
+                    "absent");
+    g_assert_false(json_object_has_member(answer, "error"));
+    g_assert_cmpuint(ticks, >=, 5);
+    json_object_unref(answer);
+
+    /* Failed: the table is gone, the error says so */
+    g_assert_cmpint(sqlite3_open(db_path, &raw), ==, SQLITE_OK);
+    g_assert_cmpint(sqlite3_exec(raw, "DROP TABLE sessions", NULL, NULL,
+                                 NULL), ==, SQLITE_OK);
+    sqlite3_close(raw);
+    /* The memory half announces first (g_info), then storage fails */
+    g_test_expect_message(G_LOG_DOMAIN, G_LOG_LEVEL_INFO,
+                          "*Session dropped*");
+    g_test_expect_message(G_LOG_DOMAIN, G_LOG_LEVEL_WARNING,
+                          "*dropped from memory, but storage failed*");
+    answer = drop_round_trip_ticking(&fixture, "m3", key_b, &ticks);
+    g_test_assert_expected_messages();
+    g_assert_false(json_object_get_boolean_member(answer, "dropped"));
+    g_assert_cmpstr(json_object_get_string_member(answer, "reason"), ==,
+                    "failed");
+    g_assert_nonnull(json_object_get_string_member(answer, "error"));
+    g_assert_cmpuint(ticks, >=, 5);
+    json_object_unref(answer);
+
+    lc_session_manager_test_set_store_delay_ms(0);
+    g_clear_object(&channel);
+    g_clear_object(&mgr);
+    lc_database_close(db);
+    {
+        g_autofree gchar *wal = g_strconcat(db_path, "-wal", NULL);
+        g_autofree gchar *shm = g_strconcat(db_path, "-shm", NULL);
+        g_autofree gchar *yaml = g_build_filename(fixture.dir,
+                                                  "sessions.yaml", NULL);
+
+        g_unlink(db_path);
+        g_unlink(wal);
+        g_unlink(shm);
+        g_unlink(yaml);
+    }
+    fixture_teardown(&fixture);
+}
+
+/*
+ * The channel is finalized while a drop is still running: the request
+ * holds it only weakly, so answering afterwards touches nothing and
+ * sends nothing.  The same for a connection that went away and came
+ * back -- the answer is not put on a connection that never asked.
+ */
+static void
+test_session_drop_channel_gone_mid_drop(void)
+{
+    Fixture fixture = { 0 };
+    LcClawtillaChannel *channel;
+    g_autoptr(JsonObject) hello = NULL;
+    g_autofree gchar *frame = NULL;
+    DropProbe probe = { 0 };
+
+    fixture_setup(&fixture);
+
+    channel = lc_clawtilla_channel_new(fixture.socket_path, "chief");
+    lc_channel_connect_async(LC_CHANNEL(channel), NULL, NULL, NULL);
+    g_assert_true(pump_until(have_connection, &fixture, 2000));
+    hello = read_frame(&fixture, NULL);
+
+    probe.later = TRUE;
+    lc_clawtilla_channel_set_session_drop_func(channel, probe_drop, &probe,
+                                               NULL);
+
+    frame = g_strdup_printf("{\"v\":1,\"kind\":\"chat.session_drop\","
+                            "\"id\":\"gone-1\",\"payload\":"
+                            "{\"session_key\":\"%s\"}}",
+                            "clawtilla:session:chief:01a:operator");
+    write_frame(&fixture, frame);
+    while (probe.held == NULL) {
+        g_main_context_iteration(NULL, FALSE);
+        g_usleep(1000);
+    }
+
+    {
+        LcClawtillaChannel *dup;
+
+        dup = lc_clawtilla_session_drop_dup_channel(probe.held);
+        g_assert_true(dup == channel);
+        g_object_unref(dup);
+    }
+
+    /* The channel goes; the request does not keep it */
+    g_object_add_weak_pointer(G_OBJECT(channel), (gpointer *)&channel);
+    g_object_unref(channel);
+    while (g_main_context_iteration(NULL, FALSE))
+        ;
+    g_assert_null(channel);
+    g_assert_null(lc_clawtilla_session_drop_dup_channel(probe.held));
+
+    /* Answered into nothing: no crash, nothing sent, marked answered */
+    lc_clawtilla_session_drop_return(probe.held, TRUE, NULL, NULL);
+    g_assert_true(lc_clawtilla_session_drop_is_answered(probe.held));
+    g_clear_object(&probe.held);
 
     g_free(probe.key);
     fixture_teardown(&fixture);
@@ -2391,6 +2765,14 @@ main(int argc, char *argv[])
                     test_inbound_session_key);
     g_test_add_func("/clawtilla-channel/session-drop",
                     test_session_drop_is_answered);
+    g_test_add_func("/clawtilla-channel/session-drop/answered-later",
+                    test_session_drop_answered_later);
+    g_test_add_func("/clawtilla-channel/session-drop/released-unanswered",
+                    test_session_drop_released_unanswered);
+    g_test_add_func("/clawtilla-channel/session-drop/channel-gone-mid-drop",
+                    test_session_drop_channel_gone_mid_drop);
+    g_test_add_func("/clawtilla-channel/session-drop/from-the-manager-keeps-loop-running",
+                    test_session_drop_from_the_manager_keeps_loop_running);
     g_test_add_func("/clawtilla-channel/session-fork-unsupported",
                     test_session_fork_unsupported);
     g_test_add_func("/clawtilla-channel/session-fork",

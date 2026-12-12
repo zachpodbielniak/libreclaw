@@ -324,6 +324,10 @@ lc_session_manager_remove(
  *
  * Emits #LcSessionManager::session-removed when something was dropped.
  *
+ * The storage half -- the database statements or the sessions.yaml
+ * rewrite -- runs on the calling thread and blocks it.  Never call this
+ * from a main loop: use lc_session_manager_drop_async() there.
+ *
  * Returns: %TRUE if a session was dropped
  *
  * Since: 0.30.18
@@ -332,6 +336,83 @@ gboolean
 lc_session_manager_drop(
     LcSessionManager  *self,
     const gchar       *session_key,
+    const gchar      **reason,
+    GError           **error
+);
+
+/**
+ * lc_session_manager_drop_async:
+ * @self: an #LcSessionManager
+ * @session_key: the session to forget
+ * @cancellable: (nullable): a #GCancellable, or %NULL.  Checked once,
+ *   before anything changes; a drop that has started is never cancelled
+ * @callback: (scope async) (closure user_data): called on the calling
+ *   thread's thread-default main context when the drop has finished
+ * @user_data: user data for @callback
+ *
+ * Forgets one session as lc_session_manager_drop() does, without
+ * blocking the caller on storage.  Call it on the thread that owns
+ * @self.
+ *
+ * Before this returns, on the calling thread and touching only memory:
+ * a session in use is refused (%LC_SESSION_DROP_BUSY, nothing changed);
+ * otherwise the live session, a parked conversation, a pending fork and
+ * every archived conversation under the key leave memory, and
+ * #LcSessionManager::session-removed is emitted if any of them was
+ * there.
+ *
+ * The storage half is then queued on the one serial session-store
+ * worker that writes parks, archives, closes and saves: the database
+ * tombstone at a generation taken now, or -- in file mode, when memory
+ * held the key -- a sessions.yaml rewrite from what memory now holds.
+ * A park or save queued before this call is written before the drop; a
+ * save queued after it is written after it and does not see the
+ * dropped session.  A key that only storage still held is announced
+ * with #LcSessionManager::session-removed when the worker answers.
+ *
+ * When the storage half fails, the session stays out of memory and the
+ * drop finishes with %LC_SESSION_DROP_FAILED and the error.  Memory is
+ * not put back: the live #LcSession, and the CLI session ids it held,
+ * have been freed, and a message for the key may already have started a
+ * new session in its place, which a restore would overwrite.  The
+ * stored copy may still be there.  In database mode another drop of
+ * the key removes it, and in file mode the next save rewrites
+ * sessions.yaml from memory without it.
+ *
+ * Since: 0.36.0
+ */
+void
+lc_session_manager_drop_async(
+    LcSessionManager    *self,
+    const gchar         *session_key,
+    GCancellable        *cancellable,
+    GAsyncReadyCallback  callback,
+    gpointer             user_data
+);
+
+/**
+ * lc_session_manager_drop_finish:
+ * @self: an #LcSessionManager
+ * @result: the #GAsyncResult given to the callback
+ * @reason: (out) (optional) (transfer none): when nothing was dropped,
+ *   why: %LC_SESSION_DROP_ABSENT, %LC_SESSION_DROP_BUSY, or
+ *   %LC_SESSION_DROP_FAILED with @error set; %NULL when the session was
+ *   dropped
+ * @error: (nullable): return location for a storage #GError
+ *
+ * Finishes a drop started with lc_session_manager_drop_async().  The
+ * reasons are the ones lc_session_manager_drop() gives.  A cancellable
+ * cancelled before the drop started answers %LC_SESSION_DROP_FAILED
+ * with %G_IO_ERROR_CANCELLED.
+ *
+ * Returns: %TRUE if a session was dropped
+ *
+ * Since: 0.36.0
+ */
+gboolean
+lc_session_manager_drop_finish(
+    LcSessionManager  *self,
+    GAsyncResult      *result,
     const gchar      **reason,
     GError           **error
 );

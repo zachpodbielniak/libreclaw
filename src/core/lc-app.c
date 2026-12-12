@@ -1578,43 +1578,96 @@ on_session_message_steered(
 /* ------------------------------------------------------------------ */
 
 /*
+ * What a drop carries across the storage write: the request to answer
+ * and the app, weakly.  The session manager is the GTask's source and
+ * is held by it, so the finish below always has one.
+ */
+typedef struct {
+    GWeakRef                app;
+    LcClawtillaSessionDrop *drop;
+} AppDrop;
+
+static void
+app_drop_free(AppDrop *ad)
+{
+    g_weak_ref_clear(&ad->app);
+    g_clear_object(&ad->drop);
+    g_free(ad);
+}
+
+/*
+ * The storage half has finished on the session store worker; this runs
+ * on the main loop.  Audited if the app is still there (a drop removes
+ * a conversation nobody can get back), then answered.  An app finalized
+ * mid-drop is not touched: the answer still goes out if the channel is
+ * alive, and the audit line is logged instead.
+ */
+static void
+on_clawtilla_session_dropped(GObject *source, GAsyncResult *result,
+                             gpointer data)
+{
+    AppDrop          *ad = (AppDrop *)data;
+    g_autoptr(LcApp)  self = g_weak_ref_get(&ad->app);
+    g_autoptr(GError) error = NULL;
+    const gchar      *reason = NULL;
+    const gchar      *key;
+    gboolean          dropped;
+
+    dropped = lc_session_manager_drop_finish(LC_SESSION_MANAGER(source),
+                                             result, &reason, &error);
+    key = lc_clawtilla_session_drop_get_session_key(ad->drop);
+
+    if (self != NULL && self->audit_log != NULL)
+        lc_audit_log_record(self->audit_log, "session_dropped",
+                            "clawtilla", NULL, NULL, key,
+                            dropped ? "dropped"
+                                    : (reason != NULL ? reason
+                                                      : "not dropped"));
+    else if (self == NULL)
+        g_message("Session '%s': drop finished after the app was gone "
+                  "(%s); not audited", key,
+                  dropped ? "dropped" : (reason != NULL ? reason : "?"));
+
+    lc_clawtilla_session_drop_return(ad->drop, dropped, reason, error);
+    app_drop_free(ad);
+}
+
+/*
  * chat.session_drop, from the clawtilla channel (Since 0.30.18): forget
  * one session by key, so the daemon can reset one of an agent's
  * conversations without wiping the rest.  The app is reached through a
  * weak reference: the channel is the app's, but a reference here would
  * be a cycle, and a request arriving during shutdown is answered
- * "unsupported" rather than touching a disposed manager.  Audited, as a
- * drop removes a conversation nobody can get back.
+ * "unsupported" rather than touching a disposed manager.
+ *
+ * Since 0.36.0 the drop is asynchronous (VENTURE #337): the busy check
+ * and the removal from memory happen now, the database or sessions.yaml
+ * write on the session store worker, and @drop is answered from the
+ * callback.  The main loop never waits for storage.
  */
-static gboolean
+static void
 on_clawtilla_session_drop(
-    LcClawtillaChannel  *channel,
-    const gchar         *session_key,
-    const gchar        **reason,
-    GError             **error,
-    gpointer             user_data
+    LcClawtillaChannel     *channel,
+    const gchar            *session_key,
+    LcClawtillaSessionDrop *drop,
+    gpointer                user_data
 ){
     g_autoptr(LcApp) self = g_weak_ref_get((GWeakRef *)user_data);
-    gboolean         dropped;
+    AppDrop         *ad;
 
     (void)channel;
 
     if (self == NULL || self->session_manager == NULL) {
-        *reason = "unsupported";
-        return FALSE;
+        lc_clawtilla_session_drop_return(drop, FALSE, "unsupported", NULL);
+        return;
     }
 
-    dropped = lc_session_manager_drop(self->session_manager, session_key,
-                                      reason, error);
+    ad = g_new0(AppDrop, 1);
+    g_weak_ref_init(&ad->app, self);
+    ad->drop = g_object_ref(drop);
 
-    if (self->audit_log != NULL)
-        lc_audit_log_record(self->audit_log, "session_dropped",
-                            "clawtilla", NULL, NULL, session_key,
-                            dropped ? "dropped"
-                                    : (*reason != NULL ? *reason
-                                                       : "not dropped"));
-
-    return dropped;
+    lc_session_manager_drop_async(self->session_manager, session_key, NULL,
+                                  on_clawtilla_session_dropped, ad);
 }
 
 /* ------------------------------------------------------------------ */

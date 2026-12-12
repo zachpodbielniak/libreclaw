@@ -145,27 +145,133 @@ lc_clawtilla_channel_send_failover(LcClawtillaChannel *self,
                                    JsonObject         *payload);
 
 /**
+ * LcClawtillaSessionDrop:
+ *
+ * One `chat.session_drop` request waiting for its answer (Since
+ * 0.36.0).  The channel makes one per request it hands to the
+ * #LcClawtillaSessionDropFunc, and the request is answered -- one
+ * `chat.session_dropped` echoing the request's envelope id -- when
+ * lc_clawtilla_session_drop_return() is called, which may be long after
+ * the function returned.
+ *
+ * Ownership is explicit across that gap.  The request holds the channel
+ * only weakly, and the connection it arrived on strongly: a channel
+ * finalized, or a connection that dropped, while the drop is still
+ * running is not touched, and the answer is logged and discarded rather
+ * than sent on a different connection whose daemon never asked.  A
+ * request released without an answer is answered %LC_SESSION_DROP_FAILED
+ * as it is finalized, so the daemon is never left waiting.
+ *
+ * Since: 0.36.0
+ */
+#define LC_TYPE_CLAWTILLA_SESSION_DROP (lc_clawtilla_session_drop_get_type())
+G_DECLARE_FINAL_TYPE(LcClawtillaSessionDrop, lc_clawtilla_session_drop,
+                     LC, CLAWTILLA_SESSION_DROP, GObject)
+
+/**
+ * lc_clawtilla_session_drop_get_session_key:
+ * @self: an #LcClawtillaSessionDrop
+ *
+ * The session the daemon asked to drop.  Already checked: one of the
+ * channel's own (`clawtilla:` and something).
+ *
+ * Returns: (transfer none): the session key
+ *
+ * Since: 0.36.0
+ */
+const gchar *
+lc_clawtilla_session_drop_get_session_key(LcClawtillaSessionDrop *self);
+
+/**
+ * lc_clawtilla_session_drop_get_request_id:
+ * @self: an #LcClawtillaSessionDrop
+ *
+ * The request's envelope id, which the answer echoes.
+ *
+ * Returns: (transfer none) (nullable): the envelope id, or %NULL when
+ *   the request had none
+ *
+ * Since: 0.36.0
+ */
+const gchar *
+lc_clawtilla_session_drop_get_request_id(LcClawtillaSessionDrop *self);
+
+/**
+ * lc_clawtilla_session_drop_dup_channel:
+ * @self: an #LcClawtillaSessionDrop
+ *
+ * The channel the request arrived on, if it is still alive.
+ *
+ * Returns: (transfer full) (nullable): the channel, or %NULL once it
+ *   has been finalized
+ *
+ * Since: 0.36.0
+ */
+LcClawtillaChannel *
+lc_clawtilla_session_drop_dup_channel(LcClawtillaSessionDrop *self);
+
+/**
+ * lc_clawtilla_session_drop_is_answered:
+ * @self: an #LcClawtillaSessionDrop
+ *
+ * Whether lc_clawtilla_session_drop_return() has been called.
+ *
+ * Returns: %TRUE once the request has its answer
+ *
+ * Since: 0.36.0
+ */
+gboolean
+lc_clawtilla_session_drop_is_answered(LcClawtillaSessionDrop *self);
+
+/**
+ * lc_clawtilla_session_drop_return:
+ * @self: an #LcClawtillaSessionDrop
+ * @dropped: whether a session was dropped
+ * @reason: (nullable): when nothing was dropped, why -- one of the
+ *   LC_SESSION_DROP_* reasons, or "unsupported"; %NULL picks
+ *   %LC_SESSION_DROP_FAILED when @error is set and
+ *   %LC_SESSION_DROP_ABSENT otherwise.  Ignored when @dropped
+ * @error: (nullable): what failed, with reason %LC_SESSION_DROP_FAILED.
+ *   Copied; ignored when @dropped
+ *
+ * Answers the request: one `chat.session_dropped` with `{session_key,
+ * dropped, reason?, error?}`, echoing its envelope id, on the connection
+ * the request arrived on.  Only the first call answers; a second is a
+ * programming error and is ignored with a critical.  Call it on the
+ * thread that runs the channel's main context.  When the channel has
+ * been finalized, or that connection is gone, nothing is sent and the
+ * answer is logged.
+ *
+ * Since: 0.36.0
+ */
+void
+lc_clawtilla_session_drop_return(LcClawtillaSessionDrop *self,
+                                 gboolean                dropped,
+                                 const gchar            *reason,
+                                 const GError           *error);
+
+/**
  * LcClawtillaSessionDropFunc:
  * @channel: the channel the request arrived on
  * @session_key: the session the daemon asked to drop
- * @reason: (out) (transfer none): when nothing was dropped, why -- one of
- *   the LC_SESSION_DROP_* reasons
- * @error: (nullable): return location for a #GError, set with reason
- *   %LC_SESSION_DROP_FAILED
+ * @drop: (transfer none): the request; answer it with
+ *   lc_clawtilla_session_drop_return(), now or -- holding a reference
+ *   with g_object_ref() -- later
  * @user_data: (closure): the data given with the function
  *
- * Drops one session for a `chat.session_drop` request.  The app installs
- * one that calls lc_session_manager_drop().
- *
- * Returns: %TRUE if a session was dropped
+ * Starts dropping one session for a `chat.session_drop` request (the
+ * shape changed in 0.36.0: it used to answer by returning, which made
+ * the storage write run on the main loop).  The function must not block:
+ * the app installs one that starts lc_session_manager_drop_async() and
+ * answers @drop from its callback.  A @drop released without an answer
+ * is answered %LC_SESSION_DROP_FAILED.
  *
  * Since: 0.30.18
  */
-typedef gboolean (*LcClawtillaSessionDropFunc)(LcClawtillaChannel  *channel,
-                                               const gchar         *session_key,
-                                               const gchar        **reason,
-                                               GError             **error,
-                                               gpointer             user_data);
+typedef void (*LcClawtillaSessionDropFunc)(LcClawtillaChannel     *channel,
+                                           const gchar            *session_key,
+                                           LcClawtillaSessionDrop *drop,
+                                           gpointer                user_data);
 
 /**
  * lc_clawtilla_channel_set_session_drop_func:
@@ -180,7 +286,10 @@ typedef gboolean (*LcClawtillaSessionDropFunc)(LcClawtillaChannel  *channel,
  * `chat.session_dropped` echoing its envelope id: `{session_key,
  * dropped, reason?, error?}`.  Without a function the answer is
  * `dropped: false, reason: "unsupported"`, so a daemon is never left
- * waiting.  A request without a usable key -- missing, not a string, or
+ * waiting.  Since 0.36.0 @func answers through the
+ * #LcClawtillaSessionDrop it is given, so the answer may come after
+ * @func has returned and the main loop is never held while storage is
+ * written.  A request without a usable key -- missing, not a string, or
  * not one of this channel's own sessions (`clawtilla:...`) -- is answered
  * `reason: "invalid"` without calling @func.
  *

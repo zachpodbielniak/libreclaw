@@ -232,6 +232,8 @@ Answer, one per request, with the request's envelope =id=:
 
 Every drop is audited (=session_dropped=, with the outcome as detail).
 
+Since 0.36.0 (VENTURE #337) the answer may come a little after the request: the agent's main loop does the busy check and forgets the session in memory at once, and the storage write runs on its session store worker, in order with any park or save queued before or after it. The answer is sent when that write finishes, with the same envelope =id= and the same members; the format has not changed. It goes only to the connection the request came on: if that connection, or the channel, is gone by then, the answer is logged and not sent, and a new connection never sees an answer it did not ask for. In the agent's C API the drop function now receives an =LcClawtillaSessionDrop= and answers with =lc_clawtilla_session_drop_return()=; a request released without an answer is answered =failed=.
+
 Since 0.31.0 a drop also deletes every per-turn record the session kept (see =chat.session_fork= below), in the same transaction, so a fork of a dropped session has nothing to fork from (=no_record=).
 
 *** =chat.session_fork= / =chat.session_forked= (the clawtilla channel, since 0.31.0)

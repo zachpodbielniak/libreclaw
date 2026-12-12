@@ -213,6 +213,17 @@ The routing and session paths pass session keys as plain strings. Since 0.30.18 
   cannot write it back.  A session in use (the same test eviction uses)
   is refused with =LC_SESSION_DROP_BUSY= and nothing changes; no such
   session is =LC_SESSION_DROP_ABSENT=, which is not an error.
+  Since 0.36.0 (VENTURE #337) the daemon's path is
+  =lc_session_manager_drop_async()= / =_finish()=: the busy check, the
+  removal from memory and =session-removed= happen on the calling
+  (main) thread; the storage half -- the tombstone at a generation taken
+  then, or the =sessions.yaml= rewrite -- is a job on the serial session
+  store worker, ordered with the parks, saves and closes around it.  A
+  storage failure answers =LC_SESSION_DROP_FAILED= with the error and
+  leaves memory as it is (not restored: the live session is freed, and a
+  new message may already have started a session under the key).  The
+  synchronous =lc_session_manager_drop()= stays for tests and tools that
+  own no main loop; nothing on a main loop calls it.
 
 - Maximum session limit enforcement: at the limit the least recently used
   session that nothing is using -- no turn running or queued, held by
