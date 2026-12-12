@@ -4163,8 +4163,6 @@ lc_app_run(LcApp *self)
                                                       "token_file");
             if (token_file != NULL) {
                 g_autofree gchar *expanded = NULL;
-                g_autofree gchar *token = NULL;
-                g_autoptr(GError) token_error = NULL;
 
                 /* Same "~" handling the config getters do, inline rather
                  * than exported: one call site does not justify widening
@@ -4175,17 +4173,12 @@ lc_app_run(LcApp *self)
                 else
                     expanded = g_strdup(token_file);
 
-                if (g_file_get_contents(expanded, &token, NULL, &token_error)) {
-                    g_strstrip(token);
-                    lc_clawtilla_channel_set_token(clawtilla, token);
-                } else {
-                    /* Not fatal: the daemon may not require a token, and
-                     * failing startup over a missing one would be worse than
-                     * being turned away at the handshake with a clear
-                     * message. */
-                    g_warning("Clawtilla token file %s: %s",
-                              expanded, token_error->message);
-                }
+                /* Read by the channel on a worker at each connect, never
+                 * here: under lc_app_new_embedded() this is the host's
+                 * main loop, and a token on a hung mount stalled it
+                 * (VENTURE #399).  A failed read is still only a
+                 * warning. */
+                lc_clawtilla_channel_set_token_file(clawtilla, expanded);
             }
 
             backoff = lc_config_get_channel_int(self->config, "clawtilla",

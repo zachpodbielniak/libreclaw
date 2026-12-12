@@ -88,6 +88,27 @@ lc_clawtilla_channel_set_token(LcClawtillaChannel *self,
                                const gchar        *token);
 
 /**
+ * lc_clawtilla_channel_set_token_file:
+ * @self: an #LcClawtillaChannel
+ * @path: (nullable) (type filename): a file holding the token, or %NULL
+ *   for none
+ *
+ * Names a file to read the handshake token from.  The file is read on a
+ * worker thread at the start of every connect, the reconnects included,
+ * never on the calling thread, so a file on a slow or hung filesystem
+ * cannot stall the main loop; the connect's deadline
+ * (lc_clawtilla_channel_set_connect_timeout()) covers the read.
+ * Surrounding whitespace is stripped and the result replaces any token
+ * set before.  A file that cannot be read is a warning, once per run of
+ * failures, and the connect goes ahead with the previous token (if any).
+ *
+ * Since: 0.39.0
+ */
+void
+lc_clawtilla_channel_set_token_file(LcClawtillaChannel *self,
+                                    const gchar        *path);
+
+/**
  * lc_clawtilla_channel_set_agent_name:
  * @self: an #LcClawtillaChannel
  * @agent_name: (nullable): the friendly name from `agent.name`

@@ -91,6 +91,8 @@ struct _LcClawtillaChannel {
     gchar *agent_id;
     gchar *agent_name;
     gchar *token;
+    gchar *token_file;          /* (nullable) read before each connect */
+    gboolean token_file_warned; /* a failed read was reported; reset on success */
 
     GSocketConnection *connection;
     GDataInputStream  *input;
@@ -1742,22 +1744,21 @@ on_connect_timeout(gpointer user_data)
 }
 
 /*
- * The async connect is done, one way or the other.  Runs on the main
- * context the connect was started from, and frees the attempt.
+ * The attempt is over, one way or the other: @connection (transfer full,
+ * nullable) is the dialled socket, or %NULL with @error saying why.
+ * Runs on the main context the connect was started from, and frees the
+ * attempt.  Reached from on_connected(), and from on_token_read() when
+ * the attempt ended before it dialled.
  */
 static void
-on_connected(GObject      *source,
-             GAsyncResult *result,
-             gpointer      user_data)
+attempt_complete(ConnectAttempt    *attempt,
+                 GSocketConnection *connection_in,
+                 GError            *error_in)
 {
-    ConnectAttempt *attempt = user_data;
     LcClawtillaChannel *self = attempt->channel;
-    g_autoptr(GSocketConnection) connection = NULL;
-    g_autoptr(GError) error = NULL;
+    g_autoptr(GSocketConnection) connection = connection_in;
+    g_autoptr(GError) error = error_in;
     g_autoptr(GTask) task = g_steal_pointer(&attempt->task);
-
-    connection = g_socket_client_connect_finish(G_SOCKET_CLIENT(source),
-                                                result, &error);
 
     /* Abandoned: the channel was dropped, disconnected or disposed. */
     if (self == NULL) {
@@ -1800,24 +1801,27 @@ on_connected(GObject      *source,
     connect_attempt_free(attempt);
 }
 
-/*
- * Starts dialling the daemon (VENTURE #340).  Nothing here waits: the
- * outcome arrives in on_connected().  @connect_task (nullable, not
- * consumed) is connect_async's caller, answered once the hello is out or
- * the connect has failed.  The previous connection is let go of first.
- * Never called while a connect is in flight.
- */
+/* The async connect is done; see attempt_complete(). */
 static void
-connect_begin(LcClawtillaChannel *self, GTask *connect_task)
+on_connected(GObject      *source,
+             GAsyncResult *result,
+             gpointer      user_data)
+{
+    GSocketConnection *connection;
+    GError *error = NULL;
+
+    connection = g_socket_client_connect_finish(G_SOCKET_CLIENT(source),
+                                                result, &error);
+    attempt_complete(user_data, connection, error);
+}
+
+/* Dials the daemon for @attempt; the outcome arrives in on_connected(). */
+static void
+connect_dial(LcClawtillaChannel *self, ConnectAttempt *attempt)
 {
     g_autoptr(GSocketClient) client = NULL;
     g_autoptr(GSocketConnectable) address = NULL;
-    ConnectAttempt *attempt;
     guint timeout_seconds;
-
-    g_assert(self->connecting == NULL);
-
-    drop_connection(self);
 
     if (self->connectable != NULL)
         address = g_object_ref(self->connectable);
@@ -1830,6 +1834,120 @@ connect_begin(LcClawtillaChannel *self, GTask *connect_task)
     client = g_socket_client_new();
     g_socket_client_set_timeout(client, MAX(timeout_seconds, 1));
 
+    /* The client is held by the operation until on_connected() runs. */
+    g_socket_client_connect_async(client, address, attempt->cancellable,
+                                  on_connected, attempt);
+}
+
+/* Wipes a token before freeing it: it is a shared secret. */
+static void
+token_free_wiped(gpointer data)
+{
+    gchar *token = data;
+
+    if (token == NULL)
+        return;
+    memset(token, 0, strlen(token));
+    g_free(token);
+}
+
+/*
+ * Worker thread: reads the token file (VENTURE #399).  It used to be
+ * read with g_file_get_contents() during channel setup on the caller's
+ * thread, which in embedded mode is the host's main loop -- a token on a
+ * hung NFS or FUSE mount, or a FIFO, stalled the host.  A read that
+ * never returns leaves this thread blocked; the task returns on cancel,
+ * so the attempt's deadline still ends the connect.
+ */
+static void
+token_read_thread(GTask        *task,
+                  gpointer      source_object,
+                  gpointer      task_data,
+                  GCancellable *cancellable)
+{
+    const gchar *path = task_data;
+    gchar *contents = NULL;
+    GError *error = NULL;
+
+    (void)source_object;
+    (void)cancellable;
+
+    if (!g_file_get_contents(path, &contents, NULL, &error)) {
+        g_task_return_error(task, error);
+        return;
+    }
+
+    g_strstrip(contents);
+    g_task_return_pointer(task, contents, token_free_wiped);
+}
+
+/*
+ * The token file has been read (or the attempt ended while it was).
+ * Applies the token and dials.  A failed read is not fatal, as before:
+ * the daemon may not require a token, and failing over a missing one
+ * would be worse than being turned away at the handshake with a clear
+ * message.  The previous token, if any, is kept.
+ */
+static void
+on_token_read(GObject      *source,
+              GAsyncResult *result,
+              gpointer      user_data)
+{
+    ConnectAttempt *attempt = user_data;
+    LcClawtillaChannel *self = attempt->channel;
+    GError *error = NULL;
+    gchar *token;
+
+    (void)source;
+
+    token = g_task_propagate_pointer(G_TASK(result), &error);
+
+    /* Abandoned, or out of time: nothing was dialled. */
+    if (self == NULL || attempt->timed_out) {
+        token_free_wiped(token);
+        if (error == NULL)
+            error = g_error_new(G_IO_ERROR, G_IO_ERROR_CANCELLED,
+                                "the clawtilla connect was cancelled");
+        attempt_complete(attempt, NULL, error);
+        return;
+    }
+
+    if (token != NULL) {
+        lc_clawtilla_channel_set_token(self, token);
+        token_free_wiped(token);
+        self->token_file_warned = FALSE;
+    } else {
+        /* Once per run of failures, not on every reconnect. */
+        if (!self->token_file_warned)
+            g_warning("Clawtilla token file %s: %s",
+                      self->token_file, error->message);
+        self->token_file_warned = TRUE;
+        g_clear_error(&error);
+    }
+
+    connect_dial(self, attempt);
+}
+
+/*
+ * Starts dialling the daemon (VENTURE #340).  Nothing here waits: the
+ * outcome arrives in on_connected().  @connect_task (nullable, not
+ * consumed) is connect_async's caller, answered once the hello is out or
+ * the connect has failed.  The previous connection is let go of first.
+ * Never called while a connect is in flight.
+ *
+ * With a token file, the file is read first, on a worker (VENTURE #399),
+ * on every connect so a token the daemon rotated is picked up by the
+ * next reconnect.  The deadline covers the read and the dial together.
+ */
+static void
+connect_begin(LcClawtillaChannel *self, GTask *connect_task)
+{
+    ConnectAttempt *attempt;
+
+    g_assert(self->connecting == NULL);
+
+    drop_connection(self);
+
     attempt = g_new0(ConnectAttempt, 1);
     attempt->channel = self;
     attempt->cancellable = g_cancellable_new();
@@ -1839,9 +1957,20 @@ connect_begin(LcClawtillaChannel *self, GTask *connect_task)
                                          on_connect_timeout, attempt);
     self->connecting = attempt;
 
-    /* The client is held by the operation until on_connected() runs. */
-    g_socket_client_connect_async(client, address, attempt->cancellable,
-                                  on_connected, attempt);
+    if (self->token_file != NULL) {
+        GTask *read;
+
+        read = g_task_new(NULL, attempt->cancellable, on_token_read,
+                          attempt);
+        g_task_set_source_tag(read, connect_begin);
+        g_task_set_return_on_cancel(read, TRUE);
+        g_task_set_task_data(read, g_strdup(self->token_file), g_free);
+        g_task_run_in_thread(read, token_read_thread);
+        g_object_unref(read);
+        return;
+    }
+
+    connect_dial(self, attempt);
 }
 
 static gboolean
@@ -2422,6 +2551,7 @@ lc_clawtilla_channel_finalize(GObject *object)
     g_clear_pointer(&self->socket_path, g_free);
     g_clear_pointer(&self->agent_id, g_free);
     g_clear_pointer(&self->agent_name, g_free);
+    g_clear_pointer(&self->token_file, g_free);
     g_clear_pointer(&self->failover, json_object_unref);
 
     if (self->session_drop_notify != NULL)
@@ -2492,6 +2622,17 @@ lc_clawtilla_channel_set_token(LcClawtillaChannel *self, const gchar *token)
     }
 
     self->token = g_strdup(token);
+}
+
+void
+lc_clawtilla_channel_set_token_file(LcClawtillaChannel *self,
+                                    const gchar        *path)
+{
+    g_return_if_fail(LC_IS_CLAWTILLA_CHANNEL(self));
+
+    g_free(self->token_file);
+    self->token_file = g_strdup(path);
+    self->token_file_warned = FALSE;
 }
 
 void
