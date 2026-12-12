@@ -958,6 +958,7 @@ Joins a clawtilla fleet: the channel dials out to the daemon's agent socket and 
 | =token_file=                | string  | no               | ---     | A file holding the shared secret sent in =control.hello=. Tilde-expanded. |
 | =reconnect_backoff_seconds= | integer | no               | =5=     | Base delay before a dropped or failed connection is retried, doubling per consecutive failure up to 300 seconds. =0= turns reconnection off, and then an unreachable daemon is a startup error. |
 | =connect_timeout_seconds=   | integer | no               | =10=    | How long one connect to the socket may take (since 0.35.1, VENTURE #340). A connect still unfinished then is cancelled and counts as a failed one: it is retried on the backoff. 1 to 3600; anything else is a warning and the default. |
+| =send_queue_max_bytes=      | integer | no               | =67108864= (64 MiB) | The most a connection's outbound frame queue may hold while the daemon is not reading (since 0.35.1, VENTURE #341). A send that leaves more queued gives the connection up as a write error does: every queued frame fails, one warning names the size, and the channel reconnects on the backoff. At least 1048576 (1 MiB); anything smaller is a warning and the default. |
 
 #+begin_src yaml
 channels:
@@ -968,6 +969,7 @@ channels:
     token_file: "~/.clawtilla/agents/chief-of-staff/token"
     reconnect_backoff_seconds: 5
     connect_timeout_seconds: 10
+    send_queue_max_bytes: 67108864
 #+end_src
 
 *** =channels.local=

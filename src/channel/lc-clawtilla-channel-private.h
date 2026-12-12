@@ -4,7 +4,8 @@
  * Not installed and not part of the GIR.  Holds the test seams for the
  * asynchronous connect (VENTURE #340): a test hands the channel an
  * address that answers slowly, or never, and watches the main loop keep
- * running while the connect is in flight.  Include after libreclaw.h.
+ * running while the connect is in flight; and for the frame queue's
+ * bound (VENTURE #341).  Include after libreclaw.h.
  *
  * Copyright (C) 2026
  * SPDX-License-Identifier: AGPL-3.0-or-later
@@ -40,6 +41,17 @@ void lc_clawtilla_channel_test_set_connectable(LcClawtillaChannel *self,
  * Returns: %TRUE between the start of a connect and its completion
  */
 gboolean lc_clawtilla_channel_test_is_connecting(LcClawtillaChannel *self);
+
+/*
+ * lc_clawtilla_channel_test_get_queued_bytes:
+ * @self: an #LcClawtillaChannel
+ *
+ * The unwritten bytes in the current connection's frame queue (VENTURE
+ * #341).  Main thread only.
+ *
+ * Returns: the bytes queued, or 0 without a connection
+ */
+gsize lc_clawtilla_channel_test_get_queued_bytes(LcClawtillaChannel *self);
 
 #endif /* __GI_SCANNER__ */
 

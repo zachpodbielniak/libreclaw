@@ -4199,6 +4199,25 @@ lc_app_run(LcApp *self)
                               connect_timeout);
             }
 
+            /*
+             * The outbound queue's bound (VENTURE #341).  Below 1 MiB a
+             * single large reply could break the link on its own.
+             */
+            {
+                gint max_queued;
+
+                max_queued = lc_config_get_channel_int(
+                    self->config, "clawtilla", "send_queue_max_bytes",
+                    64 * 1024 * 1024);
+                if (max_queued >= 1024 * 1024)
+                    lc_clawtilla_channel_set_max_queued_bytes(
+                        clawtilla, (guint64)max_queued);
+                else
+                    g_warning("channels.clawtilla.send_queue_max_bytes "
+                              "must be at least 1048576, not %d; using "
+                              "67108864", max_queued);
+            }
+
             lc_channel_manager_register(self->channel_manager,
                                         LC_CHANNEL(clawtilla));
             g_object_unref(clawtilla);

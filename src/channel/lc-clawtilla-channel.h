@@ -31,6 +31,7 @@
  *       token_file: "~/.clawtilla/agents/chief-of-staff/token"
  *       reconnect_backoff_seconds: 5
  *       connect_timeout_seconds: 10
+ *       send_queue_max_bytes: 67108864
  *
  * Since: 0.26.0
  */
@@ -136,6 +137,25 @@ lc_clawtilla_channel_set_reconnect_backoff(LcClawtillaChannel *self,
 void
 lc_clawtilla_channel_set_connect_timeout(LcClawtillaChannel *self,
                                          guint               milliseconds);
+
+/**
+ * lc_clawtilla_channel_set_max_queued_bytes:
+ * @self: an #LcClawtillaChannel
+ * @bytes: the most a connection's outbound queue may hold, or 0 for the
+ *   default (64 MiB)
+ *
+ * Bounds the frames waiting for the daemon to read them.  A send that
+ * leaves more than @bytes queued gives the connection up exactly as a
+ * write error does: every queued frame fails, in order, with
+ * %G_IO_ERROR_NO_SPACE, one warning names the queued size, and the
+ * channel goes down and reconnects on its backoff.  A send never waits
+ * for room.  Applies to the current connection's queue too.
+ *
+ * Since: 0.35.1
+ */
+void
+lc_clawtilla_channel_set_max_queued_bytes(LcClawtillaChannel *self,
+                                          guint64             bytes);
 
 /**
  * lc_clawtilla_channel_get_agent_id:

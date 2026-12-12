@@ -44,6 +44,13 @@
  */
 #define DEFAULT_CONNECT_TIMEOUT_MS 10000
 
+/*
+ * How many bytes may wait in one connection's frame queue before the
+ * connection is given up (VENTURE #341): a daemon that stops reading
+ * without closing must cost bounded memory, not memory without end.
+ */
+#define DEFAULT_MAX_QUEUED_BYTES (64 * 1024 * 1024)
+
 typedef struct _FrameQueue FrameQueue;
 
 /*
@@ -94,6 +101,8 @@ struct _LcClawtillaChannel {
     guint               connect_timeout_ms;
     GSocketConnectable *connectable;     /* (nullable) test seam; else socket_path */
 
+    gsize max_queued_bytes;    /* each new queue's cap (VENTURE #341) */
+
     guint bye_timeout_id;      /* disconnect's flush deadline (lc_source token) */
 
     gboolean connected;
@@ -121,7 +130,7 @@ static void start_read(LcClawtillaChannel *self);
 static void schedule_reconnect(LcClawtillaChannel *self);
 static void drop_connection(LcClawtillaChannel *self);
 static void on_queue_broken(LcClawtillaChannel *self, FrameQueue *queue,
-                            const GError *error);
+                            const gchar *what, const GError *error);
 
 G_DEFINE_FINAL_TYPE_WITH_CODE(
     LcClawtillaChannel, lc_clawtilla_channel, G_TYPE_OBJECT,
@@ -166,7 +175,17 @@ G_DEFINE_FINAL_TYPE_WITH_CODE(
  * Failure: a write error fails the frame being written and every frame
  * behind it with that error, closes the queue, and tells the channel,
  * which marks itself disconnected and reconnects just as a failed read
- * does (on_queue_broken()).  Closing the queue -- drop_connection(), so
+ * does (on_queue_broken()).
+ *
+ * Bound (VENTURE #341): `queued_bytes` is what the queue still holds,
+ * the unwritten bytes of every pending frame.  A send that leaves it over
+ * `max_bytes` breaks the queue exactly as a write error does -- the frame
+ * being written, every frame behind it and the new one fail, in order,
+ * with G_IO_ERROR_NO_SPACE -- and the channel logs one warning naming the
+ * size.  The producer is never made to wait: the cap is checked after the
+ * frame is queued and the socket has taken what it will.  So a queue never
+ * holds more than its cap once a send has returned, and a daemon that has
+ * stopped reading without closing costs at most that much memory.  Closing the queue -- drop_connection(), so
  * a disconnect, a reconnect or dispose -- fails every pending frame with
  * G_IO_ERROR_CANCELLED.  A closed queue never writes again; the next
  * connection gets a new one.
@@ -210,6 +229,8 @@ struct _FrameQueue {
     GQueue              done;         /* OutFrame *, awaiting completion */
     GSource            *wait_source;  /* owned; the one writable watch */
     GSource            *done_source;  /* owned; the completion idle */
+    gsize               queued_bytes; /* unwritten bytes of `frames` */
+    gsize               max_bytes;    /* the bound on queued_bytes */
     gboolean            closed;
 };
 
@@ -253,11 +274,13 @@ frame_queue_unref(gpointer data)
 static FrameQueue *
 frame_queue_new(LcClawtillaChannel *channel,
                 GOutputStream      *output,
-                GCancellable       *cancellable)
+                GCancellable       *cancellable,
+                gsize               max_bytes)
 {
     FrameQueue *queue = g_new0(FrameQueue, 1);
 
     queue->ref_count = 1;
+    queue->max_bytes = max_bytes;
     queue->channel = channel;
     queue->output = g_object_ref(output);
     queue->cancellable = g_object_ref(cancellable);
@@ -291,7 +314,10 @@ frame_queue_on_done(gpointer data)
                 g_task_return_boolean(frame->task, TRUE);
         } else if (frame->error != NULL && frame->what != NULL &&
                    !g_error_matches(frame->error, G_IO_ERROR,
-                                    G_IO_ERROR_CANCELLED)) {
+                                    G_IO_ERROR_CANCELLED) &&
+                   !g_error_matches(frame->error, G_IO_ERROR,
+                                    G_IO_ERROR_NO_SPACE)) {
+            /* (An overflow was reported once, by the channel, already.) */
             g_warning("clawtilla: %s not sent: %s", frame->what,
                       frame->error->message);
         }
@@ -322,14 +348,25 @@ frame_queue_finish(FrameQueue *queue, OutFrame *frame, const GError *error)
     }
 }
 
+/* The bytes of @frame not yet in the socket. */
+static gsize
+out_frame_remaining(OutFrame *frame)
+{
+    return g_bytes_get_size(frame->bytes) - frame->offset;
+}
+
 /* Fails every pending frame with @error, in queue order. */
 static void
 frame_queue_fail_pending(FrameQueue *queue, const GError *error)
 {
     OutFrame *frame;
 
-    while ((frame = g_queue_pop_head(&queue->frames)) != NULL)
+    while ((frame = g_queue_pop_head(&queue->frames)) != NULL) {
+        queue->queued_bytes -= out_frame_remaining(frame);
         frame_queue_finish(queue, frame, error);
+    }
+
+    g_assert(queue->queued_bytes == 0);
 }
 
 static void
@@ -430,15 +467,48 @@ frame_queue_pump(FrameQueue *queue)
             frame_queue_fail_pending(queue, error);
 
             if (channel != NULL)
-                on_queue_broken(channel, queue, error);
+                on_queue_broken(channel, queue, "write failed", error);
             break;
         }
 
         frame->offset += (gsize)written;
+        queue->queued_bytes -= (gsize)written;
         if (frame->offset == length)
             frame_queue_finish(queue, g_queue_pop_head(&queue->frames),
                                NULL);
     }
+
+    frame_queue_unref(queue);
+}
+
+/*
+ * The queue holds more than its cap (VENTURE #341): the daemon is not
+ * reading.  Broken exactly as by a write error -- every pending frame
+ * fails, in order, with G_IO_ERROR_NO_SPACE, the queue closes, and the
+ * channel goes down and reconnects (on_queue_broken(), which logs the one
+ * warning).  The armed writable source, if any, is let go of too.
+ */
+static void
+frame_queue_overflow(FrameQueue *queue)
+{
+    LcClawtillaChannel *channel = queue->channel;
+    g_autoptr(GError) error = NULL;
+
+    error = g_error_new(G_IO_ERROR, G_IO_ERROR_NO_SPACE,
+                        "%" G_GSIZE_FORMAT " bytes queued for the daemon, "
+                        "over the %" G_GSIZE_FORMAT " byte limit; it is not "
+                        "reading", queue->queued_bytes, queue->max_bytes);
+
+    /* on_queue_broken() drops the channel's reference. */
+    frame_queue_ref(queue);
+
+    queue->closed = TRUE;
+    queue->channel = NULL;
+    frame_queue_disarm(queue);
+    frame_queue_fail_pending(queue, error);
+
+    if (channel != NULL)
+        on_queue_broken(channel, queue, "send queue full", error);
 
     frame_queue_unref(queue);
 }
@@ -493,10 +563,20 @@ send_frame_full(LcClawtillaChannel *self,
     frame->what = g_strdup(what);
 
     g_queue_push_tail(&self->queue->frames, frame);
+    self->queue->queued_bytes += length + 1;
 
     /* Behind an armed source it waits its turn; otherwise it goes now. */
     if (self->queue->wait_source == NULL)
         frame_queue_pump(self->queue);
+
+    /*
+     * What the socket did not take stays queued, up to the cap.  The
+     * frame is queued either way: past the cap it fails with the rest,
+     * from the queue's done idle, like any frame a broken queue held.
+     */
+    if (self->queue != NULL && !self->queue->closed &&
+        self->queue->queued_bytes > self->queue->max_bytes)
+        frame_queue_overflow(self->queue);
 
     return TRUE;
 }
@@ -1474,7 +1554,8 @@ drop_connection(LcClawtillaChannel *self)
 }
 
 /*
- * A write failed: the queue has already failed every frame it held and
+ * A write failed, or the queue went over its cap (@what says which, for
+ * the one warning): the queue has already failed every frame it held and
  * closed itself.  The channel is down the same way a failed read leaves
  * it -- marked disconnected, connection-changed(FALSE) said once, and a
  * reconnect scheduled -- and the dead connection is let go now rather
@@ -1483,6 +1564,7 @@ drop_connection(LcClawtillaChannel *self)
 static void
 on_queue_broken(LcClawtillaChannel *self,
                 FrameQueue         *queue,
+                const gchar        *what,
                 const GError       *error)
 {
     gboolean was_connected;
@@ -1491,7 +1573,7 @@ on_queue_broken(LcClawtillaChannel *self,
         return;
 
     was_connected = self->connected;
-    g_warning("clawtilla: write failed: %s", error->message);
+    g_warning("clawtilla: %s: %s", what, error->message);
 
     drop_connection(self);
 
@@ -1559,7 +1641,8 @@ connect_established(LcClawtillaChannel *self,
     self->queue = frame_queue_new(
         self,
         g_io_stream_get_output_stream(G_IO_STREAM(self->connection)),
-        self->conn_cancellable);
+        self->conn_cancellable,
+        self->max_queued_bytes);
 
     if (connect_task != NULL)
         hello_task = g_task_new(self, NULL, on_hello_written,
@@ -2051,7 +2134,8 @@ clawtilla_channel_send_message_async(LcChannel          *channel,
     /*
      * Queued, not written: @task completes from the queue once this frame
      * is in the socket, or with the error that kept it out (a write
-     * error, or G_IO_ERROR_CANCELLED on disconnect and dispose).
+     * error, G_IO_ERROR_NO_SPACE when the queue went over its bound, or
+     * G_IO_ERROR_CANCELLED on disconnect and dispose).
      */
     if (!send_frame_full(self, LC_BRIDGE_FRAME_CHAT_MESSAGE_OUT, NULL,
                          payload, task, NULL, &error))
@@ -2378,6 +2462,7 @@ lc_clawtilla_channel_init(LcClawtillaChannel *self)
 {
     self->reconnect_backoff = 5;
     self->connect_timeout_ms = DEFAULT_CONNECT_TIMEOUT_MS;
+    self->max_queued_bytes = DEFAULT_MAX_QUEUED_BYTES;
     self->connected = FALSE;
 }
 
@@ -2437,6 +2522,31 @@ lc_clawtilla_channel_set_connect_timeout(LcClawtillaChannel *self,
     /* 0 is the default, not "no deadline": a connect is always bounded. */
     self->connect_timeout_ms = (milliseconds > 0) ? milliseconds
                                                   : DEFAULT_CONNECT_TIMEOUT_MS;
+}
+
+void
+lc_clawtilla_channel_set_max_queued_bytes(LcClawtillaChannel *self,
+                                          guint64             bytes)
+{
+    g_return_if_fail(LC_IS_CLAWTILLA_CHANNEL(self));
+
+    /* 0 is the default, not "no limit": the queue is always bounded. */
+    if (bytes == 0)
+        bytes = DEFAULT_MAX_QUEUED_BYTES;
+
+    self->max_queued_bytes = (gsize)MIN(bytes, (guint64)G_MAXSIZE);
+
+    /* The live connection's queue too; the next send checks it. */
+    if (self->queue != NULL)
+        self->queue->max_bytes = self->max_queued_bytes;
+}
+
+gsize
+lc_clawtilla_channel_test_get_queued_bytes(LcClawtillaChannel *self)
+{
+    g_return_val_if_fail(LC_IS_CLAWTILLA_CHANNEL(self), 0);
+
+    return (self->queue != NULL) ? self->queue->queued_bytes : 0;
 }
 
 void

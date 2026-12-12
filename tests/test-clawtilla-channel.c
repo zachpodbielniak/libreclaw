@@ -3377,6 +3377,215 @@ test_connect_never_doubled(void)
     fixture_teardown(&fixture);
 }
 
+/* ── The queue's bound (VENTURE #341) ───────────────────────────── */
+
+#define QUEUE_CAP_BYTES (256 * 1024)
+
+/* Warnings a child saw: the overflow's, and any other clawtilla one. */
+static guint overflow_warnings;
+static guint other_warnings;
+
+static void
+count_warnings(const gchar    *domain,
+               GLogLevelFlags  level,
+               const gchar    *message,
+               gpointer        user_data)
+{
+    if ((level & G_LOG_LEVEL_WARNING) != 0 && message != NULL) {
+        if (strstr(message, "clawtilla: send queue full") != NULL)
+            overflow_warnings++;
+        else if (strstr(message, "clawtilla:") != NULL)
+            other_warnings++;
+    }
+
+    g_log_default_handler(domain, level, message, user_data);
+}
+
+/*
+ * A daemon that accepts and never reads, while far more than the bound
+ * is sent: the queue never holds more than the bound once a send has
+ * returned, and the send that takes it over breaks the connection once
+ * -- one warning naming the size, connection-changed(FALSE) once -- and
+ * every queued frame fails in send order with G_IO_ERROR_NO_SPACE.
+ * Sends after the break fail at once as on any dead link.
+ */
+static void
+queue_cap_child(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(LcClawtillaChannel) channel = NULL;
+    g_autofree gchar *filler = g_strnfill(QUEUE_BODY_BYTES, 'x');
+    GWeakRef weak;
+    gsize peak = 0;
+    guint downs = 0;
+    guint first_failed = G_MAXUINT;
+    guint no_space = 0;
+    guint i;
+
+    /* The overflow is a warning; here it is expected, not fatal. */
+    g_log_set_always_fatal(G_LOG_FATAL_MASK | G_LOG_LEVEL_CRITICAL);
+    g_log_set_default_handler(count_warnings, NULL);
+
+    send_log_reset();
+    fixture_setup(&fixture);
+
+    channel = lc_clawtilla_channel_new(fixture.socket_path, "chief");
+    g_signal_connect(channel, "connection-changed",
+                     G_CALLBACK(on_connection_changed), &downs);
+    connect_and_take_hello(&fixture, channel);
+    lc_clawtilla_channel_set_max_queued_bytes(channel, QUEUE_CAP_BYTES);
+
+    /* 1.25 MiB against a 256 KiB bound; the peer reads nothing. */
+    for (i = 0; i < QUEUE_FRAMES; i++) {
+        g_autofree gchar *body = g_strdup_printf("#%05u:%s", i, filler);
+        g_autoptr(LcOutboundMessage) message =
+            lc_outbound_message_new("clawtilla", "standup", NULL, body,
+                                    NULL, NULL);
+        gsize queued;
+
+        lc_channel_send_message_async(LC_CHANNEL(channel), message, NULL,
+                                      on_queued_send, GUINT_TO_POINTER(i));
+
+        /* Never over the bound once the send has returned. */
+        queued = lc_clawtilla_channel_test_get_queued_bytes(channel);
+        g_assert_cmpuint(queued, <=, QUEUE_CAP_BYTES);
+        peak = MAX(peak, queued);
+    }
+
+    /* The queue really did back up before it broke. */
+    g_assert_cmpuint(peak, >, QUEUE_CAP_BYTES / 2);
+
+    /* Broken by a send, at once: down, said once, one warning. */
+    g_assert_false(lc_channel_is_connected(LC_CHANNEL(channel)));
+    g_assert_cmpuint(downs, ==, 1);
+    g_assert_cmpuint(overflow_warnings, ==, 1);
+
+    /* Each callback once, in send order. */
+    g_assert_true(pump_until(all_sends_fired, NULL, 10000));
+    assert_fired_once_in_order();
+
+    /*
+     * Some went out; from the first failure on, every one failed: the
+     * queued ones with G_IO_ERROR_NO_SPACE, then those sent after the
+     * break with the channel's "not connected".
+     */
+    for (i = 0; i < QUEUE_FRAMES; i++) {
+        if (!send_log.ok[i] && first_failed == G_MAXUINT)
+            first_failed = i;
+        if (first_failed == G_MAXUINT) {
+            g_assert_no_error(send_log.errors[i]);
+            continue;
+        }
+
+        g_assert_false(send_log.ok[i]);
+        g_assert_nonnull(send_log.errors[i]);
+        if (g_error_matches(send_log.errors[i], G_IO_ERROR,
+                            G_IO_ERROR_NO_SPACE)) {
+            /* No queued frame fails after one refused outright. */
+            g_assert_cmpuint(no_space, ==, i - first_failed);
+            no_space++;
+        } else {
+            g_assert_error(send_log.errors[i], LC_ERROR,
+                           LC_ERROR_CHANNEL_SEND);
+        }
+    }
+    g_assert_cmpuint(first_failed, >, 0);
+    g_assert_cmpuint(no_space, >, 1);
+    g_assert_nonnull(strstr(send_log.errors[first_failed]->message,
+                            "byte limit"));
+
+    /* Nothing more: no second break, no per-frame warnings. */
+    run_for(50);
+    g_assert_cmpuint(downs, ==, 1);
+    g_assert_cmpuint(overflow_warnings, ==, 1);
+    g_assert_cmpuint(other_warnings, ==, 0);
+    g_assert_cmpuint(lc_clawtilla_channel_test_get_queued_bytes(channel),
+                     ==, 0);
+
+    /* Nothing holds the channel once its sends have all answered. */
+    g_weak_ref_init(&weak, channel);
+    g_clear_object(&channel);
+    run_for(50);
+    g_assert_null(g_weak_ref_get(&weak));
+    g_weak_ref_clear(&weak);
+
+    fixture_teardown(&fixture);
+    send_log_reset();
+}
+
+static void
+test_queue_cap(void)
+{
+    if (g_test_subprocess()) {
+        queue_cap_child();
+        return;
+    }
+
+    g_test_trap_subprocess(NULL, QUEUE_CHILD_USEC, G_TEST_SUBPROCESS_DEFAULT);
+    g_test_trap_assert_passed();
+    g_test_trap_assert_stderr("*clawtilla: send queue full: * bytes queued "
+                              "for the daemon, over the 262144 byte limit*");
+}
+
+/*
+ * Under the bound nothing changes: a backed-up queue that stays below it
+ * keeps every frame, and they all arrive once the peer reads.
+ */
+static void
+queue_under_cap_child(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(LcClawtillaChannel) channel = NULL;
+    PeerReader reader = { 0 };
+    guint i;
+
+    g_log_set_default_handler(count_warnings, NULL);
+
+    send_log_reset();
+    fixture_setup(&fixture);
+
+    channel = lc_clawtilla_channel_new(fixture.socket_path, "chief");
+    connect_and_take_hello(&fixture, channel);
+
+    /* 1.25 MiB queued against a 2 MiB bound. */
+    lc_clawtilla_channel_set_max_queued_bytes(channel, 2 * 1024 * 1024);
+    queue_big_messages(channel);
+    run_for(100);
+    g_assert_cmpuint(send_log.fired, <, QUEUE_FRAMES);
+    g_assert_cmpuint(lc_clawtilla_channel_test_get_queued_bytes(channel),
+                     >, 0);
+    g_assert_true(lc_channel_is_connected(LC_CHANNEL(channel)));
+
+    reader.input = fixture.input;
+    reader.lines = g_ptr_array_new_with_free_func(g_free);
+    peer_read_next(&reader);
+    g_assert_true(pump_until(peer_has_all, &reader, 20000));
+
+    assert_fired_once_in_order();
+    for (i = 0; i < QUEUE_FRAMES; i++)
+        g_assert_true(send_log.ok[i]);
+    g_assert_cmpuint(overflow_warnings, ==, 0);
+    g_assert_cmpuint(lc_clawtilla_channel_test_get_queued_bytes(channel),
+                     ==, 0);
+
+    g_ptr_array_unref(reader.lines);
+    g_clear_object(&channel);
+    fixture_teardown(&fixture);
+    send_log_reset();
+}
+
+static void
+test_queue_under_cap(void)
+{
+    if (g_test_subprocess()) {
+        queue_under_cap_child();
+        return;
+    }
+
+    g_test_trap_subprocess(NULL, QUEUE_CHILD_USEC, G_TEST_SUBPROCESS_DEFAULT);
+    g_test_trap_assert_passed();
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -3459,6 +3668,10 @@ main(int argc, char *argv[])
                     test_connect_dispose_during_reconnect);
     g_test_add_func("/clawtilla-channel/connect/never-doubled",
                     test_connect_never_doubled);
+    g_test_add_func("/clawtilla-channel/queue/cap-breaks-the-connection",
+                    test_queue_cap);
+    g_test_add_func("/clawtilla-channel/queue/under-cap-unchanged",
+                    test_queue_under_cap);
 
     return g_test_run();
 }
