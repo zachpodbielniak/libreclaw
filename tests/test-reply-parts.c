@@ -156,7 +156,16 @@ run_turn(
 
 	stream_path = g_strdup_printf("%s/%s.jsonl", test_dir, name);
 	script_path = g_strdup_printf("%s/%s.sh", test_dir, name);
-	script = g_strdup_printf("#!/bin/sh\ncat '%s'\n", stream_path);
+	/*
+	 * Take the whole prompt before answering.  A stub that answered
+	 * and exited without reading stdin raced libreclaw's write of the
+	 * prompt: under load the write lost, hit a closed pipe, and the
+	 * turn failed with EPIPE as a fatal warning (VENTURE #398).  The
+	 * session is not steerable, so stdin is closed after the prompt and
+	 * reading it to EOF first cannot wait for ever.
+	 */
+	script = g_strdup_printf("#!/bin/sh\ncat >/dev/null\ncat '%s'\n",
+		stream_path);
 	g_assert_true(g_file_set_contents(stream_path, stream, -1, NULL));
 	g_assert_true(g_file_set_contents(script_path, script, -1, NULL));
 	g_assert_cmpint(g_chmod(script_path, 0700), ==, 0);

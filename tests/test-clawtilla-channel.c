@@ -21,7 +21,10 @@
 #include <json-glib/json-glib.h>
 #include <sqlite3.h>
 #include <string.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/un.h>
 #include <unistd.h>
 
@@ -3051,6 +3054,179 @@ test_connect_slow_keeps_loop_running(void)
 }
 
 /*
+ * Writes @text into the FIFO at @path once something has it open for
+ * reading.  A non-blocking open fails with ENXIO until then; retried
+ * while the loop turns, for up to five seconds.
+ */
+static void
+feed_fifo(const gchar *path, const gchar *text)
+{
+    gint64 deadline = g_get_monotonic_time() + 5 * G_USEC_PER_SEC;
+    gint fd = -1;
+
+    while (g_get_monotonic_time() < deadline) {
+        fd = open(path, O_WRONLY | O_NONBLOCK);
+        if (fd >= 0 || errno != ENXIO)
+            break;
+        run_for(5);
+    }
+    g_assert_cmpint(fd, >=, 0);
+    if (text[0] != '\0')
+        g_assert_cmpint(write(fd, text, strlen(text)), ==,
+                        (gssize)strlen(text));
+    close(fd);
+}
+
+/*
+ * The token file is read on a worker, never on the caller's loop
+ * (VENTURE #399).  Here it is a FIFO nobody writes to: opening it
+ * blocks until a writer comes.  The loop keeps turning all through the
+ * wait, nothing is dialled without the token, and once the FIFO is fed
+ * the hello carries what was written, stripped.
+ */
+static void
+test_token_file_fifo_keeps_loop_running(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(LcClawtillaChannel) channel = NULL;
+    g_autoptr(JsonObject) hello = NULL;
+    g_autofree gchar *kind = NULL;
+    g_autofree gchar *fifo = NULL;
+    ConnectOutcome outcome = { 0 };
+    Ticker ticker = { 0 };
+    JsonObject *payload;
+    gint64 started;
+    guint tick_id;
+
+    fixture_setup(&fixture);
+    fifo = g_build_filename(fixture.dir, "token", NULL);
+    g_assert_cmpint(mkfifo(fifo, 0600), ==, 0);
+
+    channel = lc_clawtilla_channel_new(fixture.socket_path, "chief");
+    lc_clawtilla_channel_set_reconnect_backoff(channel, 0);
+    lc_clawtilla_channel_set_token_file(channel, fifo);
+
+    tick_id = g_timeout_add(10, on_tick, &ticker);
+    run_for(30);
+
+    started = g_get_monotonic_time();
+    lc_channel_connect_async(LC_CHANNEL(channel), NULL, on_connect_outcome,
+                             &outcome);
+    g_assert_cmpint(g_get_monotonic_time() - started, <, 100 * 1000);
+
+    /* 300 ms with the read stuck: the loop runs, nothing is dialled. */
+    run_for(300);
+    g_assert_false(outcome.done);
+    g_assert_true(lc_clawtilla_channel_test_is_connecting(channel));
+    g_assert_null(fixture.accepted);
+    g_assert_cmpuint(ticker.ticks, >=, 15);
+    g_assert_cmpint(ticker.max_gap, <, 200 * 1000);
+
+    feed_fifo(fifo, "  fifo-token\n");
+
+    g_assert_true(pump_until(outcome_done, &outcome, 5000));
+    g_assert_no_error(outcome.error);
+    g_assert_true(outcome.ok);
+    g_assert_true(pump_until(have_connection, &fixture, 2000));
+
+    hello = read_frame(&fixture, &kind);
+    g_assert_cmpstr(kind, ==, "control.hello");
+    payload = json_object_get_object_member(hello, "payload");
+    g_assert_cmpstr(json_object_get_string_member(payload, "token"),
+                    ==, "fifo-token");
+
+    g_source_remove(tick_id);
+    g_clear_object(&channel);
+    g_unlink(fifo);
+    fixture_teardown(&fixture);
+}
+
+/*
+ * A token file that never answers is bounded by the connect deadline:
+ * the caller hears G_IO_ERROR_TIMED_OUT and nothing is left in flight.
+ */
+static void
+test_token_file_stuck_read_times_out(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(LcClawtillaChannel) channel = NULL;
+    g_autofree gchar *fifo = NULL;
+    ConnectOutcome outcome = { 0 };
+    gint64 started;
+
+    fixture_setup(&fixture);
+    fifo = g_build_filename(fixture.dir, "token", NULL);
+    g_assert_cmpint(mkfifo(fifo, 0600), ==, 0);
+
+    channel = lc_clawtilla_channel_new(fixture.socket_path, "chief");
+    lc_clawtilla_channel_set_reconnect_backoff(channel, 0);
+    lc_clawtilla_channel_set_connect_timeout(channel, 300);
+    lc_clawtilla_channel_set_token_file(channel, fifo);
+
+    started = g_get_monotonic_time();
+    lc_channel_connect_async(LC_CHANNEL(channel), NULL, on_connect_outcome,
+                             &outcome);
+
+    g_assert_true(pump_until(outcome_done, &outcome, 5000));
+    g_assert_false(outcome.ok);
+    g_assert_error(outcome.error, G_IO_ERROR, G_IO_ERROR_TIMED_OUT);
+    g_assert_cmpint(outcome.at - started, >=, 250 * 1000);
+    g_assert_false(lc_clawtilla_channel_test_is_connecting(channel));
+    g_assert_null(fixture.accepted);
+
+    /* Let the worker's open() return, so no thread stays parked in it. */
+    feed_fifo(fifo, "");
+    run_for(50);
+
+    g_clear_error(&outcome.error);
+    g_clear_object(&channel);
+    g_unlink(fifo);
+    fixture_teardown(&fixture);
+}
+
+/*
+ * A token file that does not exist is a warning, as it always was, and
+ * not a failed start: the connect goes ahead without a token.
+ */
+static void
+test_token_file_missing_warns(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(LcClawtillaChannel) channel = NULL;
+    g_autoptr(JsonObject) hello = NULL;
+    g_autofree gchar *kind = NULL;
+    g_autofree gchar *missing = NULL;
+    ConnectOutcome outcome = { 0 };
+    JsonObject *payload;
+
+    fixture_setup(&fixture);
+    missing = g_build_filename(fixture.dir, "no-such-token", NULL);
+
+    channel = lc_clawtilla_channel_new(fixture.socket_path, "chief");
+    lc_clawtilla_channel_set_reconnect_backoff(channel, 0);
+    lc_clawtilla_channel_set_token_file(channel, missing);
+
+    g_test_expect_message("LibreClaw", G_LOG_LEVEL_WARNING,
+                          "Clawtilla token file *no-such-token*");
+    lc_channel_connect_async(LC_CHANNEL(channel), NULL, on_connect_outcome,
+                             &outcome);
+    g_assert_true(pump_until(outcome_done, &outcome, 5000));
+    g_test_assert_expected_messages();
+
+    g_assert_no_error(outcome.error);
+    g_assert_true(outcome.ok);
+    g_assert_true(pump_until(have_connection, &fixture, 2000));
+
+    hello = read_frame(&fixture, &kind);
+    g_assert_cmpstr(kind, ==, "control.hello");
+    payload = json_object_get_object_member(hello, "payload");
+    g_assert_false(json_object_has_member(payload, "token"));
+
+    g_clear_object(&channel);
+    fixture_teardown(&fixture);
+}
+
+/*
  * A connect that never lands fails at its deadline, cleanly: the
  * caller hears G_IO_ERROR_TIMED_OUT (reconnection is off), the channel
  * is down and nothing is left in flight, and the loop never stalled.
@@ -3658,6 +3834,12 @@ main(int argc, char *argv[])
                     test_disconnect_says_bye);
     g_test_add_func("/clawtilla-channel/connect/slow-keeps-loop-running",
                     test_connect_slow_keeps_loop_running);
+    g_test_add_func("/clawtilla-channel/token-file/fifo-keeps-loop-running",
+                    test_token_file_fifo_keeps_loop_running);
+    g_test_add_func("/clawtilla-channel/token-file/stuck-read-times-out",
+                    test_token_file_stuck_read_times_out);
+    g_test_add_func("/clawtilla-channel/token-file/missing-warns",
+                    test_token_file_missing_warns);
     g_test_add_func("/clawtilla-channel/connect/times-out",
                     test_connect_times_out);
     g_test_add_func("/clawtilla-channel/connect/backlog-full-fails-cleanly",

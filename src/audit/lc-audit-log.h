@@ -25,9 +25,11 @@ G_DECLARE_FINAL_TYPE(LcAuditLog, lc_audit_log, LC, AUDIT_LOG, GObject)
 
 /**
  * lc_audit_log_new:
- * @db: an #LcDatabase for persistence (borrowed, must outlive the log)
+ * @db: an #LcDatabase for persistence
  *
- * Creates a new audit log backed by @db.
+ * Creates a new audit log backed by @db.  The log's writer thread holds
+ * a reference to @db, since it may still be writing after the log is
+ * gone (see lc_audit_log_record()).
  *
  * Returns: (transfer full): a new #LcAuditLog
  */
@@ -46,6 +48,15 @@ lc_audit_log_new(LcDatabase *db);
  *
  * Records an audit event. Fire-and-forget: errors are logged via
  * g_warning() but do not propagate.
+ *
+ * Registered hooks run on the calling thread before this returns.  The
+ * database insert does not: the event is copied and queued, and one
+ * writer thread per log inserts events in the order they were recorded,
+ * so recording never waits on the database (Since 0.39.0; it used to
+ * insert synchronously on the caller's thread, which was the main loop
+ * for nearly every caller).  Use lc_audit_log_flush() to wait for what
+ * has been recorded so far.  Disposing the log waits, bounded, for the
+ * queue to drain.
  */
 void
 lc_audit_log_record(
@@ -87,6 +98,25 @@ lc_audit_log_query_formatted(
     gboolean     show_messages,
     gboolean     show_responses
 );
+
+/**
+ * lc_audit_log_flush:
+ * @self: an #LcAuditLog
+ * @timeout_ms: the longest to wait, in milliseconds
+ *
+ * Blocks until every event recorded before the call has been written to
+ * the database (or failed to be), or @timeout_ms has passed.  This waits
+ * on the database: call it at shutdown or from a worker thread, never
+ * from a main-loop callback.  lc_audit_log_query_formatted() calls it
+ * first, so a query sees what was recorded before it.
+ *
+ * Returns: %TRUE if everything recorded before the call was written,
+ *   %FALSE on timeout
+ *
+ * Since: 0.39.0
+ */
+gboolean
+lc_audit_log_flush(LcAuditLog *self, guint timeout_ms);
 
 /**
  * lc_audit_log_add_hook:

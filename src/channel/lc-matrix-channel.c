@@ -201,6 +201,16 @@ struct _LcMatrixChannel
     guint                connect_gen;
 
     /*
+     * A connect's credential read is in flight (VENTURE #407).  With
+     * self->soup set, the session is running; either way a second
+     * connect_async is refused rather than allowed to overwrite the
+     * live session and cancellable, which leaked both and left two
+     * /sync loops sharing the new session.  Cleared by the read's own
+     * completion and by disconnect.
+     */
+    gboolean             connect_reading;
+
+    /*
      * First dispose takes one extra ref and drops it from an idle.
      * A soup callback that cancel runs synchronously can then weak-get
      * and unref without finalize re-entering dispose.  The idle's unref
@@ -2190,9 +2200,9 @@ inbound_drop_all(LcMatrixChannel *self)
 
 static void inbound_flight_done(MatrixInboundItem *item);
 
+/* The reply body is held by reference, never copied (VENTURE #407). */
 typedef struct {
-    gchar *data;
-    gsize  len;
+    GBytes *body;
 } ReplyParseJob;
 
 static void
@@ -2202,7 +2212,7 @@ reply_parse_job_free(gpointer data)
 
     if (job == NULL)
         return;
-    g_free(job->data);
+    g_bytes_unref(job->body);
     g_free(job);
 }
 
@@ -2214,13 +2224,16 @@ reply_parse_worker(
     GCancellable *cancellable
 ){
     ReplyParseJob *job = task_data;
+    const gchar *data;
+    gsize len = 0;
 
     (void)source;
     (void)cancellable;
 
+    data = g_bytes_get_data(job->body, &len);
     g_task_return_pointer(
         task,
-        reply_parts_from_data(job->data, job->len),
+        reply_parts_from_data(data, len),
         reply_parts_free);
 }
 
@@ -2262,7 +2275,8 @@ on_reply_parsed(
  *
  * The GET of the replied-to event finished.  A dropped item ends its
  * flight and, if it was the last one, is freed -- @self may be gone.
- * A body is copied and parsed on a worker; the flight stays taken
+ * A body is handed by reference to a worker and parsed there; the
+ * flight stays taken
  * until that parse comes back, so the room does not deliver early.
  * Any failure leaves the context NULL, which delivers the stripped
  * body exactly as a failed synchronous fetch did.
@@ -2302,9 +2316,7 @@ on_reply_context_read(
     }
 
     job = g_new0(ReplyParseJob, 1);
-    job->len = len;
-    job->data = g_malloc(len);
-    memcpy(job->data, data, len);
+    job->body = g_steal_pointer(&body);
 
     task = g_task_new(NULL, NULL, on_reply_parsed, item);
     g_task_set_task_data(task, job, reply_parse_job_free);
@@ -2511,6 +2523,13 @@ add_bearer(
 }
 
 /*
+ * Redirects followed, without credentials, after the media download's
+ * own (VENTURE #407).  A CDN may chain a signed URL once or twice; past
+ * this the download fails.
+ */
+#define MEDIA_MAX_REDIRECT_HOPS 3
+
+/*
  * media_session_send:
  *
  * One GET on a session that belongs to this worker.  @authed adds the
@@ -2539,6 +2558,9 @@ media_session_send(
                     "failed to build download request for %s", url);
         return FALSE;
     }
+
+    /* The follow-up too: media_download_worker() takes every hop. */
+    soup_message_add_flags(msg, SOUP_MESSAGE_NO_REDIRECT);
 
     if (authed)
         add_bearer(msg, access_token);
@@ -2658,6 +2680,7 @@ media_download_worker(
     GError *error = NULL;
     g_autofree gchar *target = NULL;
     gboolean ok;
+    gint hops = 0;
 
     (void)source;
 
@@ -2687,16 +2710,45 @@ media_download_worker(
     ok = media_session_send(session, job->download_url, TRUE,
                             job->access_token, cancellable,
                             &msg, &stream, &error);
-    if (ok) {
-        target = lc_http_redirect_target(msg);
-        if (target != NULL) {
-            g_object_unref(stream);
-            g_object_unref(msg);
-            stream = NULL;
-            msg = NULL;
-            ok = media_session_send(session, target, FALSE, NULL,
-                                    cancellable, &msg, &stream, &error);
+
+    /*
+     * The credentialed request never follows a redirect.  Where it
+     * pointed is fetched again with no Authorization -- the spec lets a
+     * homeserver send /download to a CDN's signed URL.  Each follow-up
+     * also refuses libsoup's own following (VENTURE #407: it used to
+     * follow up to libsoup's limit of 20, anywhere), so every hop is
+     * this loop's: http or https only (lc_http_redirect_target()), and
+     * at most MEDIA_MAX_REDIRECT_HOPS of them.
+     */
+    while (ok && (target = lc_http_redirect_target(msg)) != NULL) {
+        g_object_unref(stream);
+        g_object_unref(msg);
+        stream = NULL;
+        msg = NULL;
+
+        if (hops == MEDIA_MAX_REDIRECT_HOPS) {
+            g_set_error(&error, G_IO_ERROR, G_IO_ERROR_TOO_MANY_LINKS,
+                        "more than %d redirects after the media download",
+                        MEDIA_MAX_REDIRECT_HOPS);
+            ok = FALSE;
+            break;
         }
+        hops++;
+
+        ok = media_session_send(session, target, FALSE, NULL,
+                                cancellable, &msg, &stream, &error);
+        g_clear_pointer(&target, g_free);
+    }
+
+    /*
+     * Only a success is the file.  An error page -- or a redirect that
+     * named nowhere usable -- was written out as the attachment before.
+     */
+    if (ok && !SOUP_STATUS_IS_SUCCESSFUL(soup_message_get_status(msg))) {
+        g_set_error(&error, G_IO_ERROR, G_IO_ERROR_FAILED,
+                    "media download answered HTTP %u",
+                    soup_message_get_status(msg));
+        ok = FALSE;
     }
 
     if (ok)
@@ -4396,6 +4448,10 @@ on_credentials_read(
     result = g_task_propagate_pointer(G_TASK(res), &error);
     g_clear_error(&error);
 
+    /* A stale read's flag was already cleared by the disconnect. */
+    if (job != NULL && self->connect_gen == job->connect_gen)
+        self->connect_reading = FALSE;
+
     if (job == NULL || self->connect_gen != job->connect_gen) {
         credential_result_free(result);
         g_task_return_new_error(
@@ -4461,6 +4517,19 @@ lc_matrix_channel_connect_async(
     g_task_set_source_tag(task, lc_matrix_channel_connect_async);
 
     /*
+     * Never a second session beside a live one (VENTURE #407): the
+     * caller disconnects first.  Reconnects after a failure are the
+     * channel's own and reuse this connect's session.
+     */
+    if (self->soup != NULL || self->connect_reading) {
+        g_task_return_new_error(
+            task, G_IO_ERROR, G_IO_ERROR_PENDING,
+            "Matrix channel is already %s; disconnect it first",
+            self->connect_reading ? "connecting" : "connected");
+        return;
+    }
+
+    /*
      * No file to read: the old inline path.  A configured file is
      * read on a worker, and this task completes only after that, so
      * the first /sync sees the restored since token.
@@ -4485,6 +4554,7 @@ lc_matrix_channel_connect_async(
         job->access_path = g_strdup(self->access_token_file);
         job->sync_path = g_strdup(self->sync_token_file);
         job->connect_gen = self->connect_gen;
+        self->connect_reading = TRUE;
 
         read_task = g_task_new(self, NULL, on_credentials_read,
                                g_steal_pointer(&task));
@@ -4524,6 +4594,7 @@ lc_matrix_channel_disconnect_async(
      * sees the new generation and does not start another /sync. */
     self->connect_gen++;
     self->sync_gen++;
+    self->connect_reading = FALSE;
 
     task = g_task_new(self, NULL, cb, data);
     g_task_set_source_tag(task, lc_matrix_channel_disconnect_async);

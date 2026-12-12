@@ -19,6 +19,7 @@ FAIL=0
 check () {
     if [[ $# -ne 2 ]]
     then
+        # shellcheck disable=SC2016  # backticks are literal text
         echo '`check()` requires 2 positional arguments'
         echo 'check <description> <condition-result>'
         exit 1
@@ -45,7 +46,7 @@ main () {
     # shell config that offers bare `cd projectname` -- `cd` echoes the
     # directory it resolved to, so the command substitution captures that
     # line as well as pwd's and repo_root ends up holding two paths.
-    repo_root="$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+    repo_root="$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
     makefile="${repo_root}/Makefile"
 
     printf '\033[33m========================================\033[0m\n'
@@ -58,19 +59,43 @@ main () {
     grep -qE '^\$\(OUTDIR\)/lc-version\.h:.*config\.mk' "${makefile}"
     check "lc-version.h depends on config.mk" "$?"
 
-    # And the version actually shipped must match what config.mk declares,
-    # for whichever build tree exists.
+    # And the version actually shipped must match what config.mk declares.
+    #
+    # `make test` names its own tree in LC_BUILD_DIR, and only that tree is
+    # checked.  `make clean` removes one build type, so after a debug or
+    # ASan build a version bump followed by `make clean all test` left
+    # build/debug holding the previous version's header, and this test
+    # failed a release gate over a tree the gate had not built -- reading
+    # exactly like the regression it exists to catch.  A stale header in
+    # the tree under test still fails.  Run by hand with no LC_BUILD_DIR,
+    # every tree that exists is checked, as before.
     local cfg_major cfg_minor cfg_micro
     cfg_major="$(grep -E '^VERSION_MAJOR' "${repo_root}/config.mk" | awk '{print $3}')"
     cfg_minor="$(grep -E '^VERSION_MINOR' "${repo_root}/config.mk" | awk '{print $3}')"
     cfg_micro="$(grep -E '^VERSION_MICRO' "${repo_root}/config.mk" | awk '{print $3}')"
 
+    local -a trees=()
+    if [[ -n "${LC_BUILD_DIR:-}" ]]
+    then
+        trees=("${LC_BUILD_DIR}")
+    else
+        trees=("${repo_root}/build/release" "${repo_root}/build/debug")
+    fi
+
     local checked=0
-    local build_type
-    for build_type in release debug
+    local tree
+    for tree in "${trees[@]}"
     do
-        local header="${repo_root}/build/${build_type}/lc-version.h"
-        [[ -f "${header}" ]] || continue
+        local header="${tree}/lc-version.h"
+        if [[ ! -f "${header}" ]]
+        then
+            # A tree `make test` just built always has its header.
+            if [[ -n "${LC_BUILD_DIR:-}" ]]
+            then
+                check "${tree} has lc-version.h" 1
+            fi
+            continue
+        fi
         checked=1
 
         local h_major h_minor h_micro
@@ -79,7 +104,7 @@ main () {
         h_micro="$(grep -E '^#define LC_VERSION_MICRO' "${header}" | awk '{print $3}')"
 
         [[ "${h_major}.${h_minor}.${h_micro}" == "${cfg_major}.${cfg_minor}.${cfg_micro}" ]]
-        check "build/${build_type} header reports ${cfg_major}.${cfg_minor}.${cfg_micro} (got ${h_major}.${h_minor}.${h_micro})" "$?"
+        check "${tree#"${repo_root}/"} header reports ${cfg_major}.${cfg_minor}.${cfg_micro} (got ${h_major}.${h_minor}.${h_micro})" "$?"
     done
 
     if [[ "${checked}" == "0" ]]

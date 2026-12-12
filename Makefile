@@ -252,19 +252,19 @@ include rules.mk
 # Build bundled dependencies
 $(AI_GLIB_STATIC):
 	@echo "Building ai-glib..."
-	$(MAKE) -C $(AI_GLIB_DIR) static DEBUG=0 HAVE_ONNXRUNTIME=$(HAVE_ONNXRUNTIME)
+	$(MAKE) -C $(AI_GLIB_DIR) static $(AI_GLIB_MAKEVARS) HAVE_ONNXRUNTIME=$(HAVE_ONNXRUNTIME)
 
 $(HTMX_GLIB_STATIC):
 	@echo "Building htmx-glib..."
-	$(MAKE) -C $(HTMX_GLIB_DIR) static DEBUG=0
+	$(MAKE) -C $(HTMX_GLIB_DIR) static DEBUG=0 ASAN=0 UBSAN=0
 
 $(YAML_GLIB_STATIC):
 	@echo "Building yaml-glib..."
-	$(MAKE) -C $(YAML_GLIB_DIR) lib DEBUG=0
+	$(MAKE) -C $(YAML_GLIB_DIR) lib DEBUG=0 ASAN=0 UBSAN=0
 
 $(PODOMATION_STATIC):
 	@echo "Building podomation..."
-	$(MAKE) -C $(PODOMATION_DIR) static DEBUG=0
+	$(MAKE) -C $(PODOMATION_DIR) static DEBUG=0 ASAN=0 UBSAN=0
 
 # Build podomation loadable modules into $(OUTDIR)/modules/ so the
 # locally-built binary finds them instead of system-installed ones.
@@ -291,17 +291,21 @@ pod-modules: $(PODOMATION_STATIC) $(PODOMATION_VERSION_H)
 	@# above) and build the deps to completion first, then the modules -- never
 	@# invoking podomation's "version" target, whose intermediate-file handling
 	@# deletes pod-version.h out from under the module and libreclaw compiles.
-	$(MAKE) -C $(PODOMATION_DIR) deps DEBUG=0
+	$(MAKE) -C $(PODOMATION_DIR) deps DEBUG=0 ASAN=0 UBSAN=0
 	@# Build the modules with the jobserver disabled (MAKEFLAGS cleared) so the
 	@# explicit -j1 is honoured.  Under the parent's jobserver the module builds
 	@# run in parallel and non-deterministically drop pod-version.h; a genuinely
 	@# serial module build never does.
+	@# Clearing MAKEFLAGS does not clear the environment, and make
+	@# exports command-line variables into it: ASAN=1 from
+	@# `make DEBUG=1 ASAN=1` reached ai-glib through here and rebuilt
+	@# the release archive instrumented.  So the sanitizers are pinned.
 	@# Clearing MAKEFLAGS also drops the command-line variables an
 	@# embedder set -- CRISPY_DIR and friends -- so podomation would fall
 	@# back to its own bundled copies, which an embedder sharing one
 	@# checkout does not have.  Pass them explicitly.
 	MAKEFLAGS= $(MAKE) -j1 -C $(PODOMATION_DIR) modules DEBUG=0 \
-		$(POD_DEP_DIRS)
+		ASAN=0 UBSAN=0 HAVE_ONNXRUNTIME=$(HAVE_ONNXRUNTIME) $(POD_DEP_DIRS)
 	@mkdir -p $(OUTDIR)/modules
 	@# Copied to a temporary name and renamed into place, never written
 	@# over the file that is already there.
@@ -698,7 +702,7 @@ test: $(BIN_TARGET) $(TEST_BINARIES) pod-modules
 	@echo "Running build-system tests..."
 	@bash $(TESTDIR)/test-gir-autodetect.sh || exit 1
 	@bash $(TESTDIR)/test-submodule-check.sh || exit 1
-	@bash $(TESTDIR)/test-version-header.sh || exit 1
+	@LC_BUILD_DIR=$(abspath $(OUTDIR)) bash $(TESTDIR)/test-version-header.sh || exit 1
 	@bash $(TESTDIR)/test-pkgconfig.sh || exit 1
 	@bash $(TESTDIR)/test-source-helpers.sh || exit 1
 	@bash $(TESTDIR)/test-http-constructors.sh || exit 1
@@ -720,7 +724,7 @@ test-verbose: $(BIN_TARGET) $(TEST_BINARIES) pod-modules
 	@echo "Running build-system tests..."
 	@bash $(TESTDIR)/test-gir-autodetect.sh || exit 1
 	@bash $(TESTDIR)/test-submodule-check.sh || exit 1
-	@bash $(TESTDIR)/test-version-header.sh || exit 1
+	@LC_BUILD_DIR=$(abspath $(OUTDIR)) bash $(TESTDIR)/test-version-header.sh || exit 1
 	@bash $(TESTDIR)/test-pkgconfig.sh || exit 1
 	@bash $(TESTDIR)/test-source-helpers.sh || exit 1
 	@bash $(TESTDIR)/test-http-constructors.sh || exit 1
@@ -890,6 +894,17 @@ uninstall:
 # GObject Introspection (Since 0.18.0: built by default.
 # Since 0.19.4: auto-detect — see GIR block in config.mk.)
 #
+# These namespaces are embedded in liblc. Export every described symbol,
+# including dependency APIs that libreclaw itself never calls. Podomation's
+# embedded C compiler needs crispy as its private link dependency.
+#
+# With or without GIR: podomation's loadable modules resolve pod_* from
+# the host library, so a liblc built with GIR off (a sanitizer build, or
+# a host without g-ir-scanner) used to keep only the archive members
+# libreclaw itself calls, and test-pod-module-symbols.sh failed every
+# `make DEBUG=1 ASAN=1 test` on symbols no module could then load.
+GIR_BUNDLED_LIBS = -Wl,--whole-archive $(AI_GLIB_STATIC) $(PODOMATION_STATIC) $(MCP_GLIB_STATIC) -Wl,--no-whole-archive $(LR_CRISPY_STATIC) $(shell pkg-config --libs libxml-2.0)
+
 # Embedders like cmacs rely on GIR being on by default so
 # `(gi-require "Lc" "1.0")` works without an explicit opt-in.
 ifeq ($(GIR),1)
@@ -905,14 +920,10 @@ BUNDLED_TYPELIBS = $(BUNDLED_GIR_NAMES:%=$(OUTDIR)/%.typelib)
 
 .PHONY: bundled-gir
 bundled-gir:
-	$(MAKE) -C $(AI_GLIB_DIR) DEBUG=0 ASAN=0 UBSAN=0 GIR=1 GIR_SCANNER='$(GIR_SCANNER) --warn-error' static gir
+	$(MAKE) -C $(AI_GLIB_DIR) $(AI_GLIB_MAKEVARS) HAVE_ONNXRUNTIME=$(HAVE_ONNXRUNTIME) GIR=1 GIR_SCANNER='$(GIR_SCANNER) --warn-error' static gir
 	$(MAKE) -C $(PODOMATION_DIR) DEBUG=0 ASAN=0 UBSAN=0 static typelib
 	$(MAKE) -C $(MCP_GLIB_DIR) ASAN=0 UBSAN=0 build/libmcp-glib-1.0.a gir
 
-# These namespaces are embedded in liblc. Export every described symbol,
-# including dependency APIs that libreclaw itself never calls. Podomation's
-# embedded C compiler needs crispy as its private link dependency.
-GIR_BUNDLED_LIBS = -Wl,--whole-archive $(AI_GLIB_STATIC) $(PODOMATION_STATIC) $(MCP_GLIB_STATIC) -Wl,--no-whole-archive $(LR_CRISPY_STATIC) $(shell pkg-config --libs libxml-2.0)
 $(LIB_SHARED): $(BUNDLED_GIRS) Makefile config.mk
 
 $(OUTDIR)/AiGlib-1.0.gir: $(AI_GLIB_OUTDIR)/AiGlib-1.0.gir | bundled-gir $(OUTDIR)

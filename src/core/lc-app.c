@@ -2317,6 +2317,15 @@ lc_app_dispose(GObject *object)
         g_clear_object(&self->bridge_server);
     }
     g_clear_pointer(&self->bridge_registry, lc_bridge_tool_registry_unref);
+    /*
+     * Audit entries are written by the log's own thread (VENTURE #397).
+     * Wait for them here, before the database is closed below: another
+     * holder of the log (a cron report in flight) would otherwise keep it
+     * alive past the close, and its last entries would be dropped.
+     */
+    if (self->audit_log != NULL &&
+        !lc_audit_log_flush(self->audit_log, 10 * 1000))
+        g_warning("Audit log: entries still being written at shutdown");
     g_clear_object(&self->audit_log);
     g_clear_object(&self->skill_manager);
 
@@ -4154,8 +4163,6 @@ lc_app_run(LcApp *self)
                                                       "token_file");
             if (token_file != NULL) {
                 g_autofree gchar *expanded = NULL;
-                g_autofree gchar *token = NULL;
-                g_autoptr(GError) token_error = NULL;
 
                 /* Same "~" handling the config getters do, inline rather
                  * than exported: one call site does not justify widening
@@ -4166,17 +4173,12 @@ lc_app_run(LcApp *self)
                 else
                     expanded = g_strdup(token_file);
 
-                if (g_file_get_contents(expanded, &token, NULL, &token_error)) {
-                    g_strstrip(token);
-                    lc_clawtilla_channel_set_token(clawtilla, token);
-                } else {
-                    /* Not fatal: the daemon may not require a token, and
-                     * failing startup over a missing one would be worse than
-                     * being turned away at the handshake with a clear
-                     * message. */
-                    g_warning("Clawtilla token file %s: %s",
-                              expanded, token_error->message);
-                }
+                /* Read by the channel on a worker at each connect, never
+                 * here: under lc_app_new_embedded() this is the host's
+                 * main loop, and a token on a hung mount stalled it
+                 * (VENTURE #399).  A failed read is still only a
+                 * warning. */
+                lc_clawtilla_channel_set_token_file(clawtilla, expanded);
             }
 
             backoff = lc_config_get_channel_int(self->config, "clawtilla",

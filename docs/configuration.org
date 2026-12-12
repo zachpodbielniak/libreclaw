@@ -955,9 +955,9 @@ Joins a clawtilla fleet: the channel dials out to the daemon's agent socket and 
 | =enabled=                   | boolean | no               | =false= | Enable or disable the channel. |
 | =socket=                    | string  | yes (if enabled) | ---     | The daemon's agent socket. |
 | =agent_id=                  | string  | yes (if enabled) | ---     | This agent's id, as clawtilla knows it. |
-| =token_file=                | string  | no               | ---     | A file holding the shared secret sent in =control.hello=. Tilde-expanded. |
+| =token_file=                | string  | no               | ---     | A file holding the shared secret sent in =control.hello=. Tilde-expanded. Read on a worker thread at the start of every connect, within =connect_timeout_seconds= (since 0.39.0, VENTURE #399); unreadable is a warning, not a failed start. |
 | =reconnect_backoff_seconds= | integer | no               | =5=     | Base delay before a dropped or failed connection is retried, doubling per consecutive failure up to 300 seconds. =0= turns reconnection off, and then an unreachable daemon is a startup error. |
-| =connect_timeout_seconds=   | integer | no               | =10=    | How long one connect to the socket may take (since 0.35.1, VENTURE #340). A connect still unfinished then is cancelled and counts as a failed one: it is retried on the backoff. 1 to 3600; anything else is a warning and the default. |
+| =connect_timeout_seconds=   | integer | no               | =10=    | How long one connect to the socket may take, reading =token_file= included (since 0.35.1, VENTURE #340). A connect still unfinished then is cancelled and counts as a failed one: it is retried on the backoff. 1 to 3600; anything else is a warning and the default. |
 | =send_queue_max_bytes=      | integer | no               | =67108864= (64 MiB) | The most a connection's outbound frame queue may hold while the daemon is not reading (since 0.35.1, VENTURE #341). A send that leaves more queued gives the connection up as a write error does: every queued frame fails, one warning names the size, and the channel reconnects on the backoff. At least 1048576 (1 MiB); anything smaller is a warning and the default. |
 
 #+begin_src yaml
@@ -2329,6 +2329,8 @@ podomation:
 
 ** Audit Log
 When =persist_dir= is configured, all significant actions are logged to the SQLite database automatically. The audit log provides a queryable history of all agent activity.
+
+Recording an action never waits on the database (since 0.39.0, VENTURE #397). Audit hooks run at once, on the thread that recorded the action; the row itself is queued and written by the audit log's own writer thread, in the order the actions were recorded. A query through the audit log (=libreclaw audit=, ={{audit_summary}}=) first waits, up to 10 seconds, for what was recorded before it. At shutdown the queue is written out, up to 10 seconds, before the database is closed; past that a warning names how many entries were still being written.
 
 *** Logged Actions
 | Action             | Description                                             |
