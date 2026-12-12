@@ -26,9 +26,12 @@
  *
  * Status reconciliation
  * =====================
- *   .done file exists                 → DONE  (exit code parsed)
- *   no .done and kill(pid, 0) == 0    → RUNNING
- *   no .done and kill(pid, 0) ENOENT  → DEAD  (killed / rebooted)
+ *   .done holds an exit code          → DONE  (exit code parsed)
+ *   no code yet and kill(pid, 0) == 0 → RUNNING
+ *   no code yet and kill(pid, 0) ENOENT → DEAD  (killed / rebooted)
+ *
+ * "No code yet" includes a .done the shell has created but not yet
+ * written (Since 0.39.0: it used to read as DONE with no exit code).
  *
  * The .done sentinel is sticky: a DONE job stays DONE even after a
  * host reboot recycles the pid.

@@ -989,6 +989,33 @@ delete_if_exists(const gchar *path, GError **error)
     return FALSE;
 }
 
+/*
+ * Whether the .done sentinel at @path holds an exit code yet, and which.
+ * The wrapper writes it with `printf ... > done`: the shell creates the
+ * file before printf fills it, so a reader in between found the file,
+ * reported DONE, and then exit_code() failed on an empty sentinel
+ * (/subagent/quote-in-state-dir, under load).  A sentinel that exists
+ * but holds no number is not finished yet -- or, with the worker gone,
+ * a worker killed mid-write, which status_internal() reports as DEAD.
+ */
+static gboolean
+done_sentinel_code(const gchar *path,
+                   gint        *out_code)
+{
+    g_autofree gchar *contents = NULL;
+    gchar *end = NULL;
+    gint64 parsed;
+
+    if (!g_file_get_contents(path, &contents, NULL, NULL))
+        return FALSE;
+    parsed = g_ascii_strtoll(contents, &end, 10);
+    if (end == contents)
+        return FALSE;
+    if (out_code != NULL)
+        *out_code = (gint)parsed;
+    return TRUE;
+}
+
 static gboolean
 status_internal(LcSubagent        *self,
                 const gchar       *job_id,
@@ -1008,7 +1035,7 @@ status_internal(LcSubagent        *self,
     }
     done_path = job_done_path(self, job_id);
 
-    if (g_file_test(done_path, G_FILE_TEST_EXISTS)) {
+    if (done_sentinel_code(done_path, NULL)) {
         *out_status = LC_SUBAGENT_STATUS_DONE;
         return TRUE;
     }
@@ -1315,10 +1342,6 @@ lc_subagent_exit_code(LcSubagent  *self,
                       GError     **error)
 {
     g_autofree gchar *done_path = NULL;
-    g_autofree gchar *contents = NULL;
-    gsize len = 0;
-    gchar *end = NULL;
-    gint64 parsed;
 
     g_return_val_if_fail(LC_IS_SUBAGENT(self), FALSE);
     g_return_val_if_fail(out_exit_code != NULL, FALSE);
@@ -1339,22 +1362,12 @@ lc_subagent_exit_code(LcSubagent  *self,
         return FALSE;
     }
     done_path = job_done_path(self, job_id);
-    if (!g_file_test(done_path, G_FILE_TEST_EXISTS)) {
+    if (!done_sentinel_code(done_path, out_exit_code)) {
         g_set_error(error, LC_SUBAGENT_ERROR, LC_SUBAGENT_ERROR_STATE,
                     "Job %s has no exit code (status is not DONE)",
                     job_id);
         return FALSE;
     }
-    if (!g_file_get_contents(done_path, &contents, &len, error))
-        return FALSE;
-    parsed = g_ascii_strtoll(contents, &end, 10);
-    if (end == contents) {
-        g_set_error(error, LC_SUBAGENT_ERROR, LC_SUBAGENT_ERROR_STATE,
-                    "Job %s sentinel %s is not parseable",
-                    job_id, done_path);
-        return FALSE;
-    }
-    *out_exit_code = (gint)parsed;
     return TRUE;
 }
 

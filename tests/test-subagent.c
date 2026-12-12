@@ -2369,6 +2369,14 @@ test_reap_falls_back_when_no_sentinel(Fixture       *f,
     g_assert_cmpint(g_unlink(done_path), ==, 0);
     g_assert_cmpint(g_unlink(out_path), ==, 0);
 
+    /*
+     * The sentinel is written just before the worker shell exits, so
+     * the worker can still be alive here -- reported RUNNING, and never
+     * reaped.  Under load that lost the race (0 reaped).  Wait for it.
+     */
+    g_assert_cmpint(wait_terminal(agent, job_id, 5000), ==,
+                    LC_SUBAGENT_STATUS_DEAD);
+
     g_assert_true(g_file_get_contents(state_path, &contents, NULL, NULL));
     {
         gchar *at = strstr(contents, "\"started_at\":");
