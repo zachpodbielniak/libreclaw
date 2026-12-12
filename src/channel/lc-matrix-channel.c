@@ -199,6 +199,15 @@ struct _LcMatrixChannel
      */
     guint                sync_gen;
     guint                connect_gen;
+
+    /*
+     * First dispose takes one extra ref and drops it from an idle.
+     * A soup callback that cancel runs synchronously can then weak-get
+     * and unref without finalize re-entering dispose.  The idle's unref
+     * runs dispose again; the flag stops a second idle.
+     */
+    gboolean             dispose_guard;
+    guint                dispose_idle_id;
 };
 
 G_DEFINE_FINAL_TYPE_WITH_CODE(
@@ -493,6 +502,10 @@ static guint token_write_delay_ms = 0;
  * A sleep on the main context would already be over before a test
  * could count ticks. */
 static gint credential_read_delay_ms = 0;
+
+/* Entries into on_sync_response().  Process wide, so a test can see
+ * the callback after the channel it belonged to is gone. */
+static gint sync_response_hits = 0;
 
 /* A write held by token_write_delay_ms: its bytes and its writer ref. */
 typedef struct {
@@ -989,14 +1002,15 @@ extract_member_display_names(
 /* ========================================================================= */
 
 /*
- * One in-flight GET /rooms/{id}/members. The channel is reffed for the
- * life of the request so finalize cannot free the name tables while
- * the callback still writes them. room_id says which inner table the
- * chunk belongs to.
+ * One in-flight GET /rooms/{id}/members.  The channel is a weak ref:
+ * a strong one would pin the object, and with it the /sync long-poll,
+ * past the last external unref (VENTURE #356).  The callback writes
+ * the name table only when the weak ref still resolves.  room_id says
+ * which inner table the chunk belongs to.
  */
 typedef struct {
-    LcMatrixChannel *self;
-    gchar           *room_id;
+    GWeakRef channel;
+    gchar   *room_id;
 } MembersFetch;
 
 static void
@@ -1006,7 +1020,7 @@ members_fetch_free(MembersFetch *fetch)
         return;
 
     g_free(fetch->room_id);
-    g_clear_object(&fetch->self);
+    g_weak_ref_clear(&fetch->channel);
     g_free(fetch);
 }
 
@@ -1080,8 +1094,9 @@ json_object_parse_worker(
  *
  * Takes ownership of @data and parses it on a worker.  @source is
  * reffed for the life of the task when it is not NULL (the channel,
- * for /sync).  A member parse passes NULL and keeps the channel alive
- * with the MembersFetch reference instead.
+ * for /sync).  A member parse passes NULL.  Its callback holds only
+ * the weak ref in MembersFetch, so a channel that is already gone is
+ * not written.
  */
 static void
 json_parse_async(
@@ -1145,6 +1160,7 @@ on_members_parsed(
     gpointer      user_data
 ){
     MembersFetch *fetch = user_data;
+    LcMatrixChannel *self = NULL;
     JsonNode *root;
     JsonObject *root_obj;
     GHashTable *names;
@@ -1169,11 +1185,15 @@ on_members_parsed(
         goto out;
 
     /*
-     * The fetch holds a reference, so the name table is still alive
-     * even if the channel has disconnected.  Writing it then is
-     * harmless: finalize is the only thing that frees the cache.
+     * Disconnect leaves the object alive, so a parse that was already
+     * queued still fills the cache.  Finalize is what frees it, and a
+     * weak ref that does not resolve means that already happened.
      */
-    names = room_display_names(fetch->self, fetch->room_id, TRUE);
+    self = g_weak_ref_get(&fetch->channel);
+    if (self == NULL)
+        goto out;
+
+    names = room_display_names(self, fetch->room_id, TRUE);
     extract_member_display_names(
         json_object_get_array_member(root_obj, "chunk"),
         names);
@@ -1187,6 +1207,7 @@ on_members_parsed(
 out:
     if (root != NULL)
         json_node_unref(root);
+    g_clear_object(&self);
     members_fetch_free(fetch);
 }
 
@@ -1320,7 +1341,7 @@ fetch_room_members(
     add_auth_headers(self, msg);
 
     fetch = g_new0(MembersFetch, 1);
-    fetch->self = g_object_ref(self);
+    g_weak_ref_init(&fetch->channel, self);
     fetch->room_id = g_strdup(room_id);
 
     g_debug("matrix-channel: fetching room members for %s\n", room_id);
@@ -3745,7 +3766,7 @@ send_presence_online(LcMatrixChannel *self)
         G_PRIORITY_DEFAULT,
         self->sync_cancellable,
         on_presence_response,
-        self);
+        NULL);
 }
 
 /**
@@ -3885,6 +3906,70 @@ on_sync_parsed(
     start_sync(self);
 }
 
+/*
+ * One /sync send or body splice.  Those libsoup and GIO calls take no
+ * GDestroyNotify, so the callback frees the holder.  channel is weak
+ * on purpose (VENTURE #356): a strong ref would pin the channel for
+ * the whole long-poll, dispose would not run, and the last unref
+ * would neither cancel the request nor free the object.  sync_gen is
+ * the generation at the call.  Disconnect and dispose bump it, and a
+ * stale callback must not deliver or reconnect.
+ */
+typedef struct {
+    GWeakRef channel;
+    guint    sync_gen;
+} MatrixSyncCb;
+
+static MatrixSyncCb *
+matrix_sync_cb_new(LcMatrixChannel *self)
+{
+    MatrixSyncCb *cb;
+
+    cb = g_new0(MatrixSyncCb, 1);
+    g_weak_ref_init(&cb->channel, self);
+    cb->sync_gen = self->sync_gen;
+    return cb;
+}
+
+static void
+matrix_sync_cb_free(MatrixSyncCb *cb)
+{
+    if (cb == NULL)
+        return;
+
+    g_weak_ref_clear(&cb->channel);
+    g_free(cb);
+}
+
+/*
+ * matrix_sync_cb_get:
+ *
+ * A strong ref to the channel, or NULL when it has been finalized,
+ * the generation has moved, or the HTTP session is already gone.
+ * The caller unrefs a non-NULL return.  Do not call this on
+ * G_IO_ERROR_CANCELLED: that is how the last unref ends a /sync, and
+ * a get would resurrect an object dispose is tearing down.
+ */
+static LcMatrixChannel *
+matrix_sync_cb_get(MatrixSyncCb *cb)
+{
+    LcMatrixChannel *self;
+
+    if (cb == NULL)
+        return NULL;
+
+    self = g_weak_ref_get(&cb->channel);
+    if (self == NULL)
+        return NULL;
+
+    if (self->sync_gen != cb->sync_gen || self->soup == NULL) {
+        g_object_unref(self);
+        return NULL;
+    }
+
+    return self;
+}
+
 /**
  * on_sync_body_spliced:
  *
@@ -3894,6 +3979,10 @@ on_sync_parsed(
  * returns, and the next /sync is not started until then, so per-room
  * order and the delivery watermark stay what #298 defined.  A token
  * is still persisted only once its batch has settled.
+ *
+ * @user_data is a #MatrixSyncCb.  Cancellation is finished without
+ * looking the channel up.  Any other result looks it up only after
+ * the splice has been finished, so a freed channel is never touched.
  */
 static void
 on_sync_body_spliced(
@@ -3901,12 +3990,31 @@ on_sync_body_spliced(
     GAsyncResult *res,
     gpointer      user_data
 ){
-    LcMatrixChannel *self = LC_MATRIX_CHANNEL(user_data);
+    MatrixSyncCb *cb = user_data;
+    LcMatrixChannel *self;
     GError *error = NULL;
     GOutputStream *mem_stream = G_OUTPUT_STREAM(source);
     g_autofree gchar *data = NULL;
     gsize data_len = 0;
     guint sync_gen;
+
+    g_output_stream_splice_finish(mem_stream, res, &error);
+
+    if (error != NULL &&
+        g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED)) {
+        g_error_free(error);
+        g_object_unref(mem_stream);
+        matrix_sync_cb_free(cb);
+        return;
+    }
+
+    self = matrix_sync_cb_get(cb);
+    if (self == NULL) {
+        g_clear_error(&error);
+        g_object_unref(mem_stream);
+        matrix_sync_cb_free(cb);
+        return;
+    }
 
     /*
      * Body read completed one way or another -- disarm the watchdog
@@ -3915,20 +4023,15 @@ on_sync_body_spliced(
      */
     clear_sync_watchdog(self);
 
-    g_output_stream_splice_finish(mem_stream, res, &error);
-
     if (error != NULL) {
-        if (g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED)) {
-            g_error_free(error);
-            g_object_unref(mem_stream);
-            return;
-        }
         g_warning("matrix-channel: failed to read sync response: %s",
                   error->message);
         g_signal_emit_by_name(LC_CHANNEL(self), "error", error);
         g_error_free(error);
         g_object_unref(mem_stream);
         schedule_reconnect(self);
+        g_object_unref(self);
+        matrix_sync_cb_free(cb);
         return;
     }
 
@@ -3938,6 +4041,8 @@ on_sync_body_spliced(
     if (data == NULL || data_len == 0) {
         g_warning("matrix-channel: empty sync response");
         schedule_reconnect(self);
+        g_object_unref(self);
+        matrix_sync_cb_free(cb);
         return;
     }
 
@@ -3946,6 +4051,8 @@ on_sync_body_spliced(
     sync_gen = self->sync_gen;
     json_parse_async(G_OBJECT(self), g_steal_pointer(&data), data_len,
                      sync_gen, on_sync_parsed, NULL);
+    g_object_unref(self);
+    matrix_sync_cb_free(cb);
 }
 
 /**
@@ -3955,6 +4062,12 @@ on_sync_body_spliced(
  * stream and splices it entirely into a memory buffer before parsing.
  * This ensures the full JSON body is collected even if it arrives in
  * multiple chunks.
+ *
+ * @user_data is a #MatrixSyncCb, not the channel.  The hit counter is
+ * bumped before any use of the channel so a test can see this entry
+ * after the last unref.  G_IO_ERROR_CANCELLED returns without a
+ * weak-get: disconnect and dispose already own the next step, and the
+ * object may already have been finalized.
  */
 static void
 on_sync_response(
@@ -3962,10 +4075,38 @@ on_sync_response(
     GAsyncResult *res,
     gpointer      user_data
 ){
-    LcMatrixChannel *self = LC_MATRIX_CHANNEL(user_data);
+    MatrixSyncCb *cb = user_data;
+    LcMatrixChannel *self;
     GError *error = NULL;
     g_autoptr(GInputStream) stream = NULL;
     GOutputStream *mem_stream;
+
+    g_atomic_int_inc(&sync_response_hits);
+
+    stream = lc_http_send_finish(SOUP_SESSION(source), res, &error);
+
+    if (error != NULL &&
+        g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED)) {
+        /*
+         * Intentional cancellation -- either disconnect() was
+         * called or reset_http_session() invalidated the old
+         * cancellable as part of a reconnect.  In either case the
+         * reconnect path (if needed) is already scheduled, so do
+         * NOT call schedule_reconnect() here or the exponential
+         * backoff will double-tick.  No weak-get: the last unref
+         * reaches this line with the channel already finalized.
+         */
+        g_error_free(error);
+        matrix_sync_cb_free(cb);
+        return;
+    }
+
+    self = matrix_sync_cb_get(cb);
+    if (self == NULL) {
+        g_clear_error(&error);
+        matrix_sync_cb_free(cb);
+        return;
+    }
 
     /*
      * The send completed one way or another -- disarm the watchdog
@@ -3975,25 +4116,13 @@ on_sync_response(
      */
     clear_sync_watchdog(self);
 
-    stream = lc_http_send_finish(SOUP_SESSION(source), res, &error);
-
     if (error != NULL) {
-        if (g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED)) {
-            /*
-             * Intentional cancellation -- either disconnect() was
-             * called or reset_http_session() invalidated the old
-             * cancellable as part of a reconnect.  In either case the
-             * reconnect path (if needed) is already scheduled, so do
-             * NOT call schedule_reconnect() here or the exponential
-             * backoff will double-tick.
-             */
-            g_error_free(error);
-            return;
-        }
         g_warning("matrix-channel: sync request failed: %s", error->message);
         g_signal_emit_by_name(LC_CHANNEL(self), "error", error);
         g_error_free(error);
         schedule_reconnect(self);
+        g_object_unref(self);
+        matrix_sync_cb_free(cb);
         return;
     }
 
@@ -4002,7 +4131,8 @@ on_sync_response(
     /*
      * Splice the entire response body into a resizable memory buffer.
      * g_input_stream_read_bytes_async only returns one chunk which may
-     * be incomplete for large /sync responses.
+     * be incomplete for large /sync responses.  The splice callback
+     * owns a new holder.  Do NOT unref mem_stream here.
      */
     mem_stream = g_memory_output_stream_new_resizable();
 
@@ -4013,7 +4143,7 @@ on_sync_response(
         G_PRIORITY_DEFAULT,
         self->sync_cancellable,
         on_sync_body_spliced,
-        self);
+        matrix_sync_cb_new(self));
 
     /*
      * Re-arm the watchdog to cover the body read.  The connection can
@@ -4023,11 +4153,8 @@ on_sync_response(
      */
     arm_sync_watchdog(self);
 
-    /*
-     * Do NOT unref mem_stream here -- ownership is transferred to the
-     * splice callback (on_sync_body_spliced), which unrefs it after
-     * extracting the buffered data.
-     */
+    g_object_unref(self);
+    matrix_sync_cb_free(cb);
 }
 
 /**
@@ -4073,7 +4200,7 @@ start_sync(LcMatrixChannel *self)
         G_PRIORITY_DEFAULT,
         self->sync_cancellable,
         on_sync_response,
-        self);
+        matrix_sync_cb_new(self));
 
     /*
      * Arm the sync watchdog.  If libsoup3 silently orphans this send
@@ -5837,10 +5964,32 @@ lc_matrix_channel_iface_init(LcChannelInterface *iface)
 /* GObject lifecycle                                                         */
 /* ========================================================================= */
 
+static gboolean
+dispose_release_guard(gpointer user_data)
+{
+    LcMatrixChannel *self = LC_MATRIX_CHANNEL(user_data);
+
+    self->dispose_idle_id = 0;
+    g_object_unref(self);
+    return G_SOURCE_REMOVE;
+}
+
 static void
 lc_matrix_channel_dispose(GObject *object)
 {
     LcMatrixChannel *self = LC_MATRIX_CHANNEL(object);
+
+    /*
+     * Before cancel.  A soup callback that runs inside
+     * g_cancellable_cancel can weak-get; that unref must not finalize
+     * while this dispose is still on the stack.  The idle drops the
+     * guard ref, dispose runs again, and the flag blocks a second idle.
+     */
+    if (!self->dispose_guard) {
+        self->dispose_guard = TRUE;
+        g_object_ref(self);
+        self->dispose_idle_id = lc_idle_add(dispose_release_guard, self);
+    }
 
     self->connect_gen++;
     self->sync_gen++;
@@ -5969,6 +6118,8 @@ lc_matrix_channel_init(LcMatrixChannel *self)
     self->token_writer        = NULL;
     self->sync_gen            = 0;
     self->connect_gen         = 0;
+    self->dispose_guard       = FALSE;
+    self->dispose_idle_id     = 0;
 }
 
 /* ========================================================================= */
@@ -6389,4 +6540,10 @@ void
 lc_matrix_channel_test_set_credential_read_delay(guint delay_ms)
 {
     g_atomic_int_set(&credential_read_delay_ms, (gint)delay_ms);
+}
+
+gint
+lc_matrix_channel_test_sync_response_hits(void)
+{
+    return g_atomic_int_get(&sync_response_hits);
 }

@@ -2998,6 +2998,101 @@ test_reply_context_stop_in_flight(void)
     g_test_trap_assert_passed();
 }
 
+/*
+ * The last reference dropped (no disconnect) while the context is being
+ * fetched: dispose cancels it, the cancelled callback frees its item
+ * without touching the finalized channel (ASan would catch it), and
+ * nothing is delivered.
+ */
+static void
+test_reply_context_dispose_in_flight_child(void)
+{
+    MockMatrixServer *mock = rx298_server();
+    Rx298Log log = { g_ptr_array_new_with_free_func(g_free), 0, 0, 0 };
+    LcMatrixChannel *ch;
+
+    rx298_add_event(mock, "$orig", 1000, 200, RX298_ORIGINAL);
+    rx298_queue_sync(mock, RX298_SYNC("b2",
+        RX298_ROOM("!a:x", RX298_REPLY("$r1", "$orig"))));
+
+    ch = rx298_channel(mock, &log, NULL);
+    WAIT_UNTIL(rx298_event_hits(mock) >= 1, 5000);
+
+    g_object_unref(ch);
+    drain_main_loop(1500);
+    g_assert_cmpuint(log.log->len, ==, 0);
+
+    mock_matrix_server_free(mock);
+    g_ptr_array_unref(log.log);
+}
+
+static void
+test_reply_context_dispose_in_flight(void)
+{
+    g_test_trap_subprocess(
+        "/matrix-channel/reply-context/dispose-with-fetch-in-flight/child",
+        30 * G_USEC_PER_SEC, G_TEST_SUBPROCESS_INHERIT_STDERR);
+    g_test_trap_assert_passed();
+}
+
+/* TRUE once @wr's object has been finalized.  A get that succeeds
+ * is dropped, so the check itself does not keep the channel alive. */
+static gboolean
+channel_is_gone(GWeakRef *wr)
+{
+    GObject *obj;
+
+    obj = g_weak_ref_get(wr);
+    if (obj == NULL)
+        return TRUE;
+    g_object_unref(obj);
+    return FALSE;
+}
+
+/*
+ * /sync is held open by the server.  Dropping the last reference
+ * without disconnect must cancel that request, run its callback, and
+ * free the channel.  The callback used to cast a freed channel.
+ */
+static void
+test_unref_during_sync_child(void)
+{
+    MockMatrixServer *mock;
+    LcMatrixChannel *ch;
+    g_autofree gchar *homeserver = NULL;
+    GWeakRef wr;
+    gint before;
+
+    mock = mock_matrix_server_start_threaded();
+    mock->sync_hold_ms = 30000;
+
+    homeserver = g_strdup_printf("http://127.0.0.1:%u", mock->port);
+    ch = lc_matrix_channel_new(homeserver, "@bot:x", "syt_token", FALSE);
+    g_assert_nonnull(ch);
+    lc_channel_connect_async(LC_CHANNEL(ch), NULL, NULL, NULL);
+
+    WAIT_UNTIL(mock->sync_hits >= 1, 5000);
+
+    before = lc_matrix_channel_test_sync_response_hits();
+    g_weak_ref_init(&wr, ch);
+    g_object_unref(ch);
+
+    WAIT_UNTIL(lc_matrix_channel_test_sync_response_hits() > before, 5000);
+    WAIT_UNTIL(channel_is_gone(&wr), 5000);
+
+    g_weak_ref_clear(&wr);
+    mock_matrix_server_free(mock);
+}
+
+static void
+test_unref_during_sync(void)
+{
+    g_test_trap_subprocess(
+        "/matrix-channel/lifecycle/unref-during-sync/child",
+        30 * G_USEC_PER_SEC, G_TEST_SUBPROCESS_INHERIT_STDERR);
+    g_test_trap_assert_passed();
+}
+
 
 /*
  * Queues the burst the token tests use: b2 is a reply in !a:x whose
@@ -5469,6 +5564,14 @@ main(int argc, char *argv[])
                     test_reply_context_stop_in_flight);
     g_test_add_func("/matrix-channel/reply-context/stop-with-fetch-in-flight/child",
                     test_reply_context_stop_in_flight_child);
+    g_test_add_func("/matrix-channel/reply-context/dispose-with-fetch-in-flight",
+                    test_reply_context_dispose_in_flight);
+    g_test_add_func("/matrix-channel/reply-context/dispose-with-fetch-in-flight/child",
+                    test_reply_context_dispose_in_flight_child);
+    g_test_add_func("/matrix-channel/lifecycle/unref-during-sync",
+                    test_unref_during_sync);
+    g_test_add_func("/matrix-channel/lifecycle/unref-during-sync/child",
+                    test_unref_during_sync_child);
     g_test_add_func("/matrix-channel/reply-context/token-writes-coalesce",
                     test_reply_context_token_writes_coalesce);
     g_test_add_func("/matrix-channel/reply-context/token-writes-coalesce/child",

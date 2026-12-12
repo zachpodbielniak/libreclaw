@@ -64,6 +64,16 @@ void lc_matrix_channel_test_set_token_write_delay(guint delay_ms);
  */
 void lc_matrix_channel_test_set_credential_read_delay(guint delay_ms);
 
+/*
+ * lc_matrix_channel_test_sync_response_hits:
+ *
+ * How many times the /sync send callback has been entered, across
+ * every channel in the process.  A test that drops the last reference
+ * with a /sync held open waits for this to move: that callback is the
+ * one that used to run on the freed channel.
+ */
+gint lc_matrix_channel_test_sync_response_hits(void);
+
 #endif /* __GI_SCANNER__ */
 
 G_END_DECLS
