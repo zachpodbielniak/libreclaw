@@ -698,7 +698,7 @@ test: $(BIN_TARGET) $(TEST_BINARIES) pod-modules
 	@echo "Running build-system tests..."
 	@bash $(TESTDIR)/test-gir-autodetect.sh || exit 1
 	@bash $(TESTDIR)/test-submodule-check.sh || exit 1
-	@bash $(TESTDIR)/test-version-header.sh || exit 1
+	@LC_BUILD_DIR=$(abspath $(OUTDIR)) bash $(TESTDIR)/test-version-header.sh || exit 1
 	@bash $(TESTDIR)/test-pkgconfig.sh || exit 1
 	@bash $(TESTDIR)/test-source-helpers.sh || exit 1
 	@bash $(TESTDIR)/test-http-constructors.sh || exit 1
@@ -720,7 +720,7 @@ test-verbose: $(BIN_TARGET) $(TEST_BINARIES) pod-modules
 	@echo "Running build-system tests..."
 	@bash $(TESTDIR)/test-gir-autodetect.sh || exit 1
 	@bash $(TESTDIR)/test-submodule-check.sh || exit 1
-	@bash $(TESTDIR)/test-version-header.sh || exit 1
+	@LC_BUILD_DIR=$(abspath $(OUTDIR)) bash $(TESTDIR)/test-version-header.sh || exit 1
 	@bash $(TESTDIR)/test-pkgconfig.sh || exit 1
 	@bash $(TESTDIR)/test-source-helpers.sh || exit 1
 	@bash $(TESTDIR)/test-http-constructors.sh || exit 1
