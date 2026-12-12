@@ -962,6 +962,9 @@ test_manager_holds_once_and_releases(void)
     lc_outbound_message_free(a.out);
     lc_outbound_message_free(b.out);
     lc_outbound_message_free(c.out);
+    /* The two refused turns' errors; ASan's leak check caught them. */
+    g_clear_error(&a.error);
+    g_clear_error(&b.error);
     g_clear_object(&manager);
     g_unsetenv("CLAUDE_CODE_PATH");
     g_unlink(answer);
