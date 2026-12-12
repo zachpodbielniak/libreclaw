@@ -325,11 +325,20 @@ pod-modules: $(PODOMATION_STATIC) $(PODOMATION_VERSION_H)
 	@# rename(2) is atomic and gives the new file its own inode, so a
 	@# process that already mapped the old one keeps it, intact, until it
 	@# exits.  `cp -u` is kept: the common no-op case copies nothing.
+	@#
+	@# The temporary name is unique (mktemp, in the destination's own
+	@# directory so the rename stays on one filesystem).  A fixed
+	@# `$$dst.tmp` was shared by two makes copying the same module at once
+	@# -- two worktrees' tests, or a parallel embedder -- and one could
+	@# rename the other's half-written copy into place (VENTURE #410).
+	@# A failed copy leaves its temporary file for the next clean.
 	@for so in $(PODOMATION_OUTDIR)/modules/*.so; do \
 		[ -e "$$so" ] || continue; \
 		dst="$(OUTDIR)/modules/$$(basename $$so)"; \
 		if [ ! -e "$$dst" ] || [ "$$so" -nt "$$dst" ]; then \
-			cp "$$so" "$$dst.tmp" && mv -f "$$dst.tmp" "$$dst"; \
+			tmp=$$(mktemp "$$dst.XXXXXX") || exit 1; \
+			cp "$$so" "$$tmp" && chmod 0755 "$$tmp" && \
+				mv -f "$$tmp" "$$dst" || exit 1; \
 		fi; \
 	done
 	@echo "Podomation modules copied to $(OUTDIR)/modules/"
