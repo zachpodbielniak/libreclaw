@@ -193,6 +193,8 @@ on_channel_reaction(
     LcInboundReaction *reaction,
     gpointer           data
 ){
+    /* A later emit replaces the copy; free the one already held. */
+    g_clear_pointer((LcInboundReaction **)data, lc_inbound_reaction_free);
     *(LcInboundReaction **)data = lc_inbound_reaction_copy(reaction);
 }
 
@@ -203,6 +205,8 @@ on_manager_reaction(
     LcInboundReaction *reaction,
     gpointer           data
 ){
+    /* A later emit replaces the copy; free the one already held. */
+    g_clear_pointer((LcInboundReaction **)data, lc_inbound_reaction_free);
     *(LcInboundReaction **)data = lc_inbound_reaction_copy(reaction);
 }
 
