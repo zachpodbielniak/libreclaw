@@ -252,19 +252,19 @@ include rules.mk
 # Build bundled dependencies
 $(AI_GLIB_STATIC):
 	@echo "Building ai-glib..."
-	$(MAKE) -C $(AI_GLIB_DIR) static DEBUG=0 HAVE_ONNXRUNTIME=$(HAVE_ONNXRUNTIME)
+	$(MAKE) -C $(AI_GLIB_DIR) static $(AI_GLIB_MAKEVARS) HAVE_ONNXRUNTIME=$(HAVE_ONNXRUNTIME)
 
 $(HTMX_GLIB_STATIC):
 	@echo "Building htmx-glib..."
-	$(MAKE) -C $(HTMX_GLIB_DIR) static DEBUG=0
+	$(MAKE) -C $(HTMX_GLIB_DIR) static DEBUG=0 ASAN=0 UBSAN=0
 
 $(YAML_GLIB_STATIC):
 	@echo "Building yaml-glib..."
-	$(MAKE) -C $(YAML_GLIB_DIR) lib DEBUG=0
+	$(MAKE) -C $(YAML_GLIB_DIR) lib DEBUG=0 ASAN=0 UBSAN=0
 
 $(PODOMATION_STATIC):
 	@echo "Building podomation..."
-	$(MAKE) -C $(PODOMATION_DIR) static DEBUG=0
+	$(MAKE) -C $(PODOMATION_DIR) static DEBUG=0 ASAN=0 UBSAN=0
 
 # Build podomation loadable modules into $(OUTDIR)/modules/ so the
 # locally-built binary finds them instead of system-installed ones.
@@ -291,7 +291,7 @@ pod-modules: $(PODOMATION_STATIC) $(PODOMATION_VERSION_H)
 	@# above) and build the deps to completion first, then the modules -- never
 	@# invoking podomation's "version" target, whose intermediate-file handling
 	@# deletes pod-version.h out from under the module and libreclaw compiles.
-	$(MAKE) -C $(PODOMATION_DIR) deps DEBUG=0
+	$(MAKE) -C $(PODOMATION_DIR) deps DEBUG=0 ASAN=0 UBSAN=0
 	@# Build the modules with the jobserver disabled (MAKEFLAGS cleared) so the
 	@# explicit -j1 is honoured.  Under the parent's jobserver the module builds
 	@# run in parallel and non-deterministically drop pod-version.h; a genuinely
@@ -301,7 +301,7 @@ pod-modules: $(PODOMATION_STATIC) $(PODOMATION_VERSION_H)
 	@# back to its own bundled copies, which an embedder sharing one
 	@# checkout does not have.  Pass them explicitly.
 	MAKEFLAGS= $(MAKE) -j1 -C $(PODOMATION_DIR) modules DEBUG=0 \
-		$(POD_DEP_DIRS)
+		HAVE_ONNXRUNTIME=$(HAVE_ONNXRUNTIME) $(POD_DEP_DIRS)
 	@mkdir -p $(OUTDIR)/modules
 	@# Copied to a temporary name and renamed into place, never written
 	@# over the file that is already there.
@@ -905,7 +905,7 @@ BUNDLED_TYPELIBS = $(BUNDLED_GIR_NAMES:%=$(OUTDIR)/%.typelib)
 
 .PHONY: bundled-gir
 bundled-gir:
-	$(MAKE) -C $(AI_GLIB_DIR) DEBUG=0 ASAN=0 UBSAN=0 GIR=1 GIR_SCANNER='$(GIR_SCANNER) --warn-error' static gir
+	$(MAKE) -C $(AI_GLIB_DIR) $(AI_GLIB_MAKEVARS) HAVE_ONNXRUNTIME=$(HAVE_ONNXRUNTIME) GIR=1 GIR_SCANNER='$(GIR_SCANNER) --warn-error' static gir
 	$(MAKE) -C $(PODOMATION_DIR) DEBUG=0 ASAN=0 UBSAN=0 static typelib
 	$(MAKE) -C $(MCP_GLIB_DIR) ASAN=0 UBSAN=0 build/libmcp-glib-1.0.a gir
 

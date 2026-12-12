@@ -118,6 +118,18 @@ POD_DEP_DIRS = \
 	$(if $(MCP_GLIB_DIR),MCP_GLIB_DIR=$(abspath $(MCP_GLIB_DIR))) \
 	$(if $(BACON_DIR),BACON_DIR=$(abspath $(BACON_DIR))) \
 	$(if $(AI_GLIB_DIR),AI_GLIB_DIR=$(abspath $(AI_GLIB_DIR)))
+# Every invocation of ai-glib in this tree must hand it the same
+# configuration.  ai-glib records its effective flags and rebuilds
+# everything when they change, and pod-modules builds it through
+# podomation with $(POD_DEP_DIRS) -- absolute yaml-glib and mcp-glib
+# paths -- while the other two calls let it default to relative ones.
+# So every plain `make` rebuilt ai-glib from scratch twice, and under
+# -j a test linked against the archive while it was being rewritten
+# ("file format not recognized").  A sanitizer from the command line
+# (make ASAN=1) must not reach the release-mode deps either.
+AI_GLIB_MAKEVARS = DEBUG=0 ASAN=0 UBSAN=0 \
+	YAML_GLIB_DIR=$(abspath $(YAML_GLIB_DIR)) \
+	MCP_GLIB_DIR=$(abspath $(MCP_GLIB_DIR))
 PODOMATION_OUTDIR = $(PODOMATION_DIR)/build/release
 PODOMATION_STATIC = $(PODOMATION_OUTDIR)/libpodomation-1.0.a
 PODOMATION_CFLAGS = -I$(PODOMATION_DIR)/src -I$(PODOMATION_DIR)/src/module \
