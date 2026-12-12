@@ -1800,6 +1800,13 @@ typedef struct {
     guint         sync_hold_ms;    /* hold an idle /sync this long */
     guint         download_hits;   /* GET /_matrix/client/v1/media/download */
     guint         download_delay_ms;
+
+    /* VENTURE #407 */
+    guint         sync_inflight;     /* held /sync requests not yet answered */
+    guint         sync_inflight_max; /* the most ever held at once */
+    guint         download_redirects;/* redirects before the media answers */
+    guint         hop_hits;          /* GET /hop, the redirect chain */
+    gboolean      hop_saw_auth;      /* any hop carried Authorization */
 } MockMatrixServer;
 
 /* What GET /rooms/{room}/event/{event} answers for one event id. */
@@ -1821,6 +1828,7 @@ typedef struct {
     SoupServerMessage *msg;
     guint              status;
     gchar             *body;
+    MockMatrixServer  *sync_mock;  /* (nullable) a held /sync to uncount */
 } MockHeld;
 
 static void
@@ -1843,6 +1851,12 @@ mock_held_answer(gpointer data)
         held->msg, "application/json", SOUP_MEMORY_COPY,
         held->body, strlen(held->body));
     soup_server_message_unpause(held->msg);
+
+    if (held->sync_mock != NULL) {
+        g_mutex_lock(&held->sync_mock->lock);
+        held->sync_mock->sync_inflight--;
+        g_mutex_unlock(&held->sync_mock->lock);
+    }
     return G_SOURCE_REMOVE;
 }
 
@@ -1851,25 +1865,37 @@ mock_held_answer(gpointer data)
  * context (the thread-default one inside a handler).
  */
 static void
-mock_answer_later(
+mock_answer_later_full(
     SoupServerMessage *msg,
     guint              delay_ms,
     guint              status,
-    const gchar       *body
+    const gchar       *body,
+    MockMatrixServer  *sync_mock
 ){
     MockHeld *held;
     GSource  *src;
 
     held = g_new0(MockHeld, 1);
-    held->msg    = g_object_ref(msg);
-    held->status = status;
-    held->body   = g_strdup(body);
+    held->msg       = g_object_ref(msg);
+    held->status    = status;
+    held->body      = g_strdup(body);
+    held->sync_mock = sync_mock;
 
     soup_server_message_pause(msg);
     src = g_timeout_source_new(delay_ms);
     g_source_set_callback(src, mock_held_answer, held, mock_held_free);
     g_source_attach(src, g_main_context_get_thread_default());
     g_source_unref(src);
+}
+
+static void
+mock_answer_later(
+    SoupServerMessage *msg,
+    guint              delay_ms,
+    guint              status,
+    const gchar       *body
+){
+    mock_answer_later_full(msg, delay_ms, status, body, NULL);
 }
 
 static gchar *
@@ -1956,7 +1982,12 @@ mock_server_sync_cb(
 
     /* An idle long-poll, held so the client does not spin. */
     if (hold_ms > 0) {
-        mock_answer_later(msg, hold_ms, 200, body);
+        g_mutex_lock(&mock->lock);
+        mock->sync_inflight++;
+        mock->sync_inflight_max = MAX(mock->sync_inflight_max,
+                                      mock->sync_inflight);
+        g_mutex_unlock(&mock->lock);
+        mock_answer_later_full(msg, hold_ms, 200, body, mock);
         return;
     }
 
@@ -2196,6 +2227,7 @@ mock_server_media_download_cb(
 ){
     MockMatrixServer *mock = user_data;
     guint delay;
+    guint redirects;
     const gchar *body = "PNG!";
 
     (void)server;
@@ -2205,10 +2237,68 @@ mock_server_media_download_cb(
     g_mutex_lock(&mock->lock);
     mock->download_hits++;
     delay = mock->download_delay_ms;
+    redirects = mock->download_redirects;
     g_mutex_unlock(&mock->lock);
+
+    /* Off to the redirect chain (VENTURE #407). */
+    if (redirects > 0) {
+        soup_server_message_set_redirect(msg, 307, "/hop?n=1");
+        return;
+    }
 
     if (delay > 0) {
         mock_answer_later(msg, delay, 200, body);
+        return;
+    }
+
+    soup_server_message_set_status(msg, 200, NULL);
+    soup_server_message_set_response(
+        msg, "application/octet-stream", SOUP_MEMORY_COPY,
+        body, strlen(body));
+}
+
+
+/*
+ * One link of the media redirect chain (VENTURE #407): /hop?n=K sends
+ * on to /hop?n=K+1 until K reaches download_redirects, which answers
+ * the bytes.  Counts its hits and whether any carried a credential.
+ */
+static void
+mock_server_hop_cb(
+    SoupServer        *server,
+    SoupServerMessage *msg,
+    const char        *path,
+    GHashTable        *query,
+    gpointer           user_data
+){
+    MockMatrixServer *mock = user_data;
+    const gchar *n_text = NULL;
+    const gchar *body = "PNG!";
+    guint64 n = 0;
+    guint redirects;
+
+    (void)server;
+    (void)path;
+
+    if (query != NULL)
+        n_text = g_hash_table_lookup(query, "n");
+    if (n_text != NULL)
+        g_ascii_string_to_unsigned(n_text, 10, 0, 1000, &n, NULL);
+
+    g_mutex_lock(&mock->lock);
+    mock->hop_hits++;
+    if (soup_message_headers_get_one(
+            soup_server_message_get_request_headers(msg),
+            "Authorization") != NULL)
+        mock->hop_saw_auth = TRUE;
+    redirects = mock->download_redirects;
+    g_mutex_unlock(&mock->lock);
+
+    if (n < redirects) {
+        g_autofree gchar *next = g_strdup_printf(
+            "/hop?n=%" G_GUINT64_FORMAT, n + 1);
+
+        soup_server_message_set_redirect(msg, 307, next);
         return;
     }
 
@@ -2280,6 +2370,9 @@ mock_matrix_server_new(void)
     soup_server_add_handler(mock->server,
                              "/_matrix/client/v1/media/download",
                              mock_server_media_download_cb, mock, NULL);
+
+    soup_server_add_handler(mock->server, "/hop",
+                             mock_server_hop_cb, mock, NULL);
 
     if (!soup_server_listen_local(
             mock->server, 0,
@@ -5319,6 +5412,202 @@ test_receive_offload_connect_files(void)
     g_test_trap_assert_passed();
 }
 
+/* ------------------------------------------------------------------ */
+/* VENTURE #407: a second connect, and the media redirect chain        */
+/* ------------------------------------------------------------------ */
+
+typedef struct {
+    gboolean done;
+    gboolean ok;
+    GError  *error;
+} Rx407Connect;
+
+static void
+rx407_on_connect(GObject *source, GAsyncResult *res, gpointer data)
+{
+    Rx407Connect *c = data;
+
+    c->ok = lc_channel_connect_finish(LC_CHANNEL(source), res, &c->error);
+    c->done = TRUE;
+}
+
+static guint
+rx407_get(MockMatrixServer *mock, const guint *field)
+{
+    guint v;
+
+    g_mutex_lock(&mock->lock);
+    v = *field;
+    g_mutex_unlock(&mock->lock);
+    return v;
+}
+
+/*
+ * connect_async on a running channel is refused and changes nothing.
+ * It used to overwrite the session and the sync cancellable: one of
+ * each leaked (ASan's leak check sees them), and two /sync loops ran,
+ * which the server sees as two long-polls held at once.  Also while
+ * the first connect is still reading its token file.
+ */
+static void
+test_connect_twice_is_refused(void)
+{
+    MockMatrixServer *mock = rx298_server();
+    Rx298Log log = { g_ptr_array_new_with_free_func(g_free), 0, 0, 0 };
+    Rx407Connect first = { 0 };
+    Rx407Connect second = { 0 };
+    Rx407Connect reading = { 0 };
+    LcMatrixChannel *ch;
+
+    g_mutex_lock(&mock->lock);
+    mock->sync_hold_ms = 300;
+    g_mutex_unlock(&mock->lock);
+
+    ch = rx355_channel(mock, &log, NULL);
+    lc_channel_connect_async(LC_CHANNEL(ch), NULL, rx407_on_connect, &first);
+    WAIT_UNTIL(first.done, 5000);
+    g_assert_no_error(first.error);
+    g_assert_true(first.ok);
+    WAIT_UNTIL(rx407_get(mock, &mock->sync_inflight) >= 1, 5000);
+
+    lc_channel_connect_async(LC_CHANNEL(ch), NULL, rx407_on_connect,
+                             &second);
+    WAIT_UNTIL(second.done, 5000);
+    g_assert_false(second.ok);
+    g_assert_error(second.error, G_IO_ERROR, G_IO_ERROR_PENDING);
+
+    /* A few long-polls' worth: never two held at once. */
+    drain_main_loop(1200);
+    g_assert_cmpuint(rx407_get(mock, &mock->sync_hits), >=, 3);
+    g_assert_cmpuint(rx407_get(mock, &mock->sync_inflight_max), ==, 1);
+
+    /* After a disconnect a connect is welcome again. */
+    lc_channel_disconnect_async(LC_CHANNEL(ch), NULL, NULL, NULL);
+    drain_main_loop(100);
+    g_clear_error(&second.error);
+    second.done = FALSE;
+    lc_channel_connect_async(LC_CHANNEL(ch), NULL, rx407_on_connect,
+                             &second);
+    WAIT_UNTIL(second.done, 5000);
+    g_assert_no_error(second.error);
+    g_assert_true(second.ok);
+
+    rx298_stop(ch, mock);
+    g_clear_error(&first.error);
+    g_ptr_array_unref(log.log);
+
+    /* And while a token file is still being read. */
+    {
+        g_autofree gchar *dir = g_dir_make_tmp("lc-407-XXXXXX", NULL);
+        g_autofree gchar *token = g_build_filename(dir, "token", NULL);
+        g_autofree gchar *homeserver = NULL;
+
+        mock = rx298_server();
+        homeserver = g_strdup_printf("http://127.0.0.1:%u", mock->port);
+        g_assert_true(g_file_set_contents(token,
+            "{\"access_token\":\"syt_from_file\"}", -1, NULL));
+        ch = lc_matrix_channel_new(homeserver, "@bot:x", NULL, FALSE);
+        lc_matrix_channel_set_access_token_file(ch, token);
+
+        memset(&first, 0, sizeof first);
+        lc_matrix_channel_test_set_credential_read_delay(300);
+        lc_channel_connect_async(LC_CHANNEL(ch), NULL, rx407_on_connect,
+                                 &first);
+        lc_channel_connect_async(LC_CHANNEL(ch), NULL, rx407_on_connect,
+                                 &reading);
+        WAIT_UNTIL(reading.done, 5000);
+        g_assert_false(reading.ok);
+        g_assert_error(reading.error, G_IO_ERROR, G_IO_ERROR_PENDING);
+        g_assert_false(first.done);
+        WAIT_UNTIL(first.done, 5000);
+        lc_matrix_channel_test_set_credential_read_delay(0);
+        g_assert_no_error(first.error);
+        g_assert_true(first.ok);
+
+        rx298_stop(ch, mock);
+        g_clear_error(&reading.error);
+        g_unlink(token);
+        g_rmdir(dir);
+    }
+}
+
+/*
+ * The media download's redirect, and each one after it, is taken by
+ * the channel itself, without credentials, at most three times.  Two
+ * redirects: both hops are fetched once, with no Authorization, and
+ * the file arrives.
+ */
+static void
+test_media_redirect_chain_followed(void)
+{
+    MockMatrixServer *mock = rx298_server();
+    Rx298Log log = { g_ptr_array_new_with_free_func(g_free), 0, 0, 0 };
+    LcMatrixChannel *ch;
+    g_autofree gchar *dir = g_dir_make_tmp("lc-407-XXXXXX", NULL);
+    g_autofree gchar *path = NULL;
+    g_autofree gchar *bytes = NULL;
+    const gchar *row;
+
+    g_mutex_lock(&mock->lock);
+    mock->download_redirects = 2;
+    g_mutex_unlock(&mock->lock);
+    rx298_queue_sync(mock, RX298_SYNC("b2", RX298_ROOM("!a:x", RX355_IMAGE)));
+
+    ch = rx355_channel(mock, &log, dir);
+    lc_channel_connect_async(LC_CHANNEL(ch), NULL, NULL, NULL);
+    WAIT_UNTIL(log.log->len >= 1, 10000);
+
+    g_assert_cmpuint(rx407_get(mock, &mock->hop_hits), ==, 2);
+    g_mutex_lock(&mock->lock);
+    g_assert_false(mock->hop_saw_auth);
+    g_mutex_unlock(&mock->lock);
+
+    row = g_ptr_array_index(log.log, 0);
+    g_assert_true(g_str_has_prefix(row, "pic.png|"));
+    path = g_strdup(strchr(row, '|') + 1);
+    g_assert_cmpstr(path, !=, "-");
+    g_assert_true(g_file_get_contents(path, &bytes, NULL, NULL));
+    g_assert_cmpstr(bytes, ==, "PNG!");
+
+    rx298_stop(ch, mock);
+    g_ptr_array_unref(log.log);
+    g_unlink(path);
+    g_rmdir(dir);
+}
+
+/*
+ * Six redirects: the channel stops after its third hop and delivers the
+ * message without the file.  libsoup used to follow the follow-up's
+ * redirects itself, all six of them, to wherever they pointed.
+ */
+static void
+test_media_redirect_chain_bounded(void)
+{
+    MockMatrixServer *mock = rx298_server();
+    Rx298Log log = { g_ptr_array_new_with_free_func(g_free), 0, 0, 0 };
+    LcMatrixChannel *ch;
+    g_autofree gchar *dir = g_dir_make_tmp("lc-407-XXXXXX", NULL);
+
+    g_mutex_lock(&mock->lock);
+    mock->download_redirects = 6;
+    g_mutex_unlock(&mock->lock);
+    rx298_queue_sync(mock, RX298_SYNC("b2", RX298_ROOM("!a:x", RX355_IMAGE)));
+
+    ch = rx355_channel(mock, &log, dir);
+    g_test_expect_message("LibreClaw", G_LOG_LEVEL_WARNING,
+                          "*attachment download failed*redirects*");
+    lc_channel_connect_async(LC_CHANNEL(ch), NULL, NULL, NULL);
+    WAIT_UNTIL(log.log->len >= 1, 10000);
+    g_test_assert_expected_messages();
+
+    g_assert_cmpuint(rx407_get(mock, &mock->hop_hits), ==, 3);
+    g_assert_cmpstr(g_ptr_array_index(log.log, 0), ==, "pic.png|-");
+
+    rx298_stop(ch, mock);
+    g_ptr_array_unref(log.log);
+    g_rmdir(dir);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -5651,6 +5940,13 @@ main(int argc, char *argv[])
     g_test_add_func(
         "/matrix-channel/receive-offload/connect-files-keep-the-loop/child",
         test_receive_offload_connect_files_child);
+
+    g_test_add_func("/matrix-channel/connect/twice-is-refused",
+                    test_connect_twice_is_refused);
+    g_test_add_func("/matrix-channel/media/redirect-chain-followed",
+                    test_media_redirect_chain_followed);
+    g_test_add_func("/matrix-channel/media/redirect-chain-bounded",
+                    test_media_redirect_chain_bounded);
 
     return g_test_run();
 }
