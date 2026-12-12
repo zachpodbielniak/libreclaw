@@ -13,6 +13,7 @@
  */
 
 #include "libreclaw.h"
+#include "channel/lc-clawtilla-channel-private.h"
 #include "session/lc-session-manager-private.h"
 
 #include <gio/gunixsocketaddress.h>
@@ -20,6 +21,9 @@
 #include <json-glib/json-glib.h>
 #include <sqlite3.h>
 #include <string.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <unistd.h>
 
 typedef struct {
     GSocketService    *service;
@@ -113,10 +117,22 @@ pump_until(gboolean (*predicate)(gpointer), gpointer data, guint max_ms)
     return predicate(data);
 }
 
+/*
+ * The channel's connect is asynchronous (VENTURE #340), and the daemon's
+ * accept and the channel's connect completion race on the one main loop.
+ * The hello is the first thing the channel sends once it is up, so
+ * "accepted, and something to read" is "the channel is up": a test may
+ * then read the hello without blocking on a channel that has not sent it.
+ */
 static gboolean
 have_connection(gpointer data)
 {
-    return ((Fixture *)data)->accepted != NULL;
+    Fixture *fixture = data;
+
+    return fixture->accepted != NULL &&
+           g_socket_condition_check(
+               g_socket_connection_get_socket(fixture->accepted),
+               G_IO_IN) != 0;
 }
 
 static JsonObject *
@@ -2717,6 +2733,650 @@ test_disconnect_says_bye(void)
     fixture_teardown(&fixture);
 }
 
+/* ── The asynchronous connect (VENTURE #340) ─────────────────────── */
+
+/*
+ * An address that answers after a delay, or never: what the connecting
+ * side sees of a daemon that is slow to take a connection.  A unix
+ * connect itself never waits (a full accept queue is refused at once
+ * with EAGAIN), so the wait is put in the address lookup, which
+ * GSocketClient runs before every connect -- synchronously for
+ * g_socket_client_connect(), asynchronously for the async connect.
+ */
+#define SLOW_NEVER G_MAXUINT
+
+#define SLOW_TYPE_CONNECTABLE (slow_connectable_get_type())
+G_DECLARE_FINAL_TYPE(SlowConnectable, slow_connectable, SLOW, CONNECTABLE,
+                     GObject)
+
+struct _SlowConnectable {
+    GObject         parent_instance;
+    GSocketAddress *address;
+    guint           delay_ms;      /* SLOW_NEVER: until cancelled */
+    guint           enumerations;  /* connects that asked for it */
+};
+
+#define SLOW_TYPE_ENUMERATOR (slow_enumerator_get_type())
+G_DECLARE_FINAL_TYPE(SlowEnumerator, slow_enumerator, SLOW, ENUMERATOR,
+                     GSocketAddressEnumerator)
+
+struct _SlowEnumerator {
+    GSocketAddressEnumerator parent_instance;
+    SlowConnectable         *owner;
+    gboolean                 given;
+};
+
+G_DEFINE_FINAL_TYPE(SlowEnumerator, slow_enumerator,
+                    G_TYPE_SOCKET_ADDRESS_ENUMERATOR)
+
+/* One pending async lookup: answered by its timer or its cancellable. */
+typedef struct {
+    GTask   *task;
+    GSource *timer;
+    GSource *cancel;
+} SlowPending;
+
+static void
+slow_pending_finish(SlowPending *pending, GSocketAddress *address,
+                    GError *error)
+{
+    if (pending->timer != NULL) {
+        g_source_destroy(pending->timer);
+        g_clear_pointer(&pending->timer, g_source_unref);
+    }
+    if (pending->cancel != NULL) {
+        g_source_destroy(pending->cancel);
+        g_clear_pointer(&pending->cancel, g_source_unref);
+    }
+
+    if (error != NULL)
+        g_task_return_error(pending->task, error);
+    else
+        g_task_return_pointer(pending->task, address, g_object_unref);
+
+    g_object_unref(pending->task);
+    g_free(pending);
+}
+
+static gboolean
+on_slow_timer(gpointer data)
+{
+    SlowPending *pending = data;
+    SlowEnumerator *self = g_task_get_source_object(pending->task);
+
+    slow_pending_finish(pending, g_object_ref(self->owner->address), NULL);
+    return G_SOURCE_REMOVE;
+}
+
+static gboolean
+on_slow_cancelled(GCancellable *cancellable, gpointer data)
+{
+    (void)cancellable;
+
+    slow_pending_finish(data, NULL,
+                        g_error_new_literal(G_IO_ERROR, G_IO_ERROR_CANCELLED,
+                                            "lookup cancelled"));
+    return G_SOURCE_REMOVE;
+}
+
+/*
+ * The synchronous lookup, which only the old blocking connect used: it
+ * sleeps on the calling thread, as a slow peer held the blocking connect.
+ * "Never" is five seconds here, so a fail-before run ends.
+ */
+static GSocketAddress *
+slow_enumerator_next(GSocketAddressEnumerator *enumerator,
+                     GCancellable             *cancellable,
+                     GError                  **error)
+{
+    SlowEnumerator *self = SLOW_ENUMERATOR(enumerator);
+
+    (void)cancellable;
+    (void)error;
+
+    if (self->given)
+        return NULL;
+    self->given = TRUE;
+
+    g_usleep((gulong)MIN(self->owner->delay_ms, 5000) * 1000);
+    return g_object_ref(self->owner->address);
+}
+
+static void
+slow_enumerator_next_async(GSocketAddressEnumerator *enumerator,
+                           GCancellable             *cancellable,
+                           GAsyncReadyCallback       callback,
+                           gpointer                  user_data)
+{
+    SlowEnumerator *self = SLOW_ENUMERATOR(enumerator);
+    SlowPending *pending;
+
+    pending = g_new0(SlowPending, 1);
+    pending->task = g_task_new(self, cancellable, callback, user_data);
+
+    /* One address, then the end of the list. */
+    if (self->given) {
+        slow_pending_finish(pending, NULL, NULL);
+        return;
+    }
+    self->given = TRUE;
+
+    if (self->owner->delay_ms != SLOW_NEVER) {
+        pending->timer = g_timeout_source_new(self->owner->delay_ms);
+        g_source_set_callback(pending->timer, on_slow_timer, pending, NULL);
+        g_source_attach(pending->timer, g_main_context_get_thread_default());
+    }
+
+    if (cancellable != NULL) {
+        pending->cancel = g_cancellable_source_new(cancellable);
+        g_source_set_callback(pending->cancel,
+                              G_SOURCE_FUNC(on_slow_cancelled), pending,
+                              NULL);
+        g_source_attach(pending->cancel, g_main_context_get_thread_default());
+    }
+}
+
+static GSocketAddress *
+slow_enumerator_next_finish(GSocketAddressEnumerator *enumerator,
+                            GAsyncResult             *result,
+                            GError                  **error)
+{
+    (void)enumerator;
+    return g_task_propagate_pointer(G_TASK(result), error);
+}
+
+static void
+slow_enumerator_finalize(GObject *object)
+{
+    g_clear_object(&SLOW_ENUMERATOR(object)->owner);
+    G_OBJECT_CLASS(slow_enumerator_parent_class)->finalize(object);
+}
+
+static void
+slow_enumerator_class_init(SlowEnumeratorClass *klass)
+{
+    GSocketAddressEnumeratorClass *enum_class =
+        G_SOCKET_ADDRESS_ENUMERATOR_CLASS(klass);
+
+    G_OBJECT_CLASS(klass)->finalize = slow_enumerator_finalize;
+    enum_class->next = slow_enumerator_next;
+    enum_class->next_async = slow_enumerator_next_async;
+    enum_class->next_finish = slow_enumerator_next_finish;
+}
+
+static void
+slow_enumerator_init(SlowEnumerator *self)
+{
+    (void)self;
+}
+
+static GSocketAddressEnumerator *
+slow_connectable_enumerate(GSocketConnectable *connectable)
+{
+    SlowConnectable *self = SLOW_CONNECTABLE(connectable);
+    SlowEnumerator *enumerator;
+
+    self->enumerations++;
+    enumerator = g_object_new(SLOW_TYPE_ENUMERATOR, NULL);
+    enumerator->owner = g_object_ref(self);
+
+    return G_SOCKET_ADDRESS_ENUMERATOR(enumerator);
+}
+
+static void
+slow_connectable_iface_init(GSocketConnectableIface *iface)
+{
+    iface->enumerate = slow_connectable_enumerate;
+}
+
+G_DEFINE_FINAL_TYPE_WITH_CODE(SlowConnectable, slow_connectable,
+                              G_TYPE_OBJECT,
+                              G_IMPLEMENT_INTERFACE(G_TYPE_SOCKET_CONNECTABLE,
+                                                    slow_connectable_iface_init))
+
+static void
+slow_connectable_finalize(GObject *object)
+{
+    g_clear_object(&SLOW_CONNECTABLE(object)->address);
+    G_OBJECT_CLASS(slow_connectable_parent_class)->finalize(object);
+}
+
+static void
+slow_connectable_class_init(SlowConnectableClass *klass)
+{
+    G_OBJECT_CLASS(klass)->finalize = slow_connectable_finalize;
+}
+
+static void
+slow_connectable_init(SlowConnectable *self)
+{
+    (void)self;
+}
+
+static SlowConnectable *
+slow_connectable_new(const gchar *socket_path, guint delay_ms)
+{
+    SlowConnectable *self = g_object_new(SLOW_TYPE_CONNECTABLE, NULL);
+
+    self->address = g_unix_socket_address_new(socket_path);
+    self->delay_ms = delay_ms;
+
+    return self;
+}
+
+/* What a connect_async answered, and when. */
+typedef struct {
+    gboolean done;
+    gboolean ok;
+    GError  *error;
+    gint64   at;
+} ConnectOutcome;
+
+static void
+on_connect_outcome(GObject *source, GAsyncResult *result, gpointer user_data)
+{
+    ConnectOutcome *outcome = user_data;
+
+    g_assert_false(outcome->done);
+    outcome->ok = lc_channel_connect_finish(LC_CHANNEL(source), result,
+                                            &outcome->error);
+    outcome->at = g_get_monotonic_time();
+    outcome->done = TRUE;
+}
+
+static gboolean
+outcome_done(gpointer data)
+{
+    return ((ConnectOutcome *)data)->done;
+}
+
+/*
+ * A connect that takes a while: the main loop keeps turning all through
+ * it, and the channel comes up when the connect lands.  The blocking
+ * connect held the loop for the whole wait.
+ */
+static void
+test_connect_slow_keeps_loop_running(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(LcClawtillaChannel) channel = NULL;
+    g_autoptr(SlowConnectable) slow = NULL;
+    g_autoptr(JsonObject) hello = NULL;
+    g_autofree gchar *kind = NULL;
+    ConnectOutcome outcome = { 0 };
+    Ticker ticker = { 0 };
+    gint64 started;
+    guint tick_id;
+
+    fixture_setup(&fixture);
+    slow = slow_connectable_new(fixture.socket_path, 400);
+
+    channel = lc_clawtilla_channel_new(fixture.socket_path, "chief");
+    lc_clawtilla_channel_set_reconnect_backoff(channel, 0);
+    lc_clawtilla_channel_test_set_connectable(channel,
+                                              G_SOCKET_CONNECTABLE(slow));
+
+    tick_id = g_timeout_add(10, on_tick, &ticker);
+    run_for(30);
+
+    started = g_get_monotonic_time();
+    lc_channel_connect_async(LC_CHANNEL(channel), NULL, on_connect_outcome,
+                             &outcome);
+
+    /* connect_async returned at once: the connect is still to come. */
+    g_assert_cmpint(g_get_monotonic_time() - started, <, 100 * 1000);
+    g_assert_false(outcome.done);
+    g_assert_true(lc_clawtilla_channel_test_is_connecting(channel));
+
+    g_assert_true(pump_until(outcome_done, &outcome, 5000));
+    g_assert_no_error(outcome.error);
+    g_assert_true(outcome.ok);
+    g_assert_cmpint(outcome.at - started, >=, 350 * 1000);
+
+    /* The timer kept firing through the wait. */
+    g_assert_cmpuint(ticker.ticks, >=, 15);
+    g_assert_cmpint(ticker.max_gap, <, 200 * 1000);
+
+    /* And the channel is up, hello first. */
+    g_assert_true(lc_channel_is_connected(LC_CHANNEL(channel)));
+    g_assert_false(lc_clawtilla_channel_test_is_connecting(channel));
+    g_assert_true(pump_until(have_connection, &fixture, 2000));
+    hello = read_frame(&fixture, &kind);
+    g_assert_cmpstr(kind, ==, "control.hello");
+    g_assert_cmpuint(slow->enumerations, ==, 1);
+
+    g_source_remove(tick_id);
+    g_clear_object(&channel);
+    fixture_teardown(&fixture);
+}
+
+/*
+ * A connect that never lands fails at its deadline, cleanly: the
+ * caller hears G_IO_ERROR_TIMED_OUT (reconnection is off), the channel
+ * is down and nothing is left in flight, and the loop never stalled.
+ */
+static void
+test_connect_times_out(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(LcClawtillaChannel) channel = NULL;
+    g_autoptr(SlowConnectable) slow = NULL;
+    ConnectOutcome outcome = { 0 };
+    Ticker ticker = { 0 };
+    gint64 started;
+    guint tick_id;
+
+    fixture_setup(&fixture);
+    slow = slow_connectable_new(fixture.socket_path, SLOW_NEVER);
+
+    channel = lc_clawtilla_channel_new(fixture.socket_path, "chief");
+    lc_clawtilla_channel_set_reconnect_backoff(channel, 0);
+    lc_clawtilla_channel_set_connect_timeout(channel, 300);
+    lc_clawtilla_channel_test_set_connectable(channel,
+                                              G_SOCKET_CONNECTABLE(slow));
+
+    tick_id = g_timeout_add(10, on_tick, &ticker);
+    run_for(30);
+
+    started = g_get_monotonic_time();
+    lc_channel_connect_async(LC_CHANNEL(channel), NULL, on_connect_outcome,
+                             &outcome);
+    g_assert_cmpint(g_get_monotonic_time() - started, <, 100 * 1000);
+
+    g_assert_true(pump_until(outcome_done, &outcome, 5000));
+    g_assert_false(outcome.ok);
+    g_assert_error(outcome.error, G_IO_ERROR, G_IO_ERROR_TIMED_OUT);
+    g_assert_cmpint(outcome.at - started, >=, 250 * 1000);
+    g_assert_cmpint(outcome.at - started, <, 3 * G_USEC_PER_SEC);
+
+    g_assert_cmpuint(ticker.ticks, >=, 10);
+    g_assert_cmpint(ticker.max_gap, <, 200 * 1000);
+
+    g_assert_false(lc_channel_is_connected(LC_CHANNEL(channel)));
+    g_assert_false(lc_clawtilla_channel_test_is_connecting(channel));
+    g_assert_null(fixture.accepted);
+
+    g_source_remove(tick_id);
+    g_clear_error(&outcome.error);
+    g_clear_object(&channel);
+    fixture_teardown(&fixture);
+}
+
+/*
+ * A daemon whose accept queue is full (listen backlog 0, one connect
+ * already waiting): the connect fails at once and cleanly, and the
+ * loop keeps turning.  The kernel refuses a unix connect to a full
+ * queue with EAGAIN rather than holding it, so this held even with the
+ * blocking connect; it pins that the async one is no worse.
+ */
+static void
+test_connect_backlog_full(void)
+{
+    g_autoptr(LcClawtillaChannel) channel = NULL;
+    g_autofree gchar *dir = NULL;
+    g_autofree gchar *path = NULL;
+    struct sockaddr_un sa;
+    ConnectOutcome outcome = { 0 };
+    Ticker ticker = { 0 };
+    gint held[4];
+    gint listener;
+    gint64 started;
+    guint tick_id;
+    guint i;
+
+    dir = g_dir_make_tmp("lc-clawt-XXXXXX", NULL);
+    path = g_build_filename(dir, "agents.sock", NULL);
+    g_assert_cmpuint(strlen(path), <, sizeof sa.sun_path);
+
+    memset(&sa, 0, sizeof sa);
+    sa.sun_family = AF_UNIX;
+    memcpy(sa.sun_path, path, strlen(path));
+
+    listener = socket(AF_UNIX, SOCK_STREAM, 0);
+    g_assert_cmpint(listener, >=, 0);
+    g_assert_cmpint(bind(listener, (struct sockaddr *)&sa, sizeof sa), ==, 0);
+    g_assert_cmpint(listen(listener, 0), ==, 0);
+
+    /* Fill the queue: never accepted. */
+    for (i = 0; i < G_N_ELEMENTS(held); i++) {
+        held[i] = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0);
+        g_assert_cmpint(held[i], >=, 0);
+        (void)connect(held[i], (struct sockaddr *)&sa, sizeof sa);
+    }
+
+    channel = lc_clawtilla_channel_new(path, "chief");
+    lc_clawtilla_channel_set_reconnect_backoff(channel, 0);
+
+    tick_id = g_timeout_add(10, on_tick, &ticker);
+    run_for(30);
+
+    started = g_get_monotonic_time();
+    lc_channel_connect_async(LC_CHANNEL(channel), NULL, on_connect_outcome,
+                             &outcome);
+    g_assert_cmpint(g_get_monotonic_time() - started, <, 100 * 1000);
+
+    g_assert_true(pump_until(outcome_done, &outcome, 5000));
+    g_assert_false(outcome.ok);
+    g_assert_nonnull(outcome.error);
+    g_assert_cmpint(outcome.at - started, <, 3 * G_USEC_PER_SEC);
+    g_assert_false(lc_channel_is_connected(LC_CHANNEL(channel)));
+    g_assert_false(lc_clawtilla_channel_test_is_connecting(channel));
+
+    run_for(50);
+    g_assert_cmpint(ticker.max_gap, <, 200 * 1000);
+
+    g_source_remove(tick_id);
+    g_clear_error(&outcome.error);
+    g_clear_object(&channel);
+
+    for (i = 0; i < G_N_ELEMENTS(held); i++)
+        close(held[i]);
+    close(listener);
+    g_unlink(path);
+    g_rmdir(dir);
+}
+
+/* The reconnect's lookup has started: a second connect is in flight. */
+static gboolean
+second_enumeration(gpointer data)
+{
+    return SLOW_CONNECTABLE(data)->enumerations >= 2;
+}
+
+static void
+on_disconnect_done(GObject *source, GAsyncResult *result, gpointer user_data)
+{
+    gboolean *done = user_data;
+
+    g_assert_true(lc_channel_disconnect_finish(LC_CHANNEL(source), result,
+                                               NULL));
+    *done = TRUE;
+}
+
+/*
+ * A disconnect during a connect cancels the connect: its caller hears
+ * G_IO_ERROR_CANCELLED, nothing stays in flight, and no reconnect
+ * follows.  Then disposing the channel with a connect in flight does the
+ * same, and the channel is freed.
+ */
+static void
+test_connect_drop_cancels_pending(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(LcClawtillaChannel) channel = NULL;
+    g_autoptr(SlowConnectable) slow = NULL;
+    ConnectOutcome outcome = { 0 };
+    ConnectOutcome second = { 0 };
+    gboolean disconnected = FALSE;
+    GWeakRef weak;
+
+    fixture_setup(&fixture);
+    slow = slow_connectable_new(fixture.socket_path, SLOW_NEVER);
+
+    channel = lc_clawtilla_channel_new(fixture.socket_path, "chief");
+    lc_clawtilla_channel_set_reconnect_backoff(channel, 1);
+    lc_clawtilla_channel_test_set_connectable(channel,
+                                              G_SOCKET_CONNECTABLE(slow));
+
+    /* The disconnect. */
+    lc_channel_connect_async(LC_CHANNEL(channel), NULL, on_connect_outcome,
+                             &outcome);
+    run_for(50);
+    g_assert_true(lc_clawtilla_channel_test_is_connecting(channel));
+
+    lc_channel_disconnect_async(LC_CHANNEL(channel), NULL, on_disconnect_done,
+                                &disconnected);
+    g_assert_false(lc_clawtilla_channel_test_is_connecting(channel));
+    g_assert_true(pump_until(outcome_done, &outcome, 2000));
+    g_assert_true(pump_until(flag_is_set, &disconnected, 2000));
+    g_assert_error(outcome.error, G_IO_ERROR, G_IO_ERROR_CANCELLED);
+    g_assert_false(outcome.ok);
+
+    /* No reconnect behind it: the backoff is 1 s, and its timer may be late. */
+    run_for(2500);
+    g_assert_cmpuint(slow->enumerations, ==, 1);
+    g_assert_false(lc_clawtilla_channel_test_is_connecting(channel));
+
+    /* The dispose. */
+    lc_channel_connect_async(LC_CHANNEL(channel), NULL, on_connect_outcome,
+                             &second);
+    run_for(50);
+    g_assert_true(lc_clawtilla_channel_test_is_connecting(channel));
+    g_assert_cmpuint(slow->enumerations, ==, 2);
+
+    g_weak_ref_init(&weak, channel);
+    g_object_run_dispose(G_OBJECT(channel));
+    g_clear_object(&channel);
+
+    g_assert_true(pump_until(outcome_done, &second, 2000));
+    g_assert_error(second.error, G_IO_ERROR, G_IO_ERROR_CANCELLED);
+
+    /* The connect's task was the last reference: the channel is gone. */
+    run_for(50);
+    g_assert_null(g_weak_ref_get(&weak));
+    g_weak_ref_clear(&weak);
+    g_assert_null(fixture.accepted);
+
+    g_clear_error(&outcome.error);
+    g_clear_error(&second.error);
+    fixture_teardown(&fixture);
+}
+
+/*
+ * A reconnect in flight answers to nobody; dropping the last reference
+ * to the channel then disposes it with the connect still running.  The
+ * connect is cancelled, and its completion touches nothing of the freed
+ * channel (ASan holds this to account).
+ */
+static void
+test_connect_dispose_during_reconnect(void)
+{
+    Fixture fixture = { 0 };
+    LcClawtillaChannel *channel;
+    g_autoptr(SlowConnectable) slow = NULL;
+    ConnectOutcome outcome = { 0 };
+    GWeakRef weak;
+
+    fixture_setup(&fixture);
+    slow = slow_connectable_new(fixture.socket_path, SLOW_NEVER);
+
+    channel = lc_clawtilla_channel_new(fixture.socket_path, "chief");
+    lc_clawtilla_channel_set_reconnect_backoff(channel, 1);
+    lc_clawtilla_channel_set_connect_timeout(channel, 200);
+    lc_clawtilla_channel_test_set_connectable(channel,
+                                              G_SOCKET_CONNECTABLE(slow));
+
+    /* The first connect times out: success, "will keep trying". */
+    lc_channel_connect_async(LC_CHANNEL(channel), NULL, on_connect_outcome,
+                             &outcome);
+    g_assert_true(pump_until(outcome_done, &outcome, 3000));
+    g_assert_no_error(outcome.error);
+    g_assert_true(outcome.ok);
+
+    /*
+     * The reconnect, on a 1 s backoff (a seconds timer, which GLib may
+     * run up to a second late), is in flight.
+     */
+    g_assert_true(pump_until(second_enumeration, slow, 4000));
+    g_assert_cmpuint(slow->enumerations, ==, 2);
+    g_assert_true(lc_clawtilla_channel_test_is_connecting(channel));
+
+    g_weak_ref_init(&weak, channel);
+    g_object_unref(channel);
+    g_assert_null(g_weak_ref_get(&weak));
+    g_weak_ref_clear(&weak);
+
+    /* The cancelled connect completes against no channel. */
+    run_for(100);
+    g_assert_cmpuint(slow->enumerations, ==, 2);
+
+    fixture_teardown(&fixture);
+}
+
+/*
+ * Never a second connect beside one in flight: a second connect_async
+ * is refused with G_IO_ERROR_PENDING while another caller waits on the
+ * first, and takes over a reconnect's attempt (which answers to nobody)
+ * instead of starting its own.
+ */
+static void
+test_connect_never_doubled(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(LcClawtillaChannel) channel = NULL;
+    g_autoptr(SlowConnectable) slow = NULL;
+    ConnectOutcome first = { 0 };
+    ConnectOutcome second = { 0 };
+    ConnectOutcome third = { 0 };
+    gboolean disconnected = FALSE;
+
+    fixture_setup(&fixture);
+    slow = slow_connectable_new(fixture.socket_path, SLOW_NEVER);
+
+    channel = lc_clawtilla_channel_new(fixture.socket_path, "chief");
+    lc_clawtilla_channel_set_reconnect_backoff(channel, 1);
+    lc_clawtilla_channel_set_connect_timeout(channel, 200);
+    lc_clawtilla_channel_test_set_connectable(channel,
+                                              G_SOCKET_CONNECTABLE(slow));
+
+    lc_channel_connect_async(LC_CHANNEL(channel), NULL, on_connect_outcome,
+                             &first);
+    lc_channel_connect_async(LC_CHANNEL(channel), NULL, on_connect_outcome,
+                             &second);
+
+    g_assert_true(pump_until(outcome_done, &second, 2000));
+    g_assert_error(second.error, G_IO_ERROR, G_IO_ERROR_PENDING);
+    g_assert_cmpuint(slow->enumerations, ==, 1);
+
+    /* The first times out and is answered "will keep trying". */
+    g_assert_true(pump_until(outcome_done, &first, 3000));
+    g_assert_true(first.ok);
+
+    /* Its reconnect starts on the 1 s backoff; a connect_async joins it. */
+    g_assert_true(pump_until(second_enumeration, slow, 4000));
+    g_assert_cmpuint(slow->enumerations, ==, 2);
+    g_assert_true(lc_clawtilla_channel_test_is_connecting(channel));
+
+    lc_channel_connect_async(LC_CHANNEL(channel), NULL, on_connect_outcome,
+                             &third);
+    run_for(20);
+    g_assert_cmpuint(slow->enumerations, ==, 2);
+    g_assert_false(third.done);
+
+    lc_channel_disconnect_async(LC_CHANNEL(channel), NULL, on_disconnect_done,
+                                &disconnected);
+    g_assert_true(pump_until(outcome_done, &third, 2000));
+    g_assert_error(third.error, G_IO_ERROR, G_IO_ERROR_CANCELLED);
+    g_assert_true(pump_until(flag_is_set, &disconnected, 2000));
+    g_assert_cmpuint(slow->enumerations, ==, 2);
+
+    g_clear_error(&first.error);
+    g_clear_error(&second.error);
+    g_clear_error(&third.error);
+    g_clear_object(&channel);
+    fixture_teardown(&fixture);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -2787,6 +3447,18 @@ main(int argc, char *argv[])
                     test_queue_disconnect);
     g_test_add_func("/clawtilla-channel/queue/disconnect-says-bye",
                     test_disconnect_says_bye);
+    g_test_add_func("/clawtilla-channel/connect/slow-keeps-loop-running",
+                    test_connect_slow_keeps_loop_running);
+    g_test_add_func("/clawtilla-channel/connect/times-out",
+                    test_connect_times_out);
+    g_test_add_func("/clawtilla-channel/connect/backlog-full-fails-cleanly",
+                    test_connect_backlog_full);
+    g_test_add_func("/clawtilla-channel/connect/drop-cancels-pending",
+                    test_connect_drop_cancels_pending);
+    g_test_add_func("/clawtilla-channel/connect/dispose-during-reconnect",
+                    test_connect_dispose_during_reconnect);
+    g_test_add_func("/clawtilla-channel/connect/never-doubled",
+                    test_connect_never_doubled);
 
     return g_test_run();
 }

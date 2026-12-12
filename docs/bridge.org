@@ -126,6 +126,16 @@ The payload has =state=, =reason=, =reset_at= and =retry_at= (the reset when the
 
 The body is still sent either way: it is the only account of what happened.  A daemon that settles a task on a turn's last reply reads =failed= so a failed turn fails the task rather than completing it with the error text as its result (clawtilla VENTURE #229).  =lc_outbound_message_set_failure()= and =lc_outbound_message_get_failure()= are the same fact in-process; a channel without a way to say it delivers the text as before.
 
+*** Connecting (the clawtilla channel, since VENTURE #340)
+The clawtilla channel never connects, or closes a connection, on the calling thread. A connect is started with =g_socket_client_connect_async()= and finishes on the main context; closing a connection is =g_io_stream_close_async()=, which holds the connection until the close is done.
+
+- =connect_async= returns at once. It completes once =control.hello= has been written (see below), or when the connect fails. A failed connect with reconnection on (=reconnect_backoff_seconds= above 0) completes successfully and the channel keeps trying on the backoff, because the agent and the daemon are separate services and either may start first; with reconnection off it is the error.
+- Each connect has a deadline, =channels.clawtilla.connect_timeout_seconds= (10 by default; =lc_clawtilla_channel_set_connect_timeout()= in milliseconds). A connect still unfinished then is cancelled and fails with =G_IO_ERROR_TIMED_OUT=, the same as a refused one. The deadline is the channel's own timer, not only =g_socket_client_set_timeout()=, which bounds the socket's I/O and not the address lookup before it.
+- At most one connect is in flight. A reconnect never starts beside one; a =connect_async= while a reconnect is in flight takes that attempt over, and one while another caller's connect is in flight fails with =G_IO_ERROR_PENDING=. A =connect_async= cancels a reconnect that was only scheduled.
+- A disconnect, or disposing the channel, during a connect cancels it: a waiting =connect_async= completes with =G_IO_ERROR_CANCELLED=, and a connection that lands anyway is closed and never used.
+
+A full accept queue on the daemon's socket does not hold a connect: Linux refuses a unix-socket connect to a full queue with =EAGAIN= at once ("Resource temporarily unavailable"), and the channel retries on the backoff like any refused connect. The deadline is for whatever else may make a connect slow.
+
 *** Writing frames (the clawtilla channel, since VENTURE #285)
 The clawtilla channel never waits on its socket from the main loop. Every outbound frame -- =control.hello=, replies, typing, steps, answers to the daemon's requests, =control.bye= -- is serialised up front (the JSON line and its newline as one buffer) and put on one FIFO queue per connection:
 
@@ -135,7 +145,7 @@ The clawtilla channel never waits on its socket from the main loop. Every outbou
 - A write error fails the frame being written and every frame behind it with that error, and the channel goes down exactly as on a failed read: =connection-changed= (=FALSE=), then a reconnect on the usual backoff. The new connection starts with an empty queue and a fresh =control.hello=; nothing from the old one is resent.
 - A disconnect queues =control.bye= behind whatever is still waiting and closes once it is written, or after 2 seconds (=DISCONNECT_FLUSH_MS=) when the daemon is not reading. Closing the connection -- disconnect, reconnect or disposing the channel -- fails every frame still waiting with =G_IO_ERROR_CANCELLED=.
 
-The queue is not bounded: a daemon that stops reading for a long time costs memory, not responsiveness. =connect_async= completes once =control.hello= has been written.
+The queue is not bounded: a daemon that stops reading for a long time costs memory, not responsiveness. =connect_async= completes once =control.hello= has been written, or when the connect fails (see "Connecting" above).
 
 *** =control.hello= =features= (the clawtilla channel, since 0.30.0)
 A list of what this build does beyond the protocol version, by name. ="steer"= means a =chat.message_in= may carry =steer: true= and every one that does is answered with exactly one =chat.steered=. A daemon must not ask an agent that did not list it: an older agent takes the message as an ordinary turn and never answers, so the daemon would hold the message's description waiting for an answer that does not come.

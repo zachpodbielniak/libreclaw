@@ -88,10 +88,15 @@ pump_until(gboolean (*predicate)(gpointer), gpointer data, gint64 within_us)
     return predicate(data);
 }
 
+/* Accepted, and the hello waiting: the channel's async connect is done. */
 static gboolean
 have_connection(gpointer data)
 {
-    return ((Fixture *)data)->accepted != NULL;
+    Fixture *fx = data;
+
+    return fx->accepted != NULL &&
+           g_socket_condition_check(
+               g_socket_connection_get_socket(fx->accepted), G_IO_IN) != 0;
 }
 
 static gboolean

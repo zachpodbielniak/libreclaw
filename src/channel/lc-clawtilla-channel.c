@@ -10,6 +10,7 @@
 #include "libreclaw.h"
 #include "util/lc-source.h"
 #include "channel/lc-clawtilla-channel.h"
+#include "channel/lc-clawtilla-channel-private.h"
 #include "bridge/lc-bridge-proto.h"
 
 #include <gio/gunixsocketaddress.h>
@@ -37,7 +38,44 @@
  */
 #define DISCONNECT_FLUSH_MS 2000
 
+/*
+ * How long one connect to the daemon's socket may take before it is given
+ * up and retried on the usual backoff (VENTURE #340).
+ */
+#define DEFAULT_CONNECT_TIMEOUT_MS 10000
+
 typedef struct _FrameQueue FrameQueue;
+
+/*
+ * One connect to the daemon in flight (VENTURE #340).
+ *
+ * The connect runs with g_socket_client_connect_async(), never on the
+ * calling thread, and finishes in on_connected().  At most one is in
+ * flight per channel (self->connecting); a reconnect or a second
+ * connect_async never starts another beside it.
+ *
+ * Ownership: the attempt belongs to the async connect, and on_connected()
+ * frees it, whatever the outcome.  self->connecting is a borrowed pointer
+ * to it while it is the channel's current attempt.  Abandoning it --
+ * drop_connection(), so a disconnect or dispose -- cancels it and clears
+ * attempt->channel, and from then on on_connected() touches nothing of the
+ * channel: it closes whatever connection arrived anyway and answers the
+ * caller's task (if any) with G_IO_ERROR_CANCELLED.
+ *
+ * The deadline is a timer of the channel's own rather than only
+ * g_socket_client_set_timeout(): that one bounds the socket's I/O, not
+ * the address enumeration before it, and a unix connect never waits on
+ * the socket anyway.  When it fires it cancels the attempt and marks it
+ * timed out, and on_connected() reports G_IO_ERROR_TIMED_OUT and goes on
+ * to the backoff exactly as for a refused connect.
+ */
+typedef struct {
+    LcClawtillaChannel *channel;     /* (unowned) (nullable): NULL once abandoned */
+    GCancellable       *cancellable; /* owned; cancelled on abandon and deadline */
+    GTask              *task;        /* (nullable) owned; connect_async's caller */
+    guint               timeout_id;  /* the deadline (lc_source token), or 0 */
+    gboolean            timed_out;   /* the deadline, not an abandon, cancelled it */
+} ConnectAttempt;
 
 struct _LcClawtillaChannel {
     GObject parent_instance;
@@ -51,7 +89,10 @@ struct _LcClawtillaChannel {
     GDataInputStream  *input;
     FrameQueue        *queue;            /* outbound frames; see below */
     GCancellable      *conn_cancellable; /* this connection's read and writes */
-    GCancellable      *cancellable;
+
+    ConnectAttempt     *connecting;      /* (nullable) the connect in flight */
+    guint               connect_timeout_ms;
+    GSocketConnectable *connectable;     /* (nullable) test seam; else socket_path */
 
     guint bye_timeout_id;      /* disconnect's flush deadline (lc_source token) */
 
@@ -1350,14 +1391,68 @@ start_read(LcClawtillaChannel *self)
 /* ── Connecting ──────────────────────────────────────────────────── */
 
 /*
- * Lets go of the connection.  The queue is closed first, so every frame
- * still pending fails with G_IO_ERROR_CANCELLED (its callback runs from
- * the queue's done idle), and the connection's cancellable stops the
- * pending read, whose callback then touches nothing.
+ * The connection's close has finished.  Nothing is waiting on it: the
+ * outcome of closing a connection being let go of is not worth a word.
+ */
+static void
+on_connection_closed(GObject      *source,
+                     GAsyncResult *result,
+                     gpointer      user_data)
+{
+    GSocketConnection *connection = user_data;
+
+    g_io_stream_close_finish(G_IO_STREAM(source), result, NULL);
+    g_object_unref(connection);
+}
+
+/*
+ * Closes @connection without waiting on it (VENTURE #340).  The close
+ * holds its own reference to the connection until it completes, so the
+ * caller may drop its reference at once.
+ */
+static void
+close_connection_async(GSocketConnection *connection)
+{
+    g_io_stream_close_async(G_IO_STREAM(connection), G_PRIORITY_DEFAULT,
+                            NULL, on_connection_closed,
+                            g_object_ref(connection));
+}
+
+/*
+ * Lets go of a connect in flight: it is cancelled, and its completion
+ * (on_connected()) only cleans up after it.  No-op without one.
+ */
+static void
+abandon_connect(LcClawtillaChannel *self)
+{
+    ConnectAttempt *attempt = self->connecting;
+
+    if (attempt == NULL)
+        return;
+
+    self->connecting = NULL;
+    attempt->channel = NULL;
+
+    if (attempt->timeout_id != 0) {
+        lc_source_remove(attempt->timeout_id);
+        attempt->timeout_id = 0;
+    }
+
+    g_cancellable_cancel(attempt->cancellable);
+}
+
+/*
+ * Lets go of the connection.  A connect still in flight is abandoned.
+ * The queue is closed first, so every frame still pending fails with
+ * G_IO_ERROR_CANCELLED (its callback runs from the queue's done idle),
+ * and the connection's cancellable stops the pending read, whose callback
+ * then touches nothing.  The connection itself is closed asynchronously.
  */
 static void
 drop_connection(LcClawtillaChannel *self)
 {
+    abandon_connect(self);
+
     if (self->queue != NULL) {
         frame_queue_close(self->queue);
         g_clear_pointer(&self->queue, frame_queue_unref);
@@ -1371,7 +1466,7 @@ drop_connection(LcClawtillaChannel *self)
     g_clear_object(&self->input);
 
     if (self->connection != NULL) {
-        g_io_stream_close(G_IO_STREAM(self->connection), NULL, NULL);
+        close_connection_async(self->connection);
         g_clear_object(&self->connection);
     }
 
@@ -1438,39 +1533,22 @@ on_hello_written(GObject      *source,
 }
 
 /*
- * Dials the daemon and queues the hello.  Returns FALSE only when the
- * socket could not be connected.  From then on the outcome is the
- * hello's: with @connect_task (nullable, not consumed) given, it is
- * answered by on_hello_written() once the hello has been written or has
- * failed -- and a hello that failed to write has already marked the
- * channel down and scheduled the reconnect (on_queue_broken()).
+ * The socket is connected: sets up the read side and the frame queue,
+ * queues the hello and says the channel is up.  With @connect_task
+ * (nullable, not consumed) given, it is answered by on_hello_written()
+ * once the hello has been written or has failed -- and a hello that
+ * failed to write has already marked the channel down and scheduled the
+ * reconnect (on_queue_broken()).
  */
-static gboolean
-connect_now(LcClawtillaChannel *self, GTask *connect_task, GError **error)
+static void
+connect_established(LcClawtillaChannel *self,
+                    GSocketConnection  *connection,
+                    GTask              *connect_task)
 {
-    g_autoptr(GSocketClient) client = NULL;
-    g_autoptr(GSocketAddress) address = NULL;
     g_autoptr(GTask) hello_task = NULL;
     g_autoptr(GError) hello_error = NULL;
 
-    drop_connection(self);
-
-    /*
-     * Still a blocking connect on the calling thread.  On a unix socket it
-     * returns at once unless the daemon's listen backlog is full; it is
-     * not part of VENTURE #285 and is left as it was.
-     */
-    address = g_unix_socket_address_new(self->socket_path);
-    client = g_socket_client_new();
-
-    self->connection = g_socket_client_connect(client,
-                                               G_SOCKET_CONNECTABLE(address),
-                                               self->cancellable, error);
-    if (self->connection == NULL) {
-        g_prefix_error(error, "clawtilla socket %s: ", self->socket_path);
-        return FALSE;
-    }
-
+    self->connection = connection;
     self->conn_cancellable = g_cancellable_new();
 
     self->input = g_data_input_stream_new(
@@ -1498,7 +1576,7 @@ connect_now(LcClawtillaChannel *self, GTask *connect_task, GError **error)
         schedule_reconnect(self);
         if (hello_task != NULL)
             g_task_return_error(hello_task, g_steal_pointer(&hello_error));
-        return TRUE;
+        return;
     }
 
     self->connected = TRUE;
@@ -1519,31 +1597,183 @@ connect_now(LcClawtillaChannel *self, GTask *connect_task, GError **error)
     }
 
     g_signal_emit_by_name(LC_CHANNEL(self), "connection-changed", TRUE);
+}
 
-    return TRUE;
+/*
+ * The socket could not be connected (refused, absent, timed out).  For a
+ * connect_async caller (@connect_task, nullable, not consumed): a daemon
+ * that is not up yet is not a startup failure.  The agent and the daemon
+ * are separate services and either may start first, so the channel
+ * schedules a retry and reports success -- the alternative is an agent
+ * that refuses to run because its orchestrator is a second behind.  With
+ * reconnection off it is the caller's error.  A reconnect attempt just
+ * tries again later.
+ */
+static void
+connect_failed(LcClawtillaChannel *self,
+               GTask              *connect_task,
+               GError             *error)
+{
+    if (connect_task == NULL) {
+        g_debug("clawtilla: reconnect attempt %u failed: %s",
+                self->reconnect_attempts, error->message);
+        schedule_reconnect(self);
+        return;
+    }
+
+    if (self->reconnect_backoff > 0 && !self->shutting_down) {
+        g_info("clawtilla: daemon not reachable yet (%s); will keep trying",
+               error->message);
+        schedule_reconnect(self);
+        g_task_return_boolean(connect_task, TRUE);
+        return;
+    }
+
+    g_task_return_error(connect_task, g_error_copy(error));
+}
+
+static void
+connect_attempt_free(ConnectAttempt *attempt)
+{
+    g_assert(attempt->timeout_id == 0);
+
+    g_clear_object(&attempt->cancellable);
+    g_clear_object(&attempt->task);
+    g_free(attempt);
+}
+
+/*
+ * The connect's deadline: the attempt is cancelled and marked timed out,
+ * and on_connected() reports it as a failed connect.
+ */
+static gboolean
+on_connect_timeout(gpointer user_data)
+{
+    ConnectAttempt *attempt = user_data;
+
+    attempt->timeout_id = 0;
+    attempt->timed_out = TRUE;
+    g_cancellable_cancel(attempt->cancellable);
+
+    return G_SOURCE_REMOVE;
+}
+
+/*
+ * The async connect is done, one way or the other.  Runs on the main
+ * context the connect was started from, and frees the attempt.
+ */
+static void
+on_connected(GObject      *source,
+             GAsyncResult *result,
+             gpointer      user_data)
+{
+    ConnectAttempt *attempt = user_data;
+    LcClawtillaChannel *self = attempt->channel;
+    g_autoptr(GSocketConnection) connection = NULL;
+    g_autoptr(GError) error = NULL;
+    g_autoptr(GTask) task = g_steal_pointer(&attempt->task);
+
+    connection = g_socket_client_connect_finish(G_SOCKET_CLIENT(source),
+                                                result, &error);
+
+    /* Abandoned: the channel was dropped, disconnected or disposed. */
+    if (self == NULL) {
+        if (connection != NULL)
+            close_connection_async(connection);
+        if (task != NULL)
+            g_task_return_new_error(task, G_IO_ERROR, G_IO_ERROR_CANCELLED,
+                                    "the clawtilla connect was abandoned");
+        connect_attempt_free(attempt);
+        return;
+    }
+
+    g_assert(self->connecting == attempt);
+    self->connecting = NULL;
+
+    if (attempt->timeout_id != 0) {
+        lc_source_remove(attempt->timeout_id);
+        attempt->timeout_id = 0;
+    }
+
+    /* The deadline cancelled it; a connect that won the race still counts. */
+    if (connection == NULL && attempt->timed_out) {
+        g_clear_error(&error);
+        g_set_error(&error, G_IO_ERROR, G_IO_ERROR_TIMED_OUT,
+                    "connect timed out after %u ms", self->connect_timeout_ms);
+    }
+
+    if (connection == NULL) {
+        g_prefix_error(&error, "clawtilla socket %s: ", self->socket_path);
+        connect_failed(self, task, error);
+        connect_attempt_free(attempt);
+        return;
+    }
+
+    connect_established(self, g_steal_pointer(&connection), task);
+
+    if (task == NULL && self->connected)
+        g_info("clawtilla: reconnected as '%s'", self->agent_id);
+
+    connect_attempt_free(attempt);
+}
+
+/*
+ * Starts dialling the daemon (VENTURE #340).  Nothing here waits: the
+ * outcome arrives in on_connected().  @connect_task (nullable, not
+ * consumed) is connect_async's caller, answered once the hello is out or
+ * the connect has failed.  The previous connection is let go of first.
+ * Never called while a connect is in flight.
+ */
+static void
+connect_begin(LcClawtillaChannel *self, GTask *connect_task)
+{
+    g_autoptr(GSocketClient) client = NULL;
+    g_autoptr(GSocketConnectable) address = NULL;
+    ConnectAttempt *attempt;
+    guint timeout_seconds;
+
+    g_assert(self->connecting == NULL);
+
+    drop_connection(self);
+
+    if (self->connectable != NULL)
+        address = g_object_ref(self->connectable);
+    else
+        address = G_SOCKET_CONNECTABLE(
+            g_unix_socket_address_new(self->socket_path));
+
+    /* The socket's own I/O timeout too, rounded up to whole seconds. */
+    timeout_seconds = (self->connect_timeout_ms + 999) / 1000;
+    client = g_socket_client_new();
+    g_socket_client_set_timeout(client, MAX(timeout_seconds, 1));
+
+    attempt = g_new0(ConnectAttempt, 1);
+    attempt->channel = self;
+    attempt->cancellable = g_cancellable_new();
+    attempt->task = (connect_task != NULL) ? g_object_ref(connect_task)
+                                           : NULL;
+    attempt->timeout_id = lc_timeout_add(self->connect_timeout_ms,
+                                         on_connect_timeout, attempt);
+    self->connecting = attempt;
+
+    /* The client is held by the operation until on_connected() runs. */
+    g_socket_client_connect_async(client, address, attempt->cancellable,
+                                  on_connected, attempt);
 }
 
 static gboolean
 on_reconnect_timeout(gpointer user_data)
 {
     LcClawtillaChannel *self = user_data;
-    g_autoptr(GError) error = NULL;
 
     self->reconnect_source_id = 0;
 
-    if (self->shutting_down)
+    /* Never a second connect beside one in flight. */
+    if (self->shutting_down || self->connecting != NULL)
         return G_SOURCE_REMOVE;
 
     /* A hello that then fails to write reconnects via on_queue_broken(). */
-    if (connect_now(self, NULL, &error)) {
-        if (self->connected)
-            g_info("clawtilla: reconnected as '%s'", self->agent_id);
-        return G_SOURCE_REMOVE;
-    }
-
-    g_debug("clawtilla: reconnect attempt %u failed: %s",
-            self->reconnect_attempts, error->message);
-    schedule_reconnect(self);
+    connect_begin(self, NULL);
 
     return G_SOURCE_REMOVE;
 }
@@ -1605,35 +1835,36 @@ clawtilla_channel_connect_async(LcChannel          *channel,
 {
     LcClawtillaChannel *self = LC_CLAWTILLA_CHANNEL(channel);
     g_autoptr(GTask) task = g_task_new(self, cancellable, callback, user_data);
-    g_autoptr(GError) error = NULL;
 
     self->shutting_down = FALSE;
 
-    /* A disconnect cancelled the old one; a new connect needs a live one. */
-    if (g_cancellable_is_cancelled(self->cancellable)) {
-        g_object_unref(self->cancellable);
-        self->cancellable = g_cancellable_new();
+    /*
+     * A connect already in flight is never doubled (VENTURE #340).  A
+     * reconnect's attempt answers to nobody, so this caller takes it
+     * over; one some other caller is waiting on is that caller's.
+     */
+    if (self->connecting != NULL) {
+        if (self->connecting->task == NULL) {
+            self->connecting->task = g_object_ref(task);
+            return;
+        }
+
+        g_task_return_new_error(task, G_IO_ERROR, G_IO_ERROR_PENDING,
+                                "a clawtilla connect is already in progress");
+        return;
     }
 
-    /* Connected: on_hello_written() answers once the hello is out. */
-    if (connect_now(self, task, &error))
-        return;
+    /* This connect supersedes a scheduled reconnect. */
+    if (self->reconnect_source_id != 0) {
+        lc_source_remove(self->reconnect_source_id);
+        self->reconnect_source_id = 0;
+    }
 
     /*
-     * A daemon that is not up yet is not a startup failure.  The agent and
-     * the daemon are separate services and either may start first, so the
-     * channel schedules a retry and reports success -- the alternative is an
-     * agent that refuses to run because its orchestrator is a second behind.
+     * Answered from on_connected(): once the hello is out, or when the
+     * connect fails (connect_failed() says how).
      */
-    if (self->reconnect_backoff > 0) {
-        g_info("clawtilla: daemon not reachable yet (%s); will keep trying",
-               error->message);
-        schedule_reconnect(self);
-        g_task_return_boolean(task, TRUE);
-        return;
-    }
-
-    g_task_return_error(task, g_steal_pointer(&error));
+    connect_begin(self, task);
 }
 
 static gboolean
@@ -1657,7 +1888,16 @@ finish_disconnect(LcClawtillaChannel *self, GTask *task)
         self->bye_timeout_id = 0;
     }
 
-    g_cancellable_cancel(self->cancellable);
+    /*
+     * A write that failed while the bye was being queued may have
+     * scheduled a reconnect before the disconnect began: not after one.
+     */
+    if (self->reconnect_source_id != 0) {
+        lc_source_remove(self->reconnect_source_id);
+        self->reconnect_source_id = 0;
+    }
+
+    /* Abandons a connect still in flight, too. */
     drop_connection(self);
 
     g_signal_emit_by_name(LC_CHANNEL(self), "connection-changed", FALSE);
@@ -2078,16 +2318,14 @@ lc_clawtilla_channel_dispose(GObject *object)
         self->bye_timeout_id = 0;
     }
 
-    if (self->cancellable != NULL)
-        g_cancellable_cancel(self->cancellable);
-
     /*
-     * Closes the frame queue: every frame still pending fails with
-     * G_IO_ERROR_CANCELLED from the queue's done idle, which holds the
-     * queue (not the channel) and so runs after this object is gone.
+     * Abandons a connect in flight and closes the frame queue: every
+     * frame still pending fails with G_IO_ERROR_CANCELLED from the
+     * queue's done idle, which holds the queue (not the channel) and so
+     * runs after this object is gone.
      */
     drop_connection(self);
-    g_clear_object(&self->cancellable);
+    g_clear_object(&self->connectable);
 
     G_OBJECT_CLASS(lc_clawtilla_channel_parent_class)->dispose(object);
 }
@@ -2138,8 +2376,8 @@ lc_clawtilla_channel_class_init(LcClawtillaChannelClass *klass)
 static void
 lc_clawtilla_channel_init(LcClawtillaChannel *self)
 {
-    self->cancellable = g_cancellable_new();
     self->reconnect_backoff = 5;
+    self->connect_timeout_ms = DEFAULT_CONNECT_TIMEOUT_MS;
     self->connected = FALSE;
 }
 
@@ -2188,6 +2426,34 @@ lc_clawtilla_channel_set_reconnect_backoff(LcClawtillaChannel *self,
     g_return_if_fail(LC_IS_CLAWTILLA_CHANNEL(self));
 
     self->reconnect_backoff = seconds;
+}
+
+void
+lc_clawtilla_channel_set_connect_timeout(LcClawtillaChannel *self,
+                                         guint               milliseconds)
+{
+    g_return_if_fail(LC_IS_CLAWTILLA_CHANNEL(self));
+
+    /* 0 is the default, not "no deadline": a connect is always bounded. */
+    self->connect_timeout_ms = (milliseconds > 0) ? milliseconds
+                                                  : DEFAULT_CONNECT_TIMEOUT_MS;
+}
+
+void
+lc_clawtilla_channel_test_set_connectable(LcClawtillaChannel *self,
+                                          GSocketConnectable *connectable)
+{
+    g_return_if_fail(LC_IS_CLAWTILLA_CHANNEL(self));
+
+    g_set_object(&self->connectable, connectable);
+}
+
+gboolean
+lc_clawtilla_channel_test_is_connecting(LcClawtillaChannel *self)
+{
+    g_return_val_if_fail(LC_IS_CLAWTILLA_CHANNEL(self), FALSE);
+
+    return self->connecting != NULL;
 }
 
 const gchar *

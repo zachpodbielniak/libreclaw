@@ -30,6 +30,7 @@
  *       agent_id: "chief-of-staff"
  *       token_file: "~/.clawtilla/agents/chief-of-staff/token"
  *       reconnect_backoff_seconds: 5
+ *       connect_timeout_seconds: 10
  *
  * Since: 0.26.0
  */
@@ -116,6 +117,25 @@ lc_clawtilla_channel_set_agent_name(LcClawtillaChannel *self,
 void
 lc_clawtilla_channel_set_reconnect_backoff(LcClawtillaChannel *self,
                                            guint               seconds);
+
+/**
+ * lc_clawtilla_channel_set_connect_timeout:
+ * @self: an #LcClawtillaChannel
+ * @milliseconds: how long one connect may take, or 0 for the default
+ *   (10000)
+ *
+ * Bounds each connect to the daemon's socket.  A connect never runs on
+ * the calling thread: it is started with g_socket_client_connect_async()
+ * and finishes on the main context.  One that has not finished by this
+ * deadline is cancelled and counts as a failed connect -- retried on the
+ * reconnect backoff, or the connect_async error when reconnection is off
+ * -- with %G_IO_ERROR_TIMED_OUT.
+ *
+ * Since: 0.35.1
+ */
+void
+lc_clawtilla_channel_set_connect_timeout(LcClawtillaChannel *self,
+                                         guint               milliseconds);
 
 /**
  * lc_clawtilla_channel_get_agent_id:

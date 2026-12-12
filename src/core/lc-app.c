@@ -4184,6 +4184,21 @@ lc_app_run(LcApp *self)
             lc_clawtilla_channel_set_reconnect_backoff(clawtilla,
                                                        (guint)MAX(backoff, 0));
 
+            /* One connect's deadline (VENTURE #340); out of range: default */
+            {
+                gint connect_timeout;
+
+                connect_timeout = lc_config_get_channel_int(
+                    self->config, "clawtilla", "connect_timeout_seconds", 10);
+                if (connect_timeout > 0 && connect_timeout <= 3600)
+                    lc_clawtilla_channel_set_connect_timeout(
+                        clawtilla, (guint)connect_timeout * 1000);
+                else
+                    g_warning("channels.clawtilla.connect_timeout_seconds "
+                              "must be 1..3600, not %d; using 10",
+                              connect_timeout);
+            }
+
             lc_channel_manager_register(self->channel_manager,
                                         LC_CHANNEL(clawtilla));
             g_object_unref(clawtilla);
