@@ -69,10 +69,16 @@ typedef struct _FrameQueue FrameQueue;
  * channel: it closes whatever connection arrived anyway and answers the
  * caller's task (if any) with G_IO_ERROR_CANCELLED.
  *
- * The deadline is a timer of the channel's own rather than only
- * g_socket_client_set_timeout(): that one bounds the socket's I/O, not
- * the address enumeration before it, and a unix connect never waits on
- * the socket anyway.  When it fires it cancels the attempt and marks it
+ * The deadline is a timer of the channel's own, and it is the only bound
+ * on the connect.  g_socket_client_set_timeout() is deliberately not
+ * used: GSocketClient hands its timeout on to the GSocket of the
+ * connection it returns, so the connect's bound became a permanent I/O
+ * timeout on a link that is idle by design between frames -- every quiet
+ * spell longer than it failed the pending read with
+ * G_IO_ERROR_TIMED_OUT, the channel took that for a dead daemon and
+ * reconnected, and a frame sent meanwhile was lost (VENTURE #429).  It
+ * would not have bounded the address enumeration before the connect
+ * either.  When the timer fires it cancels the attempt and marks it
  * timed out, and on_connected() reports G_IO_ERROR_TIMED_OUT and goes on
  * to the backoff exactly as for a refused connect.
  */
@@ -1821,7 +1827,6 @@ connect_dial(LcClawtillaChannel *self, ConnectAttempt *attempt)
 {
     g_autoptr(GSocketClient) client = NULL;
     g_autoptr(GSocketConnectable) address = NULL;
-    guint timeout_seconds;
 
     if (self->connectable != NULL)
         address = g_object_ref(self->connectable);
@@ -1829,10 +1834,12 @@ connect_dial(LcClawtillaChannel *self, ConnectAttempt *attempt)
         address = G_SOCKET_CONNECTABLE(
             g_unix_socket_address_new(self->socket_path));
 
-    /* The socket's own I/O timeout too, rounded up to whole seconds. */
-    timeout_seconds = (self->connect_timeout_ms + 999) / 1000;
+    /*
+     * No g_socket_client_set_timeout(): it would outlive the connect as
+     * the link's I/O timeout (see ConnectAttempt).  The attempt's own
+     * timer is the deadline.
+     */
     client = g_socket_client_new();
-    g_socket_client_set_timeout(client, MAX(timeout_seconds, 1));
 
     /* The client is held by the operation until on_connected() runs. */
     g_socket_client_connect_async(client, address, attempt->cancellable,

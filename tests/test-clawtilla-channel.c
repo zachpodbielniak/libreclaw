@@ -3762,6 +3762,65 @@ test_queue_under_cap(void)
     g_test_trap_assert_passed();
 }
 
+/*
+ * The connect's deadline bounds the connect and nothing after it
+ * (VENTURE #429).  g_socket_client_set_timeout() hands its value on to
+ * the connected socket, so a link that sat idle for longer than the
+ * connect timeout failed its pending read with "Socket I/O timed out",
+ * was taken for a dead daemon and torn down -- and the daemon's next
+ * frame went into the closed link.  A 500 ms deadline (a 1 s socket
+ * timeout, rounded up) and a 2 s quiet spell: the link must still be up
+ * and the frame sent after it must arrive.
+ */
+static void
+test_connect_timeout_is_not_an_idle_timeout(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(LcClawtillaChannel) channel = NULL;
+    InboundCapture capture = { 0 };
+    GLogLevelFlags fatal;
+    guint downs = 0;
+
+    /*
+     * The old read failure is a warning; let it through so the failure
+     * is the assertion below, which says what went wrong.
+     */
+    fatal = g_log_set_always_fatal(G_LOG_FATAL_MASK | G_LOG_LEVEL_CRITICAL);
+
+    fixture_setup(&fixture);
+    capture.fixture = &fixture;
+
+    channel = lc_clawtilla_channel_new(fixture.socket_path, "chief");
+    lc_clawtilla_channel_set_connect_timeout(channel, 500);
+    g_signal_connect(channel, "message-received",
+                     G_CALLBACK(on_message_received), &capture);
+    g_signal_connect(channel, "connection-changed",
+                     G_CALLBACK(on_connection_changed), &downs);
+    connect_and_take_hello(&fixture, channel);
+
+    /* Idle, with the loop running so a read failure would be seen. */
+    run_for(2000);
+
+    g_assert_cmpuint(downs, ==, 0);
+    g_assert_true(lc_channel_is_connected(LC_CHANNEL(channel)));
+
+    write_frame(&fixture,
+        "{\"v\":1,\"kind\":\"chat.message_in\",\"payload\":{"
+        "\"room_id\":\"standup\",\"sender\":\"researcher\","
+        "\"body\":\"after a quiet spell\""
+        "}}");
+
+    g_assert_true(pump_until(have_message, &capture, 2000));
+    g_assert_cmpstr(lc_inbound_message_get_body(capture.received),
+                    ==, "after a quiet spell");
+    g_assert_cmpuint(downs, ==, 0);
+
+    lc_inbound_message_free(capture.received);
+    g_clear_object(&channel);
+    fixture_teardown(&fixture);
+    g_log_set_always_fatal(fatal);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -3854,6 +3913,8 @@ main(int argc, char *argv[])
                     test_queue_cap);
     g_test_add_func("/clawtilla-channel/queue/under-cap-unchanged",
                     test_queue_under_cap);
+    g_test_add_func("/clawtilla-channel/connect/timeout-is-not-an-idle-timeout",
+                    test_connect_timeout_is_not_an_idle_timeout);
 
     return g_test_run();
 }
