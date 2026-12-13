@@ -448,6 +448,60 @@ test_apply_config_on_non_tmux_client(Fixture       *f,
     g_assert_cmpint(ai_cli_client_get_process_timeout_ms(client), ==, 0);
 }
 
+static gboolean
+client_drops_refused_drafts(AiCliClient *client)
+{
+    gboolean drop = FALSE;
+
+    g_object_get(client, "drop-refused-drafts", &drop, NULL);
+    return drop;
+}
+
+static void
+test_apply_config_claude_refused_drafts(Fixture       *f,
+                                        gconstpointer  user_data)
+{
+    g_autoptr(LcConfig) config = NULL;
+    g_autoptr(AiCliClient) client = NULL;
+
+    (void)user_data;
+
+    client = lc_client_factory_new("claude-code", "m", NULL, NULL, FALSE);
+
+    config = load_yaml(f, BASE_AGENT);
+    g_assert_cmpstr(lc_config_get_ai_claude_refused_drafts(config), ==,
+                    "keep");
+    lc_client_factory_apply_config(client, config);
+    g_assert_false(client_drops_refused_drafts(client));
+
+    g_clear_object(&config);
+    config = load_yaml(f, BASE_AGENT
+        "ai:\n"
+        "  claude:\n"
+        "    refused_drafts: drop\n");
+    g_assert_cmpstr(lc_config_get_ai_claude_refused_drafts(config), ==,
+                    "drop");
+    lc_client_factory_apply_config(client, config);
+    g_assert_true(client_drops_refused_drafts(client));
+
+    g_clear_object(&config);
+    config = load_yaml(f, BASE_AGENT);
+    lc_client_factory_apply_config(client, config);
+    g_assert_false(client_drops_refused_drafts(client));
+
+    g_object_set(client, "drop-refused-drafts", TRUE, NULL);
+    g_clear_object(&config);
+    config = load_yaml(f, BASE_AGENT
+        "ai:\n"
+        "  claude:\n"
+        "    refused_drafts: dorp\n");
+    g_test_expect_message("LibreClaw", G_LOG_LEVEL_WARNING,
+                          "*ai.claude.refused_drafts 'dorp'*");
+    lc_client_factory_apply_config(client, config);
+    g_test_assert_expected_messages();
+    g_assert_false(client_drops_refused_drafts(client));
+}
+
 /*
  * ai.codex.transport: exec unless app-server is asked for, and taking
  * the key out (or misspelling it) puts a client back on exec -- only
@@ -604,6 +658,9 @@ main(int argc, char *argv[])
                fixture_teardown);
     g_test_add("/lc/client-factory/apply/non-tmux-client", Fixture, NULL,
                fixture_setup, test_apply_config_on_non_tmux_client,
+               fixture_teardown);
+    g_test_add("/lc/client-factory/apply/claude-refused-drafts", Fixture,
+               NULL, fixture_setup, test_apply_config_claude_refused_drafts,
                fixture_teardown);
     g_test_add("/lc/client-factory/apply/codex-transport", Fixture, NULL,
                fixture_setup, test_apply_config_codex_transport,

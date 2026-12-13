@@ -1231,6 +1231,34 @@ lc_config_get_ai_codex_transport(LcConfig *self)
     return "exec";
 }
 
+const gchar *
+lc_config_get_ai_claude_refused_drafts(LcConfig *self)
+{
+    YamlMapping *ai;
+    YamlMapping *claude;
+    const gchar *val;
+
+    g_return_val_if_fail(LC_IS_CONFIG(self), "keep");
+
+    if (self->root == NULL)
+        return "keep";
+
+    ai = yaml_mapping_get_mapping_member(self->root, "ai");
+    claude = ai != NULL ? yaml_mapping_get_mapping_member(ai, "claude") : NULL;
+    val = claude != NULL
+        ? yaml_mapping_get_string_member(claude, "refused_drafts") : NULL;
+
+    if (val == NULL || g_strcmp0(val, "keep") == 0)
+        return "keep";
+
+    if (g_strcmp0(val, "drop") == 0)
+        return "drop";
+
+    g_warning("config: ai.claude.refused_drafts '%s' is not keep or drop; "
+              "using keep", val);
+    return "keep";
+}
+
 gint
 lc_config_get_session_watchdog_timeout_seconds(LcConfig *self)
 {

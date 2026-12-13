@@ -349,6 +349,21 @@ ai:
     settings_path: "/run/user/1000/agent/claude-settings.json"
 #+end_src
 
+*** Refused drafts (=ai.claude.refused_drafts=) (Since 0.40.0)
+What a claude-code session does with a draft a blocking =Stop= hook refused (ai-glib's =AiClaudeCodeClient:drop-refused-drafts=).
+
+| Key                        | Type   | Default  | Description |
+|----------------------------+--------+----------+-------------|
+| =ai.claude.refused_drafts= | string | ="keep"= | =keep= leaves the refused draft in the reply, and what the model writes next joins it: "Yellow.", a refusal and "ok" is one message, ="Yellow.\n\nok"=. =drop= leaves it out: the reply is only what the model writes after the last refusal, and a refusal the model answers with no text posts nothing. Anything else is reported and read as =keep=. |
+
+=drop= is for a hook that refuses a draft so the model writes a better one (a citation gate, say), where every refused draft would otherwise reach the room.
+
+#+begin_src yaml
+ai:
+  claude:
+    refused_drafts: "drop"
+#+end_src
+
 *** Available Models
 **** Claude Code (=provider: "claude-code"=)
 Model strings are passed to =claude -p --model=. Two forms are accepted.

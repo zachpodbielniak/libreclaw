@@ -8,7 +8,7 @@
  * typing=false and settled on the preamble as the whole answer.
  *
  * This runs a real embedded #LcApp with the clawtilla channel dialled
- * into a socket this test listens on, and a stub grok CLI, and reads the
+ * into a socket this test listens on, and a stub CLI, and reads the
  * order of the chat.typing and chat.message_out frames off the wire.
  */
 
@@ -31,6 +31,43 @@
 	"{\"type\":\"result\",\"stop_reason\":\"end_turn\"}\n"
 
 static gchar *test_dir;
+
+typedef struct {
+	const gchar *ai;
+	const gchar *path_env;
+	const gchar *read_prompt;
+} Backend;
+
+/*
+ * Read the prompt to EOF before answering: a stub that exits first races
+ * the prompt write into EPIPE (VENTURE #398).
+ */
+static const Backend grok = {
+	"  provider: grok-build\n"
+	"  model: grok-4.7\n",
+	"GROK_PATH",
+	"cat >/dev/null"
+};
+
+static const Backend claude_drop = {
+	"  provider: claude-code\n"
+	"  model: opus\n"
+	"  steer: false\n"
+	"  claude:\n"
+	"    refused_drafts: drop\n",
+	"CLAUDE_CODE_PATH",
+	"cat >/dev/null"
+};
+
+/* Steerable: stdin stays open, so read only the prompt line. */
+static const Backend claude_drop_streamed = {
+	"  provider: claude-code\n"
+	"  model: opus\n"
+	"  claude:\n"
+	"    refused_drafts: drop\n",
+	"CLAUDE_CODE_PATH",
+	"head -n 1 >/dev/null"
+};
 
 typedef struct {
 	GSocketService    *service;
@@ -124,12 +161,13 @@ on_incoming(
 	} while (0)
 
 /*
- * Run one turn whose stub CLI prints @stream, and compare the typing and
- * message frames it produced against @expected.
+ * Run one turn on @backend whose stub CLI prints @stream, and compare the
+ * typing and message frames it produced against @expected.
  */
 static void
 run_turn(
 	const gchar        *name,
+	const Backend      *backend,
 	const gchar        *stream,
 	const gchar *const *expected
 ){
@@ -143,9 +181,7 @@ run_turn(
 	g_autoptr(LcApp) app = NULL;
 	g_autoptr(GError) error = NULL;
 	GOutputStream *out;
-	const gchar *inbound =
-		"{\"v\":1,\"kind\":\"chat.message_in\",\"payload\":{"
-		"\"room_id\":\"standup\",\"sender\":\"zach\",\"body\":\"go\"}}\n";
+	g_autofree gchar *inbound = NULL;
 	guint expected_messages = 0;
 	guint i;
 
@@ -154,22 +190,18 @@ run_turn(
 			expected_messages++;
 	}
 
+	inbound = g_strdup_printf(
+		"{\"v\":1,\"kind\":\"chat.message_in\",\"payload\":{"
+		"\"room_id\":\"%s\",\"sender\":\"zach\",\"body\":\"go\"}}\n",
+		name);
 	stream_path = g_strdup_printf("%s/%s.jsonl", test_dir, name);
 	script_path = g_strdup_printf("%s/%s.sh", test_dir, name);
-	/*
-	 * Take the whole prompt before answering.  A stub that answered
-	 * and exited without reading stdin raced libreclaw's write of the
-	 * prompt: under load the write lost, hit a closed pipe, and the
-	 * turn failed with EPIPE as a fatal warning (VENTURE #398).  The
-	 * session is not steerable, so stdin is closed after the prompt and
-	 * reading it to EOF first cannot wait for ever.
-	 */
-	script = g_strdup_printf("#!/bin/sh\ncat >/dev/null\ncat '%s'\n",
-		stream_path);
+	script = g_strdup_printf("#!/bin/sh\n%s\ncat '%s'\n",
+		backend->read_prompt, stream_path);
 	g_assert_true(g_file_set_contents(stream_path, stream, -1, NULL));
 	g_assert_true(g_file_set_contents(script_path, script, -1, NULL));
 	g_assert_cmpint(g_chmod(script_path, 0700), ==, 0);
-	g_setenv("GROK_PATH", script_path, TRUE);
+	g_setenv(backend->path_env, script_path, TRUE);
 
 	wire.socket_path = g_strdup_printf("%s/%s.sock", test_dir, name);
 	wire.frames = g_ptr_array_new_with_free_func(g_free);
@@ -190,14 +222,13 @@ run_turn(
 		"  name: chief\n"
 		"  workspace: %s\n"
 		"ai:\n"
-		"  provider: grok-build\n"
-		"  model: grok-4.7\n"
+		"%s"
 		"channels:\n"
 		"  clawtilla:\n"
 		"    enabled: true\n"
 		"    socket: %s\n"
 		"    agent_id: chief\n",
-		test_dir, wire.socket_path);
+		test_dir, backend->ai, wire.socket_path);
 	g_assert_true(g_file_set_contents(config_path, config, -1, NULL));
 
 	app = lc_app_new_embedded(config_path, NULL, NULL);
@@ -242,7 +273,7 @@ test_typing_stops_before_the_last_part(void)
 		NULL
 	};
 
-	run_turn("split",
+	run_turn("split", &grok,
 		STUB_TEXT("let me look") STUB_TOOL
 		STUB_TEXT("found it") STUB_TOOL
 		STUB_TEXT("all done") STUB_RESULT,
@@ -260,7 +291,36 @@ test_typing_stops_before_a_whole_reply(void)
 		NULL
 	};
 
-	run_turn("whole", STUB_TEXT("all done") STUB_RESULT, expected);
+	run_turn("whole", &grok, STUB_TEXT("all done") STUB_RESULT, expected);
+}
+
+static void
+run_refused_drafts(const gchar *name, const Backend *backend)
+{
+	static const gchar *const expected[] = {
+		"typing:true",
+		"typing:false",
+		"message:Warm wishes to you today.",
+		NULL
+	};
+	g_autofree gchar *recording = NULL;
+
+	g_assert_true(g_file_get_contents(
+		"deps/ai-glib/tests/fixtures/claude-code-stop-hook-twice.jsonl",
+		&recording, NULL, NULL));
+	run_turn(name, backend, recording, expected);
+}
+
+static void
+test_refused_drafts_dropped(void)
+{
+	run_refused_drafts("drop", &claude_drop);
+}
+
+static void
+test_refused_drafts_dropped_streamed(void)
+{
+	run_refused_drafts("drop-streamed", &claude_drop_streamed);
 }
 
 /*
@@ -553,6 +613,10 @@ main(int argc, char *argv[])
 		test_rejection_keeps_the_running_turns_typing);
 	g_test_add_func("/reply-parts/stop-reaches-the-running-turn",
 		test_stop_reaches_the_running_turn);
+	g_test_add_func("/reply-parts/refused-drafts-dropped",
+		test_refused_drafts_dropped);
+	g_test_add_func("/reply-parts/refused-drafts-dropped-streamed",
+		test_refused_drafts_dropped_streamed);
 
 	return g_test_run();
 }

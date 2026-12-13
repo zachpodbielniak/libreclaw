@@ -355,6 +355,12 @@ lc_client_factory_apply_config(AiCliClient *client,
                 tc, cmd_timeout_ms);
     }
 
+    if (AI_IS_CLAUDE_CODE_CLIENT(client))
+        g_object_set(client, "drop-refused-drafts",
+                     g_strcmp0(lc_config_get_ai_claude_refused_drafts(config),
+                               "drop") == 0,
+                     NULL);
+
     /*
      * ai.codex.transport (Since 0.30.0): exec unless app-server is asked
      * for.  Always applied, so taking the key out puts a reused client

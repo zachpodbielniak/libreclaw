@@ -471,6 +471,23 @@ const gchar *
 lc_config_get_ai_codex_transport(LcConfig *self);
 
 /**
+ * lc_config_get_ai_claude_refused_drafts:
+ * @self: an #LcConfig
+ *
+ * Returns "ai.claude.refused_drafts": what a claude-code session does with
+ * a draft a blocking Stop hook refused.  "keep" (the default) keeps it in
+ * the reply, and what the model writes next joins it.  "drop" leaves it
+ * out, so the reply is only what the model writes after the last
+ * refusal.  Anything else is reported and read as "keep".
+ *
+ * Returns: (transfer none): "keep" or "drop"
+ *
+ * Since: 0.40.0
+ */
+const gchar *
+lc_config_get_ai_claude_refused_drafts(LcConfig *self);
+
+/**
  * lc_config_get_session_watchdog_timeout_seconds:
  * @self: an #LcConfig
  *
