@@ -1111,6 +1111,36 @@ lc_config_get_ai_background_wait_ms(LcConfig *self)
     return read_nonneg_int_member(ai, "background_wait_ms");
 }
 
+gboolean
+lc_config_get_ai_confine_tools(LcConfig *self)
+{
+    YamlMapping *ai;
+    const gchar *val;
+
+    g_return_val_if_fail(LC_IS_CONFIG(self), FALSE);
+
+    if (self->root == NULL)
+        return FALSE;
+
+    ai = yaml_mapping_get_mapping_member(self->root, "ai");
+    if (ai == NULL || !yaml_mapping_has_member(ai, "confine_tools"))
+        return FALSE;
+
+    val = yaml_mapping_get_string_member(ai, "confine_tools");
+    if (val == NULL)
+        return FALSE;
+
+    /*
+     * Only an explicit yes turns it on.  The opposite default from
+     * ai.steer on purpose: a misspelt value here must not be taken as
+     * consent to anything, and off is what every agent did before.
+     */
+    return g_ascii_strcasecmp(val, "true") == 0 ||
+           g_ascii_strcasecmp(val, "yes") == 0 ||
+           g_ascii_strcasecmp(val, "on") == 0 ||
+           g_strcmp0(val, "1") == 0;
+}
+
 const gchar *
 lc_config_get_ai_command_for(LcConfig    *self,
                              const gchar *cli_type)

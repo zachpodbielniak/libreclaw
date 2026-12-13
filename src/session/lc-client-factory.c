@@ -369,6 +369,32 @@ lc_client_factory_apply_config(AiCliClient *client,
                 : AI_CODEX_CLI_TRANSPORT_EXEC);
 
     /*
+     * ai.confine_tools (Since 0.40.0, VENTURE #431): the CLI's own host
+     * tools taken away, so the agent works through tools its host runs
+     * in the agent's computer.  Always applied, so taking the key out
+     * gives a reused client its tools back.  Nothing here forces a
+     * permission bypass that would undo it: claude, grok and opencode
+     * keep theirs because their deny rules hold under it, and codex --
+     * the one backend whose bypass flag lifts its sandbox -- is never
+     * given that flag (see lc_client_factory_new()) and cannot confine
+     * anyway.  A backend that cannot is refused by ai-glib at every
+     * launch; saying so here as well names the agent's config as the
+     * cause before the first turn fails.
+     */
+    {
+        gboolean confine = lc_config_get_ai_confine_tools(config);
+
+        ai_cli_client_set_confine_tools(client, confine);
+        if (confine && !ai_cli_client_can_confine_tools(client))
+            g_warning("ai.confine_tools is set, and %s cannot confine its "
+                      "tools: %s. Every turn on it will be refused.",
+                      lc_client_factory_type_name(client) != NULL
+                          ? lc_client_factory_type_name(client)
+                          : G_OBJECT_TYPE_NAME(client),
+                      ai_cli_client_get_confine_tools_refusal(client));
+    }
+
+    /*
      * This covers synchronous and streaming subprocesses. Always apply
      * the resolved default too: removing an explicit limit must clear
      * it on a reused client. The tmux client has its own inactivity and
