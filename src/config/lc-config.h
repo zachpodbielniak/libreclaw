@@ -417,6 +417,26 @@ lc_config_get_ai_command_for(LcConfig    *self,
                              const gchar *cli_type);
 
 /**
+ * lc_config_get_ai_confine_tools:
+ * @self: an #LcConfig
+ *
+ * Returns "ai.confine_tools": whether every CLI client this agent builds
+ * runs with ai-glib's #AiCliClient:confine-tools -- its own shell, file
+ * and web-fetch tools taken away, the MCP servers its workspace names
+ * kept.  A host that serves shell and file tools running in the agent's
+ * own computer sets it.  A backend that cannot honour it (codex, cursor,
+ * antigravity, acp) is refused at every turn by ai-glib, with the reason,
+ * rather than run with its tools; lc_client_factory_apply_config() also
+ * logs that once per client it applies it to.
+ *
+ * Returns: %TRUE only for an explicit yes; %FALSE when absent
+ *
+ * Since: 0.40.0
+ */
+gboolean
+lc_config_get_ai_confine_tools(LcConfig *self);
+
+/**
  * lc_config_get_ai_steer:
  * @self: an #LcConfig
  *

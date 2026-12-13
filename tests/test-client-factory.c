@@ -498,6 +498,66 @@ test_apply_config_codex_transport(Fixture       *f,
                         AI_CODEX_CLI_CLIENT(client)), ==, "exec");
 }
 
+/*
+ * ai.confine_tools reaches every client, is cleared again when the key
+ * goes, and a backend that cannot honour it is named in a warning (its
+ * runs are refused by ai-glib itself).  VENTURE #431.
+ */
+static void
+test_apply_config_confine_tools(Fixture       *f,
+                                gconstpointer  user_data)
+{
+    static const gchar * const can[] = {
+        "claude-code", "claude-tmux", "grok-build", "opencode", NULL
+    };
+    g_autoptr(LcConfig) on = NULL;
+    g_autoptr(LcConfig) off = NULL;
+    g_autoptr(LcConfig) junk = NULL;
+    g_autoptr(AiCliClient) codex = NULL;
+    guint i;
+
+    (void)user_data;
+
+    on = load_yaml(f, BASE_AGENT "ai:\n  confine_tools: true\n");
+    g_assert_true(lc_config_get_ai_confine_tools(on));
+
+    for (i = 0; can[i] != NULL; i++) {
+        g_autoptr(AiCliClient) client =
+            lc_client_factory_new(can[i], "m", NULL, NULL, FALSE);
+
+        g_test_message("%s", can[i]);
+        g_assert_false(ai_cli_client_get_confine_tools(client));
+        lc_client_factory_apply_config(client, on);
+        g_assert_true(ai_cli_client_get_confine_tools(client));
+        g_assert_true(ai_cli_client_can_confine_tools(client));
+    }
+
+    /* Absent: off, and a reused client is put back. */
+    off = load_yaml(f, BASE_AGENT "ai:\n  default: \"x\"\n");
+    g_assert_false(lc_config_get_ai_confine_tools(off));
+    {
+        g_autoptr(AiCliClient) client =
+            lc_client_factory_new("claude-code", "m", NULL, NULL, FALSE);
+
+        lc_client_factory_apply_config(client, on);
+        lc_client_factory_apply_config(client, off);
+        g_assert_false(ai_cli_client_get_confine_tools(client));
+    }
+
+    /* Only an explicit yes: a misspelt value is not consent. */
+    junk = load_yaml(f, BASE_AGENT "ai:\n  confine_tools: maybe\n");
+    g_assert_false(lc_config_get_ai_confine_tools(junk));
+
+    /* codex cannot: set all the same (ai-glib refuses its runs), and said. */
+    codex = lc_client_factory_new("codex-cli", "m", NULL, NULL, FALSE);
+    g_test_expect_message("LibreClaw", G_LOG_LEVEL_WARNING,
+                          "*ai.confine_tools is set, and codex-cli cannot*");
+    lc_client_factory_apply_config(codex, on);
+    g_test_assert_expected_messages();
+    g_assert_true(ai_cli_client_get_confine_tools(codex));
+    g_assert_false(ai_cli_client_can_confine_tools(codex));
+}
+
 /* NULL for either argument is a no-op, so no caller needs a guard. */
 static void
 test_apply_config_null_safe(Fixture       *f,
@@ -547,6 +607,9 @@ main(int argc, char *argv[])
                fixture_teardown);
     g_test_add("/lc/client-factory/apply/codex-transport", Fixture, NULL,
                fixture_setup, test_apply_config_codex_transport,
+               fixture_teardown);
+    g_test_add("/lc/client-factory/apply/confine-tools", Fixture, NULL,
+               fixture_setup, test_apply_config_confine_tools,
                fixture_teardown);
     g_test_add("/lc/client-factory/apply/null-safe", Fixture, NULL,
                fixture_setup, test_apply_config_null_safe,
