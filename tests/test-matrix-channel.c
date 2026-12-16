@@ -5260,15 +5260,31 @@ test_receive_offload_large_sync_child(void)
     }
     g_assert_cmpstr(g_ptr_array_index(log.log, 0), ==, "hello-big|-");
 
+    /*
+     * Two ticks shows the timer runs on this context at all.  Waited for
+     * rather than assumed: on a fast machine the worker parses the whole
+     * body inside one 50 ms tick, so the message can arrive with only
+     * one counted -- a pass that measured nothing failed as a stall.
+     * The bound is generous; the stall check below is the real one.
+     */
+    {
+        gint64 start = g_get_monotonic_time();
+
+        while (g_atomic_int_get(&ticks) < 2) {
+            if (g_get_monotonic_time() - start > 5 * G_USEC_PER_SEC)
+                break;
+            g_main_context_iteration(NULL, TRUE);
+        }
+    }
+
     g_atomic_int_set(&stall.stop, 1);
     g_thread_join(watcher);
     g_source_remove(tick_id);
 
     /*
      * The 32 MB object parses in well under half a second once it is
-     * off this thread, so ten ticks (half a second) is more than the
-     * work takes.  Two ticks shows the timer ran; the stall bound is
-     * what shows it was not blocked for the parse.
+     * off this thread.  The stall bound is what shows the loop was not
+     * blocked for the parse.
      */
     g_test_message("longest stretch without a tick: %"
                    G_GINT64_FORMAT " ms (ticks %d)",
