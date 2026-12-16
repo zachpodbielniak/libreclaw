@@ -1849,15 +1849,21 @@ lc_config_get_session_persist_dir(LcConfig *self)
         ? yaml_mapping_get_string_member(session, "persist_dir")
         : NULL;
 
+    /*
+     * Present but empty means "do not persist" -- the way to turn it off
+     * now that an absent key defaults.  Empty is spelled two ways: a
+     * quoted "" is the empty string (YAML 1.2, and yaml-glib since
+     * 1fca2ba) while a bare `persist_dir:` is null, which the reader
+     * returns as NULL just as it does for an absent key -- so that case
+     * is told apart through has_member.  Before yaml-glib read "" as
+     * null, only the second check was needed, and once it stopped, the
+     * documented way to turn persistence off turned it on.
+     */
+    if (raw != NULL && raw[0] == '\0')
+        return NULL;
+
     if (raw == NULL)
     {
-        /*
-         * Present but empty means "do not persist" -- the way to turn it
-         * off now that an absent key defaults.  Checked through
-         * has_member because the YAML reader returns NULL for both an
-         * absent key and an empty value, so the string alone cannot tell
-         * the two apart.
-         */
         if (session != NULL
             && yaml_mapping_has_member(session, "persist_dir"))
             return NULL;

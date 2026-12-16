@@ -1183,26 +1183,41 @@ test_config_tilde_expansion(void)
 /*
  * An empty persist_dir turns persistence off, for anyone who genuinely
  * wants no session state on disk.  Without this there would be no way to
- * say so once the key started defaulting.
+ * say so once the key started defaulting.  Both spellings: a quoted ""
+ * is the empty string and a bare key is null, and each has to mean off.
  */
 static void
 test_config_persist_dir_explicit_off(void)
 {
-    static const gchar *yaml =
+    static const gchar *yamls[] = {
         "agent:\n"
         "  name: nopersist\n"
         "session:\n"
-        "  persist_dir: \"\"\n";
-    g_autofree gchar   *path  = NULL;
-    g_autoptr(LcConfig) config = lc_config_new();
-    g_autoptr(GError)   error = NULL;
+        "  persist_dir: \"\"\n",
+        "agent:\n"
+        "  name: nopersist\n"
+        "session:\n"
+        "  persist_dir: ''\n",
+        "agent:\n"
+        "  name: nopersist\n"
+        "session:\n"
+        "  persist_dir:\n",
+    };
+    guint i;
 
-    g_assert_true(write_temp_config_str(yaml, &path, &error));
-    g_assert_no_error(error);
-    g_assert_true(lc_config_load_from_path(config, path, &error));
-    g_assert_no_error(error);
-    g_assert_null(lc_config_get_session_persist_dir(config));
-    g_unlink(path);
+    for (i = 0; i < G_N_ELEMENTS(yamls); i++)
+    {
+        g_autofree gchar   *path  = NULL;
+        g_autoptr(LcConfig) config = lc_config_new();
+        g_autoptr(GError)   error = NULL;
+
+        g_assert_true(write_temp_config_str(yamls[i], &path, &error));
+        g_assert_no_error(error);
+        g_assert_true(lc_config_load_from_path(config, path, &error));
+        g_assert_no_error(error);
+        g_assert_null(lc_config_get_session_persist_dir(config));
+        g_unlink(path);
+    }
 }
 
 /*
