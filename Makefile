@@ -250,7 +250,28 @@ TEST_BINARIES = $(patsubst $(TESTDIR)/%.c,$(OUTDIR)/tests/%,$(TEST_SOURCES))
 include rules.mk
 
 # Build bundled dependencies
-$(AI_GLIB_STATIC):
+#
+# Each dependency build directory is built by exactly one rule here.
+#
+# AI_GLIB_MAKEVARS points ai-glib at *our* yaml-glib and mcp-glib, and
+# ai-glib's own Makefile builds those two whenever their archives are
+# missing (`make -C $(MCP_GLIB_DIR) build/libmcp-glib-1.0.a`, `make -C
+# $(YAML_GLIB_DIR) lib`).  With nothing ordering them, deps-static
+# under -j ran ai-glib's sub-make and our $(MCP_GLIB_STATIC) and
+# $(YAML_GLIB_STATIC) rules at the same time, in the same directories:
+# every clean build compiled and archived mcp-glib and yaml-glib twice,
+# and now and then one `ranlib` read libmcp-glib-1.0.a while the other
+# `ar` rewrote it -- "Bus error (core dumped)" at mcp-glib's Makefile:286
+# (VENTURE #466).  The second archive also landed after ai-glib had
+# compiled its first objects, so the pod-modules pass found those
+# objects older than libmcp-glib-1.0.a and rebuilt and re-archived
+# ai-glib as well.
+#
+# Order-only, so ours always run first and ai-glib finds both archives
+# up to date and builds neither.  Not a normal prerequisite: this rule
+# has no sources to compare against, and ai-glib's own Makefile already
+# rebuilds its objects when either archive is newer.
+$(AI_GLIB_STATIC): | $(MCP_GLIB_STATIC) $(YAML_GLIB_STATIC)
 	@echo "Building ai-glib..."
 	$(MAKE) -C $(AI_GLIB_DIR) static $(AI_GLIB_MAKEVARS) HAVE_ONNXRUNTIME=$(HAVE_ONNXRUNTIME)
 
@@ -395,9 +416,15 @@ CLIENT_OBJECTS = $(patsubst $(CLIENT_SRCDIR)/%.c,$(CLIENT_OBJDIR)/%.o,$(CLIENT_S
                  $(CLIENT_HTTP_OBJECT)
 
 # Build mcp-glib (default target builds both shared + static)
+#
+# This is now the only rule that builds $(MCP_GLIB_DIR) in a build (see
+# $(AI_GLIB_STATIC)), so it pins the release configuration the way
+# every other dependency rule does.  Unpinned, `make DEBUG=1` handed
+# DEBUG=1 to mcp-glib through MAKEFLAGS, and the archive every release
+# dependency links came out -O0.
 $(MCP_GLIB_STATIC):
 	@echo "Building mcp-glib..."
-	$(MAKE) -C $(MCP_GLIB_DIR)
+	$(MAKE) -C $(MCP_GLIB_DIR) DEBUG=0 ASAN=0 UBSAN=0
 
 # Compile client library sources
 $(CLIENT_OBJDIR)/%.o: $(CLIENT_SRCDIR)/%.c | $(CLIENT_OBJDIR)

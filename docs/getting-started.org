@@ -73,6 +73,9 @@ make DEBUG=1
 
 Both build types can coexist. Output goes to =build/release/= or =build/debug/= respectively.
 
+**** Parallel Builds
+=make -j$(nproc)= is supported. The build runs in three phases: the five bundled archives, then the podomation modules, then libreclaw itself. Each bundled dependency's build directory is built by exactly one rule. ai-glib is pointed at libreclaw's own =deps/yaml-glib= and =deps/mcp-glib=, so its rule runs only after the rules for those two have finished, and ai-glib then finds both archives up to date. Before this ordering existed, both makes archived =libmcp-glib-1.0.a= at once and a clean parallel build failed from time to time with =Bus error (core dumped)= in mcp-glib (VENTURE #466). Every bundled dependency is built in release mode (=DEBUG=0=, no sanitizers), whatever build type you ask for.
+
 *** 4. Verify the Build
 #+begin_src sh
 ./build/release/libreclaw -V
