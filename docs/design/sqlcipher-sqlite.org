@@ -1,0 +1,179 @@
+#+title: SQLCipher and plain SQLite in one process
+#+description: VENTURE #474 -- which SQLite wins when matrix-glib's encrypted store joins libreclaw and clawtilla, what each option costs, and the recommended link order
+#+authors: wildebuild
+#+categories: design research matrix e2ee sqlite
+#+created: 2026-12-17T00:00:00+00:00
+#+updated: 2026-12-17T00:00:00+00:00
+#+version: 1
+
+* Summary
+
+- *Recommendation: option 3, made precise.* matrix-glib (and so SQLCipher) is linked into the =libreclaw= executable only, i.e. the process runtime. In that one binary SQLCipher is named ahead of every library that brings plain =libsqlite3=, and plain =sqlite3= leaves its link line. liblc, the static library clawtilla's embedded runtime and cmacs link, never references matrix-glib. An embedded =LcApp= configured with an E2EE Matrix channel refuses it at load, with a message saying it needs the process runtime.
+- *Its cost lands on cmacs.* cmacs runs Matrix channels in its embedded libreclaw today. Under this recommendation an E2EE Matrix agent in cmacs runs as a =libreclaw= process that cmacs drives remotely. That needs Zach's yes; see Option 3.
+- *Option 1 as written (SQLCipher first in libreclaw's and clawtilla's link lines) is not acceptable with Fedora 44's SQLCipher.* Fedora ships SQLCipher 4.5.2. It is built on SQLite 3.39.2 (2022-07) *without FTS5 or FTS4*. clawtilla's memory store and transcript index use FTS5, and an existing database that already holds an FTS5 table breaks: the schema check passes, then every =MATCH= and every write to the index fails with "no such module: fts5". That was measured below with the =sqlite3= and =sqlcipher= CLIs on the same file.
+- *Option 2 (matrix-glib on plain SQLite, encrypting records itself) is the most work for a weaker result.* It means roughly 1,500-2,500 changed lines in a library that lattice shares. It leaks the metadata the event index queries on, or loses server-side search. It also needs a migration out of every existing SQLCipher store.
+- In every option, SQLCipher wins only where it is first in the global lookup scope, and plain SQLite wins everywhere else. Both libraries export the same unversioned =sqlite3_*= symbols, and =libsoup-3.0= itself =NEEDED=s =libsqlite3=. orm-glib already refuses to key a handle when plain SQLite answered (=sqlite3_compileoption_used("HAS_CODEC")=), so the wrong order fails loudly rather than writing plaintext.
+
+* What was measured
+
+All on the Fedora 44 container (=registry.fedoraproject.org/fedora:44=), gcc 16.2.1, with:
+
+| Package          | Version        | Provides                                     |
+|------------------+----------------+----------------------------------------------|
+| =sqlite-libs=     | 3.51.2-3.fc44  | =libsqlite3.so.0= (3.51.2, 2026-01-09)         |
+| =sqlite-devel=    | 3.51.2-3.fc44  | =sqlite3.h=, =sqlite3.pc=                        |
+| =sqlite=          | 3.51.2-3.fc44  | =sqlite3= CLI (used for the FTS5 check)         |
+| =sqlcipher=       | 4.5.2-8.fc44   | =libsqlcipher-3.39.2.so.0=, =sqlcipher= CLI     |
+| =sqlcipher-devel= | 4.5.2-8.fc44   | =/usr/include/sqlcipher/sqlite3.h=, =sqlcipher.pc= |
+
+=dnf repoquery= shows 4.5.2-8 as the newest SQLCipher in Fedora 44.
+
+The probe is =tools/sqlcipher-probe/= (=sqlite-probe.c= and =run.sh=). =run.sh= builds the probe once per link order and runs each build.
+
+** The two libraries
+
+| Property                       | libsqlite3 (3.51.2)                  | libsqlcipher (4.5.2 on 3.39.2)        |
+|--------------------------------+--------------------------------------+---------------------------------------|
+| SONAME                         | =libsqlite3.so.0=                     | =libsqlcipher-3.39.2.so.0=             |
+| Symbol versions                | none (all =Base=)                      | none (all =Base=)                       |
+| Linked with                    | =-z now=, no =-Bsymbolic=              | =-z now=, no =-Bsymbolic=, NEEDS libcrypto.so.3 |
+| =sqlite3_*= exports            | 290                                  | 272                                   |
+| =sqlite3_threadsafe()=          | 1 (=THREADSAFE=1=, serialized)         | 1 (=THREADSAFE=1=, serialized)          |
+| =HAS_CODEC=                     | no                                   | yes                                   |
+| =PRAGMA cipher_version=         | no answer                            | =4.5.2 community=                      |
+| WAL (=PRAGMA journal_mode=WAL=)  | =wal=                                  | =wal=                                   |
+| FTS5                           | yes                                  | *no* ("no such module: fts5")          |
+| FTS3/FTS4                      | yes                                  | *no* ("no such module: fts4")          |
+| JSON (=json_extract=, =->>=)     | yes (built in)                       | yes (built in since 3.38)             |
+| =jsonb()= (3.45+)               | yes                                  | no                                    |
+| =concat()= (3.44+)              | yes                                  | no                                    |
+| =STRICT= (3.37+), =RETURNING= (3.35+) | yes                            | yes                                   |
+| memdb VFS (=file:x?vfs=memdb=)   | yes                                  | yes                                   |
+| A file opened without a key    | plain "SQLite format 3"              | plain "SQLite format 3" (identical)   |
+| A keyed file                   | --                                   | first 16 bytes random (encrypted)     |
+
+Compile options, from =sqlite3_compileoption_get()=:
+
+- *Only in plain SQLite:* =ENABLE_FTS3=, =ENABLE_FTS3_PARENTHESIS=, =ENABLE_FTS4=, =ENABLE_FTS5=, =ENABLE_RTREE=, =ENABLE_SESSION=, =ENABLE_PREUPDATE_HOOK=, =ENABLE_COLUMN_METADATA=, =ENABLE_DBPAGE_VTAB=, =ENABLE_DBSTAT_VTAB=, =ENABLE_PERCENTILE=, =ENABLE_UNLOCK_NOTIFY=, =SECURE_DELETE=, =DIRECT_OVERFLOW_READ=, =DISABLE_DIRSYNC=, =TEMP_STORE=1=, =MAX_FUNCTION_ARG=1000=, =MAX_PAGE_COUNT=0xfffffffe=.
+- *Only in SQLCipher:* =HAS_CODEC=, =TEMP_STORE=2= (temporary tables in memory), =MAX_FUNCTION_ARG=127=, =MAX_PAGE_COUNT=1073741823= (4 TiB at 4 KiB pages).
+- *Same in both:* =THREADSAFE=1=, =MUTEX_PTHREADS=, =SYSTEM_MALLOC=, =DEFAULT_FILE_FORMAT=4=, =DEFAULT_PAGE_SIZE=4096=, =DEFAULT_SYNCHRONOUS=2=, =DEFAULT_WAL_SYNCHRONOUS=2=, =DEFAULT_WAL_AUTOCHECKPOINT=1000=, =ENABLE_MATH_FUNCTIONS=, =MAX_ATTACHED=10=, =MAX_VARIABLE_NUMBER=32766=, the length limits.
+
+23 C API functions are in plain SQLite and not in SQLCipher: the column metadata, preupdate, session-adjacent and newer calls (=sqlite3_is_interrupted=, =sqlite3_stmt_explain=, =sqlite3_value_encoding=, =sqlite3_setlk_timeout=, =sqlite3_set_clientdata= ...). None of them is referenced today. =nm -u= of clawtilla's =libclawt-1.0.a=, =clawtillad=, =clawtilla= and =clawtilla-gtk= finds 39 =sqlite3_*= references, all exported by SQLCipher. libreclaw's only SQLite user, =src/db/lc-sqlite-database.c=, uses about twenty basic calls (open_v2, prepare_v2, bind, step, column, exec, busy_timeout, changes, last_insert_rowid, free, close ...), all present.
+
+** Who wins, by link order
+
+=run.sh= output, condensed. "header" is which =sqlite3.h= the probe was compiled against. "from" is the shared object =dlsym(RTLD_DEFAULT, ...)= names, i.e. what every reference in the process is bound to.
+
+| Variant             | Link line (after the probe)                          | NEEDED order                           | =sqlite3_open_v2= from | =sqlite3_key= from | Keyed open           |
+|---------------------+------------------------------------------------------+----------------------------------------+------------------------+--------------------+----------------------|
+| plain-only          | =-lsqlite3=                                           | libsqlite3                             | libsqlite3             | not loaded         | n/a                  |
+| cipher-only         | =-lsqlcipher=                                         | libsqlcipher                           | libsqlcipher           | libsqlcipher       | encrypted file       |
+| today-plus-matrix   | =<libsoup> -lsqlite3 -lsqlcipher=                     | soup … libsqlite3, libsqlcipher        | *libsqlite3*           | libsqlcipher       | refused (no codec)   |
+| option1-first       | =-lsqlcipher <libsoup> -lsqlite3=                     | libsqlcipher, soup …, libsqlite3       | libsqlcipher           | libsqlcipher       | encrypted file       |
+| option1-replace     | =<libsoup> -lsqlcipher= (no =-lsqlite3=)              | soup …, libsqlcipher                   | libsqlcipher           | libsqlcipher       | encrypted file       |
+| option1-plainhdr    | as above, probe compiled against plain =sqlite3.h=    | soup …, libsqlcipher                   | libsqlcipher           | libsqlcipher       | n/a                  |
+| asneeded            | =-Wl,--as-needed -lsqlcipher -lsqlite3 <libsoup>=     | libsqlcipher only                      | libsqlcipher           | libsqlcipher       | encrypted file       |
+
+What this shows:
+
+- *The executable's own =NEEDED= list decides, in order, before anything those libraries need.* glibc searches the global scope breadth-first. So =libsqlite3= that arrives only through =libsoup-3.0= (option1-replace) loses to a =libsqlcipher= the executable names itself, wherever it sits in the list. A =-lsqlite3= the executable names itself wins if it comes first (today-plus-matrix).
+- *The losing order is a mix, not a clean fallback.* In today-plus-matrix, =sqlite3_open_v2= binds to plain SQLite and =sqlite3_key=, which only SQLCipher has, binds to SQLCipher. Keying a handle with the other library's function is undefined behaviour. lattice's =config.mk= records that SQLCipher's allocator is then never initialised and opening the store crashes. orm-glib's =orm_sqlite_apply_key()= checks =HAS_CODEC= first and refuses with "SQLCipher is not the active SQLite in this process", and the probe reproduces that refusal. matrix-glib calls SQLite only through orm-glib: it has no =sqlite3_= references of its own.
+- *Compiling against plain =sqlite3.h= and running on SQLCipher works for the calls used* (option1-plainhdr). It is still better to compile against the header of the library that runs: a call added after 3.39 would bind to plain SQLite while the rest bind to SQLCipher.
+- *=--as-needed= with SQLCipher first drops plain =libsqlite3= from =NEEDED= altogether.* Neither clawtilla nor libreclaw links with =--as-needed= today. Their binaries name =libsqlite3.so.0= directly, after =libsoup-3.0.so.0= (=clawtillad=: =NEEDED= 2 and 5).
+
+** A store opened without a key
+
+On SQLCipher a database opened with no key is ordinary SQLite. The file starts "SQLite format 3", WAL works, and a file written by either library opens in the other. So nothing about the mailbox, task, session or libreclaw session files changes format under SQLCipher. What changes is the SQL the library understands.
+
+*Existing FTS5 tables break.* Reproduced with the two CLIs:
+
+#+begin_src sh
+sqlite3 m.db "CREATE TABLE memories(id TEXT);
+  CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(id UNINDEXED, body);
+  INSERT INTO memories_fts VALUES (1,'hello world');"
+sqlcipher m.db "CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(id UNINDEXED, body);"   # rc 0
+sqlcipher m.db "SELECT count(*) FROM memories;"                                                    # rc 0
+sqlcipher m.db "SELECT id FROM memories_fts WHERE memories_fts MATCH 'hello';"                    # rc 1: no such module: fts5
+sqlcipher m.db "INSERT INTO memories_fts (id, body) VALUES (2,'x');"                               # rc 1
+#+end_src
+
+clawtilla's =clawt-memory-store.c= and =clawt-transcript-index.c= decide whether full text is available from the result of exactly that =CREATE VIRTUAL TABLE IF NOT EXISTS=. On a store created under plain SQLite, the result says yes. Under SQLCipher every write that also writes =memories_fts= then fails, and every search fails. A store created fresh under SQLCipher falls back to substring search, which is designed to work but ranks worse. clawtilla also uses =RETURNING=, =STRICT=, =ON CONFLICT=, WAL, the memdb VFS and =VACUUM INTO=: all present in 3.39.2.
+
+* Option 1 -- SQLCipher first in libreclaw's and clawtilla's link lines
+
+*Mechanically sound.* The probe shows option1-first and option1-replace bind every reference to SQLCipher, keyed and unkeyed opens both work, and plain files keep their format. With static linking it still comes down to the final executable's =NEEDED= list. liblc and the deps are archives, so nothing in them has a =NEEDED= entry of its own. The order of =-l= flags on the executable's command line is the whole story.
+
+*Not acceptable with the SQLCipher Fedora 44 ships:*
+
+1. *FTS5/FTS4 are compiled out.* clawtilla's memory store and transcript index break on existing stores, as above. The breakage is not cosmetic: memory writes fail.
+2. *SQLite 3.39.2 is 3.5 years and twelve minor releases behind 3.51.2* for every SQLite user in the process. That includes libsoup's cookie and HSTS databases, any pod module using SQLite, and any future SQL that reaches past 3.39 (=jsonb=, =concat=, =percentile=, ...). It would also tie every one of them to whatever Fedora's SQLCipher package lags to.
+3. *It touches every binary that links liblc*, including clawtilla's daemon and clients, for a feature only one channel type uses.
+
+Option 1 becomes viable only with an SQLCipher built with FTS5 on a current SQLite. That means a package built from SQLCipher's source and layered into the image, which is a crypto library to maintain. If that ever exists, the link order below applies to clawtilla as well.
+
+The test the ticket asked for remains right for whichever binary does put SQLCipher first. It opens a store the way the binary does, unkeyed, and asserts =PRAGMA cipher_version= answers, so it fails the moment plain SQLite wins.
+
+* Option 2 -- matrix-glib on plain SQLite, encrypting its own records
+
+Read from matrix-glib 0.21.0's =src/store/= (=matrix-store-sql.c= 1,441 lines, =matrix-event-index.c= 1,167, =matrix-event-index-worker.c= 461, =matrix-store-writer.c= 782).
+
+- *What would change.* All 28 SQL entry points in =matrix-store-sql.c= over 11 migrations: kv, account data, state events, timeline, room tokens, pickles and the event index. Every value column would be sealed with an AEAD under the store key.
+  - Every column used in a =WHERE= or a primary key needs a deterministic token instead (HMAC of =room_id=, =type=, =state_key=, =event_id=, =sender=, =mimetype=).
+  - The event index's query builder (=matrix-store-sql.c= ~1292) filters on =ts= ranges, =room_id=, =sender=, =mimetype= and =instr(search_text, ?)=.
+    - =ts= and =position= stay plaintext, or the query layer moves out of SQL.
+    - =search_text= cannot be searched inside SQL once encrypted. Search becomes decrypt-and-scan on the index thread.
+- *What it leaks compared with SQLCipher:* row counts and sizes per table; who talks in which room (equality tokens); timestamps, and event order; and the database structure. SQLCipher encrypts whole pages, including indexes, the WAL, the freelist and temporary files. Per-record encryption leaves all of those to the plaintext engine.
+- *What it costs:* about 1,500-2,500 changed lines across the store and the index. Also a migration that reads every existing SQLCipher store and rewrites it, which means SQLCipher stays a dependency for at least that release. And it is a second backend in a library lattice shares, or a backend switch lattice would have to take too.
+- *Risk:* high. This is a cryptographic design in the place where a mistake leaks message content. It would land in a library that already has the right property today. The pickles column is the only part already encrypted at rest on its own (vodozemac pickles under the 32-byte pickle key, =matrix-crypto-provider.c=).
+
+Not recommended. It solves a link-order problem by giving up page-level encryption.
+
+* Option 3 -- matrix-glib in libreclaw's process runtime only
+
+Reconsidered, and acceptable.
+
+- *Who would run an E2EE Matrix channel in-process?* clawtilla's agent runtimes are =process= (the default in =clawt-config-schema.c=) and =embedded= (=clawt-embedded-runtime.c=, an =LcApp= inside the daemon). clawtilla already has a rule of exactly this shape: =runtime.confine: bwrap= is refused for an embedded agent and disables it at load with a message (docs/security.org, "Never silently downgraded").
+- *cmacs is the real cost.* cmacs embeds libreclaw in-process (=cmacs/libreclaw/=). It inspects running channels by type, including =LcMatrixChannel= (=cmacs-libreclaw.c:172=), and its hatch writes Matrix channel config (=cmacs-libreclaw-hatch.c:194=). So today an in-process Matrix channel inside cmacs is a supported shape. Under option 3, cmacs's embedded =LcApp= refuses the E2EE Matrix channel. A Matrix agent in cmacs then runs as a =libreclaw= process, which cmacs drives through its remote mode (=cmacs-libreclaw-remote=). The other way out is making cmacs SQLCipher-first. cmacs links plain =-lsqlite3= for Emacs's built-in =sqlite-*= functions (=src/Makefile=: =SQLITE3_LIBS=), so every elisp package that opens a database would move to 3.39.2 without FTS5. That is the same objection as option 1, on Zach's own editor, so it is not recommended. *This is the decision to put to Zach:* Matrix agents in cmacs as libreclaw processes, yes or no.
+- *What it needs from #472:*
+  - =lc-app.c= must not reference =lc_matrix_channel_new()= directly. Today it does (=lc-app.c:3933=), and a static link pulls an archive member in by any reference. Channel construction goes through a registry instead: the =libreclaw= executable's =main()= registers the E2EE Matrix factory, and liblc alone does not. clawtilla and cmacs then never pull matrix-glib, orm-glib, the vodozemac shim or SQLCipher into their links. Smaller binaries, too.
+  - An embedded =LcApp= whose config asks for the E2EE Matrix channel refuses it at load. The message names the process runtime as the fix, the same way the confine rule does.
+  - Only the =libreclaw= executable gets the link order below, and its own SQLite users run on SQLCipher's 3.39.2. Those are the sessions database (=lc-sqlite-database.c=: plain tables, WAL, the basic calls, no FTS, all measured present), libsoup's databases, and any SQLite pod module a user loads. The cost is that a user-written podomation SQLite module cannot use FTS5 inside a libreclaw process with E2EE built in. Say so in the module's docs.
+
+* Recommendation
+
+Option 3 as above. In the =libreclaw= executable, and only there:
+
+1. *Replace =sqlite3= with =sqlcipher= in the executable's =pkg-config= list,* and compile =lc-sqlite-database.c= against =/usr/include/sqlcipher/sqlite3.h= with =-DSQLITE_HAS_CODEC= for that build. Then no object is compiled against one header and run on the other library (option1-replace).
+2. *Name =-lsqlcipher= before every library that brings plain =libsqlite3=*: before =libsoup-3.0=, libsecret, tracker and GTK. That gives the order:
+
+   #+begin_example
+   gcc ... -o libreclaw <objects> \
+       -Wl,--start-group liblc-1.0.a libmatrix-glib-1.0.a liborm-glib-*.a libmvz.a <other dep archives> -Wl,--end-group \
+       -lsqlcipher -lcrypto \
+       -lsoup-3.0 -lsecret-1 -ljson-glib-1.0 -lgio-2.0 -lgobject-2.0 -lgmodule-2.0 -lglib-2.0 ... \
+       -lgcc_s -lutil -lrt -lpthread -lm -ldl -lc
+   #+end_example
+
+   The archives go in a group because liblc, matrix-glib, orm-glib and the shim call each other in both directions (lattice does the same). =-lsqlcipher= is the first shared library on the line, and no =-lsqlite3= appears at all.
+3. *Guard it twice:*
+   - A =make link-order-check= target, run by =make test=. It fails unless =libsqlcipher-*.so.0= comes before any =libsqlite3.so.0= in =readelf -d build/release/libreclaw=.
+   - A GTest built with the executable's exact link line. It opens an =LcSqliteDatabase= unkeyed, asserts =PRAGMA cipher_version= answers and =sqlite3_compileoption_used("HAS_CODEC")= is true, and opens a matrix-glib store with a test key.
+   - It must be built from the same make variable as the executable, or it tests a different binary.
+   - Its database work runs on the test's worker thread, as the store's own does, never on a main loop.
+4. *clawtilla changes nothing* except taking the libreclaw pin that stops referencing matrix-glib from liblc. Add a clawtilla check that =nm= of =clawtillad= has no =sqlite3_key= and no =matrix_= symbols, so an embedded build cannot quietly start dragging SQLCipher in.
+
+If an embedded runtime ever has to carry E2EE Matrix, revisit option 1 with an SQLCipher built with FTS5 on a current SQLite. Ask for the package first; it is the deciding cost.
+
+* Main-loop note
+
+Nothing here adds I/O. For #472:
+- matrix-glib's store already writes on its own thread (=matrix-store-writer.c=), and the event index has its own connection on its own thread.
+- liblc's =lc-sqlite-database.c= opens with =sqlite3_open_v2()= (line 424) synchronously, on whatever thread calls it. Whoever wires the E2EE channel's startup should check that this is not the main loop.
+- Not touched here, so not checked here.
+
+* Reproducing
+
+#+begin_src sh
+# packages (container or image): gcc sqlite sqlite-devel sqlcipher sqlcipher-devel libsoup3-devel
+tools/sqlcipher-probe/run.sh /tmp/sqlcipher-probe     # one log per variant in that directory
+#+end_src
