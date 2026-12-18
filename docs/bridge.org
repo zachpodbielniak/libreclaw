@@ -68,6 +68,9 @@ Receivers must *tolerate unknown fields* at the top level for forward compatibil
 |           | =chat.session_forked=           | C → S     | The answer to a =chat.session_fork=, echoing its envelope =id= (since 0.31.0) |
 |           | =chat.reaction=                 | both      | An emoji reaction on a message, put on or taken back (since 0.32.0) |
 | agent.*   | =agent.failover=                | C → S     | The agent moved to a fallback backend, or came back (since 0.29.0); or every turn is refused and it is held (since 0.30.16) |
+| matrix.* | =matrix.verification=           | C → S     | A Matrix device verification opened, moved on or ended (since 0.42.0) |
+|           | =matrix.verify=                 | S → C     | The operator lists, starts or answers a verification, or bootstraps cross-signing (since 0.42.0) |
+|           | =matrix.verify_result=          | C → S     | The answer to a =matrix.verify=, echoing its envelope =id= (since 0.42.0) |
 
 *** =agent.failover= payload (the clawtilla channel, since 0.29.0)
 Sent when the agent's limit failover (=ai.fallbacks=) changes state: a turn started on a fallback, the primary refused again while a fallback was active (the retry time moved), or the primary answered again. While the agent is on a fallback, the last payload is sent again after every =control.hello=. A restarted daemon thus learns the state without waiting for the next change. Telemetry, never a message: it starts no turn.
@@ -165,6 +168,8 @@ A list of what this build does beyond the protocol version, by name. ="steer"= m
 
 ="task_scope"= (since 0.32.3) means the agent reads =task_id= and =task_cgroup= on a =chat.message_in= (see the table above). An older agent ignores both and starts the CLI where it is, so a daemon makes no cgroup for it: there would be nothing in it to end.
 
+="matrix_verify"= (since 0.42.0) means the agent reports its Matrix device verifications as =matrix.verification= and answers every =matrix.verify= with one =matrix.verify_result= (see "Matrix device verification" below). It is listed only by an agent with an encrypted Matrix channel; one without answers =unsupported=, and an older agent never answers, so a daemon must check first.
+
 *** =chat.reaction= payload (the clawtilla channel, since 0.32.0)
 One reaction, put on or taken back.
 
@@ -180,6 +185,60 @@ One reaction, put on or taken back.
 | =excerpt=     | string  | Daemon → agent only: the start of the reacted-to message. |
 
 Agent → daemon: the agent reacts (=lc_channel_react()= on the clawtilla channel, e.g. from a plugin); the daemon applies it as the agent's reaction. Daemon → agent: the channel emits =reaction-received=. The daemon delivers the *wake* for a person's reaction itself, as an ordinary message, so libreclaw does not wake the agent from this frame.
+
+*** Matrix device verification (the clawtilla channel, since 0.42.0)
+VENTURE #595: the libreclaw half of clawtilla's #476. An agent running the matrix-glib channel with encryption (the =libreclaw= executable, =MATRIX_GLIB=1=) reports its device verifications to the daemon and takes the operator's answers, so a client can draw each one as a decision card. Only an agent whose =control.hello= lists the ="matrix_verify"= feature does either; it lists it only when it has such a channel. Nothing on these frames is key material: a flow carries only what its short authentication string shows. The one secret is a bootstrap's recovery key, in that bootstrap's answer, once.
+
+**** =matrix.verification= (agent → daemon)
+One flow opened, moved on or ended; the payload is =lc_verification_to_json()=. Sent on every state change, and again after every =control.hello= for each flow still open (its last snapshot), so a restarted daemon still shows it. An ended flow (=done=, =cancelled=) is not sent again, and its id names nothing afterwards.
+
+#+begin_src json
+{"v": 1, "kind": "matrix.verification",
+ "payload": {"id": "0f3c...", "channel": "matrix", "state": "sas",
+             "other_user": "@zach:example.org", "other_device": "ABCDEFGHIJ",
+             "we_started": false,
+             "emoji": [{"symbol": "🐶", "name": "Dog"}, ...7],
+             "decimals": [1234, 5678, 9012]}}
+#+end_src
+
+| Member          | Type    | Meaning |
+|-----------------+---------+---------|
+| =id=            | string  | The flow, by the agent's own id (a UUID; never the protocol's transaction id). What =decide= names. |
+| =channel=       | string  | =matrix=. |
+| =state=         | string  | =requested= (incoming: waiting for =accept=), =ready=, =started=, =sas= (the emoji are here: waiting for =match= / =mismatch=), =confirmed= (waiting for the other side), =done= (verified; final), =cancelled= (final). |
+| =other_user=    | string  | Who is on the other side. |
+| =other_device=  | string  | Their device, once known (absent for an in-room request nobody answered yet). |
+| =room_id=       | string  | The room of an in-room flow. |
+| =we_started=    | boolean | The agent asked (=start=), rather than being asked. |
+| =emoji=         | array   | From =sas= on: seven ={symbol, name}=, in order. |
+| =decimals=      | array   | From =sas= on: the three numbers. |
+| =cancel_code=   | string  | With =cancelled=: =m.user=, =m.mismatched_sas=, =m.timeout=, =m.key_mismatch=, ... or =lc.disconnected= (the agent's Matrix channel went down). |
+| =cancel_reason= | string  | With =cancelled=: the words, sanitised. |
+
+**** =matrix.verify= (daemon → agent) and =matrix.verify_result= (agent → daemon)
+One request, one answer echoing its envelope =id=, always --- the same rule as =chat.session_drop=. A request may be answered after others: =start= and =bootstrap= wait for the homeserver.
+
+| =action=    | Members                          | Answer, when =ok= |
+|-------------+----------------------------------+-------------------|
+| =list=      | ---                              | =verifications= (every open flow, oldest first, as above), =cross_signing= (boolean: this device holds the account's cross-signing keys) |
+| =start=     | =user=, =device= (optional)      | =verification=: the new flow. With =device=, a to-device request to that device (it must be one the user lists). Without, an in-room request in the smallest encrypted room shared with them. |
+| =decide=    | =id=, =decision=                 | nothing more. =decision= is =accept= (an incoming =requested= flow), =match= or =mismatch= (a =sas= flow), or =cancel= (any open flow). |
+| =bootstrap= | =password=, =reset= (optional)   | =cross_signing= (=true=), =recovery_key=, and =recovery_key_file= (the 0600 copy under the agent's state directory; absent if it could not be written) |
+
+The answer always has =action= and =ok=; when =ok= is =false=, =reason= and =error= (words) instead:
+
+| =reason=        | Meaning |
+|-----------------+---------|
+| =unsupported=   | The agent has no encrypted Matrix channel (and did not list the feature). |
+| =invalid=       | An unknown =action=, or a missing or malformed member. |
+| =not_connected= | The Matrix channel is not connected with encryption. |
+| =not_found=     | No open flow with that =id=; a device the user does not list; no encrypted room shared with the user. |
+| =wrong_state=   | The flow does not take that decision now (=match= before the emoji, =accept= on a flow the agent started). |
+| =exists=        | =bootstrap= without =reset= on an account that already has cross-signing keys. A reset gives the agent a new identity: everyone who verified it sees an identity reset. |
+| =busy=          | 16 flows are open already, or a bootstrap is running. |
+| =failed=        | The homeserver or the crypto layer refused (a wrong password among them); =error= says how. Also a request the agent dropped without answering. |
+
+The =password= is taken out of the frame as it is read: copied into memory that is wiped, the parsed copy overwritten, the frame's line wiped, and it is never logged. It is used for that one user-interactive auth and never stored. The =recovery_key= crosses the link in that one answer and never again: a client shows it once. =list= does not return it, nor anything else secret.
 
 *** What a turn tells the daemon about its conversation
 Each turn exports three variables to the AI CLI, and through it to the daemon's tools: =CLAWTILLA_ROOM_ID= (the room), and since 0.30.4 =CLAWTILLA_CHANNEL_ID= (the channel the room is on) and =CLAWTILLA_SESSION_PEER= (the counterparty the session is keyed on: the message's =session_peer=, or its sender). A room id alone does not name a session -- under the default routing a Matrix room is one session per sender -- so the last two are what let a daemon name this conversation again in a later =channel= frame.

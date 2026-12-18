@@ -46,6 +46,8 @@
 #include <gio/gio.h>
 #include <json-glib/json-glib.h>
 
+#include "channel/lc-device-verifier.h"
+
 G_BEGIN_DECLS
 
 #define LC_TYPE_CLAWTILLA_CHANNEL (lc_clawtilla_channel_get_type())
@@ -420,5 +422,173 @@ lc_clawtilla_channel_set_typing_with_session(LcClawtillaChannel *self,
                                              const gchar        *room_id,
                                              gboolean            typing,
                                              const gchar        *cli_session);
+
+/**
+ * LcClawtillaVerify:
+ *
+ * One `matrix.verify` request from the daemon, waiting for its answer
+ * (Since 0.42.0, VENTURE #595): the operator listing, starting or
+ * answering a Matrix device verification, or bootstrapping the agent's
+ * cross-signing.  Like #LcClawtillaSessionDrop it holds the channel
+ * weakly and the connection it arrived on strongly, and is answered --
+ * one `matrix.verify_result` echoing the request's envelope id -- by
+ * lc_clawtilla_verify_return(), now or later, only on that connection.
+ * A request released without an answer is answered `failed`.
+ *
+ * A bootstrap's password is taken out of the payload as the frame is
+ * read: lc_clawtilla_verify_get_password() hands it out, and it is
+ * wiped when the request is answered or released.
+ *
+ * Since: 0.42.0
+ */
+#define LC_TYPE_CLAWTILLA_VERIFY (lc_clawtilla_verify_get_type())
+G_DECLARE_FINAL_TYPE(LcClawtillaVerify, lc_clawtilla_verify,
+                     LC, CLAWTILLA_VERIFY, GObject)
+
+/**
+ * lc_clawtilla_verify_get_action:
+ * @self: an #LcClawtillaVerify
+ *
+ * Returns: (transfer none): `list`, `start`, `decide` or `bootstrap`
+ *
+ * Since: 0.42.0
+ */
+const gchar *
+lc_clawtilla_verify_get_action(LcClawtillaVerify *self);
+
+/**
+ * lc_clawtilla_verify_get_request_id:
+ * @self: an #LcClawtillaVerify
+ *
+ * Returns: (transfer none) (nullable): the request's envelope id
+ *
+ * Since: 0.42.0
+ */
+const gchar *
+lc_clawtilla_verify_get_request_id(LcClawtillaVerify *self);
+
+/**
+ * lc_clawtilla_verify_get_string:
+ * @self: an #LcClawtillaVerify
+ * @name: a payload member: `user`, `device`, `id`, `decision`
+ *
+ * Returns: (transfer none) (nullable): the member when it is a string
+ *
+ * Since: 0.42.0
+ */
+const gchar *
+lc_clawtilla_verify_get_string(LcClawtillaVerify *self,
+                               const gchar       *name);
+
+/**
+ * lc_clawtilla_verify_get_boolean:
+ * @self: an #LcClawtillaVerify
+ * @name: a payload member: `reset`
+ *
+ * Returns: the member when it is a boolean, else %FALSE
+ *
+ * Since: 0.42.0
+ */
+gboolean
+lc_clawtilla_verify_get_boolean(LcClawtillaVerify *self,
+                                const gchar       *name);
+
+/**
+ * lc_clawtilla_verify_get_password:
+ * @self: an #LcClawtillaVerify
+ *
+ * A bootstrap's password.  Never logged, never stored; wiped when the
+ * request is answered or released.
+ *
+ * Returns: (transfer none) (nullable): the password, or %NULL
+ *
+ * Since: 0.42.0
+ */
+const gchar *
+lc_clawtilla_verify_get_password(LcClawtillaVerify *self);
+
+/**
+ * lc_clawtilla_verify_is_answered:
+ * @self: an #LcClawtillaVerify
+ *
+ * Returns: %TRUE once lc_clawtilla_verify_return() was called
+ *
+ * Since: 0.42.0
+ */
+gboolean
+lc_clawtilla_verify_is_answered(LcClawtillaVerify *self);
+
+/**
+ * lc_clawtilla_verify_return:
+ * @self: an #LcClawtillaVerify
+ * @result: (nullable): members of the answer (`verification`,
+ *   `verifications`, `cross_signing`, `recovery_key`, ...), copied in
+ * @error: (nullable): what failed; its reason is
+ *   lc_verification_error_reason()
+ *
+ * Answers the request: one `matrix.verify_result` with `action`, `ok`
+ * (%TRUE without @error) and @result's members, or `reason` and `error`,
+ * echoing the envelope id, on the connection the request came on.  Only
+ * the first call answers.  The password is wiped either way.
+ *
+ * Since: 0.42.0
+ */
+void
+lc_clawtilla_verify_return(LcClawtillaVerify *self,
+                           JsonObject        *result,
+                           const GError      *error);
+
+/**
+ * LcClawtillaVerifyFunc:
+ * @channel: the channel the request arrived on
+ * @verify: (transfer none): the request; answer it with
+ *   lc_clawtilla_verify_return(), now or -- holding a reference -- later
+ * @user_data: the data given with the function
+ *
+ * Handles one `matrix.verify`.  Must not block.
+ *
+ * Since: 0.42.0
+ */
+typedef void (*LcClawtillaVerifyFunc)(LcClawtillaChannel *channel,
+                                      LcClawtillaVerify  *verify,
+                                      gpointer            user_data);
+
+/**
+ * lc_clawtilla_channel_set_verify_func:
+ * @self: an #LcClawtillaChannel
+ * @func: (nullable) (scope notified) (closure user_data) (destroy notify):
+ *   what answers `matrix.verify`, or %NULL for none
+ * @user_data: data for @func
+ * @notify: (nullable): frees @user_data when @func is replaced or the
+ *   channel is finalized
+ *
+ * Installs what answers `matrix.verify`.  With a function set the
+ * `control.hello` lists the "matrix_verify" feature; without one every
+ * request is answered `unsupported`.  Set it before connecting.
+ *
+ * Since: 0.42.0
+ */
+void
+lc_clawtilla_channel_set_verify_func(LcClawtillaChannel    *self,
+                                     LcClawtillaVerifyFunc  func,
+                                     gpointer               user_data,
+                                     GDestroyNotify         notify);
+
+/**
+ * lc_clawtilla_channel_send_verification:
+ * @self: an #LcClawtillaChannel
+ * @verification: a flow's snapshot
+ *
+ * Tells the daemon a verification opened, moved on or ended, as a
+ * `matrix.verification` frame (lc_verification_to_json()).  The last
+ * snapshot of every open flow is kept and sent again after each
+ * `control.hello`, so a restarted daemon still shows it; an ended flow is
+ * forgotten once sent.
+ *
+ * Since: 0.42.0
+ */
+void
+lc_clawtilla_channel_send_verification(LcClawtillaChannel *self,
+                                       LcVerification     *verification);
 
 G_END_DECLS

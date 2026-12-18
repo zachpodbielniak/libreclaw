@@ -3821,6 +3821,330 @@ test_connect_timeout_is_not_an_idle_timeout(void)
     g_log_set_always_fatal(fatal);
 }
 
+/* ── matrix.verify / matrix.verification (Since 0.42.0, VENTURE #595) ── */
+
+typedef struct {
+    guint              calls;
+    gchar             *action;
+    gchar             *password;   /* what the request handed out */
+    gboolean           password_in_payload;
+    gboolean           reset;
+    gchar             *id;
+    gchar             *decision;
+    LcClawtillaVerify *held;       /* answered later by the test */
+    gboolean           discard;    /* answer nothing, keep nothing */
+} VerifyProbe;
+
+static void
+probe_verify(LcClawtillaChannel *channel,
+             LcClawtillaVerify  *verify,
+             gpointer            user_data)
+{
+    VerifyProbe *probe = user_data;
+    const gchar *action = lc_clawtilla_verify_get_action(verify);
+
+    (void)channel;
+
+    probe->calls++;
+    g_free(probe->action);
+    probe->action = g_strdup(action);
+    g_free(probe->password);
+    probe->password = g_strdup(lc_clawtilla_verify_get_password(verify));
+    probe->password_in_payload =
+        lc_clawtilla_verify_get_string(verify, "password") != NULL;
+    probe->reset = lc_clawtilla_verify_get_boolean(verify, "reset");
+    g_free(probe->id);
+    probe->id = g_strdup(lc_clawtilla_verify_get_string(verify, "id"));
+    g_free(probe->decision);
+    probe->decision = g_strdup(lc_clawtilla_verify_get_string(verify,
+                                                              "decision"));
+
+    if (probe->discard)
+        return;
+
+    if (g_str_equal(action, "bootstrap")) {
+        g_clear_object(&probe->held);
+        probe->held = g_object_ref(verify);
+        return;
+    }
+    if (g_str_equal(action, "decide")) {
+        g_autoptr(GError) error = NULL;
+
+        g_set_error_literal(&error, LC_VERIFICATION_ERROR,
+                            LC_VERIFICATION_ERROR_WRONG_STATE,
+                            "verification 'v1' is requested");
+        lc_clawtilla_verify_return(verify, NULL, error);
+        return;
+    }
+    {
+        g_autoptr(JsonObject) result = json_object_new();
+
+        json_object_set_array_member(result, "verifications",
+                                     json_array_new());
+        json_object_set_boolean_member(result, "cross_signing", FALSE);
+        lc_clawtilla_verify_return(verify, result, NULL);
+    }
+}
+
+static void
+verify_probe_clear(VerifyProbe *probe)
+{
+    g_free(probe->action);
+    g_free(probe->password);
+    g_free(probe->id);
+    g_free(probe->decision);
+    g_clear_object(&probe->held);
+}
+
+/* Sends one matrix.verify; returns the payload of its answer. */
+static JsonObject *
+verify_round_trip(Fixture *fixture, const gchar *id, const gchar *payload_json)
+{
+    g_autofree gchar *frame = NULL;
+    g_autofree gchar *kind = NULL;
+    g_autoptr(JsonObject) envelope = NULL;
+
+    frame = g_strdup_printf("{\"v\":1,\"kind\":\"matrix.verify\","
+                            "\"id\":\"%s\",\"payload\":%s}", id,
+                            payload_json);
+    write_frame(fixture, frame);
+    g_assert_true(pump_until(have_input, fixture, 2000));
+
+    envelope = read_frame(fixture, &kind);
+    g_assert_cmpstr(kind, ==, "matrix.verify_result");
+    g_assert_cmpstr(json_object_get_string_member(envelope, "id"), ==, id);
+    return json_object_ref(json_object_get_object_member(envelope,
+                                                         "payload"));
+}
+
+/* Whether @hello's features list @name. */
+static gboolean
+hello_has_feature(JsonObject *hello, const gchar *name)
+{
+    JsonObject *payload = json_object_get_object_member(hello, "payload");
+    JsonArray *features = json_object_get_array_member(payload, "features");
+    guint i;
+
+    for (i = 0; i < json_array_get_length(features); i++)
+        if (g_strcmp0(json_array_get_string_element(features, i), name) == 0)
+            return TRUE;
+    return FALSE;
+}
+
+/*
+ * matrix.verify is answered once per request, echoing its id: without a
+ * function "unsupported" (and the hello does not offer the feature); an
+ * unknown action "invalid"; a list at once; a decision's error with its
+ * reason; a bootstrap later, its password handed to the function and
+ * never left in the payload; a request released unanswered "failed".
+ */
+static void
+test_matrix_verify_is_answered(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(LcClawtillaChannel) bare = NULL;
+    g_autoptr(LcClawtillaChannel) channel = NULL;
+    g_autoptr(JsonObject) hello = NULL;
+    g_autoptr(JsonObject) result = NULL;
+    VerifyProbe probe = { 0 };
+    JsonObject *answer;
+
+    /* ---- Nothing to verify ---- */
+    fixture_setup(&fixture);
+    bare = lc_clawtilla_channel_new(fixture.socket_path, "chief");
+    lc_channel_connect_async(LC_CHANNEL(bare), NULL, NULL, NULL);
+    g_assert_true(pump_until(have_connection, &fixture, 2000));
+    hello = read_frame(&fixture, NULL);
+    g_assert_false(hello_has_feature(hello, "matrix_verify"));
+    answer = verify_round_trip(&fixture, "m0", "{\"action\":\"list\"}");
+    g_assert_false(json_object_get_boolean_member(answer, "ok"));
+    g_assert_cmpstr(json_object_get_string_member(answer, "reason"), ==,
+                    "unsupported");
+    json_object_unref(answer);
+    g_clear_pointer(&hello, json_object_unref);
+    fixture_teardown(&fixture);
+    g_clear_object(&bare);
+
+    /* ---- With a function ---- */
+    memset(&fixture, 0, sizeof(fixture));
+    fixture_setup(&fixture);
+    channel = lc_clawtilla_channel_new(fixture.socket_path, "chief");
+    lc_clawtilla_channel_set_verify_func(channel, probe_verify, &probe, NULL);
+    lc_channel_connect_async(LC_CHANNEL(channel), NULL, NULL, NULL);
+    g_assert_true(pump_until(have_connection, &fixture, 2000));
+    hello = read_frame(&fixture, NULL);
+    g_assert_true(hello_has_feature(hello, "matrix_verify"));
+
+    /* An action nobody knows: refused here, the function not called. */
+    answer = verify_round_trip(&fixture, "m1", "{\"action\":\"steal\"}");
+    g_assert_false(json_object_get_boolean_member(answer, "ok"));
+    g_assert_cmpstr(json_object_get_string_member(answer, "reason"), ==,
+                    "invalid");
+    json_object_unref(answer);
+    g_assert_cmpuint(probe.calls, ==, 0);
+
+    /* A list, answered at once with the function's members. */
+    answer = verify_round_trip(&fixture, "m2", "{\"action\":\"list\"}");
+    g_assert_true(json_object_get_boolean_member(answer, "ok"));
+    g_assert_cmpstr(json_object_get_string_member(answer, "action"), ==,
+                    "list");
+    g_assert_true(json_object_has_member(answer, "verifications"));
+    g_assert_false(json_object_get_boolean_member(answer, "cross_signing"));
+    json_object_unref(answer);
+
+    /* A decision the verifier refuses: its reason, its words. */
+    answer = verify_round_trip(&fixture, "m3",
+        "{\"action\":\"decide\",\"id\":\"v1\",\"decision\":\"match\"}");
+    g_assert_cmpstr(probe.id, ==, "v1");
+    g_assert_cmpstr(probe.decision, ==, "match");
+    g_assert_false(json_object_get_boolean_member(answer, "ok"));
+    g_assert_cmpstr(json_object_get_string_member(answer, "reason"), ==,
+                    "wrong_state");
+    g_assert_nonnull(strstr(json_object_get_string_member(answer, "error"),
+                            "requested"));
+    json_object_unref(answer);
+
+    /* A bootstrap: the password reaches the function, not the payload;
+     * the answer comes when the function gives it. */
+    write_frame(&fixture, "{\"v\":1,\"kind\":\"matrix.verify\",\"id\":\"m4\","
+                          "\"payload\":{\"action\":\"bootstrap\","
+                          "\"password\":\"hunter2\",\"reset\":true}}");
+    g_assert_true(pump_until(have_input, &fixture, 300) == FALSE);
+    g_assert_cmpstr(probe.action, ==, "bootstrap");
+    g_assert_cmpstr(probe.password, ==, "hunter2");
+    g_assert_false(probe.password_in_payload);
+    g_assert_true(probe.reset);
+    g_assert_nonnull(probe.held);
+    g_assert_false(lc_clawtilla_verify_is_answered(probe.held));
+
+    result = json_object_new();
+    json_object_set_string_member(result, "recovery_key", "EsT1 abcd");
+    json_object_set_boolean_member(result, "ok", FALSE);  /* not ours to set */
+    lc_clawtilla_verify_return(probe.held, result, NULL);
+    g_assert_true(lc_clawtilla_verify_is_answered(probe.held));
+    g_assert_null(lc_clawtilla_verify_get_password(probe.held));
+    g_assert_true(pump_until(have_input, &fixture, 2000));
+    {
+        g_autofree gchar *kind = NULL;
+        g_autoptr(JsonObject) envelope = read_frame(&fixture, &kind);
+        JsonObject *payload;
+
+        g_assert_cmpstr(kind, ==, "matrix.verify_result");
+        g_assert_cmpstr(json_object_get_string_member(envelope, "id"), ==,
+                        "m4");
+        payload = json_object_get_object_member(envelope, "payload");
+        g_assert_true(json_object_get_boolean_member(payload, "ok"));
+        g_assert_cmpstr(json_object_get_string_member(payload,
+                                                      "recovery_key"), ==,
+                        "EsT1 abcd");
+        g_assert_false(json_object_has_member(payload, "password"));
+    }
+    g_clear_object(&probe.held);
+
+    /* Released unanswered: still one answer, "failed". */
+    probe.discard = TRUE;
+    g_test_expect_message("LibreClaw", G_LOG_LEVEL_WARNING,
+                          "*released without an answer*");
+    answer = verify_round_trip(&fixture, "m5", "{\"action\":\"list\"}");
+    g_test_assert_expected_messages();
+    g_assert_false(json_object_get_boolean_member(answer, "ok"));
+    g_assert_cmpstr(json_object_get_string_member(answer, "reason"), ==,
+                    "failed");
+    json_object_unref(answer);
+
+    fixture_teardown(&fixture);
+    g_clear_object(&channel);
+    verify_probe_clear(&probe);
+}
+
+/*
+ * matrix.verification: a flow's snapshot goes out as it moves -- with the
+ * emoji, their names and the decimals once they exist, and nothing else
+ * -- and an open flow is sent again after the next hello, so a restarted
+ * daemon still shows it.  An ended flow is not.
+ */
+static void
+test_matrix_verification_is_sent(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(LcClawtillaChannel) channel = NULL;
+    g_autoptr(LcVerification) open_flow = NULL;
+    g_autoptr(LcVerification) ended = NULL;
+    g_autoptr(LcVerification) sas = NULL;
+    g_autoptr(JsonObject) hello = NULL;
+    g_autoptr(JsonObject) again = NULL;
+    g_autoptr(JsonObject) live = NULL;
+    g_autofree gchar *kind = NULL;
+    g_autofree gchar *live_kind = NULL;
+    static const gchar *const symbols[] = { "🐶", "🐱", "🦁", "🐎", "🦄",
+                                            "🐷", "🐘", NULL };
+    static const gchar *const names[] = { "Dog", "Cat", "Lion", "Horse",
+                                          "Unicorn", "Pig", "Elephant",
+                                          NULL };
+    static const guint16 decimals[3] = { 1234, 5678, 9012 };
+    JsonObject *payload;
+    JsonArray *emoji;
+
+    fixture_setup(&fixture);
+    channel = lc_clawtilla_channel_new(fixture.socket_path, "chief");
+
+    /* Before the connection: one open flow, one that already ended. */
+    open_flow = lc_verification_new("v-open", "matrix",
+                                    LC_VERIFICATION_STATE_REQUESTED,
+                                    "@alice:example.org", "ALICEDEV", NULL,
+                                    FALSE);
+    lc_clawtilla_channel_send_verification(channel, open_flow);
+    ended = lc_verification_new("v-ended", "matrix",
+                                LC_VERIFICATION_STATE_REQUESTED,
+                                "@bob:example.org", "BOBDEV", NULL, FALSE);
+    lc_clawtilla_channel_send_verification(channel, ended);
+    g_clear_object(&ended);
+    ended = lc_verification_new("v-ended", "matrix",
+                                LC_VERIFICATION_STATE_CANCELLED,
+                                "@bob:example.org", "BOBDEV", NULL, FALSE);
+    lc_verification_set_cancelled(ended, "m.user", "cancelled by the user");
+    lc_clawtilla_channel_send_verification(channel, ended);
+
+    lc_channel_connect_async(LC_CHANNEL(channel), NULL, NULL, NULL);
+    g_assert_true(pump_until(have_connection, &fixture, 2000));
+    hello = read_frame(&fixture, NULL);
+    again = read_frame(&fixture, &kind);
+    g_assert_cmpstr(kind, ==, "matrix.verification");
+    payload = json_object_get_object_member(again, "payload");
+    g_assert_cmpstr(json_object_get_string_member(payload, "id"), ==,
+                    "v-open");
+    g_assert_cmpstr(json_object_get_string_member(payload, "state"), ==,
+                    "requested");
+    g_assert_cmpstr(json_object_get_string_member(payload, "other_device"),
+                    ==, "ALICEDEV");
+    g_assert_false(json_object_has_member(payload, "emoji"));
+    g_assert_false(pump_until(have_input, &fixture, 200));
+
+    /* Live: the emoji, named, and the decimals. */
+    sas = lc_verification_new("v-open", "matrix", LC_VERIFICATION_STATE_SAS,
+                              "@alice:example.org", "ALICEDEV", NULL, FALSE);
+    lc_verification_set_sas(sas, symbols, names, decimals);
+    lc_clawtilla_channel_send_verification(channel, sas);
+    g_assert_true(pump_until(have_input, &fixture, 2000));
+    live = read_frame(&fixture, &live_kind);
+    g_assert_cmpstr(live_kind, ==, "matrix.verification");
+    payload = json_object_get_object_member(live, "payload");
+    g_assert_cmpstr(json_object_get_string_member(payload, "state"), ==,
+                    "sas");
+    emoji = json_object_get_array_member(payload, "emoji");
+    g_assert_cmpuint(json_array_get_length(emoji), ==, 7);
+    g_assert_cmpstr(json_object_get_string_member(
+                        json_array_get_object_element(emoji, 4), "name"),
+                    ==, "Unicorn");
+    g_assert_cmpint(json_array_get_int_element(
+                        json_object_get_array_member(payload, "decimals"), 2),
+                    ==, 9012);
+    g_assert_cmpuint(json_object_get_size(payload), ==, 8);
+
+    fixture_teardown(&fixture);
+    g_clear_object(&channel);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -3913,6 +4237,10 @@ main(int argc, char *argv[])
                     test_queue_cap);
     g_test_add_func("/clawtilla-channel/queue/under-cap-unchanged",
                     test_queue_under_cap);
+    g_test_add_func("/clawtilla-channel/matrix-verify/answered",
+                    test_matrix_verify_is_answered);
+    g_test_add_func("/clawtilla-channel/matrix-verification/sent",
+                    test_matrix_verification_is_sent);
     g_test_add_func("/clawtilla-channel/connect/timeout-is-not-an-idle-timeout",
                     test_connect_timeout_is_not_an_idle_timeout);
 

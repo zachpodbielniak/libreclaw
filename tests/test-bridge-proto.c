@@ -397,7 +397,7 @@ test_every_frame_kind_round_trips (void)
     LcBridgeFrameKind kind;
 
     for (kind = LC_BRIDGE_FRAME_UNKNOWN;
-         kind <= LC_BRIDGE_FRAME_CHAT_REACTION;
+         kind <= LC_BRIDGE_FRAME_MATRIX_VERIFY_RESULT;
          kind++)
     {
         const gchar *name = lc_bridge_frame_kind_to_string (kind);
@@ -437,12 +437,20 @@ test_every_frame_kind_round_trips (void)
     g_assert_cmpint (lc_bridge_frame_kind_from_string ("chat.session_fork"),
                      ==, LC_BRIDGE_FRAME_CHAT_SESSION_FORK);
 
-    /* Reactions (Since 0.32.0), the new far end. */
+    /* Reactions (Since 0.32.0). */
     g_assert_cmpstr (lc_bridge_frame_kind_to_string (LC_BRIDGE_FRAME_CHAT_REACTION),
                      ==, "chat.reaction");
     g_assert_cmpint (lc_bridge_frame_kind_from_string ("chat.reaction"),
                      ==, LC_BRIDGE_FRAME_CHAT_REACTION);
-    g_assert_cmpstr (lc_bridge_frame_kind_to_string ((LcBridgeFrameKind) (LC_BRIDGE_FRAME_CHAT_REACTION + 1)),
+
+    /* Matrix device verification (Since 0.42.0), the new far end. */
+    g_assert_cmpstr (lc_bridge_frame_kind_to_string (LC_BRIDGE_FRAME_MATRIX_VERIFICATION),
+                     ==, "matrix.verification");
+    g_assert_cmpint (lc_bridge_frame_kind_from_string ("matrix.verify"),
+                     ==, LC_BRIDGE_FRAME_MATRIX_VERIFY);
+    g_assert_cmpstr (lc_bridge_frame_kind_to_string (LC_BRIDGE_FRAME_MATRIX_VERIFY_RESULT),
+                     ==, "matrix.verify_result");
+    g_assert_cmpstr (lc_bridge_frame_kind_to_string ((LcBridgeFrameKind) (LC_BRIDGE_FRAME_MATRIX_VERIFY_RESULT + 1)),
                      ==, "unknown");
 }
 

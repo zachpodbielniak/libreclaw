@@ -131,9 +131,21 @@ struct _LcClawtillaChannel {
     LcClawtillaSessionForkFunc session_fork_func;
     gpointer                   session_fork_data;
     GDestroyNotify             session_fork_notify;
+
+    /* What answers matrix.verify (Since 0.42.0, VENTURE #595) */
+    LcClawtillaVerifyFunc      verify_func;
+    gpointer                   verify_data;
+    GDestroyNotify             verify_notify;
+
+    /* Open verification flows: id -> last matrix.verification payload,
+     * sent again after every hello. */
+    GHashTable                *verifications;
 };
 
 static void lc_clawtilla_channel_iface_init(LcChannelInterface *iface);
+static void handle_matrix_verify(LcClawtillaChannel  *self,
+                                 const LcBridgeFrame *frame);
+static void resend_verifications(LcClawtillaChannel *self);
 static void start_read(LcClawtillaChannel *self);
 static void schedule_reconnect(LcClawtillaChannel *self);
 static void drop_connection(LcClawtillaChannel *self);
@@ -681,6 +693,16 @@ send_hello(LcClawtillaChannel *self, GTask *task, GError **error)
          */
         json_array_add_string_element(features, "reactions");
         json_array_add_string_element(features, "task_scope");
+
+        /*
+         * "matrix_verify": it answers matrix.verify with one
+         * matrix.verify_result and reports its Matrix device
+         * verifications as matrix.verification (Since 0.42.0, VENTURE
+         * #595).  Only when something answers: an agent without an
+         * encrypted Matrix channel has nothing to verify.
+         */
+        if (self->verify_func != NULL)
+            json_array_add_string_element(features, "matrix_verify");
         json_object_set_array_member(payload, "features", features);
     }
 
@@ -1333,6 +1355,306 @@ handle_session_fork(LcClawtillaChannel  *self,
         g_warning("clawtilla: %s not sent: %s", what, send_error->message);
 }
 
+
+/* ── matrix.verify: Matrix device verification (Since 0.42.0) ──── */
+
+/*
+ * One matrix.verify waiting for its answer (VENTURE #595).  The same
+ * ownership as LcClawtillaSessionDrop: the channel weakly, the
+ * connection (its queue) strongly, so an answer only ever goes where it
+ * was asked.  The payload is a reference to the frame's own object, with
+ * the password taken out of it as the frame was read.
+ */
+struct _LcClawtillaVerify {
+    GObject parent_instance;
+
+    GWeakRef    channel;
+    FrameQueue *queue;
+    gchar      *id;
+    gchar      *action;
+    JsonObject *payload;
+    gchar      *password;   /* wiped: lc_verification_secret_free() */
+    gboolean    answered;
+};
+
+G_DEFINE_FINAL_TYPE(LcClawtillaVerify, lc_clawtilla_verify, G_TYPE_OBJECT)
+
+/* Queues one matrix.verify_result on @self's current connection. */
+static void
+send_verify_result(LcClawtillaChannel *self,
+                   const gchar        *id,
+                   const gchar        *action,
+                   JsonObject         *result,
+                   const gchar        *reason,
+                   const gchar        *error_message)
+{
+    g_autoptr(JsonObject) answer = json_object_new();
+    g_autoptr(GError) send_error = NULL;
+    g_autofree gchar *what = NULL;
+
+    json_object_set_string_member(answer, "action",
+                                  action != NULL ? action : "");
+    json_object_set_boolean_member(answer, "ok", reason == NULL);
+    if (reason != NULL) {
+        json_object_set_string_member(answer, "reason", reason);
+        if (error_message != NULL)
+            json_object_set_string_member(answer, "error", error_message);
+    } else if (result != NULL) {
+        GList *members = json_object_get_members(result);
+        GList *l;
+
+        for (l = members; l != NULL; l = l->next) {
+            const gchar *name = l->data;
+
+            if (g_str_equal(name, "action") || g_str_equal(name, "ok"))
+                continue;
+            json_object_set_member(answer, name,
+                                   json_node_copy(json_object_get_member(
+                                       result, name)));
+        }
+        g_list_free(members);
+    }
+
+    /* Named without its payload: a bootstrap's carries the recovery key. */
+    what = g_strdup_printf("matrix.verify_result (%s)",
+                           action != NULL ? action : "none");
+    if (!send_frame_full(self, LC_BRIDGE_FRAME_MATRIX_VERIFY_RESULT, id,
+                         answer, NULL, what, &send_error))
+        g_warning("clawtilla: %s not sent: %s", what, send_error->message);
+}
+
+static void
+verify_answer(LcClawtillaVerify *self,
+              JsonObject        *result,
+              const gchar       *reason,
+              const gchar       *error_message)
+{
+    g_autoptr(LcClawtillaChannel) channel = NULL;
+
+    self->answered = TRUE;
+    lc_verification_secret_free(g_steal_pointer(&self->password));
+
+    channel = g_weak_ref_get(&self->channel);
+    if (channel == NULL || channel->queue == NULL ||
+        channel->queue != self->queue) {
+        g_message("clawtilla: matrix.verify_result (%s) not sent: the %s is "
+                  "gone (ok=%s)", self->action,
+                  channel == NULL ? "channel" : "connection it was asked on",
+                  reason == NULL ? "true" : "false");
+        return;
+    }
+    send_verify_result(channel, self->id, self->action, result, reason,
+                       error_message);
+}
+
+static void
+lc_clawtilla_verify_dispose(GObject *object)
+{
+    LcClawtillaVerify *self = LC_CLAWTILLA_VERIFY(object);
+
+    if (!self->answered) {
+        g_warning("clawtilla: matrix.verify (%s) released without an "
+                  "answer; answering failed", self->action);
+        verify_answer(self, NULL, "failed",
+                      "the request ended without an answer");
+    }
+    lc_verification_secret_free(g_steal_pointer(&self->password));
+
+    G_OBJECT_CLASS(lc_clawtilla_verify_parent_class)->dispose(object);
+}
+
+static void
+lc_clawtilla_verify_finalize(GObject *object)
+{
+    LcClawtillaVerify *self = LC_CLAWTILLA_VERIFY(object);
+
+    g_weak_ref_clear(&self->channel);
+    g_clear_pointer(&self->queue, frame_queue_unref);
+    g_free(self->id);
+    g_free(self->action);
+    g_clear_pointer(&self->payload, json_object_unref);
+
+    G_OBJECT_CLASS(lc_clawtilla_verify_parent_class)->finalize(object);
+}
+
+static void
+lc_clawtilla_verify_class_init(LcClawtillaVerifyClass *klass)
+{
+    GObjectClass *object_class = G_OBJECT_CLASS(klass);
+
+    object_class->dispose = lc_clawtilla_verify_dispose;
+    object_class->finalize = lc_clawtilla_verify_finalize;
+}
+
+static void
+lc_clawtilla_verify_init(LcClawtillaVerify *self)
+{
+    g_weak_ref_init(&self->channel, NULL);
+}
+
+const gchar *
+lc_clawtilla_verify_get_action(LcClawtillaVerify *self)
+{
+    g_return_val_if_fail(LC_IS_CLAWTILLA_VERIFY(self), NULL);
+    return self->action;
+}
+
+const gchar *
+lc_clawtilla_verify_get_request_id(LcClawtillaVerify *self)
+{
+    g_return_val_if_fail(LC_IS_CLAWTILLA_VERIFY(self), NULL);
+    return self->id;
+}
+
+const gchar *
+lc_clawtilla_verify_get_string(LcClawtillaVerify *self,
+                               const gchar       *name)
+{
+    g_return_val_if_fail(LC_IS_CLAWTILLA_VERIFY(self), NULL);
+    g_return_val_if_fail(name != NULL, NULL);
+    return payload_string(self->payload, name);
+}
+
+gboolean
+lc_clawtilla_verify_get_boolean(LcClawtillaVerify *self,
+                                const gchar       *name)
+{
+    JsonNode *node;
+
+    g_return_val_if_fail(LC_IS_CLAWTILLA_VERIFY(self), FALSE);
+    g_return_val_if_fail(name != NULL, FALSE);
+
+    if (self->payload == NULL || !json_object_has_member(self->payload, name))
+        return FALSE;
+    node = json_object_get_member(self->payload, name);
+    return node != NULL && JSON_NODE_HOLDS_VALUE(node) &&
+           json_node_get_value_type(node) == G_TYPE_BOOLEAN &&
+           json_node_get_boolean(node);
+}
+
+const gchar *
+lc_clawtilla_verify_get_password(LcClawtillaVerify *self)
+{
+    g_return_val_if_fail(LC_IS_CLAWTILLA_VERIFY(self), NULL);
+    return self->password;
+}
+
+gboolean
+lc_clawtilla_verify_is_answered(LcClawtillaVerify *self)
+{
+    g_return_val_if_fail(LC_IS_CLAWTILLA_VERIFY(self), FALSE);
+    return self->answered;
+}
+
+void
+lc_clawtilla_verify_return(LcClawtillaVerify *self,
+                           JsonObject        *result,
+                           const GError      *error)
+{
+    g_return_if_fail(LC_IS_CLAWTILLA_VERIFY(self));
+    g_return_if_fail(!self->answered);
+
+    if (error != NULL)
+        verify_answer(self, NULL, lc_verification_error_reason(error),
+                      error->message);
+    else
+        verify_answer(self, result, NULL, NULL);
+}
+
+/*
+ * Takes the password out of a bootstrap's payload: copied into memory
+ * that is wiped, and the frame's own copy overwritten in place before
+ * the member is removed, so the parsed frame does not keep it.
+ */
+static gchar *
+take_password(JsonObject *payload)
+{
+    JsonNode *node;
+    gchar *password = NULL;
+
+    if (payload == NULL || !json_object_has_member(payload, "password"))
+        return NULL;
+
+    node = json_object_get_member(payload, "password");
+    if (node != NULL && JSON_NODE_HOLDS_VALUE(node) &&
+        json_node_get_value_type(node) == G_TYPE_STRING) {
+        gchar *inside = (gchar *)json_node_get_string(node);
+
+        if (inside != NULL) {
+            password = g_strdup(inside);
+            explicit_bzero(inside, strlen(inside));
+        }
+    }
+    json_object_remove_member(payload, "password");
+    return password;
+}
+
+/*
+ * Answers one matrix.verify with one matrix.verify_result, echoing the
+ * envelope id -- always exactly one, whatever happens, as
+ * chat.session_drop does.  An unknown action is "invalid", no function
+ * "unsupported"; the rest goes to the verify function, which answers
+ * now or later.  Nothing of the request is logged: a bootstrap's
+ * carries the account's password.
+ */
+static void
+handle_matrix_verify(LcClawtillaChannel  *self,
+                     const LcBridgeFrame *frame)
+{
+    g_autoptr(LcClawtillaVerify) verify = NULL;
+    g_autofree gchar *password = NULL;
+    const gchar *action;
+
+    /* Out of the frame first, whatever else is wrong with it. */
+    password = take_password(frame->payload);
+
+    action = payload_string(frame->payload, "action");
+    if (action == NULL ||
+        !(g_str_equal(action, "list") || g_str_equal(action, "start") ||
+          g_str_equal(action, "decide") || g_str_equal(action, "bootstrap"))) {
+        g_message("clawtilla: matrix.verify with no known action; refused");
+        lc_verification_secret_free(g_steal_pointer(&password));
+        send_verify_result(self, frame->id, action, NULL, "invalid",
+                           "action must be list, start, decide or "
+                           "bootstrap");
+        return;
+    }
+    if (self->verify_func == NULL) {
+        lc_verification_secret_free(g_steal_pointer(&password));
+        send_verify_result(self, frame->id, action, NULL, "unsupported",
+                           "this agent has no encrypted Matrix channel");
+        return;
+    }
+
+    verify = g_object_new(LC_TYPE_CLAWTILLA_VERIFY, NULL);
+    g_weak_ref_set(&verify->channel, self);
+    verify->queue = (self->queue != NULL) ? frame_queue_ref(self->queue)
+                                          : NULL;
+    verify->id = g_strdup(frame->id);
+    verify->action = g_strdup(action);
+    verify->payload = frame->payload != NULL
+                          ? json_object_ref(frame->payload) : NULL;
+    verify->password = g_steal_pointer(&password);
+
+    self->verify_func(self, verify, self->verify_data);
+}
+
+/* After a hello: every open flow's last snapshot, again. */
+static void
+resend_verifications(LcClawtillaChannel *self)
+{
+    GHashTableIter iter;
+    gpointer value;
+
+    g_hash_table_iter_init(&iter, self->verifications);
+    while (g_hash_table_iter_next(&iter, NULL, &value)) {
+        g_autoptr(GError) error = NULL;
+
+        send_frame(self, LC_BRIDGE_FRAME_MATRIX_VERIFICATION, NULL,
+                   value, &error);
+    }
+}
+
 static void
 handle_frame(LcClawtillaChannel *self, const LcBridgeFrame *frame)
 {
@@ -1366,6 +1688,10 @@ handle_frame(LcClawtillaChannel *self, const LcBridgeFrame *frame)
 
     case LC_BRIDGE_FRAME_CHAT_SESSION_FORK:
         handle_session_fork(self, frame);
+        break;
+
+    case LC_BRIDGE_FRAME_MATRIX_VERIFY:
+        handle_matrix_verify(self, frame);
         break;
 
     case LC_BRIDGE_FRAME_CONTROL_ERROR: {
@@ -1446,9 +1772,13 @@ on_line_read(GObject *source, GAsyncResult *result, gpointer user_data)
             LcBridgeFrame frame;
 
             if (lc_bridge_proto_decode(json_parser_get_root(parser), &frame,
-                                       &parse_error))
+                                       &parse_error)) {
                 handle_frame(self, &frame);
-            else
+                /* A matrix.verify may carry the account's password:
+                 * the line it came in is not left in freed memory. */
+                if (frame.kind == LC_BRIDGE_FRAME_MATRIX_VERIFY)
+                    explicit_bzero(line, length);
+            } else
                 g_warning("clawtilla: undecodable frame: %s",
                           parse_error->message);
         } else {
@@ -1686,6 +2016,9 @@ connect_established(LcClawtillaChannel *self,
         send_frame(self, LC_BRIDGE_FRAME_AGENT_FAILOVER, NULL,
                    self->failover, &failover_error);
     }
+
+    /* Open verifications, likewise: a level the daemon must not miss. */
+    resend_verifications(self);
 
     g_signal_emit_by_name(LC_CHANNEL(self), "connection-changed", TRUE);
 }
@@ -2573,6 +2906,13 @@ lc_clawtilla_channel_finalize(GObject *object)
     self->session_fork_data = NULL;
     self->session_fork_notify = NULL;
 
+    if (self->verify_notify != NULL)
+        self->verify_notify(self->verify_data);
+    self->verify_func = NULL;
+    self->verify_data = NULL;
+    self->verify_notify = NULL;
+    g_clear_pointer(&self->verifications, g_hash_table_unref);
+
     /*
      * The token is a shared secret, so it is wiped rather than merely
      * freed: a core dump taken after shutdown should not still hold it.
@@ -2601,6 +2941,8 @@ lc_clawtilla_channel_init(LcClawtillaChannel *self)
     self->connect_timeout_ms = DEFAULT_CONNECT_TIMEOUT_MS;
     self->max_queued_bytes = DEFAULT_MAX_QUEUED_BYTES;
     self->connected = FALSE;
+    self->verifications = g_hash_table_new_full(
+        g_str_hash, g_str_equal, g_free, (GDestroyNotify)json_object_unref);
 }
 
 LcClawtillaChannel *
@@ -2804,4 +3146,55 @@ lc_clawtilla_channel_set_session_fork_func(LcClawtillaChannel         *self,
 
     if (old_notify != NULL)
         old_notify(old_data);
+}
+
+void
+lc_clawtilla_channel_set_verify_func(LcClawtillaChannel    *self,
+                                     LcClawtillaVerifyFunc  func,
+                                     gpointer               user_data,
+                                     GDestroyNotify         notify)
+{
+    GDestroyNotify old_notify;
+    gpointer       old_data;
+
+    g_return_if_fail(LC_IS_CLAWTILLA_CHANNEL(self));
+
+    old_notify = self->verify_notify;
+    old_data   = self->verify_data;
+
+    self->verify_func   = func;
+    self->verify_data   = user_data;
+    self->verify_notify = notify;
+
+    if (old_notify != NULL)
+        old_notify(old_data);
+}
+
+void
+lc_clawtilla_channel_send_verification(LcClawtillaChannel *self,
+                                       LcVerification     *verification)
+{
+    g_autoptr(JsonObject) payload = NULL;
+    g_autoptr(GError) error = NULL;
+
+    g_return_if_fail(LC_IS_CLAWTILLA_CHANNEL(self));
+    g_return_if_fail(LC_IS_VERIFICATION(verification));
+
+    payload = lc_verification_to_json(verification);
+
+    /* Kept while open, for the next hello; forgotten once it ended. */
+    if (lc_verification_is_final(verification))
+        g_hash_table_remove(self->verifications,
+                            lc_verification_get_id(verification));
+    else
+        g_hash_table_replace(self->verifications,
+                             g_strdup(lc_verification_get_id(verification)),
+                             json_object_ref(payload));
+
+    if (!self->connected)
+        return;
+    if (!send_frame(self, LC_BRIDGE_FRAME_MATRIX_VERIFICATION, NULL, payload,
+                    &error))
+        g_debug("clawtilla channel: matrix.verification not sent: %s",
+                error->message);
 }

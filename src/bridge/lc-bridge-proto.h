@@ -114,6 +114,19 @@ G_BEGIN_DECLS
  *   the channel emits #LcChannel::reaction-received.  Only sent to a
  *   peer whose control.hello listed the "reactions" feature.
  *   Since: 0.32.0
+ * @LC_BRIDGE_FRAME_MATRIX_VERIFICATION: Client → server: one Matrix
+ *   device verification flow opened, moved on or ended -- an
+ *   lc_verification_to_json() snapshot, with only what the short
+ *   authentication string shows.  Sent again after every control.hello
+ *   for each flow still open.  Since: 0.42.0
+ * @LC_BRIDGE_FRAME_MATRIX_VERIFY: Server → client: the operator asks
+ *   for something: `action` `list`, `start` (`user`, `device`?),
+ *   `decide` (`id`, `decision`) or `bootstrap` (`password`, `reset`?).
+ *   Only sent to a peer whose control.hello listed "matrix_verify".
+ *   Since: 0.42.0
+ * @LC_BRIDGE_FRAME_MATRIX_VERIFY_RESULT: Client → server: the answer to
+ *   one matrix.verify, echoing its envelope id: `action`, `ok`, and
+ *   `reason` and `error` when it failed.  Since: 0.42.0
  *   the list of MCP endpoints the client exposes
  *
  * Enumeration of bridge frame kinds, derived from the "kind" string
@@ -144,7 +157,10 @@ typedef enum {
     LC_BRIDGE_FRAME_CHAT_SESSION_DROPPED,
     LC_BRIDGE_FRAME_CHAT_SESSION_FORK,
     LC_BRIDGE_FRAME_CHAT_SESSION_FORKED,
-    LC_BRIDGE_FRAME_CHAT_REACTION
+    LC_BRIDGE_FRAME_CHAT_REACTION,
+    LC_BRIDGE_FRAME_MATRIX_VERIFICATION,
+    LC_BRIDGE_FRAME_MATRIX_VERIFY,
+    LC_BRIDGE_FRAME_MATRIX_VERIFY_RESULT
 } LcBridgeFrameKind;
 
 /**

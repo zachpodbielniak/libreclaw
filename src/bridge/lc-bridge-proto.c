@@ -38,7 +38,10 @@ static const gchar * const KIND_STRINGS[] = {
     "chat.session_dropped",
     "chat.session_fork",
     "chat.session_forked",
-    "chat.reaction"
+    "chat.reaction",
+    "matrix.verification",
+    "matrix.verify",
+    "matrix.verify_result"
 };
 
 #define KIND_COUNT G_N_ELEMENTS (KIND_STRINGS)

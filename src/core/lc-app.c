@@ -260,6 +260,13 @@ message_handler_data_free(MessageHandlerData *data)
  * agent context, session management, channel management, routing,
  * and cron scheduling. Owns the GMainLoop.
  */
+enum {
+    APP_SIGNAL_VERIFICATION_CHANGED,
+    APP_N_SIGNALS
+};
+
+static guint app_signals[APP_N_SIGNALS];
+
 struct _LcApp {
     GObject           parent_instance;
 
@@ -1829,6 +1836,273 @@ clawtilla_drop_ref_free(gpointer data)
 }
 
 /* ------------------------------------------------------------------ */
+/* Matrix device verification (VENTURE #595)                           */
+/* ------------------------------------------------------------------ */
+
+/*
+ * A flow on a channel people verify moved: the app says so, and so does
+ * the clawtilla link, where the operator's client draws it as a decision.
+ */
+static void
+on_verification_changed(
+    LcDeviceVerifier *verifier,
+    LcVerification   *verification,
+    gpointer          user_data
+){
+    LcApp *self = LC_APP(user_data);
+    LcChannel *link;
+
+    (void)verifier;
+
+    g_signal_emit(self, app_signals[APP_SIGNAL_VERIFICATION_CHANGED], 0,
+                  verification);
+
+    if (self->audit_log != NULL && lc_verification_is_final(verification)) {
+        g_autofree gchar *detail = NULL;
+
+        detail = g_strdup_printf(
+            "%s %s %s%s%s", lc_verification_get_id(verification),
+            lc_verification_get_other_device_id(verification) != NULL ?
+                lc_verification_get_other_device_id(verification) : "-",
+            lc_verification_state_to_string(
+                lc_verification_get_state(verification)),
+            lc_verification_get_cancel_code(verification) != NULL ? " " : "",
+            lc_verification_get_cancel_code(verification) != NULL ?
+                lc_verification_get_cancel_code(verification) : "");
+        lc_audit_log_record(self->audit_log, "matrix_verification",
+                            lc_verification_get_channel_id(verification),
+                            lc_verification_get_room_id(verification),
+                            lc_verification_get_other_user_id(verification),
+                            NULL, detail);
+    }
+
+    if (self->channel_manager == NULL)
+        return;
+    link = lc_channel_manager_get_channel(self->channel_manager, "clawtilla");
+    if (link != NULL && LC_IS_CLAWTILLA_CHANNEL(link))
+        lc_clawtilla_channel_send_verification(LC_CLAWTILLA_CHANNEL(link),
+                                               verification);
+}
+
+static void
+on_channel_registered(
+    LcChannelManager *manager,
+    GObject          *channel,
+    gpointer          user_data
+){
+    (void)manager;
+
+    if (LC_IS_DEVICE_VERIFIER(channel))
+        g_signal_connect_object(channel, "verification-changed",
+                                G_CALLBACK(on_verification_changed),
+                                user_data, 0);
+}
+
+/* One matrix.verify answered later: the app weakly, the request held. */
+typedef struct {
+    GWeakRef           app;
+    LcClawtillaVerify *verify;
+} AppVerify;
+
+static AppVerify *
+app_verify_new(
+    LcApp             *self,
+    LcClawtillaVerify *verify
+){
+    AppVerify *av = g_new0(AppVerify, 1);
+
+    g_weak_ref_init(&av->app, self);
+    av->verify = g_object_ref(verify);
+    return av;
+}
+
+static void
+app_verify_free(AppVerify *av)
+{
+    g_weak_ref_clear(&av->app);
+    g_object_unref(av->verify);
+    g_free(av);
+}
+
+static void
+on_app_verification_started(
+    GObject      *source,
+    GAsyncResult *result,
+    gpointer      user_data
+){
+    AppVerify *av = user_data;
+    g_autoptr(LcVerification) v = NULL;
+    g_autoptr(GError) error = NULL;
+    g_autoptr(JsonObject) answer = NULL;
+
+    v = lc_device_verifier_start_verification_finish(
+        LC_DEVICE_VERIFIER(source), result, &error);
+    if (v == NULL) {
+        lc_clawtilla_verify_return(av->verify, NULL, error);
+    } else {
+        answer = json_object_new();
+        json_object_set_object_member(answer, "verification",
+                                      lc_verification_to_json(v));
+        lc_clawtilla_verify_return(av->verify, answer, NULL);
+    }
+    app_verify_free(av);
+}
+
+static void
+on_app_bootstrapped(
+    GObject      *source,
+    GAsyncResult *result,
+    gpointer      user_data
+){
+    AppVerify *av = user_data;
+    g_autoptr(LcApp) self = g_weak_ref_get(&av->app);
+    g_autoptr(GError) error = NULL;
+    g_autoptr(JsonObject) answer = NULL;
+    g_autofree gchar *path = NULL;
+    gchar *key;
+
+    key = lc_device_verifier_bootstrap_cross_signing_finish(
+        LC_DEVICE_VERIFIER(source), result, &path, &error);
+
+    if (self != NULL && self->audit_log != NULL)
+        lc_audit_log_record(self->audit_log, "matrix_cross_signing", "matrix",
+                            NULL, NULL, NULL,
+                            key != NULL ? "bootstrapped"
+                                        : lc_verification_error_reason(error));
+
+    if (key == NULL) {
+        lc_clawtilla_verify_return(av->verify, NULL, error);
+        app_verify_free(av);
+        return;
+    }
+
+    /*
+     * The one time the recovery key crosses the link: in this answer,
+     * to the operator who asked.  The file under the agent's state
+     * directory is the copy that stays; nothing sends it again.
+     */
+    answer = json_object_new();
+    json_object_set_boolean_member(answer, "cross_signing", TRUE);
+    json_object_set_string_member(answer, "recovery_key", key);
+    if (path != NULL)
+        json_object_set_string_member(answer, "recovery_key_file", path);
+    lc_clawtilla_verify_return(av->verify, answer, NULL);
+
+    /* Our copies of the key, wiped; the answer object's too. */
+    explicit_bzero((gchar *)json_object_get_string_member(answer,
+                                                          "recovery_key"),
+                   strlen(key));
+    lc_verification_secret_free(key);
+    app_verify_free(av);
+}
+
+/*
+ * Answers one matrix.verify from the daemon (VENTURE #595) through the
+ * app's device verifier.  `list` and `decide` answer at once; `start`
+ * and `bootstrap` when the channel is done.  Nothing here blocks.
+ */
+static void
+on_clawtilla_verify(
+    LcClawtillaChannel *channel,
+    LcClawtillaVerify  *verify,
+    gpointer            user_data
+){
+    g_autoptr(LcApp) self = g_weak_ref_get((GWeakRef *)user_data);
+    g_autoptr(GError) error = NULL;
+    LcDeviceVerifier *verifier;
+    const gchar *action;
+
+    (void)channel;
+
+    verifier = (self != NULL) ? lc_app_get_device_verifier(self) : NULL;
+    if (verifier == NULL) {
+        error = g_error_new_literal(LC_VERIFICATION_ERROR,
+                                    LC_VERIFICATION_ERROR_NOT_CONNECTED,
+                                    "this agent has no Matrix channel to "
+                                    "verify");
+        lc_clawtilla_verify_return(verify, NULL, error);
+        return;
+    }
+
+    action = lc_clawtilla_verify_get_action(verify);
+
+    if (g_str_equal(action, "list")) {
+        g_autoptr(GPtrArray) flows = NULL;
+        g_autoptr(JsonObject) answer = json_object_new();
+        JsonArray *list = json_array_new();
+        guint i;
+
+        flows = lc_device_verifier_list_verifications(verifier);
+        for (i = 0; i < flows->len; i++)
+            json_array_add_object_element(
+                list, lc_verification_to_json(g_ptr_array_index(flows, i)));
+        json_object_set_array_member(answer, "verifications", list);
+        json_object_set_boolean_member(
+            answer, "cross_signing",
+            lc_device_verifier_has_cross_signing(verifier));
+        lc_clawtilla_verify_return(verify, answer, NULL);
+        return;
+    }
+
+    if (g_str_equal(action, "start")) {
+        const gchar *user = lc_clawtilla_verify_get_string(verify, "user");
+
+        if (user == NULL) {
+            error = g_error_new_literal(LC_VERIFICATION_ERROR,
+                                        LC_VERIFICATION_ERROR_INVALID,
+                                        "start needs a user");
+            lc_clawtilla_verify_return(verify, NULL, error);
+            return;
+        }
+        lc_device_verifier_start_verification_async(
+            verifier, user, lc_clawtilla_verify_get_string(verify, "device"),
+            NULL, on_app_verification_started, app_verify_new(self, verify));
+        return;
+    }
+
+    if (g_str_equal(action, "decide")) {
+        const gchar *id = lc_clawtilla_verify_get_string(verify, "id");
+        LcVerificationDecision decision;
+
+        if (id == NULL ||
+            !lc_verification_decision_from_string(
+                lc_clawtilla_verify_get_string(verify, "decision"),
+                &decision)) {
+            error = g_error_new_literal(LC_VERIFICATION_ERROR,
+                                        LC_VERIFICATION_ERROR_INVALID,
+                                        "decide needs an id and a decision "
+                                        "(accept, match, mismatch, cancel)");
+            lc_clawtilla_verify_return(verify, NULL, error);
+            return;
+        }
+        if (self->audit_log != NULL)
+            lc_audit_log_record(self->audit_log, "matrix_verification_decided",
+                                "clawtilla", NULL, NULL, NULL,
+                                lc_clawtilla_verify_get_string(verify,
+                                                               "decision"));
+        if (lc_device_verifier_decide_verification(verifier, id, decision,
+                                                   &error))
+            lc_clawtilla_verify_return(verify, NULL, NULL);
+        else
+            lc_clawtilla_verify_return(verify, NULL, error);
+        return;
+    }
+
+    /* bootstrap */
+    if (lc_clawtilla_verify_get_password(verify) == NULL) {
+        error = g_error_new_literal(LC_VERIFICATION_ERROR,
+                                    LC_VERIFICATION_ERROR_INVALID,
+                                    "bootstrap needs the account's password");
+        lc_clawtilla_verify_return(verify, NULL, error);
+        return;
+    }
+    lc_device_verifier_bootstrap_cross_signing_async(
+        verifier, lc_clawtilla_verify_get_password(verify),
+        lc_clawtilla_verify_get_boolean(verify, "reset"), NULL,
+        on_app_bootstrapped, app_verify_new(self, verify));
+}
+
+/* ------------------------------------------------------------------ */
 /* Turn steps                                                          */
 /* ------------------------------------------------------------------ */
 
@@ -2385,6 +2659,22 @@ lc_app_class_init(LcAppClass *klass)
 {
     GObjectClass *object_class = G_OBJECT_CLASS(klass);
     object_class->dispose = lc_app_dispose;
+
+    /**
+     * LcApp::verification-changed:
+     * @self: the app
+     * @verification: (type LcVerification): a snapshot of the flow
+     *
+     * A device verification on one of the app's channels opened, moved
+     * on or ended (#LcDeviceVerifier::verification-changed, re-emitted).
+     * The app also sends it over the clawtilla link, when there is one.
+     *
+     * Since: 0.42.0
+     */
+    app_signals[APP_SIGNAL_VERIFICATION_CHANGED] =
+        g_signal_new("verification-changed", G_TYPE_FROM_CLASS(klass),
+                     G_SIGNAL_RUN_LAST, 0, NULL, NULL, NULL,
+                     G_TYPE_NONE, 1, LC_TYPE_VERIFICATION);
 }
 
 static void
@@ -3874,6 +4164,9 @@ lc_app_run(LcApp *self)
 
     /* ---- 4. Create channel manager ---- */
     self->channel_manager = lc_channel_manager_new();
+    /* A channel people verify reports its flows through the app (#595). */
+    g_signal_connect_object(self->channel_manager, "channel-registered",
+                            G_CALLBACK(on_channel_registered), self, 0);
 
     /* ---- 5. Create router ---- */
     {
@@ -3985,6 +4278,20 @@ lc_app_run(LcApp *self)
                 g_weak_ref_init(ref, self);
                 lc_clawtilla_channel_set_session_drop_func(
                     clawtilla, on_clawtilla_session_drop, ref,
+                    clawtilla_drop_ref_free);
+            }
+
+            /*
+             * matrix.verify (VENTURE #595): only with a channel to
+             * verify, so the hello lists "matrix_verify" only then.
+             * The Matrix channel is registered above, before this one.
+             */
+            if (lc_app_get_device_verifier(self) != NULL) {
+                GWeakRef *ref = g_new0(GWeakRef, 1);
+
+                g_weak_ref_init(ref, self);
+                lc_clawtilla_channel_set_verify_func(
+                    clawtilla, on_clawtilla_verify, ref,
                     clawtilla_drop_ref_free);
             }
 
@@ -5588,6 +5895,23 @@ lc_app_get_config(LcApp *self)
 {
     g_return_val_if_fail(LC_IS_APP(self), NULL);
     return self->config;
+}
+
+LcDeviceVerifier *
+lc_app_get_device_verifier(LcApp *self)
+{
+    g_autoptr(GList) channels = NULL;
+    GList *l;
+
+    g_return_val_if_fail(LC_IS_APP(self), NULL);
+
+    if (self->channel_manager == NULL)
+        return NULL;
+    channels = lc_channel_manager_list_channels(self->channel_manager);
+    for (l = channels; l != NULL; l = l->next)
+        if (LC_IS_DEVICE_VERIFIER(l->data))
+            return LC_DEVICE_VERIFIER(l->data);
+    return NULL;
 }
 
 LcChannelManager *

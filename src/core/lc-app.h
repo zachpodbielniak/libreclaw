@@ -20,6 +20,8 @@ G_BEGIN_DECLS
 /* Use the owning namespace definition for introspection. */
 #include <podomation.h>
 
+#include "channel/lc-device-verifier.h"
+
 #define LC_TYPE_APP (lc_app_get_type())
 
 G_DECLARE_FINAL_TYPE(LcApp, lc_app, LC, APP, GObject)
@@ -222,6 +224,23 @@ lc_app_get_config(LcApp *self);
  */
 LcChannelManager *
 lc_app_get_channel_manager(LcApp *self);
+
+/**
+ * lc_app_get_device_verifier:
+ * @self: the instance to query
+ *
+ * The registered channel whose device people verify -- the matrix-glib
+ * channel, when the libreclaw executable runs one with encryption --
+ * or %NULL (VENTURE #595).  #LcApp::verification-changed reports its
+ * flows; the clawtilla link carries them as `matrix.verification` and
+ * the operator's answers as `matrix.verify` (docs/bridge.org).
+ *
+ * Returns: (transfer none) (nullable): the verifier, or %NULL
+ *
+ * Since: 0.42.0
+ */
+LcDeviceVerifier *
+lc_app_get_device_verifier(LcApp *self);
 
 /**
  * lc_app_get_session_manager:
