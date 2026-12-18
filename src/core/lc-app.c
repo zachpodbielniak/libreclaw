@@ -267,6 +267,11 @@ enum {
 
 static guint app_signals[APP_N_SIGNALS];
 
+/* How long the exit waits for channels to disconnect (VENTURE #595). */
+#define APP_CHANNEL_DRAIN_MS (5000)
+
+static void app_drain_channels(LcApp *self, guint timeout_ms);
+
 struct _LcApp {
     GObject           parent_instance;
 
@@ -5182,12 +5187,100 @@ lc_app_run(LcApp *self)
 
         /* quit() already saved.  A loop that left another way still flushes. */
         lc_app_save_sessions_for_shutdown(self);
+
+        /* Channels down, their last writes on disk, before the process
+         * goes (VENTURE #595). */
+        app_drain_channels(self, APP_CHANNEL_DRAIN_MS);
         lc_otel_shutdown();
     } else {
         g_info("LcApp setup complete (embedded mode — no main loop)");
     }
 
     return 0;
+}
+
+/* One exit drain: shared by the wait and a callback that may outlive it. */
+typedef struct {
+    gint     refs;
+    gboolean done;
+} ChannelDrain;
+
+static void
+channel_drain_unref(ChannelDrain *drain)
+{
+    if (--drain->refs == 0)
+        g_free(drain);
+}
+
+static void
+on_channels_drained(
+    GObject      *source,
+    GAsyncResult *result,
+    gpointer      user_data
+){
+    ChannelDrain *drain = user_data;
+    g_autoptr(GError) error = NULL;
+
+    if (!lc_channel_manager_disconnect_all_finish(LC_CHANNEL_MANAGER(source),
+                                                  result, &error))
+        g_message("Shutdown: a channel did not close cleanly: %s",
+                  error->message);
+    drain->done = TRUE;
+    channel_drain_unref(drain);
+}
+
+static gboolean
+on_drain_deadline(gpointer user_data)
+{
+    *(gboolean *)user_data = TRUE;
+    return G_SOURCE_REMOVE;
+}
+
+/*
+ * app_drain_channels:
+ *
+ * Disconnects every channel and runs the app's context -- the main loop
+ * has returned, so this is the only thing turning it -- until they all
+ * have, or @timeout_ms passes.  A channel's disconnect may finish later
+ * than its call: the matrix-glib channel's completes once matrix-glib's
+ * store thread has written the agent's last crypto state (Olm and
+ * Megolm ratchets, verification verdicts), which a process exiting
+ * straight after the loop would lose.  Nothing here blocks on I/O; the
+ * context sleeps in its poll until a source is ready.
+ */
+static void
+app_drain_channels(
+    LcApp *self,
+    guint  timeout_ms
+){
+    GMainContext *context;
+    ChannelDrain *drain;
+    GSource *deadline;
+    gboolean expired = FALSE;
+
+    if (self->channel_manager == NULL || self->main_loop == NULL)
+        return;
+
+    context = g_main_loop_get_context(self->main_loop);
+    drain = g_new0(ChannelDrain, 1);
+    drain->refs = 2;   /* this function, and the callback */
+
+    lc_channel_manager_disconnect_all_async(self->channel_manager, NULL,
+                                            on_channels_drained, drain);
+
+    deadline = g_timeout_source_new(timeout_ms);
+    g_source_set_callback(deadline, on_drain_deadline, &expired, NULL);
+    g_source_attach(deadline, context);
+
+    while (!drain->done && !expired)
+        g_main_context_iteration(context, TRUE);
+
+    if (!drain->done)
+        g_message("Shutdown: channels still closing after %u ms; exiting "
+                  "anyway", timeout_ms);
+    g_source_destroy(deadline);
+    g_source_unref(deadline);
+    channel_drain_unref(drain);
 }
 
 /*

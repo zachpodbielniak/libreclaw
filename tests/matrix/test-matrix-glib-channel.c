@@ -24,8 +24,11 @@
 #include "mock-e2ee.c"
 /* matrix_push_rules_load_internal(): what a /sync's m.push_rules does. */
 #include "notifications/matrix-push-private.h"
+/* matrix_store_sql_set_io_hook_for_testing(): a writer-thread stall. */
+#include "store/matrix-store-writer-private.h"
 
 #include <glib/gstdio.h>
+#include <signal.h>
 #include <string.h>
 
 #define BOT        "@bot:example.org"
@@ -3666,6 +3669,72 @@ test_verify_bootstrap(void)
     fx_free(fx);
 }
 
+/* Whether the homeserver's copy of @user's master key carries a
+ * signature by @signer. */
+static gboolean
+master_signed_by(
+    Fx          *fx,
+    const gchar *user,
+    const gchar *signer
+){
+    JsonObject *xs;
+    JsonObject *master;
+    JsonObject *signatures;
+
+    if (!json_object_has_member(fx->server->xsign, user))
+        return FALSE;
+    xs = json_object_get_object_member(fx->server->xsign, user);
+    if (!json_object_has_member(xs, "master"))
+        return FALSE;
+    master = json_object_get_object_member(xs, "master");
+    if (!json_object_has_member(master, "signatures"))
+        return FALSE;
+    signatures = json_object_get_object_member(master, "signatures");
+    return json_object_has_member(signatures, signer) &&
+           json_object_get_size(json_object_get_object_member(signatures,
+                                                              signer)) > 0;
+}
+
+/*
+ * With its own cross-signing keys, the agent that verified Alice signs
+ * her master key with its user-signing key and uploads the signature
+ * (/keys/signatures/upload): her identity is then verified for the
+ * agent's other sessions too, and the homeserver shows it.  Before the
+ * flow nothing of the agent's is on her key.
+ */
+static void
+test_verify_signs_their_identity(void)
+{
+    VerFx *vf = ver_fx_new(TRUE);
+    Fx *fx = vf->e->fx;
+    Boot b;
+    guint uploads = 0;
+    guint i;
+
+    boot_run(fx, "any", FALSE, &b);
+    g_assert_no_error(b.error);
+    boot_clear(&b);
+    g_assert_true(lc_device_verifier_has_cross_signing(
+        LC_DEVICE_VERIFIER(fx->bot)));
+    /* Alice sees the agent's new identity before she verifies it. */
+    device_query_keys(vf->e->alice, BOT);
+    g_assert_false(master_signed_by(fx, ALICE, BOT));
+
+    both_confirm(vf, alice_asks_to_sas(vf));
+    PUMP_UNTIL(master_signed_by(fx, ALICE, BOT));
+
+    for (i = 0; i < fx->server->mock->requests->len; i++) {
+        MockRequest *r = g_ptr_array_index(fx->server->mock->requests, i);
+
+        if (strstr(r->path, "/keys/signatures/upload") != NULL &&
+            g_strcmp0(caller_of(fx, r), BOT "|" BOT_DEVICE) == 0 &&
+            r->body != NULL && strstr(r->body, ALICE) != NULL)
+            uploads++;
+    }
+    g_assert_cmpuint(uploads, >=, 1);
+    ver_fx_free(vf);
+}
+
 /* What the CLI printed so far, read without blocking the loop. */
 typedef struct {
     GInputStream *out;
@@ -3737,10 +3806,10 @@ test_verify_cli(void)
     vf->flows = g_ptr_array_new_with_free_func(g_object_unref);
     vf->e = g_new0(EncFx, 1);
     vf->e->fx = fx_new();
-    fx_route_rooms(vf->e->fx);
     vf->e->alice = e2ee_device_new(vf->e->fx->server, ALICE, "ALICEDEV");
     share_with_all(vf->e->alice->machine);
     mock_e2ee_create_room(vf->e->fx->server, E2EE_ROOM, members);
+    fx_route_rooms(vf->e->fx);
     e2ee_sync(vf->e->alice);
     e2ee_settle_one(vf->e->alice);
     g_signal_connect(vf->e->alice->machine, "verification-request",
@@ -3815,6 +3884,253 @@ test_verify_cli(void)
 
     g_string_free(co.text, TRUE);
     ver_fx_free(vf);
+}
+
+/* ========================================================================= */
+/* The last writes at exit (VENTURE #595)                                    */
+/* ========================================================================= */
+
+/* A writer-thread stall: BEGIN IMMEDIATE off the main thread waits for the
+ * test to let it go.  matrix-glib's test seam (matrix-store-writer-private.h). */
+static GMutex   stall_lock;
+static GCond    stall_cond;
+static gboolean stall_on;
+static guint    stall_hits;
+static GThread *stall_main;
+
+static void
+stall_hook(const gchar *what)
+{
+    if (g_thread_self() == stall_main || g_strcmp0(what, "BEGIN IMMEDIATE") != 0)
+        return;
+    g_mutex_lock(&stall_lock);
+    stall_hits++;
+    while (stall_on)
+        g_cond_wait(&stall_cond, &stall_lock);
+    g_mutex_unlock(&stall_lock);
+}
+
+static void
+stall_set(gboolean on)
+{
+    g_mutex_lock(&stall_lock);
+    stall_on = on;
+    if (on)
+        stall_hits = 0;
+    g_cond_broadcast(&stall_cond);
+    g_mutex_unlock(&stall_lock);
+}
+
+static guint
+stall_count(void)
+{
+    guint n;
+
+    g_mutex_lock(&stall_lock);
+    n = stall_hits;
+    g_mutex_unlock(&stall_lock);
+    return n;
+}
+
+static void
+on_disconnected(
+    GObject      *source,
+    GAsyncResult *result,
+    gpointer      user_data
+){
+    (void)source;
+    *(GAsyncResult **)user_data = g_object_ref(result);
+}
+
+/*
+ * A disconnect completes only once the agent's crypto store has written
+ * what was queued, stopping encryption's own saves included: matrix-glib
+ * writes through a detached thread, and LcApp exits when its channels'
+ * disconnects complete.  Here the store's thread is held at its next
+ * transaction; the disconnect waits for it, and completes once it is let
+ * go.  Before #595's change the disconnect completed at once.
+ */
+static void
+test_e2ee_disconnect_waits_for_store(void)
+{
+    EncFx *e = enc_fx_new();
+    g_autoptr(GAsyncResult) result = NULL;
+    g_autoptr(GError) error = NULL;
+
+    stall_main = g_thread_self();
+    matrix_store_sql_set_io_hook_for_testing(stall_hook);
+    stall_set(TRUE);
+
+    /* Something for the store's thread to write. */
+    g_assert_true(matrix_crypto_machine_set_device_local_trust(
+        bot_machine(e->fx), ALICE, "ALICEDEV",
+        MATRIX_DEVICE_LOCAL_TRUST_BLOCKED, &error));
+    g_assert_no_error(error);
+
+    lc_channel_disconnect_async(LC_CHANNEL(e->fx->bot), NULL, on_disconnected,
+                                &result);
+    /* The stall is on another thread: nothing wakes this loop for it. */
+    {
+        gint64 until = g_get_monotonic_time() + WAIT_MS * 1000;
+
+        while (stall_count() == 0) {
+            g_main_context_iteration(NULL, FALSE);
+            g_usleep(1000);
+            g_assert_cmpint(g_get_monotonic_time(), <, until);
+        }
+    }
+    pump_for(300);
+    g_assert_null(result);
+
+    stall_set(FALSE);
+    PUMP_UNTIL(result != NULL);
+    g_assert_true(lc_channel_disconnect_finish(LC_CHANNEL(e->fx->bot), result,
+                                               &error));
+    g_assert_no_error(error);
+    matrix_store_sql_set_io_hook_for_testing(NULL);
+    enc_fx_free(e);
+}
+
+/* The mock's delivered count of @room for "user|device". */
+static gint64
+delivered_to(
+    Fx          *fx,
+    const gchar *pair,
+    const gchar *room_id
+){
+    g_autofree gchar *key = g_strconcat(pair, "|", room_id, NULL);
+    JsonObject *cursors = fx->server->cursors;
+
+    return json_object_has_member(cursors, key)
+               ? json_object_get_int_member(cursors, key) : 0;
+}
+
+static gint64
+room_length(
+    Fx          *fx,
+    const gchar *room_id
+){
+    return (gint64)json_array_get_length(e2ee_array(room_of(fx, room_id),
+                                                    "events"));
+}
+
+/*
+ * The libreclaw executable as an encrypted agent, stopped as systemd
+ * stops it (SIGTERM), then started again on the same crypto state: it
+ * still reads what Alice writes with the room key it was given before
+ * the stop.  The exit path waits for the channels' disconnects, and the
+ * matrix-glib channel's waits for its store's last writes.
+ */
+static void
+test_e2ee_agent_sigterm_keeps_state(void)
+{
+    EncFx *e = g_new0(EncFx, 1);
+    const gchar *members[] = { ALICE, BOT, NULL };
+    g_autofree gchar *config = NULL;
+    g_autofree gchar *yaml = NULL;
+    g_autoptr(GSubprocessLauncher) launcher = NULL;
+    g_autoptr(GSubprocess) proc = NULL;
+    g_autoptr(GAsyncResult) waited = NULL;
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *agent_log = NULL;
+    const gchar *bin;
+    gint64 deadline;
+
+    bin = g_getenv("LC_TEST_LIBRECLAW");
+    if (bin == NULL)
+        bin = "build/release/libreclaw";
+    g_assert_true(g_file_test(bin, G_FILE_TEST_IS_EXECUTABLE));
+
+    e->fx = fx_new();
+    e->alice = e2ee_device_new(e->fx->server, ALICE, "ALICEDEV");
+    share_with_all(e->alice->machine);
+    /* The room's own send route first, then the catch-all ones. */
+    mock_e2ee_create_room(e->fx->server, E2EE_ROOM, members);
+    fx_route_rooms(e->fx);
+
+    config = g_build_filename(e->fx->dir, "agent.yaml", NULL);
+    yaml = g_strdup_printf(
+        "agent:\n  name: agent\n  workspace: \"%s\"\n"
+        "ai:\n  model: sonnet\n"
+        "session:\n  persist_dir: \"%s\"\n"
+        "channels:\n  matrix:\n    enabled: true\n"
+        "    homeserver: \"%s\"\n"
+        "    user_id: \"" BOT "\"\n    access_token: " BOT_TOKEN "\n"
+        "    require_mention: true\n"
+        "    encryption: true\n    encryption_share: all\n"
+        "    encryption_accept: unverified\n",
+        e->fx->dir, e->fx->dir,
+        mock_homeserver_get_url(e->fx->server->mock));
+    g_assert_true(g_file_set_contents(config, yaml, -1, NULL));
+
+    /* The agent's output goes to a file, shown if it never comes up. */
+    agent_log = g_build_filename(e->fx->dir, "agent.log", NULL);
+    launcher = g_subprocess_launcher_new(G_SUBPROCESS_FLAGS_STDERR_MERGE);
+    g_subprocess_launcher_set_stdout_file_path(launcher, agent_log);
+    proc = g_subprocess_launcher_spawn(launcher, &error, bin, "-c", config,
+                                       NULL);
+    g_assert_no_error(error);
+
+    /* The agent is up once its device is listed; Alice reads it. */
+    deadline = g_get_monotonic_time() + WAIT_MS * 1000;
+    while (!json_object_has_member(e->fx->server->device_keys, BOT)) {
+        g_main_context_iteration(NULL, FALSE);
+        g_usleep(1000);
+        if (g_get_monotonic_time() > deadline) {
+            g_autofree gchar *log = NULL;
+
+            g_file_get_contents(agent_log, &log, NULL, NULL);
+            g_printerr("# the agent's output:\n%s\n", log != NULL ? log : "");
+            g_error("the agent never uploaded its device keys");
+        }
+    }
+    e2ee_sync(e->alice);
+    e2ee_settle_one(e->alice);
+
+    /* A message whose room key the agent gets before the stop (no mention:
+     * nothing to answer), and the agent reads past it. */
+    alice_send(e, "{\"msgtype\":\"m.text\",\"body\":\"before the stop\"}");
+    deadline = g_get_monotonic_time() + WAIT_MS * 1000;
+    while (delivered_to(e->fx, BOT "|" BOT_DEVICE, E2EE_ROOM) <
+               room_length(e->fx, E2EE_ROOM) ||
+           json_object_has_member(e->fx->server->inbox,
+                                  BOT "|" BOT_DEVICE)) {
+        g_main_context_iteration(NULL, FALSE);
+        g_usleep(1000);
+        g_assert_cmpint(g_get_monotonic_time(), <, deadline);
+    }
+    pump_for(200);
+
+    /* SIGTERM, as systemd stops it; a clean exit. */
+    g_subprocess_send_signal(proc, SIGTERM);
+    g_subprocess_wait_async(proc, NULL, mock_store_result, &waited);
+    PUMP_UNTIL(waited != NULL);
+    g_assert_true(g_subprocess_wait_finish(proc, waited, NULL));
+    g_assert_true(g_subprocess_get_if_exited(proc));
+    g_assert_cmpint(g_subprocess_get_exit_status(proc), ==, 0);
+
+    /* Started again on the same state: Alice's next message, on the same
+     * Megolm session, decrypts. */
+    fx_bot(e->fx, TRUE);
+    {
+        g_autoptr(MatrixCryptoPolicy) policy = matrix_crypto_policy_new();
+
+        matrix_crypto_policy_set_share_keys_with(policy,
+                                                 MATRIX_KEY_SHARE_ALL);
+        lc_matrix_glib_channel_set_encryption(e->fx->bot, TRUE);
+        lc_matrix_glib_channel_set_crypto_policy(e->fx->bot, policy);
+        lc_matrix_glib_channel_set_accept_unverified(e->fx->bot, TRUE);
+        lc_matrix_glib_channel_set_state(e->fx->bot, e->fx->dir, "agent");
+    }
+    fx_connect(e->fx);
+    e->fx->server->hold_to_device = TRUE;   /* no new key: the stored one */
+    alice_send(e, "{\"msgtype\":\"m.text\",\"body\":\"@bot after the stop\"}");
+    PUMP_UNTIL(e->fx->msgs->len >= 1);
+    g_assert_cmpstr(lc_inbound_message_get_body(
+                        msg_at(e->fx, e->fx->msgs->len - 1)), ==,
+                    "@bot after the stop");
+    e->fx->server->hold_to_device = FALSE;
+    enc_fx_free(e);
 }
 
 int
@@ -3925,7 +4241,13 @@ main(int argc, char *argv[])
                     test_verify_second_device);
     g_test_add_func("/mg-channel/verify/outgoing", test_verify_outgoing);
     g_test_add_func("/mg-channel/verify/bootstrap", test_verify_bootstrap);
+    g_test_add_func("/mg-channel/verify/signs-their-identity",
+                    test_verify_signs_their_identity);
     g_test_add_func("/mg-channel/verify/cli", test_verify_cli);
+    g_test_add_func("/mg-channel/e2ee/disconnect-waits-for-store",
+                    test_e2ee_disconnect_waits_for_store);
+    g_test_add_func("/mg-channel/e2ee/agent-sigterm-keeps-state",
+                    test_e2ee_agent_sigterm_keeps_state);
 
     return g_test_run();
 }

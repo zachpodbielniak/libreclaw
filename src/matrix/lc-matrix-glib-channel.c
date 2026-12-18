@@ -3632,6 +3632,21 @@ teardown(
 }
 
 static void
+on_store_flushed(
+    GObject      *source,
+    GAsyncResult *result,
+    gpointer      user_data
+){
+    g_autoptr(GTask) task = user_data;
+    GError *error = NULL;
+
+    if (!matrix_store_flush_finish(MATRIX_STORE(source), result, &error))
+        g_task_return_error(task, error);
+    else
+        g_task_return_boolean(task, TRUE);
+}
+
+static void
 lc_matrix_glib_channel_disconnect_async(
     LcChannel          *channel,
     GCancellable       *cancellable,
@@ -3639,11 +3654,24 @@ lc_matrix_glib_channel_disconnect_async(
     gpointer            data
 ){
     LcMatrixGlibChannel *self = LC_MATRIX_GLIB_CHANNEL(channel);
-    g_autoptr(GTask) task = NULL;
+    g_autoptr(MatrixStore) store = NULL;
+    GTask *task;
     gboolean was_up;
 
     task = g_task_new(self, cancellable, cb, data);
     g_task_set_source_tag(task, lc_matrix_glib_channel_disconnect_async);
+
+    /*
+     * The store outlives the teardown by this reference: stopping
+     * encryption saves the machine's last state (ratchets, trust) into
+     * it.  matrix-glib writes through a detached thread of its own, so
+     * the task completes only once those writes are on disk -- a
+     * process that exits when its disconnect completes keeps them
+     * (VENTURE #595).  The teardown itself is immediate, as before.
+     */
+    if (self->crypto_state != NULL)
+        store = g_object_ref(
+            lc_matrix_crypto_state_get_store(self->crypto_state));
 
     was_up = self->state != LC_CHANNEL_STATE_DISCONNECTED;
     teardown(self, "channel disconnected");
@@ -3651,7 +3679,15 @@ lc_matrix_glib_channel_disconnect_async(
     if (was_up)
         g_signal_emit_by_name(LC_CHANNEL(self), "connection-changed", FALSE);
 
-    g_task_return_boolean(task, TRUE);
+    if (store == NULL) {
+        g_task_return_boolean(task, TRUE);
+        g_object_unref(task);
+        return;
+    }
+    /* The wait is on the store's thread; the store's last reference
+     * goes with the task data, and its close runs on that thread too. */
+    g_task_set_task_data(task, g_object_ref(store), g_object_unref);
+    matrix_store_flush_async(store, NULL, on_store_flushed, task);
 }
 
 static gboolean
@@ -4751,7 +4787,7 @@ verify_has_cross_signing(LcDeviceVerifier *verifier)
 }
 
 static void
-on_store_flushed(
+on_shutdown_disconnected(
     GObject      *source,
     GAsyncResult *result,
     gpointer      user_data
@@ -4759,7 +4795,7 @@ on_store_flushed(
     g_autoptr(GTask) task = user_data;
     GError *error = NULL;
 
-    if (!matrix_store_flush_finish(MATRIX_STORE(source), result, &error))
+    if (!lc_channel_disconnect_finish(LC_CHANNEL(source), result, &error))
         g_task_return_error(task, error);
     else
         g_task_return_boolean(task, TRUE);
@@ -4772,31 +4808,15 @@ lc_matrix_glib_channel_shutdown_async(
     GAsyncReadyCallback  callback,
     gpointer             user_data
 ){
-    g_autoptr(MatrixStore) store = NULL;
     GTask *task;
 
     g_return_if_fail(LC_IS_MATRIX_GLIB_CHANNEL(self));
 
     task = g_task_new(self, cancellable, callback, user_data);
     g_task_set_source_tag(task, lc_matrix_glib_channel_shutdown_async);
-
-    /* The store outlives the disconnect by this reference: stopping
-     * encryption saves the machine's last state into it. */
-    if (self->crypto_state != NULL)
-        store = g_object_ref(
-            lc_matrix_crypto_state_get_store(self->crypto_state));
-    lc_channel_disconnect_async(LC_CHANNEL(self), NULL, NULL, NULL);
-
-    if (store == NULL) {
-        g_task_return_boolean(task, TRUE);
-        g_object_unref(task);
-        return;
-    }
-    /* matrix-glib writes on a thread of its own; the wait is there.
-     * The store's last reference goes with the task data, and its close
-     * runs on that thread too. */
-    g_task_set_task_data(task, g_object_ref(store), g_object_unref);
-    matrix_store_flush_async(store, cancellable, on_store_flushed, task);
+    /* The disconnect completes once the store's writes are on disk. */
+    lc_channel_disconnect_async(LC_CHANNEL(self), cancellable,
+                                on_shutdown_disconnected, task);
 }
 
 gboolean
