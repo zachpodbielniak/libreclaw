@@ -397,6 +397,29 @@ prepare_store_file(
     return TRUE;
 }
 
+/* The store SQLCipher opened by @store_path is store.db of the walked
+ * directory @matrix_fd: a regular file, not a symlink, same inode. */
+static gboolean
+same_store_file(
+    gint          matrix_fd,
+    const gchar  *store_path,
+    GError      **error
+){
+    struct stat walked;
+    struct stat opened;
+
+    if (fstatat(matrix_fd, STORE_FILE, &walked, AT_SYMLINK_NOFOLLOW) != 0 ||
+        lstat(store_path, &opened) != 0 ||
+        !S_ISREG(walked.st_mode) || !S_ISREG(opened.st_mode) ||
+        walked.st_dev != opened.st_dev || walked.st_ino != opened.st_ino) {
+        g_set_error_literal(error, LC_ERROR, LC_ERROR_PERMISSION_DENIED,
+                            "The Matrix store changed under its directory while it "
+                            "was opened; refusing it");
+        return FALSE;
+    }
+    return TRUE;
+}
+
 /* ---- open ---- */
 
 typedef struct
@@ -457,7 +480,7 @@ open_with_lock(
     g_autoptr(MatrixStoreSql) store = NULL;
     g_autoptr(LcMatrixSecretStoreFile) secrets = NULL;
     g_autofree gchar *store_path = NULL;
-    g_autofree gchar *secrets_path = NULL;
+    g_autofree gchar *dir_path = NULL;
     guint8 *root;
     gint matrix_fd;
     gboolean ok;
@@ -478,20 +501,36 @@ open_with_lock(
         lc_matrix_wipe_free(root, LC_MATRIX_KEY_LEN + 1);
     if (ok)
         ok = prepare_store_file(matrix_fd, error);
-    close(matrix_fd);
-    if (!ok)
+    if (!ok) {
+        close(matrix_fd);
         return FALSE;
+    }
 
-    /* SQLCipher verifies the key as it opens: a wrong key fails here */
-    store_path = g_build_filename(self->directory, STORE_FILE, NULL);
+    /*
+     * store.db by the kernel's name for the directory walked above
+     * (/proc/self/fd/N, read back: canonical, no symlink in it), not by
+     * the path string the walk started from.  matrix-glib takes only a
+     * path, so SQLCipher still resolves one; the file it reached is then
+     * checked to be the regular store.db of the walked directory.
+     * SQLCipher verifies the key as it opens: a wrong key fails here.
+     */
+    dir_path = lc_matrix_fd_path(matrix_fd, error);
+    if (dir_path == NULL) {
+        close(matrix_fd);
+        return FALSE;
+    }
+    store_path = g_build_filename(dir_path, STORE_FILE, NULL);
     store = matrix_store_sql_new(store_path, store_key, error);
     g_clear_pointer(&store_key, g_bytes_unref);
-    if (store == NULL)
+    if (store == NULL || !same_store_file(matrix_fd, store_path, error)) {
+        close(matrix_fd);
         return FALSE;
+    }
 
-    secrets_path = g_build_filename(self->directory, SECRETS_DIR, NULL);
-    secrets = lc_matrix_secret_store_file_new(secrets_path, secret_key, error);
+    /* secrets/ relative to the walked directory, never by path */
+    secrets = lc_matrix_secret_store_file_new_at(matrix_fd, SECRETS_DIR, secret_key, error);
     g_clear_pointer(&secret_key, g_bytes_unref);
+    close(matrix_fd);
     if (secrets == NULL)
         return FALSE;
 
@@ -689,20 +728,37 @@ lc_matrix_crypto_state_policy_from_config(
 
 /* ---- remove ---- */
 
-/* Overwrites the root key with zeros before it is unlinked.  Best effort:
- * on a copy-on-write filesystem the old blocks may survive. */
+/*
+ * Overwrites the root key with zeros before it is unlinked.  Best effort:
+ * on a copy-on-write filesystem the old blocks may survive.  A failure is
+ * logged and the key is still unlinked: refusing the removal would leave
+ * the whole key on disk, which is worse than zeros that may not have
+ * reached it.  Opened O_NONBLOCK so a FIFO in its place cannot hang the
+ * removal; anything but a regular file is not written to.
+ */
 static void
 zero_root_key(gint dir_fd)
 {
     guint8 zeros[LC_MATRIX_KEY_LEN];
+    struct stat st;
     gint fd;
 
-    fd = openat(dir_fd, ROOT_KEY_FILE, O_WRONLY | O_NOFOLLOW | O_CLOEXEC | O_NOCTTY);
+    fd = openat(dir_fd, ROOT_KEY_FILE,
+                O_WRONLY | O_NOFOLLOW | O_CLOEXEC | O_NOCTTY | O_NONBLOCK);
     if (fd < 0)
         return;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
+        !lc_matrix_clear_nonblock(fd, NULL)) {
+        close(fd);
+        return;
+    }
     memset(zeros, 0, sizeof(zeros));
-    if (write(fd, zeros, sizeof(zeros)) == (gssize)sizeof(zeros))
-        (void)fsync(fd);
+    if (write(fd, zeros, sizeof(zeros)) != (gssize)sizeof(zeros))
+        g_warning("Matrix crypto state: could not overwrite the store key "
+                  "before removing it: %s", g_strerror(errno));
+    else if (fsync(fd) != 0)
+        g_warning("Matrix crypto state: the zeroed store key may not be on "
+                  "disk before its removal: %s", g_strerror(errno));
     close(fd);
 }
 
@@ -827,9 +883,17 @@ lc_matrix_crypto_state_remove(
     gint matrix_fd;
     gboolean ok;
 
-    /* blocking I/O never runs on the main loop */
-    g_return_val_if_fail(!g_main_context_is_owner(g_main_context_default()), FALSE);
     g_return_val_if_fail(error == NULL || *error == NULL, FALSE);
+
+    /* blocking I/O never runs on the main loop: a real refusal, not a
+     * g_return_val_if_fail() (gone under G_DISABLE_CHECKS) */
+    if (g_main_context_is_owner(g_main_context_default())) {
+        g_set_error_literal(error, LC_ERROR, LC_ERROR_UNSUPPORTED,
+                            "lc_matrix_crypto_state_remove() blocks; it refuses to "
+                            "run on the thread that owns the default main context "
+                            "(use lc_matrix_crypto_state_remove_async())");
+        return FALSE;
+    }
 
     if (!check_args(state_dir, agent_id, error))
         return FALSE;

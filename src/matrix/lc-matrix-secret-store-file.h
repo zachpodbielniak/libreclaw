@@ -54,6 +54,27 @@ lc_matrix_secret_store_file_new(
     GError      **error
 );
 
+/**
+ * lc_matrix_secret_store_file_new_at:
+ * @parent_fd: an open directory, opened without following symlinks
+ * @name: the secrets directory's name in @parent_fd (one component)
+ * @key: 32 random bytes
+ * @error: return location for a #GError
+ *
+ * As lc_matrix_secret_store_file_new(), relative to @parent_fd: no path
+ * is walked again after the caller's O_NOFOLLOW walk.  @parent_fd stays
+ * the caller's.  Blocking I/O: worker threads only.
+ *
+ * Returns: (transfer full) (nullable): the store, or %NULL with @error set
+ */
+LcMatrixSecretStoreFile *
+lc_matrix_secret_store_file_new_at(
+    gint          parent_fd,
+    const gchar  *name,
+    GBytes       *key,
+    GError      **error
+);
+
 G_END_DECLS
 
 #endif /* LC_MATRIX_SECRET_STORE_FILE_H */

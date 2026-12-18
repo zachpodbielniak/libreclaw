@@ -297,14 +297,54 @@ lc_matrix_secret_store_file_new(
     GBytes       *key,
     GError      **error
 ){
-    g_autoptr(LcMatrixSecretStoreFile) self = NULL;
     g_autofree gchar *parent = NULL;
     g_autofree gchar *base = NULL;
-    gconstpointer key_data;
-    gsize key_len;
+    LcMatrixSecretStoreFile *self;
     gint parent_fd;
 
     g_return_val_if_fail(directory != NULL && g_path_is_absolute(directory), NULL);
+    g_return_val_if_fail(key != NULL, NULL);
+    g_return_val_if_fail(error == NULL || *error == NULL, NULL);
+
+    /* the directory, its last component never a symlink */
+    parent = g_path_get_dirname(directory);
+    base = g_path_get_basename(directory);
+    parent_fd = open(parent, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (parent_fd < 0) {
+        lc_matrix_set_errno_error(error, errno, "Cannot open the Matrix secrets directory");
+        return NULL;
+    }
+    self = lc_matrix_secret_store_file_new_at(parent_fd, base, key, error);
+    close(parent_fd);
+    return self;
+}
+
+/**
+ * lc_matrix_secret_store_file_new_at:
+ * @parent_fd: an open directory
+ * @name: the secrets directory's name in it (one component)
+ * @key: 32 random bytes
+ * @error: return location for a #GError
+ *
+ * lc_matrix_secret_store_file_new(), relative to a directory already
+ * opened without following symlinks, so no path is walked again.
+ * @parent_fd stays the caller's.  Blocking; worker threads only.
+ *
+ * Returns: (transfer full) (nullable): the store
+ */
+LcMatrixSecretStoreFile *
+lc_matrix_secret_store_file_new_at(
+    gint          parent_fd,
+    const gchar  *name,
+    GBytes       *key,
+    GError      **error
+){
+    g_autoptr(LcMatrixSecretStoreFile) self = NULL;
+    gconstpointer key_data;
+    gsize key_len;
+
+    g_return_val_if_fail(parent_fd >= 0, NULL);
+    g_return_val_if_fail(name != NULL && strchr(name, '/') == NULL, NULL);
     g_return_val_if_fail(key != NULL, NULL);
     g_return_val_if_fail(error == NULL || *error == NULL, NULL);
 
@@ -325,16 +365,8 @@ lc_matrix_secret_store_file_new(
                                LC_MATRIX_KEY_LEN, error))
         return NULL;
 
-    /* the directory, its last component never a symlink */
-    parent = g_path_get_dirname(directory);
-    base = g_path_get_basename(directory);
-    parent_fd = open(parent, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    if (parent_fd < 0) {
-        lc_matrix_set_errno_error(error, errno, "Cannot open the Matrix secrets directory");
-        return NULL;
-    }
-    self->dir_fd = lc_matrix_open_dir_at(parent_fd, base, TRUE, TRUE, error);
-    close(parent_fd);
+    /* the directory itself, never a symlink */
+    self->dir_fd = lc_matrix_open_dir_at(parent_fd, name, TRUE, TRUE, error);
     if (self->dir_fd < 0)
         return NULL;
 

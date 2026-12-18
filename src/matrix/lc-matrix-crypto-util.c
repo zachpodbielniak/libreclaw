@@ -424,6 +424,45 @@ lc_matrix_open_dir_at(
  * Returns: %TRUE when read
  */
 gboolean
+lc_matrix_clear_nonblock(
+    gint      fd,
+    GError  **error
+){
+    gint flags;
+
+    flags = fcntl(fd, F_GETFL);
+    if (flags < 0 || fcntl(fd, F_SETFL, flags & ~O_NONBLOCK) != 0) {
+        lc_matrix_set_errno_error(error, errno, "Cannot set up a Matrix state file");
+        return FALSE;
+    }
+    return TRUE;
+}
+
+gchar *
+lc_matrix_fd_path(
+    gint      fd,
+    GError  **error
+){
+    g_autofree gchar *link = NULL;
+    gchar *target;
+    GError *local_error;
+
+    /* the kernel's name for the open directory: no symlink in it */
+    link = g_strdup_printf("/proc/self/fd/%d", fd);
+    local_error = NULL;
+    target = g_file_read_link(link, &local_error);
+    if (target == NULL || !g_path_is_absolute(target)) {
+        g_set_error(error, LC_ERROR, LC_ERROR_PERMISSION_DENIED,
+                    "Cannot name the Matrix state directory: %s",
+                    local_error != NULL ? local_error->message : "not absolute");
+        g_clear_error(&local_error);
+        g_free(target);
+        return NULL;
+    }
+    return target;
+}
+
+gboolean
 lc_matrix_read_private_file_at(
     gint          dir_fd,
     const gchar  *name,
@@ -443,7 +482,12 @@ lc_matrix_read_private_file_at(
     *len = 0;
     *found = FALSE;
 
-    fd = openat(dir_fd, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NOCTTY);
+    /* O_NONBLOCK: a FIFO (or a device) planted under the name must not
+     * block this open -- on the open path that would also hold the
+     * process-wide open lock and stall every agent's open.  It is
+     * refused below once fstat() says it is not a regular file, and
+     * the flag is cleared before a regular file is read. */
+    fd = openat(dir_fd, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NOCTTY | O_NONBLOCK);
     if (fd < 0) {
         gint saved;
 
@@ -469,6 +513,10 @@ lc_matrix_read_private_file_at(
     if (!S_ISREG(st.st_mode)) {
         g_set_error(error, LC_ERROR, LC_ERROR_PERMISSION_DENIED,
                     "Matrix state file '%s' is not a regular file", name);
+        close(fd);
+        return FALSE;
+    }
+    if (!lc_matrix_clear_nonblock(fd, error)) {
         close(fd);
         return FALSE;
     }

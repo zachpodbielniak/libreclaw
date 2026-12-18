@@ -119,6 +119,23 @@ lc_matrix_open_dir_at(
     GError     **error
 );
 
+/* Clears O_NONBLOCK on @fd: a file opened non-blocking (so a FIFO in
+ * its place cannot hang the open) and found to be a regular file. */
+gboolean
+lc_matrix_clear_nonblock(
+    gint      fd,
+    GError  **error
+);
+
+/* The absolute path the kernel has for the open directory @fd
+ * (/proc/self/fd/N): canonical, no symlink in it.  For the one caller
+ * that can only take a path (SQLCipher, through matrix-glib). */
+gchar *
+lc_matrix_fd_path(
+    gint      fd,
+    GError  **error
+);
+
 /* Reads a private file: no symlink, a regular file, owned by this user,
  * no group/other bits, at most @max_len bytes.  A missing file returns
  * FALSE with *@found FALSE and no error.  *@data is g_malloc()ed; the

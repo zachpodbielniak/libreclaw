@@ -630,6 +630,95 @@ test_key_file_checks(
     g_assert_nonnull(state);
 }
 
+/* Runs one open on its own thread and reports whether it finished. */
+typedef struct
+{
+    const gchar         *state_dir;
+    LcMatrixCryptoState *state;
+    GError              *error;
+    gint                 done;
+} FifoOpen;
+
+static gpointer
+fifo_open_thread(gpointer user_data)
+{
+    FifoOpen *fo;
+    GMainContext *ctx;
+    LcMatrixCryptoState *state;
+    Waiter w;
+
+    fo = (FifoOpen *)user_data;
+    ctx = g_main_context_new();
+    g_main_context_push_thread_default(ctx);
+    w.loop = g_main_loop_new(ctx, FALSE);
+    w.result = NULL;
+    lc_matrix_crypto_state_open_async(fo->state_dir, TEST_AGENT, NULL, on_done, &w);
+    waiter_run(&w);
+    state = lc_matrix_crypto_state_open_finish(w.result, &fo->error);
+    waiter_clear(&w);
+    fo->state = state;
+    g_main_context_pop_thread_default(ctx);
+    g_main_context_unref(ctx);
+    g_atomic_int_set(&fo->done, 1);
+    return NULL;
+}
+
+/*
+ * A FIFO in place of store.key is refused at once.  Opened blocking it
+ * would wait for a writer forever, holding the process-wide open lock,
+ * so every other agent's open would wait too.  The open runs on a
+ * thread of its own here, so a hang fails the test instead of hanging
+ * it; a second agent's open must also finish.
+ */
+static void
+test_fifo_key_refused(
+    Fixture       *fx,
+    gconstpointer  data
+){
+    g_autoptr(LcMatrixCryptoState) state = NULL;
+    g_autoptr(LcMatrixCryptoState) other = NULL;
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *dir = NULL;
+    g_autofree gchar *key = NULL;
+    GThread *thread;
+    FifoOpen fo = { NULL, NULL, NULL, 0 };
+    gint64 deadline;
+
+    (void)data;
+    state = open_state(fx->state_dir, TEST_AGENT, &error);
+    g_assert_no_error(error);
+    close_state(g_steal_pointer(&state));
+
+    dir = matrix_dir(fx, TEST_AGENT);
+    key = g_build_filename(dir, "store.key", NULL);
+    g_assert_cmpint(g_unlink(key), ==, 0);
+    g_assert_cmpint(mkfifo(key, 0600), ==, 0);
+
+    fo.state_dir = fx->state_dir;
+    thread = g_thread_new("fifo-open", fifo_open_thread, &fo);
+    deadline = g_get_monotonic_time() + 5 * G_TIME_SPAN_SECOND;
+    while (!g_atomic_int_get(&fo.done) && g_get_monotonic_time() < deadline)
+        g_usleep(10 * 1000);
+    if (!g_atomic_int_get(&fo.done))
+        g_error("an open with a FIFO for store.key did not finish in 5 s");
+    g_thread_join(thread);
+    g_assert_null(fo.state);
+    g_assert_error(fo.error, LC_ERROR, LC_ERROR_PERMISSION_DENIED);
+    g_clear_error(&fo.error);
+    g_assert_true(g_file_test(key, G_FILE_TEST_EXISTS));
+
+    /* the lock was let go: another agent opens */
+    other = open_state(fx->state_dir, "other-agent", &error);
+    g_assert_no_error(error);
+    g_assert_nonnull(other);
+    close_state(g_steal_pointer(&other));
+
+    /* and removal deletes the FIFO without hanging on it */
+    g_assert_true(remove_state(fx->state_dir, TEST_AGENT, &error));
+    g_assert_no_error(error);
+    g_assert_false(g_file_test(key, G_FILE_TEST_EXISTS));
+}
+
 /* A symlink where matrix/ belongs is refused on open, and remove deletes
  * the link, never what it points at. */
 static void
@@ -1039,10 +1128,9 @@ remove_inside_loop(gpointer user_data)
 
     fx = (Fixture *)user_data;
     error = NULL;
-    g_test_expect_message("LibreClaw", G_LOG_LEVEL_CRITICAL, "*g_main_context_is_owner*");
     g_assert_false(lc_matrix_crypto_state_remove(fx->state_dir, TEST_AGENT, &error));
-    g_test_assert_expected_messages();
-    g_assert_null(error);
+    g_assert_error(error, LC_ERROR, LC_ERROR_UNSUPPORTED);
+    g_clear_error(&error);
     return G_SOURCE_REMOVE;
 }
 
@@ -1110,6 +1198,7 @@ main(
     ADD("wrong-key-refuses", test_wrong_key_refuses);
     ADD("key-file-checks", test_key_file_checks);
     ADD("symlinked-dir", test_symlinked_dir);
+    ADD("fifo-key-refused", test_fifo_key_refused);
     ADD("bad-agent-ids", test_bad_agent_ids);
     ADD("secret-store", test_secret_store);
     ADD("policy-from-config", test_policy_from_config);

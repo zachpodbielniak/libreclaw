@@ -54,6 +54,8 @@ Fedora packages needed on top of libreclaw's own: =sqlcipher-devel= (=sqlcipher=
 - =agent_id= is one path component: 1-128 of =[A-Za-z0-9._-]=, not starting with a dot. Anything else (=..=, =a/b=, a space, a newline) is refused before anything is created.
 - =matrix/= and =secrets/= must be owned by this user. If either has group or other bits, they are cleared.
 - Every file is read through an open descriptor and checked there (=fstat=): a regular file, owned by this user, no group/other bits, the expected size. =store.key= at mode 0640 is refused, not "fixed".
+- Files are opened =O_NONBLOCK= and the flag is cleared only once =fstat= says a regular file. A FIFO (or a device) planted as =store.key=, =key-check= or a secret is refused at once; opened blocking it would wait for a writer forever, and on the open path it would do so holding the process-wide open lock, stalling every agent's open.
+- =secrets/= is opened relative to the walked =matrix/= descriptor, never by path. =store.db= can only be named to matrix-glib by a path, so it is the kernel's name for the walked directory (=/proc/self/fd/N= read back: canonical, no symlink in it) plus =store.db=, and after SQLCipher opens it the file it reached is checked to be the same regular file, same inode, as =store.db= in the walked directory. What this cannot cover: SQLCipher re-resolves that path for =-wal= and =-shm=, so a process running as this user that swaps a directory on that path for a symlink after the open is not caught. Pinning those too needs matrix-glib to pass =SQLITE_OPEN_NOFOLLOW= (or a descriptor) through orm-glib.
 - =store.db= is created empty at 0600 before SQLCipher opens it, because SQLite gives the =-wal= and =-shm= files the database file's mode.
 - Files are written to a fresh =.<name>.tmp-<random>= opened =O_CREAT|O_EXCL|O_NOFOLLOW= at 0600, =fsync=ed, then renamed into place (secrets) or =link=ed into place (=store.key=, =key-check=: created once; a second opener that loses the race reads the winner's). The directory is =fsync=ed after. A reader never sees half a file.
 
@@ -135,7 +137,7 @@ gboolean             lc_matrix_crypto_state_remove        (const gchar *state_di
 | Directories, =store.key=, SQLCipher open | A =GTask= worker (=g_task_run_in_thread=)                                       |
 | Secret store, store and lookup and clear | A =GTask= worker, per operation                                                 |
 | Closing the store (WAL checkpoint)     | A worker: dispose hands the last references to a =GTask=                        |
-| =remove_async=                           | A worker; the sync =remove= refuses a thread that owns the default main context |
+| =remove_async=                           | A worker; the sync =remove= refuses a thread that owns the default main context with =LC_ERROR_UNSUPPORTED= (a real error, not a =g_return_val_if_fail()= that =G_DISABLE_CHECKS= would compile out) |
 
 A reopen or a removal waits, on its own worker thread, for any close of the same directory still in flight, so a restart never overlaps the previous close and a removal never races a close that is still writing.
 
@@ -167,7 +169,7 @@ clawtilla generates this key into an agent's config from its own schema; that ha
 
 =lc_matrix_crypto_state_remove(state_dir, agent_id)= (or its async pair) deletes =agents/<id>/matrix/= and everything in it:
 - It walks with =O_NOFOLLOW= and =AT_SYMLINK_NOFOLLOW=. A symlink is unlinked, never followed, so a link planted at =matrix/= removes the link and leaves its target alone.
-- It overwrites =store.key= with zeros and =fsync=s it before unlinking. This is best effort: on a copy-on-write filesystem (btrfs) the old blocks can survive. The root key is what everything else is encrypted under, so this is the one file worth the try.
+- It overwrites =store.key= with zeros and =fsync=s it before unlinking. This is best effort: on a copy-on-write filesystem (btrfs) the old blocks can survive. The root key is what everything else is encrypted under, so this is the one file worth the try. A failed write or =fsync= is logged as a warning and the key is still unlinked: failing the removal would leave the whole key on disk. A =store.key= that is not a regular file is not written to (opened =O_NONBLOCK=), only unlinked.
 - It then removes =agents/<id>/= and =agents/= if they are empty. A directory something else still uses is left.
 - Removing state that does not exist succeeds, and so does removing it twice.
 
@@ -188,11 +190,12 @@ libreclaw has no agent deletion of its own, and a host that embeds liblc cannot 
 | =wrong-key-refuses=          | A different =store.key= fails the open (SQLCipher), and the secret store alone refuses a wrong key (=MATRIX_ERROR_CRYPTO=). |
 | =key-file-checks=            | A group-readable, a short, or a symlinked =store.key= is refused and left as it was.                        |
 | =symlinked-dir=              | A symlink at =matrix/= is refused on open; removal deletes the link and not the target.                    |
+| =fifo-key-refused=           | A FIFO in place of =store.key= fails the open within 5 s (the open runs on its own thread, so a hang fails the test), another agent's open still goes through (the open lock was let go), and removal deletes the FIFO without hanging. |
 | =bad-agent-ids=              | =..=, =a/b=, =.hidden=, an empty id or a relative state dir are refused and create nothing.                   |
 | =secret-store=               | Missing secrets are =NULL= without an error, replace and clear work, file names do not contain the secret's name, and a file copied to another secret's name does not open. |
 | =policy-from-config=         | =verified= (and the blacklist) by default, with a config that does not mention the key, and with no config; =cross_signed= and =all= widen it with the blacklist off; a typo is refused. |
 | =concurrent-first-open=      | Two opens racing on first use agree on one key.                                                         |
 | =loop-runs-while-stalled=    | With every worker held at its start (a test-only stall hook), =open_async=, a secret lookup and =remove_async= each let a 5 ms heartbeat on the main loop fire 20 times before they finish. The repo's Event Loop rule asks for this. |
-| =sync-remove-refused-on-loop= | The blocking =lc_matrix_crypto_state_remove()= refuses a thread that owns the default main context.       |
+| =sync-remove-refused-on-loop= | The blocking =lc_matrix_crypto_state_remove()= refuses a thread that owns the default main context, with =LC_ERROR_UNSUPPORTED= set. |
 
 The channel's =tests/matrix/test-matrix-glib-channel.c= has the end-to-end half: =/mg-channel/e2ee/restart-keeps-device= restarts an encrypted agent on this state and checks it is the same device (same identity key on the homeserver, no new device keys uploaded) and decrypts a message sent while it was stopped with the Megolm session it stored before.
