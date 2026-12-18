@@ -950,7 +950,7 @@ Resolution order for bridge channels (highest priority last):
 1. =ai.model= / =ai.provider= global default
 2. =channels.bridge.model= (this section) --- suppresses routing
 3. =routing.*= smart routing --- only consulted if step 2 is unset
-4. =$OVERRIDE(model=<x>)= in the message body --- always wins, when the channel vouches for the text (a clawtilla frame with =overrides: false= does not)
+4. =$OVERRIDE(model=<x>)= in the message body --- always wins, when the channel vouches for the text (a clawtilla frame with =overrides: false= does not) and for its sender (an unverified device in an encrypted Matrix room does not; Since 0.41.0, VENTURE #589)
 
 A message may also name a model for its own turn (the clawtilla frame's =model=, since 0.28.0). That is not part of this order: it is applied when the turn starts and taken back when it ends, so it never outlives the one turn it was for.
 

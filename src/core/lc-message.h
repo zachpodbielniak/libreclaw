@@ -401,7 +401,8 @@ const gchar * lc_inbound_message_get_session_dir(const LcInboundMessage *msg);
  *   sender id says
  *
  * Whether the sender id may be believed for authority: the
- * `*_command_allowed_users` lists, the guardian whitelist.  Trusted by
+ * `*_command_allowed_users` lists, the guardian whitelist, config and
+ * plugin commands, `$OVERRIDE(...)` directives.  Trusted by
  * default, so every channel behaves as before; a channel that can tell
  * an authenticated sender from a claimed one clears it for the latter.
  * The matrix-glib channel clears it for a message in an encrypted room

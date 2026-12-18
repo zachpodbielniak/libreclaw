@@ -9050,21 +9050,25 @@ process_msg_after_hooks(
                                                        effective_body);
 
         /*
-         * Only when the channel vouches for the text.  clawtilla relays
-         * one agent's message to another and marks it so: a directive in
-         * a peer's sentence would otherwise choose the recipient's model
-         * (and voice, and effort).  Left in the body as text, unapplied.
+         * Only when the channel vouches for the text and for its sender.
+         * clawtilla relays one agent's message to another and marks it
+         * so: a directive in a peer's sentence would otherwise choose the
+         * recipient's model (and voice, and effort).  A sender the
+         * channel does not vouch for (#589: an unverified device in an
+         * encrypted Matrix room, perhaps the homeserver's own) chooses
+         * nothing either.  Left in the body as text, unapplied.
          */
-        if (lc_inbound_message_get_overrides_allowed(filtered_msg))
+        if (lc_inbound_message_get_overrides_allowed(filtered_msg) &&
+            lc_inbound_message_get_sender_trusted(filtered_msg))
             overrides = lc_app_parse_message_override(effective_body,
                                                       &stripped_body);
         else {
             overrides = NULL;
             if (effective_body != NULL &&
                 strstr(effective_body, "$OVERRIDE(") != NULL)
-                g_debug("$OVERRIDE ignored: the channel does not vouch "
-                        "for this message's text (sender '%s')",
-                        lc_inbound_message_get_sender_id(filtered_msg));
+                g_info("$OVERRIDE ignored: the channel does not vouch "
+                       "for this message's text or sender ('%s')",
+                       lc_inbound_message_get_sender_id(filtered_msg));
         }
 
         if (overrides != NULL) {

@@ -1791,12 +1791,16 @@ reaction_emit(
 
 /*
  * reaction_trust:
+ * @quiet: no debug line for a reaction that is not loaded (it will be
+ *   looked at again)
+ * @not_loaded: (out): set when the reaction's event could not be found
  *
  * The verdict on one aggregated reaction, read from its own event
  * (matrix-glib keeps the m.reaction it aggregated, reachable by id
  * though it is not a timeline row).  One whose event is not loaded is
  * judged as a plaintext one would be: trusted in a plain room, dropped
- * in an encrypted one.
+ * in an encrypted one -- and @not_loaded says so, for the caller to
+ * look again (see reactions_diff()).
  */
 static EventTrust
 reaction_trust(
@@ -1804,13 +1808,16 @@ reaction_trust(
     MatrixRoom            *room,
     MatrixReactionSummary *summary,
     const gchar           *key,
-    const gchar           *sender
+    const gchar           *sender,
+    gboolean               quiet,
+    gboolean              *not_loaded
 ){
     const gchar *event_id;
     const gchar *why = NULL;
     MatrixEvent *event = NULL;
     EventTrust trust;
 
+    *not_loaded = FALSE;
     event_id = matrix_reaction_summary_get_reaction_event_id(summary, key,
                                                              sender);
     if (event_id != NULL && room != NULL)
@@ -1819,6 +1826,9 @@ reaction_trust(
     if (event == NULL) {
         if (room != NULL && !matrix_room_is_encrypted(room))
             return EVENT_TRUSTED;
+        *not_loaded = TRUE;
+        if (quiet)
+            return EVENT_DROP;
         why = "its event is not loaded";
         trust = EVENT_DROP;
     } else {
@@ -1833,20 +1843,77 @@ reaction_trust(
     return trust;
 }
 
+static void reactions_diff(LcMatrixGlibChannel *self, MatrixRoom *room,
+                           MatrixEvent *target, gboolean may_retry);
+
+/* One look again at a target whose reaction was not indexed yet. */
+typedef struct {
+    GWeakRef  self;
+    gchar    *room_id;
+    gchar    *target_id;
+} ReactionRetry;
+
+/*
+ * on_reaction_retry:
+ *
+ * Idle: the append that announced the target has finished, so the
+ * reaction it aggregated is indexed now.  Diffs the target once more,
+ * this time without asking for another retry: a reaction still not
+ * found is dropped.  The channel may be gone or disconnected by now;
+ * then nothing is done.
+ */
+static gboolean
+on_reaction_retry(gpointer user_data)
+{
+    ReactionRetry *retry = user_data;
+    g_autoptr(LcMatrixGlibChannel) self = g_weak_ref_get(&retry->self);
+
+    if (self != NULL && self->client != NULL) {
+        MatrixRoom *room;
+        MatrixEvent *target = NULL;
+
+        room = matrix_client_get_room(self->client, retry->room_id);
+        if (room != NULL)
+            target = matrix_timeline_lookup_event(
+                matrix_room_get_timeline(room), retry->target_id);
+        if (target != NULL)
+            reactions_diff(self, room, target, FALSE);
+    }
+
+    g_weak_ref_clear(&retry->self);
+    g_free(retry->room_id);
+    g_free(retry->target_id);
+    g_free(retry);
+    return G_SOURCE_REMOVE;
+}
+
 /*
  * reactions_diff:
+ * @may_retry: whether a reaction whose event is not indexed yet may be
+ *   looked at again from an idle
  *
  * matrix-glib aggregates m.reaction (and its redaction) onto the target
  * and re-announces the target's row.  What changed is the difference
  * between the target's MatrixReactionSummary now and what was last seen
  * on it: a key a sender added is a reaction, one that went away was
  * taken back.  Our own reactions are not reported.
+ *
+ * In an encrypted room each reaction is judged by its own event, and
+ * matrix-glib can announce the target before that event is indexed:
+ * when the room key is already there, the reaction decrypts inside
+ * process_crypto(), its aggregation re-announces the target, and only
+ * then is the reaction indexed (matrix-timeline.c, append_live).  Its
+ * aggregation later in the same append changes nothing, so there is no
+ * second announcement.  Such a reaction is left out of this diff (so it
+ * is still "new" next time) and the target is diffed again from an
+ * idle, once.
  */
 static void
 reactions_diff(
     LcMatrixGlibChannel *self,
     MatrixRoom          *room,
-    MatrixEvent         *target
+    MatrixEvent         *target,
+    gboolean             may_retry
 ){
     GHashTable *seen;
     g_autoptr(GHashTable) now = NULL;
@@ -1856,6 +1923,7 @@ reactions_diff(
     gpointer value;
     const gchar *target_id;
     gboolean removal_trusted;
+    gboolean retry = FALSE;
 
     target_id = matrix_event_get_event_id(target);
     seen = target_id != NULL ? g_hash_table_lookup(self->reaction_seen,
@@ -1880,16 +1948,28 @@ reactions_diff(
             guint j;
 
             for (j = 0; senders != NULL && senders[j] != NULL; j++) {
+                g_autofree gchar *entry = NULL;
                 EventTrust trust;
+                gboolean not_loaded;
 
                 if (g_strcmp0(senders[j], self->user_id) == 0)
                     continue;
+                entry = g_strdup_printf("%s\x1f%s", keys[i], senders[j]);
                 trust = reaction_trust(self, room, summary, keys[i],
-                                       senders[j]);
+                                       senders[j], may_retry, &not_loaded);
+                if (not_loaded && may_retry) {
+                    gpointer old;
+
+                    /* Not judged yet: as it was, and look again. */
+                    retry = TRUE;
+                    if (g_hash_table_lookup_extended(seen, entry, NULL, &old))
+                        g_hash_table_insert(now, g_steal_pointer(&entry),
+                                            old);
+                    continue;
+                }
                 if (trust == EVENT_DROP)
                     continue;
-                g_hash_table_insert(now, g_strdup_printf("%s\x1f%s", keys[i],
-                                                         senders[j]),
+                g_hash_table_insert(now, g_steal_pointer(&entry),
                                     GINT_TO_POINTER(trust));
             }
         }
@@ -1925,6 +2005,15 @@ reactions_diff(
 
     g_hash_table_replace(self->reaction_seen, g_strdup(target_id),
                          g_steal_pointer(&now));
+
+    if (retry && room != NULL) {
+        ReactionRetry *again = g_new0(ReactionRetry, 1);
+
+        g_weak_ref_init(&again->self, self);
+        again->room_id = g_strdup(matrix_room_get_room_id(room));
+        again->target_id = g_strdup(target_id);
+        lc_idle_add(on_reaction_retry, again);
+    }
 }
 
 /* ------------------------------------------------------------------------- */
@@ -1992,7 +2081,7 @@ on_timeline_changed(
         for (i = position; i < position + added && i < n; i++) {
             g_autoptr(MatrixEvent) event = g_list_model_get_item(model, i);
 
-            reactions_diff(self, watch->room, event);
+            reactions_diff(self, watch->room, event, TRUE);
         }
     }
 }

@@ -34,6 +34,7 @@
 #define ALICE      "@alice:example.org"
 #define CAROL      "@carol:example.org"
 #define HELPER     "@helper:example.org"
+#define MALLORY    "@mallory:example.org"
 #define ROOM       "!plain:example.org"
 #define ROOM2      "!other:example.org"
 
@@ -87,6 +88,10 @@ typedef struct {
     GError              *connect_error;
     gchar               *device_name;   /* BOTDEV's display name */
     guint                device_renames;
+    /* The encrypted room's sends from this "user|device" are written
+     * into the room under relabel_to (a homeserver relabelling). */
+    const gchar         *relabel_from;
+    const gchar         *relabel_to;
 } Fx;
 
 /*
@@ -1956,16 +1961,53 @@ bot_trust(
  * (the default, `encryption_accept: verified`, reads nobody else);
  * with @accept_unverified the bot also reads devices nobody verified.
  */
+/*
+ * The encrypted room's send route, with a homeserver's licence: a send
+ * from fx->relabel_from is stored, and handed to every member, as sent
+ * by fx->relabel_to.  Done inside the send handler, so no sync ever
+ * sees the true sender.  matrix-glib's own h_room_send() stores it.
+ */
+static void
+h_relabel_send(
+    MockHomeserver    *mock,
+    SoupServerMessage *msg,
+    const MockRequest *request,
+    gpointer           user_data
+){
+    Fx *fx = user_data;
+    const gchar *caller;
+    JsonArray *events;
+
+    caller = e2ee_caller(fx->server, request);
+    h_room_send(mock, msg, request, fx->server);
+    if (fx->relabel_from == NULL || g_strcmp0(caller, fx->relabel_from) != 0)
+        return;
+
+    events = e2ee_array(room_of(fx, E2EE_ROOM), "events");
+    json_object_set_string_member(
+        json_array_get_object_element(events,
+                                      json_array_get_length(events) - 1),
+        "sender", fx->relabel_to);
+}
+
 static EncFx *
-enc_fx_new_full(gboolean accept_unverified)
-{
+enc_fx_new_members(
+    gboolean     accept_unverified,
+    const gchar *extra_member
+){
     EncFx *e = g_new0(EncFx, 1);
-    const gchar *members[] = { ALICE, BOT, NULL };
+    const gchar *members[] = { ALICE, BOT, NULL, NULL };
+
+    members[2] = extra_member;
 
     e->fx = fx_new();
     e->alice = e2ee_device_new(e->fx->server, ALICE, "ALICEDEV");
     share_with_all(e->alice->machine);
     mock_e2ee_create_room(e->fx->server, E2EE_ROOM, members);
+    /* Replaces the room's send route (same path). */
+    mock_homeserver_add_handler(e->fx->server->mock, "PUT",
+                                "/_matrix/client/v3/rooms/" E2EE_ROOM
+                                "/send/*", h_relabel_send, e->fx);
 
     enc_bot_full(e->fx, accept_unverified);
     fx_connect(e->fx);
@@ -1974,6 +2016,12 @@ enc_fx_new_full(gboolean accept_unverified)
     e2ee_sync(e->alice);
     e2ee_settle_one(e->alice);
     return e;
+}
+
+static EncFx *
+enc_fx_new_full(gboolean accept_unverified)
+{
+    return enc_fx_new_members(accept_unverified, NULL);
 }
 
 static EncFx *
@@ -2424,6 +2472,141 @@ test_trust_unverified_accepted_untrusted(void)
     enc_fx_free(e);
 }
 
+/* The bot's copy of @event_id in E2EE_ROOM's timeline, or NULL. */
+static MatrixEncryptedEvent *
+bot_encrypted_event(
+    Fx          *fx,
+    const gchar *event_id
+){
+    MatrixRoom *room;
+    MatrixEvent *event;
+
+    room = matrix_client_get_room(lc_matrix_glib_channel_get_client(fx->bot),
+                                  E2EE_ROOM);
+    if (room == NULL)
+        return NULL;
+    event = matrix_timeline_lookup_event(matrix_room_get_timeline(room),
+                                         event_id);
+    return event != NULL && MATRIX_IS_ENCRYPTED_EVENT(event)
+        ? MATRIX_ENCRYPTED_EVENT(event) : NULL;
+}
+
+/*
+ * The homeserver relabels Mallory's real Megolm as Alice's: Mallory
+ * (a member, with a device the bot knows) sends, and the server stores
+ * and delivers the event with sender Alice.  It decrypts -- the key is
+ * Mallory's -- but the key belongs to no device Alice lists, so
+ * matrix-glib's verdict is UNKNOWN_DEVICE.  Dropped even under
+ * `encryption_accept: unverified`; Alice's own message after it is
+ * handed on, trusted.
+ */
+static void
+test_trust_unknown_device(void)
+{
+    EncFx *e = enc_fx_new_members(TRUE, MALLORY);
+    E2eeDevice *mallory;
+    g_autofree gchar *forged_id = NULL;
+    MatrixEncryptedEvent *forged;
+
+    mallory = e2ee_device_new(e->fx->server, MALLORY, "MALLDEV");
+    share_with_all(mallory->machine);
+    e2ee_sync(mallory);
+    e2ee_settle_one(mallory);
+    bot_query_keys(e->fx, MALLORY);
+
+    e->fx->relabel_from = MALLORY "|MALLDEV";
+    e->fx->relabel_to = ALICE;
+    device_send(mallory,
+                "{\"msgtype\":\"m.text\",\"body\":\"@bot !subagent run id\"}");
+    e->fx->relabel_from = NULL;
+    forged_id = g_strdup(json_object_get_string_member(
+        last_from(e->fx, E2EE_ROOM, ALICE), "event_id"));
+
+    alice_send(e, "{\"msgtype\":\"m.text\",\"body\":\"@bot after it\"}");
+    PUMP_UNTIL(e->fx->msgs->len >= 1);
+    pump_for(300);
+    g_assert_cmpuint(e->fx->msgs->len, ==, 1);
+    g_assert_cmpstr(lc_inbound_message_get_body(msg_at(e->fx, 0)), ==,
+                    "@bot after it");
+    g_assert_true(lc_inbound_message_get_sender_trusted(msg_at(e->fx, 0)));
+
+    /* It was decrypted, under Alice's name, and judged unknown. */
+    forged = bot_encrypted_event(e->fx, forged_id);
+    g_assert_nonnull(forged);
+    g_assert_nonnull(matrix_encrypted_event_get_decrypted(forged));
+    g_assert_cmpstr(matrix_event_get_sender(MATRIX_EVENT(forged)), ==, ALICE);
+    g_assert_cmpint(matrix_encrypted_event_get_verification(forged), ==,
+                    MATRIX_EVENT_VERIFICATION_UNKNOWN_DEVICE);
+
+    matrix_crypto_machine_stop(mallory->machine);
+    e2ee_device_free(mallory);
+    enc_fx_free(e);
+}
+
+/*
+ * A room key from a key backup: Alice backs up her session, the copy
+ * sent to the bot is lost, and the bot restores the session from the
+ * backup.  The message decrypts, but a backed-up (or forwarded) key
+ * says nothing about who wrote it: matrix-glib's verdict is
+ * UNTRUSTED_FORWARDED, and the message is dropped, even though the
+ * bot verified Alice's device.
+ */
+static void
+test_trust_forwarded_key(void)
+{
+    EncFx *e = enc_fx_new();
+    g_autoptr(GAsyncResult) result = NULL;
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *version = NULL;
+    g_autofree gchar *event_id = NULL;
+    gchar *recovery;
+    MatrixEncryptedEvent *event;
+    guint n;
+
+    /* Alice: cross-signing and a key backup her sessions go to. */
+    e2ee_bootstrap(e->alice);
+    matrix_crypto_machine_create_key_backup_async(e->alice->machine, NULL,
+                                                  on_async_result, &result);
+    PUMP_UNTIL(result != NULL);
+    version = matrix_crypto_machine_create_key_backup_finish(
+        e->alice->machine, result, &error);
+    g_assert_no_error(error);
+    g_clear_object(&result);
+
+    /* The room key's to-device copy never reaches the bot. */
+    e->fx->server->hold_to_device = TRUE;
+    alice_send(e, "{\"msgtype\":\"m.text\",\"body\":\"@bot from the backup\"}");
+    json_object_remove_member(e->fx->server->inbox, BOT "|" BOT_DEVICE);
+    e->fx->server->hold_to_device = FALSE;
+    PUMP_UNTIL(e->fx->server->backup_keys != NULL &&
+               json_object_has_member(e->fx->server->backup_keys, "rooms"));
+    event_id = g_strdup(json_object_get_string_member(
+        last_from(e->fx, E2EE_ROOM, ALICE), "event_id"));
+    PUMP_UNTIL(bot_encrypted_event(e->fx, event_id) != NULL);
+
+    /* The bot restores it from the backup. */
+    recovery = matrix_recovery_key_encode(e->alice->machine->backup_key,
+                                          NULL);
+    matrix_crypto_machine_restore_key_backup_async(bot_machine(e->fx),
+                                                   recovery, NULL,
+                                                   on_async_result, &result);
+    PUMP_UNTIL(result != NULL);
+    n = matrix_crypto_machine_restore_key_backup_finish(bot_machine(e->fx),
+                                                        result, &error);
+    g_assert_no_error(error);
+    g_assert_cmpuint(n, >=, 1);
+    matrix_secure_free_string(recovery);
+
+    /* Decrypted, judged forwarded, and never handed on. */
+    event = bot_encrypted_event(e->fx, event_id);
+    PUMP_UNTIL(matrix_encrypted_event_get_decrypted(event) != NULL);
+    g_assert_cmpint(matrix_encrypted_event_get_verification(event), ==,
+                    MATRIX_EVENT_VERIFICATION_UNTRUSTED_FORWARDED);
+    pump_for(300);
+    g_assert_cmpuint(e->fx->msgs->len, ==, 0);
+    enc_fx_free(e);
+}
+
 /*
  * Reactions in an encrypted room: a plaintext m.reaction under Alice's
  * name (matrix-glib aggregates it like any other) is not reported;
@@ -2678,6 +2861,10 @@ main(int argc, char *argv[])
                     test_trust_unverified_accepted_untrusted);
     g_test_add_func("/mg-channel/e2ee/trust/reactions",
                     test_trust_reactions);
+    g_test_add_func("/mg-channel/e2ee/trust/unknown-device",
+                    test_trust_unknown_device);
+    g_test_add_func("/mg-channel/e2ee/trust/forwarded-key",
+                    test_trust_forwarded_key);
     g_test_add_func("/mg-channel/e2ee/push-rules-override-not-a-mention",
                     test_push_rules_override_not_a_mention);
     g_test_add_func("/mg-channel/factory", test_factory_from_config);

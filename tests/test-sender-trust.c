@@ -35,6 +35,44 @@
 
 static gchar *test_dir;
 
+/* What the app logged about $OVERRIDE directives (trust_log_handler). */
+static guint override_applied_trusted;
+static guint override_applied_untrusted;
+static guint override_ignored;
+
+/* The handler GTest installed, which trust_log_handler() hands on to. */
+static GLogFunc test_default_handler;
+static gpointer test_default_data;
+
+/*
+ * trust_log_handler:
+ *
+ * Counts the app's "$OVERRIDE: voice='...'" (a directive applied) and
+ * "$OVERRIDE ignored" lines, whatever their level, then logs them as
+ * GTest would.  GTest routes messages through the default handler, not
+ * the structured writer, so this is installed with
+ * g_log_set_default_handler() after g_test_init().
+ */
+static void
+trust_log_handler(
+	const gchar    *log_domain,
+	GLogLevelFlags  log_level,
+	const gchar    *message,
+	gpointer        user_data
+){
+	(void)user_data;
+
+	if (message != NULL) {
+		if (strstr(message, "$OVERRIDE: voice='trusted-voice'") != NULL)
+			override_applied_trusted++;
+		if (strstr(message, "$OVERRIDE: voice='untrusted-voice'") != NULL)
+			override_applied_untrusted++;
+		if (strstr(message, "$OVERRIDE ignored") != NULL)
+			override_ignored++;
+	}
+	test_default_handler(log_domain, log_level, message, test_default_data);
+}
+
 /* ── A fake channel that records what the app sends ──────────────── */
 
 #define TEST_TYPE_TRUST_CHANNEL (test_trust_channel_get_type())
@@ -588,6 +626,48 @@ test_plugin_command(void)
 	app_fx_clear(&fx);
 }
 
+/*
+ * A $OVERRIDE directive (model, voice, effort, guardian...) is the
+ * sender choosing how the agent runs: an untrusted sender's is ignored
+ * and left in the text, a trusted sender's is applied.  The app warns
+ * "$OVERRIDE: key='value'" for every directive it applies.
+ */
+static void
+test_override(void)
+{
+	AppFx fx = { NULL, NULL };
+	LcInboundMessage *msg;
+
+	/* The applied directive is logged as a warning, and the turn it
+	 * starts has no AI behind it here: warnings are not fatal. */
+	g_log_set_always_fatal(G_LOG_FATAL_MASK | G_LOG_LEVEL_CRITICAL);
+	app_fx_init(&fx);
+
+	msg = lc_inbound_message_new("trustfake", OWNER, "Zach", "!room:x",
+	                             NULL, "$OVERRIDE(voice=untrusted-voice) hi",
+	                             0);
+	lc_inbound_message_set_sender_trusted(msg, FALSE);
+	g_signal_emit_by_name(fx.channel, "message-received", msg);
+	lc_inbound_message_free(msg);
+	PUMP_UNTIL(override_ignored == 1);
+	pump_for(200);
+	g_assert_cmpuint(override_applied_untrusted, ==, 0);
+
+	msg = lc_inbound_message_new("trustfake", OWNER, "Zach", "!room:x",
+	                             NULL, "$OVERRIDE(voice=trusted-voice) hi",
+	                             0);
+	g_signal_emit_by_name(fx.channel, "message-received", msg);
+	lc_inbound_message_free(msg);
+	PUMP_UNTIL(override_applied_trusted == 1);
+	g_assert_cmpuint(override_ignored, ==, 1);
+	g_assert_cmpuint(override_applied_untrusted, ==, 0);
+
+	pump_for(300);
+	app_fx_clear(&fx);
+	g_log_set_always_fatal(G_LOG_FATAL_MASK | G_LOG_LEVEL_CRITICAL |
+	                       G_LOG_LEVEL_WARNING);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -603,12 +683,15 @@ main(int argc, char *argv[])
 	test_dir = dir;
 
 	g_test_init(&argc, &argv, NULL);
+	test_default_handler = g_log_set_default_handler(trust_log_handler, NULL);
+	test_default_data = NULL;
 
 	g_test_add_func("/sender-trust/flag", test_flag);
 	g_test_add_func("/sender-trust/commands", test_commands);
 	g_test_add_func("/sender-trust/help", test_help);
 	g_test_add_func("/sender-trust/config-command", test_config_command);
 	g_test_add_func("/sender-trust/plugin-command", test_plugin_command);
+	g_test_add_func("/sender-trust/override", test_override);
 
 	return g_test_run();
 }
