@@ -36,6 +36,7 @@
 #include "channel/lc-channel-info.h"
 #include "channel/lc-channel-manager.h"
 #include "channel/lc-matrix-channel.h"
+#include "channel/lc-matrix-backend.h"
 #include "channel/lc-local-channel.h"
 #include "channel/lc-cmacs-channel.h"
 #include "channel/lc-clawtilla-channel.h"

@@ -15,6 +15,9 @@
 
 #include <glib-object.h>
 
+#include "lc-types.h"
+#include "channel/lc-channel.h"
+
 G_BEGIN_DECLS
 
 #define LC_TYPE_MATRIX_CHANNEL (lc_matrix_channel_get_type())
@@ -40,6 +43,28 @@ lc_matrix_channel_new(
     const gchar *user_id,
     const gchar *access_token,
     gboolean     require_mention
+);
+
+/**
+ * lc_matrix_channel_new_from_config:
+ * @config: the loaded configuration
+ * @config_path: (nullable): the configuration file; the sync token is
+ *   kept in `matrix-sync-token` beside it
+ * @error: return location for a #GError
+ *
+ * Builds the channel from `channels.matrix`, as LcApp does through
+ * lc_matrix_backend_create().  No I/O.
+ *
+ * Returns: (transfer full) (nullable): the channel, or %NULL with @error
+ *   set when homeserver or user_id is missing
+ *
+ * Since: 0.41.0
+ */
+LcChannel *
+lc_matrix_channel_new_from_config(
+    LcConfig     *config,
+    const gchar  *config_path,
+    GError      **error
 );
 
 /**

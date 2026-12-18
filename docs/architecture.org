@@ -420,6 +420,8 @@ Both are under =deps/= and built as static libraries:
 
 *yaml-glib* (=deps/yaml-glib/=) -- GObject YAML library built on libyaml. Provides =YamlParser=, =YamlDocument=, =YamlNode=, =YamlMapping=, =YamlSequence=. Built via =make -C deps/yaml-glib lib-static=.
 
+*matrix-glib* (=deps/matrix-glib/=, optional) -- the Matrix client library with end-to-end encryption, built only with =MATRIX_GLIB=1= and linked only into the =libreclaw= executable, never into liblc: it brings SQLCipher, which must not reach clawtilla or cmacs. LcApp builds its "matrix" channel through =LcMatrixBackend= (=lc_matrix_backend_create()=) and names no implementation, so a static link cannot pull it in. See [[file:matrix-glib-channel.org][The Matrix channel on matrix-glib]] and [[file:design/sqlcipher-sqlite.org][design/sqlcipher-sqlite.org]].
+
 *podomation* (=deps/podomation/=) -- DSL-driven event pipeline engine. Provides =PodEngine=, =PodPod=, =PodBinding=, DSL parser, and module interfaces (=PodEventSource=, =PodEventHandler=). LibreClaw embeds its config directly in =config.yaml= under =podomation.config= and registers the =lc_event= module for bidirectional signal bridging. Built via =make -C deps/podomation static=.
 
 ** Build System
@@ -626,8 +628,12 @@ libreclaw/
 │   │   ├── lc-channel.{h,c}           # Channel interface
 │   │   ├── lc-channel-info.{h,c}      # Channel metadata
 │   │   ├── lc-channel-manager.{h,c}   # Channel registry
-│   │   ├── lc-matrix-channel.{h,c}    # Matrix implementation
+│   │   ├── lc-matrix-channel.{h,c}    # Matrix implementation (libsoup)
+│   │   ├── lc-matrix-backend.{h,c}    # LcMatrixBackend; builds "matrix"
 │   │   └── lc-local-channel.{h,c}     # stdin/stdout channel
+│   ├── matrix-glib/                   # MATRIX_GLIB=1, executable only
+│   │   ├── lc-matrix-glib-channel.{h,c}   # Matrix with E2EE
+│   │   └── lc-matrix-crypto-state.h       # #473's API (stub until it lands)
 │   ├── session/
 │   │   ├── lc-session.{h,c}           # AI session wrapper
 │   │   ├── lc-session-key.{h,c}       # Session hash key

@@ -53,6 +53,7 @@
 #define OWN_EXCERPT_CHARS          (120)
 
 static void lc_matrix_channel_iface_init(LcChannelInterface *iface);
+static void lc_matrix_channel_backend_init(LcMatrixBackendInterface *iface);
 
 /* One /sync batch whose messages are not all delivered yet (see below). */
 typedef struct _MatrixInboundBatch MatrixInboundBatch;
@@ -222,7 +223,9 @@ struct _LcMatrixChannel
 
 G_DEFINE_FINAL_TYPE_WITH_CODE(
     LcMatrixChannel, lc_matrix_channel, G_TYPE_OBJECT,
-    G_IMPLEMENT_INTERFACE(LC_TYPE_CHANNEL, lc_matrix_channel_iface_init))
+    G_IMPLEMENT_INTERFACE(LC_TYPE_CHANNEL, lc_matrix_channel_iface_init)
+    G_IMPLEMENT_INTERFACE(LC_TYPE_MATRIX_BACKEND,
+                          lc_matrix_channel_backend_init))
 
 /* ========================================================================= */
 /* Forward declarations                                                      */
@@ -6617,4 +6620,154 @@ gint
 lc_matrix_channel_test_sync_response_hits(void)
 {
     return g_atomic_int_get(&sync_response_hits);
+}
+
+/* ========================================================================= */
+/* LcMatrixBackend (VENTURE #472)                                            */
+/*                                                                           */
+/* LcApp used to build this channel itself and call its setters by name.     */
+/* It now asks lc_matrix_backend_create(), which comes here unless the        */
+/* configuration wants the matrix-glib channel, and reloads through          */
+/* lc_matrix_backend_apply_config().  The code below is what lc-app.c did,   */
+/* moved, not changed.                                                       */
+/* ========================================================================= */
+
+static const gchar *
+backend_get_user_id(LcMatrixBackend *backend)
+{
+    return lc_matrix_channel_get_user_id(LC_MATRIX_CHANNEL(backend));
+}
+
+static GPtrArray *
+backend_resolve_mentions_in_room(
+    LcMatrixBackend *backend,
+    const gchar     *room_id,
+    const gchar     *body
+){
+    return lc_matrix_channel_resolve_mentions_in_room(
+        LC_MATRIX_CHANNEL(backend), room_id, body);
+}
+
+/*
+ * backend_apply_config:
+ *
+ * The keys that are safe to change on a live channel.  The connection
+ * itself (homeserver, user_id, access_token) needs a restart.
+ */
+static void
+backend_apply_config(
+    LcMatrixBackend *backend,
+    LcConfig        *config
+){
+    LcMatrixChannel *self = LC_MATRIX_CHANNEL(backend);
+    g_auto(GStrv) room_ids = NULL;
+    gint limit;
+
+    lc_matrix_channel_set_require_mention(
+        self, lc_config_get_channel_boolean(config, "matrix",
+                                            "require_mention", TRUE));
+
+    /* No room filter means every joined room. */
+    room_ids = lc_matrix_backend_config_room_ids(config);
+    lc_matrix_channel_set_rooms(self, (const gchar *const *)room_ids);
+
+    lc_matrix_channel_set_allowed_without_mention(
+        self, (const gchar *const *)lc_config_get_channel_string_list(
+                  config, "matrix", "allowed_without_mention"));
+
+    /* Other bots, and how many of their messages in a row get an answer. */
+    lc_matrix_channel_set_bot_users(
+        self, (const gchar *const *)lc_config_get_channel_string_list(
+                  config, "matrix", "bot_users"));
+    lc_matrix_channel_set_max_bot_replies(
+        self, (guint)MAX(lc_config_get_channel_int(
+                  config, "matrix", "max_bot_replies", 3), 0));
+
+    limit = lc_config_get_channel_int(config, "matrix",
+                                      "reply_context_limit", 500);
+    if (limit >= 0)
+        lc_matrix_channel_set_reply_context_limit(self, (gsize)limit);
+}
+
+static void
+lc_matrix_channel_backend_init(LcMatrixBackendInterface *iface)
+{
+    iface->get_user_id              = backend_get_user_id;
+    iface->resolve_mentions_in_room = backend_resolve_mentions_in_room;
+    iface->apply_config             = backend_apply_config;
+}
+
+LcChannel *
+lc_matrix_channel_new_from_config(
+    LcConfig     *config,
+    const gchar  *config_path,
+    GError      **error
+){
+    LcMatrixChannel *matrix;
+    const gchar *homeserver;
+    const gchar *user_id;
+    const gchar *token_file;
+    gint http_timeout_s;
+    gint upload_deadline_s;
+
+    g_return_val_if_fail(config != NULL, NULL);
+    g_return_val_if_fail(error == NULL || *error == NULL, NULL);
+
+    homeserver = lc_config_get_channel_string(config, "matrix", "homeserver");
+    user_id    = lc_config_get_channel_string(config, "matrix", "user_id");
+    if (homeserver == NULL || user_id == NULL) {
+        g_set_error(error, LC_ERROR, LC_ERROR_CONFIG_INVALID,
+                    "channels.matrix needs homeserver and user_id");
+        return NULL;
+    }
+
+    matrix = lc_matrix_channel_new(
+        homeserver, user_id,
+        lc_config_get_channel_string(config, "matrix", "access_token"),
+        lc_config_get_channel_boolean(config, "matrix",
+                                      "require_mention", TRUE));
+
+    /*
+     * channels.matrix.http_timeout_seconds: io-inactivity bound on every
+     * Matrix HTTP request.  Absent key keeps the channel default (60 s).
+     */
+    http_timeout_s = lc_config_get_matrix_http_timeout_seconds(config);
+    if (http_timeout_s >= 0)
+        lc_matrix_channel_set_http_timeout(matrix, (guint)http_timeout_s);
+
+    /*
+     * channels.matrix.upload_deadline_seconds: wall-clock bound on one
+     * outbound media upload.  Absent key keeps the default (120 s).
+     */
+    upload_deadline_s = lc_config_get_matrix_upload_deadline_seconds(config);
+    if (upload_deadline_s >= 0)
+        lc_matrix_channel_set_upload_deadline(matrix,
+                                              (guint)upload_deadline_s);
+
+    /* Inbound media download; NULL leaves it disabled. */
+    lc_matrix_channel_set_attachments_config(
+        matrix, lc_config_get_attachments_config(config));
+
+    /* optional: access token from file (~ expanded; read at connect) */
+    token_file = lc_config_get_channel_string(config, "matrix",
+                                              "access_token_file");
+    if (token_file != NULL) {
+        g_autofree gchar *expanded = lc_matrix_backend_expand_home(token_file);
+
+        lc_matrix_channel_set_access_token_file(matrix, expanded);
+    }
+
+    /* The sync token is kept next to the configuration file. */
+    if (config_path != NULL) {
+        g_autofree gchar *cfg_dir = g_path_get_dirname(config_path);
+        g_autofree gchar *token_path =
+            g_build_filename(cfg_dir, "matrix-sync-token", NULL);
+
+        lc_matrix_channel_set_sync_token_file(matrix, token_path);
+    }
+
+    /* Everything that may also change at a reload. */
+    backend_apply_config(LC_MATRIX_BACKEND(matrix), config);
+
+    return LC_CHANNEL(matrix);
 }

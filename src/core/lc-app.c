@@ -3324,61 +3324,19 @@ apply_config_reload(LcApp *self)
         LcChannel *ch;
 
         ch = lc_channel_manager_get_channel(self->channel_manager, "matrix");
-        if (ch != NULL) {
-            LcMatrixChannel *matrix  = LC_MATRIX_CHANNEL(ch);
-            gboolean         req_mention;
-            GPtrArray       *room_cfgs;
-            GStrv            exempt;
-            gint             limit;
+        if (ch != NULL && LC_IS_MATRIX_BACKEND(ch)) {
+            g_auto(GStrv) room_ids = NULL;
+            gboolean req_mention;
+
+            lc_matrix_backend_apply_config(LC_MATRIX_BACKEND(ch),
+                                           self->config);
 
             req_mention = lc_config_get_channel_boolean(
                 self->config, "matrix", "require_mention", TRUE);
-            lc_matrix_channel_set_require_mention(matrix, req_mention);
-
-            room_cfgs = lc_config_get_matrix_room_configs(self->config);
-            if (room_cfgs != NULL && room_cfgs->len > 0) {
-                GStrv room_ids;
-                guint ri;
-
-                room_ids = g_new0(gchar *, room_cfgs->len + 1);
-                for (ri = 0; ri < room_cfgs->len; ri++) {
-                    LcRoomConfig *rc;
-                    rc = (LcRoomConfig *)g_ptr_array_index(room_cfgs, ri);
-                    room_ids[ri] = g_strdup(lc_room_config_get_room_id(rc));
-                }
-                room_ids[room_cfgs->len] = NULL;
-                lc_matrix_channel_set_rooms(
-                    matrix, (const gchar *const *)room_ids);
-                g_strfreev(room_ids);
-            } else {
-                /* No room filter — monitor all joined rooms */
-                lc_matrix_channel_set_rooms(matrix, NULL);
-            }
-
-            exempt = lc_config_get_channel_string_list(
-                self->config, "matrix", "allowed_without_mention");
-            lc_matrix_channel_set_allowed_without_mention(
-                matrix, (const gchar *const *)exempt);
-
-            /* Other bots, and how many of their messages get an answer. */
-            lc_matrix_channel_set_bot_users(
-                matrix,
-                (const gchar *const *)lc_config_get_channel_string_list(
-                    self->config, "matrix", "bot_users"));
-            lc_matrix_channel_set_max_bot_replies(
-                matrix,
-                (guint)MAX(lc_config_get_channel_int(
-                    self->config, "matrix", "max_bot_replies", 3), 0));
-
-            limit = lc_config_get_channel_int(
-                self->config, "matrix", "reply_context_limit", 500);
-            if (limit >= 0)
-                lc_matrix_channel_set_reply_context_limit(
-                    matrix, (gsize)limit);
-
+            room_ids = lc_matrix_backend_config_room_ids(self->config);
             g_warning("  Reloaded: matrix channel "
                       "(rooms=%u, mention=%s)",
-                      room_cfgs ? room_cfgs->len : 0,
+                      room_ids != NULL ? g_strv_length(room_ids) : 0,
                       req_mention ? "required" : "not required");
         }
     }
@@ -3915,163 +3873,32 @@ lc_app_run(LcApp *self)
 
     /* ---- 6. Set up channels based on config ---- */
 
-    /* Matrix channel */
+    /*
+     * Matrix channel.  Built by lc_matrix_backend_create(), so this file
+     * names no implementation (VENTURE #472): the libsoup channel, or the
+     * matrix-glib one that only the libreclaw executable carries.  A
+     * configuration that asks for encryption where that channel is not
+     * linked (an embedding host) is refused here with the reason, and the
+     * agent runs without its Matrix channel rather than deaf in it.
+     */
     if (lc_config_get_channel_enabled(self->config, "matrix")) {
-        const gchar    *homeserver;
-        const gchar    *user_id;
-        const gchar    *access_token;
-        const gchar    *token_file;
-        gboolean        require_mention;
-        LcMatrixChannel *matrix;
+        g_autoptr(GError) matrix_error = NULL;
+        LcChannel *matrix;
 
-        homeserver      = lc_config_get_channel_string(self->config, "matrix", "homeserver");
-        user_id         = lc_config_get_channel_string(self->config, "matrix", "user_id");
-        access_token    = lc_config_get_channel_string(self->config, "matrix", "access_token");
-        require_mention = lc_config_get_channel_boolean(self->config, "matrix",
-                                                        "require_mention", TRUE);
+        matrix = lc_matrix_backend_create(self->config, self->config_path,
+                                          &matrix_error);
+        if (matrix == NULL) {
+            g_warning("Matrix channel refused: %s", matrix_error->message);
+        } else {
+            lc_channel_manager_register(self->channel_manager, matrix);
+            g_object_unref(matrix);
 
-        matrix = lc_matrix_channel_new(homeserver, user_id,
-                                       access_token, require_mention);
-
-        /*
-         * channels.matrix.http_timeout_seconds: io-inactivity bound
-         * on every Matrix HTTP request, so a network flip during one
-         * of the receive path's synchronous sends cannot freeze the
-         * main loop.  Absent key keeps the channel default (60 s).
-         */
-        {
-            gint http_timeout_s;
-
-            http_timeout_s = lc_config_get_matrix_http_timeout_seconds(
-                self->config);
-            if (http_timeout_s >= 0)
-                lc_matrix_channel_set_http_timeout(
-                    matrix, (guint)http_timeout_s);
+            g_info("Matrix channel registered (homeserver=%s, user=%s)",
+                   lc_config_get_channel_string(self->config, "matrix",
+                                                "homeserver"),
+                   lc_config_get_channel_string(self->config, "matrix",
+                                                "user_id"));
         }
-
-        /*
-         * channels.matrix.upload_deadline_seconds: wall-clock bound on
-         * one outbound media upload.  The io-inactivity timeout above
-         * cannot bound a peer that dribbles bytes; this can.  Absent
-         * key keeps the channel default (120 s).
-         */
-        {
-            gint upload_deadline_s;
-
-            upload_deadline_s = lc_config_get_matrix_upload_deadline_seconds(
-                self->config);
-            if (upload_deadline_s >= 0)
-                lc_matrix_channel_set_upload_deadline(
-                    matrix, (guint)upload_deadline_s);
-        }
-
-        /*
-         * Install the global attachments configuration (if any) so
-         * inbound media events are downloaded to the configured
-         * tmpdir and exposed to the AI via the LcInboundMessage
-         * attachment list.  Passing NULL leaves downloading disabled.
-         */
-        {
-            const LcAttachmentsConfig *att_cfg;
-
-            att_cfg = lc_config_get_attachments_config(self->config);
-            lc_matrix_channel_set_attachments_config(matrix, att_cfg);
-        }
-
-        /* optional: access token from file (expand ~ to home dir) */
-        token_file = lc_config_get_channel_string(self->config, "matrix",
-                                                  "access_token_file");
-        if (token_file != NULL) {
-            g_autofree gchar *expanded = NULL;
-
-            if (token_file[0] == '~' &&
-                (token_file[1] == '/' || token_file[1] == '\0'))
-            {
-                expanded = g_build_filename(g_get_home_dir(),
-                                            token_file + 1, NULL);
-            } else {
-                expanded = g_strdup(token_file);
-            }
-            lc_matrix_channel_set_access_token_file(matrix, expanded);
-        }
-
-        /* sync token persistence: store next to config file */
-        {
-            g_autofree gchar *cfg_dir = NULL;
-            g_autofree gchar *token_path = NULL;
-
-            cfg_dir    = g_path_get_dirname(self->config_path);
-            token_path = g_build_filename(cfg_dir, "matrix-sync-token", NULL);
-            lc_matrix_channel_set_sync_token_file(matrix, token_path);
-        }
-
-        /* optional: room filter (from room config objects) */
-        {
-            GPtrArray *room_cfgs;
-
-            room_cfgs = lc_config_get_matrix_room_configs(self->config);
-            if (room_cfgs != NULL && room_cfgs->len > 0) {
-                GStrv room_ids;
-                guint ri;
-
-                room_ids = g_new0(gchar *, room_cfgs->len + 1);
-                for (ri = 0; ri < room_cfgs->len; ri++) {
-                    LcRoomConfig *rc;
-
-                    rc = (LcRoomConfig *)g_ptr_array_index(room_cfgs, ri);
-                    room_ids[ri] = g_strdup(
-                        lc_room_config_get_room_id(rc));
-                }
-                room_ids[room_cfgs->len] = NULL;
-
-                lc_matrix_channel_set_rooms(
-                    matrix, (const gchar *const *)room_ids);
-                g_strfreev(room_ids);
-            }
-        }
-
-        /* optional: rooms exempt from require_mention (e.g. DMs) */
-        {
-            GStrv exempt_rooms;
-
-            exempt_rooms = lc_config_get_channel_string_list(
-                self->config, "matrix", "allowed_without_mention");
-            if (exempt_rooms != NULL)
-                lc_matrix_channel_set_allowed_without_mention(
-                    matrix, (const gchar *const *)exempt_rooms);
-        }
-
-        /* optional: other bots, answered only so many times in a row */
-        {
-            GStrv bot_users;
-
-            bot_users = lc_config_get_channel_string_list(
-                self->config, "matrix", "bot_users");
-            lc_matrix_channel_set_bot_users(
-                matrix, (const gchar *const *)bot_users);
-            lc_matrix_channel_set_max_bot_replies(
-                matrix,
-                (guint)MAX(lc_config_get_channel_int(
-                    self->config, "matrix", "max_bot_replies", 3), 0));
-        }
-
-        /* optional: reply context truncation limit */
-        {
-            gint limit;
-
-            limit = lc_config_get_channel_int(self->config, "matrix",
-                                              "reply_context_limit", 500);
-            if (limit >= 0)
-                lc_matrix_channel_set_reply_context_limit(
-                    matrix, (gsize)limit);
-        }
-
-        lc_channel_manager_register(self->channel_manager,
-                                    LC_CHANNEL(matrix));
-        g_object_unref(matrix);
-
-        g_info("Matrix channel registered (homeserver=%s, user=%s)",
-               homeserver, user_id);
     }
 
     /* Local (stdin/stdout) channel */
@@ -7598,9 +7425,9 @@ process_msg_after_hooks(
     const gchar        *channel_user_id = NULL;
 
     /* Get the bot's user_id for mention-stripping (Matrix only) */
-    if (LC_IS_MATRIX_CHANNEL(channel))
-        channel_user_id = lc_matrix_channel_get_user_id(
-                              LC_MATRIX_CHANNEL(channel));
+    if (LC_IS_MATRIX_BACKEND(channel))
+        channel_user_id = lc_matrix_backend_get_user_id(
+                              LC_MATRIX_BACKEND(channel));
 
     /* Apply pre_receive hook output if any */
     if (hook_output != NULL) {
@@ -9972,12 +9799,12 @@ app_send_reply(
     }
 
     /* Resolve @name mentions in the response body for Matrix channels */
-    if (LC_IS_MATRIX_CHANNEL(channel)) {
+    if (LC_IS_MATRIX_BACKEND(channel)) {
         g_autoptr(GPtrArray) user_ids = NULL;
         guint mi;
 
-        user_ids = lc_matrix_channel_resolve_mentions_in_room(
-            LC_MATRIX_CHANNEL(channel),
+        user_ids = lc_matrix_backend_resolve_mentions_in_room(
+            LC_MATRIX_BACKEND(channel),
             data->room_id,
             lc_outbound_message_get_body(outbound)
         );
