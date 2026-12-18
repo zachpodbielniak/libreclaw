@@ -64,6 +64,7 @@ All of =channels.matrix= keeps its meaning ([[file:configuration.org::*=channels
 | =backend= | =libsoup=, =matrix-glib= | =libsoup= | Which implementation. Anything else is refused (=LC_ERROR_CONFIG_INVALID=), not taken for the default. |
 | =encryption= | boolean | =false= | Read and write encrypted rooms. Implies =backend: matrix-glib=. |
 | =encryption_share= | =verified=, =cross_signed=, =all= | =verified= | Which devices receive the room keys of what the bot says: devices the bot verified (matrix-glib's strict default), also devices their owner cross-signed, or every device that is not blocked. A typo is refused, never widened. The one key for this policy: parsed by =lc_matrix_crypto_state_policy_from_config()= (see [[file:matrix-crypto-state.org::*Key-sharing policy][Key-sharing policy]]). |
+| =encryption_accept= | =verified=, =unverified= | =verified= | Which decrypted messages are read at all (VENTURE #589). =verified=: only those matrix-glib authenticated as sent by a verified device of the sender. =unverified=: also those from a device the sender lists that nobody verified, handed on *untrusted* --- answered, but never granted a command allow list or the guardian whitelist. A typo is refused, never widened. Read when the channel is built. See [[*Who sent it][Who sent it]]. |
 | =device_id= | string | from =/account/whoami= | The device the access token belongs to. Normally not needed. |
 
 With =encryption: true= the agent's state lives in =<state_dir>/agents/<agent.name>/matrix/=, where =state_dir= is =session.persist_dir= (else the configuration file's directory), made absolute (=~= expanded) --- =lc_matrix_glib_crypto_state_location()=, which =matrix-forget= uses too. Without a state directory and an agent name the channel refuses to connect: keys that vanish at every restart make a new device each time, which every member of every room would have to trust again.
@@ -88,8 +89,11 @@ channels:
     access_token_file: ~/.config/libreclaw/matrix-token.yaml
     encryption: true
     encryption_share: cross_signed
+    encryption_accept: verified   # the default
     require_mention: true
 #+end_src
+
+*Verifying the people the agent listens to.* With the defaults (=encryption_share: verified=, =encryption_accept: verified=) the agent reads and writes to nobody until their devices are verified (or cross-signed by a user identity the agent trusts) in its crypto state. libreclaw has no verification flow of its own yet; until it has, an agent that must talk to people whose devices it has not verified needs =encryption_share: all= and =encryption_accept: unverified=, and then those people's messages are answered but carry no authority: nobody in an encrypted room can use =!sessions=, =!subagent= and the rest from an unverified device.
 
 * How it works
 
@@ -127,10 +131,41 @@ A second connect while connecting or connected is refused (=LC_ERROR_CHANNEL_CON
    - its *room key*: an encrypted event that has not decrypted yet holds its room until =MatrixEncryptedEvent:decrypted= is notified, at most 60 s, then is given up on with a warning;
    - its *reply context*: the replied-to event from the timeline (no request) or =GET /context=; a failure hands the reply on with its own body;
    - its *attachment*: downloaded (decrypted when the content carries =file=) and written to the attachments tmpdir on a worker; over =max_size=, attached by URL only.
-4. The filters run on the head, on the *decrypted* event: rooms, own messages, =m.notice=, empty or invisible bodies, =bot_users= / =max_bot_replies=, =require_mention= (full id, =@localpart=, =m.mentions=; a reply fallback stripped first; for an encrypted event also the account's push rules, highlight except =@room=), the smart reply.
-5. =::message-received=, one per event: one turn per message. The channel never raises typing; LcApp does when it drains a message into a turn.
+4. Who sent it (see [[*Who sent it][Who sent it]]): in an encrypted room a plaintext event, or one whose key does not authenticate its sender, is dropped; one from an unverified device is dropped, or with =encryption_accept: unverified= handed on untrusted.
+5. The filters run on the head, on the *decrypted* event: rooms, own messages, =m.notice=, empty or invisible bodies, =bot_users= / =max_bot_replies=, =require_mention= (full id, =@localpart=, =m.mentions=; a reply fallback stripped first; for an encrypted event also the account's push rules, highlight except =@room=), the smart reply.
+6. =::message-received=, one per event: one turn per message. The channel never raises typing; LcApp does when it drains a message into a turn.
 
-Reactions are read from the target's =MatrixReactionSummary= when matrix-glib re-announces the target's row: a key a sender added is a reaction, one that went away was taken back.
+Reactions are read from the target's =MatrixReactionSummary= when matrix-glib re-announces the target's row: a key a sender added is a reaction, one that went away was taken back.  Each is judged by its own event first (see [[*Who sent it][Who sent it]]).
+
+** Who sent it
+<<Who sent it>>
+
+VENTURE #589.  In an encrypted room the homeserver is trusted with availability and metadata, never with authority.  It can still write two kinds of event under any of its users' names: a *plaintext* event (the client checks no federation signature), and real Megolm from a *device it added* to the user (it answers =/keys/query= with one, and shares a room key from it over Olm).  The sender string of either is whatever the server chose, and LcApp grants =!subagent= (a shell command), =!switch_session= and the rest by that string.
+
+So before any filter reads it, each event is judged (=event_trust()=):
+
+| The event | Default (=encryption_accept: verified=) | =encryption_accept: unverified= |
+|-----------+-----------------------------------------+---------------------------------|
+| any event in a room that is not encrypted | handed on, trusted | handed on, trusted |
+| not encrypted, in an encrypted room (matrix-glib's sticky state) | dropped | dropped |
+| decrypted, =MATRIX_EVENT_VERIFICATION_VERIFIED= | handed on, trusted | handed on, trusted |
+| decrypted, =UNVERIFIED_DEVICE= (a device the sender lists, nobody verified) | dropped | handed on, *untrusted* |
+| decrypted, =UNKNOWN_DEVICE= (the key is no listed device's) | dropped | dropped |
+| decrypted, =UNTRUSTED_FORWARDED= (a forwarded or backed-up key) | dropped | dropped |
+| =PENDING=, =UNDECRYPTABLE= (no plaintext) | dropped | dropped |
+
+Those are every value =matrix_encrypted_event_get_verification()= returns in matrix-glib v0.21.0.  A drop is logged at debug level by event id and room only: the rest of such an event is the server's text.  A room not known to the client counts as encrypted.
+
+=UNKNOWN_DEVICE= is never a key that simply arrived before the device list: matrix-glib holds an Olm message from a device it does not list yet while the sender's list is outdated, and drops it (with a security warning) when the list is current and still lacks it.  A device added after the bot last fetched the list is therefore unreadable until the next =device_lists= change is processed; that is matrix-glib's behaviour, unchanged here.
+
+"Untrusted" is a flag on the message, =lc_inbound_message_set_sender_trusted()= (Since 0.41.0, trusted by default so every other channel behaves as before).  LcApp's =is_user_allowed_for()= takes the message, not the sender id, and refuses an untrusted one for every list (=session=, =messages=, =subagent=); the guardian whitelist (=$OVERRIDE(guardian=off)=) refuses it too; =!help= lists only what the sender may run.  Copies and derived messages (the pre_receive hooks' new body) keep the flag.  A plugin command handler gets the message and can read the flag; one that checks a sender id without it trusts the transport.  Config-defined =commands= are not gated by sender at all, as before: anyone whose message is answered may run them.
+
+The same verdict applies to:
+
+- *reactions*: each sender's reaction is judged by its own =m.reaction= event (=matrix_reaction_summary_get_reaction_event_id()=, =matrix_timeline_lookup_event()=); a dropped one is not reported, an untrusted one is reported with =lc_inbound_reaction_set_sender_trusted(FALSE)=, and the wake LcApp makes from it is an untrusted message.  A removal in an encrypted room is reported untrusted: redactions are not encrypted and the server can strip an event itself, so who took a reaction back cannot be told (a removal wakes nobody);
+- *reply context*: a replied-to event that would be dropped is left out of the quote rather than put in somebody's mouth.
+
+*Plain rooms, and the libsoup channel.* Without encryption there is nothing but the homeserver to say who sent an event, so its word is taken, exactly as before; the libsoup channel (which cannot read encrypted rooms at all) does the same everywhere.  Anybody who can make the homeserver lie can run privileged commands there: use an encrypted room for an agent whose allow lists matter.
 
 ** Outbound
 
@@ -180,6 +215,8 @@ Attachments first, one at a time --- loaded, uploaded (encrypted in an encrypted
 
 New with this channel: =/mg-channel/connect/no-token-refused=, =wrong-account-refused=, =/mg-channel/inbound/initial-sync-is-history=, =one-turn-per-message=, =/mg-channel/send/typing= (typing only when asked, never on receipt), =/mg-channel/inject-route=, =/mg-channel/factory=, and the encrypted rooms: =/mg-channel/e2ee/receive-and-mention= (decrypted before the filters; =require_mention= by body, by =m.mentions= and by push rule; no plaintext on the wire), =e2ee/send= (the reply is =m.room.encrypted= and the other device reads it), =e2ee/late-key=, =e2ee/key-never-comes=, =e2ee/restart-keeps-device= (a restart on the real crypto state is the same device --- same identity key, no new key upload --- and reads a message sent while it was stopped with the room key it had before; the device is named once), =e2ee/needs-state=, =e2ee/plaintext-never-sent=.
 
+Who sent it (#589): the encrypted-room tests run with Alice's device verified by the bot (=bot_trust()=, =matrix_crypto_machine_set_device_local_trust()=), as the default requires.  =/mg-channel/e2ee/trust/plaintext-dropped= (a plaintext =!subagent= under Alice's name in the encrypted room is never handed on; her encrypted message after it is, trusted), =trust/unverified-dropped= (a second device the homeserver added to Alice sends real Megolm: dropped under =verified=), =trust/unverified-accepted-untrusted= (the same under =unverified=: handed on with the sender untrusted, so it decrypted and the drop above is the verdict), =trust/reactions= (a plaintext =m.reaction= in the encrypted room is not reported; Alice's encrypted one is, trusted), and =/mg-channel/factory= (=encryption_accept: unverified= taken, a typo refused).  =e2ee/key-never-comes= now sends its "the room goes on" message from a second verified device of Alice's: the plaintext it used to push is dropped.  =tests/test-sender-trust.c= (every build) runs an embedded =LcApp=: the owner, trusted, gets =!sessions=, =!messages= and =!subagent=; the same id untrusted gets nothing, and =!help= lists none of them.
+
 =tests/test-matrix-forget.sh= (=make test= with =MATRIX_GLIB=1=): =libreclaw matrix-forget= without =--yes= deletes nothing; with it, the agent's =matrix/= directory is gone and another agent's is left.
 
 =tests/test-matrix-backend.c= (every build): the libsoup channel by default, the refusal without a factory (=encryption= and =backend=), an unknown =backend= refused, an installed factory used, a reload through the interface, and an embedded =LcApp= that starts without its Matrix channel and logs why.
@@ -187,5 +224,6 @@ New with this channel: =/mg-channel/connect/no-token-refused=, =wrong-account-re
 ** Known differences
 
 - *Push rules only on encrypted events.* In a plain room the libsoup channel's rules alone decide a mention, as before. The server-default push rules highlight the bare localpart as a word (=.m.rule.contains_user_name=), and a bot called =bot= would otherwise answer every sentence containing "bot". In an encrypted room the server cannot evaluate push rules, so the channel does, on the decrypted text.
+- *Plaintext in an encrypted room is dropped* (#589), where the libsoup channel answers it.  So is a message from a device the bot has not verified, unless =encryption_accept: unverified=.
 - *=@localpart= is matched as a prefix*, as in the libsoup channel: =@botty= counts as a mention of =@bot=. Inherited, not changed here.
 - *Undelivered events across a restart*: see above.
