@@ -15,6 +15,7 @@
 #include "lc-skill-cli.h"
 #include "lc-subagent-cli.h"
 #include "lc-subagent-run.h"
+#include "lc-matrix-verify.h"
 
 /* The matrix-glib channel exists only in this executable (VENTURE #472). */
 #ifdef LC_HAVE_MATRIX_GLIB
@@ -495,6 +496,11 @@ main(
 #ifdef LC_HAVE_MATRIX_GLIB
     if (argc >= 2 && g_str_equal(argv[1], "matrix-forget"))
         return matrix_forget_run(argc - 1, argv + 1);
+    if (argc >= 2 && g_str_equal(argv[1], "matrix-verify")) {
+        /* The same channel LcApp would build, and nothing else. */
+        lc_matrix_glib_register();
+        return lc_matrix_verify_run(argc - 1, argv + 1);
+    }
 #endif
 
     context = g_option_context_new("- LibreClaw AI agent gateway");
@@ -511,6 +517,8 @@ main(
 #ifdef LC_HAVE_MATRIX_GLIB
         "  libreclaw matrix-forget -c config.yaml --yes\n"
         "                                      Delete the agent's Matrix encryption state\n"
+        "  libreclaw matrix-verify -c config.yaml [--user U [--device D]] [--bootstrap]\n"
+        "                                      Verify the agent's Matrix device (emoji)\n"
 #endif
         "\n"
         "Examples:\n"

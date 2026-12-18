@@ -232,7 +232,7 @@ The encrypted channel keeps each agent's Matrix state (SQLCipher store, sealed s
 | =channels.matrix.encryption_accept=  | =unverified=   | Which decrypted messages are read: =unverified= (the default: unverified devices are answered, but their sender is never trusted --- no built-in =!= command, no config =commands:=, no plugin command unless it opts in, no =$ OVERRIDE=) or =verified= (strict: only a sender authenticated by a verified device). Plaintext in an encrypted room is always dropped. Anything else is refused. |
 | =channels.matrix.device_id=          | from token | The device the access token belongs to, when the homeserver's =whoami= does not name one.          |
 
-Deleting an agent must also delete this state: =libreclaw matrix-forget -c <config> --yes= (the agent stopped). Layout, key handling, the secret file format and the API are in [[file:matrix-crypto-state.org][matrix-crypto-state.org]].
+People's devices are verified from the agent's side with =libreclaw matrix-verify -c <config>= (the agent stopped) or from clawtilla over the link (VENTURE #595; [[file:matrix-glib-channel.org::*Device verification (VENTURE #595)][matrix-glib-channel.org]]). Deleting an agent must also delete this state: =libreclaw matrix-forget -c <config> --yes= (the agent stopped). Layout, key handling, the secret file format and the API are in [[file:matrix-crypto-state.org][matrix-crypto-state.org]].
 
 *** Example: Full Matrix Setup
 #+begin_src yaml

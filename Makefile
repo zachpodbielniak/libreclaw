@@ -734,7 +734,7 @@ $(LIB_STATIC): $(LIB_OBJECTS) $(MCP_GLIB_STATIC) | $(OUTDIR)
 .PHONY: binary
 binary: $(BIN_TARGET)
 
-CLI_SOURCES = clients/cli/main.c clients/cli/lc-hatch.c clients/cli/lc-audit.c clients/cli/lc-migrate.c clients/cli/lc-subagent-cli.c clients/cli/lc-subagent-run.c clients/cli/lc-usage.c clients/cli/lc-skill-cli.c
+CLI_SOURCES = clients/cli/main.c clients/cli/lc-hatch.c clients/cli/lc-audit.c clients/cli/lc-migrate.c clients/cli/lc-subagent-cli.c clients/cli/lc-subagent-run.c clients/cli/lc-usage.c clients/cli/lc-skill-cli.c clients/cli/lc-matrix-verify.c
 
 # Embed data/default-config.yaml into a generated C header at build time.
 # The awk script escapes backslashes and double-quotes, then wraps each line

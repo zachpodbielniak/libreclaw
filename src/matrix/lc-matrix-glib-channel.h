@@ -161,6 +161,44 @@ lc_matrix_glib_channel_resolve_mentions_in_room(
 );
 
 /**
+ * lc_matrix_glib_channel_shutdown_async:
+ * @self: the channel
+ * @cancellable: (nullable): a #GCancellable
+ * @callback: called once the channel is down and its store written
+ * @user_data: data for @callback
+ *
+ * Disconnects, then waits -- on matrix-glib's store thread, never here
+ * -- until every write the agent's crypto store has queued is on disk,
+ * what stopping encryption saved included.  matrix-glib's store writes
+ * through a detached thread, so a process that exits right after a
+ * disconnect can lose its last writes; a one-shot command
+ * (`libreclaw matrix-verify`, VENTURE #595) ends with this instead.
+ * Without a crypto state it completes at once.
+ */
+void
+lc_matrix_glib_channel_shutdown_async(
+    LcMatrixGlibChannel *self,
+    GCancellable        *cancellable,
+    GAsyncReadyCallback  callback,
+    gpointer             user_data
+);
+
+/**
+ * lc_matrix_glib_channel_shutdown_finish:
+ * @self: the channel
+ * @result: the result
+ * @error: return location for a #GError
+ *
+ * Returns: %FALSE when a store write failed
+ */
+gboolean
+lc_matrix_glib_channel_shutdown_finish(
+    LcMatrixGlibChannel *self,
+    GAsyncResult        *result,
+    GError             **error
+);
+
+/**
  * lc_matrix_glib_channel_new_from_config:
  * @config: the loaded configuration
  * @config_path: (nullable): the configuration file

@@ -60,8 +60,11 @@
 #include "util/lc-text-transform.h"
 
 #include <yaml-glib.h>
+#include <glib/gstdio.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <string.h>
+#include <unistd.h>
 
 /* How long one typing notice lasts at the homeserver. */
 #define TYPING_TIMEOUT_MS          (30000)
@@ -85,6 +88,9 @@ static guint decrypt_wait_ms = DECRYPT_WAIT_MS_DEFAULT;
 
 static void lc_matrix_glib_channel_iface_init(LcChannelInterface *iface);
 static void lc_matrix_glib_channel_backend_init(LcMatrixBackendInterface *iface);
+static void lc_matrix_glib_channel_verifier_init(LcDeviceVerifierInterface *iface);
+static void verify_attach(LcMatrixGlibChannel *self);
+static void verify_detach(LcMatrixGlibChannel *self, const gchar *reason);
 
 typedef struct _InItem InItem;
 typedef struct _SendJob SendJob;
@@ -158,13 +164,22 @@ struct _LcMatrixGlibChannel
 
     /* Sends not finished yet: SendJob. */
     GList               *sends;
+
+    /* Device verification (VENTURE #595): flow id -> VerifyFlow. */
+    GHashTable          *flows;
+    guint64              flow_serial;      /* opening order */
+    gulong               verify_request_id;
+    guint                flow_purge_id;    /* lc_source token */
+    gboolean             bootstrapping;    /* one bootstrap at a time */
 };
 
 G_DEFINE_FINAL_TYPE_WITH_CODE(
     LcMatrixGlibChannel, lc_matrix_glib_channel, G_TYPE_OBJECT,
     G_IMPLEMENT_INTERFACE(LC_TYPE_CHANNEL, lc_matrix_glib_channel_iface_init)
     G_IMPLEMENT_INTERFACE(LC_TYPE_MATRIX_BACKEND,
-                          lc_matrix_glib_channel_backend_init))
+                          lc_matrix_glib_channel_backend_init)
+    G_IMPLEMENT_INTERFACE(LC_TYPE_DEVICE_VERIFIER,
+                          lc_matrix_glib_channel_verifier_init))
 
 /* ========================================================================= */
 /* Text helpers                                                              */
@@ -3375,6 +3390,7 @@ connect_complete(GTask *task)
     self->crypto_state = g_steal_pointer(&cd->crypto_state);
     self->provider = g_object_ref(matrix_client_get_sync_provider(
                                       self->client));
+    verify_attach(self);
 
     self->room_added_id = g_signal_connect(self->client, "room-added",
                                            G_CALLBACK(on_room_added), self);
@@ -3603,6 +3619,9 @@ teardown(
         g_cancellable_cancel(self->device_name_cancellable);
     g_clear_object(&self->device_name_cancellable);
 
+    /* Open verifications end with the machine: reported cancelled. */
+    verify_detach(self, reason);
+
     if (self->machine != NULL)
         matrix_crypto_machine_stop(self->machine);
     g_clear_object(&self->machine);
@@ -3688,6 +3707,1121 @@ lc_matrix_glib_channel_iface_init(LcChannelInterface *iface)
 }
 
 /* ========================================================================= */
+/* Device verification (VENTURE #595)                                        */
+/*                                                                           */
+/* matrix-glib does the protocol: requests, SAS, the MACs, cross-signing and */
+/* secret storage, and keeps every verdict in the agent's store.  What is    */
+/* here is the operator's side of it, as LcDeviceVerifier: each flow gets an */
+/* id of ours (the protocol's transaction id is the other side's choice),    */
+/* its states are reported as snapshots that carry only what SAS shows, and  */
+/* the operator's answers are applied.  Nothing here reads or writes a file  */
+/* on this thread: the recovery key is written on a worker.                  */
+/* ========================================================================= */
+
+/* The most flows open at once; more incoming requests are cancelled, so
+ * anybody who can send the agent a to-device message cannot pile them up. */
+#define VERIFY_MAX_FLOWS   (16)
+
+/* The recovery key's file, in the agent's crypto state directory. */
+#define RECOVERY_KEY_FILE  "recovery-key"
+
+typedef struct {
+    LcMatrixGlibChannel       *self;        /* owns the flow (self->flows) */
+    gchar                     *id;
+    MatrixVerificationRequest *request;
+    gulong                     state_id;
+    guint64                    serial;
+    gboolean                   sas_started;
+    gboolean                   final;       /* done or cancelled reported */
+    gint                       reported;    /* LcVerificationState, -1 none */
+} VerifyFlow;
+
+static void
+verify_flow_free(gpointer data)
+{
+    VerifyFlow *flow = data;
+
+    if (flow->state_id != 0)
+        g_signal_handler_disconnect(flow->request, flow->state_id);
+    g_object_unref(flow->request);
+    g_free(flow->id);
+    g_free(flow);
+}
+
+/* matrix-glib's states, as an operator sees them. */
+static LcVerificationState
+verify_map_state(MatrixVerificationState state)
+{
+    switch (state) {
+    case MATRIX_VERIFICATION_STATE_REQUESTED:
+        return LC_VERIFICATION_STATE_REQUESTED;
+    case MATRIX_VERIFICATION_STATE_READY:
+        return LC_VERIFICATION_STATE_READY;
+    case MATRIX_VERIFICATION_STATE_KEYS_EXCHANGED:
+        return LC_VERIFICATION_STATE_SAS;
+    case MATRIX_VERIFICATION_STATE_CONFIRMED:
+        return LC_VERIFICATION_STATE_CONFIRMED;
+    case MATRIX_VERIFICATION_STATE_DONE:
+        return LC_VERIFICATION_STATE_DONE;
+    case MATRIX_VERIFICATION_STATE_CANCELLED:
+        return LC_VERIFICATION_STATE_CANCELLED;
+    case MATRIX_VERIFICATION_STATE_STARTED:
+    case MATRIX_VERIFICATION_STATE_RECIPROCATED:
+    default:
+        return LC_VERIFICATION_STATE_STARTED;
+    }
+}
+
+/*
+ * verify_snapshot:
+ *
+ * What one flow looks like now.  The emoji, their names and the
+ * decimals once the keys are exchanged; the cancellation's code and
+ * words (sanitised by matrix-glib) once it ended.  No key, no
+ * commitment, no MAC: only what both people compare.
+ */
+static LcVerification *
+verify_snapshot(
+    VerifyFlow          *flow,
+    LcVerificationState  state
+){
+    MatrixVerificationRequest *req = flow->request;
+    LcVerification *v;
+    const gchar *other;
+
+    other = matrix_verification_request_get_other_user_id(req);
+    v = lc_verification_new(flow->id, "matrix", state,
+                            other != NULL ? other : "",
+                            matrix_verification_request_get_other_device_id(
+                                req),
+                            matrix_verification_request_get_room_id(req),
+                            matrix_verification_request_is_we_started(req));
+
+    if (state == LC_VERIFICATION_STATE_SAS ||
+        state == LC_VERIFICATION_STATE_CONFIRMED) {
+        g_auto(GStrv) symbols = NULL;
+        g_auto(GStrv) names = NULL;
+        guint16 decimals[LC_VERIFICATION_SAS_DECIMAL_COUNT];
+        gboolean have_decimals;
+
+        symbols = matrix_verification_request_get_sas_emoji(req);
+        names = matrix_verification_request_get_sas_emoji_descriptions(req);
+        have_decimals = matrix_verification_request_get_sas_decimals(
+            req, &decimals[0], &decimals[1], &decimals[2]);
+        if (symbols != NULL && names != NULL &&
+            g_strv_length(symbols) == LC_VERIFICATION_SAS_EMOJI_COUNT &&
+            g_strv_length(names) == LC_VERIFICATION_SAS_EMOJI_COUNT)
+            lc_verification_set_sas(v, (const gchar *const *)symbols,
+                                    (const gchar *const *)names,
+                                    have_decimals ? decimals : NULL);
+    }
+
+    if (state == LC_VERIFICATION_STATE_CANCELLED)
+        lc_verification_set_cancelled(
+            v, matrix_verification_request_get_cancel_code(req),
+            matrix_verification_request_get_cancel_reason(req));
+    return v;
+}
+
+/* Drops the flows that have ended; their final snapshot went out. */
+static gboolean
+verify_purge(gpointer user_data)
+{
+    LcMatrixGlibChannel *self = user_data;
+    GHashTableIter iter;
+    gpointer value;
+
+    self->flow_purge_id = 0;
+    g_hash_table_iter_init(&iter, self->flows);
+    while (g_hash_table_iter_next(&iter, NULL, &value)) {
+        VerifyFlow *flow = value;
+
+        if (flow->final)
+            g_hash_table_iter_remove(&iter);
+    }
+    return G_SOURCE_REMOVE;
+}
+
+/*
+ * verify_report:
+ *
+ * Emits ::verification-changed when the flow's state is not the one last
+ * reported.  A flow that ended is marked final at once (no decision
+ * reaches it any more) and dropped from an idle: it may be reported from
+ * inside its own request's notify, which must not lose its last
+ * reference there.
+ */
+static void
+verify_report(VerifyFlow *flow)
+{
+    LcMatrixGlibChannel *self = flow->self;
+    g_autoptr(LcVerification) v = NULL;
+    LcVerificationState state;
+
+    if (flow->final)
+        return;
+    state = verify_map_state(
+        matrix_verification_request_get_state(flow->request));
+    if ((gint)state == flow->reported)
+        return;
+
+    flow->reported = (gint)state;
+    v = verify_snapshot(flow, state);
+    if (lc_verification_is_final(v)) {
+        flow->final = TRUE;
+        if (self->flow_purge_id == 0)
+            self->flow_purge_id = lc_idle_add(verify_purge, self);
+        g_info("matrix-glib: verification %s with %s %s %s",
+               flow->id, lc_verification_get_other_user_id(v),
+               lc_verification_get_other_device_id(v) != NULL ?
+                   lc_verification_get_other_device_id(v) : "(any device)",
+               state == LC_VERIFICATION_STATE_DONE ? "done" : "cancelled");
+    }
+    g_signal_emit_by_name(self, "verification-changed", v);
+}
+
+/* What starts SAS once a flow is ready: the flow by id, weakly. */
+typedef struct {
+    GWeakRef  channel;
+    gchar    *id;
+} VerifyStart;
+
+static void
+verify_start_free(VerifyStart *vs)
+{
+    g_weak_ref_clear(&vs->channel);
+    g_free(vs->id);
+    g_free(vs);
+}
+
+/*
+ * The short authentication string, started by whichever side is ready
+ * first (both starting is resolved by the protocol: the smaller user id
+ * wins).  Run from an idle, never from the request's own notify: a
+ * `start` queued from inside matrix-glib's state change could leave
+ * ahead of the `ready` that change is still sending.
+ */
+static gboolean
+verify_start_sas_idle(gpointer user_data)
+{
+    VerifyStart *vs = user_data;
+    g_autoptr(LcMatrixGlibChannel) self = NULL;
+    g_autoptr(GError) error = NULL;
+    VerifyFlow *flow;
+
+    self = g_weak_ref_get(&vs->channel);
+    flow = (self != NULL) ? g_hash_table_lookup(self->flows, vs->id) : NULL;
+    if (flow != NULL && !flow->final &&
+        matrix_verification_request_get_state(flow->request) ==
+            MATRIX_VERIFICATION_STATE_READY &&
+        !matrix_verification_request_start_sas(flow->request, &error)) {
+        g_message("matrix-glib: verification %s could not start SAS: %s; "
+                  "cancelling it", flow->id, error->message);
+        matrix_verification_request_cancel(flow->request);
+    }
+    verify_start_free(vs);
+    return G_SOURCE_REMOVE;
+}
+
+static void
+on_flow_state(
+    GObject    *object,
+    GParamSpec *pspec,
+    gpointer    user_data
+){
+    VerifyFlow *flow = user_data;
+
+    (void)object;
+    (void)pspec;
+
+    if (flow->final)
+        return;
+
+    if (matrix_verification_request_get_state(flow->request) ==
+            MATRIX_VERIFICATION_STATE_READY && !flow->sas_started) {
+        VerifyStart *vs = g_new0(VerifyStart, 1);
+
+        flow->sas_started = TRUE;
+        g_weak_ref_init(&vs->channel, flow->self);
+        vs->id = g_strdup(flow->id);
+        lc_idle_add(verify_start_sas_idle, vs);
+    }
+    verify_report(flow);
+}
+
+/* The flows not ended yet. */
+static guint
+verify_open_count(LcMatrixGlibChannel *self)
+{
+    GHashTableIter iter;
+    gpointer value;
+    guint n = 0;
+
+    g_hash_table_iter_init(&iter, self->flows);
+    while (g_hash_table_iter_next(&iter, NULL, &value))
+        if (!((VerifyFlow *)value)->final)
+            n++;
+    return n;
+}
+
+/* Takes @request in as a flow of ours and reports it. */
+static VerifyFlow *
+verify_flow_add(
+    LcMatrixGlibChannel       *self,
+    MatrixVerificationRequest *request
+){
+    VerifyFlow *flow;
+
+    flow = g_new0(VerifyFlow, 1);
+    flow->self = self;
+    flow->id = g_uuid_string_random();
+    flow->request = g_object_ref(request);
+    flow->serial = ++self->flow_serial;
+    flow->reported = -1;
+    flow->state_id = g_signal_connect(request, "notify::state",
+                                      G_CALLBACK(on_flow_state), flow);
+    g_hash_table_insert(self->flows, flow->id, flow);
+
+    /* A flow can come in already READY (both sides asked at once). */
+    on_flow_state(G_OBJECT(request), NULL, flow);
+    if (!flow->final && flow->reported < 0)
+        verify_report(flow);
+    return flow;
+}
+
+/*
+ * MatrixCryptoMachine::verification-request: somebody asks to verify the
+ * agent's device (to-device, or in a room).  Nothing is accepted here:
+ * the operator answers with LC_VERIFICATION_DECISION_ACCEPT.
+ */
+static void
+on_verification_request(
+    MatrixCryptoMachine       *machine,
+    MatrixVerificationRequest *request,
+    gpointer                   user_data
+){
+    LcMatrixGlibChannel *self = user_data;
+
+    (void)machine;
+
+    if (verify_open_count(self) >= VERIFY_MAX_FLOWS) {
+        g_message("matrix-glib: %u verifications are open; cancelling a "
+                  "new one from %s", VERIFY_MAX_FLOWS,
+                  matrix_verification_request_get_other_user_id(request));
+        matrix_verification_request_cancel(request);
+        return;
+    }
+    verify_flow_add(self, request);
+}
+
+/* At connect: incoming requests start flows. */
+static void
+verify_attach(LcMatrixGlibChannel *self)
+{
+    if (self->machine == NULL)
+        return;
+    self->verify_request_id = g_signal_connect(
+        self->machine, "verification-request",
+        G_CALLBACK(on_verification_request), self);
+}
+
+/*
+ * At disconnect: every open flow is reported cancelled (matrix-glib's
+ * flows end with its machine) and forgotten.
+ */
+static void
+verify_detach(
+    LcMatrixGlibChannel *self,
+    const gchar         *reason
+){
+    GHashTableIter iter;
+    gpointer value;
+
+    if (self->machine != NULL && self->verify_request_id != 0)
+        g_signal_handler_disconnect(self->machine, self->verify_request_id);
+    self->verify_request_id = 0;
+    lc_source_remove(self->flow_purge_id);
+    self->flow_purge_id = 0;
+
+    g_hash_table_iter_init(&iter, self->flows);
+    while (g_hash_table_iter_next(&iter, NULL, &value)) {
+        VerifyFlow *flow = value;
+
+        if (!flow->final) {
+            g_autoptr(LcVerification) v = NULL;
+
+            g_signal_handler_disconnect(flow->request, flow->state_id);
+            flow->state_id = 0;
+            flow->final = TRUE;
+            v = verify_snapshot(flow, LC_VERIFICATION_STATE_CANCELLED);
+            lc_verification_set_cancelled(v, "lc.disconnected", reason);
+            g_signal_emit_by_name(self, "verification-changed", v);
+        }
+    }
+    g_hash_table_remove_all(self->flows);
+}
+
+static GPtrArray *
+verify_list(LcDeviceVerifier *verifier)
+{
+    LcMatrixGlibChannel *self = LC_MATRIX_GLIB_CHANNEL(verifier);
+    g_autoptr(GPtrArray) flows = g_ptr_array_new();
+    GPtrArray *out;
+    GHashTableIter iter;
+    gpointer value;
+    guint i;
+    guint j;
+
+    g_hash_table_iter_init(&iter, self->flows);
+    while (g_hash_table_iter_next(&iter, NULL, &value))
+        if (!((VerifyFlow *)value)->final)
+            g_ptr_array_add(flows, value);
+
+    /* Oldest first: insertion sort on the opening serial (a few flows). */
+    for (i = 1; i < flows->len; i++) {
+        for (j = i; j > 0 &&
+                    ((VerifyFlow *)flows->pdata[j - 1])->serial >
+                    ((VerifyFlow *)flows->pdata[j])->serial; j--) {
+            gpointer tmp = flows->pdata[j];
+
+            flows->pdata[j] = flows->pdata[j - 1];
+            flows->pdata[j - 1] = tmp;
+        }
+    }
+
+    out = g_ptr_array_new_with_free_func(g_object_unref);
+    for (i = 0; i < flows->len; i++) {
+        VerifyFlow *flow = flows->pdata[i];
+
+        g_ptr_array_add(out, verify_snapshot(
+            flow, verify_map_state(
+                      matrix_verification_request_get_state(flow->request))));
+    }
+    return out;
+}
+
+static gboolean
+verify_decide(
+    LcDeviceVerifier       *verifier,
+    const gchar            *id,
+    LcVerificationDecision  decision,
+    GError                **error
+){
+    LcMatrixGlibChannel *self = LC_MATRIX_GLIB_CHANNEL(verifier);
+    MatrixVerificationState state;
+    GError *local = NULL;
+    VerifyFlow *flow;
+
+    flow = g_hash_table_lookup(self->flows, id);
+    if (flow == NULL || flow->final) {
+        g_set_error(error, LC_VERIFICATION_ERROR,
+                    LC_VERIFICATION_ERROR_NOT_FOUND,
+                    "no open verification '%s'", id);
+        return FALSE;
+    }
+    state = matrix_verification_request_get_state(flow->request);
+
+    switch (decision) {
+    case LC_VERIFICATION_DECISION_ACCEPT:
+        if (state != MATRIX_VERIFICATION_STATE_REQUESTED ||
+            matrix_verification_request_is_we_started(flow->request))
+            break;
+        if (!matrix_verification_request_accept(flow->request, &local))
+            goto failed;
+        return TRUE;
+
+    case LC_VERIFICATION_DECISION_MATCH:
+        if (state != MATRIX_VERIFICATION_STATE_KEYS_EXCHANGED)
+            break;
+        g_info("matrix-glib: verification %s: the operator confirmed the "
+               "emoji", flow->id);
+        if (!matrix_verification_request_confirm_sas(flow->request, &local))
+            goto failed;
+        return TRUE;
+
+    case LC_VERIFICATION_DECISION_MISMATCH:
+        if (state != MATRIX_VERIFICATION_STATE_KEYS_EXCHANGED)
+            break;
+        g_info("matrix-glib: verification %s: the operator said the emoji "
+               "do not match", flow->id);
+        matrix_verification_request_mismatch_sas(flow->request);
+        return TRUE;
+
+    case LC_VERIFICATION_DECISION_CANCEL:
+        matrix_verification_request_cancel(flow->request);
+        return TRUE;
+
+    default:
+        g_set_error(error, LC_VERIFICATION_ERROR,
+                    LC_VERIFICATION_ERROR_INVALID,
+                    "unknown decision %d", (gint)decision);
+        return FALSE;
+    }
+
+    g_set_error(error, LC_VERIFICATION_ERROR,
+                LC_VERIFICATION_ERROR_WRONG_STATE,
+                "verification '%s' is %s; it does not take that decision",
+                id, lc_verification_state_to_string(verify_map_state(state)));
+    return FALSE;
+
+failed:
+    g_set_error(error, LC_VERIFICATION_ERROR, LC_VERIFICATION_ERROR_FAILED,
+                "verification '%s': %s", id, local->message);
+    g_clear_error(&local);
+    return FALSE;
+}
+
+/* A Matrix user id: "@local:server", one line, short. */
+static gboolean
+verify_user_id_ok(const gchar *user_id)
+{
+    return user_id != NULL && user_id[0] == '@' &&
+           strchr(user_id, ':') != NULL && strlen(user_id) <= 255 &&
+           strpbrk(user_id, " \t\r\n") == NULL &&
+           g_utf8_validate(user_id, -1, NULL);
+}
+
+/* A device id: non-empty, one line, short. */
+static gboolean
+verify_device_id_ok(const gchar *device_id)
+{
+    return device_id != NULL && device_id[0] != '\0' &&
+           strlen(device_id) <= 255 &&
+           strpbrk(device_id, " \t\r\n") == NULL &&
+           g_utf8_validate(device_id, -1, NULL);
+}
+
+/*
+ * The encrypted room both we and @user_id have joined with the fewest
+ * members -- a direct chat if there is one -- where an in-room request
+ * goes.  In memory: the client's rooms and their member lists.
+ */
+static MatrixRoom *
+verify_shared_room(
+    LcMatrixGlibChannel *self,
+    const gchar         *user_id
+){
+    GListModel *rooms = matrix_client_get_rooms(self->client);
+    MatrixRoom *best = NULL;
+    guint best_members = G_MAXUINT;
+    guint i;
+
+    for (i = 0; i < g_list_model_get_n_items(rooms); i++) {
+        g_autoptr(MatrixRoom) room = g_list_model_get_item(rooms, i);
+        MatrixRoomMember *member;
+        guint members;
+
+        if (!matrix_room_is_encrypted(room) ||
+            matrix_room_get_membership(room) != MATRIX_MEMBERSHIP_JOIN)
+            continue;
+        member = matrix_room_get_member(room, user_id);
+        if (member == NULL ||
+            matrix_room_member_get_membership(member) !=
+                MATRIX_MEMBERSHIP_JOIN)
+            continue;
+        members = matrix_room_get_joined_member_count(room);
+        if (best == NULL || members < best_members) {
+            g_clear_object(&best);
+            best = g_object_ref(room);
+            best_members = members;
+        }
+    }
+    return best;
+}
+
+typedef struct {
+    gchar               *user_id;
+    gchar               *device_id;
+    MatrixCryptoMachine *machine;    /* the one asked; stale if replaced */
+} VerifyStartData;
+
+static void
+verify_start_data_free(gpointer data)
+{
+    VerifyStartData *sd = data;
+
+    g_free(sd->user_id);
+    g_free(sd->device_id);
+    g_clear_object(&sd->machine);
+    g_free(sd);
+}
+
+static void
+on_verify_keys(
+    GObject      *source,
+    GAsyncResult *result,
+    gpointer      user_data
+){
+    g_autoptr(GTask) task = user_data;
+    LcMatrixGlibChannel *self = g_task_get_source_object(task);
+    VerifyStartData *sd = g_task_get_task_data(task);
+    g_autoptr(MatrixVerificationRequest) request = NULL;
+    g_autoptr(GError) error = NULL;
+    VerifyFlow *flow;
+
+    if (!matrix_crypto_machine_query_keys_finish(MATRIX_CRYPTO_MACHINE(source),
+                                                 result, &error)) {
+        g_task_return_new_error(task, LC_VERIFICATION_ERROR,
+                                LC_VERIFICATION_ERROR_FAILED,
+                                "could not fetch %s's devices: %s",
+                                sd->user_id, error->message);
+        return;
+    }
+    if (self->machine == NULL || self->machine != sd->machine) {
+        g_task_return_new_error(task, LC_VERIFICATION_ERROR,
+                                LC_VERIFICATION_ERROR_NOT_CONNECTED,
+                                "the Matrix channel disconnected");
+        return;
+    }
+    if (verify_open_count(self) >= VERIFY_MAX_FLOWS) {
+        g_task_return_new_error(task, LC_VERIFICATION_ERROR,
+                                LC_VERIFICATION_ERROR_BUSY,
+                                "%u verifications are already open",
+                                VERIFY_MAX_FLOWS);
+        return;
+    }
+
+    if (sd->device_id != NULL) {
+        /* One device, to-device: it must be one the user lists. */
+        if (matrix_crypto_machine_get_device(self->machine, sd->user_id,
+                                             sd->device_id) == NULL) {
+            g_task_return_new_error(task, LC_VERIFICATION_ERROR,
+                                    LC_VERIFICATION_ERROR_NOT_FOUND,
+                                    "%s lists no device %s", sd->user_id,
+                                    sd->device_id);
+            return;
+        }
+        request = matrix_crypto_machine_request_device_verification(
+            self->machine, sd->user_id, sd->device_id, &error);
+    } else {
+        g_autoptr(MatrixRoom) room = verify_shared_room(self, sd->user_id);
+
+        if (room == NULL) {
+            g_task_return_new_error(task, LC_VERIFICATION_ERROR,
+                                    LC_VERIFICATION_ERROR_NOT_FOUND,
+                                    "no encrypted room is shared with %s; "
+                                    "name one of their devices instead",
+                                    sd->user_id);
+            return;
+        }
+        request = matrix_crypto_machine_request_user_verification(
+            self->machine, room, sd->user_id, &error);
+    }
+    if (request == NULL) {
+        g_task_return_new_error(task, LC_VERIFICATION_ERROR,
+                                LC_VERIFICATION_ERROR_FAILED,
+                                "could not ask %s to verify: %s", sd->user_id,
+                                error != NULL ? error->message : "unknown");
+        return;
+    }
+
+    flow = verify_flow_add(self, request);
+    g_task_return_pointer(task,
+                          verify_snapshot(flow, verify_map_state(
+                              matrix_verification_request_get_state(
+                                  request))),
+                          g_object_unref);
+}
+
+static void
+verify_start_async(
+    LcDeviceVerifier   *verifier,
+    const gchar        *user_id,
+    const gchar        *device_id,
+    GCancellable       *cancellable,
+    GAsyncReadyCallback callback,
+    gpointer            user_data
+){
+    LcMatrixGlibChannel *self = LC_MATRIX_GLIB_CHANNEL(verifier);
+    VerifyStartData *sd;
+    GTask *task;
+    const gchar *users[2] = { NULL, NULL };
+
+    task = g_task_new(self, cancellable, callback, user_data);
+    g_task_set_source_tag(task, verify_start_async);
+
+    if (self->machine == NULL) {
+        g_task_return_new_error(task, LC_VERIFICATION_ERROR,
+                                LC_VERIFICATION_ERROR_NOT_CONNECTED,
+                                "the Matrix channel is not connected with "
+                                "encryption");
+        g_object_unref(task);
+        return;
+    }
+    if (!verify_user_id_ok(user_id) ||
+        (device_id != NULL && !verify_device_id_ok(device_id))) {
+        g_task_return_new_error(task, LC_VERIFICATION_ERROR,
+                                LC_VERIFICATION_ERROR_INVALID,
+                                "not a Matrix user id and device id");
+        g_object_unref(task);
+        return;
+    }
+    if (g_strcmp0(user_id, self->user_id) == 0 && device_id != NULL &&
+        g_strcmp0(device_id,
+                  matrix_crypto_machine_get_device_id(self->machine)) == 0) {
+        g_task_return_new_error(task, LC_VERIFICATION_ERROR,
+                                LC_VERIFICATION_ERROR_INVALID,
+                                "a device cannot verify itself");
+        g_object_unref(task);
+        return;
+    }
+
+    sd = g_new0(VerifyStartData, 1);
+    sd->user_id = g_strdup(user_id);
+    sd->device_id = g_strdup(device_id);
+    sd->machine = g_object_ref(self->machine);
+    g_task_set_task_data(task, sd, verify_start_data_free);
+
+    /* Their devices first: a device the machine does not list yet cannot
+     * be asked, and a flow needs its keys. */
+    users[0] = user_id;
+    matrix_crypto_machine_query_keys_async(self->machine, users, cancellable,
+                                           on_verify_keys, task);
+}
+
+static LcVerification *
+verify_start_finish(
+    LcDeviceVerifier *verifier,
+    GAsyncResult     *result,
+    GError          **error
+){
+    g_return_val_if_fail(g_task_is_valid(result, verifier), NULL);
+    return g_task_propagate_pointer(G_TASK(result), error);
+}
+
+/* ---- cross-signing bootstrap ---- */
+
+typedef struct {
+    gchar               *user_id;
+    gchar               *password;      /* wiped as soon as UIA is over */
+    gboolean             reset;
+    gchar               *directory;     /* the agent's crypto state */
+    gchar               *recovery_key;  /* secret: wiped at free */
+    gchar               *path;          /* where it was written */
+    MatrixCryptoMachine *machine;
+} BootData;
+
+static void
+boot_wipe_password(BootData *bd)
+{
+    lc_verification_secret_free(g_steal_pointer(&bd->password));
+}
+
+static void
+boot_data_free(gpointer data)
+{
+    BootData *bd = data;
+
+    boot_wipe_password(bd);
+    lc_verification_secret_free(bd->recovery_key);
+    g_free(bd->user_id);
+    g_free(bd->directory);
+    g_free(bd->path);
+    g_clear_object(&bd->machine);
+    g_free(bd);
+}
+
+/* Ends a bootstrap: the next one may start. */
+static void
+boot_return_error(
+    GTask  *task,
+    gint    code,
+    gchar  *message
+){
+    LcMatrixGlibChannel *self = g_task_get_source_object(task);
+    BootData *bd = g_task_get_task_data(task);
+
+    self->bootstrapping = FALSE;
+    boot_wipe_password(bd);
+    g_task_return_new_error(task, LC_VERIFICATION_ERROR, code, "%s", message);
+    g_free(message);
+}
+
+/*
+ * The homeserver's user-interactive authentication: the operator's
+ * password for m.login.password, and m.login.dummy where a server asks
+ * for nothing.  Anything else cannot be answered here (an SSO-only
+ * account has to bootstrap from a client that can do SSO).
+ */
+static JsonNode *
+boot_stage(
+    MatrixUia   *uia,
+    const gchar *stage,
+    gpointer     user_data
+){
+    BootData *bd = user_data;
+
+    if (g_strcmp0(stage, "m.login.password") == 0 && bd->password != NULL)
+        return matrix_uia_build_password_auth(uia, bd->user_id, bd->password);
+    if (g_strcmp0(stage, "m.login.dummy") == 0)
+        return matrix_uia_build_dummy_auth(uia);
+    g_message("matrix-glib: cross-signing bootstrap: the homeserver asks "
+              "for '%s', which this agent cannot do",
+              stage != NULL ? stage : "(none)");
+    return NULL;
+}
+
+/* Writes the recovery key, mode 0600, by a temporary file and rename. */
+static void
+boot_write_worker(
+    GTask        *task,
+    gpointer      source,
+    gpointer      task_data,
+    GCancellable *cancellable
+){
+    BootData *bd = task_data;
+    g_autofree gchar *tmp = NULL;
+    g_autofree gchar *path = NULL;
+    gchar *line;
+    gsize length;
+    gsize done = 0;
+    gint fd;
+    gint saved;
+
+    (void)source;
+    (void)cancellable;
+
+    path = g_build_filename(bd->directory, RECOVERY_KEY_FILE, NULL);
+    tmp = g_build_filename(bd->directory, "." RECOVERY_KEY_FILE ".XXXXXX",
+                           NULL);
+    fd = g_mkstemp_full(tmp, O_WRONLY | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (fd < 0) {
+        saved = errno;
+        g_task_return_new_error(task, G_IO_ERROR,
+                                g_io_error_from_errno(saved),
+                                "creating %s: %s", tmp, g_strerror(saved));
+        return;
+    }
+
+    line = g_strconcat(bd->recovery_key, "\n", NULL);
+    length = strlen(line);
+    while (done < length) {
+        gssize n = write(fd, line + done, length - done);
+
+        if (n < 0 && errno == EINTR)
+            continue;
+        if (n <= 0)
+            break;
+        done += (gsize)n;
+    }
+    saved = errno;
+    lc_verification_secret_free(line);
+
+    if (done != length || fsync(fd) != 0) {
+        saved = (done != length) ? saved : errno;
+        close(fd);
+        g_unlink(tmp);
+        g_task_return_new_error(task, G_IO_ERROR,
+                                g_io_error_from_errno(saved),
+                                "writing %s: %s", tmp, g_strerror(saved));
+        return;
+    }
+    if (close(fd) != 0 || g_rename(tmp, path) != 0) {
+        saved = errno;
+        g_unlink(tmp);
+        g_task_return_new_error(task, G_IO_ERROR,
+                                g_io_error_from_errno(saved),
+                                "saving %s: %s", path, g_strerror(saved));
+        return;
+    }
+    g_task_return_pointer(task, g_steal_pointer(&path), g_free);
+}
+
+static void
+on_boot_written(
+    GObject      *source,
+    GAsyncResult *result,
+    gpointer      user_data
+){
+    g_autoptr(GTask) task = user_data;
+    LcMatrixGlibChannel *self = g_task_get_source_object(task);
+    BootData *bd = g_task_get_task_data(task);
+    g_autoptr(GError) error = NULL;
+    gchar *path;
+
+    (void)source;
+
+    path = g_task_propagate_pointer(G_TASK(result), &error);
+    if (path == NULL) {
+        /* The keys exist now and this is the only copy of the recovery
+         * key: the operator still gets it, with the failure logged. */
+        g_message("matrix-glib: the recovery key could not be saved (%s); "
+                  "it is shown once and nowhere else",
+                  error != NULL ? error->message : "unknown error");
+    }
+    bd->path = path;
+    self->bootstrapping = FALSE;
+    g_info("matrix-glib: cross-signing bootstrapped for %s", bd->user_id);
+    g_task_return_pointer(task, g_steal_pointer(&bd->recovery_key),
+                          (GDestroyNotify)lc_verification_secret_free);
+}
+
+static void
+on_boot_storage(
+    GObject      *source,
+    GAsyncResult *result,
+    gpointer      user_data
+){
+    GTask *task = user_data;
+    BootData *bd = g_task_get_task_data(task);
+    g_autoptr(GError) error = NULL;
+    GTask *write;
+
+    bd->recovery_key = matrix_crypto_machine_create_secret_storage_finish(
+        MATRIX_CRYPTO_MACHINE(source), result, &error);
+    if (bd->recovery_key == NULL) {
+        boot_return_error(task, LC_VERIFICATION_ERROR_FAILED,
+                          g_strdup_printf("the cross-signing keys were made, "
+                                          "but secret storage failed: %s",
+                                          error != NULL ? error->message
+                                                        : "unknown error"));
+        g_object_unref(task);
+        return;
+    }
+
+    /* The file is written on a worker; the task data rides along. */
+    write = g_task_new(NULL, NULL, on_boot_written, task);
+    g_task_set_task_data(write, bd, NULL);
+    g_task_run_in_thread(write, boot_write_worker);
+    g_object_unref(write);
+}
+
+static void
+on_boot_signed(
+    GObject      *source,
+    GAsyncResult *result,
+    gpointer      user_data
+){
+    GTask *task = user_data;
+    BootData *bd = g_task_get_task_data(task);
+    g_autoptr(GError) error = NULL;
+
+    boot_wipe_password(bd);
+    if (!matrix_crypto_machine_bootstrap_cross_signing_finish(
+            MATRIX_CRYPTO_MACHINE(source), result, &error)) {
+        boot_return_error(task, LC_VERIFICATION_ERROR_FAILED,
+                          g_strdup_printf("cross-signing bootstrap failed: "
+                                          "%s", error->message));
+        g_object_unref(task);
+        return;
+    }
+
+    /* Secret storage holding the new keys; its recovery key is the
+     * operator's, shown once.  A random key: no passphrase to derive. */
+    matrix_crypto_machine_create_secret_storage_async(
+        bd->machine, NULL, g_task_get_cancellable(task), on_boot_storage,
+        task);
+}
+
+static void
+on_boot_keys(
+    GObject      *source,
+    GAsyncResult *result,
+    gpointer      user_data
+){
+    GTask *task = user_data;
+    LcMatrixGlibChannel *self = g_task_get_source_object(task);
+    BootData *bd = g_task_get_task_data(task);
+    g_autoptr(GError) error = NULL;
+    MatrixUserIdentity *identity;
+    gboolean has_identity;
+
+    if (!matrix_crypto_machine_query_keys_finish(MATRIX_CRYPTO_MACHINE(source),
+                                                 result, &error)) {
+        boot_return_error(task, LC_VERIFICATION_ERROR_FAILED,
+                          g_strdup_printf("could not read the account's "
+                                          "keys: %s", error->message));
+        g_object_unref(task);
+        return;
+    }
+    if (self->machine != bd->machine) {
+        boot_return_error(task, LC_VERIFICATION_ERROR_NOT_CONNECTED,
+                          g_strdup("the Matrix channel disconnected"));
+        g_object_unref(task);
+        return;
+    }
+
+    /* Keys the account already has are somebody's identity: replacing
+     * them makes everyone who verified it see a reset. */
+    identity = matrix_crypto_machine_get_user_identity(bd->machine,
+                                                       bd->user_id);
+    has_identity = (identity != NULL &&
+                    matrix_user_identity_get_master_key(identity) != NULL) ||
+                   matrix_crypto_machine_has_cross_signing_keys(bd->machine);
+    if (has_identity && !bd->reset) {
+        boot_return_error(task, LC_VERIFICATION_ERROR_EXISTS,
+                          g_strdup_printf("%s already has cross-signing keys; "
+                                          "a reset replaces them, and "
+                                          "everyone who verified the agent "
+                                          "sees an identity reset",
+                                          bd->user_id));
+        g_object_unref(task);
+        return;
+    }
+
+    matrix_crypto_machine_bootstrap_cross_signing_async(
+        bd->machine, boot_stage, bd, NULL, g_task_get_cancellable(task),
+        on_boot_signed, task);
+}
+
+static void
+verify_bootstrap_async(
+    LcDeviceVerifier   *verifier,
+    const gchar        *password,
+    gboolean            reset,
+    GCancellable       *cancellable,
+    GAsyncReadyCallback callback,
+    gpointer            user_data
+){
+    LcMatrixGlibChannel *self = LC_MATRIX_GLIB_CHANNEL(verifier);
+    const gchar *users[2] = { NULL, NULL };
+    BootData *bd;
+    GTask *task;
+
+    task = g_task_new(self, cancellable, callback, user_data);
+    g_task_set_source_tag(task, verify_bootstrap_async);
+
+    if (self->machine == NULL || self->crypto_state == NULL) {
+        g_task_return_new_error(task, LC_VERIFICATION_ERROR,
+                                LC_VERIFICATION_ERROR_NOT_CONNECTED,
+                                "the Matrix channel is not connected with "
+                                "encryption");
+        g_object_unref(task);
+        return;
+    }
+    if (password == NULL || password[0] == '\0') {
+        g_task_return_new_error(task, LC_VERIFICATION_ERROR,
+                                LC_VERIFICATION_ERROR_INVALID,
+                                "the account's password is needed");
+        g_object_unref(task);
+        return;
+    }
+    if (self->bootstrapping) {
+        g_task_return_new_error(task, LC_VERIFICATION_ERROR,
+                                LC_VERIFICATION_ERROR_BUSY,
+                                "a cross-signing bootstrap is already "
+                                "running");
+        g_object_unref(task);
+        return;
+    }
+
+    bd = g_new0(BootData, 1);
+    bd->user_id = g_strdup(self->user_id);
+    bd->password = g_strdup(password);
+    bd->reset = reset;
+    bd->directory = g_strdup(
+        lc_matrix_crypto_state_get_directory(self->crypto_state));
+    bd->machine = g_object_ref(self->machine);
+    g_task_set_task_data(task, bd, boot_data_free);
+    self->bootstrapping = TRUE;
+
+    /* The account's own keys as the server lists them now. */
+    users[0] = self->user_id;
+    matrix_crypto_machine_query_keys_async(self->machine, users, cancellable,
+                                           on_boot_keys, task);
+}
+
+static gchar *
+verify_bootstrap_finish(
+    LcDeviceVerifier *verifier,
+    GAsyncResult     *result,
+    gchar           **recovery_key_path,
+    GError          **error
+){
+    BootData *bd;
+    gchar *key;
+
+    g_return_val_if_fail(g_task_is_valid(result, verifier), NULL);
+
+    key = g_task_propagate_pointer(G_TASK(result), error);
+    if (key != NULL && recovery_key_path != NULL) {
+        bd = g_task_get_task_data(G_TASK(result));
+        *recovery_key_path = g_steal_pointer(&bd->path);
+    }
+    return key;
+}
+
+static gboolean
+verify_has_cross_signing(LcDeviceVerifier *verifier)
+{
+    LcMatrixGlibChannel *self = LC_MATRIX_GLIB_CHANNEL(verifier);
+
+    return self->machine != NULL &&
+           matrix_crypto_machine_has_cross_signing_keys(self->machine);
+}
+
+static void
+on_store_flushed(
+    GObject      *source,
+    GAsyncResult *result,
+    gpointer      user_data
+){
+    g_autoptr(GTask) task = user_data;
+    GError *error = NULL;
+
+    if (!matrix_store_flush_finish(MATRIX_STORE(source), result, &error))
+        g_task_return_error(task, error);
+    else
+        g_task_return_boolean(task, TRUE);
+}
+
+void
+lc_matrix_glib_channel_shutdown_async(
+    LcMatrixGlibChannel *self,
+    GCancellable        *cancellable,
+    GAsyncReadyCallback  callback,
+    gpointer             user_data
+){
+    g_autoptr(MatrixStore) store = NULL;
+    GTask *task;
+
+    g_return_if_fail(LC_IS_MATRIX_GLIB_CHANNEL(self));
+
+    task = g_task_new(self, cancellable, callback, user_data);
+    g_task_set_source_tag(task, lc_matrix_glib_channel_shutdown_async);
+
+    /* The store outlives the disconnect by this reference: stopping
+     * encryption saves the machine's last state into it. */
+    if (self->crypto_state != NULL)
+        store = g_object_ref(
+            lc_matrix_crypto_state_get_store(self->crypto_state));
+    lc_channel_disconnect_async(LC_CHANNEL(self), NULL, NULL, NULL);
+
+    if (store == NULL) {
+        g_task_return_boolean(task, TRUE);
+        g_object_unref(task);
+        return;
+    }
+    /* matrix-glib writes on a thread of its own; the wait is there.
+     * The store's last reference goes with the task data, and its close
+     * runs on that thread too. */
+    g_task_set_task_data(task, g_object_ref(store), g_object_unref);
+    matrix_store_flush_async(store, cancellable, on_store_flushed, task);
+}
+
+gboolean
+lc_matrix_glib_channel_shutdown_finish(
+    LcMatrixGlibChannel *self,
+    GAsyncResult        *result,
+    GError             **error
+){
+    g_return_val_if_fail(g_task_is_valid(result, self), FALSE);
+    return g_task_propagate_boolean(G_TASK(result), error);
+}
+
+static void
+lc_matrix_glib_channel_verifier_init(LcDeviceVerifierInterface *iface)
+{
+    iface->list_verifications             = verify_list;
+    iface->start_verification_async       = verify_start_async;
+    iface->start_verification_finish      = verify_start_finish;
+    iface->decide_verification            = verify_decide;
+    iface->bootstrap_cross_signing_async  = verify_bootstrap_async;
+    iface->bootstrap_cross_signing_finish = verify_bootstrap_finish;
+    iface->has_cross_signing              = verify_has_cross_signing;
+}
+
+/* ========================================================================= */
 /* GObject                                                                   */
 /* ========================================================================= */
 
@@ -3731,6 +4865,7 @@ lc_matrix_glib_channel_finalize(GObject *object)
     g_hash_table_unref(self->bot_runs);
     g_hash_table_unref(self->own_messages);
     g_hash_table_unref(self->reaction_seen);
+    g_hash_table_unref(self->flows);
 
     G_OBJECT_CLASS(lc_matrix_glib_channel_parent_class)->finalize(object);
 }
@@ -3768,6 +4903,8 @@ lc_matrix_glib_channel_init(LcMatrixGlibChannel *self)
     self->reaction_seen = g_hash_table_new_full(
         g_str_hash, g_str_equal, g_free,
         (GDestroyNotify)g_hash_table_unref);
+    self->flows = g_hash_table_new_full(g_str_hash, g_str_equal, NULL,
+                                        verify_flow_free);
 }
 
 /* ========================================================================= */

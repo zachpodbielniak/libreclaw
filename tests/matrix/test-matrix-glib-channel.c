@@ -2889,6 +2889,934 @@ test_factory_from_config(void)
     lc_matrix_backend_set_factory(NULL, NULL, NULL);
 }
 
+/* ========================================================================= */
+/* Device verification (VENTURE #595)                                        */
+/*                                                                           */
+/* The bot is the agent's channel, driven through LcDeviceVerifier as the    */
+/* operator would; Alice is a matrix-glib device on the same mock            */
+/* homeserver, verifying it as a person in Element would.  Every bot here   */
+/* reads under `encryption_accept: verified`, set explicitly: the strict    */
+/* path is the one verification exists for.                                 */
+/* ========================================================================= */
+
+typedef struct {
+    EncFx                     *e;
+    GPtrArray                 *flows;      /* LcVerification, as emitted */
+    MatrixVerificationRequest *alice_req;  /* Alice's side of the flow */
+    E2eeDevice                *third;      /* a cross-signed Alice device */
+} VerFx;
+
+static void
+on_bot_flow(
+    LcDeviceVerifier *verifier,
+    LcVerification   *v,
+    gpointer          user_data
+){
+    VerFx *vf = user_data;
+
+    (void)verifier;
+    g_ptr_array_add(vf->flows, g_object_ref(v));
+}
+
+static void
+on_alice_request(
+    MatrixCryptoMachine       *machine,
+    MatrixVerificationRequest *request,
+    gpointer                   user_data
+){
+    VerFx *vf = user_data;
+
+    (void)machine;
+    g_clear_object(&vf->alice_req);
+    vf->alice_req = g_object_ref(request);
+}
+
+/* @device fetches @user_id's keys. */
+static void
+device_query_keys(
+    E2eeDevice  *device,
+    const gchar *user_id
+){
+    g_autoptr(GAsyncResult) result = NULL;
+    g_autoptr(GError) error = NULL;
+    const gchar *users[2] = { NULL, NULL };
+
+    users[0] = user_id;
+    matrix_crypto_machine_query_keys_async(device->machine, users, NULL,
+                                           mock_store_result, &result);
+    mock_await(&result);
+    g_assert_true(matrix_crypto_machine_query_keys_finish(device->machine,
+                                                          result, &error));
+    g_assert_no_error(error);
+}
+
+/* The bot, strict, in an encrypted room with Alice; nobody verified
+ * anybody.  With @cross_signing Alice has cross-signing keys. */
+static VerFx *
+ver_fx_new(gboolean cross_signing)
+{
+    VerFx *vf = g_new0(VerFx, 1);
+    const gchar *members[] = { ALICE, BOT, NULL };
+    EncFx *e;
+
+    vf->flows = g_ptr_array_new_with_free_func(g_object_unref);
+    e = vf->e = g_new0(EncFx, 1);
+    e->fx = fx_new();
+    e->alice = e2ee_device_new(e->fx->server, ALICE, "ALICEDEV");
+    share_with_all(e->alice->machine);
+    if (cross_signing)
+        e2ee_bootstrap(e->alice);
+    mock_e2ee_create_room(e->fx->server, E2EE_ROOM, members);
+
+    enc_bot_full(e->fx, FALSE);
+    g_signal_connect(e->fx->bot, "verification-changed",
+                     G_CALLBACK(on_bot_flow), vf);
+    fx_connect(e->fx);
+    bot_query_keys(e->fx, ALICE);
+
+    e2ee_sync(e->alice);
+    e2ee_settle_one(e->alice);
+    device_query_keys(e->alice, BOT);
+    g_signal_connect(e->alice->machine, "verification-request",
+                     G_CALLBACK(on_alice_request), vf);
+    return vf;
+}
+
+static void
+ver_fx_free(VerFx *vf)
+{
+    g_clear_object(&vf->alice_req);
+    if (vf->third != NULL) {
+        matrix_crypto_machine_stop(vf->third->machine);
+        e2ee_device_free(vf->third);
+    }
+    enc_fx_free(vf->e);
+    g_ptr_array_unref(vf->flows);
+    g_free(vf);
+}
+
+/* Alice syncs and settles once; the bot runs meanwhile. */
+static void
+alice_step(VerFx *vf)
+{
+    e2ee_sync(vf->e->alice);
+    e2ee_settle_one(vf->e->alice);
+    g_main_context_iteration(NULL, FALSE);
+}
+
+#define ALICE_UNTIL(vf, cond) G_STMT_START { \
+    gint64 _deadline = g_get_monotonic_time() + WAIT_MS * 1000; \
+    while (!(cond)) { \
+        alice_step(vf); \
+        if (g_get_monotonic_time() > _deadline) { \
+            dump_current(); \
+            g_error("timed out waiting for " #cond); \
+        } \
+    } \
+} G_STMT_END
+
+/* The newest snapshot the bot emitted in @state, or NULL. */
+static LcVerification *
+flow_in(
+    VerFx               *vf,
+    LcVerificationState  state
+){
+    guint i;
+
+    for (i = vf->flows->len; i > 0; i--) {
+        LcVerification *v = g_ptr_array_index(vf->flows, i - 1);
+
+        if (lc_verification_get_state(v) == state)
+            return v;
+    }
+    return NULL;
+}
+
+static LcDeviceVerifier *
+bot_verifier(VerFx *vf)
+{
+    return LC_DEVICE_VERIFIER(vf->e->fx->bot);
+}
+
+static MatrixVerificationState
+alice_state(VerFx *vf)
+{
+    return vf->alice_req != NULL
+               ? matrix_verification_request_get_state(vf->alice_req)
+               : MATRIX_VERIFICATION_STATE_CANCELLED;
+}
+
+/* Is @device_id of @user_id verified, as the bot's machine sees it? */
+static gboolean
+bot_sees_verified(
+    VerFx       *vf,
+    const gchar *user_id,
+    const gchar *device_id
+){
+    MatrixDevice *device;
+
+    device = matrix_crypto_machine_get_device(bot_machine(vf->e->fx), user_id,
+                                              device_id);
+    return device != NULL && matrix_device_is_verified(device);
+}
+
+/*
+ * Alice asks to verify the bot's device; the operator accepts; both sides
+ * reach the emoji.  Returns the bot's flow id.
+ */
+static const gchar *
+alice_asks_to_sas(VerFx *vf)
+{
+    g_autoptr(GError) error = NULL;
+    LcVerification *requested;
+    LcVerification *sas;
+    g_auto(GStrv) alice_emoji = NULL;
+    guint16 bot_dec[3];
+    guint16 a1;
+    guint16 a2;
+    guint16 a3;
+    guint i;
+
+    vf->alice_req = matrix_crypto_machine_request_device_verification(
+        vf->e->alice->machine, BOT, BOT_DEVICE, &error);
+    g_assert_no_error(error);
+    g_assert_nonnull(vf->alice_req);
+
+    ALICE_UNTIL(vf, flow_in(vf, LC_VERIFICATION_STATE_REQUESTED) != NULL);
+    requested = flow_in(vf, LC_VERIFICATION_STATE_REQUESTED);
+    g_assert_cmpstr(lc_verification_get_other_user_id(requested), ==, ALICE);
+    g_assert_cmpstr(lc_verification_get_other_device_id(requested), ==,
+                    "ALICEDEV");
+    g_assert_false(lc_verification_get_we_started(requested));
+    g_assert_null(lc_verification_get_sas_symbols(requested));
+
+    /* The emoji cannot be confirmed before there are any. */
+    g_assert_false(lc_device_verifier_decide_verification(
+        bot_verifier(vf), lc_verification_get_id(requested),
+        LC_VERIFICATION_DECISION_MATCH, &error));
+    g_assert_error(error, LC_VERIFICATION_ERROR,
+                   LC_VERIFICATION_ERROR_WRONG_STATE);
+    g_clear_error(&error);
+
+    g_assert_true(lc_device_verifier_decide_verification(
+        bot_verifier(vf), lc_verification_get_id(requested),
+        LC_VERIFICATION_DECISION_ACCEPT, &error));
+    g_assert_no_error(error);
+
+    ALICE_UNTIL(vf, flow_in(vf, LC_VERIFICATION_STATE_SAS) != NULL &&
+                    alice_state(vf) ==
+                        MATRIX_VERIFICATION_STATE_KEYS_EXCHANGED);
+    sas = flow_in(vf, LC_VERIFICATION_STATE_SAS);
+    g_assert_cmpstr(lc_verification_get_id(sas), ==,
+                    lc_verification_get_id(requested));
+
+    /* The operator sees what Alice sees: the same seven emoji, named,
+     * and the same three numbers. */
+    alice_emoji = matrix_verification_request_get_sas_emoji(vf->alice_req);
+    g_assert_nonnull(lc_verification_get_sas_symbols(sas));
+    g_assert_true(g_strv_equal(
+        (const gchar *const *)alice_emoji,
+        lc_verification_get_sas_symbols(sas)));
+    g_assert_cmpuint(g_strv_length((gchar **)lc_verification_get_sas_names(
+                         sas)), ==, 7);
+    for (i = 0; i < 7; i++)
+        g_assert_cmpstr(lc_verification_get_sas_names(sas)[i], !=, "");
+    g_assert_true(lc_verification_get_sas_decimals(sas, bot_dec));
+    g_assert_true(matrix_verification_request_get_sas_decimals(
+        vf->alice_req, &a1, &a2, &a3));
+    g_assert_cmpuint(bot_dec[0], ==, a1);
+    g_assert_cmpuint(bot_dec[1], ==, a2);
+    g_assert_cmpuint(bot_dec[2], ==, a3);
+    return lc_verification_get_id(sas);
+}
+
+/* Both confirm; returns once both flows are done. */
+static void
+both_confirm(
+    VerFx       *vf,
+    const gchar *id
+){
+    g_autoptr(GError) error = NULL;
+
+    g_assert_true(lc_device_verifier_decide_verification(
+        bot_verifier(vf), id, LC_VERIFICATION_DECISION_MATCH, &error));
+    g_assert_no_error(error);
+    g_assert_true(matrix_verification_request_confirm_sas(vf->alice_req,
+                                                          &error));
+    g_assert_no_error(error);
+    ALICE_UNTIL(vf, flow_in(vf, LC_VERIFICATION_STATE_DONE) != NULL &&
+                    alice_state(vf) == MATRIX_VERIFICATION_STATE_DONE);
+}
+
+/*
+ * SAS match: an incoming request, accepted, emoji compared, confirmed on
+ * both sides.  Before: Alice's messages are dropped under the strict
+ * policy.  After: her device is verified, her identity too, and her
+ * messages are handed on trusted -- what grants privileged commands.
+ */
+static void
+test_verify_sas_match(void)
+{
+    VerFx *vf = ver_fx_new(TRUE);
+    g_autoptr(GPtrArray) open = NULL;
+    const gchar *id;
+
+    /* Before: dropped. */
+    alice_send(vf->e, "{\"msgtype\":\"m.text\",\"body\":\"@bot before\"}");
+    pump_for(300);
+    g_assert_cmpuint(vf->e->fx->msgs->len, ==, 0);
+
+    id = alice_asks_to_sas(vf);
+    open = lc_device_verifier_list_verifications(bot_verifier(vf));
+    g_assert_cmpuint(open->len, ==, 1);
+    g_assert_cmpint(lc_verification_get_state(g_ptr_array_index(open, 0)),
+                    ==, LC_VERIFICATION_STATE_SAS);
+    g_assert_false(bot_sees_verified(vf, ALICE, "ALICEDEV"));
+
+    both_confirm(vf, id);
+    g_assert_true(bot_sees_verified(vf, ALICE, "ALICEDEV"));
+    g_assert_true(matrix_user_identity_is_verified(
+        matrix_crypto_machine_get_user_identity(bot_machine(vf->e->fx),
+                                                ALICE)));
+
+    /* Ended flows leave the list. */
+    pump_for(50);
+    g_ptr_array_unref(g_steal_pointer(&open));
+    open = lc_device_verifier_list_verifications(bot_verifier(vf));
+    g_assert_cmpuint(open->len, ==, 0);
+
+    /* After: handed on, trusted. */
+    alice_send(vf->e, "{\"msgtype\":\"m.text\",\"body\":"
+                      "\"@bot !subagent run id\"}");
+    PUMP_UNTIL(vf->e->fx->msgs->len == 1);
+    g_assert_cmpstr(lc_inbound_message_get_body(msg_at(vf->e->fx, 0)), ==,
+                    "@bot !subagent run id");
+    g_assert_true(lc_inbound_message_get_sender_trusted(
+        msg_at(vf->e->fx, 0)));
+    ver_fx_free(vf);
+}
+
+/* Mismatch: the operator says the emoji differ; nothing is verified. */
+static void
+test_verify_sas_mismatch(void)
+{
+    VerFx *vf = ver_fx_new(TRUE);
+    g_autoptr(GError) error = NULL;
+    LcVerification *cancelled;
+    const gchar *id;
+
+    id = alice_asks_to_sas(vf);
+    g_assert_true(lc_device_verifier_decide_verification(
+        bot_verifier(vf), id, LC_VERIFICATION_DECISION_MISMATCH, &error));
+    g_assert_no_error(error);
+    ALICE_UNTIL(vf, flow_in(vf, LC_VERIFICATION_STATE_CANCELLED) != NULL &&
+                    alice_state(vf) == MATRIX_VERIFICATION_STATE_CANCELLED);
+    cancelled = flow_in(vf, LC_VERIFICATION_STATE_CANCELLED);
+    g_assert_cmpstr(lc_verification_get_cancel_code(cancelled), ==,
+                    "m.mismatched_sas");
+    g_assert_false(bot_sees_verified(vf, ALICE, "ALICEDEV"));
+    g_assert_false(matrix_user_identity_is_verified(
+        matrix_crypto_machine_get_user_identity(bot_machine(vf->e->fx),
+                                                ALICE)));
+
+    /* A decision on an ended flow names nothing. */
+    pump_for(50);
+    g_assert_false(lc_device_verifier_decide_verification(
+        bot_verifier(vf), id, LC_VERIFICATION_DECISION_MATCH, &error));
+    g_assert_error(error, LC_VERIFICATION_ERROR,
+                   LC_VERIFICATION_ERROR_NOT_FOUND);
+
+    alice_send(vf->e, "{\"msgtype\":\"m.text\",\"body\":\"@bot still no\"}");
+    pump_for(300);
+    g_assert_cmpuint(vf->e->fx->msgs->len, ==, 0);
+    ver_fx_free(vf);
+}
+
+/*
+ * Cancel: by the operator before accepting, by Alice at the emoji, and
+ * by a disconnect.  Each is reported cancelled and verifies nothing.
+ */
+static void
+test_verify_cancel(void)
+{
+    VerFx *vf = ver_fx_new(FALSE);
+    g_autoptr(GError) error = NULL;
+    LcVerification *v;
+    const gchar *id;
+
+    /* The operator declines the request. */
+    vf->alice_req = matrix_crypto_machine_request_device_verification(
+        vf->e->alice->machine, BOT, BOT_DEVICE, &error);
+    g_assert_no_error(error);
+    ALICE_UNTIL(vf, flow_in(vf, LC_VERIFICATION_STATE_REQUESTED) != NULL);
+    v = flow_in(vf, LC_VERIFICATION_STATE_REQUESTED);
+    g_assert_true(lc_device_verifier_decide_verification(
+        bot_verifier(vf), lc_verification_get_id(v),
+        LC_VERIFICATION_DECISION_CANCEL, &error));
+    ALICE_UNTIL(vf, flow_in(vf, LC_VERIFICATION_STATE_CANCELLED) != NULL &&
+                    alice_state(vf) == MATRIX_VERIFICATION_STATE_CANCELLED);
+    g_assert_cmpstr(lc_verification_get_cancel_code(
+                        flow_in(vf, LC_VERIFICATION_STATE_CANCELLED)), ==,
+                    "m.user");
+
+    /* Alice cancels at the emoji. */
+    g_ptr_array_set_size(vf->flows, 0);
+    g_clear_object(&vf->alice_req);
+    id = alice_asks_to_sas(vf);
+    (void)id;
+    matrix_verification_request_cancel(vf->alice_req);
+    ALICE_UNTIL(vf, flow_in(vf, LC_VERIFICATION_STATE_CANCELLED) != NULL);
+    g_assert_false(bot_sees_verified(vf, ALICE, "ALICEDEV"));
+
+    /* A disconnect ends an open flow, reported as such. */
+    g_ptr_array_set_size(vf->flows, 0);
+    g_clear_object(&vf->alice_req);
+    vf->alice_req = matrix_crypto_machine_request_device_verification(
+        vf->e->alice->machine, BOT, BOT_DEVICE, &error);
+    g_assert_no_error(error);
+    ALICE_UNTIL(vf, flow_in(vf, LC_VERIFICATION_STATE_REQUESTED) != NULL);
+    lc_channel_disconnect_async(LC_CHANNEL(vf->e->fx->bot), NULL, NULL, NULL);
+    v = flow_in(vf, LC_VERIFICATION_STATE_CANCELLED);
+    g_assert_nonnull(v);
+    g_assert_cmpstr(lc_verification_get_cancel_code(v), ==,
+                    "lc.disconnected");
+    {
+        g_autoptr(GPtrArray) open = lc_device_verifier_list_verifications(
+            bot_verifier(vf));
+
+        g_assert_cmpuint(open->len, ==, 0);
+    }
+    ver_fx_free(vf);
+}
+
+/*
+ * A restart keeps the verification: the bot comes back on the same
+ * crypto state (#473) and still trusts Alice's device, with no new flow.
+ */
+static void
+test_verify_restart_keeps_it(gconstpointer data)
+{
+    VerFx *vf = ver_fx_new(GPOINTER_TO_INT(data));
+    Fx *fx = vf->e->fx;
+
+    both_confirm(vf, alice_asks_to_sas(vf));
+    g_assert_true(bot_sees_verified(vf, ALICE, "ALICEDEV"));
+
+    lc_channel_disconnect_async(LC_CHANNEL(fx->bot), NULL, NULL, NULL);
+    g_clear_object(&fx->bot);
+    fx->connected = FALSE;
+    pump_for(100);
+
+    enc_bot_full(fx, FALSE);
+    g_signal_connect(fx->bot, "verification-changed",
+                     G_CALLBACK(on_bot_flow), vf);
+    fx_connect(fx);
+    g_assert_true(bot_sees_verified(vf, ALICE, "ALICEDEV"));
+    if (GPOINTER_TO_INT(data))
+        g_assert_true(matrix_user_identity_is_verified(
+            matrix_crypto_machine_get_user_identity(bot_machine(fx), ALICE)));
+
+    alice_send(vf->e, "{\"msgtype\":\"m.text\",\"body\":\"@bot after\"}");
+    PUMP_UNTIL(fx->msgs->len >= 1);
+    g_assert_cmpstr(lc_inbound_message_get_body(msg_at(fx,
+                        fx->msgs->len - 1)), ==, "@bot after");
+    g_assert_true(lc_inbound_message_get_sender_trusted(
+        msg_at(fx, fx->msgs->len - 1)));
+    ver_fx_free(vf);
+}
+
+/*
+ * Alice verifies her own new device @other from ALICEDEV, which holds her
+ * self-signing key: ALICEDEV signs it.  What Element does when a person
+ * logs in somewhere new and confirms it from a device they trust.
+ */
+static void
+alice_self_verify(
+    VerFx      *vf,
+    E2eeDevice *other
+){
+    g_autoptr(MatrixVerificationRequest) out = NULL;
+    g_autoptr(GError) error = NULL;
+    E2eeDevice *alice = vf->e->alice;
+    guint i;
+
+    device_query_keys(alice, ALICE);
+    device_query_keys(other, ALICE);
+    g_clear_object(&vf->alice_req);
+    g_signal_handlers_disconnect_by_data(alice->machine, vf);
+    g_signal_connect(other->machine, "verification-request",
+                     G_CALLBACK(on_alice_request), vf);
+
+    out = matrix_crypto_machine_request_device_verification(
+        alice->machine, ALICE, other->device_id, &error);
+    g_assert_no_error(error);
+    for (i = 0; i < 40 && vf->alice_req == NULL; i++) {
+        e2ee_settle(alice, other, NULL);
+        e2ee_sync(other);
+        e2ee_settle(alice, other, NULL);
+    }
+    g_assert_nonnull(vf->alice_req);
+    g_assert_true(matrix_verification_request_accept(vf->alice_req, &error));
+    for (i = 0; i < 40 && matrix_verification_request_get_state(out) !=
+                              MATRIX_VERIFICATION_STATE_READY; i++) {
+        e2ee_settle(alice, other, NULL);
+        e2ee_sync(alice);
+        e2ee_settle(alice, other, NULL);
+    }
+    g_assert_true(matrix_verification_request_start_sas(out, &error));
+    g_assert_no_error(error);
+    for (i = 0; i < 40 && matrix_verification_request_get_state(out) !=
+                              MATRIX_VERIFICATION_STATE_KEYS_EXCHANGED; i++) {
+        e2ee_sync(other);
+        e2ee_settle(alice, other, NULL);
+        e2ee_sync(alice);
+        e2ee_settle(alice, other, NULL);
+    }
+    g_assert_true(matrix_verification_request_confirm_sas(out, &error));
+    g_assert_true(matrix_verification_request_confirm_sas(vf->alice_req,
+                                                          &error));
+    for (i = 0; i < 40 && matrix_verification_request_get_state(out) !=
+                              MATRIX_VERIFICATION_STATE_DONE; i++) {
+        e2ee_sync(other);
+        e2ee_settle(alice, other, NULL);
+        e2ee_sync(alice);
+        e2ee_settle(alice, other, NULL);
+    }
+    g_assert_cmpint(matrix_verification_request_get_state(out), ==,
+                    MATRIX_VERIFICATION_STATE_DONE);
+    g_clear_object(&vf->alice_req);
+}
+
+/*
+ * One verification, and only the devices Alice herself vouches for count:
+ * a second device of hers that she never verified is still refused; a
+ * third that she verified (cross-signed) is believed, through her
+ * identity, which the bot verified with the emoji.
+ */
+static void
+test_verify_second_device(void)
+{
+    VerFx *vf = ver_fx_new(TRUE);
+    EncFx *e = vf->e;
+
+    both_confirm(vf, alice_asks_to_sas(vf));
+
+    /* A device of Alice's nobody verified: refused. */
+    alice_other_device(e, "ALICE2DEV");
+    g_assert_false(bot_sees_verified(vf, ALICE, "ALICE2DEV"));
+    device_send(e->other,
+                "{\"msgtype\":\"m.text\",\"body\":\"@bot from the new one\"}");
+    alice_send(e, "{\"msgtype\":\"m.text\",\"body\":\"@bot from the old one\"}");
+    PUMP_UNTIL(e->fx->msgs->len >= 1);
+    pump_for(300);
+    g_assert_cmpuint(e->fx->msgs->len, ==, 1);
+    g_assert_cmpstr(lc_inbound_message_get_body(msg_at(e->fx, 0)), ==,
+                    "@bot from the old one");
+
+    /* A device Alice verified herself: believed. */
+    vf->third = e2ee_device_new(e->fx->server, ALICE, "ALICE3DEV");
+    share_with_all(vf->third->machine);
+    e2ee_sync(vf->third);
+    e2ee_settle_one(vf->third);
+    alice_self_verify(vf, vf->third);
+    bot_query_keys(e->fx, ALICE);
+    g_assert_true(bot_sees_verified(vf, ALICE, "ALICE3DEV"));
+    g_assert_false(bot_sees_verified(vf, ALICE, "ALICE2DEV"));
+    device_send(vf->third,
+                "{\"msgtype\":\"m.text\",\"body\":\"@bot from the third\"}");
+    PUMP_UNTIL(e->fx->msgs->len == 2);
+    g_assert_cmpstr(lc_inbound_message_get_body(msg_at(e->fx, 1)), ==,
+                    "@bot from the third");
+    g_assert_true(lc_inbound_message_get_sender_trusted(msg_at(e->fx, 1)));
+    ver_fx_free(vf);
+}
+
+static void
+on_verify_started(
+    GObject      *source,
+    GAsyncResult *result,
+    gpointer      user_data
+){
+    (void)source;
+    *(GAsyncResult **)user_data = g_object_ref(result);
+}
+
+/*
+ * Outgoing: the operator asks Alice's device to verify; she accepts in
+ * her client, both compare and confirm.  Asking for a device she does
+ * not have, or for a user in no shared room, says so.
+ */
+static void
+test_verify_outgoing(void)
+{
+    VerFx *vf = ver_fx_new(FALSE);
+    g_autoptr(GAsyncResult) result = NULL;
+    g_autoptr(LcVerification) started = NULL;
+    g_autoptr(GError) error = NULL;
+    LcVerification *sas;
+
+    lc_device_verifier_start_verification_async(
+        bot_verifier(vf), ALICE, "NOSUCHDEV", NULL, on_verify_started,
+        &result);
+    PUMP_UNTIL(result != NULL);
+    g_assert_null(lc_device_verifier_start_verification_finish(
+        bot_verifier(vf), result, &error));
+    g_assert_error(error, LC_VERIFICATION_ERROR,
+                   LC_VERIFICATION_ERROR_NOT_FOUND);
+    g_clear_error(&error);
+    g_clear_object(&result);
+
+    lc_device_verifier_start_verification_async(
+        bot_verifier(vf), CAROL, NULL, NULL, on_verify_started, &result);
+    PUMP_UNTIL(result != NULL);
+    g_assert_null(lc_device_verifier_start_verification_finish(
+        bot_verifier(vf), result, &error));
+    g_assert_error(error, LC_VERIFICATION_ERROR,
+                   LC_VERIFICATION_ERROR_NOT_FOUND);
+    g_clear_error(&error);
+    g_clear_object(&result);
+
+    lc_device_verifier_start_verification_async(
+        bot_verifier(vf), ALICE, "ALICEDEV", NULL, on_verify_started,
+        &result);
+    PUMP_UNTIL(result != NULL);
+    started = lc_device_verifier_start_verification_finish(
+        bot_verifier(vf), result, &error);
+    g_assert_no_error(error);
+    g_assert_nonnull(started);
+    g_assert_true(lc_verification_get_we_started(started));
+    g_assert_cmpint(lc_verification_get_state(started), ==,
+                    LC_VERIFICATION_STATE_REQUESTED);
+
+    ALICE_UNTIL(vf, vf->alice_req != NULL);
+    g_assert_true(matrix_verification_request_accept(vf->alice_req, &error));
+    g_assert_no_error(error);
+    ALICE_UNTIL(vf, flow_in(vf, LC_VERIFICATION_STATE_SAS) != NULL &&
+                    alice_state(vf) ==
+                        MATRIX_VERIFICATION_STATE_KEYS_EXCHANGED);
+    sas = flow_in(vf, LC_VERIFICATION_STATE_SAS);
+    g_assert_cmpstr(lc_verification_get_id(sas), ==,
+                    lc_verification_get_id(started));
+    both_confirm(vf, lc_verification_get_id(sas));
+    g_assert_true(bot_sees_verified(vf, ALICE, "ALICEDEV"));
+    ver_fx_free(vf);
+}
+
+/* The user-interactive auth a real homeserver asks for: the password. */
+static void
+h_device_signing_password(
+    MockHomeserver    *mock,
+    SoupServerMessage *msg,
+    const MockRequest *request,
+    gpointer           user_data
+){
+    MockE2ee *server = user_data;
+    g_autoptr(JsonObject) body = e2ee_parse(request->body);
+    JsonObject *auth;
+
+    if (!json_object_has_member(body, "auth")) {
+        reply_json(msg, 401, "{\"flows\":[{\"stages\":[\"m.login.password\"]}],"
+                             "\"params\":{},\"session\":\"uia-pw\"}");
+        return;
+    }
+    auth = json_object_get_object_member(body, "auth");
+    if (g_strcmp0(json_object_get_string_member_with_default(auth, "type", ""),
+                  "m.login.password") != 0 ||
+        g_strcmp0(json_object_get_string_member_with_default(auth, "password",
+                                                             ""),
+                  "hunter2") != 0 ||
+        g_strcmp0(json_object_get_string_member_with_default(auth, "session",
+                                                             ""),
+                  "uia-pw") != 0) {
+        reply_json(msg, 401, "{\"errcode\":\"M_FORBIDDEN\",\"error\":\"no\","
+                             "\"flows\":[{\"stages\":[\"m.login.password\"]}],"
+                             "\"params\":{},\"session\":\"uia-pw\"}");
+        return;
+    }
+    h_device_signing(mock, msg, request, server);
+}
+
+typedef struct {
+    gchar  *key;
+    gchar  *path;
+    GError *error;
+    gboolean done;
+} Boot;
+
+static void
+on_booted(
+    GObject      *source,
+    GAsyncResult *result,
+    gpointer      user_data
+){
+    Boot *b = user_data;
+
+    b->key = lc_device_verifier_bootstrap_cross_signing_finish(
+        LC_DEVICE_VERIFIER(source), result, &b->path, &b->error);
+    b->done = TRUE;
+}
+
+static void
+boot_run(
+    Fx          *fx,
+    const gchar *password,
+    gboolean     reset,
+    Boot        *b
+){
+    memset(b, 0, sizeof(*b));
+    lc_device_verifier_bootstrap_cross_signing_async(
+        LC_DEVICE_VERIFIER(fx->bot), password, reset, NULL, on_booted, b);
+    PUMP_UNTIL(b->done);
+}
+
+static void
+boot_clear(Boot *b)
+{
+    lc_verification_secret_free(b->key);
+    g_free(b->path);
+    g_clear_error(&b->error);
+}
+
+/*
+ * Cross-signing bootstrap: a wrong password fails and writes nothing; the
+ * right one makes the keys and the recovery key, written 0600 under the
+ * agent's state directory and equal to what is returned.  The password
+ * went to the homeserver in the UIA request and nowhere else.  Asking
+ * again is refused unless it is a reset, which makes a new key.
+ */
+static void
+test_verify_bootstrap(void)
+{
+    Fx *fx = fx_new();
+    const gchar *members[] = { ALICE, BOT, NULL };
+    g_autofree gchar *expected = NULL;
+    g_autofree gchar *contents = NULL;
+    g_autofree gchar *first = NULL;
+    GStatBuf st;
+    Boot b;
+    guint i;
+
+    mock_e2ee_create_room(fx->server, E2EE_ROOM, members);
+    mock_homeserver_add_handler(fx->server->mock, "POST",
+                                "/_matrix/client/v3/keys/device_signing/upload",
+                                h_device_signing_password, fx->server);
+    enc_bot_full(fx, FALSE);
+    fx_connect(fx);
+    expected = g_build_filename(fx->dir, "agents", "agent", "matrix",
+                                "recovery-key", NULL);
+    g_assert_false(lc_device_verifier_has_cross_signing(
+        LC_DEVICE_VERIFIER(fx->bot)));
+
+    allow_warnings();
+    boot_run(fx, "wrong", FALSE, &b);
+    g_assert_null(b.key);
+    g_assert_error(b.error, LC_VERIFICATION_ERROR,
+                   LC_VERIFICATION_ERROR_FAILED);
+    g_assert_false(g_file_test(expected, G_FILE_TEST_EXISTS));
+    boot_clear(&b);
+    forbid_warnings();
+
+    boot_run(fx, "", FALSE, &b);
+    g_assert_error(b.error, LC_VERIFICATION_ERROR,
+                   LC_VERIFICATION_ERROR_INVALID);
+    boot_clear(&b);
+
+    boot_run(fx, "hunter2", FALSE, &b);
+    g_assert_no_error(b.error);
+    g_assert_nonnull(b.key);
+    g_assert_cmpstr(b.path, ==, expected);
+    g_assert_true(lc_device_verifier_has_cross_signing(
+        LC_DEVICE_VERIFIER(fx->bot)));
+    g_assert_cmpint(g_stat(expected, &st), ==, 0);
+    g_assert_cmpint(st.st_mode & 0777, ==, 0600);
+    g_assert_true(g_file_get_contents(expected, &contents, NULL, NULL));
+    g_strchomp(contents);
+    g_assert_cmpstr(contents, ==, b.key);
+    first = g_strdup(b.key);
+    boot_clear(&b);
+
+    /* The password only ever went to the UIA endpoint. */
+    for (i = 0; i < fx->server->mock->requests->len; i++) {
+        MockRequest *r = g_ptr_array_index(fx->server->mock->requests, i);
+
+        if (r->body != NULL && strstr(r->body, "hunter2") != NULL)
+            g_assert_nonnull(strstr(r->path, "/keys/device_signing/upload"));
+    }
+
+    /* Again: refused, the key file untouched. */
+    boot_run(fx, "hunter2", FALSE, &b);
+    g_assert_error(b.error, LC_VERIFICATION_ERROR,
+                   LC_VERIFICATION_ERROR_EXISTS);
+    boot_clear(&b);
+    g_free(contents);
+    g_assert_true(g_file_get_contents(expected, &contents, NULL, NULL));
+    g_strchomp(contents);
+    g_assert_cmpstr(contents, ==, first);
+
+    /* A reset makes a new identity and a new key. */
+    boot_run(fx, "hunter2", TRUE, &b);
+    g_assert_no_error(b.error);
+    g_assert_nonnull(b.key);
+    g_assert_cmpstr(b.key, !=, first);
+    g_free(contents);
+    g_assert_true(g_file_get_contents(expected, &contents, NULL, NULL));
+    g_strchomp(contents);
+    g_assert_cmpstr(contents, ==, b.key);
+    boot_clear(&b);
+    fx_free(fx);
+}
+
+/* What the CLI printed so far, read without blocking the loop. */
+typedef struct {
+    GInputStream *out;
+    GString      *text;
+    gboolean      eof;
+} CliOut;
+
+static void
+on_cli_bytes(
+    GObject      *source,
+    GAsyncResult *result,
+    gpointer      user_data
+){
+    CliOut *co = user_data;
+    g_autoptr(GBytes) bytes = NULL;
+
+    bytes = g_input_stream_read_bytes_finish(G_INPUT_STREAM(source), result,
+                                             NULL);
+    if (bytes == NULL || g_bytes_get_size(bytes) == 0) {
+        co->eof = TRUE;
+        return;
+    }
+    g_string_append_len(co->text, g_bytes_get_data(bytes, NULL),
+                        (gssize)g_bytes_get_size(bytes));
+    g_input_stream_read_bytes_async(co->out, 4096, G_PRIORITY_DEFAULT, NULL,
+                                    on_cli_bytes, co);
+}
+
+static void
+cli_answer(
+    GSubprocess *proc,
+    const gchar *line
+){
+    g_autoptr(GError) error = NULL;
+
+    g_assert_true(g_output_stream_write_all(g_subprocess_get_stdin_pipe(proc),
+                                            line, strlen(line), NULL, NULL,
+                                            &error));
+    g_assert_no_error(error);
+}
+
+/*
+ * `libreclaw matrix-verify` end to end: the real executable, on the
+ * agent's configuration, against the mock homeserver.  It waits; Alice
+ * asks; it shows who and takes "y"; it prints the seven emoji Alice sees,
+ * by name, and takes "y"; both confirm and it exits 0.  The agent,
+ * started afterwards on the same state, trusts Alice's device: the run
+ * wrote its verdict to disk before it exited.
+ */
+static void
+test_verify_cli(void)
+{
+    VerFx *vf = g_new0(VerFx, 1);
+    const gchar *members[] = { ALICE, BOT, NULL };
+    g_autofree gchar *config = NULL;
+    g_autofree gchar *yaml = NULL;
+    g_autoptr(GSubprocess) proc = NULL;
+    g_autoptr(GError) error = NULL;
+    g_auto(GStrv) names = NULL;
+    const gchar *bin;
+    CliOut co = { NULL, NULL, FALSE };
+    guint i;
+
+    bin = g_getenv("LC_TEST_LIBRECLAW");
+    if (bin == NULL)
+        bin = "build/release/libreclaw";
+    g_assert_true(g_file_test(bin, G_FILE_TEST_IS_EXECUTABLE));
+
+    vf->flows = g_ptr_array_new_with_free_func(g_object_unref);
+    vf->e = g_new0(EncFx, 1);
+    vf->e->fx = fx_new();
+    fx_route_rooms(vf->e->fx);
+    vf->e->alice = e2ee_device_new(vf->e->fx->server, ALICE, "ALICEDEV");
+    share_with_all(vf->e->alice->machine);
+    mock_e2ee_create_room(vf->e->fx->server, E2EE_ROOM, members);
+    e2ee_sync(vf->e->alice);
+    e2ee_settle_one(vf->e->alice);
+    g_signal_connect(vf->e->alice->machine, "verification-request",
+                     G_CALLBACK(on_alice_request), vf);
+
+    config = g_build_filename(vf->e->fx->dir, "agent.yaml", NULL);
+    yaml = g_strdup_printf(
+        "agent:\n  name: agent\nai:\n  model: sonnet\n"
+        "session:\n  persist_dir: \"%s\"\n"
+        "channels:\n  matrix:\n    enabled: true\n"
+        "    homeserver: \"%s\"\n"
+        "    user_id: \"" BOT "\"\n    access_token: " BOT_TOKEN "\n"
+        "    encryption: true\n    encryption_accept: verified\n",
+        vf->e->fx->dir, mock_homeserver_get_url(vf->e->fx->server->mock));
+    g_assert_true(g_file_set_contents(config, yaml, -1, NULL));
+
+    proc = g_subprocess_new(G_SUBPROCESS_FLAGS_STDIN_PIPE |
+                            G_SUBPROCESS_FLAGS_STDOUT_PIPE |
+                            G_SUBPROCESS_FLAGS_STDERR_SILENCE, &error,
+                            bin, "matrix-verify", "-c", config, NULL);
+    g_assert_no_error(error);
+    co.out = g_subprocess_get_stdout_pipe(proc);
+    co.text = g_string_new(NULL);
+    g_input_stream_read_bytes_async(co.out, 4096, G_PRIORITY_DEFAULT, NULL,
+                                    on_cli_bytes, &co);
+
+    PUMP_UNTIL(strstr(co.text->str, "Waiting for somebody") != NULL ||
+               co.eof);
+    g_assert_false(co.eof);
+
+    /* Alice sees the agent's device, and asks. */
+    ALICE_UNTIL(vf, (device_query_keys(vf->e->alice, BOT),
+                     matrix_crypto_machine_get_device(
+                         vf->e->alice->machine, BOT, BOT_DEVICE) != NULL));
+    vf->alice_req = matrix_crypto_machine_request_device_verification(
+        vf->e->alice->machine, BOT, BOT_DEVICE, &error);
+    g_assert_no_error(error);
+
+    ALICE_UNTIL(vf, strstr(co.text->str, "Accept? [y/N]") != NULL);
+    g_assert_nonnull(strstr(co.text->str, ALICE " (device ALICEDEV)"));
+    cli_answer(proc, "y\n");
+
+    ALICE_UNTIL(vf, strstr(co.text->str, "Do they match?") != NULL &&
+                    alice_state(vf) ==
+                        MATRIX_VERIFICATION_STATE_KEYS_EXCHANGED);
+    names = matrix_verification_request_get_sas_emoji_descriptions(
+        vf->alice_req);
+    for (i = 0; names[i] != NULL; i++)
+        g_assert_nonnull(strstr(co.text->str, names[i]));
+    cli_answer(proc, "y\n");
+    g_assert_true(matrix_verification_request_confirm_sas(vf->alice_req,
+                                                          &error));
+    g_assert_no_error(error);
+
+    ALICE_UNTIL(vf, alice_state(vf) == MATRIX_VERIFICATION_STATE_DONE &&
+                    co.eof);
+    {
+        g_autoptr(GAsyncResult) waited = NULL;
+
+        g_subprocess_wait_async(proc, NULL, mock_store_result, &waited);
+        PUMP_UNTIL(waited != NULL);
+        g_assert_true(g_subprocess_wait_finish(proc, waited, NULL));
+    }
+    g_assert_true(g_subprocess_get_if_exited(proc));
+    g_assert_cmpint(g_subprocess_get_exit_status(proc), ==, 0);
+    g_assert_nonnull(strstr(co.text->str, "Verified: " ALICE));
+
+    /* The agent, on the same state, trusts her now. */
+    enc_bot_full(vf->e->fx, FALSE);
+    fx_connect(vf->e->fx);
+    g_assert_true(bot_sees_verified(vf, ALICE, "ALICEDEV"));
+
+    g_string_free(co.text, TRUE);
+    ver_fx_free(vf);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -2983,6 +3911,21 @@ main(int argc, char *argv[])
     g_test_add_func("/mg-channel/e2ee/defaults/unverified-answered-never-trusted",
                     test_defaults_unverified_answered_never_trusted);
     g_test_add_func("/mg-channel/factory", test_factory_from_config);
+    g_test_add_func("/mg-channel/verify/sas-match", test_verify_sas_match);
+    g_test_add_func("/mg-channel/verify/sas-mismatch",
+                    test_verify_sas_mismatch);
+    g_test_add_func("/mg-channel/verify/cancel", test_verify_cancel);
+    g_test_add_data_func("/mg-channel/verify/restart-keeps-device",
+                         GINT_TO_POINTER(FALSE),
+                         test_verify_restart_keeps_it);
+    g_test_add_data_func("/mg-channel/verify/restart-keeps-identity",
+                         GINT_TO_POINTER(TRUE),
+                         test_verify_restart_keeps_it);
+    g_test_add_func("/mg-channel/verify/second-device",
+                    test_verify_second_device);
+    g_test_add_func("/mg-channel/verify/outgoing", test_verify_outgoing);
+    g_test_add_func("/mg-channel/verify/bootstrap", test_verify_bootstrap);
+    g_test_add_func("/mg-channel/verify/cli", test_verify_cli);
 
     return g_test_run();
 }

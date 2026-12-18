@@ -93,7 +93,7 @@ channels:
     require_mention: true
 #+end_src
 
-*Verifying the people the agent listens to.* libreclaw has no verification flow of its own yet, so the defaults are =encryption_share: all= and =encryption_accept: unverified= (decision e21e4fd3): the agent shares room keys with every device that is not blocked and answers messages from devices nobody verified, but *never gives them commands*: nobody in an encrypted room can use =!sessions=, =!subagent= or any other built-in command, a config =commands:= entry, a plugin command (unless the plugin opts in with =allows_untrusted=) or a =$ OVERRIDE(...)= from an unverified device. For the strict behaviour set =encryption_share: verified= and =encryption_accept: verified=: the agent then reads and writes to nobody until their devices are verified (or cross-signed by a user identity the agent trusts) in its crypto state. =UNKNOWN_DEVICE= and =UNTRUSTED_FORWARDED= events, and plaintext in an encrypted room, are dropped under either setting.
+*Verifying the people the agent listens to.* The defaults are =encryption_share: all= and =encryption_accept: unverified= (decision e21e4fd3): the agent shares room keys with every device that is not blocked and answers messages from devices nobody verified, but *never gives them commands*: nobody in an encrypted room can use =!sessions=, =!subagent= or any other built-in command, a config =commands:= entry, a plugin command (unless the plugin opts in with =allows_untrusted=) or a =$ OVERRIDE(...)= from an unverified device. Verification is how a person gets those: verify their device from the agent's side, from clawtilla's decision cards or with =libreclaw matrix-verify= (see [[*Device verification (VENTURE #595)][Device verification]]), and their messages are trusted. For the strict behaviour set =encryption_share: verified= and =encryption_accept: verified=: the agent then reads and writes to nobody until their devices are verified (or cross-signed by a user identity the agent trusts) in its crypto state. =UNKNOWN_DEVICE= and =UNTRUSTED_FORWARDED= events, and plaintext in an encrypted room, are dropped under either setting.
 
 * How it works
 
@@ -170,6 +170,64 @@ The same verdict applies to:
 ** Outbound
 
 Attachments first, one at a time --- loaded, uploaded (encrypted in an encrypted room), posted, and the next one only once that event is =SENT= --- then the =m.text=, built exactly as the libsoup channel builds it (speech tags stripped, mentions resolved against the room into =m.mentions= and pills, =m.in_reply_to= for a smart reply). The caller's task finishes when the text is =SENT=. =upload_deadline_seconds= and the caller's cancellable stop an upload; a disconnect fails every unfinished send once. matrix-glib's send queue retries a dropped connection and a 5xx, and never sends plaintext to an encrypted room.
+
+* Device verification (VENTURE #595)
+
+An encrypted agent decides whom to believe by its crypto state: under =encryption_accept: verified= only messages from verified devices are read, and only those are ever trusted (privileged commands, allow lists, the guardian whitelist) under either setting. Verification is how a device gets there. matrix-glib does the protocol --- requests, SAS, the MACs, cross-signing, secret storage --- and keeps every verdict in the agent's store (#473), so a verification outlives a restart. What libreclaw adds is the operator's side.
+
+** The interface: =LcDeviceVerifier= (liblc)
+
+=src/channel/lc-device-verifier.{c,h}=. liblc must not name matrix-glib (see "Why only the executable"), so the channel-neutral half lives there and the matrix-glib channel implements it:
+
+| Call | What it does |
+|------+--------------|
+| =lc_device_verifier_list_verifications()= | the flows still open, oldest first, as =LcVerification= snapshots |
+| =lc_device_verifier_start_verification_async()= | asks a user's device (to-device), or with no device the user in the smallest encrypted room shared with them (in-room) |
+| =lc_device_verifier_decide_verification()= | the operator's answer: =ACCEPT= an incoming request, =MATCH= / =MISMATCH= the emoji, =CANCEL= anything open |
+| =lc_device_verifier_bootstrap_cross_signing_async()= | the account's cross-signing keys and recovery key (below) |
+| =lc_device_verifier_has_cross_signing()= | whether this device holds them |
+| =::verification-changed= | a snapshot every time a flow opens, moves on or ends |
+
+An =LcVerification= carries an id of the channel's own (a random UUID: the protocol's transaction id is chosen by the other side), the channel, the state (=requested=, =ready=, =started=, =sas=, =confirmed=, =done=, =cancelled=), the other user and device, the room of an in-room flow, whether this side asked, and --- from =sas= on --- the seven emoji with their English names and the three decimals; a cancelled flow carries its code and reason (=m.user=, =m.mismatched_sas=, =m.timeout=, ...; =lc.disconnected= when the channel went down). Nothing else: no key, no commitment, no MAC. Errors are =LC_VERIFICATION_ERROR= with a wire name each (=lc_verification_error_reason()=): =not_connected=, =not_found=, =wrong_state=, =invalid=, =exists=, =busy=, =failed=.
+
+** How a flow runs
+
+1. An incoming request (=MatrixCryptoMachine::verification-request=) becomes a flow in =requested=; nothing is accepted until the operator says =accept=. An outgoing one starts in =requested= with =we_started=; the other user's keys are fetched first, and a device they do not list is =not_found=.
+2. Once both sides are ready the channel starts SAS by itself, from an idle (never from inside matrix-glib's state notification, where a =start= could leave ahead of the =ready= being sent); if both sides start, the protocol picks one.
+3. =sas=: the snapshot shows the emoji. =match= confirms; =mismatch= cancels with =m.mismatched_sas=. Nothing is verified until both sides' MACs check out (matrix-glib).
+4. =done=: the other device is verified in the agent's store, and a master key the other side MACed is verified too --- so every device that user cross-signed is trusted as well (matrix-glib's trust rules). A device of theirs that they did not cross-sign is not.
+
+At most 16 flows are open at once; further incoming requests are cancelled, so whoever can send the agent a to-device message cannot pile them up. Ended flows leave the list. A disconnect reports every open flow cancelled (=lc.disconnected=).
+
+** Cross-signing and the recovery key
+
+=lc_device_verifier_bootstrap_cross_signing_async(verifier, password, reset, ...)=:
+
+1. the account's own keys are re-read; if it already has a master key (or this device holds cross-signing keys) the call fails =exists= unless =reset= --- a reset makes a new identity, and everyone who verified the agent sees an identity reset;
+2. matrix-glib makes the three keys and uploads them under user-interactive auth: =m.login.password= with the password given (=m.login.dummy= where a server asks for nothing; any other stage cannot be done here);
+3. secret storage is created with a random key (no passphrase) and the new keys stored in it; its recovery key is returned once;
+4. the recovery key is written to =<state_dir>/agents/<agent>/matrix/recovery-key=, mode 0600, through a temporary file and a rename, on a worker thread. If the write fails the call still returns the key (it is the only copy) and logs why.
+
+The password is copied once, wiped (=explicit_bzero()=) as soon as the UIA request is done, and never stored or logged; the recovery key is wiped from every buffer libreclaw owns once handed over (=lc_verification_secret_free()=). =libreclaw matrix-forget= deletes the recovery-key file with the rest of the state. Copies the JSON libraries make while encoding a request (matrix-glib's UIA body, json-glib's parser and generator) are freed without a wipe; libreclaw cannot reach them.
+
+** From clawtilla: the link
+
+LcApp re-emits every flow as =LcApp::verification-changed= and sends it over the clawtilla link as =matrix.verification=; the operator's answers come back as =matrix.verify= and are answered with =matrix.verify_result=. The frames and their members are in [[file:bridge.org::*Matrix device verification][bridge.org]]. =lc_app_get_device_verifier()= is the in-process handle. Decisions and bootstraps are audited (=matrix_verification_decided=, =matrix_verification= with the outcome, =matrix_cross_signing=), with no secret in the detail.
+
+** From a terminal: =libreclaw matrix-verify=
+
+#+begin_src sh
+libreclaw matrix-verify -c ~/.libreclaw/config.yaml                 # wait to be asked
+libreclaw matrix-verify -c ~/.libreclaw/config.yaml \
+    --user @zach:example.org --device ABCDEFGHIJ                     # ask
+libreclaw matrix-verify -c ~/.libreclaw/config.yaml --bootstrap     # cross-signing
+#+end_src
+
+The agent must be stopped: the command connects the agent's own channel on its own crypto state. It waits for (or makes) one request, asks =Accept? [y/N]=, prints the seven emoji with their names and the numbers, asks =y= (match) or =n= (they differ; anything else cancels), and exits 0 when the device is verified, 1 when anything else happened, 130 on Ctrl-C (which cancels the flow). A second request while one is open is declined. =--bootstrap= reads the password with the terminal's echo off and prints the recovery key once. Everything runs on one main loop: the terminal is read with =g_data_input_stream_read_line_async()=. Before it exits it calls =lc_matrix_glib_channel_shutdown_async()=: matrix-glib writes its store through a detached thread, so a process that exits straight after a disconnect can lose the last writes (the verification it just recorded among them); the shutdown waits for them with =matrix_store_flush_async()=, on that thread.
+
+** Tests
+
+=tests/matrix/test-matrix-glib-channel.c=, every bot reading with =encryption_accept: verified= set explicitly: =/mg-channel/verify/sas-match= (Alice's message is dropped before; she asks, the operator accepts, both see the same emoji, names and decimals, both confirm; her device and identity are verified and her =!subagent= is handed on trusted), =verify/sas-mismatch= (=m.mismatched_sas=, nothing verified, still dropped; a decision on the ended flow is =not_found=), =verify/cancel= (declined at the request: =m.user=; cancelled by Alice at the emoji; a disconnect: =lc.disconnected=), =verify/restart-keeps-device= and =restart-keeps-identity= (a restarted bot on the same state still trusts her, without and with cross-signing), =verify/second-device= (after one verification a second device of Alice's that she never verified is refused, and a third that she verified from her first device --- cross-signed --- is believed), =verify/outgoing= (the operator asks: an unknown device and a user in no shared room are =not_found=; Alice accepts; done), =verify/bootstrap= (a password UIA route: a wrong password fails and writes nothing; the right one returns the key, which is in the 0600 file; the password reached only the UIA endpoint; again is =exists=; a reset makes a new key) and =verify/cli= (the real =libreclaw matrix-verify= against the mock: it waits, takes =y= twice, prints every emoji name Alice sees, exits 0, and the agent started afterwards on the same state trusts her). =tests/test-clawtilla-channel.c=: =/clawtilla-channel/matrix-verify/answered= and =matrix-verification/sent= (the frames; below).
 
 * What is not done
 

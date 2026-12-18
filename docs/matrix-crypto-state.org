@@ -48,7 +48,10 @@ Fedora packages needed on top of libreclaw's own: =sqlcipher-devel= (=sqlcipher=
     secrets/                               0700
         key-check                          0600, sealed fixed text: refuses a wrong key at open
         <64 hex>.secret                    0600, one sealed secret each
+    recovery-key                           0600, only after a cross-signing bootstrap
 #+end_example
+
+=recovery-key= is the secret-storage recovery key a cross-signing bootstrap made (VENTURE #595; [[file:matrix-glib-channel.org::*Cross-signing and the recovery key][matrix-glib-channel.org]]): one line, in the clear, for the operator --- it is what restores the agent's cross-signing identity on another device, so it is kept beside the state it unlocks, readable by this user only, and goes with it on =matrix-forget=. Nothing in libreclaw reads it back.
 
 - =state_dir= must be absolute. It may itself be a symlink (=/home= is one on Silverblue), but nothing below it may be: =agents=, =<agent_id>=, =matrix=, =secrets= and every file are opened with =O_NOFOLLOW=, and a symlink there is refused, never followed.
 - =agent_id= is one path component: 1-128 of =[A-Za-z0-9._-]=, not starting with a dot. Anything else (=..=, =a/b=, a space, a newline) is refused before anything is created.
