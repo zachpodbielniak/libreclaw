@@ -3,8 +3,8 @@
 #+authors: bufferlo
 #+categories: channels matrix e2ee matrix-glib
 #+created: 2026-12-18T00:00:00+00:00
-#+updated: 2026-12-18T00:00:00+00:00
-#+version: 1
+#+updated: 2026-12-18T12:00:00+00:00
+#+version: 2
 
 * Summary
 
@@ -19,21 +19,23 @@
 #+begin_src sh
 git submodule update --init --recursive deps/matrix-glib
 make MATRIX_GLIB=1            # libreclaw with the matrix-glib channel
-make MATRIX_GLIB=1 test       # adds test-mg-*.c and the link-order check
+make MATRIX_GLIB=1 test       # adds tests/matrix/*.c and the link-order check
 make link-order-check MATRIX_GLIB=1
 #+end_src
 
 Fedora packages, beyond libreclaw's own: =sqlcipher-devel=, =libsecret-devel=, =openssl-devel= and =cargo= (matrix-glib's vodozemac shim is Rust; its crates come from crates.io unless matrix-glib's =make vendor= has populated =crypto-shim/vendor=). matrix-glib is built with =GIR=0 RTC=0=: the channel needs neither introspection nor MatrixRTC.
 
-What =MATRIX_GLIB=1= changes, and nothing else:
+What =MATRIX_GLIB=1= changes, and nothing else. There is one build layout for all of libreclaw's Matrix code with end-to-end encryption --- this channel (#472) and the per-agent crypto state it opens (#473, [[file:matrix-crypto-state.org][matrix-crypto-state.org]]):
 
 | Piece | Where |
 |-------+-------|
-| =build/release/liblc-matrix-glib.a= | =src/matrix-glib/*.c=; never part of =LIB_SOURCES=, the GIR or the installed headers |
-| =obj/matrix-glib/lc-sqlite-database-sqlcipher.o= | =src/db/lc-sqlite-database.c= compiled again against =/usr/include/sqlcipher/sqlite3.h= with =-DSQLITE_HAS_CODEC= |
-| the =libreclaw= link line | =MG_EXE_LIBS=: the archives in one group, then =-lsqlcipher -lcrypto=, then the rest; no =-lsqlite3= |
-| =clients/cli/main.c= | =lc_matrix_glib_register()= before =lc_app_new()= (=LC_HAVE_MATRIX_GLIB=) |
-| =make test= | builds =tests/test-mg-*.c= with the same =MG_EXE_LIBS= and runs =tests/test-link-order.sh= |
+| =deps/matrix-glib= | one submodule; built by one grouped make rule (=deps= and =libmatrix-glib-1.0.a=, =GIR=0 RTC=0=), which also makes its orm-glib (SQLCipher) and =libmvz.a= |
+| =build/release/liblc-matrix-1.0.a= | one archive: every =src/matrix/*.c= (the channel, the crypto state, the secret store, their helpers); never part of =LIB_SOURCES=, the GIR or the installed headers |
+| =obj/matrix/lc-sqlite-database-sqlcipher.o= | =src/db/lc-sqlite-database.c= compiled again against =/usr/include/sqlcipher/sqlite3.h= with =-DSQLITE_HAS_CODEC= (=MATRIX_SQLCIPHER_CFLAGS=). A loose object on the link line, not an archive member, so it always replaces liblc's copy |
+| =MATRIX_GLIB_CFLAGS= | matrix-glib's, its build directory's and its orm-glib's headers, plain =-I=, plus =-DLC_HAVE_MATRIX_GLIB=; only =src/matrix/=, =clients/cli/main.c= and =tests/matrix/= get them. The suites add =MATRIX_TEST_CFLAGS= (matrix-glib's =tests/= mocks, =MATRIX_COMPILATION=) |
+| =MATRIX_LINK= | the one link line, for the executable and every =tests/matrix/= suite: =liblc-matrix-1.0.a=, liblc, matrix-glib, orm-glib and =libmvz.a= in one group; then =-lsqlcipher -lcrypto=; then podomation and the rest with =sqlite3= filtered out of the pkg-config list, plus =libsecret-1= and the Rust runtime's system libraries; no =-lsqlite3= at all |
+| =clients/cli/main.c= | =lc_matrix_glib_register()= before =lc_app_new()=, and the =matrix-forget= subcommand (=LC_HAVE_MATRIX_GLIB=) |
+| =make test= | builds =tests/matrix/*.c= with =MATRIX_LINK= and runs =tests/test-link-order.sh= |
 
 * Why only the executable: the link order
 
@@ -49,9 +51,9 @@ Three guards, each shown to fail on the thing it guards against:
 
 | Guard | Fails when |
 |-------+------------|
-| =tests/test-embedded-no-matrix-glib.sh= (every =make test=) | liblc's archive or shared library defines or needs a =matrix_=, =orm_=, =mvz_=, =lc_matrix_glib_=, =lc_matrix_crypto_state_=, =sqlite3_key= or =sqlcipher_= symbol, or the shared library needs =libsqlcipher= |
+| =tests/test-embedded-no-matrix-glib.sh= (every =make test=) | liblc's archive or shared library defines or needs a =matrix_=, =orm_=, =mvz_=, =sqlite3_key= or =sqlcipher_= symbol, or any =lc_matrix_= symbol but liblc's own =lc_matrix_channel_*= (libsoup channel) and =lc_matrix_backend_*=; or the shared library needs =libsqlcipher= |
 | =tests/test-link-order.sh= (=make link-order-check=; =make test= with =MATRIX_GLIB=1=) | =libsqlcipher= is not in the executable's =NEEDED=, or a =libsqlite3= comes before it |
-| =tests/test-mg-sqlcipher.c= | =PRAGMA cipher_version= has no answer on a database libreclaw opened, =HAS_CODEC= is off, =sqlite3_open_v2= and =sqlite3_key= come from different libraries (or not from SQLCipher), or a keyed matrix-glib store is plain SQLite on disk. Its database work runs on worker threads. |
+| =tests/matrix/test-matrix-sqlcipher.c= | =PRAGMA cipher_version= has no answer on a database libreclaw opened, =HAS_CODEC= is off, =sqlite3_open_v2= and =sqlite3_key= come from different libraries (or not from SQLCipher), or a keyed matrix-glib store is plain SQLite on disk. Its database work runs on worker threads. |
 
 * Configuration
 
@@ -61,10 +63,21 @@ All of =channels.matrix= keeps its meaning ([[file:configuration.org::*=channels
 |-----+--------+---------+---------|
 | =backend= | =libsoup=, =matrix-glib= | =libsoup= | Which implementation. Anything else is refused (=LC_ERROR_CONFIG_INVALID=), not taken for the default. |
 | =encryption= | boolean | =false= | Read and write encrypted rooms. Implies =backend: matrix-glib=. |
-| =encryption_share= | =verified=, =cross_signed=, =all= | =verified= | Which devices receive the room keys of what the bot says: devices the bot verified (matrix-glib's strict default), also devices their owner cross-signed, or every device that is not blocked. A typo is refused, never widened. |
+| =encryption_share= | =verified=, =cross_signed=, =all= | =verified= | Which devices receive the room keys of what the bot says: devices the bot verified (matrix-glib's strict default), also devices their owner cross-signed, or every device that is not blocked. A typo is refused, never widened. The one key for this policy: parsed by =lc_matrix_crypto_state_policy_from_config()= (see [[file:matrix-crypto-state.org::*Key-sharing policy][Key-sharing policy]]). |
 | =device_id= | string | from =/account/whoami= | The device the access token belongs to. Normally not needed. |
 
-With =encryption: true= the agent's state lives under =session.persist_dir= (else the configuration file's directory), keyed by =agent.name=. Without a state directory and an agent name the channel refuses to connect: keys that vanish at every restart make a new device each time, which every member of every room would have to trust again.
+With =encryption: true= the agent's state lives in =<state_dir>/agents/<agent.name>/matrix/=, where =state_dir= is =session.persist_dir= (else the configuration file's directory), made absolute (=~= expanded) --- =lc_matrix_glib_crypto_state_location()=, which =matrix-forget= uses too. Without a state directory and an agent name the channel refuses to connect: keys that vanish at every restart make a new device each time, which every member of every room would have to trust again.
+
+The device is the access token's (=whoami=, or =device_id=). The channel never logs in, so it cannot pass =initial_device_display_name=; instead, once connected with encryption, it lists the account's devices and, if its own has no name, renames it to the crypto state's =clawtilla (<agent>)= --- once, best effort, and never over a name somebody gave it.
+
+Deleting an agent must delete its crypto state too. libreclaw has no agent deletion of its own, and a host that embeds liblc cannot link the crypto state, so the executable has a subcommand for it:
+
+#+begin_src sh
+libreclaw matrix-forget -c ~/.libreclaw/config.yaml         # says what it would delete
+libreclaw matrix-forget -c ~/.libreclaw/config.yaml --yes   # deletes it (stop the agent first)
+#+end_src
+
+It runs =lc_matrix_crypto_state_remove_async()= (on a worker) and waits for it in a main loop. The agent is a new device the next time it starts.
 
 #+begin_src yaml
 channels:
@@ -87,19 +100,22 @@ The channel belongs to the thread-default main context it was created on --- an 
 Nothing reads a file, a socket or a database on that context:
 
 - the access-token file is read on a worker (=g_task_run_in_thread()=);
-- the crypto state is opened by #473's asynchronous call;
+- the crypto state is opened by =lc_matrix_crypto_state_open_async()= (a worker), and dropped only after the client and the machine, so its dispose hands the last store reference to its close worker;
+- the channel itself never calls a =MatrixStore= or =MatrixSecretStore= function (the store's calls are synchronous);
 - the store is loaded with =matrix_client_load_from_store_async()= (matrix-glib keeps its store on its own thread);
 - outbound attachments are loaded with =g_file_load_contents_async()=, inbound ones written on a worker;
 - every request is matrix-glib's, asynchronous.
 
+*Not yet true inside matrix-glib (v0.21.0).* With the SQLCipher store, matrix-glib itself still makes some synchronous store reads on the client's context, which is this channel's: =matrix_crypto_machine_start_async()= loads the account, the tracked users, the Olm and Megolm sessions and the backup state inline (=start_with_pickle_key()=); the sync provider reads the sync token and filter id when it starts (=matrix_sync_v2_start()=, =ensure_filter()=); and a user's stored devices are loaded when the user is first seen (=matrix-crypto-devices.c=). Writes go to the store's writer thread. These are reads of a small local database, at start-up and per new user, but they are I/O on the loop; the fix belongs in matrix-glib (read them on the store thread, as =matrix_client_load_from_store_async()= and the timeline already do).
+
 ** Connect
 
 1. Access token: from the configuration, or the file on a worker.
-2. State: #473's =lc_matrix_crypto_state_open_async()= when a state directory and agent name are known, else memory stores (refused with encryption).
+2. State: =lc_matrix_crypto_state_open_async()= when a state directory and agent name are known, else memory stores (refused with encryption). The channel keeps the =LcMatrixCryptoState= while the client lives (its store getters are transfer none).
 3. =GET /account/whoami=: the token must be =user_id='s, and names the device.
 4. One =MatrixClient= (sync v2, which carries presence), its session, its store loaded.
 5. With encryption, a =MatrixCryptoMachine= with the =encryption_share= policy, started.
-6. Presence online, sync started, =connection-changed= =TRUE=.
+6. Presence online, sync started, =connection-changed= =TRUE=; the device named if it has no name.
 
 A second connect while connecting or connected is refused (=LC_ERROR_CHANNEL_CONNECTION=). A sync that stops for good (a revoked token) emits =connection-changed= =FALSE=; matrix-glib's own back-off handles transient failures.
 
@@ -120,15 +136,15 @@ Reactions are read from the target's =MatrixReactionSummary= when matrix-glib re
 
 Attachments first, one at a time --- loaded, uploaded (encrypted in an encrypted room), posted, and the next one only once that event is =SENT= --- then the =m.text=, built exactly as the libsoup channel builds it (speech tags stripped, mentions resolved against the room into =m.mentions= and pills, =m.in_reply_to= for a smart reply). The caller's task finishes when the text is =SENT=. =upload_deadline_seconds= and the caller's cancellable stop an upload; a disconnect fails every unfinished send once. matrix-glib's send queue retries a dropped connection and a 5xx, and never sends plaintext to an encrypted room.
 
-* Stubs and what is not done
+* What is not done
 
-- *The crypto state is a stub.* =src/matrix-glib/lc-matrix-crypto-state-stub.c= implements #473's declared API (=lc-matrix-crypto-state.h=) with in-memory stores and says so once per process. Until #473 lands, an encrypted agent is a new device at every start. #473 replaces the file; nothing else changes.
+- *matrix-glib's synchronous store reads* on the client's context: see "Threads and contexts".
 - *Undelivered events across a restart.* The libsoup channel persists its sync token only past batches fully handed on, so a stop mid-fetch re-fetches them. matrix-glib commits its token itself; an event that was waiting (for a reply context, a download or a key) when the agent stopped is not handed on after the restart.
 - *The libsoup channel stays the default* until parity is declared; then =backend= can flip.
 
 * Parity with the libsoup channel's tests
 
-=tests/test-mg-matrix-channel.c= runs the real channel against matrix-glib's mock homeserver (its =tests/mock-e2ee.c=: a stateful server with a real =/sync=, key upload, claim and to-device delivery). Each group of =tests/test-matrix-channel.c=:
+=tests/matrix/test-matrix-glib-channel.c= runs the real channel against matrix-glib's mock homeserver (its =tests/mock-e2ee.c=: a stateful server with a real =/sync=, key upload, claim and to-device delivery). Each group of =tests/test-matrix-channel.c=:
 
 | libsoup channel group | matrix-glib channel |
 |-----------------------+---------------------|
@@ -162,7 +178,9 @@ Attachments first, one at a time --- loaded, uploaded (encrypted in an encrypted
 | =connect/twice-is-refused= | =/mg-channel/connect/twice-is-refused= |
 | =media/redirect-chain-*= | not applicable: matrix-glib's media manager owns downloads (=/media/*= there) |
 
-New with this channel: =/mg-channel/connect/no-token-refused=, =wrong-account-refused=, =/mg-channel/inbound/initial-sync-is-history=, =one-turn-per-message=, =/mg-channel/send/typing= (typing only when asked, never on receipt), =/mg-channel/inject-route=, =/mg-channel/factory=, and the encrypted rooms: =/mg-channel/e2ee/receive-and-mention= (decrypted before the filters; =require_mention= by body, by =m.mentions= and by push rule; no plaintext on the wire), =e2ee/send= (the reply is =m.room.encrypted= and the other device reads it), =e2ee/late-key=, =e2ee/key-never-comes=, =e2ee/needs-state=, =e2ee/plaintext-never-sent=.
+New with this channel: =/mg-channel/connect/no-token-refused=, =wrong-account-refused=, =/mg-channel/inbound/initial-sync-is-history=, =one-turn-per-message=, =/mg-channel/send/typing= (typing only when asked, never on receipt), =/mg-channel/inject-route=, =/mg-channel/factory=, and the encrypted rooms: =/mg-channel/e2ee/receive-and-mention= (decrypted before the filters; =require_mention= by body, by =m.mentions= and by push rule; no plaintext on the wire), =e2ee/send= (the reply is =m.room.encrypted= and the other device reads it), =e2ee/late-key=, =e2ee/key-never-comes=, =e2ee/restart-keeps-device= (a restart on the real crypto state is the same device --- same identity key, no new key upload --- and reads a message sent while it was stopped with the room key it had before; the device is named once), =e2ee/needs-state=, =e2ee/plaintext-never-sent=.
+
+=tests/test-matrix-forget.sh= (=make test= with =MATRIX_GLIB=1=): =libreclaw matrix-forget= without =--yes= deletes nothing; with it, the agent's =matrix/= directory is gone and another agent's is left.
 
 =tests/test-matrix-backend.c= (every build): the libsoup channel by default, the refusal without a factory (=encryption= and =backend=), an unknown =backend= refused, an installed factory used, a reload through the interface, and an embedded =LcApp= that starts without its Matrix channel and logs why.
 

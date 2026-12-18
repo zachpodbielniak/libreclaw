@@ -1,24 +1,24 @@
 #+title: Matrix E2EE crypto state, per agent
 #+description: Where an agent's encrypted Matrix state lives, how its keys are made and kept, the headless secret store, the key-sharing policy, and how it is removed (VENTURE #473)
-#+authors: wildebuild
+#+authors: wildebuild, bufferlo
 #+categories: matrix e2ee security storage
 #+created: 2026-12-18T00:00:00+00:00
-#+updated: 2026-12-18T00:00:00+00:00
-#+version: 1
+#+updated: 2026-12-18T12:00:00+00:00
+#+version: 2
 
 * Summary
 
 - An agent that talks end-to-end encrypted Matrix keeps its device, its Olm/Megolm state and its session secrets in one directory: =<state_dir>/agents/<agent_id>/matrix/=. Nothing goes under HOME.
 - Everything there is encrypted under one random 32-byte root key, =store.key= (0600). The key comes from =getrandom(2)=, is never in config, IPC, logs or argv, and is wiped from memory (=explicit_bzero=) once two working keys are derived from it.
 - The Matrix store is matrix-glib's SQLCipher =MatrixStore=. Secrets (access token, pickle key, cross-signing keys) go in =LcMatrixSecretStoreFile=, a headless =MatrixSecretStore= in libreclaw: one AES-256-GCM sealed 0600 file per secret.
-- Built only with =MATRIX_GLIB=1=, only into =liblc-matrix-1.0.a=, which only the standalone =libreclaw= executable links. Embedded hosts (clawtilla, cmacs) never link it; see [[file:design/sqlcipher-sqlite.org][design/sqlcipher-sqlite.org]] (option 3, decided 2026-12-18).
+- Built only with =MATRIX_GLIB=1=, only into =liblc-matrix-1.0.a= (with the matrix-glib channel that opens it, [[file:matrix-glib-channel.org][matrix-glib-channel.org]]), which only the standalone =libreclaw= executable links. Embedded hosts (clawtilla, cmacs) never link it; see [[file:design/sqlcipher-sqlite.org][SQLCipher and plain SQLite in one process]] (option 3, decision 0b6f1393).
 - Every disk operation runs on a worker thread. The async API may be called from the main loop; the one blocking call (=lc_matrix_crypto_state_remove()=) refuses to run on a thread that owns the default main context.
 
 * Building
 
 #+begin_src sh
 make MATRIX_GLIB=1            # also builds deps/matrix-glib, its orm-glib and the vodozemac shim
-make MATRIX_GLIB=1 test       # runs build/release/tests/test-matrix-crypto-state with the rest
+make MATRIX_GLIB=1 test       # runs every build/release/tests/ suite of tests/matrix/ with the rest
 #+end_src
 
 With =MATRIX_GLIB= unset (the default) nothing in =src/matrix/= or =tests/matrix/= is compiled, and the build is exactly what it was.
@@ -27,17 +27,17 @@ Fedora packages needed on top of libreclaw's own: =sqlcipher-devel= (=sqlcipher=
 
 ** How it links
 
-=config.mk= defines:
+=config.mk= defines (one layout for the channel and this code; [[file:matrix-glib-channel.org::*Building][matrix-glib-channel.org]] has the whole table):
 
 | Variable             | What it is                                                                                  |
 |----------------------+---------------------------------------------------------------------------------------------|
 | =MATRIX_GLIB=          | =1= to build any of this. Default =0=.                                                        |
 | =MATRIX_GLIB_DIR=      | The matrix-glib checkout. Default =deps/matrix-glib= (submodule, v0.21.0).                    |
-| =MATRIX_GLIB_CFLAGS=   | matrix-glib's and orm-glib's headers. Only =src/matrix/= and =tests/matrix/= get them.          |
-| =MATRIX_LIB_STATIC=    | =build/<type>/liblc-matrix-1.0.a=: the objects of =src/matrix/=.                                |
-| =MATRIX_LINK=          | A link group of that archive, matrix-glib, orm-glib and =libmvz.a=, then =-lsqlcipher -lcrypto -lsecret-1= and the Rust runtime's system libraries. |
+| =MATRIX_GLIB_CFLAGS=   | matrix-glib's and orm-glib's headers (=-I=, so they get our warnings too) and =-DLC_HAVE_MATRIX_GLIB=. Only =src/matrix/=, =clients/cli/main.c= and =tests/matrix/= get them. |
+| =MATRIX_LIB_STATIC=    | =build/<type>/liblc-matrix-1.0.a=: the objects of =src/matrix/= --- this code and the matrix-glib channel. |
+| =MATRIX_LINK=          | The whole link line after the objects: that archive, liblc, matrix-glib, orm-glib and =libmvz.a= in one group, then =-lsqlcipher -lcrypto=, then podomation and the rest of the libraries with =sqlite3= filtered out, =libsecret-1= and the Rust runtime's system libraries. |
 
-=MATRIX_LINK= goes on a link line /before/ =$(LDFLAGS)=. SQLCipher and plain SQLite export the same =sqlite3_*= symbols and the executable's first =NEEDED= entry wins for the whole process, so =-lsqlcipher= must come ahead of libsoup's and libreclaw's own =-lsqlite3=. The test is linked exactly that way. orm-glib refuses to key a handle when plain SQLite answered, so a wrong order fails loudly rather than writing plaintext.
+=MATRIX_LINK= is the executable's link line and every =tests/matrix/= suite's, with =obj/matrix/lc-sqlite-database-sqlcipher.o= (liblc's SQLite backend compiled against SQLCipher's header) as a loose object ahead of it. SQLCipher and plain SQLite export the same =sqlite3_*= symbols and the executable's =NEEDED= list decides which one wins for the whole process, so =-lsqlcipher= is the first shared library named and no =-lsqlite3= is named at all (=tests/test-link-order.sh=). orm-glib refuses to key a handle when plain SQLite answered, so a wrong order fails loudly rather than writing plaintext.
 
 * On disk
 
@@ -113,7 +113,7 @@ MatrixSecretStore   *lc_matrix_crypto_state_get_secret_store        (LcMatrixCry
 const gchar         *lc_matrix_crypto_state_get_directory           (LcMatrixCryptoState *self);
 const gchar         *lc_matrix_crypto_state_get_device_display_name (LcMatrixCryptoState *self);
 
-MatrixCryptoPolicy  *lc_matrix_crypto_state_policy_from_config      (LcConfig *config);
+MatrixCryptoPolicy  *lc_matrix_crypto_state_policy_from_config      (LcConfig *config, GError **error);
 
 void                 lc_matrix_crypto_state_remove_async  (const gchar *state_dir, const gchar *agent_id,
                                                            GCancellable *cancellable,
@@ -124,7 +124,7 @@ gboolean             lc_matrix_crypto_state_remove        (const gchar *state_di
 #+end_src
 
 - The getters return the state's own references (transfer none). Do not keep the store past the state: dropping the state is what closes it.
-- =get_device_display_name()= is =clawtilla (<agent_id>)=, the =initial_device_display_name= to log in with. It is the name a person sees in their device list when they revoke the session later.
+- =get_device_display_name()= is =clawtilla (<agent_id>)=, the name a person sees in their device list when they verify or revoke the session. The matrix-glib channel logs in with an access token, not a password, so it cannot pass it as =initial_device_display_name=; it renames its device to it once, if the device has no name.
 - Opens run one at a time in a process (two first opens of one agent must not both run the store's schema migrations). An open is a few small reads and one SQLCipher open with a raw key, so this costs nothing that matters.
 
 ** Off the main loop
@@ -139,17 +139,27 @@ gboolean             lc_matrix_crypto_state_remove        (const gchar *state_di
 
 A reopen or a removal waits, on its own worker thread, for any close of the same directory still in flight, so a restart never overlaps the previous close and a removal never races a close that is still writing.
 
-The =MatrixStore= read and write calls themselves (=matrix_store_get_value()= and the rest) are matrix-glib's and synchronous. matrix-glib queues writes to its own writer thread, but whoever drives the store has to keep its synchronous reads off the main loop.
+The =MatrixStore= read and write calls themselves (=matrix_store_get_value()= and the rest) are matrix-glib's and synchronous. matrix-glib queues writes to its own writer thread, but whoever drives the store has to keep its synchronous reads off the main loop. The channel never calls them; matrix-glib v0.21.0 still reads some inline on the client's context (crypto machine start, sync start, a user's devices when first seen) --- see [[file:matrix-glib-channel.org::*Threads and contexts][Threads and contexts]].
 
 * Key-sharing policy
 
 #+begin_src yaml
 channels:
   matrix:
-    e2ee_blacklist_unverified: true    # the default; set false to opt out
+    encryption_share: verified    # the default; cross_signed or all to widen it
 #+end_src
 
-=lc_matrix_crypto_state_policy_from_config()= starts from matrix-glib's strict defaults. Those share room keys only with verified devices and accept forwarded keys only from our own verified devices. It then sets =matrix_crypto_policy_set_blacklist_unverified()= from =channels.matrix.e2ee_blacklist_unverified=. That is TRUE unless the config says =false=, so an unverified device never gets a room key. With no config at all it is strict too.
+One key for one policy: =channels.matrix.encryption_share= (=LC_MATRIX_CRYPTO_POLICY_KEY=).
+
+| Value          | Room keys go to                                              |
+|----------------+--------------------------------------------------------------|
+| =verified= (default) | devices the agent verified (strict)                      |
+| =cross_signed=   | those, and devices their owner cross-signed                  |
+| =all=            | every device that is not blocked                             |
+
+=lc_matrix_crypto_state_policy_from_config()= starts from matrix-glib's strict defaults (keys only to verified devices, forwarded keys only from our own verified devices) and sets the share mode. Unset, or no config at all, is =verified=. Anything else is refused with =LC_ERROR_CONFIG_INVALID=, and the channel is not built: a typo is never taken for a wider setting.
+
+Why one key and not two. #473 first had a boolean =e2ee_blacklist_unverified= (default =true=) and #472 had =encryption_share=. They set the same thing --- who receives room keys --- and they conflict: matrix-glib applies the blacklist before the share mode, so =e2ee_blacklist_unverified: true= with =encryption_share: cross_signed= silently shares with verified devices only, and the cross-signing setting does nothing. =encryption_share= was kept because it says all three choices, its default is just as strict, and it was already the documented channel key. =matrix_crypto_policy_set_blacklist_unverified()= is set for =verified= only, where it repeats the mode, and left off for the other two. =e2ee_blacklist_unverified= is no longer read.
 
 clawtilla generates this key into an agent's config from its own schema; that half is clawtilla's.
 
@@ -162,6 +172,8 @@ clawtilla generates this key into an agent's config from its own schema; that ha
 - Removing state that does not exist succeeds, and so does removing it twice.
 
 Close every =LcMatrixCryptoState= of the agent first.
+
+libreclaw has no agent deletion of its own, and a host that embeds liblc cannot link this code, so the =libreclaw= executable runs the removal for whoever deletes the agent: =libreclaw matrix-forget -c <config> --yes=, with the agent stopped. It finds the directory as the channel does (=lc_matrix_glib_crypto_state_location()=) and calls =lc_matrix_crypto_state_remove_async()=. Without =--yes= it only says what it would delete.
 
 * Tests
 
@@ -178,7 +190,9 @@ Close every =LcMatrixCryptoState= of the agent first.
 | =symlinked-dir=              | A symlink at =matrix/= is refused on open; removal deletes the link and not the target.                    |
 | =bad-agent-ids=              | =..=, =a/b=, =.hidden=, an empty id or a relative state dir are refused and create nothing.                   |
 | =secret-store=               | Missing secrets are =NULL= without an error, replace and clear work, file names do not contain the secret's name, and a file copied to another secret's name does not open. |
-| =policy-from-config=         | Strict by default, with a config that does not mention the key, and with no config; =false= turns it off.   |
+| =policy-from-config=         | =verified= (and the blacklist) by default, with a config that does not mention the key, and with no config; =cross_signed= and =all= widen it with the blacklist off; a typo is refused. |
 | =concurrent-first-open=      | Two opens racing on first use agree on one key.                                                         |
 | =loop-runs-while-stalled=    | With every worker held at its start (a test-only stall hook), =open_async=, a secret lookup and =remove_async= each let a 5 ms heartbeat on the main loop fire 20 times before they finish. The repo's Event Loop rule asks for this. |
 | =sync-remove-refused-on-loop= | The blocking =lc_matrix_crypto_state_remove()= refuses a thread that owns the default main context.       |
+
+The channel's =tests/matrix/test-matrix-glib-channel.c= has the end-to-end half: =/mg-channel/e2ee/restart-keeps-device= restarts an encrypted agent on this state and checks it is the same device (same identity key on the homeserver, no new device keys uploaded) and decrypts a message sent while it was stopped with the Megolm session it stored before.

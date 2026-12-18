@@ -631,9 +631,11 @@ libreclaw/
 │   │   ├── lc-matrix-channel.{h,c}    # Matrix implementation (libsoup)
 │   │   ├── lc-matrix-backend.{h,c}    # LcMatrixBackend; builds "matrix"
 │   │   └── lc-local-channel.{h,c}     # stdin/stdout channel
-│   ├── matrix-glib/                   # MATRIX_GLIB=1, executable only
-│   │   ├── lc-matrix-glib-channel.{h,c}   # Matrix with E2EE
-│   │   └── lc-matrix-crypto-state.h       # #473's API (stub until it lands)
+│   ├── matrix/                        # MATRIX_GLIB=1: liblc-matrix-1.0.a, executable only
+│   │   ├── lc-matrix-glib-channel.{h,c}   # Matrix with E2EE (matrix-glib)
+│   │   ├── lc-matrix-crypto-state.{h,c}   # per-agent store, root key, removal
+│   │   ├── lc-matrix-secret-store-file.{h,c} # headless sealed secret store
+│   │   └── lc-matrix-crypto-util.{h,c}    # HKDF, AES-GCM, private files
 │   ├── session/
 │   │   ├── lc-session.{h,c}           # AI session wrapper
 │   │   ├── lc-session-key.{h,c}       # Session hash key
