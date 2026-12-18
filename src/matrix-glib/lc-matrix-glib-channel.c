@@ -1,0 +1,3704 @@
+/*
+ * lc-matrix-glib-channel.c - The Matrix channel on matrix-glib
+ *
+ * Copyright (C) 2026
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ *
+ * This file is part of libreclaw.
+ *
+ * VENTURE #472.  The same channel as lc-matrix-channel.c -- same config
+ * keys, same filters, same messages handed on -- with matrix-glib doing
+ * the protocol: /sync, the send queue and its retries, media, and end to
+ * end encryption.  It lives beside the libsoup channel until it reaches
+ * parity; LcApp picks one through lc_matrix_backend_create().
+ *
+ * Built only into the libreclaw executable (MATRIX_GLIB=1), never into
+ * liblc: see lc-matrix-backend.c and docs/design/sqlcipher-sqlite.org.
+ *
+ * Threads and contexts.  The channel belongs to the thread-default main
+ * context it was created on (an agent's context in an embedding host,
+ * the default one in the libreclaw executable).  matrix-glib is built on
+ * that same context (matrix_http_new_with_context(), the #471 rule), so
+ * its requests and signals arrive there, and every source the channel
+ * adds goes through lc_timeout_add()/lc_idle_add(), which attach to it.
+ * Nothing here reads a file, a socket or a database on that context: the
+ * access-token file is read on a worker, attachment files are loaded and
+ * written with GIO's asynchronous calls or on a worker, and matrix-glib
+ * keeps its store on its own thread.
+ *
+ * How a message reaches LcApp:
+ *
+ *   1. A room's MatrixTimeline appends an event (items-changed with
+ *      nothing removed, at the end).  The event is held in `batch`.
+ *   2. The sync provider's ::synced ends the batch.  The initial sync's
+ *      events are history and are dropped, as the libsoup channel does;
+ *      every other batch's go to their room's queue, in order.
+ *   3. A room hands on the event at the head of its queue once nothing
+ *      is pending on it: its room key (an encrypted event that has not
+ *      decrypted yet), then the replied-to event, then an attachment's
+ *      download.  The filters -- own messages, m.notice, empty bodies,
+ *      bots past their allowance, require_mention -- run on the head, on
+ *      the decrypted event, so they see what a person would.
+ *   4. ::message-received, one per event: one turn per message.  The
+ *      channel never raises typing; LcApp does that when it drains the
+ *      message into a turn (AGENTS.md).
+ */
+
+#include "matrix-glib/lc-matrix-glib-channel.h"
+#include "matrix-glib/lc-matrix-crypto-state.h"
+#include "util/lc-source.h"
+#include "util/lc-text-transform.h"
+
+#include <yaml-glib.h>
+#include <errno.h>
+#include <string.h>
+
+/* How long one typing notice lasts at the homeserver. */
+#define TYPING_TIMEOUT_MS          (30000)
+
+/* An event whose room key has not arrived holds its room this long. */
+#define DECRYPT_WAIT_MS_DEFAULT    (60000)
+
+/* Bounds on the maps that remember events, so a long run cannot grow
+ * them for ever.  Forgetting an old entry only loses an old reaction. */
+#define EVENT_MAP_MAX              (4096)
+#define OWN_EXCERPT_CHARS          (120)
+
+/* The most events one room may hold back while its head waits. */
+#define ROOM_QUEUE_MAX             (512)
+
+#define DEFAULT_MAX_BOT_REPLIES    (3)
+#define DEFAULT_REPLY_CONTEXT      (500)
+#define DEFAULT_UPLOAD_DEADLINE_S  (120)
+
+static guint decrypt_wait_ms = DECRYPT_WAIT_MS_DEFAULT;
+
+static void lc_matrix_glib_channel_iface_init(LcChannelInterface *iface);
+static void lc_matrix_glib_channel_backend_init(LcMatrixBackendInterface *iface);
+
+typedef struct _InItem InItem;
+typedef struct _SendJob SendJob;
+
+struct _LcMatrixGlibChannel
+{
+    GObject              parent_instance;
+
+    /* Configuration */
+    gchar               *homeserver;
+    gchar               *user_id;
+    gchar               *access_token;
+    gchar               *access_token_file;
+    gchar               *device_id;
+    gboolean             require_mention;
+    GStrv                rooms;
+    GStrv                allowed_without_mention;
+    GStrv                bot_users;
+    guint                max_bot_replies;
+    gsize                reply_context_limit;
+    guint                http_timeout_s;
+    guint                upload_deadline_s;
+    LcAttachmentsConfig *attachments_config;
+    gboolean             encryption;
+    MatrixKeyShareMode   key_share;
+    gchar               *state_dir;
+    gchar               *agent_id;
+
+    /* The context the channel and its client belong to. */
+    GMainContext        *context;
+
+    /* Runtime */
+    LcChannelState       state;
+    gboolean             connecting;
+    guint                connect_gen;      /* bumped by every disconnect */
+    MatrixClient        *client;
+    MatrixCryptoMachine *machine;
+    MatrixSyncProvider  *provider;
+    gulong               synced_id;
+    gulong               room_added_id;
+    gulong               room_removed_id;
+    gulong               sync_state_id;
+
+    /* room id -> RoomWatch */
+    GHashTable          *watches;
+
+    /* Events appended since the last ::synced: InItem, in order. */
+    GPtrArray           *batch;
+
+    /* room id -> GQueue of InItem (see the top of the file). */
+    GHashTable          *rooms_queued;
+    GCancellable        *inbound_cancellable;
+    guint                inbound_epoch;
+
+    /* room id -> GUINT: bot messages in a row answered (admit_sender). */
+    GHashTable          *bot_runs;
+
+    /* event id -> excerpt of a message this channel sent. */
+    GHashTable          *own_messages;
+    /* event id -> GHashTable set of "key\x1fsender" last seen on it. */
+    GHashTable          *reaction_seen;
+
+    /* Sends not finished yet: SendJob. */
+    GList               *sends;
+};
+
+G_DEFINE_FINAL_TYPE_WITH_CODE(
+    LcMatrixGlibChannel, lc_matrix_glib_channel, G_TYPE_OBJECT,
+    G_IMPLEMENT_INTERFACE(LC_TYPE_CHANNEL, lc_matrix_glib_channel_iface_init)
+    G_IMPLEMENT_INTERFACE(LC_TYPE_MATRIX_BACKEND,
+                          lc_matrix_glib_channel_backend_init))
+
+/* ========================================================================= */
+/* Text helpers                                                              */
+/*                                                                           */
+/* The same rules as lc-matrix-channel.c, which keeps them static.  They are */
+/* copied rather than shared because that channel is removed at parity; at  */
+/* that point these are the only copy.                                       */
+/* ========================================================================= */
+
+/* "@name:server" -> "name", or NULL. */
+static gchar *
+mxid_localpart(const gchar *user_id)
+{
+    const gchar *start;
+    const gchar *colon;
+
+    if (user_id == NULL || user_id[0] != '@')
+        return NULL;
+
+    start = user_id + 1;
+    colon = strchr(start, ':');
+    if (colon == NULL || colon == start)
+        return NULL;
+
+    return g_strndup(start, (gsize)(colon - start));
+}
+
+/*
+ * strip_reply_fallback:
+ *
+ * A pointer into @body past a legacy reply fallback ("> " lines and the
+ * blank line after them), or @body itself when there is none or nothing
+ * would be left.
+ */
+static const gchar *
+strip_reply_fallback(const gchar *body)
+{
+    const gchar *p;
+
+    if (body == NULL || body[0] != '>')
+        return body;
+
+    p = body;
+    while (*p == '>') {
+        const gchar *nl = strchr(p, '\n');
+
+        if (nl == NULL)
+            return body;
+        p = nl + 1;
+    }
+
+    if (*p == '\n')
+        p++;
+    if (*p == '\0')
+        return body;
+
+    return p;
+}
+
+/* Whether @body names @user_id in full or as "@localpart". */
+static gboolean
+body_contains_mention(
+    const gchar *user_id,
+    const gchar *body
+){
+    g_autofree gchar *localpart = NULL;
+    g_autofree gchar *at_name = NULL;
+
+    if (body == NULL || user_id == NULL)
+        return FALSE;
+
+    if (strstr(body, user_id) != NULL)
+        return TRUE;
+
+    localpart = mxid_localpart(user_id);
+    if (localpart == NULL)
+        return FALSE;
+
+    at_name = g_strdup_printf("@%s", localpart);
+    return strstr(body, at_name) != NULL;
+}
+
+/*
+ * has_visible_text:
+ *
+ * Whether @body has anything but whitespace and zero-width characters.
+ * Two bots that echo empty replies with m.mentions otherwise wake each
+ * other for ever.
+ */
+static gboolean
+has_visible_text(const gchar *body)
+{
+    const gchar *p;
+
+    for (p = body; p != NULL && *p != '\0'; p = g_utf8_next_char(p)) {
+        gunichar ch = g_utf8_get_char(p);
+
+        if (!g_unichar_isspace(ch) &&
+            ch != 0x200B && ch != 0x200C && ch != 0x200D &&
+            ch != 0x200E && ch != 0x200F && ch != 0x2060 && ch != 0xFEFF)
+            return TRUE;
+    }
+
+    return FALSE;
+}
+
+/*
+ * mention_token_in_body:
+ *
+ * Finds "@token" (or @token itself when it starts with '@') in the
+ * lowercased @lower_body, ending at a non-alphanumeric character.  With
+ * @space_is_end FALSE a following space does not end it: a localpart
+ * followed by a space may be the start of somebody's display name.
+ */
+static gboolean
+mention_token_in_body(
+    const gchar *lower_body,
+    const gchar *token,
+    gboolean     space_is_end,
+    gsize       *offset,
+    gsize       *pat_len
+){
+    g_autofree gchar *pattern = NULL;
+    g_autofree gchar *lower_pat = NULL;
+    const gchar *pos;
+    gsize len;
+
+    if (lower_body == NULL || token == NULL || token[0] == '\0')
+        return FALSE;
+
+    pattern = token[0] == '@' ? g_strdup(token) : g_strdup_printf("@%s", token);
+    lower_pat = g_utf8_strdown(pattern, -1);
+    len = strlen(lower_pat);
+
+    for (pos = lower_body; (pos = strstr(pos, lower_pat)) != NULL; pos++) {
+        gchar next_ch = pos[len];
+
+        if (!space_is_end && g_ascii_isspace(next_ch))
+            continue;
+        if (next_ch == '\0' || !g_ascii_isalnum(next_ch)) {
+            if (offset != NULL)
+                *offset = (gsize)(pos - lower_body);
+            if (pat_len != NULL)
+                *pat_len = len;
+            return TRUE;
+        }
+    }
+
+    return FALSE;
+}
+
+/* Display name, localpart or full id of one user in @lower_body. */
+static gboolean
+user_mentioned_in(
+    const gchar *lower_body,
+    const gchar *user_id,
+    const gchar *display_name
+){
+    g_autofree gchar *localpart = NULL;
+
+    if (display_name != NULL && display_name[0] != '\0' &&
+        mention_token_in_body(lower_body, display_name, TRUE, NULL, NULL))
+        return TRUE;
+
+    localpart = mxid_localpart(user_id);
+    if (localpart != NULL &&
+        mention_token_in_body(lower_body, localpart, FALSE, NULL, NULL))
+        return TRUE;
+
+    return user_id != NULL &&
+           mention_token_in_body(lower_body, user_id, TRUE, NULL, NULL);
+}
+
+/*
+ * inject_mention_pills:
+ *
+ * Replaces the first mention of each user in @html with a matrix.to
+ * link.  Display name, then full id, then localpart; a longer token at
+ * the same offset wins.  @names maps user id to this room's display name.
+ */
+static gchar *
+inject_mention_pills(
+    const gchar *html,
+    GPtrArray   *mentions,
+    GHashTable  *names
+){
+    g_autoptr(GHashTable) seen = NULL;
+    gchar *result;
+    guint i;
+
+    if (html == NULL || mentions == NULL || mentions->len == 0)
+        return g_strdup(html);
+
+    result = g_strdup(html);
+    seen = g_hash_table_new(g_str_hash, g_str_equal);
+
+    for (i = 0; i < mentions->len; i++) {
+        const gchar *user_id = g_ptr_array_index(mentions, i);
+        const gchar *display_name = NULL;
+        const gchar *best_token = NULL;
+        g_autofree gchar *localpart = NULL;
+        g_autofree gchar *lower = NULL;
+        g_autofree gchar *pill = NULL;
+        g_autofree gchar *before = NULL;
+        gsize best_offset = 0;
+        gsize best_len = 0;
+        guint attempt;
+        gchar *joined;
+
+        /* A second pass would match inside the href already written. */
+        if (user_id == NULL || g_hash_table_contains(seen, user_id))
+            continue;
+        g_hash_table_add(seen, (gpointer)user_id);
+
+        if (names != NULL)
+            display_name = g_hash_table_lookup(names, user_id);
+        if (display_name != NULL && display_name[0] == '\0')
+            display_name = NULL;
+
+        localpart = mxid_localpart(user_id);
+        lower = g_utf8_strdown(result, -1);
+
+        for (attempt = 0; attempt < 3; attempt++) {
+            const gchar *token;
+            gsize offset;
+            gsize pat_len;
+
+            token = attempt == 0 ? display_name
+                  : attempt == 1 ? user_id : localpart;
+            if (token == NULL ||
+                !mention_token_in_body(lower, token, attempt != 2,
+                                       &offset, &pat_len))
+                continue;
+            if (best_token != NULL &&
+                (offset > best_offset ||
+                 (offset == best_offset && pat_len <= best_len)))
+                continue;
+
+            best_token  = token;
+            best_offset = offset;
+            best_len    = pat_len;
+        }
+
+        if (best_token == NULL)
+            continue;
+
+        pill = g_strdup_printf("<a href=\"https://matrix.to/#/%s\">%s</a>",
+                               user_id,
+                               display_name != NULL ? display_name : best_token);
+        before = g_strndup(result, best_offset);
+        joined = g_strconcat(before, pill, result + best_offset + best_len,
+                             NULL);
+        g_free(result);
+        result = joined;
+    }
+
+    return result;
+}
+
+/*
+ * sanitize_filename:
+ *
+ * The basename of @raw with path separators, control characters and
+ * characters awkward on a filesystem made '_', ".." broken up, and
+ * @fallback_ext appended when there is no extension.  Never NULL.
+ */
+static gchar *
+sanitize_filename(
+    const gchar *raw,
+    const gchar *fallback,
+    const gchar *fallback_ext
+){
+    g_autofree gchar *base = NULL;
+    GString *sb;
+    const gchar *p;
+    gsize i;
+
+    if (raw == NULL || raw[0] == '\0')
+        raw = fallback;
+
+    base = g_path_get_basename(raw);
+    sb = g_string_new(NULL);
+    for (p = base; *p != '\0'; p++) {
+        guchar c = (guchar)*p;
+
+        if (c < 0x20 || c == 0x7f || strchr("/\\:*?\"<>|", c) != NULL)
+            g_string_append_c(sb, '_');
+        else
+            g_string_append_c(sb, (gchar)c);
+    }
+
+    for (i = 1; i < sb->len; i++) {
+        if (sb->str[i - 1] == '.' && sb->str[i] == '.')
+            sb->str[i] = '_';
+    }
+
+    if (sb->len == 0 || strcmp(sb->str, ".") == 0)
+        g_string_assign(sb, fallback);
+
+    if (fallback_ext != NULL && strchr(sb->str, '.') == NULL)
+        g_string_append(sb, fallback_ext);
+
+    return g_string_free(sb, FALSE);
+}
+
+static const gchar *
+extension_for_mime(const gchar *mime)
+{
+    static const gchar *const table[] = {
+        "image/png", ".png",   "image/jpeg", ".jpg",  "image/gif", ".gif",
+        "image/webp", ".webp", "audio/mpeg", ".mp3",  "audio/ogg", ".ogg",
+        "audio/wav", ".wav",   "video/mp4", ".mp4",   "video/webm", ".webm",
+        "application/pdf", ".pdf", "text/plain", ".txt", NULL
+    };
+    guint i;
+
+    for (i = 0; mime != NULL && table[i] != NULL; i += 2) {
+        if (strcmp(table[i], mime) == 0)
+            return table[i + 1];
+    }
+
+    return NULL;
+}
+
+/* m.image & co. as an LcAttachmentKind, or -1 for anything else. */
+static gint
+msgtype_to_attachment_kind(const gchar *msgtype)
+{
+    if (g_strcmp0(msgtype, "m.image") == 0 ||
+        g_strcmp0(msgtype, "m.sticker") == 0)
+        return LC_ATTACHMENT_KIND_IMAGE;
+    if (g_strcmp0(msgtype, "m.audio") == 0)
+        return LC_ATTACHMENT_KIND_AUDIO;
+    if (g_strcmp0(msgtype, "m.video") == 0)
+        return LC_ATTACHMENT_KIND_VIDEO;
+    if (g_strcmp0(msgtype, "m.file") == 0)
+        return LC_ATTACHMENT_KIND_FILE;
+    return -1;
+}
+
+static const gchar *
+attachment_kind_to_msgtype(LcAttachmentKind kind)
+{
+    switch (kind) {
+    case LC_ATTACHMENT_KIND_AUDIO: return "m.audio";
+    case LC_ATTACHMENT_KIND_IMAGE: return "m.image";
+    case LC_ATTACHMENT_KIND_VIDEO: return "m.video";
+    case LC_ATTACHMENT_KIND_FILE:
+    default:                       return "m.file";
+    }
+}
+
+/* Whether @list (NULL-terminated, nullable) holds @item. */
+static gboolean
+strv_has(
+    GStrv        list,
+    const gchar *item
+){
+    return list != NULL && item != NULL &&
+           g_strv_contains((const gchar *const *)list, item);
+}
+
+/* Empties a bounded map before it would pass EVENT_MAP_MAX. */
+static void
+map_bound(GHashTable *map)
+{
+    if (g_hash_table_size(map) >= EVENT_MAP_MAX)
+        g_hash_table_remove_all(map);
+}
+
+/*
+ * room_names:
+ *
+ * user id -> raw display name for every member @room knows.  No I/O.
+ */
+static GHashTable *
+room_names(MatrixRoom *room)
+{
+    GHashTable *names;
+    GListModel *members;
+    guint i;
+    guint n;
+
+    names = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
+    if (room == NULL)
+        return names;
+
+    members = matrix_room_get_members(room);
+    n = g_list_model_get_n_items(members);
+    for (i = 0; i < n; i++) {
+        g_autoptr(MatrixRoomMember) member = g_list_model_get_item(members, i);
+        const gchar *name = matrix_room_member_get_raw_display_name(member);
+
+        g_hash_table_replace(names,
+                             g_strdup(matrix_room_member_get_user_id(member)),
+                             g_strdup(name != NULL ? name : ""));
+    }
+
+    return names;
+}
+
+/* The display name of @user_id in @room, or @user_id. */
+static const gchar *
+member_name(
+    MatrixRoom  *room,
+    const gchar *user_id
+){
+    MatrixRoomMember *member;
+    const gchar *name;
+
+    member = room != NULL ? matrix_room_get_member(room, user_id) : NULL;
+    name = member != NULL ? matrix_room_member_get_raw_display_name(member)
+                          : NULL;
+    return name != NULL && name[0] != '\0' ? name : user_id;
+}
+
+/* ========================================================================= */
+/* Bots answering bots                                                       */
+/* ========================================================================= */
+
+/*
+ * admit_sender:
+ *
+ * Whether a message from @sender may start a turn as far as two bots
+ * answering each other goes: a room answers at most max_bot_replies of
+ * the `bot_users` messages in a row, and anybody else speaking starts
+ * the count again.  Counted only when @count (the message got past
+ * every other filter), the same rule as the libsoup channel.
+ */
+static gboolean
+admit_sender(
+    LcMatrixGlibChannel *self,
+    const gchar         *room_id,
+    const gchar         *sender,
+    gboolean             count
+){
+    guint run;
+
+    if (!strv_has(self->bot_users, sender)) {
+        g_hash_table_remove(self->bot_runs, room_id);
+        return TRUE;
+    }
+
+    if (self->max_bot_replies == 0)
+        return TRUE;
+
+    run = GPOINTER_TO_UINT(g_hash_table_lookup(self->bot_runs, room_id));
+    if (run >= self->max_bot_replies) {
+        if (count && run == self->max_bot_replies) {
+            g_message("matrix-glib: not answering %s in %s: %u of its "
+                      "messages in a row have been answered and nobody "
+                      "else has spoken (max_bot_replies)",
+                      sender, room_id, run);
+            g_hash_table_replace(self->bot_runs, g_strdup(room_id),
+                                 GUINT_TO_POINTER(run + 1));
+        }
+        return FALSE;
+    }
+
+    if (count)
+        g_hash_table_replace(self->bot_runs, g_strdup(room_id),
+                             GUINT_TO_POINTER(run + 1));
+    return TRUE;
+}
+
+/* ========================================================================= */
+/* Inbound queue                                                             */
+/* ========================================================================= */
+
+typedef enum {
+    IN_NEW = 0,     /* not looked at yet */
+    IN_READY        /* filtered in; waiting only for its pending steps */
+} InStage;
+
+struct _InItem {
+    LcMatrixGlibChannel *self;        /* borrowed: a stop drops the item */
+    gchar               *room_id;
+    MatrixEvent         *event;       /* ref: the event as received */
+    InStage              stage;
+    guint                pending;     /* steps the head waits for */
+    guint                flights;     /* callbacks that still hold it */
+    gboolean             dropped;     /* stopped: free, never deliver */
+
+    /* Waiting for a room key (head only). */
+    gulong               decrypt_id;
+    guint                decrypt_timer;
+    gboolean             decrypt_gave_up;
+
+    /* Decided by the filter. */
+    gchar               *sender;
+    gchar               *sender_name;
+    gchar               *body;
+    gboolean             use_reply_to;
+    gint64               ts;
+    gchar               *reply_context;
+
+    /* An attachment, when attachments are on. */
+    gboolean             media_attach;
+    gint                 media_kind;
+    gchar               *media_filename;
+    gchar               *media_mime;
+    gchar               *media_url;
+    gchar               *media_path;
+    gint64               media_size;
+};
+
+static void room_drain(LcMatrixGlibChannel *self, const gchar *room_id);
+
+static InItem *
+in_item_new(
+    LcMatrixGlibChannel *self,
+    const gchar         *room_id,
+    MatrixEvent         *event
+){
+    InItem *item;
+
+    item = g_new0(InItem, 1);
+    item->self    = self;
+    item->room_id = g_strdup(room_id);
+    item->event   = g_object_ref(event);
+    return item;
+}
+
+/* Stops waiting for a room key; no callback is left behind. */
+static void
+in_item_stop_decrypt_wait(InItem *item)
+{
+    if (item->decrypt_id != 0) {
+        g_signal_handler_disconnect(item->event, item->decrypt_id);
+        item->decrypt_id = 0;
+    }
+    if (item->decrypt_timer != 0) {
+        lc_source_remove(item->decrypt_timer);
+        item->decrypt_timer = 0;
+    }
+}
+
+static void
+in_item_free(InItem *item)
+{
+    if (item == NULL)
+        return;
+
+    in_item_stop_decrypt_wait(item);
+    g_clear_object(&item->event);
+    g_free(item->room_id);
+    g_free(item->sender);
+    g_free(item->sender_name);
+    g_free(item->body);
+    g_free(item->reply_context);
+    g_free(item->media_filename);
+    g_free(item->media_mime);
+    g_free(item->media_url);
+    g_free(item->media_path);
+    g_free(item);
+}
+
+/*
+ * in_flight_done:
+ *
+ * One asynchronous step that held @item finished.  A dropped item is
+ * freed by the last of them, touching nothing else; otherwise its room
+ * is drained, which hands it on once nothing is pending.
+ */
+static void
+in_flight_done(InItem *item)
+{
+    g_autoptr(LcMatrixGlibChannel) self = NULL;
+    g_autofree gchar *room = NULL;
+
+    if (item->flights > 0)
+        item->flights--;
+
+    if (item->dropped) {
+        if (item->flights == 0)
+            in_item_free(item);
+        return;
+    }
+
+    if (item->pending > 0)
+        item->pending--;
+
+    self = g_object_ref(item->self);
+    room = g_strdup(item->room_id);
+    room_drain(self, room);
+}
+
+/*
+ * queue_push:
+ *
+ * Appends @item to its room's queue.  A room that has fallen this far
+ * behind drops its oldest waiting event (with a warning) rather than
+ * hold every later one for ever.
+ */
+static void
+queue_push(
+    LcMatrixGlibChannel *self,
+    InItem              *item
+){
+    GQueue *queue;
+
+    queue = g_hash_table_lookup(self->rooms_queued, item->room_id);
+    if (queue == NULL) {
+        queue = g_queue_new();
+        g_hash_table_insert(self->rooms_queued, g_strdup(item->room_id),
+                            queue);
+    }
+
+    if (g_queue_get_length(queue) >= ROOM_QUEUE_MAX) {
+        InItem *old = g_queue_pop_head(queue);
+
+        g_warning("matrix-glib: %s has %u events waiting; dropping %s",
+                  item->room_id, ROOM_QUEUE_MAX,
+                  matrix_event_get_event_id(old->event));
+        in_item_stop_decrypt_wait(old);
+        if (old->flights > 0)
+            old->dropped = TRUE;
+        else
+            in_item_free(old);
+    }
+
+    g_queue_push_tail(queue, item);
+}
+
+/*
+ * inbound_drop_all:
+ *
+ * Stop.  Every queued event is dropped without being handed on; a step
+ * still in flight finds its item dropped and frees it.
+ */
+static void
+inbound_drop_all(LcMatrixGlibChannel *self)
+{
+    GHashTableIter iter;
+    gpointer value;
+    guint i;
+
+    self->inbound_epoch++;
+
+    if (self->inbound_cancellable != NULL)
+        g_cancellable_cancel(self->inbound_cancellable);
+    g_clear_object(&self->inbound_cancellable);
+    self->inbound_cancellable = g_cancellable_new();
+
+    g_hash_table_iter_init(&iter, self->rooms_queued);
+    while (g_hash_table_iter_next(&iter, NULL, &value)) {
+        InItem *item;
+
+        while ((item = g_queue_pop_head(value)) != NULL) {
+            in_item_stop_decrypt_wait(item);
+            if (item->flights > 0)
+                item->dropped = TRUE;
+            else
+                in_item_free(item);
+        }
+        g_queue_free(value);
+        g_hash_table_iter_remove(&iter);
+    }
+
+    for (i = 0; i < self->batch->len; i++)
+        in_item_free(g_ptr_array_index(self->batch, i));
+    g_ptr_array_set_size(self->batch, 0);
+}
+
+/* ------------------------------------------------------------------------- */
+/* Room keys                                                                 */
+/* ------------------------------------------------------------------------- */
+
+/* The event a reader sees: the decrypted one, or the event itself. */
+static MatrixEvent *
+readable_event(MatrixEvent *event)
+{
+    if (MATRIX_IS_ENCRYPTED_EVENT(event))
+        return matrix_encrypted_event_get_decrypted(
+            MATRIX_ENCRYPTED_EVENT(event));
+    return event;
+}
+
+/* An encrypted event that has failed for good (not just "no key yet"). */
+static gboolean
+decrypt_failed_for_good(MatrixEvent *event)
+{
+    const GError *error;
+
+    if (!MATRIX_IS_ENCRYPTED_EVENT(event))
+        return FALSE;
+    if (matrix_encrypted_event_get_decrypted(MATRIX_ENCRYPTED_EVENT(event))
+        != NULL)
+        return FALSE;
+
+    error = matrix_encrypted_event_get_decryption_error(
+        MATRIX_ENCRYPTED_EVENT(event));
+    return error != NULL && !g_error_matches(error, MATRIX_ERROR,
+                                             MATRIX_ERROR_KEY);
+}
+
+static void
+on_item_decrypted(
+    GObject    *object,
+    GParamSpec *pspec,
+    gpointer    user_data
+){
+    InItem *item = user_data;
+
+    (void)object;
+    (void)pspec;
+
+    if (readable_event(item->event) == NULL &&
+        !decrypt_failed_for_good(item->event))
+        return;
+
+    in_item_stop_decrypt_wait(item);
+    in_flight_done(item);
+}
+
+static gboolean
+on_decrypt_wait_expired(gpointer user_data)
+{
+    InItem *item = user_data;
+
+    item->decrypt_timer = 0;
+    item->decrypt_gave_up = TRUE;
+    g_warning("matrix-glib: no room key for %s in %s after %u ms; it is "
+              "not answered",
+              matrix_event_get_event_id(item->event), item->room_id,
+              decrypt_wait_ms);
+    in_item_stop_decrypt_wait(item);
+    in_flight_done(item);
+    return G_SOURCE_REMOVE;
+}
+
+/*
+ * wait_for_key:
+ *
+ * The head is encrypted and has not decrypted yet.  It holds its room
+ * until its key arrives (MatrixEncryptedEvent:decrypted is notified) or
+ * the wait runs out.  Returns FALSE when there is nothing to wait for.
+ */
+static gboolean
+wait_for_key(InItem *item)
+{
+    if (!MATRIX_IS_ENCRYPTED_EVENT(item->event) || item->decrypt_gave_up ||
+        readable_event(item->event) != NULL ||
+        decrypt_failed_for_good(item->event))
+        return FALSE;
+
+    item->pending++;
+    item->flights++;
+    item->decrypt_id = g_signal_connect(item->event, "notify::decrypted",
+                                        G_CALLBACK(on_item_decrypted), item);
+    item->decrypt_timer = lc_timeout_add(decrypt_wait_ms,
+                                         on_decrypt_wait_expired, item);
+    return TRUE;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Mentions                                                                  */
+/* ------------------------------------------------------------------------- */
+
+/* Whether m.mentions.user_ids in @content names @user_id. */
+static gboolean
+mentions_list_has(
+    JsonObject  *content,
+    const gchar *user_id
+){
+    JsonObject *mentions;
+    JsonArray *ids;
+    guint i;
+
+    if (!json_object_has_member(content, "m.mentions") ||
+        !JSON_NODE_HOLDS_OBJECT(json_object_get_member(content,
+                                                       "m.mentions")))
+        return FALSE;
+
+    mentions = json_object_get_object_member(content, "m.mentions");
+    if (!json_object_has_member(mentions, "user_ids") ||
+        !JSON_NODE_HOLDS_ARRAY(json_object_get_member(mentions, "user_ids")))
+        return FALSE;
+
+    ids = json_object_get_array_member(mentions, "user_ids");
+    for (i = 0; i < json_array_get_length(ids); i++) {
+        JsonNode *node = json_array_get_element(ids, i);
+
+        if (JSON_NODE_HOLDS_VALUE(node) &&
+            json_node_get_value_type(node) == G_TYPE_STRING &&
+            g_strcmp0(json_node_get_string(node), user_id) == 0)
+            return TRUE;
+    }
+
+    return FALSE;
+}
+
+/*
+ * push_rules_mention:
+ *
+ * The account's push rules, evaluated on the decrypted event with its
+ * reply fallback already stripped from @body (a quoted line naming the
+ * bot is not a mention).  An encrypted room's server cannot evaluate
+ * them, so this is the only place they are.  Highlight counts as a
+ * mention except for @room: the bot answers people who address it.
+ *
+ * Only for encrypted events.  In a plain room the libsoup channel's
+ * rules alone decide, as they always have: the server-default rules
+ * highlight the bare localpart as a word (.m.rule.contains_user_name),
+ * and a bot called "bot" would answer every sentence with "bot" in it.
+ */
+static gboolean
+push_rules_mention(
+    LcMatrixGlibChannel *self,
+    MatrixRoom          *room,
+    MatrixEvent         *envelope,
+    JsonObject          *content,
+    const gchar         *body
+){
+    g_autoptr(JsonObject) object = json_object_new();
+    g_autoptr(JsonObject) copy = json_object_new();
+    g_autoptr(JsonNode) node = json_node_new(JSON_NODE_OBJECT);
+    g_autoptr(MatrixEvent) event = NULL;
+    g_autoptr(MatrixPushResult) result = NULL;
+    g_autoptr(GError) error = NULL;
+    GList *members;
+    GList *l;
+    const gchar *rule;
+
+    if (self->client == NULL || room == NULL ||
+        !MATRIX_IS_ENCRYPTED_EVENT(envelope))
+        return FALSE;
+
+    /* The content, with the stripped body; the rest shared, read only. */
+    members = json_object_get_members(content);
+    for (l = members; l != NULL; l = l->next) {
+        if (strcmp(l->data, "body") != 0)
+            json_object_set_member(copy, l->data,
+                                   json_node_copy(json_object_get_member(
+                                       content, l->data)));
+    }
+    g_list_free(members);
+    json_object_set_string_member(copy, "body", body);
+
+    json_object_set_string_member(object, "type", "m.room.message");
+    json_object_set_string_member(object, "sender",
+                                  matrix_event_get_sender(envelope));
+    json_object_set_string_member(object, "event_id",
+                                  matrix_event_get_event_id(envelope));
+    json_object_set_int_member(object, "origin_server_ts",
+                               matrix_event_get_origin_server_ts(envelope));
+    json_object_set_object_member(object, "content",
+                                  json_object_ref(copy));
+    json_node_set_object(node, object);
+
+    event = matrix_event_new_from_json(node, matrix_room_get_room_id(room),
+                                       &error);
+    if (event == NULL) {
+        g_debug("matrix-glib: push rules not evaluated: %s", error->message);
+        return FALSE;
+    }
+
+    result = matrix_push_rules_evaluate(matrix_client_get_push_rules(
+                                            self->client),
+                                        event, room, self->user_id);
+    if (result == NULL || !matrix_push_result_get_highlight(result))
+        return FALSE;
+
+    rule = matrix_push_result_get_rule_id(result);
+    return g_strcmp0(rule, ".m.rule.is_room_mention") != 0 &&
+           g_strcmp0(rule, ".m.rule.roomnotif") != 0;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Reply context                                                             */
+/* ------------------------------------------------------------------------- */
+
+/* "[reply to NAME: BODY]\n\n", the body cut at reply_context_limit. */
+static gchar *
+reply_context_format(
+    LcMatrixGlibChannel *self,
+    MatrixRoom          *room,
+    MatrixEvent         *replied
+){
+    MatrixEvent *readable;
+    JsonObject *content;
+    const gchar *body;
+    const gchar *name;
+    gsize limit;
+
+    readable = readable_event(replied);
+    if (readable == NULL)
+        return NULL;
+
+    content = matrix_event_get_content(readable);
+    if (content == NULL || !json_object_has_member(content, "body") ||
+        !JSON_NODE_HOLDS_VALUE(json_object_get_member(content, "body")) ||
+        json_node_get_value_type(json_object_get_member(content, "body"))
+            != G_TYPE_STRING)
+        return NULL;
+
+    body = json_object_get_string_member(content, "body");
+    name = member_name(room, matrix_event_get_sender(replied));
+    limit = self->reply_context_limit;
+
+    if (limit > 0 && g_utf8_strlen(body, -1) > (glong)limit) {
+        g_autofree gchar *cut = g_utf8_substring(body, 0, (glong)limit);
+
+        return g_strdup_printf("[reply to %s: %s...]\n\n", name, cut);
+    }
+
+    return g_strdup_printf("[reply to %s: %s]\n\n", name, body);
+}
+
+static void
+on_reply_context(
+    GObject      *source,
+    GAsyncResult *result,
+    gpointer      user_data
+){
+    InItem *item = user_data;
+    g_autoptr(GListModel) events = NULL;
+    g_autoptr(GError) error = NULL;
+    guint position = 0;
+
+    events = matrix_room_get_event_context_finish(MATRIX_ROOM(source), result,
+                                                  &position, NULL, NULL,
+                                                  &error);
+    if (!item->dropped && events != NULL &&
+        position < g_list_model_get_n_items(events))
+    {
+        g_autoptr(MatrixEvent) replied = g_list_model_get_item(events,
+                                                               position);
+
+        item->reply_context = reply_context_format(item->self,
+                                                   MATRIX_ROOM(source),
+                                                   replied);
+    } else if (error != NULL) {
+        g_debug("matrix-glib: reply context fetch failed: %s",
+                error->message);
+    }
+
+    in_flight_done(item);
+}
+
+/*
+ * reply_context_start:
+ *
+ * The replied-to event from the room's timeline when it is loaded (no
+ * I/O), else from /context.  Without either the message is handed on
+ * with its own body, as the libsoup channel does.
+ */
+static void
+reply_context_start(
+    LcMatrixGlibChannel *self,
+    MatrixRoom          *room,
+    InItem              *item,
+    const gchar         *replied_id
+){
+    MatrixEvent *loaded;
+
+    loaded = matrix_timeline_lookup_event(matrix_room_get_timeline(room),
+                                          replied_id);
+    if (loaded != NULL && readable_event(loaded) != NULL) {
+        item->reply_context = reply_context_format(self, room, loaded);
+        return;
+    }
+
+    item->pending++;
+    item->flights++;
+    matrix_room_get_event_context_async(room, replied_id, 0,
+                                        self->inbound_cancellable,
+                                        on_reply_context, item);
+}
+
+/* ------------------------------------------------------------------------- */
+/* Inbound attachments                                                       */
+/* ------------------------------------------------------------------------- */
+
+/* What the worker writes, and where. */
+typedef struct {
+    GBytes *data;
+    gchar  *dir;
+    gchar  *name;
+} MediaWrite;
+
+static void
+media_write_free(gpointer data)
+{
+    MediaWrite *job = data;
+
+    g_bytes_unref(job->data);
+    g_free(job->dir);
+    g_free(job->name);
+    g_free(job);
+}
+
+/* Worker: makes the directory and writes the file under a fresh name. */
+static void
+media_write_worker(
+    GTask        *task,
+    gpointer      source,
+    gpointer      task_data,
+    GCancellable *cancellable
+){
+    MediaWrite *job = task_data;
+    g_autofree gchar *unique = NULL;
+    g_autofree gchar *path = NULL;
+    g_autofree gchar *rand = NULL;
+    GError *error = NULL;
+    gconstpointer data;
+    gsize len;
+
+    (void)source;
+    (void)cancellable;
+
+    if (g_mkdir_with_parents(job->dir, 0700) != 0) {
+        g_task_return_new_error(task, G_IO_ERROR,
+                                g_io_error_from_errno(errno),
+                                "cannot create %s: %s", job->dir,
+                                g_strerror(errno));
+        return;
+    }
+
+    rand = g_uuid_string_random();
+    unique = g_strdup_printf("%.8s-%s", rand, job->name);
+    path = g_build_filename(job->dir, unique, NULL);
+    data = g_bytes_get_data(job->data, &len);
+    if (!g_file_set_contents_full(path, data, (gssize)len,
+                                  G_FILE_SET_CONTENTS_CONSISTENT, 0600,
+                                  &error)) {
+        g_task_return_error(task, error);
+        return;
+    }
+
+    g_task_return_pointer(task, g_steal_pointer(&path), g_free);
+}
+
+static void
+on_media_written(
+    GObject      *source,
+    GAsyncResult *result,
+    gpointer      user_data
+){
+    InItem *item = user_data;
+    g_autoptr(GError) error = NULL;
+    gchar *path;
+
+    (void)source;
+
+    path = g_task_propagate_pointer(G_TASK(result), &error);
+    if (item->dropped)
+        g_free(path);
+    else if (path == NULL)
+        g_warning("matrix-glib: attachment not saved: %s", error->message);
+    else
+        item->media_path = path;
+
+    in_flight_done(item);
+}
+
+/*
+ * media_downloaded:
+ *
+ * Either download finished with @data (or failed with @error).  The
+ * flight carries on into the write on a worker.
+ */
+static void
+media_downloaded(
+    InItem *item,
+    GBytes *data,
+    GError *error
+){
+    MediaWrite *job;
+    GTask *task;
+
+    if (item->dropped || data == NULL) {
+        if (error != NULL && !item->dropped)
+            g_warning("matrix-glib: attachment %s not downloaded: %s",
+                      item->media_url, error->message);
+        g_clear_pointer(&data, g_bytes_unref);
+        g_clear_error(&error);
+        in_flight_done(item);
+        return;
+    }
+
+    job = g_new0(MediaWrite, 1);
+    job->data = data;
+    job->dir  = g_strdup(lc_attachments_config_get_tmpdir(
+                             item->self->attachments_config));
+    job->name = g_strdup(item->media_filename);
+
+    task = g_task_new(NULL, NULL, on_media_written, item);
+    g_task_set_task_data(task, job, media_write_free);
+    g_task_run_in_thread(task, media_write_worker);
+    g_object_unref(task);
+}
+
+static void
+on_media_downloaded(
+    GObject      *source,
+    GAsyncResult *result,
+    gpointer      user_data
+){
+    GError *error = NULL;
+    GBytes *data;
+
+    data = matrix_media_manager_download_finish(MATRIX_MEDIA_MANAGER(source),
+                                                result, &error);
+    media_downloaded(user_data, data, error);
+}
+
+static void
+on_media_downloaded_encrypted(
+    GObject      *source,
+    GAsyncResult *result,
+    gpointer      user_data
+){
+    GError *error = NULL;
+    GBytes *data;
+
+    data = matrix_media_manager_download_encrypted_finish(
+        MATRIX_MEDIA_MANAGER(source), result, &error);
+    media_downloaded(user_data, data, error);
+}
+
+/*
+ * media_prepare:
+ *
+ * An m.image/m.audio/m.video/m.file (or a sticker) is attached to the
+ * message.  Its bytes are downloaded -- through the encrypted-attachment
+ * path when the content carries `file` -- and written to the attachments
+ * tmpdir on a worker.  A file larger than max_size is attached by URL
+ * only and never downloaded.
+ */
+static void
+media_prepare(
+    LcMatrixGlibChannel *self,
+    InItem              *item,
+    const gchar         *event_type,
+    JsonObject          *content
+){
+    g_autoptr(MatrixMediaInfo) info = NULL;
+    g_autoptr(GError) error = NULL;
+    MatrixMediaManager *media;
+    const gchar *msgtype;
+    const gchar *filename;
+    gint64 max_bytes;
+
+    if (self->attachments_config == NULL ||
+        !lc_attachments_config_get_enabled(self->attachments_config))
+        return;
+
+    msgtype = g_strcmp0(event_type, "m.sticker") == 0 ? "m.sticker"
+            : json_object_get_string_member_with_default(content, "msgtype",
+                                                         NULL);
+    item->media_kind = msgtype_to_attachment_kind(msgtype);
+    if (item->media_kind < 0)
+        return;
+
+    info = matrix_media_info_new_from_content(content, &error);
+    if (info == NULL) {
+        g_debug("matrix-glib: media event without usable media: %s",
+                error->message);
+        return;
+    }
+
+    filename = matrix_media_info_get_filename(info);
+    if (filename == NULL)
+        filename = json_object_get_string_member_with_default(content, "body",
+                                                              NULL);
+    item->media_mime = g_strdup(matrix_media_info_get_mimetype(info));
+    item->media_filename = sanitize_filename(filename, "attachment",
+                                             extension_for_mime(
+                                                 item->media_mime));
+    item->media_size = matrix_media_info_get_size(info);
+    item->media_url = g_strdup(matrix_media_info_get_url(info));
+    item->media_attach = TRUE;
+
+    max_bytes = (gint64)lc_attachments_config_get_max_size_bytes(
+        self->attachments_config);
+    if (max_bytes > 0 && item->media_size > max_bytes) {
+        g_info("matrix-glib: attachment %s is %" G_GINT64_FORMAT
+               " bytes, over the limit: attached by URL only",
+               item->media_filename, item->media_size);
+        return;
+    }
+
+    media = matrix_client_get_media_manager(self->client);
+    if (max_bytes > 0)
+        matrix_media_manager_set_max_download_size(media, (guint64)max_bytes);
+
+    item->pending++;
+    item->flights++;
+
+    /* An encrypted room's attachment is ciphertext: its `file` says how
+     * to check and decrypt it. */
+    if (matrix_media_info_is_encrypted(info)) {
+        g_autoptr(MatrixEncryptedFile) file = NULL;
+
+        file = matrix_encrypted_file_new_from_json(
+            matrix_media_info_get_encrypted_file(info), &error);
+        if (file == NULL) {
+            g_warning("matrix-glib: encrypted attachment refused: %s",
+                      error->message);
+            item->pending--;
+            item->flights--;
+            return;
+        }
+        matrix_media_manager_download_encrypted_async(
+            media, file, self->inbound_cancellable,
+            on_media_downloaded_encrypted, item);
+        return;
+    }
+
+    matrix_media_manager_download_async(media, item->media_url,
+                                        self->inbound_cancellable,
+                                        on_media_downloaded, item);
+}
+
+/* ------------------------------------------------------------------------- */
+/* Filter and deliver                                                        */
+/* ------------------------------------------------------------------------- */
+
+/*
+ * in_filter:
+ *
+ * The libsoup channel's filters, on what a reader sees.  Returns FALSE
+ * to drop the event.  For one that passes, fills in what delivery
+ * needs and starts its asynchronous steps (reply context, attachment).
+ */
+static gboolean
+in_filter(
+    LcMatrixGlibChannel *self,
+    InItem              *item
+){
+    MatrixEvent *readable;
+    MatrixRoom *room;
+    JsonObject *content;
+    JsonObject *relates = NULL;
+    const gchar *type;
+    const gchar *sender;
+    const gchar *body;
+    const gchar *mention_body;
+    const gchar *replied_id = NULL;
+
+    readable = readable_event(item->event);
+    if (readable == NULL) {
+        g_debug("matrix-glib: %s not decrypted; not answered",
+                matrix_event_get_event_id(item->event));
+        return FALSE;
+    }
+
+    if (self->rooms != NULL && self->rooms[0] != NULL &&
+        !strv_has(self->rooms, item->room_id))
+        return FALSE;
+
+    type = matrix_event_get_event_type(readable);
+    if (g_strcmp0(type, "m.room.message") != 0 &&
+        g_strcmp0(type, "m.sticker") != 0)
+        return FALSE;
+
+    sender = matrix_event_get_sender(item->event);
+    if (sender == NULL || g_strcmp0(sender, self->user_id) == 0)
+        return FALSE;
+
+    content = matrix_event_get_content(readable);
+    if (content == NULL)
+        return FALSE;
+
+    /* "Bots should not respond to m.notice", which is also what
+     * clawtilla's cross-talk summaries are sent as. */
+    if (g_strcmp0(json_object_get_string_member_with_default(
+                      content, "msgtype", NULL), "m.notice") == 0)
+        return FALSE;
+
+    if (!json_object_has_member(content, "body") ||
+        !JSON_NODE_HOLDS_VALUE(json_object_get_member(content, "body")) ||
+        json_node_get_value_type(json_object_get_member(content, "body"))
+            != G_TYPE_STRING)
+        return FALSE;
+    body = json_object_get_string_member(content, "body");
+    if (!has_visible_text(body))
+        return FALSE;
+
+    if (!admit_sender(self, item->room_id, sender, FALSE))
+        return FALSE;
+
+    if (json_object_has_member(content, "m.relates_to") &&
+        JSON_NODE_HOLDS_OBJECT(json_object_get_member(content,
+                                                      "m.relates_to")))
+    {
+        JsonObject *in_reply_to;
+
+        relates = json_object_get_object_member(content, "m.relates_to");
+        if (json_object_has_member(relates, "m.in_reply_to") &&
+            JSON_NODE_HOLDS_OBJECT(json_object_get_member(relates,
+                                                          "m.in_reply_to")))
+        {
+            in_reply_to = json_object_get_object_member(relates,
+                                                        "m.in_reply_to");
+            replied_id = json_object_get_string_member_with_default(
+                in_reply_to, "event_id", NULL);
+        }
+    }
+
+    /* A quoted fallback naming the bot is not a mention of it. */
+    mention_body = relates != NULL ? strip_reply_fallback(body) : body;
+    room = matrix_client_get_room(self->client, item->room_id);
+
+    if (self->require_mention &&
+        !strv_has(self->allowed_without_mention, item->room_id))
+    {
+        if (!body_contains_mention(self->user_id, mention_body) &&
+            !mentions_list_has(content, self->user_id) &&
+            !push_rules_mention(self, room, item->event, content,
+                                mention_body))
+            return FALSE;
+
+        /* Addressed in a group room: answer as a reply to it. */
+        item->use_reply_to = matrix_event_get_event_id(item->event) != NULL;
+    }
+
+    item->sender      = g_strdup(sender);
+    item->sender_name = g_strdup(member_name(room, sender));
+    item->body        = g_strdup(replied_id != NULL
+                                 ? strip_reply_fallback(body) : body);
+    item->ts          = matrix_event_get_origin_server_ts(item->event) / 1000;
+
+    /* Answered: counted now, in the room's order. */
+    admit_sender(self, item->room_id, sender, TRUE);
+
+    if (replied_id != NULL && room != NULL)
+        reply_context_start(self, room, item, replied_id);
+
+    media_prepare(self, item, type, content);
+    return TRUE;
+}
+
+/* Remembers @event_id so a reaction to it can be reported. */
+static void
+reactions_track(
+    LcMatrixGlibChannel *self,
+    const gchar         *event_id
+){
+    if (event_id == NULL || g_hash_table_contains(self->reaction_seen,
+                                                  event_id))
+        return;
+
+    map_bound(self->reaction_seen);
+    g_hash_table_insert(self->reaction_seen, g_strdup(event_id),
+                        g_hash_table_new_full(g_str_hash, g_str_equal,
+                                              g_free, NULL));
+}
+
+static void
+in_deliver(
+    LcMatrixGlibChannel *self,
+    InItem              *item
+){
+    g_autofree gchar *augmented = NULL;
+    LcInboundMessage *msg;
+    const gchar *event_id;
+
+    event_id = matrix_event_get_event_id(item->event);
+    if (item->reply_context != NULL)
+        augmented = g_strconcat(item->reply_context, item->body, NULL);
+
+    msg = lc_inbound_message_new("matrix", item->sender, item->sender_name,
+                                 item->room_id,
+                                 item->use_reply_to ? event_id : NULL,
+                                 augmented != NULL ? augmented : item->body,
+                                 item->ts);
+
+    if (item->media_attach) {
+        LcAttachment *att;
+
+        att = lc_attachment_new((LcAttachmentKind)item->media_kind,
+                                item->media_filename, item->media_mime,
+                                item->media_url, item->media_path,
+                                item->media_size);
+        lc_inbound_message_add_attachment(msg, att);
+        lc_attachment_free(att);
+    }
+
+    /* The event id is the message's own id: a reaction points at it. */
+    lc_inbound_message_set_message_id(msg, event_id);
+    reactions_track(self, event_id);
+
+    g_signal_emit_by_name(LC_CHANNEL(self), "message-received", msg);
+    lc_inbound_message_free(msg);
+}
+
+/*
+ * room_drain:
+ *
+ * Hands on events from the head of @room_id's queue while the head has
+ * nothing pending.  The head is filtered the first time it is looked at;
+ * an event that fails is dropped and the next one becomes the head.  A
+ * signal handler may stop the channel while an event is handed on: the
+ * epoch says so, and the queue it no longer owns is left alone.
+ */
+static void
+room_drain(
+    LcMatrixGlibChannel *self,
+    const gchar         *room_id
+){
+    g_autoptr(LcMatrixGlibChannel) hold = g_object_ref(self);
+    g_autofree gchar *room = g_strdup(room_id);
+    guint epoch = self->inbound_epoch;
+
+    for (;;) {
+        GQueue *queue;
+        InItem *head;
+
+        queue = g_hash_table_lookup(self->rooms_queued, room);
+        if (queue == NULL)
+            return;
+
+        head = g_queue_peek_head(queue);
+        if (head == NULL) {
+            g_hash_table_remove(self->rooms_queued, room);
+            g_queue_free(queue);
+            return;
+        }
+
+        if (head->pending > 0)
+            return;
+
+        if (head->stage == IN_NEW) {
+            if (wait_for_key(head))
+                return;
+
+            if (!in_filter(self, head)) {
+                g_queue_pop_head(queue);
+                in_item_free(head);
+                continue;
+            }
+            head->stage = IN_READY;
+            if (head->pending > 0)
+                return;
+        }
+
+        g_queue_pop_head(queue);
+        in_deliver(self, head);
+        in_item_free(head);
+        if (self->inbound_epoch != epoch)
+            return;
+    }
+}
+
+/* ------------------------------------------------------------------------- */
+/* Reactions                                                                 */
+/* ------------------------------------------------------------------------- */
+
+/* Hands on one reaction, or its removal, and remembers nothing. */
+static void
+reaction_emit(
+    LcMatrixGlibChannel *self,
+    MatrixRoom          *room,
+    const gchar         *target,
+    const gchar         *key,
+    const gchar         *sender,
+    gboolean             added
+){
+    g_autoptr(LcInboundReaction) reaction = NULL;
+    const gchar *excerpt;
+
+    reaction = lc_inbound_reaction_new("matrix", sender,
+                                       matrix_room_get_room_id(room),
+                                       target, key, added);
+    lc_inbound_reaction_set_sender_name(reaction, member_name(room, sender));
+    lc_inbound_reaction_set_timestamp(reaction,
+                                      g_get_real_time() / G_USEC_PER_SEC);
+    excerpt = g_hash_table_lookup(self->own_messages, target);
+    lc_inbound_reaction_set_target(reaction, excerpt != NULL, excerpt);
+
+    g_debug("matrix-glib: reaction %s %s by %s on %s",
+            key, added ? "added" : "removed", sender, target);
+    lc_channel_emit_reaction(LC_CHANNEL(self), reaction);
+}
+
+/*
+ * reactions_diff:
+ *
+ * matrix-glib aggregates m.reaction (and its redaction) onto the target
+ * and re-announces the target's row.  What changed is the difference
+ * between the target's MatrixReactionSummary now and what was last seen
+ * on it: a key a sender added is a reaction, one that went away was
+ * taken back.  Our own reactions are not reported.
+ */
+static void
+reactions_diff(
+    LcMatrixGlibChannel *self,
+    MatrixRoom          *room,
+    MatrixEvent         *target
+){
+    GHashTable *seen;
+    g_autoptr(GHashTable) now = NULL;
+    MatrixReactionSummary *summary;
+    GHashTableIter iter;
+    gpointer key;
+    const gchar *target_id;
+
+    target_id = matrix_event_get_event_id(target);
+    seen = target_id != NULL ? g_hash_table_lookup(self->reaction_seen,
+                                                   target_id) : NULL;
+    if (seen == NULL)
+        return;
+
+    now = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+    summary = matrix_event_get_reactions(target);
+    if (summary == NULL && readable_event(target) != NULL)
+        summary = matrix_event_get_reactions(readable_event(target));
+
+    if (summary != NULL) {
+        g_auto(GStrv) keys = matrix_reaction_summary_get_keys(summary);
+        guint i;
+
+        for (i = 0; keys != NULL && keys[i] != NULL; i++) {
+            g_auto(GStrv) senders = matrix_reaction_summary_get_senders(
+                summary, keys[i]);
+            guint j;
+
+            for (j = 0; senders != NULL && senders[j] != NULL; j++) {
+                if (g_strcmp0(senders[j], self->user_id) == 0)
+                    continue;
+                g_hash_table_add(now, g_strdup_printf("%s\x1f%s", keys[i],
+                                                      senders[j]));
+            }
+        }
+    }
+
+    /* Added since last time. */
+    g_hash_table_iter_init(&iter, now);
+    while (g_hash_table_iter_next(&iter, &key, NULL)) {
+        if (!g_hash_table_contains(seen, key)) {
+            g_auto(GStrv) parts = g_strsplit(key, "\x1f", 2);
+
+            reaction_emit(self, room, target_id, parts[0], parts[1], TRUE);
+        }
+    }
+
+    /* Taken back since last time. */
+    g_hash_table_iter_init(&iter, seen);
+    while (g_hash_table_iter_next(&iter, &key, NULL)) {
+        if (!g_hash_table_contains(now, key)) {
+            g_auto(GStrv) parts = g_strsplit(key, "\x1f", 2);
+
+            reaction_emit(self, room, target_id, parts[0], parts[1], FALSE);
+        }
+    }
+
+    g_hash_table_replace(self->reaction_seen, g_strdup(target_id),
+                         g_steal_pointer(&now));
+}
+
+/* ------------------------------------------------------------------------- */
+/* Timelines and batches                                                     */
+/* ------------------------------------------------------------------------- */
+
+/* One room's timeline, watched while connected. */
+typedef struct {
+    LcMatrixGlibChannel *self;     /* borrowed: the watch dies first */
+    MatrixRoom          *room;     /* ref */
+    MatrixTimeline      *timeline; /* ref */
+    gulong               handler;
+} RoomWatch;
+
+static void
+room_watch_free(gpointer data)
+{
+    RoomWatch *watch = data;
+
+    if (watch->handler != 0)
+        g_signal_handler_disconnect(watch->timeline, watch->handler);
+    g_clear_object(&watch->timeline);
+    g_clear_object(&watch->room);
+    g_free(watch);
+}
+
+/*
+ * on_timeline_changed:
+ *
+ * Appends at the end with nothing removed are new events; they wait in
+ * the batch for ::synced.  A row replaced in place (removed == added) is
+ * a re-announcement: a decryption, an edit, or a reaction aggregated on
+ * it, which is where reactions are read.  Anything else -- history
+ * prepended by back-pagination, a gap reset -- is not new and is left.
+ */
+static void
+on_timeline_changed(
+    GListModel *model,
+    guint       position,
+    guint       removed,
+    guint       added,
+    gpointer    user_data
+){
+    RoomWatch *watch = user_data;
+    LcMatrixGlibChannel *self = watch->self;
+    guint n;
+    guint i;
+
+    n = g_list_model_get_n_items(model);
+
+    if (removed == 0 && added > 0 && position + added == n) {
+        const gchar *room_id = matrix_room_get_room_id(watch->room);
+
+        for (i = position; i < n; i++) {
+            g_autoptr(MatrixEvent) event = g_list_model_get_item(model, i);
+
+            if (matrix_event_is_local_echo(event))
+                continue;
+            g_ptr_array_add(self->batch, in_item_new(self, room_id, event));
+        }
+        return;
+    }
+
+    if (removed > 0 && removed == added) {
+        for (i = position; i < position + added && i < n; i++) {
+            g_autoptr(MatrixEvent) event = g_list_model_get_item(model, i);
+
+            reactions_diff(self, watch->room, event);
+        }
+    }
+}
+
+static void
+watch_room(
+    LcMatrixGlibChannel *self,
+    MatrixRoom          *room
+){
+    RoomWatch *watch;
+    const gchar *room_id;
+
+    room_id = matrix_room_get_room_id(room);
+    if (room_id == NULL || g_hash_table_contains(self->watches, room_id))
+        return;
+
+    watch = g_new0(RoomWatch, 1);
+    watch->self     = self;
+    watch->room     = g_object_ref(room);
+    watch->timeline = g_object_ref(matrix_room_get_timeline(room));
+    watch->handler  = g_signal_connect(watch->timeline, "items-changed",
+                                       G_CALLBACK(on_timeline_changed),
+                                       watch);
+    g_hash_table_insert(self->watches, g_strdup(room_id), watch);
+}
+
+static void
+on_room_added(
+    MatrixClient *client,
+    MatrixRoom   *room,
+    gpointer      user_data
+){
+    (void)client;
+    watch_room(LC_MATRIX_GLIB_CHANNEL(user_data), room);
+}
+
+static void
+on_room_removed(
+    MatrixClient *client,
+    MatrixRoom   *room,
+    gpointer      user_data
+){
+    LcMatrixGlibChannel *self = LC_MATRIX_GLIB_CHANNEL(user_data);
+
+    (void)client;
+    g_hash_table_remove(self->watches, matrix_room_get_room_id(room));
+}
+
+/*
+ * on_synced:
+ *
+ * A batch ended.  The initial sync is history: its events are dropped,
+ * as the libsoup channel skips its first /sync.  Otherwise each event
+ * joins its room's queue in order and every room it touched drains.
+ */
+static void
+on_synced(
+    MatrixSyncProvider *provider,
+    gboolean            initial,
+    gpointer            user_data
+){
+    LcMatrixGlibChannel *self = LC_MATRIX_GLIB_CHANNEL(user_data);
+    g_autoptr(GPtrArray) items = NULL;
+    g_autoptr(GHashTable) touched = NULL;
+    GHashTableIter iter;
+    gpointer key;
+    guint i;
+
+    (void)provider;
+
+    items = g_steal_pointer(&self->batch);
+    self->batch = g_ptr_array_new();
+
+    if (initial) {
+        g_debug("matrix-glib: initial sync: %u events of history skipped",
+                items->len);
+        for (i = 0; i < items->len; i++) {
+            InItem *item = g_ptr_array_index(items, i);
+
+            reactions_track(self, matrix_event_get_event_id(item->event));
+            in_item_free(item);
+        }
+        return;
+    }
+
+    touched = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+    for (i = 0; i < items->len; i++) {
+        InItem *item = g_ptr_array_index(items, i);
+
+        reactions_track(self, matrix_event_get_event_id(item->event));
+        g_hash_table_add(touched, g_strdup(item->room_id));
+        queue_push(self, item);
+    }
+
+    g_hash_table_iter_init(&iter, touched);
+    while (g_hash_table_iter_next(&iter, &key, NULL))
+        room_drain(self, key);
+}
+
+/* Sync stopping for good (a revoked token) is a lost connection. */
+static void
+on_sync_state(
+    MatrixClient    *client,
+    MatrixSyncState  sync_state,
+    gpointer         user_data
+){
+    LcMatrixGlibChannel *self = LC_MATRIX_GLIB_CHANNEL(user_data);
+
+    (void)client;
+
+    if (sync_state == MATRIX_SYNC_STATE_ERROR &&
+        self->state == LC_CHANNEL_STATE_CONNECTED)
+    {
+        g_warning("matrix-glib: sync stopped with an error; the channel "
+                  "is down until it is reconnected");
+        self->state = LC_CHANNEL_STATE_ERROR;
+        g_signal_emit_by_name(LC_CHANNEL(self), "connection-changed", FALSE);
+    }
+}
+
+/* ========================================================================= */
+/* Outbound                                                                  */
+/* ========================================================================= */
+
+/*
+ * A send in flight.  Attachments go first, one at a time: the file is
+ * loaded (GIO, asynchronously), uploaded -- encrypted when the room is
+ * -- and posted, and the next one starts once that event is SENT.  The
+ * text goes last and its SENT finishes the caller's task.  matrix-glib's
+ * send queue retries a dropped connection and a 5xx on its own, which is
+ * what the libsoup channel's "hold the text across a reconnect" did.
+ */
+struct _SendJob {
+    LcMatrixGlibChannel *self;        /* ref */
+    GTask               *task;        /* the caller's; completed once */
+    LcOutboundMessage   *msg;         /* copy */
+    MatrixRoom          *room;        /* ref */
+    GCancellable        *cancel;      /* stops uploads */
+    gulong               caller_handler;
+    GCancellable        *caller_cancel;
+    guint                deadline_id;
+    gboolean             deadline_fired;
+    guint                next_attachment;
+    gboolean             in_flight;   /* a file load or upload runs */
+    gboolean             finished;    /* the task is completed */
+    MatrixEvent         *echo;        /* ref: the event being waited on */
+    gulong               echo_handler;
+    gboolean             echo_is_text;
+    gchar               *sent_body;   /* for the reaction excerpt */
+};
+
+static void send_next(SendJob *job);
+
+static void
+send_job_clear_echo(SendJob *job)
+{
+    if (job->echo != NULL && job->echo_handler != 0)
+        g_signal_handler_disconnect(job->echo, job->echo_handler);
+    job->echo_handler = 0;
+    g_clear_object(&job->echo);
+}
+
+static void
+send_job_free(SendJob *job)
+{
+    g_clear_object(&job->caller_cancel);
+    g_clear_object(&job->cancel);
+    g_clear_object(&job->room);
+    g_clear_pointer(&job->msg, lc_outbound_message_free);
+    g_free(job->sent_body);
+    g_clear_object(&job->self);
+    g_free(job);
+}
+
+/*
+ * send_job_finish:
+ *
+ * Completes the caller's task (with @error, or success), once.  The job
+ * itself is freed now, or -- when a file load or an upload still holds
+ * it -- by that callback, which finds it finished.
+ */
+static void
+send_job_finish(
+    SendJob *job,
+    GError  *error
+){
+    LcMatrixGlibChannel *self = job->self;
+
+    self->sends = g_list_remove(self->sends, job);
+
+    if (job->deadline_id != 0)
+        lc_source_remove(job->deadline_id);
+    job->deadline_id = 0;
+    if (job->caller_cancel != NULL && job->caller_handler != 0)
+        g_cancellable_disconnect(job->caller_cancel, job->caller_handler);
+    job->caller_handler = 0;
+    send_job_clear_echo(job);
+
+    if (error != NULL) {
+        g_warning("matrix-glib: reply to %s not sent: %s",
+                  lc_outbound_message_get_target_room(job->msg),
+                  error->message);
+        g_task_return_error(job->task, error);
+    } else {
+        g_task_return_boolean(job->task, TRUE);
+    }
+    g_clear_object(&job->task);
+    job->finished = TRUE;
+
+    if (!job->in_flight)
+        send_job_free(job);
+}
+
+/*
+ * send_job_landed:
+ *
+ * A file load or upload callback is running.  Returns FALSE when the job
+ * was finished meanwhile (a disconnect): it is freed and the callback
+ * must stop.
+ */
+static gboolean
+send_job_landed(SendJob *job)
+{
+    job->in_flight = FALSE;
+    if (!job->finished)
+        return TRUE;
+
+    send_job_free(job);
+    return FALSE;
+}
+
+/* Remembers a message this channel sent, for reactions on it. */
+static void
+remember_own_message(
+    LcMatrixGlibChannel *self,
+    const gchar         *event_id,
+    const gchar         *body
+){
+    g_autofree gchar *excerpt = NULL;
+
+    if (event_id == NULL)
+        return;
+
+    if (body != NULL && g_utf8_strlen(body, -1) > OWN_EXCERPT_CHARS) {
+        g_autofree gchar *head = g_utf8_substring(body, 0, OWN_EXCERPT_CHARS);
+
+        excerpt = g_strconcat(head, "...", NULL);
+    } else {
+        excerpt = g_strdup(body != NULL ? body : "");
+    }
+
+    map_bound(self->own_messages);
+    g_hash_table_replace(self->own_messages, g_strdup(event_id),
+                         g_steal_pointer(&excerpt));
+    reactions_track(self, event_id);
+}
+
+static void
+on_echo_state(
+    GObject    *object,
+    GParamSpec *pspec,
+    gpointer    user_data
+){
+    SendJob *job = user_data;
+    MatrixEvent *echo = MATRIX_EVENT(object);
+    MatrixSendState state;
+
+    (void)pspec;
+
+    state = matrix_event_get_send_state(echo);
+    if (state == MATRIX_SEND_STATE_FAILED || state == MATRIX_SEND_STATE_CANCELLED) {
+        const GError *why = matrix_event_get_send_error(echo);
+
+        send_job_finish(job, g_error_new(LC_ERROR, LC_ERROR_CHANNEL_SEND,
+                                         "Matrix send failed: %s",
+                                         why != NULL ? why->message
+                                                     : "cancelled"));
+        return;
+    }
+
+    if (state != MATRIX_SEND_STATE_SENT)
+        return;
+
+    if (job->echo_is_text) {
+        remember_own_message(job->self, matrix_event_get_event_id(echo),
+                             job->sent_body);
+        send_job_finish(job, NULL);
+        return;
+    }
+
+    send_job_clear_echo(job);
+    send_next(job);
+}
+
+/* Waits for @echo (transfer full) to be sent before the job goes on. */
+static void
+send_job_wait(
+    SendJob     *job,
+    MatrixEvent *echo,
+    gboolean     is_text
+){
+    job->echo = echo;
+    job->echo_is_text = is_text;
+    job->echo_handler = g_signal_connect(echo, "notify::send-state",
+                                         G_CALLBACK(on_echo_state), job);
+    /* Already settled (a queue that sends at once). */
+    on_echo_state(G_OBJECT(echo), NULL, job);
+}
+
+/*
+ * build_text_content:
+ *
+ * The m.text content, exactly as the libsoup channel builds it: speech
+ * tags stripped, mentions resolved against this room and written to
+ * m.mentions, pills in the HTML, and m.in_reply_to when the message
+ * answers a mention in a group room.
+ */
+static JsonObject *
+build_text_content(
+    LcMatrixGlibChannel *self,
+    MatrixRoom          *room,
+    LcOutboundMessage   *msg
+){
+    JsonObject *content;
+    const gchar *body;
+    const gchar *html;
+    const gchar *thread_id;
+    GPtrArray *mentions;
+    g_autoptr(GPtrArray) resolved = NULL;
+    g_autoptr(GHashTable) names = NULL;
+    g_autofree gchar *display_body = NULL;
+    g_autofree gchar *display_html = NULL;
+    g_autofree gchar *pilled = NULL;
+    guint i;
+
+    body      = lc_outbound_message_get_body(msg);
+    html      = lc_outbound_message_get_html_body(msg);
+    thread_id = lc_outbound_message_get_thread_id(msg);
+
+    resolved = lc_matrix_glib_channel_resolve_mentions_in_room(
+        self, matrix_room_get_room_id(room), body);
+    mentions = lc_outbound_message_get_mentions(msg);
+    for (i = 0; i < resolved->len; i++) {
+        const gchar *uid = g_ptr_array_index(resolved, i);
+        gboolean have = FALSE;
+        guint j;
+
+        for (j = 0; mentions != NULL && j < mentions->len; j++)
+            have = have || g_strcmp0(g_ptr_array_index(mentions, j),
+                                     uid) == 0;
+        if (!have)
+            lc_outbound_message_add_mention(msg, uid);
+        mentions = lc_outbound_message_get_mentions(msg);
+    }
+
+    content = json_object_new();
+    json_object_set_string_member(content, "msgtype", "m.text");
+
+    /* Vocal tags are for the synthesizer, not the reader. */
+    display_body = lc_text_strip_speech_tags(body);
+    json_object_set_string_member(content, "body",
+                                  display_body != NULL ? display_body : body);
+
+    if (html != NULL && html[0] != '\0') {
+        names = room_names(room);
+        display_html = lc_text_strip_speech_tags(html);
+        pilled = inject_mention_pills(display_html != NULL ? display_html
+                                                           : html,
+                                      mentions, names);
+    }
+    if (pilled != NULL && pilled[0] != '\0') {
+        json_object_set_string_member(content, "format",
+                                      "org.matrix.custom.html");
+        json_object_set_string_member(content, "formatted_body", pilled);
+    }
+
+    if (mentions != NULL && mentions->len > 0) {
+        JsonObject *m = json_object_new();
+        JsonArray *ids = json_array_new();
+
+        for (i = 0; i < mentions->len; i++)
+            json_array_add_string_element(ids, g_ptr_array_index(mentions,
+                                                                 i));
+        json_object_set_array_member(m, "user_ids", ids);
+        json_object_set_object_member(content, "m.mentions", m);
+    }
+
+    if (thread_id != NULL && thread_id[0] != '\0') {
+        JsonObject *relates = json_object_new();
+        JsonObject *reply = json_object_new();
+
+        json_object_set_string_member(reply, "event_id", thread_id);
+        json_object_set_object_member(relates, "m.in_reply_to", reply);
+        json_object_set_object_member(content, "m.relates_to", relates);
+    }
+
+    return content;
+}
+
+/* Posts the text, last.  The job finishes when it is SENT. */
+static void
+send_text(SendJob *job)
+{
+    g_autoptr(JsonObject) content = NULL;
+    g_autoptr(GError) error = NULL;
+    MatrixEvent *echo;
+
+    content = build_text_content(job->self, job->room, job->msg);
+    job->sent_body = g_strdup(lc_outbound_message_get_body(job->msg));
+
+    echo = matrix_room_send_event(job->room, "m.room.message", content,
+                                  &error);
+    if (echo == NULL) {
+        send_job_finish(job, g_error_new(LC_ERROR, LC_ERROR_CHANNEL_SEND,
+                                         "Matrix send refused: %s",
+                                         error->message));
+        return;
+    }
+
+    send_job_wait(job, echo, TRUE);
+}
+
+/* The attachment @job->next_attachment - 1 is uploaded: post its event. */
+static void
+send_media_event(
+    SendJob             *job,
+    LcAttachment        *att,
+    const gchar         *url,
+    MatrixEncryptedFile *file,
+    gsize                size
+){
+    g_autoptr(JsonObject) content = json_object_new();
+    g_autoptr(GError) error = NULL;
+    JsonObject *info = json_object_new();
+    const gchar *filename;
+    const gchar *mime;
+    MatrixEvent *echo;
+
+    filename = lc_attachment_get_filename(att);
+    mime = lc_attachment_get_mime_type(att);
+    if (filename == NULL || filename[0] == '\0')
+        filename = "attachment";
+    if (mime == NULL || mime[0] == '\0')
+        mime = "application/octet-stream";
+
+    json_object_set_string_member(content, "msgtype",
+        attachment_kind_to_msgtype(lc_attachment_get_kind(att)));
+    json_object_set_string_member(content, "body", filename);
+    if (file != NULL)
+        json_object_set_object_member(content, "file",
+                                      matrix_encrypted_file_to_json(file));
+    else
+        json_object_set_string_member(content, "url", url);
+    json_object_set_string_member(info, "mimetype", mime);
+    if (size > 0)
+        json_object_set_int_member(info, "size", (gint64)size);
+    json_object_set_object_member(content, "info", info);
+
+    echo = matrix_room_send_event(job->room, "m.room.message", content,
+                                  &error);
+    if (echo == NULL) {
+        send_job_finish(job, g_error_new(LC_ERROR, LC_ERROR_CHANNEL_SEND,
+                                         "Matrix attachment refused: %s",
+                                         error->message));
+        return;
+    }
+
+    send_job_wait(job, echo, FALSE);
+}
+
+/* The error for an upload that stopped: the deadline says so by name. */
+static GError *
+upload_error(
+    SendJob *job,
+    GError  *error
+){
+    GError *out;
+
+    if (job->deadline_fired)
+        out = g_error_new(LC_ERROR, LC_ERROR_NETWORK_TIMEOUT,
+                          "Matrix attachment upload exceeded %u s "
+                          "(upload_deadline_seconds)",
+                          job->self->upload_deadline_s);
+    else
+        out = g_error_new(LC_ERROR, LC_ERROR_CHANNEL_SEND,
+                          "Matrix attachment upload failed: %s",
+                          error != NULL ? error->message : "unknown");
+    g_clear_error(&error);
+    return out;
+}
+
+/* Carried from the file load into the upload. */
+typedef struct {
+    SendJob *job;
+    gsize    size;
+} UploadStep;
+
+static void
+on_uploaded(
+    GObject      *source,
+    GAsyncResult *result,
+    gpointer      user_data
+){
+    UploadStep *step = user_data;
+    SendJob *job = step->job;
+    LcAttachment *att;
+    GError *error = NULL;
+    gsize size = step->size;
+
+    g_free(step);
+    /* Finished meanwhile (a disconnect): the upload goes unused. */
+    if (!send_job_landed(job))
+        return;
+    att = g_ptr_array_index(lc_outbound_message_get_attachments(job->msg),
+                            job->next_attachment - 1);
+
+    if (matrix_room_is_encrypted(job->room)) {
+        g_autoptr(MatrixEncryptedFile) file =
+            matrix_media_manager_upload_encrypted_finish(
+                MATRIX_MEDIA_MANAGER(source), result, &error);
+
+        if (file == NULL) {
+            send_job_finish(job, upload_error(job, error));
+            return;
+        }
+        send_media_event(job, att, NULL, file, size);
+        return;
+    }
+
+    {
+        g_autofree gchar *url = matrix_media_manager_upload_finish(
+            MATRIX_MEDIA_MANAGER(source), result, &error);
+
+        if (url == NULL) {
+            send_job_finish(job, upload_error(job, error));
+            return;
+        }
+        send_media_event(job, att, url, NULL, size);
+    }
+}
+
+static void
+on_attachment_loaded(
+    GObject      *source,
+    GAsyncResult *result,
+    gpointer      user_data
+){
+    SendJob *job = user_data;
+    MatrixMediaManager *media;
+    LcAttachment *att;
+    UploadStep *step;
+    GError *error = NULL;
+    gchar *contents = NULL;
+    gsize length = 0;
+    g_autoptr(GBytes) data = NULL;
+
+    if (!g_file_load_contents_finish(G_FILE(source), result, &contents,
+                                     &length, NULL, &error)) {
+        if (!send_job_landed(job)) {
+            g_clear_error(&error);
+            return;
+        }
+        send_job_finish(job, upload_error(job, error));
+        return;
+    }
+    data = g_bytes_new_take(contents, length);
+    if (!send_job_landed(job))
+        return;
+
+    if (job->self->client == NULL) {
+        send_job_finish(job, g_error_new(LC_ERROR, LC_ERROR_CHANNEL_SEND,
+                                         "Matrix channel disconnected"));
+        return;
+    }
+
+    att = g_ptr_array_index(lc_outbound_message_get_attachments(job->msg),
+                            job->next_attachment - 1);
+    media = matrix_client_get_media_manager(job->self->client);
+    step = g_new0(UploadStep, 1);
+    step->job = job;
+    step->size = length;
+    job->in_flight = TRUE;
+
+    if (matrix_room_is_encrypted(job->room))
+        matrix_media_manager_upload_encrypted_async(
+            media, data, lc_attachment_get_filename(att), job->cancel,
+            on_uploaded, step);
+    else
+        matrix_media_manager_upload_async(
+            media, data, lc_attachment_get_mime_type(att),
+            lc_attachment_get_filename(att), job->cancel, on_uploaded, step);
+}
+
+/* Starts the next attachment, or the text once they are all up. */
+static void
+send_next(SendJob *job)
+{
+    GPtrArray *atts;
+    LcAttachment *att;
+    g_autoptr(GFile) file = NULL;
+
+    atts = lc_outbound_message_get_attachments(job->msg);
+    if (atts == NULL || job->next_attachment >= atts->len) {
+        send_text(job);
+        return;
+    }
+
+    att = g_ptr_array_index(atts, job->next_attachment++);
+    if (lc_attachment_get_file_path(att) == NULL) {
+        send_job_finish(job, g_error_new(LC_ERROR, LC_ERROR_CHANNEL_SEND,
+                                         "attachment %s has no file",
+                                         lc_attachment_get_filename(att)));
+        return;
+    }
+
+    file = g_file_new_for_path(lc_attachment_get_file_path(att));
+    job->in_flight = TRUE;
+    g_file_load_contents_async(file, job->cancel, on_attachment_loaded, job);
+}
+
+static gboolean
+on_upload_deadline(gpointer user_data)
+{
+    SendJob *job = user_data;
+
+    job->deadline_id = 0;
+    job->deadline_fired = TRUE;
+    g_cancellable_cancel(job->cancel);
+    return G_SOURCE_REMOVE;
+}
+
+/* GCancellable::cancelled passes the one that fired; cancel ours. */
+static void
+on_caller_cancelled(
+    GCancellable *caller,
+    gpointer      user_data
+){
+    (void)caller;
+    g_cancellable_cancel(G_CANCELLABLE(user_data));
+}
+
+static void
+lc_matrix_glib_channel_send_message_async(
+    LcChannel          *channel,
+    LcOutboundMessage  *msg,
+    GCancellable       *cancellable,
+    GAsyncReadyCallback cb,
+    gpointer            data
+){
+    LcMatrixGlibChannel *self = LC_MATRIX_GLIB_CHANNEL(channel);
+    g_autoptr(GTask) task = NULL;
+    const gchar *room_id;
+    MatrixRoom *room;
+    GPtrArray *atts;
+    SendJob *job;
+
+    task = g_task_new(self, NULL, cb, data);
+    g_task_set_source_tag(task, lc_matrix_glib_channel_send_message_async);
+
+    room_id = lc_outbound_message_get_target_room(msg);
+    if (room_id == NULL || lc_outbound_message_get_body(msg) == NULL) {
+        g_task_return_new_error(task, LC_ERROR, LC_ERROR_CHANNEL_SEND,
+                                "Message must have a target room and body");
+        return;
+    }
+
+    if (self->client == NULL) {
+        g_warning("matrix-glib: dropping reply to %s: channel is not "
+                  "connected", room_id);
+        g_task_return_new_error(task, LC_ERROR, LC_ERROR_CHANNEL_SEND,
+                                "Matrix channel is not connected");
+        return;
+    }
+
+    room = matrix_client_get_room(self->client, room_id);
+    if (room == NULL) {
+        g_task_return_new_error(task, LC_ERROR, LC_ERROR_CHANNEL_SEND,
+                                "Matrix room %s is not joined", room_id);
+        return;
+    }
+
+    job = g_new0(SendJob, 1);
+    job->self   = g_object_ref(self);
+    job->task   = g_steal_pointer(&task);
+    job->msg    = lc_outbound_message_copy(msg);
+    job->room   = g_object_ref(room);
+    job->cancel = g_cancellable_new();
+    self->sends = g_list_prepend(self->sends, job);
+
+    atts = lc_outbound_message_get_attachments(job->msg);
+    if (atts != NULL && atts->len > 0) {
+        /* A wall-clock bound: a peer that dribbles bytes cannot outrun
+         * it, as it can an inactivity timeout. */
+        if (self->upload_deadline_s > 0)
+            job->deadline_id = lc_timeout_add_seconds(
+                self->upload_deadline_s, on_upload_deadline, job);
+        if (cancellable != NULL) {
+            job->caller_cancel = g_object_ref(cancellable);
+            job->caller_handler = g_cancellable_connect(
+                cancellable, G_CALLBACK(on_caller_cancelled),
+                g_object_ref(job->cancel), g_object_unref);
+        }
+    }
+
+    send_next(job);
+}
+
+static gboolean
+lc_matrix_glib_channel_send_message_finish(
+    LcChannel    *channel,
+    GAsyncResult *res,
+    GError      **err
+){
+    g_return_val_if_fail(g_task_is_valid(res, channel), FALSE);
+    return g_task_propagate_boolean(G_TASK(res), err);
+}
+
+/* Fails every unfinished send (disconnect, dispose). */
+static void
+fail_sends(
+    LcMatrixGlibChannel *self,
+    const gchar         *reason
+){
+    while (self->sends != NULL) {
+        SendJob *job = self->sends->data;
+
+        g_cancellable_cancel(job->cancel);
+        send_job_finish(job, g_error_new(LC_ERROR, LC_ERROR_CHANNEL_SEND,
+                                         "Matrix reply dropped: %s", reason));
+    }
+}
+
+/* Best effort, like the libsoup channel's: logged, never raised. */
+static void
+on_best_effort_done(
+    GObject      *source,
+    GAsyncResult *result,
+    gpointer      user_data
+){
+    g_autoptr(GError) error = NULL;
+    const gchar *what = user_data;
+    gboolean ok;
+
+    if (g_strcmp0(what, "typing") == 0)
+        ok = matrix_room_set_typing_finish(MATRIX_ROOM(source), result,
+                                           &error);
+    else if (g_strcmp0(what, "redact") == 0)
+        ok = matrix_room_redact_finish(MATRIX_ROOM(source), result, &error);
+    else
+        ok = matrix_client_set_presence_finish(MATRIX_CLIENT(source), result,
+                                               &error);
+    if (!ok)
+        g_debug("matrix-glib: %s failed: %s", what, error->message);
+}
+
+/*
+ * lc_matrix_glib_channel_set_typing_impl:
+ *
+ * Only ever called by LcApp, when it drains a message into a turn: the
+ * channel itself never raises typing on receipt.
+ */
+static void
+lc_matrix_glib_channel_set_typing_impl(
+    LcChannel   *channel,
+    const gchar *room_id,
+    gboolean     typing
+){
+    LcMatrixGlibChannel *self = LC_MATRIX_GLIB_CHANNEL(channel);
+    MatrixRoom *room;
+
+    if (self->client == NULL || room_id == NULL)
+        return;
+
+    room = matrix_client_get_room(self->client, room_id);
+    if (room == NULL)
+        return;
+
+    matrix_room_set_typing_async(room, typing, TYPING_TIMEOUT_MS, NULL,
+                                 on_best_effort_done, (gpointer)"typing");
+}
+
+/*
+ * lc_matrix_glib_channel_send_reaction:
+ *
+ * Putting one on sends an m.reaction (encrypted in an encrypted room,
+ * by the send queue).  Taking it back redacts our reaction event, which
+ * matrix-glib's reaction summary on the target knows by its real id.
+ */
+static void
+lc_matrix_glib_channel_send_reaction(
+    LcChannel   *channel,
+    const gchar *room_id,
+    const gchar *message_id,
+    const gchar *key,
+    gboolean     add
+){
+    LcMatrixGlibChannel *self = LC_MATRIX_GLIB_CHANNEL(channel);
+    MatrixRoom *room;
+    MatrixEvent *target;
+    MatrixReactionSummary *summary = NULL;
+    const gchar *ours = NULL;
+
+    if (self->client == NULL || room_id == NULL || message_id == NULL ||
+        key == NULL)
+        return;
+
+    room = matrix_client_get_room(self->client, room_id);
+    if (room == NULL)
+        return;
+
+    target = matrix_timeline_lookup_event(matrix_room_get_timeline(room),
+                                          message_id);
+    if (target != NULL) {
+        summary = matrix_event_get_reactions(target);
+        if (summary == NULL && readable_event(target) != NULL)
+            summary = matrix_event_get_reactions(readable_event(target));
+    }
+    if (summary != NULL)
+        ours = matrix_reaction_summary_get_reaction_event_id(summary, key,
+                                                             self->user_id);
+
+    if (add) {
+        g_autoptr(GError) error = NULL;
+        g_autoptr(MatrixEvent) echo = NULL;
+
+        /* Already on: Matrix shows it once anyway. */
+        if (ours != NULL)
+            return;
+        echo = matrix_room_send_reaction(room, message_id, key, &error);
+        if (echo == NULL)
+            g_warning("matrix-glib: reaction not sent: %s", error->message);
+        return;
+    }
+
+    if (ours == NULL || g_str_has_prefix(ours, "$local.")) {
+        g_debug("matrix-glib: no reaction %s of ours on %s to remove",
+                key, message_id);
+        return;
+    }
+
+    matrix_room_redact_async(room, ours, NULL, NULL, on_best_effort_done,
+                             (gpointer)"redact");
+}
+
+static LcChannelCapability
+lc_matrix_glib_channel_get_capabilities(LcChannel *channel)
+{
+    (void)channel;
+    return LC_CHANNEL_CAPABILITY_REACTIONS;
+}
+
+/* ========================================================================= */
+/* Connect and disconnect                                                    */
+/* ========================================================================= */
+
+/* Everything a connect builds before it is the channel's. */
+typedef struct {
+    guint                gen;
+    gchar               *token;
+    MatrixStore         *store;
+    MatrixSecretStore   *secrets;
+    MatrixHttp          *http;
+    gchar               *device_id;
+    MatrixClient        *client;
+    MatrixCryptoMachine *machine;
+} ConnectData;
+
+static void
+connect_data_free(gpointer data)
+{
+    ConnectData *cd = data;
+
+    if (cd->token != NULL)
+        memset(cd->token, 0, strlen(cd->token));
+    g_free(cd->token);
+    g_clear_object(&cd->store);
+    g_clear_object(&cd->secrets);
+    g_clear_object(&cd->http);
+    g_free(cd->device_id);
+    if (cd->machine != NULL)
+        matrix_crypto_machine_stop(cd->machine);
+    g_clear_object(&cd->machine);
+    g_clear_object(&cd->client);
+    g_free(cd);
+}
+
+/* Fails @task unless it is still the current connect. */
+static gboolean
+connect_stale(GTask *task)
+{
+    LcMatrixGlibChannel *self = g_task_get_source_object(task);
+    ConnectData *cd = g_task_get_task_data(task);
+
+    if (cd->gen == self->connect_gen)
+        return FALSE;
+
+    g_task_return_new_error(task, G_IO_ERROR, G_IO_ERROR_CANCELLED,
+                            "Matrix connect superseded by a disconnect");
+    return TRUE;
+}
+
+static void
+connect_fail(
+    GTask  *task,
+    GError *error
+){
+    LcMatrixGlibChannel *self = g_task_get_source_object(task);
+
+    self->connecting = FALSE;
+    self->state = LC_CHANNEL_STATE_ERROR;
+    g_task_return_error(task, error);
+}
+
+/* Reads the access-token file on a worker: YAML by extension, else JSON. */
+static void
+token_read_worker(
+    GTask        *task,
+    gpointer      source,
+    gpointer      task_data,
+    GCancellable *cancellable
+){
+    const gchar *path = task_data;
+    GError *error = NULL;
+    gchar *token = NULL;
+
+    (void)source;
+    (void)cancellable;
+
+    if (g_str_has_suffix(path, ".yaml") || g_str_has_suffix(path, ".yml")) {
+        g_autoptr(YamlParser) parser = yaml_parser_new();
+        g_autoptr(YamlDocument) doc = NULL;
+        YamlNode *root;
+
+        if (yaml_parser_load_from_file(parser, path, &error) &&
+            (doc = yaml_parser_dup_document(parser, 0)) != NULL &&
+            (root = yaml_document_get_root(doc)) != NULL &&
+            yaml_node_get_node_type(root) == YAML_NODE_MAPPING)
+            token = g_strdup(yaml_mapping_get_string_member(
+                yaml_node_get_mapping(root), "access_token"));
+    } else {
+        g_autofree gchar *contents = NULL;
+        g_autoptr(JsonParser) parser = json_parser_new();
+        gsize len;
+
+        if (g_file_get_contents(path, &contents, &len, &error) &&
+            json_parser_load_from_data(parser, contents, (gssize)len,
+                                       &error) &&
+            JSON_NODE_HOLDS_OBJECT(json_parser_get_root(parser)))
+        {
+            JsonObject *obj = json_node_get_object(
+                json_parser_get_root(parser));
+
+            token = g_strdup(json_object_get_string_member_with_default(
+                obj, "access_token",
+                json_object_get_string_member_with_default(
+                    obj, "accessToken", NULL)));
+        }
+        if (contents != NULL)
+            memset(contents, 0, len);
+    }
+
+    if (token == NULL) {
+        if (error == NULL)
+            error = g_error_new(LC_ERROR, LC_ERROR_CHANNEL_AUTH,
+                                "%s has no access_token", path);
+        g_task_return_error(task, error);
+        return;
+    }
+
+    g_clear_error(&error);
+    g_task_return_pointer(task, token, g_free);
+}
+
+static void connect_step_state(GTask *task);
+static void connect_step_whoami(GTask *task);
+static void connect_step_client(GTask *task);
+
+static void
+on_token_read(
+    GObject      *source,
+    GAsyncResult *result,
+    gpointer      user_data
+){
+    g_autoptr(GTask) task = user_data;
+    ConnectData *cd = g_task_get_task_data(task);
+    GError *error = NULL;
+    gchar *token;
+
+    (void)source;
+
+    token = g_task_propagate_pointer(G_TASK(result), &error);
+    if (connect_stale(task)) {
+        g_free(token);
+        g_clear_error(&error);
+        return;
+    }
+    if (token == NULL) {
+        connect_fail(task, error);
+        return;
+    }
+
+    cd->token = token;
+    connect_step_state(g_steal_pointer(&task));
+}
+
+static void
+on_state_opened(
+    GObject      *source,
+    GAsyncResult *result,
+    gpointer      user_data
+){
+    g_autoptr(GTask) task = user_data;
+    ConnectData *cd = g_task_get_task_data(task);
+    GError *error = NULL;
+
+    (void)source;
+
+    if (!lc_matrix_crypto_state_open_finish(result, &cd->store, &cd->secrets,
+                                            &error)) {
+        if (!connect_stale(task))
+            connect_fail(task, error);
+        else
+            g_clear_error(&error);
+        return;
+    }
+    if (connect_stale(task))
+        return;
+
+    connect_step_whoami(g_steal_pointer(&task));
+}
+
+/*
+ * connect_step_state:
+ *
+ * The agent's store and secret store (#473), or memory ones when no
+ * state directory was given.  Encryption without a state directory is
+ * refused: keys that vanish at every restart make a new device each
+ * time, which every other member of every room then has to trust again.
+ */
+static void
+connect_step_state(GTask *task)
+{
+    LcMatrixGlibChannel *self = g_task_get_source_object(task);
+    ConnectData *cd = g_task_get_task_data(task);
+
+    if (self->state_dir != NULL && self->agent_id != NULL) {
+        lc_matrix_crypto_state_open_async(self->state_dir, self->agent_id,
+                                          g_task_get_cancellable(task),
+                                          on_state_opened, task);
+        return;
+    }
+
+    if (self->encryption) {
+        connect_fail(task, g_error_new(LC_ERROR, LC_ERROR_CONFIG_INVALID,
+                                       "Matrix encryption needs the agent's "
+                                       "state directory and id"));
+        g_object_unref(task);
+        return;
+    }
+
+    cd->store   = MATRIX_STORE(matrix_store_memory_new());
+    cd->secrets = MATRIX_SECRET_STORE(matrix_secret_store_memory_new());
+    connect_step_whoami(task);
+}
+
+static void
+on_whoami(
+    GObject      *source,
+    GAsyncResult *result,
+    gpointer      user_data
+){
+    g_autoptr(GTask) task = user_data;
+    LcMatrixGlibChannel *self = g_task_get_source_object(task);
+    ConnectData *cd = g_task_get_task_data(task);
+    g_autoptr(JsonNode) reply = NULL;
+    GError *error = NULL;
+    JsonObject *obj;
+    const gchar *who;
+    const gchar *device;
+
+    reply = matrix_http_request_finish(MATRIX_HTTP(source), result, NULL,
+                                       &error);
+    if (connect_stale(task)) {
+        g_clear_error(&error);
+        return;
+    }
+    if (reply == NULL) {
+        connect_fail(task, error);
+        return;
+    }
+
+    obj = JSON_NODE_HOLDS_OBJECT(reply) ? json_node_get_object(reply) : NULL;
+    who = obj != NULL ? json_object_get_string_member_with_default(
+                            obj, "user_id", NULL) : NULL;
+    device = obj != NULL ? json_object_get_string_member_with_default(
+                               obj, "device_id", NULL) : NULL;
+
+    /* The token must be the configured account's, with a device. */
+    if (g_strcmp0(who, self->user_id) != 0) {
+        connect_fail(task, g_error_new(LC_ERROR, LC_ERROR_CHANNEL_AUTH,
+                                       "the access token belongs to %s, not "
+                                       "%s", who != NULL ? who : "nobody",
+                                       self->user_id));
+        return;
+    }
+    if (cd->device_id == NULL && device == NULL) {
+        connect_fail(task, g_error_new(LC_ERROR, LC_ERROR_CHANNEL_AUTH,
+                                       "the homeserver names no device for "
+                                       "this token; set "
+                                       "channels.matrix.device_id"));
+        return;
+    }
+    if (cd->device_id == NULL)
+        cd->device_id = g_strdup(device);
+
+    connect_step_client(g_steal_pointer(&task));
+}
+
+/*
+ * connect_step_whoami:
+ *
+ * The transport, on the channel's context (the #471 rule), and
+ * /account/whoami: it proves the token is this account's and names its
+ * device, which end-to-end encryption needs.
+ */
+static void
+connect_step_whoami(GTask *task)
+{
+    LcMatrixGlibChannel *self = g_task_get_source_object(task);
+    ConnectData *cd = g_task_get_task_data(task);
+    GError *error = NULL;
+
+    cd->http = matrix_http_new_with_context(self->homeserver, TRUE,
+                                            self->context, &error);
+    if (cd->http == NULL) {
+        connect_fail(task, error);
+        g_object_unref(task);
+        return;
+    }
+    matrix_http_set_access_token(cd->http, cd->token);
+    if (self->http_timeout_s > 0)
+        matrix_http_set_timeout(cd->http, self->http_timeout_s);
+    cd->device_id = g_strdup(self->device_id);
+
+    matrix_http_request_async(cd->http, "GET",
+                              "/_matrix/client/v3/account/whoami", NULL,
+                              NULL, MATRIX_HTTP_FLAG_NONE,
+                              g_task_get_cancellable(task), on_whoami, task);
+}
+
+static void
+connect_complete(GTask *task)
+{
+    LcMatrixGlibChannel *self = g_task_get_source_object(task);
+    ConnectData *cd = g_task_get_task_data(task);
+    GListModel *rooms;
+    guint i;
+
+    self->client   = g_steal_pointer(&cd->client);
+    self->machine  = g_steal_pointer(&cd->machine);
+    self->provider = g_object_ref(matrix_client_get_sync_provider(
+                                      self->client));
+
+    self->room_added_id = g_signal_connect(self->client, "room-added",
+                                           G_CALLBACK(on_room_added), self);
+    self->room_removed_id = g_signal_connect(self->client, "room-removed",
+                                             G_CALLBACK(on_room_removed),
+                                             self);
+    self->sync_state_id = g_signal_connect(self->client, "sync-state-changed",
+                                           G_CALLBACK(on_sync_state), self);
+    self->synced_id = g_signal_connect(self->provider, "synced",
+                                       G_CALLBACK(on_synced), self);
+
+    /* Rooms the store already knew. */
+    rooms = matrix_client_get_rooms(self->client);
+    for (i = 0; i < g_list_model_get_n_items(rooms); i++) {
+        g_autoptr(MatrixRoom) room = g_list_model_get_item(rooms, i);
+
+        watch_room(self, room);
+    }
+
+    /* Present while syncing, and said so once at once. */
+    matrix_client_set_sync_presence(self->client, MATRIX_PRESENCE_ONLINE);
+    matrix_client_set_presence_async(self->client, MATRIX_PRESENCE_ONLINE,
+                                     NULL, NULL, on_best_effort_done,
+                                     (gpointer)"presence");
+    matrix_client_start_sync(self->client);
+
+    self->connecting = FALSE;
+    self->state = LC_CHANNEL_STATE_CONNECTED;
+    g_signal_emit_by_name(LC_CHANNEL(self), "connection-changed", TRUE);
+    g_task_return_boolean(task, TRUE);
+}
+
+static void
+on_machine_started(
+    GObject      *source,
+    GAsyncResult *result,
+    gpointer      user_data
+){
+    g_autoptr(GTask) task = user_data;
+    GError *error = NULL;
+
+    if (!matrix_crypto_machine_start_finish(MATRIX_CRYPTO_MACHINE(source),
+                                            result, &error)) {
+        if (!connect_stale(task))
+            connect_fail(task, error);
+        else
+            g_clear_error(&error);
+        return;
+    }
+    if (connect_stale(task))
+        return;
+
+    connect_complete(task);
+}
+
+static void
+on_store_loaded(
+    GObject      *source,
+    GAsyncResult *result,
+    gpointer      user_data
+){
+    g_autoptr(GTask) task = user_data;
+    LcMatrixGlibChannel *self = g_task_get_source_object(task);
+    ConnectData *cd = g_task_get_task_data(task);
+    GCancellable *cancellable;
+    GError *error = NULL;
+
+    if (!matrix_client_load_from_store_finish(MATRIX_CLIENT(source), result,
+                                              &error)) {
+        if (!connect_stale(task))
+            connect_fail(task, error);
+        else
+            g_clear_error(&error);
+        return;
+    }
+    if (connect_stale(task))
+        return;
+
+    if (!self->encryption) {
+        connect_complete(task);
+        return;
+    }
+
+    cd->machine = matrix_crypto_machine_new(cd->client, NULL);
+    {
+        g_autoptr(MatrixCryptoPolicy) policy = matrix_crypto_policy_new();
+
+        /* Who gets the room keys of what the bot says (encryption_share). */
+        matrix_crypto_policy_set_share_keys_with(policy, self->key_share);
+        matrix_crypto_machine_set_policy(cd->machine, policy);
+    }
+    /* The cancellable first: the task is handed over in the same call. */
+    cancellable = g_task_get_cancellable(task);
+    matrix_crypto_machine_start_async(cd->machine, cancellable,
+                                      on_machine_started,
+                                      g_steal_pointer(&task));
+}
+
+/*
+ * connect_step_client:
+ *
+ * One client per account and one store per client (the #471 rule).
+ * Sync v2, as the libsoup channel uses: it carries presence.  The store
+ * is loaded on its own thread before sync starts.
+ */
+static void
+connect_step_client(GTask *task)
+{
+    LcMatrixGlibChannel *self = g_task_get_source_object(task);
+    ConnectData *cd = g_task_get_task_data(task);
+    g_autoptr(MatrixSession) session = NULL;
+    GError *error = NULL;
+
+    cd->client = matrix_client_new(cd->http, cd->secrets, cd->store);
+    matrix_client_set_sync_mode(cd->client, MATRIX_SYNC_MODE_V2);
+    if (self->http_timeout_s > 0)
+        matrix_client_set_request_timeout(cd->client, self->http_timeout_s);
+
+    session = matrix_session_new(self->homeserver, self->user_id,
+                                 cd->device_id, cd->token);
+    if (!matrix_client_set_session(cd->client, session, &error)) {
+        connect_fail(task, error);
+        g_object_unref(task);
+        return;
+    }
+
+    matrix_client_load_from_store_async(cd->client,
+                                        g_task_get_cancellable(task),
+                                        on_store_loaded, task);
+}
+
+static void
+lc_matrix_glib_channel_connect_async(
+    LcChannel          *channel,
+    GCancellable       *cancellable,
+    GAsyncReadyCallback cb,
+    gpointer            data
+){
+    LcMatrixGlibChannel *self = LC_MATRIX_GLIB_CHANNEL(channel);
+    ConnectData *cd;
+    GTask *task;
+
+    task = g_task_new(self, cancellable, cb, data);
+    g_task_set_source_tag(task, lc_matrix_glib_channel_connect_async);
+
+    /* A second connect would replace the live client under the first. */
+    if (self->connecting || self->client != NULL) {
+        g_task_return_new_error(task, LC_ERROR, LC_ERROR_CHANNEL_CONNECTION,
+                                "Matrix channel is already %s",
+                                self->connecting ? "connecting"
+                                                 : "connected");
+        g_object_unref(task);
+        return;
+    }
+
+    self->connecting = TRUE;
+    self->state = LC_CHANNEL_STATE_CONNECTING;
+
+    cd = g_new0(ConnectData, 1);
+    cd->gen = self->connect_gen;
+    g_task_set_task_data(task, cd, connect_data_free);
+
+    /* The token file is read on a worker, never here. */
+    if (self->access_token_file != NULL) {
+        GTask *read;
+
+        read = g_task_new(NULL, cancellable, on_token_read, task);
+        g_task_set_task_data(read, g_strdup(self->access_token_file),
+                             g_free);
+        g_task_run_in_thread(read, token_read_worker);
+        g_object_unref(read);
+        return;
+    }
+
+    if (self->access_token == NULL) {
+        connect_fail(task, g_error_new(LC_ERROR, LC_ERROR_CHANNEL_AUTH,
+                                       "channels.matrix has neither "
+                                       "access_token nor access_token_file"));
+        g_object_unref(task);
+        return;
+    }
+
+    cd->token = g_strdup(self->access_token);
+    connect_step_state(task);
+}
+
+static gboolean
+lc_matrix_glib_channel_connect_finish(
+    LcChannel    *channel,
+    GAsyncResult *res,
+    GError      **err
+){
+    g_return_val_if_fail(g_task_is_valid(res, channel), FALSE);
+    return g_task_propagate_boolean(G_TASK(res), err);
+}
+
+/*
+ * teardown:
+ *
+ * Stops sync and encryption, drops every queued event and fails every
+ * unfinished send.  The store and the keys stay where they are.
+ */
+static void
+teardown(
+    LcMatrixGlibChannel *self,
+    const gchar         *reason
+){
+    self->connect_gen++;
+    self->connecting = FALSE;
+
+    inbound_drop_all(self);
+    fail_sends(self, reason);
+    g_hash_table_remove_all(self->watches);
+
+    if (self->provider != NULL && self->synced_id != 0)
+        g_signal_handler_disconnect(self->provider, self->synced_id);
+    self->synced_id = 0;
+    g_clear_object(&self->provider);
+
+    if (self->client != NULL) {
+        g_signal_handler_disconnect(self->client, self->room_added_id);
+        g_signal_handler_disconnect(self->client, self->room_removed_id);
+        g_signal_handler_disconnect(self->client, self->sync_state_id);
+        self->room_added_id = self->room_removed_id = 0;
+        self->sync_state_id = 0;
+        matrix_client_stop_sync(self->client);
+    }
+
+    if (self->machine != NULL)
+        matrix_crypto_machine_stop(self->machine);
+    g_clear_object(&self->machine);
+    g_clear_object(&self->client);
+}
+
+static void
+lc_matrix_glib_channel_disconnect_async(
+    LcChannel          *channel,
+    GCancellable       *cancellable,
+    GAsyncReadyCallback cb,
+    gpointer            data
+){
+    LcMatrixGlibChannel *self = LC_MATRIX_GLIB_CHANNEL(channel);
+    g_autoptr(GTask) task = NULL;
+    gboolean was_up;
+
+    task = g_task_new(self, cancellable, cb, data);
+    g_task_set_source_tag(task, lc_matrix_glib_channel_disconnect_async);
+
+    was_up = self->state != LC_CHANNEL_STATE_DISCONNECTED;
+    teardown(self, "channel disconnected");
+    self->state = LC_CHANNEL_STATE_DISCONNECTED;
+    if (was_up)
+        g_signal_emit_by_name(LC_CHANNEL(self), "connection-changed", FALSE);
+
+    g_task_return_boolean(task, TRUE);
+}
+
+static gboolean
+lc_matrix_glib_channel_disconnect_finish(
+    LcChannel    *channel,
+    GAsyncResult *res,
+    GError      **err
+){
+    g_return_val_if_fail(g_task_is_valid(res, channel), FALSE);
+    return g_task_propagate_boolean(G_TASK(res), err);
+}
+
+/* ========================================================================= */
+/* LcChannel                                                                 */
+/* ========================================================================= */
+
+static const gchar *
+lc_matrix_glib_channel_get_id(LcChannel *channel)
+{
+    (void)channel;
+    return "matrix";
+}
+
+static const gchar *
+lc_matrix_glib_channel_get_display_name(LcChannel *channel)
+{
+    (void)channel;
+    return "Matrix";
+}
+
+static gboolean
+lc_matrix_glib_channel_is_connected(LcChannel *channel)
+{
+    return LC_MATRIX_GLIB_CHANNEL(channel)->state ==
+           LC_CHANNEL_STATE_CONNECTED;
+}
+
+static void
+lc_matrix_glib_channel_iface_init(LcChannelInterface *iface)
+{
+    iface->get_id              = lc_matrix_glib_channel_get_id;
+    iface->get_display_name    = lc_matrix_glib_channel_get_display_name;
+    iface->is_connected        = lc_matrix_glib_channel_is_connected;
+    iface->connect_async       = lc_matrix_glib_channel_connect_async;
+    iface->connect_finish      = lc_matrix_glib_channel_connect_finish;
+    iface->disconnect_async    = lc_matrix_glib_channel_disconnect_async;
+    iface->disconnect_finish   = lc_matrix_glib_channel_disconnect_finish;
+    iface->send_message_async  = lc_matrix_glib_channel_send_message_async;
+    iface->send_message_finish = lc_matrix_glib_channel_send_message_finish;
+    iface->set_typing          = lc_matrix_glib_channel_set_typing_impl;
+    iface->send_reaction       = lc_matrix_glib_channel_send_reaction;
+    iface->get_capabilities    = lc_matrix_glib_channel_get_capabilities;
+}
+
+/* ========================================================================= */
+/* GObject                                                                   */
+/* ========================================================================= */
+
+static void
+lc_matrix_glib_channel_dispose(GObject *object)
+{
+    LcMatrixGlibChannel *self = LC_MATRIX_GLIB_CHANNEL(object);
+
+    teardown(self, "channel shutting down");
+    if (self->inbound_cancellable != NULL)
+        g_cancellable_cancel(self->inbound_cancellable);
+    g_clear_object(&self->inbound_cancellable);
+
+    G_OBJECT_CLASS(lc_matrix_glib_channel_parent_class)->dispose(object);
+}
+
+static void
+lc_matrix_glib_channel_finalize(GObject *object)
+{
+    LcMatrixGlibChannel *self = LC_MATRIX_GLIB_CHANNEL(object);
+
+    if (self->access_token != NULL)
+        memset(self->access_token, 0, strlen(self->access_token));
+    g_free(self->homeserver);
+    g_free(self->user_id);
+    g_free(self->access_token);
+    g_free(self->access_token_file);
+    g_free(self->device_id);
+    g_free(self->state_dir);
+    g_free(self->agent_id);
+    g_strfreev(self->rooms);
+    g_strfreev(self->allowed_without_mention);
+    g_strfreev(self->bot_users);
+    g_clear_pointer(&self->attachments_config, lc_attachments_config_free);
+    g_clear_pointer(&self->context, g_main_context_unref);
+    g_hash_table_unref(self->watches);
+    g_ptr_array_unref(self->batch);
+    g_hash_table_unref(self->rooms_queued);
+    g_hash_table_unref(self->bot_runs);
+    g_hash_table_unref(self->own_messages);
+    g_hash_table_unref(self->reaction_seen);
+
+    G_OBJECT_CLASS(lc_matrix_glib_channel_parent_class)->finalize(object);
+}
+
+static void
+lc_matrix_glib_channel_class_init(LcMatrixGlibChannelClass *klass)
+{
+    GObjectClass *object_class = G_OBJECT_CLASS(klass);
+
+    object_class->dispose  = lc_matrix_glib_channel_dispose;
+    object_class->finalize = lc_matrix_glib_channel_finalize;
+}
+
+static void
+lc_matrix_glib_channel_init(LcMatrixGlibChannel *self)
+{
+    self->state               = LC_CHANNEL_STATE_DISCONNECTED;
+    self->max_bot_replies     = DEFAULT_MAX_BOT_REPLIES;
+    self->reply_context_limit = DEFAULT_REPLY_CONTEXT;
+    self->upload_deadline_s   = DEFAULT_UPLOAD_DEADLINE_S;
+    self->key_share           = MATRIX_KEY_SHARE_VERIFIED;
+    self->context             = g_main_context_ref_thread_default();
+    self->watches = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
+                                          room_watch_free);
+    self->batch = g_ptr_array_new();
+    self->rooms_queued = g_hash_table_new_full(g_str_hash, g_str_equal,
+                                               g_free, NULL);
+    self->inbound_cancellable = g_cancellable_new();
+    self->bot_runs = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
+                                           NULL);
+    self->own_messages = g_hash_table_new_full(g_str_hash, g_str_equal,
+                                               g_free, g_free);
+    self->reaction_seen = g_hash_table_new_full(
+        g_str_hash, g_str_equal, g_free,
+        (GDestroyNotify)g_hash_table_unref);
+}
+
+/* ========================================================================= */
+/* Public API                                                                */
+/* ========================================================================= */
+
+LcMatrixGlibChannel *
+lc_matrix_glib_channel_new(
+    const gchar *homeserver,
+    const gchar *user_id,
+    const gchar *access_token,
+    gboolean     require_mention
+){
+    LcMatrixGlibChannel *self;
+
+    g_return_val_if_fail(homeserver != NULL, NULL);
+    g_return_val_if_fail(user_id != NULL, NULL);
+
+    self = g_object_new(LC_TYPE_MATRIX_GLIB_CHANNEL, NULL);
+    self->homeserver      = g_strdup(homeserver);
+    self->user_id         = g_strdup(user_id);
+    self->access_token    = g_strdup(access_token);
+    self->require_mention = require_mention;
+    return self;
+}
+
+/* Replaces a NULL-terminated list, an empty one counting as none. */
+static void
+set_strv(
+    GStrv              *slot,
+    const gchar *const *list
+){
+    g_strfreev(*slot);
+    *slot = list != NULL && list[0] != NULL ? g_strdupv((GStrv)list) : NULL;
+}
+
+void
+lc_matrix_glib_channel_set_rooms(
+    LcMatrixGlibChannel *self,
+    const gchar *const  *rooms
+){
+    g_return_if_fail(LC_IS_MATRIX_GLIB_CHANNEL(self));
+    set_strv(&self->rooms, rooms);
+}
+
+void
+lc_matrix_glib_channel_set_allowed_without_mention(
+    LcMatrixGlibChannel *self,
+    const gchar *const  *rooms
+){
+    g_return_if_fail(LC_IS_MATRIX_GLIB_CHANNEL(self));
+    set_strv(&self->allowed_without_mention, rooms);
+}
+
+void
+lc_matrix_glib_channel_set_bot_users(
+    LcMatrixGlibChannel *self,
+    const gchar *const  *user_ids
+){
+    g_return_if_fail(LC_IS_MATRIX_GLIB_CHANNEL(self));
+    set_strv(&self->bot_users, user_ids);
+}
+
+void
+lc_matrix_glib_channel_set_max_bot_replies(
+    LcMatrixGlibChannel *self,
+    guint                max
+){
+    g_return_if_fail(LC_IS_MATRIX_GLIB_CHANNEL(self));
+    self->max_bot_replies = max;
+}
+
+void
+lc_matrix_glib_channel_set_require_mention(
+    LcMatrixGlibChannel *self,
+    gboolean             require
+){
+    g_return_if_fail(LC_IS_MATRIX_GLIB_CHANNEL(self));
+    self->require_mention = require;
+}
+
+void
+lc_matrix_glib_channel_set_reply_context_limit(
+    LcMatrixGlibChannel *self,
+    gsize                limit
+){
+    g_return_if_fail(LC_IS_MATRIX_GLIB_CHANNEL(self));
+    self->reply_context_limit = limit;
+}
+
+void
+lc_matrix_glib_channel_set_access_token_file(
+    LcMatrixGlibChannel *self,
+    const gchar         *path
+){
+    g_return_if_fail(LC_IS_MATRIX_GLIB_CHANNEL(self));
+    g_free(self->access_token_file);
+    self->access_token_file = g_strdup(path);
+}
+
+void
+lc_matrix_glib_channel_set_device_id(
+    LcMatrixGlibChannel *self,
+    const gchar         *device_id
+){
+    g_return_if_fail(LC_IS_MATRIX_GLIB_CHANNEL(self));
+    g_free(self->device_id);
+    self->device_id = g_strdup(device_id);
+}
+
+void
+lc_matrix_glib_channel_set_http_timeout(
+    LcMatrixGlibChannel *self,
+    guint                seconds
+){
+    g_return_if_fail(LC_IS_MATRIX_GLIB_CHANNEL(self));
+    self->http_timeout_s = seconds;
+}
+
+void
+lc_matrix_glib_channel_set_upload_deadline(
+    LcMatrixGlibChannel *self,
+    guint                seconds
+){
+    g_return_if_fail(LC_IS_MATRIX_GLIB_CHANNEL(self));
+    self->upload_deadline_s = seconds;
+}
+
+void
+lc_matrix_glib_channel_set_attachments_config(
+    LcMatrixGlibChannel       *self,
+    const LcAttachmentsConfig *config
+){
+    g_return_if_fail(LC_IS_MATRIX_GLIB_CHANNEL(self));
+    g_clear_pointer(&self->attachments_config, lc_attachments_config_free);
+    if (config != NULL)
+        self->attachments_config = lc_attachments_config_copy(config);
+}
+
+void
+lc_matrix_glib_channel_set_encryption(
+    LcMatrixGlibChannel *self,
+    gboolean             encryption
+){
+    g_return_if_fail(LC_IS_MATRIX_GLIB_CHANNEL(self));
+    self->encryption = encryption;
+}
+
+void
+lc_matrix_glib_channel_set_key_share(
+    LcMatrixGlibChannel *self,
+    MatrixKeyShareMode   mode
+){
+    g_return_if_fail(LC_IS_MATRIX_GLIB_CHANNEL(self));
+    g_return_if_fail(mode <= MATRIX_KEY_SHARE_ALL);
+    self->key_share = mode;
+}
+
+void
+lc_matrix_glib_channel_set_state(
+    LcMatrixGlibChannel *self,
+    const gchar         *state_dir,
+    const gchar         *agent_id
+){
+    g_return_if_fail(LC_IS_MATRIX_GLIB_CHANNEL(self));
+    g_free(self->state_dir);
+    g_free(self->agent_id);
+    self->state_dir = g_strdup(state_dir);
+    self->agent_id  = g_strdup(agent_id);
+}
+
+const gchar *
+lc_matrix_glib_channel_get_homeserver(LcMatrixGlibChannel *self)
+{
+    g_return_val_if_fail(LC_IS_MATRIX_GLIB_CHANNEL(self), NULL);
+    return self->homeserver;
+}
+
+const gchar *
+lc_matrix_glib_channel_get_user_id(LcMatrixGlibChannel *self)
+{
+    g_return_val_if_fail(LC_IS_MATRIX_GLIB_CHANNEL(self), NULL);
+    return self->user_id;
+}
+
+MatrixClient *
+lc_matrix_glib_channel_get_client(LcMatrixGlibChannel *self)
+{
+    g_return_val_if_fail(LC_IS_MATRIX_GLIB_CHANNEL(self), NULL);
+    return self->client;
+}
+
+GPtrArray *
+lc_matrix_glib_channel_resolve_mentions_in_room(
+    LcMatrixGlibChannel *self,
+    const gchar         *room_id,
+    const gchar         *body
+){
+    g_autoptr(GHashTable) names = NULL;
+    g_autofree gchar *lower = NULL;
+    GHashTableIter iter;
+    gpointer key;
+    gpointer value;
+    GPtrArray *result;
+    MatrixRoom *room;
+
+    g_return_val_if_fail(LC_IS_MATRIX_GLIB_CHANNEL(self), NULL);
+    g_return_val_if_fail(body != NULL, NULL);
+
+    result = g_ptr_array_new_with_free_func(g_free);
+    if (room_id == NULL || room_id[0] == '\0' || self->client == NULL)
+        return result;
+
+    room = matrix_client_get_room(self->client, room_id);
+    if (room == NULL)
+        return result;
+
+    names = room_names(room);
+    lower = g_utf8_strdown(body, -1);
+    g_hash_table_iter_init(&iter, names);
+    while (g_hash_table_iter_next(&iter, &key, &value)) {
+        if (user_mentioned_in(lower, key, value))
+            g_ptr_array_add(result, g_strdup(key));
+    }
+
+    return result;
+}
+
+void
+lc_matrix_glib_channel_test_set_decrypt_wait(guint ms)
+{
+    decrypt_wait_ms = ms > 0 ? ms : DECRYPT_WAIT_MS_DEFAULT;
+}
+
+/* ========================================================================= */
+/* LcMatrixBackend and the factory                                           */
+/* ========================================================================= */
+
+static const gchar *
+backend_get_user_id(LcMatrixBackend *backend)
+{
+    return LC_MATRIX_GLIB_CHANNEL(backend)->user_id;
+}
+
+static GPtrArray *
+backend_resolve_mentions_in_room(
+    LcMatrixBackend *backend,
+    const gchar     *room_id,
+    const gchar     *body
+){
+    return lc_matrix_glib_channel_resolve_mentions_in_room(
+        LC_MATRIX_GLIB_CHANNEL(backend), room_id, body);
+}
+
+/* The keys that may change on a live channel, as the libsoup one has. */
+static void
+backend_apply_config(
+    LcMatrixBackend *backend,
+    LcConfig        *config
+){
+    LcMatrixGlibChannel *self = LC_MATRIX_GLIB_CHANNEL(backend);
+    g_auto(GStrv) rooms = NULL;
+    gint limit;
+
+    self->require_mention = lc_config_get_channel_boolean(
+        config, "matrix", "require_mention", TRUE);
+    rooms = lc_matrix_backend_config_room_ids(config);
+    set_strv(&self->rooms, (const gchar *const *)rooms);
+    set_strv(&self->allowed_without_mention,
+             (const gchar *const *)lc_config_get_channel_string_list(
+                 config, "matrix", "allowed_without_mention"));
+    set_strv(&self->bot_users,
+             (const gchar *const *)lc_config_get_channel_string_list(
+                 config, "matrix", "bot_users"));
+    self->max_bot_replies = (guint)MAX(lc_config_get_channel_int(
+        config, "matrix", "max_bot_replies", DEFAULT_MAX_BOT_REPLIES), 0);
+    limit = lc_config_get_channel_int(config, "matrix",
+                                      "reply_context_limit",
+                                      DEFAULT_REPLY_CONTEXT);
+    if (limit >= 0)
+        self->reply_context_limit = (gsize)limit;
+}
+
+static void
+lc_matrix_glib_channel_backend_init(LcMatrixBackendInterface *iface)
+{
+    iface->get_user_id              = backend_get_user_id;
+    iface->resolve_mentions_in_room = backend_resolve_mentions_in_room;
+    iface->apply_config             = backend_apply_config;
+}
+
+LcChannel *
+lc_matrix_glib_channel_new_from_config(
+    LcConfig     *config,
+    const gchar  *config_path,
+    gpointer      user_data,
+    GError      **error
+){
+    LcMatrixGlibChannel *self;
+    const gchar *homeserver;
+    const gchar *user_id;
+    const gchar *token_file;
+    const gchar *state_dir;
+    const gchar *share;
+    g_autofree gchar *fallback_dir = NULL;
+    gint seconds;
+
+    (void)user_data;
+
+    homeserver = lc_config_get_channel_string(config, "matrix", "homeserver");
+    user_id    = lc_config_get_channel_string(config, "matrix", "user_id");
+    if (homeserver == NULL || user_id == NULL) {
+        g_set_error(error, LC_ERROR, LC_ERROR_CONFIG_INVALID,
+                    "channels.matrix needs homeserver and user_id");
+        return NULL;
+    }
+
+    self = lc_matrix_glib_channel_new(
+        homeserver, user_id,
+        lc_config_get_channel_string(config, "matrix", "access_token"),
+        TRUE);
+
+    token_file = lc_config_get_channel_string(config, "matrix",
+                                              "access_token_file");
+    if (token_file != NULL) {
+        g_autofree gchar *expanded = lc_matrix_backend_expand_home(token_file);
+
+        lc_matrix_glib_channel_set_access_token_file(self, expanded);
+    }
+
+    lc_matrix_glib_channel_set_device_id(
+        self, lc_config_get_channel_string(config, "matrix", "device_id"));
+
+    seconds = lc_config_get_matrix_http_timeout_seconds(config);
+    if (seconds >= 0)
+        lc_matrix_glib_channel_set_http_timeout(self, (guint)seconds);
+    seconds = lc_config_get_matrix_upload_deadline_seconds(config);
+    if (seconds >= 0)
+        lc_matrix_glib_channel_set_upload_deadline(self, (guint)seconds);
+
+    lc_matrix_glib_channel_set_attachments_config(
+        self, lc_config_get_attachments_config(config));
+    lc_matrix_glib_channel_set_encryption(
+        self, lc_config_get_channel_boolean(config, "matrix", "encryption",
+                                            FALSE));
+
+    /*
+     * encryption_share: verified (matrix-glib's default), cross_signed or
+     * all.  Anything else is a typo and refused rather than guessed at:
+     * guessing "all" would hand room keys to devices nobody vouched for.
+     */
+    share = lc_config_get_channel_string(config, "matrix",
+                                         "encryption_share");
+    if (share == NULL || g_strcmp0(share, "verified") == 0)
+        lc_matrix_glib_channel_set_key_share(self, MATRIX_KEY_SHARE_VERIFIED);
+    else if (g_strcmp0(share, "cross_signed") == 0)
+        lc_matrix_glib_channel_set_key_share(self,
+                                             MATRIX_KEY_SHARE_CROSS_SIGNED);
+    else if (g_strcmp0(share, "all") == 0)
+        lc_matrix_glib_channel_set_key_share(self, MATRIX_KEY_SHARE_ALL);
+    else {
+        g_set_error(error, LC_ERROR, LC_ERROR_CONFIG_INVALID,
+                    "channels.matrix.encryption_share '%s' is not one of "
+                    "verified, cross_signed or all", share);
+        g_object_unref(self);
+        return NULL;
+    }
+
+    /*
+     * The crypto state lives in the session persist directory, else
+     * beside the configuration file, under the agent's name.
+     */
+    state_dir = lc_config_get_session_persist_dir(config);
+    if (state_dir == NULL && config_path != NULL) {
+        fallback_dir = g_path_get_dirname(config_path);
+        state_dir = fallback_dir;
+    }
+    lc_matrix_glib_channel_set_state(self, state_dir,
+                                     lc_config_get_agent_name(config));
+
+    backend_apply_config(LC_MATRIX_BACKEND(self), config);
+    return LC_CHANNEL(self);
+}
+
+void
+lc_matrix_glib_register(void)
+{
+    lc_matrix_backend_set_factory(lc_matrix_glib_channel_new_from_config,
+                                  NULL, NULL);
+}

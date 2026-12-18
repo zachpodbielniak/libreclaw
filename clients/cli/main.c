@@ -16,6 +16,11 @@
 #include "lc-subagent-cli.h"
 #include "lc-subagent-run.h"
 
+/* The matrix-glib channel exists only in this executable (VENTURE #472). */
+#ifdef LC_HAVE_MATRIX_GLIB
+#include "matrix-glib/lc-matrix-glib-channel.h"
+#endif
+
 #include <json-glib/json-glib.h>
 #include <libpq-fe.h>
 #include <locale.h>
@@ -749,6 +754,16 @@ main(
     g_print("LibreClaw v%d.%d.%d (git: %s, built " __DATE__ " " __TIME__ ") starting...\n",
             LC_VERSION_MAJOR, LC_VERSION_MINOR, LC_VERSION_MICRO, LC_GIT_SHA);
     g_print("Config: %s\n", config_path);
+
+#ifdef LC_HAVE_MATRIX_GLIB
+    /*
+     * The only place the matrix-glib channel is offered: LcApp asks for
+     * "a Matrix channel" and, with encryption or backend: matrix-glib in
+     * the configuration, gets this one.  liblc never installs it, so a
+     * host that embeds libreclaw refuses such a configuration instead.
+     */
+    lc_matrix_glib_register();
+#endif
 
     app = lc_app_new(config_path);
     ret = lc_app_run(app);

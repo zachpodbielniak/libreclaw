@@ -258,6 +258,53 @@ EXECINFO_LIBS := $(if $(filter FreeBSD DragonFly NetBSD OpenBSD,$(shell uname -s
 
 LDFLAGS = $(LDFLAGS_SAN) $(AI_GLIB_LIBS) $(YAML_GLIB_LIBS) $(PODOMATION_LIBS) $(MCP_GLIB_LIBS) $(HTMX_GLIB_LIBS) $(PKG_LIBS) $(EXECINFO_LIBS) -lm
 
+# ---------------------------------------------------------------------------
+# matrix-glib (VENTURE #472): the Matrix channel with end-to-end encryption
+#
+# Opt-in.  `make MATRIX_GLIB=1` builds the matrix-glib channel and links it
+# into the libreclaw executable -- and only there.  liblc (what clawtilla
+# and cmacs link) never contains it and never references matrix-glib, so
+# neither of them pulls in SQLCipher (docs/design/sqlcipher-sqlite.org,
+# decision 0b6f1393).  The default build is unchanged.
+#
+# Fedora: sqlcipher-devel libsecret-devel openssl-devel cargo (matrix-glib's
+# vodozemac shim is Rust; its crates come from crates.io unless matrix-glib
+# has run `make vendor`).
+# ---------------------------------------------------------------------------
+MATRIX_GLIB ?= 0
+MATRIX_GLIB_DIR ?= deps/matrix-glib
+MATRIX_GLIB_OUTDIR = $(MATRIX_GLIB_DIR)/build/release
+MATRIX_GLIB_STATIC = $(MATRIX_GLIB_OUTDIR)/libmatrix-glib-1.0.a
+
+# matrix-glib's own vendored orm-glib (one copy per process) and the
+# vodozemac shim, named as matrix-glib's config.mk names them.
+MATRIX_GLIB_ORM_DIR = $(MATRIX_GLIB_DIR)/deps/orm-glib
+MATRIX_GLIB_ORM_API = $(shell sed -n 's/^VERSION_MAJOR *:= *//p' $(MATRIX_GLIB_ORM_DIR)/config.mk 2>/dev/null).$(shell sed -n 's/^VERSION_MINOR *:= *//p' $(MATRIX_GLIB_ORM_DIR)/config.mk 2>/dev/null)
+MATRIX_GLIB_ORM_STATIC = $(MATRIX_GLIB_ORM_DIR)/build/release/liborm-glib-$(MATRIX_GLIB_ORM_API).a
+MATRIX_GLIB_MVZ_STATIC = $(MATRIX_GLIB_DIR)/build/cargo/release/libmvz.a
+MATRIX_GLIB_ARCHIVES = $(MATRIX_GLIB_STATIC) $(MATRIX_GLIB_ORM_STATIC) $(MATRIX_GLIB_MVZ_STATIC)
+
+# What a Rust staticlib needs from the system (matrix-glib's MVZ_NATIVE_LIBS).
+MATRIX_GLIB_NATIVE_LIBS = -lgcc_s -lutil -lrt -lpthread -lm -ldl -lc
+
+MATRIX_GLIB_CFLAGS = -I$(MATRIX_GLIB_DIR)/src -I$(MATRIX_GLIB_OUTDIR) \
+                     -DLC_HAVE_MATRIX_GLIB
+
+# The executable's link line.  SQLCipher replaces plain SQLite: -lsqlcipher
+# is the first shared library named (right after the archive group), so it
+# is first in the executable's NEEDED list and wins every sqlite3_* lookup
+# in the process, libsoup's own libsqlite3 dependency included.  No
+# -lsqlite3 appears at all.  The test that checks the cipher is linked
+# from these same variables, so it checks this line and not another one.
+MATRIX_GLIB_EXE_PKG_DEPS = $(filter-out sqlite3,$(PKG_DEPS)) libsecret-1
+MATRIX_GLIB_EXE_PKG_LIBS = $(shell pkg-config --libs $(MATRIX_GLIB_EXE_PKG_DEPS) 2>/dev/null)
+MATRIX_GLIB_SQLCIPHER_LIBS = $(shell pkg-config --libs sqlcipher libcrypto 2>/dev/null)
+MATRIX_GLIB_SQLCIPHER_CFLAGS = $(shell pkg-config --cflags sqlcipher 2>/dev/null) -DSQLITE_HAS_CODEC
+MATRIX_GLIB_EXE_LDFLAGS = $(LDFLAGS_SAN) $(AI_GLIB_LIBS) $(YAML_GLIB_LIBS) \
+                          $(PODOMATION_LIBS) $(MCP_GLIB_LIBS) $(HTMX_GLIB_LIBS) \
+                          $(MATRIX_GLIB_EXE_PKG_LIBS) $(EXECINFO_LIBS) -lm \
+                          $(MATRIX_GLIB_NATIVE_LIBS)
+
 # Append OTEL flag after CFLAGS is fully defined (ifeq before = would be overwritten)
 ifeq ($(OTEL),1)
     CFLAGS += -DLC_OTEL_ENABLED

@@ -1,0 +1,2143 @@
+/*
+ * test-mg-matrix-channel.c - The matrix-glib Matrix channel (VENTURE #472)
+ *
+ * Copyright (C) 2026
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ *
+ * Built only with MATRIX_GLIB=1, linked exactly as the libreclaw
+ * executable is.  Every test runs the real channel against matrix-glib's
+ * own mock homeserver (tests/mock-e2ee.c in matrix-glib: a stateful
+ * server with a real /sync, key upload, claim and to-device delivery), so
+ * the requests on the wire and the messages handed to LcApp are both
+ * asserted.  The mapping from tests/test-matrix-channel.c's cases to
+ * these is in docs/matrix-glib-channel.org.
+ *
+ * Plain rooms are built here (mock_e2ee_create_room() always encrypts);
+ * encrypted rooms use the mock's own, with a second device, "alice",
+ * driven through matrix-glib's crypto machine.
+ */
+
+#include "libreclaw.h"
+#include "matrix-glib/lc-matrix-glib-channel.h"
+
+/* matrix-glib's test mocks (MATRIX_GLIB_DIR/tests). */
+#include "mock-e2ee.c"
+
+#include <glib/gstdio.h>
+#include <string.h>
+
+#define BOT        "@bot:example.org"
+#define BOT_DEVICE "BOTDEV"
+#define BOT_TOKEN  "tok-BOTDEV"
+#define ALICE      "@alice:example.org"
+#define CAROL      "@carol:example.org"
+#define HELPER     "@helper:example.org"
+#define ROOM       "!plain:example.org"
+#define ROOM2      "!other:example.org"
+
+#define WAIT_MS    (10000)
+
+static void dump_current(void);
+
+/* Runs the default context until @cond, failing after WAIT_MS with what
+ * the fixture had seen by then. */
+#define PUMP_UNTIL(cond) G_STMT_START { \
+    gint64 _deadline = g_get_monotonic_time() + WAIT_MS * 1000; \
+    while (!(cond)) { \
+        g_main_context_iteration(NULL, TRUE); \
+        if (g_get_monotonic_time() > _deadline) { \
+            dump_current(); \
+            g_error("timed out waiting for " #cond); \
+        } \
+    } \
+} G_STMT_END
+
+/* Runs the default context for @ms, for "nothing else arrives". */
+static void
+pump_for(guint ms)
+{
+    gint64 until = g_get_monotonic_time() + (gint64)ms * 1000;
+
+    while (g_get_monotonic_time() < until)
+        g_main_context_iteration(NULL, FALSE);
+}
+
+/* ========================================================================= */
+/* Fixture                                                                   */
+/* ========================================================================= */
+
+typedef struct {
+    MockE2ee            *server;
+    LcMatrixGlibChannel *bot;
+    GPtrArray           *msgs;       /* LcInboundMessage, owned copies */
+    GPtrArray           *reactions;  /* LcInboundReaction, owned copies */
+    gchar               *dir;
+    GHashTable          *media;      /* media id -> GBytes */
+    guint                presence_puts;
+    guint                typing_puts;
+    gboolean             typing_last;
+    guint                upload_stall;  /* uploads to hold (not answer) */
+    guint                upload_fail;   /* uploads to answer 500 */
+    GPtrArray           *held;          /* SoupServerMessage held paused */
+    gboolean             context_fail;  /* /context answers 404 */
+    gboolean             context_hold;  /* /context is held */
+    gboolean             connected;
+    GError              *connect_error;
+} Fx;
+
+/*
+ * allow_warnings:
+ *
+ * A test that makes a send fail on purpose expects the channel's warning
+ * about it ("reply ... not sent").  GTest makes every warning fatal;
+ * this lets the rest of the running test log them, and fx_free() makes
+ * them fatal again.  Criticals stay fatal throughout.
+ */
+static void
+allow_warnings(void)
+{
+    g_log_set_always_fatal(G_LOG_FATAL_MASK | G_LOG_LEVEL_CRITICAL);
+}
+
+static void
+forbid_warnings(void)
+{
+    g_log_set_always_fatal(G_LOG_FATAL_MASK | G_LOG_LEVEL_CRITICAL |
+                           G_LOG_LEVEL_WARNING);
+}
+
+/* The fixture of the running test, for dump_current(). */
+static Fx *current_fx = NULL;
+
+/* Prints the messages handed on and the requests the mock saw. */
+static void
+dump_current(void)
+{
+    guint i;
+
+    if (current_fx == NULL)
+        return;
+    for (i = 0; i < current_fx->msgs->len; i++)
+        g_printerr("# delivered %u: %s\n", i,
+                   lc_inbound_message_get_body(
+                       g_ptr_array_index(current_fx->msgs, i)));
+    for (i = 0; i < current_fx->server->mock->requests->len; i++) {
+        MockRequest *r = g_ptr_array_index(current_fx->server->mock->requests,
+                                           i);
+
+        if (strstr(r->path, "/sync") == NULL)
+            g_printerr("# request %s %s\n", r->method, r->path);
+    }
+}
+
+/* The token of a request, as "user|device", or NULL. */
+static const gchar *
+caller_of(
+    Fx                *fx,
+    const MockRequest *request
+){
+    return e2ee_caller(fx->server, request);
+}
+
+static void
+reply_json(
+    SoupServerMessage *msg,
+    guint              status,
+    const gchar       *json
+){
+    soup_server_message_set_status(msg, status, NULL);
+    soup_server_message_set_response(msg, "application/json",
+                                     SOUP_MEMORY_COPY, json, strlen(json));
+}
+
+/* GET /account/whoami: the user and device the token was issued to. */
+static void
+h_whoami(
+    MockHomeserver    *mock,
+    SoupServerMessage *msg,
+    const MockRequest *request,
+    gpointer           user_data
+){
+    const gchar *pair = caller_of(user_data, request);
+    g_auto(GStrv) parts = NULL;
+    g_autofree gchar *json = NULL;
+
+    (void)mock;
+    if (pair == NULL) {
+        reply_json(msg, 401, "{\"errcode\":\"M_UNKNOWN_TOKEN\"}");
+        return;
+    }
+    parts = g_strsplit(pair, "|", 2);
+    json = g_strdup_printf("{\"user_id\":\"%s\",\"device_id\":\"%s\"}",
+                           parts[0], parts[1]);
+    reply_json(msg, 200, json);
+}
+
+/* PUT /presence/{user}/status */
+static void
+h_presence(
+    MockHomeserver    *mock,
+    SoupServerMessage *msg,
+    const MockRequest *request,
+    gpointer           user_data
+){
+    Fx *fx = user_data;
+
+    (void)mock;
+    if (strstr(request->body, "\"online\"") != NULL)
+        fx->presence_puts++;
+    reply_json(msg, 200, "{}");
+}
+
+/* PUT /rooms/{room}/typing/{user} */
+static void
+h_typing(
+    MockHomeserver    *mock,
+    SoupServerMessage *msg,
+    const MockRequest *request,
+    gpointer           user_data
+){
+    Fx *fx = user_data;
+
+    (void)mock;
+    fx->typing_puts++;
+    fx->typing_last = strstr(request->body, "true") != NULL;
+    reply_json(msg, 200, "{}");
+}
+
+/* The room object of the mock's state, made on first use. */
+static JsonObject *
+room_of(
+    Fx          *fx,
+    const gchar *room_id
+){
+    return e2ee_child(fx->server->rooms, room_id);
+}
+
+/* The stored event with @event_id in @room_id, or NULL. */
+static JsonObject *
+room_event(
+    Fx          *fx,
+    const gchar *room_id,
+    const gchar *event_id
+){
+    JsonArray *events = e2ee_array(room_of(fx, room_id), "events");
+    guint i;
+
+    for (i = 0; i < json_array_get_length(events); i++) {
+        JsonObject *e = json_array_get_object_element(events, i);
+
+        if (g_strcmp0(json_object_get_string_member_with_default(
+                          e, "event_id", NULL), event_id) == 0)
+            return e;
+    }
+    return NULL;
+}
+
+/* GET /rooms/{room}/context/{event}: the event alone. */
+static void
+h_context(
+    MockHomeserver    *mock,
+    SoupServerMessage *msg,
+    const MockRequest *request,
+    gpointer           user_data
+){
+    Fx *fx = user_data;
+    g_auto(GStrv) parts = g_strsplit(request->path, "/", -1);
+    g_autoptr(JsonObject) reply = NULL;
+    g_autoptr(JsonNode) node = NULL;
+    g_autofree gchar *json = NULL;
+    JsonObject *event;
+
+    (void)mock;
+    if (fx->context_hold) {
+        soup_server_message_pause(msg);
+        g_ptr_array_add(fx->held, g_object_ref(msg));
+        return;
+    }
+
+    /* /_matrix/client/v3/rooms/{room}/context/{event} */
+    if (g_strcmp0(parts[7], "$archived") == 0) {
+        reply_json(msg, 200,
+                   "{\"event\":{\"type\":\"m.room.message\","
+                   "\"event_id\":\"$archived\",\"sender\":\"" CAROL "\","
+                   "\"origin_server_ts\":5,\"room_id\":\"" ROOM "\","
+                   "\"content\":{\"msgtype\":\"m.text\","
+                   "\"body\":\"archived words\"}},"
+                   "\"events_before\":[],\"events_after\":[],"
+                   "\"state\":[],\"start\":\"t0\",\"end\":\"t1\"}");
+        return;
+    }
+    event = fx->context_fail ? NULL : room_event(fx, parts[5], parts[7]);
+    if (event == NULL) {
+        reply_json(msg, 404, "{\"errcode\":\"M_NOT_FOUND\"}");
+        return;
+    }
+
+    reply = json_object_new();
+    json_object_set_object_member(reply, "event", e2ee_copy(event));
+    json_object_set_array_member(reply, "events_before", json_array_new());
+    json_object_set_array_member(reply, "events_after", json_array_new());
+    json_object_set_array_member(reply, "state", json_array_new());
+    json_object_set_string_member(reply, "start", "t0");
+    json_object_set_string_member(reply, "end", "t1");
+    node = json_node_init_object(json_node_alloc(), reply);
+    json = json_to_string(node, FALSE);
+    reply_json(msg, 200, json);
+}
+
+/* PUT /rooms/{room}/redact/{event}/{txn}: stored like a send. */
+static void
+h_redact(
+    MockHomeserver    *mock,
+    SoupServerMessage *msg,
+    const MockRequest *request,
+    gpointer           user_data
+){
+    Fx *fx = user_data;
+    g_auto(GStrv) parts = g_strsplit(request->path, "/", -1);
+    g_autofree gchar *sender = e2ee_caller_user(fx->server, request);
+    g_autofree gchar *event_id = NULL;
+    g_autofree gchar *json = NULL;
+    JsonObject *event;
+    JsonObject *content;
+
+    (void)mock;
+    event_id = g_strdup_printf("$ev%u", ++fx->server->next_event);
+    event = json_object_new();
+    content = json_object_new();
+    json_object_set_string_member(content, "redacts", parts[7]);
+    json_object_set_string_member(event, "event_id", event_id);
+    json_object_set_string_member(event, "type", "m.room.redaction");
+    json_object_set_string_member(event, "sender", sender);
+    json_object_set_string_member(event, "redacts", parts[7]);
+    json_object_set_int_member(event, "origin_server_ts",
+                               g_get_real_time() / 1000);
+    json_object_set_object_member(event, "content", content);
+    json_array_add_object_element(e2ee_array(room_of(fx, parts[5]),
+                                              "events"), event);
+    json = g_strdup_printf("{\"event_id\":\"%s\"}", event_id);
+    reply_json(msg, 200, json);
+}
+
+/* POST /_matrix/media/v3/upload */
+static void
+h_upload(
+    MockHomeserver    *mock,
+    SoupServerMessage *msg,
+    const MockRequest *request,
+    gpointer           user_data
+){
+    Fx *fx = user_data;
+    g_autofree gchar *id = NULL;
+    g_autofree gchar *json = NULL;
+
+    (void)mock;
+    if (fx->upload_stall > 0) {
+        fx->upload_stall--;
+        soup_server_message_pause(msg);
+        g_ptr_array_add(fx->held, g_object_ref(msg));
+        return;
+    }
+    if (fx->upload_fail > 0) {
+        fx->upload_fail--;
+        reply_json(msg, 500, "{\"errcode\":\"M_UNKNOWN\"}");
+        return;
+    }
+
+    id = g_strdup_printf("m%u", g_hash_table_size(fx->media) + 1);
+    g_hash_table_insert(fx->media, g_strdup(id),
+                        g_bytes_new(request->body, strlen(request->body)));
+    json = g_strdup_printf("{\"content_uri\":\"mxc://example.org/%s\"}", id);
+    reply_json(msg, 200, json);
+}
+
+/* GET /_matrix/client/v1/media/download/example.org/{id}[/{name}] */
+static void
+h_download(
+    MockHomeserver    *mock,
+    SoupServerMessage *msg,
+    const MockRequest *request,
+    gpointer           user_data
+){
+    Fx *fx = user_data;
+    g_auto(GStrv) parts = g_strsplit(request->path, "/", -1);
+    GBytes *data;
+
+    (void)mock;
+    /* /_matrix/client/v1/media/download/{server}/{id} */
+    data = g_strv_length(parts) > 7 ? g_hash_table_lookup(fx->media, parts[7])
+                                    : NULL;
+    if (data == NULL) {
+        reply_json(msg, 404, "{\"errcode\":\"M_NOT_FOUND\"}");
+        return;
+    }
+    soup_server_message_set_status(msg, 200, NULL);
+    soup_server_message_set_response(msg, "application/octet-stream",
+                                     SOUP_MEMORY_COPY,
+                                     g_bytes_get_data(data, NULL),
+                                     g_bytes_get_size(data));
+}
+
+static void
+on_message(
+    LcChannel        *channel,
+    LcInboundMessage *msg,
+    gpointer          user_data
+){
+    Fx *fx = user_data;
+
+    (void)channel;
+    g_ptr_array_add(fx->msgs, lc_inbound_message_copy(msg));
+}
+
+static void
+on_reaction(
+    LcChannel         *channel,
+    LcInboundReaction *reaction,
+    gpointer           user_data
+){
+    Fx *fx = user_data;
+
+    (void)channel;
+    g_ptr_array_add(fx->reactions, lc_inbound_reaction_copy(reaction));
+}
+
+/* A plain (unencrypted) room with @members joined, display names given
+ * as "user=name" pairs after the members. */
+static void
+plain_room(
+    Fx                  *fx,
+    const gchar         *room_id,
+    const gchar * const *members,
+    const gchar * const *names
+){
+    g_autofree gchar *send = NULL;
+    g_autofree gchar *members_path = NULL;
+    g_autofree gchar *context = NULL;
+    g_autofree gchar *redact = NULL;
+    g_autofree gchar *typing = NULL;
+    JsonObject *room;
+    JsonArray *list;
+    JsonArray *events;
+    JsonObject *event;
+    JsonObject *content;
+    guint i;
+
+    room = room_of(fx, room_id);
+    list = e2ee_array(room, "members");
+    events = e2ee_array(room, "events");
+
+    event = json_object_new();
+    content = json_object_new();
+    json_object_set_string_member(event, "type", "m.room.create");
+    json_object_set_string_member(event, "state_key", "");
+    json_object_set_string_member(event, "event_id", "$create-plain");
+    json_object_set_string_member(event, "sender", members[0]);
+    json_object_set_int_member(event, "origin_server_ts", 1);
+    json_object_set_string_member(content, "room_version", "11");
+    json_object_set_object_member(event, "content", content);
+    json_array_add_object_element(events, event);
+
+    for (i = 0; members[i] != NULL; i++) {
+        g_autofree gchar *id = g_strdup_printf("$pj%u-%s", i, room_id + 1);
+        const gchar *name = names != NULL ? names[i] : NULL;
+
+        json_array_add_string_element(list, members[i]);
+        event = json_object_new();
+        content = json_object_new();
+        json_object_set_string_member(event, "type", "m.room.member");
+        json_object_set_string_member(event, "state_key", members[i]);
+        json_object_set_string_member(event, "event_id", id);
+        json_object_set_string_member(event, "sender", members[i]);
+        json_object_set_int_member(event, "origin_server_ts", 2);
+        json_object_set_string_member(content, "membership", "join");
+        if (name != NULL)
+            json_object_set_string_member(content, "displayname", name);
+        json_object_set_object_member(event, "content", content);
+        json_array_add_object_element(events, event);
+    }
+
+    send = g_strconcat("/_matrix/client/v3/rooms/", room_id, "/send/*", NULL);
+    mock_homeserver_add_handler(fx->server->mock, "PUT", send, h_room_send,
+                                fx->server);
+    members_path = g_strconcat("/_matrix/client/v3/rooms/", room_id,
+                               "/members", NULL);
+    mock_homeserver_add_handler(fx->server->mock, "GET", members_path,
+                                h_members, fx->server);
+}
+
+/* Appends an event @sender wrote to @room_id; returns its id. */
+static gchar *
+push_event(
+    Fx          *fx,
+    const gchar *room_id,
+    const gchar *sender,
+    const gchar *type,
+    const gchar *content_json
+){
+    JsonObject *event;
+    gchar *event_id;
+
+    event_id = g_strdup_printf("$ev%u", ++fx->server->next_event);
+    event = json_object_new();
+    json_object_set_string_member(event, "event_id", event_id);
+    json_object_set_string_member(event, "type", type);
+    json_object_set_string_member(event, "sender", sender);
+    json_object_set_int_member(event, "origin_server_ts",
+                               g_get_real_time() / 1000);
+    json_object_set_object_member(event, "content",
+                                  e2ee_parse(content_json));
+    json_array_add_object_element(e2ee_array(room_of(fx, room_id), "events"),
+                                  event);
+    return event_id;
+}
+
+/* An m.text from @sender saying @body (no other content). */
+static gchar *
+push_text(
+    Fx          *fx,
+    const gchar *room_id,
+    const gchar *sender,
+    const gchar *body
+){
+    g_autoptr(JsonObject) content = json_object_new();
+    g_autoptr(JsonNode) node = NULL;
+    g_autofree gchar *json = NULL;
+
+    json_object_set_string_member(content, "msgtype", "m.text");
+    json_object_set_string_member(content, "body", body);
+    node = json_node_init_object(json_node_alloc(), content);
+    json = json_to_string(node, FALSE);
+    return push_event(fx, room_id, sender, "m.room.message", json);
+}
+
+static Fx *
+fx_new(void)
+{
+    Fx *fx;
+
+    fx = g_new0(Fx, 1);
+    fx->server = mock_e2ee_new();
+    mock_e2ee_serve_sync(fx->server);
+    fx->msgs = g_ptr_array_new_with_free_func(
+        (GDestroyNotify)lc_inbound_message_free);
+    fx->reactions = g_ptr_array_new_with_free_func(
+        (GDestroyNotify)lc_inbound_reaction_free);
+    fx->media = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
+                                      (GDestroyNotify)g_bytes_unref);
+    fx->held = g_ptr_array_new_with_free_func(g_object_unref);
+    fx->dir = g_dir_make_tmp("lc-mg-XXXXXX", NULL);
+    current_fx = fx;
+
+    g_hash_table_replace(fx->server->tokens, g_strdup(BOT_TOKEN),
+                         e2ee_pair(BOT, BOT_DEVICE));
+    mock_homeserver_add_handler(fx->server->mock, "GET",
+                                "/_matrix/client/v3/account/whoami",
+                                h_whoami, fx);
+    mock_homeserver_add_handler(fx->server->mock, "PUT",
+                                "/_matrix/client/v3/presence/*", h_presence,
+                                fx);
+    mock_homeserver_add_handler(fx->server->mock, "POST",
+                                "/_matrix/media/v3/upload", h_upload, fx);
+    mock_homeserver_add_handler(fx->server->mock, "GET",
+                                "/_matrix/client/v1/media/download/*",
+                                h_download, fx);
+    return fx;
+}
+
+/* Rooms route their own sends; the rest of /rooms/ goes by suffix. */
+static void
+h_rooms_other(
+    MockHomeserver    *mock,
+    SoupServerMessage *msg,
+    const MockRequest *request,
+    gpointer           user_data
+){
+    if (strstr(request->path, "/typing/") != NULL)
+        h_typing(mock, msg, request, user_data);
+    else if (strstr(request->path, "/redact/") != NULL)
+        h_redact(mock, msg, request, user_data);
+    else if (strstr(request->path, "/context/") != NULL)
+        h_context(mock, msg, request, user_data);
+    else
+        reply_json(msg, 404, "{\"errcode\":\"M_UNRECOGNIZED\"}");
+}
+
+/*
+ * The catch-all /rooms/ routes, added after every room: the mock matches
+ * the first route that fits (a room's own send route must come first),
+ * and adding a route whose path an existing prefix route already covers
+ * replaces that route's handler instead of adding one.
+ */
+static void
+fx_route_rooms(Fx *fx)
+{
+    MockHomeserver *mock = fx->server->mock;
+
+    mock_homeserver_add_handler(mock, "PUT", "/_matrix/client/v3/rooms/*",
+                                h_rooms_other, fx);
+    mock_homeserver_add_handler(mock, "GET", "/_matrix/client/v3/rooms/*",
+                                h_rooms_other, fx);
+}
+
+static void
+fx_free(Fx *fx)
+{
+    guint i;
+
+    if (fx->bot != NULL) {
+        lc_channel_disconnect_async(LC_CHANNEL(fx->bot), NULL, NULL, NULL);
+        g_clear_object(&fx->bot);
+    }
+    for (i = 0; i < fx->held->len; i++) {
+        SoupServerMessage *msg = g_ptr_array_index(fx->held, i);
+
+        reply_json(msg, 500, "{}");
+        soup_server_message_unpause(msg);
+    }
+    pump_for(50);
+    g_ptr_array_unref(fx->held);
+    mock_e2ee_free(fx->server);
+    g_ptr_array_unref(fx->msgs);
+    g_ptr_array_unref(fx->reactions);
+    g_hash_table_unref(fx->media);
+    g_free(fx->dir);
+    g_clear_error(&fx->connect_error);
+    if (current_fx == fx)
+        current_fx = NULL;
+    g_free(fx);
+    forbid_warnings();
+}
+
+static void
+on_connected(
+    GObject      *source,
+    GAsyncResult *result,
+    gpointer      user_data
+){
+    Fx *fx = user_data;
+
+    fx->connected = lc_channel_connect_finish(LC_CHANNEL(source), result,
+                                              &fx->connect_error);
+    if (!fx->connected && fx->connect_error == NULL)
+        fx->connect_error = g_error_new_literal(LC_ERROR, 0, "no error set");
+}
+
+/* Builds the bot channel (not connected). */
+static LcMatrixGlibChannel *
+fx_bot(
+    Fx       *fx,
+    gboolean  require_mention
+){
+    fx_route_rooms(fx);
+    fx->bot = lc_matrix_glib_channel_new(
+        mock_homeserver_get_url(fx->server->mock), BOT, BOT_TOKEN,
+        require_mention);
+    g_signal_connect(fx->bot, "message-received", G_CALLBACK(on_message), fx);
+    g_signal_connect(fx->bot, "reaction-received", G_CALLBACK(on_reaction),
+                     fx);
+    return fx->bot;
+}
+
+/* Connects and waits for the initial sync to be over. */
+static void
+fx_connect(Fx *fx)
+{
+    lc_channel_connect_async(LC_CHANNEL(fx->bot), NULL, on_connected, fx);
+    PUMP_UNTIL(fx->connected || fx->connect_error != NULL);
+    g_assert_no_error(fx->connect_error);
+    PUMP_UNTIL(matrix_client_get_sync_state(
+                   lc_matrix_glib_channel_get_client(fx->bot)) ==
+               MATRIX_SYNC_STATE_SYNCING);
+    /* One more batch, so everything before now is history. */
+    pump_for(100);
+}
+
+static LcInboundMessage *
+msg_at(
+    Fx   *fx,
+    guint i
+){
+    g_assert_cmpuint(i, <, fx->msgs->len);
+    return g_ptr_array_index(fx->msgs, i);
+}
+
+/* A bot send, run to completion; returns whether it succeeded. */
+typedef struct {
+    gboolean done;
+    gboolean ok;
+    GError  *error;
+} SendResult;
+
+static void
+on_sent(
+    GObject      *source,
+    GAsyncResult *result,
+    gpointer      user_data
+){
+    SendResult *r = user_data;
+
+    r->ok = lc_channel_send_message_finish(LC_CHANNEL(source), result,
+                                           &r->error);
+    r->done = TRUE;
+}
+
+static gboolean
+bot_send(
+    Fx                *fx,
+    LcOutboundMessage *out,
+    GError           **error
+){
+    SendResult r = { FALSE, FALSE, NULL };
+
+    lc_channel_send_message_async(LC_CHANNEL(fx->bot), out, NULL, on_sent,
+                                  &r);
+    PUMP_UNTIL(r.done);
+    if (r.error != NULL)
+        g_propagate_error(error, r.error);
+    return r.ok;
+}
+
+/* The newest non-state event in @room_id the mock holds from @sender
+ * (its join is not something it sent). */
+static JsonObject *
+last_from(
+    Fx          *fx,
+    const gchar *room_id,
+    const gchar *sender
+){
+    JsonArray *events = e2ee_array(room_of(fx, room_id), "events");
+    guint i;
+
+    for (i = json_array_get_length(events); i > 0; i--) {
+        JsonObject *e = json_array_get_object_element(events, i - 1);
+
+        if (g_strcmp0(json_object_get_string_member_with_default(
+                          e, "sender", NULL), sender) == 0 &&
+            !json_object_has_member(e, "state_key"))
+            return e;
+    }
+    return NULL;
+}
+
+static JsonObject *
+content_of(JsonObject *event)
+{
+    g_assert_nonnull(event);
+    return json_object_get_object_member(event, "content");
+}
+
+static const gchar *const PLAIN_MEMBERS[] = { ALICE, BOT, CAROL, HELPER,
+                                              NULL };
+static const gchar *const PLAIN_NAMES[] = { "Alice Liddell", NULL,
+                                            "Carol", "Helper" };
+
+/* A plain-room fixture, the bot connected with @require_mention. */
+static Fx *
+plain_fx(gboolean require_mention)
+{
+    Fx *fx = fx_new();
+
+    plain_room(fx, ROOM, PLAIN_MEMBERS, PLAIN_NAMES);
+    fx_bot(fx, require_mention);
+    fx_connect(fx);
+    return fx;
+}
+
+/* ========================================================================= */
+/* Construction and configuration                                            */
+/* ========================================================================= */
+
+static void
+test_construction(void)
+{
+    g_autoptr(LcMatrixGlibChannel) bot = NULL;
+
+    bot = lc_matrix_glib_channel_new("https://matrix.example.org", BOT, NULL,
+                                     TRUE);
+    g_assert_true(LC_IS_CHANNEL(bot));
+    g_assert_true(LC_IS_MATRIX_BACKEND(bot));
+    g_assert_cmpstr(lc_channel_get_id(LC_CHANNEL(bot)), ==, "matrix");
+    g_assert_cmpstr(lc_channel_get_display_name(LC_CHANNEL(bot)), ==,
+                    "Matrix");
+    g_assert_cmpstr(lc_matrix_glib_channel_get_homeserver(bot), ==,
+                    "https://matrix.example.org");
+    g_assert_cmpstr(lc_matrix_glib_channel_get_user_id(bot), ==, BOT);
+    g_assert_cmpstr(lc_matrix_backend_get_user_id(LC_MATRIX_BACKEND(bot)),
+                    ==, BOT);
+    g_assert_false(lc_channel_is_connected(LC_CHANNEL(bot)));
+    g_assert_null(lc_matrix_glib_channel_get_client(bot));
+    g_assert_cmpint(lc_channel_get_capabilities(LC_CHANNEL(bot)) &
+                    LC_CHANNEL_CAPABILITY_REACTIONS, !=, 0);
+}
+
+/* No token and no token file: refused at connect, with nothing sent. */
+static void
+test_no_token_refused(void)
+{
+    Fx *fx = fx_new();
+
+    fx_route_rooms(fx);
+    fx->bot = lc_matrix_glib_channel_new(
+        mock_homeserver_get_url(fx->server->mock), BOT, NULL, TRUE);
+    lc_channel_connect_async(LC_CHANNEL(fx->bot), NULL, on_connected, fx);
+    PUMP_UNTIL(fx->connected || fx->connect_error != NULL);
+    g_assert_error(fx->connect_error, LC_ERROR, LC_ERROR_CHANNEL_AUTH);
+    g_assert_cmpuint(fx->server->mock->requests->len, ==, 0);
+    fx_free(fx);
+}
+
+/* A token for somebody else's account is refused (whoami). */
+static void
+test_wrong_account_refused(void)
+{
+    Fx *fx = fx_new();
+
+    g_hash_table_replace(fx->server->tokens, g_strdup("tok-other"),
+                         e2ee_pair(CAROL, "CAROLDEV"));
+    fx_route_rooms(fx);
+    fx->bot = lc_matrix_glib_channel_new(
+        mock_homeserver_get_url(fx->server->mock), BOT, "tok-other", TRUE);
+    lc_channel_connect_async(LC_CHANNEL(fx->bot), NULL, on_connected, fx);
+    PUMP_UNTIL(fx->connected || fx->connect_error != NULL);
+    g_assert_error(fx->connect_error, LC_ERROR, LC_ERROR_CHANNEL_AUTH);
+    g_assert_nonnull(strstr(fx->connect_error->message, CAROL));
+    fx_free(fx);
+}
+
+/* The token file is read on a worker; YAML by extension, JSON otherwise. */
+static void
+test_access_token_file(gconstpointer data)
+{
+    const gchar *format = data;
+    Fx *fx = fx_new();
+    g_autofree gchar *path = NULL;
+
+    plain_room(fx, ROOM, PLAIN_MEMBERS, PLAIN_NAMES);
+    fx_route_rooms(fx);
+    if (g_strcmp0(format, "yaml") == 0) {
+        path = g_build_filename(fx->dir, "token.yaml", NULL);
+        g_assert_true(g_file_set_contents(path, "access_token: " BOT_TOKEN
+                                          "\n", -1, NULL));
+    } else {
+        path = g_build_filename(fx->dir, "token.json", NULL);
+        g_assert_true(g_file_set_contents(path, "{\"access_token\":\""
+                                          BOT_TOKEN "\"}", -1, NULL));
+    }
+
+    fx->bot = lc_matrix_glib_channel_new(
+        mock_homeserver_get_url(fx->server->mock), BOT, NULL, TRUE);
+    lc_matrix_glib_channel_set_access_token_file(fx->bot, path);
+    g_signal_connect(fx->bot, "message-received", G_CALLBACK(on_message), fx);
+    fx_connect(fx);
+    g_assert_true(lc_channel_is_connected(LC_CHANNEL(fx->bot)));
+
+    g_free(push_text(fx, ROOM, ALICE, "hi @bot"));
+    PUMP_UNTIL(fx->msgs->len == 1);
+    fx_free(fx);
+}
+
+/* A second connect would replace the live client: refused. */
+static void
+test_connect_twice_refused(void)
+{
+    Fx *fx = plain_fx(TRUE);
+    gboolean first = fx->connected;
+
+    fx->connected = FALSE;
+    lc_channel_connect_async(LC_CHANNEL(fx->bot), NULL, on_connected, fx);
+    PUMP_UNTIL(fx->connect_error != NULL);
+    g_assert_true(first);
+    g_assert_error(fx->connect_error, LC_ERROR, LC_ERROR_CHANNEL_CONNECTION);
+    g_assert_true(lc_channel_is_connected(LC_CHANNEL(fx->bot)));
+    fx_free(fx);
+}
+
+/* Connecting sets presence online, and sync carries it. */
+static void
+test_presence_online(void)
+{
+    Fx *fx = plain_fx(TRUE);
+    const MockRequest *sync;
+
+    PUMP_UNTIL(fx->presence_puts >= 1);
+    sync = mock_homeserver_last(fx->server->mock, "/_matrix/client/v3/sync");
+    g_assert_nonnull(sync);
+    g_assert_nonnull(strstr(sync->query, "set_presence=online"));
+    fx_free(fx);
+}
+
+/* ========================================================================= */
+/* Inbound filters                                                           */
+/* ========================================================================= */
+
+/* History from the initial sync is never answered. */
+static void
+test_initial_sync_is_history(void)
+{
+    Fx *fx = fx_new();
+
+    plain_room(fx, ROOM, PLAIN_MEMBERS, PLAIN_NAMES);
+    g_free(push_text(fx, ROOM, ALICE, "old message @bot"));
+    fx_bot(fx, TRUE);
+    fx_connect(fx);
+    pump_for(200);
+    g_assert_cmpuint(fx->msgs->len, ==, 0);
+
+    g_free(push_text(fx, ROOM, ALICE, "new message @bot"));
+    PUMP_UNTIL(fx->msgs->len == 1);
+    g_assert_cmpstr(lc_inbound_message_get_body(msg_at(fx, 0)), ==,
+                    "new message @bot");
+    fx_free(fx);
+}
+
+/* One message, one turn: every event is handed on once, in order. */
+static void
+test_one_turn_per_message(void)
+{
+    Fx *fx = plain_fx(FALSE);
+    g_autofree gchar *first = NULL;
+
+    first = push_text(fx, ROOM, ALICE, "one");
+    g_free(push_text(fx, ROOM, ALICE, "two"));
+    g_free(push_text(fx, ROOM, CAROL, "three"));
+    PUMP_UNTIL(fx->msgs->len == 3);
+    pump_for(150);
+    g_assert_cmpuint(fx->msgs->len, ==, 3);
+    g_assert_cmpstr(lc_inbound_message_get_body(msg_at(fx, 0)), ==, "one");
+    g_assert_cmpstr(lc_inbound_message_get_body(msg_at(fx, 1)), ==, "two");
+    g_assert_cmpstr(lc_inbound_message_get_body(msg_at(fx, 2)), ==, "three");
+
+    /* What LcApp needs from each. */
+    g_assert_cmpstr(lc_inbound_message_get_channel_id(msg_at(fx, 0)), ==,
+                    "matrix");
+    g_assert_cmpstr(lc_inbound_message_get_room_id(msg_at(fx, 0)), ==, ROOM);
+    g_assert_cmpstr(lc_inbound_message_get_sender_id(msg_at(fx, 0)), ==,
+                    ALICE);
+    g_assert_cmpstr(lc_inbound_message_get_sender_name(msg_at(fx, 0)), ==,
+                    "Alice Liddell");
+    g_assert_cmpstr(lc_inbound_message_get_message_id(msg_at(fx, 0)), ==,
+                    first);
+    g_assert_null(lc_inbound_message_get_thread_id(msg_at(fx, 0)));
+    fx_free(fx);
+}
+
+/* Own messages, notices, empty and invisible bodies are dropped. */
+static void
+test_dropped_kinds(void)
+{
+    Fx *fx = plain_fx(FALSE);
+
+    g_free(push_text(fx, ROOM, BOT, "my own words"));
+    g_free(push_event(fx, ROOM, ALICE, "m.room.message",
+                      "{\"msgtype\":\"m.notice\",\"body\":\"report\"}"));
+    g_free(push_text(fx, ROOM, ALICE, "   "));
+    g_free(push_text(fx, ROOM, ALICE, "\xe2\x80\x8b\xe2\x80\x8d"));
+    g_free(push_event(fx, ROOM, ALICE, "m.room.message",
+                      "{\"msgtype\":\"m.text\"}"));
+    g_free(push_event(fx, ROOM, ALICE, "m.room.topic",
+                      "{\"topic\":\"x\"}"));
+    g_free(push_text(fx, ROOM, ALICE, "the real one"));
+    PUMP_UNTIL(fx->msgs->len == 1);
+    pump_for(150);
+    g_assert_cmpuint(fx->msgs->len, ==, 1);
+    g_assert_cmpstr(lc_inbound_message_get_body(msg_at(fx, 0)), ==,
+                    "the real one");
+    fx_free(fx);
+}
+
+/* Only the configured rooms; none configured means every room. */
+static void
+test_room_filter(void)
+{
+    Fx *fx = fx_new();
+    const gchar *only[] = { ROOM2, NULL };
+
+    plain_room(fx, ROOM, PLAIN_MEMBERS, PLAIN_NAMES);
+    plain_room(fx, ROOM2, PLAIN_MEMBERS, PLAIN_NAMES);
+    fx_bot(fx, FALSE);
+    lc_matrix_glib_channel_set_rooms(fx->bot, only);
+    fx_connect(fx);
+
+    g_free(push_text(fx, ROOM, ALICE, "not watched"));
+    g_free(push_text(fx, ROOM2, ALICE, "watched"));
+    PUMP_UNTIL(fx->msgs->len == 1);
+    pump_for(150);
+    g_assert_cmpstr(lc_inbound_message_get_room_id(msg_at(fx, 0)), ==, ROOM2);
+
+    lc_matrix_glib_channel_set_rooms(fx->bot, NULL);
+    g_free(push_text(fx, ROOM, ALICE, "now watched"));
+    PUMP_UNTIL(fx->msgs->len == 2);
+    fx_free(fx);
+}
+
+/*
+ * require_mention: the full id, "@localpart" and m.mentions count; a
+ * partial name, another user's localpart and a reply fallback quoting
+ * the bot do not.  A mention in a group room is answered as a reply.
+ */
+static void
+test_require_mention(void)
+{
+    Fx *fx = plain_fx(TRUE);
+    g_autofree gchar *by_id = NULL;
+    g_autofree gchar *quoted = NULL;
+    guint i;
+
+    by_id = push_text(fx, ROOM, ALICE, "hey " BOT " look");
+    g_free(push_text(fx, ROOM, ALICE, "no mention at all"));
+    g_free(push_text(fx, ROOM, ALICE, "I asked bot about it"));
+    g_free(push_text(fx, ROOM, ALICE, "@carol not you"));
+    g_free(push_text(fx, ROOM, ALICE, "ping @bot please"));
+    g_free(push_event(fx, ROOM, ALICE, "m.room.message",
+        "{\"msgtype\":\"m.text\",\"body\":\"plain words\","
+        "\"m.mentions\":{\"user_ids\":[\"" BOT "\"]}}"));
+    quoted = push_text(fx, ROOM, CAROL, "earlier");
+    {
+        g_autofree gchar *content = g_strdup_printf(
+            "{\"msgtype\":\"m.text\","
+            "\"body\":\"> <" BOT "> said something\\n\\nthanks carol\","
+            "\"m.relates_to\":{\"m.in_reply_to\":{\"event_id\":\"%s\"}}}",
+            quoted);
+
+        g_free(push_event(fx, ROOM, ALICE, "m.room.message", content));
+    }
+    {
+        g_autofree gchar *content = g_strdup_printf(
+            "{\"msgtype\":\"m.text\","
+            "\"body\":\"> <" CAROL "> earlier\\n\\n@bot what about it\","
+            "\"m.relates_to\":{\"m.in_reply_to\":{\"event_id\":\"%s\"}}}",
+            quoted);
+
+        g_free(push_event(fx, ROOM, ALICE, "m.room.message", content));
+    }
+
+    PUMP_UNTIL(fx->msgs->len == 4);
+    pump_for(200);
+    g_assert_cmpuint(fx->msgs->len, ==, 4);
+    g_assert_cmpstr(lc_inbound_message_get_body(msg_at(fx, 0)), ==,
+                    "hey " BOT " look");
+    g_assert_cmpstr(lc_inbound_message_get_body(msg_at(fx, 1)), ==,
+                    "ping @bot please");
+    g_assert_cmpstr(lc_inbound_message_get_body(msg_at(fx, 2)), ==,
+                    "plain words");
+    /* The reply's fallback is stripped and the replied-to text put first. */
+    g_assert_cmpstr(lc_inbound_message_get_body(msg_at(fx, 3)), ==,
+                    "[reply to Carol: earlier]\n\n@bot what about it");
+
+    /* Smart reply: answered as a reply to the message that named it. */
+    g_assert_cmpstr(lc_inbound_message_get_thread_id(msg_at(fx, 0)), ==,
+                    by_id);
+    for (i = 0; i < fx->msgs->len; i++)
+        g_assert_cmpstr(lc_inbound_message_get_thread_id(msg_at(fx, i)), ==,
+                        lc_inbound_message_get_message_id(msg_at(fx, i)));
+    fx_free(fx);
+}
+
+/* An exempt room answers everything, and not as a reply. */
+static void
+test_allowed_without_mention(void)
+{
+    Fx *fx = fx_new();
+    const gchar *exempt[] = { ROOM, NULL };
+
+    plain_room(fx, ROOM, PLAIN_MEMBERS, PLAIN_NAMES);
+    fx_bot(fx, TRUE);
+    lc_matrix_glib_channel_set_allowed_without_mention(fx->bot, exempt);
+    fx_connect(fx);
+
+    g_free(push_text(fx, ROOM, ALICE, "no mention needed here"));
+    PUMP_UNTIL(fx->msgs->len == 1);
+    g_assert_null(lc_inbound_message_get_thread_id(msg_at(fx, 0)));
+
+    /* Toggled off at runtime, the same channel stops answering. */
+    lc_matrix_glib_channel_set_allowed_without_mention(fx->bot, NULL);
+    g_free(push_text(fx, ROOM, ALICE, "now ignored"));
+    pump_for(250);
+    g_assert_cmpuint(fx->msgs->len, ==, 1);
+
+    lc_matrix_glib_channel_set_require_mention(fx->bot, FALSE);
+    g_free(push_text(fx, ROOM, ALICE, "answered again"));
+    PUMP_UNTIL(fx->msgs->len == 2);
+    g_assert_null(lc_inbound_message_get_thread_id(msg_at(fx, 1)));
+    fx_free(fx);
+}
+
+/*
+ * bot_users / max_bot_replies: a bot is answered so many times in a row;
+ * a person speaking starts the count again; a bot message that was not
+ * answered (no mention) does not use up the allowance; with no
+ * bot_users there is no limit.
+ */
+static void
+test_bots_answered_so_many_times(void)
+{
+    Fx *fx = fx_new();
+    const gchar *bots[] = { HELPER, NULL };
+    guint i;
+
+    plain_room(fx, ROOM, PLAIN_MEMBERS, PLAIN_NAMES);
+    fx_bot(fx, TRUE);
+    lc_matrix_glib_channel_set_bot_users(fx->bot, bots);
+    lc_matrix_glib_channel_set_max_bot_replies(fx->bot, 2);
+    fx_connect(fx);
+
+    g_free(push_text(fx, ROOM, HELPER, "not for you"));  /* not counted */
+    for (i = 0; i < 4; i++)
+        g_free(push_text(fx, ROOM, HELPER, "@bot again"));
+    PUMP_UNTIL(fx->msgs->len == 2);
+    pump_for(200);
+    g_assert_cmpuint(fx->msgs->len, ==, 2);
+
+    /* A person speaks: the count starts again. */
+    g_free(push_text(fx, ROOM, ALICE, "hello room"));
+    g_free(push_text(fx, ROOM, HELPER, "@bot once more"));
+    PUMP_UNTIL(fx->msgs->len == 3);
+    g_assert_cmpstr(lc_inbound_message_get_sender_id(msg_at(fx, 2)), ==,
+                    HELPER);
+
+    /* No bot_users: no limit. */
+    lc_matrix_glib_channel_set_bot_users(fx->bot, NULL);
+    for (i = 0; i < 4; i++)
+        g_free(push_text(fx, ROOM, HELPER, "@bot unlimited"));
+    PUMP_UNTIL(fx->msgs->len == 7);
+    fx_free(fx);
+}
+
+/* ========================================================================= */
+/* Reply context                                                             */
+/* ========================================================================= */
+
+static gchar *
+push_reply(
+    Fx          *fx,
+    const gchar *sender,
+    const gchar *replied,
+    const gchar *body
+){
+    g_autofree gchar *content = g_strdup_printf(
+        "{\"msgtype\":\"m.text\",\"body\":\"%s\","
+        "\"m.relates_to\":{\"m.in_reply_to\":{\"event_id\":\"%s\"}}}",
+        body, replied);
+
+    return push_event(fx, ROOM, sender, "m.room.message", content);
+}
+
+/* The replied-to text, from the timeline or from /context, truncated. */
+static void
+test_reply_context(void)
+{
+    Fx *fx = plain_fx(FALSE);
+    g_autofree gchar *loaded = NULL;
+
+    /* Loaded in the timeline: no request. */
+    loaded = push_text(fx, ROOM, CAROL, "the original words");
+    PUMP_UNTIL(fx->msgs->len == 1);
+    g_free(push_reply(fx, ALICE, loaded, "agreed"));
+    PUMP_UNTIL(fx->msgs->len == 2);
+    g_assert_cmpstr(lc_inbound_message_get_body(msg_at(fx, 1)), ==,
+                    "[reply to Carol: the original words]\n\nagreed");
+
+    /* Not loaded (older than anything synced): fetched from /context. */
+    g_free(push_reply(fx, ALICE, "$archived", "and that"));
+    PUMP_UNTIL(fx->msgs->len == 3);
+    g_assert_cmpstr(lc_inbound_message_get_body(msg_at(fx, 2)), ==,
+                    "[reply to Carol: archived words]\n\nand that");
+
+    /* 0 means no limit; a body over the limit is cut with "...". */
+    lc_matrix_glib_channel_set_reply_context_limit(fx->bot, 3);
+    g_free(push_reply(fx, ALICE, loaded, "short"));
+    PUMP_UNTIL(fx->msgs->len == 4);
+    g_assert_cmpstr(lc_inbound_message_get_body(msg_at(fx, 3)), ==,
+                    "[reply to Carol: the...]\n\nshort");
+    lc_matrix_glib_channel_set_reply_context_limit(fx->bot, 0);
+    g_free(push_reply(fx, ALICE, loaded, "full"));
+    PUMP_UNTIL(fx->msgs->len == 5);
+    g_assert_cmpstr(lc_inbound_message_get_body(msg_at(fx, 4)), ==,
+                    "[reply to Carol: the original words]\n\nfull");
+    fx_free(fx);
+}
+
+/*
+ * A reply whose context is fetched holds its room, and only its room:
+ * the message after it in the same room waits, another room does not.
+ * A failed fetch hands the reply on with its own body.
+ */
+static void
+test_reply_context_room_order(void)
+{
+    Fx *fx = fx_new();
+    g_autofree gchar *missing = NULL;
+    guint i;
+
+    plain_room(fx, ROOM, PLAIN_MEMBERS, PLAIN_NAMES);
+    plain_room(fx, ROOM2, PLAIN_MEMBERS, PLAIN_NAMES);
+    fx_bot(fx, FALSE);
+    fx_connect(fx);
+
+    fx->context_hold = TRUE;
+    g_free(push_reply(fx, ALICE, "$not-loaded", "the reply"));
+    g_free(push_text(fx, ROOM, ALICE, "after the reply"));
+    g_free(push_text(fx, ROOM2, CAROL, "elsewhere"));
+    PUMP_UNTIL(fx->msgs->len == 1);
+    pump_for(150);
+    g_assert_cmpuint(fx->msgs->len, ==, 1);
+    g_assert_cmpstr(lc_inbound_message_get_room_id(msg_at(fx, 0)), ==, ROOM2);
+
+    /* The fetch fails: the reply goes on with its own body, then the next. */
+    fx->context_hold = FALSE;
+    for (i = 0; i < fx->held->len; i++) {
+        SoupServerMessage *held = g_ptr_array_index(fx->held, i);
+
+        reply_json(held, 404, "{\"errcode\":\"M_NOT_FOUND\"}");
+        soup_server_message_unpause(held);
+    }
+    g_ptr_array_set_size(fx->held, 0);
+    PUMP_UNTIL(fx->msgs->len == 3);
+    g_assert_cmpstr(lc_inbound_message_get_body(msg_at(fx, 1)), ==,
+                    "the reply");
+    g_assert_cmpstr(lc_inbound_message_get_body(msg_at(fx, 2)), ==,
+                    "after the reply");
+
+    /* A stop with a fetch in flight hands nothing on afterwards. */
+    fx->context_hold = TRUE;
+    missing = push_reply(fx, ALICE, "$still-not-loaded", "dropped");
+    PUMP_UNTIL(fx->held->len == 1);
+    lc_channel_disconnect_async(LC_CHANNEL(fx->bot), NULL, NULL, NULL);
+    pump_for(200);
+    g_assert_cmpuint(fx->msgs->len, ==, 3);
+    fx_free(fx);
+}
+
+/* Dropping the channel with a fetch in flight is safe (ASan run). */
+static void
+test_dispose_with_fetch_in_flight(void)
+{
+    Fx *fx = plain_fx(FALSE);
+
+    fx->context_hold = TRUE;
+    g_free(push_reply(fx, ALICE, "$nowhere", "held"));
+    PUMP_UNTIL(fx->held->len == 1);
+    g_clear_object(&fx->bot);
+    pump_for(150);
+    g_assert_cmpuint(fx->msgs->len, ==, 0);
+    fx_free(fx);
+}
+
+/* ========================================================================= */
+/* Outbound                                                                  */
+/* ========================================================================= */
+
+/* The m.text as the libsoup channel builds it. */
+static void
+test_send_text_shape(void)
+{
+    Fx *fx = plain_fx(TRUE);
+    g_autoptr(GError) error = NULL;
+    LcOutboundMessage *out;
+    JsonObject *content;
+    JsonObject *relates;
+    JsonArray *ids;
+
+    out = lc_outbound_message_new("matrix", ROOM, NULL,
+                                  "thanks @carol and @Alice Liddell [laugh]",
+                                  "<p>thanks @carol and @Alice Liddell</p>",
+                                  "$asked");
+    g_assert_true(bot_send(fx, out, &error));
+    g_assert_no_error(error);
+    lc_outbound_message_free(out);
+
+    content = content_of(last_from(fx, ROOM, BOT));
+    g_assert_cmpstr(json_object_get_string_member(content, "msgtype"), ==,
+                    "m.text");
+    /* Vocal tags are for the synthesizer only. */
+    g_assert_true(g_str_has_prefix(json_object_get_string_member(content,
+                                                                 "body"),
+                                   "thanks @carol and @Alice Liddell"));
+    g_assert_null(strstr(json_object_get_string_member(content, "body"),
+                         "[laugh]"));
+    g_assert_cmpstr(json_object_get_string_member(content, "format"), ==,
+                    "org.matrix.custom.html");
+    g_assert_nonnull(strstr(json_object_get_string_member(content,
+                                                          "formatted_body"),
+                            "<a href=\"https://matrix.to/#/" CAROL "\">"
+                            "Carol</a>"));
+    g_assert_nonnull(strstr(json_object_get_string_member(content,
+                                                          "formatted_body"),
+                            "<a href=\"https://matrix.to/#/" ALICE "\">"
+                            "Alice Liddell</a>"));
+    ids = json_object_get_array_member(
+        json_object_get_object_member(content, "m.mentions"), "user_ids");
+    g_assert_cmpuint(json_array_get_length(ids), ==, 2);
+    relates = json_object_get_object_member(content, "m.relates_to");
+    g_assert_cmpstr(json_object_get_string_member(
+                        json_object_get_object_member(relates,
+                                                      "m.in_reply_to"),
+                        "event_id"), ==, "$asked");
+
+    /* No thread id, no html, nobody named: none of those members. */
+    out = lc_outbound_message_new("matrix", ROOM, NULL, "plain answer", NULL,
+                                  "");
+    g_assert_true(bot_send(fx, out, NULL));
+    lc_outbound_message_free(out);
+    content = content_of(last_from(fx, ROOM, BOT));
+    g_assert_cmpstr(json_object_get_string_member(content, "body"), ==,
+                    "plain answer");
+    g_assert_false(json_object_has_member(content, "m.relates_to"));
+    g_assert_false(json_object_has_member(content, "formatted_body"));
+    g_assert_false(json_object_has_member(content, "m.mentions"));
+    fx_free(fx);
+}
+
+/* Not connected, no room, no body: refused at once. */
+static void
+test_send_refusals(void)
+{
+    Fx *fx = fx_new();
+    g_autoptr(GError) error = NULL;
+    LcOutboundMessage *out;
+
+    allow_warnings();
+    plain_room(fx, ROOM, PLAIN_MEMBERS, PLAIN_NAMES);
+    fx_bot(fx, TRUE);
+
+    out = lc_outbound_message_new("matrix", ROOM, NULL, "x", NULL, NULL);
+    g_assert_false(bot_send(fx, out, &error));
+    g_assert_error(error, LC_ERROR, LC_ERROR_CHANNEL_SEND);
+    g_clear_error(&error);
+    lc_outbound_message_free(out);
+
+    fx_connect(fx);
+    out = lc_outbound_message_new("matrix", "!unknown:example.org", NULL, "x",
+                                  NULL, NULL);
+    g_assert_false(bot_send(fx, out, &error));
+    g_assert_error(error, LC_ERROR, LC_ERROR_CHANNEL_SEND);
+    lc_outbound_message_free(out);
+    fx_free(fx);
+}
+
+/* Writes @size bytes of @fill to a file in the fixture's directory. */
+static gchar *
+attachment_file(
+    Fx          *fx,
+    const gchar *name,
+    gchar        fill,
+    gsize        size
+){
+    g_autofree gchar *data = g_malloc(size);
+    gchar *path;
+
+    memset(data, fill, size);
+    path = g_build_filename(fx->dir, name, NULL);
+    g_assert_true(g_file_set_contents(path, data, (gssize)size, NULL));
+    return path;
+}
+
+static LcOutboundMessage *
+with_attachments(
+    Fx          *fx,
+    const gchar *body,
+    guint        n
+){
+    LcOutboundMessage *out;
+    guint i;
+
+    out = lc_outbound_message_new("matrix", ROOM, NULL, body, NULL, NULL);
+    for (i = 0; i < n; i++) {
+        g_autofree gchar *name = g_strdup_printf("voice%u.ogg", i);
+        g_autofree gchar *path = attachment_file(fx, name, (gchar)('a' + i),
+                                                 64);
+        LcAttachment *att = lc_attachment_new(LC_ATTACHMENT_KIND_AUDIO, name,
+                                              "audio/ogg", NULL, path, 64);
+
+        lc_outbound_message_add_attachment(out, att);
+        lc_attachment_free(att);
+    }
+    return out;
+}
+
+/* Media first, in order, then the words; each upload's bytes intact. */
+static void
+test_send_attachments_in_order(void)
+{
+    Fx *fx = plain_fx(TRUE);
+    g_autoptr(GError) error = NULL;
+    LcOutboundMessage *out;
+    JsonArray *events;
+    guint n;
+    guint first;
+
+    out = with_attachments(fx, "here they are", 2);
+    g_assert_true(bot_send(fx, out, &error));
+    g_assert_no_error(error);
+    lc_outbound_message_free(out);
+
+    events = e2ee_array(room_of(fx, ROOM), "events");
+    n = json_array_get_length(events);
+    first = n - 3;
+    g_assert_cmpstr(json_object_get_string_member(
+                        content_of(json_array_get_object_element(events,
+                                                                 first)),
+                        "url"), ==, "mxc://example.org/m1");
+    g_assert_cmpstr(json_object_get_string_member(
+                        content_of(json_array_get_object_element(events,
+                                                                 first)),
+                        "msgtype"), ==, "m.audio");
+    g_assert_cmpstr(json_object_get_string_member(
+                        content_of(json_array_get_object_element(events,
+                                                                 first + 1)),
+                        "url"), ==, "mxc://example.org/m2");
+    g_assert_cmpstr(json_object_get_string_member(
+                        content_of(json_array_get_object_element(events,
+                                                                 n - 1)),
+                        "body"), ==, "here they are");
+    g_assert_cmpuint(g_bytes_get_size(g_hash_table_lookup(fx->media, "m2")),
+                     ==, 64);
+    g_assert_cmpint(((const gchar *)g_bytes_get_data(
+                         g_hash_table_lookup(fx->media, "m2"), NULL))[0],
+                    ==, 'b');
+    fx_free(fx);
+}
+
+/* A failed upload fails the send, and the words are not posted. */
+static void
+test_send_upload_failure_aborts(void)
+{
+    Fx *fx = plain_fx(TRUE);
+    g_autoptr(GError) error = NULL;
+    LcOutboundMessage *out;
+
+    allow_warnings();
+    /* matrix-glib retries a 5xx; no retries here, and fail every one. */
+    matrix_http_set_max_retries(matrix_client_get_http(
+        lc_matrix_glib_channel_get_client(fx->bot)), 0);
+    fx->upload_fail = 100;
+    out = with_attachments(fx, "never posted", 1);
+    g_assert_false(bot_send(fx, out, &error));
+    g_assert_error(error, LC_ERROR, LC_ERROR_CHANNEL_SEND);
+    lc_outbound_message_free(out);
+    g_assert_null(last_from(fx, ROOM, BOT));
+    fx_free(fx);
+}
+
+/* The wall-clock deadline stops a stalled upload, and says so. */
+static void
+test_send_upload_deadline(void)
+{
+    Fx *fx = plain_fx(TRUE);
+    g_autoptr(GError) error = NULL;
+    LcOutboundMessage *out;
+
+    allow_warnings();
+    lc_matrix_glib_channel_set_upload_deadline(fx->bot, 1);
+    fx->upload_stall = 1;
+    out = with_attachments(fx, "stalled", 1);
+    g_assert_false(bot_send(fx, out, &error));
+    g_assert_error(error, LC_ERROR, LC_ERROR_NETWORK_TIMEOUT);
+    g_assert_nonnull(strstr(error->message, "upload_deadline_seconds"));
+    lc_outbound_message_free(out);
+    g_assert_null(last_from(fx, ROOM, BOT));
+    fx_free(fx);
+}
+
+/* The caller's cancellable stops the upload. */
+static void
+test_send_caller_cancellable(void)
+{
+    Fx *fx = plain_fx(TRUE);
+    g_autoptr(GCancellable) cancel = g_cancellable_new();
+    SendResult r = { FALSE, FALSE, NULL };
+    LcOutboundMessage *out;
+
+    allow_warnings();
+    fx->upload_stall = 1;
+    out = with_attachments(fx, "cancelled", 1);
+    lc_channel_send_message_async(LC_CHANNEL(fx->bot), out, cancel, on_sent,
+                                  &r);
+    PUMP_UNTIL(fx->held->len == 1);
+    g_cancellable_cancel(cancel);
+    PUMP_UNTIL(r.done);
+    g_assert_false(r.ok);
+    g_assert_error(r.error, LC_ERROR, LC_ERROR_CHANNEL_SEND);
+    g_clear_error(&r.error);
+    lc_outbound_message_free(out);
+    g_assert_null(last_from(fx, ROOM, BOT));
+    fx_free(fx);
+}
+
+/* A disconnect mid-upload fails the send once, and nothing is posted. */
+static void
+test_send_disconnect_during_upload(void)
+{
+    Fx *fx = plain_fx(TRUE);
+    SendResult r = { FALSE, FALSE, NULL };
+    LcOutboundMessage *out;
+
+    allow_warnings();
+    fx->upload_stall = 1;
+    out = with_attachments(fx, "interrupted", 1);
+    lc_channel_send_message_async(LC_CHANNEL(fx->bot), out, NULL, on_sent,
+                                  &r);
+    PUMP_UNTIL(fx->held->len == 1);
+    lc_channel_disconnect_async(LC_CHANNEL(fx->bot), NULL, NULL, NULL);
+    PUMP_UNTIL(r.done);
+    g_assert_false(r.ok);
+    g_assert_error(r.error, LC_ERROR, LC_ERROR_CHANNEL_SEND);
+    g_clear_error(&r.error);
+    lc_outbound_message_free(out);
+    pump_for(100);
+    g_assert_null(last_from(fx, ROOM, BOT));
+    fx_free(fx);
+}
+
+/* Typing: what LcApp asks for, and never on receipt (AGENTS.md). */
+static void
+test_typing(void)
+{
+    Fx *fx = plain_fx(FALSE);
+
+    g_free(push_text(fx, ROOM, ALICE, "a message"));
+    PUMP_UNTIL(fx->msgs->len == 1);
+    pump_for(100);
+    g_assert_cmpuint(fx->typing_puts, ==, 0);
+
+    lc_channel_set_typing(LC_CHANNEL(fx->bot), ROOM, TRUE);
+    PUMP_UNTIL(fx->typing_puts == 1);
+    g_assert_true(fx->typing_last);
+    lc_channel_set_typing(LC_CHANNEL(fx->bot), ROOM, FALSE);
+    PUMP_UNTIL(fx->typing_puts == 2);
+    g_assert_false(fx->typing_last);
+    fx_free(fx);
+}
+
+/* ========================================================================= */
+/* Reactions                                                                 */
+/* ========================================================================= */
+
+static void
+test_reactions(void)
+{
+    Fx *fx = plain_fx(FALSE);
+    LcOutboundMessage *out;
+    const gchar *own_id;
+    g_autofree gchar *reaction = NULL;
+    g_autofree gchar *content = NULL;
+    g_autofree gchar *redaction = NULL;
+    LcInboundReaction *r;
+    JsonObject *sent;
+
+    out = lc_outbound_message_new("matrix", ROOM, NULL, "something to like",
+                                  NULL, NULL);
+    g_assert_true(bot_send(fx, out, NULL));
+    lc_outbound_message_free(out);
+    own_id = json_object_get_string_member(last_from(fx, ROOM, BOT),
+                                           "event_id");
+
+    /* Someone reacts to the bot's words. */
+    content = g_strdup_printf(
+        "{\"m.relates_to\":{\"rel_type\":\"m.annotation\","
+        "\"event_id\":\"%s\",\"key\":\"\xf0\x9f\x91\x8d\"}}", own_id);
+    reaction = push_event(fx, ROOM, ALICE, "m.reaction", content);
+    PUMP_UNTIL(fx->reactions->len == 1);
+    r = g_ptr_array_index(fx->reactions, 0);
+    g_assert_true(lc_inbound_reaction_get_added(r));
+    g_assert_cmpstr(lc_inbound_reaction_get_key(r), ==, "\xf0\x9f\x91\x8d");
+    g_assert_cmpstr(lc_inbound_reaction_get_sender_id(r), ==, ALICE);
+    g_assert_cmpstr(lc_inbound_reaction_get_message_id(r), ==, own_id);
+    g_assert_true(lc_inbound_reaction_get_target_is_own(r));
+    g_assert_cmpstr(lc_inbound_reaction_get_target_excerpt(r), ==,
+                    "something to like");
+
+    /* ... and takes it back. */
+    content = (g_free(content), g_strdup_printf("{\"redacts\":\"%s\"}",
+                                                reaction));
+    redaction = push_event(fx, ROOM, ALICE, "m.room.redaction", content);
+    json_object_set_string_member(room_event(fx, ROOM, redaction), "redacts",
+                                  reaction);
+    PUMP_UNTIL(fx->reactions->len == 2);
+    r = g_ptr_array_index(fx->reactions, 1);
+    g_assert_false(lc_inbound_reaction_get_added(r));
+
+    /* The bot reacts, and takes its reaction back with a redaction. */
+    g_assert_true(lc_channel_react(LC_CHANNEL(fx->bot), ROOM, own_id,
+                                   "\xe2\x9c\x85", TRUE));
+    PUMP_UNTIL((sent = last_from(fx, ROOM, BOT)) != NULL &&
+               g_strcmp0(json_object_get_string_member(sent, "type"),
+                         "m.reaction") == 0);
+    /* Its own reaction is not reported to itself. */
+    pump_for(150);
+    g_assert_cmpuint(fx->reactions->len, ==, 2);
+
+    g_assert_true(lc_channel_react(LC_CHANNEL(fx->bot), ROOM, own_id,
+                                   "\xe2\x9c\x85", FALSE));
+    PUMP_UNTIL(g_strcmp0(json_object_get_string_member(
+                             last_from(fx, ROOM, BOT), "type"),
+                         "m.room.redaction") == 0);
+    fx_free(fx);
+}
+
+/* ========================================================================= */
+/* Mentions resolved for replies                                             */
+/* ========================================================================= */
+
+static void
+test_resolve_mentions(void)
+{
+    Fx *fx = plain_fx(TRUE);
+    g_autoptr(GPtrArray) none = NULL;
+    g_autoptr(GPtrArray) blind = NULL;
+    g_autoptr(GPtrArray) names = NULL;
+    g_autoptr(GPtrArray) partial = NULL;
+
+    none = lc_matrix_glib_channel_resolve_mentions_in_room(fx->bot, ROOM,
+                                                            "no one here");
+    g_assert_cmpuint(none->len, ==, 0);
+    blind = lc_matrix_glib_channel_resolve_mentions_in_room(fx->bot, NULL,
+                                                             "@carol");
+    g_assert_cmpuint(blind->len, ==, 0);
+
+    /* Display name (this room's), localpart and full id. */
+    names = lc_matrix_backend_resolve_mentions_in_room(
+        LC_MATRIX_BACKEND(fx->bot), ROOM,
+        "@Alice Liddell, @carol and " HELPER);
+    g_assert_cmpuint(names->len, ==, 3);
+
+    /* "@caroline" is not carol. */
+    partial = lc_matrix_glib_channel_resolve_mentions_in_room(
+        fx->bot, ROOM, "@caroline");
+    g_assert_cmpuint(partial->len, ==, 0);
+    fx_free(fx);
+}
+
+/* ========================================================================= */
+/* Attachments in                                                            */
+/* ========================================================================= */
+
+static void
+test_inbound_attachment(void)
+{
+    Fx *fx = fx_new();
+    LcAttachmentsConfig *cfg;
+    g_autofree gchar *tmp = NULL;
+    LcAttachment *att;
+    GPtrArray *atts;
+    gchar *contents = NULL;
+    gsize len = 0;
+
+    plain_room(fx, ROOM, PLAIN_MEMBERS, PLAIN_NAMES);
+    tmp = g_build_filename(fx->dir, "attachments", NULL);
+    cfg = lc_attachments_config_new(TRUE, tmp, 1, 0);
+    g_hash_table_insert(fx->media, g_strdup("pic"),
+                        g_bytes_new_static("PNGDATA", 7));
+    fx_bot(fx, FALSE);
+    lc_matrix_glib_channel_set_attachments_config(fx->bot, cfg);
+    lc_attachments_config_free(cfg);
+    fx_connect(fx);
+
+    /* A hostile name is reduced to a safe basename in the tmpdir. */
+    g_free(push_event(fx, ROOM, ALICE, "m.room.message",
+        "{\"msgtype\":\"m.image\",\"body\":\"../../etc/pa:ss?wd\","
+        "\"url\":\"mxc://example.org/pic\","
+        "\"info\":{\"mimetype\":\"image/png\",\"size\":7}}"));
+    PUMP_UNTIL(fx->msgs->len == 1);
+    atts = lc_inbound_message_get_attachments(msg_at(fx, 0));
+    g_assert_nonnull(atts);
+    g_assert_cmpuint(atts->len, ==, 1);
+    att = g_ptr_array_index(atts, 0);
+    g_assert_cmpint(lc_attachment_get_kind(att), ==, LC_ATTACHMENT_KIND_IMAGE);
+    g_assert_cmpstr(lc_attachment_get_url(att), ==, "mxc://example.org/pic");
+    g_assert_cmpstr(lc_attachment_get_filename(att), ==, "pa_ss_wd.png");
+    g_assert_nonnull(lc_attachment_get_file_path(att));
+    g_assert_true(g_str_has_prefix(lc_attachment_get_file_path(att), tmp));
+    g_assert_true(g_file_get_contents(lc_attachment_get_file_path(att),
+                                      &contents, &len, NULL));
+    g_assert_cmpmem(contents, len, "PNGDATA", 7);
+    g_free(contents);
+
+    /* Over max_size (1 MB here): attached by URL, never downloaded. */
+    g_free(push_event(fx, ROOM, ALICE, "m.room.message",
+        "{\"msgtype\":\"m.file\",\"body\":\"huge.bin\","
+        "\"url\":\"mxc://example.org/huge\","
+        "\"info\":{\"mimetype\":\"application/octet-stream\","
+        "\"size\":5000000}}"));
+    PUMP_UNTIL(fx->msgs->len == 2);
+    att = g_ptr_array_index(lc_inbound_message_get_attachments(
+                                msg_at(fx, 1)), 0);
+    g_assert_null(lc_attachment_get_file_path(att));
+    g_assert_cmpstr(lc_attachment_get_url(att), ==, "mxc://example.org/huge");
+    fx_free(fx);
+}
+
+/* ========================================================================= */
+/* Lifecycle                                                                 */
+/* ========================================================================= */
+
+/* Never connected: dropping it is quiet. */
+static void
+test_dispose_without_connect(void)
+{
+    LcMatrixGlibChannel *bot;
+
+    bot = lc_matrix_glib_channel_new("https://matrix.example.org", BOT,
+                                     "tok", TRUE);
+    g_object_unref(bot);
+}
+
+/* Disconnect, connect again on the same object: it works again. */
+static void
+test_disconnect_and_reconnect(void)
+{
+    Fx *fx = plain_fx(FALSE);
+
+    lc_channel_disconnect_async(LC_CHANNEL(fx->bot), NULL, NULL, NULL);
+    pump_for(50);
+    g_assert_false(lc_channel_is_connected(LC_CHANNEL(fx->bot)));
+    g_assert_null(lc_matrix_glib_channel_get_client(fx->bot));
+
+    fx->connected = FALSE;
+    fx_connect(fx);
+    g_free(push_text(fx, ROOM, ALICE, "after the reconnect"));
+    PUMP_UNTIL(fx->msgs->len == 1);
+    fx_free(fx);
+}
+
+/* Dropping the last reference with a /sync held open is safe. */
+static void
+test_unref_during_sync(void)
+{
+    Fx *fx = plain_fx(FALSE);
+
+    g_clear_object(&fx->bot);
+    pump_for(200);
+    fx_free(fx);
+}
+
+/* /sync answers 500 while this is above zero (h_sync_flaky). */
+static guint sync_failures = 0;
+
+static void
+h_sync_flaky(
+    MockHomeserver    *mock,
+    SoupServerMessage *msg,
+    const MockRequest *request,
+    gpointer           user_data
+){
+    if (sync_failures > 0) {
+        sync_failures--;
+        reply_json(msg, 500, "{\"errcode\":\"M_UNKNOWN\"}");
+        return;
+    }
+    h_sync(mock, msg, request, user_data);
+}
+
+/* A sync error (500s) is retried by matrix-glib; messages still flow. */
+static void
+test_sync_errors_recover(void)
+{
+    Fx *fx = plain_fx(FALSE);
+    MockHomeserver *mock = fx->server->mock;
+    guint i;
+
+    for (i = 0; i < mock->routes->len; i++) {
+        MockRoute *route = g_ptr_array_index(mock->routes, i);
+
+        if (g_strcmp0(route->path, "/_matrix/client/v3/sync") == 0)
+            route->handler = h_sync_flaky;
+    }
+
+    /* Two /sync answers fail; matrix-glib backs off and asks again. */
+    sync_failures = 2;
+    PUMP_UNTIL(sync_failures == 0);
+    g_free(push_text(fx, ROOM, ALICE, "after the outage"));
+    PUMP_UNTIL(fx->msgs->len == 1);
+    g_assert_true(lc_channel_is_connected(LC_CHANNEL(fx->bot)));
+    fx_free(fx);
+}
+
+/* ========================================================================= */
+/* inject_channels                                                           */
+/* ========================================================================= */
+
+/*
+ * clawtilla's answers into a Matrix conversation go through
+ * channels.clawtilla.inject_channels: LcApp looks the channel up by the
+ * id "matrix" in its manager and sends there.  The matrix-glib channel
+ * registers under that id and answers the room it is given.
+ */
+static void
+test_inject_route(void)
+{
+    Fx *fx = plain_fx(TRUE);
+    g_autoptr(LcChannelManager) manager = lc_channel_manager_new();
+    LcChannel *found;
+    LcOutboundMessage *out;
+
+    lc_channel_manager_register(manager, LC_CHANNEL(fx->bot));
+    found = lc_channel_manager_get_channel(manager, "matrix");
+    g_assert_true(found == LC_CHANNEL(fx->bot));
+
+    out = lc_outbound_message_new("matrix", ROOM, NULL,
+                                  "an answer from the fleet", NULL, NULL);
+    g_assert_true(bot_send(fx, out, NULL));
+    lc_outbound_message_free(out);
+    g_assert_cmpstr(json_object_get_string_member(
+                        content_of(last_from(fx, ROOM, BOT)), "body"), ==,
+                    "an answer from the fleet");
+    fx_free(fx);
+}
+
+/* ========================================================================= */
+/* Encrypted rooms                                                           */
+/* ========================================================================= */
+
+typedef struct {
+    Fx         *fx;
+    E2eeDevice *alice;
+} EncFx;
+
+/* Alice shares with every device, so the bot can read her. */
+static void
+share_with_all(MatrixCryptoMachine *machine)
+{
+    g_autoptr(MatrixCryptoPolicy) policy = matrix_crypto_policy_new();
+
+    matrix_crypto_policy_set_share_keys_with(policy, MATRIX_KEY_SHARE_ALL);
+    matrix_crypto_machine_set_policy(machine, policy);
+}
+
+static EncFx *
+enc_fx_new(void)
+{
+    EncFx *e = g_new0(EncFx, 1);
+    const gchar *members[] = { ALICE, BOT, NULL };
+
+    e->fx = fx_new();
+    e->alice = e2ee_device_new(e->fx->server, ALICE, "ALICEDEV");
+    share_with_all(e->alice->machine);
+    mock_e2ee_create_room(e->fx->server, E2EE_ROOM, members);
+
+    fx_bot(e->fx, TRUE);
+    lc_matrix_glib_channel_set_encryption(e->fx->bot, TRUE);
+    lc_matrix_glib_channel_set_key_share(e->fx->bot, MATRIX_KEY_SHARE_ALL);
+    lc_matrix_glib_channel_set_state(e->fx->bot, e->fx->dir, "agent");
+    fx_connect(e->fx);
+
+    e2ee_sync(e->alice);
+    e2ee_settle_one(e->alice);
+    return e;
+}
+
+static void
+enc_fx_free(EncFx *e)
+{
+    /* The bot's machine first: its requests end quietly. */
+    if (e->fx->bot != NULL) {
+        lc_channel_disconnect_async(LC_CHANNEL(e->fx->bot), NULL, NULL, NULL);
+        g_clear_object(&e->fx->bot);
+    }
+    matrix_crypto_machine_stop(e->alice->machine);
+    e2ee_device_free(e->alice);
+    fx_free(e->fx);
+    g_free(e);
+}
+
+/* Alice sends @content (an m.room.message content) into E2EE_ROOM. */
+static void
+alice_send(
+    EncFx       *e,
+    const gchar *content_json
+){
+    g_autoptr(JsonObject) content = e2ee_parse(content_json);
+    g_autoptr(MatrixEvent) echo = NULL;
+    g_autoptr(GError) error = NULL;
+    MatrixRoom *room;
+
+    room = matrix_client_get_room(e->alice->client, E2EE_ROOM);
+    echo = matrix_room_send_event(room, "m.room.message", content, &error);
+    g_assert_no_error(error);
+    PUMP_UNTIL(matrix_event_get_send_state(echo) == MATRIX_SEND_STATE_SENT);
+    e2ee_settle_one(e->alice);
+}
+
+/*
+ * The bot reads an encrypted room: the event is decrypted before the
+ * filters, so require_mention is judged on what Alice wrote -- by body,
+ * by m.mentions, and not at all without either.  Nothing of it was on
+ * the wire in the clear.
+ */
+static void
+test_e2ee_receive_and_mention(void)
+{
+    EncFx *e = enc_fx_new();
+    JsonObject *stored;
+
+    alice_send(e, "{\"msgtype\":\"m.text\",\"body\":\"secret for @bot\"}");
+    PUMP_UNTIL(e->fx->msgs->len == 1);
+    g_assert_cmpstr(lc_inbound_message_get_body(msg_at(e->fx, 0)), ==,
+                    "secret for @bot");
+    g_assert_cmpstr(lc_inbound_message_get_room_id(msg_at(e->fx, 0)), ==,
+                    E2EE_ROOM);
+    stored = last_from(e->fx, E2EE_ROOM, ALICE);
+    g_assert_cmpstr(json_object_get_string_member(stored, "type"), ==,
+                    "m.room.encrypted");
+    g_assert_false(json_object_has_member(content_of(stored), "body"));
+
+    alice_send(e, "{\"msgtype\":\"m.text\",\"body\":\"nothing for anyone\"}");
+    alice_send(e, "{\"msgtype\":\"m.text\",\"body\":\"by the list\","
+                  "\"m.mentions\":{\"user_ids\":[\"" BOT "\"]}}");
+    /* The push rules: the server-default rules highlight the localpart
+     * as a word, which only the decrypted text can show. */
+    alice_send(e, "{\"msgtype\":\"m.text\",\"body\":\"a word for bot\"}");
+    PUMP_UNTIL(e->fx->msgs->len == 3);
+    pump_for(200);
+    g_assert_cmpuint(e->fx->msgs->len, ==, 3);
+    g_assert_cmpstr(lc_inbound_message_get_body(msg_at(e->fx, 1)), ==,
+                    "by the list");
+    g_assert_cmpstr(lc_inbound_message_get_body(msg_at(e->fx, 2)), ==,
+                    "a word for bot");
+    enc_fx_free(e);
+}
+
+/* The bot's reply is encrypted on the wire and Alice can read it. */
+static void
+test_e2ee_send(void)
+{
+    EncFx *e = enc_fx_new();
+    g_autoptr(GError) error = NULL;
+    g_autoptr(MatrixEvent) last = NULL;
+    LcOutboundMessage *out;
+    JsonObject *stored;
+    const gchar *body;
+
+    out = lc_outbound_message_new("matrix", E2EE_ROOM, NULL,
+                                  "only you can read this", NULL, NULL);
+    g_assert_true(bot_send(e->fx, out, &error));
+    g_assert_no_error(error);
+    lc_outbound_message_free(out);
+
+    stored = last_from(e->fx, E2EE_ROOM, BOT);
+    g_assert_cmpstr(json_object_get_string_member(stored, "type"), ==,
+                    "m.room.encrypted");
+    g_assert_null(strstr(json_object_get_string_member(content_of(stored),
+                                                       "ciphertext"),
+                         "only you"));
+
+    e2ee_sync(e->alice);
+    e2ee_settle_one(e->alice);
+    last = last_event(e->alice);
+    body = body_of_decrypted(last);
+    g_assert_cmpstr(body, ==, "only you can read this");
+    enc_fx_free(e);
+}
+
+/*
+ * A room key that arrives after its message: the message holds its
+ * room until the key comes, then is handed on, in order.  One whose key
+ * never comes is given up on, and the room goes on.
+ */
+static void
+test_e2ee_late_key(void)
+{
+    EncFx *e = enc_fx_new();
+
+    /* The to-device key is held back from the bot's next sync. */
+    e->fx->server->hold_to_device = TRUE;
+    alice_send(e, "{\"msgtype\":\"m.text\",\"body\":\"@bot early\"}");
+    pump_for(300);
+    g_assert_cmpuint(e->fx->msgs->len, ==, 0);
+
+    e->fx->server->hold_to_device = FALSE;
+    PUMP_UNTIL(e->fx->msgs->len == 1);
+    g_assert_cmpstr(lc_inbound_message_get_body(msg_at(e->fx, 0)), ==,
+                    "@bot early");
+    enc_fx_free(e);
+}
+
+static void
+test_e2ee_key_never_comes(void)
+{
+    EncFx *e = enc_fx_new();
+    JsonObject *inbox;
+
+    allow_warnings();
+    lc_matrix_glib_channel_test_set_decrypt_wait(300);
+    e->fx->server->hold_to_device = TRUE;
+    alice_send(e, "{\"msgtype\":\"m.text\",\"body\":\"@bot lost key\"}");
+    pump_for(100);
+
+    /* The key is lost for good: emptied from the bot's inbox. */
+    inbox = e->fx->server->inbox;
+    json_object_remove_member(inbox, BOT "|" BOT_DEVICE);
+    e->fx->server->hold_to_device = FALSE;
+
+    g_free(push_text(e->fx, E2EE_ROOM, ALICE, "@bot in the clear after"));
+    PUMP_UNTIL(e->fx->msgs->len == 1);
+    g_assert_cmpstr(lc_inbound_message_get_body(msg_at(e->fx, 0)), ==,
+                    "@bot in the clear after");
+    lc_matrix_glib_channel_test_set_decrypt_wait(0);
+    enc_fx_free(e);
+}
+
+/* Encryption needs the agent's state: refused without it. */
+static void
+test_e2ee_needs_state(void)
+{
+    Fx *fx = fx_new();
+
+    fx_bot(fx, TRUE);
+    lc_matrix_glib_channel_set_encryption(fx->bot, TRUE);
+    lc_channel_connect_async(LC_CHANNEL(fx->bot), NULL, on_connected, fx);
+    PUMP_UNTIL(fx->connected || fx->connect_error != NULL);
+    g_assert_error(fx->connect_error, LC_ERROR, LC_ERROR_CONFIG_INVALID);
+    fx_free(fx);
+}
+
+/* Without encryption the bot never writes plaintext into an encrypted room. */
+static void
+test_plaintext_never_sent_to_encrypted_room(void)
+{
+    Fx *fx = fx_new();
+    const gchar *members[] = { ALICE, BOT, NULL };
+    g_autoptr(GError) error = NULL;
+    LcOutboundMessage *out;
+
+    allow_warnings();
+    mock_e2ee_create_room(fx->server, E2EE_ROOM, members);
+    fx_bot(fx, TRUE);
+    fx_connect(fx);
+
+    out = lc_outbound_message_new("matrix", E2EE_ROOM, NULL, "leak?", NULL,
+                                  NULL);
+    g_assert_false(bot_send(fx, out, &error));
+    g_assert_error(error, LC_ERROR, LC_ERROR_CHANNEL_SEND);
+    lc_outbound_message_free(out);
+    g_assert_null(last_from(fx, E2EE_ROOM, BOT));
+    fx_free(fx);
+}
+
+/* ========================================================================= */
+/* The factory                                                               */
+/* ========================================================================= */
+
+static void
+test_factory_from_config(void)
+{
+    g_autofree gchar *dir = g_dir_make_tmp("lc-mg-cfg-XXXXXX", NULL);
+    g_autofree gchar *path = g_build_filename(dir, "agent.yaml", NULL);
+    g_autoptr(LcConfig) config = lc_config_new();
+    g_autoptr(GError) error = NULL;
+    g_autoptr(LcChannel) channel = NULL;
+    LcChannel *bad;
+
+    g_assert_true(g_file_set_contents(path,
+        "agent:\n  name: mg\nai:\n  model: sonnet\n"
+        "channels:\n  matrix:\n    enabled: true\n"
+        "    homeserver: https://matrix.example.org\n"
+        "    user_id: \"@bot:example.org\"\n    access_token: t\n"
+        "    encryption: true\n    encryption_share: cross_signed\n",
+        -1, NULL));
+    g_assert_true(lc_config_load_from_path(config, path, &error));
+
+    lc_matrix_glib_register();
+    g_assert_true(lc_matrix_backend_has_factory());
+    channel = lc_matrix_backend_create(config, path, &error);
+    g_assert_no_error(error);
+    g_assert_true(LC_IS_MATRIX_GLIB_CHANNEL(channel));
+
+    /* A typo in encryption_share is refused, never widened. */
+    g_assert_true(g_file_set_contents(path,
+        "agent:\n  name: mg\nai:\n  model: sonnet\n"
+        "channels:\n  matrix:\n    enabled: true\n"
+        "    homeserver: https://matrix.example.org\n"
+        "    user_id: \"@bot:example.org\"\n    access_token: t\n"
+        "    encryption: true\n    encryption_share: everybody\n",
+        -1, NULL));
+    g_clear_object(&config);
+    config = lc_config_new();
+    g_assert_true(lc_config_load_from_path(config, path, &error));
+    bad = lc_matrix_backend_create(config, path, &error);
+    g_assert_null(bad);
+    g_assert_error(error, LC_ERROR, LC_ERROR_CONFIG_INVALID);
+    lc_matrix_backend_set_factory(NULL, NULL, NULL);
+}
+
+int
+main(int argc, char *argv[])
+{
+    g_autofree gchar *home = g_dir_make_tmp("lc-mg-home-XXXXXX", NULL);
+
+    g_setenv("HOME", home, TRUE);
+    g_setenv("XDG_CONFIG_HOME", home, TRUE);
+    g_setenv("XDG_DATA_HOME", home, TRUE);
+    g_setenv("XDG_CACHE_HOME", home, TRUE);
+    g_test_init(&argc, &argv, NULL);
+
+    g_test_add_func("/mg-channel/construction", test_construction);
+    g_test_add_func("/mg-channel/connect/no-token-refused",
+                    test_no_token_refused);
+    g_test_add_func("/mg-channel/connect/wrong-account-refused",
+                    test_wrong_account_refused);
+    g_test_add_data_func("/mg-channel/connect/access-token-file/yaml",
+                         "yaml", test_access_token_file);
+    g_test_add_data_func("/mg-channel/connect/access-token-file/json",
+                         "json", test_access_token_file);
+    g_test_add_func("/mg-channel/connect/twice-is-refused",
+                    test_connect_twice_refused);
+    g_test_add_func("/mg-channel/connect/presence-online",
+                    test_presence_online);
+    g_test_add_func("/mg-channel/inbound/initial-sync-is-history",
+                    test_initial_sync_is_history);
+    g_test_add_func("/mg-channel/inbound/one-turn-per-message",
+                    test_one_turn_per_message);
+    g_test_add_func("/mg-channel/inbound/dropped-kinds", test_dropped_kinds);
+    g_test_add_func("/mg-channel/inbound/room-filter", test_room_filter);
+    g_test_add_func("/mg-channel/inbound/require-mention",
+                    test_require_mention);
+    g_test_add_func("/mg-channel/inbound/allowed-without-mention",
+                    test_allowed_without_mention);
+    g_test_add_func("/mg-channel/inbound/bots-answered-so-many-times",
+                    test_bots_answered_so_many_times);
+    g_test_add_func("/mg-channel/inbound/attachment", test_inbound_attachment);
+    g_test_add_func("/mg-channel/reply-context/text", test_reply_context);
+    g_test_add_func("/mg-channel/reply-context/room-order",
+                    test_reply_context_room_order);
+    g_test_add_func("/mg-channel/reply-context/dispose-with-fetch-in-flight",
+                    test_dispose_with_fetch_in_flight);
+    g_test_add_func("/mg-channel/send/text-shape", test_send_text_shape);
+    g_test_add_func("/mg-channel/send/refusals", test_send_refusals);
+    g_test_add_func("/mg-channel/send/attachments-in-order",
+                    test_send_attachments_in_order);
+    g_test_add_func("/mg-channel/send/upload-failure-aborts",
+                    test_send_upload_failure_aborts);
+    g_test_add_func("/mg-channel/send/upload-deadline",
+                    test_send_upload_deadline);
+    g_test_add_func("/mg-channel/send/caller-cancellable",
+                    test_send_caller_cancellable);
+    g_test_add_func("/mg-channel/send/disconnect-during-upload",
+                    test_send_disconnect_during_upload);
+    g_test_add_func("/mg-channel/send/typing", test_typing);
+    g_test_add_func("/mg-channel/reactions", test_reactions);
+    g_test_add_func("/mg-channel/mentions/resolve", test_resolve_mentions);
+    g_test_add_func("/mg-channel/lifecycle/dispose-without-connect",
+                    test_dispose_without_connect);
+    g_test_add_func("/mg-channel/lifecycle/disconnect-and-reconnect",
+                    test_disconnect_and_reconnect);
+    g_test_add_func("/mg-channel/lifecycle/unref-during-sync",
+                    test_unref_during_sync);
+    g_test_add_func("/mg-channel/lifecycle/sync-errors-recover",
+                    test_sync_errors_recover);
+    g_test_add_func("/mg-channel/inject-route", test_inject_route);
+    g_test_add_func("/mg-channel/e2ee/receive-and-mention",
+                    test_e2ee_receive_and_mention);
+    g_test_add_func("/mg-channel/e2ee/send", test_e2ee_send);
+    g_test_add_func("/mg-channel/e2ee/late-key", test_e2ee_late_key);
+    g_test_add_func("/mg-channel/e2ee/key-never-comes",
+                    test_e2ee_key_never_comes);
+    g_test_add_func("/mg-channel/e2ee/needs-state", test_e2ee_needs_state);
+    g_test_add_func("/mg-channel/e2ee/plaintext-never-sent",
+                    test_plaintext_never_sent_to_encrypted_room);
+    g_test_add_func("/mg-channel/factory", test_factory_from_config);
+
+    return g_test_run();
+}
