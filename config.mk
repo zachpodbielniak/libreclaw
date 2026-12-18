@@ -192,6 +192,45 @@ HTMX_GLIB_CFLAGS = -I$(HTMX_GLIB_DIR)/src -I$(HTMX_GLIB_DIR)/src/core \
                    -I$(HTMX_GLIB_DIR)/build/release
 HTMX_GLIB_LIBS   = $(HTMX_GLIB_STATIC)
 
+# matrix-glib: end-to-end encrypted Matrix (VENTURE #467).  Opt-in with
+# MATRIX_GLIB=1; with it off nothing below is built or linked and the
+# default build is unchanged.
+#
+# matrix-glib's store is SQLCipher, and SQLCipher and plain SQLite export
+# the same sqlite3_* symbols: whichever the executable names first wins
+# for the whole process.  So SQLCipher lives only in the standalone
+# `libreclaw` executable (docs/design/sqlcipher-sqlite.org, option 3).
+# Our matrix code is its own archive, liblc-matrix-1.0.a, and liblc-1.0
+# never references it, so clawtilla and cmacs, which link liblc, never
+# pull matrix-glib, orm-glib, the vodozemac shim or SQLCipher in.
+#
+# MATRIX_GLIB_CFLAGS is only for src/matrix/ and its tests, never the
+# global CFLAGS.  MATRIX_LINK goes on a link line *before* $(LDFLAGS):
+# the archives in a group (they call each other both ways), then
+# -lsqlcipher ahead of libsoup's and our own -lsqlite3.
+MATRIX_GLIB ?= 0
+MATRIX_GLIB_DIR      ?= deps/matrix-glib
+MATRIX_GLIB_OUTDIR    = $(MATRIX_GLIB_DIR)/build/release
+MATRIX_GLIB_STATIC    = $(MATRIX_GLIB_OUTDIR)/libmatrix-glib-1.0.a
+MATRIX_ORM_GLIB_DIR   = $(MATRIX_GLIB_DIR)/deps/orm-glib
+MATRIX_ORM_GLIB_API   = $(shell sed -n 's/^VERSION_MAJOR *:= *//p' $(MATRIX_ORM_GLIB_DIR)/config.mk 2>/dev/null).$(shell sed -n 's/^VERSION_MINOR *:= *//p' $(MATRIX_ORM_GLIB_DIR)/config.mk 2>/dev/null)
+MATRIX_ORM_GLIB_STATIC = $(MATRIX_ORM_GLIB_DIR)/build/release/liborm-glib-$(MATRIX_ORM_GLIB_API).a
+MATRIX_MVZ_STATIC     = $(MATRIX_GLIB_DIR)/build/cargo/release/libmvz.a
+# matrix-glib is always a release build without GIR or MatrixRTC here:
+# only the core library is linked, and only into one executable.
+MATRIX_GLIB_MAKEVARS  = GIR=0 RTC=0 DEBUG=0 ASAN=0 UBSAN=0
+MATRIX_GLIB_CFLAGS    = -isystem $(MATRIX_GLIB_DIR)/src -isystem $(MATRIX_GLIB_OUTDIR) \
+                        -isystem $(MATRIX_ORM_GLIB_DIR)/src \
+                        $(shell pkg-config --cflags libcrypto 2>/dev/null)
+# What the vodozemac shim (a Rust staticlib) needs from the system.
+MATRIX_MVZ_NATIVE_LIBS = -lgcc_s -lutil -lrt -lpthread -ldl
+MATRIX_GLIB_SYSLIBS   = $(shell pkg-config --libs sqlcipher libcrypto libsecret-1 2>/dev/null) \
+                        $(MATRIX_MVZ_NATIVE_LIBS)
+MATRIX_LIB_NAME       = liblc-matrix-1.0
+MATRIX_LINK           = -Wl,--start-group $(MATRIX_LIB_STATIC) $(MATRIX_GLIB_STATIC) \
+                        $(MATRIX_ORM_GLIB_STATIC) $(MATRIX_MVZ_STATIC) -Wl,--end-group \
+                        $(MATRIX_GLIB_SYSLIBS)
+
 # Build directories
 BUILDDIR := build
 OBJDIR_DEBUG := $(BUILDDIR)/debug/obj
@@ -268,6 +307,9 @@ LIB_NAME = liblc-1.0
 LIB_SHARED = $(OUTDIR)/$(LIB_NAME).so.$(VERSION)
 LIB_SONAME = $(LIB_NAME).so.$(VERSION_MAJOR)
 LIB_STATIC = $(OUTDIR)/$(LIB_NAME).a
+
+# The matrix code's own archive (MATRIX_GLIB=1 only); see above.
+MATRIX_LIB_STATIC = $(OUTDIR)/$(MATRIX_LIB_NAME).a
 
 # Binary name
 BIN_NAME = libreclaw

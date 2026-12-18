@@ -219,6 +219,15 @@ Matrix reactions are =m.reaction= events with an =m.annotation= relation (the re
 
 Bridged rooms (mautrix Discord, Signal) carry =m.reaction= both ways, so a reaction made in Discord reaches the agent and the agent's reaction shows in Discord. What a reaction *does* to a turn is in "Reactions" under "Channel Interface".
 
+*** End-to-end Encryption State (=MATRIX_GLIB=1=)
+A libreclaw built with =make MATRIX_GLIB=1= keeps each agent's encrypted Matrix state (SQLCipher store, sealed secret store, a random 0600 root key) under =<state_dir>/agents/<agent_id>/matrix/=, never under HOME. Only the standalone =libreclaw= executable links it; embedded hosts do not.
+
+| Key                                         | Default | Meaning                                                       |
+|---------------------------------------------+---------+---------------------------------------------------------------|
+| =channels.matrix.e2ee_blacklist_unverified=   | =true=    | Never share room keys with an unverified device (strict).     |
+
+Layout, key handling, the secret file format and the API are in [[file:matrix-crypto-state.org][matrix-crypto-state.org]].
+
 *** Example: Full Matrix Setup
 #+begin_src yaml
 agent:

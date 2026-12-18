@@ -246,6 +246,21 @@ LIB_OBJECTS = $(patsubst $(SRCDIR)/%.c,$(OBJDIR)/%.o,$(LIB_SOURCES))
 TEST_SOURCES = $(wildcard $(TESTDIR)/test-*.c)
 TEST_BINARIES = $(patsubst $(TESTDIR)/%.c,$(OUTDIR)/tests/%,$(TEST_SOURCES))
 
+# End-to-end encrypted Matrix state (MATRIX_GLIB=1 only; see config.mk).
+# Its sources go into liblc-matrix-1.0.a, never into LIB_SOURCES, and its
+# tests live under tests/matrix/, outside the test-*.c wildcard above, so
+# with the flag off none of it is compiled.
+MATRIX_SOURCES = \
+	$(SRCDIR)/matrix/lc-matrix-crypto-util.c \
+	$(SRCDIR)/matrix/lc-matrix-secret-store-file.c \
+	$(SRCDIR)/matrix/lc-matrix-crypto-state.c
+MATRIX_OBJECTS = $(patsubst $(SRCDIR)/%.c,$(OBJDIR)/%.o,$(MATRIX_SOURCES))
+MATRIX_TEST_SOURCES = $(wildcard $(TESTDIR)/matrix/test-*.c)
+MATRIX_TEST_BINARIES = $(patsubst $(TESTDIR)/matrix/%.c,$(OUTDIR)/tests/%,$(MATRIX_TEST_SOURCES))
+ifeq ($(MATRIX_GLIB),1)
+TEST_BINARIES += $(MATRIX_TEST_BINARIES)
+endif
+
 # Include common rules
 include rules.mk
 
@@ -537,7 +552,7 @@ $(OUTDIR)/tests/test-subagent-run:     $(BIN_TARGET)
 
 # Every bundled dependency, for the staleness check below.
 BUNDLED_SUBMODULES = $(AI_GLIB_DIR) $(YAML_GLIB_DIR) $(PODOMATION_DIR) \
-                     $(MCP_GLIB_DIR) $(HTMX_GLIB_DIR)
+                     $(MCP_GLIB_DIR) $(HTMX_GLIB_DIR) $(MATRIX_GLIB_DIR)
 
 #
 # Warn when a bundled dependency is BEHIND the commit this tree records.
@@ -621,6 +636,40 @@ $(OUTDIR)/lc-version.h: $(SRCDIR)/lc-version.h.in config.mk | $(OUTDIR)
 	     -e 's/@VERSION_MINOR@/$(VERSION_MINOR)/g' \
 	     -e 's/@VERSION_MICRO@/$(VERSION_MICRO)/g' \
 	     $< > $@
+
+# matrix-glib and what it links (orm-glib with SQLCipher, the vodozemac
+# shim), built by one recipe: a grouped target, so -j never runs it twice.
+$(MATRIX_GLIB_STATIC) $(MATRIX_ORM_GLIB_STATIC) $(MATRIX_MVZ_STATIC) &:
+	@echo "Building bundled matrix-glib..."
+	$(MAKE) --no-print-directory -C $(MATRIX_GLIB_DIR) $(MATRIX_GLIB_MAKEVARS) \
+		deps build/release/libmatrix-glib-1.0.a
+
+# The matrix objects see matrix-glib's headers; nothing else does.
+# liblc is order-only: it brings lc-version.h and every other bundled
+# dependency's generated headers with it.
+$(MATRIX_OBJECTS): $(OBJDIR)/%.o: $(SRCDIR)/%.c $(MATRIX_GLIB_STATIC) | $(LIB_STATIC)
+	@mkdir -p $(@D)
+	$(CC) $(CFLAGS) $(MATRIX_GLIB_CFLAGS) -c $< -o $@
+
+$(MATRIX_LIB_STATIC): $(MATRIX_OBJECTS) | $(OUTDIR)
+	@echo "Creating matrix library..."
+	@rm -f $@
+	$(AR) rcs $@ $(MATRIX_OBJECTS)
+
+# Tests of the matrix code: linked with $(MATRIX_LINK) first, so SQLCipher
+# is the process's SQLite, exactly as in the libreclaw executable.
+$(MATRIX_TEST_BINARIES): $(OUTDIR)/tests/%: $(TESTDIR)/matrix/%.c $(MATRIX_LIB_STATIC) \
+                         $(MATRIX_GLIB_STATIC) $(LIB_STATIC) $(LR_CRISPY_STATIC) | $(OUTDIR)/tests
+	$(CC) $(CFLAGS) $(MATRIX_GLIB_CFLAGS) -I$(SRCDIR) -DBUILD_OUTDIR='"$(OUTDIR)"' \
+		$< -o $@ $(MATRIX_LINK) $(LIB_STATIC) $(PODOMATION_HOST_LIBS) $(LDFLAGS)
+
+.PHONY: matrix
+matrix: $(MATRIX_LIB_STATIC)
+
+ifeq ($(MATRIX_GLIB),1)
+deps-static: $(MATRIX_GLIB_STATIC)
+all-impl: $(MATRIX_LIB_STATIC)
+endif
 
 # Shared library
 .PHONY: shared
