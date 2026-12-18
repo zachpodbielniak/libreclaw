@@ -18,7 +18,8 @@
 
 /* The matrix-glib channel exists only in this executable (VENTURE #472). */
 #ifdef LC_HAVE_MATRIX_GLIB
-#include "matrix-glib/lc-matrix-glib-channel.h"
+#include "matrix/lc-matrix-glib-channel.h"
+#include "matrix/lc-matrix-crypto-state.h"
 #endif
 
 #include <json-glib/json-glib.h>
@@ -303,6 +304,141 @@ generate_systemd_service(void)
         cwd, exe_path, current_path);
 }
 
+#ifdef LC_HAVE_MATRIX_GLIB
+/* ── matrix-forget (MATRIX_GLIB=1 only) ───────────────────── */
+
+static gchar    *forget_path = NULL;
+static gboolean  forget_yes = FALSE;
+static gboolean  forget_license = FALSE;
+
+static GOptionEntry forget_entries[] = {
+    {
+        "config", 'c', 0, G_OPTION_ARG_FILENAME, &forget_path,
+        "The agent's configuration YAML file", "FILE"
+    },
+    {
+        "yes", 0, 0, G_OPTION_ARG_NONE, &forget_yes,
+        "Really delete it (otherwise only say what would go)", NULL
+    },
+    {
+        "license", 0, 0, G_OPTION_ARG_NONE, &forget_license,
+        "Print the license and exit", NULL
+    },
+    { NULL }
+};
+
+/* Where a removal stands while the loop runs. */
+typedef struct {
+    GMainLoop *loop;
+    GError    *error;
+    gboolean   removed;
+} MatrixForget;
+
+static void
+on_matrix_state_removed(
+    GObject      *source,
+    GAsyncResult *result,
+    gpointer      user_data
+){
+    MatrixForget *forget = user_data;
+
+    (void)source;
+    forget->removed = lc_matrix_crypto_state_remove_finish(result,
+                                                           &forget->error);
+    g_main_loop_quit(forget->loop);
+}
+
+/*
+ * matrix_forget_run:
+ *
+ * `libreclaw matrix-forget -c config.yaml --yes`: deletes the agent's
+ * end-to-end encryption state, <state_dir>/agents/<agent>/matrix (its
+ * SQLCipher store, sealed secrets and root key; the key is zeroed
+ * first).  This is what deleting an agent must run: libreclaw has no
+ * agent deletion of its own, and a host that embeds liblc (clawtilla)
+ * cannot link the crypto state, so it runs this executable.  The agent
+ * must be stopped.  Without --yes it only says what it would remove.
+ *
+ * The removal runs on a worker (lc_matrix_crypto_state_remove_async());
+ * this thread only waits in its main loop.
+ */
+static gint
+matrix_forget_run(
+    gint    argc,
+    gchar **argv
+){
+    g_autoptr(GOptionContext) context = NULL;
+    g_autoptr(LcConfig) cfg = NULL;
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *path = NULL;
+    g_autofree gchar *state_dir = NULL;
+    g_autofree gchar *agent_id = NULL;
+    g_autofree gchar *target = NULL;
+    MatrixForget forget = { NULL, NULL, FALSE };
+
+    context = g_option_context_new("- delete an agent's Matrix encryption state");
+    g_option_context_add_main_entries(context, forget_entries, NULL);
+    g_option_context_set_description(context,
+        "Deletes <state_dir>/agents/<agent>/matrix: the agent's Matrix\n"
+        "device keys, room keys, store and secrets.  The agent becomes a new\n"
+        "device the next time it starts, which people must verify again.\n"
+        "Stop the agent first.\n"
+        "\n"
+        "Examples:\n"
+        "  libreclaw matrix-forget -c ~/.libreclaw/config.yaml\n"
+        "  libreclaw matrix-forget -c ~/.libreclaw/config.yaml --yes\n"
+        "\n"
+        "License: AGPL-3.0-or-later\n");
+    if (!g_option_context_parse(context, &argc, &argv, &error)) {
+        g_printerr("Error: %s\n", error->message);
+        return EXIT_FAILURE;
+    }
+    if (forget_license) {
+        g_print("AGPL-3.0-or-later\n");
+        return EXIT_SUCCESS;
+    }
+
+    path = g_steal_pointer(&forget_path);
+    if (path == NULL)
+        path = g_build_filename(g_get_home_dir(), ".libreclaw", "config.yaml",
+                                NULL);
+
+    /* The configuration is read before any loop runs, as every other
+     * one-shot command here does. */
+    cfg = lc_config_new();
+    if (!lc_config_load_from_path(cfg, path, &error)) {
+        g_printerr("Error loading config %s: %s\n", path, error->message);
+        return EXIT_FAILURE;
+    }
+    if (!lc_matrix_glib_crypto_state_location(cfg, path, &state_dir,
+                                              &agent_id, &error)) {
+        g_printerr("Error: %s\n", error->message);
+        return EXIT_FAILURE;
+    }
+
+    target = g_build_filename(state_dir, "agents", agent_id, "matrix", NULL);
+    if (!forget_yes) {
+        g_print("Would delete %s (pass --yes to delete it)\n", target);
+        return EXIT_FAILURE;
+    }
+
+    forget.loop = g_main_loop_new(NULL, FALSE);
+    lc_matrix_crypto_state_remove_async(state_dir, agent_id, NULL,
+                                        on_matrix_state_removed, &forget);
+    g_main_loop_run(forget.loop);
+    g_main_loop_unref(forget.loop);
+
+    if (!forget.removed) {
+        g_printerr("Error deleting %s: %s\n", target,
+                   forget.error != NULL ? forget.error->message : "unknown");
+        g_clear_error(&forget.error);
+        return EXIT_FAILURE;
+    }
+    g_print("Deleted %s\n", target);
+    return EXIT_SUCCESS;
+}
+#endif
+
 /* ── Entry point ──────────────────────────────────────────── */
 
 int
@@ -356,6 +492,11 @@ main(
     if (argc >= 2 && g_str_equal(argv[1], "skill"))
         return lc_skill_cli_run(argc - 1, argv + 1);
 
+#ifdef LC_HAVE_MATRIX_GLIB
+    if (argc >= 2 && g_str_equal(argv[1], "matrix-forget"))
+        return matrix_forget_run(argc - 1, argv + 1);
+#endif
+
     context = g_option_context_new("- LibreClaw AI agent gateway");
     g_option_context_add_main_entries(context, entries, NULL);
     g_option_context_set_description(context,
@@ -367,6 +508,10 @@ main(
         "  libreclaw migrate --from sqlite --to postgres\n"
         "                                      Migrate data between backends\n"
         "  libreclaw migrate --help            Show migrate-specific options\n"
+#ifdef LC_HAVE_MATRIX_GLIB
+        "  libreclaw matrix-forget -c config.yaml --yes\n"
+        "                                      Delete the agent's Matrix encryption state\n"
+#endif
         "\n"
         "Examples:\n"
         "  libreclaw -c config.yaml           Start with config file\n"

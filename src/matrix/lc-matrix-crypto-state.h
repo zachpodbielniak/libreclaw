@@ -34,11 +34,13 @@ G_BEGIN_DECLS
 /**
  * LC_MATRIX_CRYPTO_POLICY_KEY:
  *
- * The key under `channels.matrix` that sets
- * matrix_crypto_policy_set_blacklist_unverified().  Default TRUE (strict):
- * room keys are never shared with an unverified device.
+ * The key under `channels.matrix` that sets who receives the room keys of
+ * the agent's messages: `verified` (the default, strict: only devices the
+ * agent verified), `cross_signed` (also devices their owner
+ * cross-signed) or `all` (every device that is not blocked).  The one
+ * key for that policy; see lc_matrix_crypto_state_policy_from_config().
  */
-#define LC_MATRIX_CRYPTO_POLICY_KEY "e2ee_blacklist_unverified"
+#define LC_MATRIX_CRYPTO_POLICY_KEY "encryption_share"
 
 #define LC_TYPE_MATRIX_CRYPTO_STATE (lc_matrix_crypto_state_get_type())
 
@@ -122,14 +124,22 @@ lc_matrix_crypto_state_get_device_display_name(LcMatrixCryptoState *self);
 /**
  * lc_matrix_crypto_state_policy_from_config:
  * @config: (nullable): the agent's #LcConfig
+ * @error: return location for a #GError
  *
- * Builds the key-sharing policy from `channels.matrix.e2ee_blacklist_unverified`
- * (default TRUE).  Reads only the parsed config: no I/O.
+ * Builds the key-sharing policy from `channels.matrix.encryption_share`
+ * (#LC_MATRIX_CRYPTO_POLICY_KEY; default `verified`).  Any other value is
+ * refused with %LC_ERROR_CONFIG_INVALID rather than guessed at: guessing
+ * wider would hand room keys to devices nobody vouched for.  Reads only
+ * the parsed config: no I/O.
  *
- * Returns: (transfer full): a new #MatrixCryptoPolicy
+ * Returns: (transfer full) (nullable): a new #MatrixCryptoPolicy, or
+ *   %NULL with @error set
  */
 MatrixCryptoPolicy *
-lc_matrix_crypto_state_policy_from_config(LcConfig *config);
+lc_matrix_crypto_state_policy_from_config(
+    LcConfig  *config,
+    GError   **error
+);
 
 /**
  * lc_matrix_crypto_state_remove_async:

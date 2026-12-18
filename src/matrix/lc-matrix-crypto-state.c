@@ -638,26 +638,53 @@ lc_matrix_crypto_state_get_device_display_name(LcMatrixCryptoState *self)
  * lc_matrix_crypto_state_policy_from_config:
  * @config: (nullable): the agent's #LcConfig
  *
- * Starts from matrix-glib's strict defaults (keys only to verified
- * devices, forwarded keys only from our own verified devices) and adds
- * the blacklist from `channels.matrix.e2ee_blacklist_unverified`, which
- * is TRUE unless the config says false.
+ * @error: return location for a #GError
  *
- * Returns: (transfer full): a new #MatrixCryptoPolicy
+ * Starts from matrix-glib's strict defaults (keys only to verified
+ * devices, forwarded keys only from our own verified devices) and sets
+ * the share mode from `channels.matrix.encryption_share`.
+ *
+ * The blacklist switch (matrix_crypto_policy_set_blacklist_unverified())
+ * is set only for `verified`, where it changes nothing but says the same
+ * thing twice; for `cross_signed` and `all` it must stay off, or it would
+ * silently cancel the mode the configuration asked for.  That conflict is
+ * why there is one key and not two.
+ *
+ * Returns: (transfer full) (nullable): a new #MatrixCryptoPolicy, or
+ *   %NULL with @error set
  */
 MatrixCryptoPolicy *
-lc_matrix_crypto_state_policy_from_config(LcConfig *config)
-{
-    MatrixCryptoPolicy *policy;
-    gboolean blacklist;
+lc_matrix_crypto_state_policy_from_config(
+    LcConfig  *config,
+    GError   **error
+){
+    g_autoptr(MatrixCryptoPolicy) policy = NULL;
+    MatrixKeyShareMode mode;
+    const gchar *share;
 
-    blacklist = TRUE;
+    share = NULL;
     if (config != NULL)
-        blacklist = lc_config_get_channel_boolean(config, "matrix",
-                                                  LC_MATRIX_CRYPTO_POLICY_KEY, TRUE);
+        share = lc_config_get_channel_string(config, "matrix",
+                                             LC_MATRIX_CRYPTO_POLICY_KEY);
+
+    if (share == NULL || g_strcmp0(share, "verified") == 0) {
+        mode = MATRIX_KEY_SHARE_VERIFIED;
+    } else if (g_strcmp0(share, "cross_signed") == 0) {
+        mode = MATRIX_KEY_SHARE_CROSS_SIGNED;
+    } else if (g_strcmp0(share, "all") == 0) {
+        mode = MATRIX_KEY_SHARE_ALL;
+    } else {
+        g_set_error(error, LC_ERROR, LC_ERROR_CONFIG_INVALID,
+                    "channels.matrix.%s '%s' is not one of verified, "
+                    "cross_signed or all", LC_MATRIX_CRYPTO_POLICY_KEY, share);
+        return NULL;
+    }
+
     policy = matrix_crypto_policy_new();
-    matrix_crypto_policy_set_blacklist_unverified(policy, blacklist);
-    return policy;
+    matrix_crypto_policy_set_share_keys_with(policy, mode);
+    matrix_crypto_policy_set_blacklist_unverified(policy,
+                                                  mode == MATRIX_KEY_SHARE_VERIFIED);
+    return g_steal_pointer(&policy);
 }
 
 /* ---- remove ---- */

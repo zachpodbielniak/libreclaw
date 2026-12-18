@@ -24,7 +24,13 @@
  * Nothing here reads a file, a socket or a database on that context: the
  * access-token file is read on a worker, attachment files are loaded and
  * written with GIO's asynchronous calls or on a worker, and matrix-glib
- * keeps its store on its own thread.
+ * keeps its store on its own thread.  The agent's crypto state
+ * (lc-matrix-crypto-state.c, #473) is opened on a worker, and the
+ * channel never calls a MatrixStore or MatrixSecretStore function
+ * itself: matrix-glib's store calls are synchronous, so only
+ * matrix-glib, on its store thread, makes them.  The state object is
+ * dropped after the client, so its last store reference -- the one
+ * whose release closes SQLCipher -- is let go on its close worker.
  *
  * How a message reaches LcApp:
  *
@@ -44,8 +50,8 @@
  *      message into a turn (AGENTS.md).
  */
 
-#include "matrix-glib/lc-matrix-glib-channel.h"
-#include "matrix-glib/lc-matrix-crypto-state.h"
+#include "matrix/lc-matrix-glib-channel.h"
+#include "matrix/lc-matrix-crypto-state.h"
 #include "util/lc-source.h"
 #include "util/lc-text-transform.h"
 
@@ -99,7 +105,7 @@ struct _LcMatrixGlibChannel
     guint                upload_deadline_s;
     LcAttachmentsConfig *attachments_config;
     gboolean             encryption;
-    MatrixKeyShareMode   key_share;
+    MatrixCryptoPolicy  *policy;          /* who gets our room keys */
     gchar               *state_dir;
     gchar               *agent_id;
 
@@ -113,6 +119,11 @@ struct _LcMatrixGlibChannel
     MatrixClient        *client;
     MatrixCryptoMachine *machine;
     MatrixSyncProvider  *provider;
+    /* The agent's opened crypto state (#473): owns the store and the
+     * secret store the client uses, so it lives as long as the client
+     * and is released after it. */
+    LcMatrixCryptoState *crypto_state;
+    GCancellable        *device_name_cancellable;
     gulong               synced_id;
     gulong               room_added_id;
     gulong               room_removed_id;
@@ -2623,6 +2634,7 @@ lc_matrix_glib_channel_get_capabilities(LcChannel *channel)
 typedef struct {
     guint                gen;
     gchar               *token;
+    LcMatrixCryptoState *crypto_state;  /* NULL: memory stores */
     MatrixStore         *store;
     MatrixSecretStore   *secrets;
     MatrixHttp          *http;
@@ -2639,14 +2651,17 @@ connect_data_free(gpointer data)
     if (cd->token != NULL)
         memset(cd->token, 0, strlen(cd->token));
     g_free(cd->token);
-    g_clear_object(&cd->store);
-    g_clear_object(&cd->secrets);
-    g_clear_object(&cd->http);
     g_free(cd->device_id);
+    /* The users of the stores first, the state that owns them last:
+     * its dispose hands the last store reference to a worker. */
     if (cd->machine != NULL)
         matrix_crypto_machine_stop(cd->machine);
     g_clear_object(&cd->machine);
     g_clear_object(&cd->client);
+    g_clear_object(&cd->http);
+    g_clear_object(&cd->store);
+    g_clear_object(&cd->secrets);
+    g_clear_object(&cd->crypto_state);
     g_free(cd);
 }
 
@@ -2777,20 +2792,31 @@ on_state_opened(
 ){
     g_autoptr(GTask) task = user_data;
     ConnectData *cd = g_task_get_task_data(task);
+    LcMatrixCryptoState *state;
     GError *error = NULL;
 
     (void)source;
 
-    if (!lc_matrix_crypto_state_open_finish(result, &cd->store, &cd->secrets,
-                                            &error)) {
+    state = lc_matrix_crypto_state_open_finish(result, &error);
+    if (state == NULL) {
         if (!connect_stale(task))
             connect_fail(task, error);
         else
             g_clear_error(&error);
         return;
     }
+
+    /* Owned by the connect from here, stale or not: freeing the
+     * connect data releases it after everything that uses it. */
+    cd->crypto_state = state;
     if (connect_stale(task))
         return;
+
+    /* get_store()/get_secret_store() are transfer none; the client
+     * takes its own references, and the state outlives it. */
+    cd->store   = g_object_ref(lc_matrix_crypto_state_get_store(state));
+    cd->secrets = g_object_ref(
+        lc_matrix_crypto_state_get_secret_store(state));
 
     connect_step_whoami(g_steal_pointer(&task));
 }
@@ -2798,8 +2824,9 @@ on_state_opened(
 /*
  * connect_step_state:
  *
- * The agent's store and secret store (#473), or memory ones when no
- * state directory was given.  Encryption without a state directory is
+ * The agent's crypto state (#473): its SQLCipher store and sealed
+ * secret store under <state_dir>/agents/<id>/matrix, opened on a
+ * worker.  Memory stores when no state directory was given.  Encryption without a state directory is
  * refused: keys that vanish at every restart make a new device each
  * time, which every other member of every room then has to trust again.
  */
@@ -2914,6 +2941,120 @@ connect_step_whoami(GTask *task)
                               g_task_get_cancellable(task), on_whoami, task);
 }
 
+/* What a device-name lookup carries: the channel weakly (a rename is
+ * best effort and never keeps the channel alive), and the names. */
+typedef struct {
+    GWeakRef  channel;
+    gchar    *device_id;
+    gchar    *display_name;
+} DeviceName;
+
+static void
+device_name_free(DeviceName *dn)
+{
+    g_weak_ref_clear(&dn->channel);
+    g_free(dn->device_id);
+    g_free(dn->display_name);
+    g_free(dn);
+}
+
+static void
+on_device_renamed(
+    GObject      *source,
+    GAsyncResult *result,
+    gpointer      user_data
+){
+    DeviceName *dn = user_data;
+    g_autoptr(GError) error = NULL;
+
+    if (!matrix_client_rename_device_finish(MATRIX_CLIENT(source), result,
+                                            &error))
+        g_debug("matrix-glib: naming device %s failed: %s",
+                dn->device_id, error->message);
+    device_name_free(dn);
+}
+
+static void
+on_devices_listed(
+    GObject      *source,
+    GAsyncResult *result,
+    gpointer      user_data
+){
+    DeviceName *dn = user_data;
+    g_autoptr(LcMatrixGlibChannel) self = NULL;
+    g_autoptr(GListModel) devices = NULL;
+    g_autoptr(GError) error = NULL;
+    const gchar *current = NULL;
+    gboolean found = FALSE;
+    guint i;
+
+    devices = matrix_client_get_devices_finish(MATRIX_CLIENT(source),
+                                               result, &error);
+    self = g_weak_ref_get(&dn->channel);
+    if (devices == NULL || self == NULL ||
+        MATRIX_CLIENT(source) != self->client) {
+        if (error != NULL)
+            g_debug("matrix-glib: listing devices failed: %s",
+                    error->message);
+        device_name_free(dn);
+        return;
+    }
+
+    for (i = 0; i < g_list_model_get_n_items(devices); i++) {
+        g_autoptr(MatrixDeviceInfo) info = g_list_model_get_item(devices, i);
+
+        if (g_strcmp0(matrix_device_info_get_device_id(info),
+                      dn->device_id) == 0) {
+            found = TRUE;
+            current = matrix_device_info_get_display_name(info);
+            break;
+        }
+    }
+
+    /* A name somebody gave the device (or we gave it before) stays. */
+    if (!found || (current != NULL && current[0] != '\0')) {
+        device_name_free(dn);
+        return;
+    }
+
+    matrix_client_rename_device_async(self->client, dn->device_id,
+                                      dn->display_name,
+                                      self->device_name_cancellable,
+                                      on_device_renamed, dn);
+}
+
+/*
+ * name_device:
+ *
+ * The channel logs in with an access token, so it never gets to pass
+ * initial_device_display_name.  An encrypted agent's device is named
+ * here instead, once, with the crypto state's name
+ * ("clawtilla (<agent>)"), so the people verifying it in their client
+ * see which agent it is.  Only an unnamed device is renamed; best
+ * effort, and nothing waits for it.
+ */
+static void
+name_device(
+    LcMatrixGlibChannel *self,
+    const gchar         *device_id
+){
+    DeviceName *dn;
+
+    if (self->crypto_state == NULL || device_id == NULL)
+        return;
+
+    dn = g_new0(DeviceName, 1);
+    g_weak_ref_init(&dn->channel, self);
+    dn->device_id = g_strdup(device_id);
+    dn->display_name = g_strdup(
+        lc_matrix_crypto_state_get_device_display_name(self->crypto_state));
+    if (self->device_name_cancellable == NULL)
+        self->device_name_cancellable = g_cancellable_new();
+    matrix_client_get_devices_async(self->client,
+                                    self->device_name_cancellable,
+                                    on_devices_listed, dn);
+}
+
 static void
 connect_complete(GTask *task)
 {
@@ -2924,6 +3065,7 @@ connect_complete(GTask *task)
 
     self->client   = g_steal_pointer(&cd->client);
     self->machine  = g_steal_pointer(&cd->machine);
+    self->crypto_state = g_steal_pointer(&cd->crypto_state);
     self->provider = g_object_ref(matrix_client_get_sync_provider(
                                       self->client));
 
@@ -2951,6 +3093,7 @@ connect_complete(GTask *task)
                                      NULL, NULL, on_best_effort_done,
                                      (gpointer)"presence");
     matrix_client_start_sync(self->client);
+    name_device(self, cd->device_id);
 
     self->connecting = FALSE;
     self->state = LC_CHANNEL_STATE_CONNECTED;
@@ -3010,13 +3153,8 @@ on_store_loaded(
     }
 
     cd->machine = matrix_crypto_machine_new(cd->client, NULL);
-    {
-        g_autoptr(MatrixCryptoPolicy) policy = matrix_crypto_policy_new();
-
-        /* Who gets the room keys of what the bot says (encryption_share). */
-        matrix_crypto_policy_set_share_keys_with(policy, self->key_share);
-        matrix_crypto_machine_set_policy(cd->machine, policy);
-    }
+    /* Who gets the room keys of what the bot says (encryption_share). */
+    matrix_crypto_machine_set_policy(cd->machine, self->policy);
     /* The cancellable first: the task is handed over in the same call. */
     cancellable = g_task_get_cancellable(task);
     matrix_crypto_machine_start_async(cd->machine, cancellable,
@@ -3154,10 +3292,17 @@ teardown(
         matrix_client_stop_sync(self->client);
     }
 
+    if (self->device_name_cancellable != NULL)
+        g_cancellable_cancel(self->device_name_cancellable);
+    g_clear_object(&self->device_name_cancellable);
+
     if (self->machine != NULL)
         matrix_crypto_machine_stop(self->machine);
     g_clear_object(&self->machine);
     g_clear_object(&self->client);
+    /* After the client: the stores it used close on the state's
+     * worker, not here. */
+    g_clear_object(&self->crypto_state);
 }
 
 static void
@@ -3270,6 +3415,7 @@ lc_matrix_glib_channel_finalize(GObject *object)
     g_strfreev(self->allowed_without_mention);
     g_strfreev(self->bot_users);
     g_clear_pointer(&self->attachments_config, lc_attachments_config_free);
+    g_clear_pointer(&self->policy, matrix_crypto_policy_free);
     g_clear_pointer(&self->context, g_main_context_unref);
     g_hash_table_unref(self->watches);
     g_ptr_array_unref(self->batch);
@@ -3297,7 +3443,8 @@ lc_matrix_glib_channel_init(LcMatrixGlibChannel *self)
     self->max_bot_replies     = DEFAULT_MAX_BOT_REPLIES;
     self->reply_context_limit = DEFAULT_REPLY_CONTEXT;
     self->upload_deadline_s   = DEFAULT_UPLOAD_DEADLINE_S;
-    self->key_share           = MATRIX_KEY_SHARE_VERIFIED;
+    /* matrix-glib's strict default: room keys to verified devices only. */
+    self->policy              = matrix_crypto_policy_new();
     self->context             = g_main_context_ref_thread_default();
     self->watches = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
                                           room_watch_free);
@@ -3461,13 +3608,17 @@ lc_matrix_glib_channel_set_encryption(
 }
 
 void
-lc_matrix_glib_channel_set_key_share(
-    LcMatrixGlibChannel *self,
-    MatrixKeyShareMode   mode
+lc_matrix_glib_channel_set_crypto_policy(
+    LcMatrixGlibChannel      *self,
+    const MatrixCryptoPolicy *policy
 ){
     g_return_if_fail(LC_IS_MATRIX_GLIB_CHANNEL(self));
-    g_return_if_fail(mode <= MATRIX_KEY_SHARE_ALL);
-    self->key_share = mode;
+    g_return_if_fail(policy != NULL);
+    g_clear_pointer(&self->policy, matrix_crypto_policy_free);
+    self->policy = matrix_crypto_policy_copy(policy);
+    /* A live machine follows at once, as on a reload. */
+    if (self->machine != NULL)
+        matrix_crypto_machine_set_policy(self->machine, self->policy);
 }
 
 void
@@ -3614,9 +3765,9 @@ lc_matrix_glib_channel_new_from_config(
     const gchar *homeserver;
     const gchar *user_id;
     const gchar *token_file;
-    const gchar *state_dir;
-    const gchar *share;
-    g_autofree gchar *fallback_dir = NULL;
+    g_autoptr(MatrixCryptoPolicy) policy = NULL;
+    g_autofree gchar *state_dir = NULL;
+    g_autofree gchar *agent_id = NULL;
     gint seconds;
 
     (void)user_data;
@@ -3659,41 +3810,69 @@ lc_matrix_glib_channel_new_from_config(
                                             FALSE));
 
     /*
-     * encryption_share: verified (matrix-glib's default), cross_signed or
-     * all.  Anything else is a typo and refused rather than guessed at:
-     * guessing "all" would hand room keys to devices nobody vouched for.
+     * encryption_share (verified, the default; cross_signed; all): one
+     * key for the key-sharing policy, parsed by the crypto state.  A
+     * typo is refused rather than guessed at: guessing "all" would hand
+     * room keys to devices nobody vouched for.
      */
-    share = lc_config_get_channel_string(config, "matrix",
-                                         "encryption_share");
-    if (share == NULL || g_strcmp0(share, "verified") == 0)
-        lc_matrix_glib_channel_set_key_share(self, MATRIX_KEY_SHARE_VERIFIED);
-    else if (g_strcmp0(share, "cross_signed") == 0)
-        lc_matrix_glib_channel_set_key_share(self,
-                                             MATRIX_KEY_SHARE_CROSS_SIGNED);
-    else if (g_strcmp0(share, "all") == 0)
-        lc_matrix_glib_channel_set_key_share(self, MATRIX_KEY_SHARE_ALL);
-    else {
-        g_set_error(error, LC_ERROR, LC_ERROR_CONFIG_INVALID,
-                    "channels.matrix.encryption_share '%s' is not one of "
-                    "verified, cross_signed or all", share);
+    policy = lc_matrix_crypto_state_policy_from_config(config, error);
+    if (policy == NULL) {
         g_object_unref(self);
         return NULL;
     }
+    lc_matrix_glib_channel_set_crypto_policy(self, policy);
 
-    /*
-     * The crypto state lives in the session persist directory, else
-     * beside the configuration file, under the agent's name.
-     */
-    state_dir = lc_config_get_session_persist_dir(config);
-    if (state_dir == NULL && config_path != NULL) {
-        fallback_dir = g_path_get_dirname(config_path);
-        state_dir = fallback_dir;
-    }
-    lc_matrix_glib_channel_set_state(self, state_dir,
-                                     lc_config_get_agent_name(config));
+    /* Where the agent's crypto state is; without one the channel runs
+     * on memory stores, and refuses encryption when it connects. */
+    if (lc_matrix_glib_crypto_state_location(config, config_path,
+                                             &state_dir, &agent_id, NULL))
+        lc_matrix_glib_channel_set_state(self, state_dir, agent_id);
 
     backend_apply_config(LC_MATRIX_BACKEND(self), config);
     return LC_CHANNEL(self);
+}
+
+gboolean
+lc_matrix_glib_crypto_state_location(
+    LcConfig     *config,
+    const gchar  *config_path,
+    gchar       **state_dir,
+    gchar       **agent_id,
+    GError      **error
+){
+    g_autofree gchar *fallback_dir = NULL;
+    g_autofree gchar *expanded_dir = NULL;
+    const gchar *dir;
+    const gchar *name;
+
+    g_return_val_if_fail(config != NULL, FALSE);
+    g_return_val_if_fail(state_dir != NULL && agent_id != NULL, FALSE);
+
+    *state_dir = NULL;
+    *agent_id = NULL;
+
+    /* The session persist directory, else the configuration's own. */
+    dir = lc_config_get_session_persist_dir(config);
+    if (dir == NULL && config_path != NULL) {
+        fallback_dir = g_path_get_dirname(config_path);
+        dir = fallback_dir;
+    }
+    name = lc_config_get_agent_name(config);
+    if (dir == NULL || name == NULL || name[0] == '\0') {
+        g_set_error(error, LC_ERROR, LC_ERROR_CONFIG_INVALID,
+                    "the agent's Matrix crypto state needs %s",
+                    dir == NULL ? "session.persist_dir or a configuration "
+                                  "file"
+                                : "agent.name");
+        return FALSE;
+    }
+
+    /* The crypto state wants an absolute root: "~" and a relative
+     * path are resolved here, as strings (no file is touched). */
+    expanded_dir = lc_matrix_backend_expand_home(dir);
+    *state_dir = g_canonicalize_filename(expanded_dir, NULL);
+    *agent_id = g_strdup(name);
+    return TRUE;
 }
 
 void

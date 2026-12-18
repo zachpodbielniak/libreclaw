@@ -84,17 +84,19 @@ void lc_matrix_glib_channel_set_encryption(LcMatrixGlibChannel *self,
                                            gboolean             encryption);
 
 /**
- * lc_matrix_glib_channel_set_key_share:
+ * lc_matrix_glib_channel_set_crypto_policy:
  * @self: the channel
- * @mode: which devices receive the room keys of the bot's messages
+ * @policy: who receives the room keys of the bot's messages (copied)
  *
- * %MATRIX_KEY_SHARE_VERIFIED (the default) shares only with devices the
- * bot verified; %MATRIX_KEY_SHARE_CROSS_SIGNED also with devices their
- * owner cross-signed; %MATRIX_KEY_SHARE_ALL with every device that is
- * not blocked (`channels.matrix.encryption_share`).
+ * The default is matrix-glib's strict one: only devices the bot
+ * verified.  From a configuration it is
+ * lc_matrix_crypto_state_policy_from_config()
+ * (`channels.matrix.encryption_share`).  A connected channel applies
+ * it to its crypto machine at once.
  */
-void lc_matrix_glib_channel_set_key_share(LcMatrixGlibChannel *self,
-                                          MatrixKeyShareMode   mode);
+void lc_matrix_glib_channel_set_crypto_policy(
+                                      LcMatrixGlibChannel      *self,
+                                      const MatrixCryptoPolicy *policy);
 
 /**
  * lc_matrix_glib_channel_set_state:
@@ -102,8 +104,10 @@ void lc_matrix_glib_channel_set_key_share(LcMatrixGlibChannel *self,
  * @state_dir: (nullable): where the agent's Matrix store lives
  * @agent_id: (nullable): the agent the store belongs to
  *
- * Names the per-agent crypto state (VENTURE #473).  Without it the
- * channel keeps its store in memory.
+ * Names the per-agent crypto state (VENTURE #473): @state_dir must be
+ * absolute, and the state is <state_dir>/agents/<agent_id>/matrix
+ * (lc_matrix_crypto_state_open_async()).  Without it the channel keeps
+ * its store in memory, and encryption is refused.
  */
 void lc_matrix_glib_channel_set_state(LcMatrixGlibChannel *self,
                                       const gchar         *state_dir,
@@ -152,6 +156,32 @@ lc_matrix_glib_channel_new_from_config(
     LcConfig     *config,
     const gchar  *config_path,
     gpointer      user_data,
+    GError      **error
+);
+
+/**
+ * lc_matrix_glib_crypto_state_location:
+ * @config: the loaded configuration
+ * @config_path: (nullable): the configuration file
+ * @state_dir: (out) (transfer full): the absolute state root
+ * @agent_id: (out) (transfer full): the agent id
+ * @error: return location for a #GError
+ *
+ * Where an agent's crypto state is: the root is session.persist_dir,
+ * else the directory of @config_path, made absolute; the agent is
+ * agent.name.  The state itself is
+ * `<state_dir>/agents/<agent_id>/matrix`.  The channel and
+ * `libreclaw matrix-forget` both ask here, so they never disagree.
+ * Reads only the parsed configuration: no I/O.
+ *
+ * Returns: %TRUE with both set, %FALSE with @error set
+ */
+gboolean
+lc_matrix_glib_crypto_state_location(
+    LcConfig     *config,
+    const gchar  *config_path,
+    gchar       **state_dir,
+    gchar       **agent_id,
     GError      **error
 );
 

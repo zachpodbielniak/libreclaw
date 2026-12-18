@@ -1,5 +1,5 @@
 /*
- * test-mg-matrix-channel.c - The matrix-glib Matrix channel (VENTURE #472)
+ * test-matrix-glib-channel.c - The matrix-glib Matrix channel (VENTURE #472)
  *
  * Copyright (C) 2026
  * SPDX-License-Identifier: AGPL-3.0-or-later
@@ -18,7 +18,7 @@
  */
 
 #include "libreclaw.h"
-#include "matrix-glib/lc-matrix-glib-channel.h"
+#include "matrix/lc-matrix-glib-channel.h"
 
 /* matrix-glib's test mocks (MATRIX_GLIB_DIR/tests). */
 #include "mock-e2ee.c"
@@ -83,6 +83,8 @@ typedef struct {
     gboolean             context_hold;  /* /context is held */
     gboolean             connected;
     GError              *connect_error;
+    gchar               *device_name;   /* BOTDEV's display name */
+    guint                device_renames;
 } Fx;
 
 /*
@@ -171,6 +173,52 @@ h_whoami(
     json = g_strdup_printf("{\"user_id\":\"%s\",\"device_id\":\"%s\"}",
                            parts[0], parts[1]);
     reply_json(msg, 200, json);
+}
+
+/* GET /devices: the bot's one device, with the name it was given. */
+static void
+h_devices(
+    MockHomeserver    *mock,
+    SoupServerMessage *msg,
+    const MockRequest *request,
+    gpointer           user_data
+){
+    Fx *fx = user_data;
+    g_autofree gchar *json = NULL;
+
+    (void)mock;
+    (void)request;
+    if (fx->device_name != NULL)
+        json = g_strdup_printf("{\"devices\":[{\"device_id\":\"%s\","
+                               "\"display_name\":\"%s\"}]}",
+                               BOT_DEVICE, fx->device_name);
+    else
+        json = g_strdup_printf("{\"devices\":[{\"device_id\":\"%s\"}]}",
+                               BOT_DEVICE);
+    reply_json(msg, 200, json);
+}
+
+/* PUT /devices/{id}: {"display_name": ...} */
+static void
+h_device_put(
+    MockHomeserver    *mock,
+    SoupServerMessage *msg,
+    const MockRequest *request,
+    gpointer           user_data
+){
+    Fx *fx = user_data;
+    g_autoptr(JsonParser) parser = json_parser_new();
+    JsonObject *body;
+
+    (void)mock;
+    g_assert_true(g_str_has_suffix(request->path, "/" BOT_DEVICE));
+    g_assert_true(json_parser_load_from_data(parser, request->body, -1, NULL));
+    body = json_node_get_object(json_parser_get_root(parser));
+    g_free(fx->device_name);
+    fx->device_name = g_strdup(json_object_get_string_member(body,
+                                                             "display_name"));
+    fx->device_renames++;
+    reply_json(msg, 200, "{}");
 }
 
 /* PUT /presence/{user}/status */
@@ -541,6 +589,11 @@ fx_new(void)
     mock_homeserver_add_handler(fx->server->mock, "POST",
                                 "/_matrix/media/v3/upload", h_upload, fx);
     mock_homeserver_add_handler(fx->server->mock, "GET",
+                                "/_matrix/client/v3/devices", h_devices, fx);
+    mock_homeserver_add_handler(fx->server->mock, "PUT",
+                                "/_matrix/client/v3/devices/*",
+                                h_device_put, fx);
+    mock_homeserver_add_handler(fx->server->mock, "GET",
                                 "/_matrix/client/v1/media/download/*",
                                 h_download, fx);
     return fx;
@@ -603,6 +656,7 @@ fx_free(Fx *fx)
     g_ptr_array_unref(fx->reactions);
     g_hash_table_unref(fx->media);
     g_free(fx->dir);
+    g_free(fx->device_name);
     g_clear_error(&fx->connect_error);
     if (current_fx == fx)
         current_fx = NULL;
@@ -1806,6 +1860,23 @@ share_with_all(MatrixCryptoMachine *machine)
     matrix_crypto_machine_set_policy(machine, policy);
 }
 
+/*
+ * An encrypted bot on the agent's crypto state under fx->dir, sharing
+ * with every device (Alice is not verified), as
+ * `encryption_share: all` would make it.
+ */
+static void
+enc_bot(Fx *fx)
+{
+    g_autoptr(MatrixCryptoPolicy) policy = matrix_crypto_policy_new();
+
+    matrix_crypto_policy_set_share_keys_with(policy, MATRIX_KEY_SHARE_ALL);
+    fx_bot(fx, TRUE);
+    lc_matrix_glib_channel_set_encryption(fx->bot, TRUE);
+    lc_matrix_glib_channel_set_crypto_policy(fx->bot, policy);
+    lc_matrix_glib_channel_set_state(fx->bot, fx->dir, "agent");
+}
+
 static EncFx *
 enc_fx_new(void)
 {
@@ -1817,10 +1888,7 @@ enc_fx_new(void)
     share_with_all(e->alice->machine);
     mock_e2ee_create_room(e->fx->server, E2EE_ROOM, members);
 
-    fx_bot(e->fx, TRUE);
-    lc_matrix_glib_channel_set_encryption(e->fx->bot, TRUE);
-    lc_matrix_glib_channel_set_key_share(e->fx->bot, MATRIX_KEY_SHARE_ALL);
-    lc_matrix_glib_channel_set_state(e->fx->bot, e->fx->dir, "agent");
+    enc_bot(e->fx);
     fx_connect(e->fx);
 
     e2ee_sync(e->alice);
@@ -1979,6 +2047,132 @@ test_e2ee_key_never_comes(void)
     enc_fx_free(e);
 }
 
+/* The bot's identity key as uploaded to the homeserver, or NULL. */
+static gchar *
+bot_identity_key(Fx *fx)
+{
+    JsonObject *users = fx->server->device_keys;
+    JsonObject *devices;
+    JsonObject *keys;
+
+    if (!json_object_has_member(users, BOT))
+        return NULL;
+    devices = json_object_get_object_member(users, BOT);
+    if (!json_object_has_member(devices, BOT_DEVICE))
+        return NULL;
+    keys = json_object_get_object_member(
+        json_object_get_object_member(devices, BOT_DEVICE), "keys");
+    return g_strdup(json_object_get_string_member(keys,
+                                                  "curve25519:" BOT_DEVICE));
+}
+
+/*
+ * An encrypted agent restarted against its real crypto state (#473)
+ * is the same device: same device id, same identity key, no new keys
+ * uploaded, and the room key it was given before the restart still
+ * opens what Alice wrote with it -- here a message she sent while the
+ * agent was stopped, which only the stored Megolm session can read.
+ * The stored sync position makes the first sync after the restart a
+ * normal one, so that message is handed on, not skipped as history.
+ * The device is named once, for the agent, and keeps the name.
+ *
+ * With the stub's memory stores (what this replaced) the restarted bot
+ * was a new identity with no room keys: this test fails there.
+ */
+static void
+test_e2ee_restart_keeps_device(void)
+{
+    EncFx *e = enc_fx_new();
+    g_autofree gchar *key_before = NULL;
+    g_autofree gchar *key_after = NULL;
+    g_autofree gchar *agent_dir = NULL;
+    guint uploads_before;
+    guint uploads_after;
+    guint i;
+
+    /* Named for its agent, once. */
+    PUMP_UNTIL(e->fx->device_name != NULL);
+    g_assert_cmpstr(e->fx->device_name, ==, "clawtilla (agent)");
+    g_assert_cmpuint(e->fx->device_renames, ==, 1);
+
+    /* The state is on disk, under the agent's directory. */
+    agent_dir = g_build_filename(e->fx->dir, "agents", "agent", "matrix",
+                                 NULL);
+    g_assert_true(g_file_test(agent_dir, G_FILE_TEST_IS_DIR));
+
+    key_before = bot_identity_key(e->fx);
+    g_assert_nonnull(key_before);
+
+    alice_send(e, "{\"msgtype\":\"m.text\",\"body\":\"@bot before\"}");
+    PUMP_UNTIL(e->fx->msgs->len == 1);
+    g_assert_cmpstr(lc_inbound_message_get_body(msg_at(e->fx, 0)), ==,
+                    "@bot before");
+
+    /* Stop the agent.  Its stores close on the crypto state's worker. */
+    lc_channel_disconnect_async(LC_CHANNEL(e->fx->bot), NULL, NULL, NULL);
+    g_clear_object(&e->fx->bot);
+    e->fx->connected = FALSE;
+    pump_for(100);
+
+    /* Alice writes while it is down, with the same room key. */
+    alice_send(e, "{\"msgtype\":\"m.text\",\"body\":"
+                  "\"@bot while you were away\"}");
+    uploads_before = 0;
+    for (i = 0; i < e->fx->server->mock->requests->len; i++) {
+        MockRequest *r = g_ptr_array_index(e->fx->server->mock->requests, i);
+
+        if (strstr(r->path, "/keys/upload") != NULL &&
+            g_strcmp0(caller_of(e->fx, r), BOT "|" BOT_DEVICE) == 0 &&
+            strstr(r->body, "device_keys") != NULL)
+            uploads_before++;
+    }
+    g_assert_cmpuint(uploads_before, >=, 1);
+
+    /* Start it again on the same state. */
+    enc_bot(e->fx);
+    fx_connect(e->fx);
+    PUMP_UNTIL(e->fx->msgs->len == 2);
+    g_assert_cmpstr(lc_inbound_message_get_body(msg_at(e->fx, 1)), ==,
+                    "@bot while you were away");
+
+    /* The same device: its identity key never changed, and it uploaded
+     * no new device keys. */
+    key_after = bot_identity_key(e->fx);
+    g_assert_cmpstr(key_after, ==, key_before);
+    uploads_after = 0;
+    for (i = 0; i < e->fx->server->mock->requests->len; i++) {
+        MockRequest *r = g_ptr_array_index(e->fx->server->mock->requests, i);
+
+        if (strstr(r->path, "/keys/upload") != NULL &&
+            g_strcmp0(caller_of(e->fx, r), BOT "|" BOT_DEVICE) == 0 &&
+            strstr(r->body, "device_keys") != NULL)
+            uploads_after++;
+    }
+    g_assert_cmpuint(uploads_after, ==, uploads_before);
+
+    /* It still talks to Alice: a reply she can read. */
+    {
+        g_autoptr(GError) error = NULL;
+        g_autoptr(MatrixEvent) last = NULL;
+        LcOutboundMessage *out;
+
+        out = lc_outbound_message_new("matrix", E2EE_ROOM, NULL,
+                                      "back again", NULL, NULL);
+        g_assert_true(bot_send(e->fx, out, &error));
+        g_assert_no_error(error);
+        lc_outbound_message_free(out);
+        e2ee_sync(e->alice);
+        e2ee_settle_one(e->alice);
+        last = last_event(e->alice);
+        g_assert_cmpstr(body_of_decrypted(last), ==, "back again");
+    }
+
+    /* Named already: no second rename. */
+    pump_for(200);
+    g_assert_cmpuint(e->fx->device_renames, ==, 1);
+    enc_fx_free(e);
+}
+
 /* Encryption needs the agent's state: refused without it. */
 static void
 test_e2ee_needs_state(void)
@@ -2134,6 +2328,8 @@ main(int argc, char *argv[])
     g_test_add_func("/mg-channel/e2ee/late-key", test_e2ee_late_key);
     g_test_add_func("/mg-channel/e2ee/key-never-comes",
                     test_e2ee_key_never_comes);
+    g_test_add_func("/mg-channel/e2ee/restart-keeps-device",
+                    test_e2ee_restart_keeps_device);
     g_test_add_func("/mg-channel/e2ee/needs-state", test_e2ee_needs_state);
     g_test_add_func("/mg-channel/e2ee/plaintext-never-sent",
                     test_plaintext_never_sent_to_encrypted_room);

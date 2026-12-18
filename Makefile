@@ -244,41 +244,35 @@ LIB_SOURCES = \
 # Object files
 LIB_OBJECTS = $(patsubst $(SRCDIR)/%.c,$(OBJDIR)/%.o,$(LIB_SOURCES))
 
-# The matrix-glib channel (VENTURE #472, MATRIX_GLIB=1 only).  These are
-# never in LIB_SOURCES: they go into an archive of their own that only the
-# libreclaw executable and the tests/test-mg-*.c suites link.
-MG_SOURCES = \
-	$(SRCDIR)/matrix-glib/lc-matrix-glib-channel.c \
-	$(SRCDIR)/matrix-glib/lc-matrix-crypto-state-stub.c
-MG_OBJECTS = $(patsubst $(SRCDIR)/%.c,$(OBJDIR)/%.o,$(MG_SOURCES))
-MG_STATIC = $(OUTDIR)/liblc-matrix-glib.a
-
-# lc-sqlite-database.c compiled a second time against SQLCipher's header,
-# for the executable: no object it links was compiled against one sqlite3.h
-# and runs on the other library.  As an object on the link line it is
-# taken before liblc's copy, which is then never pulled in.
-MG_SQLITE_OBJECT = $(OBJDIR)/matrix-glib/lc-sqlite-database-sqlcipher.o
-
-# Test files.  test-mg-*.c need matrix-glib and are built only with it.
-MG_TEST_SOURCES = $(wildcard $(TESTDIR)/test-mg-*.c)
-TEST_SOURCES = $(filter-out $(MG_TEST_SOURCES),$(wildcard $(TESTDIR)/test-*.c))
-ifeq ($(MATRIX_GLIB),1)
-TEST_SOURCES += $(MG_TEST_SOURCES)
-endif
-TEST_BINARIES = $(patsubst $(TESTDIR)/%.c,$(OUTDIR)/tests/%,$(TEST_SOURCES))
-MG_TEST_BINARIES = $(patsubst $(TESTDIR)/%.c,$(OUTDIR)/tests/%,$(MG_TEST_SOURCES))
-
-# End-to-end encrypted Matrix state (MATRIX_GLIB=1 only; see config.mk).
-# Its sources go into liblc-matrix-1.0.a, never into LIB_SOURCES, and its
-# tests live under tests/matrix/, outside the test-*.c wildcard above, so
-# with the flag off none of it is compiled.
+# Our Matrix code with end-to-end encryption (VENTURE #467, MATRIX_GLIB=1
+# only; see config.mk): the matrix-glib channel (#472) and the per-agent
+# crypto state it opens (#473).  One archive, liblc-matrix-1.0.a, never
+# part of LIB_SOURCES, the GIR or the installed headers; only the
+# libreclaw executable and the tests/matrix/ suites link it.  Its tests
+# live under tests/matrix/, outside the test-*.c wildcard below, so with
+# the flag off none of it is compiled.
 MATRIX_SOURCES = \
 	$(SRCDIR)/matrix/lc-matrix-crypto-util.c \
 	$(SRCDIR)/matrix/lc-matrix-secret-store-file.c \
-	$(SRCDIR)/matrix/lc-matrix-crypto-state.c
+	$(SRCDIR)/matrix/lc-matrix-crypto-state.c \
+	$(SRCDIR)/matrix/lc-matrix-glib-channel.c
 MATRIX_OBJECTS = $(patsubst $(SRCDIR)/%.c,$(OBJDIR)/%.o,$(MATRIX_SOURCES))
+
+# lc-sqlite-database.c compiled a second time against SQLCipher's header,
+# for every MATRIX_LINK: no object linked there was compiled against one
+# sqlite3.h and runs on the other library.  It stays a loose object, ahead
+# of the archive group, and not a member of liblc-matrix-1.0.a: a loose
+# object is always linked, so liblc's own lc-sqlite-database.o is never
+# pulled in, whereas inside the group the linker could take either copy
+# first, depending on which archive asked for the symbol.
+MATRIX_SQLITE_OBJECT = $(OBJDIR)/matrix/lc-sqlite-database-sqlcipher.o
+
 MATRIX_TEST_SOURCES = $(wildcard $(TESTDIR)/matrix/test-*.c)
 MATRIX_TEST_BINARIES = $(patsubst $(TESTDIR)/matrix/%.c,$(OUTDIR)/tests/%,$(MATRIX_TEST_SOURCES))
+
+# Test files
+TEST_SOURCES = $(wildcard $(TESTDIR)/test-*.c)
+TEST_BINARIES = $(patsubst $(TESTDIR)/%.c,$(OUTDIR)/tests/%,$(TEST_SOURCES))
 ifeq ($(MATRIX_GLIB),1)
 TEST_BINARIES += $(MATRIX_TEST_BINARIES)
 endif
@@ -636,33 +630,6 @@ all:
 deps-static: $(AI_GLIB_STATIC) $(YAML_GLIB_STATIC) $(PODOMATION_STATIC) $(MCP_GLIB_STATIC) $(HTMX_GLIB_STATIC) \
              $(if $(filter 1,$(MATRIX_GLIB)),$(MATRIX_GLIB_STATIC))
 
-# matrix-glib builds its orm-glib and vodozemac shim archives itself.  No
-# GIR, no MatrixRTC: the channel needs neither.
-$(MATRIX_GLIB_STATIC):
-	@if [ ! -f $(MATRIX_GLIB_DIR)/Makefile ]; then \
-	    echo "MATRIX_GLIB=1 needs $(MATRIX_GLIB_DIR): git submodule update --init --recursive $(MATRIX_GLIB_DIR)" >&2; \
-	    exit 1; \
-	fi
-	$(MAKE) -C $(MATRIX_GLIB_DIR) all DEBUG=0 ASAN=0 UBSAN=0 GIR=0 RTC=0
-
-$(MG_OBJECTS): private CFLAGS += $(MATRIX_GLIB_CFLAGS)
-$(MG_OBJECTS) $(MG_SQLITE_OBJECT): | $(LIB_STATIC) $(OBJDIR)/matrix-glib
-
-$(OBJDIR)/matrix-glib:
-	mkdir -p $@
-
-$(MG_SQLITE_OBJECT): $(SRCDIR)/db/lc-sqlite-database.c
-	$(CC) $(MATRIX_GLIB_SQLCIPHER_CFLAGS) $(CFLAGS) -c $< -o $@
-
-$(MG_STATIC): $(MG_OBJECTS)
-	$(AR) rcs $@ $(MG_OBJECTS)
-
-# The executable's libraries when MATRIX_GLIB=1, in the order the design
-# doc gives: the archives in one group (they call each other both ways),
-# then SQLCipher, then everything else.
-MG_EXE_LIBS = -Wl,--start-group $(MG_STATIC) $(LIB_STATIC) $(MATRIX_GLIB_ARCHIVES) -Wl,--end-group \
-	$(MATRIX_GLIB_SQLCIPHER_LIBS) $(PODOMATION_HOST_LIBS) $(MATRIX_GLIB_EXE_LDFLAGS)
-
 # Phase 2: pod-modules runs on its own (see the pod-modules recipe) so that
 # podomation's fragile module sub-builds do not race against the sibling
 # dependency builds of phase 1 or libreclaw's compilation in phase 3.
@@ -689,7 +656,13 @@ $(OUTDIR)/lc-version.h: $(SRCDIR)/lc-version.h.in config.mk | $(OUTDIR)
 
 # matrix-glib and what it links (orm-glib with SQLCipher, the vodozemac
 # shim), built by one recipe: a grouped target, so -j never runs it twice.
+# No GIR, no MatrixRTC: the channel needs neither.
 $(MATRIX_GLIB_STATIC) $(MATRIX_ORM_GLIB_STATIC) $(MATRIX_MVZ_STATIC) &:
+	@if [ ! -f $(MATRIX_GLIB_DIR)/Makefile ] || [ ! -f $(MATRIX_ORM_GLIB_DIR)/Makefile ]; then \
+	    echo "MATRIX_GLIB=1 needs $(MATRIX_GLIB_DIR) and its submodules:" \
+	         "git submodule update --init --recursive $(MATRIX_GLIB_DIR)" >&2; \
+	    exit 1; \
+	fi
 	@echo "Building bundled matrix-glib..."
 	$(MAKE) --no-print-directory -C $(MATRIX_GLIB_DIR) $(MATRIX_GLIB_MAKEVARS) \
 		deps build/release/libmatrix-glib-1.0.a
@@ -701,23 +674,39 @@ $(MATRIX_OBJECTS): $(OBJDIR)/%.o: $(SRCDIR)/%.c $(MATRIX_GLIB_STATIC) | $(LIB_ST
 	@mkdir -p $(@D)
 	$(CC) $(CFLAGS) $(MATRIX_GLIB_CFLAGS) -c $< -o $@
 
+# liblc's SQLite backend again, against SQLCipher's sqlite3.h (see
+# MATRIX_SQLITE_OBJECT above).  SQLCipher's include directory comes first.
+$(MATRIX_SQLITE_OBJECT): $(SRCDIR)/db/lc-sqlite-database.c | $(LIB_STATIC)
+	@mkdir -p $(@D)
+	$(CC) $(MATRIX_SQLCIPHER_CFLAGS) $(CFLAGS) -c $< -o $@
+
 $(MATRIX_LIB_STATIC): $(MATRIX_OBJECTS) | $(OUTDIR)
 	@echo "Creating matrix library..."
 	@rm -f $@
 	$(AR) rcs $@ $(MATRIX_OBJECTS)
 
-# Tests of the matrix code: linked with $(MATRIX_LINK) first, so SQLCipher
-# is the process's SQLite, exactly as in the libreclaw executable.
-$(MATRIX_TEST_BINARIES): $(OUTDIR)/tests/%: $(TESTDIR)/matrix/%.c $(MATRIX_LIB_STATIC) \
-                         $(MATRIX_GLIB_STATIC) $(LIB_STATIC) $(LR_CRISPY_STATIC) | $(OUTDIR)/tests
-	$(CC) $(CFLAGS) $(MATRIX_GLIB_CFLAGS) -I$(SRCDIR) -DBUILD_OUTDIR='"$(OUTDIR)"' \
-		$< -o $@ $(MATRIX_LINK) $(LIB_STATIC) $(PODOMATION_HOST_LIBS) $(LDFLAGS)
+# Everything MATRIX_LINK names, as prerequisites: a rebuilt archive
+# relinks the executable and the suites (the rules.mk rule's reasoning).
+MATRIX_LINK_DEPS = $(MATRIX_SQLITE_OBJECT) $(MATRIX_LIB_STATIC) $(LIB_STATIC) \
+                   $(MATRIX_GLIB_STATIC) $(MATRIX_ORM_GLIB_STATIC) $(MATRIX_MVZ_STATIC) \
+                   $(AI_GLIB_STATIC) $(YAML_GLIB_STATIC) $(PODOMATION_STATIC) \
+                   $(LR_CRISPY_STATIC) $(MCP_GLIB_STATIC) $(HTMX_GLIB_STATIC)
+
+# The suites of the matrix code link exactly what the executable links
+# (MATRIX_LINK, SQLCipher as the process's SQLite) and also see
+# matrix-glib's test mocks and private headers (MATRIX_TEST_CFLAGS).
+$(MATRIX_TEST_BINARIES): $(OUTDIR)/tests/%: $(TESTDIR)/matrix/%.c $(MATRIX_LINK_DEPS) | $(OUTDIR)/tests
+	$(CC) $(CFLAGS) $(MATRIX_GLIB_CFLAGS) $(MATRIX_TEST_CFLAGS) \
+		-I$(SRCDIR) -DBUILD_OUTDIR='"$(OUTDIR)"' \
+		$< $(MATRIX_SQLITE_OBJECT) -o $@ $(MATRIX_LINK)
+
+# Compiled against the SQLCipher header, like the object it probes.
+$(OUTDIR)/tests/test-matrix-sqlcipher: private CFLAGS += $(MATRIX_SQLCIPHER_CFLAGS)
 
 .PHONY: matrix
 matrix: $(MATRIX_LIB_STATIC)
 
 ifeq ($(MATRIX_GLIB),1)
-deps-static: $(MATRIX_GLIB_STATIC)
 all-impl: $(MATRIX_LIB_STATIC)
 endif
 
@@ -759,28 +748,15 @@ $(DEFAULT_CONFIG_H): $(DEFAULT_CONFIG_SRC) | $(OUTDIR)
 
 ifeq ($(MATRIX_GLIB),1)
 # With the matrix-glib channel: main() installs its factory, and the link
-# line is MG_EXE_LIBS (SQLCipher in place of SQLite; see config.mk).
-$(BIN_TARGET): $(CLI_SOURCES) $(LIB_STATIC) $(MG_STATIC) $(MG_SQLITE_OBJECT) $(MATRIX_GLIB_STATIC) $(LR_CRISPY_STATIC) $(DEFAULT_CONFIG_H) | $(OUTDIR) $(OUTDIR)/lc-version.h $(PODOMATION_VERSION_H)
+# line is MATRIX_LINK (SQLCipher in place of SQLite; see config.mk).
+$(BIN_TARGET): $(CLI_SOURCES) $(MATRIX_LINK_DEPS) $(DEFAULT_CONFIG_H) | $(OUTDIR) $(OUTDIR)/lc-version.h $(PODOMATION_VERSION_H)
 	@echo "Building CLI binary (matrix-glib, SQLCipher)..."
-	$(CC) $(CFLAGS) $(MATRIX_GLIB_CFLAGS) -I$(SRCDIR) $(CLI_SOURCES) $(MG_SQLITE_OBJECT) -o $@ $(MG_EXE_LIBS)
+	$(CC) $(CFLAGS) $(MATRIX_GLIB_CFLAGS) -I$(SRCDIR) $(CLI_SOURCES) $(MATRIX_SQLITE_OBJECT) -o $@ $(MATRIX_LINK)
 else
 $(BIN_TARGET): $(CLI_SOURCES) $(LIB_STATIC) $(LR_CRISPY_STATIC) $(DEFAULT_CONFIG_H) | $(OUTDIR) $(OUTDIR)/lc-version.h $(PODOMATION_VERSION_H)
 	@echo "Building CLI binary..."
 	$(CC) $(CFLAGS) -I$(SRCDIR) $(CLI_SOURCES) -o $@ $(LIB_STATIC) $(PODOMATION_HOST_LIBS) $(LDFLAGS)
 endif
-
-# The matrix-glib suites link exactly what the executable links, and see
-# matrix-glib's test mocks and private headers (its tests/ directory and
-# MATRIX_COMPILATION, as its own suites are built).
-$(MG_TEST_BINARIES): $(OUTDIR)/tests/%: $(TESTDIR)/%.c $(LIB_STATIC) $(MG_STATIC) $(MG_SQLITE_OBJECT) $(MATRIX_GLIB_STATIC) \
-                     $(AI_GLIB_STATIC) $(YAML_GLIB_STATIC) $(PODOMATION_STATIC) \
-                     $(LR_CRISPY_STATIC) $(MCP_GLIB_STATIC) $(HTMX_GLIB_STATIC) | $(OUTDIR)/tests
-	$(CC) $(CFLAGS) $(MATRIX_GLIB_CFLAGS) -I$(MATRIX_GLIB_DIR)/tests -DMATRIX_COMPILATION \
-		-I$(SRCDIR) -DBUILD_OUTDIR='"$(OUTDIR)"' \
-		$< $(MG_SQLITE_OBJECT) -o $@ $(MG_EXE_LIBS)
-
-# Compiled against the SQLCipher header, like the object it probes.
-$(OUTDIR)/tests/test-mg-sqlcipher: private CFLAGS += $(MATRIX_GLIB_SQLCIPHER_CFLAGS)
 
 # A guard on the link order (docs/design/sqlcipher-sqlite.org): SQLCipher in
 # the executable's NEEDED list, ahead of any plain SQLite.  `make test` runs
@@ -873,6 +849,7 @@ test: $(BIN_TARGET) $(TEST_BINARIES) pod-modules
 	@bash $(TESTDIR)/test-emoji-table.sh || exit 1
 	@LC_BUILD_DIR=$(OUTDIR) bash $(TESTDIR)/test-embedded-no-matrix-glib.sh || exit 1
 	@if [ "$(MATRIX_GLIB)" = 1 ]; then bash $(TESTDIR)/test-link-order.sh $(BIN_TARGET) || exit 1; fi
+	@if [ "$(MATRIX_GLIB)" = 1 ]; then bash $(TESTDIR)/test-matrix-forget.sh $(BIN_TARGET) || exit 1; fi
 	@rc=0; LC_BUILD_DIR=$(OUTDIR) LC_POD_MODULE_DIR=$(abspath $(OUTDIR)/modules) \
 		bash $(TESTDIR)/test-pod-module-symbols.sh || rc=$$?; \
 		if [ "$$rc" -eq 77 ]; then echo "test-pod-module-symbols.sh skipped (exit 77)"; \

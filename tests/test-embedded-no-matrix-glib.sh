@@ -41,13 +41,20 @@ bad=0
 # Global symbols only (defined: an upper-case type; wanted: U).  Static
 # helpers that happen to start with matrix_ in the libsoup channel are
 # local (t) and are not references to anything.
-forbidden='^(matrix_|lc_matrix_glib_|lc_matrix_crypto_state_|orm_|mvz_|sqlite3_key|sqlite3_rekey|sqlcipher_)'
+#
+# Every lc_matrix_* symbol is liblc-matrix-1.0.a's (src/matrix/: the
+# channel, the crypto state, the secret store and their helpers) except
+# the two families liblc itself owns: the libsoup channel
+# (lc_matrix_channel_*) and the backend seam (lc_matrix_backend_*).
+forbidden='^(matrix_|lc_matrix_|orm_|mvz_|sqlite3_key|sqlite3_rekey|sqlcipher_)'
+allowed='^lc_matrix_(channel|backend)_'
 
 check_symbols () {
     local file="${1}"
     local hits
 
-    hits=$(nm -g "${file}" 2>/dev/null | awk 'NF >= 2 { print $NF }' | grep -E "${forbidden}" | sort -u || true)
+    hits=$(nm -g "${file}" 2>/dev/null | awk 'NF >= 2 { print $NF }' \
+           | grep -E "${forbidden}" | grep -Ev "${allowed}" | sort -u || true)
     if [[ -n "${hits}" ]]
     then
         echo "test-embedded-no-matrix-glib: FAIL: ${file} names:" >&2

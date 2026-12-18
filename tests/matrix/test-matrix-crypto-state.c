@@ -803,43 +803,82 @@ test_secret_store(
     }
 }
 
-/* The key-sharing policy: strict unless the config turns it off. */
+/* Loads @yaml as an agent config file under @dir. */
+static LcConfig *
+policy_config(
+    const gchar *dir,
+    const gchar *name,
+    const gchar *yaml
+){
+    g_autofree gchar *path = NULL;
+    g_autoptr(LcConfig) config = NULL;
+    g_autoptr(GError) error = NULL;
+
+    path = g_build_filename(dir, name, NULL);
+    g_assert_true(g_file_set_contents(path, yaml, -1, NULL));
+    config = lc_config_new();
+    g_assert_true(lc_config_load_from_path(config, path, &error));
+    g_assert_no_error(error);
+    return g_steal_pointer(&config);
+}
+
+/*
+ * The key-sharing policy: one key, channels.matrix.encryption_share.
+ * Strict (verified only) when unset; cross_signed and all widen it and
+ * are not cancelled by the blacklist switch; a typo is refused.
+ */
 static void
 test_policy_from_config(
     Fixture       *fx,
     gconstpointer  data
 ){
     g_autoptr(MatrixCryptoPolicy) def = NULL;
-    g_autoptr(MatrixCryptoPolicy) off = NULL;
     g_autoptr(MatrixCryptoPolicy) unset = NULL;
-    g_autoptr(LcConfig) cfg_off = NULL;
+    g_autoptr(MatrixCryptoPolicy) cross = NULL;
+    g_autoptr(MatrixCryptoPolicy) all = NULL;
+    g_autoptr(MatrixCryptoPolicy) bad = NULL;
     g_autoptr(LcConfig) cfg_unset = NULL;
+    g_autoptr(LcConfig) cfg_cross = NULL;
+    g_autoptr(LcConfig) cfg_all = NULL;
+    g_autoptr(LcConfig) cfg_bad = NULL;
     g_autoptr(GError) error = NULL;
-    g_autofree gchar *path_off = NULL;
-    g_autofree gchar *path_unset = NULL;
 
-    def = lc_matrix_crypto_state_policy_from_config(NULL);
-    g_assert_true(matrix_crypto_policy_get_blacklist_unverified(def));
-    g_assert_cmpint(matrix_crypto_policy_get_share_keys_with(def), ==, MATRIX_KEY_SHARE_VERIFIED);
+    (void)data;
 
-    path_unset = g_build_filename(fx->state_dir, "unset.yaml", NULL);
-    g_assert_true(g_file_set_contents(path_unset,
-                                      "channels:\n  matrix:\n    enabled: false\n", -1, NULL));
-    cfg_unset = lc_config_new();
-    g_assert_true(lc_config_load_from_path(cfg_unset, path_unset, &error));
+    def = lc_matrix_crypto_state_policy_from_config(NULL, &error);
     g_assert_no_error(error);
-    unset = lc_matrix_crypto_state_policy_from_config(cfg_unset);
+    g_assert_cmpint(matrix_crypto_policy_get_share_keys_with(def), ==, MATRIX_KEY_SHARE_VERIFIED);
+    g_assert_true(matrix_crypto_policy_get_blacklist_unverified(def));
+
+    cfg_unset = policy_config(fx->state_dir, "unset.yaml",
+                              "channels:\n  matrix:\n    enabled: false\n");
+    unset = lc_matrix_crypto_state_policy_from_config(cfg_unset, &error);
+    g_assert_no_error(error);
+    g_assert_cmpint(matrix_crypto_policy_get_share_keys_with(unset), ==, MATRIX_KEY_SHARE_VERIFIED);
     g_assert_true(matrix_crypto_policy_get_blacklist_unverified(unset));
 
-    path_off = g_build_filename(fx->state_dir, "off.yaml", NULL);
-    g_assert_true(g_file_set_contents(path_off,
-                                      "channels:\n  matrix:\n    enabled: false\n"
-                                      "    " LC_MATRIX_CRYPTO_POLICY_KEY ": false\n", -1, NULL));
-    cfg_off = lc_config_new();
-    g_assert_true(lc_config_load_from_path(cfg_off, path_off, &error));
+    cfg_cross = policy_config(fx->state_dir, "cross.yaml",
+                              "channels:\n  matrix:\n    enabled: false\n"
+                              "    " LC_MATRIX_CRYPTO_POLICY_KEY ": cross_signed\n");
+    cross = lc_matrix_crypto_state_policy_from_config(cfg_cross, &error);
     g_assert_no_error(error);
-    off = lc_matrix_crypto_state_policy_from_config(cfg_off);
-    g_assert_false(matrix_crypto_policy_get_blacklist_unverified(off));
+    g_assert_cmpint(matrix_crypto_policy_get_share_keys_with(cross), ==, MATRIX_KEY_SHARE_CROSS_SIGNED);
+    g_assert_false(matrix_crypto_policy_get_blacklist_unverified(cross));
+
+    cfg_all = policy_config(fx->state_dir, "all.yaml",
+                            "channels:\n  matrix:\n    enabled: false\n"
+                            "    " LC_MATRIX_CRYPTO_POLICY_KEY ": all\n");
+    all = lc_matrix_crypto_state_policy_from_config(cfg_all, &error);
+    g_assert_no_error(error);
+    g_assert_cmpint(matrix_crypto_policy_get_share_keys_with(all), ==, MATRIX_KEY_SHARE_ALL);
+    g_assert_false(matrix_crypto_policy_get_blacklist_unverified(all));
+
+    cfg_bad = policy_config(fx->state_dir, "bad.yaml",
+                            "channels:\n  matrix:\n    enabled: false\n"
+                            "    " LC_MATRIX_CRYPTO_POLICY_KEY ": everybody\n");
+    bad = lc_matrix_crypto_state_policy_from_config(cfg_bad, &error);
+    g_assert_null(bad);
+    g_assert_error(error, LC_ERROR, LC_ERROR_CONFIG_INVALID);
 }
 
 /* Two opens of one agent racing on first use agree on one key. */
