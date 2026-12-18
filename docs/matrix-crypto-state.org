@@ -49,7 +49,10 @@ Fedora packages needed on top of libreclaw's own: =sqlcipher-devel= (=sqlcipher=
         key-check                          0600, sealed fixed text: refuses a wrong key at open
         <64 hex>.secret                    0600, one sealed secret each
     recovery-key                           0600, only after a cross-signing bootstrap
+    lock                                   0600, flock(2)ed by the process that has the state open; holds its pid
 #+end_example
+
+=lock= keeps the state to one process (VENTURE #595): the agent and =libreclaw matrix-verify= on one state would each move the Olm and Megolm ratchets under the other. Opening the state (on its worker, before anything is read) opens =lock= like every other file here and takes =flock(LOCK_EX | LOCK_NB)=; a held lock fails the open at once with =G_IO_ERROR_BUSY= -- "in use by another process (pid N) ... Stop the agent" -- and never waits. The holder writes its pid into the file. =flock= locks belong to the open file, so a second open in the same process is refused too; the lock is released on the close worker after the stores are dropped, so an in-process reopen (which waits for that close) gets it.
 
 =recovery-key= is the secret-storage recovery key a cross-signing bootstrap made (VENTURE #595; [[file:matrix-glib-channel.org::*Cross-signing and the recovery key][matrix-glib-channel.org]]): one line, in the clear, for the operator --- it is what restores the agent's cross-signing identity on another device, so it is kept beside the state it unlocks, readable by this user only, and goes with it on =matrix-forget=. Nothing in libreclaw reads it back.
 

@@ -29,6 +29,7 @@
 
 #include <glib/gstdio.h>
 #include <signal.h>
+#include <stdarg.h>
 #include <string.h>
 
 #define BOT        "@bot:example.org"
@@ -3505,6 +3506,9 @@ test_verify_outgoing(void)
     ver_fx_free(vf);
 }
 
+/* The password the UIA route takes. */
+static const gchar *expected_password = "hunter2";
+
 /* The user-interactive auth a real homeserver asks for: the password. */
 static void
 h_device_signing_password(
@@ -3527,7 +3531,7 @@ h_device_signing_password(
                   "m.login.password") != 0 ||
         g_strcmp0(json_object_get_string_member_with_default(auth, "password",
                                                              ""),
-                  "hunter2") != 0 ||
+                  expected_password) != 0 ||
         g_strcmp0(json_object_get_string_member_with_default(auth, "session",
                                                              ""),
                   "uia-pw") != 0) {
@@ -3735,6 +3739,64 @@ test_verify_signs_their_identity(void)
     ver_fx_free(vf);
 }
 
+/* How many distinct flows the bot reported in @state. */
+static guint
+flows_in(
+    VerFx               *vf,
+    LcVerificationState  state
+){
+    g_autoptr(GHashTable) ids = g_hash_table_new(g_str_hash, g_str_equal);
+    guint i;
+
+    for (i = 0; i < vf->flows->len; i++) {
+        LcVerification *v = g_ptr_array_index(vf->flows, i);
+
+        if (lc_verification_get_state(v) == state)
+            g_hash_table_add(ids, (gpointer)lc_verification_get_id(v));
+    }
+    return g_hash_table_size(ids);
+}
+
+/*
+ * One sender cannot take every slot (VENTURE #595 review): Alice asks
+ * three times at once; two become decision cards, the third is cancelled
+ * and never reaches the operator.
+ */
+static void
+test_verify_per_sender_cap(void)
+{
+    VerFx *vf = ver_fx_new(FALSE);
+    g_autoptr(MatrixVerificationRequest) r1 = NULL;
+    g_autoptr(MatrixVerificationRequest) r2 = NULL;
+    g_autoptr(MatrixVerificationRequest) r3 = NULL;
+    g_autoptr(GError) error = NULL;
+
+    r1 = matrix_crypto_machine_request_device_verification(
+        vf->e->alice->machine, BOT, BOT_DEVICE, &error);
+    g_assert_no_error(error);
+    ALICE_UNTIL(vf, flows_in(vf, LC_VERIFICATION_STATE_REQUESTED) == 1);
+    r2 = matrix_crypto_machine_request_device_verification(
+        vf->e->alice->machine, BOT, BOT_DEVICE, &error);
+    g_assert_no_error(error);
+    ALICE_UNTIL(vf, flows_in(vf, LC_VERIFICATION_STATE_REQUESTED) == 2);
+    r3 = matrix_crypto_machine_request_device_verification(
+        vf->e->alice->machine, BOT, BOT_DEVICE, &error);
+    g_assert_no_error(error);
+    ALICE_UNTIL(vf, matrix_verification_request_get_state(r3) ==
+                    MATRIX_VERIFICATION_STATE_CANCELLED);
+    pump_for(200);
+    g_assert_cmpuint(flows_in(vf, LC_VERIFICATION_STATE_REQUESTED), ==, 2);
+    {
+        g_autoptr(GPtrArray) open = lc_device_verifier_list_verifications(
+            bot_verifier(vf));
+
+        g_assert_cmpuint(open->len, ==, 2);
+    }
+    g_assert_cmpint(matrix_verification_request_get_state(r1), ==,
+                    MATRIX_VERIFICATION_STATE_REQUESTED);
+    ver_fx_free(vf);
+}
+
 /* What the CLI printed so far, read without blocking the loop. */
 typedef struct {
     GInputStream *out;
@@ -3776,33 +3838,43 @@ cli_answer(
     g_assert_no_error(error);
 }
 
-/*
- * `libreclaw matrix-verify` end to end: the real executable, on the
- * agent's configuration, against the mock homeserver.  It waits; Alice
- * asks; it shows who and takes "y"; it prints the seven emoji Alice sees,
- * by name, and takes "y"; both confirm and it exits 0.  The agent,
- * started afterwards on the same state, trusts Alice's device: the run
- * wrote its verdict to disk before it exited.
- */
-static void
-test_verify_cli(void)
+/* A run of `libreclaw matrix-verify`, and the Alice that talks to it. */
+typedef struct {
+    VerFx       *vf;
+    GSubprocess *proc;
+    CliOut       out;
+    gchar       *config;
+} Cli;
+
+/* The agent's configuration for the CLI: state under the fixture's dir,
+ * the strict policy, the mock homeserver. */
+static gchar *
+cli_config(Fx *fx)
 {
-    VerFx *vf = g_new0(VerFx, 1);
-    const gchar *members[] = { ALICE, BOT, NULL };
-    g_autofree gchar *config = NULL;
     g_autofree gchar *yaml = NULL;
-    g_autoptr(GSubprocess) proc = NULL;
-    g_autoptr(GError) error = NULL;
-    g_auto(GStrv) names = NULL;
-    const gchar *bin;
-    CliOut co = { NULL, NULL, FALSE };
-    guint i;
+    gchar *config = g_build_filename(fx->dir, "agent.yaml", NULL);
 
-    bin = g_getenv("LC_TEST_LIBRECLAW");
-    if (bin == NULL)
-        bin = "build/release/libreclaw";
-    g_assert_true(g_file_test(bin, G_FILE_TEST_IS_EXECUTABLE));
+    yaml = g_strdup_printf(
+        "agent:\n  name: agent\nai:\n  model: sonnet\n"
+        "session:\n  persist_dir: \"%s\"\n"
+        "channels:\n  matrix:\n    enabled: true\n"
+        "    homeserver: \"%s\"\n"
+        "    user_id: \"" BOT "\"\n    access_token: " BOT_TOKEN "\n"
+        "    encryption: true\n    encryption_accept: verified\n",
+        fx->dir, mock_homeserver_get_url(fx->server->mock));
+    g_assert_true(g_file_set_contents(config, yaml, -1, NULL));
+    return config;
+}
 
+/* Alice in a room with the bot's account, which nothing runs yet. */
+static Cli *
+cli_fx_new(void)
+{
+    Cli *c = g_new0(Cli, 1);
+    const gchar *members[] = { ALICE, BOT, NULL };
+    VerFx *vf;
+
+    vf = c->vf = g_new0(VerFx, 1);
     vf->flows = g_ptr_array_new_with_free_func(g_object_unref);
     vf->e = g_new0(EncFx, 1);
     vf->e->fx = fx_new();
@@ -3814,76 +3886,315 @@ test_verify_cli(void)
     e2ee_settle_one(vf->e->alice);
     g_signal_connect(vf->e->alice->machine, "verification-request",
                      G_CALLBACK(on_alice_request), vf);
+    c->config = cli_config(vf->e->fx);
+    c->out.text = g_string_new(NULL);
+    return c;
+}
 
-    config = g_build_filename(vf->e->fx->dir, "agent.yaml", NULL);
-    yaml = g_strdup_printf(
-        "agent:\n  name: agent\nai:\n  model: sonnet\n"
-        "session:\n  persist_dir: \"%s\"\n"
-        "channels:\n  matrix:\n    enabled: true\n"
-        "    homeserver: \"%s\"\n"
-        "    user_id: \"" BOT "\"\n    access_token: " BOT_TOKEN "\n"
-        "    encryption: true\n    encryption_accept: verified\n",
-        vf->e->fx->dir, mock_homeserver_get_url(vf->e->fx->server->mock));
-    g_assert_true(g_file_set_contents(config, yaml, -1, NULL));
+/* Starts `libreclaw matrix-verify -c CONFIG ARGS...` (NULL-terminated). */
+static void
+cli_start(
+    Cli         *c,
+    const gchar *first_arg,
+    ...
+){
+    g_autoptr(GPtrArray) argv = g_ptr_array_new();
+    g_autoptr(GError) error = NULL;
+    const gchar *bin;
+    const gchar *arg;
+    va_list ap;
 
-    proc = g_subprocess_new(G_SUBPROCESS_FLAGS_STDIN_PIPE |
-                            G_SUBPROCESS_FLAGS_STDOUT_PIPE |
-                            G_SUBPROCESS_FLAGS_STDERR_SILENCE, &error,
-                            bin, "matrix-verify", "-c", config, NULL);
+    bin = g_getenv("LC_TEST_LIBRECLAW");
+    if (bin == NULL)
+        bin = "build/release/libreclaw";
+    g_assert_true(g_file_test(bin, G_FILE_TEST_IS_EXECUTABLE));
+
+    g_ptr_array_add(argv, (gpointer)bin);
+    g_ptr_array_add(argv, (gpointer)"matrix-verify");
+    g_ptr_array_add(argv, (gpointer)"-c");
+    g_ptr_array_add(argv, c->config);
+    va_start(ap, first_arg);
+    for (arg = first_arg; arg != NULL; arg = va_arg(ap, const gchar *))
+        g_ptr_array_add(argv, (gpointer)arg);
+    va_end(ap);
+    g_ptr_array_add(argv, NULL);
+
+    c->proc = g_subprocess_newv((const gchar *const *)argv->pdata,
+                                G_SUBPROCESS_FLAGS_STDIN_PIPE |
+                                G_SUBPROCESS_FLAGS_STDOUT_PIPE |
+                                G_SUBPROCESS_FLAGS_STDERR_MERGE, &error);
     g_assert_no_error(error);
-    co.out = g_subprocess_get_stdout_pipe(proc);
-    co.text = g_string_new(NULL);
-    g_input_stream_read_bytes_async(co.out, 4096, G_PRIORITY_DEFAULT, NULL,
-                                    on_cli_bytes, &co);
+    c->out.out = g_subprocess_get_stdout_pipe(c->proc);
+    g_input_stream_read_bytes_async(c->out.out, 4096, G_PRIORITY_DEFAULT,
+                                    NULL, on_cli_bytes, &c->out);
+}
 
-    PUMP_UNTIL(strstr(co.text->str, "Waiting for somebody") != NULL ||
-               co.eof);
-    g_assert_false(co.eof);
+/* Waits for the CLI to exit; returns its status. */
+static gint
+cli_wait(Cli *c)
+{
+    g_autoptr(GAsyncResult) waited = NULL;
 
-    /* Alice sees the agent's device, and asks. */
-    ALICE_UNTIL(vf, (device_query_keys(vf->e->alice, BOT),
+    g_subprocess_wait_async(c->proc, NULL, mock_store_result, &waited);
+    PUMP_UNTIL(waited != NULL);
+    g_assert_true(g_subprocess_wait_finish(c->proc, waited, NULL));
+    PUMP_UNTIL(c->out.eof);
+    g_assert_true(g_subprocess_get_if_exited(c->proc));
+    return g_subprocess_get_exit_status(c->proc);
+}
+
+static gboolean
+cli_said(
+    Cli         *c,
+    const gchar *text
+){
+    return strstr(c->out.text->str, text) != NULL;
+}
+
+static void
+cli_free(Cli *c)
+{
+    g_clear_object(&c->proc);
+    g_string_free(c->out.text, TRUE);
+    g_free(c->config);
+    ver_fx_free(c->vf);
+    g_free(c);
+}
+
+/* The CLI is up (connected, waiting) and @device knows its device. */
+static void
+cli_until_waiting(
+    Cli        *c,
+    E2eeDevice *device
+){
+    VerFx *vf = c->vf;
+
+    PUMP_UNTIL(cli_said(c, "Waiting for somebody") || c->out.eof);
+    g_assert_false(c->out.eof);
+    ALICE_UNTIL(vf, (device_query_keys(device, BOT),
                      matrix_crypto_machine_get_device(
-                         vf->e->alice->machine, BOT, BOT_DEVICE) != NULL));
-    vf->alice_req = matrix_crypto_machine_request_device_verification(
-        vf->e->alice->machine, BOT, BOT_DEVICE, &error);
-    g_assert_no_error(error);
+                         device->machine, BOT, BOT_DEVICE) != NULL));
+}
 
-    ALICE_UNTIL(vf, strstr(co.text->str, "Accept? [y/N]") != NULL);
-    g_assert_nonnull(strstr(co.text->str, ALICE " (device ALICEDEV)"));
-    cli_answer(proc, "y\n");
+/* Both compare and confirm, through the CLI on the agent's side. */
+static void
+cli_compare_and_confirm(Cli *c)
+{
+    VerFx *vf = c->vf;
+    g_autoptr(GError) error = NULL;
+    g_auto(GStrv) names = NULL;
+    guint i;
 
-    ALICE_UNTIL(vf, strstr(co.text->str, "Do they match?") != NULL &&
+    ALICE_UNTIL(vf, cli_said(c, "Do they match?") &&
                     alice_state(vf) ==
                         MATRIX_VERIFICATION_STATE_KEYS_EXCHANGED);
     names = matrix_verification_request_get_sas_emoji_descriptions(
         vf->alice_req);
     for (i = 0; names[i] != NULL; i++)
-        g_assert_nonnull(strstr(co.text->str, names[i]));
-    cli_answer(proc, "y\n");
+        g_assert_true(cli_said(c, names[i]));
+    cli_answer(c->proc, "y\n");
     g_assert_true(matrix_verification_request_confirm_sas(vf->alice_req,
                                                           &error));
     g_assert_no_error(error);
-
     ALICE_UNTIL(vf, alice_state(vf) == MATRIX_VERIFICATION_STATE_DONE &&
-                    co.eof);
-    {
-        g_autoptr(GAsyncResult) waited = NULL;
+                    c->out.eof);
+}
 
-        g_subprocess_wait_async(proc, NULL, mock_store_result, &waited);
-        PUMP_UNTIL(waited != NULL);
-        g_assert_true(g_subprocess_wait_finish(proc, waited, NULL));
-    }
-    g_assert_true(g_subprocess_get_if_exited(proc));
-    g_assert_cmpint(g_subprocess_get_exit_status(proc), ==, 0);
-    g_assert_nonnull(strstr(co.text->str, "Verified: " ALICE));
+/* After the CLI: the agent, on the same state, sees @device_id verified
+ * and @not_device_id not? */
+static gboolean
+agent_trusts(
+    Cli         *c,
+    const gchar *device_id,
+    const gchar *not_device_id
+){
+    VerFx *vf = c->vf;
+    gboolean verified;
 
-    /* The agent, on the same state, trusts her now. */
     enc_bot_full(vf->e->fx, FALSE);
     fx_connect(vf->e->fx);
-    g_assert_true(bot_sees_verified(vf, ALICE, "ALICEDEV"));
+    verified = bot_sees_verified(vf, ALICE, device_id) &&
+               !bot_sees_verified(vf, ALICE, not_device_id);
+    lc_channel_disconnect_async(LC_CHANNEL(vf->e->fx->bot), NULL, NULL,
+                                NULL);
+    g_clear_object(&vf->e->fx->bot);
+    vf->e->fx->connected = FALSE;
+    pump_for(100);
+    return verified;
+}
 
-    g_string_free(co.text, TRUE);
-    ver_fx_free(vf);
+/*
+ * `libreclaw matrix-verify --expect`, end to end: the real executable on
+ * the agent's configuration against the mock homeserver.  A request from
+ * a device --expect does not name (Alice's second one) is declined; the
+ * named one is offered, accepted with "y", its seven emoji are printed
+ * by name and confirmed with "y"; it exits 0, and the agent started
+ * afterwards on the same state trusts that device and not the other.
+ */
+static void
+test_verify_cli(void)
+{
+    Cli *c = cli_fx_new();
+    VerFx *vf = c->vf;
+    g_autoptr(MatrixVerificationRequest) decoy = NULL;
+    g_autoptr(GError) error = NULL;
+    E2eeDevice *second;
+
+    second = vf->e->other = e2ee_device_new(vf->e->fx->server, ALICE,
+                                            "ALICE2DEV");
+    e2ee_sync(second);
+    e2ee_settle_one(second);
+
+    cli_start(c, "--expect", ALICE, "--expect-device", "ALICEDEV", NULL);
+    cli_until_waiting(c, vf->e->alice);
+    device_query_keys(second, BOT);
+
+    /* The decoy first: declined, never offered. */
+    decoy = matrix_crypto_machine_request_device_verification(
+        second->machine, BOT, BOT_DEVICE, &error);
+    g_assert_no_error(error);
+    PUMP_UNTIL((e2ee_sync(second), e2ee_settle_one(second),
+                matrix_verification_request_get_state(decoy) ==
+                    MATRIX_VERIFICATION_STATE_CANCELLED));
+    g_assert_true(cli_said(c, "device ALICE2DEV: not the one --expect"));
+    g_assert_false(cli_said(c, "Accept?"));
+
+    vf->alice_req = matrix_crypto_machine_request_device_verification(
+        vf->e->alice->machine, BOT, BOT_DEVICE, &error);
+    g_assert_no_error(error);
+    ALICE_UNTIL(vf, cli_said(c, "Accept? [y/N]"));
+    g_assert_true(cli_said(c, ALICE " (device ALICEDEV)"));
+    cli_answer(c->proc, "y\n");
+    cli_compare_and_confirm(c);
+
+    g_assert_cmpint(cli_wait(c), ==, 0);
+    g_assert_true(cli_said(c, "Verified: " ALICE));
+    g_assert_true(agent_trusts(c, "ALICEDEV", "ALICE2DEV"));
+    cli_free(c);
+}
+
+/*
+ * Without --expect nothing is taken for granted: every request is listed
+ * and the operator picks one by number; the others are declined.  Here
+ * two of Alice's devices ask, and the operator picks the second.
+ */
+static void
+test_verify_cli_pick(void)
+{
+    Cli *c = cli_fx_new();
+    VerFx *vf = c->vf;
+    g_autoptr(MatrixVerificationRequest) first = NULL;
+    g_autoptr(GError) error = NULL;
+    E2eeDevice *second;
+
+    second = vf->e->other = e2ee_device_new(vf->e->fx->server, ALICE,
+                                            "ALICE2DEV");
+    e2ee_sync(second);
+    e2ee_settle_one(second);
+    g_signal_handlers_disconnect_by_data(vf->e->alice->machine, vf);
+    g_signal_connect(second->machine, "verification-request",
+                     G_CALLBACK(on_alice_request), vf);
+
+    cli_start(c, NULL);
+    cli_until_waiting(c, vf->e->alice);
+    device_query_keys(second, BOT);
+
+    first = matrix_crypto_machine_request_device_verification(
+        vf->e->alice->machine, BOT, BOT_DEVICE, &error);
+    g_assert_no_error(error);
+    ALICE_UNTIL(vf, cli_said(c, "1) " ALICE ", device ALICEDEV"));
+    /* Nothing is accepted on its own. */
+    g_assert_false(cli_said(c, "Exchanging keys"));
+
+    vf->alice_req = matrix_crypto_machine_request_device_verification(
+        second->machine, BOT, BOT_DEVICE, &error);
+    g_assert_no_error(error);
+    PUMP_UNTIL((e2ee_sync(second), e2ee_settle_one(second),
+                cli_said(c, "2) " ALICE ", device ALICE2DEV")));
+    cli_answer(c->proc, "2\n");
+
+    /* The first is declined, the second goes on to the emoji. */
+    ALICE_UNTIL(vf, matrix_verification_request_get_state(first) ==
+                    MATRIX_VERIFICATION_STATE_CANCELLED);
+    {
+        gint64 deadline = g_get_monotonic_time() + WAIT_MS * 1000;
+
+        while (!(cli_said(c, "Do they match?") &&
+                 matrix_verification_request_get_state(vf->alice_req) ==
+                     MATRIX_VERIFICATION_STATE_KEYS_EXCHANGED)) {
+            e2ee_sync(second);
+            e2ee_settle_one(second);
+            g_main_context_iteration(NULL, FALSE);
+            g_assert_cmpint(g_get_monotonic_time(), <, deadline);
+        }
+    }
+    cli_answer(c->proc, "y\n");
+    g_assert_true(matrix_verification_request_confirm_sas(vf->alice_req,
+                                                          &error));
+    {
+        gint64 deadline = g_get_monotonic_time() + WAIT_MS * 1000;
+
+        while (!(matrix_verification_request_get_state(vf->alice_req) ==
+                     MATRIX_VERIFICATION_STATE_DONE && c->out.eof)) {
+            e2ee_sync(second);
+            e2ee_settle_one(second);
+            g_main_context_iteration(NULL, FALSE);
+            g_assert_cmpint(g_get_monotonic_time(), <, deadline);
+        }
+    }
+    g_assert_cmpint(cli_wait(c), ==, 0);
+    g_assert_true(agent_trusts(c, "ALICE2DEV", "ALICEDEV"));
+    cli_free(c);
+}
+
+/*
+ * `--bootstrap`: the password is read exactly as typed -- leading and
+ * trailing spaces are part of it, never stripped -- and goes to the UIA
+ * endpoint; the recovery key is printed once and saved 0600.
+ */
+static void
+test_verify_cli_bootstrap(void)
+{
+    Cli *c = cli_fx_new();
+    Fx *fx = c->vf->e->fx;
+    g_autofree gchar *key_file = NULL;
+
+    mock_homeserver_add_handler(fx->server->mock, "POST",
+                                "/_matrix/client/v3/keys/device_signing/upload",
+                                h_device_signing_password, fx->server);
+    expected_password = "  hunter 2  ";
+    cli_start(c, "--bootstrap", NULL);
+    PUMP_UNTIL(cli_said(c, "Password of the agent") || c->out.eof);
+    cli_answer(c->proc, "  hunter 2  \n");
+    g_assert_cmpint(cli_wait(c), ==, 0);
+    expected_password = "hunter2";
+    g_assert_true(cli_said(c, "Recovery key"));
+    key_file = g_build_filename(fx->dir, "agents", "agent", "matrix",
+                                "recovery-key", NULL);
+    g_assert_true(cli_said(c, key_file));
+    cli_free(c);
+}
+
+/*
+ * One process on a state at a time (VENTURE #595 review): with the agent
+ * running on it, matrix-verify is refused before it touches anything,
+ * and says to stop the agent.
+ */
+static void
+test_verify_cli_refused_while_agent_runs(void)
+{
+    Cli *c = cli_fx_new();
+    Fx *fx = c->vf->e->fx;
+
+    enc_bot_full(fx, FALSE);
+    fx_connect(fx);
+
+    cli_start(c, NULL);
+    g_assert_cmpint(cli_wait(c), ==, 1);
+    g_assert_true(cli_said(c, "in use by another process"));
+    g_assert_true(cli_said(c, "Stop the agent"));
+    g_assert_false(cli_said(c, "Waiting for somebody"));
+    cli_free(c);
 }
 
 /* ========================================================================= */
@@ -4243,7 +4554,14 @@ main(int argc, char *argv[])
     g_test_add_func("/mg-channel/verify/bootstrap", test_verify_bootstrap);
     g_test_add_func("/mg-channel/verify/signs-their-identity",
                     test_verify_signs_their_identity);
+    g_test_add_func("/mg-channel/verify/per-sender-cap",
+                    test_verify_per_sender_cap);
     g_test_add_func("/mg-channel/verify/cli", test_verify_cli);
+    g_test_add_func("/mg-channel/verify/cli-pick", test_verify_cli_pick);
+    g_test_add_func("/mg-channel/verify/cli-bootstrap",
+                    test_verify_cli_bootstrap);
+    g_test_add_func("/mg-channel/verify/cli-refused-while-agent-runs",
+                    test_verify_cli_refused_while_agent_runs);
     g_test_add_func("/mg-channel/e2ee/disconnect-waits-for-store",
                     test_e2ee_disconnect_waits_for_store);
     g_test_add_func("/mg-channel/e2ee/agent-sigterm-keeps-state",

@@ -3758,6 +3758,10 @@ lc_matrix_glib_channel_iface_init(LcChannelInterface *iface)
  * anybody who can send the agent a to-device message cannot pile them up. */
 #define VERIFY_MAX_FLOWS   (16)
 
+/* ... and at most this many incoming ones from any one user, so one
+ * sender cannot take every slot. */
+#define VERIFY_MAX_FLOWS_PER_SENDER (2)
+
 /* The recovery key's file, in the agent's crypto state directory. */
 #define RECOVERY_KEY_FILE  "recovery-key"
 
@@ -3951,8 +3955,10 @@ verify_start_sas_idle(gpointer user_data)
         matrix_verification_request_get_state(flow->request) ==
             MATRIX_VERIFICATION_STATE_READY &&
         !matrix_verification_request_start_sas(flow->request, &error)) {
+        g_autofree gchar *why = lc_verification_escape(error->message);
+
         g_message("matrix-glib: verification %s could not start SAS: %s; "
-                  "cancelling it", flow->id, error->message);
+                  "cancelling it", flow->id, why);
         matrix_verification_request_cancel(flow->request);
     }
     verify_start_free(vs);
@@ -4000,6 +4006,29 @@ verify_open_count(LcMatrixGlibChannel *self)
     return n;
 }
 
+/* The incoming flows not ended yet from @user_id. */
+static guint
+verify_open_from(
+    LcMatrixGlibChannel *self,
+    const gchar         *user_id
+){
+    GHashTableIter iter;
+    gpointer value;
+    guint n = 0;
+
+    g_hash_table_iter_init(&iter, self->flows);
+    while (g_hash_table_iter_next(&iter, NULL, &value)) {
+        VerifyFlow *flow = value;
+
+        if (!flow->final &&
+            !matrix_verification_request_is_we_started(flow->request) &&
+            g_strcmp0(matrix_verification_request_get_other_user_id(
+                          flow->request), user_id) == 0)
+            n++;
+    }
+    return n;
+}
+
 /* Takes @request in as a flow of ours and reports it. */
 static VerifyFlow *
 verify_flow_add(
@@ -4037,13 +4066,22 @@ on_verification_request(
     gpointer                   user_data
 ){
     LcMatrixGlibChannel *self = user_data;
+    g_autofree gchar *who = lc_verification_escape(
+        matrix_verification_request_get_other_user_id(request));
 
     (void)machine;
 
     if (verify_open_count(self) >= VERIFY_MAX_FLOWS) {
         g_message("matrix-glib: %u verifications are open; cancelling a "
-                  "new one from %s", VERIFY_MAX_FLOWS,
-                  matrix_verification_request_get_other_user_id(request));
+                  "new one from %s", VERIFY_MAX_FLOWS, who);
+        matrix_verification_request_cancel(request);
+        return;
+    }
+    /* No one sender takes every slot (VENTURE #595 review). */
+    if (verify_open_from(self, matrix_verification_request_get_other_user_id(
+                                   request)) >= VERIFY_MAX_FLOWS_PER_SENDER) {
+        g_message("matrix-glib: %s already has %u verifications open; "
+                  "cancelling another", who, VERIFY_MAX_FLOWS_PER_SENDER);
         matrix_verification_request_cancel(request);
         return;
     }
@@ -4201,8 +4239,13 @@ verify_decide(
     return FALSE;
 
 failed:
-    g_set_error(error, LC_VERIFICATION_ERROR, LC_VERIFICATION_ERROR_FAILED,
-                "verification '%s': %s", id, local->message);
+    {
+        g_autofree gchar *why = lc_verification_escape(local->message);
+
+        g_set_error(error, LC_VERIFICATION_ERROR,
+                    LC_VERIFICATION_ERROR_FAILED, "verification '%s': %s",
+                    id, why);
+    }
     g_clear_error(&local);
     return FALSE;
 }

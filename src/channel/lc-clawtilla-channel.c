@@ -237,7 +237,22 @@ typedef struct {
     GTask  *task;     /* (nullable) completed when written or failed */
     gchar  *what;     /* (nullable) names it in the warning if it fails */
     GError *error;    /* set once it failed */
+    gboolean secret;  /* holds a secret: its bytes are wiped when freed */
 } OutFrame;
+
+/* Test seam: told about every buffer wiped for a secret, after the wipe. */
+static LcClawtillaWipeHook wipe_hook = NULL;
+
+/* Overwrites @length bytes of @data, then tells the test seam. */
+static void
+wipe_buffer(const gchar *what,
+            gpointer     data,
+            gsize        length)
+{
+    explicit_bzero(data, length);
+    if (wipe_hook != NULL)
+        wipe_hook(what, data, length);
+}
 
 struct _FrameQueue {
     gint                ref_count;
@@ -257,6 +272,14 @@ struct _FrameQueue {
 static void
 out_frame_free(OutFrame *frame)
 {
+    /* A frame carrying a secret (a recovery key) leaves no copy in freed
+     * memory: the queue held the only reference to its bytes. */
+    if (frame->secret && frame->bytes != NULL) {
+        gsize length = 0;
+        gconstpointer data = g_bytes_get_data(frame->bytes, &length);
+
+        wipe_buffer("frame", (gpointer)data, length);
+    }
     g_bytes_unref(frame->bytes);
     g_clear_object(&frame->task);
     g_free(frame->what);
@@ -541,12 +564,41 @@ frame_queue_overflow(FrameQueue *queue)
  * queued at all: no connection, or a payload that would not serialise.
  */
 static gboolean
+send_frame_impl(LcClawtillaChannel *self,
+                LcBridgeFrameKind   kind,
+                const gchar        *id,
+                JsonObject         *payload,
+                GTask              *task,
+                const gchar        *what,
+                gboolean            secret,
+                GError            **error);
+
+static gboolean
 send_frame_full(LcClawtillaChannel *self,
                 LcBridgeFrameKind   kind,
                 const gchar        *id,
                 JsonObject         *payload,
                 GTask              *task,
                 const gchar        *what,
+                GError            **error)
+{
+    return send_frame_impl(self, kind, id, payload, task, what, FALSE, error);
+}
+
+/*
+ * The one place a frame is built.  With @secret the line is never
+ * reallocated (a realloc may leave the old block in freed memory): it is
+ * copied once into a buffer of the right size and the generator's
+ * buffer wiped, and the queued frame is wiped again when freed.
+ */
+static gboolean
+send_frame_impl(LcClawtillaChannel *self,
+                LcBridgeFrameKind   kind,
+                const gchar        *id,
+                JsonObject         *payload,
+                GTask              *task,
+                const gchar        *what,
+                gboolean            secret,
                 GError            **error)
 {
     g_autoptr(JsonNode) envelope = NULL;
@@ -574,10 +626,21 @@ send_frame_full(LcClawtillaChannel *self,
     }
 
     /* The line and its newline as one buffer, so they leave together. */
-    line = g_realloc(line, length + 1);
-    line[length] = '\n';
+    if (secret) {
+        gchar *whole = g_malloc(length + 1);
+
+        memcpy(whole, line, length);
+        whole[length] = '\n';
+        wipe_buffer("generated", line, length);
+        g_free(g_steal_pointer(&line));
+        line = whole;
+    } else {
+        line = g_realloc(line, length + 1);
+        line[length] = '\n';
+    }
 
     frame = g_new0(OutFrame, 1);
+    frame->secret = secret;
     frame->bytes = g_bytes_new_take(g_steal_pointer(&line), length + 1);
     frame->task = (task != NULL) ? g_object_ref(task) : NULL;
     frame->what = g_strdup(what);
@@ -1391,6 +1454,7 @@ send_verify_result(LcClawtillaChannel *self,
     g_autoptr(JsonObject) answer = json_object_new();
     g_autoptr(GError) send_error = NULL;
     g_autofree gchar *what = NULL;
+    gboolean secret;
 
     json_object_set_string_member(answer, "action",
                                   action != NULL ? action : "");
@@ -1418,9 +1482,19 @@ send_verify_result(LcClawtillaChannel *self,
     /* Named without its payload: a bootstrap's carries the recovery key. */
     what = g_strdup_printf("matrix.verify_result (%s)",
                            action != NULL ? action : "none");
-    if (!send_frame_full(self, LC_BRIDGE_FRAME_MATRIX_VERIFY_RESULT, id,
-                         answer, NULL, what, &send_error))
+    secret = json_object_has_member(answer, "recovery_key");
+    if (!send_frame_impl(self, LC_BRIDGE_FRAME_MATRIX_VERIFY_RESULT, id,
+                         answer, NULL, what, secret, &send_error))
         g_warning("clawtilla: %s not sent: %s", what, send_error->message);
+
+    /* The answer's own copy of the key, wiped before it is freed. */
+    if (secret) {
+        gchar *key = (gchar *)json_object_get_string_member(answer,
+                                                            "recovery_key");
+
+        if (key != NULL)
+            wipe_buffer("answer", key, strlen(key));
+    }
 }
 
 static void
@@ -1722,12 +1796,27 @@ handle_frame(LcClawtillaChannel *self, const LcBridgeFrame *frame)
     }
 }
 
+/*
+ * Every line read is wiped before it is freed, whatever became of it --
+ * handled, unparseable, undecodable, over the limit: a matrix.verify
+ * carries the account's password, and a malformed or oversized one must
+ * not leave it in freed memory either (VENTURE #595 review).  The NUL
+ * read_line() added is part of the allocation and goes too.  json-glib's
+ * own scanner copies of a parsed line cannot be reached from here.
+ */
+static void
+line_release(gchar *line, gsize length)
+{
+    wipe_buffer("line", line, length + 1);
+    g_free(line);
+}
+
 static void
 on_line_read(GObject *source, GAsyncResult *result, gpointer user_data)
 {
     LcClawtillaChannel *self = user_data;
     g_autoptr(GError) error = NULL;
-    g_autofree gchar *line = NULL;
+    gchar *line = NULL;
     gsize length = 0;
 
     line = g_data_input_stream_read_line_finish(G_DATA_INPUT_STREAM(source),
@@ -1759,6 +1848,7 @@ on_line_read(GObject *source, GAsyncResult *result, gpointer user_data)
     if (length > MAX_FRAME_BYTES) {
         g_warning("clawtilla: ignoring a %" G_GSIZE_FORMAT " byte frame; "
                   "the limit is %d", length, MAX_FRAME_BYTES);
+        line_release(line, length);
         start_read(self);
         return;
     }
@@ -1774,10 +1864,6 @@ on_line_read(GObject *source, GAsyncResult *result, gpointer user_data)
             if (lc_bridge_proto_decode(json_parser_get_root(parser), &frame,
                                        &parse_error)) {
                 handle_frame(self, &frame);
-                /* A matrix.verify may carry the account's password:
-                 * the line it came in is not left in freed memory. */
-                if (frame.kind == LC_BRIDGE_FRAME_MATRIX_VERIFY)
-                    explicit_bzero(line, length);
             } else
                 g_warning("clawtilla: undecodable frame: %s",
                           parse_error->message);
@@ -1792,6 +1878,7 @@ on_line_read(GObject *source, GAsyncResult *result, gpointer user_data)
         }
     }
 
+    line_release(line, length);
     start_read(self);
 }
 
@@ -3029,6 +3116,12 @@ lc_clawtilla_channel_set_max_queued_bytes(LcClawtillaChannel *self,
     /* The live connection's queue too; the next send checks it. */
     if (self->queue != NULL)
         self->queue->max_bytes = self->max_queued_bytes;
+}
+
+void
+lc_clawtilla_channel_test_set_wipe_hook(LcClawtillaWipeHook hook)
+{
+    wipe_hook = hook;
 }
 
 gsize

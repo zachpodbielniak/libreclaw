@@ -4145,6 +4145,187 @@ test_matrix_verification_is_sent(void)
     g_clear_object(&channel);
 }
 
+/* ── Secrets wiped from the link's buffers (VENTURE #595 review) ── */
+
+typedef struct {
+    guint lines;          /* "line" buffers seen */
+    guint dirty_lines;    /* ... of which not all zero */
+    guint frames;         /* secret "frame" buffers seen */
+    guint dirty_frames;
+    guint answers;
+    guint dirty_answers;
+} WipeLog;
+
+static WipeLog wipe_log;
+
+static gboolean
+all_zero(gconstpointer data, gsize length)
+{
+    const guint8 *p = data;
+    gsize i;
+
+    for (i = 0; i < length; i++)
+        if (p[i] != 0)
+            return FALSE;
+    return TRUE;
+}
+
+static void
+record_wipe(const gchar *what, gconstpointer data, gsize length)
+{
+    gboolean zero = all_zero(data, length);
+
+    if (g_str_equal(what, "line")) {
+        wipe_log.lines++;
+        wipe_log.dirty_lines += zero ? 0 : 1;
+    } else if (g_str_equal(what, "frame")) {
+        wipe_log.frames++;
+        wipe_log.dirty_frames += zero ? 0 : 1;
+    } else if (g_str_equal(what, "answer")) {
+        wipe_log.answers++;
+        wipe_log.dirty_answers += zero ? 0 : 1;
+    }
+}
+
+/*
+ * Every line read is wiped before it is freed, whatever became of it --
+ * a malformed frame, one that does not decode, one over the size limit,
+ * not only a matrix.verify that decoded: each of those may carry the
+ * account's password.  And a matrix.verify_result carrying a recovery
+ * key is a secret frame: its queued bytes, and the answer's own copy of
+ * the key, are zero by the time they are freed.
+ */
+/* A frame written from another thread (see the size-limit case). */
+static struct {
+    Fixture     *fixture;
+    const gchar *text;
+} big_frame;
+
+static gpointer
+write_big_frame(gpointer data)
+{
+    (void)data;
+    write_frame(big_frame.fixture, big_frame.text);
+    return NULL;
+}
+
+/* Runs the loop until @n lines have been wiped, or @max_ms passes. */
+static gboolean
+pump_until_lines(guint n, guint max_ms)
+{
+    guint waited = 0;
+
+    while (wipe_log.lines < n && waited < max_ms) {
+        g_main_context_iteration(NULL, FALSE);
+        g_usleep(1000);
+        waited++;
+    }
+    return wipe_log.lines >= n;
+}
+
+static void
+test_matrix_verify_secrets_wiped(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(LcClawtillaChannel) channel = NULL;
+    g_autoptr(JsonObject) hello = NULL;
+    g_autoptr(JsonObject) result = NULL;
+    VerifyProbe probe = { 0 };
+    guint before;
+
+    memset(&wipe_log, 0, sizeof(wipe_log));
+    lc_clawtilla_channel_test_set_wipe_hook(record_wipe);
+
+    fixture_setup(&fixture);
+    channel = lc_clawtilla_channel_new(fixture.socket_path, "chief");
+    lc_clawtilla_channel_set_verify_func(channel, probe_verify, &probe, NULL);
+    lc_channel_connect_async(LC_CHANNEL(channel), NULL, NULL, NULL);
+    g_assert_true(pump_until(have_connection, &fixture, 2000));
+    hello = read_frame(&fixture, NULL);
+
+    /* The channel warns about the broken ones; those warnings are the
+     * point here, not failures. */
+    g_log_set_always_fatal(G_LOG_FATAL_MASK | G_LOG_LEVEL_CRITICAL);
+
+    /* Not JSON at all, with a password in it. */
+    before = wipe_log.lines;
+    write_frame(&fixture, "{\"v\":1,\"kind\":\"matrix.verify\",\"payload\":"
+                          "{\"password\":\"hunter2\"");
+    g_assert_true(pump_until_lines(before + 1, 2000));
+
+    /* JSON, but not an envelope (no kind). */
+    before = wipe_log.lines;
+    write_frame(&fixture, "{\"v\":1,\"payload\":{\"password\":\"hunter2\"}}");
+    g_assert_true(pump_until_lines(before + 1, 2000));
+
+    /* Over the size limit. */
+    {
+        gsize big = 8 * 1024 * 1024 + 64;
+        g_autofree gchar *huge = g_malloc(big + 1);
+
+        GThread *writer;
+
+        memset(huge, 'p', big);
+        huge[big] = '\0';
+        before = wipe_log.lines;
+        /* Bigger than the socket's buffer: written from a thread while
+         * this one turns the loop the channel reads on. */
+        big_frame.fixture = &fixture;
+        big_frame.text = huge;
+        writer = g_thread_new("big-frame", write_big_frame, NULL);
+        g_assert_true(pump_until_lines(before + 1, 10000));
+        g_thread_join(writer);
+    }
+
+    g_log_set_always_fatal(G_LOG_FATAL_MASK | G_LOG_LEVEL_CRITICAL |
+                           G_LOG_LEVEL_WARNING);
+
+    /* A bootstrap that decodes, answered with a recovery key. */
+    before = wipe_log.lines;
+    write_frame(&fixture, "{\"v\":1,\"kind\":\"matrix.verify\",\"id\":\"w1\","
+                          "\"payload\":{\"action\":\"bootstrap\","
+                          "\"password\":\"hunter2\"}}");
+    g_assert_true(pump_until_lines(before + 1, 2000));
+    g_assert_nonnull(probe.held);
+    result = json_object_new();
+    json_object_set_string_member(result, "recovery_key", "EsT1 secret key");
+    lc_clawtilla_verify_return(probe.held, result, NULL);
+    g_assert_true(pump_until(have_input, &fixture, 2000));
+    {
+        g_autofree gchar *kind = NULL;
+        g_autoptr(JsonObject) envelope = read_frame(&fixture, &kind);
+
+        g_assert_cmpstr(kind, ==, "matrix.verify_result");
+        g_assert_cmpstr(json_object_get_string_member(
+                            json_object_get_object_member(envelope,
+                                                          "payload"),
+                            "recovery_key"), ==, "EsT1 secret key");
+    }
+    /* The written frame is freed from the queue's done idle. */
+    {
+        guint waited = 0;
+
+        while (wipe_log.frames == 0 && waited < 2000) {
+            g_main_context_iteration(NULL, FALSE);
+            g_usleep(1000);
+            waited++;
+        }
+    }
+
+    g_assert_cmpuint(wipe_log.lines, >=, 4);
+    g_assert_cmpuint(wipe_log.dirty_lines, ==, 0);
+    g_assert_cmpuint(wipe_log.frames, ==, 1);
+    g_assert_cmpuint(wipe_log.dirty_frames, ==, 0);
+    g_assert_cmpuint(wipe_log.answers, ==, 1);
+    g_assert_cmpuint(wipe_log.dirty_answers, ==, 0);
+
+    lc_clawtilla_channel_test_set_wipe_hook(NULL);
+    g_clear_object(&probe.held);
+    fixture_teardown(&fixture);
+    g_clear_object(&channel);
+    verify_probe_clear(&probe);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -4241,6 +4422,8 @@ main(int argc, char *argv[])
                     test_matrix_verify_is_answered);
     g_test_add_func("/clawtilla-channel/matrix-verification/sent",
                     test_matrix_verification_is_sent);
+    g_test_add_func("/clawtilla-channel/matrix-verify/secrets-wiped",
+                    test_matrix_verify_secrets_wiped);
     g_test_add_func("/clawtilla-channel/connect/timeout-is-not-an-idle-timeout",
                     test_connect_timeout_is_not_an_idle_timeout);
 

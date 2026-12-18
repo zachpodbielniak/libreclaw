@@ -52,6 +52,8 @@ static gchar    *opt_user      = NULL;
 static gchar    *opt_device    = NULL;
 static gboolean  opt_bootstrap = FALSE;
 static gboolean  opt_reset     = FALSE;
+static gchar    *opt_expect    = NULL;
+static gchar    *opt_expect_device = NULL;
 static gboolean  opt_license   = FALSE;
 
 static GOptionEntry verify_entries[] = {
@@ -63,6 +65,11 @@ static GOptionEntry verify_entries[] = {
       "With --user: ask this device of theirs", "DEVICE" },
     { "bootstrap", 0, 0, G_OPTION_ARG_NONE, &opt_bootstrap,
       "Create the account's cross-signing keys and a recovery key", NULL },
+    { "expect", 'e', 0, G_OPTION_ARG_STRING, &opt_expect,
+      "When waiting: offer only requests from this user", "@USER:SERVER" },
+    { "expect-device", 0, 0, G_OPTION_ARG_STRING, &opt_expect_device,
+      "With --expect: offer only requests from this device of theirs",
+      "DEVICE" },
     { "reset", 0, 0, G_OPTION_ARG_NONE, &opt_reset,
       "With --bootstrap: replace cross-signing keys the account already has",
       NULL },
@@ -75,6 +82,7 @@ typedef enum {
     PROMPT_NONE,
     PROMPT_PASSWORD,
     PROMPT_ACCEPT,
+    PROMPT_PICK,
     PROMPT_MATCH
 } Prompt;
 
@@ -84,7 +92,9 @@ typedef struct {
     GDataInputStream *input;
     GCancellable     *input_cancel;
     Prompt            prompt;
+    gboolean          reading;     /* a read_line_async() is outstanding */
     gchar            *flow_id;     /* the flow this run follows */
+    GPtrArray        *waiting;     /* LcVerification: requests to pick from */
     gboolean          finishing;
     gint              status;
     gboolean          echo_off;
@@ -155,15 +165,14 @@ ask(
     if (v->finishing)
         return;
 
-    /* A question still open is replaced by the new one. */
-    if (v->prompt != PROMPT_NONE) {
-        g_cancellable_cancel(v->input_cancel);
-        g_clear_object(&v->input_cancel);
-        v->input_cancel = g_cancellable_new();
-    }
+    /* A question still open is replaced by the new one; the read already
+     * waiting takes the answer (a stream has one read at a time). */
     g_print("%s", question);
     fflush(stdout);
     v->prompt = prompt;
+    if (v->reading)
+        return;
+    v->reading = TRUE;
     g_data_input_stream_read_line_async(v->input, G_PRIORITY_DEFAULT,
                                         v->input_cancel, on_line, v);
 }
@@ -197,6 +206,108 @@ decide(
             LC_DEVICE_VERIFIER(v->channel), v->flow_id, decision, &error)) {
         g_printerr("Error: %s\n", error->message);
         finish(v, EXIT_FAILURE);
+    }
+}
+
+/* ---- choosing among requests ---- */
+
+/* Shows the requests waiting and asks which one to take. */
+static void
+offer_waiting(Verify *v)
+{
+    guint i;
+
+    if (v->waiting->len == 0)
+        return;
+    g_print("\nRequests to verify this agent's device:\n");
+    for (i = 0; i < v->waiting->len; i++) {
+        LcVerification *w = g_ptr_array_index(v->waiting, i);
+        const gchar *device = lc_verification_get_other_device_id(w);
+
+        g_print("  %u) %s, device %s\n", i + 1,
+                lc_verification_get_other_user_id(w),
+                device != NULL ? device : "(not named)");
+    }
+    ask(v, PROMPT_PICK,
+        "Verify which one? [number, or Enter to wait for more] ");
+}
+
+/* Declines every waiting request but @keep (nullable). */
+static void
+decline_waiting(
+    Verify      *v,
+    const gchar *keep
+){
+    guint i;
+
+    for (i = 0; i < v->waiting->len; i++) {
+        LcVerification *w = g_ptr_array_index(v->waiting, i);
+        g_autoptr(GError) error = NULL;
+
+        if (g_strcmp0(lc_verification_get_id(w), keep) == 0)
+            continue;
+        g_print("(Declined the request from %s.)\n",
+                lc_verification_get_other_user_id(w));
+        lc_device_verifier_decide_verification(
+            LC_DEVICE_VERIFIER(v->channel), lc_verification_get_id(w),
+            LC_VERIFICATION_DECISION_CANCEL, &error);
+    }
+    g_ptr_array_set_size(v->waiting, 0);
+}
+
+/* The operator's pick: a number takes that request (accepting it), the
+ * others are declined; an empty answer waits for more. */
+static void
+pick(
+    Verify      *v,
+    const gchar *line
+){
+    guint64 n = 0;
+
+    if (line == NULL) {
+        finish(v, EXIT_FAILURE);
+        return;
+    }
+    if (line[0] == '\0')
+        return;
+    if (!g_ascii_string_to_unsigned(line, 10, 1, v->waiting->len, &n, NULL)) {
+        g_print("Not one of the numbers.\n");
+        offer_waiting(v);
+        return;
+    }
+    v->flow_id = g_strdup(lc_verification_get_id(
+        g_ptr_array_index(v->waiting, (guint)n - 1)));
+    decline_waiting(v, v->flow_id);
+    decide(v, LC_VERIFICATION_DECISION_ACCEPT);
+}
+
+/* Whether @flow is the request --expect named. */
+static gboolean
+is_expected(LcVerification *flow)
+{
+    g_autofree gchar *user = lc_verification_escape(opt_expect);
+    g_autofree gchar *device = lc_verification_escape(opt_expect_device);
+
+    return g_strcmp0(lc_verification_get_other_user_id(flow), user) == 0 &&
+           (device == NULL ||
+            g_strcmp0(lc_verification_get_other_device_id(flow),
+                      device) == 0);
+}
+
+/* The flow ended or moved on: no longer waiting to be picked. */
+static void
+forget_waiting(
+    Verify      *v,
+    const gchar *id
+){
+    guint i;
+
+    for (i = 0; i < v->waiting->len; i++) {
+        if (g_strcmp0(lc_verification_get_id(
+                          g_ptr_array_index(v->waiting, i)), id) == 0) {
+            g_ptr_array_remove_index(v->waiting, i);
+            return;
+        }
     }
 }
 
@@ -251,13 +362,15 @@ on_line(
 
     line = g_data_input_stream_read_line_finish(G_DATA_INPUT_STREAM(source),
                                                 result, &length, &error);
+    v->reading = FALSE;
     if (error != NULL &&
         g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
         return;
 
     prompt = v->prompt;
     v->prompt = PROMPT_NONE;
-    if (line != NULL)
+    /* A password is taken exactly as typed: spaces are part of it. */
+    if (line != NULL && prompt != PROMPT_PASSWORD)
         g_strstrip(line);
 
     switch (prompt) {
@@ -280,6 +393,10 @@ on_line(
                                : LC_VERIFICATION_DECISION_CANCEL);
         break;
 
+    case PROMPT_PICK:
+        pick(v, line);
+        break;
+
     case PROMPT_MATCH:
         if (is_yes(line))
             decide(v, LC_VERIFICATION_DECISION_MATCH);
@@ -294,9 +411,12 @@ on_line(
         break;
     }
 
-    /* The password's line is wiped, like every other. */
-    if (line != NULL)
-        lc_verification_secret_free(line);
+    /* Every line is wiped, the password's above all: the whole length
+     * read_line() returned (and its NUL), not strlen(). */
+    if (line != NULL) {
+        explicit_bzero(line, length + 1);
+        g_free(line);
+    }
 }
 
 /* ---- the flow ---- */
@@ -333,12 +453,47 @@ on_flow(
     if (v->finishing || opt_bootstrap)
         return;
 
-    /* The first flow is the one this run follows: an incoming request
-     * when waiting, the one this run asked for with --user. */
-    if (v->flow_id == NULL &&
-        lc_verification_get_we_started(flow) == (opt_user != NULL) &&
+    /* --user: the flow this run asked for. */
+    if (v->flow_id == NULL && opt_user != NULL &&
+        lc_verification_get_we_started(flow) &&
         !lc_verification_is_final(flow))
         v->flow_id = g_strdup(lc_verification_get_id(flow));
+
+    /*
+     * Waiting: never the first request that happens to arrive (VENTURE
+     * #595 review).  With --expect only the named user (and device) is
+     * offered and anyone else is declined; without it every request is
+     * listed and the operator picks one.
+     */
+    if (v->flow_id == NULL && opt_user == NULL &&
+        !lc_verification_get_we_started(flow)) {
+        if (lc_verification_is_final(flow) ||
+            lc_verification_get_state(flow) !=
+                LC_VERIFICATION_STATE_REQUESTED) {
+            forget_waiting(v, lc_verification_get_id(flow));
+            offer_waiting(v);
+            return;
+        }
+        if (opt_expect != NULL) {
+            if (is_expected(flow)) {
+                v->flow_id = g_strdup(lc_verification_get_id(flow));
+            } else {
+                g_print("(Declined a request from %s, device %s: not the "
+                        "one --expect names.)\n",
+                        lc_verification_get_other_user_id(flow),
+                        device != NULL ? device : "(not named)");
+                lc_device_verifier_decide_verification(
+                    verifier, lc_verification_get_id(flow),
+                    LC_VERIFICATION_DECISION_CANCEL, &error);
+                return;
+            }
+        } else {
+            forget_waiting(v, lc_verification_get_id(flow));
+            g_ptr_array_add(v->waiting, g_object_ref(flow));
+            offer_waiting(v);
+            return;
+        }
+    }
 
     if (g_strcmp0(v->flow_id, lc_verification_get_id(flow)) != 0) {
         if (!lc_verification_is_final(flow) &&
@@ -505,11 +660,17 @@ lc_matrix_verify_run(
         "Verifies the agent's end-to-end encrypted Matrix device with a\n"
         "person by comparing emoji (SAS), or sets up its cross-signing.\n"
         "Without --user it waits for somebody to ask (in Element: the\n"
-        "agent's profile, Sessions, Verify).  Stop the agent first: it must\n"
-        "not run on the same encryption state at the same time.\n"
+        "agent's profile, Sessions, Verify).  With --expect it offers only\n"
+        "that user's request (and with --expect-device only that device's)\n"
+        "and declines any other; without it, it lists every request that\n"
+        "comes in and you pick one by number.  Stop the agent first: it\n"
+        "must not run on the same encryption state at the same time (the\n"
+        "state is locked; a second process is refused).\n"
         "\n"
         "Examples:\n"
         "  libreclaw matrix-verify -c ~/.libreclaw/config.yaml\n"
+        "  libreclaw matrix-verify -c ~/.libreclaw/config.yaml \\\n"
+        "      --expect @zach:example.org --expect-device ABCDEFGHIJ\n"
         "  libreclaw matrix-verify -c ~/.libreclaw/config.yaml \\\n"
         "      --user @zach:example.org --device ABCDEFGHIJ\n"
         "  libreclaw matrix-verify -c ~/.libreclaw/config.yaml --bootstrap\n"
@@ -529,6 +690,15 @@ lc_matrix_verify_run(
     }
     if (opt_bootstrap && opt_user != NULL) {
         g_printerr("Error: --bootstrap and --user are separate runs\n");
+        return EXIT_FAILURE;
+    }
+    if (opt_expect_device != NULL && opt_expect == NULL) {
+        g_printerr("Error: --expect-device needs --expect\n");
+        return EXIT_FAILURE;
+    }
+    if (opt_expect != NULL && (opt_user != NULL || opt_bootstrap)) {
+        g_printerr("Error: --expect is for waiting to be asked, not with "
+                   "--user or --bootstrap\n");
         return EXIT_FAILURE;
     }
     if (opt_reset && !opt_bootstrap) {
@@ -569,6 +739,7 @@ lc_matrix_verify_run(
     }
 
     v.loop = g_main_loop_new(NULL, FALSE);
+    v.waiting = g_ptr_array_new_with_free_func(g_object_unref);
     v.input_cancel = g_cancellable_new();
     stdin_stream = g_unix_input_stream_new(STDIN_FILENO, FALSE);
     v.input = g_data_input_stream_new(stdin_stream);
@@ -594,6 +765,7 @@ lc_matrix_verify_run(
     g_clear_object(&v.input);
     g_clear_object(&v.input_cancel);
     g_free(v.flow_id);
+    g_ptr_array_unref(v.waiting);
     g_main_loop_unref(v.loop);
     return v.status;
 }

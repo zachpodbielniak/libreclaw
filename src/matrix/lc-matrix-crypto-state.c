@@ -34,12 +34,14 @@
 #include <fcntl.h>
 #include <string.h>
 #include <unistd.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 
 #define AGENTS_DIR        "agents"
 #define MATRIX_DIR        "matrix"
 #define SECRETS_DIR       "secrets"
 #define ROOT_KEY_FILE     "store.key"
+#define LOCK_FILE         "lock"
 #define STORE_FILE        "store.db"
 #define INFO_STORE        "libreclaw/matrix/v1/store"
 #define INFO_SECRETS      "libreclaw/matrix/v1/secret-store"
@@ -60,6 +62,7 @@ struct _LcMatrixCryptoState
     gchar             *display_name;
     MatrixStore       *store;
     MatrixSecretStore *secrets;
+    gint               lock_fd;   /* flock(LOCK_EX) on LOCK_FILE, or -1 */
 };
 
 G_DEFINE_FINAL_TYPE(LcMatrixCryptoState, lc_matrix_crypto_state, G_TYPE_OBJECT)
@@ -132,6 +135,7 @@ typedef struct
     gchar             *directory;
     MatrixStore       *store;
     MatrixSecretStore *secrets;
+    gint               lock_fd;   /* released once the stores are dropped */
 } CloseData;
 
 static void
@@ -158,6 +162,10 @@ close_in_thread(
     lc_matrix_test_stall_point();
     g_clear_object(&data->store);
     g_clear_object(&data->secrets);
+    /* The lock goes last: another process may open the state now. */
+    if (data->lock_fd >= 0)
+        close(data->lock_fd);
+    data->lock_fd = -1;
     closing_done(data->directory);
     g_task_return_boolean(task, TRUE);
 }
@@ -180,6 +188,8 @@ lc_matrix_crypto_state_dispose(GObject *object)
         data->directory = g_strdup(self->directory);
         data->store = g_steal_pointer(&self->store);
         data->secrets = g_steal_pointer(&self->secrets);
+        data->lock_fd = self->lock_fd;
+        self->lock_fd = -1;
         closing_add(data->directory);
 
         task = g_task_new(NULL, NULL, NULL, NULL);
@@ -196,6 +206,10 @@ lc_matrix_crypto_state_finalize(GObject *object)
     LcMatrixCryptoState *self;
 
     self = LC_MATRIX_CRYPTO_STATE(object);
+    /* Only a state whose open failed gets here holding the lock, and it
+     * is released on the worker that opened it. */
+    if (self->lock_fd >= 0)
+        close(self->lock_fd);
     g_free(self->directory);
     g_free(self->display_name);
     G_OBJECT_CLASS(lc_matrix_crypto_state_parent_class)->finalize(object);
@@ -218,6 +232,7 @@ lc_matrix_crypto_state_init(LcMatrixCryptoState *self)
     self->display_name = NULL;
     self->store = NULL;
     self->secrets = NULL;
+    self->lock_fd = -1;
 }
 
 /* ---- paths ---- */
@@ -439,6 +454,81 @@ open_data_free(gpointer user_data)
     g_free(data);
 }
 
+/*
+ * take_lock:
+ *
+ * One process at a time on an agent's state (VENTURE #595): two -- the
+ * agent and `libreclaw matrix-verify`, say -- would each move the Olm
+ * and Megolm ratchets under the other.  LOCK_FILE in the walked
+ * directory, opened like every other file here (no symlink, a regular
+ * file of ours), locked with flock(LOCK_EX | LOCK_NB): a held lock is
+ * an error at once, never a wait.  The holder's pid is written into the
+ * file so the refusal can name it.  flock() locks belong to the open
+ * file, so a second open in the same process is refused as well.
+ * Worker thread only.  Returns the locked descriptor, or -1.
+ */
+static gint
+take_lock(
+    gint     matrix_fd,
+    GError **error
+){
+    struct stat st;
+    gchar pid[32];
+    gint fd;
+    gint saved;
+
+    fd = openat(matrix_fd, LOCK_FILE,
+                O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0600);
+    if (fd < 0) {
+        saved = errno;
+        g_set_error(error, G_IO_ERROR, g_io_error_from_errno(saved),
+                    "opening the Matrix state lock: %s", g_strerror(saved));
+        return -1;
+    }
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
+        st.st_uid != geteuid()) {
+        close(fd);
+        g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_PERMISSION_DENIED,
+                            "the Matrix state lock is not a regular file "
+                            "of this user");
+        return -1;
+    }
+
+    if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
+        gchar holder[32] = { 0 };
+        gssize n;
+
+        saved = errno;
+        if (saved != EWOULDBLOCK) {
+            close(fd);
+            g_set_error(error, G_IO_ERROR, g_io_error_from_errno(saved),
+                        "locking the Matrix state: %s", g_strerror(saved));
+            return -1;
+        }
+        n = pread(fd, holder, sizeof(holder) - 1, 0);
+        close(fd);
+        if (n > 0)
+            holder[strcspn(holder, "\r\n")] = '\0';
+        g_set_error(error, G_IO_ERROR, G_IO_ERROR_BUSY,
+                    "the agent's Matrix encryption state is in use by "
+                    "another process%s%s%s -- most likely the agent itself, "
+                    "or a libreclaw matrix-verify run.  Stop the agent "
+                    "before running matrix-verify, and never run two on one "
+                    "state",
+                    n > 0 && holder[0] != '\0' ? " (pid " : "",
+                    n > 0 && holder[0] != '\0' ? holder : "",
+                    n > 0 && holder[0] != '\0' ? ")" : "");
+        return -1;
+    }
+
+    /* Ours: say so, for the next one refused. */
+    g_snprintf(pid, sizeof(pid), "%ld\n", (glong)getpid());
+    if (ftruncate(fd, 0) != 0 ||
+        pwrite(fd, pid, strlen(pid), 0) != (gssize)strlen(pid))
+        g_debug("Matrix crypto state: could not record our pid in the lock");
+    return fd;
+}
+
 static gboolean open_with_lock(LcMatrixCryptoState *self, const gchar *state_dir,
                                const gchar *agent_id, GError **error);
 
@@ -488,6 +578,13 @@ open_with_lock(
     matrix_fd = open_matrix_dir(state_dir, agent_id, error);
     if (matrix_fd < 0)
         return FALSE;
+
+    /* Ours alone, or not at all: before anything is read. */
+    self->lock_fd = take_lock(matrix_fd, error);
+    if (self->lock_fd < 0) {
+        close(matrix_fd);
+        return FALSE;
+    }
 
     /* root key -> two derived keys -> root key wiped */
     root = NULL;

@@ -53,6 +53,23 @@ gboolean lc_clawtilla_channel_test_is_connecting(LcClawtillaChannel *self);
  */
 gsize lc_clawtilla_channel_test_get_queued_bytes(LcClawtillaChannel *self);
 
+/*
+ * LcClawtillaWipeHook:
+ * @what: "line" (a frame read), "frame" (a secret frame written),
+ *   "generated" (a secret frame's generator buffer), "answer" (the
+ *   recovery key in a matrix.verify_result's own object)
+ * @data: the buffer, already wiped, not yet freed
+ * @length: its length
+ *
+ * Tests only (VENTURE #595 review): called for every buffer wiped
+ * because it may have held a secret.  Process-wide; NULL removes it.
+ */
+typedef void (*LcClawtillaWipeHook)(const gchar   *what,
+                                    gconstpointer  data,
+                                    gsize          length);
+
+void lc_clawtilla_channel_test_set_wipe_hook(LcClawtillaWipeHook hook);
+
 #endif /* __GI_SCANNER__ */
 
 G_END_DECLS

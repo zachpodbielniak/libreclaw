@@ -556,6 +556,27 @@ gboolean
 lc_device_verifier_has_cross_signing(LcDeviceVerifier *self);
 
 /**
+ * lc_verification_escape:
+ * @text: (nullable): text another party chose: a user id, a device id, a
+ *   display name, a cancellation reason
+ *
+ * Makes @text safe to show: on a terminal, in a decision card, in a log
+ * or in the audit log.  Control characters (C0, DEL, C1 -- ESC and CR
+ * among them) and bytes that are not UTF-8 become `\xNN`; characters
+ * that reorder or hide text (bidirectional overrides and isolates,
+ * zero-width characters, U+FEFF) become `\u{NNNN}`; a backslash
+ * becomes `\\`, so an escape cannot be faked.  Anything else, emoji
+ * included, is kept.  An ordinary Matrix id comes back unchanged.
+ *
+ * Returns: (transfer full) (nullable): the escaped text, or %NULL for
+ *   %NULL
+ *
+ * Since: 0.42.0
+ */
+gchar *
+lc_verification_escape(const gchar *text);
+
+/**
  * lc_verification_secret_free:
  * @secret: (nullable) (transfer full): a secret string
  *

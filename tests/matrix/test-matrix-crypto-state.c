@@ -993,6 +993,7 @@ test_concurrent_first_open(
     g_autoptr(GError) e2 = NULL;
     LcMatrixCryptoState *s1;
     LcMatrixCryptoState *s2;
+    LcMatrixCryptoState *won;
     Waiter w1;
     Waiter w2;
 
@@ -1004,22 +1005,80 @@ test_concurrent_first_open(
     waiter_run(&w2);
     s1 = lc_matrix_crypto_state_open_finish(w1.result, &e1);
     s2 = lc_matrix_crypto_state_open_finish(w2.result, &e2);
-    g_assert_no_error(e1);
-    g_assert_no_error(e2);
 
-    /* both see the same secret store: what one writes the other reads */
-    secret_put(lc_matrix_crypto_state_get_secret_store(s1), "shared", "same key");
+    /* One state, one holder (VENTURE #595): exactly one open wins, the
+     * other is refused as busy -- and the winner made a whole key. */
+    g_assert_true((s1 == NULL) != (s2 == NULL));
+    g_assert_true(g_error_matches(s1 == NULL ? e1 : e2, G_IO_ERROR,
+                                  G_IO_ERROR_BUSY));
+    won = s1 != NULL ? s1 : s2;
+    secret_put(lc_matrix_crypto_state_get_secret_store(won), "shared", "same key");
     {
         g_autofree gchar *v = NULL;
+        g_autoptr(GError) e3 = NULL;
 
-        v = secret_get(lc_matrix_crypto_state_get_secret_store(s2), "shared", &e2);
-        g_assert_no_error(e2);
+        v = secret_get(lc_matrix_crypto_state_get_secret_store(won), "shared", &e3);
+        g_assert_no_error(e3);
         g_assert_cmpstr(v, ==, "same key");
     }
-    g_object_unref(s1);
-    g_object_unref(s2);
+    g_object_unref(won);
     waiter_clear(&w1);
     waiter_clear(&w2);
+}
+
+/*
+ * Two holders of one state would move the Olm and Megolm ratchets under
+ * each other (an agent and `libreclaw matrix-verify`).  A second open
+ * while the first is held is refused at once (G_IO_ERROR_BUSY, naming
+ * the holder's pid and telling the operator to stop the agent), and
+ * leaves the first working; once the first is released, the state opens
+ * again.  The lock is a 0600 file in the state directory.
+ */
+static void
+test_second_open_refused(
+    Fixture       *fx,
+    gconstpointer  data
+){
+    g_autoptr(LcMatrixCryptoState) first = NULL;
+    g_autoptr(LcMatrixCryptoState) again = NULL;
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *lock = NULL;
+    g_autofree gchar *pid = NULL;
+    LcMatrixCryptoState *second;
+
+    first = open_state(fx->state_dir, TEST_AGENT, &error);
+    g_assert_no_error(error);
+    {
+        g_autofree gchar *dir = matrix_dir(fx, TEST_AGENT);
+
+        lock = g_build_filename(dir, "lock", NULL);
+    }
+    g_assert_cmpuint(mode_of(lock), ==, 0600);
+
+    second = open_state(fx->state_dir, TEST_AGENT, &error);
+    g_assert_null(second);
+    g_assert_error(error, G_IO_ERROR, G_IO_ERROR_BUSY);
+    pid = g_strdup_printf("pid %ld", (glong)getpid());
+    g_assert_nonnull(strstr(error->message, pid));
+    g_assert_nonnull(strstr(error->message, "Stop the agent"));
+    g_clear_error(&error);
+
+    /* The first is untouched by the refusal. */
+    secret_put(lc_matrix_crypto_state_get_secret_store(first), "still", "here");
+
+    /* Released (closed on its worker): the next open waits for that
+     * close and gets the lock. */
+    g_clear_object(&first);
+    again = open_state(fx->state_dir, TEST_AGENT, &error);
+    g_assert_no_error(error);
+    g_assert_nonnull(again);
+    {
+        g_autofree gchar *v = secret_get(
+            lc_matrix_crypto_state_get_secret_store(again), "still", &error);
+
+        g_assert_no_error(error);
+        g_assert_cmpstr(v, ==, "here");
+    }
 }
 
 /* ---- the main loop keeps running while the disk work is stuck ---- */
@@ -1216,6 +1275,7 @@ main(
     ADD("secret-store", test_secret_store);
     ADD("policy-from-config", test_policy_from_config);
     ADD("concurrent-first-open", test_concurrent_first_open);
+    ADD("second-open-refused", test_second_open_refused);
     ADD("loop-runs-while-stalled", test_loop_runs_while_stalled);
     ADD("sync-remove-refused-on-loop", test_sync_remove_refused_on_loop);
 

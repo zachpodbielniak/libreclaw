@@ -122,6 +122,51 @@ lc_verification_error_reason(const GError *error)
     return ERROR_REASONS[error->code];
 }
 
+/* Characters that reorder or hide text on a terminal or in a card. */
+static gboolean
+is_format_char(gunichar c)
+{
+    return (c >= 0x200B && c <= 0x200F) ||   /* zero width, LRM, RLM */
+           (c >= 0x202A && c <= 0x202E) ||   /* embeddings, overrides */
+           (c >= 0x2060 && c <= 0x2069) ||   /* word joiner, isolates */
+           c == 0xFEFF;                      /* zero width no-break */
+}
+
+gchar *
+lc_verification_escape(const gchar *text)
+{
+    GString *out;
+    const gchar *p;
+    const gchar *end;
+
+    if (text == NULL)
+        return NULL;
+
+    out = g_string_sized_new(strlen(text));
+    p = text;
+    end = text + strlen(text);
+    while (p < end) {
+        gunichar c = g_utf8_get_char_validated(p, end - p);
+
+        if (c == (gunichar)-1 || c == (gunichar)-2) {
+            /* Not UTF-8: the byte, escaped. */
+            g_string_append_printf(out, "\\x%02X", (guint)(guchar)*p);
+            p++;
+            continue;
+        }
+        if (c < 0x20 || c == 0x7F || (c >= 0x80 && c <= 0x9F))
+            g_string_append_printf(out, "\\x%02X", (guint)c);
+        else if (is_format_char(c))
+            g_string_append_printf(out, "\\u{%04X}", (guint)c);
+        else if (c == '\\')
+            g_string_append(out, "\\\\");
+        else
+            g_string_append_len(out, p, g_utf8_next_char(p) - p);
+        p = g_utf8_next_char(p);
+    }
+    return g_string_free(out, FALSE);
+}
+
 void
 lc_verification_secret_free(gchar *secret)
 {
@@ -202,13 +247,19 @@ lc_verification_new(
     g_return_val_if_fail(channel_id != NULL, NULL);
     g_return_val_if_fail(other_user_id != NULL, NULL);
 
+    /*
+     * Everything the other side chose is escaped here, once, so no
+     * consumer of a snapshot -- the link, a terminal, a log, the audit
+     * log -- can be handed control characters or reordering marks
+     * (VENTURE #595 review).  A snapshot's strings are for showing.
+     */
     self = g_object_new(LC_TYPE_VERIFICATION, NULL);
-    self->id              = g_strdup(id);
+    self->id              = lc_verification_escape(id);
     self->channel_id      = g_strdup(channel_id);
     self->state           = state;
-    self->other_user_id   = g_strdup(other_user_id);
-    self->other_device_id = g_strdup(other_device_id);
-    self->room_id         = g_strdup(room_id);
+    self->other_user_id   = lc_verification_escape(other_user_id);
+    self->other_device_id = lc_verification_escape(other_device_id);
+    self->room_id         = lc_verification_escape(room_id);
     self->we_started      = we_started;
     return self;
 }
@@ -247,8 +298,8 @@ lc_verification_set_cancelled(
 
     g_free(self->cancel_code);
     g_free(self->cancel_reason);
-    self->cancel_code   = g_strdup(code);
-    self->cancel_reason = g_strdup(reason);
+    self->cancel_code   = lc_verification_escape(code);
+    self->cancel_reason = lc_verification_escape(reason);
 }
 
 /**
