@@ -5565,6 +5565,24 @@ lc_app_peek_audio_manager(LcApp *self)
     return self->audio_manager;
 }
 
+/* Test seam (lc-app-private.h): an in-process command plugin. */
+gboolean
+lc_app_test_add_command_plugin(
+    LcApp    *self,
+    LcPlugin *plugin
+){
+    g_return_val_if_fail(LC_IS_APP(self), FALSE);
+    g_return_val_if_fail(LC_IS_COMMAND_HANDLER(plugin), FALSE);
+
+    if (self->plugin_manager == NULL)
+        return FALSE;
+
+    /* The manager's lists hold borrowed pointers, as for a loaded one. */
+    g_ptr_array_add(lc_plugin_manager_get_command_plugins(
+                        self->plugin_manager), plugin);
+    return TRUE;
+}
+
 LcConfig *
 lc_app_get_config(LcApp *self)
 {
@@ -7491,6 +7509,24 @@ process_msg_after_hooks(
                 if (prefix != NULL && cmd_body != NULL &&
                     g_str_has_prefix(cmd_body, prefix))
                 {
+                    /*
+                     * A plugin command acts with the agent's authority:
+                     * not for a sender the channel does not vouch for,
+                     * unless the handler says it is safe for anyone
+                     * (#589).  Refused silently and consumed, as a
+                     * built-in refuses a sender outside its list.
+                     */
+                    if (!lc_inbound_message_get_sender_trusted(check_msg) &&
+                        !lc_command_handler_allows_untrusted(handler))
+                    {
+                        g_info("Plugin command '%s' refused for '%s': the "
+                               "channel does not vouch for the sender",
+                               prefix,
+                               lc_inbound_message_get_sender_id(check_msg));
+                        lc_inbound_message_free(filtered_msg);
+                        return;
+                    }
+
                     response = lc_command_handler_handle_command(
                         handler, (LcInboundMessage *)check_msg);
                     if (response != NULL) {
@@ -7547,8 +7583,10 @@ process_msg_after_hooks(
 
                 help = g_string_new("Available commands:\n");
 
-                /* Config-defined commands (filtered by room) */
-                commands = lc_config_get_commands(self->config);
+                /* Config-defined commands (filtered by room); none for
+                 * a sender the channel does not vouch for (#589). */
+                commands = lc_inbound_message_get_sender_trusted(check_msg)
+                    ? lc_config_get_commands(self->config) : NULL;
                 if (commands != NULL) {
                     for (hi = 0; hi < commands->len; hi++) {
                         LcCommand   *cmd_def;
@@ -7584,7 +7622,11 @@ process_msg_after_hooks(
                         prefix = lc_command_handler_get_command_prefix(handler);
                         desc   = lc_command_handler_get_description(handler);
 
-                        if (prefix != NULL) {
+                        /* Only what this sender may run (#589). */
+                        if (prefix != NULL &&
+                            (lc_inbound_message_get_sender_trusted(check_msg) ||
+                             lc_command_handler_allows_untrusted(handler)))
+                        {
                             g_string_append_printf(
                                 help, "  %s -- %s\n",
                                 prefix,
@@ -8662,6 +8704,25 @@ process_msg_after_hooks(
                         LcCronPayloadKind  kind;
                         const gchar       *payload;
                         CommandDispatchData *ddata;
+
+                        /*
+                         * The operator's command (a shell command, or a
+                         * prompt in a session of its own) runs with the
+                         * agent's authority: never for a sender the
+                         * channel does not vouch for (#589).  Refused
+                         * silently, like a built-in's denial.
+                         */
+                        if (!lc_inbound_message_get_sender_trusted(
+                                check_msg))
+                        {
+                            g_info("Command '!%s' refused for '%s': the "
+                                   "channel does not vouch for the sender",
+                                   name,
+                                   lc_inbound_message_get_sender_id(
+                                       check_msg));
+                            lc_inbound_message_free(filtered_msg);
+                            return;
+                        }
 
                         kind    = lc_command_get_payload_kind(cmd_def);
                         payload = lc_command_get_payload(cmd_def);

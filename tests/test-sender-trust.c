@@ -17,9 +17,16 @@
  * trusted sender in the lists, and refuses (silently, as for anybody
  * not in a list) the same sender untrusted.  The fake channel records
  * every reply the app sends.
+ *
+ * Commands that no list gates act with the agent's authority too: a
+ * config-defined shell command from an untrusted sender must not run
+ * (a marker file it would create stays absent), and a plugin command
+ * is refused an untrusted sender unless its handler opts in
+ * (lc_command_handler_allows_untrusted()).
  */
 
 #include <libreclaw.h>
+#include "core/lc-app-private.h"
 
 #include <glib/gstdio.h>
 #include <string.h>
@@ -152,6 +159,103 @@ test_trust_channel_init(TestTrustChannel *self)
 	self->sent = g_ptr_array_new_with_free_func(g_free);
 }
 
+/* ── Command plugins: one that opts in, one that does not ──────── */
+
+#define TEST_TYPE_CMD_PLUGIN (test_cmd_plugin_get_type())
+G_DECLARE_FINAL_TYPE(TestCmdPlugin, test_cmd_plugin, TEST, CMD_PLUGIN,
+                     LcPlugin)
+
+/*
+ * A command plugin answering @prefix with "@prefix ran", that opts in
+ * to untrusted senders when @open.  How often it ran is counted.
+ */
+struct _TestCmdPlugin
+{
+	LcPlugin  parent_instance;
+	gchar    *prefix;
+	gboolean  open;
+	guint     runs;
+};
+
+static void test_cmd_plugin_iface_init(LcCommandHandlerInterface *iface);
+
+G_DEFINE_FINAL_TYPE_WITH_CODE(TestCmdPlugin, test_cmd_plugin, LC_TYPE_PLUGIN,
+	G_IMPLEMENT_INTERFACE(LC_TYPE_COMMAND_HANDLER,
+	                      test_cmd_plugin_iface_init))
+
+static const gchar *
+cmd_plugin_get_name(LcPlugin *plugin)
+{
+	(void)plugin;
+	return "Trust command plugin";
+}
+
+static const gchar *
+cmd_plugin_get_prefix(LcCommandHandler *handler)
+{
+	return TEST_CMD_PLUGIN(handler)->prefix;
+}
+
+static LcOutboundMessage *
+cmd_plugin_handle(
+	LcCommandHandler       *handler,
+	const LcInboundMessage *msg
+){
+	TestCmdPlugin *self = TEST_CMD_PLUGIN(handler);
+	g_autofree gchar *body = g_strdup_printf("%s ran", self->prefix);
+
+	self->runs++;
+	return lc_outbound_message_new(lc_inbound_message_get_channel_id(msg),
+	                               lc_inbound_message_get_room_id(msg),
+	                               NULL, body, NULL, NULL);
+}
+
+static gboolean
+cmd_plugin_allows_untrusted(LcCommandHandler *handler)
+{
+	return TEST_CMD_PLUGIN(handler)->open;
+}
+
+static void
+test_cmd_plugin_iface_init(LcCommandHandlerInterface *iface)
+{
+	iface->get_command_prefix = cmd_plugin_get_prefix;
+	iface->handle_command     = cmd_plugin_handle;
+	iface->allows_untrusted   = cmd_plugin_allows_untrusted;
+}
+
+static void
+test_cmd_plugin_finalize(GObject *object)
+{
+	g_free(TEST_CMD_PLUGIN(object)->prefix);
+	G_OBJECT_CLASS(test_cmd_plugin_parent_class)->finalize(object);
+}
+
+static void
+test_cmd_plugin_class_init(TestCmdPluginClass *klass)
+{
+	G_OBJECT_CLASS(klass)->finalize = test_cmd_plugin_finalize;
+	LC_PLUGIN_CLASS(klass)->get_name = cmd_plugin_get_name;
+}
+
+static void
+test_cmd_plugin_init(TestCmdPlugin *self)
+{
+	(void)self;
+}
+
+static TestCmdPlugin *
+cmd_plugin_new(
+	const gchar *prefix,
+	gboolean     open
+){
+	TestCmdPlugin *self = g_object_new(TEST_TYPE_CMD_PLUGIN, NULL);
+
+	self->prefix = g_strdup(prefix);
+	self->open = open;
+	return self;
+}
+
 /* ── Loop helpers ────────────────────────────────────────────────── */
 
 /* Drive the loop until @done or fifteen seconds have passed. */
@@ -245,8 +349,15 @@ app_fx_init(AppFx *fx)
 		"session:\n"
 		"  command_allowed_users: [\"" OWNER "\"]\n"
 		"messages:\n"
-		"  command_allowed_users: [\"" OWNER "\"]\n",
-		test_dir);
+		"  command_allowed_users: [\"" OWNER "\"]\n"
+		"plugins:\n"
+		"  enabled: true\n"
+		"commands:\n"
+		"  - name: \"mark\"\n"
+		"    description: \"Leave a mark\"\n"
+		"    payload_kind: \"shell_command\"\n"
+		"    command: \"touch %s/mark-$$\"\n",
+		test_dir, test_dir);
 	g_assert_true(g_file_set_contents(config_path, config, -1, NULL));
 
 	fx->app = lc_app_new_embedded(config_path, NULL, NULL);
@@ -360,6 +471,123 @@ test_help(void)
 	app_fx_clear(&fx);
 }
 
+/* Whether the "mark" command left any marker in test_dir. */
+static gboolean
+marked(void)
+{
+	g_autoptr(GDir) dir = g_dir_open(test_dir, 0, NULL);
+	const gchar *name;
+
+	g_assert_nonnull(dir);
+	while ((name = g_dir_read_name(dir)) != NULL) {
+		if (g_str_has_prefix(name, "mark-"))
+			return TRUE;
+	}
+	return FALSE;
+}
+
+/*
+ * A config-defined shell command (no allow list gates it) does not run
+ * for an untrusted sender: no marker, no reply, and !help does not list
+ * it.  The same sender trusted runs it.
+ */
+static void
+test_config_command(void)
+{
+	AppFx fx = { NULL, NULL };
+
+	app_fx_init(&fx);
+
+	g_assert_cmpuint(say(&fx, "!mark", FALSE), ==, 0);
+	pump_for(500);
+	g_assert_false(marked());
+
+	/* !help: the untrusted sender is not shown it. */
+	{
+		LcInboundMessage *msg;
+		guint before = fx.channel->sent->len;
+
+		msg = lc_inbound_message_new("trustfake", OWNER, "Zach",
+		                             "!room:x", NULL, "!help", 0);
+		lc_inbound_message_set_sender_trusted(msg, FALSE);
+		g_signal_emit_by_name(fx.channel, "message-received", msg);
+		lc_inbound_message_free(msg);
+		PUMP_UNTIL(fx.channel->sent->len > before);
+	}
+	g_assert_null(strstr(last_reply(&fx), "!mark"));
+
+	g_assert_cmpuint(say(&fx, "!help", TRUE), ==, 1);
+	g_assert_nonnull(strstr(last_reply(&fx), "!mark"));
+
+	/* Trusted: it runs (the marker appears; the reply follows). */
+	say(&fx, "!mark", TRUE);
+	PUMP_UNTIL(marked());
+
+	app_fx_clear(&fx);
+}
+
+/*
+ * Plugin commands: refused to an untrusted sender by default (it never
+ * runs, nothing is sent), run for a trusted one; a handler that opts
+ * in runs for both.  !help lists to an untrusted sender only the one
+ * that opted in.
+ */
+static void
+test_plugin_command(void)
+{
+	AppFx fx = { NULL, NULL };
+	g_autoptr(TestCmdPlugin) closed = cmd_plugin_new("!closed", FALSE);
+	g_autoptr(TestCmdPlugin) open = cmd_plugin_new("!open", TRUE);
+
+	app_fx_init(&fx);
+	g_assert_true(lc_app_test_add_command_plugin(fx.app, LC_PLUGIN(closed)));
+	g_assert_true(lc_app_test_add_command_plugin(fx.app, LC_PLUGIN(open)));
+
+	g_assert_cmpuint(say(&fx, "!closed now", FALSE), ==, 0);
+	g_assert_cmpuint(closed->runs, ==, 0);
+	g_assert_cmpuint(say(&fx, "!closed now", TRUE), ==, 1);
+	g_assert_cmpstr(last_reply(&fx), ==, "!closed ran");
+	g_assert_cmpuint(closed->runs, ==, 1);
+
+	/* Opted in: anybody. */
+	{
+		LcInboundMessage *msg;
+		guint before = fx.channel->sent->len;
+
+		msg = lc_inbound_message_new("trustfake", OWNER, "Zach",
+		                             "!room:x", NULL, "!open now", 0);
+		lc_inbound_message_set_sender_trusted(msg, FALSE);
+		g_signal_emit_by_name(fx.channel, "message-received", msg);
+		lc_inbound_message_free(msg);
+		PUMP_UNTIL(fx.channel->sent->len > before);
+	}
+	g_assert_cmpstr(last_reply(&fx), ==, "!open ran");
+	g_assert_cmpuint(open->runs, ==, 1);
+
+	/* The wrapper reports what each handler says. */
+	g_assert_false(lc_command_handler_allows_untrusted(
+		LC_COMMAND_HANDLER(closed)));
+	g_assert_true(lc_command_handler_allows_untrusted(
+		LC_COMMAND_HANDLER(open)));
+
+	/* !help for an untrusted sender: !open, not !closed. */
+	{
+		LcInboundMessage *msg;
+		guint before = fx.channel->sent->len;
+
+		msg = lc_inbound_message_new("trustfake", OWNER, "Zach",
+		                             "!room:x", NULL, "!help", 0);
+		lc_inbound_message_set_sender_trusted(msg, FALSE);
+		g_signal_emit_by_name(fx.channel, "message-received", msg);
+		lc_inbound_message_free(msg);
+		PUMP_UNTIL(fx.channel->sent->len > before);
+	}
+	g_assert_nonnull(strstr(last_reply(&fx), "!open"));
+	g_assert_null(strstr(last_reply(&fx), "!closed"));
+
+	app_fx_clear(&fx);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -379,6 +607,8 @@ main(int argc, char *argv[])
 	g_test_add_func("/sender-trust/flag", test_flag);
 	g_test_add_func("/sender-trust/commands", test_commands);
 	g_test_add_func("/sender-trust/help", test_help);
+	g_test_add_func("/sender-trust/config-command", test_config_command);
+	g_test_add_func("/sender-trust/plugin-command", test_plugin_command);
 
 	return g_test_run();
 }

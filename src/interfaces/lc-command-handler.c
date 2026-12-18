@@ -119,3 +119,22 @@ lc_command_handler_handle_command(
 
     return iface->handle_command(self, msg);
 }
+
+/*
+ * lc_command_handler_allows_untrusted:
+ *
+ * See the header.  A handler that does not implement the vfunc (every
+ * one written before 0.41.0) is refused an untrusted sender.
+ */
+gboolean
+lc_command_handler_allows_untrusted(LcCommandHandler *self)
+{
+    LcCommandHandlerInterface *iface;
+
+    g_return_val_if_fail(LC_IS_COMMAND_HANDLER(self), FALSE);
+
+    iface = LC_COMMAND_HANDLER_GET_IFACE(self);
+    if (iface->allows_untrusted == NULL)
+        return FALSE;
+    return iface->allows_untrusted(self);
+}

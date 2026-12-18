@@ -14,7 +14,7 @@ A plugin can implement one or more of these GInterfaces:
 
 | Interface          | Purpose                                 | When it runs                          |
 |--------------------+-----------------------------------------+---------------------------------------|
-| =LcCommandHandler= | Respond to bot commands (e.g., =!ping=) | Before AI processing (short-circuits) |
+| =LcCommandHandler= | Respond to bot commands (e.g., =!ping=) | Before AI processing (short-circuits); refused to an untrusted sender unless =allows_untrusted= says otherwise (Since 0.41.0) |
 | =LcMessageFilter=  | Modify or drop messages before/after AI | Before and after AI processing        |
 | =LcChannel=        | Add a new messaging backend             | Registered with =LcChannelManager=    |
 
@@ -144,11 +144,30 @@ example_handle_command(
     );
 }
 
+/**
+ * example_allows_untrusted:
+ * @handler: the command handler (this plugin)
+ *
+ * "!ping" reads nothing private and changes nothing, so it may answer
+ * a sender the channel does not vouch for (an unverified device in an
+ * encrypted Matrix room).  A command that does anything more leaves
+ * this out: it is then refused such senders (VENTURE #589).
+ *
+ * Returns: %TRUE
+ */
+static gboolean
+example_allows_untrusted(LcCommandHandler *handler)
+{
+    (void)handler;
+    return TRUE;
+}
+
 static void
 command_handler_iface_init(LcCommandHandlerInterface *iface)
 {
     iface->get_command_prefix = example_get_command_prefix;
     iface->handle_command     = example_handle_command;
+    iface->allows_untrusted   = example_allows_untrusted;
 }
 
 /* ── GObject boilerplate ─────────────────────────────── */
@@ -179,6 +198,8 @@ lc_plugin_register(void)
     return LC_TYPE_PLUGIN_EXAMPLE;
 }
 #+end_src
+
+*Untrusted senders (Since 0.41.0, VENTURE #589).* LcApp hands a command handler only messages whose sender the channel vouches for (=lc_inbound_message_get_sender_trusted()=), unless the handler implements =allows_untrusted= and returns =TRUE= (=lc_command_handler_allows_untrusted()=). An untrusted sender is one the channel cannot authenticate --- today, a device nobody verified in an encrypted Matrix room read under =channels.matrix.encryption_accept: unverified=, whose sender id the homeserver may have made up. A refused command is consumed silently, as a built-in refuses a sender outside its allow list, and =!help= does not list it to that sender. Opt in only for a command that is safe for anyone who can write in the room: it reads nothing private, changes nothing, spends nothing. =!ping= above is such a command; a handler written before 0.41.0 leaves the vfunc =NULL= and is refused untrusted senders. The vfunc takes one of the interface's reserved slots, so existing plugin binaries keep working.
 
 ** Key Concepts
 *** The Entry Point

@@ -28,6 +28,21 @@ G_BEGIN_DECLS
  */
 LcAudioManager *lc_app_peek_audio_manager(LcApp *self);
 
+/*
+ * lc_app_test_add_command_plugin:
+ * @self: an #LcApp started with plugins enabled
+ * @plugin: an #LcPlugin implementing #LcCommandHandler (borrowed: the
+ *   caller keeps it alive until the app is stopped)
+ *
+ * Test seam (VENTURE #589): adds an in-process command plugin as if
+ * the plugin manager had loaded it, so a test can check how LcApp
+ * dispatches plugin commands without building a module.  Returns
+ * FALSE (and adds nothing) when the app has no plugin manager.  Main
+ * thread only.
+ */
+gboolean lc_app_test_add_command_plugin(LcApp    *self,
+                                        LcPlugin *plugin);
+
 #endif /* __GI_SCANNER__ */
 
 G_END_DECLS

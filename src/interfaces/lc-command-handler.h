@@ -31,6 +31,9 @@ G_DECLARE_INTERFACE(LcCommandHandler, lc_command_handler, LC, COMMAND_HANDLER, G
  *   (optional, may be %NULL). Example: "!remind <time> <message>".
  * @handle_command: processes a command message and returns an
  *   outbound response, or %NULL if the command was not applicable.
+ * @allows_untrusted: whether the command may run for a sender the
+ *   channel does not vouch for (optional; %NULL means %FALSE).  See
+ *   lc_command_handler_allows_untrusted().  Since: 0.41.0
  *
  * The virtual table for the #LcCommandHandler interface. Plugins
  * that implement this interface can intercept messages whose body
@@ -45,9 +48,10 @@ struct _LcCommandHandlerInterface {
     const gchar *       (*get_usage)          (LcCommandHandler *self);
     LcOutboundMessage * (*handle_command)     (LcCommandHandler       *self,
                                                const LcInboundMessage *msg);
+    gboolean            (*allows_untrusted)   (LcCommandHandler *self);
 
     /*< private >*/
-    gpointer _reserved[6];
+    gpointer _reserved[5];
 };
 
 /**
@@ -102,5 +106,27 @@ lc_command_handler_handle_command(
     LcCommandHandler       *self,
     const LcInboundMessage *msg
 );
+
+/**
+ * lc_command_handler_allows_untrusted:
+ * @self: an object implementing #LcCommandHandler
+ *
+ * Whether LcApp may hand this command a message whose sender the
+ * channel does not vouch for (lc_inbound_message_get_sender_trusted()
+ * is %FALSE: in an encrypted Matrix room, a device nobody verified).
+ * %FALSE unless the handler implements the allows_untrusted vfunc and
+ * returns %TRUE: a command acts with the agent's authority, and an
+ * unvouched-for sender id may be the homeserver's invention (VENTURE
+ * #589).  Opt in only for a command that is safe for anyone who can
+ * write in the room -- one that reads nothing private and changes
+ * nothing, such as a ping.  A refused command is dropped silently, as
+ * a built-in command refuses a sender outside its allow list.
+ *
+ * Returns: %TRUE if the command may run for an untrusted sender
+ *
+ * Since: 0.41.0
+ */
+gboolean
+lc_command_handler_allows_untrusted(LcCommandHandler *self);
 
 G_END_DECLS

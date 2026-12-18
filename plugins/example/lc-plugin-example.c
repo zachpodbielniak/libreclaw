@@ -119,11 +119,30 @@ example_handle_command(
     );
 }
 
+/**
+ * example_allows_untrusted:
+ * @handler: the command handler (this plugin)
+ *
+ * "!ping" reads nothing private and changes nothing, so it may answer
+ * a sender the channel does not vouch for (an unverified device in an
+ * encrypted Matrix room).  A command that does anything more leaves
+ * this out: it is then refused such senders (VENTURE #589).
+ *
+ * Returns: %TRUE
+ */
+static gboolean
+example_allows_untrusted(LcCommandHandler *handler)
+{
+    (void)handler;
+    return TRUE;
+}
+
 static void
 command_handler_iface_init(LcCommandHandlerInterface *iface)
 {
     iface->get_command_prefix = example_get_command_prefix;
     iface->handle_command     = example_handle_command;
+    iface->allows_untrusted   = example_allows_untrusted;
 }
 
 /* ------------------------------------------------------------------ */
