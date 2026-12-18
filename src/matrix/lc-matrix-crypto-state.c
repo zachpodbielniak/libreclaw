@@ -679,9 +679,11 @@ lc_matrix_crypto_state_get_device_display_name(LcMatrixCryptoState *self)
  *
  * @error: return location for a #GError
  *
- * Starts from matrix-glib's strict defaults (keys only to verified
- * devices, forwarded keys only from our own verified devices) and sets
- * the share mode from `channels.matrix.encryption_share`.
+ * Starts from matrix-glib's defaults (forwarded keys only from our own
+ * verified devices) and sets the share mode from
+ * `channels.matrix.encryption_share`.  The default is `all`, because
+ * libreclaw cannot verify devices yet (decision e21e4fd3); `verified`
+ * gives the strict behaviour.
  *
  * The blacklist switch (matrix_crypto_policy_set_blacklist_unverified())
  * is set only for `verified`, where it changes nothing but says the same
@@ -706,12 +708,12 @@ lc_matrix_crypto_state_policy_from_config(
         share = lc_config_get_channel_string(config, "matrix",
                                              LC_MATRIX_CRYPTO_POLICY_KEY);
 
-    if (share == NULL || g_strcmp0(share, "verified") == 0) {
+    if (share == NULL || g_strcmp0(share, "all") == 0) {
+        mode = MATRIX_KEY_SHARE_ALL;
+    } else if (g_strcmp0(share, "verified") == 0) {
         mode = MATRIX_KEY_SHARE_VERIFIED;
     } else if (g_strcmp0(share, "cross_signed") == 0) {
         mode = MATRIX_KEY_SHARE_CROSS_SIGNED;
-    } else if (g_strcmp0(share, "all") == 0) {
-        mode = MATRIX_KEY_SHARE_ALL;
     } else {
         g_set_error(error, LC_ERROR, LC_ERROR_CONFIG_INVALID,
                     "channels.matrix.%s '%s' is not one of verified, "

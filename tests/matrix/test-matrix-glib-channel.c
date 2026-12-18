@@ -1958,7 +1958,7 @@ bot_trust(
 
 /*
  * Alice in an encrypted room with the bot.  The bot verified her device
- * (the default, `encryption_accept: verified`, reads nobody else);
+ * (`encryption_accept: verified`, the strict setting, reads nobody else);
  * with @accept_unverified the bot also reads devices nobody verified.
  */
 /*
@@ -2421,8 +2421,8 @@ test_trust_plaintext_dropped(void)
 
 /*
  * A device the homeserver added to Alice (listed, nobody verified it)
- * sends real Megolm.  Under the default, `encryption_accept: verified`,
- * it is dropped; Alice's verified device still gets through.
+ * sends real Megolm.  Under the strict `encryption_accept: verified`
+ * (set explicitly: the default is `unverified`) it is dropped; Alice's verified device still gets through.
  */
 static void
 test_trust_unverified_dropped(void)
@@ -2700,6 +2700,102 @@ test_push_rules_override_not_a_mention(void)
 }
 
 /* ========================================================================= */
+/* The defaults (decision e21e4fd3)                                          */
+/* ========================================================================= */
+
+/*
+ * The bot built from a configuration that names neither encryption_accept
+ * nor encryption_share, the way an agent really gets one, over the mock
+ * homeserver and the agent's crypto state under fx->dir.  Its fixture
+ * does NOT verify Alice's device, because libreclaw cannot.
+ */
+static EncFx *
+enc_fx_new_defaults(void)
+{
+    EncFx *e = g_new0(EncFx, 1);
+    const gchar *members[] = { ALICE, BOT, NULL };
+    g_autofree gchar *path = NULL;
+    g_autofree gchar *yaml = NULL;
+    g_autoptr(LcConfig) config = lc_config_new();
+    g_autoptr(GError) error = NULL;
+    LcChannel *channel;
+
+    e->fx = fx_new();
+    e->alice = e2ee_device_new(e->fx->server, ALICE, "ALICEDEV");
+    share_with_all(e->alice->machine);
+    mock_e2ee_create_room(e->fx->server, E2EE_ROOM, members);
+
+    fx_route_rooms(e->fx);
+    path = g_build_filename(e->fx->dir, "agent.yaml", NULL);
+    yaml = g_strdup_printf(
+        "agent:\n  name: agent\nai:\n  model: sonnet\n"
+        "channels:\n  matrix:\n    enabled: true\n"
+        "    homeserver: %s\n    user_id: \"%s\"\n    access_token: %s\n"
+        "    encryption: true\n",
+        mock_homeserver_get_url(e->fx->server->mock), BOT, BOT_TOKEN);
+    g_assert_true(g_file_set_contents(path, yaml, -1, NULL));
+    g_assert_true(lc_config_load_from_path(config, path, &error));
+    g_assert_no_error(error);
+
+    lc_matrix_glib_register();
+    channel = lc_matrix_backend_create(config, path, &error);
+    g_assert_no_error(error);
+    g_assert_true(LC_IS_MATRIX_GLIB_CHANNEL(channel));
+    e->fx->bot = LC_MATRIX_GLIB_CHANNEL(channel);
+    g_signal_connect(e->fx->bot, "message-received", G_CALLBACK(on_message),
+                     e->fx);
+    g_signal_connect(e->fx->bot, "reaction-received", G_CALLBACK(on_reaction),
+                     e->fx);
+    fx_connect(e->fx);
+
+    /* The bot lists Alice's device but nobody verified it. */
+    bot_query_keys(e->fx, ALICE);
+    e2ee_sync(e->alice);
+    e2ee_settle_one(e->alice);
+    return e;
+}
+
+/*
+ * With NO encryption_accept and NO encryption_share set, a device nobody
+ * verified is answered -- its message is handed on -- but its sender is
+ * untrusted, so "!sessions" reaches LcApp flagged untrusted and is
+ * refused there (test-sender-trust.c: /sender-trust/...); and the bot's
+ * own messages are encrypted for that unverified device, which reads
+ * them.
+ */
+static void
+test_defaults_unverified_answered_never_trusted(void)
+{
+    EncFx *e = enc_fx_new_defaults();
+    g_autoptr(GError) error = NULL;
+    g_autoptr(MatrixEvent) last = NULL;
+    LcOutboundMessage *out;
+
+    /* inbound: read, not trusted */
+    alice_send(e, "{\"msgtype\":\"m.text\",\"body\":\"@bot !sessions\"}");
+    PUMP_UNTIL(e->fx->msgs->len == 1);
+    g_assert_cmpstr(lc_inbound_message_get_body(msg_at(e->fx, 0)), ==,
+                    "@bot !sessions");
+    g_assert_cmpstr(lc_inbound_message_get_sender_id(msg_at(e->fx, 0)), ==,
+                    ALICE);
+    g_assert_false(lc_inbound_message_get_sender_trusted(msg_at(e->fx, 0)));
+
+    /* outbound: the room key goes to the unverified device */
+    out = lc_outbound_message_new("matrix", E2EE_ROOM, NULL,
+                                  "shared with an unverified device", NULL,
+                                  NULL);
+    g_assert_true(bot_send(e->fx, out, &error));
+    g_assert_no_error(error);
+    lc_outbound_message_free(out);
+    e2ee_sync(e->alice);
+    e2ee_settle_one(e->alice);
+    last = last_event(e->alice);
+    g_assert_cmpstr(body_of_decrypted(last), ==,
+                    "shared with an unverified device");
+    enc_fx_free(e);
+}
+
+/* ========================================================================= */
 /* The factory                                                               */
 /* ========================================================================= */
 
@@ -2727,6 +2823,23 @@ test_factory_from_config(void)
     channel = lc_matrix_backend_create(config, path, &error);
     g_assert_no_error(error);
     g_assert_true(LC_IS_MATRIX_GLIB_CHANNEL(channel));
+
+    /* verified, the strict choice, is still taken for both keys. */
+    g_assert_true(g_file_set_contents(path,
+        "agent:\n  name: mg\nai:\n  model: sonnet\n"
+        "channels:\n  matrix:\n    enabled: true\n"
+        "    homeserver: https://matrix.example.org\n"
+        "    user_id: \"@bot:example.org\"\n    access_token: t\n"
+        "    encryption: true\n    encryption_share: verified\n"
+        "    encryption_accept: verified\n",
+        -1, NULL));
+    g_clear_object(&config);
+    config = lc_config_new();
+    g_assert_true(lc_config_load_from_path(config, path, &error));
+    g_clear_object(&channel);
+    channel = lc_matrix_backend_create(config, path, &error);
+    g_assert_no_error(error);
+    g_assert_nonnull(channel);
 
     /* A typo in encryption_share is refused, never widened. */
     g_assert_true(g_file_set_contents(path,
@@ -2867,6 +2980,8 @@ main(int argc, char *argv[])
                     test_trust_forwarded_key);
     g_test_add_func("/mg-channel/e2ee/push-rules-override-not-a-mention",
                     test_push_rules_override_not_a_mention);
+    g_test_add_func("/mg-channel/e2ee/defaults/unverified-answered-never-trusted",
+                    test_defaults_unverified_answered_never_trusted);
     g_test_add_func("/mg-channel/factory", test_factory_from_config);
 
     return g_test_run();

@@ -3751,7 +3751,7 @@ lc_matrix_glib_channel_init(LcMatrixGlibChannel *self)
     self->max_bot_replies     = DEFAULT_MAX_BOT_REPLIES;
     self->reply_context_limit = DEFAULT_REPLY_CONTEXT;
     self->upload_deadline_s   = DEFAULT_UPLOAD_DEADLINE_S;
-    /* matrix-glib's strict default: room keys to verified devices only. */
+    /* Overridden by the configured policy (default: share with all). */
     self->policy              = matrix_crypto_policy_new();
     self->mention_rules       = matrix_push_rules_new();
     self->context             = g_main_context_ref_thread_default();
@@ -4039,8 +4039,8 @@ backend_resolve_mentions_in_room(
  * accept_from_config:
  * @accept_unverified: (out): whether `unverified` was asked for
  *
- * `channels.matrix.encryption_accept`: `verified` (the default) or
- * `unverified`.  Anything else is refused, as encryption_share is: a
+ * `channels.matrix.encryption_accept`: `unverified` (the default: answered, but
+ * never trusted) or `verified` (strict).  Anything else is refused, as encryption_share is: a
  * typo must never be read as the wider setting.
  */
 static gboolean
@@ -4053,12 +4053,12 @@ accept_from_config(
 
     accept = lc_config_get_channel_string(config, "matrix",
                                           "encryption_accept");
-    if (accept == NULL || g_strcmp0(accept, "verified") == 0) {
-        *accept_unverified = FALSE;
+    if (accept == NULL || g_strcmp0(accept, "unverified") == 0) {
+        *accept_unverified = TRUE;
         return TRUE;
     }
-    if (g_strcmp0(accept, "unverified") == 0) {
-        *accept_unverified = TRUE;
+    if (g_strcmp0(accept, "verified") == 0) {
+        *accept_unverified = FALSE;
         return TRUE;
     }
 
@@ -4162,7 +4162,7 @@ lc_matrix_glib_channel_new_from_config(
                                             FALSE));
 
     /*
-     * encryption_share (verified, the default; cross_signed; all): one
+     * encryption_share (all, the default; cross_signed; verified): one
      * key for the key-sharing policy, parsed by the crypto state.  A
      * typo is refused rather than guessed at: guessing "all" would hand
      * room keys to devices nobody vouched for.
@@ -4175,7 +4175,7 @@ lc_matrix_glib_channel_new_from_config(
     lc_matrix_glib_channel_set_crypto_policy(self, policy);
 
     /*
-     * encryption_accept (verified, the default; unverified): which
+     * encryption_accept (unverified, the default; verified): which
      * decrypted messages are read at all.  Refused when misspelt, like
      * encryption_share.  Read when the channel is built.
      */

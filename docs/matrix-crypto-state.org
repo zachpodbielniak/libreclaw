@@ -148,20 +148,20 @@ The =MatrixStore= read and write calls themselves (=matrix_store_get_value()= an
 #+begin_src yaml
 channels:
   matrix:
-    encryption_share: verified    # the default; cross_signed or all to widen it
+    encryption_share: all         # the default; cross_signed or verified to narrow it
 #+end_src
 
 One key for one policy: =channels.matrix.encryption_share= (=LC_MATRIX_CRYPTO_POLICY_KEY=).
 
 | Value          | Room keys go to                                              |
 |----------------+--------------------------------------------------------------|
-| =verified= (default) | devices the agent verified (strict)                      |
+| =verified=       | devices the agent verified (strict)                          |
 | =cross_signed=   | those, and devices their owner cross-signed                  |
-| =all=            | every device that is not blocked                             |
+| =all= (default)  | every device that is not blocked                             |
 
-=lc_matrix_crypto_state_policy_from_config()= starts from matrix-glib's strict defaults (keys only to verified devices, forwarded keys only from our own verified devices) and sets the share mode. Unset, or no config at all, is =verified=. Anything else is refused with =LC_ERROR_CONFIG_INVALID=, and the channel is not built: a typo is never taken for a wider setting.
+=lc_matrix_crypto_state_policy_from_config()= starts from matrix-glib's defaults (forwarded keys only from our own verified devices) and sets the share mode. Unset, or no config at all, is =all=: libreclaw cannot verify devices yet, so keys to verified devices only would leave every agent unable to talk to anybody (decision e21e4fd3). Set =encryption_share: verified= for the strict policy; the unverified devices that receive keys are never trusted with commands (see =encryption_accept= in [[file:matrix-glib-channel.org::*Who sent it][Who sent it]]). Anything else is refused with =LC_ERROR_CONFIG_INVALID=, and the channel is not built: a typo is never taken for a wider setting.
 
-Why one key and not two. #473 first had a boolean =e2ee_blacklist_unverified= (default =true=) and #472 had =encryption_share=. They set the same thing --- who receives room keys --- and they conflict: matrix-glib applies the blacklist before the share mode, so =e2ee_blacklist_unverified: true= with =encryption_share: cross_signed= silently shares with verified devices only, and the cross-signing setting does nothing. =encryption_share= was kept because it says all three choices, its default is just as strict, and it was already the documented channel key. =matrix_crypto_policy_set_blacklist_unverified()= is set for =verified= only, where it repeats the mode, and left off for the other two. =e2ee_blacklist_unverified= is no longer read.
+Why one key and not two. #473 first had a boolean =e2ee_blacklist_unverified= (default =true=) and #472 had =encryption_share=. They set the same thing --- who receives room keys --- and they conflict: matrix-glib applies the blacklist before the share mode, so =e2ee_blacklist_unverified: true= with =encryption_share: cross_signed= silently shares with verified devices only, and the cross-signing setting does nothing. =encryption_share= was kept because it says all three choices, and it was already the documented channel key. =matrix_crypto_policy_set_blacklist_unverified()= is set for =verified= only, where it repeats the mode, and left off for the other two. =e2ee_blacklist_unverified= is no longer read.
 
 clawtilla generates this key into an agent's config from its own schema; that half is clawtilla's.
 

@@ -913,8 +913,10 @@ policy_config(
 
 /*
  * The key-sharing policy: one key, channels.matrix.encryption_share.
- * Strict (verified only) when unset; cross_signed and all widen it and
- * are not cancelled by the blacklist switch; a typo is refused.
+ * Unset (or no config at all) shares with every device (decision
+ * e21e4fd3: libreclaw cannot verify devices yet); `verified` is the
+ * strict choice and still works; cross_signed and all are not
+ * cancelled by the blacklist switch; a typo is refused.
  */
 static void
 test_policy_from_config(
@@ -926,6 +928,8 @@ test_policy_from_config(
     g_autoptr(MatrixCryptoPolicy) cross = NULL;
     g_autoptr(MatrixCryptoPolicy) all = NULL;
     g_autoptr(MatrixCryptoPolicy) bad = NULL;
+    g_autoptr(MatrixCryptoPolicy) strict = NULL;
+    g_autoptr(LcConfig) cfg_strict = NULL;
     g_autoptr(LcConfig) cfg_unset = NULL;
     g_autoptr(LcConfig) cfg_cross = NULL;
     g_autoptr(LcConfig) cfg_all = NULL;
@@ -936,15 +940,24 @@ test_policy_from_config(
 
     def = lc_matrix_crypto_state_policy_from_config(NULL, &error);
     g_assert_no_error(error);
-    g_assert_cmpint(matrix_crypto_policy_get_share_keys_with(def), ==, MATRIX_KEY_SHARE_VERIFIED);
-    g_assert_true(matrix_crypto_policy_get_blacklist_unverified(def));
+    g_assert_cmpint(matrix_crypto_policy_get_share_keys_with(def), ==, MATRIX_KEY_SHARE_ALL);
+    g_assert_false(matrix_crypto_policy_get_blacklist_unverified(def));
 
     cfg_unset = policy_config(fx->state_dir, "unset.yaml",
                               "channels:\n  matrix:\n    enabled: false\n");
     unset = lc_matrix_crypto_state_policy_from_config(cfg_unset, &error);
     g_assert_no_error(error);
-    g_assert_cmpint(matrix_crypto_policy_get_share_keys_with(unset), ==, MATRIX_KEY_SHARE_VERIFIED);
-    g_assert_true(matrix_crypto_policy_get_blacklist_unverified(unset));
+    g_assert_cmpint(matrix_crypto_policy_get_share_keys_with(unset), ==, MATRIX_KEY_SHARE_ALL);
+    g_assert_false(matrix_crypto_policy_get_blacklist_unverified(unset));
+
+    /* an explicit `verified` is still the strict policy */
+    cfg_strict = policy_config(fx->state_dir, "strict.yaml",
+                               "channels:\n  matrix:\n    enabled: false\n"
+                               "    " LC_MATRIX_CRYPTO_POLICY_KEY ": verified\n");
+    strict = lc_matrix_crypto_state_policy_from_config(cfg_strict, &error);
+    g_assert_no_error(error);
+    g_assert_cmpint(matrix_crypto_policy_get_share_keys_with(strict), ==, MATRIX_KEY_SHARE_VERIFIED);
+    g_assert_true(matrix_crypto_policy_get_blacklist_unverified(strict));
 
     cfg_cross = policy_config(fx->state_dir, "cross.yaml",
                               "channels:\n  matrix:\n    enabled: false\n"

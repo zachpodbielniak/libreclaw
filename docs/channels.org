@@ -228,8 +228,8 @@ The encrypted channel keeps each agent's Matrix state (SQLCipher store, sealed s
 | Key                                | Default    | Meaning                                                                                              |
 |------------------------------------+------------+------------------------------------------------------------------------------------------------------|
 | =channels.matrix.encryption=         | =false=      | Read and write encrypted rooms (selects the matrix-glib channel).                                     |
-| =channels.matrix.encryption_share=   | =verified=   | Who receives the room keys of the agent's messages: =verified= (strict), =cross_signed= or =all=. Anything else is refused. |
-| =channels.matrix.encryption_accept=  | =verified=   | Which decrypted messages are read: =verified= (sender authenticated by a verified device) or =unverified= (also unverified devices, answered but never granted a command allow list). Plaintext in an encrypted room is always dropped. Anything else is refused. |
+| =channels.matrix.encryption_share=   | =all=   | Who receives the room keys of the agent's messages: =all= (every device that is not blocked; the default, because libreclaw cannot verify devices yet), =cross_signed= or =verified= (strict). Anything else is refused. |
+| =channels.matrix.encryption_accept=  | =unverified=   | Which decrypted messages are read: =unverified= (the default: unverified devices are answered, but their sender is never trusted --- no built-in =!= command, no config =commands:=, no plugin command unless it opts in, no =$ OVERRIDE=) or =verified= (strict: only a sender authenticated by a verified device). Plaintext in an encrypted room is always dropped. Anything else is refused. |
 | =channels.matrix.device_id=          | from token | The device the access token belongs to, when the homeserver's =whoami= does not name one.          |
 
 Deleting an agent must also delete this state: =libreclaw matrix-forget -c <config> --yes= (the agent stopped). Layout, key handling, the secret file format and the API are in [[file:matrix-crypto-state.org][matrix-crypto-state.org]].
