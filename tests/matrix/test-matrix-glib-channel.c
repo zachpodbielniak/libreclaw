@@ -3797,6 +3797,63 @@ test_verify_per_sender_cap(void)
     ver_fx_free(vf);
 }
 
+/* Puts a to-device event from @sender straight into the bot's inbox, as
+ * a homeserver (or anyone who can send to-device) could. */
+static void
+inject_to_bot(
+    Fx          *fx,
+    const gchar *type,
+    const gchar *sender,
+    JsonObject  *content
+){
+    JsonObject *event = json_object_new();
+
+    json_object_set_string_member(event, "type", type);
+    json_object_set_string_member(event, "sender", sender);
+    json_object_set_object_member(event, "content", content);
+    json_array_add_object_element(
+        e2ee_array(fx->server->inbox, BOT "|" BOT_DEVICE), event);
+}
+
+/*
+ * A request naming a device its sender does not list never becomes a
+ * decision (matrix-glib v0.22.2 checks the device against the sender's
+ * list first): the operator cannot be asked to verify "ALICEDEV\x1b..."
+ * or a device the homeserver made up.  A request from Alice's real
+ * device right after it does reach the operator.
+ */
+static void
+test_verify_unlisted_device_no_card(void)
+{
+    VerFx *vf = ver_fx_new(FALSE);
+    g_autoptr(GError) error = NULL;
+    JsonObject *content;
+    JsonArray *methods;
+
+    content = json_object_new();
+    methods = json_array_new();
+    json_array_add_string_element(methods, "m.sas.v1");
+    json_object_set_string_member(content, "from_device", "GHOSTDEV");
+    json_object_set_array_member(content, "methods", methods);
+    json_object_set_string_member(content, "transaction_id", "tx-ghost");
+    json_object_set_int_member(content, "timestamp",
+                               g_get_real_time() / 1000);
+    inject_to_bot(vf->e->fx, "m.key.verification.request", ALICE, content);
+    pump_for(1500);
+    g_assert_cmpuint(vf->flows->len, ==, 0);
+
+    /* Her real device still gets through. */
+    vf->alice_req = matrix_crypto_machine_request_device_verification(
+        vf->e->alice->machine, BOT, BOT_DEVICE, &error);
+    g_assert_no_error(error);
+    ALICE_UNTIL(vf, flow_in(vf, LC_VERIFICATION_STATE_REQUESTED) != NULL);
+    g_assert_cmpuint(vf->flows->len, ==, 1);
+    g_assert_cmpstr(lc_verification_get_other_device_id(
+                        flow_in(vf, LC_VERIFICATION_STATE_REQUESTED)), ==,
+                    "ALICEDEV");
+    ver_fx_free(vf);
+}
+
 /* What the CLI printed so far, read without blocking the loop. */
 typedef struct {
     GInputStream *out;
@@ -4556,6 +4613,8 @@ main(int argc, char *argv[])
                     test_verify_signs_their_identity);
     g_test_add_func("/mg-channel/verify/per-sender-cap",
                     test_verify_per_sender_cap);
+    g_test_add_func("/mg-channel/verify/unlisted-device-no-card",
+                    test_verify_unlisted_device_no_card);
     g_test_add_func("/mg-channel/verify/cli", test_verify_cli);
     g_test_add_func("/mg-channel/verify/cli-pick", test_verify_cli_pick);
     g_test_add_func("/mg-channel/verify/cli-bootstrap",
