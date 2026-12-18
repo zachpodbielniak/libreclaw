@@ -99,6 +99,26 @@ void lc_matrix_glib_channel_set_crypto_policy(
                                       const MatrixCryptoPolicy *policy);
 
 /**
+ * lc_matrix_glib_channel_set_accept_unverified:
+ * @self: the channel
+ * @accept: whether a message from a device nobody verified is read
+ *
+ * In an encrypted room a message is read only when matrix-glib
+ * authenticated its sender: by default, only one decrypted with a key
+ * from a verified device of the sender (%MATRIX_EVENT_VERIFICATION_VERIFIED).
+ * With @accept, one from a device the sender lists that is not verified
+ * (%MATRIX_EVENT_VERIFICATION_UNVERIFIED_DEVICE) is read too, but handed
+ * on untrusted (lc_inbound_message_set_sender_trusted()): it is
+ * answered, and passes no permission check.  Plaintext in an encrypted
+ * room, a key no listed device owns and a forwarded key are dropped
+ * either way.  From a configuration it is
+ * `channels.matrix.encryption_accept` (`verified` | `unverified`).
+ * VENTURE #589.
+ */
+void lc_matrix_glib_channel_set_accept_unverified(LcMatrixGlibChannel *self,
+                                                  gboolean             accept);
+
+/**
  * lc_matrix_glib_channel_set_state:
  * @self: the channel
  * @state_dir: (nullable): where the agent's Matrix store lives

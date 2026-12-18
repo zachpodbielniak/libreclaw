@@ -44,7 +44,11 @@
  *      decrypted yet), then the replied-to event, then an attachment's
  *      download.  The filters -- own messages, m.notice, empty bodies,
  *      bots past their allowance, require_mention -- run on the head, on
- *      the decrypted event, so they see what a person would.
+ *      the decrypted event, so they see what a person would.  Before
+ *      them, who sent it (#589, event_trust()): in an encrypted room a
+ *      plaintext event, or one whose key does not authenticate its
+ *      sender, is dropped; one from an unverified device is dropped, or
+ *      under `encryption_accept: unverified` handed on untrusted.
  *   4. ::message-received, one per event: one turn per message.  The
  *      channel never raises typing; LcApp does that when it drains the
  *      message into a turn (AGENTS.md).
@@ -106,6 +110,7 @@ struct _LcMatrixGlibChannel
     LcAttachmentsConfig *attachments_config;
     gboolean             encryption;
     MatrixCryptoPolicy  *policy;          /* who gets our room keys */
+    gboolean             accept_unverified; /* encryption_accept */
     gchar               *state_dir;
     gchar               *agent_id;
 
@@ -648,6 +653,7 @@ struct _InItem {
     /* Decided by the filter. */
     gchar               *sender;
     gchar               *sender_name;
+    gboolean             trusted;     /* the sender is authenticated */
     gchar               *body;
     gboolean             use_reply_to;
     gint64               ts;
@@ -853,6 +859,99 @@ decrypt_failed_for_good(MatrixEvent *event)
                                              MATRIX_ERROR_KEY);
 }
 
+/* ------------------------------------------------------------------------- */
+/* Who sent it: the trust verdict (VENTURE #589)                             */
+/* ------------------------------------------------------------------------- */
+
+/*
+ * EventTrust:
+ * @EVENT_DROP: never acted on
+ * @EVENT_UNTRUSTED: acted on, but its sender is only claimed: handed on
+ *   with lc_inbound_message_set_sender_trusted(FALSE), so it passes no
+ *   permission check
+ * @EVENT_TRUSTED: the sender is as authenticated as this room allows
+ *
+ * In an encrypted room the homeserver is trusted with availability and
+ * metadata only, never with who said what: it can forge a plaintext
+ * event with any sender, or add a device to any of its users and send
+ * Megolm from it.  Only matrix-glib's verdict on the decrypted event
+ * says who wrote it.
+ */
+typedef enum {
+    EVENT_DROP = 0,
+    EVENT_UNTRUSTED,
+    EVENT_TRUSTED
+} EventTrust;
+
+/*
+ * event_trust:
+ * @room: (nullable): the room @event is in
+ * @event: the event as received (the envelope, not the decrypted one)
+ * @why: (out): what was wrong with a dropped one, for the log
+ *
+ * - A room that is not encrypted (matrix-glib's sticky state) has no
+ *   other source of truth than the homeserver: its events are trusted
+ *   as the libsoup channel trusts them.
+ * - In an encrypted room an event that was not encrypted is dropped,
+ *   whatever it is: the server could have written it.
+ * - A decrypted event goes by matrix-glib's verdict
+ *   (matrix_encrypted_event_get_verification()): VERIFIED is trusted;
+ *   UNVERIFIED_DEVICE (a device the sender lists, that nobody verified)
+ *   is dropped unless `encryption_accept: unverified`, and then
+ *   untrusted; UNKNOWN_DEVICE (the key is not the claimed sender's),
+ *   UNTRUSTED_FORWARDED (a forwarded or backed-up key: the sender cannot
+ *   be authenticated), UNDECRYPTABLE and PENDING are dropped.
+ *
+ * An encrypted event in a room not (yet) known as encrypted goes by its
+ * verdict too: it was decrypted, so the verdict exists.  A room that is
+ * not known at all is treated as encrypted.
+ *
+ * matrix-glib holds a room key that arrives over Olm until the sending
+ * device is in the sender's device list, so UNKNOWN_DEVICE is never a
+ * key that simply came first: it is a key no listed device owns.
+ */
+static EventTrust
+event_trust(
+    LcMatrixGlibChannel *self,
+    MatrixRoom          *room,
+    MatrixEvent         *event,
+    const gchar        **why
+){
+    MatrixEventVerification verdict;
+
+    *why = NULL;
+
+    if (!MATRIX_IS_ENCRYPTED_EVENT(event)) {
+        if (room != NULL && !matrix_room_is_encrypted(room))
+            return EVENT_TRUSTED;
+        *why = "not encrypted in an encrypted room";
+        return EVENT_DROP;
+    }
+
+    verdict = matrix_encrypted_event_get_verification(
+        MATRIX_ENCRYPTED_EVENT(event));
+    switch (verdict) {
+    case MATRIX_EVENT_VERIFICATION_VERIFIED:
+        return EVENT_TRUSTED;
+    case MATRIX_EVENT_VERIFICATION_UNVERIFIED_DEVICE:
+        if (self->accept_unverified)
+            return EVENT_UNTRUSTED;
+        *why = "from a device nobody verified (encryption_accept)";
+        return EVENT_DROP;
+    case MATRIX_EVENT_VERIFICATION_UNKNOWN_DEVICE:
+        *why = "from a device the sender does not list";
+        return EVENT_DROP;
+    case MATRIX_EVENT_VERIFICATION_UNTRUSTED_FORWARDED:
+        *why = "decrypted with a forwarded key; the sender is unknown";
+        return EVENT_DROP;
+    case MATRIX_EVENT_VERIFICATION_PENDING:
+    case MATRIX_EVENT_VERIFICATION_UNDECRYPTABLE:
+    default:
+        *why = "not decrypted";
+        return EVENT_DROP;
+    }
+}
+
 static void
 on_item_decrypted(
     GObject    *object,
@@ -1041,10 +1140,20 @@ reply_context_format(
     const gchar *body;
     const gchar *name;
     gsize limit;
+    const gchar *why;
 
     readable = readable_event(replied);
     if (readable == NULL)
         return NULL;
+
+    /* A quote is words put in somebody's mouth: one the room could not
+     * have authenticated is left out, as a dropped message would be. */
+    if (event_trust(self, room, replied, &why) == EVENT_DROP) {
+        g_debug("matrix-glib: reply context %s in %s left out: %s",
+                matrix_event_get_event_id(replied),
+                matrix_room_get_room_id(room), why);
+        return NULL;
+    }
 
     content = matrix_event_get_content(readable);
     if (content == NULL || !json_object_has_member(content, "body") ||
@@ -1397,11 +1506,28 @@ in_filter(
     const gchar *body;
     const gchar *mention_body;
     const gchar *replied_id = NULL;
+    const gchar *why;
+    EventTrust trust;
 
     readable = readable_event(item->event);
     if (readable == NULL) {
         g_debug("matrix-glib: %s not decrypted; not answered",
                 matrix_event_get_event_id(item->event));
+        return FALSE;
+    }
+
+    /*
+     * Who sent it, before anything reads it (#589): a plaintext event in
+     * an encrypted room, or one from a device that does not authenticate
+     * its sender, is dropped.  Logged by room and event id only: the
+     * rest is whatever the homeserver chose to write.
+     */
+    room = self->client != NULL
+        ? matrix_client_get_room(self->client, item->room_id) : NULL;
+    trust = event_trust(self, room, item->event, &why);
+    if (trust == EVENT_DROP) {
+        g_debug("matrix-glib: %s in %s dropped: %s",
+                matrix_event_get_event_id(item->event), item->room_id, why);
         return FALSE;
     }
 
@@ -1460,7 +1586,6 @@ in_filter(
 
     /* A quoted fallback naming the bot is not a mention of it. */
     mention_body = relates != NULL ? strip_reply_fallback(body) : body;
-    room = matrix_client_get_room(self->client, item->room_id);
 
     if (self->require_mention &&
         !strv_has(self->allowed_without_mention, item->room_id))
@@ -1477,6 +1602,7 @@ in_filter(
 
     item->sender      = g_strdup(sender);
     item->sender_name = g_strdup(member_name(room, sender));
+    item->trusted     = trust == EVENT_TRUSTED;
     item->body        = g_strdup(replied_id != NULL
                                  ? strip_reply_fallback(body) : body);
     item->ts          = matrix_event_get_origin_server_ts(item->event) / 1000;
@@ -1536,6 +1662,9 @@ in_deliver(
         lc_inbound_message_add_attachment(msg, att);
         lc_attachment_free(att);
     }
+
+    /* Only an authenticated sender may be granted anything (#589). */
+    lc_inbound_message_set_sender_trusted(msg, item->trusted);
 
     /* The event id is the message's own id: a reaction points at it. */
     lc_inbound_message_set_message_id(msg, event_id);
@@ -1615,7 +1744,8 @@ reaction_emit(
     const gchar         *target,
     const gchar         *key,
     const gchar         *sender,
-    gboolean             added
+    gboolean             added,
+    gboolean             trusted
 ){
     g_autoptr(LcInboundReaction) reaction = NULL;
     const gchar *excerpt;
@@ -1628,10 +1758,55 @@ reaction_emit(
                                       g_get_real_time() / G_USEC_PER_SEC);
     excerpt = g_hash_table_lookup(self->own_messages, target);
     lc_inbound_reaction_set_target(reaction, excerpt != NULL, excerpt);
+    lc_inbound_reaction_set_sender_trusted(reaction, trusted);
 
     g_debug("matrix-glib: reaction %s %s by %s on %s",
             key, added ? "added" : "removed", sender, target);
     lc_channel_emit_reaction(LC_CHANNEL(self), reaction);
+}
+
+/*
+ * reaction_trust:
+ *
+ * The verdict on one aggregated reaction, read from its own event
+ * (matrix-glib keeps the m.reaction it aggregated, reachable by id
+ * though it is not a timeline row).  One whose event is not loaded is
+ * judged as a plaintext one would be: trusted in a plain room, dropped
+ * in an encrypted one.
+ */
+static EventTrust
+reaction_trust(
+    LcMatrixGlibChannel   *self,
+    MatrixRoom            *room,
+    MatrixReactionSummary *summary,
+    const gchar           *key,
+    const gchar           *sender
+){
+    const gchar *event_id;
+    const gchar *why = NULL;
+    MatrixEvent *event = NULL;
+    EventTrust trust;
+
+    event_id = matrix_reaction_summary_get_reaction_event_id(summary, key,
+                                                             sender);
+    if (event_id != NULL && room != NULL)
+        event = matrix_timeline_lookup_event(matrix_room_get_timeline(room),
+                                             event_id);
+    if (event == NULL) {
+        if (room != NULL && !matrix_room_is_encrypted(room))
+            return EVENT_TRUSTED;
+        why = "its event is not loaded";
+        trust = EVENT_DROP;
+    } else {
+        trust = event_trust(self, room, event, &why);
+    }
+
+    if (trust == EVENT_DROP)
+        g_debug("matrix-glib: reaction %s in %s dropped: %s",
+                event_id != NULL ? event_id : "(no id)",
+                room != NULL ? matrix_room_get_room_id(room) : "(no room)",
+                why);
+    return trust;
 }
 
 /*
@@ -1654,7 +1829,9 @@ reactions_diff(
     MatrixReactionSummary *summary;
     GHashTableIter iter;
     gpointer key;
+    gpointer value;
     const gchar *target_id;
+    gboolean removal_trusted;
 
     target_id = matrix_event_get_event_id(target);
     seen = target_id != NULL ? g_hash_table_lookup(self->reaction_seen,
@@ -1662,6 +1839,8 @@ reactions_diff(
     if (seen == NULL)
         return;
 
+    /* "key\x1fsender" -> GINT_TO_POINTER(EventTrust), dropped ones left
+     * out: a reaction nobody may believe was never there. */
     now = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
     summary = matrix_event_get_reactions(target);
     if (summary == NULL && readable_event(target) != NULL)
@@ -1677,31 +1856,46 @@ reactions_diff(
             guint j;
 
             for (j = 0; senders != NULL && senders[j] != NULL; j++) {
+                EventTrust trust;
+
                 if (g_strcmp0(senders[j], self->user_id) == 0)
                     continue;
-                g_hash_table_add(now, g_strdup_printf("%s\x1f%s", keys[i],
-                                                      senders[j]));
+                trust = reaction_trust(self, room, summary, keys[i],
+                                       senders[j]);
+                if (trust == EVENT_DROP)
+                    continue;
+                g_hash_table_insert(now, g_strdup_printf("%s\x1f%s", keys[i],
+                                                         senders[j]),
+                                    GINT_TO_POINTER(trust));
             }
         }
     }
 
     /* Added since last time. */
     g_hash_table_iter_init(&iter, now);
-    while (g_hash_table_iter_next(&iter, &key, NULL)) {
+    while (g_hash_table_iter_next(&iter, &key, &value)) {
         if (!g_hash_table_contains(seen, key)) {
             g_auto(GStrv) parts = g_strsplit(key, "\x1f", 2);
 
-            reaction_emit(self, room, target_id, parts[0], parts[1], TRUE);
+            reaction_emit(self, room, target_id, parts[0], parts[1], TRUE,
+                          GPOINTER_TO_INT(value) == EVENT_TRUSTED);
         }
     }
 
-    /* Taken back since last time. */
+    /*
+     * Taken back since last time.  In an encrypted room a redaction is
+     * not encrypted and the server may strip an event itself, so who
+     * took it back cannot be told: the removal is reported (it wakes
+     * nobody) with its sender untrusted.
+     */
+    removal_trusted = room != NULL && !matrix_room_is_encrypted(room);
     g_hash_table_iter_init(&iter, seen);
     while (g_hash_table_iter_next(&iter, &key, NULL)) {
         if (!g_hash_table_contains(now, key)) {
             g_auto(GStrv) parts = g_strsplit(key, "\x1f", 2);
 
-            reaction_emit(self, room, target_id, parts[0], parts[1], FALSE);
+            reaction_emit(self, room, target_id, parts[0], parts[1], FALSE,
+                          removal_trusted);
         }
     }
 
@@ -3622,6 +3816,15 @@ lc_matrix_glib_channel_set_crypto_policy(
 }
 
 void
+lc_matrix_glib_channel_set_accept_unverified(
+    LcMatrixGlibChannel *self,
+    gboolean             accept
+){
+    g_return_if_fail(LC_IS_MATRIX_GLIB_CHANNEL(self));
+    self->accept_unverified = accept;
+}
+
+void
 lc_matrix_glib_channel_set_state(
     LcMatrixGlibChannel *self,
     const gchar         *state_dir,
@@ -3717,6 +3920,39 @@ backend_resolve_mentions_in_room(
         LC_MATRIX_GLIB_CHANNEL(backend), room_id, body);
 }
 
+/*
+ * accept_from_config:
+ * @accept_unverified: (out): whether `unverified` was asked for
+ *
+ * `channels.matrix.encryption_accept`: `verified` (the default) or
+ * `unverified`.  Anything else is refused, as encryption_share is: a
+ * typo must never be read as the wider setting.
+ */
+static gboolean
+accept_from_config(
+    LcConfig  *config,
+    gboolean  *accept_unverified,
+    GError   **error
+){
+    const gchar *accept;
+
+    accept = lc_config_get_channel_string(config, "matrix",
+                                          "encryption_accept");
+    if (accept == NULL || g_strcmp0(accept, "verified") == 0) {
+        *accept_unverified = FALSE;
+        return TRUE;
+    }
+    if (g_strcmp0(accept, "unverified") == 0) {
+        *accept_unverified = TRUE;
+        return TRUE;
+    }
+
+    g_set_error(error, LC_ERROR, LC_ERROR_CONFIG_INVALID,
+                "channels.matrix.encryption_accept '%s' is not one of "
+                "verified or unverified", accept);
+    return FALSE;
+}
+
 /* The keys that may change on a live channel, as the libsoup one has. */
 static void
 backend_apply_config(
@@ -3768,6 +4004,7 @@ lc_matrix_glib_channel_new_from_config(
     g_autoptr(MatrixCryptoPolicy) policy = NULL;
     g_autofree gchar *state_dir = NULL;
     g_autofree gchar *agent_id = NULL;
+    gboolean accept_unverified;
     gint seconds;
 
     (void)user_data;
@@ -3821,6 +4058,17 @@ lc_matrix_glib_channel_new_from_config(
         return NULL;
     }
     lc_matrix_glib_channel_set_crypto_policy(self, policy);
+
+    /*
+     * encryption_accept (verified, the default; unverified): which
+     * decrypted messages are read at all.  Refused when misspelt, like
+     * encryption_share.  Read when the channel is built.
+     */
+    if (!accept_from_config(config, &accept_unverified, error)) {
+        g_object_unref(self);
+        return NULL;
+    }
+    lc_matrix_glib_channel_set_accept_unverified(self, accept_unverified);
 
     /* Where the agent's crypto state is; without one the channel runs
      * on memory stores, and refuses encryption when it connects. */

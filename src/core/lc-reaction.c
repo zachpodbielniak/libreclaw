@@ -21,6 +21,7 @@ struct _LcInboundReaction
     gint64    timestamp;
     gboolean  to_own;      /* the message is one this host sent */
     gchar    *excerpt;     /* the start of that message, when known */
+    gboolean  untrusted;   /* the sender id is only claimed (Since 0.41.0) */
 };
 
 G_DEFINE_BOXED_TYPE(LcInboundReaction, lc_inbound_reaction,
@@ -92,7 +93,28 @@ lc_inbound_reaction_copy(const LcInboundReaction *reaction)
     copy->timestamp = reaction->timestamp;
     copy->to_own = reaction->to_own;
     copy->excerpt = g_strdup(reaction->excerpt);
+    copy->untrusted = reaction->untrusted;
     return copy;
+}
+
+/*
+ * lc_inbound_reaction_set_sender_trusted:
+ *
+ * See the header.  Stored inverted: a new reaction is trusted.
+ */
+void
+lc_inbound_reaction_set_sender_trusted(LcInboundReaction *reaction,
+                                       gboolean           trusted)
+{
+    g_return_if_fail(reaction != NULL);
+    reaction->untrusted = !trusted;
+}
+
+gboolean
+lc_inbound_reaction_get_sender_trusted(const LcInboundReaction *reaction)
+{
+    g_return_val_if_fail(reaction != NULL, FALSE);
+    return !reaction->untrusted;
 }
 
 /**

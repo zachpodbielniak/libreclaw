@@ -1,0 +1,384 @@
+/* SPDX-License-Identifier: AGPL-3.0-or-later
+ * Copyright (C) 2026
+ *
+ * test-sender-trust.c - A sender the channel does not vouch for is
+ * granted nothing (VENTURE #589)
+ *
+ * The command allow lists (session, messages, subagent) and the
+ * guardian whitelist name people by sender id.  An id is only what the
+ * transport says: in an encrypted Matrix room the homeserver can claim
+ * any of them, so the matrix-glib channel hands such a message on with
+ * lc_inbound_message_set_sender_trusted(FALSE), and LcApp must refuse
+ * it every privilege whatever the id.
+ *
+ * The flag itself (default, copies, derived messages, reactions) is
+ * checked first; then a real embedded #LcApp with a fake channel of the
+ * test's own answers !sessions, !messages, !subagent and !help for a
+ * trusted sender in the lists, and refuses (silently, as for anybody
+ * not in a list) the same sender untrusted.  The fake channel records
+ * every reply the app sends.
+ */
+
+#include <libreclaw.h>
+
+#include <glib/gstdio.h>
+#include <string.h>
+
+#define OWNER "@zach:example.org"
+
+static gchar *test_dir;
+
+/* ── A fake channel that records what the app sends ──────────────── */
+
+#define TEST_TYPE_TRUST_CHANNEL (test_trust_channel_get_type())
+G_DECLARE_FINAL_TYPE(TestTrustChannel, test_trust_channel, TEST,
+                     TRUST_CHANNEL, GObject)
+
+struct _TestTrustChannel
+{
+	GObject    parent_instance;
+	GPtrArray *sent; /* bodies of send_message_async, in order */
+};
+
+static void test_trust_channel_iface_init(LcChannelInterface *iface);
+
+G_DEFINE_FINAL_TYPE_WITH_CODE(TestTrustChannel, test_trust_channel,
+                              G_TYPE_OBJECT,
+	G_IMPLEMENT_INTERFACE(LC_TYPE_CHANNEL, test_trust_channel_iface_init))
+
+static const gchar *
+trust_get_id(LcChannel *channel)
+{
+	(void)channel;
+	return "trustfake";
+}
+
+static const gchar *
+trust_get_display_name(LcChannel *channel)
+{
+	(void)channel;
+	return "Trust fake";
+}
+
+static gboolean
+trust_is_connected(LcChannel *channel)
+{
+	(void)channel;
+	return TRUE;
+}
+
+/* Connected from the start: connecting is a no-op that succeeds. */
+static void
+trust_connect_async(
+	LcChannel          *channel,
+	GCancellable       *cancellable,
+	GAsyncReadyCallback callback,
+	gpointer            user_data
+){
+	g_autoptr(GTask) task = g_task_new(channel, cancellable, callback,
+	                                   user_data);
+
+	g_task_return_boolean(task, TRUE);
+}
+
+static gboolean
+trust_connect_finish(
+	LcChannel     *channel,
+	GAsyncResult  *result,
+	GError       **error
+){
+	(void)channel;
+	return g_task_propagate_boolean(G_TASK(result), error);
+}
+
+/* Records the body; answers at once. */
+static void
+trust_send_message_async(
+	LcChannel          *channel,
+	LcOutboundMessage  *msg,
+	GCancellable       *cancellable,
+	GAsyncReadyCallback callback,
+	gpointer            user_data
+){
+	TestTrustChannel *self = TEST_TRUST_CHANNEL(channel);
+	g_autoptr(GTask) task = g_task_new(self, cancellable, callback,
+	                                   user_data);
+
+	g_ptr_array_add(self->sent,
+	                g_strdup(lc_outbound_message_get_body(msg)));
+	g_task_return_boolean(task, TRUE);
+}
+
+static gboolean
+trust_send_message_finish(
+	LcChannel     *channel,
+	GAsyncResult  *result,
+	GError       **error
+){
+	(void)channel;
+	return g_task_propagate_boolean(G_TASK(result), error);
+}
+
+static void
+test_trust_channel_iface_init(LcChannelInterface *iface)
+{
+	iface->get_id              = trust_get_id;
+	iface->get_display_name    = trust_get_display_name;
+	iface->is_connected        = trust_is_connected;
+	iface->connect_async       = trust_connect_async;
+	iface->connect_finish      = trust_connect_finish;
+	iface->send_message_async  = trust_send_message_async;
+	iface->send_message_finish = trust_send_message_finish;
+}
+
+static void
+test_trust_channel_finalize(GObject *object)
+{
+	TestTrustChannel *self = TEST_TRUST_CHANNEL(object);
+
+	g_ptr_array_unref(self->sent);
+	G_OBJECT_CLASS(test_trust_channel_parent_class)->finalize(object);
+}
+
+static void
+test_trust_channel_class_init(TestTrustChannelClass *klass)
+{
+	G_OBJECT_CLASS(klass)->finalize = test_trust_channel_finalize;
+}
+
+static void
+test_trust_channel_init(TestTrustChannel *self)
+{
+	self->sent = g_ptr_array_new_with_free_func(g_free);
+}
+
+/* ── Loop helpers ────────────────────────────────────────────────── */
+
+/* Drive the loop until @done or fifteen seconds have passed. */
+#define PUMP_UNTIL(done) \
+	do { \
+		gint64 deadline = g_get_monotonic_time() + 15 * G_USEC_PER_SEC; \
+		while (!(done) && g_get_monotonic_time() < deadline) { \
+			g_main_context_iteration(NULL, FALSE); \
+			g_usleep(1000); \
+		} \
+		g_assert_true(done); \
+	} while (0)
+
+/* Drive the loop for @ms milliseconds, whatever happens. */
+static void
+pump_for(guint ms)
+{
+	gint64 deadline = g_get_monotonic_time() + (gint64)ms * 1000;
+
+	while (g_get_monotonic_time() < deadline) {
+		g_main_context_iteration(NULL, FALSE);
+		g_usleep(1000);
+	}
+}
+
+/* ── The flag ────────────────────────────────────────────────────── */
+
+/*
+ * Trusted by default (every channel behaves as before), cleared by the
+ * channel, and carried by every copy the app makes: a copy and a
+ * message with a new body (the pre_receive hooks' route) must not turn
+ * a claimed sender into a trusted one.  Reactions the same.
+ */
+static void
+test_flag(void)
+{
+	g_autoptr(LcInboundMessage) msg = NULL;
+	g_autoptr(LcInboundMessage) copy = NULL;
+	g_autoptr(LcInboundMessage) derived = NULL;
+	g_autoptr(LcInboundReaction) reaction = NULL;
+	g_autoptr(LcInboundReaction) reaction_copy = NULL;
+
+	msg = lc_inbound_message_new("matrix", OWNER, "Zach", "!r:x", NULL,
+	                             "hello", 0);
+	g_assert_true(lc_inbound_message_get_sender_trusted(msg));
+
+	lc_inbound_message_set_sender_trusted(msg, FALSE);
+	g_assert_false(lc_inbound_message_get_sender_trusted(msg));
+
+	copy = lc_inbound_message_copy(msg);
+	g_assert_false(lc_inbound_message_get_sender_trusted(copy));
+	derived = lc_inbound_message_with_body(msg, "hook output\nhello");
+	g_assert_false(lc_inbound_message_get_sender_trusted(derived));
+
+	lc_inbound_message_set_sender_trusted(msg, TRUE);
+	g_assert_true(lc_inbound_message_get_sender_trusted(msg));
+
+	reaction = lc_inbound_reaction_new("matrix", OWNER, "!r:x", "$e",
+	                                   "+1", TRUE);
+	g_assert_true(lc_inbound_reaction_get_sender_trusted(reaction));
+	lc_inbound_reaction_set_sender_trusted(reaction, FALSE);
+	reaction_copy = lc_inbound_reaction_copy(reaction);
+	g_assert_false(lc_inbound_reaction_get_sender_trusted(reaction_copy));
+}
+
+/* ── The app ─────────────────────────────────────────────────────── */
+
+typedef struct {
+	LcApp            *app;
+	TestTrustChannel *channel;
+} AppFx;
+
+static void
+app_fx_init(AppFx *fx)
+{
+	g_autofree gchar *config_path = NULL;
+	g_autofree gchar *config = NULL;
+	g_autoptr(GError) error = NULL;
+
+	/* The owner is in every list; nothing else is configured. */
+	config_path = g_build_filename(test_dir, "config.yaml", NULL);
+	config = g_strdup_printf(
+		"agent:\n"
+		"  name: trust\n"
+		"  workspace: %s\n"
+		"ai:\n"
+		"  provider: grok-build\n"
+		"  model: grok-4.7\n"
+		"  subagent:\n"
+		"    command_allowed_users: [\"" OWNER "\"]\n"
+		"session:\n"
+		"  command_allowed_users: [\"" OWNER "\"]\n"
+		"messages:\n"
+		"  command_allowed_users: [\"" OWNER "\"]\n",
+		test_dir);
+	g_assert_true(g_file_set_contents(config_path, config, -1, NULL));
+
+	fx->app = lc_app_new_embedded(config_path, NULL, NULL);
+	g_assert_true(lc_app_start_embedded(fx->app, &error));
+	g_assert_no_error(error);
+
+	fx->channel = g_object_new(TEST_TYPE_TRUST_CHANNEL, NULL);
+	g_assert_true(lc_channel_manager_register(
+		lc_app_get_channel_manager(fx->app), LC_CHANNEL(fx->channel)));
+}
+
+static void
+app_fx_clear(AppFx *fx)
+{
+	lc_channel_manager_unregister(lc_app_get_channel_manager(fx->app),
+	                              "trustfake");
+	lc_app_stop_embedded(fx->app);
+	g_clear_object(&fx->app);
+	g_clear_object(&fx->channel);
+}
+
+/*
+ * Delivers @body from the owner, trusted or not, and returns how many
+ * replies the app sent for it (it is given a moment to send none).
+ */
+static guint
+say(
+	AppFx       *fx,
+	const gchar *body,
+	gboolean     trusted
+){
+	LcInboundMessage *msg;
+	guint before;
+
+	before = fx->channel->sent->len;
+	msg = lc_inbound_message_new("trustfake", OWNER, "Zach", "!room:x",
+	                             NULL, body, 0);
+	lc_inbound_message_set_sender_trusted(msg, trusted);
+	g_signal_emit_by_name(fx->channel, "message-received", msg);
+	lc_inbound_message_free(msg);
+
+	if (trusted)
+		PUMP_UNTIL(fx->channel->sent->len > before);
+	pump_for(150);
+	return fx->channel->sent->len - before;
+}
+
+/* The last reply the app sent. */
+static const gchar *
+last_reply(AppFx *fx)
+{
+	g_assert_cmpuint(fx->channel->sent->len, >, 0);
+	return g_ptr_array_index(fx->channel->sent, fx->channel->sent->len - 1);
+}
+
+/*
+ * The owner, trusted, gets !sessions, !messages and !subagent; the same
+ * id untrusted gets nothing from them.  The denial is silent, as for a
+ * sender in no list.
+ */
+static void
+test_commands(void)
+{
+	AppFx fx = { NULL, NULL };
+
+	app_fx_init(&fx);
+
+	g_assert_cmpuint(say(&fx, "!sessions", TRUE), ==, 1);
+	g_assert_cmpuint(say(&fx, "!sessions", FALSE), ==, 0);
+
+	g_assert_cmpuint(say(&fx, "!messages", TRUE), ==, 1);
+	g_assert_cmpuint(say(&fx, "!messages", FALSE), ==, 0);
+
+	/* !subagent runs a shell command: the one that matters most. */
+	g_assert_cmpuint(say(&fx, "!subagent list", TRUE), ==, 1);
+	g_assert_cmpuint(say(&fx, "!subagent list", FALSE), ==, 0);
+	g_assert_cmpuint(say(&fx, "!subagent run id", FALSE), ==, 0);
+
+	app_fx_clear(&fx);
+}
+
+/* !help answers everybody, but lists the privileged commands only to a
+ * sender who may use them. */
+static void
+test_help(void)
+{
+	AppFx fx = { NULL, NULL };
+
+	app_fx_init(&fx);
+
+	g_assert_cmpuint(say(&fx, "!help", TRUE), ==, 1);
+	g_assert_nonnull(strstr(last_reply(&fx), "!sessions"));
+	g_assert_nonnull(strstr(last_reply(&fx), "!rm_message"));
+
+	/* Untrusted: a reply still comes, without them. */
+	{
+		LcInboundMessage *msg;
+		guint before = fx.channel->sent->len;
+
+		msg = lc_inbound_message_new("trustfake", OWNER, "Zach",
+		                             "!room:x", NULL, "!help", 0);
+		lc_inbound_message_set_sender_trusted(msg, FALSE);
+		g_signal_emit_by_name(fx.channel, "message-received", msg);
+		lc_inbound_message_free(msg);
+		PUMP_UNTIL(fx.channel->sent->len > before);
+	}
+	g_assert_null(strstr(last_reply(&fx), "!sessions"));
+	g_assert_null(strstr(last_reply(&fx), "!rm_message"));
+	g_assert_null(strstr(last_reply(&fx), "!subagent"));
+
+	app_fx_clear(&fx);
+}
+
+int
+main(int argc, char *argv[])
+{
+	g_autofree gchar *dir = g_dir_make_tmp("lc-trust-XXXXXX", NULL);
+
+	/* The app writes sessions and state; keep all of it out of $HOME.
+	 * Before g_test_init(), since GLib caches these on first use. */
+	g_setenv("HOME", dir, TRUE);
+	g_setenv("XDG_CONFIG_HOME", dir, TRUE);
+	g_setenv("XDG_DATA_HOME", dir, TRUE);
+	g_setenv("XDG_STATE_HOME", dir, TRUE);
+	g_setenv("XDG_CACHE_HOME", dir, TRUE);
+	test_dir = dir;
+
+	g_test_init(&argc, &argv, NULL);
+
+	g_test_add_func("/sender-trust/flag", test_flag);
+	g_test_add_func("/sender-trust/commands", test_commands);
+	g_test_add_func("/sender-trust/help", test_help);
+
+	return g_test_run();
+}

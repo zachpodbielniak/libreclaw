@@ -395,6 +395,39 @@ void lc_inbound_message_set_session_dir(LcInboundMessage *msg,
 const gchar * lc_inbound_message_get_session_dir(const LcInboundMessage *msg);
 
 /**
+ * lc_inbound_message_set_sender_trusted:
+ * @msg: an #LcInboundMessage
+ * @trusted: whether the channel vouches that the sender is who the
+ *   sender id says
+ *
+ * Whether the sender id may be believed for authority: the
+ * `*_command_allowed_users` lists, the guardian whitelist.  Trusted by
+ * default, so every channel behaves as before; a channel that can tell
+ * an authenticated sender from a claimed one clears it for the latter.
+ * The matrix-glib channel clears it for a message in an encrypted room
+ * that did not come from a verified device (accepted only under
+ * `channels.matrix.encryption_accept: unverified`): there the sender is
+ * whatever the homeserver says, and the homeserver must not grant
+ * authority.  An untrusted message is still answered; it never passes a
+ * permission check.
+ *
+ * Since: 0.41.0
+ */
+void          lc_inbound_message_set_sender_trusted(LcInboundMessage *msg,
+                                                    gboolean          trusted);
+
+/**
+ * lc_inbound_message_get_sender_trusted:
+ * @msg: an #LcInboundMessage
+ *
+ * Returns: whether the sender id may be believed for authority; see
+ *   lc_inbound_message_set_sender_trusted()
+ *
+ * Since: 0.41.0
+ */
+gboolean      lc_inbound_message_get_sender_trusted(const LcInboundMessage *msg);
+
+/**
  * lc_outbound_message_new:
  * @channel_id: the target channel identifier
  * @target_room: (nullable): the target room identifier

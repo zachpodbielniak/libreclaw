@@ -1171,10 +1171,16 @@ resume_refused(
  * is_user_allowed_for:
  * @self: the #LcApp instance
  * @command_group: "session", "messages", or "subagent"
- * @sender_id: the user ID to check
+ * @msg: the message asking; its sender id is checked
  *
  * Checks whether a sender is in the allowed users list for the given
  * command group. Default: nobody is allowed (returns %FALSE).
+ *
+ * The message is passed, not the sender id, so the channel's verdict
+ * comes with it: a sender the channel does not vouch for
+ * (lc_inbound_message_get_sender_trusted() is %FALSE -- in an encrypted
+ * Matrix room, a device nobody verified) is refused whatever the id
+ * says.  The id alone is only what the transport claims (VENTURE #589).
  *
  * "subagent" is deliberately its own group rather than an alias for
  * "session": dispatching a subagent executes an arbitrary shell
@@ -1184,15 +1190,25 @@ resume_refused(
  */
 static gboolean
 is_user_allowed_for(
-    LcApp       *self,
-    const gchar *command_group,
-    const gchar *sender_id
+    LcApp                  *self,
+    const gchar            *command_group,
+    const LcInboundMessage *msg
 ){
     GStrv allowed;
+    const gchar *sender_id;
     guint i;
 
-    if (sender_id == NULL)
+    if (msg == NULL)
         return FALSE;
+
+    /* A claimed sender is nobody's: no list grants it anything. */
+    sender_id = lc_inbound_message_get_sender_id(msg);
+    if (sender_id == NULL || !lc_inbound_message_get_sender_trusted(msg)) {
+        if (sender_id != NULL)
+            g_info("'%s' refused for '%s': the channel does not vouch for "
+                   "the sender", command_group, sender_id);
+        return FALSE;
+    }
 
     if (g_strcmp0(command_group, "session") == 0)
         allowed = lc_config_get_session_command_allowed_users(self->config);
@@ -6040,6 +6056,9 @@ on_reaction_received(
                                  lc_inbound_reaction_get_room_id(reaction),
                                  NULL, body,
                                  lc_inbound_reaction_get_timestamp(reaction));
+    /* The wake is only as trusted as the reaction it reports. */
+    lc_inbound_message_set_sender_trusted(
+        msg, lc_inbound_reaction_get_sender_trusted(reaction));
     on_message_received(manager, channel, msg, self);
     lc_inbound_message_free(msg);
 }
@@ -7579,17 +7598,13 @@ process_msg_after_hooks(
 
                 /* Add built-in session/message commands if user has access */
                 {
-                    const gchar *sid;
-
-                    sid = lc_inbound_message_get_sender_id(check_msg);
-
-                    if (is_user_allowed_for(self, "messages", sid)) {
+                    if (is_user_allowed_for(self, "messages", check_msg)) {
                         g_string_append(help,
                             "  !messages (!list_messages) -- List all in-flight messages\n"
                             "  !rm_message <id> -- Cancel an in-flight message\n");
                     }
 
-                    if (is_user_allowed_for(self, "session", sid)) {
+                    if (is_user_allowed_for(self, "session", check_msg)) {
                         g_string_append(help,
                             "  !sessions (!list_sessions) -- List active and archived sessions\n"
                             "  !close_session -- Archive current session, start fresh\n"
@@ -7606,7 +7621,7 @@ process_msg_after_hooks(
                             "  !debug -- Per-channel and per-session diagnostic details\n");
                     }
 
-                    if (is_user_allowed_for(self, "subagent", sid)) {
+                    if (is_user_allowed_for(self, "subagent", check_msg)) {
                         append_subagent_verbs(help, FALSE);
                     }
                 }
@@ -7661,11 +7676,7 @@ process_msg_after_hooks(
                 (cmd_word_len == 13 &&
                  strncmp(cmd_word, "list_messages", 13) == 0))
             {
-                const gchar *sender_id;
-
-                sender_id = lc_inbound_message_get_sender_id(check_msg);
-
-                if (is_user_allowed_for(self, "messages", sender_id)) {
+                if (is_user_allowed_for(self, "messages", check_msg)) {
                     g_autofree gchar  *listing = NULL;
                     LcOutboundMessage *response;
 
@@ -7687,11 +7698,7 @@ process_msg_after_hooks(
             if (cmd_word_len == 10 &&
                 strncmp(cmd_word, "rm_message", 10) == 0)
             {
-                const gchar *sender_id;
-
-                sender_id = lc_inbound_message_get_sender_id(check_msg);
-
-                if (is_user_allowed_for(self, "messages", sender_id)) {
+                if (is_user_allowed_for(self, "messages", check_msg)) {
                     const gchar       *arg = NULL;
                     LcOutboundMessage *response;
 
@@ -7739,11 +7746,7 @@ process_msg_after_hooks(
                 (cmd_word_len == 8 &&
                  strncmp(cmd_word, "sessions", 8) == 0))
             {
-                const gchar *sender_id;
-
-                sender_id = lc_inbound_message_get_sender_id(check_msg);
-
-                if (is_user_allowed_for(self, "session", sender_id)) {
+                if (is_user_allowed_for(self, "session", check_msg)) {
                     g_autofree gchar  *listing = NULL;
                     LcOutboundMessage *response;
 
@@ -7769,7 +7772,7 @@ process_msg_after_hooks(
 
                 sender_id = lc_inbound_message_get_sender_id(check_msg);
 
-                if (is_user_allowed_for(self, "session", sender_id)) {
+                if (is_user_allowed_for(self, "session", check_msg)) {
                     g_autofree gchar  *s_key = NULL;
                     LcOutboundMessage *response;
 
@@ -7808,11 +7811,7 @@ process_msg_after_hooks(
             if ((cmd_word_len == 4 && strncmp(cmd_word, "stop", 4) == 0) ||
                 (cmd_word_len == 4 && strncmp(cmd_word, "kill", 4) == 0))
             {
-                const gchar *sender_id;
-
-                sender_id = lc_inbound_message_get_sender_id(check_msg);
-
-                if (is_user_allowed_for(self, "session", sender_id)) {
+                if (is_user_allowed_for(self, "session", check_msg)) {
                     g_autofree gchar  *s_key     = NULL;
                     GCancellable      *pending;
                     LcOutboundMessage *response;
@@ -7850,7 +7849,7 @@ process_msg_after_hooks(
 
                 sender_id = lc_inbound_message_get_sender_id(check_msg);
 
-                if (is_user_allowed_for(self, "session", sender_id)) {
+                if (is_user_allowed_for(self, "session", check_msg)) {
                     const gchar       *arg = NULL;
                     LcOutboundMessage *response;
 
@@ -7918,7 +7917,7 @@ process_msg_after_hooks(
 
                 sender_id = lc_inbound_message_get_sender_id(check_msg);
 
-                if (is_user_allowed_for(self, "session", sender_id)) {
+                if (is_user_allowed_for(self, "session", check_msg)) {
                     const gchar       *arg = NULL;
                     LcOutboundMessage *response;
 
@@ -7976,12 +7975,8 @@ process_msg_after_hooks(
             if (cmd_word_len == 8 &&
                 strncmp(cmd_word, "subagent", 8) == 0)
             {
-                const gchar *sender_id;
-
-                sender_id = lc_inbound_message_get_sender_id(check_msg);
-
                 /* Denial is silent, matching every other built-in. */
-                if (is_user_allowed_for(self, "subagent", sender_id)) {
+                if (is_user_allowed_for(self, "subagent", check_msg)) {
                     g_autofree gchar  *reply = NULL;
                     g_autofree gchar  *html = NULL;
                     LcOutboundMessage *response;
@@ -8011,11 +8006,7 @@ process_msg_after_hooks(
             if (cmd_word_len == 11 &&
                 strncmp(cmd_word, "list_models", 11) == 0)
             {
-                const gchar *sender_id;
-
-                sender_id = lc_inbound_message_get_sender_id(check_msg);
-
-                if (is_user_allowed_for(self, "session", sender_id)) {
+                if (is_user_allowed_for(self, "session", check_msg)) {
                     GPtrArray         *providers;
                     LcOutboundMessage *response;
                     GString           *reply;
@@ -8076,11 +8067,7 @@ process_msg_after_hooks(
             if (cmd_word_len == 5 &&
                 strncmp(cmd_word, "model", 5) == 0)
             {
-                const gchar *sender_id;
-
-                sender_id = lc_inbound_message_get_sender_id(check_msg);
-
-                if (is_user_allowed_for(self, "session", sender_id)) {
+                if (is_user_allowed_for(self, "session", check_msg)) {
                     g_autofree gchar  *s_key = NULL;
                     LcSession         *cmd_sess;
                     LcOutboundMessage *response;
@@ -8117,11 +8104,7 @@ process_msg_after_hooks(
             if (cmd_word_len == 10 &&
                 strncmp(cmd_word, "swap_model", 10) == 0)
             {
-                const gchar *sender_id;
-
-                sender_id = lc_inbound_message_get_sender_id(check_msg);
-
-                if (is_user_allowed_for(self, "session", sender_id)) {
+                if (is_user_allowed_for(self, "session", check_msg)) {
                     const gchar       *arg = NULL;
                     LcOutboundMessage *response;
 
@@ -8223,11 +8206,7 @@ process_msg_after_hooks(
             if (cmd_word_len == 6 &&
                 strncmp(cmd_word, "status", 6) == 0)
             {
-                const gchar *sender_id;
-
-                sender_id = lc_inbound_message_get_sender_id(check_msg);
-
-                if (is_user_allowed_for(self, "session", sender_id)) {
+                if (is_user_allowed_for(self, "session", check_msg)) {
                     GString    *reply;
                     gint64      now, uptime_s, d, h, m, s;
                     GList      *clist, *it;
@@ -8297,11 +8276,7 @@ process_msg_after_hooks(
             if (cmd_word_len == 5 &&
                 strncmp(cmd_word, "stats", 5) == 0)
             {
-                const gchar *sender_id;
-
-                sender_id = lc_inbound_message_get_sender_id(check_msg);
-
-                if (is_user_allowed_for(self, "session", sender_id)) {
+                if (is_user_allowed_for(self, "session", check_msg)) {
                     GString     *reply;
                     gint64       now, uptime_s, d, h, m, s;
                     GList       *clist, *slist, *it;
@@ -8388,11 +8363,7 @@ process_msg_after_hooks(
             if (cmd_word_len == 5 &&
                 strncmp(cmd_word, "debug", 5) == 0)
             {
-                const gchar *sender_id;
-
-                sender_id = lc_inbound_message_get_sender_id(check_msg);
-
-                if (is_user_allowed_for(self, "session", sender_id)) {
+                if (is_user_allowed_for(self, "session", check_msg)) {
                     GString *reply;
                     GList   *clist, *slist, *it;
                     gint64   now;
@@ -8507,8 +8478,7 @@ process_msg_after_hooks(
             if ((cmd_word_len == 13 && strncmp(cmd_word, "check-upgrade", 13) == 0) ||
                 (cmd_word_len == 13 && strncmp(cmd_word, "check_upgrade", 13) == 0))
             {
-                const gchar *sender_id = lc_inbound_message_get_sender_id(check_msg);
-                if (is_user_allowed_for(self, "session", sender_id)) {
+                if (is_user_allowed_for(self, "session", check_msg)) {
                     g_autofree gchar *source_root = NULL;
                     CommandDispatchData *ddata;
                     GSubprocessLauncher *launcher;
@@ -8562,8 +8532,7 @@ process_msg_after_hooks(
             if (cmd_word_len == 7 &&
                 strncmp(cmd_word, "upgrade", 7) == 0)
             {
-                const gchar *sender_id = lc_inbound_message_get_sender_id(check_msg);
-                if (is_user_allowed_for(self, "session", sender_id)) {
+                if (is_user_allowed_for(self, "session", check_msg)) {
                     g_autofree gchar *source_root = NULL;
                     GSubprocessLauncher *launcher;
                     GSubprocess *proc;
@@ -8631,8 +8600,6 @@ process_msg_after_hooks(
             if (cmd_word_len == 7 &&
                 strncmp(cmd_word, "restart", 7) == 0)
             {
-                const gchar *sender_id = lc_inbound_message_get_sender_id(check_msg);
-
                 /* Guard: skip stale !restart events that predate this
                  * process to prevent infinite restart loops with systemd
                  * Restart=always. */
@@ -8649,7 +8616,7 @@ process_msg_after_hooks(
                     }
                 }
 
-                if (is_user_allowed_for(self, "session", sender_id)) {
+                if (is_user_allowed_for(self, "session", check_msg)) {
                     LcOutboundMessage *response;
 
                     response = lc_outbound_message_new(
@@ -9079,12 +9046,16 @@ process_msg_after_hooks(
 
                 gv = g_hash_table_lookup(overrides, "guardian");
                 if (g_strcmp0(gv, "off") == 0) {
+                    const LcInboundMessage *asking;
                     const gchar *sender_id;
 
-                    sender_id = lc_inbound_message_get_sender_id(
-                        (filtered_msg != NULL) ? filtered_msg : msg);
+                    asking = (filtered_msg != NULL) ? filtered_msg : msg;
+                    sender_id = lc_inbound_message_get_sender_id(asking);
 
+                    /* The whitelist names people; a sender the channel
+                     * does not vouch for is not one of them (#589). */
                     if (self->guardian_manager != NULL &&
+                        lc_inbound_message_get_sender_trusted(asking) &&
                         lc_guardian_manager_is_user_whitelisted(
                             self->guardian_manager, sender_id))
                     {

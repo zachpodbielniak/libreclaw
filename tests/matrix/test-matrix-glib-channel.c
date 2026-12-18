@@ -1848,6 +1848,7 @@ test_inject_route(void)
 typedef struct {
     Fx         *fx;
     E2eeDevice *alice;
+    E2eeDevice *other;   /* a second device of Alice's, when a test adds one */
 } EncFx;
 
 /* Alice shares with every device, so the bot can read her. */
@@ -1862,23 +1863,99 @@ share_with_all(MatrixCryptoMachine *machine)
 
 /*
  * An encrypted bot on the agent's crypto state under fx->dir, sharing
- * with every device (Alice is not verified), as
- * `encryption_share: all` would make it.
+ * with every device, as `encryption_share: all` would make it.  With
+ * @accept_unverified it reads devices nobody verified, as
+ * `encryption_accept: unverified` would.
  */
 static void
-enc_bot(Fx *fx)
-{
+enc_bot_full(
+    Fx       *fx,
+    gboolean  accept_unverified
+){
     g_autoptr(MatrixCryptoPolicy) policy = matrix_crypto_policy_new();
 
     matrix_crypto_policy_set_share_keys_with(policy, MATRIX_KEY_SHARE_ALL);
     fx_bot(fx, TRUE);
     lc_matrix_glib_channel_set_encryption(fx->bot, TRUE);
     lc_matrix_glib_channel_set_crypto_policy(fx->bot, policy);
+    lc_matrix_glib_channel_set_accept_unverified(fx->bot, accept_unverified);
     lc_matrix_glib_channel_set_state(fx->bot, fx->dir, "agent");
 }
 
+static void
+enc_bot(Fx *fx)
+{
+    enc_bot_full(fx, FALSE);
+}
+
+static void
+on_async_result(
+    GObject      *source,
+    GAsyncResult *result,
+    gpointer      user_data
+){
+    (void)source;
+    *(GAsyncResult **)user_data = g_object_ref(result);
+}
+
+/* The bot's crypto machine, while connected. */
+static MatrixCryptoMachine *
+bot_machine(Fx *fx)
+{
+    return MATRIX_CRYPTO_MACHINE(matrix_client_get_encryptor(
+        lc_matrix_glib_channel_get_client(fx->bot)));
+}
+
+/*
+ * The bot fetches @user_id's device list now.  A device it does not
+ * list yet has its Olm messages (room keys) dropped by matrix-glib, so
+ * a test that adds a device makes the bot see it before it speaks.
+ */
+static void
+bot_query_keys(
+    Fx          *fx,
+    const gchar *user_id
+){
+    g_autoptr(GAsyncResult) result = NULL;
+    g_autoptr(GError) error = NULL;
+    const gchar *users[2] = { NULL, NULL };
+
+    users[0] = user_id;
+    matrix_crypto_machine_query_keys_async(bot_machine(fx), users, NULL,
+                                           on_async_result, &result);
+    PUMP_UNTIL(result != NULL);
+    g_assert_true(matrix_crypto_machine_query_keys_finish(bot_machine(fx),
+                                                          result, &error));
+    g_assert_no_error(error);
+}
+
+/*
+ * The bot verifies @device_id of @user_id, as its operator would after
+ * comparing emoji: the keys are fetched, then the device is marked
+ * verified (persisted in the bot's crypto state).
+ */
+static void
+bot_trust(
+    Fx          *fx,
+    const gchar *user_id,
+    const gchar *device_id
+){
+    g_autoptr(GError) error = NULL;
+
+    bot_query_keys(fx, user_id);
+    g_assert_true(matrix_crypto_machine_set_device_local_trust(
+        bot_machine(fx), user_id, device_id,
+        MATRIX_DEVICE_LOCAL_TRUST_VERIFIED, &error));
+    g_assert_no_error(error);
+}
+
+/*
+ * Alice in an encrypted room with the bot.  The bot verified her device
+ * (the default, `encryption_accept: verified`, reads nobody else);
+ * with @accept_unverified the bot also reads devices nobody verified.
+ */
 static EncFx *
-enc_fx_new(void)
+enc_fx_new_full(gboolean accept_unverified)
 {
     EncFx *e = g_new0(EncFx, 1);
     const gchar *members[] = { ALICE, BOT, NULL };
@@ -1888,12 +1965,37 @@ enc_fx_new(void)
     share_with_all(e->alice->machine);
     mock_e2ee_create_room(e->fx->server, E2EE_ROOM, members);
 
-    enc_bot(e->fx);
+    enc_bot_full(e->fx, accept_unverified);
     fx_connect(e->fx);
+    bot_trust(e->fx, ALICE, "ALICEDEV");
 
     e2ee_sync(e->alice);
     e2ee_settle_one(e->alice);
     return e;
+}
+
+static EncFx *
+enc_fx_new(void)
+{
+    return enc_fx_new_full(FALSE);
+}
+
+/*
+ * A second device for Alice, @device_id, that shares its keys with
+ * every device and has seen the room.  To the bot it is a device Alice
+ * lists that nobody verified -- what a homeserver that adds a device to
+ * one of its own users produces.
+ */
+static void
+alice_other_device(
+    EncFx       *e,
+    const gchar *device_id
+){
+    e->other = e2ee_device_new(e->fx->server, ALICE, device_id);
+    share_with_all(e->other->machine);
+    e2ee_sync(e->other);
+    e2ee_settle_one(e->other);
+    bot_query_keys(e->fx, ALICE);
 }
 
 static void
@@ -1906,14 +2008,18 @@ enc_fx_free(EncFx *e)
     }
     matrix_crypto_machine_stop(e->alice->machine);
     e2ee_device_free(e->alice);
+    if (e->other != NULL) {
+        matrix_crypto_machine_stop(e->other->machine);
+        e2ee_device_free(e->other);
+    }
     fx_free(e->fx);
     g_free(e);
 }
 
-/* Alice sends @content (an m.room.message content) into E2EE_ROOM. */
+/* @device sends @content (an m.room.message content) into E2EE_ROOM. */
 static void
-alice_send(
-    EncFx       *e,
+device_send(
+    E2eeDevice  *device,
     const gchar *content_json
 ){
     g_autoptr(JsonObject) content = e2ee_parse(content_json);
@@ -1921,11 +2027,20 @@ alice_send(
     g_autoptr(GError) error = NULL;
     MatrixRoom *room;
 
-    room = matrix_client_get_room(e->alice->client, E2EE_ROOM);
+    room = matrix_client_get_room(device->client, E2EE_ROOM);
     echo = matrix_room_send_event(room, "m.room.message", content, &error);
     g_assert_no_error(error);
     PUMP_UNTIL(matrix_event_get_send_state(echo) == MATRIX_SEND_STATE_SENT);
-    e2ee_settle_one(e->alice);
+    e2ee_settle_one(device);
+}
+
+/* Alice sends @content from her verified device. */
+static void
+alice_send(
+    EncFx       *e,
+    const gchar *content_json
+){
+    device_send(e->alice, content_json);
 }
 
 /*
@@ -1946,6 +2061,8 @@ test_e2ee_receive_and_mention(void)
                     "secret for @bot");
     g_assert_cmpstr(lc_inbound_message_get_room_id(msg_at(e->fx, 0)), ==,
                     E2EE_ROOM);
+    /* From her verified device: she is who she says (#589). */
+    g_assert_true(lc_inbound_message_get_sender_trusted(msg_at(e->fx, 0)));
     stored = last_from(e->fx, E2EE_ROOM, ALICE);
     g_assert_cmpstr(json_object_get_string_member(stored, "type"), ==,
                     "m.room.encrypted");
@@ -2039,10 +2156,23 @@ test_e2ee_key_never_comes(void)
     json_object_remove_member(inbox, BOT "|" BOT_DEVICE);
     e->fx->server->hold_to_device = FALSE;
 
+    /*
+     * The room goes on once the wait is given up.  What comes next is
+     * from Alice's second device, verified, on a session of its own
+     * (her first device's session is the one whose key was lost).  The
+     * plaintext pushed before it is dropped: an encrypted room is never
+     * read in the clear (#589).
+     */
+    alice_other_device(e, "ALICE2DEV");
+    bot_trust(e->fx, ALICE, "ALICE2DEV");
     g_free(push_text(e->fx, E2EE_ROOM, ALICE, "@bot in the clear after"));
+    device_send(e->other,
+                "{\"msgtype\":\"m.text\",\"body\":\"@bot after the lost key\"}");
     PUMP_UNTIL(e->fx->msgs->len == 1);
     g_assert_cmpstr(lc_inbound_message_get_body(msg_at(e->fx, 0)), ==,
-                    "@bot in the clear after");
+                    "@bot after the lost key");
+    pump_for(200);
+    g_assert_cmpuint(e->fx->msgs->len, ==, 1);
     lc_matrix_glib_channel_test_set_decrypt_wait(0);
     enc_fx_free(e);
 }
@@ -2211,6 +2341,137 @@ test_plaintext_never_sent_to_encrypted_room(void)
 }
 
 /* ========================================================================= */
+/* Who sent it (VENTURE #589)                                                */
+/*                                                                           */
+/* In an encrypted room the homeserver decides availability, never who said  */
+/* what.  These fail on the channel before #589, which read the envelope's   */
+/* sender and never asked matrix-glib for its verdict.                       */
+/* ========================================================================= */
+
+/*
+ * The homeserver writes a plaintext event into the encrypted room under
+ * Alice's name -- the command an allowed user would send.  It is never
+ * handed on; Alice's own encrypted message after it is, trusted.
+ */
+static void
+test_trust_plaintext_dropped(void)
+{
+    EncFx *e = enc_fx_new();
+
+    g_free(push_text(e->fx, E2EE_ROOM, ALICE, "@bot !subagent run id"));
+    alice_send(e, "{\"msgtype\":\"m.text\",\"body\":\"@bot the real one\"}");
+    PUMP_UNTIL(e->fx->msgs->len >= 1);
+    pump_for(200);
+    g_assert_cmpuint(e->fx->msgs->len, ==, 1);
+    g_assert_cmpstr(lc_inbound_message_get_body(msg_at(e->fx, 0)), ==,
+                    "@bot the real one");
+    g_assert_true(lc_inbound_message_get_sender_trusted(msg_at(e->fx, 0)));
+    enc_fx_free(e);
+}
+
+/*
+ * A device the homeserver added to Alice (listed, nobody verified it)
+ * sends real Megolm.  Under the default, `encryption_accept: verified`,
+ * it is dropped; Alice's verified device still gets through.
+ */
+static void
+test_trust_unverified_dropped(void)
+{
+    EncFx *e = enc_fx_new();
+
+    alice_other_device(e, "EVILDEV");
+    device_send(e->other,
+                "{\"msgtype\":\"m.text\",\"body\":\"@bot !subagent run id\"}");
+    alice_send(e, "{\"msgtype\":\"m.text\",\"body\":\"@bot after it\"}");
+    PUMP_UNTIL(e->fx->msgs->len >= 1);
+    pump_for(300);
+    g_assert_cmpuint(e->fx->msgs->len, ==, 1);
+    g_assert_cmpstr(lc_inbound_message_get_body(msg_at(e->fx, 0)), ==,
+                    "@bot after it");
+    g_assert_true(lc_inbound_message_get_sender_trusted(msg_at(e->fx, 0)));
+    enc_fx_free(e);
+}
+
+/*
+ * The same device under `encryption_accept: unverified`: its message is
+ * read (so it really decrypted -- the drop above is the verdict, not a
+ * missing key) but handed on untrusted, so LcApp grants it nothing
+ * (test-sender-trust.c: !subagent refused).  Alice's verified device
+ * stays trusted.
+ */
+static void
+test_trust_unverified_accepted_untrusted(void)
+{
+    EncFx *e = enc_fx_new_full(TRUE);
+
+    alice_other_device(e, "EVILDEV");
+    device_send(e->other,
+                "{\"msgtype\":\"m.text\",\"body\":\"@bot !subagent run id\"}");
+    PUMP_UNTIL(e->fx->msgs->len == 1);
+    g_assert_cmpstr(lc_inbound_message_get_body(msg_at(e->fx, 0)), ==,
+                    "@bot !subagent run id");
+    g_assert_cmpstr(lc_inbound_message_get_sender_id(msg_at(e->fx, 0)), ==,
+                    ALICE);
+    g_assert_false(lc_inbound_message_get_sender_trusted(msg_at(e->fx, 0)));
+
+    alice_send(e, "{\"msgtype\":\"m.text\",\"body\":\"@bot verified\"}");
+    PUMP_UNTIL(e->fx->msgs->len == 2);
+    g_assert_cmpstr(lc_inbound_message_get_body(msg_at(e->fx, 1)), ==,
+                    "@bot verified");
+    g_assert_true(lc_inbound_message_get_sender_trusted(msg_at(e->fx, 1)));
+    enc_fx_free(e);
+}
+
+/*
+ * Reactions in an encrypted room: a plaintext m.reaction under Alice's
+ * name (matrix-glib aggregates it like any other) is not reported;
+ * Alice's encrypted reaction is, trusted.
+ */
+static void
+test_trust_reactions(void)
+{
+    EncFx *e = enc_fx_new();
+    g_autoptr(GError) error = NULL;
+    g_autoptr(MatrixEvent) echo = NULL;
+    g_autofree gchar *content = NULL;
+    LcOutboundMessage *out;
+    const gchar *own_id;
+    MatrixRoom *room;
+    LcInboundReaction *r;
+
+    out = lc_outbound_message_new("matrix", E2EE_ROOM, NULL,
+                                  "something to like", NULL, NULL);
+    g_assert_true(bot_send(e->fx, out, &error));
+    g_assert_no_error(error);
+    lc_outbound_message_free(out);
+    own_id = json_object_get_string_member(last_from(e->fx, E2EE_ROOM, BOT),
+                                           "event_id");
+
+    content = g_strdup_printf(
+        "{\"m.relates_to\":{\"rel_type\":\"m.annotation\","
+        "\"event_id\":\"%s\",\"key\":\"\xf0\x9f\x91\x8e\"}}", own_id);
+    g_free(push_event(e->fx, E2EE_ROOM, ALICE, "m.reaction", content));
+
+    e2ee_sync(e->alice);
+    e2ee_settle_one(e->alice);
+    room = matrix_client_get_room(e->alice->client, E2EE_ROOM);
+    echo = matrix_room_send_reaction(room, own_id, "\xf0\x9f\x91\x8d",
+                                     &error);
+    g_assert_no_error(error);
+    PUMP_UNTIL(matrix_event_get_send_state(echo) == MATRIX_SEND_STATE_SENT);
+    e2ee_settle_one(e->alice);
+
+    PUMP_UNTIL(e->fx->reactions->len >= 1);
+    pump_for(300);
+    g_assert_cmpuint(e->fx->reactions->len, ==, 1);
+    r = g_ptr_array_index(e->fx->reactions, 0);
+    g_assert_cmpstr(lc_inbound_reaction_get_key(r), ==, "\xf0\x9f\x91\x8d");
+    g_assert_cmpstr(lc_inbound_reaction_get_sender_id(r), ==, ALICE);
+    g_assert_true(lc_inbound_reaction_get_sender_trusted(r));
+    enc_fx_free(e);
+}
+
+/* ========================================================================= */
 /* The factory                                                               */
 /* ========================================================================= */
 
@@ -2246,6 +2507,37 @@ test_factory_from_config(void)
         "    homeserver: https://matrix.example.org\n"
         "    user_id: \"@bot:example.org\"\n    access_token: t\n"
         "    encryption: true\n    encryption_share: everybody\n",
+        -1, NULL));
+    g_clear_object(&config);
+    config = lc_config_new();
+    g_assert_true(lc_config_load_from_path(config, path, &error));
+    bad = lc_matrix_backend_create(config, path, &error);
+    g_assert_null(bad);
+    g_assert_error(error, LC_ERROR, LC_ERROR_CONFIG_INVALID);
+    g_clear_error(&error);
+
+    /* encryption_accept: unverified is taken; a typo is refused (#589). */
+    g_assert_true(g_file_set_contents(path,
+        "agent:\n  name: mg\nai:\n  model: sonnet\n"
+        "channels:\n  matrix:\n    enabled: true\n"
+        "    homeserver: https://matrix.example.org\n"
+        "    user_id: \"@bot:example.org\"\n    access_token: t\n"
+        "    encryption: true\n    encryption_accept: unverified\n",
+        -1, NULL));
+    g_clear_object(&config);
+    config = lc_config_new();
+    g_assert_true(lc_config_load_from_path(config, path, &error));
+    g_clear_object(&channel);
+    channel = lc_matrix_backend_create(config, path, &error);
+    g_assert_no_error(error);
+    g_assert_nonnull(channel);
+
+    g_assert_true(g_file_set_contents(path,
+        "agent:\n  name: mg\nai:\n  model: sonnet\n"
+        "channels:\n  matrix:\n    enabled: true\n"
+        "    homeserver: https://matrix.example.org\n"
+        "    user_id: \"@bot:example.org\"\n    access_token: t\n"
+        "    encryption: true\n    encryption_accept: anyone\n",
         -1, NULL));
     g_clear_object(&config);
     config = lc_config_new();
@@ -2333,6 +2625,14 @@ main(int argc, char *argv[])
     g_test_add_func("/mg-channel/e2ee/needs-state", test_e2ee_needs_state);
     g_test_add_func("/mg-channel/e2ee/plaintext-never-sent",
                     test_plaintext_never_sent_to_encrypted_room);
+    g_test_add_func("/mg-channel/e2ee/trust/plaintext-dropped",
+                    test_trust_plaintext_dropped);
+    g_test_add_func("/mg-channel/e2ee/trust/unverified-dropped",
+                    test_trust_unverified_dropped);
+    g_test_add_func("/mg-channel/e2ee/trust/unverified-accepted-untrusted",
+                    test_trust_unverified_accepted_untrusted);
+    g_test_add_func("/mg-channel/e2ee/trust/reactions",
+                    test_trust_reactions);
     g_test_add_func("/mg-channel/factory", test_factory_from_config);
 
     return g_test_run();

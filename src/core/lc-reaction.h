@@ -80,6 +80,32 @@ void          lc_inbound_reaction_set_target(LcInboundReaction *reaction,
 gboolean      lc_inbound_reaction_get_target_is_own(const LcInboundReaction *reaction);
 const gchar * lc_inbound_reaction_get_target_excerpt(const LcInboundReaction *reaction);
 
+/**
+ * lc_inbound_reaction_set_sender_trusted:
+ * @reaction: an #LcInboundReaction
+ * @trusted: whether the channel vouches for the sender id
+ *
+ * The reaction's counterpart of lc_inbound_message_set_sender_trusted():
+ * trusted by default; the matrix-glib channel clears it for a reaction
+ * in an encrypted room that did not come from a verified device, and
+ * for a removal there (who took it back cannot be told).  A wake made
+ * from an untrusted reaction is an untrusted message.
+ *
+ * Since: 0.41.0
+ */
+void          lc_inbound_reaction_set_sender_trusted(LcInboundReaction *reaction,
+                                                     gboolean           trusted);
+
+/**
+ * lc_inbound_reaction_get_sender_trusted:
+ * @reaction: an #LcInboundReaction
+ *
+ * Returns: whether the sender id may be believed for authority
+ *
+ * Since: 0.41.0
+ */
+gboolean      lc_inbound_reaction_get_sender_trusted(const LcInboundReaction *reaction);
+
 gchar *
 lc_reaction_wake_body(const LcInboundReaction *reaction);
 

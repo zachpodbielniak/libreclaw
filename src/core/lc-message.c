@@ -27,6 +27,7 @@ struct _LcInboundMessage
     gchar     *session_key; /* the daemon's explicit key (Since 0.30.18) */
     gchar     *model;
     gboolean   overrides_refused;
+    gboolean   sender_untrusted; /* see set_sender_trusted (Since 0.41.0) */
     gchar     *message_id;  /* the sender's own id for it (Since 0.30.0) */
     gboolean   steer;       /* fold into a running turn if one can take it */
     gboolean   reactions;   /* the reply may be a reaction (Since 0.32.0) */
@@ -94,6 +95,7 @@ lc_inbound_message_copy(const LcInboundMessage *msg)
     copy->session_key = g_strdup(msg->session_key);
     copy->model = g_strdup(msg->model);
     copy->overrides_refused = msg->overrides_refused;
+    copy->sender_untrusted = msg->sender_untrusted;
     copy->message_id = g_strdup(msg->message_id);
     copy->steer = msg->steer;
     copy->reactions = msg->reactions;
@@ -294,6 +296,29 @@ lc_inbound_message_get_overrides_allowed(const LcInboundMessage *msg)
 {
     g_return_val_if_fail(msg != NULL, FALSE);
     return !msg->overrides_refused;
+}
+
+/*
+ * lc_inbound_message_set_sender_trusted:
+ *
+ * See the header.  Stored inverted, so a message made by
+ * lc_inbound_message_new() (zeroed) is trusted, as every channel was
+ * before 0.41.0.
+ */
+void
+lc_inbound_message_set_sender_trusted(LcInboundMessage *msg,
+                                      gboolean          trusted)
+{
+    g_return_if_fail(msg != NULL);
+
+    msg->sender_untrusted = !trusted;
+}
+
+gboolean
+lc_inbound_message_get_sender_trusted(const LcInboundMessage *msg)
+{
+    g_return_val_if_fail(msg != NULL, FALSE);
+    return !msg->sender_untrusted;
 }
 
 void
