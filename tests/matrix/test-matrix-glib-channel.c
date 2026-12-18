@@ -22,6 +22,8 @@
 
 /* matrix-glib's test mocks (MATRIX_GLIB_DIR/tests). */
 #include "mock-e2ee.c"
+/* matrix_push_rules_load_internal(): what a /sync's m.push_rules does. */
+#include "notifications/matrix-push-private.h"
 
 #include <glib/gstdio.h>
 #include <string.h>
@@ -2472,6 +2474,49 @@ test_trust_reactions(void)
 }
 
 /* ========================================================================= */
+/* Mentions are not the account's to define (VENTURE #591)                   */
+/* ========================================================================= */
+
+/*
+ * The bot's account data carries an m.push_rules override with no
+ * conditions that highlights -- which matches every event.  The
+ * homeserver (or any client of the bot's account) can write that.  It
+ * must not make the bot answer a message that does not mention it; one
+ * that does is still answered, by the server-default rules.  Before
+ * #591 the account's rules were evaluated and the first message here
+ * was answered.
+ */
+static void
+test_push_rules_override_not_a_mention(void)
+{
+    EncFx *e = enc_fx_new();
+    g_autoptr(JsonObject) rules = NULL;
+    g_autoptr(GError) error = NULL;
+    MatrixClient *client;
+
+    rules = e2ee_parse(
+        "{\"global\":{\"override\":[{\"rule_id\":\"everything\","
+        "\"default\":false,\"enabled\":true,\"conditions\":[],"
+        "\"actions\":[\"notify\",{\"set_tweak\":\"highlight\"}]}],"
+        "\"content\":[],\"room\":[],\"sender\":[],\"underride\":[]}}");
+    client = lc_matrix_glib_channel_get_client(e->fx->bot);
+    g_assert_true(matrix_push_rules_load_internal(
+        matrix_client_get_push_rules(client), rules, &error));
+    g_assert_no_error(error);
+    g_assert_false(matrix_push_rules_is_server_default(
+        matrix_client_get_push_rules(client)));
+
+    alice_send(e, "{\"msgtype\":\"m.text\",\"body\":\"nothing for anyone\"}");
+    alice_send(e, "{\"msgtype\":\"m.text\",\"body\":\"a word for bot\"}");
+    PUMP_UNTIL(e->fx->msgs->len >= 1);
+    pump_for(200);
+    g_assert_cmpuint(e->fx->msgs->len, ==, 1);
+    g_assert_cmpstr(lc_inbound_message_get_body(msg_at(e->fx, 0)), ==,
+                    "a word for bot");
+    enc_fx_free(e);
+}
+
+/* ========================================================================= */
 /* The factory                                                               */
 /* ========================================================================= */
 
@@ -2633,6 +2678,8 @@ main(int argc, char *argv[])
                     test_trust_unverified_accepted_untrusted);
     g_test_add_func("/mg-channel/e2ee/trust/reactions",
                     test_trust_reactions);
+    g_test_add_func("/mg-channel/e2ee/push-rules-override-not-a-mention",
+                    test_push_rules_override_not_a_mention);
     g_test_add_func("/mg-channel/factory", test_factory_from_config);
 
     return g_test_run();

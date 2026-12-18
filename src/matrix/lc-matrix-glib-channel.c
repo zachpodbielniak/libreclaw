@@ -111,6 +111,9 @@ struct _LcMatrixGlibChannel
     gboolean             encryption;
     MatrixCryptoPolicy  *policy;          /* who gets our room keys */
     gboolean             accept_unverified; /* encryption_accept */
+    /* The spec's server-default push rules: what a mention is judged by
+     * (push_rules_mention()), never the account's own (#591). */
+    MatrixPushRules     *mention_rules;
     gchar               *state_dir;
     gchar               *agent_id;
 
@@ -1049,13 +1052,36 @@ mentions_list_has(
 }
 
 /*
+ * mention_rule_ids:
+ *
+ * The server-default rules whose highlight is a mention of the bot: an
+ * m.mentions naming it, its localpart as a word, its display name as a
+ * word.  Nothing else highlights for require_mention -- not @room, not
+ * a keyword, and never a rule from the account's own m.push_rules.
+ */
+static const gchar * const mention_rule_ids[] = {
+    ".m.rule.is_user_mention",
+    ".m.rule.contains_user_name",
+    ".m.rule.contains_display_name",
+    NULL
+};
+
+/*
  * push_rules_mention:
  *
- * The account's push rules, evaluated on the decrypted event with its
- * reply fallback already stripped from @body (a quoted line naming the
- * bot is not a mention).  An encrypted room's server cannot evaluate
- * them, so this is the only place they are.  Highlight counts as a
- * mention except for @room: the bot answers people who address it.
+ * The spec's server-default push rules (matrix_push_rules_new()),
+ * evaluated on the decrypted event with its reply fallback already
+ * stripped from @body (a quoted line naming the bot is not a mention).
+ * An encrypted room's server cannot evaluate them, so this is the only
+ * place they are.  A highlight counts as a mention only when it comes
+ * from one of mention_rule_ids: the bot answers people who address it.
+ *
+ * Not the account's m.push_rules (VENTURE #591).  That is account data:
+ * the homeserver, or any client logged in to the bot's account, writes
+ * it, and one override with no conditions that highlights matches every
+ * event -- the bot would answer every message in every encrypted room,
+ * whatever require_mention says.  The homeserver must not decide who
+ * the bot answers, so neither its rules nor the account's are read.
  *
  * Only for encrypted events.  In a plain room the libsoup channel's
  * rules alone decide, as they always have: the server-default rules
@@ -1113,15 +1139,13 @@ push_rules_mention(
         return FALSE;
     }
 
-    result = matrix_push_rules_evaluate(matrix_client_get_push_rules(
-                                            self->client),
-                                        event, room, self->user_id);
+    result = matrix_push_rules_evaluate(self->mention_rules, event, room,
+                                        self->user_id);
     if (result == NULL || !matrix_push_result_get_highlight(result))
         return FALSE;
 
     rule = matrix_push_result_get_rule_id(result);
-    return g_strcmp0(rule, ".m.rule.is_room_mention") != 0 &&
-           g_strcmp0(rule, ".m.rule.roomnotif") != 0;
+    return rule != NULL && g_strv_contains(mention_rule_ids, rule);
 }
 
 /* ------------------------------------------------------------------------- */
@@ -3610,6 +3634,7 @@ lc_matrix_glib_channel_finalize(GObject *object)
     g_strfreev(self->bot_users);
     g_clear_pointer(&self->attachments_config, lc_attachments_config_free);
     g_clear_pointer(&self->policy, matrix_crypto_policy_free);
+    g_clear_object(&self->mention_rules);
     g_clear_pointer(&self->context, g_main_context_unref);
     g_hash_table_unref(self->watches);
     g_ptr_array_unref(self->batch);
@@ -3639,6 +3664,7 @@ lc_matrix_glib_channel_init(LcMatrixGlibChannel *self)
     self->upload_deadline_s   = DEFAULT_UPLOAD_DEADLINE_S;
     /* matrix-glib's strict default: room keys to verified devices only. */
     self->policy              = matrix_crypto_policy_new();
+    self->mention_rules       = matrix_push_rules_new();
     self->context             = g_main_context_ref_thread_default();
     self->watches = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
                                           room_watch_free);
