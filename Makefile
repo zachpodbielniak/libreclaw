@@ -57,6 +57,7 @@ PUBLIC_HEADERS = \
 	$(SRCDIR)/channel/lc-channel-manager.h \
 	$(SRCDIR)/channel/lc-channel-info.h \
 	$(SRCDIR)/channel/lc-matrix-channel.h \
+	$(SRCDIR)/channel/lc-matrix-backend.h \
 	$(SRCDIR)/channel/lc-local-channel.h \
 	$(SRCDIR)/channel/lc-cmacs-channel.h \
 	$(SRCDIR)/channel/lc-clawtilla-channel.h \
@@ -151,6 +152,7 @@ LIB_SOURCES = \
 	$(SRCDIR)/channel/lc-channel-manager.c \
 	$(SRCDIR)/channel/lc-channel-info.c \
 	$(SRCDIR)/channel/lc-matrix-channel.c \
+	$(SRCDIR)/channel/lc-matrix-backend.c \
 	$(SRCDIR)/channel/lc-local-channel.c \
 	$(SRCDIR)/channel/lc-cmacs-channel.c \
 	$(SRCDIR)/channel/lc-clawtilla-channel.c \
@@ -744,6 +746,7 @@ test: $(BIN_TARGET) $(TEST_BINARIES) pod-modules
 	@bash $(TESTDIR)/test-http-constructors.sh || exit 1
 	@bash $(TESTDIR)/test-dashboard-routes.sh || exit 1
 	@bash $(TESTDIR)/test-emoji-table.sh || exit 1
+	@LC_BUILD_DIR=$(OUTDIR) bash $(TESTDIR)/test-embedded-no-matrix-glib.sh || exit 1
 	@rc=0; LC_BUILD_DIR=$(OUTDIR) LC_POD_MODULE_DIR=$(abspath $(OUTDIR)/modules) \
 		bash $(TESTDIR)/test-pod-module-symbols.sh || rc=$$?; \
 		if [ "$$rc" -eq 77 ]; then echo "test-pod-module-symbols.sh skipped (exit 77)"; \
