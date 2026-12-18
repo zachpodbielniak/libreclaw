@@ -214,6 +214,7 @@ One flow opened, moved on or ended; the payload is =lc_verification_to_json()=. 
 | =decimals=      | array   | From =sas= on: the three numbers. |
 | =cancel_code=   | string  | With =cancelled=: =m.user=, =m.mismatched_sas=, =m.timeout=, =m.key_mismatch=, ... or =lc.disconnected= (the agent's Matrix channel went down). |
 | =cancel_reason= | string  | With =cancelled=: the words, sanitised. |
+| =hint=          | string  | One line the operator should see: "<peer> is verifying in plaintext; verify from an encrypted DM, or set encryption_verify_allow_plaintext: true" when the strict default dropped the peer's plaintext messages (=cancel_code= is then =lc.plaintext_refused= once the flow ends). Escaped. |
 
 **** =matrix.verify= (daemon → agent) and =matrix.verify_result= (agent → daemon)
 One request, one answer echoing its envelope =id=, always --- the same rule as =chat.session_drop=. A request may be answered after others: =start= and =bootstrap= wait for the homeserver.
@@ -236,6 +237,7 @@ The answer always has =action= and =ok=; when =ok= is =false=, =reason= and =err
 | =wrong_state=   | The flow does not take that decision now (=match= before the emoji, =accept= on a flow the agent started). |
 | =exists=        | =bootstrap= without =reset= on an account that already has cross-signing keys. A reset gives the agent a new identity: everyone who verified it sees an identity reset. |
 | =busy=          | 16 flows are open already, or a bootstrap is running. |
+| =plaintext_refused= | A decision on a flow that ended because the peer verified in plaintext, which the agent refuses (=encryption_verify_allow_plaintext: false=); =error= carries the hint. |
 | =failed=        | The homeserver or the crypto layer refused (a wrong password among them); =error= says how. Also a request the agent dropped without answering. |
 
 The =password= is taken out of the frame as it is read: copied into memory that is wiped, the parsed copy overwritten, the frame's line wiped, and it is never logged. It is used for that one user-interactive auth and never stored. The =recovery_key= crosses the link in that one answer and never again: a client shows it once. The agent wipes every line it reads before freeing it, and the =matrix.verify_result= that carries a recovery key is a secret frame whose buffers are wiped when written; json-glib's internal copies cannot be reached. =list= does not return it, nor anything else secret.

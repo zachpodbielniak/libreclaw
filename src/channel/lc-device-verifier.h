@@ -118,6 +118,9 @@ GQuark lc_verification_error_quark(void);
  *   refused
  * @LC_VERIFICATION_ERROR_BUSY: too many flows are open, or a bootstrap
  *   is already running
+ * @LC_VERIFICATION_ERROR_PLAINTEXT_REFUSED: the flow ended because the
+ *   other side verified in plaintext, which the agent refuses
+ *   (`encryption_verify_allow_plaintext: false`)
  *
  * Why a verification call failed.  lc_verification_error_reason() names
  * each for the wire.
@@ -131,7 +134,8 @@ typedef enum {
     LC_VERIFICATION_ERROR_INVALID,
     LC_VERIFICATION_ERROR_EXISTS,
     LC_VERIFICATION_ERROR_FAILED,
-    LC_VERIFICATION_ERROR_BUSY
+    LC_VERIFICATION_ERROR_BUSY,
+    LC_VERIFICATION_ERROR_PLAINTEXT_REFUSED
 } LcVerificationError;
 
 /**
@@ -170,7 +174,8 @@ lc_verification_decision_from_string(
  * @error: (nullable): an error
  *
  * The wire name of @error: `not_connected`, `not_found`, `wrong_state`,
- * `invalid`, `exists`, `busy` or `failed` (also for any error outside
+ * `invalid`, `exists`, `busy`, `plaintext_refused` or `failed` (also for
+ * any error outside
  * %LC_VERIFICATION_ERROR, and for %NULL).
  *
  * Returns: (transfer none): the reason
@@ -268,6 +273,33 @@ const gchar *lc_verification_get_cancel_code(LcVerification *self);
 const gchar *lc_verification_get_cancel_reason(LcVerification *self);
 
 /**
+ * lc_verification_set_hint:
+ * @self: a snapshot not handed out yet
+ * @hint: (nullable): one line for the operator, escaped as it is stored
+ *
+ * Something the operator should know about the flow -- that the other
+ * side verifies in plaintext, which the agent refuses.
+ *
+ * Since: 0.42.0
+ */
+void
+lc_verification_set_hint(
+    LcVerification *self,
+    const gchar    *hint
+);
+
+/**
+ * lc_verification_get_hint:
+ * @self: a snapshot
+ *
+ * Returns: (transfer none) (nullable): the hint, or %NULL
+ *
+ * Since: 0.42.0
+ */
+const gchar *
+lc_verification_get_hint(LcVerification *self);
+
+/**
  * lc_verification_get_sas_symbols:
  * @self: a snapshot
  *
@@ -330,8 +362,8 @@ lc_verification_is_final(LcVerification *self);
  * The snapshot as the clawtilla link carries it (docs/bridge.org,
  * `matrix.verification`): `id`, `channel`, `state`, `other_user`,
  * `other_device`, `room_id`, `we_started`, `emoji` (an array of seven
- * `{symbol, name}`), `decimals` (three numbers), `cancel_code` and
- * `cancel_reason`; absent members are unknown.  Nothing in it is key
+ * `{symbol, name}`), `decimals` (three numbers), `cancel_code`,
+ * `cancel_reason` and `hint`; absent members are unknown.  Nothing in it is key
  * material: only what the short authentication string shows.
  *
  * Returns: (transfer full): a new object

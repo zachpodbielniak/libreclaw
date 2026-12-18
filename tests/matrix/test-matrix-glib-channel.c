@@ -2954,11 +2954,23 @@ device_query_keys(
     g_assert_no_error(error);
 }
 
-/* The bot, strict, in an encrypted room with Alice; nobody verified
- * anybody.  With @cross_signing Alice has cross-signing keys. */
+/*
+ * The bot, strict, in an encrypted room with Alice; nobody verified
+ * anybody.  With @cross_signing Alice has cross-signing keys.
+ *
+ * matrix-glib sends a to-device SAS in the clear, and since v0.22.3 its
+ * default (and libreclaw's, encryption_verify_allow_plaintext: false)
+ * refuses that.  Alice is a client that verifies to-device, like
+ * Element's "verify this session": her machine allows plaintext.  The
+ * bot allows it only with @bot_allow_plaintext -- the tests of the
+ * verifier's own mechanics run with it on, the tests of the default with
+ * it off.
+ */
 static VerFx *
-ver_fx_new(gboolean cross_signing)
-{
+ver_fx_new_full(
+    gboolean cross_signing,
+    gboolean bot_allow_plaintext
+){
     VerFx *vf = g_new0(VerFx, 1);
     const gchar *members[] = { ALICE, BOT, NULL };
     EncFx *e;
@@ -2968,11 +2980,15 @@ ver_fx_new(gboolean cross_signing)
     e->fx = fx_new();
     e->alice = e2ee_device_new(e->fx->server, ALICE, "ALICEDEV");
     share_with_all(e->alice->machine);
+    matrix_crypto_machine_set_verification_allow_plaintext(e->alice->machine,
+                                                           TRUE);
     if (cross_signing)
         e2ee_bootstrap(e->alice);
     mock_e2ee_create_room(e->fx->server, E2EE_ROOM, members);
 
     enc_bot_full(e->fx, FALSE);
+    lc_matrix_glib_channel_set_verify_allow_plaintext(e->fx->bot,
+                                                      bot_allow_plaintext);
     g_signal_connect(e->fx->bot, "verification-changed",
                      G_CALLBACK(on_bot_flow), vf);
     fx_connect(e->fx);
@@ -2984,6 +3000,13 @@ ver_fx_new(gboolean cross_signing)
     g_signal_connect(e->alice->machine, "verification-request",
                      G_CALLBACK(on_alice_request), vf);
     return vf;
+}
+
+/* The verifier's mechanics: the bot takes a to-device SAS. */
+static VerFx *
+ver_fx_new(gboolean cross_signing)
+{
+    return ver_fx_new_full(cross_signing, TRUE);
 }
 
 static void
@@ -3419,6 +3442,8 @@ test_verify_second_device(void)
 
     /* A device Alice verified herself: believed. */
     vf->third = e2ee_device_new(e->fx->server, ALICE, "ALICE3DEV");
+    matrix_crypto_machine_set_verification_allow_plaintext(vf->third->machine,
+                                                           TRUE);
     share_with_all(vf->third->machine);
     e2ee_sync(vf->third);
     e2ee_settle_one(vf->third);
@@ -3470,13 +3495,17 @@ test_verify_outgoing(void)
     g_clear_error(&error);
     g_clear_object(&result);
 
+    /* No room shared with Carol: a direct chat is made for it, which
+     * this mock cannot do -- a failure, said as one. */
+    allow_warnings();
     lc_device_verifier_start_verification_async(
         bot_verifier(vf), CAROL, NULL, NULL, on_verify_started, &result);
     PUMP_UNTIL(result != NULL);
     g_assert_null(lc_device_verifier_start_verification_finish(
         bot_verifier(vf), result, &error));
     g_assert_error(error, LC_VERIFICATION_ERROR,
-                   LC_VERIFICATION_ERROR_NOT_FOUND);
+                   LC_VERIFICATION_ERROR_FAILED);
+    forbid_warnings();
     g_clear_error(&error);
     g_clear_object(&result);
 
@@ -3854,6 +3883,344 @@ test_verify_unlisted_device_no_card(void)
     ver_fx_free(vf);
 }
 
+/* A bot built from @yaml_tail (keys under channels.matrix) by the
+ * executable's factory, connected to the fixture's homeserver. */
+static void
+fx_bot_from_config(
+    Fx          *fx,
+    const gchar *yaml_tail
+){
+    g_autofree gchar *path = g_build_filename(fx->dir, "agent.yaml", NULL);
+    g_autofree gchar *yaml = NULL;
+    g_autoptr(LcConfig) config = lc_config_new();
+    g_autoptr(GError) error = NULL;
+    LcChannel *channel;
+
+    yaml = g_strdup_printf(
+        "agent:\n  name: agent\nai:\n  model: sonnet\n"
+        "session:\n  persist_dir: \"%s\"\n"
+        "channels:\n  matrix:\n    enabled: true\n"
+        "    homeserver: \"%s\"\n"
+        "    user_id: \"" BOT "\"\n    access_token: " BOT_TOKEN "\n"
+        "    encryption: true\n%s",
+        fx->dir, mock_homeserver_get_url(fx->server->mock), yaml_tail);
+    g_assert_true(g_file_set_contents(path, yaml, -1, NULL));
+    g_assert_true(lc_config_load_from_path(config, path, &error));
+    g_assert_no_error(error);
+
+    channel = lc_matrix_glib_channel_new_from_config(config, path, NULL,
+                                                     &error);
+    g_assert_no_error(error);
+    fx_route_rooms(fx);
+    fx->bot = LC_MATRIX_GLIB_CHANNEL(channel);
+    g_signal_connect(fx->bot, "message-received", G_CALLBACK(on_message),
+                     fx);
+    fx_connect(fx);
+}
+
+/*
+ * channels.matrix.encryption_verify_allow_plaintext reaches the crypto
+ * machine: absent, it is off (matrix-glib's MatrixCryptoMachine
+ * :verification-allow-plaintext false); `true` turns it on.
+ */
+static void
+test_verify_allow_plaintext_from_config(void)
+{
+    const gchar *members[] = { ALICE, BOT, NULL };
+    Fx *fx;
+
+    fx = fx_new();
+    mock_e2ee_create_room(fx->server, E2EE_ROOM, members);
+    fx_bot_from_config(fx, "");
+    g_assert_false(matrix_crypto_machine_get_verification_allow_plaintext(
+        bot_machine(fx)));
+    fx_free(fx);
+
+    fx = fx_new();
+    mock_e2ee_create_room(fx->server, E2EE_ROOM, members);
+    fx_bot_from_config(fx, "    encryption_verify_allow_plaintext: true\n");
+    g_assert_true(matrix_crypto_machine_get_verification_allow_plaintext(
+        bot_machine(fx)));
+    /* And a live channel follows a change at once. */
+    lc_matrix_glib_channel_set_verify_allow_plaintext(fx->bot, FALSE);
+    g_assert_false(matrix_crypto_machine_get_verification_allow_plaintext(
+        bot_machine(fx)));
+    fx_free(fx);
+}
+
+/* ========================================================================= */
+/* Under the defaults (VENTURE #595 round 2, matrix-glib v0.22.3)            */
+/* ========================================================================= */
+
+/*
+ * Runs an in-room flow that Alice was asked in: she accepts once her
+ * client sees the request, both reach the emoji, both confirm.
+ */
+static void
+alice_takes_in_room_flow(VerFx *vf)
+{
+    g_autoptr(GError) error = NULL;
+
+    ALICE_UNTIL(vf, vf->alice_req != NULL);
+    g_assert_nonnull(matrix_verification_request_get_room_id(vf->alice_req));
+    g_assert_true(matrix_verification_request_accept(vf->alice_req, &error));
+    g_assert_no_error(error);
+    ALICE_UNTIL(vf, flow_in(vf, LC_VERIFICATION_STATE_SAS) != NULL &&
+                    alice_state(vf) ==
+                        MATRIX_VERIFICATION_STATE_KEYS_EXCHANGED);
+    both_confirm(vf, lc_verification_get_id(
+                         flow_in(vf, LC_VERIFICATION_STATE_SAS)));
+}
+
+/*
+ * The agent asks, under the defaults (plaintext refused on both sides of
+ * the bot): it asks in the encrypted room it shares with Alice, never
+ * to-device -- even when a device is named -- and the flow reaches
+ * VERIFIED over Megolm.
+ */
+static void
+test_verify_outgoing_in_room_default(void)
+{
+    VerFx *vf = ver_fx_new_full(FALSE, FALSE);
+    g_autoptr(GAsyncResult) result = NULL;
+    g_autoptr(LcVerification) started = NULL;
+    g_autoptr(GError) error = NULL;
+
+    matrix_crypto_machine_set_verification_allow_plaintext(
+        vf->e->alice->machine, FALSE);
+    g_assert_false(matrix_crypto_machine_get_verification_allow_plaintext(
+        bot_machine(vf->e->fx)));
+
+    lc_device_verifier_start_verification_async(
+        bot_verifier(vf), ALICE, "ALICEDEV", NULL, on_verify_started,
+        &result);
+    PUMP_UNTIL(result != NULL);
+    started = lc_device_verifier_start_verification_finish(
+        bot_verifier(vf), result, &error);
+    g_assert_no_error(error);
+    g_assert_cmpstr(lc_verification_get_room_id(started), ==, E2EE_ROOM);
+
+    alice_takes_in_room_flow(vf);
+    g_assert_true(bot_sees_verified(vf, ALICE, "ALICEDEV"));
+    ver_fx_free(vf);
+}
+
+/* The homeserver's /createRoom for the test: an encrypted room with the
+ * caller and the invitee in it, as both would be once Alice joins. */
+static void
+h_create_room(
+    MockHomeserver    *mock,
+    SoupServerMessage *msg,
+    const MockRequest *request,
+    gpointer           user_data
+){
+    MockE2ee *server = user_data;
+    const gchar *members[] = { BOT, ALICE, NULL };
+
+    (void)mock;
+    (void)request;
+    mock_e2ee_create_room(server, "!dm:example.org", members);
+    reply_json(msg, 200, "{\"room_id\":\"!dm:example.org\"}");
+}
+
+/*
+ * No room shared with Alice: the agent makes an encrypted direct chat
+ * with her (/createRoom, is_direct) and asks there; the flow reaches
+ * VERIFIED.
+ */
+static void
+test_verify_outgoing_creates_dm(void)
+{
+    VerFx *vf = g_new0(VerFx, 1);
+    g_autoptr(GAsyncResult) result = NULL;
+    g_autoptr(LcVerification) started = NULL;
+    g_autoptr(GError) error = NULL;
+    guint created = 0;
+    guint i;
+    EncFx *e;
+
+    vf->flows = g_ptr_array_new_with_free_func(g_object_unref);
+    e = vf->e = g_new0(EncFx, 1);
+    e->fx = fx_new();
+    e->alice = e2ee_device_new(e->fx->server, ALICE, "ALICEDEV");
+    share_with_all(e->alice->machine);
+    mock_homeserver_add_handler(e->fx->server->mock, "POST",
+                                "/_matrix/client/v3/createRoom",
+                                h_create_room, e->fx->server);
+    enc_bot_full(e->fx, FALSE);
+    g_signal_connect(e->fx->bot, "verification-changed",
+                     G_CALLBACK(on_bot_flow), vf);
+    fx_connect(e->fx);
+    bot_query_keys(e->fx, ALICE);
+    e2ee_sync(e->alice);
+    e2ee_settle_one(e->alice);
+    device_query_keys(e->alice, BOT);
+    g_signal_connect(e->alice->machine, "verification-request",
+                     G_CALLBACK(on_alice_request), vf);
+
+    lc_device_verifier_start_verification_async(
+        bot_verifier(vf), ALICE, NULL, NULL, on_verify_started, &result);
+    PUMP_UNTIL(result != NULL);
+    started = lc_device_verifier_start_verification_finish(
+        bot_verifier(vf), result, &error);
+    g_assert_no_error(error);
+    g_assert_cmpstr(lc_verification_get_room_id(started), ==,
+                    "!dm:example.org");
+    for (i = 0; i < e->fx->server->mock->requests->len; i++) {
+        MockRequest *r = g_ptr_array_index(e->fx->server->mock->requests, i);
+
+        if (strstr(r->path, "/createRoom") != NULL && r->body != NULL &&
+            strstr(r->body, ALICE) != NULL && strstr(r->body, "is_direct"))
+            created++;
+    }
+    g_assert_cmpuint(created, ==, 1);
+
+    alice_takes_in_room_flow(vf);
+    g_assert_true(bot_sees_verified(vf, ALICE, "ALICEDEV"));
+    ver_fx_free(vf);
+}
+
+/* Whether any snapshot the bot emitted carries a hint. */
+static gboolean
+any_hint(VerFx *vf)
+{
+    guint i;
+
+    for (i = 0; i < vf->flows->len; i++)
+        if (lc_verification_get_hint(g_ptr_array_index(vf->flows, i)) != NULL)
+            return TRUE;
+    return FALSE;
+}
+
+/*
+ * The default refuses a plaintext SAS: Alice verifies to-device (in the
+ * clear, as Element's "verify this session" does).  The operator accepts
+ * her request, but none of her later plaintext messages moves the flow:
+ * it never shows emoji, never verifies anything, and the operator is
+ * told why ("... is verifying in plaintext ...").  When she gives up,
+ * the flow ends as lc.plaintext_refused, not a plain cancel, and a late
+ * decision on it says so too.
+ */
+static void
+test_verify_plaintext_refused_default(void)
+{
+    VerFx *vf = ver_fx_new_full(FALSE, FALSE);
+    g_autoptr(GError) error = NULL;
+    LcVerification *requested;
+    LcVerification *ended;
+    g_autofree gchar *id = NULL;
+    guint i;
+    gboolean hinted = FALSE;
+
+    vf->alice_req = matrix_crypto_machine_request_device_verification(
+        vf->e->alice->machine, BOT, BOT_DEVICE, &error);
+    g_assert_no_error(error);
+    ALICE_UNTIL(vf, flow_in(vf, LC_VERIFICATION_STATE_REQUESTED) != NULL);
+    requested = flow_in(vf, LC_VERIFICATION_STATE_REQUESTED);
+    id = g_strdup(lc_verification_get_id(requested));
+    g_assert_null(lc_verification_get_hint(requested));
+    g_assert_true(lc_device_verifier_decide_verification(
+        bot_verifier(vf), id, LC_VERIFICATION_DECISION_ACCEPT, &error));
+
+    /* Alice goes on in plaintext; the bot drops it and says why. */
+    ALICE_UNTIL(vf, (hinted = any_hint(vf)));
+    pump_for(300);
+    g_assert_null(flow_in(vf, LC_VERIFICATION_STATE_SAS));
+    g_assert_null(flow_in(vf, LC_VERIFICATION_STATE_DONE));
+    for (i = 0; i < vf->flows->len; i++) {
+        LcVerification *v = g_ptr_array_index(vf->flows, i);
+
+        if (lc_verification_get_hint(v) != NULL)
+            g_assert_cmpstr(lc_verification_get_hint(v), ==,
+                            ALICE " is verifying in plaintext; verify from "
+                            "an encrypted DM, or set "
+                            "encryption_verify_allow_plaintext: true");
+    }
+
+    /* She gives up: the flow ends as refused, not as a plain cancel. */
+    matrix_verification_request_cancel(vf->alice_req);
+    ALICE_UNTIL(vf, flow_in(vf, LC_VERIFICATION_STATE_CANCELLED) != NULL);
+    ended = flow_in(vf, LC_VERIFICATION_STATE_CANCELLED);
+    g_assert_cmpstr(lc_verification_get_cancel_code(ended), ==,
+                    "lc.plaintext_refused");
+    g_assert_nonnull(strstr(lc_verification_get_cancel_reason(ended),
+                            "is verifying in plaintext"));
+    g_assert_false(bot_sees_verified(vf, ALICE, "ALICEDEV"));
+
+    /* A decision that comes after it gets the reason, not "not found". */
+    pump_for(50);
+    g_assert_false(lc_device_verifier_decide_verification(
+        bot_verifier(vf), id, LC_VERIFICATION_DECISION_MATCH, &error));
+    g_assert_error(error, LC_VERIFICATION_ERROR,
+                   LC_VERIFICATION_ERROR_PLAINTEXT_REFUSED);
+    g_assert_cmpstr(lc_verification_error_reason(error), ==,
+                    "plaintext_refused");
+    ver_fx_free(vf);
+}
+
+/*
+ * The refusal taken back (matrix-glib v0.22.4): a flow the default
+ * marked for a plaintext step, whose device then speaks over Olm -- here
+ * it cancels, as the user would from a client that encrypts -- is bound,
+ * and matrix-glib clears the mark.  The agent then drops the hint: the
+ * final snapshot has none, ends with the device's own code (m.user), not
+ * lc.plaintext_refused, and a late decision is "not found", not
+ * "plaintext refused".
+ */
+static void
+test_verify_plaintext_hint_cleared(void)
+{
+    VerFx *vf = ver_fx_new_full(FALSE, FALSE);
+    g_autoptr(GPtrArray) targets = g_ptr_array_new();
+    g_autoptr(GAsyncResult) sent = NULL;
+    g_autoptr(JsonObject) cancel = json_object_new();
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *id = NULL;
+    LcVerification *ended;
+    MatrixDevice *bot_device;
+
+    vf->alice_req = matrix_crypto_machine_request_device_verification(
+        vf->e->alice->machine, BOT, BOT_DEVICE, &error);
+    g_assert_no_error(error);
+    ALICE_UNTIL(vf, flow_in(vf, LC_VERIFICATION_STATE_REQUESTED) != NULL);
+    id = g_strdup(lc_verification_get_id(
+        flow_in(vf, LC_VERIFICATION_STATE_REQUESTED)));
+    g_assert_true(lc_device_verifier_decide_verification(
+        bot_verifier(vf), id, LC_VERIFICATION_DECISION_ACCEPT, &error));
+    ALICE_UNTIL(vf, any_hint(vf));
+
+    /* ALICEDEV cancels over Olm: the flow is bound, the mark cleared. */
+    bot_device = matrix_crypto_machine_get_device(vf->e->alice->machine, BOT,
+                                                  BOT_DEVICE);
+    g_assert_nonnull(bot_device);
+    g_ptr_array_add(targets, bot_device);
+    json_object_set_string_member(cancel, "transaction_id",
+                                  matrix_verification_request_get_flow_id(
+                                      vf->alice_req));
+    json_object_set_string_member(cancel, "code", "m.user");
+    json_object_set_string_member(cancel, "reason", "the user said no");
+    matrix_crypto_machine_send_olm_async_internal(
+        vf->e->alice->machine, targets, "m.key.verification.cancel", cancel,
+        mock_store_result, &sent);
+    mock_await(&sent);
+    g_assert_true(matrix_crypto_machine_send_olm_finish_internal(
+        vf->e->alice->machine, sent, &error));
+    g_assert_no_error(error);
+
+    ALICE_UNTIL(vf, flow_in(vf, LC_VERIFICATION_STATE_CANCELLED) != NULL);
+    ended = flow_in(vf, LC_VERIFICATION_STATE_CANCELLED);
+    g_assert_null(lc_verification_get_hint(ended));
+    g_assert_cmpstr(lc_verification_get_cancel_code(ended), ==, "m.user");
+    g_assert_false(bot_sees_verified(vf, ALICE, "ALICEDEV"));
+
+    pump_for(50);
+    g_assert_false(lc_device_verifier_decide_verification(
+        bot_verifier(vf), id, LC_VERIFICATION_DECISION_MATCH, &error));
+    g_assert_error(error, LC_VERIFICATION_ERROR,
+                   LC_VERIFICATION_ERROR_NOT_FOUND);
+    ver_fx_free(vf);
+}
+
 /* What the CLI printed so far, read without blocking the loop. */
 typedef struct {
     GInputStream *out;
@@ -3903,6 +4270,10 @@ typedef struct {
     gchar       *config;
 } Cli;
 
+/* Whether the CLI's agent takes a to-device (plaintext) SAS: the CLI
+ * tests verify to-device, as Element's "verify this session" does. */
+static gboolean cli_allow_plaintext = TRUE;
+
 /* The agent's configuration for the CLI: state under the fixture's dir,
  * the strict policy, the mock homeserver. */
 static gchar *
@@ -3917,8 +4288,10 @@ cli_config(Fx *fx)
         "channels:\n  matrix:\n    enabled: true\n"
         "    homeserver: \"%s\"\n"
         "    user_id: \"" BOT "\"\n    access_token: " BOT_TOKEN "\n"
-        "    encryption: true\n    encryption_accept: verified\n",
-        fx->dir, mock_homeserver_get_url(fx->server->mock));
+        "    encryption: true\n    encryption_accept: verified\n"
+        "    encryption_verify_allow_plaintext: %s\n",
+        fx->dir, mock_homeserver_get_url(fx->server->mock),
+        cli_allow_plaintext ? "true" : "false");
     g_assert_true(g_file_set_contents(config, yaml, -1, NULL));
     return config;
 }
@@ -3937,6 +4310,8 @@ cli_fx_new(void)
     vf->e->fx = fx_new();
     vf->e->alice = e2ee_device_new(vf->e->fx->server, ALICE, "ALICEDEV");
     share_with_all(vf->e->alice->machine);
+    matrix_crypto_machine_set_verification_allow_plaintext(
+        vf->e->alice->machine, TRUE);
     mock_e2ee_create_room(vf->e->fx->server, E2EE_ROOM, members);
     fx_route_rooms(vf->e->fx);
     e2ee_sync(vf->e->alice);
@@ -4099,6 +4474,8 @@ test_verify_cli(void)
 
     second = vf->e->other = e2ee_device_new(vf->e->fx->server, ALICE,
                                             "ALICE2DEV");
+    matrix_crypto_machine_set_verification_allow_plaintext(second->machine,
+                                                           TRUE);
     e2ee_sync(second);
     e2ee_settle_one(second);
 
@@ -4146,6 +4523,8 @@ test_verify_cli_pick(void)
 
     second = vf->e->other = e2ee_device_new(vf->e->fx->server, ALICE,
                                             "ALICE2DEV");
+    matrix_crypto_machine_set_verification_allow_plaintext(second->machine,
+                                                           TRUE);
     e2ee_sync(second);
     e2ee_settle_one(second);
     g_signal_handlers_disconnect_by_data(vf->e->alice->machine, vf);
@@ -4251,6 +4630,41 @@ test_verify_cli_refused_while_agent_runs(void)
     g_assert_true(cli_said(c, "in use by another process"));
     g_assert_true(cli_said(c, "Stop the agent"));
     g_assert_false(cli_said(c, "Waiting for somebody"));
+    cli_free(c);
+}
+
+/*
+ * matrix-verify under the default: Alice verifies to-device, in the
+ * clear.  The run shows the one-line hint and, when she gives up, says
+ * the flow ended because her plaintext was refused; it exits 1.
+ */
+static void
+test_verify_cli_plaintext_hint(void)
+{
+    Cli *c;
+    VerFx *vf;
+    g_autoptr(GError) error = NULL;
+
+    cli_allow_plaintext = FALSE;
+    c = cli_fx_new();
+    cli_allow_plaintext = TRUE;
+    vf = c->vf;
+
+    cli_start(c, "--expect", ALICE, NULL);
+    cli_until_waiting(c, vf->e->alice);
+    vf->alice_req = matrix_crypto_machine_request_device_verification(
+        vf->e->alice->machine, BOT, BOT_DEVICE, &error);
+    g_assert_no_error(error);
+    ALICE_UNTIL(vf, cli_said(c, "Accept? [y/N]"));
+    cli_answer(c->proc, "y\n");
+    ALICE_UNTIL(vf, cli_said(c, "Note: " ALICE " is verifying in plaintext; "
+                                "verify from an encrypted DM, or set "
+                                "encryption_verify_allow_plaintext: true"));
+    g_assert_false(cli_said(c, "Do they match?"));
+    matrix_verification_request_cancel(vf->alice_req);
+    ALICE_UNTIL(vf, c->out.eof);
+    g_assert_cmpint(cli_wait(c), ==, 1);
+    g_assert_true(cli_said(c, "lc.plaintext_refused"));
     cli_free(c);
 }
 
@@ -4611,6 +5025,18 @@ main(int argc, char *argv[])
     g_test_add_func("/mg-channel/verify/bootstrap", test_verify_bootstrap);
     g_test_add_func("/mg-channel/verify/signs-their-identity",
                     test_verify_signs_their_identity);
+    g_test_add_func("/mg-channel/verify/allow-plaintext-from-config",
+                    test_verify_allow_plaintext_from_config);
+    g_test_add_func("/mg-channel/verify/outgoing-in-room-default",
+                    test_verify_outgoing_in_room_default);
+    g_test_add_func("/mg-channel/verify/outgoing-creates-dm",
+                    test_verify_outgoing_creates_dm);
+    g_test_add_func("/mg-channel/verify/plaintext-refused-default",
+                    test_verify_plaintext_refused_default);
+    g_test_add_func("/mg-channel/verify/cli-plaintext-hint",
+                    test_verify_cli_plaintext_hint);
+    g_test_add_func("/mg-channel/verify/plaintext-hint-cleared",
+                    test_verify_plaintext_hint_cleared);
     g_test_add_func("/mg-channel/verify/per-sender-cap",
                     test_verify_per_sender_cap);
     g_test_add_func("/mg-channel/verify/unlisted-device-no-card",

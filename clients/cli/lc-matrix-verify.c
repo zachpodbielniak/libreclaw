@@ -95,6 +95,7 @@ typedef struct {
     gboolean          reading;     /* a read_line_async() is outstanding */
     gchar            *flow_id;     /* the flow this run follows */
     GPtrArray        *waiting;     /* LcVerification: requests to pick from */
+    GHashTable       *hinted;      /* flow ids whose hint was printed */
     gboolean          finishing;
     gint              status;
     gboolean          echo_off;
@@ -453,6 +454,21 @@ on_flow(
     if (v->finishing || opt_bootstrap)
         return;
 
+    /* Why a flow will not get anywhere (the peer verifies in plaintext),
+     * once per flow, whichever flow it is.  Escaped by the snapshot. */
+    if (lc_verification_get_hint(flow) != NULL &&
+        !g_hash_table_contains(v->hinted, lc_verification_get_id(flow))) {
+        g_hash_table_add(v->hinted, g_strdup(lc_verification_get_id(flow)));
+        g_print("Note: %s\n", lc_verification_get_hint(flow));
+    } else if (lc_verification_get_hint(flow) == NULL &&
+               g_hash_table_remove(v->hinted, lc_verification_get_id(flow))) {
+        /* matrix-glib took the refusal back: the flow's own device spoke
+         * up, authenticated.  The note above no longer holds. */
+        g_print("(The plaintext note above no longer applies: %s answered "
+                "over an encrypted channel.)\n",
+                lc_verification_get_other_user_id(flow));
+    }
+
     /* --user: the flow this run asked for. */
     if (v->flow_id == NULL && opt_user != NULL &&
         lc_verification_get_we_started(flow) &&
@@ -667,6 +683,15 @@ lc_matrix_verify_run(
         "must not run on the same encryption state at the same time (the\n"
         "state is locked; a second process is refused).\n"
         "\n"
+        "Under the default (encryption_verify_allow_plaintext: false) verify\n"
+        "from an encrypted direct chat with the agent: a to-device\n"
+        "verification travels in the clear and is refused, and this tool\n"
+        "says so (\"... is verifying in plaintext\").  Element's \"verify\n"
+        "this session\" is to-device: it needs\n"
+        "encryption_verify_allow_plaintext: true.  --user asks in an\n"
+        "encrypted room shared with the user, or a new encrypted direct\n"
+        "chat; to-device only with plaintext allowed and --device.\n"
+        "\n"
         "Examples:\n"
         "  libreclaw matrix-verify -c ~/.libreclaw/config.yaml\n"
         "  libreclaw matrix-verify -c ~/.libreclaw/config.yaml \\\n"
@@ -740,6 +765,7 @@ lc_matrix_verify_run(
 
     v.loop = g_main_loop_new(NULL, FALSE);
     v.waiting = g_ptr_array_new_with_free_func(g_object_unref);
+    v.hinted = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
     v.input_cancel = g_cancellable_new();
     stdin_stream = g_unix_input_stream_new(STDIN_FILENO, FALSE);
     v.input = g_data_input_stream_new(stdin_stream);
@@ -766,6 +792,7 @@ lc_matrix_verify_run(
     g_clear_object(&v.input_cancel);
     g_free(v.flow_id);
     g_ptr_array_unref(v.waiting);
+    g_hash_table_unref(v.hinted);
     g_main_loop_unref(v.loop);
     return v.status;
 }

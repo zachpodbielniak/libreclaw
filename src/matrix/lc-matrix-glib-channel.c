@@ -117,6 +117,9 @@ struct _LcMatrixGlibChannel
     gboolean             encryption;
     MatrixCryptoPolicy  *policy;          /* who gets our room keys */
     gboolean             accept_unverified; /* encryption_accept */
+    /* encryption_verify_allow_plaintext: whether a verification message
+     * no Olm or Megolm session ties to a device may move a flow. */
+    gboolean             verify_allow_plaintext;
     /* The spec's server-default push rules: what a mention is judged by
      * (push_rules_mention()), never the account's own (#591). */
     MatrixPushRules     *mention_rules;
@@ -167,6 +170,10 @@ struct _LcMatrixGlibChannel
 
     /* Device verification (VENTURE #595): flow id -> VerifyFlow. */
     GHashTable          *flows;
+    /* Flows that ended with the peer's plaintext refused: id -> hint, so
+     * a late decision on one says why (bounded, oldest dropped). */
+    GHashTable          *refused_ended;
+    GQueue               refused_order;
     guint64              flow_serial;      /* opening order */
     gulong               verify_request_id;
     guint                flow_purge_id;    /* lc_source token */
@@ -3478,6 +3485,10 @@ on_store_loaded(
     cd->machine = matrix_crypto_machine_new(cd->client, NULL);
     /* Who gets the room keys of what the bot says (encryption_share). */
     matrix_crypto_machine_set_policy(cd->machine, self->policy);
+    /* Plaintext verification messages (encryption_verify_allow_plaintext):
+     * off unless asked for, matrix-glib's own default. */
+    matrix_crypto_machine_set_verification_allow_plaintext(
+        cd->machine, self->verify_allow_plaintext);
     /* The cancellable first: the task is handed over in the same call. */
     cancellable = g_task_get_cancellable(task);
     matrix_crypto_machine_start_async(cd->machine, cancellable,
@@ -3774,6 +3785,8 @@ typedef struct {
     gboolean                   sas_started;
     gboolean                   final;       /* done or cancelled reported */
     gint                       reported;    /* LcVerificationState, -1 none */
+    gboolean                   reported_refused;
+    gchar                     *expect_device; /* in-room flow for one device */
 } VerifyFlow;
 
 static void
@@ -3785,6 +3798,7 @@ verify_flow_free(gpointer data)
         g_signal_handler_disconnect(flow->request, flow->state_id);
     g_object_unref(flow->request);
     g_free(flow->id);
+    g_free(flow->expect_device);
     g_free(flow);
 }
 
@@ -3810,6 +3824,28 @@ verify_map_state(MatrixVerificationState state)
     default:
         return LC_VERIFICATION_STATE_STARTED;
     }
+}
+
+/* Whether matrix-glib refused a plaintext message of the peer's
+ * (v0.22.3's typed getter: the exact pin makes a mismatch a compile
+ * error, never a runtime property lookup). */
+static gboolean
+verify_flow_refused(VerifyFlow *flow)
+{
+    return matrix_verification_request_get_plaintext_refused(flow->request);
+}
+
+/* The operator's one line, the peer's id escaped. */
+static gchar *
+verify_refused_hint(MatrixVerificationRequest *req)
+{
+    g_autofree gchar *peer = lc_verification_escape(
+        matrix_verification_request_get_other_user_id(req));
+
+    return g_strdup_printf("%s is verifying in plaintext; verify from an "
+                           "encrypted DM, or set "
+                           "encryption_verify_allow_plaintext: true",
+                           peer != NULL ? peer : "the other side");
 }
 
 /*
@@ -3856,11 +3892,54 @@ verify_snapshot(
                                     have_decimals ? decimals : NULL);
     }
 
+    /*
+     * The strict default dropped a plaintext message of the peer's
+     * (matrix-glib v0.22.3, MatrixVerificationRequest:plaintext-refused):
+     * the operator is told why the flow will not get anywhere, and a flow
+     * that ends so says that, not a generic cancel or timeout.
+     */
+    if (verify_flow_refused(flow)) {
+        g_autofree gchar *hint = verify_refused_hint(req);
+
+        lc_verification_set_hint(v, hint);
+        if (state == LC_VERIFICATION_STATE_CANCELLED) {
+            g_autofree gchar *why = g_strdup_printf(
+                "%s (ended as %s)", hint,
+                matrix_verification_request_get_cancel_code(req) != NULL ?
+                    matrix_verification_request_get_cancel_code(req) :
+                    "cancelled");
+
+            lc_verification_set_cancelled(v, "lc.plaintext_refused", why);
+            return v;
+        }
+    }
+
     if (state == LC_VERIFICATION_STATE_CANCELLED)
         lc_verification_set_cancelled(
             v, matrix_verification_request_get_cancel_code(req),
             matrix_verification_request_get_cancel_reason(req));
     return v;
+}
+
+/* How many refused flows a late decision can still be told about. */
+#define VERIFY_REFUSED_KEPT (32)
+
+/* Keeps why @id ended, for a decision that comes after it. */
+static void
+verify_remember_refused(
+    LcMatrixGlibChannel *self,
+    const gchar         *id,
+    const gchar         *hint
+){
+    gchar *key = g_strdup(id);
+
+    g_hash_table_replace(self->refused_ended, key, g_strdup(hint));
+    g_queue_push_tail(&self->refused_order, g_strdup(id));
+    while (g_queue_get_length(&self->refused_order) > VERIFY_REFUSED_KEPT) {
+        g_autofree gchar *old = g_queue_pop_head(&self->refused_order);
+
+        g_hash_table_remove(self->refused_ended, old);
+    }
 }
 
 /* Drops the flows that have ended; their final snapshot went out. */
@@ -3897,18 +3976,24 @@ verify_report(VerifyFlow *flow)
     LcMatrixGlibChannel *self = flow->self;
     g_autoptr(LcVerification) v = NULL;
     LcVerificationState state;
+    gboolean refused;
 
     if (flow->final)
         return;
     state = verify_map_state(
         matrix_verification_request_get_state(flow->request));
-    if ((gint)state == flow->reported)
+    refused = verify_flow_refused(flow);
+    if ((gint)state == flow->reported && refused == flow->reported_refused)
         return;
 
     flow->reported = (gint)state;
+    flow->reported_refused = refused;
     v = verify_snapshot(flow, state);
     if (lc_verification_is_final(v)) {
         flow->final = TRUE;
+        if (refused)
+            verify_remember_refused(self, flow->id,
+                                    lc_verification_get_hint(v));
         if (self->flow_purge_id == 0)
             self->flow_purge_id = lc_idle_add(verify_purge, self);
         g_info("matrix-glib: verification %s with %s %s %s",
@@ -3979,6 +4064,23 @@ on_flow_state(
     if (flow->final)
         return;
 
+    /*
+     * An in-room request asked for one device: any device of the user can
+     * answer it, so another one that does is turned away before SAS.
+     */
+    if (flow->expect_device != NULL &&
+        matrix_verification_request_get_other_device_id(flow->request) !=
+            NULL &&
+        g_strcmp0(matrix_verification_request_get_other_device_id(
+                      flow->request), flow->expect_device) != 0 &&
+        matrix_verification_request_get_state(flow->request) !=
+            MATRIX_VERIFICATION_STATE_CANCELLED) {
+        g_message("matrix-glib: verification %s was answered by another "
+                  "device than the one asked for; cancelling it", flow->id);
+        matrix_verification_request_cancel(flow->request);
+        return;
+    }
+
     if (matrix_verification_request_get_state(flow->request) ==
             MATRIX_VERIFICATION_STATE_READY && !flow->sas_started) {
         VerifyStart *vs = g_new0(VerifyStart, 1);
@@ -4043,7 +4145,14 @@ verify_flow_add(
     flow->request = g_object_ref(request);
     flow->serial = ++self->flow_serial;
     flow->reported = -1;
-    flow->state_id = g_signal_connect(request, "notify::state",
+    /*
+     * Every property change, not only the state's: a refused plaintext
+     * message (plaintext-refused) moves no state, but the operator must
+     * see it.  verify_report() reads both through their typed getters and
+     * reports only when either changed, so no property is looked up by
+     * name here.
+     */
+    flow->state_id = g_signal_connect(request, "notify",
                                       G_CALLBACK(on_flow_state), flow);
     g_hash_table_insert(self->flows, flow->id, flow);
 
@@ -4188,9 +4297,17 @@ verify_decide(
 
     flow = g_hash_table_lookup(self->flows, id);
     if (flow == NULL || flow->final) {
-        g_set_error(error, LC_VERIFICATION_ERROR,
-                    LC_VERIFICATION_ERROR_NOT_FOUND,
-                    "no open verification '%s'", id);
+        const gchar *hint = g_hash_table_lookup(self->refused_ended, id);
+
+        /* One that ended because the peer verified in plaintext says so. */
+        if (hint != NULL)
+            g_set_error(error, LC_VERIFICATION_ERROR,
+                        LC_VERIFICATION_ERROR_PLAINTEXT_REFUSED,
+                        "verification '%s' ended: %s", id, hint);
+        else
+            g_set_error(error, LC_VERIFICATION_ERROR,
+                        LC_VERIFICATION_ERROR_NOT_FOUND,
+                        "no open verification '%s'", id);
         return FALSE;
     }
     state = matrix_verification_request_get_state(flow->request);
@@ -4312,6 +4429,10 @@ typedef struct {
     gchar               *user_id;
     gchar               *device_id;
     MatrixCryptoMachine *machine;    /* the one asked; stale if replaced */
+    MatrixClient        *client;     /* waiting for a new DM to appear */
+    gchar               *dm_id;      /* the DM made for this request */
+    gulong               room_added_id;
+    guint                dm_timeout_id;  /* lc_source token */
 } VerifyStartData;
 
 static void
@@ -4319,10 +4440,135 @@ verify_start_data_free(gpointer data)
 {
     VerifyStartData *sd = data;
 
+    if (sd->client != NULL && sd->room_added_id != 0)
+        g_signal_handler_disconnect(sd->client, sd->room_added_id);
+    lc_source_remove(sd->dm_timeout_id);
     g_free(sd->user_id);
     g_free(sd->device_id);
+    g_free(sd->dm_id);
+    g_clear_object(&sd->client);
     g_clear_object(&sd->machine);
     g_free(sd);
+}
+
+/* How long a DM made for a verification may take to reach the client. */
+#define VERIFY_DM_WAIT_MS (30000)
+
+/* Asks @sd's user to verify in @room (in-room: Megolm, works under the
+ * strict default), as a flow of ours; returns the task. */
+static void
+verify_request_in_room(
+    GTask      *task,
+    MatrixRoom *room
+){
+    LcMatrixGlibChannel *self = g_task_get_source_object(task);
+    VerifyStartData *sd = g_task_get_task_data(task);
+    g_autoptr(MatrixVerificationRequest) request = NULL;
+    g_autoptr(GError) error = NULL;
+    VerifyFlow *flow;
+
+    if (self->machine == NULL || self->machine != sd->machine) {
+        g_task_return_new_error(task, LC_VERIFICATION_ERROR,
+                                LC_VERIFICATION_ERROR_NOT_CONNECTED,
+                                "the Matrix channel disconnected");
+        return;
+    }
+    request = matrix_crypto_machine_request_user_verification(
+        self->machine, room, sd->user_id, &error);
+    if (request == NULL) {
+        g_task_return_new_error(task, LC_VERIFICATION_ERROR,
+                                LC_VERIFICATION_ERROR_FAILED,
+                                "could not ask %s to verify: %s", sd->user_id,
+                                error != NULL ? error->message : "unknown");
+        return;
+    }
+    flow = verify_flow_add(self, request);
+    flow->expect_device = g_strdup(sd->device_id);
+    g_task_return_pointer(task,
+                          verify_snapshot(flow, verify_map_state(
+                              matrix_verification_request_get_state(
+                                  request))),
+                          g_object_unref);
+}
+
+static void
+verify_dm_waited(GTask *task)
+{
+    VerifyStartData *sd = g_task_get_task_data(task);
+
+    if (sd->room_added_id != 0)
+        g_signal_handler_disconnect(sd->client, sd->room_added_id);
+    sd->room_added_id = 0;
+    lc_source_remove(sd->dm_timeout_id);
+    sd->dm_timeout_id = 0;
+}
+
+static void
+on_verify_dm_room(
+    MatrixClient *client,
+    MatrixRoom   *room,
+    gpointer      user_data
+){
+    GTask *task = user_data;
+    VerifyStartData *sd = g_task_get_task_data(task);
+
+    (void)client;
+    if (g_strcmp0(matrix_room_get_room_id(room), sd->dm_id) != 0)
+        return;
+    verify_dm_waited(task);
+    verify_request_in_room(task, room);
+    g_object_unref(task);
+}
+
+static gboolean
+on_verify_dm_timeout(gpointer user_data)
+{
+    GTask *task = user_data;
+    VerifyStartData *sd = g_task_get_task_data(task);
+
+    sd->dm_timeout_id = 0;
+    verify_dm_waited(task);
+    g_task_return_new_error(task, LC_VERIFICATION_ERROR,
+                            LC_VERIFICATION_ERROR_FAILED,
+                            "the direct chat made with %s never reached "
+                            "the client", sd->user_id);
+    g_object_unref(task);
+    return G_SOURCE_REMOVE;
+}
+
+/* The DM is made: ask in it once the client knows it. */
+static void
+on_verify_dm_created(
+    GObject      *source,
+    GAsyncResult *result,
+    gpointer      user_data
+){
+    GTask *task = user_data;
+    VerifyStartData *sd = g_task_get_task_data(task);
+    g_autoptr(GError) error = NULL;
+    MatrixRoom *room;
+
+    sd->dm_id = matrix_client_create_dm_finish(MATRIX_CLIENT(source), result,
+                                               &error);
+    if (sd->dm_id == NULL) {
+        g_task_return_new_error(task, LC_VERIFICATION_ERROR,
+                                LC_VERIFICATION_ERROR_FAILED,
+                                "could not make an encrypted direct chat "
+                                "with %s: %s", sd->user_id, error->message);
+        g_object_unref(task);
+        return;
+    }
+    room = matrix_client_get_room(MATRIX_CLIENT(source), sd->dm_id);
+    if (room != NULL) {
+        verify_request_in_room(task, room);
+        g_object_unref(task);
+        return;
+    }
+    sd->client = g_object_ref(MATRIX_CLIENT(source));
+    sd->room_added_id = g_signal_connect(sd->client, "room-added",
+                                         G_CALLBACK(on_verify_dm_room), task);
+    sd->dm_timeout_id = lc_timeout_add(VERIFY_DM_WAIT_MS,
+                                       on_verify_dm_timeout, task);
 }
 
 static void
@@ -4336,6 +4582,7 @@ on_verify_keys(
     VerifyStartData *sd = g_task_get_task_data(task);
     g_autoptr(MatrixVerificationRequest) request = NULL;
     g_autoptr(GError) error = NULL;
+    GCancellable *cancellable;
     VerifyFlow *flow;
 
     if (!matrix_crypto_machine_query_keys_finish(MATRIX_CRYPTO_MACHINE(source),
@@ -4360,32 +4607,43 @@ on_verify_keys(
         return;
     }
 
-    if (sd->device_id != NULL) {
-        /* One device, to-device: it must be one the user lists. */
-        if (matrix_crypto_machine_get_device(self->machine, sd->user_id,
-                                             sd->device_id) == NULL) {
-            g_task_return_new_error(task, LC_VERIFICATION_ERROR,
-                                    LC_VERIFICATION_ERROR_NOT_FOUND,
-                                    "%s lists no device %s", sd->user_id,
-                                    sd->device_id);
-            return;
-        }
-        request = matrix_crypto_machine_request_device_verification(
-            self->machine, sd->user_id, sd->device_id, &error);
-    } else {
+    /* A named device must be one the user lists, whichever way we ask. */
+    if (sd->device_id != NULL &&
+        matrix_crypto_machine_get_device(self->machine, sd->user_id,
+                                         sd->device_id) == NULL) {
+        g_task_return_new_error(task, LC_VERIFICATION_ERROR,
+                                LC_VERIFICATION_ERROR_NOT_FOUND,
+                                "%s lists no device %s", sd->user_id,
+                                sd->device_id);
+        return;
+    }
+
+    /*
+     * In a room by default (VENTURE #595 round 2): matrix-glib sends a
+     * to-device SAS in the clear, and under the strict default
+     * (encryption_verify_allow_plaintext: false) neither side would take
+     * it, so such a flow could never finish.  An in-room flow is Megolm.
+     * The smallest encrypted room shared with the user, else a new
+     * encrypted direct chat.  To-device only when plaintext is allowed
+     * and a device was named.
+     */
+    if (sd->device_id == NULL || !self->verify_allow_plaintext) {
         g_autoptr(MatrixRoom) room = verify_shared_room(self, sd->user_id);
 
-        if (room == NULL) {
-            g_task_return_new_error(task, LC_VERIFICATION_ERROR,
-                                    LC_VERIFICATION_ERROR_NOT_FOUND,
-                                    "no encrypted room is shared with %s; "
-                                    "name one of their devices instead",
-                                    sd->user_id);
+        if (room != NULL) {
+            verify_request_in_room(task, room);
             return;
         }
-        request = matrix_crypto_machine_request_user_verification(
-            self->machine, room, sd->user_id, &error);
+        /* The cancellable first: the task is handed over in the call. */
+        cancellable = g_task_get_cancellable(task);
+        matrix_client_create_dm_async(self->client, sd->user_id, TRUE,
+                                      cancellable, on_verify_dm_created,
+                                      g_steal_pointer(&task));
+        return;
     }
+
+    request = matrix_crypto_machine_request_device_verification(
+        self->machine, sd->user_id, sd->device_id, &error);
     if (request == NULL) {
         g_task_return_new_error(task, LC_VERIFICATION_ERROR,
                                 LC_VERIFICATION_ERROR_FAILED,
@@ -4929,6 +5187,8 @@ lc_matrix_glib_channel_finalize(GObject *object)
     g_hash_table_unref(self->own_messages);
     g_hash_table_unref(self->reaction_seen);
     g_hash_table_unref(self->flows);
+    g_hash_table_unref(self->refused_ended);
+    g_queue_clear_full(&self->refused_order, g_free);
 
     G_OBJECT_CLASS(lc_matrix_glib_channel_parent_class)->finalize(object);
 }
@@ -4968,6 +5228,9 @@ lc_matrix_glib_channel_init(LcMatrixGlibChannel *self)
         (GDestroyNotify)g_hash_table_unref);
     self->flows = g_hash_table_new_full(g_str_hash, g_str_equal, NULL,
                                         verify_flow_free);
+    self->refused_ended = g_hash_table_new_full(g_str_hash, g_str_equal,
+                                                g_free, g_free);
+    g_queue_init(&self->refused_order);
 }
 
 /* ========================================================================= */
@@ -5137,6 +5400,19 @@ lc_matrix_glib_channel_set_accept_unverified(
 ){
     g_return_if_fail(LC_IS_MATRIX_GLIB_CHANNEL(self));
     self->accept_unverified = accept;
+}
+
+void
+lc_matrix_glib_channel_set_verify_allow_plaintext(
+    LcMatrixGlibChannel *self,
+    gboolean             allow
+){
+    g_return_if_fail(LC_IS_MATRIX_GLIB_CHANNEL(self));
+    self->verify_allow_plaintext = allow;
+    /* A live machine follows at once. */
+    if (self->machine != NULL)
+        matrix_crypto_machine_set_verification_allow_plaintext(self->machine,
+                                                                allow);
 }
 
 void
@@ -5384,6 +5660,18 @@ lc_matrix_glib_channel_new_from_config(
         return NULL;
     }
     lc_matrix_glib_channel_set_accept_unverified(self, accept_unverified);
+
+    /*
+     * encryption_verify_allow_plaintext (false, the default): whether a
+     * verification message that no Olm or Megolm session ties to a
+     * device -- plaintext to-device, an unencrypted room -- may move a
+     * flow (matrix-glib v0.22.3, VENTURE #595).  Off, a SAS can only be
+     * run with a device that encrypts its messages.
+     */
+    lc_matrix_glib_channel_set_verify_allow_plaintext(
+        self, lc_config_get_channel_boolean(
+                  config, "matrix", "encryption_verify_allow_plaintext",
+                  FALSE));
 
     /* Where the agent's crypto state is; without one the channel runs
      * on memory stores, and refuses encryption when it connects. */

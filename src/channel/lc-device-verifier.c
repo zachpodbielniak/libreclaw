@@ -82,7 +82,7 @@ static const gchar *const DECISION_NAMES[] = {
 
 static const gchar *const ERROR_REASONS[] = {
     "not_connected", "not_found", "wrong_state", "invalid", "exists",
-    "failed", "busy"
+    "failed", "busy", "plaintext_refused"
 };
 
 const gchar *
@@ -197,6 +197,7 @@ struct _LcVerification {
     guint16              decimals[LC_VERIFICATION_SAS_DECIMAL_COUNT];
     gchar               *cancel_code;
     gchar               *cancel_reason;
+    gchar               *hint;
 };
 
 G_DEFINE_FINAL_TYPE(LcVerification, lc_verification, G_TYPE_OBJECT)
@@ -215,6 +216,7 @@ lc_verification_finalize(GObject *object)
     g_strfreev(self->sas_names);
     g_free(self->cancel_code);
     g_free(self->cancel_reason);
+    g_free(self->hint);
 
     G_OBJECT_CLASS(lc_verification_parent_class)->finalize(object);
 }
@@ -442,6 +444,24 @@ lc_verification_get_cancel_reason(LcVerification *self)
     return self->cancel_reason;
 }
 
+void
+lc_verification_set_hint(
+    LcVerification *self,
+    const gchar    *hint
+){
+    g_return_if_fail(LC_IS_VERIFICATION(self));
+
+    g_free(self->hint);
+    self->hint = lc_verification_escape(hint);
+}
+
+const gchar *
+lc_verification_get_hint(LcVerification *self)
+{
+    g_return_val_if_fail(LC_IS_VERIFICATION(self), NULL);
+    return self->hint;
+}
+
 const gchar *const *
 lc_verification_get_sas_symbols(LcVerification *self)
 {
@@ -526,6 +546,8 @@ lc_verification_to_json(LcVerification *self)
     if (self->cancel_reason != NULL)
         json_object_set_string_member(obj, "cancel_reason",
                                       self->cancel_reason);
+    if (self->hint != NULL)
+        json_object_set_string_member(obj, "hint", self->hint);
     return obj;
 }
 

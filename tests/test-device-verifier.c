@@ -112,6 +112,39 @@ test_snapshot_is_safe(void)
     g_assert_null(strstr(text, "\\u001b"));
 }
 
+/*
+ * A hint (the peer verifies in plaintext) is carried by the snapshot,
+ * escaped, and on the link as `hint`; a decision on a flow that ended so
+ * answers with its own wire reason, not a generic one.
+ */
+static void
+test_hint_and_reason(void)
+{
+    g_autoptr(LcVerification) v = NULL;
+    g_autoptr(JsonObject) json = NULL;
+    g_autoptr(GError) error = NULL;
+
+    v = lc_verification_new("id", "matrix", LC_VERIFICATION_STATE_STARTED,
+                            "@alice:example.org", "ALICEDEV", NULL, FALSE);
+    g_assert_null(lc_verification_get_hint(v));
+    lc_verification_set_hint(v, "@al\x1bice is verifying in plaintext; "
+                                "verify from an encrypted DM, or set "
+                                "encryption_verify_allow_plaintext: true");
+    lc_verification_set_hint(v, "@al\033ice is verifying in plaintext");
+    assert_printable(lc_verification_get_hint(v));
+    g_assert_cmpstr(lc_verification_get_hint(v), ==,
+                    "@al\\x1Bice is verifying in plaintext");
+
+    json = lc_verification_to_json(v);
+    g_assert_cmpstr(json_object_get_string_member(json, "hint"), ==,
+                    lc_verification_get_hint(v));
+
+    g_set_error_literal(&error, LC_VERIFICATION_ERROR,
+                        LC_VERIFICATION_ERROR_PLAINTEXT_REFUSED, "x");
+    g_assert_cmpstr(lc_verification_error_reason(error), ==,
+                    "plaintext_refused");
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -120,5 +153,7 @@ main(int argc, char *argv[])
     g_test_add_func("/device-verifier/escape", test_escape);
     g_test_add_func("/device-verifier/snapshot-is-safe",
                     test_snapshot_is_safe);
+    g_test_add_func("/device-verifier/hint-and-reason",
+                    test_hint_and_reason);
     return g_test_run();
 }

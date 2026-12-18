@@ -119,6 +119,24 @@ void lc_matrix_glib_channel_set_accept_unverified(LcMatrixGlibChannel *self,
                                                   gboolean             accept);
 
 /**
+ * lc_matrix_glib_channel_set_verify_allow_plaintext:
+ * @self: the channel
+ * @allow: whether unauthenticated verification messages may move a flow
+ *
+ * matrix-glib's #MatrixCryptoMachine:verification-allow-plaintext: off
+ * (the default), a verification message no Olm or Megolm session ties
+ * to a device -- plaintext to-device, an unencrypted room event -- is
+ * dropped, a request or a cancel excepted, so nobody but the flow's own
+ * device can answer it with a key and a MAC.  Turn it on only for a
+ * client that cannot encrypt its verification messages.  A connected
+ * channel applies it to its machine at once.  From a configuration it is
+ * `channels.matrix.encryption_verify_allow_plaintext` (VENTURE #595).
+ */
+void lc_matrix_glib_channel_set_verify_allow_plaintext(
+                                      LcMatrixGlibChannel *self,
+                                      gboolean             allow);
+
+/**
  * lc_matrix_glib_channel_set_state:
  * @self: the channel
  * @state_dir: (nullable): where the agent's Matrix store lives
