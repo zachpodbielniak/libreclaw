@@ -102,6 +102,9 @@ typedef struct {
     gchar               *last_join;      /* the room the last one named */
     gchar               *last_join_query;
     gboolean             join_fail;      /* /join answers 403 */
+    /* The bot's next sync carries its join to this room in the state
+     * section only (a limited timeline starting after it). */
+    gchar               *state_join_room;
     GPtrArray           *invited;        /* users POST /invite named */
 } Fx;
 
@@ -679,6 +682,7 @@ fx_free(Fx *fx)
     g_clear_pointer(&fx->invites, json_object_unref);
     g_free(fx->last_join);
     g_free(fx->last_join_query);
+    g_free(fx->state_join_room);
     g_ptr_array_unref(fx->invited);
     g_clear_error(&fx->connect_error);
     if (current_fx == fx)
@@ -4943,6 +4947,60 @@ typedef struct {
     gchar             *pair;
 } InviteSync;
 
+/*
+ * In the bot's sync for fx->state_join_room: its own join leaves the
+ * timeline for the state section, and the timeline keeps only what came
+ * after it (limited), as a homeserver answers when the timeline is cut.
+ */
+static void
+move_join_to_state(
+    Fx         *fx,
+    JsonObject *response
+){
+    JsonObject *join;
+    JsonObject *entry;
+    JsonObject *timeline;
+    JsonObject *state;
+    JsonArray *events;
+    JsonArray *after;
+    JsonArray *state_events;
+    guint i;
+    gint cut = -1;
+
+    join = json_object_get_object_member(e2ee_child(response, "rooms"), "join");
+    if (join == NULL || !json_object_has_member(join, fx->state_join_room))
+        return;
+    entry = json_object_get_object_member(join, fx->state_join_room);
+    timeline = json_object_get_object_member(entry, "timeline");
+    events = json_object_get_array_member(timeline, "events");
+    for (i = 0; i < json_array_get_length(events); i++) {
+        JsonObject *e = json_array_get_object_element(events, i);
+
+        if (g_strcmp0(json_object_get_string_member_with_default(
+                          e, "type", NULL), "m.room.member") == 0 &&
+            g_strcmp0(json_object_get_string_member_with_default(
+                          e, "state_key", NULL), BOT) == 0)
+            cut = (gint)i;
+    }
+    if (cut < 0)
+        return;
+
+    state_events = json_array_new();
+    json_array_add_object_element(
+        state_events, e2ee_copy(json_array_get_object_element(events,
+                                                              (guint)cut)));
+    after = json_array_new();
+    for (i = (guint)cut + 1; i < json_array_get_length(events); i++)
+        json_array_add_object_element(
+            after, e2ee_copy(json_array_get_object_element(events, i)));
+    json_object_set_array_member(timeline, "events", after);
+    json_object_set_boolean_member(timeline, "limited", TRUE);
+    state = json_object_new();
+    json_object_set_array_member(state, "events", state_events);
+    json_object_set_object_member(entry, "state", state);
+    g_clear_pointer(&fx->state_join_room, g_free);
+}
+
 static gboolean
 invite_sync_answer(gpointer user_data)
 {
@@ -4954,6 +5012,8 @@ invite_sync_answer(gpointer user_data)
     bar = strchr(held->pair, '|');
     user = g_strndup(held->pair, (gsize)(bar - held->pair));
     response = e2ee_sync_response(held->fx->server, user, bar + 1);
+    if (held->fx->state_join_room != NULL && g_strcmp0(user, BOT) == 0)
+        move_join_to_state(held->fx, response);
     if (held->fx->invites != NULL && g_strcmp0(user, BOT) == 0) {
         json_object_set_object_member(e2ee_child(response, "rooms"),
                                       "invite", held->fx->invites);
@@ -5093,25 +5153,40 @@ fx_membership_routes(Fx *fx)
                                 h_rooms_post, fx);
 }
 
-/* @inviter invites the bot into @room_id with the next sync. */
+/*
+ * @inviter invites the bot into @room_id with the next sync; @before
+ * (nullable) is more stripped events, comma-separated, put ahead of the
+ * invite itself -- what an inviting server's invite_room_state can hold.
+ */
 static void
-fx_invite(
+fx_invite_with(
     Fx          *fx,
     const gchar *room_id,
-    const gchar *inviter
+    const gchar *inviter,
+    const gchar *before
 ){
     g_autofree gchar *json = NULL;
 
     if (fx->invites == NULL)
         fx->invites = json_object_new();
     json = g_strdup_printf(
-        "{\"invite_state\":{\"events\":["
+        "{\"invite_state\":{\"events\":[%s%s"
         "{\"type\":\"m.room.name\",\"state_key\":\"\",\"sender\":\"%s\","
         "\"content\":{\"name\":\"Come in\"}},"
         "{\"type\":\"m.room.member\",\"state_key\":\"" BOT "\","
         "\"sender\":\"%s\",\"content\":{\"membership\":\"invite\"}}]}}",
+        before != NULL ? before : "", before != NULL ? "," : "",
         inviter, inviter);
     json_object_set_object_member(fx->invites, room_id, e2ee_parse(json));
+}
+
+static void
+fx_invite(
+    Fx          *fx,
+    const gchar *room_id,
+    const gchar *inviter
+){
+    fx_invite_with(fx, room_id, inviter, NULL);
 }
 
 /* Whether the bot invited @user_id. */
@@ -5361,10 +5436,28 @@ test_invite_encrypted_grants_nothing(void)
 }
 
 /* ROOM_NEW, made by Alice as ROOM's replacement; the bot is not in it. */
+static void fx_replacement_of(Fx *fx, const gchar *old_id,
+                              gboolean bot_member, gboolean names_old);
+
 static void
 fx_replacement(
     Fx       *fx,
     gboolean  bot_member
+){
+    fx_replacement_of(fx, ROOM, bot_member, TRUE);
+}
+
+/*
+ * ROOM_NEW, made by Alice, its m.room.create naming @old_id as its
+ * predecessor when @names_old (a two-sided upgrade), or nothing (one
+ * side only: a tombstone pointing at a room that never said so).
+ */
+static void
+fx_replacement_of(
+    Fx          *fx,
+    const gchar *old_id,
+    gboolean     bot_member,
+    gboolean     names_old
 ){
     const gchar *alice_only[] = { ALICE, NULL };
     const gchar *both[] = { ALICE, BOT, NULL };
@@ -5372,10 +5465,12 @@ fx_replacement(
     JsonObject *predecessor;
 
     plain_room(fx, ROOM_NEW, bot_member ? both : alice_only, NULL);
+    if (!names_old)
+        return;
     create = json_array_get_object_element(
         e2ee_array(room_of(fx, ROOM_NEW), "events"), 0);
     predecessor = json_object_new();
-    json_object_set_string_member(predecessor, "room_id", ROOM);
+    json_object_set_string_member(predecessor, "room_id", old_id);
     json_object_set_object_member(
         json_object_get_object_member(create, "content"), "predecessor",
         predecessor);
@@ -5515,6 +5610,291 @@ test_upgrade_restart(void)
     fx_free(fx);
 }
 
+/*
+ * #705: the inviting server plants an own-user invite naming a listed
+ * user ahead of the invite the homeserver authenticated, which names
+ * somebody unlisted.  The two disagree: no join (matrix-glib 0.22.6).
+ * A single listed invite in the same shape is still joined.
+ */
+static void
+test_invite_spoofed(void)
+{
+#if MATRIX_GLIB_CHECK_VERSION(0, 22, 6)
+    Fx *fx = fx_new();
+    const gchar *list[] = { ALICE, NULL };
+    const gchar *alice_only[] = { ALICE, NULL };
+
+    plain_room(fx, ROOM, PLAIN_MEMBERS, PLAIN_NAMES);
+    plain_room(fx, ROOM3, alice_only, NULL);
+    plain_room(fx, ROOM4, alice_only, NULL);
+    fx_membership_routes(fx);
+    fx_bot(fx, TRUE);
+    lc_matrix_glib_channel_set_accept_invites_from(fx->bot, list);
+    fx_connect(fx);
+
+    fx_invite_with(fx, ROOM4, MALLORY,
+                   "{\"type\":\"m.room.member\",\"state_key\":\"" BOT "\","
+                   "\"sender\":\"" ALICE "\","
+                   "\"content\":{\"membership\":\"invite\"}}");
+    fx_invite(fx, ROOM3, ALICE);
+    PUMP_UNTIL(fx->joins == 1);
+    pump_for(300);
+    g_assert_cmpuint(fx->joins, ==, 1);
+    g_assert_cmpstr(fx->last_join, ==, ROOM3);
+    fx_free(fx);
+#else
+    g_test_skip("needs matrix-glib 0.22.6 (#705)");
+#endif
+}
+
+/*
+ * #706: a tombstone whose replacement does not name the old room as its
+ * predecessor is one-sided.  The agent joins the room it names, but
+ * links nothing: the old room is still answered, and the new room
+ * inherits neither the room list nor the session.
+ */
+static void
+test_upgrade_one_sided(void)
+{
+    Fx *fx = fx_new();
+    const gchar *only[] = { ROOM, NULL };
+
+    plain_room(fx, ROOM, PLAIN_MEMBERS, PLAIN_NAMES);
+    fx_replacement_of(fx, ROOM, FALSE, FALSE);
+    fx_membership_routes(fx);
+    fx_bot(fx, TRUE);
+    lc_matrix_glib_channel_set_rooms(fx->bot, only);
+    fx_connect(fx);
+
+    g_free(push_state(fx, ROOM, ALICE, "m.room.tombstone", "", TOMBSTONE));
+    PUMP_UNTIL(fx->joins == 1);
+    PUMP_UNTIL(matrix_client_get_room(lc_matrix_glib_channel_get_client(
+                                          fx->bot), ROOM_NEW) != NULL &&
+               matrix_room_get_membership(matrix_client_get_room(
+                   lc_matrix_glib_channel_get_client(fx->bot), ROOM_NEW)) ==
+               MATRIX_MEMBERSHIP_JOIN);
+
+    /* The room list naming ROOM does not cover ROOM_NEW. */
+    g_free(push_text(fx, ROOM_NEW, ALICE, "@bot in the new room"));
+    g_free(push_text(fx, ROOM, ALICE, "@bot in the old room"));
+    PUMP_UNTIL(fx->msgs->len == 1);
+    pump_for(200);
+    g_assert_cmpuint(fx->msgs->len, ==, 1);
+    g_assert_cmpstr(lc_inbound_message_get_room_id(msg_at(fx, 0)), ==, ROOM);
+    g_assert_null(lc_inbound_message_get_session_room(msg_at(fx, 0)));
+
+    /* Without a room list the new room is answered as itself. */
+    lc_matrix_glib_channel_set_rooms(fx->bot, NULL);
+    g_free(push_text(fx, ROOM_NEW, ALICE, "@bot again"));
+    PUMP_UNTIL(fx->msgs->len == 2);
+    g_assert_cmpstr(lc_inbound_message_get_room_id(msg_at(fx, 1)), ==,
+                    ROOM_NEW);
+    g_assert_null(lc_inbound_message_get_session_room(msg_at(fx, 1)));
+    fx_free(fx);
+}
+
+/*
+ * #706, the agent already in both rooms (a restart): the old room's
+ * tombstone names the new one, which does not name the old one back.
+ * No link: the old room is still answered, the new room is itself.
+ */
+static void
+test_upgrade_one_sided_restart(void)
+{
+    Fx *fx = fx_new();
+
+    plain_room(fx, ROOM, PLAIN_MEMBERS, PLAIN_NAMES);
+    fx_replacement_of(fx, ROOM, TRUE, FALSE);
+    g_free(push_state(fx, ROOM, ALICE, "m.room.tombstone", "", TOMBSTONE));
+    fx_membership_routes(fx);
+    fx_bot(fx, TRUE);
+    fx_connect(fx);
+
+    g_free(push_text(fx, ROOM, ALICE, "@bot old"));
+    g_free(push_text(fx, ROOM_NEW, ALICE, "@bot new"));
+    PUMP_UNTIL(fx->msgs->len == 2);
+    pump_for(200);
+    g_assert_cmpuint(fx->msgs->len, ==, 2);
+    g_assert_cmpstr(lc_inbound_message_get_room_id(msg_at(fx, 0)), ==, ROOM);
+    g_assert_cmpstr(lc_inbound_message_get_room_id(msg_at(fx, 1)), ==,
+                    ROOM_NEW);
+    g_assert_null(lc_inbound_message_get_session_room(msg_at(fx, 1)));
+    g_assert_cmpuint(fx->joins, ==, 0);
+    fx_free(fx);
+}
+
+/* #706: a tombstone under a state key other than "" is not the room's:
+ * nothing is joined and the room is still answered. */
+static void
+test_upgrade_keyed_tombstone(void)
+{
+    Fx *fx = fx_new();
+
+    plain_room(fx, ROOM, PLAIN_MEMBERS, PLAIN_NAMES);
+    fx_replacement(fx, FALSE);
+    fx_membership_routes(fx);
+    fx_bot(fx, TRUE);
+    fx_connect(fx);
+
+    g_free(push_state(fx, ROOM, ALICE, "m.room.tombstone", "x", TOMBSTONE));
+    g_free(push_text(fx, ROOM, ALICE, "@bot still here"));
+    PUMP_UNTIL(fx->msgs->len == 1);
+    pump_for(300);
+    g_assert_cmpuint(fx->joins, ==, 0);
+    g_assert_null(lc_inbound_message_get_session_room(msg_at(fx, 0)));
+    fx_free(fx);
+}
+
+/*
+ * #706: a tombstone only an invite's stripped state carried -- unsigned,
+ * the inviting server's word -- is never acted on, not even once the
+ * room is joined: the agent joins the invited room and nothing else.
+ */
+static void
+test_upgrade_stripped_ignored(void)
+{
+    Fx *fx = fx_new();
+    const gchar *list[] = { ALICE, NULL };
+    const gchar *alice_only[] = { ALICE, NULL };
+
+    plain_room(fx, ROOM, PLAIN_MEMBERS, PLAIN_NAMES);
+    plain_room(fx, ROOM3, alice_only, NULL);
+    /* Even a replacement that names ROOM3 as its predecessor. */
+    fx_replacement_of(fx, ROOM3, FALSE, TRUE);
+    fx_membership_routes(fx);
+    fx_bot(fx, TRUE);
+    lc_matrix_glib_channel_set_accept_invites_from(fx->bot, list);
+    fx_connect(fx);
+
+    fx_invite_with(fx, ROOM3, ALICE,
+                   "{\"type\":\"m.room.tombstone\",\"state_key\":\"\","
+                   "\"sender\":\"" ALICE "\","
+                   "\"content\":{\"replacement_room\":\"" ROOM_NEW "\"}}");
+    PUMP_UNTIL(fx->joins == 1);
+    PUMP_UNTIL(matrix_room_get_membership(matrix_client_get_room(
+                   lc_matrix_glib_channel_get_client(fx->bot), ROOM3)) ==
+               MATRIX_MEMBERSHIP_JOIN);
+    g_free(push_text(fx, ROOM3, ALICE, "@bot here"));
+    PUMP_UNTIL(fx->msgs->len == 1);
+    pump_for(300);
+    g_assert_cmpuint(fx->joins, ==, 1);
+    g_assert_cmpstr(fx->last_join, ==, ROOM3);
+    g_assert_cmpstr(lc_inbound_message_get_room_id(msg_at(fx, 0)), ==, ROOM3);
+    fx_free(fx);
+}
+
+/* Counts g_message() lines that contain user_data's needle. */
+typedef struct {
+    const gchar *needle;
+    guint        count;
+} LogCount;
+
+static void
+count_messages(
+    const gchar    *domain,
+    GLogLevelFlags  level,
+    const gchar    *message,
+    gpointer        user_data
+){
+    LogCount *c = user_data;
+
+    if (strstr(message, c->needle) != NULL)
+        c->count++;
+    g_log_default_handler(domain, level, message, NULL);
+}
+
+/*
+ * An encrypted room replaced by a plaintext one, both ends agreeing: not
+ * linked, said once.  The plaintext room is answered as itself, with no
+ * session carried over and no room list inherited.
+ */
+static void
+test_upgrade_encrypted_to_plain(void)
+{
+    Fx *fx = fx_new();
+    E2eeDevice *alice;
+    const gchar *members[] = { ALICE, BOT, NULL };
+    const gchar *only[] = { E2EE_ROOM, NULL };
+    LogCount said = { "which is not encrypted: not linked", 0 };
+    guint handler;
+
+    alice = e2ee_device_new(fx->server, ALICE, "ALICEDEV");
+    share_with_all(alice->machine);
+    mock_e2ee_create_room(fx->server, E2EE_ROOM, members);
+    fx_replacement_of(fx, E2EE_ROOM, TRUE, TRUE);
+    g_free(push_state(fx, E2EE_ROOM, ALICE, "m.room.tombstone", "",
+                      "{\"replacement_room\":\"" ROOM_NEW "\"}"));
+    fx_membership_routes(fx);
+    enc_bot_full(fx, TRUE);
+    lc_matrix_glib_channel_set_rooms(fx->bot, only);
+
+    handler = g_log_set_handler("LibreClaw", G_LOG_LEVEL_MESSAGE,
+                                count_messages, &said);
+    fx_connect(fx);
+    g_free(push_text(fx, ROOM_NEW, ALICE, "@bot in the plaintext room"));
+    pump_for(600);
+    g_assert_cmpuint(fx->msgs->len, ==, 0);   /* the room list is not its */
+    lc_matrix_glib_channel_set_rooms(fx->bot, NULL);
+    g_free(push_text(fx, ROOM_NEW, ALICE, "@bot once more"));
+    PUMP_UNTIL(fx->msgs->len == 1);
+    pump_for(200);
+    g_log_remove_handler("LibreClaw", handler);
+
+    g_assert_cmpstr(lc_inbound_message_get_room_id(msg_at(fx, 0)), ==,
+                    ROOM_NEW);
+    g_assert_null(lc_inbound_message_get_session_room(msg_at(fx, 0)));
+    g_assert_cmpuint(fx->joins, ==, 0);
+    g_assert_cmpuint(said.count, ==, 1);
+
+    if (fx->bot != NULL) {
+        lc_channel_disconnect_async(LC_CHANNEL(fx->bot), NULL, NULL, NULL);
+        g_clear_object(&fx->bot);
+    }
+    matrix_crypto_machine_stop(alice->machine);
+    e2ee_device_free(alice);
+    fx_free(fx);
+}
+
+/*
+ * A join that arrives in the state section only (a limited timeline that
+ * starts after it): nothing of the room is history, and the room leaves
+ * the joining set -- so a later own member event (a new display name) in
+ * a batch is not taken for the join, and the message before it in that
+ * batch is answered.
+ */
+static void
+test_invite_join_in_state(void)
+{
+    Fx *fx = fx_new();
+    const gchar *list[] = { ALICE, NULL };
+    const gchar *alice_only[] = { ALICE, NULL };
+
+    plain_room(fx, ROOM, PLAIN_MEMBERS, PLAIN_NAMES);
+    plain_room(fx, ROOM3, alice_only, NULL);
+    fx_membership_routes(fx);
+    fx_bot(fx, TRUE);
+    lc_matrix_glib_channel_set_accept_invites_from(fx->bot, list);
+    fx_connect(fx);
+
+    fx->state_join_room = g_strdup(ROOM3);
+    fx_invite(fx, ROOM3, ALICE);
+    PUMP_UNTIL(fx->joins == 1);
+    PUMP_UNTIL(fx->state_join_room == NULL);
+    PUMP_UNTIL(matrix_room_get_membership(matrix_client_get_room(
+                   lc_matrix_glib_channel_get_client(fx->bot), ROOM3)) ==
+               MATRIX_MEMBERSHIP_JOIN);
+    pump_for(100);
+
+    /* One batch: a message, then the bot's own new display name. */
+    g_free(push_text(fx, ROOM3, ALICE, "@bot before your rename"));
+    g_free(push_state(fx, ROOM3, BOT, "m.room.member", BOT,
+                      "{\"membership\":\"join\",\"displayname\":\"Bot\"}"));
+    PUMP_UNTIL(fx->msgs->len == 1);
+    g_assert_cmpstr(lc_inbound_message_get_body(msg_at(fx, 0)), ==,
+                    "@bot before your rename");
+    fx_free(fx);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -5535,6 +5915,18 @@ main(int argc, char *argv[])
     g_test_add_func("/mg-channel/upgrade/followed", test_upgrade_followed);
     g_test_add_func("/mg-channel/upgrade/join-fails", test_upgrade_join_fails);
     g_test_add_func("/mg-channel/upgrade/restart", test_upgrade_restart);
+    g_test_add_func("/mg-channel/accept/invite-spoofed", test_invite_spoofed);
+    g_test_add_func("/mg-channel/accept/invite-join-in-state",
+                    test_invite_join_in_state);
+    g_test_add_func("/mg-channel/upgrade/one-sided", test_upgrade_one_sided);
+    g_test_add_func("/mg-channel/upgrade/one-sided-restart",
+                    test_upgrade_one_sided_restart);
+    g_test_add_func("/mg-channel/upgrade/keyed-tombstone",
+                    test_upgrade_keyed_tombstone);
+    g_test_add_func("/mg-channel/upgrade/stripped-ignored",
+                    test_upgrade_stripped_ignored);
+    g_test_add_func("/mg-channel/upgrade/encrypted-to-plain",
+                    test_upgrade_encrypted_to_plain);
     g_test_add_func("/mg-channel/connect/no-token-refused",
                     test_no_token_refused);
     g_test_add_func("/mg-channel/connect/wrong-account-refused",
