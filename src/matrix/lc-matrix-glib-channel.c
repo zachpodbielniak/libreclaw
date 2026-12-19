@@ -7020,6 +7020,32 @@ on_create_room_left(
     }
 }
 
+/*
+ * on_create_room_left_by_id:
+ * @user_data: (transfer full): the room id, a gchar*
+ *
+ * The leave of a room the client never saw (matrix-glib 0.22.6's leave by
+ * id).  Best effort, like on_create_room_left(): the room is refused
+ * whether or not the homeserver took the leave.
+ */
+static void
+on_create_room_left_by_id(
+    GObject      *source,
+    GAsyncResult *result,
+    gpointer      user_data
+){
+    g_autofree gchar *room_id = user_data;
+    g_autoptr(GError) error = NULL;
+
+    if (!matrix_client_leave_room_finish(MATRIX_CLIENT(source), result,
+                                         &error))
+    {
+        g_autofree gchar *escaped = g_strescape(error->message, NULL);
+
+        g_debug("matrix-glib: leaving %s failed: %s", room_id, escaped);
+    }
+}
+
 /* The wait for the new room is over, one way or the other. */
 static void
 create_room_wait_end(CreateRoom *cr)
@@ -7057,17 +7083,24 @@ create_room_known(
         /* Never heard from now on, even with an empty rooms list. */
         g_hash_table_add(cr->self->refused_rooms, g_strdup(cr->room_id));
         g_warning("matrix-glib: room %s was asked for encrypted and is "
-                  "not%s; %s", cr->room_id,
-                  room == NULL ? " known to the client" : "",
-                  room == NULL ? "not used" : "leaving it");
+                  "not%s; leaving it", cr->room_id,
+                  room == NULL ? " known to the client" : "");
+        /* Leave it either way, so the agent is not a member of a room it
+         * will never hear.  Not yet seen, there is no MatrixRoom to leave
+         * through: leave by id (POST /rooms/{id}/leave). */
         if (room != NULL)
             matrix_room_leave_async(room, NULL, NULL, on_create_room_left,
                                     NULL);
+        else
+            matrix_client_leave_room_async(cr->client, cr->room_id, NULL,
+                                           NULL, on_create_room_left_by_id,
+                                           g_strdup(cr->room_id));
         if (room == NULL)
             g_task_return_new_error(task, LC_ERROR, LC_ERROR_CHANNEL_SEND,
                                     "the room %s did not reach the client "
                                     "within %d s, so its encryption could "
-                                    "not be confirmed; it is not used",
+                                    "not be confirmed; it is not used and "
+                                    "the agent left it",
                                     cr->room_id,
                                     MAX(create_wait_ms / 1000, 1u));
         else

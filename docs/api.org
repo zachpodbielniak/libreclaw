@@ -451,7 +451,7 @@ After a restart only the configured list applies again; add the room to it to ke
 | 404    | No such channel                                                          |
 | 413    | Body over 16 KiB                                                         |
 | 501    | The channel cannot create rooms (not Matrix, or the libsoup Matrix channel --- only the matrix-glib channel can) |
-| 502    | The homeserver refused or failed, or made the room without the encryption asked for (the agent left it) |
+| 502    | The homeserver refused or failed, or made the room without the encryption asked for, or the room did not reach the agent in time to confirm it (either way the agent left it) |
 | 503    | No channel manager, or the Matrix channel is not connected               |
 
 The MCP tool is =create_room= in =libreclaw-mcp-server= (category =rooms=, never in the default policy); see [[file:mcp-server.org][libreclaw-mcp-server]].
