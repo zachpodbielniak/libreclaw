@@ -81,6 +81,30 @@ pump_for(guint ms)
 /* Fixture                                                                   */
 /* ========================================================================= */
 
+/*
+ * A media body served in paced chunks with chunked transfer encoding
+ * (VENTURE #737), so nothing in the headers refuses it early: the only
+ * Content-Length it sends names a size smaller than the body, and the
+ * chunked framing overrides it.  One chunk goes out per millisecond, so
+ * the socket buffers cannot soak up megabytes the client never read --
+ * what the server counts as written is, within a chunk or two, what the
+ * client received.
+ */
+#define STREAM_ID    "stream"
+#define STREAM_TOTAL (16 * 1024 * 1024)   /* what the server would send */
+#define STREAM_CHUNK (64 * 1024)          /* one paced write */
+#define STREAM_SLACK (1024 * 1024)        /* overshoot allowed past a limit */
+#define STREAM_LIE   (1000)               /* the Content-Length it claims */
+
+typedef struct {
+    GBytes            *body;       /* set: media id STREAM_ID streams it */
+    gsize              offset;     /* next byte to append */
+    SoupServerMessage *msg;        /* the response in flight */
+    GSource           *pace;
+    guint64            written;    /* body bytes put on the wire */
+    gboolean           finished;   /* the response ended (done or cut) */
+} StreamServe;
+
 typedef struct {
     MockE2ee            *server;
     LcMatrixGlibChannel *bot;
@@ -114,6 +138,8 @@ typedef struct {
      * section only (a limited timeline starting after it). */
     gchar               *state_join_room;
     GPtrArray           *invited;        /* users POST /invite named */
+    StreamServe          stream;         /* #737: a body that outgrows
+                                          * its declared size */
 } Fx;
 
 /*
@@ -432,6 +458,101 @@ h_upload(
     reply_json(msg, 200, json);
 }
 
+static void
+stream_serve_stop(StreamServe *serve)
+{
+    if (serve->pace != NULL) {
+        g_source_destroy(serve->pace);
+        g_clear_pointer(&serve->pace, g_source_unref);
+    }
+    if (serve->msg != NULL)
+        g_signal_handlers_disconnect_by_data(serve->msg, serve);
+    g_clear_object(&serve->msg);
+}
+
+static void
+on_stream_wrote_body_data(
+    SoupServerMessage *msg,
+    guint              chunk_size,
+    gpointer           user_data
+){
+    (void)msg;
+    ((StreamServe *)user_data)->written += chunk_size;
+}
+
+static void
+on_stream_finished(
+    SoupServerMessage *msg,
+    gpointer           user_data
+){
+    StreamServe *serve = user_data;
+
+    (void)msg;
+    serve->finished = TRUE;
+    stream_serve_stop(serve);
+}
+
+/* Appends the next chunk (or ends the body) and wakes the writer. */
+static gboolean
+on_stream_pace(gpointer user_data)
+{
+    StreamServe *serve = user_data;
+    SoupMessageBody *response;
+    gsize total;
+
+    if (serve->msg == NULL)
+        return G_SOURCE_REMOVE;
+    response = soup_server_message_get_response_body(serve->msg);
+    total = g_bytes_get_size(serve->body);
+    if (serve->offset < total) {
+        g_autoptr(GBytes) chunk = NULL;
+        gsize len = MIN((gsize)STREAM_CHUNK, total - serve->offset);
+
+        chunk = g_bytes_new_from_bytes(serve->body, serve->offset, len);
+        serve->offset += len;
+        soup_message_body_append_bytes(response, chunk);
+    }
+    if (serve->offset >= total)
+        soup_message_body_complete(response);
+    soup_server_message_unpause(serve->msg);
+    if (serve->offset >= total) {
+        g_clear_pointer(&serve->pace, g_source_unref);
+        return G_SOURCE_REMOVE;
+    }
+    return G_SOURCE_CONTINUE;
+}
+
+/* Answers @msg with fx->stream.body, paced, under a lying length. */
+static void
+serve_stream(
+    StreamServe       *serve,
+    SoupServerMessage *msg
+){
+    SoupMessageHeaders *headers;
+    g_autofree gchar *declared = g_strdup_printf("%d", STREAM_LIE);
+
+    stream_serve_stop(serve);
+    serve->offset = 0;
+    serve->written = 0;
+    serve->finished = FALSE;
+    serve->msg = g_object_ref(msg);
+
+    soup_server_message_set_status(msg, 200, NULL);
+    headers = soup_server_message_get_response_headers(msg);
+    soup_message_headers_set_content_type(headers,
+                                          "application/octet-stream", NULL);
+    soup_message_headers_set_encoding(headers, SOUP_ENCODING_CHUNKED);
+    soup_message_headers_append(headers, "Content-Length", declared);
+    g_signal_connect(msg, "wrote-body-data",
+                     G_CALLBACK(on_stream_wrote_body_data), serve);
+    g_signal_connect(msg, "finished", G_CALLBACK(on_stream_finished), serve);
+    soup_server_message_pause(msg);
+
+    serve->pace = g_timeout_source_new(1);
+    g_source_set_callback(serve->pace, on_stream_pace, serve, NULL);
+    g_source_attach(serve->pace, NULL);
+}
+
 /* GET /_matrix/client/v1/media/download/example.org/{id}[/{name}] */
 static void
 h_download(
@@ -446,6 +567,11 @@ h_download(
 
     (void)mock;
     /* /_matrix/client/v1/media/download/{server}/{id} */
+    if (fx->stream.body != NULL && g_strv_length(parts) > 7 &&
+        g_str_equal(parts[7], STREAM_ID)) {
+        serve_stream(&fx->stream, msg);
+        return;
+    }
     data = g_strv_length(parts) > 7 ? g_hash_table_lookup(fx->media, parts[7])
                                     : NULL;
     if (data == NULL) {
@@ -730,6 +856,8 @@ fx_free(Fx *fx)
         lc_channel_disconnect_async(LC_CHANNEL(fx->bot), NULL, NULL, NULL);
         g_clear_object(&fx->bot);
     }
+    stream_serve_stop(&fx->stream);
+    g_clear_pointer(&fx->stream.body, g_bytes_unref);
     for (i = 0; i < fx->held->len; i++) {
         SoupServerMessage *msg = g_ptr_array_index(fx->held, i);
 
@@ -8529,6 +8657,161 @@ test_tool_media_download(void)
     fx_free(fx);
 }
 
+/* @len bytes of a pattern that does not repeat in any short period. */
+static GBytes *
+pattern_bytes(gsize len)
+{
+    guint8 *data = g_malloc(len);
+    gsize i;
+
+    for (i = 0; i < len; i++)
+        data[i] = (guint8)((i * 2654435761u) >> 13);
+    return g_bytes_new_take(data, len);
+}
+
+/* An m.file event whose media is STREAM_ID, declaring STREAM_LIE bytes;
+ * carried as an encrypted attachment (`file`) when @encrypted. */
+static gchar *
+push_stream_event(
+    Fx       *fx,
+    gboolean  encrypted
+){
+    g_autoptr(JsonObject) content = json_object_new();
+    g_autoptr(JsonNode) node = NULL;
+    g_autofree gchar *json = NULL;
+    JsonObject *info = json_object_new();
+
+    json_object_set_string_member(content, "msgtype", "m.file");
+    json_object_set_string_member(content, "body", "grows.bin");
+    json_object_set_int_member(info, "size", STREAM_LIE);
+    json_object_set_string_member(info, "mimetype",
+                                  "application/octet-stream");
+    json_object_set_object_member(content, "info", info);
+    if (encrypted) {
+        g_autoptr(GBytes) plain = pattern_bytes(STREAM_LIE);
+        g_autoptr(GBytes) cipher = NULL;
+        g_autoptr(GError) error = NULL;
+        MatrixEncryptedFile *file;
+
+        /* Valid keys and hashes for a small file; the body served under
+         * its URL is far longer, which a limit must stop before the
+         * hash is ever checked. */
+        file = matrix_encrypted_file_encrypt(plain, &cipher, &error);
+        g_assert_no_error(error);
+        g_assert_true(matrix_encrypted_file_set_url(
+            file, "mxc://example.org/" STREAM_ID, &error));
+        g_assert_no_error(error);
+        json_object_set_object_member(content, "file",
+                                      matrix_encrypted_file_to_json(file));
+        matrix_encrypted_file_unref(file);
+    } else {
+        json_object_set_string_member(content, "url",
+                                      "mxc://example.org/" STREAM_ID);
+    }
+    node = json_node_init_object(json_node_alloc(), content);
+    json = json_to_string(node, FALSE);
+    return push_event(fx, ROOM, ALICE, "m.room.message", json);
+}
+
+/* The request's limit for the stream tests: well under the body. */
+#define STREAM_LIMIT (256 * 1024)
+
+/*
+ * media_download with max_bytes, against a homeserver whose body
+ * outgrows what the event and the Content-Length declare (VENTURE #737):
+ * refused as too_large, and the transfer stopped near the limit rather
+ * than after the whole body (or the client-wide 100 MiB cap).  The
+ * declared sizes are under the limit, so nothing refuses it before the
+ * fetch; only the transport's own count can.  Plain and encrypted
+ * (`data` TRUE): the encrypted attachment is limited on its ciphertext,
+ * before anything is hashed or decrypted.
+ */
+static void
+test_tool_media_download_limit(gconstpointer data)
+{
+    gboolean encrypted = GPOINTER_TO_INT(data);
+    Link *link = NULL;
+    Fx *fx = tools_fx(&link);
+    g_autofree gchar *root = tools_root(fx);
+    g_autofree gchar *root_json = json_str(root);
+    g_autofree gchar *event = NULL;
+    g_autofree gchar *payload = NULL;
+    g_autofree gchar *target = NULL;
+
+    fx->stream.body = pattern_bytes(STREAM_TOTAL);
+    event = push_stream_event(fx, encrypted);
+    PUMP_UNTIL(fx->msgs->len == 1);
+
+    payload = g_strdup_printf("{\"action\":\"media_download\",\"room\":\""
+                              ROOM "\",\"event_id\":\"%s\",\"root\":%s,"
+                              "\"path\":\"grows.bin\",\"max_bytes\":%d}",
+                              event, root_json, STREAM_LIMIT);
+    assert_refused(tool(link, payload), "too_large");
+    PUMP_UNTIL(fx->stream.finished);
+    g_test_message("server wrote %" G_GUINT64_FORMAT " of %d bytes",
+                   fx->stream.written, STREAM_TOTAL);
+    g_assert_cmpuint(fx->stream.written, >, STREAM_LIMIT);
+    g_assert_cmpuint(fx->stream.written, <, STREAM_LIMIT + STREAM_SLACK);
+    target = g_build_filename(root, "grows.bin", NULL);
+    g_assert_false(g_file_test(target, G_FILE_TEST_EXISTS));
+
+    link_free(link);
+    fx_free(fx);
+}
+
+/*
+ * An inbound attachment's limit (attachments.max_size_mb) is its own
+ * download's (VENTURE #737): a body outgrowing its declared size is
+ * stopped near that limit and attached by URL only, and the limit does
+ * not become the client's -- a media_download after it, asking for more
+ * than attachments.max_size_mb, still gets its file.  Set as the
+ * client-wide max-download-size, it refused that download.
+ */
+static void
+test_inbound_attachment_limit(void)
+{
+    Link *link = NULL;
+    Fx *fx = tools_fx(&link);
+    LcAttachmentsConfig *cfg;
+    g_autofree gchar *tmp = g_build_filename(fx->dir, "attachments", NULL);
+    g_autofree gchar *root = tools_root(fx);
+    g_autofree gchar *root_json = json_str(root);
+    g_autofree gchar *payload = NULL;
+    g_autofree gchar *expect = NULL;
+    g_autoptr(GBytes) big = pattern_bytes(2 * 1024 * 1024);
+    g_autoptr(JsonObject) answer = NULL;
+    LcAttachment *att;
+
+    cfg = lc_attachments_config_new(TRUE, tmp, 1, 0);
+    lc_matrix_glib_channel_set_attachments_config(fx->bot, cfg);
+    lc_attachments_config_free(cfg);
+    fx->stream.body = pattern_bytes(STREAM_TOTAL);
+    g_hash_table_insert(fx->media, g_strdup("big"), g_bytes_ref(big));
+
+    /* "attachment ... not downloaded" is the expected warning. */
+    allow_warnings();
+    g_free(push_stream_event(fx, FALSE));
+    PUMP_UNTIL(fx->msgs->len == 1);
+    PUMP_UNTIL(fx->stream.finished);
+    att = g_ptr_array_index(lc_inbound_message_get_attachments(
+                                msg_at(fx, 0)), 0);
+    g_assert_null(lc_attachment_get_file_path(att));
+    g_assert_cmpuint(fx->stream.written, <, 1024 * 1024 + STREAM_SLACK);
+    forbid_warnings();
+
+    payload = g_strdup_printf("{\"action\":\"media_download\","
+                              "\"mxc\":\"mxc://example.org/big\","
+                              "\"root\":%s,\"path\":\"big.bin\","
+                              "\"max_bytes\":%d}", root_json,
+                              4 * 1024 * 1024);
+    answer = assert_ok(tool(link, payload));
+    expect = g_build_filename(root, "big.bin", NULL);
+    g_assert_true(file_holds(expect, big));
+
+    link_free(link);
+    fx_free(fx);
+}
+
 /*
  * media_upload in a plain room: the file's bytes reach the homeserver
  * whole (NULs and all), typed from its content whatever its name says,
@@ -9524,6 +9807,14 @@ main(int argc, char *argv[])
     g_test_add_func("/mg-channel/tools/react", test_tool_react);
     g_test_add_func("/mg-channel/tools/media-download",
                     test_tool_media_download);
+    g_test_add_data_func("/mg-channel/tools/media-download/limit/plain",
+                         GINT_TO_POINTER(FALSE),
+                         test_tool_media_download_limit);
+    g_test_add_data_func("/mg-channel/tools/media-download/limit/encrypted",
+                         GINT_TO_POINTER(TRUE),
+                         test_tool_media_download_limit);
+    g_test_add_func("/mg-channel/attachments/limit-is-per-download",
+                    test_inbound_attachment_limit);
     g_test_add_func("/mg-channel/tools/media-upload", test_tool_media_upload);
     g_test_add_func("/mg-channel/tools/paths", test_tool_paths);
     g_test_add_func("/mg-channel/tools/e2ee-media", test_tool_e2ee_media);

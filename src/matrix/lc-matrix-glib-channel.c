@@ -1631,8 +1631,8 @@ on_media_downloaded(
     GError *error = NULL;
     GBytes *data;
 
-    data = matrix_media_manager_download_finish(MATRIX_MEDIA_MANAGER(source),
-                                                result, &error);
+    data = matrix_media_manager_download_full_finish(
+        MATRIX_MEDIA_MANAGER(source), result, &error);
     media_downloaded(user_data, data, error);
 }
 
@@ -1645,7 +1645,7 @@ on_media_downloaded_encrypted(
     GError *error = NULL;
     GBytes *data;
 
-    data = matrix_media_manager_download_encrypted_finish(
+    data = matrix_media_manager_download_encrypted_full_finish(
         MATRIX_MEDIA_MANAGER(source), result, &error);
     media_downloaded(user_data, data, error);
 }
@@ -1712,9 +1712,10 @@ media_prepare(
         return;
     }
 
+    /* The limit is this download's own (VENTURE #737).  Set as the
+     * client's max-download-size it also capped every media_download
+     * the agent made afterwards, whatever max_bytes that asked for. */
     media = matrix_client_get_media_manager(self->client);
-    if (max_bytes > 0)
-        matrix_media_manager_set_max_download_size(media, (guint64)max_bytes);
 
     item->pending++;
     item->flights++;
@@ -1733,15 +1734,16 @@ media_prepare(
             item->flights--;
             return;
         }
-        matrix_media_manager_download_encrypted_async(
-            media, file, self->inbound_cancellable,
-            on_media_downloaded_encrypted, item);
+        matrix_media_manager_download_encrypted_full_async(
+            media, file, (guint64)MAX(max_bytes, 0),
+            self->inbound_cancellable, on_media_downloaded_encrypted, item);
         return;
     }
 
-    matrix_media_manager_download_async(media, item->media_url,
-                                        self->inbound_cancellable,
-                                        on_media_downloaded, item);
+    matrix_media_manager_download_full_async(media, item->media_url,
+                                             (guint64)MAX(max_bytes, 0),
+                                             self->inbound_cancellable,
+                                             on_media_downloaded, item);
 }
 
 /* ------------------------------------------------------------------------- */

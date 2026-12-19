@@ -1726,15 +1726,17 @@ on_downloaded(
     GBytes *bytes;
     FileJob *job;
 
-    bytes = matrix_media_manager_download_finish(MATRIX_MEDIA_MANAGER(source),
-                                                 result, &error);
+    bytes = matrix_media_manager_download_full_finish(
+        MATRIX_MEDIA_MANAGER(source), result, &error);
     if (bytes == NULL) {
         fail_media(call, "the download failed", error);
         g_error_free(error);
         return;
     }
-    /* AES-CTR keeps the length: ciphertext over the cap is plaintext
-     * over it, refused before a worker holds a second copy. */
+    /* The transport already stopped at the cap (VENTURE #737); this is
+     * the backstop for a cache hit or a dep that did not.  AES-CTR keeps
+     * the length: ciphertext over the cap is plaintext over it, refused
+     * before a worker holds a second copy. */
     if ((guint64)g_bytes_get_size(bytes) > call->max_bytes) {
         gsize size = g_bytes_get_size(bytes);
 
@@ -1759,7 +1761,13 @@ on_downloaded(
 }
 
 /* The media is known: fetch it (ciphertext when it is encrypted, which
- * a worker decrypts; matrix-glib's own path would decrypt on the loop). */
+ * a worker decrypts; matrix-glib's own path would decrypt on the loop),
+ * limited to the request's max_bytes.  The limit goes to the transport,
+ * which stops reading once the body passes it: checked only after the
+ * download, a homeserver whose body outgrew its declared size was read
+ * up to the client-wide cap -- 100 MiB -- before it was refused
+ * (VENTURE #737).  The ciphertext is as long as the plaintext, so the
+ * one limit holds for both. */
 static void
 download_go(ToolCall *call)
 {
@@ -1769,9 +1777,11 @@ download_go(ToolCall *call)
     if (client == NULL)
         return;
     media = matrix_client_get_media_manager(client);
-    matrix_media_manager_download_async(media, call->url,
-                                        g_task_get_cancellable(call->task),
-                                        on_downloaded, call);
+    matrix_media_manager_download_full_async(media, call->url,
+                                             call->max_bytes,
+                                             g_task_get_cancellable(
+                                                 call->task),
+                                             on_downloaded, call);
 }
 
 /* The media an event carries, recorded on the call; or fails it. */
