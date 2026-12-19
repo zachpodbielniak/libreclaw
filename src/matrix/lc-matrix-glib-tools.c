@@ -231,15 +231,33 @@ outside_words(const GError *error)
                                                 : "unknown error");
 }
 
-/* The client, or NULL after failing the call as not connected. */
+/*
+ * The client, or NULL after failing the call as not connected.  A
+ * client whose first sync has not finished knows no rooms yet: an
+ * answer from it would say "no such room" or list nothing, which reads
+ * as a fact about the account, so it is not_connected until then.  Seen
+ * with the real executable under ASan: `rooms` answered an empty list
+ * between the connect and the first sync.
+ */
 static MatrixClient *
 tool_call_client(ToolCall *call)
 {
     MatrixClient *client = lc_matrix_glib_channel_get_client(call->self);
+    MatrixSyncState state;
 
-    if (client == NULL)
+    if (client == NULL) {
         tool_call_failf(call, LC_MATRIX_TOOLS_ERROR_NOT_CONNECTED,
                         "the Matrix channel is not connected");
+        return NULL;
+    }
+    state = matrix_client_get_sync_state(client);
+    if (state == MATRIX_SYNC_STATE_STOPPED ||
+        state == MATRIX_SYNC_STATE_INITIAL) {
+        tool_call_failf(call, LC_MATRIX_TOOLS_ERROR_NOT_CONNECTED,
+                        "the Matrix channel has not finished its first "
+                        "sync");
+        return NULL;
+    }
     return client;
 }
 
