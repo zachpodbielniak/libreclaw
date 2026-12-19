@@ -28,6 +28,10 @@ struct _LcInboundMessage
     gchar     *model;
     gboolean   overrides_refused;
     gboolean   sender_untrusted; /* see set_sender_trusted (Since 0.41.0) */
+    /* The channel's reply-quote prefix, by length (VENTURE #707):
+     * reply_context_set says the channel stated it, 0 meaning none. */
+    gboolean   reply_context_set;
+    gsize      reply_context_len;
     gchar     *message_id;  /* the sender's own id for it (Since 0.30.0) */
     gboolean   steer;       /* fold into a running turn if one can take it */
     gboolean   reactions;   /* the reply may be a reaction (Since 0.32.0) */
@@ -97,6 +101,8 @@ lc_inbound_message_copy(const LcInboundMessage *msg)
     copy->model = g_strdup(msg->model);
     copy->overrides_refused = msg->overrides_refused;
     copy->sender_untrusted = msg->sender_untrusted;
+    copy->reply_context_set = msg->reply_context_set;
+    copy->reply_context_len = msg->reply_context_len;
     copy->message_id = g_strdup(msg->message_id);
     copy->steer = msg->steer;
     copy->reactions = msg->reactions;
@@ -212,7 +218,96 @@ lc_inbound_message_with_body(const LcInboundMessage *msg,
     g_free(derived->body);
     derived->body = g_strdup(body);
 
+    /*
+     * The quote keeps its length only if the new body still starts with
+     * the very same prefix bytes.  Otherwise there is no quote at the
+     * head any more -- and still a stated one (length 0): the body is
+     * never searched for where a quote might end (#707).
+     */
+    if (derived->reply_context_set && derived->reply_context_len > 0 &&
+        (strlen(body) < derived->reply_context_len ||
+         memcmp(body, msg->body, derived->reply_context_len) != 0))
+        derived->reply_context_len = 0;
+
     return derived;
+}
+
+void
+lc_inbound_message_set_reply_context_length(LcInboundMessage *msg,
+                                            gsize             length)
+{
+    g_return_if_fail(msg != NULL);
+    g_return_if_fail(length <= strlen(msg->body));
+
+    msg->reply_context_set = TRUE;
+    msg->reply_context_len = length;
+}
+
+gssize
+lc_inbound_message_get_reply_context_length(const LcInboundMessage *msg)
+{
+    g_return_val_if_fail(msg != NULL, -1);
+
+    if (!msg->reply_context_set)
+        return -1;
+    return (gssize)msg->reply_context_len;
+}
+
+/*
+ * reply_quote_append:
+ *
+ * Appends @text with what could end or break out of a quote replaced:
+ * '[' and ']' become '(' and ')', and every line break (CR, LF, and the
+ * Unicode line and paragraph separators) a space.  A quote is one line
+ * of words, never structure.
+ */
+static void
+reply_quote_append(
+    GString     *out,
+    const gchar *text
+){
+    const gchar *p;
+
+    for (p = text; *p != '\0'; p = g_utf8_next_char(p)) {
+        gunichar c = g_utf8_get_char(p);
+
+        if (c == '[')
+            g_string_append_c(out, '(');
+        else if (c == ']')
+            g_string_append_c(out, ')');
+        else if (c == '\n' || c == '\r' || c == 0x2028 || c == 0x2029 ||
+                 c == 0x85)
+            g_string_append_c(out, ' ');
+        else
+            g_string_append_unichar(out, c);
+    }
+}
+
+gchar *
+lc_reply_context_format(
+    const gchar *name,
+    const gchar *body,
+    gboolean     truncated
+){
+    GString *out;
+
+    g_return_val_if_fail(body != NULL, NULL);
+
+    /* Valid UTF-8 only: what is not is cut at its first bad byte. */
+    out = g_string_new("[reply to ");
+    {
+        g_autofree gchar *n = g_utf8_make_valid(name != NULL ? name
+                                                             : "unknown", -1);
+        g_autofree gchar *b = g_utf8_make_valid(body, -1);
+
+        reply_quote_append(out, n);
+        g_string_append(out, ": ");
+        reply_quote_append(out, b);
+    }
+    if (truncated)
+        g_string_append(out, "...");
+    g_string_append(out, "]\n\n");
+    return g_string_free(out, FALSE);
 }
 
 void

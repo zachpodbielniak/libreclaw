@@ -302,4 +302,10 @@ void lc_matrix_glib_register(void);
  */
 void lc_matrix_glib_channel_test_set_decrypt_wait(guint ms);
 
+/*
+ * Test seam, not API: how long a created room may take to reach the
+ * client (0 restores the default, 30 s) (VENTURE #478).
+ */
+void lc_matrix_glib_channel_test_set_create_wait(guint ms);
+
 G_END_DECLS

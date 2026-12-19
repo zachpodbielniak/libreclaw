@@ -124,7 +124,10 @@ lc_app_quit(LcApp *self);
  * @body: message body that may contain a reply context prefix
  *
  * If @body begins with a reply context prefix of the form
- * "[reply to ...]\n\n", returns a pointer past the prefix.
+ * "[reply to ...]\n\n", returns a pointer past the first "]\n\n".
+ * That is a guess from content: a message whose channel stated its
+ * quote's length must go through lc_app_skip_reply_context_of()
+ * instead, since quoted text can contain "]\n\n" (VENTURE #707).
  * Otherwise returns @body unchanged. If @body is %NULL,
  * returns %NULL.
  *
@@ -135,6 +138,26 @@ lc_app_quit(LcApp *self);
  */
 const gchar *
 lc_app_skip_reply_context(const gchar *body);
+
+/**
+ * lc_app_skip_reply_context_of:
+ * @msg: (nullable): an inbound message
+ *
+ * The body of @msg past its reply quote.  When the channel stated the
+ * quote's length (lc_inbound_message_set_reply_context_length(), both
+ * Matrix channels do) that length is used and the body is never searched:
+ * the quote is somebody else's text and may contain "]\n\n" itself
+ * (VENTURE #707).  Only for a message whose channel stated nothing does
+ * this fall back to lc_app_skip_reply_context()'s parse -- text an API
+ * caller, a bridge or a client typed in that form itself, where the
+ * quote, if any, is the sender's own words.
+ *
+ * Returns: (transfer none) (nullable): a pointer into the body of @msg
+ *
+ * Since: 0.43.0
+ */
+const gchar *
+lc_app_skip_reply_context_of(const LcInboundMessage *msg);
 
 /**
  * lc_app_skip_mention_prefix:

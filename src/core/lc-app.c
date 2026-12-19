@@ -5843,6 +5843,31 @@ lc_app_skip_reply_context(const gchar *body)
     return body;
 }
 
+/*
+ * lc_app_skip_reply_context_of:
+ *
+ * See the header.  The channel's stated length, when it stated one; the
+ * string parse (lc_app_skip_reply_context()) only for a message whose
+ * channel stated nothing (#707).
+ */
+const gchar *
+lc_app_skip_reply_context_of(const LcInboundMessage *msg)
+{
+    const gchar *body;
+    gssize len;
+
+    if (msg == NULL)
+        return NULL;
+
+    body = lc_inbound_message_get_body(msg);
+    len = lc_inbound_message_get_reply_context_length(msg);
+    if (len < 0)
+        return lc_app_skip_reply_context(body);
+    if (body == NULL || (gsize)len > strlen(body))
+        return body;
+    return body + len;
+}
+
 /* ------------------------------------------------------------------ */
 /* Bot-mention prefix helper                                           */
 /* ------------------------------------------------------------------ */
@@ -7905,15 +7930,14 @@ process_msg_after_hooks(
         if (self->plugin_manager != NULL) {
             GPtrArray   *cmd_plugins;
             guint        ci;
-            const gchar *body;
             const gchar *cmd_body;
 
             cmd_plugins = lc_plugin_manager_get_command_plugins(
                 self->plugin_manager);
-            body = lc_inbound_message_get_body(check_msg);
 
-            /* Skip reply context prefix, then bot mention prefix */
-            cmd_body = lc_app_skip_reply_context(body);
+            /* Skip the reply quote (where the channel says it ends,
+             * #707), then the bot mention prefix */
+            cmd_body = lc_app_skip_reply_context_of(check_msg);
             cmd_body = lc_app_skip_mention_prefix(channel_user_id, cmd_body);
 
             for (ci = 0; ci < cmd_plugins->len; ci++) {
@@ -7962,14 +7986,13 @@ process_msg_after_hooks(
     /* ---- 1b. Config-defined commands + bang passthrough gate ---- */
     {
         const LcInboundMessage *check_msg;
-        const gchar            *body;
         const gchar            *cmd_body;
 
         check_msg = (filtered_msg != NULL) ? filtered_msg : msg;
-        body = lc_inbound_message_get_body(check_msg);
 
-        /* Skip reply context prefix, then bot mention prefix */
-        cmd_body = lc_app_skip_reply_context(body);
+        /* Skip the reply quote (where the channel says it ends, #707),
+         * then the bot mention prefix */
+        cmd_body = lc_app_skip_reply_context_of(check_msg);
         cmd_body = lc_app_skip_mention_prefix(channel_user_id, cmd_body);
 
         if (cmd_body != NULL && cmd_body[0] == '!') {
@@ -9458,8 +9481,9 @@ process_msg_after_hooks(
 
         raw_body         = lc_inbound_message_get_body(filtered_msg);
 
-        /* Skip any "[reply to ...]" prefix so $OVERRIDE works in replies */
-        effective_body   = lc_app_skip_reply_context(raw_body);
+        /* Skip the reply quote so $OVERRIDE works in replies -- where
+         * the channel says it ends, never by its content (#707) */
+        effective_body   = lc_app_skip_reply_context_of(filtered_msg);
         reply_prefix_len = (gsize)(effective_body - raw_body);
 
         /* Skip bot mention prefix so "$OVERRIDE works when prefixed with

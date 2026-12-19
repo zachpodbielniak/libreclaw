@@ -89,6 +89,10 @@
 
 static guint decrypt_wait_ms = DECRYPT_WAIT_MS_DEFAULT;
 
+/* How long a created room may take to reach the client (#478). */
+#define CREATE_ROOM_LINK_WAIT_MS   (30000)
+static guint create_wait_ms = CREATE_ROOM_LINK_WAIT_MS;
+
 static void lc_matrix_glib_channel_iface_init(LcChannelInterface *iface);
 static void lc_matrix_glib_channel_backend_init(LcMatrixBackendInterface *iface);
 static void lc_matrix_glib_channel_verifier_init(LcDeviceVerifierInterface *iface);
@@ -174,6 +178,10 @@ struct _LcMatrixGlibChannel
      * list them, but only from those people, and never trusted on a
      * plaintext event (room_hearing(), created_room_trust()). */
     GHashTable          *created_rooms;
+    /* Rooms this channel created and refused (asked for encryption and
+     * not encrypted, or never confirmed): never heard, whatever
+     * channels.matrix.rooms says, even when it is empty. */
+    GHashTable          *refused_rooms;
 
     /* room id -> GUINT: bot messages in a row answered (admit_sender). */
     GHashTable          *bot_runs;
@@ -595,7 +603,8 @@ strv_has(
 
 /*
  * RoomHearing:
- * @HEARD_NO: not heard: channels.matrix.rooms lists other rooms
+ * @HEARD_NO: not heard: channels.matrix.rooms lists other rooms, or the
+ *   agent created the room and refused it (refused_rooms)
  * @HEARD_LISTED: heard as any room is: the list is empty or names it
  * @HEARD_CREATED: heard only because this channel created it (VENTURE
  *   #478): only its invitees are heard there, and a plaintext sender
@@ -613,9 +622,10 @@ typedef enum {
  * Whether messages in @room_id reach the agent, and on what terms: every
  * room when channels.matrix.rooms lists none, else the listed rooms (and
  * a room that replaced a listed one) and, on narrower terms, the rooms
- * this channel created itself -- an agent
- * that makes a room to talk to people in it has to hear their answers,
- * but creating it must not widen who may command the agent.
+ * this channel created itself -- an agent that makes a room to talk to
+ * people in it has to hear their answers, but creating it must not widen
+ * who may command the agent.  A room the agent created and refused is
+ * never heard, whatever else is true.
  */
 static RoomHearing
 room_hearing(
@@ -624,6 +634,9 @@ room_hearing(
 ){
     const gchar *root;
 
+    /* A room the agent made and refused is never heard (#478). */
+    if (room_id != NULL && g_hash_table_contains(self->refused_rooms, room_id))
+        return HEARD_NO;
     if (self->rooms == NULL || self->rooms[0] == NULL)
         return HEARD_LISTED;
     if (strv_has(self->rooms, room_id))
@@ -1313,7 +1326,18 @@ push_rules_mention(
 /* Reply context                                                             */
 /* ------------------------------------------------------------------------- */
 
-/* "[reply to NAME: BODY]\n\n", the body cut at reply_context_limit. */
+/*
+ * reply_context_format:
+ *
+ * "[reply to NAME: BODY]\n\n", the body cut at reply_context_limit --
+ * or %NULL, leaving the quote out, unless the replied-to event is
+ * TRUSTED for its room (VENTURE #707): event_trust(), and in a room
+ * heard only because the agent created it, created_room_trust() too.
+ * A quote is words put in somebody's mouth, and it travels inside the
+ * replier's message, with the replier's trust.  lc_reply_context_format()
+ * replaces what could close the quote, and in_deliver() states the
+ * prefix's length, so LcApp never searches the quoted text for its end.
+ */
 static gchar *
 reply_context_format(
     LcMatrixGlibChannel *self,
@@ -1324,19 +1348,24 @@ reply_context_format(
     JsonObject *content;
     const gchar *body;
     const gchar *name;
+    const gchar *room_id;
     gsize limit;
     const gchar *why;
+    EventTrust trust;
 
     readable = readable_event(replied);
     if (readable == NULL)
         return NULL;
 
-    /* A quote is words put in somebody's mouth: one the room could not
-     * have authenticated is left out, as a dropped message would be. */
-    if (event_trust(self, room, replied, &why) == EVENT_DROP) {
+    room_id = matrix_room_get_room_id(room);
+    trust = event_trust(self, room, replied, &why);
+    trust = created_room_trust(self, room_hearing(self, room_id), room_id,
+                               matrix_event_get_sender(replied),
+                               MATRIX_IS_ENCRYPTED_EVENT(replied), trust);
+    if (trust != EVENT_TRUSTED) {
         g_debug("matrix-glib: reply context %s in %s left out: %s",
-                matrix_event_get_event_id(replied),
-                matrix_room_get_room_id(room), why);
+                matrix_event_get_event_id(replied), room_id,
+                why != NULL ? why : "its sender is not trusted");
         return NULL;
     }
 
@@ -1354,10 +1383,10 @@ reply_context_format(
     if (limit > 0 && g_utf8_strlen(body, -1) > (glong)limit) {
         g_autofree gchar *cut = g_utf8_substring(body, 0, (glong)limit);
 
-        return g_strdup_printf("[reply to %s: %s...]\n\n", name, cut);
+        return lc_reply_context_format(name, cut, TRUE);
     }
 
-    return g_strdup_printf("[reply to %s: %s]\n\n", name, body);
+    return lc_reply_context_format(name, body, FALSE);
 }
 
 static void
@@ -1890,6 +1919,10 @@ in_deliver(
     lc_inbound_message_set_session_room(msg,
                                         upgrade_root(self, item->room_id));
 
+    /* Where the quote ends, stated, never searched for (#707). */
+    lc_inbound_message_set_reply_context_length(
+        msg, item->reply_context != NULL ? strlen(item->reply_context) : 0);
+
     /* The event id is the message's own id: a reaction points at it. */
     lc_inbound_message_set_message_id(msg, event_id);
     reactions_track(self, event_id);
@@ -2037,9 +2070,15 @@ reaction_trust(
         trust = event_trust(self, room, event, &why);
     }
 
-    /* In a room the agent created: its invitees, on its terms (#478). */
+    /* In a room the agent created: its invitees, on its terms (#478);
+     * in one it refused, nobody. */
     if (trust != EVENT_DROP && room != NULL) {
         const gchar *room_id = matrix_room_get_room_id(room);
+
+        if (g_hash_table_contains(self->refused_rooms, room_id)) {
+            trust = EVENT_DROP;
+            why = "in a room the agent created and refused";
+        }
 
         trust = created_room_trust(self, room_hearing(self, room_id),
                                    room_id, sender,
@@ -6156,6 +6195,7 @@ lc_matrix_glib_channel_finalize(GObject *object)
     g_hash_table_unref(self->rooms_queued);
     g_hash_table_unref(self->bot_runs);
     g_hash_table_unref(self->created_rooms);
+    g_hash_table_unref(self->refused_rooms);
     g_hash_table_unref(self->own_messages);
     g_hash_table_unref(self->reaction_seen);
     g_hash_table_unref(self->flows);
@@ -6207,6 +6247,8 @@ lc_matrix_glib_channel_init(LcMatrixGlibChannel *self)
     /* room id -> GHashTable set of the invitees (VENTURE #478) */
     self->created_rooms = g_hash_table_new_full(
         g_str_hash, g_str_equal, g_free, (GDestroyNotify)g_hash_table_unref);
+    self->refused_rooms = g_hash_table_new_full(g_str_hash, g_str_equal,
+                                                g_free, NULL);
     self->own_messages = g_hash_table_new_full(g_str_hash, g_str_equal,
                                                g_free, g_free);
     self->reaction_seen = g_hash_table_new_full(
@@ -6561,6 +6603,12 @@ lc_matrix_glib_channel_resolve_mentions_in_room(
 }
 
 void
+lc_matrix_glib_channel_test_set_create_wait(guint ms)
+{
+    create_wait_ms = ms > 0 ? ms : CREATE_ROOM_LINK_WAIT_MS;
+}
+
+void
 lc_matrix_glib_channel_test_set_decrypt_wait(guint ms)
 {
     decrypt_wait_ms = ms > 0 ? ms : DECRYPT_WAIT_MS_DEFAULT;
@@ -6668,9 +6716,9 @@ backend_apply_config(
 /* a file; every step is an async request on the channel's context.         */
 /* ========================================================================= */
 
-/* How long the new room may take to reach the client before it is given
- * up: an encrypted room unconfirmed, a space's m.space.parent unsent. */
-#define CREATE_ROOM_LINK_WAIT_MS   (30000)
+/* create_wait_ms (CREATE_ROOM_LINK_WAIT_MS, at the top): how long the new
+ * room may take to reach the client before it is given up -- an
+ * encrypted room unconfirmed, a space's m.space.parent unsent. */
 
 /* The power levels every created room starts with: invitees (0) can
  * neither invite, kick, nor change state -- the join rules, so not make
@@ -7006,6 +7054,8 @@ create_room_known(
     if (lc_matrix_backend_room_request_get_encrypted(cr->request) &&
         (room == NULL || !matrix_room_is_encrypted(room)))
     {
+        /* Never heard from now on, even with an empty rooms list. */
+        g_hash_table_add(cr->self->refused_rooms, g_strdup(cr->room_id));
         g_warning("matrix-glib: room %s was asked for encrypted and is "
                   "not%s; %s", cr->room_id,
                   room == NULL ? " known to the client" : "",
@@ -7019,7 +7069,7 @@ create_room_known(
                                     "within %d s, so its encryption could "
                                     "not be confirmed; it is not used",
                                     cr->room_id,
-                                    CREATE_ROOM_LINK_WAIT_MS / 1000);
+                                    MAX(create_wait_ms / 1000, 1u));
         else
             g_task_return_new_error(task, LC_ERROR, LC_ERROR_CHANNEL_SEND,
                                     "the homeserver created %s without the "
@@ -7051,9 +7101,10 @@ static gboolean
 on_create_room_wait(gpointer user_data)
 {
     GTask *task = user_data;
-    CreateRoom *cr = g_task_get_task_data(task);
 
-    cr->wait_id = 0;
+    /* wait_id stays set: create_room_wait_end() hands it to
+     * lc_source_remove(), which is what drops it from lc-source's table
+     * even for a source that is firing now. */
     create_room_known(task, NULL);
     g_object_unref(task);
     return G_SOURCE_REMOVE;
@@ -7101,8 +7152,8 @@ on_create_room_created(
     cr->room_added_id = g_signal_connect(cr->client, "room-added",
                                          G_CALLBACK(on_create_room_added),
                                          task);
-    cr->wait_id = lc_timeout_add(CREATE_ROOM_LINK_WAIT_MS,
-                                 on_create_room_wait, g_object_ref(task));
+    cr->wait_id = lc_timeout_add(create_wait_ms, on_create_room_wait,
+                                 g_object_ref(task));
 }
 
 static void
@@ -7193,13 +7244,13 @@ backend_create_room_async(
      * private_chat, never trusted_private_chat (which gives every invitee
      * the creator's power): invitees may talk, nothing else -- not
      * invite more people, not kick, not change state such as the join
-     * rules.  The agent keeps 100.
+     * rules.  The agent, as creator, keeps 100 (or, from room
+     * version 12, a creator's unbounded power).
      */
     matrix_create_room_options_set_preset(options,
                                           MATRIX_ROOM_PRESET_PRIVATE_CHAT);
     {
         g_autoptr(JsonObject) levels = json_object_new();
-        JsonObject *users = json_object_new();
 
         json_object_set_int_member(levels, "invite",
                                    CREATE_ROOM_INVITE_LEVEL);
@@ -7207,8 +7258,9 @@ backend_create_room_async(
         json_object_set_int_member(levels, "state_default",
                                    CREATE_ROOM_INVITE_LEVEL);
         json_object_set_int_member(levels, "events_default", 0);
-        json_object_set_int_member(users, self->user_id, 100);
-        json_object_set_object_member(levels, "users", users);
+        /* No "users" member: the creator gets 100 from the server, and
+         * from room version 12 (MSC4289) is above every level and must
+         * not be listed -- a users entry for it fails /createRoom. */
         matrix_create_room_options_set_power_level_content_override(options,
                                                                     levels);
     }

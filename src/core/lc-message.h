@@ -463,6 +463,67 @@ void          lc_inbound_message_set_sender_trusted(LcInboundMessage *msg,
 gboolean      lc_inbound_message_get_sender_trusted(const LcInboundMessage *msg);
 
 /**
+ * lc_inbound_message_set_reply_context_length:
+ * @msg: an #LcInboundMessage
+ * @length: how many bytes at the head of the body are the channel's
+ *   reply quote ("[reply to NAME: TEXT]\n\n"), 0 for none; at most the
+ *   body's length
+ *
+ * States where the quote a channel put in front of a reply ends, so
+ * nothing has to search the body for it (VENTURE #707).  The quoted text
+ * is somebody else's words: found by content, a quoted "]\n\n!restart"
+ * would end the quote early and turn the rest into a command from the
+ * person who replied.  A channel that builds such a prefix must call
+ * this -- with 0 when it built none -- and lc_app_skip_reply_context_of()
+ * then never parses the body.  Copies keep it;
+ * lc_inbound_message_with_body() keeps it only while the new body
+ * starts with the same prefix, and states 0 otherwise.
+ *
+ * Since: 0.43.0
+ */
+void          lc_inbound_message_set_reply_context_length(
+    LcInboundMessage *msg,
+    gsize             length
+);
+
+/**
+ * lc_inbound_message_get_reply_context_length:
+ * @msg: an #LcInboundMessage
+ *
+ * Returns: the length set with
+ *   lc_inbound_message_set_reply_context_length(), or -1 when the
+ *   channel stated none
+ *
+ * Since: 0.43.0
+ */
+gssize        lc_inbound_message_get_reply_context_length(
+    const LcInboundMessage *msg
+);
+
+/**
+ * lc_reply_context_format:
+ * @name: (nullable): who wrote the quoted message, as shown
+ * @body: the quoted text, already cut to the channel's limit
+ * @truncated: whether @body was cut (adds "...")
+ *
+ * The reply quote "[reply to NAME: BODY]\n\n" both Matrix channels put
+ * in front of a reply.  Inside NAME and BODY, '[' and ']' become '(' and
+ * ')' and every line break a space, so the quote can never look as if it
+ * ended early -- a second line of defence behind
+ * lc_inbound_message_set_reply_context_length(), which is what says
+ * where it ends.  Invalid UTF-8 is repaired.
+ *
+ * Returns: (transfer full): the prefix
+ *
+ * Since: 0.43.0
+ */
+gchar *       lc_reply_context_format(
+    const gchar *name,
+    const gchar *body,
+    gboolean     truncated
+);
+
+/**
  * lc_outbound_message_new:
  * @channel_id: the target channel identifier
  * @target_room: (nullable): the target room identifier

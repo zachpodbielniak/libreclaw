@@ -1478,18 +1478,22 @@ reply_context_format(
     body_len = strlen(body);
     limit = self->reply_context_limit;
 
+    /*
+     * The quoted text is the replied-to sender's, not the replier's:
+     * lc_reply_context_format() replaces what could close the quote, and
+     * the message states the prefix's length (inbound_deliver()), so
+     * LcApp never looks for the end in it (VENTURE #707).
+     */
     if (limit > 0 && body_len > limit) {
-        g_autofree gchar *truncated = g_strndup(body, limit);
+        g_autofree gchar *truncated = NULL;
+        const gchar *end;
 
-        result = g_strdup_printf("[reply to %s: %s...]\n\n",
-                                 display_name != NULL ? display_name
-                                                      : "unknown",
-                                 truncated);
+        /* Cut on a character boundary at or before the limit. */
+        g_utf8_validate(body, (gssize)limit, &end);
+        truncated = g_strndup(body, (gsize)(end - body));
+        result = lc_reply_context_format(display_name, truncated, TRUE);
     } else {
-        result = g_strdup_printf("[reply to %s: %s]\n\n",
-                                 display_name != NULL ? display_name
-                                                      : "unknown",
-                                 body);
+        result = lc_reply_context_format(display_name, body, FALSE);
     }
 
     return result;
@@ -2045,6 +2049,11 @@ inbound_deliver(
             effective,                                  /* body        */
             item->origin_ts                             /* timestamp   */
         );
+
+        /* Where the quote ends, stated, never searched for (#707). */
+        lc_inbound_message_set_reply_context_length(
+            msg, item->reply_context != NULL ? strlen(item->reply_context)
+                                             : 0);
 
         /* Path and metadata were decided before submit.  No I/O. */
         media_apply(item, msg);
