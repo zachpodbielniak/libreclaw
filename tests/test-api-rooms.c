@@ -9,7 +9,7 @@
  *
  * Built in every configuration.  Three layers:
  *
- *   1. LcMatrixRoomRequest: what a room request may hold (ids, the
+ *   1. LcMatrixBackendRoomRequest: what a room request may hold (ids, the
  *      invitee cap, name/topic/space rules) and its defaults -- above
  *      all that a room is encrypted unless asked otherwise.
  *   2. lc_matrix_backend_create_room_async() on the libsoup channel,
@@ -45,7 +45,7 @@ struct _FakeRoomChannel
 {
     GObject              parent_instance;
     guint                calls;          /* create_room requests seen */
-    LcMatrixRoomRequest *last;           /* the last one */
+    LcMatrixBackendRoomRequest *last;           /* the last one */
     GError              *fail_with;      /* answer with this, if set */
     GStrv                warnings;       /* answer with these, if set */
 };
@@ -106,7 +106,7 @@ fake_answer(gpointer user_data)
 static void
 fake_create_room_async(
     LcMatrixBackend     *backend,
-    LcMatrixRoomRequest *request,
+    LcMatrixBackendRoomRequest *request,
     GCancellable        *cancellable,
     GAsyncReadyCallback  callback,
     gpointer             user_data
@@ -115,8 +115,8 @@ fake_create_room_async(
     GTask *task;
 
     self->calls++;
-    g_clear_pointer(&self->last, lc_matrix_room_request_unref);
-    self->last = lc_matrix_room_request_ref(request);
+    g_clear_pointer(&self->last, lc_matrix_backend_room_request_unref);
+    self->last = lc_matrix_backend_room_request_ref(request);
 
     task = g_task_new(self, cancellable, callback, user_data);
     {
@@ -158,7 +158,7 @@ fake_room_channel_finalize(GObject *object)
 {
     FakeRoomChannel *self = FAKE_ROOM_CHANNEL(object);
 
-    g_clear_pointer(&self->last, lc_matrix_room_request_unref);
+    g_clear_pointer(&self->last, lc_matrix_backend_room_request_unref);
     g_clear_error(&self->fail_with);
     g_strfreev(self->warnings);
     G_OBJECT_CLASS(fake_room_channel_parent_class)->finalize(object);
@@ -177,7 +177,7 @@ fake_room_channel_init(FakeRoomChannel *self)
 }
 
 /* ========================================================================= */
-/* 1. LcMatrixRoomRequest                                                    */
+/* 1. LcMatrixBackendRoomRequest                                              */
 /* ========================================================================= */
 
 static void
@@ -219,13 +219,13 @@ test_user_ids(void)
 
     for (i = 0; good[i] != NULL; i++) {
         g_test_message("good: %s", good[i]);
-        g_assert_true(lc_matrix_user_id_is_valid(good[i]));
+        g_assert_true(lc_matrix_backend_user_id_is_valid(good[i]));
     }
     for (i = 0; bad[i] != NULL; i++) {
         g_test_message("bad: %s", bad[i]);
-        g_assert_false(lc_matrix_user_id_is_valid(bad[i]));
+        g_assert_false(lc_matrix_backend_user_id_is_valid(bad[i]));
     }
-    g_assert_false(lc_matrix_user_id_is_valid(NULL));
+    g_assert_false(lc_matrix_backend_user_id_is_valid(NULL));
 
     /* 256 bytes is one more than the spec allows; 255 is fine. */
     {
@@ -233,20 +233,20 @@ test_user_ids(void)
 
         long_id = g_strdup_printf("@%s:example.org", local);
         g_assert_cmpuint(strlen(long_id), ==, 256);
-        g_assert_false(lc_matrix_user_id_is_valid(long_id));
+        g_assert_false(lc_matrix_backend_user_id_is_valid(long_id));
         g_free(long_id);
         local[242] = '\0';
         long_id = g_strdup_printf("@%s:example.org", local);
         g_assert_cmpuint(strlen(long_id), ==, 255);
-        g_assert_true(lc_matrix_user_id_is_valid(long_id));
+        g_assert_true(lc_matrix_backend_user_id_is_valid(long_id));
     }
 
-    g_assert_true(lc_matrix_room_id_is_valid("!abc:example.org"));
-    g_assert_true(lc_matrix_room_id_is_valid("!abcdefGHIJ012"));
-    g_assert_false(lc_matrix_room_id_is_valid("!"));
-    g_assert_false(lc_matrix_room_id_is_valid("!a b:example.org"));
-    g_assert_false(lc_matrix_room_id_is_valid("#a:example.org"));
-    g_assert_false(lc_matrix_room_id_is_valid(NULL));
+    g_assert_true(lc_matrix_backend_room_id_is_valid("!abc:example.org"));
+    g_assert_true(lc_matrix_backend_room_id_is_valid("!abcdefGHIJ012"));
+    g_assert_false(lc_matrix_backend_room_id_is_valid("!"));
+    g_assert_false(lc_matrix_backend_room_id_is_valid("!a b:example.org"));
+    g_assert_false(lc_matrix_backend_room_id_is_valid("#a:example.org"));
+    g_assert_false(lc_matrix_backend_room_id_is_valid(NULL));
 }
 
 /* Between one and LC_MATRIX_ROOM_MAX_INVITEES, valid, none twice. */
@@ -254,7 +254,7 @@ static void
 test_invitee_cap(void)
 {
     g_autoptr(GPtrArray) ids = g_ptr_array_new_with_free_func(g_free);
-    g_autoptr(LcMatrixRoomRequest) request = NULL;
+    g_autoptr(LcMatrixBackendRoomRequest) request = NULL;
     g_autoptr(GError) error = NULL;
     static const gchar * const none[] = { NULL };
     static const gchar * const twice[] = {
@@ -270,42 +270,42 @@ test_invitee_cap(void)
     g_ptr_array_add(ids, NULL);
 
     /* Exactly the cap: accepted. */
-    request = lc_matrix_room_request_new((const gchar * const *)ids->pdata,
+    request = lc_matrix_backend_room_request_new((const gchar * const *)ids->pdata,
                                          &error);
     g_assert_no_error(error);
     g_assert_nonnull(request);
-    g_assert_cmpuint(g_strv_length((GStrv)lc_matrix_room_request_get_invitees(
+    g_assert_cmpuint(g_strv_length((GStrv)lc_matrix_backend_room_request_get_invitees(
                          request)), ==, LC_MATRIX_ROOM_MAX_INVITEES);
-    g_clear_pointer(&request, lc_matrix_room_request_unref);
+    g_clear_pointer(&request, lc_matrix_backend_room_request_unref);
 
     /* One more: refused, naming the cap. */
     g_ptr_array_index(ids, LC_MATRIX_ROOM_MAX_INVITEES) =
         g_strdup("@one-more:example.org");
     g_ptr_array_add(ids, NULL);
-    request = lc_matrix_room_request_new((const gchar * const *)ids->pdata,
+    request = lc_matrix_backend_room_request_new((const gchar * const *)ids->pdata,
                                          &error);
     g_assert_null(request);
     g_assert_error(error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT);
     g_assert_nonnull(strstr(error->message, "at most 20"));
     g_clear_error(&error);
 
-    request = lc_matrix_room_request_new(none, &error);
+    request = lc_matrix_backend_room_request_new(none, &error);
     g_assert_null(request);
     g_assert_error(error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT);
     g_clear_error(&error);
 
-    request = lc_matrix_room_request_new(NULL, &error);
+    request = lc_matrix_backend_room_request_new(NULL, &error);
     g_assert_null(request);
     g_assert_error(error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT);
     g_clear_error(&error);
 
-    request = lc_matrix_room_request_new(twice, &error);
+    request = lc_matrix_backend_room_request_new(twice, &error);
     g_assert_null(request);
     g_assert_error(error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT);
     g_assert_nonnull(strstr(error->message, "invitees[2]"));
     g_clear_error(&error);
 
-    request = lc_matrix_room_request_new(invalid, &error);
+    request = lc_matrix_backend_room_request_new(invalid, &error);
     g_assert_null(request);
     g_assert_error(error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT);
     g_assert_nonnull(strstr(error->message, "invitees[1]"));
@@ -316,82 +316,82 @@ static void
 test_request_defaults(void)
 {
     static const gchar * const one[] = { "@alice:example.org", NULL };
-    g_autoptr(LcMatrixRoomRequest) request = NULL;
+    g_autoptr(LcMatrixBackendRoomRequest) request = NULL;
     g_autoptr(GError) error = NULL;
 
-    request = lc_matrix_room_request_new(one, &error);
+    request = lc_matrix_backend_room_request_new(one, &error);
     g_assert_no_error(error);
-    g_assert_true(lc_matrix_room_request_get_encrypted(request));
-    g_assert_false(lc_matrix_room_request_get_direct(request));
-    g_assert_null(lc_matrix_room_request_get_name(request));
-    g_assert_null(lc_matrix_room_request_get_topic(request));
-    g_assert_null(lc_matrix_room_request_get_parent_space(request));
+    g_assert_true(lc_matrix_backend_room_request_get_encrypted(request));
+    g_assert_false(lc_matrix_backend_room_request_get_direct(request));
+    g_assert_null(lc_matrix_backend_room_request_get_name(request));
+    g_assert_null(lc_matrix_backend_room_request_get_topic(request));
+    g_assert_null(lc_matrix_backend_room_request_get_parent_space(request));
 
-    lc_matrix_room_request_set_encrypted(request, FALSE);
-    g_assert_false(lc_matrix_room_request_get_encrypted(request));
-    lc_matrix_room_request_set_direct(request, TRUE);
-    g_assert_true(lc_matrix_room_request_get_direct(request));
+    lc_matrix_backend_room_request_set_encrypted(request, FALSE);
+    g_assert_false(lc_matrix_backend_room_request_get_encrypted(request));
+    lc_matrix_backend_room_request_set_direct(request, TRUE);
+    g_assert_true(lc_matrix_backend_room_request_get_direct(request));
 }
 
 static void
 test_request_text(void)
 {
     static const gchar * const one[] = { "@alice:example.org", NULL };
-    g_autoptr(LcMatrixRoomRequest) request = NULL;
+    g_autoptr(LcMatrixBackendRoomRequest) request = NULL;
     g_autoptr(GError) error = NULL;
     g_autofree gchar *long_name = g_strnfill(LC_MATRIX_ROOM_MAX_NAME_LEN + 1,
                                              'n');
     g_autofree gchar *long_topic = g_strnfill(LC_MATRIX_ROOM_MAX_TOPIC_LEN + 1,
                                               't');
 
-    request = lc_matrix_room_request_new(one, &error);
+    request = lc_matrix_backend_room_request_new(one, &error);
     g_assert_no_error(error);
 
-    g_assert_true(lc_matrix_room_request_set_name(request, "Grill \xf0\x9f\x94\xa5",
+    g_assert_true(lc_matrix_backend_room_request_set_name(request, "Grill \xf0\x9f\x94\xa5",
                                                   &error));
     g_assert_no_error(error);
-    g_assert_cmpstr(lc_matrix_room_request_get_name(request), ==,
+    g_assert_cmpstr(lc_matrix_backend_room_request_get_name(request), ==,
                     "Grill \xf0\x9f\x94\xa5");
 
     /* Refused, and the earlier value kept. */
-    g_assert_false(lc_matrix_room_request_set_name(request, "a\nb", &error));
+    g_assert_false(lc_matrix_backend_room_request_set_name(request, "a\nb", &error));
     g_assert_error(error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT);
     g_clear_error(&error);
-    g_assert_false(lc_matrix_room_request_set_name(request, "", &error));
+    g_assert_false(lc_matrix_backend_room_request_set_name(request, "", &error));
     g_clear_error(&error);
-    g_assert_false(lc_matrix_room_request_set_name(request, long_name, &error));
+    g_assert_false(lc_matrix_backend_room_request_set_name(request, long_name, &error));
     g_clear_error(&error);
-    g_assert_false(lc_matrix_room_request_set_name(request, "bad \xff", &error));
+    g_assert_false(lc_matrix_backend_room_request_set_name(request, "bad \xff", &error));
     g_clear_error(&error);
-    g_assert_cmpstr(lc_matrix_room_request_get_name(request), ==,
+    g_assert_cmpstr(lc_matrix_backend_room_request_get_name(request), ==,
                     "Grill \xf0\x9f\x94\xa5");
 
     /* A topic may have lines; not escapes or overlong text. */
-    g_assert_true(lc_matrix_room_request_set_topic(request, "one\n\ttwo",
+    g_assert_true(lc_matrix_backend_room_request_set_topic(request, "one\n\ttwo",
                                                    &error));
     g_assert_no_error(error);
-    g_assert_false(lc_matrix_room_request_set_topic(request, "\x1b[31m",
+    g_assert_false(lc_matrix_backend_room_request_set_topic(request, "\x1b[31m",
                                                     &error));
     g_clear_error(&error);
-    g_assert_false(lc_matrix_room_request_set_topic(request, long_topic,
+    g_assert_false(lc_matrix_backend_room_request_set_topic(request, long_topic,
                                                     &error));
     g_clear_error(&error);
-    g_assert_cmpstr(lc_matrix_room_request_get_topic(request), ==,
+    g_assert_cmpstr(lc_matrix_backend_room_request_get_topic(request), ==,
                     "one\n\ttwo");
 
-    g_assert_true(lc_matrix_room_request_set_parent_space(
+    g_assert_true(lc_matrix_backend_room_request_set_parent_space(
                       request, "!space:example.org", &error));
     g_assert_no_error(error);
-    g_assert_false(lc_matrix_room_request_set_parent_space(
+    g_assert_false(lc_matrix_backend_room_request_set_parent_space(
                        request, "#space:example.org", &error));
     g_assert_error(error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT);
     g_clear_error(&error);
-    g_assert_cmpstr(lc_matrix_room_request_get_parent_space(request), ==,
+    g_assert_cmpstr(lc_matrix_backend_room_request_get_parent_space(request), ==,
                     "!space:example.org");
 
     /* NULL clears. */
-    g_assert_true(lc_matrix_room_request_set_name(request, NULL, &error));
-    g_assert_null(lc_matrix_room_request_get_name(request));
+    g_assert_true(lc_matrix_backend_room_request_set_name(request, NULL, &error));
+    g_assert_null(lc_matrix_backend_room_request_get_name(request));
 }
 
 /* ========================================================================= */
@@ -427,7 +427,7 @@ test_libsoup_unsupported(void)
     static const gchar * const one[] = { "@alice:example.org", NULL };
     g_autoptr(LcConfig) config = lc_config_new();
     g_autoptr(LcChannel) channel = NULL;
-    g_autoptr(LcMatrixRoomRequest) request = NULL;
+    g_autoptr(LcMatrixBackendRoomRequest) request = NULL;
     g_autoptr(GAsyncResult) result = NULL;
     g_autoptr(GError) error = NULL;
     g_auto(GStrv) warnings = NULL;
@@ -442,7 +442,7 @@ test_libsoup_unsupported(void)
     g_assert_no_error(error);
     g_assert_true(LC_IS_MATRIX_CHANNEL(channel));
 
-    request = lc_matrix_room_request_new(one, &error);
+    request = lc_matrix_backend_room_request_new(one, &error);
     lc_matrix_backend_create_room_async(LC_MATRIX_BACKEND(channel), request,
                                         NULL, on_async_result, &result);
     while (result == NULL)
@@ -775,7 +775,7 @@ static void
 test_rest_create(void)
 {
     Fixture *f = fixture_setup(LC_ROUTING_MODE_SENDER_ROOM);
-    LcMatrixRoomRequest *seen;
+    LcMatrixBackendRoomRequest *seen;
     JsonArray *keys;
     Resp r;
 
@@ -801,10 +801,10 @@ test_rest_create(void)
 
     g_assert_cmpuint(f->fake->calls, ==, 1);
     seen = f->fake->last;
-    g_assert_true(lc_matrix_room_request_get_encrypted(seen));
-    g_assert_false(lc_matrix_room_request_get_direct(seen));
-    g_assert_cmpstr(lc_matrix_room_request_get_name(seen), ==, "Grill");
-    g_assert_cmpuint(g_strv_length((GStrv)lc_matrix_room_request_get_invitees(
+    g_assert_true(lc_matrix_backend_room_request_get_encrypted(seen));
+    g_assert_false(lc_matrix_backend_room_request_get_direct(seen));
+    g_assert_cmpstr(lc_matrix_backend_room_request_get_name(seen), ==, "Grill");
+    g_assert_cmpuint(g_strv_length((GStrv)lc_matrix_backend_room_request_get_invitees(
                          seen)), ==, 2);
 
     /* Plaintext only when asked in so many words; the rest passes. */
@@ -816,12 +816,12 @@ test_rest_create(void)
     g_assert_cmpuint(r.status, ==, 200);
     resp_clear(&r);
     seen = f->fake->last;
-    g_assert_false(lc_matrix_room_request_get_encrypted(seen));
-    g_assert_true(lc_matrix_room_request_get_direct(seen));
-    g_assert_cmpstr(lc_matrix_room_request_get_topic(seen), ==, "t");
-    g_assert_cmpstr(lc_matrix_room_request_get_parent_space(seen), ==,
+    g_assert_false(lc_matrix_backend_room_request_get_encrypted(seen));
+    g_assert_true(lc_matrix_backend_room_request_get_direct(seen));
+    g_assert_cmpstr(lc_matrix_backend_room_request_get_topic(seen), ==, "t");
+    g_assert_cmpstr(lc_matrix_backend_room_request_get_parent_space(seen), ==,
                     "!sp:example.org");
-    g_assert_null(lc_matrix_room_request_get_name(seen));
+    g_assert_null(lc_matrix_backend_room_request_get_name(seen));
 
     /* encrypted: true is the same as leaving it out. */
     r = post_rooms(f, "creatorsecret",
@@ -829,7 +829,7 @@ test_rest_create(void)
                    "\"encrypted\":true}");
     g_assert_cmpuint(r.status, ==, 200);
     resp_clear(&r);
-    g_assert_true(lc_matrix_room_request_get_encrypted(f->fake->last));
+    g_assert_true(lc_matrix_backend_room_request_get_encrypted(f->fake->last));
 
     fixture_teardown(f);
 }

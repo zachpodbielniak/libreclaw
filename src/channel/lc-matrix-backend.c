@@ -143,7 +143,7 @@ is_server_name(const gchar *server)
 }
 
 gboolean
-lc_matrix_user_id_is_valid(const gchar *user_id)
+lc_matrix_backend_user_id_is_valid(const gchar *user_id)
 {
     const gchar *colon;
     const gchar *p;
@@ -167,7 +167,7 @@ lc_matrix_user_id_is_valid(const gchar *user_id)
 }
 
 gboolean
-lc_matrix_room_id_is_valid(const gchar *room_id)
+lc_matrix_backend_room_id_is_valid(const gchar *room_id)
 {
     const gchar *p;
     gsize len;
@@ -184,10 +184,10 @@ lc_matrix_room_id_is_valid(const gchar *room_id)
 }
 
 /* ========================================================================= */
-/* LcMatrixRoomRequest                                                       */
+/* LcMatrixBackendRoomRequest                                                 */
 /* ========================================================================= */
 
-struct _LcMatrixRoomRequest
+struct _LcMatrixBackendRoomRequest
 {
     gint      ref_count;
     GStrv     invitees;
@@ -198,9 +198,9 @@ struct _LcMatrixRoomRequest
     gchar    *parent_space;
 };
 
-G_DEFINE_BOXED_TYPE(LcMatrixRoomRequest, lc_matrix_room_request,
-                    lc_matrix_room_request_ref,
-                    lc_matrix_room_request_unref)
+G_DEFINE_BOXED_TYPE(LcMatrixBackendRoomRequest, lc_matrix_backend_room_request,
+                    lc_matrix_backend_room_request_ref,
+                    lc_matrix_backend_room_request_unref)
 
 /*
  * clean_text:
@@ -232,12 +232,12 @@ clean_text(
     return TRUE;
 }
 
-LcMatrixRoomRequest *
-lc_matrix_room_request_new(
+LcMatrixBackendRoomRequest *
+lc_matrix_backend_room_request_new(
     const gchar * const *invitees,
     GError             **error
 ){
-    LcMatrixRoomRequest *self;
+    LcMatrixBackendRoomRequest *self;
     guint n;
     guint i;
     guint j;
@@ -267,7 +267,7 @@ lc_matrix_room_request_new(
 
     /* Every id well formed, and none twice. */
     for (i = 0; i < n; i++) {
-        if (!lc_matrix_user_id_is_valid(invitees[i])) {
+        if (!lc_matrix_backend_user_id_is_valid(invitees[i])) {
             g_set_error(error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT,
                         "invitees[%u]: not a Matrix user id "
                         "(@localpart:server)", i);
@@ -283,15 +283,15 @@ lc_matrix_room_request_new(
         }
     }
 
-    self = g_new0(LcMatrixRoomRequest, 1);
+    self = g_new0(LcMatrixBackendRoomRequest, 1);
     self->ref_count = 1;
     self->invitees = g_strdupv((gchar **)invitees);
     self->encrypted = TRUE;
     return self;
 }
 
-LcMatrixRoomRequest *
-lc_matrix_room_request_ref(LcMatrixRoomRequest *self)
+LcMatrixBackendRoomRequest *
+lc_matrix_backend_room_request_ref(LcMatrixBackendRoomRequest *self)
 {
     g_return_val_if_fail(self != NULL, NULL);
 
@@ -300,7 +300,7 @@ lc_matrix_room_request_ref(LcMatrixRoomRequest *self)
 }
 
 void
-lc_matrix_room_request_unref(LcMatrixRoomRequest *self)
+lc_matrix_backend_room_request_unref(LcMatrixBackendRoomRequest *self)
 {
     g_return_if_fail(self != NULL);
 
@@ -314,8 +314,8 @@ lc_matrix_room_request_unref(LcMatrixRoomRequest *self)
 }
 
 gboolean
-lc_matrix_room_request_set_name(
-    LcMatrixRoomRequest *self,
+lc_matrix_backend_room_request_set_name(
+    LcMatrixBackendRoomRequest *self,
     const gchar         *name,
     GError             **error
 ){
@@ -333,8 +333,8 @@ lc_matrix_room_request_set_name(
 }
 
 gboolean
-lc_matrix_room_request_set_topic(
-    LcMatrixRoomRequest *self,
+lc_matrix_backend_room_request_set_topic(
+    LcMatrixBackendRoomRequest *self,
     const gchar         *topic,
     GError             **error
 ){
@@ -355,8 +355,8 @@ lc_matrix_room_request_set_topic(
 }
 
 void
-lc_matrix_room_request_set_encrypted(
-    LcMatrixRoomRequest *self,
+lc_matrix_backend_room_request_set_encrypted(
+    LcMatrixBackendRoomRequest *self,
     gboolean             encrypted
 ){
     g_return_if_fail(self != NULL);
@@ -365,8 +365,8 @@ lc_matrix_room_request_set_encrypted(
 }
 
 void
-lc_matrix_room_request_set_direct(
-    LcMatrixRoomRequest *self,
+lc_matrix_backend_room_request_set_direct(
+    LcMatrixBackendRoomRequest *self,
     gboolean             is_direct
 ){
     g_return_if_fail(self != NULL);
@@ -375,14 +375,14 @@ lc_matrix_room_request_set_direct(
 }
 
 gboolean
-lc_matrix_room_request_set_parent_space(
-    LcMatrixRoomRequest *self,
+lc_matrix_backend_room_request_set_parent_space(
+    LcMatrixBackendRoomRequest *self,
     const gchar         *space_id,
     GError             **error
 ){
     g_return_val_if_fail(self != NULL, FALSE);
 
-    if (space_id != NULL && !lc_matrix_room_id_is_valid(space_id)) {
+    if (space_id != NULL && !lc_matrix_backend_room_id_is_valid(space_id)) {
         g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT,
                             "parent_space: not a Matrix room id (!opaque)");
         return FALSE;
@@ -393,7 +393,7 @@ lc_matrix_room_request_set_parent_space(
 }
 
 const gchar * const *
-lc_matrix_room_request_get_invitees(LcMatrixRoomRequest *self)
+lc_matrix_backend_room_request_get_invitees(LcMatrixBackendRoomRequest *self)
 {
     g_return_val_if_fail(self != NULL, NULL);
 
@@ -401,7 +401,7 @@ lc_matrix_room_request_get_invitees(LcMatrixRoomRequest *self)
 }
 
 const gchar *
-lc_matrix_room_request_get_name(LcMatrixRoomRequest *self)
+lc_matrix_backend_room_request_get_name(LcMatrixBackendRoomRequest *self)
 {
     g_return_val_if_fail(self != NULL, NULL);
 
@@ -409,7 +409,7 @@ lc_matrix_room_request_get_name(LcMatrixRoomRequest *self)
 }
 
 const gchar *
-lc_matrix_room_request_get_topic(LcMatrixRoomRequest *self)
+lc_matrix_backend_room_request_get_topic(LcMatrixBackendRoomRequest *self)
 {
     g_return_val_if_fail(self != NULL, NULL);
 
@@ -417,7 +417,7 @@ lc_matrix_room_request_get_topic(LcMatrixRoomRequest *self)
 }
 
 gboolean
-lc_matrix_room_request_get_encrypted(LcMatrixRoomRequest *self)
+lc_matrix_backend_room_request_get_encrypted(LcMatrixBackendRoomRequest *self)
 {
     g_return_val_if_fail(self != NULL, TRUE);
 
@@ -425,7 +425,7 @@ lc_matrix_room_request_get_encrypted(LcMatrixRoomRequest *self)
 }
 
 gboolean
-lc_matrix_room_request_get_direct(LcMatrixRoomRequest *self)
+lc_matrix_backend_room_request_get_direct(LcMatrixBackendRoomRequest *self)
 {
     g_return_val_if_fail(self != NULL, FALSE);
 
@@ -433,7 +433,7 @@ lc_matrix_room_request_get_direct(LcMatrixRoomRequest *self)
 }
 
 const gchar *
-lc_matrix_room_request_get_parent_space(LcMatrixRoomRequest *self)
+lc_matrix_backend_room_request_get_parent_space(LcMatrixBackendRoomRequest *self)
 {
     g_return_val_if_fail(self != NULL, NULL);
 
@@ -493,7 +493,7 @@ lc_matrix_backend_apply_config(
 void
 lc_matrix_backend_create_room_async(
     LcMatrixBackend     *self,
-    LcMatrixRoomRequest *request,
+    LcMatrixBackendRoomRequest *request,
     GCancellable        *cancellable,
     GAsyncReadyCallback  callback,
     gpointer             user_data

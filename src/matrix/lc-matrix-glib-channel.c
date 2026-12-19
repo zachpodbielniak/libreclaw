@@ -6574,7 +6574,7 @@ backend_apply_config(
 typedef struct {
     LcMatrixGlibChannel *self;          /* ref */
     MatrixClient        *client;        /* ref */
-    LcMatrixRoomRequest *request;       /* ref */
+    LcMatrixBackendRoomRequest *request;       /* ref */
     gchar               *room_id;
     gchar               *server;        /* our server, for via */
     GPtrArray           *warnings;      /* gchar* */
@@ -6593,7 +6593,7 @@ create_room_free(gpointer data)
     lc_source_remove(cr->wait_id);
     g_clear_object(&cr->client);
     g_clear_object(&cr->self);
-    g_clear_pointer(&cr->request, lc_matrix_room_request_unref);
+    g_clear_pointer(&cr->request, lc_matrix_backend_room_request_unref);
     g_free(cr->room_id);
     g_free(cr->server);
     g_ptr_array_unref(cr->warnings);
@@ -6690,7 +6690,7 @@ create_room_mark_direct(GTask *task)
                                        current, l->data)));
     }
 
-    invitees = lc_matrix_room_request_get_invitees(cr->request);
+    invitees = lc_matrix_backend_room_request_get_invitees(cr->request);
     for (i = 0; invitees[i] != NULL; i++) {
         JsonArray *rooms = json_array_new();
         JsonNode *had = json_object_get_member(content, invitees[i]);
@@ -6769,7 +6769,7 @@ create_room_send_parent(
     /* This step's count is already taken (create_room_link_space()). */
     matrix_room_send_state_event_async(
         room, "m.space.parent",
-        lc_matrix_room_request_get_parent_space(cr->request), content,
+        lc_matrix_backend_room_request_get_parent_space(cr->request), content,
         g_task_get_cancellable(task), on_create_room_parent, task);
 }
 
@@ -6822,7 +6822,7 @@ create_room_link_space(GTask *task)
     MatrixRoom *space;
     MatrixRoom *room;
 
-    space_id = lc_matrix_room_request_get_parent_space(cr->request);
+    space_id = lc_matrix_backend_room_request_get_parent_space(cr->request);
     space = matrix_client_get_room(cr->client, space_id);
     if (space == NULL) {
         g_autoptr(GError) error = g_error_new(
@@ -6875,11 +6875,11 @@ on_create_room_created(
     }
 
     g_message("matrix-glib: created room %s (%u invited%s%s)", cr->room_id,
-              g_strv_length((GStrv)lc_matrix_room_request_get_invitees(
+              g_strv_length((GStrv)lc_matrix_backend_room_request_get_invitees(
                   cr->request)),
-              lc_matrix_room_request_get_direct(cr->request)
+              lc_matrix_backend_room_request_get_direct(cr->request)
                   ? ", direct" : "",
-              lc_matrix_room_request_get_encrypted(cr->request)
+              lc_matrix_backend_room_request_get_encrypted(cr->request)
                   ? ", encrypted" : ", NOT encrypted");
 
     /* Heard from now on, whatever channels.matrix.rooms lists. */
@@ -6888,9 +6888,9 @@ on_create_room_created(
     /* One count for this function, so no step can finish the task
      * before every step has started. */
     cr->pending = 1;
-    if (lc_matrix_room_request_get_direct(cr->request))
+    if (lc_matrix_backend_room_request_get_direct(cr->request))
         create_room_mark_direct(task);
-    if (lc_matrix_room_request_get_parent_space(cr->request) != NULL)
+    if (lc_matrix_backend_room_request_get_parent_space(cr->request) != NULL)
         create_room_link_space(task);
     create_room_step_done(task);
 }
@@ -6898,7 +6898,7 @@ on_create_room_created(
 static void
 backend_create_room_async(
     LcMatrixBackend     *backend,
-    LcMatrixRoomRequest *request,
+    LcMatrixBackendRoomRequest *request,
     GCancellable        *cancellable,
     GAsyncReadyCallback  callback,
     gpointer             user_data
@@ -6927,7 +6927,7 @@ backend_create_room_async(
     }
 
     /* Inviting ourselves is a homeserver error; say so plainly. */
-    invitees = lc_matrix_room_request_get_invitees(request);
+    invitees = lc_matrix_backend_room_request_get_invitees(request);
     for (i = 0; invitees[i] != NULL; i++) {
         if (g_strcmp0(invitees[i], self->user_id) == 0) {
             g_task_return_new_error(task, G_IO_ERROR,
@@ -6943,7 +6943,7 @@ backend_create_room_async(
      * before the room is made: finding out afterwards would leave a room
      * nobody asked for outside any space.
      */
-    space_id = lc_matrix_room_request_get_parent_space(request);
+    space_id = lc_matrix_backend_room_request_get_parent_space(request);
     if (space_id != NULL) {
         MatrixRoom *space = matrix_client_get_room(self->client, space_id);
 
@@ -6968,17 +6968,17 @@ backend_create_room_async(
     /* The request, built and checked again by matrix-glib. */
     options = matrix_create_room_options_new();
     matrix_create_room_options_set_name(
-        options, lc_matrix_room_request_get_name(request));
+        options, lc_matrix_backend_room_request_get_name(request));
     matrix_create_room_options_set_topic(
-        options, lc_matrix_room_request_get_topic(request));
+        options, lc_matrix_backend_room_request_get_topic(request));
     matrix_create_room_options_set_preset(
-        options, lc_matrix_room_request_get_direct(request)
+        options, lc_matrix_backend_room_request_get_direct(request)
                      ? MATRIX_ROOM_PRESET_TRUSTED_PRIVATE_CHAT
                      : MATRIX_ROOM_PRESET_PRIVATE_CHAT);
     matrix_create_room_options_set_encrypted(
-        options, lc_matrix_room_request_get_encrypted(request));
+        options, lc_matrix_backend_room_request_get_encrypted(request));
     matrix_create_room_options_set_is_direct(
-        options, lc_matrix_room_request_get_direct(request));
+        options, lc_matrix_backend_room_request_get_direct(request));
     matrix_create_room_options_set_published(options, FALSE);
     if (!matrix_create_room_options_set_invite(options, invitees, &error)) {
         g_task_return_new_error(task, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT,
@@ -6989,7 +6989,7 @@ backend_create_room_async(
     cr = g_new0(CreateRoom, 1);
     cr->self = g_object_ref(self);
     cr->client = g_object_ref(self->client);
-    cr->request = lc_matrix_room_request_ref(request);
+    cr->request = lc_matrix_backend_room_request_ref(request);
     cr->server = matrix_id_get_server_name(self->user_id);
     cr->warnings = g_ptr_array_new_with_free_func(g_free);
     g_task_set_task_data(task, cr, create_room_free);

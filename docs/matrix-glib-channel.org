@@ -179,7 +179,7 @@ An agent can make a Matrix room or a direct chat and invite people to it: =POST 
 
 ** The pieces
 
-- =LcMatrixRoomRequest= (liblc, =src/channel/lc-matrix-backend.h=): the room to make --- invitees, name, topic, =encrypted= (=TRUE= unless set otherwise), =is_direct=, parent space.  Every field is checked when it is set (=lc_matrix_user_id_is_valid()=, =lc_matrix_room_id_is_valid()=, the 20-invitee cap =LC_MATRIX_ROOM_MAX_INVITEES=, name and topic length and control characters), so a request that exists is one the channel may send.  The id rules are matrix-glib's, kept in liblc because liblc never links matrix-glib.
+- =LcMatrixBackendRoomRequest= (liblc, =src/channel/lc-matrix-backend.h=): the room to make --- invitees, name, topic, =encrypted= (=TRUE= unless set otherwise), =is_direct=, parent space.  Every field is checked when it is set (=lc_matrix_backend_user_id_is_valid()=, =lc_matrix_backend_room_id_is_valid()=, the 20-invitee cap =LC_MATRIX_ROOM_MAX_INVITEES=, name and topic length and control characters), so a request that exists is one the channel may send.  The id rules are matrix-glib's, kept in liblc because liblc never links matrix-glib.
 - =lc_matrix_backend_create_room_async()= / =_finish()=: two vfuncs on =LcMatrixBackend= (taken from its reserved slots, so the interface's size is unchanged).  They do no permission check: the caller is the gate, and the only caller is the REST endpoint behind =rooms.create=.
 - The channel's implementation (=backend_create_room_async()= in =src/matrix/lc-matrix-glib-channel.c=).
 

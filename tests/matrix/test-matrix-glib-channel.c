@@ -6096,7 +6096,7 @@ on_room_created(
 static gchar *
 create_room(
     Fx                   *fx,
-    LcMatrixRoomRequest  *request,
+    LcMatrixBackendRoomRequest  *request,
     GStrv                *out_warnings,
     GError              **error
 ){
@@ -6113,12 +6113,12 @@ create_room(
     return room_id;
 }
 
-static LcMatrixRoomRequest *
+static LcMatrixBackendRoomRequest *
 request_for(const gchar *first, ...)
 {
     g_autoptr(GPtrArray) ids = g_ptr_array_new();
     g_autoptr(GError) error = NULL;
-    LcMatrixRoomRequest *request;
+    LcMatrixBackendRoomRequest *request;
     const gchar *id;
     va_list ap;
 
@@ -6127,7 +6127,7 @@ request_for(const gchar *first, ...)
         g_ptr_array_add(ids, (gpointer)id);
     va_end(ap);
     g_ptr_array_add(ids, NULL);
-    request = lc_matrix_room_request_new((const gchar * const *)ids->pdata,
+    request = lc_matrix_backend_room_request_new((const gchar * const *)ids->pdata,
                                          &error);
     g_assert_no_error(error);
     return request;
@@ -6197,7 +6197,7 @@ test_create_room_encrypted_default(void)
 {
     CreateHs *hs = NULL;
     Fx *fx = create_fx(&hs);
-    g_autoptr(LcMatrixRoomRequest) request = NULL;
+    g_autoptr(LcMatrixBackendRoomRequest) request = NULL;
     g_autoptr(GError) error = NULL;
     g_autoptr(JsonObject) body = NULL;
     g_auto(GStrv) warnings = NULL;
@@ -6207,7 +6207,7 @@ test_create_room_encrypted_default(void)
 
     fx_connect(fx);
     request = request_for(ALICE, CAROL, NULL);
-    g_assert_true(lc_matrix_room_request_set_name(request, "Grill", &error));
+    g_assert_true(lc_matrix_backend_room_request_set_name(request, "Grill", &error));
     room_id = create_room(fx, request, &warnings, &error);
     g_assert_no_error(error);
     g_assert_cmpstr(room_id, ==, MADE_ROOM);
@@ -6246,14 +6246,14 @@ test_create_room_plaintext_when_asked(void)
 {
     CreateHs *hs = NULL;
     Fx *fx = create_fx(&hs);
-    g_autoptr(LcMatrixRoomRequest) request = NULL;
+    g_autoptr(LcMatrixBackendRoomRequest) request = NULL;
     g_autoptr(GError) error = NULL;
     g_autoptr(JsonObject) body = NULL;
     g_autofree gchar *room_id = NULL;
 
     fx_connect(fx);
     request = request_for(ALICE, NULL);
-    lc_matrix_room_request_set_encrypted(request, FALSE);
+    lc_matrix_backend_room_request_set_encrypted(request, FALSE);
     room_id = create_room(fx, request, NULL, &error);
     g_assert_no_error(error);
     g_assert_cmpstr(room_id, ==, MADE_ROOM);
@@ -6285,7 +6285,7 @@ test_create_room_direct(void)
 {
     CreateHs *hs = NULL;
     Fx *fx = create_fx(&hs);
-    g_autoptr(LcMatrixRoomRequest) request = NULL;
+    g_autoptr(LcMatrixBackendRoomRequest) request = NULL;
     g_autoptr(GError) error = NULL;
     g_autoptr(JsonObject) body = NULL;
     g_auto(GStrv) warnings = NULL;
@@ -6295,7 +6295,7 @@ test_create_room_direct(void)
 
     fx_connect(fx);
     request = request_for(ALICE, NULL);
-    lc_matrix_room_request_set_direct(request, TRUE);
+    lc_matrix_backend_room_request_set_direct(request, TRUE);
     room_id = create_room(fx, request, &warnings, &error);
     g_assert_no_error(error);
     g_assert_null(warnings);
@@ -6322,7 +6322,7 @@ test_create_room_in_space(void)
 {
     CreateHs *hs = NULL;
     Fx *fx = create_fx(&hs);
-    g_autoptr(LcMatrixRoomRequest) request = NULL;
+    g_autoptr(LcMatrixBackendRoomRequest) request = NULL;
     g_autoptr(GError) error = NULL;
     g_auto(GStrv) warnings = NULL;
     g_autofree gchar *room_id = NULL;
@@ -6333,7 +6333,7 @@ test_create_room_in_space(void)
     PUMP_UNTIL(matrix_client_get_room(lc_matrix_glib_channel_get_client(
                                           fx->bot), SPACE_ROOM) != NULL);
     request = request_for(ALICE, NULL);
-    g_assert_true(lc_matrix_room_request_set_parent_space(request, SPACE_ROOM,
+    g_assert_true(lc_matrix_backend_room_request_set_parent_space(request, SPACE_ROOM,
                                                           &error));
     room_id = create_room(fx, request, &warnings, &error);
     g_assert_no_error(error);
@@ -6363,7 +6363,7 @@ test_create_room_refusals(void)
 {
     CreateHs *hs = NULL;
     Fx *fx = create_fx(&hs);
-    g_autoptr(LcMatrixRoomRequest) request = NULL;
+    g_autoptr(LcMatrixBackendRoomRequest) request = NULL;
     g_autoptr(GError) error = NULL;
     gchar *room_id;
 
@@ -6373,7 +6373,7 @@ test_create_room_refusals(void)
     g_assert_null(room_id);
     g_assert_error(error, LC_ERROR, LC_ERROR_CHANNEL_CONNECTION);
     g_clear_error(&error);
-    g_clear_pointer(&request, lc_matrix_room_request_unref);
+    g_clear_pointer(&request, lc_matrix_backend_room_request_unref);
 
     fx_connect(fx);
     PUMP_UNTIL(matrix_client_get_room(lc_matrix_glib_channel_get_client(
@@ -6385,10 +6385,10 @@ test_create_room_refusals(void)
     g_assert_error(error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT);
     g_assert_nonnull(strstr(error->message, "own account"));
     g_clear_error(&error);
-    g_clear_pointer(&request, lc_matrix_room_request_unref);
+    g_clear_pointer(&request, lc_matrix_backend_room_request_unref);
 
     request = request_for(ALICE, NULL);
-    g_assert_true(lc_matrix_room_request_set_parent_space(
+    g_assert_true(lc_matrix_backend_room_request_set_parent_space(
                       request, "!elsewhere:example.org", NULL));
     room_id = create_room(fx, request, NULL, &error);
     g_assert_null(room_id);
@@ -6396,7 +6396,7 @@ test_create_room_refusals(void)
     g_assert_nonnull(strstr(error->message, "joined"));
     g_clear_error(&error);
 
-    g_assert_true(lc_matrix_room_request_set_parent_space(request, ROOM,
+    g_assert_true(lc_matrix_backend_room_request_set_parent_space(request, ROOM,
                                                           NULL));
     room_id = create_room(fx, request, NULL, &error);
     g_assert_null(room_id);
@@ -6408,7 +6408,7 @@ test_create_room_refusals(void)
     /* The homeserver says no. */
     allow_warnings();
     hs->fail = TRUE;
-    g_assert_true(lc_matrix_room_request_set_parent_space(request, NULL,
+    g_assert_true(lc_matrix_backend_room_request_set_parent_space(request, NULL,
                                                           NULL));
     room_id = create_room(fx, request, NULL, &error);
     g_assert_null(room_id);

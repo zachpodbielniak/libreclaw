@@ -56,7 +56,7 @@ G_DECLARE_INTERFACE(LcMatrixBackend, lc_matrix_backend, LC, MATRIX_BACKEND, GObj
 #define LC_MATRIX_ROOM_MAX_TOPIC_LEN (1024)
 
 /**
- * LcMatrixRoomRequest:
+ * LcMatrixBackendRoomRequest:
  *
  * A room or direct chat to create: who is invited, its name and topic,
  * whether it is encrypted (by default it is), whether it is a direct
@@ -66,14 +66,15 @@ G_DECLARE_INTERFACE(LcMatrixBackend, lc_matrix_backend, LC, MATRIX_BACKEND, GObj
  *
  * Since: 0.43.0
  */
-typedef struct _LcMatrixRoomRequest LcMatrixRoomRequest;
+typedef struct _LcMatrixBackendRoomRequest LcMatrixBackendRoomRequest;
 
-#define LC_TYPE_MATRIX_ROOM_REQUEST (lc_matrix_room_request_get_type())
+#define LC_TYPE_MATRIX_BACKEND_ROOM_REQUEST \
+    (lc_matrix_backend_room_request_get_type())
 
-GType lc_matrix_room_request_get_type(void) G_GNUC_CONST;
+GType lc_matrix_backend_room_request_get_type(void) G_GNUC_CONST;
 
 /**
- * lc_matrix_user_id_is_valid:
+ * lc_matrix_backend_user_id_is_valid:
  * @user_id: (nullable): a candidate Matrix user id
  *
  * Checks `@localpart:server`: at most 255 bytes, a non-empty localpart
@@ -87,10 +88,10 @@ GType lc_matrix_room_request_get_type(void) G_GNUC_CONST;
  * Since: 0.43.0
  */
 gboolean
-lc_matrix_user_id_is_valid(const gchar *user_id);
+lc_matrix_backend_user_id_is_valid(const gchar *user_id);
 
 /**
- * lc_matrix_room_id_is_valid:
+ * lc_matrix_backend_room_id_is_valid:
  * @room_id: (nullable): a candidate Matrix room id
  *
  * Checks `!opaque` (with or without a `:server` suffix): at most 255
@@ -101,10 +102,10 @@ lc_matrix_user_id_is_valid(const gchar *user_id);
  * Since: 0.43.0
  */
 gboolean
-lc_matrix_room_id_is_valid(const gchar *room_id);
+lc_matrix_backend_room_id_is_valid(const gchar *room_id);
 
 /**
- * lc_matrix_room_request_new:
+ * lc_matrix_backend_room_request_new:
  * @invitees: (array zero-terminated=1): the people to invite
  * @error: return location for a #GError
  *
@@ -118,37 +119,37 @@ lc_matrix_room_id_is_valid(const gchar *room_id);
  *
  * Since: 0.43.0
  */
-LcMatrixRoomRequest *
-lc_matrix_room_request_new(
+LcMatrixBackendRoomRequest *
+lc_matrix_backend_room_request_new(
     const gchar * const *invitees,
     GError             **error
 );
 
 /**
- * lc_matrix_room_request_ref:
- * @self: an #LcMatrixRoomRequest
+ * lc_matrix_backend_room_request_ref:
+ * @self: an #LcMatrixBackendRoomRequest
  *
  * Returns: (transfer full): @self
  *
  * Since: 0.43.0
  */
-LcMatrixRoomRequest *
-lc_matrix_room_request_ref(LcMatrixRoomRequest *self);
+LcMatrixBackendRoomRequest *
+lc_matrix_backend_room_request_ref(LcMatrixBackendRoomRequest *self);
 
 /**
- * lc_matrix_room_request_unref:
- * @self: (transfer full): an #LcMatrixRoomRequest
+ * lc_matrix_backend_room_request_unref:
+ * @self: (transfer full): an #LcMatrixBackendRoomRequest
  *
  * Drops a reference; frees @self with the last one.
  *
  * Since: 0.43.0
  */
 void
-lc_matrix_room_request_unref(LcMatrixRoomRequest *self);
+lc_matrix_backend_room_request_unref(LcMatrixBackendRoomRequest *self);
 
 /**
- * lc_matrix_room_request_set_name:
- * @self: an #LcMatrixRoomRequest
+ * lc_matrix_backend_room_request_set_name:
+ * @self: an #LcMatrixBackendRoomRequest
  * @name: (nullable): the room name, or %NULL for none
  * @error: return location for a #GError
  *
@@ -161,15 +162,15 @@ lc_matrix_room_request_unref(LcMatrixRoomRequest *self);
  * Since: 0.43.0
  */
 gboolean
-lc_matrix_room_request_set_name(
-    LcMatrixRoomRequest *self,
+lc_matrix_backend_room_request_set_name(
+    LcMatrixBackendRoomRequest *self,
     const gchar         *name,
     GError             **error
 );
 
 /**
- * lc_matrix_room_request_set_topic:
- * @self: an #LcMatrixRoomRequest
+ * lc_matrix_backend_room_request_set_topic:
+ * @self: an #LcMatrixBackendRoomRequest
  * @topic: (nullable): the topic, or %NULL for none
  * @error: return location for a #GError
  *
@@ -182,15 +183,15 @@ lc_matrix_room_request_set_name(
  * Since: 0.43.0
  */
 gboolean
-lc_matrix_room_request_set_topic(
-    LcMatrixRoomRequest *self,
+lc_matrix_backend_room_request_set_topic(
+    LcMatrixBackendRoomRequest *self,
     const gchar         *topic,
     GError             **error
 );
 
 /**
- * lc_matrix_room_request_set_encrypted:
- * @self: an #LcMatrixRoomRequest
+ * lc_matrix_backend_room_request_set_encrypted:
+ * @self: an #LcMatrixBackendRoomRequest
  * @encrypted: whether the room starts end-to-end encrypted
  *
  * %TRUE unless this is called with %FALSE.
@@ -198,14 +199,14 @@ lc_matrix_room_request_set_topic(
  * Since: 0.43.0
  */
 void
-lc_matrix_room_request_set_encrypted(
-    LcMatrixRoomRequest *self,
+lc_matrix_backend_room_request_set_encrypted(
+    LcMatrixBackendRoomRequest *self,
     gboolean             encrypted
 );
 
 /**
- * lc_matrix_room_request_set_direct:
- * @self: an #LcMatrixRoomRequest
+ * lc_matrix_backend_room_request_set_direct:
+ * @self: an #LcMatrixBackendRoomRequest
  * @is_direct: whether the room is a direct chat
  *
  * A direct chat is created with the `trusted_private_chat` preset and
@@ -215,14 +216,14 @@ lc_matrix_room_request_set_encrypted(
  * Since: 0.43.0
  */
 void
-lc_matrix_room_request_set_direct(
-    LcMatrixRoomRequest *self,
+lc_matrix_backend_room_request_set_direct(
+    LcMatrixBackendRoomRequest *self,
     gboolean             is_direct
 );
 
 /**
- * lc_matrix_room_request_set_parent_space:
- * @self: an #LcMatrixRoomRequest
+ * lc_matrix_backend_room_request_set_parent_space:
+ * @self: an #LcMatrixBackendRoomRequest
  * @space_id: (nullable): the space the room belongs to, or %NULL
  * @error: return location for a #GError
  *
@@ -235,79 +236,80 @@ lc_matrix_room_request_set_direct(
  * Since: 0.43.0
  */
 gboolean
-lc_matrix_room_request_set_parent_space(
-    LcMatrixRoomRequest *self,
+lc_matrix_backend_room_request_set_parent_space(
+    LcMatrixBackendRoomRequest *self,
     const gchar         *space_id,
     GError             **error
 );
 
 /**
- * lc_matrix_room_request_get_invitees:
- * @self: an #LcMatrixRoomRequest
+ * lc_matrix_backend_room_request_get_invitees:
+ * @self: an #LcMatrixBackendRoomRequest
  *
  * Returns: (transfer none) (array zero-terminated=1): the invitees
  *
  * Since: 0.43.0
  */
 const gchar * const *
-lc_matrix_room_request_get_invitees(LcMatrixRoomRequest *self);
+lc_matrix_backend_room_request_get_invitees(LcMatrixBackendRoomRequest *self);
 
 /**
- * lc_matrix_room_request_get_name:
- * @self: an #LcMatrixRoomRequest
+ * lc_matrix_backend_room_request_get_name:
+ * @self: an #LcMatrixBackendRoomRequest
  *
  * Returns: (transfer none) (nullable): the room name
  *
  * Since: 0.43.0
  */
 const gchar *
-lc_matrix_room_request_get_name(LcMatrixRoomRequest *self);
+lc_matrix_backend_room_request_get_name(LcMatrixBackendRoomRequest *self);
 
 /**
- * lc_matrix_room_request_get_topic:
- * @self: an #LcMatrixRoomRequest
+ * lc_matrix_backend_room_request_get_topic:
+ * @self: an #LcMatrixBackendRoomRequest
  *
  * Returns: (transfer none) (nullable): the topic
  *
  * Since: 0.43.0
  */
 const gchar *
-lc_matrix_room_request_get_topic(LcMatrixRoomRequest *self);
+lc_matrix_backend_room_request_get_topic(LcMatrixBackendRoomRequest *self);
 
 /**
- * lc_matrix_room_request_get_encrypted:
- * @self: an #LcMatrixRoomRequest
+ * lc_matrix_backend_room_request_get_encrypted:
+ * @self: an #LcMatrixBackendRoomRequest
  *
  * Returns: whether the room starts encrypted
  *
  * Since: 0.43.0
  */
 gboolean
-lc_matrix_room_request_get_encrypted(LcMatrixRoomRequest *self);
+lc_matrix_backend_room_request_get_encrypted(LcMatrixBackendRoomRequest *self);
 
 /**
- * lc_matrix_room_request_get_direct:
- * @self: an #LcMatrixRoomRequest
+ * lc_matrix_backend_room_request_get_direct:
+ * @self: an #LcMatrixBackendRoomRequest
  *
  * Returns: whether the room is a direct chat
  *
  * Since: 0.43.0
  */
 gboolean
-lc_matrix_room_request_get_direct(LcMatrixRoomRequest *self);
+lc_matrix_backend_room_request_get_direct(LcMatrixBackendRoomRequest *self);
 
 /**
- * lc_matrix_room_request_get_parent_space:
- * @self: an #LcMatrixRoomRequest
+ * lc_matrix_backend_room_request_get_parent_space:
+ * @self: an #LcMatrixBackendRoomRequest
  *
  * Returns: (transfer none) (nullable): the parent space's id
  *
  * Since: 0.43.0
  */
 const gchar *
-lc_matrix_room_request_get_parent_space(LcMatrixRoomRequest *self);
+lc_matrix_backend_room_request_get_parent_space(LcMatrixBackendRoomRequest *self);
 
-G_DEFINE_AUTOPTR_CLEANUP_FUNC(LcMatrixRoomRequest, lc_matrix_room_request_unref)
+G_DEFINE_AUTOPTR_CLEANUP_FUNC(LcMatrixBackendRoomRequest,
+                              lc_matrix_backend_room_request_unref)
 
 /**
  * LcMatrixBackendInterface:
@@ -338,7 +340,7 @@ struct _LcMatrixBackendInterface {
     void          (*apply_config)             (LcMatrixBackend *self,
                                                LcConfig        *config);
     void          (*create_room_async)        (LcMatrixBackend     *self,
-                                               LcMatrixRoomRequest *request,
+                                               LcMatrixBackendRoomRequest *request,
                                                GCancellable        *cancellable,
                                                GAsyncReadyCallback  callback,
                                                gpointer             user_data);
@@ -436,7 +438,7 @@ lc_matrix_backend_apply_config(
 void
 lc_matrix_backend_create_room_async(
     LcMatrixBackend     *self,
-    LcMatrixRoomRequest *request,
+    LcMatrixBackendRoomRequest *request,
     GCancellable        *cancellable,
     GAsyncReadyCallback  callback,
     gpointer             user_data

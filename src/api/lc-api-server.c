@@ -3395,11 +3395,11 @@ rooms_member_bool(
  *
  * The request a body describes, every member checked: no member it does
  * not know (a misspelt "encrypted" must not quietly mean the default),
- * no wrong type, and the request's own rules (lc_matrix_room_request_new()
+ * no wrong type, and the request's own rules (lc_matrix_backend_room_request_new()
  * and its setters).  %G_IO_ERROR_INVALID_ARGUMENT naming the member
  * otherwise.
  */
-static LcMatrixRoomRequest *
+static LcMatrixBackendRoomRequest *
 rooms_request_from_json(
     JsonObject   *obj,
     const gchar **out_channel,
@@ -3409,7 +3409,7 @@ rooms_request_from_json(
         "channel", "invitees", "name", "topic", "encrypted", "is_direct",
         "parent_space", NULL
     };
-    g_autoptr(LcMatrixRoomRequest) request = NULL;
+    g_autoptr(LcMatrixBackendRoomRequest) request = NULL;
     g_autoptr(GList) members = NULL;
     g_autofree const gchar **ids = NULL;
     JsonNode *node;
@@ -3462,27 +3462,27 @@ rooms_request_from_json(
         }
         ids[i] = json_node_get_string(element);
     }
-    request = lc_matrix_room_request_new(ids, error);
+    request = lc_matrix_backend_room_request_new(ids, error);
     if (request == NULL)
         return NULL;
 
     if (!rooms_member_string(obj, "name", &text, error) ||
-        !lc_matrix_room_request_set_name(request, text, error))
+        !lc_matrix_backend_room_request_set_name(request, text, error))
         return NULL;
     if (!rooms_member_string(obj, "topic", &text, error) ||
-        !lc_matrix_room_request_set_topic(request, text, error))
+        !lc_matrix_backend_room_request_set_topic(request, text, error))
         return NULL;
     if (!rooms_member_string(obj, "parent_space", &text, error) ||
-        !lc_matrix_room_request_set_parent_space(request, text, error))
+        !lc_matrix_backend_room_request_set_parent_space(request, text, error))
         return NULL;
 
     /* Encrypted unless the caller says false in so many words. */
     if (!rooms_member_bool(obj, "encrypted", TRUE, &flag, error))
         return NULL;
-    lc_matrix_room_request_set_encrypted(request, flag);
+    lc_matrix_backend_room_request_set_encrypted(request, flag);
     if (!rooms_member_bool(obj, "is_direct", FALSE, &flag, error))
         return NULL;
-    lc_matrix_room_request_set_direct(request, flag);
+    lc_matrix_backend_room_request_set_direct(request, flag);
 
     return g_steal_pointer(&request);
 }
@@ -3494,7 +3494,7 @@ handle_rooms_create(
     const LcApiKey    *ak
 ){
     g_autoptr(JsonParser) parser = NULL;
-    g_autoptr(LcMatrixRoomRequest) request = NULL;
+    g_autoptr(LcMatrixBackendRoomRequest) request = NULL;
     g_autoptr(GError) error = NULL;
     SoupMessageBody *body;
     JsonNode *root;
@@ -3543,7 +3543,7 @@ handle_rooms_create(
     ctx->msg = g_object_ref(msg);
     ctx->channel_id = g_strdup(channel_id);
     ctx->invitees = g_strdupv(
-        (GStrv)lc_matrix_room_request_get_invitees(request));
+        (GStrv)lc_matrix_backend_room_request_get_invitees(request));
     ctx->caller_session = g_strdup(lc_api_key_get_session_key(ak));
 
     g_message("api: key '%s' creates a room on '%s' inviting %u",
