@@ -308,4 +308,10 @@ void lc_matrix_glib_channel_test_set_decrypt_wait(guint ms);
  */
 void lc_matrix_glib_channel_test_set_create_wait(guint ms);
 
+/*
+ * Test seam, not API: the bound on the rooms this channel created and
+ * refused (0 restores the default, 4096) (VENTURE #478).
+ */
+void lc_matrix_glib_channel_test_set_room_map_max(guint max);
+
 G_END_DECLS

@@ -93,6 +93,10 @@ static guint decrypt_wait_ms = DECRYPT_WAIT_MS_DEFAULT;
 #define CREATE_ROOM_LINK_WAIT_MS   (30000)
 static guint create_wait_ms = CREATE_ROOM_LINK_WAIT_MS;
 
+/* The bound on created_rooms and refused_rooms: EVENT_MAP_MAX, as part A
+ * bounds its maps; a test lowers it. */
+static guint room_map_max = EVENT_MAP_MAX;
+
 static void lc_matrix_glib_channel_iface_init(LcChannelInterface *iface);
 static void lc_matrix_glib_channel_backend_init(LcMatrixBackendInterface *iface);
 static void lc_matrix_glib_channel_verifier_init(LcDeviceVerifierInterface *iface);
@@ -180,8 +184,14 @@ struct _LcMatrixGlibChannel
     GHashTable          *created_rooms;
     /* Rooms this channel created and refused (asked for encryption and
      * not encrypted, or never confirmed): never heard, whatever
-     * channels.matrix.rooms says, even when it is empty. */
+     * channels.matrix.rooms says, even when it is empty.  Bounded at
+     * EVENT_MAP_MAX (room_map_max) like part A's maps, but never emptied:
+     * forgetting a refusal would let the room be heard again, so once it
+     * is full (counting the creations in flight, rooms_creating) no new
+     * room is created.  created_rooms is emptied at the bound instead:
+     * forgetting a created room only narrows what is heard. */
     GHashTable          *refused_rooms;
+    guint                rooms_creating;
 
     /* room id -> GUINT: bot messages in a row answered (admit_sender). */
     GHashTable          *bot_runs;
@@ -2978,6 +2988,29 @@ upgrade_consider(
 
     old_esc = lc_verification_escape(old_id);
     new_esc = lc_verification_escape(replacement);
+
+    /*
+     * A room the agent created (#478) is not followed: its terms -- heard
+     * past the room list, from its invitees only -- were given for the
+     * room the agent made, whose invitations it chose.  The replacement's
+     * membership is whoever upgraded it, so carrying the invitee set or
+     * the hearing over would widen what the agent hears; joining it would
+     * make the agent a member of a room it then would not hear.  The
+     * conversation stops at the old room, which is still heard on its
+     * terms.  Said once (upgrade_refused).
+     */
+    if (g_hash_table_contains(self->created_rooms, old_id) ||
+        g_hash_table_contains(self->refused_rooms, old_id)) {
+        if (!g_hash_table_contains(self->upgrade_refused, old_id)) {
+            map_bound(self->upgrade_refused);
+            g_hash_table_add(self->upgrade_refused, g_strdup(old_id));
+            g_message("matrix-glib: room %s, which the agent created, was "
+                      "replaced by %s: not followed, so its invitees and "
+                      "terms stay with the room the agent made",
+                      old_esc, new_esc);
+        }
+        return;
+    }
 
     next = matrix_client_get_room(self->client, replacement);
     if (next != NULL &&
@@ -6609,6 +6642,12 @@ lc_matrix_glib_channel_test_set_create_wait(guint ms)
 }
 
 void
+lc_matrix_glib_channel_test_set_room_map_max(guint max)
+{
+    room_map_max = max > 0 ? max : EVENT_MAP_MAX;
+}
+
+void
 lc_matrix_glib_channel_test_set_decrypt_wait(guint ms)
 {
     decrypt_wait_ms = ms > 0 ? ms : DECRYPT_WAIT_MS_DEFAULT;
@@ -6745,6 +6784,8 @@ create_room_free(gpointer data)
     if (cr->room_added_id != 0)
         g_signal_handler_disconnect(cr->client, cr->room_added_id);
     lc_source_remove(cr->wait_id);
+    if (cr->self != NULL && cr->self->rooms_creating > 0)
+        cr->self->rooms_creating--;
     g_clear_object(&cr->client);
     g_clear_object(&cr->self);
     g_clear_pointer(&cr->request, lc_matrix_backend_room_request_unref);
@@ -6983,6 +7024,11 @@ create_room_accept(
     heard = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
     for (i = 0; invitees[i] != NULL; i++)
         g_hash_table_add(heard, g_strdup(invitees[i]));
+    /* Bounded like part A's maps: emptying it only narrows what is
+     * heard (a forgotten created room is heard no more, unless listed). */
+    if (!g_hash_table_contains(cr->self->created_rooms, cr->room_id) &&
+        g_hash_table_size(cr->self->created_rooms) >= room_map_max)
+        g_hash_table_remove_all(cr->self->created_rooms);
     g_hash_table_replace(cr->self->created_rooms, g_strdup(cr->room_id),
                          heard);
 
@@ -7220,6 +7266,21 @@ backend_create_room_async(
         return;
     }
 
+    /*
+     * refused_rooms is never emptied (a refusal forgotten is a room heard
+     * again), so it is bounded here: no new room while it, with the
+     * creations still in flight that could each add to it, is full.
+     */
+    if (g_hash_table_size(self->refused_rooms) + self->rooms_creating >=
+        room_map_max)
+    {
+        g_task_return_new_error(task, LC_ERROR, LC_ERROR_CHANNEL_SEND,
+                                "this channel has refused or is creating "
+                                "%u rooms; it creates no more until it is "
+                                "restarted", room_map_max);
+        return;
+    }
+
     /* Inviting ourselves is a homeserver error; say so plainly. */
     invitees = lc_matrix_backend_room_request_get_invitees(request);
     if (lc_matrix_backend_room_request_get_direct(request) &&
@@ -7310,6 +7371,7 @@ backend_create_room_async(
 
     cr = g_new0(CreateRoom, 1);
     cr->self = g_object_ref(self);
+    self->rooms_creating++;
     cr->client = g_object_ref(self->client);
     cr->request = lc_matrix_backend_room_request_ref(request);
     cr->server = matrix_id_get_server_name(self->user_id);

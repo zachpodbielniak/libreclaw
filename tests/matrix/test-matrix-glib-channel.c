@@ -5963,7 +5963,16 @@ typedef struct {
     gboolean withhold;  /* answer, but keep the room out of every sync */
     guint    calls;
     gchar   *body;      /* the last request body */
+    const gchar *room_id;       /* the room made (MADE_ROOM when NULL) */
+    const gchar *predecessor;   /* the room its m.room.create replaces */
 } CreateHs;
+
+/* The id of the room @hs makes. */
+static const gchar *
+made_id(CreateHs *hs)
+{
+    return hs->room_id != NULL ? hs->room_id : MADE_ROOM;
+}
 
 /*
  * made_room_populate:
@@ -5988,20 +5997,38 @@ made_room_populate(
     JsonObject *event;
     guint i;
 
-    room = room_of(hs->fx, MADE_ROOM);
+    room = room_of(hs->fx, made_id(hs));
     members = e2ee_array(room, "members");
     events = e2ee_array(room, "events");
     event = e2ee_parse("{\"type\":\"m.room.create\",\"state_key\":\"\","
                        "\"event_id\":\"$create-made\",\"sender\":\"" BOT "\","
                        "\"origin_server_ts\":1,"
                        "\"content\":{\"room_version\":\"11\"}}");
+    /* A second room gets ids of its own; a replacement names the room it
+     * replaces (#478). */
+    if (hs->room_id != NULL) {
+        g_autofree gchar *id = g_strdup_printf("$create-%s", hs->room_id + 1);
+
+        json_object_set_string_member(event, "event_id", id);
+    }
+    if (hs->predecessor != NULL) {
+        JsonObject *predecessor = json_object_new();
+
+        json_object_set_string_member(predecessor, "room_id",
+                                      hs->predecessor);
+        json_object_set_object_member(
+            json_object_get_object_member(event, "content"), "predecessor",
+            predecessor);
+    }
     json_array_add_object_element(events, event);
     json_array_add_string_element(members, BOT);
     invite = json_object_has_member(body, "invite")
         ? json_object_get_array_member(body, "invite") : NULL;
     for (i = 0; invite != NULL && i < json_array_get_length(invite); i++) {
         const gchar *who = json_array_get_string_element(invite, i);
-        g_autofree gchar *id = g_strdup_printf("$made-join%u", i);
+        g_autofree gchar *id = g_strdup_printf("$made-join%u%s", i,
+                                               hs->room_id != NULL
+                                                   ? hs->room_id + 1 : "");
 
         json_array_add_string_element(members, who);
         event = json_object_new();
@@ -6017,7 +6044,9 @@ made_room_populate(
     initial = json_object_has_member(body, "initial_state")
         ? json_object_get_array_member(body, "initial_state") : NULL;
     for (i = 0; initial != NULL && i < json_array_get_length(initial); i++) {
-        g_autofree gchar *id = g_strdup_printf("$made-state%u", i);
+        g_autofree gchar *id = g_strdup_printf("$made-state%u%s", i,
+                                               hs->room_id != NULL
+                                                   ? hs->room_id + 1 : "");
 
         event = json_array_get_object_element(initial, i);
         /* A homeserver that drops what it was asked to set. */
@@ -6042,6 +6071,7 @@ h_create(
     gpointer           user_data
 ){
     CreateHs *hs = user_data;
+    g_autofree gchar *answer = NULL;
 
     (void)mock;
     hs->calls++;
@@ -6054,7 +6084,8 @@ h_create(
     }
     if (!hs->withhold)
         made_room_populate(hs, request->body);
-    reply_json(msg, 200, "{\"room_id\":\"" MADE_ROOM "\"}");
+    answer = g_strdup_printf("{\"room_id\":\"%s\"}", made_id(hs));
+    reply_json(msg, 200, answer);
 }
 
 static CreateHs *
@@ -6888,6 +6919,216 @@ test_reply_quote_trusted_shown(void)
     fx_free(fx);
 }
 
+/* ========================================================================= */
+/* Part A and part B together (VENTURE #478)                                 */
+/* ========================================================================= */
+
+#define MADE_ROOM2 "!made2:example.org"
+#define MADE_TOMBSTONE \
+    "{\"replacement_room\":\"" MADE_ROOM "\",\"body\":\"moved\"}"
+
+/* Makes a plaintext room inviting Alice, and waits until it is heard. */
+static void
+create_plain_for_alice(Fx *fx, CreateHs *hs)
+{
+    g_autoptr(LcMatrixBackendRoomRequest) request = NULL;
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *room_id = NULL;
+
+    request = request_for(ALICE, NULL);
+    lc_matrix_backend_room_request_set_encrypted(request, FALSE);
+    room_id = create_room(fx, request, NULL, &error);
+    g_assert_no_error(error);
+    g_assert_cmpstr(room_id, ==, made_id(hs));
+    PUMP_UNTIL(matrix_client_get_room(lc_matrix_glib_channel_get_client(
+                                          fx->bot), made_id(hs)) != NULL);
+    pump_for(100);
+}
+
+/*
+ * A room the agent created and refused is not heard even when
+ * channels.matrix.rooms names it: the refusal is looked at first.
+ */
+static void
+test_merge_refused_listed(void)
+{
+    CreateHs *hs = NULL;
+    Fx *fx = create_fx(&hs);
+    const gchar *both[] = { ROOM, MADE_ROOM, NULL };
+    g_autoptr(LcMatrixBackendRoomRequest) request = NULL;
+    g_autoptr(GError) error = NULL;
+    gchar *room_id;
+
+    allow_warnings();
+    lc_matrix_glib_channel_set_rooms(fx->bot, both);
+    fx_connect(fx);
+    hs->drop_enc = TRUE;
+    request = request_for(ALICE, NULL);
+    room_id = create_room(fx, request, NULL, &error);
+    g_assert_null(room_id);
+    g_assert_error(error, LC_ERROR, LC_ERROR_CHANNEL_SEND);
+    PUMP_UNTIL(asked_to_leave(fx));
+    PUMP_UNTIL(matrix_client_get_room(lc_matrix_glib_channel_get_client(
+                                          fx->bot), MADE_ROOM) != NULL);
+    pump_for(100);
+
+    g_free(push_text(fx, MADE_ROOM, ALICE, "in the refused, listed room"));
+    g_free(push_text(fx, ROOM, ALICE, "listed"));
+    PUMP_UNTIL(fx->msgs->len == 1);
+    pump_for(150);
+    g_assert_cmpuint(fx->msgs->len, ==, 1);
+    g_assert_cmpstr(lc_inbound_message_get_room_id(msg_at(fx, 0)), ==, ROOM);
+    fx_free(fx);
+    create_hs_free(hs);
+}
+
+/*
+ * The refused rooms are bounded without being forgotten: once the bound
+ * is reached no room is created (the homeserver is not asked).
+ */
+static void
+test_merge_refused_bounded(void)
+{
+    CreateHs *hs = NULL;
+    Fx *fx = create_fx(&hs);
+    g_autoptr(LcMatrixBackendRoomRequest) request = NULL;
+    g_autoptr(GError) error = NULL;
+    gchar *room_id;
+
+    allow_warnings();
+    fx_connect(fx);
+    lc_matrix_glib_channel_test_set_room_map_max(1);
+    hs->drop_enc = TRUE;
+    request = request_for(ALICE, NULL);
+    room_id = create_room(fx, request, NULL, &error);
+    g_assert_null(room_id);
+    g_assert_error(error, LC_ERROR, LC_ERROR_CHANNEL_SEND);
+    g_clear_error(&error);
+    g_assert_cmpuint(hs->calls, ==, 1);
+
+    hs->drop_enc = FALSE;
+    hs->room_id = MADE_ROOM2;
+    room_id = create_room(fx, request, NULL, &error);
+    lc_matrix_glib_channel_test_set_room_map_max(0);
+    g_assert_null(room_id);
+    g_assert_error(error, LC_ERROR, LC_ERROR_CHANNEL_SEND);
+    g_assert_nonnull(strstr(error->message, "creates no more"));
+    g_assert_cmpuint(hs->calls, ==, 1);
+    fx_free(fx);
+    create_hs_free(hs);
+}
+
+/*
+ * The created rooms are bounded like part A's maps: past the bound the
+ * oldest are forgotten, which only narrows -- a forgotten created room is
+ * heard no more (the room list names neither).
+ */
+static void
+test_merge_created_bounded(void)
+{
+    CreateHs *hs = NULL;
+    Fx *fx = create_fx(&hs);
+
+    fx_connect(fx);
+    lc_matrix_glib_channel_test_set_room_map_max(1);
+    create_plain_for_alice(fx, hs);
+    hs->room_id = MADE_ROOM2;
+    create_plain_for_alice(fx, hs);
+    lc_matrix_glib_channel_test_set_room_map_max(0);
+
+    g_free(push_text(fx, MADE_ROOM, ALICE, "in the forgotten room"));
+    g_free(push_text(fx, MADE_ROOM2, ALICE, "in the newer room"));
+    PUMP_UNTIL(fx->msgs->len == 1);
+    pump_for(150);
+    g_assert_cmpuint(fx->msgs->len, ==, 1);
+    g_assert_cmpstr(lc_inbound_message_get_room_id(msg_at(fx, 0)), ==,
+                    MADE_ROOM2);
+    fx_free(fx);
+    create_hs_free(hs);
+}
+
+/*
+ * A room the agent created that replaced a listed room: it is heard on
+ * the listed room's terms (its root is listed), not the narrower created
+ * terms -- someone it did not invite is heard and trusted as in the
+ * listed room, and a reply quoting them keeps its quote (#707).
+ */
+static void
+test_merge_created_replaces_listed(void)
+{
+    CreateHs *hs = NULL;
+    Fx *fx = create_fx(&hs);
+    g_autofree gchar *mallory_id = NULL;
+    g_autofree gchar *reply = NULL;
+    LcInboundMessage *m;
+
+    hs->predecessor = ROOM;
+    fx_connect(fx);
+    create_plain_for_alice(fx, hs);
+    g_free(push_state(fx, ROOM, ALICE, "m.room.tombstone", "",
+                      MADE_TOMBSTONE));
+    pump_for(300);
+
+    json_array_add_string_element(e2ee_array(room_of(fx, MADE_ROOM),
+                                             "members"), MALLORY);
+    g_free(push_event(fx, MADE_ROOM, MALLORY, "m.room.member",
+                      "{\"membership\":\"join\"}"));
+    mallory_id = push_text(fx, MADE_ROOM, MALLORY, "from mallory");
+    PUMP_UNTIL(fx->msgs->len == 1);
+    m = msg_at(fx, 0);
+    g_assert_cmpstr(lc_inbound_message_get_sender_id(m), ==, MALLORY);
+    g_assert_cmpstr(lc_inbound_message_get_session_room(m), ==, ROOM);
+    g_assert_true(lc_inbound_message_get_sender_trusted(m));
+
+    reply = g_strdup_printf(
+        "{\"msgtype\":\"m.text\",\"body\":\"answering\","
+        "\"m.relates_to\":{\"m.in_reply_to\":{\"event_id\":\"%s\"}}}",
+        mallory_id);
+    g_free(push_event(fx, MADE_ROOM, ALICE, "m.room.message", reply));
+    PUMP_UNTIL(fx->msgs->len == 2);
+    m = msg_at(fx, 1);
+    g_assert_cmpint(lc_inbound_message_get_reply_context_length(m), >, 0);
+    g_assert_true(g_str_has_suffix(lc_inbound_message_get_body(m),
+                                   "answering"));
+    g_assert_nonnull(strstr(lc_inbound_message_get_body(m), "from mallory"));
+    fx_free(fx);
+    create_hs_free(hs);
+}
+
+/*
+ * A room the agent created that is then upgraded is not followed: no
+ * link, so its invitees and terms do not carry into a room whose
+ * membership somebody else set.  The old room is still heard on its
+ * terms, the replacement (unlisted, not created) is not heard.
+ */
+static void
+test_merge_created_upgrade_not_followed(void)
+{
+    CreateHs *hs = NULL;
+    Fx *fx = create_fx(&hs);
+    guint joins;
+
+    fx_replacement_of(fx, MADE_ROOM, TRUE, TRUE);
+    fx_connect(fx);
+    create_plain_for_alice(fx, hs);
+    joins = fx->joins;
+
+    g_free(push_state(fx, MADE_ROOM, BOT, "m.room.tombstone", "", TOMBSTONE));
+    pump_for(300);
+    g_assert_cmpuint(fx->joins, ==, joins);
+
+    g_free(push_text(fx, ROOM_NEW, ALICE, "in the replacement"));
+    g_free(push_text(fx, MADE_ROOM, ALICE, "in the room the agent made"));
+    PUMP_UNTIL(fx->msgs->len == 1);
+    pump_for(150);
+    g_assert_cmpuint(fx->msgs->len, ==, 1);
+    g_assert_cmpstr(lc_inbound_message_get_room_id(msg_at(fx, 0)), ==,
+                    MADE_ROOM);
+    g_assert_null(lc_inbound_message_get_session_room(msg_at(fx, 0)));
+    fx_free(fx);
+    create_hs_free(hs);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -7018,6 +7259,16 @@ main(int argc, char *argv[])
                     test_create_room_encryption_dropped);
     g_test_add_func("/mg-channel/create-room/timeout-refused",
                     test_create_room_timeout_refused);
+    g_test_add_func("/mg-channel/merge/refused-listed",
+                    test_merge_refused_listed);
+    g_test_add_func("/mg-channel/merge/refused-bounded",
+                    test_merge_refused_bounded);
+    g_test_add_func("/mg-channel/merge/created-bounded",
+                    test_merge_created_bounded);
+    g_test_add_func("/mg-channel/merge/created-replaces-listed",
+                    test_merge_created_replaces_listed);
+    g_test_add_func("/mg-channel/merge/created-upgrade-not-followed",
+                    test_merge_created_upgrade_not_followed);
     g_test_add_func("/mg-channel/reply-quote/untrusted-left-out",
                     test_reply_quote_untrusted_left_out);
     g_test_add_func("/mg-channel/reply-quote/trusted-shown",
