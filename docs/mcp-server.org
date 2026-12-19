@@ -57,10 +57,10 @@ The tool set is not uniformly safe. =subagent_dispatch= runs an arbitrary shell 
 
 | Policy               | Effect                                                          |
 |----------------------+------------------------------------------------------------------|
-| /(no flags)/         | Every tool marked read-only. 22 of 39 today                      |
+| /(no flags)/         | Every tool marked read-only. 22 of 40 today                      |
 | =--allow LIST=       | Only what =LIST= names. *Replaces* the default, does not extend it |
 | =--dont-allow LIST=  | Everything except what =LIST= names --- i.e. =--allow-all= minus =LIST= |
-| =--allow-all=        | All 39 tools                                                     |
+| =--allow-all=        | All 40 tools                                                     |
 
 Both lists accept *tool names and category names interchangeably*, are case-insensitive, tolerate whitespace, and accept CSV and repetition as equivalent:
 
@@ -132,11 +132,21 @@ Access column: =read= is read-only, =write= mutates state, =destruct= may cause 
 | =inbox_update=            | =inbox=     | write    | =inbox.write=            |
 | =query_audit=             | =audit=     | read     | =read= or =admin=        |
 | =reload_config=           | =admin=     | destruct | =admin=                  |
+| =create_room=             | =rooms=     | destruct | =rooms.create=           |
 
 =--list-tools= prints this table live, with an =ENABLED= column reflecting the flags you passed. Use it to check a policy before wiring it into an agent.
 
 *** Why =run_skill= is =destruct=
 A shell-payload skill is arbitrary command execution, same as =subagent_dispatch=. It is doubly gated --- the =skills.run= scope *and* =skills.execution.enabled= in config, which is off by default because anything dropped into the watched skills directory is loaded automatically. An AI-prompt skill just returns its prompt and is harmless, but the tool is one tool and is classified by its worst case.
+
+*** Why =create_room= is =destruct=, and a category of its own (Since 0.43.0)
+=create_room= makes a Matrix room or direct chat and invites people to it (VENTURE #478; the request and its answer are in [[file:api.org][REST API]], =POST /api/v1/rooms=).  An invitation reaches people outside LibreClaw and cannot be unsent, so it is classified by that, like =subagent_dispatch=: never in the default policy, and published to clients as =destructiveHint=.
+
+It sits in a category of its own, =rooms=, rather than =messaging=.  An operator who wrote =--allow messaging= to hand an agent =send_message= did so before this tool existed; putting it in =messaging= would have widened that policy silently on upgrade.  =--allow rooms= or =--allow create_room= names it.  (=--dont-allow LIST= is allow-all minus the list, so it admits every new tool, this one included --- that has always been its meaning.)
+
+The REST side holds regardless of the policy: the key needs =rooms.create=, which no other scope implies and no session-provisioned key has by default.  =send= is not enough.
+
+Unlike the other tools it is /deferred/ (=mcp_server_add_deferred_tool()=): the homeserver round trip runs as an async request and the =tools/call= is answered when it ends, so the server's loop never waits on it.  The other tools still make their REST call synchronously from the handler.
 
 *** Where subagent jobs run
 Both run in =agent.workspace= and see its bootstrap. =subagent_prompt= takes =ephemeral: true= to run in a throwaway temp directory instead, with none of that --- useful when the job must not inherit the agent's identity or tooling.
@@ -233,7 +243,7 @@ A *random* credential per session, bound to that session. Not the session key: s
 
 A bound key is confined to its own session's inbox items and subagent jobs. It cannot widen that by naming another session in a request, and a cross-session read answers =404= rather than =403= (see [[file:api.org][REST API]]).
 
-Default scopes are =read=, =inbox.read=, =inbox.write=, =subagent.read= --- deliberately *not* =subagent.dispatch=, =skills.run= or =admin=.
+Default scopes are =read=, =inbox.read=, =inbox.write=, =subagent.read= --- deliberately *not* =subagent.dispatch=, =skills.run=, =rooms.create= or =admin=.
 
 *** Where the config goes
 =$XDG_RUNTIME_DIR/libreclaw/mcp-<uuid>.json=, directory =0700=, file =0600=, created with =O_EXCL= so there is no window where the token is world-readable. Unlinked when the session is reaped and on shutdown.

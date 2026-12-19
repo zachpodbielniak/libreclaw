@@ -173,6 +173,36 @@ The same verdict applies to:
 
 Attachments first, one at a time --- loaded, uploaded (encrypted in an encrypted room), posted, and the next one only once that event is =SENT= --- then the =m.text=, built exactly as the libsoup channel builds it (speech tags stripped, mentions resolved against the room into =m.mentions= and pills, =m.in_reply_to= for a smart reply). The caller's task finishes when the text is =SENT=. =upload_deadline_seconds= and the caller's cancellable stop an upload; a disconnect fails every unfinished send once. matrix-glib's send queue retries a dropped connection and a 5xx, and never sends plaintext to an encrypted room.
 
+* Creating rooms (VENTURE #478, Since 0.43.0)
+
+An agent can make a Matrix room or a direct chat and invite people to it: =POST /api/v1/rooms= with the =rooms.create= scope, or the =create_room= tool of =libreclaw-mcp-server= (the request, the scope and the answer are in [[file:api.org][REST API]]).  Only this channel can; the libsoup channel answers =LC_ERROR_UNSUPPORTED=.
+
+** The pieces
+
+- =LcMatrixRoomRequest= (liblc, =src/channel/lc-matrix-backend.h=): the room to make --- invitees, name, topic, =encrypted= (=TRUE= unless set otherwise), =is_direct=, parent space.  Every field is checked when it is set (=lc_matrix_user_id_is_valid()=, =lc_matrix_room_id_is_valid()=, the 20-invitee cap =LC_MATRIX_ROOM_MAX_INVITEES=, name and topic length and control characters), so a request that exists is one the channel may send.  The id rules are matrix-glib's, kept in liblc because liblc never links matrix-glib.
+- =lc_matrix_backend_create_room_async()= / =_finish()=: two vfuncs on =LcMatrixBackend= (taken from its reserved slots, so the interface's size is unchanged).  They do no permission check: the caller is the gate, and the only caller is the REST endpoint behind =rooms.create=.
+- The channel's implementation (=backend_create_room_async()= in =src/matrix/lc-matrix-glib-channel.c=).
+
+** What the channel does
+
+1. Refuses, before anything is sent: a channel not connected (=LC_ERROR_CHANNEL_CONNECTION=), the agent's own account among the invitees, and a parent that is not a space the account has joined (=G_IO_ERROR_INVALID_ARGUMENT=).  Checking the space first means a bad parent never leaves a room nobody wanted outside any space.
+2. Builds =MatrixCreateRoomOptions= --- preset =private_chat= (=trusted_private_chat= for a direct chat), never published, =m.room.encryption= in the initial state unless =encrypted= is =FALSE=, =is_direct=, the invites (matrix-glib checks them again) --- and sends =POST /createRoom= with =matrix_client_create_room_with_options_async()=.
+3. Adds the room to the set of rooms it created: they are heard even when =channels.matrix.rooms= lists other rooms (=room_is_heard()=).  The set is in memory: after a restart only the configured list applies.
+4. Then, side by side: for a direct chat, the room in =m.direct= under every invitee (read-modify-write of the client's cached account data, as =matrix_client_create_dm_async()= does; the cached object is never modified); for a parent space, =m.space.child= in the space (state key the new room, =via= our server) and =m.space.parent= in the room (=canonical: true=).  The parent link needs the room's =MatrixRoom=, which the next sync brings; the channel waits for =room-added= up to 30 s.
+5. Answers with the room id.  A step in 4 that failed is a /warning/ on the answer, logged, and never an error: the room and its invitations are already out, and a caller told "failed" would make a second room.  For the same reason the task ignores its cancellable once the room exists.
+
+Nothing here touches a file or blocks: every step is an async request on the channel's context.
+
+** Not done
+
+- No room alias, no avatar, no power-level changes, no spaces of its own (making a space is out of scope).
+- The created-room set does not survive a restart.
+- Invite and knock policy for rooms *other* people create, and following a room's tombstone, are separate work.
+
+** Tests
+
+=tests/matrix/test-matrix-glib-channel.c=, against matrix-glib's mock homeserver: =/mg-channel/create-room/encrypted-default= (the =/createRoom= body: both invites, =private_chat=, private, not direct, =m.room.encryption= in the initial state with nothing asked; no =m.direct=), =create-room/plaintext-when-asked= (=encrypted= false: no initial state; Alice is heard in the new room although =rooms= lists only another one, and the other unlisted room stays unheard), =create-room/direct= (=is_direct=, =trusted_private_chat=, still encrypted, and =m.direct= has Alice -> the room), =create-room/in-space= (one =m.space.child= PUT in the space for the room, one =m.space.parent= PUT in the room for the space, =canonical=, =via= =example.org=) and =create-room/refusals= (not connected; inviting itself; a parent not joined; a parent that is not a space --- none reaching =/createRoom=; a homeserver 403 is =LC_ERROR_CHANNEL_SEND=).  The REST side is =tests/test-api-rooms.c=, the MCP side =tests/test-mcp-server.c= (=/lc/mcp-server/policy/rooms-category=, =/lc/mcp-server/create-room-round-trip=).
+
 * Device verification (VENTURE #595)
 
 An encrypted agent decides whom to believe by its crypto state: under =encryption_accept: verified= only messages from verified devices are read, and only those are ever trusted (privileged commands, allow lists, the guardian whitelist) under either setting. Verification is how a device gets there. matrix-glib does the protocol --- requests, SAS, the MACs, cross-signing, secret storage --- and keeps every verdict in the agent's store (#473), so a verification outlives a restart. What libreclaw adds is the operator's side.
