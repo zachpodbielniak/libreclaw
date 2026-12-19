@@ -34,6 +34,7 @@ struct _LcInboundMessage
     gchar     *task_id;
     gchar     *task_cgroup;
     gchar     *session_dir; /* the room's own directory (Since 0.34.0) */
+    gchar     *session_room; /* the room the session is keyed by (Since 0.43.0) */
     gint64     timestamp;
     GPtrArray *attachments;
     gint       ref_count;
@@ -102,6 +103,7 @@ lc_inbound_message_copy(const LcInboundMessage *msg)
     copy->task_id = g_strdup(msg->task_id);
     copy->task_cgroup = g_strdup(msg->task_cgroup);
     copy->session_dir = g_strdup(msg->session_dir);
+    copy->session_room = g_strdup(msg->session_room);
 
     return copy;
 }
@@ -125,6 +127,7 @@ lc_inbound_message_free(LcInboundMessage *msg)
     g_free(msg->task_id);
     g_free(msg->task_cgroup);
     g_free(msg->session_dir);
+    g_free(msg->session_room);
     g_ptr_array_unref(msg->attachments);
     g_free(msg);
 }
@@ -227,6 +230,31 @@ lc_inbound_message_get_session_peer(const LcInboundMessage *msg)
 {
     g_return_val_if_fail(msg != NULL, NULL);
     return msg->session_peer;
+}
+
+/*
+ * lc_inbound_message_set_session_room:
+ * @msg: an #LcInboundMessage
+ * @session_room: (nullable): the room id the session is keyed by
+ *
+ * See the header.  Stored as given; an empty string is %NULL.
+ */
+void
+lc_inbound_message_set_session_room(LcInboundMessage *msg,
+                                    const gchar      *session_room)
+{
+    g_return_if_fail(msg != NULL);
+
+    g_free(msg->session_room);
+    msg->session_room = (session_room != NULL && session_room[0] != '\0')
+        ? g_strdup(session_room) : NULL;
+}
+
+const gchar *
+lc_inbound_message_get_session_room(const LcInboundMessage *msg)
+{
+    g_return_val_if_fail(msg != NULL, NULL);
+    return msg->session_room;
 }
 
 /*

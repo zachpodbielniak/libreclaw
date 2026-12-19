@@ -510,6 +510,68 @@ test_router_session_peer_survives_a_copy(void)
 }
 
 /**
+ * test_router_session_room_keys_the_old_room:
+ *
+ * A Matrix room upgrade (VENTURE #478): a message from the replacement
+ * room carrying the replaced room as its session_room resolves to the
+ * replaced room's key in both room-keyed modes, so the conversation keeps
+ * its session; the room id it replies to is untouched, a copy keeps it,
+ * and agent mode and the DM fallback are as before.
+ */
+static void
+test_router_session_room_keys_the_old_room(void)
+{
+    g_autoptr(LcRouter) sender_room = NULL;
+    g_autoptr(LcRouter) room_mode = NULL;
+    g_autoptr(LcRouter) agent = NULL;
+    LcInboundMessage   *msg;
+    LcInboundMessage   *copy;
+    LcInboundMessage   *dm;
+    g_autofree gchar   *k1 = NULL;
+    g_autofree gchar   *k2 = NULL;
+    g_autofree gchar   *k3 = NULL;
+    g_autofree gchar   *k4 = NULL;
+    g_autofree gchar   *k5 = NULL;
+
+    sender_room = lc_router_new(LC_ROUTING_MODE_SENDER_ROOM);
+    room_mode   = lc_router_new(LC_ROUTING_MODE_ROOM);
+    agent       = lc_router_new(LC_ROUTING_MODE_AGENT);
+
+    msg = lc_inbound_message_new("matrix", "@alice:example.org", NULL,
+                                 "!new:example.org", NULL, "hello", 0);
+    lc_inbound_message_set_session_room(msg, "!old:example.org");
+
+    k1 = lc_router_resolve_session_key(sender_room, msg);
+    g_assert_cmpstr(k1, ==, "matrix:!old:example.org:@alice:example.org");
+    k2 = lc_router_resolve_session_key(room_mode, msg);
+    g_assert_cmpstr(k2, ==, "matrix:!old:example.org");
+    k3 = lc_router_resolve_session_key(agent, msg);
+    g_assert_cmpstr(k3, ==, "matrix:agent");
+
+    /* Routing only: the reply still goes to the new room. */
+    g_assert_cmpstr(lc_inbound_message_get_room_id(msg), ==,
+                    "!new:example.org");
+
+    copy = lc_inbound_message_with_body(msg, "derived");
+    k4 = lc_router_resolve_session_key(room_mode, copy);
+    g_assert_cmpstr(k4, ==, "matrix:!old:example.org");
+
+    /* No room: the DM fallback, whatever session_room says; an empty
+     * session_room is none. */
+    dm = lc_inbound_message_new("matrix", "@alice:example.org", NULL, NULL,
+                                NULL, "hi", 0);
+    lc_inbound_message_set_session_room(dm, "!old:example.org");
+    k5 = lc_router_resolve_session_key(sender_room, dm);
+    g_assert_cmpstr(k5, ==, "matrix:dm:@alice:example.org");
+    lc_inbound_message_set_session_room(msg, "");
+    g_assert_null(lc_inbound_message_get_session_room(msg));
+
+    lc_inbound_message_free(msg);
+    lc_inbound_message_free(copy);
+    lc_inbound_message_free(dm);
+}
+
+/**
  * test_router_session_peer_without_room_keys_the_dm:
  *
  * The DM fallback substitutes too: a notice with no room and a
@@ -803,6 +865,8 @@ main(int argc, char *argv[])
                     test_router_session_peer_survives_a_copy);
     g_test_add_func("/router/session-peer-without-room-keys-the-dm",
                     test_router_session_peer_without_room_keys_the_dm);
+    g_test_add_func("/router/session-room-keys-the-old-room",
+                    test_router_session_room_keys_the_old_room);
 
     /* explicit session keys (VENTURE #153) */
     g_test_add_func("/router/explicit-key-wins-in-every-mode",

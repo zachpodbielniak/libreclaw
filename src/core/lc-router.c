@@ -149,6 +149,10 @@ router_explicit_key(const LcInboundMessage *msg)
  *     conversation.  There is no DM fallback: collapsing the DMs too
  *     is the point of the mode.
  *
+ * A message may carry a session_room (Since 0.43.0), which substitutes
+ * for the room id in the room-keyed modes: the room an upgraded Matrix
+ * room replaced, so the conversation keeps its session.
+ *
  * A message may carry a session_peer, which substitutes for the sender
  * wherever the sender would appear in the key.  It exists for system
  * notices: a task-settle notice is *from* the system but *about* a
@@ -253,7 +257,13 @@ lc_router_resolve_session_key(
         return g_steal_pointer(&key);
     }
 
-    room_part = room_id;
+    /*
+     * A replaced room (a Matrix room upgrade) keys on the room the
+     * conversation started in, so the session carries on there.  The
+     * reply still goes to the message's own room.
+     */
+    room_part = lc_inbound_message_get_session_room(msg) != NULL
+        ? lc_inbound_message_get_session_room(msg) : room_id;
 
     /*
      * In room mode, the sender is omitted so all users in a room

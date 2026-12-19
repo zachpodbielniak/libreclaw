@@ -129,6 +129,40 @@ void          lc_inbound_message_set_session_peer(LcInboundMessage *msg,
 const gchar * lc_inbound_message_get_session_peer(const LcInboundMessage *msg);
 
 /**
+ * lc_inbound_message_set_session_room:
+ * @msg: an #LcInboundMessage
+ * @session_room: (nullable): the room id the conversation is keyed by, or
+ *   %NULL for the message's own room
+ *
+ * Keeps a conversation in one session when its room was replaced.  A
+ * Matrix room upgrade moves the people to a new room id; the channel
+ * sets this to the room the conversation started in, and
+ * lc_router_resolve_session_key() puts it in the key where the room id
+ * would go, so the session that was talking in the old room carries on
+ * in the new one.  The room id itself is unchanged: the reply, typing
+ * and reactions still go to the room the message came from.
+ *
+ * It affects routing only, like session_peer.  Set by a channel from
+ * state the homeserver vouches for (an m.room.tombstone), never from
+ * anything a sender typed.
+ *
+ * Since: 0.43.0
+ */
+void          lc_inbound_message_set_session_room(LcInboundMessage *msg,
+                                                  const gchar      *session_room);
+
+/**
+ * lc_inbound_message_get_session_room:
+ * @msg: an #LcInboundMessage
+ *
+ * Returns: (transfer none) (nullable): the room set with
+ *   lc_inbound_message_set_session_room(), or %NULL
+ *
+ * Since: 0.43.0
+ */
+const gchar * lc_inbound_message_get_session_room(const LcInboundMessage *msg);
+
+/**
  * lc_inbound_message_set_session_key:
  * @msg: an #LcInboundMessage
  * @session_key: (nullable): the session this message belongs to, in
