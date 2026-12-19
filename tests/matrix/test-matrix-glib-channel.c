@@ -26,6 +26,9 @@
 #include "notifications/matrix-push-private.h"
 /* matrix_store_sql_set_io_hook_for_testing(): a writer-thread stall. */
 #include "store/matrix-store-writer-private.h"
+/* matrix_crypto_machine_set_verification_send_plaintext_for_testing():
+ * Alice plays a client that sends its to-device steps in the clear. */
+#include "e2ee/matrix-crypto-machine-private.h"
 
 /* An embedded LcApp to hand messages to (VENTURE #707). */
 #include "../command-gate.h"
@@ -3031,10 +3034,14 @@ device_query_keys(
  * The bot, strict, in an encrypted room with Alice; nobody verified
  * anybody.  With @cross_signing Alice has cross-signing keys.
  *
- * matrix-glib sends a to-device SAS in the clear, and since v0.22.3 its
- * default (and libreclaw's, encryption_verify_allow_plaintext: false)
- * refuses that.  Alice is a client that verifies to-device, like
- * Element's "verify this session": her machine allows plaintext.  The
+ * Element sends a to-device SAS in the clear, and since v0.22.3
+ * matrix-glib's default (and libreclaw's, encryption_verify_allow_plaintext:
+ * false) refuses that.  Alice is such a client, like Element's "verify
+ * this session": her machine allows plaintext and, since matrix-glib
+ * v0.22.7 sends its own steps over Olm (VENTURE #603), is told to send
+ * them in the clear -- without that she would be a second matrix-glib,
+ * whose Olm-bound steps the default accepts, and the tests of the
+ * refusal would have no plaintext peer to refuse.  The
  * bot allows it only with @bot_allow_plaintext -- the tests of the
  * verifier's own mechanics run with it on, the tests of the default with
  * it off.
@@ -3055,6 +3062,8 @@ ver_fx_new_full(
     share_with_all(e->alice->machine);
     matrix_crypto_machine_set_verification_allow_plaintext(e->alice->machine,
                                                            TRUE);
+    matrix_crypto_machine_set_verification_send_plaintext_for_testing(
+        e->alice->machine, TRUE);
     if (cross_signing)
         e2ee_bootstrap(e->alice);
     mock_e2ee_create_room(e->fx->server, E2EE_ROOM, members);
@@ -3517,6 +3526,8 @@ test_verify_second_device(void)
     vf->third = e2ee_device_new(e->fx->server, ALICE, "ALICE3DEV");
     matrix_crypto_machine_set_verification_allow_plaintext(vf->third->machine,
                                                            TRUE);
+    matrix_crypto_machine_set_verification_send_plaintext_for_testing(
+        vf->third->machine, TRUE);
     share_with_all(vf->third->machine);
     e2ee_sync(vf->third);
     e2ee_settle_one(vf->third);
@@ -4061,6 +4072,10 @@ test_verify_outgoing_in_room_default(void)
 
     matrix_crypto_machine_set_verification_allow_plaintext(
         vf->e->alice->machine, FALSE);
+
+    matrix_crypto_machine_set_verification_send_plaintext_for_testing(
+
+        vf->e->alice->machine, FALSE);
     g_assert_false(matrix_crypto_machine_get_verification_allow_plaintext(
         bot_machine(vf->e->fx)));
 
@@ -4533,6 +4548,8 @@ cli_fx_new(void)
     share_with_all(vf->e->alice->machine);
     matrix_crypto_machine_set_verification_allow_plaintext(
         vf->e->alice->machine, TRUE);
+    matrix_crypto_machine_set_verification_send_plaintext_for_testing(
+        vf->e->alice->machine, TRUE);
     mock_e2ee_create_room(vf->e->fx->server, E2EE_ROOM, members);
     fx_route_rooms(vf->e->fx);
     e2ee_sync(vf->e->alice);
@@ -4698,6 +4715,8 @@ test_verify_cli(void)
                                             "ALICE2DEV");
     matrix_crypto_machine_set_verification_allow_plaintext(second->machine,
                                                            TRUE);
+    matrix_crypto_machine_set_verification_send_plaintext_for_testing(
+        second->machine, TRUE);
     e2ee_sync(second);
     e2ee_settle_one(second);
 
@@ -4747,6 +4766,8 @@ test_verify_cli_pick(void)
                                             "ALICE2DEV");
     matrix_crypto_machine_set_verification_allow_plaintext(second->machine,
                                                            TRUE);
+    matrix_crypto_machine_set_verification_send_plaintext_for_testing(
+        second->machine, TRUE);
     e2ee_sync(second);
     e2ee_settle_one(second);
     g_signal_handlers_disconnect_by_data(vf->e->alice->machine, vf);
@@ -4833,6 +4854,8 @@ test_verify_cli_pick_withdrawn(void)
                                             "ALICE2DEV");
     matrix_crypto_machine_set_verification_allow_plaintext(second->machine,
                                                            TRUE);
+    matrix_crypto_machine_set_verification_send_plaintext_for_testing(
+        second->machine, TRUE);
     e2ee_sync(second);
     e2ee_settle_one(second);
     g_signal_handlers_disconnect_by_data(vf->e->alice->machine, vf);
