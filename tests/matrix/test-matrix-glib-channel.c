@@ -626,6 +626,9 @@ fx_new(void)
  * written into the room, so a sync carries it, and given an id.  The
  * requests themselves are read back from the mock's request log.
  */
+/* Set by a test: every state PUT is refused with this text. */
+static const gchar *state_refusal = NULL;
+
 static void
 h_state(
     MockHomeserver    *mock,
@@ -641,6 +644,14 @@ h_state(
     JsonObject *event;
 
     (void)mock;
+    if (state_refusal != NULL) {
+        g_autofree gchar *body = g_strdup_printf(
+            "{\"errcode\":\"M_FORBIDDEN\",\"error\":\"%s\"}",
+            state_refusal);
+
+        reply_json(msg, 403, body);
+        return;
+    }
     /* "", _matrix, client, v3, rooms, {room}, state, {type}, {key} */
     if (g_strv_length(parts) != 9) {
         reply_json(msg, 400, "{\"errcode\":\"M_UNRECOGNIZED\"}");
@@ -5945,6 +5956,7 @@ test_invite_join_in_state(void)
 typedef struct {
     Fx      *fx;
     gboolean fail;      /* answer 403 */
+    gboolean drop_enc;  /* make the room without its m.room.encryption */
     guint    calls;
     gchar   *body;      /* the last request body */
 } CreateHs;
@@ -6015,7 +6027,13 @@ h_create(
     for (i = 0; initial != NULL && i < json_array_get_length(initial); i++) {
         g_autofree gchar *id = g_strdup_printf("$made-state%u", i);
 
-        event = json_object_ref(json_array_get_object_element(initial, i));
+        event = json_array_get_object_element(initial, i);
+        /* A homeserver that drops what it was asked to set. */
+        if (hs->drop_enc &&
+            g_strcmp0(json_object_get_string_member(event, "type"),
+                      "m.room.encryption") == 0)
+            continue;
+        event = json_object_ref(event);
         json_object_set_string_member(event, "event_id", id);
         json_object_set_string_member(event, "sender", BOT);
         json_object_set_int_member(event, "origin_server_ts", 3);
@@ -6164,6 +6182,30 @@ state_puts(
     return n;
 }
 
+/* The create request's power levels: invitees (0) cannot invite, kick
+ * or change state; the bot keeps 100. */
+static void
+assert_locked_down(JsonObject *body)
+{
+    JsonObject *levels;
+    JsonObject *users;
+
+    g_assert_cmpstr(json_object_get_string_member(body, "preset"), ==,
+                    "private_chat");
+    levels = json_object_get_object_member(body,
+                                           "power_level_content_override");
+    g_assert_nonnull(levels);
+    g_assert_cmpint(json_object_get_int_member(levels, "invite"), ==, 50);
+    g_assert_cmpint(json_object_get_int_member(levels, "kick"), ==, 50);
+    g_assert_cmpint(json_object_get_int_member(levels, "state_default"), ==,
+                    50);
+    g_assert_cmpint(json_object_get_int_member(levels, "events_default"), ==,
+                    0);
+    users = json_object_get_object_member(levels, "users");
+    g_assert_cmpint(json_object_get_int_member(users, BOT), ==, 100);
+    g_assert_cmpuint(json_object_get_size(users), ==, 1);
+}
+
 /* The m.direct the mock holds for the bot, or NULL. */
 static JsonObject *
 bot_direct(Fx *fx)
@@ -6216,8 +6258,7 @@ test_create_room_encrypted_default(void)
     g_assert_cmpuint(hs->calls, ==, 1);
     body = e2ee_parse(hs->body);
     g_assert_cmpstr(json_object_get_string_member(body, "name"), ==, "Grill");
-    g_assert_cmpstr(json_object_get_string_member(body, "preset"), ==,
-                    "private_chat");
+    assert_locked_down(body);
     g_assert_cmpstr(json_object_get_string_member(body, "visibility"), ==,
                     "private");
     g_assert_false(json_object_has_member(body, "is_direct"));
@@ -6274,12 +6315,22 @@ test_create_room_plaintext_when_asked(void)
     g_assert_cmpuint(fx->msgs->len, ==, 1);
     g_assert_cmpstr(lc_inbound_message_get_room_id(msg_at(fx, 0)), ==,
                     MADE_ROOM);
+    /* Heard, never trusted: a plaintext sender in a room the agent made
+     * is the homeserver's word, so it passes no command list, config
+     * command or $OVERRIDE (LcApp's #589 gate, tests/test-sender-trust.c). */
+    g_assert_false(lc_inbound_message_get_sender_trusted(msg_at(fx, 0)));
+
+    /* In a listed room the same plaintext sender is trusted as before. */
+    g_free(push_text(fx, ROOM, ALICE, "listed room"));
+    PUMP_UNTIL(fx->msgs->len == 2);
+    g_assert_true(lc_inbound_message_get_sender_trusted(msg_at(fx, 1)));
     fx_free(fx);
     create_hs_free(hs);
 }
 
-/* A direct chat: trusted_private_chat, is_direct, and m.direct under
- * every invitee, the account's earlier entries kept. */
+/* A direct chat: is_direct and m.direct under its one invitee, with the
+ * same private_chat preset and power levels as any room -- the invitee is
+ * not given the creator's power. */
 static void
 test_create_room_direct(void)
 {
@@ -6302,8 +6353,7 @@ test_create_room_direct(void)
 
     body = e2ee_parse(hs->body);
     g_assert_true(json_object_get_boolean_member(body, "is_direct"));
-    g_assert_cmpstr(json_object_get_string_member(body, "preset"), ==,
-                    "trusted_private_chat");
+    assert_locked_down(body);
     g_assert_nonnull(json_object_get_array_member(body, "initial_state"));
 
     direct = bot_direct(fx);
@@ -6350,6 +6400,19 @@ test_create_room_in_space(void)
     g_assert_nonnull(strstr(body, "\"canonical\":true"));
     fx_free(fx);
     create_hs_free(hs);
+}
+
+/* Collects log lines (g_log_set_handler()). */
+static void
+on_log_line(
+    const gchar    *domain,
+    GLogLevelFlags  level,
+    const gchar    *message,
+    gpointer        user_data
+){
+    (void)domain;
+    (void)level;
+    g_ptr_array_add(user_data, g_strdup(message));
 }
 
 /*
@@ -6405,18 +6468,250 @@ test_create_room_refusals(void)
     g_clear_error(&error);
     g_assert_cmpuint(hs->calls, ==, 0);
 
-    /* The homeserver says no. */
+    /* The homeserver says no.  The caller is told its reason; the log at
+     * message level and above gets a fixed line, never its text. */
     allow_warnings();
     hs->fail = TRUE;
     g_assert_true(lc_matrix_backend_room_request_set_parent_space(request, NULL,
                                                           NULL));
-    room_id = create_room(fx, request, NULL, &error);
+    {
+        g_autoptr(GPtrArray) lines = g_ptr_array_new_with_free_func(g_free);
+        guint handler;
+        guint i;
+
+        handler = g_log_set_handler("LibreClaw",
+                                    G_LOG_LEVEL_WARNING | G_LOG_LEVEL_MESSAGE,
+                                    on_log_line, lines);
+        room_id = create_room(fx, request, NULL, &error);
+        g_log_remove_handler("LibreClaw", handler);
+        g_assert_cmpuint(lines->len, >, 0);
+        for (i = 0; i < lines->len; i++)
+            g_assert_null(strstr(g_ptr_array_index(lines, i), "not allowed"));
+    }
     g_assert_null(room_id);
     g_assert_error(error, LC_ERROR, LC_ERROR_CHANNEL_SEND);
     g_assert_nonnull(strstr(error->message, "not allowed"));
     g_assert_cmpuint(hs->calls, ==, 1);
     fx_free(fx);
     create_hs_free(hs);
+}
+
+/*
+ * Only the people invited are heard in a room the agent created: a third
+ * user who joins it (the homeserver let them in, or an invitee did) is
+ * dropped, while an invitee in the same room is delivered.
+ */
+static void
+test_create_room_invitees_only(void)
+{
+    CreateHs *hs = NULL;
+    Fx *fx = create_fx(&hs);
+    g_autoptr(LcMatrixBackendRoomRequest) request = NULL;
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *room_id = NULL;
+
+    fx_connect(fx);
+    request = request_for(ALICE, NULL);
+    lc_matrix_backend_room_request_set_encrypted(request, FALSE);
+    room_id = create_room(fx, request, NULL, &error);
+    g_assert_no_error(error);
+    PUMP_UNTIL(matrix_client_get_room(lc_matrix_glib_channel_get_client(
+                                          fx->bot), MADE_ROOM) != NULL);
+    pump_for(100);
+
+    /* Mallory joins, and speaks first. */
+    json_array_add_string_element(e2ee_array(room_of(fx, MADE_ROOM),
+                                             "members"), MALLORY);
+    g_free(push_event(fx, MADE_ROOM, MALLORY, "m.room.member",
+                      "{\"membership\":\"join\"}"));
+    g_free(push_text(fx, MADE_ROOM, MALLORY, "@bot !subagent run x"));
+    g_free(push_text(fx, MADE_ROOM, ALICE, "from the invitee"));
+    PUMP_UNTIL(fx->msgs->len == 1);
+    pump_for(150);
+    g_assert_cmpuint(fx->msgs->len, ==, 1);
+    g_assert_cmpstr(lc_inbound_message_get_sender_id(msg_at(fx, 0)), ==,
+                    ALICE);
+
+    /* The listed room is not narrowed: Mallory would be heard there. */
+    fx_free(fx);
+    create_hs_free(hs);
+}
+
+/* Whether the bot has sent a POST .../leave. */
+static gboolean
+asked_to_leave(Fx *fx)
+{
+    guint i;
+
+    for (i = 0; i < fx->server->mock->requests->len; i++) {
+        MockRequest *r = g_ptr_array_index(fx->server->mock->requests, i);
+
+        if (g_strcmp0(r->method, "POST") == 0 &&
+            g_str_has_suffix(r->path, "/leave"))
+            return TRUE;
+    }
+    return FALSE;
+}
+
+/*
+ * Asked for encryption and the homeserver made the room without it (it
+ * dropped the m.room.encryption it was sent): the call fails, the agent
+ * leaves the room, and nobody in it is heard.
+ */
+static void
+test_create_room_encryption_dropped(void)
+{
+    CreateHs *hs = NULL;
+    Fx *fx = create_fx(&hs);
+    g_autoptr(LcMatrixBackendRoomRequest) request = NULL;
+    g_autoptr(GError) error = NULL;
+    g_auto(GStrv) warnings = NULL;
+    gchar *room_id;
+
+    allow_warnings();
+    fx_connect(fx);
+    hs->drop_enc = TRUE;
+    request = request_for(ALICE, NULL);
+    room_id = create_room(fx, request, &warnings, &error);
+    g_assert_null(room_id);
+    g_assert_null(warnings);
+    g_assert_error(error, LC_ERROR, LC_ERROR_CHANNEL_SEND);
+    g_assert_nonnull(strstr(error->message, "without the encryption"));
+    g_assert_cmpuint(hs->calls, ==, 1);
+
+    /* It asked to leave. */
+    PUMP_UNTIL(asked_to_leave(fx));
+
+    /* And does not hear it. */
+    g_free(push_text(fx, MADE_ROOM, ALICE, "in the clear"));
+    g_free(push_text(fx, ROOM, ALICE, "listed"));
+    PUMP_UNTIL(fx->msgs->len == 1);
+    pump_for(150);
+    g_assert_cmpuint(fx->msgs->len, ==, 1);
+    g_assert_cmpstr(lc_inbound_message_get_room_id(msg_at(fx, 0)), ==, ROOM);
+    fx_free(fx);
+    create_hs_free(hs);
+}
+
+/*
+ * A follow-up step the homeserver refuses is a warning on the answer and
+ * in the log -- both a fixed text.  What the homeserver said reaches
+ * neither (only debug, escaped).
+ */
+static void
+test_create_room_warning_hygiene(void)
+{
+    CreateHs *hs = NULL;
+    Fx *fx = create_fx(&hs);
+    g_autoptr(LcMatrixBackendRoomRequest) request = NULL;
+    g_autoptr(GError) error = NULL;
+    g_auto(GStrv) warnings = NULL;
+    g_autofree gchar *room_id = NULL;
+    g_autoptr(GPtrArray) lines = g_ptr_array_new_with_free_func(g_free);
+    guint handler;
+    guint i;
+
+    allow_warnings();
+    fx_connect(fx);
+    PUMP_UNTIL(matrix_client_get_room(lc_matrix_glib_channel_get_client(
+                                          fx->bot), SPACE_ROOM) != NULL);
+    request = request_for(ALICE, NULL);
+    g_assert_true(lc_matrix_backend_room_request_set_parent_space(
+                      request, SPACE_ROOM, NULL));
+    state_refusal = "HOMESERVER-SAYS \\u001b[31m forged line";
+    handler = g_log_set_handler("LibreClaw",
+                                G_LOG_LEVEL_WARNING | G_LOG_LEVEL_MESSAGE,
+                                on_log_line, lines);
+    room_id = create_room(fx, request, &warnings, &error);
+    g_log_remove_handler("LibreClaw", handler);
+    state_refusal = NULL;
+
+    g_assert_no_error(error);
+    g_assert_cmpstr(room_id, ==, MADE_ROOM);
+    g_assert_nonnull(warnings);
+    for (i = 0; warnings[i] != NULL; i++) {
+        g_test_message("warning: %s", warnings[i]);
+        g_assert_null(strstr(warnings[i], "HOMESERVER-SAYS"));
+        g_assert_true(g_str_has_suffix(warnings[i], ": failed"));
+    }
+    g_assert_cmpuint(g_strv_length(warnings), ==, 2);
+    g_assert_cmpuint(lines->len, >, 0);
+    for (i = 0; i < lines->len; i++)
+        g_assert_null(strstr(g_ptr_array_index(lines, i), "HOMESERVER-SAYS"));
+    fx_free(fx);
+    create_hs_free(hs);
+}
+
+/* is_direct with more than one invitee is refused before /createRoom. */
+static void
+test_create_room_direct_needs_one(void)
+{
+    CreateHs *hs = NULL;
+    Fx *fx = create_fx(&hs);
+    g_autoptr(LcMatrixBackendRoomRequest) request = NULL;
+    g_autoptr(GError) error = NULL;
+    gchar *room_id;
+
+    fx_connect(fx);
+    request = request_for(ALICE, CAROL, NULL);
+    lc_matrix_backend_room_request_set_direct(request, TRUE);
+    room_id = create_room(fx, request, NULL, &error);
+    g_assert_null(room_id);
+    g_assert_error(error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT);
+    g_assert_nonnull(strstr(error->message, "exactly one"));
+    g_assert_cmpuint(hs->calls, ==, 0);
+    fx_free(fx);
+    create_hs_free(hs);
+}
+
+/* /createRoom answered with the encrypted room the fixture already has. */
+static void
+h_create_existing(
+    MockHomeserver    *mock,
+    SoupServerMessage *msg,
+    const MockRequest *request,
+    gpointer           user_data
+){
+    (void)mock;
+    (void)request;
+    (void)user_data;
+    reply_json(msg, 200, "{\"room_id\":\"" E2EE_ROOM "\"}");
+}
+
+/*
+ * In an encrypted room the agent created, a sender matrix-glib VERIFIED
+ * is trusted -- they can still use what their allow lists give them --
+ * and one from a device nobody verified is heard untrusted.
+ */
+static void
+test_create_room_encrypted_verified_trusted(void)
+{
+    EncFx *e = enc_fx_new_full(TRUE);
+    const gchar *only[] = { ROOM, NULL };
+    g_autoptr(LcMatrixBackendRoomRequest) request = NULL;
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *room_id = NULL;
+
+    mock_homeserver_add_handler(e->fx->server->mock, "POST",
+                                "/_matrix/client/v3/createRoom",
+                                h_create_existing, NULL);
+    /* Heard from now on only because the agent "created" it. */
+    lc_matrix_glib_channel_set_rooms(e->fx->bot, only);
+    request = request_for(ALICE, NULL);
+    room_id = create_room(e->fx, request, NULL, &error);
+    g_assert_no_error(error);
+    g_assert_cmpstr(room_id, ==, E2EE_ROOM);
+
+    alice_send(e, "{\"msgtype\":\"m.text\",\"body\":\"@bot !sessions\"}");
+    PUMP_UNTIL(e->fx->msgs->len == 1);
+    g_assert_true(lc_inbound_message_get_sender_trusted(msg_at(e->fx, 0)));
+
+    alice_other_device(e, "EVILDEV");
+    device_send(e->other,
+                "{\"msgtype\":\"m.text\",\"body\":\"@bot !subagent run x\"}");
+    PUMP_UNTIL(e->fx->msgs->len == 2);
+    g_assert_false(lc_inbound_message_get_sender_trusted(msg_at(e->fx, 1)));
+    enc_fx_free(e);
 }
 
 int
@@ -6543,6 +6838,16 @@ main(int argc, char *argv[])
                     test_create_room_in_space);
     g_test_add_func("/mg-channel/create-room/refusals",
                     test_create_room_refusals);
+    g_test_add_func("/mg-channel/create-room/invitees-only",
+                    test_create_room_invitees_only);
+    g_test_add_func("/mg-channel/create-room/encryption-dropped",
+                    test_create_room_encryption_dropped);
+    g_test_add_func("/mg-channel/create-room/warning-hygiene",
+                    test_create_room_warning_hygiene);
+    g_test_add_func("/mg-channel/create-room/direct-needs-one",
+                    test_create_room_direct_needs_one);
+    g_test_add_func("/mg-channel/create-room/encrypted-verified-trusted",
+                    test_create_room_encrypted_verified_trusted);
     g_test_add_func("/mg-channel/verify/sas-match", test_verify_sas_match);
     g_test_add_func("/mg-channel/verify/sas-mismatch",
                     test_verify_sas_mismatch);

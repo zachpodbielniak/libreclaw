@@ -44,6 +44,7 @@ G_DECLARE_FINAL_TYPE(FakeRoomChannel, fake_room_channel, FAKE, ROOM_CHANNEL,
 struct _FakeRoomChannel
 {
     GObject              parent_instance;
+    const gchar         *id;             /* the channel id ("matrix") */
     guint                calls;          /* create_room requests seen */
     LcMatrixBackendRoomRequest *last;           /* the last one */
     GError              *fail_with;      /* answer with this, if set */
@@ -61,8 +62,7 @@ G_DEFINE_FINAL_TYPE_WITH_CODE(
 static const gchar *
 fake_get_id(LcChannel *channel)
 {
-    (void)channel;
-    return "matrix";
+    return FAKE_ROOM_CHANNEL(channel)->id;
 }
 
 static const gchar *
@@ -173,7 +173,7 @@ fake_room_channel_class_init(FakeRoomChannelClass *klass)
 static void
 fake_room_channel_init(FakeRoomChannel *self)
 {
-    (void)self;
+    self->id = "matrix";
 }
 
 /* ========================================================================= */
@@ -363,6 +363,36 @@ test_request_text(void)
     g_clear_error(&error);
     g_assert_false(lc_matrix_backend_room_request_set_name(request, "bad \xff", &error));
     g_clear_error(&error);
+    {
+        /* Text that shows as something else: bidi overrides and
+         * isolates, zero-width characters. */
+        static const gchar * const deceptive[] = {
+            "Ops\xe2\x80\xae" "gnp.exe",    /* U+202E RLO */
+            "Ops\xe2\x80\xaa",              /* U+202A LRE */
+            "a\xe2\x81\xa6" "b",            /* U+2066 LRI */
+            "a\xe2\x81\xa9" "b",            /* U+2069 PDI */
+            "a\xe2\x80\x8b" "b",            /* U+200B ZWSP */
+            "a\xe2\x80\x8f" "b",            /* U+200F RLM */
+            "\xef\xbb\xbf" "a",             /* U+FEFF BOM */
+            NULL
+        };
+        guint d;
+
+        for (d = 0; deceptive[d] != NULL; d++) {
+            g_assert_false(lc_matrix_backend_room_request_set_name(
+                               request, deceptive[d], &error));
+            g_assert_error(error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT);
+            g_clear_error(&error);
+            g_assert_false(lc_matrix_backend_room_request_set_topic(
+                               request, deceptive[d], &error));
+            g_assert_error(error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT);
+            g_clear_error(&error);
+        }
+        /* Their neighbours are fine (U+2010 hyphen, U+2070 superscript). */
+        g_assert_true(lc_matrix_backend_room_request_set_topic(
+                          request, "a\xe2\x80\x90" "b\xe2\x81\xb0", &error));
+        g_assert_no_error(error);
+    }
     g_assert_cmpstr(lc_matrix_backend_room_request_get_name(request), ==,
                     "Grill \xf0\x9f\x94\xa5");
 
@@ -706,6 +736,10 @@ test_rest_validation(void)
         { "{\"invitees\":[\"@a:x.org\"],\"parent_space\":\"#s:x.org\"}",
                                                         "parent_space" },
         { "{\"invitees\":[\"@a:x.org\"],\"channel\":[]}", "channel" },
+        { "{\"invitees\":[\"@a:x.org\",\"@b:x.org\"],\"is_direct\":true}",
+                                                        "exactly one" },
+        { "{\"invitees\":[\"@a:x.org\"],\"name\":\"a\\u202eb\"}", "name" },
+        { "{\"invitees\":[\"@a:x.org\"],\"topic\":\"a\\u200bb\"}", "topic" },
     };
     Fixture *f = fixture_setup(LC_ROUTING_MODE_SENDER_ROOM);
     g_autoptr(GString) many = g_string_new("{\"invitees\":[");
@@ -959,6 +993,62 @@ test_rest_whoami_lists_scope(void)
     fixture_teardown(f);
 }
 
+/* Collects the domain's messages. */
+static void
+on_log(
+    const gchar    *domain,
+    GLogLevelFlags  level,
+    const gchar    *message,
+    gpointer        user_data
+){
+    (void)domain;
+    (void)level;
+    g_ptr_array_add(user_data, g_strdup(message));
+}
+
+/*
+ * The channel id in the request is logged, and comes from the body: no
+ * control character from it reaches the log, only '?'.
+ */
+static void
+test_rest_log_hygiene(void)
+{
+    Fixture *f = fixture_setup(LC_ROUTING_MODE_SENDER_ROOM);
+    g_autoptr(FakeRoomChannel) odd = g_object_new(FAKE_TYPE_ROOM_CHANNEL,
+                                                  NULL);
+    g_autoptr(GPtrArray) lines = g_ptr_array_new_with_free_func(g_free);
+    gboolean seen = FALSE;
+    guint handler;
+    guint i;
+    Resp r;
+
+    odd->id = "evil\x1b[2J\nFAKE: line";
+    g_assert_true(lc_channel_manager_register(f->channels, LC_CHANNEL(odd)));
+    handler = g_log_set_handler("LibreClaw", G_LOG_LEVEL_MESSAGE, on_log,
+                                lines);
+    r = post_rooms(f, "creatorsecret",
+                   "{\"invitees\":[\"@a:x.org\"],"
+                   "\"channel\":\"evil\\u001b[2J\\nFAKE: line\"}");
+    g_log_remove_handler("LibreClaw", handler);
+    g_assert_cmpuint(r.status, ==, 200);
+    resp_clear(&r);
+    g_assert_cmpuint(odd->calls, ==, 1);
+
+    for (i = 0; i < lines->len; i++) {
+        const gchar *line = g_ptr_array_index(lines, i);
+        const gchar *p;
+
+        if (strstr(line, "creates a room") == NULL)
+            continue;
+        seen = TRUE;
+        g_assert_nonnull(strstr(line, "evil?[2J?FAKE: line"));
+        for (p = line; *p != '\0'; p++)
+            g_assert_false(g_ascii_iscntrl(*p));
+    }
+    g_assert_true(seen);
+    fixture_teardown(f);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -984,6 +1074,7 @@ main(int argc, char **argv)
                     test_rest_channel_errors);
     g_test_add_func("/api-rooms/rest/whoami-lists-scope",
                     test_rest_whoami_lists_scope);
+    g_test_add_func("/api-rooms/rest/log-hygiene", test_rest_log_hygiene);
 
     return g_test_run();
 }
