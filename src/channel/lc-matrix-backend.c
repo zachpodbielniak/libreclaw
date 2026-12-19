@@ -137,8 +137,23 @@ lc_matrix_backend_create(
         return NULL;
     }
 
-    if (!lc_matrix_backend_wants_matrix_glib(config))
+    if (!lc_matrix_backend_wants_matrix_glib(config)) {
+        const gchar * const *accept;
+
+        /*
+         * Invites, knocks and room upgrades (VENTURE #478) are the
+         * matrix-glib channel's.  The libsoup one is removed at parity
+         * and is not taught them; a list given to it is said, once,
+         * rather than silently doing nothing.
+         */
+        accept = (const gchar * const *)lc_config_get_channel_string_list(
+            config, "matrix", "accept_invites_from");
+        if (accept != NULL && accept[0] != NULL)
+            g_message("matrix-channel: accept_invites_from is read only by "
+                      "the matrix-glib channel (backend: matrix-glib); the "
+                      "libsoup channel joins no invite and answers no knock");
         return lc_matrix_channel_new_from_config(config, config_path, error);
+    }
 
     /*
      * Encryption (or the matrix-glib channel by name) was asked for.  It

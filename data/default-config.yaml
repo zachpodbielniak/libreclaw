@@ -507,6 +507,15 @@ channels:
     # useful for DMs
     # allowed_without_mention:
     #   - "!<id>:matrix.example.com"
+
+    # Who may bring the agent into a room (Since 0.43.0, matrix-glib
+    # channel only).  An invite from a listed user id, or from any user
+    # on a listed server, is joined; a knock by one of them on a room the
+    # agent may invite into is answered with an invite.  Exact matches
+    # only: no wildcards or suffixes.  Empty: nothing is accepted.
+    # accept_invites_from:
+    #   - "@you:matrix.example.com"
+    #   - "matrix.example.com"
   local:
     enabled: true
     # track_messages: true

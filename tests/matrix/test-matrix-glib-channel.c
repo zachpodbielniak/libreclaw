@@ -96,6 +96,13 @@ typedef struct {
      * into the room under relabel_to (a homeserver relabelling). */
     const gchar         *relabel_from;
     const gchar         *relabel_to;
+    /* Invites, joins and knocks (#478). */
+    JsonObject          *invites;        /* rooms.invite of the next sync */
+    guint                joins;          /* POST /join requests */
+    gchar               *last_join;      /* the room the last one named */
+    gchar               *last_join_query;
+    gboolean             join_fail;      /* /join answers 403 */
+    GPtrArray           *invited;        /* users POST /invite named */
 } Fx;
 
 /*
@@ -586,6 +593,7 @@ fx_new(void)
     fx->media = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
                                       (GDestroyNotify)g_bytes_unref);
     fx->held = g_ptr_array_new_with_free_func(g_object_unref);
+    fx->invited = g_ptr_array_new_with_free_func(g_free);
     fx->dir = g_dir_make_tmp("lc-mg-XXXXXX", NULL);
     current_fx = fx;
 
@@ -668,6 +676,10 @@ fx_free(Fx *fx)
     g_hash_table_unref(fx->media);
     g_free(fx->dir);
     g_free(fx->device_name);
+    g_clear_pointer(&fx->invites, json_object_unref);
+    g_free(fx->last_join);
+    g_free(fx->last_join_query);
+    g_ptr_array_unref(fx->invited);
     g_clear_error(&fx->connect_error);
     if (current_fx == fx)
         current_fx = NULL;
@@ -4915,6 +4927,473 @@ test_e2ee_agent_sigterm_keeps_state(void)
     enc_fx_free(e);
 }
 
+/* ========================================================================= */
+/* Invites, knocks and room upgrades (VENTURE #478)                          */
+/* ========================================================================= */
+
+#define ROOM3      "!invited:example.org"
+#define ROOM4      "!uninvited:example.org"
+#define ROOM_NEW   "!upgraded:example.org"
+#define DAVE       "@dave:example.org"
+
+/* A held /sync of the bot's, answered with rooms.invite added. */
+typedef struct {
+    Fx                *fx;
+    SoupServerMessage *msg;
+    gchar             *pair;
+} InviteSync;
+
+static gboolean
+invite_sync_answer(gpointer user_data)
+{
+    InviteSync *held = user_data;
+    g_autoptr(JsonObject) response = NULL;
+    g_autofree gchar *user = NULL;
+    const gchar *bar;
+
+    bar = strchr(held->pair, '|');
+    user = g_strndup(held->pair, (gsize)(bar - held->pair));
+    response = e2ee_sync_response(held->fx->server, user, bar + 1);
+    if (held->fx->invites != NULL && g_strcmp0(user, BOT) == 0) {
+        json_object_set_object_member(e2ee_child(response, "rooms"),
+                                      "invite", held->fx->invites);
+        held->fx->invites = NULL;
+    }
+    e2ee_reply(held->msg, 200, response);
+    soup_server_message_unpause(held->msg);
+    return G_SOURCE_REMOVE;
+}
+
+static void
+invite_sync_free(gpointer user_data)
+{
+    InviteSync *held = user_data;
+
+    g_object_unref(held->msg);
+    g_free(held->pair);
+    g_free(held);
+}
+
+/* GET /sync as matrix-glib's mock answers it, plus fx->invites once. */
+static void
+h_sync_invites(
+    MockHomeserver    *mock,
+    SoupServerMessage *msg,
+    const MockRequest *request,
+    gpointer           user_data
+){
+    Fx *fx = user_data;
+    const gchar *pair = caller_of(fx, request);
+    InviteSync *held;
+    GSource *source;
+
+    (void)mock;
+    if (pair == NULL) {
+        reply_json(msg, 401, "{\"errcode\":\"M_UNKNOWN_TOKEN\"}");
+        return;
+    }
+    held = g_new0(InviteSync, 1);
+    held->fx   = fx;
+    held->msg  = g_object_ref(msg);
+    held->pair = g_strdup(pair);
+    soup_server_message_pause(msg);
+    source = g_timeout_source_new(E2EE_SYNC_DELAY_MS);
+    g_source_set_callback(source, invite_sync_answer, held, invite_sync_free);
+    g_source_attach(source, g_main_context_get_thread_default());
+    g_source_unref(source);
+}
+
+/* Appends a state event to @room_id; returns its id. */
+static gchar *
+push_state(
+    Fx          *fx,
+    const gchar *room_id,
+    const gchar *sender,
+    const gchar *type,
+    const gchar *state_key,
+    const gchar *content_json
+){
+    gchar *event_id = push_event(fx, room_id, sender, type, content_json);
+    JsonArray *events = e2ee_array(room_of(fx, room_id), "events");
+
+    json_object_set_string_member(
+        json_array_get_object_element(events,
+                                      json_array_get_length(events) - 1),
+        "state_key", state_key);
+    return event_id;
+}
+
+/* POST /join/{room}: the bot becomes a member (or is refused). */
+static void
+h_join(
+    MockHomeserver    *mock,
+    SoupServerMessage *msg,
+    const MockRequest *request,
+    gpointer           user_data
+){
+    Fx *fx = user_data;
+    g_auto(GStrv) parts = g_strsplit(request->path, "/", -1);
+    g_autofree gchar *room_id = NULL;
+    g_autofree gchar *json = NULL;
+
+    (void)mock;
+    /* /_matrix/client/v3/join/{room} */
+    room_id = g_uri_unescape_string(parts[5], NULL);
+    fx->joins++;
+    g_free(fx->last_join);
+    fx->last_join = g_strdup(room_id);
+    g_free(fx->last_join_query);
+    fx->last_join_query = g_strdup(request->query);
+    if (fx->join_fail) {
+        reply_json(msg, 403, "{\"errcode\":\"M_FORBIDDEN\","
+                             "\"error\":\"not \\u001b[31mallowed\"}");
+        return;
+    }
+    json_array_add_string_element(e2ee_array(room_of(fx, room_id), "members"),
+                                  BOT);
+    g_free(push_state(fx, room_id, BOT, "m.room.member", BOT,
+                      "{\"membership\":\"join\"}"));
+    json = g_strdup_printf("{\"room_id\":\"%s\"}", room_id);
+    reply_json(msg, 200, json);
+}
+
+/* POST /rooms/{room}/invite: the user is recorded. */
+static void
+h_rooms_post(
+    MockHomeserver    *mock,
+    SoupServerMessage *msg,
+    const MockRequest *request,
+    gpointer           user_data
+){
+    Fx *fx = user_data;
+    g_autoptr(JsonObject) body = NULL;
+
+    (void)mock;
+    if (!g_str_has_suffix(request->path, "/invite")) {
+        reply_json(msg, 404, "{\"errcode\":\"M_UNRECOGNIZED\"}");
+        return;
+    }
+    body = e2ee_parse(request->body);
+    g_ptr_array_add(fx->invited,
+                    g_strdup(json_object_get_string_member(body, "user_id")));
+    reply_json(msg, 200, "{}");
+}
+
+/* Serves rooms.invite, /join and /invite for the tests below. */
+static void
+fx_membership_routes(Fx *fx)
+{
+    MockHomeserver *mock = fx->server->mock;
+
+    mock_homeserver_add_handler(mock, "GET", "/_matrix/client/v3/sync",
+                                h_sync_invites, fx);
+    mock_homeserver_add_handler(mock, "POST", "/_matrix/client/v3/join/*",
+                                h_join, fx);
+    mock_homeserver_add_handler(mock, "POST", "/_matrix/client/v3/rooms/*",
+                                h_rooms_post, fx);
+}
+
+/* Whether the bot invited @user_id. */
+static gboolean
+fx_invited(
+    Fx          *fx,
+    const gchar *user_id
+){
+    guint i;
+
+    for (i = 0; i < fx->invited->len; i++)
+        if (g_strcmp0(g_ptr_array_index(fx->invited, i), user_id) == 0)
+            return TRUE;
+    return FALSE;
+}
+
+/* Counts warnings instead of aborting on them. */
+static void
+count_log(
+    const gchar    *domain,
+    GLogLevelFlags  level,
+    const gchar    *message,
+    gpointer        user_data
+){
+    guint *warnings = user_data;
+
+    if ((level & G_LOG_LEVEL_WARNING) != 0)
+        (*warnings)++;
+    g_log_default_handler(domain, level, message, NULL);
+}
+
+/*
+ * accept_invites_from, from the configuration: user ids and server names
+ * are taken; a wildcard, a suffix or a bare word is refused, never read
+ * as a server that matches nobody.
+ */
+static void
+test_accept_config(void)
+{
+    g_autofree gchar *dir = g_dir_make_tmp("lc-mg-cfg-XXXXXX", NULL);
+    g_autofree gchar *path = g_build_filename(dir, "agent.yaml", NULL);
+    const gchar *bad[] = { "\"*.example.org\"", "\".example.org\"",
+                           "\"@alice\"", "\"example.org:x:y\"", NULL };
+    guint i;
+
+    lc_matrix_glib_register();
+    for (i = 0; bad[i] != NULL; i++) {
+        g_autoptr(LcConfig) config = lc_config_new();
+        g_autoptr(GError) error = NULL;
+        g_autofree gchar *yaml = NULL;
+        LcChannel *channel;
+
+        yaml = g_strdup_printf(
+            "agent:\n  name: mg\nai:\n  model: sonnet\n"
+            "channels:\n  matrix:\n    enabled: true\n"
+            "    backend: matrix-glib\n"
+            "    homeserver: https://matrix.example.org\n"
+            "    user_id: \"@bot:example.org\"\n    access_token: t\n"
+            "    accept_invites_from:\n      - \"@alice:example.org\"\n"
+            "      - %s\n", bad[i]);
+        g_assert_true(g_file_set_contents(path, yaml, -1, NULL));
+        g_assert_true(lc_config_load_from_path(config, path, &error));
+        channel = lc_matrix_backend_create(config, path, &error);
+        if (channel != NULL)
+            g_error("accept_invites_from %s was taken", bad[i]);
+        g_assert_error(error, LC_ERROR, LC_ERROR_CONFIG_INVALID);
+        g_assert_nonnull(strstr(error->message, "accept_invites_from"));
+    }
+
+    {
+        g_autoptr(LcConfig) config = lc_config_new();
+        g_autoptr(GError) error = NULL;
+        g_autoptr(LcChannel) channel = NULL;
+
+        g_assert_true(g_file_set_contents(path,
+            "agent:\n  name: mg\nai:\n  model: sonnet\n"
+            "channels:\n  matrix:\n    enabled: true\n"
+            "    backend: matrix-glib\n"
+            "    homeserver: https://matrix.example.org\n"
+            "    user_id: \"@bot:example.org\"\n    access_token: t\n"
+            "    accept_invites_from:\n      - \"@alice:example.org\"\n"
+            "      - friends.example\n      - \"[::1]:8448\"\n",
+            -1, NULL));
+        g_assert_true(lc_config_load_from_path(config, path, &error));
+        channel = lc_matrix_backend_create(config, path, &error);
+        g_assert_no_error(error);
+        g_assert_true(LC_IS_MATRIX_GLIB_CHANNEL(channel));
+    }
+    g_remove(path);
+    g_rmdir(dir);
+}
+
+/*
+ * A knock on a room the agent may invite into is answered with an invite
+ * when the knocker is listed: the same user id, or the same server name.
+ * Exactly: a subdomain, other case or another server is not listed and
+ * the knock is left pending.  A room where the agent may not invite
+ * leaves even a listed knock alone, and a knock is answered once.
+ */
+static void
+test_knock_answered(void)
+{
+    Fx *fx = fx_new();
+    const gchar *list[] = { "@erin:other.example", "friends.example", NULL };
+    const gchar *members[] = { ALICE, BOT, NULL };
+
+    plain_room(fx, ROOM, members, NULL);
+    plain_room(fx, ROOM2, members, NULL);
+    /* ROOM2: inviting needs 50, and the bot has the default 0. */
+    g_free(push_state(fx, ROOM2, ALICE, "m.room.power_levels", "",
+                      "{\"users\":{\"" ALICE "\":100},\"invite\":50}"));
+    fx_membership_routes(fx);
+    fx_bot(fx, TRUE);
+    lc_matrix_glib_channel_set_accept_invites_from(fx->bot, list);
+    fx_connect(fx);
+
+    g_free(push_state(fx, ROOM, "@erin:other.example", "m.room.member",
+                      "@erin:other.example", "{\"membership\":\"knock\"}"));
+    g_free(push_state(fx, ROOM, "@frank:friends.example", "m.room.member",
+                      "@frank:friends.example", "{\"membership\":\"knock\"}"));
+    g_free(push_state(fx, ROOM, "@gus:sub.friends.example", "m.room.member",
+                      "@gus:sub.friends.example",
+                      "{\"membership\":\"knock\"}"));
+    g_free(push_state(fx, ROOM, "@hal:Friends.example", "m.room.member",
+                      "@hal:Friends.example", "{\"membership\":\"knock\"}"));
+    g_free(push_state(fx, ROOM, "@erin:other.example.evil", "m.room.member",
+                      "@erin:other.example.evil",
+                      "{\"membership\":\"knock\"}"));
+    g_free(push_state(fx, ROOM2, "@erin:other.example", "m.room.member",
+                      "@erin:other.example", "{\"membership\":\"knock\"}"));
+    PUMP_UNTIL(fx->invited->len == 2);
+    g_free(push_text(fx, ROOM, ALICE, "@bot later"));
+    PUMP_UNTIL(fx->msgs->len == 1);
+    pump_for(200);
+
+    g_assert_cmpuint(fx->invited->len, ==, 2);
+    g_assert_true(fx_invited(fx, "@erin:other.example"));
+    g_assert_true(fx_invited(fx, "@frank:friends.example"));
+    /* Every invite went to ROOM, none to ROOM2. */
+    g_assert_cmpuint(mock_homeserver_count(
+                         fx->server->mock,
+                         "/_matrix/client/v3/rooms/" ROOM "/invite"), ==, 2);
+    g_assert_cmpuint(mock_homeserver_count(
+                         fx->server->mock,
+                         "/_matrix/client/v3/rooms/" ROOM2 "/invite"), ==, 0);
+    fx_free(fx);
+}
+
+/* ROOM_NEW, made by Alice as ROOM's replacement; the bot is not in it. */
+static void
+fx_replacement(
+    Fx       *fx,
+    gboolean  bot_member
+){
+    const gchar *alice_only[] = { ALICE, NULL };
+    const gchar *both[] = { ALICE, BOT, NULL };
+    JsonObject *create;
+    JsonObject *predecessor;
+
+    plain_room(fx, ROOM_NEW, bot_member ? both : alice_only, NULL);
+    create = json_array_get_object_element(
+        e2ee_array(room_of(fx, ROOM_NEW), "events"), 0);
+    predecessor = json_object_new();
+    json_object_set_string_member(predecessor, "room_id", ROOM);
+    json_object_set_object_member(
+        json_object_get_object_member(create, "content"), "predecessor",
+        predecessor);
+}
+
+#define TOMBSTONE "{\"replacement_room\":\"" ROOM_NEW "\",\"body\":\"moved\"}"
+
+/*
+ * A tombstone in a room the agent is in: the replacement is joined
+ * through the tombstone sender's server, its earlier history is not
+ * answered, its messages carry the old room as their session room (so
+ * the conversation keeps its session, even under a room list naming only
+ * the old room), the old room is answered no more, and a reply still
+ * addressed to the old room lands in the new one.
+ */
+static void
+test_upgrade_followed(void)
+{
+    Fx *fx = fx_new();
+    const gchar *only[] = { ROOM, NULL };
+    g_autoptr(LcRouter) router = lc_router_new(LC_ROUTING_MODE_SENDER_ROOM);
+    g_autofree gchar *key = NULL;
+    g_autoptr(GError) error = NULL;
+    LcOutboundMessage *out;
+
+    plain_room(fx, ROOM, PLAIN_MEMBERS, PLAIN_NAMES);
+    fx_replacement(fx, FALSE);
+    g_free(push_text(fx, ROOM_NEW, ALICE, "@bot said before the bot came"));
+    fx_membership_routes(fx);
+    fx_bot(fx, TRUE);
+    lc_matrix_glib_channel_set_rooms(fx->bot, only);
+    fx_connect(fx);
+
+    g_free(push_state(fx, ROOM, ALICE, "m.room.tombstone", "", TOMBSTONE));
+    PUMP_UNTIL(fx->joins == 1);
+    g_assert_cmpstr(fx->last_join, ==, ROOM_NEW);
+    g_assert_nonnull(fx->last_join_query);
+    g_assert_nonnull(strstr(fx->last_join_query, "via=example.org"));
+    PUMP_UNTIL(matrix_client_get_room(lc_matrix_glib_channel_get_client(
+                                          fx->bot), ROOM_NEW) != NULL &&
+               matrix_room_get_membership(matrix_client_get_room(
+                   lc_matrix_glib_channel_get_client(fx->bot), ROOM_NEW)) ==
+               MATRIX_MEMBERSHIP_JOIN);
+
+    g_free(push_text(fx, ROOM, ALICE, "@bot in the old room"));
+    g_free(push_text(fx, ROOM_NEW, ALICE, "@bot in the new room"));
+    PUMP_UNTIL(fx->msgs->len == 1);
+    pump_for(200);
+    g_assert_cmpuint(fx->msgs->len, ==, 1);
+    g_assert_cmpstr(lc_inbound_message_get_body(msg_at(fx, 0)), ==,
+                    "@bot in the new room");
+    g_assert_cmpstr(lc_inbound_message_get_room_id(msg_at(fx, 0)), ==,
+                    ROOM_NEW);
+    g_assert_cmpstr(lc_inbound_message_get_session_room(msg_at(fx, 0)), ==,
+                    ROOM);
+    key = lc_router_resolve_session_key(router, msg_at(fx, 0));
+    g_assert_cmpstr(key, ==, "matrix:" ROOM ":" ALICE);
+
+    /* A reply addressed to the old room goes to the new one. */
+    out = lc_outbound_message_new("matrix", ROOM, NULL, "answered", NULL,
+                                  NULL);
+    g_assert_true(bot_send(fx, out, &error));
+    g_assert_no_error(error);
+    lc_outbound_message_free(out);
+    g_assert_cmpstr(json_object_get_string_member(
+                        content_of(last_from(fx, ROOM_NEW, BOT)), "body"),
+                    ==, "answered");
+    g_assert_null(last_from(fx, ROOM, BOT));
+    g_assert_cmpuint(fx->joins, ==, 1);
+    fx_free(fx);
+}
+
+/*
+ * A replacement that cannot be joined: said once (a warning, its reason
+ * escaped), the old room is still answered, and nothing is retried when
+ * the tombstone comes round again.
+ */
+static void
+test_upgrade_join_fails(void)
+{
+    Fx *fx = fx_new();
+    guint warnings = 0;
+    guint handler;
+
+    plain_room(fx, ROOM, PLAIN_MEMBERS, PLAIN_NAMES);
+    fx_replacement(fx, FALSE);
+    fx_membership_routes(fx);
+    fx->join_fail = TRUE;
+    fx_bot(fx, TRUE);
+    fx_connect(fx);
+
+    allow_warnings();
+    handler = g_log_set_handler("LibreClaw", G_LOG_LEVEL_WARNING, count_log,
+                                &warnings);
+    g_free(push_state(fx, ROOM, ALICE, "m.room.tombstone", "", TOMBSTONE));
+    PUMP_UNTIL(fx->joins == 1 && warnings == 1);
+    g_free(push_state(fx, ROOM, ALICE, "m.room.tombstone", "", TOMBSTONE));
+    g_free(push_text(fx, ROOM, ALICE, "@bot still here?"));
+    PUMP_UNTIL(fx->msgs->len == 1);
+    pump_for(300);
+    g_log_remove_handler("LibreClaw", handler);
+
+    g_assert_cmpuint(fx->joins, ==, 1);
+    g_assert_cmpuint(warnings, ==, 1);
+    g_assert_cmpstr(lc_inbound_message_get_room_id(msg_at(fx, 0)), ==, ROOM);
+    g_assert_null(lc_inbound_message_get_session_room(msg_at(fx, 0)));
+    fx_free(fx);
+}
+
+/*
+ * After a restart the agent is in both rooms: the link is made again
+ * from the rooms' own state (the tombstone and the replacement's
+ * predecessor), with no join request.
+ */
+static void
+test_upgrade_restart(void)
+{
+    Fx *fx = fx_new();
+
+    plain_room(fx, ROOM, PLAIN_MEMBERS, PLAIN_NAMES);
+    fx_replacement(fx, TRUE);
+    g_free(push_state(fx, ROOM, ALICE, "m.room.tombstone", "", TOMBSTONE));
+    fx_membership_routes(fx);
+    fx_bot(fx, TRUE);
+    fx_connect(fx);
+
+    g_free(push_text(fx, ROOM, ALICE, "@bot old"));
+    g_free(push_text(fx, ROOM_NEW, ALICE, "@bot new"));
+    PUMP_UNTIL(fx->msgs->len == 1);
+    pump_for(200);
+    g_assert_cmpuint(fx->msgs->len, ==, 1);
+    g_assert_cmpstr(lc_inbound_message_get_body(msg_at(fx, 0)), ==,
+                    "@bot new");
+    g_assert_cmpstr(lc_inbound_message_get_session_room(msg_at(fx, 0)), ==,
+                    ROOM);
+    g_assert_cmpuint(fx->joins, ==, 0);
+    fx_free(fx);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -4927,6 +5406,11 @@ main(int argc, char *argv[])
     g_test_init(&argc, &argv, NULL);
 
     g_test_add_func("/mg-channel/construction", test_construction);
+    g_test_add_func("/mg-channel/accept/config", test_accept_config);
+    g_test_add_func("/mg-channel/accept/knock-answered", test_knock_answered);
+    g_test_add_func("/mg-channel/upgrade/followed", test_upgrade_followed);
+    g_test_add_func("/mg-channel/upgrade/join-fails", test_upgrade_join_fails);
+    g_test_add_func("/mg-channel/upgrade/restart", test_upgrade_restart);
     g_test_add_func("/mg-channel/connect/no-token-refused",
                     test_no_token_refused);
     g_test_add_func("/mg-channel/connect/wrong-account-refused",

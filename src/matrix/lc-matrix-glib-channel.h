@@ -47,6 +47,30 @@ lc_matrix_glib_channel_new(
 
 void lc_matrix_glib_channel_set_rooms(LcMatrixGlibChannel *self,
                                       const gchar *const  *rooms);
+
+/**
+ * lc_matrix_glib_channel_set_accept_invites_from:
+ * @self: an #LcMatrixGlibChannel
+ * @entries: (nullable) (array zero-terminated=1): Matrix user ids and
+ *   server names, or %NULL for none
+ *
+ * `channels.matrix.accept_invites_from` (VENTURE #478).  An invite whose
+ * sender is listed -- the same user id, or a server name equal to the
+ * sender's server part -- is joined; a knock on a room the agent may
+ * invite into is answered with an invite when the knocker is listed.
+ * Anything else is left pending.  Matching is exact: no wildcards,
+ * suffixes or case folding.  An entry that is neither a user id nor a
+ * server name is skipped with a message.  Invites and knocks left
+ * pending under the old list are looked at again after the next sync.
+ *
+ * Invites need matrix-glib 0.22.5 or later, which names an invite's
+ * sender; built against an older one, only knocks are answered.
+ *
+ * Since: 0.43.0
+ */
+void lc_matrix_glib_channel_set_accept_invites_from(
+                                      LcMatrixGlibChannel *self,
+                                      const gchar *const  *entries);
 void lc_matrix_glib_channel_set_allowed_without_mention(
                                       LcMatrixGlibChannel *self,
                                       const gchar *const  *rooms);

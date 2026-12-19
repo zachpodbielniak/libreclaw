@@ -71,6 +71,8 @@ curl -X POST \
 
 Note: The =!= in room IDs must be URL-encoded as =%21= and =:= as =%3A=.
 
+With the matrix-glib channel (=backend: matrix-glib= or =encryption: true=) the agent can let itself in (Since 0.43.0): list the people and servers it may take invites from in =accept_invites_from= and an invite from one of them is joined, a knock from one of them on a room the agent administers is answered with an invite, and anything else is left pending. When a room is upgraded (=m.room.tombstone=) the agent joins the replacement and the conversation carries on there in the same session. See [[file:matrix-glib-channel.org::*Invites, knocks and room upgrades (VENTURE #478)][Invites, knocks and room upgrades]].
+
 *** Configuration
 #+begin_src yaml
 channels:

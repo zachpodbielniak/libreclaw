@@ -52,6 +52,9 @@
  *   4. ::message-received, one per event: one turn per message.  The
  *      channel never raises typing; LcApp does that when it drains the
  *      message into a turn (AGENTS.md).
+ *
+ * Invites, knocks and room upgrades (VENTURE #478) are decided once a
+ * batch is applied, from the rooms it touched: see that section.
  */
 
 #include "matrix/lc-matrix-glib-channel.h"
@@ -91,6 +94,15 @@ static void lc_matrix_glib_channel_backend_init(LcMatrixBackendInterface *iface)
 static void lc_matrix_glib_channel_verifier_init(LcDeviceVerifierInterface *iface);
 static void verify_attach(LcMatrixGlibChannel *self);
 static void verify_detach(LcMatrixGlibChannel *self, const gchar *reason);
+static const gchar *upgrade_root(LcMatrixGlibChannel *self,
+                                 const gchar *room_id);
+static const gchar *upgrade_final(LcMatrixGlibChannel *self,
+                                  const gchar *room_id);
+static void membership_note_room(LcMatrixGlibChannel *self,
+                                 const gchar *room_id, gboolean knocks);
+static void membership_work(LcMatrixGlibChannel *self);
+static void drop_before_own_join(LcMatrixGlibChannel *self,
+                                 GPtrArray *items);
 
 typedef struct _InItem InItem;
 typedef struct _SendJob SendJob;
@@ -178,6 +190,30 @@ struct _LcMatrixGlibChannel
     gulong               verify_request_id;
     guint                flow_purge_id;    /* lc_source token */
     gboolean             bootstrapping;    /* one bootstrap at a time */
+
+    /* Invites and knocks (VENTURE #478).  accept_invites_from: user ids
+     * and server names whose invites are joined and whose knocks are
+     * answered.  A decision is made, and logged, once: room id (or
+     * "room\x1fuser" for a knock) -> DECIDED_*. */
+    GStrv                accept_from;
+    gboolean             accept_version_said;
+    GHashTable          *invite_seen;
+    GHashTable          *knock_seen;
+    /* What the last batch touched, decided when it ends (::synced):
+     * rooms to look at, rooms whose knocks to scan, "room\x1fuser". */
+    GHashTable          *pending_rooms;
+    GHashTable          *knock_rooms;
+    GHashTable          *pending_knocks;
+    /* Rooms the agent asked to join and has not seen its join in yet:
+     * the batch that brings the join drops the history before it. */
+    GHashTable          *joining;
+
+    /* Room upgrades (VENTURE #478): old room id <-> replacement, for the
+     * upgrades the agent followed; the replaced rooms whose replacement
+     * it tried to join (once per process). */
+    GHashTable          *successor;
+    GHashTable          *predecessor;
+    GHashTable          *upgrade_tried;
 };
 
 G_DEFINE_FINAL_TYPE_WITH_CODE(
@@ -1553,6 +1589,7 @@ in_filter(
     const gchar *mention_body;
     const gchar *replied_id = NULL;
     const gchar *why;
+    const gchar *root;
     EventTrust trust;
 
     readable = readable_event(item->event);
@@ -1577,8 +1614,22 @@ in_filter(
         return FALSE;
     }
 
+    /*
+     * A room the agent followed an upgrade out of (#478) is answered no
+     * more: the conversation goes on in its replacement.  The room lists
+     * below name the room the conversation started in, so a replacement
+     * is what its first predecessor was.
+     */
+    if (g_hash_table_contains(self->successor, item->room_id)) {
+        g_debug("matrix-glib: %s in %s dropped: the room was replaced",
+                matrix_event_get_event_id(item->event), item->room_id);
+        return FALSE;
+    }
+    root = upgrade_root(self, item->room_id);
+
     if (self->rooms != NULL && self->rooms[0] != NULL &&
-        !strv_has(self->rooms, item->room_id))
+        !strv_has(self->rooms, item->room_id) &&
+        (root == NULL || !strv_has(self->rooms, root)))
         return FALSE;
 
     type = matrix_event_get_event_type(readable);
@@ -1634,7 +1685,8 @@ in_filter(
     mention_body = relates != NULL ? strip_reply_fallback(body) : body;
 
     if (self->require_mention &&
-        !strv_has(self->allowed_without_mention, item->room_id))
+        !strv_has(self->allowed_without_mention, item->room_id) &&
+        (root == NULL || !strv_has(self->allowed_without_mention, root)))
     {
         if (!body_contains_mention(self->user_id, mention_body) &&
             !mentions_list_has(content, self->user_id) &&
@@ -1711,6 +1763,10 @@ in_deliver(
 
     /* Only an authenticated sender may be granted anything (#589). */
     lc_inbound_message_set_sender_trusted(msg, item->trusted);
+
+    /* A replacement room carries on the replaced room's session (#478). */
+    lc_inbound_message_set_session_room(msg,
+                                        upgrade_root(self, item->room_id));
 
     /* The event id is the message's own id: a reaction points at it. */
     lc_inbound_message_set_message_id(msg, event_id);
@@ -2048,6 +2104,7 @@ typedef struct {
     MatrixRoom          *room;     /* ref */
     MatrixTimeline      *timeline; /* ref */
     gulong               handler;
+    gulong               state_handler; /* on room: ::state-changed */
 } RoomWatch;
 
 static void
@@ -2057,6 +2114,8 @@ room_watch_free(gpointer data)
 
     if (watch->handler != 0)
         g_signal_handler_disconnect(watch->timeline, watch->handler);
+    if (watch->state_handler != 0)
+        g_signal_handler_disconnect(watch->room, watch->state_handler);
     g_clear_object(&watch->timeline);
     g_clear_object(&watch->room);
     g_free(watch);
@@ -2108,6 +2167,41 @@ on_timeline_changed(
     }
 }
 
+/*
+ * on_room_state_changed:
+ *
+ * Notes what a state event may need decided (#478) -- a tombstone, the
+ * agent's own membership, somebody's knock -- for membership_work() at
+ * the end of the batch.  Nothing is decided here: the batch is still
+ * being applied.
+ */
+static void
+on_room_state_changed(
+    MatrixRoom  *room,
+    const gchar *event_type,
+    const gchar *state_key,
+    gpointer     user_data
+){
+    RoomWatch *watch = user_data;
+    LcMatrixGlibChannel *self = watch->self;
+    const gchar *room_id = matrix_room_get_room_id(room);
+
+    if (room_id == NULL || event_type == NULL)
+        return;
+
+    if (strcmp(event_type, "m.room.tombstone") == 0) {
+        membership_note_room(self, room_id, FALSE);
+    } else if (strcmp(event_type, "m.room.member") == 0 && state_key != NULL) {
+        if (g_strcmp0(state_key, self->user_id) == 0)
+            /* Our own membership: an invite, or a join that makes the
+             * room's knocks and predecessor worth a look. */
+            membership_note_room(self, room_id, TRUE);
+        else
+            g_hash_table_add(self->pending_knocks,
+                             g_strconcat(room_id, "\x1f", state_key, NULL));
+    }
+}
+
 static void
 watch_room(
     LcMatrixGlibChannel *self,
@@ -2127,7 +2221,14 @@ watch_room(
     watch->handler  = g_signal_connect(watch->timeline, "items-changed",
                                        G_CALLBACK(on_timeline_changed),
                                        watch);
+    watch->state_handler = g_signal_connect(room, "state-changed",
+                                            G_CALLBACK(on_room_state_changed),
+                                            watch);
     g_hash_table_insert(self->watches, g_strdup(room_id), watch);
+
+    /* A room seen for the first time -- restored, invited, joined -- is
+     * looked at whole once the batch ends (#478). */
+    membership_note_room(self, room_id, TRUE);
 }
 
 static void
@@ -2150,6 +2251,8 @@ on_room_removed(
 
     (void)client;
     g_hash_table_remove(self->watches, matrix_room_get_room_id(room));
+    /* Left, refused or forgotten: a new invite to it is a new decision. */
+    g_hash_table_remove(self->invite_seen, matrix_room_get_room_id(room));
 }
 
 /*
@@ -2176,6 +2279,13 @@ on_synced(
 
     items = g_steal_pointer(&self->batch);
     self->batch = g_ptr_array_new();
+
+    /* A room just joined brings its history with the join (#478). */
+    drop_before_own_join(self, items);
+
+    /* Invites, knocks and upgrades the batch brought, decided now that
+     * it is applied in full; each is at most one request (#478). */
+    membership_work(self);
 
     if (initial) {
         g_debug("matrix-glib: initial sync: %u events of history skipped",
@@ -2222,6 +2332,621 @@ on_sync_state(
         self->state = LC_CHANNEL_STATE_ERROR;
         g_signal_emit_by_name(LC_CHANNEL(self), "connection-changed", FALSE);
     }
+}
+
+/* ========================================================================= */
+/* Invites, knocks and room upgrades (VENTURE #478)                          */
+/*                                                                           */
+/* `accept_invites_from` lists Matrix user ids and server names.  An invite  */
+/* from one of them is joined; a knock on a room where the agent may invite  */
+/* is answered with an invite when the knocker is listed; anything else is   */
+/* left as it is -- an invite pending, a knock waiting for a person to       */
+/* answer it.  Nothing is refused on our side: a person can still act on     */
+/* what the agent did not.  An upgrade (m.room.tombstone, which only a       */
+/* member with the power to send it can, as the server enforces) is          */
+/* followed: the replacement is joined once, the conversation's session      */
+/* carries on there, and the old room is answered no more.                   */
+/*                                                                           */
+/* Joining grants nobody anything.  Messages in a joined room go through     */
+/* in_filter() like any other, so an encrypted room's senders are trusted    */
+/* only as #589/#595 say, the inviter included.                              */
+/*                                                                           */
+/* Nothing is decided while a batch is applied: rooms and knocks are noted,  */
+/* and membership_work() decides once ::synced says the batch is in --       */
+/* after a restore, too, so the whole room list is known first.  Every       */
+/* decision is at most one matrix-glib request; nothing here touches a file  */
+/* or waits.                                                                 */
+/* ========================================================================= */
+
+enum {
+    DECIDED_IGNORED = 1,
+    DECIDED_ACCEPTED
+};
+
+/* At most this many upgrades are followed back (or forward). */
+#define UPGRADE_CHAIN_MAX          (16)
+
+/*
+ * accept_entry_valid:
+ *
+ * One `accept_invites_from` entry: a user id ("@name:server") or a bare
+ * server name.  A wildcard, a suffix ("*.example.org", ".example.org")
+ * or anything else is not one.
+ */
+static gboolean
+accept_entry_valid(const gchar *entry)
+{
+    if (entry == NULL || entry[0] == '\0')
+        return FALSE;
+    if (entry[0] == '@')
+        return matrix_id_is_valid_user_id(entry);
+
+    /*
+     * The spec's server-name grammar allows a leading or trailing dot.
+     * Nobody's server is called that, and ".example.org" reads as "every
+     * server under example.org" -- a suffix match this list does not do
+     * -- so it is refused rather than taken as a name matching nobody.
+     */
+    if (entry[0] == '.' || entry[strlen(entry) - 1] == '.')
+        return FALSE;
+    return matrix_id_is_valid_server_name(entry);
+}
+
+/*
+ * accept_listed:
+ *
+ * Whether @user_id is in `accept_invites_from`: the same user id, or a
+ * server name equal to the server part of @user_id (after its first
+ * colon).  Byte for byte: no suffixes, no wildcards and no case folding,
+ * since the spec compares neither user ids nor server names that way.
+ */
+static gboolean
+accept_listed(
+    LcMatrixGlibChannel *self,
+    const gchar         *user_id
+){
+    g_autofree gchar *server = NULL;
+    guint i;
+
+    if (self->accept_from == NULL || user_id == NULL ||
+        !matrix_id_is_valid_user_id(user_id))
+        return FALSE;
+
+    server = matrix_id_get_server_name(user_id);
+    for (i = 0; self->accept_from[i] != NULL; i++) {
+        const gchar *entry = self->accept_from[i];
+
+        if (entry[0] == '@' ? strcmp(entry, user_id) == 0
+                            : server != NULL && strcmp(entry, server) == 0)
+            return TRUE;
+    }
+    return FALSE;
+}
+
+/* The room a conversation started in, when @room_id replaced one the
+ * agent followed out of; NULL when it replaced none. */
+static const gchar *
+upgrade_root(
+    LcMatrixGlibChannel *self,
+    const gchar         *room_id
+){
+    const gchar *root = NULL;
+    const gchar *at = room_id;
+    guint n;
+
+    for (n = 0; at != NULL && n < UPGRADE_CHAIN_MAX; n++) {
+        at = g_hash_table_lookup(self->predecessor, at);
+        if (at != NULL)
+            root = at;
+    }
+    return root;
+}
+
+/* The room that last replaced @room_id, or NULL when none did. */
+static const gchar *
+upgrade_final(
+    LcMatrixGlibChannel *self,
+    const gchar         *room_id
+){
+    const gchar *last = NULL;
+    const gchar *at = room_id;
+    guint n;
+
+    for (n = 0; at != NULL && n < UPGRADE_CHAIN_MAX; n++) {
+        at = g_hash_table_lookup(self->successor, at);
+        if (at != NULL)
+            last = at;
+    }
+    return last;
+}
+
+/*
+ * upgrade_link:
+ *
+ * @old_id is answered no more; its conversation goes on in @new_id.  A
+ * room is replaced once and replaces once, and a link that would close a
+ * loop is refused, so the chains upgrade_root() and upgrade_final() walk
+ * stay chains.
+ */
+static void
+upgrade_link(
+    LcMatrixGlibChannel *self,
+    const gchar         *old_id,
+    const gchar         *new_id
+){
+    g_autofree gchar *old_esc = NULL;
+    g_autofree gchar *new_esc = NULL;
+
+    if (strcmp(old_id, new_id) == 0 ||
+        g_hash_table_contains(self->successor, old_id) ||
+        g_hash_table_contains(self->predecessor, new_id) ||
+        g_strcmp0(upgrade_final(self, new_id), old_id) == 0)
+        return;
+
+    g_hash_table_insert(self->successor, g_strdup(old_id), g_strdup(new_id));
+    g_hash_table_insert(self->predecessor, g_strdup(new_id), g_strdup(old_id));
+
+    old_esc = lc_verification_escape(old_id);
+    new_esc = lc_verification_escape(new_id);
+    g_message("matrix-glib: room %s was upgraded to %s; the conversation "
+              "carries on there", old_esc, new_esc);
+}
+
+/* A join in flight: an accepted invite, or an upgrade's replacement. */
+typedef struct {
+    LcMatrixGlibChannel *self;     /* ref */
+    guint                gen;      /* connect_gen when it started */
+    gchar               *room_id;  /* the room joined */
+    gchar               *old_id;   /* an upgrade: the room it replaces */
+} JoinCtx;
+
+static void
+join_ctx_free(JoinCtx *ctx)
+{
+    g_object_unref(ctx->self);
+    g_free(ctx->room_id);
+    g_free(ctx->old_id);
+    g_free(ctx);
+}
+
+/*
+ * on_joined:
+ *
+ * An upgrade's replacement joined is linked to the room it replaces.  A
+ * join that failed is logged once and left: an invite stays pending, an
+ * upgraded room keeps being answered where it is.  Never retried.
+ */
+static void
+on_joined(
+    GObject      *source,
+    GAsyncResult *result,
+    gpointer      user_data
+){
+    JoinCtx *ctx = user_data;
+    LcMatrixGlibChannel *self = ctx->self;
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *joined = NULL;
+
+    joined = matrix_client_join_room_finish(MATRIX_CLIENT(source), result,
+                                            &error);
+    if (ctx->gen != self->connect_gen ||
+        g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED)) {
+        join_ctx_free(ctx);
+        return;
+    }
+
+    if (joined == NULL) {
+        g_autofree gchar *room_esc = lc_verification_escape(ctx->room_id);
+        g_autofree gchar *why = lc_verification_escape(error->message);
+
+        g_hash_table_remove(self->joining, ctx->room_id);
+        if (ctx->old_id != NULL) {
+            g_autofree gchar *old_esc = lc_verification_escape(ctx->old_id);
+
+            g_warning("matrix-glib: joining %s, which replaced %s, failed: "
+                      "%s; still answering in %s, and not trying again",
+                      room_esc, old_esc, why, old_esc);
+        } else {
+            g_message("matrix-glib: joining %s on its invite failed: %s",
+                      room_esc, why);
+        }
+        join_ctx_free(ctx);
+        return;
+    }
+
+    if (ctx->old_id != NULL)
+        upgrade_link(self, ctx->old_id, ctx->room_id);
+    join_ctx_free(ctx);
+}
+
+static void
+join_start(
+    LcMatrixGlibChannel *self,
+    const gchar         *room_id,
+    const gchar         *old_id,
+    const gchar * const *via
+){
+    JoinCtx *ctx;
+
+    ctx = g_new0(JoinCtx, 1);
+    ctx->self    = g_object_ref(self);
+    ctx->gen     = self->connect_gen;
+    ctx->room_id = g_strdup(room_id);
+    ctx->old_id  = g_strdup(old_id);
+    g_hash_table_add(self->joining, g_strdup(room_id));
+    matrix_client_join_room_async(self->client, room_id, via,
+                                  self->inbound_cancellable, on_joined, ctx);
+}
+
+/*
+ * invite_consider:
+ *
+ * An invite from a listed user or server is joined; any other is left
+ * pending.  Once per room: a room left and invited to again is a new
+ * decision (on_room_removed()).
+ */
+static void
+invite_consider(
+    LcMatrixGlibChannel *self,
+    MatrixRoom          *room
+){
+    const gchar *room_id = matrix_room_get_room_id(room);
+    const gchar *inviter = NULL;
+    g_autofree gchar *room_esc = NULL;
+    g_autofree gchar *who_esc = NULL;
+
+    if (matrix_room_get_membership(room) != MATRIX_MEMBERSHIP_INVITE ||
+        g_hash_table_contains(self->invite_seen, room_id))
+        return;
+
+    /* matrix-glib 0.22.4 keeps no invite's sender: nobody is listed. */
+
+    room_esc = lc_verification_escape(room_id);
+    who_esc  = lc_verification_escape(inviter != NULL ? inviter
+                                                      : "an unknown sender");
+    if (!accept_listed(self, inviter)) {
+        g_hash_table_insert(self->invite_seen, g_strdup(room_id),
+                            GINT_TO_POINTER(DECIDED_IGNORED));
+        g_debug("matrix-glib: invite to %s from %s left pending: not in "
+                "accept_invites_from", room_esc, who_esc);
+        return;
+    }
+
+    g_hash_table_insert(self->invite_seen, g_strdup(room_id),
+                        GINT_TO_POINTER(DECIDED_ACCEPTED));
+    g_message("matrix-glib: joining %s on the invite from %s "
+              "(accept_invites_from)", room_esc, who_esc);
+    join_start(self, room_id, NULL, NULL);
+}
+
+/* An invite answering a knock, in flight. */
+typedef struct {
+    LcMatrixGlibChannel *self;     /* ref */
+    gchar               *room_id;
+    gchar               *user_id;
+} KnockCtx;
+
+static void
+on_knock_invited(
+    GObject      *source,
+    GAsyncResult *result,
+    gpointer      user_data
+){
+    KnockCtx *ctx = user_data;
+    g_autoptr(GError) error = NULL;
+
+    if (!matrix_room_invite_finish(MATRIX_ROOM(source), result, &error) &&
+        !g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED)) {
+        g_autofree gchar *room_esc = lc_verification_escape(ctx->room_id);
+        g_autofree gchar *who_esc = lc_verification_escape(ctx->user_id);
+        g_autofree gchar *why = lc_verification_escape(error->message);
+
+        g_message("matrix-glib: inviting %s into %s to answer the knock "
+                  "failed: %s", who_esc, room_esc, why);
+    }
+    g_object_unref(ctx->self);
+    g_free(ctx->room_id);
+    g_free(ctx->user_id);
+    g_free(ctx);
+}
+
+/*
+ * knock_consider:
+ *
+ * @user_id's knock on @room is answered with an invite when the agent is
+ * joined, may invite there, and @user_id is listed; otherwise it is left
+ * for a person.  Once per knock: a member whose knock was answered,
+ * withdrawn or refused is forgotten, so a later knock is looked at again.
+ */
+static void
+knock_consider(
+    LcMatrixGlibChannel *self,
+    MatrixRoom          *room,
+    const gchar         *user_id
+){
+    const gchar *room_id = matrix_room_get_room_id(room);
+    g_autofree gchar *key = NULL;
+    g_autofree gchar *room_esc = NULL;
+    g_autofree gchar *who_esc = NULL;
+    MatrixRoomMember *member;
+    KnockCtx *ctx;
+
+    key = g_strconcat(room_id, "\x1f", user_id, NULL);
+    member = matrix_room_get_member(room, user_id);
+    if (member == NULL ||
+        matrix_room_member_get_membership(member) != MATRIX_MEMBERSHIP_KNOCK) {
+        g_hash_table_remove(self->knock_seen, key);
+        return;
+    }
+    if (g_strcmp0(user_id, self->user_id) == 0 ||
+        matrix_room_get_membership(room) != MATRIX_MEMBERSHIP_JOIN ||
+        g_hash_table_contains(self->knock_seen, key))
+        return;
+
+    room_esc = lc_verification_escape(room_id);
+    who_esc  = lc_verification_escape(user_id);
+    if (!matrix_room_can_user(room, self->user_id, MATRIX_ROOM_ACTION_INVITE,
+                              NULL)) {
+        g_hash_table_insert(self->knock_seen, g_steal_pointer(&key),
+                            GINT_TO_POINTER(DECIDED_IGNORED));
+        g_debug("matrix-glib: knock by %s on %s left pending: the agent "
+                "may not invite there", who_esc, room_esc);
+        return;
+    }
+    if (!accept_listed(self, user_id)) {
+        g_hash_table_insert(self->knock_seen, g_steal_pointer(&key),
+                            GINT_TO_POINTER(DECIDED_IGNORED));
+        g_debug("matrix-glib: knock by %s on %s left pending: not in "
+                "accept_invites_from", who_esc, room_esc);
+        return;
+    }
+
+    g_hash_table_insert(self->knock_seen, g_steal_pointer(&key),
+                        GINT_TO_POINTER(DECIDED_ACCEPTED));
+    g_message("matrix-glib: answering the knock by %s on %s with an invite "
+              "(accept_invites_from)", who_esc, room_esc);
+    ctx = g_new0(KnockCtx, 1);
+    ctx->self    = g_object_ref(self);
+    ctx->room_id = g_strdup(room_id);
+    ctx->user_id = g_strdup(user_id);
+    matrix_room_invite_async(room, user_id, NULL, self->inbound_cancellable,
+                             on_knock_invited, ctx);
+}
+
+/* Every pending knock on @room, when there is a list to answer them by. */
+static void
+knocks_scan(
+    LcMatrixGlibChannel *self,
+    MatrixRoom          *room
+){
+    GListModel *members;
+    guint i;
+    guint n;
+
+    if (self->accept_from == NULL ||
+        matrix_room_get_membership(room) != MATRIX_MEMBERSHIP_JOIN)
+        return;
+
+    members = matrix_room_get_members(room);
+    n = g_list_model_get_n_items(members);
+    for (i = 0; i < n; i++) {
+        g_autoptr(MatrixRoomMember) member = g_list_model_get_item(members, i);
+
+        if (matrix_room_member_get_membership(member) ==
+            MATRIX_MEMBERSHIP_KNOCK)
+            knock_consider(self, room,
+                           matrix_room_member_get_user_id(member));
+    }
+}
+
+/*
+ * upgrade_consider:
+ *
+ * @room carries a tombstone naming its replacement (validated by
+ * matrix-glib) and the agent is in it.  A replacement already joined is
+ * linked at once; otherwise it is joined -- once per process, through
+ * the tombstone sender's server -- and linked when that succeeds.
+ */
+static void
+upgrade_consider(
+    LcMatrixGlibChannel *self,
+    MatrixRoom          *room
+){
+    const gchar *old_id = matrix_room_get_room_id(room);
+    const gchar *replacement;
+    g_autofree gchar *via_server = NULL;
+    g_autofree gchar *old_esc = NULL;
+    g_autofree gchar *new_esc = NULL;
+    const gchar *via[2] = { NULL, NULL };
+    MatrixRoom *next;
+    MatrixEvent *tombstone;
+
+    replacement = matrix_room_get_tombstone_replacement(room);
+    if (replacement == NULL ||
+        matrix_room_get_membership(room) != MATRIX_MEMBERSHIP_JOIN ||
+        g_hash_table_contains(self->successor, old_id) ||
+        strcmp(replacement, old_id) == 0)
+        return;
+
+    next = matrix_client_get_room(self->client, replacement);
+    if (next != NULL &&
+        matrix_room_get_membership(next) == MATRIX_MEMBERSHIP_JOIN) {
+        upgrade_link(self, old_id, replacement);
+        return;
+    }
+
+    if (g_hash_table_contains(self->upgrade_tried, old_id))
+        return;
+    g_hash_table_add(self->upgrade_tried, g_strdup(old_id));
+
+    tombstone = matrix_room_get_state_event(room, "m.room.tombstone", "");
+    if (tombstone != NULL)
+        via_server = matrix_id_get_server_name(
+            matrix_event_get_sender(tombstone));
+    via[0] = via_server;
+
+    old_esc = lc_verification_escape(old_id);
+    new_esc = lc_verification_escape(replacement);
+    g_message("matrix-glib: room %s was replaced by %s; joining it",
+              old_esc, new_esc);
+    join_start(self, replacement, old_id, via);
+}
+
+/* A room that names a predecessor the agent is in: that predecessor's
+ * tombstone is looked at (matrix-glib checks both ends name each other). */
+static void
+predecessor_consider(
+    LcMatrixGlibChannel *self,
+    MatrixRoom          *room
+){
+    MatrixRoom *previous;
+
+    if (matrix_room_get_membership(room) != MATRIX_MEMBERSHIP_JOIN)
+        return;
+    previous = matrix_room_get_predecessor_room(room);
+    if (previous != NULL)
+        upgrade_consider(self, previous);
+}
+
+/* Notes @room_id for membership_work(), whole or with its knocks too. */
+static void
+membership_note_room(
+    LcMatrixGlibChannel *self,
+    const gchar         *room_id,
+    gboolean             knocks
+){
+    g_hash_table_add(self->pending_rooms, g_strdup(room_id));
+    if (knocks)
+        g_hash_table_add(self->knock_rooms, g_strdup(room_id));
+}
+
+/*
+ * membership_work:
+ *
+ * Decides what the batch just applied noted: invites, upgrades (from
+ * either end), knocks.  The notes are taken first, so a decision that
+ * notes more leaves it for the next batch.
+ */
+static void
+membership_work(LcMatrixGlibChannel *self)
+{
+    g_autoptr(GHashTable) rooms = NULL;
+    g_autoptr(GHashTable) knock_rooms = NULL;
+    g_autoptr(GHashTable) knocks = NULL;
+    GHashTableIter iter;
+    gpointer key;
+
+    rooms = g_steal_pointer(&self->pending_rooms);
+    knock_rooms = g_steal_pointer(&self->knock_rooms);
+    knocks = g_steal_pointer(&self->pending_knocks);
+    self->pending_rooms = g_hash_table_new_full(g_str_hash, g_str_equal,
+                                                g_free, NULL);
+    self->knock_rooms = g_hash_table_new_full(g_str_hash, g_str_equal,
+                                              g_free, NULL);
+    self->pending_knocks = g_hash_table_new_full(g_str_hash, g_str_equal,
+                                                 g_free, NULL);
+    if (self->client == NULL)
+        return;
+
+    g_hash_table_iter_init(&iter, rooms);
+    while (g_hash_table_iter_next(&iter, &key, NULL)) {
+        MatrixRoom *room = matrix_client_get_room(self->client, key);
+
+        if (room == NULL)
+            continue;
+        invite_consider(self, room);
+        upgrade_consider(self, room);
+        predecessor_consider(self, room);
+        if (g_hash_table_contains(knock_rooms, key))
+            knocks_scan(self, room);
+    }
+
+    g_hash_table_iter_init(&iter, knocks);
+    while (g_hash_table_iter_next(&iter, &key, NULL)) {
+        const gchar *sep = strchr(key, '\x1f');
+        g_autofree gchar *room_id = NULL;
+        MatrixRoom *room;
+
+        if (sep == NULL)
+            continue;
+        room_id = g_strndup(key, (gsize)(sep - (const gchar *)key));
+        room = matrix_client_get_room(self->client, room_id);
+        if (room != NULL)
+            knock_consider(self, room, sep + 1);
+    }
+}
+
+/* Whether @event is the agent's own m.room.member saying "join". */
+static gboolean
+is_own_join(
+    LcMatrixGlibChannel *self,
+    MatrixEvent         *event
+){
+    JsonObject *content;
+
+    if (g_strcmp0(matrix_event_get_event_type(event), "m.room.member") != 0 ||
+        g_strcmp0(matrix_event_get_state_key(event), self->user_id) != 0)
+        return FALSE;
+    content = matrix_event_get_content(event);
+    return content != NULL &&
+           g_strcmp0(json_object_get_string_member_with_default(
+                         content, "membership", NULL), "join") == 0;
+}
+
+/*
+ * drop_before_own_join:
+ *
+ * The batch that brings a join the agent asked for also brings the room's
+ * recent history.  Everything up to and including the agent's own join
+ * is that history, and is dropped as the initial sync's is; the room
+ * leaves `joining` once its join is seen.
+ */
+static void
+drop_before_own_join(
+    LcMatrixGlibChannel *self,
+    GPtrArray           *items
+){
+    g_autoptr(GHashTable) cut = NULL;
+    GHashTableIter iter;
+    gpointer key;
+    guint i;
+    guint kept;
+
+    if (g_hash_table_size(self->joining) == 0)
+        return;
+
+    /* room id -> 1 + the index of its last own join in @items */
+    cut = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+    for (i = 0; i < items->len; i++) {
+        InItem *item = g_ptr_array_index(items, i);
+
+        if (g_hash_table_contains(self->joining, item->room_id) &&
+            is_own_join(self, item->event))
+            g_hash_table_insert(cut, g_strdup(item->room_id),
+                                GUINT_TO_POINTER(i + 1));
+    }
+    if (g_hash_table_size(cut) == 0)
+        return;
+
+    /* Joined: the rooms leave `joining`. */
+    g_hash_table_iter_init(&iter, cut);
+    while (g_hash_table_iter_next(&iter, &key, NULL))
+        g_hash_table_remove(self->joining, key);
+
+    for (i = 0, kept = 0; i < items->len; i++) {
+        InItem *item = g_ptr_array_index(items, i);
+        guint end = GPOINTER_TO_UINT(g_hash_table_lookup(cut, item->room_id));
+
+        if (end != 0 && i < end) {
+            reactions_track(self, matrix_event_get_event_id(item->event));
+            g_ptr_array_index(items, i) = NULL;
+            in_item_free(item);
+            continue;
+        }
+        g_ptr_array_index(items, kept++) = item;
+    }
+
+    g_ptr_array_set_size(items, kept);
 }
 
 /* ========================================================================= */
@@ -2778,6 +3503,11 @@ lc_matrix_glib_channel_send_message_async(
         return;
     }
 
+    /* A room the agent followed an upgrade out of is not written to: a
+     * reply still on its way there goes to the replacement (#478). */
+    if (upgrade_final(self, room_id) != NULL)
+        room_id = upgrade_final(self, room_id);
+
     room = matrix_client_get_room(self->client, room_id);
     if (room == NULL) {
         g_task_return_new_error(task, LC_ERROR, LC_ERROR_CHANNEL_SEND,
@@ -2876,6 +3606,10 @@ lc_matrix_glib_channel_set_typing_impl(
 
     if (self->client == NULL || room_id == NULL)
         return;
+
+    /* As a reply: in the replacement of a replaced room (#478). */
+    if (upgrade_final(self, room_id) != NULL)
+        room_id = upgrade_final(self, room_id);
 
     room = matrix_client_get_room(self->client, room_id);
     if (room == NULL)
@@ -3611,6 +4345,12 @@ teardown(
     inbound_drop_all(self);
     fail_sends(self, reason);
     g_hash_table_remove_all(self->watches);
+    /* Notes for a batch, and joins in flight, end with the connection;
+     * decisions, links and tried upgrades are kept (#478). */
+    g_hash_table_remove_all(self->pending_rooms);
+    g_hash_table_remove_all(self->knock_rooms);
+    g_hash_table_remove_all(self->pending_knocks);
+    g_hash_table_remove_all(self->joining);
 
     if (self->provider != NULL && self->synced_id != 0)
         g_signal_handler_disconnect(self->provider, self->synced_id);
@@ -5189,6 +5929,16 @@ lc_matrix_glib_channel_finalize(GObject *object)
     g_hash_table_unref(self->flows);
     g_hash_table_unref(self->refused_ended);
     g_queue_clear_full(&self->refused_order, g_free);
+    g_strfreev(self->accept_from);
+    g_hash_table_unref(self->invite_seen);
+    g_hash_table_unref(self->knock_seen);
+    g_hash_table_unref(self->pending_rooms);
+    g_hash_table_unref(self->knock_rooms);
+    g_hash_table_unref(self->pending_knocks);
+    g_hash_table_unref(self->joining);
+    g_hash_table_unref(self->successor);
+    g_hash_table_unref(self->predecessor);
+    g_hash_table_unref(self->upgrade_tried);
 
     G_OBJECT_CLASS(lc_matrix_glib_channel_parent_class)->finalize(object);
 }
@@ -5231,6 +5981,24 @@ lc_matrix_glib_channel_init(LcMatrixGlibChannel *self)
     self->refused_ended = g_hash_table_new_full(g_str_hash, g_str_equal,
                                                 g_free, g_free);
     g_queue_init(&self->refused_order);
+    self->invite_seen = g_hash_table_new_full(g_str_hash, g_str_equal,
+                                              g_free, NULL);
+    self->knock_seen = g_hash_table_new_full(g_str_hash, g_str_equal,
+                                             g_free, NULL);
+    self->pending_rooms = g_hash_table_new_full(g_str_hash, g_str_equal,
+                                                g_free, NULL);
+    self->knock_rooms = g_hash_table_new_full(g_str_hash, g_str_equal,
+                                              g_free, NULL);
+    self->pending_knocks = g_hash_table_new_full(g_str_hash, g_str_equal,
+                                                 g_free, NULL);
+    self->joining = g_hash_table_new_full(g_str_hash, g_str_equal,
+                                          g_free, NULL);
+    self->successor = g_hash_table_new_full(g_str_hash, g_str_equal,
+                                            g_free, g_free);
+    self->predecessor = g_hash_table_new_full(g_str_hash, g_str_equal,
+                                              g_free, g_free);
+    self->upgrade_tried = g_hash_table_new_full(g_str_hash, g_str_equal,
+                                                g_free, NULL);
 }
 
 /* ========================================================================= */
@@ -5274,6 +6042,85 @@ lc_matrix_glib_channel_set_rooms(
 ){
     g_return_if_fail(LC_IS_MATRIX_GLIB_CHANNEL(self));
     set_strv(&self->rooms, rooms);
+}
+
+/* Whether every entry of @entries is a user id or a server name; the
+ * first that is not is named in @error. */
+static gboolean
+accept_list_check(
+    const gchar *const  *entries,
+    GError             **error
+){
+    guint i;
+
+    for (i = 0; entries != NULL && entries[i] != NULL; i++) {
+        g_autofree gchar *shown = NULL;
+
+        if (accept_entry_valid(entries[i]))
+            continue;
+        shown = lc_verification_escape(entries[i]);
+        g_set_error(error, LC_ERROR, LC_ERROR_CONFIG_INVALID,
+                    "channels.matrix.accept_invites_from: '%s' is neither a "
+                    "Matrix user id nor a server name (no wildcards or "
+                    "suffixes)", shown);
+        return FALSE;
+    }
+    return TRUE;
+}
+
+void
+lc_matrix_glib_channel_set_accept_invites_from(
+    LcMatrixGlibChannel *self,
+    const gchar *const  *entries
+){
+    g_autoptr(GPtrArray) valid = NULL;
+    GHashTableIter iter;
+    gpointer key;
+    gpointer value;
+    guint i;
+
+    g_return_if_fail(LC_IS_MATRIX_GLIB_CHANNEL(self));
+
+    /* Only well-formed entries; a bad one is said and skipped. */
+    valid = g_ptr_array_new();
+    for (i = 0; entries != NULL && entries[i] != NULL; i++) {
+        g_autoptr(GError) error = NULL;
+        const gchar *one[2] = { entries[i], NULL };
+
+        if (accept_list_check(one, &error))
+            g_ptr_array_add(valid, (gpointer)entries[i]);
+        else
+            g_message("matrix-glib: %s; ignored", error->message);
+    }
+    g_ptr_array_add(valid, NULL);
+    set_strv(&self->accept_from, (const gchar *const *)valid->pdata);
+
+#if !MATRIX_GLIB_CHECK_VERSION(0, 22, 5)
+    if (self->accept_from != NULL && !self->accept_version_said) {
+        self->accept_version_said = TRUE;
+        g_message("matrix-glib: accept_invites_from answers knocks only: "
+                  "matrix-glib %d.%d.%d cannot say who sent an invite "
+                  "(0.22.5 can)", MATRIX_GLIB_MAJOR_VERSION,
+                  MATRIX_GLIB_MINOR_VERSION, MATRIX_GLIB_MICRO_VERSION);
+    }
+#endif
+
+    /*
+     * A new list may take what the old one left: invites and knocks left
+     * pending are forgotten, and every watched room is looked at again
+     * after the next batch.
+     */
+    g_hash_table_iter_init(&iter, self->invite_seen);
+    while (g_hash_table_iter_next(&iter, &key, &value))
+        if (GPOINTER_TO_INT(value) == DECIDED_IGNORED)
+            g_hash_table_iter_remove(&iter);
+    g_hash_table_iter_init(&iter, self->knock_seen);
+    while (g_hash_table_iter_next(&iter, &key, &value))
+        if (GPOINTER_TO_INT(value) == DECIDED_IGNORED)
+            g_hash_table_iter_remove(&iter);
+    g_hash_table_iter_init(&iter, self->watches);
+    while (g_hash_table_iter_next(&iter, &key, NULL))
+        membership_note_room(self, key, TRUE);
 }
 
 void
@@ -5564,6 +6411,11 @@ backend_apply_config(
     set_strv(&self->bot_users,
              (const gchar *const *)lc_config_get_channel_string_list(
                  config, "matrix", "bot_users"));
+    /* accept_invites_from (#478): live; a bad entry is skipped here and
+     * refused when the channel is built. */
+    lc_matrix_glib_channel_set_accept_invites_from(
+        self, (const gchar *const *)lc_config_get_channel_string_list(
+                  config, "matrix", "accept_invites_from"));
     self->max_bot_replies = (guint)MAX(lc_config_get_channel_int(
         config, "matrix", "max_bot_replies", DEFAULT_MAX_BOT_REPLIES), 0);
     limit = lc_config_get_channel_int(config, "matrix",
@@ -5672,6 +6524,20 @@ lc_matrix_glib_channel_new_from_config(
         self, lc_config_get_channel_boolean(
                   config, "matrix", "encryption_verify_allow_plaintext",
                   FALSE));
+
+    /*
+     * accept_invites_from (empty, the default: no invite is joined and no
+     * knock answered): user ids and server names.  An entry that is
+     * neither is refused, like encryption_accept's typos: a wildcard read
+     * as a server name would match nobody and say nothing.
+     */
+    if (!accept_list_check((const gchar *const *)
+                               lc_config_get_channel_string_list(
+                                   config, "matrix", "accept_invites_from"),
+                           error)) {
+        g_object_unref(self);
+        return NULL;
+    }
 
     /* Where the agent's crypto state is; without one the channel runs
      * on memory stores, and refuses encryption when it connects. */
