@@ -58,6 +58,7 @@
  */
 
 #include "matrix/lc-matrix-glib-channel.h"
+#include "matrix/lc-matrix-glib-channel-private.h"
 #include "matrix/lc-matrix-crypto-state.h"
 #include "util/lc-source.h"
 #include "util/lc-text-transform.h"
@@ -261,7 +262,9 @@ G_DEFINE_FINAL_TYPE_WITH_CODE(
     G_IMPLEMENT_INTERFACE(LC_TYPE_MATRIX_BACKEND,
                           lc_matrix_glib_channel_backend_init)
     G_IMPLEMENT_INTERFACE(LC_TYPE_DEVICE_VERIFIER,
-                          lc_matrix_glib_channel_verifier_init))
+                          lc_matrix_glib_channel_verifier_init)
+    G_IMPLEMENT_INTERFACE(LC_TYPE_MATRIX_TOOLS,
+                          lc_matrix_glib_channel_tools_iface_init))
 
 /* ========================================================================= */
 /* Text helpers                                                              */
@@ -1152,6 +1155,27 @@ created_room_trust(
     if (trust == EVENT_TRUSTED && !encrypted)
         return EVENT_UNTRUSTED;
     return trust;
+}
+
+/* The Matrix tools' view of the same verdicts (VENTURE #735). */
+gboolean
+lc_matrix_glib_channel_event_verified(
+    LcMatrixGlibChannel *self,
+    MatrixRoom          *room,
+    MatrixEvent         *event
+){
+    const gchar *why;
+
+    g_return_val_if_fail(LC_IS_MATRIX_GLIB_CHANNEL(self), FALSE);
+    g_return_val_if_fail(MATRIX_IS_EVENT(event), FALSE);
+    return event_trust(self, room, event, &why) == EVENT_TRUSTED;
+}
+
+MatrixEvent *
+lc_matrix_glib_channel_event_readable(MatrixEvent *event)
+{
+    g_return_val_if_fail(MATRIX_IS_EVENT(event), NULL);
+    return readable_event(event);
 }
 
 static void
@@ -3486,6 +3510,19 @@ send_job_landed(SendJob *job)
 }
 
 /* Remembers a message this channel sent, for reactions on it. */
+static void remember_own_message(LcMatrixGlibChannel *self,
+                                 const gchar *event_id, const gchar *body);
+
+void
+lc_matrix_glib_channel_remember_sent(
+    LcMatrixGlibChannel *self,
+    const gchar         *event_id,
+    const gchar         *body
+){
+    g_return_if_fail(LC_IS_MATRIX_GLIB_CHANNEL(self));
+    remember_own_message(self, event_id, body);
+}
+
 static void
 remember_own_message(
     LcMatrixGlibChannel *self,

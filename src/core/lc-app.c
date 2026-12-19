@@ -4394,6 +4394,27 @@ lc_app_run(LcApp *self)
                     clawtilla_drop_ref_free);
             }
 
+            /*
+             * matrix.tool (VENTURE #735): only with a Matrix channel that
+             * can act -- the matrix-glib backend -- so the hello lists
+             * "matrix_tools" only then.  Held weakly by the link; the
+             * channel manager owns the Matrix channel.
+             */
+            {
+                g_autoptr(GList) channels = NULL;
+                GList *l;
+
+                channels = lc_channel_manager_list_channels(
+                    self->channel_manager);
+                for (l = channels; l != NULL; l = l->next) {
+                    if (LC_IS_MATRIX_TOOLS(l->data)) {
+                        lc_clawtilla_channel_set_matrix_tools(
+                            clawtilla, LC_MATRIX_TOOLS(l->data));
+                        break;
+                    }
+                }
+            }
+
             /* chat.session_fork too, with a weak reference of its own */
             {
                 GWeakRef *ref = g_new0(GWeakRef, 1);

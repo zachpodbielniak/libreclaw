@@ -44,10 +44,12 @@ bad=0
 #
 # Every lc_matrix_* symbol is liblc-matrix-1.0.a's (src/matrix/: the
 # channel, the crypto state, the secret store and their helpers) except
-# the two families liblc itself owns: the libsoup channel
-# (lc_matrix_channel_*) and the backend seam (lc_matrix_backend_*).
+# the families liblc itself owns: the libsoup channel
+# (lc_matrix_channel_*), the backend seam (lc_matrix_backend_*) and the
+# Matrix tools seam (lc_matrix_tools_*, VENTURE #735: an interface and
+# file confinement, no matrix-glib in it).
 forbidden='^(matrix_|lc_matrix_|orm_|mvz_|sqlite3_key|sqlite3_rekey|sqlcipher_)'
-allowed='^lc_matrix_(channel|backend)_'
+allowed='^lc_matrix_(channel|backend|tools)_'
 
 check_symbols () {
     local file="${1}"

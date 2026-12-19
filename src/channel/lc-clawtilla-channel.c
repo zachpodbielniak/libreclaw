@@ -140,12 +140,18 @@ struct _LcClawtillaChannel {
     /* Open verification flows: id -> last matrix.verification payload,
      * sent again after every hello. */
     GHashTable                *verifications;
+
+    /* What answers matrix.tool (Since 0.44.0, VENTURE #735): the Matrix
+     * channel, held weakly -- the channel manager owns it. */
+    GWeakRef                   matrix_tools;
 };
 
 static void lc_clawtilla_channel_iface_init(LcChannelInterface *iface);
 static void handle_matrix_verify(LcClawtillaChannel  *self,
                                  const LcBridgeFrame *frame);
 static void resend_verifications(LcClawtillaChannel *self);
+static void handle_matrix_tool(LcClawtillaChannel  *self,
+                               const LcBridgeFrame *frame);
 static void start_read(LcClawtillaChannel *self);
 static void schedule_reconnect(LcClawtillaChannel *self);
 static void drop_connection(LcClawtillaChannel *self);
@@ -766,6 +772,20 @@ send_hello(LcClawtillaChannel *self, GTask *task, GError **error)
          */
         if (self->verify_func != NULL)
             json_array_add_string_element(features, "matrix_verify");
+
+        /*
+         * "matrix_tools": it answers matrix.tool with one
+         * matrix.tool_result, acting in Matrix as its own account (Since
+         * 0.44.0, VENTURE #735).  Only with a Matrix channel that can:
+         * the matrix-glib backend.  An agent on another backend answers
+         * every request `unsupported`.
+         */
+        {
+            g_autoptr(GObject) tools = g_weak_ref_get(&self->matrix_tools);
+
+            if (tools != NULL)
+                json_array_add_string_element(features, "matrix_tools");
+        }
         json_object_set_array_member(payload, "features", features);
     }
 
@@ -1713,6 +1733,159 @@ handle_matrix_verify(LcClawtillaChannel  *self,
     self->verify_func(self, verify, self->verify_data);
 }
 
+/* ── matrix.tool: acting in Matrix (Since 0.44.0) ──────────────── */
+
+/*
+ * One matrix.tool waiting for its answer (VENTURE #735): the same
+ * ownership as LcClawtillaVerify -- the channel weakly, the connection it
+ * arrived on (its queue) strongly -- so an answer only ever goes where
+ * it was asked, and an answer finished after a reconnect is dropped
+ * rather than sent to a daemon that never asked for it.
+ */
+typedef struct {
+    GWeakRef    channel;
+    FrameQueue *queue;
+    gchar      *id;
+    gchar      *action;
+} MatrixToolCall;
+
+static void
+matrix_tool_call_free(MatrixToolCall *call)
+{
+    g_weak_ref_clear(&call->channel);
+    g_clear_pointer(&call->queue, frame_queue_unref);
+    g_free(call->id);
+    g_free(call->action);
+    g_free(call);
+}
+
+/*
+ * Queues one matrix.tool_result on @self's current connection: `action`
+ * and `ok`, then either the answer's members or `reason` and `error`.
+ * Named in a log by its action only: a history answer carries other
+ * people's words, and the frame is no business of the log.
+ */
+static void
+send_tool_result(LcClawtillaChannel *self,
+                 const gchar        *id,
+                 const gchar        *action,
+                 JsonObject         *result,
+                 const gchar        *reason,
+                 const gchar        *error_message)
+{
+    g_autoptr(JsonObject) answer = json_object_new();
+    g_autoptr(GError) send_error = NULL;
+    g_autofree gchar *what = NULL;
+
+    json_object_set_string_member(answer, "action",
+                                  action != NULL ? action : "");
+    json_object_set_boolean_member(answer, "ok", reason == NULL);
+    if (reason != NULL) {
+        json_object_set_string_member(answer, "reason", reason);
+        if (error_message != NULL)
+            json_object_set_string_member(answer, "error", error_message);
+    } else if (result != NULL) {
+        GList *members = json_object_get_members(result);
+        GList *l;
+
+        for (l = members; l != NULL; l = l->next) {
+            const gchar *name = l->data;
+
+            if (g_str_equal(name, "action") || g_str_equal(name, "ok") ||
+                g_str_equal(name, "reason") || g_str_equal(name, "error"))
+                continue;
+            json_object_set_member(answer, name,
+                                   json_node_copy(json_object_get_member(
+                                       result, name)));
+        }
+        g_list_free(members);
+    }
+
+    what = g_strdup_printf("matrix.tool_result (%s)",
+                           action != NULL ? action : "none");
+    if (!send_frame_full(self, LC_BRIDGE_FRAME_MATRIX_TOOL_RESULT, id, answer,
+                         NULL, what, &send_error))
+        g_warning("clawtilla: %s not sent: %s", what, send_error->message);
+}
+
+static void
+on_matrix_tool_done(GObject      *source,
+                    GAsyncResult *result,
+                    gpointer      user_data)
+{
+    MatrixToolCall *call = user_data;
+    g_autoptr(LcClawtillaChannel) channel = NULL;
+    g_autoptr(JsonObject) answer = NULL;
+    g_autoptr(GError) error = NULL;
+
+    answer = lc_matrix_tools_call_finish(LC_MATRIX_TOOLS(source), result,
+                                         &error);
+
+    channel = g_weak_ref_get(&call->channel);
+    if (channel == NULL || channel->queue == NULL ||
+        channel->queue != call->queue) {
+        g_message("clawtilla: matrix.tool_result (%s) not sent: the %s is "
+                  "gone (ok=%s)", call->action,
+                  channel == NULL ? "channel" : "connection it was asked on",
+                  answer != NULL ? "true" : "false");
+        matrix_tool_call_free(call);
+        return;
+    }
+
+    if (answer == NULL) {
+        g_info("clawtilla: matrix.tool %s refused: %s", call->action,
+               lc_matrix_tools_error_reason(error));
+        send_tool_result(channel, call->id, call->action, NULL,
+                         lc_matrix_tools_error_reason(error), error->message);
+    } else {
+        send_tool_result(channel, call->id, call->action, answer, NULL, NULL);
+    }
+    matrix_tool_call_free(call);
+}
+
+/*
+ * Answers one matrix.tool with one matrix.tool_result, echoing the
+ * envelope id -- always exactly one, whatever happens, as matrix.verify
+ * does.  An unknown action is "invalid", no Matrix channel that can act
+ * "unsupported"; the rest goes to the channel, which answers later.
+ * What is allowed (which rooms, whether at all) is the daemon's to
+ * decide before it asks: this only carries the request.
+ */
+static void
+handle_matrix_tool(LcClawtillaChannel  *self,
+                   const LcBridgeFrame *frame)
+{
+    g_autoptr(GObject) tools = NULL;
+    MatrixToolCall *call;
+    const gchar *action;
+
+    action = payload_string(frame->payload, "action");
+    if (!lc_matrix_tools_action_is_valid(action)) {
+        g_message("clawtilla: matrix.tool with no known action; refused");
+        send_tool_result(self, frame->id, action, NULL, "invalid",
+                         "action must be send, rooms, history, "
+                         "media_download, media_upload or react");
+        return;
+    }
+
+    tools = g_weak_ref_get(&self->matrix_tools);
+    if (tools == NULL) {
+        send_tool_result(self, frame->id, action, NULL, "unsupported",
+                         "this agent has no Matrix channel on the "
+                         "matrix-glib backend");
+        return;
+    }
+
+    call = g_new0(MatrixToolCall, 1);
+    g_weak_ref_init(&call->channel, self);
+    call->queue = (self->queue != NULL) ? frame_queue_ref(self->queue) : NULL;
+    call->id = g_strdup(frame->id);
+    call->action = g_strdup(action);
+
+    lc_matrix_tools_call_async(LC_MATRIX_TOOLS(tools), frame->payload, NULL,
+                               on_matrix_tool_done, call);
+}
+
 /* After a hello: every open flow's last snapshot, again. */
 static void
 resend_verifications(LcClawtillaChannel *self)
@@ -1766,6 +1939,10 @@ handle_frame(LcClawtillaChannel *self, const LcBridgeFrame *frame)
 
     case LC_BRIDGE_FRAME_MATRIX_VERIFY:
         handle_matrix_verify(self, frame);
+        break;
+
+    case LC_BRIDGE_FRAME_MATRIX_TOOL:
+        handle_matrix_tool(self, frame);
         break;
 
     case LC_BRIDGE_FRAME_CONTROL_ERROR: {
@@ -3038,6 +3215,7 @@ lc_clawtilla_channel_finalize(GObject *object)
     self->verify_data = NULL;
     self->verify_notify = NULL;
     g_clear_pointer(&self->verifications, g_hash_table_unref);
+    g_weak_ref_clear(&self->matrix_tools);
 
     /*
      * The token is a shared secret, so it is wiped rather than merely
@@ -3069,6 +3247,7 @@ lc_clawtilla_channel_init(LcClawtillaChannel *self)
     self->connected = FALSE;
     self->verifications = g_hash_table_new_full(
         g_str_hash, g_str_equal, g_free, (GDestroyNotify)json_object_unref);
+    g_weak_ref_init(&self->matrix_tools, NULL);
 }
 
 LcClawtillaChannel *
@@ -3300,6 +3479,16 @@ lc_clawtilla_channel_set_verify_func(LcClawtillaChannel    *self,
 
     if (old_notify != NULL)
         old_notify(old_data);
+}
+
+void
+lc_clawtilla_channel_set_matrix_tools(LcClawtillaChannel *self,
+                                      LcMatrixTools      *tools)
+{
+    g_return_if_fail(LC_IS_CLAWTILLA_CHANNEL(self));
+    g_return_if_fail(tools == NULL || LC_IS_MATRIX_TOOLS(tools));
+
+    g_weak_ref_set(&self->matrix_tools, tools);
 }
 
 void

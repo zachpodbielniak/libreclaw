@@ -127,6 +127,15 @@ G_BEGIN_DECLS
  * @LC_BRIDGE_FRAME_MATRIX_VERIFY_RESULT: Client → server: the answer to
  *   one matrix.verify, echoing its envelope id: `action`, `ok`, and
  *   `reason` and `error` when it failed.  Since: 0.42.0
+ * @LC_BRIDGE_FRAME_MATRIX_TOOL: Server → client: act in Matrix as the
+ *   agent's account: `action` `send`, `rooms`, `history`,
+ *   `media_download`, `media_upload` or `react`, with that action's
+ *   members (docs/bridge.org, "Matrix tools").  Only sent to a peer
+ *   whose control.hello listed "matrix_tools".  Since: 0.44.0
+ * @LC_BRIDGE_FRAME_MATRIX_TOOL_RESULT: Client → server: the answer to
+ *   one matrix.tool, echoing its envelope id: `action`, `ok`, the
+ *   action's answer members, or `reason` and `error` when it failed.
+ *   Since: 0.44.0
  *   the list of MCP endpoints the client exposes
  *
  * Enumeration of bridge frame kinds, derived from the "kind" string
@@ -160,7 +169,9 @@ typedef enum {
     LC_BRIDGE_FRAME_CHAT_REACTION,
     LC_BRIDGE_FRAME_MATRIX_VERIFICATION,
     LC_BRIDGE_FRAME_MATRIX_VERIFY,
-    LC_BRIDGE_FRAME_MATRIX_VERIFY_RESULT
+    LC_BRIDGE_FRAME_MATRIX_VERIFY_RESULT,
+    LC_BRIDGE_FRAME_MATRIX_TOOL,
+    LC_BRIDGE_FRAME_MATRIX_TOOL_RESULT
 } LcBridgeFrameKind;
 
 /**

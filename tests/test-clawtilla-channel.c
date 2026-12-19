@@ -3821,6 +3821,235 @@ test_connect_timeout_is_not_an_idle_timeout(void)
     g_log_set_always_fatal(fatal);
 }
 
+static gboolean hello_has_feature(JsonObject *hello, const gchar *name);
+
+/* ── matrix.tool / matrix.tool_result (Since 0.44.0, VENTURE #735) ── */
+
+/*
+ * A Matrix channel stand-in: `rooms` answers at once (and tries to set
+ * `ok` and `reason` itself, which the link must not let it), `send`
+ * fails as not joined, `history` is held until the test answers it.
+ */
+#define FAKE_TYPE_TOOLS (fake_tools_get_type())
+G_DECLARE_FINAL_TYPE(FakeTools, fake_tools, FAKE, TOOLS, GObject)
+
+struct _FakeTools {
+    GObject parent_instance;
+    guint   calls;
+    GTask  *held;
+};
+
+static void fake_tools_iface_init(LcMatrixToolsInterface *iface);
+
+G_DEFINE_TYPE_WITH_CODE(FakeTools, fake_tools, G_TYPE_OBJECT,
+                        G_IMPLEMENT_INTERFACE(LC_TYPE_MATRIX_TOOLS,
+                                              fake_tools_iface_init))
+
+static void
+fake_tools_dispose(GObject *object)
+{
+    g_clear_object(&FAKE_TOOLS(object)->held);
+    G_OBJECT_CLASS(fake_tools_parent_class)->dispose(object);
+}
+
+static void
+fake_tools_class_init(FakeToolsClass *klass)
+{
+    G_OBJECT_CLASS(klass)->dispose = fake_tools_dispose;
+}
+
+static void
+fake_tools_init(FakeTools *self)
+{
+    (void)self;
+}
+
+static void
+fake_tools_call_async(LcMatrixTools      *tools,
+                      JsonObject         *request,
+                      GCancellable       *cancellable,
+                      GAsyncReadyCallback callback,
+                      gpointer            user_data)
+{
+    FakeTools *self = FAKE_TOOLS(tools);
+    g_autoptr(GTask) task = g_task_new(self, cancellable, callback,
+                                       user_data);
+    const gchar *action = json_object_get_string_member(request, "action");
+
+    self->calls++;
+    if (g_str_equal(action, "rooms")) {
+        JsonObject *answer = json_object_new();
+
+        json_object_set_array_member(answer, "rooms", json_array_new());
+        json_object_set_boolean_member(answer, "ok", FALSE);
+        json_object_set_string_member(answer, "reason", "spoofed");
+        g_task_return_pointer(task, answer,
+                              (GDestroyNotify)json_object_unref);
+        return;
+    }
+    if (g_str_equal(action, "history")) {
+        g_clear_object(&self->held);
+        self->held = g_steal_pointer(&task);
+        return;
+    }
+    g_task_return_new_error(task, LC_MATRIX_TOOLS_ERROR,
+                            LC_MATRIX_TOOLS_ERROR_NOT_JOINED,
+                            "this account has not joined !x:example.org");
+}
+
+static JsonObject *
+fake_tools_call_finish(LcMatrixTools *tools,
+                       GAsyncResult  *result,
+                       GError       **error)
+{
+    (void)tools;
+    return g_task_propagate_pointer(G_TASK(result), error);
+}
+
+static void
+fake_tools_iface_init(LcMatrixToolsInterface *iface)
+{
+    iface->call_async = fake_tools_call_async;
+    iface->call_finish = fake_tools_call_finish;
+}
+
+/* Sends one matrix.tool; returns the payload of its answer. */
+static JsonObject *
+tool_round_trip(Fixture *fixture, const gchar *id, const gchar *payload_json)
+{
+    g_autofree gchar *frame = NULL;
+    g_autofree gchar *kind = NULL;
+    g_autoptr(JsonObject) envelope = NULL;
+
+    frame = g_strdup_printf("{\"v\":1,\"kind\":\"matrix.tool\","
+                            "\"id\":\"%s\",\"payload\":%s}", id,
+                            payload_json);
+    write_frame(fixture, frame);
+    g_assert_true(pump_until(have_input, fixture, 2000));
+
+    envelope = read_frame(fixture, &kind);
+    g_assert_cmpstr(kind, ==, "matrix.tool_result");
+    g_assert_cmpstr(json_object_get_string_member(envelope, "id"), ==, id);
+    return json_object_ref(json_object_get_object_member(envelope,
+                                                         "payload"));
+}
+
+/*
+ * matrix.tool is answered once per request, echoing its id: without a
+ * Matrix channel that can act "unsupported" (and the hello does not
+ * offer the feature); an unknown action "invalid", the channel never
+ * asked; an answer's members copied in, its own `ok` and `reason` not;
+ * a refusal's reason and words; a held request answered when the
+ * channel finishes it; a Matrix channel that went away "unsupported".
+ */
+static void
+test_matrix_tool_is_answered(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(LcClawtillaChannel) bare = NULL;
+    g_autoptr(LcClawtillaChannel) channel = NULL;
+    g_autoptr(JsonObject) hello = NULL;
+    FakeTools *tools;
+    JsonObject *answer;
+
+    /* ---- No Matrix channel ---- */
+    fixture_setup(&fixture);
+    bare = lc_clawtilla_channel_new(fixture.socket_path, "chief");
+    lc_channel_connect_async(LC_CHANNEL(bare), NULL, NULL, NULL);
+    g_assert_true(pump_until(have_connection, &fixture, 2000));
+    hello = read_frame(&fixture, NULL);
+    g_assert_false(hello_has_feature(hello, "matrix_tools"));
+    answer = tool_round_trip(&fixture, "t0", "{\"action\":\"rooms\"}");
+    g_assert_false(json_object_get_boolean_member(answer, "ok"));
+    g_assert_cmpstr(json_object_get_string_member(answer, "action"), ==,
+                    "rooms");
+    g_assert_cmpstr(json_object_get_string_member(answer, "reason"), ==,
+                    "unsupported");
+    json_object_unref(answer);
+    g_clear_pointer(&hello, json_object_unref);
+    fixture_teardown(&fixture);
+    g_clear_object(&bare);
+
+    /* ---- With one ---- */
+    memset(&fixture, 0, sizeof(fixture));
+    fixture_setup(&fixture);
+    tools = g_object_new(FAKE_TYPE_TOOLS, NULL);
+    channel = lc_clawtilla_channel_new(fixture.socket_path, "chief");
+    lc_clawtilla_channel_set_matrix_tools(channel, LC_MATRIX_TOOLS(tools));
+    lc_channel_connect_async(LC_CHANNEL(channel), NULL, NULL, NULL);
+    g_assert_true(pump_until(have_connection, &fixture, 2000));
+    hello = read_frame(&fixture, NULL);
+    g_assert_true(hello_has_feature(hello, "matrix_tools"));
+
+    answer = tool_round_trip(&fixture, "t1", "{\"action\":\"steal\"}");
+    g_assert_false(json_object_get_boolean_member(answer, "ok"));
+    g_assert_cmpstr(json_object_get_string_member(answer, "reason"), ==,
+                    "invalid");
+    json_object_unref(answer);
+    answer = tool_round_trip(&fixture, "t1b", "{\"room\":\"!x:example.org\"}");
+    g_assert_cmpstr(json_object_get_string_member(answer, "reason"), ==,
+                    "invalid");
+    json_object_unref(answer);
+    g_assert_cmpuint(tools->calls, ==, 0);
+
+    answer = tool_round_trip(&fixture, "t2", "{\"action\":\"rooms\"}");
+    g_assert_true(json_object_get_boolean_member(answer, "ok"));
+    g_assert_cmpstr(json_object_get_string_member(answer, "action"), ==,
+                    "rooms");
+    g_assert_true(json_object_has_member(answer, "rooms"));
+    g_assert_false(json_object_has_member(answer, "reason"));
+    json_object_unref(answer);
+
+    answer = tool_round_trip(&fixture, "t3",
+                             "{\"action\":\"send\",\"room\":\"!x:example.org\","
+                             "\"body\":\"hi\"}");
+    g_assert_false(json_object_get_boolean_member(answer, "ok"));
+    g_assert_cmpstr(json_object_get_string_member(answer, "reason"), ==,
+                    "not_joined");
+    g_assert_nonnull(strstr(json_object_get_string_member(answer, "error"),
+                            "!x:example.org"));
+    json_object_unref(answer);
+
+    /* Held: nothing until the channel answers, then exactly that. */
+    write_frame(&fixture, "{\"v\":1,\"kind\":\"matrix.tool\",\"id\":\"t4\","
+                          "\"payload\":{\"action\":\"history\","
+                          "\"room\":\"!x:example.org\"}}");
+    g_assert_false(pump_until(have_input, &fixture, 300));
+    g_assert_nonnull(tools->held);
+    {
+        JsonObject *result = json_object_new();
+        g_autofree gchar *kind = NULL;
+        g_autoptr(JsonObject) envelope = NULL;
+        GTask *held = g_steal_pointer(&tools->held);
+        JsonObject *payload;
+
+        json_object_set_array_member(result, "messages", json_array_new());
+        g_task_return_pointer(held, result,
+                              (GDestroyNotify)json_object_unref);
+        g_object_unref(held);
+        g_assert_true(pump_until(have_input, &fixture, 2000));
+        envelope = read_frame(&fixture, &kind);
+        g_assert_cmpstr(kind, ==, "matrix.tool_result");
+        g_assert_cmpstr(json_object_get_string_member(envelope, "id"), ==,
+                        "t4");
+        payload = json_object_get_object_member(envelope, "payload");
+        g_assert_true(json_object_get_boolean_member(payload, "ok"));
+        g_assert_cmpstr(json_object_get_string_member(payload, "action"), ==,
+                        "history");
+        g_assert_true(json_object_has_member(payload, "messages"));
+    }
+
+    /* The Matrix channel goes away: the link holds it weakly. */
+    g_object_unref(tools);
+    answer = tool_round_trip(&fixture, "t5", "{\"action\":\"rooms\"}");
+    g_assert_cmpstr(json_object_get_string_member(answer, "reason"), ==,
+                    "unsupported");
+    json_object_unref(answer);
+
+    fixture_teardown(&fixture);
+    g_clear_object(&channel);
+}
+
 /* ── matrix.verify / matrix.verification (Since 0.42.0, VENTURE #595) ── */
 
 typedef struct {
@@ -4440,6 +4669,8 @@ main(int argc, char *argv[])
                     test_matrix_verification_is_sent);
     g_test_add_func("/clawtilla-channel/matrix-verify/secrets-wiped",
                     test_matrix_verify_secrets_wiped);
+    g_test_add_func("/clawtilla-channel/matrix-tool/answered",
+                    test_matrix_tool_is_answered);
     g_test_add_func("/clawtilla-channel/connect/timeout-is-not-an-idle-timeout",
                     test_connect_timeout_is_not_an_idle_timeout);
 

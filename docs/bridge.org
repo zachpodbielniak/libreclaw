@@ -71,6 +71,8 @@ Receivers must *tolerate unknown fields* at the top level for forward compatibil
 | matrix.* | =matrix.verification=           | C → S     | A Matrix device verification opened, moved on or ended (since 0.42.0) |
 |           | =matrix.verify=                 | S → C     | The operator lists, starts or answers a verification, or bootstraps cross-signing (since 0.42.0) |
 |           | =matrix.verify_result=          | C → S     | The answer to a =matrix.verify=, echoing its envelope =id= (since 0.42.0) |
+|           | =matrix.tool=                   | S → C     | Act in Matrix as the agent's account: send, rooms, history, media download and upload, react (since 0.44.0) |
+|           | =matrix.tool_result=            | C → S     | The answer to a =matrix.tool=, echoing its envelope =id= (since 0.44.0) |
 
 *** =agent.failover= payload (the clawtilla channel, since 0.29.0)
 Sent when the agent's limit failover (=ai.fallbacks=) changes state: a turn started on a fallback, the primary refused again while a fallback was active (the retry time moved), or the primary answered again. While the agent is on a fallback, the last payload is sent again after every =control.hello=. A restarted daemon thus learns the state without waiting for the next change. Telemetry, never a message: it starts no turn.
@@ -170,6 +172,8 @@ A list of what this build does beyond the protocol version, by name. ="steer"= m
 
 ="matrix_verify"= (since 0.42.0) means the agent reports its Matrix device verifications as =matrix.verification= and answers every =matrix.verify= with one =matrix.verify_result= (see "Matrix device verification" below). It is listed only by an agent with an encrypted Matrix channel; one without answers =unsupported=, and an older agent never answers, so a daemon must check first.
 
+="matrix_tools"= (since 0.44.0) means the agent answers every =matrix.tool= with one =matrix.tool_result= (see "Matrix tools" below). It is listed only by an agent whose Matrix channel is the matrix-glib backend (the =libreclaw= executable built with =MATRIX_GLIB=1= and =channels.matrix.backend: matrix-glib=); one without answers every request =unsupported=, and an older agent never answers, so a daemon must check first.
+
 *** =chat.reaction= payload (the clawtilla channel, since 0.32.0)
 One reaction, put on or taken back.
 
@@ -241,6 +245,98 @@ The answer always has =action= and =ok=; when =ok= is =false=, =reason= and =err
 | =failed=        | The homeserver or the crypto layer refused (a wrong password among them); =error= says how. Also a request the agent dropped without answering. |
 
 The =password= is taken out of the frame as it is read: copied into memory that is wiped, the parsed copy overwritten, the frame's line wiped, and it is never logged. It is used for that one user-interactive auth and never stored. The =recovery_key= crosses the link in that one answer and never again: a client shows it once. The agent wipes every line it reads before freeing it, and the =matrix.verify_result= that carries a recovery key is a secret frame whose buffers are wiped when written; json-glib's internal copies cannot be reached. =list= does not return it, nor anything else secret.
+
+*** Matrix tools (the clawtilla channel, since 0.44.0)
+VENTURE #735: the libreclaw half. An agent with a Matrix integration acts in Matrix on its own account when the daemon asks: sends to a room or a person, lists its rooms, reads a room back, downloads and uploads files, reacts. The agent's own libreclaw process owns the matrix-glib client, its store and its crypto keys, so the work is done there; a second client on the daemon would be another device holding none of the keys, and could read nothing in an encrypted room. The daemon reaches it over this link, exactly as =matrix.verify= does.
+
+*What is allowed is the daemon's to decide, before it asks*: which rooms and people an agent may reach, whether the tools are on at all, rehearsal (stub and record, never send), the record of what was sent and the rate. libreclaw executes what it is asked and decides only what it must to be safe on its own:
+- No file outside the request's =root=. Every path is canonicalised (every link resolved) and must be the root or below it; a file is opened without following a link and checked again, from the kernel's own record of the open descriptor, to be inside the root; a download is written to a new temporary file in the target directory and linked (or, with =overwrite=, renamed) into place, so a link at the target name is replaced, never written through. A relative root, and a root of =/=, are refused.
+- Sizes are bounded before they are held: an upload's file by its size before it is read (and never more than the cap read), a download by the size the event declares before it is fetched and by the bytes that arrived before anything is decrypted or written. Bytes in flight are also bounded by matrix-glib's own download limit, which is per client, not per request: 100 MiB, or =attachments.max_size_mb= once the channel has fetched an inbound attachment under it. A =max_bytes= above that limit meets it as =too_large= from matrix-glib. (A per-request bound on the accumulation itself needs a per-request limit in matrix-glib's media manager; until then the declared size is checked first and the arrived bytes are checked before anything else holds them.)
+- A user id is answered with a direct chat that exists (the account's =m.direct=, an encrypted one first); a new one is made only when the request says =create_dm: true=, and it must reach the client encrypted before anything is sent into it.
+- Nothing in an answer or a log comes from a credential. Words that came from a homeserver or another party (an error body) are escaped with =lc_verification_escape()= before they are put in an =error= or a log line.
+
+Every step is asynchronous: the network through matrix-glib's asynchronous API, every file read and write, every media encryption and decryption and every MIME sniff on a worker. matrix-glib's own =matrix_media_manager_upload_encrypted_async()= / =download_encrypted_async()= run AES-CTR and SHA-256 over the whole file on the calling thread, which is the loop, so the channel encrypts and decrypts on a worker itself and uses the plain upload and download for the ciphertext.
+
+**** =matrix.tool= (daemon → agent) and =matrix.tool_result= (agent → daemon)
+One request, one answer echoing its envelope =id=, always --- the same rule as =matrix.verify=. Requests may be answered out of order: each waits on the homeserver or a worker. An answer is sent only on the connection the request came on; one finished after a reconnect is dropped (logged), never sent to a daemon that did not ask.
+
+#+begin_src json
+{"v": 1, "kind": "matrix.tool", "id": "c42",
+ "payload": {"action": "send", "room": "@zach:example.org",
+             "body": "The report is **done**.", "mentions": ["@zach:example.org"]}}
+
+{"v": 1, "kind": "matrix.tool_result", "id": "c42",
+ "payload": {"action": "send", "ok": true, "room_id": "!dm:example.org",
+             "event_id": "$abc", "encrypted": true}}
+#+end_src
+
+The answer always has =action= (the request's, or =""= when it had none) and =ok=. When =ok= is =true= it has the action's answer members below; when =false=, =reason= and =error= (words) instead. An answer member never overrides =action=, =ok=, =reason= or =error=.
+
+*Members every action reads.* A member of the wrong type is =invalid=, never read as absent.
+
+| Member        | Type    | Actions                             | Meaning |
+|---------------+---------+-------------------------------------+---------|
+| =action=      | string  | all                                 | =send=, =rooms=, =history=, =media_download=, =media_upload= or =react=. |
+| =room=        | string  | all but =rooms=; optional for =media_download= with =mxc= | A room id (=!=), which the account must have joined; an alias (=#=), looked up among the joined rooms' canonical aliases, then at the homeserver; or a user id (=@=), answered with the direct chat with them. |
+| =create_dm=   | boolean | =send=, =media_upload=              | With a user id and no direct chat: make an encrypted one (and send into it once it has reached the client encrypted, within 30 s). Absent or =false=: refused =no_dm=. |
+| =reply_to=    | string  | =send=, =media_upload=              | An event id the message answers (=m.in_reply_to=). |
+| =thread_root= | string  | =send=, =media_upload=              | A thread's root: the message goes into that thread (=rel_type: m.thread=), with =m.in_reply_to= naming =reply_to= when given (a real reply in the thread) or the root with =is_falling_back: true= when not. |
+| =root=        | string  | =media_download=, =media_upload=    | Absolute directory nothing outside of which is read or written. Required. |
+| =max_bytes=   | integer | =media_download=, =media_upload=    | The size cap, 1 to 104857600 (100 MiB). Default 52428800 (50 MiB). |
+
+| =action=         | Members                                                                                         | Answer, when =ok= |
+|------------------+-------------------------------------------------------------------------------------------------+-------------------|
+| =send=           | =room=, =body= (string, at most 32768 bytes), =format= (=markdown=, the default, or =plain=), =mentions= (array of at most 32 user ids), =reply_to=, =thread_root=, =create_dm= | =room_id=, =event_id=, =encrypted= (boolean), =created_dm= (=true=, only when a direct chat was made) |
+| =rooms=          | ---                                                                                             | =rooms=: every joined room (at most 500; =truncated: true= past that), each ={room_id, name, alias?, encrypted, members, direct, dm_partner?}= |
+| =history=        | =room=, =limit= (1 to 50, default 20), =since= (milliseconds since the epoch; older messages are left out) | =room_id=, =encrypted=, =messages= (oldest first), =partial= (=true= only when an older page could not be fetched) |
+| =media_download= | =root=, =path= (optional), =overwrite= (boolean), =max_bytes=, and either =mxc= (an =mxc://= URI) or =event_id= with =room= | =path= (where it was written), =mime=, =size=, =url= (the =mxc://= it came from), =encrypted= (boolean), =name= (with =event_id=) |
+| =media_upload=   | =room=, =root=, =path= (required), =caption= (optional, at most 32768 bytes), =name= (optional; default the file's own), =max_bytes=, =reply_to=, =thread_root=, =create_dm= | =room_id=, =event_id=, =encrypted=, =created_dm=?, =url= (the =mxc://=), =name=, =mime=, =size=, =msgtype= |
+| =react=          | =room=, =event_id=, =key= (the reaction: at most 64 bytes, no control characters)               | =room_id=, =event_id= (the reaction's own), =reacted_to=, =key= |
+
+*send.* The message is =m.text= with =body= as written. With =format: markdown= the body is also rendered to =org.matrix.custom.html= by cmark in its safe mode: raw HTML the agent wrote is dropped, never passed on, so the formatted message cannot carry markup the body does not show. =m.mentions= is always set and names exactly =mentions= (an empty list when none): an intentional mention, so words in the body ping nobody. In an encrypted room the message is encrypted; nothing is ever sent in the clear into one.
+
+*rooms.* What the client already holds; no request is made. =name= is the room's display name (as Element computes it); =alias= its canonical alias; =members= the joined count; =direct= whether =m.direct= files it (or the room says so); =dm_partner= the user =m.direct= files it under. These are the rooms' own words, not escaped.
+
+*history.* The newest messages the client holds back to =since=, at most =limit=; when it holds fewer it asks the homeserver for older pages (three at most). Each message:
+
+| Member           | Meaning |
+|------------------+---------|
+| =event_id=       | The event. |
+| =sender=         | Who sent it, as the homeserver says. |
+| =ts=             | =origin_server_ts=, milliseconds. |
+| =encrypted=      | It arrived encrypted. |
+| =decrypted=      | With =encrypted=: whether its key is here. An undecrypted message has no =type=, =body= or anything below. |
+| =verified=       | Whether its sender is who it claims, by the channel's own verdict (=event_trust()=): every event in a plain room; in an encrypted room one decrypted with a key from a device the agent verified. A message the agent would not have answered (plaintext in an encrypted room, an unverified device under =encryption_accept: verified=) is still listed, =verified: false=, so the daemon can show the gap. |
+| =type=           | =m.room.message= or =m.sticker=. |
+| =msgtype=        | =m.text=, =m.notice=, =m.image=, ... |
+| =body=           | The body, at most 8192 bytes (cut on a character); =body_truncated: true= when cut. |
+| =thread_root=    | The thread it is in. |
+| =reply_to=       | The event it answers, when it is a real reply (a thread's =is_falling_back= one is not). |
+| =attachments=    | For media: one ={name, mime, size, url, encrypted}=. Listed, never fetched: download it by =event_id=. |
+
+State events, reactions, redacted events and the agent's own sends still in flight are left out.
+
+*media_download.* By =event_id= (with its =room=) the media is the event's, from the timeline the client holds or, failing that, from the homeserver's =/context=; this is the only way to an encrypted attachment, whose key is in the event. By =mxc= the bytes are fetched as they are (an encrypted attachment's =mxc= gives ciphertext). The target is =path= under =root=: an existing directory (or no =path=: the root itself) takes the attachment's own name, made safe (its last path component, without control characters, leading dots or =\=, at most 128 bytes; =attachment= when nothing is left); any other =path= is the file to write, in a directory that exists. =path= and =root= are checked before anything is fetched. An existing file is refused =exists= unless =overwrite: true=. =mime= is the event's, or sniffed from the content when it has none.
+
+*media_upload.* =path= under =root= is read whole (a regular file, at most =max_bytes=), its type sniffed from its content with its name as a hint (a PNG named =photo.dat= goes as =image/png=), and posted as =m.image=, =m.audio=, =m.video= by type family, else =m.file=. With a =caption= the caption is the =body= and the name goes in =filename= (the spec's media caption); without, the =body= is the name. In an encrypted room the file is encrypted on a worker and only ciphertext is uploaded, as =application/octet-stream= with no name; the key travels in the encrypted event's =file=. The file is read before the room is resolved, so a direct chat is never made for a file that is refused.
+
+*react.* An =m.reaction= (=m.annotation=) on =event_id= with =key=.
+
+| =reason=        | Meaning |
+|-----------------+---------|
+| =unsupported=   | The agent has no Matrix channel on the matrix-glib backend (and did not list the feature). |
+| =invalid=       | An unknown =action=, or a missing, malformed or out-of-range member: a =room= that is not an id, alias or user id, a bad event id, too many mentions, a =limit= over 50, a relative =root= or a =root= of =/=, both or neither of =mxc= and =event_id=. |
+| =not_connected= | The Matrix channel is not connected. |
+| =unknown_room=  | A room id the account never saw, or an alias nothing has. |
+| =not_joined=    | A room the account knows but has not joined (invited, left). |
+| =no_dm=         | A user id with no direct chat, and =create_dm= was not =true=. |
+| =not_found=     | No such event, an event with no media, one not decrypted, media the homeserver does not have. |
+| =too_large=     | Over =max_bytes= (or matrix-glib's own media limit). Nothing is written. |
+| =path_refused=  | A path outside =root= (by =..=, an absolute path, or a link), a missing file or directory, not a regular file. |
+| =exists=        | The download's target exists and =overwrite= was not =true=. |
+| =failed=        | The homeserver or the crypto layer refused, a direct chat that never arrived encrypted, a file-system error; =error= says how. Also a request the agent could not answer otherwise. |
+
+Implementation: =LcMatrixTools= (=src/channel/lc-matrix-tools.h=, liblc: the interface, the reasons and the file confinement) and the matrix-glib channel's implementation (=src/matrix/lc-matrix-glib-tools.c=, linked only into the =libreclaw= executable). =lc_clawtilla_channel_set_matrix_tools()= is what LcApp calls when its Matrix channel implements the interface. See docs/matrix-glib-channel.org, "Matrix tools".
 
 *** What a turn tells the daemon about its conversation
 Each turn exports three variables to the AI CLI, and through it to the daemon's tools: =CLAWTILLA_ROOM_ID= (the room), and since 0.30.4 =CLAWTILLA_CHANNEL_ID= (the channel the room is on) and =CLAWTILLA_SESSION_PEER= (the counterparty the session is keyed on: the message's =session_peer=, or its sender). A room id alone does not name a session -- under the default routing a Matrix room is one session per sender -- so the last two are what let a daemon name this conversation again in a later =channel= frame.

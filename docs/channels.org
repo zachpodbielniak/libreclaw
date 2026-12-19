@@ -248,6 +248,8 @@ The encrypted channel keeps each agent's Matrix state (SQLCipher store, sealed s
 
 People's devices are verified from the agent's side with =libreclaw matrix-verify -c <config>= (the agent stopped) or from clawtilla over the link (VENTURE #595; [[file:matrix-glib-channel.org::*Device verification (VENTURE #595)][matrix-glib-channel.org]]). Deleting an agent must also delete this state: =libreclaw matrix-forget -c <config> --yes= (the agent stopped). Layout, key handling, the secret file format and the API are in [[file:matrix-crypto-state.org][matrix-crypto-state.org]].
 
+On the matrix-glib backend the agent also acts in Matrix when its clawtilla daemon asks (VENTURE #735, Since 0.44.0): it sends to a room, an alias or a person (an existing direct chat; a new encrypted one only when asked), lists its rooms, reads a room's history decrypted, downloads an attachment (decrypted) and uploads a file (encrypted when the room is) inside a directory the request names, and reacts. Which rooms and people it may reach is the daemon's decision; see [[file:matrix-glib-channel.org::*Matrix tools (VENTURE #735, Since 0.44.0)][matrix-glib-channel.org]] and the frames in [[file:bridge.org::*Matrix tools (the clawtilla channel, since 0.44.0)][bridge.org]].
+
 *** Example: Full Matrix Setup
 #+begin_src yaml
 agent:

@@ -320,6 +320,14 @@ void lc_matrix_glib_register(void);
 void lc_matrix_glib_channel_test_set_decrypt_wait(guint ms);
 
 /*
+ * Test seam, not API: called with what a Matrix tool's worker is about
+ * to do ("read", "encrypt", "write", "check") at the start of that
+ * worker, on the worker's thread (VENTURE #735).  A test holds it to
+ * prove the main loop runs meanwhile.  %NULL removes it.
+ */
+void lc_matrix_glib_channel_test_set_tool_io_hook(void (*hook)(const gchar *what));
+
+/*
  * Test seam, not API: how long a created room may take to reach the
  * client (0 restores the default, 30 s) (VENTURE #478).
  */

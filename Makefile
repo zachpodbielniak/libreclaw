@@ -59,6 +59,7 @@ PUBLIC_HEADERS = \
 	$(SRCDIR)/channel/lc-matrix-channel.h \
 	$(SRCDIR)/channel/lc-matrix-backend.h \
 	$(SRCDIR)/channel/lc-device-verifier.h \
+	$(SRCDIR)/channel/lc-matrix-tools.h \
 	$(SRCDIR)/channel/lc-local-channel.h \
 	$(SRCDIR)/channel/lc-cmacs-channel.h \
 	$(SRCDIR)/channel/lc-clawtilla-channel.h \
@@ -155,6 +156,7 @@ LIB_SOURCES = \
 	$(SRCDIR)/channel/lc-matrix-channel.c \
 	$(SRCDIR)/channel/lc-matrix-backend.c \
 	$(SRCDIR)/channel/lc-device-verifier.c \
+	$(SRCDIR)/channel/lc-matrix-tools.c \
 	$(SRCDIR)/channel/lc-local-channel.c \
 	$(SRCDIR)/channel/lc-cmacs-channel.c \
 	$(SRCDIR)/channel/lc-clawtilla-channel.c \
@@ -258,7 +260,8 @@ MATRIX_SOURCES = \
 	$(SRCDIR)/matrix/lc-matrix-crypto-util.c \
 	$(SRCDIR)/matrix/lc-matrix-secret-store-file.c \
 	$(SRCDIR)/matrix/lc-matrix-crypto-state.c \
-	$(SRCDIR)/matrix/lc-matrix-glib-channel.c
+	$(SRCDIR)/matrix/lc-matrix-glib-channel.c \
+	$(SRCDIR)/matrix/lc-matrix-glib-tools.c
 MATRIX_OBJECTS = $(patsubst $(SRCDIR)/%.c,$(OBJDIR)/%.o,$(MATRIX_SOURCES))
 
 # lc-sqlite-database.c compiled a second time against SQLCipher's header,

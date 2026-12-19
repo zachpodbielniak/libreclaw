@@ -450,7 +450,12 @@ test_every_frame_kind_round_trips (void)
                      ==, LC_BRIDGE_FRAME_MATRIX_VERIFY);
     g_assert_cmpstr (lc_bridge_frame_kind_to_string (LC_BRIDGE_FRAME_MATRIX_VERIFY_RESULT),
                      ==, "matrix.verify_result");
-    g_assert_cmpstr (lc_bridge_frame_kind_to_string ((LcBridgeFrameKind) (LC_BRIDGE_FRAME_MATRIX_VERIFY_RESULT + 1)),
+    /* Matrix tools (Since 0.44.0, VENTURE #735), the new far end. */
+    g_assert_cmpint (lc_bridge_frame_kind_from_string ("matrix.tool"),
+                     ==, LC_BRIDGE_FRAME_MATRIX_TOOL);
+    g_assert_cmpstr (lc_bridge_frame_kind_to_string (LC_BRIDGE_FRAME_MATRIX_TOOL_RESULT),
+                     ==, "matrix.tool_result");
+    g_assert_cmpstr (lc_bridge_frame_kind_to_string ((LcBridgeFrameKind) (LC_BRIDGE_FRAME_MATRIX_TOOL_RESULT + 1)),
                      ==, "unknown");
 }
 

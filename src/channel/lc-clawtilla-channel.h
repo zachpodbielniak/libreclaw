@@ -47,6 +47,7 @@
 #include <json-glib/json-glib.h>
 
 #include "channel/lc-device-verifier.h"
+#include "channel/lc-matrix-tools.h"
 
 G_BEGIN_DECLS
 
@@ -573,6 +574,25 @@ lc_clawtilla_channel_set_verify_func(LcClawtillaChannel    *self,
                                      LcClawtillaVerifyFunc  func,
                                      gpointer               user_data,
                                      GDestroyNotify         notify);
+
+/**
+ * lc_clawtilla_channel_set_matrix_tools:
+ * @self: an #LcClawtillaChannel
+ * @tools: (nullable): the Matrix channel that answers `matrix.tool`, or
+ *   %NULL for none
+ *
+ * Installs what answers `matrix.tool` (VENTURE #735), held weakly.
+ * With one set the `control.hello` lists the "matrix_tools" feature;
+ * without one every request is answered `unsupported`.  Each request is
+ * answered with one `matrix.tool_result` echoing its envelope id, on the
+ * connection it came on (docs/bridge.org, "Matrix tools").  Set it
+ * before connecting.
+ *
+ * Since: 0.44.0
+ */
+void
+lc_clawtilla_channel_set_matrix_tools(LcClawtillaChannel *self,
+                                      LcMatrixTools      *tools);
 
 /**
  * lc_clawtilla_channel_send_verification:

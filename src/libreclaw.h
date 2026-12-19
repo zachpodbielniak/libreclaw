@@ -38,6 +38,7 @@
 #include "channel/lc-matrix-channel.h"
 #include "channel/lc-matrix-backend.h"
 #include "channel/lc-device-verifier.h"
+#include "channel/lc-matrix-tools.h"
 #include "channel/lc-local-channel.h"
 #include "channel/lc-cmacs-channel.h"
 #include "channel/lc-clawtilla-channel.h"

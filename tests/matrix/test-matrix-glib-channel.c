@@ -34,6 +34,7 @@
 #include "../command-gate.h"
 #include "../fake-cli.h"
 
+#include <gio/gunixsocketaddress.h>
 #include <glib/gstdio.h>
 #include <signal.h>
 #include <stdarg.h>
@@ -421,9 +422,12 @@ h_upload(
         return;
     }
 
+    /* The body as it arrived: request->body stops at the first NUL,
+     * and a file (or ciphertext) has NULs in it. */
     id = g_strdup_printf("m%u", g_hash_table_size(fx->media) + 1);
     g_hash_table_insert(fx->media, g_strdup(id),
-                        g_bytes_new(request->body, strlen(request->body)));
+                        soup_message_body_flatten(
+                            soup_server_message_get_request_body(msg)));
     json = g_strdup_printf("{\"content_uri\":\"mxc://example.org/%s\"}", id);
     reply_json(msg, 200, json);
 }
@@ -7768,6 +7772,1533 @@ test_override_711(gconstpointer data)
     fx_free(fx);
 }
 
+/* ========================================================================= */
+/* Matrix tools over the link (VENTURE #735)                                 */
+/* ========================================================================= */
+
+/*
+ * The daemon's side of the clawtilla link: a unix socket the agent's
+ * LcClawtillaChannel dials, with the bot (the matrix-glib channel) as
+ * its Matrix tools, as LcApp wires them.  Every test below sends real
+ * matrix.tool frames and reads the matrix.tool_result that comes back,
+ * so what is proved is the whole route: frame, channel, matrix-glib, the
+ * mock homeserver, the file system.
+ */
+typedef struct {
+    GSocketService     *service;
+    gchar              *socket_path;
+    GSocketConnection  *accepted;
+    GString            *inbuf;
+    LcClawtillaChannel *channel;
+    guint               next_id;
+} Link;
+
+static gboolean
+on_link_incoming(
+    GSocketService    *service,
+    GSocketConnection *connection,
+    GObject           *source,
+    gpointer           user_data
+){
+    Link *link = user_data;
+
+    (void)service;
+    (void)source;
+    link->accepted = g_object_ref(connection);
+    return TRUE;
+}
+
+/* The next whole line the agent wrote, pumping the loop meanwhile; NULL
+ * when @wait_ms passes first. */
+static gchar *
+link_read_line(
+    Link  *link,
+    guint  wait_ms
+){
+    GPollableInputStream *in;
+    gint64 deadline = g_get_monotonic_time() + (gint64)wait_ms * 1000;
+
+    in = G_POLLABLE_INPUT_STREAM(g_io_stream_get_input_stream(
+        G_IO_STREAM(link->accepted)));
+    for (;;) {
+        const gchar *nl = memchr(link->inbuf->str, '\n', link->inbuf->len);
+        gchar buf[65536];
+        gssize got;
+
+        if (nl != NULL) {
+            gsize n = (gsize)(nl - link->inbuf->str);
+            gchar *line = g_strndup(link->inbuf->str, n);
+
+            g_string_erase(link->inbuf, 0, (gssize)n + 1);
+            return line;
+        }
+        got = g_pollable_input_stream_read_nonblocking(in, buf, sizeof(buf),
+                                                       NULL, NULL);
+        if (got > 0) {
+            g_string_append_len(link->inbuf, buf, got);
+            continue;
+        }
+        if (g_get_monotonic_time() > deadline)
+            return NULL;
+        g_main_context_iteration(NULL, FALSE);
+        g_usleep(500);
+    }
+}
+
+/* The daemon's socket, listening; nothing has dialled it yet. */
+static Link *
+link_listen(Fx *fx)
+{
+    Link *link = g_new0(Link, 1);
+    g_autoptr(GSocketAddress) address = NULL;
+    g_autoptr(GError) error = NULL;
+
+    link->inbuf = g_string_new(NULL);
+    link->socket_path = g_build_filename(fx->dir, "link.sock", NULL);
+    link->service = g_socket_service_new();
+    address = g_unix_socket_address_new(link->socket_path);
+    g_socket_listener_add_address(G_SOCKET_LISTENER(link->service), address,
+                                  G_SOCKET_TYPE_STREAM,
+                                  G_SOCKET_PROTOCOL_DEFAULT, NULL, NULL,
+                                  &error);
+    g_assert_no_error(error);
+    g_signal_connect(link->service, "incoming",
+                     G_CALLBACK(on_link_incoming), link);
+    g_socket_service_start(link->service);
+    return link;
+}
+
+/* The daemon's socket, dialled by an in-process link whose Matrix tools
+ * are the bot, as LcApp wires them. */
+static Link *
+link_new(Fx *fx)
+{
+    Link *link = link_listen(fx);
+    g_autofree gchar *hello = NULL;
+
+    link->channel = lc_clawtilla_channel_new(link->socket_path, "agent");
+    lc_clawtilla_channel_set_matrix_tools(link->channel,
+                                          LC_MATRIX_TOOLS(fx->bot));
+    lc_channel_connect_async(LC_CHANNEL(link->channel), NULL, NULL, NULL);
+    PUMP_UNTIL(link->accepted != NULL);
+
+    /* The hello offers the tools: this agent has a matrix-glib channel. */
+    hello = link_read_line(link, WAIT_MS);
+    g_assert_nonnull(hello);
+    g_assert_nonnull(strstr(hello, "\"matrix_tools\""));
+    return link;
+}
+
+static void
+link_free(Link *link)
+{
+    if (link->channel != NULL)
+        lc_channel_disconnect_async(LC_CHANNEL(link->channel), NULL, NULL,
+                                    NULL);
+    pump_for(50);
+    g_clear_object(&link->channel);
+    g_clear_object(&link->accepted);
+    g_socket_service_stop(link->service);
+    g_clear_object(&link->service);
+    pump_for(20);
+    g_unlink(link->socket_path);
+    g_free(link->socket_path);
+    g_string_free(link->inbuf, TRUE);
+    g_free(link);
+}
+
+/* Sends one matrix.tool with @payload_json; returns its id. */
+static gchar *
+tool_start(
+    Link        *link,
+    const gchar *payload_json
+){
+    GOutputStream *out;
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *frame = NULL;
+    gchar *id = g_strdup_printf("t%u", ++link->next_id);
+
+    frame = g_strdup_printf("{\"v\":1,\"kind\":\"matrix.tool\",\"id\":\"%s\","
+                            "\"payload\":%s}\n", id, payload_json);
+    out = g_io_stream_get_output_stream(G_IO_STREAM(link->accepted));
+    g_assert_true(g_output_stream_write_all(out, frame, strlen(frame), NULL,
+                                            NULL, &error));
+    g_assert_no_error(error);
+    return id;
+}
+
+/* The payload of the matrix.tool_result answering @id (other frames
+ * are skipped), or NULL when @wait_ms passes first. */
+static JsonObject *
+tool_wait(
+    Link        *link,
+    const gchar *id,
+    guint        wait_ms
+){
+    gint64 deadline = g_get_monotonic_time() + (gint64)wait_ms * 1000;
+
+    for (;;) {
+        g_autofree gchar *line = NULL;
+        g_autoptr(JsonObject) envelope = NULL;
+        gint64 left = (deadline - g_get_monotonic_time()) / 1000;
+
+        if (left <= 0)
+            return NULL;
+        line = link_read_line(link, (guint)left);
+        if (line == NULL)
+            return NULL;
+        envelope = e2ee_parse(line);
+        if (g_strcmp0(json_object_get_string_member_with_default(
+                          envelope, "kind", NULL), "matrix.tool_result") != 0)
+            continue;
+        g_assert_cmpstr(json_object_get_string_member(envelope, "id"), ==, id);
+        return json_object_ref(json_object_get_object_member(envelope,
+                                                             "payload"));
+    }
+}
+
+/* One request, run to its answer. */
+static JsonObject *
+tool(
+    Link        *link,
+    const gchar *payload_json
+){
+    g_autofree gchar *id = tool_start(link, payload_json);
+    JsonObject *answer = tool_wait(link, id, WAIT_MS);
+
+    if (answer == NULL) {
+        dump_current();
+        g_error("no matrix.tool_result for %s", payload_json);
+    }
+    return answer;
+}
+
+/* Asserts @answer is a refusal for @reason; frees it. */
+static void
+assert_refused(
+    JsonObject  *answer,
+    const gchar *reason
+){
+    g_assert_false(json_object_get_boolean_member(answer, "ok"));
+    g_assert_cmpstr(json_object_get_string_member(answer, "reason"), ==,
+                    reason);
+    g_assert_true(json_object_has_member(answer, "error"));
+    json_object_unref(answer);
+}
+
+/* Asserts @answer succeeded; returns it. */
+static JsonObject *
+assert_ok(JsonObject *answer)
+{
+    if (!json_object_get_boolean_member(answer, "ok"))
+        g_error("refused: %s: %s",
+                json_object_get_string_member_with_default(answer, "reason",
+                                                           "?"),
+                json_object_get_string_member_with_default(answer, "error",
+                                                           "?"));
+    return answer;
+}
+
+/* A request payload, printf-style, with %s values JSON-escaped first. */
+static gchar *
+json_str(const gchar *text)
+{
+    g_autoptr(JsonNode) node = json_node_new(JSON_NODE_VALUE);
+
+    json_node_set_string(node, text);
+    return json_to_string(node, FALSE);
+}
+
+/* The agent's workspace for media: fx->dir/root, and a file outside. */
+static gchar *
+tools_root(Fx *fx)
+{
+    gchar *root = g_build_filename(fx->dir, "root", NULL);
+    g_autofree gchar *sub = g_build_filename(root, "sub", NULL);
+    g_autofree gchar *outside = g_build_filename(fx->dir, "outside.txt",
+                                                 NULL);
+
+    g_assert_cmpint(g_mkdir_with_parents(sub, 0700), ==, 0);
+    g_assert_true(g_file_set_contents(outside, "outside the root", -1,
+                                      NULL));
+    return root;
+}
+
+/* How many requests whose path starts with @prefix the mock has seen. */
+static guint
+requests_to(
+    Fx          *fx,
+    const gchar *prefix
+){
+    guint i;
+    guint n = 0;
+
+    for (i = 0; i < fx->server->mock->requests->len; i++) {
+        MockRequest *r = g_ptr_array_index(fx->server->mock->requests, i);
+
+        if (g_str_has_prefix(r->path, prefix))
+            n++;
+    }
+    return n;
+}
+
+/* GET /directory/room/{alias}: no such alias. */
+static void
+h_directory_missing(
+    MockHomeserver    *mock,
+    SoupServerMessage *msg,
+    const MockRequest *request,
+    gpointer           user_data
+){
+    (void)mock;
+    (void)request;
+    (void)user_data;
+    reply_json(msg, 404, "{\"errcode\":\"M_NOT_FOUND\","
+                         "\"error\":\"Room alias not found\"}");
+}
+
+/* A plain-room fixture whose ROOM has the alias #plain:example.org, a
+ * second room ROOM2, and an invite to ROOM3 nobody accepted; linked. */
+static Fx *
+tools_fx(Link **link)
+{
+    Fx *fx = fx_new();
+    const gchar *two[] = { ALICE, BOT, NULL };
+
+    plain_room(fx, ROOM, PLAIN_MEMBERS, PLAIN_NAMES);
+    g_free(push_state(fx, ROOM, ALICE, "m.room.canonical_alias", "",
+                      "{\"alias\":\"#plain:example.org\"}"));
+    plain_room(fx, ROOM2, two, NULL);
+    mock_homeserver_add_handler(fx->server->mock, "GET",
+                                "/_matrix/client/v3/directory/room/*",
+                                h_directory_missing, fx);
+    fx_membership_routes(fx);
+    fx_invite(fx, ROOM3, CAROL);
+    fx_bot(fx, FALSE);
+    fx_connect(fx);
+    PUMP_UNTIL(matrix_client_get_room(
+                   lc_matrix_glib_channel_get_client(fx->bot), ROOM3) != NULL);
+    *link = link_new(fx);
+    return fx;
+}
+
+/*
+ * send: markdown rendered to HTML (raw HTML the agent wrote dropped),
+ * m.mentions exactly as asked, a reply, a thread; plain text; a room by
+ * alias; and every refusal a send can meet -- a room the account never
+ * saw, one it is only invited to, an alias that names nothing, a user
+ * with no direct chat (making one is not asked for), a malformed
+ * request.
+ */
+static void
+test_tool_send(void)
+{
+    Link *link = NULL;
+    Fx *fx = tools_fx(&link);
+    g_autofree gchar *asked = push_text(fx, ROOM, ALICE, "a question");
+    g_autofree gchar *payload = NULL;
+    g_autoptr(JsonObject) answer = NULL;
+    JsonObject *content;
+    JsonObject *relates;
+    JsonArray *ids;
+
+    PUMP_UNTIL(fx->msgs->len == 1);
+
+    payload = g_strdup_printf(
+        "{\"action\":\"send\",\"room\":\"" ROOM "\","
+        "\"body\":\"**done**, @alice <b>raw</b>\","
+        "\"mentions\":[\"" ALICE "\"],\"reply_to\":\"%s\"}", asked);
+    answer = assert_ok(tool(link, payload));
+    g_assert_cmpstr(json_object_get_string_member(answer, "action"), ==,
+                    "send");
+    g_assert_cmpstr(json_object_get_string_member(answer, "room_id"), ==,
+                    ROOM);
+    g_assert_false(json_object_get_boolean_member(answer, "encrypted"));
+    content = content_of(last_from(fx, ROOM, BOT));
+    g_assert_cmpstr(json_object_get_string_member(
+                        last_from(fx, ROOM, BOT), "event_id"), ==,
+                    json_object_get_string_member(answer, "event_id"));
+    g_assert_cmpstr(json_object_get_string_member(content, "body"), ==,
+                    "**done**, @alice <b>raw</b>");
+    g_assert_cmpstr(json_object_get_string_member(content, "format"), ==,
+                    "org.matrix.custom.html");
+    g_assert_nonnull(strstr(json_object_get_string_member(content,
+                                                          "formatted_body"),
+                            "<strong>done</strong>"));
+    g_assert_null(strstr(json_object_get_string_member(content,
+                                                       "formatted_body"),
+                         "<b>raw</b>"));
+    ids = json_object_get_array_member(
+        json_object_get_object_member(content, "m.mentions"), "user_ids");
+    g_assert_cmpuint(json_array_get_length(ids), ==, 1);
+    g_assert_cmpstr(json_array_get_string_element(ids, 0), ==, ALICE);
+    relates = json_object_get_object_member(content, "m.relates_to");
+    g_assert_cmpstr(json_object_get_string_member(
+                        json_object_get_object_member(relates,
+                                                      "m.in_reply_to"),
+                        "event_id"), ==, asked);
+    g_clear_pointer(&answer, json_object_unref);
+    g_clear_pointer(&payload, g_free);
+
+    /* Into a thread, plain text, by alias: no HTML, nobody mentioned. */
+    payload = g_strdup_printf(
+        "{\"action\":\"send\",\"room\":\"#plain:example.org\","
+        "\"body\":\"in the *thread*\",\"format\":\"plain\","
+        "\"thread_root\":\"%s\"}", asked);
+    answer = assert_ok(tool(link, payload));
+    g_assert_cmpstr(json_object_get_string_member(answer, "room_id"), ==,
+                    ROOM);
+    content = content_of(last_from(fx, ROOM, BOT));
+    g_assert_false(json_object_has_member(content, "formatted_body"));
+    g_assert_cmpuint(json_array_get_length(json_object_get_array_member(
+                         json_object_get_object_member(content,
+                                                       "m.mentions"),
+                         "user_ids")), ==, 0);
+    assert_in_thread(content, asked, asked);
+    g_assert_true(json_object_get_boolean_member(
+        json_object_get_object_member(content, "m.relates_to"),
+        "is_falling_back"));
+    g_clear_pointer(&answer, json_object_unref);
+
+    /* Refusals. */
+    assert_refused(tool(link, "{\"action\":\"send\",\"room\":"
+                              "\"!nowhere:example.org\",\"body\":\"x\"}"),
+                   "unknown_room");
+    assert_refused(tool(link, "{\"action\":\"send\",\"room\":\"" ROOM3 "\","
+                              "\"body\":\"x\"}"),
+                   "not_joined");
+    assert_refused(tool(link, "{\"action\":\"send\",\"room\":"
+                              "\"#nothing:example.org\",\"body\":\"x\"}"),
+                   "unknown_room");
+    assert_refused(tool(link, "{\"action\":\"send\",\"room\":\"" CAROL "\","
+                              "\"body\":\"x\"}"),
+                   "no_dm");
+    g_assert_cmpuint(requests_to(fx, "/_matrix/client/v3/createRoom"), ==, 0);
+    assert_refused(tool(link, "{\"action\":\"send\",\"room\":\"" ROOM "\"}"),
+                   "invalid");
+    assert_refused(tool(link, "{\"action\":\"send\",\"room\":\"" ROOM "\","
+                              "\"body\":\"x\",\"mentions\":[\"alice\"]}"),
+                   "invalid");
+    assert_refused(tool(link, "{\"action\":\"send\",\"room\":\"" ROOM "\","
+                              "\"body\":\"x\",\"format\":\"html\"}"),
+                   "invalid");
+
+    link_free(link);
+    fx_free(fx);
+}
+
+/* rooms: every joined room, named, with its alias; not the invite. */
+static void
+test_tool_rooms(void)
+{
+    Link *link = NULL;
+    Fx *fx = tools_fx(&link);
+    g_autoptr(JsonObject) answer = NULL;
+    JsonArray *rooms;
+    gboolean saw_plain = FALSE;
+    gboolean saw_other = FALSE;
+    guint i;
+
+    answer = assert_ok(tool(link, "{\"action\":\"rooms\"}"));
+    rooms = json_object_get_array_member(answer, "rooms");
+    for (i = 0; i < json_array_get_length(rooms); i++) {
+        JsonObject *r = json_array_get_object_element(rooms, i);
+        const gchar *id = json_object_get_string_member(r, "room_id");
+
+        g_assert_cmpstr(id, !=, ROOM3);
+        g_assert_false(json_object_get_boolean_member(r, "encrypted"));
+        g_assert_false(json_object_get_boolean_member(r, "direct"));
+        g_assert_true(json_object_has_member(r, "name"));
+        if (g_strcmp0(id, ROOM) == 0) {
+            saw_plain = TRUE;
+            g_assert_cmpstr(json_object_get_string_member(r, "alias"), ==,
+                            "#plain:example.org");
+            g_assert_cmpint(json_object_get_int_member(r, "members"), ==, 4);
+        } else if (g_strcmp0(id, ROOM2) == 0) {
+            saw_other = TRUE;
+            g_assert_false(json_object_has_member(r, "alias"));
+            g_assert_cmpint(json_object_get_int_member(r, "members"), ==, 2);
+        }
+    }
+    g_assert_true(saw_plain);
+    g_assert_true(saw_other);
+    link_free(link);
+    fx_free(fx);
+}
+
+/*
+ * history: the newest messages, oldest first, each with its sender,
+ * time and id, a thread and a reply named, an attachment listed (not
+ * fetched); `limit` and `since` bound it; a room the account has not
+ * joined is refused.
+ */
+static void
+test_tool_history(void)
+{
+    Link *link = NULL;
+    Fx *fx = tools_fx(&link);
+    g_autofree gchar *first = NULL;
+    g_autofree gchar *root = NULL;
+    g_autofree gchar *in_thread = NULL;
+    g_autofree gchar *file = NULL;
+    g_autofree gchar *content = NULL;
+    g_autofree gchar *payload = NULL;
+    g_autoptr(JsonObject) answer = NULL;
+    JsonArray *messages;
+    JsonObject *m;
+    JsonObject *att;
+    gint64 since;
+
+    first = push_text(fx, ROOM, CAROL, "old news");
+    PUMP_UNTIL(fx->msgs->len == 1);
+    g_usleep(5000);
+    since = g_get_real_time() / 1000;
+    g_usleep(5000);
+    root = push_text(fx, ROOM, ALICE, "a root");
+    content = thread_content("in the thread", root, root, TRUE);
+    in_thread = push_event(fx, ROOM, CAROL, "m.room.message", content);
+    file = push_event(fx, ROOM, ALICE, "m.room.message",
+                      "{\"msgtype\":\"m.file\",\"body\":\"notes.pdf\","
+                      "\"url\":\"mxc://example.org/doc\","
+                      "\"info\":{\"mimetype\":\"application/pdf\","
+                      "\"size\":1234}}");
+    PUMP_UNTIL(fx->msgs->len == 4);
+
+    answer = assert_ok(tool(link, "{\"action\":\"history\",\"room\":\""
+                                  ROOM "\",\"limit\":3}"));
+    g_assert_cmpstr(json_object_get_string_member(answer, "room_id"), ==,
+                    ROOM);
+    messages = json_object_get_array_member(answer, "messages");
+    g_assert_cmpuint(json_array_get_length(messages), ==, 3);
+    m = json_array_get_object_element(messages, 0);
+    g_assert_cmpstr(json_object_get_string_member(m, "event_id"), ==, root);
+    g_assert_cmpstr(json_object_get_string_member(m, "sender"), ==, ALICE);
+    g_assert_cmpstr(json_object_get_string_member(m, "body"), ==, "a root");
+    g_assert_cmpstr(json_object_get_string_member(m, "msgtype"), ==,
+                    "m.text");
+    g_assert_true(json_object_get_int_member(m, "ts") >= since);
+    g_assert_false(json_object_get_boolean_member(m, "encrypted"));
+    g_assert_true(json_object_get_boolean_member(m, "verified"));
+    m = json_array_get_object_element(messages, 1);
+    g_assert_cmpstr(json_object_get_string_member(m, "event_id"), ==,
+                    in_thread);
+    g_assert_cmpstr(json_object_get_string_member(m, "thread_root"), ==,
+                    root);
+    g_assert_false(json_object_has_member(m, "reply_to"));  /* fallback */
+    m = json_array_get_object_element(messages, 2);
+    g_assert_cmpstr(json_object_get_string_member(m, "event_id"), ==, file);
+    att = json_array_get_object_element(
+        json_object_get_array_member(m, "attachments"), 0);
+    g_assert_cmpstr(json_object_get_string_member(att, "name"), ==,
+                    "notes.pdf");
+    g_assert_cmpstr(json_object_get_string_member(att, "mime"), ==,
+                    "application/pdf");
+    g_assert_cmpint(json_object_get_int_member(att, "size"), ==, 1234);
+    g_assert_cmpstr(json_object_get_string_member(att, "url"), ==,
+                    "mxc://example.org/doc");
+    g_assert_false(json_object_get_boolean_member(att, "encrypted"));
+    /* Listed, never fetched. */
+    g_assert_cmpuint(requests_to(fx, "/_matrix/client/v1/media/"), ==, 0);
+    g_clear_pointer(&answer, json_object_unref);
+
+    /* since: the old message is left out, however large the limit. */
+    payload = g_strdup_printf("{\"action\":\"history\",\"room\":\"" ROOM "\","
+                              "\"limit\":50,\"since\":%" G_GINT64_FORMAT "}",
+                              since);
+    answer = assert_ok(tool(link, payload));
+    messages = json_object_get_array_member(answer, "messages");
+    g_assert_cmpuint(json_array_get_length(messages), ==, 3);
+    g_clear_pointer(&answer, json_object_unref);
+
+    answer = assert_ok(tool(link, "{\"action\":\"history\",\"room\":\""
+                                  ROOM "\",\"limit\":50}"));
+    messages = json_object_get_array_member(answer, "messages");
+    g_assert_cmpstr(json_object_get_string_member(
+                        json_array_get_object_element(messages, 0),
+                        "event_id"), ==, first);
+    g_clear_pointer(&answer, json_object_unref);
+
+    assert_refused(tool(link, "{\"action\":\"history\",\"room\":\"" ROOM "\","
+                              "\"limit\":51}"),
+                   "invalid");
+    assert_refused(tool(link, "{\"action\":\"history\",\"room\":\"" ROOM3
+                              "\"}"),
+                   "not_joined");
+    link_free(link);
+    fx_free(fx);
+}
+
+/* react: an m.annotation on the event, with the key as given. */
+static void
+test_tool_react(void)
+{
+    Link *link = NULL;
+    Fx *fx = tools_fx(&link);
+    g_autofree gchar *said = push_text(fx, ROOM, ALICE, "react to me");
+    g_autofree gchar *payload = NULL;
+    g_autoptr(JsonObject) answer = NULL;
+    JsonObject *stored;
+    JsonObject *relates;
+
+    PUMP_UNTIL(fx->msgs->len == 1);
+    payload = g_strdup_printf("{\"action\":\"react\",\"room\":\"" ROOM "\","
+                              "\"event_id\":\"%s\",\"key\":\"\\ud83d\\udc4d\"}",
+                              said);
+    answer = assert_ok(tool(link, payload));
+    g_assert_cmpstr(json_object_get_string_member(answer, "reacted_to"), ==,
+                    said);
+    stored = last_from(fx, ROOM, BOT);
+    g_assert_cmpstr(json_object_get_string_member(stored, "type"), ==,
+                    "m.reaction");
+    g_assert_cmpstr(json_object_get_string_member(stored, "event_id"), ==,
+                    json_object_get_string_member(answer, "event_id"));
+    relates = json_object_get_object_member(content_of(stored),
+                                            "m.relates_to");
+    g_assert_cmpstr(json_object_get_string_member(relates, "rel_type"), ==,
+                    "m.annotation");
+    g_assert_cmpstr(json_object_get_string_member(relates, "event_id"), ==,
+                    said);
+    g_assert_cmpstr(json_object_get_string_member(relates, "key"), ==,
+                    "\xf0\x9f\x91\x8d");
+    g_clear_pointer(&payload, g_free);
+
+    payload = g_strdup_printf("{\"action\":\"react\",\"room\":\"" ROOM "\","
+                              "\"event_id\":\"%s\",\"key\":\"a\\u001bb\"}",
+                              said);
+    assert_refused(tool(link, payload), "invalid");
+    assert_refused(tool(link, "{\"action\":\"react\",\"room\":\"" ROOM "\","
+                              "\"event_id\":\"not-an-event\","
+                              "\"key\":\"x\"}"),
+                   "invalid");
+    link_free(link);
+    fx_free(fx);
+}
+
+/* A PNG's first bytes then @size - 8 more, NULs among them. */
+static GBytes *
+png_like(gsize size)
+{
+    guint8 *data = g_malloc(size);
+    static const guint8 magic[8] = { 0x89, 'P', 'N', 'G', '\r', '\n', 0x1a,
+                                     '\n' };
+    gsize i;
+
+    memcpy(data, magic, MIN(size, sizeof(magic)));
+    for (i = sizeof(magic); i < size; i++)
+        data[i] = (guint8)((i * 131u) ^ (i >> 7));
+    return g_bytes_new_take(data, size);
+}
+
+/* Whether @data holds the @length bytes at @needle anywhere. */
+static gboolean
+bytes_contain(
+    GBytes       *data,
+    const guint8 *needle,
+    gsize         length
+){
+    gsize size = 0;
+    const guint8 *hay = g_bytes_get_data(data, &size);
+    gsize i;
+
+    for (i = 0; i + length <= size; i++)
+        if (memcmp(hay + i, needle, length) == 0)
+            return TRUE;
+    return FALSE;
+}
+
+/* Whether @path holds exactly @data. */
+static gboolean
+file_holds(
+    const gchar *path,
+    GBytes      *data
+){
+    g_autofree gchar *contents = NULL;
+    gsize length = 0;
+
+    if (!g_file_get_contents(path, &contents, &length, NULL))
+        return FALSE;
+    return length == g_bytes_get_size(data) &&
+           memcmp(contents, g_bytes_get_data(data, NULL), length) == 0;
+}
+
+/*
+ * media_download in a plain room: by event, named by the event and
+ * typed by it, into the root; refused when the target exists unless
+ * asked to overwrite; by mxc URI into a named path, typed by its
+ * content; over the cap refused before it is fetched; an event with no
+ * media, and media the homeserver does not have, are not found.
+ */
+static void
+test_tool_media_download(void)
+{
+    Link *link = NULL;
+    Fx *fx = tools_fx(&link);
+    g_autoptr(GBytes) png = png_like(4096);
+    g_autofree gchar *root = tools_root(fx);
+    g_autofree gchar *root_json = json_str(root);
+    g_autofree gchar *event = NULL;
+    g_autofree gchar *text = NULL;
+    g_autofree gchar *payload = NULL;
+    g_autofree gchar *expect = NULL;
+    g_autoptr(JsonObject) answer = NULL;
+    guint fetched;
+
+    g_hash_table_insert(fx->media, g_strdup("pic"), g_bytes_ref(png));
+    event = push_event(fx, ROOM, ALICE, "m.room.message",
+                       "{\"msgtype\":\"m.image\",\"body\":\"../cat.png\","
+                       "\"url\":\"mxc://example.org/pic\","
+                       "\"info\":{\"mimetype\":\"image/png\","
+                       "\"size\":4096}}");
+    text = push_text(fx, ROOM, ALICE, "no file here");
+    PUMP_UNTIL(fx->msgs->len == 2);
+
+    payload = g_strdup_printf("{\"action\":\"media_download\",\"room\":\""
+                              ROOM "\",\"event_id\":\"%s\",\"root\":%s}",
+                              event, root_json);
+    answer = assert_ok(tool(link, payload));
+    expect = g_build_filename(root, "cat.png", NULL);
+    g_assert_cmpstr(json_object_get_string_member(answer, "path"), ==, expect);
+    g_assert_cmpstr(json_object_get_string_member(answer, "mime"), ==,
+                    "image/png");
+    g_assert_cmpint(json_object_get_int_member(answer, "size"), ==, 4096);
+    g_assert_false(json_object_get_boolean_member(answer, "encrypted"));
+    g_assert_true(file_holds(expect, png));
+    g_clear_pointer(&answer, json_object_unref);
+
+    assert_refused(tool(link, payload), "exists");
+    g_clear_pointer(&payload, g_free);
+    payload = g_strdup_printf("{\"action\":\"media_download\",\"room\":\""
+                              ROOM "\",\"event_id\":\"%s\",\"root\":%s,"
+                              "\"overwrite\":true}", event, root_json);
+    g_clear_pointer(&answer, json_object_unref);
+    answer = assert_ok(tool(link, payload));
+    g_clear_pointer(&answer, json_object_unref);
+    g_clear_pointer(&payload, g_free);
+
+    /* By URI, to a name of the caller's, typed by what it is. */
+    payload = g_strdup_printf("{\"action\":\"media_download\","
+                              "\"mxc\":\"mxc://example.org/pic\",\"root\":%s,"
+                              "\"path\":\"sub/got.bin\"}", root_json);
+    answer = assert_ok(tool(link, payload));
+    g_clear_pointer(&expect, g_free);
+    expect = g_build_filename(root, "sub", "got.bin", NULL);
+    g_assert_cmpstr(json_object_get_string_member(answer, "path"), ==, expect);
+    g_assert_cmpstr(json_object_get_string_member(answer, "mime"), ==,
+                    "image/png");
+    g_assert_true(file_holds(expect, png));
+    g_clear_pointer(&answer, json_object_unref);
+    g_clear_pointer(&payload, g_free);
+
+    /* Over the cap: refused from what the event declares, unfetched. */
+    fetched = requests_to(fx, "/_matrix/client/v1/media/download");
+    payload = g_strdup_printf("{\"action\":\"media_download\",\"room\":\""
+                              ROOM "\",\"event_id\":\"%s\",\"root\":%s,"
+                              "\"path\":\"small.png\",\"max_bytes\":4095}",
+                              event, root_json);
+    assert_refused(tool(link, payload), "too_large");
+    g_assert_cmpuint(requests_to(fx, "/_matrix/client/v1/media/download"), ==,
+                     fetched);
+    g_clear_pointer(&payload, g_free);
+    /* By URI the size is unknown until it arrives: refused, unwritten. */
+    payload = g_strdup_printf("{\"action\":\"media_download\","
+                              "\"mxc\":\"mxc://example.org/pic\",\"root\":%s,"
+                              "\"path\":\"small.png\",\"max_bytes\":100}",
+                              root_json);
+    assert_refused(tool(link, payload), "too_large");
+    g_clear_pointer(&expect, g_free);
+    expect = g_build_filename(root, "small.png", NULL);
+    g_assert_false(g_file_test(expect, G_FILE_TEST_EXISTS));
+    g_clear_pointer(&payload, g_free);
+
+    payload = g_strdup_printf("{\"action\":\"media_download\",\"room\":\""
+                              ROOM "\",\"event_id\":\"%s\",\"root\":%s}",
+                              text, root_json);
+    assert_refused(tool(link, payload), "not_found");
+    g_clear_pointer(&payload, g_free);
+    payload = g_strdup_printf("{\"action\":\"media_download\","
+                              "\"mxc\":\"mxc://example.org/gone\","
+                              "\"root\":%s}", root_json);
+    assert_refused(tool(link, payload), "not_found");
+    g_clear_pointer(&payload, g_free);
+    payload = g_strdup_printf("{\"action\":\"media_download\","
+                              "\"event_id\":\"%s\",\"root\":%s}", event,
+                              root_json);
+    assert_refused(tool(link, payload), "invalid");
+
+    link_free(link);
+    fx_free(fx);
+}
+
+/*
+ * media_upload in a plain room: the file's bytes reach the homeserver
+ * whole (NULs and all), typed from its content whatever its name says,
+ * posted as m.image with the caption as the body and the name as
+ * `filename`; a text file goes as m.file; over the cap refused before
+ * anything is uploaded.
+ */
+static void
+test_tool_media_upload(void)
+{
+    Link *link = NULL;
+    Fx *fx = tools_fx(&link);
+    g_autoptr(GBytes) png = png_like(5000);
+    g_autofree gchar *root = tools_root(fx);
+    g_autofree gchar *root_json = json_str(root);
+    g_autofree gchar *file = g_build_filename(root, "sub", "photo.dat", NULL);
+    g_autofree gchar *notes = g_build_filename(root, "notes.txt", NULL);
+    g_autofree gchar *payload = NULL;
+    g_autoptr(JsonObject) answer = NULL;
+    JsonObject *stored;
+    JsonObject *info;
+    const gchar *url;
+    GBytes *uploaded;
+    guint uploads;
+
+    g_assert_true(g_file_set_contents(file, g_bytes_get_data(png, NULL),
+                                      (gssize)g_bytes_get_size(png), NULL));
+    g_assert_true(g_file_set_contents(notes, "plain words\n", -1, NULL));
+
+    payload = g_strdup_printf("{\"action\":\"media_upload\",\"room\":\""
+                              ROOM "\",\"root\":%s,\"path\":\"sub/photo.dat\","
+                              "\"caption\":\"the view\"}", root_json);
+    answer = assert_ok(tool(link, payload));
+    g_assert_cmpstr(json_object_get_string_member(answer, "msgtype"), ==,
+                    "m.image");
+    g_assert_cmpstr(json_object_get_string_member(answer, "mime"), ==,
+                    "image/png");
+    g_assert_cmpint(json_object_get_int_member(answer, "size"), ==, 5000);
+    g_assert_cmpstr(json_object_get_string_member(answer, "name"), ==,
+                    "photo.dat");
+    g_assert_false(json_object_get_boolean_member(answer, "encrypted"));
+    url = json_object_get_string_member(answer, "url");
+    g_assert_true(g_str_has_prefix(url, "mxc://example.org/"));
+    uploaded = g_hash_table_lookup(fx->media, url + strlen("mxc://example.org/"));
+    g_assert_nonnull(uploaded);
+    g_assert_true(g_bytes_equal(uploaded, png));
+
+    stored = last_from(fx, ROOM, BOT);
+    g_assert_cmpstr(json_object_get_string_member(stored, "event_id"), ==,
+                    json_object_get_string_member(answer, "event_id"));
+    g_assert_cmpstr(json_object_get_string_member(content_of(stored),
+                                                  "msgtype"), ==, "m.image");
+    g_assert_cmpstr(json_object_get_string_member(content_of(stored),
+                                                  "body"), ==, "the view");
+    g_assert_cmpstr(json_object_get_string_member(content_of(stored),
+                                                  "filename"), ==,
+                    "photo.dat");
+    g_assert_cmpstr(json_object_get_string_member(content_of(stored), "url"),
+                    ==, url);
+    info = json_object_get_object_member(content_of(stored), "info");
+    g_assert_cmpstr(json_object_get_string_member(info, "mimetype"), ==,
+                    "image/png");
+    g_assert_cmpint(json_object_get_int_member(info, "size"), ==, 5000);
+    g_clear_pointer(&answer, json_object_unref);
+    g_clear_pointer(&payload, g_free);
+
+    payload = g_strdup_printf("{\"action\":\"media_upload\",\"room\":\""
+                              ROOM "\",\"root\":%s,\"path\":\"notes.txt\"}",
+                              root_json);
+    answer = assert_ok(tool(link, payload));
+    g_assert_cmpstr(json_object_get_string_member(answer, "msgtype"), ==,
+                    "m.file");
+    g_assert_cmpstr(json_object_get_string_member(
+                        content_of(last_from(fx, ROOM, BOT)), "body"), ==,
+                    "notes.txt");
+    g_clear_pointer(&answer, json_object_unref);
+    g_clear_pointer(&payload, g_free);
+
+    uploads = requests_to(fx, "/_matrix/media/v3/upload");
+    payload = g_strdup_printf("{\"action\":\"media_upload\",\"room\":\""
+                              ROOM "\",\"root\":%s,\"path\":\"sub/photo.dat\","
+                              "\"max_bytes\":4999}", root_json);
+    assert_refused(tool(link, payload), "too_large");
+    g_assert_cmpuint(requests_to(fx, "/_matrix/media/v3/upload"), ==,
+                     uploads);
+    link_free(link);
+    fx_free(fx);
+}
+
+/*
+ * Path containment, through the link: an upload never reads, and a
+ * download never writes, outside the root the request names -- not by
+ * `..`, not by an absolute path, not through a link inside the root to
+ * a file or a directory outside it -- and a download is refused before
+ * anything is fetched.  A relative root and a root of / are refused.
+ */
+static void
+test_tool_paths(void)
+{
+    Link *link = NULL;
+    Fx *fx = tools_fx(&link);
+    g_autoptr(GBytes) png = png_like(64);
+    g_autofree gchar *root = tools_root(fx);
+    g_autofree gchar *root_json = json_str(root);
+    g_autofree gchar *outside = g_build_filename(fx->dir, "outside.txt", NULL);
+    g_autofree gchar *outside_json = json_str(outside);
+    g_autofree gchar *filelink = g_build_filename(root, "link.txt", NULL);
+    g_autofree gchar *dirlink = g_build_filename(root, "away", NULL);
+    g_autofree gchar *payload = NULL;
+    g_autofree gchar *contents = NULL;
+    const gchar *bad_paths[] = { "\"../outside.txt\"", NULL, "\"link.txt\"",
+                                 "\"away/outside.txt\"", NULL };
+    guint uploads;
+    guint fetched;
+    guint i;
+
+    g_assert_cmpint(symlink(outside, filelink), ==, 0);
+    g_assert_cmpint(symlink(fx->dir, dirlink), ==, 0);
+    bad_paths[1] = outside_json;
+    g_hash_table_insert(fx->media, g_strdup("pic"), g_bytes_ref(png));
+
+    uploads = requests_to(fx, "/_matrix/media/v3/upload");
+    for (i = 0; i < G_N_ELEMENTS(bad_paths) - 1; i++) {
+        payload = g_strdup_printf("{\"action\":\"media_upload\",\"room\":\""
+                                  ROOM "\",\"root\":%s,\"path\":%s}",
+                                  root_json, bad_paths[i]);
+        assert_refused(tool(link, payload), "path_refused");
+        g_clear_pointer(&payload, g_free);
+    }
+    g_assert_cmpuint(requests_to(fx, "/_matrix/media/v3/upload"), ==,
+                     uploads);
+
+    /* Downloads: the same paths as targets; nothing fetched, nothing
+     * written, the file outside unchanged. */
+    fetched = requests_to(fx, "/_matrix/client/v1/media/download");
+    for (i = 0; i < G_N_ELEMENTS(bad_paths) - 1; i++) {
+        if (i == 2)
+            continue;   /* the link's own name is inside: below */
+        payload = g_strdup_printf("{\"action\":\"media_download\","
+                                  "\"mxc\":\"mxc://example.org/pic\","
+                                  "\"root\":%s,\"path\":%s,"
+                                  "\"overwrite\":true}", root_json,
+                                  bad_paths[i]);
+        assert_refused(tool(link, payload), "path_refused");
+        g_clear_pointer(&payload, g_free);
+    }
+    g_assert_cmpuint(requests_to(fx, "/_matrix/client/v1/media/download"), ==,
+                     fetched);
+
+    /* A link inside the root named as the target: it exists, so it is
+     * kept without overwrite; with it the link itself is replaced and
+     * never written through. */
+    payload = g_strdup_printf("{\"action\":\"media_download\","
+                              "\"mxc\":\"mxc://example.org/pic\","
+                              "\"root\":%s,\"path\":\"link.txt\"}",
+                              root_json);
+    assert_refused(tool(link, payload), "exists");
+    g_clear_pointer(&payload, g_free);
+    payload = g_strdup_printf("{\"action\":\"media_download\","
+                              "\"mxc\":\"mxc://example.org/pic\","
+                              "\"root\":%s,\"path\":\"link.txt\","
+                              "\"overwrite\":true}", root_json);
+    {
+        JsonObject *answer = assert_ok(tool(link, payload));
+
+        json_object_unref(answer);
+    }
+    g_clear_pointer(&payload, g_free);
+    g_assert_false(g_file_test(filelink, G_FILE_TEST_IS_SYMLINK));
+    g_assert_true(file_holds(filelink, png));
+    g_assert_true(g_file_get_contents(outside, &contents, NULL, NULL));
+    g_assert_cmpstr(contents, ==, "outside the root");
+    g_clear_pointer(&contents, g_free);
+    payload = g_strdup_printf("{\"action\":\"media_download\","
+                              "\"mxc\":\"mxc://example.org/pic\","
+                              "\"root\":%s,\"path\":\"away\"}", root_json);
+    assert_refused(tool(link, payload), "path_refused");
+    g_clear_pointer(&payload, g_free);
+    /* Only the two requests that named the link inside were fetched. */
+    g_assert_cmpuint(requests_to(fx, "/_matrix/client/v1/media/download"), ==,
+                     fetched + 2);
+
+    assert_refused(tool(link, "{\"action\":\"media_upload\",\"room\":\"" ROOM
+                              "\",\"root\":\"relative\",\"path\":\"x\"}"),
+                   "invalid");
+    assert_refused(tool(link, "{\"action\":\"media_download\","
+                              "\"mxc\":\"mxc://example.org/pic\","
+                              "\"root\":\"/\",\"path\":\"tmp/x\"}"),
+                   "invalid");
+    link_free(link);
+    fx_free(fx);
+}
+
+/*
+ * A Matrix tool's file and crypto work stays off the loop.  The worker
+ * seam holds each step in turn; meanwhile a timer on the loop must keep
+ * firing and nothing must be answered, and the seam must never be
+ * reached on the main thread (that is what the step being on the loop
+ * looks like).
+ */
+static GMutex       tool_stall_lock;
+static GCond        tool_stall_cond;
+static const gchar *tool_stall_what;   /* the step held, or NULL */
+static guint        tool_stall_hits;
+static gboolean     tool_stall_on_main;
+static GThread     *tool_main;
+
+static void
+tool_stall_hook(const gchar *what)
+{
+    gint64 end;
+
+    g_mutex_lock(&tool_stall_lock);
+    if (g_thread_self() == tool_main) {
+        tool_stall_on_main = TRUE;
+        g_mutex_unlock(&tool_stall_lock);
+        return;
+    }
+    if (g_strcmp0(what, tool_stall_what) == 0) {
+        tool_stall_hits++;
+        g_cond_broadcast(&tool_stall_cond);
+        end = g_get_monotonic_time() + (gint64)WAIT_MS * 1000;
+        while (g_strcmp0(what, tool_stall_what) == 0)
+            if (!g_cond_wait_until(&tool_stall_cond, &tool_stall_lock, end))
+                break;
+    }
+    g_mutex_unlock(&tool_stall_lock);
+}
+
+/* Holds @what (NULL lets everything go). */
+static void
+tool_stall(const gchar *what)
+{
+    g_mutex_lock(&tool_stall_lock);
+    tool_stall_what = what;
+    g_cond_broadcast(&tool_stall_cond);
+    g_mutex_unlock(&tool_stall_lock);
+}
+
+static guint
+tool_stall_count(void)
+{
+    guint n;
+
+    g_mutex_lock(&tool_stall_lock);
+    n = tool_stall_hits;
+    g_mutex_unlock(&tool_stall_lock);
+    return n;
+}
+
+static gboolean
+on_heartbeat(gpointer user_data)
+{
+    (*(guint *)user_data)++;
+    return G_SOURCE_CONTINUE;
+}
+
+/*
+ * While the step is held: @hits reaches @want, the heartbeat goes on
+ * beating, and no answer has come.
+ */
+static void
+assert_loop_runs_while_held(
+    Link        *link,
+    guint        want,
+    const guint *beats
+){
+    gint64 until = g_get_monotonic_time() + (gint64)WAIT_MS * 1000;
+    guint before;
+
+    while (tool_stall_count() < want) {
+        g_assert_false(tool_stall_on_main);
+        g_main_context_iteration(NULL, FALSE);
+        g_usleep(1000);
+        if (g_get_monotonic_time() > until)
+            g_error("the held step was never reached on a worker");
+    }
+    before = *beats;
+    pump_for(300);
+    g_assert_cmpuint(*beats - before, >=, 10);
+    /* Nothing answered while the step is held. */
+    g_assert_cmpuint(link->inbuf->len, ==, 0);
+    g_assert_cmpint(g_socket_condition_check(
+                        g_socket_connection_get_socket(link->accepted),
+                        G_IO_IN) & G_IO_IN, ==, 0);
+    g_assert_false(tool_stall_on_main);
+}
+
+/* An encrypted room's fixture, linked; the bot sees Alice's devices. */
+static EncFx *
+tools_enc_fx(Link **link)
+{
+    EncFx *e = enc_fx_new();
+
+    *link = link_new(e->fx);
+    return e;
+}
+
+/* Alice's own download of the attachment the bot posted last. */
+static GBytes *
+alice_fetches_last(EncFx *e)
+{
+    g_autoptr(MatrixEvent) last = NULL;
+    g_autoptr(MatrixEncryptedFile) file = NULL;
+    g_autoptr(GAsyncResult) result = NULL;
+    g_autoptr(GError) error = NULL;
+    MatrixEvent *decrypted;
+    JsonObject *content;
+    GBytes *plain;
+
+    e2ee_sync(e->alice);
+    e2ee_settle_one(e->alice);
+    last = last_event(e->alice);
+    g_assert_true(MATRIX_IS_ENCRYPTED_EVENT(last));
+    decrypted = matrix_encrypted_event_get_decrypted(
+        MATRIX_ENCRYPTED_EVENT(last));
+    g_assert_nonnull(decrypted);
+    content = matrix_event_get_content(decrypted);
+    g_assert_false(json_object_has_member(content, "url"));
+    file = matrix_encrypted_file_new_from_json(
+        json_object_get_object_member(content, "file"), &error);
+    g_assert_no_error(error);
+    matrix_media_manager_download_encrypted_async(
+        matrix_client_get_media_manager(e->alice->client), file, NULL,
+        on_async_result, &result);
+    PUMP_UNTIL(result != NULL);
+    plain = matrix_media_manager_download_encrypted_finish(
+        matrix_client_get_media_manager(e->alice->client), result, &error);
+    g_assert_no_error(error);
+    return plain;
+}
+
+/* Alice posts @data as an encrypted m.file; returns its event id once
+ * the bot has decrypted it. */
+static gchar *
+alice_posts_file(
+    EncFx  *e,
+    GBytes *data
+){
+    g_autoptr(GAsyncResult) result = NULL;
+    g_autoptr(GError) error = NULL;
+    g_autoptr(MatrixEncryptedFile) file = NULL;
+    g_autoptr(JsonObject) content = json_object_new();
+    g_autoptr(JsonObject) info = json_object_new();
+    g_autoptr(MatrixEvent) echo = NULL;
+    MatrixTimeline *timeline;
+    gchar *event_id;
+
+    matrix_media_manager_upload_encrypted_async(
+        matrix_client_get_media_manager(e->alice->client), data, NULL, NULL,
+        on_async_result, &result);
+    PUMP_UNTIL(result != NULL);
+    file = matrix_media_manager_upload_encrypted_finish(
+        matrix_client_get_media_manager(e->alice->client), result, &error);
+    g_assert_no_error(error);
+
+    json_object_set_string_member(content, "msgtype", "m.file");
+    json_object_set_string_member(content, "body", "secret.bin");
+    json_object_set_object_member(content, "file",
+                                  matrix_encrypted_file_to_json(file));
+    json_object_set_string_member(info, "mimetype",
+                                  "application/octet-stream");
+    json_object_set_int_member(info, "size",
+                               (gint64)g_bytes_get_size(data));
+    json_object_set_object_member(content, "info", json_object_ref(info));
+    echo = matrix_room_send_event(matrix_client_get_room(e->alice->client,
+                                                         E2EE_ROOM),
+                                  "m.room.message", content, &error);
+    g_assert_no_error(error);
+    PUMP_UNTIL(matrix_event_get_send_state(echo) == MATRIX_SEND_STATE_SENT);
+    e2ee_settle_one(e->alice);
+    event_id = g_strdup(matrix_event_get_event_id(echo));
+
+    /* The bot holds it, decrypted. */
+    timeline = matrix_room_get_timeline(matrix_client_get_room(
+        lc_matrix_glib_channel_get_client(e->fx->bot), E2EE_ROOM));
+    PUMP_UNTIL(matrix_timeline_lookup_event(timeline, event_id) != NULL &&
+               MATRIX_IS_ENCRYPTED_EVENT(matrix_timeline_lookup_event(
+                   timeline, event_id)) &&
+               matrix_encrypted_event_get_decrypted(MATRIX_ENCRYPTED_EVENT(
+                   matrix_timeline_lookup_event(timeline, event_id)))
+                   != NULL);
+    return event_id;
+}
+
+/*
+ * In an encrypted room: an upload is encrypted -- the event is
+ * m.room.encrypted, the homeserver holds ciphertext that does not
+ * contain the file, and Alice decrypts both the event and the file back
+ * to the original bytes.  A download of what Alice posted encrypted is
+ * decrypted to her bytes.  History reads the encrypted room decrypted,
+ * listing the attachment as encrypted.
+ */
+static void
+test_tool_e2ee_media(void)
+{
+    Link *link = NULL;
+    EncFx *e = tools_enc_fx(&link);
+    g_autoptr(GBytes) png = png_like(20000);
+    g_autoptr(GBytes) secret = png_like(30000);
+    g_autoptr(GBytes) back = NULL;
+    g_autofree gchar *root = tools_root(e->fx);
+    g_autofree gchar *root_json = json_str(root);
+    g_autofree gchar *file = g_build_filename(root, "photo.png", NULL);
+    g_autofree gchar *payload = NULL;
+    g_autofree gchar *posted = NULL;
+    g_autoptr(JsonObject) answer = NULL;
+    JsonObject *stored;
+    GBytes *uploaded;
+    const gchar *url;
+    JsonArray *messages;
+    JsonObject *last;
+
+    g_assert_true(g_file_set_contents(file, g_bytes_get_data(png, NULL),
+                                      (gssize)g_bytes_get_size(png), NULL));
+    payload = g_strdup_printf("{\"action\":\"media_upload\",\"room\":\""
+                              E2EE_ROOM "\",\"root\":%s,"
+                              "\"path\":\"photo.png\"}", root_json);
+    answer = assert_ok(tool(link, payload));
+    g_assert_true(json_object_get_boolean_member(answer, "encrypted"));
+    g_assert_cmpstr(json_object_get_string_member(answer, "msgtype"), ==,
+                    "m.image");
+    stored = last_from(e->fx, E2EE_ROOM, BOT);
+    g_assert_cmpstr(json_object_get_string_member(stored, "type"), ==,
+                    "m.room.encrypted");
+    url = json_object_get_string_member(answer, "url");
+    uploaded = g_hash_table_lookup(e->fx->media,
+                                   url + strlen("mxc://example.org/"));
+    g_assert_nonnull(uploaded);
+    g_assert_cmpuint(g_bytes_get_size(uploaded), ==, g_bytes_get_size(png));
+    g_assert_false(g_bytes_equal(uploaded, png));
+    g_assert_false(bytes_contain(uploaded,
+                                 (const guint8 *)g_bytes_get_data(png, NULL)
+                                     + 8, 64));
+    back = alice_fetches_last(e);
+    g_assert_true(g_bytes_equal(back, png));
+    g_clear_pointer(&answer, json_object_unref);
+    g_clear_pointer(&payload, g_free);
+
+    posted = alice_posts_file(e, secret);
+    payload = g_strdup_printf("{\"action\":\"media_download\",\"room\":\""
+                              E2EE_ROOM "\",\"event_id\":\"%s\",\"root\":%s,"
+                              "\"path\":\"sub\"}", posted, root_json);
+    answer = assert_ok(tool(link, payload));
+    g_assert_true(json_object_get_boolean_member(answer, "encrypted"));
+    g_assert_true(g_str_has_suffix(json_object_get_string_member(answer,
+                                                                 "path"),
+                                   "/sub/secret.bin"));
+    g_assert_true(file_holds(json_object_get_string_member(answer, "path"),
+                             secret));
+    g_clear_pointer(&answer, json_object_unref);
+
+    answer = assert_ok(tool(link, "{\"action\":\"history\",\"room\":\""
+                                  E2EE_ROOM "\",\"limit\":1}"));
+    g_assert_true(json_object_get_boolean_member(answer, "encrypted"));
+    messages = json_object_get_array_member(answer, "messages");
+    g_assert_cmpuint(json_array_get_length(messages), ==, 1);
+    last = json_array_get_object_element(messages, 0);
+    g_assert_cmpstr(json_object_get_string_member(last, "event_id"), ==,
+                    posted);
+    g_assert_true(json_object_get_boolean_member(last, "encrypted"));
+    g_assert_true(json_object_get_boolean_member(last, "decrypted"));
+    g_assert_true(json_object_get_boolean_member(last, "verified"));
+    g_assert_cmpstr(json_object_get_string_member(last, "body"), ==,
+                    "secret.bin");
+    g_assert_true(json_object_get_boolean_member(
+        json_array_get_object_element(
+            json_object_get_array_member(last, "attachments"), 0),
+        "encrypted"));
+    link_free(link);
+    enc_fx_free(e);
+}
+
+/*
+ * A user id: with no direct chat the send is refused unless it may
+ * make one; with create_dm an encrypted direct chat is made, the send
+ * waits for it to arrive encrypted, and goes in it encrypted; the next
+ * send to the same user finds that chat and makes no other.  rooms
+ * then names the chat's partner.
+ */
+static void
+test_tool_send_dm(void)
+{
+    Link *link = NULL;
+    EncFx *e;
+    g_autoptr(JsonObject) answer = NULL;
+    g_autoptr(JsonObject) again = NULL;
+    g_autoptr(JsonObject) rooms = NULL;
+    JsonArray *list;
+    gboolean saw = FALSE;
+    guint i;
+
+    e = g_new0(EncFx, 1);
+    e->fx = fx_new();
+    e->alice = e2ee_device_new(e->fx->server, ALICE, "ALICEDEV");
+    share_with_all(e->alice->machine);
+    mock_homeserver_add_handler(e->fx->server->mock, "POST",
+                                "/_matrix/client/v3/createRoom",
+                                h_create_room, e->fx->server);
+    enc_bot_full(e->fx, FALSE);
+    fx_connect(e->fx);
+    bot_query_keys(e->fx, ALICE);
+    link = link_new(e->fx);
+
+    assert_refused(tool(link, "{\"action\":\"send\",\"room\":\"" ALICE "\","
+                              "\"body\":\"hello\"}"),
+                   "no_dm");
+    g_assert_cmpuint(requests_to(e->fx, "/_matrix/client/v3/createRoom"), ==,
+                     0);
+
+    answer = assert_ok(tool(link, "{\"action\":\"send\",\"room\":\"" ALICE
+                                  "\",\"body\":\"hello\","
+                                  "\"create_dm\":true}"));
+    g_assert_cmpstr(json_object_get_string_member(answer, "room_id"), ==,
+                    "!dm:example.org");
+    g_assert_true(json_object_get_boolean_member(answer, "created_dm"));
+    g_assert_true(json_object_get_boolean_member(answer, "encrypted"));
+    g_assert_cmpstr(json_object_get_string_member(
+                        last_from(e->fx, "!dm:example.org", BOT), "type"), ==,
+                    "m.room.encrypted");
+
+    again = assert_ok(tool(link, "{\"action\":\"send\",\"room\":\"" ALICE
+                                 "\",\"body\":\"again\"}"));
+    g_assert_cmpstr(json_object_get_string_member(again, "room_id"), ==,
+                    "!dm:example.org");
+    g_assert_false(json_object_has_member(again, "created_dm"));
+    g_assert_cmpuint(requests_to(e->fx, "/_matrix/client/v3/createRoom"), ==,
+                     1);
+
+    rooms = assert_ok(tool(link, "{\"action\":\"rooms\"}"));
+    list = json_object_get_array_member(rooms, "rooms");
+    for (i = 0; i < json_array_get_length(list); i++) {
+        JsonObject *r = json_array_get_object_element(list, i);
+
+        if (g_strcmp0(json_object_get_string_member(r, "room_id"),
+                      "!dm:example.org") != 0)
+            continue;
+        saw = TRUE;
+        g_assert_true(json_object_get_boolean_member(r, "direct"));
+        g_assert_true(json_object_get_boolean_member(r, "encrypted"));
+        g_assert_cmpstr(json_object_get_string_member(r, "dm_partner"), ==,
+                        ALICE);
+    }
+    g_assert_true(saw);
+    link_free(link);
+    enc_fx_free(e);
+}
+
+/*
+ * A large upload and download in an encrypted room keep the loop
+ * running: an 8 MiB file is held in turn at its read, its encryption
+ * and (coming back) its decryption and write, and at each a timer on
+ * the main loop keeps firing and no answer is sent; let go, both finish
+ * with the bytes intact.
+ */
+static void
+test_tool_loop_responsive(void)
+{
+    Link *link = NULL;
+    EncFx *e = tools_enc_fx(&link);
+    g_autoptr(GBytes) big = png_like(8 * 1024 * 1024);
+    g_autoptr(GBytes) back = NULL;
+    g_autofree gchar *root = tools_root(e->fx);
+    g_autofree gchar *root_json = json_str(root);
+    g_autofree gchar *file = g_build_filename(root, "big.png", NULL);
+    g_autofree gchar *payload = NULL;
+    g_autofree gchar *id = NULL;
+    g_autofree gchar *posted = NULL;
+    g_autoptr(JsonObject) answer = NULL;
+    guint beats = 0;
+    guint beat_id;
+
+    g_assert_true(g_file_set_contents(file, g_bytes_get_data(big, NULL),
+                                      (gssize)g_bytes_get_size(big), NULL));
+    tool_main = g_thread_self();
+    tool_stall_hits = 0;
+    tool_stall_on_main = FALSE;
+    lc_matrix_glib_channel_test_set_tool_io_hook(tool_stall_hook);
+    beat_id = g_timeout_add(5, on_heartbeat, &beats);
+
+    /* Upload: held at the read, then at the encryption. */
+    tool_stall("read");
+    payload = g_strdup_printf("{\"action\":\"media_upload\",\"room\":\""
+                              E2EE_ROOM "\",\"root\":%s,"
+                              "\"path\":\"big.png\"}", root_json);
+    id = tool_start(link, payload);
+    assert_loop_runs_while_held(link, 1, &beats);
+    tool_stall("encrypt");
+    assert_loop_runs_while_held(link, 2, &beats);
+    tool_stall(NULL);
+    answer = tool_wait(link, id, WAIT_MS);
+    g_assert_nonnull(answer);
+    assert_ok(answer);
+    g_assert_cmpint(json_object_get_int_member(answer, "size"), ==,
+                    8 * 1024 * 1024);
+    back = alice_fetches_last(e);
+    g_assert_true(g_bytes_equal(back, big));
+    g_clear_pointer(&answer, json_object_unref);
+    g_clear_pointer(&payload, g_free);
+    g_clear_pointer(&id, g_free);
+
+    /* Download of what Alice posted: held at the decryption and write. */
+    posted = alice_posts_file(e, big);
+    tool_stall("write");
+    payload = g_strdup_printf("{\"action\":\"media_download\",\"room\":\""
+                              E2EE_ROOM "\",\"event_id\":\"%s\",\"root\":%s,"
+                              "\"path\":\"got.bin\"}", posted, root_json);
+    id = tool_start(link, payload);
+    assert_loop_runs_while_held(link, 3, &beats);
+    tool_stall(NULL);
+    answer = tool_wait(link, id, WAIT_MS);
+    g_assert_nonnull(answer);
+    assert_ok(answer);
+    g_assert_true(file_holds(json_object_get_string_member(answer, "path"),
+                             big));
+
+    g_assert_false(tool_stall_on_main);
+    g_source_remove(beat_id);
+    lc_matrix_glib_channel_test_set_tool_io_hook(NULL);
+    link_free(link);
+    enc_fx_free(e);
+}
+
+/*
+ * An agent whose Matrix channel is not connected answers not_connected,
+ * and one with no matrix-glib channel at all is answered unsupported by
+ * the link (test-clawtilla-channel.c): never a hang, never a guess.
+ */
+static void
+test_tool_not_connected(void)
+{
+    Fx *fx = fx_new();
+    Link *link;
+
+    plain_room(fx, ROOM, PLAIN_MEMBERS, PLAIN_NAMES);
+    fx_bot(fx, FALSE);
+    link = link_new(fx);
+    assert_refused(tool(link, "{\"action\":\"rooms\"}"), "not_connected");
+    link_free(link);
+    fx_free(fx);
+}
+
+/*
+ * The libreclaw executable this test binary was built with: beside
+ * tests/, in the same build type (LC_TEST_LIBRECLAW overrides).  Never
+ * another build type's, which may predate the code under test.
+ */
+static gchar *
+agent_binary(void)
+{
+    g_autofree gchar *self = NULL;
+    g_autofree gchar *tests = NULL;
+    g_autofree gchar *outdir = NULL;
+
+    if (g_getenv("LC_TEST_LIBRECLAW") != NULL)
+        return g_strdup(g_getenv("LC_TEST_LIBRECLAW"));
+    self = g_file_read_link("/proc/self/exe", NULL);
+    g_assert_nonnull(self);
+    tests = g_path_get_dirname(self);
+    outdir = g_path_get_dirname(tests);
+    return g_build_filename(outdir, "libreclaw", NULL);
+}
+
+/*
+ * The real libreclaw executable, as clawtilla runs an agent: a Matrix
+ * channel and the clawtilla link.  On the matrix-glib backend LcApp
+ * hands the link its Matrix channel, the hello offers "matrix_tools"
+ * and a request is answered from the account's rooms; on the libsoup
+ * backend the feature is absent and a request is answered unsupported.
+ * This is the wire from LcApp to the link, which no in-process test
+ * above reaches.
+ */
+static void
+test_tool_agent_wires_them(gconstpointer data)
+{
+    const gchar *backend = data;
+    gboolean glib = g_str_equal(backend, "matrix-glib");
+    Fx *fx = fx_new();
+    Link *link;
+    g_autofree gchar *bin = agent_binary();
+    g_autofree gchar *config = NULL;
+    g_autofree gchar *yaml = NULL;
+    g_autofree gchar *agent_log = NULL;
+    g_autofree gchar *hello = NULL;
+    g_autoptr(GSubprocessLauncher) launcher = NULL;
+    g_autoptr(GSubprocess) proc = NULL;
+    g_autoptr(GAsyncResult) waited = NULL;
+    g_autoptr(GError) error = NULL;
+    JsonObject *answer = NULL;
+    gint64 deadline;
+
+    g_assert_true(g_file_test(bin, G_FILE_TEST_IS_EXECUTABLE));
+    plain_room(fx, ROOM, PLAIN_MEMBERS, PLAIN_NAMES);
+    fx_route_rooms(fx);
+    link = link_listen(fx);
+
+    config = g_build_filename(fx->dir, "agent.yaml", NULL);
+    yaml = g_strdup_printf(
+        "agent:\n  name: agent\n  workspace: \"%s\"\n"
+        "ai:\n  model: sonnet\n"
+        "session:\n  persist_dir: \"%s\"\n"
+        "channels:\n  matrix:\n    enabled: true\n"
+        "    backend: %s\n"
+        "    homeserver: \"%s\"\n"
+        "    user_id: \"" BOT "\"\n    access_token: " BOT_TOKEN "\n"
+        "    require_mention: true\n"
+        "  clawtilla:\n    enabled: true\n    socket: \"%s\"\n"
+        "    agent_id: agent\n",
+        fx->dir, fx->dir, backend,
+        mock_homeserver_get_url(fx->server->mock), link->socket_path);
+    g_assert_true(g_file_set_contents(config, yaml, -1, NULL));
+
+    agent_log = g_build_filename(fx->dir, "agent.log", NULL);
+    launcher = g_subprocess_launcher_new(G_SUBPROCESS_FLAGS_STDERR_MERGE);
+    g_subprocess_launcher_set_stdout_file_path(launcher, agent_log);
+    proc = g_subprocess_launcher_spawn(launcher, &error, bin, "-c", config,
+                                       NULL);
+    g_assert_no_error(error);
+
+    deadline = g_get_monotonic_time() + (gint64)WAIT_MS * 1000;
+    while (link->accepted == NULL) {
+        g_main_context_iteration(NULL, FALSE);
+        g_usleep(1000);
+        if (g_get_monotonic_time() > deadline) {
+            g_autofree gchar *log = NULL;
+
+            g_file_get_contents(agent_log, &log, NULL, NULL);
+            g_printerr("# the agent's output:\n%s\n", log != NULL ? log : "");
+            g_error("the agent never dialled the link");
+        }
+    }
+    hello = link_read_line(link, WAIT_MS);
+    g_assert_nonnull(hello);
+    g_assert_true(strstr(hello, "\"control.hello\"") != NULL);
+    g_assert_true((strstr(hello, "\"matrix_tools\"") != NULL) == glib);
+
+    /* The Matrix channel connects beside the link: asked until it has. */
+    deadline = g_get_monotonic_time() + (gint64)WAIT_MS * 1000;
+    for (;;) {
+        answer = tool(link, "{\"action\":\"rooms\"}");
+        if (json_object_get_boolean_member(answer, "ok") ||
+            g_strcmp0(json_object_get_string_member_with_default(
+                          answer, "reason", ""), "not_connected") != 0 ||
+            g_get_monotonic_time() > deadline)
+            break;
+        json_object_unref(answer);
+        pump_for(100);
+    }
+    if (glib) {
+        JsonArray *rooms;
+
+        assert_ok(answer);
+        rooms = json_object_get_array_member(answer, "rooms");
+        g_assert_cmpuint(json_array_get_length(rooms), ==, 1);
+        g_assert_cmpstr(json_object_get_string_member(
+                            json_array_get_object_element(rooms, 0),
+                            "room_id"), ==, ROOM);
+        json_object_unref(answer);
+    } else {
+        assert_refused(answer, "unsupported");
+    }
+
+    g_subprocess_send_signal(proc, SIGTERM);
+    g_subprocess_wait_async(proc, NULL, mock_store_result, &waited);
+    PUMP_UNTIL(waited != NULL);
+    g_assert_true(g_subprocess_wait_finish(proc, waited, NULL));
+    link_free(link);
+    fx_free(fx);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -7986,6 +9517,24 @@ main(int argc, char *argv[])
                     test_e2ee_disconnect_waits_for_store);
     g_test_add_func("/mg-channel/e2ee/agent-sigterm-keeps-state",
                     test_e2ee_agent_sigterm_keeps_state);
+    g_test_add_func("/mg-channel/tools/send", test_tool_send);
+    g_test_add_func("/mg-channel/tools/send-dm", test_tool_send_dm);
+    g_test_add_func("/mg-channel/tools/rooms", test_tool_rooms);
+    g_test_add_func("/mg-channel/tools/history", test_tool_history);
+    g_test_add_func("/mg-channel/tools/react", test_tool_react);
+    g_test_add_func("/mg-channel/tools/media-download",
+                    test_tool_media_download);
+    g_test_add_func("/mg-channel/tools/media-upload", test_tool_media_upload);
+    g_test_add_func("/mg-channel/tools/paths", test_tool_paths);
+    g_test_add_func("/mg-channel/tools/e2ee-media", test_tool_e2ee_media);
+    g_test_add_func("/mg-channel/tools/loop-responsive",
+                    test_tool_loop_responsive);
+    g_test_add_func("/mg-channel/tools/not-connected",
+                    test_tool_not_connected);
+    g_test_add_data_func("/mg-channel/tools/agent-wires-them/matrix-glib",
+                         "matrix-glib", test_tool_agent_wires_them);
+    g_test_add_data_func("/mg-channel/tools/agent-wires-them/libsoup",
+                         "libsoup", test_tool_agent_wires_them);
 
     return g_test_run();
 }
