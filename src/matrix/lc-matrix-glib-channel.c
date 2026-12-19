@@ -196,7 +196,6 @@ struct _LcMatrixGlibChannel
      * answered.  A decision is made, and logged, once: room id (or
      * "room\x1fuser" for a knock) -> DECIDED_*. */
     GStrv                accept_from;
-    gboolean             accept_version_said;
     GHashTable          *invite_seen;
     GHashTable          *knock_seen;
     /* What the last batch touched, decided when it ends (::synced):
@@ -2599,9 +2598,7 @@ invite_consider(
         g_hash_table_contains(self->invite_seen, room_id))
         return;
 
-#if MATRIX_GLIB_CHECK_VERSION(0, 22, 5)
     inviter = matrix_room_get_invite_sender(room);
-#endif
 
     room_esc = lc_verification_escape(room_id);
     who_esc  = lc_verification_escape(inviter != NULL ? inviter
@@ -6096,16 +6093,6 @@ lc_matrix_glib_channel_set_accept_invites_from(
     }
     g_ptr_array_add(valid, NULL);
     set_strv(&self->accept_from, (const gchar *const *)valid->pdata);
-
-#if !MATRIX_GLIB_CHECK_VERSION(0, 22, 5)
-    if (self->accept_from != NULL && !self->accept_version_said) {
-        self->accept_version_said = TRUE;
-        g_message("matrix-glib: accept_invites_from answers knocks only: "
-                  "matrix-glib %d.%d.%d cannot say who sent an invite "
-                  "(0.22.5 can)", MATRIX_GLIB_MAJOR_VERSION,
-                  MATRIX_GLIB_MINOR_VERSION, MATRIX_GLIB_MICRO_VERSION);
-    }
-#endif
 
     /*
      * A new list may take what the old one left: invites and knocks left

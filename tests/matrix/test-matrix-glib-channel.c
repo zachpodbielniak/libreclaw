@@ -5263,8 +5263,6 @@ test_knock_answered(void)
 /*
  * An invite from a listed user is joined, and the history the join
  * brings is not answered; an invite from anybody else is left pending.
- * Built against a matrix-glib that cannot name an invite's sender, no
- * invite is joined at all.
  */
 static void
 test_invite_joined(void)
@@ -5284,7 +5282,6 @@ test_invite_joined(void)
 
     fx_invite(fx, ROOM4, MALLORY);   /* same server, not the listed user */
     fx_invite(fx, ROOM3, ALICE);
-#if MATRIX_GLIB_CHECK_VERSION(0, 22, 5)
     PUMP_UNTIL(fx->joins == 1);
     g_assert_cmpstr(fx->last_join, ==, ROOM3);
     PUMP_UNTIL(matrix_client_get_room(lc_matrix_glib_channel_get_client(
@@ -5302,15 +5299,6 @@ test_invite_joined(void)
     /* Not a replaced room: keyed on itself. */
     g_assert_null(lc_inbound_message_get_session_room(msg_at(fx, 0)));
     g_assert_cmpuint(fx->joins, ==, 1);
-#else
-    PUMP_UNTIL(matrix_client_get_room(lc_matrix_glib_channel_get_client(
-                                          fx->bot), ROOM3) != NULL);
-    pump_for(300);
-    g_assert_cmpuint(fx->joins, ==, 0);
-    g_test_message("matrix-glib %d.%d.%d names no invite's sender: "
-                   "no invite is joined", MATRIX_GLIB_MAJOR_VERSION,
-                   MATRIX_GLIB_MINOR_VERSION, MATRIX_GLIB_MICRO_VERSION);
-#endif
     fx_free(fx);
 }
 
@@ -5322,7 +5310,6 @@ test_invite_joined(void)
 static void
 test_invite_encrypted_grants_nothing(void)
 {
-#if MATRIX_GLIB_CHECK_VERSION(0, 22, 5)
     Fx *fx = fx_new();
     E2eeDevice *alice;
     const gchar *list[] = { ALICE, NULL };
@@ -5371,9 +5358,6 @@ test_invite_encrypted_grants_nothing(void)
     matrix_crypto_machine_stop(alice->machine);
     e2ee_device_free(alice);
     fx_free(fx);
-#else
-    g_test_skip("needs matrix-glib 0.22.5 (matrix_room_get_invite_sender)");
-#endif
 }
 
 /* ROOM_NEW, made by Alice as ROOM's replacement; the bot is not in it. */

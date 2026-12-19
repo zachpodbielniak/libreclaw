@@ -63,8 +63,8 @@ void lc_matrix_glib_channel_set_rooms(LcMatrixGlibChannel *self,
  * server name is skipped with a message.  Invites and knocks left
  * pending under the old list are looked at again after the next sync.
  *
- * Invites need matrix-glib 0.22.5 or later, which names an invite's
- * sender; built against an older one, only knocks are answered.
+ * An invite's sender is matrix-glib's matrix_room_get_invite_sender()
+ * (matrix-glib 0.22.5, the version this is built on).
  *
  * Since: 0.43.0
  */
