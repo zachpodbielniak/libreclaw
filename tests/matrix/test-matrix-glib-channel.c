@@ -6630,7 +6630,7 @@ test_create_room_warning_hygiene(void)
     g_assert_cmpstr(room_id, ==, MADE_ROOM);
     g_assert_nonnull(warnings);
     for (i = 0; warnings[i] != NULL; i++) {
-        g_test_message("warning: %s", warnings[i]);
+        g_test_message("returned: %s", warnings[i]);
         g_assert_null(strstr(warnings[i], "HOMESERVER-SAYS"));
         g_assert_true(g_str_has_suffix(warnings[i], ": failed"));
     }
