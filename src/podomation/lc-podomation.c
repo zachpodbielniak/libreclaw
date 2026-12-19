@@ -25,7 +25,7 @@ struct _LcPodomation {
 	PodEngine    *engine;        /* owned ref; ownership flag below */
 	gboolean      engine_owned;  /* TRUE: we created engine and may stop/destroy it.
 	                              * FALSE: external caller owns it; we only ref/unref. */
-	LcPodModule  *module;        /* owned; registered with engine */
+	LcPodModule  *module;        /* owned ref; the engine's manager holds its own */
 	gboolean      running;
 
 	/* Configuration copied from LcConfig */
@@ -498,8 +498,18 @@ lc_podomation_start(LcPodomation *self, GError **error)
 	self->module = lc_pod_module_new();
 	lc_pod_module_set_app(self->module, self->app);
 
+	/*
+	 * The manager takes the reference it is given and keeps it until
+	 * the engine goes; self->module is our own, dropped in finalize.
+	 * Registering our only reference made finalize unref a module the
+	 * engine had already freed (VENTURE #711's MODIFY test hit it).
+	 * On failure the manager takes nothing, so its reference is ours
+	 * to drop.
+	 */
 	mgr = pod_engine_get_module_manager(self->engine);
-	if (!pod_module_manager_register(mgr, POD_MODULE(self->module))) {
+	if (!pod_module_manager_register(mgr,
+	                                 POD_MODULE(g_object_ref(self->module)))) {
+		g_object_unref(self->module);
 		g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_FAILED,
 		                    "Failed to register lc_event module");
 		g_clear_object(&self->module);

@@ -808,6 +808,43 @@ test_reply_quote_command(void)
 }
 
 /*
+ * A pre_receive hook rewrites the body (its output is prepended), and
+ * commands are still read from the sender's own text as the channel gave
+ * it, never from the rewritten body (VENTURE #711).  The channel states
+ * no quote length here, so the quote is found by the string parse: on
+ * the original body it ends before "!help"; on the rewritten body the
+ * hook's output comes first and no quote would be found, so a re-read
+ * would answer nothing.  The quoted !mark never runs either way.
+ */
+static void
+test_reply_quote_command_hook(void)
+{
+	AppFx fx = { NULL, NULL };
+	LcInboundMessage *msg;
+	guint before;
+
+	clear_marks();
+	g_assert_false(marked());
+
+	app_fx_init_with(&fx,
+		"hooks:\n"
+		"  enabled: true\n"
+		"  pre_receive:\n"
+		"    - \"echo hooked\"\n");
+	before = fx.channel->sent->len;
+	msg = lc_inbound_message_new("trustfake", OWNER, "Zach", "!room:x",
+	                             NULL, "[reply to x: !mark]\n\n!help", 0);
+	g_assert_cmpint(lc_inbound_message_get_reply_context_length(msg), ==, -1);
+	g_signal_emit_by_name(fx.channel, "message-received", msg);
+	lc_inbound_message_free(msg);
+	PUMP_UNTIL(fx.channel->sent->len > before);
+	pump_for(500);
+	g_assert_false(marked());
+	g_assert_nonnull(strstr(last_reply(&fx), "!help"));
+	app_fx_clear(&fx);
+}
+
+/*
  * Answers a message-received event with a MODIFY on the lc_event module
  * itself, while lc_podomation_filter_inbound() holds its interception
  * context ("rewritten " + the body).  A DSL rule cannot do it here: the
@@ -878,10 +915,6 @@ test_podomation_modify_derives(void)
 	g_assert_true(lc_podomation_is_running(pod));
 	g_signal_connect(lc_podomation_get_module(pod), "event-fired",
 	                 G_CALLBACK(on_pod_event_modify), NULL);
-	/* lc_podomation_finalize() drops the module after the engine it
-	 * owns already did (a separate podomation bug, reported with #711):
-	 * one more reference keeps the teardown from unreffing freed memory. */
-	g_object_ref(lc_podomation_get_module(pod));
 
 	msg = lc_inbound_message_new("matrix", OWNER, "Zach", "!r:x", NULL, body,
 	                             0);
@@ -945,6 +978,8 @@ main(int argc, char *argv[])
 	                test_podomation_modify_derives);
 	g_test_add_func("/sender-trust/reply-quote-command",
 	                test_reply_quote_command);
+	g_test_add_func("/sender-trust/reply-quote-command-hook",
+	                test_reply_quote_command_hook);
 
 	return g_test_run();
 }
