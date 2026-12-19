@@ -656,16 +656,48 @@ $(OUTDIR)/lc-version.h: $(SRCDIR)/lc-version.h.in config.mk | $(OUTDIR)
 	     -e 's/@VERSION_MICRO@/$(VERSION_MICRO)/g' \
 	     $< > $@
 
+# What the matrix-glib archives were built from (VENTURE #601).
+#
+# The archive rule below used to have no prerequisites, so it ran only
+# when an archive was missing -- and `make clean` leaves
+# deps/matrix-glib/build alone.  Moving the gitlink in an existing tree
+# (a pin bump, a checkout, a bisect) then linked the OLD matrix-glib
+# without a word: the first test of the v0.22.2 security fix ran against
+# v0.22.1's archive.  matrix-glib's own orm-glib rule has the same shape
+# one level down, so asking its make to decide is not enough either.
+#
+# The stamp holds matrix-glib's HEAD, the commits of its submodules
+# (orm-glib, vodozemac) and a hash of uncommitted changes in all three.
+# It is recomputed on every build and rewritten only when it differs, so
+# an unchanged tree relinks nothing; a changed one makes the archive rule
+# below run, which removes the three archives so that every level
+# rebuilds what changed (objects by their own mtimes, the shim by cargo's
+# own fingerprinting).  Outside git the fingerprint is a constant and the
+# old behaviour -- build when missing -- is what is left.
+MATRIX_GLIB_STAMP = $(MATRIX_GLIB_DIR)/build/.libreclaw-source-stamp
+
+.PHONY: matrix-glib-stamp-force
+$(MATRIX_GLIB_STAMP): matrix-glib-stamp-force
+	@mkdir -p $(dir $@)
+	@{ for d in $(MATRIX_GLIB_DIR) $(MATRIX_ORM_GLIB_DIR) $(MATRIX_GLIB_DIR)/deps/vodozemac; do \
+	    git -C "$$d" rev-parse --is-inside-work-tree >/dev/null 2>&1 || continue; \
+	    echo "$$d `git -C "$$d" rev-parse HEAD 2>/dev/null`" \
+	         "`git -C "$$d" diff HEAD 2>/dev/null | cksum`"; \
+	  done; } > $@.tmp
+	@if cmp -s $@.tmp $@; then rm -f $@.tmp; else mv -f $@.tmp $@; fi
+
 # matrix-glib and what it links (orm-glib with SQLCipher, the vodozemac
 # shim), built by one recipe: a grouped target, so -j never runs it twice.
-# No GIR, no MatrixRTC: the channel needs neither.
-$(MATRIX_GLIB_STATIC) $(MATRIX_ORM_GLIB_STATIC) $(MATRIX_MVZ_STATIC) &:
+# No GIR, no MatrixRTC: the channel needs neither.  The `rm` is what makes
+# a changed stamp a rebuild: see MATRIX_GLIB_STAMP above.
+$(MATRIX_GLIB_STATIC) $(MATRIX_ORM_GLIB_STATIC) $(MATRIX_MVZ_STATIC) &: $(MATRIX_GLIB_STAMP)
 	@if [ ! -f $(MATRIX_GLIB_DIR)/Makefile ] || [ ! -f $(MATRIX_ORM_GLIB_DIR)/Makefile ]; then \
 	    echo "MATRIX_GLIB=1 needs $(MATRIX_GLIB_DIR) and its submodules:" \
 	         "git submodule update --init --recursive $(MATRIX_GLIB_DIR)" >&2; \
 	    exit 1; \
 	fi
 	@echo "Building bundled matrix-glib..."
+	rm -f $(MATRIX_GLIB_STATIC) $(MATRIX_ORM_GLIB_STATIC) $(MATRIX_MVZ_STATIC)
 	$(MAKE) --no-print-directory -C $(MATRIX_GLIB_DIR) $(MATRIX_GLIB_MAKEVARS) \
 		deps build/release/libmatrix-glib-1.0.a
 
@@ -843,6 +875,7 @@ test: $(BIN_TARGET) $(TEST_BINARIES) pod-modules
 	@echo "Running build-system tests..."
 	@bash $(TESTDIR)/test-gir-autodetect.sh || exit 1
 	@bash $(TESTDIR)/test-submodule-check.sh || exit 1
+	@bash $(TESTDIR)/test-matrix-glib-rebuild.sh || exit 1
 	@LC_BUILD_DIR=$(abspath $(OUTDIR)) bash $(TESTDIR)/test-version-header.sh || exit 1
 	@bash $(TESTDIR)/test-pkgconfig.sh || exit 1
 	@bash $(TESTDIR)/test-source-helpers.sh || exit 1
@@ -868,6 +901,7 @@ test-verbose: $(BIN_TARGET) $(TEST_BINARIES) pod-modules
 	@echo "Running build-system tests..."
 	@bash $(TESTDIR)/test-gir-autodetect.sh || exit 1
 	@bash $(TESTDIR)/test-submodule-check.sh || exit 1
+	@bash $(TESTDIR)/test-matrix-glib-rebuild.sh || exit 1
 	@LC_BUILD_DIR=$(abspath $(OUTDIR)) bash $(TESTDIR)/test-version-header.sh || exit 1
 	@bash $(TESTDIR)/test-pkgconfig.sh || exit 1
 	@bash $(TESTDIR)/test-source-helpers.sh || exit 1
