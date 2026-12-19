@@ -4553,9 +4553,11 @@ lc_config_get_guardian_config(LcConfig *self)
         for (wi = 0; wi < wlen; wi++) {
             const gchar *uid;
 
+            /* Borrowed: the setter takes its own copy (g_strdupv), so a
+             * g_strdup() here leaked every entry -- caught by ASan. */
             uid = yaml_sequence_get_string_element(whitelist_seq, wi);
             if (uid != NULL)
-                g_ptr_array_add(wl, g_strdup(uid));
+                g_ptr_array_add(wl, (gpointer)uid);
         }
 
         g_ptr_array_add(wl, NULL);  /* NULL-terminate */
