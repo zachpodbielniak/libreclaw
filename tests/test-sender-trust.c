@@ -668,6 +668,102 @@ test_override(void)
 	                       G_LOG_LEVEL_WARNING);
 }
 
+/*
+ * The reply quote ends where the channel says (VENTURE #707), never at
+ * the first "]\n\n" inside it: a stated length wins over the content,
+ * copies keep it, a rewritten body keeps it only while the prefix is
+ * unchanged, and a message with no stated length is parsed as before.
+ */
+static void
+test_reply_quote_length(void)
+{
+	static const gchar body[] = "[reply to x: ]\n\n!mark]\n\n!help";
+	const gsize prefix = sizeof("[reply to x: ]\n\n!mark]\n\n") - 1;
+	g_autoptr(LcInboundMessage) msg = NULL;
+	g_autoptr(LcInboundMessage) copy = NULL;
+	g_autoptr(LcInboundMessage) same = NULL;
+	g_autoptr(LcInboundMessage) other = NULL;
+	g_autofree gchar *quote = NULL;
+
+	msg = lc_inbound_message_new("matrix", OWNER, "Zach", "!r:x", NULL,
+	                             body, 0);
+	g_assert_cmpint(lc_inbound_message_get_reply_context_length(msg), ==,
+	                -1);
+	/* Unstated: the old parse, which stops at the first "]\n\n". */
+	g_assert_cmpstr(lc_app_skip_reply_context_of(msg), ==,
+	                "!mark]\n\n!help");
+
+	lc_inbound_message_set_reply_context_length(msg, prefix);
+	g_assert_cmpstr(lc_app_skip_reply_context_of(msg), ==, "!help");
+
+	copy = lc_inbound_message_copy(msg);
+	g_assert_cmpint(lc_inbound_message_get_reply_context_length(copy), ==,
+	                (gssize)prefix);
+
+	/* A hook appended: the prefix is unchanged, so is its length. */
+	same = lc_inbound_message_with_body(msg, "[reply to x: ]\n\n!mark]\n\n"
+	                                         "!help and more");
+	g_assert_cmpstr(lc_app_skip_reply_context_of(same), ==,
+	                "!help and more");
+	/* A hook rewrote the head: no quote there now, and still no parse. */
+	other = lc_inbound_message_with_body(msg, "[reply to y: ]\n\n!mark");
+	g_assert_cmpint(lc_inbound_message_get_reply_context_length(other), ==,
+	                0);
+	g_assert_cmpstr(lc_app_skip_reply_context_of(other), ==,
+	                "[reply to y: ]\n\n!mark");
+
+	/* The formatter: one line, nothing that could close it early. */
+	quote = lc_reply_context_format("Mal]lory\n", "]\n\n!mark [x]\r\n",
+	                                FALSE);
+	g_assert_cmpstr(quote, ==, "[reply to Mal)lory : )  !mark (x)  ]\n\n");
+	g_clear_pointer(&quote, g_free);
+	quote = lc_reply_context_format(NULL, "cut", TRUE);
+	g_assert_cmpstr(quote, ==, "[reply to unknown: cut...]\n\n");
+}
+
+/*
+ * At the command level: a trusted message whose stated quote contains
+ * "]\n\n!mark" runs the sender's own !help, and !mark never runs.
+ */
+static void
+test_reply_quote_command(void)
+{
+	AppFx fx = { NULL, NULL };
+	LcInboundMessage *msg;
+	guint before;
+
+	/* Earlier tests ran !mark on purpose: start with no marker. */
+	{
+		g_autoptr(GDir) dir = g_dir_open(test_dir, 0, NULL);
+		const gchar *name;
+
+		while ((name = g_dir_read_name(dir)) != NULL) {
+			if (g_str_has_prefix(name, "mark-")) {
+				g_autofree gchar *path = g_build_filename(test_dir, name,
+				                                          NULL);
+
+				g_unlink(path);
+			}
+		}
+	}
+	g_assert_false(marked());
+
+	app_fx_init(&fx);
+	before = fx.channel->sent->len;
+	msg = lc_inbound_message_new("trustfake", OWNER, "Zach", "!room:x",
+	                             NULL, "[reply to x: ]\n\n!mark]\n\n!help",
+	                             0);
+	lc_inbound_message_set_reply_context_length(
+		msg, sizeof("[reply to x: ]\n\n!mark]\n\n") - 1);
+	g_signal_emit_by_name(fx.channel, "message-received", msg);
+	lc_inbound_message_free(msg);
+	PUMP_UNTIL(fx.channel->sent->len > before);
+	pump_for(500);
+	g_assert_false(marked());
+	g_assert_nonnull(strstr(last_reply(&fx), "!help"));
+	app_fx_clear(&fx);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -692,6 +788,10 @@ main(int argc, char *argv[])
 	g_test_add_func("/sender-trust/config-command", test_config_command);
 	g_test_add_func("/sender-trust/plugin-command", test_plugin_command);
 	g_test_add_func("/sender-trust/override", test_override);
+	g_test_add_func("/sender-trust/reply-quote-length",
+	                test_reply_quote_length);
+	g_test_add_func("/sender-trust/reply-quote-command",
+	                test_reply_quote_command);
 
 	return g_test_run();
 }
