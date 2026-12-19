@@ -863,6 +863,7 @@ session:
 #   # pre_receive: []
 #   # post_receive: []
 #   # post_prompt: []
+#   # timeout_seconds: 60   # per command; killed and ignored after it
 #
 #   # ─── Per-channel hooks (Since 0.21.0) ───
 #   #

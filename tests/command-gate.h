@@ -26,6 +26,8 @@
  * built.
  *
  * Static functions only; the includer provides <libreclaw.h> first.
+ * The ones not every includer calls are G_GNUC_UNUSED
+ * (tests/test-inbound-off-loop.c uses the channel and the app only).
  */
 
 #ifndef LC_TEST_COMMAND_GATE_H
@@ -358,7 +360,7 @@ gate_marked(GateFx *fx)
  * replied (or 10 s), then a moment more for a shell command to land.
  * Returns how many replies it sent.
  */
-static guint
+G_GNUC_UNUSED static guint
 gate_deliver(
     GateFx                 *fx,
     const LcInboundMessage *msg
@@ -484,7 +486,7 @@ gate_run(
  *
  * Runs one scenario on a fresh app and asserts it.
  */
-static void
+G_GNUC_UNUSED static void
 gate711_run(
     Gate711                 which,
     const LcInboundMessage *reply,

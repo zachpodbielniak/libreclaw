@@ -2132,6 +2132,23 @@ lc_config_get_hooks(LcConfig *self)
 
     self->hooks = lc_hooks_new();
 
+    /* A bound on each command (VENTURE #712): post_receive holds its
+     * session's later messages until it answers, so a hook that never
+     * exits must not hold them for ever.  0 means no limit; absent or
+     * negative keeps the default. */
+    if (yaml_mapping_has_member(hooks_map, "timeout_seconds")) {
+        gint64 tmo;
+
+        tmo = yaml_mapping_get_int_member(hooks_map, "timeout_seconds");
+        if (tmo >= 0)
+            lc_hooks_set_timeout_seconds(self->hooks,
+                                         (guint)MIN(tmo, (gint64)86400));
+        else
+            g_warning("hooks.timeout_seconds: %" G_GINT64_FORMAT
+                      " is negative; keeping %u", tmo,
+                      (guint)LC_HOOKS_DEFAULT_TIMEOUT_SECONDS);
+    }
+
     /* Parse each hook point */
     cmds = parse_hooks_sequence(hooks_map, "session_start");
     if (cmds != NULL) {

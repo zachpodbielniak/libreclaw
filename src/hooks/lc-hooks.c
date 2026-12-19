@@ -10,6 +10,8 @@
 #include "libreclaw.h"
 
 #include <string.h>
+#include <signal.h>
+#include <unistd.h>
 
 /* Number of hook points in the LcHookPoint enum */
 #define LC_HOOK_POINT_COUNT (11)
@@ -28,6 +30,7 @@
 struct _LcHooks {
 	GStrv       commands[LC_HOOK_POINT_COUNT];
 	GHashTable *channel_commands;  /* gchar* (owned) -> GStrv[LC_HOOK_POINT_COUNT] (owned) */
+	guint       timeout_seconds;   /* per command; 0 = no limit */
 };
 
 /* Forward decls for the per-channel hashtable value layout. */
@@ -106,6 +109,7 @@ lc_hooks_new(void)
 	for (i = 0; i < LC_HOOK_POINT_COUNT; i++)
 		hooks->commands[i] = NULL;
 	hooks->channel_commands = NULL;  /* lazily allocated */
+	hooks->timeout_seconds  = LC_HOOKS_DEFAULT_TIMEOUT_SECONDS;
 
 	return hooks;
 }
@@ -210,6 +214,7 @@ lc_hooks_copy(const LcHooks *hooks)
 	for (i = 0; i < LC_HOOK_POINT_COUNT; i++)
 		copy->commands[i] = g_strdupv(hooks->commands[i]);
 	copy->channel_commands = NULL;
+	copy->timeout_seconds  = hooks->timeout_seconds;
 
 	if (hooks->channel_commands != NULL)
 	{
@@ -423,6 +428,203 @@ lc_hooks_has_commands_for_channel(
 	return lc_hooks_resolve_commands(hooks, channel_id, point) != NULL;
 }
 
+/* ------------------------------------------------------------------ */
+/* Timeout                                                             */
+/* ------------------------------------------------------------------ */
+
+/**
+ * lc_hooks_set_timeout_seconds:
+ * @hooks: an #LcHooks
+ * @seconds: how long one hook command may run, or 0 for no limit
+ *
+ * Bounds each hook command.  A command still running after @seconds is
+ * killed (its whole process group, so a pipeline or a backgrounded
+ * child goes too) and counts as failed: its output is not used.
+ *
+ * Since: 0.43.1
+ */
+void
+lc_hooks_set_timeout_seconds(
+    LcHooks *hooks,
+    guint    seconds
+){
+	g_return_if_fail(hooks != NULL);
+
+	hooks->timeout_seconds = seconds;
+}
+
+/**
+ * lc_hooks_get_timeout_seconds:
+ * @hooks: an #LcHooks
+ *
+ * Returns: the per-command limit in seconds, 0 for none.  A new
+ *   #LcHooks has %LC_HOOKS_DEFAULT_TIMEOUT_SECONDS.
+ *
+ * Since: 0.43.1
+ */
+guint
+lc_hooks_get_timeout_seconds(const LcHooks *hooks)
+{
+	g_return_val_if_fail(hooks != NULL, 0);
+
+	return hooks->timeout_seconds;
+}
+
+/* ------------------------------------------------------------------ */
+/* Running one command                                                 */
+/* ------------------------------------------------------------------ */
+
+typedef struct {
+	GSubprocess  *proc;
+	GCancellable *cancellable;
+	gchar        *stdout_buf;
+	GError       *error;
+	gboolean      done;
+	gboolean      timed_out;
+} HookSpawn;
+
+/* The hook's own process group: a deadline kills the pipeline it
+ * started, not just the shell, or a grandchild holding stdout keeps the
+ * read (and the worker) waiting after the deadline. */
+static void
+hook_child_setup(gpointer user_data)
+{
+	(void)user_data;
+	(void)setpgid(0, 0);
+}
+
+static void
+on_hook_communicated(
+    GObject      *source,
+    GAsyncResult *res,
+    gpointer      user_data
+){
+	HookSpawn *hs = (HookSpawn *)user_data;
+
+	(void)g_subprocess_communicate_utf8_finish(G_SUBPROCESS(source), res,
+	                                           &hs->stdout_buf, NULL,
+	                                           &hs->error);
+	hs->done = TRUE;
+}
+
+static gboolean
+on_hook_deadline(gpointer user_data)
+{
+	HookSpawn   *hs = (HookSpawn *)user_data;
+	const gchar *ident;
+
+	hs->timed_out = TRUE;
+	ident = g_subprocess_get_identifier(hs->proc);
+	if (ident != NULL) {
+		gint64 pid;
+
+		pid = g_ascii_strtoll(ident, NULL, 10);
+		if (pid > 1)
+			(void)kill(-(pid_t)pid, SIGKILL);
+	}
+	g_subprocess_force_exit(hs->proc);
+	/* Killing the shell does not end the read while anything else
+	 * still holds the pipe; cancelling it does. */
+	g_cancellable_cancel(hs->cancellable);
+
+	return G_SOURCE_REMOVE;
+}
+
+/*
+ * hook_spawn_one:
+ *
+ * Runs one hook command, `/bin/sh -c CMD`, with @envp, stdin at EOF and
+ * stderr discarded, and waits for it -- on a main context of its own,
+ * so the calling (worker) thread's waiting dispatches nothing of
+ * anybody else's.  It replaced g_spawn_sync(), which had no deadline: a
+ * hung hook held its worker, and when the hook ran on the main loop
+ * (post_receive, the guardian hook; VENTURE #712) every channel with it.
+ *
+ * Returns: %TRUE when the command ran to a clean exit(0); its stdout in
+ *   @stdout_out.  %FALSE with @error set when it could not start, timed
+ *   out (G_IO_ERROR_TIMED_OUT) or exited otherwise (G_IO_ERROR_FAILED).
+ */
+static gboolean
+hook_spawn_one(
+    const gchar  *cmd,
+    gchar       **envp,
+    guint         timeout_seconds,
+    gchar       **stdout_out,
+    GError      **error
+){
+	g_autoptr(GMainContext)        ctx = NULL;
+	g_autoptr(GSubprocessLauncher) launcher = NULL;
+	g_autoptr(GSource)             deadline = NULL;
+	const gchar                   *argv[] = { "/bin/sh", "-c", NULL, NULL };
+	HookSpawn                      hs;
+	gboolean                       ok = FALSE;
+
+	*stdout_out = NULL;
+	argv[2] = cmd;
+	memset(&hs, 0, sizeof(hs));
+
+	ctx = g_main_context_new();
+	g_main_context_push_thread_default(ctx);
+
+	launcher = g_subprocess_launcher_new(G_SUBPROCESS_FLAGS_STDIN_PIPE |
+	                                     G_SUBPROCESS_FLAGS_STDOUT_PIPE |
+	                                     G_SUBPROCESS_FLAGS_STDERR_SILENCE);
+	g_subprocess_launcher_set_environ(launcher, envp);
+	g_subprocess_launcher_set_child_setup(launcher, hook_child_setup,
+	                                      NULL, NULL);
+
+	hs.proc = g_subprocess_launcher_spawnv(launcher, argv, error);
+	if (hs.proc == NULL)
+		goto out;
+
+	hs.cancellable = g_cancellable_new();
+	g_subprocess_communicate_utf8_async(hs.proc, NULL, hs.cancellable,
+	                                    on_hook_communicated, &hs);
+
+	if (timeout_seconds > 0) {
+		/* Milliseconds: g_timeout_source_new_seconds() may fire up to
+		 * a second early. */
+		deadline = g_timeout_source_new((guint)MIN(
+		    (guint64)timeout_seconds * 1000, (guint64)G_MAXUINT));
+		g_source_set_callback(deadline, on_hook_deadline, &hs, NULL);
+		g_source_attach(deadline, ctx);
+	}
+
+	while (!hs.done)
+		g_main_context_iteration(ctx, TRUE);
+
+	if (deadline != NULL)
+		g_source_destroy(deadline);
+
+	/* Reap it before returning, so a killed hook is not left behind as
+	 * a zombie the next spawn on this thread would find. */
+	if (hs.timed_out || hs.error != NULL)
+		g_subprocess_force_exit(hs.proc);
+	(void)g_subprocess_wait(hs.proc, NULL, NULL);
+
+	if (hs.timed_out) {
+		g_set_error(error, G_IO_ERROR, G_IO_ERROR_TIMED_OUT,
+		            "killed after %u seconds", timeout_seconds);
+	} else if (hs.error != NULL) {
+		g_propagate_error(error, g_steal_pointer(&hs.error));
+	} else if (!g_subprocess_get_successful(hs.proc)) {
+		g_set_error(error, G_IO_ERROR, G_IO_ERROR_FAILED,
+		            "exited non-zero");
+	} else {
+		*stdout_out = g_steal_pointer(&hs.stdout_buf);
+		ok = TRUE;
+	}
+
+out:
+	g_clear_error(&hs.error);
+	g_free(hs.stdout_buf);
+	g_clear_object(&hs.cancellable);
+	g_clear_object(&hs.proc);
+	g_main_context_pop_thread_default(ctx);
+
+	return ok;
+}
+
 /*
  * lc_hooks_run:
  * @hooks: an #LcHooks
@@ -555,49 +757,27 @@ lc_hooks_run(
 	output = g_string_new(NULL);
 
 	for (cmd = cmds; *cmd != NULL; cmd++) {
-		gchar  *argv[] = { "/bin/sh", "-c", *cmd, NULL };
-		gchar  *stdout_buf = NULL;
-		gchar  *stderr_buf = NULL;
-		gint    exit_status = 0;
-		GError *err = NULL;
+		g_autofree gchar *stdout_buf = NULL;
+		g_autoptr(GError) err = NULL;
 
 		g_info("Hook [%s]: running: %s",
 		       hook_point_name(point), *cmd);
 
-		if (g_spawn_sync(NULL,           /* working_directory */
-		                 argv,
-		                 envp,
-		                 G_SPAWN_DEFAULT,
-		                 NULL, NULL,      /* child_setup */
-		                 &stdout_buf,
-		                 &stderr_buf,
-		                 &exit_status,
-		                 &err))
+		if (hook_spawn_one(*cmd, envp, hooks->timeout_seconds,
+		                   &stdout_buf, &err))
 		{
-			gboolean ok;
-
-			/*
-			 * g_spawn_check_wait_status decodes the raw waitpid
-			 * status and returns TRUE only for a clean exit(0).
-			 */
-			ok = g_spawn_check_wait_status(exit_status, NULL);
-
-			if (ok && stdout_buf != NULL &&
-			    stdout_buf[0] != '\0')
-			{
+			if (stdout_buf != NULL && stdout_buf[0] != '\0') {
 				g_string_append(output, stdout_buf);
 				g_string_append_c(output, '\n');
-			} else if (!ok) {
-				g_info("Hook [%s]: command exited non-zero: %s",
-				       hook_point_name(point), *cmd);
 			}
-			g_free(stdout_buf);
-			g_free(stderr_buf);
+		} else if (g_error_matches(err, G_IO_ERROR,
+		                           G_IO_ERROR_FAILED)) {
+			g_info("Hook [%s]: command exited non-zero: %s",
+			       hook_point_name(point), *cmd);
 		} else {
-			g_warning("Hook [%s]: failed to spawn '%s': %s",
+			g_warning("Hook [%s]: '%s': %s",
 			          hook_point_name(point), *cmd,
 			          err->message);
-			g_error_free(err);
 		}
 	}
 
@@ -781,58 +961,41 @@ lc_hooks_run_with_result(
 	output = g_string_new(NULL);
 
 	for (cmd = cmds; *cmd != NULL; cmd++) {
-		gchar  *argv[] = { "/bin/sh", "-c", *cmd, NULL };
-		gchar  *stdout_buf = NULL;
-		gchar  *stderr_buf = NULL;
-		gint    exit_status = 0;
-		GError *err = NULL;
+		g_autofree gchar *stdout_buf = NULL;
+		g_autoptr(GError) err = NULL;
 
 		result->total_count++;
 
 		g_info("Hook [%s]: running: %s",
 		       hook_point_name(point), *cmd);
 
-		if (g_spawn_sync(NULL, argv, envp,
-		                 G_SPAWN_DEFAULT,
-		                 NULL, NULL,
-		                 &stdout_buf, &stderr_buf,
-		                 &exit_status, &err))
+		if (hook_spawn_one(*cmd, envp, hooks->timeout_seconds,
+		                   &stdout_buf, &err))
 		{
-			gboolean ok;
-
-			ok = g_spawn_check_wait_status(exit_status, NULL);
-
-			if (ok && stdout_buf != NULL &&
-			    stdout_buf[0] != '\0')
-			{
+			if (stdout_buf != NULL && stdout_buf[0] != '\0') {
 				g_string_append(output, stdout_buf);
 				g_string_append_c(output, '\n');
-			} else if (!ok) {
-				result->failed_count++;
-				result->success = FALSE;
-				if (result->first_error == NULL) {
-					result->first_error = g_strdup_printf(
-					    "Hook [%s] command exited non-zero: %s",
-					    hook_point_name(point), *cmd);
-				}
-				g_warning("Hook [%s]: command exited non-zero: %s",
-				          hook_point_name(point), *cmd);
 			}
-			g_free(stdout_buf);
-			g_free(stderr_buf);
 		} else {
+			gboolean nonzero;
+
+			nonzero = g_error_matches(err, G_IO_ERROR,
+			                          G_IO_ERROR_FAILED);
 			result->failed_count++;
 			result->success = FALSE;
 			if (result->first_error == NULL) {
-				result->first_error = g_strdup_printf(
-				    "Hook [%s] spawn failed for '%s': %s",
-				    hook_point_name(point), *cmd,
-				    err->message);
+				result->first_error = nonzero
+				    ? g_strdup_printf(
+				        "Hook [%s] command exited non-zero: %s",
+				        hook_point_name(point), *cmd)
+				    : g_strdup_printf(
+				        "Hook [%s] '%s': %s",
+				        hook_point_name(point), *cmd,
+				        err->message);
 			}
-			g_warning("Hook [%s]: failed to spawn '%s': %s",
+			g_warning("Hook [%s]: '%s': %s",
 			          hook_point_name(point), *cmd,
-			          err->message);
-			g_error_free(err);
+			          nonzero ? "exited non-zero" : err->message);
 		}
 	}
 

@@ -1573,6 +1573,7 @@ Lifecycle hooks execute shell commands at key points in the message pipeline. Se
 | =post_receive=  | list of strings | no       | ---     | Commands run after plugin filters, before routing. stdout prepended to message body.          |
 | =pre_prompt=    | list of strings | no       | ---     | Commands run before the AI chat call. stdout prepended to user message.                       |
 | =post_prompt=   | list of strings | no       | ---     | Commands run after AI response. stdout appended to response.                                  |
+| =timeout_seconds= | integer       | no       | =60=    | How long one hook command may run before it is killed with its process group and counted as failed. =0= means no limit. Since 0.43.1 (VENTURE #712). |
 
 All hook commands receive =LC_HOOK_*= environment variables with message context. See [[file:hooks.org#environment-variables][Hooks - Environment Variables]].
 

@@ -19,6 +19,17 @@ G_BEGIN_DECLS
 
 #define LC_TYPE_HOOKS (lc_hooks_get_type())
 
+/**
+ * LC_HOOKS_DEFAULT_TIMEOUT_SECONDS:
+ *
+ * How long one hook command may run before it is killed, unless
+ * `hooks.timeout_seconds` (lc_hooks_set_timeout_seconds()) says
+ * otherwise.
+ *
+ * Since: 0.43.1
+ */
+#define LC_HOOKS_DEFAULT_TIMEOUT_SECONDS (60)
+
 GType lc_hooks_get_type(void) G_GNUC_CONST;
 
 /**
@@ -249,6 +260,15 @@ lc_hooks_has_commands_for_channel(
     LcHookPoint    point
 );
 
+void
+lc_hooks_set_timeout_seconds(
+    LcHooks *hooks,
+    guint    seconds
+);
+
+guint
+lc_hooks_get_timeout_seconds(const LcHooks *hooks);
+
 /**
  * lc_hooks_run:
  * @hooks: an #LcHooks
@@ -270,11 +290,13 @@ lc_hooks_has_commands_for_channel(
  * Executes all commands registered for @point sequentially via
  * /bin/sh -c, passing context as LC_HOOK_* environment variables.
  * Each command's stdout is captured and concatenated. Commands that
- * fail (non-zero exit or spawn error) are logged as warnings but
- * do not abort the remaining commands.
+ * fail (non-zero exit, spawn error, or still running after
+ * lc_hooks_get_timeout_seconds(), when they are killed with their
+ * process group) are logged but do not abort the remaining commands.
+ * stdin is at end of file and stderr is discarded.
  *
- * This function blocks and should be called from a worker thread
- * (e.g. inside a GTask thread func).
+ * This function blocks and must be called from a worker thread
+ * (e.g. inside a GTask thread func), or through lc_hooks_run_async().
  *
  * Returns: (transfer full) (nullable): the concatenated stdout of
  *   all commands, or %NULL if no commands ran or all produced

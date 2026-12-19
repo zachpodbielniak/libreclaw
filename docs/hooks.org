@@ -15,6 +15,7 @@ hooks:
   # pre_receive: []
   # post_receive: []
   # post_prompt: []
+  # timeout_seconds: 60   # per command; 0 = no limit (Since 0.43.1)
 #+end_src
 
 If the =hooks:= section is missing or has =enabled: false=, no hooks fire.
@@ -84,7 +85,8 @@ hooks:
 
 *** Execution context
 - =session_start=, =pre_prompt=, =post_prompt=, and =compaction= run in a *GTask worker thread* inside the session. Blocking is safe.
-- =pre_receive= and =post_receive= run on the *main thread* in the =on_message_received= signal handler. Keep these commands fast to avoid blocking the event loop.
+- =pre_receive=, =post_receive= and =guardian= run on a *GTask worker thread* too, never the main loop (=post_receive= and =guardian= since 0.43.1, VENTURE #712: they ran with =g_spawn_sync()= in the inbound handler, so a slow hook stalled every channel, timer and the API until it exited).  A slow hook delays only its own message --- and, for =post_receive=, the later messages of the same session: they are released in the order they arrived, never overtaking one whose hooks are still running.  =guardian= is fire-and-forget; its stdout is ignored.
+- *Every command has a deadline*: =hooks.timeout_seconds= (default 60, =0= for none; Since 0.43.1).  A command still running then is killed with its whole process group --- a backgrounded child holding stdout would otherwise keep the read open --- logged as a warning, and counted as failed: its output is not used.  Without it a hung =post_receive= hook would hold its session for ever.
 
 *** Processing flow
 #+begin_example
@@ -144,7 +146,8 @@ Every hook command receives the following environment variables (in addition to 
 Nullable means the variable is omitted (not set) when the value is not available for the given hook point.
 
 ** Error Handling
-- Commands that fail (non-zero exit code or spawn error) are logged as warnings but *do not abort* the remaining commands or the pipeline.
+- Commands that fail (non-zero exit code, spawn error, or killed at =timeout_seconds=) are logged but *do not abort* the remaining commands or the pipeline.
+- A hook's stdin is at end of file and its stderr is discarded.
 - Failed commands do not contribute stdout to the output.
 - If all commands produce empty output, the hook has no effect (no augmentation of the prompt/body/response).
 
@@ -195,7 +198,8 @@ The hooks system is implemented by the =LcHooks= boxed type (=src/hooks/lc-hooks
 - =lc_hooks_set_commands(hooks, point, commands)= - Set commands for a point
 - =lc_hooks_get_commands(hooks, point)= - Get commands for a point
 - =lc_hooks_has_commands(hooks, point)= - Check if any commands are set
-- =lc_hooks_run(hooks, point, channel, room, sender, session, body, prev_tokens, curr_tokens)= - Execute all commands for a hook point and return concatenated stdout
+- =lc_hooks_run(hooks, point, channel, room, sender, session, body, prev_tokens, curr_tokens)= - Execute all commands for a hook point and return concatenated stdout.  Blocks: call it on a worker, or use =lc_hooks_run_async()=
+- =lc_hooks_set_timeout_seconds()= / =lc_hooks_get_timeout_seconds()= - The per-command deadline (=LC_HOOKS_DEFAULT_TIMEOUT_SECONDS=, 60; Since 0.43.1)
 
 *** Config integration
 - =lc_config_get_hooks(config)= - Returns parsed =LcHooks *= from config (cached, returns same pointer on repeated calls). Returns =NULL= if hooks are not configured or not enabled.
