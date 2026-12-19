@@ -1541,6 +1541,211 @@ test_send_attachments_in_order(void)
     fx_free(fx);
 }
 
+/* ========================================================================= */
+/* Threads (VENTURE #723)                                                    */
+/* ========================================================================= */
+
+/*
+ * The content of a message @sender writes in the thread under @root.
+ * @latest is the thread's latest event, named as the m.in_reply_to an
+ * unthreaded client shows; @falling_back says whether that reply is only
+ * the fallback (Element's ordinary thread message) or a real reply.
+ */
+static gchar *
+thread_content(
+    const gchar *body,
+    const gchar *root,
+    const gchar *latest,
+    gboolean     falling_back
+){
+    return g_strdup_printf(
+        "{\"msgtype\":\"m.text\",\"body\":\"%s\","
+        "\"m.relates_to\":{\"rel_type\":\"m.thread\",\"event_id\":\"%s\","
+        "\"is_falling_back\":%s,"
+        "\"m.in_reply_to\":{\"event_id\":\"%s\"}}}",
+        body, root, falling_back ? "true" : "false", latest);
+}
+
+/* Asserts that @content is a reply to @answered inside @root's thread. */
+static void
+assert_in_thread(
+    JsonObject  *content,
+    const gchar *root,
+    const gchar *answered
+){
+    JsonObject *relates;
+
+    g_assert_true(json_object_has_member(content, "m.relates_to"));
+    relates = json_object_get_object_member(content, "m.relates_to");
+    g_assert_cmpstr(json_object_get_string_member_with_default(
+                        relates, "rel_type", NULL), ==, "m.thread");
+    g_assert_cmpstr(json_object_get_string_member_with_default(
+                        relates, "event_id", NULL), ==, root);
+    g_assert_true(json_object_has_member(relates, "is_falling_back"));
+    g_assert_true(json_object_get_boolean_member(relates, "is_falling_back"));
+    g_assert_cmpstr(json_object_get_string_member_with_default(
+                        json_object_get_object_member(relates,
+                                                      "m.in_reply_to"),
+                        "event_id", NULL), ==, answered);
+}
+
+/*
+ * A message written in a thread carries the thread's root, apart from
+ * the event its reply is anchored to (its own id, even where nothing
+ * needs a mention).  Element's m.in_reply_to fallback is not a quote:
+ * no reply context is fetched for it.  A real reply inside the thread
+ * still gets its context.  A message outside any thread has no root.
+ */
+static void
+test_thread_inbound(void)
+{
+    Fx *fx = plain_fx(FALSE);
+    g_autofree gchar *root = NULL;
+    g_autofree gchar *in_thread = NULL;
+    g_autofree gchar *quoting = NULL;
+    g_autofree gchar *content = NULL;
+
+    root = push_text(fx, ROOM, CAROL, "the root words");
+    PUMP_UNTIL(fx->msgs->len == 1);
+    g_assert_null(lc_inbound_message_get_thread_root(msg_at(fx, 0)));
+    g_assert_null(lc_inbound_message_get_thread_id(msg_at(fx, 0)));
+
+    content = thread_content("in the thread", root, root, TRUE);
+    in_thread = push_event(fx, ROOM, ALICE, "m.room.message", content);
+    PUMP_UNTIL(fx->msgs->len == 2);
+    g_assert_cmpstr(lc_inbound_message_get_thread_root(msg_at(fx, 1)), ==,
+                    root);
+    g_assert_cmpstr(lc_inbound_message_get_thread_id(msg_at(fx, 1)), ==,
+                    in_thread);
+    g_assert_cmpstr(lc_inbound_message_get_body(msg_at(fx, 1)), ==,
+                    "in the thread");
+    /* Shares the room's session by default. */
+    g_assert_null(lc_inbound_message_get_session_room(msg_at(fx, 1)));
+
+    /* A real reply inside the thread: quoted like any reply. */
+    g_free(content);
+    content = thread_content("quoting it", root, in_thread, FALSE);
+    quoting = push_event(fx, ROOM, ALICE, "m.room.message", content);
+    PUMP_UNTIL(fx->msgs->len == 3);
+    g_assert_cmpstr(lc_inbound_message_get_thread_root(msg_at(fx, 2)), ==,
+                    root);
+    g_assert_cmpstr(lc_inbound_message_get_body(msg_at(fx, 2)), ==,
+                    "[reply to Alice Liddell: in the thread]\n\nquoting it");
+
+    /* channels.matrix.thread_sessions: the thread keys its session. */
+    lc_matrix_glib_channel_set_thread_sessions(fx->bot, TRUE);
+    g_free(content);
+    content = thread_content("own session", root, quoting, TRUE);
+    g_free(push_event(fx, ROOM, ALICE, "m.room.message", content));
+    PUMP_UNTIL(fx->msgs->len == 4);
+    {
+        g_autofree gchar *keyed = g_strdup_printf("%s/%s", ROOM, root);
+
+        g_assert_cmpstr(lc_inbound_message_get_session_room(msg_at(fx, 3)),
+                        ==, keyed);
+    }
+    fx_free(fx);
+}
+
+/* require_mention judges a thread message exactly as a room message. */
+static void
+test_thread_require_mention(void)
+{
+    Fx *fx = plain_fx(TRUE);
+    g_autofree gchar *root = NULL;
+    g_autofree gchar *content = NULL;
+    g_autofree gchar *named = NULL;
+
+    root = push_text(fx, ROOM, CAROL, "@bot start here");
+    PUMP_UNTIL(fx->msgs->len == 1);
+
+    content = thread_content("not addressed", root, root, TRUE);
+    g_free(push_event(fx, ROOM, ALICE, "m.room.message", content));
+    g_free(content);
+    content = thread_content("@bot addressed", root, root, TRUE);
+    named = push_event(fx, ROOM, ALICE, "m.room.message", content);
+    PUMP_UNTIL(fx->msgs->len == 2);
+    pump_for(200);
+    g_assert_cmpuint(fx->msgs->len, ==, 2);
+    g_assert_cmpstr(lc_inbound_message_get_body(msg_at(fx, 1)), ==,
+                    "@bot addressed");
+    g_assert_cmpstr(lc_inbound_message_get_thread_root(msg_at(fx, 1)), ==,
+                    root);
+    g_assert_cmpstr(lc_inbound_message_get_thread_id(msg_at(fx, 1)), ==,
+                    named);
+    fx_free(fx);
+}
+
+/*
+ * The answer to a message written in a thread goes into the thread, per
+ * the spec's threading rules -- the words and any file sent with them.
+ * An answer to a message outside a thread is the plain reply it was.
+ */
+static void
+test_thread_outbound(void)
+{
+    Fx *fx = plain_fx(FALSE);
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *root = NULL;
+    g_autofree gchar *content = NULL;
+    g_autofree gchar *in_thread = NULL;
+    LcOutboundMessage *out;
+    JsonObject *relates;
+    JsonArray *events;
+    guint n;
+
+    root = push_text(fx, ROOM, CAROL, "the root words");
+    PUMP_UNTIL(fx->msgs->len == 1);
+    content = thread_content("in the thread", root, root, TRUE);
+    in_thread = push_event(fx, ROOM, ALICE, "m.room.message", content);
+    PUMP_UNTIL(fx->msgs->len == 2);
+
+    out = lc_outbound_message_new(
+        "matrix", ROOM, NULL, "answered in the thread", NULL,
+        lc_inbound_message_get_thread_id(msg_at(fx, 1)));
+    g_assert_true(bot_send(fx, out, &error));
+    g_assert_no_error(error);
+    lc_outbound_message_free(out);
+    assert_in_thread(content_of(last_from(fx, ROOM, BOT)), root, in_thread);
+
+    /* A file sent with the answer goes into the thread too. */
+    out = lc_outbound_message_new("matrix", ROOM, NULL, "with a file", NULL,
+                                  in_thread);
+    {
+        g_autofree gchar *path = attachment_file(fx, "notes.txt", 'n', 16);
+        LcAttachment *att = lc_attachment_new(LC_ATTACHMENT_KIND_FILE,
+                                              "notes.txt", "text/plain",
+                                              NULL, path, 16);
+
+        lc_outbound_message_add_attachment(out, att);
+        lc_attachment_free(att);
+    }
+    g_assert_true(bot_send(fx, out, &error));
+    g_assert_no_error(error);
+    lc_outbound_message_free(out);
+    events = e2ee_array(room_of(fx, ROOM), "events");
+    n = json_array_get_length(events);
+    assert_in_thread(content_of(json_array_get_object_element(events, n - 2)),
+                     root, in_thread);
+    assert_in_thread(content_of(json_array_get_object_element(events, n - 1)),
+                     root, in_thread);
+
+    /* Outside a thread: m.in_reply_to alone, as before. */
+    out = lc_outbound_message_new("matrix", ROOM, NULL, "plain reply", NULL,
+                                  root);
+    g_assert_true(bot_send(fx, out, &error));
+    g_assert_no_error(error);
+    lc_outbound_message_free(out);
+    relates = json_object_get_object_member(
+        content_of(last_from(fx, ROOM, BOT)), "m.relates_to");
+    g_assert_cmpuint(json_object_get_size(relates), ==, 1);
+    g_assert_cmpstr(json_object_get_string_member(
+                        json_object_get_object_member(relates,
+                                                      "m.in_reply_to"),
+                        "event_id"), ==, root);
+    fx_free(fx);
+}
+
 /* A failed upload fails the send, and the words are not posted. */
 static void
 test_send_upload_failure_aborts(void)
@@ -2243,6 +2448,51 @@ test_e2ee_send(void)
     last = last_event(e->alice);
     body = body_of_decrypted(last);
     g_assert_cmpstr(body, ==, "only you can read this");
+    enc_fx_free(e);
+}
+
+/*
+ * An encrypted room (#723): the thread relation of Alice's message is
+ * read from what the bot decrypted, and the bot's answer goes into the
+ * thread with the relation in the clear, where the server can thread
+ * it, while the words stay in the ciphertext.
+ */
+static void
+test_e2ee_thread(void)
+{
+    EncFx *e = enc_fx_new();
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *content = NULL;
+    const gchar *root;
+    const gchar *asked;
+    LcOutboundMessage *out;
+    JsonObject *stored;
+
+    alice_send(e, "{\"msgtype\":\"m.text\",\"body\":\"@bot a root\"}");
+    PUMP_UNTIL(e->fx->msgs->len == 1);
+    root = lc_inbound_message_get_message_id(msg_at(e->fx, 0));
+    g_assert_null(lc_inbound_message_get_thread_root(msg_at(e->fx, 0)));
+
+    content = thread_content("@bot in the thread", root, root, TRUE);
+    alice_send(e, content);
+    PUMP_UNTIL(e->fx->msgs->len == 2);
+    g_assert_cmpstr(lc_inbound_message_get_thread_root(msg_at(e->fx, 1)), ==,
+                    root);
+    asked = lc_inbound_message_get_thread_id(msg_at(e->fx, 1));
+    g_assert_cmpstr(asked, ==,
+                    lc_inbound_message_get_message_id(msg_at(e->fx, 1)));
+
+    out = lc_outbound_message_new("matrix", E2EE_ROOM, NULL,
+                                  "a secret answer", NULL, asked);
+    g_assert_true(bot_send(e->fx, out, &error));
+    g_assert_no_error(error);
+    lc_outbound_message_free(out);
+
+    stored = last_from(e->fx, E2EE_ROOM, BOT);
+    g_assert_cmpstr(json_object_get_string_member(stored, "type"), ==,
+                    "m.room.encrypted");
+    g_assert_false(json_object_has_member(content_of(stored), "body"));
+    assert_in_thread(content_of(stored), root, asked);
     enc_fx_free(e);
 }
 
@@ -7581,6 +7831,10 @@ main(int argc, char *argv[])
     g_test_add_func("/mg-channel/reply-context/dispose-with-fetch-in-flight",
                     test_dispose_with_fetch_in_flight);
     g_test_add_func("/mg-channel/send/text-shape", test_send_text_shape);
+    g_test_add_func("/mg-channel/thread/inbound", test_thread_inbound);
+    g_test_add_func("/mg-channel/thread/require-mention",
+                    test_thread_require_mention);
+    g_test_add_func("/mg-channel/thread/outbound", test_thread_outbound);
     g_test_add_func("/mg-channel/send/refusals", test_send_refusals);
     g_test_add_func("/mg-channel/send/attachments-in-order",
                     test_send_attachments_in_order);
@@ -7607,6 +7861,7 @@ main(int argc, char *argv[])
     g_test_add_func("/mg-channel/e2ee/receive-and-mention",
                     test_e2ee_receive_and_mention);
     g_test_add_func("/mg-channel/e2ee/send", test_e2ee_send);
+    g_test_add_func("/mg-channel/e2ee/thread", test_e2ee_thread);
     g_test_add_func("/mg-channel/e2ee/late-key", test_e2ee_late_key);
     g_test_add_func("/mg-channel/e2ee/key-never-comes",
                     test_e2ee_key_never_comes);

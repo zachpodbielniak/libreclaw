@@ -39,6 +39,7 @@ struct _LcInboundMessage
     gchar     *task_cgroup;
     gchar     *session_dir; /* the room's own directory (Since 0.34.0) */
     gchar     *session_room; /* the room the session is keyed by (Since 0.43.0) */
+    gchar     *thread_root;  /* the Matrix thread's root event (Since 0.44.0) */
     gint64     timestamp;
     GPtrArray *attachments;
     gint       ref_count;
@@ -110,6 +111,7 @@ lc_inbound_message_copy(const LcInboundMessage *msg)
     copy->task_cgroup = g_strdup(msg->task_cgroup);
     copy->session_dir = g_strdup(msg->session_dir);
     copy->session_room = g_strdup(msg->session_room);
+    copy->thread_root = g_strdup(msg->thread_root);
 
     return copy;
 }
@@ -134,6 +136,7 @@ lc_inbound_message_free(LcInboundMessage *msg)
     g_free(msg->task_cgroup);
     g_free(msg->session_dir);
     g_free(msg->session_room);
+    g_free(msg->thread_root);
     g_ptr_array_unref(msg->attachments);
     g_free(msg);
 }
@@ -378,6 +381,31 @@ lc_inbound_message_get_session_room(const LcInboundMessage *msg)
 {
     g_return_val_if_fail(msg != NULL, NULL);
     return msg->session_room;
+}
+
+/*
+ * lc_inbound_message_set_thread_root:
+ * @msg: an #LcInboundMessage
+ * @thread_root: (nullable): the thread's root event id
+ *
+ * See the header.  Stored as given; an empty string is %NULL.
+ */
+void
+lc_inbound_message_set_thread_root(LcInboundMessage *msg,
+                                   const gchar      *thread_root)
+{
+    g_return_if_fail(msg != NULL);
+
+    g_free(msg->thread_root);
+    msg->thread_root = (thread_root != NULL && thread_root[0] != '\0')
+        ? g_strdup(thread_root) : NULL;
+}
+
+const gchar *
+lc_inbound_message_get_thread_root(const LcInboundMessage *msg)
+{
+    g_return_val_if_fail(msg != NULL, NULL);
+    return msg->thread_root;
 }
 
 /*

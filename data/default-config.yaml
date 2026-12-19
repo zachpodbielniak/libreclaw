@@ -504,6 +504,13 @@ channels:
     # (because those rooms already have an implicit context — every
     # message is directed at the bot, so threading adds no clarity).
 
+    # Threads (Since 0.44.0, matrix-glib backend only): a message
+    # written in a Matrix thread is always answered in that thread.
+    # thread_sessions: false shares the room's session with the thread;
+    # true gives each thread a session of its own (keyed on the room and
+    # the thread's root).  No effect under routing_mode: agent.
+    # thread_sessions: false
+
     # useful for DMs
     # allowed_without_mention:
     #   - "!<id>:matrix.example.com"

@@ -81,6 +81,23 @@ void lc_matrix_glib_channel_set_max_bot_replies(LcMatrixGlibChannel *self,
                                                 guint                max);
 void lc_matrix_glib_channel_set_require_mention(LcMatrixGlibChannel *self,
                                                 gboolean             require);
+
+/**
+ * lc_matrix_glib_channel_set_thread_sessions:
+ * @self: an #LcMatrixGlibChannel
+ * @thread_sessions: %TRUE to give each Matrix thread a session of its own
+ *
+ * `channels.matrix.thread_sessions`.  Off (the default), a message
+ * written in a thread shares its room's session and only its answer goes
+ * into the thread.  On, the message's session room is the room with the
+ * thread's root appended (lc_inbound_message_set_session_room()), so each
+ * thread is a conversation of its own.  No effect under
+ * `routing_mode: agent`, which keys on nothing but the channel.
+ *
+ * Since: 0.44.0
+ */
+void lc_matrix_glib_channel_set_thread_sessions(LcMatrixGlibChannel *self,
+                                                gboolean thread_sessions);
 void lc_matrix_glib_channel_set_reply_context_limit(LcMatrixGlibChannel *self,
                                                     gsize                limit);
 void lc_matrix_glib_channel_set_access_token_file(LcMatrixGlibChannel *self,

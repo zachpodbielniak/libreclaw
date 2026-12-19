@@ -127,6 +127,7 @@ struct _LcMatrixGlibChannel
     gchar               *access_token_file;
     gchar               *device_id;
     gboolean             require_mention;
+    gboolean             thread_sessions;  /* a thread keys its own session */
     GStrv                rooms;
     GStrv                allowed_without_mention;
     GStrv                bot_users;
@@ -208,6 +209,10 @@ struct _LcMatrixGlibChannel
     GHashTable          *own_messages;
     /* event id -> GHashTable set of "key\x1fsender" last seen on it. */
     GHashTable          *reaction_seen;
+    /* event id of a message handed on -> its m.thread root (#723).  The
+     * reply names the event it answers, never the thread, so the send
+     * finds the thread here. */
+    GHashTable          *thread_roots;
 
     /* Sends not finished yet: SendJob. */
     GList               *sends;
@@ -810,6 +815,7 @@ struct _InItem {
     gboolean             trusted;     /* the sender is authenticated */
     gchar               *body;
     gboolean             use_reply_to;
+    gchar               *thread_root; /* m.thread root, or NULL (#723) */
     gint64               ts;
     gchar               *reply_context;
 
@@ -867,6 +873,7 @@ in_item_free(InItem *item)
     g_free(item->sender_name);
     g_free(item->body);
     g_free(item->reply_context);
+    g_free(item->thread_root);
     g_free(item->media_filename);
     g_free(item->media_mime);
     g_free(item->media_url);
@@ -1718,6 +1725,45 @@ media_prepare(
 /* ------------------------------------------------------------------------- */
 
 /*
+ * relation_thread_root:
+ *
+ * The thread root @relates names when it is an m.thread relation
+ * (`rel_type: m.thread`, `event_id: <root>`), or NULL.  Borrowed from
+ * @relates.
+ */
+static const gchar *
+relation_thread_root(JsonObject *relates)
+{
+    const gchar *root;
+
+    if (relates == NULL ||
+        g_strcmp0(json_object_get_string_member_with_default(
+                      relates, "rel_type", NULL), "m.thread") != 0)
+        return NULL;
+    if (!json_object_has_member(relates, "event_id") ||
+        !JSON_NODE_HOLDS_VALUE(json_object_get_member(relates, "event_id")) ||
+        json_node_get_value_type(json_object_get_member(relates, "event_id"))
+            != G_TYPE_STRING)
+        return NULL;
+    root = json_object_get_string_member(relates, "event_id");
+    return root != NULL && root[0] == '$' ? root : NULL;
+}
+
+/* Whether @relates says its m.in_reply_to is only a thread fallback. */
+static gboolean
+relation_is_falling_back(JsonObject *relates)
+{
+    JsonNode *node;
+
+    if (!json_object_has_member(relates, "is_falling_back"))
+        return FALSE;
+    node = json_object_get_member(relates, "is_falling_back");
+    return JSON_NODE_HOLDS_VALUE(node) &&
+           json_node_get_value_type(node) == G_TYPE_BOOLEAN &&
+           json_node_get_boolean(node);
+}
+
+/*
  * in_filter:
  *
  * The libsoup channel's filters, on what a reader sees.  Returns FALSE
@@ -1738,6 +1784,8 @@ in_filter(
     const gchar *body;
     const gchar *mention_body;
     const gchar *replied_id = NULL;
+    const gchar *thread_root = NULL;
+    gboolean has_reply = FALSE;
     const gchar *why;
     const gchar *root;
     EventTrust trust;
@@ -1847,7 +1895,18 @@ in_filter(
                                                         "m.in_reply_to");
             replied_id = json_object_get_string_member_with_default(
                 in_reply_to, "event_id", NULL);
+            has_reply = replied_id != NULL;
         }
+        thread_root = relation_thread_root(relates);
+
+        /*
+         * In a thread, an m.in_reply_to marked is_falling_back is there
+         * for clients that do not show threads: it names the thread's
+         * latest event, which the person did not choose to quote.  Only
+         * a real reply inside the thread fetches its context.
+         */
+        if (thread_root != NULL && relation_is_falling_back(relates))
+            replied_id = NULL;
     }
 
     /* A quoted fallback naming the bot is not a mention of it. */
@@ -1870,9 +1929,19 @@ in_filter(
     item->sender      = g_strdup(sender);
     item->sender_name = g_strdup(member_name(room, sender));
     item->trusted     = trust == EVENT_TRUSTED;
-    item->body        = g_strdup(replied_id != NULL
+    item->body        = g_strdup(has_reply
                                  ? strip_reply_fallback(body) : body);
     item->ts          = matrix_event_get_origin_server_ts(item->event) / 1000;
+
+    /*
+     * Written in a thread (#723): answered in it.  The reply is anchored
+     * to this event, in a DM as much as in a group room, because the
+     * send finds the thread from the event it answers.
+     */
+    if (thread_root != NULL) {
+        item->thread_root  = g_strdup(thread_root);
+        item->use_reply_to = matrix_event_get_event_id(item->event) != NULL;
+    }
 
     /* Answered: counted now, in the room's order. */
     admit_sender(self, item->room_id, sender, TRUE);
@@ -1933,9 +2002,29 @@ in_deliver(
     /* Only an authenticated sender may be granted anything (#589). */
     lc_inbound_message_set_sender_trusted(msg, item->trusted);
 
-    /* A replacement room carries on the replaced room's session (#478). */
-    lc_inbound_message_set_session_room(msg,
-                                        upgrade_root(self, item->room_id));
+    /*
+     * A replacement room carries on the replaced room's session (#478).
+     * A thread shares its room's session unless thread_sessions keys it
+     * on the thread (#723): the room part is still the channel's own.
+     */
+    if (item->thread_root != NULL && self->thread_sessions) {
+        const gchar *base = upgrade_root(self, item->room_id);
+        g_autofree gchar *keyed = g_strdup_printf(
+            "%s/%s", base != NULL ? base : item->room_id, item->thread_root);
+
+        lc_inbound_message_set_session_room(msg, keyed);
+    } else {
+        lc_inbound_message_set_session_room(msg,
+                                            upgrade_root(self, item->room_id));
+    }
+
+    /* The thread it was written in (#723), remembered for the reply. */
+    lc_inbound_message_set_thread_root(msg, item->thread_root);
+    if (item->thread_root != NULL && event_id != NULL) {
+        map_bound(self->thread_roots);
+        g_hash_table_replace(self->thread_roots, g_strdup(event_id),
+                             g_strdup(item->thread_root));
+    }
 
     /* Where the quote ends, stated, never searched for (#707). */
     lc_inbound_message_set_reply_context_length(
@@ -3475,6 +3564,42 @@ send_job_wait(
 }
 
 /*
+ * thread_relation:
+ *
+ * The m.relates_to for a message answering @answered inside its thread
+ * (#723), or NULL when @answered was not written in one (or is not
+ * remembered).  Per the spec's threading rules: the root in event_id,
+ * and the event answered as an m.in_reply_to that is only a fallback
+ * for clients without threads.  It stays in the clear in an encrypted
+ * room; matrix-glib's send queue keeps m.relates_to outside the
+ * ciphertext.  Returns: (transfer full) (nullable).
+ */
+static JsonObject *
+thread_relation(
+    LcMatrixGlibChannel *self,
+    const gchar         *answered
+){
+    const gchar *root;
+    JsonObject *relates;
+    JsonObject *reply;
+
+    if (answered == NULL || answered[0] == '\0')
+        return NULL;
+    root = g_hash_table_lookup(self->thread_roots, answered);
+    if (root == NULL)
+        return NULL;
+
+    relates = json_object_new();
+    json_object_set_string_member(relates, "rel_type", "m.thread");
+    json_object_set_string_member(relates, "event_id", root);
+    json_object_set_boolean_member(relates, "is_falling_back", TRUE);
+    reply = json_object_new();
+    json_object_set_string_member(reply, "event_id", answered);
+    json_object_set_object_member(relates, "m.in_reply_to", reply);
+    return relates;
+}
+
+/*
  * build_text_content:
  *
  * The m.text content, exactly as the libsoup channel builds it: speech
@@ -3489,6 +3614,7 @@ build_text_content(
     LcOutboundMessage   *msg
 ){
     JsonObject *content;
+    JsonObject *relates;
     const gchar *body;
     const gchar *html;
     const gchar *thread_id;
@@ -3552,10 +3678,13 @@ build_text_content(
         json_object_set_object_member(content, "m.mentions", m);
     }
 
-    if (thread_id != NULL && thread_id[0] != '\0') {
-        JsonObject *relates = json_object_new();
+    relates = thread_relation(self, thread_id);
+    if (relates != NULL) {
+        json_object_set_object_member(content, "m.relates_to", relates);
+    } else if (thread_id != NULL && thread_id[0] != '\0') {
         JsonObject *reply = json_object_new();
 
+        relates = json_object_new();
         json_object_set_string_member(reply, "event_id", thread_id);
         json_object_set_object_member(relates, "m.in_reply_to", reply);
         json_object_set_object_member(content, "m.relates_to", relates);
@@ -3599,6 +3728,7 @@ send_media_event(
     g_autoptr(JsonObject) content = json_object_new();
     g_autoptr(GError) error = NULL;
     JsonObject *info = json_object_new();
+    JsonObject *relates;
     const gchar *filename;
     const gchar *mime;
     MatrixEvent *echo;
@@ -3622,6 +3752,12 @@ send_media_event(
     if (size > 0)
         json_object_set_int_member(info, "size", (gint64)size);
     json_object_set_object_member(content, "info", info);
+
+    /* A file sent with a reply in a thread goes into the thread too. */
+    relates = thread_relation(job->self,
+                              lc_outbound_message_get_thread_id(job->msg));
+    if (relates != NULL)
+        json_object_set_object_member(content, "m.relates_to", relates);
 
     echo = matrix_room_send_event(job->room, "m.room.message", content,
                                   &error);
@@ -6609,6 +6745,7 @@ lc_matrix_glib_channel_finalize(GObject *object)
     g_free(self->refused_path);
     g_hash_table_unref(self->own_messages);
     g_hash_table_unref(self->reaction_seen);
+    g_hash_table_unref(self->thread_roots);
     g_hash_table_unref(self->flows);
     g_hash_table_unref(self->refused_ended);
     g_queue_clear_full(&self->refused_order, g_free);
@@ -6665,6 +6802,8 @@ lc_matrix_glib_channel_init(LcMatrixGlibChannel *self)
     self->reaction_seen = g_hash_table_new_full(
         g_str_hash, g_str_equal, g_free,
         (GDestroyNotify)g_hash_table_unref);
+    self->thread_roots = g_hash_table_new_full(g_str_hash, g_str_equal,
+                                               g_free, g_free);
     self->flows = g_hash_table_new_full(g_str_hash, g_str_equal, NULL,
                                         verify_flow_free);
     self->refused_ended = g_hash_table_new_full(g_str_hash, g_str_equal,
@@ -6838,6 +6977,15 @@ lc_matrix_glib_channel_set_require_mention(
 ){
     g_return_if_fail(LC_IS_MATRIX_GLIB_CHANNEL(self));
     self->require_mention = require;
+}
+
+void
+lc_matrix_glib_channel_set_thread_sessions(
+    LcMatrixGlibChannel *self,
+    gboolean             thread_sessions
+){
+    g_return_if_fail(LC_IS_MATRIX_GLIB_CHANNEL(self));
+    self->thread_sessions = thread_sessions;
 }
 
 void
@@ -7096,6 +7244,8 @@ backend_apply_config(
 
     self->require_mention = lc_config_get_channel_boolean(
         config, "matrix", "require_mention", TRUE);
+    self->thread_sessions = lc_config_get_channel_boolean(
+        config, "matrix", "thread_sessions", FALSE);
     rooms = lc_matrix_backend_config_room_ids(config);
     set_strv(&self->rooms, (const gchar *const *)rooms);
     set_strv(&self->allowed_without_mention,

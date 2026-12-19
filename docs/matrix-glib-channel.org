@@ -68,6 +68,7 @@ All of =channels.matrix= keeps its meaning ([[file:configuration.org::*=channels
 | =encryption_verify_allow_plaintext= | =true=, =false= | =false= | Whether a verification message no Olm or Megolm session ties to a device (plaintext to-device, an unencrypted room) may move a flow (VENTURE #595; matrix-glib v0.22.3 =MatrixCryptoMachine:verification-allow-plaintext=). Off, such a message is dropped, a request or a cancel excepted: only the flow's own device can answer with a key and a MAC. Turn on only for a client that cannot encrypt its verification messages; the emoji are then the only defence. See [[*Device verification (VENTURE #595)][Device verification]]. |
 | =accept_invites_from= | list of user ids and server names | empty | Whose invites are joined and whose knocks are answered (VENTURE #478). Exact matches only; an entry that is neither a user id nor a server name is refused. See [[*Invites, knocks and room upgrades (VENTURE #478)][Invites, knocks and room upgrades]]. |
 | =device_id= | string | from =/account/whoami= | The device the access token belongs to. Normally not needed. |
+| =thread_sessions= | boolean | =false= | Whether a Matrix thread is a conversation of its own (VENTURE #723, Since 0.44.0). Off: a message written in a thread shares its room's session, and only its answer goes into the thread. On: the session is keyed on the room with the thread's root appended (=ROOM/$ROOT=, the message's session room), so each thread has its own context. No effect under =routing_mode: agent=. Live: read again on a config reload. See [[*Threads (VENTURE #723)][Threads]]. |
 
 With =encryption: true= the agent's state lives in =<state_dir>/agents/<agent.name>/matrix/=, where =state_dir= is =session.persist_dir= (else the configuration file's directory), made absolute (=~= expanded) --- =lc_matrix_glib_crypto_state_location()=, which =matrix-forget= uses too. Without a state directory and an agent name the channel refuses to connect: keys that vanish at every restart make a new device each time, which every member of every room would have to trust again.
 
@@ -169,9 +170,38 @@ The same verdict applies to:
 
 *Plain rooms, and the libsoup channel.* Without encryption there is nothing but the homeserver to say who sent an event, so its word is taken, exactly as before; the libsoup channel (which cannot read encrypted rooms at all) does the same everywhere.  Anybody who can make the homeserver lie can run privileged commands there: use an encrypted room for an agent whose allow lists matter.
 
+** Threads (VENTURE #723)
+
+A message written in a Matrix thread is answered in that thread.
+
+*Inbound.* An event whose =m.relates_to= has =rel_type: m.thread= names its thread's root in =m.relates_to.event_id=; the channel records it on the message (=lc_inbound_message_set_thread_root()=, Since 0.44.0), apart from the thread id, which stays the event the reply is anchored to.  A thread message is always anchored to its own event --- in a DM as much as in a group room --- because the send finds the thread from the event it answers.  The relation is read from the event the filters read, so a decrypted event is parsed the same way as a plain one: matrix-glib keeps =m.relates_to= in the clear on an encrypted event and puts it back into the decrypted content.  Element's =m.in_reply_to= in a thread message carries =is_falling_back: true=: it names the thread's latest event for clients without threads, and the person did not choose to quote it, so no reply context is fetched for it.  A real reply inside a thread (=is_falling_back= absent or false) is quoted like any reply.  The reply fallback is stripped from the body either way.
+
+*Mentions.* =require_mention=, =allowed_without_mention= and the fallback stripping judge a thread message exactly as a room message: a thread message that does not name the agent in a group room is not answered.
+
+*Outbound.* The channel remembers, for each message it handed on from a thread, its root (a bounded map, event id -> root, emptied at 4096 like the other event maps).  A reply whose thread id is such an event is sent with
+
+#+begin_src json
+"m.relates_to": {
+  "rel_type": "m.thread",
+  "event_id": "<root>",
+  "is_falling_back": true,
+  "m.in_reply_to": { "event_id": "<the event answered>" }
+}
+#+end_src
+
+and so is every attachment sent with it.  A reply to anything else keeps the plain =m.in_reply_to=.  Every reply LcApp sends --- the answer and each of its parts, a command's answer, a progress message, a guardian refusal --- carries the inbound message's thread id, so all of them land in the thread.  The channel sends no edits and streams nothing; a reaction (=reply_as_reaction=, the reaction handled for a turn) relates to the event itself, which is in the thread already.  In an encrypted room matrix-glib's send queue keeps =m.relates_to= outside the ciphertext, so the server can thread the event; the words stay encrypted.
+
+*Sessions.* By default a thread shares its room's session: the thread is where the answer goes, not a new context.  =thread_sessions: true= keys each thread on its own: the message's session room (=lc_inbound_message_set_session_room()=) is the room --- or the room an upgrade replaced --- with =/= and the root appended.  The sender picks the thread; the room part is still the channel's own, so a sender reaches only a session in the room the message came from.
+
+*No lookup.* Only an explicit =m.thread= relation counts.  A client without threads that replies to a thread event with a plain =m.in_reply_to= is answered in the main timeline, as it asked: finding the thread would mean fetching the replied-to event, and nothing on the sync path waits for that.  After a restart, or past the map's bound, a reply to a message handed on before is a plain reply.
+
+*The libsoup channel* does none of this: it answers a thread message with a plain =m.in_reply_to= in the main timeline.
+
+Tests: =/mg-channel/thread/inbound= (the root recorded apart from the anchor, no quote for a fallback, a real reply in the thread quoted, =thread_sessions= keying the session), =/mg-channel/thread/require-mention= (an unaddressed thread message dropped, an addressed one answered without its fallback quoted), =/mg-channel/thread/outbound= (the words and an attachment in the thread, a non-thread reply unchanged) and =/mg-channel/e2ee/thread= (a decrypted thread message's root, and the answer's relation in the clear beside the ciphertext).
+
 ** Outbound
 
-Attachments first, one at a time --- loaded, uploaded (encrypted in an encrypted room), posted, and the next one only once that event is =SENT= --- then the =m.text=, built exactly as the libsoup channel builds it (speech tags stripped, mentions resolved against the room into =m.mentions= and pills, =m.in_reply_to= for a smart reply). The caller's task finishes when the text is =SENT=. =upload_deadline_seconds= and the caller's cancellable stop an upload; a disconnect fails every unfinished send once. matrix-glib's send queue retries a dropped connection and a 5xx, and never sends plaintext to an encrypted room.
+Attachments first, one at a time --- loaded, uploaded (encrypted in an encrypted room), posted, and the next one only once that event is =SENT= --- then the =m.text=, built exactly as the libsoup channel builds it (speech tags stripped, mentions resolved against the room into =m.mentions= and pills, =m.in_reply_to= for a smart reply) --- except that an answer to a message written in a thread goes into the thread (see [[*Threads (VENTURE #723)][Threads]]). The caller's task finishes when the text is =SENT=. =upload_deadline_seconds= and the caller's cancellable stop an upload; a disconnect fails every unfinished send once. matrix-glib's send queue retries a dropped connection and a 5xx, and never sends plaintext to an encrypted room.
 
 * Creating rooms (VENTURE #478, Since 0.43.0)
 

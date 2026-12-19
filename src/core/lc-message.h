@@ -152,7 +152,12 @@ const gchar * lc_inbound_message_get_session_peer(const LcInboundMessage *msg);
  *
  * It affects routing only, like session_peer.  Set by a channel from
  * state the homeserver vouches for (an m.room.tombstone), never from
- * anything a sender typed.
+ * anything a sender typed -- with one bounded exception: under
+ * `channels.matrix.thread_sessions` (Since 0.44.0) the matrix-glib
+ * channel appends a thread's root, `ROOM/$ROOT`, to the room it would
+ * otherwise set.  The sender chooses the thread, but the room part is
+ * still the channel's own, so a sender can reach only a session in a
+ * room the message came from.
  *
  * Since: 0.43.0
  */
@@ -169,6 +174,39 @@ void          lc_inbound_message_set_session_room(LcInboundMessage *msg,
  * Since: 0.43.0
  */
 const gchar * lc_inbound_message_get_session_room(const LcInboundMessage *msg);
+
+/**
+ * lc_inbound_message_set_thread_root:
+ * @msg: an #LcInboundMessage
+ * @thread_root: (nullable): the event id of the thread's root, or %NULL
+ *   for a message that is not in a thread
+ *
+ * Records the thread a message was written in, separately from the
+ * thread id (the event a reply is anchored to).  A Matrix event whose
+ * `m.relates_to` has `rel_type: m.thread` names its thread's root in
+ * `m.relates_to.event_id`; the matrix-glib channel sets it here, and
+ * answers a message that has one inside the same thread.
+ *
+ * It does not affect routing: a thread shares its room's session unless
+ * the channel is configured otherwise (`channels.matrix.thread_sessions`,
+ * which keys the session on the thread through
+ * lc_inbound_message_set_session_room()).
+ *
+ * Since: 0.44.0
+ */
+void          lc_inbound_message_set_thread_root(LcInboundMessage *msg,
+                                                 const gchar      *thread_root);
+
+/**
+ * lc_inbound_message_get_thread_root:
+ * @msg: an #LcInboundMessage
+ *
+ * Returns: (transfer none) (nullable): the root set with
+ *   lc_inbound_message_set_thread_root(), or %NULL
+ *
+ * Since: 0.44.0
+ */
+const gchar * lc_inbound_message_get_thread_root(const LcInboundMessage *msg);
 
 /**
  * lc_inbound_message_set_session_key:
