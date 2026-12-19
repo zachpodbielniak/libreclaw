@@ -95,6 +95,14 @@ GPtrArray *   lc_inbound_message_get_attachments(const LcInboundMessage *msg);
  * goes through here so the next field survives every stage without
  * every stage learning about it.
  *
+ * The stated reply-context length (where the sender's own text starts)
+ * follows the rewrite and never moves forward into quote bytes (VENTURE
+ * #711): kept when @body starts with the same head; grown by what was
+ * prepended when @body ends with the whole old body; the whole of @body
+ * when the old head held a quote and neither holds (nothing in @body is
+ * known to be the sender's).  See
+ * lc_inbound_message_set_reply_context_length().
+ *
  * Returns: (transfer full): a new #LcInboundMessage
  */
 LcInboundMessage * lc_inbound_message_with_body(const LcInboundMessage *msg,
@@ -475,9 +483,11 @@ gboolean      lc_inbound_message_get_sender_trusted(const LcInboundMessage *msg)
  * would end the quote early and turn the rest into a command from the
  * person who replied.  A channel that builds such a prefix must call
  * this -- with 0 when it built none -- and lc_app_skip_reply_context_of()
- * then never parses the body.  Copies keep it;
- * lc_inbound_message_with_body() keeps it only while the new body
- * starts with the same prefix, and states 0 otherwise.
+ * then never parses the body.  Copies keep it.  After
+ * lc_inbound_message_with_body() it is the length of everything in front
+ * of the sender's own text -- the quote plus whatever a hook, a skill or
+ * the guardian prepended -- and a rewrite that hides where that text is
+ * makes it the whole body, never 0 (VENTURE #711).
  *
  * Since: 0.43.0
  */

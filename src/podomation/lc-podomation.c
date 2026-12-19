@@ -700,14 +700,15 @@ lc_podomation_filter_inbound(LcPodomation           *self,
 
 	case LC_POD_VERDICT_MODIFY:
 		g_info("Podomation modified inbound message body");
-		result = lc_inbound_message_new(
-			lc_inbound_message_get_channel_id(msg),
-			lc_inbound_message_get_sender_id(msg),
-			lc_inbound_message_get_sender_name(msg),
-			lc_inbound_message_get_room_id(msg),
-			lc_inbound_message_get_thread_id(msg),
-			ctx->modified_body,
-			lc_inbound_message_get_timestamp(msg));
+		/*
+		 * Derived, never rebuilt: a new message would be trusted, allow
+		 * $OVERRIDE and state no reply quote.  with_body() keeps the
+		 * sender's trust, overrides_allowed, attachments and session
+		 * fields, and never widens what counts as the sender's own text
+		 * (VENTURE #711).
+		 */
+		result = lc_inbound_message_with_body(
+			msg, ctx->modified_body != NULL ? ctx->modified_body : "");
 		break;
 
 	case LC_POD_VERDICT_ALLOW:

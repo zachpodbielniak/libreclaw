@@ -219,15 +219,43 @@ lc_inbound_message_with_body(const LcInboundMessage *msg,
     derived->body = g_strdup(body);
 
     /*
-     * The quote keeps its length only if the new body still starts with
-     * the very same prefix bytes.  Otherwise there is no quote at the
-     * head any more -- and still a stated one (length 0): the body is
-     * never searched for where a quote might end (#707).
+     * Where the sender's own text starts must survive a rewrite (#711):
+     * a rewrite never turns quote bytes into the sender's bytes.  The
+     * body is never searched for where a quote might end (#707); only
+     * these anchored cases are recognised:
+     *
+     * 1. The new body is something prepended to the whole old body (a
+     *    pre_receive or post_receive hook, a skill, the guardian's
+     *    context): the head grows by what was prepended, which is not
+     *    the sender's text either.  Checked first, so a prefix that
+     *    happens to start like the old head is never read as case 2.
+     * 2. The new body starts with the very same head bytes: the head
+     *    keeps its length (a hook that appended, the $OVERRIDE strip
+     *    that rebuilds head + the sender's text).
+     * 3. Anything else, with a quote in the old head: where the sender's
+     *    text is cannot be told, so none of the new body counts as the
+     *    sender's (the head is the whole body).  Without a quote (length
+     *    0) the new body is the sender's, as before.
+     *
+     * A message whose channel stated nothing (-1) is left unstated.
      */
-    if (derived->reply_context_set && derived->reply_context_len > 0 &&
-        (strlen(body) < derived->reply_context_len ||
-         memcmp(body, msg->body, derived->reply_context_len) != 0))
-        derived->reply_context_len = 0;
+    if (derived->reply_context_set) {
+        gsize new_len = strlen(body);
+        gsize old_len = strlen(msg->body);
+        gsize head = derived->reply_context_len;
+
+        if (new_len >= old_len &&
+            memcmp(body + (new_len - old_len), msg->body, old_len) == 0) {
+            /* 1: prepended */
+            derived->reply_context_len = (new_len - old_len) + head;
+        } else if (head <= new_len && memcmp(body, msg->body, head) == 0) {
+            /* 2: unchanged head */
+        } else if (head > 0) {
+            derived->reply_context_len = new_len;
+        } else {
+            derived->reply_context_len = 0;
+        }
+    }
 
     return derived;
 }

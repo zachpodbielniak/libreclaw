@@ -7904,11 +7904,24 @@ process_msg_after_hooks(
     g_autofree gchar   *voice_override = NULL;
     g_autofree gchar   *effort_override = NULL;
     const gchar        *channel_user_id = NULL;
+    const gchar        *own_body;
 
     /* Get the bot's user_id for mention-stripping (Matrix only) */
     if (LC_IS_MATRIX_BACKEND(channel))
         channel_user_id = lc_matrix_backend_get_user_id(
                               LC_MATRIX_BACKEND(channel));
+
+    /*
+     * The sender's own text, as the channel gave it: past the reply quote
+     * where the channel says it ends (#707), and before any hook, skill,
+     * filter or podomation rule rewrote the body.  Commands, plugin
+     * prefixes, skill triggers and $OVERRIDE are decided on this alone
+     * (VENTURE #711): a rewrite used to state the quote's length as 0, so
+     * a "$OVERRIDE(...)" or a trigger word inside somebody else's quoted
+     * message read as the replier's own.  @msg is borrowed for the whole
+     * call, so the pointer stays valid.
+     */
+    own_body = lc_app_skip_reply_context_of(msg);
 
     /* Apply pre_receive hook output if any */
     if (hook_output != NULL) {
@@ -7935,10 +7948,9 @@ process_msg_after_hooks(
             cmd_plugins = lc_plugin_manager_get_command_plugins(
                 self->plugin_manager);
 
-            /* Skip the reply quote (where the channel says it ends,
-             * #707), then the bot mention prefix */
-            cmd_body = lc_app_skip_reply_context_of(check_msg);
-            cmd_body = lc_app_skip_mention_prefix(channel_user_id, cmd_body);
+            /* The sender's own text (#707, #711), past the bot
+             * mention prefix -- never a pre_receive hook's output */
+            cmd_body = lc_app_skip_mention_prefix(channel_user_id, own_body);
 
             for (ci = 0; ci < cmd_plugins->len; ci++) {
                 LcCommandHandler            *handler;
@@ -7990,10 +8002,9 @@ process_msg_after_hooks(
 
         check_msg = (filtered_msg != NULL) ? filtered_msg : msg;
 
-        /* Skip the reply quote (where the channel says it ends, #707),
-         * then the bot mention prefix */
-        cmd_body = lc_app_skip_reply_context_of(check_msg);
-        cmd_body = lc_app_skip_mention_prefix(channel_user_id, cmd_body);
+        /* The sender's own text (#707, #711), past the bot mention
+         * prefix -- never a pre_receive hook's output */
+        cmd_body = lc_app_skip_mention_prefix(channel_user_id, own_body);
 
         if (cmd_body != NULL && cmd_body[0] == '!') {
             const gchar *channel_id;
@@ -9408,10 +9419,11 @@ process_msg_after_hooks(
         g_autofree gchar     *skill_content = NULL;
         g_autoptr(GPtrArray)  matched = NULL;
 
+        /* Triggers match the sender's own text only (#711): a trigger
+         * word in a quoted message, or in a hook's output, is not the
+         * sender asking for the skill. */
         skill_content = lc_skill_manager_match_full(
-            self->skill_manager,
-            lc_inbound_message_get_body(filtered_msg),
-            &matched);
+            self->skill_manager, own_body, &matched);
 
         /* Telemetry: one row per skill that fired, recording which
          * trigger did it, so a skill's hit rate is knowable later. */
@@ -9423,7 +9435,7 @@ process_msg_after_hooks(
             gint64            now;
             guint             si;
 
-            body = lc_inbound_message_get_body(filtered_msg);
+            body = own_body;
             now  = g_get_real_time() / G_USEC_PER_SEC;
 
             /* Skill matching runs before the router assigns a session
@@ -9477,12 +9489,14 @@ process_msg_after_hooks(
         GHashTable       *overrides;
         const gchar      *raw_body;
         const gchar      *effective_body;
+        const gchar      *own_effective;
         gsize             reply_prefix_len;
 
         raw_body         = lc_inbound_message_get_body(filtered_msg);
 
-        /* Skip the reply quote so $OVERRIDE works in replies -- where
-         * the channel says it ends, never by its content (#707) */
+        /* Where the sender's text starts in the body as it is now: past
+         * the quote and anything a hook or skill prepended (#707, #711).
+         * Used only to strip the directive from the text the AI sees. */
         effective_body   = lc_app_skip_reply_context_of(filtered_msg);
         reply_prefix_len = (gsize)(effective_body - raw_body);
 
@@ -9491,6 +9505,11 @@ process_msg_after_hooks(
          * in the reconstructed body (it is noise for the AI). */
         effective_body   = lc_app_skip_mention_prefix(channel_user_id,
                                                        effective_body);
+
+        /* What is applied is decided on the channel's own text alone,
+         * never on hook or skill output (#711). */
+        own_effective    = lc_app_skip_mention_prefix(channel_user_id,
+                                                       own_body);
 
         /*
          * Only when the channel vouches for the text and for its sender.
@@ -9501,14 +9520,33 @@ process_msg_after_hooks(
          * encrypted Matrix room, perhaps the homeserver's own) chooses
          * nothing either.  Left in the body as text, unapplied.
          */
-        if (lc_inbound_message_get_overrides_allowed(filtered_msg) &&
+        if (lc_inbound_message_get_overrides_allowed(msg) &&
+            lc_inbound_message_get_overrides_allowed(filtered_msg) &&
+            lc_inbound_message_get_sender_trusted(msg) &&
             lc_inbound_message_get_sender_trusted(filtered_msg))
-            overrides = lc_app_parse_message_override(effective_body,
-                                                      &stripped_body);
-        else {
+        {
+            g_autofree gchar *own_stripped = NULL;
+
+            overrides = lc_app_parse_message_override(own_effective,
+                                                      &own_stripped);
+            /*
+             * Applied: the directive comes out of the text the AI sees,
+             * found where the sender's text is now.  Its values there
+             * are not read.  When a filter hid where that is, the text
+             * keeps the directive (it is only text).
+             */
+            if (overrides != NULL) {
+                GHashTable *now;
+
+                now = lc_app_parse_message_override(effective_body,
+                                                    &stripped_body);
+                if (now != NULL)
+                    g_hash_table_unref(now);
+            }
+        } else {
             overrides = NULL;
-            if (effective_body != NULL &&
-                strstr(effective_body, "$OVERRIDE(") != NULL)
+            if (own_effective != NULL &&
+                strstr(own_effective, "$OVERRIDE(") != NULL)
                 g_info("$OVERRIDE ignored: the channel does not vouch "
                        "for this message's text or sender ('%s')",
                        lc_inbound_message_get_sender_id(filtered_msg));
@@ -9590,23 +9628,26 @@ process_msg_after_hooks(
 
             /* Reconstruct body: preserve reply prefix (if any) + post-override text.
              * This ensures the AI still sees the reply context when $OVERRIDE is
-             * used inside a Matrix reply. */
-            if (reply_prefix_len > 0) {
-                final_body = g_strdup_printf("%.*s%s",
-                                             (int)reply_prefix_len, raw_body,
-                                             stripped_body);
-            } else {
-                final_body = g_strdup(stripped_body);
+             * used inside a Matrix reply.  Nothing to rebuild when the
+             * directive was not found where the sender's text is now. */
+            if (stripped_body != NULL) {
+                if (reply_prefix_len > 0) {
+                    final_body = g_strdup_printf("%.*s%s",
+                                                 (int)reply_prefix_len,
+                                                 raw_body, stripped_body);
+                } else {
+                    final_body = g_strdup(stripped_body);
+                }
+
+                /* Replace filtered_msg with the stripped body; everything
+                 * else -- attachments, session_peer -- rides along. */
+                stripped_msg = lc_inbound_message_with_body(filtered_msg,
+                                                            final_body);
+                g_free(final_body);
+
+                lc_inbound_message_free(filtered_msg);
+                filtered_msg = stripped_msg;
             }
-
-            /* Replace filtered_msg with the stripped body; everything
-             * else -- attachments, session_peer -- rides along. */
-            stripped_msg = lc_inbound_message_with_body(filtered_msg,
-                                                        final_body);
-            g_free(final_body);
-
-            lc_inbound_message_free(filtered_msg);
-            filtered_msg = stripped_msg;
 
             has_prompt_override = TRUE;
             g_hash_table_unref(overrides);

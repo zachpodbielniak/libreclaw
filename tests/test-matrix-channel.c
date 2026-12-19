@@ -3196,6 +3196,64 @@ test_reply_quote_breakout_child(void)
     rx298_stop(ch, mock);
 }
 
+/* Mallory's message: a $OVERRIDE and a skill's trigger word (#711). */
+#define RX711_QUOTED \
+    "{\"event_id\":\"$q711\",\"sender\":\"@mallory:x\"," \
+    "\"type\":\"m.room.message\",\"content\":{\"msgtype\":\"m.text\"," \
+    "\"body\":\"" GATE_QUOTED_TEXT "\"}}"
+
+/*
+ * VENTURE #711 on a reply this channel built: @zach:x replies to
+ * Mallory's message twice, once with "hello ownword", once with his own
+ * $OVERRIDE, and gate711_run() runs scenario @data on a real LcApp.  A
+ * subprocess, as quote-breakout is: it changes $HOME.
+ */
+static void
+test_override_711_child(gconstpointer data)
+{
+    MockMatrixServer *mock;
+    g_autoptr(GPtrArray) msgs = g_ptr_array_new_with_free_func(
+        (GDestroyNotify)lc_inbound_message_free);
+    LcMatrixChannel *ch;
+    g_autofree gchar *homeserver = NULL;
+
+    if (!g_test_subprocess()) {
+        g_test_skip("runs as a subprocess of override-711");
+        return;
+    }
+    rx707_private_home();
+    mock = rx298_server();
+    rx298_add_event(mock, "$q711", 0, 200, RX711_QUOTED);
+    rx298_queue_sync(mock, RX298_SYNC("b2",
+        RX298_ROOM("!a:x", RX707_REPLY("$r1", "$q711", GATE_REPLY_TEXT) ","
+                            RX707_REPLY("$r2", "$q711", GATE_MINE_TEXT))));
+
+    homeserver = g_strdup_printf("http://127.0.0.1:%u", mock->port);
+    ch = lc_matrix_channel_new(homeserver, "@bot:x", "syt_token", FALSE);
+    g_signal_connect(ch, "message-received", G_CALLBACK(rx707_on_message),
+                     msgs);
+    lc_channel_connect_async(LC_CHANNEL(ch), NULL, NULL, NULL);
+    WAIT_UNTIL(msgs->len >= 2, 10000);
+    g_test_message("delivered: %s",
+                   lc_inbound_message_get_body(g_ptr_array_index(msgs, 0)));
+
+    gate711_run((Gate711)GPOINTER_TO_UINT(data), g_ptr_array_index(msgs, 0),
+                g_ptr_array_index(msgs, 1), "@zach:x");
+    rx298_stop(ch, mock);
+}
+
+static void
+test_override_711(gconstpointer data)
+{
+    g_autofree gchar *child = g_strdup_printf(
+        "/matrix-channel/reply-context/override-711/%s/child",
+        GATE711_NAMES[GPOINTER_TO_UINT(data)]);
+
+    g_test_trap_subprocess(child, 90 * G_USEC_PER_SEC,
+                           G_TEST_SUBPROCESS_INHERIT_STDERR);
+    g_test_trap_assert_passed();
+}
+
 static void
 test_reply_quote_breakout(void)
 {
@@ -5741,6 +5799,8 @@ test_media_redirect_chain_bounded(void)
 int
 main(int argc, char *argv[])
 {
+    guint i;
+
     g_test_init(&argc, &argv, NULL);
 
     /* Construction and properties */
@@ -5979,6 +6039,16 @@ main(int argc, char *argv[])
                     test_reply_quote_breakout);
     g_test_add_func("/matrix-channel/reply-context/quote-breakout/child",
                     test_reply_quote_breakout_child);
+    for (i = 0; i < GATE711_COUNT; i++) {
+        g_autofree gchar *path = g_strdup_printf(
+            "/matrix-channel/reply-context/override-711/%s",
+            GATE711_NAMES[i]);
+        g_autofree gchar *child = g_strconcat(path, "/child", NULL);
+
+        g_test_add_data_func(path, GUINT_TO_POINTER(i), test_override_711);
+        g_test_add_data_func(child, GUINT_TO_POINTER(i),
+                             test_override_711_child);
+    }
     g_test_add_func("/matrix-channel/reply-context/fetch-failure-strips",
                     test_reply_context_fetch_failure);
     g_test_add_func("/matrix-channel/reply-context/fetch-failure-strips/child",

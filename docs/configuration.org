@@ -2057,6 +2057,7 @@ Always use feature branches...
 1. All =.md= files in =skills_dir= are parsed at startup.
 2. A =GFileMonitor= watches for file changes and hot-reloads skills.
 3. For each inbound message, trigger keywords are matched (case-insensitive substring match).
+   Only the sender's own text is matched: the quote in a reply (somebody else's message) and hook output are not (Since 0.43.0, VENTURE #711).
 4. Matching skill content is prepended to the message body before it reaches the AI, similar to how hooks augment messages.
 
 --------------
