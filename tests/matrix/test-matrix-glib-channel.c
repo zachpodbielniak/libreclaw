@@ -5613,13 +5613,12 @@ test_upgrade_restart(void)
 /*
  * #705: the inviting server plants an own-user invite naming a listed
  * user ahead of the invite the homeserver authenticated, which names
- * somebody unlisted.  The two disagree: no join (matrix-glib 0.22.6).
- * A single listed invite in the same shape is still joined.
+ * somebody unlisted.  Only the last element, the real invite, is read
+ * (matrix-glib 0.22.6): no join.  A listed invite is still joined.
  */
 static void
 test_invite_spoofed(void)
 {
-#if MATRIX_GLIB_CHECK_VERSION(0, 22, 6)
     Fx *fx = fx_new();
     const gchar *list[] = { ALICE, NULL };
     const gchar *alice_only[] = { ALICE, NULL };
@@ -5642,9 +5641,6 @@ test_invite_spoofed(void)
     g_assert_cmpuint(fx->joins, ==, 1);
     g_assert_cmpstr(fx->last_join, ==, ROOM3);
     fx_free(fx);
-#else
-    g_test_skip("needs matrix-glib 0.22.6 (#705)");
-#endif
 }
 
 /*

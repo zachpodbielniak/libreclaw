@@ -64,7 +64,8 @@ void lc_matrix_glib_channel_set_rooms(LcMatrixGlibChannel *self,
  * pending under the old list are looked at again after the next sync.
  *
  * An invite's sender is matrix-glib's matrix_room_get_invite_sender()
- * (matrix-glib 0.22.5, the version this is built on).
+ * (matrix-glib 0.22.6, the version this is built on: the last element of
+ * the invite's stripped state, the invite itself).
  *
  * Since: 0.43.0
  */
