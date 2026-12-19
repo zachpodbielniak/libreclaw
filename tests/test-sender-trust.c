@@ -27,6 +27,7 @@
 
 #include <libreclaw.h>
 #include "core/lc-app-private.h"
+#include "fake-cli.h"
 
 #include <glib/gstdio.h>
 #include <string.h>
@@ -1116,8 +1117,17 @@ main(int argc, char *argv[])
 	g_setenv("XDG_STATE_HOME", dir, TRUE);
 	g_setenv("XDG_CACHE_HOME", dir, TRUE);
 	test_dir = dir;
+	/*
+	 * The agent is configured for grok-build and a message that is not a
+	 * command starts a turn; nothing here tests one.  It ran the machine's
+	 * real grok (VENTURE #733), which took long enough to fail inside a
+	 * later test with warnings fatal.  A stand-in now refuses at once, and
+	 * a refusal landing in another test is not that test's failure.
+	 */
+	fake_cli_install(dir, "GROK_PATH", "grok");
 
 	g_test_init(&argc, &argv, NULL);
+	g_test_log_set_fatal_handler(fake_cli_failure_not_fatal, NULL);
 	test_default_handler = g_log_set_default_handler(trust_log_handler, NULL);
 	test_default_data = NULL;
 

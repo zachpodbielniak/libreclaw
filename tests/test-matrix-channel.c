@@ -31,6 +31,7 @@
 
 /* An embedded LcApp to hand messages to (VENTURE #707). */
 #include "command-gate.h"
+#include "fake-cli.h"
 
 /* ========================================================================= */
 /* Helpers                                                                   */
@@ -5799,8 +5800,11 @@ test_media_redirect_chain_bounded(void)
 int
 main(int argc, char *argv[])
 {
+    g_autofree gchar *fake_dir = g_dir_make_tmp("lc-mc-cli-XXXXXX", NULL);
     guint i;
 
+    /* The command gate's turns run a stand-in, never a real grok (#733). */
+    fake_cli_install(fake_dir, "GROK_PATH", "grok");
     g_test_init(&argc, &argv, NULL);
 
     /* Construction and properties */

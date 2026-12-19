@@ -871,6 +871,10 @@ pkgconfig:
 
 # Tests
 #
+# Every test binary runs through tests/cli-guard.sh (VENTURE #733): a
+# stand-in for each AI CLI is first on PATH, so a fixture that reaches
+# a real one fails, naming it, instead of running it.
+#
 # `tests` is also a directory, so without .PHONY `make tests` (and
 # `make clean tests`) decides the directory is up to date and never
 # builds $(BIN_TARGET) or runs anything.
@@ -880,9 +884,10 @@ test: $(BIN_TARGET) $(TEST_BINARIES) pod-modules
 	@echo "Running tests..."
 	@for test in $(TEST_BINARIES); do \
 		echo "Running $$test..."; \
-		$$test || exit 1; \
+		bash $(TESTDIR)/cli-guard.sh run $(OUTDIR)/tests/cli-guard $$test || exit 1; \
 	done
 	@echo "Running build-system tests..."
+	@LC_BUILD_DIR=$(OUTDIR) bash $(TESTDIR)/test-cli-guard.sh || exit 1
 	@bash $(TESTDIR)/test-gir-autodetect.sh || exit 1
 	@bash $(TESTDIR)/test-submodule-check.sh || exit 1
 	@bash $(TESTDIR)/test-matrix-glib-rebuild.sh || exit 1
@@ -907,9 +912,10 @@ test-verbose: $(BIN_TARGET) $(TEST_BINARIES) pod-modules
 	@echo "Running tests (verbose)..."
 	@for test in $(TEST_BINARIES); do \
 		echo "Running $$test..."; \
-		G_TEST_VERBOSE=1 $$test || exit 1; \
+		G_TEST_VERBOSE=1 bash $(TESTDIR)/cli-guard.sh run $(OUTDIR)/tests/cli-guard $$test || exit 1; \
 	done
 	@echo "Running build-system tests..."
+	@LC_BUILD_DIR=$(OUTDIR) bash $(TESTDIR)/test-cli-guard.sh || exit 1
 	@bash $(TESTDIR)/test-gir-autodetect.sh || exit 1
 	@bash $(TESTDIR)/test-submodule-check.sh || exit 1
 	@bash $(TESTDIR)/test-matrix-glib-rebuild.sh || exit 1

@@ -90,6 +90,8 @@ make test
 
 All tests should pass. For verbose output: =make test-verbose=.
 
+The suite never runs a real AI CLI, signed in or not: each test binary runs with a stand-in for every CLI first on =PATH= and the =*_PATH= overrides unset (=tests/cli-guard.sh=, VENTURE #733), and a test that reaches one fails, naming the command it tried.  Run a single binary the same way with =bash tests/cli-guard.sh run /tmp/guard build/release/tests/test-NAME=.
+
 ** Installing
 #+begin_src sh
 make install PREFIX=/usr/local

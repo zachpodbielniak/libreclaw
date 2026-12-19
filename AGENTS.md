@@ -317,6 +317,25 @@ turn through ai-glib's `AiSteerable` instead of queued
 - **codex.** `ai.codex.transport: app-server` is opt-in: ai-glib's
   app-server transport is unverified against a real codex.
 
+### Tests never reach a real AI CLI (VENTURE #733)
+
+`make test` runs every test binary through `tests/cli-guard.sh`: a
+stand-in for each CLI in `tests/cli-guard.list` is first on PATH and
+every `*_PATH` override variable is unset, so a fixture that reaches a
+real `claude`, `grok`, `codex`... fails the run, naming the binary and
+the command line, and runs nothing.  It happened: test-sender-trust is
+configured for grok-build, its turns ran the machine's real grok, and
+the not-signed-in warning landed seconds later in another test.
+
+- A fixture whose turns spawn a CLI points it at a fake of its own: an
+  absolute path, the provider's `*_PATH` variable set in the test
+  (ai-glib reads it in-process at spawn), or a directory put ahead of
+  the guard's.
+- A new provider's `*_PATH` variable goes in `tests/cli-guard.list`
+  with its CLI; `tests/test-cli-guard.sh` fails until it does.
+- Running a binary by hand bypasses the guard: wrap it,
+  `bash tests/cli-guard.sh run /tmp/guard build/release/tests/test-x`.
+
 ## Event Loop
 
 - The main-loop thread only dispatches callbacks and applies finished results. It never does I/O (file, network, IPC, subprocess, database), never waits (`_sync` calls, `g_usleep`, nested main-context iteration), and never does compute-intensive work (large parses, hashing, compression, big sorts).

@@ -1,0 +1,14 @@
+# The AI CLIs ai-glib spawns, and the variables that override where each
+# is found (VENTURE #733).  `make test` puts a stand-in for every name
+# here first on PATH and unsets every variable, so a test that reaches a
+# real CLI fails instead of running it.  tests/test-cli-guard.sh fails
+# when ai-glib reads a *_PATH variable this file does not list.
+#
+# name          override variables
+claude          CLAUDE_CODE_PATH
+codex           CODEX_PATH
+cursor-agent    CURSOR_AGENT_PATH CURSOR_PATH
+agy             AGY_PATH
+grok            GROK_PATH
+opencode        OPENCODE_PATH
+ollama          OLLAMA_PATH

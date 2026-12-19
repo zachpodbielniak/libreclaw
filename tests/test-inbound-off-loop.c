@@ -28,6 +28,7 @@
 #include <string.h>
 
 #include "command-gate.h"
+#include "fake-cli.h"
 
 /* ── The heartbeat ──────────────────────────────────────────────── */
 
@@ -390,6 +391,8 @@ main(int argc, char *argv[])
 	g_setenv("XDG_DATA_HOME", dir, TRUE);
 	g_setenv("XDG_STATE_HOME", dir, TRUE);
 	g_setenv("XDG_CACHE_HOME", dir, TRUE);
+	/* Its apps' turns run a stand-in, never a real grok (#733). */
+	fake_cli_install(dir, "GROK_PATH", "grok");
 
 	g_test_init(&argc, &argv, NULL);
 
