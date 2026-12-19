@@ -401,10 +401,10 @@ Creates a Matrix room or direct chat and invites people to it (VENTURE #478).  I
 | Member         | Type             | Default   | Rule                                                                                         |
 |----------------+------------------+-----------+----------------------------------------------------------------------------------------------|
 | =invitees=     | array of strings | /required/ | 1 to 20 Matrix user ids (=@localpart:server=), none twice, not the agent's own account     |
-| =name=         | string           | none      | 1--255 bytes of UTF-8, no control characters                                                 |
-| =topic=        | string           | none      | 1--1024 bytes of UTF-8, no control characters but newline and tab                            |
-| =encrypted=    | boolean          | =true=    | The room starts end-to-end encrypted unless this is =false= in so many words                 |
-| =is_direct=    | boolean          | =false=   | A direct chat: =trusted_private_chat=, =is_direct= on the invites, and an =m.direct= entry under every invitee |
+| =name=         | string           | none      | 1--255 bytes of UTF-8, no control characters, no bidi overrides or isolates (U+202A--202E, U+2066--2069), no zero-width characters (U+200B--200F, U+FEFF) |
+| =topic=        | string           | none      | 1--1024 bytes of UTF-8, no control characters but newline and tab, no bidi or zero-width characters |
+| =encrypted=    | boolean          | =true=    | The room starts end-to-end encrypted unless this is =false= in so many words.  If the homeserver makes it without encryption the call fails (502) and the agent leaves the room |
+| =is_direct=    | boolean          | =false=   | A direct chat: exactly one invitee (400 otherwise), =is_direct= on the invite, and an =m.direct= entry under them.  Same preset and power levels as any room |
 | =parent_space= | string           | none      | A room id of a space the agent has joined; the room is listed in it (=m.space.child=) and points back (=m.space.parent=) |
 | =channel=      | string           | =matrix=  | The channel to create it on                                                                  |
 
@@ -412,7 +412,7 @@ Twenty invitees is the cap per call (=LC_MATRIX_ROOM_MAX_INVITEES=): a room an a
 
 Every member is checked *before anything is sent*: a member the endpoint does not know (=encrypt= for =encrypted=), a wrong type (="false"= as a string), an id that is not a user id, or a body over 16 KiB is refused with =400= (=413= for the size) naming the member, and nothing reaches the homeserver.  A typo cannot quietly turn encryption off: an unknown member is an error, never ignored.
 
-The room is always private (never published in the room directory) and is made with the =private_chat= preset, or =trusted_private_chat= for a direct chat.
+The room is always private (never published in the room directory) and is made with the =private_chat= preset --- never =trusted_private_chat=, which hands every invitee the creator's power --- and these power levels: =invite= 50, =kick= 50, =state_default= 50, =events_default= 0, the agent at 100.  Invitees (0) can talk and nothing else: they cannot invite anyone, kick anyone, or change the room's state (its join rules, so not make it public).
 
 *Response:*
 
@@ -432,17 +432,24 @@ The room is always private (never published in the room directory) and is made w
 - =caller_session_key= and =routes_to_caller= appear for a session-bound key: whether the calling session is one of =session_keys=.
 - =warnings= lists the follow-up steps that did not happen --- the =m.direct= entry, the space links.  *The room exists whenever =room_id= is returned*; a caller must not retry then, or it makes a second room and invites everyone twice.
 
-The new room is heard by the agent even when =channels.matrix.rooms= lists other rooms: the matrix-glib channel admits the rooms it created itself, for as long as it runs.  After a restart only the configured list applies again; add the room to it to keep hearing it.
+*What =rooms.create= really grants: "let these Matrix users reach the agent".*  The new room is heard even when =channels.matrix.rooms= lists other rooms --- the matrix-glib channel admits the rooms it created itself, for as long as it runs --- so a key holding this scope can open a line from any Matrix user to the agent.  Grant it as such.  The channel narrows what that line carries:
+
+- *Only the people invited are heard there.*  Anyone else who joins (let in by the homeserver, or by an invitee) is dropped.
+- *Nobody there is trusted on a plaintext event.*  In a room heard only because the agent created it, a sender is trusted only on an encrypted event matrix-glib verified; everyone else is delivered with =sender_trusted= FALSE, so passes no command allow list, no config =commands:= entry, no plugin command that has not opted in, and no =$OVERRIDE(...)= (the #589 gate, see [[file:commands.org][Commands]]).  An unencrypted room the agent made is a conversation, never a control channel.
+- *Encryption is checked, not assumed.*  Asked for encryption, the channel waits (up to 30 s) for the room to reach the client and fails the call if it is not encrypted, leaving the room; such a room is never heard.
+- A room the operator lists in =channels.matrix.rooms= is heard as any listed room, whoever made it.
+
+After a restart only the configured list applies again; add the room to it to keep hearing it (on the listed-room terms).
 
 | Status | When                                                                     |
 |--------+--------------------------------------------------------------------------|
 | 200    | Created                                                                  |
-| 400    | A member failed its check, the agent invited itself, or =parent_space= is not a joined space |
+| 400    | A member failed its check, =is_direct= with other than one invitee, the agent invited itself, or =parent_space= is not a joined space |
 | 403    | The key lacks =rooms.create=                                             |
 | 404    | No such channel                                                          |
 | 413    | Body over 16 KiB                                                         |
 | 501    | The channel cannot create rooms (not Matrix, or the libsoup Matrix channel --- only the matrix-glib channel can) |
-| 502    | The homeserver refused or failed                                         |
+| 502    | The homeserver refused or failed, or made the room without the encryption asked for (the agent left it) |
 | 503    | No channel manager, or the Matrix channel is not connected               |
 
 The MCP tool is =create_room= in =libreclaw-mcp-server= (category =rooms=, never in the default policy); see [[file:mcp-server.org][libreclaw-mcp-server]].
