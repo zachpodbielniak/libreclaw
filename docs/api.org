@@ -439,7 +439,8 @@ The room is always private (never published in the room directory) and is made w
 - *Encryption is checked, not assumed.*  Asked for encryption, the channel waits (up to 30 s) for the room to reach the client and fails the call if it is not encrypted, leaving the room; such a room is never heard.
 - These terms apply only while =channels.matrix.rooms= lists rooms.  With an empty list every room the agent is in is heard under the normal rules, a created one included --- plaintext senders trusted as in any plain room, anyone in the room heard.  Use a room list on an agent that holds =rooms.create=.
 - A room the operator lists in =channels.matrix.rooms= is heard as any listed room, whoever made it.
-- A room the agent created and then refused (asked for encryption, and it was not encrypted or never confirmed) is never heard, even with an empty list.
+- A room the agent created and then refused (asked for encryption, and it was not encrypted or never confirmed) is never heard, even with an empty list --- and even when the list names it.  The channel remembers up to 4096 such rooms and never forgets one; at that bound it creates no more rooms until it is restarted.
+- A room the agent created that is later upgraded is not followed: the conversation stays in the room the agent made, and the replacement is heard only if the list names it.
 
 After a restart only the configured list applies again; add the room to it to keep hearing it (on the listed-room terms).
 
