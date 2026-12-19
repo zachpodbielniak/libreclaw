@@ -1081,6 +1081,45 @@ test_second_open_refused(
     }
 }
 
+/*
+ * VENTURE #605 L-2: on NFS flock() is emulated with POSIX record locks,
+ * which belong to the process, so a second open of the same state in the
+ * same process got the lock too -- and closing either descriptor dropped
+ * it for both.  With flock() made a no-op (the seam), the process's own
+ * set of held locks still refuses the second open, and lets it in once
+ * the first is gone.
+ */
+static void
+test_second_open_refused_without_flock(
+    Fixture       *fx,
+    gconstpointer  data
+){
+    g_autoptr(LcMatrixCryptoState) first = NULL;
+    g_autoptr(LcMatrixCryptoState) again = NULL;
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *pid = NULL;
+    LcMatrixCryptoState *second;
+
+    (void)data;
+    lc_matrix_crypto_state_test_ignore_flock(TRUE);
+
+    first = open_state(fx->state_dir, TEST_AGENT, &error);
+    g_assert_no_error(error);
+    second = open_state(fx->state_dir, TEST_AGENT, &error);
+    g_assert_null(second);
+    g_assert_error(error, G_IO_ERROR, G_IO_ERROR_BUSY);
+    pid = g_strdup_printf("pid %ld", (glong)getpid());
+    g_assert_nonnull(strstr(error->message, pid));
+    g_clear_error(&error);
+
+    g_clear_object(&first);
+    again = open_state(fx->state_dir, TEST_AGENT, &error);
+    g_assert_no_error(error);
+    g_assert_nonnull(again);
+
+    lc_matrix_crypto_state_test_ignore_flock(FALSE);
+}
+
 /* ---- the main loop keeps running while the disk work is stuck ---- */
 
 typedef struct
@@ -1276,6 +1315,8 @@ main(
     ADD("policy-from-config", test_policy_from_config);
     ADD("concurrent-first-open", test_concurrent_first_open);
     ADD("second-open-refused", test_second_open_refused);
+    ADD("second-open-refused-without-flock",
+        test_second_open_refused_without_flock);
     ADD("loop-runs-while-stalled", test_loop_runs_while_stalled);
     ADD("sync-remove-refused-on-loop", test_sync_remove_refused_on_loop);
 

@@ -4154,6 +4154,8 @@ typedef struct {
     guint dirty_frames;
     guint answers;
     guint dirty_answers;
+    guint passwords;      /* a parsed tree's "payload.password" (#605) */
+    guint dirty_passwords;
 } WipeLog;
 
 static WipeLog wipe_log;
@@ -4184,6 +4186,9 @@ record_wipe(const gchar *what, gconstpointer data, gsize length)
     } else if (g_str_equal(what, "answer")) {
         wipe_log.answers++;
         wipe_log.dirty_answers += zero ? 0 : 1;
+    } else if (g_str_equal(what, "password")) {
+        wipe_log.passwords++;
+        wipe_log.dirty_passwords += zero ? 0 : 1;
     }
 }
 
@@ -4253,10 +4258,21 @@ test_matrix_verify_secrets_wiped(void)
                           "{\"password\":\"hunter2\"");
     g_assert_true(pump_until_lines(before + 1, 2000));
 
-    /* JSON, but not an envelope (no kind). */
+    /* JSON, but not an envelope (no kind): the parsed tree's copy of
+     * the password is wiped too, not only the line (#605). */
     before = wipe_log.lines;
     write_frame(&fixture, "{\"v\":1,\"payload\":{\"password\":\"hunter2\"}}");
     g_assert_true(pump_until_lines(before + 1, 2000));
+    g_assert_cmpuint(wipe_log.passwords, ==, 1);
+    g_assert_cmpuint(wipe_log.dirty_passwords, ==, 0);
+
+    /* A well-formed envelope of another kind carrying one: the same. */
+    before = wipe_log.lines;
+    write_frame(&fixture, "{\"v\":1,\"kind\":\"no.such.kind\","
+                          "\"payload\":{\"password\":\"hunter2\"}}");
+    g_assert_true(pump_until_lines(before + 1, 2000));
+    g_assert_cmpuint(wipe_log.passwords, ==, 2);
+    g_assert_cmpuint(wipe_log.dirty_passwords, ==, 0);
 
     /* Over the size limit. */
     {

@@ -4153,6 +4153,154 @@ test_verify_outgoing_creates_dm(void)
     ver_fx_free(vf);
 }
 
+/* /createRoom answered with a DM whose m.room.encryption never comes:
+ * a homeserver that dropped it (VENTURE #605 I-1). */
+static void
+h_create_room_plain(
+    MockHomeserver    *mock,
+    SoupServerMessage *msg,
+    const MockRequest *request,
+    gpointer           user_data
+){
+    MockE2ee *server = user_data;
+    const gchar *members[] = { BOT, ALICE, NULL };
+
+    (void)mock;
+    (void)request;
+    mock_e2ee_create_room_full(server, "!dm:example.org", members, FALSE);
+    reply_json(msg, 200, "{\"room_id\":\"!dm:example.org\"}");
+}
+
+/* /createRoom refused, in words with a terminal escape in them. */
+static void
+h_create_room_refused(
+    MockHomeserver    *mock,
+    SoupServerMessage *msg,
+    const MockRequest *request,
+    gpointer           user_data
+){
+    (void)mock;
+    (void)request;
+    (void)user_data;
+    reply_json(msg, 403, "{\"errcode\":\"M_FORBIDDEN\","
+                         "\"error\":\"no \\u001b[2J DMs \\u202e"
+                         "ereh \\\\ x\"}");
+}
+
+/* An outgoing verification to Alice with no room shared, the DM made by
+ * @handler; returns the start's error (the flow when it worked). */
+static GError *
+verify_via_dm(
+    VerFx            *vf,
+    MockHandler       handler
+){
+    g_autoptr(GAsyncResult) result = NULL;
+    g_autoptr(LcVerification) started = NULL;
+    GError *error = NULL;
+    EncFx *e;
+
+    vf->flows = g_ptr_array_new_with_free_func(g_object_unref);
+    e = vf->e = g_new0(EncFx, 1);
+    e->fx = fx_new();
+    e->alice = e2ee_device_new(e->fx->server, ALICE, "ALICEDEV");
+    share_with_all(e->alice->machine);
+    mock_homeserver_add_handler(e->fx->server->mock, "POST",
+                                "/_matrix/client/v3/createRoom",
+                                handler, e->fx->server);
+    enc_bot_full(e->fx, FALSE);
+    g_signal_connect(e->fx->bot, "verification-changed",
+                     G_CALLBACK(on_bot_flow), vf);
+    fx_connect(e->fx);
+    bot_query_keys(e->fx, ALICE);
+
+    lc_device_verifier_start_verification_async(
+        bot_verifier(vf), ALICE, NULL, NULL, on_verify_started, &result);
+    PUMP_UNTIL(result != NULL);
+    started = lc_device_verifier_start_verification_finish(
+        bot_verifier(vf), result, &error);
+    return error;
+}
+
+/*
+ * VENTURE #605 I-1: the DM made for an outgoing request arrives without
+ * its encryption (the homeserver dropped it).  The request is never
+ * sent into it -- it would go in the clear -- and the start fails once
+ * the wait is over, saying nothing was sent.
+ */
+static void
+test_verify_dm_not_encrypted(void)
+{
+    VerFx *vf = g_new0(VerFx, 1);
+    g_autoptr(GError) error = NULL;
+    guint i;
+
+    lc_matrix_glib_channel_test_set_verify_dm_wait(500);
+    error = verify_via_dm(vf, h_create_room_plain);
+    lc_matrix_glib_channel_test_set_verify_dm_wait(0);
+
+    g_assert_error(error, LC_VERIFICATION_ERROR,
+                   LC_VERIFICATION_ERROR_FAILED);
+    g_assert_nonnull(strstr(error->message, "nothing was sent"));
+    g_assert_nonnull(matrix_client_get_room(
+        lc_matrix_glib_channel_get_client(vf->e->fx->bot),
+        "!dm:example.org"));
+    for (i = 0; i < vf->e->fx->server->mock->requests->len; i++) {
+        MockRequest *r = g_ptr_array_index(vf->e->fx->server->mock->requests,
+                                           i);
+
+        g_assert_null(strstr(r->path, "/rooms/!dm:example.org/send/"));
+    }
+    ver_fx_free(vf);
+}
+
+/*
+ * VENTURE #605 I-2: the homeserver's words for a refused /createRoom
+ * reach the operator through lc_verification_escape(), like every other
+ * text of the homeserver's that the CLI and the cards print.
+ */
+static void
+test_verify_dm_refusal_escaped(void)
+{
+    VerFx *vf = g_new0(VerFx, 1);
+    g_autoptr(GError) error = NULL;
+
+    allow_warnings();
+    error = verify_via_dm(vf, h_create_room_refused);
+    g_assert_error(error, LC_VERIFICATION_ERROR,
+                   LC_VERIFICATION_ERROR_FAILED);
+    g_test_message("the operator reads: %s", error->message);
+    /* matrix-glib already drops control and reordering characters from
+     * a homeserver's words; what it leaves is escaped here once more, as
+     * every text bound for the operator is: the backslash comes doubled
+     * (lc_verification_escape()). */
+    g_assert_null(strchr(error->message, '\x1b'));
+    g_assert_null(strstr(error->message, "\xe2\x80\xae"));
+    g_assert_nonnull(strstr(error->message, "ereh \\\\ x"));
+    ver_fx_free(vf);
+}
+
+/*
+ * VENTURE #605 I-3: the plaintext hint is escaped once, at the boundary.
+ * The channel escaped the peer's id itself and then handed the text to
+ * lc_verification_set_hint() and _set_cancelled(), which escape what
+ * they store: a backslash came out doubled twice.
+ */
+static void
+test_verify_hint_escaped_once(void)
+{
+    g_autoptr(LcVerification) v = NULL;
+
+    v = lc_verification_new("f1", "matrix", LC_VERIFICATION_STATE_CANCELLED,
+                            "@a\\b:example.org", "DEV", NULL, FALSE);
+    lc_matrix_glib_channel_test_refused_snapshot("@a\\b:example.org", v);
+    g_assert_cmpstr(lc_verification_get_hint(v), ==,
+                    "@a\\\\b:example.org is verifying in plaintext; "
+                    "verify from an encrypted DM, or set "
+                    "encryption_verify_allow_plaintext: true");
+    g_assert_true(g_str_has_prefix(lc_verification_get_cancel_reason(v),
+                                   "@a\\\\b:example.org is verifying"));
+}
+
 /* Whether any snapshot the bot emitted carries a hint. */
 static gboolean
 any_hint(VerFx *vf)
@@ -4490,7 +4638,8 @@ cli_compare_and_confirm(Cli *c)
     g_auto(GStrv) names = NULL;
     guint i;
 
-    ALICE_UNTIL(vf, cli_said(c, "Do they match?") &&
+    ALICE_UNTIL(vf, cli_said(c, "Do they match what " ALICE
+                                " sees on device ALICEDEV?") &&
                     alice_state(vf) ==
                         MATRIX_VERIFICATION_STATE_KEYS_EXCHANGED);
     names = matrix_verification_request_get_sas_emoji_descriptions(
@@ -4621,6 +4770,10 @@ test_verify_cli_pick(void)
     PUMP_UNTIL((e2ee_sync(second), e2ee_settle_one(second),
                 cli_said(c, "2) " ALICE ", device ALICE2DEV")));
     cli_answer(c->proc, "2\n");
+    /* Named back before anything is accepted (#605). */
+    PUMP_UNTIL(cli_said(c, "Accept " ALICE ", device ALICE2DEV? [y/N]"));
+    g_assert_false(cli_said(c, "Exchanging keys"));
+    cli_answer(c->proc, "y\n");
 
     /* The first is declined, the second goes on to the emoji. */
     ALICE_UNTIL(vf, matrix_verification_request_get_state(first) ==
@@ -4628,7 +4781,8 @@ test_verify_cli_pick(void)
     {
         gint64 deadline = g_get_monotonic_time() + WAIT_MS * 1000;
 
-        while (!(cli_said(c, "Do they match?") &&
+        while (!(cli_said(c, "Do they match what " ALICE
+                          " sees on device ALICE2DEV?") &&
                  matrix_verification_request_get_state(vf->alice_req) ==
                      MATRIX_VERIFICATION_STATE_KEYS_EXCHANGED)) {
             e2ee_sync(second);
@@ -4653,6 +4807,91 @@ test_verify_cli_pick(void)
     }
     g_assert_cmpint(cli_wait(c), ==, 0);
     g_assert_true(agent_trusts(c, "ALICE2DEV", "ALICEDEV"));
+    cli_free(c);
+}
+
+/*
+ * VENTURE #605 L-1: the list is numbered with labels that are never
+ * reused.  It was numbered by position, so a request withdrawn while the
+ * operator typed renumbered the rest, and the read already waiting
+ * accepted whatever request now had that number -- with no question.
+ * Here two requests are listed, the first is withdrawn, and "1" (typed
+ * for the first) accepts nothing: the second is still waiting, still
+ * listed as 2, and is accepted only by its own number and a "y" that
+ * names it.
+ */
+static void
+test_verify_cli_pick_withdrawn(void)
+{
+    Cli *c = cli_fx_new();
+    VerFx *vf = c->vf;
+    g_autoptr(MatrixVerificationRequest) first = NULL;
+    g_autoptr(GError) error = NULL;
+    E2eeDevice *second;
+
+    second = vf->e->other = e2ee_device_new(vf->e->fx->server, ALICE,
+                                            "ALICE2DEV");
+    matrix_crypto_machine_set_verification_allow_plaintext(second->machine,
+                                                           TRUE);
+    e2ee_sync(second);
+    e2ee_settle_one(second);
+    g_signal_handlers_disconnect_by_data(vf->e->alice->machine, vf);
+    g_signal_connect(second->machine, "verification-request",
+                     G_CALLBACK(on_alice_request), vf);
+
+    cli_start(c, NULL);
+    cli_until_waiting(c, vf->e->alice);
+    device_query_keys(second, BOT);
+
+    first = matrix_crypto_machine_request_device_verification(
+        vf->e->alice->machine, BOT, BOT_DEVICE, &error);
+    g_assert_no_error(error);
+    ALICE_UNTIL(vf, cli_said(c, "1) " ALICE ", device ALICEDEV"));
+    vf->alice_req = matrix_crypto_machine_request_device_verification(
+        second->machine, BOT, BOT_DEVICE, &error);
+    g_assert_no_error(error);
+    PUMP_UNTIL((e2ee_sync(second), e2ee_settle_one(second),
+                cli_said(c, "2) " ALICE ", device ALICE2DEV")));
+
+    /* The first is withdrawn; the list is offered again, the second
+     * keeping its number. */
+    g_string_truncate(c->out.text, 0);
+    matrix_verification_request_cancel(first);
+    ALICE_UNTIL(vf, cli_said(c, "2) " ALICE ", device ALICE2DEV"));
+    g_assert_false(cli_said(c, "1) "));
+
+    /* "1", typed for the request that is gone: nothing accepted. */
+    cli_answer(c->proc, "1\n");
+    PUMP_UNTIL(cli_said(c, "No request waiting has that number"));
+    g_assert_false(cli_said(c, "Accept " ALICE));
+    pump_for(300);
+    g_assert_cmpint(matrix_verification_request_get_state(vf->alice_req), ==,
+                    MATRIX_VERIFICATION_STATE_REQUESTED);
+
+    /* Its own number, then "n": still nothing; then "2" and "y". */
+    cli_answer(c->proc, "2\n");
+    PUMP_UNTIL(cli_said(c, "Accept " ALICE ", device ALICE2DEV? [y/N]"));
+    cli_answer(c->proc, "n\n");
+    pump_for(300);
+    g_assert_cmpint(matrix_verification_request_get_state(vf->alice_req), ==,
+                    MATRIX_VERIFICATION_STATE_REQUESTED);
+    g_string_truncate(c->out.text, 0);
+    cli_answer(c->proc, "2\n");
+    PUMP_UNTIL(cli_said(c, "Accept " ALICE ", device ALICE2DEV? [y/N]"));
+    cli_answer(c->proc, "y\n");
+    {
+        gint64 deadline = g_get_monotonic_time() + WAIT_MS * 1000;
+
+        while (!(cli_said(c, "Do they match what " ALICE
+                          " sees on device ALICE2DEV?"))) {
+            e2ee_sync(second);
+            e2ee_settle_one(second);
+            g_main_context_iteration(NULL, FALSE);
+            g_assert_cmpint(g_get_monotonic_time(), <, deadline);
+        }
+    }
+    cli_answer(c->proc, "n\n");
+    g_assert_cmpint(cli_wait(c), ==, 1);
     cli_free(c);
 }
 
@@ -4733,7 +4972,7 @@ test_verify_cli_plaintext_hint(void)
     ALICE_UNTIL(vf, cli_said(c, "Note: " ALICE " is verifying in plaintext; "
                                 "verify from an encrypted DM, or set "
                                 "encryption_verify_allow_plaintext: true"));
-    g_assert_false(cli_said(c, "Do they match?"));
+    g_assert_false(cli_said(c, "Do they match"));
     matrix_verification_request_cancel(vf->alice_req);
     ALICE_UNTIL(vf, c->out.eof);
     g_assert_cmpint(cli_wait(c), ==, 1);
@@ -7448,8 +7687,16 @@ main(int argc, char *argv[])
                     test_verify_per_sender_cap);
     g_test_add_func("/mg-channel/verify/unlisted-device-no-card",
                     test_verify_unlisted_device_no_card);
+    g_test_add_func("/mg-channel/verify/dm-not-encrypted",
+                    test_verify_dm_not_encrypted);
+    g_test_add_func("/mg-channel/verify/dm-refusal-escaped",
+                    test_verify_dm_refusal_escaped);
+    g_test_add_func("/mg-channel/verify/hint-escaped-once",
+                    test_verify_hint_escaped_once);
     g_test_add_func("/mg-channel/verify/cli", test_verify_cli);
     g_test_add_func("/mg-channel/verify/cli-pick", test_verify_cli_pick);
+    g_test_add_func("/mg-channel/verify/cli-pick-withdrawn",
+                    test_verify_cli_pick_withdrawn);
     g_test_add_func("/mg-channel/verify/cli-bootstrap",
                     test_verify_cli_bootstrap);
     g_test_add_func("/mg-channel/verify/cli-refused-while-agent-runs",

@@ -5140,17 +5140,40 @@ verify_flow_refused(VerifyFlow *flow)
     return matrix_verification_request_get_plaintext_refused(flow->request);
 }
 
-/* The operator's one line, the peer's id escaped. */
+/*
+ * The operator's one line, raw: lc_verification_set_hint() and
+ * lc_verification_set_cancelled() escape what they store, at the
+ * boundary.  This escaped the peer's id as well, so a backslash in it
+ * reached the operator escaped two or three times (VENTURE #605 I-3).
+ */
 static gchar *
-verify_refused_hint(MatrixVerificationRequest *req)
+verify_refused_hint_text(const gchar *peer)
 {
-    g_autofree gchar *peer = lc_verification_escape(
-        matrix_verification_request_get_other_user_id(req));
-
     return g_strdup_printf("%s is verifying in plaintext; verify from an "
                            "encrypted DM, or set "
                            "encryption_verify_allow_plaintext: true",
                            peer != NULL ? peer : "the other side");
+}
+
+static gchar *
+verify_refused_hint(MatrixVerificationRequest *req)
+{
+    return verify_refused_hint_text(
+        matrix_verification_request_get_other_user_id(req));
+}
+
+void
+lc_matrix_glib_channel_test_refused_snapshot(
+    const gchar     *peer,
+    LcVerification  *v
+){
+    g_autofree gchar *hint = verify_refused_hint_text(peer);
+    g_autofree gchar *why = g_strdup_printf("%s (ended as %s)", hint,
+                                            "m.timeout");
+
+    /* What verify_snapshot() does with it, for a refused flow that ended. */
+    lc_verification_set_hint(v, hint);
+    lc_verification_set_cancelled(v, "lc.plaintext_refused", why);
 }
 
 /*
@@ -5738,6 +5761,8 @@ typedef struct {
     gchar               *dm_id;      /* the DM made for this request */
     gulong               room_added_id;
     guint                dm_timeout_id;  /* lc_source token */
+    MatrixRoom          *dm_room;    /* the DM, waiting to be encrypted */
+    gulong               encrypted_id;
 } VerifyStartData;
 
 static void
@@ -5747,6 +5772,9 @@ verify_start_data_free(gpointer data)
 
     if (sd->client != NULL && sd->room_added_id != 0)
         g_signal_handler_disconnect(sd->client, sd->room_added_id);
+    if (sd->dm_room != NULL && sd->encrypted_id != 0)
+        g_signal_handler_disconnect(sd->dm_room, sd->encrypted_id);
+    g_clear_object(&sd->dm_room);
     lc_source_remove(sd->dm_timeout_id);
     g_free(sd->user_id);
     g_free(sd->device_id);
@@ -5756,8 +5784,16 @@ verify_start_data_free(gpointer data)
     g_free(sd);
 }
 
-/* How long a DM made for a verification may take to reach the client. */
+/* How long a DM made for a verification may take to reach the client,
+ * encrypted. */
 #define VERIFY_DM_WAIT_MS (30000)
+static guint verify_dm_wait_ms = VERIFY_DM_WAIT_MS;
+
+void
+lc_matrix_glib_channel_test_set_verify_dm_wait(guint ms)
+{
+    verify_dm_wait_ms = ms > 0 ? ms : VERIFY_DM_WAIT_MS;
+}
 
 /* Asks @sd's user to verify in @room (in-room: Megolm, works under the
  * strict default), as a flow of ours; returns the task. */
@@ -5778,13 +5814,36 @@ verify_request_in_room(
                                 "the Matrix channel disconnected");
         return;
     }
+    /*
+     * In an encrypted room only (VENTURE #605 I-1): the request is a room
+     * message, and in a room whose m.room.encryption the client has not
+     * applied -- not yet, or because a homeserver dropped it -- it would
+     * go out in the clear.  The shared-room search takes encrypted rooms
+     * only; a DM made for this waits for its encryption first
+     * (verify_in_dm()).  This is the check both rely on.
+     */
+    if (!matrix_room_is_encrypted(room)) {
+        g_autofree gchar *room_esc = lc_verification_escape(
+            matrix_room_get_room_id(room));
+
+        g_task_return_new_error(task, LC_VERIFICATION_ERROR,
+                                LC_VERIFICATION_ERROR_FAILED,
+                                "%s is not encrypted; nothing was sent",
+                                room_esc);
+        return;
+    }
     request = matrix_crypto_machine_request_user_verification(
         self->machine, room, sd->user_id, &error);
     if (request == NULL) {
+        /* The homeserver's or matrix-glib's words reach a terminal and a
+         * card: escaped, like every other text of theirs (I-2). */
+        g_autofree gchar *why = lc_verification_escape(
+            error != NULL ? error->message : "unknown");
+
         g_task_return_new_error(task, LC_VERIFICATION_ERROR,
                                 LC_VERIFICATION_ERROR_FAILED,
                                 "could not ask %s to verify: %s", sd->user_id,
-                                error != NULL ? error->message : "unknown");
+                                why);
         return;
     }
     flow = verify_flow_add(self, request);
@@ -5804,8 +5863,62 @@ verify_dm_waited(GTask *task)
     if (sd->room_added_id != 0)
         g_signal_handler_disconnect(sd->client, sd->room_added_id);
     sd->room_added_id = 0;
+    if (sd->encrypted_id != 0)
+        g_signal_handler_disconnect(sd->dm_room, sd->encrypted_id);
+    sd->encrypted_id = 0;
+    g_clear_object(&sd->dm_room);
     lc_source_remove(sd->dm_timeout_id);
     sd->dm_timeout_id = 0;
+}
+
+static gboolean on_verify_dm_timeout(gpointer user_data);
+
+static void
+on_verify_dm_encrypted(
+    GObject    *object,
+    GParamSpec *pspec,
+    gpointer    user_data
+){
+    GTask *task = user_data;
+
+    (void)pspec;
+    if (!matrix_room_is_encrypted(MATRIX_ROOM(object)))
+        return;
+    verify_dm_waited(task);
+    verify_request_in_room(task, MATRIX_ROOM(object));
+    g_object_unref(task);
+}
+
+/*
+ * The DM made for this request is known to the client: ask in it once it
+ * is encrypted (I-1).  A new room's m.room.encryption may be applied a
+ * sync after the room itself arrives, or never if a homeserver dropped
+ * it; the request waits for it, within the same VERIFY_DM_WAIT_MS, and
+ * fails rather than going out in the clear.  Takes @task's reference.
+ */
+static void
+verify_in_dm(
+    GTask      *task,
+    MatrixRoom *room
+){
+    VerifyStartData *sd = g_task_get_task_data(task);
+
+    if (matrix_room_is_encrypted(room)) {
+        verify_dm_waited(task);
+        verify_request_in_room(task, room);
+        g_object_unref(task);
+        return;
+    }
+    if (sd->room_added_id != 0)
+        g_signal_handler_disconnect(sd->client, sd->room_added_id);
+    sd->room_added_id = 0;
+    sd->dm_room = g_object_ref(room);
+    sd->encrypted_id = g_signal_connect(room, "notify::encrypted",
+                                        G_CALLBACK(on_verify_dm_encrypted),
+                                        task);
+    if (sd->dm_timeout_id == 0)
+        sd->dm_timeout_id = lc_timeout_add(verify_dm_wait_ms,
+                                           on_verify_dm_timeout, task);
 }
 
 static void
@@ -5820,9 +5933,7 @@ on_verify_dm_room(
     (void)client;
     if (g_strcmp0(matrix_room_get_room_id(room), sd->dm_id) != 0)
         return;
-    verify_dm_waited(task);
-    verify_request_in_room(task, room);
-    g_object_unref(task);
+    verify_in_dm(task, room);
 }
 
 static gboolean
@@ -5836,7 +5947,8 @@ on_verify_dm_timeout(gpointer user_data)
     g_task_return_new_error(task, LC_VERIFICATION_ERROR,
                             LC_VERIFICATION_ERROR_FAILED,
                             "the direct chat made with %s never reached "
-                            "the client", sd->user_id);
+                            "the client encrypted; nothing was sent",
+                            sd->user_id);
     g_object_unref(task);
     return G_SOURCE_REMOVE;
 }
@@ -5856,23 +5968,24 @@ on_verify_dm_created(
     sd->dm_id = matrix_client_create_dm_finish(MATRIX_CLIENT(source), result,
                                                &error);
     if (sd->dm_id == NULL) {
+        g_autofree gchar *why = lc_verification_escape(error->message);
+
         g_task_return_new_error(task, LC_VERIFICATION_ERROR,
                                 LC_VERIFICATION_ERROR_FAILED,
                                 "could not make an encrypted direct chat "
-                                "with %s: %s", sd->user_id, error->message);
-        g_object_unref(task);
-        return;
-    }
-    room = matrix_client_get_room(MATRIX_CLIENT(source), sd->dm_id);
-    if (room != NULL) {
-        verify_request_in_room(task, room);
+                                "with %s: %s", sd->user_id, why);
         g_object_unref(task);
         return;
     }
     sd->client = g_object_ref(MATRIX_CLIENT(source));
+    room = matrix_client_get_room(MATRIX_CLIENT(source), sd->dm_id);
+    if (room != NULL) {
+        verify_in_dm(task, room);
+        return;
+    }
     sd->room_added_id = g_signal_connect(sd->client, "room-added",
                                          G_CALLBACK(on_verify_dm_room), task);
-    sd->dm_timeout_id = lc_timeout_add(VERIFY_DM_WAIT_MS,
+    sd->dm_timeout_id = lc_timeout_add(verify_dm_wait_ms,
                                        on_verify_dm_timeout, task);
 }
 
@@ -5892,10 +6005,12 @@ on_verify_keys(
 
     if (!matrix_crypto_machine_query_keys_finish(MATRIX_CRYPTO_MACHINE(source),
                                                  result, &error)) {
+        g_autofree gchar *why = lc_verification_escape(error->message);
+
         g_task_return_new_error(task, LC_VERIFICATION_ERROR,
                                 LC_VERIFICATION_ERROR_FAILED,
                                 "could not fetch %s's devices: %s",
-                                sd->user_id, error->message);
+                                sd->user_id, why);
         return;
     }
     if (self->machine == NULL || self->machine != sd->machine) {

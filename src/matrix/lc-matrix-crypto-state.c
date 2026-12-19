@@ -130,6 +130,51 @@ closing_wait(const gchar *directory)
     g_mutex_unlock(&closing_lock);
 }
 
+/*
+ * The locks this process holds, by the lock file's device and inode
+ * (VENTURE #605).  flock() alone was meant to refuse a second open in
+ * the same process too, and on a local disk it does -- but on NFS flock
+ * is emulated with POSIX record locks, which belong to the process: a
+ * second open in the same process takes the "lock" again, and closing
+ * either descriptor drops it for both.  So the process keeps its own
+ * set and refuses from it first, whatever the filesystem does.
+ */
+static GMutex      held_lock;
+static GHashTable *held = NULL;    /* "dev:ino" -> NULL */
+static gboolean    test_flock_ignored = FALSE;
+
+static gchar *
+held_key(const struct stat *st)
+{
+    return g_strdup_printf("%" G_GUINT64_FORMAT ":%" G_GUINT64_FORMAT,
+                           (guint64)st->st_dev, (guint64)st->st_ino);
+}
+
+/* Lets go of a lock take_lock() returned: out of the set, then closed. */
+static void
+release_lock(gint fd)
+{
+    struct stat st;
+
+    if (fd < 0)
+        return;
+    if (fstat(fd, &st) == 0) {
+        g_autofree gchar *key = held_key(&st);
+
+        g_mutex_lock(&held_lock);
+        if (held != NULL)
+            g_hash_table_remove(held, key);
+        g_mutex_unlock(&held_lock);
+    }
+    close(fd);
+}
+
+void
+lc_matrix_crypto_state_test_ignore_flock(gboolean ignore)
+{
+    test_flock_ignored = ignore;
+}
+
 typedef struct
 {
     gchar             *directory;
@@ -163,8 +208,7 @@ close_in_thread(
     g_clear_object(&data->store);
     g_clear_object(&data->secrets);
     /* The lock goes last: another process may open the state now. */
-    if (data->lock_fd >= 0)
-        close(data->lock_fd);
+    release_lock(data->lock_fd);
     data->lock_fd = -1;
     closing_done(data->directory);
     g_task_return_boolean(task, TRUE);
@@ -208,8 +252,7 @@ lc_matrix_crypto_state_finalize(GObject *object)
     self = LC_MATRIX_CRYPTO_STATE(object);
     /* Only a state whose open failed gets here holding the lock, and it
      * is released on the worker that opened it. */
-    if (self->lock_fd >= 0)
-        close(self->lock_fd);
+    release_lock(self->lock_fd);
     g_free(self->directory);
     g_free(self->display_name);
     G_OBJECT_CLASS(lc_matrix_crypto_state_parent_class)->finalize(object);
@@ -463,9 +506,11 @@ open_data_free(gpointer user_data)
  * directory, opened like every other file here (no symlink, a regular
  * file of ours), locked with flock(LOCK_EX | LOCK_NB): a held lock is
  * an error at once, never a wait.  The holder's pid is written into the
- * file so the refusal can name it.  flock() locks belong to the open
- * file, so a second open in the same process is refused as well.
- * Worker thread only.  Returns the locked descriptor, or -1.
+ * file so the refusal can name it.  A second open in the same process
+ * is refused from the process's own set of held locks (see held_lock):
+ * flock() would refuse it on a local disk, but not on NFS.  Release
+ * with release_lock().  Worker thread only.  Returns the locked
+ * descriptor, or -1.
  */
 static gint
 take_lock(
@@ -476,6 +521,8 @@ take_lock(
     gchar pid[32];
     gint fd;
     gint saved;
+    g_autofree gchar *key = NULL;
+    gboolean mine;
 
     fd = openat(matrix_fd, LOCK_FILE,
                 O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0600);
@@ -494,9 +541,35 @@ take_lock(
         return -1;
     }
 
-    if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
+    /* This process first, whatever the filesystem's flock does (#605):
+     * refused here, it is refused as the flock would have been, our own
+     * pid named. */
+    key = held_key(&st);
+    g_mutex_lock(&held_lock);
+    if (held == NULL)
+        held = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+    mine = g_hash_table_contains(held, key);
+    if (!mine)
+        g_hash_table_add(held, g_strdup(key));
+    g_mutex_unlock(&held_lock);
+    if (mine) {
+        close(fd);
+        g_set_error(error, G_IO_ERROR, G_IO_ERROR_BUSY,
+                    "the agent's Matrix encryption state is in use by "
+                    "another process (pid %ld) -- most likely the agent "
+                    "itself, or a libreclaw matrix-verify run.  Stop the "
+                    "agent before running matrix-verify, and never run two "
+                    "on one state", (glong)getpid());
+        return -1;
+    }
+
+    if (!test_flock_ignored && flock(fd, LOCK_EX | LOCK_NB) != 0) {
         gchar holder[32] = { 0 };
         gssize n;
+
+        g_mutex_lock(&held_lock);
+        g_hash_table_remove(held, key);
+        g_mutex_unlock(&held_lock);
 
         saved = errno;
         if (saved != EWOULDBLOCK) {

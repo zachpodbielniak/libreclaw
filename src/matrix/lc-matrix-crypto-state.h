@@ -198,6 +198,16 @@ lc_matrix_crypto_state_remove(
     GError      **error
 );
 
+/*
+ * lc_matrix_crypto_state_test_ignore_flock:
+ * @ignore: %TRUE to take every lock without flock()
+ *
+ * Test seam (VENTURE #605): what NFS does to flock() within a process --
+ * a second open of the same state in the same process gets the lock --
+ * so a test can show the process's own set still refuses it.
+ */
+void lc_matrix_crypto_state_test_ignore_flock(gboolean ignore);
+
 G_END_DECLS
 
 #endif /* LC_MATRIX_CRYPTO_STATE_H */

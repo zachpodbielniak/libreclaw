@@ -83,6 +83,7 @@ typedef enum {
     PROMPT_PASSWORD,
     PROMPT_ACCEPT,
     PROMPT_PICK,
+    PROMPT_CONFIRM_PICK,
     PROMPT_MATCH
 } Prompt;
 
@@ -95,6 +96,9 @@ typedef struct {
     gboolean          reading;     /* a read_line_async() is outstanding */
     gchar            *flow_id;     /* the flow this run follows */
     GPtrArray        *waiting;     /* LcVerification: requests to pick from */
+    GHashTable       *labels;      /* flow id -> its number, never reused */
+    guint             next_label;  /* the number the next request gets */
+    gchar            *picked_id;   /* picked, waiting for "Accept ...?" */
     GHashTable       *hinted;      /* flow ids whose hint was printed */
     gboolean          finishing;
     gint              status;
@@ -220,12 +224,17 @@ offer_waiting(Verify *v)
 
     if (v->waiting->len == 0)
         return;
+    /* A pick being confirmed is not interrupted by the list. */
+    if (v->picked_id != NULL)
+        return;
     g_print("\nRequests to verify this agent's device:\n");
     for (i = 0; i < v->waiting->len; i++) {
         LcVerification *w = g_ptr_array_index(v->waiting, i);
         const gchar *device = lc_verification_get_other_device_id(w);
 
-        g_print("  %u) %s, device %s\n", i + 1,
+        g_print("  %u) %s, device %s\n",
+                GPOINTER_TO_UINT(g_hash_table_lookup(
+                    v->labels, lc_verification_get_id(w))),
                 lc_verification_get_other_user_id(w),
                 device != NULL ? device : "(not named)");
     }
@@ -256,14 +265,57 @@ decline_waiting(
     g_ptr_array_set_size(v->waiting, 0);
 }
 
-/* The operator's pick: a number takes that request (accepting it), the
- * others are declined; an empty answer waits for more. */
+/* The waiting request with @id, or NULL when it is gone. */
+static LcVerification *
+find_waiting(
+    Verify      *v,
+    const gchar *id
+){
+    guint i;
+
+    for (i = 0; id != NULL && i < v->waiting->len; i++) {
+        LcVerification *w = g_ptr_array_index(v->waiting, i);
+
+        if (g_strcmp0(lc_verification_get_id(w), id) == 0)
+            return w;
+    }
+    return NULL;
+}
+
+/* A request newly waiting gets the next number; a number is never given
+ * to another request, so one typed against an older list names the
+ * request it named then, or nothing. */
+static void
+label_waiting(
+    Verify         *v,
+    LcVerification *flow
+){
+    const gchar *id = lc_verification_get_id(flow);
+
+    if (!g_hash_table_contains(v->labels, id))
+        g_hash_table_insert(v->labels, g_strdup(id),
+                            GUINT_TO_POINTER(++v->next_label));
+}
+
+/*
+ * The operator's pick: a number names a request by the label it was
+ * listed with (VENTURE #605).  The list used to be numbered by position,
+ * so a request withdrawn while the operator typed renumbered the rest
+ * and the read already waiting accepted a different request than the
+ * one on the screen.  A label is never reused, a pick of a request that
+ * is gone is refused, and the pick is confirmed by user and device
+ * before anything is accepted.  An empty answer waits for more.
+ */
 static void
 pick(
     Verify      *v,
     const gchar *line
 ){
     guint64 n = 0;
+    guint i;
+    LcVerification *chosen = NULL;
+    g_autofree gchar *question = NULL;
+    const gchar *device;
 
     if (line == NULL) {
         finish(v, EXIT_FAILURE);
@@ -271,13 +323,55 @@ pick(
     }
     if (line[0] == '\0')
         return;
-    if (!g_ascii_string_to_unsigned(line, 10, 1, v->waiting->len, &n, NULL)) {
-        g_print("Not one of the numbers.\n");
+    if (g_ascii_string_to_unsigned(line, 10, 1, G_MAXUINT, &n, NULL)) {
+        for (i = 0; i < v->waiting->len; i++) {
+            LcVerification *w = g_ptr_array_index(v->waiting, i);
+
+            if (GPOINTER_TO_UINT(g_hash_table_lookup(
+                    v->labels, lc_verification_get_id(w))) == (guint)n) {
+                chosen = w;
+                break;
+            }
+        }
+    }
+    if (chosen == NULL) {
+        g_print("No request waiting has that number (it may have been "
+                "withdrawn).\n");
         offer_waiting(v);
         return;
     }
-    v->flow_id = g_strdup(lc_verification_get_id(
-        g_ptr_array_index(v->waiting, (guint)n - 1)));
+
+    v->picked_id = g_strdup(lc_verification_get_id(chosen));
+    device = lc_verification_get_other_device_id(chosen);
+    question = g_strdup_printf("Accept %s, device %s? [y/N] ",
+                               lc_verification_get_other_user_id(chosen),
+                               device != NULL ? device : "(not named)");
+    ask(v, PROMPT_CONFIRM_PICK, question);
+}
+
+/* The answer to "Accept <user>, device <device>?". */
+static void
+confirm_pick(
+    Verify      *v,
+    const gchar *line
+){
+    g_autofree gchar *picked = g_steal_pointer(&v->picked_id);
+
+    if (line == NULL) {
+        finish(v, EXIT_FAILURE);
+        return;
+    }
+    if (!is_yes(line)) {
+        offer_waiting(v);
+        return;
+    }
+    /* Withdrawn while the question was open: nothing to accept. */
+    if (find_waiting(v, picked) == NULL) {
+        g_print("That request was withdrawn meanwhile.\n");
+        offer_waiting(v);
+        return;
+    }
+    v->flow_id = g_steal_pointer(&picked);
     decline_waiting(v, v->flow_id);
     decide(v, LC_VERIFICATION_DECISION_ACCEPT);
 }
@@ -307,6 +401,7 @@ forget_waiting(
         if (g_strcmp0(lc_verification_get_id(
                           g_ptr_array_index(v->waiting, i)), id) == 0) {
             g_ptr_array_remove_index(v->waiting, i);
+            g_hash_table_remove(v->labels, id);
             return;
         }
     }
@@ -396,6 +491,10 @@ on_line(
 
     case PROMPT_PICK:
         pick(v, line);
+        break;
+
+    case PROMPT_CONFIRM_PICK:
+        confirm_pick(v, line);
         break;
 
     case PROMPT_MATCH:
@@ -506,6 +605,7 @@ on_flow(
         } else {
             forget_waiting(v, lc_verification_get_id(flow));
             g_ptr_array_add(v->waiting, g_object_ref(flow));
+            label_waiting(v, flow);
             offer_waiting(v);
             return;
         }
@@ -547,10 +647,19 @@ on_flow(
         g_print("Exchanging keys...\n");
         break;
 
-    case LC_VERIFICATION_STATE_SAS:
+    case LC_VERIFICATION_STATE_SAS: {
+        g_autofree gchar *question = NULL;
+
+        /* Named, so the emoji are compared with the right screen. */
         show_sas(flow);
-        ask(v, PROMPT_MATCH, "Do they match? [y = match, n = they differ] ");
+        question = g_strdup_printf(
+            "Do they match what %s sees on device %s? "
+            "[y = match, n = they differ] ",
+            lc_verification_get_other_user_id(flow),
+            device != NULL ? device : "(not named)");
+        ask(v, PROMPT_MATCH, question);
         break;
+    }
 
     case LC_VERIFICATION_STATE_CONFIRMED:
         g_print("Confirmed; waiting for %s to confirm too...\n",
@@ -766,6 +875,7 @@ lc_matrix_verify_run(
     v.loop = g_main_loop_new(NULL, FALSE);
     v.waiting = g_ptr_array_new_with_free_func(g_object_unref);
     v.hinted = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+    v.labels = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
     v.input_cancel = g_cancellable_new();
     stdin_stream = g_unix_input_stream_new(STDIN_FILENO, FALSE);
     v.input = g_data_input_stream_new(stdin_stream);
@@ -793,6 +903,8 @@ lc_matrix_verify_run(
     g_free(v.flow_id);
     g_ptr_array_unref(v.waiting);
     g_hash_table_unref(v.hinted);
+    g_hash_table_unref(v.labels);
+    g_free(v.picked_id);
     g_main_loop_unref(v.loop);
     return v.status;
 }

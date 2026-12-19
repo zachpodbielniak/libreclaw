@@ -1802,13 +1802,51 @@ handle_frame(LcClawtillaChannel *self, const LcBridgeFrame *frame)
  * carries the account's password, and a malformed or oversized one must
  * not leave it in freed memory either (VENTURE #595 review).  The NUL
  * read_line() added is part of the allocation and goes too.  json-glib's
- * own scanner copies of a parsed line cannot be reached from here.
+ * own scanner copies of a parsed line cannot be reached from here; the
+ * parsed tree's copy of a password is wiped by wipe_parsed_password().
+ * Known limit: GDataInputStream reads through a GBufferedInputStream,
+ * whose ring buffer still holds the bytes of the line until later reads
+ * overwrite them, and is freed unwiped with the stream.  Not ours to
+ * reach without replacing the reader (VENTURE #605).
  */
 static void
 line_release(gchar *line, gsize length)
 {
     wipe_buffer("line", line, length + 1);
     g_free(line);
+}
+
+/*
+ * The parsed tree's copy of a password, wiped in place before the parser
+ * frees it (VENTURE #605).  take_password() does this for a matrix.verify
+ * that decoded and reached its handler; a line that parsed but did not
+ * decode (no kind, a wrong version), or a frame of another kind that
+ * carried one, kept its "payload.password" string in the tree and freed
+ * it unwiped.  Only that one place, read without recursion: a deep tree
+ * is not walked on the strength of a line from the socket.
+ */
+static void
+wipe_parsed_password(JsonNode *root)
+{
+    JsonObject *obj;
+    JsonNode *payload;
+    JsonNode *password;
+    gchar *inside;
+
+    if (root == NULL || !JSON_NODE_HOLDS_OBJECT(root))
+        return;
+    obj = json_node_get_object(root);
+    payload = obj != NULL ? json_object_get_member(obj, "payload") : NULL;
+    if (payload == NULL || !JSON_NODE_HOLDS_OBJECT(payload))
+        return;
+    obj = json_node_get_object(payload);
+    password = obj != NULL ? json_object_get_member(obj, "password") : NULL;
+    if (password == NULL || !JSON_NODE_HOLDS_VALUE(password) ||
+        json_node_get_value_type(password) != G_TYPE_STRING)
+        return;
+    inside = (gchar *)json_node_get_string(password);
+    if (inside != NULL)
+        wipe_buffer("password", inside, strlen(inside));
 }
 
 static void
@@ -1876,6 +1914,7 @@ on_line_read(GObject *source, GAsyncResult *result, gpointer user_data)
             g_warning("clawtilla: unparseable frame: %s",
                       parse_error->message);
         }
+        wipe_parsed_password(json_parser_get_root(parser));
     }
 
     line_release(line, length);

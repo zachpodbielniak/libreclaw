@@ -314,4 +314,19 @@ void lc_matrix_glib_channel_test_set_create_wait(guint ms);
  */
 void lc_matrix_glib_channel_test_set_room_map_max(guint max);
 
+/*
+ * Test seam, not API: how long a direct chat made for an outgoing
+ * verification may take to reach the client encrypted (0 restores the
+ * default, 30 s) (VENTURE #605).
+ */
+void lc_matrix_glib_channel_test_set_verify_dm_wait(guint ms);
+
+/*
+ * Test seam, not API: puts on @v the hint and cancel reason a flow that
+ * @peer verified in plaintext ends with, as the channel builds them
+ * (VENTURE #605: escaped once, at the boundary).
+ */
+void lc_matrix_glib_channel_test_refused_snapshot(const gchar    *peer,
+                                                  LcVerification *v);
+
 G_END_DECLS
