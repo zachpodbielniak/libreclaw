@@ -217,7 +217,7 @@ test_post_receive_off_loop(void)
 	g_source_remove(beat_id);
 
 	g_assert_cmpint(emit_us, <, 500 * 1000);
-	g_assert_cmpint(hb.max_gap, <, 500 * 1000);
+	g_assert_cmpint(heartbeat_gap(&hb), <, 500 * 1000);
 	g_assert_cmpuint(hb.beats, >, 20);
 	g_assert_nonnull(strstr(seen, "slow-hook-output"));
 	g_assert_nonnull(strstr(seen, "hello there"));
@@ -371,7 +371,7 @@ test_command_spawn_off_loop(void)
 	lc_spawn_test_set_stall_ms(0);
 
 	g_assert_cmpint(emit_us, <, 500 * 1000);
-	g_assert_cmpint(hb.max_gap, <, 500 * 1000);
+	g_assert_cmpint(heartbeat_gap(&hb), <, 500 * 1000);
 	g_assert_true(gate_marked(fx));
 	g_assert_cmpstr(gate_last_reply(fx), ==,
 	                "(command completed, no output)");

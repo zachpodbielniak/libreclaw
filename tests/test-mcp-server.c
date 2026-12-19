@@ -32,6 +32,8 @@
 #include <libsoup/soup.h>
 #include <string.h>
 
+#include "slow-api.h"
+
 #ifndef BUILD_OUTDIR
 #  define BUILD_OUTDIR "build/release"
 #endif
@@ -1053,6 +1055,126 @@ test_create_room_round_trip (void)
     fixture_teardown (f);
 }
 
+/*
+ * VENTURE #704: every tool but create_room made its REST call from a
+ * synchronous handler, on the server's main loop, so a slow daemon held
+ * every other request -- a ping included -- until it answered.  Against
+ * an API whose /status takes two seconds (tests/slow-api.h, on its own
+ * thread), a ping sent right after get_status must be answered at once,
+ * and get_status must still be answered afterwards.
+ */
+static void
+test_slow_api_keeps_server_responsive (void)
+{
+    SlowApi *api;
+    Fixture  f = { 0 };
+    g_autoptr(GError)           error  = NULL;
+    g_autoptr(GSubprocess)      sp     = NULL;
+    g_autoptr(JsonParser)       parser = NULL;
+    g_autoptr(GDataInputStream) in     = NULL;
+    g_autofree gchar           *url    = NULL;
+    GOutputStream *stdin_stream;
+    GInputStream  *stdout_stream;
+    JsonObject    *obj;
+    gint64         t0;
+    gint64         ping_ms   = -1;
+    gint64         status_ms = -1;
+    gboolean       status_ok = FALSE;
+    gint64         deadline;
+
+    if (!g_file_test (SERVER_PATH, G_FILE_TEST_IS_EXECUTABLE)) {
+        g_test_skip ("libreclaw-mcp-server not built — skipping");
+        return;
+    }
+
+    api    = slow_api_start ();
+    f.mctx = g_main_context_new ();
+    parser = json_parser_new ();
+    url    = g_strdup_printf ("http://127.0.0.1:%u", api->port);
+    {
+        g_autoptr(GSubprocessLauncher) lc = g_subprocess_launcher_new (
+            G_SUBPROCESS_FLAGS_STDIN_PIPE
+            | G_SUBPROCESS_FLAGS_STDOUT_PIPE
+            | G_SUBPROCESS_FLAGS_STDERR_SILENCE);
+        g_subprocess_launcher_setenv (lc, "LIBRECLAW_API_TOKEN", "anything",
+                                       TRUE);
+        sp = g_subprocess_launcher_spawn (lc, &error, SERVER_PATH,
+                                           "--api-url", url, NULL);
+        g_assert_no_error (error);
+    }
+    stdin_stream  = g_subprocess_get_stdin_pipe (sp);
+    stdout_stream = g_subprocess_get_stdout_pipe (sp);
+    in = g_data_input_stream_new (stdout_stream);
+    g_data_input_stream_set_newline_type (in, G_DATA_STREAM_NEWLINE_TYPE_LF);
+
+    send_line (stdin_stream,
+        "{\"jsonrpc\":\"2.0\",\"id\":\"init\",\"method\":\"initialize\","
+        "\"params\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{},"
+        "\"clientInfo\":{\"name\":\"mcp-test\",\"version\":\"1.0\"}}}");
+    send_line (stdin_stream,
+        "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}");
+    obj = read_response (&f, stdout_stream, in, "init", parser);
+    g_assert_nonnull (obj);
+
+    t0 = g_get_monotonic_time ();
+    send_line (stdin_stream,
+        "{\"jsonrpc\":\"2.0\",\"id\":\"slow\",\"method\":\"tools/call\","
+        "\"params\":{\"name\":\"get_status\",\"arguments\":{}}}");
+    send_line (stdin_stream,
+        "{\"jsonrpc\":\"2.0\",\"id\":\"p\",\"method\":\"ping\"}");
+
+    /* Both answers, in whatever order they come, timed from the send. */
+    deadline = t0 + 15 * G_USEC_PER_SEC;
+    while ((ping_ms < 0 || status_ms < 0) &&
+           g_get_monotonic_time () < deadline) {
+        g_autofree gchar *line = NULL;
+        g_autoptr(GError) rerr = NULL;
+        const gchar      *id;
+
+        line = g_data_input_stream_read_line (in, NULL, NULL, &rerr);
+        g_assert_no_error (rerr);
+        g_assert_nonnull (line);
+        if (line[0] == '\0' ||
+            !json_parser_load_from_data (parser, line, -1, NULL))
+            continue;
+        obj = json_node_get_object (json_parser_get_root (parser));
+        if (obj == NULL || !json_object_has_member (obj, "id"))
+            continue;
+        id = json_object_get_string_member (obj, "id");
+        if (g_strcmp0 (id, "p") == 0) {
+            ping_ms = (g_get_monotonic_time () - t0) / 1000;
+        } else if (g_strcmp0 (id, "slow") == 0) {
+            JsonObject *res = json_object_get_object_member (obj, "result");
+            JsonArray  *content;
+
+            status_ms = (g_get_monotonic_time () - t0) / 1000;
+            content = res != NULL
+                ? json_object_get_array_member (res, "content") : NULL;
+            status_ok = content != NULL &&
+                json_array_get_length (content) >= 1 &&
+                g_strstr_len (json_object_get_string_member (
+                    json_array_get_object_element (content, 0), "text"),
+                    -1, "uptime_seconds") != NULL;
+        }
+    }
+    g_test_message ("ping answered after %" G_GINT64_FORMAT " ms, "
+                    "get_status after %" G_GINT64_FORMAT " ms",
+                    ping_ms, status_ms);
+
+    g_assert_cmpint (ping_ms, >=, 0);
+    g_assert_cmpint (status_ms, >=, 0);
+    g_assert_cmpint (ping_ms, <, 1000);
+    g_assert_cmpint (ping_ms, <, status_ms);
+    g_assert_cmpint (status_ms, >=, SLOW_API_DELAY_MS - 500);
+    g_assert_true (status_ok);
+
+    g_output_stream_close (stdin_stream, NULL, NULL);
+    g_subprocess_force_exit (sp);
+    g_subprocess_wait (sp, NULL, NULL);
+    g_main_context_unref (f.mctx);
+    slow_api_stop (api);
+}
+
 int
 main (int argc, char **argv)
 {
@@ -1093,6 +1215,8 @@ main (int argc, char **argv)
                       test_create_room_round_trip);
     g_test_add_func ("/lc/mcp-server/scopes-enforced-server-side",
                       test_scopes_still_enforced_server_side);
+    g_test_add_func ("/lc/mcp-server/slow-api-keeps-server-responsive",
+                      test_slow_api_keeps_server_responsive);
 
     return g_test_run ();
 }

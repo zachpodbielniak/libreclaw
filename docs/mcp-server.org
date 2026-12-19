@@ -146,7 +146,10 @@ It sits in a category of its own, =rooms=, rather than =messaging=.  An operator
 
 The REST side holds regardless of the policy: the key needs =rooms.create=, which no other scope implies and no session-provisioned key has by default.  =send= is not enough.
 
-Unlike the other tools it is /deferred/ (=mcp_server_add_deferred_tool()=): the homeserver round trip runs as an async request and the =tools/call= is answered when it ends, so the server's loop never waits on it.  The other tools still make their REST call synchronously from the handler.
+It is /deferred/ (=mcp_server_add_deferred_tool()=): the homeserver round trip runs as an async request and the =tools/call= is answered when it ends, so the server's loop never waits on it.
+
+*** Every tool answers off the main loop (Since 0.43.1)
+The other tools make their REST call synchronously from the handler, and they used to run on the server's main loop: a slow daemon held every other tool call, every =ping= and every cancellation until it answered (VENTURE #704).  =lc_mcp_tool_add()= registers each of them deferred as well and runs the handler on a worker thread with an =LcClient= of its own --- a =SoupSession= belongs to the thread that uses it, so only the server's URL, key and timeout are copied, and the call's arguments are handed over serialised (json-glib's reference counts are not atomic).  The answer is given back on the loop; one for a call the client cancelled meanwhile is dropped by mcp-glib.  A handler there is given no =McpServer=.  =/lc/mcp-server/slow-api-keeps-server-responsive= (=tests/test-mcp-server.c=) calls =get_status= against an API that takes two seconds and asserts a =ping= sent after it is answered at once.
 
 *** Where subagent jobs run
 Both run in =agent.workspace= and see its bootstrap. =subagent_prompt= takes =ephemeral: true= to run in a throwaway temp directory instead, with none of that --- useful when the job must not inherit the agent's identity or tooling.

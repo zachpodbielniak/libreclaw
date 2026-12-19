@@ -352,6 +352,8 @@ on_status_ready(GObject *source, GAsyncResult *res, gpointer user_data)
 lc_client_get_status_async(client, NULL, on_status_ready, NULL);
 #+end_src
 
+An async call never blocks the caller's main loop, the body included (Since 0.43.1, VENTURE #704): the answer is read with =g_input_stream_read_bytes_async()= in 64 KiB chunks, up to 32 MiB (=LC_CLIENT_MAX_RESPONSE_BYTES=; past it the call fails with =LC_CLIENT_ERROR_PARSE= and nothing more is kept), and then parsed.  Before, the completion read the body with a synchronous =g_output_stream_splice()=, so a body that took two seconds to stream held the caller's loop for two seconds.  The synchronous calls are unchanged: they block by definition, so call them from a worker.  =tests/test-client-async.c= streams a body over two seconds from a server on another thread and asserts a heartbeat on the caller's context never misses.
+
 *** Common Endpoint Methods
 //Read (return JsonNode/)/*
 

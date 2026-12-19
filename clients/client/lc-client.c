@@ -13,7 +13,8 @@
  * Async methods follow GLib's GTask pattern:
  *   - _async: creates GTask, stores SoupMessage as task_data, calls
  *             soup_session_send_async with shared callback
- *   - shared callback: reads full body, parses, calls g_task_return_*
+ *   - shared callback: reads the body in bounded chunks without
+ *             blocking (on_send_complete()), parses, g_task_return_*
  *   - _finish: calls g_task_propagate_*
  *
  * All complex responses return JsonNode* (transfer full) — caller must
@@ -353,18 +354,13 @@ read_body (GInputStream *stream,
  * Returns (transfer full) JsonNode* on success, NULL on error.
  */
 static JsonNode *
-parse_response_json (SoupMessage  *msg,
-                      GInputStream *stream,
-                      GError      **error)
+parse_body_json (SoupMessage  *msg,
+                 gchar        *body,
+                 GError      **error)
 {
-    g_autofree gchar      *body   = NULL;
     guint                  status;
     g_autoptr(JsonParser)  parser = NULL;
     JsonNode              *root;
-
-    body = read_body (stream, NULL, error);
-    if (body == NULL)
-        return NULL;
 
     status = soup_message_get_status (msg);
 
@@ -391,6 +387,18 @@ parse_response_json (SoupMessage  *msg,
     }
 
     return json_node_copy (root);
+}
+
+static JsonNode *
+parse_response_json (SoupMessage  *msg,
+                      GInputStream *stream,
+                      GError      **error)
+{
+    g_autofree gchar *body = read_body (stream, NULL, error);
+
+    if (body == NULL)
+        return NULL;
+    return parse_body_json (msg, body, error);
 }
 
 /*
@@ -456,6 +464,160 @@ read_response_string (SoupMessage  *msg,
 /* ===================================================================== */
 
 /*
+ * The async paths read the body with g_input_stream_read_bytes_async(),
+ * a chunk at a time, into a buffer capped at LC_CLIENT_MAX_RESPONSE_BYTES.
+ * They used read_body() -- g_output_stream_splice(), synchronous -- from
+ * the completion callback, so an *_async request blocked the caller's
+ * main loop for as long as the body took to stream (VENTURE #704); and
+ * nothing bounded what the splice accumulated.
+ */
+#define LC_CLIENT_MAX_RESPONSE_BYTES  (32 * 1024 * 1024)
+#define LC_CLIENT_READ_CHUNK          (64 * 1024)
+
+typedef enum {
+    BODY_JSON,      /* a JsonNode, or the error */
+    BODY_BOOL,      /* TRUE on 2xx */
+    BODY_STRING     /* the raw body on 2xx */
+} BodyKind;
+
+typedef struct {
+    GTask        *task;     /* owned */
+    SoupMessage  *msg;      /* borrowed from the task's data */
+    GInputStream *stream;   /* owned */
+    GByteArray   *buf;      /* owned */
+    BodyKind      kind;
+} BodyRead;
+
+static void
+body_read_free (BodyRead *br)
+{
+    g_object_unref (br->task);
+    g_object_unref (br->stream);
+    g_byte_array_unref (br->buf);
+    g_free (br);
+}
+
+/* The whole body is in: the same status check and parse the sync path
+ * does, on a body that is already bounded. */
+static void
+body_read_complete (BodyRead *br)
+{
+    GError           *error = NULL;
+    g_autofree gchar *body  = NULL;
+    guint             status;
+
+    g_byte_array_append (br->buf, (const guint8 *) "", 1);  /* NUL */
+    body = (gchar *) g_byte_array_free (g_steal_pointer (&br->buf), FALSE);
+    br->buf = g_byte_array_new ();
+
+    switch (br->kind) {
+    case BODY_JSON: {
+        JsonNode *node = parse_body_json (br->msg, body, &error);
+
+        if (node == NULL)
+            g_task_return_error (br->task, error);
+        else
+            g_task_return_pointer (br->task, node,
+                                   (GDestroyNotify) json_node_unref);
+        break;
+    }
+    case BODY_BOOL:
+    case BODY_STRING:
+        status = soup_message_get_status (br->msg);
+        if (status >= 400) {
+            set_error_from_status (status, body, &error);
+            g_task_return_error (br->task, error);
+        } else if (br->kind == BODY_BOOL) {
+            g_task_return_boolean (br->task, TRUE);
+        } else {
+            g_task_return_pointer (br->task, g_steal_pointer (&body),
+                                   g_free);
+        }
+        break;
+    default:
+        g_assert_not_reached ();
+    }
+    body_read_free (br);
+}
+
+static void
+on_body_chunk (GObject      *source,
+               GAsyncResult *result,
+               gpointer      user_data)
+{
+    BodyRead         *br    = user_data;
+    GError           *error = NULL;
+    g_autoptr(GBytes) chunk = NULL;
+    gsize             len;
+
+    chunk = g_input_stream_read_bytes_finish (G_INPUT_STREAM (source),
+                                              result, &error);
+    if (chunk == NULL) {
+        g_task_return_error (br->task, error);
+        body_read_free (br);
+        return;
+    }
+
+    len = g_bytes_get_size (chunk);
+    if (len == 0) {
+        body_read_complete (br);
+        return;
+    }
+
+    /* Refuse before appending: the cap bounds what is held. */
+    if (br->buf->len + len > LC_CLIENT_MAX_RESPONSE_BYTES) {
+        g_task_return_new_error (br->task, LC_CLIENT_ERROR,
+                                 LC_CLIENT_ERROR_PARSE,
+                                 "response larger than %u bytes",
+                                 (guint) LC_CLIENT_MAX_RESPONSE_BYTES);
+        body_read_free (br);
+        return;
+    }
+    g_byte_array_append (br->buf, g_bytes_get_data (chunk, NULL), len);
+
+    g_input_stream_read_bytes_async (br->stream, LC_CLIENT_READ_CHUNK,
+                                     G_PRIORITY_DEFAULT,
+                                     g_task_get_cancellable (br->task),
+                                     on_body_chunk, br);
+}
+
+/*
+ * on_send_complete:
+ *
+ * The headers are in; the body is read without blocking (see above).
+ * Takes the task's reference; @msg is the task data or inside it.
+ */
+static void
+on_send_complete (GObject      *source,
+                  GAsyncResult *result,
+                  GTask        *task,
+                  SoupMessage  *msg,
+                  BodyKind      kind)
+{
+    GInputStream *stream;
+    GError       *error = NULL;
+    BodyRead     *br;
+
+    stream = lc_http_send_finish (SOUP_SESSION (source), result, &error);
+    if (stream == NULL) {
+        g_task_return_error (task, error);
+        g_object_unref (task);
+        return;
+    }
+
+    br = g_new0 (BodyRead, 1);
+    br->task   = task;
+    br->msg    = msg;
+    br->stream = stream;
+    br->buf    = g_byte_array_new ();
+    br->kind   = kind;
+    g_input_stream_read_bytes_async (stream, LC_CLIENT_READ_CHUNK,
+                                     G_PRIORITY_DEFAULT,
+                                     g_task_get_cancellable (task),
+                                     on_body_chunk, br);
+}
+
+/*
  * on_get_json_complete:
  * Shared async callback for endpoints that return JsonNode*.
  * task_data must be the SoupMessage.
@@ -465,31 +627,10 @@ on_get_json_complete (GObject      *source,
                        GAsyncResult *result,
                        gpointer      user_data)
 {
-    GTask        *task    = G_TASK (user_data);
-    SoupSession  *session = SOUP_SESSION (source);
-    SoupMessage  *msg     = SOUP_MESSAGE (g_task_get_task_data (task));
-    GInputStream *stream;
-    GError       *error   = NULL;
-    JsonNode     *node;
+    GTask *task = G_TASK (user_data);
 
-    stream = lc_http_send_finish (session, result, &error);
-    if (stream == NULL) {
-        g_task_return_error (task, error);
-        g_object_unref (task);
-        return;
-    }
-
-    node = parse_response_json (msg, stream, &error);
-    g_object_unref (stream);
-
-    if (node == NULL) {
-        g_task_return_error (task, error);
-    } else {
-        g_task_return_pointer (task, node,
-                               (GDestroyNotify) json_node_unref);
-    }
-
-    g_object_unref (task);
+    on_send_complete (source, result, task,
+                      SOUP_MESSAGE (g_task_get_task_data (task)), BODY_JSON);
 }
 
 /*
@@ -502,30 +643,10 @@ on_get_bool_complete (GObject      *source,
                        GAsyncResult *result,
                        gpointer      user_data)
 {
-    GTask        *task    = G_TASK (user_data);
-    SoupSession  *session = SOUP_SESSION (source);
-    SoupMessage  *msg     = SOUP_MESSAGE (g_task_get_task_data (task));
-    GInputStream *stream;
-    GError       *error   = NULL;
-    gboolean      ok;
+    GTask *task = G_TASK (user_data);
 
-    stream = lc_http_send_finish (session, result, &error);
-    if (stream == NULL) {
-        g_task_return_error (task, error);
-        g_object_unref (task);
-        return;
-    }
-
-    ok = check_response_ok (msg, stream, &error);
-    g_object_unref (stream);
-
-    if (!ok) {
-        g_task_return_error (task, error);
-    } else {
-        g_task_return_boolean (task, TRUE);
-    }
-
-    g_object_unref (task);
+    on_send_complete (source, result, task,
+                      SOUP_MESSAGE (g_task_get_task_data (task)), BODY_BOOL);
 }
 
 /*
@@ -538,30 +659,11 @@ on_get_string_complete (GObject      *source,
                          GAsyncResult *result,
                          gpointer      user_data)
 {
-    GTask        *task    = G_TASK (user_data);
-    SoupSession  *session = SOUP_SESSION (source);
-    SoupMessage  *msg     = SOUP_MESSAGE (g_task_get_task_data (task));
-    GInputStream *stream;
-    GError       *error   = NULL;
-    gchar        *body;
+    GTask *task = G_TASK (user_data);
 
-    stream = lc_http_send_finish (session, result, &error);
-    if (stream == NULL) {
-        g_task_return_error (task, error);
-        g_object_unref (task);
-        return;
-    }
-
-    body = read_response_string (msg, stream, &error);
-    g_object_unref (stream);
-
-    if (body == NULL) {
-        g_task_return_error (task, error);
-    } else {
-        g_task_return_pointer (task, body, g_free);
-    }
-
-    g_object_unref (task);
+    on_send_complete (source, result, task,
+                      SOUP_MESSAGE (g_task_get_task_data (task)),
+                      BODY_STRING);
 }
 
 /* ===================================================================== */
@@ -1086,62 +1188,9 @@ lc_client_broadcast_finish (LcClient     *self,
 /* rooms.create scope (VENTURE #478)                                      */
 /* ===================================================================== */
 
-/*
- * on_create_room_read:
- *
- * The whole answer has been read by libsoup off the caller's loop
- * (soup_session_send_and_read_async()); what is left is a status check
- * and a parse of a few hundred bytes.
- */
-static void
-on_create_room_read (GObject      *source,
-                     GAsyncResult *result,
-                     gpointer      user_data)
-{
-    GTask              *task  = G_TASK (user_data);
-    SoupMessage        *msg   = SOUP_MESSAGE (g_task_get_task_data (task));
-    GError             *error = NULL;
-    g_autoptr(GBytes)   bytes = NULL;
-    g_autofree gchar   *body  = NULL;
-    g_autoptr(JsonParser) parser = NULL;
-    const gchar        *data;
-    gsize               len;
-    guint               status;
-
-    bytes = lc_http_send_and_read_finish (SOUP_SESSION (source), result,
-                                          &error);
-    if (bytes == NULL) {
-        g_task_return_error (task, error);
-        g_object_unref (task);
-        return;
-    }
-
-    data = g_bytes_get_data (bytes, &len);
-    body = g_strndup (data != NULL ? data : "", len);
-    status = soup_message_get_status (msg);
-    if (status >= 400) {
-        set_error_from_status (status, body, &error);
-        g_task_return_error (task, error);
-        g_object_unref (task);
-        return;
-    }
-
-    parser = json_parser_new ();
-    if (!json_parser_load_from_data (parser, body, -1, &error)
-        || json_parser_get_root (parser) == NULL) {
-        g_clear_error (&error);
-        g_task_return_new_error (task, LC_CLIENT_ERROR,
-                                 LC_CLIENT_ERROR_PARSE,
-                                 "JSON parse error in the /rooms answer");
-        g_object_unref (task);
-        return;
-    }
-
-    g_task_return_pointer (task,
-                           json_node_copy (json_parser_get_root (parser)),
-                           (GDestroyNotify) json_node_unref);
-    g_object_unref (task);
-}
+/* The answer is read like every other async answer: in bounded chunks,
+ * off the caller's loop (on_get_json_complete()).  It used
+ * soup_session_send_and_read_async(), which bounds nothing. */
 
 void
 lc_client_create_room_async (LcClient            *self,
@@ -1162,8 +1211,8 @@ lc_client_create_room_async (LcClient            *self,
     task = g_task_new (self, cancellable, callback, user_data);
     g_task_set_source_tag (task, lc_client_create_room_async);
     g_task_set_task_data (task, msg, g_object_unref);
-    soup_session_send_and_read_async (self->session, msg, G_PRIORITY_DEFAULT,
-                                      cancellable, on_create_room_read, task);
+    soup_session_send_async (self->session, msg, G_PRIORITY_DEFAULT,
+                             cancellable, on_get_json_complete, task);
 }
 
 JsonNode *
@@ -1434,29 +1483,10 @@ on_alias_bool_complete (GObject      *source,
                          GAsyncResult *result,
                          gpointer      user_data)
 {
-    GTask        *task    = G_TASK (user_data);
-    SoupSession  *session = SOUP_SESSION (source);
-    AliasBoolCtx *ctx     = g_task_get_task_data (task);
-    GInputStream *stream;
-    GError       *error   = NULL;
-    gboolean      ok;
+    GTask        *task = G_TASK (user_data);
+    AliasBoolCtx *ctx  = g_task_get_task_data (task);
 
-    stream = lc_http_send_finish (session, result, &error);
-    if (stream == NULL) {
-        g_task_return_error (task, error);
-        g_object_unref (task);
-        return;
-    }
-
-    ok = check_response_ok (ctx->msg, stream, &error);
-    g_object_unref (stream);
-
-    if (!ok)
-        g_task_return_error (task, error);
-    else
-        g_task_return_boolean (task, TRUE);
-
-    g_object_unref (task);
+    on_send_complete (source, result, task, ctx->msg, BODY_BOOL);
 }
 
 void

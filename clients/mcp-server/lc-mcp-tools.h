@@ -61,7 +61,10 @@ typedef enum {
  * @read_only: does not mutate LibreClaw state
  * @destructive: may cause irreversible or costly side effects
  * @schema: (nullable): builds the JSON input schema, or %NULL for no args
- * @handler: the MCP tool handler, or %NULL when @deferred answers instead
+ * @handler: the MCP tool handler, or %NULL when @deferred answers instead.
+ *   It blocks on its REST call, so lc_mcp_tool_add() runs it on a worker
+ *   thread (Since 0.43.1); it must not touch the #McpServer, which it
+ *   is given as %NULL there
  * @deferred: (nullable): a handler that answers when its REST call ends
  *   rather than when it returns (mcp_server_add_deferred_tool()), so the
  *   call never waits on the main loop (Since 0.43.0)
@@ -120,5 +123,26 @@ lc_mcp_category_from_name (const gchar *name, LcMcpCategory *out_cat);
  */
 const LcMcpToolDef *
 lc_mcp_tools (gsize *out_n);
+
+/**
+ * lc_mcp_tool_add:
+ * @server: the server
+ * @tool: the tool as advertised
+ * @def: its table entry
+ * @client: the server's client: handed to a @deferred handler as is;
+ *   for a synchronous @handler only its URL, key and timeout are read
+ *
+ * Registers @def on @server, always deferred: a @deferred handler as
+ * itself, a synchronous @handler run on a worker thread with a client
+ * of its own, so no REST call ever waits on the server's main loop
+ * (VENTURE #704).
+ *
+ * Since: 0.43.1
+ */
+void
+lc_mcp_tool_add (McpServer          *server,
+                 McpTool            *tool,
+                 const LcMcpToolDef *def,
+                 LcClient           *client);
 
 G_END_DECLS

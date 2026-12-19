@@ -890,6 +890,170 @@ tool_create_room (McpServer   *server,
 }
 
 /* ------------------------------------------------------------------ */
+/* Every other tool: its REST call on a worker (VENTURE #704)          */
+/* ------------------------------------------------------------------ */
+
+/*
+ * The handlers above make a synchronous REST call, and registered with
+ * mcp_server_add_tool() they ran on this server's main loop: a slow
+ * daemon held every other tool call, every ping and every cancellation
+ * for as long as it took.  Each is now registered deferred and run on a
+ * worker thread with a client of its own -- a SoupSession belongs to
+ * the thread that uses it, so the main loop's client is never touched
+ * from the worker; only its URL and key are copied.  The answer is
+ * given back on the loop.
+ */
+
+typedef struct {
+    McpToolHandler  handler;
+    gchar          *base_url;
+    gchar          *api_key;
+    guint           timeout;
+} WorkerTool;
+
+typedef struct {
+    McpToolHandler  handler;
+    gchar          *name;
+    gchar          *args_json;  /* the arguments, serialised: see below */
+    gchar          *base_url;
+    gchar          *api_key;
+    guint           timeout;
+} WorkerCall;
+
+static void
+worker_tool_free (gpointer data)
+{
+    WorkerTool *wt = data;
+
+    g_free (wt->base_url);
+    g_free (wt->api_key);
+    g_free (wt);
+}
+
+static void
+worker_call_free (gpointer data)
+{
+    WorkerCall *wc = data;
+
+    g_free (wc->name);
+    g_free (wc->args_json);
+    g_free (wc->base_url);
+    g_free (wc->api_key);
+    g_free (wc);
+}
+
+static void
+worker_call_run (GTask        *task,
+                 gpointer      source_object,
+                 gpointer      task_data,
+                 GCancellable *cancellable)
+{
+    WorkerCall           *wc     = task_data;
+    g_autoptr(LcClient)   client = NULL;
+    g_autoptr(JsonParser) parser = NULL;
+    JsonObject           *args   = NULL;
+    McpToolResult        *result;
+
+    (void)source_object;
+    (void)cancellable;
+
+    if (wc->args_json != NULL) {
+        parser = json_parser_new ();
+        if (json_parser_load_from_data (parser, wc->args_json, -1, NULL) &&
+            JSON_NODE_HOLDS_OBJECT (json_parser_get_root (parser)))
+            args = json_node_get_object (json_parser_get_root (parser));
+    }
+
+    client = lc_client_new (wc->base_url, wc->api_key);
+    g_object_set (client, "timeout", wc->timeout, NULL);
+
+    /* No McpServer here: it is the loop's, and no handler reads it. */
+    result = wc->handler (NULL, wc->name, args, client);
+    g_task_return_pointer (task, result,
+                           (GDestroyNotify) mcp_tool_result_unref);
+}
+
+static void
+worker_call_done (GObject      *source,
+                  GAsyncResult *result,
+                  gpointer      user_data)
+{
+    g_autoptr(McpToolCall)   call   = MCP_TOOL_CALL (user_data);
+    g_autoptr(McpToolResult) answer = NULL;
+
+    (void)source;
+
+    answer = g_task_propagate_pointer (G_TASK (result), NULL);
+    if (answer == NULL)
+        answer = mcp_tool_result_new (TRUE);
+    /* Ignored by the call when the client cancelled meanwhile. */
+    mcp_tool_call_return_result (call, answer);
+}
+
+static void
+tool_on_worker (McpServer   *server,
+                McpToolCall *call,
+                gpointer     user_data)
+{
+    WorkerTool *wt = user_data;
+    WorkerCall *wc;
+    JsonObject *args;
+    GTask      *task;
+
+    (void)server;
+
+    wc = g_new0 (WorkerCall, 1);
+    wc->handler  = wt->handler;
+    wc->name     = g_strdup (mcp_tool_call_get_name (call));
+    args         = mcp_tool_call_get_arguments (call);
+    /* A copy the worker owns outright: json-glib's reference counts are
+     * not atomic, so the worker must not share the call's object. */
+    if (args != NULL) {
+        g_autoptr(JsonNode) node = json_node_new (JSON_NODE_OBJECT);
+
+        json_node_set_object (node, args);
+        wc->args_json = json_to_string (node, FALSE);
+    }
+    wc->base_url = g_strdup (wt->base_url);
+    wc->api_key  = g_strdup (wt->api_key);
+    wc->timeout  = wt->timeout;
+
+    task = g_task_new (NULL, NULL, worker_call_done, g_object_ref (call));
+    g_task_set_source_tag (task, tool_on_worker);
+    g_task_set_task_data (task, wc, worker_call_free);
+    g_task_run_in_thread (task, worker_call_run);
+    g_object_unref (task);
+}
+
+void
+lc_mcp_tool_add (McpServer          *server,
+                 McpTool            *tool,
+                 const LcMcpToolDef *def,
+                 LcClient           *client)
+{
+    WorkerTool *wt;
+
+    g_return_if_fail (def != NULL);
+    g_return_if_fail (def->deferred != NULL || def->handler != NULL);
+
+    if (def->deferred != NULL) {
+        mcp_server_add_deferred_tool (server, tool, def->deferred,
+                                      client, NULL);
+        return;
+    }
+
+    wt = g_new0 (WorkerTool, 1);
+    wt->handler = def->handler;
+    g_object_get (client,
+                  "base-url", &wt->base_url,
+                  "api-key",  &wt->api_key,
+                  "timeout",  &wt->timeout,
+                  NULL);
+    mcp_server_add_deferred_tool (server, tool, tool_on_worker, wt,
+                                  worker_tool_free);
+}
+
+/* ------------------------------------------------------------------ */
 /* Categories                                                          */
 /* ------------------------------------------------------------------ */
 

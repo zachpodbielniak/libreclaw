@@ -110,6 +110,9 @@ Each API key has a list of scopes that control access. The wildcard =*= grants a
 
 These scopes are the *last* gate, and the one that actually holds. If you are handing a key to =libreclaw-mcp-server= (0.25.0+), its =--allow= / =--dont-allow= policy decides what tools an MCP client is *offered*; this table decides what the daemon will *do*. Set both, and size the key to the narrowest scope set the agent genuinely needs --- see [[file:mcp-server.org][libreclaw-mcp-server]].
 
+** Request Body Limits (Since 0.43.1)
+Every =/api/v1/= request body is capped while it arrives: 1 MiB, and 16 KiB for =POST /api/v1/rooms=.  A =Content-Length= over the cap is answered =413 Request body too large= before the body is read; a body that declares no length (chunked) stops being kept the moment it passes the cap and is answered =413= as well.  Bodies are parsed on the daemon's main loop, so the cap is what keeps that parse a few milliseconds of work (VENTURE #704: libsoup used to accumulate a body of any size before a handler saw it, and only =/rooms= checked, afterwards).  =tests/test-api-body-cap.c=.
+
 ** Rate Limiting
 Keys can have an optional =rate_limit= in the format =<count>/<window>=:
 

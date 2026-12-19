@@ -302,6 +302,112 @@ send_json_ok(SoupServerMessage *msg,
     send_json_response(msg, 200, json_str);
 }
 
+/* ------------------------------------------------------------------ */
+/* Request body caps (VENTURE #704)                                    */
+/*                                                                     */
+/* Every endpoint parses its JSON body on the main loop, and libsoup   */
+/* used to accumulate a request body of any size before a handler saw  */
+/* it -- so one large POST was unbounded memory and an unbounded parse */
+/* on the daemon's loop.  Only /api/v1/rooms checked a size, and only  */
+/* after the whole body had been read.  Now a cap per endpoint is      */
+/* applied while the body arrives: a Content-Length over it is answered */
+/* 413 from the early handler without reading the body, and a body     */
+/* without one (chunked) stops being accumulated the moment it passes  */
+/* the cap and is answered 413 by the dispatcher.  What reaches a      */
+/* parser is at most the cap, so the parse stays bounded work.         */
+/* ------------------------------------------------------------------ */
+
+/* The largest request body /api/v1/rooms reads, in bytes.  Twenty ids,
+ * a name and a topic fit many times over. */
+#define ROOMS_BODY_MAX (16 * 1024)
+
+/* Every other endpoint: room for a long prompt or a bridge call's
+ * arguments, small enough to parse on the loop in a few milliseconds. */
+#define API_BODY_MAX (1024 * 1024)
+
+#define BODY_TOO_LARGE_KEY "lc-api-body-too-large"
+#define BODY_SEEN_KEY      "lc-api-body-seen"
+
+static gsize
+api_body_cap(const gchar *path)
+{
+    if (g_strcmp0(path, "/api/v1/rooms") == 0)
+        return ROOMS_BODY_MAX;
+    return API_BODY_MAX;
+}
+
+/* A chunk of a body that declared no length: count it, and once past the
+ * cap stop keeping any of it. */
+static void
+on_request_got_chunk(
+    SoupServerMessage *msg,
+    GBytes            *chunk,
+    gpointer           user_data
+){
+    gsize cap = GPOINTER_TO_SIZE(user_data);
+    gsize seen;
+
+    seen = GPOINTER_TO_SIZE(g_object_get_data(G_OBJECT(msg), BODY_SEEN_KEY));
+    seen += g_bytes_get_size(chunk);
+    g_object_set_data(G_OBJECT(msg), BODY_SEEN_KEY, GSIZE_TO_POINTER(seen));
+
+    if (seen > cap &&
+        g_object_get_data(G_OBJECT(msg), BODY_TOO_LARGE_KEY) == NULL)
+    {
+        SoupMessageBody *body = soup_server_message_get_request_body(msg);
+
+        g_object_set_data(G_OBJECT(msg), BODY_TOO_LARGE_KEY,
+                          GINT_TO_POINTER(1));
+        soup_message_body_set_accumulate(body, FALSE);
+        soup_message_body_truncate(body);
+    }
+}
+
+static void
+handle_api_v1_early(
+    SoupServer        *server,
+    SoupServerMessage *msg,
+    const char        *path,
+    GHashTable        *query,
+    gpointer           user_data
+){
+    SoupMessageHeaders *hdrs;
+    gsize               cap;
+
+    (void)server;
+    (void)query;
+    (void)user_data;
+
+    cap  = api_body_cap(path);
+    hdrs = soup_server_message_get_request_headers(msg);
+
+    if (soup_message_headers_get_encoding(hdrs) ==
+            SOUP_ENCODING_CONTENT_LENGTH &&
+        soup_message_headers_get_content_length(hdrs) > (goffset)cap)
+    {
+        /* A status set here is answered without reading the body. */
+        send_json_error(msg, 413, "Request body too large");
+        return;
+    }
+
+    g_signal_connect(msg, "got-chunk", G_CALLBACK(on_request_got_chunk),
+                     GSIZE_TO_POINTER(cap));
+}
+
+/* What the dispatcher asks before any handler parses anything. */
+static gboolean
+request_body_too_large(
+    SoupServerMessage *msg,
+    const gchar       *path
+){
+    SoupMessageBody *body;
+
+    if (g_object_get_data(G_OBJECT(msg), BODY_TOO_LARGE_KEY) != NULL)
+        return TRUE;
+    body = soup_server_message_get_request_body(msg);
+    return body != NULL && (gsize)body->length > api_body_cap(path);
+}
+
 static JsonParser *
 parse_request_body(SoupServerMessage *msg)
 {
@@ -3200,10 +3306,6 @@ handle_send(LcApiServer *self, SoupServerMessage *msg)
 /* few hundred bytes of work, never a large one.                        */
 /* ------------------------------------------------------------------ */
 
-/* The largest request body /api/v1/rooms reads, in bytes.  Twenty ids,
- * a name and a topic fit many times over. */
-#define ROOMS_BODY_MAX (16 * 1024)
-
 typedef struct {
     LcApiServer       *server;       /* ref */
     SoupServerMessage *msg;          /* ref, paused */
@@ -3502,18 +3604,13 @@ handle_rooms_create(
     g_autoptr(JsonParser) parser = NULL;
     g_autoptr(LcMatrixBackendRoomRequest) request = NULL;
     g_autoptr(GError) error = NULL;
-    SoupMessageBody *body;
     JsonNode *root;
     const gchar *channel_id = NULL;
     LcChannel *ch;
     RoomsCtx *ctx;
 
-    body = soup_server_message_get_request_body(msg);
-    if (body != NULL && body->length > ROOMS_BODY_MAX) {
-        send_json_error(msg, 413, "Request body too large");
-        return;
-    }
-
+    /* Bounded by ROOMS_BODY_MAX before this runs: request_body_too_large()
+     * in the dispatcher (#704). */
     parser = parse_request_body(msg);
     root = parser != NULL ? json_parser_get_root(parser) : NULL;
     if (root == NULL || !JSON_NODE_HOLDS_OBJECT(root)) {
@@ -4133,6 +4230,13 @@ handle_api_v1(SoupServer        *server,
         sub = path + 8;
     else
         sub = path;
+
+    /* Past its cap, a body is answered here and never parsed (#704) */
+    if (request_body_too_large(msg, path)) {
+        send_json_error(msg, 413, "Request body too large");
+        set_response_request_id(msg, request_id);
+        return;
+    }
 
     /* CORS preflight */
     if (g_str_equal(method, "OPTIONS")) {
@@ -5130,6 +5234,8 @@ lc_api_server_start(LcApiServer *self,
                             handle_ready, self, NULL);
     soup_server_add_handler(self->server, "/api/v1/",
                             handle_api_v1, self, NULL);
+    soup_server_add_early_handler(self->server, "/api/v1/",
+                                  handle_api_v1_early, self, NULL);
 
     /* Listen */
     addr = g_inet_address_new_from_string(

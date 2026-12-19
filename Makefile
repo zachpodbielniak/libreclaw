@@ -554,8 +554,17 @@ mcp-server: $(MCP_SERVER_BIN)
 # binary, and linking the test does not rebuild the CLI, so the suite
 # failed unless `make all` had already run.
 $(OUTDIR)/tests/test-mcp-server:       $(MCP_SERVER_BIN)
+$(OUTDIR)/tests/test-mcp-server:       $(TESTDIR)/slow-api.h
 $(OUTDIR)/tests/test-bridge-mcp-shim:  $(BRIDGE_MCP_BIN)
 $(OUTDIR)/tests/test-subagent-run:     $(BIN_TARGET)
+
+# test-client-async exercises liblc-client, which liblc does not contain
+# (VENTURE #704), so it links the client library instead.
+$(OUTDIR)/tests/test-client-async: $(TESTDIR)/test-client-async.c \
+                                   $(TESTDIR)/slow-api.h \
+                                   $(CLIENT_LIB_TARGET) | $(OUTDIR)/tests
+	$(CC) $(CLIENT_CFLAGS) $< -o $@ $(CLIENT_LIB_TARGET) \
+		$(CLIENT_PKG_LIBS) $(LDFLAGS_SAN)
 
 # Default target
 #
