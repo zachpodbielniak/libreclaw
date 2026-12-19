@@ -107,7 +107,8 @@ missing_arg (const gchar *name)
  */
 typedef struct {
     const gchar *name;
-    const gchar *type;        /* "string" | "integer" | "boolean" | "object" */
+    const gchar *type;        /* "string" | "integer" | "boolean" | "object"
+                               * | "array" (of strings) */
     const gchar *description;
     gboolean     required;
 } SchemaProp;
@@ -132,6 +133,14 @@ build_schema (const SchemaProp *props, gsize n)
         json_builder_add_string_value (b, props[i].type);
         json_builder_set_member_name (b, "description");
         json_builder_add_string_value (b, props[i].description);
+        /* Every array argument here is a list of strings. */
+        if (g_str_equal (props[i].type, "array")) {
+            json_builder_set_member_name (b, "items");
+            json_builder_begin_object (b);
+            json_builder_set_member_name (b, "type");
+            json_builder_add_string_value (b, "string");
+            json_builder_end_object (b);
+        }
         json_builder_end_object (b);
     }
     json_builder_end_object (b);
@@ -275,6 +284,20 @@ SCHEMA_FN (schema_skill_name,
 SCHEMA_FN (schema_costs,
     { "group_by", "string",  "One of: model, provider, room, day (default model)", FALSE },
     { "since",    "integer", "Unix timestamp in seconds; omit for all time",       FALSE })
+
+SCHEMA_FN (schema_create_room,
+    { "invitees",     "array",   "Matrix user ids to invite, e.g. "
+                                 "'@alice:example.org'. 1 to 20, no repeats", TRUE  },
+    { "name",         "string",  "Room name (optional)",                       FALSE },
+    { "topic",        "string",  "Room topic (optional)",                      FALSE },
+    { "encrypted",    "boolean", "End-to-end encrypted. Default true; pass "
+                                 "false only when the room must be readable "
+                                 "by clients without encryption",             FALSE },
+    { "is_direct",    "boolean", "A direct chat (DM) rather than a group "
+                                 "room. Default false",                       FALSE },
+    { "parent_space", "string",  "Room id of a space this account has "
+                                 "joined, to list the new room in",           FALSE },
+    { "channel",      "string",  "Channel id (default 'matrix')",              FALSE })
 
 SCHEMA_FN (schema_bridge_call,
     { "name",      "string", "Qualified tool name from bridge_list_tools", TRUE  },
@@ -821,6 +844,51 @@ tool_reload_config (McpServer *server, const gchar *name,
     return bool_result (ok, "reloaded", error);
 }
 
+/*
+ * create_room is deferred (VENTURE #478): the REST call is a homeserver
+ * round trip, and a synchronous handler would hold this server's loop
+ * for all of it.  The call is answered from on_create_room_done().
+ */
+static void
+on_create_room_done (GObject      *source,
+                     GAsyncResult *result,
+                     gpointer      user_data)
+{
+    g_autoptr(McpToolCall)   call   = MCP_TOOL_CALL (user_data);
+    g_autoptr(McpToolResult) answer = NULL;
+    GError                  *error  = NULL;
+    JsonNode                *node;
+
+    node   = lc_client_create_room_finish (LC_CLIENT (source), result,
+                                           &error);
+    answer = json_result (node, error);
+    mcp_tool_call_return_result (call, answer);
+}
+
+static void
+tool_create_room (McpServer   *server,
+                  McpToolCall *call,
+                  gpointer     user_data)
+{
+    LcClient   *client = LC_CLIENT (user_data);
+    JsonObject *args   = mcp_tool_call_get_arguments (call);
+
+    (void)server;
+
+    /* Shape only: the daemon checks every member and refuses what it
+     * does not know, so the model sees its exact reason. */
+    if (args == NULL || !json_object_has_member (args, "invitees")) {
+        g_autoptr(McpToolResult) missing = missing_arg ("invitees");
+
+        mcp_tool_call_return_result (call, missing);
+        return;
+    }
+
+    lc_client_create_room_async (client, args,
+                                 mcp_tool_call_get_cancellable (call),
+                                 on_create_room_done, g_object_ref (call));
+}
+
 /* ------------------------------------------------------------------ */
 /* Categories                                                          */
 /* ------------------------------------------------------------------ */
@@ -846,7 +914,8 @@ static const gchar *CATEGORY_NAMES[LC_MCP_N_CATEGORIES] = {
     [LC_MCP_CAT_BRIDGE]    = "bridge",
     [LC_MCP_CAT_INBOX]     = "inbox",
     [LC_MCP_CAT_AUDIT]     = "audit",
-    [LC_MCP_CAT_ADMIN]     = "admin"
+    [LC_MCP_CAT_ADMIN]     = "admin",
+    [LC_MCP_CAT_ROOMS]     = "rooms"
 };
 
 const gchar *
@@ -892,167 +961,180 @@ static const LcMcpToolDef TOOLS[] = {
     /* ---- status ---- */
     { "health", LC_MCP_CAT_STATUS,
       "Liveness probe. Returns ok when the daemon is up.",
-      TRUE, FALSE, schema_empty, tool_health },
+      TRUE, FALSE, schema_empty, tool_health, NULL },
     { "ready", LC_MCP_CAT_STATUS,
       "Readiness probe. Reports whether every channel is connected.",
-      TRUE, FALSE, schema_empty, tool_ready },
+      TRUE, FALSE, schema_empty, tool_ready, NULL },
     { "get_status", LC_MCP_CAT_STATUS,
       "Overview of the running instance: uptime, session and channel "
       "counts, messages in flight.",
-      TRUE, FALSE, schema_empty, tool_get_status },
+      TRUE, FALSE, schema_empty, tool_get_status, NULL },
     { "whoami", LC_MCP_CAT_STATUS,
       "What this connection's API key is: its name, scopes, and whether "
       "it is bound to a single session. Call this first to find out what "
       "you are actually allowed to do.",
-      TRUE, FALSE, schema_empty, tool_whoami },
+      TRUE, FALSE, schema_empty, tool_whoami, NULL },
     { "get_stats", LC_MCP_CAT_STATUS,
       "Detailed statistics: sessions by state, channels, cron jobs, "
       "commands, database provider.",
-      TRUE, FALSE, schema_empty, tool_get_stats },
+      TRUE, FALSE, schema_empty, tool_get_stats, NULL },
 
     /* ---- channels ---- */
     { "list_channels", LC_MCP_CAT_CHANNELS,
       "Every configured channel with its connection and health state.",
-      TRUE, FALSE, schema_empty, tool_list_channels },
+      TRUE, FALSE, schema_empty, tool_list_channels, NULL },
     { "set_typing", LC_MCP_CAT_CHANNELS,
       "Start or stop the typing indicator on a channel alias.",
-      FALSE, FALSE, schema_typing, tool_set_typing },
+      FALSE, FALSE, schema_typing, tool_set_typing, NULL },
 
     /* ---- sessions ---- */
     { "list_sessions", LC_MCP_CAT_SESSIONS,
       "Active AI sessions with model, queue depth and last activity.",
-      TRUE, FALSE, schema_empty, tool_list_sessions },
+      TRUE, FALSE, schema_empty, tool_list_sessions, NULL },
     { "get_session", LC_MCP_CAT_SESSIONS,
       "One session by key, including its underlying AI session id.",
-      TRUE, FALSE, schema_session_key, tool_get_session },
+      TRUE, FALSE, schema_session_key, tool_get_session, NULL },
     { "list_messages", LC_MCP_CAT_SESSIONS,
       "Messages currently in flight through the tracker.",
-      TRUE, FALSE, schema_empty, tool_list_messages },
+      TRUE, FALSE, schema_empty, tool_list_messages, NULL },
     { "archive_session_history", LC_MCP_CAT_SESSIONS,
       "Archive a session's history and start it fresh. The prior "
       "conversation is retained but no longer in context.",
-      FALSE, TRUE, schema_session_key, tool_archive_session },
+      FALSE, TRUE, schema_session_key, tool_archive_session, NULL },
 
     /* ---- messaging ---- */
     { "send_message", LC_MCP_CAT_MESSAGING,
       "Send a message to a channel, by alias or explicit channel+room. "
       "Optionally schedule it with an ISO 8601 send_at.",
-      FALSE, FALSE, schema_send, tool_send_message },
+      FALSE, FALSE, schema_send, tool_send_message, NULL },
     { "broadcast", LC_MCP_CAT_MESSAGING,
       "Send one message to several aliases at once.",
-      FALSE, FALSE, schema_broadcast, tool_broadcast },
+      FALSE, FALSE, schema_broadcast, tool_broadcast, NULL },
     { "inject_message", LC_MCP_CAT_MESSAGING,
       "Inject a prompt into an AI session as if it arrived from a "
       "channel. Without reply_alias this blocks until the AI responds.",
-      FALSE, FALSE, schema_inject, tool_inject },
+      FALSE, FALSE, schema_inject, tool_inject, NULL },
 
     /* ---- cron ---- */
     { "list_cron_jobs", LC_MCP_CAT_CRON,
       "Configured cron jobs with schedule and payload kind.",
-      TRUE, FALSE, schema_empty, tool_list_cron_jobs },
+      TRUE, FALSE, schema_empty, tool_list_cron_jobs, NULL },
     { "run_cron_job", LC_MCP_CAT_CRON,
       "Fire a named cron job immediately, off-schedule.",
-      FALSE, FALSE, schema_cron_name, tool_run_cron_job },
+      FALSE, FALSE, schema_cron_name, tool_run_cron_job, NULL },
 
     /* ---- aliases ---- */
     { "list_aliases", LC_MCP_CAT_ALIASES,
       "Configured channel+room aliases.",
-      TRUE, FALSE, schema_empty, tool_list_aliases },
+      TRUE, FALSE, schema_empty, tool_list_aliases, NULL },
     { "get_alias", LC_MCP_CAT_ALIASES,
       "Resolve one alias to its channel and room.",
-      TRUE, FALSE, schema_alias_name, tool_get_alias },
+      TRUE, FALSE, schema_alias_name, tool_get_alias, NULL },
     { "create_alias", LC_MCP_CAT_ALIASES,
       "Create an alias. In-memory only; not persisted to config.",
-      FALSE, FALSE, schema_alias_write, tool_create_alias },
+      FALSE, FALSE, schema_alias_write, tool_create_alias, NULL },
     { "update_alias", LC_MCP_CAT_ALIASES,
       "Repoint an existing alias. In-memory only.",
-      FALSE, FALSE, schema_alias_write, tool_update_alias },
+      FALSE, FALSE, schema_alias_write, tool_update_alias, NULL },
     { "delete_alias", LC_MCP_CAT_ALIASES,
       "Remove an alias. In-memory only.",
-      FALSE, TRUE, schema_alias_name, tool_delete_alias },
+      FALSE, TRUE, schema_alias_name, tool_delete_alias, NULL },
 
     /* ---- subagent ---- */
     { "subagent_list", LC_MCP_CAT_SUBAGENT,
       "Background jobs and their status.",
-      TRUE, FALSE, schema_empty, tool_subagent_list },
+      TRUE, FALSE, schema_empty, tool_subagent_list, NULL },
     { "subagent_status", LC_MCP_CAT_SUBAGENT,
       "One job's status plus its captured output.",
-      TRUE, FALSE, schema_subagent_id, tool_subagent_status },
+      TRUE, FALSE, schema_subagent_id, tool_subagent_status, NULL },
     { "subagent_prompt", LC_MCP_CAT_SUBAGENT,
       "Run a PROMPT as a background agent. Prefer this over "
       "subagent_dispatch for anything you would phrase in words: the "
       "prompt is quoted for you, so apostrophes, backticks and $(...) "
       "are text rather than shell. Runs through ai.providers like any "
       "session, and its token spend is recorded.",
-      FALSE, TRUE, schema_subagent_prompt, tool_subagent_prompt },
+      FALSE, TRUE, schema_subagent_prompt, tool_subagent_prompt, NULL },
     { "subagent_dispatch", LC_MCP_CAT_SUBAGENT,
       "Run a shell command as a detached background job that outlives "
       "the current reply. Returns a job id immediately; the result is "
       "delivered to the originating channel when it finishes.",
-      FALSE, TRUE, schema_subagent_dispatch, tool_subagent_dispatch },
+      FALSE, TRUE, schema_subagent_dispatch, tool_subagent_dispatch, NULL },
     { "subagent_reap", LC_MCP_CAT_SUBAGENT,
       "Drop finished jobs older than the configured TTL.",
-      FALSE, TRUE, schema_empty, tool_subagent_reap },
+      FALSE, TRUE, schema_empty, tool_subagent_reap, NULL },
 
     /* ---- skills ---- */
     { "list_skills", LC_MCP_CAT_SKILLS,
       "Loaded skills with triggers, payload kind and run counts.",
-      TRUE, FALSE, schema_empty, tool_list_skills },
+      TRUE, FALSE, schema_empty, tool_list_skills, NULL },
     { "run_skill", LC_MCP_CAT_SKILLS,
       "Run a skill. A shell skill is dispatched as a background job and "
       "returns its job_id; an AI-prompt skill returns its prompt for you "
       "to run. Shell skills additionally require skills.execution.enabled.",
-      FALSE, TRUE, schema_skill_run, tool_run_skill },
+      FALSE, TRUE, schema_skill_run, tool_run_skill, NULL },
     { "skill_runs", LC_MCP_CAT_SKILLS,
       "Recent activations of one skill, newest first.",
-      TRUE, FALSE, schema_skill_name, tool_skill_runs },
+      TRUE, FALSE, schema_skill_name, tool_skill_runs, NULL },
 
     /* ---- costs ---- */
     { "get_costs", LC_MCP_CAT_COSTS,
       "Aggregated token spend. Group by model, provider, room or day. "
       "A model with no configured price contributes zero, which is not "
       "the same as free.",
-      TRUE, FALSE, schema_costs, tool_get_costs },
+      TRUE, FALSE, schema_costs, tool_get_costs, NULL },
 
     /* ---- metrics ---- */
     { "get_metrics", LC_MCP_CAT_METRICS,
       "Prometheus exposition text: uptime, sessions, channels, tokens "
       "and cumulative cost.",
-      TRUE, FALSE, schema_empty, tool_get_metrics },
+      TRUE, FALSE, schema_empty, tool_get_metrics, NULL },
 
     /* ---- bridge ---- */
     { "bridge_list_tools", LC_MCP_CAT_BRIDGE,
       "Tools exposed by every connected bridge tool host.",
-      TRUE, FALSE, schema_empty, tool_bridge_list_tools },
+      TRUE, FALSE, schema_empty, tool_bridge_list_tools, NULL },
     { "bridge_call_tool", LC_MCP_CAT_BRIDGE,
       "Invoke a tool on a connected bridge by its qualified name.",
-      FALSE, FALSE, schema_bridge_call, tool_bridge_call_tool },
+      FALSE, FALSE, schema_bridge_call, tool_bridge_call_tool, NULL },
 
     /* ---- inbox ---- */
     { "inbox_list", LC_MCP_CAT_INBOX,
       "Durable work items filed by agents and operators. Unlike chat, "
       "these persist until someone resolves them.",
-      TRUE, FALSE, schema_inbox_list, tool_inbox_list },
+      TRUE, FALSE, schema_inbox_list, tool_inbox_list, NULL },
     { "inbox_get", LC_MCP_CAT_INBOX,
       "One inbox item by id, including any answer recorded on it.",
-      TRUE, FALSE, schema_inbox_get, tool_inbox_get },
+      TRUE, FALSE, schema_inbox_get, tool_inbox_get, NULL },
     { "inbox_create", LC_MCP_CAT_INBOX,
       "File an item. Use kind=question to ask a human something without "
       "blocking: keep working and read the answer on a later turn.",
-      FALSE, FALSE, schema_inbox_create, tool_inbox_create },
+      FALSE, FALSE, schema_inbox_create, tool_inbox_create, NULL },
     { "inbox_update", LC_MCP_CAT_INBOX,
       "Change an item's state, or record an answer on a question.",
-      FALSE, FALSE, schema_inbox_update, tool_inbox_update },
+      FALSE, FALSE, schema_inbox_update, tool_inbox_update, NULL },
 
     /* ---- audit ---- */
     { "query_audit", LC_MCP_CAT_AUDIT,
       "Audit log entries: who did what through the API and channels.",
-      TRUE, FALSE, schema_audit, tool_query_audit },
+      TRUE, FALSE, schema_audit, tool_query_audit, NULL },
+
+    /* ---- rooms (VENTURE #478) ----
+     * Not read-only, and destructive: an invitation reaches people
+     * outside LibreClaw and cannot be taken back.  Its own category, so
+     * no existing --allow list (messaging, say) starts admitting it. */
+    { "create_room", LC_MCP_CAT_ROOMS,
+      "Create a Matrix room or direct chat and invite people to it. "
+      "Encrypted unless encrypted=false. Returns the new room_id, the "
+      "session_keys its messages will route to, and warnings for any "
+      "follow-up step (m.direct, space links) that did not happen -- the "
+      "room exists whenever room_id is returned, so do not retry then. "
+      "Needs the rooms.create scope.",
+      FALSE, TRUE, schema_create_room, NULL, tool_create_room },
 
     /* ---- admin ---- */
     { "reload_config", LC_MCP_CAT_ADMIN,
       "Re-read config.yaml and apply it without restarting.",
-      FALSE, TRUE, schema_empty, tool_reload_config },
+      FALSE, TRUE, schema_empty, tool_reload_config, NULL },
 };
 
 const LcMcpToolDef *

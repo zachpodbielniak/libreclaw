@@ -388,6 +388,43 @@ JsonNode *lc_client_broadcast_finish      (LcClient            *self,
                                            GError             **error);
 
 /* ===================================================================== */
+/* Async methods — rooms.create scope (Since 0.43.0, VENTURE #478)        */
+/* ===================================================================== */
+
+/**
+ * lc_client_create_room_async:
+ * @self: an #LcClient
+ * @request: (transfer none): the body of `POST /api/v1/rooms`
+ *   (`invitees`, and optionally `channel`, `name`, `topic`, `encrypted`,
+ *   `is_direct`, `parent_space`); sent as it stands, the daemon checks it
+ * @cancellable: (nullable): a #GCancellable
+ * @callback: (scope async): called when done
+ * @user_data: data for @callback
+ *
+ * Creates a Matrix room or direct chat.  The request and its answer
+ * are read without blocking: no part of it waits on the caller's main
+ * loop.  Needs the `rooms.create` scope.
+ */
+void      lc_client_create_room_async     (LcClient            *self,
+                                           JsonObject          *request,
+                                           GCancellable        *cancellable,
+                                           GAsyncReadyCallback  callback,
+                                           gpointer             user_data);
+
+/**
+ * lc_client_create_room_finish:
+ * @self: an #LcClient
+ * @result: the #GAsyncResult
+ * @error: return location for a #GError
+ *
+ * Returns: (transfer full) (nullable): the answer (`room_id`,
+ *   `session_keys`, `warnings`, ...), or %NULL with @error set
+ */
+JsonNode *lc_client_create_room_finish    (LcClient            *self,
+                                           GAsyncResult        *result,
+                                           GError             **error);
+
+/* ===================================================================== */
 /* Async methods — Inject scope                                           */
 /* ===================================================================== */
 

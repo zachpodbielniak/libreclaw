@@ -1083,6 +1083,99 @@ lc_client_broadcast_finish (LcClient     *self,
 }
 
 /* ===================================================================== */
+/* rooms.create scope (VENTURE #478)                                      */
+/* ===================================================================== */
+
+/*
+ * on_create_room_read:
+ *
+ * The whole answer has been read by libsoup off the caller's loop
+ * (soup_session_send_and_read_async()); what is left is a status check
+ * and a parse of a few hundred bytes.
+ */
+static void
+on_create_room_read (GObject      *source,
+                     GAsyncResult *result,
+                     gpointer      user_data)
+{
+    GTask              *task  = G_TASK (user_data);
+    SoupMessage        *msg   = SOUP_MESSAGE (g_task_get_task_data (task));
+    GError             *error = NULL;
+    g_autoptr(GBytes)   bytes = NULL;
+    g_autofree gchar   *body  = NULL;
+    g_autoptr(JsonParser) parser = NULL;
+    const gchar        *data;
+    gsize               len;
+    guint               status;
+
+    bytes = lc_http_send_and_read_finish (SOUP_SESSION (source), result,
+                                          &error);
+    if (bytes == NULL) {
+        g_task_return_error (task, error);
+        g_object_unref (task);
+        return;
+    }
+
+    data = g_bytes_get_data (bytes, &len);
+    body = g_strndup (data != NULL ? data : "", len);
+    status = soup_message_get_status (msg);
+    if (status >= 400) {
+        set_error_from_status (status, body, &error);
+        g_task_return_error (task, error);
+        g_object_unref (task);
+        return;
+    }
+
+    parser = json_parser_new ();
+    if (!json_parser_load_from_data (parser, body, -1, &error)
+        || json_parser_get_root (parser) == NULL) {
+        g_clear_error (&error);
+        g_task_return_new_error (task, LC_CLIENT_ERROR,
+                                 LC_CLIENT_ERROR_PARSE,
+                                 "JSON parse error in the /rooms answer");
+        g_object_unref (task);
+        return;
+    }
+
+    g_task_return_pointer (task,
+                           json_node_copy (json_parser_get_root (parser)),
+                           (GDestroyNotify) json_node_unref);
+    g_object_unref (task);
+}
+
+void
+lc_client_create_room_async (LcClient            *self,
+                             JsonObject          *request,
+                             GCancellable        *cancellable,
+                             GAsyncReadyCallback  callback,
+                             gpointer             user_data)
+{
+    g_autoptr(JsonNode) body = NULL;
+    SoupMessage        *msg;
+    GTask              *task;
+
+    g_return_if_fail (LC_IS_CLIENT (self));
+    g_return_if_fail (request != NULL);
+
+    body = json_node_init_object (json_node_alloc (), request);
+    msg  = build_request (self, "POST", "/api/v1/rooms", body);
+    task = g_task_new (self, cancellable, callback, user_data);
+    g_task_set_source_tag (task, lc_client_create_room_async);
+    g_task_set_task_data (task, msg, g_object_unref);
+    soup_session_send_and_read_async (self->session, msg, G_PRIORITY_DEFAULT,
+                                      cancellable, on_create_room_read, task);
+}
+
+JsonNode *
+lc_client_create_room_finish (LcClient     *self,
+                              GAsyncResult *result,
+                              GError      **error)
+{
+    g_return_val_if_fail (g_task_is_valid (result, self), NULL);
+    return g_task_propagate_pointer (G_TASK (result), error);
+}
+
+/* ===================================================================== */
 /* Inject scope                                                           */
 /* ===================================================================== */
 

@@ -471,7 +471,11 @@ main (int argc, char **argv)
         mcp_tool_set_read_only_hint (tool, def->read_only);
         mcp_tool_set_destructive_hint (tool, def->destructive);
 
-        mcp_server_add_tool (server, tool, def->handler, client, NULL);
+        if (def->deferred != NULL)
+            mcp_server_add_deferred_tool (server, tool, def->deferred,
+                                          client, NULL);
+        else
+            mcp_server_add_tool (server, tool, def->handler, client, NULL);
         registered++;
     }
 

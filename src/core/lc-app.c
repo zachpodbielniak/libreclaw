@@ -4950,6 +4950,8 @@ lc_app_run(LcApp *self)
             }
             if (aliases != NULL)
                 lc_api_server_set_aliases(self->api_server, aliases);
+            /* Which session a room made through /api/v1/rooms reaches. */
+            lc_api_server_set_router(self->api_server, self->router);
         }
     }
 

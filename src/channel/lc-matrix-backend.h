@@ -15,6 +15,7 @@
 #endif
 
 #include <glib-object.h>
+#include <gio/gio.h>
 
 #include "lc-types.h"
 #include "channel/lc-channel.h"
@@ -25,11 +26,299 @@ G_BEGIN_DECLS
 G_DECLARE_INTERFACE(LcMatrixBackend, lc_matrix_backend, LC, MATRIX_BACKEND, GObject)
 
 /**
+ * LC_MATRIX_ROOM_MAX_INVITEES:
+ *
+ * The most people one room creation may invite (VENTURE #478).  A room
+ * an agent makes is a conversation, not a mailing list: twenty covers a
+ * team, and a larger fan-out is a broadcast, which has its own scope.
+ * matrix-glib's own limit (1000) is far above it.
+ *
+ * Since: 0.43.0
+ */
+#define LC_MATRIX_ROOM_MAX_INVITEES  (20)
+
+/**
+ * LC_MATRIX_ROOM_MAX_NAME_LEN:
+ *
+ * The longest room name accepted, in bytes of UTF-8.
+ *
+ * Since: 0.43.0
+ */
+#define LC_MATRIX_ROOM_MAX_NAME_LEN  (255)
+
+/**
+ * LC_MATRIX_ROOM_MAX_TOPIC_LEN:
+ *
+ * The longest room topic accepted, in bytes of UTF-8.
+ *
+ * Since: 0.43.0
+ */
+#define LC_MATRIX_ROOM_MAX_TOPIC_LEN (1024)
+
+/**
+ * LcMatrixRoomRequest:
+ *
+ * A room or direct chat to create: who is invited, its name and topic,
+ * whether it is encrypted (by default it is), whether it is a direct
+ * chat, and the space it belongs to.  Every field is validated when it
+ * is set, so a request that exists is one a channel may send as it
+ * stands (VENTURE #478).
+ *
+ * Since: 0.43.0
+ */
+typedef struct _LcMatrixRoomRequest LcMatrixRoomRequest;
+
+#define LC_TYPE_MATRIX_ROOM_REQUEST (lc_matrix_room_request_get_type())
+
+GType lc_matrix_room_request_get_type(void) G_GNUC_CONST;
+
+/**
+ * lc_matrix_user_id_is_valid:
+ * @user_id: (nullable): a candidate Matrix user id
+ *
+ * Checks `@localpart:server`: at most 255 bytes, a non-empty localpart
+ * of printable ASCII without `:`, and a server name that is a DNS name,
+ * an IPv4 address or a bracketed IPv6 literal, with an optional port.
+ * The same rule matrix-glib applies, kept here because liblc never
+ * links matrix-glib.
+ *
+ * Returns: %TRUE if @user_id is well formed
+ *
+ * Since: 0.43.0
+ */
+gboolean
+lc_matrix_user_id_is_valid(const gchar *user_id);
+
+/**
+ * lc_matrix_room_id_is_valid:
+ * @room_id: (nullable): a candidate Matrix room id
+ *
+ * Checks `!opaque` (with or without a `:server` suffix): at most 255
+ * bytes of printable ASCII without whitespace.
+ *
+ * Returns: %TRUE if @room_id is well formed
+ *
+ * Since: 0.43.0
+ */
+gboolean
+lc_matrix_room_id_is_valid(const gchar *room_id);
+
+/**
+ * lc_matrix_room_request_new:
+ * @invitees: (array zero-terminated=1): the people to invite
+ * @error: return location for a #GError
+ *
+ * Starts a request inviting @invitees: between one and
+ * %LC_MATRIX_ROOM_MAX_INVITEES valid user ids, none repeated.  The room
+ * is encrypted, not a direct chat, unnamed and in no space until a
+ * setter says otherwise.  Anything else fails with
+ * %G_IO_ERROR_INVALID_ARGUMENT naming the problem.
+ *
+ * Returns: (transfer full) (nullable): the request, or %NULL with @error set
+ *
+ * Since: 0.43.0
+ */
+LcMatrixRoomRequest *
+lc_matrix_room_request_new(
+    const gchar * const *invitees,
+    GError             **error
+);
+
+/**
+ * lc_matrix_room_request_ref:
+ * @self: an #LcMatrixRoomRequest
+ *
+ * Returns: (transfer full): @self
+ *
+ * Since: 0.43.0
+ */
+LcMatrixRoomRequest *
+lc_matrix_room_request_ref(LcMatrixRoomRequest *self);
+
+/**
+ * lc_matrix_room_request_unref:
+ * @self: (transfer full): an #LcMatrixRoomRequest
+ *
+ * Drops a reference; frees @self with the last one.
+ *
+ * Since: 0.43.0
+ */
+void
+lc_matrix_room_request_unref(LcMatrixRoomRequest *self);
+
+/**
+ * lc_matrix_room_request_set_name:
+ * @self: an #LcMatrixRoomRequest
+ * @name: (nullable): the room name, or %NULL for none
+ * @error: return location for a #GError
+ *
+ * Sets the room name: 1..%LC_MATRIX_ROOM_MAX_NAME_LEN bytes of UTF-8
+ * without control characters (%G_IO_ERROR_INVALID_ARGUMENT otherwise;
+ * nothing changes).
+ *
+ * Returns: %TRUE on success
+ *
+ * Since: 0.43.0
+ */
+gboolean
+lc_matrix_room_request_set_name(
+    LcMatrixRoomRequest *self,
+    const gchar         *name,
+    GError             **error
+);
+
+/**
+ * lc_matrix_room_request_set_topic:
+ * @self: an #LcMatrixRoomRequest
+ * @topic: (nullable): the topic, or %NULL for none
+ * @error: return location for a #GError
+ *
+ * Sets the topic: 1..%LC_MATRIX_ROOM_MAX_TOPIC_LEN bytes of UTF-8
+ * without control characters other than newline and tab
+ * (%G_IO_ERROR_INVALID_ARGUMENT otherwise; nothing changes).
+ *
+ * Returns: %TRUE on success
+ *
+ * Since: 0.43.0
+ */
+gboolean
+lc_matrix_room_request_set_topic(
+    LcMatrixRoomRequest *self,
+    const gchar         *topic,
+    GError             **error
+);
+
+/**
+ * lc_matrix_room_request_set_encrypted:
+ * @self: an #LcMatrixRoomRequest
+ * @encrypted: whether the room starts end-to-end encrypted
+ *
+ * %TRUE unless this is called with %FALSE.
+ *
+ * Since: 0.43.0
+ */
+void
+lc_matrix_room_request_set_encrypted(
+    LcMatrixRoomRequest *self,
+    gboolean             encrypted
+);
+
+/**
+ * lc_matrix_room_request_set_direct:
+ * @self: an #LcMatrixRoomRequest
+ * @is_direct: whether the room is a direct chat
+ *
+ * A direct chat is created with the `trusted_private_chat` preset and
+ * `is_direct` on its invites, and is recorded in the account's
+ * `m.direct` under every invitee.
+ *
+ * Since: 0.43.0
+ */
+void
+lc_matrix_room_request_set_direct(
+    LcMatrixRoomRequest *self,
+    gboolean             is_direct
+);
+
+/**
+ * lc_matrix_room_request_set_parent_space:
+ * @self: an #LcMatrixRoomRequest
+ * @space_id: (nullable): the space the room belongs to, or %NULL
+ * @error: return location for a #GError
+ *
+ * The new room is linked into @space_id (`m.space.child` in the space,
+ * `m.space.parent` in the room).  Only a valid room id is accepted
+ * (%G_IO_ERROR_INVALID_ARGUMENT otherwise; nothing changes).
+ *
+ * Returns: %TRUE on success
+ *
+ * Since: 0.43.0
+ */
+gboolean
+lc_matrix_room_request_set_parent_space(
+    LcMatrixRoomRequest *self,
+    const gchar         *space_id,
+    GError             **error
+);
+
+/**
+ * lc_matrix_room_request_get_invitees:
+ * @self: an #LcMatrixRoomRequest
+ *
+ * Returns: (transfer none) (array zero-terminated=1): the invitees
+ *
+ * Since: 0.43.0
+ */
+const gchar * const *
+lc_matrix_room_request_get_invitees(LcMatrixRoomRequest *self);
+
+/**
+ * lc_matrix_room_request_get_name:
+ * @self: an #LcMatrixRoomRequest
+ *
+ * Returns: (transfer none) (nullable): the room name
+ *
+ * Since: 0.43.0
+ */
+const gchar *
+lc_matrix_room_request_get_name(LcMatrixRoomRequest *self);
+
+/**
+ * lc_matrix_room_request_get_topic:
+ * @self: an #LcMatrixRoomRequest
+ *
+ * Returns: (transfer none) (nullable): the topic
+ *
+ * Since: 0.43.0
+ */
+const gchar *
+lc_matrix_room_request_get_topic(LcMatrixRoomRequest *self);
+
+/**
+ * lc_matrix_room_request_get_encrypted:
+ * @self: an #LcMatrixRoomRequest
+ *
+ * Returns: whether the room starts encrypted
+ *
+ * Since: 0.43.0
+ */
+gboolean
+lc_matrix_room_request_get_encrypted(LcMatrixRoomRequest *self);
+
+/**
+ * lc_matrix_room_request_get_direct:
+ * @self: an #LcMatrixRoomRequest
+ *
+ * Returns: whether the room is a direct chat
+ *
+ * Since: 0.43.0
+ */
+gboolean
+lc_matrix_room_request_get_direct(LcMatrixRoomRequest *self);
+
+/**
+ * lc_matrix_room_request_get_parent_space:
+ * @self: an #LcMatrixRoomRequest
+ *
+ * Returns: (transfer none) (nullable): the parent space's id
+ *
+ * Since: 0.43.0
+ */
+const gchar *
+lc_matrix_room_request_get_parent_space(LcMatrixRoomRequest *self);
+
+G_DEFINE_AUTOPTR_CLEANUP_FUNC(LcMatrixRoomRequest, lc_matrix_room_request_unref)
+
+/**
  * LcMatrixBackendInterface:
  * @parent_iface: the parent interface
  * @get_user_id: the account the channel speaks as
  * @resolve_mentions_in_room: user ids an outbound body names in a room
  * @apply_config: re-reads the settings that may change while connected
+ * @create_room_async: creates a room or a direct chat (Since: 0.43.0);
+ *   %NULL when the channel cannot, which lc_matrix_backend_create_room_async()
+ *   reports as %LC_ERROR_UNSUPPORTED
+ * @create_room_finish: completes @create_room_async (Since: 0.43.0)
  *
  * The Matrix-specific part of a channel registered as "matrix".  LcApp
  * talks to the channel only through #LcChannel and this interface, so
@@ -48,9 +337,18 @@ struct _LcMatrixBackendInterface {
                                                const gchar     *body);
     void          (*apply_config)             (LcMatrixBackend *self,
                                                LcConfig        *config);
+    void          (*create_room_async)        (LcMatrixBackend     *self,
+                                               LcMatrixRoomRequest *request,
+                                               GCancellable        *cancellable,
+                                               GAsyncReadyCallback  callback,
+                                               gpointer             user_data);
+    gchar *       (*create_room_finish)       (LcMatrixBackend  *self,
+                                               GAsyncResult     *result,
+                                               GStrv            *out_warnings,
+                                               GError          **error);
 
     /*< private >*/
-    gpointer _reserved[4];
+    gpointer _reserved[2];
 };
 
 /**
@@ -117,6 +415,57 @@ void
 lc_matrix_backend_apply_config(
     LcMatrixBackend *self,
     LcConfig        *config
+);
+
+/**
+ * lc_matrix_backend_create_room_async:
+ * @self: an #LcMatrixBackend
+ * @request: what to create
+ * @cancellable: (nullable): a #GCancellable
+ * @callback: (scope async) (closure user_data): called when done
+ * @user_data: data for @callback
+ *
+ * Creates the room or direct chat @request describes and invites its
+ * people (VENTURE #478).  This is an outward action and does no
+ * permission check of its own: whoever calls it is the gate (the REST
+ * API's `rooms.create` scope).  A channel that cannot create rooms (the
+ * libsoup channel) fails with %LC_ERROR_UNSUPPORTED.
+ *
+ * Since: 0.43.0
+ */
+void
+lc_matrix_backend_create_room_async(
+    LcMatrixBackend     *self,
+    LcMatrixRoomRequest *request,
+    GCancellable        *cancellable,
+    GAsyncReadyCallback  callback,
+    gpointer             user_data
+);
+
+/**
+ * lc_matrix_backend_create_room_finish:
+ * @self: an #LcMatrixBackend
+ * @result: the #GAsyncResult
+ * @out_warnings: (out) (optional) (transfer full) (array zero-terminated=1) (nullable):
+ *   what did not happen after the room was made (its `m.direct` entry,
+ *   its space links), or %NULL when everything did
+ * @error: return location for a #GError
+ *
+ * The room exists once this returns an id, whatever @out_warnings says:
+ * a later step that failed is reported there rather than as an error,
+ * so a caller never makes the room a second time.
+ *
+ * Returns: (transfer full) (nullable): the new room's id, or %NULL with
+ *   @error set
+ *
+ * Since: 0.43.0
+ */
+gchar *
+lc_matrix_backend_create_room_finish(
+    LcMatrixBackend  *self,
+    GAsyncResult     *result,
+    GStrv            *out_warnings,
+    GError          **error
 );
 
 /**

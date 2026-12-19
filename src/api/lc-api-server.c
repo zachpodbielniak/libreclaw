@@ -155,6 +155,9 @@ struct _LcApiServer {
     /* Skill manager, nullable; borrowed.  Set by
      * lc_api_server_set_skill_manager before start(). */
     LcSkillManager   *skill_manager;
+    /* The app's router, nullable; owned.  Says which session a room
+     * created through /api/v1/rooms routes to (VENTURE #478). */
+    LcRouter         *router;
 
     GPtrArray        *api_keys;        /* element-type LcApiKey */
     /* Session-minted keys live apart from file-loaded ones so a config
@@ -1820,7 +1823,7 @@ handle_whoami(LcApiServer *self, SoupServerMessage *msg,
             "cron.run", "aliases.manage", "metrics", "admin",
             "bridge.read", "bridge.invoke", "subagent.read",
             "subagent.dispatch", "costs", "skills.run",
-            "inbox.read", "inbox.write", NULL
+            "inbox.read", "inbox.write", "rooms.create", NULL
         };
         gsize c;
 
@@ -3186,6 +3189,372 @@ handle_send(LcApiServer *self, SoupServerMessage *msg)
     send_json_ok(msg, "sent");
 }
 
+/* ------------------------------------------------------------------ */
+/* Endpoint handlers: rooms (VENTURE #478)                              */
+/*                                                                      */
+/* POST /api/v1/rooms creates a Matrix room or direct chat and invites  */
+/* people to it.  The scope check is in the dispatcher; everything here */
+/* is validation (all of it before anything is sent), the channel call, */
+/* and the answer.  The body is parsed on the main loop, as every       */
+/* endpoint's is, but bounded first (ROOMS_BODY_MAX) so the parse is a  */
+/* few hundred bytes of work, never a large one.                        */
+/* ------------------------------------------------------------------ */
+
+/* The largest request body /api/v1/rooms reads, in bytes.  Twenty ids,
+ * a name and a topic fit many times over. */
+#define ROOMS_BODY_MAX (16 * 1024)
+
+typedef struct {
+    LcApiServer       *server;       /* ref */
+    SoupServerMessage *msg;          /* ref, paused */
+    gchar             *channel_id;
+    GStrv              invitees;
+    gchar             *caller_session;  /* the key's bound session, or NULL */
+} RoomsCtx;
+
+static void
+rooms_ctx_free(RoomsCtx *ctx)
+{
+    g_clear_object(&ctx->server);
+    g_clear_object(&ctx->msg);
+    g_free(ctx->channel_id);
+    g_strfreev(ctx->invitees);
+    g_free(ctx->caller_session);
+    g_free(ctx);
+}
+
+/* The HTTP status a failed room creation answers with. */
+static guint
+rooms_error_status(const GError *error)
+{
+    if (g_error_matches(error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT))
+        return 400;
+    if (g_error_matches(error, LC_ERROR, LC_ERROR_UNSUPPORTED))
+        return 501;
+    if (g_error_matches(error, LC_ERROR, LC_ERROR_CHANNEL_CONNECTION))
+        return 503;
+    return 502;
+}
+
+/*
+ * The sessions messages in @room_id will reach, by the app's router and
+ * nothing else: one per invitee in sender_room mode, one for the room in
+ * room mode, the channel's one in agent mode.  Duplicates dropped, order
+ * kept.  No router (an embedding host that never set one): empty.
+ */
+static GPtrArray *
+rooms_session_keys(
+    LcApiServer         *self,
+    const gchar         *channel_id,
+    const gchar         *room_id,
+    const gchar * const *invitees
+){
+    GPtrArray *keys = g_ptr_array_new_with_free_func(g_free);
+    guint i;
+
+    if (self->router == NULL)
+        return keys;
+
+    for (i = 0; invitees != NULL && invitees[i] != NULL; i++) {
+        LcInboundMessage *probe;
+        gchar *key;
+        guint j;
+        gboolean seen = FALSE;
+
+        probe = lc_inbound_message_new(channel_id, invitees[i], NULL,
+                                       room_id, NULL, "", 0);
+        key = lc_router_resolve_session_key(self->router, probe);
+        lc_inbound_message_free(probe);
+        for (j = 0; j < keys->len && !seen; j++)
+            seen = g_strcmp0(g_ptr_array_index(keys, j), key) == 0;
+        if (seen)
+            g_free(key);
+        else
+            g_ptr_array_add(keys, key);
+    }
+    return keys;
+}
+
+static void
+on_rooms_created(
+    GObject      *source,
+    GAsyncResult *result,
+    gpointer      user_data
+){
+    RoomsCtx *ctx = user_data;
+    g_autoptr(GError) error = NULL;
+    g_auto(GStrv) warnings = NULL;
+    g_autofree gchar *room_id = NULL;
+    g_autoptr(JsonBuilder) b = NULL;
+    g_autoptr(JsonNode) root = NULL;
+    g_autoptr(GPtrArray) keys = NULL;
+    g_autofree gchar *json_str = NULL;
+    gboolean caller_routed = FALSE;
+    guint i;
+
+    room_id = lc_matrix_backend_create_room_finish(LC_MATRIX_BACKEND(source),
+                                                   result, &warnings,
+                                                   &error);
+    if (room_id == NULL) {
+        send_json_error(ctx->msg, rooms_error_status(error), error->message);
+        soup_server_message_unpause(ctx->msg);
+        rooms_ctx_free(ctx);
+        return;
+    }
+
+    keys = rooms_session_keys(ctx->server, ctx->channel_id, room_id,
+                              (const gchar * const *)ctx->invitees);
+
+    b = json_builder_new();
+    json_builder_begin_object(b);
+    json_builder_set_member_name(b, "room_id");
+    json_builder_add_string_value(b, room_id);
+    json_builder_set_member_name(b, "channel");
+    json_builder_add_string_value(b, ctx->channel_id);
+    json_builder_set_member_name(b, "session_keys");
+    json_builder_begin_array(b);
+    for (i = 0; i < keys->len; i++) {
+        const gchar *key = g_ptr_array_index(keys, i);
+
+        json_builder_add_string_value(b, key);
+        if (g_strcmp0(key, ctx->caller_session) == 0)
+            caller_routed = TRUE;
+    }
+    json_builder_end_array(b);
+    if (ctx->caller_session != NULL) {
+        json_builder_set_member_name(b, "caller_session_key");
+        json_builder_add_string_value(b, ctx->caller_session);
+        json_builder_set_member_name(b, "routes_to_caller");
+        json_builder_add_boolean_value(b, caller_routed);
+    }
+    json_builder_set_member_name(b, "warnings");
+    json_builder_begin_array(b);
+    for (i = 0; warnings != NULL && warnings[i] != NULL; i++)
+        json_builder_add_string_value(b, warnings[i]);
+    json_builder_end_array(b);
+    json_builder_end_object(b);
+
+    root = json_builder_get_root(b);
+    json_str = json_node_to_string(root);
+    send_json_response(ctx->msg, 200, json_str);
+    soup_server_message_unpause(ctx->msg);
+    rooms_ctx_free(ctx);
+}
+
+/* A member that must be a string when present; NULL when absent or null. */
+static gboolean
+rooms_member_string(
+    JsonObject   *obj,
+    const gchar  *name,
+    const gchar **out,
+    GError      **error
+){
+    JsonNode *node = json_object_get_member(obj, name);
+
+    *out = NULL;
+    if (node == NULL || JSON_NODE_HOLDS_NULL(node))
+        return TRUE;
+    if (!JSON_NODE_HOLDS_VALUE(node) ||
+        json_node_get_value_type(node) != G_TYPE_STRING)
+    {
+        g_set_error(error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT,
+                    "%s: must be a string", name);
+        return FALSE;
+    }
+    *out = json_node_get_string(node);
+    return TRUE;
+}
+
+/* A member that must be a boolean when present; @fallback when absent. */
+static gboolean
+rooms_member_bool(
+    JsonObject  *obj,
+    const gchar *name,
+    gboolean     fallback,
+    gboolean    *out,
+    GError     **error
+){
+    JsonNode *node = json_object_get_member(obj, name);
+
+    *out = fallback;
+    if (node == NULL)
+        return TRUE;
+    if (!JSON_NODE_HOLDS_VALUE(node) ||
+        json_node_get_value_type(node) != G_TYPE_BOOLEAN)
+    {
+        g_set_error(error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT,
+                    "%s: must be true or false", name);
+        return FALSE;
+    }
+    *out = json_node_get_boolean(node);
+    return TRUE;
+}
+
+/*
+ * rooms_request_from_json:
+ *
+ * The request a body describes, every member checked: no member it does
+ * not know (a misspelt "encrypted" must not quietly mean the default),
+ * no wrong type, and the request's own rules (lc_matrix_room_request_new()
+ * and its setters).  %G_IO_ERROR_INVALID_ARGUMENT naming the member
+ * otherwise.
+ */
+static LcMatrixRoomRequest *
+rooms_request_from_json(
+    JsonObject   *obj,
+    const gchar **out_channel,
+    GError      **error
+){
+    static const gchar * const known[] = {
+        "channel", "invitees", "name", "topic", "encrypted", "is_direct",
+        "parent_space", NULL
+    };
+    g_autoptr(LcMatrixRoomRequest) request = NULL;
+    g_autoptr(GList) members = NULL;
+    g_autofree const gchar **ids = NULL;
+    JsonNode *node;
+    JsonArray *list;
+    const gchar *text;
+    gboolean flag;
+    GList *l;
+    guint n;
+    guint i;
+
+    members = json_object_get_members(obj);
+    for (l = members; l != NULL; l = l->next) {
+        if (!g_strv_contains(known, l->data)) {
+            g_set_error(error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT,
+                        "unknown member '%s'", (const gchar *)l->data);
+            return NULL;
+        }
+    }
+
+    if (!rooms_member_string(obj, "channel", out_channel, error))
+        return NULL;
+
+    /* invitees: an array of strings, its length capped before it is
+     * copied anywhere. */
+    node = json_object_get_member(obj, "invitees");
+    if (node == NULL || !JSON_NODE_HOLDS_ARRAY(node)) {
+        g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT,
+                            "invitees: an array of Matrix user ids is "
+                            "required");
+        return NULL;
+    }
+    list = json_node_get_array(node);
+    n = json_array_get_length(list);
+    if (n > LC_MATRIX_ROOM_MAX_INVITEES) {
+        g_set_error(error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT,
+                    "invitees: at most %d people may be invited at once",
+                    LC_MATRIX_ROOM_MAX_INVITEES);
+        return NULL;
+    }
+    ids = g_new0(const gchar *, n + 1);
+    for (i = 0; i < n; i++) {
+        JsonNode *element = json_array_get_element(list, i);
+
+        if (!JSON_NODE_HOLDS_VALUE(element) ||
+            json_node_get_value_type(element) != G_TYPE_STRING)
+        {
+            g_set_error(error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT,
+                        "invitees[%u]: must be a string", i);
+            return NULL;
+        }
+        ids[i] = json_node_get_string(element);
+    }
+    request = lc_matrix_room_request_new(ids, error);
+    if (request == NULL)
+        return NULL;
+
+    if (!rooms_member_string(obj, "name", &text, error) ||
+        !lc_matrix_room_request_set_name(request, text, error))
+        return NULL;
+    if (!rooms_member_string(obj, "topic", &text, error) ||
+        !lc_matrix_room_request_set_topic(request, text, error))
+        return NULL;
+    if (!rooms_member_string(obj, "parent_space", &text, error) ||
+        !lc_matrix_room_request_set_parent_space(request, text, error))
+        return NULL;
+
+    /* Encrypted unless the caller says false in so many words. */
+    if (!rooms_member_bool(obj, "encrypted", TRUE, &flag, error))
+        return NULL;
+    lc_matrix_room_request_set_encrypted(request, flag);
+    if (!rooms_member_bool(obj, "is_direct", FALSE, &flag, error))
+        return NULL;
+    lc_matrix_room_request_set_direct(request, flag);
+
+    return g_steal_pointer(&request);
+}
+
+static void
+handle_rooms_create(
+    LcApiServer       *self,
+    SoupServerMessage *msg,
+    const LcApiKey    *ak
+){
+    g_autoptr(JsonParser) parser = NULL;
+    g_autoptr(LcMatrixRoomRequest) request = NULL;
+    g_autoptr(GError) error = NULL;
+    SoupMessageBody *body;
+    JsonNode *root;
+    const gchar *channel_id = NULL;
+    LcChannel *ch;
+    RoomsCtx *ctx;
+
+    body = soup_server_message_get_request_body(msg);
+    if (body != NULL && body->length > ROOMS_BODY_MAX) {
+        send_json_error(msg, 413, "Request body too large");
+        return;
+    }
+
+    parser = parse_request_body(msg);
+    root = parser != NULL ? json_parser_get_root(parser) : NULL;
+    if (root == NULL || !JSON_NODE_HOLDS_OBJECT(root)) {
+        send_json_error(msg, 400, "Invalid JSON body: an object is required");
+        return;
+    }
+
+    request = rooms_request_from_json(json_node_get_object(root), &channel_id,
+                                      &error);
+    if (request == NULL) {
+        send_json_error(msg, 400, error->message);
+        return;
+    }
+    if (channel_id == NULL)
+        channel_id = "matrix";
+
+    if (self->channel_manager == NULL) {
+        send_json_error(msg, 503, "Channel manager not available");
+        return;
+    }
+    ch = lc_channel_manager_get_channel(self->channel_manager, channel_id);
+    if (ch == NULL) {
+        send_json_error(msg, 404, "Channel not found");
+        return;
+    }
+    if (!LC_IS_MATRIX_BACKEND(ch)) {
+        send_json_error(msg, 501, "This channel cannot create rooms");
+        return;
+    }
+
+    ctx = g_new0(RoomsCtx, 1);
+    ctx->server = g_object_ref(self);
+    ctx->msg = g_object_ref(msg);
+    ctx->channel_id = g_strdup(channel_id);
+    ctx->invitees = g_strdupv(
+        (GStrv)lc_matrix_room_request_get_invitees(request));
+    ctx->caller_session = g_strdup(lc_api_key_get_session_key(ak));
+
+    g_message("api: key '%s' creates a room on '%s' inviting %u",
+              lc_api_key_get_name(ak), channel_id,
+              g_strv_length(ctx->invitees));
+
+    soup_server_message_pause(msg);
+    lc_matrix_backend_create_room_async(LC_MATRIX_BACKEND(ch), request, NULL,
+                                        on_rooms_created, ctx);
+}
+
 static void
 handle_broadcast(LcApiServer *self, SoupServerMessage *msg)
 {
@@ -4216,6 +4585,17 @@ handle_api_v1(SoupServer        *server,
         goto done;
     }
 
+    /* POST /api/v1/rooms (VENTURE #478) -- an outward action of its own:
+     * 'send' does not imply it, and only an explicit grant (or '*') does. */
+    if (g_str_equal(method, "POST") && g_str_equal(sub, "rooms")) {
+        if (!lc_api_key_has_scope(ak, "rooms.create")) {
+            send_json_error(msg, 403, "Scope 'rooms.create' required");
+            goto done;
+        }
+        handle_rooms_create(self, msg, ak);
+        goto done;
+    }
+
     /* POST /api/v1/broadcast */
     if (g_str_equal(method, "POST") && g_str_equal(sub, "broadcast")) {
         if (!lc_api_key_has_scope(ak, "broadcast")) {
@@ -4591,6 +4971,19 @@ lc_api_server_set_skill_manager(LcApiServer    *self,
     self->skill_manager = skills;
 }
 
+void
+lc_api_server_set_router(LcApiServer *self,
+                         LcRouter    *router)
+{
+    g_return_if_fail(LC_IS_API_SERVER(self));
+    g_return_if_fail(router == NULL || LC_IS_ROUTER(router));
+
+    if (router != NULL)
+        g_object_ref(router);
+    g_clear_object(&self->router);
+    self->router = router;
+}
+
 /* ------------------------------------------------------------------ */
 /* Public: set_aliases                                                 */
 /* ------------------------------------------------------------------ */
@@ -4639,6 +5032,7 @@ lc_api_server_dispose(GObject *object)
     g_clear_pointer(&self->endpoint_counts, g_hash_table_unref);
     g_clear_pointer(&self->bind_address, g_free);
     g_clear_pointer(&self->bridge_registry, lc_bridge_tool_registry_unref);
+    g_clear_object(&self->router);
 
     G_OBJECT_CLASS(lc_api_server_parent_class)->dispose(object);
 }

@@ -195,6 +195,25 @@ lc_api_server_set_skill_manager(LcApiServer    *self,
                                 LcSkillManager *skills);
 
 /**
+ * lc_api_server_set_router:
+ * @self: an #LcApiServer
+ * @router: (nullable) (transfer none): the app's router
+ *
+ * Attaches the router whose rules say which session a room created
+ * through `POST /api/v1/rooms` routes to; the answer lists those
+ * session keys.  Without one the list is empty.  A reference is kept.
+ *
+ * Scope: `rooms.create` for `POST /api/v1/rooms` (VENTURE #478).  It is
+ * an outward action -- it invites people -- and no other scope implies
+ * it; a `"*"` key has it, as it has every scope.
+ *
+ * Since: 0.43.0
+ */
+void
+lc_api_server_set_router(LcApiServer *self,
+                         LcRouter    *router);
+
+/**
  * lc_api_server_add_key:
  * @self: an #LcApiServer
  * @key: (transfer none): the key to register; copied

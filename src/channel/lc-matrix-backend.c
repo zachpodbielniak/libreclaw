@@ -22,12 +22,422 @@
 #include "libreclaw.h"
 #include "channel/lc-matrix-backend.h"
 
+#include <string.h>
+
 G_DEFINE_INTERFACE(LcMatrixBackend, lc_matrix_backend, G_TYPE_OBJECT)
 
 static void
 lc_matrix_backend_default_init(LcMatrixBackendInterface *iface)
 {
     (void)iface;
+}
+
+/* ========================================================================= */
+/* Matrix ids                                                                */
+/*                                                                           */
+/* liblc never links matrix-glib (see the top of the file), so the id rules  */
+/* a room request is checked against live here.  They are matrix-glib's     */
+/* (core/matrix-ids.c): the channel's matrix-glib checks the same request    */
+/* again before anything is sent.                                            */
+/* ========================================================================= */
+
+/* The longest user or room id the spec allows, in bytes. */
+#define MATRIX_ID_MAX_LEN (255)
+
+/* A DNS name: labels of letters, digits and '-', joined by '.'. */
+static gboolean
+is_dns_name(
+    const gchar *name,
+    gsize        len
+){
+    gsize i;
+    gsize label = 0;
+
+    if (len == 0 || len > 253)
+        return FALSE;
+    for (i = 0; i < len; i++) {
+        gchar c = name[i];
+
+        if (c == '.') {
+            if (label == 0)
+                return FALSE;
+            label = 0;
+            continue;
+        }
+        if (!g_ascii_isalnum(c) && c != '-')
+            return FALSE;
+        if (++label > 63)
+            return FALSE;
+    }
+    return label > 0;
+}
+
+/* An IPv6 literal between brackets: hex digits, ':' and '.' only. */
+static gboolean
+is_ipv6_literal(
+    const gchar *name,
+    gsize        len
+){
+    gsize i;
+
+    if (len < 4 || name[0] != '[' || name[len - 1] != ']' || len > 47)
+        return FALSE;
+    for (i = 1; i + 1 < len; i++) {
+        gchar c = name[i];
+
+        if (!g_ascii_isxdigit(c) && c != ':' && c != '.')
+            return FALSE;
+    }
+    return TRUE;
+}
+
+/*
+ * A server name: a host (a DNS name, which also covers an IPv4 address,
+ * or a bracketed IPv6 literal) and an optional ":port" of 1-5 digits no
+ * larger than 65535.
+ */
+static gboolean
+is_server_name(const gchar *server)
+{
+    const gchar *port;
+    gsize host_len;
+
+    if (server == NULL || server[0] == '\0')
+        return FALSE;
+
+    if (server[0] == '[') {
+        const gchar *close = strchr(server, ']');
+
+        if (close == NULL)
+            return FALSE;
+        host_len = (gsize)(close - server) + 1;
+        port = server[host_len] == ':' ? server + host_len + 1 : NULL;
+        if (port == NULL && server[host_len] != '\0')
+            return FALSE;
+        if (!is_ipv6_literal(server, host_len))
+            return FALSE;
+    } else {
+        const gchar *colon = strchr(server, ':');
+
+        host_len = colon != NULL ? (gsize)(colon - server) : strlen(server);
+        port = colon != NULL ? colon + 1 : NULL;
+        if (!is_dns_name(server, host_len))
+            return FALSE;
+    }
+
+    if (port != NULL) {
+        gsize digits = strlen(port);
+        guint64 value;
+        gsize i;
+
+        if (digits == 0 || digits > 5)
+            return FALSE;
+        for (i = 0; i < digits; i++)
+            if (!g_ascii_isdigit(port[i]))
+                return FALSE;
+        value = g_ascii_strtoull(port, NULL, 10);
+        if (value == 0 || value > 65535)
+            return FALSE;
+    }
+    return TRUE;
+}
+
+gboolean
+lc_matrix_user_id_is_valid(const gchar *user_id)
+{
+    const gchar *colon;
+    const gchar *p;
+    gsize len;
+
+    if (user_id == NULL || user_id[0] != '@')
+        return FALSE;
+    len = strnlen(user_id, MATRIX_ID_MAX_LEN + 1);
+    if (len > MATRIX_ID_MAX_LEN)
+        return FALSE;
+
+    /* The localpart ends at the first ':' (it may not contain one). */
+    colon = strchr(user_id + 1, ':');
+    if (colon == NULL || colon == user_id + 1)
+        return FALSE;
+    for (p = user_id + 1; p < colon; p++)
+        if (*p < 0x21 || *p > 0x7e)
+            return FALSE;
+
+    return is_server_name(colon + 1);
+}
+
+gboolean
+lc_matrix_room_id_is_valid(const gchar *room_id)
+{
+    const gchar *p;
+    gsize len;
+
+    if (room_id == NULL || room_id[0] != '!')
+        return FALSE;
+    len = strnlen(room_id, MATRIX_ID_MAX_LEN + 1);
+    if (len < 2 || len > MATRIX_ID_MAX_LEN)
+        return FALSE;
+    for (p = room_id + 1; *p != '\0'; p++)
+        if (*p < 0x21 || *p > 0x7e)
+            return FALSE;
+    return TRUE;
+}
+
+/* ========================================================================= */
+/* LcMatrixRoomRequest                                                       */
+/* ========================================================================= */
+
+struct _LcMatrixRoomRequest
+{
+    gint      ref_count;
+    GStrv     invitees;
+    gchar    *name;
+    gchar    *topic;
+    gboolean  encrypted;
+    gboolean  is_direct;
+    gchar    *parent_space;
+};
+
+G_DEFINE_BOXED_TYPE(LcMatrixRoomRequest, lc_matrix_room_request,
+                    lc_matrix_room_request_ref,
+                    lc_matrix_room_request_unref)
+
+/*
+ * clean_text:
+ *
+ * Whether @text is 1..@max bytes of valid UTF-8 without control
+ * characters, except the ones @allowed names (ASCII only).
+ */
+static gboolean
+clean_text(
+    const gchar *text,
+    gsize        max,
+    const gchar *allowed
+){
+    const gchar *p;
+    gsize len;
+
+    len = strnlen(text, max + 1);
+    if (len == 0 || len > max || !g_utf8_validate(text, (gssize)len, NULL))
+        return FALSE;
+    for (p = text; *p != '\0'; p = g_utf8_next_char(p)) {
+        gunichar c = g_utf8_get_char(p);
+
+        if (!g_unichar_iscntrl(c))
+            continue;
+        if (c < 0x80 && strchr(allowed, (gchar)c) != NULL)
+            continue;
+        return FALSE;
+    }
+    return TRUE;
+}
+
+LcMatrixRoomRequest *
+lc_matrix_room_request_new(
+    const gchar * const *invitees,
+    GError             **error
+){
+    LcMatrixRoomRequest *self;
+    guint n;
+    guint i;
+    guint j;
+
+    g_return_val_if_fail(error == NULL || *error == NULL, NULL);
+
+    /*
+     * Count first, without reading past the cap: a list of a million
+     * entries is refused after LC_MATRIX_ROOM_MAX_INVITEES + 1 of them.
+     */
+    for (n = 0; invitees != NULL && invitees[n] != NULL; n++)
+        if (n >= LC_MATRIX_ROOM_MAX_INVITEES)
+            break;
+
+    if (n == 0) {
+        g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT,
+                            "invitees: at least one Matrix user id is "
+                            "required");
+        return NULL;
+    }
+    if (invitees[n] != NULL) {
+        g_set_error(error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT,
+                    "invitees: at most %d people may be invited at once",
+                    LC_MATRIX_ROOM_MAX_INVITEES);
+        return NULL;
+    }
+
+    /* Every id well formed, and none twice. */
+    for (i = 0; i < n; i++) {
+        if (!lc_matrix_user_id_is_valid(invitees[i])) {
+            g_set_error(error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT,
+                        "invitees[%u]: not a Matrix user id "
+                        "(@localpart:server)", i);
+            return NULL;
+        }
+        for (j = 0; j < i; j++) {
+            if (strcmp(invitees[i], invitees[j]) == 0) {
+                g_set_error(error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT,
+                            "invitees[%u]: %s is listed twice", i,
+                            invitees[i]);
+                return NULL;
+            }
+        }
+    }
+
+    self = g_new0(LcMatrixRoomRequest, 1);
+    self->ref_count = 1;
+    self->invitees = g_strdupv((gchar **)invitees);
+    self->encrypted = TRUE;
+    return self;
+}
+
+LcMatrixRoomRequest *
+lc_matrix_room_request_ref(LcMatrixRoomRequest *self)
+{
+    g_return_val_if_fail(self != NULL, NULL);
+
+    g_atomic_int_inc(&self->ref_count);
+    return self;
+}
+
+void
+lc_matrix_room_request_unref(LcMatrixRoomRequest *self)
+{
+    g_return_if_fail(self != NULL);
+
+    if (!g_atomic_int_dec_and_test(&self->ref_count))
+        return;
+    g_strfreev(self->invitees);
+    g_free(self->name);
+    g_free(self->topic);
+    g_free(self->parent_space);
+    g_free(self);
+}
+
+gboolean
+lc_matrix_room_request_set_name(
+    LcMatrixRoomRequest *self,
+    const gchar         *name,
+    GError             **error
+){
+    g_return_val_if_fail(self != NULL, FALSE);
+
+    if (name != NULL && !clean_text(name, LC_MATRIX_ROOM_MAX_NAME_LEN, "")) {
+        g_set_error(error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT,
+                    "name: 1 to %d bytes of UTF-8 without control "
+                    "characters", LC_MATRIX_ROOM_MAX_NAME_LEN);
+        return FALSE;
+    }
+    g_free(self->name);
+    self->name = g_strdup(name);
+    return TRUE;
+}
+
+gboolean
+lc_matrix_room_request_set_topic(
+    LcMatrixRoomRequest *self,
+    const gchar         *topic,
+    GError             **error
+){
+    g_return_val_if_fail(self != NULL, FALSE);
+
+    if (topic != NULL &&
+        !clean_text(topic, LC_MATRIX_ROOM_MAX_TOPIC_LEN, "\n\t"))
+    {
+        g_set_error(error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT,
+                    "topic: 1 to %d bytes of UTF-8 without control "
+                    "characters other than newline and tab",
+                    LC_MATRIX_ROOM_MAX_TOPIC_LEN);
+        return FALSE;
+    }
+    g_free(self->topic);
+    self->topic = g_strdup(topic);
+    return TRUE;
+}
+
+void
+lc_matrix_room_request_set_encrypted(
+    LcMatrixRoomRequest *self,
+    gboolean             encrypted
+){
+    g_return_if_fail(self != NULL);
+
+    self->encrypted = encrypted ? TRUE : FALSE;
+}
+
+void
+lc_matrix_room_request_set_direct(
+    LcMatrixRoomRequest *self,
+    gboolean             is_direct
+){
+    g_return_if_fail(self != NULL);
+
+    self->is_direct = is_direct ? TRUE : FALSE;
+}
+
+gboolean
+lc_matrix_room_request_set_parent_space(
+    LcMatrixRoomRequest *self,
+    const gchar         *space_id,
+    GError             **error
+){
+    g_return_val_if_fail(self != NULL, FALSE);
+
+    if (space_id != NULL && !lc_matrix_room_id_is_valid(space_id)) {
+        g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT,
+                            "parent_space: not a Matrix room id (!opaque)");
+        return FALSE;
+    }
+    g_free(self->parent_space);
+    self->parent_space = g_strdup(space_id);
+    return TRUE;
+}
+
+const gchar * const *
+lc_matrix_room_request_get_invitees(LcMatrixRoomRequest *self)
+{
+    g_return_val_if_fail(self != NULL, NULL);
+
+    return (const gchar * const *)self->invitees;
+}
+
+const gchar *
+lc_matrix_room_request_get_name(LcMatrixRoomRequest *self)
+{
+    g_return_val_if_fail(self != NULL, NULL);
+
+    return self->name;
+}
+
+const gchar *
+lc_matrix_room_request_get_topic(LcMatrixRoomRequest *self)
+{
+    g_return_val_if_fail(self != NULL, NULL);
+
+    return self->topic;
+}
+
+gboolean
+lc_matrix_room_request_get_encrypted(LcMatrixRoomRequest *self)
+{
+    g_return_val_if_fail(self != NULL, TRUE);
+
+    return self->encrypted;
+}
+
+gboolean
+lc_matrix_room_request_get_direct(LcMatrixRoomRequest *self)
+{
+    g_return_val_if_fail(self != NULL, FALSE);
+
+    return self->is_direct;
+}
+
+const gchar *
+lc_matrix_room_request_get_parent_space(LcMatrixRoomRequest *self)
+{
+    g_return_val_if_fail(self != NULL, NULL);
+
+    return self->parent_space;
 }
 
 /* The matrix-glib builder, installed by the executable (main thread). */
@@ -78,6 +488,57 @@ lc_matrix_backend_apply_config(
     iface = LC_MATRIX_BACKEND_GET_IFACE(self);
     if (iface->apply_config != NULL)
         iface->apply_config(self, config);
+}
+
+void
+lc_matrix_backend_create_room_async(
+    LcMatrixBackend     *self,
+    LcMatrixRoomRequest *request,
+    GCancellable        *cancellable,
+    GAsyncReadyCallback  callback,
+    gpointer             user_data
+){
+    LcMatrixBackendInterface *iface;
+
+    g_return_if_fail(LC_IS_MATRIX_BACKEND(self));
+    g_return_if_fail(request != NULL);
+
+    iface = LC_MATRIX_BACKEND_GET_IFACE(self);
+    if (iface->create_room_async == NULL || iface->create_room_finish == NULL)
+    {
+        /* The libsoup channel: say so, rather than pretend. */
+        g_task_report_new_error(self, callback, user_data,
+                                lc_matrix_backend_create_room_async,
+                                LC_ERROR, LC_ERROR_UNSUPPORTED,
+                                "this Matrix channel cannot create rooms; "
+                                "the matrix-glib channel can "
+                                "(channels.matrix.backend: matrix-glib)");
+        return;
+    }
+    iface->create_room_async(self, request, cancellable, callback, user_data);
+}
+
+gchar *
+lc_matrix_backend_create_room_finish(
+    LcMatrixBackend  *self,
+    GAsyncResult     *result,
+    GStrv            *out_warnings,
+    GError          **error
+){
+    LcMatrixBackendInterface *iface;
+
+    g_return_val_if_fail(LC_IS_MATRIX_BACKEND(self), NULL);
+
+    if (out_warnings != NULL)
+        *out_warnings = NULL;
+
+    /* The refusal reported by lc_matrix_backend_create_room_async(). */
+    if (g_async_result_is_tagged(result, lc_matrix_backend_create_room_async))
+        return g_task_propagate_pointer(G_TASK(result), error);
+
+    iface = LC_MATRIX_BACKEND_GET_IFACE(self);
+    g_return_val_if_fail(iface->create_room_finish != NULL, NULL);
+    return iface->create_room_finish(self, result, out_warnings, error);
 }
 
 void

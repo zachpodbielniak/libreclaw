@@ -49,6 +49,7 @@ typedef enum {
     LC_MCP_CAT_INBOX,
     LC_MCP_CAT_AUDIT,
     LC_MCP_CAT_ADMIN,
+    LC_MCP_CAT_ROOMS,
     LC_MCP_N_CATEGORIES
 } LcMcpCategory;
 
@@ -60,7 +61,10 @@ typedef enum {
  * @read_only: does not mutate LibreClaw state
  * @destructive: may cause irreversible or costly side effects
  * @schema: (nullable): builds the JSON input schema, or %NULL for no args
- * @handler: the MCP tool handler
+ * @handler: the MCP tool handler, or %NULL when @deferred answers instead
+ * @deferred: (nullable): a handler that answers when its REST call ends
+ *   rather than when it returns (mcp_server_add_deferred_tool()), so the
+ *   call never waits on the main loop (Since 0.43.0)
  *
  * @read_only drives the default policy *and* is published to clients via
  * mcp_tool_set_read_only_hint(), so the classification the filter uses
@@ -80,6 +84,7 @@ typedef struct {
     gboolean            destructive;
     JsonNode         *(*schema) (void);
     McpToolHandler      handler;
+    McpDeferredToolHandler deferred;
 } LcMcpToolDef;
 
 /**
