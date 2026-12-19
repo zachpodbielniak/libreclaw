@@ -197,6 +197,8 @@ test_list_tools_default (void)
     g_assert_false (tool_enabled (r.out, "run_skill"));
     /* A prompt job is quoted, not privileged-down: still destructive. */
     g_assert_false (tool_enabled (r.out, "subagent_prompt"));
+    /* It invites people (VENTURE #478): never on by default. */
+    g_assert_false (tool_enabled (r.out, "create_room"));
 
     g_assert_cmpuint (count_enabled (r.out), >, 0);
     run_clear (&r);
@@ -382,6 +384,36 @@ test_inbox_category (void)
     run_clear (&r);
 }
 
+/*
+ * create_room is a category of its own (VENTURE #478): an operator who
+ * allowed "messaging" for send_message before the tool existed must not
+ * find it admitting room creation now.  "rooms" names it alone.
+ */
+static void
+test_rooms_category (void)
+{
+    Run r = { 0, NULL, NULL };
+    const gchar * const messaging[] = { "--list-tools", "--allow",
+                                         "messaging", NULL };
+    const gchar * const rooms[] = { "--list-tools", "--allow", "rooms",
+                                     NULL };
+
+    if (!run_server (&r, messaging)) {
+        g_test_skip ("libreclaw-mcp-server not built — skipping");
+        return;
+    }
+    g_assert_cmpint (r.status, ==, 0);
+    g_assert_true  (tool_enabled (r.out, "send_message"));
+    g_assert_false (tool_enabled (r.out, "create_room"));
+    run_clear (&r);
+
+    g_assert_true (run_server (&r, rooms));
+    g_assert_cmpint (r.status, ==, 0);
+    g_assert_true (tool_enabled (r.out, "create_room"));
+    g_assert_cmpuint (count_enabled (r.out), ==, 1);
+    run_clear (&r);
+}
+
 static void
 test_every_category_resolves (void)
 {
@@ -389,7 +421,7 @@ test_every_category_resolves (void)
     static const gchar * const cats[] = {
         "status", "channels", "sessions", "messaging", "cron", "aliases",
         "subagent", "skills", "costs", "metrics", "bridge", "inbox",
-        "audit", "admin", NULL
+        "audit", "admin", "rooms", NULL
     };
     gsize i;
 
@@ -588,7 +620,10 @@ fixture_setup (void)
         "keys:\n"
         "  - name: mcp-test\n"
         "    key: mcpsecret\n"
-        "    scopes: [read]\n";
+        "    scopes: [read]\n"
+        "  - name: mcp-rooms\n"
+        "    key: roomssecret\n"
+        "    scopes: [rooms.create]\n";
 
     f->mctx = g_main_context_new ();
     g_main_context_push_thread_default (f->mctx);
@@ -903,6 +938,121 @@ test_scopes_still_enforced_server_side (void)
     fixture_teardown (f);
 }
 
+/* The text of a tools/call answer, asserting it is a tool error. */
+static const gchar *
+tool_error_text (JsonObject *obj)
+{
+    JsonObject *res;
+    JsonArray  *content;
+
+    g_assert_true (json_object_has_member (obj, "result"));
+    res = json_object_get_object_member (obj, "result");
+    g_assert_true (json_object_get_boolean_member_with_default (
+        res, "isError", FALSE));
+    content = json_object_get_array_member (res, "content");
+    g_assert_cmpuint (json_array_get_length (content), >=, 1);
+    return json_object_get_string_member (
+        json_array_get_object_element (content, 0), "text");
+}
+
+/*
+ * create_room end to end (VENTURE #478).  It is a deferred tool: the
+ * server starts the REST call and answers when it ends, never blocking
+ * its loop.  With a key that lacks rooms.create the daemon refuses it;
+ * with one that has it, the daemon's own validation answer comes back
+ * word for word (this fixture has no channels, so a valid request ends
+ * at "Channel manager not available").
+ */
+static void
+run_create_room (Fixture     *f,
+                 const gchar *token,
+                 const gchar *arguments,
+                 const gchar *expect)
+{
+    g_autoptr(GError)           error  = NULL;
+    g_autoptr(GSubprocess)      sp     = NULL;
+    g_autoptr(JsonParser)       parser = json_parser_new ();
+    g_autoptr(GDataInputStream) in     = NULL;
+    g_autofree gchar           *url    = NULL;
+    g_autofree gchar           *call   = NULL;
+    GOutputStream *stdin_stream;
+    GInputStream  *stdout_stream;
+    JsonObject    *obj;
+    const gchar   *text;
+
+    url = g_strdup_printf ("http://127.0.0.1:%u", f->port);
+    {
+        g_autoptr(GSubprocessLauncher) lc = g_subprocess_launcher_new (
+            G_SUBPROCESS_FLAGS_STDIN_PIPE
+            | G_SUBPROCESS_FLAGS_STDOUT_PIPE
+            | G_SUBPROCESS_FLAGS_STDERR_SILENCE);
+        g_subprocess_launcher_setenv (lc, "LIBRECLAW_API_TOKEN", token, TRUE);
+        sp = g_subprocess_launcher_spawn (lc, &error, SERVER_PATH,
+                                           "--api-url", url,
+                                           "--allow", "rooms", NULL);
+        g_assert_no_error (error);
+    }
+    stdin_stream  = g_subprocess_get_stdin_pipe (sp);
+    stdout_stream = g_subprocess_get_stdout_pipe (sp);
+    in = g_data_input_stream_new (stdout_stream);
+    g_data_input_stream_set_newline_type (in, G_DATA_STREAM_NEWLINE_TYPE_LF);
+
+    send_line (stdin_stream,
+        "{\"jsonrpc\":\"2.0\",\"id\":\"init\",\"method\":\"initialize\","
+        "\"params\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{},"
+        "\"clientInfo\":{\"name\":\"mcp-test\",\"version\":\"1.0\"}}}");
+    obj = read_response (f, stdout_stream, in, "init", parser);
+    g_assert_nonnull (obj);
+    send_line (stdin_stream,
+        "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}");
+
+    call = g_strdup_printf (
+        "{\"jsonrpc\":\"2.0\",\"id\":\"cr\",\"method\":\"tools/call\","
+        "\"params\":{\"name\":\"create_room\",\"arguments\":%s}}",
+        arguments);
+    send_line (stdin_stream, call);
+    obj = read_response (f, stdout_stream, in, "cr", parser);
+    g_assert_nonnull (obj);
+    text = tool_error_text (obj);
+    g_test_message ("create_room said: %s", text);
+    g_assert_nonnull (g_strstr_len (text, -1, expect));
+
+    g_output_stream_close (stdin_stream, NULL, &error);
+    g_clear_error (&error);
+    g_subprocess_force_exit (sp);
+    g_subprocess_wait (sp, NULL, &error);
+    g_clear_error (&error);
+}
+
+static void
+test_create_room_round_trip (void)
+{
+    Fixture *f;
+
+    if (!g_file_test (SERVER_PATH, G_FILE_TEST_IS_EXECUTABLE)) {
+        g_test_skip ("libreclaw-mcp-server not built — skipping");
+        return;
+    }
+    f = fixture_setup ();
+
+    /* Exposed by the policy, refused by the key. */
+    run_create_room (f, "mcpsecret",
+                     "{\"invitees\":[\"@alice:example.org\"]}",
+                     "rooms.create");
+    /* A key with the scope: the daemon's checks, word for word. */
+    run_create_room (f, "roomssecret",
+                     "{\"invitees\":[\"@alice:example.org\"],"
+                     "\"encrypt\":false}",
+                     "unknown member 'encrypt'");
+    run_create_room (f, "roomssecret",
+                     "{\"invitees\":[\"@alice:example.org\"]}",
+                     "Channel manager not available");
+    /* No invitees: refused before any request. */
+    run_create_room (f, "roomssecret", "{}", "invitees is required");
+
+    fixture_teardown (f);
+}
+
 int
 main (int argc, char **argv)
 {
@@ -936,7 +1086,11 @@ main (int argc, char **argv)
                       test_whitespace_tolerated);
     g_test_add_func ("/lc/mcp-server/cli/help-and-no-token",
                       test_help_and_no_token);
+    g_test_add_func ("/lc/mcp-server/policy/rooms-category",
+                      test_rooms_category);
     g_test_add_func ("/lc/mcp-server/round-trip", test_round_trip);
+    g_test_add_func ("/lc/mcp-server/create-room-round-trip",
+                      test_create_room_round_trip);
     g_test_add_func ("/lc/mcp-server/scopes-enforced-server-side",
                       test_scopes_still_enforced_server_side);
 

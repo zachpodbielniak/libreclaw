@@ -621,6 +621,47 @@ fx_new(void)
     return fx;
 }
 
+/*
+ * PUT /rooms/{room}/state/{type}/{key} (VENTURE #478): the event is
+ * written into the room, so a sync carries it, and given an id.  The
+ * requests themselves are read back from the mock's request log.
+ */
+static void
+h_state(
+    MockHomeserver    *mock,
+    SoupServerMessage *msg,
+    const MockRequest *request,
+    gpointer           user_data
+){
+    Fx *fx = user_data;
+    g_autofree gchar *path = g_uri_unescape_string(request->path, NULL);
+    g_auto(GStrv) parts = g_strsplit(path, "/", -1);
+    g_autofree gchar *event_id = NULL;
+    g_autofree gchar *reply = NULL;
+    JsonObject *event;
+
+    (void)mock;
+    /* "", _matrix, client, v3, rooms, {room}, state, {type}, {key} */
+    if (g_strv_length(parts) != 9) {
+        reply_json(msg, 400, "{\"errcode\":\"M_UNRECOGNIZED\"}");
+        return;
+    }
+    event_id = g_strdup_printf("$state%u", ++fx->server->next_event);
+    event = json_object_new();
+    json_object_set_string_member(event, "event_id", event_id);
+    json_object_set_string_member(event, "type", parts[7]);
+    json_object_set_string_member(event, "state_key", parts[8]);
+    json_object_set_string_member(event, "sender", BOT);
+    json_object_set_int_member(event, "origin_server_ts",
+                               g_get_real_time() / 1000);
+    json_object_set_object_member(event, "content",
+                                  e2ee_parse(request->body));
+    json_array_add_object_element(e2ee_array(room_of(fx, parts[5]),
+                                             "events"), event);
+    reply = g_strdup_printf("{\"event_id\":\"%s\"}", event_id);
+    reply_json(msg, 200, reply);
+}
+
 /* Rooms route their own sends; the rest of /rooms/ goes by suffix. */
 static void
 h_rooms_other(
@@ -635,6 +676,8 @@ h_rooms_other(
         h_redact(mock, msg, request, user_data);
     else if (strstr(request->path, "/context/") != NULL)
         h_context(mock, msg, request, user_data);
+    else if (strstr(request->path, "/state/") != NULL)
+        h_state(mock, msg, request, user_data);
     else
         reply_json(msg, 404, "{\"errcode\":\"M_UNRECOGNIZED\"}");
 }
@@ -5891,6 +5934,491 @@ test_invite_join_in_state(void)
     fx_free(fx);
 }
 
+/* ========================================================================= */
+/* Room creation (VENTURE #478)                                              */
+/* ========================================================================= */
+
+#define MADE_ROOM  "!made:example.org"
+#define SPACE_ROOM "!space:example.org"
+
+/* How the test's /createRoom answers. */
+typedef struct {
+    Fx      *fx;
+    gboolean fail;      /* answer 403 */
+    guint    calls;
+    gchar   *body;      /* the last request body */
+} CreateHs;
+
+/*
+ * POST /createRoom: the room is made in the mock with the bot and every
+ * invitee joined (as they would be once they accept), carrying the
+ * initial state the request asked for, so the next sync delivers it.
+ * No routes are added: the /rooms/ catch-all must stay the one that
+ * answers its state PUTs.
+ */
+static void
+h_create(
+    MockHomeserver    *mock,
+    SoupServerMessage *msg,
+    const MockRequest *request,
+    gpointer           user_data
+){
+    CreateHs *hs = user_data;
+    g_autoptr(JsonObject) body = NULL;
+    JsonObject *room;
+    JsonArray *members;
+    JsonArray *events;
+    JsonArray *invite;
+    JsonArray *initial;
+    JsonObject *event;
+    guint i;
+
+    (void)mock;
+    hs->calls++;
+    g_free(hs->body);
+    hs->body = g_strdup(request->body);
+    if (hs->fail) {
+        reply_json(msg, 403, "{\"errcode\":\"M_FORBIDDEN\","
+                             "\"error\":\"not allowed\"}");
+        return;
+    }
+
+    body = e2ee_parse(request->body);
+    room = room_of(hs->fx, MADE_ROOM);
+    members = e2ee_array(room, "members");
+    events = e2ee_array(room, "events");
+    event = e2ee_parse("{\"type\":\"m.room.create\",\"state_key\":\"\","
+                       "\"event_id\":\"$create-made\",\"sender\":\"" BOT "\","
+                       "\"origin_server_ts\":1,"
+                       "\"content\":{\"room_version\":\"11\"}}");
+    json_array_add_object_element(events, event);
+    json_array_add_string_element(members, BOT);
+    invite = json_object_has_member(body, "invite")
+        ? json_object_get_array_member(body, "invite") : NULL;
+    for (i = 0; invite != NULL && i < json_array_get_length(invite); i++) {
+        const gchar *who = json_array_get_string_element(invite, i);
+        g_autofree gchar *id = g_strdup_printf("$made-join%u", i);
+
+        json_array_add_string_element(members, who);
+        event = json_object_new();
+        json_object_set_string_member(event, "type", "m.room.member");
+        json_object_set_string_member(event, "state_key", who);
+        json_object_set_string_member(event, "event_id", id);
+        json_object_set_string_member(event, "sender", who);
+        json_object_set_int_member(event, "origin_server_ts", 2);
+        json_object_set_object_member(event, "content",
+                                      e2ee_parse("{\"membership\":\"join\"}"));
+        json_array_add_object_element(events, event);
+    }
+    initial = json_object_has_member(body, "initial_state")
+        ? json_object_get_array_member(body, "initial_state") : NULL;
+    for (i = 0; initial != NULL && i < json_array_get_length(initial); i++) {
+        g_autofree gchar *id = g_strdup_printf("$made-state%u", i);
+
+        event = json_object_ref(json_array_get_object_element(initial, i));
+        json_object_set_string_member(event, "event_id", id);
+        json_object_set_string_member(event, "sender", BOT);
+        json_object_set_int_member(event, "origin_server_ts", 3);
+        json_array_add_object_element(events, event);
+    }
+    reply_json(msg, 200, "{\"room_id\":\"" MADE_ROOM "\"}");
+}
+
+static CreateHs *
+create_hs_new(Fx *fx)
+{
+    CreateHs *hs = g_new0(CreateHs, 1);
+
+    hs->fx = fx;
+    mock_homeserver_add_handler(fx->server->mock, "POST",
+                                "/_matrix/client/v3/createRoom", h_create,
+                                hs);
+    return hs;
+}
+
+static void
+create_hs_free(CreateHs *hs)
+{
+    g_free(hs->body);
+    g_free(hs);
+}
+
+/* A plain-room fixture plus a space the bot has joined; rooms limited to
+ * ROOM, so a room heard otherwise is one the channel let through. */
+static Fx *
+create_fx(CreateHs **out_hs)
+{
+    Fx *fx = fx_new();
+    const gchar *only[] = { ROOM, NULL };
+    const gchar *space_members[] = { BOT, ALICE, NULL };
+    JsonArray *events;
+    guint i;
+
+    plain_room(fx, ROOM, PLAIN_MEMBERS, PLAIN_NAMES);
+    plain_room(fx, SPACE_ROOM, space_members, NULL);
+    /* The space's m.room.create says what it is. */
+    events = e2ee_array(room_of(fx, SPACE_ROOM), "events");
+    for (i = 0; i < json_array_get_length(events); i++) {
+        JsonObject *e = json_array_get_object_element(events, i);
+
+        if (g_strcmp0(json_object_get_string_member(e, "type"),
+                      "m.room.create") == 0)
+        {
+            json_object_set_string_member(e, "event_id", "$create-space");
+            json_object_set_string_member(
+                json_object_get_object_member(e, "content"), "type",
+                "m.space");
+        }
+    }
+    *out_hs = create_hs_new(fx);
+    fx_bot(fx, FALSE);
+    lc_matrix_glib_channel_set_rooms(fx->bot, only);
+    return fx;
+}
+
+typedef struct {
+    GAsyncResult *result;
+} CreateWait;
+
+static void
+on_room_created(
+    GObject      *source,
+    GAsyncResult *result,
+    gpointer      user_data
+){
+    CreateWait *w = user_data;
+
+    (void)source;
+    w->result = g_object_ref(result);
+}
+
+/* Creates the room @request describes, run to the end. */
+static gchar *
+create_room(
+    Fx                   *fx,
+    LcMatrixRoomRequest  *request,
+    GStrv                *out_warnings,
+    GError              **error
+){
+    CreateWait w = { NULL };
+    gchar *room_id;
+
+    lc_matrix_backend_create_room_async(LC_MATRIX_BACKEND(fx->bot), request,
+                                        NULL, on_room_created, &w);
+    PUMP_UNTIL(w.result != NULL);
+    room_id = lc_matrix_backend_create_room_finish(LC_MATRIX_BACKEND(fx->bot),
+                                                   w.result, out_warnings,
+                                                   error);
+    g_object_unref(w.result);
+    return room_id;
+}
+
+static LcMatrixRoomRequest *
+request_for(const gchar *first, ...)
+{
+    g_autoptr(GPtrArray) ids = g_ptr_array_new();
+    g_autoptr(GError) error = NULL;
+    LcMatrixRoomRequest *request;
+    const gchar *id;
+    va_list ap;
+
+    va_start(ap, first);
+    for (id = first; id != NULL; id = va_arg(ap, const gchar *))
+        g_ptr_array_add(ids, (gpointer)id);
+    va_end(ap);
+    g_ptr_array_add(ids, NULL);
+    request = lc_matrix_room_request_new((const gchar * const *)ids->pdata,
+                                         &error);
+    g_assert_no_error(error);
+    return request;
+}
+
+/* The state PUTs of @type the mock saw, as unescaped paths. */
+static guint
+state_puts(
+    Fx          *fx,
+    const gchar *type,
+    gchar      **out_last_path,
+    gchar      **out_last_body
+){
+    guint i;
+    guint n = 0;
+    g_autofree gchar *needle = g_strconcat("/state/", type, "/", NULL);
+
+    for (i = 0; i < fx->server->mock->requests->len; i++) {
+        MockRequest *r = g_ptr_array_index(fx->server->mock->requests, i);
+        g_autofree gchar *path = g_uri_unescape_string(r->path, NULL);
+
+        if (g_strcmp0(r->method, "PUT") != 0 || strstr(path, needle) == NULL)
+            continue;
+        n++;
+        if (out_last_path != NULL) {
+            g_free(*out_last_path);
+            *out_last_path = g_strdup(path);
+        }
+        if (out_last_body != NULL) {
+            g_free(*out_last_body);
+            *out_last_body = g_strdup(r->body);
+        }
+    }
+    return n;
+}
+
+/* The m.direct the mock holds for the bot, or NULL. */
+static JsonObject *
+bot_direct(Fx *fx)
+{
+    g_autoptr(GList) users = json_object_get_members(
+        fx->server->account_data);
+    GList *l;
+
+    for (l = users; l != NULL; l = l->next) {
+        g_autofree gchar *who = g_uri_unescape_string(l->data, NULL);
+        JsonObject *mine;
+
+        if (g_strcmp0(who, BOT) != 0)
+            continue;
+        mine = json_object_get_object_member(fx->server->account_data,
+                                             l->data);
+        if (json_object_has_member(mine, "m.direct"))
+            return json_object_get_object_member(mine, "m.direct");
+    }
+    return NULL;
+}
+
+/*
+ * The default room: /createRoom with the invites, private, not direct,
+ * and m.room.encryption in its initial state -- nobody asked for
+ * encryption, and it is on.  The room is then heard although
+ * channels.matrix.rooms lists only ROOM.
+ */
+static void
+test_create_room_encrypted_default(void)
+{
+    CreateHs *hs = NULL;
+    Fx *fx = create_fx(&hs);
+    g_autoptr(LcMatrixRoomRequest) request = NULL;
+    g_autoptr(GError) error = NULL;
+    g_autoptr(JsonObject) body = NULL;
+    g_auto(GStrv) warnings = NULL;
+    g_autofree gchar *room_id = NULL;
+    JsonArray *invite;
+    JsonArray *initial;
+
+    fx_connect(fx);
+    request = request_for(ALICE, CAROL, NULL);
+    g_assert_true(lc_matrix_room_request_set_name(request, "Grill", &error));
+    room_id = create_room(fx, request, &warnings, &error);
+    g_assert_no_error(error);
+    g_assert_cmpstr(room_id, ==, MADE_ROOM);
+    g_assert_null(warnings);
+
+    g_assert_cmpuint(hs->calls, ==, 1);
+    body = e2ee_parse(hs->body);
+    g_assert_cmpstr(json_object_get_string_member(body, "name"), ==, "Grill");
+    g_assert_cmpstr(json_object_get_string_member(body, "preset"), ==,
+                    "private_chat");
+    g_assert_cmpstr(json_object_get_string_member(body, "visibility"), ==,
+                    "private");
+    g_assert_false(json_object_has_member(body, "is_direct"));
+    invite = json_object_get_array_member(body, "invite");
+    g_assert_cmpuint(json_array_get_length(invite), ==, 2);
+    g_assert_cmpstr(json_array_get_string_element(invite, 0), ==, ALICE);
+    g_assert_cmpstr(json_array_get_string_element(invite, 1), ==, CAROL);
+    initial = json_object_get_array_member(body, "initial_state");
+    g_assert_nonnull(initial);
+    g_assert_cmpstr(json_object_get_string_member(
+                        json_array_get_object_element(initial, 0), "type"),
+                    ==, "m.room.encryption");
+    /* No m.direct for a group room. */
+    g_assert_null(bot_direct(fx));
+
+    /* The room reaches the client (it is heard: see the next test). */
+    PUMP_UNTIL(matrix_client_get_room(lc_matrix_glib_channel_get_client(
+                                          fx->bot), MADE_ROOM) != NULL);
+    fx_free(fx);
+    create_hs_free(hs);
+}
+
+/* Plaintext only on request: no m.room.encryption in the initial state. */
+static void
+test_create_room_plaintext_when_asked(void)
+{
+    CreateHs *hs = NULL;
+    Fx *fx = create_fx(&hs);
+    g_autoptr(LcMatrixRoomRequest) request = NULL;
+    g_autoptr(GError) error = NULL;
+    g_autoptr(JsonObject) body = NULL;
+    g_autofree gchar *room_id = NULL;
+
+    fx_connect(fx);
+    request = request_for(ALICE, NULL);
+    lc_matrix_room_request_set_encrypted(request, FALSE);
+    room_id = create_room(fx, request, NULL, &error);
+    g_assert_no_error(error);
+    g_assert_cmpstr(room_id, ==, MADE_ROOM);
+
+    body = e2ee_parse(hs->body);
+    g_assert_false(json_object_has_member(body, "initial_state"));
+
+    /* Its people are heard in it, rooms filter or not -- once the room
+     * has reached the client, as an invitee's answer always comes later
+     * than the room itself. */
+    PUMP_UNTIL(matrix_client_get_room(lc_matrix_glib_channel_get_client(
+                                          fx->bot), MADE_ROOM) != NULL);
+    pump_for(100);
+    g_free(push_text(fx, MADE_ROOM, ALICE, "hi from the new room"));
+    g_free(push_text(fx, ROOM2, ALICE, "never"));
+    PUMP_UNTIL(fx->msgs->len == 1);
+    pump_for(150);
+    g_assert_cmpuint(fx->msgs->len, ==, 1);
+    g_assert_cmpstr(lc_inbound_message_get_room_id(msg_at(fx, 0)), ==,
+                    MADE_ROOM);
+    fx_free(fx);
+    create_hs_free(hs);
+}
+
+/* A direct chat: trusted_private_chat, is_direct, and m.direct under
+ * every invitee, the account's earlier entries kept. */
+static void
+test_create_room_direct(void)
+{
+    CreateHs *hs = NULL;
+    Fx *fx = create_fx(&hs);
+    g_autoptr(LcMatrixRoomRequest) request = NULL;
+    g_autoptr(GError) error = NULL;
+    g_autoptr(JsonObject) body = NULL;
+    g_auto(GStrv) warnings = NULL;
+    g_autofree gchar *room_id = NULL;
+    JsonObject *direct;
+    JsonArray *rooms;
+
+    fx_connect(fx);
+    request = request_for(ALICE, NULL);
+    lc_matrix_room_request_set_direct(request, TRUE);
+    room_id = create_room(fx, request, &warnings, &error);
+    g_assert_no_error(error);
+    g_assert_null(warnings);
+
+    body = e2ee_parse(hs->body);
+    g_assert_true(json_object_get_boolean_member(body, "is_direct"));
+    g_assert_cmpstr(json_object_get_string_member(body, "preset"), ==,
+                    "trusted_private_chat");
+    g_assert_nonnull(json_object_get_array_member(body, "initial_state"));
+
+    direct = bot_direct(fx);
+    g_assert_nonnull(direct);
+    rooms = json_object_get_array_member(direct, ALICE);
+    g_assert_cmpuint(json_array_get_length(rooms), ==, 1);
+    g_assert_cmpstr(json_array_get_string_element(rooms, 0), ==, MADE_ROOM);
+    fx_free(fx);
+    create_hs_free(hs);
+}
+
+/* A parent space: m.space.child in the space, m.space.parent in the room,
+ * both naming our server to join through. */
+static void
+test_create_room_in_space(void)
+{
+    CreateHs *hs = NULL;
+    Fx *fx = create_fx(&hs);
+    g_autoptr(LcMatrixRoomRequest) request = NULL;
+    g_autoptr(GError) error = NULL;
+    g_auto(GStrv) warnings = NULL;
+    g_autofree gchar *room_id = NULL;
+    g_autofree gchar *path = NULL;
+    g_autofree gchar *body = NULL;
+
+    fx_connect(fx);
+    PUMP_UNTIL(matrix_client_get_room(lc_matrix_glib_channel_get_client(
+                                          fx->bot), SPACE_ROOM) != NULL);
+    request = request_for(ALICE, NULL);
+    g_assert_true(lc_matrix_room_request_set_parent_space(request, SPACE_ROOM,
+                                                          &error));
+    room_id = create_room(fx, request, &warnings, &error);
+    g_assert_no_error(error);
+    g_assert_cmpstr(room_id, ==, MADE_ROOM);
+    g_assert_null(warnings);
+
+    g_assert_cmpuint(state_puts(fx, "m.space.child", &path, &body), ==, 1);
+    g_assert_true(g_str_has_suffix(path, "/rooms/" SPACE_ROOM
+                                   "/state/m.space.child/" MADE_ROOM));
+    g_assert_nonnull(strstr(body, "\"example.org\""));
+    g_assert_cmpuint(state_puts(fx, "m.space.parent", &path, &body), ==, 1);
+    g_assert_true(g_str_has_suffix(path, "/rooms/" MADE_ROOM
+                                   "/state/m.space.parent/" SPACE_ROOM));
+    g_assert_nonnull(strstr(body, "\"canonical\":true"));
+    fx_free(fx);
+    create_hs_free(hs);
+}
+
+/*
+ * What is refused, and before /createRoom: a channel not connected, the
+ * agent inviting itself, a parent that is not a joined room, a parent
+ * that is not a space.  And a homeserver refusal is an error with no
+ * room to hear.
+ */
+static void
+test_create_room_refusals(void)
+{
+    CreateHs *hs = NULL;
+    Fx *fx = create_fx(&hs);
+    g_autoptr(LcMatrixRoomRequest) request = NULL;
+    g_autoptr(GError) error = NULL;
+    gchar *room_id;
+
+    /* Not connected yet. */
+    request = request_for(ALICE, NULL);
+    room_id = create_room(fx, request, NULL, &error);
+    g_assert_null(room_id);
+    g_assert_error(error, LC_ERROR, LC_ERROR_CHANNEL_CONNECTION);
+    g_clear_error(&error);
+    g_clear_pointer(&request, lc_matrix_room_request_unref);
+
+    fx_connect(fx);
+    PUMP_UNTIL(matrix_client_get_room(lc_matrix_glib_channel_get_client(
+                                          fx->bot), SPACE_ROOM) != NULL);
+
+    request = request_for(ALICE, BOT, NULL);
+    room_id = create_room(fx, request, NULL, &error);
+    g_assert_null(room_id);
+    g_assert_error(error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT);
+    g_assert_nonnull(strstr(error->message, "own account"));
+    g_clear_error(&error);
+    g_clear_pointer(&request, lc_matrix_room_request_unref);
+
+    request = request_for(ALICE, NULL);
+    g_assert_true(lc_matrix_room_request_set_parent_space(
+                      request, "!elsewhere:example.org", NULL));
+    room_id = create_room(fx, request, NULL, &error);
+    g_assert_null(room_id);
+    g_assert_error(error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT);
+    g_assert_nonnull(strstr(error->message, "joined"));
+    g_clear_error(&error);
+
+    g_assert_true(lc_matrix_room_request_set_parent_space(request, ROOM,
+                                                          NULL));
+    room_id = create_room(fx, request, NULL, &error);
+    g_assert_null(room_id);
+    g_assert_error(error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT);
+    g_assert_nonnull(strstr(error->message, "not a space"));
+    g_clear_error(&error);
+    g_assert_cmpuint(hs->calls, ==, 0);
+
+    /* The homeserver says no. */
+    allow_warnings();
+    hs->fail = TRUE;
+    g_assert_true(lc_matrix_room_request_set_parent_space(request, NULL,
+                                                          NULL));
+    room_id = create_room(fx, request, NULL, &error);
+    g_assert_null(room_id);
+    g_assert_error(error, LC_ERROR, LC_ERROR_CHANNEL_SEND);
+    g_assert_nonnull(strstr(error->message, "not allowed"));
+    g_assert_cmpuint(hs->calls, ==, 1);
+    fx_free(fx);
+    create_hs_free(hs);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -6005,6 +6533,16 @@ main(int argc, char *argv[])
     g_test_add_func("/mg-channel/e2ee/defaults/unverified-answered-never-trusted",
                     test_defaults_unverified_answered_never_trusted);
     g_test_add_func("/mg-channel/factory", test_factory_from_config);
+    g_test_add_func("/mg-channel/create-room/encrypted-default",
+                    test_create_room_encrypted_default);
+    g_test_add_func("/mg-channel/create-room/plaintext-when-asked",
+                    test_create_room_plaintext_when_asked);
+    g_test_add_func("/mg-channel/create-room/direct",
+                    test_create_room_direct);
+    g_test_add_func("/mg-channel/create-room/in-space",
+                    test_create_room_in_space);
+    g_test_add_func("/mg-channel/create-room/refusals",
+                    test_create_room_refusals);
     g_test_add_func("/mg-channel/verify/sas-match", test_verify_sas_match);
     g_test_add_func("/mg-channel/verify/sas-mismatch",
                     test_verify_sas_mismatch);
