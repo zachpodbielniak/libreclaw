@@ -7129,10 +7129,137 @@ test_merge_created_upgrade_not_followed(void)
     create_hs_free(hs);
 }
 
+/*
+ * A created room the channel has forgotten (the bound here; a restart
+ * the same) is still not followed when upgraded: it is known by its
+ * m.room.create, which this account sent.  No join of the replacement.
+ */
+static void
+test_merge_created_upgrade_forgotten(void)
+{
+    CreateHs *hs = NULL;
+    Fx *fx = create_fx(&hs);
+    guint joins;
+
+    fx_replacement_of(fx, MADE_ROOM, FALSE, TRUE);
+    fx_connect(fx);
+    lc_matrix_glib_channel_test_set_room_map_max(1);
+    create_plain_for_alice(fx, hs);
+    hs->room_id = MADE_ROOM2;
+    create_plain_for_alice(fx, hs);
+    lc_matrix_glib_channel_test_set_room_map_max(0);
+    joins = fx->joins;
+
+    g_free(push_state(fx, MADE_ROOM, BOT, "m.room.tombstone", "", TOMBSTONE));
+    pump_for(400);
+    g_assert_cmpuint(fx->joins, ==, joins);
+    fx_free(fx);
+    create_hs_free(hs);
+}
+
+/* Whether the file at @path exists and contains @needle. */
+static gboolean
+file_has(
+    const gchar *path,
+    const gchar *needle
+){
+    g_autofree gchar *contents = NULL;
+
+    return g_file_get_contents(path, &contents, NULL, NULL) &&
+           strstr(contents, needle) != NULL;
+}
+
+/*
+ * A refused room stays refused across a restart: the set is kept under
+ * the agent's state directory (written on a worker), read back before
+ * the first sync, and the room -- which the agent could not leave -- is
+ * not heard even with an empty room list.
+ */
+static void
+test_merge_refused_survives_restart(void)
+{
+    CreateHs *hs = NULL;
+    Fx *fx = create_fx(&hs);
+    g_autoptr(LcMatrixBackendRoomRequest) request = NULL;
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *kept = NULL;
+    gchar *room_id;
+    guint before;
+
+    allow_warnings();
+    lc_matrix_glib_channel_set_state(fx->bot, fx->dir, "agent");
+    fx_connect(fx);
+    hs->drop_enc = TRUE;
+    request = request_for(ALICE, NULL);
+    room_id = create_room(fx, request, NULL, &error);
+    g_assert_null(room_id);
+    g_assert_error(error, LC_ERROR, LC_ERROR_CHANNEL_SEND);
+    kept = g_build_filename(fx->dir, "agents", "agent", "matrix",
+                            "refused-rooms.json", NULL);
+    PUMP_UNTIL(file_has(kept, MADE_ROOM));
+
+    /* Restart, every room heard. */
+    lc_channel_disconnect_async(LC_CHANNEL(fx->bot), NULL, NULL, NULL);
+    g_clear_object(&fx->bot);
+    fx->connected = FALSE;
+    pump_for(100);
+    fx_bot(fx, FALSE);
+    lc_matrix_glib_channel_set_state(fx->bot, fx->dir, "agent");
+    fx_connect(fx);
+
+    before = fx->msgs->len;
+    g_free(push_text(fx, MADE_ROOM, ALICE, "after the restart"));
+    g_free(push_text(fx, ROOM, ALICE, "listed"));
+    PUMP_UNTIL(fx->msgs->len >= before + 1);
+    pump_for(200);
+    g_assert_cmpuint(fx->msgs->len, ==, before + 1);
+    g_assert_cmpstr(lc_inbound_message_get_room_id(msg_at(fx, before)), ==,
+                    ROOM);
+    fx_free(fx);
+    create_hs_free(hs);
+}
+
+/*
+ * VENTURE #711, on a reply this channel built: Carol's message carries a
+ * $OVERRIDE (model=evil, guardian=off) and a skill's trigger word; Alice
+ * replies to it twice, once with "hello ownword", once with her own
+ * $OVERRIDE.  gate711_run() (command-gate.h) runs scenario @data on a
+ * real LcApp: nothing in the quote is ever applied or triggers a skill,
+ * whatever hook or skill rewrote the body; Alice's own directive is.
+ */
+static void
+test_override_711(gconstpointer data)
+{
+    Fx *fx = plain_fx(FALSE);
+    g_autofree gchar *quoted = NULL;
+    g_autofree gchar *reply = NULL;
+    g_autofree gchar *mine = NULL;
+
+    quoted = push_text(fx, ROOM, CAROL, GATE_QUOTED_TEXT);
+    PUMP_UNTIL(fx->msgs->len == 1);
+    reply = g_strdup_printf(
+        "{\"msgtype\":\"m.text\",\"body\":\"" GATE_REPLY_TEXT "\","
+        "\"m.relates_to\":{\"m.in_reply_to\":{\"event_id\":\"%s\"}}}",
+        quoted);
+    mine = g_strdup_printf(
+        "{\"msgtype\":\"m.text\",\"body\":\"" GATE_MINE_TEXT "\","
+        "\"m.relates_to\":{\"m.in_reply_to\":{\"event_id\":\"%s\"}}}",
+        quoted);
+    g_free(push_event(fx, ROOM, ALICE, "m.room.message", reply));
+    PUMP_UNTIL(fx->msgs->len == 2);
+    g_free(push_event(fx, ROOM, ALICE, "m.room.message", mine));
+    PUMP_UNTIL(fx->msgs->len == 3);
+
+    gate711_run((Gate711)GPOINTER_TO_UINT(data), msg_at(fx, 1),
+                msg_at(fx, 2), ALICE);
+    fx_free(fx);
+}
+
 int
 main(int argc, char *argv[])
 {
     g_autofree gchar *home = g_dir_make_tmp("lc-mg-home-XXXXXX", NULL);
+    guint i;
 
     g_setenv("HOME", home, TRUE);
     g_setenv("XDG_CONFIG_HOME", home, TRUE);
@@ -7269,6 +7396,16 @@ main(int argc, char *argv[])
                     test_merge_created_replaces_listed);
     g_test_add_func("/mg-channel/merge/created-upgrade-not-followed",
                     test_merge_created_upgrade_not_followed);
+    g_test_add_func("/mg-channel/merge/created-upgrade-forgotten",
+                    test_merge_created_upgrade_forgotten);
+    g_test_add_func("/mg-channel/merge/refused-survives-restart",
+                    test_merge_refused_survives_restart);
+    for (i = 0; i < GATE711_COUNT; i++) {
+        g_autofree gchar *path = g_strdup_printf("/mg-channel/override-711/%s",
+                                                 GATE711_NAMES[i]);
+
+        g_test_add_data_func(path, GUINT_TO_POINTER(i), test_override_711);
+    }
     g_test_add_func("/mg-channel/reply-quote/untrusted-left-out",
                     test_reply_quote_untrusted_left_out);
     g_test_add_func("/mg-channel/reply-quote/trusted-shown",

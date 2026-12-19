@@ -101,6 +101,7 @@ static void lc_matrix_glib_channel_iface_init(LcChannelInterface *iface);
 static void lc_matrix_glib_channel_backend_init(LcMatrixBackendInterface *iface);
 static void lc_matrix_glib_channel_verifier_init(LcDeviceVerifierInterface *iface);
 static void verify_attach(LcMatrixGlibChannel *self);
+static void refused_save(LcMatrixGlibChannel *self);
 static void verify_detach(LcMatrixGlibChannel *self, const gchar *reason);
 static const gchar *upgrade_root(LcMatrixGlibChannel *self,
                                  const gchar *room_id);
@@ -192,6 +193,13 @@ struct _LcMatrixGlibChannel
      * forgetting a created room only narrows what is heard. */
     GHashTable          *refused_rooms;
     guint                rooms_creating;
+    /* Where refused_rooms is kept across restarts (VENTURE #478):
+     * <state_dir>/agents/<id>/matrix/refused-rooms.json, NULL without a
+     * state directory.  Written and read on a worker; one write in
+     * flight, and a refusal made meanwhile writes again after it. */
+    gchar               *refused_path;
+    gboolean             refused_saving;
+    gboolean             refused_dirty;
 
     /* room id -> GUINT: bot messages in a row answered (admit_sender). */
     GHashTable          *bot_runs;
@@ -2940,6 +2948,25 @@ knocks_scan(
 }
 
 /*
+ * room_made_by_agent:
+ *
+ * Whether this account created @room: the sender of its m.room.create
+ * (room versions up to 11 also name a creator; the sender is the one
+ * every version has).  Used only to follow less (upgrade_consider()).
+ */
+static gboolean
+room_made_by_agent(
+    LcMatrixGlibChannel *self,
+    MatrixRoom          *room
+){
+    MatrixEvent *create;
+
+    create = matrix_room_get_state_event(room, "m.room.create", "");
+    return create != NULL && self->user_id != NULL &&
+           g_strcmp0(matrix_event_get_sender(create), self->user_id) == 0;
+}
+
+/*
  * upgrade_consider:
  *
  * @room, which the agent is in, carries a tombstone naming its
@@ -2998,8 +3025,14 @@ upgrade_consider(
      * make the agent a member of a room it then would not hear.  The
      * conversation stops at the old room, which is still heard on its
      * terms.  Said once (upgrade_refused).
+     *
+     * created_rooms is in memory and bounded, so a room it forgot (a
+     * restart, the bound) is known by its m.room.create sender: any room
+     * this account created is not followed.  That reads the homeserver's
+     * state, which can only make the agent follow less.
      */
-    if (g_hash_table_contains(self->created_rooms, old_id) ||
+    if (room_made_by_agent(self, room) ||
+        g_hash_table_contains(self->created_rooms, old_id) ||
         g_hash_table_contains(self->refused_rooms, old_id)) {
         if (!g_hash_table_contains(self->upgrade_refused, old_id)) {
             map_bound(self->upgrade_refused);
@@ -4120,6 +4153,7 @@ token_read_worker(
 
 static void connect_step_state(GTask *task);
 static void connect_step_whoami(GTask *task);
+static void connect_step_refused(GTask *task, const gchar *dir);
 static void connect_step_client(GTask *task);
 
 static void
@@ -4184,7 +4218,235 @@ on_state_opened(
     cd->secrets = g_object_ref(
         lc_matrix_crypto_state_get_secret_store(state));
 
+    connect_step_refused(g_steal_pointer(&task),
+                         lc_matrix_crypto_state_get_directory(state));
+}
+
+/* ------------------------------------------------------------------------- */
+/* Refused rooms across restarts (VENTURE #478)                              */
+/*                                                                           */
+/* A room the agent created and refused (asked for encryption, not          */
+/* encrypted) is never heard, even with an empty room list.  The set is     */
+/* kept in <state_dir>/agents/<id>/matrix/refused-rooms.json -- a JSON      */
+/* array of room ids, 0600 -- so a restart does not forget it while the     */
+/* agent is still in the room (its leave failed).  Read during connect,     */
+/* before the first sync; written after every refusal.  Both on a worker:   */
+/* the channel's context never touches the file.  Bounded by room_map_max   */
+/* like the in-memory set, which is never emptied.                          */
+/* ------------------------------------------------------------------------- */
+
+/* Worker: the ids in @path, or an empty array (missing, unreadable or
+ * not a JSON array of strings -- said in the error, never fatal). */
+static void
+refused_load_thread(
+    GTask        *task,
+    gpointer      source,
+    gpointer      task_data,
+    GCancellable *cancellable
+){
+    const gchar *path = task_data;
+    GPtrArray *ids = g_ptr_array_new_with_free_func(g_free);
+    g_autofree gchar *contents = NULL;
+    g_autoptr(JsonParser) parser = NULL;
+    g_autoptr(GError) error = NULL;
+    gsize length = 0;
+    JsonNode *root;
+    JsonArray *array;
+    guint i;
+
+    (void)source;
+    (void)cancellable;
+
+    if (!g_file_get_contents(path, &contents, &length, &error)) {
+        if (!g_error_matches(error, G_FILE_ERROR, G_FILE_ERROR_NOENT))
+            g_warning("matrix-glib: refused rooms not read from %s: %s",
+                      path, error->message);
+        g_task_return_pointer(task, ids, (GDestroyNotify)g_ptr_array_unref);
+        return;
+    }
+    parser = json_parser_new();
+    if (!json_parser_load_from_data(parser, contents, (gssize)length,
+                                    &error) ||
+        (root = json_parser_get_root(parser)) == NULL ||
+        !JSON_NODE_HOLDS_ARRAY(root))
+    {
+        g_warning("matrix-glib: refused rooms in %s are not a JSON array; "
+                  "ignored", path);
+        g_task_return_pointer(task, ids, (GDestroyNotify)g_ptr_array_unref);
+        return;
+    }
+    array = json_node_get_array(root);
+    for (i = 0; i < json_array_get_length(array) && ids->len < room_map_max;
+         i++)
+    {
+        JsonNode *node = json_array_get_element(array, i);
+
+        if (JSON_NODE_HOLDS_VALUE(node) &&
+            json_node_get_value_type(node) == G_TYPE_STRING &&
+            matrix_id_is_valid_room_id(json_node_get_string(node)))
+            g_ptr_array_add(ids, g_strdup(json_node_get_string(node)));
+    }
+    g_task_return_pointer(task, ids, (GDestroyNotify)g_ptr_array_unref);
+}
+
+static void
+on_refused_loaded(
+    GObject      *source,
+    GAsyncResult *result,
+    gpointer      user_data
+){
+    g_autoptr(GTask) task = user_data;     /* the connect */
+    LcMatrixGlibChannel *self = LC_MATRIX_GLIB_CHANNEL(source);
+    g_autoptr(GPtrArray) ids = NULL;
+    guint i;
+
+    ids = g_task_propagate_pointer(G_TASK(result), NULL);
+    if (connect_stale(task))
+        return;
+    for (i = 0; ids != NULL && i < ids->len; i++) {
+        if (g_hash_table_size(self->refused_rooms) >= room_map_max)
+            break;
+        g_hash_table_add(self->refused_rooms,
+                         g_strdup(g_ptr_array_index(ids, i)));
+    }
+    if (ids != NULL && ids->len > 0)
+        g_message("matrix-glib: %u refused room(s) kept from before; never "
+                  "heard", ids->len);
     connect_step_whoami(g_steal_pointer(&task));
+}
+
+/*
+ * connect_step_refused:
+ * @dir: the agent's matrix state directory
+ *
+ * Reads the refused rooms kept in @dir on a worker, then goes on to
+ * whoami.  Before the first sync, so a refused room is never heard
+ * between the two.
+ */
+static void
+connect_step_refused(
+    GTask       *task,
+    const gchar *dir
+){
+    LcMatrixGlibChannel *self = g_task_get_source_object(task);
+    g_autoptr(GTask) load = NULL;
+
+    g_free(self->refused_path);
+    self->refused_path = g_build_filename(dir, "refused-rooms.json", NULL);
+
+    load = g_task_new(self, NULL, on_refused_loaded, task);
+    g_task_set_source_tag(load, connect_step_refused);
+    g_task_set_task_data(load, g_strdup(self->refused_path), g_free);
+    g_task_run_in_thread(load, refused_load_thread);
+}
+
+/* What a write takes to its worker: a snapshot, never the live set. */
+typedef struct {
+    gchar     *path;
+    GPtrArray *ids;     /* gchar* */
+} RefusedWrite;
+
+static void
+refused_write_free(gpointer data)
+{
+    RefusedWrite *w = data;
+
+    g_free(w->path);
+    g_ptr_array_unref(w->ids);
+    g_free(w);
+}
+
+/* Worker: @task_data's ids as a JSON array, replaced atomically, 0600. */
+static void
+refused_write_thread(
+    GTask        *task,
+    gpointer      source,
+    gpointer      task_data,
+    GCancellable *cancellable
+){
+    RefusedWrite *w = task_data;
+    g_autoptr(JsonBuilder) builder = json_builder_new();
+    g_autoptr(JsonGenerator) generator = json_generator_new();
+    g_autoptr(JsonNode) root = NULL;
+    g_autofree gchar *text = NULL;
+    GError *error = NULL;
+    guint i;
+
+    (void)source;
+    (void)cancellable;
+
+    json_builder_begin_array(builder);
+    for (i = 0; i < w->ids->len; i++)
+        json_builder_add_string_value(builder, g_ptr_array_index(w->ids, i));
+    json_builder_end_array(builder);
+    root = json_builder_get_root(builder);
+    json_generator_set_root(generator, root);
+    text = json_generator_to_data(generator, NULL);
+
+    if (!g_file_set_contents_full(w->path, text, -1,
+                                  G_FILE_SET_CONTENTS_CONSISTENT, 0600,
+                                  &error))
+    {
+        g_task_return_error(task, error);
+        return;
+    }
+    g_task_return_boolean(task, TRUE);
+}
+
+static void
+on_refused_saved(
+    GObject      *source,
+    GAsyncResult *result,
+    gpointer      user_data
+){
+    LcMatrixGlibChannel *self = LC_MATRIX_GLIB_CHANNEL(source);
+    g_autoptr(GError) error = NULL;
+
+    (void)user_data;
+    if (!g_task_propagate_boolean(G_TASK(result), &error))
+        g_warning("matrix-glib: refused rooms not kept: %s",
+                  error->message);
+    self->refused_saving = FALSE;
+    if (self->refused_dirty) {
+        self->refused_dirty = FALSE;
+        refused_save(self);
+    }
+}
+
+/*
+ * refused_save:
+ *
+ * Writes refused_rooms (a snapshot) on a worker.  One write in flight;
+ * a refusal made meanwhile writes again when it is done.  Nothing kept
+ * without a state directory.
+ */
+static void
+refused_save(LcMatrixGlibChannel *self)
+{
+    g_autoptr(GTask) task = NULL;
+    RefusedWrite *w;
+    GHashTableIter iter;
+    gpointer key;
+
+    if (self->refused_path == NULL)
+        return;
+    if (self->refused_saving) {
+        self->refused_dirty = TRUE;
+        return;
+    }
+
+    w = g_new0(RefusedWrite, 1);
+    w->path = g_strdup(self->refused_path);
+    w->ids = g_ptr_array_new_with_free_func(g_free);
+    g_hash_table_iter_init(&iter, self->refused_rooms);
+    while (g_hash_table_iter_next(&iter, &key, NULL))
+        g_ptr_array_add(w->ids, g_strdup(key));
+
+    self->refused_saving = TRUE;
+    task = g_task_new(self, NULL, on_refused_saved, NULL);
+    g_task_set_source_tag(task, refused_save);
+    g_task_set_task_data(task, w, refused_write_free);
+    g_task_run_in_thread(task, refused_write_thread);
 }
 
 /*
@@ -6229,6 +6491,7 @@ lc_matrix_glib_channel_finalize(GObject *object)
     g_hash_table_unref(self->bot_runs);
     g_hash_table_unref(self->created_rooms);
     g_hash_table_unref(self->refused_rooms);
+    g_free(self->refused_path);
     g_hash_table_unref(self->own_messages);
     g_hash_table_unref(self->reaction_seen);
     g_hash_table_unref(self->flows);
@@ -7126,8 +7389,10 @@ create_room_known(
     if (lc_matrix_backend_room_request_get_encrypted(cr->request) &&
         (room == NULL || !matrix_room_is_encrypted(room)))
     {
-        /* Never heard from now on, even with an empty rooms list. */
+        /* Never heard from now on, even with an empty rooms list, and
+         * after a restart (refused_save()). */
         g_hash_table_add(cr->self->refused_rooms, g_strdup(cr->room_id));
+        refused_save(cr->self);
         g_warning("matrix-glib: room %s was asked for encrypted and is "
                   "not%s; leaving it", cr->room_id,
                   room == NULL ? " known to the client" : "");
