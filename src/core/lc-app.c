@@ -4599,6 +4599,14 @@ lc_app_run(LcApp *self)
             lc_email_channel_set_thread_replies(email, thread_replies);
         }
 
+        /* Who is trusted: a DMARC pass from our own MTA (VENTURE #714). */
+        lc_email_channel_set_require_dmarc(
+            email, lc_config_get_channel_boolean(self->config, "email",
+                                                 "require_dmarc", TRUE));
+        lc_email_channel_set_trusted_authserv_id(
+            email, lc_config_get_channel_string(self->config, "email",
+                                                "trusted_authserv_id"));
+
         lc_channel_manager_register(self->channel_manager, LC_CHANNEL(email));
         g_object_unref(email);
 

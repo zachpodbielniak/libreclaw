@@ -224,6 +224,75 @@ lc_email_channel_html_to_text(
 );
 
 /**
+ * lc_email_channel_set_require_dmarc:
+ * @self: an #LcEmailChannel
+ * @require: %TRUE to trust a sender only after a DMARC pass
+ *
+ * `channels.email.require_dmarc` (VENTURE #714).  The allowlist matches
+ * the From header, which anybody can write.  On (the default), an
+ * allowed sender is answered but trusted -- commands, `$OVERRIDE`, the
+ * guardian allowlist -- only when lc_email_channel_sender_trusted() finds
+ * a DMARC pass stamped by `trusted_authserv_id`; with no authserv-id
+ * configured, nobody is.  Off, every allowed sender is trusted, as
+ * before 0.44.0.  Set before connecting.
+ *
+ * Since: 0.44.0
+ */
+void
+lc_email_channel_set_require_dmarc(
+    LcEmailChannel *self,
+    gboolean        require
+);
+
+/**
+ * lc_email_channel_set_trusted_authserv_id:
+ * @self: an #LcEmailChannel
+ * @authserv_id: (nullable): the authserv-id your own MTA writes at the
+ *   start of its Authentication-Results header, or %NULL for none
+ *
+ * `channels.email.trusted_authserv_id` (VENTURE #714).  Only an
+ * Authentication-Results header naming this authserv-id is read; one
+ * naming any other, or written below the topmost one naming it, came
+ * from upstream and could be the sender's own.  Compared without regard
+ * to case.  Set before connecting.
+ *
+ * Since: 0.44.0
+ */
+void
+lc_email_channel_set_trusted_authserv_id(
+    LcEmailChannel *self,
+    const gchar    *authserv_id
+);
+
+/**
+ * lc_email_channel_sender_trusted:
+ * @self: an #LcEmailChannel
+ * @headers: (nullable): the message's raw header block (RFC 5322)
+ * @from_address: (nullable): the address its From header names
+ *
+ * Whether the sender of a message may be trusted (VENTURE #714): %TRUE
+ * when `require_dmarc` is off; otherwise only when the topmost
+ * Authentication-Results field whose authserv-id is `trusted_authserv_id`
+ * reports `dmarc=pass` with `header.from` equal to the domain of
+ * @from_address.  A DMARC result in that field about the same domain
+ * that is not a pass refuses, and so does any missing piece: no
+ * authserv-id configured, no headers, no such field, no `header.from`.
+ * Fields from another authserv-id, and lower fields naming ours, are
+ * ignored -- they were written upstream.  Pure: reads only @headers and
+ * the two settings, so the poll thread may call it.
+ *
+ * Returns: %TRUE if the sender may be trusted
+ *
+ * Since: 0.44.0
+ */
+gboolean
+lc_email_channel_sender_trusted(
+    LcEmailChannel *self,
+    const gchar    *headers,
+    const gchar    *from_address
+);
+
+/**
  * lc_email_channel_set_thread_replies:
  * @self: an #LcEmailChannel
  * @enabled: %TRUE to enable email thread reply mode

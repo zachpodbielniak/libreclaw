@@ -349,6 +349,11 @@ channels:
     # Security (REQUIRED)
     allowed_senders:
       - "@company.com"
+
+    # Who is trusted (commands, $OVERRIDE, guardian allowlist): only a
+    # sender whose domain passed DMARC, per your own MTA (Since 0.44.0)
+    require_dmarc: true                  # the default
+    trusted_authserv_id: "mx.company.com"
     
     # Optional
     attachment_dir: "attachments"
@@ -376,6 +381,8 @@ channels:
 | =reply_mode=             | string  | no               | =reply-to-sender= | How to route AI responses: =off=, =reply-to-sender=, =fixed-address=                                                                                                                                       |
 | =output_address=         | string  | no               | ---               | Fixed address for responses (when reply_mode==fixed-address=)                                                                                                                                              |
 | =allowed_senders=        | list    | *yes*            | ---               | Allowed sender patterns (domain prefixes or full addresses)                                                                                                                                                |
+| =require_dmarc=          | boolean | no               | =true=            | (Since 0.44.0, VENTURE #714) Trust an allowed sender --- commands, =$OVERRIDE=, the guardian allowlist --- only after a DMARC pass for the From domain reported by =trusted_authserv_id=. Without one the sender is still answered, untrusted. =false= trusts every allowed sender, as before 0.44.0. See [[#email-sender-authentication][Sender authentication]] |
+| =trusted_authserv_id=    | string  | no               | ---               | (Since 0.44.0, VENTURE #714) The authserv-id your own MTA writes at the start of its =Authentication-Results= header (e.g. =mx.company.com=). Unset with =require_dmarc= on: no email sender is trusted, said once at start |
 | =attachment_dir=         | string  | no               | =attachments=     | Directory for saved attachments                                                                                                                                                                            |
 | =max_email_size=         | integer | no               | =10485760=        | Maximum email size in bytes                                                                                                                                                                                |
 | =html_handling=          | string  | no               | =raw-text=        | How to handle HTML: =raw-text=, =raw-html=, =convert=                                                                                                                                                      |
@@ -385,7 +392,7 @@ channels:
 *** How It Works
 1. *Receiving emails*: The channel connects to the IMAP server and monitors the configured folders for new messages. It uses IDLE when available, falling back to polling at the configured interval.
 
-2. *Security filtering*: Only emails from senders matching =allowed_senders= are processed. This is critical for preventing prompt injection attacks.
+2. *Security filtering*: Only emails from senders matching =allowed_senders= are processed. This is critical for preventing prompt injection attacks. The allowlist decides who is *answered*; whether the sender is *trusted* is decided apart, by DMARC (see [[#email-sender-authentication][Sender authentication]]).
 
 3. *Email parsing*: The email subject becomes message context, and the body (processed according to =html_handling=) becomes the message content passed to the AI.
 
@@ -398,6 +405,28 @@ channels:
 5. *Attachments*: Email attachments are downloaded and saved to the configured =attachment_dir= (relative to the workspace).
 
 6. *Thread replies* (when =thread_replies: true=): The channel fetches the original email body alongside the headers. When replying, the subject is prefixed with "Re:" (unless already present), the original body is quoted below the AI response with a separator line, and the outgoing email includes =In-Reply-To= and =References= headers pointing to the original =Message-ID=. This lets mail clients (Thunderbird, Apple Mail, Gmail, etc.) group messages into conversations.
+
+*** Sender authentication
+:PROPERTIES:
+:CUSTOM_ID: email-sender-authentication
+:END:
+
+Since 0.44.0 (VENTURE #714).  =allowed_senders= matches the =From= header, and anybody can write any =From= header.  So being allowed gets a sender an answer, and nothing more: a sender is *trusted* --- may run commands, use =$OVERRIDE(...)=, and pass the guardian allowlist --- only when the message carries proof that the From domain sent it.  The proof is a DMARC pass, as judged by your own mail server:
+
+1. Only an =Authentication-Results= header whose authserv-id (the first word, before the first =;=) is =trusted_authserv_id= is read, compared without regard to case.  One naming another authserv-id was written by somebody else --- possibly the sender.
+2. Of those, only the *topmost* counts: your MTA adds its header above everything already in the message, so a header lower down that claims your authserv-id came from upstream and is forged.
+3. It must report =dmarc=pass= with =header.from= equal to the domain of the =From= address.  A DMARC result there for that domain that is anything else refuses, even beside a pass; a pass with no =header.from= does not count.  Comments (=(p=reject dis=none)=), folded lines and a version after the authserv-id are understood.
+
+#+begin_example
+Authentication-Results: mx.company.com; spf=pass smtp.mailfrom=company.com;
+	dkim=pass header.d=company.com;
+	dmarc=pass (p=reject dis=none) header.from=company.com
+#+end_example
+
+A sender who is allowed but not trusted is handed on with =lc_inbound_message_set_sender_trusted(FALSE)= --- the same gate as an unverified Matrix device (#589; see [[file:matrix-glib-channel.org::*Who sent it][Who sent it]]): the message is answered, and every command list, config or plugin command, =$OVERRIDE= and guardian whitelist refuses it.  The verdict is reached on the poll thread from the fetched header block (=lc_email_channel_sender_trusted()=), and logged per message at info level when it is no.
+
+=require_dmarc= is on by default.  With it on and no =trusted_authserv_id=, nobody passes; the channel says so once, at connect, naming the key to set.  Your MTA must stamp the header for this to work: Postfix with OpenDMARC or rspamd, for instance, both write one, under the host name by default (=AuthservID= in =opendmarc.conf=).  It should also remove any =Authentication-Results= naming its own authserv-id that arrives from outside (RFC 8601, section 5); rule 2 holds even if it does not.  =require_dmarc: false= trusts every allowed sender, as before 0.44.0 --- reasonable only where the mailbox receives nothing but mail your own server authenticated some other way.
+
 
 *** HTML Handling
 | Mode       | Behavior                                   |

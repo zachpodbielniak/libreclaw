@@ -9,6 +9,7 @@
  */
 
 #include "libreclaw.h"
+#include "channel/lc-email-channel-private.h"
 
 #include <string.h>
 
@@ -859,6 +860,181 @@ test_html_to_text_takes_null(void)
     g_assert_null(lc_email_channel_html_to_text(email, NULL));
 }
 
+/* ========================================================================= */
+/* Sender authentication: DMARC from our own MTA (VENTURE #714)              */
+/* ========================================================================= */
+
+#define OUR_MTA "mx.ours.example"
+
+/* A header block: @auth_results (each a whole field, CRLF-terminated)
+ * above the rest of an ordinary message from alice@company.com. */
+static gchar *
+dmarc_headers(const gchar *auth_results)
+{
+    return g_strconcat(
+        "Return-Path: <alice@company.com>\r\n",
+        auth_results != NULL ? auth_results : "",
+        "From: \"Alice\" <alice@company.com>\r\n"
+        "To: bot@example.com\r\n"
+        "Subject: hello\r\n"
+        "Message-ID: <m1@company.com>\r\n"
+        "\r\n", NULL);
+}
+
+static LcEmailChannel *
+dmarc_channel(const gchar *authserv_id)
+{
+    LcEmailChannel *email;
+
+    email = lc_email_channel_new("imap.example.com", 993,
+                                 "smtp.example.com", 587,
+                                 "bot@example.com");
+    lc_email_channel_set_allowed_senders(email,
+        (const gchar *const[]){"@company.com", NULL});
+    lc_email_channel_set_trusted_authserv_id(email, authserv_id);
+    return email;
+}
+
+static void
+on_email_received(
+    LcChannel        *channel,
+    LcInboundMessage *msg,
+    gpointer          user_data
+){
+    GPtrArray *got = user_data;
+
+    g_ptr_array_add(got, lc_inbound_message_copy(msg));
+}
+
+/*
+ * What the delivered message says about its sender, as the poll would
+ * hand it on: the verdict reaches the message, not just the function.
+ */
+static gboolean
+delivered_trusted(
+    LcEmailChannel *email,
+    const gchar    *headers
+){
+    g_autoptr(GPtrArray) got = g_ptr_array_new_with_free_func(
+        (GDestroyNotify)lc_inbound_message_free);
+    gulong id;
+    gboolean trusted;
+
+    id = g_signal_connect(email, "message-received",
+                          G_CALLBACK(on_email_received), got);
+    lc_email_channel_test_deliver(email, "INBOX", headers, "hi");
+    g_signal_handler_disconnect(email, id);
+    g_assert_cmpuint(got->len, ==, 1);
+    g_assert_cmpstr(lc_inbound_message_get_sender_id(
+                        g_ptr_array_index(got, 0)), ==, "alice@company.com");
+    trusted = lc_inbound_message_get_sender_trusted(g_ptr_array_index(got,
+                                                                      0));
+    /* The function and the delivered message agree. */
+    g_assert_true(trusted == lc_email_channel_sender_trusted(
+                                 email, headers, "alice@company.com"));
+    return trusted;
+}
+
+/* Our MTA's dmarc=pass for the From domain: trusted.  Folded, with
+ * comments, a version after the authserv-id and the id in another case. */
+static void
+test_dmarc_pass(void)
+{
+    g_autoptr(LcEmailChannel) email = dmarc_channel(OUR_MTA);
+    g_autofree gchar *headers = dmarc_headers(
+        "Authentication-Results: MX.Ours.Example 1; spf=pass "
+        "smtp.mailfrom=company.com;\r\n"
+        "\tdkim=pass header.d=company.com;\r\n"
+        "\tdmarc=pass (p=reject dis=none) header.from=Company.com\r\n");
+    g_autofree gchar *without = dmarc_headers(
+        "Authentication-Results: " OUR_MTA "; spf=pass "
+        "smtp.mailfrom=company.com; dkim=pass header.d=company.com\r\n");
+
+    g_assert_true(delivered_trusted(email, headers));
+    /* The control: the same message without the DMARC result is not. */
+    g_assert_false(delivered_trusted(email, without));
+}
+
+/* The same pass under another authserv-id: somebody else's word. */
+static void
+test_dmarc_wrong_authserv_id(void)
+{
+    g_autoptr(LcEmailChannel) email = dmarc_channel(OUR_MTA);
+    g_autofree gchar *headers = dmarc_headers(
+        "Authentication-Results: mx.evil.example; "
+        "dmarc=pass header.from=company.com\r\n");
+    g_autofree gchar *prefix = dmarc_headers(
+        "Authentication-Results: mx.ours.example.evil; "
+        "dmarc=pass header.from=company.com\r\n");
+
+    g_assert_false(delivered_trusted(email, headers));
+    g_assert_false(delivered_trusted(email, prefix));
+}
+
+/* A pass naming our authserv-id below ours: written upstream, forged. */
+static void
+test_dmarc_forged_below(void)
+{
+    g_autoptr(LcEmailChannel) email = dmarc_channel(OUR_MTA);
+    g_autofree gchar *headers = dmarc_headers(
+        "Authentication-Results: " OUR_MTA "; dmarc=fail (p=reject) "
+        "header.from=company.com\r\n"
+        "Received: from attacker.example by " OUR_MTA "\r\n"
+        "Authentication-Results: " OUR_MTA "; "
+        "dmarc=pass header.from=company.com\r\n");
+
+    g_assert_false(delivered_trusted(email, headers));
+}
+
+/* Our own MTA says fail (and a pass about another domain is no help). */
+static void
+test_dmarc_fail(void)
+{
+    g_autoptr(LcEmailChannel) email = dmarc_channel(OUR_MTA);
+    g_autofree gchar *fail = dmarc_headers(
+        "Authentication-Results: " OUR_MTA "; "
+        "dmarc=fail header.from=company.com\r\n");
+    g_autofree gchar *other = dmarc_headers(
+        "Authentication-Results: " OUR_MTA "; "
+        "dmarc=pass header.from=evil.example\r\n");
+    g_autofree gchar *nofrom = dmarc_headers(
+        "Authentication-Results: " OUR_MTA "; dmarc=pass\r\n");
+
+    g_assert_false(delivered_trusted(email, fail));
+    g_assert_false(delivered_trusted(email, other));
+    g_assert_false(delivered_trusted(email, nofrom));
+}
+
+/* No Authentication-Results at all; and none configured to trust. */
+static void
+test_dmarc_no_header(void)
+{
+    g_autoptr(LcEmailChannel) email = dmarc_channel(OUR_MTA);
+    g_autoptr(LcEmailChannel) unset = dmarc_channel(NULL);
+    g_autofree gchar *none = dmarc_headers(NULL);
+    g_autofree gchar *pass = dmarc_headers(
+        "Authentication-Results: " OUR_MTA "; "
+        "dmarc=pass header.from=company.com\r\n");
+
+    g_assert_false(delivered_trusted(email, none));
+    /* require_dmarc is the default; without an authserv-id, nobody. */
+    g_assert_false(delivered_trusted(unset, pass));
+}
+
+/* require_dmarc: false is the old behaviour: every allowed sender. */
+static void
+test_dmarc_requirement_off(void)
+{
+    g_autoptr(LcEmailChannel) email = dmarc_channel(NULL);
+    g_autofree gchar *none = dmarc_headers(NULL);
+
+    /* On by default... */
+    g_assert_false(delivered_trusted(email, none));
+    /* ...and off by the switch. */
+    lc_email_channel_set_require_dmarc(email, FALSE);
+    g_assert_true(delivered_trusted(email, none));
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -878,6 +1054,15 @@ main(int argc, char *argv[])
                     test_email_channel_subject_truncation);
     g_test_add_func("/email-channel/sender-validation",
                     test_email_channel_sender_validation);
+    g_test_add_func("/email-channel/dmarc/pass", test_dmarc_pass);
+    g_test_add_func("/email-channel/dmarc/wrong-authserv-id",
+                    test_dmarc_wrong_authserv_id);
+    g_test_add_func("/email-channel/dmarc/forged-below",
+                    test_dmarc_forged_below);
+    g_test_add_func("/email-channel/dmarc/fail", test_dmarc_fail);
+    g_test_add_func("/email-channel/dmarc/no-header", test_dmarc_no_header);
+    g_test_add_func("/email-channel/dmarc/requirement-off",
+                    test_dmarc_requirement_off);
     g_test_add_func("/email-channel/multiline-subject",
                     test_email_channel_multiline_subject);
     g_test_add_func("/email-channel/html-stripping",

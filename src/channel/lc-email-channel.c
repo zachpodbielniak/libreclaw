@@ -9,6 +9,7 @@
 
 #include "libreclaw.h"
 #include "util/lc-source.h"
+#include "channel/lc-email-channel-private.h"
 
 #include <json-glib/json-glib.h>
 #include <libetpan/libetpan.h>
@@ -58,6 +59,7 @@ typedef struct {
     gchar    *body;       /* formatted body for LcInboundMessage */
     gchar    *email_body; /* raw body text kept for email_cache_put */
     guint32   uid;
+    gboolean  sender_trusted; /* lc_email_channel_sender_trusted() (#714) */
 } FetchedEmail;
 
 static void
@@ -125,6 +127,16 @@ struct _LcEmailChannel
 
     /* Async poll state */
     gboolean    is_polling;     /* TRUE while a poll GTask is in flight */
+
+    /*
+     * Sender authentication (VENTURE #714).  The From header is whatever
+     * the sender typed; only a DMARC pass stamped by our own MTA says
+     * the domain sent it.  Read on the poll thread, like
+     * allowed_senders: set before connect and not changed after.
+     */
+    gboolean    require_dmarc;      /* default TRUE */
+    gchar      *trusted_authserv_id;
+    gboolean    dmarc_warned;       /* the start-up note was given */
 };
 
 G_DEFINE_FINAL_TYPE_WITH_CODE(
@@ -137,6 +149,7 @@ G_DEFINE_FINAL_TYPE_WITH_CODE(
 
 static void start_poll(LcEmailChannel *self);
 static void stop_poll(LcEmailChannel *self);
+static void deliver_fetched(LcEmailChannel *self, FetchedEmail *fe);
 static gboolean check_sender_allowed(LcEmailChannel *self, const gchar *sender);
 static void fetch_new_emails_thread(GTask *task, gpointer source_obj,
                                     gpointer task_data, GCancellable *cancellable);
@@ -403,6 +416,327 @@ find_header_value(const gchar *headers, const gchar *name)
     }
 
     return NULL;
+}
+
+/* ========================================================================= */
+/* Authentication-Results (VENTURE #714)                                     */
+/* ========================================================================= */
+
+/*
+ * auth_results_fields:
+ *
+ * Every Authentication-Results field of the header block @headers,
+ * unfolded (continuation lines joined with a space), in the order they
+ * appear -- topmost first, which is the one the last MTA to handle the
+ * message added.  Stops at the blank line that ends the header.
+ *
+ * Returns: (transfer full): a #GPtrArray of the field values
+ */
+static GPtrArray *
+auth_results_fields(const gchar *headers)
+{
+    GPtrArray *fields = g_ptr_array_new_with_free_func(g_free);
+    g_auto(GStrv) lines = NULL;
+    GString *current = NULL;
+    gboolean in_ar = FALSE;
+    guint i;
+
+    if (headers == NULL)
+        return fields;
+
+    lines = g_strsplit(headers, "\n", -1);
+    for (i = 0; lines[i] != NULL; i++) {
+        gchar *line = lines[i];
+        gsize len = strlen(line);
+
+        if (len > 0 && line[len - 1] == '\r')
+            line[--len] = '\0';
+
+        /* A continuation belongs to the field above it. */
+        if (len > 0 && (line[0] == ' ' || line[0] == '\t')) {
+            if (in_ar && current != NULL) {
+                g_string_append_c(current, ' ');
+                g_string_append(current, line);
+            }
+            continue;
+        }
+
+        if (current != NULL) {
+            g_ptr_array_add(fields, g_string_free(current, FALSE));
+            current = NULL;
+        }
+        in_ar = FALSE;
+
+        if (len == 0)
+            break;
+
+        if (g_ascii_strncasecmp(line, "Authentication-Results:",
+                                strlen("Authentication-Results:")) == 0)
+        {
+            in_ar = TRUE;
+            current = g_string_new(line + strlen("Authentication-Results:"));
+        }
+    }
+    if (current != NULL)
+        g_ptr_array_add(fields, g_string_free(current, FALSE));
+
+    return fields;
+}
+
+/*
+ * auth_results_uncomment:
+ *
+ * @value without its RFC 5322 comments (parenthesised, nested, with
+ * backslash escapes), which the grammar allows almost anywhere --
+ * "dmarc=pass (p=none dis=none) header.from=example.com".  A quoted
+ * string is kept as it is.
+ *
+ * Returns: (transfer full): the text
+ */
+static gchar *
+auth_results_uncomment(const gchar *value)
+{
+    GString *out = g_string_new(NULL);
+    const gchar *p;
+    guint depth = 0;
+    gboolean quoted = FALSE;
+
+    for (p = value; *p != '\0'; p++) {
+        if (*p == '\\' && p[1] != '\0') {
+            if (depth == 0) {
+                g_string_append_c(out, p[0]);
+                g_string_append_c(out, p[1]);
+            }
+            p++;
+            continue;
+        }
+        if (depth == 0 && *p == '"')
+            quoted = !quoted;
+        if (!quoted && *p == '(') {
+            depth++;
+            continue;
+        }
+        if (!quoted && *p == ')' && depth > 0) {
+            depth--;
+            if (depth == 0)
+                g_string_append_c(out, ' ');
+            continue;
+        }
+        if (depth == 0)
+            g_string_append_c(out, *p);
+    }
+    return g_string_free(out, FALSE);
+}
+
+/*
+ * auth_results_split:
+ *
+ * @value split at every ';' outside a quoted string, each part stripped.
+ *
+ * Returns: (transfer full): the parts
+ */
+static GPtrArray *
+auth_results_split(const gchar *value)
+{
+    GPtrArray *parts = g_ptr_array_new_with_free_func(g_free);
+    GString *cur = g_string_new(NULL);
+    gboolean quoted = FALSE;
+    const gchar *p;
+
+    for (p = value; *p != '\0'; p++) {
+        if (*p == '"')
+            quoted = !quoted;
+        if (*p == ';' && !quoted) {
+            g_ptr_array_add(parts, g_strstrip(g_string_free(cur, FALSE)));
+            cur = g_string_new(NULL);
+            continue;
+        }
+        g_string_append_c(cur, *p);
+    }
+    g_ptr_array_add(parts, g_strstrip(g_string_free(cur, FALSE)));
+    return parts;
+}
+
+/*
+ * auth_results_words:
+ *
+ * The words of one resinfo ("dmarc = pass header.from=example.com"):
+ * whitespace around '=' is dropped first, since the grammar allows it,
+ * so each word is "name=value".
+ *
+ * Returns: (transfer full): a %NULL-terminated array of words
+ */
+static GStrv
+auth_results_words(const gchar *resinfo)
+{
+    GString *joined = g_string_new(NULL);
+    GPtrArray *words;
+    const gchar *p;
+
+    for (p = resinfo; *p != '\0'; p++) {
+        if (g_ascii_isspace(*p)) {
+            const gchar *q = p;
+
+            while (g_ascii_isspace(*q))
+                q++;
+            /* Space before '=' or after it is not a word break. */
+            if (*q == '=' || (joined->len > 0 &&
+                              joined->str[joined->len - 1] == '='))
+            {
+                p = q - 1;
+                continue;
+            }
+            g_string_append_c(joined, ' ');
+            p = q - 1;
+            continue;
+        }
+        g_string_append_c(joined, *p);
+    }
+
+    words = g_ptr_array_new();
+    {
+        g_auto(GStrv) split = g_strsplit(joined->str, " ", -1);
+        guint i;
+
+        for (i = 0; split[i] != NULL; i++)
+            if (split[i][0] != '\0')
+                g_ptr_array_add(words, g_strdup(split[i]));
+    }
+    g_ptr_array_add(words, NULL);
+    g_string_free(joined, TRUE);
+    return (GStrv)g_ptr_array_free(words, FALSE);
+}
+
+/* @value without one pair of surrounding double quotes. */
+static gchar *
+auth_results_unquote(const gchar *value)
+{
+    gsize len = strlen(value);
+
+    if (len >= 2 && value[0] == '"' && value[len - 1] == '"')
+        return g_strndup(value + 1, len - 2);
+    return g_strdup(value);
+}
+
+/* Whether domain @a is domain @b, case and a trailing dot aside. */
+static gboolean
+domain_equal(
+    const gchar *a,
+    const gchar *b
+){
+    gsize la = strlen(a);
+    gsize lb = strlen(b);
+
+    if (la > 0 && a[la - 1] == '.')
+        la--;
+    if (lb > 0 && b[lb - 1] == '.')
+        lb--;
+    return la > 0 && la == lb && g_ascii_strncasecmp(a, b, la) == 0;
+}
+
+/*
+ * dmarc_passed:
+ *
+ * Whether the topmost Authentication-Results field of @headers whose
+ * authserv-id is @authserv_id says dmarc=pass for @from_domain.  Every
+ * other field is ignored: one written upstream -- below ours, or naming
+ * another authserv-id -- is the sender's to forge.  Within ours, a
+ * DMARC result about the From domain that is not "pass" refuses even
+ * beside a pass, and a pass that names no header.from does not count.
+ */
+static gboolean
+dmarc_passed(
+    const gchar *headers,
+    const gchar *from_domain,
+    const gchar *authserv_id
+){
+    g_autoptr(GPtrArray) fields = auth_results_fields(headers);
+    guint i;
+
+    for (i = 0; i < fields->len; i++) {
+        g_autofree gchar *plain = auth_results_uncomment(
+            g_ptr_array_index(fields, i));
+        g_autoptr(GPtrArray) parts = auth_results_split(plain);
+        g_auto(GStrv) id_words = NULL;
+        gboolean pass = FALSE;
+        gboolean refused = FALSE;
+        guint r;
+
+        /* The authserv-id, optionally followed by a version. */
+        id_words = g_strsplit_set(g_ptr_array_index(parts, 0), " \t", 2);
+        if (id_words[0] == NULL ||
+            g_ascii_strcasecmp(id_words[0], authserv_id) != 0)
+            continue;
+
+        /* Ours, and the topmost of ours: it alone decides. */
+        for (r = 1; r < parts->len; r++) {
+            g_auto(GStrv) words = auth_results_words(
+                g_ptr_array_index(parts, r));
+            g_autofree gchar *header_from = NULL;
+            const gchar *eq;
+            gsize mlen;
+            guint w;
+
+            if (words[0] == NULL || (eq = strchr(words[0], '=')) == NULL)
+                continue;
+            /* "dmarc" or "dmarc/1". */
+            mlen = (gsize)(eq - words[0]);
+            if (strchr(words[0], '/') != NULL &&
+                strchr(words[0], '/') < eq)
+                mlen = (gsize)(strchr(words[0], '/') - words[0]);
+            if (mlen != 5 || g_ascii_strncasecmp(words[0], "dmarc", 5) != 0)
+                continue;
+
+            for (w = 1; words[w] != NULL; w++) {
+                if (g_ascii_strncasecmp(words[w], "header.from=",
+                                        strlen("header.from=")) == 0)
+                {
+                    g_autofree gchar *v = auth_results_unquote(
+                        words[w] + strlen("header.from="));
+                    const gchar *at = strrchr(v, '@');
+
+                    g_free(header_from);
+                    header_from = g_strdup(at != NULL ? at + 1 : v);
+                }
+            }
+
+            if (header_from != NULL && !domain_equal(header_from, from_domain))
+                continue;
+
+            if (g_ascii_strcasecmp(eq + 1, "pass") == 0 && header_from != NULL)
+                pass = TRUE;
+            else
+                refused = TRUE;
+        }
+        return pass && !refused;
+    }
+    return FALSE;
+}
+
+/*
+ * lc_email_channel_sender_trusted:
+ *
+ * See the header.
+ */
+gboolean
+lc_email_channel_sender_trusted(
+    LcEmailChannel *self,
+    const gchar    *headers,
+    const gchar    *from_address
+){
+    const gchar *at;
+
+    g_return_val_if_fail(LC_IS_EMAIL_CHANNEL(self), FALSE);
+
+    if (!self->require_dmarc)
+        return TRUE;
+    if (self->trusted_authserv_id == NULL || headers == NULL ||
+        from_address == NULL)
+        return FALSE;
+    at = strrchr(from_address, '@');
+    if (at == NULL || at[1] == '\0')
+        return FALSE;
+    return dmarc_passed(headers, at + 1, self->trusted_authserv_id);
 }
 
 /**
@@ -818,6 +1152,7 @@ fetch_new_emails_thread(GTask        *task,
             g_autofree gchar *subject    = NULL;
             g_autofree gchar *message_id = NULL;
             g_autofree gchar *email_body = NULL;
+            gboolean sender_trusted = FALSE;
 
             g_info("Email: Processing UID %u (last_uid=%u)", uid, last_uid);
 
@@ -924,6 +1259,20 @@ fetch_new_emails_thread(GTask        *task,
             }
 
             g_info("Email: Sender '%s' allowed, processing message UID %u", from, uid);
+
+            /*
+             * Allowed is not authenticated (#714): the From header is
+             * the sender's to write.  Trusted only on a DMARC pass our
+             * own MTA stamped, unless require_dmarc is off.
+             */
+            sender_trusted = lc_email_channel_sender_trusted(self,
+                                                             header_text,
+                                                             from);
+            if (!sender_trusted)
+                g_info("Email: Sender '%s' (UID %u) untrusted: no dmarc=pass "
+                       "from authserv-id '%s'", from, uid,
+                       self->trusted_authserv_id != NULL
+                           ? self->trusted_authserv_id : "(none configured)");
 
             /* Parse Subject header — same line-start search to be safe */
             {
@@ -1053,6 +1402,7 @@ fetch_new_emails_thread(GTask        *task,
                 fe->subject    = g_steal_pointer(&subject);
                 fe->message_id = g_steal_pointer(&message_id);
                 fe->email_body = g_steal_pointer(&email_body);
+                fe->sender_trusted = sender_trusted;
 
                 if (fe->email_body != NULL && fe->email_body[0] != '\0') {
                     fe->body = g_strdup_printf(
@@ -1131,27 +1481,85 @@ fetch_new_emails_done(GObject      *source_obj,
         g_hash_table_insert(self->folder_last_uid,
                             g_strdup(fe->folder), g_strdup(uid_str));
 
-        /* Cache for thread reply quoting (main thread only) */
-        if (self->thread_replies && fe->message_id != NULL)
-            email_cache_put(self, fe->message_id, fe->subject, fe->email_body);
-
-        /* Emit signal (main thread only) */
-        msg = lc_inbound_message_new(
-            "email",        /* channel_id */
-            fe->from,       /* sender_id */
-            fe->from,       /* sender_name */
-            fe->folder,     /* room_id */
-            fe->message_id, /* thread_id — Message-ID for reply threading */
-            fe->body,       /* body */
-            0               /* timestamp - use current */
-        );
-
-        g_signal_emit_by_name(LC_CHANNEL(self), "message-received", msg);
-        g_info("Email: Emitted message-received for '%s' in '%s' (UID %u)",
-                  fe->from, fe->folder, fe->uid);
+        deliver_fetched(self, fe);
     }
 
     g_ptr_array_unref(fetched);
+}
+
+/*
+ * deliver_fetched:
+ *
+ * Hands one fetched email on (main thread only): caches it for thread
+ * replies and emits ::message-received, with the sender trusted only
+ * as the poll thread found (#714).
+ */
+static void
+deliver_fetched(
+    LcEmailChannel *self,
+    FetchedEmail   *fe
+){
+    g_autoptr(LcInboundMessage) msg = NULL;
+
+    /* Cache for thread reply quoting (main thread only) */
+    if (self->thread_replies && fe->message_id != NULL)
+        email_cache_put(self, fe->message_id, fe->subject, fe->email_body);
+
+    msg = lc_inbound_message_new(
+        "email",        /* channel_id */
+        fe->from,       /* sender_id */
+        fe->from,       /* sender_name */
+        fe->folder,     /* room_id */
+        fe->message_id, /* thread_id — Message-ID for reply threading */
+        fe->body,       /* body */
+        0               /* timestamp - use current */
+    );
+
+    /* No commands, $OVERRIDE or guardian allowlist without it (#589). */
+    lc_inbound_message_set_sender_trusted(msg, fe->sender_trusted);
+
+    g_signal_emit_by_name(LC_CHANNEL(self), "message-received", msg);
+    g_info("Email: Emitted message-received for '%s' in '%s' (UID %u)",
+              fe->from, fe->folder, fe->uid);
+}
+
+/*
+ * lc_email_channel_test_deliver:
+ *
+ * See lc-email-channel-private.h.
+ */
+void
+lc_email_channel_test_deliver(
+    LcEmailChannel *self,
+    const gchar    *folder,
+    const gchar    *headers,
+    const gchar    *body
+){
+    FetchedEmail *fe;
+    const gchar *val;
+
+    g_return_if_fail(LC_IS_EMAIL_CHANNEL(self));
+
+    fe = g_slice_new0(FetchedEmail);
+    val = find_header_value(headers, "From");
+    if (val != NULL) {
+        const gchar *hdr_end = strchr(val, '\n');
+        g_autofree gchar *line = hdr_end != NULL
+            ? g_strndup(val, hdr_end - val) : g_strdup(val);
+
+        g_strstrip(line);
+        fe->from = extract_email_address(line);
+    }
+    if (fe->from == NULL)
+        fe->from = g_strdup("unknown@example.com");
+    fe->folder = g_strdup(folder);
+    fe->subject = g_strdup("(no subject)");
+    fe->body = g_strdup(body);
+    fe->uid = 1;
+    fe->sender_trusted = lc_email_channel_sender_trusted(self, headers,
+                                                         fe->from);
+    deliver_fetched(self, fe);
+    fetched_email_free(fe);
 }
 
 /**
@@ -1540,6 +1948,20 @@ lc_email_channel_connect_async(
 
     g_info("Email: connect_async - allowed_senders OK, starting poll...");
 
+    /* Why every sender is untrusted, said once (#714). */
+    if (email->require_dmarc && email->trusted_authserv_id == NULL &&
+        !email->dmarc_warned)
+    {
+        email->dmarc_warned = TRUE;
+        g_message("Email: channels.email.require_dmarc is on and "
+                  "channels.email.trusted_authserv_id is not set, so no "
+                  "email sender is trusted: allowed senders are answered, "
+                  "but get no commands, no $OVERRIDE and no guardian "
+                  "allowlist.  Set trusted_authserv_id to the authserv-id "
+                  "your own MTA writes in Authentication-Results, or "
+                  "require_dmarc: false for the old behaviour.");
+    }
+
     /* Start polling for emails */
     email->state = LC_CHANNEL_STATE_CONNECTED;
     start_poll(email);
@@ -1798,6 +2220,7 @@ lc_email_channel_finalize(GObject *object)
     g_free(self->output_address);
     g_free(self->attachment_dir);
     g_free(self->html_converter_command);
+    g_free(self->trusted_authserv_id);
 
     if (self->folder_last_uid != NULL)
         g_hash_table_unref(self->folder_last_uid);
@@ -1826,6 +2249,7 @@ lc_email_channel_init(LcEmailChannel *self)
     self->html_handling = LC_EMAIL_HTML_RAW_TEXT;
     self->reply_mode = LC_EMAIL_REPLY_TO_SENDER;
     self->attachment_dir = g_strdup(ATTACHMENT_DIR_DEFAULT);
+    self->require_dmarc = TRUE;
     self->state = LC_CHANNEL_STATE_DISCONNECTED;
     self->folder_last_uid = g_hash_table_new_full(g_str_hash, g_str_equal,
                                                   g_free, g_free);
@@ -2079,6 +2503,26 @@ lc_email_channel_set_thread_replies(
 ){
     g_return_if_fail(LC_IS_EMAIL_CHANNEL(self));
     self->thread_replies = enabled;
+}
+
+void
+lc_email_channel_set_require_dmarc(
+    LcEmailChannel *self,
+    gboolean        require
+){
+    g_return_if_fail(LC_IS_EMAIL_CHANNEL(self));
+    self->require_dmarc = require;
+}
+
+void
+lc_email_channel_set_trusted_authserv_id(
+    LcEmailChannel *self,
+    const gchar    *authserv_id
+){
+    g_return_if_fail(LC_IS_EMAIL_CHANNEL(self));
+    g_free(self->trusted_authserv_id);
+    self->trusted_authserv_id = (authserv_id != NULL && authserv_id[0] != '\0')
+        ? g_strstrip(g_strdup(authserv_id)) : NULL;
 }
 
 /*

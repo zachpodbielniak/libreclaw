@@ -627,6 +627,16 @@ channels:
   #   allowed_senders:
   #     - "@company.com"
   #
+  #   # Who is TRUSTED (commands, $OVERRIDE, guardian allowlist), as
+  #   # opposed to answered (Since 0.44.0).  The From header is the
+  #   # sender's to write, so trust needs a DMARC pass for the From domain
+  #   # in the topmost Authentication-Results header written by YOUR MTA,
+  #   # named by its authserv-id.  With require_dmarc on (the default) and
+  #   # no authserv-id, no email sender is trusted.  false: every allowed
+  #   # sender is trusted, as before 0.44.0.
+  #   # require_dmarc: true
+  #   # trusted_authserv_id: "mx.company.com"
+  #
   #   # Attachment directory (relative to workspace, or absolute path)
   #   attachment_dir: "attachments"
   #
