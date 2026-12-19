@@ -412,7 +412,7 @@ Twenty invitees is the cap per call (=LC_MATRIX_ROOM_MAX_INVITEES=): a room an a
 
 Every member is checked *before anything is sent*: a member the endpoint does not know (=encrypt= for =encrypted=), a wrong type (="false"= as a string), an id that is not a user id, or a body over 16 KiB is refused with =400= (=413= for the size) naming the member, and nothing reaches the homeserver.  A typo cannot quietly turn encryption off: an unknown member is an error, never ignored.
 
-The room is always private (never published in the room directory) and is made with the =private_chat= preset --- never =trusted_private_chat=, which hands every invitee the creator's power --- and these power levels: =invite= 50, =kick= 50, =state_default= 50, =events_default= 0, the agent at 100.  Invitees (0) can talk and nothing else: they cannot invite anyone, kick anyone, or change the room's state (its join rules, so not make it public).
+The room is always private (never published in the room directory) and is made with the =private_chat= preset --- never =trusted_private_chat=, which hands every invitee the creator's power --- and these power levels: =invite= 50, =kick= 50, =state_default= 50, =events_default= 0.  The agent, as creator, has 100 (from room version 12, MSC4289, a creator's power above every level); it is deliberately not named in =users=, because a =users= entry for the creator makes =/createRoom= fail on room version 12.  Invitees (0) can talk and nothing else: they cannot invite anyone, kick anyone, or change the room's state (its join rules, so not make it public).
 
 *Response:*
 
@@ -437,7 +437,9 @@ The room is always private (never published in the room directory) and is made w
 - *Only the people invited are heard there.*  Anyone else who joins (let in by the homeserver, or by an invitee) is dropped.
 - *Nobody there is trusted on a plaintext event.*  In a room heard only because the agent created it, a sender is trusted only on an encrypted event matrix-glib verified; everyone else is delivered with =sender_trusted= FALSE, so passes no command allow list, no config =commands:= entry, no plugin command that has not opted in, and no =$OVERRIDE(...)= (the #589 gate, see [[file:commands.org][Commands]]).  An unencrypted room the agent made is a conversation, never a control channel.
 - *Encryption is checked, not assumed.*  Asked for encryption, the channel waits (up to 30 s) for the room to reach the client and fails the call if it is not encrypted, leaving the room; such a room is never heard.
+- These terms apply only while =channels.matrix.rooms= lists rooms.  With an empty list every room the agent is in is heard under the normal rules, a created one included --- plaintext senders trusted as in any plain room, anyone in the room heard.  Use a room list on an agent that holds =rooms.create=.
 - A room the operator lists in =channels.matrix.rooms= is heard as any listed room, whoever made it.
+- A room the agent created and then refused (asked for encryption, and it was not encrypted or never confirmed) is never heard, even with an empty list.
 
 After a restart only the configured list applies again; add the room to it to keep hearing it (on the listed-room terms).
 

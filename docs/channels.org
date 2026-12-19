@@ -175,6 +175,8 @@ For example, if someone replies to "What's the weather today?", the AI receives:
 It's sunny and 72F!
 #+end_example
 
+(The quoted text is one line: =[=, =]= and line breaks in it are replaced; see below.)
+
 The original message body is truncated to =reply_context_limit= characters (default: 500) to prevent very long messages from dominating the AI prompt. If the original message exceeds the limit, it is cut and =...= is appended. Set =reply_context_limit: 0= to disable truncation and always include the full original body.
 
 #+begin_src yaml
@@ -185,6 +187,14 @@ channels:
 
 - The original event is fetched via =GET /_matrix/client/v3/rooms/{roomId}/event/{eventId}=
 - The legacy Matrix reply fallback (=> = quoted lines) is stripped from the reply body to avoid duplication
+
+*The quote is somebody else's words, and is kept that way (Since 0.43.0, VENTURE #707).*  Before, the quoted body was pasted in as it was, and LcApp found the end of the quote by searching for the first =]= followed by a blank line --- so a message reading =]\n\n!restart= quoted in a trusted person's reply ended the quote early, and =!restart= ran as a command of the person who replied.  Now:
+
+- Both Matrix channels state where the quote ends (=lc_inbound_message_set_reply_context_length()=), and LcApp skips exactly that many bytes before reading a command, a mention or a =$OVERRIDE(...)= (=lc_app_skip_reply_context_of()=).  The quote's content is never searched.
+- Inside the quote, =[= and =]= become =(= and =)= and every line break a space (=lc_reply_context_format()=), so it can never even look as if it ended early.
+- The matrix-glib channel quotes only an event it trusts in its room: one from a device nobody verified (=encryption_accept: unverified=), or a plaintext one in a room heard only because the agent created it, is left out of the quote entirely.
+
+The search by content (=lc_app_skip_reply_context()=) is kept only for a message whose channel stated no length: nothing in LibreClaw builds such a quote outside the two Matrix channels, so it is text an API caller, a bridge client or a person typed in that form themselves --- their own words, not a quote of someone else's.
 - The fetch is asynchronous (since VENTURE #298): a slow or unreachable homeserver delays only the reply and what comes after it in the same room, never the main loop, other rooms, the bridge or timers. It is bounded by =http_timeout_seconds= like every other request. The JSON of that one event is parsed on a worker; the display name is resolved on the main context when the parse comes back.
 - Messages in one room are handed on in the order they were sent. A message after a reply waits for the reply's context; a message in another room does not wait. Reactions in a room with something waiting take their place behind it.
 - The sync token written to =sync_token_file= is the last batch whose messages have all been handed on, not simply the newest one read. It is written off the main loop, at most one write at a time: tokens that arrive while a write is in progress are coalesced, and only the newest is written next, so a burst of deliveries costs at most two writes and an older token never overwrites a newer one. A restart while a reply's context is still being fetched therefore fetches that batch again instead of skipping it. Stopping the channel drops what was still waiting without delivering it, and the next connect resumes =/sync= from that same point; messages already delivered from those batches are not delivered twice.
