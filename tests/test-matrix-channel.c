@@ -29,6 +29,9 @@
 #include <glib/gstdio.h>
 #include <string.h>
 
+/* An embedded LcApp to hand messages to (VENTURE #707). */
+#include "command-gate.h"
+
 /* ========================================================================= */
 /* Helpers                                                                   */
 /* ========================================================================= */
@@ -3091,6 +3094,117 @@ test_reply_context_stop_in_flight(void)
     g_test_trap_assert_passed();
 }
 
+/* ========================================================================= */
+/* /matrix-channel/reply-context/quote (VENTURE #707)                        */
+/*                                                                           */
+/* The quoted text is somebody else's.  Before #707 it was pasted raw and    */
+/* LcApp ended the quote at the first "]\n\n" in it, so a quoted             */
+/* "]\n\n!mark" became the replier's own command.  The channel now states    */
+/* where its prefix ends and replaces what could close it; these hand the    */
+/* channel's message to a real LcApp (tests/command-gate.h).                 */
+/* ========================================================================= */
+
+#define RX707_EVIL \
+    "{\"event_id\":\"$evil\",\"sender\":\"@mallory:x\"," \
+    "\"type\":\"m.room.message\",\"content\":{\"msgtype\":\"m.text\"," \
+    "\"body\":\"]\\n\\n!mark x\"}}"
+
+/* @zach:x replies to TO with BODY (and the legacy fallback). */
+#define RX707_REPLY(ID, TO, BODY) \
+    "{\"type\":\"m.room.message\",\"event_id\":\"" ID "\",\"sender\":\"@zach:x\"," \
+    "\"content\":{\"msgtype\":\"m.text\"," \
+    "\"body\":\"> <@mallory:x> quoted\\n\\n" BODY "\"," \
+    "\"m.relates_to\":{\"m.in_reply_to\":{\"event_id\":\"" TO "\"}}}}"
+
+static void
+rx707_on_message(LcChannel *channel, LcInboundMessage *m, gpointer data)
+{
+    UNUSED(channel);
+    g_ptr_array_add(data, lc_inbound_message_copy(m));
+}
+
+/* Keeps the embedded app's files out of $HOME (the child is fresh). */
+static void
+rx707_private_home(void)
+{
+    g_autofree gchar *home = g_dir_make_tmp("lc-mc-home-XXXXXX", NULL);
+
+    g_setenv("HOME", home, TRUE);
+    g_setenv("XDG_CONFIG_HOME", home, TRUE);
+    g_setenv("XDG_DATA_HOME", home, TRUE);
+    g_setenv("XDG_STATE_HOME", home, TRUE);
+    g_setenv("XDG_CACHE_HOME", home, TRUE);
+}
+
+static void
+test_reply_quote_breakout_child(void)
+{
+    MockMatrixServer *mock;
+    g_autoptr(GPtrArray) msgs = g_ptr_array_new_with_free_func(
+        (GDestroyNotify)lc_inbound_message_free);
+    LcMatrixChannel *ch;
+    LcInboundMessage *msg;
+    GateFx *gate;
+    g_autofree gchar *homeserver = NULL;
+    const gchar *body;
+    gssize len;
+
+    /* Run only as the parent's subprocess: it changes $HOME. */
+    if (!g_test_subprocess()) {
+        g_test_skip("runs as a subprocess of quote-breakout");
+        return;
+    }
+    rx707_private_home();
+    mock = rx298_server();
+    rx298_add_event(mock, "$evil", 0, 200, RX707_EVIL);
+    rx298_add_event(mock, "$orig", 0, 200, RX298_ORIGINAL);
+    rx298_queue_sync(mock, RX298_SYNC("b2",
+        RX298_ROOM("!a:x", RX707_REPLY("$r1", "$evil", "!help") ","
+                            RX707_REPLY("$r2", "$orig", "!help"))));
+
+    homeserver = g_strdup_printf("http://127.0.0.1:%u", mock->port);
+    ch = lc_matrix_channel_new(homeserver, "@bot:x", "syt_token", FALSE);
+    g_signal_connect(ch, "message-received", G_CALLBACK(rx707_on_message),
+                     msgs);
+    lc_channel_connect_async(LC_CHANNEL(ch), NULL, NULL, NULL);
+    WAIT_UNTIL(msgs->len >= 2, 10000);
+
+    /* The quote is one line, its end stated by length. */
+    msg = g_ptr_array_index(msgs, 0);
+    body = lc_inbound_message_get_body(msg);
+    len = lc_inbound_message_get_reply_context_length(msg);
+    g_test_message("delivered: %s", body);
+    g_assert_true(g_str_has_prefix(body, "[reply to "));
+    g_assert_cmpint(len, >, 0);
+    g_assert_cmpstr(body + len, ==, "!help");
+    g_assert_null(strstr(body, "]\n\n!mark"));
+
+    /* At the command level: the replier's !help, never the quote's !mark. */
+    gate = gate_new();
+    g_assert_cmpuint(gate_deliver(gate, msg), ==, 1);
+    g_assert_false(gate_marked(gate));
+    g_assert_nonnull(strstr(gate_last_reply(gate), "!mark"));  /* !help */
+
+    /* A plain quote is still shown in full. */
+    msg = g_ptr_array_index(msgs, 1);
+    g_assert_cmpstr(lc_inbound_message_get_body(msg), ==,
+                    "[reply to @ann:x: the original]\n\n!help");
+    g_assert_cmpint(lc_inbound_message_get_reply_context_length(msg), ==,
+                    (gssize)strlen("[reply to @ann:x: the original]\n\n"));
+    gate_free(gate);
+
+    rx298_stop(ch, mock);
+}
+
+static void
+test_reply_quote_breakout(void)
+{
+    g_test_trap_subprocess("/matrix-channel/reply-context/quote-breakout/child",
+                           60 * G_USEC_PER_SEC,
+                           G_TEST_SUBPROCESS_INHERIT_STDERR);
+    g_test_trap_assert_passed();
+}
+
 /*
  * The last reference dropped (no disconnect) while the context is being
  * fetched: dispose cancels it, the cancelled callback frees its item
@@ -5861,6 +5975,10 @@ main(int argc, char *argv[])
                     test_reply_context_room_order);
     g_test_add_func("/matrix-channel/reply-context/room-order/child",
                     test_reply_context_room_order_child);
+    g_test_add_func("/matrix-channel/reply-context/quote-breakout",
+                    test_reply_quote_breakout);
+    g_test_add_func("/matrix-channel/reply-context/quote-breakout/child",
+                    test_reply_quote_breakout_child);
     g_test_add_func("/matrix-channel/reply-context/fetch-failure-strips",
                     test_reply_context_fetch_failure);
     g_test_add_func("/matrix-channel/reply-context/fetch-failure-strips/child",

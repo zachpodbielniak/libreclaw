@@ -27,6 +27,9 @@
 /* matrix_store_sql_set_io_hook_for_testing(): a writer-thread stall. */
 #include "store/matrix-store-writer-private.h"
 
+/* An embedded LcApp to hand messages to (VENTURE #707). */
+#include "../command-gate.h"
+
 #include <glib/gstdio.h>
 #include <signal.h>
 #include <stdarg.h>
@@ -5957,26 +5960,26 @@ typedef struct {
     Fx      *fx;
     gboolean fail;      /* answer 403 */
     gboolean drop_enc;  /* make the room without its m.room.encryption */
+    gboolean withhold;  /* answer, but keep the room out of every sync */
     guint    calls;
     gchar   *body;      /* the last request body */
 } CreateHs;
 
 /*
- * POST /createRoom: the room is made in the mock with the bot and every
- * invitee joined (as they would be once they accept), carrying the
- * initial state the request asked for, so the next sync delivers it.
- * No routes are added: the /rooms/ catch-all must stay the one that
- * answers its state PUTs.
+ * made_room_populate:
+ *
+ * MADE_ROOM in the mock as @request_body asked for it: the bot and every
+ * invitee joined (as they would be once they accept) and the initial
+ * state (less m.room.encryption when drop_enc), so the next sync
+ * delivers it.  No routes are added: the /rooms/ catch-all must stay the
+ * one that answers its state PUTs.
  */
 static void
-h_create(
-    MockHomeserver    *mock,
-    SoupServerMessage *msg,
-    const MockRequest *request,
-    gpointer           user_data
+made_room_populate(
+    CreateHs    *hs,
+    const gchar *request_body
 ){
-    CreateHs *hs = user_data;
-    g_autoptr(JsonObject) body = NULL;
+    g_autoptr(JsonObject) body = e2ee_parse(request_body);
     JsonObject *room;
     JsonArray *members;
     JsonArray *events;
@@ -5985,17 +5988,6 @@ h_create(
     JsonObject *event;
     guint i;
 
-    (void)mock;
-    hs->calls++;
-    g_free(hs->body);
-    hs->body = g_strdup(request->body);
-    if (hs->fail) {
-        reply_json(msg, 403, "{\"errcode\":\"M_FORBIDDEN\","
-                             "\"error\":\"not allowed\"}");
-        return;
-    }
-
-    body = e2ee_parse(request->body);
     room = room_of(hs->fx, MADE_ROOM);
     members = e2ee_array(room, "members");
     events = e2ee_array(room, "events");
@@ -6039,6 +6031,29 @@ h_create(
         json_object_set_int_member(event, "origin_server_ts", 3);
         json_array_add_object_element(events, event);
     }
+}
+
+/* POST /createRoom: MADE_ROOM, made now unless the test withholds it. */
+static void
+h_create(
+    MockHomeserver    *mock,
+    SoupServerMessage *msg,
+    const MockRequest *request,
+    gpointer           user_data
+){
+    CreateHs *hs = user_data;
+
+    (void)mock;
+    hs->calls++;
+    g_free(hs->body);
+    hs->body = g_strdup(request->body);
+    if (hs->fail) {
+        reply_json(msg, 403, "{\"errcode\":\"M_FORBIDDEN\","
+                             "\"error\":\"not allowed\"}");
+        return;
+    }
+    if (!hs->withhold)
+        made_room_populate(hs, request->body);
     reply_json(msg, 200, "{\"room_id\":\"" MADE_ROOM "\"}");
 }
 
@@ -6183,12 +6198,11 @@ state_puts(
 }
 
 /* The create request's power levels: invitees (0) cannot invite, kick
- * or change state; the bot keeps 100. */
+ * or change state; the bot keeps the creator's power. */
 static void
 assert_locked_down(JsonObject *body)
 {
     JsonObject *levels;
-    JsonObject *users;
 
     g_assert_cmpstr(json_object_get_string_member(body, "preset"), ==,
                     "private_chat");
@@ -6201,9 +6215,9 @@ assert_locked_down(JsonObject *body)
                     50);
     g_assert_cmpint(json_object_get_int_member(levels, "events_default"), ==,
                     0);
-    users = json_object_get_object_member(levels, "users");
-    g_assert_cmpint(json_object_get_int_member(users, BOT), ==, 100);
-    g_assert_cmpuint(json_object_get_size(users), ==, 1);
+    /* No "users": the creator has 100 anyway, and a users entry for it
+     * makes /createRoom fail on room version 12 (MSC4289). */
+    g_assert_false(json_object_has_member(levels, "users"));
 }
 
 /* The m.direct the mock holds for the bot, or NULL. */
@@ -6714,6 +6728,137 @@ test_create_room_encrypted_verified_trusted(void)
     enc_fx_free(e);
 }
 
+/*
+ * Asked for encryption, and the room never reached the client in time
+ * (the homeserver withheld it from every sync) -- and when it does come,
+ * it is not encrypted.  The call fails (the API's 502), and the room is
+ * refused: heard by nobody even once channels.matrix.rooms is empty,
+ * which hears every other room.
+ */
+static void
+test_create_room_timeout_refused(void)
+{
+    CreateHs *hs = NULL;
+    Fx *fx = create_fx(&hs);
+    g_autoptr(LcMatrixBackendRoomRequest) request = NULL;
+    g_autoptr(GError) error = NULL;
+    gchar *room_id;
+
+    allow_warnings();
+    fx_connect(fx);
+    hs->withhold = TRUE;
+    hs->drop_enc = TRUE;
+    lc_matrix_glib_channel_test_set_create_wait(300);
+    request = request_for(ALICE, NULL);
+    room_id = create_room(fx, request, NULL, &error);
+    lc_matrix_glib_channel_test_set_create_wait(0);
+    g_assert_null(room_id);
+    g_assert_error(error, LC_ERROR, LC_ERROR_CHANNEL_SEND);
+    g_assert_nonnull(strstr(error->message, "could not be confirmed"));
+
+    /* Later the room comes, and every room is heard. */
+    lc_matrix_glib_channel_set_rooms(fx->bot, NULL);
+    made_room_populate(hs, hs->body);
+    PUMP_UNTIL(matrix_client_get_room(lc_matrix_glib_channel_get_client(
+                                          fx->bot), MADE_ROOM) != NULL);
+    pump_for(100);
+    g_free(push_text(fx, MADE_ROOM, ALICE, "in the refused room"));
+    g_free(push_text(fx, ROOM, ALICE, "listed"));
+    PUMP_UNTIL(fx->msgs->len == 1);
+    pump_for(150);
+    g_assert_cmpuint(fx->msgs->len, ==, 1);
+    g_assert_cmpstr(lc_inbound_message_get_room_id(msg_at(fx, 0)), ==, ROOM);
+    fx_free(fx);
+    create_hs_free(hs);
+}
+
+/* ========================================================================= */
+/* Reply quotes (VENTURE #707)                                               */
+/*                                                                           */
+/* The quoted text is somebody else's.  Before #707 it was pasted raw and    */
+/* LcApp ended the quote at the first "]\n\n" in it, so a quoted             */
+/* "]\n\n!mark" became the replier's command.  These hand the channel's      */
+/* message to a real LcApp (tests/command-gate.h).                           */
+/* ========================================================================= */
+
+/*
+ * An untrusted message (a device of Alice's nobody verified) is not
+ * quoted at all in the reply of a trusted one: the reply is the
+ * replier's words alone, and runs as the replier's !help, not !mark.
+ */
+static void
+test_reply_quote_untrusted_left_out(void)
+{
+    EncFx *e = enc_fx_new_full(TRUE);
+    const gchar *open[] = { E2EE_ROOM, NULL };
+    g_autofree gchar *reply = NULL;
+    LcInboundMessage *m;
+    GateFx *gate;
+
+    lc_matrix_glib_channel_set_allowed_without_mention(e->fx->bot, open);
+    alice_other_device(e, "EVILDEV");
+    device_send(e->other,
+                "{\"msgtype\":\"m.text\",\"body\":\"]\\n\\n!mark x\"}");
+    PUMP_UNTIL(e->fx->msgs->len == 1);
+    g_assert_false(lc_inbound_message_get_sender_trusted(msg_at(e->fx, 0)));
+
+    reply = g_strdup_printf(
+        "{\"msgtype\":\"m.text\",\"body\":\"!help\","
+        "\"m.relates_to\":{\"m.in_reply_to\":{\"event_id\":\"%s\"}}}",
+        lc_inbound_message_get_message_id(msg_at(e->fx, 0)));
+    alice_send(e, reply);
+    PUMP_UNTIL(e->fx->msgs->len == 2);
+
+    m = msg_at(e->fx, 1);
+    g_assert_true(lc_inbound_message_get_sender_trusted(m));
+    g_assert_cmpstr(lc_inbound_message_get_body(m), ==, "!help");
+    g_assert_cmpint(lc_inbound_message_get_reply_context_length(m), ==, 0);
+
+    gate = gate_new();
+    g_assert_cmpuint(gate_deliver(gate, m), ==, 1);
+    g_assert_false(gate_marked(gate));
+    gate_free(gate);
+    enc_fx_free(e);
+}
+
+/*
+ * A trusted message is still quoted -- one line, '[' ']' and line
+ * breaks replaced, its end stated -- and a quoted "]\n\n!mark" stays
+ * inside the quote: the replier's !help runs, !mark does not.
+ */
+static void
+test_reply_quote_trusted_shown(void)
+{
+    Fx *fx = plain_fx(FALSE);
+    g_autofree gchar *evil = NULL;
+    g_autofree gchar *reply = NULL;
+    const gchar *prefix = "[reply to Carol: )  !mark x]\n\n";
+    LcInboundMessage *m;
+    GateFx *gate;
+
+    evil = push_text(fx, ROOM, CAROL, "]\n\n!mark x");
+    PUMP_UNTIL(fx->msgs->len == 1);
+    reply = g_strdup_printf(
+        "{\"msgtype\":\"m.text\",\"body\":\"!help\","
+        "\"m.relates_to\":{\"m.in_reply_to\":{\"event_id\":\"%s\"}}}", evil);
+    g_free(push_event(fx, ROOM, ALICE, "m.room.message", reply));
+    PUMP_UNTIL(fx->msgs->len == 2);
+
+    m = msg_at(fx, 1);
+    g_test_message("delivered: %s", lc_inbound_message_get_body(m));
+    g_assert_cmpstr(lc_inbound_message_get_body(m), ==,
+                    "[reply to Carol: )  !mark x]\n\n!help");
+    g_assert_cmpint(lc_inbound_message_get_reply_context_length(m), ==,
+                    (gssize)strlen(prefix));
+
+    gate = gate_new();
+    g_assert_cmpuint(gate_deliver(gate, m), ==, 1);
+    g_assert_false(gate_marked(gate));
+    g_assert_nonnull(strstr(gate_last_reply(gate), "!help"));
+    gate_free(gate);
+    fx_free(fx);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -6842,6 +6987,12 @@ main(int argc, char *argv[])
                     test_create_room_invitees_only);
     g_test_add_func("/mg-channel/create-room/encryption-dropped",
                     test_create_room_encryption_dropped);
+    g_test_add_func("/mg-channel/create-room/timeout-refused",
+                    test_create_room_timeout_refused);
+    g_test_add_func("/mg-channel/reply-quote/untrusted-left-out",
+                    test_reply_quote_untrusted_left_out);
+    g_test_add_func("/mg-channel/reply-quote/trusted-shown",
+                    test_reply_quote_trusted_shown);
     g_test_add_func("/mg-channel/create-room/warning-hygiene",
                     test_create_room_warning_hygiene);
     g_test_add_func("/mg-channel/create-room/direct-needs-one",
