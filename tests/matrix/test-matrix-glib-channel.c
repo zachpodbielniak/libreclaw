@@ -6568,6 +6568,31 @@ asked_to_leave(Fx *fx)
 }
 
 /*
+ * Whether the bot has sent POST /rooms/@room_id/leave.  The mock may
+ * record the path escaped or decoded, so either form counts.
+ */
+static gboolean
+asked_to_leave_room(
+    Fx          *fx,
+    const gchar *room_id
+){
+    g_autofree gchar *escaped = g_uri_escape_string(room_id, NULL, FALSE);
+    g_autofree gchar *suffix = g_strdup_printf("/rooms/%s/leave", escaped);
+    g_autofree gchar *raw = g_strdup_printf("/rooms/%s/leave", room_id);
+    guint i;
+
+    for (i = 0; i < fx->server->mock->requests->len; i++) {
+        MockRequest *r = g_ptr_array_index(fx->server->mock->requests, i);
+
+        if (g_strcmp0(r->method, "POST") == 0 &&
+            (g_str_has_suffix(r->path, suffix) ||
+             g_str_has_suffix(r->path, raw)))
+            return TRUE;
+    }
+    return FALSE;
+}
+
+/*
  * Asked for encryption and the homeserver made the room without it (it
  * dropped the m.room.encryption it was sent): the call fails, the agent
  * leaves the room, and nobody in it is heard.
@@ -6755,6 +6780,10 @@ test_create_room_timeout_refused(void)
     g_assert_null(room_id);
     g_assert_error(error, LC_ERROR, LC_ERROR_CHANNEL_SEND);
     g_assert_nonnull(strstr(error->message, "could not be confirmed"));
+
+    /* It left the room it never saw, by id. */
+    PUMP_UNTIL(asked_to_leave(fx));
+    g_assert_true(asked_to_leave_room(fx, MADE_ROOM));
 
     /* Later the room comes, and every room is heard. */
     lc_matrix_glib_channel_set_rooms(fx->bot, NULL);
