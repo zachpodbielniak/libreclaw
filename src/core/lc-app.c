@@ -2519,18 +2519,48 @@ on_migrate_saved(GObject *source, GAsyncResult *result, gpointer data)
                                          on_migrate_rename_done, self);
 }
 
+/* A weak reference to @self on the heap, for a callback that may outlive
+ * the app; the callback clears and frees it. */
+static GWeakRef *
+app_weak_ref_new(LcApp *self)
+{
+    GWeakRef *ref = g_new0(GWeakRef, 1);
+
+    g_weak_ref_init(ref, self);
+    return ref;
+}
+
 static void
 on_sessions_startup_loaded(GObject *source, GAsyncResult *result, gpointer data)
 {
-    LcApp            *self = (LcApp *)data;
+    GWeakRef         *app_ref = (GWeakRef *)data;
+    g_autoptr(LcApp)  app = (LcApp *)g_weak_ref_get(app_ref);
+    LcApp            *self = app;
     LcSessionManager *mgr = LC_SESSION_MANAGER(source);
     GError           *error = NULL;
     gboolean          from_yaml = FALSE;
     gboolean          migrate_failed = FALSE;
     gboolean          ok;
 
+    g_weak_ref_clear(app_ref);
+    g_free(app_ref);
+
     ok = lc_session_manager_startup_load_finish(mgr, result, &from_yaml,
                                                 &migrate_failed, &error);
+
+    /*
+     * The load runs on a worker and the task keeps the session manager
+     * alive, not the app: an app stopped and freed while it ran (a
+     * quick embedded start and stop, as the test fixtures do) was read
+     * here after its free -- a heap-use-after-free under ASan in
+     * test-sender-trust.  Gone, or no longer this manager's app: the
+     * result is dropped.
+     */
+    if (self == NULL || self->session_manager != mgr) {
+        g_clear_error(&error);
+        return;
+    }
+
     if (!ok) {
         if (migrate_failed)
             g_warning("Session migration load failed: %s",
@@ -2585,7 +2615,7 @@ app_schedule_session_load(LcApp *self, const gchar *persist_dir, gboolean migrat
                                           migrate,
                                           NULL,
                                           on_sessions_startup_loaded,
-                                          self);
+                                          app_weak_ref_new(self));
 }
 
 /*
