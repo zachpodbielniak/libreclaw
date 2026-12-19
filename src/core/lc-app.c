@@ -6096,6 +6096,22 @@ lc_app_test_add_command_plugin(
     return TRUE;
 }
 
+gboolean
+lc_app_test_add_filter_plugin(
+    LcApp    *self,
+    LcPlugin *plugin
+){
+    g_return_val_if_fail(LC_IS_APP(self), FALSE);
+    g_return_val_if_fail(LC_IS_MESSAGE_FILTER(plugin), FALSE);
+
+    if (self->plugin_manager == NULL)
+        return FALSE;
+
+    g_ptr_array_add(lc_plugin_manager_get_filter_plugins(
+                        self->plugin_manager), plugin);
+    return TRUE;
+}
+
 LcConfig *
 lc_app_get_config(LcApp *self)
 {
@@ -8251,8 +8267,26 @@ process_msg_after_hooks(
                         return;
                     }
 
-                    response = lc_command_handler_handle_command(
-                        handler, (LcInboundMessage *)check_msg);
+                    /*
+                     * The handler sees the text it matched: the sender's
+                     * own, from its prefix on (#714).  It was handed
+                     * check_msg, so a handler reading its arguments from
+                     * the body read a reply quote or a pre_receive hook's
+                     * output in front of them.  Derived from the channel's
+                     * message, so trust, attachments and the rest ride
+                     * along; nothing of the new body is a quote.
+                     */
+                    {
+                        g_autoptr(LcInboundMessage) own = NULL;
+
+                        own = lc_inbound_message_with_body(msg, cmd_body);
+                        if (lc_inbound_message_get_reply_context_length(
+                                own) >= 0)
+                            lc_inbound_message_set_reply_context_length(
+                                own, 0);
+                        response = lc_command_handler_handle_command(
+                            handler, own);
+                    }
                     if (response != NULL) {
                         lc_channel_send_message_async(channel, response,
                                                       NULL, NULL, NULL);
@@ -9776,12 +9810,35 @@ process_msg_after_post_receive(
              * keeps the directive (it is only text).
              */
             if (overrides != NULL) {
-                GHashTable *now;
+                GHashTable       *now;
+                g_autofree gchar *directive = NULL;
+                const gchar      *start;
 
                 now = lc_app_parse_message_override(effective_body,
                                                     &stripped_body);
                 if (now != NULL)
                     g_hash_table_unref(now);
+
+                /*
+                 * Narrowing only (#714): the directive is decided on the
+                 * sender's own text, so a filter plugin or a podomation
+                 * MODIFY that took it out of the body could no longer
+                 * stop it (since #711).  When the body as it is now no
+                 * longer holds the very directive the sender wrote, it
+                 * is not applied.  A rewrite can never add one: what is
+                 * applied is still only what the sender wrote.
+                 */
+                start = strstr(own_effective, "$OVERRIDE(");
+                directive = g_strndup(start,
+                                      (gsize)(strchr(start, ')') - start) + 1);
+                if (strstr(raw_body, directive) == NULL) {
+                    g_info("$OVERRIDE not applied: a filter removed it "
+                           "from the text ('%s')",
+                           lc_inbound_message_get_sender_id(filtered_msg));
+                    g_hash_table_unref(overrides);
+                    overrides = NULL;
+                    g_clear_pointer(&stripped_body, g_free);
+                }
             }
         } else {
             overrides = NULL;

@@ -43,6 +43,18 @@ LcAudioManager *lc_app_peek_audio_manager(LcApp *self);
 gboolean lc_app_test_add_command_plugin(LcApp    *self,
                                         LcPlugin *plugin);
 
+/*
+ * lc_app_test_add_filter_plugin:
+ * @self: an #LcApp started with plugins enabled
+ * @plugin: an #LcPlugin implementing #LcMessageFilter (borrowed, as above)
+ *
+ * Test seam (VENTURE #714): adds an in-process inbound filter as if the
+ * plugin manager had loaded it.  Returns FALSE (and adds nothing) when
+ * the app has no plugin manager.  Main thread only.
+ */
+gboolean lc_app_test_add_filter_plugin(LcApp    *self,
+                                       LcPlugin *plugin);
+
 #endif /* __GI_SCANNER__ */
 
 G_END_DECLS

@@ -249,11 +249,13 @@ test_full_round_trip (void)
     }
     lc_bridge_server_set_api_keys (srv, keys);
 
-    /* LcBridgeServer doesn't expose its ephemeral port via a getter
-     * in 0.21.0; pick a deterministic high port for the test. */
-    port = 47733;
+    /* Port 0, read back: a fixed port failed in TIME_WAIT right after a
+     * previous run (VENTURE #714). */
+    port = 0;
     g_assert_true (lc_bridge_server_start (srv, "127.0.0.1", port, &error));
     g_assert_no_error (error);
+    port = lc_bridge_server_get_port (srv);
+    g_assert_cmpuint (port, !=, 0);
 
     sctx = server_ctx_new (mctx);
     g_signal_connect (mgr, "channel-registered",
@@ -415,7 +417,7 @@ test_auth_failure_drops_connection (void)
     g_autoptr(GPtrArray) keys = NULL;
     ClientCtx *cctx;
     g_autofree gchar *url = NULL;
-    guint port = 47734;
+    guint port = 0;  /* ephemeral, read back after start (#714) */
 
     g_main_context_push_thread_default (mctx);
 
@@ -434,6 +436,8 @@ test_auth_failure_drops_connection (void)
     lc_bridge_server_set_api_keys (srv, keys);
     g_assert_true (lc_bridge_server_start (srv, "127.0.0.1", port, &error));
     g_assert_no_error (error);
+    port = lc_bridge_server_get_port (srv);
+    g_assert_cmpuint (port, !=, 0);
 
     mcp_srv = mcp_server_new ("ae", "1");
     echo    = mcp_tool_new ("echo", "echo");
@@ -504,7 +508,7 @@ test_tool_registry_lists_live_tools (void)
     ClientCtx *cctx;
     ServerCtx *sctx;
     g_autofree gchar *url = NULL;
-    guint port = 47735;
+    guint port = 0;  /* ephemeral, read back after start (#714) */
     ToolsListResult res = { NULL, NULL, FALSE };
 
     g_main_context_push_thread_default (mctx);
@@ -522,6 +526,8 @@ test_tool_registry_lists_live_tools (void)
     lc_bridge_server_set_api_keys (srv, keys);
     g_assert_true (lc_bridge_server_start (srv, "127.0.0.1", port, &error));
     g_assert_no_error (error);
+    port = lc_bridge_server_get_port (srv);
+    g_assert_cmpuint (port, !=, 0);
 
     mcp_srv   = mcp_server_new ("list-test", "1.0");
     echo_tool = mcp_tool_new ("echo", "echo back");
@@ -618,7 +624,7 @@ test_local_user_id_propagates_as_sender (void)
     ClientCtx *cctx;
     ServerCtx *sctx;
     g_autofree gchar *url = NULL;
-    guint port = 47745;
+    guint port = 0;  /* ephemeral, read back after start (#714) */
     LcInboundMessage *received;
 
     g_main_context_push_thread_default (mctx);
@@ -636,6 +642,8 @@ test_local_user_id_propagates_as_sender (void)
     lc_bridge_server_set_api_keys (srv, keys);
     g_assert_true (lc_bridge_server_start (srv, "127.0.0.1", port, &error));
     g_assert_no_error (error);
+    port = lc_bridge_server_get_port (srv);
+    g_assert_cmpuint (port, !=, 0);
 
     cli = lc_bridge_client_new (mctx);
     url = g_strdup_printf ("ws://127.0.0.1:%u/api/v1/bridge", port);
@@ -694,7 +702,7 @@ test_no_local_user_id_falls_back_to_bridge_id (void)
     ClientCtx *cctx;
     ServerCtx *sctx;
     g_autofree gchar *url = NULL;
-    guint port = 47746;
+    guint port = 0;  /* ephemeral, read back after start (#714) */
     LcInboundMessage *received;
     const gchar *sender;
 
@@ -711,6 +719,8 @@ test_no_local_user_id_falls_back_to_bridge_id (void)
     lc_bridge_server_set_api_keys (srv, keys);
     g_assert_true (lc_bridge_server_start (srv, "127.0.0.1", port, &error));
     g_assert_no_error (error);
+    port = lc_bridge_server_get_port (srv);
+    g_assert_cmpuint (port, !=, 0);
 
     cli = lc_bridge_client_new (mctx);
     url = g_strdup_printf ("ws://127.0.0.1:%u/api/v1/bridge", port);
@@ -849,7 +859,7 @@ test_handshake_once_per_connection (void)
     g_autofree gchar *url = NULL;
     ServerCtx *sctx;
     ClientCtx *cctx;
-    guint port = 47747;
+    guint port = 0;  /* ephemeral, read back after start (#714) */
     guint inits = 0;
 
     g_main_context_push_thread_default (mctx);
@@ -866,6 +876,8 @@ test_handshake_once_per_connection (void)
     lc_bridge_server_set_api_keys (srv, keys);
     g_assert_true (lc_bridge_server_start (srv, "127.0.0.1", port, &error));
     g_assert_no_error (error);
+    port = lc_bridge_server_get_port (srv);
+    g_assert_cmpuint (port, !=, 0);
 
     sctx = server_ctx_new (mctx);
     g_signal_connect (mgr, "channel-registered",

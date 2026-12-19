@@ -39,6 +39,8 @@ static gchar *test_dir;
 static guint override_applied_trusted;
 static guint override_applied_untrusted;
 static guint override_ignored;
+static guint override_applied_filtered;   /* voice='filtered-voice' */
+static guint override_filter_removed;     /* "not applied: a filter" */
 
 /* The handler GTest installed, which trust_log_handler() hands on to. */
 static GLogFunc test_default_handler;
@@ -69,6 +71,10 @@ trust_log_handler(
 			override_applied_untrusted++;
 		if (strstr(message, "$OVERRIDE ignored") != NULL)
 			override_ignored++;
+		if (strstr(message, "$OVERRIDE: voice='filtered-voice'") != NULL)
+			override_applied_filtered++;
+		if (strstr(message, "$OVERRIDE not applied: a filter") != NULL)
+			override_filter_removed++;
 	}
 	test_default_handler(log_domain, log_level, message, test_default_data);
 }
@@ -213,6 +219,7 @@ struct _TestCmdPlugin
 	gchar    *prefix;
 	gboolean  open;
 	guint     runs;
+	gchar    *last_body;   /* the body the handler was given (#714) */
 };
 
 static void test_cmd_plugin_iface_init(LcCommandHandlerInterface *iface);
@@ -243,6 +250,8 @@ cmd_plugin_handle(
 	g_autofree gchar *body = g_strdup_printf("%s ran", self->prefix);
 
 	self->runs++;
+	g_free(self->last_body);
+	self->last_body = g_strdup(lc_inbound_message_get_body(msg));
 	return lc_outbound_message_new(lc_inbound_message_get_channel_id(msg),
 	                               lc_inbound_message_get_room_id(msg),
 	                               NULL, body, NULL, NULL);
@@ -266,6 +275,7 @@ static void
 test_cmd_plugin_finalize(GObject *object)
 {
 	g_free(TEST_CMD_PLUGIN(object)->prefix);
+	g_free(TEST_CMD_PLUGIN(object)->last_body);
 	G_OBJECT_CLASS(test_cmd_plugin_parent_class)->finalize(object);
 }
 
@@ -292,6 +302,70 @@ cmd_plugin_new(
 	self->prefix = g_strdup(prefix);
 	self->open = open;
 	return self;
+}
+
+/* ── An inbound filter that takes every $OVERRIDE(...) out (#714) ── */
+
+#define TEST_TYPE_STRIP_FILTER (test_strip_filter_get_type())
+G_DECLARE_FINAL_TYPE(TestStripFilter, test_strip_filter, TEST, STRIP_FILTER,
+                     LcPlugin)
+
+struct _TestStripFilter
+{
+	LcPlugin parent_instance;
+};
+
+static void test_strip_filter_iface_init(LcMessageFilterInterface *iface);
+
+G_DEFINE_FINAL_TYPE_WITH_CODE(TestStripFilter, test_strip_filter,
+	LC_TYPE_PLUGIN,
+	G_IMPLEMENT_INTERFACE(LC_TYPE_MESSAGE_FILTER,
+	                      test_strip_filter_iface_init))
+
+static const gchar *
+strip_filter_get_name(LcPlugin *plugin)
+{
+	(void)plugin;
+	return "Strip $OVERRIDE";
+}
+
+static LcInboundMessage *
+strip_filter_inbound(
+	LcMessageFilter        *filter,
+	const LcInboundMessage *msg
+){
+	const gchar *body = lc_inbound_message_get_body(msg);
+	const gchar *start = strstr(body, "$OVERRIDE(");
+	g_autofree gchar *rest = NULL;
+
+	(void)filter;
+	if (start == NULL || strchr(start, ')') == NULL)
+		return lc_inbound_message_copy(msg);
+	rest = g_strconcat("", strchr(start, ')') + 1, NULL);
+	{
+		g_autofree gchar *head = g_strndup(body, (gsize)(start - body));
+		g_autofree gchar *now = g_strconcat(head, rest, NULL);
+
+		return lc_inbound_message_with_body(msg, now);
+	}
+}
+
+static void
+test_strip_filter_iface_init(LcMessageFilterInterface *iface)
+{
+	iface->filter_inbound = strip_filter_inbound;
+}
+
+static void
+test_strip_filter_class_init(TestStripFilterClass *klass)
+{
+	LC_PLUGIN_CLASS(klass)->get_name = strip_filter_get_name;
+}
+
+static void
+test_strip_filter_init(TestStripFilter *self)
+{
+	(void)self;
 }
 
 /* ── Loop helpers ────────────────────────────────────────────────── */
@@ -696,6 +770,87 @@ test_override(void)
 }
 
 /*
+ * VENTURE #714: since #711 a directive is decided on the sender's own
+ * text, so an inbound filter that takes it out of the body could no
+ * longer stop it.  It does again, narrowing only: with the filter, the
+ * trusted sender's $OVERRIDE is not applied (and the app says why);
+ * without one it is.
+ */
+static void
+test_override_filter_removed(void)
+{
+	AppFx fx = { NULL, NULL };
+	g_autoptr(TestStripFilter) strip = g_object_new(TEST_TYPE_STRIP_FILTER,
+	                                               NULL);
+	LcInboundMessage *msg;
+
+	g_log_set_always_fatal(G_LOG_FATAL_MASK | G_LOG_LEVEL_CRITICAL);
+	override_applied_filtered = 0;
+	override_filter_removed = 0;
+
+	app_fx_init(&fx);
+	g_assert_true(lc_app_test_add_filter_plugin(fx.app, LC_PLUGIN(strip)));
+	msg = lc_inbound_message_new("trustfake", OWNER, "Zach", "!room:x",
+	                             NULL, "$OVERRIDE(voice=filtered-voice) hi",
+	                             0);
+	g_signal_emit_by_name(fx.channel, "message-received", msg);
+	lc_inbound_message_free(msg);
+	PUMP_UNTIL(override_filter_removed == 1);
+	pump_for(200);
+	g_assert_cmpuint(override_applied_filtered, ==, 0);
+	app_fx_clear(&fx);
+
+	/* The same message with no filter: applied. */
+	app_fx_init(&fx);
+	msg = lc_inbound_message_new("trustfake", OWNER, "Zach", "!room:x",
+	                             NULL, "$OVERRIDE(voice=filtered-voice) hi",
+	                             0);
+	g_signal_emit_by_name(fx.channel, "message-received", msg);
+	lc_inbound_message_free(msg);
+	PUMP_UNTIL(override_applied_filtered == 1);
+	g_assert_cmpuint(override_filter_removed, ==, 1);
+	pump_for(300);
+	app_fx_clear(&fx);
+	/* Warnings stay non-fatal: see main(). */
+}
+
+/*
+ * VENTURE #714: a plugin command handler is given the text it matched,
+ * the sender's own from its prefix on -- not the reply quote in front of
+ * it, nor a pre_receive hook's output.
+ */
+static void
+test_plugin_command_own_body(void)
+{
+	AppFx fx = { NULL, NULL };
+	g_autoptr(TestCmdPlugin) echo = cmd_plugin_new("!echo", FALSE);
+	static const gchar quote[] = "[reply to x: quoted words]\n\n";
+	g_autofree gchar *body = g_strconcat(quote, "!echo hi there", NULL);
+	LcInboundMessage *msg;
+	guint before;
+
+	g_log_set_always_fatal(G_LOG_FATAL_MASK | G_LOG_LEVEL_CRITICAL);
+	app_fx_init_with(&fx,
+		"hooks:\n"
+		"  enabled: true\n"
+		"  pre_receive:\n"
+		"    - \"echo hooked\"\n");
+	g_assert_true(lc_app_test_add_command_plugin(fx.app, LC_PLUGIN(echo)));
+
+	before = fx.channel->sent->len;
+	msg = lc_inbound_message_new("trustfake", OWNER, "Zach", "!room:x",
+	                             NULL, body, 0);
+	lc_inbound_message_set_reply_context_length(msg, strlen(quote));
+	g_signal_emit_by_name(fx.channel, "message-received", msg);
+	lc_inbound_message_free(msg);
+	PUMP_UNTIL(fx.channel->sent->len > before);
+
+	g_assert_cmpuint(echo->runs, ==, 1);
+	g_assert_cmpstr(echo->last_body, ==, "!echo hi there");
+	app_fx_clear(&fx);
+}
+
+/*
  * The reply quote ends where the channel says (VENTURE #707), never at
  * the first "]\n\n" inside it: a stated length wins over the content,
  * copies keep it, a rewritten body keeps it only while the prefix is
@@ -980,6 +1135,12 @@ main(int argc, char *argv[])
 	                test_reply_quote_command);
 	g_test_add_func("/sender-trust/reply-quote-command-hook",
 	                test_reply_quote_command_hook);
+	/* Last, and without fatal warnings: the turns these start have no AI
+	 * behind them, and one may fail after its test has ended. */
+	g_test_add_func("/sender-trust/override-filter-removed",
+	                test_override_filter_removed);
+	g_test_add_func("/sender-trust/plugin-command-own-body",
+	                test_plugin_command_own_body);
 
 	return g_test_run();
 }

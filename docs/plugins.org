@@ -225,6 +225,9 @@ This ID is used for:
 - Logging and diagnostics
 - Internal tracking
 
+*** What a Command Handler Is Given (Since 0.43.1)
+=handle_command= gets the text it matched: the sender's own, from the prefix on --- =lc_inbound_message_get_body()= is ="!ping a b"= even when the sender replied to a message (the reply quote is not part of it) or a =pre_receive= hook prepended its output (VENTURE #714; it used to be handed the rewritten message, quote and hook output first).  Everything else --- sender, room, trust, attachments --- is the channel's message.
+
 *** Plugin Lifecycle
 1. *Load*: =g_module_open()= with =G_MODULE_BIND_LOCAL=
 2. *Resolve*: Find =lc_plugin_register= symbol
@@ -309,6 +312,7 @@ G_DEFINE_TYPE_WITH_CODE(
 
 *** Filter Rules
 - *Inbound filters* run after command handler checks, before the AI session. Returning =NULL= drops the message (AI never sees it). Returning a modified copy replaces the message.
+- *A filter can stop a =$OVERRIDE(...)=, never start one* (Since 0.43.1, VENTURE #714).  Directives are read from the sender's own text as the channel gave it (VENTURE #711), so a rewrite cannot add one; a filter that takes the directive out of the body stops it from being applied.  Commands are decided before filters run, so a filter cannot stop or start one --- only dropping the message does.
 - *Outbound filters* run after the AI responds, before sending to the channel. Returning =NULL= suppresses the response.
 - *Priority*: Lower value = earlier in the chain. Default is 100. Two filters with the same priority have undefined relative order.
 
