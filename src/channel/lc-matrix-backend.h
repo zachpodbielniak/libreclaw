@@ -154,8 +154,9 @@ lc_matrix_backend_room_request_unref(LcMatrixBackendRoomRequest *self);
  * @error: return location for a #GError
  *
  * Sets the room name: 1..%LC_MATRIX_ROOM_MAX_NAME_LEN bytes of UTF-8
- * without control characters (%G_IO_ERROR_INVALID_ARGUMENT otherwise;
- * nothing changes).
+ * without control characters, bidirectional overrides or isolates
+ * (U+202A-202E, U+2066-2069) or zero-width characters (U+200B-200F,
+ * U+FEFF) (%G_IO_ERROR_INVALID_ARGUMENT otherwise; nothing changes).
  *
  * Returns: %TRUE on success
  *
@@ -175,8 +176,9 @@ lc_matrix_backend_room_request_set_name(
  * @error: return location for a #GError
  *
  * Sets the topic: 1..%LC_MATRIX_ROOM_MAX_TOPIC_LEN bytes of UTF-8
- * without control characters other than newline and tab
- * (%G_IO_ERROR_INVALID_ARGUMENT otherwise; nothing changes).
+ * without control characters other than newline and tab, and without
+ * the bidi or zero-width characters lc_matrix_backend_room_request_set_name()
+ * refuses (%G_IO_ERROR_INVALID_ARGUMENT otherwise; nothing changes).
  *
  * Returns: %TRUE on success
  *
@@ -209,9 +211,11 @@ lc_matrix_backend_room_request_set_encrypted(
  * @self: an #LcMatrixBackendRoomRequest
  * @is_direct: whether the room is a direct chat
  *
- * A direct chat is created with the `trusted_private_chat` preset and
- * `is_direct` on its invites, and is recorded in the account's
- * `m.direct` under every invitee.
+ * A direct chat has exactly one invitee (the channel and the REST API
+ * refuse any other count), carries `is_direct` on its invite and is
+ * recorded in the account's `m.direct` under that invitee.  Its preset
+ * and power levels are any room's: the invitee is not given the
+ * creator's power.
  *
  * Since: 0.43.0
  */

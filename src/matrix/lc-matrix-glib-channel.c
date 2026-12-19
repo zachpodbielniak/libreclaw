@@ -169,8 +169,10 @@ struct _LcMatrixGlibChannel
     GCancellable        *inbound_cancellable;
     guint                inbound_epoch;
 
-    /* Rooms this channel created (VENTURE #478): a set of room ids that
-     * are heard even when channels.matrix.rooms does not list them. */
+    /* Rooms this channel created (VENTURE #478): room id -> the set of
+     * people invited.  Heard even when channels.matrix.rooms does not
+     * list them, but only from those people, and never trusted on a
+     * plaintext event (room_hearing(), created_room_trust()). */
     GHashTable          *created_rooms;
 
     /* room id -> GUINT: bot messages in a row answered (admit_sender). */
@@ -592,31 +594,57 @@ strv_has(
 }
 
 /*
- * room_is_heard:
- *
- * Whether messages in @room_id reach the agent: every room when
- * channels.matrix.rooms lists none, else the listed rooms (or a room
- * that replaced one), and the rooms this channel created itself (VENTURE #478) -- an agent that makes a
- * room to talk to people in it has to hear their answers.
+ * RoomHearing:
+ * @HEARD_NO: not heard: channels.matrix.rooms lists other rooms
+ * @HEARD_LISTED: heard as any room is: the list is empty or names it
+ * @HEARD_CREATED: heard only because this channel created it (VENTURE
+ *   #478): only its invitees are heard there, and a plaintext sender
+ *   there is never trusted (created_room_trust())
  */
-static gboolean
-room_is_heard(
+typedef enum {
+    HEARD_NO = 0,
+    HEARD_LISTED,
+    HEARD_CREATED
+} RoomHearing;
+
+/*
+ * room_hearing:
+ *
+ * Whether messages in @room_id reach the agent, and on what terms: every
+ * room when channels.matrix.rooms lists none, else the listed rooms (and
+ * a room that replaced a listed one) and, on narrower terms, the rooms
+ * this channel created itself -- an agent
+ * that makes a room to talk to people in it has to hear their answers,
+ * but creating it must not widen who may command the agent.
+ */
+static RoomHearing
+room_hearing(
     LcMatrixGlibChannel *self,
     const gchar         *room_id
 ){
     const gchar *root;
 
     if (self->rooms == NULL || self->rooms[0] == NULL)
-        return TRUE;
+        return HEARD_LISTED;
     if (strv_has(self->rooms, room_id))
-        return TRUE;
+        return HEARD_LISTED;
 
-    /* A replacement room is heard as the room it replaced (#478). */
+    /* A room that replaced a listed one (#478) is heard as the room it
+     * replaced, on the same terms. */
     root = room_id != NULL ? upgrade_root(self, room_id) : NULL;
     if (root != NULL && strv_has(self->rooms, root))
-        return TRUE;
-    return room_id != NULL &&
-           g_hash_table_contains(self->created_rooms, room_id);
+        return HEARD_LISTED;
+
+    /* Created-room terms only when neither the room nor its root is
+     * listed (both were checked above).  A room that replaced a created
+     * room is not itself a created room: its root is not listed and it
+     * is not in created_rooms, so it is not heard.  Following the
+     * upgrade must not carry the created room's narrower terms -- or its
+     * invitee set, which says nothing about who the new room lets in --
+     * into a room the agent did not make. */
+    if (room_id != NULL && g_hash_table_contains(self->created_rooms, room_id))
+        return HEARD_CREATED;
+    return HEARD_NO;
 }
 
 /* Empties a bounded map before it would pass EVENT_MAP_MAX. */
@@ -1045,6 +1073,47 @@ event_trust(
         *why = "not decrypted";
         return EVENT_DROP;
     }
+}
+
+/*
+ * created_room_trust:
+ * @hearing: room_hearing() for @room_id
+ * @encrypted: whether the event was encrypted (its verdict is in @trust)
+ * @trust: event_trust()'s verdict
+ *
+ * The terms of a room heard only because this channel created it
+ * (HEARD_CREATED, VENTURE #478).  Its membership is the homeserver's and
+ * the invitees', not the operator's, so:
+ * - a sender who is not one of the people the agent invited is dropped
+ *   (anyone the room let in afterwards);
+ * - a sender is trusted only on an encrypted event matrix-glib VERIFIED:
+ *   a plaintext event's sender is the homeserver's word, and is handed on
+ *   untrusted, so it passes no command list, no config command and no
+ *   $OVERRIDE (#589).
+ * Any other room is left as event_trust() judged it.
+ */
+static EventTrust
+created_room_trust(
+    LcMatrixGlibChannel *self,
+    RoomHearing          hearing,
+    const gchar         *room_id,
+    const gchar         *sender,
+    gboolean             encrypted,
+    EventTrust           trust
+){
+    GHashTable *invitees;
+
+    if (hearing != HEARD_CREATED || trust == EVENT_DROP)
+        return trust;
+
+    invitees = g_hash_table_lookup(self->created_rooms, room_id);
+    if (sender == NULL || invitees == NULL ||
+        !g_hash_table_contains(invitees, sender))
+        return EVENT_DROP;
+
+    if (trust == EVENT_TRUSTED && !encrypted)
+        return EVENT_UNTRUSTED;
+    return trust;
 }
 
 static void
@@ -1625,6 +1694,7 @@ in_filter(
     const gchar *why;
     const gchar *root;
     EventTrust trust;
+    RoomHearing hearing;
 
     readable = readable_event(item->event);
     if (readable == NULL) {
@@ -1670,7 +1740,8 @@ in_filter(
     }
     root = upgrade_root(self, item->room_id);
 
-    if (!room_is_heard(self, item->room_id))
+    hearing = room_hearing(self, item->room_id);
+    if (hearing == HEARD_NO)
         return FALSE;
 
     type = matrix_event_get_event_type(readable);
@@ -1681,6 +1752,16 @@ in_filter(
     sender = matrix_event_get_sender(item->event);
     if (sender == NULL || g_strcmp0(sender, self->user_id) == 0)
         return FALSE;
+
+    /* A room the agent created: its invitees only, and on its terms. */
+    trust = created_room_trust(self, hearing, item->room_id, sender,
+                               MATRIX_IS_ENCRYPTED_EVENT(item->event), trust);
+    if (trust == EVENT_DROP) {
+        g_debug("matrix-glib: %s in %s dropped: not one of the people the "
+                "agent invited to the room it created",
+                matrix_event_get_event_id(item->event), item->room_id);
+        return FALSE;
+    }
 
     content = matrix_event_get_content(readable);
     if (content == NULL)
@@ -1943,15 +2024,30 @@ reaction_trust(
         event = matrix_timeline_lookup_event(matrix_room_get_timeline(room),
                                              event_id);
     if (event == NULL) {
-        if (room != NULL && !matrix_room_is_encrypted(room))
-            return EVENT_TRUSTED;
-        *not_loaded = TRUE;
-        if (quiet)
-            return EVENT_DROP;
-        why = "its event is not loaded";
-        trust = EVENT_DROP;
+        if (room != NULL && !matrix_room_is_encrypted(room)) {
+            trust = EVENT_TRUSTED;
+        } else {
+            *not_loaded = TRUE;
+            if (quiet)
+                return EVENT_DROP;
+            why = "its event is not loaded";
+            trust = EVENT_DROP;
+        }
     } else {
         trust = event_trust(self, room, event, &why);
+    }
+
+    /* In a room the agent created: its invitees, on its terms (#478). */
+    if (trust != EVENT_DROP && room != NULL) {
+        const gchar *room_id = matrix_room_get_room_id(room);
+
+        trust = created_room_trust(self, room_hearing(self, room_id),
+                                   room_id, sender,
+                                   event != NULL &&
+                                   MATRIX_IS_ENCRYPTED_EVENT(event),
+                                   trust);
+        if (trust == EVENT_DROP)
+            why = "not one of the people invited to a room the agent made";
     }
 
     if (trust == EVENT_DROP)
@@ -2111,7 +2207,9 @@ reactions_diff(
      * took it back cannot be told: the removal is reported (it wakes
      * nobody) with its sender untrusted.
      */
-    removal_trusted = room != NULL && !matrix_room_is_encrypted(room);
+    removal_trusted = room != NULL && !matrix_room_is_encrypted(room) &&
+                      room_hearing(self, matrix_room_get_room_id(room)) !=
+                          HEARD_CREATED;
     g_hash_table_iter_init(&iter, seen);
     while (g_hash_table_iter_next(&iter, &key, NULL)) {
         if (!g_hash_table_contains(now, key)) {
@@ -6106,8 +6204,9 @@ lc_matrix_glib_channel_init(LcMatrixGlibChannel *self)
     self->inbound_cancellable = g_cancellable_new();
     self->bot_runs = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
                                            NULL);
-    self->created_rooms = g_hash_table_new_full(g_str_hash, g_str_equal,
-                                                g_free, NULL);
+    /* room id -> GHashTable set of the invitees (VENTURE #478) */
+    self->created_rooms = g_hash_table_new_full(
+        g_str_hash, g_str_equal, g_free, (GDestroyNotify)g_hash_table_unref);
     self->own_messages = g_hash_table_new_full(g_str_hash, g_str_equal,
                                                g_free, g_free);
     self->reaction_seen = g_hash_table_new_full(
@@ -6562,14 +6661,21 @@ backend_apply_config(
 /* exists -- its m.direct entry, and its m.space.child / m.space.parent      */
 /* links.  Those run side by side; a failed one is a warning on the result,  */
 /* never an error, because the room and its invites are already out and a   */
-/* caller told "failed" would make a second room.  No gate here: the caller  */
-/* is the gate (the REST API's rooms.create scope).  Nothing touches a file; */
-/* every step is an async request on the channel's context.                  */
+/* caller told "failed" would make a second room.  The one exception is     */
+/* encryption: a room asked for encrypted that the client does not see      */
+/* encrypted is an error, is left, and is never heard.  No gate here: the    */
+/* caller is the gate (the REST API's rooms.create scope).  Nothing touches  */
+/* a file; every step is an async request on the channel's context.         */
 /* ========================================================================= */
 
-/* How long the new room may take to reach the client before its
- * m.space.parent is given up (it needs the room's MatrixRoom). */
+/* How long the new room may take to reach the client before it is given
+ * up: an encrypted room unconfirmed, a space's m.space.parent unsent. */
 #define CREATE_ROOM_LINK_WAIT_MS   (30000)
+
+/* The power levels every created room starts with: invitees (0) can
+ * neither invite, kick, nor change state -- the join rules, so not make
+ * it public -- and the agent keeps 100. */
+#define CREATE_ROOM_INVITE_LEVEL   (50)
 
 typedef struct {
     LcMatrixGlibChannel *self;          /* ref */
@@ -6619,13 +6725,16 @@ create_room_warn(
     const gchar *step,
     GError      *error
 ){
-    g_warning("matrix-glib: room %s was created, but %s failed: %s",
-              cr->room_id, step,
-              error != NULL ? error->message : "no reason given");
-    g_ptr_array_add(cr->warnings,
-                    g_strdup_printf("%s: %s", step,
-                                    error != NULL ? error->message
-                                                  : "no reason given"));
+    /* A fixed line: the homeserver's text is not ours to log at warning
+     * level; escaped, it is at debug for whoever is looking. */
+    g_warning("matrix-glib: room %s was created, but %s failed",
+              cr->room_id, step);
+    if (error != NULL) {
+        g_autofree gchar *escaped = g_strescape(error->message, NULL);
+
+        g_debug("matrix-glib: room %s, %s: %s", cr->room_id, step, escaped);
+    }
+    g_ptr_array_add(cr->warnings, g_strdup_printf("%s: failed", step));
 }
 
 /* A {"via": [server]} content, plus "canonical" for a parent link. */
@@ -6750,7 +6859,8 @@ on_create_room_parent(
     create_room_step_done(task);
 }
 
-/* The new room is known to the client: its m.space.parent goes out. */
+/* The new room is known to the client: its m.space.parent goes out.
+ * Takes the step count create_room_accept() took for it. */
 static void
 create_room_send_parent(
     GTask      *task,
@@ -6759,18 +6869,165 @@ create_room_send_parent(
     CreateRoom *cr = g_task_get_task_data(task);
     g_autoptr(JsonObject) content = NULL;
 
+    content = create_room_link_content(cr, TRUE);
+    matrix_room_send_state_event_async(
+        room, "m.space.parent",
+        lc_matrix_backend_room_request_get_parent_space(cr->request), content,
+        g_task_get_cancellable(task), on_create_room_parent,
+        g_object_ref(task));
+}
+
+/*
+ * Links the room into its space: m.space.child in the space (which the
+ * space shows) and m.space.parent in the room (which points back).  The
+ * space was found joined before the room was made.  @room is the new
+ * room as the client knows it, or %NULL when it never arrived.
+ */
+static void
+create_room_link_space(
+    GTask      *task,
+    MatrixRoom *room
+){
+    CreateRoom *cr = g_task_get_task_data(task);
+    const gchar *space_id;
+    MatrixRoom *space;
+
+    space_id = lc_matrix_backend_room_request_get_parent_space(cr->request);
+    space = matrix_client_get_room(cr->client, space_id);
+    if (space == NULL) {
+        create_room_warn(cr, "m.space.child in the parent space", NULL);
+    } else {
+        g_autoptr(JsonObject) content = create_room_link_content(cr, FALSE);
+
+        cr->pending++;
+        matrix_room_send_state_event_async(
+            space, "m.space.child", cr->room_id, content,
+            g_task_get_cancellable(task), on_create_room_child,
+            g_object_ref(task));
+    }
+
+    if (room == NULL) {
+        create_room_warn(cr, "m.space.parent in the new room", NULL);
+        return;
+    }
+    cr->pending++;
+    create_room_send_parent(task, room);
+}
+
+/*
+ * create_room_accept:
+ * @room: (nullable): the new room as the client knows it
+ *
+ * The room is the one asked for: it becomes heard -- by its invitees
+ * only (created_room_trust()) -- and its follow-up steps run.
+ */
+static void
+create_room_accept(
+    GTask      *task,
+    MatrixRoom *room
+){
+    CreateRoom *cr = g_task_get_task_data(task);
+    const gchar * const *invitees;
+    GHashTable *heard;
+    guint i;
+
+    invitees = lc_matrix_backend_room_request_get_invitees(cr->request);
+    heard = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+    for (i = 0; invitees[i] != NULL; i++)
+        g_hash_table_add(heard, g_strdup(invitees[i]));
+    g_hash_table_replace(cr->self->created_rooms, g_strdup(cr->room_id),
+                         heard);
+
+    g_message("matrix-glib: created room %s (%u invited%s%s)", cr->room_id,
+              i,
+              lc_matrix_backend_room_request_get_direct(cr->request)
+                  ? ", direct" : "",
+              lc_matrix_backend_room_request_get_encrypted(cr->request)
+                  ? ", encrypted" : ", NOT encrypted");
+
+    /* One count for this function, so no step can finish the task
+     * before every step has started. */
+    cr->pending = 1;
+    if (lc_matrix_backend_room_request_get_direct(cr->request))
+        create_room_mark_direct(task);
+    if (lc_matrix_backend_room_request_get_parent_space(cr->request) != NULL)
+        create_room_link_space(task, room);
+    create_room_step_done(task);
+}
+
+static void
+on_create_room_left(
+    GObject      *source,
+    GAsyncResult *result,
+    gpointer      user_data
+){
+    g_autoptr(GError) error = NULL;
+
+    (void)user_data;
+    if (!matrix_room_leave_finish(MATRIX_ROOM(source), result, &error)) {
+        g_autofree gchar *escaped = g_strescape(error->message, NULL);
+
+        g_debug("matrix-glib: leaving %s failed: %s",
+                matrix_room_get_room_id(MATRIX_ROOM(source)), escaped);
+    }
+}
+
+/* The wait for the new room is over, one way or the other. */
+static void
+create_room_wait_end(CreateRoom *cr)
+{
     if (cr->room_added_id != 0)
         g_signal_handler_disconnect(cr->client, cr->room_added_id);
     cr->room_added_id = 0;
     lc_source_remove(cr->wait_id);
     cr->wait_id = 0;
+}
 
-    content = create_room_link_content(cr, TRUE);
-    /* This step's count is already taken (create_room_link_space()). */
-    matrix_room_send_state_event_async(
-        room, "m.space.parent",
-        lc_matrix_backend_room_request_get_parent_space(cr->request), content,
-        g_task_get_cancellable(task), on_create_room_parent, task);
+/*
+ * create_room_known:
+ * @room: (nullable): the new room, or %NULL when it did not arrive in time
+ *
+ * The check that needs the room as the client sees it.  Asked for
+ * encrypted and not encrypted -- the homeserver dropped the
+ * m.room.encryption it was sent -- the call fails, the room is left
+ * (best effort) and it is never heard: the agent must not talk in the
+ * clear in a room it was told is private.  Not seen at all, an encrypted
+ * room cannot be confirmed, and fails the same way.
+ */
+static void
+create_room_known(
+    GTask      *task,
+    MatrixRoom *room
+){
+    CreateRoom *cr = g_task_get_task_data(task);
+
+    create_room_wait_end(cr);
+
+    if (lc_matrix_backend_room_request_get_encrypted(cr->request) &&
+        (room == NULL || !matrix_room_is_encrypted(room)))
+    {
+        g_warning("matrix-glib: room %s was asked for encrypted and is "
+                  "not%s; %s", cr->room_id,
+                  room == NULL ? " known to the client" : "",
+                  room == NULL ? "not used" : "leaving it");
+        if (room != NULL)
+            matrix_room_leave_async(room, NULL, NULL, on_create_room_left,
+                                    NULL);
+        if (room == NULL)
+            g_task_return_new_error(task, LC_ERROR, LC_ERROR_CHANNEL_SEND,
+                                    "the room %s did not reach the client "
+                                    "within %d s, so its encryption could "
+                                    "not be confirmed; it is not used",
+                                    cr->room_id,
+                                    CREATE_ROOM_LINK_WAIT_MS / 1000);
+        else
+            g_task_return_new_error(task, LC_ERROR, LC_ERROR_CHANNEL_SEND,
+                                    "the homeserver created %s without the "
+                                    "encryption it was asked for; the agent "
+                                    "left it", cr->room_id);
+        return;
+    }
+    create_room_accept(task, room);
 }
 
 static void
@@ -6785,8 +7042,9 @@ on_create_room_added(
     (void)client;
     if (g_strcmp0(matrix_room_get_room_id(room), cr->room_id) != 0)
         return;
-    /* The task reference the wait held passes to the request. */
-    create_room_send_parent(task, room);
+    create_room_known(task, room);
+    /* The reference the wait held. */
+    g_object_unref(task);
 }
 
 static gboolean
@@ -6794,65 +7052,11 @@ on_create_room_wait(gpointer user_data)
 {
     GTask *task = user_data;
     CreateRoom *cr = g_task_get_task_data(task);
-    g_autoptr(GError) error = NULL;
 
     cr->wait_id = 0;
-    if (cr->room_added_id != 0)
-        g_signal_handler_disconnect(cr->client, cr->room_added_id);
-    cr->room_added_id = 0;
-    error = g_error_new(LC_ERROR, LC_ERROR_NETWORK_TIMEOUT,
-                        "the room did not reach the client within %d s",
-                        CREATE_ROOM_LINK_WAIT_MS / 1000);
-    create_room_warn(cr, "m.space.parent in the new room", error);
-    create_room_step_done(task);
+    create_room_known(task, NULL);
     g_object_unref(task);
     return G_SOURCE_REMOVE;
-}
-
-/*
- * Links the room into its space: m.space.child in the space (which the
- * space shows) and m.space.parent in the room (which points back).  The
- * space was found joined before the room was made.
- */
-static void
-create_room_link_space(GTask *task)
-{
-    CreateRoom *cr = g_task_get_task_data(task);
-    const gchar *space_id;
-    MatrixRoom *space;
-    MatrixRoom *room;
-
-    space_id = lc_matrix_backend_room_request_get_parent_space(cr->request);
-    space = matrix_client_get_room(cr->client, space_id);
-    if (space == NULL) {
-        g_autoptr(GError) error = g_error_new(
-            LC_ERROR, LC_ERROR_CHANNEL_SEND,
-            "the client no longer knows the space %s", space_id);
-
-        create_room_warn(cr, "m.space.child in the parent space", error);
-    } else {
-        g_autoptr(JsonObject) content = create_room_link_content(cr, FALSE);
-
-        cr->pending++;
-        matrix_room_send_state_event_async(
-            space, "m.space.child", cr->room_id, content,
-            g_task_get_cancellable(task), on_create_room_child,
-            g_object_ref(task));
-    }
-
-    /* m.space.parent needs the new room's MatrixRoom, which the next
-     * sync brings; wait for it, bounded. */
-    cr->pending++;
-    room = matrix_client_get_room(cr->client, cr->room_id);
-    if (room != NULL) {
-        create_room_send_parent(g_object_ref(task), room);
-        return;
-    }
-    cr->room_added_id = g_signal_connect(cr->client, "room-added",
-                                         G_CALLBACK(on_create_room_added),
-                                         task);
-    cr->wait_id = lc_timeout_add(CREATE_ROOM_LINK_WAIT_MS,
-                                 on_create_room_wait, g_object_ref(task));
 }
 
 static void
@@ -6864,35 +7068,41 @@ on_create_room_created(
     g_autoptr(GTask) task = user_data;
     CreateRoom *cr = g_task_get_task_data(task);
     g_autoptr(GError) error = NULL;
+    MatrixRoom *room;
 
     cr->room_id = matrix_client_create_room_with_options_finish(
         MATRIX_CLIENT(source), result, &error);
     if (cr->room_id == NULL) {
+        g_autofree gchar *escaped = g_strescape(error->message, NULL);
+
+        /* The caller is told why; the log gets a fixed line. */
+        g_warning("matrix-glib: the homeserver did not create a room");
+        g_debug("matrix-glib: /createRoom failed: %s", escaped);
         g_task_return_new_error(task, LC_ERROR, LC_ERROR_CHANNEL_SEND,
                                 "the homeserver did not create the room: %s",
                                 error->message);
         return;
     }
 
-    g_message("matrix-glib: created room %s (%u invited%s%s)", cr->room_id,
-              g_strv_length((GStrv)lc_matrix_backend_room_request_get_invitees(
-                  cr->request)),
-              lc_matrix_backend_room_request_get_direct(cr->request)
-                  ? ", direct" : "",
-              lc_matrix_backend_room_request_get_encrypted(cr->request)
-                  ? ", encrypted" : ", NOT encrypted");
+    /* Nothing that needs the room as the client sees it: done now. */
+    if (!lc_matrix_backend_room_request_get_encrypted(cr->request) &&
+        lc_matrix_backend_room_request_get_parent_space(cr->request) == NULL)
+    {
+        create_room_accept(task, NULL);
+        return;
+    }
 
-    /* Heard from now on, whatever channels.matrix.rooms lists. */
-    g_hash_table_add(cr->self->created_rooms, g_strdup(cr->room_id));
-
-    /* One count for this function, so no step can finish the task
-     * before every step has started. */
-    cr->pending = 1;
-    if (lc_matrix_backend_room_request_get_direct(cr->request))
-        create_room_mark_direct(task);
-    if (lc_matrix_backend_room_request_get_parent_space(cr->request) != NULL)
-        create_room_link_space(task);
-    create_room_step_done(task);
+    /* Else wait for it, bounded: the next sync brings it. */
+    room = matrix_client_get_room(cr->client, cr->room_id);
+    if (room != NULL) {
+        create_room_known(task, room);
+        return;
+    }
+    cr->room_added_id = g_signal_connect(cr->client, "room-added",
+                                         G_CALLBACK(on_create_room_added),
+                                         task);
+    cr->wait_id = lc_timeout_add(CREATE_ROOM_LINK_WAIT_MS,
+                                 on_create_room_wait, g_object_ref(task));
 }
 
 static void
@@ -6928,6 +7138,14 @@ backend_create_room_async(
 
     /* Inviting ourselves is a homeserver error; say so plainly. */
     invitees = lc_matrix_backend_room_request_get_invitees(request);
+    if (lc_matrix_backend_room_request_get_direct(request) &&
+        (invitees[0] == NULL || invitees[1] != NULL))
+    {
+        g_task_return_new_error(task, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT,
+                                "is_direct: a direct chat has exactly one "
+                                "invitee");
+        return;
+    }
     for (i = 0; invitees[i] != NULL; i++) {
         if (g_strcmp0(invitees[i], self->user_id) == 0) {
             g_task_return_new_error(task, G_IO_ERROR,
@@ -6971,10 +7189,29 @@ backend_create_room_async(
         options, lc_matrix_backend_room_request_get_name(request));
     matrix_create_room_options_set_topic(
         options, lc_matrix_backend_room_request_get_topic(request));
-    matrix_create_room_options_set_preset(
-        options, lc_matrix_backend_room_request_get_direct(request)
-                     ? MATRIX_ROOM_PRESET_TRUSTED_PRIVATE_CHAT
-                     : MATRIX_ROOM_PRESET_PRIVATE_CHAT);
+    /*
+     * private_chat, never trusted_private_chat (which gives every invitee
+     * the creator's power): invitees may talk, nothing else -- not
+     * invite more people, not kick, not change state such as the join
+     * rules.  The agent keeps 100.
+     */
+    matrix_create_room_options_set_preset(options,
+                                          MATRIX_ROOM_PRESET_PRIVATE_CHAT);
+    {
+        g_autoptr(JsonObject) levels = json_object_new();
+        JsonObject *users = json_object_new();
+
+        json_object_set_int_member(levels, "invite",
+                                   CREATE_ROOM_INVITE_LEVEL);
+        json_object_set_int_member(levels, "kick", CREATE_ROOM_INVITE_LEVEL);
+        json_object_set_int_member(levels, "state_default",
+                                   CREATE_ROOM_INVITE_LEVEL);
+        json_object_set_int_member(levels, "events_default", 0);
+        json_object_set_int_member(users, self->user_id, 100);
+        json_object_set_object_member(levels, "users", users);
+        matrix_create_room_options_set_power_level_content_override(options,
+                                                                    levels);
+    }
     matrix_create_room_options_set_encrypted(
         options, lc_matrix_backend_room_request_get_encrypted(request));
     matrix_create_room_options_set_is_direct(

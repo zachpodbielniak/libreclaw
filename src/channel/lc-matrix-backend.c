@@ -203,10 +203,26 @@ G_DEFINE_BOXED_TYPE(LcMatrixBackendRoomRequest, lc_matrix_backend_room_request,
                     lc_matrix_backend_room_request_unref)
 
 /*
+ * Bidirectional overrides and isolates (U+202A-202E, U+2066-2069) and
+ * zero-width characters (U+200B-200F, U+FEFF): text that displays as
+ * something other than what it says -- a name that reads "Ops" and
+ * sorts, copies and matches as something else.
+ */
+static gboolean
+is_deceptive_char(gunichar c)
+{
+    return (c >= 0x202a && c <= 0x202e) ||
+           (c >= 0x2066 && c <= 0x2069) ||
+           (c >= 0x200b && c <= 0x200f) ||
+           c == 0xfeff;
+}
+
+/*
  * clean_text:
  *
  * Whether @text is 1..@max bytes of valid UTF-8 without control
- * characters, except the ones @allowed names (ASCII only).
+ * characters, except the ones @allowed names (ASCII only), and without
+ * bidi or zero-width characters (is_deceptive_char()).
  */
 static gboolean
 clean_text(
@@ -223,6 +239,8 @@ clean_text(
     for (p = text; *p != '\0'; p = g_utf8_next_char(p)) {
         gunichar c = g_utf8_get_char(p);
 
+        if (is_deceptive_char(c))
+            return FALSE;
         if (!g_unichar_iscntrl(c))
             continue;
         if (c < 0x80 && strchr(allowed, (gchar)c) != NULL)
@@ -323,8 +341,8 @@ lc_matrix_backend_room_request_set_name(
 
     if (name != NULL && !clean_text(name, LC_MATRIX_ROOM_MAX_NAME_LEN, "")) {
         g_set_error(error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT,
-                    "name: 1 to %d bytes of UTF-8 without control "
-                    "characters", LC_MATRIX_ROOM_MAX_NAME_LEN);
+                    "name: 1 to %d bytes of UTF-8 without control, "
+                    "bidi or zero-width characters", LC_MATRIX_ROOM_MAX_NAME_LEN);
         return FALSE;
     }
     g_free(self->name);
@@ -344,8 +362,9 @@ lc_matrix_backend_room_request_set_topic(
         !clean_text(topic, LC_MATRIX_ROOM_MAX_TOPIC_LEN, "\n\t"))
     {
         g_set_error(error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT,
-                    "topic: 1 to %d bytes of UTF-8 without control "
-                    "characters other than newline and tab",
+                    "topic: 1 to %d bytes of UTF-8 without bidi or "
+                    "zero-width characters, or control characters "
+                    "other than newline and tab",
                     LC_MATRIX_ROOM_MAX_TOPIC_LEN);
         return FALSE;
     }

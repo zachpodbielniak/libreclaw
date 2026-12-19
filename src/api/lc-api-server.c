@@ -3482,6 +3482,12 @@ rooms_request_from_json(
     lc_matrix_backend_room_request_set_encrypted(request, flag);
     if (!rooms_member_bool(obj, "is_direct", FALSE, &flag, error))
         return NULL;
+    if (flag && n != 1) {
+        g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT,
+                            "is_direct: a direct chat has exactly one "
+                            "invitee");
+        return NULL;
+    }
     lc_matrix_backend_room_request_set_direct(request, flag);
 
     return g_steal_pointer(&request);
@@ -3546,9 +3552,20 @@ handle_rooms_create(
         (GStrv)lc_matrix_backend_room_request_get_invitees(request));
     ctx->caller_session = g_strdup(lc_api_key_get_session_key(ak));
 
-    g_message("api: key '%s' creates a room on '%s' inviting %u",
-              lc_api_key_get_name(ak), channel_id,
-              g_strv_length(ctx->invitees));
+    {
+        /* The channel id came from the body: only printable ASCII
+         * reaches the log, every other byte (control characters, C1
+         * and bidi sequences included) is shown as '?'. */
+        g_autofree gchar *shown = g_strdup(channel_id);
+        guchar *p;
+
+        for (p = (guchar *)shown; *p != '\0'; p++)
+            if (*p < 0x20 || *p > 0x7e)
+                *p = '?';
+        g_message("api: key '%s' creates a room on '%s' inviting %u",
+                  lc_api_key_get_name(ak), shown,
+                  g_strv_length(ctx->invitees));
+    }
 
     soup_server_message_pause(msg);
     lc_matrix_backend_create_room_async(LC_MATRIX_BACKEND(ch), request, NULL,
