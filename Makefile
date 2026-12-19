@@ -237,6 +237,7 @@ LIB_SOURCES = \
 	$(SRCDIR)/otel/lc-otel.c \
 	$(SRCDIR)/util/lc-secret.c \
 	$(SRCDIR)/util/lc-source.c \
+	$(SRCDIR)/util/lc-spawn.c \
 	$(SRCDIR)/util/lc-http.c \
 	$(SRCDIR)/util/lc-text-transform.c \
 	$(SRCDIR)/util/lc-emoji.c \
@@ -879,6 +880,7 @@ test: $(BIN_TARGET) $(TEST_BINARIES) pod-modules
 	@LC_BUILD_DIR=$(abspath $(OUTDIR)) bash $(TESTDIR)/test-version-header.sh || exit 1
 	@bash $(TESTDIR)/test-pkgconfig.sh || exit 1
 	@bash $(TESTDIR)/test-source-helpers.sh || exit 1
+	@bash $(TESTDIR)/test-loop-spawn.sh || exit 1
 	@bash $(TESTDIR)/test-http-constructors.sh || exit 1
 	@bash $(TESTDIR)/test-dashboard-routes.sh || exit 1
 	@bash $(TESTDIR)/test-emoji-table.sh || exit 1
@@ -905,6 +907,7 @@ test-verbose: $(BIN_TARGET) $(TEST_BINARIES) pod-modules
 	@LC_BUILD_DIR=$(abspath $(OUTDIR)) bash $(TESTDIR)/test-version-header.sh || exit 1
 	@bash $(TESTDIR)/test-pkgconfig.sh || exit 1
 	@bash $(TESTDIR)/test-source-helpers.sh || exit 1
+	@bash $(TESTDIR)/test-loop-spawn.sh || exit 1
 	@bash $(TESTDIR)/test-http-constructors.sh || exit 1
 	@bash $(TESTDIR)/test-dashboard-routes.sh || exit 1
 	@rc=0; LC_BUILD_DIR=$(OUTDIR) LC_POD_MODULE_DIR=$(abspath $(OUTDIR)/modules) \

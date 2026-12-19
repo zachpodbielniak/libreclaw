@@ -2,13 +2,18 @@
  * Copyright (C) 2026
  *
  * test-inbound-off-loop.c - Inbound processing never waits on a child
- * process on the main loop (VENTURE #712)
+ * process on the main loop (VENTURE #712, #596)
  *
  * #712: post_receive hooks ran with g_spawn_sync() inside the inbound
  * handler, and so did the guardian hook.  A hook that slept two seconds
  * stalled every channel, timer and the API for two seconds.  They run
  * on a worker now, the session's messages are released in the order
  * they arrived, and each command has a deadline (hooks.timeout_seconds).
+ *
+ * #596: a config `commands:` shell_command was forked with
+ * g_subprocess_new() in the same handler.  lc_spawn_test_set_stall_ms()
+ * makes every spawn slow wherever it runs, which is how a test can tell
+ * the fork happens on a worker.
  *
  * Each "off the loop" test runs a heartbeat on the app's context and
  * asserts that it kept firing -- and that handing the message over
@@ -17,6 +22,7 @@
  */
 
 #include <libreclaw.h>
+#include "util/lc-spawn.h"
 
 #include <glib/gstdio.h>
 #include <string.h>
@@ -325,6 +331,53 @@ test_hook_timeout_config(void)
 	g_rmdir(dir);
 }
 
+/* ── #596 ──────────────────────────────────────────────────────── */
+
+/*
+ * "!mark" (a shell_command) with every spawn stalled for two seconds:
+ * the hand-over returns at once and the heartbeat keeps time, and the
+ * command still runs and answers.
+ */
+static void
+test_command_spawn_off_loop(void)
+{
+	GateFx *fx = gate_new();
+	g_autoptr(LcInboundMessage) msg = message("!mark");
+	Heartbeat hb = { 0 };
+	guint     beat_id;
+	gint64    t0;
+	gint64    emit_us;
+	gint64    deadline;
+
+	lc_spawn_test_set_stall_ms(2000);
+	hb.last = g_get_monotonic_time();
+	beat_id = g_timeout_add(20, heartbeat_tick, &hb);
+
+	t0 = g_get_monotonic_time();
+	g_signal_emit_by_name(fx->channel, "message-received", msg);
+	emit_us = g_get_monotonic_time() - t0;
+
+	deadline = g_get_monotonic_time() + 15 * G_USEC_PER_SEC;
+	while (fx->channel->sent->len == 0 &&
+	       g_get_monotonic_time() < deadline)
+	{
+		g_main_context_iteration(NULL, FALSE);
+		g_usleep(1000);
+	}
+	g_test_message("hand-over took %" G_GINT64_FORMAT " us, longest "
+	               "heartbeat gap %" G_GINT64_FORMAT " us",
+	               emit_us, heartbeat_gap(&hb));
+	g_source_remove(beat_id);
+	lc_spawn_test_set_stall_ms(0);
+
+	g_assert_cmpint(emit_us, <, 500 * 1000);
+	g_assert_cmpint(hb.max_gap, <, 500 * 1000);
+	g_assert_true(gate_marked(fx));
+	g_assert_cmpstr(gate_last_reply(fx), ==,
+	                "(command completed, no output)");
+	gate_free(fx);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -348,6 +401,8 @@ main(int argc, char *argv[])
 	                test_hook_timeout);
 	g_test_add_func("/inbound-off-loop/hooks/timeout-config",
 	                test_hook_timeout_config);
+	g_test_add_func("/inbound-off-loop/commands/spawn-off-loop",
+	                test_command_spawn_off_loop);
 
 	return g_test_run();
 }

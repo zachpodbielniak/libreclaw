@@ -9,6 +9,7 @@
 
 #include "libreclaw.h"
 #include "util/lc-source.h"
+#include "util/lc-spawn.h"
 #include "session/lc-session-manager-private.h"
 #include "core/lc-message-private.h"
 #include "core/lc-app-private.h"
@@ -495,10 +496,28 @@ static void on_upgrade_build_finish(GObject      *source,
 
 static gboolean restart_timeout_cb(gpointer user_data);
 
+/* The spawn-failed halves of lc_spawn_communicate_utf8_async() (#596) */
+static void on_command_shell_spawn_failed(const GError *error,
+                                          gpointer      user_data);
+static void on_check_upgrade_spawn_failed(const GError *error,
+                                          gpointer      user_data);
+static void on_upgrade_pull_spawn_failed(const GError *error,
+                                         gpointer      user_data);
+static void on_upgrade_build_spawn_failed(const GError *error,
+                                          gpointer      user_data);
+static void on_cron_shell_spawn_failed(const GError *error,
+                                       gpointer      user_data);
+static void on_webhook_shell_spawn_failed(const GError *error,
+                                          gpointer      user_data);
+
 static gboolean on_signal_quit(gpointer user_data);
 static gboolean on_signal_thread_dump(gpointer user_data);
 static gchar       *capture_thread_dump(void);
-static GSubprocess *try_spawn_gdb_thread_dump(void);
+static gboolean try_spawn_gdb_thread_dump(GAsyncReadyCallback callback,
+                                          LcSpawnFailedFunc   failed,
+                                          gpointer            data);
+static void on_cron_thread_dump_spawn_failed(const GError *error,
+                                             gpointer      user_data);
 
 static void on_cmd_thread_dump_gdb_finish(GObject      *source,
                                           GAsyncResult *result,
@@ -5438,50 +5457,72 @@ capture_thread_dump(void)
     return g_string_free(buf, FALSE);
 }
 
+static void on_cmd_thread_dump_gdb_finish(GObject      *source,
+                                          GAsyncResult *result,
+                                          gpointer      user_data);
+
+/* gdb could not be started: the backtrace() fallback, as before. */
+static void
+on_thread_dump_spawn_failed(
+    const GError *error,
+    gpointer      user_data
+){
+    CommandDispatchData *data = (CommandDispatchData *)user_data;
+    g_autofree gchar    *dump = NULL;
+
+    g_warning("thread_dump: gdb spawn failed: %s", error->message);
+    LC_SET_PTRACER(0);
+    dump = capture_thread_dump();
+    command_send_response(data, dump);
+    command_dispatch_data_free(data);
+}
+
 /**
  * try_spawn_gdb_thread_dump:
+ * @callback: gdb's communicate callback
+ * @failed: the backtrace() fallback when gdb cannot be started
+ * @data: (transfer full): for one of the two, once this returns %TRUE
  *
  * Attempts to spawn gdb to capture a full thread dump (all threads)
  * of the current process. Uses LC_SET_PTRACER (prctl PR_SET_PTRACER) to allow gdb
  * to attach without sudo on systems with Yama LSM (ptrace_scope=1).
+ * gdb is started on a worker (#596); if that fails the backtrace()
+ * fallback answers.
  *
- * Returns: (transfer full) (nullable): a #GSubprocess on success,
- *   or %NULL if gdb is not in PATH or spawning failed.
+ * Returns: %TRUE when gdb is being started (@data is taken), %FALSE
+ *   when gdb is not in PATH (@data is still the caller's).
  */
-static GSubprocess *
-try_spawn_gdb_thread_dump(void)
-{
+static gboolean
+try_spawn_gdb_thread_dump(
+    GAsyncReadyCallback callback,
+    LcSpawnFailedFunc   failed,
+    gpointer            data
+){
     g_autofree gchar *gdb_path = NULL;
     g_autofree gchar *pid_str  = NULL;
-    GSubprocess      *proc;
-    GError           *error = NULL;
+    const gchar      *argv[] = { NULL, "--batch", "-q", "-p", NULL,
+                                 "-ex", "thread apply all bt full", NULL };
 
     gdb_path = g_find_program_in_path("gdb");
     if (gdb_path == NULL)
-        return NULL;
+        return FALSE;
 
     pid_str = g_strdup_printf("%d", (int)getpid());
+    argv[0] = gdb_path;
+    argv[4] = pid_str;
 
     /* Allow gdb to attach without sudo (Yama ptrace_scope=1).
      * Re-restricted in the finish callback after gdb detaches. */
     LC_SET_PTRACER(PR_SET_PTRACER_ANY);
 
-    proc = g_subprocess_new(
+    lc_spawn_communicate_utf8_async(
+        NULL,
         G_SUBPROCESS_FLAGS_STDOUT_PIPE | G_SUBPROCESS_FLAGS_STDERR_MERGE,
-        &error,
-        gdb_path, "--batch", "-q",
-        "-p", pid_str,
-        "-ex", "thread apply all bt full",
-        NULL);
-
-    if (proc == NULL) {
-        g_warning("thread_dump: gdb spawn failed: %s", error->message);
-        g_error_free(error);
-        LC_SET_PTRACER(0);
-        return NULL;
-    }
-
-    return proc;
+        argv, NULL,
+        callback,
+        failed,
+        data);
+    return TRUE;
 }
 
 /**
@@ -9205,8 +9246,6 @@ process_msg_after_hooks(
                     g_autofree gchar *source_root = NULL;
                     CommandDispatchData *ddata;
                     GSubprocessLauncher *launcher;
-                    GSubprocess *proc;
-                    GError *error = NULL;
 
                     source_root = resolve_source_root();
                     if (source_root == NULL) {
@@ -9226,26 +9265,17 @@ process_msg_after_hooks(
                         G_SUBPROCESS_FLAGS_STDOUT_PIPE | G_SUBPROCESS_FLAGS_STDERR_MERGE);
                     g_subprocess_launcher_set_cwd(launcher, source_root);
 
-                    proc = g_subprocess_launcher_spawnv(launcher,
+                    lc_spawn_communicate_utf8_async(launcher, 0,
                         (const gchar * const[]){
                             "/bin/sh", "-c",
                             "git fetch origin 2>&1 && git log --oneline HEAD..origin/master",
                             NULL
                         },
-                        &error);
+                        NULL,
+                        on_check_upgrade_finish,
+                        on_check_upgrade_spawn_failed,
+                        ddata);
                     g_object_unref(launcher);
-
-                    if (proc == NULL) {
-                        g_autofree gchar *err_msg = g_strdup_printf("Failed to check for updates: %s",
-                                                                     error ? error->message : "unknown error");
-                        command_send_response(ddata, err_msg);
-                        command_dispatch_data_free(ddata);
-                        if (error) g_error_free(error);
-                    } else {
-                        g_subprocess_communicate_utf8_async(proc, NULL, NULL,
-                                                            on_check_upgrade_finish, ddata);
-                        g_object_unref(proc);
-                    }
                 }
                 lc_inbound_message_free(filtered_msg);
                 return;
@@ -9258,8 +9288,6 @@ process_msg_after_hooks(
                 if (is_user_allowed_for(self, "session", check_msg)) {
                     g_autofree gchar *source_root = NULL;
                     GSubprocessLauncher *launcher;
-                    GSubprocess *proc;
-                    GError *error = NULL;
 
                     source_root = resolve_source_root();
                     if (source_root == NULL) {
@@ -9291,28 +9319,17 @@ process_msg_after_hooks(
                             G_SUBPROCESS_FLAGS_STDOUT_PIPE | G_SUBPROCESS_FLAGS_STDERR_MERGE);
                         g_subprocess_launcher_set_cwd(launcher, source_root);
 
-                        proc = g_subprocess_launcher_spawnv(launcher,
+                        lc_spawn_communicate_utf8_async(launcher, 0,
                             (const gchar * const[]){
                                 "/bin/sh", "-c",
                                 "git pull && git submodule update --init --recursive",
                                 NULL
                             },
-                            &error);
+                            NULL,
+                            on_upgrade_pull_finish,
+                            on_upgrade_pull_spawn_failed,
+                            udata);
                         g_object_unref(launcher);
-
-                        if (proc == NULL) {
-                            g_autofree gchar *err_msg = g_strdup_printf(
-                                "Failed to start upgrade: %s",
-                                error ? error->message : "unknown error");
-                            command_send_response(udata->base, err_msg);
-                            upgrade_data_free(udata);
-                            if (error) g_error_free(error);
-                        } else {
-                            g_subprocess_communicate_utf8_async(proc, NULL, NULL,
-                                                                on_upgrade_pull_finish,
-                                                                udata);
-                            g_object_unref(proc);
-                        }
                     }
                 }
                 lc_inbound_message_free(filtered_msg);
@@ -9428,47 +9445,27 @@ process_msg_after_hooks(
                             self, channel_id, room_id, thread_id, name);
 
                         if (kind == LC_CRON_PAYLOAD_SHELL_COMMAND) {
-                            GSubprocess *proc;
-                            GError      *error = NULL;
+                            const gchar *argv[] = { "/bin/sh", "-c",
+                                                    NULL, NULL };
 
-                            proc = g_subprocess_new(
+                            /* Forked on a worker, not here (#596). */
+                            argv[2] = payload;
+                            lc_spawn_communicate_utf8_async(
+                                NULL,
                                 G_SUBPROCESS_FLAGS_STDOUT_PIPE |
                                 G_SUBPROCESS_FLAGS_STDERR_MERGE,
-                                &error,
-                                "/bin/sh", "-c", payload, NULL);
-
-                            if (proc == NULL) {
-                                g_autofree gchar *err_msg = NULL;
-
-                                g_warning("Command '!%s': spawn failed: %s",
-                                          name, error->message);
-                                err_msg = g_strdup_printf(
-                                    "Error running !%s: %s",
-                                    name, error->message);
-                                command_send_response(ddata, err_msg);
-                                g_error_free(error);
-                                command_dispatch_data_free(ddata);
-                            } else {
-                                g_subprocess_communicate_utf8_async(
-                                    proc, NULL, NULL,
-                                    on_command_shell_finish,
-                                    ddata);
-                                g_object_unref(proc);
-                            }
+                                argv, NULL,
+                                on_command_shell_finish,
+                                on_command_shell_spawn_failed,
+                                ddata);
                         } else if (kind == LC_CRON_PAYLOAD_THREAD_DUMP) {
                             /* Try gdb for all-thread dump; fall back to
                              * backtrace() if gdb is unavailable or fails. */
-                            GSubprocess *proc;
-
                             g_info("Command '!%s': capturing thread dump", name);
-                            proc = try_spawn_gdb_thread_dump();
-                            if (proc != NULL) {
-                                g_subprocess_communicate_utf8_async(
-                                    proc, NULL, NULL,
+                            if (!try_spawn_gdb_thread_dump(
                                     on_cmd_thread_dump_gdb_finish,
-                                    ddata);
-                                g_object_unref(proc);
-                            } else {
+                                    on_thread_dump_spawn_failed,
+                                    ddata)) {
                                 g_autofree gchar *dump = NULL;
 
                                 dump = capture_thread_dump();
@@ -11652,30 +11649,17 @@ on_cron_job_triggered(
          * Execute shell command asynchronously via /bin/sh -c.
          * stdout and stderr are piped so we can log the output.
          */
-        GSubprocess *proc;
-        GError      *error = NULL;
+        const gchar *argv[] = { "/bin/sh", "-c", NULL, NULL };
 
-        proc = g_subprocess_new(
+        /* Forked on a worker, not on the loop's minute tick (#596). */
+        argv[2] = payload;
+        lc_spawn_communicate_utf8_async(
+            NULL,
             G_SUBPROCESS_FLAGS_STDOUT_PIPE | G_SUBPROCESS_FLAGS_STDERR_MERGE,
-            &error,
-            "/bin/sh", "-c", payload, NULL
-        );
-
-        if (proc == NULL) {
-            g_warning("Cron '%s': failed to spawn command: %s",
-                      name, error->message);
-            g_error_free(error);
-            cron_finish_data_free(data);
-            return;
-        }
-
-        g_subprocess_communicate_utf8_async(
-            proc, NULL, NULL,
+            argv, NULL,
             on_cron_shell_finish,
-            data
-        );
-
-        g_object_unref(proc);
+            on_cron_shell_spawn_failed,
+            data);
 
     } else if (kind == LC_CRON_PAYLOAD_REPORT) {
         /*
@@ -11742,17 +11726,10 @@ on_cron_job_triggered(
     } else if (kind == LC_CRON_PAYLOAD_THREAD_DUMP) {
         /* Try gdb for all-thread dump; fall back to backtrace()
          * if gdb is unavailable or fails. */
-        GSubprocess *proc;
-
         g_info("Cron '%s': capturing thread dump", name);
-        proc = try_spawn_gdb_thread_dump();
-        if (proc != NULL) {
-            g_subprocess_communicate_utf8_async(
-                proc, NULL, NULL,
-                on_cron_thread_dump_gdb_finish,
-                data);
-            g_object_unref(proc);
-        } else {
+        if (!try_spawn_gdb_thread_dump(on_cron_thread_dump_gdb_finish,
+                                       on_cron_thread_dump_spawn_failed,
+                                       data)) {
             g_autofree gchar *dump = NULL;
 
             dump = capture_thread_dump();
@@ -12176,8 +12153,6 @@ on_webhook_request_received(
         const gchar *cmd_template;
         g_autofree gchar *cmd = NULL;
         GSubprocessLauncher *launcher;
-        GSubprocess *proc;
-        GError *error = NULL;
 
         cmd_template = lc_webhook_endpoint_get_shell_command(endpoint);
         if (cmd_template == NULL) {
@@ -12204,21 +12179,14 @@ on_webhook_request_received(
                 g_subprocess_launcher_set_cwd(launcher, workspace);
         }
 
-        proc = g_subprocess_launcher_spawn(launcher, &error,
-                                            "/bin/sh", "-c", cmd, NULL);
+        /* Forked on a worker, not in the request handler (#596). */
+        lc_spawn_communicate_utf8_async(launcher, 0,
+            (const gchar * const[]){ "/bin/sh", "-c", cmd, NULL },
+            NULL,
+            on_webhook_shell_finish,
+            on_webhook_shell_spawn_failed,
+            data);
         g_object_unref(launcher);
-
-        if (proc == NULL) {
-            g_warning("Webhook '%s': failed to spawn: %s",
-                      name, error->message);
-            g_clear_error(&error);
-            webhook_finish_data_free(data);
-            return;
-        }
-
-        g_subprocess_communicate_utf8_async(proc, NULL, NULL,
-                                             on_webhook_shell_finish, data);
-        g_object_unref(proc);
 
     } else if (g_str_equal(mode, "prompt")) {
         /* Prompt mode: substitute {{body}}, process through AI session */
@@ -12660,7 +12628,6 @@ on_upgrade_pull_finish(
     g_autofree gchar    *stdout_buf = NULL;
     GError              *error = NULL;
     GSubprocessLauncher *launcher;
-    GSubprocess         *build_proc;
 
     g_subprocess_communicate_utf8_finish(proc, result,
                                          &stdout_buf, NULL, &error);
@@ -12708,7 +12675,7 @@ on_upgrade_pull_finish(
         G_SUBPROCESS_FLAGS_STDOUT_PIPE | G_SUBPROCESS_FLAGS_STDERR_MERGE);
     g_subprocess_launcher_set_cwd(launcher, data->source_root);
 
-    build_proc = g_subprocess_launcher_spawnv(launcher,
+    lc_spawn_communicate_utf8_async(launcher, 0,
         (const gchar * const[]){
             "/bin/sh", "-c",
 #ifdef NDEBUG
@@ -12718,22 +12685,11 @@ on_upgrade_pull_finish(
 #endif
             NULL
         },
-        &error);
+        NULL,
+        on_upgrade_build_finish,
+        on_upgrade_build_spawn_failed,
+        data);
     g_object_unref(launcher);
-
-    if (build_proc == NULL) {
-        g_autofree gchar *err_msg = g_strdup_printf(
-            "Failed to start build: %s",
-            error ? error->message : "unknown error");
-        command_send_response(data->base, err_msg);
-        if (error) g_error_free(error);
-        upgrade_data_free(data);
-        return;
-    }
-
-    g_subprocess_communicate_utf8_async(build_proc, NULL, NULL,
-                                        on_upgrade_build_finish, data);
-    g_object_unref(build_proc);
 }
 
 /**
@@ -12809,28 +12765,42 @@ on_upgrade_build_finish(
  *
  * Returns: %G_SOURCE_REMOVE (one-shot timer)
  */
+/* systemctl's exit is not waited for by anything: the restart kills us. */
+static void
+on_restart_systemctl_done(
+    GObject      *source,
+    GAsyncResult *result,
+    gpointer      user_data
+){
+    (void)user_data;
+    (void)g_subprocess_communicate_utf8_finish(G_SUBPROCESS(source), result,
+                                               NULL, NULL, NULL);
+}
+
+static void
+on_restart_systemctl_spawn_failed(
+    const GError *error,
+    gpointer      user_data
+){
+    (void)user_data;
+    g_warning("restart_timeout_cb: Failed to start systemctl: %s",
+              error->message);
+}
+
 static gboolean
 restart_timeout_cb(gpointer user_data)
 {
-    GSubprocess *proc;
-    GError *error = NULL;
-
     (void)user_data;  /* unused */
 
-    proc = g_subprocess_new(
-        G_SUBPROCESS_FLAGS_NONE,
-        &error,
-        "systemctl", "--user", "restart", "libreclaw.service",
+    /* Forked on a worker, like every child of the loop (#596). */
+    lc_spawn_communicate_utf8_async(
+        NULL, G_SUBPROCESS_FLAGS_NONE,
+        (const gchar * const[]){
+            "systemctl", "--user", "restart", "libreclaw.service", NULL },
+        NULL,
+        on_restart_systemctl_done,
+        on_restart_systemctl_spawn_failed,
         NULL);
-
-    if (proc == NULL) {
-        g_warning("restart_timeout_cb: Failed to start systemctl: %s",
-                  error ? error->message : "unknown error");
-        if (error)
-            g_error_free(error);
-    } else {
-        g_object_unref(proc);
-    }
 
     return G_SOURCE_REMOVE;
 }
@@ -13022,4 +12992,108 @@ on_resume_message_finish(
 
 out:
     resume_data_free(data);
+}
+
+/* ------------------------------------------------------------------ */
+/* Spawn failures (VENTURE #596)                                       */
+/*                                                                     */
+/* Each child is started on a worker by                               */
+/* lc_spawn_communicate_utf8_async(); when it cannot be started,      */
+/* these answer as the inline failure branches did, on the loop.      */
+/* ------------------------------------------------------------------ */
+
+static void
+on_command_shell_spawn_failed(
+    const GError *error,
+    gpointer      user_data
+){
+    CommandDispatchData *ddata = (CommandDispatchData *)user_data;
+    g_autofree gchar    *err_msg = NULL;
+
+    g_warning("Command '!%s': spawn failed: %s",
+              ddata->cmd_name, error->message);
+    err_msg = g_strdup_printf("Error running !%s: %s",
+                              ddata->cmd_name, error->message);
+    command_send_response(ddata, err_msg);
+    command_dispatch_data_free(ddata);
+}
+
+static void
+on_check_upgrade_spawn_failed(
+    const GError *error,
+    gpointer      user_data
+){
+    CommandDispatchData *ddata = (CommandDispatchData *)user_data;
+    g_autofree gchar    *err_msg = NULL;
+
+    err_msg = g_strdup_printf("Failed to check for updates: %s",
+                              error->message);
+    command_send_response(ddata, err_msg);
+    command_dispatch_data_free(ddata);
+}
+
+static void
+on_upgrade_pull_spawn_failed(
+    const GError *error,
+    gpointer      user_data
+){
+    UpgradeData      *udata = (UpgradeData *)user_data;
+    g_autofree gchar *err_msg = NULL;
+
+    err_msg = g_strdup_printf("Failed to start upgrade: %s",
+                              error->message);
+    command_send_response(udata->base, err_msg);
+    upgrade_data_free(udata);
+}
+
+static void
+on_upgrade_build_spawn_failed(
+    const GError *error,
+    gpointer      user_data
+){
+    UpgradeData      *udata = (UpgradeData *)user_data;
+    g_autofree gchar *err_msg = NULL;
+
+    err_msg = g_strdup_printf("Failed to start build: %s", error->message);
+    command_send_response(udata->base, err_msg);
+    upgrade_data_free(udata);
+}
+
+static void
+on_cron_shell_spawn_failed(
+    const GError *error,
+    gpointer      user_data
+){
+    CronFinishData *data = (CronFinishData *)user_data;
+
+    g_warning("Cron '%s': failed to spawn command: %s",
+              data->name, error->message);
+    cron_finish_data_free(data);
+}
+
+static void
+on_webhook_shell_spawn_failed(
+    const GError *error,
+    gpointer      user_data
+){
+    WebhookFinishData *data = (WebhookFinishData *)user_data;
+
+    g_warning("Webhook '%s': failed to spawn: %s",
+              data->name, error->message);
+    webhook_finish_data_free(data);
+}
+
+static void
+on_cron_thread_dump_spawn_failed(
+    const GError *error,
+    gpointer      user_data
+){
+    CronFinishData   *data = (CronFinishData *)user_data;
+    g_autofree gchar *dump = NULL;
+
+    g_warning("thread_dump: gdb spawn failed: %s", error->message);
+    LC_SET_PTRACER(0);
+    dump = capture_thread_dump();
+    cron_send_to_channel(data, dump);
+    cron_finish_data_free(data);
 }

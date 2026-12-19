@@ -9,6 +9,7 @@
 
 #include "libreclaw.h"
 #include "lc-dashboard-pages.h"
+#include "util/lc-spawn.h"
 
 #include <libsoup/soup.h>
 #include <json-glib/json-glib.h>
@@ -1280,6 +1281,22 @@ handle_api_commands(
     send_json_response(msg, 200, json_str);
 }
 
+/* The command could not be started (it is started on a worker, #596). */
+static void
+on_command_shell_spawn_failed(const GError *error,
+                              gpointer      user_data)
+{
+    DashboardCommandData *data = (DashboardCommandData *)user_data;
+    g_autofree gchar     *err_msg = NULL;
+
+    err_msg = g_strdup_printf("Failed to spawn: %s", error->message);
+    send_json_error(data->msg, 500, err_msg);
+    soup_server_message_unpause(data->msg);
+
+    g_free(data->cmd_name);
+    g_slice_free(DashboardCommandData, data);
+}
+
 static void
 on_command_shell_finish(GObject      *source,
                         GAsyncResult *result,
@@ -1446,24 +1463,8 @@ handle_api_commands_run(
     if (lc_command_get_payload_kind(found) ==
         LC_CRON_PAYLOAD_SHELL_COMMAND)
     {
-        GSubprocess          *proc;
-        GError               *error = NULL;
         DashboardCommandData *data;
-
-        proc = g_subprocess_new(
-            G_SUBPROCESS_FLAGS_STDOUT_PIPE |
-            G_SUBPROCESS_FLAGS_STDERR_MERGE,
-            &error,
-            "/bin/sh", "-c", lc_command_get_payload(found), NULL);
-
-        if (proc == NULL) {
-            g_autofree gchar *err_msg = NULL;
-            err_msg = g_strdup_printf("Failed to spawn: %s",
-                                       error->message);
-            send_json_error(msg, 500, err_msg);
-            g_error_free(error);
-            return;
-        }
+        const gchar          *argv[] = { "/bin/sh", "-c", NULL, NULL };
 
         soup_server_message_pause(msg);
 
@@ -1472,10 +1473,16 @@ handle_api_commands_run(
         data->msg       = msg;
         data->cmd_name  = g_strdup(cmd_name);
 
-        g_subprocess_communicate_utf8_async(proc, NULL, NULL,
-                                             on_command_shell_finish,
-                                             data);
-        g_object_unref(proc);
+        /* Forked on a worker, not in the route handler (#596). */
+        argv[2] = lc_command_get_payload(found);
+        lc_spawn_communicate_utf8_async(
+            NULL,
+            G_SUBPROCESS_FLAGS_STDOUT_PIPE |
+            G_SUBPROCESS_FLAGS_STDERR_MERGE,
+            argv, NULL,
+            on_command_shell_finish,
+            on_command_shell_spawn_failed,
+            data);
     } else {
         /* AI prompt command */
         g_autofree gchar  *sess_key = NULL;

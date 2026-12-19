@@ -164,7 +164,7 @@ commands:
 Anyone whose message the agent answers, in a room the =channels= list allows --- except a sender the channel does not vouch for (an unverified device in an encrypted Matrix room, read under =encryption_accept: unverified=), who is refused silently and not shown them in =!help= (Since 0.41.0, VENTURE #589).  See [[*Who counts as the sender][Who counts as the sender]].
 
 *** Payload Kinds
-*=shell_command=* -- Runs the =command= string via =/bin/sh -c=. Stdout (merged with stderr) is sent as the response. If the process fails to spawn, an error message is returned instead.
+*=shell_command=* -- Runs the =command= string via =/bin/sh -c=. Stdout (merged with stderr) is sent as the response. If the process fails to spawn, an error message is returned instead.  The process is forked on a worker thread, never on the main loop (Since 0.43.1, VENTURE #596: =g_subprocess_new()= forks and waits for the exec before it returns, and it ran in the inbound handler); its output is read asynchronously.  The same holds for the dashboard's =/api/commands/run=, cron and webhook =shell_command=s, =thread_dump='s gdb, =!check-upgrade=, =!upgrade= and =!restart='s =systemctl= --- =util/lc-spawn.h=, and =tests/test-loop-spawn.sh= fails the build on a direct spawn in =lc-app.c= or the dashboard.
 
 *=ai_prompt=* -- Sends the =prompt= string through a dedicated AI session (session key: =command::<name>=). The AI's response is returned. This session is separate from the user's conversation session.
 
