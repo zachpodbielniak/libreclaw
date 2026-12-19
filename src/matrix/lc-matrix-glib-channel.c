@@ -2599,7 +2599,9 @@ invite_consider(
         g_hash_table_contains(self->invite_seen, room_id))
         return;
 
-    /* matrix-glib 0.22.4 keeps no invite's sender: nobody is listed. */
+#if MATRIX_GLIB_CHECK_VERSION(0, 22, 5)
+    inviter = matrix_room_get_invite_sender(room);
+#endif
 
     room_esc = lc_verification_escape(room_id);
     who_esc  = lc_verification_escape(inviter != NULL ? inviter

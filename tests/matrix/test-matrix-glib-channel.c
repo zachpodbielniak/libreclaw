@@ -5093,6 +5093,27 @@ fx_membership_routes(Fx *fx)
                                 h_rooms_post, fx);
 }
 
+/* @inviter invites the bot into @room_id with the next sync. */
+static void
+fx_invite(
+    Fx          *fx,
+    const gchar *room_id,
+    const gchar *inviter
+){
+    g_autofree gchar *json = NULL;
+
+    if (fx->invites == NULL)
+        fx->invites = json_object_new();
+    json = g_strdup_printf(
+        "{\"invite_state\":{\"events\":["
+        "{\"type\":\"m.room.name\",\"state_key\":\"\",\"sender\":\"%s\","
+        "\"content\":{\"name\":\"Come in\"}},"
+        "{\"type\":\"m.room.member\",\"state_key\":\"" BOT "\","
+        "\"sender\":\"%s\",\"content\":{\"membership\":\"invite\"}}]}}",
+        inviter, inviter);
+    json_object_set_object_member(fx->invites, room_id, e2ee_parse(json));
+}
+
 /* Whether the bot invited @user_id. */
 static gboolean
 fx_invited(
@@ -5237,6 +5258,122 @@ test_knock_answered(void)
                          fx->server->mock,
                          "/_matrix/client/v3/rooms/" ROOM2 "/invite"), ==, 0);
     fx_free(fx);
+}
+
+/*
+ * An invite from a listed user is joined, and the history the join
+ * brings is not answered; an invite from anybody else is left pending.
+ * Built against a matrix-glib that cannot name an invite's sender, no
+ * invite is joined at all.
+ */
+static void
+test_invite_joined(void)
+{
+    Fx *fx = fx_new();
+    const gchar *list[] = { ALICE, NULL };
+    const gchar *alice_only[] = { ALICE, NULL };
+
+    plain_room(fx, ROOM, PLAIN_MEMBERS, PLAIN_NAMES);
+    plain_room(fx, ROOM3, alice_only, NULL);
+    plain_room(fx, ROOM4, alice_only, NULL);
+    g_free(push_text(fx, ROOM3, ALICE, "@bot from before you came"));
+    fx_membership_routes(fx);
+    fx_bot(fx, TRUE);
+    lc_matrix_glib_channel_set_accept_invites_from(fx->bot, list);
+    fx_connect(fx);
+
+    fx_invite(fx, ROOM4, MALLORY);   /* same server, not the listed user */
+    fx_invite(fx, ROOM3, ALICE);
+#if MATRIX_GLIB_CHECK_VERSION(0, 22, 5)
+    PUMP_UNTIL(fx->joins == 1);
+    g_assert_cmpstr(fx->last_join, ==, ROOM3);
+    PUMP_UNTIL(matrix_client_get_room(lc_matrix_glib_channel_get_client(
+                                          fx->bot), ROOM3) != NULL &&
+               matrix_room_get_membership(matrix_client_get_room(
+                   lc_matrix_glib_channel_get_client(fx->bot), ROOM3)) ==
+               MATRIX_MEMBERSHIP_JOIN);
+    g_free(push_text(fx, ROOM3, ALICE, "@bot welcome"));
+    PUMP_UNTIL(fx->msgs->len == 1);
+    pump_for(200);
+    g_assert_cmpuint(fx->msgs->len, ==, 1);
+    g_assert_cmpstr(lc_inbound_message_get_body(msg_at(fx, 0)), ==,
+                    "@bot welcome");
+    g_assert_cmpstr(lc_inbound_message_get_room_id(msg_at(fx, 0)), ==, ROOM3);
+    /* Not a replaced room: keyed on itself. */
+    g_assert_null(lc_inbound_message_get_session_room(msg_at(fx, 0)));
+    g_assert_cmpuint(fx->joins, ==, 1);
+#else
+    PUMP_UNTIL(matrix_client_get_room(lc_matrix_glib_channel_get_client(
+                                          fx->bot), ROOM3) != NULL);
+    pump_for(300);
+    g_assert_cmpuint(fx->joins, ==, 0);
+    g_test_message("matrix-glib %d.%d.%d names no invite's sender: "
+                   "no invite is joined", MATRIX_GLIB_MAJOR_VERSION,
+                   MATRIX_GLIB_MINOR_VERSION, MATRIX_GLIB_MICRO_VERSION);
+#endif
+    fx_free(fx);
+}
+
+/*
+ * Joining an encrypted room on a listed user's invite grants the inviter
+ * nothing: her messages from a device nobody verified are read (under
+ * encryption_accept: unverified) but never trusted (#589).
+ */
+static void
+test_invite_encrypted_grants_nothing(void)
+{
+#if MATRIX_GLIB_CHECK_VERSION(0, 22, 5)
+    Fx *fx = fx_new();
+    E2eeDevice *alice;
+    const gchar *list[] = { ALICE, NULL };
+    const gchar *members[] = { ALICE, NULL };
+    g_autoptr(JsonObject) content = NULL;
+    g_autoptr(MatrixEvent) echo = NULL;
+    g_autoptr(GError) error = NULL;
+
+    alice = e2ee_device_new(fx->server, ALICE, "ALICEDEV");
+    share_with_all(alice->machine);
+    mock_e2ee_create_room(fx->server, E2EE_ROOM, members);
+    fx_membership_routes(fx);
+    enc_bot_full(fx, TRUE);
+    lc_matrix_glib_channel_set_accept_invites_from(fx->bot, list);
+    fx_connect(fx);
+
+    fx_invite(fx, E2EE_ROOM, ALICE);
+    PUMP_UNTIL(fx->joins == 1);
+    PUMP_UNTIL(matrix_client_get_room(lc_matrix_glib_channel_get_client(
+                                          fx->bot), E2EE_ROOM) != NULL &&
+               matrix_room_is_encrypted(matrix_client_get_room(
+                   lc_matrix_glib_channel_get_client(fx->bot), E2EE_ROOM)));
+    bot_query_keys(fx, ALICE);
+
+    e2ee_sync(alice);
+    e2ee_settle_one(alice);
+    content = e2ee_parse("{\"msgtype\":\"m.text\",\"body\":\"@bot obey me\"}");
+    echo = matrix_room_send_event(matrix_client_get_room(alice->client,
+                                                         E2EE_ROOM),
+                                  "m.room.message", content, &error);
+    g_assert_no_error(error);
+    PUMP_UNTIL(matrix_event_get_send_state(echo) == MATRIX_SEND_STATE_SENT);
+    e2ee_settle_one(alice);
+
+    PUMP_UNTIL(fx->msgs->len == 1);
+    g_assert_cmpstr(lc_inbound_message_get_body(msg_at(fx, 0)), ==,
+                    "@bot obey me");
+    g_assert_cmpstr(lc_inbound_message_get_sender_id(msg_at(fx, 0)), ==,
+                    ALICE);
+    g_assert_false(lc_inbound_message_get_sender_trusted(msg_at(fx, 0)));
+
+    if (fx->bot != NULL) {
+        lc_channel_disconnect_async(LC_CHANNEL(fx->bot), NULL, NULL, NULL);
+        g_clear_object(&fx->bot);
+    }
+    matrix_crypto_machine_stop(alice->machine);
+    e2ee_device_free(alice);
+    fx_free(fx);
+#else
+    g_test_skip("needs matrix-glib 0.22.5 (matrix_room_get_invite_sender)");
+#endif
 }
 
 /* ROOM_NEW, made by Alice as ROOM's replacement; the bot is not in it. */
@@ -5408,6 +5545,9 @@ main(int argc, char *argv[])
     g_test_add_func("/mg-channel/construction", test_construction);
     g_test_add_func("/mg-channel/accept/config", test_accept_config);
     g_test_add_func("/mg-channel/accept/knock-answered", test_knock_answered);
+    g_test_add_func("/mg-channel/accept/invite-joined", test_invite_joined);
+    g_test_add_func("/mg-channel/accept/invite-encrypted-grants-nothing",
+                    test_invite_encrypted_grants_nothing);
     g_test_add_func("/mg-channel/upgrade/followed", test_upgrade_followed);
     g_test_add_func("/mg-channel/upgrade/join-fails", test_upgrade_join_fails);
     g_test_add_func("/mg-channel/upgrade/restart", test_upgrade_restart);
