@@ -851,9 +851,11 @@ lc_matrix_crypto_state_get_device_display_name(LcMatrixCryptoState *self)
  *
  * Starts from matrix-glib's defaults (forwarded keys only from our own
  * verified devices) and sets the share mode from
- * `channels.matrix.encryption_share`.  The default is `all`, because
- * libreclaw cannot verify devices yet (decision e21e4fd3); `verified`
- * gives the strict behaviour.
+ * `channels.matrix.encryption_share`.  The default is `verified`, as
+ * the header has always said (VENTURE #806): it was `all` from decision
+ * e21e4fd3, whose reason -- libreclaw could not verify devices -- has
+ * not held since device verification arrived (#595).  `cross_signed`
+ * and `all` widen it on purpose.
  *
  * The blacklist switch (matrix_crypto_policy_set_blacklist_unverified())
  * is set only for `verified`, where it changes nothing but says the same
@@ -878,10 +880,10 @@ lc_matrix_crypto_state_policy_from_config(
         share = lc_config_get_channel_string(config, "matrix",
                                              LC_MATRIX_CRYPTO_POLICY_KEY);
 
-    if (share == NULL || g_strcmp0(share, "all") == 0) {
-        mode = MATRIX_KEY_SHARE_ALL;
-    } else if (g_strcmp0(share, "verified") == 0) {
+    if (share == NULL || g_strcmp0(share, "verified") == 0) {
         mode = MATRIX_KEY_SHARE_VERIFIED;
+    } else if (g_strcmp0(share, "all") == 0) {
+        mode = MATRIX_KEY_SHARE_ALL;
     } else if (g_strcmp0(share, "cross_signed") == 0) {
         mode = MATRIX_KEY_SHARE_CROSS_SIGNED;
     } else {

@@ -8360,7 +8360,8 @@ lc_matrix_glib_channel_new_from_config(
                                             FALSE));
 
     /*
-     * encryption_share (all, the default; cross_signed; verified): one
+     * encryption_share (verified, the default since #806; cross_signed;
+     * all): one
      * key for the key-sharing policy, parsed by the crypto state.  A
      * typo is refused rather than guessed at: guessing "all" would hand
      * room keys to devices nobody vouched for.

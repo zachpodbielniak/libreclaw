@@ -242,7 +242,7 @@ The encrypted channel keeps each agent's Matrix state (SQLCipher store, sealed s
 | Key                                | Default    | Meaning                                                                                              |
 |------------------------------------+------------+------------------------------------------------------------------------------------------------------|
 | =channels.matrix.encryption=         | =false=      | Read and write encrypted rooms (selects the matrix-glib channel).                                     |
-| =channels.matrix.encryption_share=   | =all=   | Who receives the room keys of the agent's messages: =all= (every device that is not blocked; the default, because libreclaw cannot verify devices yet), =cross_signed= or =verified= (strict). Anything else is refused. |
+| =channels.matrix.encryption_share=   | =verified= | Who receives the room keys of the agent's messages: =verified= (strict: devices the agent verified; the default since 0.45.0, VENTURE #806 --- it was =all= while libreclaw could not verify devices), =cross_signed= or =all= (every device that is not blocked). Anything else is refused. |
 | =channels.matrix.encryption_accept=  | =unverified=   | Which decrypted messages are read: =unverified= (the default: unverified devices are answered, but their sender is never trusted --- no built-in =!= command, no config =commands:=, no plugin command unless it opts in, no =$ OVERRIDE=) or =verified= (strict: only a sender authenticated by a verified device). Plaintext in an encrypted room is always dropped. Anything else is refused. |
 | =channels.matrix.device_id=          | from token | The device the access token belongs to, when the homeserver's =whoami= does not name one.          |
 

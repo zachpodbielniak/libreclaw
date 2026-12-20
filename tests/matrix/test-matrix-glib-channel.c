@@ -3230,9 +3230,11 @@ enc_fx_new_defaults(void)
  * With NO encryption_accept and NO encryption_share set, a device nobody
  * verified is answered -- its message is handed on -- but its sender is
  * untrusted, so "!sessions" reaches LcApp flagged untrusted and is
- * refused there (test-sender-trust.c: /sender-trust/...); and the bot's
- * own messages are encrypted for that unverified device, which reads
- * them.
+ * refused there (test-sender-trust.c: /sender-trust/...).  The bot's own
+ * messages are NOT encrypted for that device: encryption_share defaults
+ * to `verified` since VENTURE #806 (it was `all` while libreclaw could
+ * not verify devices, decision e21e4fd3), so the unverified device gets
+ * the event and no key to read it.
  */
 static void
 test_defaults_unverified_answered_never_trusted(void)
@@ -3251,9 +3253,9 @@ test_defaults_unverified_answered_never_trusted(void)
                     ALICE);
     g_assert_false(lc_inbound_message_get_sender_trusted(msg_at(e->fx, 0)));
 
-    /* outbound: the room key goes to the unverified device */
+    /* outbound: sent, but the room key is withheld from the device */
     out = lc_outbound_message_new("matrix", E2EE_ROOM, NULL,
-                                  "shared with an unverified device", NULL,
+                                  "not for an unverified device", NULL,
                                   NULL);
     g_assert_true(bot_send(e->fx, out, &error));
     g_assert_no_error(error);
@@ -3261,8 +3263,9 @@ test_defaults_unverified_answered_never_trusted(void)
     e2ee_sync(e->alice);
     e2ee_settle_one(e->alice);
     last = last_event(e->alice);
-    g_assert_cmpstr(body_of_decrypted(last), ==,
-                    "shared with an unverified device");
+    g_assert_true(MATRIX_IS_ENCRYPTED_EVENT(last));
+    g_assert_null(matrix_encrypted_event_get_decrypted(
+        MATRIX_ENCRYPTED_EVENT(last)));
     enc_fx_free(e);
 }
 

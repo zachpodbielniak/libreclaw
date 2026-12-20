@@ -494,6 +494,16 @@ channels:
     #   Since 0.25.15.
     # upload_deadline_seconds: 120
 
+    # End-to-end encryption (the matrix-glib channel, MATRIX_GLIB=1
+    # builds only).  encryption_share says who receives the room keys of
+    # the agent's messages: verified (only devices the agent verified;
+    # the default since 0.45.0), cross_signed, or all (every device that
+    # is not blocked; the default before 0.45.0).  A person on a device
+    # the agent has not verified sees its messages as undecryptable
+    # until it is verified (libreclaw matrix-verify).
+    # encryption: true
+    # encryption_share: verified
+
     # Smart reply: when require_mention is true and the bot is
     # @-mentioned in a group room, the response is sent as a Matrix
     # m.relates_to / m.in_reply_to reply anchored to the triggering
