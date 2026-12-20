@@ -464,6 +464,8 @@ The MCP tool is =create_room= in =libreclaw-mcp-server= (category =rooms=, never
 **** =POST /api/v1/inject=
 Submit a message for AI processing. The AI response is returned synchronously (the HTTP connection is held open until the AI responds).
 
+The turn runs to its end whatever happens to the request: if the client hangs up, or the API server is stopped or reloaded, while it runs, the answer has nobody to go to and is dropped (=reply_alias= routing still applies while the server is up).  Before 0.45.0 (VENTURE #803) the completion wrote into the freed connection or server and crashed the daemon; the dashboard's =/api/chat/send= and =/api/commands/run= had the same fault and the same fix.
+
 *Request:*
 
 #+begin_src json

@@ -46,32 +46,44 @@ G_DEFINE_FINAL_TYPE(LcDashboard, lc_dashboard, G_TYPE_OBJECT)
 /* Async callback context structs                                      */
 /* ------------------------------------------------------------------ */
 
+/*
+ * Every paused request holds its message by reference and answers it
+ * only while the client is connected (dash_hold() / dash_release(),
+ * VENTURE #803).  They were borrowed -- "held by pause" -- but a pause
+ * does not keep a message alive past its connection: a browser tab
+ * closed during a long turn, or the dashboard stopped by a reload, left
+ * the completion writing into a freed SoupServerMessage.  A database a
+ * worker reads is referenced for the same reason.
+ */
 typedef struct {
-    LcDashboard       *dashboard;  /* borrowed */
-    SoupServerMessage  *msg;       /* borrowed, held by pause */
+    SoupServerMessage  *msg;       /* owned ref, paused */
+    gboolean            gone;      /* the client disconnected */
     gchar              *session_key; /* owned */
 } DashboardChatData;
 
 typedef struct {
-    LcDashboard       *dashboard;  /* borrowed */
-    SoupServerMessage  *msg;       /* borrowed, held by pause */
+    SoupServerMessage  *msg;       /* owned ref, paused */
+    gboolean            gone;
     gchar              *cmd_name;  /* owned */
 } DashboardCommandData;
 
 typedef struct {
-    SoupServerMessage *msg;        /* borrowed, held by pause */
+    SoupServerMessage *msg;        /* owned ref, paused */
+    gboolean           gone;
     gchar             *workspace;  /* owned */
     gchar             *ai_session_id; /* owned */
 } DashboardHistoryData;
 
 typedef struct {
-    SoupServerMessage *msg;        /* borrowed, held by pause */
-    LcDatabase        *database;   /* borrowed */
+    SoupServerMessage *msg;        /* owned ref, paused */
+    gboolean           gone;
+    LcDatabase        *database;   /* owned ref */
 } DashboardSessionsData;
 
 typedef struct {
-    SoupServerMessage *msg;        /* borrowed, held by pause */
-    LcDatabase        *database;   /* borrowed */
+    SoupServerMessage *msg;        /* owned ref, paused */
+    gboolean           gone;
+    LcDatabase        *database;   /* owned ref */
     gint               limit;
     gchar             *action_filter; /* owned, may be NULL */
 } DashboardAuditData;
@@ -127,6 +139,67 @@ send_json_error(SoupServerMessage *msg,
     g_object_unref(b);
 
     send_json_response(msg, status_code, json_str);
+}
+
+/* ------------------------------------------------------------------ */
+/* Paused requests (VENTURE #803)                                      */
+/* ------------------------------------------------------------------ */
+
+static void
+on_dash_client_gone(
+    SoupServerMessage *msg,
+    gpointer           gone
+){
+    (void)msg;
+    *(gboolean *)gone = TRUE;
+}
+
+/* Pauses @msg and returns a reference to it; *@gone turns TRUE if the
+ * client disconnects before dash_release(). */
+static SoupServerMessage *
+dash_hold(
+    SoupServerMessage *msg,
+    gboolean          *gone
+){
+    *gone = FALSE;
+    g_signal_connect(msg, "disconnected", G_CALLBACK(on_dash_client_gone),
+                     gone);
+    soup_server_message_pause(msg);
+    return g_object_ref(msg);
+}
+
+static void
+dash_answer(
+    SoupServerMessage *msg,
+    gboolean           gone,
+    guint              status,
+    const gchar       *json
+){
+    if (!gone)
+        send_json_response(msg, status, json);
+}
+
+static void
+dash_error(
+    SoupServerMessage *msg,
+    gboolean           gone,
+    guint              status,
+    const gchar       *message
+){
+    if (!gone)
+        send_json_error(msg, status, message);
+}
+
+/* Unpauses @msg if its client is still there, and drops the reference. */
+static void
+dash_release(
+    SoupServerMessage *msg,
+    gboolean          *gone
+){
+    g_signal_handlers_disconnect_by_data(msg, gone);
+    if (!*gone)
+        soup_server_message_unpause(msg);
+    g_object_unref(msg);
 }
 
 /* Parse JSON request body. Caller must unref the returned parser. */
@@ -793,14 +866,15 @@ load_sessions_done(
 
     json_str = (gchar *)g_task_propagate_pointer(G_TASK(res), &error);
     if (error != NULL) {
-        send_json_error(sd->msg, 500, error->message);
+        dash_error(sd->msg, sd->gone, 500, error->message);
         g_error_free(error);
     } else {
-        send_json_response(sd->msg, 200, json_str);
+        dash_answer(sd->msg, sd->gone, 200, json_str);
         g_free(json_str);
     }
 
-    soup_server_message_unpause(sd->msg);
+    dash_release(sd->msg, &sd->gone);
+    g_clear_object(&sd->database);
     g_slice_free(DashboardSessionsData, sd);
 }
 
@@ -826,10 +900,8 @@ handle_api_sessions(
     }
 
     sd = g_slice_new0(DashboardSessionsData);
-    sd->msg      = msg;
-    sd->database = self->database;
-
-    soup_server_message_pause(msg);
+    sd->msg      = dash_hold(msg, &sd->gone);
+    sd->database = g_object_ref(self->database);
 
     task = g_task_new(NULL, NULL, load_sessions_done, sd);
     g_task_set_task_data(task, sd, NULL); /* freed in done cb */
@@ -929,14 +1001,15 @@ query_audit_done(
 
     json_str = (gchar *)g_task_propagate_pointer(G_TASK(res), &error);
     if (error != NULL) {
-        send_json_error(ad->msg, 500, error->message);
+        dash_error(ad->msg, ad->gone, 500, error->message);
         g_error_free(error);
     } else {
-        send_json_response(ad->msg, 200, json_str);
+        dash_answer(ad->msg, ad->gone, 200, json_str);
         g_free(json_str);
     }
 
-    soup_server_message_unpause(ad->msg);
+    dash_release(ad->msg, &ad->gone);
+    g_clear_object(&ad->database);
     g_free(ad->action_filter);
     g_slice_free(DashboardAuditData, ad);
 }
@@ -980,12 +1053,10 @@ handle_api_audit(
     }
 
     ad = g_slice_new0(DashboardAuditData);
-    ad->msg           = msg;
-    ad->database      = self->database;
+    ad->msg           = dash_hold(msg, &ad->gone);
+    ad->database      = g_object_ref(self->database);
     ad->limit         = limit;
     ad->action_filter = g_strdup(action_filter);
-
-    soup_server_message_pause(msg);
 
     task = g_task_new(NULL, NULL, query_audit_done, ad);
     g_task_set_task_data(task, ad, NULL); /* freed in done cb */
@@ -1049,8 +1120,8 @@ on_dashboard_chat_finish(GObject      *source,
     json_node_unref(root);
     g_object_unref(b);
 
-    send_json_response(data->msg, 200, json_str);
-    soup_server_message_unpause(data->msg);
+    dash_answer(data->msg, data->gone, 200, json_str);
+    dash_release(data->msg, &data->gone);
 
     g_free(data->session_key);
     g_slice_free(DashboardChatData, data);
@@ -1116,11 +1187,8 @@ handle_api_chat_send(
         "dashboard", NULL, message_text, 0);
 
     /* Pause HTTP response until AI finishes */
-    soup_server_message_pause(msg);
-
     data = g_slice_new0(DashboardChatData);
-    data->dashboard   = self;
-    data->msg         = msg;
+    data->msg         = dash_hold(msg, &data->gone);
     data->session_key = g_strdup(session_key);
 
     lc_session_process_message_async(session, inbound, NULL,
@@ -1169,14 +1237,14 @@ load_history_done(
 
     history = (gchar *)g_task_propagate_pointer(G_TASK(res), &error);
     if (error != NULL) {
-        send_json_error(hd->msg, 500, error->message);
+        dash_error(hd->msg, hd->gone, 500, error->message);
         g_error_free(error);
     } else {
-        send_json_response(hd->msg, 200, history);
+        dash_answer(hd->msg, hd->gone, 200, history);
         g_free(history);
     }
 
-    soup_server_message_unpause(hd->msg);
+    dash_release(hd->msg, &hd->gone);
     g_free(hd->workspace);
     g_free(hd->ai_session_id);
     g_slice_free(DashboardHistoryData, hd);
@@ -1196,11 +1264,9 @@ dispatch_history_async(
     GTask                *task;
 
     hd = g_slice_new0(DashboardHistoryData);
-    hd->msg           = msg;
+    hd->msg           = dash_hold(msg, &hd->gone);
     hd->workspace     = g_strdup(workspace);
     hd->ai_session_id = g_strdup(ai_session_id);
-
-    soup_server_message_pause(msg);
 
     task = g_task_new(NULL, NULL, load_history_done, hd);
     g_task_set_task_data(task, hd, NULL); /* freed in done cb */
@@ -1372,14 +1438,15 @@ load_chat_sessions_done(
 
     json_str = (gchar *)g_task_propagate_pointer(G_TASK(res), &error);
     if (error != NULL) {
-        send_json_error(sd->msg, 500, error->message);
+        dash_error(sd->msg, sd->gone, 500, error->message);
         g_error_free(error);
     } else {
-        send_json_response(sd->msg, 200, json_str);
+        dash_answer(sd->msg, sd->gone, 200, json_str);
         g_free(json_str);
     }
 
-    soup_server_message_unpause(sd->msg);
+    dash_release(sd->msg, &sd->gone);
+    g_clear_object(&sd->database);
     g_slice_free(DashboardSessionsData, sd);
 }
 
@@ -1405,10 +1472,8 @@ handle_api_chat_sessions(
     }
 
     sd = g_slice_new0(DashboardSessionsData);
-    sd->msg      = msg;
-    sd->database = self->database;
-
-    soup_server_message_pause(msg);
+    sd->msg      = dash_hold(msg, &sd->gone);
+    sd->database = g_object_ref(self->database);
 
     task = g_task_new(NULL, NULL, load_chat_sessions_done, sd);
     g_task_set_task_data(task, sd, NULL); /* freed in done cb */
@@ -1550,8 +1615,8 @@ on_command_shell_spawn_failed(const GError *error,
     g_autofree gchar     *err_msg = NULL;
 
     err_msg = g_strdup_printf("Failed to spawn: %s", error->message);
-    send_json_error(data->msg, 500, err_msg);
-    soup_server_message_unpause(data->msg);
+    dash_error(data->msg, data->gone, 500, err_msg);
+    dash_release(data->msg, &data->gone);
 
     g_free(data->cmd_name);
     g_slice_free(DashboardCommandData, data);
@@ -1602,8 +1667,8 @@ on_command_shell_finish(GObject      *source,
     json_node_unref(root);
     g_object_unref(b);
 
-    send_json_response(data->msg, 200, json_str);
-    soup_server_message_unpause(data->msg);
+    dash_answer(data->msg, data->gone, 200, json_str);
+    dash_release(data->msg, &data->gone);
 
     g_free(data->cmd_name);
     g_slice_free(DashboardCommandData, data);
@@ -1653,8 +1718,8 @@ on_command_ai_finish(GObject      *source,
     json_node_unref(root);
     g_object_unref(b);
 
-    send_json_response(data->msg, 200, json_str);
-    soup_server_message_unpause(data->msg);
+    dash_answer(data->msg, data->gone, 200, json_str);
+    dash_release(data->msg, &data->gone);
 
     g_free(data->cmd_name);
     g_slice_free(DashboardCommandData, data);
@@ -1729,11 +1794,8 @@ handle_api_commands_run(
         DashboardCommandData *data;
         const gchar          *argv[] = { "/bin/sh", "-c", NULL, NULL };
 
-        soup_server_message_pause(msg);
-
         data = g_slice_new0(DashboardCommandData);
-        data->dashboard = self;
-        data->msg       = msg;
+        data->msg       = dash_hold(msg, &data->gone);
         data->cmd_name  = g_strdup(cmd_name);
 
         /* Forked on a worker, not in the route handler (#596). */
@@ -1770,11 +1832,8 @@ handle_api_commands_run(
             "dashboard", "dashboard-user", "Dashboard User",
             "dashboard", NULL, lc_command_get_payload(found), 0);
 
-        soup_server_message_pause(msg);
-
         data = g_slice_new0(DashboardCommandData);
-        data->dashboard = self;
-        data->msg       = msg;
+        data->msg       = dash_hold(msg, &data->gone);
         data->cmd_name  = g_strdup(cmd_name);
 
         lc_session_process_message_async(session, inbound, NULL,

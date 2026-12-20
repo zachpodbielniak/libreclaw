@@ -3761,12 +3761,47 @@ handle_broadcast(LcApiServer *self, SoupServerMessage *msg)
 /* Endpoint handlers: inject                                           */
 /* ------------------------------------------------------------------ */
 
+/*
+ * What an inject's turn needs when it ends -- which can be minutes
+ * later, after a stop, a reload or the client hanging up (VENTURE
+ * #803).  Both used to be borrowed: a server stopped or reloaded during
+ * a long turn left on_inject_finished() reading a freed LcApiServer for
+ * its channel manager, and a client that went away left it answering a
+ * SoupServerMessage its connection had already freed.  The server is a
+ * weak reference (a turn must not keep a stopped server alive) and the
+ * message a strong one, answered only while its connection is up.
+ */
 typedef struct {
-    LcApiServer       *self;           /* borrowed */
-    SoupServerMessage  *msg;           /* borrowed, paused; NULL in fire-and-forget mode */
+    GWeakRef           self;           /* LcApiServer */
+    SoupServerMessage  *msg;           /* owned ref, paused; NULL in fire-and-forget mode */
+    gboolean            gone;          /* the client disconnected */
     gchar              *reply_channel; /* owned, nullable */
     gchar              *reply_room;    /* owned, nullable */
 } InjectFinishData;
+
+static void
+on_inject_client_gone(
+    SoupServerMessage *msg,
+    gpointer           user_data
+){
+    InjectFinishData *ifd = user_data;
+
+    (void)msg;
+    ifd->gone = TRUE;
+}
+
+static void
+inject_finish_data_free(InjectFinishData *ifd)
+{
+    if (ifd->msg != NULL) {
+        g_signal_handlers_disconnect_by_data(ifd->msg, ifd);
+        g_object_unref(ifd->msg);
+    }
+    g_weak_ref_clear(&ifd->self);
+    g_free(ifd->reply_channel);
+    g_free(ifd->reply_room);
+    g_slice_free(InjectFinishData, ifd);
+}
 
 static void
 on_inject_finished(GObject      *source,
@@ -3776,17 +3811,24 @@ on_inject_finished(GObject      *source,
     InjectFinishData *ifd = (InjectFinishData *)user_data;
     LcSession        *session = LC_SESSION(source);
     g_autoptr(GError) error = NULL;
+    g_autoptr(LcApiServer) self = g_weak_ref_get(&ifd->self);
     LcOutboundMessage *response;
+    SoupServerMessage *reply_msg;
 
     response = lc_session_process_message_finish(session, result, &error);
 
+    /* Answer only a client that is still there, of a server still up. */
+    reply_msg = (ifd->msg != NULL && !ifd->gone && self != NULL &&
+                 self->running) ? ifd->msg : NULL;
+
     if (response != NULL) {
         /* If reply routing is specified, send there */
-        if (ifd->reply_channel != NULL && ifd->self->channel_manager != NULL) {
+        if (ifd->reply_channel != NULL && self != NULL &&
+            self->channel_manager != NULL) {
             LcChannel *ch;
 
             ch = lc_channel_manager_get_channel(
-                ifd->self->channel_manager, ifd->reply_channel);
+                self->channel_manager, ifd->reply_channel);
             if (ch != NULL) {
                 LcOutboundMessage *routed;
 
@@ -3801,7 +3843,7 @@ on_inject_finished(GObject      *source,
         }
 
         /* Return the AI response in the HTTP response (sync mode only) */
-        if (ifd->msg != NULL) {
+        if (reply_msg != NULL) {
             JsonBuilder *b;
             JsonNode    *root;
             g_autofree gchar *json_str = NULL;
@@ -3820,21 +3862,19 @@ on_inject_finished(GObject      *source,
             json_node_unref(root);
             g_object_unref(b);
 
-            send_json_response(ifd->msg, 200, json_str);
+            send_json_response(reply_msg, 200, json_str);
         }
 
         lc_outbound_message_free(response);
-    } else if (ifd->msg != NULL) {
-        send_json_error(ifd->msg, 500,
+    } else if (reply_msg != NULL) {
+        send_json_error(reply_msg, 500,
             error ? error->message : "AI processing failed");
     }
 
-    if (ifd->msg != NULL)
-        soup_server_message_unpause(ifd->msg);
+    if (reply_msg != NULL)
+        soup_server_message_unpause(reply_msg);
 
-    g_free(ifd->reply_channel);
-    g_free(ifd->reply_room);
-    g_slice_free(InjectFinishData, ifd);
+    inject_finish_data_free(ifd);
 }
 
 static void
@@ -3918,7 +3958,7 @@ handle_inject(LcApiServer *self, SoupServerMessage *msg,
         room_id, NULL, body, g_get_real_time() / G_USEC_PER_SEC);
 
     ifd = g_slice_new0(InjectFinishData);
-    ifd->self = self;
+    g_weak_ref_init(&ifd->self, self);
 
     if (reply_alias_name != NULL) {
         /* Fire-and-forget mode: resolve alias, return 202 immediately,
@@ -3926,7 +3966,7 @@ handle_inject(LcApiServer *self, SoupServerMessage *msg,
         const LcApiAlias *ra = resolve_alias(self, reply_alias_name);
         if (ra == NULL) {
             lc_inbound_message_free(imsg);
-            g_slice_free(InjectFinishData, ifd);
+            inject_finish_data_free(ifd);
             send_json_error(msg, 404, "reply_alias not found");
             return;
         }
@@ -3937,7 +3977,9 @@ handle_inject(LcApiServer *self, SoupServerMessage *msg,
         send_json_response(msg, 202, "{\"status\":\"accepted\"}");
     } else {
         /* Synchronous mode: pause HTTP response, return AI reply inline. */
-        ifd->msg = msg;
+        ifd->msg = g_object_ref(msg);
+        g_signal_connect(msg, "disconnected",
+                         G_CALLBACK(on_inject_client_gone), ifd);
         soup_server_message_pause(msg);
     }
 
