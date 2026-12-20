@@ -335,7 +335,7 @@ struct _LcApp {
     GHashTable       *session_cancellables; /* session_key -> GCancellable (owned) */
     GMainLoop        *main_loop;
     GFileMonitor     *config_monitor;
-    gint64            config_reload_time;  /* monotonic usec of last reload */
+    guint             config_reload_timer; /* lc_ token: a reload pending */
     LcGuardianManager *guardian_manager;   /* nullable: guardian middleware */
     LcPodomation     *podomation;         /* nullable: podomation integration */
     LcCostBudget     *cost_budget;        /* nullable: cost tracking */
@@ -2985,6 +2985,8 @@ lc_app_dispose(GObject *object)
      * app; one whose hooks are still running is freed by its callback. */
     g_clear_pointer(&self->post_receive_queues, g_hash_table_unref);
 
+    lc_source_remove(self->config_reload_timer);
+    self->config_reload_timer = 0;
     if (self->config_monitor != NULL) {
         g_file_monitor_cancel(self->config_monitor);
         g_clear_object(&self->config_monitor);
@@ -3126,7 +3128,7 @@ lc_app_init(LcApp *self)
     self->audio_manager     = NULL;
     self->main_loop             = NULL;
     self->config_monitor         = NULL;
-    self->config_reload_time     = 0;
+    self->config_reload_timer    = 0;
     self->heartbeat_timer_id     = 0;
     self->start_time             = g_get_real_time() / G_USEC_PER_SEC;
     self->session_cancellables   = g_hash_table_new_full(
@@ -4080,10 +4082,50 @@ apply_config_reload(LcApp *self)
     g_warning("Config hot-reload complete");
 }
 
-/**
+/*
+ * How long the config file must be quiet before it is read.  A save is
+ * a burst of events -- an atomic one is deleted, created and
+ * changes-done; an in-place one is a CHANGED per write and a
+ * changes-done at close -- so the reload waits for the burst to end.
+ */
+#define CONFIG_RELOAD_QUIET_MS 500
+
+/* The burst is over: read the file and apply it. */
+static gboolean
+on_config_reload_timer(gpointer user_data)
+{
+    LcApp  *self = LC_APP(user_data);
+    GError *error = NULL;
+
+    self->config_reload_timer = 0;
+
+    g_info("Config file change detected, reloading...");
+
+    if (!lc_config_reload(self->config, &error)) {
+        g_warning("Config reload failed: %s", error->message);
+        g_error_free(error);
+        return G_SOURCE_REMOVE;
+    }
+
+    /* an lc_ timer's callback runs inside the app's context (#887) */
+    apply_config_reload(self);
+    return G_SOURCE_REMOVE;
+}
+
+/*
  * on_config_file_changed:
  *
- * GFileMonitor callback; fires when config.yaml is modified.
+ * Arms (or re-arms) a one-shot reload CONFIG_RELOAD_QUIET_MS after the
+ * last event of a save (VENTURE #889).  It used to reload on the first
+ * CHANGED -- which for an in-place writer arrives before the write is
+ * complete, so a truncated file was parsed -- and to drop every event
+ * within two seconds of the last reload, so a second save in that
+ * window (two quick edits rendered one after the other) was never
+ * applied, nor the changes-done that would have completed the first.
+ * Only events that mean "the file is whole now" count: CREATED (an
+ * atomic rename put a complete file in place) and CHANGES_DONE_HINT (a
+ * writer closed it).  A plain CHANGED re-arms a pending reload without
+ * starting one, so an in-place write still in progress holds it off.
  */
 static void
 on_config_file_changed(
@@ -4093,47 +4135,36 @@ on_config_file_changed(
     GFileMonitorEvent  event_type,
     gpointer           user_data
 ){
-    LcApp  *self = LC_APP(user_data);
-    GError *error = NULL;
-    gint64  now;
+    LcApp *self = LC_APP(user_data);
 
-    /* Only act on write-complete events */
-    if (event_type != G_FILE_MONITOR_EVENT_CHANGED &&
-        event_type != G_FILE_MONITOR_EVENT_CHANGES_DONE_HINT)
-    {
+    (void)monitor;
+    (void)file;
+    (void)other_file;
+
+    switch (event_type) {
+    case G_FILE_MONITOR_EVENT_CREATED:
+    case G_FILE_MONITOR_EVENT_CHANGES_DONE_HINT:
+    case G_FILE_MONITOR_EVENT_MOVED_IN:
+    case G_FILE_MONITOR_EVENT_RENAMED:
+        break;
+    case G_FILE_MONITOR_EVENT_CHANGED:
+        if (self->config_reload_timer == 0)
+            return;
+        break;
+    case G_FILE_MONITOR_EVENT_DELETED:
+    case G_FILE_MONITOR_EVENT_ATTRIBUTE_CHANGED:
+    case G_FILE_MONITOR_EVENT_PRE_UNMOUNT:
+    case G_FILE_MONITOR_EVENT_UNMOUNTED:
+    case G_FILE_MONITOR_EVENT_MOVED:
+    case G_FILE_MONITOR_EVENT_MOVED_OUT:
         return;
     }
 
-    /* Debounce: ignore events within 2 seconds of last reload.
-     * Editors often trigger multiple events per save (write temp,
-     * rename, chmod, etc.). */
-    now = g_get_monotonic_time();
-    if (now - self->config_reload_time < 2 * G_USEC_PER_SEC) {
-        g_debug("Config change debounced (<%ds since last reload)",
-                2);
-        return;
-    }
-    self->config_reload_time = now;
-
-    g_info("Config file change detected, reloading...");
-
-    if (!lc_config_reload(self->config, &error)) {
-        g_warning("Config reload failed: %s", error->message);
-        g_error_free(error);
-        return;
-    }
-
-    /*
-     * A monitor emits with nothing pushed: the heartbeat and the cron
-     * restart the reload attaches went to the global default under an
-     * embedded host on its own context (VENTURE #887).
-     */
-    {
-        GMainContext *pushed = lc_source_enter_dispatch_context();
-
-        apply_config_reload(self);
-        lc_source_leave_dispatch_context(pushed);
-    }
+    /* the attach reads the monitor's context, the app's (#887) */
+    lc_source_remove(self->config_reload_timer);
+    self->config_reload_timer = lc_timeout_add(CONFIG_RELOAD_QUIET_MS,
+                                               on_config_reload_timer,
+                                               self);
 }
 
 /*

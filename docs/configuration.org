@@ -2170,7 +2170,7 @@ All guardian settings support hot-reload. When =config.yaml= is saved:
 - Per-room overrides and whitelist are refreshed
 - Newly enabled/disabled guardians are created or destroyed
 
-No restart required. Changes apply within ~2 seconds.
+No restart required. Changes apply half a second after the save finishes: the daemon waits for the file to be quiet, reads it once whole, and applies every save, however close together (since 0.45.2, VENTURE #889; before, it read the file at the first change event, which an in-place writer sends with the file half written, and ignored every save for two seconds after a reload).
 
 *** Hook Point
 The =LC_HOOK_GUARDIAN= hook point fires just before guardian evaluation begins. Use it for custom logging or pre-processing:
