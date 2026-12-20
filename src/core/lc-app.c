@@ -1238,6 +1238,127 @@ resume_refused(
 /* Permission check helper                                             */
 /* ------------------------------------------------------------------ */
 
+/* ------------------------------------------------------------------ */
+/* Per-turn database writes, off the loop (VENTURE #804)               */
+/*                                                                     */
+/* A token_usage row per turn and a skill_runs row per matched skill   */
+/* were written on the main loop, and the Postgres backend's writes    */
+/* are a blocking PQexec() -- one round trip to a database server per  */
+/* turn, during which every channel, timer and the API waited.  They   */
+/* are written on a worker now.  Both backends serialise their own     */
+/* connection (a mutex around every vfunc), so a worker's write and a  */
+/* read elsewhere cannot interleave.  Nothing waits for the row: the   */
+/* budget is fed on the loop as before, and a failure is logged.       */
+/* ------------------------------------------------------------------ */
+
+typedef enum {
+    DB_WRITE_TOKEN_USAGE,
+    DB_WRITE_TOKEN_USAGE_TOTAL,
+    DB_WRITE_SKILL_RUN
+} DbWriteKind;
+
+typedef struct {
+    DbWriteKind  kind;
+    LcDatabase  *database;      /* owned ref */
+    gchar       *session_key;
+    gchar       *channel;
+    gchar       *room;
+    gchar       *provider;      /* token usage */
+    gchar       *model;
+    gchar       *provider_session;
+    gint64       input_tokens;
+    gint64       output_tokens;
+    gint64       micros;        /* cost, or the provider's running total */
+    gchar       *skill_name;    /* skill run */
+    gchar       *sender;
+    gchar       *trigger;
+    gchar       *outcome;
+    gint64       recorded_at;
+} DbWrite;
+
+static void
+db_write_free(gpointer data)
+{
+    DbWrite *w = data;
+
+    g_clear_object(&w->database);
+    g_free(w->session_key);
+    g_free(w->channel);
+    g_free(w->room);
+    g_free(w->provider);
+    g_free(w->model);
+    g_free(w->provider_session);
+    g_free(w->skill_name);
+    g_free(w->sender);
+    g_free(w->trigger);
+    g_free(w->outcome);
+    g_free(w);
+}
+
+static void
+db_write_thread(
+    GTask        *task,
+    gpointer      source,
+    gpointer      task_data,
+    GCancellable *cancellable
+){
+    DbWrite *w = task_data;
+    g_autoptr(GError) error = NULL;
+    gboolean ok = FALSE;
+
+    (void)source;
+    (void)cancellable;
+
+    switch (w->kind) {
+    case DB_WRITE_TOKEN_USAGE:
+        ok = lc_database_add_token_usage(w->database, w->session_key,
+                                         w->channel, w->room, w->provider,
+                                         w->model, w->input_tokens,
+                                         w->output_tokens, w->micros,
+                                         w->recorded_at, &error);
+        break;
+    case DB_WRITE_TOKEN_USAGE_TOTAL:
+        ok = lc_database_add_token_usage_total(w->database, w->session_key,
+                                               w->channel, w->room,
+                                               w->provider, w->model,
+                                               w->input_tokens,
+                                               w->output_tokens,
+                                               w->provider_session,
+                                               w->micros, w->recorded_at,
+                                               &error);
+        break;
+    case DB_WRITE_SKILL_RUN:
+        ok = lc_database_add_skill_run(w->database, w->skill_name,
+                                       w->session_key, w->channel, w->room,
+                                       w->sender, w->trigger, w->outcome,
+                                       NULL, w->recorded_at, &error);
+        break;
+    }
+
+    if (!ok) {
+        if (w->kind == DB_WRITE_SKILL_RUN)
+            g_warning("Skills: cannot record run for '%s': %s",
+                      w->skill_name,
+                      error != NULL ? error->message : "unknown error");
+        else
+            g_warning("Usage: cannot record token usage: %s",
+                      error != NULL ? error->message : "unknown error");
+    }
+    g_task_return_boolean(task, ok);
+}
+
+/* Takes @w and writes it on a worker. */
+static void
+db_write_start(DbWrite *w)
+{
+    GTask *task = g_task_new(NULL, NULL, NULL, NULL);
+
+    g_task_set_source_tag(task, db_write_start);
+    g_task_set_task_data(task, w, db_write_free);
+    g_task_run_in_thread(task, db_write_thread);
+    g_object_unref(task);
+}
+
 /*
  * sender_may_command:
  * @msg: the message asking
@@ -9810,27 +9931,25 @@ process_msg_after_post_receive(
             sk = lc_router_resolve_session_key(self->router, filtered_msg);
 
             for (si = 0; si < matched->len; si++) {
-                const LcSkill    *skill = g_ptr_array_index(matched, si);
-                g_autoptr(GError) sr_error = NULL;
+                const LcSkill *skill = g_ptr_array_index(matched, si);
+                DbWrite *w = g_new0(DbWrite, 1);
 
-                if (!lc_database_add_skill_run(
-                        self->database,
-                        lc_skill_get_name(skill),
-                        sk,
-                        lc_inbound_message_get_channel_id(filtered_msg),
-                        lc_inbound_message_get_room_id(filtered_msg),
-                        lc_inbound_message_get_sender_id(filtered_msg),
-                        lc_skill_matched_trigger(skill, body),
-                        "injected",
-                        NULL,
-                        now,
-                        &sr_error))
-                {
-                    g_warning("Skills: cannot record run for '%s': %s",
-                              lc_skill_get_name(skill),
-                              sr_error != NULL ? sr_error->message
-                                               : "unknown error");
-                }
+                /* On a worker (#804), like the turn's usage row. */
+                w->kind        = DB_WRITE_SKILL_RUN;
+                w->database    = g_object_ref(self->database);
+                w->skill_name  = g_strdup(lc_skill_get_name(skill));
+                w->session_key = g_strdup(sk);
+                w->channel     = g_strdup(
+                    lc_inbound_message_get_channel_id(filtered_msg));
+                w->room        = g_strdup(
+                    lc_inbound_message_get_room_id(filtered_msg));
+                w->sender      = g_strdup(
+                    lc_inbound_message_get_sender_id(filtered_msg));
+                w->trigger     = g_strdup(
+                    lc_skill_matched_trigger(skill, body));
+                w->outcome     = g_strdup("injected");
+                w->recorded_at = now;
+                db_write_start(w);
             }
         }
 
@@ -11262,18 +11381,22 @@ lc_app_record_usage(
     now = g_get_real_time() / G_USEC_PER_SEC;
 
     if (self->database != NULL && lc_database_is_open(self->database)) {
-        g_autoptr(GError) error = NULL;
-        gboolean          ok;
+        DbWrite *w = g_new0(DbWrite, 1);
+
+        w->database      = g_object_ref(self->database);
+        w->session_key   = g_strdup(session_key);
+        w->channel       = g_strdup(channel_id);
+        w->room          = g_strdup(room_id);
+        w->provider      = g_strdup(provider);
+        w->model         = g_strdup(model);
+        w->input_tokens  = input_tokens;
+        w->output_tokens = output_tokens;
+        w->recorded_at   = now;
 
         if (reported_cost_micros < 0 && provider_total_micros >= 0) {
-            ok = lc_database_add_token_usage_total(self->database,
-                                                   session_key, channel_id,
-                                                   room_id, provider, model,
-                                                   input_tokens,
-                                                   output_tokens,
-                                                   provider_session,
-                                                   provider_total_micros,
-                                                   now, &error);
+            w->kind             = DB_WRITE_TOKEN_USAGE_TOTAL;
+            w->provider_session = g_strdup(provider_session);
+            w->micros           = provider_total_micros;
         } else {
             gint64 cost_micros = 0;
 
@@ -11283,23 +11406,11 @@ lc_app_record_usage(
                 cost_micros = lc_model_price_table_cost_micros(
                     self->price_table, model, input_tokens, output_tokens);
             }
-
-            ok = lc_database_add_token_usage(self->database,
-                                             session_key,
-                                             channel_id,
-                                             room_id,
-                                             provider,
-                                             model,
-                                             input_tokens,
-                                             output_tokens,
-                                             cost_micros,
-                                             now,
-                                             &error);
+            w->kind   = DB_WRITE_TOKEN_USAGE;
+            w->micros = cost_micros;
         }
-
-        if (!ok)
-            g_warning("Usage: cannot record token usage: %s",
-                      error != NULL ? error->message : "unknown error");
+        /* On a worker (#804): Postgres's PQexec() blocks. */
+        db_write_start(w);
     }
 
     /* Budget enforcement is opt-in per channel/room; record_usage is a
@@ -13247,4 +13358,25 @@ on_cron_thread_dump_spawn_failed(
     dump = capture_thread_dump();
     cron_send_to_channel(data, dump);
     cron_finish_data_free(data);
+}
+
+/*
+ * lc_app_test_record_usage:
+ *
+ * See lc-app-private.h.
+ */
+void
+lc_app_test_record_usage(
+    LcApp       *self,
+    const gchar *session_key,
+    const gchar *channel_id,
+    const gchar *room_id,
+    gint64       input_tokens,
+    gint64       output_tokens
+){
+    g_return_if_fail(LC_IS_APP(self));
+
+    lc_app_record_usage(self, session_key, channel_id, room_id,
+                        "claude-code", "sonnet", input_tokens,
+                        output_tokens, 0, NULL, -1);
 }

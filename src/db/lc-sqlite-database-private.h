@@ -30,6 +30,11 @@ void lc_sqlite_database_test_wait_outside_finished(void);
 void lc_sqlite_database_test_note_finished_outside(void);
 void lc_sqlite_database_test_reset_overlap(void);
 
+/* Called with "token_usage" or "skill_run" before those writes take the
+ * connection, on whatever thread makes them (VENTURE #804): a test
+ * stalls it to show the write is not on the main loop.  NULL clears. */
+void lc_sqlite_database_test_set_write_hook(void (*hook)(const gchar *what));
+
 /* Proof only. Committed tests leave the lock enabled. */
 void lc_sqlite_database_test_set_connection_lock(gboolean enabled);
 

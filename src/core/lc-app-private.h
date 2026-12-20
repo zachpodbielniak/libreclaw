@@ -55,6 +55,21 @@ gboolean lc_app_test_add_command_plugin(LcApp    *self,
 gboolean lc_app_test_add_filter_plugin(LcApp    *self,
                                        LcPlugin *plugin);
 
+/**
+ * lc_app_test_record_usage:
+ * @self: a started #LcApp
+ *
+ * Test seam (VENTURE #804): records one turn's token usage exactly as a
+ * finished turn does -- the token_usage row and the budget -- for the
+ * given session, channel, room and counts.  Main thread only.
+ */
+void lc_app_test_record_usage(LcApp       *self,
+                              const gchar *session_key,
+                              const gchar *channel_id,
+                              const gchar *room_id,
+                              gint64       input_tokens,
+                              gint64       output_tokens);
+
 #endif /* __GI_SCANNER__ */
 
 G_END_DECLS

@@ -179,6 +179,22 @@ static gboolean sqlite_archive_txn_release = FALSE;
 static GMutex   sqlite_seam_mu;
 static GCond    sqlite_seam_cond;
 
+/* lc_sqlite_database_test_set_write_hook(): called at a per-turn write. */
+static void (*sqlite_write_hook)(const gchar *what) = NULL;
+
+void
+lc_sqlite_database_test_set_write_hook(void (*hook)(const gchar *what))
+{
+    sqlite_write_hook = hook;
+}
+
+static void
+sqlite_write_hook_call(const gchar *what)
+{
+    if (sqlite_write_hook != NULL)
+        sqlite_write_hook(what);
+}
+
 static void
 sqlite_lock(LcSqliteDatabase *self)
 {
@@ -2905,6 +2921,7 @@ sqlite_add_skill_run_locked(
     LcSqliteDatabase *self = LC_SQLITE_DATABASE(base);
     gboolean result = FALSE;
 
+    sqlite_write_hook_call("skill_run");
     sqlite_lock(self);
     result = sqlite_add_skill_run(base, skill_name, session_key, channel, room, sender, trigger_matched, outcome, detail, recorded_at, error);
     sqlite_unlock(self);
@@ -2951,6 +2968,7 @@ sqlite_add_token_usage_total_locked(
     LcSqliteDatabase *self = LC_SQLITE_DATABASE(base);
     gboolean result = FALSE;
 
+    sqlite_write_hook_call("token_usage");
     sqlite_lock(self);
     result = sqlite_add_token_usage_total(base, session_key, channel, room, provider, model, input_tokens, output_tokens, provider_session, provider_total_micros, recorded_at, error);
     sqlite_unlock(self);
@@ -2976,6 +2994,7 @@ sqlite_add_token_usage_locked(
     LcSqliteDatabase *self = LC_SQLITE_DATABASE(base);
     gboolean result = FALSE;
 
+    sqlite_write_hook_call("token_usage");
     sqlite_lock(self);
     result = sqlite_add_token_usage(base, session_key, channel, room, provider, model, input_tokens, output_tokens, cost_usd_micros, recorded_at, error);
     sqlite_unlock(self);
