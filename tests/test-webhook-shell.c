@@ -314,6 +314,29 @@ test_large_body_on_stdin(void)
 	app_fx_clear(&fx);
 }
 
+/*
+ * A command that never reads its stdin still has its output delivered
+ * (VENTURE #882).  The body was piped and communicate() failed with
+ * EPIPE once the child exited without reading it -- always for a body
+ * over the pipe buffer, sometimes below -- and the output was dropped
+ * with a warning.  Both sizes, and a child that closes stdin first.
+ */
+static void
+test_unread_stdin_keeps_output(void)
+{
+	AppFx fx = { 0 };
+	g_autofree gchar *big = g_strnfill(200000, 'b');
+
+	app_fx_init(&fx, "echo ran");
+	g_assert_cmpstr(deliver(&fx, big), ==, "ran\n");
+	g_assert_cmpstr(deliver(&fx, "small"), ==, "ran\n");
+	app_fx_clear(&fx);
+
+	app_fx_init(&fx, "exec 0<&-; printf 'closed'");
+	g_assert_cmpstr(deliver(&fx, big), ==, "closed");
+	app_fx_clear(&fx);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -328,6 +351,8 @@ main(int argc, char *argv[])
 	                test_jq_style_reads_stdin);
 	g_test_add_func("/webhook-shell/large-body-on-stdin",
 	                test_large_body_on_stdin);
+	g_test_add_func("/webhook-shell/unread-stdin-keeps-output",
+	                test_unread_stdin_keeps_output);
 
 	ret = g_test_run();
 

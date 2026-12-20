@@ -74,7 +74,7 @@ Pass the request body through a shell command, send the stdout.
 
 The command runs as =/bin/sh -c COMMAND= in the agent's workspace.  Since 0.45.0 (VENTURE #761) the body is *data*, never part of the command text:
 
-- it is on the command's *stdin*, whatever its size, so =jq=, =head= and friends read it directly;
+- it is on the command's *stdin*, whatever its size, so =jq=, =head= and friends read it directly.  stdin is a sealed in-memory file, not a pipe, so a command that never reads it loses nothing: before 0.45.2 the body was piped, and a command that exited without reading it (one that used only =$LC_WEBHOOK_BODY=) had its output dropped with a "Broken pipe" warning;
 - it is in =$LC_WEBHOOK_BODY= when it is at most 96 KiB (Linux refuses a larger environment string; a larger body is on stdin only), and =$LC_WEBHOOK_ENDPOINT= names the endpoint;
 - a ={{body}}= in the command becomes a reference to =$LC_WEBHOOK_BODY=, quoted for where it stands --- ="$LC_WEBHOOK_BODY"= outside quotes, =${LC_WEBHOOK_BODY}= inside double quotes, ='"$LC_WEBHOOK_BODY"'= inside single quotes, so the common =script.sh '{{body}}'= still passes the body --- one word the shell expands without parsing it again.
 

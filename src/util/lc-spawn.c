@@ -5,7 +5,15 @@
  * See lc-spawn.h.
  */
 
+#define _GNU_SOURCE  /* memfd_create(), F_ADD_SEALS */
 #include "lc-spawn.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <unistd.h>
+#include <glib/gstdio.h>
 
 typedef struct {
 	GSubprocessLauncher *launcher;   /* owned */
@@ -29,6 +37,76 @@ spawn_job_free(gpointer data)
 	g_slice_free(SpawnJob, job);
 }
 
+/*
+ * stdin_file_new:
+ * @data: what the child reads on stdin
+ * @error: where to say why not
+ *
+ * A file holding @data, positioned at its start, for the child's stdin
+ * (VENTURE #882).  Piping it through g_subprocess_communicate() failed
+ * the whole communicate with EPIPE -- stdout and all -- whenever the
+ * child exited without reading its stdin, which every command that
+ * reads only $LC_WEBHOOK_BODY or {{body}} does: deterministically for a
+ * body over the 64 KiB pipe buffer, racily below it.  A file is never
+ * written to the child, so the child may ignore it.  A sealed memfd
+ * where the kernel has one, an unlinked temporary file otherwise.
+ *
+ * Returns: a file descriptor, or -1 with @error set
+ */
+static gint
+stdin_file_new(
+    const gchar  *data,
+    GError      **error
+){
+	gsize  len;
+	gsize  done;
+	gint   fd;
+	gint   saved;
+
+	len = strlen(data);
+
+	fd = memfd_create("lc-spawn-stdin", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+	if (fd < 0) {
+		g_autofree gchar *path = NULL;
+
+		fd = g_file_open_tmp("lc-spawn-stdin-XXXXXX", &path, error);
+		if (fd < 0)
+			return -1;
+		g_unlink(path);
+	}
+
+	/* write it all; a short write is not an error, an EINTR is a retry */
+	done = 0;
+	while (done < len) {
+		gssize n = write(fd, data + done, len - done);
+
+		if (n < 0 && errno == EINTR)
+			continue;
+		if (n <= 0) {
+			saved = errno;
+			g_set_error(error, G_IO_ERROR, g_io_error_from_errno(saved),
+			            "writing the child's stdin: %s",
+			            g_strerror(saved));
+			close(fd);
+			return -1;
+		}
+		done += (gsize)n;
+	}
+
+	if (lseek(fd, 0, SEEK_SET) < 0) {
+		saved = errno;
+		g_set_error(error, G_IO_ERROR, g_io_error_from_errno(saved),
+		            "rewinding the child's stdin: %s", g_strerror(saved));
+		close(fd);
+		return -1;
+	}
+
+	/* Read-only from here on; a temporary file has no seals to add. */
+	(void)fcntl(fd, F_ADD_SEALS,
+	            F_SEAL_WRITE | F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_SEAL);
+	return fd;
+}
+
 /* The worker: the fork and the wait for exec happen here. */
 static void
 spawn_thread(
@@ -48,6 +126,17 @@ spawn_thread(
 	stall = g_atomic_int_get(&stall_ms);
 	if (stall > 0)
 		g_usleep((gulong)stall * 1000);
+
+	if (job->stdin_buf != NULL) {
+		gint fd = stdin_file_new(job->stdin_buf, &error);
+
+		if (fd < 0) {
+			g_task_return_error(task, error);
+			return;
+		}
+		/* the launcher owns the descriptor from here, and closes it */
+		g_subprocess_launcher_take_stdin_fd(job->launcher, fd);
+	}
 
 	proc = g_subprocess_launcher_spawnv(job->launcher,
 	                                    (const gchar * const *)job->argv,
@@ -79,7 +168,8 @@ spawn_done(
 		return;
 	}
 
-	g_subprocess_communicate_utf8_async(proc, job->stdin_buf, NULL,
+	/* stdin, if any, is a file the child already holds */
+	g_subprocess_communicate_utf8_async(proc, NULL, NULL,
 	                                    job->callback, job->user_data);
 }
 
@@ -101,7 +191,10 @@ lc_spawn_communicate_utf8_async(
 
 	job = g_slice_new0(SpawnJob);
 	job->launcher  = (launcher != NULL) ? g_object_ref(launcher)
-	                                    : g_subprocess_launcher_new(flags);
+	                                    : g_subprocess_launcher_new(
+	                                          (stdin_buf != NULL)
+	                                          ? (flags & ~G_SUBPROCESS_FLAGS_STDIN_PIPE)
+	                                          : flags);
 	job->argv      = g_strdupv((gchar **)argv);
 	job->stdin_buf = g_strdup(stdin_buf);
 	job->callback  = callback;

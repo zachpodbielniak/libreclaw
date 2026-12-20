@@ -12426,10 +12426,12 @@ on_webhook_request_received(
         /*
          * The body on stdin and in $LC_WEBHOOK_BODY, never in the
          * command text (#761): it was spliced in unquoted and run with
-         * sh -c, so a request body was code.
+         * sh -c, so a request body was code.  stdin is a file
+         * lc_spawn_communicate_utf8_async() makes, not a pipe (#882):
+         * a command that never read a piped body lost its output to
+         * EPIPE.
          */
         launcher = g_subprocess_launcher_new(
-            G_SUBPROCESS_FLAGS_STDIN_PIPE |
             G_SUBPROCESS_FLAGS_STDOUT_PIPE | G_SUBPROCESS_FLAGS_STDERR_MERGE);
         cmd = lc_webhook_shell_prepare(cmd_template, body, name, launcher);
 

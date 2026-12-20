@@ -37,11 +37,17 @@ typedef void (*LcSpawnFailedFunc)(const GError *error,
 /*
  * lc_spawn_communicate_utf8_async:
  * @launcher: (nullable): what to spawn with (cwd, environment, flags);
- *   referenced, and not changed afterwards.  %NULL: a launcher with
+ *   referenced, and not changed afterwards except to take @stdin_buf's
+ *   descriptor.  %NULL: a launcher with
  *   @flags.
  * @flags: used only when @launcher is %NULL
  * @argv: the command (copied)
- * @stdin_buf: (nullable): given to the child's stdin (copied)
+ * @stdin_buf: (nullable): the child's stdin (copied).  Written to a
+ *   sealed memfd on the worker and given to the child as a file, never
+ *   piped: a child that exits without reading it must not cost the
+ *   caller its stdout (VENTURE #882).  The launcher is then given that
+ *   descriptor, so it must not have %G_SUBPROCESS_FLAGS_STDIN_PIPE or
+ *   %G_SUBPROCESS_FLAGS_STDIN_INHERIT and must not be reused.
  * @callback: g_subprocess_communicate_utf8_async()'s callback; its
  *   source object is the #GSubprocess
  * @failed: called instead when nothing started
