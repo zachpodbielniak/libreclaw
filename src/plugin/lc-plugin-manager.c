@@ -342,6 +342,8 @@ load_plugin_from_path(
                           so_path, err);
             g_error_free(err);
         }
+        /* register_func() has registered a type from this module */
+        g_module_make_resident(module);
         g_module_close(module);
         return FALSE;
     }
@@ -361,7 +363,38 @@ load_plugin_from_path(
            lc_plugin_get_version(plugin) ? lc_plugin_get_version(plugin) : "?",
            so_path);
 
-    /* auto-detect interfaces */
+    /* activate the plugin */
+    if (!lc_plugin_activate(plugin)) {
+        g_warning("Plugin '%s' activation failed", plugin_id);
+        {
+            GError *err = g_error_new(LC_ERROR, LC_ERROR_PLUGIN_ACTIVATE,
+                                       "Activation failed for '%s'", plugin_id);
+            g_signal_emit(self, signals[SIGNAL_PLUGIN_ERROR], 0,
+                          so_path, err);
+            g_error_free(err);
+        }
+        /*
+         * The plugin is in none of the interface arrays yet, so freeing
+         * it leaves nothing behind (VENTURE #853: it used to be added to
+         * them before activation and stayed there freed, so the first
+         * inbound message called a filter through a dangling pointer).
+         * The module is made resident rather than closed: its type is
+         * registered with GType now, and that registration -- class
+         * vtable included -- points into the module's text for the life
+         * of the process.
+         */
+        g_object_unref(plugin);
+        g_module_make_resident(module);
+        g_module_close(module);
+        return FALSE;
+    }
+
+    /*
+     * Auto-detect interfaces only once the plugin is active and kept.
+     * Every array below is walked for the life of the manager without
+     * a reference of its own, so nothing may go in that can still be
+     * freed on a failure path.
+     */
     if (g_type_is_a(plugin_type, LC_TYPE_MESSAGE_FILTER))
         g_ptr_array_add(self->filter_plugins, plugin);
 
@@ -376,21 +409,6 @@ load_plugin_from_path(
 
     if (g_type_is_a(plugin_type, LC_TYPE_AUDIT_HOOK))
         g_ptr_array_add(self->audit_hook_plugins, plugin);
-
-    /* activate the plugin */
-    if (!lc_plugin_activate(plugin)) {
-        g_warning("Plugin '%s' activation failed", plugin_id);
-        {
-            GError *err = g_error_new(LC_ERROR, LC_ERROR_PLUGIN_ACTIVATE,
-                                       "Activation failed for '%s'", plugin_id);
-            g_signal_emit(self, signals[SIGNAL_PLUGIN_ERROR], 0,
-                          so_path, err);
-            g_error_free(err);
-        }
-        g_object_unref(plugin);
-        g_module_close(module);
-        return FALSE;
-    }
 
     g_signal_emit(self, signals[SIGNAL_PLUGIN_ACTIVATED], 0, plugin);
 

@@ -561,6 +561,22 @@ $(OUTDIR)/tests/test-mcp-server:       $(TESTDIR)/slow-api.h
 $(OUTDIR)/tests/test-bridge-mcp-shim:  $(BRIDGE_MCP_BIN)
 $(OUTDIR)/tests/test-subagent-run:     $(BIN_TARGET)
 
+# test-plugin loads a real plugin module (VENTURE #853), built from
+# tests/plugin-fixtures/ -- outside the test-*.c wildcard -- as a shared
+# object whose LcPlugin symbols stay undefined: the test binary is linked
+# with --export-dynamic (PODOMATION_HOST_LIBS) and supplies them, as the
+# libreclaw executable does for a deployed plugin.  Never put it in
+# tests/plugins/: the manager scans <exe_dir>/plugins/ for every test.
+TEST_PLUGIN_DIR = $(OUTDIR)/tests/plugin-fixtures
+TEST_PLUGINS = $(TEST_PLUGIN_DIR)/liblc-plugin-fail-activate.so
+
+$(TEST_PLUGIN_DIR)/liblc-plugin-%.so: $(TESTDIR)/plugin-fixtures/%.c $(LIB_STATIC) | $(OUTDIR)/tests
+	mkdir -p $(TEST_PLUGIN_DIR)
+	$(CC) $(CFLAGS) -fPIC -shared -I$(SRCDIR) $< -o $@ $(LDFLAGS_SAN)
+
+$(OUTDIR)/tests/test-plugin: $(TEST_PLUGINS)
+$(OUTDIR)/tests/test-plugin: private CFLAGS += -DTEST_PLUGIN_DIR='"$(abspath $(TEST_PLUGIN_DIR))"'
+
 # test-client-async exercises liblc-client, which liblc does not contain
 # (VENTURE #704), so it links the client library instead.
 $(OUTDIR)/tests/test-client-async: $(TESTDIR)/test-client-async.c \

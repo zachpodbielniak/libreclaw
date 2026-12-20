@@ -345,7 +345,7 @@ Job execution (wired in LcApp):
 *** Plugin System (=src/plugin/=, =src/interfaces/=)
 *LcPlugin* -- Derivable base class (=G_DECLARE_DERIVABLE_TYPE=). Lifecycle vfuncs: =get_name=, =get_version=, =get_description=, =configure=, =activate=, =deactivate=. Uses =G_DEFINE_TYPE_WITH_PRIVATE= for internal plugin_id storage.
 
-*LcPluginManager* -- Scans directories for =.so= files, loads them via =g_module_open(G_MODULE_BIND_LOCAL)=, resolves =lc_plugin_register=, validates the returned GType, instantiates, configures, auto-detects interfaces, and activates.
+*LcPluginManager* -- Scans directories for =.so= files, loads them via =g_module_open(G_MODULE_BIND_LOCAL)=, resolves =lc_plugin_register=, validates the returned GType, instantiates, configures and activates, and only then sorts the plugin into its interface arrays (filter, command, channel, audio filter, audit hook). A plugin whose =activate= returns =FALSE= is freed and reaches none of them; its module stays mapped, because its GType is registered (VENTURE #853).
 
 Signals: ="plugin-loaded"=, ="plugin-activated"=, ="plugin-deactivated"=, ="plugin-error"=.
 

@@ -5,6 +5,7 @@
  */
 
 #include "libreclaw.h"
+#include <string.h>
 
 /* ------------------------------------------------------------------ */
 /* Mock plugin: derives from LcPlugin and implements LcCommandHandler */
@@ -452,6 +453,71 @@ test_plugin_manager_env_path_absolute_accepted(void)
     g_unsetenv("LC_PLUGIN_PATH");
 }
 
+static guint activation_warnings;
+
+/* swallow only the refused-activation warning, and count it */
+static gboolean
+tolerate_activation_warning(
+    const gchar    *log_domain,
+    GLogLevelFlags  log_level,
+    const gchar    *message,
+    gpointer        user_data
+){
+    (void)log_domain;
+    (void)log_level;
+    (void)user_data;
+
+    if (strstr(message, "activation failed") != NULL) {
+        activation_warnings++;
+        return FALSE;
+    }
+    return TRUE;
+}
+
+/**
+ * test_plugin_manager_failed_activation_not_filed:
+ *
+ * VENTURE #853: a plugin whose activate() returns FALSE was filed into
+ * the filter, command and audit-hook arrays before activation and
+ * freed after it, so every array kept a dangling pointer the app
+ * walked on the first inbound message.  The fixture plugin implements
+ * all three interfaces and always refuses to activate; none of the
+ * arrays may hold it afterwards.
+ */
+static void
+test_plugin_manager_failed_activation_not_filed(void)
+{
+    g_autoptr(LcPluginManager) mgr = NULL;
+    g_autofree gchar *so_path = NULL;
+
+    so_path = g_build_filename(TEST_PLUGIN_DIR,
+                               "liblc-plugin-fail-activate.so", NULL);
+    g_assert_true(g_file_test(so_path, G_FILE_TEST_IS_REGULAR));
+
+    /* only our directory: no system plugins can join the counts */
+    g_setenv("LC_PLUGIN_PATH", TEST_PLUGIN_DIR, TRUE);
+    mgr = lc_plugin_manager_new();
+
+    /*
+     * The refused activation is reported as a warning.  A fatal handler
+     * rather than g_test_expect_message(), which would make the scan's
+     * own info lines fatal too.
+     */
+    activation_warnings = 0;
+    g_test_log_set_fatal_handler(tolerate_activation_warning, NULL);
+    lc_plugin_manager_scan(mgr, NULL, NULL);
+    g_test_log_set_fatal_handler(NULL, NULL);
+    g_assert_cmpuint(activation_warnings, ==, 1);
+
+    g_assert_cmpuint(lc_plugin_manager_get_plugins(mgr)->len, ==, 0);
+    g_assert_cmpuint(lc_plugin_manager_get_filter_plugins(mgr)->len, ==, 0);
+    g_assert_cmpuint(lc_plugin_manager_get_command_plugins(mgr)->len, ==, 0);
+    g_assert_cmpuint(lc_plugin_manager_get_audit_hook_plugins(mgr)->len,
+                     ==, 0);
+
+    g_unsetenv("LC_PLUGIN_PATH");
+}
+
 /* ================================================================= */
 /* main                                                               */
 /* ================================================================= */
@@ -459,7 +525,8 @@ test_plugin_manager_env_path_absolute_accepted(void)
 int
 main(int argc, char *argv[])
 {
-    g_test_init(&argc, &argv, NULL);
+    /* isolated XDG dirs: the scan also reads ~/.config/libreclaw/plugins */
+    g_test_init(&argc, &argv, G_TEST_OPTION_ISOLATE_DIRS, NULL);
 
     g_test_add_func("/plugin/type-hierarchy", test_plugin_type_hierarchy);
     g_test_add_func("/plugin/vfuncs", test_plugin_vfuncs);
@@ -472,6 +539,8 @@ main(int argc, char *argv[])
     g_test_add_func("/plugin/error-codes", test_plugin_error_codes);
     g_test_add_func("/plugin/manager-env-path-relative-rejected",
                     test_plugin_manager_env_path_relative_rejected);
+    g_test_add_func("/plugin/manager-failed-activation-not-filed",
+                    test_plugin_manager_failed_activation_not_filed);
     g_test_add_func("/plugin/manager-env-path-absolute-accepted",
                     test_plugin_manager_env_path_absolute_accepted);
 
