@@ -319,6 +319,7 @@ struct _LcApp {
     LcPluginManager  *plugin_manager;
     LcCronScheduler  *cron_scheduler;
     LcDatabase       *database;
+    gpointer          db_writer;          /* (nullable) DbWriter rc box */
     LcAuditLog       *audit_log;
     LcSkillManager   *skill_manager;
     LcSubagent       *subagent;           /* nullable: background jobs */
@@ -1249,7 +1250,18 @@ resume_refused(
 /* connection (a mutex around every vfunc), so a worker's write and a  */
 /* read elsewhere cannot interleave.  Nothing waits for the row: the   */
 /* budget is fed on the loop as before, and a failure is logged.       */
+/*                                                                     */
+/* One writer thread, in queue order, drained before the database      */
+/* closes (VENTURE #883).  A row per g_task_run_in_thread() went to    */
+/* GLib's shared pool: rows for one provider session could commit out  */
+/* of order -- and add_token_usage_total prices a row from the one     */
+/* before it, so a total lower than the last read as a reset and was   */
+/* charged whole -- and dispose closed the database under rows still   */
+/* queued, losing the last turn's usage with a CRITICAL.               */
 /* ------------------------------------------------------------------ */
+
+/* How long dispose waits for queued rows before leaving them. */
+#define DB_WRITER_DISPOSE_BOUND_MS (10 * 1000)
 
 typedef enum {
     DB_WRITE_TOKEN_USAGE,
@@ -1274,7 +1286,21 @@ typedef struct {
     gchar       *trigger;
     gchar       *outcome;
     gint64       recorded_at;
+    gboolean     stop;          /* the writer's last entry */
 } DbWrite;
+
+/*
+ * The app's writer: an atomic rc box, shared by the app and the thread,
+ * so a thread left running past the dispose bound keeps it alive.
+ */
+typedef struct {
+    GAsyncQueue *queue;         /* (element-type DbWrite) owned */
+    GThread     *thread;        /* (nullable) started on first use */
+    GMutex       mu;
+    GCond        cond;
+    guint64      queued;        /* under mu */
+    guint64      written;       /* under mu: attempted, not succeeded */
+} DbWriter;
 
 static void
 db_write_free(gpointer data)
@@ -1295,19 +1321,16 @@ db_write_free(gpointer data)
     g_free(w);
 }
 
+/* Writes one row; the database's own lock orders it against readers. */
 static void
-db_write_thread(
-    GTask        *task,
-    gpointer      source,
-    gpointer      task_data,
-    GCancellable *cancellable
-){
-    DbWrite *w = task_data;
+db_write_run(DbWrite *w)
+{
     g_autoptr(GError) error = NULL;
     gboolean ok = FALSE;
 
-    (void)source;
-    (void)cancellable;
+    /* closed under us after the dispose bound: drop, as a close always did */
+    if (!lc_database_is_open(w->database))
+        return;
 
     switch (w->kind) {
     case DB_WRITE_TOKEN_USAGE:
@@ -1344,19 +1367,167 @@ db_write_thread(
             g_warning("Usage: cannot record token usage: %s",
                       error != NULL ? error->message : "unknown error");
     }
-    g_task_return_boolean(task, ok);
 }
 
-/* Takes @w and writes it on a worker. */
 static void
-db_write_start(DbWrite *w)
+db_writer_clear(gpointer data)
 {
-    GTask *task = g_task_new(NULL, NULL, NULL, NULL);
+    DbWriter *writer = data;
+    DbWrite  *left;
 
-    g_task_set_source_tag(task, db_write_start);
-    g_task_set_task_data(task, w, db_write_free);
-    g_task_run_in_thread(task, db_write_thread);
-    g_object_unref(task);
+    /* Only reached once the thread has exited: nothing else pops. */
+    while ((left = g_async_queue_try_pop(writer->queue)) != NULL)
+        db_write_free(left);
+
+    g_async_queue_unref(writer->queue);
+    g_mutex_clear(&writer->mu);
+    g_cond_clear(&writer->cond);
+}
+
+static void
+db_writer_release(DbWriter *writer)
+{
+    g_atomic_rc_box_release_full(writer, db_writer_clear);
+}
+
+static DbWriter *
+db_writer_new(void)
+{
+    DbWriter *writer = g_atomic_rc_box_new0(DbWriter);
+
+    writer->queue = g_async_queue_new();
+    g_mutex_init(&writer->mu);
+    g_cond_init(&writer->cond);
+    return writer;
+}
+
+/* The writer thread: every row in the order it was queued. */
+static gpointer
+db_writer_main(gpointer data)
+{
+    DbWriter *writer = data;
+
+    for (;;) {
+        DbWrite  *w = g_async_queue_pop(writer->queue);
+        gboolean  stop = w->stop;
+
+        if (!stop)
+            db_write_run(w);
+        db_write_free(w);
+
+        g_mutex_lock(&writer->mu);
+        writer->written++;
+        g_cond_broadcast(&writer->cond);
+        g_mutex_unlock(&writer->mu);
+
+        if (stop)
+            break;
+    }
+
+    /* the thread's own reference, taken when it was started */
+    db_writer_release(writer);
+    return NULL;
+}
+
+/*
+ * Waits until every row queued before the call has been attempted, or
+ * @timeout_ms has passed.  @still (nullable) gets how many were left.
+ */
+static gboolean
+db_writer_wait(
+    DbWriter *writer,
+    guint     timeout_ms,
+    guint64  *still
+){
+    gint64   end;
+    guint64  target;
+    gboolean done = TRUE;
+
+    end = g_get_monotonic_time() +
+          (gint64)timeout_ms * G_TIME_SPAN_MILLISECOND;
+
+    g_mutex_lock(&writer->mu);
+    target = writer->queued;
+    while (writer->written < target) {
+        if (!g_cond_wait_until(&writer->cond, &writer->mu, end)) {
+            done = writer->written >= target;
+            break;
+        }
+    }
+    if (!done && still != NULL)
+        *still = target - writer->written;
+    g_mutex_unlock(&writer->mu);
+
+    return done;
+}
+
+/* Takes @w and queues it on the app's writer, made on first use. */
+static void
+db_write_start(
+    LcApp   *self,
+    DbWrite *w
+){
+    DbWriter *writer;
+
+    if (self->db_writer == NULL)
+        self->db_writer = db_writer_new();
+    writer = (DbWriter *)self->db_writer;
+
+    g_mutex_lock(&writer->mu);
+    if (writer->thread == NULL)
+        writer->thread = g_thread_new("lc-db-writer", db_writer_main,
+                                      g_atomic_rc_box_acquire(writer));
+    writer->queued++;
+    g_async_queue_push(writer->queue, w);
+    g_mutex_unlock(&writer->mu);
+}
+
+/*
+ * db_writer_shutdown:
+ *
+ * Drains the writer, bounded, and stops its thread.  Returns %FALSE
+ * when rows were still being written at the bound: the thread is then
+ * left to finish with its own references (each row holds the
+ * database), and the caller must not close the database under it.
+ */
+static gboolean
+db_writer_shutdown(LcApp *self)
+{
+    DbWriter *writer = (DbWriter *)g_steal_pointer(&self->db_writer);
+    GThread  *thread;
+    guint64   left = 0;
+    gboolean  drained;
+
+    if (writer == NULL)
+        return TRUE;
+
+    drained = db_writer_wait(writer, DB_WRITER_DISPOSE_BOUND_MS, &left);
+
+    g_mutex_lock(&writer->mu);
+    thread = g_steal_pointer(&writer->thread);
+    if (thread != NULL) {
+        DbWrite *stop = g_new0(DbWrite, 1);
+
+        stop->stop = TRUE;
+        writer->queued++;
+        g_async_queue_push(writer->queue, stop);
+    }
+    g_mutex_unlock(&writer->mu);
+
+    if (thread != NULL) {
+        if (drained) {
+            g_thread_join(thread);
+        } else {
+            g_warning("Usage: %" G_GUINT64_FORMAT " database row%s still "
+                      "being written after %d ms; leaving them to the "
+                      "writer", left, left == 1 ? "" : "s",
+                      DB_WRITER_DISPOSE_BOUND_MS);
+            g_thread_unref(thread);
+        }
+    }
+
+    db_writer_release(writer);
+    return drained;
 }
 
 /*
@@ -2882,8 +3053,15 @@ lc_app_dispose(GObject *object)
     g_clear_object(&self->price_table);
     g_clear_object(&self->provider_health);
 
+    /*
+     * Queued usage and skill rows are written before the database
+     * closes (VENTURE #883), bounded.  Past the bound the writer keeps
+     * its own references and the database is left open for it: it
+     * closes when the last row lets go of it.
+     */
     if (self->database != NULL) {
-        lc_database_close(self->database);
+        if (db_writer_shutdown(self))
+            lc_database_close(self->database);
         g_clear_object(&self->database);
     }
 
@@ -9949,7 +10127,7 @@ process_msg_after_post_receive(
                     lc_skill_matched_trigger(skill, body));
                 w->outcome     = g_strdup("injected");
                 w->recorded_at = now;
-                db_write_start(w);
+                db_write_start(self, w);
             }
         }
 
@@ -11409,8 +11587,8 @@ lc_app_record_usage(
             w->kind   = DB_WRITE_TOKEN_USAGE;
             w->micros = cost_micros;
         }
-        /* On a worker (#804): Postgres's PQexec() blocks. */
-        db_write_start(w);
+        /* On the writer (#804, #883): Postgres's PQexec() blocks. */
+        db_write_start(self, w);
     }
 
     /* Budget enforcement is opt-in per channel/room; record_usage is a
@@ -13360,6 +13538,25 @@ on_cron_thread_dump_spawn_failed(
     dump = capture_thread_dump();
     cron_send_to_channel(data, dump);
     cron_finish_data_free(data);
+}
+
+/*
+ * lc_app_test_record_usage_total:
+ *
+ * See lc-app-private.h.
+ */
+void
+lc_app_test_record_usage_total(
+    LcApp       *self,
+    const gchar *session_key,
+    const gchar *provider_session,
+    gint64       provider_total_micros
+){
+    g_return_if_fail(LC_IS_APP(self));
+
+    lc_app_record_usage(self, session_key, "local", "r", "claude-code",
+                        "sonnet", 100, 10, -1, provider_session,
+                        provider_total_micros);
 }
 
 /*

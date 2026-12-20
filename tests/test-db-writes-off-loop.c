@@ -335,6 +335,144 @@ test_skill_run_off_loop(void)
 	app_fx_clear(&fx);
 }
 
+/* ── VENTURE #883: one ordered writer, drained before the close ─── */
+
+static gint ordered_calls;  /* atomic */
+
+/* Stalls only the first token_usage write, so a second can overtake it. */
+static void
+stall_first_write(const gchar *what)
+{
+	if (g_strcmp0(what, "token_usage") != 0)
+		return;
+	if (g_atomic_int_add(&ordered_calls, 1) == 0)
+		g_usleep(1000 * 1000);
+}
+
+/* Opens the app's SQLite file after the app has gone. */
+static LcDatabase *
+reopen_database(const gchar *dir)
+{
+	g_autofree gchar *path = NULL;
+	g_autoptr(GError) error = NULL;
+	LcSqliteDatabase *db;
+
+	path = g_build_filename(dir, "state", "libreclaw.db", NULL);
+	g_assert_true(g_file_test(path, G_FILE_TEST_EXISTS));
+	db = lc_sqlite_database_new();
+	g_assert_true(lc_database_open(LC_DATABASE(db), path, &error));
+	g_assert_no_error(error);
+	return LC_DATABASE(db);
+}
+
+/* The app's teardown without the directory removal app_fx_clear does. */
+static void
+app_fx_drop_app(AppFx *fx)
+{
+	lc_channel_manager_unregister(lc_app_get_channel_manager(fx->app),
+	                              "sink");
+	lc_app_stop_embedded(fx->app);
+	g_clear_object(&fx->app);
+}
+
+/*
+ * A row still being written when the app goes is written before the
+ * database closes.  The write stalls a second; the app is disposed at
+ * once; the reopened file must hold the row.  A task per row in GLib's
+ * pool reached the closed database (a CRITICAL) and lost it.
+ */
+static void
+test_usage_drained_on_dispose(void)
+{
+	AppFx fx = { NULL, NULL, NULL };
+	g_autoptr(LcDatabase) db = NULL;
+	g_autoptr(GPtrArray) rows = NULL;
+	g_autoptr(GError) error = NULL;
+
+	app_fx_init(&fx);
+	g_atomic_int_set(&ordered_calls, 0);
+	lc_sqlite_database_test_set_write_hook(stall_first_write);
+
+	lc_app_test_record_usage(fx.app, "local:r", "local", "r", 1200, 300);
+	app_fx_drop_app(&fx);
+	lc_sqlite_database_test_set_write_hook(NULL);
+
+	db = reopen_database(fx.dir);
+	rows = lc_database_query_token_usage(db, NULL, NULL, 0, 100, &error);
+	g_assert_no_error(error);
+	g_assert_nonnull(rows);
+	g_assert_cmpuint(rows->len, ==, 1);
+	lc_database_close(db);
+
+	/* app_fx_clear() without the app it already dropped */
+	g_clear_object(&fx.sink);
+	{
+		g_autofree gchar *cmd = g_strdup_printf("rm -rf '%s'", fx.dir);
+		g_assert_cmpint(system(cmd), ==, 0);
+	}
+	g_free(fx.dir);
+}
+
+/*
+ * Two turns of one provider session, priced by the provider's running
+ * total (100, then 300), are written in the order they were recorded
+ * even when the first write is slow: 100 + 200 is charged.  Out of
+ * order, 300 is charged first and then 100 again as a "reset" -- 400.
+ */
+static void
+test_usage_rows_in_order(void)
+{
+	AppFx fx = { NULL, NULL, NULL };
+	g_autoptr(LcDatabase) db = NULL;
+	g_autoptr(GPtrArray) rows = NULL;
+	g_autoptr(GError) error = NULL;
+	gint64 charged = 0;
+	guint i;
+
+	app_fx_init(&fx);
+	g_atomic_int_set(&ordered_calls, 0);
+	lc_sqlite_database_test_set_write_hook(stall_first_write);
+
+	lc_app_test_record_usage_total(fx.app, "local:r", "ps-1", 100);
+	lc_app_test_record_usage_total(fx.app, "local:r", "ps-1", 300);
+
+	/*
+	 * Both writes reached the database, and the stalled one has had
+	 * time to finish, before the app goes -- so this asserts the order
+	 * alone, not the drain the test above covers.
+	 */
+	{
+		gint64 deadline = g_get_monotonic_time() + 30 * G_USEC_PER_SEC;
+
+		while (g_atomic_int_get(&ordered_calls) < 2) {
+			g_assert_cmpint(g_get_monotonic_time(), <, deadline);
+			g_usleep(10 * 1000);
+		}
+		g_usleep(1500 * 1000);
+	}
+	app_fx_drop_app(&fx);
+	lc_sqlite_database_test_set_write_hook(NULL);
+
+	db = reopen_database(fx.dir);
+	rows = lc_database_query_token_usage(db, NULL, NULL, 0, 100, &error);
+	g_assert_no_error(error);
+	g_assert_cmpuint(rows->len, ==, 2);
+	for (i = 0; i < rows->len; i++) {
+		LcDbTokenUsage *row = g_ptr_array_index(rows, i);
+
+		charged += row->cost_usd_micros;
+	}
+	g_assert_cmpint(charged, ==, 300);
+	lc_database_close(db);
+
+	g_clear_object(&fx.sink);
+	{
+		g_autofree gchar *cmd = g_strdup_printf("rm -rf '%s'", fx.dir);
+		g_assert_cmpint(system(cmd), ==, 0);
+	}
+	g_free(fx.dir);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -347,6 +485,10 @@ main(int argc, char *argv[])
 	                test_token_usage_off_loop);
 	g_test_add_func("/db-writes-off-loop/skill-run",
 	                test_skill_run_off_loop);
+	g_test_add_func("/db-writes-off-loop/usage-drained-on-dispose",
+	                test_usage_drained_on_dispose);
+	g_test_add_func("/db-writes-off-loop/usage-rows-in-order",
+	                test_usage_rows_in_order);
 
 	return g_test_run();
 }

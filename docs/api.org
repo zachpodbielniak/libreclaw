@@ -587,7 +587,7 @@ See [[file:bridge.org]] for the full bridge subsystem doc and the =libreclaw-bri
 
 *** Costs Scope (Since 0.24.0)
 **** =GET /api/v1/costs=
-Scope: =costs=.  Aggregates the =token_usage= table the daemon writes after every AI turn.  The row is written on a worker thread, not the main loop (since 0.45.0, VENTURE #804: on Postgres each row was a blocking =PQexec()= every channel waited on), so a turn that has just ended may take a moment to appear here; the same holds for a skill's =skill_runs= row.
+Scope: =costs=.  Aggregates the =token_usage= table the daemon writes after every AI turn.  The row is written on a worker thread, not the main loop (since 0.45.0, VENTURE #804: on Postgres each row was a blocking =PQexec()= every channel waited on), so a turn that has just ended may take a moment to appear here; the same holds for a skill's =skill_runs= row.  One writer thread takes the rows in the order they were recorded, and the daemon waits for it (up to ten seconds) before closing the database at shutdown (since 0.45.2, VENTURE #883: rows were written by a pool, so two turns of one session could commit out of order and be charged twice, and the last turn's row could be lost on a quick stop).
 
 Query parameters:
 

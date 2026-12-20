@@ -70,6 +70,22 @@ void lc_app_test_record_usage(LcApp       *self,
                               gint64       input_tokens,
                               gint64       output_tokens);
 
+/**
+ * lc_app_test_record_usage_total:
+ * @self: a started #LcApp
+ * @session_key: the session
+ * @provider_session: the provider's session the total belongs to
+ * @provider_total_micros: the provider's running total for it
+ *
+ * Test seam (VENTURE #883): records one turn's usage priced by the
+ * provider's running total, as a CLI that reports no per-turn cost
+ * does.  Main thread only.
+ */
+void lc_app_test_record_usage_total(LcApp       *self,
+                                    const gchar *session_key,
+                                    const gchar *provider_session,
+                                    gint64       provider_total_micros);
+
 #endif /* __GI_SCANNER__ */
 
 G_END_DECLS
