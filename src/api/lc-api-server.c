@@ -1263,8 +1263,31 @@ handle_channels(LcApiServer *self, SoupServerMessage *msg)
 /* Endpoint handlers: sessions                                         */
 /* ------------------------------------------------------------------ */
 
+/*
+ * bound_sees:
+ * @bound: (nullable): the session a key is bound to, from
+ *   lc_api_key_get_session_key()
+ * @session_key: (nullable): the session a record belongs to
+ *
+ * Whether a key bound to @bound may see a record of @session_key: an
+ * unbound key sees everything, a bound one only its own session
+ * (VENTURE #884).  Only the inbox honoured the binding, so a key minted
+ * for one agent session -- and handed to that session's own CLI in its
+ * .mcp.json -- read every other session's messages, audit rows and
+ * subagent output.  Every read handler that lists per-session records
+ * asks this, and answers an off-session lookup as not found.
+ */
+static gboolean
+bound_sees(
+    const gchar *bound,
+    const gchar *session_key
+){
+    return bound == NULL || g_strcmp0(bound, session_key) == 0;
+}
+
 static void
-handle_sessions_list(LcApiServer *self, SoupServerMessage *msg)
+handle_sessions_list(LcApiServer *self, SoupServerMessage *msg,
+                     const gchar *bound)
 {
     JsonBuilder *b;
     JsonNode    *root;
@@ -1278,6 +1301,9 @@ handle_sessions_list(LcApiServer *self, SoupServerMessage *msg)
         slist = lc_session_manager_list_sessions(self->session_manager);
         for (it = slist; it != NULL; it = it->next) {
             LcSession *s = LC_SESSION(it->data);
+
+            if (!bound_sees(bound, lc_session_get_session_key(s)))
+                continue;
 
             json_builder_begin_object(b);
             json_builder_set_member_name(b, "key");
@@ -1320,7 +1346,7 @@ handle_sessions_list(LcApiServer *self, SoupServerMessage *msg)
 
 static void
 handle_sessions_get(LcApiServer *self, SoupServerMessage *msg,
-                    const gchar *session_key)
+                    const gchar *session_key, const gchar *bound)
 {
     LcSession   *s;
     JsonBuilder *b;
@@ -1332,7 +1358,10 @@ handle_sessions_get(LcApiServer *self, SoupServerMessage *msg,
         return;
     }
 
-    s = lc_session_manager_get(self->session_manager, session_key);
+    /* off-session is not found, as the inbox answers (#884) */
+    s = bound_sees(bound, session_key)
+        ? lc_session_manager_get(self->session_manager, session_key)
+        : NULL;
     if (s == NULL) {
         send_json_error(msg, 404, "Session not found");
         return;
@@ -1391,7 +1420,8 @@ handle_sessions_delete_history(LcApiServer *self,
 /* ------------------------------------------------------------------ */
 
 static void
-handle_messages(LcApiServer *self, SoupServerMessage *msg)
+handle_messages(LcApiServer *self, SoupServerMessage *msg,
+                const gchar *bound)
 {
     JsonBuilder *b;
     JsonNode    *root;
@@ -1405,6 +1435,9 @@ handle_messages(LcApiServer *self, SoupServerMessage *msg)
         mlist = lc_message_tracker_list(self->message_tracker);
         for (it = mlist; it != NULL; it = it->next) {
             LcTrackedMessage *tm = (LcTrackedMessage *)it->data;
+
+            if (!bound_sees(bound, lc_tracked_message_get_session_key(tm)))
+                continue;
 
             json_builder_begin_object(b);
             json_builder_set_member_name(b, "id");
@@ -1696,7 +1729,8 @@ handle_skills_list(LcApiServer *self, SoupServerMessage *msg)
 static void
 handle_skill_runs(LcApiServer       *self,
                   SoupServerMessage *msg,
-                  const gchar       *skill_name)
+                  const gchar       *skill_name,
+                  const gchar       *bound)
 {
     g_autoptr(GPtrArray) runs = NULL;
     g_autoptr(GError)    error = NULL;
@@ -1723,6 +1757,9 @@ handle_skill_runs(LcApiServer       *self,
 
     for (i = 0; i < runs->len; i++) {
         LcDbSkillRun *r = g_ptr_array_index(runs, i);
+
+        if (!bound_sees(bound, r->session_key))
+            continue;
 
         json_builder_begin_object(b);
         json_builder_set_member_name(b, "recorded_at");
@@ -1838,7 +1875,7 @@ handle_whoami(LcApiServer *self, SoupServerMessage *msg,
 
 static void
 handle_audit_query(LcApiServer *self, SoupServerMessage *msg,
-                   GHashTable *query)
+                   GHashTable *query, const gchar *bound)
 {
     g_autoptr(GPtrArray) rows  = NULL;
     g_autoptr(GError)    error = NULL;
@@ -1889,6 +1926,10 @@ handle_audit_query(LcApiServer *self, SoupServerMessage *msg,
 
     for (i = 0; i < rows->len; i++) {
         LcDbAuditEntry *e = g_ptr_array_index(rows, i);
+
+        /* a bound key reads its own session's rows of the page (#884) */
+        if (!bound_sees(bound, e->session_key))
+            continue;
 
         json_builder_begin_object(b);
         json_builder_set_member_name(b, "id");
@@ -2660,7 +2701,8 @@ subagent_add_job_object(JsonBuilder *b, LcSubagentJob *job)
 }
 
 static void
-handle_subagent_list(LcApiServer *self, SoupServerMessage *msg)
+handle_subagent_list(LcApiServer *self, SoupServerMessage *msg,
+                     const gchar *bound)
 {
     g_autoptr(GPtrArray) jobs = NULL;
     g_autoptr(GError)    error = NULL;
@@ -2681,8 +2723,12 @@ handle_subagent_list(LcApiServer *self, SoupServerMessage *msg)
 
     b = json_builder_new();
     json_builder_begin_array(b);
-    for (i = 0; i < jobs->len; i++)
-        subagent_add_job_object(b, g_ptr_array_index(jobs, i));
+    for (i = 0; i < jobs->len; i++) {
+        LcSubagentJob *job = g_ptr_array_index(jobs, i);
+
+        if (bound_sees(bound, lc_subagent_job_get_session_key(job)))
+            subagent_add_job_object(b, job);
+    }
     json_builder_end_array(b);
 
     root = json_builder_get_root(b);
@@ -2696,7 +2742,8 @@ handle_subagent_list(LcApiServer *self, SoupServerMessage *msg)
 static void
 handle_subagent_get(LcApiServer       *self,
                     SoupServerMessage *msg,
-                    const gchar       *job_id)
+                    const gchar       *job_id,
+                    const gchar       *bound)
 {
     g_autoptr(LcSubagentJob) job = NULL;
     g_autoptr(GError)        error = NULL;
@@ -2712,6 +2759,11 @@ handle_subagent_get(LcApiServer       *self,
     if (job == NULL) {
         send_json_error(msg, 404,
             error != NULL ? error->message : "Unknown job");
+        return;
+    }
+    /* another session's job, and its output, is not found (#884) */
+    if (!bound_sees(bound, lc_subagent_job_get_session_key(job))) {
+        send_json_error(msg, 404, "Unknown job");
         return;
     }
 
@@ -4286,6 +4338,44 @@ handle_api_v1(SoupServer        *server,
         sse_ak = authenticate_request(self, msg, query);
         if (sse_ak != NULL) {
             sse_user = lc_api_key_get_name(sse_ak);
+
+            /*
+             * The key's own limits hold here as on every other route
+             * (VENTURE #885): this branch returned before the allowlist
+             * and the rate limiter, so a key confined to one address
+             * opened the stream from any.
+             */
+            if (!check_ip_allowlist(sse_ak, msg)) {
+                send_json_error(msg, 403, "IP not in allowlist");
+                set_response_request_id(msg, request_id);
+                increment_endpoint_count(self, sub);
+                audit_api_request(self, sse_user, sub, method, 403,
+                                  request_id);
+                return;
+            }
+            if (!check_rate_limit(self, sse_ak)) {
+                send_json_error(msg, 429, "Rate limit exceeded");
+                set_response_request_id(msg, request_id);
+                increment_endpoint_count(self, sub);
+                audit_api_request(self, sse_user, sub, method, 429,
+                                  request_id);
+                return;
+            }
+
+            /*
+             * The stream carries every session's events and cannot be
+             * cut to one, so a key bound to a session is refused it
+             * (VENTURE #884), as it is every other session's records.
+             */
+            if (lc_api_key_get_session_key(sse_ak) != NULL) {
+                send_json_error(msg, 403,
+                    "A session-bound key cannot open the event stream");
+                set_response_request_id(msg, request_id);
+                increment_endpoint_count(self, sub);
+                audit_api_request(self, sse_user, sub, method, 403,
+                                  request_id);
+                return;
+            }
             allow_origin = "*";
         } else if (!is_localhost) {
             send_json_error(msg, 401,
@@ -4412,7 +4502,7 @@ handle_api_v1(SoupServer        *server,
             send_json_error(msg, 403, "Scope 'read' required");
             goto done;
         }
-        handle_sessions_list(self, msg);
+        handle_sessions_list(self, msg, lc_api_key_get_session_key(ak));
         goto done;
     }
 
@@ -4427,7 +4517,8 @@ handle_api_v1(SoupServer        *server,
                 send_json_error(msg, 403, "Scope 'read' required");
                 goto done;
             }
-            handle_sessions_get(self, msg, rest);
+            handle_sessions_get(self, msg, rest,
+                                lc_api_key_get_session_key(ak));
             goto done;
         }
 
@@ -4445,6 +4536,11 @@ handle_api_v1(SoupServer        *server,
 
             len = strlen(rest) - 8;  /* strip "/history" */
             skey = g_strndup(rest, len);
+            /* a bound key archives its own session only (#884) */
+            if (!bound_sees(lc_api_key_get_session_key(ak), skey)) {
+                send_json_error(msg, 404, "Session not found");
+                goto done;
+            }
             handle_sessions_delete_history(self, msg, skey);
             goto done;
         }
@@ -4456,7 +4552,7 @@ handle_api_v1(SoupServer        *server,
             send_json_error(msg, 403, "Scope 'read' required");
             goto done;
         }
-        handle_messages(self, msg);
+        handle_messages(self, msg, lc_api_key_get_session_key(ak));
         goto done;
     }
 
@@ -4521,7 +4617,8 @@ handle_api_v1(SoupServer        *server,
             send_json_error(msg, 404, "Endpoint not found");
             goto done;
         }
-        handle_skill_runs(self, msg, sname);
+        handle_skill_runs(self, msg, sname,
+                          lc_api_key_get_session_key(ak));
         goto done;
     }
 
@@ -4563,7 +4660,8 @@ handle_api_v1(SoupServer        *server,
             send_json_error(msg, 403, "Scope 'read' or 'admin' required");
             goto done;
         }
-        handle_audit_query(self, msg, query);
+        handle_audit_query(self, msg, query,
+                           lc_api_key_get_session_key(ak));
         goto done;
     }
 
@@ -4641,7 +4739,7 @@ handle_api_v1(SoupServer        *server,
             send_json_error(msg, 403, "Scope 'subagent.read' required");
             goto done;
         }
-        handle_subagent_list(self, msg);
+        handle_subagent_list(self, msg, lc_api_key_get_session_key(ak));
         goto done;
     }
 
@@ -4676,7 +4774,8 @@ handle_api_v1(SoupServer        *server,
             send_json_error(msg, 403, "Scope 'subagent.read' required");
             goto done;
         }
-        handle_subagent_get(self, msg, sub + 9);  /* strip "subagent/" */
+        handle_subagent_get(self, msg, sub + 9,  /* strip "subagent/" */
+                            lc_api_key_get_session_key(ak));
         goto done;
     }
 

@@ -244,7 +244,7 @@ mcp:
 *** What gets minted
 A *random* credential per session, bound to that session. Not the session key: session keys look like =matrix:!room:server:@user=, everyone in the room knows one, and agents quote their own context into chat constantly --- deriving the secret from it would make the secret public by construction.
 
-A bound key is confined to its own session's inbox items and subagent jobs. It cannot widen that by naming another session in a request, and a cross-session read answers =404= rather than =403= (see [[file:api.org][REST API]]).
+A bound key is confined to its own session's inbox items, sessions, messages, audit rows, skill runs and subagent jobs, and is refused the event stream. It cannot widen that by naming another session in a request, and a cross-session read answers =404= rather than =403= (see [[file:api.org][REST API]]).
 
 Default scopes are =read=, =inbox.read=, =inbox.write=, =subagent.read= --- deliberately *not* =subagent.dispatch=, =skills.run=, =rooms.create= or =admin=.
 
@@ -282,5 +282,5 @@ Ephemeral session keys live in a separate array from the ones =credentials_file=
 ** Limitations
 - *stdio transport only.* mcp-glib also supports HTTP, WebSocket and Unix sockets; none are wired up here.
 - *No MCP resources or prompts*, only tools.
-- *Session scoping covers inbox and subagent reads only.* A session-bound key is confined for those; other endpoints are gated by scope alone.
+- *Session scoping covers the per-session reads.* A session-bound key sees only its own session's inbox items, sessions, messages, audit rows, skill runs and subagent jobs, and cannot open the event stream (since 0.45.2, VENTURE #884; before, only the inbox and subagent dispatch honoured the binding).  Endpoints with no per-session records -- status, channels, cron, skills, aliases -- are gated by scope alone.
 - Anything written to stdout would corrupt the JSON-RPC stream, so all diagnostics go to stderr. =--list-tools= prints and exits before any transport exists.

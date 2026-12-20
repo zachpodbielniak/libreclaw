@@ -27,6 +27,7 @@
 #include <libsoup/soup.h>
 #include <json-glib/json-glib.h>
 #include <glib/gstdio.h>
+#include <stdlib.h>
 
 /* ── fixture ──────────────────────────────────────────────────────── */
 
@@ -35,6 +36,7 @@ typedef struct {
     LcApiServer  *srv;
     LcDatabase   *db;
     LcSubagent   *subagent;
+    LcMessageTracker *tracker;
     gchar        *db_path;
     gchar        *state_dir;
     guint         port;
@@ -87,16 +89,19 @@ fixture_setup(void)
     g_assert_true(lc_database_open(f->db, f->db_path, &error));
     g_assert_no_error(error);
 
-    f->srv = lc_api_server_new(f->db, NULL, NULL, NULL, NULL, NULL, NULL);
-
     /*
      * An enabled subagent, so the dispatch endpoint reaches its body
      * validation instead of short-circuiting on 503.  Every request in
      * these tests is one that must be REJECTED before dispatch, so no
      * worker process is ever spawned.
      */
-    f->state_dir = g_build_filename(g_get_tmp_dir(),
-                                     "lc-api-subagent-state", NULL);
+    /* private per fixture: planted jobs must not outlive a failed run */
+    f->state_dir = g_dir_make_tmp("lc-api-subagent-XXXXXX", NULL);
+    g_assert_nonnull(f->state_dir);
+    /* a tracker for GET /api/v1/messages; it saves beside the jobs */
+    f->tracker = lc_message_tracker_new(f->state_dir);
+    f->srv = lc_api_server_new(f->db, NULL, NULL, f->tracker, NULL, NULL,
+                               NULL);
     f->subagent = lc_subagent_new(TRUE, f->state_dir, 0);
     lc_api_server_set_subagent(f->srv, f->subagent);
 
@@ -124,6 +129,12 @@ fixture_teardown(Fixture *f)
         g_main_context_iteration(f->mctx, FALSE);
     g_clear_object(&f->srv);
     g_clear_object(&f->subagent);
+    g_clear_object(&f->tracker);
+    {
+        g_autofree gchar *cmd = g_strdup_printf("rm -rf '%s'", f->state_dir);
+
+        g_assert_cmpint(system(cmd), ==, 0);
+    }
     g_free(f->state_dir);
     lc_database_close(f->db);
     g_clear_object(&f->db);
@@ -940,6 +951,140 @@ test_subagent_dispatch_needs_scope(void)
     fixture_teardown(f);
 }
 
+/* ── session-bound keys read their own session only (#884) ─────── */
+
+/* A finished-looking subagent job of @session_key, written as dispatch
+ * would leave it; returns its id. */
+static gchar *
+plant_job(Fixture *f, const gchar *session_key, const gchar *output)
+{
+    g_autofree gchar *jobs = g_build_filename(f->state_dir, "jobs", NULL);
+    g_autofree gchar *state = NULL;
+    g_autofree gchar *out = NULL;
+    g_autofree gchar *json = NULL;
+    gchar *id = g_uuid_string_random();
+
+    g_assert_cmpint(g_mkdir_with_parents(jobs, 0700), ==, 0);
+    state = g_strdup_printf("%s/%s.json", jobs, id);
+    out = g_strdup_printf("%s/%s.out", jobs, id);
+    json = g_strdup_printf("{\"pid\":2147483646,\"command\":\"true\","
+                           "\"started_at\":1,\"session_key\":\"%s\"}",
+                           session_key);
+    g_assert_true(g_file_set_contents(state, json, -1, NULL));
+    g_assert_true(g_file_set_contents(out, output, -1, NULL));
+    return id;
+}
+
+/* How many elements of the array reply have @member equal to @value,
+ * and how many there are in all. */
+static guint
+count_with(Resp *r, const gchar *member, const gchar *value, guint *total)
+{
+    g_autoptr(JsonParser) parser = json_parser_new();
+    JsonArray *arr = json_node_get_array(resp_json(r, parser));
+    guint i, n = 0;
+
+    *total = json_array_get_length(arr);
+    for (i = 0; i < *total; i++) {
+        JsonObject *o = json_array_get_object_element(arr, i);
+
+        if (g_strcmp0(json_object_get_string_member_with_default(
+                          o, member, NULL), value) == 0)
+            n++;
+    }
+    return n;
+}
+
+/*
+ * Only the inbox honoured a key's session binding.  The default scopes
+ * of a minted key (read, subagent.read) opened GET /messages, /audit
+ * and /subagent fleet-wide -- every room's message previews, every
+ * sender's audit rows and another session's job output -- and the
+ * event stream.  Each must now answer with the key's own session, and
+ * an unbound key must still see everything.
+ */
+static void
+test_session_bound_reads(void)
+{
+    Fixture *f = fixture_setup();
+    g_autoptr(LcApiKey) key_a = NULL;
+    g_autofree gchar *sa = NULL;
+    g_autofree gchar *job_a = NULL;
+    g_autofree gchar *job_b = NULL;
+    g_autofree gchar *path = NULL;
+    g_autoptr(GError) error = NULL;
+    guint total = 0;
+    Resp r;
+
+    key_a = lc_api_server_mint_session_key(f->srv, "sess-a", NULL, 0);
+    sa = g_strdup(lc_api_key_get_key(key_a));
+
+    lc_message_tracker_add(f->tracker, "sess-a", NULL, "local", "ra",
+                           "alice", "a's message");
+    lc_message_tracker_add(f->tracker, "sess-b", NULL, "local", "rb",
+                           "bob", "b's secret message");
+    g_assert_true(lc_database_add_audit_entry(f->db, "probe", "local", "ra",
+                                              "alice", "sess-a", "a",
+                                              &error));
+    g_assert_true(lc_database_add_audit_entry(f->db, "probe", "local", "rb",
+                                              "bob", "sess-b", "b",
+                                              &error));
+    g_assert_no_error(error);
+    job_a = plant_job(f, "sess-a", "a's output");
+    job_b = plant_job(f, "sess-b", "b's output");
+
+    /* messages */
+    r = request(f, "GET", "/api/v1/messages", sa, NULL);
+    g_assert_cmpuint(r.status, ==, 200);
+    g_assert_cmpuint(count_with(&r, "session_key", "sess-a", &total), ==, 1);
+    g_assert_cmpuint(total, ==, 1);
+    resp_clear(&r);
+    r = request(f, "GET", "/api/v1/messages", "readsecret", NULL);
+    g_assert_cmpuint(r.status, ==, 200);
+    count_with(&r, "session_key", "sess-a", &total);
+    g_assert_cmpuint(total, ==, 2);
+    resp_clear(&r);
+
+    /* audit */
+    r = request(f, "GET", "/api/v1/audit?action=probe", sa, NULL);
+    g_assert_cmpuint(r.status, ==, 200);
+    g_assert_cmpuint(count_with(&r, "session_key", "sess-a", &total), ==, 1);
+    g_assert_cmpuint(total, ==, 1);
+    resp_clear(&r);
+    r = request(f, "GET", "/api/v1/audit?action=probe", "readsecret", NULL);
+    g_assert_cmpuint(r.status, ==, 200);
+    count_with(&r, "session_key", "sess-a", &total);
+    g_assert_cmpuint(total, ==, 2);
+    resp_clear(&r);
+
+    /* subagent list and get */
+    r = request(f, "GET", "/api/v1/subagent", sa, NULL);
+    g_assert_cmpuint(r.status, ==, 200);
+    g_assert_cmpuint(count_with(&r, "session_key", "sess-a", &total), ==, 1);
+    g_assert_cmpuint(total, ==, 1);
+    resp_clear(&r);
+
+    path = g_strdup_printf("/api/v1/subagent/%s", job_a);
+    r = request(f, "GET", path, sa, NULL);
+    g_assert_cmpuint(r.status, ==, 200);
+    resp_clear(&r);
+    g_free(path);
+    path = g_strdup_printf("/api/v1/subagent/%s", job_b);
+    r = request(f, "GET", path, sa, NULL);
+    g_assert_cmpuint(r.status, ==, 404);
+    g_assert_null(g_strstr_len(g_bytes_get_data(r.body, NULL),
+                               (gssize)g_bytes_get_size(r.body),
+                               "b's output"));
+    resp_clear(&r);
+
+    /* the event stream carries every session: refused, not opened */
+    r = request(f, "GET", "/api/v1/events", sa, NULL);
+    g_assert_cmpuint(r.status, ==, 403);
+    resp_clear(&r);
+
+    fixture_teardown(f);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -974,6 +1119,7 @@ main(int argc, char **argv)
     g_test_add_func("/lc/api/inbox/bad-ids",    test_inbox_bad_ids);
 
     g_test_add_func("/lc/api/session-scoping",  test_session_scoping);
+    g_test_add_func("/lc/api/session-bound-reads", test_session_bound_reads);
     g_test_add_func("/lc/api/session-key-in-whoami",
                     test_session_key_reported_by_whoami);
     g_test_add_func("/lc/api/expired-key",      test_expired_key_is_rejected);

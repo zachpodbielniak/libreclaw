@@ -33,6 +33,8 @@
 #include <unistd.h>
 
 #define KEY "events-test-key"
+#define FENCED_KEY "events-fenced-key"   /* allowed_ips: another host */
+#define RATED_KEY "events-rated-key"     /* rate_limit: 1/hour */
 
 /* Opens a connection and sends @request; the fd, or -1. */
 static int
@@ -166,6 +168,27 @@ events_thread(gpointer data)
     close(fd);
     g_clear_pointer(&r, g_free);
 
+    /*
+     * VENTURE #885: a key's allowlist and rate limit hold on the
+     * stream as on every other route.  The stream branch returned
+     * before both, so a key confined to 10.0.0.5 opened it from here.
+     */
+    r = events(ctx->port, NULL, "?token=" FENCED_KEY, &fd);
+    EXPECT(ctx, status_of(r) == 403,
+           "a key fenced to another address opened the stream");
+    close(fd);
+    g_clear_pointer(&r, g_free);
+
+    r = events(ctx->port, NULL, "?token=" RATED_KEY, &fd);
+    EXPECT(ctx, status_of(r) == 200, "a rate-limited key's first stream");
+    close(fd);
+    g_clear_pointer(&r, g_free);
+    r = events(ctx->port, NULL, "?token=" RATED_KEY, &fd);
+    EXPECT(ctx, status_of(r) == 429,
+           "a key over its rate limit opened another stream");
+    close(fd);
+    g_clear_pointer(&r, g_free);
+
     /* Item 5: a route whose name would be empty is a 404, not a wrap. */
     {
         static const gchar * const paths[] = {
@@ -241,7 +264,11 @@ run_against_server(
 
     g_assert_true(g_file_set_contents(creds,
         "keys:\n  - name: t\n    key: " KEY "\n"
-        "    scopes: [read, send, cron.run, skills.run]\n", -1, NULL));
+        "    scopes: [read, send, cron.run, skills.run]\n"
+        "  - name: fenced\n    key: " FENCED_KEY "\n"
+        "    scopes: [read]\n    allowed_ips: [10.0.0.5]\n"
+        "  - name: rated\n    key: " RATED_KEY "\n"
+        "    scopes: [read]\n    rate_limit: 1/hour\n", -1, NULL));
     srv = lc_api_server_new(NULL, NULL, NULL, NULL, NULL, NULL, NULL);
     g_assert_true(lc_api_server_load_credentials(srv, creds, &error));
     g_assert_no_error(error);

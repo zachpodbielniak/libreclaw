@@ -311,7 +311,7 @@ curl -N -H "Authorization: Bearer token" \
      http://localhost:8081/api/v1/events
 #+end_src
 
-Who may open it (since 0.45.0, VENTURE #830).  A key (=Authorization: Bearer= or =?token==, any scope) opens it from anywhere, and the answer carries =Access-Control-Allow-Origin: *=.  Without a key it opens only on a loopback bind, and only to a caller that is not a web page elsewhere: no =Origin= header (curl, a local program), or an =Origin= that is =localhost= or a loopback address --- the dashboard's visualizer --- which is echoed back as the allowed origin.  Any other page is answered =403=.  Before 0.45.0 every keyless request on loopback was answered with =Access-Control-Allow-Origin: *=, so any site the operator visited could read every message the agent received as it arrived.  At most 32 streams are open at once; one more is answered =503=.  The stream is chunked and unbuffered: the headers and the =connected= event are sent at once (they used to wait for the first broadcast), and a long-lived client is not held a copy of every event it was sent.
+Who may open it (since 0.45.0, VENTURE #830).  A key (=Authorization: Bearer= or =?token==, any scope) opens it from anywhere its own =allowed_ips= admit, within its =rate_limit= (since 0.45.2, VENTURE #885: the stream used to skip both, so a key confined to one address opened it from any, as often as it liked; refused with =403= and =429= as on every other route), and the answer carries =Access-Control-Allow-Origin: *=.  A session-bound key is refused it with =403= (since 0.45.2, VENTURE #884): the stream carries every session's events.  Without a key it opens only on a loopback bind, and only to a caller that is not a web page elsewhere: no =Origin= header (curl, a local program), or an =Origin= that is =localhost= or a loopback address --- the dashboard's visualizer --- which is echoed back as the allowed origin.  Any other page is answered =403=.  Before 0.45.0 every keyless request on loopback was answered with =Access-Control-Allow-Origin: *=, so any site the operator visited could read every message the agent received as it arrived.  At most 32 streams are open at once; one more is answered =503=.  The stream is chunked and unbuffered: the headers and the =connected= event are sent at once (they used to wait for the first broadcast), and a long-lived client is not held a copy of every event it was sent.
 
 *** Send Scope
 **** =POST /api/v1/send=
@@ -881,6 +881,14 @@ A key minted for a session (see [[file:mcp-server.org][libreclaw-mcp-server]]) i
 - filing stamps its own =session_key= and ignores any it names in the body
 - listing ignores a =session_key= parameter naming a different session
 - reading or patching another session's item returns *=404=, not =403=* --- answering =403= would confirm the id exists, which is itself the leak being prevented
+
+The same binding holds on every route that reads per-session records (since 0.45.2, VENTURE #884; before, only the inbox honoured it, so a minted key's default =read= and =subagent.read= scopes opened every room's message previews, every sender's audit rows and other sessions' subagent output):
+
+- =GET /api/v1/sessions= lists only its own session; =GET /api/v1/sessions/{key}= and =DELETE /api/v1/sessions/{key}/history= answer =404= for any other
+- =GET /api/v1/messages= and =GET /api/v1/skills/{name}/runs= list only its own session's entries
+- =GET /api/v1/audit= returns only its own session's rows of the page it read (=limit= counts rows before that filter)
+- =GET /api/v1/subagent= lists only jobs dispatched for its session; =GET /api/v1/subagent/{id}= answers =404= for another session's job
+- =GET /api/v1/events= is refused (=403=)
 
 An ordinary operator key sees everything.
 
