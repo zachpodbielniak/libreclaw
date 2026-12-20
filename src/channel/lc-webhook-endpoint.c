@@ -241,6 +241,48 @@ lc_webhook_endpoint_get_credentials_file(const LcWebhookEndpoint *ep)
 /* ================================================================== */
 
 /*
+ * substitute_body_reference:
+ *
+ * @cmd_template with each {{body}} replaced by a reference to
+ * $LC_WEBHOOK_BODY that expands to the body as one word wherever the
+ * placeholder stands: `"$LC_WEBHOOK_BODY"` outside quotes,
+ * `${LC_WEBHOOK_BODY}` inside double quotes, and
+ * `'"$LC_WEBHOOK_BODY"'` inside single quotes (close, expand, reopen).
+ * The quoting state is tracked as sh reads it, so the commonly written
+ * `script.sh '{{body}}'` keeps working rather than passing the name of
+ * the variable.
+ */
+static gchar *
+substitute_body_reference(const gchar *cmd_template)
+{
+    GString *out = g_string_new(NULL);
+    const gchar *p = cmd_template;
+    gchar quote = '\0';   /* '\0', '\'' or '"' */
+
+    while (*p != '\0') {
+        if (g_str_has_prefix(p, "{{body}}")) {
+            if (quote == '\'')
+                g_string_append(out, "'\"$LC_WEBHOOK_BODY\"'");
+            else if (quote == '"')
+                g_string_append(out, "${LC_WEBHOOK_BODY}");
+            else
+                g_string_append(out, "\"$LC_WEBHOOK_BODY\"");
+            p += strlen("{{body}}");
+            continue;
+        }
+        if (*p == '\\' && quote != '\'' && p[1] != '\0') {
+            g_string_append_c(out, *p++);
+        } else if (*p == '\'' && quote != '"') {
+            quote = quote == '\'' ? '\0' : '\'';
+        } else if (*p == '"' && quote != '\'') {
+            quote = quote == '"' ? '\0' : '"';
+        }
+        g_string_append_c(out, *p++);
+    }
+    return g_string_free(out, FALSE);
+}
+
+/*
  * lc_webhook_shell_prepare:
  *
  * See lc-webhook-channel-private.h.
@@ -258,7 +300,6 @@ lc_webhook_shell_prepare(
     const gchar         *endpoint_name,
     GSubprocessLauncher *launcher
 ){
-    g_auto(GStrv) parts = NULL;
     gsize len;
 
     g_return_val_if_fail(cmd_template != NULL, NULL);
@@ -283,6 +324,5 @@ lc_webhook_shell_prepare(
                       endpoint_name != NULL ? endpoint_name : "?", len);
     }
 
-    parts = g_strsplit(cmd_template, "{{body}}", -1);
-    return g_strjoinv("\"$LC_WEBHOOK_BODY\"", parts);
+    return substitute_body_reference(cmd_template);
 }

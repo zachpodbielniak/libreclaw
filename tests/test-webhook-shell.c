@@ -269,12 +269,14 @@ test_body_is_data(void)
 
 	body = g_strdup_printf("title $(touch %s) `touch %s`; touch %s \"'",
 	                       marker, marker, marker);
-	app_fx_init(&fx, "printf 'arg=%s|' {{body}}; printf 'stdin='; cat; "
+	app_fx_init(&fx, "printf 'arg=%s|' {{body}}; printf 'sq=%s|' '{{body}}'; "
+	                 "printf 'dq=%s|' \"<{{body}}>\"; printf 'stdin='; cat; "
 	                 "printf '|env=%s|%s' \"$LC_WEBHOOK_BODY\" "
 	                 "\"$LC_WEBHOOK_ENDPOINT\"");
 
 	got = deliver(&fx, body);
-	want = g_strdup_printf("arg=%s|stdin=%s|env=%s|shell", body, body, body);
+	want = g_strdup_printf("arg=%s|sq=%s|dq=<%s>|stdin=%s|env=%s|shell",
+	                       body, body, body, body, body);
 	g_assert_cmpstr(got, ==, want);
 	g_assert_false(g_file_test(marker, G_FILE_TEST_EXISTS));
 

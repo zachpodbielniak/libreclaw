@@ -38,9 +38,11 @@ G_BEGIN_DECLS
  * stdin (the caller passes it as the stdin buffer and sets
  * %G_SUBPROCESS_FLAGS_STDIN_PIPE) and, when it is at most
  * %LC_WEBHOOK_BODY_ENV_MAX bytes, into $LC_WEBHOOK_BODY on @launcher.
- * A `{{body}}` in the template becomes `"$LC_WEBHOOK_BODY"` -- one
- * quoted shell word the shell expands without parsing it again -- so a
- * body holding `$(...)`, backquotes or `;` is text, never code.
+ * A `{{body}}` in the template becomes a reference to $LC_WEBHOOK_BODY
+ * quoted for where it stands (outside quotes, in double quotes, or in
+ * single quotes, as in the common `script.sh '{{body}}'`) -- one word
+ * the shell expands without parsing it again -- so a body holding
+ * `$(...)`, backquotes, quotes or `;` is text, never code.
  * $LC_WEBHOOK_ENDPOINT names the endpoint.
  *
  * Returns: (transfer full): the command for `/bin/sh -c`
@@ -49,6 +51,15 @@ gchar *lc_webhook_shell_prepare(const gchar         *cmd_template,
                                 const gchar         *body,
                                 const gchar         *endpoint_name,
                                 GSubprocessLauncher *launcher);
+
+/*
+ * lc_webhook_channel_get_bound_port:
+ * @self: an #LcWebhookChannel
+ *
+ * The port the server actually listens on -- the configured one, or
+ * the one the kernel chose for a configured 0.
+ */
+guint lc_webhook_channel_get_bound_port(LcWebhookChannel *self);
 
 #endif /* __GI_SCANNER__ */
 
