@@ -227,6 +227,8 @@ typedef struct {
     gchar            *progress_preview;
     gchar            *progress_thread_id;
     LcOtelSpan       *otel_span; /* root message processing span (nullable) */
+    gchar            *session_key;  /* where its cancellable is filed */
+    GCancellable     *cancellable;  /* this message's own (nullable) */
 } MessageHandlerData;
 
 static MessageHandlerData *
@@ -267,6 +269,8 @@ message_handler_data_free(MessageHandlerData *data)
     }
 
     g_weak_ref_clear(&data->app);
+    g_free(data->session_key);
+    g_clear_object(&data->cancellable);
     lc_inbound_message_free(data->inbound);
     g_free(data->channel_id);
     g_free(data->room_id);
@@ -332,7 +336,9 @@ struct _LcApp {
     LcAudioManager   *audio_manager;
     GHashTable       *provider_table;       /* name -> LcActiveProvider (owned) */
     LcFailover       *failover;             /* nullable: ai.fallbacks (0.29.0) */
-    GHashTable       *session_cancellables; /* session_key -> GCancellable (owned) */
+    /* session_key -> GPtrArray of each outstanding message's GCancellable,
+     * in the order they were handed to the session (owned) */
+    GHashTable       *session_cancellables;
     GMainLoop        *main_loop;
     GFileMonitor     *config_monitor;
     guint             config_reload_timer; /* lc_ token: a reload pending */
@@ -435,6 +441,8 @@ static void on_stt_done(GObject      *source,
                         GAsyncResult *res,
                         gpointer      user_data);
 
+static GCancellable *session_cancellable_running(LcApp       *app,
+                                                 const gchar *session_key);
 static void on_process_message_finish(GObject      *source,
                                       GAsyncResult *result,
                                       gpointer      user_data);
@@ -3133,7 +3141,8 @@ lc_app_init(LcApp *self)
     self->start_time             = g_get_real_time() / G_USEC_PER_SEC;
     self->session_cancellables   = g_hash_table_new_full(
                                        g_str_hash, g_str_equal,
-                                       g_free, g_object_unref);
+                                       g_free,
+                                       (GDestroyNotify)g_ptr_array_unref);
     self->embedded_mode          = FALSE;
     self->main_context           = NULL;
     self->shared_pod_engine      = NULL;
@@ -7624,16 +7633,31 @@ dispatch_to_ai_session(
 	/* Start "still working" progress timer (respects per-room config) */
 	start_progress_timer(self, data);
 
-	/* Create a per-session cancellable so !stop / !kill can abort */
+	/*
+	 * A cancellable per message, filed under its session in the order
+	 * the session will take them, so !stop / !kill reach the turn that
+	 * is running.  One per session, replaced by each message, meant a
+	 * message queued behind a running turn took the slot: !stop
+	 * cancelled the queued message and not the turn, and the first of
+	 * them to finish removed the other's (VENTURE #888).
+	 */
 	{
-		GCancellable *cancellable;
+		GPtrArray *pending;
 
-		cancellable = g_cancellable_new();
-		g_hash_table_replace(self->session_cancellables,
-		                     g_strdup(session_key),
-		                     cancellable);
+		data->session_key = g_strdup(session_key);
+		data->cancellable = g_cancellable_new();
 
-		lc_session_process_message_async(session, final_msg, cancellable,
+		pending = g_hash_table_lookup(self->session_cancellables,
+		                              session_key);
+		if (pending == NULL) {
+			pending = g_ptr_array_new_with_free_func(g_object_unref);
+			g_hash_table_insert(self->session_cancellables,
+			                    g_strdup(session_key), pending);
+		}
+		g_ptr_array_add(pending, g_object_ref(data->cancellable));
+
+		lc_session_process_message_async(session, final_msg,
+		                                 data->cancellable,
 		                                 on_process_message_finish, data);
 	}
 
@@ -9066,8 +9090,7 @@ process_msg_after_hooks(
 
                     s_key   = lc_router_resolve_session_key(self->router,
                                   (LcInboundMessage *)check_msg);
-                    pending = (GCancellable *)g_hash_table_lookup(
-                                  self->session_cancellables, s_key);
+                    pending = session_cancellable_running(self, s_key);
 
                     if (pending != NULL) {
                         g_cancellable_cancel(pending);
@@ -11141,6 +11164,50 @@ app_send_reply(
     }
 }
 
+/*
+ * Drops @data's cancellable from its session's list: the message is
+ * finished, whether answered, failed, steered or turned away.
+ */
+static void
+session_cancellable_forget(
+    LcApp              *app,
+    MessageHandlerData *data
+){
+    GPtrArray *pending;
+
+    if (data->session_key == NULL || data->cancellable == NULL)
+        return;
+
+    pending = g_hash_table_lookup(app->session_cancellables,
+                                  data->session_key);
+    if (pending == NULL)
+        return;
+
+    g_ptr_array_remove(pending, data->cancellable);
+    if (pending->len == 0)
+        g_hash_table_remove(app->session_cancellables, data->session_key);
+}
+
+/*
+ * The cancellable !stop / !kill aborts for @session_key: the oldest
+ * message still outstanding, which is the one whose turn is running --
+ * the session takes its queue in order, a failover puts its message
+ * back at the head, and a message that is steered, rejected or dropped
+ * is forgotten when it finishes.  %NULL when nothing is outstanding.
+ */
+static GCancellable *
+session_cancellable_running(
+    LcApp       *app,
+    const gchar *session_key
+){
+    GPtrArray *pending;
+
+    pending = g_hash_table_lookup(app->session_cancellables, session_key);
+    if (pending == NULL || pending->len == 0)
+        return NULL;
+    return g_ptr_array_index(pending, 0);
+}
+
 static void
 on_process_message_finish(
     GObject      *source,
@@ -11159,6 +11226,9 @@ on_process_message_finish(
         goto out;
 
     outbound = lc_session_process_message_finish(session, result, &error);
+
+    /* This message is done, however it ended: !stop no longer reaches it */
+    session_cancellable_forget(app, data);
 
     /*
      * Steered into the turn that was already running (Since 0.30.0).
@@ -11209,9 +11279,6 @@ on_process_message_finish(
                                    data->tracked_message_id);
     }
 
-    /* Remove the per-session cancellable now that the call is done */
-    g_hash_table_remove(app->session_cancellables,
-                        lc_session_get_session_key(session));
 
     if (outbound == NULL && error != NULL) {
         const gchar  *err_msg = error->message;

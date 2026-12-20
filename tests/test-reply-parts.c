@@ -384,6 +384,151 @@ test_rejection_keeps_the_running_turns_typing(void)
 	g_log_set_always_fatal(old_fatal);
 }
 
+/*
+ * !stop cancels the turn that is running.  The app kept one cancellable
+ * per session and every message replaced it, so with a second message
+ * queued behind a running turn !stop cancelled the queued message and
+ * the turn ran on (VENTURE #888).
+ */
+static guint
+count_frames(Wire *wire, const gchar *frame)
+{
+	guint i, n = 0;
+
+	for (i = 0; i < wire->frames->len; i++)
+		if (g_strcmp0(g_ptr_array_index(wire->frames, i), frame) == 0)
+			n++;
+	return n;
+}
+
+static void
+pump_ms(guint ms)
+{
+	gint64 end = g_get_monotonic_time() + (gint64)ms * 1000;
+
+	while (g_get_monotonic_time() < end) {
+		g_main_context_iteration(NULL, FALSE);
+		g_usleep(1000);
+	}
+}
+
+static void
+test_stop_reaches_the_running_turn(void)
+{
+	Wire wire = { 0 };
+	g_autofree gchar *stream_path = NULL;
+	g_autofree gchar *script_path = NULL;
+	g_autofree gchar *release_path = NULL;
+	g_autofree gchar *script = NULL;
+	g_autofree gchar *config_path = NULL;
+	g_autofree gchar *config = NULL;
+	g_autoptr(GSocketAddress) address = NULL;
+	g_autoptr(LcApp) app = NULL;
+	g_autoptr(GError) error = NULL;
+	GOutputStream *out;
+	GLogLevelFlags old_fatal;
+	const gchar *stop =
+		"{\"v\":1,\"kind\":\"chat.message_in\",\"payload\":{"
+		"\"room_id\":\"standup\",\"sender\":\"zach\",\"body\":\"!stop\"}}\n";
+	const gchar *inbound =
+		"{\"v\":1,\"kind\":\"chat.message_in\",\"payload\":{"
+		"\"room_id\":\"standup\",\"sender\":\"zach\",\"body\":\"go\"}}\n";
+
+	/* the cancelled turn's warnings */
+	old_fatal = g_log_set_always_fatal(G_LOG_FATAL_MASK |
+	                                   G_LOG_LEVEL_CRITICAL);
+
+	stream_path = g_strdup_printf("%s/stop.jsonl", test_dir);
+	script_path = g_strdup_printf("%s/stop.sh", test_dir);
+	release_path = g_strdup_printf("%s/stop.release", test_dir);
+	/* answers once released, or after twenty seconds regardless */
+	script = g_strdup_printf("#!/bin/sh\ncat >/dev/null\ni=0\n"
+		"while [ ! -e '%s' ] && [ $i -lt 400 ]; do "
+		"sleep 0.05; i=$((i+1)); done\ncat '%s'\n",
+		release_path, stream_path);
+	g_assert_true(g_file_set_contents(stream_path,
+		STUB_TEXT("all done") STUB_RESULT, -1, NULL));
+	g_assert_true(g_file_set_contents(script_path, script, -1, NULL));
+	g_assert_cmpint(g_chmod(script_path, 0700), ==, 0);
+	g_setenv("GROK_PATH", script_path, TRUE);
+
+	wire.socket_path = g_strdup_printf("%s/stop.sock", test_dir);
+	wire.frames = g_ptr_array_new_with_free_func(g_free);
+	wire.cancellable = g_cancellable_new();
+	wire.service = g_socket_service_new();
+	address = g_unix_socket_address_new(wire.socket_path);
+	g_socket_listener_add_address(G_SOCKET_LISTENER(wire.service), address,
+		G_SOCKET_TYPE_STREAM, G_SOCKET_PROTOCOL_DEFAULT, NULL, NULL,
+		&error);
+	g_assert_no_error(error);
+	g_signal_connect(wire.service, "incoming", G_CALLBACK(on_incoming),
+		&wire);
+	g_socket_service_start(wire.service);
+
+	config_path = g_strdup_printf("%s/stop.yaml", test_dir);
+	config = g_strdup_printf(
+		"agent:\n"
+		"  name: chief\n"
+		"  workspace: %s\n"
+		"ai:\n"
+		"  provider: grok-build\n"
+		"  model: grok-4.7\n"
+		"session:\n"
+		"  command_allowed_users: [zach]\n"
+		"channels:\n"
+		"  clawtilla:\n"
+		"    enabled: true\n"
+		"    socket: %s\n"
+		"    agent_id: chief\n",
+		test_dir, wire.socket_path);
+	g_assert_true(g_file_set_contents(config_path, config, -1, NULL));
+
+	app = lc_app_new_embedded(config_path, NULL, NULL);
+	g_assert_true(lc_app_start_embedded(app, &error));
+	g_assert_no_error(error);
+
+	PUMP_UNTIL(wire.accepted != NULL);
+	out = g_io_stream_get_output_stream(G_IO_STREAM(wire.accepted));
+
+	/* the first message's turn starts and holds */
+	g_assert_true(g_output_stream_write_all(out, inbound, strlen(inbound),
+		NULL, NULL, &error));
+	PUMP_UNTIL(wire.frames->len >= 1);
+	g_assert_cmpstr(g_ptr_array_index(wire.frames, 0), ==, "typing:true");
+
+	/* a second message queues behind it, then the operator stops */
+	g_assert_true(g_output_stream_write_all(out, inbound, strlen(inbound),
+		NULL, NULL, &error));
+	pump_ms(300);
+	g_assert_true(g_output_stream_write_all(out, stop, strlen(stop),
+		NULL, NULL, &error));
+	PUMP_UNTIL(wire.messages >= 1);
+	g_assert_cmpstr(g_ptr_array_index(wire.frames,
+		wire.frames->len - 1), ==, "message:Stopped.");
+
+	/*
+	 * The held turn is the one stopped, so the queued message's turn
+	 * starts now -- long before the stub would let the first go.
+	 */
+	PUMP_UNTIL(count_frames(&wire, "typing:true") >= 2);
+
+	g_assert_true(g_file_set_contents(release_path, "", -1, NULL));
+	PUMP_UNTIL(wire.messages >= 2);
+	g_assert_cmpstr(g_ptr_array_index(wire.frames,
+		wire.frames->len - 1), ==, "message:all done");
+
+	lc_app_stop_embedded(app);
+	g_cancellable_cancel(wire.cancellable);
+	g_socket_service_stop(wire.service);
+	g_clear_object(&wire.service);
+	g_clear_object(&wire.input);
+	g_clear_object(&wire.accepted);
+	g_clear_object(&wire.cancellable);
+	g_clear_pointer(&wire.frames, g_ptr_array_unref);
+	g_free(wire.socket_path);
+	g_log_set_always_fatal(old_fatal);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -406,6 +551,8 @@ main(int argc, char *argv[])
 		test_typing_stops_before_a_whole_reply);
 	g_test_add_func("/reply-parts/rejection-keeps-the-running-turns-typing",
 		test_rejection_keeps_the_running_turns_typing);
+	g_test_add_func("/reply-parts/stop-reaches-the-running-turn",
+		test_stop_reaches_the_running_turn);
 
 	return g_test_run();
 }
