@@ -783,9 +783,12 @@ lc_config_get_channel_boolean(
  * @default_val: value to return if the key is not set
  *
  * Retrieves an integer value from a channel's configuration section.
- * If the key is not present, @default_val is returned.
+ * If the key is not present, @default_val is returned; if it is present
+ * but not a whole decimal integer that fits a #gint ("2MB",
+ * "1048576.0", 3000000000), a warning names it and @default_val is
+ * returned too, never 0.
  *
- * Returns: the integer value, or @default_val if not set
+ * Returns: the integer value, or @default_val if not set or invalid
  */
 gint
 lc_config_get_channel_int(

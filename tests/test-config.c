@@ -5,6 +5,7 @@
  */
 
 #include "libreclaw.h"
+#include <string.h>
 #include <glib/gstdio.h>
 
 /* ========================================================================= */
@@ -3532,6 +3533,79 @@ test_config_session_wait_bounds(void)
 /* main                                                                      */
 /* ========================================================================= */
 
+/*
+ * VENTURE #909 item 5: a channel integer that is not a whole number in
+ * range used to read as 0 -- "2MB", "1048576.0" -- or wrap negative
+ * through a (gint) cast -- 3000000000 -- and for webhook.max_body_bytes
+ * 0 is "no cap", so a typo switched a pre-auth limit off.  Each must
+ * now give the default, with a warning naming the key.
+ */
+static guint channel_int_warnings;
+
+/* Counts the warning about the key; any other warning fails the test. */
+static void
+count_channel_int_warning(
+    const gchar    *log_domain,
+    GLogLevelFlags  log_level,
+    const gchar    *message,
+    gpointer        user_data
+){
+    (void)user_data;
+
+    if (strstr(message, "max_body_bytes") != NULL) {
+        channel_int_warnings++;
+        return;
+    }
+    g_log_default_handler(log_domain, log_level, message, NULL);
+    g_test_fail();
+}
+
+static void
+test_config_channel_int_invalid_is_default(void)
+{
+    static const gchar * const bad[] = {
+        "2MB", "1048576.0", "3000000000", "\"\"", NULL
+    };
+    guint i;
+
+    for (i = 0; bad[i] != NULL; i++) {
+        g_autofree gchar *yaml = g_strdup_printf(
+            "channels:\n  webhook:\n    max_body_bytes: %s\n", bad[i]);
+        g_autoptr(LcConfig) cfg = load_yaml_string(yaml);
+
+        GLogLevelFlags old_fatal;
+        guint handler;
+
+        /* a handler of our own, and warnings not fatal while it runs */
+        channel_int_warnings = 0;
+        old_fatal = g_log_set_always_fatal(G_LOG_FATAL_MASK |
+                                           G_LOG_LEVEL_CRITICAL);
+        handler = g_log_set_handler("LibreClaw", G_LOG_LEVEL_WARNING,
+                                    count_channel_int_warning, NULL);
+        g_assert_cmpint(lc_config_get_channel_int(cfg, "webhook",
+                                                  "max_body_bytes", 4096),
+                        ==, 4096);
+        g_log_remove_handler("LibreClaw", handler);
+        g_log_set_always_fatal(old_fatal);
+        g_assert_cmpuint(channel_int_warnings, ==, 1);
+    }
+
+    /* a good value, a negative one and zero are still read as written */
+    {
+        g_autoptr(LcConfig) cfg = load_yaml_string(
+            "channels:\n  webhook:\n    max_body_bytes: 2097152\n"
+            "    a: -3\n    b: 0\n");
+
+        g_assert_cmpint(lc_config_get_channel_int(cfg, "webhook",
+                                                  "max_body_bytes", 4096),
+                        ==, 2097152);
+        g_assert_cmpint(lc_config_get_channel_int(cfg, "webhook", "a", 7),
+                        ==, -3);
+        g_assert_cmpint(lc_config_get_channel_int(cfg, "webhook", "b", 7),
+                        ==, 0);
+    }
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -3707,6 +3781,9 @@ main(int argc, char *argv[])
                     test_config_timeout_knobs_zero);
     g_test_add_func("/config/timeout-knobs/absent",
                     test_config_timeout_knobs_absent);
+
+    g_test_add_func("/config/channel-int/invalid-is-default",
+                    test_config_channel_int_invalid_is_default);
 
     return g_test_run();
 }

@@ -2539,7 +2539,35 @@ lc_config_get_channel_int(
     if (!yaml_mapping_has_member(ch, key))
         return default_val;
 
-    val = yaml_mapping_get_int_member(ch, key);
+    /*
+     * Parsed here, whole and in range, rather than by
+     * yaml_mapping_get_int_member(), which answers 0 for "2MB" or
+     * "1048576.0" and was then cast to gint, so 3000000000 became
+     * negative (VENTURE #909).  For the body caps 0 means no cap, so a
+     * typo switched a pre-auth limit off in silence.  Anything that is
+     * not an integer gint can hold is reported and the default kept.
+     */
+    {
+        YamlNode    *node = yaml_mapping_get_member(ch, key);
+        const gchar *text = NULL;
+        g_autoptr(GError) error = NULL;
+
+        if (node != NULL &&
+            yaml_node_get_node_type(node) == YAML_NODE_SCALAR)
+            text = yaml_node_get_string(node);
+
+        if (text == NULL ||
+            !g_ascii_string_to_signed(text, 10, G_MININT, G_MAXINT,
+                                      &val, &error))
+        {
+            g_warning("Config: channels.%s.%s is not an integer from %d "
+                      "to %d (%s); using %d",
+                      channel_id, key, G_MININT, G_MAXINT,
+                      error != NULL ? error->message : "not a scalar",
+                      default_val);
+            return default_val;
+        }
+    }
     return (gint)val;
 }
 
