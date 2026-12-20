@@ -455,23 +455,22 @@ test_plugin_manager_env_path_absolute_accepted(void)
 
 static guint activation_warnings;
 
-/* swallow only the refused-activation warning, and count it */
-static gboolean
+/* Counts the refused-activation warning; any other fails the test. */
+static void
 tolerate_activation_warning(
     const gchar    *log_domain,
     GLogLevelFlags  log_level,
     const gchar    *message,
     gpointer        user_data
 ){
-    (void)log_domain;
-    (void)log_level;
     (void)user_data;
 
     if (strstr(message, "activation failed") != NULL) {
         activation_warnings++;
-        return FALSE;
+        return;
     }
-    return TRUE;
+    g_log_default_handler(log_domain, log_level, message, NULL);
+    g_test_fail();
 }
 
 /**
@@ -489,6 +488,8 @@ test_plugin_manager_failed_activation_not_filed(void)
 {
     g_autoptr(LcPluginManager) mgr = NULL;
     g_autofree gchar *so_path = NULL;
+    GLogLevelFlags old_fatal;
+    guint handler;
 
     so_path = g_build_filename(TEST_PLUGIN_DIR,
                                "liblc-plugin-fail-activate.so", NULL);
@@ -499,14 +500,18 @@ test_plugin_manager_failed_activation_not_filed(void)
     mgr = lc_plugin_manager_new();
 
     /*
-     * The refused activation is reported as a warning.  A fatal handler
-     * rather than g_test_expect_message(), which would make the scan's
-     * own info lines fatal too.
+     * The refused activation is reported as a warning.  A handler of
+     * our own with warnings made non-fatal around the scan, rather than
+     * g_test_expect_message(), which makes every other message fatal.
      */
     activation_warnings = 0;
-    g_test_log_set_fatal_handler(tolerate_activation_warning, NULL);
+    old_fatal = g_log_set_always_fatal(G_LOG_FATAL_MASK |
+                                       G_LOG_LEVEL_CRITICAL);
+    handler = g_log_set_handler("LibreClaw", G_LOG_LEVEL_WARNING,
+                                tolerate_activation_warning, NULL);
     lc_plugin_manager_scan(mgr, NULL, NULL);
-    g_test_log_set_fatal_handler(NULL, NULL);
+    g_log_remove_handler("LibreClaw", handler);
+    g_log_set_always_fatal(old_fatal);
     g_assert_cmpuint(activation_warnings, ==, 1);
 
     g_assert_cmpuint(lc_plugin_manager_get_plugins(mgr)->len, ==, 0);
