@@ -104,6 +104,8 @@ pod_send_message_async(
 	const gchar *room = lc_outbound_message_get_target_room(msg);
 	const gchar *body = lc_outbound_message_get_body(msg);
 
+	/* Its answer is its own, cancelled or not, as the Matrix channel's. */
+	g_task_set_check_cancellable(task, FALSE);
 	g_ptr_array_add(self->attempts,
 	                g_strdup_printf("%s|%s", room != NULL ? room : "",
 	                                body != NULL ? body : ""));
@@ -479,6 +481,26 @@ test_channel_reports_outcome(void)
 	g_assert_error(seen.finish_error, G_IO_ERROR,
 	               G_IO_ERROR_CONNECTION_REFUSED);
 	g_assert_cmpuint(seen.failed, ==, 2);
+
+	/*
+	 * A cancelled caller still gets the channel's own error, not
+	 * GTask's G_IO_ERROR_CANCELLED in its place: the Matrix channel
+	 * answers a cancelled upload with LC_ERROR_CHANNEL_SEND.
+	 */
+	{
+		g_autoptr(GCancellable) cancel = g_cancellable_new();
+
+		g_cancellable_cancel(cancel);
+		msg = lc_outbound_message_new(FAKE_ID, "!r:x", NULL, "boom cancelled",
+		                              NULL, NULL);
+		lc_channel_send_message_async(LC_CHANNEL(fx.channel), msg, cancel,
+		                              on_send_done, &seen);
+		lc_outbound_message_free(msg);
+		PUMP_UNTIL(seen.finished == 3);
+		g_assert_false(seen.finish_ok);
+		g_assert_error(seen.finish_error, G_IO_ERROR,
+		               G_IO_ERROR_CONNECTION_REFUSED);
+	}
 
 	g_signal_handlers_disconnect_by_data(fx.channel, &seen);
 	seen_clear(&seen);

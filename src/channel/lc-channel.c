@@ -437,6 +437,10 @@ channel_send(
          * from, as it would have been by the channel's own task. */
         report->caller = g_task_new(self, cancellable, cb, data);
         g_task_set_source_tag(report->caller, lc_channel_send_message_async);
+        /* The channel already answered the cancellable its own way
+         * (the Matrix channel says LC_ERROR_CHANNEL_SEND); GTask's
+         * default would replace that with G_IO_ERROR_CANCELLED. */
+        g_task_set_check_cancellable(report->caller, FALSE);
     }
 
     iface->send_message_async(self, msg, cancellable, on_send_reported,
