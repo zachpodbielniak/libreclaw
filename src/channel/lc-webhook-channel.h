@@ -91,4 +91,29 @@ lc_webhook_channel_add_endpoint(
     LcWebhookEndpoint *ep
 );
 
+/**
+ * LC_WEBHOOK_BODY_MAX_DEFAULT:
+ *
+ * The default request body cap of an #LcWebhookChannel, in bytes.
+ *
+ * Since: 0.45.0
+ */
+#define LC_WEBHOOK_BODY_MAX_DEFAULT (1024 * 1024)
+
+/**
+ * lc_webhook_channel_set_max_body:
+ * @self: an #LcWebhookChannel
+ * @max_body: the largest request body accepted, in bytes; 0 for no cap
+ *
+ * Sets the request body cap.  A body declared larger is answered 413
+ * before it is read and before authentication.
+ *
+ * Since: 0.45.0
+ */
+void
+lc_webhook_channel_set_max_body(
+    LcWebhookChannel *self,
+    gsize             max_body
+);
+
 G_END_DECLS

@@ -9,6 +9,7 @@ channels:
     enabled: true
     listen_port: 9100
     credentials_file: "~/.libreclaw/credentials/webhook_credentials.yaml"
+    # max_body_bytes: 1048576   # larger bodies are refused unread (413)
     endpoints:
       - name: "my-webhook"
         path: "/webhook/my-service"
@@ -427,6 +428,7 @@ Content-Type: text/plain (or application/json)
 - =401=: Invalid or missing token → ={"error":"Invalid token"}=
 - =404=: Unknown endpoint → ={"error":"Unknown endpoint"}=
 - =405=: Not POST → ={"error":"Method not allowed"}=
+- =413=: Body over =max_body_bytes= → ={"error":"Request body too large"}=
 - =400=: Empty body → ={"error":"Empty request body"}=
 - =500=: Internal error → ={"error":"..."}=
 
@@ -447,6 +449,9 @@ Never build a command that hands the body to a second shell (=eval "$LC_WEBHOOK_
 --------------
 
 ** Security Notes
+- Request bodies are capped by =max_body_bytes= (default 1048576, 1 MiB; =0= is no cap).  Since 0.45.0 (VENTURE #800) a body declared larger is answered =413= before it is read and before the token is checked, and a chunked one stops being kept once it passes the cap; before, the whole body was held in memory first, whoever sent it.
+- Tokens are compared in constant time, against every token, so the time an answer takes says nothing about how much of a token was right (VENTURE #800).
+- Credentials files are read on a worker thread: the channel's own file once at connect, a per-endpoint file on every request to that endpoint (so a rotated token works at once), never on the daemon's loop.
 - Tokens are sent via Bearer header (use HTTPS in production)
 - Per-endpoint credentials provide token isolation
 - All webhook requests are logged (audit trail)

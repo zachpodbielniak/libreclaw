@@ -8,6 +8,8 @@
  */
 
 #include "libreclaw.h"
+#include "channel/lc-webhook-channel-private.h"
+#include "util/lc-secret.h"
 
 #include <libsoup/soup.h>
 #include <yaml-glib.h>
@@ -53,6 +55,8 @@ struct _LcWebhookChannel
     GPtrArray    *endpoints;     /* (element-type LcWebhookEndpoint) */
     GPtrArray    *tokens;        /* (element-type TokenEntry) */
     gboolean      connected;
+    gsize         max_body;      /* request body cap, 0 = none (#800) */
+    GMainContext *context;       /* the server's; worker results return here */
 };
 
 G_DEFINE_FINAL_TYPE_WITH_CODE(
@@ -170,30 +174,36 @@ load_tokens_from_file(
     return TRUE;
 }
 
-/**
- * validate_token:
- * @self: the webhook channel
- * @token: the bearer token to validate
+/*
+ * find_token_name:
+ * @tokens: (element-type TokenEntry): the tokens to try
+ * @token: the bearer token presented
  *
- * Checks the token against all loaded tokens.
+ * The name of the token in @tokens equal to @token, compared with
+ * lc_secret_equals() and against every entry whatever matched: a
+ * g_strcmp0() that stops at the first differing byte (VENTURE #800)
+ * times how much of a token the caller already has.
  *
- * Returns: the token name if valid, or %NULL if invalid
+ * Returns: (nullable): the name, owned by @tokens
  */
 static const gchar *
-validate_token(LcWebhookChannel *self, const gchar *token)
-{
+find_token_name(
+    GPtrArray   *tokens,
+    const gchar *token
+){
+    const gchar *name = NULL;
     guint i;
 
-    if (token == NULL || self->tokens == NULL)
+    if (token == NULL || tokens == NULL)
         return NULL;
 
-    for (i = 0; i < self->tokens->len; i++) {
-        TokenEntry *te = g_ptr_array_index(self->tokens, i);
-        if (g_strcmp0(te->value, token) == 0)
-            return te->name;
-    }
+    for (i = 0; i < tokens->len; i++) {
+        TokenEntry *te = g_ptr_array_index(tokens, i);
 
-    return NULL;
+        if (lc_secret_equals(te->value, token) && name == NULL)
+            name = te->name;
+    }
+    return name;
 }
 
 /**
@@ -233,6 +243,230 @@ send_json(SoupServerMessage *msg, guint status, const gchar *json)
         json, strlen(json));
 }
 
+/* ------------------------------------------------------------------ */
+/* Request body cap (VENTURE #800)                                     */
+/*                                                                     */
+/* libsoup accumulates a request body of any size before a handler     */
+/* runs, and this one ran before authentication -- so anybody who      */
+/* could reach the port could make the daemon hold any amount of       */
+/* memory.  The API server's pattern (#704): a Content-Length over the  */
+/* cap is answered from the early handler without reading the body,    */
+/* and a chunked body stops being kept once it passes the cap.          */
+/* ------------------------------------------------------------------ */
+
+#define WEBHOOK_BODY_TOO_LARGE_KEY "lc-webhook-body-too-large"
+#define WEBHOOK_BODY_SEEN_KEY      "lc-webhook-body-seen"
+
+static void
+on_request_got_chunk(
+    SoupServerMessage *msg,
+    GBytes            *chunk,
+    gpointer           user_data
+){
+    gsize cap = GPOINTER_TO_SIZE(user_data);
+    gsize seen;
+
+    seen = GPOINTER_TO_SIZE(g_object_get_data(G_OBJECT(msg),
+                                              WEBHOOK_BODY_SEEN_KEY));
+    seen += g_bytes_get_size(chunk);
+    g_object_set_data(G_OBJECT(msg), WEBHOOK_BODY_SEEN_KEY,
+                      GSIZE_TO_POINTER(seen));
+
+    if (seen > cap &&
+        g_object_get_data(G_OBJECT(msg), WEBHOOK_BODY_TOO_LARGE_KEY) == NULL)
+    {
+        SoupMessageBody *body = soup_server_message_get_request_body(msg);
+
+        g_object_set_data(G_OBJECT(msg), WEBHOOK_BODY_TOO_LARGE_KEY,
+                          GINT_TO_POINTER(1));
+        soup_message_body_set_accumulate(body, FALSE);
+        soup_message_body_truncate(body);
+    }
+}
+
+static void
+on_http_request_early(
+    SoupServer        *server,
+    SoupServerMessage *msg,
+    const char        *path,
+    GHashTable        *query,
+    gpointer           user_data
+){
+    LcWebhookChannel *self = LC_WEBHOOK_CHANNEL(user_data);
+    SoupMessageHeaders *hdrs;
+
+    (void)server;
+    (void)path;
+    (void)query;
+
+    /* Nothing but a POST is read at all. */
+    if (soup_server_message_get_method(msg) != SOUP_METHOD_POST) {
+        send_json(msg, 405, "{\"error\":\"Method not allowed\"}");
+        return;
+    }
+    if (self->max_body == 0)
+        return;
+
+    hdrs = soup_server_message_get_request_headers(msg);
+    if (soup_message_headers_get_encoding(hdrs) ==
+            SOUP_ENCODING_CONTENT_LENGTH &&
+        soup_message_headers_get_content_length(hdrs) >
+            (goffset)self->max_body)
+    {
+        /* A status set here is answered without reading the body. */
+        send_json(msg, 413, "{\"error\":\"Request body too large\"}");
+        return;
+    }
+
+    g_signal_connect(msg, "got-chunk", G_CALLBACK(on_request_got_chunk),
+                     GSIZE_TO_POINTER(self->max_body));
+}
+
+/*
+ * The body as a string, or %NULL after answering why not: empty, or
+ * past the cap.
+ */
+static gchar *
+request_body_or_answer(
+    LcWebhookChannel  *self,
+    SoupServerMessage *msg
+){
+    SoupMessageBody *body;
+    g_autoptr(GBytes) body_bytes = NULL;
+    const gchar *data;
+    gsize len;
+
+    if (g_object_get_data(G_OBJECT(msg), WEBHOOK_BODY_TOO_LARGE_KEY) != NULL) {
+        send_json(msg, 413, "{\"error\":\"Request body too large\"}");
+        return NULL;
+    }
+    body = soup_server_message_get_request_body(msg);
+    if (body == NULL) {
+        send_json(msg, 400, "{\"error\":\"Empty request body\"}");
+        return NULL;
+    }
+    if (self->max_body > 0 && (gsize)body->length > self->max_body) {
+        send_json(msg, 413, "{\"error\":\"Request body too large\"}");
+        return NULL;
+    }
+    body_bytes = soup_message_body_flatten(body);
+    data = body_bytes != NULL ? g_bytes_get_data(body_bytes, &len) : NULL;
+    if (data == NULL || len == 0) {
+        send_json(msg, 400, "{\"error\":\"Empty request body\"}");
+        return NULL;
+    }
+    return g_strndup(data, len);
+}
+
+/* Hands an authenticated request on and answers it. */
+static void
+accept_request(
+    LcWebhookChannel  *self,
+    SoupServerMessage *msg,
+    LcWebhookEndpoint *ep,
+    const gchar       *body,
+    const gchar       *token_name
+){
+    g_info("Webhook '%s': received %zu bytes (token: %s)",
+           lc_webhook_endpoint_get_name(ep), strlen(body),
+           token_name != NULL ? token_name : "unknown");
+
+    /* Emit signal — lc-app.c handles all processing and routing */
+    g_signal_emit(self, signals[SIGNAL_REQUEST_RECEIVED], 0,
+                  ep, body, token_name);
+
+    /* Respond 200 immediately (processing is async) */
+    send_json(msg, 200, "{\"status\":\"accepted\"}");
+}
+
+/*
+ * An endpoint with a credentials file of its own: the file is read on a
+ * worker (VENTURE #800), and the message paused until the answer is in.
+ * It used to be parsed on the loop for every request, authenticated or
+ * not -- so a stream of bad tokens was a stream of file reads and YAML
+ * parses on the thread every channel shares.  Still read per request,
+ * so a rotated token works at once, as it always has.
+ */
+typedef struct {
+    LcWebhookChannel  *self;     /* (owned) */
+    SoupServer        *server;   /* (owned): a paused message's server */
+    SoupServerMessage *msg;      /* (owned) */
+    LcWebhookEndpoint *ep;       /* (owned) copy */
+    gchar             *creds;
+    gchar             *token;
+    gchar             *body;
+} EndpointAuth;
+
+static void
+endpoint_auth_free(EndpointAuth *a)
+{
+    g_object_unref(a->self);
+    g_object_unref(a->server);
+    g_object_unref(a->msg);
+    lc_webhook_endpoint_free(a->ep);
+    g_free(a->creds);
+    g_free(a->token);
+    g_free(a->body);
+    g_free(a);
+}
+
+static void
+endpoint_auth_thread(
+    GTask        *task,
+    gpointer      source,
+    gpointer      task_data,
+    GCancellable *cancellable
+){
+    EndpointAuth *a = task_data;
+    g_autoptr(GPtrArray) tokens = g_ptr_array_new_with_free_func(
+        (GDestroyNotify)token_entry_free);
+    GError *error = NULL;
+    const gchar *name;
+
+    (void)source;
+    (void)cancellable;
+
+    if (!load_tokens_from_file(a->creds, tokens, &error)) {
+        g_task_return_error(task, error);
+        return;
+    }
+    name = find_token_name(tokens, a->token);
+    /* "" for no match: the task's pointer result cannot be NULL here. */
+    g_task_return_pointer(task, g_strdup(name != NULL ? name : ""), g_free);
+}
+
+static void
+endpoint_auth_done(
+    GObject      *source,
+    GAsyncResult *res,
+    gpointer      user_data
+){
+    EndpointAuth *a = g_task_get_task_data(G_TASK(res));
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *name = NULL;
+
+    (void)source;
+    (void)user_data;
+
+    name = g_task_propagate_pointer(G_TASK(res), &error);
+    if (name == NULL) {
+        g_warning("Webhook '%s': failed to load endpoint credentials: %s",
+                  lc_webhook_endpoint_get_name(a->ep),
+                  error != NULL ? error->message : "unknown");
+        send_json(a->msg, 500, "{\"error\":\"Credential loading failed\"}");
+    } else if (*name == '\0') {
+        g_info("Webhook '%s': invalid token from endpoint credentials",
+               lc_webhook_endpoint_get_name(a->ep));
+        send_json(a->msg, 401, "{\"error\":\"Invalid token\"}");
+    } else if (!a->self->connected) {
+        /* Disconnected while the file was read: deliver nothing. */
+        send_json(a->msg, 503, "{\"error\":\"Shutting down\"}");
+    } else {
+        accept_request(a->self, a->msg, a->ep, a->body, name);
+    }
+    soup_server_message_unpause(a->msg);
+}
+
 static void
 on_http_request(
     SoupServer        *server,
@@ -246,17 +480,10 @@ on_http_request(
     SoupMessageHeaders *req_headers;
     const gchar *auth_header;
     const gchar *token = NULL;
-    const gchar *token_name = NULL;
-    g_autofree gchar *owned_token_name = NULL;
-    SoupMessageBody *body;
-    g_autoptr(GBytes) body_bytes = NULL;
-    const gchar *body_data;
-    gsize body_len;
+    const gchar *ep_creds;
     g_autofree gchar *body_str = NULL;
 
-    (void)server;
-
-    /* Only accept POST */
+    /* Only accept POST (the early handler answered anything else) */
     if (soup_server_message_get_method(msg) != SOUP_METHOD_POST) {
         send_json(msg, 405, "{\"error\":\"Method not allowed\"}");
         return;
@@ -268,6 +495,11 @@ on_http_request(
         send_json(msg, 404, "{\"error\":\"Unknown endpoint\"}");
         return;
     }
+
+    /* The cap first: a body past it is refused whoever sent it. */
+    body_str = request_body_or_answer(self, msg);
+    if (body_str == NULL)
+        return;
 
     /* Extract bearer token from header or query param */
     req_headers = soup_server_message_get_request_headers(msg);
@@ -285,91 +517,46 @@ on_http_request(
         return;
     }
 
-    /* Validate token — check per-endpoint override first */
+    /* Validate token — per-endpoint file first, read off the loop */
+    ep_creds = lc_webhook_endpoint_get_credentials_file(ep);
+    if (ep_creds != NULL) {
+        EndpointAuth *a = g_new0(EndpointAuth, 1);
+        GTask *task;
+
+        a->self   = g_object_ref(self);
+        a->server = g_object_ref(server);
+        a->msg    = g_object_ref(msg);
+        a->ep     = lc_webhook_endpoint_copy(ep);
+        a->creds  = g_strdup(ep_creds);
+        a->token  = g_strdup(token);
+        a->body   = g_steal_pointer(&body_str);
+
+        soup_server_message_pause(msg);
+        /* The result comes back on the server's context, named here. */
+        if (self->context != NULL)
+            g_main_context_push_thread_default(self->context);
+        task = g_task_new(NULL, NULL, endpoint_auth_done, NULL);
+        if (self->context != NULL)
+            g_main_context_pop_thread_default(self->context);
+        g_task_set_source_tag(task, on_http_request);
+        g_task_set_task_data(task, a, (GDestroyNotify)endpoint_auth_free);
+        g_task_run_in_thread(task, endpoint_auth_thread);
+        g_object_unref(task);
+        return;
+    }
+
     {
-        const gchar *ep_creds = lc_webhook_endpoint_get_credentials_file(ep);
+        /* Default channel-level tokens, in memory */
+        const gchar *token_name = find_token_name(self->tokens, token);
 
-        if (ep_creds != NULL) {
-            /* Per-endpoint tokens: load on-demand (credential files
-             * are small and webhook requests are typically infrequent) */
-            g_autoptr(GPtrArray) ep_tokens =
-                g_ptr_array_new_with_free_func(
-                    (GDestroyNotify)token_entry_free);
-            GError *err = NULL;
-
-            if (!load_tokens_from_file(ep_creds, ep_tokens, &err)) {
-                g_warning("Webhook '%s': failed to load endpoint credentials: %s",
-                          lc_webhook_endpoint_get_name(ep),
-                          err ? err->message : "unknown");
-                g_clear_error(&err);
-                send_json(msg, 500, "{\"error\":\"Credential loading failed\"}");
-                return;
-            }
-
-            {
-                guint ti;
-                for (ti = 0; ti < ep_tokens->len; ti++) {
-                    TokenEntry *te = g_ptr_array_index(ep_tokens, ti);
-                    if (g_strcmp0(te->value, token) == 0) {
-                        owned_token_name = g_strdup(te->name);
-                        break;
-                    }
-                }
-            }
-
-            if (owned_token_name == NULL) {
-                g_info("Webhook '%s': invalid token from endpoint credentials",
-                       lc_webhook_endpoint_get_name(ep));
-                send_json(msg, 401, "{\"error\":\"Invalid token\"}");
-                return;
-            }
-
-            token_name = owned_token_name;
-
-        } else {
-            /* Default channel-level tokens */
-            token_name = validate_token(self, token);
-            if (token_name == NULL) {
-                g_info("Webhook: invalid token for endpoint '%s'",
-                       lc_webhook_endpoint_get_name(ep));
-                send_json(msg, 401, "{\"error\":\"Invalid token\"}");
-                return;
-            }
+        if (token_name == NULL) {
+            g_info("Webhook: invalid token for endpoint '%s'",
+                   lc_webhook_endpoint_get_name(ep));
+            send_json(msg, 401, "{\"error\":\"Invalid token\"}");
+            return;
         }
+        accept_request(self, msg, ep, body_str, token_name);
     }
-
-    /* Extract request body */
-    body = soup_server_message_get_request_body(msg);
-    if (body == NULL) {
-        send_json(msg, 400, "{\"error\":\"Empty request body\"}");
-        return;
-    }
-
-    body_bytes = soup_message_body_flatten(body);
-    if (body_bytes == NULL) {
-        send_json(msg, 400, "{\"error\":\"Empty request body\"}");
-        return;
-    }
-
-    body_data = g_bytes_get_data(body_bytes, &body_len);
-    if (body_data == NULL || body_len == 0) {
-        send_json(msg, 400, "{\"error\":\"Empty request body\"}");
-        return;
-    }
-
-    /* NUL-terminate the body */
-    body_str = g_strndup(body_data, body_len);
-
-    g_info("Webhook '%s': received %zu bytes (token: %s)",
-           lc_webhook_endpoint_get_name(ep), body_len,
-           token_name ? token_name : "unknown");
-
-    /* Emit signal — lc-app.c handles all processing and routing */
-    g_signal_emit(self, signals[SIGNAL_REQUEST_RECEIVED], 0,
-                  ep, body_str, token_name);
-
-    /* Respond 200 immediately (processing is async) */
-    send_json(msg, 200, "{\"status\":\"accepted\"}");
 }
 
 /* ------------------------------------------------------------------ */
@@ -401,34 +588,56 @@ lc_webhook_channel_is_connected(LcChannel *channel)
 /* connect_async / connect_finish                                      */
 /* ------------------------------------------------------------------ */
 
+/*
+ * The default credentials file, read on a worker (VENTURE #800) and
+ * handed back as the array of tokens it holds.
+ */
 static void
-lc_webhook_channel_connect_async(
-    LcChannel          *channel,
-    GCancellable       *cancellable,
-    GAsyncReadyCallback cb,
-    gpointer            data
+load_default_tokens_thread(
+    GTask        *task,
+    gpointer      source,
+    gpointer      task_data,
+    GCancellable *cancellable
 ){
-    LcWebhookChannel *self = LC_WEBHOOK_CHANNEL(channel);
-    g_autoptr(GTask) task = NULL;
+    const gchar *path = task_data;
+    GPtrArray *tokens = g_ptr_array_new_with_free_func(
+        (GDestroyNotify)token_entry_free);
     GError *error = NULL;
 
+    (void)source;
     (void)cancellable;
 
-    task = g_task_new(self, NULL, cb, data);
-    g_task_set_source_tag(task, lc_webhook_channel_connect_async);
+    if (path != NULL && !load_tokens_from_file(path, tokens, &error)) {
+        g_ptr_array_unref(tokens);
+        g_task_return_error(task, error);
+        return;
+    }
+    g_task_return_pointer(task, tokens, (GDestroyNotify)g_ptr_array_unref);
+}
 
-    /* Load default tokens */
-    if (self->default_credentials_file != NULL) {
-        if (!load_tokens_from_file(self->default_credentials_file,
-                                   self->tokens, &error)) {
-            g_warning("Webhook: failed to load credentials: %s",
-                      error->message);
-            g_task_return_error(task, error);
-            return;
-        }
+/* With the tokens in: listen, and finish the connect. */
+static void
+connect_tokens_loaded(
+    GObject      *source,
+    GAsyncResult *res,
+    gpointer      user_data
+){
+    LcWebhookChannel *self = LC_WEBHOOK_CHANNEL(source);
+    g_autoptr(GTask) task = G_TASK(user_data);
+    GPtrArray *tokens;
+    GError *error = NULL;
+
+    tokens = g_task_propagate_pointer(G_TASK(res), &error);
+    if (tokens == NULL) {
+        g_warning("Webhook: failed to load credentials: %s",
+                  error->message);
+        g_task_return_error(task, error);
+        return;
+    }
+    g_ptr_array_extend_and_steal(self->tokens, tokens);
+    if (self->default_credentials_file != NULL)
         g_message("Webhook: loaded %u tokens from %s",
                   self->tokens->len, self->default_credentials_file);
-    }
 
     if (self->tokens->len == 0) {
         g_warning("Webhook: no tokens loaded — all requests will be rejected");
@@ -436,8 +645,12 @@ lc_webhook_channel_connect_async(
 
     /* Create SoupServer and register handlers */
     self->server = soup_server_new(NULL, NULL);
+    g_clear_pointer(&self->context, g_main_context_unref);
+    self->context = g_main_context_ref_thread_default();
 
     /* Register a catch-all handler; we route by path in the callback */
+    soup_server_add_early_handler(self->server, "/",
+                                  on_http_request_early, self, NULL);
     soup_server_add_handler(self->server, "/",
                             on_http_request, self, NULL);
 
@@ -493,9 +706,36 @@ lc_webhook_channel_connect_async(
      */
     g_message("Webhook channel listening on %s:%u with %u endpoint(s)",
               self->bind_address != NULL ? self->bind_address : "0.0.0.0",
-              self->port, self->endpoints->len);
+              lc_webhook_channel_get_bound_port(self),
+              self->endpoints->len);
 
     g_task_return_boolean(task, TRUE);
+}
+
+static void
+lc_webhook_channel_connect_async(
+    LcChannel          *channel,
+    GCancellable       *cancellable,
+    GAsyncReadyCallback cb,
+    gpointer            data
+){
+    LcWebhookChannel *self = LC_WEBHOOK_CHANNEL(channel);
+    GTask *task;
+    GTask *load;
+
+    (void)cancellable;
+
+    task = g_task_new(self, NULL, cb, data);
+    g_task_set_source_tag(task, lc_webhook_channel_connect_async);
+
+    /* A reconnect starts from the file again, not from both copies. */
+    g_ptr_array_set_size(self->tokens, 0);
+
+    load = g_task_new(self, NULL, connect_tokens_loaded, task);
+    g_task_set_task_data(load, g_strdup(self->default_credentials_file),
+                         g_free);
+    g_task_run_in_thread(load, load_default_tokens_thread);
+    g_object_unref(load);
 }
 
 static gboolean
@@ -625,6 +865,7 @@ lc_webhook_channel_finalize(GObject *object)
     g_free(self->bind_address);
     g_clear_pointer(&self->endpoints, g_ptr_array_unref);
     g_clear_pointer(&self->tokens, g_ptr_array_unref);
+    g_clear_pointer(&self->context, g_main_context_unref);
 
     G_OBJECT_CLASS(lc_webhook_channel_parent_class)->finalize(object);
 }
@@ -673,6 +914,7 @@ lc_webhook_channel_init(LcWebhookChannel *self)
         (GDestroyNotify)lc_webhook_endpoint_free);
     self->tokens = g_ptr_array_new_with_free_func(
         (GDestroyNotify)token_entry_free);
+    self->max_body = LC_WEBHOOK_BODY_MAX_DEFAULT;
 }
 
 /* ------------------------------------------------------------------ */
@@ -721,4 +963,39 @@ lc_webhook_channel_add_endpoint(
     g_return_if_fail(ep != NULL);
 
     g_ptr_array_add(self->endpoints, lc_webhook_endpoint_copy(ep));
+}
+
+/*
+ * lc_webhook_channel_set_max_body:
+ *
+ * See the header.
+ */
+void
+lc_webhook_channel_set_max_body(
+    LcWebhookChannel *self,
+    gsize             max_body
+){
+    g_return_if_fail(LC_IS_WEBHOOK_CHANNEL(self));
+    self->max_body = max_body;
+}
+
+/*
+ * lc_webhook_channel_get_bound_port:
+ *
+ * See lc-webhook-channel-private.h.
+ */
+guint
+lc_webhook_channel_get_bound_port(LcWebhookChannel *self)
+{
+    GSList *uris;
+    guint port;
+
+    g_return_val_if_fail(LC_IS_WEBHOOK_CHANNEL(self), 0);
+
+    if (self->server == NULL)
+        return self->port;
+    uris = soup_server_get_uris(self->server);
+    port = uris != NULL ? (guint)g_uri_get_port(uris->data) : self->port;
+    g_slist_free_full(uris, (GDestroyNotify)g_uri_unref);
+    return port;
 }

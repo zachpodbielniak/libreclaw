@@ -675,6 +675,9 @@ channels:
   #   # that and the open internet.
   #   # bind_address: "127.0.0.1"
   #   credentials_file: "~/.libreclaw/webhook-credentials.yaml"
+  #   # Largest request body, in bytes (default 1048576; 0 = no cap).  A
+  #   # larger one is answered 413 before it is read or authenticated.
+  #   # max_body_bytes: 1048576
   #
   #   endpoints:
   #     # Simple example: forward to a single Matrix room
@@ -685,6 +688,8 @@ channels:
   #         - channel: "matrix"
   #           rooms:
   #             - "!roomid:server.com"
+  #       # The body is on the command's stdin and in $LC_WEBHOOK_BODY;
+  #       # {{body}} becomes a quoted reference to that, never its text.
   #       # shell_command: "process-webhook.sh '{{body}}'"
   #       # prompt: "Summarize this event: {{body}}"
   #       # credentials_file: ...    # per-endpoint token override

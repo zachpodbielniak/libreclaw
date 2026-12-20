@@ -4659,6 +4659,13 @@ lc_app_run(LcApp *self)
             webhook, lc_config_get_channel_string(self->config, "webhook",
                                                    "bind_address"));
 
+        /* Applied before authentication and before the body is read
+         * (#800); 0 is no cap. */
+        lc_webhook_channel_set_max_body(webhook,
+            (gsize)MAX(0, lc_config_get_channel_int(self->config, "webhook",
+                                                     "max_body_bytes",
+                                                     LC_WEBHOOK_BODY_MAX_DEFAULT)));
+
         creds_file = lc_config_get_channel_string(self->config, "webhook",
                                                    "credentials_file");
         if (creds_file != NULL)
