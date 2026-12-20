@@ -11,7 +11,9 @@
 #include "libreclaw.h"
 #include "channel/lc-email-channel-private.h"
 
+#include <glib/gstdio.h>
 #include <string.h>
+#include <signal.h>
 
 /**
  * test_email_channel_new:
@@ -1035,6 +1037,428 @@ test_dmarc_requirement_off(void)
     g_assert_true(delivered_trusted(email, none));
 }
 
+/* ========================================================================= */
+/* The allowlist's domain boundary (VENTURE #744)                            */
+/* ========================================================================= */
+
+/*
+ * "@example.com" is example.com and its subdomains -- never a domain
+ * that merely ends in the same letters.  evilexample.com used to pass,
+ * and its owner can pass DMARC for it, so it was trusted too.
+ */
+static void
+test_allowlist_domain_boundary(void)
+{
+    g_autoptr(LcEmailChannel) email =
+        lc_email_channel_new("imap.example.com", 993,
+                             "smtp.example.com", 587, "bot@example.com");
+
+    lc_email_channel_set_allowed_senders(email,
+        (const gchar *const[]){"@example.com", "alerts@github.com", NULL});
+
+    g_assert_false(lc_email_channel_sender_allowed(
+        email, "attacker@evilexample.com"));
+    g_assert_false(lc_email_channel_sender_allowed(
+        email, "attacker@example.com.evil.net"));
+    g_assert_false(lc_email_channel_sender_allowed(email, "example.com"));
+    g_assert_false(lc_email_channel_sender_allowed(email, "x@"));
+    g_assert_true(lc_email_channel_sender_allowed(email, "a@example.com"));
+    g_assert_true(lc_email_channel_sender_allowed(email, "a@EXAMPLE.Com"));
+    g_assert_true(lc_email_channel_sender_allowed(email,
+                                                  "x@mail.example.com"));
+    /* The last '@' decides, even in a quoted local part. */
+    g_assert_false(lc_email_channel_sender_allowed(
+        email, "\"a@example.com\"@evil.net"));
+    g_assert_true(lc_email_channel_sender_allowed(email,
+                                                  "Alerts@GitHub.com"));
+    g_assert_false(lc_email_channel_sender_allowed(
+        email, "alerts@github.com.evil.net"));
+}
+
+/* ========================================================================= */
+/* From parsing (VENTURE #745)                                               */
+/* ========================================================================= */
+
+static void
+test_from_rfc5322(void)
+{
+    static const struct {
+        const gchar *value;
+        const gchar *want; /* NULL: refused */
+    } cases[] = {
+        { "john@example.com", "john@example.com" },
+        { "  john@example.com  ", "john@example.com" },
+        { "John Doe <john@example.com>", "john@example.com" },
+        { "\"John Doe\" <john@example.com>", "john@example.com" },
+        /* The repro: the first '<' is inside the display name. */
+        { "\"<boss@example.com>\" <x@evil.net>", "x@evil.net" },
+        { "\"Doe, John <j@a.b>\" <x@evil.net>", "x@evil.net" },
+        { "(<boss@example.com>) x@evil.net", "x@evil.net" },
+        { "x@evil.net (Boss <boss@example.com>)", "x@evil.net" },
+        { "Boss (the (real) one) <x@evil.net>", "x@evil.net" },
+        { "\"q\\\"uote\" <x@evil.net>", "x@evil.net" },
+        { "<x@evil.net>", "x@evil.net" },
+        { "< x@evil.net >", "x@evil.net" },
+        { "<@relay.example:x@evil.net>", "x@evil.net" },
+        { "\"a b\"@example.com", "\"a b\"@example.com" },
+        { "john @ example.com", "john@example.com" },
+        /* Two authors, a group, trailing text, junk. */
+        { "a@example.com, b@example.com", NULL },
+        { "Group: a@example.com;", NULL },
+        { "<x@evil.net> boss@example.com", NULL },
+        { "<x@evil.net> \"boss\"", NULL },
+        { "<a@b.c> <d@e.f>", NULL },
+        { "\"unterminated <boss@example.com>", NULL },
+        { "(unterminated <boss@example.com>", NULL },
+        { "<x@evil.net", NULL },
+        { "John Doe", NULL },
+        { "", NULL },
+        { "<>", NULL },
+        { "<john>", NULL },
+        { "<a@b@c.d>", NULL },
+        { "<a@b c.d>", NULL },
+    };
+    guint i;
+
+    for (i = 0; i < G_N_ELEMENTS(cases); i++) {
+        g_autofree gchar *got = lc_email_address_from_header(cases[i].value);
+
+        if (g_strcmp0(got, cases[i].want) != 0)
+            g_error("From: %s gave %s, wanted %s", cases[i].value,
+                    got != NULL ? got : "(refused)",
+                    cases[i].want != NULL ? cases[i].want : "(refused)");
+    }
+}
+
+/* What a delivery of @headers produced: the sender, or NULL for none. */
+static gchar *
+delivered_sender(
+    LcEmailChannel *email,
+    const gchar    *headers
+){
+    g_autoptr(GPtrArray) got = g_ptr_array_new_with_free_func(
+        (GDestroyNotify)lc_inbound_message_free);
+    gulong id;
+
+    id = g_signal_connect(email, "message-received",
+                          G_CALLBACK(on_email_received), got);
+    lc_email_channel_test_deliver(email, "INBOX", headers, "hi");
+    g_signal_handler_disconnect(email, id);
+    if (got->len == 0)
+        return NULL;
+    g_assert_cmpuint(got->len, ==, 1);
+    return g_strdup(lc_inbound_message_get_sender_id(
+        g_ptr_array_index(got, 0)));
+}
+
+/* The delivered message names the real author, folded or not, and a
+ * message with two From fields names nobody. */
+static void
+test_from_delivered(void)
+{
+    g_autoptr(LcEmailChannel) email = dmarc_channel(OUR_MTA);
+    g_autofree gchar *quoted = delivered_sender(email,
+        "From: \"<alice@company.com>\" <x@evil.net>\r\n"
+        "Subject: hi\r\n\r\n");
+    g_autofree gchar *folded = delivered_sender(email,
+        "From: \"Alice Example\"\r\n"
+        "\t<alice@company.com>\r\n"
+        "Subject: hi\r\n\r\n");
+    g_autofree gchar *twice = delivered_sender(email,
+        "From: alice@company.com\r\n"
+        "Subject: hi\r\n"
+        "From: x@evil.net\r\n\r\n");
+
+    g_assert_cmpstr(quoted, ==, "x@evil.net");
+    g_assert_cmpstr(folded, ==, "alice@company.com");
+    g_assert_null(twice);
+}
+
+/* ========================================================================= */
+/* The converter's deadline and the body cap (VENTURE #830, item 3)          */
+/* ========================================================================= */
+
+/*
+ * A converter that never finishes is killed at the deadline and the
+ * body falls back to stripped tags.  `sleep` is sh's child, so the kill
+ * has to reach the group: killing sh alone leaves sleep holding stdout
+ * and the read open.
+ */
+static void
+test_converter_deadline(void)
+{
+    g_autoptr(LcEmailChannel) email =
+        lc_email_channel_new("imap.example.com", 993,
+                             "smtp.example.com", 587, "bot@example.com");
+    g_autofree gchar *text = NULL;
+    g_autofree gchar *dir = g_dir_make_tmp("lc-conv-XXXXXX", NULL);
+    g_autofree gchar *pidfile = g_build_filename(dir, "pid", NULL);
+    g_autofree gchar *command = NULL;
+    g_autofree gchar *pidtext = NULL;
+    gint64 start;
+    GPid pid;
+    gint tries;
+
+    command = g_strdup_printf("cat >/dev/null; sleep 60 & echo $! > '%s'; "
+                              "wait", pidfile);
+    lc_email_channel_set_html_handling(email, LC_EMAIL_HTML_CONVERT);
+    lc_email_channel_set_html_converter_command(email, command);
+    lc_email_channel_set_converter_timeout_ms(email, 300);
+
+    start = g_get_monotonic_time();
+    g_test_expect_message("LibreClaw", G_LOG_LEVEL_WARNING,
+                          "*did not finish*falling back*");
+    text = lc_email_channel_html_to_text(email, "<p>Hello</p>");
+    g_test_assert_expected_messages();
+
+    g_assert_cmpint(g_get_monotonic_time() - start, <, 20 * G_USEC_PER_SEC);
+    g_assert_nonnull(text);
+    g_assert_null(strstr(text, "<p>"));
+    g_assert_nonnull(strstr(text, "Hello"));
+
+    /* And the grandchild is gone too, not left running for a minute. */
+    g_assert_true(g_file_get_contents(pidfile, &pidtext, NULL, NULL));
+    pid = (GPid)g_ascii_strtoll(pidtext, NULL, 10);
+    g_assert_cmpint(pid, >, 0);
+    for (tries = 0; tries < 100 && kill(pid, 0) == 0; tries++)
+        g_usleep(50 * 1000);
+    g_assert_cmpint(kill(pid, 0), !=, 0);
+    g_unlink(pidfile);
+    g_rmdir(dir);
+}
+
+/*
+ * A fake IMAP server, enough of one for a poll: greeting, LOGIN, SELECT,
+ * UID SEARCH, the UID FETCHes and LOGOUT.  One connection, then it ends.
+ * Every read has a timeout, so a client that stops talking ends the
+ * thread rather than hanging the test.
+ */
+typedef struct {
+    GSocketListener *listener;
+    guint16          port;
+    gchar           *header;
+    gchar           *body;
+    guint32          size;     /* what RFC822.SIZE reports */
+    gboolean         body_fetched;
+    GThread         *thread;
+} FakeImap;
+
+static void
+fake_imap_send(
+    GOutputStream *out,
+    const gchar   *text
+){
+    g_output_stream_write_all(out, text, strlen(text), NULL, NULL, NULL);
+}
+
+static gpointer
+fake_imap_thread(gpointer data)
+{
+    FakeImap *f = data;
+    g_autoptr(GSocketConnection) conn = NULL;
+    g_autoptr(GDataInputStream) in = NULL;
+    GOutputStream *out;
+    gchar *line;
+
+    conn = g_socket_listener_accept(f->listener, NULL, NULL, NULL);
+    if (conn == NULL)
+        return NULL;
+    g_socket_set_timeout(g_socket_connection_get_socket(conn), 20);
+    in = g_data_input_stream_new(
+        g_io_stream_get_input_stream(G_IO_STREAM(conn)));
+    g_data_input_stream_set_newline_type(in,
+                                         G_DATA_STREAM_NEWLINE_TYPE_CR_LF);
+    out = g_io_stream_get_output_stream(G_IO_STREAM(conn));
+
+    fake_imap_send(out, "* OK [CAPABILITY IMAP4rev1] fake ready\r\n");
+    while ((line = g_data_input_stream_read_line(in, NULL, NULL, NULL))
+           != NULL) {
+        g_autofree gchar *owned = line;
+        g_autofree gchar *tag = NULL;
+        g_autofree gchar *reply = NULL;
+        const gchar *sp = strchr(owned, ' ');
+        const gchar *cmd;
+
+        if (sp == NULL)
+            break;
+        tag = g_strndup(owned, (gsize)(sp - owned));
+        cmd = sp + 1;
+
+        if (g_ascii_strncasecmp(cmd, "LOGIN", 5) == 0) {
+            reply = g_strdup_printf("%s OK LOGIN done\r\n", tag);
+        } else if (g_ascii_strncasecmp(cmd, "SELECT", 6) == 0) {
+            reply = g_strdup_printf(
+                "* 1 EXISTS\r\n* 0 RECENT\r\n* FLAGS (\\Seen)\r\n"
+                "* OK [UIDVALIDITY 1] ok\r\n"
+                "%s OK [READ-WRITE] SELECT done\r\n", tag);
+        } else if (g_ascii_strncasecmp(cmd, "UID SEARCH", 10) == 0) {
+            reply = g_strdup_printf("* SEARCH 1\r\n%s OK done\r\n", tag);
+        } else if (strstr(cmd, "RFC822.HEADER") != NULL) {
+            reply = g_strdup_printf(
+                "* 1 FETCH (UID 1 RFC822.HEADER {%" G_GSIZE_FORMAT "}\r\n"
+                "%s)\r\n%s OK done\r\n", strlen(f->header), f->header, tag);
+        } else if (strstr(cmd, "RFC822.SIZE") != NULL) {
+            reply = g_strdup_printf(
+                "* 1 FETCH (UID 1 RFC822.SIZE %u)\r\n%s OK done\r\n",
+                f->size, tag);
+        } else if (strstr(cmd, "RFC822.TEXT") != NULL) {
+            f->body_fetched = TRUE;
+            reply = g_strdup_printf(
+                "* 1 FETCH (UID 1 RFC822.TEXT {%" G_GSIZE_FORMAT "}\r\n"
+                "%s)\r\n%s OK done\r\n", strlen(f->body), f->body, tag);
+        } else if (g_ascii_strncasecmp(cmd, "LOGOUT", 6) == 0) {
+            reply = g_strdup_printf("* BYE\r\n%s OK done\r\n", tag);
+            fake_imap_send(out, reply);
+            break;
+        } else {
+            reply = g_strdup_printf("%s BAD unknown\r\n", tag);
+        }
+        fake_imap_send(out, reply);
+    }
+    return NULL;
+}
+
+static FakeImap *
+fake_imap_new(
+    const gchar *header,
+    const gchar *body,
+    guint32      size
+){
+    FakeImap *f = g_new0(FakeImap, 1);
+    g_autoptr(GInetAddress) lo = g_inet_address_new_loopback(
+        G_SOCKET_FAMILY_IPV4);
+    g_autoptr(GSocketAddress) addr = g_inet_socket_address_new(lo, 0);
+    g_autoptr(GSocketAddress) bound = NULL;
+    g_autoptr(GError) error = NULL;
+
+    f->listener = g_socket_listener_new();
+    g_assert_true(g_socket_listener_add_address(f->listener, addr,
+                                                G_SOCKET_TYPE_STREAM,
+                                                G_SOCKET_PROTOCOL_TCP, NULL,
+                                                &bound, &error));
+    g_assert_no_error(error);
+    f->port = g_inet_socket_address_get_port(G_INET_SOCKET_ADDRESS(bound));
+    f->header = g_strdup(header);
+    f->body = g_strdup(body);
+    f->size = size;
+    f->thread = g_thread_new("fake-imap", fake_imap_thread, f);
+    return f;
+}
+
+static void
+fake_imap_free(FakeImap *f)
+{
+    g_socket_listener_close(f->listener);
+    if (f->thread != NULL)
+        g_thread_join(f->thread);
+    g_object_unref(f->listener);
+    g_free(f->header);
+    g_free(f->body);
+    g_free(f);
+}
+
+static gboolean
+poll_watchdog(gpointer data)
+{
+    g_error("the email poll did not deliver within 30 seconds");
+    return G_SOURCE_REMOVE;
+}
+
+/*
+ * One poll of @f by a channel allowing @company.com, waited for until
+ * it delivers (with a watchdog); the delivered message.
+ */
+static LcInboundMessage *
+poll_once(
+    FakeImap *f,
+    gsize     max_email_size
+){
+    g_autoptr(LcEmailChannel) email = NULL;
+    g_autofree gchar *dir = g_dir_make_tmp("lc-email-XXXXXX", NULL);
+    g_autofree gchar *creds = g_build_filename(dir, "imap.json", NULL);
+    g_autoptr(GPtrArray) got = g_ptr_array_new_with_free_func(
+        (GDestroyNotify)lc_inbound_message_free);
+    LcInboundMessage *msg;
+    GSource *watchdog;
+
+    g_assert_true(g_file_set_contents(
+        creds, "{\"username\":\"u\",\"password\":\"p\"}", -1, NULL));
+    email = lc_email_channel_new("127.0.0.1", f->port, "127.0.0.1", 25,
+                                 "bot@example.com");
+    lc_email_channel_set_credentials_files(email, creds, NULL);
+    lc_email_channel_set_allowed_senders(email,
+        (const gchar *const[]){"@company.com", NULL});
+    lc_email_channel_set_require_dmarc(email, FALSE);
+    lc_email_channel_set_max_email_size(email, max_email_size);
+    lc_email_channel_set_poll_interval(email, 3600);
+    g_signal_connect(email, "message-received",
+                     G_CALLBACK(on_email_received), got);
+
+    watchdog = g_timeout_source_new_seconds(30);
+    g_source_set_callback(watchdog, poll_watchdog, NULL, NULL);
+    g_source_attach(watchdog, NULL);
+
+    lc_channel_connect_async(LC_CHANNEL(email), NULL, NULL, NULL);
+    while (got->len == 0)
+        g_main_context_iteration(NULL, TRUE);
+
+    g_source_destroy(watchdog);
+    g_source_unref(watchdog);
+    g_signal_handlers_disconnect_by_data(email, got);
+    lc_channel_disconnect_async(LC_CHANNEL(email), NULL, NULL, NULL);
+    g_unlink(creds);
+    g_rmdir(dir);
+    msg = g_ptr_array_steal_index(got, 0);
+    return msg;
+}
+
+/*
+ * A message the server says is over max_email_size is never fetched:
+ * libetpan holds a whole literal in memory before returning it, so a
+ * cut afterwards would be a cut of memory already spent.
+ */
+static void
+test_poll_oversized_body_not_fetched(void)
+{
+    FakeImap *f = fake_imap_new("From: alice@company.com\r\n"
+                                "Subject: big\r\n\r\n",
+                                "a body the server should not be asked for",
+                                50u * 1024u * 1024u);
+    LcInboundMessage *msg = poll_once(f, 1024 * 1024);
+
+    g_assert_false(f->body_fetched);
+    g_assert_nonnull(strstr(lc_inbound_message_get_body(msg),
+                            "Body not fetched"));
+    lc_inbound_message_free(msg);
+    fake_imap_free(f);
+}
+
+/*
+ * And a server that understated the size is still held to the cap.
+ * The message is HTML, so the Content-Type check after the fetch runs
+ * too -- it read the header block after it had been freed.
+ */
+static void
+test_poll_body_cut_to_cap(void)
+{
+    g_autofree gchar *big = g_strnfill(5000, 'x');
+    g_autofree gchar *html = g_strdup_printf("<p>%s</p>", big);
+    FakeImap *f = fake_imap_new("From: alice@company.com\r\n"
+                                "Subject: big\r\n"
+                                "Content-Type: text/html\r\n\r\n",
+                                html, 10);
+    LcInboundMessage *msg = poll_once(f, 1000);
+    const gchar *body = lc_inbound_message_get_body(msg);
+
+    g_assert_true(f->body_fetched);
+    g_assert_nonnull(strstr(body, "Body cut at max_email_size"));
+    g_assert_cmpuint(strlen(body), <, 1500);
+    g_assert_null(strstr(body, "<p>"));
+    lc_inbound_message_free(msg);
+    fake_imap_free(f);
+}
+
+
 int
 main(int argc, char *argv[])
 {
@@ -1100,6 +1524,17 @@ main(int argc, char *argv[])
                     test_a_converter_emitting_non_utf8_falls_back);
     g_test_add_func("/email-channel/html-to-text-takes-null",
                     test_html_to_text_takes_null);
+
+    g_test_add_func("/email-channel/allowlist/domain-boundary",
+                    test_allowlist_domain_boundary);
+    g_test_add_func("/email-channel/from/rfc5322", test_from_rfc5322);
+    g_test_add_func("/email-channel/from/delivered", test_from_delivered);
+    g_test_add_func("/email-channel/html/converter-deadline",
+                    test_converter_deadline);
+    g_test_add_func("/email-channel/poll/oversized-body-not-fetched",
+                    test_poll_oversized_body_not_fetched);
+    g_test_add_func("/email-channel/poll/body-cut-to-cap",
+                    test_poll_body_cut_to_cap);
 
     return g_test_run();
 }

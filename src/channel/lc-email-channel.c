@@ -15,12 +15,15 @@
 #include <libetpan/libetpan.h>
 #include <yaml-glib.h>
 #include <string.h>
+#include <signal.h>
+#include <unistd.h>
 
 #define DEFAULT_POLL_INTERVAL 30
 #define DEFAULT_MAX_EMAIL_SIZE (10 * 1024 * 1024)  /* 10MB */
 #define IDLE_TIMEOUT_SECONDS (29 * 60)  /* 29 minutes - server timeout */
 #define ATTACHMENT_DIR_DEFAULT "attachments"
 #define EMAIL_CACHE_MAX_SIZE 50         /* max cached original emails */
+#define DEFAULT_CONVERTER_TIMEOUT_MS (30 * 1000)
 
 /* ========================================================================= */
 /* EmailCacheEntry — stores original email data for thread-reply support      */
@@ -106,6 +109,7 @@ struct _LcEmailChannel
     gsize max_email_size;
     LcEmailHtmlHandling html_handling;
     gchar *html_converter_command;
+    guint  converter_timeout_ms; /* run_converter()'s deadline (#830) */
 
     /* Credentials loaded from file */
     gchar *imap_username;
@@ -277,12 +281,63 @@ read_credentials_file(
     }
 }
 
+/*
+ * address_domain:
+ *
+ * The domain of the address @address: what follows its last '@', which
+ * is the right one even for a quoted local part holding an '@' of its
+ * own ("a@b"@example.com).  %NULL when there is none.
+ */
+static const gchar *
+address_domain(const gchar *address)
+{
+    const gchar *at;
+
+    if (address == NULL)
+        return NULL;
+    at = strrchr(address, '@');
+    if (at == NULL || at == address || at[1] == '\0')
+        return NULL;
+    return at + 1;
+}
+
+/*
+ * domain_within:
+ *
+ * Whether @domain is @pattern or a subdomain of it, without regard to
+ * case.  The boundary is the whole point (VENTURE #744): a bare suffix
+ * test let "@example.com" admit attacker@evilexample.com, whose owner
+ * can pass DMARC for it and so be *trusted* as well as answered.  A
+ * subdomain needs the dot before the pattern -- mail.example.com is
+ * example.com's to run; evilexample.com is not.
+ */
+static gboolean
+domain_within(
+    const gchar *domain,
+    const gchar *pattern
+){
+    gsize dlen;
+    gsize plen;
+
+    if (domain == NULL || pattern == NULL || *pattern == '\0')
+        return FALSE;
+    dlen = strlen(domain);
+    plen = strlen(pattern);
+    if (dlen == plen)
+        return g_ascii_strcasecmp(domain, pattern) == 0;
+    if (dlen > plen && domain[dlen - plen - 1] == '.')
+        return g_ascii_strcasecmp(domain + dlen - plen, pattern) == 0;
+    return FALSE;
+}
+
 /**
  * check_sender_allowed:
  * @self: the email channel
  * @sender: the sender email address
  *
- * Checks if the sender matches any of the allowed sender patterns.
+ * Checks if the sender matches any of the allowed sender patterns:
+ * "@domain" admits that domain and its subdomains, anything else is a
+ * whole address compared without regard to case.
  *
  * Returns: %TRUE if the sender is allowed
  */
@@ -291,6 +346,7 @@ check_sender_allowed(
     LcEmailChannel *self,
     const gchar     *sender
 ){
+    const gchar *domain;
     guint i;
 
     if (self->allowed_senders == NULL || self->allowed_senders[0] == NULL) {
@@ -299,24 +355,40 @@ check_sender_allowed(
         return FALSE;
     }
 
+    domain = address_domain(sender);
+    if (domain == NULL) {
+        g_debug("Email: Sender %s has no domain, rejecting",
+                sender != NULL ? sender : "(null)");
+        return FALSE;
+    }
+
     for (i = 0; self->allowed_senders[i] != NULL; i++) {
         const gchar *pattern = self->allowed_senders[i];
 
         if (g_str_has_prefix(pattern, "@")) {
-            /* Domain match */
-            const gchar *domain = pattern + 1;
-            const gchar *at = strchr(sender, '@');
-            if (at != NULL && g_str_has_suffix(sender, domain))
+            if (domain_within(domain, pattern + 1))
                 return TRUE;
-        } else {
-            /* Full email match */
-            if (g_strcmp0(sender, pattern) == 0)
-                return TRUE;
+        } else if (g_ascii_strcasecmp(sender, pattern) == 0) {
+            return TRUE;
         }
     }
 
     g_debug("Email: Sender %s not in allowlist, rejecting", sender);
     return FALSE;
+}
+
+/*
+ * lc_email_channel_sender_allowed:
+ *
+ * See lc-email-channel-private.h.
+ */
+gboolean
+lc_email_channel_sender_allowed(
+    LcEmailChannel *self,
+    const gchar    *sender
+){
+    g_return_val_if_fail(LC_IS_EMAIL_CHANNEL(self), FALSE);
+    return check_sender_allowed(self, sender);
 }
 
 /**
@@ -739,47 +811,342 @@ lc_email_channel_sender_trusted(
     return dmarc_passed(headers, at + 1, self->trusted_authserv_id);
 }
 
-/**
- * extract_email_address:
- * @header: the From header value
+/* ========================================================================= */
+/* From parsing (VENTURE #745)                                               */
+/* ========================================================================= */
+
+/*
+ * skip_comment:
  *
- * Extracts the email address from a From header.
- * Handles formats like:
- *   "John Doe" <john@example.com>
- *   john@example.com
- *
- * Returns: (transfer full): the email address, or %NULL
+ * @p points at a '('.  Returns the character after the matching ')',
+ * comments nesting and a backslash quoting the next character (RFC
+ * 5322, 3.2.2), or %NULL if the comment never closes.
  */
-static gchar *
-extract_email_address(const gchar *header)
+static const gchar *
+skip_comment(const gchar *p)
 {
-    const gchar *start, *end;
+    guint depth = 0;
 
-    if (header == NULL)
-        return NULL;
+    for (; *p != '\0'; p++) {
+        if (*p == '\\') {
+            if (p[1] == '\0')
+                return NULL;
+            p++;
+        } else if (*p == '(') {
+            depth++;
+        } else if (*p == ')') {
+            if (--depth == 0)
+                return p + 1;
+        }
+    }
+    return NULL;
+}
 
-    /* Look for <email@domain> format */
-    start = strchr(header, '<');
-    if (start != NULL) {
-        start++;
-        end = strchr(start, '>');
-        if (end != NULL)
-            return g_strndup(start, end - start);
+/*
+ * copy_quoted:
+ *
+ * @p points at a '"'.  Appends the quoted string, quotes and all, to
+ * @out (which may be %NULL to skip it) and returns the character after
+ * the closing quote, or %NULL if it never closes.
+ */
+static const gchar *
+copy_quoted(
+    const gchar *p,
+    GString     *out
+){
+    if (out != NULL)
+        g_string_append_c(out, '"');
+    for (p++; *p != '\0'; p++) {
+        if (*p == '\\') {
+            if (p[1] == '\0')
+                return NULL;
+            if (out != NULL) {
+                g_string_append_c(out, '\\');
+                g_string_append_c(out, p[1]);
+            }
+            p++;
+        } else if (*p == '"') {
+            if (out != NULL)
+                g_string_append_c(out, '"');
+            return p + 1;
+        } else if (out != NULL) {
+            g_string_append_c(out, *p);
+        }
+    }
+    return NULL;
+}
+
+/*
+ * addr_spec_valid:
+ *
+ * Whether @spec is one addr-spec: a local part (dot-atom or quoted
+ * string) and a domain (dot-atom or domain literal) around exactly one
+ * '@' outside quotes.  Anything looser would hand the allowlist a
+ * string with two readings.
+ */
+static gboolean
+addr_spec_valid(const gchar *spec)
+{
+    const gchar *p = spec;
+    const gchar *at = NULL;
+
+    if (*p == '"') {
+        p = copy_quoted(p, NULL);
+        if (p == NULL || *p != '@')
+            return FALSE;
+        at = p;
+    } else {
+        for (; *p != '\0' && *p != '@'; p++)
+            if (g_ascii_iscntrl(*p) || strchr(" \t\"(),:;<>[]\\", *p) != NULL)
+                return FALSE;
+        if (*p != '@' || p == spec)
+            return FALSE;
+        at = p;
     }
 
-    /* Look for bare email address */
-    start = header;
-    while (*start == ' ' || *start == '\t')
-        start++;
+    p = at + 1;
+    if (*p == '\0')
+        return FALSE;
+    if (*p == '[') {
+        const gchar *close = strchr(p, ']');
 
-    end = start;
-    while (*end != '\0' && *end != ' ' && *end != '\t' && *end != '\n' && *end != '\r')
-        end++;
+        return close != NULL && close[1] == '\0';
+    }
+    for (; *p != '\0'; p++)
+        if (!g_ascii_isalnum(*p) && *p != '.' && *p != '-' && *p != '_')
+            return FALSE;
+    return at[1] != '.';
+}
 
-    if (end > start)
-        return g_strndup(start, end - start);
+/*
+ * addr_spec_join:
+ *
+ * @raw is an addr-spec as written, comments gone and each run of
+ * whitespace one space.  CFWS is legal around its dots and its '@'
+ * (john @ example.com), so a space next to one goes; a space anywhere
+ * else outside a quoted string separates two words, which makes it a
+ * phrase rather than an address, and %NULL.
+ */
+static gchar *
+addr_spec_join(GString *raw)
+{
+    g_autoptr(GString) spec = g_string_new(NULL);
+    gboolean quoted = FALSE;
+    gsize i;
 
-    return NULL;
+    g_strstrip(raw->str);
+    raw->len = strlen(raw->str);
+    for (i = 0; i < raw->len; i++) {
+        gchar c = raw->str[i];
+
+        /* Inside a quoted local part a space is the address's own. */
+        if (quoted) {
+            if (c == '\\' && i + 1 < raw->len) {
+                g_string_append_c(spec, c);
+                c = raw->str[++i];
+            } else if (c == '"') {
+                quoted = FALSE;
+            }
+            g_string_append_c(spec, c);
+            continue;
+        }
+        if (c == '"')
+            quoted = TRUE;
+        if (c == ' ') {
+            gchar prev = spec->len > 0 ? spec->str[spec->len - 1] : '\0';
+            gchar next = raw->str[i + 1];
+
+            if (prev == '@' || prev == '.' || next == '@' || next == '.')
+                continue;
+            return NULL;
+        }
+        g_string_append_c(spec, c);
+    }
+    return g_string_free(g_steal_pointer(&spec), FALSE);
+}
+
+/*
+ * lc_email_address_from_header:
+ *
+ * See lc-email-channel-private.h.
+ *
+ * A small RFC 5322 reader for an address list.  The old one took the
+ * first '<' anywhere, so `From: "<boss@example.com>" <x@evil.net>`
+ * named boss -- the allowlist admitted it and the agent was told the
+ * mail was from boss.  Here a quoted string and a comment are skipped
+ * as wholes, the address is the angle-addr when there is one and the
+ * bare addr-spec when there is not, and anything that is not exactly
+ * one well-formed mailbox is refused: a From with two authors, a group,
+ * stray text after the angle-addr, an unterminated quote or comment.
+ */
+gchar *
+lc_email_address_from_header(const gchar *value)
+{
+    g_autoptr(GString) bare = g_string_new(NULL);
+    g_autoptr(GString) angle = NULL;
+    gboolean after_angle = FALSE;
+    const gchar *p;
+
+    if (value == NULL)
+        return NULL;
+
+    for (p = value; *p != '\0';) {
+        if (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') {
+            p++;
+            /* A space ends a word of the phrase; a bare addr-spec has
+             * none, so remember that one was here. */
+            if (bare->len > 0 && bare->str[bare->len - 1] != ' ')
+                g_string_append_c(bare, ' ');
+        } else if (*p == '(') {
+            p = skip_comment(p);
+            if (p == NULL)
+                return NULL;
+        } else if (*p == '"') {
+            if (after_angle)
+                return NULL;
+            p = copy_quoted(p, bare);
+            if (p == NULL)
+                return NULL;
+        } else if (*p == '<') {
+            /* One angle-addr per mailbox, and nothing but CFWS after it. */
+            if (angle != NULL)
+                return NULL;
+            angle = g_string_new(NULL);
+            for (p++; *p != '>'; ) {
+                if (*p == '\0')
+                    return NULL;
+                if (*p == '(') {
+                    p = skip_comment(p);
+                    if (p == NULL)
+                        return NULL;
+                } else if (*p == '"') {
+                    p = copy_quoted(p, angle);
+                    if (p == NULL)
+                        return NULL;
+                } else if (*p == ' ' || *p == '\t' || *p == '\r' ||
+                           *p == '\n') {
+                    p++;
+                    if (angle->len > 0 && angle->str[angle->len - 1] != ' ')
+                        g_string_append_c(angle, ' ');
+                } else if (*p == '<') {
+                    return NULL;
+                } else {
+                    g_string_append_c(angle, *p++);
+                }
+            }
+            p++;
+            after_angle = TRUE;
+        } else if (*p == ',' || *p == ':' || *p == ';') {
+            /* A second mailbox, or a group: not one author. */
+            return NULL;
+        } else {
+            if (after_angle)
+                return NULL;
+            g_string_append_c(bare, *p++);
+        }
+    }
+
+    if (angle != NULL) {
+        g_autofree gchar *spec = addr_spec_join(angle);
+        gchar *route_end;
+
+        if (spec == NULL)
+            return NULL;
+        /* obs-route: <@relay.example:user@example.com>. */
+        if (spec[0] == '@' && (route_end = strchr(spec, ':')) != NULL)
+            memmove(spec, route_end + 1, strlen(route_end + 1) + 1);
+        if (!addr_spec_valid(spec))
+            return NULL;
+        return g_steal_pointer(&spec);
+    }
+
+    /* No angle-addr: the whole value is one addr-spec. */
+    {
+        g_autofree gchar *spec = addr_spec_join(bare);
+
+        if (spec == NULL || !addr_spec_valid(spec))
+            return NULL;
+        return g_steal_pointer(&spec);
+    }
+}
+
+/*
+ * header_field_unfolded:
+ *
+ * The value of the field @name in the header block @headers, its
+ * continuation lines joined (RFC 5322, 2.2.3), and in @count how many
+ * fields of that name the block has.  Stops at the blank line that ends
+ * the header.  %NULL when there is none.
+ *
+ * Taking only the first physical line cut a folded From in half, and
+ * taking the first of two From fields let the sender choose which one
+ * the allowlist read while a mail client showed the other.
+ */
+static gchar *
+header_field_unfolded(
+    const gchar *headers,
+    const gchar *name,
+    guint       *count
+){
+    g_auto(GStrv) lines = NULL;
+    GString *value = NULL;
+    gboolean in_field = FALSE;
+    gsize name_len = strlen(name);
+    guint i;
+
+    *count = 0;
+    if (headers == NULL)
+        return NULL;
+
+    lines = g_strsplit(headers, "\n", -1);
+    for (i = 0; lines[i] != NULL; i++) {
+        gchar *line = lines[i];
+        gsize len = strlen(line);
+
+        if (len > 0 && line[len - 1] == '\r')
+            line[--len] = '\0';
+        if (len == 0)
+            break;
+        if (line[0] == ' ' || line[0] == '\t') {
+            if (in_field && value != NULL && *count == 1) {
+                g_string_append_c(value, ' ');
+                g_string_append(value, line);
+            }
+            continue;
+        }
+        in_field = g_ascii_strncasecmp(line, name, name_len) == 0 &&
+                   line[name_len] == ':';
+        if (in_field) {
+            (*count)++;
+            if (value == NULL)
+                value = g_string_new(line + name_len + 1);
+        }
+    }
+    if (value == NULL)
+        return NULL;
+    g_strstrip(value->str);
+    return g_string_free(value, FALSE);
+}
+
+/*
+ * from_address_of:
+ *
+ * The author's address from the header block @headers: exactly one
+ * From field holding exactly one mailbox, or %NULL.
+ */
+static gchar *
+from_address_of(const gchar *headers)
+{
+    g_autofree gchar *value = NULL;
+    guint count = 0;
+
+    value = header_field_unfolded(headers, "From", &count);
+    if (count != 1) {
+        if (count > 1)
+            g_info("Email: %u From fields; refusing to choose one", count);
+        return NULL;
+    }
+    return lc_email_address_from_header(value);
 }
 
 /*
@@ -853,6 +1220,209 @@ strip_html_tags(const gchar *html)
     return g_string_free(collapsed, FALSE);
 }
 
+/*
+ * cap_email_body:
+ *
+ * @body cut to at most @max bytes, at a character boundary, with a note
+ * saying so.  Takes @body.  A @max of 0 is no cap.
+ */
+static gchar *
+cap_email_body(
+    gchar *body,
+    gsize  max
+){
+    const gchar *end;
+    gchar *capped;
+
+    if (max == 0 || strlen(body) <= max)
+        return body;
+    end = body + max;
+    /* Back up to the start of a UTF-8 sequence. */
+    while (end > body && ((guchar)*end & 0xC0) == 0x80)
+        end--;
+    capped = g_strdup_printf("%.*s\n\n(Body cut at max_email_size: %"
+                             G_GSIZE_FORMAT " bytes)",
+                             (gint)(end - body), body, max);
+    g_free(body);
+    return capped;
+}
+
+/*
+ * fetch_rfc822_size:
+ *
+ * The server's RFC822.SIZE for @uid.  %FALSE when it would not say,
+ * in which case the body is fetched and cut afterwards.
+ */
+static gboolean
+fetch_rfc822_size(
+    mailimap *imap,
+    guint32   uid,
+    guint32  *size
+){
+    struct mailimap_set *set = mailimap_set_new_single(uid);
+    struct mailimap_fetch_att *att = mailimap_fetch_att_new(
+        MAILIMAP_FETCH_ATT_RFC822_SIZE, NULL, 0, 0, NULL);
+    struct mailimap_fetch_type *type = mailimap_fetch_type_new(
+        MAILIMAP_FETCH_TYPE_FETCH_ATT, att, NULL);
+    clist *result = NULL;
+    clistiter *fit;
+    gboolean found = FALSE;
+    int r;
+
+    r = mailimap_uid_fetch(imap, set, type, &result);
+    mailimap_fetch_type_free(type);
+    mailimap_set_free(set);
+    if (r != MAILIMAP_NO_ERROR || result == NULL) {
+        if (result != NULL)
+            mailimap_fetch_list_free(result);
+        return FALSE;
+    }
+    for (fit = clist_begin(result); fit != NULL && !found;
+         fit = clist_next(fit)) {
+        struct mailimap_msg_att *msg_att = clist_content(fit);
+        clistiter *ait;
+
+        for (ait = clist_begin(msg_att->att_list); ait != NULL;
+             ait = clist_next(ait)) {
+            struct mailimap_msg_att_item *item = clist_content(ait);
+
+            if (item->att_type == MAILIMAP_MSG_ATT_ITEM_STATIC &&
+                item->att_data.att_static->att_type ==
+                    MAILIMAP_MSG_ATT_RFC822_SIZE) {
+                *size = item->att_data.att_static->att_data.att_rfc822_size;
+                found = TRUE;
+                break;
+            }
+        }
+    }
+    mailimap_fetch_list_free(result);
+    return found;
+}
+
+/* State for one run_converter() call, on its own context. */
+typedef struct {
+    gboolean  done;
+    gboolean  timed_out;
+    gchar    *out;
+    GError   *error;
+    GPid      pgid;
+    GCancellable *cancellable;
+} ConverterRun;
+
+static void
+converter_child_setup(gpointer data)
+{
+    /* Its own process group, so the deadline reaches whatever sh starts:
+     * a grandchild holding stdout would otherwise keep the read open
+     * after sh itself was killed. */
+    setpgid(0, 0);
+}
+
+static void
+converter_communicated(
+    GObject      *source,
+    GAsyncResult *res,
+    gpointer      user_data
+){
+    ConverterRun *run = user_data;
+
+    g_subprocess_communicate_utf8_finish(G_SUBPROCESS(source), res,
+                                         &run->out, NULL, &run->error);
+    run->done = TRUE;
+}
+
+static gboolean
+converter_deadline(gpointer user_data)
+{
+    ConverterRun *run = user_data;
+
+    run->timed_out = TRUE;
+    if (run->pgid > 0)
+        kill(-run->pgid, SIGKILL);
+    g_cancellable_cancel(run->cancellable);
+    return G_SOURCE_REMOVE;
+}
+
+/*
+ * run_converter:
+ *
+ * Runs @command under `/bin/sh -c` with @input on its stdin and returns
+ * its stdout in @out and its exit status in @status, giving up after
+ * @timeout_ms (VENTURE #830).  The synchronous communicate it replaced
+ * had no deadline, so one converter that never finished -- a page that
+ * sent w3m into a loop, a command waiting on a terminal -- held the
+ * poll for ever, and with it every later message.
+ *
+ * Runs on the calling thread with a context of its own, pushed for the
+ * wait and popped after, so it touches no loop anybody else iterates.
+ */
+static gboolean
+run_converter(
+    const gchar *command,
+    const gchar *input,
+    guint        timeout_ms,
+    gchar      **out,
+    gint        *status,
+    GError     **error
+){
+    g_autoptr(GMainContext) ctx = g_main_context_new();
+    g_autoptr(GSubprocessLauncher) launcher = NULL;
+    g_autoptr(GSubprocess) proc = NULL;
+    g_autoptr(GCancellable) cancellable = g_cancellable_new();
+    GSource *deadline;
+    ConverterRun run = { 0 };
+    const gchar *ident;
+    gboolean ok;
+
+    launcher = g_subprocess_launcher_new(G_SUBPROCESS_FLAGS_STDIN_PIPE |
+                                         G_SUBPROCESS_FLAGS_STDOUT_PIPE);
+    g_subprocess_launcher_set_child_setup(launcher, converter_child_setup,
+                                          NULL, NULL);
+    proc = g_subprocess_launcher_spawn(launcher, error, "/bin/sh", "-c",
+                                       command, NULL);
+    if (proc == NULL)
+        return FALSE;
+
+    ident = g_subprocess_get_identifier(proc);
+    run.pgid = ident != NULL ? (GPid)g_ascii_strtoll(ident, NULL, 10) : 0;
+    run.cancellable = cancellable;
+
+    g_main_context_push_thread_default(ctx);
+    deadline = g_timeout_source_new(timeout_ms > 0 ? timeout_ms : 1);
+    g_source_set_callback(deadline, converter_deadline, &run, NULL);
+    g_source_attach(deadline, ctx);
+    g_subprocess_communicate_utf8_async(proc, input, cancellable,
+                                        converter_communicated, &run);
+    while (!run.done)
+        g_main_context_iteration(ctx, TRUE);
+    g_source_destroy(deadline);
+    g_source_unref(deadline);
+
+    /* Reap it here; after a kill this returns at once. */
+    if (run.timed_out && run.pgid > 0)
+        kill(-run.pgid, SIGKILL);
+    g_subprocess_wait(proc, NULL, NULL);
+    g_main_context_pop_thread_default(ctx);
+
+    if (run.timed_out) {
+        g_clear_error(&run.error);
+        g_free(run.out);
+        g_set_error(error, G_IO_ERROR, G_IO_ERROR_TIMED_OUT,
+                    "did not finish within %u ms", timeout_ms);
+        return FALSE;
+    }
+    if (run.error != NULL) {
+        g_propagate_error(error, run.error);
+        g_free(run.out);
+        return FALSE;
+    }
+
+    ok = g_subprocess_get_if_exited(proc);
+    *status = ok ? g_subprocess_get_exit_status(proc) : -1;
+    *out = run.out;
+    return TRUE;
+}
+
 /**
  * convert_html_to_text:
  * @self: the email channel
@@ -874,34 +1444,24 @@ convert_html_to_text(
         return strip_html_tags(html);
     }
 
-    /* Use configured converter command */
+    /* Use configured converter command, under a deadline (#830). */
     {
-        g_autoptr(GSubprocess) proc = NULL;
         g_autoptr(GError) error = NULL;
-        g_autofree char *stdout_data = NULL;
+        g_autofree gchar *stdout_data = NULL;
+        gint status = 0;
 
-        proc = g_subprocess_new(G_SUBPROCESS_FLAGS_STDIN_PIPE |
-                                G_SUBPROCESS_FLAGS_STDOUT_PIPE,
-                                &error,
-                                "/bin/sh", "-c", self->html_converter_command,
-                                NULL);
-
-        if (proc == NULL || error != NULL) {
-            g_warning("Email: cannot start html_converter_command (%s): "
-                      "%s; falling back to stripping tags",
-                      self->html_converter_command,
-                      error ? error->message : "unknown error");
-            return strip_html_tags(html);
-        }
-
-        if (!g_subprocess_communicate_utf8(proc, html, NULL, &stdout_data, NULL, &error)) {
+        if (!run_converter(self->html_converter_command, html,
+                           self->converter_timeout_ms, &stdout_data,
+                           &status, &error)) {
             /*
              * A converter that emits non-UTF-8 lands here -- w3m and
              * lynx both do on a windows-1252 page, which is exactly what
-             * the documented converters are pointed at.
+             * the documented converters are pointed at -- and so does
+             * one that did not finish in time.
              */
-            g_warning("Email: html_converter_command failed: %s; "
+            g_warning("Email: html_converter_command '%s' failed: %s; "
                       "falling back to stripping tags",
+                      self->html_converter_command,
                       error ? error->message : "unknown error");
             return strip_html_tags(html);
         }
@@ -910,15 +1470,14 @@ convert_html_to_text(
          * And whether it worked.  The command runs under `/bin/sh -c`,
          * so a converter that is not installed still *starts* -- sh
          * starts, reports "not found" on its own stderr and exits 127 --
-         * and g_subprocess_communicate_utf8() calls that a success with
-         * empty output.  Unchecked, the email arrived with no body at
-         * all, which reads as a message that had none.
+         * and the read calls that a success with empty output.
+         * Unchecked, the email arrived with no body at all, which reads
+         * as a message that had none.
          */
-        if (!g_subprocess_get_successful(proc)) {
+        if (status != 0) {
             g_warning("Email: html_converter_command '%s' exited %d; "
                       "falling back to stripping tags",
-                      self->html_converter_command,
-                      g_subprocess_get_exit_status(proc));
+                      self->html_converter_command, status);
             return strip_html_tags(html);
         }
 
@@ -929,7 +1488,7 @@ convert_html_to_text(
             return strip_html_tags(html);
         }
 
-        return g_strdup(stdout_data);
+        return g_steal_pointer(&stdout_data);
     }
 }
 
@@ -1230,26 +1789,22 @@ fetch_new_emails_thread(GTask        *task,
                 continue;
             }
 
-            /* Parse From header — use line-start search to avoid matching
-             * "From:" inside DKIM-Signature h= fields */
-            {
-                const gchar *val = find_header_value(header_text, "From");
-                if (val != NULL) {
-                    const gchar *hdr_end = strchr(val, '\n');
-                    gchar *hdr_line = hdr_end != NULL
-                        ? g_strndup(val, hdr_end - val)
-                        : g_strdup(val);
-                    g_strstrip(hdr_line);
-                    g_info("Email: Raw From line: '%s'", hdr_line);
-                    from = extract_email_address(hdr_line);
-                    g_free(hdr_line);
-                }
-            }
+            /* The author, read as RFC 5322 reads it (#745). */
+            from = from_address_of(header_text);
 
             g_info("Email: Extracted from='%s'", from ? from : "(null)");
 
-            if (from == NULL)
-                from = g_strdup("unknown@example.com");
+            /*
+             * No author we can read is no author.  This used to become
+             * "unknown@example.com", which an "@example.com" allowlist
+             * entry then admitted.
+             */
+            if (from == NULL) {
+                g_info("Email: no single readable From address, skipping "
+                       "UID %u", uid);
+                g_free(header_text);
+                continue;
+            }
 
             if (!check_sender_allowed(self, from)) {
                 g_info("Email: Sender '%s' not in allowlist, skipping UID %u",
@@ -1316,11 +1871,37 @@ fetch_new_emails_thread(GTask        *task,
                 }
             }
 
-            g_free(header_text);
+            /*
+             * header_text stays until the HTML check below has read the
+             * Content-Type.  It was freed here, and that check then read
+             * the freed block -- `header_text != NULL` is true of a
+             * dangling pointer.
+             */
 
-            /* Fetch RFC822.TEXT body so the AI sees full email content.
-             * Also used for reply quoting when thread_replies is enabled. */
+            /*
+             * Fetch RFC822.TEXT body so the AI sees full email content.
+             * Also used for reply quoting when thread_replies is enabled.
+             *
+             * Not past max_email_size (VENTURE #830): libetpan holds the
+             * whole literal in memory before it hands it back, so the
+             * size is asked first and an oversized body is never fetched.
+             */
             {
+                guint32 size = 0;
+
+                if (fetch_rfc822_size(imap, uid, &size) &&
+                    self->max_email_size > 0 &&
+                    (gsize)size > self->max_email_size)
+                {
+                    g_info("Email: UID %u is %u bytes, over max_email_size "
+                           "(%" G_GSIZE_FORMAT "); body not fetched",
+                           uid, size, self->max_email_size);
+                    email_body = g_strdup_printf(
+                        "(Body not fetched: the message is %u bytes, over "
+                        "max_email_size)", size);
+                }
+            }
+            if (email_body == NULL) {
                 struct mailimap_set       *body_set;
                 struct mailimap_fetch_att *body_att;
                 struct mailimap_fetch_type *body_fetch_type;
@@ -1367,6 +1948,10 @@ fetch_new_emails_thread(GTask        *task,
 
             }   /* end RFC822.TEXT fetch */
 
+            /* A server that misreported the size is still held to it. */
+            if (email_body != NULL)
+                email_body = cap_email_body(email_body, self->max_email_size);
+
             /*
              * And the HTML, which `html_handling` exists to decide about.
              *
@@ -1392,6 +1977,7 @@ fetch_new_emails_thread(GTask        *task,
                     email_body = convert_html_to_text(self, html);
                 }
             }
+            g_free(header_text);
 
             /* Collect result — signal/cache/uid updates done on main thread */
             {
@@ -1536,22 +2122,16 @@ lc_email_channel_test_deliver(
     const gchar    *body
 ){
     FetchedEmail *fe;
-    const gchar *val;
 
     g_return_if_fail(LC_IS_EMAIL_CHANNEL(self));
 
     fe = g_slice_new0(FetchedEmail);
-    val = find_header_value(headers, "From");
-    if (val != NULL) {
-        const gchar *hdr_end = strchr(val, '\n');
-        g_autofree gchar *line = hdr_end != NULL
-            ? g_strndup(val, hdr_end - val) : g_strdup(val);
-
-        g_strstrip(line);
-        fe->from = extract_email_address(line);
+    fe->from = from_address_of(headers);
+    if (fe->from == NULL) {
+        /* As the poll does: no readable author, no delivery (#745). */
+        fetched_email_free(fe);
+        return;
     }
-    if (fe->from == NULL)
-        fe->from = g_strdup("unknown@example.com");
     fe->folder = g_strdup(folder);
     fe->subject = g_strdup("(no subject)");
     fe->body = g_strdup(body);
@@ -2246,6 +2826,7 @@ lc_email_channel_init(LcEmailChannel *self)
     self->smtp_port = 587;
     self->poll_interval = DEFAULT_POLL_INTERVAL;
     self->max_email_size = DEFAULT_MAX_EMAIL_SIZE;
+    self->converter_timeout_ms = DEFAULT_CONVERTER_TIMEOUT_MS;
     self->html_handling = LC_EMAIL_HTML_RAW_TEXT;
     self->reply_mode = LC_EMAIL_REPLY_TO_SENDER;
     self->attachment_dir = g_strdup(ATTACHMENT_DIR_DEFAULT);
@@ -2562,4 +3143,18 @@ lc_email_channel_get_from_address(LcEmailChannel *self)
 {
     g_return_val_if_fail(LC_IS_EMAIL_CHANNEL(self), NULL);
     return self->from_address;
+}
+
+/*
+ * lc_email_channel_set_converter_timeout_ms:
+ *
+ * See lc-email-channel-private.h.
+ */
+void
+lc_email_channel_set_converter_timeout_ms(
+    LcEmailChannel *self,
+    guint           timeout_ms
+){
+    g_return_if_fail(LC_IS_EMAIL_CHANNEL(self));
+    self->converter_timeout_ms = timeout_ms;
 }

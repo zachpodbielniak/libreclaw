@@ -319,9 +319,13 @@ For Gmail, you'll need to use an [[https://support.google.com/accounts/answer/18
 channels:
   email:
     allowed_senders:
-      - "@company.com"        # matches anyone@company.com
+      - "@company.com"        # anyone@company.com and anyone@sub.company.com
       - "alerts@github.com"   # specific address
 #+end_src
+
+Since 0.45.0 (VENTURE #744) an =@domain= entry admits that domain and its subdomains, compared without regard to case, and nothing else: =@company.com= admits =x@mail.company.com= but not =x@evilcompany.com=, which before 0.45.0 passed because the entry was matched as a bare suffix --- and since its owner can pass DMARC for it, it was trusted as well as answered.  A whole-address entry is compared without regard to case.
+
+The address checked is the author's, read the way RFC 5322 reads a =From= field (VENTURE #745): quoted strings and comments are skipped as wholes, the address is the one in angle brackets when there is one, and the field is unfolded first.  =From: "<boss@company.com>" <x@evil.net>= is from =x@evil.net=.  A message with no readable author --- two =From= fields, two mailboxes in one, a group, an unterminated quote --- is skipped and logged, never delivered under a made-up address.
 
 *** Configuration
 #+begin_src yaml
@@ -386,7 +390,7 @@ channels:
 | =require_dmarc=          | boolean | no               | =true=            | (Since 0.44.0, VENTURE #714) Trust an allowed sender --- commands, =$OVERRIDE=, the guardian allowlist --- only after a DMARC pass for the From domain reported by =trusted_authserv_id=. Without one the sender is still answered, untrusted. =false= trusts every allowed sender, as before 0.44.0. See [[#email-sender-authentication][Sender authentication]] |
 | =trusted_authserv_id=    | string  | no               | ---               | (Since 0.44.0, VENTURE #714) The authserv-id your own MTA writes at the start of its =Authentication-Results= header (e.g. =mx.company.com=). Unset with =require_dmarc= on: no email sender is trusted, said once at start |
 | =attachment_dir=         | string  | no               | =attachments=     | Directory for saved attachments                                                                                                                                                                            |
-| =max_email_size=         | integer | no               | =10485760=        | Maximum email size in bytes                                                                                                                                                                                |
+| =max_email_size=         | integer | no               | =10485760=        | Maximum body size in bytes. (Since 0.45.0, VENTURE #830) A message the server reports as larger is delivered without its body, which is never fetched; a body that turns out larger anyway is cut to this size with a note. =0= is no limit |
 | =html_handling=          | string  | no               | =raw-text=        | How to handle HTML: =raw-text=, =raw-html=, =convert=                                                                                                                                                      |
 | =html_converter_command= | string  | no               | ---               | Command for HTML conversion (e.g., =w3m -T text/html=)                                                                                                                                                     |
 | =thread_replies=         | boolean | no               | =false=           | When enabled, replies prepend "Re:" to the original subject, quote the original email body below the AI response, and add =In-Reply-To= / =References= headers so mail clients group messages into threads |
@@ -427,6 +431,13 @@ Authentication-Results: mx.company.com; spf=pass smtp.mailfrom=company.com;
 
 A sender who is allowed but not trusted is handed on with =lc_inbound_message_set_sender_trusted(FALSE)= --- the same gate as an unverified Matrix device (#589; see [[file:matrix-glib-channel.org::*Who sent it][Who sent it]]): the message is answered, and every command list, config or plugin command, =$OVERRIDE= and guardian whitelist refuses it.  The verdict is reached on the poll thread from the fetched header block (=lc_email_channel_sender_trusted()=), and logged per message at info level when it is no.
 
+*What the check cannot see* (VENTURE #801).  Rule 2 trusts the topmost header naming your authserv-id, and that is only your MTA's if your MTA handled the message.  Mail that reaches the mailbox some other way --- a backup MX or a second inbound path that does not stamp, an =IMAP APPEND=, a forwarding rule on another server, a delivery agent fed from somewhere else --- carries only what the sender wrote, and the sender can write an =Authentication-Results= naming your authserv-id, which is then topmost.  libreclaw cannot tell the two apart: tying the header to your own =Received= hop would mean reading free-form =Received= text and knowing every local delivery hop above it, and a forged message can carry a forged =Received= as well.  So the deployment has to guarantee it:
+
+- Every path into the polled mailbox passes through the MTA that stamps the header, and that MTA strips any incoming =Authentication-Results= that names its own authserv-id (RFC 8601, section 5; OpenDMARC and rspamd can both be told to).
+- No other agent can append to the folders the channel polls.
+
+Where that cannot be guaranteed, turn =require_dmarc= off and do not rely on email senders being trusted.
+
 =require_dmarc= is on by default.  With it on and no =trusted_authserv_id=, nobody passes; the channel says so once, at connect, naming the key to set.  Your MTA must stamp the header for this to work: Postfix with OpenDMARC or rspamd, for instance, both write one, under the host name by default (=AuthservID= in =opendmarc.conf=).  It should also remove any =Authentication-Results= naming its own authserv-id that arrives from outside (RFC 8601, section 5); rule 2 holds even if it does not.  =require_dmarc: false= trusts every allowed sender, as before 0.44.0 --- reasonable only where the mailbox receives nothing but mail your own server authenticated some other way.
 
 
@@ -444,7 +455,7 @@ html_handling: "convert"
 html_converter_command: "w3m -T text/html"
 #+end_src
 
-If the command fails or is not configured, it falls back to =raw-text=.
+If the command fails or is not configured, it falls back to =raw-text=.  Since 0.45.0 (VENTURE #830) a converter that has not finished within 30 seconds is killed, with everything it started (it runs in a process group of its own), and the body falls back to =raw-text= too; before, one converter that never finished held the poll, and every later message, for ever.
 
 *** Session Keys
 Emails are routed to AI sessions using the following key format:

@@ -624,6 +624,7 @@ channels:
   #
   #   # SECURITY (REQUIRED): Only process emails from these senders/domains
   #   # No emails processed without this!
+  #   # "@company.com" admits company.com and its subdomains only.
   #   allowed_senders:
   #     - "@company.com"
   #
@@ -634,13 +635,18 @@ channels:
   #   # named by its authserv-id.  With require_dmarc on (the default) and
   #   # no authserv-id, no email sender is trusted.  false: every allowed
   #   # sender is trusted, as before 0.44.0.
+  #   # Sound ONLY if every path into the polled mailbox passes that MTA
+  #   # and it strips any incoming Authentication-Results naming its own
+  #   # authserv-id: mail that skips it (a backup MX, IMAP APPEND, a
+  #   # forward) carries whatever header the sender wrote.
   #   # require_dmarc: true
   #   # trusted_authserv_id: "mx.company.com"
   #
   #   # Attachment directory (relative to workspace, or absolute path)
   #   attachment_dir: "attachments"
   #
-  #   # Max email size in bytes (default: 10485760 = 10MB)
+  #   # Max body size in bytes (default: 10485760 = 10MB); a larger body
+  #   # is not fetched, or is cut.  0 = no limit.
   #   # max_email_size: 10485760
   #
   #   # How to handle HTML emails: raw-text, raw-html, convert
