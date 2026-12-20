@@ -1687,6 +1687,12 @@ fetch_new_emails_thread(GTask        *task,
         g_info("Email: Running UID SEARCH on '%s' (search_type=%s)...",
                   folder, last_uid > 0 ? "UID range" : "UNSEEN");
         r = mailimap_uid_search(imap, NULL, search_key, &search_result);
+        /*
+         * The key is the caller's to free (with its UID set): it leaked
+         * on every poll of every folder, unseen until the poll ran
+         * under a test (the email-channel poll tests, VENTURE #830).
+         */
+        mailimap_search_key_free(search_key);
         if (r != MAILIMAP_NO_ERROR) {
             g_info("Email: UID SEARCH failed for '%s' (code %d)", folder, r);
             continue;
