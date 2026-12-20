@@ -370,7 +370,7 @@ See [[file:podomation.org][Podomation Integration]] for configuration and DSL us
 The bridge is generic (not tied to any particular host) and uses mcp-glib's =McpMuxTransport= to tunnel MCP frames inside its envelope. See [[file:bridge.org][Bridge Subsystem]] for the wire protocol, component layout, and end-to-end examples.
 
 *** Subagent execution path (libreclaw 0.25.9+)
-Background jobs do not run in the daemon.  =LcSubagent= double-forks a detached =bash -c= wrapper and tracks the job entirely through files --- =<id>.json= (record), =.out= (captured output), =.done= (exit-code sentinel), =.usage.json= (token counts) --- so a job survives a daemon restart and is reconciled from disk on the next sweep.
+Background jobs do not run in the daemon.  =LcSubagent= double-forks a detached =bash -c= wrapper and tracks the job entirely through files --- =<id>.json= (record), =.out= (captured output), =.done= (exit-code sentinel), =.usage.json= (token counts), =.announced= (the daemon has emitted =::job-completed= for it) --- so a job survives a daemon restart and is reconciled from disk on the next sweep.  The =.announced= sentinel is what keeps that reconciliation from announcing, auditing and billing a finished job again after every restart (since 0.45.2, VENTURE #886); it is reaped with the job.
 
 A *shell* job's command is the operator's string, run as-is.  A *prompt* job's command is =libreclaw subagent-run=, a subcommand of the same binary:
 

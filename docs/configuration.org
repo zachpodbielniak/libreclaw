@@ -647,7 +647,7 @@ keep the feature off.
 | Key                   | Type | Required | Default                              | Description                                                                                                                       |
 |-----------------------+------+----------+--------------------------------------+---------------------------------------------------------------------------------------------------------------------------------|
 | =enabled=             | bool | no       | =false=                              | Master switch.  Until =true=, the whole subsystem is inert.                                                                      |
-| =state_dir=           | str  | no       | =~/.local/state/libreclaw/subagent=  | Directory for per-job state files (=<uuid>.json= / =.out= / =.done= / =.usage.json=).  Created =0700=; job files =0600=.          |
+| =state_dir=           | str  | no       | =~/.local/state/libreclaw/subagent=  | Directory for per-job state files (=<uuid>.json= / =.out= / =.done= / =.usage.json= / =.announced=).  Created =0700=; job files =0600=.          |
 | =max_concurrent_jobs= | int  | no       | =4=                                  | How many jobs may be *running* at once.  =dispatch= fails with =LC_SUBAGENT_ERROR_LIMIT= while that many workers are live.  =0= means unlimited. |
 | =job_ttl_seconds=     | int  | no       | =3600=                               | How long a finished job's state files are kept, measured from when it *finished*.  =0= means keep them indefinitely.              |
 

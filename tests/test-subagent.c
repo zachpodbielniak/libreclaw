@@ -105,6 +105,90 @@ wait_terminal(LcSubagent  *agent,
 /* Tests                                                        */
 /* ──────────────────────────────────────────────────────────── */
 
+/* ---- VENTURE #886: a job is announced once, across restarts ---- */
+
+static void
+count_completed(LcSubagent *agent, LcSubagentJob *job, gpointer user_data)
+{
+    (void)agent;
+    (void)job;
+    (*(guint *)user_data)++;
+}
+
+static gboolean
+flag_set(gpointer user_data)
+{
+    *(gboolean *)user_data = TRUE;
+    return G_SOURCE_REMOVE;
+}
+
+/* Runs the default context for @ms, so a watch's first sweep runs. */
+static void
+run_for_ms(guint ms)
+{
+    gboolean done = FALSE;
+
+    g_timeout_add(ms, flag_set, &done);
+    while (!done)
+        g_main_context_iteration(NULL, TRUE);
+}
+
+/*
+ * The announced set lived only in memory, so the first sweep of a new
+ * process re-emitted ::job-completed for every finished job not yet
+ * reaped -- reposting its result, auditing it and billing its tokens
+ * again after every restart.  A second LcSubagent on the same state
+ * directory stands in for the restarted process.
+ */
+static void
+test_announced_once_across_restarts(Fixture       *f,
+                                    gconstpointer  user_data)
+{
+    g_autoptr(GError) err = NULL;
+    g_autofree gchar *job_id = NULL;
+    LcSubagent *first;
+    LcSubagent *second;
+    guint seen_first = 0;
+    guint seen_second = 0;
+
+    (void)user_data;
+
+    first = lc_subagent_new(TRUE, f->state_dir, 0);
+    job_id = lc_subagent_dispatch(first, "true", &err);
+    g_assert_no_error(err);
+    g_assert_cmpint(wait_terminal(first, job_id, 5000), ==,
+                    LC_SUBAGENT_STATUS_DONE);
+
+    g_signal_connect(first, "job-completed",
+                     G_CALLBACK(count_completed), &seen_first);
+    g_assert_true(lc_subagent_start_watch(first, 60, &err));
+    g_assert_no_error(err);
+    run_for_ms(300);
+    g_assert_cmpuint(seen_first, ==, 1);
+    lc_subagent_stop_watch(first);
+    g_object_unref(first);
+
+    second = lc_subagent_new(TRUE, f->state_dir, 0);
+    g_signal_connect(second, "job-completed",
+                     G_CALLBACK(count_completed), &seen_second);
+    g_assert_true(lc_subagent_start_watch(second, 60, &err));
+    g_assert_no_error(err);
+    run_for_ms(300);
+    g_assert_cmpuint(seen_second, ==, 0);
+
+    /* reaping takes the sentinel with the job */
+    g_assert_true(lc_subagent_reap(second, 0, NULL, &err));
+    g_assert_no_error(err);
+    {
+        g_autofree gchar *sentinel = g_strdup_printf(
+            "%s/jobs/%s.announced", f->state_dir, job_id);
+
+        g_assert_false(g_file_test(sentinel, G_FILE_TEST_EXISTS));
+    }
+    lc_subagent_stop_watch(second);
+    g_object_unref(second);
+}
+
 /* ---- 0.24.0: routing metadata and job descriptors ---- */
 
 /* dispatch_full persists the routing metadata that lets the daemon
@@ -2691,6 +2775,9 @@ main(int argc, char *argv[])
                fixture_teardown);
     g_test_add("/subagent/ttl-accessors", Fixture, NULL,
                fixture_setup, test_ttl_accessors, fixture_teardown);
+    g_test_add("/subagent/announced-once-across-restarts", Fixture, NULL,
+               fixture_setup, test_announced_once_across_restarts,
+               fixture_teardown);
 
     /* 0.25.9: usage accounting and retention. */
     g_test_add("/subagent/usage/round-trip", Fixture, NULL,

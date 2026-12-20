@@ -262,7 +262,9 @@ lc_subagent_class_init(LcSubagentClass *klass)
      * Emitted once per job when it reaches a terminal state, provided
      * lc_subagent_start_watch() is active.  A job that finished while
      * this process was not running is announced on the first sweep
-     * after the watch starts.
+     * after the watch starts.  Once per job across restarts too: a
+     * `<id>.announced` sentinel in the jobs directory records it until
+     * the job is reaped (since 0.45.2).
      *
      * Since: 0.24.0
      */
@@ -515,6 +517,19 @@ static gchar *
 job_usage_path(LcSubagent *self, const gchar *job_id)
 {
     return g_strdup_printf("%s/%s.usage.json", self->jobs_dir, job_id);
+}
+
+/*
+ * The sentinel that says ::job-completed was emitted for a job
+ * (VENTURE #886).  The in-memory table alone forgot it at every
+ * restart, and the first sweep announced every finished job again: its
+ * result reposted to the origin room, a second audit row and a second
+ * token_usage row billed for the same tokens.
+ */
+static gchar *
+job_announced_path(LcSubagent *self, const gchar *job_id)
+{
+    return g_strdup_printf("%s/%s.announced", self->jobs_dir, job_id);
 }
 
 /*
@@ -1549,6 +1564,7 @@ reap_locked(LcSubagent  *self,
         g_autofree gchar *out_path = NULL;
         g_autofree gchar *done_path = NULL;
         g_autofree gchar *usage_path = NULL;
+        g_autofree gchar *announced_path = NULL;
         JobRecord rec = { 0 };
         LcSubagentStatus status = LC_SUBAGENT_STATUS_RUNNING;
         gsize n;
@@ -1569,6 +1585,7 @@ reap_locked(LcSubagent  *self,
         out_path   = job_out_path(self, id);
         done_path  = job_done_path(self, id);
         usage_path = job_usage_path(self, id);
+        announced_path = job_announced_path(self, id);
 
         if (ttl_seconds > 0) {
             gint64 age;
@@ -1598,6 +1615,7 @@ reap_locked(LcSubagent  *self,
         delete_if_exists(done_path,  NULL);
         delete_if_exists(out_path,   NULL);
         delete_if_exists(usage_path, NULL);
+        delete_if_exists(announced_path, NULL);
         delete_if_exists(state_path, NULL);
         g_hash_table_remove(self->announced, id);
         reaped++;
@@ -1819,14 +1837,31 @@ sweep(LcSubagent *self)
     }
 
     for (i = 0; i < jobs->len; i++) {
-        LcSubagentJob *job = g_ptr_array_index(jobs, i);
+        LcSubagentJob    *job = g_ptr_array_index(jobs, i);
+        g_autofree gchar *announced_path = NULL;
+        g_autoptr(GError) local = NULL;
 
         if (job->status == LC_SUBAGENT_STATUS_RUNNING)
             continue;
         if (g_hash_table_contains(self->announced, job->id))
             continue;
 
+        /* announced by an earlier process: remember it, say nothing */
+        announced_path = job_announced_path(self, job->id);
         g_hash_table_add(self->announced, g_strdup(job->id));
+        if (g_file_test(announced_path, G_FILE_TEST_EXISTS))
+            continue;
+
+        /*
+         * Recorded on disk before the signal, so a crash in a handler
+         * costs one announcement, never a repeat.  A sentinel that
+         * cannot be written is logged and the job still announced: a
+         * repeat after a restart is better than a result never posted.
+         */
+        if (!g_file_set_contents(announced_path, "", 0, &local))
+            g_warning("Subagent: cannot record job %s as announced "
+                      "(%s); a restart will announce it again",
+                      job->id, local->message);
 
         g_info("Subagent: job %s finished (%s, exit %d)",
                job->id,
