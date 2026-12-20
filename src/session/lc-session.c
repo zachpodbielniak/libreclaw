@@ -2436,53 +2436,6 @@ on_ai_event(AiEventSource *source, AiEvent *event, gpointer user_data)
     g_mutex_unlock(&self->step_lock);
 }
 
-#define STREAM_DRAIN_QUIET_MS  100
-#define STREAM_DRAIN_MAX_MS   2000
-
-static gboolean
-stream_drain_tick(gpointer data)
-{
-    *(gboolean *)data = TRUE;
-    return G_SOURCE_REMOVE;
-}
-
-/*
- * Dispatches @context until nothing has been dispatched on it for
- * STREAM_DRAIN_QUIET_MS, or STREAM_DRAIN_MAX_MS have passed.  Waits in
- * GLib, never in a sleep: a callback that arrives mid-wait is taken at
- * once.  On the turn's worker, with @context pushed.
- */
-static void
-stream_context_drain(GMainContext *context)
-{
-    gint64 end = g_get_monotonic_time() +
-                 (gint64)STREAM_DRAIN_MAX_MS * G_TIME_SPAN_MILLISECOND;
-
-    while (g_get_monotonic_time() < end) {
-        GSource  *quiet;
-        gboolean  timed_out = FALSE;
-        gboolean  busy = FALSE;
-
-        while (g_main_context_iteration(context, FALSE))
-            busy = TRUE;
-
-        /* wait for the next callback, or the quiet period to pass */
-        quiet = g_timeout_source_new(STREAM_DRAIN_QUIET_MS);
-        g_source_set_callback(quiet, stream_drain_tick, &timed_out, NULL);
-        g_source_attach(quiet, context);
-        while (!timed_out) {
-            g_main_context_iteration(context, TRUE);
-            if (!timed_out)
-                busy = TRUE;
-        }
-        g_source_destroy(quiet);
-        g_source_unref(quiet);
-
-        if (!busy)
-            return;
-    }
-}
-
 /*
  * One turn, blocking, on the worker thread.
  *
@@ -2607,21 +2560,6 @@ session_chat_blocking(
     g_clear_object(&self->steer_client);
     g_clear_pointer(&self->steer_turn, g_free);
     g_mutex_unlock(&self->step_lock);
-
-    /*
-     * A turn that ended in an error -- a cancel above all, which is
-     * what !stop sends -- is answered before its reads and the child's
-     * wait have unwound: ai-glib cancels them and frees its run when
-     * their callbacks come in, and they come in on this context.  Left
-     * undispatched, the run, its streams and its response leaked with
-     * the context on every stopped streamed turn (VENTURE #888, found
-     * by the test of !stop under ASan).  Dispatched here until the
-     * context has been quiet for STREAM_DRAIN_QUIET_MS, bounded by
-     * STREAM_DRAIN_MAX_MS.  A turn that succeeded waited for all of it
-     * already.
-     */
-    if (wait.error != NULL)
-        stream_context_drain(context);
 
     g_main_loop_unref(wait.loop);
     g_main_context_pop_thread_default(context);
