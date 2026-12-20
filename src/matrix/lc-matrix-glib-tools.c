@@ -238,11 +238,23 @@ outside_words(const GError *error)
  * as a fact about the account, so it is not_connected until then.  Seen
  * with the real executable under ASan: `rooms` answered an empty list
  * between the connect and the first sync.
+ *
+ * The sync *state* cannot say so (VENTURE #842).  matrix-glib's v2
+ * provider reports SYNCING the moment it starts, before it has read its
+ * stored position, and only then drops to INITIAL when there was none;
+ * BACKOFF after a failed first sync is not INITIAL either.  So the old
+ * test of the state passed in that window, and under load (the store
+ * read waits for a busy thread) `rooms` answered an empty list again.
+ * The committed token is the fact: it is set from the store when the
+ * rooms were loaded from it, or by the first batch once its rooms are
+ * in, and by nothing else.  The channel always syncs with v2
+ * (connect_step_client()); another provider is judged by its state.
  */
 static MatrixClient *
 tool_call_client(ToolCall *call)
 {
     MatrixClient *client = lc_matrix_glib_channel_get_client(call->self);
+    MatrixSyncProvider *provider;
     MatrixSyncState state;
 
     if (client == NULL) {
@@ -251,8 +263,11 @@ tool_call_client(ToolCall *call)
         return NULL;
     }
     state = matrix_client_get_sync_state(client);
+    provider = matrix_client_get_sync_provider(client);
     if (state == MATRIX_SYNC_STATE_STOPPED ||
-        state == MATRIX_SYNC_STATE_INITIAL) {
+        state == MATRIX_SYNC_STATE_INITIAL ||
+        (MATRIX_IS_SYNC_V2(provider) &&
+         matrix_sync_v2_get_since(MATRIX_SYNC_V2(provider)) == NULL)) {
         tool_call_failf(call, LC_MATRIX_TOOLS_ERROR_NOT_CONNECTED,
                         "the Matrix channel has not finished its first "
                         "sync");

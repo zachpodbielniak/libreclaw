@@ -326,7 +326,7 @@ State events, reactions, redacted events and the agent's own sends still in flig
 |-----------------+---------|
 | =unsupported=   | The agent has no Matrix channel on the matrix-glib backend (and did not list the feature). |
 | =invalid=       | An unknown =action=, or a missing, malformed or out-of-range member: a =room= that is not an id, alias or user id, a bad event id, too many mentions, a =limit= over 50, a relative =root= or a =root= of =/=, both or neither of =mxc= and =event_id=. |
-| =not_connected= | The Matrix channel is not connected, or has not finished its first sync (it knows no rooms yet; ask again). |
+| =not_connected= | The Matrix channel is not connected, or has not finished its first sync --- including one that failed and is being retried (it knows no rooms yet; ask again). |
 | =unknown_room=  | A room id the account never saw, or an alias nothing has. |
 | =not_joined=    | A room the account knows but has not joined (invited, left). |
 | =no_dm=         | A user id with no direct chat, and =create_dm= was not =true=. |

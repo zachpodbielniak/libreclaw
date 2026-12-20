@@ -922,18 +922,58 @@ fx_bot(
     return fx->bot;
 }
 
-/* Connects and waits for the initial sync to be over. */
+/* Counts the sync batches the bot's provider finished. */
+static void
+on_batch(
+    MatrixSyncProvider *provider,
+    gboolean            initial,
+    gpointer            user_data
+){
+    (void)provider;
+    (void)initial;
+    (*(guint *)user_data)++;
+}
+
+/* Whether the bot's client holds a committed sync position: the first
+ * batch (or the stored one) is in, and so are its rooms. */
+static gboolean
+bot_has_synced(Fx *fx)
+{
+    MatrixSyncProvider *provider = matrix_client_get_sync_provider(
+        lc_matrix_glib_channel_get_client(fx->bot));
+
+    return matrix_sync_v2_get_since(MATRIX_SYNC_V2(provider)) != NULL;
+}
+
+/*
+ * Connects and waits for the initial sync to be over, then for one more
+ * batch, so everything before now is history.  Both are waited for as
+ * events, never as time (VENTURE #842): this used to wait for the sync
+ * state to read SYNCING and then pump for 100 ms.  matrix-glib reports
+ * SYNCING the moment the provider starts, before the first sync, so the
+ * whole wait was the 100 ms -- enough at rest, and not under load, where
+ * a test then sent into a room the bot did not know yet and waited the
+ * full WAIT_MS for a request that was never going to be made.
+ */
 static void
 fx_connect(Fx *fx)
 {
+    MatrixSyncProvider *provider;
+    guint batches = 0;
+    guint after;
+    gulong id;
+
     lc_channel_connect_async(LC_CHANNEL(fx->bot), NULL, on_connected, fx);
     PUMP_UNTIL(fx->connected || fx->connect_error != NULL);
     g_assert_no_error(fx->connect_error);
-    PUMP_UNTIL(matrix_client_get_sync_state(
-                   lc_matrix_glib_channel_get_client(fx->bot)) ==
-               MATRIX_SYNC_STATE_SYNCING);
-    /* One more batch, so everything before now is history. */
-    pump_for(100);
+    provider = matrix_client_get_sync_provider(
+        lc_matrix_glib_channel_get_client(fx->bot));
+    id = g_signal_connect(provider, "synced", G_CALLBACK(on_batch),
+                          &batches);
+    PUMP_UNTIL(bot_has_synced(fx));
+    after = batches;
+    PUMP_UNTIL(batches > after);
+    g_signal_handler_disconnect(provider, id);
 }
 
 static LcInboundMessage *
@@ -9991,6 +10031,60 @@ test_tool_not_connected(void)
     fx_free(fx);
 }
 
+/* GET /sync, failing: the first sync never lands. */
+static void
+h_sync_fail(
+    MockHomeserver    *mock,
+    SoupServerMessage *msg,
+    const MockRequest *request,
+    gpointer           user_data
+){
+    (void)mock;
+    (void)request;
+    (void)user_data;
+    reply_json(msg, 500, "{\"errcode\":\"M_UNKNOWN\"}");
+}
+
+/*
+ * Connected, but the first sync has not landed (VENTURE #842): the
+ * client knows no rooms, so `rooms` is not_connected, never an empty
+ * list read as a fact about the account.  Here the first sync failed
+ * and the provider is backing off.  The old check refused only STOPPED
+ * and INITIAL, so BACKOFF went through -- as did the SYNCING matrix-glib
+ * reports from the moment it starts until it has read its stored
+ * position, which under load lasted long enough for a call to land in
+ * it.  The answer once a batch is in is agent-wires-them's.
+ */
+static void
+test_tool_before_first_sync(void)
+{
+    Fx *fx = fx_new();
+    MatrixClient *client;
+    Link *link;
+
+    plain_room(fx, ROOM, PLAIN_MEMBERS, PLAIN_NAMES);
+    mock_homeserver_add_handler(fx->server->mock, "GET",
+                                "/_matrix/client/v3/sync", h_sync_fail, fx);
+    fx_bot(fx, FALSE);
+    lc_channel_connect_async(LC_CHANNEL(fx->bot), NULL, on_connected, fx);
+    PUMP_UNTIL(fx->connected || fx->connect_error != NULL);
+    g_assert_no_error(fx->connect_error);
+    client = lc_matrix_glib_channel_get_client(fx->bot);
+    /* Backing off for a minute after the next failure, so the call
+     * below lands in BACKOFF rather than in a retry's INITIAL. */
+    g_object_set(matrix_client_get_sync_provider(client), "backoff-ms",
+                 (guint)MATRIX_SYNC_V2_MAX_BACKOFF_MS, NULL);
+    PUMP_UNTIL(matrix_client_get_sync_state(client) ==
+               MATRIX_SYNC_STATE_BACKOFF);
+    g_assert_false(bot_has_synced(fx));
+
+    link = link_new(fx);
+    assert_refused(tool(link, "{\"action\":\"rooms\"}"), "not_connected");
+
+    link_free(link);
+    fx_free(fx);
+}
+
 /*
  * The libreclaw executable this test binary was built with: beside
  * tests/, in the same build type (LC_TEST_LIBRECLAW overrides).  Never
@@ -10373,6 +10467,8 @@ main(int argc, char *argv[])
                     test_send_room_encrypted_mid_upload);
     g_test_add_func("/mg-channel/tools/not-connected",
                     test_tool_not_connected);
+    g_test_add_func("/mg-channel/tools/before-first-sync",
+                    test_tool_before_first_sync);
     g_test_add_data_func("/mg-channel/tools/agent-wires-them/matrix-glib",
                          "matrix-glib", test_tool_agent_wires_them);
     g_test_add_data_func("/mg-channel/tools/agent-wires-them/libsoup",
