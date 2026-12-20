@@ -4260,11 +4260,38 @@ origin_is_local(const gchar *origin)
 /* ------------------------------------------------------------------ */
 
 static void
+handle_api_v1_dispatch(SoupServer        *server,
+                       SoupServerMessage *msg,
+                       const char        *path,
+                       GHashTable        *query,
+                       gpointer           user_data);
+
+/*
+ * A SoupServer handler runs from a socket source on the app's context
+ * with nothing pushed, so what the request starts (a turn's GTask, an
+ * lc_ timer) would report to the global default under an embedded host
+ * on its own context (VENTURE #887).  The handler runs inside that
+ * context instead.
+ */
+static void
 handle_api_v1(SoupServer        *server,
               SoupServerMessage *msg,
               const char        *path,
               GHashTable        *query,
               gpointer           user_data)
+{
+    GMainContext *pushed = lc_source_enter_dispatch_context();
+
+    handle_api_v1_dispatch(server, msg, path, query, user_data);
+    lc_source_leave_dispatch_context(pushed);
+}
+
+static void
+handle_api_v1_dispatch(SoupServer        *server,
+                       SoupServerMessage *msg,
+                       const char        *path,
+                       GHashTable        *query,
+                       gpointer           user_data)
 {
     LcApiServer    *self = LC_API_SERVER(user_data);
     const gchar    *method;

@@ -4121,7 +4121,17 @@ on_config_file_changed(
         return;
     }
 
-    apply_config_reload(self);
+    /*
+     * A monitor emits with nothing pushed: the heartbeat and the cron
+     * restart the reload attaches went to the global default under an
+     * embedded host on its own context (VENTURE #887).
+     */
+    {
+        GMainContext *pushed = lc_source_enter_dispatch_context();
+
+        apply_config_reload(self);
+        lc_source_leave_dispatch_context(pushed);
+    }
 }
 
 /*

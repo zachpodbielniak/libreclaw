@@ -14,6 +14,7 @@
 #include <libsoup/soup.h>
 #include <yaml-glib.h>
 #include <string.h>
+#include "util/lc-source.h"
 
 /* ------------------------------------------------------------------ */
 /* Token entry — one named bearer token                                */
@@ -468,7 +469,37 @@ endpoint_auth_done(
 }
 
 static void
+on_http_request_dispatch(
+    SoupServer        *server,
+    SoupServerMessage *msg,
+    const char        *path,
+    GHashTable        *query,
+    gpointer           user_data
+);
+
+/*
+ * A SoupServer handler runs from a socket source on the app's context
+ * with nothing pushed, so what the request starts (a turn's GTask, an
+ * lc_ timer) would report to the global default under an embedded host
+ * on its own context (VENTURE #887).  The handler runs inside that
+ * context instead.
+ */
+static void
 on_http_request(
+    SoupServer        *server,
+    SoupServerMessage *msg,
+    const char        *path,
+    GHashTable        *query,
+    gpointer           user_data
+){
+    GMainContext *pushed = lc_source_enter_dispatch_context();
+
+    on_http_request_dispatch(server, msg, path, query, user_data);
+    lc_source_leave_dispatch_context(pushed);
+}
+
+static void
+on_http_request_dispatch(
     SoupServer        *server,
     SoupServerMessage *msg,
     const char        *path,

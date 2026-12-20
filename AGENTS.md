@@ -187,7 +187,13 @@ logged, and every one of them was correct read on its own.
 
 Use `lc_timeout_add_seconds()` / `lc_timeout_add()` / `lc_idle_add()` from
 `util/lc-source.h`: they read the thread-default **in the function that
-attaches the source**. Removal goes through `lc_source_remove()`, because
+attaches the source** -- and, with nothing pushed, the context of the
+source being dispatched, running their own callbacks with it pushed
+(VENTURE #887: dispatching a source pushes nothing, so work scheduled
+from any callback went to the global default).  A callback from a
+source they did not attach (a file monitor, a SoupServer handler)
+brackets itself with `lc_source_enter_dispatch_context()` /
+`lc_source_leave_dispatch_context()`.  Removal goes through `lc_source_remove()`, because
 what they return is a token of ours — GLib ids are per context and every
 context starts at 1, so `g_source_remove()` on one either criticals or
 destroys an unrelated source. `tests/test-source-helpers.sh` fails the

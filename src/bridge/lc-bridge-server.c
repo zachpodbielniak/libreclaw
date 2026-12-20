@@ -18,6 +18,7 @@
 #include <libsoup/soup.h>
 #include <string.h>
 #include <yaml-glib.h>
+#include "util/lc-source.h"
 
 /* Forward-decl from lc-api-server (we only need the function ptr,
  * not the GObject struct — it lets us reuse the existing key loader
@@ -117,11 +118,38 @@ extract_bearer (SoupServerMessage *msg)
 /* ── upgrade handler ──────────────────────────────────────────────── */
 
 static void
+on_ws_connection_dispatch (SoupServer              *server,
+                           SoupServerMessage       *msg,
+                           const char              *path,
+                           SoupWebsocketConnection *connection,
+                           gpointer                 user_data);
+
+/*
+ * A SoupServer handler runs from a socket source on the app's context
+ * with nothing pushed, so what the request starts (a turn's GTask, an
+ * lc_ timer) would report to the global default under an embedded host
+ * on its own context (VENTURE #887).  The handler runs inside that
+ * context instead.
+ */
+static void
 on_ws_connection (SoupServer              *server,
                   SoupServerMessage       *msg,
                   const char              *path,
                   SoupWebsocketConnection *connection,
                   gpointer                 user_data)
+{
+    GMainContext *pushed = lc_source_enter_dispatch_context();
+
+    on_ws_connection_dispatch(server, msg, path, connection, user_data);
+    lc_source_leave_dispatch_context(pushed);
+}
+
+static void
+on_ws_connection_dispatch (SoupServer              *server,
+                           SoupServerMessage       *msg,
+                           const char              *path,
+                           SoupWebsocketConnection *connection,
+                           gpointer                 user_data)
 {
     LcBridgeServer *self = user_data;
     g_autofree gchar *bid = NULL;

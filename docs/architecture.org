@@ -533,6 +533,20 @@ from =util/lc-source.h=. They read the thread-default *in the function
 that attaches the source*, which is the one place that cannot forget it;
 with nothing pushed they behave exactly as the GLib originals.
 
+*Inside a callback nothing is pushed either* (since 0.45.2, VENTURE
+#887). Dispatching a source does not push its context, so a timer, an
+idle, a file monitor's =::changed= or a SoupServer handler on an
+embedded host's private context sees no thread-default, and whatever it
+scheduled went to the global default: the reconnect the matrix sync
+watchdog arms, the cron restart and heartbeat after a config reload, a
+cron-started turn's completion. So the helpers fall back to the context
+of the source being dispatched when nothing is pushed, and run their own
+callbacks with that context pushed, so a =g_task_new()= or =*_async()=
+call inside reports there too. A callback reached from a source they did
+not attach --- the config and skills file monitors, the API, webhook,
+bridge and dashboard servers' handlers --- brackets its work with
+=lc_source_enter_dispatch_context()= / =lc_source_leave_dispatch_context()=.
+
 Removal has to match. They return a token of their own, not a GLib
 source id, and it must go to =lc_source_remove()=. GLib ids are
 allocated per context and every context starts at 1, so

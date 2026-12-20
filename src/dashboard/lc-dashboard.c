@@ -15,6 +15,7 @@
 #include <libsoup/soup.h>
 #include <json-glib/json-glib.h>
 #include <string.h>
+#include "util/lc-source.h"
 
 /* ------------------------------------------------------------------ */
 /* Private instance structure                                          */
@@ -2238,15 +2239,41 @@ lc_dashboard_set_visualizer_path(LcDashboard *self,
  * path, not of every prefix, so one early handler at "/" guarded the
  * root page and nothing else; each route needs its own.
  */
+/* A route's handler, run inside the app's context (VENTURE #887). */
+typedef struct {
+    SoupServerCallback  callback;
+    LcDashboard        *self;      /* borrowed: the server dies first */
+} DashRoute;
+
+static void
+dash_route_dispatch(
+    SoupServer        *server,
+    SoupServerMessage *msg,
+    const char        *path,
+    GHashTable        *query,
+    gpointer           user_data
+){
+    DashRoute    *route = user_data;
+    GMainContext *pushed = lc_source_enter_dispatch_context();
+
+    route->callback(server, msg, path, query, route->self);
+    lc_source_leave_dispatch_context(pushed);
+}
+
 static void
 dash_route(
     LcDashboard          *self,
     const gchar          *path,
     SoupServerCallback    callback
 ){
+    DashRoute *route = g_new0(DashRoute, 1);
+
+    route->callback = callback;
+    route->self     = self;
     soup_server_add_early_handler(self->server, path, dashboard_early, self,
                                   NULL);
-    soup_server_add_handler(self->server, path, callback, self, NULL);
+    soup_server_add_handler(self->server, path, dash_route_dispatch, route,
+                            g_free);
 }
 
 gboolean

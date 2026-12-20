@@ -10,6 +10,7 @@
 #include "libreclaw.h"
 
 #include <string.h>
+#include "util/lc-source.h"
 
 /* ------------------------------------------------------------------ */
 /* Private instance structure                                          */
@@ -81,15 +82,24 @@ on_skills_dir_changed(
         event_type == G_FILE_MONITOR_EVENT_CHANGES_DONE_HINT)
     {
         g_autofree gchar *path = g_file_get_path(file);
+        GMainContext     *pushed;
 
         g_info("Skills directory changed (%s), rescanning...",
                path ? path : "(unknown)");
+
+        /*
+         * A monitor emits from a source on its context with nothing
+         * pushed: the scan's GTask would report to the global default
+         * under an embedded host on its own context (VENTURE #887).
+         */
+        pushed = lc_source_enter_dispatch_context();
         {
             GTask *task;
             task = g_task_new(self, NULL, skill_scan_done, NULL);
             g_task_run_in_thread(task, skill_scan_thread);
             g_object_unref(task);
         }
+        lc_source_leave_dispatch_context(pushed);
     }
 }
 

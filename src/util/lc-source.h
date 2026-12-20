@@ -50,7 +50,9 @@ G_BEGIN_DECLS
  * @data: user data for @function
  *
  * As g_timeout_add_seconds(), but attached to the thread-default main
- * context rather than to the global default.
+ * context rather than to the global default -- or, with none pushed,
+ * to the context of the source being dispatched, and @function runs
+ * with its context pushed (see lc_source_enter_dispatch_context()).
  *
  * Returns: a token for lc_source_remove(); not a GLib source id
  */
@@ -111,5 +113,30 @@ guint lc_idle_add(GSourceFunc function, gpointer data);
  * Returns: %TRUE if a source was found and destroyed
  */
 gboolean lc_source_remove(guint source_id);
+
+/**
+ * lc_source_enter_dispatch_context:
+ *
+ * Pushes, as thread-default, the context of the source this thread is
+ * dispatching, when nothing is pushed and that context is not the
+ * global default (VENTURE #887).  For a callback reached from a source
+ * the lc_ helpers did not attach -- a GFileMonitor's ::changed, a
+ * SoupServer handler -- so that what it starts (an lc_ timer, a
+ * g_task_new(), an *_async() call) reports to the loop it is running
+ * on, not to the global default.  The lc_ helpers' own callbacks need
+ * nothing: they run inside it already.
+ *
+ * Returns: (nullable) (transfer none): the context pushed, for
+ *   lc_source_leave_dispatch_context(); %NULL when nothing was
+ */
+GMainContext *lc_source_enter_dispatch_context(void);
+
+/**
+ * lc_source_leave_dispatch_context:
+ * @pushed: (nullable): what lc_source_enter_dispatch_context() returned
+ *
+ * Pops what lc_source_enter_dispatch_context() pushed, if anything.
+ */
+void lc_source_leave_dispatch_context(GMainContext *pushed);
 
 G_END_DECLS

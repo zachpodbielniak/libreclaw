@@ -175,6 +175,110 @@ test_two_contexts_reuse_an_id(void)
     lc_source_remove(id_second);
 }
 
+/* ── VENTURE #887: work scheduled from inside a callback ─────────── */
+
+static GMainContext *seen_task_context;
+
+/* A timer's callback that schedules more: an lc_ timer and a GTask. */
+static gboolean
+schedule_more(gpointer data)
+{
+    GTask *task;
+
+    (void)data;
+
+    lc_timeout_add(1, count_one, NULL);
+
+    task = g_task_new(NULL, NULL, NULL, NULL);
+    seen_task_context = g_task_get_context(task);
+    g_object_unref(task);
+    return G_SOURCE_REMOVE;
+}
+
+/*
+ * A source is attached while the app's context is pushed, as at
+ * lc_app_start_embedded(), and dispatched later by a host driving that
+ * context without a push -- which is what a GMainLoop does.  What its
+ * callback schedules used to read a NULL thread-default and land on the
+ * global default: never fired, with the private context idle.
+ */
+static void
+test_scheduled_from_a_callback_stays_on_its_context(void)
+{
+    g_autoptr(GMainContext) private_context = g_main_context_new();
+    guint id;
+    guint i;
+
+    fired = 0;
+    seen_task_context = NULL;
+
+    g_main_context_push_thread_default(private_context);
+    id = lc_timeout_add(1, schedule_more, NULL);
+    g_main_context_pop_thread_default(private_context);
+
+    /* the host: iterates, pushes nothing */
+    for (i = 0; i < 500 && fired == 0; i++) {
+        g_main_context_iteration(private_context, FALSE);
+        g_usleep(1000);
+    }
+
+    g_assert_cmpuint(fired, ==, 1);
+    g_assert_true(seen_task_context == private_context);
+    g_assert_false(g_main_context_pending(NULL));
+
+    lc_source_remove(id);
+}
+
+static GMainContext *entered_context;
+
+/* A plain GLib source's callback, as a file monitor or a socket's is. */
+static gboolean
+foreign_callback(gpointer data)
+{
+    GMainContext *pushed;
+
+    (void)data;
+
+    lc_idle_add(count_one, NULL);
+
+    pushed = lc_source_enter_dispatch_context();
+    entered_context = g_main_context_get_thread_default();
+    lc_source_leave_dispatch_context(pushed);
+    return G_SOURCE_REMOVE;
+}
+
+/*
+ * A callback from a source the helpers did not attach (GFileMonitor's
+ * ::changed, a SoupServer handler) still schedules onto the context it
+ * is dispatched from, and lc_source_enter_dispatch_context() pushes
+ * that context for the GTasks it starts.
+ */
+static void
+test_a_foreign_callback_finds_its_context(void)
+{
+    g_autoptr(GMainContext) private_context = g_main_context_new();
+    GSource *source;
+    guint i;
+
+    fired = 0;
+    entered_context = NULL;
+
+    source = g_idle_source_new();
+    g_source_set_callback(source, foreign_callback, NULL, NULL);
+    g_source_attach(source, private_context);
+    g_source_unref(source);
+
+    for (i = 0; i < 500 && fired == 0; i++) {
+        g_main_context_iteration(private_context, FALSE);
+        g_usleep(1000);
+    }
+
+    g_assert_cmpuint(fired, ==, 1);
+    g_assert_true(entered_context == private_context);
+    g_assert_null(g_main_context_get_thread_default());
+    g_assert_false(g_main_context_pending(NULL));
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -190,6 +294,10 @@ main(int argc, char *argv[])
                     test_removal_finds_the_right_context);
     g_test_add_func("/source-context/two-contexts-reuse-an-id",
                     test_two_contexts_reuse_an_id);
+    g_test_add_func("/source-context/scheduled-from-a-callback",
+                    test_scheduled_from_a_callback_stays_on_its_context);
+    g_test_add_func("/source-context/foreign-callback-finds-its-context",
+                    test_a_foreign_callback_finds_its_context);
 
     return g_test_run();
 }

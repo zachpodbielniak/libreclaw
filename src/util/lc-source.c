@@ -25,6 +25,90 @@ static GHashTable *live_sources;      /* token -> GSource* (owned) */
 static guint       next_token = 1;
 static GMutex      source_lock;
 
+/*
+ * The loop the calling code is running on (VENTURE #887).
+ *
+ * The thread-default when one is pushed.  Otherwise, inside a dispatch,
+ * the context of the source being dispatched: dispatching a source does
+ * not push its context, so a timer, an idle, a file monitor or a socket
+ * callback on an embedded host's private context sees no thread-default
+ * at all, and reading only that sent every source it attached to the
+ * global default -- a loop nobody runs there.  The matrix watchdog's
+ * reconnect, the cron restart after a config reload and a cron-started
+ * turn's completion all went that way.
+ */
+static GMainContext *
+running_context(void)
+{
+    GMainContext *context = g_main_context_get_thread_default();
+    GSource      *current;
+
+    if (context != NULL)
+        return context;
+
+    current = g_main_current_source();
+    if (current != NULL && !g_source_is_destroyed(current))
+        return g_source_get_context(current);
+    return NULL;
+}
+
+GMainContext *
+lc_source_enter_dispatch_context(void)
+{
+    GMainContext *context;
+
+    if (g_main_context_get_thread_default() != NULL)
+        return NULL;
+
+    context = running_context();
+    if (context == NULL || context == g_main_context_default())
+        return NULL;
+
+    g_main_context_push_thread_default(context);
+    return context;
+}
+
+void
+lc_source_leave_dispatch_context(GMainContext *pushed)
+{
+    if (pushed != NULL)
+        g_main_context_pop_thread_default(pushed);
+}
+
+/*
+ * The callback as the caller gave it, run with the source's own context
+ * pushed as thread-default, so whatever it starts -- another lc_ timer,
+ * a g_task_new(), an *_async() call -- reports to the same loop.
+ */
+typedef struct {
+    GSourceFunc    function;
+    gpointer       data;
+    GDestroyNotify notify;
+} Trampoline;
+
+static void
+trampoline_free(gpointer data)
+{
+    Trampoline *t = data;
+
+    if (t->notify != NULL)
+        t->notify(t->data);
+    g_free(t);
+}
+
+static gboolean
+trampoline_dispatch(gpointer data)
+{
+    Trampoline   *t = data;
+    GMainContext *pushed;
+    gboolean      again;
+
+    pushed = lc_source_enter_dispatch_context();
+    again = t->function(t->data);
+    lc_source_leave_dispatch_context(pushed);
+    return again;
+}
+
 static guint
 attach(GSource *source, GSourceFunc function, gpointer data,
        GDestroyNotify notify, gint priority)
@@ -35,13 +119,18 @@ attach(GSource *source, GSourceFunc function, gpointer data,
      * times; the function that attaches the source is the one place
      * that cannot forget.
      */
-    GMainContext *context = g_main_context_get_thread_default();
+    GMainContext *context = running_context();
+    Trampoline   *t;
     guint token;
 
     if (priority != G_PRIORITY_DEFAULT)
         g_source_set_priority(source, priority);
 
-    g_source_set_callback(source, function, data, notify);
+    t = g_new0(Trampoline, 1);
+    t->function = function;
+    t->data     = data;
+    t->notify   = notify;
+    g_source_set_callback(source, trampoline_dispatch, t, trampoline_free);
     g_source_attach(source, context);
 
     g_mutex_lock(&source_lock);
