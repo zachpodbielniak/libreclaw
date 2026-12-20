@@ -12,6 +12,8 @@
  */
 
 #include "libreclaw.h"
+#include "api/lc-api-key-private.h"
+#include "util/lc-secret.h"
 
 #include <libsoup/soup.h>
 #include <string.h>
@@ -36,27 +38,65 @@ struct _LcBridgeServer
     guint                 max_connections;
     guint                 active_connections;
     guint64               next_bridge_seq;
+    LcApiRateLimiter     *rate_limiter;        /* owned (#799) */
 };
 
 G_DEFINE_TYPE (LcBridgeServer, lc_bridge_server, G_TYPE_OBJECT)
 
 /* ── auth ─────────────────────────────────────────────────────────── */
 
+/*
+ * auth_lookup:
+ *
+ * The key @bearer names, compared in constant time against every key
+ * (VENTURE #799: strcmp() stopped at the first differing byte, which
+ * times how much of a key the caller already has).  An expired key is
+ * no key.
+ */
 static LcApiKey *
 auth_lookup (LcBridgeServer *self, const gchar *bearer)
 {
+    LcApiKey *found = NULL;
     guint i;
 
-    if (bearer == NULL || self->api_keys == NULL)
+    if (bearer == NULL || bearer[0] == '\0' || self->api_keys == NULL)
         return NULL;
     for (i = 0; i < self->api_keys->len; i++)
     {
         LcApiKey *k = g_ptr_array_index (self->api_keys, i);
-        const gchar *key_str = lc_api_key_get_key (k);
-        if (key_str != NULL && strcmp (key_str, bearer) == 0)
-            return k;
+
+        if (lc_secret_equals (lc_api_key_get_key (k), bearer) &&
+            found == NULL)
+            found = k;
     }
-    return NULL;
+    if (found != NULL && lc_api_key_is_expired (found, 0))
+        return NULL;
+    return found;
+}
+
+/*
+ * A bridge's channel has gone: count it out, and take it out of the
+ * channel manager and the tool registry.  The counter was incremented
+ * on every accept and decremented never, so after max_connections
+ * connects in the daemon's life every bridge was refused; and a dead
+ * channel stayed registered, its tools still offered.
+ */
+static void
+on_bridge_disconnected (LcBridge *bridge,
+                        gpointer  user_data)
+{
+    LcBridgeServer *self = user_data;
+    g_autoptr(LcBridgeChannel) hold = g_object_ref (LC_BRIDGE_CHANNEL (bridge));
+    g_autofree gchar *id = g_strdup (lc_channel_get_id (LC_CHANNEL (bridge)));
+
+    g_signal_handlers_disconnect_by_func (bridge, on_bridge_disconnected,
+                                          self);
+    if (self->active_connections > 0)
+        self->active_connections--;
+    if (self->registry != NULL)
+        lc_bridge_tool_registry_unregister_bridge (self->registry, bridge);
+    if (self->channel_manager != NULL)
+        lc_channel_manager_unregister (self->channel_manager, id);
 }
 
 static const gchar *
@@ -104,6 +144,23 @@ on_ws_connection (SoupServer              *server,
         return;
     }
 
+    /* The key's own limits, as the API server holds it to them (#799). */
+    if (!lc_api_key_allows_address (
+            key, soup_server_message_get_remote_address (msg)))
+    {
+        soup_websocket_connection_close (connection,
+                                          SOUP_WEBSOCKET_CLOSE_POLICY_VIOLATION,
+                                          "address not allowed for this key");
+        return;
+    }
+    if (!lc_api_rate_limiter_check (self->rate_limiter, key))
+    {
+        soup_websocket_connection_close (connection,
+                                          SOUP_WEBSOCKET_CLOSE_POLICY_VIOLATION,
+                                          "rate limit exceeded");
+        return;
+    }
+
     if (self->max_connections > 0
         && self->active_connections >= self->max_connections)
     {
@@ -128,6 +185,8 @@ on_ws_connection (SoupServer              *server,
                                                   LC_BRIDGE (ch));
 
     self->active_connections++;
+    g_signal_connect_object (ch, "disconnected",
+                             G_CALLBACK (on_bridge_disconnected), self, 0);
     lc_bridge_channel_start (ch);
 
     /* The channel manager and registry now hold refs (channel manager
@@ -453,6 +512,7 @@ lc_bridge_server_finalize (GObject *object)
         soup_server_disconnect (self->server);
     g_clear_object (&self->server);
     g_clear_pointer (&self->api_keys, g_ptr_array_unref);
+    g_clear_pointer (&self->rate_limiter, lc_api_rate_limiter_free);
     g_free (self->path);
     g_free (self->agent_name);
     G_OBJECT_CLASS (lc_bridge_server_parent_class)->finalize (object);
@@ -471,4 +531,5 @@ lc_bridge_server_init (LcBridgeServer *self)
     self->path             = g_strdup ("/api/v1/bridge");
     self->max_connections  = 0;
     self->next_bridge_seq  = 1;
+    self->rate_limiter     = lc_api_rate_limiter_new ();
 }

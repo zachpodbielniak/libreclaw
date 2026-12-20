@@ -521,7 +521,9 @@ The server side (=LcBridgeChannel=) therefore initializes each endpoint the firs
 A bridge client that is not =LcBridgeClient= --- a hand-rolled one --- needs nothing new: the handshake arrives as ordinary =mcp.request= / =mcp.notify= frames for its MCP server to answer.
 
 *** Authentication
-Bearer token on the WSS upgrade =Authorization= header, validated against an =LcApiKey= set installed on the bridge server. Keys need the *=bridge=* scope. The existing per-key rate limit and IP allowlist that the REST API uses are also honoured.
+Bearer token on the WSS upgrade =Authorization= header, validated against an =LcApiKey= set installed on the bridge server. Keys need the *=bridge=* scope. The key is compared in constant time, and is held to the same limits as on the REST API, through the same code (=lc-api-key-private.h=): an expired key is refused, =allowed_ips= is checked against the connecting address, and =rate_limit= counts connection attempts per key.  A refused bridge is closed with =POLICY_VIOLATION= and a reason.
+
+Before 0.45.0 (VENTURE #799) this paragraph said the limits were honoured and none was: the bridge compared keys with =strcmp()=, accepted an =allowed_ips= key from any address, and ignored expiry and =rate_limit=.  Its connection counter also only ever went up, so after =max_connections= bridges in the daemon's life every later one was refused; and a bridge that disconnected stayed registered as a channel with its tools still listed.  Now a disconnect counts the bridge out and unregisters its channel and its tools.
 
 ** Components
 | Type                              | Role                                                                                     | File                                   |

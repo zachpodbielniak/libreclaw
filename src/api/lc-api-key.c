@@ -8,6 +8,7 @@
  */
 
 #include "libreclaw.h"
+#include "api/lc-api-key-private.h"
 
 struct _LcApiKey {
     gchar  *name;
@@ -177,6 +178,187 @@ lc_api_key_has_scope(const LcApiKey *ak, const gchar *scope)
         {
             return TRUE;
         }
+    }
+
+    return FALSE;
+}
+
+/* ------------------------------------------------------------------ */
+/* Rate-limit bucket                                                   */
+/* ------------------------------------------------------------------ */
+
+typedef struct {
+    gint64  window_start;    /* monotonic seconds */
+    guint   count;           /* requests in current window */
+    guint   limit;           /* max per window */
+    guint   window_seconds;  /* window duration */
+} RateBucket;
+
+static RateBucket *
+rate_bucket_new(guint limit, guint window_seconds)
+{
+    RateBucket *b;
+
+    b = g_slice_new0(RateBucket);
+    b->limit          = limit;
+    b->window_seconds = window_seconds;
+    b->window_start   = g_get_monotonic_time() / G_USEC_PER_SEC;
+    b->count          = 0;
+
+    return b;
+}
+
+static void
+rate_bucket_free(gpointer p)
+{
+    if (p != NULL)
+        g_slice_free(RateBucket, p);
+}
+
+/* Returns TRUE if the request is allowed. */
+static gboolean
+rate_bucket_check(RateBucket *b)
+{
+    gint64 now;
+
+    now = g_get_monotonic_time() / G_USEC_PER_SEC;
+
+    /* Reset window if expired */
+    if (now - b->window_start >= (gint64)b->window_seconds) {
+        b->window_start = now;
+        b->count = 0;
+    }
+
+    if (b->count >= b->limit)
+        return FALSE;
+
+    b->count++;
+    return TRUE;
+}
+
+/* Parse "60/min" or "1000/hour" → (limit, window_seconds). */
+static gboolean
+parse_rate_limit(const gchar *spec, guint *out_limit, guint *out_window)
+{
+    gchar **parts;
+    gboolean ok = FALSE;
+
+    if (spec == NULL || spec[0] == '\0')
+        return FALSE;
+
+    parts = g_strsplit(spec, "/", 2);
+    if (parts[0] != NULL && parts[1] != NULL) {
+        gint64 n;
+
+        n = g_ascii_strtoll(parts[0], NULL, 10);
+        if (n > 0) {
+            *out_limit = (guint)n;
+            if (g_str_equal(parts[1], "min")) {
+                *out_window = 60;
+                ok = TRUE;
+            } else if (g_str_equal(parts[1], "hour")) {
+                *out_window = 3600;
+                ok = TRUE;
+            } else if (g_str_equal(parts[1], "sec")) {
+                *out_window = 1;
+                ok = TRUE;
+            }
+        }
+    }
+    g_strfreev(parts);
+    return ok;
+}
+
+/* ------------------------------------------------------------------ */
+/* Shared key checks (VENTURE #799)                                    */
+/*                                                                     */
+/* The API server enforced allowed_ips and rate_limit; the bridge read */
+/* the same keys and enforced neither, so a key limited to one address */
+/* was accepted from anywhere on the bridge.  One copy, here.          */
+/* ------------------------------------------------------------------ */
+
+struct _LcApiRateLimiter {
+    GHashTable *buckets;   /* key name -> RateBucket* */
+};
+
+LcApiRateLimiter *
+lc_api_rate_limiter_new(void)
+{
+    LcApiRateLimiter *self = g_new0(LcApiRateLimiter, 1);
+
+    self->buckets = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
+                                          rate_bucket_free);
+    return self;
+}
+
+void
+lc_api_rate_limiter_free(LcApiRateLimiter *self)
+{
+    if (self == NULL)
+        return;
+    g_hash_table_unref(self->buckets);
+    g_free(self);
+}
+
+gboolean
+lc_api_rate_limiter_check(
+    LcApiRateLimiter *self,
+    const LcApiKey   *ak
+){
+    const gchar *spec;
+    const gchar *name;
+    RateBucket  *bucket;
+
+    g_return_val_if_fail(self != NULL, TRUE);
+    g_return_val_if_fail(ak != NULL, TRUE);
+
+    spec = lc_api_key_get_rate_limit(ak);
+    if (spec == NULL)
+        return TRUE;     /* no limit configured */
+
+    name = lc_api_key_get_name(ak);
+    bucket = (RateBucket *)g_hash_table_lookup(self->buckets, name);
+
+    if (bucket == NULL) {
+        guint limit, window;
+
+        if (!parse_rate_limit(spec, &limit, &window))
+            return TRUE;     /* unparseable = no limit */
+
+        bucket = rate_bucket_new(limit, window);
+        g_hash_table_insert(self->buckets, g_strdup(name), bucket);
+    }
+
+    return rate_bucket_check(bucket);
+}
+
+gboolean
+lc_api_key_allows_address(
+    const LcApiKey *ak,
+    GSocketAddress *remote
+){
+    GStrv         allowed;
+    GInetAddress *inet_addr;
+    guint         i;
+
+    g_return_val_if_fail(ak != NULL, FALSE);
+
+    allowed = lc_api_key_get_allowed_ips(ak);
+    if (allowed == NULL || allowed[0] == NULL)
+        return TRUE;     /* no allowlist = allow all */
+
+    if (remote == NULL || !G_IS_INET_SOCKET_ADDRESS(remote))
+        return FALSE;
+
+    inet_addr = g_inet_socket_address_get_address(
+        G_INET_SOCKET_ADDRESS(remote));
+
+    for (i = 0; allowed[i] != NULL; i++) {
+        g_autoptr(GInetAddressMask) mask = NULL;
+
+        mask = g_inet_address_mask_new_from_string(allowed[i], NULL);
+        if (mask != NULL && g_inet_address_mask_matches(mask, inet_addr))
+            return TRUE;
     }
 
     return FALSE;
