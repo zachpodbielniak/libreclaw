@@ -8,6 +8,9 @@
  */
 
 #include "libreclaw.h"
+#include "channel/lc-webhook-channel-private.h"
+
+#include <string.h>
 
 /* ================================================================== */
 /* LcWebhookTarget                                                     */
@@ -231,4 +234,55 @@ lc_webhook_endpoint_get_credentials_file(const LcWebhookEndpoint *ep)
 {
     g_return_val_if_fail(ep != NULL, NULL);
     return ep->credentials_file;
+}
+
+/* ================================================================== */
+/* shell_command (VENTURE #761)                                        */
+/* ================================================================== */
+
+/*
+ * lc_webhook_shell_prepare:
+ *
+ * See lc-webhook-channel-private.h.
+ *
+ * The body used to be spliced into the command text and the result run
+ * with `/bin/sh -c`, so an issue titled `$(curl x|sh)` ran as the agent,
+ * and the documented `cat <<EOF ... EOF` form expanded `$()` too.  And
+ * stdin was never piped, so the documented `jq ...` examples read the
+ * daemon's own stdin rather than the body.
+ */
+gchar *
+lc_webhook_shell_prepare(
+    const gchar         *cmd_template,
+    const gchar         *body,
+    const gchar         *endpoint_name,
+    GSubprocessLauncher *launcher
+){
+    g_auto(GStrv) parts = NULL;
+    gsize len;
+
+    g_return_val_if_fail(cmd_template != NULL, NULL);
+    g_return_val_if_fail(G_IS_SUBPROCESS_LAUNCHER(launcher), NULL);
+
+    if (body == NULL)
+        body = "";
+    len = strlen(body);
+
+    g_subprocess_launcher_setenv(launcher, "LC_WEBHOOK_ENDPOINT",
+                                 endpoint_name != NULL ? endpoint_name : "",
+                                 TRUE);
+    if (len <= LC_WEBHOOK_BODY_ENV_MAX) {
+        g_subprocess_launcher_setenv(launcher, "LC_WEBHOOK_BODY", body, TRUE);
+    } else {
+        /* Never an inherited value standing in for this body. */
+        g_subprocess_launcher_unsetenv(launcher, "LC_WEBHOOK_BODY");
+        if (strstr(cmd_template, "{{body}}") != NULL)
+            g_warning("Webhook '%s': the body (%" G_GSIZE_FORMAT " bytes) "
+                      "is too large for $LC_WEBHOOK_BODY, so {{body}} is "
+                      "empty; read it from stdin",
+                      endpoint_name != NULL ? endpoint_name : "?", len);
+    }
+
+    parts = g_strsplit(cmd_template, "{{body}}", -1);
+    return g_strjoinv("\"$LC_WEBHOOK_BODY\"", parts);
 }

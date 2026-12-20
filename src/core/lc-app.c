@@ -10,6 +10,7 @@
 #include "libreclaw.h"
 #include "util/lc-source.h"
 #include "util/lc-spawn.h"
+#include "channel/lc-webhook-channel-private.h"
 #include "session/lc-session-manager-private.h"
 #include "core/lc-message-private.h"
 #include "core/lc-app-private.h"
@@ -12278,14 +12279,15 @@ on_webhook_request_received(
             return;
         }
 
-        /* Replace {{body}} placeholder */
-        {
-            g_auto(GStrv) parts = g_strsplit(cmd_template, "{{body}}", -1);
-            cmd = g_strjoinv(body, parts);
-        }
-
+        /*
+         * The body on stdin and in $LC_WEBHOOK_BODY, never in the
+         * command text (#761): it was spliced in unquoted and run with
+         * sh -c, so a request body was code.
+         */
         launcher = g_subprocess_launcher_new(
+            G_SUBPROCESS_FLAGS_STDIN_PIPE |
             G_SUBPROCESS_FLAGS_STDOUT_PIPE | G_SUBPROCESS_FLAGS_STDERR_MERGE);
+        cmd = lc_webhook_shell_prepare(cmd_template, body, name, launcher);
 
         /* Use agent workspace as cwd if available */
         {
@@ -12298,7 +12300,7 @@ on_webhook_request_received(
         /* Forked on a worker, not in the request handler (#596). */
         lc_spawn_communicate_utf8_async(launcher, 0,
             (const gchar * const[]){ "/bin/sh", "-c", cmd, NULL },
-            NULL,
+            body,
             on_webhook_shell_finish,
             on_webhook_shell_spawn_failed,
             data);

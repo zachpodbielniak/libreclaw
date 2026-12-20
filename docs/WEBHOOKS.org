@@ -71,6 +71,14 @@ Output in Matrix: =Deployment started on prod-db-01=
 *** Shell Command Mode
 Pass the request body through a shell command, send the stdout.
 
+The command runs as =/bin/sh -c COMMAND= in the agent's workspace.  Since 0.45.0 (VENTURE #761) the body is *data*, never part of the command text:
+
+- it is on the command's *stdin*, whatever its size, so =jq=, =head= and friends read it directly;
+- it is in =$LC_WEBHOOK_BODY= when it is at most 96 KiB (Linux refuses a larger environment string; a larger body is on stdin only), and =$LC_WEBHOOK_ENDPOINT= names the endpoint;
+- a ={{body}}= in the command becomes ="$LC_WEBHOOK_BODY"=, one quoted shell word that the shell expands without parsing it again.
+
+Before 0.45.0 ={{body}}= was pasted into the command text unquoted, so a request body containing =$(...)=, backquotes or =;= --- an issue title, a commit message --- ran as the agent; and stdin was never connected, so the =jq= examples below read the daemon's own stdin.  Write new commands to read stdin, and keep =$LC_WEBHOOK_BODY= in double quotes.
+
 *Use cases:*
 
 - Parse JSON and extract fields
@@ -423,16 +431,18 @@ Content-Type: text/plain (or application/json)
 - =500=: Internal error → ={"error":"..."}=
 
 *** Placeholder Substitution
-Both =shell_command= and =prompt= support:
-
-- ={{body}}= --- replaced with the full HTTP request body
+- In =prompt=, ={{body}}= is replaced with the full HTTP request body.
+- In =shell_command=, the body is on stdin and in =$LC_WEBHOOK_BODY=, and ={{body}}= is replaced with ="$LC_WEBHOOK_BODY"= --- never with the body's text (see [[*Shell Command Mode][Shell Command Mode]]).
 
 Example:
 
 #+begin_src yaml
 prompt: "Summarize: {{body}}"
-shell_command: "cat <<EOF\n{{body}}\nEOF | jq ."
+shell_command: "jq ."                                  # reads the body on stdin
+# shell_command: "printf '%s' \"$LC_WEBHOOK_BODY\" | jq ."  # the same, from the environment
 #+end_src
+
+Never build a command that hands the body to a second shell (=eval "$LC_WEBHOOK_BODY"=, =sh -c "$LC_WEBHOOK_BODY"=, =xargs sh -c=): that is the injection this design keeps out.
 
 --------------
 
