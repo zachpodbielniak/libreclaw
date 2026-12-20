@@ -479,6 +479,7 @@ The interface requires:
 - =connect_async= / =disconnect_async= -- lifecycle
 - =send_message_async= -- outbound message delivery
 - ="message-received"= signal emission for inbound messages
+- nothing for ="message-sent"= / ="message-failed"= (since 0.45.0): =lc_channel_send_message_async()= finishes the channel's own result and emits one of them for every send, so a channel only has to answer its task honestly -- an error for a send that did not go
 - optionally =send_reaction= and the ="reaction-received"= signal, with =LC_CHANNEL_CAPABILITY_REACTIONS= (since 0.32.0; see "Reactions" below)
 
 See =src/channel/lc-channel.h= for the full interface definition and =src/channel/lc-local-channel.c= for the simplest implementation reference.

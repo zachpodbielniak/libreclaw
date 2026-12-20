@@ -2278,6 +2278,8 @@ The =lc_event= module is automatically registered by libreclaw. It implements bo
 | =on_dlq_exhausted=        | =message_id=, =channel=, =room=, =attempt_count=, =last_error= | Dead letter exhausted retries           |
 | =on_dlq_retry=            | =message_id=, =channel=, =room=, =attempt_count=               | Dead letter ready for retry             |
 
+=on_message_delivered= and =on_message_failed= fire for every send's outcome, as the channel reports it (Since 0.45.0, VENTURE #840; they were never emitted before). A rule's own =send_message= / =send_notice= raises neither, so a failure rule cannot feed itself. See [[file:podomation.org][podomation.org]].
+
 *Handler actions* (actions DSL rules can invoke on libreclaw):
 
 | Handler                | Arguments                 | Description                                                  |

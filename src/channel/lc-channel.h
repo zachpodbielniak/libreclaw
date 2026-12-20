@@ -224,7 +224,9 @@ gboolean      lc_channel_disconnect_finish(LcChannel    *self,
  * @data: user data for @cb
  *
  * Asynchronously sends a message through the channel. Complete the
- * operation with lc_channel_send_message_finish().
+ * operation with lc_channel_send_message_finish().  Every send's outcome
+ * is also reported as #LcChannel::message-sent or
+ * #LcChannel::message-failed (since 0.45.0), whether or not @cb is set.
  */
 void          lc_channel_send_message_async(LcChannel          *self,
                                             LcOutboundMessage  *msg,

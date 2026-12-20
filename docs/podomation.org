@@ -132,6 +132,10 @@ These events are emitted by the =lc_event= module when the corresponding librecl
 | =on_message_delivered= | =channel=, =room=, =body=                                      | Message successfully delivered to channel       |
 | =on_message_failed=    | =channel=, =room=, =body=, =error=                             | Message delivery failed                         |
 
+=on_message_delivered= and =on_message_failed= (Since 0.45.0; before then they were listed and never emitted, VENTURE #840) come from the channel's own answer to every send made through =lc_channel_send_message_async()= -- a reply (one event per part of a reply sent in parts), a command's answer, a notice, an API-routed message -- whether or not the sender asked for the result. =error= is the channel's own message; an HTTP failure names only the origins involved, never a URL or a token. Delivered means the channel said the send succeeded, which for Matrix is the homeserver accepting the event, not a reader seeing it.
+
+A rule's own =send_message= and =send_notice= raise neither event. Otherwise a rule answering =on_message_failed= with a notice to a room that is down would fail, report the failure, and send another notice, for ever.
+
 *** Provider Health
 | Event                   | Payload                            | Description                      |
 |-------------------------+------------------------------------+----------------------------------|

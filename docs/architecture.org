@@ -177,6 +177,8 @@ Signals:
 - ="message-received"= -- emitted with an =LcInboundMessage=
 - ="connection-changed"= -- emitted with an =LcChannelState= enum
 - ="error"= -- emitted with a =GError=
+- ="message-sent"= -- emitted with the =LcOutboundMessage= when a send through =lc_channel_send_message_async()= succeeds (since 0.45.0)
+- ="message-failed"= -- emitted with the =LcOutboundMessage= and the channel's =GError= when one fails (since 0.45.0). Every send reports, callback or not; podomation turns the two into =on_message_delivered= / =on_message_failed=
 
 *LcChannelManager* -- Registry of active channels. Aggregates ="message-received"= (and, since 0.32.0, ="reaction-received"=) signals from all registered channels and dispatches outbound messages to the correct channel by ID.
 

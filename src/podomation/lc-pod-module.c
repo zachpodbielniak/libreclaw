@@ -13,6 +13,7 @@
  */
 
 #include "libreclaw.h"
+#include "channel/lc-channel-private.h"
 
 /* ------------------------------------------------------------------ */
 /* Private structure                                                    */
@@ -520,7 +521,8 @@ handler_send_message(LcPodModule *self,
 	}
 
 	out_msg = lc_outbound_message_new(channel, room, NULL, body, NULL, NULL);
-	lc_channel_send_message_async(chan, out_msg, NULL, NULL, NULL);
+	/* Unreported: a rule's own send raises no on_message_* (#840). */
+	lc_channel_send_message_unreported(chan, out_msg);
 	lc_outbound_message_free(out_msg);
 	return TRUE;
 }
@@ -561,7 +563,8 @@ handler_send_notice(LcPodModule *self,
 
 	/* Send as a regular message — notices are a channel-level concern */
 	out_msg = lc_outbound_message_new(channel, room, NULL, body, NULL, NULL);
-	lc_channel_send_message_async(chan, out_msg, NULL, NULL, NULL);
+	/* Unreported: a rule's own send raises no on_message_* (#840). */
+	lc_channel_send_message_unreported(chan, out_msg);
 	lc_outbound_message_free(out_msg);
 	return TRUE;
 }

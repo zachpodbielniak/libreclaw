@@ -8,6 +8,7 @@
  */
 
 #include "libreclaw.h"
+#include "channel/lc-channel-private.h"
 
 /* Signal identifiers for the LcChannel interface */
 enum {
@@ -15,6 +16,8 @@ enum {
     SIGNAL_CONNECTION_CHANGED,
     SIGNAL_ERROR,
     SIGNAL_REACTION_RECEIVED,
+    SIGNAL_MESSAGE_SENT,
+    SIGNAL_MESSAGE_FAILED,
     N_SIGNALS
 };
 
@@ -109,6 +112,57 @@ lc_channel_default_init(LcChannelInterface *iface)
                       G_TYPE_NONE,
                       1,
                       LC_TYPE_INBOUND_REACTION);
+
+    /**
+     * LcChannel::message-sent:
+     * @self: the channel the message went out on
+     * @msg: (type LcOutboundMessage): the message, as it was handed to
+     *   lc_channel_send_message_async()
+     *
+     * Emitted when a send started with lc_channel_send_message_async()
+     * completes and the channel reports success -- every send, whether
+     * or not its caller passed a callback.  Podomation turns it into
+     * `on_message_delivered`.
+     *
+     * Since: 0.45.0
+     */
+    channel_signals[SIGNAL_MESSAGE_SENT] =
+        g_signal_new("message-sent",
+                      G_TYPE_FROM_INTERFACE(iface),
+                      G_SIGNAL_RUN_LAST,
+                      0,
+                      NULL,
+                      NULL,
+                      NULL,
+                      G_TYPE_NONE,
+                      1,
+                      LC_TYPE_OUTBOUND_MESSAGE);
+
+    /**
+     * LcChannel::message-failed:
+     * @self: the channel the message was for
+     * @msg: (type LcOutboundMessage): the message, as it was handed to
+     *   lc_channel_send_message_async()
+     * @error: (type GError): the channel's own error, unchanged
+     *
+     * Emitted when a send started with lc_channel_send_message_async()
+     * completes with an error -- every send, whether or not its caller
+     * passed a callback.  Podomation turns it into `on_message_failed`.
+     *
+     * Since: 0.45.0
+     */
+    channel_signals[SIGNAL_MESSAGE_FAILED] =
+        g_signal_new("message-failed",
+                      G_TYPE_FROM_INTERFACE(iface),
+                      G_SIGNAL_RUN_LAST,
+                      0,
+                      NULL,
+                      NULL,
+                      NULL,
+                      G_TYPE_NONE,
+                      2,
+                      LC_TYPE_OUTBOUND_MESSAGE,
+                      G_TYPE_ERROR);
 }
 
 G_DEFINE_INTERFACE(LcChannel, lc_channel, G_TYPE_OBJECT)
@@ -286,6 +340,110 @@ lc_channel_disconnect_finish(
 }
 
 /*
+ * What a send's completion needs: the message to report (a copy, since
+ * callers free theirs as soon as the call returns) and, when the caller
+ * passed a callback, the task its answer goes back through.
+ */
+typedef struct {
+    LcChannel         *channel;  /* owned */
+    LcOutboundMessage *msg;
+    GTask             *caller;   /* nullable: fire and forget */
+} SendReport;
+
+static void
+send_report_free(SendReport *report)
+{
+    g_object_unref(report->channel);
+    lc_outbound_message_free(report->msg);
+    g_clear_object(&report->caller);
+    g_free(report);
+}
+
+/*
+ * A send's outcome, for every send (VENTURE #840).  The channel's own
+ * result is finished here, exactly once, because a GTask can be
+ * propagated only once: the caller is then answered through a task of
+ * ours that carries the same boolean or the same error, and
+ * lc_channel_send_message_finish() recognises it by its source tag.
+ * Most sends pass no callback at all, and on_message_failed was
+ * documented for years while every failure went unreported.
+ */
+static void
+on_send_reported(
+    GObject      *source,
+    GAsyncResult *res,
+    gpointer      user_data
+){
+    SendReport         *report = user_data;
+    LcChannel          *self = report->channel;
+    LcChannelInterface *iface;
+    g_autoptr(GError)   error = NULL;
+    gboolean            ok;
+
+    (void)source;  /* the channel, unless it named none: report has it */
+    iface = LC_CHANNEL_GET_IFACE(self);
+    ok = iface->send_message_finish(self, res, &error);
+
+    if (ok) {
+        g_signal_emit(self, channel_signals[SIGNAL_MESSAGE_SENT], 0,
+                      report->msg);
+    } else {
+        /* A channel that fails without saying why still failed. */
+        if (error == NULL)
+            error = g_error_new_literal(G_IO_ERROR, G_IO_ERROR_FAILED,
+                                        "send failed");
+        g_signal_emit(self, channel_signals[SIGNAL_MESSAGE_FAILED], 0,
+                      report->msg, error);
+    }
+
+    if (report->caller != NULL) {
+        if (ok)
+            g_task_return_boolean(report->caller, TRUE);
+        else
+            g_task_return_error(report->caller, g_steal_pointer(&error));
+    }
+
+    send_report_free(report);
+}
+
+static void
+channel_send(
+    LcChannel          *self,
+    LcOutboundMessage  *msg,
+    GCancellable       *cancellable,
+    GAsyncReadyCallback cb,
+    gpointer            data,
+    gboolean            reported
+){
+    LcChannelInterface *iface;
+    SendReport         *report;
+
+    g_return_if_fail(LC_IS_CHANNEL(self));
+    g_return_if_fail(msg != NULL);
+
+    iface = LC_CHANNEL_GET_IFACE(self);
+    g_return_if_fail(iface->send_message_async != NULL);
+
+    if (!reported) {
+        iface->send_message_async(self, msg, cancellable, cb, data);
+        return;
+    }
+
+    report = g_new0(SendReport, 1);
+    report->channel = g_object_ref(self);
+    report->msg = lc_outbound_message_copy(msg);
+    if (cb != NULL) {
+        /* Made here, so the caller is answered on the context it called
+         * from, as it would have been by the channel's own task. */
+        report->caller = g_task_new(self, cancellable, cb, data);
+        g_task_set_source_tag(report->caller, lc_channel_send_message_async);
+    }
+
+    iface->send_message_async(self, msg, cancellable, on_send_reported,
+                              report);
+}
+
+/*
  * lc_channel_send_message_async:
  * @self: an object implementing #LcChannel
  * @msg: the outbound message to send
@@ -293,7 +451,8 @@ lc_channel_disconnect_finish(
  * @cb: (scope async): the callback to invoke on completion
  * @data: (closure): user data for @cb
  *
- * Asynchronously sends a message through the channel.
+ * Asynchronously sends a message through the channel, and reports the
+ * outcome as #LcChannel::message-sent or #LcChannel::message-failed.
  */
 void
 lc_channel_send_message_async(
@@ -303,15 +462,23 @@ lc_channel_send_message_async(
     GAsyncReadyCallback cb,
     gpointer            data
 ){
-    LcChannelInterface *iface;
+    channel_send(self, msg, cancellable, cb, data, TRUE);
+}
 
-    g_return_if_fail(LC_IS_CHANNEL(self));
-    g_return_if_fail(msg != NULL);
-
-    iface = LC_CHANNEL_GET_IFACE(self);
-    g_return_if_fail(iface->send_message_async != NULL);
-
-    iface->send_message_async(self, msg, cancellable, cb, data);
+/*
+ * lc_channel_send_message_unreported:
+ *
+ * Sends without #LcChannel::message-sent or ::message-failed, for a
+ * podomation rule's own sends: a rule that reports failures to a room
+ * that is down would otherwise fail, report, and fail again for ever.
+ * Fire and forget.
+ */
+void
+lc_channel_send_message_unreported(
+    LcChannel         *self,
+    LcOutboundMessage *msg
+){
+    channel_send(self, msg, NULL, NULL, NULL, FALSE);
 }
 
 /*
@@ -333,6 +500,11 @@ lc_channel_send_message_finish(
     LcChannelInterface *iface;
 
     g_return_val_if_fail(LC_IS_CHANNEL(self), FALSE);
+
+    /* Our own answer to a reported send (on_send_reported()). */
+    if (g_task_is_valid(res, self) &&
+        g_task_get_source_tag(G_TASK(res)) == lc_channel_send_message_async)
+        return g_task_propagate_boolean(G_TASK(res), err);
 
     iface = LC_CHANNEL_GET_IFACE(self);
     g_return_val_if_fail(iface->send_message_finish != NULL, FALSE);

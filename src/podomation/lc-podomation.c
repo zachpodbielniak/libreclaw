@@ -129,6 +129,64 @@ on_channel_error(LcChannel   *channel,
 	                         LC_POD_EVENT_CHANNEL_ERROR, data);
 }
 
+/*
+ * A send's outcome (VENTURE #840).  LcChannel reports every send made
+ * through lc_channel_send_message_async(), whatever path made it -- a
+ * reply, a command's answer, a notice, the API -- so these are the
+ * whole of on_message_delivered and on_message_failed.  The error is
+ * the channel's own message: an HTTP failure names origins only
+ * (lc_http_send_finish()), never a URL that could carry a token.
+ * A rule's own send_message/send_notice is sent unreported, so a rule
+ * answering a failure cannot feed itself.
+ */
+static void
+on_message_sent(LcChannel         *channel,
+                LcOutboundMessage *msg,
+                gpointer           user_data)
+{
+	LcPodomation *self = user_data;
+	GVariant *data;
+
+	(void)channel;
+
+	if (!self->running || self->module == NULL)
+		return;
+
+	data = build_event_dict(
+		"channel", g_variant_new_string(S(lc_outbound_message_get_channel_id(msg))),
+		"room",    g_variant_new_string(S(lc_outbound_message_get_target_room(msg))),
+		"body",    g_variant_new_string(S(lc_outbound_message_get_body(msg))),
+		NULL);
+
+	lc_pod_module_emit_event(self->module,
+	                         LC_POD_EVENT_MESSAGE_DELIVERED, data);
+}
+
+static void
+on_message_failed(LcChannel         *channel,
+                  LcOutboundMessage *msg,
+                  const GError      *error,
+                  gpointer           user_data)
+{
+	LcPodomation *self = user_data;
+	GVariant *data;
+
+	(void)channel;
+
+	if (!self->running || self->module == NULL)
+		return;
+
+	data = build_event_dict(
+		"channel", g_variant_new_string(S(lc_outbound_message_get_channel_id(msg))),
+		"room",    g_variant_new_string(S(lc_outbound_message_get_target_room(msg))),
+		"body",    g_variant_new_string(S(lc_outbound_message_get_body(msg))),
+		"error",   g_variant_new_string(error != NULL ? S(error->message) : ""),
+		NULL);
+
+	lc_pod_module_emit_event(self->module,
+	                         LC_POD_EVENT_MESSAGE_FAILED, data);
+}
+
 static void
 on_config_reloaded(LcConfig *config,
                    gpointer  user_data)
@@ -246,6 +304,14 @@ connect_channel_signals(LcPodomation *self, LcChannel *channel)
 
 	id = g_signal_connect(channel, "error",
 	                      G_CALLBACK(on_channel_error), self);
+	lc_pod_module_track_signal(self->module, channel, id);
+
+	id = g_signal_connect(channel, "message-sent",
+	                      G_CALLBACK(on_message_sent), self);
+	lc_pod_module_track_signal(self->module, channel, id);
+
+	id = g_signal_connect(channel, "message-failed",
+	                      G_CALLBACK(on_message_failed), self);
 	lc_pod_module_track_signal(self->module, channel, id);
 }
 
