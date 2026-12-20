@@ -14,6 +14,7 @@
  */
 
 #include "libreclaw.h"
+#include "guardian/lc-guardian-manager-private.h"
 #include <string.h>
 
 /* ================================================================== */
@@ -770,6 +771,67 @@ test_guardian_manager_reload(void)
     lc_guardian_manager_reload(mgr, new_cfg);
 }
 
+/*
+ * VENTURE #909 item 1: a reload makes the guardians what the config
+ * says.  It never took a model guardian away when model.enabled went
+ * false, never applied a new provider, model or timeout, and kept the
+ * old constraints when they were all removed.  No AI call is made:
+ * only which guardian objects the manager holds is looked at.
+ */
+static void
+test_guardian_manager_reload_applies_both_ways(void)
+{
+    g_autoptr(LcGuardianConfig) cfg = lc_guardian_config_new();
+    g_autoptr(LcGuardianManager) mgr = NULL;
+    g_autoptr(GPtrArray) constraints = NULL;
+    GError *err = NULL;
+    gpointer first;
+    gpointer second;
+
+    constraints = g_ptr_array_new_with_free_func(
+        (GDestroyNotify)lc_guardian_constraint_free);
+    g_ptr_array_add(constraints, lc_guardian_constraint_new(
+        "c", "ignore.*instructions", LC_GUARDIAN_VERDICT_BLOCK, 1, "c",
+        &err));
+    g_assert_no_error(err);
+
+    lc_guardian_config_set_constraints(cfg, constraints);
+    lc_guardian_config_set_model_enabled(cfg, TRUE);
+    lc_guardian_config_set_model_provider(cfg, AI_PROVIDER_CLAUDE);
+    lc_guardian_config_set_model_name(cfg, "haiku");
+    lc_guardian_config_set_timeout(cfg, 5);
+    mgr = lc_guardian_manager_new(cfg);
+    /* held, so a rebuilt guardian cannot reuse its address */
+    first = g_object_ref(lc_guardian_manager_test_get_model_guardian(mgr));
+    g_assert_nonnull(lc_guardian_manager_test_get_constraint_guardian(mgr));
+
+    /* the same settings and a new prompt: the same guardian */
+    lc_guardian_config_set_system_prompt(cfg, "be strict");
+    lc_guardian_manager_reload(mgr, cfg);
+    g_assert_true(lc_guardian_manager_test_get_model_guardian(mgr) == first);
+
+    /* a new model: a new guardian */
+    lc_guardian_config_set_model_name(cfg, "sonnet");
+    lc_guardian_manager_reload(mgr, cfg);
+    second = g_object_ref(lc_guardian_manager_test_get_model_guardian(mgr));
+    g_assert_true(second != first);
+
+    /* a new timeout: rebuilt again */
+    lc_guardian_config_set_timeout(cfg, 9);
+    lc_guardian_manager_reload(mgr, cfg);
+    g_assert_true(lc_guardian_manager_test_get_model_guardian(mgr) != second);
+
+    /* disabled, and every constraint removed: none left */
+    lc_guardian_config_set_model_enabled(cfg, FALSE);
+    lc_guardian_config_set_constraints(cfg, NULL);
+    lc_guardian_manager_reload(mgr, cfg);
+    g_assert_null(lc_guardian_manager_test_get_model_guardian(mgr));
+    g_assert_null(lc_guardian_manager_test_get_constraint_guardian(mgr));
+
+    g_object_unref(first);
+    g_object_unref(second);
+}
+
 /* ================================================================== */
 /* LcModelGuardian (construction + config; no live AI calls)           */
 /* ================================================================== */
@@ -1283,6 +1345,8 @@ main(int argc, char **argv)
                     test_guardian_manager_get_config);
     g_test_add_func("/guardian-manager/reload",
                     test_guardian_manager_reload);
+    g_test_add_func("/guardian-manager/reload-applies-both-ways",
+                    test_guardian_manager_reload_applies_both_ways);
 
     /* LcModelGuardian */
     g_test_add_func("/model-guardian/new",

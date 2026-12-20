@@ -8,6 +8,7 @@
  */
 
 #include "libreclaw.h"
+#include "guardian/lc-guardian-manager-private.h"
 
 struct _LcGuardianManager {
 	GObject               parent_instance;
@@ -280,36 +281,73 @@ lc_guardian_manager_is_user_whitelisted(
 	return lc_guardian_config_is_user_whitelisted(self->config, user_id);
 }
 
+/*
+ * Whether the model guardian built from @old would differ from one
+ * built from @now in anything set at construction.  The prompt is not
+ * one of them: it is set on the running guardian.
+ */
+static gboolean
+model_settings_differ(
+    const LcGuardianConfig *old,
+    const LcGuardianConfig *now
+){
+	return lc_guardian_config_get_model_provider(old) !=
+	           lc_guardian_config_get_model_provider(now) ||
+	       g_strcmp0(lc_guardian_config_get_model_name(old),
+	                 lc_guardian_config_get_model_name(now)) != 0 ||
+	       lc_guardian_config_get_timeout(old) !=
+	           lc_guardian_config_get_timeout(now);
+}
+
+/*
+ * A reload makes the guardians what @config says, both ways (VENTURE
+ * #909 item 1).  It used to create a model guardian when newly enabled
+ * and never take one away, and to apply only a changed prompt: turning
+ * guardian.model.enabled off -- to stop its cost or its false blocks --
+ * kept every message going to the classifier until a restart, and a new
+ * provider, model or timeout was ignored.  Constraints removed entirely
+ * kept the old set the same way.  An evaluation already running holds
+ * its own reference to the guardian it started on.
+ */
 void
 lc_guardian_manager_reload(
     LcGuardianManager      *self,
     const LcGuardianConfig *config
 ){
-	GPtrArray *constraints;
+	GPtrArray        *constraints;
+	LcGuardianConfig *old;
 
 	g_return_if_fail(LC_IS_GUARDIAN_MANAGER(self));
 	g_return_if_fail(config != NULL);
 
-	/* Update stored config */
-	lc_guardian_config_free(self->config);
+	/* Update stored config, keeping the old one to compare against */
+	old = self->config;
 	self->config = lc_guardian_config_copy(config);
 
 	/* Hot-reload constraint guardian */
 	constraints = lc_guardian_config_get_constraints(config);
-	if (self->constraint_guardian != NULL && constraints != NULL) {
+	if (constraints == NULL || constraints->len == 0) {
+		if (self->constraint_guardian != NULL)
+			g_info("Guardian: constraints removed on reload");
+		g_clear_object(&self->constraint_guardian);
+	} else if (self->constraint_guardian != NULL) {
 		lc_constraint_guardian_reload(self->constraint_guardian,
 		                              constraints);
-	} else if (self->constraint_guardian == NULL &&
-	           constraints != NULL && constraints->len > 0)
-	{
+	} else {
 		self->constraint_guardian =
 		    lc_constraint_guardian_new(constraints);
 		g_info("Guardian: hot-loaded %u new constraints",
 		       constraints->len);
 	}
 
-	/* Update model guardian prompt if needed */
-	if (self->model_guardian != NULL) {
+	/* Model guardian: gone when disabled, rebuilt when its settings moved */
+	if (!lc_guardian_config_get_model_enabled(config)) {
+		if (self->model_guardian != NULL)
+			g_info("Guardian: model evaluator disabled on reload");
+		g_clear_object(&self->model_guardian);
+	} else if (self->model_guardian != NULL &&
+	           !model_settings_differ(old, config))
+	{
 		const gchar *prompt;
 
 		prompt = lc_guardian_config_get_system_prompt(config);
@@ -317,21 +355,45 @@ lc_guardian_manager_reload(
 			lc_model_guardian_set_system_prompt(self->model_guardian,
 			                                    prompt);
 		}
-	}
-
-	/* Create model guardian on reload if newly enabled */
-	if (self->model_guardian == NULL &&
-	    lc_guardian_config_get_model_enabled(config))
-	{
+	} else {
+		g_clear_object(&self->model_guardian);
 		self->model_guardian = lc_model_guardian_new(
 		    lc_guardian_config_get_model_provider(config),
 		    lc_guardian_config_get_model_name(config),
 		    lc_guardian_config_get_system_prompt(config),
 		    lc_guardian_config_get_timeout(config));
-		g_info("Guardian: model evaluator enabled on reload");
+		g_info("Guardian: model evaluator (re)built on reload "
+		       "(provider=%d, model='%s')",
+		       lc_guardian_config_get_model_provider(config),
+		       lc_guardian_config_get_model_name(config));
 	}
 
+	lc_guardian_config_free(old);
 	g_info("Guardian manager config reloaded");
+}
+
+/*
+ * lc_guardian_manager_test_get_model_guardian:
+ *
+ * See lc-guardian-manager-private.h.
+ */
+gpointer
+lc_guardian_manager_test_get_model_guardian(LcGuardianManager *self)
+{
+	g_return_val_if_fail(LC_IS_GUARDIAN_MANAGER(self), NULL);
+	return self->model_guardian;
+}
+
+/*
+ * lc_guardian_manager_test_get_constraint_guardian:
+ *
+ * See lc-guardian-manager-private.h.
+ */
+gpointer
+lc_guardian_manager_test_get_constraint_guardian(LcGuardianManager *self)
+{
+	g_return_val_if_fail(LC_IS_GUARDIAN_MANAGER(self), NULL);
+	return self->constraint_guardian;
 }
 
 const LcGuardianConfig *
