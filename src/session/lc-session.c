@@ -30,6 +30,8 @@
  * @cancellable: (nullable): optional cancellable for this request
  * @cb: the async callback to invoke on completion
  * @data: user_data for @cb
+ * @continuation: a failover sent it back for another backend: its turn
+ *   has started and not finished, so the next drain is not a new one
  *
  * An entry in the session message queue. Each queued message carries
  * its own callback so the caller gets notified when its specific
@@ -40,6 +42,7 @@ typedef struct {
     GCancellable       *cancellable;
     GAsyncReadyCallback cb;
     gpointer            data;
+    gboolean            continuation;
 } QueuedMessage;
 
 static QueuedMessage *
@@ -1311,6 +1314,11 @@ lc_session_class_init(LcSessionClass *klass)
      *
      * The message is owned by the session's queue and valid only for
      * the duration of the emission; copy what outlives the handler.
+     *
+     * Once per turn: a message a limit failover sends to another
+     * backend continues its turn there and is not started again
+     * (since 0.45.2), as #LcSession::turn-finished is not emitted for
+     * the backend that refused it.
      */
     signals[SIGNAL_TURN_STARTED] = g_signal_new(
         "turn-started",
@@ -4062,6 +4070,7 @@ session_failover_settle(LcSession     *self,
               "next one", self->session_key,
               lc_failover_reason_describe(reason), turn_error->message);
 
+    qm->continuation = TRUE;
     g_queue_push_head(self->message_queue, qm);
     return TRUE;
 }
@@ -4473,7 +4482,17 @@ drain_next_message(LcSession *self)
         g_string_truncate(self->step_text, 0);
     g_mutex_unlock(&self->step_lock);
 
-    g_signal_emit(self, signals[SIGNAL_TURN_STARTED], 0, qm->msg);
+    /*
+     * A message a failover sent back is the same turn going on on
+     * another backend: ::turn-finished was not emitted for it, so
+     * neither is a second ::turn-started (VENTURE #909 item 3).  It
+     * used to be, and every limit failover logged the app's "typing
+     * indicator from the previous turn was still armed" -- the warning
+     * that means the pairing broke -- and showed the session manager
+     * two starts and one finish.
+     */
+    if (!qm->continuation)
+        g_signal_emit(self, signals[SIGNAL_TURN_STARTED], 0, qm->msg);
 
     g_info("Session '%s': processing message (remaining in queue: %u)",
            self->session_key,

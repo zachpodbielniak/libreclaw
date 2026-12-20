@@ -628,6 +628,22 @@ run_turn(LcSession *session, TurnResult *r)
  * reports the return.
  */
 static void
+count_turn_started(LcSession *session, LcInboundMessage *msg,
+                   gpointer user_data)
+{
+    (void)session;
+    (void)msg;
+    (*(guint *)user_data)++;
+}
+
+static void
+count_turn_finished(LcSession *session, gpointer user_data)
+{
+    (void)session;
+    (*(guint *)user_data)++;
+}
+
+static void
 test_session_fails_over_and_back(void)
 {
     g_autofree gchar *dir = g_dir_make_tmp("lc-failover-XXXXXX", NULL);
@@ -644,6 +660,8 @@ test_session_fails_over_and_back(void)
     TurnResult second = { FALSE, NULL, NULL };
     Changes changes = { 0 };
     gint64 deadline;
+    guint started = 0;
+    guint finished = 0;
 
     body = g_strdup_printf(
         "#!/bin/sh\n"
@@ -672,6 +690,10 @@ test_session_fails_over_and_back(void)
 
     session = lc_session_new("failover:e2e", "opus", "sys", dir);
     lc_session_set_failover(session, failover);
+    g_signal_connect(session, "turn-started",
+                     G_CALLBACK(count_turn_started), &started);
+    g_signal_connect(session, "turn-finished",
+                     G_CALLBACK(count_turn_finished), &finished);
 
     /* Refused on opus, answered on sonnet; the caller sees the answer. */
     run_turn(session, &first);
@@ -685,6 +707,14 @@ test_session_fails_over_and_back(void)
                     LC_FAILOVER_REASON_USAGE_LIMIT);
     g_assert_cmpint(lc_failover_get_reset(failover, 0), >, 0);
     g_assert_cmpuint(changes.changes, ==, 1);
+
+    /*
+     * One turn, moved to another backend: one start, one finish
+     * (VENTURE #909 item 3).  The requeue used to start it again with
+     * no finish between, which the app logs as a broken pairing.
+     */
+    g_assert_cmpuint(started, ==, 1);
+    g_assert_cmpuint(finished, ==, 1);
 
     /* The limit lifts and its reset passes. */
     g_unlink(flag);
