@@ -201,7 +201,7 @@ Tests: =/mg-channel/thread/inbound= (the root recorded apart from the anchor, no
 
 ** Outbound
 
-Attachments first, one at a time --- loaded, uploaded (encrypted in an encrypted room), posted, and the next one only once that event is =SENT= --- then the =m.text=, built exactly as the libsoup channel builds it (speech tags stripped, mentions resolved against the room into =m.mentions= and pills, =m.in_reply_to= for a smart reply) --- except that an answer to a message written in a thread goes into the thread (see [[*Threads (VENTURE #723)][Threads]]). The caller's task finishes when the text is =SENT=. =upload_deadline_seconds= and the caller's cancellable stop an upload; a disconnect fails every unfinished send once. matrix-glib's send queue retries a dropped connection and a 5xx, and never sends plaintext to an encrypted room.
+Attachments first, one at a time --- loaded, uploaded (encrypted in an encrypted room: on a worker, the Matrix tools' own encryption step, since 0.45.0, VENTURE #812 --- it ran AES and SHA-256 over the whole file on the main loop), posted, and the next one only once that event is =SENT= --- then the =m.text=, built exactly as the libsoup channel builds it (speech tags stripped, mentions resolved against the room into =m.mentions= and pills, =m.in_reply_to= for a smart reply) --- except that an answer to a message written in a thread goes into the thread (see [[*Threads (VENTURE #723)][Threads]]). Whether an attachment is encrypted is decided once, when it is loaded, and carried to the end of its upload (VENTURE #763): the upload's callback used to ask the room again, so a room turned encrypted while a plain upload was in flight had that upload finished as an encrypted one, and the process crashed.  Tests: =/mg-channel/e2ee/reply-attachment-off-loop= and =/mg-channel/send/room-encrypted-mid-upload=.  The caller's task finishes when the text is =SENT=. =upload_deadline_seconds= and the caller's cancellable stop an upload; a disconnect fails every unfinished send once. matrix-glib's send queue retries a dropped connection and a 5xx, and never sends plaintext to an encrypted room.
 
 * Creating rooms (VENTURE #478, Since 0.43.0)
 
@@ -425,7 +425,7 @@ Nothing is decided while a sync is being applied. The rooms a batch touched (a r
 | =reply-context/stop-with-fetch-in-flight=, =dispose-with-fetch-in-flight= | =/mg-channel/reply-context/room-order= (stop), =dispose-with-fetch-in-flight= |
 | =lifecycle/unref-during-sync= | =/mg-channel/lifecycle/unref-during-sync= |
 | =reply-context/token-writes-coalesce=, =stop-with-token-write-in-flight= | not applicable: no token file |
-| =send/attachment-*= | =/mg-channel/send/attachments-in-order=, =upload-failure-aborts=, =upload-deadline=, =caller-cancellable=, =disconnect-during-upload= |
+| =send/attachment-*= | =/mg-channel/send/attachments-in-order=, =upload-failure-aborts=, =upload-deadline=, =caller-cancellable=, =disconnect-during-upload=, =room-encrypted-mid-upload= |
 | =send/without-attachment-still-posts-text= | =/mg-channel/send/text-shape= |
 | =send/*-held-across-reconnect=, =queued-text-fails-on-disconnect=, =queue-sheds-oldest-when-full= | matrix-glib's send queue (retries, ordering, its =/send/*= tests); =/mg-channel/send/disconnect-during-upload= and =/send/refusals= for the channel's part |
 | =inbound/a-notice-is-never-answered= | =/mg-channel/inbound/dropped-kinds= |

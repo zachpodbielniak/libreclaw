@@ -4107,11 +4107,28 @@ upload_error(
     return out;
 }
 
-/* Carried from the file load into the upload. */
+/*
+ * Carried from the file load into the upload, with the choice the load
+ * made.  on_uploaded() used to ask matrix_room_is_encrypted() again and
+ * pick the finish function from the answer (VENTURE #763): a room that
+ * turned encrypted while a plain upload was in flight had that upload
+ * finished with upload_encrypted_finish(), which returned the plain
+ * upload's gchar * as a MatrixEncryptedFile -- to_json() read garbage
+ * and the unref freed a string.  Now there is one upload call, plain,
+ * and the step says whether its bytes were ciphertext.
+ */
 typedef struct {
-    SendJob *job;
-    gsize    size;
+    SendJob             *job;
+    gsize                size;
+    MatrixEncryptedFile *file;   /* set when the load chose encryption */
 } UploadStep;
+
+static void
+upload_step_free(UploadStep *step)
+{
+    g_clear_pointer(&step->file, matrix_encrypted_file_unref);
+    g_free(step);
+}
 
 static void
 on_uploaded(
@@ -4124,37 +4141,91 @@ on_uploaded(
     LcAttachment *att;
     GError *error = NULL;
     gsize size = step->size;
+    g_autoptr(MatrixEncryptedFile) file = g_steal_pointer(&step->file);
+    g_autofree gchar *url = NULL;
 
-    g_free(step);
+    upload_step_free(step);
+    url = matrix_media_manager_upload_finish(MATRIX_MEDIA_MANAGER(source),
+                                             result, &error);
     /* Finished meanwhile (a disconnect): the upload goes unused. */
-    if (!send_job_landed(job))
+    if (!send_job_landed(job)) {
+        g_clear_error(&error);
         return;
+    }
     att = g_ptr_array_index(lc_outbound_message_get_attachments(job->msg),
                             job->next_attachment - 1);
 
-    if (matrix_room_is_encrypted(job->room)) {
-        g_autoptr(MatrixEncryptedFile) file =
-            matrix_media_manager_upload_encrypted_finish(
-                MATRIX_MEDIA_MANAGER(source), result, &error);
-
-        if (file == NULL) {
+    if (url == NULL) {
+        send_job_finish(job, upload_error(job, error));
+        return;
+    }
+    if (file != NULL) {
+        if (!matrix_encrypted_file_set_url(file, url, &error)) {
             send_job_finish(job, upload_error(job, error));
             return;
         }
         send_media_event(job, att, NULL, file, size);
         return;
     }
+    send_media_event(job, att, url, NULL, size);
+}
 
-    {
-        g_autofree gchar *url = matrix_media_manager_upload_finish(
-            MATRIX_MEDIA_MANAGER(source), result, &error);
+/* Up goes @wire: plaintext, or the ciphertext the worker made. */
+static void
+upload_step_send(
+    UploadStep *step,
+    GBytes     *wire
+){
+    SendJob *job = step->job;
+    MatrixMediaManager *media;
+    LcAttachment *att;
 
-        if (url == NULL) {
-            send_job_finish(job, upload_error(job, error));
-            return;
-        }
-        send_media_event(job, att, url, NULL, size);
+    att = g_ptr_array_index(lc_outbound_message_get_attachments(job->msg),
+                            job->next_attachment - 1);
+    media = matrix_client_get_media_manager(job->self->client);
+    job->in_flight = TRUE;
+    /* Ciphertext carries no name and no type: both are inside the
+     * event's `file`, which only the room's members can read. */
+    matrix_media_manager_upload_async(
+        media, wire,
+        step->file != NULL ? "application/octet-stream"
+                           : lc_attachment_get_mime_type(att),
+        step->file != NULL ? NULL : lc_attachment_get_filename(att),
+        job->cancel, on_uploaded, step);
+}
+
+/* The worker encrypted the attachment (#812): upload the ciphertext. */
+static void
+on_attachment_encrypted(
+    GObject      *source,
+    GAsyncResult *result,
+    gpointer      user_data
+){
+    UploadStep *step = user_data;
+    SendJob *job = step->job;
+    g_autoptr(GBytes) wire = NULL;
+    GError *error = NULL;
+    gboolean ok;
+
+    (void)source;
+    ok = lc_matrix_tools_encrypt_finish(result, &step->file, &wire, &error);
+    if (!send_job_landed(job)) {
+        g_clear_error(&error);
+        upload_step_free(step);
+        return;
     }
+    if (!ok) {
+        upload_step_free(step);
+        send_job_finish(job, upload_error(job, error));
+        return;
+    }
+    if (job->self->client == NULL) {
+        upload_step_free(step);
+        send_job_finish(job, g_error_new(LC_ERROR, LC_ERROR_CHANNEL_SEND,
+                                         "Matrix channel disconnected"));
+        return;
+    }
+    upload_step_send(step, wire);
 }
 
 static void
@@ -4164,8 +4235,6 @@ on_attachment_loaded(
     gpointer      user_data
 ){
     SendJob *job = user_data;
-    MatrixMediaManager *media;
-    LcAttachment *att;
     UploadStep *step;
     GError *error = NULL;
     gchar *contents = NULL;
@@ -4191,22 +4260,22 @@ on_attachment_loaded(
         return;
     }
 
-    att = g_ptr_array_index(lc_outbound_message_get_attachments(job->msg),
-                            job->next_attachment - 1);
-    media = matrix_client_get_media_manager(job->self->client);
     step = g_new0(UploadStep, 1);
     step->job = job;
     step->size = length;
-    job->in_flight = TRUE;
 
-    if (matrix_room_is_encrypted(job->room))
-        matrix_media_manager_upload_encrypted_async(
-            media, data, lc_attachment_get_filename(att), job->cancel,
-            on_uploaded, step);
-    else
-        matrix_media_manager_upload_async(
-            media, data, lc_attachment_get_mime_type(att),
-            lc_attachment_get_filename(att), job->cancel, on_uploaded, step);
+    /*
+     * Asked once, here; the step carries the answer to the upload's
+     * end.  An encrypted room's attachment is encrypted on the tools'
+     * worker, never on the loop (#812): AES-CTR and SHA-256 over a
+     * file of up to max_upload_bytes.
+     */
+    if (matrix_room_is_encrypted(job->room)) {
+        job->in_flight = TRUE;
+        lc_matrix_tools_encrypt_async(data, on_attachment_encrypted, step);
+        return;
+    }
+    upload_step_send(step, data);
 }
 
 /* Starts the next attachment, or the text once they are all up. */

@@ -1683,6 +1683,46 @@ worker_encrypt(
     g_task_return_boolean(task, TRUE);
 }
 
+/*
+ * lc_matrix_tools_encrypt_async:
+ *
+ * See lc-matrix-glib-channel-private.h.  The tools' own worker, for the
+ * channel's reply path (VENTURE #812).
+ */
+void
+lc_matrix_tools_encrypt_async(
+    GBytes              *data,
+    GAsyncReadyCallback  callback,
+    gpointer             user_data
+){
+    FileJob *job = g_new0(FileJob, 1);
+    GTask *task = g_task_new(NULL, NULL, callback, user_data);
+
+    job->data = g_bytes_ref(data);
+    g_task_set_source_tag(task, lc_matrix_tools_encrypt_async);
+    g_task_set_task_data(task, job, file_job_free);
+    g_task_run_in_thread(task, worker_encrypt);
+    g_object_unref(task);
+}
+
+gboolean
+lc_matrix_tools_encrypt_finish(
+    GAsyncResult         *result,
+    MatrixEncryptedFile **file,
+    GBytes              **wire,
+    GError              **error
+){
+    FileJob *job;
+
+    g_return_val_if_fail(g_task_is_valid(result, NULL), FALSE);
+    if (!g_task_propagate_boolean(G_TASK(result), error))
+        return FALSE;
+    job = g_task_get_task_data(G_TASK(result));
+    *file = g_steal_pointer(&job->file);
+    *wire = g_steal_pointer(&job->wire);
+    return TRUE;
+}
+
 /* Runs @worker on @job (transfer full); @done gets the call. */
 static void
 run_worker(

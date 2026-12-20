@@ -9814,6 +9814,136 @@ test_tool_loop_responsive(void)
 }
 
 /*
+ * A reply's attachment in an encrypted room is encrypted on a worker
+ * (VENTURE #812): matrix_media_manager_upload_encrypted_async() ran
+ * AES-CTR and SHA-256 over the whole file on the caller's thread, the
+ * main loop.  The reply path now uses the tools' worker, so the tools'
+ * "encrypt" hook holds it there while a heartbeat on the loop keeps
+ * firing and the send stays unfinished; let go, it completes, and what
+ * reached the media repository is ciphertext of the file's length.
+ */
+static void
+test_e2ee_reply_attachment_off_loop(void)
+{
+    EncFx *e = enc_fx_new();
+    g_autofree gchar *path = attachment_file(e->fx, "big.bin", 'z',
+                                             4 * 1024 * 1024);
+    g_autofree gchar *plain = NULL;
+    gsize plain_len = 0;
+    SendResult r = { FALSE, FALSE, NULL };
+    LcOutboundMessage *out;
+    LcAttachment *att;
+    GBytes *stored;
+    guint media_before;
+    guint beats = 0;
+    guint beat_id;
+    guint before;
+    gint64 until;
+
+    out = lc_outbound_message_new("matrix", E2EE_ROOM, NULL, "the file",
+                                  NULL, NULL);
+    att = lc_attachment_new(LC_ATTACHMENT_KIND_FILE, "big.bin",
+                            "application/octet-stream", NULL, path,
+                            4 * 1024 * 1024);
+    lc_outbound_message_add_attachment(out, att);
+    lc_attachment_free(att);
+
+    tool_main = g_thread_self();
+    tool_stall_hits = 0;
+    tool_stall_on_main = FALSE;
+    lc_matrix_glib_channel_test_set_tool_io_hook(tool_stall_hook);
+    beat_id = g_timeout_add(5, on_heartbeat, &beats);
+    media_before = g_hash_table_size(e->fx->media);
+
+    tool_stall("encrypt");
+    lc_channel_send_message_async(LC_CHANNEL(e->fx->bot), out, NULL, on_sent,
+                                  &r);
+    until = g_get_monotonic_time() + (gint64)WAIT_MS * 1000;
+    while (tool_stall_count() < 1) {
+        g_assert_false(tool_stall_on_main);
+        g_main_context_iteration(NULL, FALSE);
+        g_usleep(1000);
+        if (g_get_monotonic_time() > until)
+            g_error("the reply's attachment was never encrypted on a worker");
+    }
+    before = beats;
+    pump_for(300);
+    g_assert_cmpuint(beats - before, >=, 10);
+    g_assert_false(r.done);
+    tool_stall(NULL);
+    PUMP_UNTIL(r.done);
+    g_assert_no_error(r.error);
+    g_assert_true(r.ok);
+    g_assert_false(tool_stall_on_main);
+
+    g_assert_cmpuint(g_hash_table_size(e->fx->media), ==, media_before + 1);
+    {
+        g_autofree gchar *id = g_strdup_printf("m%u", media_before + 1);
+
+        stored = g_hash_table_lookup(e->fx->media, id);
+    }
+    g_assert_nonnull(stored);
+    g_assert_true(g_file_get_contents(path, &plain, &plain_len, NULL));
+    g_assert_cmpuint(g_bytes_get_size(stored), ==, plain_len);
+    g_assert_true(memcmp(g_bytes_get_data(stored, NULL), plain,
+                         plain_len) != 0);
+
+    g_source_remove(beat_id);
+    lc_matrix_glib_channel_test_set_tool_io_hook(NULL);
+    lc_outbound_message_free(out);
+    enc_fx_free(e);
+}
+
+static gboolean
+room_encrypted(
+    Fx          *fx,
+    const gchar *room_id
+){
+    MatrixRoom *room = matrix_client_get_room(
+        lc_matrix_glib_channel_get_client(fx->bot), room_id);
+
+    return room != NULL && matrix_room_is_encrypted(room);
+}
+
+/*
+ * A room that turns encrypted while a plain upload is in flight
+ * (VENTURE #763).  The upload's callback asked the room again and
+ * finished a plain upload with upload_encrypted_finish(): the string it
+ * returned was used as a MatrixEncryptedFile.  The choice is the
+ * load's, carried to the end; here the send just has to finish, once,
+ * and without touching garbage (an ASan run catches the old one).
+ */
+static void
+test_send_room_encrypted_mid_upload(void)
+{
+    Fx *fx = plain_fx(TRUE);
+    SendResult r = { FALSE, FALSE, NULL };
+    LcOutboundMessage *out;
+    SoupServerMessage *held;
+
+    allow_warnings();
+    fx->upload_stall = 1;
+    out = with_attachments(fx, "mid-upload", 1);
+    lc_channel_send_message_async(LC_CHANNEL(fx->bot), out, NULL, on_sent,
+                                  &r);
+    PUMP_UNTIL(fx->held->len == 1);
+
+    g_free(push_state(fx, ROOM, ALICE, "m.room.encryption", "",
+                      "{\"algorithm\":\"m.megolm.v1.aes-sha2\"}"));
+    PUMP_UNTIL(room_encrypted(fx, ROOM));
+
+    held = g_ptr_array_index(fx->held, 0);
+    reply_json(held, 200, "{\"content_uri\":\"mxc://example.org/held\"}");
+    soup_server_message_unpause(held);
+    g_ptr_array_set_size(fx->held, 0);
+
+    PUMP_UNTIL(r.done);
+    g_clear_error(&r.error);
+    lc_outbound_message_free(out);
+    fx_free(fx);
+}
+
+/*
  * An agent whose Matrix channel is not connected answers not_connected,
  * and one with no matrix-glib channel at all is answered unsupported by
  * the link (test-clawtilla-channel.c): never a hang, never a guess.
@@ -10206,6 +10336,10 @@ main(int argc, char *argv[])
     g_test_add_func("/mg-channel/tools/e2ee-media", test_tool_e2ee_media);
     g_test_add_func("/mg-channel/tools/loop-responsive",
                     test_tool_loop_responsive);
+    g_test_add_func("/mg-channel/e2ee/reply-attachment-off-loop",
+                    test_e2ee_reply_attachment_off_loop);
+    g_test_add_func("/mg-channel/send/room-encrypted-mid-upload",
+                    test_send_room_encrypted_mid_upload);
     g_test_add_func("/mg-channel/tools/not-connected",
                     test_tool_not_connected);
     g_test_add_data_func("/mg-channel/tools/agent-wires-them/matrix-glib",

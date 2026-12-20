@@ -80,4 +80,38 @@ lc_matrix_glib_channel_room_says_direct(
     const gchar *own_user_id
 );
 
+/*
+ * lc_matrix_tools_encrypt_async:
+ * @data: an attachment's plaintext (referenced)
+ * @callback: called on the caller's thread-default context
+ * @user_data: for @callback
+ *
+ * Encrypts @data as an encrypted-room attachment on a worker thread --
+ * the Matrix tools' worker_encrypt(), shared with the channel's reply
+ * path (VENTURE #812), whose matrix_media_manager_upload_encrypted_async()
+ * ran AES and SHA-256 over the whole file on the main loop.
+ */
+void
+lc_matrix_tools_encrypt_async(
+    GBytes              *data,
+    GAsyncReadyCallback  callback,
+    gpointer             user_data
+);
+
+/*
+ * lc_matrix_tools_encrypt_finish:
+ * @file: (out) (transfer full): the attachment's key and hashes, its URL
+ *   still to be set once the ciphertext is uploaded
+ * @wire: (out) (transfer full): the ciphertext to upload
+ *
+ * Returns: %TRUE on success
+ */
+gboolean
+lc_matrix_tools_encrypt_finish(
+    GAsyncResult         *result,
+    MatrixEncryptedFile **file,
+    GBytes              **wire,
+    GError              **error
+);
+
 G_END_DECLS
