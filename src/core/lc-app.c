@@ -1238,6 +1238,30 @@ resume_refused(
 /* Permission check helper                                             */
 /* ------------------------------------------------------------------ */
 
+/*
+ * sender_may_command:
+ * @msg: the message asking
+ *
+ * Whether @msg may run a command of any kind -- a built-in, a config
+ * `commands:` entry or a plugin command that has not opted in to
+ * untrusted senders.  Two things must hold: the channel vouches for the
+ * sender (#589), and the text is the sender's own words.  A channel that
+ * relays somebody else's text says so with
+ * lc_inbound_message_set_overrides_allowed(FALSE) -- clawtilla does for
+ * one agent's message to another, a bot's, a linked fleet's, a trigger's
+ * payload -- and that text was already refused `$OVERRIDE(...)`, but a
+ * relayed body that began `!mark` still ran the operator's command with
+ * the agent's authority (VENTURE #805).  One predicate, so the next
+ * gate cannot ask only half of it.
+ */
+static gboolean
+sender_may_command(const LcInboundMessage *msg)
+{
+    return msg != NULL &&
+           lc_inbound_message_get_sender_trusted(msg) &&
+           lc_inbound_message_get_overrides_allowed(msg);
+}
+
 /**
  * is_user_allowed_for:
  * @self: the #LcApp instance
@@ -1274,10 +1298,11 @@ is_user_allowed_for(
 
     /* A claimed sender is nobody's: no list grants it anything. */
     sender_id = lc_inbound_message_get_sender_id(msg);
-    if (sender_id == NULL || !lc_inbound_message_get_sender_trusted(msg)) {
+    if (sender_id == NULL || !sender_may_command(msg)) {
         if (sender_id != NULL)
             g_info("'%s' refused for '%s': the channel does not vouch for "
-                   "the sender", command_group, sender_id);
+                   "the sender, or relays somebody else's words",
+                   command_group, sender_id);
         return FALSE;
     }
 
@@ -8323,11 +8348,12 @@ process_msg_after_hooks(
                      * (#589).  Refused silently and consumed, as a
                      * built-in refuses a sender outside its list.
                      */
-                    if (!lc_inbound_message_get_sender_trusted(check_msg) &&
+                    if (!sender_may_command(check_msg) &&
                         !lc_command_handler_allows_untrusted(handler))
                     {
                         g_info("Plugin command '%s' refused for '%s': the "
-                               "channel does not vouch for the sender",
+                               "channel does not vouch for the sender, or "
+                               "relays somebody else's words",
                                prefix,
                                lc_inbound_message_get_sender_id(check_msg));
                         lc_inbound_message_free(filtered_msg);
@@ -8408,7 +8434,7 @@ process_msg_after_hooks(
 
                 /* Config-defined commands (filtered by room); none for
                  * a sender the channel does not vouch for (#589). */
-                commands = lc_inbound_message_get_sender_trusted(check_msg)
+                commands = sender_may_command(check_msg)
                     ? lc_config_get_commands(self->config) : NULL;
                 if (commands != NULL) {
                     for (hi = 0; hi < commands->len; hi++) {
@@ -8447,7 +8473,7 @@ process_msg_after_hooks(
 
                         /* Only what this sender may run (#589). */
                         if (prefix != NULL &&
-                            (lc_inbound_message_get_sender_trusted(check_msg) ||
+                            (sender_may_command(check_msg) ||
                              lc_command_handler_allows_untrusted(handler)))
                         {
                             g_string_append_printf(
@@ -9511,11 +9537,11 @@ process_msg_after_hooks(
                          * channel does not vouch for (#589).  Refused
                          * silently, like a built-in's denial.
                          */
-                        if (!lc_inbound_message_get_sender_trusted(
-                                check_msg))
+                        if (!sender_may_command(check_msg))
                         {
                             g_info("Command '!%s' refused for '%s': the "
-                                   "channel does not vouch for the sender",
+                                   "channel does not vouch for the sender, "
+                                   "or relays somebody else's words",
                                    name,
                                    lc_inbound_message_get_sender_id(
                                        check_msg));

@@ -1104,6 +1104,78 @@ test_podomation_modify_derives(void)
 	}
 }
 
+/*
+ * Relayed words (VENTURE #805).  A trusted sender's message whose channel
+ * says the text is somebody else's -- overrides_allowed FALSE, which
+ * clawtilla sets on a peer agent's, a bot's, a linked fleet's or a
+ * trigger's text -- runs no command: not a built-in, not a config
+ * command (no marker), not a plugin command that has not opted in.
+ * !help still answers, listing only what such a message may run.
+ * It used to gate $OVERRIDE alone, so a relayed body that began "!mark"
+ * ran the operator's command.
+ */
+static guint
+say_relayed(
+	AppFx       *fx,
+	const gchar *body
+){
+	LcInboundMessage *msg;
+	guint before;
+
+	before = fx->channel->sent->len;
+	msg = lc_inbound_message_new("trustfake", OWNER, "Zach", "!room:x",
+	                             NULL, body, 0);
+	lc_inbound_message_set_sender_trusted(msg, TRUE);
+	lc_inbound_message_set_overrides_allowed(msg, FALSE);
+	g_signal_emit_by_name(fx->channel, "message-received", msg);
+	lc_inbound_message_free(msg);
+	pump_for(150);
+	return fx->channel->sent->len - before;
+}
+
+static void
+test_relayed_words_run_no_command(void)
+{
+	AppFx fx = { NULL, NULL };
+	g_autoptr(TestCmdPlugin) closed = cmd_plugin_new("!closed", FALSE);
+	g_autoptr(TestCmdPlugin) open = cmd_plugin_new("!open", TRUE);
+	guint before;
+
+	clear_marks();
+	app_fx_init(&fx);
+	g_assert_true(lc_app_test_add_command_plugin(fx.app, LC_PLUGIN(closed)));
+	g_assert_true(lc_app_test_add_command_plugin(fx.app, LC_PLUGIN(open)));
+
+	g_assert_cmpuint(say_relayed(&fx, "!sessions"), ==, 0);
+	g_assert_cmpuint(say_relayed(&fx, "!subagent list"), ==, 0);
+	g_assert_cmpuint(say_relayed(&fx, "!mark"), ==, 0);
+	pump_for(500);
+	g_assert_false(marked());
+	g_assert_cmpuint(say_relayed(&fx, "!closed now"), ==, 0);
+	g_assert_cmpuint(closed->runs, ==, 0);
+
+	/* A handler that is safe for anybody is safe for relayed words. */
+	before = fx.channel->sent->len;
+	say_relayed(&fx, "!open now");
+	PUMP_UNTIL(fx.channel->sent->len > before);
+	g_assert_cmpuint(open->runs, ==, 1);
+
+	before = fx.channel->sent->len;
+	say_relayed(&fx, "!help");
+	PUMP_UNTIL(fx.channel->sent->len > before);
+	g_assert_null(strstr(last_reply(&fx), "!mark"));
+	g_assert_null(strstr(last_reply(&fx), "!sessions"));
+	g_assert_null(strstr(last_reply(&fx), "!closed"));
+	g_assert_nonnull(strstr(last_reply(&fx), "!open"));
+
+	/* The control: the same sender's own words run them. */
+	g_assert_cmpuint(say(&fx, "!sessions", TRUE), ==, 1);
+	g_assert_cmpuint(say(&fx, "!closed now", TRUE), ==, 1);
+	g_assert_cmpuint(closed->runs, ==, 1);
+
+	app_fx_clear(&fx);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -1136,6 +1208,8 @@ main(int argc, char *argv[])
 	g_test_add_func("/sender-trust/help", test_help);
 	g_test_add_func("/sender-trust/config-command", test_config_command);
 	g_test_add_func("/sender-trust/plugin-command", test_plugin_command);
+	g_test_add_func("/sender-trust/relayed-words-run-no-command",
+	                test_relayed_words_run_no_command);
 	g_test_add_func("/sender-trust/override", test_override);
 	g_test_add_func("/sender-trust/reply-quote-length",
 	                test_reply_quote_length);
