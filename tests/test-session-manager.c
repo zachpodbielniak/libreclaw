@@ -1637,12 +1637,55 @@ test_session_manager_limit_remove_answers_waiter(void)
     limit_order_await(&o, 1);
     g_assert_cmpuint(o.answered, ==, 0);
 
+    /* let go first: a session somebody holds is in use, and is not
+     * removed (VENTURE #909) */
+    g_object_unref(held);
     lc_session_manager_remove(mgr, "room-a");
     limit_order_await(&o, 1);
 
     g_assert_cmpstr(o.order->str, ==, "room-b");
-    g_object_unref(held);
     g_string_free(o.order, TRUE);
+}
+
+static void
+count_removed(LcSessionManager *mgr, const gchar *key, gpointer user_data)
+{
+    (void)mgr;
+    (void)key;
+    (*(guint *)user_data)++;
+}
+
+/*
+ * VENTURE #909 item 2: remove (podomation's session_reset) took a
+ * session out mid-turn -- its turn finished outside the table while the
+ * next message made a second session under the key -- and emitted no
+ * ::session-removed, so the MCP provisioner never revoked its key.  A
+ * session in use (here: held, as a drain holds it) is refused; a free
+ * one is removed and announced.
+ */
+static void
+test_session_manager_remove_refuses_in_use_and_announces(void)
+{
+    g_autoptr(LcSessionManager) mgr = create_test_manager(4);
+    LcSession *held;
+    guint removed = 0;
+
+    g_signal_connect(mgr, "session-removed", G_CALLBACK(count_removed),
+                     &removed);
+
+    held = g_object_ref(lc_session_manager_get_or_create(mgr, "busy"));
+    lc_session_manager_remove(mgr, "busy");
+    g_assert_true(lc_session_manager_get(mgr, "busy") == held);
+    g_assert_cmpuint(removed, ==, 0);
+
+    g_object_unref(held);
+    lc_session_manager_remove(mgr, "busy");
+    g_assert_null(lc_session_manager_get(mgr, "busy"));
+    g_assert_cmpuint(removed, ==, 1);
+
+    /* nothing there: nothing announced */
+    lc_session_manager_remove(mgr, "busy");
+    g_assert_cmpuint(removed, ==, 1);
 }
 
 /*
@@ -4423,6 +4466,8 @@ main(int argc, char *argv[])
                     test_session_manager_limit_retry_waiters_answers_released_hold);
     g_test_add_func("/session-manager/limit/remove-answers-waiter",
                     test_session_manager_limit_remove_answers_waiter);
+    g_test_add_func("/session-manager/remove-refuses-in-use-and-announces",
+                    test_session_manager_remove_refuses_in_use_and_announces);
     g_test_add_func("/session-manager/limit/raised-limit-answers-waiters-in-order",
                     test_session_manager_limit_raised_limit_answers_waiters_in_order);
     g_test_add_func("/session-manager/limit/parked-session-expires",

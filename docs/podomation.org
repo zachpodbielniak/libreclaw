@@ -191,7 +191,7 @@ If both block and modify are called in the same event dispatch, block takes prio
 | Handler                | Arguments              | Description                                |
 |------------------------+------------------------+--------------------------------------------|
 | =set_model=            | =session_key=, =model= | Change the AI model for a session          |
-| =session_reset=        | =session_key=          | Clear a session's conversation history     |
+| =session_reset=        | =session_key=          | Clear a session's conversation history; refused (logged) while its turn runs, and its API key is revoked (since 0.45.2) |
 | =inject_system_prompt= | =session_key=, =text=  | Inject text into the session system prompt |
 
 *** System

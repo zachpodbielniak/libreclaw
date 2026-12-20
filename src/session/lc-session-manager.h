@@ -257,8 +257,10 @@ lc_session_manager_get(
  *
  * Removes and unrefs the session identified by @session_key, and
  * forgets its conversation if it was parked. The freed slot is offered
- * to the callers waiting in lc_session_manager_wait_for_session().
- * If no session exists for the key, this function does nothing.
+ * to the callers waiting in lc_session_manager_wait_for_session(), and
+ * #LcSessionManager::session-removed is emitted.  If no session exists
+ * for the key, this function does nothing; if its turn is running or
+ * about to, nothing is removed and a message says so (since 0.45.2).
  */
 void
 lc_session_manager_remove(

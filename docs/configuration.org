@@ -2289,7 +2289,7 @@ The =lc_event= module is automatically registered by libreclaw. It implements bo
 | =block_message=        | =reason=                  | Block in-flight message (on_message/on_response only)        |
 | =modify_message=       | =new_body=                | Replace in-flight message body                               |
 | =set_model=            | =session_key=, =model=    | Change AI model for a session                                |
-| =session_reset=        | =session_key=             | Clear a session's conversation                               |
+| =session_reset=        | =session_key=             | Clear a session's conversation; refused (logged) while its turn runs, and its API key is revoked (since 0.45.2) |
 | =reload_config=        | /(none)/                  | Trigger config hot-reload                                    |
 | =get_budget=           | =channel=, =room=         | Query budget usage (returns percent, used, remaining, limit) |
 | =inject_system_prompt= | =session_key=, =text=     | Inject text into session system prompt                       |

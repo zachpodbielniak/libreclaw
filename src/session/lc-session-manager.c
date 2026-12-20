@@ -1533,10 +1533,24 @@ lc_session_manager_remove(
     LcSessionManager *self,
     const gchar      *session_key
 ){
-    gboolean dropped = FALSE;
+    gboolean   dropped = FALSE;
+    LcSession *session;
 
     g_return_if_fail(LC_IS_SESSION_MANAGER(self));
     g_return_if_fail(session_key != NULL);
+
+    /*
+     * A session in use is not removed (VENTURE #909 item 2), as the drop
+     * and the eviction refuse it: its turn would finish outside the
+     * table while the next message made a second session under the
+     * same key.  Podomation's session_reset reaches here mid-turn.
+     */
+    session = lc_session_manager_get(self, session_key);
+    if (session != NULL && !session_is_evictable(session)) {
+        g_message("Session '%s': remove refused, a turn is running or "
+                  "about to", session_key);
+        return;
+    }
 
     if (g_hash_table_remove(self->sessions, session_key)) {
         g_info("Session removed: '%s' (%u remaining)",
@@ -1558,6 +1572,15 @@ lc_session_manager_remove(
     if (dropped) {
         session_deactivate_row(self, session_key);
         session_persist_memory(self);
+
+        /*
+         * Announced like a drop or an eviction, so what hangs off a
+         * session goes with it -- the MCP provisioner revokes its API
+         * key and endpoint file on this signal, and a removed session's
+         * key otherwise stayed valid until its TTL (VENTURE #909).
+         */
+        g_signal_emit(self, sm_signals[SIGNAL_SESSION_REMOVED], 0,
+                      session_key);
     }
 
     /* Its slot is free: a waiter may take it */
