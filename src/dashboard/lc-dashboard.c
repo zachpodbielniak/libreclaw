@@ -10,6 +10,7 @@
 #include "libreclaw.h"
 #include "lc-dashboard-pages.h"
 #include "util/lc-spawn.h"
+#include "util/lc-secret.h"
 
 #include <libsoup/soup.h>
 #include <json-glib/json-glib.h>
@@ -35,6 +36,8 @@ struct _LcDashboard {
     gchar            *visualizer_path;  /* owned, directory containing visualizer/ */
     gint64            start_time;
     gboolean          running;
+    gchar            *csrf_token;       /* owned; minted at start (#762) */
+    GStrv             allowed_hosts;    /* owned; extra Host names (#762) */
 };
 
 G_DEFINE_FINAL_TYPE(LcDashboard, lc_dashboard, G_TYPE_OBJECT)
@@ -155,6 +158,251 @@ parse_request_body(SoupServerMessage *msg)
     }
 
     return parser;
+}
+
+/* ------------------------------------------------------------------ */
+/* Request guard (VENTURE #762)                                        */
+/*                                                                     */
+/* The dashboard has no login, and six of its routes change something  */
+/* -- one injects a turn into any session, one runs a configured        */
+/* command through a shell.  Loopback was the only fence, and a        */
+/* loopback port is reachable by every web page the operator opens: a  */
+/* cross-site text/plain POST needs no preflight, and DNS rebinding     */
+/* makes a hostile page same-origin with 127.0.0.1.  So:                */
+/*                                                                     */
+/*  - every request must name the dashboard in Host: an IP literal,    */
+/*    "localhost", or a name in dashboard.allowed_hosts.  A rebinding  */
+/*    attack needs a DNS name of the attacker's, so it fails here;     */
+/*  - only GET, HEAD and POST are read, and no body over               */
+/*    DASHBOARD_BODY_MAX is kept (the API server's #704 pattern);      */
+/*  - a write must be a POST, same-origin by Origin and Sec-Fetch-Site */
+/*    when the browser sends them, and carry the per-process CSRF      */
+/*    token -- a form field csrf_token, or an X-CSRF-Token header.     */
+/*    The token is in every page's forms and at GET /api/csrf, which   */
+/*    only a same-origin page can read.                                 */
+/* ------------------------------------------------------------------ */
+
+#define DASHBOARD_BODY_MAX       (1024 * 1024)
+#define DASH_BODY_TOO_LARGE_KEY  "lc-dash-body-too-large"
+#define DASH_BODY_SEEN_KEY       "lc-dash-body-seen"
+
+/* The host part of a Host header value, lowercased; NULL if malformed. */
+static gchar *
+host_name_of(const gchar *host)
+{
+    const gchar *end;
+
+    if (host == NULL || *host == '\0')
+        return NULL;
+    if (host[0] == '[') {
+        end = strchr(host, ']');
+        if (end == NULL || (end[1] != '\0' && end[1] != ':'))
+            return NULL;
+        return g_ascii_strdown(host + 1, end - host - 1);
+    }
+    end = strchr(host, ':');
+    /* More than one colon without brackets is not a Host value. */
+    if (end != NULL && strchr(end + 1, ':') != NULL)
+        return NULL;
+    return g_ascii_strdown(host, end != NULL ? end - host : -1);
+}
+
+static gboolean
+host_allowed(
+    LcDashboard       *self,
+    SoupServerMessage *msg
+){
+    const gchar *host = soup_message_headers_get_one(
+        soup_server_message_get_request_headers(msg), "Host");
+    g_autofree gchar *name = host_name_of(host);
+    guint i;
+
+    if (name == NULL)
+        return FALSE;
+    if (g_hostname_is_ip_address(name) || g_strcmp0(name, "localhost") == 0)
+        return TRUE;
+    for (i = 0; self->allowed_hosts != NULL && self->allowed_hosts[i] != NULL;
+         i++)
+        if (g_ascii_strcasecmp(self->allowed_hosts[i], name) == 0)
+            return TRUE;
+    return FALSE;
+}
+
+/* Whether the browser, if it said anything, said this is same-origin. */
+static gboolean
+same_origin(SoupServerMessage *msg)
+{
+    SoupMessageHeaders *hdrs = soup_server_message_get_request_headers(msg);
+    const gchar *host   = soup_message_headers_get_one(hdrs, "Host");
+    const gchar *origin = soup_message_headers_get_one(hdrs, "Origin");
+    const gchar *site   = soup_message_headers_get_one(hdrs, "Sec-Fetch-Site");
+
+    if (site != NULL && g_ascii_strcasecmp(site, "same-origin") != 0 &&
+        g_ascii_strcasecmp(site, "none") != 0)
+        return FALSE;
+    if (origin != NULL) {
+        g_autofree gchar *http = NULL;
+        g_autofree gchar *https = NULL;
+
+        if (host == NULL)
+            return FALSE;
+        http  = g_strconcat("http://", host, NULL);
+        https = g_strconcat("https://", host, NULL);
+        return g_ascii_strcasecmp(origin, http) == 0 ||
+               g_ascii_strcasecmp(origin, https) == 0;
+    }
+    return TRUE;
+}
+
+static void
+dash_got_chunk(
+    SoupServerMessage *msg,
+    GBytes            *chunk,
+    gpointer           user_data
+){
+    gsize seen;
+
+    (void)user_data;
+    seen = GPOINTER_TO_SIZE(g_object_get_data(G_OBJECT(msg),
+                                              DASH_BODY_SEEN_KEY));
+    seen += g_bytes_get_size(chunk);
+    g_object_set_data(G_OBJECT(msg), DASH_BODY_SEEN_KEY,
+                      GSIZE_TO_POINTER(seen));
+    if (seen > DASHBOARD_BODY_MAX &&
+        g_object_get_data(G_OBJECT(msg), DASH_BODY_TOO_LARGE_KEY) == NULL)
+    {
+        SoupMessageBody *body = soup_server_message_get_request_body(msg);
+
+        g_object_set_data(G_OBJECT(msg), DASH_BODY_TOO_LARGE_KEY,
+                          GINT_TO_POINTER(1));
+        soup_message_body_set_accumulate(body, FALSE);
+        soup_message_body_truncate(body);
+    }
+}
+
+/* Before any body is read, for every route. */
+static void
+dashboard_early(
+    SoupServer        *server,
+    SoupServerMessage *msg,
+    const char        *path,
+    GHashTable        *query,
+    gpointer           user_data
+){
+    LcDashboard *self = LC_DASHBOARD(user_data);
+    const gchar *method = soup_server_message_get_method(msg);
+    SoupMessageHeaders *hdrs = soup_server_message_get_request_headers(msg);
+
+    (void)server;
+    (void)path;
+    (void)query;
+
+    if (!host_allowed(self, msg)) {
+        send_json_error(msg, 403, "Host not allowed; add it to "
+                                  "dashboard.allowed_hosts");
+        return;
+    }
+    if (method != SOUP_METHOD_GET && method != SOUP_METHOD_HEAD &&
+        method != SOUP_METHOD_POST) {
+        send_json_error(msg, 405, "Method not allowed");
+        return;
+    }
+    if (soup_message_headers_get_encoding(hdrs) ==
+            SOUP_ENCODING_CONTENT_LENGTH &&
+        soup_message_headers_get_content_length(hdrs) >
+            (goffset)DASHBOARD_BODY_MAX) {
+        /* Answered without the body; and none of it kept if it comes. */
+        soup_message_body_set_accumulate(
+            soup_server_message_get_request_body(msg), FALSE);
+        send_json_error(msg, 413, "Request body too large");
+        return;
+    }
+    g_signal_connect(msg, "got-chunk", G_CALLBACK(dash_got_chunk), NULL);
+}
+
+/* The CSRF token a write presented: the header, else the form field. */
+static gchar *
+presented_csrf_token(SoupServerMessage *msg)
+{
+    SoupMessageHeaders *hdrs = soup_server_message_get_request_headers(msg);
+    const gchar *header = soup_message_headers_get_one(hdrs, "X-CSRF-Token");
+    const gchar *ctype = soup_message_headers_get_content_type(hdrs, NULL);
+    SoupMessageBody *body;
+    g_autoptr(GBytes) bytes = NULL;
+    g_autofree gchar *text = NULL;
+    g_autoptr(GHashTable) form = NULL;
+    const gchar *field;
+
+    if (header != NULL)
+        return g_strdup(header);
+    if (g_strcmp0(ctype, "application/x-www-form-urlencoded") != 0)
+        return NULL;
+    body = soup_server_message_get_request_body(msg);
+    if (body == NULL)
+        return NULL;
+    bytes = soup_message_body_flatten(body);
+    text = g_strndup(g_bytes_get_data(bytes, NULL), g_bytes_get_size(bytes));
+    form = soup_form_decode(text);
+    field = form != NULL ? g_hash_table_lookup(form, "csrf_token") : NULL;
+    return g_strdup(field);
+}
+
+/*
+ * dashboard_write_allowed:
+ *
+ * The one gate every route that changes something calls first.
+ * Answers and returns %FALSE when the request may not write.
+ */
+static gboolean
+dashboard_write_allowed(
+    LcDashboard       *self,
+    SoupServerMessage *msg
+){
+    g_autofree gchar *token = NULL;
+
+    if (soup_server_message_get_method(msg) != SOUP_METHOD_POST) {
+        send_json_error(msg, 405, "Method not allowed: use POST");
+        return FALSE;
+    }
+    if (g_object_get_data(G_OBJECT(msg), DASH_BODY_TOO_LARGE_KEY) != NULL) {
+        send_json_error(msg, 413, "Request body too large");
+        return FALSE;
+    }
+    if (!same_origin(msg)) {
+        send_json_error(msg, 403, "Cross-origin request refused");
+        return FALSE;
+    }
+    token = presented_csrf_token(msg);
+    if (token == NULL || self->csrf_token == NULL ||
+        !lc_secret_equals(token, self->csrf_token)) {
+        send_json_error(msg, 403, "Missing or wrong CSRF token "
+                                  "(GET /api/csrf)");
+        return FALSE;
+    }
+    return TRUE;
+}
+
+static void
+handle_api_csrf(
+    SoupServer        *server,
+    SoupServerMessage *msg,
+    const char        *path,
+    GHashTable        *query,
+    gpointer           user_data
+){
+    LcDashboard *self = LC_DASHBOARD(user_data);
+    g_autofree gchar *json = NULL;
+
+    (void)server;
+    (void)path;
+    (void)query;
+
+    /* No CORS header: only a same-origin page can read this. */
+    json = g_strdup_printf("{\"csrf_token\":\"%s\"}", self->csrf_token);
+    soup_message_headers_replace(
+        soup_server_message_get_response_headers(msg),
+        "Cache-Control", "no-store");
+    send_json_response(msg, 200, json);
 }
 
 /* ------------------------------------------------------------------ */
@@ -361,6 +609,12 @@ handle_root(
      * 0.24.0 this served one static 291-line C string literal, which
      * is why the UI had three tabs and no way to grow.
      */
+    /* Every page that changes something is a POST (#762). */
+    if (soup_server_message_get_method(msg) != SOUP_METHOD_GET &&
+        soup_server_message_get_method(msg) != SOUP_METHOD_HEAD &&
+        !dashboard_write_allowed(self, msg))
+        return;
+
     if (self->pages != NULL && lc_dash_pages_dispatch(self->pages, msg))
         return;
 
@@ -823,6 +1077,9 @@ handle_api_chat_send(
     (void)path;
     (void)query;
 
+    if (!dashboard_write_allowed(self, msg))
+        return;
+
     if (self->session_manager == NULL) {
         send_json_error(msg, 503, "Session manager not available");
         return;
@@ -1179,6 +1436,9 @@ handle_api_chat_switch(
     (void)path;
     (void)query;
 
+    if (!dashboard_write_allowed(self, msg))
+        return;
+
     parser = parse_request_body(msg);
     if (parser == NULL) {
         send_json_error(msg, 400, "Invalid JSON body");
@@ -1419,6 +1679,9 @@ handle_api_commands_run(
     (void)server;
     (void)path;
     (void)query;
+
+    if (!dashboard_write_allowed(self, msg))
+        return;
 
     if (self->config == NULL) {
         send_json_error(msg, 503, "Config not available");
@@ -1730,6 +1993,8 @@ lc_dashboard_finalize(GObject *object)
     g_free(self->workspace);
     g_free(self->active_session_key);
     g_free(self->visualizer_path);
+    g_free(self->csrf_token);
+    g_strfreev(self->allowed_hosts);
 
     G_OBJECT_CLASS(lc_dashboard_parent_class)->finalize(object);
 }
@@ -1782,6 +2047,9 @@ lc_dashboard_new(gpointer     database,
         self->config = LC_CONFIG(config);
 
     self->workspace = g_strdup(workspace);
+    if (self->config != NULL)
+        self->allowed_hosts = lc_config_get_dashboard_allowed_hosts(
+            self->config);
     self->active_session_key = g_strdup(
         "dashboard:local:dashboard-user");
 
@@ -1884,6 +2152,16 @@ lc_dashboard_new(gpointer     database,
 }
 
 void
+lc_dashboard_set_allowed_hosts(LcDashboard         *self,
+                               const gchar * const *hosts)
+{
+    g_return_if_fail(LC_IS_DASHBOARD(self));
+
+    g_strfreev(self->allowed_hosts);
+    self->allowed_hosts = g_strdupv((gchar **)hosts);
+}
+
+void
 lc_dashboard_set_visualizer_path(LcDashboard *self,
                                   const gchar *path)
 {
@@ -1891,6 +2169,25 @@ lc_dashboard_set_visualizer_path(LcDashboard *self,
 
     g_free(self->visualizer_path);
     self->visualizer_path = g_strdup(path);
+}
+
+/*
+ * dash_route:
+ *
+ * Registers @callback at @path with dashboard_early() in front of it.
+ * libsoup runs the early handler of the *most specific* registered
+ * path, not of every prefix, so one early handler at "/" guarded the
+ * root page and nothing else; each route needs its own.
+ */
+static void
+dash_route(
+    LcDashboard          *self,
+    const gchar          *path,
+    SoupServerCallback    callback
+){
+    soup_server_add_early_handler(self->server, path, dashboard_early, self,
+                                  NULL);
+    soup_server_add_handler(self->server, path, callback, self, NULL);
 }
 
 gboolean
@@ -1907,37 +2204,35 @@ lc_dashboard_start(LcDashboard *self,
         return FALSE;
     }
 
+    /* Host, method and body cap for every route, before the body (#762). */
+    g_clear_pointer(&self->csrf_token, g_free);
+    self->csrf_token = lc_secret_new_hex(32, error);
+    if (self->csrf_token == NULL)
+        return FALSE;
+
     self->server = soup_server_new(NULL, NULL);
+    dash_route(self, "/api/csrf", handle_api_csrf);
+    if (self->pages != NULL)
+        lc_dash_pages_set_csrf_token(self->pages, self->csrf_token);
 
     /* Existing routes */
-    soup_server_add_handler(self->server, "/",
-                            handle_root, self, NULL);
-    soup_server_add_handler(self->server, "/api/stats",
-                            handle_api_stats, self, NULL);
-    soup_server_add_handler(self->server, "/api/sessions",
-                            handle_api_sessions, self, NULL);
-    soup_server_add_handler(self->server, "/api/audit",
-                            handle_api_audit, self, NULL);
+    dash_route(self, "/", handle_root);
+    dash_route(self, "/api/stats", handle_api_stats);
+    dash_route(self, "/api/sessions", handle_api_sessions);
+    dash_route(self, "/api/audit", handle_api_audit);
 
     /* Chat routes */
-    soup_server_add_handler(self->server, "/api/chat/send",
-                            handle_api_chat_send, self, NULL);
-    soup_server_add_handler(self->server, "/api/chat/history",
-                            handle_api_chat_history, self, NULL);
-    soup_server_add_handler(self->server, "/api/chat/sessions",
-                            handle_api_chat_sessions, self, NULL);
-    soup_server_add_handler(self->server, "/api/chat/switch",
-                            handle_api_chat_switch, self, NULL);
+    dash_route(self, "/api/chat/send", handle_api_chat_send);
+    dash_route(self, "/api/chat/history", handle_api_chat_history);
+    dash_route(self, "/api/chat/sessions", handle_api_chat_sessions);
+    dash_route(self, "/api/chat/switch", handle_api_chat_switch);
 
     /* Command routes */
-    soup_server_add_handler(self->server, "/api/commands",
-                            handle_api_commands, self, NULL);
-    soup_server_add_handler(self->server, "/api/commands/run",
-                            handle_api_commands_run, self, NULL);
+    dash_route(self, "/api/commands", handle_api_commands);
+    dash_route(self, "/api/commands/run", handle_api_commands_run);
 
     /* Visualizer route — serves visualizer/index.html and vendor files */
-    soup_server_add_handler(self->server, "/visualizer",
-                            handle_visualizer, self, NULL);
+    dash_route(self, "/visualizer", handle_visualizer);
 
     {
         g_autoptr(GSocketAddress) addr = NULL;

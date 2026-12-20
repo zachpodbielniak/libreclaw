@@ -57,6 +57,18 @@ void
 lc_dash_pages_free(LcDashPages *self);
 
 /**
+ * lc_dash_pages_set_csrf_token:
+ * @self: the pages
+ * @token: the dashboard's CSRF token
+ *
+ * The token every form the pages render carries as csrf_token
+ * (VENTURE #762); the dashboard refuses a POST without it.
+ */
+void
+lc_dash_pages_set_csrf_token(LcDashPages *self,
+                             const gchar *token);
+
+/**
  * lc_dash_pages_dispatch:
  * @self: an #LcDashPages
  * @msg: the incoming #SoupServerMessage

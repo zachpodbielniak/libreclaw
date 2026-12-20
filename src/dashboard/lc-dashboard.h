@@ -81,6 +81,23 @@ gboolean
 lc_dashboard_is_running(LcDashboard *self);
 
 /**
+ * lc_dashboard_set_allowed_hosts:
+ * @self: an #LcDashboard
+ * @hosts: (array zero-terminated=1) (nullable): host names
+ *
+ * Names, besides any IP address and "localhost", that a request's Host
+ * header may carry -- the name a reverse proxy forwards, say.  Any
+ * other Host is refused (403), which is what stops a DNS-rebinding page
+ * from reaching the dashboard.  Read from dashboard.allowed_hosts by
+ * lc_dashboard_new(); this replaces that list.
+ *
+ * Since: 0.45.0
+ */
+void
+lc_dashboard_set_allowed_hosts(LcDashboard         *self,
+                               const gchar * const *hosts);
+
+/**
  * lc_dashboard_set_visualizer_path:
  * @self: an #LcDashboard
  * @path: filesystem path to the directory containing visualizer/index.html

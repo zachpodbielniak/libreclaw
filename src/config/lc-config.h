@@ -1105,6 +1105,20 @@ const gchar *
 lc_config_get_dashboard_bind_address(LcConfig *self);
 
 /**
+ * lc_config_get_dashboard_allowed_hosts:
+ * @self: an #LcConfig
+ *
+ * dashboard.allowed_hosts: host names, besides IP addresses and
+ * "localhost", that a dashboard request's Host header may carry.
+ *
+ * Returns: (transfer full) (nullable): the names, or %NULL when unset
+ *
+ * Since: 0.45.0
+ */
+GStrv
+lc_config_get_dashboard_allowed_hosts(LcConfig *self);
+
+/**
  * lc_config_get_dashboard_visualizer_path:
  * @self: an #LcConfig
  *

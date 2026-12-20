@@ -1385,17 +1385,26 @@ session:
 # Embedded web dashboard that provides JSON APIs and a simple
 # HTML UI for monitoring sessions, messages, and audit logs.
 #
-# ⚠ THE DASHBOARD HAS NO AUTHENTICATION.
+# ⚠ THE DASHBOARD HAS NO LOGIN.
 #
-# Not a single route checks a credential, and six of them change
-# something.  The one named `commands/run` below spawns a configured
-# command through a shell, so anyone who can reach the port can run it
-# without presenting anything.  The
-# defaults below -- disabled, and loopback when enabled -- are the only
-# thing standing in front of that.  Widening `bind_address` hands the
-# network a command runner.
+# Since 0.45.0 (VENTURE #762) it is guarded against the web pages the
+# operator opens, which loopback alone never was: a cross-site POST
+# needs no preflight, and DNS rebinding makes a hostile page
+# same-origin with 127.0.0.1.  Every request must carry a Host that is
+# an IP address, "localhost" or a name in allowed_hosts (403
+# otherwise); only GET, HEAD and POST are read, and bodies over 1 MiB
+# are refused unread (413); every write must be a POST, same-origin
+# when the browser says (Origin, Sec-Fetch-Site), and carry the
+# dashboard's CSRF token -- the csrf_token field the pages put in their
+# forms, or an X-CSRF-Token header with the value from GET /api/csrf.
 #
-# Endpoints, all unauthenticated:
+# None of that stops something that can open a TCP connection to the
+# port and read /api/csrf: another local user, or the network if
+# `bind_address` is widened.  `commands/run` below spawns a configured
+# command through a shell.  Keep it on loopback, or behind a reverse
+# proxy that authenticates.
+#
+# Endpoints (no login; writes need the CSRF token):
 #
 #   Pages (GET)
 #     /            /audit       /costs      /cron      /inbox
@@ -1403,6 +1412,7 @@ session:
 #     /visualizer
 #
 #   JSON, read (GET)
+#     /api/csrf            the CSRF token writes must present
 #     /api/stats           active sessions, messages, uptime
 #     /api/sessions        active session list
 #     /api/audit           audit log entries (?limit=N&action=X)
@@ -1427,6 +1437,10 @@ session:
 #   enabled: false
 #   port: 8484
 #   bind_address: "127.0.0.1"
+#   # Host names a request may carry besides IP addresses and
+#   # "localhost" -- the name a reverse proxy forwards.  Any other Host
+#   # is refused, which is what defeats DNS rebinding.
+#   # allowed_hosts: ["dash.example.org"]
 #   # visualizer_path: /usr/share/libreclaw/visualizer
 #   #   Override the filesystem path to the visualizer/ directory.
 #   #   Defaults to a directory named "visualizer" next to the binary.

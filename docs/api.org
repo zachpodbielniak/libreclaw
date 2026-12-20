@@ -939,7 +939,10 @@ Dismiss keeps the row and its history; delete does not. Dismiss is the
 everyday "I have dealt with this", delete is for items that should never
 have been filed.
 
-*The dashboard has no authentication.* These are unauthenticated
-mutations, reachable by anything that can reach the port. Reads were
-already exposed the same way, but writes are a step further --- bind the
+*The dashboard has no login.* Since 0.45.0 (VENTURE #762) each form
+carries the dashboard's CSRF token and a write is refused without it, from
+another origin, or under a =Host= that is not the dashboard's (see
+[[file:configuration.org::*Request guard (Since 0.45.0, VENTURE #762)][Request guard]]),
+so a web page the operator opens cannot submit these.  Anything that can
+open a connection to the port and read =/api/csrf= still can --- bind the
 dashboard accordingly, or leave the inbox to the authenticated REST API.

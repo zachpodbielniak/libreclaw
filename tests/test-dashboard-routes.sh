@@ -29,7 +29,7 @@ dashboard="${root}/src/dashboard"
 
 # Every path the dashboard registers, from the registrations themselves.
 registered=$(
-    grep -ohE '(soup_server_add_handler|htmx_router_(post|get))[[:space:]]*\([^,]+,[[:space:]]*"[^"]+"' \
+    grep -ohE '(soup_server_add_handler|dash_route|htmx_router_(post|get))[[:space:]]*\([^,]+,[[:space:]]*"[^"]+"' \
          "${dashboard}"/*.c \
     | grep -oE '"[^"]+"' \
     | tr -d '"' \
@@ -85,8 +85,8 @@ then
     echo "dashboard-routes: FAILED" >&2
     echo "dashboard-routes: update the Endpoints block in" >&2
     echo "dashboard-routes: data/default-config.yaml.  It is what somebody" >&2
-    echo "dashboard-routes: reads before widening bind_address, and none of" >&2
-    echo "dashboard-routes: these routes checks a credential." >&2
+    echo "dashboard-routes: reads before widening bind_address; the writes" >&2
+    echo "dashboard-routes: are guarded by a CSRF token, not a login." >&2
     exit 1
 fi
 

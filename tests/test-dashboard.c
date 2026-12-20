@@ -7,6 +7,7 @@
 #include "libreclaw.h"
 
 #include <glib/gstdio.h>
+#include <libsoup/soup.h>
 #include <errno.h>
 #include <netinet/in.h>
 #include <string.h>
@@ -601,6 +602,28 @@ test_visualizer_config_path_wins(void)
 }
 
 /*
+ * The dashboard's CSRF token, read from GET /api/csrf as a same-origin
+ * page would (#762).  NULL when the dashboard did not answer.
+ */
+static gchar *
+dashboard_csrf_token(guint port, gint timeout_sec)
+{
+    gchar        buf[4096];
+    const gchar *p;
+    const gchar *end;
+
+    if (raw_http_get_timeout(port, "/api/csrf", buf, sizeof(buf),
+                             timeout_sec) != 200)
+        return NULL;
+    p = strstr(buf, "\"csrf_token\":\"");
+    if (p == NULL)
+        return NULL;
+    p += strlen("\"csrf_token\":\"");
+    end = strchr(p, '"');
+    return end != NULL ? g_strndup(p, (gsize)(end - p)) : NULL;
+}
+
+/*
  * Minimal urlencoded POST. The dashboard's inbox actions are plain
  * forms, so this is exactly what a browser sends.
  */
@@ -636,14 +659,22 @@ raw_http_post_timeout(guint port, const gchar *path, const gchar *body,
         return 0;
     }
 
-    req = g_strdup_printf(
-        "POST %s HTTP/1.1\r\n"
-        "Host: 127.0.0.1:%u\r\n"
-        "Content-Type: application/x-www-form-urlencoded\r\n"
-        "Content-Length: %" G_GSIZE_FORMAT "\r\n"
-        "Connection: close\r\n"
-        "\r\n%s",
-        path, port, strlen(body), body);
+    /* A browser submitting one of the dashboard's own forms sends the
+     * CSRF token the page rendered into it (#762). */
+    {
+        g_autofree gchar *token = dashboard_csrf_token(port, timeout_sec);
+        g_autofree gchar *full = g_strdup_printf("%s&csrf_token=%s", body,
+                                                 token != NULL ? token : "");
+
+        req = g_strdup_printf(
+            "POST %s HTTP/1.1\r\n"
+            "Host: 127.0.0.1:%u\r\n"
+            "Content-Type: application/x-www-form-urlencoded\r\n"
+            "Content-Length: %" G_GSIZE_FORMAT "\r\n"
+            "Connection: close\r\n"
+            "\r\n%s",
+            path, port, strlen(full), full);
+    }
 
     if (send(fd, req, strlen(req), 0) < 0) {
         close(fd);
@@ -1027,6 +1058,8 @@ inbox_action_thread(gpointer user_data)
     ctx->ok &= (g_strstr_len(buf, -1, "/inbox/state") != NULL);
     ctx->ok &= (g_strstr_len(buf, -1, "/inbox/answer") != NULL);
     ctx->ok &= (g_strstr_len(buf, -1, "/inbox/delete") != NULL);
+    /* ...and every form carries the CSRF token (#762). */
+    ctx->ok &= (g_strstr_len(buf, -1, "name=\"csrf_token\"") != NULL);
 
     /* Ack. 303 rather than 200: a refresh must not replay the POST. */
     form = g_strdup_printf("id=%" G_GINT64_FORMAT "&state=ack", ctx->id);
@@ -1323,11 +1356,313 @@ out:
     g_unlink(db_path);
 }
 
+/* ================================================================= */
+/* The write guard (VENTURE #762)                                     */
+/* ================================================================= */
+
+/*
+ * Sends @request verbatim and returns the status; 0 for none.  The
+ * request names its own Host, Origin and body, which is the point.
+ */
+static gint
+raw_http_request(guint port, const gchar *request, gchar *response_buf,
+                 gsize buf_len)
+{
+    int                fd;
+    struct sockaddr_in addr;
+    gchar              buf[4096];
+    GString           *accum;
+    gssize             n;
+    struct timeval     tv;
+    fd_set             fds;
+    gint               status = 0;
+
+    fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0)
+        return 0;
+    tv.tv_sec = 5;
+    tv.tv_usec = 0;
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family      = AF_INET;
+    addr.sin_port        = g_htons((guint16)port);
+    addr.sin_addr.s_addr = g_htonl(INADDR_LOOPBACK);
+    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
+        close(fd);
+        return 0;
+    }
+    if (send(fd, request, strlen(request), 0) < 0) {
+        close(fd);
+        return 0;
+    }
+    accum = g_string_new(NULL);
+    while (1) {
+        FD_ZERO(&fds);
+        FD_SET(fd, &fds);
+        tv.tv_sec  = 5;
+        tv.tv_usec = 0;
+        if (select(fd + 1, &fds, NULL, NULL, &tv) <= 0)
+            break;
+        n = recv(fd, buf, sizeof(buf) - 1, 0);
+        if (n <= 0)
+            break;
+        g_string_append_len(accum, buf, n);
+    }
+    close(fd);
+    if (accum->len >= 12 && g_str_has_prefix(accum->str, "HTTP/"))
+        status = (gint)g_ascii_strtoll(accum->str + 9, NULL, 10);
+    if (response_buf != NULL && buf_len > 0) {
+        gsize copy_len = MIN(accum->len, buf_len - 1);
+
+        memcpy(response_buf, accum->str, copy_len);
+        response_buf[copy_len] = '\0';
+    }
+    g_string_free(accum, TRUE);
+    return status;
+}
+
+/* A POST of @body to @path with @headers (each ending "\r\n"). */
+static gint
+guard_post(guint port, const gchar *path, const gchar *host,
+           const gchar *headers, const gchar *ctype, const gchar *body)
+{
+    g_autofree gchar *req = g_strdup_printf(
+        "POST %s HTTP/1.1\r\n"
+        "Host: %s\r\n"
+        "%s"
+        "Content-Type: %s\r\n"
+        "Content-Length: %" G_GSIZE_FORMAT "\r\n"
+        "Connection: close\r\n"
+        "\r\n%s",
+        path, host, headers, ctype, strlen(body), body);
+
+    return raw_http_request(port, req, NULL, 0);
+}
+
+typedef struct {
+    guint      port;
+    GMainLoop *loop;
+    gboolean   ok;
+    gboolean   done;
+    gchar     *failure;
+} GuardCtx;
+
+#define GUARD_EXPECT(ctx, got, want, what)                                   \
+    G_STMT_START {                                                           \
+        gint got_ = (got);                                                   \
+        if (got_ != (want) && (ctx)->failure == NULL)                        \
+            (ctx)->failure = g_strdup_printf("%s: got %d, wanted %d",        \
+                                             (what), got_, (want));          \
+    } G_STMT_END
+
+static gpointer
+guard_thread(gpointer user_data)
+{
+    GuardCtx         *ctx = user_data;
+    static const gchar * const writes[] = {
+        "/api/chat/send", "/api/chat/switch", "/api/commands/run",
+        "/inbox/state", "/inbox/answer", "/inbox/delete", NULL
+    };
+    g_autofree gchar *host = g_strdup_printf("127.0.0.1:%u", ctx->port);
+    g_autofree gchar *token = NULL;
+    g_autofree gchar *with_token = NULL;
+    g_autofree gchar *same = NULL;
+    gchar             buf[4096];
+    guint             i;
+
+    token = dashboard_csrf_token(ctx->port, 5);
+    if (token == NULL) {
+        ctx->failure = g_strdup("GET /api/csrf gave no token");
+        goto out;
+    }
+    with_token = g_strdup_printf("X-CSRF-Token: %s\r\n", token);
+    same = g_strdup_printf("X-CSRF-Token: %s\r\nOrigin: http://%s\r\n"
+                           "Sec-Fetch-Site: same-origin\r\n", token, host);
+
+    /*
+     * The hunt's repro: a hostile page POSTs text/plain, which needs no
+     * preflight.  Without the token every write is refused, before the
+     * handler -- which used to start a turn or run a command.
+     */
+    for (i = 0; writes[i] != NULL; i++) {
+        g_autofree gchar *what = g_strdup_printf("%s without a token",
+                                                 writes[i]);
+
+        GUARD_EXPECT(ctx, guard_post(ctx->port, writes[i], host,
+                                     "Origin: http://evil.example\r\n",
+                                     "text/plain",
+                                     "{\"message\":\"hi\",\"name\":\"x\"}"),
+                     403, what);
+        g_clear_pointer(&what, g_free);
+        what = g_strdup_printf("%s with a wrong token", writes[i]);
+        GUARD_EXPECT(ctx, guard_post(ctx->port, writes[i], host,
+                                     "X-CSRF-Token: 00\r\n",
+                                     "application/json",
+                                     "{\"message\":\"hi\"}"),
+                     403, what);
+    }
+
+    /* The token is not enough from another origin. */
+    GUARD_EXPECT(ctx, guard_post(ctx->port, "/api/chat/switch", host,
+                                 "Origin: http://evil.example\r\n"
+                                 "X-CSRF-Token: DUMMY\r\n",
+                                 "application/json", "{}"), 403,
+                 "cross-origin with a bad token");
+    {
+        g_autofree gchar *h = g_strdup_printf(
+            "%sOrigin: http://evil.example\r\n", with_token);
+
+        GUARD_EXPECT(ctx, guard_post(ctx->port, "/api/chat/switch", host, h,
+                                     "application/json",
+                                     "{\"session_key\":\"x\"}"),
+                     403, "token from another Origin");
+    }
+    {
+        g_autofree gchar *h = g_strdup_printf(
+            "%sSec-Fetch-Site: cross-site\r\n", with_token);
+
+        GUARD_EXPECT(ctx, guard_post(ctx->port, "/api/chat/switch", host, h,
+                                     "application/json",
+                                     "{\"session_key\":\"x\"}"),
+                     403, "token with Sec-Fetch-Site: cross-site");
+    }
+
+    /* A write is a POST. */
+    {
+        g_autofree gchar *req = g_strdup_printf(
+            "GET /api/chat/switch HTTP/1.1\r\nHost: %s\r\n%s"
+            "Connection: close\r\n\r\n", host, with_token);
+
+        GUARD_EXPECT(ctx, raw_http_request(ctx->port, req, NULL, 0), 405,
+                     "GET on a write route");
+    }
+
+    /* DNS rebinding: a page on the attacker's name, resolved to us. */
+    GUARD_EXPECT(ctx, raw_http_request(ctx->port,
+                     "GET /api/csrf HTTP/1.1\r\nHost: evil.example:8484\r\n"
+                     "Connection: close\r\n\r\n", NULL, 0),
+                 403, "a rebinding Host reading the token");
+    GUARD_EXPECT(ctx, raw_http_request(ctx->port,
+                     "GET /api/stats HTTP/1.1\r\nHost: evil.example\r\n"
+                     "Connection: close\r\n\r\n", NULL, 0),
+                 403, "a rebinding Host reading stats");
+    /* The configured name, and localhost, are fine. */
+    GUARD_EXPECT(ctx, raw_http_request(ctx->port,
+                     "GET /api/stats HTTP/1.1\r\nHost: dash.example:443\r\n"
+                     "Connection: close\r\n\r\n", NULL, 0),
+                 200, "an allowed_hosts name");
+    GUARD_EXPECT(ctx, raw_http_request(ctx->port,
+                     "GET /api/stats HTTP/1.1\r\nHost: localhost\r\n"
+                     "Connection: close\r\n\r\n", NULL, 0),
+                 200, "localhost");
+
+    /* Over the cap: refused, Content-Length or chunked. */
+    {
+        g_autoptr(GMainContext) tctx = g_main_context_new();
+        g_autofree gchar *url = g_strdup_printf(
+            "http://127.0.0.1:%u/api/chat/send", ctx->port);
+        g_autofree gchar *big = g_strnfill(2 * 1024 * 1024, 'x');
+        gint chunked;
+
+        g_main_context_push_thread_default(tctx);
+        for (chunked = 0; chunked < 2; chunked++) {
+            g_autoptr(SoupSession) session = soup_session_new();
+            g_autoptr(SoupMessage) msg = soup_message_new("POST", url);
+            g_autoptr(GBytes) bytes = g_bytes_new_static(big, strlen(big));
+            g_autoptr(GBytes) reply = NULL;
+
+            soup_message_headers_append(soup_message_get_request_headers(msg),
+                                        "X-CSRF-Token", token);
+            if (chunked) {
+                g_autoptr(GInputStream) stream =
+                    g_memory_input_stream_new_from_bytes(bytes);
+
+                soup_message_set_request_body(msg, "application/json",
+                                              stream, -1);
+            } else {
+                soup_message_set_request_body_from_bytes(
+                    msg, "application/json", bytes);
+            }
+            reply = soup_session_send_and_read(session, msg, NULL, NULL);
+            GUARD_EXPECT(ctx, (gint)soup_message_get_status(msg), 413,
+                         chunked ? "a chunked body over the cap"
+                                 : "a declared body over the cap");
+        }
+        g_main_context_pop_thread_default(tctx);
+    }
+
+    /* And the right request from the right page goes through. */
+    GUARD_EXPECT(ctx, guard_post(ctx->port, "/api/chat/switch", host, same,
+                                 "application/json",
+                                 "{\"session_key\":\"dash:guard\"}"),
+                 200, "a same-origin switch with the token");
+    {
+        g_autofree gchar *req = g_strdup_printf(
+            "POST /api/chat/switch HTTP/1.1\r\nHost: %s\r\n%s"
+            "Content-Type: application/json\r\nContent-Length: 2\r\n"
+            "Connection: close\r\n\r\n{}", host, with_token);
+
+        /* A non-browser client sends no Origin: the token decides. */
+        GUARD_EXPECT(ctx, raw_http_request(ctx->port, req, buf, sizeof(buf)),
+                     400, "a token-bearing client without Origin");
+    }
+
+out:
+    ctx->done = TRUE;
+    g_main_loop_quit(ctx->loop);
+    return NULL;
+}
+
+static gboolean
+guard_timeout_cb(gpointer data)
+{
+    GuardCtx *ctx = data;
+
+    if (ctx->failure == NULL)
+        ctx->failure = g_strdup("the requests did not finish in time");
+    g_main_loop_quit(ctx->loop);
+    return G_SOURCE_REMOVE;
+}
+
+static void
+test_dashboard_write_guard(void)
+{
+    LcDashboard *dash;
+    GError      *error = NULL;
+    GuardCtx     ctx = { 0, NULL, FALSE, FALSE, NULL };
+    GThread     *thr;
+    guint        timeout_id;
+
+    dash = lc_dashboard_new(NULL, NULL, NULL, NULL, NULL);
+    lc_dashboard_set_allowed_hosts(dash,
+        (const gchar * const[]){ "dash.example", NULL });
+    g_assert_true(lc_dashboard_start(dash, "127.0.0.1", 0, &error));
+    g_assert_no_error(error);
+    ctx.port = lc_dashboard_get_port(dash);
+    g_assert_cmpuint(ctx.port, >, 0);
+
+    ctx.loop = g_main_loop_new(NULL, FALSE);
+    timeout_id = g_timeout_add_seconds(60, guard_timeout_cb, &ctx);
+    thr = g_thread_new("dash-guard", guard_thread, &ctx);
+    g_main_loop_run(ctx.loop);
+    g_thread_join(thr);
+    if (ctx.done)
+        g_source_remove(timeout_id);
+    g_main_loop_unref(ctx.loop);
+
+    lc_dashboard_stop(dash);
+    g_object_unref(dash);
+    if (ctx.failure != NULL)
+        g_error("%s", ctx.failure);
+}
+
+
 int
 main(int argc, char *argv[])
 {
     g_test_init(&argc, &argv, NULL);
 
+    g_test_add_func("/dashboard/write-guard", test_dashboard_write_guard);
     g_test_add_func("/dashboard/new",
                     test_dashboard_new);
     g_test_add_func("/dashboard/start-stop",

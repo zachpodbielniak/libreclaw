@@ -42,6 +42,7 @@ struct _LcDashPages {
     LcConfig         *config;
     gint64            start_time;
     guint             api_port;   /* for the visualizer's SSE stream */
+    gchar            *csrf_token; /* in every form (#762) */
 };
 
 /* ------------------------------------------------------------------ */
@@ -407,10 +408,11 @@ page_skills(HtmxRequest *request, GHashTable *params, gpointer user_data)
  * A form submit works with no client runtime at all, and the redirect
  * stops a refresh from replaying the action.
  *
- * NOTE: the dashboard has no authentication. These are unauthenticated
- * mutations, reachable by anything that can reach the port -- so bind it
- * accordingly. Reads were already exposed the same way; writes are a
- * step further and the operator should know that.
+ * NOTE: the dashboard has no login.  Each form carries the CSRF token
+ * (lc_dash_pages_set_csrf_token()), and lc-dashboard.c refuses a POST
+ * without it, cross-origin, or under a foreign Host before it reaches
+ * these (#762) -- which stops a web page, not a local process that can
+ * read /api/csrf.  Bind it accordingly.
  */
 
 static HtmxResponse *
@@ -594,7 +596,8 @@ inbox_priority_pill(const gchar *priority)
  * is a POST.
  */
 static void
-inbox_append_table(GString *body, GPtrArray *items, gboolean actionable)
+inbox_append_table(GString *body, GPtrArray *items, gboolean actionable,
+                   const gchar *csrf_token)
 {
     static const gchar * const hdr[] = {
         "#", "When", "Kind", "Pri", "State", "Title", "From", "Actions",
@@ -606,7 +609,12 @@ inbox_append_table(GString *body, GPtrArray *items, gboolean actionable)
     g_autofree gchar *open = lc_dash_table_open(actionable ? hdr
                                                            : hdr_plain);
     guint             i;
+    g_autofree gchar *csrf = NULL;
 
+    /* Every form carries the dashboard's CSRF token (#762). */
+    csrf = g_strdup_printf("<input type=\"hidden\" name=\"csrf_token\" "
+                           "value=\"%s\">",
+                           csrf_token != NULL ? csrf_token : "");
     g_string_append(body, open);
 
     for (i = 0; i < items->len; i++) {
@@ -645,30 +653,30 @@ inbox_append_table(GString *body, GPtrArray *items, gboolean actionable)
              * button on an already-acked item is noise. */
             if (g_strcmp0(it->state, LC_INBOX_STATE_NEW) == 0) {
                 g_string_append_printf(body,
-                    "<form method=\"post\" action=\"/inbox/state\">"
+                    "<form method=\"post\" action=\"/inbox/state\">%s"
                     "<input type=\"hidden\" name=\"id\" value=\"%"
                     G_GINT64_FORMAT "\">"
                     "<input type=\"hidden\" name=\"state\" value=\"%s\">"
                     "<button type=\"submit\">Ack</button></form>",
-                    it->id, LC_INBOX_STATE_ACK);
+                    csrf, it->id, LC_INBOX_STATE_ACK);
             }
             if (g_strcmp0(it->state, LC_INBOX_STATE_DONE) != 0) {
                 g_string_append_printf(body,
-                    "<form method=\"post\" action=\"/inbox/state\">"
+                    "<form method=\"post\" action=\"/inbox/state\">%s"
                     "<input type=\"hidden\" name=\"id\" value=\"%"
                     G_GINT64_FORMAT "\">"
                     "<input type=\"hidden\" name=\"state\" value=\"%s\">"
                     "<button type=\"submit\">Done</button></form>",
-                    it->id, LC_INBOX_STATE_DONE);
+                    csrf, it->id, LC_INBOX_STATE_DONE);
             }
             if (g_strcmp0(it->state, LC_INBOX_STATE_DISMISSED) != 0) {
                 g_string_append_printf(body,
-                    "<form method=\"post\" action=\"/inbox/state\">"
+                    "<form method=\"post\" action=\"/inbox/state\">%s"
                     "<input type=\"hidden\" name=\"id\" value=\"%"
                     G_GINT64_FORMAT "\">"
                     "<input type=\"hidden\" name=\"state\" value=\"%s\">"
                     "<button type=\"submit\">Dismiss</button></form>",
-                    it->id, LC_INBOX_STATE_DISMISSED);
+                    csrf, it->id, LC_INBOX_STATE_DISMISSED);
             }
 
             /* Delete is destructive and irreversible, so it is styled
@@ -676,12 +684,12 @@ inbox_append_table(GString *body, GPtrArray *items, gboolean actionable)
             g_string_append_printf(body,
                 "<form method=\"post\" action=\"/inbox/delete\" "
                 "onsubmit=\"return confirm('Delete item %"
-                G_GINT64_FORMAT " permanently?')\">"
+                G_GINT64_FORMAT " permanently?')\">%s"
                 "<input type=\"hidden\" name=\"id\" value=\"%"
                 G_GINT64_FORMAT "\">"
                 "<button type=\"submit\" class=\"danger\">Delete</button>"
                 "</form>",
-                it->id, it->id);
+                it->id, csrf, it->id);
 
             g_string_append(body, "</td>");
         }
@@ -716,7 +724,7 @@ inbox_append_table(GString *body, GPtrArray *items, gboolean actionable)
                 if (wants_answer && !answered) {
                     g_string_append_printf(body,
                         "<form method=\"post\" action=\"/inbox/answer\" "
-                        "class=\"answer\">"
+                        "class=\"answer\">%s"
                         "<input type=\"hidden\" name=\"id\" value=\"%"
                         G_GINT64_FORMAT "\">"
                         "<input type=\"text\" name=\"answer\" "
@@ -724,7 +732,7 @@ inbox_append_table(GString *body, GPtrArray *items, gboolean actionable)
                         "required>"
                         "<button type=\"submit\">Answer</button>"
                         "</form>",
-                        it->id);
+                        csrf, it->id);
                 }
 
                 g_string_append(body, "</td></tr>");
@@ -775,7 +783,7 @@ page_inbox(HtmxRequest *request, GHashTable *params, gpointer user_data)
                 lc_dash_empty_state("Nothing new. Inbox zero.");
             g_string_append(body, empty);
         } else {
-            inbox_append_table(body, open_items, TRUE);
+            inbox_append_table(body, open_items, TRUE, self->csrf_token);
         }
         g_string_append(body, "</div>");
 
@@ -791,7 +799,7 @@ page_inbox(HtmxRequest *request, GHashTable *params, gpointer user_data)
                 "MCP tool or POST /api/v1/inbox.");
             g_string_append(body, empty);
         } else {
-            inbox_append_table(body, recent, TRUE);
+            inbox_append_table(body, recent, TRUE, self->csrf_token);
         }
         g_string_append(body, "</div>");
 
@@ -1296,6 +1304,7 @@ lc_dash_pages_free(LcDashPages *self)
         return;
 
     g_clear_object(&self->router);
+    g_free(self->csrf_token);
     g_free(self);
 }
 
@@ -1310,6 +1319,16 @@ lc_dash_pages_set_late_subsystems(LcDashPages *self,
     self->skill_manager   = skill_manager;
     self->subagent        = subagent;
     self->message_tracker = message_tracker;
+}
+
+void
+lc_dash_pages_set_csrf_token(LcDashPages *self,
+                             const gchar *token)
+{
+    g_return_if_fail(self != NULL);
+
+    g_free(self->csrf_token);
+    self->csrf_token = g_strdup(token);
 }
 
 gboolean

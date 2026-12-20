@@ -3719,6 +3719,38 @@ lc_config_get_dashboard_bind_address(LcConfig *self)
     return (val != NULL && val[0] != '\0') ? val : "127.0.0.1";
 }
 
+GStrv
+lc_config_get_dashboard_allowed_hosts(LcConfig *self)
+{
+    YamlMapping  *dash;
+    YamlSequence *seq;
+    GPtrArray    *out;
+    guint         i;
+    guint         len;
+
+    g_return_val_if_fail(LC_IS_CONFIG(self), NULL);
+    if (self->root == NULL)
+        return NULL;
+    dash = yaml_mapping_get_mapping_member(self->root, "dashboard");
+    if (dash == NULL)
+        return NULL;
+    seq = yaml_mapping_get_sequence_member(dash, "allowed_hosts");
+    if (seq == NULL)
+        return NULL;
+
+    out = g_ptr_array_new();
+    len = yaml_sequence_get_length(seq);
+    for (i = 0; i < len; i++) {
+        const gchar *val = yaml_node_get_string(
+            yaml_sequence_get_element(seq, i));
+
+        if (val != NULL && val[0] != '\0')
+            g_ptr_array_add(out, g_strdup(val));
+    }
+    g_ptr_array_add(out, NULL);
+    return (GStrv)g_ptr_array_free(out, FALSE);
+}
+
 const gchar *
 lc_config_get_dashboard_visualizer_path(LcConfig *self)
 {
