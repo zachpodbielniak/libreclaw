@@ -424,7 +424,10 @@ lc_failover_note_routed(LcFailover *self,
  * Holds @index until @reset, or for a backoff when the reset is unknown
  * or already past: an hour for a usage limit, a minute for a rate
  * limit, five minutes for a sign-out and two for an outage, doubling on
- * each refusal in a row up to four hours.
+ * each refusal in a row up to four hours.  A stated @reset is believed
+ * up to eight days away for a usage limit and four hours for anything
+ * else, since it is read from text that can quote the model's output
+ * (since 0.45.2).
  *
  * Since: 0.29.0
  */

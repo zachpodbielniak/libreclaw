@@ -30,6 +30,22 @@
 #define HOLD_UNAVAILABLE_SECONDS   120
 #define HOLD_CAP_SECONDS         14400
 
+/*
+ * The longest a stated reset is believed, per reason (VENTURE #890).
+ * The reset is read from the refusal's text, and for a CLI that text
+ * can carry the end of the model's own output -- a quoted page, a
+ * prompt-injected "try again in 3000 days" -- so believing it whole
+ * held the primary for years and sent every turn to the fallback.  A
+ * usage limit can honestly be a week away (subscriptions reset weekly),
+ * so it gets a week and a day; nothing else is ever longer than the
+ * backoff cap.  Past the cap the entry is probed again, as a backoff
+ * would be, and a real limit simply holds it again.
+ */
+#define HOLD_STATED_USAGE_MAX_SECONDS  (8 * 24 * 3600)
+
+/* Durations are read saturating at this: ten years is "for ever". */
+#define DURATION_MAX_SECONDS  ((gint64)10 * 365 * 24 * 3600)
+
 /* ------------------------------------------------------------------ */
 /* Reasons                                                             */
 /* ------------------------------------------------------------------ */
@@ -314,6 +330,10 @@ parse_duration(const gchar *at)
         value = g_ascii_strtoull(at, &end, 10);
         at = end;
 
+        /* saturate: value * unit and the running total must not wrap */
+        if (value > (guint64)DURATION_MAX_SECONDS)
+            value = (guint64)DURATION_MAX_SECONDS;
+
         /* A fraction is dropped rather than misread as a second number. */
         if (*at == '.') {
             at++;
@@ -336,7 +356,12 @@ parse_duration(const gchar *at)
             break;
         }
 
-        total += (gint64)value * unit;
+        if ((gint64)value > DURATION_MAX_SECONDS / unit)
+            total = DURATION_MAX_SECONDS;
+        else
+            total += (gint64)value * unit;
+        if (total > DURATION_MAX_SECONDS)
+            total = DURATION_MAX_SECONDS;
         any = TRUE;
         at = word + len;
     }
@@ -788,7 +813,17 @@ lc_failover_note_refusal(LcFailover       *self,
     slot->refusals++;
 
     if (reset > now) {
-        /* The provider said when; believe it rather than guessing. */
+        /*
+         * The provider said when; believe it rather than guessing --
+         * up to what such a limit can honestly be.
+         */
+        gint64 most = reason == LC_FAILOVER_REASON_USAGE_LIMIT
+            ? HOLD_STATED_USAGE_MAX_SECONDS
+            : HOLD_CAP_SECONDS;
+
+        if (reset - now > most)
+            reset = now + most;
+
         slot->reset = reset;
         slot->held_until = reset;
     } else {

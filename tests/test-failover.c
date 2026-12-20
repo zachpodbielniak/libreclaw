@@ -269,6 +269,52 @@ test_backoff(void)
 }
 
 /*
+ * A stated reset is believed only as far as such a limit can honestly
+ * be (VENTURE #890).  The reset comes from the refusal's text, which
+ * for a CLI can carry the model's own output, so "try again in 3000
+ * days" held the primary for eight years.  A usage limit is believed up
+ * to eight days (weekly subscriptions); anything else up to the
+ * four-hour backoff cap.  A duration too large for 64 bits saturates
+ * rather than wrapping into the past.
+ */
+static void
+test_stated_reset_is_capped(void)
+{
+    g_autoptr(LcFailover) failover = three_entries();
+    GError *error;
+    gint64 reset = 0;
+
+    error = g_error_new_literal(AI_ERROR, AI_ERROR_CLI_EXECUTION,
+        "the page says: usage limit reached, try again in 3000 days");
+    g_assert_cmpint(lc_failover_classify(error, NOW, &reset), ==,
+                    LC_FAILOVER_REASON_USAGE_LIMIT);
+    g_error_free(error);
+    g_assert_cmpint(reset, ==, NOW + (gint64)3000 * 86400);
+
+    lc_failover_note_refusal(failover, 0, LC_FAILOVER_REASON_USAGE_LIMIT,
+                             reset, NOW);
+    g_assert_cmpint(lc_failover_get_held_until(failover, 0), ==,
+                    NOW + 8 * 86400);
+
+    /* an honest weekly reset is kept as said */
+    lc_failover_note_refusal(failover, 1, LC_FAILOVER_REASON_USAGE_LIMIT,
+                             NOW + 6 * 86400, NOW);
+    g_assert_cmpint(lc_failover_get_held_until(failover, 1), ==,
+                    NOW + 6 * 86400);
+
+    /* a rate limit is never a day long */
+    lc_failover_note_refusal(failover, 2, LC_FAILOVER_REASON_RATE_LIMIT,
+                             NOW + 86400, NOW);
+    g_assert_cmpint(lc_failover_get_held_until(failover, 2), ==,
+                    NOW + 14400);
+
+    /* 2^64 seconds: saturates, and is still in the future */
+    g_assert_true(lc_failover_parse_reset(
+        "retry after 18446744073709551615 years", NOW, &reset));
+    g_assert_cmpint(reset, >, NOW);
+}
+
+/*
  * The state a supervisor sees: a turn starting on a fallback is the
  * switch, the primary refusing again moves the time it comes back, and
  * only a *successful* turn on the primary is the return -- a probe that
@@ -1052,6 +1098,8 @@ main(int argc, char *argv[])
     g_test_add_func("/failover/entries-normalised", test_entries_normalised);
     g_test_add_func("/failover/pick-in-order", test_pick_in_order);
     g_test_add_func("/failover/backoff", test_backoff);
+    g_test_add_func("/failover/stated-reset-is-capped",
+                    test_stated_reset_is_capped);
     g_test_add_func("/failover/switch-and-return", test_switch_and_return);
     g_test_add_func("/failover/same-login-keeps-context",
                     test_same_login_keeps_context);

@@ -535,7 +535,7 @@ Network errors, timeouts, plain server errors, a context overflow and a refused 
 
 **** How long a backend is held
 A refused entry is not tried again until its hold ends:
-- At the reset the provider named. ai-glib's session-limit notice, Claude's "resets 6:50pm (Zone)", and relative forms such as "try again in 3h 20m" or "retry-after: 30" are read by =lc_failover_parse_reset()=.
+- At the reset the provider named. ai-glib's session-limit notice, Claude's "resets 6:50pm (Zone)", and relative forms such as "try again in 3h 20m" or "retry-after: 30" are read by =lc_failover_parse_reset()=.  A named reset is believed up to eight days away for a usage limit (subscriptions reset weekly) and four hours for anything else; past that the entry is probed again, and a limit that is real holds it again (since 0.45.2, VENTURE #890: the reset is read from the refusal's text, which for a CLI can quote the model's own output, so a quoted "try again in 3000 days" held the primary for eight years).
 - When no reset was named (or it is already past), after a backoff: an hour for a usage limit, a minute for a rate limit, five minutes for a sign-out, two for an outage. The backoff doubles on each refusal in a row, up to four hours.
 
 Each turn is routed to the first entry that is not held. The return to the primary needs no separate probe. When the primary's hold ends, the next turn runs on it. If that turn succeeds, the agent is back. If it is refused again, the hold is renewed and the turn moves to the fallback.
