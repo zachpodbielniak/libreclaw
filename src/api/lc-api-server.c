@@ -9,6 +9,7 @@
 
 #include "libreclaw.h"
 #include "api/lc-api-key-private.h"
+#include "api/lc-api-server-private.h"
 #include "util/lc-source.h"
 #include "util/lc-secret.h"
 
@@ -82,6 +83,7 @@ struct _LcApiServer {
     GHashTable       *aliases;         /* name -> LcApiAlias* (owned copies) */
     LcApiRateLimiter *rate_limiter;    /* per key name (lc-api-key-private.h) */
     GPtrArray        *sse_clients;     /* element-type SoupServerMessage* */
+    guint             max_sse_clients; /* open streams allowed (#830) */
     GHashTable       *scheduled_sends; /* id -> ScheduledSend* */
     guint             next_sched_id;
 
@@ -4086,9 +4088,18 @@ handle_typing(LcApiServer *self, SoupServerMessage *msg,
 /* Endpoint handlers: SSE events stream                                */
 /* ------------------------------------------------------------------ */
 
+/*
+ * handle_events:
+ * @allow_origin: the Access-Control-Allow-Origin to send: the request's
+ *   own Origin when it was admitted by being local, "*" for a caller
+ *   that presented a key, %NULL for none
+ */
 static void
-handle_events(LcApiServer *self, SoupServerMessage *msg)
-{
+handle_events(
+    LcApiServer       *self,
+    SoupServerMessage *msg,
+    const gchar       *allow_origin
+){
     SoupMessageHeaders *hdrs;
 
     soup_server_message_set_status(msg, 200, NULL);
@@ -4097,8 +4108,20 @@ handle_events(LcApiServer *self, SoupServerMessage *msg)
         "text/event-stream");
     soup_message_headers_replace(hdrs, "Cache-Control", "no-cache");
     soup_message_headers_replace(hdrs, "Connection", "keep-alive");
-    soup_message_headers_replace(hdrs,
-        "Access-Control-Allow-Origin", "*");
+    if (allow_origin != NULL) {
+        soup_message_headers_replace(hdrs,
+            "Access-Control-Allow-Origin", allow_origin);
+        soup_message_headers_replace(hdrs, "Vary", "Origin");
+    }
+    /*
+     * A stream, not a body: chunked, so libsoup does not take the body
+     * at hand as the whole response, and not accumulated, so a client
+     * that stays connected for days does not hold every event it was
+     * sent (VENTURE #830).
+     */
+    soup_message_headers_set_encoding(hdrs, SOUP_ENCODING_CHUNKED);
+    soup_message_body_set_accumulate(soup_server_message_get_response_body(msg),
+                                     FALSE);
 
     /* Send initial heartbeat */
     {
@@ -4114,7 +4137,70 @@ handle_events(LcApiServer *self, SoupServerMessage *msg)
     g_ptr_array_add(self->sse_clients, msg);
     g_signal_connect(msg, "finished",
                      G_CALLBACK(on_sse_client_finished), self);
-    soup_server_message_pause(msg);
+    /*
+     * Not paused: a chunked response that has written what it holds
+     * waits for the next chunk by itself, and broadcast_sse_event()
+     * unpauses it when one is appended.  Paused here, libsoup wrote
+     * nothing -- not even the headers -- until the first broadcast, so
+     * an EventSource saw no "connected" and a client waiting for the
+     * headers before it did anything waited for ever.
+     */
+}
+
+/*
+ * path_between:
+ *
+ * The part of @sub between @prefix and @suffix, or %NULL when nothing
+ * lies between them (VENTURE #830).  "channels/typing" has the prefix
+ * "channels/" and the suffix "/typing" overlapping in one slash, and
+ * strlen(sub) - 9 - 7 wrapped to SIZE_MAX: g_strndup() was asked for
+ * the whole address space.  "cron/run", "skills/runs" and "skills/run"
+ * did the same.  An empty name is no name.
+ */
+static gchar *
+path_between(
+    const gchar *sub,
+    const gchar *prefix,
+    const gchar *suffix
+){
+    gsize len = strlen(sub);
+    gsize plen = strlen(prefix);
+    gsize slen = strlen(suffix);
+
+    if (len <= plen + slen ||
+        !g_str_has_prefix(sub, prefix) || !g_str_has_suffix(sub, suffix))
+        return NULL;
+    return g_strndup(sub + plen, len - plen - slen);
+}
+
+/*
+ * origin_is_local:
+ *
+ * Whether the Origin @origin names this machine: http(s) and a host that
+ * is "localhost" or a loopback address.  "null", another scheme, or any
+ * other host is not.  A DNS name that resolves to 127.0.0.1 is not
+ * local by this test, which is the point: that is DNS rebinding.
+ */
+static gboolean
+origin_is_local(const gchar *origin)
+{
+    g_autoptr(GUri) uri = NULL;
+    g_autoptr(GInetAddress) addr = NULL;
+    const gchar *scheme;
+    const gchar *host;
+
+    uri = g_uri_parse(origin, G_URI_FLAGS_NONE, NULL);
+    if (uri == NULL)
+        return FALSE;
+    scheme = g_uri_get_scheme(uri);
+    host = g_uri_get_host(uri);
+    if (host == NULL ||
+        (g_strcmp0(scheme, "http") != 0 && g_strcmp0(scheme, "https") != 0))
+        return FALSE;
+    if (g_ascii_strcasecmp(host, "localhost") == 0)
+        return TRUE;
+    addr = g_inet_address_new_from_string(host);
+    return addr != NULL && g_inet_address_get_is_loopback(addr);
 }
 
 /* ------------------------------------------------------------------ */
@@ -4178,24 +4264,57 @@ handle_api_v1(SoupServer        *server,
      */
     if (g_str_equal(method, "GET") && g_str_equal(sub, "events")) {
         const gchar *sse_user = "anonymous";
+        const gchar *origin = soup_message_headers_get_one(
+            soup_server_message_get_request_headers(msg), "Origin");
+        const gchar *allow_origin = NULL;
+        const LcApiKey *sse_ak;
         gboolean is_localhost = (self->bind_address != NULL &&
             (g_str_equal(self->bind_address, "127.0.0.1") ||
              g_str_equal(self->bind_address, "::1") ||
              g_str_equal(self->bind_address, "localhost")));
 
-        if (!is_localhost) {
-            const LcApiKey *sse_ak = authenticate_request(self, msg, query);
-            if (sse_ak == NULL) {
-                send_json_error(msg, 401,
-                    "SSE requires ?token= on non-localhost binds");
+        /*
+         * A key opens the stream from anywhere, any page included: the
+         * caller holds the credential.  Without one, a loopback bind
+         * opens it only to a caller that is not a web page elsewhere
+         * (VENTURE #830): no Origin (curl, a local program), or an
+         * Origin on this machine -- the dashboard's visualizer.  It
+         * used to answer every page with Access-Control-Allow-Origin:
+         * *, so any site the operator visited could read every message
+         * the agent received, as it arrived.
+         */
+        sse_ak = authenticate_request(self, msg, query);
+        if (sse_ak != NULL) {
+            sse_user = lc_api_key_get_name(sse_ak);
+            allow_origin = "*";
+        } else if (!is_localhost) {
+            send_json_error(msg, 401,
+                "SSE requires ?token= on non-localhost binds");
+            set_response_request_id(msg, request_id);
+            audit_api_request(self, NULL, sub, method, 401, request_id);
+            return;
+        } else if (origin != NULL) {
+            if (!origin_is_local(origin)) {
+                send_json_error(msg, 403,
+                    "SSE without a key is for pages on this machine; "
+                    "pass ?token=");
                 set_response_request_id(msg, request_id);
-                audit_api_request(self, NULL, sub, method, 401, request_id);
+                audit_api_request(self, NULL, sub, method, 403, request_id);
                 return;
             }
-            sse_user = lc_api_key_get_name(sse_ak);
+            allow_origin = origin;
         }
 
-        handle_events(self, msg);
+        /* A bounded number of open streams (#830): each holds a
+         * connection and gets every event. */
+        if (self->sse_clients->len >= self->max_sse_clients) {
+            send_json_error(msg, 503, "Too many event streams open");
+            set_response_request_id(msg, request_id);
+            audit_api_request(self, sse_user, sub, method, 503, request_id);
+            return;
+        }
+
+        handle_events(self, msg, allow_origin);
         audit_api_request(self, sse_user, sub, method, 200, request_id);
         return;
     }
@@ -4357,7 +4476,6 @@ handle_api_v1(SoupServer        *server,
         g_str_has_suffix(sub, "/run"))
     {
         g_autofree gchar *jname = NULL;
-        gsize len;
 
         if (!lc_api_key_has_scope(ak, "cron.run")) {
             send_json_error(msg, 403,
@@ -4366,8 +4484,11 @@ handle_api_v1(SoupServer        *server,
         }
 
         /* Extract job name from "cron/{name}/run" */
-        len = strlen(sub) - 5 - 4;  /* strip "cron/" and "/run" */
-        jname = g_strndup(sub + 5, len);
+        jname = path_between(sub, "cron/", "/run");
+        if (jname == NULL) {
+            send_json_error(msg, 404, "Endpoint not found");
+            goto done;
+        }
         handle_cron_run(self, msg, jname);
         goto done;
     }
@@ -4388,7 +4509,6 @@ handle_api_v1(SoupServer        *server,
         g_str_has_suffix(sub, "/runs"))
     {
         g_autofree gchar *sname = NULL;
-        gsize             len;
 
         if (!lc_api_key_has_scope(ak, "read")) {
             send_json_error(msg, 403, "Scope 'read' required");
@@ -4396,8 +4516,11 @@ handle_api_v1(SoupServer        *server,
         }
 
         /* strip "skills/" and "/runs" */
-        len = strlen(sub) - 7 - 5;
-        sname = g_strndup(sub + 7, len);
+        sname = path_between(sub, "skills/", "/runs");
+        if (sname == NULL) {
+            send_json_error(msg, 404, "Endpoint not found");
+            goto done;
+        }
         handle_skill_runs(self, msg, sname);
         goto done;
     }
@@ -4408,7 +4531,6 @@ handle_api_v1(SoupServer        *server,
         g_str_has_suffix(sub, "/run"))
     {
         g_autofree gchar *sname = NULL;
-        gsize             len;
 
         if (!lc_api_key_has_scope(ak, "skills.run")) {
             send_json_error(msg, 403, "Scope 'skills.run' required");
@@ -4416,8 +4538,11 @@ handle_api_v1(SoupServer        *server,
         }
 
         /* strip "skills/" and "/run" */
-        len = strlen(sub) - 7 - 4;
-        sname = g_strndup(sub + 7, len);
+        sname = path_between(sub, "skills/", "/run");
+        if (sname == NULL) {
+            send_json_error(msg, 404, "Endpoint not found");
+            goto done;
+        }
         handle_skill_run(self, msg, sname);
         goto done;
     }
@@ -4681,15 +4806,17 @@ handle_api_v1(SoupServer        *server,
         g_str_has_suffix(sub, "/typing"))
     {
         g_autofree gchar *aname = NULL;
-        gsize len;
 
         if (!lc_api_key_has_scope(ak, "send")) {
             send_json_error(msg, 403, "Scope 'send' required");
             goto done;
         }
 
-        len = strlen(sub) - 9 - 7;  /* strip "channels/" and "/typing" */
-        aname = g_strndup(sub + 9, len);
+        aname = path_between(sub, "channels/", "/typing");
+        if (aname == NULL) {
+            send_json_error(msg, 404, "Endpoint not found");
+            goto done;
+        }
         handle_typing(self, msg, aname);
         goto done;
     }
@@ -5084,6 +5211,7 @@ lc_api_server_init(LcApiServer *self)
         (GDestroyNotify)lc_api_alias_free);
     self->rate_limiter = lc_api_rate_limiter_new();
     self->sse_clients = g_ptr_array_new();
+    self->max_sse_clients = LC_API_SSE_MAX_CLIENTS;
     self->scheduled_sends = g_hash_table_new_full(
         g_direct_hash, g_direct_equal, NULL,
         (GDestroyNotify)scheduled_send_free);
@@ -5250,4 +5378,18 @@ lc_api_server_get_port(LcApiServer *self)
     }
 
     return port;
+}
+
+/*
+ * lc_api_server_test_set_max_sse_clients:
+ *
+ * See lc-api-server-private.h.
+ */
+void
+lc_api_server_test_set_max_sse_clients(
+    LcApiServer *self,
+    guint        max_clients
+){
+    g_return_if_fail(LC_IS_API_SERVER(self));
+    self->max_sse_clients = max_clients;
 }

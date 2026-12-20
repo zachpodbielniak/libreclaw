@@ -8,6 +8,7 @@
  */
 
 #include "libreclaw.h"
+#include "cron/lc-cron-scheduler-private.h"
 #include "util/lc-source.h"
 
 #include <time.h>
@@ -77,6 +78,7 @@ struct _LcCronScheduler {
     GHashTable *running_counts; /* gchar* job_name -> GUINT_TO_POINTER(count) */
     gboolean    running;
     guint       cron_timer_id;  /* minute-tick timer for schedule-mode jobs; 0 if inactive */
+    gint64      last_tick_minute; /* time()/60 of the last minute evaluated, -1 none */
 };
 
 /* Signal IDs */
@@ -659,27 +661,31 @@ has_schedule_jobs(LcCronScheduler *self)
     return FALSE;
 }
 
-/**
- * on_cron_minute_tick:
+/*
+ * cron_tick_at:
  *
- * Fired once per minute (aligned to minute boundaries). Checks every
- * schedule-mode job against the current local time and emits
- * "job-triggered" for those that match.
+ * Evaluates every schedule-mode job for the minute @now falls in -- at
+ * most once per minute (VENTURE #830).  The tick re-arms itself for the
+ * next minute boundary with a whole-second timer, and a second-granular
+ * timer may fire anywhere in its second: a tick that ran at 10:00:00.2
+ * and re-armed for 60 s could fire again at 10:00:59.8, still 10:00, and
+ * every job scheduled for 10:00 ran twice.
  */
-static gboolean
-on_cron_minute_tick(gpointer user_data)
-{
-    LcCronScheduler *self = LC_CRON_SCHEDULER(user_data);
-    time_t           now;
-    struct tm        tm_now;
-    guint            i;
+static void
+cron_tick_at(
+    LcCronScheduler *self,
+    time_t           now
+){
+    struct tm tm_now;
+    gint64    minute = (gint64)now / 60;
+    guint     i;
 
-    self->cron_timer_id = 0; /* one-shot: we reschedule ourselves below */
+    if (minute == self->last_tick_minute) {
+        g_debug("Cron minute tick again in the same minute; skipped");
+        return;
+    }
+    self->last_tick_minute = minute;
 
-    if (!self->running)
-        return G_SOURCE_REMOVE;
-
-    now = time(NULL);
     localtime_r(&now, &tm_now);
 
     for (i = 0; i < self->jobs->len; i++) {
@@ -699,10 +705,44 @@ on_cron_minute_tick(gpointer user_data)
             g_signal_emit(self, signals[SIGNAL_JOB_TRIGGERED], 0, job);
         }
     }
+}
+
+/**
+ * on_cron_minute_tick:
+ *
+ * Fired once per minute (aligned to minute boundaries). Checks every
+ * schedule-mode job against the current local time and emits
+ * "job-triggered" for those that match.
+ */
+static gboolean
+on_cron_minute_tick(gpointer user_data)
+{
+    LcCronScheduler *self = LC_CRON_SCHEDULER(user_data);
+
+    self->cron_timer_id = 0; /* one-shot: we reschedule ourselves below */
+
+    if (!self->running)
+        return G_SOURCE_REMOVE;
+
+    cron_tick_at(self, time(NULL));
 
     /* Reschedule for the next minute boundary */
     schedule_cron_minute_timer(self);
     return G_SOURCE_REMOVE;
+}
+
+/*
+ * lc_cron_scheduler_test_tick_at:
+ *
+ * See lc-cron-scheduler-private.h.
+ */
+void
+lc_cron_scheduler_test_tick_at(
+    LcCronScheduler *self,
+    gint64           unix_seconds
+){
+    g_return_if_fail(LC_IS_CRON_SCHEDULER(self));
+    cron_tick_at(self, (time_t)unix_seconds);
 }
 
 /**
@@ -797,6 +837,7 @@ lc_cron_scheduler_init(LcCronScheduler *self)
     );
     self->running       = FALSE;
     self->cron_timer_id = 0;
+    self->last_tick_minute = -1;
 }
 
 /* ------------------------------------------------------------------ */

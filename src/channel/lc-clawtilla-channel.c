@@ -28,6 +28,7 @@
  * people debug by hand.
  */
 #define MAX_FRAME_BYTES (8 * 1024 * 1024)
+#define READ_CHUNK_BYTES (64 * 1024)
 #define RECONNECT_BACKOFF_CAP_SECONDS 300
 
 /*
@@ -101,7 +102,11 @@ struct _LcClawtillaChannel {
     gboolean token_file_warned; /* a failed read was reported; reset on success */
 
     GSocketConnection *connection;
-    GDataInputStream  *input;
+    GInputStream      *input;            /* the connection's, ref'd */
+    GByteArray        *inbuf;            /* bytes of the line being read */
+    guint8            *chunk;            /* READ_CHUNK_BYTES, the read's target */
+    gboolean           discarding;       /* dropping an oversized line */
+    guint              read_generation;  /* bumped when a connection ends */
     FrameQueue        *queue;            /* outbound frames; see below */
     GCancellable      *conn_cancellable; /* this connection's read and writes */
 
@@ -1981,10 +1986,10 @@ handle_frame(LcClawtillaChannel *self, const LcBridgeFrame *frame)
  * read_line() added is part of the allocation and goes too.  json-glib's
  * own scanner copies of a parsed line cannot be reached from here; the
  * parsed tree's copy of a password is wiped by wipe_parsed_password().
- * Known limit: GDataInputStream reads through a GBufferedInputStream,
- * whose ring buffer still holds the bytes of the line until later reads
- * overwrite them, and is freed unwiped with the stream.  Not ours to
- * reach without replacing the reader (VENTURE #605).
+ * The reader is ours since VENTURE #830 (on_chunk_read()): the bytes a
+ * read lands in and a line's partial bytes are wiped as they are used,
+ * which closes the GBufferedInputStream ring buffer VENTURE #605 named
+ * as out of reach.
  */
 static void
 line_release(gchar *line, gsize length)
@@ -2026,48 +2031,19 @@ wipe_parsed_password(JsonNode *root)
         wipe_buffer("password", inside, strlen(inside));
 }
 
+/* Peak bytes held for one line, for the test seam. */
+static gsize read_peak_buffered;
+
+/*
+ * One complete line from the socket, without its newline: parsed,
+ * handed to handle_frame(), and wiped.  Takes @line.
+ */
 static void
-on_line_read(GObject *source, GAsyncResult *result, gpointer user_data)
-{
-    LcClawtillaChannel *self = user_data;
-    g_autoptr(GError) error = NULL;
-    gchar *line = NULL;
-    gsize length = 0;
-
-    line = g_data_input_stream_read_line_finish(G_DATA_INPUT_STREAM(source),
-                                                result, &length, &error);
-
-    if (error != NULL) {
-        if (!g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED)) {
-            g_warning("clawtilla: read failed: %s", error->message);
-            self->connected = FALSE;
-            g_signal_emit_by_name(LC_CHANNEL(self), "connection-changed",
-                                  FALSE);
-            schedule_reconnect(self);
-        }
-        return;
-    }
-
-    if (line == NULL) {
-        /* Clean end of stream: the daemon went away. */
-        if (!self->shutting_down) {
-            g_info("clawtilla: daemon disconnected");
-            self->connected = FALSE;
-            g_signal_emit_by_name(LC_CHANNEL(self), "connection-changed",
-                                  FALSE);
-            schedule_reconnect(self);
-        }
-        return;
-    }
-
-    if (length > MAX_FRAME_BYTES) {
-        g_warning("clawtilla: ignoring a %" G_GSIZE_FORMAT " byte frame; "
-                  "the limit is %d", length, MAX_FRAME_BYTES);
-        line_release(line, length);
-        start_read(self);
-        return;
-    }
-
+process_line(
+    LcClawtillaChannel *self,
+    gchar              *line,
+    gsize               length
+){
     if (length > 0) {
         g_autoptr(JsonParser) parser = json_parser_new();
         g_autoptr(GError) parse_error = NULL;
@@ -2095,6 +2071,133 @@ on_line_read(GObject *source, GAsyncResult *result, gpointer user_data)
     }
 
     line_release(line, length);
+}
+
+/*
+ * The read finished with an error or the end of the stream: what is
+ * held of a partial line goes (wiped), and the channel reconnects.
+ */
+static void
+read_ended(
+    LcClawtillaChannel *self,
+    GError             *error
+){
+    if (self->inbuf != NULL && self->inbuf->len > 0) {
+        wipe_buffer("partial", self->inbuf->data, self->inbuf->len);
+        g_byte_array_set_size(self->inbuf, 0);
+    }
+
+    if (error != NULL) {
+        if (!g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED)) {
+            g_warning("clawtilla: read failed: %s", error->message);
+            self->connected = FALSE;
+            g_signal_emit_by_name(LC_CHANNEL(self), "connection-changed",
+                                  FALSE);
+            schedule_reconnect(self);
+        }
+        return;
+    }
+
+    /* Clean end of stream: the daemon went away. */
+    if (!self->shutting_down) {
+        g_info("clawtilla: daemon disconnected");
+        self->connected = FALSE;
+        g_signal_emit_by_name(LC_CHANNEL(self), "connection-changed",
+                              FALSE);
+        schedule_reconnect(self);
+    }
+}
+
+/*
+ * on_chunk_read:
+ *
+ * Bytes from the socket, split into lines here (VENTURE #830).  The
+ * read used to be g_data_input_stream_read_line_async(), which grows its
+ * buffer until it finds a newline, and MAX_FRAME_BYTES was then checked
+ * on the finished line -- a cap on memory already committed, so a
+ * daemon (or anything holding the socket) sending one endless line had
+ * the agent hold all of it.  Now no more than MAX_FRAME_BYTES of a line
+ * is ever kept: past it, what is held is wiped and dropped, and the rest
+ * of that line is discarded as it arrives, up to its newline.
+ */
+static void
+on_chunk_read(GObject *source, GAsyncResult *result, gpointer user_data)
+{
+    LcClawtillaChannel *self = user_data;
+    g_autoptr(GError) error = NULL;
+    gssize n;
+    guint generation;
+    gsize start = 0;
+    gsize i;
+
+    n = g_input_stream_read_finish(G_INPUT_STREAM(source), result, &error);
+    /* A cancelled read may outlive the channel: touch nothing of it. */
+    if (g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
+        return;
+    /* A read of a connection since replaced: the buffers are the new
+     * connection's now. */
+    if (G_INPUT_STREAM(source) != self->input)
+        return;
+    if (n <= 0) {
+        read_ended(self, error);
+        return;
+    }
+
+    generation = self->read_generation;
+    for (i = 0; i < (gsize)n; i++) {
+        gsize piece;
+
+        if (self->chunk[i] != '\n')
+            continue;
+        piece = i - start;
+        if (self->discarding) {
+            /* The end of an oversized line: drop it and read on. */
+            self->discarding = FALSE;
+        } else {
+            gchar *line;
+            gsize length = self->inbuf->len + piece;
+
+            if (length > MAX_FRAME_BYTES) {
+                g_warning("clawtilla: ignoring a %" G_GSIZE_FORMAT " byte "
+                          "frame; the limit is %d", length, MAX_FRAME_BYTES);
+                wipe_buffer("line", self->inbuf->data, self->inbuf->len);
+                g_byte_array_set_size(self->inbuf, 0);
+            } else {
+                line = g_malloc(length + 1);
+                memcpy(line, self->inbuf->data, self->inbuf->len);
+                memcpy(line + self->inbuf->len, self->chunk + start, piece);
+                line[length] = '\0';
+                wipe_buffer("partial", self->inbuf->data, self->inbuf->len);
+                g_byte_array_set_size(self->inbuf, 0);
+                process_line(self, line, length);
+                /* The frame may have ended this connection. */
+                if (generation != self->read_generation ||
+                    self->input == NULL) {
+                    wipe_buffer("chunk", self->chunk + i, (gsize)n - i);
+                    return;
+                }
+            }
+        }
+        start = i + 1;
+    }
+
+    /* What is left is the start of a line still arriving. */
+    if (start < (gsize)n && !self->discarding) {
+        gsize piece = (gsize)n - start;
+
+        if (self->inbuf->len + piece > MAX_FRAME_BYTES) {
+            g_warning("clawtilla: ignoring a frame over the %d byte limit",
+                      MAX_FRAME_BYTES);
+            wipe_buffer("line", self->inbuf->data, self->inbuf->len);
+            g_byte_array_set_size(self->inbuf, 0);
+            self->discarding = TRUE;
+        } else {
+            g_byte_array_append(self->inbuf, self->chunk + start, piece);
+            if (self->inbuf->len > read_peak_buffered)
+                read_peak_buffered = self->inbuf->len;
+        }
+    }
+    wipe_buffer("chunk", self->chunk, (gsize)n);
     start_read(self);
 }
 
@@ -2104,9 +2207,9 @@ start_read(LcClawtillaChannel *self)
     if (self->input == NULL || self->shutting_down)
         return;
 
-    g_data_input_stream_read_line_async(self->input, G_PRIORITY_DEFAULT,
-                                        self->conn_cancellable, on_line_read,
-                                        self);
+    g_input_stream_read_async(self->input, self->chunk, READ_CHUNK_BYTES,
+                              G_PRIORITY_DEFAULT, self->conn_cancellable,
+                              on_chunk_read, self);
 }
 
 /* ── Connecting ──────────────────────────────────────────────────── */
@@ -2185,6 +2288,12 @@ drop_connection(LcClawtillaChannel *self)
     }
 
     g_clear_object(&self->input);
+    self->read_generation++;
+    if (self->inbuf != NULL && self->inbuf->len > 0) {
+        wipe_buffer("partial", self->inbuf->data, self->inbuf->len);
+        g_byte_array_set_size(self->inbuf, 0);
+    }
+    self->discarding = FALSE;
 
     if (self->connection != NULL) {
         close_connection_async(self->connection);
@@ -2274,10 +2383,14 @@ connect_established(LcClawtillaChannel *self,
     self->connection = connection;
     self->conn_cancellable = g_cancellable_new();
 
-    self->input = g_data_input_stream_new(
+    self->input = g_object_ref(
         g_io_stream_get_input_stream(G_IO_STREAM(self->connection)));
-    g_data_input_stream_set_newline_type(self->input,
-                                         G_DATA_STREAM_NEWLINE_TYPE_LF);
+    if (self->inbuf == NULL)
+        self->inbuf = g_byte_array_new();
+    g_byte_array_set_size(self->inbuf, 0);
+    if (self->chunk == NULL)
+        self->chunk = g_malloc(READ_CHUNK_BYTES);
+    self->discarding = FALSE;
 
     self->queue = frame_queue_new(
         self,
@@ -3196,6 +3309,12 @@ lc_clawtilla_channel_finalize(GObject *object)
     g_clear_pointer(&self->agent_name, g_free);
     g_clear_pointer(&self->token_file, g_free);
     g_clear_pointer(&self->failover, json_object_unref);
+    if (self->inbuf != NULL) {
+        wipe_buffer("partial", self->inbuf->data, self->inbuf->len);
+        g_byte_array_unref(self->inbuf);
+        self->inbuf = NULL;
+    }
+    g_clear_pointer(&self->chunk, g_free);
 
     if (self->session_drop_notify != NULL)
         self->session_drop_notify(self->session_drop_data);
@@ -3518,4 +3637,15 @@ lc_clawtilla_channel_send_verification(LcClawtillaChannel *self,
                     &error))
         g_debug("clawtilla channel: matrix.verification not sent: %s",
                 error->message);
+}
+
+/*
+ * lc_clawtilla_channel_test_get_read_peak:
+ *
+ * See lc-clawtilla-channel-private.h.
+ */
+gsize
+lc_clawtilla_channel_test_get_read_peak(void)
+{
+    return read_peak_buffered;
 }

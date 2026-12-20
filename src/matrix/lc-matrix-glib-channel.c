@@ -869,6 +869,51 @@ in_item_stop_decrypt_wait(InItem *item)
     }
 }
 
+static void in_item_free(InItem *item);
+
+/* How many items in_item_drop() freed: the test seam's count. */
+static guint in_items_dropped_freed;
+
+/*
+ * in_item_drop:
+ *
+ * Takes @item out of service: freed now, or by the last step still in
+ * flight.  A key wait counts as a flight (wait_for_key()), and stopping
+ * it removes the very callbacks that would have counted it out -- so
+ * the wait's flight is counted out here.  It was not (VENTURE #830): a
+ * head dropped while it waited for its room key (the room over
+ * ROOM_QUEUE_MAX, or a stop) was marked dropped with a flight that
+ * could never land, and leaked with its event.
+ */
+static void
+in_item_drop(InItem *item)
+{
+    if (item->decrypt_id != 0 || item->decrypt_timer != 0) {
+        in_item_stop_decrypt_wait(item);
+        if (item->flights > 0)
+            item->flights--;
+        if (item->pending > 0)
+            item->pending--;
+    }
+    if (item->flights > 0) {
+        item->dropped = TRUE;
+        return;
+    }
+    in_items_dropped_freed++;
+    in_item_free(item);
+}
+
+/*
+ * lc_matrix_glib_channel_test_dropped_freed:
+ *
+ * See lc-matrix-glib-channel-private.h.
+ */
+guint
+lc_matrix_glib_channel_test_dropped_freed(void)
+{
+    return in_items_dropped_freed;
+}
+
 static void
 in_item_free(InItem *item)
 {
@@ -947,11 +992,7 @@ queue_push(
         g_warning("matrix-glib: %s has %u events waiting; dropping %s",
                   item->room_id, ROOM_QUEUE_MAX,
                   matrix_event_get_event_id(old->event));
-        in_item_stop_decrypt_wait(old);
-        if (old->flights > 0)
-            old->dropped = TRUE;
-        else
-            in_item_free(old);
+        in_item_drop(old);
     }
 
     g_queue_push_tail(queue, item);
@@ -982,11 +1023,7 @@ inbound_drop_all(LcMatrixGlibChannel *self)
         InItem *item;
 
         while ((item = g_queue_pop_head(value)) != NULL) {
-            in_item_stop_decrypt_wait(item);
-            if (item->flights > 0)
-                item->dropped = TRUE;
-            else
-                in_item_free(item);
+            in_item_drop(item);
         }
         g_queue_free(value);
         g_hash_table_iter_remove(&iter);

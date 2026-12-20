@@ -4435,11 +4435,14 @@ static struct {
     const gchar *text;
 } big_frame;
 
+static gint big_frame_written;   /* atomic: the writer returned */
+
 static gpointer
 write_big_frame(gpointer data)
 {
     (void)data;
     write_frame(big_frame.fixture, big_frame.text);
+    g_atomic_int_set(&big_frame_written, 1);
     return NULL;
 }
 
@@ -4571,6 +4574,72 @@ test_matrix_verify_secrets_wiped(void)
     verify_probe_clear(&probe);
 }
 
+/*
+ * The frame cap bounds what is held, not just what is handed on
+ * (VENTURE #830).  A 24 MiB line, three times the limit: the channel
+ * never holds more than the limit of it (the reader used to grow its
+ * buffer to the whole line and only then compare the length), drops
+ * it, and reads the next frame normally.
+ */
+static void
+test_frame_cap_bounds_the_buffer(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(LcClawtillaChannel) channel = NULL;
+    g_autoptr(JsonObject) hello = NULL;
+    gsize big = 24 * 1024 * 1024;
+    g_autofree gchar *huge = g_malloc(big + 1);
+    GThread *writer;
+    guint before;
+
+    memset(&wipe_log, 0, sizeof(wipe_log));
+    lc_clawtilla_channel_test_set_wipe_hook(record_wipe);
+    fixture_setup(&fixture);
+    channel = lc_clawtilla_channel_new(fixture.socket_path, "chief");
+    lc_channel_connect_async(LC_CHANNEL(channel), NULL, NULL, NULL);
+    g_assert_true(pump_until(have_connection, &fixture, 2000));
+    hello = read_frame(&fixture, NULL);
+
+    g_log_set_always_fatal(G_LOG_FATAL_MASK | G_LOG_LEVEL_CRITICAL);
+    memset(huge, 'p', big);
+    huge[big] = '\0';
+    before = wipe_log.lines;
+    big_frame.fixture = &fixture;
+    big_frame.text = huge;
+    g_atomic_int_set(&big_frame_written, 0);
+    writer = g_thread_new("big-frame", write_big_frame, NULL);
+    /* The oversized line is wiped once, when it passes the limit... */
+    g_assert_true(pump_until_lines(before + 1, 20000));
+    /* ...and the rest of it is read and dropped: keep the loop turning
+     * until the writer is done, or it blocks on a full socket. */
+    {
+        guint waited = 0;
+
+        while (!g_atomic_int_get(&big_frame_written) && waited < 20000) {
+            g_main_context_iteration(NULL, FALSE);
+            g_usleep(1000);
+            waited++;
+        }
+        g_assert_true(g_atomic_int_get(&big_frame_written));
+    }
+    g_thread_join(writer);
+
+    /* And the next frame is read as one. */
+    before = wipe_log.lines;
+    write_frame(&fixture, "{\"v\":1,\"kind\":\"no.such.kind\"}");
+    g_assert_true(pump_until_lines(before + 1, 5000));
+    g_log_set_always_fatal(G_LOG_FATAL_MASK | G_LOG_LEVEL_CRITICAL |
+                           G_LOG_LEVEL_WARNING);
+
+    g_assert_cmpuint(lc_clawtilla_channel_test_get_read_peak(), <=,
+                     8 * 1024 * 1024);
+    g_assert_cmpuint(wipe_log.dirty_lines, ==, 0);
+
+    lc_clawtilla_channel_test_set_wipe_hook(NULL);
+    fixture_teardown(&fixture);
+    g_clear_object(&channel);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -4669,6 +4738,8 @@ main(int argc, char *argv[])
                     test_matrix_verification_is_sent);
     g_test_add_func("/clawtilla-channel/matrix-verify/secrets-wiped",
                     test_matrix_verify_secrets_wiped);
+    g_test_add_func("/clawtilla-channel/frame-cap-bounds-the-buffer",
+                    test_frame_cap_bounds_the_buffer);
     g_test_add_func("/clawtilla-channel/matrix-tool/answered",
                     test_matrix_tool_is_answered);
     g_test_add_func("/clawtilla-channel/connect/timeout-is-not-an-idle-timeout",

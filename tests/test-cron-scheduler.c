@@ -9,6 +9,7 @@
  */
 
 #include "libreclaw.h"
+#include "cron/lc-cron-scheduler-private.h"
 
 #include <string.h>
 
@@ -365,11 +366,57 @@ test_the_ordinary_forms_still_match(void)
                                               &quarter_past));
 }
 
+static void
+on_triggered_count(
+    LcCronScheduler *sched,
+    LcCronJob       *job,
+    gpointer         user_data
+){
+    (void)sched;
+    (void)job;
+    (*(guint *)user_data)++;
+}
+
+/*
+ * The minute tick evaluates a minute once (VENTURE #830).  Its timer
+ * is second-granular, so a tick that fired at 00.2 and re-armed for
+ * 60 s could fire again at 59.8 of the same minute, and every job
+ * scheduled for that minute ran twice.
+ */
+static void
+test_minute_tick_fires_once_per_minute(void)
+{
+    g_autoptr(LcCronScheduler) sched = lc_cron_scheduler_new();
+    LcCronJob *job;
+    guint fired = 0;
+    /* A minute boundary in every time zone: offsets are whole minutes. */
+    gint64 t = 1767225600;
+
+    job = lc_cron_job_new("every-minute", 0, "* * * * *",
+                          LC_CRON_PAYLOAD_SHELL_COMMAND, "true", TRUE,
+                          NULL, NULL, NULL, FALSE, NULL);
+    lc_cron_scheduler_add_job(sched, job);
+    lc_cron_job_free(job);
+    g_signal_connect(sched, "job-triggered",
+                     G_CALLBACK(on_triggered_count), &fired);
+
+    lc_cron_scheduler_test_tick_at(sched, t);
+    g_assert_cmpuint(fired, ==, 1);
+    /* The early re-fire, still the same minute. */
+    lc_cron_scheduler_test_tick_at(sched, t + 59);
+    g_assert_cmpuint(fired, ==, 1);
+    /* The next minute fires. */
+    lc_cron_scheduler_test_tick_at(sched, t + 60);
+    g_assert_cmpuint(fired, ==, 2);
+}
+
 int
 main(int argc, char *argv[])
 {
     g_test_init(&argc, &argv, NULL);
 
+    g_test_add_func("/cron-scheduler/minute-tick-fires-once-per-minute",
+                    test_minute_tick_fires_once_per_minute);
     g_test_add_func("/cron-scheduler/new",
                     test_cron_scheduler_new);
     g_test_add_func("/cron-scheduler/add-job",

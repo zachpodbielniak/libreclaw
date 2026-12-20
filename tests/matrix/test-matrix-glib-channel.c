@@ -2698,6 +2698,32 @@ test_e2ee_key_never_comes(void)
     enc_fx_free(e);
 }
 
+/*
+ * A head waiting for its room key is freed when the channel stops
+ * (VENTURE #830).  The key wait holds a flight, and stopping the wait
+ * removed the callbacks that would have counted it out: the item was
+ * marked dropped with a flight that could never land, and leaked.
+ */
+static void
+test_e2ee_waiting_head_freed_on_stop(void)
+{
+    EncFx *e = enc_fx_new();
+    guint before;
+
+    allow_warnings();
+    e->fx->server->hold_to_device = TRUE;
+    alice_send(e, "{\"msgtype\":\"m.text\",\"body\":\"@bot no key yet\"}");
+    pump_for(300);
+    g_assert_cmpuint(e->fx->msgs->len, ==, 0);
+
+    before = lc_matrix_glib_channel_test_dropped_freed();
+    lc_channel_disconnect_async(LC_CHANNEL(e->fx->bot), NULL, NULL, NULL);
+    pump_for(200);
+    g_assert_cmpuint(lc_matrix_glib_channel_test_dropped_freed(), >, before);
+    e->fx->server->hold_to_device = FALSE;
+    enc_fx_free(e);
+}
+
 /* The bot's identity key as uploaded to the homeserver, or NULL. */
 static gchar *
 bot_identity_key(Fx *fx)
@@ -10341,6 +10367,8 @@ main(int argc, char *argv[])
                     test_tool_loop_responsive);
     g_test_add_func("/mg-channel/e2ee/reply-attachment-off-loop",
                     test_e2ee_reply_attachment_off_loop);
+    g_test_add_func("/mg-channel/e2ee/waiting-head-freed-on-stop",
+                    test_e2ee_waiting_head_freed_on_stop);
     g_test_add_func("/mg-channel/send/room-encrypted-mid-upload",
                     test_send_room_encrypted_mid_upload);
     g_test_add_func("/mg-channel/tools/not-connected",

@@ -311,6 +311,8 @@ curl -N -H "Authorization: Bearer token" \
      http://localhost:8081/api/v1/events
 #+end_src
 
+Who may open it (since 0.45.0, VENTURE #830).  A key (=Authorization: Bearer= or =?token==, any scope) opens it from anywhere, and the answer carries =Access-Control-Allow-Origin: *=.  Without a key it opens only on a loopback bind, and only to a caller that is not a web page elsewhere: no =Origin= header (curl, a local program), or an =Origin= that is =localhost= or a loopback address --- the dashboard's visualizer --- which is echoed back as the allowed origin.  Any other page is answered =403=.  Before 0.45.0 every keyless request on loopback was answered with =Access-Control-Allow-Origin: *=, so any site the operator visited could read every message the agent received as it arrived.  At most 32 streams are open at once; one more is answered =503=.  The stream is chunked and unbuffered: the headers and the =connected= event are sent at once (they used to wait for the first broadcast), and a long-lived client is not held a copy of every event it was sent.
+
 *** Send Scope
 **** =POST /api/v1/send=
 Send a message to a channel via alias or explicit channel+room.

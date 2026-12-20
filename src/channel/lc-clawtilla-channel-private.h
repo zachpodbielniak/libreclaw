@@ -70,6 +70,15 @@ typedef void (*LcClawtillaWipeHook)(const gchar   *what,
 
 void lc_clawtilla_channel_test_set_wipe_hook(LcClawtillaWipeHook hook);
 
+/*
+ * lc_clawtilla_channel_test_get_read_peak:
+ *
+ * The most bytes of one unfinished line any channel in this process has
+ * held (VENTURE #830): never more than the frame limit, however long a
+ * line the socket sends.
+ */
+gsize lc_clawtilla_channel_test_get_read_peak(void);
+
 #endif /* __GI_SCANNER__ */
 
 G_END_DECLS

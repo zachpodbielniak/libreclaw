@@ -320,6 +320,16 @@ void lc_matrix_glib_register(void);
 void lc_matrix_glib_channel_test_set_decrypt_wait(guint ms);
 
 /*
+ * lc_matrix_glib_channel_test_dropped_freed:
+ *
+ * Test seam (VENTURE #830): how many queued inbound events, dropped by
+ * a stop or by a room's queue overflowing, have been freed at once
+ * rather than left to a step in flight.
+ */
+guint
+lc_matrix_glib_channel_test_dropped_freed(void);
+
+/*
  * Test seam, not API: called with what a Matrix tool's worker is about
  * to do ("read", "encrypt", "write", "check") at the start of that
  * worker, on the worker's thread (VENTURE #735).  A test holds it to
