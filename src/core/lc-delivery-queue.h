@@ -108,6 +108,11 @@ G_DEFINE_AUTOPTR_CLEANUP_FUNC(LcDeliveryEntry, lc_delivery_entry_free)
  *
  * Creates a new delivery queue for managing failed message sends.
  *
+ * A building block, not a service: #LcApp does not construct one, and
+ * no send of libreclaw's own is retried through it (VENTURE #802).  A
+ * host that wants retries owns the queue, enqueues its own failures and
+ * resends on #LcDeliveryQueue::retry-ready.
+ *
  * Returns: (transfer full): a new #LcDeliveryQueue
  */
 LcDeliveryQueue *

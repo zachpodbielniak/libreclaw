@@ -1636,22 +1636,14 @@ session:
 #   log_responses: false   # Log AI response bodies in audit trail
 
 # ──────────────────────────────────────────────────────────
-# Delivery Queue (Dead Letter Queue)
+# Failed sends
 # ──────────────────────────────────────────────────────────
 #
-# When outbound message delivery to a channel fails (channel
-# down, rate limited, network error), the message is placed in
-# a retry queue with exponential backoff. Messages that exhaust
-# all retries remain as dead letters for diagnostic purposes
-# until TTL expiry.
-#
-# Signals:
-#   "retry-ready" - emitted when messages are due for retry
-#
-# delivery_queue:
-#   max_retries: 5                 # retries before giving up (dead letter)
-#   retry_base_seconds: 30         # base delay for exponential backoff
-#   ttl_hours: 24                  # hours to keep dead letters before pruning
+# libreclaw does not queue and retry a reply a channel failed to
+# send: the failure is logged.  The matrix-glib channel retries a
+# dropped connection and a 5xx itself.  A `delivery_queue:` section that
+# older versions of this file described configures nothing and is
+# ignored (VENTURE #802).
 
 # ──────────────────────────────────────────────────────────
 # Provider Health Tracking

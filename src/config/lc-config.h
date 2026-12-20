@@ -1569,12 +1569,23 @@ gboolean lc_config_get_tts_strip_code_blocks(LcConfig *self);
 
 /* ---- Delivery queue (dead letter queue) ---- */
 
+/*
+ * VENTURE #802: nothing in libreclaw reads `delivery_queue`.  LcApp
+ * never constructed an #LcDeliveryQueue, so no failed send was ever
+ * retried, while the default config described a retry queue with
+ * backoff.  The keys are gone from the documentation; these getters
+ * remain only so the ABI does not change in a micro release.
+ */
+
 /**
  * lc_config_get_delivery_queue_max_retries:
  * @self: an #LcConfig
  *
  * Returns the maximum retry count for failed message deliveries.
  * Read from "delivery_queue.max_retries". Defaults to 5.
+ *
+ * Deprecated: 0.45.0: nothing reads `delivery_queue`; libreclaw does
+ *   not retry failed sends (VENTURE #802).
  *
  * Returns: the max retry count
  */
@@ -1587,6 +1598,8 @@ guint lc_config_get_delivery_queue_max_retries(LcConfig *self);
  * Returns the base delay (seconds) for exponential backoff retries.
  * Read from "delivery_queue.retry_base_seconds". Defaults to 30.
  *
+ * Deprecated: 0.45.0: nothing reads `delivery_queue` (VENTURE #802).
+ *
  * Returns: the base delay in seconds
  */
 guint lc_config_get_delivery_queue_retry_base_seconds(LcConfig *self);
@@ -1597,6 +1610,8 @@ guint lc_config_get_delivery_queue_retry_base_seconds(LcConfig *self);
  *
  * Returns the TTL in hours after which dead-letter entries are pruned.
  * Read from "delivery_queue.ttl_hours". Defaults to 24.
+ *
+ * Deprecated: 0.45.0: nothing reads `delivery_queue` (VENTURE #802).
  *
  * Returns: the TTL in hours
  */
