@@ -95,17 +95,85 @@ verdict_from_string(const gchar *str)
 	return LC_GUARDIAN_VERDICT_ALLOW;
 }
 
+/* How many '{' a reply is searched from: a classifier answers in a line */
+#define PARSE_MAX_CANDIDATES 64
+
+/*
+ * The '}' that closes the object opening at @start, reading JSON
+ * strings (and their escapes) as strings, so a brace quoted inside a
+ * reason does not count.  %NULL when it never closes.
+ */
+static const gchar *
+object_end(const gchar *start)
+{
+	const gchar *p;
+	gint         depth = 0;
+	gboolean     in_string = FALSE;
+
+	for (p = start; *p != '\0'; p++) {
+		if (in_string) {
+			if (*p == '\\' && p[1] != '\0')
+				p++;
+			else if (*p == '"')
+				in_string = FALSE;
+			continue;
+		}
+		if (*p == '"')
+			in_string = TRUE;
+		else if (*p == '{')
+			depth++;
+		else if (*p == '}' && --depth == 0)
+			return p;
+	}
+	return NULL;
+}
+
+static gint
+verdict_rank(LcGuardianVerdict verdict)
+{
+	switch (verdict) {
+	case LC_GUARDIAN_VERDICT_BLOCK:
+		return 2;
+	case LC_GUARDIAN_VERDICT_WARN:
+		return 1;
+	case LC_GUARDIAN_VERDICT_ALLOW:
+		return 0;
+	}
+	return 0;
+}
+
+/*
+ * lc_model_guardian_parse_response:
+ *
+ * Every balanced JSON object in the reply is a candidate, and the most
+ * severe verdict among those that carry one wins (VENTURE #909 item 4).
+ * The text from the first '{' to the last '}' was parsed instead, so a
+ * reply quoting the user's message -- which an attacker can end with a
+ * brace -- could not be parsed and failed open to ALLOW; and taking the
+ * first object would let a message that quotes a fake
+ * {"verdict":"allow"} speak first.  The most severe one cannot be
+ * lowered by anything the sender adds.
+ *
+ * A reply with no object at all, or none that parses, is still ALLOW
+ * with a warning: the guardian is advisory and must not block on its
+ * own parse failure (MR #6, a classifier that answered "Hey Ben!").
+ */
 LcGuardianResult *
 lc_model_guardian_parse_response(const gchar *response_text)
 {
-	JsonParser       *parser;
-	JsonNode         *root;
-	JsonObject       *obj;
-	const gchar      *verdict_str;
-	const gchar      *reason;
-	gdouble           confidence;
-	LcGuardianVerdict verdict;
-	LcGuardianResult *result;
+	g_autoptr(JsonParser) parser = NULL;
+	g_autoptr(JsonNode)   chosen = NULL;
+	JsonNode             *root;
+	JsonObject           *obj;
+	const gchar          *verdict_str;
+	const gchar          *reason;
+	const gchar          *at;
+	gdouble               confidence;
+	LcGuardianVerdict     verdict;
+	LcGuardianResult     *result;
+	gint                  chosen_rank = -1;
+	gboolean              any_object = FALSE;
+	guint                 tries = 0;
 
 	if (response_text == NULL || response_text[0] == '\0') {
 		g_warning("Model guardian: empty response, defaulting to ALLOW");
@@ -115,44 +183,69 @@ lc_model_guardian_parse_response(const gchar *response_text)
 
 	parser = json_parser_new();
 
-	/* Strip markdown code fences — models often wrap JSON in ```json ... ```
-	 * Extract the substring from the first '{' to the last '}'. */
+	/* Each '{' in turn: models wrap JSON in ```json fences and prose. */
+	for (at = strchr(response_text, '{');
+	     at != NULL && tries < PARSE_MAX_CANDIDATES;
+	     at = strchr(at + 1, '{'), tries++)
 	{
-		const gchar *json_start;
-		const gchar *json_end;
-		gchar       *json_only = NULL;
-		gboolean     ok;
+		const gchar      *end = object_end(at);
+		g_autofree gchar *text = NULL;
+		JsonObject       *candidate;
+		gint              rank;
 
-		json_start = strchr(response_text, '{');
-		json_end   = strrchr(response_text, '}');
+		if (end == NULL)
+			continue;
 
-		if (json_start != NULL && json_end != NULL && json_end >= json_start) {
-			json_only = g_strndup(json_start,
-			                      (gsize)(json_end - json_start + 1));
-			ok = json_parser_load_from_data(parser, json_only, -1, NULL);
-			g_free(json_only);
-		} else {
-			ok = json_parser_load_from_data(parser, response_text, -1, NULL);
+		text = g_strndup(at, (gsize)(end - at + 1));
+		if (!json_parser_load_from_data(parser, text, -1, NULL))
+			continue;
+
+		root = json_parser_get_root(parser);
+		if (root == NULL || !JSON_NODE_HOLDS_OBJECT(root))
+			continue;
+
+		/* An object without a verdict is kept only if nothing better comes. */
+		candidate = json_node_get_object(root);
+		if (!json_object_has_member(candidate, "verdict")) {
+			if (!any_object && chosen == NULL)
+				chosen = json_node_copy(root);
+			any_object = TRUE;
+			continue;
 		}
+		any_object = TRUE;
 
-		if (!ok) {
-			g_warning("Model guardian: failed to parse JSON response: %s",
-			          response_text);
-			g_object_unref(parser);
-			return lc_guardian_result_new(LC_GUARDIAN_VERDICT_ALLOW,
-			                              "model", 0.0);
+		rank = verdict_rank(verdict_from_string(
+		    json_object_get_string_member_with_default(candidate,
+		                                               "verdict",
+		                                               "allow")));
+		if (rank > chosen_rank) {
+			g_clear_pointer(&chosen, json_node_unref);
+			chosen = json_node_copy(root);
+			chosen_rank = rank;
 		}
 	}
 
-	root = json_parser_get_root(parser);
-	if (root == NULL || !JSON_NODE_HOLDS_OBJECT(root)) {
-		g_warning("Model guardian: response is not a JSON object");
-		g_object_unref(parser);
+	/* No object anywhere: the reply itself, as before */
+	if (chosen == NULL && strchr(response_text, '{') == NULL &&
+	    json_parser_load_from_data(parser, response_text, -1, NULL))
+	{
+		root = json_parser_get_root(parser);
+		if (root == NULL || !JSON_NODE_HOLDS_OBJECT(root)) {
+			g_warning("Model guardian: response is not a JSON object");
+			return lc_guardian_result_new(LC_GUARDIAN_VERDICT_ALLOW,
+			                              "model", 0.0);
+		}
+		chosen = json_node_copy(root);
+	}
+
+	if (chosen == NULL) {
+		g_warning("Model guardian: failed to parse JSON response: %s",
+		          response_text);
 		return lc_guardian_result_new(LC_GUARDIAN_VERDICT_ALLOW,
 		                              "model", 0.0);
 	}
 
-	obj = json_node_get_object(root);
+	obj = json_node_get_object(chosen);
 
 	verdict_str = json_object_get_string_member_with_default(
 	    obj, "verdict", "allow");
@@ -173,7 +266,6 @@ lc_model_guardian_parse_response(const gchar *response_text)
 		lc_guardian_result_add_violation(result, desc);
 	}
 
-	g_object_unref(parser);
 	return result;
 }
 

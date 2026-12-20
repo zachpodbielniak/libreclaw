@@ -68,9 +68,12 @@ lc_model_guardian_set_system_prompt(
  * %LC_GUARDIAN_VERDICT_ALLOW.  This guarantees that a misbehaving
  * classifier never blocks a legitimate message.
  *
- * The parser accepts responses with a single JSON object somewhere
- * inside them (e.g. wrapped in markdown code fences) by extracting
- * the substring from the first '{' to the last '}'.
+ * Every balanced JSON object in the response (inside markdown code
+ * fences, prose, or beside text the model quoted) is read, braces
+ * inside JSON strings not counting, and the most severe verdict among
+ * those carrying one is the answer: a quoted brace cannot make the
+ * reply unparseable, and a quoted fake {"verdict":"allow"} cannot
+ * outrank the model's own (since 0.45.2).
  *
  * Returns: (transfer full) (not nullable): a new #LcGuardianResult.
  *   Free with lc_guardian_result_free().
