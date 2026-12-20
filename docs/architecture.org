@@ -547,6 +547,13 @@ not attach --- the config and skills file monitors, the API, webhook,
 bridge and dashboard servers' handlers --- brackets its work with
 =lc_source_enter_dispatch_context()= / =lc_source_leave_dispatch_context()=.
 
+The token table holds a reference to each source only while it is
+attached: a source that ends --- its callback returns
+=G_SOURCE_REMOVE=, or it is removed from outside or from inside its own
+dispatch --- drops its entry (since 0.45.2, VENTURE #887; before, a
+one-shot timer or idle that simply ran stayed in the table for the life
+of the process).
+
 Removal has to match. They return a token of their own, not a GLib
 source id, and it must go to =lc_source_remove()=. GLib ids are
 allocated per context and every context starts at 1, so

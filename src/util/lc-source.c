@@ -84,12 +84,35 @@ typedef struct {
     GSourceFunc    function;
     gpointer       data;
     GDestroyNotify notify;
+    guint          token;      /* its entry in live_sources */
 } Trampoline;
 
+/*
+ * The source is destroyed -- removed, or ended by its callback returning
+ * G_SOURCE_REMOVE -- so its entry goes from the table too (VENTURE
+ * #887).  Only lc_source_remove() used to take one out, and a one-shot
+ * timer or idle that simply ran was kept, with its GSource, for the life
+ * of the process.  GLib calls this with the context unlocked and the
+ * context's own reference still held, so dropping ours here cannot
+ * finalise the source under it.  Called after the callback has
+ * returned even when the callback removed its own source.
+ */
 static void
 trampoline_free(gpointer data)
 {
     Trampoline *t = data;
+    GSource    *source = NULL;
+
+    g_mutex_lock(&source_lock);
+    if (live_sources != NULL &&
+        g_hash_table_steal_extended(live_sources,
+                                    GUINT_TO_POINTER(t->token), NULL,
+                                    (gpointer *)&source) == FALSE)
+        source = NULL;
+    g_mutex_unlock(&source_lock);
+
+    if (source != NULL)
+        g_source_unref(source);
 
     if (t->notify != NULL)
         t->notify(t->data);
@@ -130,9 +153,11 @@ attach(GSource *source, GSourceFunc function, gpointer data,
     t->function = function;
     t->data     = data;
     t->notify   = notify;
-    g_source_set_callback(source, trampoline_dispatch, t, trampoline_free);
-    g_source_attach(source, context);
 
+    /*
+     * Filed before it is attached: once attached it can run, and end,
+     * on another thread, and its entry has to be there to be removed.
+     */
     g_mutex_lock(&source_lock);
 
     if (live_sources == NULL)
@@ -141,8 +166,12 @@ attach(GSource *source, GSourceFunc function, gpointer data,
                                              (GDestroyNotify)g_source_unref);
 
     token = next_token++;
+    t->token = token;
     g_hash_table_insert(live_sources, GUINT_TO_POINTER(token), source);
     g_mutex_unlock(&source_lock);
+
+    g_source_set_callback(source, trampoline_dispatch, t, trampoline_free);
+    g_source_attach(source, context);
 
     return token;
 }
@@ -185,25 +214,37 @@ lc_source_remove(guint source_id)
     if (source_id == 0)
         return FALSE;
 
-    g_mutex_lock(&source_lock);
-
-    source = (live_sources != NULL)
-        ? g_hash_table_lookup(live_sources, GUINT_TO_POINTER(source_id))
-        : NULL;
-
-    if (source != NULL)
-        g_source_destroy(source);
-
     /*
-     * Dropped from the table after destroying, which also releases the
-     * reference taken at attach time.  A second removal then finds
-     * nothing and says so rather than destroying a source that has
-     * since been finalised.
+     * Taken out of the table first, under the lock, then destroyed
+     * without it: destroying runs the trampoline's notify, which takes
+     * the lock to drop the same entry (and finds it gone).  The
+     * reference the table held is ours now, released after.  A second
+     * removal finds nothing and says so rather than destroying a source
+     * that has since been finalised.
      */
-    if (live_sources != NULL)
-        g_hash_table_remove(live_sources, GUINT_TO_POINTER(source_id));
-
+    g_mutex_lock(&source_lock);
+    if (live_sources == NULL ||
+        !g_hash_table_steal_extended(live_sources,
+                                     GUINT_TO_POINTER(source_id), NULL,
+                                     (gpointer *)&source))
+        source = NULL;
     g_mutex_unlock(&source_lock);
 
-    return source != NULL;
+    if (source == NULL)
+        return FALSE;
+
+    g_source_destroy(source);
+    g_source_unref(source);
+    return TRUE;
+}
+
+guint
+lc_source_test_count_live(void)
+{
+    guint n;
+
+    g_mutex_lock(&source_lock);
+    n = live_sources != NULL ? g_hash_table_size(live_sources) : 0;
+    g_mutex_unlock(&source_lock);
+    return n;
 }

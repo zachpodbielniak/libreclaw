@@ -139,4 +139,13 @@ GMainContext *lc_source_enter_dispatch_context(void);
  */
 void lc_source_leave_dispatch_context(GMainContext *pushed);
 
+/*
+ * lc_source_test_count_live:
+ *
+ * Test seam (VENTURE #887): how many sources the helpers hold an entry
+ * for -- attached and not yet destroyed.  Private to liblc.
+ */
+G_GNUC_INTERNAL
+guint lc_source_test_count_live(void);
+
 G_END_DECLS

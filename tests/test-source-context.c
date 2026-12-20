@@ -279,6 +279,88 @@ test_a_foreign_callback_finds_its_context(void)
     g_assert_false(g_main_context_pending(NULL));
 }
 
+/* ── VENTURE #887: a source that ends leaves the table ──────────── */
+
+static guint self_token;
+static guint self_calls;
+
+/* Removes its own source while it is being dispatched. */
+static gboolean
+remove_myself(gpointer data)
+{
+    (void)data;
+
+    self_calls++;
+    g_assert_true(lc_source_remove(self_token));
+    return G_SOURCE_CONTINUE;
+}
+
+static guint notified;
+
+static void
+note_destroyed(gpointer data)
+{
+    (void)data;
+    notified++;
+}
+
+/*
+ * Only lc_source_remove() took an entry out of the helpers' table, so a
+ * one-shot timer or idle that simply ran stayed in it, GSource and all,
+ * for the life of the process.  Each way a source can end -- its
+ * callback returning G_SOURCE_REMOVE, lc_source_remove() from outside,
+ * lc_source_remove() from inside its own dispatch -- must leave the
+ * table as it found it, run the caller's notify exactly once, and a
+ * second removal must find nothing.
+ */
+static void
+test_an_ended_source_leaves_the_table(void)
+{
+    g_autoptr(GMainContext) private_context = g_main_context_new();
+    guint before;
+    guint id;
+    guint i;
+
+    g_main_context_push_thread_default(private_context);
+    before = lc_source_test_count_live();
+
+    /* ends by returning G_SOURCE_REMOVE */
+    fired = 0;
+    id = lc_idle_add(count_one, NULL);
+    g_assert_cmpuint(lc_source_test_count_live(), ==, before + 1);
+    pump(private_context, 500);
+    g_assert_cmpuint(fired, ==, 1);
+    g_assert_cmpuint(lc_source_test_count_live(), ==, before);
+    g_assert_false(lc_source_remove(id));
+
+    /* removed from outside, with a notify */
+    notified = 0;
+    id = lc_timeout_add_seconds_full(G_PRIORITY_DEFAULT, 3600, count_one,
+                                     NULL, note_destroyed);
+    g_assert_true(lc_source_remove(id));
+    g_assert_cmpuint(notified, ==, 1);
+    g_assert_cmpuint(lc_source_test_count_live(), ==, before);
+    g_assert_false(lc_source_remove(id));
+
+    /* removed by its own callback, mid-dispatch */
+    self_calls = 0;
+    self_token = lc_timeout_add(1, remove_myself, NULL);
+    for (i = 0; i < 500 && self_calls == 0; i++) {
+        g_main_context_iteration(private_context, FALSE);
+        g_usleep(1000);
+    }
+    /* a few more turns: it must not run again */
+    for (i = 0; i < 20; i++) {
+        g_main_context_iteration(private_context, FALSE);
+        g_usleep(2000);
+    }
+    g_assert_cmpuint(self_calls, ==, 1);
+    g_assert_cmpuint(lc_source_test_count_live(), ==, before);
+    g_assert_false(lc_source_remove(self_token));
+
+    g_main_context_pop_thread_default(private_context);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -298,6 +380,8 @@ main(int argc, char *argv[])
                     test_scheduled_from_a_callback_stays_on_its_context);
     g_test_add_func("/source-context/foreign-callback-finds-its-context",
                     test_a_foreign_callback_finds_its_context);
+    g_test_add_func("/source-context/an-ended-source-leaves-the-table",
+                    test_an_ended_source_leaves_the_table);
 
     return g_test_run();
 }
