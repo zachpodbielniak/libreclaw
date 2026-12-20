@@ -67,4 +67,17 @@ lc_matrix_glib_channel_remember_sent(
     const gchar         *body
 );
 
+/*
+ * lc_matrix_glib_channel_room_says_direct:
+ *
+ * Whether @own_user_id's own m.room.member in @room marks the room a
+ * direct chat (VENTURE #738): `is_direct` on an invite, or on the
+ * invite a join replaced (`unsigned.prev_content`).  No I/O.
+ */
+gboolean
+lc_matrix_glib_channel_room_says_direct(
+    MatrixRoom  *room,
+    const gchar *own_user_id
+);
+
 G_END_DECLS

@@ -451,10 +451,58 @@ room_take_joined(
 }
 
 /*
+ * joined_dm:
+ *
+ * A joined room that is a direct chat with @user_id although m.direct
+ * does not say so (VENTURE #738): the agent's own member event marks it
+ * direct (lc_matrix_glib_channel_room_says_direct()) and its only two
+ * joined members are the agent and @user_id.  An encrypted one is
+ * preferred.  This is how a direct chat the agent joined on an invite
+ * is found when its m.direct entry was never written -- an older
+ * libreclaw, a write that failed, another client that overwrote it.
+ * No I/O.
+ */
+static MatrixRoom *
+joined_dm(
+    MatrixClient *client,
+    const gchar  *user_id
+){
+    GListModel *rooms = matrix_client_get_rooms(client);
+    const gchar *own = matrix_client_get_user_id(client);
+    MatrixRoom *plain = NULL;
+    guint n = g_list_model_get_n_items(rooms);
+    guint i;
+
+    for (i = 0; i < n; i++) {
+        g_autoptr(MatrixRoom) room = g_list_model_get_item(rooms, i);
+        MatrixRoomMember *partner;
+
+        if (matrix_room_get_membership(room) != MATRIX_MEMBERSHIP_JOIN ||
+            matrix_room_get_joined_member_count(room) != 2)
+            continue;
+        partner = matrix_room_get_member(room, user_id);
+        if (partner == NULL ||
+            matrix_room_member_get_membership(partner) !=
+                MATRIX_MEMBERSHIP_JOIN ||
+            !lc_matrix_glib_channel_room_says_direct(room, own))
+            continue;
+        /* The client holds the room; the pointer outlives this ref. */
+        if (matrix_room_is_encrypted(room))
+            return matrix_client_get_room(client,
+                                          matrix_room_get_room_id(room));
+        if (plain == NULL)
+            plain = matrix_client_get_room(client,
+                                           matrix_room_get_room_id(room));
+    }
+    return plain;
+}
+
+/*
  * existing_dm:
  *
  * A joined direct chat with @user_id from the account's own m.direct,
- * preferring an encrypted one; NULL when there is none.  No I/O.
+ * preferring an encrypted one; failing that, a joined room that is one
+ * by its member events (joined_dm()); NULL when there is none.  No I/O.
  */
 static MatrixRoom *
 existing_dm(
@@ -476,7 +524,7 @@ existing_dm(
         if (plain == NULL)
             plain = room;
     }
-    return plain;
+    return plain != NULL ? plain : joined_dm(client, user_id);
 }
 
 /* The direct chat made for this call is here and encrypted: go on. */
@@ -621,6 +669,8 @@ on_alias_resolved(
  * homeserver after; a user id is answered with an existing direct chat
  * (m.direct), and only with @allow_create with a new encrypted one,
  * which must reach the client encrypted before anything is sent into it.
+ * A direct chat m.direct does not list is found by its member events
+ * (joined_dm()).
  */
 static void
 resolve_room(

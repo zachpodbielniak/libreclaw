@@ -138,6 +138,13 @@ typedef struct {
      * section only (a limited timeline starting after it). */
     gchar               *state_join_room;
     GPtrArray           *invited;        /* users POST /invite named */
+    /* room id -> {"content": the invite's, "sender": the inviter}, which
+     * /join puts in the join's unsigned as prev_content and prev_sender,
+     * as a homeserver does (VENTURE #738). */
+    JsonObject          *invite_member;
+    /* The bot's syncs carry the m.direct the mock holds for it, as a
+     * homeserver's account_data does (VENTURE #738). */
+    gboolean             sync_direct;
     StreamServe          stream;         /* #737: a body that outgrows
                                           * its declared size */
 } Fx;
@@ -873,6 +880,7 @@ fx_free(Fx *fx)
     g_free(fx->dir);
     g_free(fx->device_name);
     g_clear_pointer(&fx->invites, json_object_unref);
+    g_clear_pointer(&fx->invite_member, json_object_unref);
     g_free(fx->last_join);
     g_free(fx->last_join_query);
     g_free(fx->state_join_room);
@@ -5703,6 +5711,8 @@ move_join_to_state(
     g_clear_pointer(&fx->state_join_room, g_free);
 }
 
+static JsonObject *bot_direct(Fx *fx);
+
 static gboolean
 invite_sync_answer(gpointer user_data)
 {
@@ -5716,6 +5726,18 @@ invite_sync_answer(gpointer user_data)
     response = e2ee_sync_response(held->fx->server, user, bar + 1);
     if (held->fx->state_join_room != NULL && g_strcmp0(user, BOT) == 0)
         move_join_to_state(held->fx, response);
+    if (held->fx->sync_direct && g_strcmp0(user, BOT) == 0 &&
+        bot_direct(held->fx) != NULL) {
+        JsonObject *event = json_object_new();
+        JsonArray *events = json_array_new();
+
+        json_object_set_string_member(event, "type", "m.direct");
+        json_object_set_object_member(event, "content",
+                                      e2ee_copy(bot_direct(held->fx)));
+        json_array_add_object_element(events, event);
+        json_object_set_array_member(e2ee_child(response, "account_data"),
+                                     "events", events);
+    }
     if (held->fx->invites != NULL && g_strcmp0(user, BOT) == 0) {
         json_object_set_object_member(e2ee_child(response, "rooms"),
                                       "invite", held->fx->invites);
@@ -5815,6 +5837,24 @@ h_join(
                                   BOT);
     g_free(push_state(fx, room_id, BOT, "m.room.member", BOT,
                       "{\"membership\":\"join\"}"));
+    /* The join replaces the invite: its unsigned names what it replaced. */
+    if (fx->invite_member != NULL &&
+        json_object_has_member(fx->invite_member, room_id)) {
+        JsonObject *was = json_object_get_object_member(fx->invite_member,
+                                                        room_id);
+        JsonArray *events = e2ee_array(room_of(fx, room_id), "events");
+        JsonObject *join = json_array_get_object_element(
+            events, json_array_get_length(events) - 1);
+        JsonObject *unsigned_object = json_object_new();
+
+        json_object_set_object_member(
+            unsigned_object, "prev_content",
+            e2ee_copy(json_object_get_object_member(was, "content")));
+        json_object_set_string_member(
+            unsigned_object, "prev_sender",
+            json_object_get_string_member(was, "sender"));
+        json_object_set_object_member(join, "unsigned", unsigned_object);
+    }
     json = g_strdup_printf("{\"room_id\":\"%s\"}", room_id);
     reply_json(msg, 200, json);
 }
@@ -5859,7 +5899,42 @@ fx_membership_routes(Fx *fx)
  * @inviter invites the bot into @room_id with the next sync; @before
  * (nullable) is more stripped events, comma-separated, put ahead of the
  * invite itself -- what an inviting server's invite_room_state can hold.
+ * @direct sets is_direct on the invite, as a client opening a direct
+ * chat does (VENTURE #738).
  */
+static void
+fx_invite_full(
+    Fx          *fx,
+    const gchar *room_id,
+    const gchar *inviter,
+    const gchar *before,
+    gboolean     direct
+){
+    g_autofree gchar *json = NULL;
+    g_autofree gchar *member = NULL;
+    const gchar *content = direct
+        ? "{\"membership\":\"invite\",\"is_direct\":true}"
+        : "{\"membership\":\"invite\"}";
+
+    if (fx->invites == NULL)
+        fx->invites = json_object_new();
+    if (fx->invite_member == NULL)
+        fx->invite_member = json_object_new();
+    json = g_strdup_printf(
+        "{\"invite_state\":{\"events\":[%s%s"
+        "{\"type\":\"m.room.name\",\"state_key\":\"\",\"sender\":\"%s\","
+        "\"content\":{\"name\":\"Come in\"}},"
+        "{\"type\":\"m.room.member\",\"state_key\":\"" BOT "\","
+        "\"sender\":\"%s\",\"content\":%s}]}}",
+        before != NULL ? before : "", before != NULL ? "," : "",
+        inviter, inviter, content);
+    json_object_set_object_member(fx->invites, room_id, e2ee_parse(json));
+    member = g_strdup_printf("{\"content\":%s,\"sender\":\"%s\"}",
+                             content, inviter);
+    json_object_set_object_member(fx->invite_member, room_id,
+                                  e2ee_parse(member));
+}
+
 static void
 fx_invite_with(
     Fx          *fx,
@@ -5867,19 +5942,7 @@ fx_invite_with(
     const gchar *inviter,
     const gchar *before
 ){
-    g_autofree gchar *json = NULL;
-
-    if (fx->invites == NULL)
-        fx->invites = json_object_new();
-    json = g_strdup_printf(
-        "{\"invite_state\":{\"events\":[%s%s"
-        "{\"type\":\"m.room.name\",\"state_key\":\"\",\"sender\":\"%s\","
-        "\"content\":{\"name\":\"Come in\"}},"
-        "{\"type\":\"m.room.member\",\"state_key\":\"" BOT "\","
-        "\"sender\":\"%s\",\"content\":{\"membership\":\"invite\"}}]}}",
-        before != NULL ? before : "", before != NULL ? "," : "",
-        inviter, inviter);
-    json_object_set_object_member(fx->invites, room_id, e2ee_parse(json));
+    fx_invite_full(fx, room_id, inviter, before, FALSE);
 }
 
 static void
@@ -9360,6 +9423,321 @@ test_tool_send_dm(void)
     enc_fx_free(e);
 }
 
+/* ── Direct chats joined on an invite (VENTURE #738) ───────────────── */
+
+/* How many PUTs of the bot's m.direct the mock has seen. */
+static guint
+direct_puts(Fx *fx)
+{
+    guint i;
+    guint n = 0;
+
+    for (i = 0; i < fx->server->mock->requests->len; i++) {
+        MockRequest *r = g_ptr_array_index(fx->server->mock->requests, i);
+
+        if (g_strcmp0(r->method, "PUT") == 0 &&
+            g_str_has_suffix(r->path, "/account_data/m.direct"))
+            n++;
+    }
+    return n;
+}
+
+/* The bot's m.direct on the mock is @json, delivered by its syncs. */
+static void
+seed_direct(
+    Fx          *fx,
+    const gchar *json
+){
+    /* Keyed as the mock keys a PUT: the path segment as it arrives. */
+    json_object_set_object_member(e2ee_child(fx->server->account_data, BOT),
+                                  "m.direct", e2ee_parse(json));
+    fx->sync_direct = TRUE;
+}
+
+/* Waits until the bot's client holds an m.direct. */
+static void
+wait_bot_has_direct(Fx *fx)
+{
+    PUMP_UNTIL(matrix_client_get_account_data(
+                   lc_matrix_glib_channel_get_client(fx->bot), "m.direct")
+               != NULL);
+}
+
+/* Whether the mock's m.direct for the bot lists @room_id under @user_id. */
+static gboolean
+direct_lists(
+    Fx          *fx,
+    const gchar *user_id,
+    const gchar *room_id
+){
+    JsonObject *direct = bot_direct(fx);
+    JsonArray *rooms;
+    guint i;
+
+    if (direct == NULL || !json_object_has_member(direct, user_id))
+        return FALSE;
+    rooms = json_object_get_array_member(direct, user_id);
+    for (i = 0; i < json_array_get_length(rooms); i++)
+        if (g_strcmp0(json_array_get_string_element(rooms, i), room_id) == 0)
+            return TRUE;
+    return FALSE;
+}
+
+/* Whether @client's own m.direct lists @room_id under @user_id. */
+static gboolean
+client_direct_lists(
+    MatrixClient *client,
+    const gchar  *user_id,
+    const gchar  *room_id
+){
+    g_auto(GStrv) ids = matrix_client_get_direct_rooms(client, user_id);
+
+    return ids != NULL &&
+           g_strv_contains((const gchar * const *)ids, room_id);
+}
+
+/* The room's state event of @type for @state_key the mock holds. */
+static JsonObject *
+mock_state(
+    Fx          *fx,
+    const gchar *room_id,
+    const gchar *type,
+    const gchar *state_key
+){
+    JsonArray *events = e2ee_array(room_of(fx, room_id), "events");
+    guint i;
+
+    for (i = json_array_get_length(events); i > 0; i--) {
+        JsonObject *e = json_array_get_object_element(events, i - 1);
+
+        if (g_strcmp0(json_object_get_string_member_with_default(
+                          e, "type", NULL), type) == 0 &&
+            g_strcmp0(json_object_get_string_member_with_default(
+                          e, "state_key", NULL), state_key) == 0)
+            return e;
+    }
+    return NULL;
+}
+
+/* The bot's join to @room_id replaced a direct-chat invite from @inviter,
+ * as its unsigned says -- a room it joined before m.direct was kept. */
+static void
+mark_join_direct(
+    Fx          *fx,
+    const gchar *room_id,
+    const gchar *inviter
+){
+    JsonObject *join = mock_state(fx, room_id, "m.room.member", BOT);
+    g_autofree gchar *json = NULL;
+
+    g_assert_nonnull(join);
+    json = g_strdup_printf("{\"prev_content\":{\"membership\":\"invite\","
+                           "\"is_direct\":true},\"prev_sender\":\"%s\"}",
+                           inviter);
+    json_object_set_object_member(join, "unsigned", e2ee_parse(json));
+}
+
+/*
+ * A direct-chat invite (is_direct, as Element sends one) from a listed
+ * user is joined and the room goes in the account's m.direct under the
+ * inviter, merged: the inviter's earlier room and another user's entry
+ * are kept as they were.  Written once.
+ */
+static void
+test_invite_direct_recorded(void)
+{
+    Fx *fx = fx_new();
+    const gchar *list[] = { ALICE, NULL };
+    const gchar *alice_only[] = { ALICE, NULL };
+    JsonObject *direct;
+    JsonArray *alice_rooms;
+    JsonArray *carol_rooms;
+
+    plain_room(fx, ROOM3, alice_only, NULL);
+    seed_direct(fx, "{\"" CAROL "\":[\"!carol:example.org\"],"
+                    "\"" ALICE "\":[\"!earlier:example.org\"]}");
+    fx_membership_routes(fx);
+    fx_bot(fx, TRUE);
+    lc_matrix_glib_channel_set_accept_invites_from(fx->bot, list);
+    fx_connect(fx);
+    wait_bot_has_direct(fx);
+
+    fx_invite_full(fx, ROOM3, ALICE, NULL, TRUE);
+    PUMP_UNTIL(fx->joins == 1);
+    PUMP_UNTIL(direct_lists(fx, ALICE, ROOM3));
+    pump_for(300);
+
+    direct = bot_direct(fx);
+    alice_rooms = json_object_get_array_member(direct, ALICE);
+    g_assert_cmpuint(json_array_get_length(alice_rooms), ==, 2);
+    g_assert_cmpstr(json_array_get_string_element(alice_rooms, 0), ==,
+                    "!earlier:example.org");
+    g_assert_cmpstr(json_array_get_string_element(alice_rooms, 1), ==,
+                    ROOM3);
+    carol_rooms = json_object_get_array_member(direct, CAROL);
+    g_assert_cmpuint(json_array_get_length(carol_rooms), ==, 1);
+    g_assert_cmpstr(json_array_get_string_element(carol_rooms, 0), ==,
+                    "!carol:example.org");
+    g_assert_cmpuint(json_object_get_size(direct), ==, 2);
+    g_assert_cmpuint(direct_puts(fx), ==, 1);
+    fx_free(fx);
+}
+
+/*
+ * An invite without is_direct is joined and m.direct is not touched:
+ * a group room is never filed as somebody's direct chat.
+ */
+static void
+test_invite_not_direct_unrecorded(void)
+{
+    Fx *fx = fx_new();
+    const gchar *list[] = { ALICE, NULL };
+    const gchar *alice_only[] = { ALICE, NULL };
+
+    plain_room(fx, ROOM3, alice_only, NULL);
+    seed_direct(fx, "{\"" CAROL "\":[\"!carol:example.org\"]}");
+    fx_membership_routes(fx);
+    fx_bot(fx, TRUE);
+    lc_matrix_glib_channel_set_accept_invites_from(fx->bot, list);
+    fx_connect(fx);
+    wait_bot_has_direct(fx);
+
+    fx_invite(fx, ROOM3, ALICE);
+    PUMP_UNTIL(fx->joins == 1);
+    PUMP_UNTIL(matrix_client_get_room(lc_matrix_glib_channel_get_client(
+                                          fx->bot), ROOM3) != NULL &&
+               matrix_room_get_membership(matrix_client_get_room(
+                   lc_matrix_glib_channel_get_client(fx->bot), ROOM3)) ==
+               MATRIX_MEMBERSHIP_JOIN);
+    /* A message after the join: the batch that brought it has ended. */
+    g_free(push_text(fx, ROOM3, ALICE, "@bot hello"));
+    PUMP_UNTIL(fx->msgs->len == 1);
+    pump_for(300);
+
+    g_assert_cmpuint(direct_puts(fx), ==, 0);
+    g_assert_false(direct_lists(fx, ALICE, ROOM3));
+    g_assert_false(json_object_has_member(bot_direct(fx), ALICE));
+    fx_free(fx);
+}
+
+/*
+ * The operator's DM from Element, end to end: an encrypted room, an
+ * is_direct invite, the join, the room in m.direct (the client's copy
+ * too), and then a send by Alice's user id goes into that room,
+ * encrypted, with no new room made.
+ */
+static void
+test_tool_send_joined_dm(void)
+{
+    EncFx *e = g_new0(EncFx, 1);
+    Link *link = NULL;
+    const gchar *list[] = { ALICE, NULL };
+    const gchar *members[] = { ALICE, NULL };
+    g_autoptr(JsonObject) answer = NULL;
+    MatrixClient *client;
+
+    e->fx = fx_new();
+    e->alice = e2ee_device_new(e->fx->server, ALICE, "ALICEDEV");
+    share_with_all(e->alice->machine);
+    mock_e2ee_create_room(e->fx->server, E2EE_ROOM, members);
+    mock_homeserver_add_handler(e->fx->server->mock, "POST",
+                                "/_matrix/client/v3/createRoom",
+                                h_create_room, e->fx->server);
+    fx_membership_routes(e->fx);
+    enc_bot_full(e->fx, FALSE);
+    lc_matrix_glib_channel_set_accept_invites_from(e->fx->bot, list);
+    fx_connect(e->fx);
+    client = lc_matrix_glib_channel_get_client(e->fx->bot);
+
+    fx_invite_full(e->fx, E2EE_ROOM, ALICE, NULL, TRUE);
+    PUMP_UNTIL(e->fx->joins == 1);
+    PUMP_UNTIL(matrix_client_get_room(client, E2EE_ROOM) != NULL &&
+               matrix_room_get_membership(matrix_client_get_room(
+                   client, E2EE_ROOM)) == MATRIX_MEMBERSHIP_JOIN &&
+               matrix_room_is_encrypted(matrix_client_get_room(client,
+                                                               E2EE_ROOM)));
+    /* The client's own copy changes once the server took the write. */
+    PUMP_UNTIL(client_direct_lists(client, ALICE, E2EE_ROOM));
+    g_assert_true(direct_lists(e->fx, ALICE, E2EE_ROOM));
+    bot_query_keys(e->fx, ALICE);
+    link = link_new(e->fx);
+
+    answer = assert_ok(tool(link, "{\"action\":\"send\",\"room\":\"" ALICE
+                                  "\",\"body\":\"hello\"}"));
+    g_assert_cmpstr(json_object_get_string_member(answer, "room_id"), ==,
+                    E2EE_ROOM);
+    g_assert_true(json_object_get_boolean_member(answer, "encrypted"));
+    g_assert_false(json_object_has_member(answer, "created_dm"));
+    g_assert_cmpstr(json_object_get_string_member(
+                        last_from(e->fx, E2EE_ROOM, BOT), "type"), ==,
+                    "m.room.encrypted");
+    g_assert_cmpuint(requests_to(e->fx, "/_matrix/client/v3/createRoom"), ==,
+                     0);
+    link_free(link);
+    enc_fx_free(e);
+}
+
+/*
+ * A direct chat m.direct does not list -- joined before libreclaw kept
+ * it, or its entry lost -- is still found by Alice's user id: the
+ * bot's join replaced an is_direct invite and the room has two joined
+ * members.  The encrypted one is taken over a plain one that is also a
+ * direct chat; a two-member room that is not one and a three-member
+ * room that says it is are never taken.  Nothing is written to m.direct
+ * and no room is made.
+ */
+static void
+test_tool_send_dm_fallback(void)
+{
+    EncFx *e = g_new0(EncFx, 1);
+    Link *link = NULL;
+    const gchar *pair[] = { ALICE, BOT, NULL };
+    const gchar *three[] = { ALICE, BOT, CAROL, NULL };
+    g_autoptr(JsonObject) answer = NULL;
+    g_auto(GStrv) direct_ids = NULL;
+
+    e->fx = fx_new();
+    e->alice = e2ee_device_new(e->fx->server, ALICE, "ALICEDEV");
+    share_with_all(e->alice->machine);
+    plain_room(e->fx, ROOM, pair, NULL);      /* two members, not direct */
+    plain_room(e->fx, ROOM2, pair, NULL);     /* direct, plain */
+    plain_room(e->fx, ROOM3, three, NULL);    /* "direct", three members */
+    mock_e2ee_create_room(e->fx->server, E2EE_ROOM, pair);
+    mark_join_direct(e->fx, ROOM2, ALICE);
+    mark_join_direct(e->fx, ROOM3, ALICE);
+    mark_join_direct(e->fx, E2EE_ROOM, ALICE);
+    mock_homeserver_add_handler(e->fx->server->mock, "POST",
+                                "/_matrix/client/v3/createRoom",
+                                h_create_room, e->fx->server);
+    enc_bot_full(e->fx, FALSE);
+    fx_connect(e->fx);
+    PUMP_UNTIL(matrix_client_get_room(lc_matrix_glib_channel_get_client(
+                                          e->fx->bot), E2EE_ROOM) != NULL &&
+               matrix_room_is_encrypted(matrix_client_get_room(
+                   lc_matrix_glib_channel_get_client(e->fx->bot),
+                   E2EE_ROOM)));
+    direct_ids = matrix_client_get_direct_rooms(
+        lc_matrix_glib_channel_get_client(e->fx->bot), ALICE);
+    g_assert_true(direct_ids == NULL || direct_ids[0] == NULL);
+    bot_query_keys(e->fx, ALICE);
+    link = link_new(e->fx);
+
+    answer = assert_ok(tool(link, "{\"action\":\"send\",\"room\":\"" ALICE
+                                  "\",\"body\":\"hello\"}"));
+    g_assert_cmpstr(json_object_get_string_member(answer, "room_id"), ==,
+                    E2EE_ROOM);
+    g_assert_true(json_object_get_boolean_member(answer, "encrypted"));
+    g_assert_false(json_object_has_member(answer, "created_dm"));
+    g_assert_cmpstr(json_object_get_string_member(
+                        last_from(e->fx, E2EE_ROOM, BOT), "type"), ==,
+                    "m.room.encrypted");
+    g_assert_cmpuint(requests_to(e->fx, "/_matrix/client/v3/createRoom"), ==,
+                     0);
+    g_assert_cmpuint(direct_puts(e->fx), ==, 0);
+    link_free(link);
+    enc_fx_free(e);
+}
+
 /*
  * A large upload and download in an encrypted room keep the loop
  * running: an 8 MiB file is held in turn at its read, its encryption
@@ -9606,6 +9984,10 @@ main(int argc, char *argv[])
     g_test_add_func("/mg-channel/upgrade/join-fails", test_upgrade_join_fails);
     g_test_add_func("/mg-channel/upgrade/restart", test_upgrade_restart);
     g_test_add_func("/mg-channel/accept/invite-spoofed", test_invite_spoofed);
+    g_test_add_func("/mg-channel/accept/invite-direct-recorded",
+                    test_invite_direct_recorded);
+    g_test_add_func("/mg-channel/accept/invite-not-direct-unrecorded",
+                    test_invite_not_direct_unrecorded);
     g_test_add_func("/mg-channel/accept/invite-join-in-state",
                     test_invite_join_in_state);
     g_test_add_func("/mg-channel/upgrade/one-sided", test_upgrade_one_sided);
@@ -9802,6 +10184,10 @@ main(int argc, char *argv[])
                     test_e2ee_agent_sigterm_keeps_state);
     g_test_add_func("/mg-channel/tools/send", test_tool_send);
     g_test_add_func("/mg-channel/tools/send-dm", test_tool_send_dm);
+    g_test_add_func("/mg-channel/tools/send-joined-dm",
+                    test_tool_send_joined_dm);
+    g_test_add_func("/mg-channel/tools/send-dm-fallback",
+                    test_tool_send_dm_fallback);
     g_test_add_func("/mg-channel/tools/rooms", test_tool_rooms);
     g_test_add_func("/mg-channel/tools/history", test_tool_history);
     g_test_add_func("/mg-channel/tools/react", test_tool_react);

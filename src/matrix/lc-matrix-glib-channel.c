@@ -244,6 +244,12 @@ struct _LcMatrixGlibChannel
     /* Rooms the agent asked to join and has not seen its join in yet:
      * the batch that brings the join drops the history before it. */
     GHashTable          *joining;
+    /* Invites joined whose is_direct is still to be read (VENTURE #738):
+     * room id -> the inviter.  Decided, and the room recorded in
+     * m.direct, once the batch that brings the agent's own join ends
+     * (direct_consider()).  Kept across a reconnect: a join the server
+     * took before the connection dropped is seen in the next sync. */
+    GHashTable          *direct_pending;
 
     /* Room upgrades (VENTURE #478): old room id <-> replacement, for the
      * upgrades the agent followed; the replaced rooms whose replacement
@@ -2859,6 +2865,7 @@ on_joined(
         g_autofree gchar *why = lc_verification_escape(error->message);
 
         g_hash_table_remove(self->joining, ctx->room_id);
+        g_hash_table_remove(self->direct_pending, ctx->room_id);
         if (ctx->old_id != NULL) {
             g_autofree gchar *old_esc = lc_verification_escape(ctx->old_id);
 
@@ -2876,12 +2883,20 @@ on_joined(
     join_ctx_free(ctx);
 }
 
+/*
+ * join_start:
+ * @old_id: (nullable): an upgrade: the room @room_id replaces
+ * @via: (nullable): servers to join through
+ * @inviter: (nullable): an accepted invite: who sent it, under whom the
+ *   room goes in m.direct if the invite turns out to be is_direct
+ */
 static void
 join_start(
     LcMatrixGlibChannel *self,
     const gchar         *room_id,
     const gchar         *old_id,
-    const gchar * const *via
+    const gchar * const *via,
+    const gchar         *inviter
 ){
     JoinCtx *ctx;
 
@@ -2892,6 +2907,13 @@ join_start(
     ctx->old_id  = g_strdup(old_id);
     map_bound(self->joining);
     g_hash_table_add(self->joining, g_strdup(room_id));
+    /* Noted before the request: the sync bringing the join can be
+     * applied before the join's own answer arrives. */
+    if (inviter != NULL) {
+        map_bound(self->direct_pending);
+        g_hash_table_insert(self->direct_pending, g_strdup(room_id),
+                            g_strdup(inviter));
+    }
     matrix_client_join_room_async(self->client, room_id, via,
                                   self->inbound_cancellable, on_joined, ctx);
 }
@@ -2936,7 +2958,7 @@ invite_consider(
                         GINT_TO_POINTER(DECIDED_ACCEPTED));
     g_message("matrix-glib: joining %s on the invite from %s "
               "(accept_invites_from)", room_esc, who_esc);
-    join_start(self, room_id, NULL, NULL);
+    join_start(self, room_id, NULL, NULL, inviter);
 }
 
 /* An invite answering a knock, in flight. */
@@ -3204,7 +3226,7 @@ upgrade_consider(
 
     g_message("matrix-glib: room %s was replaced by %s; joining it",
               old_esc, new_esc);
-    join_start(self, replacement, old_id, via);
+    join_start(self, replacement, old_id, via, NULL);
 }
 
 /* A room that names a predecessor the agent is in: that predecessor's
@@ -3223,6 +3245,258 @@ predecessor_consider(
         upgrade_consider(self, previous);
 }
 
+/* ── Direct chats joined on an invite (VENTURE #738) ───────────────── */
+
+/* A JSON member that is the boolean true; anything else is FALSE. */
+static gboolean
+json_true(
+    JsonObject  *object,
+    const gchar *member
+){
+    JsonNode *node;
+
+    if (object == NULL)
+        return FALSE;
+    node = json_object_get_member(object, member);
+    return node != NULL && JSON_NODE_HOLDS_VALUE(node) &&
+           json_node_get_value_type(node) == G_TYPE_BOOLEAN &&
+           json_node_get_boolean(node);
+}
+
+/* A string member of @object, or NULL when it is absent or not one. */
+static const gchar *
+json_string(
+    JsonObject  *object,
+    const gchar *member
+){
+    JsonNode *node;
+
+    if (object == NULL)
+        return NULL;
+    node = json_object_get_member(object, member);
+    if (node == NULL || !JSON_NODE_HOLDS_VALUE(node) ||
+        json_node_get_value_type(node) != G_TYPE_STRING)
+        return NULL;
+    return json_node_get_string(node);
+}
+
+/*
+ * lc_matrix_glib_channel_room_says_direct:
+ *
+ * Whether @own_user_id's m.room.member in @room marks the room a direct
+ * chat.  `is_direct` is set on the *invite*; the join that accepts it
+ * carries no such key, so a joined room is read from the join's
+ * `unsigned.prev_content` -- the invite it replaced, which homeservers
+ * send with the join and which matrix-js-sdk's getDMInviter() reads the
+ * same way.  A join whose own content says is_direct (some clients copy
+ * it) counts too.  No I/O.
+ */
+gboolean
+lc_matrix_glib_channel_room_says_direct(
+    MatrixRoom  *room,
+    const gchar *own_user_id
+){
+    MatrixEvent *own;
+    JsonObject *content;
+    JsonObject *prev;
+    const gchar *membership;
+
+    if (room == NULL || own_user_id == NULL)
+        return FALSE;
+    own = matrix_room_get_state_event(room, "m.room.member", own_user_id);
+    if (own == NULL)
+        return FALSE;
+    content = matrix_event_get_content(own);
+    membership = json_string(content, "membership");
+    if (g_strcmp0(membership, "invite") == 0)
+        return json_true(content, "is_direct");
+    if (g_strcmp0(membership, "join") != 0)
+        return FALSE;
+    if (json_true(content, "is_direct"))
+        return TRUE;
+    {
+        JsonObject *unsigned_object = matrix_event_get_unsigned(own);
+        JsonNode *node = unsigned_object != NULL
+            ? json_object_get_member(unsigned_object, "prev_content")
+            : NULL;
+
+        prev = node != NULL && JSON_NODE_HOLDS_OBJECT(node)
+            ? json_node_get_object(node) : NULL;
+    }
+    return g_strcmp0(json_string(prev, "membership"), "invite") == 0 &&
+           json_true(prev, "is_direct");
+}
+
+/*
+ * direct_content_with:
+ * @users: the users to file @room_id under
+ * @changed: (out): whether the result differs from the cached m.direct
+ *
+ * The account's m.direct with @room_id added under each of @users and
+ * every other entry kept.  Read from the client's cached account data
+ * (no I/O): a change another client makes between that sync and the
+ * write is lost, which is the same read-modify-write
+ * matrix_client_create_dm_async() does.  A room already listed under a
+ * user is not listed twice.  The cached object is never changed: the
+ * result shares nothing with it.
+ *
+ * Returns: (transfer full): the new content
+ */
+static JsonObject *
+direct_content_with(
+    MatrixClient        *client,
+    const gchar * const *users,
+    const gchar         *room_id,
+    gboolean            *changed
+){
+    JsonObject *content = json_object_new();
+    JsonObject *current;
+    guint i;
+
+    *changed = FALSE;
+    current = matrix_client_get_account_data(client, "m.direct");
+    if (current != NULL) {
+        g_autoptr(GList) members = json_object_get_members(current);
+        GList *l;
+
+        for (l = members; l != NULL; l = l->next)
+            json_object_set_member(content, l->data,
+                                   json_node_copy(json_object_get_member(
+                                       current, l->data)));
+    }
+
+    for (i = 0; users[i] != NULL; i++) {
+        JsonArray *rooms = json_array_new();
+        JsonNode *had = json_object_get_member(content, users[i]);
+        gboolean listed = FALSE;
+
+        if (had != NULL && JSON_NODE_HOLDS_ARRAY(had)) {
+            JsonArray *old = json_node_get_array(had);
+            guint j;
+
+            for (j = 0; j < json_array_get_length(old); j++) {
+                JsonNode *element = json_array_get_element(old, j);
+
+                if (JSON_NODE_HOLDS_VALUE(element) &&
+                    json_node_get_value_type(element) == G_TYPE_STRING &&
+                    g_strcmp0(json_node_get_string(element), room_id) == 0)
+                    listed = TRUE;
+                json_array_add_element(rooms, json_node_copy(element));
+            }
+        }
+        if (!listed) {
+            json_array_add_string_element(rooms, room_id);
+            *changed = TRUE;
+        }
+        json_object_set_array_member(content, users[i], rooms);
+    }
+    return content;
+}
+
+/* An m.direct write for a joined invite, in flight. */
+typedef struct {
+    LcMatrixGlibChannel *self;     /* ref */
+    gchar               *room_id;
+    gchar               *inviter;
+} DirectCtx;
+
+static void
+direct_ctx_free(DirectCtx *ctx)
+{
+    g_object_unref(ctx->self);
+    g_free(ctx->room_id);
+    g_free(ctx->inviter);
+    g_free(ctx);
+}
+
+static void
+on_direct_recorded(
+    GObject      *source,
+    GAsyncResult *result,
+    gpointer      user_data
+){
+    DirectCtx *ctx = user_data;
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *room_esc = lc_verification_escape(ctx->room_id);
+    g_autofree gchar *who_esc = lc_verification_escape(ctx->inviter);
+
+    if (matrix_client_set_account_data_finish(MATRIX_CLIENT(source), result,
+                                              &error)) {
+        g_message("matrix-glib: %s recorded in m.direct as the direct chat "
+                  "with %s", room_esc, who_esc);
+    } else if (!g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED)) {
+        g_autofree gchar *why = lc_verification_escape(error->message);
+
+        /* Not retried: a send by user id still finds the room through
+         * the joined-room fallback (lc-matrix-glib-tools.c). */
+        g_warning("matrix-glib: recording %s in m.direct as the direct "
+                  "chat with %s failed: %s", room_esc, who_esc, why);
+    }
+    direct_ctx_free(ctx);
+}
+
+/*
+ * direct_consider:
+ *
+ * An invite the agent accepted, once its own join is in the room: if
+ * the invite said is_direct, the room goes in the account's m.direct
+ * under the inviter -- merged, the other entries kept, written
+ * asynchronously -- which is where a send by user id and every other
+ * client look for the direct chat with them.  Decided once per join.
+ * A room whose join has not arrived yet stays pending for a later
+ * batch.
+ */
+static void
+direct_consider(
+    LcMatrixGlibChannel *self,
+    MatrixRoom          *room
+){
+    const gchar *room_id = matrix_room_get_room_id(room);
+    const gchar *users[2] = { NULL, NULL };
+    g_autofree gchar *inviter = NULL;
+    g_autoptr(JsonObject) content = NULL;
+    MatrixEvent *own;
+    DirectCtx *ctx;
+    gboolean changed;
+    gpointer stolen_key = NULL;
+    gpointer stolen_value = NULL;
+
+    if (room_id == NULL ||
+        !g_hash_table_contains(self->direct_pending, room_id) ||
+        matrix_room_get_membership(room) != MATRIX_MEMBERSHIP_JOIN)
+        return;
+    own = matrix_room_get_state_event(room, "m.room.member", self->user_id);
+    if (own == NULL ||
+        g_strcmp0(json_string(matrix_event_get_content(own), "membership"),
+                  "join") != 0)
+        return;
+
+    g_hash_table_steal_extended(self->direct_pending, room_id, &stolen_key,
+                                &stolen_value);
+    g_free(stolen_key);
+    inviter = stolen_value;
+    if (!lc_matrix_glib_channel_room_says_direct(room, self->user_id)) {
+        g_autofree gchar *room_esc = lc_verification_escape(room_id);
+
+        g_debug("matrix-glib: %s was not a direct-chat invite; m.direct "
+                "left as it is", room_esc);
+        return;
+    }
+
+    users[0] = inviter;
+    content = direct_content_with(self->client, users, room_id, &changed);
+    if (!changed)
+        return;
+
+    ctx = g_new0(DirectCtx, 1);
+    ctx->self    = g_object_ref(self);
+    ctx->room_id = g_strdup(room_id);
+    ctx->inviter = g_steal_pointer(&inviter);
+    matrix_client_set_account_data_async(self->client, "m.direct", content,
+                                         self->inbound_cancellable,
+                                         on_direct_recorded, ctx);
+}
+
 /* Notes @room_id for membership_work(), whole or with its knocks too. */
 static void
 membership_note_room(
@@ -3238,8 +3512,9 @@ membership_note_room(
 /*
  * membership_work:
  *
- * Decides what the batch just applied noted: invites, upgrades (from
- * either end), knocks.  The notes are taken first, so a decision that
+ * Decides what the batch just applied noted: invites, the m.direct
+ * entry of a direct-chat invite once joined, upgrades (from either
+ * end), knocks.  The notes are taken first, so a decision that
  * notes more leaves it for the next batch.
  */
 static void
@@ -3270,6 +3545,7 @@ membership_work(LcMatrixGlibChannel *self)
         if (room == NULL)
             continue;
         invite_consider(self, room);
+        direct_consider(self, room);
         upgrade_consider(self, room);
         predecessor_consider(self, room);
         if (g_hash_table_contains(knock_rooms, key))
@@ -6795,6 +7071,7 @@ lc_matrix_glib_channel_finalize(GObject *object)
     g_hash_table_unref(self->knock_rooms);
     g_hash_table_unref(self->pending_knocks);
     g_hash_table_unref(self->joining);
+    g_hash_table_unref(self->direct_pending);
     g_hash_table_unref(self->successor);
     g_hash_table_unref(self->predecessor);
     g_hash_table_unref(self->upgrade_tried);
@@ -6860,6 +7137,8 @@ lc_matrix_glib_channel_init(LcMatrixGlibChannel *self)
                                                  g_free, NULL);
     self->joining = g_hash_table_new_full(g_str_hash, g_str_equal,
                                           g_free, NULL);
+    self->direct_pending = g_hash_table_new_full(g_str_hash, g_str_equal,
+                                                 g_free, g_free);
     self->successor = g_hash_table_new_full(g_str_hash, g_str_equal,
                                             g_free, g_free);
     self->predecessor = g_hash_table_new_full(g_str_hash, g_str_equal,
@@ -7426,52 +7705,18 @@ on_create_room_direct(
 
 /*
  * The room in m.direct under every invitee, the account's other entries
- * kept.  Read from the client's cached account data (no I/O): a change
- * another client makes between that sync and this write is lost, which
- * is the same read-modify-write matrix_client_create_dm_async() does.
+ * kept (direct_content_with()).
  */
 static void
 create_room_mark_direct(GTask *task)
 {
     CreateRoom *cr = g_task_get_task_data(task);
-    const gchar * const *invitees;
-    g_autoptr(JsonObject) content = json_object_new();
-    JsonObject *current;
-    guint i;
+    g_autoptr(JsonObject) content = NULL;
+    gboolean changed;
 
-    /*
-     * The client's cached object must not change under it, so the new
-     * content shares only the members it keeps as they are; every list
-     * that gains the room is a new array.
-     */
-    current = matrix_client_get_account_data(cr->client, "m.direct");
-    if (current != NULL) {
-        g_autoptr(GList) members = json_object_get_members(current);
-        GList *l;
-
-        for (l = members; l != NULL; l = l->next)
-            json_object_set_member(content, l->data,
-                                   json_node_copy(json_object_get_member(
-                                       current, l->data)));
-    }
-
-    invitees = lc_matrix_backend_room_request_get_invitees(cr->request);
-    for (i = 0; invitees[i] != NULL; i++) {
-        JsonArray *rooms = json_array_new();
-        JsonNode *had = json_object_get_member(content, invitees[i]);
-
-        if (had != NULL && JSON_NODE_HOLDS_ARRAY(had)) {
-            JsonArray *old = json_node_get_array(had);
-            guint j;
-
-            for (j = 0; j < json_array_get_length(old); j++)
-                json_array_add_element(rooms, json_node_copy(
-                    json_array_get_element(old, j)));
-        }
-        json_array_add_string_element(rooms, cr->room_id);
-        json_object_set_array_member(content, invitees[i], rooms);
-    }
-
+    content = direct_content_with(
+        cr->client, lc_matrix_backend_room_request_get_invitees(cr->request),
+        cr->room_id, &changed);
     cr->pending++;
     matrix_client_set_account_data_async(cr->client, "m.direct", content,
                                          g_task_get_cancellable(task),
