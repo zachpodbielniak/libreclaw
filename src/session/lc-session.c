@@ -5272,6 +5272,11 @@ lc_session_set_max_queue_depth(LcSession               *self,
 {
     g_return_if_fail(LC_IS_SESSION(self));
 
+    /* the app applies the config at every message: log a change only */
+    if (self->max_queue_depth == max_depth &&
+        self->overflow_behavior == overflow)
+        return;
+
     self->max_queue_depth   = max_depth;
     self->overflow_behavior = overflow;
 

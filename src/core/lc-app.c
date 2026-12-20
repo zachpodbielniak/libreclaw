@@ -1896,9 +1896,11 @@ on_session_turn_started(
 /*
  * Drops the in-flight turn's typing indicator: cancels the refresh and
  * sends typing=false.  A session with no armed indicator -- a turn for
- * a roomless message, a queue-overflow rejection that never became a
- * turn -- is a quiet no-op, where the old per-message version sent a
- * typing=false for turns that had never typed.
+ * a roomless message -- is a quiet no-op, where the old per-message
+ * version sent a typing=false for turns that had never typed.  Never
+ * call it for a message that did not become a turn: a queue-overflow
+ * rejection happens while another turn runs, and the armed indicator
+ * is that turn's (VENTURE #888).
  */
 static void
 turn_typing_stop(
@@ -8058,6 +8060,20 @@ process_msg_after_stt(SttCtx *ctx, gchar *transcript)
         }
     }
 
+    /*
+     * session.max_queue_depth and session.queue_overflow (VENTURE #888)
+     * were documented, read by getters and applied by nothing: every
+     * session's queue was unbounded whatever the config said.  Applied
+     * at each message, so a reload reaches sessions already open.
+     */
+    if (self->config != NULL)
+        lc_session_set_max_queue_depth(session,
+            lc_config_get_session_max_queue_depth(self->config),
+            g_strcmp0(lc_config_get_session_queue_overflow(self->config),
+                      "drop_oldest") == 0
+                ? LC_QUEUE_OVERFLOW_DROP_OLDEST
+                : LC_QUEUE_OVERFLOW_REJECT);
+
     /* Populate session metadata on first use */
     if (lc_session_get_sender(session) == NULL) {
         lc_session_set_sender(session,
@@ -11105,6 +11121,7 @@ on_process_message_finish(
     g_autoptr(LcApp)             app      = NULL;
     g_autoptr(LcOutboundMessage) outbound = NULL;
     GError                      *error    = NULL;
+    gboolean                     rejected;
 
     app = (LcApp *)g_weak_ref_get(&data->app);
     if (app == NULL)
@@ -11133,12 +11150,23 @@ on_process_message_finish(
     }
 
     /*
+     * Turned away by a full queue (rejected, or dropped as the oldest):
+     * this message never became a turn.  A queue fills only while a
+     * turn runs, so the session's typing indicator belongs to that
+     * turn, and stopping it here sent typing=false
+     * mid-turn -- which clawtilla reads as the turn ending (VENTURE
+     * #888).  The rest -- the tracker entry, the room's notice -- is
+     * this message's and goes on as before.
+     */
+    rejected = g_error_matches(error, LC_ERROR, LC_ERROR_QUEUE_FULL);
+
+    /*
      * With no reply to send -- the turn failed, or wrote no text -- the
      * typing indicator stops here.  With one, it stays up until the
      * reply's last part goes out, so a host does not settle on the first;
      * every path below that ends without sending stops it itself.
      */
-    if (outbound == NULL)
+    if (outbound == NULL && !rejected)
         turn_typing_stop(app, session);
 
     /* Stop progress timer */
