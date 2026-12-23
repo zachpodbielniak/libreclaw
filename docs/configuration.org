@@ -240,6 +240,8 @@ ai:
   model: "opus"
 #+end_src
 
+A model is required: =ai.model=, or =model= on the default entry of =ai.providers=.  Without one libreclaw stops with an error that says so (VENTURE #1002); it used to start an agent that could answer nobody.
+
 *** Named Providers (=ai.providers=)
 For multi-provider setups, use =ai.providers= --- a list of named provider configurations. Each entry can use a different CLI backend and model. The first entry (or the one named in =ai.default=) becomes the default provider.
 

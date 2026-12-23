@@ -120,7 +120,7 @@ Keys can have an optional =rate_limit= in the format =<count>/<window>=:
 - =1000/hour= --- 1000 requests per hour
 - =10/sec= --- 10 requests per second
 
-When exceeded, the API returns =429 Too Many Requests= with a =Retry-After= header.
+When exceeded, the API returns =429 Too Many Requests= with a =Retry-After= header: the seconds until the key's window starts again, at least 1.
 
 ** IP Allowlist
 Keys can restrict access to specific IP ranges using CIDR notation:

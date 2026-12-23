@@ -384,6 +384,7 @@ struct _LcApp {
     gboolean          sessions_loaded;
     gboolean          channel_connect_ready;
     gboolean          channels_connect_started;
+    gboolean          channels_stopped;   /* lc_app_stop_embedded() */
 };
 
 G_DEFINE_FINAL_TYPE(LcApp, lc_app, G_TYPE_OBJECT)
@@ -2785,14 +2786,15 @@ app_maybe_connect_channels(LcApp *self)
 {
     if (!self->sessions_loaded || !self->channel_connect_ready)
         return;
-    if (self->channels_connect_started || self->channel_manager == NULL)
+    if (self->channels_connect_started || self->channels_stopped ||
+        self->channel_manager == NULL)
         return;
 
     self->channels_connect_started = TRUE;
     lc_channel_manager_connect_all_async(self->channel_manager,
                                          NULL,
                                          on_channels_connected,
-                                         self);
+                                         g_object_ref(self));
 }
 
 static void
@@ -3306,6 +3308,9 @@ lc_app_start_embedded(LcApp *self, GError **error)
  * the shared_pod_engine — the host owns that.  Sessions are saved
  * synchronously first, while the manager is still alive.
  *
+ * The channels are told to disconnect and not waited for: the host
+ * keeps iterating the context, which is where the last of them finish.
+ *
  * Since: 0.18.0
  */
 void
@@ -3342,6 +3347,16 @@ lc_app_stop_embedded(LcApp *self)
     if (self->podomation != NULL) {
         lc_podomation_stop(self->podomation);
         g_clear_object(&self->podomation);
+    }
+
+    /* Said above, and not done: a stopped agent's channels went on
+     * polling and receiving for as long as the host held the app. */
+    self->channels_stopped = TRUE;
+    if (self->channel_manager != NULL) {
+        g_main_context_push_thread_default(self->main_context);
+        lc_channel_manager_disconnect_all_async(self->channel_manager, NULL,
+                                                NULL, NULL);
+        g_main_context_pop_thread_default(self->main_context);
     }
 
     /* The shared_pod_engine is borrowed — do not unref. */
@@ -4257,6 +4272,14 @@ lc_app_run(LcApp *self)
 
     if (agent_name == NULL || workspace == NULL) {
         g_critical("Configuration missing required agent.name or agent.workspace");
+        return 1;
+    }
+
+    /* An `ai` with a provider and no model went on without a session
+     * manager: the agent looked started and could answer nobody. */
+    if (lc_config_get_ai_model(self->config) == NULL) {
+        g_critical("Configuration missing required ai.model (or a model "
+                   "for the default entry of ai.providers)");
         return 1;
     }
 
@@ -5356,10 +5379,12 @@ lc_app_run(LcApp *self)
     }
 
     /* ---- 8. Connect message-received signal ---- */
-    g_signal_connect(self->channel_manager, "message-received",
-                     G_CALLBACK(on_message_received), self);
-    g_signal_connect(self->channel_manager, "reaction-received",
-                     G_CALLBACK(on_reaction_received), self);
+    /* The manager may outlive the app: an embedded stop does not wait for
+     * the channels' disconnects. */
+    g_signal_connect_object(self->channel_manager, "message-received",
+                            G_CALLBACK(on_message_received), self, 0);
+    g_signal_connect_object(self->channel_manager, "reaction-received",
+                            G_CALLBACK(on_reaction_received), self, 0);
 
     /* ---- 9. Create and start cron scheduler ---- */
     self->cron_scheduler = lc_cron_scheduler_new();
@@ -6096,9 +6121,15 @@ on_channels_connected(
     GAsyncResult *result,
     gpointer      user_data
 ){
-    LcApp            *self    = LC_APP(user_data);
+    g_autoptr(LcApp)  self    = LC_APP(user_data);
     LcChannelManager *manager = LC_CHANNEL_MANAGER(source);
     GError           *error   = NULL;
+
+    /* Stopped while they connected: nothing is resumed or announced. */
+    if (self->channels_stopped) {
+        lc_channel_manager_connect_all_finish(manager, result, NULL);
+        return;
+    }
 
     if (!lc_channel_manager_connect_all_finish(manager, result, &error)) {
         g_warning("Some channels failed to connect: %s", error->message);

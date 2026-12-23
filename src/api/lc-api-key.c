@@ -332,6 +332,25 @@ lc_api_rate_limiter_check(
     return rate_bucket_check(bucket);
 }
 
+guint
+lc_api_rate_limiter_retry_after(
+    LcApiRateLimiter *self,
+    const LcApiKey   *ak
+){
+    RateBucket *bucket;
+    gint64      left;
+
+    g_return_val_if_fail(self != NULL, 1);
+    g_return_val_if_fail(ak != NULL, 1);
+
+    bucket = g_hash_table_lookup(self->buckets, lc_api_key_get_name(ak));
+    if (bucket == NULL)
+        return 1;
+    left = bucket->window_start + (gint64)bucket->window_seconds -
+           g_get_monotonic_time() / G_USEC_PER_SEC;
+    return (guint)MAX(left, 1);
+}
+
 gboolean
 lc_api_key_allows_address(
     const LcApiKey *ak,

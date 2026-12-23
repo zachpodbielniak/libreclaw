@@ -186,6 +186,8 @@ events_thread(gpointer data)
     r = events(ctx->port, NULL, "?token=" RATED_KEY, &fd);
     EXPECT(ctx, status_of(r) == 429,
            "a key over its rate limit opened another stream");
+    EXPECT(ctx, strstr(r, "\r\nRetry-After: ") != NULL,
+           "429 does not say when to try again");
     close(fd);
     g_clear_pointer(&r, g_free);
 

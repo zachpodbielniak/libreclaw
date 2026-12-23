@@ -514,6 +514,23 @@ check_rate_limit(LcApiServer *self, const LcApiKey *ak)
     return lc_api_rate_limiter_check(self->rate_limiter, ak);
 }
 
+/* Answers 429 with the Retry-After the documentation promises. */
+static void
+send_rate_limited(
+    LcApiServer       *self,
+    SoupServerMessage *msg,
+    const LcApiKey    *ak
+){
+    g_autofree gchar *seconds = NULL;
+
+    seconds = g_strdup_printf(
+        "%u", lc_api_rate_limiter_retry_after(self->rate_limiter, ak));
+    soup_message_headers_replace(
+        soup_server_message_get_response_headers(msg), "Retry-After",
+        seconds);
+    send_json_error(msg, 429, "Rate limit exceeded");
+}
+
 /* ------------------------------------------------------------------ */
 /* Audit logging                                                       */
 /* ------------------------------------------------------------------ */
@@ -4381,7 +4398,7 @@ handle_api_v1_dispatch(SoupServer        *server,
                 return;
             }
             if (!check_rate_limit(self, sse_ak)) {
-                send_json_error(msg, 429, "Rate limit exceeded");
+                send_rate_limited(self, msg, sse_ak);
                 set_response_request_id(msg, request_id);
                 increment_endpoint_count(self, sub);
                 audit_api_request(self, sse_user, sub, method, 429,
@@ -4458,7 +4475,7 @@ handle_api_v1_dispatch(SoupServer        *server,
 
     /* Rate limit */
     if (!check_rate_limit(self, ak)) {
-        send_json_error(msg, 429, "Rate limit exceeded");
+        send_rate_limited(self, msg, ak);
         set_response_request_id(msg, request_id);
         increment_endpoint_count(self, sub);
         audit_api_request(self, lc_api_key_get_name(ak),

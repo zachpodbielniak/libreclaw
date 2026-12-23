@@ -689,6 +689,119 @@ test_stop_reaches_the_running_turn(void)
 	g_log_set_always_fatal(old_fatal);
 }
 
+/*
+ * A stopped app's channels are disconnected (VENTURE #1002): they used to
+ * go on receiving until the host let go of the app.
+ */
+static void
+test_stop_disconnects_the_channels(void)
+{
+	Wire wire = { 0 };
+	g_autofree gchar *config_path = NULL;
+	g_autofree gchar *config = NULL;
+	g_autoptr(GSocketAddress) address = NULL;
+	g_autoptr(LcApp) app = NULL;
+	g_autoptr(LcChannel) link = NULL;
+	g_autoptr(GError) error = NULL;
+
+	wire.socket_path = g_strdup_printf("%s/bye.sock", test_dir);
+	wire.frames = g_ptr_array_new_with_free_func(g_free);
+	wire.cancellable = g_cancellable_new();
+	wire.service = g_socket_service_new();
+	address = g_unix_socket_address_new(wire.socket_path);
+	g_socket_listener_add_address(G_SOCKET_LISTENER(wire.service), address,
+		G_SOCKET_TYPE_STREAM, G_SOCKET_PROTOCOL_DEFAULT, NULL, NULL,
+		&error);
+	g_assert_no_error(error);
+	g_signal_connect(wire.service, "incoming", G_CALLBACK(on_incoming),
+		&wire);
+	g_socket_service_start(wire.service);
+
+	config_path = g_strdup_printf("%s/bye.yaml", test_dir);
+	config = g_strdup_printf(
+		"agent:\n"
+		"  name: chief\n"
+		"  workspace: %s\n"
+		"ai:\n"
+		"  model: stand-in\n"
+		"channels:\n"
+		"  clawtilla:\n"
+		"    enabled: true\n"
+		"    socket: %s\n"
+		"    agent_id: chief\n",
+		test_dir, wire.socket_path);
+	g_assert_true(g_file_set_contents(config_path, config, -1, NULL));
+
+	app = lc_app_new_embedded(config_path, NULL, NULL);
+	g_assert_true(lc_app_start_embedded(app, &error));
+	g_assert_no_error(error);
+	link = g_object_ref(lc_channel_manager_get_channel(
+		lc_app_get_channel_manager(app), "clawtilla"));
+	PUMP_UNTIL(wire.accepted != NULL && lc_channel_is_connected(link));
+
+	lc_app_stop_embedded(app);
+	PUMP_UNTIL(!lc_channel_is_connected(link));
+
+	g_cancellable_cancel(wire.cancellable);
+	g_socket_service_stop(wire.service);
+	pump_ms(50);
+	g_clear_object(&wire.service);
+	g_clear_object(&wire.input);
+	g_clear_object(&wire.accepted);
+	g_clear_object(&wire.cancellable);
+	g_clear_pointer(&wire.frames, g_ptr_array_unref);
+	g_free(wire.socket_path);
+}
+
+static void
+on_model_critical(
+	const gchar    *domain,
+	GLogLevelFlags  level,
+	const gchar    *message,
+	gpointer        user_data
+){
+	(void)domain;
+	(void)level;
+	if (strstr(message, "required ai.model") != NULL)
+		*(gboolean *)user_data = TRUE;
+}
+
+/*
+ * A provider without a model is refused, and named (VENTURE #1002): the
+ * app came up without a session manager and could answer nobody.
+ */
+static void
+test_no_model_is_refused(void)
+{
+	g_autofree gchar *config_path = NULL;
+	g_autofree gchar *config = NULL;
+	g_autoptr(LcApp) app = NULL;
+	g_autoptr(GError) error = NULL;
+	GLogLevelFlags old_fatal;
+	gboolean named = FALSE;
+	guint handler;
+
+	config_path = g_strdup_printf("%s/no-model.yaml", test_dir);
+	config = g_strdup_printf(
+		"agent:\n"
+		"  name: chief\n"
+		"  workspace: %s\n"
+		"ai:\n"
+		"  provider: claude-code\n",
+		test_dir);
+	g_assert_true(g_file_set_contents(config_path, config, -1, NULL));
+
+	app = lc_app_new_embedded(config_path, NULL, NULL);
+	old_fatal = g_log_set_always_fatal(G_LOG_FATAL_MASK);
+	handler = g_log_set_handler("LibreClaw", G_LOG_LEVEL_CRITICAL,
+		on_model_critical, &named);
+	g_assert_false(lc_app_start_embedded(app, &error));
+	g_log_remove_handler("LibreClaw", handler);
+	g_log_set_always_fatal(old_fatal);
+	g_assert_true(named);
+	g_assert_error(error, LC_ERROR, LC_ERROR_CONFIG_IO);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -727,6 +840,11 @@ main(int argc, char *argv[])
 		test_refused_drafts_dropped);
 	g_test_add_func("/reply-parts/refused-drafts-dropped-streamed",
 		test_refused_drafts_dropped_streamed);
+
+	g_test_add_func("/reply-parts/stop-disconnects-the-channels",
+		test_stop_disconnects_the_channels);
+	g_test_add_func("/reply-parts/no-model-is-refused",
+		test_no_model_is_refused);
 
 	return g_test_run();
 }
