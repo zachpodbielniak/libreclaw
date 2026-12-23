@@ -3036,6 +3036,41 @@ clawtilla_channel_send_message_finish(LcChannel     *channel,
     return g_task_propagate_boolean(G_TASK(result), error);
 }
 
+/* One chat.typing frame.  @cli_session and @ended are left out when unset. */
+static void
+send_typing(LcClawtillaChannel *self,
+            const gchar        *room_id,
+            gboolean            typing,
+            const gchar        *cli_session,
+            const gchar        *ended)
+{
+    g_autoptr(JsonObject) payload = NULL;
+    g_autoptr(GError) error = NULL;
+
+    if (!self->connected)
+        return;
+
+    payload = json_object_new();
+
+    if (room_id != NULL)
+        json_object_set_string_member(payload, "room_id", room_id);
+
+    json_object_set_string_member(payload, "sender", self->agent_id);
+    json_object_set_boolean_member(payload, "typing", typing);
+
+    if (cli_session != NULL && *cli_session != '\0')
+        json_object_set_string_member(payload, "cli_session", cli_session);
+
+    if (ended != NULL && *ended != '\0')
+        json_object_set_string_member(payload, "ended", ended);
+
+    /*
+     * Best effort.  A typing indicator that failed to send is not worth
+     * telling anybody about, and definitely not worth failing a turn over.
+     */
+    send_frame(self, LC_BRIDGE_FRAME_CHAT_TYPING, NULL, payload, &error);
+}
+
 /**
  * lc_clawtilla_channel_set_typing_with_session:
  * @self: an #LcClawtillaChannel
@@ -3057,30 +3092,35 @@ lc_clawtilla_channel_set_typing_with_session(LcClawtillaChannel *self,
                                              gboolean            typing,
                                              const gchar        *cli_session)
 {
-    g_autoptr(JsonObject) payload = NULL;
-    g_autoptr(GError) error = NULL;
-
     g_return_if_fail(LC_IS_CLAWTILLA_CHANNEL(self));
 
-    if (!self->connected)
-        return;
+    send_typing(self, room_id, typing, typing ? cli_session : NULL, NULL);
+}
 
-    payload = json_object_new();
+/**
+ * lc_clawtilla_channel_end_typing:
+ * @self: an #LcClawtillaChannel
+ * @room_id: (nullable): the room
+ * @ended: (nullable): how the turn ended, or %NULL when there is nothing
+ *   to say about it
+ *
+ * Drops the typing indicator and says how the turn ended, as `ended` on
+ * the same `chat.typing` frame (VENTURE #975).  On that frame because it
+ * is the one that ends the turn: clawtilla settles the turn on it, so a
+ * frame of its own could arrive once the turn's room is somebody else's.
+ * %LC_CLAWTILLA_ENDED_STOP_HOOK_CAPPED is the only value so far.  A
+ * daemon that does not know the member reads an ordinary end.
+ *
+ * Since: 0.46.2
+ */
+void
+lc_clawtilla_channel_end_typing(LcClawtillaChannel *self,
+                                const gchar        *room_id,
+                                const gchar        *ended)
+{
+    g_return_if_fail(LC_IS_CLAWTILLA_CHANNEL(self));
 
-    if (room_id != NULL)
-        json_object_set_string_member(payload, "room_id", room_id);
-
-    json_object_set_string_member(payload, "sender", self->agent_id);
-    json_object_set_boolean_member(payload, "typing", typing);
-
-    if (typing && cli_session != NULL && *cli_session != '\0')
-        json_object_set_string_member(payload, "cli_session", cli_session);
-
-    /*
-     * Best effort.  A typing indicator that failed to send is not worth
-     * telling anybody about, and definitely not worth failing a turn over.
-     */
-    send_frame(self, LC_BRIDGE_FRAME_CHAT_TYPING, NULL, payload, &error);
+    send_typing(self, room_id, FALSE, NULL, ended);
 }
 
 static void

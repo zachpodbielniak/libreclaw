@@ -759,6 +759,26 @@ LcFailoverReason lc_session_get_last_refusal(LcSession    *self,
  */
 gboolean lc_session_get_last_turn_answered(LcSession *self);
 
+/**
+ * lc_session_get_last_turn_capped:
+ * @self: an #LcSession
+ *
+ * Whether the last turn that ended has no answer because a Stop hook
+ * refused every draft of it: ai.claude.refused_drafts is "drop", the
+ * hook refused as many drafts in a row as the CLI allows, and the turn
+ * was left with no text (ai_response_get_stop_hook_capped()).  %FALSE
+ * when some text was accepted, when refused drafts are kept, and when
+ * the turn failed.
+ *
+ * Read it on the main thread from the turn's completion callback; it is
+ * the next turn's once that starts.
+ *
+ * Since: 0.46.2
+ *
+ * Returns: %TRUE when every draft was refused and nothing is left to send
+ */
+gboolean lc_session_get_last_turn_capped(LcSession *self);
+
 /* =========================================================================
  * AI response classification
  *

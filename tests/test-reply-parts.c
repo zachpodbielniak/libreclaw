@@ -49,6 +49,14 @@ static const Backend grok = {
 	"cat >/dev/null"
 };
 
+static const Backend claude_keep = {
+	"  provider: claude-code\n"
+	"  model: opus\n"
+	"  steer: false\n",
+	"CLAUDE_CODE_PATH",
+	"cat >/dev/null"
+};
+
 static const Backend claude_drop = {
 	"  provider: claude-code\n"
 	"  model: opus\n"
@@ -75,7 +83,10 @@ typedef struct {
 	GSocketConnection *accepted;
 	GDataInputStream  *input;
 	GCancellable      *cancellable;
-	/* "typing:true", "typing:false" and "message:<body>", in order. */
+	/*
+	 * "typing:true", "typing:false" and "message:<body>", in order; a
+	 * typing frame that says how the turn ended has " ended:<how>" too.
+	 */
 	GPtrArray         *frames;
 	guint              messages;
 } Wire;
@@ -109,9 +120,13 @@ on_line(
 
 	if (g_strcmp0(kind, "chat.typing") == 0) {
 		payload = json_object_get_object_member(envelope, "payload");
-		g_ptr_array_add(wire->frames, g_strdup_printf("typing:%s",
+		g_ptr_array_add(wire->frames, g_strdup_printf("typing:%s%s%s",
 			json_object_get_boolean_member(payload, "typing")
-				? "true" : "false"));
+				? "true" : "false",
+			json_object_has_member(payload, "ended")
+				? " ended:" : "",
+			json_object_get_string_member_with_default(payload,
+				"ended", "")));
 	} else if (g_strcmp0(kind, "chat.message_out") == 0) {
 		payload = json_object_get_object_member(envelope, "payload");
 		g_ptr_array_add(wire->frames, g_strdup_printf("message:%s",
@@ -241,7 +256,8 @@ run_turn(
 	g_assert_true(g_output_stream_write_all(out, inbound, strlen(inbound),
 		NULL, NULL, &error));
 
-	PUMP_UNTIL(wire.messages >= expected_messages);
+	PUMP_UNTIL(wire.messages >= expected_messages &&
+	           wire.frames->len >= g_strv_length((gchar **)expected));
 
 	for (i = 0; expected[i] != NULL; i++) {
 		g_assert_cmpuint(i, <, wire.frames->len);
@@ -321,6 +337,90 @@ static void
 test_refused_drafts_dropped_streamed(void)
 {
 	run_refused_drafts("drop-streamed", &claude_drop_streamed);
+}
+
+/*
+ * A hook that refuses every draft (VENTURE #975): nothing is sent, and
+ * the frame that ends the turn says why, on both transports.
+ */
+static void
+test_capped_turn_says_why(gconstpointer data)
+{
+	static const gchar *const expected[] = {
+		"typing:true",
+		"typing:false ended:stop_hook_capped",
+		NULL
+	};
+	gboolean streamed = GPOINTER_TO_INT(data);
+	g_autofree gchar *recording = NULL;
+
+	g_assert_true(g_file_get_contents(
+		"deps/ai-glib/tests/fixtures/claude-code-stop-hook-block-cap.jsonl",
+		&recording, NULL, NULL));
+	run_turn(streamed ? "capped-streamed" : "capped",
+		streamed ? &claude_drop_streamed : &claude_drop,
+		recording, expected);
+}
+
+#define CLAUDE_SAY(t) \
+	"{\"type\":\"assistant\",\"message\":{\"content\":" \
+	"[{\"type\":\"text\",\"text\":\"" t "\"}]}}\n"
+#define CLAUDE_REFUSE \
+	"{\"type\":\"user\",\"message\":{\"content\":" \
+	"[{\"type\":\"text\",\"text\":\"Stop hook feedback:\\nno\"}]}}\n"
+#define CLAUDE_CAP \
+	"{\"type\":\"system\",\"subtype\":\"notification\"," \
+	"\"key\":\"stop-hook-block-cap\",\"text\":\"cap\"," \
+	"\"session_id\":\"s\"}\n"
+#define CLAUDE_RESULT(t) \
+	"{\"type\":\"result\",\"subtype\":\"success\",\"result\":\"" t "\"," \
+	"\"session_id\":\"s\"}\n"
+
+/* Drafts that are kept are the reply, cap or no cap: nothing to explain. */
+static void
+test_capped_turn_that_keeps_drafts(void)
+{
+	static const gchar *const expected[] = {
+		"typing:true",
+		"typing:false",
+		"message:Draft one.",
+		NULL
+	};
+
+	run_turn("capped-keep", &claude_keep,
+		CLAUDE_SAY("Draft one.") CLAUDE_REFUSE CLAUDE_CAP
+		CLAUDE_RESULT(""),
+		expected);
+}
+
+/* The run's first turn was answered: that is the reply. */
+static void
+test_capped_turn_after_an_answer(void)
+{
+	static const gchar *const expected[] = {
+		"typing:true",
+		"typing:false",
+		"message:Started.",
+		NULL
+	};
+
+	run_turn("capped-later", &claude_drop,
+		CLAUDE_SAY("Started.") CLAUDE_RESULT("Started.")
+		CLAUDE_SAY("Draft.") CLAUDE_REFUSE CLAUDE_CAP CLAUDE_RESULT(""),
+		expected);
+}
+
+/* A turn that wrote nothing at all is not a refused one. */
+static void
+test_silent_turn_says_nothing(void)
+{
+	static const gchar *const expected[] = {
+		"typing:true",
+		"typing:false",
+		NULL
+	};
+
+	run_turn("silent", &claude_drop, CLAUDE_RESULT(""), expected);
 }
 
 /*
@@ -609,6 +709,16 @@ main(int argc, char *argv[])
 		test_typing_stops_before_the_last_part);
 	g_test_add_func("/reply-parts/typing-stops-before-a-whole-reply",
 		test_typing_stops_before_a_whole_reply);
+	g_test_add_data_func("/reply-parts/capped-turn-says-why",
+		GINT_TO_POINTER(FALSE), test_capped_turn_says_why);
+	g_test_add_data_func("/reply-parts/capped-turn-says-why-streamed",
+		GINT_TO_POINTER(TRUE), test_capped_turn_says_why);
+	g_test_add_func("/reply-parts/capped-turn-that-keeps-drafts",
+		test_capped_turn_that_keeps_drafts);
+	g_test_add_func("/reply-parts/capped-turn-after-an-answer",
+		test_capped_turn_after_an_answer);
+	g_test_add_func("/reply-parts/silent-turn-says-nothing",
+		test_silent_turn_says_nothing);
 	g_test_add_func("/reply-parts/rejection-keeps-the-running-turns-typing",
 		test_rejection_keeps_the_running_turns_typing);
 	g_test_add_func("/reply-parts/stop-reaches-the-running-turn",

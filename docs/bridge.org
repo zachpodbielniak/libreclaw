@@ -131,6 +131,17 @@ The payload has =state=, =reason=, =reset_at= and =retry_at= (the reset when the
 
 The body is still sent either way: it is the only account of what happened.  A daemon that settles a task on a turn's last reply reads =failed= so a failed turn fails the task rather than completing it with the error text as its result (clawtilla VENTURE #229).  =lc_outbound_message_set_failure()= and =lc_outbound_message_get_failure()= are the same fact in-process; a channel without a way to say it delivers the text as before.
 
+*** =chat.typing= payload (the clawtilla channel)
+| Member        | Type    | Meaning |
+|---------------+---------+---------|
+| =room_id=     | string  | The room the turn is in. |
+| =sender=      | string  | The agent's id. |
+| =typing=      | boolean | =true= while a turn runs, repeated every 25 seconds; =false= once, when it ends. |
+| =cli_session= | string  | With =typing: true=: the CLI session the turn runs in, once it is saved (since 0.34.1). |
+| =ended=       | string  | With =typing: false=: how the turn ended, when there is something to say about it (since 0.46.2, VENTURE #975). ="stop_hook_capped"= is the only value: =ai.claude.refused_drafts= is =drop=, a =Stop= hook refused every draft until the CLI ended the turn, and nothing is sent. No frame carries the refused text. Absent means an ordinary end; a daemon ignores a value it does not know, and one older than the member ignores the member. |
+
+The member is on the frame that ends the turn, not on one of its own, so the daemon reads it while the room's turn is still the one it describes. It is said only on this link: in a Matrix room libreclaw answers itself, a capped turn is a line in the log. In-process: =lc_session_get_last_turn_capped()= and =lc_clawtilla_channel_end_typing()=.
+
 *** Connecting (the clawtilla channel, since VENTURE #340)
 The clawtilla channel never connects, or closes a connection, on the calling thread. A connect is started with =g_socket_client_connect_async()= and finishes on the main context; closing a connection is =g_io_stream_close_async()=, which holds the connection until the close is done.
 

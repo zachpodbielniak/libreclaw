@@ -1661,6 +1661,12 @@ typedef struct {
      */
     gchar    *saving;
     gchar    *reported;
+
+    /*
+     * The turn is over and a Stop hook refused every draft of it, so
+     * the indicator says so as it drops (VENTURE #975).
+     */
+    gboolean  capped;
 } TurnTyping;
 
 #define TURN_TYPING_KEY "lc-app-turn-typing"
@@ -1925,7 +1931,11 @@ turn_typing_stop(
 
     channel = lc_channel_manager_get_channel(app->channel_manager,
                                              tt->channel_id);
-    if (channel != NULL)
+    if (channel != NULL && tt->capped && LC_IS_CLAWTILLA_CHANNEL(channel))
+        lc_clawtilla_channel_end_typing(LC_CLAWTILLA_CHANNEL(channel),
+                                        tt->room_id,
+                                        LC_CLAWTILLA_ENDED_STOP_HOOK_CAPPED);
+    else if (channel != NULL)
         lc_channel_set_typing(channel, tt->room_id, FALSE);
 
     turn_typing_free(tt);
@@ -11260,6 +11270,19 @@ on_process_message_finish(
      * this message's and goes on as before.
      */
     rejected = g_error_matches(error, LC_ERROR, LC_ERROR_QUEUE_FULL);
+
+    /*
+     * Kept with the indicator, which may drop later than this (a reply
+     * that is only the routing footer), when the session may already be
+     * on its next turn.
+     */
+    if (!rejected && lc_session_get_last_turn_capped(session)) {
+        TurnTyping *tt = g_object_get_data(G_OBJECT(session),
+                                           TURN_TYPING_KEY);
+
+        if (tt != NULL)
+            tt->capped = TRUE;
+    }
 
     /*
      * With no reply to send -- the turn failed, or wrote no text -- the

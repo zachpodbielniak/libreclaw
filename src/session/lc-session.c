@@ -238,6 +238,13 @@ struct _LcSession
     gboolean             last_turn_answered;
 
     /*
+     * The turn ended with no answer because a Stop hook refused every
+     * draft (VENTURE #975).  Cleared on the main thread before the
+     * turn's worker starts, set by the worker, read once it returned.
+     */
+    gboolean             last_turn_capped;
+
+    /*
      * Steering (Since 0.30.0): words for a running turn handed to it
      * instead of queued behind it.
      *
@@ -2930,6 +2937,31 @@ session_response_text(AiResponse *response, gboolean *non_answer)
     return g_string_free(kept, FALSE);
 }
 
+/*
+ * Whether @response has no text because a Stop hook refused every draft.
+ *
+ * The cap alone is not enough.  With refused drafts kept they are the
+ * reply, and a run of several turns can hold text an earlier or later
+ * turn was allowed to end with.
+ */
+static gboolean
+session_every_draft_refused(AiCliClient *client,
+                            AiResponse  *response,
+                            const gchar *response_text)
+{
+    gboolean drop = FALSE;
+
+    if (response == NULL || !AI_IS_CLAUDE_CODE_CLIENT(client) ||
+        !ai_response_get_stop_hook_capped(response))
+        return FALSE;
+
+    if (response_text != NULL && response_text[0] != '\0')
+        return FALSE;
+
+    g_object_get(client, "drop-refused-drafts", &drop, NULL);
+    return drop;
+}
+
 gchar *
 lc_session_build_sender_header(const gchar *channel_id,
                                const gchar *sender_id,
@@ -3443,6 +3475,14 @@ process_message_thread_func(
                       lc_inbound_message_get_room_id(msg) != NULL
                           ? lc_inbound_message_get_room_id(msg) : "<none>");
     }
+
+    /*
+     * No text because a Stop hook refused every draft (VENTURE #975).
+     * Said here rather than left to look like a tool-only turn: whoever
+     * asked is waiting for an answer that will not come.
+     */
+    self->last_turn_capped = !non_answer &&
+        session_every_draft_refused(cli_client, response, response_text);
 
     /*
      * Classify the response once and dispatch based on the verdict.
@@ -4555,6 +4595,7 @@ drain_next_message(LcSession *self)
     g_free(self->session_id_snapshot);
     self->session_id_snapshot = (self->ai_client != NULL)
         ? g_strdup(ai_cli_client_get_session_id(self->ai_client)) : NULL;
+    self->last_turn_capped = FALSE;
     self->turn_running = TRUE;
 
     if (task_scope_error != NULL)
@@ -5551,6 +5592,14 @@ lc_session_get_last_turn_answered(LcSession *self)
     g_return_val_if_fail(LC_IS_SESSION(self), FALSE);
 
     return self->last_turn_answered;
+}
+
+gboolean
+lc_session_get_last_turn_capped(LcSession *self)
+{
+    g_return_val_if_fail(LC_IS_SESSION(self), FALSE);
+
+    return self->last_turn_capped;
 }
 
 /* ========================================================================= */

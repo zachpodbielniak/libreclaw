@@ -424,6 +424,21 @@ lc_clawtilla_channel_set_typing_with_session(LcClawtillaChannel *self,
                                              gboolean            typing,
                                              const gchar        *cli_session);
 
+void
+lc_clawtilla_channel_end_typing(LcClawtillaChannel *self,
+                                const gchar        *room_id,
+                                const gchar        *ended);
+
+/**
+ * LC_CLAWTILLA_ENDED_STOP_HOOK_CAPPED:
+ *
+ * The `ended` of a chat.typing frame whose turn has no answer because a
+ * Stop hook refused every draft.
+ *
+ * Since: 0.46.2
+ */
+#define LC_CLAWTILLA_ENDED_STOP_HOOK_CAPPED "stop_hook_capped"
+
 /**
  * LcClawtillaVerify:
  *

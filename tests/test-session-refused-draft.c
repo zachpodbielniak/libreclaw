@@ -211,6 +211,48 @@ test_drop_nothing_accepted(Fixture *fx, gconstpointer data)
 
     g_assert_null(fx->out);
     g_assert_cmpstr(fx->text_steps->str, ==, "");
+    /* The CLI did not say the hook ended it, so neither do we. */
+    g_assert_false(lc_session_get_last_turn_capped(fx->session));
+}
+
+#define CAP \
+    "{\"type\":\"system\",\"subtype\":\"notification\"," \
+    "\"key\":\"stop-hook-block-cap\",\"text\":\"cap\"}\n"
+
+/*
+ * The cap after a part was already shown (VENTURE #975): the prose
+ * before the tool call stays a step, nothing is posted, and the turn is
+ * capped.  The next turn, answered, is not.
+ */
+static void
+test_drop_capped(Fixture *fx, gconstpointer data)
+{
+    (void)data;
+    run_turn(fx, SAY("Looking.") TOOL SAY("Draft.") REFUSE
+                 SAY("Draft two.") REFUSE CAP RESULT(""));
+
+    g_assert_null(fx->out);
+    g_assert_cmpstr(fx->text_steps->str, ==, "Looking.\n");
+    g_assert_true(lc_session_get_last_turn_capped(fx->session));
+
+    fx->done = FALSE;
+    run_turn(fx, SAY("Answer.") RESULT("Answer."));
+    g_assert_nonnull(fx->out);
+    g_assert_false(lc_session_get_last_turn_capped(fx->session));
+}
+
+/* Kept, the drafts are the reply: the cap changes nothing. */
+static void
+test_keep_capped(Fixture *fx, gconstpointer data)
+{
+    (void)data;
+    run_turn(fx, SAY("Draft.") REFUSE SAY("Draft two.") REFUSE CAP
+                 RESULT(""));
+
+    g_assert_nonnull(fx->out);
+    g_assert_cmpstr(lc_outbound_message_get_body(fx->out), ==,
+                    "Draft.\n\nDraft two.");
+    g_assert_false(lc_session_get_last_turn_capped(fx->session));
 }
 
 int
@@ -225,6 +267,11 @@ main(int argc, char *argv[])
     g_test_add("/session/refused-draft/drop-nothing-accepted", Fixture,
                "drop", fixture_setup, test_drop_nothing_accepted,
                fixture_teardown);
+
+    g_test_add("/session/refused-draft/drop-capped", Fixture, "drop",
+               fixture_setup, test_drop_capped, fixture_teardown);
+    g_test_add("/session/refused-draft/keep-capped", Fixture, NULL,
+               fixture_setup, test_keep_capped, fixture_teardown);
 
     return g_test_run();
 }
