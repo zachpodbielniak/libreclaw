@@ -4959,8 +4959,12 @@ lc_session_process_message_async(
 
                 while (cut > 0 && body[cut] != ' ')
                     cut--;
-                if (cut == 0)
+                /* no space: at a character boundary */
+                if (cut == 0) {
                     cut = 50;
+                    while (cut > 0 && ((guchar)body[cut] & 0xC0) == 0x80)
+                        cut--;
+                }
                 self->prompt_preview = g_strndup(body, cut);
             } else {
                 self->prompt_preview = g_strdup(body);

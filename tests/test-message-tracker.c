@@ -522,6 +522,40 @@ test_tracker_body_preview_no_spaces(void)
 }
 
 /**
+ * test_tracker_body_preview_multibyte:
+ *
+ * A long body in a script that writes no spaces is cut between
+ * characters: one leading byte puts every three-byte character across
+ * the fiftieth byte.
+ */
+static void
+test_tracker_body_preview_multibyte(void)
+{
+    g_autoptr(LcMessageTracker) tracker = NULL;
+    g_autoptr(GString) body = g_string_new("a");
+    g_autofree gchar *dir = NULL;
+    const gchar *preview;
+    GList *list;
+    guint i;
+
+    for (i = 0; i < 40; i++)
+        g_string_append(body, "\xe6\xbc\xa2");
+
+    dir = create_temp_dir();
+    tracker = lc_message_tracker_new(dir);
+    lc_message_tracker_add(tracker, "key-1", NULL, "local",
+                           NULL, "user", body->str);
+
+    list = lc_message_tracker_list(tracker);
+    preview = lc_tracked_message_get_body_preview(list->data);
+    g_assert_true(g_utf8_validate(preview, -1, NULL));
+    g_assert_cmpuint(strlen(preview), ==, 49);
+
+    g_list_free(list);
+    remove_temp_dir(dir);
+}
+
+/**
  * test_tracker_persistence_next_seq_roundtrip:
  *
  * Verifies that next_seq is persisted and restored, preventing
@@ -884,6 +918,8 @@ main(int argc, char *argv[])
                     test_tracker_body_preview_exact_boundary);
     g_test_add_func("/message-tracker/body-preview-no-spaces",
                     test_tracker_body_preview_no_spaces);
+    g_test_add_func("/message-tracker/body-preview-multibyte",
+                    test_tracker_body_preview_multibyte);
     g_test_add_func("/message-tracker/persistence-next-seq-roundtrip",
                     test_tracker_persistence_next_seq_roundtrip);
     g_test_add_func("/message-tracker/empty-string-body",

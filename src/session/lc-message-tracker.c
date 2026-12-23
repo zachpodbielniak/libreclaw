@@ -197,8 +197,16 @@ make_body_preview(const gchar *body)
     cut = BODY_PREVIEW_LEN;
     while (cut > 0 && body[cut] != ' ')
         cut--;
-    if (cut == 0)
+    /*
+     * No space at all (unspaced CJK, a run of emoji): cut there, but at a
+     * character boundary.  Half a character makes PostgreSQL refuse the
+     * row, and with it the rest of the save.
+     */
+    if (cut == 0) {
         cut = BODY_PREVIEW_LEN;
+        while (cut > 0 && ((guchar)body[cut] & 0xC0) == 0x80)
+            cut--;
+    }
 
     return g_strndup(body, cut);
 }
