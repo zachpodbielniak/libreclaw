@@ -161,6 +161,7 @@ LIB_SOURCES = \
 	$(SRCDIR)/channel/lc-cmacs-channel.c \
 	$(SRCDIR)/channel/lc-clawtilla-channel.c \
 	$(SRCDIR)/channel/lc-email-channel.c \
+	$(SRCDIR)/channel/lc-email-mime.c \
 	$(SRCDIR)/channel/lc-email-transport.c \
 	$(SRCDIR)/channel/lc-webhook-endpoint.c \
 	$(SRCDIR)/channel/lc-webhook-channel.c \

@@ -4985,8 +4985,22 @@ lc_app_run(LcApp *self)
 
         /* Attachment directory */
         attachment_dir = lc_config_get_channel_string(self->config, "email", "attachment_dir");
-        if (attachment_dir != NULL)
-            lc_email_channel_set_attachment_dir(email, attachment_dir);
+        {
+            /* In the workspace unless it is absolute: the agent reads the
+             * files, and this process may have been started anywhere. */
+            g_autofree gchar *dir = NULL;
+
+            if (attachment_dir == NULL)
+                attachment_dir = "attachments";
+            if (attachment_dir[0] == '~' && attachment_dir[1] == '/')
+                dir = g_build_filename(g_get_home_dir(), attachment_dir + 2,
+                                       NULL);
+            else
+                dir = g_build_filename(
+                    g_path_is_absolute(attachment_dir) ? "" : workspace,
+                    attachment_dir, NULL);
+            lc_email_channel_set_attachment_dir(email, dir);
+        }
 
         /* Max email size */
         max_email_size = lc_config_get_channel_int(self->config, "email", "max_email_size", 10485760);

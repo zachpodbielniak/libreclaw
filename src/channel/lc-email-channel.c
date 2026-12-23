@@ -10,6 +10,7 @@
 #include "libreclaw.h"
 #include "util/lc-source.h"
 #include "channel/lc-email-channel-private.h"
+#include "channel/lc-email-mime.h"
 #include "channel/lc-email-transport.h"
 
 #include <json-glib/json-glib.h>
@@ -64,6 +65,7 @@ typedef struct {
     gchar    *email_body; /* raw body text kept for email_cache_put */
     guint32   uid;
     gboolean  sender_trusted; /* lc_email_channel_sender_trusted() (#714) */
+    GPtrArray *attachments;   /* LcAttachment*, saved by the worker */
 } FetchedEmail;
 
 static void
@@ -80,6 +82,7 @@ fetched_email_free(gpointer data)
     g_free(fe->message_id);
     g_free(fe->body);
     g_free(fe->email_body);
+    g_clear_pointer(&fe->attachments, g_ptr_array_unref);
     g_slice_free(FetchedEmail, fe);
 }
 
@@ -1077,64 +1080,6 @@ lc_email_address_from_header(const gchar *value)
 }
 
 /*
- * header_field_unfolded:
- *
- * The value of the field @name in the header block @headers, its
- * continuation lines joined (RFC 5322, 2.2.3), and in @count how many
- * fields of that name the block has.  Stops at the blank line that ends
- * the header.  %NULL when there is none.
- *
- * Taking only the first physical line cut a folded From in half, and
- * taking the first of two From fields let the sender choose which one
- * the allowlist read while a mail client showed the other.
- */
-static gchar *
-header_field_unfolded(
-    const gchar *headers,
-    const gchar *name,
-    guint       *count
-){
-    g_auto(GStrv) lines = NULL;
-    GString *value = NULL;
-    gboolean in_field = FALSE;
-    gsize name_len = strlen(name);
-    guint i;
-
-    *count = 0;
-    if (headers == NULL)
-        return NULL;
-
-    lines = g_strsplit(headers, "\n", -1);
-    for (i = 0; lines[i] != NULL; i++) {
-        gchar *line = lines[i];
-        gsize len = strlen(line);
-
-        if (len > 0 && line[len - 1] == '\r')
-            line[--len] = '\0';
-        if (len == 0)
-            break;
-        if (line[0] == ' ' || line[0] == '\t') {
-            if (in_field && value != NULL && *count == 1) {
-                g_string_append_c(value, ' ');
-                g_string_append(value, line);
-            }
-            continue;
-        }
-        in_field = g_ascii_strncasecmp(line, name, name_len) == 0 &&
-                   line[name_len] == ':';
-        if (in_field) {
-            (*count)++;
-            if (value == NULL)
-                value = g_string_new(line + name_len + 1);
-        }
-    }
-    if (value == NULL)
-        return NULL;
-    g_strstrip(value->str);
-    return g_string_free(value, FALSE);
-}
-
-/*
  * from_address_of:
  *
  * The author's address from the header block @headers: exactly one
@@ -1146,7 +1091,7 @@ from_address_of(const gchar *headers)
     g_autofree gchar *value = NULL;
     guint count = 0;
 
-    value = header_field_unfolded(headers, "From", &count);
+    value = lc_email_header_field(headers, "From", &count);
     if (count != 1) {
         if (count > 1)
             g_info("Email: %u From fields; refusing to choose one", count);
@@ -1224,33 +1169,6 @@ strip_html_tags(const gchar *html)
      * marked __attribute__((unused)) and had no callers of its own.
      */
     return g_string_free(collapsed, FALSE);
-}
-
-/*
- * cap_email_body:
- *
- * @body cut to at most @max bytes, at a character boundary, with a note
- * saying so.  Takes @body.  A @max of 0 is no cap.
- */
-static gchar *
-cap_email_body(
-    gchar *body,
-    gsize  max
-){
-    const gchar *end;
-    gchar *capped;
-
-    if (max == 0 || strlen(body) <= max)
-        return body;
-    end = body + max;
-    /* Back up to the start of a UTF-8 sequence. */
-    while (end > body && ((guchar)*end & 0xC0) == 0x80)
-        end--;
-    capped = g_strdup_printf("%.*s\n\n(Body cut at max_email_size: %"
-                             G_GSIZE_FORMAT " bytes)",
-                             (gint)(end - body), body, max);
-    g_free(body);
-    return capped;
 }
 
 /*
@@ -1502,6 +1420,51 @@ convert_html_to_text(
 /* ========================================================================= */
 /* IMAP Implementation (libetpan)                                           */
 /* ========================================================================= */
+
+/* An HTML part as `html_handling` wants it (LcEmailHtmlFunc). */
+static gchar *
+html_for_agent(
+    const gchar *html,
+    gpointer     user_data
+){
+    LcEmailChannel *self = user_data;
+
+    if (self->html_handling == LC_EMAIL_HTML_RAW_HTML)
+        return g_strdup(html);
+    return convert_html_to_text(self, html);
+}
+
+/*
+ * read_fetched_body:
+ *
+ * What the agent reads of a fetched body: its text, with the saved
+ * attachments added to @attachments.  A server that understated the
+ * size is still held to max_email_size, before anything is decoded.
+ */
+static gchar *
+read_fetched_body(
+    LcEmailChannel *self,
+    const gchar    *headers,
+    const gchar    *body,
+    gsize           length,
+    GPtrArray      *attachments
+){
+    gboolean cut = self->max_email_size > 0 && length > self->max_email_size;
+    gchar *text;
+    gchar *noted;
+
+    text = lc_email_read_body(headers, body,
+                              cut ? self->max_email_size : length, cut,
+                              html_for_agent, self, self->attachment_dir,
+                              attachments);
+    if (!cut)
+        return text;
+    noted = g_strdup_printf("%s\n\n(Body cut at max_email_size: %"
+                            G_GSIZE_FORMAT " bytes)",
+                            text, self->max_email_size);
+    g_free(text);
+    return noted;
+}
 
 /* One poll's input. */
 typedef struct {
@@ -1770,6 +1733,9 @@ fetch_new_emails_thread(GTask        *task,
             g_autofree gchar *subject    = NULL;
             g_autofree gchar *message_id = NULL;
             g_autofree gchar *email_body = NULL;
+            g_autoptr(GPtrArray) attachments =
+                g_ptr_array_new_with_free_func(
+                    (GDestroyNotify)lc_attachment_free);
             gboolean sender_trusted = FALSE;
 
             g_info("Email: Processing UID %u (last_uid=%u)", uid, last_uid);
@@ -1888,20 +1854,20 @@ fetch_new_emails_thread(GTask        *task,
                        self->trusted_authserv_id != NULL
                            ? self->trusted_authserv_id : "(none configured)");
 
-            /* Parse Subject header — same line-start search to be safe */
+            /* The whole field, folded or not, in readable characters. */
             {
-                const gchar *val = find_header_value(header_text, "Subject");
-                if (val != NULL) {
-                    const gchar *hdr_end = strchr(val, '\n');
-                    subject = hdr_end != NULL
-                        ? g_strndup(val, hdr_end - val)
-                        : g_strdup(val);
-                    g_strstrip(subject);
-                }
+                guint count = 0;
+                g_autofree gchar *raw = lc_email_header_field(
+                    header_text, "Subject", &count);
+
+                if (raw != NULL)
+                    subject = lc_email_decode_text(raw);
             }
 
-            if (subject == NULL)
+            if (subject == NULL || *subject == '\0') {
+                g_free(subject);
                 subject = g_strdup("(no subject)");
+            }
 
             /* Extract Message-ID for threading */
             {
@@ -1929,13 +1895,6 @@ fetch_new_emails_thread(GTask        *task,
                     g_free(raw);
                 }
             }
-
-            /*
-             * header_text stays until the HTML check below has read the
-             * Content-Type.  It was freed here, and that check then read
-             * the freed block -- `header_text != NULL` is true of a
-             * dangling pointer.
-             */
 
             /*
              * Fetch RFC822.TEXT body so the AI sees full email content.
@@ -1994,8 +1953,14 @@ fetch_new_emails_thread(GTask        *task,
                                 const char *raw_body =
                                     item->att_data.att_static->att_data
                                         .att_rfc822_text.att_content;
+                                gsize length =
+                                    item->att_data.att_static->att_data
+                                        .att_rfc822_text.att_length;
+
                                 if (raw_body != NULL)
-                                    email_body = g_strdup(raw_body);
+                                    email_body = read_fetched_body(
+                                        self, header_text, raw_body, length,
+                                        attachments);
                                 break;
                             }
                         }
@@ -2007,35 +1972,6 @@ fetch_new_emails_thread(GTask        *task,
 
             }   /* end RFC822.TEXT fetch */
 
-            /* A server that misreported the size is still held to it. */
-            if (email_body != NULL)
-                email_body = cap_email_body(email_body, self->max_email_size);
-
-            /*
-             * And the HTML, which `html_handling` exists to decide about.
-             *
-             * This was reached from parse_email_body() alone -- a
-             * function marked __attribute__((unused)) with no callers at
-             * all -- so an operator who set `html_handling: convert`
-             * with the documented `w3m -T text/html` got raw HTML
-             * delivered to the agent, silently, while the docs listed
-             * both keys as live.  Done here because this is where the
-             * live path turns a fetched message into text.
-             *
-             * Safe on this worker thread: g_subprocess_communicate_utf8()
-             * is the synchronous form and creates its own GMainContext
-             * rather than reaching for a thread-default there is none of.
-             */
-            if (email_body != NULL && header_text != NULL) {
-                const gchar *ctype = find_header_value(header_text,
-                                                       "Content-Type");
-
-                if (ctype != NULL && strstr(ctype, "text/html") != NULL) {
-                    g_autofree gchar *html = g_steal_pointer(&email_body);
-
-                    email_body = convert_html_to_text(self, html);
-                }
-            }
             g_free(header_text);
 
             /* Collect result — signal/cache/uid updates done on main thread */
@@ -2048,6 +1984,7 @@ fetch_new_emails_thread(GTask        *task,
                 fe->message_id = g_steal_pointer(&message_id);
                 fe->email_body = g_steal_pointer(&email_body);
                 fe->sender_trusted = sender_trusted;
+                fe->attachments = g_steal_pointer(&attachments);
 
                 if (fe->email_body != NULL && fe->email_body[0] != '\0') {
                     fe->body = g_strdup_printf(
@@ -2145,6 +2082,7 @@ deliver_fetched(
     FetchedEmail   *fe
 ){
     g_autoptr(LcInboundMessage) msg = NULL;
+    guint i;
 
     /* Cache for thread reply quoting (main thread only) */
     if (self->thread_replies && fe->message_id != NULL)
@@ -2159,6 +2097,10 @@ deliver_fetched(
         fe->body,       /* body */
         0               /* timestamp - use current */
     );
+
+    for (i = 0; fe->attachments != NULL && i < fe->attachments->len; i++)
+        lc_inbound_message_add_attachment(
+            msg, g_ptr_array_index(fe->attachments, i));
 
     /* No commands, $OVERRIDE or guardian allowlist without it (#589). */
     lc_inbound_message_set_sender_trusted(msg, fe->sender_trusted);
@@ -2354,58 +2296,6 @@ send_job_new(
     const gchar    *in_reply_to
 ){
     SendJob *job = g_new0(SendJob, 1);
-    g_autofree gchar *message = NULL;
-
-    /* Build RFC822 message.
-     * Threading headers are added when in_reply_to is non-NULL. */
-    {
-        g_autofree gchar *threading_headers = NULL;
-
-        if (in_reply_to != NULL && in_reply_to[0] != '\0') {
-            threading_headers = g_strdup_printf(
-                "In-Reply-To: <%s>\r\n"
-                "References: <%s>\r\n",
-                in_reply_to, in_reply_to);
-        } else {
-            threading_headers = g_strdup("");
-        }
-
-        if (html_body != NULL) {
-            message = g_strdup_printf(
-                "From: %s\r\n"
-                "To: %s\r\n"
-                "Subject: %s\r\n"
-                "%s"
-                "MIME-Version: 1.0\r\n"
-                "Content-Type: multipart/alternative; boundary=\"lc-boundary\"\r\n"
-                "\r\n"
-                "--lc-boundary\r\n"
-                "Content-Type: text/plain; charset=UTF-8\r\n"
-                "\r\n"
-                "%s\r\n"
-                "--lc-boundary\r\n"
-                "Content-Type: text/html; charset=UTF-8\r\n"
-                "\r\n"
-                "%s\r\n"
-                "--lc-boundary--\r\n",
-                self->from_address, to, subject,
-                threading_headers,
-                body, html_body);
-        } else {
-            message = g_strdup_printf(
-                "From: %s\r\n"
-                "To: %s\r\n"
-                "Subject: %s\r\n"
-                "%s"
-                "MIME-Version: 1.0\r\n"
-                "Content-Type: text/plain; charset=UTF-8\r\n"
-                "\r\n"
-                "%s\r\n",
-                self->from_address, to, subject,
-                threading_headers,
-                body);
-        }
-    }
 
     job->host = g_strdup(self->smtp_host);
     job->port = self->smtp_port;
@@ -2414,7 +2304,8 @@ send_job_new(
         ? g_object_ref(self->tls_database) : NULL;
     job->from = g_strdup(self->from_address);
     job->to = g_strdup(to);
-    job->message = g_steal_pointer(&message);
+    job->message = lc_email_compose(self->from_address, to, subject,
+                                    in_reply_to, body, html_body);
     return job;
 }
 
@@ -2762,7 +2653,12 @@ lc_email_channel_send_message_async(
         g_strstrip(first_line);
 
         if (strlen(first_line) > 60) {
-            subject = g_strndup(first_line, 60);
+            const gchar *cut = first_line + 60;
+
+            /* Not inside a character. */
+            while (cut > first_line && ((guchar)*cut & 0xC0) == 0x80)
+                cut--;
+            subject = g_strndup(first_line, (gsize)(cut - first_line));
             {
                 gchar *space = strrchr(subject, ' ');
                 if (space != NULL && space > subject)
