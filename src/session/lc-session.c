@@ -76,6 +76,10 @@ queued_message_free(QueuedMessage *qm)
 
 static void session_watch_client(LcSession *self, AiCliClient *client);
 static void session_flush_deferred(LcSession *self);
+static void session_switch_to_entry(LcSession             *self,
+                                    LcFailover            *list,
+                                    const LcFailoverEntry *entry,
+                                    gboolean               own_login);
 static void session_record_failure(LcSession *self, const GError *error);
 
 struct _LcSession
@@ -1703,23 +1707,33 @@ void
 lc_session_set_failover(LcSession  *self,
                         LcFailover *failover)
 {
+    g_autoptr(LcFailover) old = NULL;
+
     g_return_if_fail(LC_IS_SESSION(self));
     g_return_if_fail(failover == NULL || LC_IS_FAILOVER(failover));
 
     if (self->failover == failover)
         return;
 
+    old = g_steal_pointer(&self->failover);
     g_set_object(&self->failover, failover);
 
     /*
      * A new list -- a config reload -- starts this session on its own
-     * backend again.  Its own login applies from here; the next message
-     * lc-app hands over swaps the provider back to the configured one.
+     * backend again, and this is what puts it there.  It used to be left
+     * to lc-app's next message, which re-applies ai.default and does
+     * nothing for a configuration that has none: the session then stayed
+     * on the fallback's CLI, where session_failover_route() takes it for
+     * a per-room choice and leaves it alone for good.  With the list
+     * gone, the old one still says what the primary was.
      */
     if (self->failover_index > 0) {
-        self->login_overridden = FALSE;
-        g_clear_pointer(&self->login_override, g_free);
-        g_clear_pointer(&self->login_override_type, g_free);
+        LcFailover *list = self->failover != NULL ? self->failover : old;
+
+        g_message("Session '%s': the failover list was replaced; back on "
+                  "the primary backend", self->session_key);
+        session_switch_to_entry(self, list, lc_failover_get_entry(list, 0),
+                                FALSE);
     }
     self->failover_index = -1;
 }
@@ -3902,7 +3916,7 @@ on_turn_watchdog_expired(gpointer user_data)
 /*
  * session_switch_to_entry:
  *
- * Rebuilds the client for one entry of the failover list.  @own_login
+ * Rebuilds the client for one entry of @list.  @own_login
  * is TRUE for a fallback, whose login is its own, and FALSE for the
  * primary, whose login is the per-type table lc-app fills.
  *
@@ -3913,6 +3927,7 @@ on_turn_watchdog_expired(gpointer user_data)
  */
 static void
 session_switch_to_entry(LcSession             *self,
+                        LcFailover            *list,
                         const LcFailoverEntry *entry,
                         gboolean               own_login)
 {
@@ -3934,11 +3949,12 @@ session_switch_to_entry(LcSession             *self,
     /*
      * The tuning lc-app gives every client it swaps in (tmux knobs, the
      * process timeout).  The session knows nothing of #LcConfig, so the
-     * failover list carries it.
+     * failover list carries it.  Through the setter, because a reload
+     * can come here while a turn runs and the client is the worker's.
      */
-    config = lc_failover_get_client_config(self->failover);
+    config = lc_failover_get_client_config(list);
     if (config != NULL && LC_IS_CONFIG(config))
-        lc_client_factory_apply_config(self->ai_client, LC_CONFIG(config));
+        lc_session_set_client_config(self, LC_CONFIG(config));
 }
 
 /*
@@ -3985,7 +4001,7 @@ session_failover_route(LcSession *self)
         if (self->failover_index > 0) {
             g_message("Session '%s': back on the primary backend",
                       self->session_key);
-            session_switch_to_entry(self, primary, FALSE);
+            session_switch_to_entry(self, self->failover, primary, FALSE);
         }
         self->failover_index = 0;
         return;
@@ -3999,7 +4015,7 @@ session_failover_route(LcSession *self)
                   self->session_key, label);
     }
 
-    session_switch_to_entry(self,
+    session_switch_to_entry(self, self->failover,
                             lc_failover_get_entry(self->failover, (guint)pick),
                             TRUE);
     self->failover_index = pick;

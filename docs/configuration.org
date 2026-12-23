@@ -567,6 +567,8 @@ A refused entry is not tried again until its hold ends:
 
 Each turn is routed to the first entry that is not held. The return to the primary needs no separate probe. When the primary's hold ends, the next turn runs on it. If that turn succeeds, the agent is back. If it is refused again, the hold is renewed and the turn moves to the fallback.
 
+A config reload makes a new list with nothing held. A session that was on a fallback goes back to the primary there and then, whether or not the new file still has =ai.fallbacks=, and the =agent.failover= frame says =primary= (Since 0.47.0; before, a configuration that names no =ai.default= left it on the fallback's CLI for good, VENTURE #1001).
+
 One list is shared by every session of the app, because a usage limit belongs to the account. When one conversation meets it, every other one would too.
 
 **** Context

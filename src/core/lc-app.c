@@ -3724,7 +3724,7 @@ on_turn_hold_changed(LcSessionManager *manager, gpointer user_data)
 }
 
 /*
- * build_failover:
+ * install_failover:
  * @self: an #LcApp
  *
  * Builds the failover list from the default provider (the primary) and
@@ -3736,7 +3736,7 @@ on_turn_hold_changed(LcSessionManager *manager, gpointer user_data)
  * as they did before it existed.
  */
 static void
-build_failover(LcApp *self)
+install_failover(LcApp *self)
 {
     g_autoptr(GPtrArray) fallbacks = NULL;
     g_autoptr(LcFailoverEntry) primary = NULL;
@@ -3804,6 +3804,28 @@ build_failover(LcApp *self)
 
     if (self->session_manager != NULL)
         lc_session_manager_set_failover(self->session_manager, self->failover);
+}
+
+/*
+ * build_failover:
+ * @self: an #LcApp
+ *
+ * install_failover(), and the report of what it changed: a new list, or
+ * none, puts every session back on its primary, and an agent that had
+ * been announced on a fallback has to be announced back.  The new list
+ * starts on its primary and has no change to report, so a supervisor
+ * would show the fallback for ever.
+ */
+static void
+build_failover(LcApp *self)
+{
+    gboolean away = self->failover != NULL &&
+                    lc_failover_get_active(self->failover) != 0;
+
+    install_failover(self);
+
+    if (away && self->session_manager != NULL)
+        on_turn_hold_changed(self->session_manager, self);
 }
 
 /**

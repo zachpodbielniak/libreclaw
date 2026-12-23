@@ -307,6 +307,10 @@ void lc_session_set_model_chain(LcSession   *self,
  * session does not carry the conversation -- for as long as the limit
  * holds.
  *
+ * Replacing the list, or taking it away, puts a session that was on a
+ * fallback back on the primary (Since 0.47.0): the new list's first
+ * entry, or the old one's when there is no new list.
+ *
  * Since: 0.29.0
  */
 void lc_session_set_failover(LcSession  *self,
