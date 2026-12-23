@@ -58,6 +58,8 @@ G_BEGIN_DECLS
  * @LC_ERROR_STEERED: folded into the running turn (Since: 0.30.0)
  * @LC_ERROR_TASK_ENDED: the turn's task ended, so the turn did not run
  *   or was ended with it (Since: 0.32.3)
+ * @LC_ERROR_BUDGET_EXCEEDED: the channel's or room's daily token limit is
+ *   used up, so the turn did not run (Since: 0.47.0)
  *
  * Error codes for libreclaw operations.
  */
@@ -92,7 +94,8 @@ typedef enum {
     LC_ERROR_API_BAD_REQUEST,    /* malformed API request */
     LC_ERROR_QUEUE_FULL,         /* session message queue is at capacity */
     LC_ERROR_STEERED,
-    LC_ERROR_TASK_ENDED
+    LC_ERROR_TASK_ENDED,
+    LC_ERROR_BUDGET_EXCEEDED
 } LcError;
 
 GQuark lc_error_quark(void);

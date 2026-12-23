@@ -249,6 +249,22 @@ struct _LcSession
     gboolean             last_turn_capped;
 
     /*
+     * Whether this turn's last_* usage fields hold something: set by the
+     * worker for each response it gets, cleared on the main thread before
+     * the turn's worker starts.  A turn can take two responses (the
+     * non-answer retry), and both were paid for.
+     */
+    gboolean             turn_usage_seen;
+
+    /* Asked before each turn (lc-session-private.h); main thread only. */
+    LcSessionTurnGate    turn_gate;
+    gpointer             turn_gate_data;
+    GDestroyNotify       turn_gate_destroy;
+
+    /* What !swap_model chose, nullable (lc-session-private.h). */
+    gchar               *chosen_model;
+
+    /*
      * Steering (Since 0.30.0): words for a running turn handed to it
      * instead of queued behind it.
      *
@@ -357,6 +373,7 @@ enum {
     SIGNAL_MESSAGE_STEERED,
     SIGNAL_TURN_FINISHED,
     SIGNAL_TURN_ANSWERED,
+    SIGNAL_TURN_USAGE,
     N_SIGNALS
 };
 
@@ -1222,6 +1239,9 @@ lc_session_finalize(GObject *object)
     g_free(self->last_ai_model);
     g_free(self->last_ai_provider);
     g_free(self->last_provider_session);
+    g_free(self->chosen_model);
+    if (self->turn_gate_destroy != NULL)
+        self->turn_gate_destroy(self->turn_gate_data);
     g_free(self->mcp_config_path);
     g_clear_pointer(&self->config_dirs, g_hash_table_unref);
     g_free(self->claude_settings);
@@ -1463,6 +1483,33 @@ lc_session_class_init(LcSessionClass *klass)
         LC_TYPE_INBOUND_MESSAGE | G_SIGNAL_TYPE_STATIC_SCOPE,
         G_TYPE_STRING,
         G_TYPE_STRING);
+
+    /**
+     * LcSession::turn-usage:
+     * @self: the session
+     * @message: (type LcInboundMessage): the message the turn was for
+     *
+     * Emitted at the end of every turn that got a response from the AI,
+     * whoever sent the message and whatever became of the reply: a turn
+     * that wrote no text, one that ended in an error after a response,
+     * a cron job's, a command's.  lc_session_get_last_input_tokens(),
+     * _get_last_output_tokens(), _get_last_cost_micros() and the rest
+     * describe that turn during the emission.  A turn whose AI call
+     * itself failed reports no usage and emits nothing.  Emitted before
+     * the caller is answered.
+     *
+     * The message is valid only for the duration of the emission.
+     *
+     * Since: 0.47.0
+     */
+    signals[SIGNAL_TURN_USAGE] = g_signal_new(
+        "turn-usage",
+        G_TYPE_FROM_CLASS(klass),
+        G_SIGNAL_RUN_LAST,
+        0, NULL, NULL, NULL,
+        G_TYPE_NONE,
+        1,
+        LC_TYPE_INBOUND_MESSAGE | G_SIGNAL_TYPE_STATIC_SCOPE);
 }
 
 static void
@@ -1736,6 +1783,37 @@ lc_session_set_failover(LcSession  *self,
                                 FALSE);
     }
     self->failover_index = -1;
+}
+
+void
+lc_session_set_turn_gate(LcSession         *self,
+                         LcSessionTurnGate  gate,
+                         gpointer           user_data,
+                         GDestroyNotify     destroy)
+{
+    g_return_if_fail(LC_IS_SESSION(self));
+
+    if (self->turn_gate_destroy != NULL)
+        self->turn_gate_destroy(self->turn_gate_data);
+    self->turn_gate = gate;
+    self->turn_gate_data = user_data;
+    self->turn_gate_destroy = destroy;
+}
+
+void
+lc_session_set_chosen_model(LcSession *self, const gchar *name)
+{
+    g_return_if_fail(LC_IS_SESSION(self));
+
+    g_set_str(&self->chosen_model, name);
+}
+
+const gchar *
+lc_session_get_chosen_model(LcSession *self)
+{
+    g_return_val_if_fail(LC_IS_SESSION(self), NULL);
+
+    return self->chosen_model;
 }
 
 LcFailover *
@@ -2904,6 +2982,75 @@ session_strip_non_answer(gchar *text)
 }
 
 /*
+ * session_note_usage:
+ *
+ * What a response cost, for LcSession::turn-usage, noted as soon as there
+ * is a response: a turn that then turns out to say nothing, or whose
+ * reply is dropped, was paid for all the same.  A second response in one
+ * turn adds to the first.  Runs on the worker.
+ */
+static void
+session_note_usage(LcSession   *self,
+                   AiCliClient *cli_client,
+                   AiResponse  *response,
+                   const gchar *used_model)
+{
+    AiUsage *usage;
+    gint64 cost;
+    gint input = 0;
+    gint output = 0;
+
+    if (response == NULL)
+        return;
+
+    usage = ai_response_get_usage(response);
+    if (usage != NULL) {
+        input = ai_usage_get_input_tokens(usage);
+        output = ai_usage_get_output_tokens(usage);
+    }
+
+    /*
+     * Kept apart from the token counts because it is not derived from
+     * them.  A CLI backend bills cache reads, which never appear in
+     * input_tokens, so pricing those two numbers gives a figure several
+     * times under the real one on any turn with a warm context.  Where
+     * the provider states its own total, that is what gets recorded.
+     */
+    cost = ai_response_get_cost_micros(response);
+
+    if (self->turn_usage_seen) {
+        input += self->last_input_tokens;
+        output += self->last_output_tokens;
+        /* -1 is unknown, and a sum with an unknown part is unknown */
+        cost = (cost >= 0 && self->last_cost_micros >= 0)
+            ? cost + self->last_cost_micros : -1;
+    }
+
+    self->last_input_tokens  = input;
+    self->last_output_tokens = output;
+    self->last_cost_micros   = cost;
+
+    /* The provider's own running total, so the latest one stands. */
+    self->last_provider_total_micros =
+        ai_response_get_session_cost_micros(response);
+    g_free(self->last_provider_session);
+    self->last_provider_session =
+        g_strdup(ai_cli_client_get_session_id(cli_client));
+
+    g_free(self->last_ai_model);
+    self->last_ai_model = g_strdup(used_model);
+    /*
+     * Off the client that ran the turn, not self->cli_type: the main
+     * thread may have swapped the session's client while this turn was
+     * still running on the old one.
+     */
+    g_free(self->last_ai_provider);
+    self->last_ai_provider = g_strdup(lc_client_factory_type_name(cli_client));
+
+    self->turn_usage_seen = TRUE;
+}
+
+/*
  * session_response_text:
  * @response: (nullable): what the turn returned
  * @non_answer: (out): set when the turn wrote nothing but the phrase
@@ -3357,6 +3504,9 @@ process_message_thread_func(
 
     g_list_free(messages);
 
+    /* Spent, whatever becomes of the reply below. */
+    session_note_usage(self, cli_client, response, used_model);
+
     response_text = session_response_text(response, &non_answer);
 
     if (error != NULL && session_replace_error_if_task_ended(self, msg, &error)) {
@@ -3464,6 +3614,7 @@ process_message_thread_func(
             cli_client, retry_messages, cancellable, &error);
 
         g_list_free(retry_messages);
+        session_note_usage(self, cli_client, response, used_model);
 
         if (error != NULL && session_replace_error_if_task_ended(self, msg, &error)) {
             self->state = LC_SESSION_STATE_IDLE;
@@ -3705,19 +3856,8 @@ process_message_thread_func(
         text_augmented = TRUE;
     }
 
-    /* Store last AI call metadata for OTel/observability */
+    /* The usage itself was noted when the response came back. */
     if (response != NULL) {
-        AiUsage *usage = ai_response_get_usage(response);
-        g_free(self->last_ai_model);
-        self->last_ai_model = g_steal_pointer(&used_model);
-        /*
-         * Off the client that ran the turn, not self->cli_type: the
-         * main thread may have swapped the session's client while this
-         * turn was still running on the old one.
-         */
-        g_free(self->last_ai_provider);
-        self->last_ai_provider =
-            g_strdup(lc_client_factory_type_name(cli_client));
         self->last_stop_reason = (gint)ai_response_get_stop_reason(response);
 
         /*
@@ -3738,28 +3878,6 @@ process_message_thread_func(
 
             session_record_failure(self, failed);
         }
-        if (usage != NULL) {
-            self->last_input_tokens  = ai_usage_get_input_tokens(usage);
-            self->last_output_tokens = ai_usage_get_output_tokens(usage);
-        } else {
-            self->last_input_tokens  = 0;
-            self->last_output_tokens = 0;
-        }
-
-        /*
-         * Kept apart from the token counts because it is not derived
-         * from them.  A CLI backend bills cache reads, which never
-         * appear in input_tokens, so pricing those two numbers gives a
-         * figure several times under the real one on any turn with a
-         * warm context.  Where the provider states its own total, that
-         * is what gets recorded.
-         */
-        self->last_cost_micros = ai_response_get_cost_micros(response);
-        self->last_provider_total_micros =
-            ai_response_get_session_cost_micros(response);
-        g_free(self->last_provider_session);
-        self->last_provider_session =
-            g_strdup(ai_cli_client_get_session_id(cli_client));
     }
 
     /*
@@ -4231,6 +4349,17 @@ on_internal_process_finish(
     session_flush_deferred(self);
 
     /*
+     * What the turn cost, for every turn that got a response -- the
+     * callback below belongs to whoever sent the message, and only the
+     * one for ordinary replies used to record it.  Before the failover
+     * is settled: a refused retry may follow a response already paid for.
+     */
+    if (self->turn_usage_seen && qm != NULL) {
+        self->turn_usage_seen = FALSE;
+        g_signal_emit(self, signals[SIGNAL_TURN_USAGE], 0, qm->msg);
+    }
+
+    /*
      * A limit another backend can take over: the message goes back on
      * the queue, and the next drain routes it to that backend.
      */
@@ -4409,7 +4538,7 @@ drain_next_message(LcSession *self)
 {
     QueuedMessage *qm;
     GTask         *task;
-    GError        *task_scope_error = NULL;
+    GError        *turn_error = NULL;   /* why it must not run */
 
     if (self->processing)
         return;
@@ -4516,7 +4645,15 @@ drain_next_message(LcSession *self)
                 ? LC_REACTION_TURN_SUFFIX : NULL);
 
     if (self->ai_client != NULL)
-        session_apply_task(self, qm->msg, &task_scope_error);
+        session_apply_task(self, qm->msg, &turn_error);
+
+    /*
+     * May the turn run at all?  Asked here, where every path's messages
+     * pass, and not again for one a failover sent back: that turn was
+     * allowed already.
+     */
+    if (turn_error == NULL && !qm->continuation && self->turn_gate != NULL)
+        self->turn_gate(self, qm->msg, self->turn_gate_data, &turn_error);
 
     /*
      * A model for this turn only, for the same enqueue-versus-drain
@@ -4612,10 +4749,14 @@ drain_next_message(LcSession *self)
     self->session_id_snapshot = (self->ai_client != NULL)
         ? g_strdup(ai_cli_client_get_session_id(self->ai_client)) : NULL;
     self->last_turn_capped = FALSE;
+    self->turn_usage_seen = FALSE;
     self->turn_running = TRUE;
 
-    if (task_scope_error != NULL)
-        g_task_return_error(task, task_scope_error);
+    if (turn_error != NULL) {
+        /* No worker runs, so nothing else puts the state back. */
+        self->state = LC_SESSION_STATE_IDLE;
+        g_task_return_error(task, turn_error);
+    }
     else if (self->mcp_inflight) {
         /*
          * The client's MCP grant is still being read or applied (VENTURE

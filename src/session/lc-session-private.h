@@ -48,6 +48,55 @@ void lc_session_test_set_mcp_hook(LcSessionMcpHook hook, gpointer user_data);
  */
 gboolean lc_session_test_is_mcp_pending(LcSession *self);
 
+/*
+ * LcSessionTurnGate:
+ * @session: the session about to run a turn
+ * @msg: the message of the turn
+ * @user_data: as given to lc_session_set_turn_gate()
+ * @error: set to why the turn must not run, or left alone to let it
+ *
+ * Called on the main thread as a message is taken off the queue.
+ */
+typedef void (*LcSessionTurnGate)(LcSession              *session,
+                                  const LcInboundMessage *msg,
+                                  gpointer                user_data,
+                                  GError                **error);
+
+/*
+ * lc_session_set_turn_gate:
+ * @self: an #LcSession
+ * @gate: (nullable): asked before every turn, or %NULL for none
+ * @user_data: data for @gate
+ * @destroy: (nullable): frees @user_data with the session or the gate
+ *
+ * A turn the gate refuses does not run: it ends with the gate's error,
+ * which reaches the message's own callback like any other failure.
+ */
+void lc_session_set_turn_gate(LcSession         *self,
+                              LcSessionTurnGate  gate,
+                              gpointer           user_data,
+                              GDestroyNotify     destroy);
+
+/*
+ * lc_session_set_chosen_model:
+ * @self: an #LcSession
+ * @name: (nullable): the provider or model somebody chose for this
+ *   session with !swap_model, or %NULL for none
+ *
+ * Remembered only: LcApp applies it over the configured default on each
+ * message.
+ */
+void lc_session_set_chosen_model(LcSession *self, const gchar *name);
+
+/*
+ * lc_session_get_chosen_model:
+ * @self: an #LcSession
+ *
+ * Returns: (nullable) (transfer none): what lc_session_set_chosen_model()
+ *   was last given
+ */
+const gchar *lc_session_get_chosen_model(LcSession *self);
+
 #endif /* __GI_SCANNER__ */
 
 G_END_DECLS

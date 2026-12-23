@@ -338,6 +338,41 @@ test_cost_budget_no_limit_returns_max(void)
 /* main                                                                      */
 /* ========================================================================= */
 
+/*
+ * A configuration read again: what stays keeps what it used today, what
+ * is gone no longer limits anything.
+ */
+static void
+test_cost_budget_set_limits(void)
+{
+    g_autoptr(LcCostBudget) budget = lc_cost_budget_new();
+    g_autoptr(GPtrArray) limits = g_ptr_array_new();
+    LcConfigBudgetLimit kept = { 0 };
+
+    kept.channel = (gchar *)"matrix";
+    kept.room = (gchar *)"!a:example.org";
+    kept.daily_token_limit = 500;
+    g_ptr_array_add(limits, &kept);
+
+    lc_cost_budget_set_limit(budget, "matrix", "!a:example.org", 100);
+    lc_cost_budget_set_limit(budget, "irc", NULL, 100);
+    lc_cost_budget_record_usage(budget, "matrix", "!a:example.org", 120);
+    lc_cost_budget_record_usage(budget, "irc", "#a", 120);
+    g_assert_false(lc_cost_budget_check_budget(budget, "irc", "#a"));
+
+    lc_cost_budget_set_limits(budget, limits);
+    g_assert_cmpint(lc_cost_budget_get_used(budget, "matrix",
+                                            "!a:example.org"), ==, 120);
+    g_assert_cmpint(lc_cost_budget_get_remaining(budget, "matrix",
+                                                 "!a:example.org"), ==, 380);
+    g_assert_true(lc_cost_budget_check_budget(budget, "irc", "#a"));
+
+    lc_cost_budget_set_limits(budget, NULL);
+    g_assert_cmpint(lc_cost_budget_get_remaining(budget, "matrix",
+                                                 "!a:example.org"), ==,
+                    G_MAXINT64);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -363,6 +398,8 @@ main(int argc, char *argv[])
                     test_cost_budget_room_precedence);
     g_test_add_func("/cost-budget/channel-fallback",
                     test_cost_budget_channel_fallback);
+    g_test_add_func("/cost-budget/set-limits",
+                    test_cost_budget_set_limits);
     g_test_add_func("/cost-budget/reset-daily",
                     test_cost_budget_reset_daily);
     g_test_add_func("/cost-budget/no-limit-returns-max",

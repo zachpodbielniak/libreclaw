@@ -1693,16 +1693,20 @@ session:
 # ──────────────────────────────────────────────────────────
 #
 # DISABLED BY DEFAULT. Opt-in per-channel and per-room daily
-# token spending limits. When a budget is exceeded, the
-# "budget-exceeded" signal fires and further requests are
-# blocked until the daily counter resets (midnight local time).
+# token limits. A channel or room that has used its limit runs no
+# further turn: each message is answered with an error that says so,
+# until the counter resets at midnight, local time (Since 0.47.0;
+# before, a limit was counted and nothing was refused). The turn that
+# crosses the limit is finished, so the day can end a little over it.
+#
+# The counters are kept in memory: they start again at zero when
+# libreclaw restarts. A config reload applies changed limits and
+# keeps what was used today. A turn whose AI call itself fails
+# reports no usage and is not counted.
 #
 # Room-specific limits take precedence over channel-wide limits.
 # A limit of 0 means unlimited (effectively disabling the budget
 # for that channel/room).
-#
-# Signals:
-#   "budget-exceeded" - emitted when a channel/room exceeds its limit
 #
 # NOTE: this section is enforcement only. Token usage and cost are
 # recorded for EVERY turn regardless of whether a limit exists, so

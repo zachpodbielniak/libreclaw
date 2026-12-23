@@ -99,7 +99,8 @@ Changes the AI model for a session at runtime.
 
 *Notes:*
 
-- The new model takes effect immediately for the next AI call.
+- The new model takes effect for the next AI call and stays until it is changed again, the session is removed or libreclaw restarts (Since 0.47.0; before, the default provider of a configuration with =ai.providers= was put back on the next message, VENTURE #1002).
+- What a single message says still wins for that message: a =$OVERRIDE(...)=, a per-turn model or a smart-routing choice.
 - If the room has a =model:= override in =channels.matrix.rooms=, the per-room model is re-applied on each incoming message and will reset any =!swap_model= change.
 - Session keys can be found via =!list_sessions=.
 

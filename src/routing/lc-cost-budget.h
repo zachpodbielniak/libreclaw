@@ -50,6 +50,23 @@ lc_cost_budget_set_limit(LcCostBudget *self,
                          gint64        daily_limit_tokens);
 
 /**
+ * lc_cost_budget_set_limits:
+ * @self: an #LcCostBudget
+ * @limits: (nullable) (element-type LcConfigBudgetLimit): every limit
+ *   there is, as lc_config_get_budget_limits() returns them, or %NULL
+ *   for none
+ *
+ * Replaces the whole set of limits, for a configuration that was read
+ * again.  A channel or room that keeps a limit keeps what it has used
+ * today; one that is new here starts at zero.
+ *
+ * Since: 0.47.0
+ */
+void
+lc_cost_budget_set_limits(LcCostBudget *self,
+                          GPtrArray    *limits);
+
+/**
  * lc_cost_budget_record_usage:
  * @self: an #LcCostBudget
  * @channel: the channel identifier

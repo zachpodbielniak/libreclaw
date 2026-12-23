@@ -229,6 +229,42 @@ lc_cost_budget_set_limit(LcCostBudget *self,
 }
 
 void
+lc_cost_budget_set_limits(LcCostBudget *self,
+                          GPtrArray    *limits)
+{
+	GHashTable *old;
+	guint       i;
+
+	g_return_if_fail(LC_IS_COST_BUDGET(self));
+
+	old = self->budgets;
+	self->budgets = g_hash_table_new_full(
+	    g_str_hash, g_str_equal,
+	    g_free, budget_entry_free);
+
+	for (i = 0; limits != NULL && i < limits->len; i++) {
+		LcConfigBudgetLimit *limit = g_ptr_array_index(limits, i);
+		g_autofree gchar    *key = NULL;
+		BudgetEntry         *was;
+		BudgetEntry         *now;
+
+		lc_cost_budget_set_limit(self, limit->channel, limit->room,
+		                         limit->daily_token_limit);
+
+		/* Saving the file is not a way to a second day's tokens. */
+		key = make_key(limit->channel, limit->room);
+		was = (BudgetEntry *)g_hash_table_lookup(old, key);
+		now = (BudgetEntry *)g_hash_table_lookup(self->budgets, key);
+		if (was != NULL && now != NULL) {
+			now->tokens_today = was->tokens_today;
+			now->day_start    = was->day_start;
+		}
+	}
+
+	g_hash_table_unref(old);
+}
+
+void
 lc_cost_budget_record_usage(LcCostBudget *self,
                             const gchar  *channel,
                             const gchar  *room,

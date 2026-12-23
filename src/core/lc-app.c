@@ -12,6 +12,7 @@
 #include "util/lc-spawn.h"
 #include "channel/lc-webhook-channel-private.h"
 #include "session/lc-session-manager-private.h"
+#include "session/lc-session-private.h"
 #include "core/lc-message-private.h"
 #include "core/lc-app-private.h"
 
@@ -455,6 +456,11 @@ static void on_save_sessions_finish(GObject      *source,
                                     GAsyncResult *result,
                                     gpointer      user_data);
 
+static void on_session_created_accounting(LcSessionManager *manager,
+                                          const gchar      *session_key,
+                                          LcSession        *session,
+                                          gpointer          user_data);
+
 static void on_cron_job_triggered(LcCronScheduler *scheduler,
                                   LcCronJob       *job,
                                   gpointer         user_data);
@@ -468,11 +474,6 @@ static void on_subagent_job_completed(LcSubagent    *subagent,
                                       gpointer       user_data);
 
 
-
-static void lc_app_record_turn_usage(LcApp       *self,
-                                     LcSession   *session,
-                                     const gchar *channel_id,
-                                     const gchar *room_id);
 
 static void on_cron_ai_finish(GObject      *source,
                               GAsyncResult *result,
@@ -3839,8 +3840,11 @@ build_failover(LcApp *self)
  * opencode, grok-build, antigravity, cursor or codex-cli) with
  * the configured model. If not found, treats @name as a raw model
  * string and just updates the current client's model.
+ *
+ * Returns: %FALSE when nothing was applied: no name, or a provider whose
+ *   type libreclaw cannot run
  */
-static void
+static gboolean
 apply_provider_to_session(
     LcApp       *self,
     LcSession   *session,
@@ -3849,7 +3853,7 @@ apply_provider_to_session(
     LcActiveProvider *ap;
 
     if (name == NULL || session == NULL)
-        return;
+        return FALSE;
 
     ap = (self->provider_table != NULL)
         ? g_hash_table_lookup(self->provider_table, name)
@@ -3868,7 +3872,7 @@ apply_provider_to_session(
             lc_provider_type_valid_list());
 
         lc_session_set_config_error(session, why);
-        return;
+        return FALSE;
     }
     lc_session_set_config_error(session, NULL);
 
@@ -3876,7 +3880,7 @@ apply_provider_to_session(
         /* Not a named provider — treat as raw model string */
         g_info("apply_provider: '%s' not in table, using as raw model", name);
         lc_session_set_model(session, name);
-        return;
+        return TRUE;
     }
 
     g_info("apply_provider: '%s' found (cli_type='%s')", name, ap->cli_type);
@@ -3891,6 +3895,7 @@ apply_provider_to_session(
      * session does -- see lc_client_factory_apply_config().
      */
     lc_session_set_client_config(session, self->config);
+    return TRUE;
 }
 
 /* ------------------------------------------------------------------ */
@@ -3924,6 +3929,17 @@ apply_config_reload(LcApp *self)
     build_failover(self);
     g_warning("  Reloaded: limit failover (%s)",
               self->failover != NULL ? "on" : "off");
+
+    /* ---- Prices and token limits ---- */
+    if (self->cost_budget != NULL) {
+        GPtrArray *limits = lc_config_get_budget_limits(self->config);
+
+        g_clear_object(&self->price_table);
+        self->price_table = lc_model_price_table_new_from_config(self->config);
+        lc_cost_budget_set_limits(self->cost_budget, limits);
+        g_warning("  Reloaded: prices and cost budget (%u limit(s))",
+                  limits != NULL ? limits->len : 0);
+    }
 
     /* ---- Model fallback chain ---- */
     models = lc_config_get_ai_models(self->config);
@@ -4490,29 +4506,19 @@ lc_app_run(LcApp *self)
      * ever recorded.  The price table always exists (it carries
      * built-in defaults); the budget only enforces where configured. */
     {
-        GPtrArray *limits;
-
         self->price_table = lc_model_price_table_new_from_config(self->config);
         self->cost_budget = lc_cost_budget_new();
+        lc_cost_budget_set_limits(self->cost_budget,
+                                  lc_config_get_budget_limits(self->config));
 
-        limits = lc_config_get_budget_limits(self->config);
-        if (limits != NULL) {
-            guint bi;
-
-            for (bi = 0; bi < limits->len; bi++) {
-                LcConfigBudgetLimit *bl = g_ptr_array_index(limits, bi);
-
-                lc_cost_budget_set_limit(self->cost_budget,
-                                         bl->channel,
-                                         bl->room,
-                                         bl->daily_token_limit);
-                g_info("Cost budget: %s/%s limited to %" G_GINT64_FORMAT
-                       " tokens/day",
-                       bl->channel,
-                       bl->room != NULL ? bl->room : "*",
-                       bl->daily_token_limit);
-            }
-        }
+        /*
+         * Every session, whoever makes it: channel messages, cron,
+         * webhooks, the heartbeat, commands and resumed turns all run on
+         * one, so what each turn spends is counted, and refused past the
+         * limit, in one place.
+         */
+        g_signal_connect(self->session_manager, "session-created",
+                         G_CALLBACK(on_session_created_accounting), self);
     }
 
     /* ---- 3a-3. Create skill manager ---- */
@@ -8227,6 +8233,14 @@ process_msg_after_stt(SttCtx *ctx, gchar *transcript)
         self, session,
         lc_config_get_ai_default_provider_name(self->config));
 
+    /*
+     * Then what !swap_model chose for this session: the baseline is put
+     * back on every message, and used to undo the swap on the very next
+     * one.  A per-room model, $OVERRIDE and smart routing still win.
+     */
+    apply_provider_to_session(self, session,
+                              lc_session_get_chosen_model(session));
+
     /* Apply per-room model override if configured */
     {
         GPtrArray   *room_cfgs;
@@ -9458,8 +9472,10 @@ process_msg_after_hooks(
                         if (cmd_sess != NULL) {
                             g_autofree gchar *reply = NULL;
 
-                            apply_provider_to_session(self, cmd_sess,
-                                                      model_name);
+                            if (apply_provider_to_session(self, cmd_sess,
+                                                          model_name))
+                                lc_session_set_chosen_model(cmd_sess,
+                                                            model_name);
                             reply = g_strdup_printf(
                                 "Model/provider changed to '%s' for %s",
                                 model_name,
@@ -11186,9 +11202,6 @@ app_send_reply(
                               &typing);
     }
 
-    /* Usage accounting: persist tokens + cost for this turn. */
-    lc_app_record_turn_usage(app, session, data->channel_id, data->room_id);
-
     /* Audit: record AI response sent */
     if (app->audit_log != NULL) {
         const gchar *resp_detail = NULL;
@@ -11821,6 +11834,63 @@ lc_app_record_turn_usage(
         lc_session_get_last_cost_micros(session),
         lc_session_get_last_provider_session(session),
         lc_session_get_last_provider_total_micros(session));
+}
+
+/* LcSession::turn-usage: one turn is over and says what it spent. */
+static void
+on_session_turn_usage(LcSession        *session,
+                      LcInboundMessage *msg,
+                      gpointer          user_data)
+{
+    lc_app_record_turn_usage(LC_APP(user_data), session,
+                             lc_inbound_message_get_channel_id(msg),
+                             lc_inbound_message_get_room_id(msg));
+}
+
+/*
+ * The turn gate of every session: a channel or room past its
+ * cost_budget limit runs no more turns today.  @user_data is the
+ * #LcCostBudget, a reference of the session's own, because a session
+ * can outlive the app while its last turn unwinds.
+ */
+static void
+budget_turn_gate(LcSession              *session,
+                 const LcInboundMessage *msg,
+                 gpointer                user_data,
+                 GError                **error)
+{
+    LcCostBudget *budget = LC_COST_BUDGET(user_data);
+    const gchar *channel = lc_inbound_message_get_channel_id(msg);
+    const gchar *room = lc_inbound_message_get_room_id(msg);
+    gint64 used;
+
+    if (channel == NULL || lc_cost_budget_check_budget(budget, channel, room))
+        return;
+
+    used = lc_cost_budget_get_used(budget, channel, room);
+    g_message("Session '%s': turn refused, %s%s%s is over its daily token "
+              "limit", lc_session_get_session_key(session), channel,
+              room != NULL ? "/" : "", room != NULL ? room : "");
+    g_set_error(error, LC_ERROR, LC_ERROR_BUDGET_EXCEEDED,
+                "the daily token limit here is used up (%" G_GINT64_FORMAT
+                " tokens today); it starts again at midnight", used);
+}
+
+static void
+on_session_created_accounting(LcSessionManager *manager,
+                              const gchar      *session_key,
+                              LcSession        *session,
+                              gpointer          user_data)
+{
+    LcApp *self = LC_APP(user_data);
+
+    (void)manager;
+    (void)session_key;
+
+    g_signal_connect_object(session, "turn-usage",
+                            G_CALLBACK(on_session_turn_usage), self, 0);
+    lc_session_set_turn_gate(session, budget_turn_gate,
+                             g_object_ref(self->cost_budget), g_object_unref);
 }
 
 /* ------------------------------------------------------------------ */

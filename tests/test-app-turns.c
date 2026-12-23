@@ -1,0 +1,717 @@
+/*
+ * test-app-turns.c - What LcApp owes every turn: its usage recorded, its
+ *                    token limit asked, its model kept (VENTURE #1001,
+ *                    #1002)
+ *
+ * Copyright (C) 2026
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ *
+ * This file is part of libreclaw.
+ *
+ * A real embedded #LcApp on SQLite, a channel that keeps what is sent to
+ * it, and a `claude` that is a shell script: it answers with the model it
+ * was asked for and 150 tokens of usage, says nothing when the prompt
+ * holds SILENT, and refuses on a usage limit while a file named "limited"
+ * exists.
+ */
+
+#include <libreclaw.h>
+#include "core/lc-app-private.h"
+
+#include <gio/gunixsocketaddress.h>
+#include <glib/gstdio.h>
+#include <json-glib/json-glib.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* Runs the loop until @done, or fails after twenty seconds. */
+#define PUMP_UNTIL(done) \
+	do { \
+		gint64 deadline = g_get_monotonic_time() + 20 * G_USEC_PER_SEC; \
+		while (!(done) && g_get_monotonic_time() < deadline) { \
+			g_main_context_iteration(NULL, FALSE); \
+			g_usleep(1000); \
+		} \
+		g_assert_true(done); \
+	} while (0)
+
+/* ── A channel that keeps what the app sends ─────────────────────── */
+
+#define TEST_TYPE_SINK_CHANNEL (test_sink_channel_get_type())
+G_DECLARE_FINAL_TYPE(TestSinkChannel, test_sink_channel, TEST,
+                     SINK_CHANNEL, GObject)
+
+struct _TestSinkChannel
+{
+	GObject    parent_instance;
+	GPtrArray *sent;
+};
+
+static void test_sink_channel_iface_init(LcChannelInterface *iface);
+
+G_DEFINE_FINAL_TYPE_WITH_CODE(TestSinkChannel, test_sink_channel,
+                              G_TYPE_OBJECT,
+	G_IMPLEMENT_INTERFACE(LC_TYPE_CHANNEL, test_sink_channel_iface_init))
+
+static const gchar *
+sink_get_id(LcChannel *channel)
+{
+	(void)channel;
+	return "sink";
+}
+
+static gboolean
+sink_is_connected(LcChannel *channel)
+{
+	(void)channel;
+	return TRUE;
+}
+
+static void
+sink_send_message_async(
+	LcChannel          *channel,
+	LcOutboundMessage  *msg,
+	GCancellable       *cancellable,
+	GAsyncReadyCallback callback,
+	gpointer            user_data
+){
+	TestSinkChannel *self = TEST_SINK_CHANNEL(channel);
+	g_autoptr(GTask) task = g_task_new(self, cancellable, callback,
+	                                   user_data);
+
+	g_ptr_array_add(self->sent,
+	                g_strdup(lc_outbound_message_get_body(msg)));
+	g_task_return_boolean(task, TRUE);
+}
+
+static gboolean
+sink_task_finish(
+	LcChannel     *channel,
+	GAsyncResult  *result,
+	GError       **error
+){
+	(void)channel;
+	return g_task_propagate_boolean(G_TASK(result), error);
+}
+
+static void
+sink_connect_async(
+	LcChannel          *channel,
+	GCancellable       *cancellable,
+	GAsyncReadyCallback callback,
+	gpointer            user_data
+){
+	g_autoptr(GTask) task = g_task_new(channel, cancellable, callback,
+	                                   user_data);
+
+	g_task_return_boolean(task, TRUE);
+}
+
+static void
+test_sink_channel_iface_init(LcChannelInterface *iface)
+{
+	iface->get_id              = sink_get_id;
+	iface->get_display_name    = sink_get_id;
+	iface->is_connected        = sink_is_connected;
+	iface->connect_async       = sink_connect_async;
+	iface->connect_finish      = sink_task_finish;
+	iface->send_message_async  = sink_send_message_async;
+	iface->send_message_finish = sink_task_finish;
+}
+
+static void
+test_sink_channel_finalize(GObject *object)
+{
+	g_ptr_array_unref(TEST_SINK_CHANNEL(object)->sent);
+	G_OBJECT_CLASS(test_sink_channel_parent_class)->finalize(object);
+}
+
+static void
+test_sink_channel_class_init(TestSinkChannelClass *klass)
+{
+	G_OBJECT_CLASS(klass)->finalize = test_sink_channel_finalize;
+}
+
+static void
+test_sink_channel_init(TestSinkChannel *self)
+{
+	self->sent = g_ptr_array_new_with_free_func(g_free);
+}
+
+/* ── The app ─────────────────────────────────────────────────────── */
+
+typedef struct {
+	gchar           *dir;
+	gchar           *config_path;
+	LcApp           *app;
+	TestSinkChannel *sink;
+} Fx;
+
+static void
+write_script(const gchar *dir, const gchar *name, const gchar *variable,
+             const gchar *body)
+{
+	g_autofree gchar *path = g_build_filename(dir, name, NULL);
+
+	g_assert_true(g_file_set_contents(path, body, -1, NULL));
+	g_assert_cmpint(g_chmod(path, 0700), ==, 0);
+	g_setenv(variable, path, TRUE);
+}
+
+/* The whole config: @rest is what the test is about, "ai:" included. */
+static void
+write_config(Fx *fx, const gchar *rest)
+{
+	g_autofree gchar *config = g_strdup_printf(
+		"agent:\n"
+		"  name: turns\n"
+		"  workspace: %s\n"
+		"session:\n"
+		"  persist_dir: %s/state\n"
+		"  command_allowed_users: [\"someone\"]\n"
+		"%s",
+		fx->dir, fx->dir, rest);
+
+	g_assert_true(g_file_set_contents(fx->config_path, config, -1, NULL));
+}
+
+static void
+fx_init(Fx *fx, const gchar *rest)
+{
+	g_autofree gchar *claude = NULL;
+	g_autoptr(GError) error = NULL;
+
+	fx->dir = g_dir_make_tmp("lc-turns-XXXXXX", NULL);
+	fx->config_path = g_build_filename(fx->dir, "config.yaml", NULL);
+
+	claude = g_strdup_printf(
+		"#!/bin/sh\n"
+		"model=\n"
+		"while [ $# -gt 0 ]; do\n"
+		"  case \"$1\" in --model) model=\"$2\"; shift ;; esac\n"
+		"  shift\n"
+		"done\n"
+		"prompt=$(cat)\n"
+		"if [ -e '%s/limited' ]; then\n"
+		"  echo 'API Error: Claude usage limit reached' >&2\n"
+		"  exit 1\n"
+		"fi\n"
+		"text=\"answer from $model\"\n"
+		"case \"$prompt\" in *SILENT*) text= ;; esac\n"
+		"printf '{\"type\":\"result\",\"subtype\":\"success\","
+		"\"is_error\":false,\"stop_reason\":\"end_turn\","
+		"\"result\":\"%%s\",\"session_id\":\"sid\","
+		"\"usage\":{\"input_tokens\":100,\"output_tokens\":50}}\\n' "
+		"\"$text\"\n",
+		fx->dir);
+	write_script(fx->dir, "claude", "CLAUDE_CODE_PATH", claude);
+	write_config(fx, rest);
+
+	fx->app = lc_app_new_embedded(fx->config_path, NULL, NULL);
+	g_assert_true(lc_app_start_embedded(fx->app, &error));
+	g_assert_no_error(error);
+
+	fx->sink = g_object_new(TEST_TYPE_SINK_CHANNEL, NULL);
+	g_assert_true(lc_channel_manager_register(
+		lc_app_get_channel_manager(fx->app), LC_CHANNEL(fx->sink)));
+}
+
+static void
+fx_drop_app(Fx *fx)
+{
+	if (fx->app == NULL)
+		return;
+	lc_channel_manager_unregister(lc_app_get_channel_manager(fx->app),
+	                              "sink");
+	lc_app_stop_embedded(fx->app);
+	g_clear_object(&fx->app);
+}
+
+static void
+fx_clear(Fx *fx)
+{
+	g_autofree gchar *cmd = NULL;
+
+	fx_drop_app(fx);
+	g_clear_object(&fx->sink);
+	cmd = g_strdup_printf("rm -rf '%s'", fx->dir);
+	g_assert_cmpint(system(cmd), ==, 0);
+	g_free(fx->config_path);
+	g_free(fx->dir);
+}
+
+static void
+say(Fx *fx, const gchar *room, const gchar *body)
+{
+	LcInboundMessage *msg = lc_inbound_message_new(
+		"sink", "someone", "Someone", room, NULL, body, 0);
+
+	g_signal_emit_by_name(fx->sink, "message-received", msg);
+	lc_inbound_message_free(msg);
+}
+
+/* Says @body and returns the one message that answers it. */
+static const gchar *
+ask(Fx *fx, const gchar *room, const gchar *body)
+{
+	guint before = fx->sink->sent->len;
+
+	say(fx, room, body);
+	PUMP_UNTIL(fx->sink->sent->len > before);
+	return g_ptr_array_index(fx->sink->sent, before);
+}
+
+/* Stops the app, which writes what is owed, and reads the rows back. */
+static GPtrArray *
+usage_rows(Fx *fx)
+{
+	g_autofree gchar *path = NULL;
+	g_autoptr(LcDatabase) db = NULL;
+	g_autoptr(GError) error = NULL;
+	GPtrArray *rows;
+
+	fx_drop_app(fx);
+	path = g_build_filename(fx->dir, "state", "libreclaw.db", NULL);
+	db = LC_DATABASE(lc_sqlite_database_new());
+	g_assert_true(lc_database_open(db, path, &error));
+	g_assert_no_error(error);
+	rows = lc_database_query_token_usage(db, NULL, NULL, 0, 100, &error);
+	g_assert_no_error(error);
+	g_assert_nonnull(rows);
+	lc_database_close(db);
+	return rows;
+}
+
+#define FLAT_AI \
+	"ai:\n" \
+	"  provider: claude-code\n" \
+	"  model: opus\n"
+
+#define NAMED_AI \
+	"ai:\n" \
+	"  default: main\n" \
+	"  providers:\n" \
+	"    - name: main\n" \
+	"      provider: claude-code\n" \
+	"      model: opus\n" \
+	"    - name: small\n" \
+	"      provider: claude-code\n" \
+	"      model: sonnet\n"
+
+/* ── Usage ───────────────────────────────────────────────────────── */
+
+static void
+count_finished(LcSession *session, gpointer user_data)
+{
+	(void)session;
+	(*(guint *)user_data)++;
+}
+
+static void
+watch_session(LcSessionManager *manager, const gchar *key,
+              LcSession *session, gpointer user_data)
+{
+	(void)manager;
+	(void)key;
+	g_signal_connect(session, "turn-finished",
+	                 G_CALLBACK(count_finished), user_data);
+}
+
+/*
+ * An answered turn and one that wrote nothing: one row each.  The second
+ * was paid for like the first and used to leave no trace.
+ */
+static void
+test_usage_of_a_silent_turn(void)
+{
+	Fx fx = { 0 };
+	g_autoptr(GPtrArray) rows = NULL;
+	guint finished = 0;
+
+	fx_init(&fx, FLAT_AI);
+	g_signal_connect(lc_app_get_session_manager(fx.app), "session-created",
+	                 G_CALLBACK(watch_session), &finished);
+
+	g_assert_cmpstr(ask(&fx, "room", "hello"), ==, "answer from opus");
+	PUMP_UNTIL(finished == 1);
+	say(&fx, "room", "SILENT please");
+	PUMP_UNTIL(finished == 2);
+	g_assert_cmpuint(fx.sink->sent->len, ==, 1);
+
+	rows = usage_rows(&fx);
+	g_assert_cmpuint(rows->len, ==, 2);
+	fx_clear(&fx);
+}
+
+/* A cron job's prompt spends tokens too, under the channel "cron". */
+static void
+test_usage_of_a_cron_turn(void)
+{
+	Fx fx = { 0 };
+	g_autoptr(GPtrArray) rows = NULL;
+	LcDbTokenUsage *row;
+	guint finished = 0;
+
+	fx_init(&fx, FLAT_AI
+		"cron:\n"
+		"  - name: check\n"
+		"    interval_seconds: 1\n"
+		"    payload_kind: ai_prompt\n"
+		"    prompt: look around\n");
+	g_signal_connect(lc_app_get_session_manager(fx.app), "session-created",
+	                 G_CALLBACK(watch_session), &finished);
+	PUMP_UNTIL(finished >= 1);
+
+	rows = usage_rows(&fx);
+	g_assert_cmpuint(rows->len, >=, 1);
+	row = g_ptr_array_index(rows, 0);
+	g_assert_cmpstr(row->channel, ==, "cron");
+	g_assert_cmpint(row->input_tokens, ==, 100);
+	g_assert_cmpint(row->output_tokens, ==, 50);
+	fx_clear(&fx);
+}
+
+/* ── cost_budget ─────────────────────────────────────────────────── */
+
+/*
+ * A room past its daily limit runs no turn: the CLI is not started and
+ * the room is told why.  Another room is not affected.  Raising the limit
+ * in the file lets the room go on, and does not forget what it used.
+ */
+static void
+test_budget_refuses_a_turn(void)
+{
+	Fx fx = { 0 };
+	LcCostBudget *budget;
+	const gchar *answer;
+
+	fx_init(&fx, FLAT_AI
+		"cost_budget:\n"
+		"  sink:\n"
+		"    rooms:\n"
+		"      \"small\":\n"
+		"        daily_limit_tokens: 100\n");
+	budget = lc_app_get_cost_budget(fx.app);
+
+	g_assert_cmpstr(ask(&fx, "small", "one"), ==, "answer from opus");
+	g_assert_cmpint(lc_cost_budget_get_used(budget, "sink", "small"), ==,
+	                150);
+
+	answer = ask(&fx, "small", "two");
+	g_assert_nonnull(strstr(answer, "daily token limit"));
+	g_assert_cmpint(lc_cost_budget_get_used(budget, "sink", "small"), ==,
+	                150);
+	g_assert_cmpstr(ask(&fx, "large", "three"), ==, "answer from opus");
+
+	write_config(&fx, FLAT_AI
+		"cost_budget:\n"
+		"  sink:\n"
+		"    rooms:\n"
+		"      \"small\":\n"
+		"        daily_limit_tokens: 1000\n");
+	PUMP_UNTIL(lc_cost_budget_get_remaining(budget, "sink", "small") > 0);
+	g_assert_cmpint(lc_cost_budget_get_remaining(budget, "sink", "small"),
+	                ==, 850);
+	g_assert_cmpstr(ask(&fx, "small", "four"), ==, "answer from opus");
+	fx_clear(&fx);
+}
+
+/* ── !swap_model ─────────────────────────────────────────────────── */
+
+/*
+ * The model somebody chose stays for the messages after it, though the
+ * configured default is put back on every one of them; naming the default
+ * goes back to it.
+ */
+static void
+test_swap_model_stays(void)
+{
+	Fx fx = { 0 };
+
+	fx_init(&fx, NAMED_AI);
+	g_assert_cmpstr(ask(&fx, "room", "one"), ==, "answer from opus");
+	g_assert_nonnull(strstr(ask(&fx, "room", "!swap_model small"),
+	                        "changed to 'small'"));
+	g_assert_cmpstr(ask(&fx, "room", "two"), ==, "answer from sonnet");
+	g_assert_cmpstr(ask(&fx, "room", "three"), ==, "answer from sonnet");
+
+	/* This room's, nobody else's. */
+	g_assert_cmpstr(ask(&fx, "other", "four"), ==, "answer from opus");
+
+	ask(&fx, "room", "!swap_model main");
+	g_assert_cmpstr(ask(&fx, "room", "five"), ==, "answer from opus");
+	fx_clear(&fx);
+}
+
+/*
+ * A session's preview is cut between characters: fifty-one of three bytes
+ * each used to end on a third of one, which is no UTF-8 for the store or
+ * the dashboard that read it.
+ */
+static void
+test_preview_is_whole_characters(void)
+{
+	Fx fx = { 0 };
+	g_autoptr(GString) text = g_string_new("a");
+	GList *sessions;
+	const gchar *preview;
+	guint i;
+
+	for (i = 0; i < 200; i++)
+		g_string_append(text, "\xe6\xbc\xa2");
+
+	fx_init(&fx, FLAT_AI);
+	ask(&fx, "room", text->str);
+	sessions = lc_session_manager_list_sessions(
+		lc_app_get_session_manager(fx.app));
+	g_assert_nonnull(sessions);
+	preview = lc_session_get_prompt_preview(LC_SESSION(sessions->data));
+	g_assert_nonnull(preview);
+	g_assert_cmpuint(strlen(preview), >, 10);
+	g_assert_true(g_utf8_validate(preview, -1, NULL));
+	g_list_free(sessions);
+	fx_clear(&fx);
+}
+
+/* ── Cron overlap ────────────────────────────────────────────────── */
+
+static guint
+count_lines(const gchar *dir, const gchar *name)
+{
+	g_autofree gchar *path = g_build_filename(dir, name, NULL);
+	g_autofree gchar *text = NULL;
+	guint n = 0;
+	const gchar *p;
+
+	if (!g_file_get_contents(path, &text, NULL, NULL))
+		return 0;
+	for (p = text; *p != '\0'; p++)
+		n += (*p == '\n');
+	return n;
+}
+
+/*
+ * Two shell jobs due every second, neither of which ends until it is let
+ * go.  The one with the default runs once; the one told 0 piles up, which
+ * is how the test knows the schedule came round.  Let go, the first runs
+ * again: a finished run frees its place.
+ */
+static void
+test_cron_does_not_overlap(void)
+{
+	Fx fx = { 0 };
+	g_autofree gchar *go = NULL;
+
+	fx_init(&fx, FLAT_AI
+		"cron:\n"
+		"  - name: single\n"
+		"    interval_seconds: 1\n"
+		"    command: 'd=$(dirname \"$CLAUDE_CODE_PATH\"); "
+		"echo run >> \"$d/single\"; "
+		"while [ -d \"$d\" ] && [ ! -e \"$d/go\" ]; do sleep 0.1; done'\n"
+		"  - name: many\n"
+		"    interval_seconds: 1\n"
+		"    max_concurrent: 0\n"
+		"    command: 'd=$(dirname \"$CLAUDE_CODE_PATH\"); "
+		"echo run >> \"$d/many\"; "
+		"while [ -d \"$d\" ] && [ ! -e \"$d/go\" ]; do sleep 0.1; done'\n");
+
+	PUMP_UNTIL(count_lines(fx.dir, "many") >= 3);
+	g_assert_cmpuint(count_lines(fx.dir, "single"), ==, 1);
+	g_assert_cmpuint(lc_cron_scheduler_get_running_count(
+		lc_app_get_cron_scheduler(fx.app), "single"), ==, 1);
+
+	go = g_build_filename(fx.dir, "go", NULL);
+	g_assert_true(g_file_set_contents(go, "", -1, NULL));
+	PUMP_UNTIL(count_lines(fx.dir, "single") >= 2);
+	fx_clear(&fx);
+}
+
+/* ── A reload while the agent is on a fallback ───────────────────── */
+
+typedef struct {
+	GSocketConnection *accepted;
+	GDataInputStream  *input;
+	GCancellable      *cancellable;
+	GPtrArray         *states;   /* each agent.failover's state */
+} Wire;
+
+static void wire_read(Wire *wire);
+
+static void
+wire_on_line(GObject *source, GAsyncResult *result, gpointer user_data)
+{
+	Wire *wire = user_data;
+	g_autofree gchar *line = NULL;
+	g_autoptr(JsonParser) parser = NULL;
+	JsonObject *frame;
+
+	line = g_data_input_stream_read_line_finish(
+		G_DATA_INPUT_STREAM(source), result, NULL, NULL);
+	if (line == NULL)
+		return;
+
+	parser = json_parser_new();
+	g_assert_true(json_parser_load_from_data(parser, line, -1, NULL));
+	frame = json_node_get_object(json_parser_get_root(parser));
+	if (g_strcmp0(json_object_get_string_member(frame, "kind"),
+	              "agent.failover") == 0)
+		g_ptr_array_add(wire->states, g_strdup(
+			json_object_get_string_member(
+				json_object_get_object_member(frame, "payload"),
+				"state")));
+	wire_read(wire);
+}
+
+static void
+wire_read(Wire *wire)
+{
+	g_data_input_stream_read_line_async(wire->input, G_PRIORITY_DEFAULT,
+		wire->cancellable, wire_on_line, wire);
+}
+
+static gboolean
+wire_on_incoming(GSocketService *service, GSocketConnection *connection,
+                 GObject *source, gpointer user_data)
+{
+	Wire *wire = user_data;
+
+	(void)service;
+	(void)source;
+	wire->accepted = g_object_ref(connection);
+	wire->input = g_data_input_stream_new(
+		g_io_stream_get_input_stream(G_IO_STREAM(connection)));
+	wire_read(wire);
+	return TRUE;
+}
+
+static const gchar *
+last_state(Wire *wire)
+{
+	return wire->states->len > 0
+		? g_ptr_array_index(wire->states, wire->states->len - 1) : NULL;
+}
+
+/*
+ * The agent is on its fallback, another CLI, when config.yaml is saved.
+ * The new list starts on the primary, so the session goes back to it, and
+ * the daemon that was told "fallback" is told "primary".  The flat
+ * ai.provider form, which names no default provider and so had nothing to
+ * put the session back.
+ */
+static void
+test_reload_on_a_fallback(void)
+{
+	Fx fx = { 0 };
+	Wire wire = { 0 };
+	g_autoptr(GSocketService) service = NULL;
+	g_autoptr(GSocketAddress) address = NULL;
+	g_autoptr(LcClawtillaChannel) link = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *socket_path = NULL;
+	g_autofree gchar *limited = NULL;
+
+#define FALLBACK_AI \
+	FLAT_AI \
+	"  fallbacks:\n" \
+	"    - provider: grok-build\n" \
+	"      model: grok-4.7\n"
+
+	fx_init(&fx, FALLBACK_AI);
+	write_script(fx.dir, "grok", "GROK_PATH",
+		"#!/bin/sh\n"
+		"cat > /dev/null\n"
+		"echo '{\"text\":\"answer from grok\",\"sessionId\":\"g\","
+		"\"stopReason\":\"end_turn\"}'\n");
+
+	socket_path = g_build_filename(fx.dir, "agents.sock", NULL);
+	wire.states = g_ptr_array_new_with_free_func(g_free);
+	wire.cancellable = g_cancellable_new();
+	service = g_socket_service_new();
+	address = g_unix_socket_address_new(socket_path);
+	g_assert_true(g_socket_listener_add_address(G_SOCKET_LISTENER(service),
+		address, G_SOCKET_TYPE_STREAM, G_SOCKET_PROTOCOL_DEFAULT, NULL,
+		NULL, &error));
+	g_assert_no_error(error);
+	g_signal_connect(service, "incoming", G_CALLBACK(wire_on_incoming),
+	                 &wire);
+	g_socket_service_start(service);
+	link = lc_clawtilla_channel_new(socket_path, "chief");
+	g_assert_true(lc_channel_manager_register(
+		lc_app_get_channel_manager(fx.app), LC_CHANNEL(link)));
+	lc_channel_connect_async(LC_CHANNEL(link), NULL, NULL, NULL);
+	PUMP_UNTIL(wire.accepted != NULL &&
+	           lc_channel_is_connected(LC_CHANNEL(link)));
+
+	limited = g_build_filename(fx.dir, "limited", NULL);
+	g_assert_true(g_file_set_contents(limited, "", -1, NULL));
+	g_assert_cmpstr(ask(&fx, "room", "one"), ==, "answer from grok");
+	PUMP_UNTIL(g_strcmp0(last_state(&wire), "fallback") == 0);
+
+	/* The limit lifts, though the old list would hold it an hour. */
+	g_assert_cmpint(g_unlink(limited), ==, 0);
+	write_config(&fx, FALLBACK_AI "heartbeat:\n  enabled: false\n");
+	PUMP_UNTIL(g_strcmp0(last_state(&wire), "primary") == 0);
+	g_assert_cmpstr(ask(&fx, "room", "two"), ==, "answer from opus");
+
+	/* And with the list taken out altogether. */
+	g_assert_true(g_file_set_contents(limited, "", -1, NULL));
+	g_assert_cmpstr(ask(&fx, "room", "three"), ==, "answer from grok");
+	PUMP_UNTIL(g_strcmp0(last_state(&wire), "fallback") == 0);
+	g_assert_cmpint(g_unlink(limited), ==, 0);
+	write_config(&fx, FLAT_AI);
+	PUMP_UNTIL(g_strcmp0(last_state(&wire), "primary") == 0);
+	g_assert_cmpstr(ask(&fx, "room", "four"), ==, "answer from opus");
+
+	lc_channel_manager_unregister(lc_app_get_channel_manager(fx.app),
+	                              "clawtilla");
+	g_cancellable_cancel(wire.cancellable);
+	g_socket_service_stop(service);
+	fx_clear(&fx);
+	while (g_main_context_iteration(NULL, FALSE))
+		;
+	g_clear_object(&wire.input);
+	g_clear_object(&wire.accepted);
+	g_clear_object(&wire.cancellable);
+	g_ptr_array_unref(wire.states);
+}
+
+int
+main(int argc, char *argv[])
+{
+	g_autofree gchar *home = NULL;
+	g_autofree gchar *cmd = NULL;
+	gint ret;
+
+	home = g_dir_make_tmp("lc-turns-home-XXXXXX", NULL);
+	/* Before g_test_init(): GLib caches these on first use. */
+	g_setenv("HOME", home, TRUE);
+	g_setenv("XDG_CONFIG_HOME", home, TRUE);
+	g_setenv("XDG_DATA_HOME", home, TRUE);
+	g_setenv("XDG_STATE_HOME", home, TRUE);
+	g_setenv("XDG_CACHE_HOME", home, TRUE);
+
+	g_test_init(&argc, &argv, NULL);
+	/* A refused turn and a reload both log at WARNING. */
+	g_log_set_always_fatal(G_LOG_FATAL_MASK | G_LOG_LEVEL_CRITICAL);
+
+	g_test_add_func("/app-turns/usage/silent-turn",
+	                test_usage_of_a_silent_turn);
+	g_test_add_func("/app-turns/usage/cron-turn",
+	                test_usage_of_a_cron_turn);
+	g_test_add_func("/app-turns/budget/refuses-a-turn",
+	                test_budget_refuses_a_turn);
+	g_test_add_func("/app-turns/swap-model/stays", test_swap_model_stays);
+	g_test_add_func("/app-turns/session/preview-is-whole-characters",
+	                test_preview_is_whole_characters);
+	g_test_add_func("/app-turns/cron/does-not-overlap",
+	                test_cron_does_not_overlap);
+	g_test_add_func("/app-turns/failover/reload-goes-back",
+	                test_reload_on_a_fallback);
+	ret = g_test_run();
+
+	cmd = g_strdup_printf("rm -rf '%s'", home);
+	if (system(cmd) != 0)
+		g_warning("could not remove %s", home);
+	return ret;
+}
