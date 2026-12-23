@@ -16,6 +16,7 @@
  */
 
 #include "libreclaw.h"
+#include <ai-glib.h>
 
 /* ================================================================= */
 /* Built-in table                                                     */
@@ -36,8 +37,67 @@ test_builtin_prices_present(void)
 
     /* Config aliases resolve too — the router reports these. */
     g_assert_true(lc_model_price_table_lookup(t, "haiku", &in, &out, NULL));
-    g_assert_cmpfloat(in, ==, 1.00);
-    g_assert_cmpfloat(out, ==, 5.00);
+    g_assert_cmpfloat(in, ==, 0.10);
+    g_assert_cmpfloat(out, ==, 0.50);
+}
+
+/*
+ * Every model ai-glib lists for Claude Code has a price: one without is
+ * reported as "not priced", and a turn on it counts for nothing in the
+ * routing estimate.  The list is ai-glib's, so a new model fails here
+ * instead of being forgotten.  An alias costs what its newest model does.
+ */
+static void
+on_models(GObject *source, GAsyncResult *result, gpointer user_data)
+{
+    GList **models = user_data;
+    g_autoptr(GError) error = NULL;
+
+    *models = ai_provider_list_models_finish(AI_PROVIDER(source), result,
+                                             &error);
+    g_assert_no_error(error);
+}
+
+static void
+test_builtin_prices_cover_claude_code(void)
+{
+    static const gchar *const newest[][2] = {
+        { "fable",  "claude-fable-5-2" },
+        { "opus",   "claude-opus-5-6" },
+        { "sonnet", "claude-sonnet-5-6" },
+        { "haiku",  "claude-haiku-5-5" }
+    };
+    g_autoptr(LcModelPriceTable) t = lc_model_price_table_new();
+    g_autoptr(AiClaudeCodeClient) client = ai_claude_code_client_new();
+    GList *models = NULL;
+    GList *l;
+    gint64 start = g_get_monotonic_time();
+    guint i;
+
+    ai_provider_list_models_async(AI_PROVIDER(client), NULL, on_models,
+                                  &models);
+    while (models == NULL &&
+           g_get_monotonic_time() - start < 10 * G_USEC_PER_SEC)
+        g_main_context_iteration(NULL, FALSE);
+    g_assert_nonnull(models);
+
+    for (l = models; l != NULL; l = l->next) {
+        if (!lc_model_price_table_is_priced(t, l->data))
+            g_error("%s has no price", (const gchar *)l->data);
+    }
+    g_list_free_full(models, g_free);
+
+    for (i = 0; i < G_N_ELEMENTS(newest); i++) {
+        gdouble in = 0, out = 0, alias_in = 1, alias_out = 1;
+
+        g_assert_true(lc_model_price_table_lookup(t, newest[i][0],
+                                                  &alias_in, &alias_out,
+                                                  NULL));
+        g_assert_true(lc_model_price_table_lookup(t, newest[i][1],
+                                                  &in, &out, NULL));
+        g_assert_cmpfloat(alias_in, ==, in);
+        g_assert_cmpfloat(alias_out, ==, out);
+    }
 }
 
 static void
@@ -79,11 +139,11 @@ test_cost_basic(void)
                                               1000000, 1000000);
     g_assert_cmpint(micros, ==, 30000000);
 
-    /* 1000 in + 500 out on haiku:
+    /* 1000 in + 500 out on Haiku 4.5:
      *   1000/1e6 * 1.00  = 0.001
      *    500/1e6 * 5.00  = 0.0025
      *   total $0.0035    = 3500 micro-dollars */
-    micros = lc_model_price_table_cost_micros(t, "haiku", 1000, 500);
+    micros = lc_model_price_table_cost_micros(t, "claude-haiku-4-5", 1000, 500);
     g_assert_cmpint(micros, ==, 3500);
 }
 
@@ -94,12 +154,12 @@ test_cost_rounds_to_nearest_micro(void)
     g_autoptr(LcModelPriceTable) t = lc_model_price_table_new();
     gint64 micros;
 
-    /* 1 input token on haiku ($1/Mtok) = $0.000001 = exactly 1 micro. */
-    micros = lc_model_price_table_cost_micros(t, "haiku", 1, 0);
+    /* 1 input token on Haiku 4.5 ($1/Mtok) = $0.000001 = exactly 1 micro. */
+    micros = lc_model_price_table_cost_micros(t, "claude-haiku-4-5", 1, 0);
     g_assert_cmpint(micros, ==, 1);
 
-    /* 1 output token on haiku ($5/Mtok) = $0.000005 = 5 micros. */
-    micros = lc_model_price_table_cost_micros(t, "haiku", 0, 1);
+    /* 1 output token on Haiku 4.5 ($5/Mtok) = $0.000005 = 5 micros. */
+    micros = lc_model_price_table_cost_micros(t, "claude-haiku-4-5", 0, 1);
     g_assert_cmpint(micros, ==, 5);
 }
 
@@ -516,6 +576,8 @@ main(int argc, char *argv[])
 
     g_test_add_func("/model-price/builtin-present",
                     test_builtin_prices_present);
+    g_test_add_func("/model-price/builtin-covers-claude-code",
+                    test_builtin_prices_cover_claude_code);
     g_test_add_func("/model-price/lookup-case-insensitive",
                     test_lookup_is_case_insensitive);
     g_test_add_func("/model-price/lookup-unknown",

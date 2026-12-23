@@ -1075,12 +1075,32 @@ token_usage_holds_cli_total(
     return row->cost_usd_micros != estimate;
 }
 
+/*
+ * The prices the old rows were estimated with.  A row is known for an
+ * estimate by its cost matching the table, and these names have changed
+ * price since (VENTURE #930): with today's, every old estimate reads as
+ * a provider's running total and is restated as one.
+ */
+static LcModelPriceTable *
+token_usage_legacy_prices(void)
+{
+    LcModelPriceTable *prices = lc_model_price_table_new();
+
+    lc_model_price_table_set(prices, "fable",           10.0, 50.0, FALSE);
+    lc_model_price_table_set(prices, "opus",             5.0, 25.0, FALSE);
+    lc_model_price_table_set(prices, "sonnet",           3.0, 15.0, FALSE);
+    lc_model_price_table_set(prices, "haiku",            1.0,  5.0, FALSE);
+    lc_model_price_table_set(prices, "claude-sonnet-5",  3.0, 15.0, FALSE);
+
+    return prices;
+}
+
 void
 lc_db_token_usage_restate_totals(
     GPtrArray  *rows,
     GHashTable *cli_sessions
 ){
-    g_autoptr(LcModelPriceTable) prices = lc_model_price_table_new();
+    g_autoptr(LcModelPriceTable) prices = token_usage_legacy_prices();
     g_autoptr(GHashTable) last = g_hash_table_new(g_str_hash, g_str_equal);
     GHashTableIter iter;
     gpointer       key;

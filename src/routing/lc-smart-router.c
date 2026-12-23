@@ -100,30 +100,39 @@ typedef struct {
  * USD per-million-token pricing for the model aliases used in config
  * (the alias resolves to the current GA model in Claude Code).  Values
  * track Anthropic's published pricing — see
- *   https://platform.claude.com/docs/en/about-claude/models/overview
+ *   https://platform.claude.com/docs/en/about-claude/pricing
  *
  * Current GA tiers:
- *   fable  (claude-fable-5)   $10 / $50
- *   opus   (claude-opus-5)    $5  / $25
- *   sonnet (claude-sonnet-5)  $3  / $15
- *   haiku  (claude-haiku-4-5) $1  / $5
+ *   fable  (claude-fable-5-2)  $8    / $40
+ *   opus   (claude-opus-5-6)   $4    / $20
+ *   sonnet (claude-sonnet-5-6) $2    / $10
+ *   haiku  (claude-haiku-5-5)  $0.10 / $0.50
  *
  * Both bare aliases and the dated model IDs are listed so the table
  * matches whether routing is fed the config alias or a fully resolved
  * model string.  Unknown models fall through to 0.0 (treated as free).
  */
 static const ModelPrice MODEL_PRICES[] = {
-    /* aliases (as written in config) */
-    { "fable",   10.00, 50.00 },
-    { "opus",     5.00, 25.00 },
-    { "sonnet",   3.00, 15.00 },
-    { "haiku",    1.00,  5.00 },
-    /* current dated model IDs */
+    /* aliases (as written in config), at the newest model of the tier */
+    { "fable",    8.00, 40.00 },
+    { "opus",     4.00, 20.00 },
+    { "sonnet",   2.00, 10.00 },
+    { "haiku",    0.10,  0.50 },
+    /* current model IDs */
+    { "claude-fable-5-2",           8.00, 40.00 },
+    { "claude-fable-5-1",          10.00, 50.00 },
     { "claude-fable-5",            10.00, 50.00 },
+    { "claude-opus-5-6",            4.00, 20.00 },
+    { "claude-opus-5-5",            4.00, 20.00 },
     { "claude-opus-5",              5.00, 25.00 },
-    { "claude-sonnet-5",            3.00, 15.00 },
-    { "claude-haiku-4-5",          1.00,  5.00 },
-    { "claude-haiku-4-5-20251001", 1.00,  5.00 },
+    { "claude-sonnet-5-6",          2.00, 10.00 },
+    { "claude-sonnet-5-5",          2.00, 10.00 },
+    { "claude-sonnet-5",            2.00, 10.00 },
+    /* five times this for a prompt over 100,000 tokens, which a
+     * per-turn total cannot show: an estimate from below */
+    { "claude-haiku-5-5",           0.10,  0.50 },
+    { "claude-haiku-4-5",           1.00,  5.00 },
+    { "claude-haiku-4-5-20251001",  1.00,  5.00 },
     /* still-available legacy tiers */
     { "claude-opus-4-8",           5.00, 25.00 },
     { "claude-opus-4-7",           5.00, 25.00 },

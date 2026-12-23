@@ -378,22 +378,29 @@ so they follow new releases without a config change:
 
 | Model String | Description                          | Currently resolves to |
 |--------------+--------------------------------------+-----------------------|
-| ="fable"=    | Claude Fable (most capable)          | claude-fable-5        |
-| ="opus"=     | Claude Opus (flagship)               | claude-opus-5         |
-| ="sonnet"=   | Claude Sonnet (balanced)             | claude-sonnet-5       |
-| ="haiku"=    | Claude Haiku (fastest, cheapest)     | claude-haiku-4-5      |
+| ="fable"=    | Claude Fable (most capable)          | claude-fable-5-2      |
+| ="opus"=     | Claude Opus (flagship)               | claude-opus-5-6       |
+| ="sonnet"=   | Claude Sonnet (balanced)             | claude-sonnet-5-6     |
+| ="haiku"=    | Claude Haiku (fastest, cheapest)     | claude-haiku-5-5      |
 
 Full model IDs --- use these to *pin* a generation:
 
-| Model String        | Description                     |
-|---------------------+---------------------------------|
-| ="claude-fable-5"=  | Claude Fable 5 (most capable)   |
-| ="claude-opus-5"=   | Claude Opus 5                   |
-| ="claude-sonnet-5"= | Claude Sonnet 5                 |
+| Model String          | Description                       |
+|-----------------------+-----------------------------------|
+| ="claude-fable-5-2"=  | Claude Fable 5.2 (most capable)   |
+| ="claude-fable-5-1"=  | Claude Fable 5.1                  |
+| ="claude-fable-5"=    | Claude Fable 5                    |
+| ="claude-opus-5-6"=   | Claude Opus 5.6                   |
+| ="claude-opus-5-5"=   | Claude Opus 5.5                   |
+| ="claude-opus-5"=     | Claude Opus 5                     |
+| ="claude-sonnet-5-6"= | Claude Sonnet 5.6                 |
+| ="claude-sonnet-5-5"= | Claude Sonnet 5.5                 |
+| ="claude-sonnet-5"=   | Claude Sonnet 5                   |
+| ="claude-haiku-5-5"=  | Claude Haiku 5.5                  |
 
-The Claude 5 family has a 1M-token context window as both the default and
-the maximum, so there is no =[1m]= suffix to append (no such variant
-exists). There is no Haiku 5; ="haiku"= stays on Haiku 4.5.
+The Claude 5 generation has a 1M-token context window by default, so there is no =[1m]= suffix to append. Which model an alias means
+is the installed =claude='s decision: an older CLI resolves it to an older
+model.
 
 **** Claude Code via tmux (=provider: "claude-code-tmux"=)
 Same model strings as =claude-code= (both the floating aliases and the full
