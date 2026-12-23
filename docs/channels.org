@@ -380,12 +380,12 @@ channels:
 |--------------------------+---------+------------------+-------------------+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | =enabled=                | boolean | no               | =false=           | Enable the email channel                                                                                                                                                                                   |
 | =imap_host=              | string  | yes (if enabled) | ---               | IMAP server hostname                                                                                                                                                                                       |
-| =imap_port=              | integer | no               | =993=             | IMAP server port                                                                                                                                                                                           |
+| =imap_port=              | integer | no               | =993=             | IMAP server port. =993= is TLS from the first byte; any other port must offer STARTTLS. See [[#email-tls][TLS]] |
 | =imap_credentials_file=  | string  | yes (if enabled) | ---               | Path to IMAP credentials JSON                                                                                                                                                                              |
 | =folders=                | list    | no               | =["INBOX"]=       | IMAP folders to monitor                                                                                                                                                                                    |
 | =poll_interval_seconds=  | integer | no               | =30=              | Polling interval for folders                                                                                                                                                                               |
 | =smtp_host=              | string  | yes (if enabled) | ---               | SMTP server hostname                                                                                                                                                                                       |
-| =smtp_port=              | integer | no               | =587=             | SMTP server port                                                                                                                                                                                           |
+| =smtp_port=              | integer | no               | =587=             | SMTP server port. =465= is TLS from the first byte; any other port must offer STARTTLS. See [[#email-tls][TLS]] |
 | =smtp_credentials_file=  | string  | yes (if enabled) | ---               | Path to SMTP credentials JSON                                                                                                                                                                              |
 | =from_address=           | string  | yes (if enabled) | ---               | Email address to send from                                                                                                                                                                                 |
 | =reply_mode=             | string  | no               | =reply-to-sender= | How to route AI responses: =off=, =reply-to-sender=, =fixed-address=                                                                                                                                       |
@@ -415,6 +415,23 @@ channels:
 5. *Attachments*: Email attachments are downloaded and saved to the configured =attachment_dir= (relative to the workspace).
 
 6. *Thread replies* (when =thread_replies: true=): The channel fetches the original email body alongside the headers. When replying, the subject is prefixed with "Re:" (unless already present), the original body is quoted below the AI response with a separator line, and the outgoing email includes =In-Reply-To= and =References= headers pointing to the original =Message-ID=. This lets mail clients (Thunderbird, Apple Mail, Gmail, etc.) group messages into conversations.
+
+*** TLS
+:PROPERTIES:
+:CUSTOM_ID: email-tls
+:END:
+
+Since 0.47.0 (VENTURE #997).  A password goes to a mail server only over TLS, and only after the server's certificate was checked: it leads to a certificate authority in the system's trust store, is in date, and names =imap_host= or =smtp_host=.  A server that offers no TLS, or whose certificate does not check, is refused before the login, and the error says which of the two it was.
+
+- Port 993 (IMAP) and 465 (SMTP) are TLS from the first byte.  Every other port starts plain and must accept STARTTLS.
+- The exception is a loopback host, written as =localhost= or as a loopback address: its certificate is not checked, and on a port other than 143 and 587 it needs no TLS.  That is what a bridge or a tunnel on the same machine needs.
+- A server with a certificate of a private authority needs that authority in the system's trust store.  On Fedora: the file in =/etc/pki/ca-trust/source/anchors/=, then =update-ca-trust=.
+- A server on another machine that has no TLS at all is reached through a tunnel to a loopback port.
+
+*** When the server cannot be reached
+Since 0.47.0 (VENTURE #1001) the channel reports itself connected once it has logged in to the IMAP server, not before.  While a login fails --- a wrong password, an unreadable credentials file, no server --- the channel is not connected, a warning in the log gives the reason (once for each different reason), and it tries again every =poll_interval_seconds=.  The credentials files are read at each attempt, so correcting one needs no restart.
+
+Replies are sent one at a time, in order, on a worker thread (VENTURE #1000): a slow SMTP server delays the mail and nothing else.  One connect, read or write waits 30 seconds at most.  A disconnect completes once the replies already handed over have been sent.
 
 *** Sender authentication
 :PROPERTIES:
