@@ -24,10 +24,10 @@ podomation:
       # Declare a pod bound to the lc_event module
       pod lc = lc_event->new();
 
-      # Alert when a provider goes unhealthy
-      lc->on_provider_unhealthy
+      # Alert when a channel reports an error
+      lc->on_channel_error
           => lc_event->send_message("matrix", "!ops:example.com",
-                 "Provider {event->provider} is UNHEALTHY");
+                 "{event->channel_id}: {event->error}");
 #+end_src
 
 That's it. Restart libreclaw and the rule is live.
@@ -69,9 +69,9 @@ lc->on_message_failed
 Use ={event->field}= in handler arguments to reference event payload fields:
 
 #+begin_example
-lc->on_provider_unhealthy
+lc->on_channel_error
     => lc_event->send_message("matrix", "!ops:example.com",
-           "Provider {event->provider} is UNHEALTHY");
+           "{event->channel_id}: {event->error}");
 #+end_example
 
 Environment variables use =${VAR_NAME}=:
@@ -137,6 +137,8 @@ These events are emitted by the =lc_event= module when the corresponding librecl
 A rule's own =send_message= and =send_notice= raise neither event. Otherwise a rule answering =on_message_failed= with a notice to a room that is down would fail, report the failure, and send another notice, for ever.
 
 *** Provider Health
+/libreclaw does not emit these./ It keeps no provider health (VENTURE #1002), so a rule on them never fires unless the embedding program owns an =LcProviderHealth= and forwards its signal. What a conversation does when its backend refuses is =ai.fallbacks=. For the same reason =dump_providers= has nothing to list and =reset_provider= nothing to reset.
+
 | Event                   | Payload                            | Description                      |
 |-------------------------+------------------------------------+----------------------------------|
 | =on_provider_healthy=   | =provider=                         | Provider recovered to HEALTHY    |
@@ -157,6 +159,8 @@ A rule's own =send_message= and =send_notice= raise neither event. Otherwise a r
 | =on_channel_error=        | =channel_id=, =error= | Channel error occurred |
 
 *** System Events
+=on_hook_error=, =on_loop_detected=, =on_queue_overflow=, =on_dlq_exhausted= and =on_dlq_retry= are not emitted by libreclaw (VENTURE #1002); a rule on one of them never fires. =on_budget_exceeded= is emitted when a turn has taken its channel or room past the limit; from then until midnight that channel or room runs no further turn. =on_cron_fired= is emitted for every run that starts, and not for one skipped because the job is still running (Since 0.47.0; before, a rule on it was never called).
+
 | Event                | Payload                                                        | Description                   |
 |----------------------+----------------------------------------------------------------+-------------------------------|
 | =on_config_reloaded= | =config_path=                                                  | Configuration hot-reloaded    |
@@ -235,14 +239,14 @@ podomation:
     pods: |
       pod lc = lc_event->new();
 
-      # Provider health alerts
-      lc->on_provider_unhealthy
+      # Channel alerts
+      lc->on_channel_disconnected
           => lc_event->send_message("matrix", "!ops:example.com",
-                 "Provider {event->provider} is UNHEALTHY");
+                 "{event->channel_id} disconnected");
 
-      lc->on_provider_healthy
+      lc->on_channel_connected
           => lc_event->send_message("matrix", "!ops:example.com",
-                 "Provider {event->provider} recovered");
+                 "{event->channel_id} connected");
 
       # Delivery failure logging
       lc->on_message_failed

@@ -28,6 +28,10 @@ G_DECLARE_FINAL_TYPE(LcProviderHealth, lc_provider_health, LC, PROVIDER_HEALTH, 
  *
  * Creates a new provider health tracker.
  *
+ * A building block, not a service: #LcApp does not construct one, and
+ * lc_app_get_provider_health() answers %NULL (VENTURE #1002).  A host
+ * that wants it owns the tracker and records its own requests.
+ *
  * Returns: (transfer full): a new #LcProviderHealth
  */
 LcProviderHealth *

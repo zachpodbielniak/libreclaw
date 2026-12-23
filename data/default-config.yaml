@@ -1655,21 +1655,13 @@ session:
 # ignored (VENTURE #802).
 
 # ──────────────────────────────────────────────────────────
-# Provider Health Tracking
+# A backend that stops answering
 # ──────────────────────────────────────────────────────────
 #
-# Monitors AI provider reliability with a circuit breaker
-# state machine: HEALTHY → DEGRADED → UNHEALTHY → cooldown.
-# When a provider goes UNHEALTHY, it is blocked from receiving
-# requests until the cooldown period expires, then allowed a
-# single probe request. A success resets to HEALTHY.
-#
-# Signals:
-#   "status-changed" - emitted when a provider transitions
-#
-# provider_health:
-#   failure_threshold: 5           # consecutive failures to mark UNHEALTHY
-#   cooldown_seconds: 60           # seconds to wait before probing again
+# What a conversation does when its backend refuses is
+# `ai.fallbacks`, above.  A `provider_health:` section that older
+# versions of this file described configures nothing and is
+# ignored (VENTURE #1002).
 
 # ──────────────────────────────────────────────────────────
 # Session Backpressure
@@ -1688,20 +1680,13 @@ session:
 #   max_parked: 0                  # parked conversations; 0 = unlimited
 
 # ──────────────────────────────────────────────────────────
-# Loop Detection
+# Repeated messages
 # ──────────────────────────────────────────────────────────
 #
-# Detects when the same message content is sent repeatedly
-# within a sliding time window (e.g. from recursive triggers,
-# webhook loops, or misbehaving integrations). When triggered,
-# emits a "loop-detected" signal and subsequent duplicates are
-# flagged.
-#
-# Uses SHA-256 of (body + sender + room) for deduplication.
-#
-# loop_detection:
-#   window_seconds: 60             # sliding window size
-#   max_duplicates: 3              # duplicates allowed before flagging
+# libreclaw does not count repeated messages.  A `loop_detection:`
+# section that older versions of this file described configures
+# nothing and is ignored (VENTURE #1002).  What stops two bots
+# from answering each other on Matrix is `bot_users`.
 
 # ──────────────────────────────────────────────────────────
 # Cost Budget (Per-Channel / Per-Room Token Limits)
@@ -1740,18 +1725,13 @@ session:
 # ──────────────────────────────────────────────────────────
 #
 # Prevents cron jobs from overlapping with themselves. When a
-# job fires but max_concurrent instances are already running,
-# the new trigger is silently skipped. The running count is
-# tracked via job_started() / job_finished() calls.
-#
-# Global default for all cron jobs (override per-job with
-# max_concurrent on individual job entries):
+# job comes due while max_concurrent runs of it are still going,
+# that run is skipped. The default is 1, no overlap; 0 is
+# unlimited (Since 0.47.0; before, the key was read by nothing and
+# every run started). It is set on a job; there is no default for
+# all jobs to set, because `cron:` is a list.
 #
 # cron:
-#   default_max_concurrent: 1      # 1 = no overlap (default)
-#                                  # 0 = unlimited concurrent
-#
-# Per-job override:
 #   - name: "heavy-report"
 #     schedule: "0 */6 * * *"
 #     payload_kind: "ai_prompt"
@@ -1776,22 +1756,19 @@ session:
 #   on_response          - AI response generated (before delivery)
 #   on_message_delivered - Message successfully delivered
 #   on_message_failed    - Message delivery failed
-#   on_provider_healthy  - Provider recovered to HEALTHY
-#   on_provider_degraded - Provider entered DEGRADED state
-#   on_provider_unhealthy- Provider entered UNHEALTHY state
 #   on_session_created   - New session created
 #   on_session_destroyed - Session expired or removed
 #   on_channel_connected - Channel connected
 #   on_channel_disconnected - Channel disconnected
 #   on_channel_error     - Channel error occurred
 #   on_config_reloaded   - Configuration hot-reloaded
-#   on_hook_error        - Hook execution failed
 #   on_budget_exceeded   - Cost budget limit exceeded
-#   on_loop_detected     - Loop detection triggered
 #   on_cron_fired        - Cron job fired
-#   on_queue_overflow    - Session queue backpressure
-#   on_dlq_exhausted     - Dead letter exhausted retries
-#   on_dlq_retry         - Dead letter ready for retry
+#
+# The module also names on_provider_healthy, on_provider_degraded,
+# on_provider_unhealthy, on_hook_error, on_loop_detected,
+# on_queue_overflow, on_dlq_exhausted and on_dlq_retry, which
+# libreclaw never emits (VENTURE #1002).
 #
 # Handler actions (podomation → libreclaw):
 #   send_message         - Send message to a channel/room
@@ -1851,12 +1828,12 @@ session:
 #       lc->on_response where event->body == "CONFIDENTIAL"
 #           => lc_event->modify_message("[REDACTED]");
 #
-#       # --- Provider health monitoring ---
+#       # --- Channel monitoring ---
 #
-#       # Notify admin room when a provider goes unhealthy
-#       lc->on_provider_unhealthy
+#       # Notify admin room when a channel reports an error
+#       lc->on_channel_error
 #           => lc_event->send_message("matrix", "!ops:matrix.example.com",
-#                  "Provider {event->provider} is UNHEALTHY");
+#                  "{event->channel_id}: {event->error}");
 #
 #       # --- Session management ---
 #

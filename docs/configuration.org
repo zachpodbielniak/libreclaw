@@ -1827,6 +1827,7 @@ Cron: job 'nightly' will never run: 'Smarch' is not a month field, in '0 3 1 Sma
 | =template=              | string  | conditional | ---               | Report template with ={{placeholder}}= variables. Required when =payload_kind= is ="report"=. See Report Templates below.                                                     |
 | =enabled=               | boolean | no          | =true=            | Enable or disable this job.                                                                                                                                                   |
 | =model=                 | string  | no          | ---               | AI model to use for this job's session. Overrides the global =ai.model=. Useful for running routine checks on a cheaper model. Only applies to =ai_prompt= and =report= jobs. |
+| =max_concurrent=        | integer | no          | =1=               | How many runs of this job may be going at once. A run that comes due while that many are still going is skipped. =0= is unlimited; a negative value is =1=, with a warning. (Since 0.47.0; before, the key was read by nothing and every run started, VENTURE #1002.) |
 | =suppress_heartbeat_ok= | boolean | no          | =false=           | When =true=, responses that begin with =HEARTBEAT_OK= are logged but not forwarded to the output channel.                                                                     |
 | =output=                | mapping | no          | ---               | Optional output routing. If set, job results are sent to the specified channel.                                                                                               |
 | =output.channel=        | string  | no          | ---               | Channel ID to send results to (e.g., ="matrix"=, ="local"=). Required for output to work.                                                                                     |
@@ -2305,6 +2306,8 @@ The =lc_event= module is automatically registered by libreclaw. It implements bo
 | =on_dlq_exhausted=        | =message_id=, =channel=, =room=, =attempt_count=, =last_error= | Dead letter exhausted retries           |
 | =on_dlq_retry=            | =message_id=, =channel=, =room=, =attempt_count=               | Dead letter ready for retry             |
 
+libreclaw emits none of =on_provider_healthy=, =on_provider_degraded=, =on_provider_unhealthy=, =on_hook_error=, =on_loop_detected=, =on_queue_overflow=, =on_dlq_exhausted= and =on_dlq_retry= (VENTURE #1002): it keeps no provider health, does not count repeated messages and does not retry failed sends. A rule on one of them never fires.
+
 =on_message_delivered= and =on_message_failed= fire for every send's outcome, as the channel reports it (Since 0.45.0, VENTURE #840; they were never emitted before). A rule's own =send_message= / =send_notice= raises neither, so a failure rule cannot feed itself. See [[file:podomation.org][podomation.org]].
 
 *Handler actions* (actions DSL rules can invoke on libreclaw):
@@ -2338,9 +2341,9 @@ Then bind events to handlers:
 
 #+begin_example
 # Simple binding
-lc->on_provider_unhealthy
+lc->on_channel_error
     => lc_event->send_message("matrix", "!ops:example.com",
-           "Provider {event->provider} is UNHEALTHY");
+           "{event->channel_id}: {event->error}");
 
 # With where clause for filtering
 lc->on_message where event->sender == "spambot"
@@ -2372,10 +2375,10 @@ podomation:
       lc->on_message where event->sender == "spambot"
           => lc_event->block_message("Blocked sender");
 
-      # Notify admin room when a provider goes unhealthy
-      lc->on_provider_unhealthy
+      # Notify admin room when a channel reports an error
+      lc->on_channel_error
           => lc_event->send_message("matrix", "!ops:example.com",
-                 "Provider {event->provider} is UNHEALTHY");
+                 "{event->channel_id}: {event->error}");
 
       # Set default model for new sessions
       lc->on_session_created

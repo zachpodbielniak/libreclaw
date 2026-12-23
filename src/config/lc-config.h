@@ -1647,6 +1647,9 @@ guint lc_config_get_delivery_queue_ttl_hours(LcConfig *self);
  * marked UNHEALTHY. Read from "provider_health.failure_threshold".
  * Defaults to 5.
  *
+ * Deprecated: 0.47.0: nothing reads `provider_health`; see `ai.fallbacks`
+ *   for what a refused turn does (VENTURE #1002).
+ *
  * Returns: the failure threshold
  */
 guint lc_config_get_provider_health_failure_threshold(LcConfig *self);
@@ -1658,6 +1661,8 @@ guint lc_config_get_provider_health_failure_threshold(LcConfig *self);
  * Returns the cooldown period in seconds after a provider goes
  * UNHEALTHY before it can be retried. Read from
  * "provider_health.cooldown_seconds". Defaults to 60.
+ *
+ * Deprecated: 0.47.0: nothing reads `provider_health` (VENTURE #1002).
  *
  * Returns: the cooldown in seconds
  */
@@ -1761,6 +1766,8 @@ guint lc_config_get_session_fork_history(LcConfig *self);
  * detection. Read from "loop_detection.window_seconds". Defaults
  * to 60.
  *
+ * Deprecated: 0.47.0: nothing reads `loop_detection` (VENTURE #1002).
+ *
  * Returns: the window in seconds
  */
 guint lc_config_get_loop_detection_window_seconds(LcConfig *self);
@@ -1772,6 +1779,8 @@ guint lc_config_get_loop_detection_window_seconds(LcConfig *self);
  * Returns the maximum number of duplicate messages allowed within
  * the detection window before triggering. Read from
  * "loop_detection.max_duplicates". Defaults to 3.
+ *
+ * Deprecated: 0.47.0: nothing reads `loop_detection` (VENTURE #1002).
  *
  * Returns: the max duplicate count
  */
@@ -1786,6 +1795,10 @@ guint lc_config_get_loop_detection_max_duplicates(LcConfig *self);
  * Returns the default max_concurrent value for cron jobs that don't
  * specify their own. Read from "cron.default_max_concurrent".
  * Defaults to 1 (no overlap). Use 0 for unlimited.
+ *
+ * Deprecated: 0.47.0: `cron` is a list of jobs, so it has no member of
+ *   its own to read; `max_concurrent` on a job is what applies, through
+ *   lc_cron_job_get_max_concurrent() (VENTURE #1002).
  *
  * Returns: the default max concurrent
  */

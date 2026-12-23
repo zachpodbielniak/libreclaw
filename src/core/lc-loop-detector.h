@@ -30,6 +30,10 @@ G_DECLARE_FINAL_TYPE(LcLoopDetector, lc_loop_detector, LC, LOOP_DETECTOR, GObjec
  * room; if the same hash appears more than @max_duplicates times within
  * @window_seconds, the detector reports a loop.
  *
+ * A building block, not a service: #LcApp does not construct one and
+ * checks no message with it (VENTURE #1002).  A host that wants the check
+ * owns the detector and asks it.
+ *
  * Returns: (transfer full): a new #LcLoopDetector
  */
 LcLoopDetector *

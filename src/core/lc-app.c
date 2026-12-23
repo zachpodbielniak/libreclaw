@@ -5332,6 +5332,13 @@ lc_app_run(LcApp *self)
         }
     }
 
+    /*
+     * The cron scheduler, before podomation: it connects on_cron_fired to
+     * the scheduler there is when it starts, and that used to be none.
+     * Its jobs are added and started in step 9.
+     */
+    self->cron_scheduler = lc_cron_scheduler_new();
+
     /* ---- 7d. Set up podomation integration ----
      *
      * In embedded mode with a shared_pod_engine, we reuse the host's
@@ -5361,9 +5368,7 @@ lc_app_run(LcApp *self)
     g_signal_connect(self->channel_manager, "reaction-received",
                      G_CALLBACK(on_reaction_received), self);
 
-    /* ---- 9. Create and start cron scheduler ---- */
-    self->cron_scheduler = lc_cron_scheduler_new();
-
+    /* ---- 9. Fill and start the cron scheduler ---- */
     cron_jobs = lc_config_get_cron_jobs(self->config);
     if (cron_jobs != NULL) {
         guint i;
@@ -11513,6 +11518,7 @@ typedef struct {
     gchar    *out_thread;
     gboolean  suppress_heartbeat_ok;
     gchar    *model;       /* per-job model override, nullable */
+    gboolean  counted;     /* a cron run the scheduler counts as running */
 } CronFinishData;
 
 static CronFinishData *
@@ -11542,6 +11548,17 @@ cron_finish_data_free(CronFinishData *data)
 {
     if (data == NULL)
         return;
+
+    /*
+     * Every way a cron run can end frees this, so this is where the
+     * scheduler hears that the run is over.
+     */
+    if (data->counted) {
+        g_autoptr(LcApp) app = (LcApp *)g_weak_ref_get(&data->app_ref);
+
+        if (app != NULL && app->cron_scheduler != NULL)
+            lc_cron_scheduler_job_finished(app->cron_scheduler, data->name);
+    }
 
     g_weak_ref_clear(&data->app_ref);
     g_free(data->name);
@@ -12220,8 +12237,6 @@ on_cron_job_triggered(
     const gchar       *name;
     CronFinishData    *data;
 
-    (void)scheduler;
-
     kind    = lc_cron_job_get_payload_kind(job);
     payload = lc_cron_job_get_payload(job);
     name    = lc_cron_job_get_name(job);
@@ -12241,6 +12256,8 @@ on_cron_job_triggered(
         lc_cron_job_get_output_thread(job),
         lc_cron_job_get_suppress_heartbeat_ok(job)
     );
+    lc_cron_scheduler_job_started(scheduler, name);
+    data->counted = TRUE;
 
     if (kind == LC_CRON_PAYLOAD_SHELL_COMMAND) {
         /*

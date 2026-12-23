@@ -2982,6 +2982,25 @@ lc_config_get_cron_jobs(LcConfig *self)
                                       out_thread, suppress_ok,
                                       model_override);
             }
+
+            /*
+             * One run at a time unless the job says otherwise; 0 is no
+             * limit.  "cron" is a list, so there is no place in it for a
+             * default of the operator's own.
+             */
+            {
+                gint64 max_concurrent = 1;
+
+                if (yaml_mapping_has_member(entry, "max_concurrent"))
+                    max_concurrent = yaml_mapping_get_int_member(
+                        entry, "max_concurrent");
+                if (max_concurrent < 0) {
+                    g_warning("Cron '%s': max_concurrent is negative, "
+                              "using 1", name);
+                    max_concurrent = 1;
+                }
+                lc_cron_job_set_max_concurrent(job, (guint)max_concurrent);
+            }
             g_ptr_array_add(self->cron_jobs, job);
         }
     }
