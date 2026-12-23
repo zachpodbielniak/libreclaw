@@ -4096,7 +4096,8 @@ apply_config_reload(LcApp *self)
 
     /* ---- Sections that require restart ---- */
     g_warning("  Skipped (require restart): dashboard, "
-              "database, plugins, routing_mode, agent identity");
+              "database, plugins, routing_mode, agent identity, "
+              "skills directory");
 
     g_warning("Config hot-reload complete");
 }

@@ -1608,8 +1608,9 @@ test_config_reload_emits_signal(void)
  * test_config_reload_bad_yaml:
  *
  * If the file is overwritten with invalid YAML, lc_config_reload()
- * should return FALSE and set an error. The old config values should
- * be cleared (not partially loaded).
+ * should return FALSE and set an error, and the configuration in force
+ * should stay as it was: a file caught half-saved used to leave a daemon
+ * with no configuration at all until the next good one.
  */
 static void
 test_config_reload_bad_yaml(void)
@@ -1617,6 +1618,8 @@ test_config_reload_bad_yaml(void)
     g_autoptr(LcConfig) config = NULL;
     g_autoptr(GError)   error  = NULL;
     g_autofree gchar   *path   = NULL;
+    g_autofree gchar   *model  = NULL;
+    g_autofree gchar   *name   = NULL;
     gboolean            ret;
 
     ret = write_temp_config(&path, &error);
@@ -1627,6 +1630,11 @@ test_config_reload_bad_yaml(void)
     ret = lc_config_load_from_path(config, path, &error);
     g_assert_no_error(error);
     g_assert_true(ret);
+
+    model = g_strdup(lc_config_get_ai_model(config));
+    name  = g_strdup(lc_config_get_agent_name(config));
+    g_assert_nonnull(model);
+    g_assert_nonnull(name);
 
     reload_signal_count = 0;
     g_signal_connect(config, "config-reloaded",
@@ -1644,6 +1652,130 @@ test_config_reload_bad_yaml(void)
 
     /* Signal should NOT have been emitted */
     g_assert_cmpint(reload_signal_count, ==, 0);
+
+    /* Everything is still there, a lazily read section included. */
+    g_assert_cmpstr(lc_config_get_ai_model(config), ==, model);
+    g_assert_cmpstr(lc_config_get_agent_name(config), ==, name);
+    g_assert_cmpstr(lc_config_get_path(config), ==, path);
+
+    /* A document that is not a mapping is refused the same way. */
+    g_clear_error(&error);
+    g_assert_true(g_file_set_contents(path, "- one\n- two\n", -1, NULL));
+    g_assert_false(lc_config_reload(config, &error));
+    g_assert_nonnull(error);
+    g_assert_cmpstr(lc_config_get_ai_model(config), ==, model);
+
+    g_unlink(path);
+}
+
+/**
+ * test_config_reload_rereads_every_section:
+ *
+ * Nothing a getter worked out from the old file outlives it.  These
+ * sections are read once and kept, and a reload used to miss them: a user
+ * taken off an allowlist stayed on it for the life of the process.
+ */
+static void
+test_config_reload_rereads_every_section(void)
+{
+    static const gchar *before =
+        "agent:\n"
+        "  skills_dir: /one/skills\n"
+        "ai:\n"
+        "  subagent:\n"
+        "    command_allowed_users: [\"@old:example.org\"]\n"
+        "skills:\n"
+        "  command_allowed_users: [\"@old:example.org\"]\n"
+        "pricing:\n"
+        "  models:\n"
+        "    - model: some-model\n"
+        "      input_per_mtok: 1\n"
+        "      output_per_mtok: 2\n"
+        "cost_budget:\n"
+        "  matrix:\n"
+        "    daily_limit_tokens: 5\n"
+        "heartbeat:\n"
+        "  enabled: true\n"
+        "  schedule: \"0 0 * * * *\"\n";
+    g_autoptr(LcConfig) config = lc_config_new();
+    g_autoptr(GError)   error  = NULL;
+    g_autofree gchar   *path   = NULL;
+
+    g_assert_true(write_temp_config_str(before, &path, &error));
+    g_assert_true(lc_config_load_from_path(config, path, &error));
+    g_assert_no_error(error);
+
+    g_assert_nonnull(lc_config_get_subagent_command_allowed_users(config));
+    g_assert_nonnull(lc_config_get_skills_command_allowed_users(config));
+    g_assert_nonnull(lc_config_get_model_prices(config));
+    g_assert_nonnull(lc_config_get_budget_limits(config));
+    g_assert_cmpstr(lc_config_get_agent_skills_dir(config), ==,
+                    "/one/skills");
+    g_assert_cmpstr(lc_config_get_heartbeat_schedule(config), ==,
+                    "0 0 * * * *");
+
+    g_assert_true(g_file_set_contents(path,
+        "agent:\n  skills_dir: /two/skills\n", -1, NULL));
+    g_assert_true(lc_config_reload(config, &error));
+    g_assert_no_error(error);
+
+    g_assert_null(lc_config_get_subagent_command_allowed_users(config));
+    g_assert_null(lc_config_get_skills_command_allowed_users(config));
+    g_assert_null(lc_config_get_model_prices(config));
+    g_assert_null(lc_config_get_budget_limits(config));
+    g_assert_cmpstr(lc_config_get_agent_skills_dir(config), ==,
+                    "/two/skills");
+    g_assert_null(lc_config_get_heartbeat_schedule(config));
+
+    g_unlink(path);
+}
+
+/**
+ * test_config_cron_max_concurrent:
+ *
+ * One run of a job at a time unless it says otherwise, and a number that
+ * means nothing is the default rather than a very large one.
+ */
+static void
+test_config_cron_max_concurrent(void)
+{
+    static const gchar *yaml =
+        "cron:\n"
+        "  - name: unset\n"
+        "    interval_seconds: 60\n"
+        "    command: \"true\"\n"
+        "  - name: three\n"
+        "    interval_seconds: 60\n"
+        "    command: \"true\"\n"
+        "    max_concurrent: 3\n"
+        "  - name: unlimited\n"
+        "    interval_seconds: 60\n"
+        "    command: \"true\"\n"
+        "    max_concurrent: 0\n"
+        "  - name: negative\n"
+        "    interval_seconds: 60\n"
+        "    command: \"true\"\n"
+        "    max_concurrent: -2\n";
+    static const guint expected[] = { 1, 3, 0, 1 };
+    g_autoptr(LcConfig) config = lc_config_new();
+    g_autoptr(GError)   error  = NULL;
+    g_autofree gchar   *path   = NULL;
+    GLogLevelFlags      fatal;
+    GPtrArray          *jobs;
+    guint               i;
+
+    g_assert_true(write_temp_config_str(yaml, &path, &error));
+    g_assert_true(lc_config_load_from_path(config, path, &error));
+    g_assert_no_error(error);
+
+    fatal = g_log_set_always_fatal(G_LOG_FATAL_MASK);
+    jobs = lc_config_get_cron_jobs(config);
+    g_log_set_always_fatal(fatal);
+    g_assert_nonnull(jobs);
+    g_assert_cmpuint(jobs->len, ==, G_N_ELEMENTS(expected));
+    for (i = 0; i < jobs->len; i++)
+        g_assert_cmpuint(lc_cron_job_get_max_concurrent(
+            g_ptr_array_index(jobs, i)), ==, expected[i]);
 
     g_unlink(path);
 }
@@ -3679,6 +3811,10 @@ main(int argc, char *argv[])
                     test_config_reload_emits_signal);
     g_test_add_func("/config/reload-bad-yaml",
                     test_config_reload_bad_yaml);
+    g_test_add_func("/config/reload-rereads-every-section",
+                    test_config_reload_rereads_every_section);
+    g_test_add_func("/config/cron-max-concurrent",
+                    test_config_cron_max_concurrent);
     g_test_add_func("/config/reload-no-path",
                     test_config_reload_no_path);
     g_test_add_func("/config/session-manager-set-limits",

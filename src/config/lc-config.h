@@ -51,7 +51,8 @@ lc_config_get_path(LcConfig *self);
  *
  * Re-reads and re-parses the configuration file from the path that
  * was used in the most recent lc_config_load_from_path() call. On
- * success, emits the "config-reloaded" signal.
+ * success, emits the "config-reloaded" signal.  On failure nothing is
+ * emitted and the configuration stays exactly as it was (Since 0.47.0).
  *
  * Returns: %TRUE on success, %FALSE if an error occurred
  */
@@ -68,7 +69,10 @@ lc_config_reload(
  * @error: (nullable): return location for a #GError, or %NULL
  *
  * Parses the YAML configuration file at @path and populates all
- * sections of @self. Any previously loaded configuration is replaced.
+ * sections of @self. Any previously loaded configuration is replaced
+ * when the file can be read and parsed, every cached section with it,
+ * and kept whole when it cannot (Since 0.47.0).  Pointers returned by
+ * the (transfer none) getters are valid until the next successful load.
  *
  * Returns: %TRUE on success, %FALSE if an error occurred
  */

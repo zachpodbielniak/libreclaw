@@ -2198,6 +2198,8 @@ All guardian settings support hot-reload. When =config.yaml= is saved:
 - Per-room overrides and whitelist are refreshed
 - Newly enabled/disabled guardians are created or destroyed: a model guardian whose =enabled= goes false is dropped, one whose provider, model or timeout changes is rebuilt, and removing every constraint drops the constraint guardian (since 0.45.2, VENTURE #909; before, disabling or changing the model guardian needed a restart)
 
+A file that cannot be read or parsed changes nothing: the error is logged and the configuration in force stays, all of it (Since 0.47.0; before, a bad save left an empty configuration until the next good one, VENTURE #1001). A good one replaces every section, the =command_allowed_users= lists, =pricing= and =cost_budget= included. A lowered or raised limit applies to what was already used today.
+
 No restart required. Changes apply half a second after the save finishes: the daemon waits for the file to be quiet, reads it once whole, and applies every save, however close together (since 0.45.2, VENTURE #889; before, it read the file at the first change event, which an in-place writer sends with the file half written, and ignored every save for two seconds after a reload).
 
 *** Hook Point

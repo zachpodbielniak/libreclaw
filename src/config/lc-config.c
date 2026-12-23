@@ -190,13 +190,22 @@ parse_payload_kind(const gchar *str)
 /* GObject lifecycle                                                   */
 /* ------------------------------------------------------------------ */
 
+/*
+ * config_clear:
+ * @self: an #LcConfig
+ *
+ * Drops the parsed document and everything the getters have derived
+ * from it, and re-arms every lazily parsed section.  The one list, for
+ * a load and for dispose: they used to keep a copy each, and a member
+ * missing from the load's copy answered the old file's value for the
+ * life of the process after a reload that said it was complete --
+ * ai.subagent.command_allowed_users among them, so taking a user off it
+ * revoked nothing (VENTURE #1001).  A new cached member goes here.
+ */
 static void
-lc_config_dispose(GObject *object)
+config_clear(LcConfig *self)
 {
-    LcConfig *self = LC_CONFIG(object);
-
     g_clear_pointer(&self->root, yaml_mapping_unref);
-    g_clear_pointer(&self->config_path, g_free);
     g_clear_pointer(&self->agent_workspace, g_free);
     g_clear_pointer(&self->identity_files, g_strfreev);
     g_clear_pointer(&self->session_persist_dir, g_free);
@@ -204,19 +213,28 @@ lc_config_dispose(GObject *object)
     g_clear_pointer(&self->cron_jobs, g_ptr_array_unref);
     g_clear_pointer(&self->commands, g_ptr_array_unref);
     g_clear_pointer(&self->bang_passthrough_rooms, g_strfreev);
-    g_clear_pointer(&self->channel_string_list_cache, g_hash_table_unref);
+    self->bang_passthrough_parsed = FALSE;
+    if (self->channel_string_list_cache != NULL)
+        g_hash_table_remove_all(self->channel_string_list_cache);
     g_clear_pointer(&self->plugins_dirs, g_strfreev);
     g_clear_pointer(&self->session_allowed_users, g_strfreev);
+    self->session_allowed_parsed = FALSE;
     g_clear_pointer(&self->message_allowed_users, g_strfreev);
+    self->message_allowed_parsed = FALSE;
     g_clear_pointer(&self->subagent_allowed_users, g_strfreev);
+    self->subagent_allowed_parsed = FALSE;
     g_clear_pointer(&self->model_prices, g_ptr_array_unref);
+    self->model_prices_parsed = FALSE;
     g_clear_pointer(&self->budget_limits, g_ptr_array_unref);
+    self->budget_limits_parsed = FALSE;
     g_clear_pointer(&self->skills_allowed_users, g_strfreev);
+    self->skills_allowed_parsed = FALSE;
     g_clear_pointer(&self->ai_models, g_strfreev);
     g_clear_pointer(&self->ai_providers, g_ptr_array_unref);
-    g_clear_pointer(&self->agent_skills_dir, g_free);
+    self->ai_providers_parsed = FALSE;
     g_clear_pointer(&self->database_provider, g_free);
     g_clear_pointer(&self->database_credentials_file, g_free);
+    g_clear_pointer(&self->agent_skills_dir, g_free);
     g_clear_pointer(&self->heartbeat_file, g_free);
     g_clear_pointer(&self->heartbeat_prompt, g_free);
     g_clear_pointer(&self->heartbeat_out_channel, g_free);
@@ -224,22 +242,45 @@ lc_config_dispose(GObject *object)
     g_clear_pointer(&self->heartbeat_out_thread, g_free);
     g_clear_pointer(&self->heartbeat_model, g_free);
     g_clear_pointer(&self->heartbeat_schedule, g_free);
+    self->heartbeat_parsed = FALSE;
     g_clear_pointer(&self->room_configs, g_ptr_array_unref);
+    self->room_configs_parsed = FALSE;
     g_clear_pointer(&self->webhook_endpoints, g_ptr_array_unref);
+    self->webhook_endpoints_parsed = FALSE;
     g_clear_pointer(&self->routing_config, lc_routing_config_free);
+    self->routing_parsed = FALSE;
     g_clear_pointer(&self->guardian_config, lc_guardian_config_free);
+    self->guardian_parsed = FALSE;
     g_clear_pointer(&self->audio_config, lc_audio_config_free);
+    self->audio_config_parsed = FALSE;
     g_clear_pointer(&self->channel_audio_configs, g_hash_table_unref);
-    /* Cleared on reload but was missing here, so every config that
-     * parsed an attachments block leaked one of these. */
+    self->channel_audio_parsed = FALSE;
     g_clear_pointer(&self->attachments_config, lc_attachments_config_free);
+    self->attachments_config_parsed = FALSE;
     g_clear_pointer(&self->startup_notify, g_ptr_array_unref);
     g_clear_pointer(&self->api_bind_address, g_free);
     g_clear_pointer(&self->api_credentials_file, g_free);
     g_clear_pointer(&self->api_aliases, g_ptr_array_unref);
+    self->api_port    = 0;
+    self->api_enabled = FALSE;
+    self->api_parsed  = FALSE;
     g_clear_pointer(&self->bridge_bind_address, g_free);
     g_clear_pointer(&self->bridge_path, g_free);
     g_clear_pointer(&self->bridge_credentials_file, g_free);
+    self->bridge_port            = 0;
+    self->bridge_max_connections = 0;
+    self->bridge_enabled         = FALSE;
+    self->bridge_parsed          = FALSE;
+}
+
+static void
+lc_config_dispose(GObject *object)
+{
+    LcConfig *self = LC_CONFIG(object);
+
+    config_clear(self);
+    g_clear_pointer(&self->config_path, g_free);
+    g_clear_pointer(&self->channel_string_list_cache, g_hash_table_unref);
 
     G_OBJECT_CLASS(lc_config_parent_class)->dispose(object);
 }
@@ -358,7 +399,7 @@ lc_config_new(void)
  *
  * Parses the YAML configuration file at @path and stores the root
  * mapping for later accessor calls. Any previously loaded data is
- * replaced.
+ * replaced on success and kept, whole, on failure.
  *
  * Returns: %TRUE on success, %FALSE if an error occurred
  */
@@ -370,69 +411,19 @@ lc_config_load_from_path(
 ){
     g_autoptr(YamlParser)   parser   = NULL;
     g_autoptr(YamlDocument) document = NULL;
+    g_autofree gchar       *path_copy = NULL;
     YamlNode               *root_node;
     YamlMapping            *mapping;
 
     g_return_val_if_fail(LC_IS_CONFIG(self), FALSE);
     g_return_val_if_fail(path != NULL, FALSE);
 
-    /* clear any previous state */
-    g_clear_pointer(&self->root, yaml_mapping_unref);
-    g_clear_pointer(&self->config_path, g_free);
-    g_clear_pointer(&self->agent_workspace, g_free);
-    g_clear_pointer(&self->identity_files, g_strfreev);
-    g_clear_pointer(&self->session_persist_dir, g_free);
-    g_clear_pointer(&self->hooks, lc_hooks_free);
-    g_clear_pointer(&self->cron_jobs, g_ptr_array_unref);
-    g_clear_pointer(&self->commands, g_ptr_array_unref);
-    g_clear_pointer(&self->bang_passthrough_rooms, g_strfreev);
-    self->bang_passthrough_parsed = FALSE;
-    g_clear_pointer(&self->plugins_dirs, g_strfreev);
-    g_clear_pointer(&self->session_allowed_users, g_strfreev);
-    self->session_allowed_parsed = FALSE;
-    g_clear_pointer(&self->message_allowed_users, g_strfreev);
-    self->message_allowed_parsed = FALSE;
-    g_clear_pointer(&self->database_provider, g_free);
-    g_clear_pointer(&self->database_credentials_file, g_free);
-    g_clear_pointer(&self->heartbeat_file, g_free);
-    g_clear_pointer(&self->heartbeat_prompt, g_free);
-    g_clear_pointer(&self->heartbeat_out_channel, g_free);
-    g_clear_pointer(&self->heartbeat_out_room, g_free);
-    g_clear_pointer(&self->heartbeat_out_thread, g_free);
-    g_clear_pointer(&self->heartbeat_model, g_free);
-    self->heartbeat_parsed = FALSE;
-    g_clear_pointer(&self->room_configs, g_ptr_array_unref);
-    self->room_configs_parsed = FALSE;
-    g_clear_pointer(&self->webhook_endpoints, g_ptr_array_unref);
-    self->webhook_endpoints_parsed = FALSE;
-    g_clear_pointer(&self->ai_models, g_strfreev);
-    g_clear_pointer(&self->ai_providers, g_ptr_array_unref);
-    self->ai_providers_parsed = FALSE;
-    g_clear_pointer(&self->routing_config, lc_routing_config_free);
-    self->routing_parsed = FALSE;
-    g_clear_pointer(&self->guardian_config, lc_guardian_config_free);
-    self->guardian_parsed = FALSE;
-    g_clear_pointer(&self->audio_config, lc_audio_config_free);
-    self->audio_config_parsed = FALSE;
-    g_clear_pointer(&self->channel_audio_configs, g_hash_table_unref);
-    g_clear_pointer(&self->attachments_config, lc_attachments_config_free);
-    self->attachments_config_parsed = FALSE;
-    g_clear_pointer(&self->startup_notify, g_ptr_array_unref);
-    g_clear_pointer(&self->api_bind_address, g_free);
-    g_clear_pointer(&self->api_credentials_file, g_free);
-    g_clear_pointer(&self->api_aliases, g_ptr_array_unref);
-    self->api_parsed = FALSE;
-    g_clear_pointer(&self->bridge_bind_address, g_free);
-    g_clear_pointer(&self->bridge_path, g_free);
-    g_clear_pointer(&self->bridge_credentials_file, g_free);
-    self->bridge_port            = 0;
-    self->bridge_max_connections = 0;
-    self->bridge_enabled         = FALSE;
-    self->bridge_parsed          = FALSE;
-    if (self->channel_string_list_cache != NULL)
-        g_hash_table_remove_all(self->channel_string_list_cache);
-
-    self->config_path = g_strdup(path);
+    /* a first load that fails still says which file it was, so that a
+     * later lc_config_reload() has something to read */
+    if (self->root == NULL && self->config_path != path) {
+        g_free(self->config_path);
+        self->config_path = g_strdup(path);
+    }
 
     /* parse the YAML file */
     parser = yaml_parser_new();
@@ -455,8 +446,19 @@ lc_config_load_from_path(
         return FALSE;
     }
 
+    /*
+     * Only a document that parsed replaces what is loaded.  Clearing
+     * first meant one bad save of a hot-reloaded file left the running
+     * agent on every getter's default -- another provider, no hooks, no
+     * channels -- behind a log line that said only that the reload had
+     * failed (VENTURE #1001).
+     */
     mapping = yaml_node_get_mapping(root_node);
+    path_copy = g_strdup(path);
+    config_clear(self);
     self->root = yaml_mapping_ref(mapping);
+    g_free(self->config_path);
+    self->config_path = g_steal_pointer(&path_copy);
 
     g_info("Configuration loaded from '%s'", path);
 
@@ -491,7 +493,7 @@ lc_config_reload(
         return FALSE;
     }
 
-    /* config_path is freed inside load_from_path, so copy it */
+    /* load_from_path replaces config_path, so hand it a copy */
     path_copy = g_strdup(self->config_path);
 
     if (!lc_config_load_from_path(self, path_copy, error))
