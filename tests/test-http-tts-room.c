@@ -52,6 +52,7 @@ typedef struct {
     GMutex        lock;
     gchar        *last_body;   /* the JSON body of the most recent POST */
     guint         requests;
+    gint          status;      /* atomic: refuse with this, 0 to answer */
 } MockTtsServer;
 
 /*
@@ -138,6 +139,15 @@ mock_tts_cb(
 
     wav  = make_silent_wav();
     data = g_bytes_get_data(wav, &len);
+
+    /* A refusal comes with a body too, as real ones do. */
+    if (g_atomic_int_get(&mock->status) != 0) {
+        soup_server_message_set_status(msg,
+            (guint)g_atomic_int_get(&mock->status), NULL);
+        soup_server_message_set_response(msg, "application/json",
+            SOUP_MEMORY_STATIC, "{\"error\":\"refused\"}", 19);
+        return;
+    }
 
     soup_server_message_set_status(msg, 200, NULL);
     soup_server_message_set_response(msg, "audio/wav",
@@ -1044,10 +1054,46 @@ test_end_to_end_room_and_voice_on_the_wire(void)
     mock_tts_server_free(mock);
 }
 
+/*
+ * A server that refuses is an error, never its error body handed on as
+ * the voice message.
+ */
+static void
+test_error_status_is_not_audio(void)
+{
+    static const gint statuses[] = { 401, 429, 500 };
+    guint i;
+
+    for (i = 0; i < G_N_ELEMENTS(statuses); i++) {
+        MockTtsServer          *mock  = mock_tts_server_new();
+        g_autofree gchar       *url   = mock_tts_server_url(mock);
+        g_autoptr(LcHttpTts)    tts   = lc_http_tts_new(url, NULL, NULL, NULL,
+                                                        NULL);
+        g_autofree gchar       *code  = NULL;
+        SynthResult             sr    = { 0 };
+
+        g_atomic_int_set(&mock->status, statuses[i]);
+        lc_tts_provider_synthesize_async(LC_TTS_PROVIDER(tts), "hello",
+                                         NULL, NULL, NULL, on_synth_done, &sr);
+        while (!sr.done)
+            g_main_context_iteration(NULL, TRUE);
+        g_assert_null(sr.audio);
+        g_assert_nonnull(sr.error);
+        code = g_strdup_printf("%d", statuses[i]);
+        g_assert_nonnull(strstr(sr.error->message, code));
+
+        g_clear_error(&sr.error);
+        mock_tts_server_free(mock);
+    }
+}
+
 int
 main(int argc, char *argv[])
 {
     g_test_init(&argc, &argv, NULL);
+
+    g_test_add_func("/libreclaw/tts/error-status-is-not-audio",
+                    test_error_status_is_not_audio);
 
     g_test_add_func("/libreclaw/http-tts/room-reaches-server",
                     test_room_reaches_the_server);

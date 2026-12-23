@@ -245,6 +245,38 @@ lc_http_send_finish(
 }
 
 GInputStream *
+lc_http_send_ok_finish(
+    SoupSession   *session,
+    GAsyncResult  *result,
+    GError       **error
+){
+    g_autoptr(GInputStream) stream = NULL;
+    SoupMessage *message;
+    guint        status;
+
+    stream = lc_http_send_finish(session, result, error);
+    if (stream == NULL)
+        return NULL;
+
+    message = soup_session_get_async_result_message(session, result);
+    if (message == NULL)
+        return (GInputStream *)g_steal_pointer(&stream);
+
+    status = soup_message_get_status(message);
+    if (!SOUP_STATUS_IS_SUCCESSFUL(status)) {
+        const gchar *phrase = soup_message_get_reason_phrase(message);
+
+        g_set_error(error, G_IO_ERROR, G_IO_ERROR_FAILED,
+                    "the server answered HTTP %u%s%s", status,
+                    phrase != NULL && phrase[0] != '\0' ? " " : "",
+                    phrase != NULL ? phrase : "");
+        return NULL;
+    }
+
+    return (GInputStream *)g_steal_pointer(&stream);
+}
+
+GInputStream *
 lc_http_send(
     SoupSession   *session,
     SoupMessage   *message,

@@ -180,6 +180,27 @@ lc_http_send_finish(
 );
 
 /**
+ * lc_http_send_ok_finish: (skip)
+ * @session: the session the request was sent on
+ * @result: the result passed to the soup_session_send_async() callback
+ * @error: (out) (optional): return location for a #GError
+ *
+ * lc_http_send_finish(), and then only a 2xx answer counts.  For a
+ * caller whose body is the thing it asked for -- synthesised audio, a
+ * transcript -- so that a server's error page is never taken for it.
+ * The error names the status and its phrase, nothing from the body.
+ *
+ * Returns: (transfer full) (nullable): the response stream, or %NULL
+ */
+G_GNUC_INTERNAL
+GInputStream *
+lc_http_send_ok_finish(
+    SoupSession   *session,
+    GAsyncResult  *result,
+    GError       **error
+);
+
+/**
  * lc_http_send: (skip)
  * @session: the session to send on
  * @message: the message to send

@@ -111,6 +111,7 @@ transcribe_in_thread(GTask        *task,
     GBytes          *audio_data = task_data;
     GError          *error = NULL;
     gchar           *tmp_path = NULL;
+    g_autofree gchar *threads = NULL;
     gint             fd;
     GPtrArray       *argv;
     GSubprocess     *proc;
@@ -184,9 +185,10 @@ transcribe_in_thread(GTask        *task,
     if (self->translate)
         g_ptr_array_add(argv, "-tr");
     if (self->threads > 0) {
-        g_autofree gchar *t = g_strdup_printf("%u", self->threads);
+        /* outlives this block: argv holds the pointer until the spawn */
+        threads = g_strdup_printf("%u", self->threads);
         g_ptr_array_add(argv, "-t");
-        g_ptr_array_add(argv, t);
+        g_ptr_array_add(argv, threads);
     }
     g_ptr_array_add(argv, NULL);
 

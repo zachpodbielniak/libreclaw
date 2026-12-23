@@ -121,7 +121,7 @@ on_send_complete(GObject      *source,
     GInputStream   *stream;
     GError         *error = NULL;
 
-    stream = lc_http_send_finish(session, result, &error);
+    stream = lc_http_send_ok_finish(session, result, &error);
     if (stream == NULL) {
         g_task_return_error(task, error);
         g_object_unref(task);

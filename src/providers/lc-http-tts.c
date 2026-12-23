@@ -153,7 +153,7 @@ on_http_tts_send_complete(GObject *source, GAsyncResult *result,
     gsize           len;
     GBytes        *audio;
 
-    stream = lc_http_send_finish(session, result, &error);
+    stream = lc_http_send_ok_finish(session, result, &error);
     if (stream == NULL) {
         g_task_return_new_error(task, LC_ERROR, LC_ERROR_TTS_FAILED,
                                 "HTTP TTS request failed: %s",

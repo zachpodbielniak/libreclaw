@@ -14,6 +14,8 @@
 
 #include "libreclaw.h"
 
+#include <glib/gstdio.h>
+
 /* ========================================================================= */
 /* STT: LcWhisperStt (OpenAI Whisper API)                                   */
 /* ========================================================================= */
@@ -203,6 +205,62 @@ test_whisper_cli_stt_new_translate(void)
     stt = lc_whisper_cli_stt_new(NULL, "/path/model.bin", "fr", TRUE, 8);
     g_assert_nonnull(stt);
     g_object_unref(stt);
+}
+
+static void
+on_transcribed(GObject *source, GAsyncResult *result, gpointer user_data)
+{
+    (void)source;
+    *(GAsyncResult **)user_data = g_object_ref(result);
+}
+
+/*
+ * The number after the threads flag is the one configured.  It was a
+ * string whose block had ended by the time the command line was used.
+ * The recogniser is a script that writes its arguments down.
+ */
+static void
+test_whisper_cli_stt_threads_argument(void)
+{
+    g_autoptr(LcWhisperCliStt) stt = NULL;
+    g_autoptr(GAsyncResult) result = NULL;
+    g_autoptr(GBytes) audio = g_bytes_new_static("RIFF", 4);
+    g_autofree gchar *dir = g_dir_make_tmp("lc-whisper-XXXXXX", NULL);
+    g_autofree gchar *bin = g_build_filename(dir, "whisper", NULL);
+    g_autofree gchar *seen = g_build_filename(dir, "argv", NULL);
+    g_autofree gchar *script = NULL;
+    g_autofree gchar *text = NULL;
+    g_autofree gchar *argv_text = NULL;
+    g_auto(GStrv) argv = NULL;
+    guint i;
+
+    script = g_strdup_printf("#!/bin/sh\nprintf '%%s\\n' \"$@\" > '%s'\n"
+                             "echo hello\n", seen);
+    g_assert_true(g_file_set_contents(bin, script, -1, NULL));
+    g_assert_cmpint(g_chmod(bin, 0700), ==, 0);
+
+    stt = lc_whisper_cli_stt_new(bin, "/path/model.bin", "en", FALSE, 13);
+    lc_stt_provider_transcribe_async(LC_STT_PROVIDER(stt), audio,
+                                     "audio/wav", NULL, NULL, on_transcribed,
+                                     &result);
+    while (result == NULL)
+        g_main_context_iteration(NULL, TRUE);
+    text = lc_stt_provider_transcribe_finish(LC_STT_PROVIDER(stt), result,
+                                             NULL);
+
+    g_assert_true(g_file_get_contents(seen, &argv_text, NULL, NULL));
+    argv = g_strsplit(argv_text, "\n", -1);
+    for (i = 0; argv[i] != NULL; i++) {
+        if (g_strcmp0(argv[i], "-t") == 0 ||
+            g_strcmp0(argv[i], "--threads") == 0)
+            break;
+    }
+    g_assert_nonnull(argv[i]);
+    g_assert_cmpstr(argv[i + 1], ==, "13");
+
+    g_unlink(seen);
+    g_unlink(bin);
+    g_assert_cmpint(g_rmdir(dir), ==, 0);
 }
 
 /**
@@ -480,6 +538,9 @@ main(int argc, char *argv[])
                     test_command_tts_new_mp3_mime);
     g_test_add_func("/providers/command-tts/get-voices",
                     test_command_tts_get_voices);
+
+    g_test_add_func("/providers/whisper-cli-stt/threads-argument",
+                    test_whisper_cli_stt_threads_argument);
 
     /* Interface satisfaction */
     g_test_add_func("/providers/stt-implement-interface",

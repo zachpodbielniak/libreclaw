@@ -114,7 +114,7 @@ on_send_complete(GObject *source, GAsyncResult *result, gpointer user_data)
     JsonObject    *obj;
     const gchar   *text;
 
-    stream = lc_http_send_finish(session, result, &error);
+    stream = lc_http_send_ok_finish(session, result, &error);
     if (stream == NULL) {
         g_task_return_new_error(task, LC_ERROR, LC_ERROR_STT_FAILED,
                                 "whisper.cpp HTTP request failed: %s",
