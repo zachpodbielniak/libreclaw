@@ -349,14 +349,19 @@ ai:
     settings_path: "/run/user/1000/agent/claude-settings.json"
 #+end_src
 
-*** Refused drafts (=ai.claude.refused_drafts=) (Since 0.40.0)
+*** Refused drafts (=ai.claude.refused_drafts=) (Since 0.46.1)
 What a claude-code session does with a draft a blocking =Stop= hook refused (ai-glib's =AiClaudeCodeClient:drop-refused-drafts=).
 
 | Key                        | Type   | Default  | Description |
 |----------------------------+--------+----------+-------------|
 | =ai.claude.refused_drafts= | string | ="keep"= | =keep= leaves the refused draft in the reply, and what the model writes next joins it: "Yellow.", a refusal and "ok" is one message, ="Yellow.\n\nok"=. =drop= leaves it out: the reply is only what the model writes after the last refusal, and a refusal the model answers with no text posts nothing. Anything else is reported and read as =keep=. |
 
-=drop= is for a hook that refuses a draft so the model writes a better one (a citation gate, say), where every refused draft would otherwise reach the room.
+=drop= is for a hook that refuses a draft so the model writes a better one (a citation gate, say), where every refused draft would otherwise reach the room. The rule covers every channel, since it decides what the reply is: the clawtilla room, Matrix, email.
+
+- *Steps*: with turn steps on, a refused draft is not sent as a step either. What the agent wrote before a tool call of the same turn was sent as a step when the tool call began, before any hook ran, and stays; it is a step, not a reply.
+- *A hook that never accepts*: Claude Code ends the turn after =CLAUDE_CODE_STOP_HOOK_BLOCK_CAP= refusals in a row (nine by default). Nothing was accepted, so nothing is posted; the log names the session and =stop-hook-block-cap=.
+- *claude-code-tmux* cannot honour it, and a message in the log says so. It takes the turn to be over at claude's first stop, so its reply is the first draft even when your hook refused it, and the corrected one is never read. Use =claude-code= with a =Stop= hook that gates replies.
+- Other backends ignore the key.
 
 #+begin_src yaml
 ai:

@@ -502,6 +502,27 @@ test_apply_config_claude_refused_drafts(Fixture       *f,
     g_assert_false(client_drops_refused_drafts(client));
 }
 
+/* claude-tmux cannot drop a refused draft: it says so, and only then. */
+static void
+test_apply_config_tmux_refused_drafts(Fixture       *f,
+                                      gconstpointer  user_data)
+{
+    g_autoptr(LcConfig) config = NULL;
+    g_autoptr(AiCliClient) client = NULL;
+
+    (void)user_data;
+
+    client = lc_client_factory_new("claude-tmux", "m", NULL, NULL, FALSE);
+    config = load_yaml(f, BASE_AGENT
+        "ai:\n"
+        "  claude:\n"
+        "    refused_drafts: drop\n");
+    g_test_expect_message("LibreClaw", G_LOG_LEVEL_MESSAGE,
+                          "*refused_drafts*claude-code-tmux cannot*");
+    lc_client_factory_apply_config(client, config);
+    g_test_assert_expected_messages();
+}
+
 /*
  * ai.codex.transport: exec unless app-server is asked for, and taking
  * the key out (or misspelling it) puts a client back on exec -- only
@@ -661,6 +682,9 @@ main(int argc, char *argv[])
                fixture_teardown);
     g_test_add("/lc/client-factory/apply/claude-refused-drafts", Fixture,
                NULL, fixture_setup, test_apply_config_claude_refused_drafts,
+               fixture_teardown);
+    g_test_add("/lc/client-factory/apply/tmux-refused-drafts", Fixture,
+               NULL, fixture_setup, test_apply_config_tmux_refused_drafts,
                fixture_teardown);
     g_test_add("/lc/client-factory/apply/codex-transport", Fixture, NULL,
                fixture_setup, test_apply_config_codex_transport,

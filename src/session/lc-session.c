@@ -2387,6 +2387,19 @@ on_ai_event(AiEventSource *source, AiEvent *event, gpointer user_data)
         break;
     }
 
+    case AI_EVENT_DRAFT_REFUSED:
+        /*
+         * A Stop hook refused what the turn has written, and
+         * ai.claude.refused_drafts is "drop" (VENTURE #930).  The draft
+         * is the prose still buffered; flushed by the tool call or the
+         * reasoning that follows the refusal, it reached the
+         * conversation as a step although the reply leaves it out.
+         * Prose already sent, before a tool call of this turn, stays.
+         */
+        if (self->step_text_kind == LC_TURN_STEP_TEXT)
+            g_string_truncate(self->step_text, 0);
+        break;
+
     case AI_EVENT_STATUS:
         /*
          * Dropped, deliberately.

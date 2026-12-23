@@ -355,11 +355,23 @@ lc_client_factory_apply_config(AiCliClient *client,
                 tc, cmd_timeout_ms);
     }
 
-    if (AI_IS_CLAUDE_CODE_CLIENT(client))
-        g_object_set(client, "drop-refused-drafts",
-                     g_strcmp0(lc_config_get_ai_claude_refused_drafts(config),
-                               "drop") == 0,
-                     NULL);
+    /*
+     * ai.claude.refused_drafts (VENTURE #930).  Always applied, so taking
+     * the key out puts a reused client back on keep.  claude-tmux has no
+     * such property: its turn is over at the first stop, refused or not,
+     * so "drop" cannot be honoured there and is said rather than ignored.
+     */
+    {
+        gboolean drop = g_strcmp0(
+            lc_config_get_ai_claude_refused_drafts(config), "drop") == 0;
+
+        if (AI_IS_CLAUDE_CODE_CLIENT(client))
+            g_object_set(client, "drop-refused-drafts", drop, NULL);
+        else if (drop && AI_IS_CLAUDE_TMUX_CLIENT(client))
+            g_message("ai.claude.refused_drafts is \"drop\", and "
+                      "claude-code-tmux cannot honour it: it answers with "
+                      "the first draft, even one a Stop hook refused");
+    }
 
     /*
      * ai.codex.transport (Since 0.30.0): exec unless app-server is asked

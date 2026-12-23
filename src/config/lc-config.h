@@ -482,7 +482,7 @@ lc_config_get_ai_codex_transport(LcConfig *self);
  *
  * Returns: (transfer none): "keep" or "drop"
  *
- * Since: 0.40.0
+ * Since: 0.46.1
  */
 const gchar *
 lc_config_get_ai_claude_refused_drafts(LcConfig *self);

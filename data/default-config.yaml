@@ -258,6 +258,15 @@ ai:
                                       # (xhigh requires a model that supports it,
                                       #  e.g. fable/claude-fable-5 or opus)
 
+  # ── Drafts a Stop hook refused (claude-code only) ──────────
+  #
+  # keep (the default) leaves a draft a blocking Stop hook refused in
+  #   the reply; drop sends only what the model writes after the last
+  #   refusal.  claude-code-tmux cannot honour drop.
+  #
+  # claude:
+  #   refused_drafts: "keep"
+
   # ── Submit-retry knobs (claude-code-tmux only) ──────────────
   #
   # prompt_resend_interval_ms: how long the claude-code-tmux client
