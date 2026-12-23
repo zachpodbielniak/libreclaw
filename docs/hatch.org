@@ -117,6 +117,7 @@ The =ai.model= setting controls which model is used.
 - =--overwrite-in-place= requires *two separate YES confirmations* before proceeding
 - Each individual file that already exists inside the workspace requires its own YES confirmation before being overwritten
 - Hatch never touches files outside =agent.workspace=
+- A =config.yaml= hatch writes is readable by its owner only (mode =0600=, also when it replaces one that was not), because it may hold access tokens, and the =.gitignore= written beside it names it (Since 0.47.0). A =.gitignore= that already exists is left alone: add =config.yaml= to it yourself
 
 ** After Hatch
 Once hatch completes, your workspace is ready. Run the gateway:

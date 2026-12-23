@@ -111,6 +111,56 @@ test_emacs_preamble_example_matches_runtime_header(void)
     g_assert_nonnull(strstr(md, header));
 }
 
+/*
+ * config.yaml holds the access tokens the wizard was given, so it is the
+ * owner's alone -- a file that was readable before included -- and git
+ * is told to leave it out.
+ */
+static void
+test_config_is_private(void)
+{
+    g_autoptr(GError) error = NULL;
+    g_autoptr(LcHatchContext) ctx = NULL;
+    g_autofree gchar *tmp = NULL;
+    g_autofree gchar *cfg = NULL;
+    g_autofree gchar *gitig = NULL;
+    g_autofree gchar *ignored = NULL;
+    g_auto(GStrv) lines = NULL;
+    GStatBuf st;
+
+    tmp = g_dir_make_tmp("lc-hatch-test-XXXXXX", &error);
+    g_assert_no_error(error);
+    cfg   = g_build_filename(tmp, "config.yaml", NULL);
+    gitig = g_build_filename(tmp, ".gitignore", NULL);
+
+    ctx = lc_hatch_context_new(tmp);
+    g_assert_true(lc_hatch_set_workspace_name(ctx, "testbot", NULL));
+    g_assert_true(lc_hatch_set_ai_provider(ctx, LC_HATCH_AI_CLAUDE, NULL));
+    g_assert_true(lc_hatch_add_local_channel(ctx, NULL, NULL));
+
+    g_assert_true(lc_hatch_finalize(ctx, TRUE, &error));
+    g_assert_no_error(error);
+    g_assert_cmpint(g_stat(cfg, &st), ==, 0);
+    g_assert_cmpint(st.st_mode & 0777, ==, 0600);
+
+    g_assert_cmpint(g_chmod(cfg, 0644), ==, 0);
+    g_assert_true(lc_hatch_finalize(ctx, TRUE, &error));
+    g_assert_no_error(error);
+    g_assert_cmpint(g_stat(cfg, &st), ==, 0);
+    g_assert_cmpint(st.st_mode & 0777, ==, 0600);
+
+    g_assert_true(g_file_get_contents(gitig, &ignored, NULL, NULL));
+    lines = g_strsplit(ignored, "\n", -1);
+    g_assert_true(g_strv_contains((const gchar * const *)lines,
+                                  "config.yaml") ||
+                  g_strv_contains((const gchar * const *)lines,
+                                  "/config.yaml"));
+
+    g_unlink(cfg);
+    g_unlink(gitig);
+    g_assert_cmpint(g_rmdir(tmp), ==, 0);
+}
+
 /* ── main ─────────────────────────────────────────────────────────── */
 
 int
@@ -124,6 +174,7 @@ main(int argc, char *argv[])
                     test_emacs_preamble_documents_namespacing);
     g_test_add_func("/hatch/emacs-preamble/example-matches-runtime",
                     test_emacs_preamble_example_matches_runtime_header);
+    g_test_add_func("/hatch/config-is-private", test_config_is_private);
 
     return g_test_run();
 }

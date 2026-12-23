@@ -353,7 +353,9 @@ lc_hatch_preview(LcHatchContext *self, GError **error);
  *   an error
  * @error: (out) (optional): return location for a #GError
  *
- * Creates the workspace directory tree and writes `config.yaml`,
+ * Creates the workspace directory tree and writes `config.yaml` (mode
+ * 0600, whatever the file it replaces had, since it may hold access
+ * tokens; and named in the generated `.gitignore`; Since 0.47.0),
  * plus any identity files, systemd unit, and `.gitignore`.  This is
  * the only function in the API that touches the filesystem.
  *
