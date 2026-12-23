@@ -208,7 +208,8 @@ struct _LcSubagent {
     guint         sweep_source_id;
     guint         sweep_idle_id;
     guint         sweep_interval;
-    GHashTable   *announced;   /* job id -> NULL, already signalled */
+    GHashTable   *announced;   /* job id -> NULL, already signalled;
+                                * the sweep's alone, never a worker's */
     gboolean      reap_in_flight;
 };
 
@@ -799,6 +800,7 @@ spawn_detached_worker(const gchar  *command,
     int wstatus = 0;
     long maxfd;
     g_autofree gchar *qdone = NULL;
+    g_autofree gchar *qcommand = NULL;
     g_autofree gchar *wrapped = NULL;
 
     /*
@@ -816,8 +818,16 @@ spawn_detached_worker(const gchar  *command,
      * so a state_dir containing quotes can't escape the wrapper.  The
      * user command itself is the caller's contract (see header) — the
      * CLI shell-quotes its argv before it reaches here.
+     *
+     * The command goes in as one quoted word for `eval`, never as text
+     * of the wrapper: written in between the parentheses, a command
+     * ending in a comment or a here-document took the closing one with
+     * it, bash refused the whole line, nothing ran and no sentinel was
+     * written (VENTURE #1001).  A command that does not parse now fails
+     * inside the subshell, as a job that finished with an exit code.
      */
     qdone = g_shell_quote(done_path);
+    qcommand = g_shell_quote(command);
     /*
      * Where the job runs.
      *
@@ -845,24 +855,24 @@ spawn_detached_worker(const gchar  *command,
          */
         wrapped = g_strdup_printf(
             "__lc_tmp=$(mktemp -d 2>/dev/null); "
-            "( cd \"$__lc_tmp\" || exit 1; %s ); __lc_rc=$?; "
+            "( cd \"$__lc_tmp\" || exit 1; eval %s ); __lc_rc=$?; "
             "if [ -n \"$__lc_tmp\" ]; then cd / && rm -rf \"$__lc_tmp\"; fi; "
             "printf '%%s\\n' \"$__lc_rc\" > %s; "
             "exit \"$__lc_rc\"",
-            command, qdone);
+            qcommand, qdone);
     } else if (workdir != NULL && workdir[0] != '\0') {
         g_autofree gchar *qdir = g_shell_quote(workdir);
 
         wrapped = g_strdup_printf(
-            "( cd %s || exit 1; %s ); __lc_rc=$?; "
+            "( cd %s || exit 1; eval %s ); __lc_rc=$?; "
             "printf '%%s\\n' \"$__lc_rc\" > %s; "
             "exit \"$__lc_rc\"",
-            qdir, command, qdone);
+            qdir, qcommand, qdone);
     } else {
         wrapped = g_strdup_printf(
-            "( %s ); __lc_rc=$?; printf '%%s\\n' \"$__lc_rc\" > %s; "
+            "( eval %s ); __lc_rc=$?; printf '%%s\\n' \"$__lc_rc\" > %s; "
             "exit \"$__lc_rc\"",
-            command, qdone);
+            qcommand, qdone);
     }
 
     maxfd = sysconf(_SC_OPEN_MAX);
@@ -1617,7 +1627,9 @@ reap_locked(LcSubagent  *self,
         delete_if_exists(usage_path, NULL);
         delete_if_exists(announced_path, NULL);
         delete_if_exists(state_path, NULL);
-        g_hash_table_remove(self->announced, id);
+        /* self->announced is not touched here: this runs on a worker
+         * too, and the table belongs to the sweep, which forgets the
+         * jobs that are gone (VENTURE #1002) */
         reaped++;
     }
 
@@ -1811,6 +1823,43 @@ on_sweep_reap_finish(GObject      *source,
 }
 
 /*
+ * forget_reaped:
+ * @self: an #LcSubagent
+ * @jobs: (element-type LcSubagentJob): the jobs on disk now
+ *
+ * Drops from the announced table every job that is no longer there.
+ * The reap used to do it, from its worker thread, while the sweep read
+ * and added on the loop -- a GHashTable has no lock.  Here it costs one
+ * pass and also forgets a job another process reaped.  A job this drops
+ * by mistake (a state file unreadable for a moment) is not announced
+ * again: its `.announced` sentinel is still on disk.
+ */
+static void
+forget_reaped(LcSubagent *self,
+              GPtrArray  *jobs)
+{
+    g_autoptr(GHashTable) present = NULL;
+    GHashTableIter        iter;
+    gpointer              key;
+    guint                 i;
+
+    if (g_hash_table_size(self->announced) == 0)
+        return;
+
+    present = g_hash_table_new(g_str_hash, g_str_equal);
+    for (i = 0; i < jobs->len; i++) {
+        LcSubagentJob *job = g_ptr_array_index(jobs, i);
+
+        g_hash_table_add(present, job->id);
+    }
+
+    g_hash_table_iter_init(&iter, self->announced);
+    while (g_hash_table_iter_next(&iter, &key, NULL))
+        if (!g_hash_table_contains(present, key))
+            g_hash_table_iter_remove(&iter);
+}
+
+/*
  * sweep:
  *
  * Announces every job that has reached a terminal state and has not
@@ -1835,6 +1884,8 @@ sweep(LcSubagent *self)
                 error != NULL ? error->message : "unknown error");
         return;
     }
+
+    forget_reaped(self, jobs);
 
     for (i = 0; i < jobs->len; i++) {
         LcSubagentJob    *job = g_ptr_array_index(jobs, i);

@@ -2691,10 +2691,105 @@ test_report_truncation_keeps_the_tail(Fixture       *f,
     g_assert_cmpint(count_fences(report), ==, 0);
 }
 
+/*
+ * The cut lands between characters: a report that began in the middle of
+ * one was no UTF-8, and nothing after it could carry it as JSON.
+ */
+static void
+test_report_truncation_is_whole_characters(Fixture       *f,
+                                           gconstpointer  user_data)
+{
+    g_autoptr(LcSubagent) agent = NULL;
+    g_autoptr(GError) err = NULL;
+    g_autofree gchar *job_id = NULL;
+    g_autoptr(LcSubagentJob) job = NULL;
+    gint pad;
+
+    (void)user_data;
+
+    agent  = lc_subagent_new(TRUE, f->state_dir, 0);
+    job_id = lc_subagent_dispatch(agent, "true", &err);
+    g_assert_cmpint(wait_terminal(agent, job_id, 5000), ==,
+                    LC_SUBAGENT_STATUS_DONE);
+    job    = lc_subagent_get_job(agent, job_id, &err);
+
+    /* Three lengths, so that at most one cut is right by luck. */
+    for (pad = 0; pad < 3; pad++) {
+        g_autoptr(GString) big = g_string_new(NULL);
+        g_autofree gchar *report = NULL;
+        gint i;
+
+        for (i = 0; i < 100000; i++)
+            g_string_append(big, "\xe6\xbc\xa2");
+        for (i = 0; i < pad; i++)
+            g_string_append_c(big, 'z');
+
+        report = lc_app_subagent_report_text(job, big->str);
+        g_assert_nonnull(strstr(report, "omitted"));
+        g_assert_true(g_utf8_validate(report, -1, NULL));
+    }
+}
+
+/*
+ * The wrapper records the exit code whatever the command is.  One ending
+ * in a comment took the closing bracket and the exit-code file with it,
+ * a here-document never found its end, and one the shell cannot read
+ * failed before the wrapper ran: each was reported dead, output and all.
+ */
+static void
+test_command_cannot_swallow_the_wrapper(Fixture       *f,
+                                        gconstpointer  user_data)
+{
+    static const struct {
+        const gchar *command;
+        const gchar *output;    /* NULL: a command that cannot be read */
+    } cases[] = {
+        { "echo one # and a note",         "one" },
+        { "cat <<END\ntwo\nEND",           "two" },
+        { "echo three \\",                 "three" },
+        { "echo 'it''s' \"$((2 + 2))\"",   "its 4" },
+        { "echo 'never closed",            NULL }
+    };
+    g_autoptr(LcSubagent) agent = NULL;
+    guint i;
+
+    (void)user_data;
+
+    agent = lc_subagent_new(TRUE, f->state_dir, 0);
+    for (i = 0; i < G_N_ELEMENTS(cases); i++) {
+        g_autoptr(GError) err = NULL;
+        g_autofree gchar *job_id = NULL;
+        g_autofree gchar *out = NULL;
+        gint code = -1;
+
+        job_id = lc_subagent_dispatch(agent, cases[i].command, &err);
+        g_assert_no_error(err);
+        g_assert_cmpint(wait_terminal(agent, job_id, 5000), ==,
+                        LC_SUBAGENT_STATUS_DONE);
+        out = lc_subagent_result(agent, job_id, &err);
+        g_assert_no_error(err);
+        g_assert_true(lc_subagent_exit_code(agent, job_id, &code, &err));
+        g_assert_no_error(err);
+        if (cases[i].output != NULL) {
+            g_assert_cmpint(code, ==, 0);
+            g_assert_nonnull(strstr(out, cases[i].output));
+        } else {
+            g_assert_cmpint(code, !=, 0);
+        }
+    }
+}
+
 int
 main(int argc, char *argv[])
 {
     g_test_init(&argc, &argv, NULL);
+
+    g_test_add("/subagent/command-cannot-swallow-the-wrapper", Fixture, NULL,
+               fixture_setup, test_command_cannot_swallow_the_wrapper,
+               fixture_teardown);
+    g_test_add("/subagent/report-truncation-whole-characters", Fixture, NULL,
+               fixture_setup, test_report_truncation_is_whole_characters,
+               fixture_teardown);
 
     g_test_add("/subagent/opt-in-gate", Fixture, NULL,
                fixture_setup, test_opt_in_gate, fixture_teardown);

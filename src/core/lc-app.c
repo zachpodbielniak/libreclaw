@@ -11903,9 +11903,13 @@ lc_app_subagent_report_text(
         /* Keep the tail: for a failing job the error is at the end. */
         const gchar *tail = body + (len - LC_SUBAGENT_REPORT_MAX_BYTES);
 
+        /* From the start of a character, not the middle of one */
+        while (((guchar)*tail & 0xC0) == 0x80)
+            tail++;
+
         g_string_append_printf(out,
             "[... %" G_GSIZE_FORMAT " earlier bytes omitted ...]\n",
-            len - LC_SUBAGENT_REPORT_MAX_BYTES);
+            (gsize)(tail - body));
         g_string_append(out, tail);
     } else {
         g_string_append(out, body);
