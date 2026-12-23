@@ -46,6 +46,18 @@ G_BEGIN_DECLS
 #define LC_BRIDGE_PROTOCOL_VERSION 1
 
 /**
+ * LC_BRIDGE_MAX_MESSAGE_BYTES:
+ *
+ * The largest message either end of a bridge accepts, 32 MiB.
+ * libsoup's own limit is 128 KiB, and it closes the connection on a
+ * longer one: a tool result of that size -- a file, a page, a
+ * screenshot -- took the whole bridge down with it.
+ *
+ * Since: 0.47.0
+ */
+#define LC_BRIDGE_MAX_MESSAGE_BYTES (32 * 1024 * 1024)
+
+/**
  * LcBridgeFrameKind:
  * @LC_BRIDGE_FRAME_UNKNOWN: Unrecognised kind (parser uses this for
  *   forward-compat — receivers should ignore frames they don't know)

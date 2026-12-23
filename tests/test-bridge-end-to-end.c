@@ -212,6 +212,41 @@ on_call_mcp_done (GObject *source, GAsyncResult *res, gpointer user_data)
 static gboolean
 call_done_pred (gpointer data) { return ((CallCtx *) data)->done; }
 
+/* A tools/call of "echo" with @text, under the id "1". */
+static JsonNode *
+echo_request (const gchar *text)
+{
+    JsonNode *node = json_from_string (
+        "{\"jsonrpc\":\"2.0\",\"id\":\"1\",\"method\":\"tools/call\","
+        "\"params\":{\"name\":\"echo\",\"arguments\":{}}}", NULL);
+
+    json_object_set_string_member (
+        json_object_get_object_member (
+            json_object_get_object_member (json_node_get_object (node),
+                                           "params"), "arguments"),
+        "text", text);
+    return node;
+}
+
+/* @cc got the echo of @text, under the id "1"; frees its result. */
+static void
+assert_echoed (CallCtx     *cc,
+               const gchar *text)
+{
+    JsonObject *response;
+
+    g_assert_no_error (cc->error);
+    g_assert_nonnull (cc->result);
+    response = json_node_get_object (cc->result);
+    g_assert_cmpstr (json_object_get_string_member (response, "id"), ==, "1");
+    g_assert_cmpstr (json_object_get_string_member (
+        json_array_get_object_element (
+            json_object_get_array_member (
+                json_object_get_object_member (response, "result"),
+                "content"), 0), "text"), ==, text);
+    g_clear_pointer (&cc->result, json_node_unref);
+}
+
 static void
 test_full_round_trip (void)
 {
@@ -379,6 +414,38 @@ test_full_round_trip (void)
                               ==, "round-trip-text");
         }
         json_node_unref (cc.result);
+    }
+
+    /* ── two calls whose callers both picked the id "1" at once: each
+     * is answered with its own result, under the id it used ── */
+    {
+        CallCtx one = { NULL, NULL, FALSE };
+        CallCtx two = { NULL, NULL, FALSE };
+        g_autoptr(JsonNode) r1 = echo_request ("first");
+        g_autoptr(JsonNode) r2 = echo_request ("second");
+
+        lc_bridge_call_mcp_async (LC_BRIDGE (sctx->the_channel), "echoer",
+                                   r1, NULL, on_call_mcp_done, &one);
+        lc_bridge_call_mcp_async (LC_BRIDGE (sctx->the_channel), "echoer",
+                                   r2, NULL, on_call_mcp_done, &two);
+        g_assert_true (pump_until (mctx, call_done_pred, &one, 5000));
+        g_assert_true (pump_until (mctx, call_done_pred, &two, 5000));
+        assert_echoed (&one, "first");
+        assert_echoed (&two, "second");
+    }
+
+    /* ── a result past libsoup's 128 KiB limit: it arrives, and the
+     * bridge is still there ── */
+    {
+        CallCtx big = { NULL, NULL, FALSE };
+        g_autofree gchar *text = g_strnfill (300 * 1024, 'x');
+        g_autoptr(JsonNode) request = echo_request (text);
+
+        lc_bridge_call_mcp_async (LC_BRIDGE (sctx->the_channel), "echoer",
+                                   request, NULL, on_call_mcp_done, &big);
+        g_assert_true (pump_until (mctx, call_done_pred, &big, 5000));
+        assert_echoed (&big, text);
+        g_assert_true (lc_bridge_client_is_connected (cli));
     }
 
     /* ── teardown ── */
@@ -578,6 +645,26 @@ test_tool_registry_lists_live_tools (void)
         g_assert_true (saw_ping);
     }
     g_list_free_full (res.infos, (GDestroyNotify) lc_bridge_tool_info_free);
+
+    /* Two listings at once -- two agents' starts, a page and an API call
+     * -- both complete, each with everything. */
+    {
+        ToolsListResult one = { NULL, NULL, FALSE };
+        ToolsListResult two = { NULL, NULL, FALSE };
+
+        lc_bridge_tool_registry_list_tools_live_async (reg, NULL,
+            on_tools_list_done, &one);
+        lc_bridge_tool_registry_list_tools_live_async (reg, NULL,
+            on_tools_list_done, &two);
+        g_assert_true (pump_until (mctx, tools_list_pred, &one, 5000));
+        g_assert_true (pump_until (mctx, tools_list_pred, &two, 5000));
+        g_assert_cmpuint (g_list_length (one.infos), ==, 2);
+        g_assert_cmpuint (g_list_length (two.infos), ==, 2);
+        g_list_free_full (one.infos,
+                          (GDestroyNotify) lc_bridge_tool_info_free);
+        g_list_free_full (two.infos,
+                          (GDestroyNotify) lc_bridge_tool_info_free);
+    }
 
     lc_bridge_client_disconnect_async (cli, NULL, NULL, NULL);
     while (g_main_context_pending (mctx))

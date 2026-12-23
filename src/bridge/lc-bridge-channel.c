@@ -235,6 +235,38 @@ ensure_endpoint (LcBridgeChannel *self,
 
 /* ── MCP handshake, once per endpoint per connection ──────────────── */
 
+/* A call's own JSON-RPC id (a JsonNode), on its GTask. */
+#define CALLER_ID_KEY "lc-bridge-caller-id"
+
+/*
+ * A copy of the JSON-RPC frame @frame whose id is @id, or @frame's own
+ * when @id is NULL.  json_node_copy() shares the object, so setting a
+ * member on one would write into the other.
+ */
+static JsonNode *
+frame_with_id (JsonNode *frame,
+               JsonNode *id)
+{
+    g_autoptr(JsonObject) copy = NULL;
+    JsonObjectIter iter;
+    const gchar *name;
+    JsonNode *value;
+    JsonNode *node;
+
+    if (id == NULL || !JSON_NODE_HOLDS_OBJECT (frame))
+        return json_node_copy (frame);
+
+    copy = json_object_new ();
+    json_object_iter_init (&iter, json_node_get_object (frame));
+    while (json_object_iter_next (&iter, &name, &value))
+        json_object_set_member (copy, name, json_node_ref (value));
+    json_object_set_member (copy, "id", json_node_ref (id));
+
+    node = json_node_new (JSON_NODE_OBJECT);
+    json_node_set_object (node, copy);
+    return node;
+}
+
 /* Put one correlated mcp.request on the wire.  Takes @task. */
 static void
 send_call (LcBridgeChannel *self,
@@ -257,9 +289,8 @@ send_call (LcBridgeChannel *self,
 /*
  * Send `initialize` to @rec's McpServer.
  *
- * The id is ours and cannot collide with a caller's: callers pass their
- * own JSON-RPC ids ("1", a registry counter) or get a "c<n>" one, never
- * this prefix.  Its response is recognised by that id in
+ * The id is ours, like every id on this connection: a call goes out as
+ * "c<n>" whatever its caller named it, never with this prefix.  Its response is recognised by that id in
  * handle_mcp_response() and never reaches pending_calls.
  */
 static void
@@ -563,7 +594,10 @@ handle_mcp_response (LcBridgeChannel     *self,
             return;
         g_object_ref (task);
         g_hash_table_remove (self->pending_calls, corr_id);
-        g_task_return_pointer (task, json_node_copy (inner),
+        g_task_return_pointer (task,
+                                frame_with_id (inner,
+                                    g_object_get_data (G_OBJECT (task),
+                                                       CALLER_ID_KEY)),
                                 (GDestroyNotify) json_node_unref);
         g_object_unref (task);
     }
@@ -888,6 +922,8 @@ br_call_mcp_async (LcBridge            *bridge,
     GTask *task = g_task_new (bridge, cancellable, callback, user_data);
     EndpointRec *rec;
     g_autofree gchar *corr_id = NULL;
+    g_autoptr(JsonNode) own_id = NULL;
+    g_autoptr(JsonNode) wire = NULL;
 
     rec = g_hash_table_lookup (self->endpoints, endpoint_id);
     if (rec == NULL)
@@ -907,33 +943,29 @@ br_call_mcp_async (LcBridge            *bridge,
         return;
     }
 
-    /* Use the inner JSON-RPC id as the correlation key so it
-     * round-trips through the McpServer on the other side unchanged.
-     * If the caller didn't supply one (shouldn't happen for
-     * tools/call) we synthesise one and inject it into the request. */
+    /* The call goes out under an id of our own and its response comes
+     * back under the caller's.  Callers do not know of each other: two
+     * tool listings both count from "tl-1", and an API client may name
+     * every call "1".  With their ids as the key the second call replaced
+     * the first, whose task was dropped and never answered (VENTURE
+     * #1001). */
+    corr_id = g_strdup_printf ("c%" G_GUINT64_FORMAT, self->next_corr_id++);
+    if (JSON_NODE_HOLDS_OBJECT (request))
     {
-        JsonObject *robj = json_node_get_object (request);
-        const gchar *jid = NULL;
+        JsonNode *caller_id =
+            json_object_get_member (json_node_get_object (request), "id");
 
-        if (robj != NULL && json_object_has_member (robj, "id"))
-            jid = json_object_get_string_member (robj, "id");
-
-        if (jid != NULL && jid[0] != '\0')
-        {
-            corr_id = g_strdup (jid);
-        }
-        else
-        {
-            corr_id = g_strdup_printf ("c%" G_GUINT64_FORMAT,
-                                        self->next_corr_id++);
-            if (robj != NULL)
-                json_object_set_string_member (robj, "id", corr_id);
-        }
+        if (caller_id != NULL)
+            g_object_set_data_full (G_OBJECT (task), CALLER_ID_KEY,
+                                    json_node_copy (caller_id),
+                                    (GDestroyNotify) json_node_unref);
     }
+    own_id = json_node_init_string (json_node_alloc (), corr_id);
+    wire = frame_with_id (request, own_id);
 
     if (rec->handshake == HANDSHAKE_READY)
     {
-        send_call (self, rec, task, corr_id, request);
+        send_call (self, rec, task, corr_id, wire);
         return;
     }
 
@@ -943,7 +975,7 @@ br_call_mcp_async (LcBridge            *bridge,
         QueuedCall *qc = g_new0 (QueuedCall, 1);
 
         qc->task    = task;
-        qc->request = json_node_copy (request);
+        qc->request = json_node_ref (wire);
         qc->corr_id = g_strdup (corr_id);
         g_queue_push_tail (rec->waiting, qc);
     }
@@ -1057,6 +1089,13 @@ lc_bridge_channel_new_for_connection (const gchar             *bridge_id,
     self = g_object_new (LC_TYPE_BRIDGE_CHANNEL, NULL);
     self->bridge_id  = g_strdup (bridge_id);
     self->connection = g_object_ref (connection);
+    soup_websocket_connection_set_max_incoming_payload_size (
+        connection, LC_BRIDGE_MAX_MESSAGE_BYTES);
+#if SOUP_CHECK_VERSION (3, 8, 0)
+    /* A message is limited apart from its frames there. */
+    soup_websocket_connection_set_max_total_message_size (
+        connection, LC_BRIDGE_MAX_MESSAGE_BYTES);
+#endif
     return self;
 }
 

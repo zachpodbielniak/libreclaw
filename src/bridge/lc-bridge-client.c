@@ -420,6 +420,13 @@ on_connect_ready (GObject *source, GAsyncResult *result, gpointer user_data)
 
     g_clear_object (&self->connection);
     self->connection   = conn;
+    soup_websocket_connection_set_max_incoming_payload_size (
+        conn, LC_BRIDGE_MAX_MESSAGE_BYTES);
+#if SOUP_CHECK_VERSION (3, 8, 0)
+    /* A message is limited apart from its frames there. */
+    soup_websocket_connection_set_max_total_message_size (
+        conn, LC_BRIDGE_MAX_MESSAGE_BYTES);
+#endif
     self->is_connected = TRUE;
 
     self->on_message_id = g_signal_connect (conn, "message",

@@ -514,7 +514,9 @@ Which engines can be steered is ai-glib's answer (=ai_steerable_can_steer()=), n
 }
 #+end_src
 
-The =endpoint= field selects one of the named MCP servers the host exposes --- a single bridge connection multiplexes any number. Correlation between request and response uses the *inner JSON-RPC =id=* (not the envelope-level =id=), so the McpServer on the remote side can round-trip it unchanged.
+The =endpoint= field selects one of the named MCP servers the host exposes --- a single bridge connection multiplexes any number. Correlation between request and response uses the *inner JSON-RPC =id=* (not the envelope-level =id=), so the McpServer on the remote side can round-trip it unchanged.  That id is the server's own, =c<n>=, unique on the connection: callers do not know of each other and may pick the same one, so =lc_bridge_call_mcp_async()= sends each call under its own id and gives the response back under the caller's (VENTURE #1001).
+
+*Message size.*  Either end accepts messages up to =LC_BRIDGE_MAX_MESSAGE_BYTES=, 32 MiB.  A longer one closes the connection, as the WebSocket protocol asks (status 1009).  Before, libsoup's 128 KiB applied and one large tool result dropped the bridge.  A bridge client of your own should raise its library's limit too, if it has one.
 
 *** MCP handshake (Since 0.30.0)
 Every endpoint is an =McpServer=, and since mcp-glib v1.0.1 an =McpServer= answers anything but =initialize= and =ping= with /"Request is invalid in the current initialization state"/ until the peer has sent =initialize= and then =notifications/initialized= --- which is what the MCP specification has always required. libreclaw used to send =tools/list= and =tools/call= raw, with no handshake, so pinning v1.0.1 without a change here would have failed every bridge tool call.
