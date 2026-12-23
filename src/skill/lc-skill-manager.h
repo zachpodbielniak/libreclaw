@@ -43,7 +43,10 @@ lc_skill_manager_new(const gchar *skills_dir);
  * @self: an #LcSkillManager
  *
  * Re-scans the skills directory, loading new files and removing
- * deleted ones.
+ * deleted ones.  Reads the disk on the calling thread, which must be
+ * the one the manager is used from: the list is not locked.  A file
+ * change is picked up without this, read on a worker and swapped in on
+ * the main context the manager was used on.
  */
 void
 lc_skill_manager_scan(LcSkillManager *self);

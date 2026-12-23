@@ -19,16 +19,27 @@
 struct _LcSkillManager {
     GObject        parent_instance;
     gchar         *skills_dir;
-    GPtrArray     *skills;      /* LcSkill* array */
+    GPtrArray     *skills;      /* LcSkill* array; the owner's thread only */
     GFileMonitor  *monitor;     /* watches skills_dir for changes */
+    gboolean       scanning;    /* a worker is reading the directory */
+    gboolean       rescan;      /* it changed again meanwhile */
 };
 
 G_DEFINE_FINAL_TYPE(LcSkillManager, lc_skill_manager, G_TYPE_OBJECT)
+
+static GPtrArray *load_skills(const gchar *skills_dir);
 
 /* ------------------------------------------------------------------ */
 /* Async helpers for file-monitor rescan                               */
 /* ------------------------------------------------------------------ */
 
+/*
+ * The worker reads the directory into a list of its own and hands that
+ * back; it never touches the manager.  It used to empty and refill the
+ * live list, one worker per file event and no lock, while the loop was
+ * matching a message against it: freed skills, and a list holding every
+ * skill two or three times (VENTURE #1001).
+ */
 static void
 skill_scan_thread(
     GTask        *task,
@@ -37,15 +48,16 @@ skill_scan_thread(
     GCancellable *cancellable
 )
 {
-    LcSkillManager *self = LC_SKILL_MANAGER(source_obj);
-
-    (void)task_data;
+    (void)source_obj;
     (void)cancellable;
 
-    lc_skill_manager_scan(self);
-    g_task_return_boolean(task, TRUE);
+    g_task_return_pointer(task, load_skills((const gchar *)task_data),
+                          (GDestroyNotify)g_ptr_array_unref);
 }
 
+static void start_background_scan(LcSkillManager *self);
+
+/* Back on the loop: the new list replaces the old one in one step. */
 static void
 skill_scan_done(
     GObject      *source_obj,
@@ -53,9 +65,48 @@ skill_scan_done(
     gpointer      user_data
 )
 {
-    (void)source_obj;
-    (void)res;
+    LcSkillManager       *self = LC_SKILL_MANAGER(source_obj);
+    g_autoptr(GPtrArray)  fresh = NULL;
+
     (void)user_data;
+
+    fresh = g_task_propagate_pointer(G_TASK(res), NULL);
+    self->scanning = FALSE;
+
+    /* disposed while the worker was reading */
+    if (self->skills == NULL)
+        return;
+
+    if (fresh != NULL) {
+        g_ptr_array_unref(self->skills);
+        self->skills = g_steal_pointer(&fresh);
+    }
+
+    if (self->rescan)
+        start_background_scan(self);
+}
+
+/*
+ * One worker at a time.  A save is several events, and a change that
+ * arrives while a worker reads may be one it has already gone past, so
+ * it is remembered and read again afterwards -- once, however many.
+ */
+static void
+start_background_scan(LcSkillManager *self)
+{
+    g_autoptr(GTask) task = NULL;
+
+    if (self->scanning) {
+        self->rescan = TRUE;
+        return;
+    }
+
+    self->scanning = TRUE;
+    self->rescan   = FALSE;
+
+    task = g_task_new(self, NULL, skill_scan_done, NULL);
+    g_task_set_task_data(task, g_strdup(self->skills_dir), g_free);
+    g_task_run_in_thread(task, skill_scan_thread);
 }
 
 /* ------------------------------------------------------------------ */
@@ -93,12 +144,7 @@ on_skills_dir_changed(
          * under an embedded host on its own context (VENTURE #887).
          */
         pushed = lc_source_enter_dispatch_context();
-        {
-            GTask *task;
-            task = g_task_new(self, NULL, skill_scan_done, NULL);
-            g_task_run_in_thread(task, skill_scan_thread);
-            g_object_unref(task);
-        }
+        start_background_scan(self);
         lc_source_leave_dispatch_context(pushed);
     }
 }
@@ -184,9 +230,8 @@ lc_skill_manager_new(const gchar *skills_dir)
 
 /**
  * scan_directory_recursive:
- * @self: the skill manager (for appending skills)
+ * @skills: (element-type LcSkill): the list to append to
  * @dir_path: directory to scan
- * @loaded: (inout): counter of successfully loaded skills
  *
  * Scans @dir_path for skill files (.md or .org), recursing into
  * subdirectories.  Both extensions use the same YAML-frontmatter
@@ -195,9 +240,8 @@ lc_skill_manager_new(const gchar *skills_dir)
  */
 static void
 scan_directory_recursive(
-    LcSkillManager *self,
-    const gchar    *dir_path,
-    guint          *loaded
+    GPtrArray   *skills,
+    const gchar *dir_path
 ){
     GDir        *dir;
     const gchar *entry;
@@ -222,7 +266,7 @@ scan_directory_recursive(
         path = g_build_filename(dir_path, entry, NULL);
 
         if (g_file_test(path, G_FILE_TEST_IS_DIR)) {
-            scan_directory_recursive(self, path, loaded);
+            scan_directory_recursive(skills, path);
             continue;
         }
 
@@ -235,8 +279,7 @@ scan_directory_recursive(
 
             skill = lc_skill_new_from_file(path, &error);
             if (skill != NULL) {
-                g_ptr_array_add(self->skills, skill);
-                (*loaded)++;
+                g_ptr_array_add(skills, skill);
                 g_debug("Loaded skill: '%s' from %s",
                         lc_skill_get_name(skill), entry);
             } else {
@@ -251,27 +294,47 @@ scan_directory_recursive(
     g_dir_close(dir);
 }
 
+/*
+ * load_skills:
+ * @skills_dir: (nullable): the directory to read
+ *
+ * Reads every skill under @skills_dir.  Touches nothing but the
+ * directory, so it may run on any thread.
+ *
+ * Returns: (transfer full) (element-type LcSkill): the skills, empty
+ *   when there is no such directory
+ */
+static GPtrArray *
+load_skills(const gchar *skills_dir)
+{
+    GPtrArray *skills;
+
+    skills = g_ptr_array_new_with_free_func((GDestroyNotify)lc_skill_free);
+
+    if (skills_dir == NULL)
+        return skills;
+
+    if (!g_file_test(skills_dir, G_FILE_TEST_IS_DIR)) {
+        g_debug("Skills directory does not exist: %s", skills_dir);
+        return skills;
+    }
+
+    scan_directory_recursive(skills, skills_dir);
+
+    g_info("Skills: loaded %u skill(s) from %s", skills->len, skills_dir);
+    return skills;
+}
+
 void
 lc_skill_manager_scan(LcSkillManager *self)
 {
-    guint loaded = 0;
+    GPtrArray *fresh;
 
     g_return_if_fail(LC_IS_SKILL_MANAGER(self));
 
-    /* Clear existing skills */
-    g_ptr_array_set_size(self->skills, 0);
-
-    if (self->skills_dir == NULL)
-        return;
-
-    if (!g_file_test(self->skills_dir, G_FILE_TEST_IS_DIR)) {
-        g_debug("Skills directory does not exist: %s", self->skills_dir);
-        return;
-    }
-
-    scan_directory_recursive(self, self->skills_dir, &loaded);
-
-    g_info("Skills: loaded %u skill(s) from %s", loaded, self->skills_dir);
+    fresh = load_skills(self->skills_dir);
+    g_clear_pointer(&self->skills, g_ptr_array_unref);
+    self->skills = fresh;
 }
 
 guint

@@ -339,6 +339,63 @@ test_skill_manager_scan(void)
     cleanup_temp_dir(dir);
 }
 
+/* Runs the default loop for @ms, so file events and rescans land. */
+static void
+run_loop_for(guint ms)
+{
+    gint64 deadline = g_get_monotonic_time() + (gint64)ms * 1000;
+
+    while (g_get_monotonic_time() < deadline) {
+        g_main_context_iteration(NULL, FALSE);
+        g_usleep(500);
+    }
+}
+
+/*
+ * An editor's save is several file events, and each starts a rescan.  The
+ * rescans filled one list between them, off the main thread, so a skill
+ * could be in it twice or the list be freed under a message being
+ * matched.  The count is right whenever it is looked at.
+ */
+static void
+test_skill_manager_saves_do_not_double(void)
+{
+    g_autofree gchar *dir = create_temp_skills_dir();
+    LcSkillManager *mgr = lc_skill_manager_new(dir);
+    guint before = lc_skill_manager_get_skill_count(mgr);
+    guint round;
+    guint i;
+
+    for (round = 0; round < 10; round++) {
+        for (i = 0; i < 20; i++) {
+            g_autofree gchar *name = g_strdup_printf("extra-%u.md", i);
+            g_autofree gchar *path = g_build_filename(dir, name, NULL);
+
+            g_assert_true(g_file_set_contents(path,
+                "---\nname: extra\ntriggers: [zebra]\n---\nbody\n", -1,
+                NULL));
+            g_main_context_iteration(NULL, FALSE);
+            g_assert_cmpuint(lc_skill_manager_get_skill_count(mgr), <=,
+                             before + 20);
+        }
+        run_loop_for(20);
+        g_assert_cmpuint(lc_skill_manager_get_skill_count(mgr), <=,
+                         before + 20);
+    }
+    run_loop_for(1500);
+    g_assert_cmpuint(lc_skill_manager_get_skill_count(mgr), ==, before + 20);
+
+    g_object_unref(mgr);
+    run_loop_for(20);
+    for (i = 0; i < 20; i++) {
+        g_autofree gchar *name = g_strdup_printf("extra-%u.md", i);
+        g_autofree gchar *path = g_build_filename(dir, name, NULL);
+
+        g_unlink(path);
+    }
+    cleanup_temp_dir(dir);
+}
+
 static void
 test_skill_manager_match(void)
 {
@@ -1315,6 +1372,8 @@ main(int argc, char *argv[])
                     test_manager_get_skill_by_name);
     g_test_add_func("/skill-manager/match-full-reports-matched",
                     test_manager_match_full_reports_matched);
+    g_test_add_func("/skill-manager/saves-do-not-double",
+                    test_skill_manager_saves_do_not_double);
     g_test_add_func("/skill-manager/match-full-multiple",
                     test_manager_match_full_multiple);
     g_test_add_func("/skill-manager/match-full-no-match",
