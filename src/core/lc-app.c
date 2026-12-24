@@ -384,7 +384,7 @@ struct _LcApp {
     gboolean          sessions_loaded;
     gboolean          channel_connect_ready;
     gboolean          channels_connect_started;
-    gboolean          channels_stopped;   /* lc_app_stop_embedded() */
+    gboolean          channels_stopped;   /* the app is quitting or stopped */
 };
 
 G_DEFINE_FINAL_TYPE(LcApp, lc_app, G_TYPE_OBJECT)
@@ -2784,6 +2784,8 @@ stop_progress_timer(MessageHandlerData *data)
 static void
 app_maybe_connect_channels(LcApp *self)
 {
+    GWeakRef *app;
+
     if (!self->sessions_loaded || !self->channel_connect_ready)
         return;
     if (self->channels_connect_started || self->channels_stopped ||
@@ -2791,10 +2793,14 @@ app_maybe_connect_channels(LcApp *self)
         return;
 
     self->channels_connect_started = TRUE;
+    /* Weak: the slowest connect may take as long as its server's timeout,
+     * and an app its owner let go of must not live on until then. */
+    app = g_new0(GWeakRef, 1);
+    g_weak_ref_init(app, self);
     lc_channel_manager_connect_all_async(self->channel_manager,
                                          NULL,
                                          on_channels_connected,
-                                         g_object_ref(self));
+                                         app);
 }
 
 static void
@@ -5856,6 +5862,7 @@ lc_app_quit(LcApp *self)
     g_return_if_fail(LC_IS_APP(self));
 
     g_info("Shutdown requested");
+    self->channels_stopped = TRUE;
     lc_app_save_sessions_for_shutdown(self);
 
     if (self->plugin_manager != NULL) {
@@ -6124,7 +6131,7 @@ on_signal_thread_dump(gpointer user_data)
  * on_channels_connected:
  * @source: the #LcChannelManager (as GObject)
  * @result: the async result
- * @user_data: the #LcApp instance
+ * @user_data: a #GWeakRef to the #LcApp, freed here
  *
  * Completion callback for the connect-all-channels operation.
  * Logs success or failure.
@@ -6135,12 +6142,18 @@ on_channels_connected(
     GAsyncResult *result,
     gpointer      user_data
 ){
-    g_autoptr(LcApp)  self    = LC_APP(user_data);
+    GWeakRef         *app     = user_data;
+    g_autoptr(LcApp)  self    = g_weak_ref_get(app);
     LcChannelManager *manager = LC_CHANNEL_MANAGER(source);
     GError           *error   = NULL;
 
-    /* Stopped while they connected: nothing is resumed or announced. */
-    if (self->channels_stopped) {
+    g_weak_ref_clear(app);
+    g_free(app);
+
+    /* Stopped while they connected: nothing is resumed or announced.  The
+     * disconnect that ends a pending connect completes this too, so a
+     * quit started the interrupted turns again on its way out. */
+    if (self == NULL || self->channels_stopped) {
         lc_channel_manager_connect_all_finish(manager, result, NULL);
         return;
     }

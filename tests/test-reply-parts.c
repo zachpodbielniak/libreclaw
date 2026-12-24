@@ -753,6 +753,89 @@ test_stop_disconnects_the_channels(void)
 	g_free(wire.socket_path);
 }
 
+/* An app whose mail server accepts and never says a word. */
+static LcApp *
+app_still_connecting(GSocketListener *listener)
+{
+	g_autofree gchar *config_path = NULL;
+	g_autofree gchar *login = NULL;
+	g_autofree gchar *config = NULL;
+	g_autoptr(GError) error = NULL;
+	LcApp *app;
+	guint16 port;
+
+	port = g_socket_listener_add_any_inet_port(listener, NULL, &error);
+	g_assert_no_error(error);
+	login = g_strdup_printf("%s/login.json", test_dir);
+	g_assert_true(g_file_set_contents(login,
+		"{\"username\":\"bob\",\"password\":\"made-up\"}", -1, NULL));
+	config_path = g_strdup_printf("%s/slow-mail.yaml", test_dir);
+	config = g_strdup_printf(
+		"agent:\n"
+		"  name: chief\n"
+		"  workspace: %s\n"
+		"ai:\n"
+		"  model: stand-in\n"
+		"channels:\n"
+		"  email:\n"
+		"    enabled: true\n"
+		"    imap_host: 127.0.0.1\n"
+		"    imap_port: %u\n"
+		"    imap_credentials_file: %s\n"
+		"    from_address: bot@example.com\n"
+		"    allowed_senders: [\"@example.com\"]\n",
+		test_dir, port, login);
+	g_assert_true(g_file_set_contents(config_path, config, -1, NULL));
+
+	app = lc_app_new_embedded(config_path, NULL, NULL);
+	g_assert_true(lc_app_start_embedded(app, &error));
+	g_assert_no_error(error);
+	g_assert_nonnull(lc_channel_manager_get_channel(
+		lc_app_get_channel_manager(app), "email"));
+	pump_ms(100);
+	return app;
+}
+
+/*
+ * A connect that is waiting for its server does not keep the app: one its
+ * owner let go of lived on, database open, until the server's timeout.
+ */
+static void
+test_a_pending_connect_does_not_keep_the_app(void)
+{
+	g_autoptr(GSocketListener) listener = g_socket_listener_new();
+	LcApp *app = app_still_connecting(listener);
+	gpointer alive = app;
+
+	g_object_add_weak_pointer(G_OBJECT(app), &alive);
+	lc_app_stop_embedded(app);
+	g_object_unref(app);
+	g_assert_null(alive);
+
+	g_socket_listener_close(listener);
+	pump_ms(200);
+}
+
+/*
+ * The disconnect at a quit ends a connect that was waiting.  That was
+ * taken for the channels being up: it warned (fatal here), and the turns
+ * the last run left were started again by an app on its way out.
+ */
+static void
+test_a_quit_resumes_nothing(void)
+{
+	g_autoptr(GSocketListener) listener = g_socket_listener_new();
+	g_autoptr(LcApp) app = app_still_connecting(listener);
+
+	lc_app_quit(app);
+	lc_channel_manager_disconnect_all_async(lc_app_get_channel_manager(app),
+		NULL, NULL, NULL);
+	pump_ms(100);
+
+	g_socket_listener_close(listener);
+	pump_ms(200);
+}
+
 static void
 on_model_critical(
 	const gchar    *domain,
@@ -843,6 +926,10 @@ main(int argc, char *argv[])
 
 	g_test_add_func("/reply-parts/stop-disconnects-the-channels",
 		test_stop_disconnects_the_channels);
+	g_test_add_func("/reply-parts/pending-connect-does-not-keep-the-app",
+		test_a_pending_connect_does_not_keep_the_app);
+	g_test_add_func("/reply-parts/quit-resumes-nothing",
+		test_a_quit_resumes_nothing);
 	g_test_add_func("/reply-parts/no-model-is-refused",
 		test_no_model_is_refused);
 
