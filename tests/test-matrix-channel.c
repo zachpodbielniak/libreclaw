@@ -1805,6 +1805,7 @@ typedef struct {
     GQueue       *messages_queue;  /* GET .../messages answers, in order
                                     * ("" answers 503); empty: no events */
     GPtrArray    *messages_asked;  /* "room from to dir" of each */
+    const gchar  *messages_down;   /* rooms, by part of their id, always 503 */
     guint         sync_hold_ms;    /* hold an idle /sync this long */
     guint         download_hits;   /* GET /_matrix/client/v1/media/download */
     guint         download_delay_ms;
@@ -2172,7 +2173,9 @@ mock_server_room_event_cb(
             (const gchar *)g_hash_table_lookup(query, "from"),
             (const gchar *)g_hash_table_lookup(query, "to"),
             (const gchar *)g_hash_table_lookup(query, "dir")));
-        page = g_queue_pop_head(mock->messages_queue);
+        page = room_id != NULL && mock->messages_down != NULL &&
+               strstr(room_id, mock->messages_down) != NULL
+            ? g_strdup("") : g_queue_pop_head(mock->messages_queue);
         g_mutex_unlock(&mock->lock);
         down = page != NULL && *page == '\0';
         if (page == NULL || down) {
@@ -5901,6 +5904,40 @@ test_limited_timeline_is_read_back(void)
     g_ptr_array_unref(log.log);
 }
 
+/*
+ * Two rooms with a gap, and a /messages that never works for one of them,
+ * or for either: the count of failures is the sync's.  A page that worked
+ * and a room given up each cleared it, and the channel went back to the
+ * same sync for ever and delivered nothing.
+ */
+static void
+test_a_gap_that_cannot_be_read_ends(gconstpointer data)
+{
+    MockMatrixServer *mock = rx298_server();
+    Rx298Log log = { g_ptr_array_new_with_free_func(g_free), 0, 0, 0 };
+    g_autofree gchar *said = NULL;
+    LcMatrixChannel *ch;
+    const gchar *sync = RX298_SYNC("b2",
+        GAP_ROOM("!a:x", "p1", RX298_PLAIN("$m1", "one")) ","
+        GAP_ROOM("!b:x", "p2", RX298_PLAIN("$n1", "other")));
+    guint i;
+
+    /* What could not be read is warned about. */
+    g_log_set_always_fatal(G_LOG_LEVEL_ERROR | G_LOG_LEVEL_CRITICAL);
+    mock->messages_down = data;
+    for (i = 0; i < 4; i++)
+        rx298_queue_sync(mock, sync);
+
+    ch = rx298_channel(mock, &log, NULL);
+    WAIT_UNTIL(log.log->len >= 2, 15000);
+    g_ptr_array_add(log.log, NULL);
+    said = g_strjoinv(",", (gchar **)log.log->pdata);
+    g_assert_cmpstr(said, ==, "!a:x|one,!b:x|other");
+
+    rx298_stop(ch, mock);
+    g_ptr_array_unref(log.log);
+}
+
 /* What was said before the agent joined is not a gap. */
 static void
 test_a_new_room_is_not_read_back(void)
@@ -6357,6 +6394,12 @@ main(int argc, char *argv[])
 
     g_test_add_func("/matrix-channel/gap/read-back",
                     test_limited_timeline_is_read_back);
+    g_test_add_data_func("/matrix-channel/gap/one-room-never-read",
+                         "!a", test_a_gap_that_cannot_be_read_ends);
+    g_test_add_data_func("/matrix-channel/gap/other-room-never-read",
+                         "!b", test_a_gap_that_cannot_be_read_ends);
+    g_test_add_data_func("/matrix-channel/gap/no-room-ever-read",
+                         "!", test_a_gap_that_cannot_be_read_ends);
     g_test_add_func("/matrix-channel/gap/not-before-the-join",
                     test_a_new_room_is_not_read_back);
     g_test_add_func("/matrix-channel/inbound/an-edit-is-not-a-message",

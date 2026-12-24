@@ -99,7 +99,7 @@ struct _LcMatrixChannel
     LcChannelState  state;
     guint           reconnect_timer_id;
     gint            reconnect_delay_ms;
-    guint           gap_failures;     /* in a row, see on_gap_page() */
+    guint           gap_failures;     /* of one sync, see on_gap_page() */
 
     /*
      * Display names are per room. One user is "ben" in thirty rooms
@@ -4241,18 +4241,22 @@ on_gap_page(
      * A server still coming back: nothing of this sync was processed,
      * so the reconnect asks for it again from the same token.  Not for
      * ever -- a /messages that always fails must not stop the channel.
+     * gap_fill_step() counted this request as a failure already.  The
+     * count belongs to the sync and only sync_finish() clears it: a page
+     * that worked, or a room given up, cleared it once, and with two
+     * limited rooms the one that kept failing sent the channel back to
+     * the same sync for ever.
      */
-    if ((body == NULL || status == 429 || status >= 500) &&
-        self->gap_failures < GAP_MAX_FAILURES)
-    {
-        self->gap_failures++;
+    if (body == NULL || status == 429 || status >= 500) {
         g_debug("matrix-channel: missed messages not read (HTTP %u): %s",
                 status, error != NULL ? error->message : "server error");
-        gap_fill_free(fill);
-        schedule_reconnect(self);
-        return;
+        if (self->gap_failures <= GAP_MAX_FAILURES) {
+            gap_fill_free(fill);
+            schedule_reconnect(self);
+            return;
+        }
     }
-    self->gap_failures = 0;
+    self->gap_failures--;
 
     if (body == NULL || status != 200) {
         gap_fill_room_done(fill, FALSE);
@@ -4284,6 +4288,13 @@ gap_fill_step(
         g_autofree gchar *url = NULL;
         g_autoptr(SoupMessage) msg = NULL;
 
+        /* More than the failures on_gap_page() allows: the last requests
+         * were never answered at all, and the watchdog ended them. */
+        if (self->gap_failures > GAP_MAX_FAILURES) {
+            gap_fill_room_done(fill, FALSE);
+            continue;
+        }
+
         if (fill->from == NULL)
             fill->from = g_strdup(json_object_get_string_member_with_default(
                 json_child_object(
@@ -4302,6 +4313,7 @@ gap_fill_step(
         }
         add_auth_headers(self, msg);
         fill->pages++;
+        self->gap_failures++;   /* until on_gap_page() has an answer */
         soup_session_send_and_read_async(self->soup, msg, G_PRIORITY_DEFAULT,
                                     self->sync_cancellable, on_gap_page,
                                     fill);
@@ -4327,6 +4339,7 @@ sync_finish(
     g_debug("matrix-channel: sync parsed OK, processing events...\n");
     process_sync_response(self, json_node_get_object(root));
 
+    self->gap_failures = 0;
     self->reconnect_delay_ms = INITIAL_RECONNECT_DELAY_MS;
     start_sync(self);
 }

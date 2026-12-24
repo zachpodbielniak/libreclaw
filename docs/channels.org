@@ -223,7 +223,7 @@ Two bots in one room answer each other until something stops them: every reply i
 Without =bot_users= nothing is limited: LibreClaw cannot tell a bot from a person by its Matrix id, so the accounts have to be named. clawtilla fills the list in for a fleet's own agents.
 
 *** Missed Messages and Edits
-- *After an outage the gap is read back* (VENTURE #1001).  A =/sync= carries only a room's newest events and says =limited= when it left some out.  LibreClaw reads the ones in between with =/messages= before it handles the sync, and answers them in the room's order: at most 200 per room, after which a warning says that older ones were skipped.  A homeserver that is still coming back is asked again, from the same place.  The first sync, and the history of a room the agent has just joined, are not read back.
+- *After an outage the gap is read back* (VENTURE #1001).  A =/sync= carries only a room's newest events and says =limited= when it left some out.  LibreClaw reads the ones in between with =/messages= before it handles the sync, and answers them in the room's order: at most 200 per room, after which a warning says that older ones were skipped.  A homeserver that is still coming back is asked again, from the same place.  After three failures for one sync, whichever rooms they were for, the sync is answered without what could not be read, with the same warning.  The first sync, and the history of a room the agent has just joined, are not read back.
 - *An edit is not a message.*  Somebody correcting a typo sends an =m.room.message= whose relation is =m.replace=; it does not start a second turn for the same request.
 
 *** Reactions (Since 0.32.0)
