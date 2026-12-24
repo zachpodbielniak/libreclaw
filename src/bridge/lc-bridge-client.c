@@ -29,6 +29,17 @@ endpoint_rec_free (gpointer data)
 {
     EndpointRec *rec = data;
     if (rec == NULL) return;
+
+    /* The caller still holds the server, and the server the transport and
+     * its callback: without this a later notification or a late tool
+     * answer goes through mux_send_cb() with this freed record.  A server
+     * added again since has another transport and is not touched. */
+    mcp_mux_transport_set_send_callback (rec->transport, NULL, NULL, NULL);
+    if (mcp_server_get_transport (rec->server)
+        == MCP_TRANSPORT (rec->transport))
+        g_object_set_data (G_OBJECT (rec->server), "lc-bridge-client", NULL);
+    mcp_mux_transport_set_connected (rec->transport, FALSE);
+
     g_clear_object (&rec->server);
     g_clear_object (&rec->transport);
     g_free (rec->endpoint_id);
