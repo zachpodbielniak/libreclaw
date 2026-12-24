@@ -4640,6 +4640,111 @@ test_frame_cap_bounds_the_buffer(void)
     g_clear_object(&channel);
 }
 
+/* A daemon that closes each connection as soon as it is there. */
+typedef struct
+{
+    gint     listener;
+    guint    closed;
+    gboolean write_failed;      /* the channel's hello met a closed socket */
+    guint    ups;
+} Slammer;
+
+static void
+on_slammer_log(
+    const gchar    *domain,
+    GLogLevelFlags  level,
+    const gchar    *message,
+    gpointer        user_data
+){
+    Slammer *slammer = user_data;
+
+    (void)domain;
+    (void)level;
+    if (strstr(message, "write failed") != NULL)
+        slammer->write_failed = TRUE;
+}
+
+static void
+on_slammer_connection_changed(
+    LcChannel *channel,
+    gboolean   connected,
+    gpointer   user_data
+){
+    Slammer *slammer = user_data;
+
+    (void)channel;
+    if (connected)
+        slammer->ups++;
+}
+
+static gboolean
+slam_and_check(gpointer data)
+{
+    Slammer *slammer = data;
+    gint fd = accept(slammer->listener, NULL, NULL);
+
+    if (fd >= 0) {
+        close(fd);
+        slammer->closed++;
+    }
+
+    return slammer->write_failed;
+}
+
+/*
+ * A hello that could not be written leaves the channel down.  It was
+ * marked connected after the failed write had already let the link go: up
+ * for its owner, and unable to send (VENTURE #1002).
+ */
+static void
+test_connect_closed_at_once(void)
+{
+    Slammer slammer = { 0 };
+    g_autofree gchar *dir = g_dir_make_tmp("lc-clawt-XXXXXX", NULL);
+    g_autofree gchar *path = g_build_filename(dir, "agents.sock", NULL);
+    g_autoptr(LcClawtillaChannel) channel = NULL;
+    ConnectOutcome outcome = { 0 };
+    struct sockaddr_un sa = { 0 };
+    GLogLevelFlags fatal;
+    guint handler;
+
+    sa.sun_family = AF_UNIX;
+    g_strlcpy(sa.sun_path, path, sizeof sa.sun_path);
+    slammer.listener = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0);
+    g_assert_cmpint(slammer.listener, >=, 0);
+    g_assert_cmpint(bind(slammer.listener, (struct sockaddr *)&sa, sizeof sa),
+                    ==, 0);
+    g_assert_cmpint(listen(slammer.listener, 4), ==, 0);
+
+    fatal = g_log_set_always_fatal(G_LOG_FATAL_MASK);
+    handler = g_log_set_handler("LibreClaw", G_LOG_LEVEL_WARNING,
+                                on_slammer_log, &slammer);
+
+    channel = lc_clawtilla_channel_new(path, "chief");
+    lc_clawtilla_channel_set_reconnect_backoff(channel, 60);
+    g_signal_connect(channel, "connection-changed",
+                     G_CALLBACK(on_slammer_connection_changed), &slammer);
+    lc_channel_connect_async(LC_CHANNEL(channel), NULL, on_connect_outcome,
+                             &outcome);
+
+    g_assert_true(pump_until(slam_and_check, &slammer, 5000));
+    g_assert_cmpuint(slammer.closed, ==, 1);
+    g_assert_false(lc_channel_is_connected(LC_CHANNEL(channel)));
+    g_assert_true(pump_until(outcome_done, &outcome, 2000));
+    g_assert_true(outcome.ok);
+    run_for(20);
+    g_assert_false(lc_channel_is_connected(LC_CHANNEL(channel)));
+    g_assert_cmpuint(slammer.ups, ==, 0);
+
+    g_log_remove_handler("LibreClaw", handler);
+    g_log_set_always_fatal(fatal);
+    g_clear_error(&outcome.error);
+    g_clear_object(&channel);
+    close(slammer.listener);
+    g_unlink(path);
+    g_rmdir(dir);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -4744,6 +4849,9 @@ main(int argc, char *argv[])
                     test_matrix_tool_is_answered);
     g_test_add_func("/clawtilla-channel/connect/timeout-is-not-an-idle-timeout",
                     test_connect_timeout_is_not_an_idle_timeout);
+
+    g_test_add_func("/clawtilla-channel/connect/closed-at-once-is-not-up",
+                    test_connect_closed_at_once);
 
     return g_test_run();
 }
