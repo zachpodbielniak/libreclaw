@@ -97,7 +97,63 @@ typedef struct {
                              * yet, so that is what to ask for */
     guint32  failed_uid;    /* the message that could not be fetched, or 0 */
     guint    failures;      /* how many polls in a row it could not */
+    gboolean closed;        /* it could not be selected, and that is said */
 } FolderState;
+
+/* The state of @folder in @states, made when there is none yet. */
+static FolderState *
+folder_state(
+    GHashTable  *states,
+    const gchar *folder
+){
+    FolderState *state = g_hash_table_lookup(states, folder);
+
+    if (state == NULL) {
+        state = g_new0(FolderState, 1);
+        state->unseen = TRUE;
+        g_hash_table_insert(states, g_strdup(folder), state);
+    }
+    return state;
+}
+
+/*
+ * folder_selected:
+ *
+ * Says when a folder stops being readable and when it is again, once each
+ * and not at every poll (VENTURE #1014).  A folder that is misspelt, or
+ * was removed, was mentioned only at info: the channel read as connected
+ * and its mail never came.  @result is what SELECT returned.
+ */
+static void
+folder_selected(
+    FolderState *state,
+    const gchar *folder,
+    mailimap    *imap,
+    int          result
+){
+    g_autofree gchar *why = NULL;
+
+    if (result == MAILIMAP_NO_ERROR) {
+        if (state->closed)
+            g_message("Email: folder '%s' can be read again", folder);
+        state->closed = FALSE;
+        return;
+    }
+    if (state->closed)
+        return;
+    state->closed = TRUE;
+
+    /* libetpan keeps the text of the last answer; it is this SELECT's
+     * only when the server did answer.  Its words, so no control
+     * characters. */
+    if (result == MAILIMAP_ERROR_SELECT && imap->imap_response != NULL &&
+        imap->imap_response[0] != '\0')
+        why = g_strescape(imap->imap_response, NULL);
+    else
+        why = g_strdup_printf("no usable answer, libetpan error %d", result);
+    g_warning("Email: folder '%s' cannot be selected: %s; no mail is read "
+              "from it until this works", folder, why);
+}
 
 /* How many polls a message that cannot be fetched is waited for. */
 #define FETCH_TRIES (3)
@@ -1769,19 +1825,12 @@ fetch_new_emails_thread(GTask        *task,
         /* SELECT folder */
         g_info("Email: Selecting folder '%s'...", folder);
         r = mailimap_select(imap, folder);
-        if (r != MAILIMAP_NO_ERROR) {
-            g_info("Email: SELECT '%s' failed (code %d)", folder, r);
+        state = folder_state(job->folders, folder);
+        folder_selected(state, folder, imap, r);
+        if (r != MAILIMAP_NO_ERROR)
             continue;
-        }
 
         g_info("Email: Selected folder '%s' OK, searching for messages...", folder);
-
-        state = g_hash_table_lookup(job->folders, folder);
-        if (state == NULL) {
-            state = g_new0(FolderState, 1);
-            state->unseen = TRUE;
-            g_hash_table_insert(job->folders, g_strdup(folder), state);
-        }
 
         /*
          * A UID means nothing under another UIDVALIDITY: a mailbox made

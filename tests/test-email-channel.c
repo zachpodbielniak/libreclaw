@@ -1230,7 +1230,9 @@ test_converter_deadline(void)
 
 /*
  * A fake IMAP server, enough of one for a poll: greeting, LOGIN, SELECT,
- * UID SEARCH, the UID FETCHes and LOGOUT.  One connection, then it ends.
+ * UID SEARCH, the UID FETCHes and LOGOUT.  One connection, then it ends;
+ * or, with @script, one for each of its letters, where 'n' refuses the
+ * SELECT of any folder but INBOX.
  * Every read has a timeout, so a client that stops talking ends the
  * thread rather than hanging the test.
  */
@@ -1241,6 +1243,8 @@ typedef struct {
     gchar           *body;
     guint32          size;     /* what RFC822.SIZE reports */
     gboolean         body_fetched;
+    const gchar     *script;
+    gint             served;   /* connections finished (atomic) */
     GThread         *thread;
 } FakeImap;
 
@@ -1252,10 +1256,12 @@ fake_imap_send(
     g_output_stream_write_all(out, text, strlen(text), NULL, NULL, NULL);
 }
 
-static gpointer
-fake_imap_thread(gpointer data)
-{
-    FakeImap *f = data;
+/* Serves one connection; FALSE when there was none to accept. */
+static gboolean
+fake_imap_serve(
+    FakeImap *f,
+    gboolean  refuse
+){
     g_autoptr(GSocketConnection) conn = NULL;
     g_autoptr(GDataInputStream) in = NULL;
     GOutputStream *out;
@@ -1263,7 +1269,7 @@ fake_imap_thread(gpointer data)
 
     conn = g_socket_listener_accept(f->listener, NULL, NULL, NULL);
     if (conn == NULL)
-        return NULL;
+        return FALSE;
     g_socket_set_timeout(g_socket_connection_get_socket(conn), 20);
     in = g_data_input_stream_new(
         g_io_stream_get_input_stream(G_IO_STREAM(conn)));
@@ -1287,6 +1293,10 @@ fake_imap_thread(gpointer data)
 
         if (g_ascii_strncasecmp(cmd, "LOGIN", 5) == 0) {
             reply = g_strdup_printf("%s OK LOGIN done\r\n", tag);
+        } else if (refuse && g_ascii_strncasecmp(cmd, "SELECT", 6) == 0 &&
+                   strstr(cmd, "INBOX") == NULL) {
+            reply = g_strdup_printf("%s NO Mailbox does not exist\r\n",
+                                    tag);
         } else if (g_ascii_strncasecmp(cmd, "SELECT", 6) == 0) {
             reply = g_strdup_printf(
                 "* 1 EXISTS\r\n* 0 RECENT\r\n* FLAGS (\\Seen)\r\n"
@@ -1316,14 +1326,33 @@ fake_imap_thread(gpointer data)
         }
         fake_imap_send(out, reply);
     }
+    return TRUE;
+}
+
+static gpointer
+fake_imap_thread(gpointer data)
+{
+    FakeImap *f = data;
+    const gchar *p;
+
+    if (f->script == NULL) {
+        fake_imap_serve(f, FALSE);
+        return NULL;
+    }
+    for (p = f->script; *p != '\0'; p++) {
+        if (!fake_imap_serve(f, *p == 'n'))
+            break;
+        g_atomic_int_inc(&f->served);
+    }
     return NULL;
 }
 
 static FakeImap *
-fake_imap_new(
+fake_imap_new_scripted(
     const gchar *header,
     const gchar *body,
-    guint32      size
+    guint32      size,
+    const gchar *script
 ){
     FakeImap *f = g_new0(FakeImap, 1);
     g_autoptr(GInetAddress) lo = g_inet_address_new_loopback(
@@ -1342,8 +1371,18 @@ fake_imap_new(
     f->header = g_strdup(header);
     f->body = g_strdup(body);
     f->size = size;
+    f->script = script;
     f->thread = g_thread_new("fake-imap", fake_imap_thread, f);
     return f;
+}
+
+static FakeImap *
+fake_imap_new(
+    const gchar *header,
+    const gchar *body,
+    guint32      size
+){
+    return fake_imap_new_scripted(header, body, size, NULL);
 }
 
 static void
@@ -1714,6 +1753,109 @@ test_poll_body_cut_to_cap(void)
     fake_imap_free(f);
 }
 
+/* What was logged about a folder, 'W' for a warning and 'M' for a
+ * message, each with its text; the polls log from their own thread. */
+typedef struct {
+    GMutex   lock;
+    GString *levels;
+    GString *text;
+} FolderLog;
+
+static void
+on_folder_log(
+    const gchar    *domain,
+    GLogLevelFlags  level,
+    const gchar    *message,
+    gpointer        user_data
+){
+    FolderLog *log = user_data;
+
+    (void)domain;
+    if ((level & (G_LOG_LEVEL_WARNING | G_LOG_LEVEL_MESSAGE)) == 0 ||
+        strstr(message, "folder '") == NULL)
+        return;
+    g_mutex_lock(&log->lock);
+    g_string_append_c(log->levels,
+                      (level & G_LOG_LEVEL_WARNING) != 0 ? 'W' : 'M');
+    g_string_append_printf(log->text, "%s\n", message);
+    g_mutex_unlock(&log->lock);
+}
+
+/*
+ * A folder the server does not let be selected (VENTURE #1014): a warning
+ * with its name and the server's words, once and not at every poll, and a
+ * line when it can be read.  The other folder is read all the while.
+ */
+static void
+test_poll_folder_refused(void)
+{
+    g_autoptr(LcEmailChannel) email = NULL;
+    g_autofree gchar *dir = g_dir_make_tmp("lc-email-XXXXXX", NULL);
+    g_autofree gchar *creds = g_build_filename(dir, "imap.json", NULL);
+    g_autoptr(GPtrArray) got = g_ptr_array_new_with_free_func(
+        (GDestroyNotify)lc_inbound_message_free);
+    FakeImap *f = fake_imap_new_scripted("From: alice@company.com\r\n\r\n",
+                                         "hi", 2, "nnyyn");
+    FolderLog log = { 0 };
+    GLogLevelFlags fatal;
+    GLogFunc before;
+    GSource *watchdog;
+
+    g_mutex_init(&log.lock);
+    log.levels = g_string_new(NULL);
+    log.text = g_string_new(NULL);
+    fatal = g_log_set_always_fatal(G_LOG_FATAL_MASK | G_LOG_LEVEL_CRITICAL);
+    before = g_log_set_default_handler(on_folder_log, &log);
+
+    g_assert_true(g_file_set_contents(
+        creds, "{\"username\":\"u\",\"password\":\"p\"}", -1, NULL));
+    email = lc_email_channel_new("127.0.0.1", f->port, "127.0.0.1", 25,
+                                 "bot@example.com");
+    lc_email_channel_set_credentials_files(email, creds, NULL);
+    lc_email_channel_set_allowed_senders(email,
+        (const gchar *const[]){"@company.com", NULL});
+    lc_email_channel_set_require_dmarc(email, FALSE);
+    lc_email_channel_set_folders(email,
+        (const gchar *const[]){"Reciepts", "INBOX", NULL});
+    lc_email_channel_set_poll_interval(email, 1);
+    g_signal_connect(email, "message-received",
+                     G_CALLBACK(on_email_received), got);
+
+    watchdog = g_timeout_source_new_seconds(30);
+    g_source_set_callback(watchdog, poll_watchdog, NULL, NULL);
+    g_source_attach(watchdog, NULL);
+
+    lc_channel_connect_async(LC_CHANNEL(email), NULL, NULL, NULL);
+    while (got->len == 0)
+        g_main_context_iteration(NULL, TRUE);
+    /* The first poll read the other folder, and the channel is up. */
+    g_assert_true(lc_channel_is_connected(LC_CHANNEL(email)));
+    while (g_atomic_int_get(&f->served) < 5)
+        g_main_context_iteration(NULL, TRUE);
+
+    g_source_destroy(watchdog);
+    g_source_unref(watchdog);
+    g_signal_handlers_disconnect_by_data(email, got);
+    lc_channel_disconnect_async(LC_CHANNEL(email), NULL, NULL, NULL);
+    g_log_set_default_handler(before, NULL);
+    g_log_set_always_fatal(fatal);
+
+    /* Refused twice, read twice, refused again. */
+    g_mutex_lock(&log.lock);
+    g_assert_cmpstr(log.levels->str, ==, "WMW");
+    g_assert_nonnull(strstr(log.text->str, "'Reciepts'"));
+    g_assert_nonnull(strstr(log.text->str, "Mailbox does not exist"));
+    g_assert_null(strstr(log.text->str, "INBOX"));
+    g_mutex_unlock(&log.lock);
+
+    fake_imap_free(f);
+    g_string_free(log.levels, TRUE);
+    g_string_free(log.text, TRUE);
+    g_mutex_clear(&log.lock);
+    g_unlink(creds);
+    g_rmdir(dir);
+}
+
 
 int
 main(int argc, char *argv[])
@@ -1789,6 +1931,8 @@ main(int argc, char *argv[])
                     test_converter_deadline);
     g_test_add_func("/email-channel/poll/oversized-body-not-fetched",
                     test_poll_oversized_body_not_fetched);
+    g_test_add_func("/email-channel/poll/folder-refused",
+                    test_poll_folder_refused);
     g_test_add_func("/email-channel/poll/body-cut-to-cap",
                     test_poll_body_cut_to_cap);
     g_test_add_func("/email-channel/mime/alternative",

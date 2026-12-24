@@ -433,6 +433,8 @@ Since 0.47.0 (VENTURE #997).  A password goes to a mail server only over TLS, an
 *** When the server cannot be reached
 Since 0.47.0 (VENTURE #1001) the channel reports itself connected once it has logged in to the IMAP server, not before.  While a login fails --- a wrong password, an unreadable credentials file, no server --- the channel is not connected, a warning in the log gives the reason (once for each different reason), and it tries again every =poll_interval_seconds=.  The credentials files are read at each attempt, so correcting one needs no restart.
 
+A folder of =folders= that the server does not let be selected (misspelt, removed, no permission) is a warning in the log with the folder's name and the server's reason, once and not at every poll, and a line says when it can be read again (VENTURE #1014).  The other folders are read meanwhile, and the channel stays connected.
+
 Replies are sent one at a time, in order, on a worker thread (VENTURE #1000): a slow SMTP server delays the mail and nothing else.  One connect, read or write waits 30 seconds at most.  A disconnect completes once the replies already handed over have been sent.
 
 *** Sender authentication
