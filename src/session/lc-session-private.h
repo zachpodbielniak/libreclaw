@@ -78,13 +78,39 @@ void lc_session_set_turn_gate(LcSession         *self,
                               GDestroyNotify     destroy);
 
 /*
+ * LcSessionTurnPrepare:
+ * @session: the session about to run a turn
+ * @user_data: the data given for the message's callback
+ *
+ * Called on the main thread as the message it was given with is taken off
+ * the queue, before a backend is picked for its turn: the place to set
+ * what is this turn's, such as its model.  Set when the message arrived
+ * instead, it would describe whichever turn ran next.
+ */
+typedef void (*LcSessionTurnPrepare)(LcSession *session, gpointer user_data);
+
+/*
+ * lc_session_process_message_prepared:
+ *
+ * lc_session_process_message_async() with @prepare called as the
+ * message's turn starts.  Not called for a message that gets no turn of
+ * its own (steered, dropped), nor again when a failover reruns the turn.
+ */
+void lc_session_process_message_prepared(LcSession            *self,
+                                         LcInboundMessage     *msg,
+                                         GCancellable         *cancellable,
+                                         LcSessionTurnPrepare  prepare,
+                                         GAsyncReadyCallback   cb,
+                                         gpointer              data);
+
+/*
  * lc_session_set_chosen_model:
  * @self: an #LcSession
  * @name: (nullable): the provider or model somebody chose for this
  *   session with !swap_model, or %NULL for none
  *
- * Remembered only: LcApp applies it over the configured default on each
- * message.
+ * Remembered only: LcApp applies it over the configured default as each
+ * turn starts.
  */
 void lc_session_set_chosen_model(LcSession *self, const gchar *name);
 

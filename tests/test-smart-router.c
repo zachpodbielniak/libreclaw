@@ -366,6 +366,38 @@ test_route_decision_format_debug(void)
     g_assert_nonnull(strstr(debug, "haiku"));
 }
 
+/*
+ * The price is the model's the provider runs, whatever the provider is
+ * called, and a model with no price is not a free one.
+ */
+static void
+test_route_decision_priced_by_model(void)
+{
+    g_autoptr(LcRoutingConfig) rc = make_test_routing_config();
+    g_autoptr(LcRouteDecision) d = NULL;
+    g_autoptr(LcRouteDecision) copy = NULL;
+    g_autoptr(AiUsage) usage = ai_usage_new(1000000, 0);
+    g_autofree gchar *named = NULL;
+    g_autofree gchar *priced = NULL;
+    g_autofree gchar *unknown = NULL;
+
+    d = lc_smart_router_route("hello", NULL, rc, LC_ROUTING_PROFILE_AUTO,
+                              "main");
+    g_assert_nonnull(d);
+    named = lc_route_decision_format_debug(d, usage);
+
+    lc_route_decision_set_models(d, "sonnet", "opus");
+    copy = lc_route_decision_copy(d);
+    priced = lc_route_decision_format_debug(copy, usage);
+    g_assert_cmpstr(priced, !=, named);
+    g_assert_nonnull(strstr(priced, " vs $4.00000 main"));
+
+    lc_route_decision_set_models(d, "some-new-model", "opus");
+    unknown = lc_route_decision_format_debug(d, usage);
+    g_assert_nonnull(strstr(unknown, "Cost: not known"));
+    g_assert_null(strstr(unknown, "savings"));
+}
+
 static void
 test_route_decision_scoring_result(void)
 {
@@ -754,6 +786,8 @@ main(int argc, char *argv[])
                     test_route_decision_copy);
     g_test_add_func("/smart-router/decision-format-debug",
                     test_route_decision_format_debug);
+    g_test_add_func("/smart-router/decision-priced-by-model",
+                    test_route_decision_priced_by_model);
     g_test_add_func("/smart-router/decision-scoring-result",
                     test_route_decision_scoring_result);
 

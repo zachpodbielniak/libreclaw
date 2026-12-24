@@ -21,6 +21,8 @@ struct _LcRouteDecision {
     gchar            *default_model;      /* name of default model (for cost display) */
     gdouble           cost_selected_usd;  /* estimated cost for selected model */
     gdouble           cost_default_usd;   /* estimated cost for default model */
+    gchar            *selected_priced;    /* the model the selected provider runs, or NULL */
+    gchar            *default_priced;     /* the same for the default provider, or NULL */
 };
 
 G_DEFINE_BOXED_TYPE(LcRouteDecision, lc_route_decision,
@@ -40,6 +42,8 @@ lc_route_decision_copy(const LcRouteDecision *d)
     c->profile           = d->profile;
     c->scoring           = ai_scoring_result_copy(d->scoring);
     c->default_model     = g_strdup(d->default_model);
+    c->selected_priced   = g_strdup(d->selected_priced);
+    c->default_priced    = g_strdup(d->default_priced);
     c->cost_selected_usd = d->cost_selected_usd;
     c->cost_default_usd  = d->cost_default_usd;
 
@@ -54,6 +58,8 @@ lc_route_decision_free(LcRouteDecision *d)
 
     g_free(d->provider_name);
     g_free(d->default_model);
+    g_free(d->selected_priced);
+    g_free(d->default_priced);
     ai_scoring_result_free(d->scoring);
     g_slice_free(LcRouteDecision, d);
 }
@@ -143,24 +149,31 @@ static const ModelPrice MODEL_PRICES[] = {
     { "claude-opus-4-1",          15.00, 75.00 },
 };
 
+/* The price of @model_name, or NULL when the table has none. */
+static const ModelPrice *
+model_price(const gchar *model_name)
+{
+    gsize i;
+
+    for (i = 0; model_name != NULL && i < G_N_ELEMENTS(MODEL_PRICES); i++) {
+        if (g_ascii_strcasecmp(model_name, MODEL_PRICES[i].name) == 0)
+            return &MODEL_PRICES[i];
+    }
+
+    return NULL;
+}
+
 /* Compute actual cost in USD for @model_name given real token counts.
  * Returns 0.0 for unknown models. */
 static gdouble
 actual_cost_usd(const gchar *model_name, guint input_tokens, guint output_tokens)
 {
-    gsize i;
+    const ModelPrice *price = model_price(model_name);
 
-    if (model_name == NULL)
+    if (price == NULL)
         return 0.0;
-
-    for (i = 0; i < G_N_ELEMENTS(MODEL_PRICES); i++) {
-        if (g_ascii_strcasecmp(model_name, MODEL_PRICES[i].name) == 0) {
-            return (input_tokens  / 1e6) * MODEL_PRICES[i].in_per_m
-                 + (output_tokens / 1e6) * MODEL_PRICES[i].out_per_m;
-        }
-    }
-
-    return 0.0;
+    return (input_tokens  / 1e6) * price->in_per_m
+         + (output_tokens / 1e6) * price->out_per_m;
 }
 
 /* Estimate cost in USD for @model_name given @input_tokens.
@@ -169,22 +182,48 @@ actual_cost_usd(const gchar *model_name, guint input_tokens, guint output_tokens
 static gdouble
 model_cost_usd(const gchar *model_name, guint input_tokens)
 {
-    guint output_tokens;
-    gsize i;
+    /* ~1.5× */
+    return actual_cost_usd(model_name, input_tokens,
+                           input_tokens + (input_tokens / 2));
+}
 
-    if (model_name == NULL || input_tokens == 0)
-        return 0.0;
+/*
+ * What a side of the comparison is priced as: the model its provider
+ * runs, when lc_route_decision_set_models() said which, or else the
+ * provider's name, which is a model's in a config that names it so.
+ */
+static const gchar *
+selected_priced_as(const LcRouteDecision *d)
+{
+    return d->selected_priced != NULL ? d->selected_priced
+                                      : d->provider_name;
+}
 
-    output_tokens = input_tokens + (input_tokens / 2);  /* ~1.5× */
+static const gchar *
+default_priced_as(const LcRouteDecision *d)
+{
+    return d->default_priced != NULL ? d->default_priced : d->default_model;
+}
 
-    for (i = 0; i < G_N_ELEMENTS(MODEL_PRICES); i++) {
-        if (g_ascii_strcasecmp(model_name, MODEL_PRICES[i].name) == 0) {
-            return (input_tokens  / 1e6) * MODEL_PRICES[i].in_per_m
-                 + (output_tokens / 1e6) * MODEL_PRICES[i].out_per_m;
-        }
-    }
+static void
+price_estimate(LcRouteDecision *d)
+{
+    guint tokens = ai_scoring_result_get_estimated_tokens(d->scoring);
 
-    return 0.0;  /* unknown model — no price data */
+    d->cost_selected_usd = model_cost_usd(selected_priced_as(d), tokens);
+    d->cost_default_usd  = model_cost_usd(default_priced_as(d), tokens);
+}
+
+void
+lc_route_decision_set_models(LcRouteDecision *d,
+                             const gchar     *selected_model,
+                             const gchar     *default_model)
+{
+    g_return_if_fail(d != NULL);
+
+    g_set_str(&d->selected_priced, selected_model);
+    g_set_str(&d->default_priced, default_model);
+    price_estimate(d);
 }
 
 /* ================================================================== */
@@ -215,11 +254,17 @@ lc_route_decision_format_debug(const LcRouteDecision *d,
      * like claude-code where the session context is large.
      * Falls back to the pre-routing estimate when no usage data.
      */
-    if (actual_usage != NULL && d->default_model != NULL) {
+    if (d->default_model != NULL && model_price(selected_priced_as(d)) == NULL) {
+        /* No price is not a price of nothing, nor a saving of all of it */
+        g_string_append_printf(s, "\nCost: not known (no price for %s)",
+                               selected_priced_as(d));
+    } else if (actual_usage != NULL && d->default_model != NULL) {
         guint in_tok  = (guint)ai_usage_get_input_tokens(actual_usage);
         guint out_tok = (guint)ai_usage_get_output_tokens(actual_usage);
-        gdouble actual_cost  = actual_cost_usd(d->provider_name, in_tok, out_tok);
-        gdouble default_cost = actual_cost_usd(d->default_model, in_tok, out_tok);
+        gdouble actual_cost  = actual_cost_usd(selected_priced_as(d),
+                                               in_tok, out_tok);
+        gdouble default_cost = actual_cost_usd(default_priced_as(d),
+                                               in_tok, out_tok);
 
         if (default_cost > 0.0 &&
             g_ascii_strcasecmp(d->provider_name, d->default_model) != 0)
@@ -322,13 +367,8 @@ lc_smart_router_route(const gchar           *prompt,
     decision->scoring       = scoring;  /* takes ownership */
 
     /* Cost savings vs default model */
-    {
-        guint tokens = ai_scoring_result_get_estimated_tokens(scoring);
-
-        decision->default_model     = g_strdup(default_model);
-        decision->cost_selected_usd = model_cost_usd(provider_name,   tokens);
-        decision->cost_default_usd  = model_cost_usd(default_model,   tokens);
-    }
+    decision->default_model = g_strdup(default_model);
+    price_estimate(decision);
 
     g_info("Smart router: %s -> tier=%s provider=%s (confidence=%.2f)",
            lc_routing_profile_to_string(profile),

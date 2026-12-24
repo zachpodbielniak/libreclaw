@@ -78,6 +78,25 @@ const AiScoringResult *
 lc_route_decision_get_scoring_result(const LcRouteDecision *d);
 
 /**
+ * lc_route_decision_set_models:
+ * @d: an #LcRouteDecision
+ * @selected_model: (nullable): the model the selected provider runs, or
+ *   %NULL to price it by its name
+ * @default_model: (nullable): the model the default provider runs, or
+ *   %NULL to price it by its name
+ *
+ * Says what the two providers of the cost comparison run.  Prices are
+ * per model, and the router knows only the names given to the providers
+ * in ai.providers, which need not be models'.
+ *
+ * Since: 0.47.0
+ */
+void
+lc_route_decision_set_models(LcRouteDecision *d,
+                             const gchar     *selected_model,
+                             const gchar     *default_model);
+
+/**
  * lc_route_decision_format_debug:
  * @d: an #LcRouteDecision
  * @actual_usage: (nullable): actual token usage from the API response

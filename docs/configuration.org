@@ -984,6 +984,8 @@ Resolution order for bridge channels (highest priority last):
 3. =routing.*= smart routing --- only consulted if step 2 is unset
 4. =$OVERRIDE(model=<x>)= in the message body --- always wins, when the channel vouches for the text (a clawtilla frame with =overrides: false= does not) and for its sender (an unverified device in an encrypted Matrix room does not; Since 0.41.0, VENTURE #589)
 
+The answer is the message's own (Since 0.47.0): the model, the route and the effort settled for a message that waits behind another turn are applied when its own turn starts, and the next message without an =$OVERRIDE= has the session's model and the configured effort again.  A message steered into a running turn has no turn of its own, so its =$OVERRIDE= model and effort are not used.
+
 A message may also name a model for its own turn (the clawtilla frame's =model=, since 0.28.0). That is not part of this order: it is applied when the turn starts and taken back when it ends, so it never outlives the one turn it was for.
 
 *** =channels.clawtilla= (Since 0.26.0)
@@ -1206,7 +1208,7 @@ hooks:
     - "/usr/local/bin/post-tts-hook.sh"
 #+end_src
 
-All four run on a worker thread, never the main loop, so a slow hook delays only the message it belongs to. For TTS that thread does the whole step for one reply (since VENTURE #285): the =pre_tts= hooks, synthesis (the provider call, bounded by its timeout, then the Opus conversion with =ffmpeg=), writing the audio file, and the =post_tts= hooks. The reply is sent from the main loop once that step is done, and the typing indicator stays up meanwhile. Audio filter plugins (=LcAudioFilter=) are called on that thread as well, and two replies may synthesise at once.
+All four run on a worker thread, never the main loop, so a slow hook delays only the message it belongs to. For TTS that thread does the whole step for one reply (since VENTURE #285): the =pre_tts= hooks, synthesis (the provider call, bounded by its timeout, then the Opus conversion with =ffmpeg=), writing the audio file, and the =post_tts= hooks. The reply is sent from the main loop once that step is done, and the typing indicator stays up meanwhile; when the session's next turn has started by then, its indicator is its own and is not stopped by the reply (Since 0.47.0). Audio filter plugins (=LcAudioFilter=) are called on that thread as well, and two replies may synthesise at once.
 
 --------------
 
@@ -1443,6 +1445,8 @@ When =debug_output= is =true=, every AI response includes a footer like:
 routing: tier=MEDIUM score=0.24 confidence=0.85 profile=auto → sonnet
 signals: [code, technical]
 #+end_example
+
+The footer also gives the cost next to what the default provider would have cost, priced by the models the two providers run (Since 0.47.0; by the providers' names before, which gave =$0= for a provider not named after its model). A model with no price in the table is said to be not known.
 
 This is useful for verifying that the scorer is classifying prompts correctly and that the tier-to-provider mapping makes sense. Disable in production.
 

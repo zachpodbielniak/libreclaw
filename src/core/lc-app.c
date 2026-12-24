@@ -196,6 +196,37 @@ typedef struct {
     gchar          *stt_override;  /* owned */
 } SttThreadData;
 
+/*
+ * TurnChoice:
+ *
+ * The model and effort a message's own turn runs with, settled when the
+ * message arrives and applied as that turn starts (turn_choice_apply()).
+ * A session's messages wait for one another, so set on the session at
+ * arrival they described whichever turn ran next: a queued message with
+ * no $OVERRIDE took the model of one that had, and the other way round.
+ */
+typedef struct {
+    GPtrArray        *pins;     /* models laid over the default, in order */
+    LcRouteDecision  *route;    /* smart routing's, or NULL */
+    gboolean          routed;   /* smart routing was asked, with @profile */
+    LcRoutingProfile  profile;
+    gchar            *effort;   /* NULL for the CLI's own */
+} TurnChoice;
+
+static void
+turn_choice_free(TurnChoice *choice)
+{
+    if (choice == NULL)
+        return;
+
+    g_ptr_array_unref(choice->pins);
+    g_clear_pointer(&choice->route, lc_route_decision_free);
+    g_free(choice->effort);
+    g_slice_free(TurnChoice, choice);
+}
+
+static void turn_typing_free(gpointer boxed);
+
 /**
  * MessageHandlerData:
  * @app: weak reference to the owning #LcApp
@@ -212,7 +243,9 @@ typedef struct {
  * the finish callback knows where to send the response.  The typing
  * indicator is deliberately not here: it belongs to the *turn*, which
  * starts when the session drains the message, not when this struct is
- * made -- see on_session_turn_started().
+ * made -- see on_session_turn_started().  Only a turn that is over and
+ * whose reply is still being made (outbound TTS) hands its indicator
+ * over, since the session may be on its next turn by then.
  */
 typedef struct {
     GWeakRef          app;
@@ -230,6 +263,10 @@ typedef struct {
     LcOtelSpan       *otel_span; /* root message processing span (nullable) */
     gchar            *session_key;  /* where its cancellable is filed */
     GCancellable     *cancellable;  /* this message's own (nullable) */
+    TurnChoice       *choice;       /* what its turn runs with (nullable) */
+    gint64            turn_tokens;  /* what its turn used, once it ended */
+    gpointer          typing;       /* its TurnTyping, while its reply is
+                                     * made after the turn (nullable) */
 } MessageHandlerData;
 
 static MessageHandlerData *
@@ -280,6 +317,8 @@ message_handler_data_free(MessageHandlerData *data)
     g_free(data->voice_override);
     g_free(data->progress_preview);
     g_free(data->progress_thread_id);
+    turn_choice_free(data->choice);
+    turn_typing_free(data->typing);
     lc_otel_span_unref(data->otel_span);
     g_slice_free(MessageHandlerData, data);
 }
@@ -1916,17 +1955,34 @@ on_session_turn_started(
  * call it for a message that did not become a turn: a queue-overflow
  * rejection happens while another turn runs, and the armed indicator
  * is that turn's (VENTURE #888).
+ *
+ * @data is the message whose turn it was.  When its reply was made after
+ * the turn it holds the indicator itself, and the session's is the next
+ * turn's: left alone, and in the same room it is what the room shows.
  */
 static void
 turn_typing_stop(
-    LcApp     *app,
-    LcSession *session
+    LcApp              *app,
+    LcSession          *session,
+    MessageHandlerData *data
 ){
     TurnTyping *tt;
     LcChannel  *channel;
 
-    tt = (TurnTyping *)g_object_steal_data(G_OBJECT(session),
-                                           TURN_TYPING_KEY);
+    if (data->typing != NULL) {
+        TurnTyping *now = g_object_get_data(G_OBJECT(session),
+                                            TURN_TYPING_KEY);
+
+        tt = g_steal_pointer(&data->typing);
+        if (now != NULL && g_strcmp0(now->room_id, tt->room_id) == 0 &&
+            g_strcmp0(now->channel_id, tt->channel_id) == 0) {
+            turn_typing_free(tt);
+            return;
+        }
+    } else {
+        tt = (TurnTyping *)g_object_steal_data(G_OBJECT(session),
+                                               TURN_TYPING_KEY);
+    }
     if (tt == NULL)
         return;
 
@@ -1943,8 +1999,9 @@ turn_typing_stop(
 }
 
 typedef struct {
-    LcApp     *app;
-    LcSession *session;
+    LcApp              *app;
+    LcSession          *session;
+    MessageHandlerData *data;
 } TurnTypingRef;
 
 /* lc_channel_send_reply()'s hook: typing stops as the last part goes. */
@@ -1953,7 +2010,7 @@ on_reply_last_part(gpointer user_data)
 {
     TurnTypingRef *ref = (TurnTypingRef *)user_data;
 
-    turn_typing_stop(ref->app, ref->session);
+    turn_typing_stop(ref->app, ref->session, ref->data);
 }
 
 /* ------------------------------------------------------------------ */
@@ -7441,6 +7498,7 @@ typedef struct {
 	gchar            *session_key;   /* owned */
 	gchar            *tts_override;  /* owned */
 	gchar            *voice_override;/* owned */
+	TurnChoice       *choice;        /* owned */
 } GuardianDispatchCtx;
 
 static GuardianDispatchCtx *
@@ -7499,6 +7557,7 @@ guardian_dispatch_ctx_free(GuardianDispatchCtx *ctx)
 	g_free(ctx->session_key);
 	g_free(ctx->tts_override);
 	g_free(ctx->voice_override);
+	turn_choice_free(ctx->choice);
 	g_slice_free(GuardianDispatchCtx, ctx);
 }
 
@@ -7518,12 +7577,199 @@ guardian_verdict_str(LcGuardianVerdict v)
     }
 }
 
+/* The per-room settings of @msg's room, or NULL when it has none. */
+static LcRoomConfig *
+room_config_for(LcApp *self, const LcInboundMessage *msg)
+{
+    GPtrArray   *rooms = lc_config_get_matrix_room_configs(self->config);
+    const gchar *room_id = lc_inbound_message_get_room_id(msg);
+    guint        i;
+
+    for (i = 0; rooms != NULL && room_id != NULL && i < rooms->len; i++) {
+        LcRoomConfig *rc = g_ptr_array_index(rooms, i);
+
+        if (g_strcmp0(lc_room_config_get_room_id(rc), room_id) == 0)
+            return rc;
+    }
+    return NULL;
+}
+
+/* The model the provider called @name runs: @name itself when no
+ * provider is, as apply_provider_to_session() reads it. */
+static const gchar *
+provider_model(LcApp *self, const gchar *name)
+{
+    LcActiveProvider *ap = (name != NULL && self->provider_table != NULL)
+        ? g_hash_table_lookup(self->provider_table, name) : NULL;
+
+    return ap != NULL ? ap->model : name;
+}
+
+/*
+ * turn_choice_new:
+ * @self: an #LcApp
+ * @msg: the message, as it goes to the session
+ * @no_routing: an $OVERRIDE came with it, so smart routing is not asked
+ * @model: (nullable): the $OVERRIDE's model
+ * @effort: (nullable): the $OVERRIDE's effort
+ *
+ * Settles what @msg's turn runs with: the room's model, then the bridge
+ * channels', then the $OVERRIDE's, over the default; smart routing where
+ * nothing pinned one; the effort of the message, its room or the config.
+ */
+static TurnChoice *
+turn_choice_new(
+    LcApp                  *self,
+    const LcInboundMessage *msg,
+    gboolean                no_routing,
+    const gchar            *model,
+    const gchar            *effort
+){
+    TurnChoice   *choice = g_slice_new0(TurnChoice);
+    LcRoomConfig *room = room_config_for(self, msg);
+    const gchar  *channel_id = lc_inbound_message_get_channel_id(msg);
+    const LcRoutingConfig *routing;
+
+    choice->pins = g_ptr_array_new_with_free_func(g_free);
+
+    /* Per-room model */
+    if (room != NULL && lc_room_config_get_model(room) != NULL)
+        g_ptr_array_add(choice->pins,
+                        g_strdup(lc_room_config_get_model(room)));
+
+    /* Per-channel default for bridge channels (Since 0.21.0).
+     *
+     * `channels.bridge.model` overrides the global default for every
+     * channel whose id starts with "bridge:".  When set, smart routing
+     * is bypassed for that channel — the configured model is used as
+     * a hard pin unless a per-message $OVERRIDE(model=...) directive
+     * supersedes it below.  Bridge channels don't have a stable room
+     * id (each remote tool host picks its own), so this is the
+     * coarsest knob that still distinguishes bridge traffic from the
+     * global default. */
+    if (channel_id != NULL && g_str_has_prefix(channel_id, "bridge:")) {
+        const gchar *bridge_model = lc_config_get_channel_string(
+            self->config, "bridge", "model");
+
+        if (bridge_model != NULL && bridge_model[0] != '\0') {
+            g_ptr_array_add(choice->pins, g_strdup(bridge_model));
+            no_routing = TRUE;
+            g_debug("channels.bridge.model='%s' for channel '%s' "
+                    "(routing skipped)", bridge_model, channel_id);
+        }
+    }
+
+    /* $OVERRIDE model (supersedes both) */
+    if (model != NULL) {
+        g_ptr_array_add(choice->pins, g_strdup(model));
+        no_routing = TRUE;
+        g_warning("$OVERRIDE applied: model='%s' (routing skipped)", model);
+    }
+
+    /* Smart routing */
+    routing = lc_config_get_routing_config(self->config);
+    if (!no_routing && routing != NULL &&
+        lc_routing_config_get_enabled(routing))
+    {
+        const gchar *def = lc_config_get_ai_default_provider_name(self->config);
+
+        choice->routed  = TRUE;
+        choice->profile = lc_routing_config_get_default_profile(routing);
+        if (room != NULL && lc_room_config_get_routing_profile(room) != NULL)
+            choice->profile = lc_routing_profile_from_string(
+                lc_room_config_get_routing_profile(room));
+
+        choice->route = lc_smart_router_route(
+            lc_inbound_message_get_body(msg), NULL, routing,
+            choice->profile, def);
+
+        if (choice->route != NULL) {
+            const gchar *to =
+                lc_route_decision_get_provider_name(choice->route);
+
+            lc_route_decision_set_models(choice->route,
+                                         provider_model(self, to),
+                                         provider_model(self, def));
+            g_warning("Smart routing: profile=%s tier=%s -> provider='%s'",
+                      lc_routing_profile_to_string(
+                          lc_route_decision_get_profile(choice->route)),
+                      ai_prompt_tier_to_string(
+                          lc_route_decision_get_tier(choice->route)),
+                      to);
+        } else {
+            g_warning("Smart routing: no decision (profile=%s)",
+                      lc_routing_profile_to_string(choice->profile));
+        }
+    }
+
+    /* Effort: the message's, its room's, the config's */
+    if (effort == NULL && room != NULL)
+        effort = lc_room_config_get_effort_level(room);
+    if (effort == NULL)
+        effort = lc_config_get_ai_default_effort(self->config);
+    choice->effort = g_strdup(effort);
+
+    return choice;
+}
+
+/*
+ * The session is about to run the message of @user_data (its
+ * #MessageHandlerData): its choice goes on the session, over what the
+ * turn before it left there.
+ */
+static void
+on_turn_prepare(LcSession *session, gpointer user_data)
+{
+    MessageHandlerData *data = user_data;
+    TurnChoice *choice = data->choice;
+    g_autoptr(LcApp) self = g_weak_ref_get(&data->app);
+    guint i;
+
+    if (self == NULL || choice == NULL)
+        return;
+
+    /* The baseline: the configured default, or with ai.model a list and
+     * no provider named, the first of the list */
+    if (!apply_provider_to_session(
+            self, session,
+            lc_config_get_ai_default_provider_name(self->config)) &&
+        self->provider_table != NULL &&
+        g_hash_table_size(self->provider_table) == 0)
+        apply_provider_to_session(self, session,
+                                  lc_config_get_ai_model(self->config));
+
+    /*
+     * Then what !swap_model chose for this session: the baseline is put
+     * back on every turn, and used to undo the swap on the very next
+     * one.  A per-room model, $OVERRIDE and smart routing still win.
+     */
+    apply_provider_to_session(self, session,
+                              lc_session_get_chosen_model(session));
+
+    for (i = 0; i < choice->pins->len; i++)
+        apply_provider_to_session(self, session,
+                                  g_ptr_array_index(choice->pins, i));
+
+    if (choice->routed)
+        lc_session_set_routing(session,
+                               lc_config_get_routing_config(self->config),
+                               choice->profile);
+    if (choice->route != NULL)
+        apply_provider_to_session(self, session,
+            lc_route_decision_get_provider_name(choice->route));
+    lc_session_set_last_route_decision(session, choice->route);
+
+    /* None as well, or one message's effort would stay for the rest */
+    lc_session_set_effort_level(session, choice->effort);
+}
+
 /*
  * dispatch_to_ai_session:
  *
  * Common path that sets up message tracking, typing indicators,
  * progress timers, and fires lc_session_process_message_async.
  * Optionally prepends @guardian_context to the message body (WARN).
+ * @choice is taken: what the message's turn runs with.
  * @guardian_result is borrowed (read-only) and may be NULL.
  */
 static void
@@ -7535,6 +7781,7 @@ dispatch_to_ai_session(
     const gchar        *session_key,
     const gchar        *tts_override,
     const gchar        *voice_override,
+    TurnChoice         *choice,
     const gchar        *guardian_context,
     LcGuardianResult   *guardian_result
 ){
@@ -7559,6 +7806,7 @@ dispatch_to_ai_session(
 	                                lc_channel_get_id(channel));
 	data->tts_override   = g_strdup(tts_override);
 	data->voice_override = g_strdup(voice_override);
+	data->choice         = choice;
 
 	/* Begin root OTel span for the full message processing lifecycle */
 	data->otel_span = lc_otel_span_begin("libreclaw.message.process", NULL);
@@ -7574,9 +7822,8 @@ dispatch_to_ai_session(
 
 		/* Routing decision attributes */
 		{
-			const LcRouteDecision *route;
+			const LcRouteDecision *route = choice->route;
 
-			route = lc_session_get_last_route_decision(session);
 			if (route != NULL) {
 				const AiScoringResult *sr;
 
@@ -7700,9 +7947,11 @@ dispatch_to_ai_session(
 		}
 		g_ptr_array_add(pending, g_object_ref(data->cancellable));
 
-		lc_session_process_message_async(session, final_msg,
-		                                 data->cancellable,
-		                                 on_process_message_finish, data);
+		lc_session_process_message_prepared(session, final_msg,
+		                                    data->cancellable,
+		                                    on_turn_prepare,
+		                                    on_process_message_finish,
+		                                    data);
 	}
 
 	lc_inbound_message_free(final_msg);
@@ -7789,6 +8038,7 @@ on_guardian_evaluate_done(
 		dispatch_to_ai_session(app, ctx->channel, ctx->filtered_msg,
 		                       ctx->session, ctx->session_key,
 		                       ctx->tts_override, ctx->voice_override,
+		                       g_steal_pointer(&ctx->choice),
 		                       NULL, NULL);
 		guardian_dispatch_ctx_free(ctx);
 		return;
@@ -7799,6 +8049,7 @@ on_guardian_evaluate_done(
 		dispatch_to_ai_session(app, ctx->channel, ctx->filtered_msg,
 		                       ctx->session, ctx->session_key,
 		                       ctx->tts_override, ctx->voice_override,
+		                       g_steal_pointer(&ctx->choice),
 		                       NULL, NULL);
 		guardian_dispatch_ctx_free(ctx);
 		return;
@@ -7861,6 +8112,7 @@ on_guardian_evaluate_done(
 		dispatch_to_ai_session(app, ctx->channel, ctx->filtered_msg,
 		                       ctx->session, ctx->session_key,
 		                       ctx->tts_override, ctx->voice_override,
+		                       g_steal_pointer(&ctx->choice),
 		                       advisory, gresult);
 		break;
 	}
@@ -7874,6 +8126,7 @@ on_guardian_evaluate_done(
 		dispatch_to_ai_session(app, ctx->channel, ctx->filtered_msg,
 		                       ctx->session, ctx->session_key,
 		                       ctx->tts_override, ctx->voice_override,
+		                       g_steal_pointer(&ctx->choice),
 		                       NULL, gresult);
 		break;
 	}
@@ -8021,6 +8274,7 @@ process_msg_after_stt(SttCtx *ctx, gchar *transcript)
     g_autofree gchar   *effort_override = g_steal_pointer(&ctx->effort_override);
     g_autofree gchar   *session_key = NULL;
     LcSession          *session;
+    TurnChoice         *choice;
 
     /* Apply transcript to the message body if present */
     if (transcript != NULL) {
@@ -8228,211 +8482,9 @@ process_msg_after_stt(SttCtx *ctx, gchar *transcript)
             session, lc_config_get_ai_claude_settings(self->config));
     }
 
-    /* Apply the configured default provider as the baseline */
-    apply_provider_to_session(
-        self, session,
-        lc_config_get_ai_default_provider_name(self->config));
-
-    /*
-     * Then what !swap_model chose for this session: the baseline is put
-     * back on every message, and used to undo the swap on the very next
-     * one.  A per-room model, $OVERRIDE and smart routing still win.
-     */
-    apply_provider_to_session(self, session,
-                              lc_session_get_chosen_model(session));
-
-    /* Apply per-room model override if configured */
-    {
-        GPtrArray   *room_cfgs;
-        const gchar *msg_room_id;
-
-        msg_room_id = lc_inbound_message_get_room_id(filtered_msg);
-        room_cfgs   = lc_config_get_matrix_room_configs(self->config);
-
-        if (room_cfgs != NULL && msg_room_id != NULL) {
-            guint ri;
-
-            for (ri = 0; ri < room_cfgs->len; ri++) {
-                LcRoomConfig *rc;
-
-                rc = (LcRoomConfig *)g_ptr_array_index(room_cfgs, ri);
-                if (g_strcmp0(lc_room_config_get_room_id(rc),
-                              msg_room_id) == 0)
-                {
-                    const gchar *room_model;
-
-                    room_model = lc_room_config_get_model(rc);
-                    if (room_model != NULL) {
-                        apply_provider_to_session(self, session,
-                                                  room_model);
-                        g_debug("Per-room provider/model override: '%s' for "
-                                "room '%s'",
-                                room_model, msg_room_id);
-                    }
-                    break;
-                }
-            }
-        }
-    }
-
-    /* Apply per-channel default for bridge channels (Since 0.21.0).
-     *
-     * `channels.bridge.model` overrides the global default for every
-     * channel whose id starts with "bridge:".  When set, smart routing
-     * is bypassed for that channel — the configured model is used as
-     * a hard pin unless a per-message $OVERRIDE(model=...) directive
-     * supersedes it below.  Bridge channels don't have a stable room
-     * id (each remote tool host picks its own), so this is the
-     * coarsest knob that still distinguishes bridge traffic from the
-     * global default. */
-    {
-        const gchar *msg_channel_id;
-        msg_channel_id = lc_inbound_message_get_channel_id(filtered_msg);
-        if (msg_channel_id != NULL
-            && g_str_has_prefix(msg_channel_id, "bridge:"))
-        {
-            const gchar *bridge_model;
-            bridge_model = lc_config_get_channel_string(
-                self->config, "bridge", "model");
-            if (bridge_model != NULL && bridge_model[0] != '\0') {
-                apply_provider_to_session(self, session, bridge_model);
-                lc_session_set_last_route_decision(session, NULL);
-                /* Suppress smart routing for this turn — the config
-                 * pin is the intended decision.  $OVERRIDE below can
-                 * still win because it runs after this and also flips
-                 * the guard. */
-                has_prompt_override = TRUE;
-                g_debug("channels.bridge.model='%s' applied for channel "
-                        "'%s' (routing skipped)",
-                        bridge_model, msg_channel_id);
-            }
-        }
-    }
-
-    /* Apply $OVERRIDE model (supersedes per-room config; skips routing) */
-    if (prompt_override_model != NULL) {
-        apply_provider_to_session(self, session, prompt_override_model);
-        lc_session_set_last_route_decision(session, NULL);
-        g_warning("$OVERRIDE applied: model='%s' (routing skipped)",
-                  prompt_override_model);
-    }
-
-    /* ---- Apply smart routing ---- */
-    {
-        const LcRoutingConfig *routing_config;
-
-        routing_config = lc_config_get_routing_config(self->config);
-
-        if (!has_prompt_override &&
-            routing_config != NULL &&
-            lc_routing_config_get_enabled(routing_config))
-        {
-            LcRoutingProfile  effective_profile;
-            LcRouteDecision  *decision;
-            const gchar      *body;
-
-            effective_profile =
-                lc_routing_config_get_default_profile(routing_config);
-
-            /* Check for per-room routing_profile override */
-            {
-                GPtrArray   *room_cfgs;
-                const gchar *msg_room_id;
-
-                msg_room_id = lc_inbound_message_get_room_id(filtered_msg);
-                room_cfgs   = lc_config_get_matrix_room_configs(self->config);
-
-                if (room_cfgs != NULL && msg_room_id != NULL) {
-                    guint ri;
-
-                    for (ri = 0; ri < room_cfgs->len; ri++) {
-                        LcRoomConfig *rc;
-
-                        rc = (LcRoomConfig *)g_ptr_array_index(
-                            room_cfgs, ri);
-                        if (g_strcmp0(lc_room_config_get_room_id(rc),
-                                      msg_room_id) == 0)
-                        {
-                            const gchar *rp;
-
-                            rp = lc_room_config_get_routing_profile(rc);
-                            if (rp != NULL)
-                                effective_profile =
-                                    lc_routing_profile_from_string(rp);
-                            break;
-                        }
-                    }
-                }
-            }
-
-            lc_session_set_routing(session, routing_config,
-                                   effective_profile);
-
-            body = lc_inbound_message_get_body(filtered_msg);
-            decision = lc_smart_router_route(
-                body, NULL, routing_config, effective_profile,
-                lc_config_get_ai_default_provider_name(self->config));
-
-            if (decision != NULL) {
-                g_warning("Smart routing: profile=%s tier=%s -> provider='%s'",
-                          lc_routing_profile_to_string(
-                              lc_route_decision_get_profile(decision)),
-                          ai_prompt_tier_to_string(
-                              lc_route_decision_get_tier(decision)),
-                          lc_route_decision_get_provider_name(decision));
-                apply_provider_to_session(
-                    self, session,
-                    lc_route_decision_get_provider_name(decision));
-                lc_session_set_last_route_decision(session, decision);
-                lc_route_decision_free(decision);
-            } else {
-                g_warning("Smart routing: no decision (profile=%s)",
-                          lc_routing_profile_to_string(effective_profile));
-            }
-        }
-    }
-
-    /* ---- Apply effort level ---- */
-    {
-        const gchar *effort;
-
-        effort = effort_override;
-
-        /* Fall back to per-room effort if no override */
-        if (effort == NULL) {
-            GPtrArray   *room_cfgs;
-            const gchar *msg_room_id;
-
-            msg_room_id = lc_inbound_message_get_room_id(filtered_msg);
-            room_cfgs   = lc_config_get_matrix_room_configs(self->config);
-
-            if (room_cfgs != NULL && msg_room_id != NULL) {
-                guint ri;
-
-                for (ri = 0; ri < room_cfgs->len; ri++) {
-                    LcRoomConfig *rc;
-
-                    rc = (LcRoomConfig *)g_ptr_array_index(room_cfgs, ri);
-                    if (g_strcmp0(lc_room_config_get_room_id(rc),
-                                  msg_room_id) == 0)
-                    {
-                        effort = lc_room_config_get_effort_level(rc);
-                        break;
-                    }
-                }
-            }
-        }
-
-        /* Fall back to global default effort */
-        if (effort == NULL)
-            effort = lc_config_get_ai_default_effort(self->config);
-
-        if (effort != NULL) {
-            lc_session_set_effort_level(session, effort);
-            g_debug("Effort level set to '%s'%s", effort,
-                    effort_override != NULL ? " ($OVERRIDE)" : "");
-        }
-    }
+    /* What this message's turn runs with; applied when the turn starts */
+    choice = turn_choice_new(self, filtered_msg, has_prompt_override,
+                             prompt_override_model, effort_override);
 
     /* ---- Guardian evaluation gate ---- */
     {
@@ -8453,6 +8505,7 @@ process_msg_after_stt(SttCtx *ctx, gchar *transcript)
             gctx = guardian_dispatch_ctx_new(
                 self, channel, filtered_msg, session,
                 session_key, tts_override, voice_override);
+            gctx->choice = choice;
 
             /* Fire LC_HOOK_GUARDIAN */
             /* Fire-and-forget on a worker: its stdout is ignored, and
@@ -8498,7 +8551,7 @@ process_msg_after_stt(SttCtx *ctx, gchar *transcript)
     /* No guardian needed — dispatch directly to AI session */
     dispatch_to_ai_session(self, channel, filtered_msg, session,
                            session_key, tts_override, voice_override,
-                           NULL, NULL);
+                           choice, NULL, NULL);
 
     lc_inbound_message_free(filtered_msg);
 
@@ -11098,6 +11151,10 @@ app_start_tts(
     job->strip_code_blocks = lc_config_get_tts_strip_code_blocks(app->config);
     lc_audio_config_free(tts_ac);
 
+    /* The indicator stays up till the reply is out, and the session may
+     * be on its next turn, with one of its own, before that */
+    data->typing = g_object_steal_data(G_OBJECT(session), TURN_TYPING_KEY);
+
     job->session  = g_object_ref(session);
     job->data     = data;
     job->outbound = g_steal_pointer(outbound);
@@ -11135,7 +11192,7 @@ app_send_reply(
     if (channel == NULL) {
         g_warning("Originating channel '%s' no longer registered",
                   data->channel_id);
-        turn_typing_stop(app, session);
+        turn_typing_stop(app, session, data);
         return;
     }
 
@@ -11167,8 +11224,6 @@ app_send_reply(
         JsonBuilder  *b;
         JsonNode     *root;
         g_autofree gchar *evt = NULL;
-        gint input_tokens  = lc_session_get_last_input_tokens(session);
-        gint output_tokens = lc_session_get_last_output_tokens(session);
 
         b = json_builder_new();
         json_builder_begin_object(b);
@@ -11181,8 +11236,7 @@ app_send_reply(
         json_builder_add_int_value(b,
             (gint64)strlen(lc_outbound_message_get_body(outbound)));
         json_builder_set_member_name(b, "tokens_used");
-        json_builder_add_int_value(b,
-            (gint64)(input_tokens + output_tokens));
+        json_builder_add_int_value(b, data->turn_tokens);
         json_builder_end_object(b);
         root = json_builder_get_root(b);
         evt  = json_to_string(root, FALSE);
@@ -11194,9 +11248,9 @@ app_send_reply(
     }
 
     if (app_reply_as_reaction(data, channel, outbound)) {
-        turn_typing_stop(app, session);
+        turn_typing_stop(app, session, data);
     } else {
-        TurnTypingRef typing = { app, session };
+        TurnTypingRef typing = { app, session, data };
 
         lc_channel_send_reply(channel, outbound, on_reply_last_part,
                               &typing);
@@ -11312,6 +11366,10 @@ on_process_message_finish(
      */
     rejected = g_error_matches(error, LC_ERROR, LC_ERROR_QUEUE_FULL);
 
+    /* Read now: once the reply's audio is made the session has moved on */
+    data->turn_tokens = (gint64)lc_session_get_last_input_tokens(session) +
+                        lc_session_get_last_output_tokens(session);
+
     /*
      * Kept with the indicator, which may drop later than this (a reply
      * that is only the routing footer), when the session may already be
@@ -11332,7 +11390,7 @@ on_process_message_finish(
      * every path below that ends without sending stops it itself.
      */
     if (outbound == NULL && !rejected)
-        turn_typing_stop(app, session);
+        turn_typing_stop(app, session, data);
 
     /* Stop progress timer */
     stop_progress_timer(data);
@@ -11479,7 +11537,7 @@ on_process_message_finish(
 
             if (outbound == NULL) {
                 g_debug("Outbound message suppressed by filter plugin");
-                turn_typing_stop(app, session);
+                turn_typing_stop(app, session, data);
                 goto out;
             }
         }
@@ -11498,7 +11556,7 @@ on_process_message_finish(
 
         if (outbound == NULL) {
             g_info("Outbound message suppressed by podomation filter");
-            turn_typing_stop(app, session);
+            turn_typing_stop(app, session, data);
             goto out;
         }
     }

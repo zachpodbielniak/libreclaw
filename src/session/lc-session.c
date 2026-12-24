@@ -43,6 +43,7 @@ typedef struct {
     GAsyncReadyCallback cb;
     gpointer            data;
     gboolean            continuation;
+    LcSessionTurnPrepare prepare;   /* called with @data as its turn starts */
 } QueuedMessage;
 
 static QueuedMessage *
@@ -4553,6 +4554,10 @@ drain_next_message(LcSession *self)
     g_free(self->turn_room);
     self->turn_room = g_strdup(lc_inbound_message_get_room_id(qm->msg));
 
+    /* What the sender of this message settled about its turn */
+    if (qm->prepare != NULL && !qm->continuation)
+        qm->prepare(self, qm->data);
+
     /*
      * Which backend takes this turn, before anything below is set on
      * the client: a move to a fallback builds a new one, and the room
@@ -5082,6 +5087,19 @@ lc_session_process_message_async(
     GAsyncReadyCallback cb,
     gpointer            data
 ){
+    lc_session_process_message_prepared(self, msg, cancellable, NULL, cb,
+                                        data);
+}
+
+void
+lc_session_process_message_prepared(
+    LcSession           *self,
+    LcInboundMessage    *msg,
+    GCancellable        *cancellable,
+    LcSessionTurnPrepare prepare,
+    GAsyncReadyCallback  cb,
+    gpointer             data
+){
     QueuedMessage *qm;
 
     g_return_if_fail(LC_IS_SESSION(self));
@@ -5114,6 +5132,7 @@ lc_session_process_message_async(
     }
 
     qm = queued_message_new(msg, cancellable, cb, data);
+    qm->prepare = prepare;
 
     if (session_try_steer(self, qm))
         return;

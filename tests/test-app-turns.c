@@ -12,7 +12,8 @@
  * it, and a `claude` that is a shell script: it answers with the model it
  * was asked for and 150 tokens of usage, says nothing when the prompt
  * holds SILENT, and refuses on a usage limit while a file named "limited"
- * exists.
+ * exists.  It writes a line per turn, "MODEL EFFORT", to a file named
+ * "turns" as it starts, and does not answer while one named "hold" exists.
  */
 
 #include <libreclaw.h>
@@ -45,6 +46,7 @@ struct _TestSinkChannel
 {
 	GObject    parent_instance;
 	GPtrArray *sent;
+	gboolean   typing;    /* what the last indicator said */
 };
 
 static void test_sink_channel_iface_init(LcChannelInterface *iface);
@@ -84,6 +86,13 @@ sink_send_message_async(
 	g_task_return_boolean(task, TRUE);
 }
 
+static void
+sink_set_typing(LcChannel *channel, const gchar *room_id, gboolean typing)
+{
+	(void)room_id;
+	TEST_SINK_CHANNEL(channel)->typing = typing;
+}
+
 static gboolean
 sink_task_finish(
 	LcChannel     *channel,
@@ -117,6 +126,7 @@ test_sink_channel_iface_init(LcChannelInterface *iface)
 	iface->connect_finish      = sink_task_finish;
 	iface->send_message_async  = sink_send_message_async;
 	iface->send_message_finish = sink_task_finish;
+	iface->set_typing          = sink_set_typing;
 }
 
 static void
@@ -187,11 +197,17 @@ fx_init(Fx *fx, const gchar *rest)
 	claude = g_strdup_printf(
 		"#!/bin/sh\n"
 		"model=\n"
+		"effort=none\n"
 		"while [ $# -gt 0 ]; do\n"
-		"  case \"$1\" in --model) model=\"$2\"; shift ;; esac\n"
+		"  case \"$1\" in\n"
+		"    --model) model=\"$2\"; shift ;;\n"
+		"    --effort) effort=\"$2\"; shift ;;\n"
+		"  esac\n"
 		"  shift\n"
 		"done\n"
 		"prompt=$(cat)\n"
+		"echo \"$model $effort\" >> '%s/turns'\n"
+		"while [ -e '%s/hold' ]; do sleep 0.05; done\n"
 		"if [ -e '%s/limited' ]; then\n"
 		"  echo 'API Error: Claude usage limit reached' >&2\n"
 		"  exit 1\n"
@@ -203,7 +219,7 @@ fx_init(Fx *fx, const gchar *rest)
 		"\"result\":\"%%s\",\"session_id\":\"sid\","
 		"\"usage\":{\"input_tokens\":100,\"output_tokens\":50}}\\n' "
 		"\"$text\"\n",
-		fx->dir);
+		fx->dir, fx->dir, fx->dir);
 	write_script(fx->dir, "claude", "CLAUDE_CODE_PATH", claude);
 	write_config(fx, rest);
 
@@ -259,6 +275,21 @@ ask(Fx *fx, const gchar *room, const gchar *body)
 	say(fx, room, body);
 	PUMP_UNTIL(fx->sink->sent->len > before);
 	return g_ptr_array_index(fx->sink->sent, before);
+}
+
+static guint
+count_lines(const gchar *dir, const gchar *name)
+{
+	g_autofree gchar *path = g_build_filename(dir, name, NULL);
+	g_autofree gchar *text = NULL;
+	guint n = 0;
+	const gchar *p;
+
+	if (!g_file_get_contents(path, &text, NULL, NULL))
+		return 0;
+	for (p = text; *p != '\0'; p++)
+		n += (*p == '\n');
+	return n;
 }
 
 /* Stops the app, which writes what is owed, and reads the rows back. */
@@ -443,6 +474,155 @@ test_swap_model_stays(void)
 	fx_clear(&fx);
 }
 
+/* ── A queue's messages keep their own model and effort ──────────── */
+
+/* The file named @name exists, or is gone. */
+static void
+flag(Fx *fx, const gchar *name, gboolean on)
+{
+	g_autofree gchar *path = g_build_filename(fx->dir, name, NULL);
+
+	if (on)
+		g_assert_true(g_file_set_contents(path, "", -1, NULL));
+	else
+		g_assert_cmpint(g_unlink(path), ==, 0);
+}
+
+static gboolean
+flagged(Fx *fx, const gchar *name)
+{
+	g_autofree gchar *path = g_build_filename(fx->dir, name, NULL);
+
+	return g_file_test(path, G_FILE_TEST_EXISTS);
+}
+
+/* What the CLI was started with for turn @n, "MODEL EFFORT". */
+static gchar *
+turn_ran_with(Fx *fx, guint n)
+{
+	g_autofree gchar *path = g_build_filename(fx->dir, "turns", NULL);
+	g_autofree gchar *text = NULL;
+	g_auto(GStrv) lines = NULL;
+
+	g_assert_true(g_file_get_contents(path, &text, NULL, NULL));
+	lines = g_strsplit(text, "\n", -1);
+	g_assert_cmpuint(g_strv_length(lines), >, n);
+	return g_strdup(lines[n]);
+}
+
+/*
+ * Four messages while the first one's turn runs.  Each turn has the model
+ * and the effort of its own message, and one that names neither has the
+ * session's own, whatever the message before it asked for.
+ */
+static void
+test_queued_messages_keep_their_choice(void)
+{
+	static const gchar * const expected[] = {
+		"opus medium", "sonnet high", "opus medium", "opus low",
+		"opus medium"
+	};
+	Fx fx = { 0 };
+	guint i;
+
+	fx_init(&fx, NAMED_AI);
+	flag(&fx, "hold", TRUE);
+	say(&fx, "room", "one");
+	PUMP_UNTIL(count_lines(fx.dir, "turns") == 1);
+	say(&fx, "room", "$OVERRIDE(model=small,effort=high) two");
+	say(&fx, "room", "three");
+	say(&fx, "room", "$OVERRIDE(effort=low) four");
+	say(&fx, "room", "five");
+	flag(&fx, "hold", FALSE);
+	PUMP_UNTIL(fx.sink->sent->len == G_N_ELEMENTS(expected));
+
+	for (i = 0; i < G_N_ELEMENTS(expected); i++) {
+		g_autofree gchar *ran = turn_ran_with(&fx, i);
+
+		g_assert_cmpstr(ran, ==, expected[i]);
+	}
+	fx_clear(&fx);
+}
+
+/*
+ * Smart routing's decision goes with its message: the footer of each
+ * answer names the provider that gave it, though a later message had been
+ * routed elsewhere before the first was answered.  The cost is the
+ * model's, by which the providers here are not named.
+ */
+static void
+test_queued_messages_keep_their_route(void)
+{
+	Fx fx = { 0 };
+	const gchar *first;
+	const gchar *second;
+
+	fx_init(&fx, NAMED_AI
+		"routing:\n"
+		"  enabled: true\n"
+		"  default_profile: auto\n"
+		"  debug_output: true\n"
+		"  profiles:\n"
+		"    auto:\n"
+		"      simple: small\n"
+		"      moderate: small\n"
+		"      complex: small\n"
+		"      reasoning: small\n");
+	flag(&fx, "hold", TRUE);
+	say(&fx, "room", "hello");
+	PUMP_UNTIL(count_lines(fx.dir, "turns") == 1);
+	say(&fx, "room", "$OVERRIDE(model=main) hello");
+	flag(&fx, "hold", FALSE);
+	PUMP_UNTIL(fx.sink->sent->len == 2);
+
+	first = g_ptr_array_index(fx.sink->sent, 0);
+	second = g_ptr_array_index(fx.sink->sent, 1);
+	g_assert_true(g_str_has_prefix(first, "answer from sonnet"));
+	g_assert_nonnull(strstr(first, "provider=small"));
+	g_assert_nonnull(strstr(first, "Cost: $"));
+	g_assert_null(strstr(first, "Cost: $0.00000"));
+	g_assert_cmpstr(second, ==, "answer from opus");
+	fx_clear(&fx);
+}
+
+/*
+ * A spoken reply is made after its turn, and the next turn starts
+ * meanwhile.  Sending that reply says nothing of the turn that is
+ * running: its indicator stays up until its own reply is out.
+ */
+static void
+test_spoken_reply_leaves_the_next_turn_typing(void)
+{
+	Fx fx = { 0 };
+
+	fx_init(&fx, FLAT_AI
+		"audio:\n"
+		"  tts:\n"
+		"    enabled: true\n"
+		"    provider: nobody\n"
+		"hooks:\n"
+		"  enabled: true\n"
+		"  pre_tts:\n"
+		"    - 'd=$(dirname \"$CLAUDE_CODE_PATH\"); touch \"$d/speaking\"; "
+		"while [ -e \"$d/mute\" ]; do sleep 0.05; done'\n");
+	flag(&fx, "mute", TRUE);
+	say(&fx, "room", "one");
+	PUMP_UNTIL(flagged(&fx, "speaking"));
+	g_assert_true(fx.sink->typing);
+
+	flag(&fx, "hold", TRUE);
+	say(&fx, "room", "two");
+	PUMP_UNTIL(count_lines(fx.dir, "turns") == 2);
+	flag(&fx, "mute", FALSE);
+	PUMP_UNTIL(fx.sink->sent->len == 1);
+	g_assert_true(fx.sink->typing);
+
+	flag(&fx, "hold", FALSE);
+	PUMP_UNTIL(fx.sink->sent->len == 2);
+	g_assert_false(fx.sink->typing);
+	fx_clear(&fx);
+}
+
 /*
  * A session's preview is cut between characters: fifty-one of three bytes
  * each used to end on a third of one, which is no UTF-8 for the store or
@@ -474,21 +654,6 @@ test_preview_is_whole_characters(void)
 }
 
 /* ── Cron overlap ────────────────────────────────────────────────── */
-
-static guint
-count_lines(const gchar *dir, const gchar *name)
-{
-	g_autofree gchar *path = g_build_filename(dir, name, NULL);
-	g_autofree gchar *text = NULL;
-	guint n = 0;
-	const gchar *p;
-
-	if (!g_file_get_contents(path, &text, NULL, NULL))
-		return 0;
-	for (p = text; *p != '\0'; p++)
-		n += (*p == '\n');
-	return n;
-}
 
 /*
  * Two shell jobs due every second, neither of which ends until it is let
@@ -702,6 +867,12 @@ main(int argc, char *argv[])
 	g_test_add_func("/app-turns/budget/refuses-a-turn",
 	                test_budget_refuses_a_turn);
 	g_test_add_func("/app-turns/swap-model/stays", test_swap_model_stays);
+	g_test_add_func("/app-turns/queue/keeps-model-and-effort",
+	                test_queued_messages_keep_their_choice);
+	g_test_add_func("/app-turns/queue/keeps-route",
+	                test_queued_messages_keep_their_route);
+	g_test_add_func("/app-turns/tts/leaves-the-next-turn-typing",
+	                test_spoken_reply_leaves_the_next_turn_typing);
 	g_test_add_func("/app-turns/session/preview-is-whole-characters",
 	                test_preview_is_whole_characters);
 	g_test_add_func("/app-turns/cron/does-not-overlap",
