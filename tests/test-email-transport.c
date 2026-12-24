@@ -67,6 +67,16 @@ typedef enum {
     TLS_AT_ONCE
 } FakeTls;
 
+/* One message of a fake mailbox. */
+typedef struct {
+    guint32  uid;
+    gboolean seen;
+    guint32  size;
+    guint    header_failures;   /* how often to refuse its header, then */
+    guint    body_failures;     /* its body */
+    gboolean gone;              /* deleted after it was found */
+} FakeMessage;
+
 /*
  * One fake server, IMAP or SMTP.  Serves connections one after another
  * until closed, and keeps every line it is sent.
@@ -83,6 +93,9 @@ typedef struct {
     GThread         *thread;
     GMutex           lock;
     GString         *seen;      /* under @lock */
+    GArray          *mailbox;   /* FakeMessage, under @lock; NULL is empty */
+    guint            uid_validity;
+    guint            logouts;   /* under @lock */
 } FakeMail;
 
 static void
@@ -139,6 +152,80 @@ secure(
     return g_steal_pointer(&tls);
 }
 
+/* The answer to a UID command on a mailbox with mail in it. */
+static gchar *
+answer_uid(
+    FakeMail    *f,
+    const gchar *tag,
+    const gchar *command
+){
+    GString *reply = g_string_new(NULL);
+    const gchar *status = "OK";
+    guint i;
+
+    g_mutex_lock(&f->lock);
+    if (g_str_has_prefix(command, "SEARCH")) {
+        gboolean unseen = strstr(command, "UNSEEN") != NULL;
+        const gchar *range = strstr(command, " UID ");
+        guint64 from = range != NULL
+            ? g_ascii_strtoull(range + 5, NULL, 10) : 0;
+
+        g_string_append(reply, "* SEARCH");
+        for (i = 0; i < f->mailbox->len; i++) {
+            FakeMessage *m = &g_array_index(f->mailbox, FakeMessage, i);
+
+            if (unseen ? !m->seen : m->uid >= from)
+                g_string_append_printf(reply, " %u", m->uid);
+        }
+        g_string_append(reply, "\r\n");
+    } else {
+        const gchar *rest = strchr(command, ' ');
+        guint64 uid = rest != NULL ? g_ascii_strtoull(rest, NULL, 10) : 0;
+
+        for (i = 0; i < f->mailbox->len; i++) {
+            FakeMessage *m = &g_array_index(f->mailbox, FakeMessage, i);
+            g_autofree gchar *text = NULL;
+            const gchar *what = NULL;
+            guint *failures = NULL;
+
+            if (m->uid != uid || m->gone)
+                continue;
+            if (g_str_has_prefix(command, "STORE")) {
+                m->seen = m->seen || strstr(command, "Seen") != NULL;
+            } else if (strstr(command, "RFC822.SIZE") != NULL &&
+                       m->body_failures > 0) {
+                status = "NO";
+            } else if (strstr(command, "RFC822.SIZE") != NULL) {
+                g_string_append_printf(reply,
+                    "* 1 FETCH (UID %u RFC822.SIZE %u)\r\n", m->uid, m->size);
+            } else if (strstr(command, "RFC822.HEADER") != NULL) {
+                what = "RFC822.HEADER";
+                failures = &m->header_failures;
+                text = g_strdup_printf("From: alice@company.com\r\n"
+                                       "Subject: mail %u\r\n\r\n", m->uid);
+            } else if (strstr(command, "RFC822.TEXT") != NULL) {
+                what = "RFC822.TEXT";
+                failures = &m->body_failures;
+                text = g_strdup_printf("body %u", m->uid);
+            }
+            if (failures != NULL && *failures > 0) {
+                (*failures)--;
+                status = "NO";
+            } else if (what != NULL) {
+                g_string_append_printf(reply,
+                    "* 1 FETCH (UID %u %s {%" G_GSIZE_FORMAT "}\r\n%s)\r\n",
+                    m->uid, what, strlen(text), text);
+                if (g_str_equal(what, "RFC822.TEXT"))
+                    m->seen = TRUE;
+            }
+        }
+    }
+    g_mutex_unlock(&f->lock);
+
+    g_string_append_printf(reply, "%s %s done\r\n", tag, status);
+    return g_string_free(reply, FALSE);
+}
+
 static void
 serve_imap(
     FakeMail  *f,
@@ -172,15 +259,23 @@ serve_imap(
             reply = g_strdup_printf("%s %s\r\n", words[0],
                                     good ? "OK in" : "NO wrong password");
         } else if (g_ascii_strcasecmp(command, "SELECT") == 0) {
-            reply = g_strdup_printf("* 0 EXISTS\r\n* 0 RECENT\r\n"
+            reply = g_strdup_printf("* %u EXISTS\r\n* 0 RECENT\r\n"
+                                    "* OK [UIDVALIDITY %u] ok\r\n"
                                     "%s OK [READ-WRITE] done\r\n",
-                                    words[0]);
+                                    f->mailbox != NULL ? f->mailbox->len : 0,
+                                    MAX(f->uid_validity, 1), words[0]);
+        } else if (g_ascii_strcasecmp(command, "UID") == 0 &&
+                   f->mailbox != NULL) {
+            reply = answer_uid(f, words[0], words[2]);
         } else if (g_ascii_strcasecmp(command, "UID") == 0) {
             reply = g_strdup_printf("* SEARCH\r\n%s OK done\r\n",
                                     words[0]);
         } else if (g_ascii_strcasecmp(command, "LOGOUT") == 0) {
             reply = g_strdup_printf("* BYE\r\n%s OK done\r\n", words[0]);
             say(stream, reply);
+            g_mutex_lock(&f->lock);
+            f->logouts++;
+            g_mutex_unlock(&f->lock);
             return;
         } else {
             reply = g_strdup_printf("%s BAD unknown\r\n", words[0]);
@@ -332,6 +427,7 @@ fake_mail_free(FakeMail *f)
     g_object_unref(f->listener);
     g_object_unref(f->stop);
     g_string_free(f->seen, TRUE);
+    g_clear_pointer(&f->mailbox, g_array_unref);
     g_mutex_clear(&f->lock);
     g_free(f);
 }
@@ -341,6 +437,9 @@ fake_mail_free(FakeMail *f)
 /* Warnings that say no mail is read.  Not g_test_expect_message(): the
  * channel's info lines before one would fail it. */
 static guint warned = 0;
+
+/* Warnings that a message was given up. */
+static guint gave_up = 0;
 
 static void
 on_warning(
@@ -352,6 +451,10 @@ on_warning(
     (void)user_data;
     if (strstr(message, "no mail is read") != NULL) {
         warned++;
+        return;
+    }
+    if (strstr(message, "going on without it") != NULL) {
+        gave_up++;
         return;
     }
     g_log_default_handler(domain, level, message, NULL);
@@ -696,6 +799,212 @@ test_sends_in_order_before_the_disconnect(void)
     fake_mail_free(f);
 }
 
+/* ------------------------------------------------------------------ */
+/* Which mail a poll reads                                             */
+/* ------------------------------------------------------------------ */
+
+static void
+put_message(
+    FakeMail *f,
+    guint32   uid,
+    gboolean  seen,
+    guint     header_failures,
+    guint     body_failures
+){
+    FakeMessage m = { 0 };
+
+    m.uid = uid;
+    m.seen = seen;
+    m.size = 10;
+    m.header_failures = header_failures;
+    m.body_failures = body_failures;
+    g_mutex_lock(&f->lock);
+    g_array_append_val(f->mailbox, m);
+    g_mutex_unlock(&f->lock);
+}
+
+static gboolean
+is_seen(
+    FakeMail *f,
+    guint     i
+){
+    gboolean seen;
+
+    g_mutex_lock(&f->lock);
+    seen = g_array_index(f->mailbox, FakeMessage, i).seen;
+    g_mutex_unlock(&f->lock);
+    return seen;
+}
+
+static void
+on_received(
+    LcChannel        *channel,
+    LcInboundMessage *message,
+    gpointer          user_data
+){
+    GString *got = user_data;
+    const gchar *body = lc_inbound_message_get_body(message);
+    const gchar *subject = strstr(body, "Subject: mail ");
+
+    (void)channel;
+    g_assert_nonnull(subject);
+    g_string_append_printf(got, "%u%s ",
+        (guint)g_ascii_strtoull(subject + strlen("Subject: mail "), NULL, 10),
+        strstr(body, "\n\nbody ") != NULL ? "" : "-");
+}
+
+static gboolean
+quit_loop(gpointer data)
+{
+    g_main_loop_quit(data);
+    return G_SOURCE_REMOVE;
+}
+
+/* One poll of @f; the mail it delivered, "-" after one without a body. */
+static gchar *
+poll_mail(
+    Fixture  *fx,
+    FakeMail *f
+){
+    GString *got = g_string_new(NULL);
+    g_autoptr(GMainLoop) loop = g_main_loop_new(NULL, FALSE);
+    g_autoptr(GError) error = NULL;
+    gint64 deadline = g_get_monotonic_time() + 30 * G_USEC_PER_SEC;
+    guint before;
+    guint now;
+    gulong id;
+
+    g_mutex_lock(&f->lock);
+    before = now = f->logouts;
+    g_mutex_unlock(&f->lock);
+
+    id = g_signal_connect(fx->email, "message-received",
+                          G_CALLBACK(on_received), got);
+    g_assert_true(connect_channel(fx, &error));
+    g_assert_no_error(error);
+    while (now == before) {
+        g_assert_cmpint(g_get_monotonic_time(), <, deadline);
+        g_main_context_iteration(NULL, FALSE);
+        g_usleep(1000);
+        g_mutex_lock(&f->lock);
+        now = f->logouts;
+        g_mutex_unlock(&f->lock);
+    }
+
+    /* The server saw the end; the channel hears of it next. */
+    g_timeout_add(200, quit_loop, loop);
+    g_main_loop_run(loop);
+    g_signal_handler_disconnect(fx->email, id);
+
+    /* The next connect polls at once. */
+    lc_channel_disconnect_async(LC_CHANNEL(fx->email), NULL, NULL, NULL);
+    return g_strchomp(g_string_free(got, FALSE));
+}
+
+#define ASSERT_POLL(fx, f, want)                    \
+    G_STMT_START {                                  \
+        g_autofree gchar *got_ = poll_mail(fx, f);  \
+        g_assert_cmpstr(got_, ==, want);            \
+    } G_STMT_END
+
+/* A message that could not be fetched is asked for again, before any
+ * later one, and not for ever (VENTURE #1002). */
+static void
+test_failed_fetch_is_retried(void)
+{
+    FakeMail *f = fake_mail_new(FALSE, TLS_REFUSED, NULL, 0);
+    Fixture fx = { 0 };
+
+    f->mailbox = g_array_new(FALSE, TRUE, sizeof(FakeMessage));
+    put_message(f, 5, FALSE, 0, 0);
+    put_message(f, 6, TRUE, 0, 0);
+    put_message(f, 8, FALSE, 1, 0);
+    put_message(f, 9, FALSE, 0, 0);
+    fake_mail_start(f);
+    fixture_open(&fx, "127.0.0.1", f->port, 1, NULL);
+    gave_up = 0;
+
+    /* 6 was read elsewhere, and is not asked for on the way either. */
+    ASSERT_POLL(&fx, f, "5");
+    ASSERT_POLL(&fx, f, "8 9");
+    ASSERT_POLL(&fx, f, "");
+
+    put_message(f, 10, FALSE, 0, 1);
+    put_message(f, 11, FALSE, 0, G_MAXUINT);
+    put_message(f, 12, FALSE, 0, 0);
+    ASSERT_POLL(&fx, f, "");
+    ASSERT_POLL(&fx, f, "10");
+    ASSERT_POLL(&fx, f, "");
+    g_assert_cmpuint(gave_up, ==, 0);
+    ASSERT_POLL(&fx, f, "11- 12");
+    g_assert_cmpuint(gave_up, ==, 1);
+    ASSERT_POLL(&fx, f, "");
+
+    /* One deleted since holds nothing up. */
+    put_message(f, 13, FALSE, 0, 0);
+    put_message(f, 14, FALSE, 0, 0);
+    g_mutex_lock(&f->lock);
+    g_array_index(f->mailbox, FakeMessage, 7).gone = TRUE;
+    g_mutex_unlock(&f->lock);
+    ASSERT_POLL(&fx, f, "14");
+    g_assert_cmpuint(gave_up, ==, 1);
+
+    fixture_close(&fx);
+    fake_mail_free(f);
+}
+
+/* UIDs of a mailbox made anew say nothing about the old one's (#1002). */
+static void
+test_new_uid_validity_starts_over(void)
+{
+    FakeMail *f = fake_mail_new(FALSE, TLS_REFUSED, NULL, 0);
+    Fixture fx = { 0 };
+
+    f->mailbox = g_array_new(FALSE, TRUE, sizeof(FakeMessage));
+    f->uid_validity = 7;
+    put_message(f, 90, FALSE, 0, 0);
+    fake_mail_start(f);
+    fixture_open(&fx, "127.0.0.1", f->port, 1, NULL);
+    ASSERT_POLL(&fx, f, "90");
+
+    g_mutex_lock(&f->lock);
+    g_array_set_size(f->mailbox, 0);
+    f->uid_validity = 8;
+    g_mutex_unlock(&f->lock);
+    put_message(f, 1, TRUE, 0, 0);
+    put_message(f, 2, FALSE, 0, 0);
+    ASSERT_POLL(&fx, f, "2");
+    put_message(f, 3, FALSE, 0, 0);
+    ASSERT_POLL(&fx, f, "3");
+
+    fixture_close(&fx);
+    fake_mail_free(f);
+}
+
+/* A message whose body is too large to fetch is marked read all the same:
+ * a restart asks for the unread ones (#1002). */
+static void
+test_oversized_is_marked_read(void)
+{
+    FakeMail *f = fake_mail_new(FALSE, TLS_REFUSED, NULL, 0);
+    Fixture fx = { 0 };
+
+    f->mailbox = g_array_new(FALSE, TRUE, sizeof(FakeMessage));
+    put_message(f, 4, FALSE, 0, 0);
+    g_array_index(f->mailbox, FakeMessage, 0).size = 100 * 1024 * 1024;
+    fake_mail_start(f);
+
+    fixture_open(&fx, "127.0.0.1", f->port, 1, NULL);
+    ASSERT_POLL(&fx, f, "4-");
+    g_assert_true(is_seen(f, 0));
+    fixture_close(&fx);
+
+    fixture_open(&fx, "127.0.0.1", f->port, 1, NULL);
+    ASSERT_POLL(&fx, f, "");
+    fixture_close(&fx);
+    fake_mail_free(f);
+}
+
 int
 main(
     int   argc,
@@ -731,6 +1040,13 @@ main(
                     test_silent_server_does_not_hold_the_loop);
     g_test_add_func("/email-transport/send/in-order-before-disconnect",
                     test_sends_in_order_before_the_disconnect);
+
+    g_test_add_func("/email-transport/poll/failed-fetch-is-retried",
+                    test_failed_fetch_is_retried);
+    g_test_add_func("/email-transport/poll/new-uid-validity",
+                    test_new_uid_validity_starts_over);
+    g_test_add_func("/email-transport/poll/oversized-is-marked-read",
+                    test_oversized_is_marked_read);
 
     return g_test_run();
 }

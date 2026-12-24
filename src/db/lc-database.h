@@ -310,7 +310,7 @@ struct _LcDatabaseInterface {
                                        gint64       recorded_at,
                                        GError     **error);
 
-    /* totals the database adds up (Since 0.46.3; the two slots that were
+    /* totals the database adds up (Since 0.47.0; the two slots that were
      * reserved) */
     gboolean (*count_rows) (LcDatabase *self,
                             gint64     *messages,
@@ -670,7 +670,7 @@ gboolean    lc_database_add_audit_entry (LcDatabase  *self,
  *
  * Returns: %TRUE on success
  *
- * Since: 0.46.3
+ * Since: 0.47.0
  */
 gboolean    lc_database_count_rows         (LcDatabase  *self,
                                             gint64      *messages,
@@ -774,7 +774,7 @@ GPtrArray * lc_database_query_token_usage (LcDatabase  *self,
  * Returns: (transfer full) (nullable) (element-type LcDbTokenUsage): the
  *   totals, released with g_ptr_array_unref(), or %NULL on error
  *
- * Since: 0.46.3
+ * Since: 0.47.0
  */
 GPtrArray * lc_database_sum_token_usage   (LcDatabase  *self,
                                            GError     **error);

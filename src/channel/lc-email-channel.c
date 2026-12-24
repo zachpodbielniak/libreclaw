@@ -86,6 +86,91 @@ fetched_email_free(gpointer data)
     g_slice_free(FetchedEmail, fe);
 }
 
+/*
+ * How far one folder has been read.  The main thread owns it; a poll works
+ * on a copy, which replaces it when the poll is done.
+ */
+typedef struct {
+    guint32  uid_validity;  /* what the UIDs below belong to; 0 is unknown */
+    guint32  last_uid;      /* read up to here */
+    gboolean unseen;        /* the unread mail of the start is not all read
+                             * yet, so that is what to ask for */
+    guint32  failed_uid;    /* the message that could not be fetched, or 0 */
+    guint    failures;      /* how many polls in a row it could not */
+} FolderState;
+
+/* How many polls a message that cannot be fetched is waited for. */
+#define FETCH_TRIES (3)
+
+static GHashTable *
+folder_states_copy(GHashTable *states)
+{
+    GHashTable *copy = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
+                                             g_free);
+    GHashTableIter iter;
+    gpointer folder;
+    gpointer state;
+
+    g_hash_table_iter_init(&iter, states);
+    while (g_hash_table_iter_next(&iter, &folder, &state))
+        g_hash_table_insert(copy, g_strdup(folder),
+                            g_memdup2(state, sizeof(FolderState)));
+    return copy;
+}
+
+/*
+ * fetch_failed:
+ *
+ * Whether to stop reading the folder at @uid, which could not be fetched,
+ * and ask for it again at the next poll.  Reading on moved the last seen
+ * UID past it, and it was never asked for again (VENTURE #1002).  After
+ * FETCH_TRIES polls it is given up, so one bad message does not hold every
+ * later one.
+ */
+static gboolean
+fetch_failed(
+    FolderState *state,
+    const gchar *folder,
+    guint32      uid
+){
+    if (state->failed_uid != uid) {
+        state->failed_uid = uid;
+        state->failures = 0;
+    }
+    state->failures++;
+    if (state->failures < FETCH_TRIES) {
+        g_info("Email: UID %u in '%s' could not be fetched; the next poll "
+               "tries again", uid, folder);
+        return TRUE;
+    }
+
+    g_warning("Email: message UID %u in '%s' could not be fetched in %u "
+              "polls; going on without it", uid, folder, state->failures);
+    return FALSE;
+}
+
+/* The message is done with, whatever became of it. */
+static void
+folder_read_to(
+    FolderState *state,
+    guint32      uid
+){
+    state->last_uid = MAX(state->last_uid, uid);
+    state->failed_uid = 0;
+    state->failures = 0;
+}
+
+static gint
+compare_uids(
+    gconstpointer a,
+    gconstpointer b
+){
+    guint32 x = *(const guint32 *)a;
+    guint32 y = *(const guint32 *)b;
+
+    return x < y ? -1 : x > y;
+}
+
 static void lc_email_channel_iface_init(LcChannelInterface *iface);
 
 struct _LcEmailChannel
@@ -131,8 +216,8 @@ struct _LcEmailChannel
     gboolean  sending;
     GQueue    disconnects;      /* GTask* waiting for @sends to finish */
 
-    /* Folder tracking: folder name -> last seen UID */
-    GHashTable *folder_last_uid;
+    /* Folder tracking: folder name -> FolderState */
+    GHashTable *folder_states;
 
     /* Thread reply support */
     gboolean    thread_replies; /* if TRUE, reply with Re: subject + quoted body */
@@ -1196,11 +1281,9 @@ fetch_rfc822_size(
     r = mailimap_uid_fetch(imap, set, type, &result);
     mailimap_fetch_type_free(type);
     mailimap_set_free(set);
-    if (r != MAILIMAP_NO_ERROR || result == NULL) {
-        if (result != NULL)
-            mailimap_fetch_list_free(result);
+    /* With an error, libetpan has freed what it leaves in result. */
+    if (r != MAILIMAP_NO_ERROR || result == NULL)
         return FALSE;
-    }
     for (fit = clist_begin(result); fit != NULL && !found;
          fit = clist_next(fit)) {
         struct mailimap_msg_att *msg_att = clist_content(fit);
@@ -1468,7 +1551,7 @@ read_fetched_body(
 
 /* One poll's input. */
 typedef struct {
-    GHashTable *last_uid;       /* folder -> last seen UID, as text */
+    GHashTable *folders;        /* folder -> FolderState, the poll's own */
     gboolean    check_smtp;     /* read the SMTP credentials too */
 } PollJob;
 
@@ -1477,7 +1560,7 @@ poll_job_free(gpointer data)
 {
     PollJob *job = data;
 
-    g_hash_table_unref(job->last_uid);
+    g_hash_table_unref(job->folders);
     g_free(job);
 }
 
@@ -1588,6 +1671,26 @@ on_poll_logged_in(gpointer data)
     return G_SOURCE_REMOVE;
 }
 
+/* Marks @uid as read at the server.  Worker thread. */
+static void
+mark_seen(
+    mailimap *imap,
+    guint32   uid
+){
+    struct mailimap_set *set = mailimap_set_new_single(uid);
+    struct mailimap_flag_list *flags = mailimap_flag_list_new(clist_new());
+    struct mailimap_store_att_flags *store;
+    int r;
+
+    clist_append(flags->fl_list, mailimap_flag_new_seen());
+    store = mailimap_store_att_flags_new_add_flags_silent(flags);
+    r = mailimap_uid_store(imap, set, store);
+    if (r != MAILIMAP_NO_ERROR)
+        g_info("Email: UID %u could not be marked read (code %d)", uid, r);
+    mailimap_store_att_flags_free(store);
+    mailimap_set_free(set);
+}
+
 /**
  * fetch_new_emails_thread:
  * @task: the GTask
@@ -1598,7 +1701,7 @@ on_poll_logged_in(gpointer data)
  * Thread function: performs all blocking IMAP work and collects results
  * into a GPtrArray of FetchedEmail*. Returns the array via
  * g_task_return_pointer(), or the error when it could not log in. Never
- * touches main-thread-only state (folder_last_uid, email_cache, signals).
+ * touches main-thread-only state (folder_states, email_cache, signals).
  *
  * The configuration and allowed_senders are read-only after
  * construction, so accessing them from the thread is safe.
@@ -1609,9 +1712,8 @@ fetch_new_emails_thread(GTask        *task,
                         gpointer      task_data,
                         GCancellable *cancellable)
 {
-    LcEmailChannel *self         = LC_EMAIL_CHANNEL(source_obj);
-    PollJob        *job          = task_data;
-    GHashTable     *uid_snapshot = job->last_uid;
+    LcEmailChannel *self = LC_EMAIL_CHANNEL(source_obj);
+    PollJob        *job  = task_data;
     GPtrArray      *results;
 
     (void)cancellable;
@@ -1654,8 +1756,11 @@ fetch_new_emails_thread(GTask        *task,
     /* For each folder, check for new messages */
     for (i = 0; folders_to_check != NULL && folders_to_check[i] != NULL; i++) {
         const gchar *folder = folders_to_check[i];
-        const gchar *last_uid_str;
+        g_autoptr(GArray) uids = NULL;
+        FolderState *state;
+        guint32 uid_validity = 0;
         guint32 last_uid;
+        guint u;
         struct mailimap_search_key *search_key;
         clist *search_result = NULL;
         clistiter *cur;
@@ -1671,15 +1776,36 @@ fetch_new_emails_thread(GTask        *task,
 
         g_info("Email: Selected folder '%s' OK, searching for messages...", folder);
 
-        /* Get last seen UID from snapshot (not self->folder_last_uid) */
-        last_uid_str = g_hash_table_lookup(uid_snapshot, folder);
-        last_uid = last_uid_str != NULL
-            ? (guint32)g_ascii_strtoull(last_uid_str, NULL, 10) : 0;
+        state = g_hash_table_lookup(job->folders, folder);
+        if (state == NULL) {
+            state = g_new0(FolderState, 1);
+            state->unseen = TRUE;
+            g_hash_table_insert(job->folders, g_strdup(folder), state);
+        }
+
+        /*
+         * A UID means nothing under another UIDVALIDITY: a mailbox made
+         * anew counts from 1 again, and all its mail was below the last
+         * UID seen and never read (VENTURE #1002).
+         */
+        if (imap->imap_selection_info != NULL)
+            uid_validity = imap->imap_selection_info->sel_uidvalidity;
+        if (uid_validity != 0 && state->uid_validity != uid_validity) {
+            if (state->uid_validity != 0) {
+                g_message("Email: the server numbered '%s' anew; reading its "
+                          "unread mail", folder);
+                memset(state, 0, sizeof *state);
+                state->unseen = TRUE;
+            }
+            state->uid_validity = uid_validity;
+        }
+
+        last_uid = state->last_uid;
         g_info("Email: last_uid for '%s' = %u (first_run=%s)",
-                  folder, last_uid, last_uid == 0 ? "yes" : "no");
+                  folder, last_uid, state->unseen ? "yes" : "no");
 
         /* Build search key: UID range or UNSEEN for first run */
-        if (last_uid > 0) {
+        if (!state->unseen) {
             struct mailimap_set *uid_set;
             struct mailimap_set_item *item;
 
@@ -1701,7 +1827,7 @@ fetch_new_emails_thread(GTask        *task,
 
         /* UID SEARCH */
         g_info("Email: Running UID SEARCH on '%s' (search_type=%s)...",
-                  folder, last_uid > 0 ? "UID range" : "UNSEEN");
+                  folder, state->unseen ? "UNSEEN" : "UID range");
         r = mailimap_uid_search(imap, NULL, search_key, &search_result);
         /*
          * The key is the caller's to free (with its UID set): it leaked
@@ -1714,20 +1840,33 @@ fetch_new_emails_thread(GTask        *task,
             continue;
         }
 
-        if (search_result == NULL || clist_count(search_result) == 0) {
+        /* In order, so that "read up to" is true of what it says. */
+        uids = g_array_new(FALSE, FALSE, sizeof(guint32));
+        for (cur = search_result != NULL ? clist_begin(search_result) : NULL;
+             cur != NULL; cur = clist_next(cur)) {
+            guint32 found = *(uint32_t *)clist_content(cur);
+
+            if (found != state->failed_uid)
+                g_array_append_val(uids, found);
+        }
+        if (search_result != NULL)
+            mailimap_search_result_free(search_result);
+        /* Asked for by name: an attempt that broke off half way may have
+         * marked it read. */
+        if (state->failed_uid != 0)
+            g_array_append_val(uids, state->failed_uid);
+        g_array_sort(uids, compare_uids);
+
+        if (uids->len == 0) {
             g_info("Email: No new messages in '%s' (search returned empty)", folder);
-            if (search_result != NULL)
-                mailimap_search_result_free(search_result);
             continue;
         }
 
-        g_info("Email: Found %u new message(s) in '%s'",
-                  clist_count(search_result), folder);
+        g_info("Email: Found %u new message(s) in '%s'", uids->len, folder);
 
         /* For each UID, fetch RFC822.HEADER and RFC822.TEXT */
-        for (cur = clist_begin(search_result); cur != NULL;
-             cur = clist_next(cur)) {
-            uint32_t uid = *(uint32_t *)clist_content(cur);
+        for (u = 0; u < uids->len; u++) {
+            guint32 uid = g_array_index(uids, guint32, u);
             char *header_text = NULL;
             g_autofree gchar *from       = NULL;
             g_autofree gchar *subject    = NULL;
@@ -1767,8 +1906,13 @@ fetch_new_emails_thread(GTask        *task,
                 if (r != MAILIMAP_NO_ERROR || fetch_result == NULL) {
                     g_info("Email: UID FETCH failed for UID %u (code %d, result=%s)",
                               uid, r, fetch_result == NULL ? "null" : "non-null");
-                    if (fetch_result != NULL)
-                        mailimap_fetch_list_free(fetch_result);
+                    /* What libetpan leaves in fetch_result with an error is
+                     * freed already: freeing it again was a crash.
+                     * "OK" and nothing is a message deleted meanwhile. */
+                    if (r != MAILIMAP_NO_ERROR &&
+                        fetch_failed(state, folder, uid))
+                        break;
+                    folder_read_to(state, uid);
                     continue;
                 }
 
@@ -1811,6 +1955,7 @@ fetch_new_emails_thread(GTask        *task,
 
             if (header_text == NULL) {
                 g_info("Email: No RFC822.HEADER in fetch result for UID %u", uid);
+                folder_read_to(state, uid);
                 continue;
             }
 
@@ -1917,6 +2062,9 @@ fetch_new_emails_thread(GTask        *task,
                     email_body = g_strdup_printf(
                         "(Body not fetched: the message is %u bytes, over "
                         "max_email_size)", size);
+                    /* Fetching a body marks it read; without that this
+                     * message was delivered again after every restart. */
+                    mark_seen(imap, uid);
                 }
             }
             if (email_body == NULL) {
@@ -1970,11 +2118,18 @@ fetch_new_emails_thread(GTask        *task,
                     mailimap_fetch_list_free(body_result);
                 }
 
+                if (br != MAILIMAP_NO_ERROR &&
+                    fetch_failed(state, folder, uid)) {
+                    g_free(header_text);
+                    break;
+                }
             }   /* end RFC822.TEXT fetch */
 
             g_free(header_text);
 
-            /* Collect result — signal/cache/uid updates done on main thread */
+            folder_read_to(state, uid);
+
+            /* Collect result — signals and cache are the main thread's */
             {
                 FetchedEmail *fe = g_slice_new0(FetchedEmail);
                 fe->uid        = uid;
@@ -2003,7 +2158,8 @@ fetch_new_emails_thread(GTask        *task,
             }
         }
 
-        mailimap_search_result_free(search_result);
+        if (u == uids->len && state->last_uid > 0)
+            state->unseen = FALSE;
     }
 
     lc_email_imap_close(imap);
@@ -2021,7 +2177,7 @@ fetch_new_emails_thread(GTask        *task,
  * @user_data: unused
  *
  * Completion callback, runs on the GLib main context. Picks up collected
- * emails, updates folder_last_uid, caches for thread replies, and emits
+ * emails, takes over how far the folders were read, caches for thread replies, and emits
  * "message-received" signals — all safely on the main thread.
  */
 static void
@@ -2032,12 +2188,14 @@ fetch_new_emails_done(GObject      *source_obj,
     LcEmailChannel *self = LC_EMAIL_CHANNEL(source_obj);
     GError         *error = NULL;
     GPtrArray      *fetched;
+    PollJob        *job;
     guint           i;
 
     (void)user_data;
 
     self->is_polling = FALSE;
 
+    job = g_task_get_task_data(G_TASK(res));
     fetched = g_task_propagate_pointer(G_TASK(res), &error);
     if (error != NULL) {
         poll_failed(self, error);
@@ -2053,18 +2211,12 @@ fetch_new_emails_done(GObject      *source_obj,
     g_info("Email: fetch_new_emails_done(), processing %u message(s)",
               fetched->len);
 
-    for (i = 0; i < fetched->len; i++) {
-        FetchedEmail *fe = g_ptr_array_index(fetched, i);
-        gchar uid_str[32];
-        g_autoptr(LcInboundMessage) msg = NULL;
+    /* One poll at a time, so nothing changed these meanwhile. */
+    g_hash_table_unref(self->folder_states);
+    self->folder_states = g_hash_table_ref(job->folders);
 
-        /* Update last seen UID (main thread only) */
-        g_snprintf(uid_str, sizeof(uid_str), "%u", fe->uid);
-        g_hash_table_insert(self->folder_last_uid,
-                            g_strdup(fe->folder), g_strdup(uid_str));
-
-        deliver_fetched(self, fe);
-    }
+    for (i = 0; i < fetched->len; i++)
+        deliver_fetched(self, g_ptr_array_index(fetched, i));
 
     g_ptr_array_unref(fetched);
 }
@@ -2148,15 +2300,13 @@ lc_email_channel_test_deliver(
  * @self: the email channel
  *
  * Called on the main thread. Snapshots
- * folder_last_uid, and dispatches fetch_new_emails_thread to a GLib
+ * folder_states, and dispatches fetch_new_emails_thread to a GLib
  * thread-pool thread via GTask. Sets is_polling to prevent re-entrancy.
  */
 static void
 dispatch_email_poll(LcEmailChannel *self)
 {
     PollJob         *job;
-    GHashTableIter   iter;
-    gpointer         key, value;
     GTask           *task;
 
     if (self->is_polling) {
@@ -2167,14 +2317,10 @@ dispatch_email_poll(LcEmailChannel *self)
     if (self->imap_host == NULL)
         return;
 
-    /* Snapshot folder_last_uid so the thread has a consistent view */
+    /* The poll works on a copy of its own. */
     job = g_new0(PollJob, 1);
     job->check_smtp = self->state != LC_CHANNEL_STATE_CONNECTED;
-    job->last_uid = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
-                                          g_free);
-    g_hash_table_iter_init(&iter, self->folder_last_uid);
-    while (g_hash_table_iter_next(&iter, &key, &value))
-        g_hash_table_insert(job->last_uid, g_strdup(key), g_strdup(value));
+    job->folders = folder_states_copy(self->folder_states);
 
     self->is_polling = TRUE;
 
@@ -2752,8 +2898,8 @@ lc_email_channel_finalize(GObject *object)
     g_free(self->html_converter_command);
     g_free(self->trusted_authserv_id);
 
-    if (self->folder_last_uid != NULL)
-        g_hash_table_unref(self->folder_last_uid);
+    if (self->folder_states != NULL)
+        g_hash_table_unref(self->folder_states);
 
     if (self->email_cache != NULL)
         g_hash_table_unref(self->email_cache);
@@ -2782,7 +2928,7 @@ lc_email_channel_init(LcEmailChannel *self)
     self->attachment_dir = g_strdup(ATTACHMENT_DIR_DEFAULT);
     self->require_dmarc = TRUE;
     self->state = LC_CHANNEL_STATE_DISCONNECTED;
-    self->folder_last_uid = g_hash_table_new_full(g_str_hash, g_str_equal,
+    self->folder_states = g_hash_table_new_full(g_str_hash, g_str_equal,
                                                   g_free, g_free);
     self->thread_replies  = FALSE;
     self->email_cache     = g_hash_table_new_full(g_str_hash, g_str_equal,

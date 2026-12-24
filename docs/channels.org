@@ -402,6 +402,8 @@ channels:
 *** How It Works
 1. *Receiving emails*: The channel connects to the IMAP server and monitors the configured folders for new messages. It uses IDLE when available, falling back to polling at the configured interval.
 
+   The first poll of a folder reads its unread mail; later ones read what arrived after the last message read (its UID).  Since 0.47.0 (VENTURE #1002): a message that cannot be fetched is asked for again at the next poll, and the ones after it wait, for three polls; then a warning names it and reading goes on without it.  A folder the server numbers anew (another =UIDVALIDITY=: the mailbox was made again or restored) starts over with its unread mail.  A message over =max_email_size= is marked read like any other, so a restart does not deliver it again.
+
 2. *Security filtering*: Only emails from senders matching =allowed_senders= are processed. This is critical for preventing prompt injection attacks. The allowlist decides who is *answered*; whether the sender is *trusted* is decided apart, by DMARC (see [[#email-sender-authentication][Sender authentication]]).
 
 3. *Email parsing*: The email subject becomes message context, and the body becomes the message content passed to the AI.  Since 0.47.0 (VENTURE #1001) both are decoded: encoded words, base64 and quoted-printable, and the character set, into UTF-8.  Of a =multipart/alternative= the plain text is used when there is some, else the richest form that gives text; the text parts of any other multipart follow one another, and an attached message is read with its From, Date and Subject above it.  HTML goes through =html_handling=.  Before 0.47.0 the agent was given the raw source.
