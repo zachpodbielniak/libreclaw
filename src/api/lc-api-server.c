@@ -4095,10 +4095,9 @@ handle_metrics(LcApiServer *self, SoupServerMessage *msg)
     if (self->database != NULL && lc_database_is_open(self->database)) {
         g_autoptr(GPtrArray) rows = NULL;
 
-        rows = lc_database_query_token_usage(self->database, NULL, NULL,
-                                             0, 0, NULL);
+        rows = lc_database_sum_token_usage(self->database, NULL);
         if (rows != NULL) {
-            gint64 in_tok = 0, out_tok = 0, cost = 0;
+            gint64 in_tok = 0, out_tok = 0, cost = 0, turns = 0;
             guint  ri;
 
             for (ri = 0; ri < rows->len; ri++) {
@@ -4106,6 +4105,7 @@ handle_metrics(LcApiServer *self, SoupServerMessage *msg)
                 in_tok += r->input_tokens;
                 out_tok += r->output_tokens;
                 cost += r->cost_usd_micros;
+                turns += r->id;     /* how many this row adds up */
             }
 
             g_string_append(out,
@@ -4131,7 +4131,7 @@ handle_metrics(LcApiServer *self, SoupServerMessage *msg)
                 "# HELP libreclaw_ai_turns_total AI turns with reported usage\n"
                 "# TYPE libreclaw_ai_turns_total counter\n");
             g_string_append_printf(out,
-                "libreclaw_ai_turns_total %u\n", rows->len);
+                "libreclaw_ai_turns_total %"G_GINT64_FORMAT"\n", turns);
         }
     }
 

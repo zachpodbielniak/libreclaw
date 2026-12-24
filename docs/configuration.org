@@ -2020,6 +2020,8 @@ This does not authenticate anybody who can open a TCP connection to the port and
 | =/api/sessions= | GET    | JSON array of active sessions                                                                    |
 | =/api/audit=    | GET    | JSON array of audit entries. Query params: =limit= (int), =action= (string filter).              |
 
+The chat page reads a session's history from Claude Code's own transcript: in the =config_dir= of the configured Claude Code logins (fallbacks included), then in =CLAUDE_CONFIG_DIR=, then in =~/.claude= (since 0.46.3, VENTURE #1002; it was only the last, and a workspace path with a =.= or =_= in it was never found).  The counts and totals on the other pages are added up by the database (=lc_database_count_rows()=, =lc_database_sum_token_usage()=).
+
 *** Example
 #+begin_src yaml
 dashboard:

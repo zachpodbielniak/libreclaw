@@ -1868,6 +1868,71 @@ postgres_query_token_usage(
     return rows;
 }
 
+static gboolean
+postgres_count_rows(
+    LcDatabase  *base,
+    gint64      *messages,
+    gint64      *audit_entries,
+    GError     **error
+){
+    LcPostgresDatabase *self = LC_POSTGRES_DATABASE(base);
+    PGresult           *res;
+    gboolean            ok;
+
+    g_return_val_if_fail(self->conn != NULL, FALSE);
+
+    g_mutex_lock(&self->lock);
+    res = pg_exec(self, "SELECT (SELECT COUNT(*) FROM messages), "
+                        "       (SELECT COUNT(*) FROM audit_log)");
+    ok = PQresultStatus(res) == PGRES_TUPLES_OK && PQntuples(res) == 1;
+    if (ok) {
+        *messages = g_ascii_strtoll(PQgetvalue(res, 0, 0), NULL, 10);
+        *audit_entries = g_ascii_strtoll(PQgetvalue(res, 0, 1), NULL, 10);
+    } else {
+        set_pg_error(error, self->conn, "count_rows");
+    }
+    PQclear(res);
+    g_mutex_unlock(&self->lock);
+    return ok;
+}
+
+static GPtrArray *
+postgres_sum_token_usage(
+    LcDatabase  *base,
+    GError     **error
+){
+    LcPostgresDatabase   *self = LC_POSTGRES_DATABASE(base);
+    PGresult             *res;
+    g_autoptr(GPtrArray)  rows = NULL;
+    gint                  i;
+
+    g_return_val_if_fail(self->conn != NULL, NULL);
+
+    g_mutex_lock(&self->lock);
+    res = pg_exec(self,
+        "SELECT COUNT(*), MAX(recorded_at), model, SUM(input_tokens), "
+        "       SUM(output_tokens), SUM(cost_usd_micros) "
+        "FROM token_usage GROUP BY model ORDER BY model NULLS FIRST");
+    if (PQresultStatus(res) == PGRES_TUPLES_OK) {
+        rows = g_ptr_array_new_with_free_func(
+            (GDestroyNotify)lc_db_token_usage_free);
+        for (i = 0; i < PQntuples(res); i++)
+            g_ptr_array_add(rows, lc_db_token_usage_new(
+                g_ascii_strtoll(PQgetvalue(res, i, 0), NULL, 10),
+                g_ascii_strtoll(PQgetvalue(res, i, 1), NULL, 10),
+                NULL, NULL, NULL, NULL,
+                pg_getval(res, i, 2),
+                g_ascii_strtoll(PQgetvalue(res, i, 3), NULL, 10),
+                g_ascii_strtoll(PQgetvalue(res, i, 4), NULL, 10),
+                g_ascii_strtoll(PQgetvalue(res, i, 5), NULL, 10)));
+    } else {
+        set_pg_error(error, self->conn, "sum_token_usage");
+    }
+    PQclear(res);
+    g_mutex_unlock(&self->lock);
+    return g_steal_pointer(&rows);
+}
+
 /* ================================================================= */
 /* Inbox (Since 0.25.0)                                               */
 /* ================================================================= */
@@ -2954,6 +3019,8 @@ lc_postgres_database_iface_init(LcDatabaseInterface *iface)
     iface->add_token_usage    = postgres_add_token_usage;
     iface->add_token_usage_total = postgres_add_token_usage_total;
     iface->query_token_usage  = postgres_query_token_usage;
+    iface->sum_token_usage    = postgres_sum_token_usage;
+    iface->count_rows         = postgres_count_rows;
 
     iface->add_inbox_item     = postgres_add_inbox_item;
     iface->query_inbox_items  = postgres_query_inbox_items;

@@ -1019,6 +1019,46 @@ lc_database_query_token_usage(
                                     since, limit, error);
 }
 
+GPtrArray *
+lc_database_sum_token_usage(
+    LcDatabase  *self,
+    GError     **error
+){
+    LcDatabaseInterface *iface;
+
+    g_return_val_if_fail(LC_IS_DATABASE(self), NULL);
+
+    iface = LC_DATABASE_GET_IFACE(self);
+    g_return_val_if_fail(iface->sum_token_usage != NULL, NULL);
+
+    return iface->sum_token_usage(self, error);
+}
+
+gboolean
+lc_database_count_rows(
+    LcDatabase  *self,
+    gint64      *messages,
+    gint64      *audit_entries,
+    GError     **error
+){
+    LcDatabaseInterface *iface;
+    gint64 stored = 0;
+    gint64 audited = 0;
+
+    g_return_val_if_fail(LC_IS_DATABASE(self), FALSE);
+
+    iface = LC_DATABASE_GET_IFACE(self);
+    g_return_val_if_fail(iface->count_rows != NULL, FALSE);
+
+    if (!iface->count_rows(self, &stored, &audited, error))
+        return FALSE;
+    if (messages != NULL)
+        *messages = stored;
+    if (audit_entries != NULL)
+        *audit_entries = audited;
+    return TRUE;
+}
+
 gboolean
 lc_database_add_token_usage_total(
     LcDatabase  *self,
