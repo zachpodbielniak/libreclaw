@@ -4100,10 +4100,50 @@ session_switch_to_entry(LcSession             *self,
         lc_session_set_client_config(self, LC_CONFIG(config));
 }
 
+/* The entry to use now, the primary when every one of them is held. */
+static gint
+session_failover_pick(LcSession *self)
+{
+    gint pick = lc_failover_pick(self->failover,
+                                 g_get_real_time() / G_USEC_PER_SEC);
+
+    return pick < 0 ? 0 : pick;
+}
+
+/*
+ * session_failover_return:
+ *
+ * Takes a session on a fallback back to the primary when that is where
+ * the turn about to start belongs.
+ *
+ * A step of its own, before the turn's model is settled, because the
+ * switch puts the primary's configured model on the session.  Done with
+ * the rest of the routing, which has to come after, it undid the model
+ * !swap_model, the room, $OVERRIDE or smart routing had just chosen, for
+ * the first turn back (VENTURE #1019).
+ *
+ * Returns: %TRUE if the session was on a fallback and no longer is
+ */
+static gboolean
+session_failover_return(LcSession *self)
+{
+    if (self->failover == NULL || self->failover_index <= 0 ||
+        session_failover_pick(self) != 0)
+        return FALSE;
+
+    g_message("Session '%s': back on the primary backend", self->session_key);
+    session_switch_to_entry(self, self->failover,
+                            lc_failover_get_entry(self->failover, 0), FALSE);
+    self->failover_index = 0;
+    return TRUE;
+}
+
 /*
  * session_failover_route:
  *
  * Puts the turn about to start on the entry the failover list picks.
+ * session_failover_return() came first: a session still on a fallback
+ * here was picked a fallback a moment ago, and stays on one.
  *
  * Only a session on the primary's CLI is routed: one a per-room override
  * moved to another provider is somebody's deliberate choice, and
@@ -4118,7 +4158,6 @@ static void
 session_failover_route(LcSession *self)
 {
     const LcFailoverEntry *primary;
-    gint64 now;
     gint pick;
 
     if (self->failover == NULL ||
@@ -4135,20 +4174,19 @@ session_failover_route(LcSession *self)
         return;
     }
 
-    now = g_get_real_time() / G_USEC_PER_SEC;
-    pick = lc_failover_pick(self->failover, now);
-    if (pick < 0)
-        pick = 0;
+    pick = session_failover_pick(self);
 
-    if (pick == 0) {
-        if (self->failover_index > 0) {
-            g_message("Session '%s': back on the primary backend",
-                      self->session_key);
-            session_switch_to_entry(self, self->failover, primary, FALSE);
-        }
+    if (pick == 0 && self->failover_index <= 0) {
         self->failover_index = 0;
         return;
     }
+
+    /*
+     * The primary's hold ended between the two looks at the clock: this
+     * turn stays where it was prepared for, and the next one goes back.
+     */
+    if (pick == 0)
+        pick = self->failover_index;
 
     if (pick != self->failover_index) {
         g_autofree gchar *label = lc_failover_entry_label(
@@ -4583,6 +4621,7 @@ drain_next_message(LcSession *self)
     QueuedMessage *qm;
     GTask         *task;
     GError        *turn_error = NULL;   /* why it must not run */
+    gboolean       back;                /* on the primary, from a fallback */
 
     if (self->processing)
         return;
@@ -4597,8 +4636,15 @@ drain_next_message(LcSession *self)
     g_free(self->turn_room);
     self->turn_room = g_strdup(lc_inbound_message_get_room_id(qm->msg));
 
-    /* What the sender of this message settled about its turn */
-    if (qm->prepare != NULL && !qm->continuation)
+    back = session_failover_return(self);
+
+    /*
+     * What the sender of this message settled about its turn, over the
+     * backend it starts from.  Again for a turn a failover sent back when
+     * it is the primary that takes it: what was settled went on the
+     * fallback the first time, and the primary's own model is on now.
+     */
+    if (qm->prepare != NULL && (!qm->continuation || back))
         qm->prepare(self, qm->data);
 
     /*

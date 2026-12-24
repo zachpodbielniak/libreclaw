@@ -1244,6 +1244,83 @@ test_reload_on_a_fallback(void)
 	g_ptr_array_unref(wire.states);
 }
 
+/*
+ * The first turn back on the primary runs on the model chosen for it.
+ * The return came after the choice, and put the primary's configured
+ * model over it for that one turn (VENTURE #1019).  Also when the turn
+ * comes back in the middle, sent on by a fallback that refused it.
+ */
+static void
+test_return_keeps_the_chosen_model(void)
+{
+	Fx fx = { 0 };
+	LcSession *session;
+	LcFailover *failover;
+	GList *sessions;
+	gint i;
+
+	fx_init(&fx, NAMED_AI
+		"  fallbacks:\n"
+		"    - provider: grok-build\n"
+		"      model: grok-4.7\n");
+	write_script(fx.dir, "grok", "GROK_PATH",
+		"#!/bin/sh\n"
+		"cat > /dev/null\n"
+		"dir=${0%/*}\n"
+		"if [ -e \"$dir/grok-limited\" ]; then\n"
+		"  while [ -e \"$dir/grok-hold\" ]; do sleep 0.05; done\n"
+		"  echo 'usage limit reached' >&2\n"
+		"  exit 1\n"
+		"fi\n"
+		"echo '{\"text\":\"answer from grok\",\"sessionId\":\"g\","
+		"\"stopReason\":\"end_turn\"}'\n");
+
+	g_assert_cmpstr(ask(&fx, "room", "zero"), ==, "answer from opus");
+	ask(&fx, "room", "!swap_model small");
+	g_assert_cmpstr(ask(&fx, "room", "one"), ==, "answer from sonnet");
+	sessions = lc_session_manager_list_sessions(
+		lc_app_get_session_manager(fx.app));
+	session = sessions->data;
+	g_list_free(sessions);
+	failover = lc_session_get_failover(session);
+
+	for (i = 0; i < 3; i++) {
+		flag(&fx, "limited", TRUE);
+		g_assert_cmpstr(ask(&fx, "room", "refused"), ==,
+		                "answer from grok");
+		g_assert_cmpint(lc_session_get_failover_index(session), ==, 1);
+		flag(&fx, "limited", FALSE);
+
+		if (i < 2) {
+			/* An answer from the primary, elsewhere, ends its hold. */
+			lc_failover_note_success(failover, 0);
+			g_assert_cmpstr(ask(&fx, "room", i == 0
+			                    ? "back" : "$OVERRIDE(model=haiku) back"),
+			                ==, i == 0 ? "answer from sonnet"
+			                           : "answer from haiku");
+		} else {
+			guint before = fx.sink->sent->len;
+
+			/* The hold ends while the fallback has the turn. */
+			flag(&fx, "grok-limited", TRUE);
+			flag(&fx, "grok-hold", TRUE);
+			say(&fx, "room", "sent back");
+			PUMP_UNTIL(lc_session_get_state(session) ==
+			           LC_SESSION_STATE_PROCESSING);
+			lc_failover_note_success(failover, 0);
+			flag(&fx, "grok-hold", FALSE);
+			PUMP_UNTIL(fx.sink->sent->len > before);
+			g_assert_cmpstr(g_ptr_array_index(fx.sink->sent, before),
+			                ==, "answer from sonnet");
+		}
+		g_assert_cmpint(lc_session_get_failover_index(session), ==, 0);
+		g_assert_cmpstr(ask(&fx, "room", "next"), ==,
+		                "answer from sonnet");
+	}
+
+	fx_clear(&fx);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -1305,6 +1382,8 @@ main(int argc, char *argv[])
 	                test_pod_events_carry_their_data);
 	g_test_add_func("/app-turns/failover/reload-goes-back",
 	                test_reload_on_a_fallback);
+	g_test_add_func("/app-turns/failover/return-keeps-the-chosen-model",
+	                test_return_keeps_the_chosen_model);
 	ret = g_test_run();
 
 	cmd = g_strdup_printf("rm -rf '%s'", home);

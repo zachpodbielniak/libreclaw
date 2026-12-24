@@ -83,7 +83,8 @@ void lc_session_set_turn_gate(LcSession         *self,
  * @user_data: the data given for the message's callback
  *
  * Called on the main thread as the message it was given with is taken off
- * the queue, before a backend is picked for its turn: the place to set
+ * the queue, before a fallback is picked for its turn and after a return
+ * from one: the place to set
  * what is this turn's, such as its model.  Set when the message arrived
  * instead, it would describe whichever turn ran next.
  */
@@ -94,7 +95,8 @@ typedef void (*LcSessionTurnPrepare)(LcSession *session, gpointer user_data);
  *
  * lc_session_process_message_async() with @prepare called as the
  * message's turn starts.  Not called for a message that gets no turn of
- * its own (steered, dropped), nor again when a failover reruns the turn.
+ * its own (steered, dropped).  Called again when a failover reruns the turn
+ * on the primary, and not when it reruns it on a fallback.
  */
 void lc_session_process_message_prepared(LcSession            *self,
                                          LcInboundMessage     *msg,
