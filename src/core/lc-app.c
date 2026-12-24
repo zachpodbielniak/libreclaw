@@ -2843,6 +2843,17 @@ stop_progress_timer(MessageHandlerData *data)
 /* GObject lifecycle                                                   */
 /* ------------------------------------------------------------------ */
 
+/* A weak reference to @self on the heap, for a callback that may outlive
+ * the app; the callback clears and frees it. */
+static GWeakRef *
+app_weak_ref_new(LcApp *self)
+{
+    GWeakRef *ref = g_new0(GWeakRef, 1);
+
+    g_weak_ref_init(ref, self);
+    return ref;
+}
+
 /*
  * Channels connect once, after startup load has settled and after
  * step 10.  Whichever happens second connects.
@@ -2859,7 +2870,7 @@ app_maybe_connect_channels(LcApp *self)
     lc_channel_manager_connect_all_async(self->channel_manager,
                                          NULL,
                                          on_channels_connected,
-                                         self);
+                                         app_weak_ref_new(self));
 }
 
 static void
@@ -2922,17 +2933,6 @@ on_migrate_saved(GObject *source, GAsyncResult *result, gpointer data)
     g_object_set_data_full(G_OBJECT(mgr), "lc-migrate-bak", bak, g_free);
     lc_session_manager_rename_file_async(mgr, yaml_path, bak, NULL,
                                          on_migrate_rename_done, self);
-}
-
-/* A weak reference to @self on the heap, for a callback that may outlive
- * the app; the callback clears and frees it. */
-static GWeakRef *
-app_weak_ref_new(LcApp *self)
-{
-    GWeakRef *ref = g_new0(GWeakRef, 1);
-
-    g_weak_ref_init(ref, self);
-    return ref;
 }
 
 static void
@@ -6209,10 +6209,11 @@ on_signal_thread_dump(gpointer user_data)
  * on_channels_connected:
  * @source: the #LcChannelManager (as GObject)
  * @result: the async result
- * @user_data: the #LcApp instance
+ * @user_data: a weak reference from app_weak_ref_new(), consumed
  *
  * Completion callback for the connect-all-channels operation.
- * Logs success or failure.
+ * Logs success or failure.  The channels take as long as they take, and
+ * the app can be gone by then: nothing is resumed or announced for it.
  */
 static void
 on_channels_connected(
@@ -6220,7 +6221,8 @@ on_channels_connected(
     GAsyncResult *result,
     gpointer      user_data
 ){
-    LcApp            *self    = LC_APP(user_data);
+    GWeakRef         *app_ref = (GWeakRef *)user_data;
+    g_autoptr(LcApp)  self    = (LcApp *)g_weak_ref_get(app_ref);
     LcChannelManager *manager = LC_CHANNEL_MANAGER(source);
     GError           *error   = NULL;
 
@@ -6230,6 +6232,11 @@ on_channels_connected(
     } else {
         g_info("All channels connected successfully");
     }
+
+    g_weak_ref_clear(app_ref);
+    g_free(app_ref);
+    if (self == NULL || self->message_tracker == NULL)
+        return;
 
     /* ---- Resume in-flight messages from previous run ---- */
     {

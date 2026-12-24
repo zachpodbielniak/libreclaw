@@ -47,6 +47,8 @@ struct _TestSinkChannel
 	GObject    parent_instance;
 	GPtrArray *sent;
 	gboolean   typing;    /* what the last indicator said */
+	gboolean   slow;      /* a connect waits in @connecting */
+	GTask     *connecting;
 };
 
 static void test_sink_channel_iface_init(LcChannelInterface *iface);
@@ -113,7 +115,10 @@ sink_connect_async(
 	g_autoptr(GTask) task = g_task_new(channel, cancellable, callback,
 	                                   user_data);
 
-	g_task_return_boolean(task, TRUE);
+	if (TEST_SINK_CHANNEL(channel)->slow)
+		TEST_SINK_CHANNEL(channel)->connecting = g_steal_pointer(&task);
+	else
+		g_task_return_boolean(task, TRUE);
 }
 
 static void
@@ -509,6 +514,34 @@ test_restart_asks_for_a_lost_message(void)
 	g_assert_true(lc_message_tracker_load(tracker, NULL));
 	g_assert_cmpuint(lc_message_tracker_get_count(tracker), ==, 0);
 	lc_database_close(db);
+	fx_clear(&fx);
+}
+
+/* A channel that connects once the app has gone tells nobody */
+static void
+test_connected_after_the_app(void)
+{
+	Fx fx = { 0 };
+	g_autoptr(GTask) connecting = NULL;
+	gpointer alive;
+
+	fx_init(&fx, FLAT_AI);
+	fx_drop_app(&fx);
+
+	fx.sink->slow = TRUE;
+	fx_start(&fx);
+	PUMP_UNTIL(fx.sink->connecting != NULL);
+	connecting = g_steal_pointer(&fx.sink->connecting);
+
+	alive = fx.app;
+	g_object_add_weak_pointer(G_OBJECT(fx.app), &alive);
+	fx_drop_app(&fx);
+	g_assert_null(alive);
+
+	g_task_return_boolean(connecting, TRUE);
+	PUMP_UNTIL(g_task_get_completed(connecting));
+	while (g_main_context_iteration(NULL, FALSE))
+		;
 	fx_clear(&fx);
 }
 
@@ -1131,6 +1164,8 @@ main(int argc, char *argv[])
 	                test_turns_are_saved_as_they_end);
 	g_test_add_func("/app-turns/session/restart-asks-for-a-lost-message",
 	                test_restart_asks_for_a_lost_message);
+	g_test_add_func("/app-turns/session/connected-after-the-app",
+	                test_connected_after_the_app);
 	g_test_add_func("/app-turns/cron/does-not-overlap",
 	                test_cron_does_not_overlap);
 	g_test_add_func("/app-turns/failover/reload-goes-back",
