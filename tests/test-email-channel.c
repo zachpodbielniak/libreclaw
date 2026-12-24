@@ -1611,6 +1611,24 @@ test_mime_nested(void)
     g_assert_nonnull(strstr(text, "Subject: deep"));
 }
 
+/* A header of many encoded words, whole ones or beginnings only, costs
+ * its length and not its square. */
+static void
+test_mime_many_words(gconstpointer data)
+{
+    g_autoptr(GString) value = g_string_new(NULL);
+    g_autofree gchar *text = NULL;
+    gint64 start;
+    guint i;
+
+    for (i = 0; i < 400000; i++)
+        g_string_append(value, data);
+    start = g_get_monotonic_time();
+    text = lc_email_decode_text(value->str);
+    g_assert_cmpint(g_get_monotonic_time() - start, <, 10 * G_USEC_PER_SEC);
+    g_assert_cmpuint(strlen(text), >, 0);
+}
+
 /* An outgoing message has what a mail server expects of one, and no
  * value of it can add a header field. */
 static void
@@ -1781,6 +1799,10 @@ main(int argc, char *argv[])
                     test_mime_attachments);
     g_test_add_func("/email-channel/mime/nested", test_mime_nested);
     g_test_add_func("/email-channel/mime/compose", test_mime_compose);
+    g_test_add_data_func("/email-channel/mime/many-words", "=?u?q?a?=",
+                         test_mime_many_words);
+    g_test_add_data_func("/email-channel/mime/many-beginnings", "=?u?q? ",
+                         test_mime_many_words);
 
     return g_test_run();
 }

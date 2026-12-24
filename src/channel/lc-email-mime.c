@@ -25,6 +25,11 @@
 #define MAX_DEPTH 10
 #define MAX_PARTS 200
 
+/* How far the end of an encoded word is looked for.  One is at most 75
+ * characters (RFC 2047, 2), and some programs write longer ones; without a
+ * bound, a header full of beginnings was read to its end for each. */
+#define MAX_ENCODED_WORD 1000
+
 /* ========================================================================= */
 /* Header fields                                                             */
 /* ========================================================================= */
@@ -241,6 +246,7 @@ encoded_word(
     const gchar *form;
     const gchar *text;
     const gchar *end;
+    const gchar *language;
 
     if (p[0] != '=' || p[1] != '?')
         return NULL;
@@ -248,7 +254,7 @@ encoded_word(
     if (form == NULL || form == name || form[1] == '\0' || form[2] != '?')
         return NULL;
     text = form + 3;
-    end = strstr(text, "?=");
+    end = g_strstr_len(text, MAX_ENCODED_WORD, "?=");
     if (end == NULL)
         return NULL;
 
@@ -265,8 +271,9 @@ encoded_word(
         return NULL;
     }
     /* A language may follow the character set (RFC 2231, 5). */
-    *charset = g_strndup(name, MIN((gsize)(form - name),
-                                   strcspn(name, "*")));
+    language = memchr(name, '*', (gsize)(form - name));
+    *charset = g_strndup(name, (gsize)((language != NULL ? language : form) -
+                                       name));
     return end + 2;
 }
 
