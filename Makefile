@@ -393,7 +393,12 @@ pod-modules: $(PODOMATION_STATIC) $(PODOMATION_VERSION_H)
 	@# -- two worktrees' tests, or a parallel embedder -- and one could
 	@# rename the other's half-written copy into place (VENTURE #410).
 	@# A failed copy leaves its temporary file for the next clean.
-	@for so in $(PODOMATION_OUTDIR)/modules/*.so; do \
+	@#
+	@# `bacon` is no module: it is the program the bacon module starts copies
+	@# of its shell with, and looks for beside itself.  Without it a `$( )`
+	@# in a rule's bacon script can hang this process (VENTURE #1020).
+	@for so in $(PODOMATION_OUTDIR)/modules/*.so \
+		   $(PODOMATION_OUTDIR)/modules/bacon; do \
 		[ -e "$$so" ] || continue; \
 		dst="$(OUTDIR)/modules/$$(basename $$so)"; \
 		if [ ! -e "$$dst" ] || [ "$$so" -nt "$$dst" ]; then \
