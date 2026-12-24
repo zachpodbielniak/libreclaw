@@ -296,8 +296,9 @@ send_call (LcBridgeChannel *self,
  * Send `initialize` to @rec's McpServer.
  *
  * The id is ours, like every id on this connection: a call goes out as
- * "c<n>" whatever its caller named it, never with this prefix.  Its response is recognised by that id in
- * handle_mcp_response() and never reaches pending_calls.
+ * "c<n>" whatever its caller named it, never with this prefix.  Its
+ * response is recognised by that id in handle_mcp_response() and never
+ * reaches pending_calls.
  */
 static void
 start_handshake (LcBridgeChannel *self,
