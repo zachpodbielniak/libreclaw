@@ -1560,6 +1560,10 @@ test_mime_damaged_text(void)
         /* another character set: "日本" with a bad byte between them */
         { "; charset=shift_jis", "\x93\xfa \xff \x96\x7b",
           "\xe6\x97\xa5 " FFFD " \xe6\x9c\xac" },
+        /* 8-bit text that names a set it is not in, a letter or a quote */
+        { "; charset=ascii", "caf\xe9 au lait", "caf\xc3\xa9 au lait" },
+        { "; charset=gb2312", "it\x92s",
+          "it\xe2\x80\x99s" },
         /* UTF-8 that calls itself something else, as before */
         { "; charset=shift_jis", "\xc3\xa9\xf0\x9f\x99\x82",
           "\xc3\xa9\xf0\x9f\x99\x82" }
@@ -1583,6 +1587,32 @@ test_mime_damaged_text(void)
     }
 #undef UTF8_TEXT
 #undef FFFD
+}
+
+/*
+ * The same for sets that are not a byte a letter: past a bad unit UTF-16
+ * is read in step, and Vietnamese, whose last letter waits for an accent,
+ * has its last letter.
+ */
+static void
+test_mime_damaged_wide_text(void)
+{
+#define PART "Subject: x\r\nContent-Transfer-Encoding: base64\r\n" \
+             "Content-Type: text/plain; charset="
+#define READ "Email from alice@company.com\nSubject: x\n\n"
+    /* "hi", half of a surrogate pair, "\xc3\xa9t\xc3\xa9" */
+    g_autofree gchar *wide = read_mail(PART "utf-16le\r\n",
+                                       "aABpAADY6QB0AOkA\r\n");
+    /* "\xc3\xa9", a byte that is no letter, "to" */
+    g_autofree gchar *held = read_mail(PART "windows-1258\r\n",
+                                       "6SCKIHRv\r\n");
+
+    g_assert_cmpstr(g_strchomp(wide), ==,
+                    READ "hi\xef\xbf\xbd\xc3\xa9t\xc3\xa9");
+    g_assert_cmpstr(g_strchomp(held), ==,
+                    READ "\xc3\xa9 \xef\xbf\xbd to");
+#undef PART
+#undef READ
 }
 
 /* raw-html hands HTML on as HTML, still decoded. */
@@ -1997,6 +2027,8 @@ main(int argc, char *argv[])
     g_test_add_func("/email-channel/mime/html-only", test_mime_html_only);
     g_test_add_func("/libreclaw/email/mime/damaged-text",
                     test_mime_damaged_text);
+    g_test_add_func("/libreclaw/email/mime/damaged-wide-text",
+                    test_mime_damaged_wide_text);
     g_test_add_func("/email-channel/mime/raw-html", test_mime_raw_html);
     g_test_add_func("/email-channel/mime/attachments",
                     test_mime_attachments);

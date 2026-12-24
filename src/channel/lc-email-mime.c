@@ -154,11 +154,33 @@ raw_parameter(
     return NULL;
 }
 
+/* How many bytes the shortest character of @charset takes. */
+static gsize
+charset_unit(const gchar *charset)
+{
+    if (g_ascii_strncasecmp(charset, "utf-16", 6) == 0 ||
+        g_ascii_strncasecmp(charset, "utf16", 5) == 0 ||
+        g_ascii_strncasecmp(charset, "ucs-2", 5) == 0 ||
+        g_ascii_strncasecmp(charset, "ucs2", 4) == 0)
+        return 2;
+    if (g_ascii_strncasecmp(charset, "utf-32", 6) == 0 ||
+        g_ascii_strncasecmp(charset, "utf32", 5) == 0 ||
+        g_ascii_strncasecmp(charset, "ucs-4", 5) == 0 ||
+        g_ascii_strncasecmp(charset, "ucs4", 4) == 0)
+        return 4;
+    return 1;
+}
+
 /*
  * convert_charset:
  *
  * @data from the character set @charset into UTF-8, with U+FFFD for each
  * byte that is not of it, or %NULL when iconv does not know @charset.
+ * @out_wrong: (out) (nullable): whether @data is in some other character
+ *   set: more of its bytes were not of @charset than made a character
+ *   beyond ASCII.  Text of one that is written a byte a letter, sent as
+ *   ASCII or as a set of another alphabet, is that; text with a byte lost
+ *   on the way is not.
  *
  * g_convert_with_fallback() replaces only what the target cannot hold.
  * On a byte the source cannot, it gives up, so one byte lost on the way
@@ -168,25 +190,35 @@ static gchar *
 convert_charset(
     const gchar *data,
     gsize        length,
-    const gchar *charset
+    const gchar *charset,
+    gboolean    *out_wrong
 ){
     GIConv converter = g_iconv_open("UTF-8", charset);
     g_autoptr(GString) out = NULL;
     gchar *in = (gchar *)data;
     gsize left = length;
+    gsize unit = charset_unit(charset);
+    gsize stray = 0;
+    gsize whole = 0;
+    gsize i;
+    gboolean flushed = FALSE;
 
     if (converter == (GIConv)-1)
         return NULL;
 
     out = g_string_sized_new(length + 16);
-    while (left > 0) {
+    while (!flushed) {
         gchar chunk[1024];
         gchar *to = chunk;
         gsize room = sizeof(chunk);
         gsize done;
         gint failure;
 
-        done = g_iconv(converter, &in, &left, &to, &room);
+        /* Some sets hold a letter back for the accent that may follow:
+         * asked with no input, iconv hands over the last one. */
+        flushed = left == 0;
+        done = flushed ? g_iconv(converter, NULL, NULL, &to, &room)
+                       : g_iconv(converter, &in, &left, &to, &room);
         failure = errno;
         g_string_append_len(out, chunk, to - chunk);
 
@@ -194,15 +226,27 @@ convert_charset(
             continue;
 
         g_string_append(out, "\xef\xbf\xbd");
+        stray++;
 
-        /* EINVAL is a character the end cuts short: nothing is after it. */
-        if (failure != EILSEQ || left == 0)
+        /* EINVAL is a character the end cuts short: nothing is after it.
+         * Past a bad one the next begins a whole unit on: a byte on, the
+         * rest of UTF-16 would be read out of step. */
+        if (failure != EILSEQ || left < unit)
             break;
-        in++;
-        left--;
+        in += unit;
+        left -= unit;
     }
 
     g_iconv_close(converter);
+
+    if (out_wrong != NULL) {
+        /* One lead byte for each character beyond ASCII; ours are U+FFFD. */
+        for (i = 0; i < out->len; i++)
+            if ((guchar)out->str[i] >= 0xc0)
+                whole++;
+        *out_wrong = unit == 1 && stray > whole - MIN(whole, stray);
+    }
+
     return g_utf8_make_valid(out->str, (gssize)out->len);
 }
 
@@ -266,8 +310,13 @@ to_utf8(
         text = g_convert_with_fallback(data, (gssize)length, "UTF-8",
                                        charset, "?", NULL, NULL, NULL);
         /* It is not what it says, or it is and has a bad byte in it. */
-        if (text == NULL && !g_utf8_validate(data, (gssize)length, NULL))
-            text = convert_charset(data, length, charset);
+        if (text == NULL && !g_utf8_validate(data, (gssize)length, NULL)) {
+            gboolean wrong = FALSE;
+
+            text = convert_charset(data, length, charset, &wrong);
+            if (wrong)
+                g_clear_pointer(&text, g_free);
+        }
         if (text != NULL) {
             gchar *valid = g_utf8_make_valid(text, -1);
 
@@ -280,7 +329,7 @@ to_utf8(
      * character set mail that says nothing is most often in. */
     if (!g_utf8_validate(data, (gssize)length, NULL) &&
         !is_damaged_utf8(data, length))
-        text = convert_charset(data, length, "WINDOWS-1252");
+        text = convert_charset(data, length, "WINDOWS-1252", NULL);
 
     return text != NULL ? text : g_utf8_make_valid(data, (gssize)length);
 }
