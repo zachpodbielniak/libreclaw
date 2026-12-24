@@ -18,6 +18,7 @@
 #include "hatch/lc-hatch.h"
 
 #include <errno.h>
+#include <json-glib/json-glib.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -575,14 +576,35 @@ lc_hatch_include_emacs_preamble(LcHatchContext *self, GError **error)
  * deps/libreclaw/data/test-local-config.yaml.
  */
 
+/*
+ * append_scalar:
+ * @s: the document so far
+ * @key: the key, with its indentation (and "- ") in front
+ * @value: (nullable): what somebody typed; none is an empty string
+ *
+ * One `key: "value"` line.  Quoted by json-glib, whose string escapes are
+ * a subset of YAML's: a password with a quote in it used to give a file
+ * that did not load, and one with a backslash a different password.
+ */
+static void
+append_scalar(GString *s, const gchar *key, const gchar *value)
+{
+    g_autoptr(JsonNode) node = json_node_new(JSON_NODE_VALUE);
+    g_autofree gchar *quoted = NULL;
+
+    json_node_set_string(node, value != NULL ? value : "");
+    quoted = json_to_string(node, FALSE);
+    g_string_append_printf(s, "%s: %s\n", key, quoted);
+}
+
 static void
 append_matrix_channel(GString *s, const HatchChan *c)
 {
     g_string_append        (s, "  matrix:\n");
     g_string_append        (s, "    enabled: true\n");
-    g_string_append_printf (s, "    homeserver: \"%s\"\n", c->homeserver);
-    g_string_append_printf (s, "    user_id: \"%s\"\n",     c->user_id);
-    g_string_append_printf (s, "    access_token: \"%s\"\n", c->access_token);
+    append_scalar(s, "    homeserver", c->homeserver);
+    append_scalar(s, "    user_id", c->user_id);
+    append_scalar(s, "    access_token", c->access_token);
     g_string_append        (s, "    require_mention: true\n");
 }
 
@@ -592,7 +614,7 @@ append_local_channel(GString *s, const HatchChan *c)
     g_string_append        (s, "  local:\n");
     g_string_append        (s, "    enabled: true\n");
     if (c->prompt != NULL && c->prompt[0] != '\0') {
-        g_string_append_printf(s, "    prompt: \"%s\"\n", c->prompt);
+        append_scalar(s, "    prompt", c->prompt);
     }
 }
 
@@ -604,13 +626,11 @@ append_clawtilla_channel(GString *s, const HatchChan *c)
      * from outside -- see libreclaw/src/channel/lc-clawtilla-channel.h. */
     g_string_append(s, "  clawtilla:\n");
     g_string_append(s, "    enabled: true\n");
-    g_string_append_printf(s, "    socket: \"%s\"\n",
-                           c->socket_path != NULL ? c->socket_path : "");
-    g_string_append_printf(s, "    agent_id: \"%s\"\n",
-                           c->agent_id != NULL ? c->agent_id : "");
+    append_scalar(s, "    socket", c->socket_path);
+    append_scalar(s, "    agent_id", c->agent_id);
 
     if (c->token_file != NULL)
-        g_string_append_printf(s, "    token_file: \"%s\"\n", c->token_file);
+        append_scalar(s, "    token_file", c->token_file);
 
     g_string_append(s, "    reconnect_backoff_seconds: 5\n");
 }
@@ -632,12 +652,12 @@ append_email_channel(GString *s, const HatchChan *c)
 {
     g_string_append        (s, "  email:\n");
     g_string_append        (s, "    enabled: true\n");
-    g_string_append_printf (s, "    imap_host: \"%s\"\n",  c->imap_host);
+    append_scalar(s, "    imap_host", c->imap_host);
     g_string_append        (s, "    imap_port: 993\n");
-    g_string_append_printf (s, "    smtp_host: \"%s\"\n",  c->smtp_host);
+    append_scalar(s, "    smtp_host", c->smtp_host);
     g_string_append        (s, "    smtp_port: 587\n");
-    g_string_append_printf (s, "    username: \"%s\"\n",   c->username);
-    g_string_append_printf (s, "    password: \"%s\"\n",   c->password);
+    append_scalar(s, "    username", c->username);
+    append_scalar(s, "    password", c->password);
     g_string_append        (s, "    reply_mode: \"reply-to-sender\"\n");
     g_string_append        (s, "    html_handling: \"raw-text\"\n");
 }
@@ -650,7 +670,7 @@ append_webhook_channel(GString *s, const HatchChan *c)
     g_string_append_printf (s, "    listen_port: %u\n", c->port);
     g_string_append        (s, "    endpoints:\n");
     g_string_append        (s, "      - name: \"default\"\n");
-    g_string_append_printf (s, "        path: \"%s\"\n",  c->path_prefix);
+    append_scalar(s, "        path", c->path_prefix);
     g_string_append        (s, "        mode: \"raw\"\n");
 }
 
@@ -666,7 +686,7 @@ default_model_for_kind(LcHatchAiKind kind)
 {
     switch (kind) {
     case LC_HATCH_AI_CLAUDE: return "opus";
-    case LC_HATCH_AI_OPENAI: return "gpt-4o";
+    case LC_HATCH_AI_OPENAI: return "openai/gpt-4o";
     case LC_HATCH_AI_BOTH:   return "opus";
     default:                 return "opus";
     }
@@ -683,8 +703,10 @@ static void
 append_ai_block(GString *s, LcHatchAiKind kind)
 {
     g_string_append        (s, "ai:\n");
-    g_string_append_printf (s, "  model: \"%s\"\n",
-                            default_model_for_kind(kind));
+    /* A model alone means claude-code, which cannot run OpenAI's */
+    if (kind == LC_HATCH_AI_OPENAI)
+        append_scalar(s, "  provider", "opencode");
+    append_scalar(s, "  model", default_model_for_kind(kind));
     g_string_append        (s, "  default_effort: \"medium\"\n");
 
     if (kind == LC_HATCH_AI_BOTH) {
@@ -695,7 +717,7 @@ append_ai_block(GString *s, LcHatchAiKind kind)
             "      model: \"opus\"\n"
             "    - name: \"openai\"\n"
             "      provider: \"opencode\"\n"
-            "      model: \"gpt-4o\"\n"
+            "      model: \"openai/gpt-4o\"\n"
             "  default: \"claude\"\n");
     }
 }
@@ -739,9 +761,8 @@ lc_hatch_preview(LcHatchContext *self, GError **error)
 
     /* ── agent ────────────────────────────────────────────────── */
     g_string_append        (s, "agent:\n");
-    g_string_append_printf (s, "  name: \"%s\"\n", self->name);
-    g_string_append_printf (s, "  workspace: \"%s\"\n",
-                            self->workspace_dir);
+    append_scalar(s, "  name", self->name);
+    append_scalar(s, "  workspace", self->workspace_dir);
     if (self->identity_path != NULL || self->emacs_preamble) {
         /* lc_hatch_finalize() writes each referenced file into
          * the workspace (copying from identity_path for SOUL.md,
@@ -787,8 +808,8 @@ lc_hatch_preview(LcHatchContext *self, GError **error)
         g_autofree gchar *persist_dir = NULL;
         persist_dir = g_build_filename(self->workspace_dir,
                                        "sessions", NULL);
-        g_string_append_printf(s, "  persist_dir: \"%s\"\n\n",
-                               persist_dir);
+        append_scalar(s, "  persist_dir", persist_dir);
+        g_string_append(s, "\n");
     }
 
     /* ── podomation (optional) ────────────────────────────────── */
@@ -798,9 +819,11 @@ lc_hatch_preview(LcHatchContext *self, GError **error)
             gchar **lines;
             gchar **lp;
 
-            g_string_append(s, "  dsl: |\n");
+            g_string_append(s, "  dsl: |2\n");
             /* Indent each DSL line by 4 spaces — valid YAML block
-             * scalar indentation. */
+             * scalar indentation, stated in the header (2 more than
+             * the key) so a first line with spaces of its own does not
+             * set it. */
             lines = g_strsplit(self->podomation_dsl, "\n", -1);
             for (lp = lines; *lp != NULL; lp++) {
                 g_string_append_printf(s, "    %s\n", *lp);
@@ -822,11 +845,11 @@ lc_hatch_preview(LcHatchContext *self, GError **error)
                                           "audit.sqlite", NULL);
             db_path = default_db;
         }
-        g_string_append_printf(s,
+        g_string_append(s,
             "audit:\n"
-            "  enabled: true\n"
-            "  database_path: \"%s\"\n\n",
-            db_path);
+            "  enabled: true\n");
+        append_scalar(s, "  database_path", db_path);
+        g_string_append(s, "\n");
     }
 
     return g_string_free(g_steal_pointer(&s), FALSE);

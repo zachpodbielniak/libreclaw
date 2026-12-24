@@ -112,6 +112,8 @@ Hatch uses the provider configured in =config.yaml=:
 
 The =ai.model= setting controls which model is used.
 
+When the wizard is told OpenAI, the =config.yaml= it writes says =provider: "opencode"= and =model: "openai/gpt-4o"=: opencode is the backend that runs those models. Every value typed into the wizard is quoted, so a password may hold quotes and backslashes (Since 0.47.0; before, OpenAI's model was written with no provider, which means Claude Code).
+
 ** Safety
 - Hatch *refuses to start* if =agent.workspace= already exists, unless you pass =--overwrite-in-place=
 - =--overwrite-in-place= requires *two separate YES confirmations* before proceeding

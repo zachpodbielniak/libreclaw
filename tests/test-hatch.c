@@ -161,6 +161,97 @@ test_config_is_private(void)
     g_assert_cmpint(g_rmdir(tmp), ==, 0);
 }
 
+/* @ctx's config.yaml, read back the way the daemon reads it. */
+static LcConfig *
+hatch_and_load(LcHatchContext *ctx, const gchar *dir)
+{
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *cfg = g_build_filename(dir, "config.yaml", NULL);
+    LcConfig *config = lc_config_new();
+
+    g_assert_true(lc_hatch_finalize(ctx, TRUE, &error));
+    g_assert_no_error(error);
+    g_assert_true(lc_config_load_from_path(config, cfg, &error));
+    g_assert_no_error(error);
+    return config;
+}
+
+static void
+remove_hatched(const gchar *dir)
+{
+    g_autofree gchar *cfg = g_build_filename(dir, "config.yaml", NULL);
+    g_autofree gchar *gitig = g_build_filename(dir, ".gitignore", NULL);
+
+    g_unlink(cfg);
+    g_unlink(gitig);
+    g_assert_cmpint(g_rmdir(dir), ==, 0);
+}
+
+/* What somebody typed is what the daemon reads, whatever is in it. */
+static void
+test_values_survive_the_file(void)
+{
+    static const gchar password[] = "pa\"ss\\x\\tss #: '%s'";
+    static const gchar dsl[] = "    indented first\nthen not";
+    g_autoptr(LcHatchContext) ctx = NULL;
+    g_autoptr(LcConfig) config = NULL;
+    g_autofree gchar *tmp = g_dir_make_tmp("lc-hatch-test-XXXXXX", NULL);
+
+    ctx = lc_hatch_context_new(tmp);
+    g_assert_true(lc_hatch_set_workspace_name(ctx, "testbot", NULL));
+    g_assert_true(lc_hatch_set_ai_provider(ctx, LC_HATCH_AI_CLAUDE, NULL));
+    g_assert_true(lc_hatch_add_email_channel(ctx, "imap.example.org",
+        "smtp.example.org", "me@example.org", password, NULL));
+    g_assert_true(lc_hatch_enable_podomation(ctx, dsl, NULL));
+
+    config = hatch_and_load(ctx, tmp);
+    g_assert_cmpstr(lc_config_get_channel_string(config, "email", "password"),
+                    ==, password);
+    g_assert_true(g_str_has_prefix(lc_config_get_podomation_dsl(config), dsl));
+    remove_hatched(tmp);
+}
+
+/* The OpenAI choice names the CLI that runs OpenAI's models. */
+static void
+test_openai_runs_on_opencode(void)
+{
+    static const LcHatchAiKind kinds[] = {
+        LC_HATCH_AI_OPENAI, LC_HATCH_AI_BOTH
+    };
+    guint k;
+
+    for (k = 0; k < G_N_ELEMENTS(kinds); k++) {
+        g_autoptr(LcHatchContext) ctx = NULL;
+        g_autoptr(LcConfig) config = NULL;
+        g_autofree gchar *tmp = g_dir_make_tmp("lc-hatch-test-XXXXXX", NULL);
+        GPtrArray *providers;
+        guint found = 0;
+        guint i;
+
+        ctx = lc_hatch_context_new(tmp);
+        g_assert_true(lc_hatch_set_workspace_name(ctx, "testbot", NULL));
+        g_assert_true(lc_hatch_set_ai_provider(ctx, kinds[k], NULL));
+        g_assert_true(lc_hatch_add_local_channel(ctx, NULL, NULL));
+        config = hatch_and_load(ctx, tmp);
+
+        providers = lc_config_get_ai_providers(config);
+        g_assert_nonnull(providers);
+        for (i = 0; i < providers->len; i++) {
+            LcProviderConfig *pc = g_ptr_array_index(providers, i);
+
+            if (strstr(lc_provider_config_get_model(pc), "gpt") == NULL)
+                continue;
+            g_assert_cmpstr(lc_provider_config_get_provider_type(pc), ==,
+                            "opencode");
+            g_assert_cmpstr(lc_provider_config_get_model(pc), ==,
+                            "openai/gpt-4o");
+            found++;
+        }
+        g_assert_cmpuint(found, ==, 1);
+        remove_hatched(tmp);
+    }
+}
+
 /* ── main ─────────────────────────────────────────────────────────── */
 
 int
@@ -175,6 +266,10 @@ main(int argc, char *argv[])
     g_test_add_func("/hatch/emacs-preamble/example-matches-runtime",
                     test_emacs_preamble_example_matches_runtime_header);
     g_test_add_func("/hatch/config-is-private", test_config_is_private);
+    g_test_add_func("/hatch/values-survive-the-file",
+                    test_values_survive_the_file);
+    g_test_add_func("/hatch/openai-runs-on-opencode",
+                    test_openai_runs_on_opencode);
 
     return g_test_run();
 }
