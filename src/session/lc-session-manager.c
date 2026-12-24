@@ -2029,18 +2029,26 @@ lc_session_manager_set_persist_dir(
  * @self: an #LcSessionManager
  * @hooks: (nullable): an #LcHooks to deep-copy, or %NULL to clear
  *
- * Sets the lifecycle hooks that will be passed to each newly created
- * session. The hooks object is deep-copied.
+ * Sets the lifecycle hooks of every session, the live ones included (a
+ * turn that is running keeps the ones it started with).  The hooks object
+ * is deep-copied.
  */
 void
 lc_session_manager_set_hooks(
     LcSessionManager *self,
     const LcHooks    *hooks
 ){
+    GHashTableIter iter;
+    gpointer       value;
+
     g_return_if_fail(LC_IS_SESSION_MANAGER(self));
 
     lc_hooks_free(self->hooks);
     self->hooks = (hooks != NULL) ? lc_hooks_copy(hooks) : NULL;
+
+    g_hash_table_iter_init(&iter, self->sessions);
+    while (g_hash_table_iter_next(&iter, NULL, &value))
+        lc_session_set_hooks(LC_SESSION(value), self->hooks);
 }
 
 /*
@@ -2137,17 +2145,25 @@ lc_session_manager_set_timeout_minutes(
  * @self: an #LcSessionManager
  * @models: (nullable): fallback model chain, or %NULL
  *
- * Sets the model fallback chain. Deep-copied.
+ * Sets the model fallback chain of every session, the live ones included;
+ * each keeps its own model at the head.  Deep-copied.
  */
 void
 lc_session_manager_set_model_chain(
     LcSessionManager *self,
     const GStrv       models
 ){
+    GHashTableIter iter;
+    gpointer       value;
+
     g_return_if_fail(LC_IS_SESSION_MANAGER(self));
 
     g_strfreev(self->model_chain);
     self->model_chain = (models != NULL) ? g_strdupv(models) : NULL;
+
+    g_hash_table_iter_init(&iter, self->sessions);
+    while (g_hash_table_iter_next(&iter, NULL, &value))
+        lc_session_set_model_chain(LC_SESSION(value), self->model_chain);
 }
 
 void
@@ -2211,9 +2227,9 @@ lc_session_manager_set_prompt_suffix(
  * @self: an #LcSessionManager
  * @timeout_seconds: turn-watchdog budget in seconds (0 disables)
  *
- * Sets the turn-watchdog budget pushed to every session this manager
- * creates from now on (see lc_session_set_watchdog_timeout()).
- * Existing sessions are not retroactively updated.
+ * Sets the turn-watchdog budget of every session (see
+ * lc_session_set_watchdog_timeout()), the live ones included: their next
+ * turn has it.
  *
  * Since: 0.23.3
  */
@@ -2222,9 +2238,16 @@ lc_session_manager_set_watchdog_timeout(
     LcSessionManager *self,
     guint             timeout_seconds
 ){
+    GHashTableIter iter;
+    gpointer       value;
+
     g_return_if_fail(LC_IS_SESSION_MANAGER(self));
 
     self->watchdog_timeout_s = (gint)timeout_seconds;
+
+    g_hash_table_iter_init(&iter, self->sessions);
+    while (g_hash_table_iter_next(&iter, NULL, &value))
+        lc_session_set_watchdog_timeout(LC_SESSION(value), timeout_seconds);
 }
 
 /*

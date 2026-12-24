@@ -14,6 +14,7 @@
 
 #include "libreclaw.h"
 #include "channel/lc-channel-private.h"
+#include "core/lc-app-private.h"
 
 /* ------------------------------------------------------------------ */
 /* Private structure                                                    */
@@ -643,7 +644,10 @@ handler_reload_config(LcPodModule *self,
 	if (config == NULL)
 		return FALSE;
 
-	return lc_config_reload(config, NULL);
+	/* Not here: the event this handles was raised by code that is still
+	 * using what a reload replaces */
+	lc_app_reload_config_soon(self->app);
+	return TRUE;
 }
 
 static gboolean

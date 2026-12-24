@@ -55,6 +55,17 @@ gboolean lc_app_test_add_command_plugin(LcApp    *self,
 gboolean lc_app_test_add_filter_plugin(LcApp    *self,
                                        LcPlugin *plugin);
 
+/*
+ * lc_app_reload_config_soon:
+ * @self: an #LcApp
+ *
+ * Reloads the config file from the main loop, in a moment, as a change to
+ * the file does.  For a caller reached from an event of the app's own: a
+ * reload there would replace the settings the code that raised the event
+ * is still using.
+ */
+void lc_app_reload_config_soon(LcApp *self);
+
 /**
  * lc_app_test_record_usage:
  * @self: a started #LcApp

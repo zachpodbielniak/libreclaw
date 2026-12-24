@@ -611,6 +611,7 @@ static void on_resume_message_finish(GObject      *source,
                                      GAsyncResult *result,
                                      gpointer      user_data);
 
+static void on_config_reloaded(LcConfig *config, gpointer user_data);
 static void on_config_file_changed(GFileMonitor      *monitor,
                                    GFile             *file,
                                    GFile             *other_file,
@@ -4053,7 +4054,7 @@ apply_config_reload(LcApp *self)
                   fork_history);
     }
 
-    /* ---- Turn watchdog (new sessions only) ---- */
+    /* ---- Turn watchdog ---- */
     {
         gint watchdog_s;
 
@@ -4219,12 +4220,37 @@ on_config_reload_timer(gpointer user_data)
     if (!lc_config_reload(self->config, &error)) {
         g_warning("Config reload failed: %s", error->message);
         g_error_free(error);
-        return G_SOURCE_REMOVE;
     }
 
-    /* an lc_ timer's callback runs inside the app's context (#887) */
-    apply_config_reload(self);
     return G_SOURCE_REMOVE;
+}
+
+/*
+ * The config was read again, whoever asked: the file changed, the API was
+ * told to, a pod was.  Applied here and not by the caller, or a caller
+ * that does not know to answers "reloaded" with the old settings running.
+ */
+static void
+on_config_reloaded(LcConfig *config, gpointer user_data)
+{
+    /* a request handler's source is not one of ours (#887) */
+    GMainContext *pushed = lc_source_enter_dispatch_context();
+
+    (void)config;
+
+    apply_config_reload(LC_APP(user_data));
+    lc_source_leave_dispatch_context(pushed);
+}
+
+void
+lc_app_reload_config_soon(LcApp *self)
+{
+    g_return_if_fail(LC_IS_APP(self));
+
+    lc_source_remove(self->config_reload_timer);
+    self->config_reload_timer = lc_timeout_add(CONFIG_RELOAD_QUIET_MS,
+                                               on_config_reload_timer,
+                                               self);
 }
 
 /*
@@ -4276,10 +4302,7 @@ on_config_file_changed(
     }
 
     /* the attach reads the monitor's context, the app's (#887) */
-    lc_source_remove(self->config_reload_timer);
-    self->config_reload_timer = lc_timeout_add(CONFIG_RELOAD_QUIET_MS,
-                                               on_config_reload_timer,
-                                               self);
+    lc_app_reload_config_soon(self);
 }
 
 /*
@@ -5643,6 +5666,8 @@ lc_app_run(LcApp *self)
     }
 
     /* ---- 9d. Watch config file for hot-reload ---- */
+    g_signal_connect_object(self->config, "config-reloaded",
+                            G_CALLBACK(on_config_reloaded), self, 0);
     {
         g_autoptr(GFile) config_file = NULL;
         GError          *mon_error   = NULL;

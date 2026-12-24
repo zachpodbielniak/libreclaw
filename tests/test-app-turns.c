@@ -292,6 +292,26 @@ count_lines(const gchar *dir, const gchar *name)
 	return n;
 }
 
+/* The file named @name exists, or is gone. */
+static void
+flag(Fx *fx, const gchar *name, gboolean on)
+{
+	g_autofree gchar *path = g_build_filename(fx->dir, name, NULL);
+
+	if (on)
+		g_assert_true(g_file_set_contents(path, "", -1, NULL));
+	else
+		g_assert_cmpint(g_unlink(path), ==, 0);
+}
+
+static gboolean
+flagged(Fx *fx, const gchar *name)
+{
+	g_autofree gchar *path = g_build_filename(fx->dir, name, NULL);
+
+	return g_file_test(path, G_FILE_TEST_EXISTS);
+}
+
 /* Stops the app, which writes what is owed, and reads the rows back. */
 static GPtrArray *
 usage_rows(Fx *fx)
@@ -447,6 +467,71 @@ test_budget_refuses_a_turn(void)
 	fx_clear(&fx);
 }
 
+/* ── A reload ────────────────────────────────────────────────────── */
+
+/*
+ * lc_config_reload() is what the API's reload calls: what it read is in
+ * force when it returns, and not only in the config object.
+ */
+static void
+test_reload_is_applied_whoever_asked(void)
+{
+	Fx fx = { 0 };
+	g_autoptr(GError) error = NULL;
+	LcCostBudget *budget;
+
+	fx_init(&fx, FLAT_AI
+		"cost_budget:\n"
+		"  sink:\n"
+		"    rooms:\n"
+		"      \"small\":\n"
+		"        daily_limit_tokens: 100\n");
+	budget = lc_app_get_cost_budget(fx.app);
+	g_assert_cmpint(lc_cost_budget_get_remaining(budget, "sink", "small"),
+	                ==, 100);
+
+	write_config(&fx, FLAT_AI
+		"cost_budget:\n"
+		"  sink:\n"
+		"    rooms:\n"
+		"      \"small\":\n"
+		"        daily_limit_tokens: 1000\n");
+	g_assert_true(lc_config_reload(lc_app_get_config(fx.app), &error));
+	g_assert_no_error(error);
+	g_assert_cmpint(lc_cost_budget_get_remaining(budget, "sink", "small"),
+	                ==, 1000);
+	fx_clear(&fx);
+}
+
+/*
+ * Hooks reach a conversation that is already open, one whose turn is
+ * running included: that turn ends as it began, and the next has them.
+ */
+static void
+test_reload_reaches_open_sessions(void)
+{
+	Fx fx = { 0 };
+
+	fx_init(&fx, NAMED_AI);
+	flag(&fx, "hold", TRUE);
+	say(&fx, "room", "one");
+	PUMP_UNTIL(count_lines(fx.dir, "turns") == 1);
+
+	write_config(&fx, NAMED_AI
+		"hooks:\n"
+		"  enabled: true\n"
+		"  pre_prompt:\n"
+		"    - 'touch \"$(dirname \"$CLAUDE_CODE_PATH\")/hooked\"'\n");
+	g_assert_true(lc_config_reload(lc_app_get_config(fx.app), NULL));
+	flag(&fx, "hold", FALSE);
+	PUMP_UNTIL(fx.sink->sent->len == 1);
+	g_assert_false(flagged(&fx, "hooked"));
+
+	g_assert_cmpstr(ask(&fx, "room", "two"), ==, "answer from opus");
+	g_assert_true(flagged(&fx, "hooked"));
+	fx_clear(&fx);
+}
+
 /* ── !swap_model ─────────────────────────────────────────────────── */
 
 /*
@@ -475,26 +560,6 @@ test_swap_model_stays(void)
 }
 
 /* ── A queue's messages keep their own model and effort ──────────── */
-
-/* The file named @name exists, or is gone. */
-static void
-flag(Fx *fx, const gchar *name, gboolean on)
-{
-	g_autofree gchar *path = g_build_filename(fx->dir, name, NULL);
-
-	if (on)
-		g_assert_true(g_file_set_contents(path, "", -1, NULL));
-	else
-		g_assert_cmpint(g_unlink(path), ==, 0);
-}
-
-static gboolean
-flagged(Fx *fx, const gchar *name)
-{
-	g_autofree gchar *path = g_build_filename(fx->dir, name, NULL);
-
-	return g_file_test(path, G_FILE_TEST_EXISTS);
-}
 
 /* What the CLI was started with for turn @n, "MODEL EFFORT". */
 static gchar *
@@ -866,6 +931,10 @@ main(int argc, char *argv[])
 	                test_usage_of_a_cron_turn);
 	g_test_add_func("/app-turns/budget/refuses-a-turn",
 	                test_budget_refuses_a_turn);
+	g_test_add_func("/app-turns/reload/whoever-asked",
+	                test_reload_is_applied_whoever_asked);
+	g_test_add_func("/app-turns/reload/reaches-open-sessions",
+	                test_reload_reaches_open_sessions);
 	g_test_add_func("/app-turns/swap-model/stays", test_swap_model_stays);
 	g_test_add_func("/app-turns/queue/keeps-model-and-effort",
 	                test_queued_messages_keep_their_choice);

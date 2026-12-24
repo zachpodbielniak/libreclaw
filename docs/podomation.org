@@ -201,7 +201,7 @@ If both block and modify are called in the same event dispatch, block takes prio
 *** System
 | Handler          | Arguments         | Description                                                          |
 |------------------+-------------------+----------------------------------------------------------------------|
-| =reload_config=  | /(none)/          | Trigger a configuration hot-reload                                   |
+| =reload_config=  | /(none)/          | Hot-reload the configuration, in a moment: not inside the event it answers |
 | =get_budget=     | =channel=, =room= | Query budget usage (returns =percent=, =used=, =remaining=, =limit=) |
 | =dump_sessions=  | /(none)/          | Get active sessions as JSON                                          |
 | =dump_providers= | /(none)/          | Get provider health as JSON                                          |

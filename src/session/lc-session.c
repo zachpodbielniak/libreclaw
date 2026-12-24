@@ -333,6 +333,11 @@ struct _LcSession
      * failover route and the per-turn model are applied to the client.
      */
     gboolean             turn_running;
+    LcHooks             *pending_hooks;   /* set mid-turn, if hooks_pending */
+    gboolean             hooks_pending;
+    gchar               *pending_suffix;  /* prompt_suffix, "" for none */
+    GStrv                pending_chain;   /* the same for model_chain */
+    gboolean             chain_pending;
     gboolean             client_stale;     /* re-apply model/setup at the boundary */
     gboolean             swap_pending;     /* a swap asked for mid-turn */
     gchar               *swap_model;
@@ -1229,7 +1234,10 @@ lc_session_finalize(GObject *object)
     g_free(self->workspace);
     g_free(self->prompt_suffix);
     lc_hooks_free(self->hooks);
+    lc_hooks_free(self->pending_hooks);
+    g_free(self->pending_suffix);
     g_strfreev(self->model_chain);
+    g_strfreev(self->pending_chain);
     g_free(self->sender);
     g_free(self->channel);
     g_free(self->room);
@@ -1747,8 +1755,24 @@ lc_session_set_model_chain(
 ){
     g_return_if_fail(LC_IS_SESSION(self));
 
+    /* The worker walks the chain for the length of a turn */
+    if (self->turn_running) {
+        g_strfreev(self->pending_chain);
+        self->pending_chain = (models != NULL) ? g_strdupv(models) : NULL;
+        self->chain_pending = TRUE;
+        return;
+    }
+
     g_strfreev(self->model_chain);
     self->model_chain = (models != NULL) ? g_strdupv(models) : NULL;
+
+    /* Its head is what a fallback goes back to: this session's own model,
+     * which a swap may have made another than the config's */
+    if (self->model_chain != NULL && self->model_chain[0] != NULL &&
+        self->model != NULL) {
+        g_free(self->model_chain[0]);
+        self->model_chain[0] = g_strdup(self->model);
+    }
 }
 
 void
@@ -4413,6 +4437,25 @@ session_flush_deferred(LcSession *self)
     if (self->turn_running)
         return;
 
+    if (self->hooks_pending) {
+        self->hooks_pending = FALSE;
+        lc_hooks_free(self->hooks);
+        self->hooks = g_steal_pointer(&self->pending_hooks);
+    }
+
+    if (self->pending_suffix != NULL) {
+        g_autofree gchar *suffix = g_steal_pointer(&self->pending_suffix);
+
+        lc_session_set_prompt_suffix(self, suffix);
+    }
+
+    if (self->chain_pending) {
+        g_auto(GStrv) chain = g_steal_pointer(&self->pending_chain);
+
+        self->chain_pending = FALSE;
+        lc_session_set_model_chain(self, chain);
+    }
+
     if (self->swap_pending) {
         g_autofree gchar *model = g_steal_pointer(&self->swap_model);
         g_autofree gchar *type = g_steal_pointer(&self->swap_type);
@@ -5434,6 +5477,14 @@ lc_session_set_hooks(
 ){
     g_return_if_fail(LC_IS_SESSION(self));
 
+    /* The worker runs hooks for the length of a turn */
+    if (self->turn_running) {
+        lc_hooks_free(self->pending_hooks);
+        self->pending_hooks = (hooks != NULL) ? lc_hooks_copy(hooks) : NULL;
+        self->hooks_pending = TRUE;
+        return;
+    }
+
     lc_hooks_free(self->hooks);
     self->hooks = (hooks != NULL) ? lc_hooks_copy(hooks) : NULL;
 }
@@ -5556,6 +5607,13 @@ lc_session_set_prompt_suffix(LcSession   *self,
                              const gchar *suffix)
 {
     g_return_if_fail(LC_IS_SESSION(self));
+
+    /* The worker appends it to the turn's prompt */
+    if (self->turn_running) {
+        g_free(self->pending_suffix);
+        self->pending_suffix = g_strdup(suffix != NULL ? suffix : "");
+        return;
+    }
 
     g_free(self->prompt_suffix);
     self->prompt_suffix = (suffix != NULL && suffix[0] != '\0')
