@@ -348,13 +348,9 @@ lc_guardian_manager_reload(
 	} else if (self->model_guardian != NULL &&
 	           !model_settings_differ(old, config))
 	{
-		const gchar *prompt;
-
-		prompt = lc_guardian_config_get_system_prompt(config);
-		if (prompt != NULL) {
-			lc_model_guardian_set_system_prompt(self->model_guardian,
-			                                    prompt);
-		}
+		/* Also when there is none now: the old one goes */
+		lc_model_guardian_set_system_prompt(self->model_guardian,
+			lc_guardian_config_get_system_prompt(config));
 	} else {
 		g_clear_object(&self->model_guardian);
 		self->model_guardian = lc_model_guardian_new(

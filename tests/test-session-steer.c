@@ -740,6 +740,63 @@ test_journal_round_trip(void)
     g_rmdir(dir);
 }
 
+/* The damage is said in the log; this test makes it on purpose. */
+static gboolean
+damage_is_expected(const gchar *domain, GLogLevelFlags level,
+                   const gchar *message, gpointer user_data)
+{
+    (void)domain;
+    (void)level;
+    (void)user_data;
+    return strstr(message, "steer journal") == NULL;
+}
+
+/*
+ * A journal cut anywhere in its last entry keeps the entries before it,
+ * and the next one recorded can be read back.
+ */
+static void
+test_journal_torn_entry(void)
+{
+    g_autofree gchar *dir = g_dir_make_tmp("lc-steer-journal-XXXXXX", NULL);
+    g_autofree gchar *path = g_build_filename(dir, "steered.yaml", NULL);
+    g_autoptr(LcSteerJournal) journal = lc_steer_journal_new(path);
+    g_autofree gchar *whole = NULL;
+    gsize first;
+    gsize length;
+    gsize cut;
+
+    g_assert_true(lc_steer_journal_record(journal, "m-1", "clawtilla:dm:a:b",
+                                          "delivered", NULL));
+    g_assert_true(g_file_get_contents(path, &whole, &first, NULL));
+    g_clear_pointer(&whole, g_free);
+    g_assert_true(lc_steer_journal_record(journal, "m-2", "clawtilla:dm:a:b",
+                                          "delivered", NULL));
+    g_assert_true(g_file_get_contents(path, &whole, &length, NULL));
+
+    g_test_log_set_fatal_handler(damage_is_expected, NULL);
+    for (cut = first; cut < length; cut++) {
+        g_autoptr(LcSteerJournal) torn = lc_steer_journal_new(path);
+        g_autoptr(LcSteerJournal) back = lc_steer_journal_new(path);
+
+        g_assert_true(g_file_set_contents(path, whole, (gssize)cut, NULL));
+        g_assert_true(lc_steer_journal_load(torn, NULL));
+        g_assert_cmpstr(lc_steer_journal_lookup(torn, "m-1"), ==,
+                        "delivered");
+
+        g_assert_true(lc_steer_journal_record(torn, "m-3", "k", "delivered",
+                                              NULL));
+        g_assert_true(lc_steer_journal_load(back, NULL));
+        g_assert_cmpstr(lc_steer_journal_lookup(back, "m-1"), ==,
+                        "delivered");
+        g_assert_cmpstr(lc_steer_journal_lookup(back, "m-3"), ==,
+                        "delivered");
+    }
+
+    g_unlink(path);
+    g_rmdir(dir);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -755,6 +812,7 @@ main(int argc, char *argv[])
         test_steer_refused_without_asking);
     ADD("/session/steer/once-across-restart", test_steer_once_across_restart);
     ADD("/session/steer/needs-an-id", test_steer_needs_an_id);
+    g_test_add_func("/steer-journal/torn-entry", test_journal_torn_entry);
 
 #undef ADD
 

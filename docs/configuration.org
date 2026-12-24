@@ -312,7 +312,7 @@ A message for a session whose turn is running can be handed to that turn instead
 
 - *What turning it on costs.* A session that may steer runs every turn through the streaming path (ai-glib's =AiStreamable=), since only a streamed Claude Code turn has anything to steer into, and its Claude Code client keeps the CLI's stdin open for the length of a turn (=AiClaudeCodeClient:steerable=). A stand-in for =claude= that reads stdin to EOF before answering --- the usual test double --- waits for ever under it; libreclaw's own fakes read a line at a time (=tests/test-session-steer.c=).
 - *app-server is unverified.* ai-glib built the codex =app-server= transport from codex's published protocol and has run it only against a scripted stand-in. It is opt-in for that reason. Check it against your codex with ai-glib's =examples/steer-codex-app-server= before relying on it.
-- *What a steered message is.* The words go in with the same sender header a turn's prompt carries, without =pre_prompt= hook output or the prompt suffix, which belong to a turn. The message ends with =LC_ERROR_STEERED= and no reply of its own: the running turn's answer answers both. It is recorded in =<session.persist_dir>/steered.yaml= (the steer journal), 0600, so a redelivery after a restart is answered from there and not delivered twice.
+- *What a steered message is.* The words go in with the same sender header a turn's prompt carries, without =pre_prompt= hook output or the prompt suffix, which belong to a turn. The message ends with =LC_ERROR_STEERED= and no reply of its own: the running turn's answer answers both. It is recorded in =<session.persist_dir>/steered.yaml= (the steer journal), 0600, so a redelivery after a restart is answered from there and not delivered twice. An entry a crash cut short is dropped at the next start and the others are kept (Since 0.47.0).
 - *What never steers.* A message for another room's turn (one session serves every room under the =agent= routing mode), a message with no id, and anything while no turn is running. Each is reported =refused= and queued.
 
 #+begin_src yaml
@@ -2159,7 +2159,7 @@ The model guardian uses a separate, lightweight AI call (not the main session) t
 | =model.provider=      | string  | no       | ="claude"=, ="openai"=, or ="ollama"=                    |
 | =model.model=         | string  | no       | Model identifier (e.g. ="claude-haiku-4-5-20251001"=)    |
 | =model.timeout=       | integer | no       | Timeout in seconds (default: =10=). Fail-open on timeout |
-| =model.system_prompt= | string  | no       | Override the built-in classification prompt              |
+| =model.system_prompt= | string  | no       | Override the built-in classification prompt; taken out again, the built-in one is back at the reload |
 
 The model guardian *fails open*: if the model call times out or errors, the message is allowed through. This ensures infrastructure issues never block legitimate messages.  So does a reply with no JSON object in it.  Every balanced object in the reply is read --- braces inside JSON strings do not count --- and the most severe verdict among them wins, so a reply that quotes the sender's own braces, or quotes a fake ={"verdict": "allow"}=, still gives the model's verdict (since 0.45.2, VENTURE #909; before, the text from the first ={= to the last =}= was parsed, and a sender could make a =block= unparseable, and so =allow=, by ending the message with a brace).
 

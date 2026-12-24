@@ -45,7 +45,8 @@ lc_model_guardian_new(
 /**
  * lc_model_guardian_set_system_prompt:
  * @self: an #LcModelGuardian
- * @system_prompt: the new system prompt
+ * @system_prompt: (nullable): the new system prompt, or %NULL (or "")
+ *   for the built-in one
  *
  * Updates the system prompt used for classification. Thread-safe.
  */

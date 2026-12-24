@@ -35,6 +35,14 @@ gpointer lc_guardian_manager_test_get_model_guardian(LcGuardianManager *self);
 gpointer lc_guardian_manager_test_get_constraint_guardian(
     LcGuardianManager *self);
 
+/*
+ * lc_model_guardian_test_dup_system_prompt:
+ * @guardian: an #LcModelGuardian
+ *
+ * Test seam: a copy of the prompt it classifies with now.
+ */
+gchar *lc_model_guardian_test_dup_system_prompt(gpointer guardian);
+
 #endif /* __GI_SCANNER__ */
 
 G_END_DECLS

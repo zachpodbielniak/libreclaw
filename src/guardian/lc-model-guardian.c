@@ -9,6 +9,7 @@
 
 #include "libreclaw.h"
 #include "util/lc-source.h"
+#include "guardian/lc-guardian-manager-private.h"
 #include <json-glib/json-glib.h>
 #include <string.h>
 
@@ -676,10 +677,30 @@ lc_model_guardian_set_system_prompt(
     const gchar     *system_prompt
 ){
 	g_return_if_fail(LC_IS_MODEL_GUARDIAN(self));
-	g_return_if_fail(system_prompt != NULL);
+
+	/* None is the built-in one, as at construction */
+	if (system_prompt == NULL || system_prompt[0] == '\0')
+		system_prompt = DEFAULT_SYSTEM_PROMPT;
 
 	g_mutex_lock(&self->prompt_lock);
 	g_free(self->system_prompt);
 	self->system_prompt = g_strdup(system_prompt);
 	g_mutex_unlock(&self->prompt_lock);
+}
+
+/*
+ * lc_model_guardian_test_dup_system_prompt:
+ *
+ * See lc-guardian-manager-private.h.
+ */
+gchar *
+lc_model_guardian_test_dup_system_prompt(gpointer guardian)
+{
+	LcModelGuardian *self = LC_MODEL_GUARDIAN(guardian);
+	gchar *prompt;
+
+	g_mutex_lock(&self->prompt_lock);
+	prompt = g_strdup(self->system_prompt);
+	g_mutex_unlock(&self->prompt_lock);
+	return prompt;
 }

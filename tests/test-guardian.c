@@ -784,6 +784,8 @@ test_guardian_manager_reload_applies_both_ways(void)
     g_autoptr(LcGuardianConfig) cfg = lc_guardian_config_new();
     g_autoptr(LcGuardianManager) mgr = NULL;
     g_autoptr(GPtrArray) constraints = NULL;
+    g_autofree gchar *built_in = NULL;
+    g_autofree gchar *now = NULL;
     GError *err = NULL;
     gpointer first;
     gpointer second;
@@ -806,9 +808,20 @@ test_guardian_manager_reload_applies_both_ways(void)
     g_assert_nonnull(lc_guardian_manager_test_get_constraint_guardian(mgr));
 
     /* the same settings and a new prompt: the same guardian */
+    built_in = lc_model_guardian_test_dup_system_prompt(first);
     lc_guardian_config_set_system_prompt(cfg, "be strict");
     lc_guardian_manager_reload(mgr, cfg);
     g_assert_true(lc_guardian_manager_test_get_model_guardian(mgr) == first);
+    now = lc_model_guardian_test_dup_system_prompt(first);
+    g_assert_cmpstr(now, ==, "be strict");
+
+    /* the prompt taken out again: the built-in one */
+    lc_guardian_config_set_system_prompt(cfg, NULL);
+    lc_guardian_manager_reload(mgr, cfg);
+    g_assert_true(lc_guardian_manager_test_get_model_guardian(mgr) == first);
+    g_free(now);
+    now = lc_model_guardian_test_dup_system_prompt(first);
+    g_assert_cmpstr(now, ==, built_in);
 
     /* a new model: a new guardian */
     lc_guardian_config_set_model_name(cfg, "sonnet");

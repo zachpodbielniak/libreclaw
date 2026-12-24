@@ -32,6 +32,7 @@ struct _LcSteerJournal
     gchar      *path;      /* NULL: memory only */
     GQueue     *entries;   /* SteerEntry*, oldest first */
     GHashTable *by_id;     /* message id (borrowed) -> SteerEntry* */
+    gboolean    torn;      /* the file ends inside an entry */
 };
 
 G_DEFINE_FINAL_TYPE(LcSteerJournal, lc_steer_journal, G_TYPE_OBJECT)
@@ -167,32 +168,18 @@ journal_rewrite(
                                     error);
 }
 
-gboolean
-lc_steer_journal_load(
-    LcSteerJournal  *self,
-    GError         **error
-){
-    g_autoptr(YamlParser) parser = NULL;
-    YamlNode *root;
+/* Every entry of the sequence @parser read, into memory. */
+static void
+journal_add_parsed(LcSteerJournal *self, YamlParser *parser)
+{
+    YamlNode *root = yaml_parser_get_root(parser);
     YamlSequence *seq;
     guint count;
     guint i;
 
-    g_return_val_if_fail(LC_IS_STEER_JOURNAL(self), FALSE);
-
-    if (self->path == NULL ||
-        !g_file_test(self->path, G_FILE_TEST_EXISTS))
-        return TRUE;
-
-    parser = yaml_parser_new();
-    if (!yaml_parser_load_from_file(parser, self->path, error))
-        return FALSE;
-
-    root = yaml_parser_get_root(parser);
-
     /* An empty file is an empty journal. */
     if (root == NULL || yaml_node_get_node_type(root) != YAML_NODE_SEQUENCE)
-        return TRUE;
+        return;
 
     seq = yaml_node_get_sequence(root);
     count = yaml_sequence_get_length(seq);
@@ -201,29 +188,110 @@ lc_steer_journal_load(
         YamlNode *elem = yaml_sequence_get_element(seq, i);
         YamlMapping *entry;
         const gchar *id;
+        const gchar *outcome;
 
         if (elem == NULL || yaml_node_get_node_type(elem) != YAML_NODE_MAPPING)
             continue;
 
         entry = yaml_node_get_mapping(elem);
         id = yaml_mapping_get_string_member(entry, "message_id");
+        outcome = yaml_mapping_get_string_member(entry, "outcome");
 
-        if (id == NULL || *id == '\0' ||
-            g_hash_table_contains(self->by_id, id))
+        /* No outcome: the entry a crash cut short, never recorded */
+        if (id == NULL || *id == '\0' || outcome == NULL ||
+            *outcome == '\0' || g_hash_table_contains(self->by_id, id))
             continue;
 
         journal_add(self, id,
                     yaml_mapping_get_string_member(entry, "session"),
-                    yaml_mapping_get_string_member(entry, "outcome"),
+                    outcome,
                     yaml_mapping_has_member(entry, "at")
                         ? yaml_mapping_get_int_member(entry, "at") : 0);
     }
+}
+
+/*
+ * The first entry at or after @p in the file @text, or NULL: where a
+ * damaged file is taken apart.  Quoted values hold no newline, so a line
+ * that starts so is an entry's first.
+ */
+static const gchar *
+journal_next_entry(const gchar *text, const gchar *p)
+{
+    static const gchar start[] = "- message_id: ";
+
+    while ((p = strstr(p, start)) != NULL) {
+        if (p == text || p[-1] == '\n')
+            return p;
+        p++;
+    }
+    return NULL;
+}
+
+/*
+ * A file that is no YAML as a whole: a crash or a full disk cut an entry
+ * short, and with it every entry before and after was lost to the parser.
+ * Each entry is read by itself, so only the damaged one is.
+ */
+static void
+journal_add_salvaged(LcSteerJournal *self, const gchar *text)
+{
+    const gchar *start = journal_next_entry(text, text);
+
+    while (start != NULL) {
+        g_autoptr(YamlParser) parser = yaml_parser_new();
+        const gchar *next = journal_next_entry(text, start + 1);
+        gssize length = next != NULL ? next - start : (gssize)strlen(start);
+
+        if (yaml_parser_load_from_data(parser, start, length, NULL))
+            journal_add_parsed(self, parser);
+        start = next;
+    }
+}
+
+gboolean
+lc_steer_journal_load(
+    LcSteerJournal  *self,
+    GError         **error
+){
+    g_autoptr(YamlParser) parser = NULL;
+    g_autoptr(GError) damage = NULL;
+    g_autofree gchar *text = NULL;
+    gsize length = 0;
+    guint count = 0;
+    const gchar *p;
+
+    g_return_val_if_fail(LC_IS_STEER_JOURNAL(self), FALSE);
+
+    if (self->path == NULL ||
+        !g_file_test(self->path, G_FILE_TEST_EXISTS))
+        return TRUE;
+
+    if (!g_file_get_contents(self->path, &text, &length, error))
+        return FALSE;
+
+    parser = yaml_parser_new();
+    if (yaml_parser_load_from_data(parser, text, (gssize)length, &damage)) {
+        journal_add_parsed(self, parser);
+    } else {
+        journal_add_salvaged(self, text);
+        g_warning("The steer journal %s was damaged (%s); %u entries were "
+                  "read from it", self->path, damage->message,
+                  g_queue_get_length(self->entries));
+    }
+
+    for (p = journal_next_entry(text, text); p != NULL;
+         p = journal_next_entry(text, p + 1))
+        count++;
 
     /*
-     * Past the cap the file is rewritten with what was kept, so an
-     * append-only file does not grow for ever on a long-lived agent.
+     * Rewritten with what was kept when it was damaged, or ends without a
+     * newline: the next entry would be appended to the torn line and be
+     * lost as well.  And past the cap, so an append-only file does not
+     * grow for ever on a long-lived agent.
      */
-    if (count > LC_STEER_JOURNAL_MAX_ENTRIES)
+    if (damage != NULL || count != g_queue_get_length(self->entries) ||
+        (length > 0 && text[length - 1] != '\n'))
         return journal_rewrite(self, error);
 
     return TRUE;
@@ -256,6 +324,15 @@ lc_steer_journal_record(
     if (self->path == NULL)
         return TRUE;
 
+    /* The last append failed part-way: write the file afresh, or this
+     * entry would go on the end of the torn one */
+    if (self->torn) {
+        if (!journal_rewrite(self, error))
+            return FALSE;
+        self->torn = FALSE;
+        return TRUE;
+    }
+
     entry = g_hash_table_lookup(self->by_id, message_id);
     lines = entry_to_yaml(entry);
 
@@ -284,6 +361,7 @@ lc_steer_journal_record(
         ok = FALSE;
 
     if (!ok) {
+        self->torn = TRUE;
         g_set_error(error, G_FILE_ERROR, G_FILE_ERROR_IO,
                     "could not write the steer journal %s", self->path);
         return FALSE;
