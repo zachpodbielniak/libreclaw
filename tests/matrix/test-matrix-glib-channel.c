@@ -10525,6 +10525,122 @@ test_tool_agent_wires_them(gconstpointer data)
     fx_free(fx);
 }
 
+/* Every ::connection-changed of the bot, as "+" and "-". */
+static void
+on_connection_changed(
+    LcChannel *channel,
+    gboolean   connected,
+    gpointer   user_data
+){
+    g_assert_cmpint(lc_channel_is_connected(channel), ==, connected);
+    g_string_append_c(user_data, connected ? '+' : '-');
+}
+
+/*
+ * A sync that keeps failing (VENTURE #1014): the channel is not connected
+ * from the first failure to the first good sync, and says so once each.
+ * A retry that has only been started does not count -- matrix-glib reads
+ * SYNCING then.  Requests that are not the sync are still made.
+ */
+static void
+test_sync_backoff_is_reported(void)
+{
+    CreateHs *hs = NULL;
+    Fx *fx = create_fx(&hs);
+    g_autoptr(GString) changes = g_string_new(NULL);
+    g_autoptr(LcMatrixBackendRoomRequest) request = request_for(ALICE, NULL);
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *room_id = NULL;
+    LcOutboundMessage *out;
+    CreateWait w = { NULL };
+    guint left;
+
+    fx_connect(fx);
+    matrix_sync_v2_set_backoff_ms(
+        MATRIX_SYNC_V2(matrix_client_get_sync_provider(
+            lc_matrix_glib_channel_get_client(fx->bot))), 5);
+    swap_handler(fx, "/_matrix/client/v3/sync", h_sync_flaky);
+    g_signal_connect(fx->bot, "connection-changed",
+                     G_CALLBACK(on_connection_changed), changes);
+
+    sync_failures = G_MAXUINT;
+    PUMP_UNTIL(sync_failures < G_MAXUINT);
+    PUMP_UNTIL(!lc_channel_is_connected(LC_CHANNEL(fx->bot)));
+
+    /* A message is sent, and a room asked for, while sync is away. */
+    out = lc_outbound_message_new("matrix", ROOM, NULL, "still here", NULL,
+                                  NULL);
+    g_assert_true(bot_send(fx, out, &error));
+    g_assert_no_error(error);
+    lc_outbound_message_free(out);
+    lc_matrix_backend_create_room_async(LC_MATRIX_BACKEND(fx->bot), request,
+                                        NULL, on_room_created, &w);
+    PUMP_UNTIL(hs->calls == 1 || w.result != NULL);
+    g_assert_cmpuint(hs->calls, ==, 1);
+
+    /* Several more retries are started and fail: nothing new is said. */
+    left = sync_failures;
+    PUMP_UNTIL(sync_failures + 3 <= left);
+    g_assert_cmpstr(changes->str, ==, "-");
+    g_assert_false(lc_channel_is_connected(LC_CHANNEL(fx->bot)));
+
+    sync_failures = 0;
+    PUMP_UNTIL(lc_channel_is_connected(LC_CHANNEL(fx->bot)));
+    PUMP_UNTIL(w.result != NULL);
+    room_id = lc_matrix_backend_create_room_finish(
+        LC_MATRIX_BACKEND(fx->bot), w.result, NULL, &error);
+    g_assert_no_error(error);
+    g_assert_nonnull(room_id);
+    g_object_unref(w.result);
+    g_free(push_text(fx, ROOM, ALICE, "after the outage"));
+    PUMP_UNTIL(fx->msgs->len == 1);
+    g_assert_cmpstr(changes->str, ==, "-+");
+
+    g_signal_handlers_disconnect_by_data(fx->bot, changes);
+    fx_free(fx);
+    create_hs_free(hs);
+}
+
+/*
+ * The token is refused while sync is already away: the channel is lost
+ * for good, not left waiting for a sync that will not come, and a new
+ * connect is let in.
+ */
+static void
+test_token_refused_during_backoff(void)
+{
+    Fx *fx = plain_fx(FALSE);
+    g_autoptr(GString) changes = g_string_new(NULL);
+
+    allow_warnings();
+    matrix_sync_v2_set_backoff_ms(
+        MATRIX_SYNC_V2(matrix_client_get_sync_provider(
+            lc_matrix_glib_channel_get_client(fx->bot))), 5);
+    swap_handler(fx, "/_matrix/client/v3/sync", h_sync_flaky);
+    g_signal_connect(fx->bot, "connection-changed",
+                     G_CALLBACK(on_connection_changed), changes);
+    sync_failures = G_MAXUINT;
+    PUMP_UNTIL(!lc_channel_is_connected(LC_CHANNEL(fx->bot)));
+
+    g_hash_table_remove(fx->server->tokens, BOT_TOKEN);
+    sync_failures = 0;
+    PUMP_UNTIL(matrix_client_get_sync_state(
+                   lc_matrix_glib_channel_get_client(fx->bot)) ==
+               MATRIX_SYNC_STATE_STOPPED);
+    g_assert_cmpstr(changes->str, ==, "-");
+
+    /* Up again only if the refusal was noticed: "already connected"
+     * otherwise. */
+    g_hash_table_replace(fx->server->tokens, g_strdup(BOT_TOKEN),
+                         e2ee_pair(BOT, BOT_DEVICE));
+    fx->connected = FALSE;
+    fx_connect(fx);
+    g_assert_cmpstr(changes->str, ==, "-+");
+
+    g_signal_handlers_disconnect_by_data(fx->bot, changes);
+    fx_free(fx);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -10619,6 +10735,10 @@ main(int argc, char *argv[])
                     test_disconnect_and_reconnect);
     g_test_add_func("/mg-channel/lifecycle/unref-during-sync",
                     test_unref_during_sync);
+    g_test_add_func("/mg-channel/lifecycle/sync-backoff-is-reported",
+                    test_sync_backoff_is_reported);
+    g_test_add_func("/mg-channel/lifecycle/token-refused-during-backoff",
+                    test_token_refused_during_backoff);
     g_test_add_func("/mg-channel/lifecycle/sync-errors-recover",
                     test_sync_errors_recover);
     g_test_add_func("/mg-channel/connect/first-one-is-retried",

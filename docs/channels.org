@@ -129,7 +129,7 @@ channels:
 
    A reply carrying an attachment goes out in two stages: every attachment is uploaded first (on a worker thread --- see [[file:debugging.org][Debugging]]), and the =m.text= event follows only once they are all up, so clients render the media beside the words. The second stage therefore lands an arbitrary amount of time after the send was requested --- as long as the upload took.
 
-5. *Reconnection*: If the =/sync= request fails, the bot waits with exponential backoff before retrying. The connection state transitions through =CONNECTING -> CONNECTED -> RECONNECTING -> CONNECTED=.
+5. *Reconnection*: If the =/sync= request fails, the bot waits with exponential backoff before retrying. The connection state transitions through =CONNECTING -> CONNECTED -> RECONNECTING -> CONNECTED=.  Both Matrix backends do so: the channel is not connected (=/ready=, =/api/v1/channels=, =connection-changed=) from the failure to the first sync that succeeds.
 
 6. *Replies held across a reconnect* (Since 0.25.15): a send that becomes ready while the channel is =CONNECTING= or =RECONNECTING= is *queued*, not discarded, and flushed in order once the sync loop returns --- normally about a second later, since the backoff starts at 1 s. Only a channel that is genuinely gone (disconnected, HTTP session torn down) refuses a send outright.
 

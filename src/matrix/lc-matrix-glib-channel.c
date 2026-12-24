@@ -2776,6 +2776,59 @@ gap_fill(
 }
 
 /*
+ * channel_live:
+ *
+ * Whether there is a session to work with: connected, or waiting for a
+ * sync that failed to work again.  Sync being away says nothing about
+ * other requests, so they are made (and matrix-glib's send queue keeps
+ * what cannot go out yet), as they were when a back-off was not reported.
+ */
+static gboolean
+channel_live(LcMatrixGlibChannel *self)
+{
+    return self->state == LC_CHANNEL_STATE_CONNECTED ||
+           self->state == LC_CHANNEL_STATE_RECONNECTING;
+}
+
+/*
+ * sync_away:
+ *
+ * A sync failed and matrix-glib waits before the next.  It retries by
+ * itself, so this only says so, once for each outage: the channel called
+ * itself connected however long the homeserver was gone (VENTURE #1014).
+ */
+static void
+sync_away(LcMatrixGlibChannel *self)
+{
+    const GError *error;
+    g_autofree gchar *why = NULL;
+
+    if (self->state != LC_CHANNEL_STATE_CONNECTED)
+        return;
+
+    /* The homeserver's own words may be in it: no control characters. */
+    error = matrix_sync_v2_get_last_error(MATRIX_SYNC_V2(self->provider));
+    why = g_strescape(error != NULL ? error->message : "no reason given",
+                      NULL);
+    g_message("matrix-glib: sync with the homeserver failed (%s); trying "
+              "again", why);
+    self->state = LC_CHANNEL_STATE_RECONNECTING;
+    g_signal_emit_by_name(LC_CHANNEL(self), "connection-changed", FALSE);
+}
+
+/* A sync succeeded: connected again, if it was not. */
+static void
+sync_back(LcMatrixGlibChannel *self)
+{
+    if (self->state != LC_CHANNEL_STATE_RECONNECTING)
+        return;
+
+    g_message("matrix-glib: sync with the homeserver works again");
+    self->state = LC_CHANNEL_STATE_CONNECTED;
+    g_signal_emit_by_name(LC_CHANNEL(self), "connection-changed", TRUE);
+}
+
+/*
  * on_synced:
  *
  * A batch ended.  The initial sync is history: its events are dropped,
@@ -2799,6 +2852,12 @@ on_synced(
     guint i;
 
     (void)provider;
+
+    /* Here and not on the sync state: that reads SYNCING as soon as the
+     * back-off is over, before the server has answered anything. */
+    sync_back(self);
+    if (self->client == NULL)
+        return;     /* disconnected by whoever heard that */
 
     items = g_steal_pointer(&self->batch);
     self->batch = g_ptr_array_new();
@@ -2875,8 +2934,9 @@ static void
 connection_lost(LcMatrixGlibChannel *self)
 {
     g_autoptr(GError) error = NULL;
+    gboolean was_connected = self->state == LC_CHANNEL_STATE_CONNECTED;
 
-    if (self->state != LC_CHANNEL_STATE_CONNECTED)
+    if (!channel_live(self))
         return;
 
     error = g_error_new_literal(
@@ -2888,7 +2948,8 @@ connection_lost(LcMatrixGlibChannel *self)
                   : "until it is reconnected");
     self->state = LC_CHANNEL_STATE_ERROR;
     connect_retry_later(self, error);
-    g_signal_emit_by_name(LC_CHANNEL(self), "connection-changed", FALSE);
+    if (was_connected)
+        g_signal_emit_by_name(LC_CHANNEL(self), "connection-changed", FALSE);
 }
 
 static void
@@ -2901,6 +2962,8 @@ on_sync_state(
 
     if (sync_state == MATRIX_SYNC_STATE_ERROR)
         connection_lost(LC_MATRIX_GLIB_CHANNEL(user_data));
+    else if (sync_state == MATRIX_SYNC_STATE_BACKOFF)
+        sync_away(LC_MATRIX_GLIB_CHANNEL(user_data));
 }
 
 /*
@@ -8529,7 +8592,7 @@ backend_create_room_async(
      * caller told "cancelled" would believe there is no room. */
     g_task_set_check_cancellable(task, FALSE);
 
-    if (self->state != LC_CHANNEL_STATE_CONNECTED || self->client == NULL ||
+    if (!channel_live(self) || self->client == NULL ||
         self->user_id == NULL)
     {
         g_task_return_new_error(task, LC_ERROR, LC_ERROR_CHANNEL_CONNECTION,

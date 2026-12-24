@@ -126,6 +126,8 @@ Nothing reads a file, a socket or a database on that context:
 
 A second connect while connecting or connected is refused (=LC_ERROR_CHANNEL_CONNECTION=). matrix-glib's own back-off handles transient failures of a sync that is running.
 
+*A sync that fails is reported* (VENTURE #1014).  When a running =/sync= fails, matrix-glib waits and tries again, longer each time up to a minute.  From that failure the channel's state is =reconnecting= and it is not connected (=connection-changed= =FALSE=, once, with the reason in the log), and the first sync that succeeds makes it =connected= again (=TRUE=, once).  Starting a retry changes nothing: only an answer does, so an agent whose homeserver is back may read =reconnecting= for the length of one long poll.  It used to stay =connected= through the whole outage.  Only the reading is away: a message is still sent, or waits in matrix-glib's send queue, and a room can still be created.  A token refused meanwhile ends the wait: the channel is then lost, as below.
+
 *A connect that fails is tried again* (VENTURE #1000).  The caller hears of the failure at once, and the channel connects again by itself after 5 seconds, then twice as long each time up to 5 minutes, until it works or is disconnected.  An agent that starts before its homeserver (a reboot, a restarted container) is heard as soon as the server is there.  What only an edit can mend is not tried again: a refused configuration, or an access token the server does not take --- unless the token comes from =access_token_file=, which is read again at every connect, so renewing the file is enough.  A token refused while the channel runs takes the same way: =connection-changed= =FALSE=, and with a token file a connect that waits for a good one.
 
 ** Inbound
@@ -420,7 +422,7 @@ Nothing is decided while a sync is being applied. The rooms a batch touched (a r
 | =smart-reply/*=, =mention-detect/*=, =reply-fallback/*= | =/mg-channel/inbound/require-mention=, =/mg-channel/inbound/allowed-without-mention=, =/mg-channel/e2ee/receive-and-mention= |
 | =m-relates-to/*=, =outbound-message/*= | =/mg-channel/send/text-shape= |
 | =url-construction/*= | not applicable: matrix-glib builds and escapes every request (its =/http/*= tests) |
-| =recovery/watchdog-*=, =backoff-*=, =schedule-reconnect-*= | not applicable: matrix-glib's sync provider backs off and retries (=/sync/*= there); =/mg-channel/lifecycle/sync-errors-recover= checks the channel survives it |
+| =recovery/watchdog-*=, =backoff-*=, =schedule-reconnect-*= | not applicable: matrix-glib's sync provider backs off and retries (=/sync/*= there); =/mg-channel/lifecycle/sync-errors-recover= checks the channel survives it, =sync-backoff-is-reported= and =token-refused-during-backoff= what it says meanwhile |
 | =recovery/presence-*=, =recovery/live/sync-connects-and-presence= | =/mg-channel/connect/presence-online= |
 | =recovery/dispose-*= | =/mg-channel/lifecycle/dispose-without-connect=, =disconnect-and-reconnect= |
 | =recovery/live/server-error-reconnects=, =reconnect-keeps-pagination= | =/mg-channel/lifecycle/sync-errors-recover= |
