@@ -211,7 +211,8 @@ test_post_receive_off_loop(void)
 	g_signal_emit_by_name(fx->channel, "message-received", msg);
 	emit_us = g_get_monotonic_time() - t0;
 
-	seen = wait_guardian(fx, "slow-hook-output", 15);
+	/* The message comes last, and the shell writes a line at a time. */
+	seen = wait_guardian(fx, "hello there", 15);
 	g_test_message("hand-over took %" G_GINT64_FORMAT " us, longest "
 	               "heartbeat gap %" G_GINT64_FORMAT " us; guardian saw: %s",
 	               emit_us, heartbeat_gap(&hb), seen);
