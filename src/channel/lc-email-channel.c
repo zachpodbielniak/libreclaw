@@ -2208,6 +2208,10 @@ fetch_new_emails_done(GObject      *source_obj,
         return;
     }
 
+    /* Again: a poll that logged in before a disconnect may be the one a
+     * connect since then waits for. */
+    poll_succeeded(self);
+
     g_info("Email: fetch_new_emails_done(), processing %u message(s)",
               fetched->len);
 

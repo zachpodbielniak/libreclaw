@@ -96,6 +96,7 @@ typedef struct {
     GArray          *mailbox;   /* FakeMessage, under @lock; NULL is empty */
     guint            uid_validity;
     guint            logouts;   /* under @lock */
+    gint             hold;      /* atomic: SELECT waits while it is set */
 } FakeMail;
 
 static void
@@ -259,6 +260,9 @@ serve_imap(
             reply = g_strdup_printf("%s %s\r\n", words[0],
                                     good ? "OK in" : "NO wrong password");
         } else if (g_ascii_strcasecmp(command, "SELECT") == 0) {
+            while (g_atomic_int_get(&f->hold) &&
+                   !g_cancellable_is_cancelled(f->stop))
+                g_usleep(1000);
             reply = g_strdup_printf("* %u EXISTS\r\n* 0 RECENT\r\n"
                                     "* OK [UIDVALIDITY %u] ok\r\n"
                                     "%s OK [READ-WRITE] done\r\n",
@@ -953,6 +957,41 @@ test_failed_fetch_is_retried(void)
     fake_mail_free(f);
 }
 
+/*
+ * A disconnect and a connect while a poll reads: no second poll is
+ * started, so the end of that one answers the connect.  It had logged in
+ * before, and the connect was left waiting for the next poll.
+ */
+static void
+test_reconnect_during_a_poll(void)
+{
+    FakeMail *f = fake_mail_new(FALSE, TLS_REFUSED, NULL, 0);
+    Fixture fx = { 0 };
+    g_autoptr(GAsyncResult) result = NULL;
+    g_autoptr(GError) error = NULL;
+
+    g_atomic_int_set(&f->hold, TRUE);
+    fake_mail_start(f);
+    fixture_open(&fx, "127.0.0.1", f->port, 1, NULL);
+    g_assert_true(connect_channel(&fx, &error));
+    g_assert_no_error(error);
+
+    lc_channel_disconnect_async(LC_CHANNEL(fx.email), NULL, NULL, NULL);
+    lc_channel_connect_async(LC_CHANNEL(fx.email), NULL, on_result, &result);
+    while (g_main_context_iteration(NULL, FALSE))
+        ;
+    g_assert_null(result);
+    g_atomic_int_set(&f->hold, FALSE);
+    wait_for(&result);
+    g_assert_true(lc_channel_connect_finish(LC_CHANNEL(fx.email), result,
+                                            &error));
+    g_assert_no_error(error);
+    g_assert_true(lc_channel_is_connected(LC_CHANNEL(fx.email)));
+
+    fixture_close(&fx);
+    fake_mail_free(f);
+}
+
 /* UIDs of a mailbox made anew say nothing about the old one's (#1002). */
 static void
 test_new_uid_validity_starts_over(void)
@@ -1043,6 +1082,8 @@ main(
 
     g_test_add_func("/email-transport/poll/failed-fetch-is-retried",
                     test_failed_fetch_is_retried);
+    g_test_add_func("/email-transport/poll/reconnect-during-one",
+                    test_reconnect_during_a_poll);
     g_test_add_func("/email-transport/poll/new-uid-validity",
                     test_new_uid_validity_starts_over);
     g_test_add_func("/email-transport/poll/oversized-is-marked-read",
