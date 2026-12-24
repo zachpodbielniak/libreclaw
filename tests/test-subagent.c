@@ -453,6 +453,52 @@ test_legacy_state_file_readable(Fixture       *f,
     g_assert_null(lc_subagent_job_get_label(job));
 }
 
+/*
+ * A pid is not a process: the number of a worker that is gone may be
+ * another program's by now, after a reboot above all.
+ */
+static void
+test_reused_pid_is_not_running(Fixture *f, gconstpointer user_data)
+{
+    g_autoptr(LcSubagent) agent = lc_subagent_new(TRUE, f->state_dir, 0);
+    g_autofree gchar *jobs_dir = g_build_filename(f->state_dir, "jobs", NULL);
+    const gchar *id = "aaaaaaaa-bbbb-cccc-dddd-ffffffffffff";
+    g_autofree gchar *path = g_strdup_printf("%s/%s.json", jobs_dir, id);
+    static const struct {
+        const gchar      *start;
+        LcSubagentStatus  status;
+    } cases[] = {
+        /* written before 0.47.0, which did not say */
+        { "", LC_SUBAGENT_STATUS_RUNNING },
+        { ",\"pid_start\":0", LC_SUBAGENT_STATUS_RUNNING },
+        { ",\"pid_start\":1", LC_SUBAGENT_STATUS_DEAD },
+    };
+    guint i;
+
+    (void)user_data;
+
+    if (!g_file_test("/proc/self/stat", G_FILE_TEST_EXISTS)) {
+        g_test_skip("no /proc");
+        return;
+    }
+
+    g_assert_cmpint(g_mkdir_with_parents(jobs_dir, 0700), ==, 0);
+    for (i = 0; i < G_N_ELEMENTS(cases); i++) {
+        g_autoptr(LcSubagentJob) job = NULL;
+        g_autoptr(GError) err = NULL;
+        g_autofree gchar *json = g_strdup_printf(
+            "{\"id\":\"%s\",\"pid\":%d,\"command\":\"echo\","
+            "\"started_at\":1700000000%s}", id, (gint)getpid(),
+            cases[i].start);
+
+        g_assert_true(g_file_set_contents(path, json, -1, NULL));
+        job = lc_subagent_get_job(agent, id, &err);
+        g_assert_no_error(err);
+        g_assert_cmpint(lc_subagent_job_get_status(job), ==,
+                        cases[i].status);
+    }
+}
+
 static void
 test_ttl_accessors(Fixture       *f,
                    gconstpointer  user_data)
@@ -2867,6 +2913,9 @@ main(int argc, char *argv[])
                fixture_teardown);
     g_test_add("/subagent/legacy-state-file-readable", Fixture, NULL,
                fixture_setup, test_legacy_state_file_readable,
+               fixture_teardown);
+    g_test_add("/subagent/reused-pid-is-not-running", Fixture, NULL,
+               fixture_setup, test_reused_pid_is_not_running,
                fixture_teardown);
     g_test_add("/subagent/ttl-accessors", Fixture, NULL,
                fixture_setup, test_ttl_accessors, fixture_teardown);

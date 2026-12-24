@@ -589,8 +589,35 @@ typedef struct {
     gchar *origin_thread;
     gchar *session_key;
     pid_t  pid;
+    gint64 pid_start;    /* pid_start_time() of @pid, 0 when not known */
     gint64 started_at;
 } JobRecord;
+
+/*
+ * When the process @pid started, in clock ticks since boot (field 22 of
+ * /proc/PID/stat), or 0 when there is none or no /proc.  A pid alone does
+ * not name a process: after a reboot it is somebody else's.
+ */
+static gint64
+pid_start_time(pid_t pid)
+{
+    g_autofree gchar *path = g_strdup_printf("/proc/%d/stat", (gint)pid);
+    g_autofree gchar *text = NULL;
+    const gchar *p;
+    guint field;
+
+    if (!g_file_get_contents(path, &text, NULL, NULL))
+        return 0;
+
+    /* Field 2 is the name in parentheses, which may hold anything */
+    p = strrchr(text, ')');
+    for (field = 2; p != NULL && field < 22; field++) {
+        p = strchr(p, ' ');
+        if (p != NULL)
+            p++;
+    }
+    return p != NULL ? g_ascii_strtoll(p, NULL, 10) : 0;
+}
 
 static gboolean
 write_state_file(const gchar     *path,
@@ -612,6 +639,8 @@ write_state_file(const gchar     *path,
     json_builder_add_string_value(b, id);
     json_builder_set_member_name(b, "pid");
     json_builder_add_int_value(b, (gint64)pid);
+    json_builder_set_member_name(b, "pid_start");
+    json_builder_add_int_value(b, pid_start_time(pid));
     json_builder_set_member_name(b, "command");
     json_builder_add_string_value(b, command);
     json_builder_set_member_name(b, "started_at");
@@ -693,6 +722,8 @@ read_state_file(const gchar  *path,
         return FALSE;
     }
     out->pid        = (pid_t)json_object_get_int_member(obj, "pid");
+    out->pid_start  = json_object_get_int_member_with_default(
+        obj, "pid_start", 0);
     out->command    = g_strdup(json_object_get_string_member(obj, "command"));
     out->started_at = json_object_get_int_member(obj, "started_at");
 
@@ -1068,8 +1099,16 @@ status_internal(LcSubagent        *self,
     if (!read_state_file(state_path, &rec, error))
         goto out;
 
-    if (pid_is_alive(rec.pid))
+    /*
+     * Alive, and the process this job was given rather than a later one
+     * under its number.  Gone is not dead yet: the worker writes its
+     * sentinel and exits, and may have done both since the look above.
+     */
+    if (pid_is_alive(rec.pid) &&
+        (rec.pid_start == 0 || pid_start_time(rec.pid) == rec.pid_start))
         *out_status = LC_SUBAGENT_STATUS_RUNNING;
+    else if (done_sentinel_code(done_path, NULL))
+        *out_status = LC_SUBAGENT_STATUS_DONE;
     else
         *out_status = LC_SUBAGENT_STATUS_DEAD;
     ok = TRUE;
