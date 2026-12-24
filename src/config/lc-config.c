@@ -460,7 +460,8 @@ lc_config_load_from_path(
     g_free(self->config_path);
     self->config_path = g_steal_pointer(&path_copy);
 
-    g_info("Configuration loaded from '%s'", path);
+    /* not @path, which may have been the one just freed */
+    g_info("Configuration loaded from '%s'", self->config_path);
 
     return TRUE;
 }

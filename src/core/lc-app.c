@@ -110,9 +110,10 @@ lc_active_provider_free(LcActiveProvider *ap)
  * own still queues behind one that has, or it would overtake it.
  *
  * The pre_receive hooks have queues of their own in the same table
- * (receive_queue_key()), for the same reason.  A voice note leaves the
- * queue with its hooks done and still has to be transcribed: a context
- * with @stt set takes its place at the head meanwhile.
+ * (receive_queue_key()), for the same reason.  A message leaves the
+ * queue with its hooks done and may still have to be transcribed or
+ * judged by the guardian, on a worker again: a context with @place set
+ * is put back at the head meanwhile (receive_hold()).
  *
  * The app is a weak reference (VENTURE #342): the hooks run on a worker
  * for as long as they take, and the app can be disposed meanwhile -- a
@@ -128,7 +129,7 @@ typedef struct {
                                       * NULL before pre_receive */
     gchar            *key;           /* receive_queue_key() it queues under */
     gboolean          pre;           /* waits for pre_receive */
-    gboolean          stt;           /* the place of a voice note */
+    gboolean          place;         /* holds the queue, is no message */
     gchar            *output;        /* the hooks' stdout, or NULL */
     gboolean          running;       /* hooks on a worker */
     gboolean          ready;         /* hooks done, or none to run */
@@ -188,6 +189,7 @@ typedef struct {
     gchar          *body;          /* owned */
     gchar          *stt_override;  /* owned */
     gchar          *queue_key;     /* where its place is held; owned */
+    gconstpointer   place;         /* receive_hold()'s; not owned */
 } SttThreadData;
 
 /*
@@ -459,7 +461,12 @@ static void process_msg_after_post_receive(LcApp            *self,
 
 static void post_receive_queue_free(gpointer data);
 
-static void post_receive_drain(LcApp *self, const gchar *key_in);
+static gconstpointer receive_hold(LcApp                  *self,
+                                  const LcInboundMessage *msg,
+                                  gchar                 **out_key);
+static void receive_release(LcApp         *self,
+                            const gchar   *key,
+                            gconstpointer  place);
 
 static void receive_enqueue(LcApp            *self,
                             gboolean          pre,
@@ -7452,21 +7459,10 @@ on_stt_done(
         return;
     }
 
-    /* The place it held; dropped with the queues if those are gone */
-    if (app->post_receive_queues != NULL && td->queue_key != NULL) {
-        GQueue *queue = g_hash_table_lookup(app->post_receive_queues,
-                                            td->queue_key);
-        PostRecvCtx *head = queue != NULL ? g_queue_peek_head(queue) : NULL;
-
-        if (head != NULL && head->stt)
-            head->ready = TRUE;
-    }
-
     process_msg_after_stt(ctx, transcript);
     g_free(transcript);
 
-    if (td->queue_key != NULL)
-        post_receive_drain(app, td->queue_key);
+    receive_release(app, td->queue_key, td->place);
 }
 
 /*
@@ -7505,6 +7501,8 @@ typedef struct {
 	gchar            *tts_override;  /* owned */
 	gchar            *voice_override;/* owned */
 	TurnChoice       *choice;        /* owned */
+	gchar            *queue_key;     /* where its place is held; owned */
+	gconstpointer     place;         /* receive_hold()'s; not owned */
 } GuardianDispatchCtx;
 
 static GuardianDispatchCtx *
@@ -7560,6 +7558,11 @@ guardian_dispatch_ctx_free(GuardianDispatchCtx *ctx)
 	if (had_session && app != NULL && app->session_manager != NULL)
 		lc_session_manager_retry_waiters(app->session_manager);
 
+	/* Judged, whatever the verdict: the messages behind it may go on */
+	if (app != NULL)
+		receive_release(app, ctx->queue_key, ctx->place);
+
+	g_free(ctx->queue_key);
 	g_free(ctx->session_key);
 	g_free(ctx->tts_override);
 	g_free(ctx->voice_override);
@@ -7734,9 +7737,16 @@ on_turn_prepare(LcSession *session, gpointer user_data)
     if (self == NULL || choice == NULL)
         return;
 
-    /* The baseline: the configured default, or with ai.model a list and
-     * no provider named, the first of the list */
-    if (!apply_provider_to_session(
+    /*
+     * The baseline: the configured default, or with ai.model a list and
+     * no provider named, the first of the list.  Not on a fallback: the
+     * session goes from there to an entry of the failover list, the
+     * primary being the first, and the default put in between built a
+     * client for nothing and dropped the fallback's on every turn.
+     */
+    lc_session_set_config_error(session, NULL);
+    if (lc_session_get_failover_index(session) <= 0 &&
+        !apply_provider_to_session(
             self, session,
             lc_config_get_ai_default_provider_name(self->config)) &&
         self->provider_table != NULL &&
@@ -8512,6 +8522,11 @@ process_msg_after_stt(SttCtx *ctx, gchar *transcript)
                 self, channel, filtered_msg, session,
                 session_key, tts_override, voice_override);
             gctx->choice = choice;
+            /* Later messages of the session wait for the verdict: it
+             * takes a model as long as it takes, a different time for
+             * each message */
+            gctx->place = receive_hold(self, filtered_msg,
+                                       &gctx->queue_key);
 
             /* Fire LC_HOOK_GUARDIAN */
             /* Fire-and-forget on a worker: its stdout is ignored, and
@@ -8640,7 +8655,7 @@ post_receive_drain(
         if (head->pre)
             process_msg_after_hooks(self, head->channel, head->msg,
                                     head->output);
-        else if (!head->stt)
+        else if (!head->place)
             process_msg_after_post_receive(
                 self, head->channel, head->msg,
                 g_steal_pointer(&head->filtered_msg), head->output);
@@ -8694,6 +8709,63 @@ receive_queue_key(LcApp *self, gboolean pre, const LcInboundMessage *msg)
 
     key = lc_router_resolve_session_key(self->router, msg);
     return g_strconcat(pre ? "pre " : "post ", key, NULL);
+}
+
+/*
+ * receive_hold:
+ * @msg: a message that has left the queue and goes to a worker again
+ * @out_key: (out) (transfer full) (nullable): the queue's key
+ *
+ * Keeps @msg's place, ahead of the session's messages that have not left
+ * the queue, until receive_release() gives it up.
+ *
+ * Returns: (transfer none) (nullable): the place.  Only a token: the
+ *   queue owns it, and it goes with the app.
+ */
+static gconstpointer
+receive_hold(LcApp *self, const LcInboundMessage *msg, gchar **out_key)
+{
+    PostRecvCtx *ctx;
+    GQueue      *queue;
+
+    *out_key = receive_queue_key(self, FALSE, msg);
+    if (*out_key == NULL)
+        return NULL;
+
+    ctx = g_slice_new0(PostRecvCtx);
+    g_weak_ref_init(&ctx->app, self);
+    ctx->place = TRUE;
+
+    queue = g_hash_table_lookup(self->post_receive_queues, *out_key);
+    if (queue == NULL) {
+        queue = g_queue_new();
+        g_hash_table_insert(self->post_receive_queues,
+                            g_strdup(*out_key), queue);
+    }
+    g_queue_push_head(queue, ctx);
+    return ctx;
+}
+
+/*
+ * Gives up a place and lets the messages behind it go.  It is looked for
+ * by itself and not taken to be the head: a message that waited for a
+ * free session may have put a place of its own in front meanwhile.
+ */
+static void
+receive_release(LcApp *self, const gchar *key, gconstpointer place)
+{
+    GQueue *queue;
+    GList  *link;
+
+    if (key == NULL || self->post_receive_queues == NULL)
+        return;
+
+    queue = g_hash_table_lookup(self->post_receive_queues, key);
+    link = queue != NULL ? g_queue_find(queue, place) : NULL;
+    if (link != NULL)
+        ((PostRecvCtx *)link->data)->ready = TRUE;
+
+    post_receive_drain(self, key);
 }
 
 /*
@@ -10657,21 +10729,7 @@ process_msg_after_post_receive(
             td->stt_override  = g_strdup(stt_override);
 
             /* Later messages of the session wait for the transcript */
-            td->queue_key = receive_queue_key(self, FALSE, filtered_msg);
-            if (td->queue_key != NULL) {
-                PostRecvCtx *place = g_slice_new0(PostRecvCtx);
-                GQueue *queue = g_hash_table_lookup(
-                    self->post_receive_queues, td->queue_key);
-
-                g_weak_ref_init(&place->app, self);
-                place->stt = TRUE;
-                if (queue == NULL) {
-                    queue = g_queue_new();
-                    g_hash_table_insert(self->post_receive_queues,
-                                        g_strdup(td->queue_key), queue);
-                }
-                g_queue_push_head(queue, place);
-            }
+            td->place = receive_hold(self, filtered_msg, &td->queue_key);
 
             task = g_task_new(NULL, NULL, on_stt_done, stt_ctx);
             g_task_set_task_data(task, td, stt_thread_data_free);

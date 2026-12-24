@@ -804,18 +804,23 @@ test_queued_messages_keep_their_route(void)
 /*
  * What delays a message on its way to the session delays the ones behind
  * it too: they are answered in the order they were sent.  The first one
- * is held by its pre_receive hook, or by the transcription of its voice
- * note, until the second has long been through; another room goes on.
+ * is held by its pre_receive hook, by the transcription of its voice
+ * note, or by the guardian's model, until the second has long been
+ * through; another room goes on.
  */
+enum { HELD_BY_HOOK, HELD_BY_VOICE, HELD_BY_GUARDIAN };
+
 static void
 test_messages_are_not_overtaken(gconstpointer user_data)
 {
-	gboolean voice = GPOINTER_TO_INT(user_data);
+	gint by = GPOINTER_TO_INT(user_data);
+	gboolean voice = by == HELD_BY_VOICE;
 	Fx fx = { 0 };
 	g_autofree gchar *first = NULL;
 	g_autofree gchar *second = NULL;
 	g_autofree gchar *third = NULL;
 	const gchar *held = voice ? "pre_stt" : "pre_receive";
+	g_autofree gchar *judged = NULL;
 	g_autofree gchar *rest = g_strdup_printf(NAMED_AI
 		"%s"
 		"hooks:\n"
@@ -827,7 +832,25 @@ test_messages_are_not_overtaken(gconstpointer user_data)
 		voice ? "audio:\n  stt:\n    enabled: true\n"
 		        "    provider: nobody\n" : "", held);
 
-	fx_init(&fx, rest);
+	if (by == HELD_BY_GUARDIAN) {
+		judged = g_strdup(NAMED_AI
+			"guardian:\n"
+			"  enabled: \"true\"\n"
+			"  model:\n"
+			"    enabled: \"true\"\n"
+			"    provider: grok-build\n"
+			"    model: judge\n"
+			"    timeout: \"60\"\n");
+	}
+	fx_init(&fx, judged != NULL ? judged : rest);
+	if (judged != NULL)
+		write_script(fx.dir, "grok", "GROK_PATH",
+			"#!/bin/sh\n"
+			"d=$(dirname \"$CLAUDE_CODE_PATH\")\n"
+			"case \"$* $(cat)\" in *SLOW*) touch \"$d/slow\"\n"
+			"while [ -e \"$d/mute\" ]; do sleep 0.05; done ;; esac\n"
+			"echo '{\"text\":\"{\\\"verdict\\\": \\\"allow\\\"}\","
+			"\"sessionId\":\"g\",\"stopReason\":\"end_turn\"}'\n");
 	flag(&fx, "mute", TRUE);
 	if (voice) {
 		g_autofree gchar *path = g_build_filename(fx.dir, "note", NULL);
@@ -1032,6 +1055,20 @@ last_state(Wire *wire)
 		? g_ptr_array_index(wire->states, wire->states->len - 1) : NULL;
 }
 
+/* The client of the one session there is. */
+static AiCliClient *
+only_client(Fx *fx)
+{
+	LcSessionManager *manager = lc_app_get_session_manager(fx->app);
+	GList *sessions = lc_session_manager_list_sessions(manager);
+	AiCliClient *client;
+
+	g_assert_cmpuint(g_list_length(sessions), ==, 1);
+	client = lc_session_get_ai_client(LC_SESSION(sessions->data));
+	g_list_free(sessions);
+	return client;
+}
+
 /*
  * The agent is on its fallback, another CLI, when config.yaml is saved.
  * The new list starts on the primary, so the session goes back to it, and
@@ -1050,6 +1087,7 @@ test_reload_on_a_fallback(void)
 	g_autoptr(GError) error = NULL;
 	g_autofree gchar *socket_path = NULL;
 	g_autofree gchar *limited = NULL;
+	g_autoptr(AiCliClient) client = NULL;
 
 #define FALLBACK_AI \
 	FLAT_AI \
@@ -1087,6 +1125,13 @@ test_reload_on_a_fallback(void)
 	g_assert_true(g_file_set_contents(limited, "", -1, NULL));
 	g_assert_cmpstr(ask(&fx, "room", "one"), ==, "answer from grok");
 	PUMP_UNTIL(g_strcmp0(last_state(&wire), "fallback") == 0);
+
+	/* Its next turn is on the same client: the configured default is the
+	 * primary's, and is not put on the session in between. */
+	client = g_object_ref(only_client(&fx));
+	g_assert_cmpstr(ask(&fx, "room", "again"), ==, "answer from grok");
+	g_assert_true(only_client(&fx) == client);
+	g_clear_object(&client);
 
 	/* The limit lifts, though the old list would hold it an hour. */
 	g_assert_cmpint(g_unlink(limited), ==, 0);
@@ -1151,10 +1196,13 @@ main(int argc, char *argv[])
 	g_test_add_func("/app-turns/queue/keeps-route",
 	                test_queued_messages_keep_their_route);
 	g_test_add_data_func("/app-turns/order/pre-receive",
-	                     GINT_TO_POINTER(FALSE),
+	                     GINT_TO_POINTER(HELD_BY_HOOK),
 	                     test_messages_are_not_overtaken);
 	g_test_add_data_func("/app-turns/order/voice-note",
-	                     GINT_TO_POINTER(TRUE),
+	                     GINT_TO_POINTER(HELD_BY_VOICE),
+	                     test_messages_are_not_overtaken);
+	g_test_add_data_func("/app-turns/order/guardian",
+	                     GINT_TO_POINTER(HELD_BY_GUARDIAN),
 	                     test_messages_are_not_overtaken);
 	g_test_add_func("/app-turns/tts/leaves-the-next-turn-typing",
 	                test_spoken_reply_leaves_the_next_turn_typing);
