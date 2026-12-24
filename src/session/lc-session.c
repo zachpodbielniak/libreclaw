@@ -3450,16 +3450,18 @@ process_message_thread_func(
 
     /*
      * If the session was being resumed but the conversation no longer
-     * exists (expired, deleted, etc.), clear the stale session ID and
-     * retry as a fresh session. Claude-code specific retry.
+     * exists (expired, deleted, or the CLI has a new login directory),
+     * clear the stale session ID and retry as a fresh session.  Once,
+     * and for every CLI: ai-glib tells this failure apart from the rest
+     * by each one's words.  This was asked of Claude Code alone, and an
+     * agent on any other CLI failed every turn on the same dead id until
+     * somebody reset it (VENTURE #1022).
      */
-    if (response == NULL && error != NULL &&
-        AI_IS_CLAUDE_CODE_CLIENT(cli_client) &&
-        error->code == AI_ERROR_CLI_EXECUTION &&
-        strstr(error->message, "No conversation found") != NULL)
+    if (response == NULL &&
+        g_error_matches(error, AI_ERROR, AI_ERROR_SESSION_NOT_FOUND))
     {
-        g_warning("Session '%s': stale session ID, retrying as new session",
-                  self->session_key);
+        g_warning("Session '%s': stale session ID, retrying as new session "
+                  "(%s)", self->session_key, error->message);
         g_clear_error(&error);
 
         ai_cli_client_set_session_id(cli_client, NULL);

@@ -320,6 +320,16 @@ Downstream the agent is allowed to try again --- one wasted turn tells
 you whether the wall is still there, and the notice that comes back
 carries a time.
 
+** A Conversation the CLI No Longer Has
+
+A CLI keeps its conversations in its own store, and one can go: expired, deleted, or left behind when the login moved to another directory.  The turn that meets it says so once and answers from a new conversation:
+
+#+begin_example
+Session 'matrix:!room:server': stale session ID, retrying as new session (No session found with ID: ...)
+#+end_example
+
+The turn is run again once, with the =session_start= hooks, whichever CLI it is (since 0.47.3; before it Claude Code only, and an agent on another CLI failed every turn until its session was reset).  It is never a reason to fail over or to hold the login, even when the CLI's text ends with a hint to sign in.  What was said before is still in clawtilla's or the channel's own record, not in the model's context.  ai-glib recognises each CLI's words (=AI_ERROR_SESSION_NOT_FOUND=); a CLI that rewords its refusal shows up here as an ordinary =AI call failed= with the new text, and that is what to report.
+
 ** A Request Refused at a Redirect (Since 0.30.0)
 libreclaw never sends a credential across an HTTP redirect.  Every request that carries one --- Matrix (access token), the bridge client's WebSocket upgrade (bearer), the OpenAI-compatible STT and HTTP TTS providers (bearer, when configured), ElevenLabs (=xi-api-key=), =liblc-client= and =libreclaw-bridge-mcp= (API key) --- refuses to follow a 3xx, and the refusal is an error rather than a body read as the answer:
 

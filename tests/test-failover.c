@@ -123,6 +123,12 @@ test_classify_none(void)
     g_assert_cmpint(classify(AI_ERROR_CLI_EXECUTION,
                              "wrote 14290 lines, then segfault", NULL), ==,
                     LC_FAILOVER_REASON_NONE);
+
+    /* One conversation is gone; the login under it is fine. */
+    g_assert_cmpint(classify(AI_ERROR_SESSION_NOT_FOUND,
+                             "No session found with ID: x. Run `grok login` "
+                             "first: not logged in", NULL), ==,
+                    LC_FAILOVER_REASON_NONE);
 }
 
 static void
