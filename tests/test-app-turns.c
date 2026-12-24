@@ -651,6 +651,65 @@ test_queued_messages_keep_their_route(void)
 }
 
 /*
+ * What delays a message on its way to the session delays the ones behind
+ * it too: they are answered in the order they were sent.  The first one
+ * is held by its pre_receive hook, or by the transcription of its voice
+ * note, until the second has long been through; another room goes on.
+ */
+static void
+test_messages_are_not_overtaken(gconstpointer user_data)
+{
+	gboolean voice = GPOINTER_TO_INT(user_data);
+	Fx fx = { 0 };
+	g_autofree gchar *first = NULL;
+	g_autofree gchar *second = NULL;
+	g_autofree gchar *third = NULL;
+	const gchar *held = voice ? "pre_stt" : "pre_receive";
+	g_autofree gchar *rest = g_strdup_printf(NAMED_AI
+		"%s"
+		"hooks:\n"
+		"  enabled: true\n"
+		"  %s:\n"
+		"    - 'd=$(dirname \"$CLAUDE_CODE_PATH\"); "
+		"case \"$LC_HOOK_BODY\" in *SLOW*) touch \"$d/slow\"; "
+		"while [ -e \"$d/mute\" ]; do sleep 0.05; done ;; esac'\n",
+		voice ? "audio:\n  stt:\n    enabled: true\n"
+		        "    provider: nobody\n" : "", held);
+
+	fx_init(&fx, rest);
+	flag(&fx, "mute", TRUE);
+	if (voice) {
+		g_autofree gchar *path = g_build_filename(fx.dir, "note", NULL);
+		g_autoptr(LcAttachment) note = lc_attachment_new(
+			LC_ATTACHMENT_KIND_AUDIO, "note", "audio/ogg", NULL, path,
+			0);
+		LcInboundMessage *msg = lc_inbound_message_new("sink", "someone",
+			"Someone", "room", NULL, "$OVERRIDE(model=small) SLOW", 0);
+
+		flag(&fx, "note", TRUE);
+		lc_inbound_message_add_attachment(msg, note);
+		g_signal_emit_by_name(fx.sink, "message-received", msg);
+		lc_inbound_message_free(msg);
+	} else {
+		say(&fx, "room", "$OVERRIDE(model=small) SLOW");
+	}
+	PUMP_UNTIL(flagged(&fx, "slow"));
+	say(&fx, "room", "quick");
+	g_assert_cmpstr(ask(&fx, "other", "$OVERRIDE(model=haiku) hello"), ==,
+	                "answer from haiku");
+
+	flag(&fx, "mute", FALSE);
+	PUMP_UNTIL(fx.sink->sent->len == 3);
+	first = turn_ran_with(&fx, 0);
+	second = turn_ran_with(&fx, 1);
+	third = turn_ran_with(&fx, 2);
+	g_assert_cmpstr(first, ==, "haiku medium");
+	g_assert_cmpstr(second, ==, "sonnet medium");
+	g_assert_cmpstr(third, ==, "opus medium");
+	fx_clear(&fx);
+}
+
+/*
  * A spoken reply is made after its turn, and the next turn starts
  * meanwhile.  Sending that reply says nothing of the turn that is
  * running: its indicator stays up until its own reply is out.
@@ -940,6 +999,12 @@ main(int argc, char *argv[])
 	                test_queued_messages_keep_their_choice);
 	g_test_add_func("/app-turns/queue/keeps-route",
 	                test_queued_messages_keep_their_route);
+	g_test_add_data_func("/app-turns/order/pre-receive",
+	                     GINT_TO_POINTER(FALSE),
+	                     test_messages_are_not_overtaken);
+	g_test_add_data_func("/app-turns/order/voice-note",
+	                     GINT_TO_POINTER(TRUE),
+	                     test_messages_are_not_overtaken);
 	g_test_add_func("/app-turns/tts/leaves-the-next-turn-typing",
 	                test_spoken_reply_leaves_the_next_turn_typing);
 	g_test_add_func("/app-turns/session/preview-is-whole-characters",

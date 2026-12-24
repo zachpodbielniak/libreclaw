@@ -96,27 +96,10 @@ lc_active_provider_free(LcActiveProvider *ap)
 }
 
 /*
- * PreRecvCtx:
- *
- * Carries state across the async pre_receive hooks boundary so the
- * continuation (process_msg_after_hooks) can resume message processing
- * on the main thread after hooks complete on a worker thread.
- *
- * The app is a weak reference (VENTURE #342): the hooks run on a worker
- * for as long as they take, and the app can be disposed meanwhile -- a
- * shutdown, or a reload that rebuilds it.  The callback takes a strong
- * reference for the continuation, or drops the message if it is gone.
- */
-typedef struct {
-    GWeakRef          app;      /* the #LcApp; may be gone by the callback */
-    LcChannel        *channel;  /* owned ref */
-    LcInboundMessage *msg;      /* owned copy */
-} PreRecvCtx;
-
-/*
  * PostRecvCtx:
  *
- * One message waiting on its post_receive hooks (VENTURE #712).  Those
+ * One message waiting on its pre_receive or post_receive hooks, or on
+ * its transcript.  The post_receive ones (VENTURE #712)
  * ran with g_spawn_sync() on the main loop, so a slow or hung hook
  * stalled every channel, timer and the API until it exited.  They run on
  * a worker now, and a message's hooks may finish after those of a later
@@ -126,7 +109,14 @@ typedef struct {
  * also done goes with it.  A message with no post_receive hooks of its
  * own still queues behind one that has, or it would overtake it.
  *
- * The app is weak, as in #PreRecvCtx.  A queued context is owned by its
+ * The pre_receive hooks have queues of their own in the same table
+ * (receive_queue_key()), for the same reason.  A voice note leaves the
+ * queue with its hooks done and still has to be transcribed: a context
+ * with @stt set takes its place at the head meanwhile.
+ *
+ * The app is a weak reference (VENTURE #342): the hooks run on a worker
+ * for as long as they take, and the app can be disposed meanwhile -- a
+ * shutdown, or a reload that rebuilds it.  A queued context is owned by its
  * queue, except while its hooks run: then the callback owns it if the
  * queues are gone (the app disposed), and frees it.
  */
@@ -134,8 +124,11 @@ typedef struct {
     GWeakRef          app;           /* the #LcApp; may be gone */
     LcChannel        *channel;       /* owned ref */
     LcInboundMessage *msg;           /* owned copy of the channel's message */
-    LcInboundMessage *filtered_msg;  /* owned; the message as rewritten */
-    gchar            *key;           /* session key it queues under */
+    LcInboundMessage *filtered_msg;  /* owned; the message as rewritten,
+                                      * NULL before pre_receive */
+    gchar            *key;           /* receive_queue_key() it queues under */
+    gboolean          pre;           /* waits for pre_receive */
+    gboolean          stt;           /* the place of a voice note */
     gchar            *output;        /* the hooks' stdout, or NULL */
     gboolean          running;       /* hooks on a worker */
     gboolean          ready;         /* hooks done, or none to run */
@@ -194,6 +187,7 @@ typedef struct {
     gchar          *sender_id;     /* owned */
     gchar          *body;          /* owned */
     gchar          *stt_override;  /* owned */
+    gchar          *queue_key;     /* where its place is held; owned */
 } SttThreadData;
 
 /*
@@ -349,7 +343,7 @@ static void app_drain_channels(LcApp *self, guint timeout_ms);
 struct _LcApp {
     GObject           parent_instance;
 
-    /* session key -> GQueue of PostRecvCtx, in arrival order (#712) */
+    /* receive_queue_key() -> GQueue of PostRecvCtx, in arrival order (#712) */
     GHashTable       *post_receive_queues;
 
     gchar            *config_path;
@@ -465,9 +459,13 @@ static void process_msg_after_post_receive(LcApp            *self,
 
 static void post_receive_queue_free(gpointer data);
 
-static void on_pre_receive_done(GObject      *source,
-                                GAsyncResult *res,
-                                gpointer      user_data);
+static void post_receive_drain(LcApp *self, const gchar *key_in);
+
+static void receive_enqueue(LcApp            *self,
+                            gboolean          pre,
+                            LcChannel        *channel,
+                            LcInboundMessage *msg,
+                            LcInboundMessage *filtered_msg);
 
 static void process_msg_after_stt(SttCtx *ctx, gchar *transcript);
 static void stt_ctx_free(SttCtx *ctx);
@@ -7204,7 +7202,6 @@ on_message_received(
     gpointer          user_data
 ){
     LcApp   *self = LC_APP(user_data);
-    LcHooks *hooks;
 
     (void)manager;
 
@@ -7243,75 +7240,8 @@ on_message_received(
                              NULL, msg_detail);
     }
 
-    /* ---- 0. Run pre_receive hooks (async — off main thread) ----
-     * Channel-aware: if hooks.channels.<id> overrides pre_receive,
-     * use those; otherwise fall back to the global pre_receive. */
-    hooks = lc_config_get_hooks(self->config);
-    if (hooks != NULL &&
-        lc_hooks_has_commands_for_channel(hooks,
-            lc_inbound_message_get_channel_id(msg),
-            LC_HOOK_PRE_RECEIVE)) {
-        PreRecvCtx *ctx;
-
-        ctx = g_slice_new0(PreRecvCtx);
-        g_weak_ref_init(&ctx->app, self);
-        ctx->channel = g_object_ref(channel);
-        ctx->msg     = lc_inbound_message_copy(msg);
-
-        lc_hooks_run_async(
-            hooks,
-            LC_HOOK_PRE_RECEIVE,
-            lc_inbound_message_get_channel_id(msg),
-            lc_inbound_message_get_room_id(msg),
-            lc_inbound_message_get_sender_id(msg),
-            NULL,  /* no session key yet */
-            lc_inbound_message_get_body(msg),
-            NULL, NULL, NULL, NULL,
-            NULL,
-            on_pre_receive_done,
-            ctx
-        );
-        return;
-    }
-
-    /* No hooks — proceed directly */
-    process_msg_after_hooks(self, channel, msg, NULL);
-}
-
-/**
- * on_pre_receive_done:
- *
- * Completion callback for async pre_receive hooks. Retrieves the hook
- * output and continues message processing on the main thread.
- */
-static void
-on_pre_receive_done(
-    GObject      *source,
-    GAsyncResult *res,
-    gpointer      user_data
-){
-    PreRecvCtx       *ctx = (PreRecvCtx *)user_data;
-    g_autoptr(LcApp)  app = NULL;
-    gchar            *output;
-
-    (void)source;
-
-    output = lc_hooks_run_finish(res, NULL);
-
-    /* The app went away while the hooks ran: nothing left to route to */
-    app = (LcApp *)g_weak_ref_get(&ctx->app);
-    if (app != NULL)
-        process_msg_after_hooks(app, ctx->channel, ctx->msg, output);
-    else
-        g_message("Dropping message from '%s': the app was disposed "
-                  "while its pre_receive hooks ran",
-                  lc_inbound_message_get_sender_id(ctx->msg));
-
-    g_free(output);
-    g_weak_ref_clear(&ctx->app);
-    g_object_unref(ctx->channel);
-    lc_inbound_message_free(ctx->msg);
-    g_slice_free(PreRecvCtx, ctx);
+    /* ---- 0. Run pre_receive hooks: on a worker, released in order ---- */
+    receive_enqueue(self, TRUE, channel, msg, NULL);
 }
 
 /* ------------------------------------------------------------------ */
@@ -7336,6 +7266,7 @@ stt_thread_data_free(gpointer ptr)
     g_free(d->sender_id);
     g_free(d->body);
     g_free(d->stt_override);
+    g_free(d->queue_key);
     g_slice_free(SttThreadData, d);
 }
 
@@ -7484,8 +7415,21 @@ on_stt_done(
         return;
     }
 
+    /* The place it held; dropped with the queues if those are gone */
+    if (app->post_receive_queues != NULL && td->queue_key != NULL) {
+        GQueue *queue = g_hash_table_lookup(app->post_receive_queues,
+                                            td->queue_key);
+        PostRecvCtx *head = queue != NULL ? g_queue_peek_head(queue) : NULL;
+
+        if (head != NULL && head->stt)
+            head->ready = TRUE;
+    }
+
     process_msg_after_stt(ctx, transcript);
     g_free(transcript);
+
+    if (td->queue_key != NULL)
+        post_receive_drain(app, td->queue_key);
 }
 
 /*
@@ -8590,7 +8534,7 @@ process_msg_after_stt(SttCtx *ctx, gchar *transcript)
 }
 
 /* ------------------------------------------------------------------ */
-/* post_receive: hooks on a worker, messages released in order (#712)  */
+/* Receive hooks: on a worker, messages released in order (#712)       */
 /* ------------------------------------------------------------------ */
 
 static void
@@ -8656,9 +8600,13 @@ post_receive_drain(
         if (head == NULL)
             return;
 
-        process_msg_after_post_receive(
-            self, head->channel, head->msg,
-            g_steal_pointer(&head->filtered_msg), head->output);
+        if (head->pre)
+            process_msg_after_hooks(self, head->channel, head->msg,
+                                    head->output);
+        else if (!head->stt)
+            process_msg_after_post_receive(
+                self, head->channel, head->msg,
+                g_steal_pointer(&head->filtered_msg), head->output);
         post_recv_ctx_free(head);
     }
 }
@@ -8684,8 +8632,9 @@ on_post_receive_done(
         /* The app's queues are gone, and with them every reference to
          * this context but ours. */
         g_message("Dropping message from '%s': the app was disposed "
-                  "while its post_receive hooks ran",
-                  lc_inbound_message_get_sender_id(ctx->msg));
+                  "while its %s hooks ran",
+                  lc_inbound_message_get_sender_id(ctx->msg),
+                  ctx->pre ? "pre_receive" : "post_receive");
         post_recv_ctx_free(ctx);
         return;
     }
@@ -8695,44 +8644,65 @@ on_post_receive_done(
 }
 
 /*
- * post_receive_enqueue:
- * @filtered_msg: (transfer full): the message after filters
+ * The queue @msg waits in, by its session: one for pre_receive and one
+ * for the rest.  %NULL when there are none to wait in.
+ */
+static gchar *
+receive_queue_key(LcApp *self, gboolean pre, const LcInboundMessage *msg)
+{
+    g_autofree gchar *key = NULL;
+
+    if (self->post_receive_queues == NULL || self->router == NULL)
+        return NULL;
+
+    key = lc_router_resolve_session_key(self->router, msg);
+    return g_strconcat(pre ? "pre " : "post ", key, NULL);
+}
+
+/*
+ * receive_enqueue:
+ * @pre: the pre_receive hooks, or else the post_receive ones
+ * @filtered_msg: (transfer full) (nullable): the message after filters,
+ *   or %NULL with @pre
  *
- * Step 3 of inbound processing.  With no post_receive hooks for the
+ * Steps 0 and 3 of inbound processing.  With no such hooks for the
  * channel and nothing queued for the session the message goes straight
  * on, as it always did; otherwise it queues under its session key and
  * its hooks (if any) start on a worker.
  */
 static void
-post_receive_enqueue(
+receive_enqueue(
     LcApp                  *self,
+    gboolean                pre,
     LcChannel              *channel,
     LcInboundMessage       *msg,
     LcInboundMessage       *filtered_msg
 ){
+    /* What the hooks are shown: the message as it is now */
+    LcInboundMessage *now = pre ? msg : filtered_msg;
+    LcHookPoint       point = pre ? LC_HOOK_PRE_RECEIVE
+                                  : LC_HOOK_POST_RECEIVE;
     LcHooks          *hooks;
     gboolean          run_hooks;
-    g_autofree gchar *key = NULL;
+    g_autofree gchar *key = receive_queue_key(self, pre, now);
     GQueue           *queue = NULL;
     PostRecvCtx      *ctx;
 
     hooks = lc_config_get_hooks(self->config);
     run_hooks = (hooks != NULL &&
                  lc_hooks_has_commands_for_channel(hooks,
-                     lc_inbound_message_get_channel_id(filtered_msg),
-                     LC_HOOK_POST_RECEIVE));
+                     lc_inbound_message_get_channel_id(now), point));
 
-    if (self->post_receive_queues != NULL && self->router != NULL) {
-        key = lc_router_resolve_session_key(self->router, filtered_msg);
-        if (key == NULL)
-            key = g_strdup("");
+    if (key != NULL)
         queue = (GQueue *)g_hash_table_lookup(self->post_receive_queues,
                                               key);
-    }
 
     if (key == NULL || (!run_hooks && queue == NULL)) {
-        process_msg_after_post_receive(self, channel, msg, filtered_msg,
-                                       NULL);
+        if (pre)
+            process_msg_after_hooks(self, channel, msg, NULL);
+        else
+            process_msg_after_post_receive(self, channel, msg, filtered_msg,
+                                           NULL);
         return;
     }
 
@@ -8742,6 +8712,7 @@ post_receive_enqueue(
     ctx->msg          = lc_inbound_message_copy(msg);
     ctx->filtered_msg = filtered_msg;
     ctx->key          = g_strdup(key);
+    ctx->pre          = pre;
 
     if (queue == NULL) {
         queue = g_queue_new();
@@ -8759,12 +8730,12 @@ post_receive_enqueue(
     ctx->running = TRUE;
     lc_hooks_run_async(
         hooks,
-        LC_HOOK_POST_RECEIVE,
-        lc_inbound_message_get_channel_id(filtered_msg),
-        lc_inbound_message_get_room_id(filtered_msg),
-        lc_inbound_message_get_sender_id(filtered_msg),
+        point,
+        lc_inbound_message_get_channel_id(now),
+        lc_inbound_message_get_room_id(now),
+        lc_inbound_message_get_sender_id(now),
         NULL,  /* no session key yet */
-        lc_inbound_message_get_body(filtered_msg),
+        lc_inbound_message_get_body(now),
         NULL, NULL, NULL, NULL,
         NULL,
         on_post_receive_done,
@@ -10238,7 +10209,7 @@ process_msg_after_hooks(
     }
 
     /* ---- 3. post_receive hooks: on a worker, released in order ---- */
-    post_receive_enqueue(self, channel, msg, filtered_msg);
+    receive_enqueue(self, FALSE, channel, msg, filtered_msg);
 }
 
 /*
@@ -10647,6 +10618,23 @@ process_msg_after_post_receive(
             td->body          = g_strdup(
                 lc_inbound_message_get_body(filtered_msg));
             td->stt_override  = g_strdup(stt_override);
+
+            /* Later messages of the session wait for the transcript */
+            td->queue_key = receive_queue_key(self, FALSE, filtered_msg);
+            if (td->queue_key != NULL) {
+                PostRecvCtx *place = g_slice_new0(PostRecvCtx);
+                GQueue *queue = g_hash_table_lookup(
+                    self->post_receive_queues, td->queue_key);
+
+                g_weak_ref_init(&place->app, self);
+                place->stt = TRUE;
+                if (queue == NULL) {
+                    queue = g_queue_new();
+                    g_hash_table_insert(self->post_receive_queues,
+                                        g_strdup(td->queue_key), queue);
+                }
+                g_queue_push_head(queue, place);
+            }
 
             task = g_task_new(NULL, NULL, on_stt_done, stt_ctx);
             g_task_set_task_data(task, td, stt_thread_data_free);
